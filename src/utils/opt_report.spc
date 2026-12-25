@@ -1,6 +1,6 @@
-// Machine-readable optimization report (`--opt-report[=PATH]`): one JSON object per line (JSONL),
-// sorted deterministically so `--jobs=1` and `--jobs=N` emit identical output. Recording reads
-// decisions the optimizer already computes and never mutates IR, LIR, or emitted bytes.
+// Machine-readable JSONL optimization reporter (`--opt-report[=PATH]`).
+// Collects pass decisions thread-safely and sorts/deduplicates on write so `--jobs=1` and
+// `--jobs=N` produce identical output. Read-only with respect to IR, LIR, and emitted bytes.
 import std::platform::fs as fs;
 import std::parallel::sync as psync;
 import utils::errors as diag;
@@ -64,7 +64,7 @@ const fn status_name(s: u8) str<'static> {
     return "kept";
 }
 
-/// Machine-readable reason code for a Core IR `bce::BR_*` retained-check reason.
+/// Map a Core IR `bce::BR_*` retained-check reason code to its JSONL string.
 pub(package) const fn bce_reason(r: u8) str<'static> {
     if r == 0 {
         return "unknown_index";
@@ -87,7 +87,7 @@ pub(package) const fn bce_reason(r: u8) str<'static> {
     return "unknown";
 }
 
-/// 1-based `(line, col)` of byte offset `off` from a module's sorted line-start offsets (`Package.lines`).
+/// Return 1-based `(line, col)` for byte offset `off` from sorted line-start offsets (`Package.lines`).
 pub(package) const fn span_line_col(lines: &Vector<u32>, off: u32) (u32, u32) {
     let n = lines.len();
     if n == 0 {
@@ -192,11 +192,13 @@ const fn entry_cmp(a: &Entry, b: &Entry) i32 {
     return cmp_str(&a.reason, &b.reason);
 }
 
+/// Write `out` to `path`, or stderr when `path` is `"-"` or empty. Returns false on I/O error.
 pub(package) fn write_report_file(path: str, out: &String, label: str) bool {
     if path == "-" || path.len() == 0 {
         eprint("{}", out.as_str());
         return true;
     }
+    // Safety: `out` stays live for the duration of `write_all`.
     let bytes = unsafe Slice::<u8> { ptr: out.as_str().ptr(), len: out.len() };
     let ok = switch fs::open(path, fs::OpenOptions { write: true, create: true, truncate: true, mode: 0o644 }) {
         Ok(mut f) => f.write_all(bytes).is_ok() && f.close().is_ok(),
@@ -278,7 +280,7 @@ extend Report {
         }
     }
 
-    /// Sort, deduplicate, and write the report as JSONL to `path` (`"-"` writes to stderr).
+    /// Sort, deduplicate, and write all recorded entries as JSONL to `path` (`"-"` writes to stderr).
     pub(package) fn write(self: &Self, path: str) bool {
         if !self.on {
             return true;

@@ -1,35 +1,49 @@
-// Sockets of std::platform over the substrate's socket and poller calls (`ffi/sc_io.spc`): TCP listen,
-// accept and connect, UDP bind, send and receive, descriptor reads and writes, readiness waits, and the
-// poller (kqueue, epoll, or select on Windows). Names resolve inside listen, connect and send_to
-// (`getaddrinfo`, IPv4 or IPv6). Sockets are non-blocking: a call that would wait returns WouldBlock, and
-// the caller waits for readiness (`wait_fd`, a `Poller`, or the task reactor `std::parallel::io`). An
-// interrupted call runs again. WASI preview 1 has no sockets and no poller: those calls are Unsupported
-// there; `wait_fd`, `read`, `write` and `close` work on its descriptors. Unstable, internal to std and the
-// compiler.
+// Non-blocking TCP/UDP sockets, Unix-domain stream sockets, descriptor I/O, and OS readiness
+// polling (`kqueue`, `epoll`, or `select`) over the `sc_io` substrate.
+// Sockets return `WouldBlock` when not ready; WASI supports `wait_fd`/`read`/`write`/`close` only.
+
 import sc_io;
 import std::platform::error;
 
-/// Interest and readiness bits of `Poller::set` and its events.
+/// Readiness and interest bitmask flag for readability.
 pub const READABLE: i32 = sc_io::RD;
+/// Readiness and interest bitmask flag for writability.
 pub const WRITABLE: i32 = sc_io::WR;
-/// Most events one `Poller::wait` returns.
+/// Maximum number of events returned by a single [`Poller::wait`] call.
 pub const EVENTS_MAX: i32 = sc_io::EV_MAX;
 
-/// A readiness poller. Only one thread waits on it; `set` and `wake` may come from any thread. Closed
-/// when dropped.
+/// OS readiness poller (`kqueue`, `epoll`, or `select`) supporting one waiter thread and
+/// cross-thread `set`/`wake`.
+///
+/// Ownership: Closes the underlying poller handle when dropped.
+///
+/// Examples:
+/// ```superc,no_run
+/// # import std::platform::socket;
+/// # fn main() i32 {
+/// let mut p = socket::Poller::new().unwrap();
+/// p.wake();
+/// let mut events: [i32; 12] = [0; 12];
+/// let _ = p.wait(&mut events[0..12], 0);
+/// # return 0;
+/// # }
+/// ```
 @no_const
 pub struct Poller {
     p: *mut void,
 }
 
-/// A non-blocking TCP socket listening on `host:port` (port 0: the system chooses; `local_port` says
-/// which), with `backlog` pending connections at most.
+/// Binds a non-blocking TCP listening socket on `host:port` (`port == 0` picks an ephemeral port).
+///
+/// Errors: Returns [`IoError`] on name resolution, bind, or listen failure.
 pub fn tcp_listen(host: str, port: i32, backlog: i32) Result<i32, IoError> {
     let mut h = c_host(host, IoOp::Bind)?;
     return fd_result(unsafe sc_io::sc_tcp_listen(h.cstr(), port, backlog), IoOp::Bind);
 }
 
-/// The local port socket `fd` is bound to.
+/// Returns the local TCP/UDP port number bound to socket `fd`.
+///
+/// Errors: Returns [`IoError`] if `getsockname` fails.
 pub fn local_port(fd: i32) Result<i32, IoError> {
     let p = unsafe sc_io::sc_tcp_port(fd);
     if p < 0 {
@@ -38,9 +52,10 @@ pub fn local_port(fd: i32) Result<i32, IoError> {
     return Ok(p);
 }
 
-/// One pending connection of listening socket `fd`, non-blocking: WouldBlock when none waits.
+/// Accepts one non-blocking connection on listening socket `fd`, returning `WouldBlock` if none.
+///
+/// Errors: Returns [`IoError`] on accept failure.
 pub fn tcp_accept(fd: i32) Result<i32, IoError> {
-    // Bounded by the signals that interrupt the call.
     loop {
         let c = unsafe sc_io::sc_tcp_accept(fd);
         if c >= 0 {
@@ -53,24 +68,27 @@ pub fn tcp_accept(fd: i32) Result<i32, IoError> {
     }
 }
 
-/// A non-blocking TCP socket connecting to `host:port`. The connection resolves later: wait until the
-/// socket is writable, then ask `connect_result`.
+/// Starts a non-blocking TCP connection to `host:port`; poll writability then call [`connect_result`].
+///
+/// Errors: Returns [`IoError`] on resolution or immediate connection failure.
 pub fn tcp_connect(host: str, port: i32) Result<i32, IoError> {
     let mut h = c_host(host, IoOp::Connect)?;
     return fd_result(unsafe sc_io::sc_tcp_connect(h.cstr(), port), IoOp::Connect);
 }
 
-/// A blocking Unix-domain stream socket listening at file `path`, `backlog` pending connections at most.
-/// The socket file takes the process's file-creation mask: create it in an owner-only directory.
+/// Binds a blocking Unix-domain stream socket listening at `path` with `backlog`.
+///
+/// Errors: Returns [`IoError`] on bind or listen failure.
 @platform(macos | ios | linux | android)
 pub fn unix_listen(path: str, backlog: i32) Result<i32, IoError> {
     return fd_result(unsafe sc_io::sc_unix_listen(path.ptr(), path.len(), backlog), IoOp::Bind);
 }
 
-/// One connection of blocking Unix-domain socket `fd`, waiting for it; the connection is blocking.
+/// Accepts one blocking connection from Unix-domain listening socket `fd`.
+///
+/// Errors: Returns [`IoError`] on accept failure.
 @platform(macos | ios | linux | android)
 pub fn unix_accept(fd: i32) Result<i32, IoError> {
-    // Bounded by the signals that interrupt the call.
     loop {
         let c = unsafe sc_io::sc_unix_accept(fd);
         if c >= 0 {
@@ -83,13 +101,17 @@ pub fn unix_accept(fd: i32) Result<i32, IoError> {
     }
 }
 
-/// A blocking Unix-domain stream socket connected to file `path`.
+/// Connects a blocking Unix-domain stream socket to `path`.
+///
+/// Errors: Returns [`IoError`] on connect failure.
 @platform(macos | ios | linux | android)
 pub fn unix_connect(path: str) Result<i32, IoError> {
     return fd_result(unsafe sc_io::sc_unix_connect(path.ptr(), path.len()), IoOp::Connect);
 }
 
-/// The user ID of the process at the other end of connected Unix-domain socket `fd`.
+/// Returns the peer process user ID for connected Unix-domain socket `fd`.
+///
+/// Errors: Returns [`IoError`] if credential retrieval fails.
 @platform(macos | ios | linux | android)
 pub fn peer_uid(fd: i32) Result<u32, IoError> {
     let mut u: u32 = 0;
@@ -99,13 +121,15 @@ pub fn peer_uid(fd: i32) Result<u32, IoError> {
     return Ok(u);
 }
 
-/// The real user ID of this process.
+/// Returns the real user ID of the calling process.
 @platform(macos | ios | linux | android)
 pub fn uid() u32 {
     return sc_io::sc_uid();
 }
 
-/// How the connect of socket `fd` ended, once it is writable: Ok when it connected.
+/// Queries `SO_ERROR` after a non-blocking [`tcp_connect`] socket becomes writable.
+///
+/// Errors: Returns [`IoError`] if the asynchronous connect failed.
 pub fn connect_result(fd: i32) Result<Unit, IoError> {
     let r = unsafe sc_io::sc_tcp_connect_result(fd);
     if r == 0 {
@@ -117,18 +141,20 @@ pub fn connect_result(fd: i32) Result<Unit, IoError> {
     return Err(error::code_error(r, IoOp::Connect));
 }
 
-/// A non-blocking UDP socket bound to `host:port` (port 0: the system chooses).
+/// Binds a non-blocking UDP socket on `host:port` (`port == 0` picks an ephemeral port).
+///
+/// Errors: Returns [`IoError`] on resolution or bind failure.
 pub fn udp_bind(host: str, port: i32) Result<i32, IoError> {
     let mut h = c_host(host, IoOp::Bind)?;
     return fd_result(unsafe sc_io::sc_udp_bind(h.cstr(), port), IoOp::Bind);
 }
 
-/// Send `buf` as one datagram from socket `fd` to `host:port`, resolved on each call: the count sent.
-/// WouldBlock when the send buffer is full.
+/// Sends `buf` as a single UDP datagram from `fd` to `host:port`, returning bytes sent.
+///
+/// Errors: Returns `WouldBlock` if the send buffer is full or [`IoError`] on resolution/send failure.
 pub fn udp_send_to(fd: i32, buf: []u8, host: str, port: i32) Result<usize, IoError> {
     let mut h = c_host(host, IoOp::Send)?;
     let hp = h.cstr();
-    // Bounded by the signals that interrupt the call.
     loop {
         let n = unsafe sc_io::sc_udp_send_to(fd, buf.ptr, buf.len(), hp, port);
         if n >= 0 {
@@ -141,10 +167,10 @@ pub fn udp_send_to(fd: i32, buf: []u8, host: str, port: i32) Result<usize, IoErr
     }
 }
 
-/// Receive one datagram of socket `fd` into `buf`: its size; the part past `buf` is dropped. WouldBlock
-/// when none waits.
+/// Receives one UDP datagram from `fd` into `buf`, truncating excess bytes, returning bytes stored.
+///
+/// Errors: Returns `WouldBlock` when no datagram is queued or [`IoError`] on receive failure.
 pub fn udp_recv(fd: i32, buf: []mut u8) Result<usize, IoError> {
-    // Bounded by the signals that interrupt the call.
     loop {
         let n = unsafe sc_io::sc_udp_recv(fd, buf.as_mut_ptr(), buf.len());
         if n >= 0 {
@@ -157,10 +183,10 @@ pub fn udp_recv(fd: i32, buf: []mut u8) Result<usize, IoError> {
     }
 }
 
-/// One read of socket `fd` (any descriptor on POSIX and WASI): the count, 0 when the peer closed.
-/// WouldBlock when nothing waits.
+/// Performs one non-blocking read from `fd` into `buf`, returning bytes read (`0` on EOF).
+///
+/// Errors: Returns `WouldBlock` if no data is ready or [`IoError`] on read failure.
 pub fn read(fd: i32, buf: []mut u8) Result<usize, IoError> {
-    // Bounded by the signals that interrupt the call.
     loop {
         let n = unsafe sc_io::sc_io_read(fd, buf.as_mut_ptr(), buf.len());
         if n >= 0 {
@@ -173,10 +199,10 @@ pub fn read(fd: i32, buf: []mut u8) Result<usize, IoError> {
     }
 }
 
-/// One write to socket `fd` (any descriptor on POSIX and WASI): the count accepted, which may be fewer
-/// than `buf.len()`. WouldBlock when the send buffer is full.
+/// Performs one non-blocking write from `buf` to `fd`, returning bytes accepted.
+///
+/// Errors: Returns `WouldBlock` if the send buffer is full or [`IoError`] on write failure.
 pub fn write(fd: i32, buf: []u8) Result<usize, IoError> {
-    // Bounded by the signals that interrupt the call.
     loop {
         let n = unsafe sc_io::sc_io_write(fd, buf.ptr, buf.len());
         if n >= 0 {
@@ -189,7 +215,9 @@ pub fn write(fd: i32, buf: []u8) Result<usize, IoError> {
     }
 }
 
-/// Close socket `fd`. The number is free again even when an error is reported.
+/// Closes socket or descriptor `fd` (the descriptor is released even on error).
+///
+/// Errors: Returns [`IoError`] if the OS reports a close error.
 pub fn close(fd: i32) Result<Unit, IoError> {
     if unsafe sc_io::sc_io_close(fd) != 0 {
         return Err(last(IoOp::Close));
@@ -197,7 +225,9 @@ pub fn close(fd: i32) Result<Unit, IoError> {
     return Ok(Unit {});
 }
 
-/// Make descriptor `fd` non-blocking.
+/// Enables non-blocking mode on descriptor `fd`.
+///
+/// Errors: Returns [`IoError`] if updating descriptor flags fails.
 pub fn set_nonblocking(fd: i32) Result<Unit, IoError> {
     if unsafe sc_io::sc_io_set_nonblocking(fd) != 0 {
         return Err(last(IoOp::Other));
@@ -205,8 +235,10 @@ pub fn set_nonblocking(fd: i32) Result<Unit, IoError> {
     return Ok(Unit {});
 }
 
-/// Block until `fd` is readable (writable when `write`), or `timeout_ms` passes (< 0: no limit): true
-/// when it is ready, false on timeout. Windows waits on sockets only.
+/// Blocks the OS thread until `fd` is readable (or writable if `write` is true) or `timeout_ms`
+/// (`< 0` = infinite) elapses, returning `true` when ready or `false` on timeout.
+///
+/// Errors: Returns [`IoError`] on poll failure.
 pub fn wait_fd(fd: i32, write: bool, timeout_ms: i32) Result<bool, IoError> {
     let r = unsafe sc_io::sc_io_wait_fd(fd, write as i32, timeout_ms);
     if r < 0 {
@@ -215,7 +247,6 @@ pub fn wait_fd(fd: i32, write: bool, timeout_ms: i32) Result<bool, IoError> {
     return Ok(r > 0);
 }
 
-// `host` as the C string the resolver takes (bytes on every target): InvalidInput when it holds a NUL.
 fn c_host(host: str, op: IoOp) Result<String, IoError> {
     if host.find_byte(0) >= 0 {
         return Err(IoError::new(IoErrorKind::InvalidInput, op));
@@ -230,13 +261,14 @@ fn fd_result(fd: i32, op: IoOp) Result<i32, IoError> {
     return Ok(fd);
 }
 
-// The error of the last failed socket call: errno, or the Winsock code.
 fn last(op: IoOp) IoError {
     return error::code_error(sc_io::sc_io_errno(), op);
 }
 
 extend Poller {
-    /// A new poller with its own wake channel.
+    /// Creates a new [`Poller`] with an internal cross-thread wakeup channel.
+    ///
+    /// Errors: Returns [`IoError`] if OS poller creation fails or `Unsupported` on WASI.
     pub fn new() Result<Poller, IoError> {
         let p = unsafe sc_io::sc_io_new();
         if p == null {
@@ -244,9 +276,10 @@ extend Poller {
         }
         return Ok(Poller { p: p });
     }
-    /// Add the one-shot interest `want` (READABLE, WRITABLE) in `fd`: a bit that fires is reported once and
-    /// dropped. `known` tells the backend it still holds a registration for `fd`. True when `fd` cannot be
-    /// polled and counts as always ready.
+    /// Registers one-shot `want` (`READABLE` / `WRITABLE`) interest for `fd`; returns `true` if
+    /// `fd` cannot be polled and should be treated as immediately ready.
+    ///
+    /// Errors: Returns [`IoError`] if registration fails.
     pub fn set(self: &Poller, fd: i32, want: i32, known: bool) Result<bool, IoError> {
         let r = unsafe sc_io::sc_io_set(self.p, fd, want, known as i32);
         if r < 0 {
@@ -254,16 +287,16 @@ extend Poller {
         }
         return Ok(r == 1);
     }
-    /// Make a concurrent `wait` return.
+    /// Wakes a thread blocked inside [`Poller::wait`].
     pub fn wake(self: &Poller) {
         unsafe sc_io::sc_io_wake(self.p);
     }
-    /// Block up to `timeout_ms` (< 0: no limit) and write up to `out.len() / 3` events (at most
-    /// EVENTS_MAX) into `out`, three values each: the descriptor, its ready bits, and the interest bits
-    /// the backend dropped. The count; 0 on timeout or a wake.
+    /// Blocks up to `timeout_ms` (`< 0` = infinite), writing `(fd, ready, dropped)` triples into
+    /// `out` and returning the event count (`0` on timeout or wakeup).
+    ///
+    /// Errors: Returns [`IoError`] on poll failure.
     pub fn wait(self: &mut Poller, out: []mut i32, timeout_ms: i32) Result<usize, IoError> {
         let max = (out.len() / 3).min(EVENTS_MAX as usize) as i32;
-        // Bounded by the signals that interrupt the call.
         loop {
             let n = unsafe sc_io::sc_io_wait(self.p, out.as_mut_ptr(), max, timeout_ms);
             if n >= 0 {

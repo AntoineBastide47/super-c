@@ -1,25 +1,22 @@
-// The arm64 assembler and disassembler for one instruction in GNU syntax, both from the instruction
-// table (`a64tab`). The assembler tries each row of the mnemonic in table order and takes the first
-// whose operands parse and encode; an operand that names a symbol or a label leaves its field 0 and
-// records a fixup the caller resolves. The disassembler prints the first row a word matches.
+// Table-driven ARM64 single-instruction GNU-syntax assembler and disassembler backed by `a64tab`.
+// Assembly tries each table row for a mnemonic in order and accepts the first whose operands parse and encode.
+// Symbolic or label operands leave their bitfield zero and populate `Fix` for the caller to resolve.
 import target::a64 as a;
 import target::a64tab as t;
 import target::table as tgt;
 import ast::ast as ast;
 
-/// A symbol or label an instruction names: the relocation kind (`a::R_*`, or a `FX_*` kind only a
-/// local label resolves), the name as written and the addend.
+/// Pending symbol or local-label fixup emitted when assembling an instruction.
 pub(package) struct Fix {
-    pub(package) kind: u8,
+    pub(package) kind: u8, /// `a::R_*` relocation kind, `FX_NONE`, or same-section `FX_*`
     pub(package) name: String,
     pub(package) addend: i64,
 }
 
 pub(package) const FX_NONE: u8 = 0;
-/// A conditional branch, compare and branch, or test and branch: a label of the same section only.
-pub(package) const FX_B19: u8 = 100;
-pub(package) const FX_B14: u8 = 101;
-pub(package) const FX_ADR: u8 = 102;
+pub(package) const FX_B19: u8 = 100; /// local-section `b.cond` / `cbz` / `cbnz`
+pub(package) const FX_B14: u8 = 101; /// local-section `tbz` / `tbnz`
+pub(package) const FX_ADR: u8 = 102; /// local-section `adr`
 
 extend Fix {
     pub(package) fn new() Fix {
@@ -51,18 +48,17 @@ const ARR_NAMES: [str<'static>; 8] = ["8b", "16b", "4h", "8h", "2s", "4s", "1d",
 const ELEM: [str<'static>; 5] = ["b", "h", "s", "d", "q"];
 const ZR_SP: [str<'static>; 4] = ["wzr", "xzr", "wsp", "sp"];
 
-/// The name of condition `c`.
 pub(package) const fn cond_name(c: u32) str<'static> {
     let n: []str<'static> = COND_NAMES;
     return n[c as usize & 15];
 }
 
-// System registers by name: o0:op1:CRn:CRm:op2 (o0 is op0 - 2).
 struct SysReg {
     pub(package) name: str<'static>,
     pub(package) enc: u32,
 }
 
+// Encode system register coordinates as `o0:op1:CRn:CRm:op2` where `o0 = op0 - 2`.
 const fn sr(op0: u32, op1: u32, crn: u32, crm: u32, op2: u32) u32 {
     return op0 - 2 << 14 | op1 << 11 | crn << 7 | crm << 3 | op2;
 }
@@ -84,7 +80,6 @@ const SYSREGS: [SysReg; 14] = [
     SysReg { name: "dczid_el0", enc: sr(3, 3, 0, 0, 7) },
 ];
 
-// Barrier options by name (the CRm field).
 struct Named {
     pub(package) name: str<'static>,
     pub(package) v: u32,
@@ -105,7 +100,6 @@ const BARRIERS: [Named; 12] = [
     Named { name: "oshld", v: 1 },
 ];
 
-// SVE predicate patterns.
 const PATTERNS: [Named; 17] = [
     Named { name: "pow2", v: 0 },
     Named { name: "vl1", v: 1 },
@@ -126,9 +120,6 @@ const PATTERNS: [Named; 17] = [
     Named { name: "all", v: 31 },
 ];
 
-// ---- Lexing ----
-
-// Whether `s` equals `w` with ASCII case ignored.
 const fn eq_nocase(s: str, w: str) bool {
     if s.len() != w.len() {
         return false;
@@ -145,7 +136,6 @@ const fn is_ident(c: u8, first: bool) bool {
     return tgt::asm_is_ident(c, first, false);
 }
 
-// Whether the next byte after spaces is `c`.
 const fn peek(s: str, i: usize, c: u8) bool {
     let mut j = i;
     tgt::asm_ws(s, &mut j);
@@ -160,10 +150,6 @@ const fn number(s: str, i: &mut usize, out: &mut i64) bool {
     return tgt::asm_int(s, i, out, true, true, true, true, false);
 }
 
-// ---- Registers ----
-
-// The register named `w`: its letter (lowercase: x w b h s d q v z p), its number (31 for xzr, wzr,
-// sp and wsp; 32 + n for pn<n>), and whether it is sp or wsp; letter 0 when `w` names none.
 const fn reg_name(w: str, l: &mut u8, n: &mut i64, sp: &mut bool) {
     *l = 0;
     *sp = false;
@@ -229,9 +215,8 @@ const fn reg_name(w: str, l: &mut u8, n: &mut i64, sp: &mut bool) {
     };
 }
 
-// A register token at `*i`: its name, then an optional `.T` suffix (`arr`: the arrangement or element
-// code: 0..7 the vector arrangements, 10 + log2 bytes an element) and an optional `/z` or `/m` (`pq`
-// 1 or 2).
+// Parsed register token: `n` is 31 for zr/sp and `32 + k` for `pn<k>`; `arr` is 0..7 (`ARR_NAMES`)
+// or `10 + log2(bytes)` for a single element (-1 if absent); `pq` is 1 (`/z`), 2 (`/m`), or 0.
 struct Reg {
     pub(package) l: u8,
     pub(package) n: i64,
@@ -243,7 +228,6 @@ struct Reg {
 const fn reg(s: str, i: &mut usize, r: &mut Reg) bool {
     let mut j = *i;
     let w = word(s, &mut j);
-    // `word` stops at no dot only when the token holds none: split the suffix off.
     let dot = w.find_byte(b'.');
     let name = if dot >= 0 {
         w.slice(0, dot as usize)
@@ -291,21 +275,17 @@ const fn reg(s: str, i: &mut usize, r: &mut Reg) bool {
     return true;
 }
 
-// ---- Parsing operands ----
-
-// What the sized operands say about the variant: the general register width (0 w, 1 x), the float
-// register size (log2 of bytes), the vector arrangement, the SVE element; -1 when no operand says.
+// Variant-selecting constraints inferred from sized operands (-1 means unconstrained).
 struct Facts {
     pub(package) gw: i32,
     pub(package) fs: i32,
     pub(package) arr: i32,
     pub(package) ze: i32,
-    pub(package) rmx: i32, // the width K::RMX's register has
-    pub(package) rtb: i32, // the width K::RTB's register has
-    pub(package) felem: i32, // the element K::FELEM's register has
+    pub(package) rmx: i32,
+    pub(package) rtb: i32,
+    pub(package) felem: i32,
 }
 
-// Set fact `f` to `v`; false when it holds another value.
 const fn agree(f: &mut i32, v: i32) bool {
     if *f >= 0 && *f != v {
         return false;
@@ -314,7 +294,6 @@ const fn agree(f: &mut i32, v: i32) bool {
     return true;
 }
 
-// The letter of float size `fs` (log2 of bytes).
 const fn fs_of(l: u8) i32 {
     return switch l {
         b'b' => 0,
@@ -326,7 +305,6 @@ const fn fs_of(l: u8) i32 {
     };
 }
 
-// Parse a register of class `c` into `*v`.
 const fn parse_reg(s: str, i: &mut usize, c: u8, v: &mut i64, f: &mut Facts) bool {
     let mut r = Reg { l: 0, n: 0, sp: false, arr: -1, pq: 0 };
     if !reg(s, i, &mut r) || r.pq != 0 {
@@ -357,7 +335,6 @@ const fn parse_reg(s: str, i: &mut usize, c: u8, v: &mut i64, f: &mut Facts) boo
     };
 }
 
-// A vector register's element `Vn.T[i]` of lane letter `want` at `*i`: the register and the index.
 const fn parse_elem(s: str, i: &mut usize, want: u8, n: &mut i64, idx: &mut i64) bool {
     let mut r = Reg { l: 0, n: 0, sp: false, arr: -1, pq: 0 };
     let mut j = *i;
@@ -372,8 +349,6 @@ const fn parse_elem(s: str, i: &mut usize, want: u8, n: &mut i64, idx: &mut i64)
     return true;
 }
 
-// A register list `{ Vt.T, .. }` of `n` registers, arrangement `arr` (an `ARR_NAMES` index, or `10 +` a
-// lane letter's size for a single lane), consecutive modulo 32, at `*i`: its first register.
 const fn parse_list(s: str, i: &mut usize, n: u32, arr: i32, first: &mut i64) bool {
     let mut j = *i;
     if !tgt::asm_eat(s, &mut j, b'{') {
@@ -401,9 +376,6 @@ const fn parse_list(s: str, i: &mut usize, n: u32, arr: i32, first: &mut i64) bo
     return true;
 }
 
-// A symbol reference with its relocation specifier at `*i`: `:spec:name`, `name@SPEC`, `name`, each
-// with an optional `+ n` or `- n`; `kind` gets the relocation the operand role `role` and the
-// specifier select (FX_NONE for a plain name), `name` and `addend` the rest.
 fn sym_ref(s: str, i: &mut usize, role: u8, fx: &mut Fix) bool {
     let mut j = *i;
     tgt::asm_ws(s, &mut j);
@@ -424,7 +396,6 @@ fn sym_ref(s: str, i: &mut usize, role: u8, fx: &mut Fix) bool {
         j = e + 1;
     }
     let ns = j;
-    // A numeric local label: `1f`, `1b`.
     while j < s.len() && s.byte_at(j) >= b'0' && s.byte_at(j) <= b'9' {
         j += 1;
     }
@@ -474,21 +445,18 @@ fn sym_ref(s: str, i: &mut usize, role: u8, fx: &mut Fix) bool {
     return true;
 }
 
-// Operand roles a symbol reference takes.
 struct Role {}
 
 extend Role {
-    pub(package) const BRANCH: u8 = 1; // b, bl
+    pub(package) const BRANCH: u8 = 1;
     pub(package) const B19: u8 = 2;
     pub(package) const B14: u8 = 3;
     pub(package) const ADR: u8 = 4;
     pub(package) const ADRP: u8 = 5;
-    pub(package) const LO12: u8 = 6; // add #imm
-    pub(package) const LDST: u8 = 7; // a load or store offset
+    pub(package) const LO12: u8 = 6;
+    pub(package) const LDST: u8 = 7;
 }
 
-// The relocation of a reference in role `role` with specifier `spec` (empty: none), 0xFF when the pair
-// has none.
 const fn reloc_kind(role: u8, spec: str) u8 {
     let none = spec.len() == 0;
     return switch role {
@@ -545,14 +513,12 @@ const fn reloc_kind(role: u8, spec: str) u8 {
     };
 }
 
-// A label operand: a number (a byte offset from the instruction) or a reference in role `role`.
 fn label(s: str, i: &mut usize, role: u8, v: &mut i64, fx: &mut Fix) bool {
     let mut j = *i;
     if peek(s, j, b'#') && number(s, &mut j, v) {
         *i = j;
         return true;
     }
-    // `.+n`, `.-n`: n bytes from the instruction.
     tgt::asm_ws(s, &mut j);
     if j + 1 < s.len() && s.byte_at(j) == b'.' && (s.byte_at(j + 1) == b'+' || s.byte_at(j + 1) == b'-') {
         j += 1;
@@ -565,7 +531,6 @@ fn label(s: str, i: &mut usize, role: u8, v: &mut i64, fx: &mut Fix) bool {
     return sym_ref(s, i, role, fx);
 }
 
-// An optional `, <shift> #n` (`ext`: the extend names too) after the operands parsed so far.
 const fn shift_opt(s: str, i: &mut usize, names: []str<'static>, ty: &mut i64, amt: &mut i64, need_amt: bool) bool {
     let mut j = *i;
     if !tgt::asm_eat(s, &mut j, b',') {
@@ -589,7 +554,6 @@ const fn shift_opt(s: str, i: &mut usize, names: []str<'static>, ty: &mut i64, a
     return false;
 }
 
-// The named value of `w` in `t`, -1 when none.
 const fn named(t: []Named, w: str) i64 {
     for k in 0..t.len() {
         if eq_nocase(w, t[k].name) {
@@ -599,7 +563,6 @@ const fn named(t: []Named, w: str) i64 {
     return -1;
 }
 
-// `[base` with base an x register or sp: the base number.
 const fn mem_open(s: str, i: &mut usize, base: &mut i64) bool {
     if !tgt::asm_eat(s, i, b'[') {
         return false;
@@ -612,7 +575,6 @@ const fn mem_open(s: str, i: &mut usize, base: &mut i64) bool {
     return true;
 }
 
-// The float value of FMOV immediate `imm8` as an f64.
 pub(package) const fn fp8_value(imm8: u32) f64 {
     let sign = imm8 >> 7 & 1;
     let b = imm8 >> 6 & 1;
@@ -634,7 +596,6 @@ pub(package) const fn fp8_value(imm8: u32) f64 {
     return v;
 }
 
-// A float literal at `*i` (`#1.5`, `#-0.25`, `#2`): its value.
 const fn float_lit(s: str, i: &mut usize, out: &mut f64) bool {
     let mut j = *i;
     tgt::asm_ws(s, &mut j);
@@ -659,7 +620,6 @@ const fn float_lit(s: str, i: &mut usize, out: &mut f64) bool {
     }
 }
 
-// Parse operand kind `k` of row `r` at `*i` into `v[at..]`.
 fn parse_kind(r: t::Row, k: u8, s: str, i: &mut usize, v: &mut t::Vals, at: usize, f: &mut Facts, fx: &mut Fix) bool {
     if t::is_reg(k) {
         return parse_reg(s, i, t::reg_class(k), &mut v[at], f);
@@ -670,7 +630,6 @@ fn parse_kind(r: t::Row, k: u8, s: str, i: &mut usize, v: &mut t::Vals, at: usiz
             let mut j = *i;
             if number(s, &mut j, &mut v[at]) {
                 *i = j;
-                // An immediate that takes the shifted field: a multiple of 4096 past 12 bits.
                 if v[at] > 4095 && (v[at] & 0xFFF) == 0 {
                     v[at] >>= 12;
                     v[at + 1] = 1;
@@ -744,7 +703,6 @@ fn parse_kind(r: t::Row, k: u8, s: str, i: &mut usize, v: &mut t::Vals, at: usiz
             return ok;
         },
         t::K::EXT => {
-            // `lsl #n` or nothing (10): the extend of the operation's own width, which `fix_kinds` sets.
             let mut opt: i64 = 10;
             let mut amt: i64 = 0;
             let ex: []str<'static> = EXT_NAMES;
@@ -886,12 +844,10 @@ fn parse_kind(r: t::Row, k: u8, s: str, i: &mut usize, v: &mut t::Vals, at: usiz
             if opt < 0 {
                 opt = 3;
             }
-            // The register's width: x with lsl and sxtx, w with uxtw and sxtw.
             if (opt == 3 || opt == 7) != (r0.l == b'x') {
                 return false;
             }
             v[at + 2] = opt;
-            // The amount, when written, is 0 or the access size; the caller checks it (`shift`).
             v[at + 3] = amt;
             return tgt::asm_eat(s, i, b']');
         },
@@ -1010,7 +966,6 @@ fn parse_kind(r: t::Row, k: u8, s: str, i: &mut usize, v: &mut t::Vals, at: usiz
             return number(s, i, &mut v[at]);
         },
         t::K::V1QD => {
-            // `v<n>.1q`: no arrangement of the others' list.
             tgt::asm_ws(s, i);
             let mut j = *i;
             let w = word(s, &mut j);
@@ -1159,7 +1114,6 @@ fn parse_kind(r: t::Row, k: u8, s: str, i: &mut usize, v: &mut t::Vals, at: usiz
                 return false;
             }
             if tgt::asm_eat(s, i, b',') {
-                // The offset repeats the array's (K::ZAARR, before this operand).
                 let mut n: i64 = 0;
                 if !number(s, i, &mut n) || n != v[at - 1] || !tgt::asm_eat(s, i, b',') || !eq_nocase(word(s, i), "mul") || !eq_nocase(
                     word(s, i),
@@ -1304,7 +1258,6 @@ fn parse_kind(r: t::Row, k: u8, s: str, i: &mut usize, v: &mut t::Vals, at: usiz
     }
 }
 
-// The condition named `w` (`cs` and `cc` too), -1 when none.
 const fn cond_of(w: str) i64 {
     if eq_nocase(w, "cs") {
         return 2;
@@ -1321,7 +1274,6 @@ const fn cond_of(w: str) i64 {
     return -1;
 }
 
-// The encoding of system register `w`: a name or `s<op0>_<op1>_c<n>_c<m>_<op2>`; -1 when none.
 const fn sysreg_of(w: str) i64 {
     let t0: []SysReg = SYSREGS;
     for k in 0..t0.len() {
@@ -1348,7 +1300,7 @@ const fn sysreg_of(w: str) i64 {
         if j == st {
             return -1;
         }
-        parts[p] = n; // p < 5: the loop's bound
+        parts[p] = n;
         p += 1;
         if j < w.len() {
             if w.byte_at(j) != b'_' {
@@ -1363,8 +1315,6 @@ const fn sysreg_of(w: str) i64 {
     return sr(parts[0] as u32, parts[1] as u32, parts[2] as u32, parts[3] as u32, parts[4] as u32);
 }
 
-// A ZA tile name `za<n>.<T>` (`slice`: `za<n>h.<T>` or `za<n>v.<T>`, the direction in bit 4 of
-// `tile`): the tile and its element (log2 of bytes).
 const fn za_tile(w: str, tile: &mut i64, el: &mut i32, slice: bool) bool {
     if w.len() < 5 || !eq_nocase(w.slice(0, 2), "za") {
         return false;
@@ -1400,7 +1350,6 @@ const fn za_tile(w: str, tile: &mut i64, el: &mut i32, slice: bool) bool {
     return true;
 }
 
-// The variant of row `r` the facts give; 0xFF when they give none of its values.
 const fn q_of(r: t::Row, f: &Facts) u32 {
     let ftq = switch f.fs {
         2 => 0i32,
@@ -1449,8 +1398,8 @@ const fn q_of(r: t::Row, f: &Facts) u32 {
     return q as u32;
 }
 
-/// Assemble the instruction `text` (mnemonic and operands, no label or comment) into `out`; `fx` gets
-/// the symbol it names, if any. False with `err` set when it does not assemble.
+/// Assemble a single GNU-syntax instruction (no label or comment) into `out` and `fx`.
+/// Returns false with `err` set when no table row matches.
 pub(package) fn assemble(text: str, out: &mut u32, fx: &mut Fix, err: &mut String) bool {
     let mut i: usize = 0;
     let mn0 = word(text, &mut i);
@@ -1492,7 +1441,6 @@ pub(package) fn assemble(text: str, out: &mut u32, fx: &mut Fix, err: &mut Strin
                 at += 1;
                 continue;
             }
-            // Kinds that start with their own comma or may be absent.
             let own = k == t::K::LSH || k == t::K::ASH || k == t::K::EXT || k == t::K::PAT || k == t::K::MULVL;
             if nt > 0 && !own {
                 if !tgt::asm_eat(text, &mut j, b',') {
@@ -1530,8 +1478,7 @@ pub(package) fn assemble(text: str, out: &mut u32, fx: &mut Fix, err: &mut Strin
     return false;
 }
 
-// Settle what one operand's value depends on another's: an extend's default option and its register
-// width, a register offset's amount, a test bit's register width, an across-lanes result size.
+// Resolve cross-operand defaults and constraints (`v[at] == 10` marks omitted/`lsl` extend; `MREG` shift encodes the S bit).
 const fn fix_kinds(r: t::Row, q: u32, v: &mut t::Vals, f: &Facts) bool {
     let x = t::is64(r.q, q);
     let mut at: usize = 0;
@@ -1541,7 +1488,6 @@ const fn fix_kinds(r: t::Row, q: u32, v: &mut t::Vals, f: &Facts) bool {
             break;
         }
         if k == t::K::EXT {
-            // `lsl` or nothing: uxtx (uxtw for a 32-bit form), which the register's width must match.
             if v[at] == 10 {
                 v[at] = ast::pick(x, 3i64, 2i64);
             }
@@ -1551,7 +1497,6 @@ const fn fix_kinds(r: t::Row, q: u32, v: &mut t::Vals, f: &Facts) bool {
             }
         }
         if k == t::K::MREG {
-            // The S bit: an amount written that is the access size (also `#0` of a byte access).
             let sc = t::ldst_scale(r.bits | t::qbits(r.q, q)) as i64;
             let amt = v[at + 3];
             if amt >= 0 && amt != sc && amt != 0 {
@@ -1592,9 +1537,6 @@ const fn fix_kinds(r: t::Row, q: u32, v: &mut t::Vals, f: &Facts) bool {
     return true;
 }
 
-// ---- Printing ----
-
-// The name of register `n` of class `c` under row `r`'s variant `q`.
 fn reg_text(o: &mut String, c: u8, n: i64, r: t::Row, q: u32) {
     let x = t::is64(r.q, q);
     switch c {
@@ -1659,7 +1601,6 @@ fn gpr_text(o: &mut String, n: i64, wide: bool, sp: bool) {
     o.push_i64(n);
 }
 
-// `#v` in decimal below 4096 in magnitude, else in hexadecimal.
 fn imm_text(o: &mut String, v: i64) {
     o.push_byte(b'#');
     if v > -4096 && v < 4096 {
@@ -1675,8 +1616,7 @@ fn imm_text(o: &mut String, v: i64) {
     o.push_hex(v as u64, false);
 }
 
-/// Disassemble word `w` into `out` (mnemonic and operands); false (and `.inst 0x..`) when no row
-/// matches.
+/// Disassemble `w` into `out`; on miss writes `.inst 0x...` and returns false.
 pub(package) fn disassemble(w: u32, out: &mut String) bool {
     let mut ri: u32 = 0;
     let mut q: u32 = 0;
@@ -1691,13 +1631,11 @@ pub(package) fn disassemble(w: u32, out: &mut String) bool {
     return true;
 }
 
-/// The text of row `r` with variant `q` and operand values `v`.
 pub(package) fn print_row(r: t::Row, q: u32, v: &t::Vals, o: &mut String) {
     o.push_str(r.mn);
     let x = t::is64(r.q, q);
     let mut at: usize = 0;
     let mut first = true;
-    // Whether an sp-capable operand is sp (an extend then prints as lsl).
     let mut has_sp = false;
     for oi in 0..6u32 {
         let k = t::kind_at(r.ops, oi);
@@ -1799,7 +1737,6 @@ fn print_kind(r: t::Row, q: u32, x: bool, k: u8, v: &t::Vals, at: usize, has_sp:
             }
         },
         t::K::RMX => {
-            // The extend option follows: x for uxtx and sxtx.
             let opt = v[at + 1];
             gpr_text(o, a, (opt & 3) == 3, false);
         },
@@ -1811,7 +1748,6 @@ fn print_kind(r: t::Row, q: u32, x: bool, k: u8, v: &t::Vals, at: usize, has_sp:
         t::K::FZERO => o.push_str("#0.0"),
         t::K::L26 | t::K::L19 | t::K::L14 | t::K::ADR | t::K::ADRP => o.format_into("#{}", a),
         t::K::RTB => {
-            // The tested bit follows.
             gpr_text(o, a, v[at + 1] >= 32, false);
         },
         t::K::MU12 | t::K::MS9 | t::K::MP7 => {
@@ -1970,7 +1906,6 @@ fn print_kind(r: t::Row, q: u32, x: bool, k: u8, v: &t::Vals, at: usize, has_sp:
             o.push_byte(b'}');
         },
         t::K::PAT => {
-            // `all` is written when a multiplier follows it (K::MULVL, the next value).
             let mul = t::kind_at(r.ops, 2) == t::K::MULVL && v[at + 1] != 1;
             if a != 31 || mul {
                 let p: []Named = PATTERNS;

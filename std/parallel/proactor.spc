@@ -1,7 +1,6 @@
-// Completion-based I/O proactor: per-worker `io_uring` rings on Linux (with automatic fallback to
-// `epoll`) and native IOCP overlapped completion on Windows. Consumed by `std::parallel::io` and
-// `std::net`; lives inside `std::parallel` so `loader::runtime_path` omits preemption ticks and
-// mid-cleanup cancellation edges across ring operations and park hand-offs.
+// Completion-based I/O proactor: per-worker `io_uring` rings on Linux (falling back to `epoll`)
+// and IOCP overlapped completions on Windows. Lives under `std::parallel` so the runtime omits
+// preemption ticks and mid-cleanup cancellation edges across ring submissions and park hand-offs.
 
 import atomic;
 import sc_runtime;
@@ -26,21 +25,27 @@ import std::platform::path as ppath;
 /// Active I/O backend capabilities discovered at runtime.
 @derive(Copy, Eq)
 pub struct IoCaps {
+    /// Whether each scheduler worker owns a dedicated completion ring.
     pub per_worker_rings: bool,
+    /// Whether file operations run natively through the completion backend.
     pub async_files: bool,
+    /// Whether multishot accept and receive operations are supported.
     pub multishot: bool,
+    /// Whether kernel-managed provided buffer rings are supported.
     pub buf_ring: bool,
+    /// Whether pre-registered fixed buffers are supported.
     pub fixed_buffers: bool,
+    /// Whether pre-registered fixed file descriptor tables are supported.
     pub fixed_files: bool,
+    /// Whether zero-copy socket send (`IORING_OP_SEND_ZC`) is supported.
     pub send_zc: bool,
+    /// Whether asynchronous `splice` is supported.
     pub splice: bool,
+    /// Whether `IORING_SETUP_SINGLE_ISSUER` is enabled on worker rings.
     pub single_issuer: bool,
+    /// Whether `IORING_SETUP_DEFER_TASKRUN` is enabled on worker rings.
     pub defer_taskrun: bool,
 }
-
-// ==========================================================================================================
-// Linux: per-worker `io_uring` completion rings integrated with the M:N scheduler
-// ==========================================================================================================
 
 @platform(linux)
 extern "C" "sys/socket.h" {
@@ -58,7 +63,6 @@ const RING_CQ_ENTRIES: u32 = 1024;
 @platform(linux)
 const RING_BATCH_FLUSH: u32 = 8;
 
-// Reserved `user_data` encodings (aligned pointers have low 2 bits == 0).
 @platform(linux)
 const UD_WAKE: u64 = 1;
 @platform(linux)
@@ -68,7 +72,6 @@ const UD_BATCH_TAG: u64 = 3;
 @platform(linux)
 const UD_TAG_MASK: u64 = 3;
 
-// `UringOp.state` values (written exclusively by the owning worker thread).
 @platform(linux)
 const OP_NEW: i32 = 0;
 @platform(linux)
@@ -78,7 +81,6 @@ const OP_DONE: i32 = 2;
 @platform(linux)
 const OP_CANCELLED: i32 = 3;
 
-// Probe cache: 0 = unprobed, 1 = unavailable / forced epoll, 2 = io_uring active.
 @platform(linux)
 static mut G_URING_PROBE_STATE: i32 = 0;
 @platform(linux)
@@ -90,13 +92,9 @@ static mut G_PROACTOR_STOPPING: i32 = 0;
 @platform(linux)
 static mut G_ACTIVE_RINGS: i32 = 0;
 
-// Per-worker ring pointers indexed by worker index (`sc_rt_widx_get()`).
 @platform(linux)
 static mut G_WRINGS: [*mut WorkerRing; MAX_WRINGS] = [[0] = null as *mut WorkerRing];
 
-/// Stack-pinned single-shot `io_uring` operation record. Lives in the waiting coroutine's frame;
-/// the coroutine never returns from its wait until the kernel has posted its CQE and the owning
-/// worker has unlinked it.
 @platform(linux)
 @no_const
 struct UringOp {
@@ -112,12 +110,11 @@ struct UringOp {
     pub got_notif: u8,
     pub pad0: u8,
     pub sqe: sc_uring::IoUringSqe,
-    pub cnext: usize, // lock-free MPSC cancel/disarm stack link
+    pub cnext: usize,
     pub anext: *mut UringOp,
     pub aprev: *mut UringOp,
 }
 
-/// One slot in a multi-op `IoBatch` submission.
 @platform(linux)
 @no_const
 struct BatchSlot {
@@ -125,8 +122,6 @@ struct BatchSlot {
     pub index: usize,
 }
 
-/// Stack-pinned batch wait record: submits `total` SQEs in one worker commit and wakes once when
-/// all `total` CQEs arrive.
 @platform(linux)
 @no_const
 struct BatchWait {
@@ -152,8 +147,8 @@ struct WorkerRing {
     pub ring: sc_uring::Uring,
     pub inflight: usize,
     pub active_head: *mut UringOp,
-    pub cancel_head: usize, // atomic lock-free MPSC stack of `*mut UringOp`
-    pub bcancel_head: usize, // atomic lock-free MPSC stack of `*mut BatchWait`
+    pub cancel_head: usize,
+    pub bcancel_head: usize,
     pub close_spin: i32,
     pub close_overflow: i32,
     pub close_n: usize,
@@ -200,21 +195,25 @@ fn probe_uring_once() u32 {
     return 0;
 }
 
+/// Returns whether per-worker `io_uring` rings are active.
 @platform(linux)
 pub fn uring_active() bool {
     return probe_uring_once() != 0;
 }
 
+/// Returns the probed `io_uring` capability bitmask.
 @platform(linux)
 pub fn uring_caps() u32 {
     return probe_uring_once();
 }
 
+/// Returns whether Windows IOCP completion I/O is active (`false` on Linux).
 @platform(linux)
 pub fn iocp_active() bool {
     return false;
 }
 
+/// Returns the name of the active I/O backend (`"io_uring"` or `"epoll"`).
 @platform(linux)
 pub fn backend_name() str<'static> {
     if uring_active() {
@@ -223,6 +222,7 @@ pub fn backend_name() str<'static> {
     return "epoll";
 }
 
+/// Returns the runtime capability set for the active Linux I/O backend.
 @platform(linux)
 pub fn capabilities() IoCaps {
     let c = probe_uring_once();
@@ -241,7 +241,6 @@ pub fn capabilities() IoCaps {
     };
 }
 
-// Acquire an SQE on `wr.ring`, flushing pending SQEs (and reaping CQEs on overflow) if full.
 @platform(linux)
 unsafe fn wr_get_sqe(wr: *mut WorkerRing) *mut sc_uring::IoUringSqe {
     let sqe = sc_uring::sc_uring_get_sqe(&mut (*wr).ring);
@@ -258,7 +257,6 @@ unsafe fn wr_get_sqe(wr: *mut WorkerRing) *mut sc_uring::IoUringSqe {
     return sc_uring::sc_uring_get_sqe(&mut (*wr).ring);
 }
 
-// Arm the `eventfd` poll SQE on `wr` so cross-thread wakes interrupt `io_uring_enter`.
 @platform(linux)
 unsafe fn wr_arm_wake(wr: *mut WorkerRing) {
     if (*wr).ring.wake_armed != 0 {
@@ -340,8 +338,6 @@ unsafe fn wr_submit_cancel_fd(wr: *mut WorkerRing, fd: i32) {
 
 @platform(linux)
 unsafe fn wr_submit_cancel_all(wr: *mut WorkerRing) {
-    // Cancel all in-flight ops (including batches) on kernels supporting ANY (5.19+), plus
-    // explicitly cancel each tracked single-shot op for Linux 5.5-5.18 compatibility.
     if ((*wr).ring.caps & sc_uring::CAP_COOP_TASKRUN) != 0 {
         let sqe = wr_get_sqe(wr);
         if sqe != null {
@@ -364,7 +360,6 @@ unsafe fn wr_submit_cancel_all(wr: *mut WorkerRing) {
 @platform(linux)
 unsafe fn wr_drain_cancels(wr: *mut WorkerRing) bool {
     let mut woke = false;
-    // Drain single-shot op disarms.
     let raw = atomic::swap_usize(&mut (*wr).cancel_head, 0, 4);
     let mut cur = ptr::from_addr_mut::<UringOp>(raw);
     let mut need_flush = false;
@@ -382,7 +377,6 @@ unsafe fn wr_drain_cancels(wr: *mut WorkerRing) bool {
         }
         cur = nxt;
     }
-    // Drain batch disarms.
     let braw = atomic::swap_usize(&mut (*wr).bcancel_head, 0, 4);
     let mut bcur = ptr::from_addr_mut::<BatchWait>(braw);
     while bcur != null {
@@ -402,8 +396,6 @@ unsafe fn wr_drain_cancels(wr: *mut WorkerRing) bool {
         }
         bcur = nxt;
     }
-    // Drain fd-close cancel requests; flush cancel SQEs to the kernel BEFORE advancing
-    // `close_done_gen` so `close(fd)` never races ahead of `IORING_OP_ASYNC_CANCEL`.
     let mut close_target: u64 = 0;
     let mut have_close = false;
     if atomic::load_u64(&mut (*wr).close_req_gen, 1) != (*wr).close_done_gen {
@@ -600,7 +592,6 @@ fn uring_worker_exit(me: usize) {
     if wr == null {
         return;
     }
-    // Drain any remaining ops before unmapping the ring.
     if unsafe (*wr).inflight > 0 {
         unsafe wr_submit_cancel_all(wr);
         let mut spins: i32 = 0;
@@ -666,21 +657,21 @@ fn commit_uring_op(p: *mut void) {
     let op = p as *mut UringOp;
     let me = sc_runtime::sc_rt_widx_get();
     if me < 0 || unsafe atomic::load_i32(&mut G_PROACTOR_STOPPING, 4) != 0 {
-        unsafe (*op).result = -125; // -ECANCELED
+        unsafe (*op).result = -125;
         unsafe (*op).state = OP_DONE;
         let _ = unsafe runtime::wake_as((*op).co, (*op).token, runtime::WR_IO);
         return;
     }
     let wr = ensure_worker_ring(me as usize);
     if wr == null {
-        unsafe (*op).result = -38; // -ENOSYS
+        unsafe (*op).result = -38;
         unsafe (*op).state = OP_DONE;
         let _ = unsafe runtime::wake_as((*op).co, (*op).token, runtime::WR_IO);
         return;
     }
     let sqe = unsafe wr_get_sqe(wr);
     if sqe == null {
-        unsafe (*op).result = -11; // -EAGAIN
+        unsafe (*op).result = -11;
         unsafe (*op).state = OP_DONE;
         let _ = unsafe runtime::wake_as((*op).co, (*op).token, runtime::WR_IO);
         return;
@@ -724,8 +715,14 @@ fn commit_uring_disarm(p: *mut void) {
     unsafe runtime::wake_all_workers();
 }
 
-/// Submit one pre-filled SQE on the current coroutine's worker ring and park until completion,
-/// deadline, cancellation, or shutdown. Returns `(completed_by_io, cqe_res, cqe_flags)`.
+/// Submits one pre-filled `sqe` on the current worker's `io_uring` ring and parks until
+/// completion, `deadline`, cancellation, or shutdown.
+///
+/// Returns `(completed_by_io, cqe_res, cqe_flags)`. When `need_notif` is true, waits for both
+/// the data CQE and the zero-copy notification CQE.
+///
+/// Safety: Any pointers referenced inside `sqe` must remain valid until the kernel posts all
+/// expected CQEs (including cancellation settlement).
 @platform(linux)
 pub unsafe fn uring_submit_sqe(sqe: sc_uring::IoUringSqe, fd_note: i32, deadline: u64, need_notif: bool) (
     bool,
@@ -857,7 +854,12 @@ fn commit_uring_batch_disarm(p: *mut void) {
     unsafe runtime::wake_all_workers();
 }
 
-/// Submit `count` SQEs in one worker commit and park the calling coroutine once until all complete.
+/// Submits `count` SQEs in one worker commit and parks the current coroutine until all finish.
+///
+/// Returns `true` when executed via `io_uring`, writing each CQE result into `results[0..count]`.
+///
+/// Safety: `sqes` must point to `count` valid SQEs, `results` must point to `count` writable
+/// `i32` slots, and all buffers referenced by `sqes` must outlive the call.
 @platform(linux)
 pub unsafe fn uring_submit_batch(sqes: *const sc_uring::IoUringSqe, results: *mut i32, count: usize) bool {
     if count == 0 {
@@ -901,8 +903,6 @@ pub unsafe fn uring_submit_batch(sqes: *const sc_uring::IoUringSqe, results: *mu
     }
     return ok;
 }
-
-// High-level Linux `io_uring` operations used by `std::parallel::io` and `std::net`.
 
 @platform(linux)
 unsafe fn uring_rw_loop(
@@ -956,6 +956,9 @@ unsafe fn uring_rw_loop(
     }
 }
 
+/// Performs a completion-driven read of up to `len` bytes from `fd` at `offset` into `buf`.
+///
+/// Safety: `buf` must be writable for `len` bytes for the duration of the operation.
 @platform(linux)
 pub unsafe fn uring_read(fd: i32, buf: *mut u8, len: usize, offset: i64, deadline: u64) isize {
     return uring_rw_loop(
@@ -971,6 +974,9 @@ pub unsafe fn uring_read(fd: i32, buf: *mut u8, len: usize, offset: i64, deadlin
     );
 }
 
+/// Performs a completion-driven write of up to `len` bytes from `buf` to `fd` at `offset`.
+///
+/// Safety: `buf` must be readable for `len` bytes for the duration of the operation.
 @platform(linux)
 pub unsafe fn uring_write(fd: i32, buf: *const u8, len: usize, offset: i64, deadline: u64) isize {
     return uring_rw_loop(
@@ -986,11 +992,17 @@ pub unsafe fn uring_write(fd: i32, buf: *const u8, len: usize, offset: i64, dead
     );
 }
 
+/// Receives up to `len` bytes from socket `fd` into `buf` with `flags` via `io_uring`.
+///
+/// Safety: `buf` must be writable for `len` bytes for the duration of the operation.
 @platform(linux)
 pub unsafe fn uring_recv(fd: i32, buf: *mut u8, len: usize, flags: u32, deadline: u64) isize {
     return uring_rw_loop(sc_uring::IORING_OP_RECV, fd, (buf as usize) as u64, len, 0, flags, false, false, deadline);
 }
 
+/// Sends up to `len` bytes from `buf` on socket `fd` with `flags` via `io_uring`.
+///
+/// Safety: `buf` must be readable for `len` bytes for the duration of the operation.
 @platform(linux)
 pub unsafe fn uring_send(fd: i32, buf: *const u8, len: usize, flags: u32, deadline: u64) isize {
     return uring_rw_loop(
@@ -1006,6 +1018,9 @@ pub unsafe fn uring_send(fd: i32, buf: *const u8, len: usize, flags: u32, deadli
     );
 }
 
+/// Sends up to `len` bytes zero-copy (`IORING_OP_SEND_ZC`) from `buf` on socket `fd`.
+///
+/// Safety: `buf` must remain readable and unmodified until the kernel releases its DMA reference.
 @platform(linux)
 pub unsafe fn uring_send_zc(fd: i32, buf: *const u8, len: usize, flags: u32, deadline: u64) isize {
     if (probe_uring_once() & sc_uring::CAP_SEND_ZC) == 0 {
@@ -1024,6 +1039,9 @@ pub unsafe fn uring_send_zc(fd: i32, buf: *const u8, len: usize, flags: u32, dea
     );
 }
 
+/// Accepts a non-blocking connection on listening socket `lfd` via `io_uring`.
+///
+/// Safety: `lfd` must remain an open listening socket until the call returns.
 @platform(linux)
 pub unsafe fn uring_accept(lfd: i32, deadline: u64) i32 {
     loop {
@@ -1033,7 +1051,7 @@ pub unsafe fn uring_accept(lfd: i32, deadline: u64) i32 {
         sqe.op_flags = sc_uring::SOCK_NONBLOCK | sc_uring::SOCK_CLOEXEC;
         let (ok, res, _) = uring_submit_sqe(sqe, lfd, deadline, false);
         if !ok {
-            errno::set_errno(125); // ECANCELED
+            errno::set_errno(125);
             return -1;
         }
         if res == -4 {
@@ -1056,6 +1074,9 @@ pub unsafe fn uring_accept(lfd: i32, deadline: u64) i32 {
     }
 }
 
+/// Polls `fd` for readability (`write == false`) or writability (`write == true`) via `io_uring`.
+///
+/// Safety: `fd` must remain open until the call returns.
 @platform(linux)
 pub unsafe fn uring_poll(fd: i32, write: bool, deadline: u64) bool {
     loop {
@@ -1089,6 +1110,9 @@ pub unsafe fn uring_poll(fd: i32, write: bool, deadline: u64) bool {
     }
 }
 
+/// Performs a vectored read of `iovcnt` buffers from `fd` at `offset` via `io_uring`.
+///
+/// Safety: `iovs` must point to `iovcnt` valid `Iovec` entries whose buffers remain writable.
 @platform(linux)
 pub unsafe fn uring_readv(fd: i32, iovs: *const sc_uring::Iovec, iovcnt: u32, offset: i64) isize {
     let mut sqe = Reflect::zeroed::<sc_uring::IoUringSqe>();
@@ -1115,6 +1139,9 @@ pub unsafe fn uring_readv(fd: i32, iovs: *const sc_uring::Iovec, iovcnt: u32, of
     return res as isize;
 }
 
+/// Performs a vectored write of `iovcnt` buffers to `fd` at `offset` via `io_uring`.
+///
+/// Safety: `iovs` must point to `iovcnt` valid `Iovec` entries whose buffers remain readable.
 @platform(linux)
 pub unsafe fn uring_writev(fd: i32, iovs: *const sc_uring::Iovec, iovcnt: u32, offset: i64) isize {
     let mut sqe = Reflect::zeroed::<sc_uring::IoUringSqe>();
@@ -1141,6 +1168,9 @@ pub unsafe fn uring_writev(fd: i32, iovs: *const sc_uring::Iovec, iovcnt: u32, o
     return res as isize;
 }
 
+/// Opens `path_cstr` relative to `AT_FDCWD` via `IORING_OP_OPENAT`.
+///
+/// Safety: `path_cstr` must be a valid NUL-terminated path string until the call returns.
 @platform(linux)
 pub unsafe fn uring_openat(path_cstr: *const char, flags: u32, mode: u32) i32 {
     if (probe_uring_once() & sc_uring::CAP_OPENAT) == 0 || runtime::current() == null {
@@ -1164,6 +1194,9 @@ pub unsafe fn uring_openat(path_cstr: *const char, flags: u32, mode: u32) i32 {
     return res;
 }
 
+/// Closes `fd` asynchronously via `IORING_OP_CLOSE`.
+///
+/// Safety: `fd` must be owned by the caller and not concurrently closed elsewhere.
 @platform(linux)
 pub unsafe fn uring_close(fd: i32) i32 {
     if runtime::current() == null {
@@ -1183,6 +1216,9 @@ pub unsafe fn uring_close(fd: i32) i32 {
     return 0;
 }
 
+/// Flushes `fd` via `IORING_OP_FSYNC` (or `IORING_FSYNC_DATASYNC` when `datasync` is true).
+///
+/// Safety: `fd` must remain open until the call returns.
 @platform(linux)
 pub unsafe fn uring_fsync(fd: i32, datasync: bool) i32 {
     let mut sqe = Reflect::zeroed::<sc_uring::IoUringSqe>();
@@ -1205,6 +1241,9 @@ pub unsafe fn uring_fsync(fd: i32, datasync: bool) i32 {
     return 0;
 }
 
+/// Queries the byte size of `fd` via `IORING_OP_STATX`.
+///
+/// Safety: `fd` must remain open until the call returns.
 @platform(linux)
 pub unsafe fn uring_statx_size(fd: i32) i64 {
     if (probe_uring_once() & sc_uring::CAP_STATX) == 0 || runtime::current() == null {
@@ -1226,6 +1265,9 @@ pub unsafe fn uring_statx_size(fd: i32) i64 {
     return stx.stx_size as i64;
 }
 
+/// Splices up to `len` bytes between `fd_in` and `fd_out` via `IORING_OP_SPLICE`.
+///
+/// Safety: Both `fd_in` and `fd_out` must remain open until the call returns.
 @platform(linux)
 pub unsafe fn uring_splice(fd_in: i32, off_in: i64, fd_out: i32, off_out: i64, len: u32) isize {
     let mut sqe = Reflect::zeroed::<sc_uring::IoUringSqe>();
@@ -1253,7 +1295,7 @@ pub unsafe fn uring_splice(fd_in: i32, off_in: i64, fd_out: i32, off_out: i64, l
     return res as isize;
 }
 
-/// Cancel any in-flight `io_uring` operations on `fd` across all active worker rings before close.
+/// Cancels any in-flight `io_uring` operations referencing `fd` across all worker rings.
 @platform(linux)
 pub fn cancel_fd(fd: i32) {
     if unsafe atomic::load_i32(&mut G_ACTIVE_RINGS, 1) == 0 {
@@ -1317,8 +1359,6 @@ pub fn cancel_fd(fd: i32) {
             }
             spins = spins + 1;
         }
-        // Never leave a stale fd queued in `close_fds` after giving up, or a future socket
-        // reusing `fd` would be spuriously cancelled when worker `i` eventually drains.
         if uring_load_wr(i) != null && unsafe atomic::load_u64(&mut (*wr).close_done_gen, 1) < target {
             unsafe sc_runtime::sc_rt_spin_lock(&mut (*wr).close_spin);
             let cur_n = unsafe (*wr).close_n;
@@ -1337,7 +1377,7 @@ pub fn cancel_fd(fd: i32) {
     }
 }
 
-/// Cancel and settle all in-flight operations across every active per-worker `io_uring` ring.
+/// Cancels and settles all in-flight operations across every per-worker `io_uring` ring.
 @platform(linux)
 pub fn shutdown() {
     if unsafe atomic::load_i32(&mut G_ACTIVE_RINGS, 1) == 0 {
@@ -1355,10 +1395,6 @@ pub fn shutdown() {
     }
     unsafe atomic::store_i32(&mut G_PROACTOR_STOPPING, 0, 4);
 }
-
-// ==========================================================================================================
-// Windows: native IOCP overlapped completion proactor (sockets + files, zero FD_SETSIZE cap)
-// ==========================================================================================================
 
 @platform(windows)
 const IOCP_OP_RECV: i32 = 1;
@@ -1378,7 +1414,6 @@ const IOP_DONE: i32 = 2;
 @platform(windows)
 const IOP_CANCELLED: i32 = 3;
 
-// `ov` MUST remain field 0 (`@ordered`) so `entry.overlapped as *mut IocpOp` recovers the record.
 @platform(windows)
 @no_const
 @ordered
@@ -1393,7 +1428,7 @@ struct IocpOp {
     pub offset: u64,
     pub buf: *mut u8,
     pub len: u32,
-    pub state: i32, // atomic IOP_*
+    pub state: i32,
     pub co: *mut runtime::Coroutine,
     pub token: u32,
     pub ack: u32,
@@ -1405,22 +1440,24 @@ struct IocpOp {
 struct IocpEngine {
     pub port: *mut void,
     pub thread: *mut void,
-    pub stopping: i32, // atomic
-    pub inflight: i32, // atomic
+    pub stopping: i32,
+    pub inflight: i32,
 }
 
 @platform(windows)
-static mut G_IOCP_MODE: i32 = 0; // 0 = uninit, 1 = wsapoll fallback forced, 2 = iocp active
+static mut G_IOCP_MODE: i32 = 0;
 @platform(windows)
-static mut G_IOCP_STATE: i32 = 0; // 0 = off, 1 = starting, 2 = running, 3 = stopping
+static mut G_IOCP_STATE: i32 = 0;
 @platform(windows)
 static mut G_IOCP: *mut IocpEngine = null;
 
+/// Returns whether `io_uring` is active (`false` on Windows).
 @platform(windows)
 pub fn uring_active() bool {
     return false;
 }
 
+/// Returns whether Windows IOCP completion I/O is active.
 @platform(windows)
 pub fn iocp_active() bool {
     let mp = &mut unsafe G_IOCP_MODE;
@@ -1441,6 +1478,7 @@ pub fn iocp_active() bool {
     return true;
 }
 
+/// Returns the name of the active Windows I/O backend (`"iocp"` or `"poll"`).
 @platform(windows)
 pub fn backend_name() str<'static> {
     if iocp_active() {
@@ -1449,6 +1487,7 @@ pub fn backend_name() str<'static> {
     return "wsapoll";
 }
 
+/// Returns the runtime capability set for the active Windows I/O backend.
 @platform(windows)
 pub fn capabilities() IoCaps {
     let on = iocp_active();
@@ -1575,7 +1614,6 @@ fn commit_iocp_op(p: *mut void) {
         unsafe sc_iocp::sc_iocp_write_file((*op).handle, (*op).buf, (*op).len, (*op).offset, &mut (*op).ov)
     };
     if rc != 0 {
-        // Immediate error or immediate EOF: no completion packet was queued to IOCP.
         let _ = unsafe atomic::sub_i32(&mut (*eng).inflight, 1, 4);
         unsafe (*op).result = if rc == 1 {
             0
@@ -1656,16 +1694,25 @@ unsafe fn iocp_run_op(kind: i32, fd: i32, handle: *mut void, buf: *mut u8, len: 
     };
 }
 
+/// Receives up to `len` bytes from socket `fd` into `buf` via IOCP overlapped I/O.
+///
+/// Safety: `buf` must be writable for `len` bytes until the overlapped operation completes.
 @platform(windows)
 pub unsafe fn iocp_socket_read(fd: i32, buf: *mut u8, len: usize, deadline: u64) isize {
     return iocp_run_op(IOCP_OP_RECV, fd, null, buf, len, 0, deadline);
 }
 
+/// Sends up to `len` bytes from `buf` on socket `fd` via IOCP overlapped I/O.
+///
+/// Safety: `buf` must be readable for `len` bytes until the overlapped operation completes.
 @platform(windows)
 pub unsafe fn iocp_socket_write(fd: i32, buf: *const u8, len: usize, deadline: u64) isize {
     return iocp_run_op(IOCP_OP_SEND, fd, null, ptr::cast_mut::<u8>(buf), len, 0, deadline);
 }
 
+/// Opens `path` with `FILE_FLAG_OVERLAPPED` and associates the handle with the IOCP port.
+///
+/// Safety: Caller owns the returned Win32 `HANDLE` and must close it when done.
 @platform(windows)
 pub unsafe fn iocp_file_open(path: str, read: bool, write: bool, create: bool, truncate: bool) *mut void {
     let np = switch ppath::native(path, IoOp::Open) {
@@ -1684,16 +1731,23 @@ pub unsafe fn iocp_file_open(path: str, read: bool, write: bool, create: bool, t
     return h;
 }
 
+/// Reads up to `len` bytes from overlapped file handle `h` at `offset` into `buf` via IOCP.
+///
+/// Safety: `h` must be an IOCP-associated handle and `buf` must be writable for `len` bytes.
 @platform(windows)
 pub unsafe fn iocp_file_read_at(h: *mut void, offset: u64, buf: *mut u8, len: usize, deadline: u64) isize {
     return iocp_run_op(IOCP_OP_READ_FILE, -1, h, buf, len, offset, deadline);
 }
 
+/// Writes up to `len` bytes from `buf` to overlapped file handle `h` at `offset` via IOCP.
+///
+/// Safety: `h` must be an IOCP-associated handle and `buf` must be readable for `len` bytes.
 @platform(windows)
 pub unsafe fn iocp_file_write_at(h: *mut void, offset: u64, buf: *const u8, len: usize, deadline: u64) isize {
     return iocp_run_op(IOCP_OP_WRITE_FILE, -1, h, ptr::cast_mut::<u8>(buf), len, offset, deadline);
 }
 
+/// Cancels pending overlapped IOCP operations on `fd`.
 @platform(windows)
 pub fn cancel_fd(fd: i32) {
     if fd >= 0 && unsafe atomic::load_i32(&mut G_IOCP_STATE, 1) == 2 {
@@ -1701,6 +1755,7 @@ pub fn cancel_fd(fd: i32) {
     }
 }
 
+/// Stops the IOCP completion thread and drains pending operations.
 @platform(windows)
 pub fn shutdown() {
     let sp = &mut unsafe G_IOCP_STATE;
@@ -1718,35 +1773,37 @@ pub fn shutdown() {
     unsafe atomic::store_i32(sp, 0, 4);
 }
 
-// ==========================================================================================================
-// macOS, iOS, Android, WASI: capability queries and no-op proactor hooks (handled by kqueue/epoll/blocking)
-// ==========================================================================================================
-
+/// Returns whether `io_uring` is active (`false` on this platform).
 @platform(macos | ios | android | wasm)
 pub fn uring_active() bool {
     return false;
 }
 
+/// Returns whether Windows IOCP is active (`false` on this platform).
 @platform(macos | ios | android | wasm)
 pub fn iocp_active() bool {
     return false;
 }
 
+/// Returns the active I/O backend name (`"kqueue"`).
 @platform(macos | ios)
 pub fn backend_name() str<'static> {
     return "kqueue";
 }
 
+/// Returns the active I/O backend name (`"epoll"`).
 @platform(android)
 pub fn backend_name() str<'static> {
     return "epoll";
 }
 
+/// Returns the active I/O backend name (`"poll"`).
 @platform(wasm)
 pub fn backend_name() str<'static> {
     return "wasi";
 }
 
+/// Returns the runtime capability set for this platform (all proactor features false).
 @platform(macos | ios | android | wasm)
 pub fn capabilities() IoCaps {
     return IoCaps {
@@ -1763,8 +1820,10 @@ pub fn capabilities() IoCaps {
     };
 }
 
+/// Cancels in-flight proactor operations on `_fd` (no-op on readiness-only backends).
 @platform(macos | ios | android | wasm)
 pub fn cancel_fd(_fd: i32) {}
 
+/// Shuts down the proactor (no-op on readiness-only backends).
 @platform(macos | ios | android | wasm)
 pub fn shutdown() {}

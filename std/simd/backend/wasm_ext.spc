@@ -1,4 +1,5 @@
-// Extended WebAssembly SIMD128 entries (`@simd_impl`) for operations beyond the original 96 codes.
+// Extended WebAssembly SIMD128 and relaxed-SIMD `@simd_impl` lowerings for swizzle,
+// widening arithmetic, dot products, and opt-in approximate float operations.
 import std::cpu;
 import std::simd;
 import wasm_simd128 as *;
@@ -17,8 +18,6 @@ fn vec<T: SimdElement, const N: usize>(r: v128_t) Simd<T, N> {
     return x;
 }
 
-// ---- Swizzle2OrZero -----------------------------------------------------------------------------------
-
 @arch(wasm32)
 @simd_impl(simd::Op::Swizzle2OrZero, [cpu::Feature::Simd128])
 fn swizzle2_or_zero_i8x16(a: i8x16, b: i8x16, idx: u8x16) i8x16 {
@@ -36,8 +35,6 @@ fn swizzle2_or_zero_u8x16(a: u8x16, b: u8x16, idx: u8x16) u8x16 {
     let hi = wasm_i8x16_swizzle(reg(b), wasm_i8x16_sub(i, reg(u8x16::splat(16))));
     return vec::<u8, 16>(wasm_v128_or(lo, hi));
 }
-
-// ---- Widening add/mul ---------------------------------------------------------------------------------
 
 @arch(wasm32)
 @simd_impl(simd::Op::WidenAddLo, [cpu::Feature::Simd128])
@@ -183,8 +180,6 @@ fn widen_mul_hi_u32x4(a: u32x4, b: u32x4) u64x2 {
     return vec::<u64, 2>(wasm_u64x2_extmul_high_u32x4(reg(a), reg(b)));
 }
 
-// ---- Pairwise widen & dot -----------------------------------------------------------------------------
-
 @arch(wasm32)
 @simd_impl(simd::Op::PairwiseAddWiden, [cpu::Feature::Simd128])
 fn pairwise_add_widen_u8x16(a: u8x16) u16x8 {
@@ -202,8 +197,6 @@ fn pairwise_add_widen_u16x8(a: u16x8) u32x4 {
 fn pairwise_dot_i16x8(a: i16x8, b: i16x8) i32x4 {
     return vec::<i32, 4>(wasm_i32x4_dot_i16x8(reg(a), reg(b)));
 }
-
-// ---- Approx float & relaxed-SIMD ops ------------------------------------------------------------------
 
 @arch(wasm32)
 @simd_impl(simd::Op::ApproxMin, [cpu::Feature::Simd128])

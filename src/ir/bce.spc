@@ -1,17 +1,7 @@
-// Bounds-check elimination: a local, near-linear proof pass over one final elaborated CoreBody. It rewrites IN_BOUNDS / IN_RANGE_BOUNDS operations to their
-// PROVEN twins ONLY when the proof holds at the exact operation site; anything unknown, mutated,
-// called-past, joined-away, or over-limit keeps its check. The pass is the first client of the
-// Core fact service (`ir::facts`): the versions, generations, effects and integer facts come from
-// there; it never imports the C emitter.
-//
-// Fact model (dense, per body): a value fact is keyed by (local, version) (`fx::VKey`), and a
-// collection-length fact additionally by (place structure, heap generation, base generation). Facts
-// flow along edges into blocks with one forward predecessor, loop headers included (the header's
-// entry bumps everything the loop can write), which is enough for the canonical indexed loop: the
-// header's `index < length` branch fact reaches the loop body; an integer comparison's false edge
-// gives the negated fact (`!(a < b)` is `b <= a`: an early-return guard), and a proof chains
-// through up to two `x <= y` facts. The solved integer facts (intervals, strides) are the second
-// proof source.
+// Local bounds-check elimination (BCE) over one final elaborated `CoreBody`.
+// Rewrites `IN_BOUNDS`, `IN_RANGE_BOUNDS`, and `IN_BOUNDS_GROUP` intrinsics to their `*_PROVEN`
+// twins (and coalesces consecutive accesses into group checks) only when a proof holds at the
+// exact site using `ir::facts` versions, collection generations, branch guards, and integer intervals.
 import ast::ast as *;
 import lexer::token as tok;
 import lexer::token_type as tt;
@@ -25,13 +15,13 @@ import stdlib;
 import std::spec::arith as arith;
 import utils::opt_report as optr;
 
-// Retained-check reasons (report order).
+/// Retained-check reason indices into `BceStats.reasons` (report order).
 pub(package) const BR_UNKNOWN_INDEX: u8 = 0;
 pub(package) const BR_UNKNOWN_LENGTH: u8 = 1;
 pub(package) const BR_OVERFLOW_UNKNOWN: u8 = 2;
 pub(package) const BR_JOIN_LOST_FACT: u8 = 3;
 pub(package) const BR_RESOURCE_LIMIT: u8 = 4;
-pub(package) const BR_WIDENED: u8 = 5; // the index's interval was lost to loop-header widening
+pub(package) const BR_WIDENED: u8 = 5; /// index interval lost to loop-header widening
 pub(package) const BR_COUNT: usize = 6;
 
 pub(package) struct BceStats {
@@ -41,7 +31,7 @@ pub(package) struct BceStats {
     pub(package) ranges_removed: u32,
     pub(package) coalesced: u32,
     pub(package) folded: u32,
-    pub(package) sig_kept: u32, // calls the walk crossed without discarding collection facts (signature transparency)
+    pub(package) sig_kept: u32,
     pub(package) reasons: [u32; 6],
 }
 
@@ -60,28 +50,23 @@ extend BceStats {
     }
 }
 
-// One established or branch-derived fact. kinds: 0 = idx < len, 1 = idx <= len.
-// Fields sort by size (8, 4, then 1 byte) so the struct has no padding holes.
+/// Branch-derived or established inequality (`kind == 0`: `idx < len`; `kind == 1`: `idx <= len`).
+/// Fields are ordered by descending size (8, 4, 1 bytes) to eliminate interior padding.
 pub(package) struct Fact {
-    // index key: a constant or a (local, version) value plus an affine constant offset
     pub(package) ic: i64,
     pub(package) ioff: i64,
-    // length value identity (local, version, affine offset), or a constant length (`lconst`)
     pub(package) ln_off: i64,
     pub(package) lc: i64,
     pub(package) il: u32,
     pub(package) iv: u32,
     pub(package) ln_l: u32,
     pub(package) ln_v: u32,
-    // length place identity (structural place + generations at capture)
     pub(package) lp: u32,
     pub(package) lp_hg: u32,
     pub(package) lp_bg: u32,
     pub(package) lp_pg: u32,
     pub(package) lp_fg: u32,
     pub(package) lp_xv: u32,
-    // an index side read in place (no local holds it): its identity in `pvals`, IR_NONE else; `il`
-    // is IR_NONE then, and a later read of the place takes the fact on (`place_read`)
     pub(package) ip: u32,
     pub(package) kind: u8,
     pub(package) iconst: bool,
@@ -91,48 +76,38 @@ pub(package) struct Fact {
 }
 
 const MAX_EDGE_FACTS: usize = 96;
-const CMAX: i64 = 1i64 << 40; // the constants the offset rules take: no sum of two wraps an i64
+const CMAX: i64 = 1i64 << 40;
 const CMIN: i64 = 0 - CMAX;
-const IV_BLOCKS_MAX: usize = 512; // the loop blocks `iv_scan` reads
-const IV_MAX: usize = 8; // the counters one header records
-const SIDE_MAX: u32 = 8; // the blocks of a branch side `phi_facts` reads
-const PVALS_MAX: usize = 64; // the places one body's facts read in place
+const IV_BLOCKS_MAX: usize = 512;
+const IV_MAX: usize = 8;
+const SIDE_MAX: u32 = 8;
+const PVALS_MAX: usize = 64;
 const MAX_TOTAL_FACTS: usize = 16384;
 
-// Per-local length bindings, stamped with the version of the OWNER local at definition time so a
-// redefinition invalidates them without any sweep.
+/// Per-local length binding stamped with its owner local's version (`my_v`) so redefinitions
+/// invalidate without sweeping; `fg` is compared only for heap-resident places.
 pub(package) struct LenBind {
-    pub(package) pl: u32, // the measured place (structural identity)
+    pub(package) pl: u32,
     pub(package) hg: u32,
     pub(package) bg: u32,
     pub(package) pg: u32,
-    pub(package) fg: u32, // the buffer generation; compared only for a place that heap memory may hold
-    // The version of the place's one dynamic index local at capture (IR_NONE: no such index, or
-    // more): two reads of `m[i].len` through different operands of an unchanged `i` match.
+    pub(package) fg: u32,
     pub(package) xv: u32,
     pub(package) my_v: u32,
     pub(package) ok: bool,
 }
-// Canonical comparison binding: every <, <=, > and >= records as `a OP b` with OP in {<, <=}
-// (the operand pair swaps for > and >=). `a_lp`/`b_lp` are the sides' length-place identities
-// captured AT THE COMPARISON (a still-current length local, or a direct prelude len-field read),
-// so a later fold proof can match the side against a recorded length fact.
 pub(package) struct CmpBind {
     pub(package) a: fx::VKey,
     pub(package) b: fx::VKey,
     pub(package) a_lp: LenBind,
     pub(package) b_lp: LenBind,
-    pub(package) le: bool, // true: a <= b, false: a < b
+    pub(package) le: bool,
     pub(package) my_v: u32,
     pub(package) ok: bool,
-    // 0: the comparison. Else the binding of `IN_GROUP_FITS(a, b, w)`: true means `a + k < b` for
-    // every k < w; false means nothing.
     pub(package) w: i64,
-    pub(package) ao: u32, // a comparison's operands for `a` and `b` (IR_NONE for a group)
+    pub(package) ao: u32,
     pub(package) bo: u32,
 }
-// `l = a == b` (`ne`: `a != b`) over integers at version `my_v`: the sides' keys and length places,
-// `uns` when they are unsigned.
 pub(package) struct EqBind {
     pub(package) a: fx::VKey,
     pub(package) b: fx::VKey,
@@ -143,20 +118,12 @@ pub(package) struct EqBind {
     pub(package) uns: bool,
     pub(package) ok: bool,
 }
-// `l = a - b` over unsigned values at version `my_v`, `b` not a constant: a later `x + b` with `x <= l`
-// is at most `a` (`window_fact`).
 pub(package) struct DiffBind {
     pub(package) a: fx::VKey,
     pub(package) b: fx::VKey,
     pub(package) my_v: u32,
     pub(package) ok: bool,
 }
-// A loop counter at a header (`iv_scan`): `l` steps by `step` (1 or -1) once per iteration, and an
-// exit test that runs before its step (`after`: after it) keeps it below `y` (`yk`, or a place the
-// loop reads into a local and does not write: `ylp`, captured on entry) while the loop runs; `ek` is
-// its key on entry, `up` whether the entry value meets the bound the loop keeps.
-// A local every write in a loop bounds (`iv_scan`): `l < n` (`strict`, a remainder) or `l <= n` (a
-// mask) at the header, where its entry value is.
 pub(package) struct IvBound {
     pub(package) nk: fx::VKey,
     pub(package) l: u32,
@@ -167,23 +134,19 @@ pub(package) struct IvCand {
     pub(package) yk: fx::VKey,
     pub(package) ek: fx::VKey,
     pub(package) ylp: LenBind,
-    pub(package) yop: u32, // the operand that reads `ylp`'s place
+    pub(package) yop: u32,
     pub(package) l: u32,
     pub(package) step: i64,
     pub(package) after: bool,
     pub(package) up: bool,
 }
 
-// `l = IN_CHUNK(i, e)` at version `my_v`: `l <= e`, so a branch fact `x < l` (or `x <= l`) also
-// holds for `e`, whose key and length place are captured here. A strip-mined loop's body learns
-// its index bound through this.
 pub(package) struct ChunkBind {
     pub(package) e: fx::VKey,
     pub(package) e_lp: LenBind,
     pub(package) l: u32,
     pub(package) my_v: u32,
 }
-// `l = x % c` (usize, c > 0) at version `my_v`: `x - l` is at most `x` and a multiple of `c`.
 pub(package) struct RemBind {
     pub(package) x: fx::VKey,
     pub(package) x_lp: LenBind,
@@ -191,12 +154,10 @@ pub(package) struct RemBind {
     pub(package) my_v: u32,
     pub(package) ok: bool,
 }
-// The value of a local at version `my_v` is a multiple of `st` (0: no binding).
 pub(package) struct AlBind {
     pub(package) st: u64,
     pub(package) my_v: u32,
 }
-// Local `l` at version `v` holds the length `lb` names: its solved interval bounds that length.
 pub(package) struct LRead {
     pub(package) lb: LenBind,
     pub(package) l: u32,
@@ -211,48 +172,42 @@ pub(package) struct ViewBind {
     pub(package) ok: bool,
 }
 
+/// Emission-lifetime BCE state pooled per worker in `DropCtx`; `run` resets per-body tables while
+/// preserving vector capacities and flat `sbk_*` std-method caches across bodies.
 pub(package) struct Bce {
     pub(package) fx: fx::Facts,
     pub(package) lenof: Vector<LenBind>,
     pub(package) viewof: Vector<ViewBind>,
-    pub(package) glp: LenBind, // a guard proof's length operand read in place: its place identity
-    pub(package) reads: Vector<u32>, // per local of the body: the operands that read it whole (`local_reads`; empty until asked)
+    pub(package) glp: LenBind,
+    pub(package) reads: Vector<u32>,
     pub(package) cmpof: Vector<CmpBind>,
     pub(package) remof: Vector<RemBind>,
     pub(package) diffof: Vector<DiffBind>,
     pub(package) eqof: Vector<EqBind>,
     pub(package) alof: Vector<AlBind>,
-    pub(package) chunks: Vector<ChunkBind>, // the body's chunk ends, few per body
-    pub(package) lreads: Vector<LRead>, // the latest length reads, at most LREADS_MAX
-    // Integer facts solve on demand: `iwant` when the body could use them, `itried` once solved,
-    // `clens` the length identities compared with a constant of 2 or more, `ialign` when a
-    // remainder alignment was bound, and the walk's position for the replay.
+    pub(package) chunks: Vector<ChunkBind>,
+    pub(package) lreads: Vector<LRead>,
     pub(package) iwant: bool,
     pub(package) itried: bool,
     pub(package) ialign: bool,
     pub(package) clens: Vector<LenBind>,
     pub(package) cur_blk: u32,
     pub(package) cur_sid: u32,
-    pub(package) facts: Vector<Fact>, // facts of the block being processed
-    // Facts entering each block, filled by its single forward predecessor: block k's facts are
-    // in_facts[in_start[k] .. in_start[k] + in_len[k]] (one pool per pass, no per-block vectors).
+    pub(package) facts: Vector<Fact>,
     pub(package) in_facts: Vector<Fact>,
     pub(package) in_start: Vector<u32>,
     pub(package) in_len: Vector<u32>,
     pub(package) in_set: Vector<bool>,
-    // A join takes the facts its immediate dominator holds on exit (each local written on the way
-    // has a fresh version there, so every one still holds): the exit facts of a block that is a
-    // join's immediate dominator (`jdom`) are in_facts[out_start[k] .. out_start[k] + out_len[k]].
     pub(package) out_start: Vector<u32>,
     pub(package) out_len: Vector<u32>,
     pub(package) out_set: Vector<bool>,
     pub(package) jdom: Vector<bool>,
-    pub(package) doom: Vector<bool>, // per block: `doomed_panic`, found once per body
-    pub(package) pvals: Vector<LenBind>, // the places facts read in place (`Fact.ip`), per body
+    pub(package) doom: Vector<bool>,
+    pub(package) pvals: Vector<LenBind>,
     pub(package) total_facts: usize,
     pub(package) limited: bool,
-    pub(package) off: bool, // SC_BCE=0
-    pub(package) no_fold: bool, // SC_BCE_DISABLE rule switches
+    pub(package) off: bool,
+    pub(package) no_fold: bool,
     pub(package) no_widen: bool,
     pub(package) no_int: bool,
     pub(package) no_join: bool,
@@ -261,15 +216,11 @@ pub(package) struct Bce {
     pub(package) no_iv: bool,
     pub(package) no_bnd: bool,
     pub(package) no_phi: bool,
-    pub(package) traps: bool, // the build traps on integer overflow: a window's `+` or `-` can panic
-    // per local, the source keys of its last two copies and their blocks (`phi_facts`)
+    pub(package) traps: bool,
     pub(package) cp1: Vector<fx::VKey>,
     pub(package) cp2: Vector<fx::VKey>,
     pub(package) cp1b: Vector<u32>,
     pub(package) cp2b: Vector<u32>,
-    // `iv_scan` scratch: per local, the loop's whole writes (`ivw_n`, valid where `ivw_s` is
-    // `iv_stamp`) and the last one's block and statement; per block, `iv_stamp` in `ivin` inside a
-    // nested loop
     pub(package) ivs: Vector<IvCand>,
     pub(package) ivw_s: Vector<u32>,
     pub(package) ivw_n: Vector<u32>,
@@ -277,8 +228,6 @@ pub(package) struct Bce {
     pub(package) ivw_i: Vector<u32>,
     pub(package) ivin: Vector<u32>,
     pub(package) iv_stamp: u32,
-    // per local, the bound every write in the loop gives (`ivm_k`, valid where `ivm_s` is
-    // `iv_stamp`; `ivm_n` such writes, `ivm_bad` one gives another), and the locals seen
     pub(package) ivm_s: Vector<u32>,
     pub(package) ivm_k: Vector<fx::VKey>,
     pub(package) ivm_n: Vector<u32>,
@@ -286,36 +235,25 @@ pub(package) struct Bce {
     pub(package) ivm_strict: Vector<bool>,
     pub(package) ivm_list: Vector<u32>,
     pub(package) ivb: Vector<IvBound>,
-    // Coalescing-lookahead scratch (per try_coalesce call; kept for capacity). `cwritten[l] ==
-    // cstamp` marks a local reassigned inside the current window, whose recorded binds describe its
-    // OLD value; each window takes a fresh stamp, so no per-window reset touches every local.
     pub(package) cwritten: Vector<u32>,
     pub(package) cstamp: u32,
     pub(package) la_dest: Vector<u32>,
     pub(package) la_off: Vector<i64>,
     pub(package) ll_dest: Vector<u32>,
     pub(package) ll_pl: Vector<u32>,
-    // Widening-lookahead scratch: the window's references (`rf_dest[i] = &rf_pl[i]`).
     pub(package) rf_dest: Vector<u32>,
     pub(package) rf_pl: Vector<u32>,
-    // The window's members index elements of a nonzero size (`elem_step`): the first member's
-    // access lies in an object, so a root step up to 7 past it cannot wrap. Else only `+1` can't.
     pub(package) wsized: bool,
-    pub(package) lay: lay::Svc, // element sizes, per body (`lay_used`: reset at the next body)
+    pub(package) lay: lay::Svc,
     pub(package) lay_used: bool,
-    pub(package) rep: *const optr::Report, // optional `--opt-report` sink; null when off
+    pub(package) rep: *const optr::Report,
     pub(package) rep_fn: String,
     pub(package) rep_batch: Vector<optr::Entry>,
-    pub(package) sbk_pkg: *const loader::Package, // package whose std bounds modules/methods are cached below
-    pub(package) sbk_mod_off: Vector<u32>, // per module ID: start offset in `sbk_flat` (u32::MAX if non-std)
-    pub(package) sbk_mod_len: Vector<u32>, // per module ID: node count in `sbk_flat`
-    pub(package) sbk_flat: Vector<u8>, // flat per-node SBK_* cache (254 = uncomputed, 255 = len/is_empty)
+    pub(package) sbk_pkg: *const loader::Package,
+    pub(package) sbk_mod_off: Vector<u32>,
+    pub(package) sbk_mod_len: Vector<u32>,
+    pub(package) sbk_flat: Vector<u8>,
 }
-
-// The successor a two-way branch on a bool takes when the bool is `v`, or IR_NONE for another shape
-// (`switch t [1 -> x] otherwise y` and `switch t [0 -> y] otherwise x` both branch to x on true).
-// The relation `l OP y` an exit test's staying edge keeps, for comparison `op` with the counter on
-// `side` (1: the right operand) and the staying value `stay`.
 
 const fn stay_rel(op: u8, side: u32, stay: bool) u8 {
     let mut o = op as tt::TokenType;
@@ -341,7 +279,6 @@ const fn stay_rel(op: u8, side: u32, stay: bool) u8 {
     return o as u8;
 }
 
-// Do keys `a` and `b` name one value?
 const fn same_key(a: &fx::VKey, b: &fx::VKey) bool {
     if a.is_const || b.is_const {
         return a.is_const && b.is_const && a.c == b.c;
@@ -349,7 +286,6 @@ const fn same_key(a: &fx::VKey, b: &fx::VKey) bool {
     return a.is_local && b.is_local && a.l == b.l && a.v == b.v && a.off == b.off;
 }
 
-// The fact `ik < lk` (kind 0) or `ik <= lk` (kind 1) over two keys and an optional length place.
 const fn key_fact_lp(kind: u8, ik: &fx::VKey, lk: &fx::VKey, lp: &LenBind) Fact {
     return Fact {
         kind: kind,
@@ -396,7 +332,6 @@ const fn bool_target(b: &ir::CoreBody, t: &ir::Terminator, v: bool) u32 {
     return t.t0;
 }
 
-// The length-place identity a fact captured.
 const fn fact_lp(f: &Fact) LenBind {
     return LenBind { pl: f.lp, hg: f.lp_hg, bg: f.lp_bg, pg: f.lp_pg, fg: f.lp_fg, xv: f.lp_xv, my_v: 0, ok: f.lp_ok };
 }
@@ -405,7 +340,6 @@ const fn lenbind_none() LenBind {
     return LenBind { pl: 0, hg: 0, bg: 0, pg: 0, fg: 0, xv: ir::IR_NONE, my_v: 0, ok: false };
 }
 
-// `lb` bound to local version `my_v`.
 const fn lenbind_at(lb: LenBind, my_v: u32) LenBind {
     let mut x = lb;
     x.my_v = my_v;
@@ -417,8 +351,6 @@ const fn viewbind_none() ViewBind {
 }
 
 extend Bce {
-    /// Emission-lifetime state (one per DropCtx): the env switches read once, every per-body
-    /// table kept for capacity. `run` resets what a body needs, and sets the package.
     pub(package) fn new() Bce {
         let dis = stdlib::get_env("SC_BCE_DISABLE").unwrap_or(String::new());
         let d = dis.as_str();
@@ -541,10 +473,6 @@ extend Bce {
         );
     }
 
-    // ---- operand resolution --------------------------------------------------------------------
-
-    /// Do two length-place identities name one length: the same place, heap and base generations,
-    /// and no write into the place between their path generations?
     fn lp_same(self: &Self, b: &ir::CoreBody, x: &LenBind, y: &LenBind) bool {
         return (x.hg == y.hg || !self.fx.reachable(b, x.pl)) && x.bg == y.bg && (self.fx.places_eq(b, x.pl, y.pl) || x.xv != ir::IR_NONE && x.xv == y.xv && self.fx.places_eq_index(
             b,
@@ -557,14 +485,10 @@ extend Bce {
         return self.fx.vkey(b, opid);
     }
 
-    /// `vkey` refusing any resolution step through a local reassigned inside the current coalescing
-    /// window (its recorded binds describe its OLD value).
     const fn vkey_c(self: &Self, b: &ir::CoreBody, opid: u32) fx::VKey {
         return self.fx.vkey_w(b, opid, &self.cwritten, self.cstamp, true);
     }
 
-    /// A compile-time length for the measured place of a still-current length binding: the fixed
-    /// extent of a raw array, or -1 when unknown.
     const fn const_len_of(self: &Self, b: &ir::CoreBody, l: u32) i64 {
         let lb = *self.lenof.at(l as usize);
         if !lb.ok || lb.my_v != self.fx.ver(l) || (lb.pl & fx::SYNTH_PL) != 0 {
@@ -582,8 +506,6 @@ extend Bce {
         return 0 - 1;
     }
 
-    /// Length key `lk` as a constant when it reads the length of a fixed array (`const_len_of`), else
-    /// `lk` itself.
     const fn array_extent(self: &Self, b: &ir::CoreBody, lk: &fx::VKey) fx::VKey {
         if lk.is_local && lk.off == 0 {
             let cl = self.const_len_of(b, lk.l);
@@ -594,7 +516,6 @@ extend Bce {
         return *lk;
     }
 
-    /// The len-place identity carried by a resolved local, when its binding is still current.
     const fn len_place_of(self: &Self, l: u32) LenBind {
         let lb = *self.lenof.at(l as usize);
         if lb.ok && lb.my_v == self.fx.ver(l) {
@@ -603,8 +524,6 @@ extend Bce {
         return lenbind_none();
     }
 
-    /// The length identity of place `pl` read now (current generations), bound to local version
-    /// `my_v`.
     const fn len_capture(self: &Self, b: &ir::CoreBody, pl: u32, my_v: u32) LenBind {
         return LenBind {
             pl: pl,
@@ -618,10 +537,6 @@ extend Bce {
         };
     }
 
-    /// The length identity of place `pl` read now, resolving through a still-current prelude view
-    /// binding (`viewof`) when `pl` is a whole unescaped local whose version and path generation
-    /// still match the binding (element writes bump only `bufgen`/`heapgen`, leaving `ver` and
-    /// `pgen` intact).
     const fn view_len_capture(self: &Self, b: &ir::CoreBody, pl: u32, my_v: u32) LenBind {
         let p = b.place(pl);
         if p.proj_len == 0 && !self.fx.reachable(b, pl) {
@@ -636,11 +551,6 @@ extend Bce {
         return self.len_capture(b, pl, my_v);
     }
 
-    /// A length-place identity for a comparison operand: a still-current length local (behind
-    /// copies), a read of a prelude view's `len` field in place, a direct `[r, deref, .len]` read
-    /// of a prelude view whose base resolves through a current reference binding, or a read of any
-    /// other integer field (a user container's length) -- stamped with the CURRENT generations,
-    /// because the read happens here.
     fn oper_len_lp(self: &mut Self, b: &mut ir::CoreBody, opid: u32) LenBind {
         let op = b.operand(opid);
         if op.kind != ir::OP_COPY && op.kind != ir::OP_MOVE {
@@ -660,17 +570,12 @@ extend Bce {
             b.proj(p.proj_start + p.proj_len - 2).ty
         };
         if !self.fx.is_prelude_field(b, vt, last.sub, "len") {
-            // The field place itself names the value: its generations end the identity at every
-            // write that can reach it.
             if !self.int_ty(b, last.ty) {
                 return lenbind_none();
             }
             return self.len_capture(b, op.data, 0);
         }
         if p.proj_len != 2 || b.proj(p.proj_start).kind != ir::PJ_DEREF {
-            // A `len` field read in place of a view (a spliced callee's `len()` reads its receiver's
-            // field so when the receiver is the caller's place): a new place names the view, so its
-            // length identity matches the view's `len` checks.
             let np = b.push_place(
                 ir::Place { base: p.base, proj_start: p.proj_start, proj_len: p.proj_len - 1, ty: vt },
             );
@@ -681,9 +586,6 @@ extend Bce {
         if rb.ok && rb.my_v == self.fx.ver(rl) {
             return self.view_len_capture(b, rb.pl, 0);
         }
-        // No reference binding (a &view parameter): the reference VALUE is the collection
-        // identity. A synthetic id keys it; `bg` carries the root local's version so a reassign
-        // of the reference kills the match.
         return LenBind {
             pl: fx::SYNTH_PL | rl,
             hg: self.fx.heapgen,
@@ -696,14 +598,10 @@ extend Bce {
         };
     }
 
-    /// Prove `ik OP lk` (OP is < unless `need_le`, then <=) from the standing facts. The length
-    /// side matches by value identity or by the captured place identity `l_lp`.
-    /// Its steps are proved by the lemmas at the end of the file: `bc_chain`.
     fn fold_proved(self: &Self, b: &ir::CoreBody, ik: &fx::VKey, lk: &fx::VKey, l_lp: &LenBind, need_le: bool) bool {
         if !ik.is_const && !ik.is_local {
             return false;
         }
-        // Zero is at most any unsigned value.
         if need_le && ik.is_const && ik.c == 0 && lk.is_local && lk.off == 0 {
             let t = b.local(lk.l).ty;
             if t != TYPE_NONE {
@@ -713,14 +611,12 @@ extend Bce {
                 }
             }
         }
-        // A constant below a value's least bound (`1 <= len - 1` after `4 <= len`).
         if ik.is_const && ik.c >= 0 && ik.c <= CMAX && lk.is_local && self.sum_ok(b, lk.l, lk.v, lk.off) {
             let lo = self.lower_of(b, lk.l, lk.v);
             if lo > CMIN && lo + lk.off >= ik.c + pick(need_le, 0i64, 1i64) {
                 return true;
             }
         }
-        // A value is at most itself: the same value, or a read of the same length place.
         if need_le && ik.is_local && ik.off == 0 {
             if lk.is_local && lk.l == ik.l && lk.v == ik.v && lk.off == 0 {
                 return true;
@@ -733,7 +629,7 @@ extend Bce {
         for i in 0..self.facts.len() {
             let f = *self.facts.at(i);
             if f.kind != 0 && !need_le && !(f.iconst && ik.is_const && ik.c >= 0 && ik.c < f.ic) {
-                continue; // a <= fact proves strict < only for a smaller constant
+                continue;
             }
             if !self.idx_matches(&f, ik, true) {
                 continue;
@@ -752,15 +648,9 @@ extend Bce {
         return !self.no_off && self.offset_lt(b, ik, lk, l_lp, need_le);
     }
 
-    /// The least constant the facts keep `(l, v) + off` at or below (CMAX + 1: none): a constant bound,
-    /// or with `hops` left a bound on a value the facts keep it below (`i < n` and `n == 16`). A bound on
-    /// the same value at another offset counts where neither sum wraps (`i <= 16` bounds `i - 1` for
-    /// `1 <= i`), and an unsigned value of a known stride lies at or below the greatest value of its
-    /// phase under the bound (`i < 16` with `i` even: `i + 1 <= 15`).
-    /// Its steps are proved by the lemmas at the end of the file: `bc_const`, `bc_stride`.
     fn const_hi(self: &Self, b: &ir::CoreBody, l: u32, v: u32, off: i64, hops: u32) i64 {
         let mut hi = CMAX + 1;
-        let mut hx = CMAX + 1; // the bound on `(l, v)` itself, from the facts whose sums do not wrap
+        let mut hx = CMAX + 1;
         for i in 0..self.facts.len() {
             let f = *self.facts.at(i);
             if f.iconst || f.il != l || f.iv != v {
@@ -800,15 +690,11 @@ extend Bce {
         return hi.min(hx + off);
     }
 
-    /// `ik < lk` (`<=` with `le`) through constants: a constant bound on `ik` (`const_hi`) against a
-    /// constant `lk`, or below a constant bound on `lk` (`i < 10`, `20 < len`).
-    /// Its steps are proved by the lemmas at the end of the file: `bc_const`.
     fn const_lt(self: &Self, b: &ir::CoreBody, ik: &fx::VKey, lk: &fx::VKey, l_lp: &LenBind, le: bool) bool {
         if !ik.is_local {
             return false;
         }
         let hi = self.const_hi(b, ik.l, ik.v, ik.off, 1);
-        // a signed value below a constant may be negative: an index check reads it as a huge one
         if hi > CMAX || !self.uns_ty(b, b.local(ik.l).ty) && self.lower_of(b, ik.l, ik.v) + ik.off < 0 {
             return false;
         }
@@ -816,7 +702,6 @@ extend Bce {
         if lk.is_const {
             return hi + need <= lk.c;
         }
-        // the greatest constant the facts keep `lk` at or above
         for i in 0..self.facts.len() {
             let f = *self.facts.at(i);
             if !f.iconst || f.ic < 0 || f.ic > CMAX {
@@ -841,10 +726,6 @@ extend Bce {
         return false;
     }
 
-    /// `ik < lk` (`ik <= lk` with `le`) from a fact over the same two values at other offsets, where
-    /// no offset sum wraps (`nowrap`): `xs[i - 1]` after `i < len` and `1 <= i`, `xs[i + 1]` after
-    /// `i < len - 1`, `xs[len - 1]` after `0 < len`.
-    /// Its steps are proved by the lemmas at the end of the file: `bc_offset`.
     fn offset_lt(self: &Self, b: &ir::CoreBody, ik: &fx::VKey, lk: &fx::VKey, l_lp: &LenBind, le: bool) bool {
         if !ik.is_local {
             return false;
@@ -853,7 +734,7 @@ extend Bce {
             0
         } else {
             1
-        }; // ik + need <= lk
+        };
         if lk.is_local && lk.l == ik.l && lk.v == ik.v {
             return ik.off + need <= lk.off && self.sum_ok(b, ik.l, ik.v, ik.off) && self.sum_ok(b, lk.l, lk.v, lk.off);
         }
@@ -861,7 +742,6 @@ extend Bce {
             return false;
         }
         if lk.off == 0 && l_lp.ok && ik.off + need <= 0 {
-            // a value below the length it read: `len - 1` against `len`
             let ilp = self.len_place_of(ik.l);
             if ilp.ok && self.lp_same(b, &ilp, l_lp) {
                 return true;
@@ -872,7 +752,6 @@ extend Bce {
             if f.iconst || f.il != ik.l || f.iv != ik.v {
                 continue;
             }
-            // the fact's length side against the check's: one value at offsets, or one place
             let mut gap: i64 = 0;
             let flp = fact_lp(&f);
             if lk.is_local && f.ln_ok && f.ln_l == lk.l && f.ln_v == lk.v {
@@ -880,7 +759,6 @@ extend Bce {
             } else if !(lk.off == 0 && f.ln_off == 0 && f.lp_ok && l_lp.ok && self.lp_same(b, l_lp, &flp)) {
                 continue;
             }
-            // x + fo + fneed <= L + lo gives x + io + need <= L + lk.off when io - fo + need - fneed <= gap
             let fneed: i64 = pick(f.kind == 0, 1, 0);
             if ik.off - f.ioff + need - fneed <= gap && self.sum_ok(b, f.il, f.iv, f.ioff) && (!f.ln_ok || self.sum_ok(
                 b,
@@ -894,17 +772,10 @@ extend Bce {
         return false;
     }
 
-    /// `nowrap` for the key of a value the body computed (an operand's, a fact's): where overflow
-    /// traps, every `+` and `-` on the way stayed in range, so its sum is the exact one.
     fn sum_ok(self: &Self, b: &ir::CoreBody, l: u32, v: u32, off: i64) bool {
         return self.traps || self.nowrap(b, l, v, off);
     }
 
-    /// Is `(l, v) + off` computed without wrapping: a lower bound of at least `-off` below 0; above, an
-    /// interval whose top leaves room for `off`, or strict bounds `x + k < y` for every `k < off` (each
-    /// sum lies below the largest value, so the next one does not wrap: `x < y` for `+1`)?
-    /// Its steps are proved by the lemmas at the end of the file: `bc_nowrap`, `bc_nowrap_len`,
-    /// `bc_nowrap_strict`.
     fn nowrap(self: &Self, b: &ir::CoreBody, l: u32, v: u32, off: i64) bool {
         if off == 0 {
             return true;
@@ -915,14 +786,12 @@ extend Bce {
         if off > 64 {
             return false;
         }
-        // an unsigned key's offset adds in usize (`fx` binds affine steps of usize values only)
         if self.fx.ion && self.fx.ver(l) == v && self.uns_ty(b, b.local(l).ty) {
             let it = self.fx.ilocal(l);
             if !it.ln && !it.hn && it.hi <= ~0u64 - off as u64 {
                 return true;
             }
         }
-        // at most a length of elements of a nonzero size (at most isize::MAX): an offset to 64 stays
         if self.uns_ty(b, b.local(l).ty) {
             for i in 0..self.facts.len() {
                 let f = *self.facts.at(i);
@@ -954,9 +823,6 @@ extend Bce {
         return (seen & all) == all;
     }
 
-    /// Does length place `pl` measure a prelude view (`Slice`, `SliceMut`, `Vector`, a slice, `str` or
-    /// `String`, or a reference to one) of elements of a nonzero size (a scalar or a pointer)? Its
-    /// length then bounds a byte range: at most `isize::MAX`.
     fn sized_view(self: &Self, b: &ir::CoreBody, pl: u32) bool {
         let mut t = if (pl & fx::SYNTH_PL) != 0 {
             b.local(pl & ~fx::SYNTH_PL).ty
@@ -1010,12 +876,9 @@ extend Bce {
         return ey.kind == TypeKind::TYPE_BUILTIN && ey.builtin() != BuiltinType::BT_VOID && ey.builtin() != BuiltinType::BT_VALIST || ey.kind == TypeKind::TYPE_POINTER || ey.kind == TypeKind::TYPE_REFERENCE;
     }
 
-    /// The least value `(l, v)` holds here: 0 for an unsigned type, raised by the facts `c <= x`,
-    /// `c < x`, `y < x` (an unsigned `y`) and the solved interval; CMIN when unknown.
     fn lower_of(self: &Self, b: &ir::CoreBody, l: u32, v: u32) i64 {
         let uns = self.uns_ty(b, b.local(l).ty);
         let mut lo = pick(uns, 0i64, CMIN);
-        // the length a read of it holds, which a fact can name by place
         let lpl = if self.fx.ver(l) == v {
             self.len_place_of(l)
         } else {
@@ -1047,7 +910,6 @@ extend Bce {
         return lo;
     }
 
-    /// `@noreturn` on the callee decl: the call is a trap terminator.
     fn callee_noreturn(self: &Self, d: DefId) bool {
         let pk = self.fx.p();
         if d.node == NODE_NONE || d.module as usize >= pk.modules.len() || !pk.modules.at(d.module as usize).has_ast {
@@ -1056,15 +918,10 @@ extend Bce {
         return pk.module_ast_const(d.module).attr_of(d.node, AttrKind::ATTR_NORETURN) != null;
     }
 
-    /// The panic-guard shape: from `blk0`, through at most four effect-free goto hops, every path
-    /// ends in a trap (an unreachable terminator or a direct `@noreturn` call). Statements on
-    /// the way may only be storage markers or pure whole-local RV_USE/RV_REF assigns and
-    /// qualified type names (a message naming a type).
     const fn doomed_panic(self: &Self, blk0: u32) bool {
         return self.doom[blk0 as usize];
     }
 
-    /// `doomed_panic` computed for block `blk0` (`doom` caches it per body).
     fn doom_scan(self: &Self, b: &ir::CoreBody, blk0: u32) bool {
         let mut cur = blk0;
         let mut guard = 0;
@@ -1080,7 +937,7 @@ extend Bce {
                     return false;
                 }
                 if b.place(s.place).proj_len != 0 {
-                    return false; // a memory write is a visible effect
+                    return false;
                 }
                 let rv = b.rvalue(s.rvalue);
                 if rv.kind != ir::RV_USE && rv.kind != ir::RV_REF && !(rv.kind == ir::RV_INTRINSIC && rv.c == ir::IN_TYPE_NAME) {
@@ -1103,7 +960,6 @@ extend Bce {
         return false;
     }
 
-    /// Can block `blk` fold: a branch of the fold shape with a pure panic successor?
     const fn fold_site(self: &Self, b: &ir::CoreBody, blk: u32) bool {
         let t = &b.block(blk).term;
         if t.kind != ir::TM_SWITCH || t.sw_len != 1 || t.a == ir::IR_NONE || b.switch_pair(t.sw_start as usize) >> 32 != 1 {
@@ -1112,12 +968,6 @@ extend Bce {
         return self.doomed_panic((b.switch_pair(t.sw_start as usize) & 0xFFFFFFFFu64) as u32) || self.doomed_panic(t.t0);
     }
 
-    // ---- fact recording ------------------------------------------------------------------------
-
-    /// Fold the branch of block `blk` (terminator `t`) whose condition always has the value `dir`
-    /// names (1 true, 2 false) when the other edge only panics: a goto that keeps the condition
-    /// operand in `a`, the doomed block in `args_start` and `dir` in `args_len`, so the SC_CORE_IR
-    /// re-proof can prove it again.
     const fn fold_to(self: &Self, b: &mut ir::CoreBody, blk: u32, t: &mut ir::Terminator, dir: u32, st: &mut BceStats) {
         let tt9 = (b.switch_pair(t.sw_start as usize) & 0xFFFFFFFFu64) as u32;
         let doomed = pick(dir == 1, t.t0, tt9);
@@ -1134,8 +984,6 @@ extend Bce {
         st.folded += 1;
     }
 
-    /// Does the equality binding `eb` always have value `v` here: `a == b` false where one side is
-    /// below the other, true where each is at most the other?
     fn eq_always(self: &Self, b: &ir::CoreBody, eb: &EqBind, v: bool) bool {
         if v != eb.ne {
             return self.fold_proved(b, &eb.a, &eb.b, &eb.b_lp, true) && self.fold_proved(
@@ -1149,7 +997,6 @@ extend Bce {
         return self.fold_proved(b, &eb.a, &eb.b, &eb.b_lp, false) || self.fold_proved(b, &eb.b, &eb.a, &eb.a_lp, false);
     }
 
-    /// Push the edge fact `p < rk` (`<=` with `le`) whose index side is place `p` read in place.
     fn place_fact(self: &mut Self, le: bool, p: &LenBind, rk: &fx::VKey, rlp: &LenBind, st0: usize) {
         if self.in_facts.len() - st0 >= MAX_EDGE_FACTS {
             return;
@@ -1184,13 +1031,10 @@ extend Bce {
         self.in_facts.push(f);
     }
 
-    /// Two place identities with the same place and generations (no body needed: `places_eq` is
-    /// left to the read that matches, `place_read`).
     const fn lp_same_at(self: &Self, x: &LenBind, y: &LenBind) bool {
         return x.pl == y.pl && x.hg == y.hg && x.bg == y.bg && x.pg == y.pg && x.fg == y.fg && x.xv == y.xv;
     }
 
-    /// `d = copy p` read place `p` (identity `rp`): the facts over `p` read in place hold for `d`.
     fn place_read(self: &mut Self, b: &ir::CoreBody, rp: &LenBind, d: u32, dv: u32) {
         if self.pvals.len() == 0 {
             return;
@@ -1209,10 +1053,9 @@ extend Bce {
         }
     }
 
-    /// Record that block `cur_blk` wrote local `l` last with a copy of `k` (none: another write).
     const fn note_copy(self: &mut Self, l: u32, k: &fx::VKey) {
         if self.cp1b[l as usize] == self.cur_blk {
-            self.cp1.set(l as usize, *k); // the block's last write
+            self.cp1.set(l as usize, *k);
             return;
         }
         self.cp2.set(l as usize, self.cp1[l as usize]);
@@ -1221,7 +1064,6 @@ extend Bce {
         self.cp1b.set(l as usize, self.cur_blk);
     }
 
-    /// Restate the facts over value `(l, v)` over `(d, dv)`, which holds the same value.
     fn rename_facts(self: &mut Self, l: u32, v: u32, d: u32, dv: u32) {
         let n = self.facts.len();
         for i in 0..n {
@@ -1243,7 +1085,6 @@ extend Bce {
         }
     }
 
-    /// Push `ik < lk` (kind 0) or `ik <= lk` (kind 1) where the length side is a value or a place.
     fn stmt_fact(self: &mut Self, kind: u8, ik: &fx::VKey, lk: &fx::VKey, lp: &LenBind) {
         if !lk.is_local && !lk.is_const && !lp.ok || ik.is_const && lk.is_const {
             return;
@@ -1282,11 +1123,8 @@ extend Bce {
         if !lk.is_local && !lk.is_const {
             return;
         }
-        // constant lengths become (const idx-vs-const len) proofs only; keep the value identity
         self.push_fact(key_fact_lp(kind, &ik, &lk, &lp));
     }
-
-    // ---- proofs --------------------------------------------------------------------------------
 
     const fn idx_matches(self: &Self, f: &Fact, ik: &fx::VKey, allow_smaller_const: bool) bool {
         if ik.is_const && f.iconst {
@@ -1296,21 +1134,16 @@ extend Bce {
             return ik.c == f.ic;
         }
         if ik.is_local && !f.iconst {
-            // exact value identity only: equal (local, version, offset). An inequality between two
-            // DIFFERENT offsets is never derived -- the smaller sum may still wrap past the larger.
             return f.il == ik.l && f.iv == ik.v && f.ioff == ik.off;
         }
         return false;
     }
 
-    /// Does a recorded fact still say `len` (the current check's length operand) names the same
-    /// value the fact captured?
     fn len_matches(self: &mut Self, b: &ir::CoreBody, f: &Fact, lop: u32) bool {
         let lk = self.vkey(b, lop);
         if lk.is_local && f.ln_ok && f.ln_l == lk.l && f.ln_v == lk.v && f.ln_off == lk.off {
             return true;
         }
-        // a view built by a struct literal: its length is the value its `len` holds
         if self.fx.views && f.ln_ok && f.ln_off == 0 {
             let vk = self.fx.view_len(b, lop);
             if vk.is_local && f.ln_l == vk.l && f.ln_v == vk.v {
@@ -1324,7 +1157,6 @@ extend Bce {
                 return true;
             }
         }
-        // a length read in place (an inlined guard's `self.len`): its place identity
         if !lk.is_local && !lk.is_const && self.glp.ok && f.lp_ok {
             let flp = fact_lp(f);
             if self.lp_same(b, &self.glp, &flp) {
@@ -1334,10 +1166,6 @@ extend Bce {
         return false;
     }
 
-    /// Does a chain of at most `hops + 1` facts `x <= y` (each over a whole value) lead from value
-    /// `(l, v)` to the length operand `lop`? A guard (`if s.len() < n { return; }`) bounds a loop's
-    /// limit this way.
-    /// Its steps are proved by the lemmas at the end of the file: `bc_chain`.
     fn le_len(self: &mut Self, b: &ir::CoreBody, l: u32, v: u32, lop: u32, hops: u32) bool {
         for i in 0..self.facts.len() {
             let f = *self.facts.at(i);
@@ -1357,13 +1185,10 @@ extend Bce {
         return false;
     }
 
-    /// Is local `l` of an integer type? A float comparison's false edge gives no fact: a NaN makes
-    /// both `a < b` and `b <= a` false.
     const fn int_local(self: &Self, b: &ir::CoreBody, l: u32) bool {
         return self.int_ty(b, b.local(l).ty);
     }
 
-    /// The whole local operand `opid` reads, or IR_NONE.
     const fn op_local(self: &Self, b: &ir::CoreBody, opid: u32) u32 {
         let op = b.operand(opid);
         if op.kind != ir::OP_COPY && op.kind != ir::OP_MOVE {
@@ -1372,7 +1197,6 @@ extend Bce {
         return self.fx.whole_local(b, op.data);
     }
 
-    /// Is `t` an unsigned integer type?
     const fn uns_ty(self: &Self, b: &ir::CoreBody, t: TypeId) bool {
         if t == TYPE_NONE {
             return false;
@@ -1389,9 +1213,6 @@ extend Bce {
         return y.kind == TypeKind::TYPE_BUILTIN && bt_int_width(y.builtin(), false) != 0;
     }
 
-    /// Prove `index < length` for one IN_BOUNDS site. Returns true when removable; fills the
-    /// retained reason otherwise.
-    /// Its steps are proved by the lemmas at the end of the file: `bc_chain`.
     fn prove_elem(self: &mut Self, b: &ir::CoreBody, iop: u32, lop: u32, reason: &mut u8) bool {
         let ik = self.vkey(b, iop);
         let lk = self.vkey(b, lop);
@@ -1399,7 +1220,7 @@ extend Bce {
             if ik.c >= 0 && lk.c >= 0 && ik.c < lk.c {
                 return true;
             }
-            *reason = BR_OVERFLOW_UNKNOWN; // a constant check that can fail must fail at runtime
+            *reason = BR_OVERFLOW_UNKNOWN;
             return false;
         }
         if !ik.is_const && !ik.is_local {
@@ -1411,7 +1232,6 @@ extend Bce {
         }
         for i in 0..self.facts.len() {
             let f = *self.facts.at(i);
-            // `c <= len` proves a constant index below `c`
             if f.kind != 0 && !(f.iconst && ik.is_const && ik.c >= 0 && ik.c < f.ic) {
                 continue;
             }
@@ -1426,13 +1246,10 @@ extend Bce {
             }
         }
         if !self.no_off {
-            // the length's place: the read its local holds, or a guard's in-place read
             let llp = self.lop_place(b, lop);
             if self.offset_lt(b, &ik, &lk, &llp, false) {
                 return true;
             }
-            // a chain through one value at an offset: `j <= n - 1` and `n - 1 < len` (at most four
-            // middle values, each one offset proof)
             let mut tries = 0;
             for i in 0..self.facts.len() {
                 let f = *self.facts.at(i);
@@ -1458,26 +1275,21 @@ extend Bce {
             if self.const_lt(b, &ik, &lk, &llp, false) {
                 return true;
             }
-            // a fixed array's length read is its constant extent
             let ck = self.array_extent(b, &lk);
             if ck.is_const && (self.narrow_below(b, &ik, ck.c) || self.const_lt(b, &ik, &ck, &llp, false)) {
                 return true;
             }
         }
-        // the second source: the solved integer facts
         if self.prove_aligned(b, &ik, lop) {
-            return true; // a relational chain, with the strides known so far
+            return true;
         }
-        if !self.ints_for(b, lop) {
-            // nothing to solve
-        } else if self.int_le(b, iop, lop, true) {
+        if !self.ints_for(b, lop) {} else if self.int_le(b, iop, lop, true) {
             return true;
         } else if self.int_len_bound(b, iop, lop, true) {
             return true;
         } else if self.prove_aligned(b, &ik, lop) {
             return true;
         } else if !self.no_off {
-            // a constant bound rounded down to the index's stride, known now
             let ck = self.array_extent(b, &lk);
             let llp = lenbind_none();
             if ck.is_const && self.const_lt(b, &ik, &ck, &llp, false) {
@@ -1502,14 +1314,10 @@ extend Bce {
         return false;
     }
 
-    /// Is index `ik` an unsigned value of fewer bits cast up, whole, so that it stays below the
-    /// constant length `len` (a `u8` index into 256 elements)?
-    /// Its steps are proved by the lemmas at the end of the file: `bc_narrow`.
     fn narrow_below(self: &Self, b: &ir::CoreBody, ik: &fx::VKey, len: i64) bool {
         if !ik.is_local || ik.off != 0 {
             return false;
         }
-        // the key's own narrower unsigned type (a widening cast keys as its source)
         let t0 = b.local(ik.l).ty;
         if t0 != TYPE_NONE {
             let y0 = *self.fx.p().module_ast_const(b.module).type_at(t0);
@@ -1540,9 +1348,6 @@ extend Bce {
         return (bt == BuiltinType::BT_U8 || bt == BuiltinType::BT_U16 || bt == BuiltinType::BT_U32) && w < 63 && 1i64 << w as i64 <= len;
     }
 
-    /// Prove `start <= len && w <= len - start` for the group check of a vector access: its last lane
-    /// `start + w - 1` is below the length, by the facts, the aligned strides or the intervals.
-    /// Its steps are proved by the lemmas at the end of the file: `bc_group`.
     fn prove_group(self: &mut Self, b: &ir::CoreBody, iop: u32, lop: u32, w: i64, reason: &mut u8) bool {
         let mut ik = self.vkey(b, iop);
         let lk = self.vkey(b, lop);
@@ -1552,9 +1357,6 @@ extend Bce {
         if !ik.is_local {
             return false;
         }
-        // The facts and the strides bound the last lane `start + w - 1`. That bounds `start + w` for a
-        // start that is the true sum of its key, and from a fact over the last lane's key only when
-        // the last lane does not wrap either.
         let sum = ik.off >= 0 || self.sum_ok(b, ik.l, ik.v, ik.off);
         ik.off += w - 1;
         if sum && self.lane_fact(b, &ik, lop) || sum && self.prove_aligned(b, &ik, lop) {
@@ -1578,7 +1380,6 @@ extend Bce {
         return false;
     }
 
-    /// A fact `last < len` over last lane key `ik` (length operand `lop`) whose sum does not wrap.
     fn lane_fact(self: &mut Self, b: &ir::CoreBody, ik: &fx::VKey, lop: u32) bool {
         if !self.nowrap(b, ik.l, ik.v, ik.off) {
             return false;
@@ -1592,34 +1393,28 @@ extend Bce {
         return false;
     }
 
-    /// Prove `start <= end <= len` for one IN_RANGE_BOUNDS site.
-    /// Its steps are proved by the lemmas at the end of the file: `bc_ints`.
     fn prove_range(self: &mut Self, b: &ir::CoreBody, sop: u32, eop: u32, lop: u32, reason: &mut u8) bool {
         let sk = self.vkey(b, sop);
         let ek = self.vkey(b, eop);
         let lk = self.vkey(b, lop);
-        // full-view and constant forms: start <= end from const/identity, end <= len from identity
         let mut e_le_l = false;
         if ek.is_local && lk.is_local && ek.l == lk.l && ek.v == lk.v && ek.off == lk.off {
-            e_le_l = true; // end IS the length value
+            e_le_l = true;
         } else if ek.is_const && lk.is_const && ek.c >= 0 && ek.c <= lk.c {
             e_le_l = true;
         } else if ek.is_local && lk.is_local && ek.off == 0 && lk.off == 0 {
-            // both carry the same still-current length-place identity
             let ep = self.len_place_of(ek.l);
             let lp = self.len_place_of(lk.l);
             if ep.ok && lp.ok && self.lp_same(b, &ep, &lp) {
                 e_le_l = true;
             }
         } else if ek.is_const && lk.is_local && lk.off == 0 {
-            // a constant end against the fixed extent of a raw array
             let cl = self.const_len_of(b, lk.l);
             if cl >= 0 && ek.c >= 0 && ek.c <= cl {
                 e_le_l = true;
             }
         }
         if !e_le_l {
-            // a fact recorded by an earlier equal-or-stronger range check
             for i in 0..self.facts.len() {
                 let f = *self.facts.at(i);
                 if f.kind == 1 && self.idx_matches(&f, &ek, true) && self.len_matches(b, &f, lop) {
@@ -1629,7 +1424,6 @@ extend Bce {
             }
         }
         if !e_le_l {
-            // the facts over the end: below the length, or below a fixed array's extent
             let llp = if lk.is_local && lk.off == 0 {
                 self.len_place_of(lk.l)
             } else {
@@ -1655,7 +1449,6 @@ extend Bce {
         } else if sk.is_local && ek.is_local && sk.l == ek.l && sk.v == ek.v && sk.off == ek.off {
             s_le_e = true;
         } else {
-            // the facts over the start against the end
             let elp = if ek.is_local && ek.off == 0 {
                 self.len_place_of(ek.l)
             } else {
@@ -1670,9 +1463,6 @@ extend Bce {
         return true;
     }
 
-    /// Do the solved integer facts prove `x < y` (`strict`) or `x <= y` here? A signed operand counts when
-    /// its interval is non-negative, where its value is its unsigned one (an `i32` counter from 0).
-    /// Its steps are proved by the lemmas at the end of the file: `bc_ints`.
     fn int_le(self: &Self, b: &ir::CoreBody, xop: u32, yop: u32, strict: bool) bool {
         let mut xw: u32 = 0;
         let mut xs = false;
@@ -1689,7 +1479,6 @@ extend Bce {
         return x.hi <= y.lo;
     }
 
-    /// Did a loop-header widening change the index's interval?
     fn int_widened(self: &Self, b: &ir::CoreBody, iop: u32) bool {
         let mut w: u32 = 0;
         let mut sg = false;
@@ -1697,8 +1486,6 @@ extend Bce {
         return w != 0 && f.wid;
     }
 
-    /// The stride and phase of the value (local `l`, version `v`): the solved facts when the version
-    /// is current, or an alignment binding. (1, 0) when nothing is known.
     const fn stride_of(self: &Self, l: u32, v: u32, st: &mut u64, ph: &mut u64) {
         *st = 1;
         *ph = 0;
@@ -1717,7 +1504,7 @@ extend Bce {
         }
         *st = s;
         if s == 0 {
-            *ph = f.lo; // exact: the phase is the value (a non-negative index)
+            *ph = f.lo;
             if f.ln {
                 *st = 1;
             }
@@ -1726,10 +1513,6 @@ extend Bce {
         *ph = f.ph;
     }
 
-    /// Prove `l + c < len` (the index key `ik`) from a fact `l < y` (or `l <= y`) and a fact `y <= len`
-    /// (or `y < len`): `l` and `y` are multiples of a common stride A with the same phase, so `l < y`
-    /// gives `l + c < y` for every `c < A`, with no wrap of `l + c`.
-    /// Its steps are proved by the lemmas at the end of the file: `bc_chain`, `bc_aligned`, `bc_phase`.
     fn prove_aligned(self: &mut Self, b: &ir::CoreBody, ik: &fx::VKey, lop: u32) bool {
         if !ik.is_local || ik.off < 0 {
             return false;
@@ -1739,7 +1522,7 @@ extend Bce {
             if f1.iconst || f1.il != ik.l || f1.iv != ik.v || f1.ioff != 0 || !f1.ln_ok || f1.ln_off != 0 {
                 continue;
             }
-            let mut need_strict = false; // f2 must be y < len
+            let mut need_strict = false;
             if f1.kind == 0 {
                 if ik.off > 0 {
                     let mut sl: u64 = 1;
@@ -1781,8 +1564,6 @@ extend Bce {
         return false;
     }
 
-    /// The receiver place behind the single `&self` argument of a len call, or IR_NONE. The
-    /// argument may sit behind whole-local copies of the autoref temp.
     const fn len_call_receiver(self: &Self, b: &ir::CoreBody, t: &ir::Terminator) u32 {
         let opid = b.oper_arg(t.args_start as usize);
         let op = b.operand(opid);
@@ -1796,12 +1577,9 @@ extend Bce {
                 return rb.pl;
             }
         }
-        // the receiver reached the call as a direct place copy (by-value view or elided autoref):
-        // that place IS the collection identity
         return op.data;
     }
 
-    /// Populate the per-package stdlib bounds module table once per worker.
     fn init_sbk(self: &mut Self, pkg: &loader::Package) {
         if self.sbk_pkg == pkg as *const loader::Package {
             return;
@@ -1830,7 +1608,6 @@ extend Bce {
         }
     }
 
-    /// Cached O(1) stdlib bounds-check classification for call target `d` (255 = `len`/`is_empty`).
     fn sbk_of(self: &mut Self, d: DefId, args_len: u32) u8 {
         if d.node == NODE_NONE || (d.node & NODE_BODY) != 0 || d.module as usize >= self.sbk_mod_off.len() {
             return ir::SBK_NONE;
@@ -1861,7 +1638,6 @@ extend Bce {
         return k;
     }
 
-    /// Whether block `blk` ends in a stdlib bounds-checked call (`SBK_*`) that `bce` can prove.
     fn sbk_site(self: &mut Self, b: &ir::CoreBody, blk: u32) bool {
         let t = &b.block_ref(blk).term;
         if t.kind != ir::TM_CALL || t.intr != ir::CI_NONE || t.proved == ir::CP_BOUNDS || t.callee.node == NODE_NONE || t.args_len < 2 {
@@ -1871,7 +1647,6 @@ extend Bce {
         return k == ir::SBK_ELEM_PTR || k == ir::SBK_ARR_ELEM_PTR || k == ir::SBK_STR_BYTE_AT || k == ir::SBK_ELEM_SET || k == ir::SBK_SLICE_SET || k == ir::SBK_ARR_SET || k == ir::SBK_STR_SLICE;
     }
 
-    /// Whether operand `opid` has an unsigned builtin integer type.
     const fn is_unsigned_op(self: &Self, b: &ir::CoreBody, opid: u32) bool {
         let ty = b.operand(opid).ty;
         if ty == TYPE_NONE {
@@ -1881,7 +1656,6 @@ extend Bce {
         return y.kind == TypeKind::TYPE_BUILTIN && bt_is_unsigned(y.builtin());
     }
 
-    /// Compile-time length `N` of an `Array<T, N>` receiver operand (`SBK_ARR_*`), or -1 when unknown.
     const fn sbk_array_len(self: &Self, b: &ir::CoreBody, opid: u32) i64 {
         let mut ty = b.operand(opid).ty;
         if ty == TYPE_NONE {
@@ -1922,9 +1696,6 @@ extend Bce {
         return n as i64;
     }
 
-    /// Prove a stdlib bounds-checked call (`Vector::at/set/index/index_mut`, `Slice::index/index_mut/set`,
-    /// `str::byte_at/slice`, `Array::at/set/index/index_mut`) using the standing BCE facts, marking
-    /// `CP_BOUNDS` when proved and recording the post-call bounds fact for dominated accesses.
     fn check_sbk_call(self: &mut Self, b: &mut ir::CoreBody, blk: u32, t: &mut ir::Terminator, check_only: bool) {
         if t.kind != ir::TM_CALL || t.intr != ir::CI_NONE || t.callee.node == NODE_NONE || t.args_len < 2 {
             return;
@@ -2014,10 +1785,6 @@ extend Bce {
         }
     }
 
-    // ---- range-check coalescing ----------------------------------------------------------------
-
-    // The absolute offset from coalescing root `ik` of operand `opid` (whole local `x`, IR_NONE
-    // when it is none): an in-window alias of `x` first, else the operand's own clean chain.
     const fn root_off(self: &mut Self, b: &ir::CoreBody, x: u32, opid: u32, ik: &fx::VKey, off: &mut i64) bool {
         if x != ir::IR_NONE {
             let mut q = self.la_dest.len();
@@ -2037,25 +1804,14 @@ extend Bce {
         return false;
     }
 
-    /// Can a window's `+` or `-` not panic? Where overflow wraps, always. Where it traps, only a step of
-    /// the root (`aff`) to an offset `off` among the members' (`root` to `root + 7`): the first check
-    /// passed, so `root + root_off` lies below the length and such a sum cannot overflow.
-    /// Its steps are proved by the lemmas at the end of the file: `bc_reach`.
     const fn quiet_step(self: &Self, aff: bool, off: i64, root_off: i64) bool {
         return !self.traps || aff && off >= root_off && self.reach_ok(off - root_off);
     }
 
-    /// May a window reach a member `d` past the first? `+1` always: the first member is below its length.
-    /// Further only where the members index elements of a nonzero size (`wsized`): a zero-sized element's
-    /// length bounds no byte range, and `root + d` could wrap (a widened guard would then panic where
-    /// the member's index wrapped, or before its overflow trap).
-    /// Its steps are proved by the lemmas at the end of the file: `bc_reach`.
     const fn reach_ok(self: &Self, d: i64) bool {
         return d <= 1 || self.wsized && d < 8;
     }
 
-    /// Does place `pl` index elements of a nonzero size by root `ik` at its own offset (the first
-    /// member's access)?
     fn elem_step(self: &mut Self, b: &ir::CoreBody, pl: u32, ik: &fx::VKey) bool {
         let p = b.place(pl);
         for i in 0..p.proj_len {
@@ -2082,11 +1838,6 @@ extend Bce {
         return false;
     }
 
-    /// Lookahead from the unproven element check at `si` for later checks over the same affine
-    /// root and the same length value, separated only by statements that cannot write memory or
-    /// panic. On a hit the CURRENT check is rewritten in place to IN_BOUNDS_GROUP covering the
-    /// widest offset span (one stronger check at the first site; the members then prove against
-    /// the per-offset facts recorded here). Returns the number of later member checks covered.
     fn try_coalesce(self: &mut Self, b: &mut ir::CoreBody, bb: &ir::BasicBlock, si: u32, rid: usize, iop: u32, lop: u32) u32 {
         let ik = self.vkey(b, iop);
         if !ik.is_local {
@@ -2096,13 +1847,11 @@ extend Bce {
         if !lk.is_const && !lk.is_local {
             return 0;
         }
-        // the base length identity: a value key, plus a place identity when one is bound
         let mut lb = lenbind_none();
         if lk.is_local && lk.off == 0 {
             lb = self.len_place_of(lk.l);
         }
         self.cstamp += 1;
-        // in-window definitions: affine aliases of the root (absolute offsets) and length copies
         self.la_dest.clear();
         self.la_off.clear();
         self.ll_dest.clear();
@@ -2110,7 +1859,6 @@ extend Bce {
         let mut maxoff = ik.off;
         let mut members: u32 = 0;
         let mut sj = si + 1;
-        // a length known below CMAX bounds the root: no member step wraps
         let ck0 = self.array_extent(b, &lk);
         self.wsized = ck0.is_const && ck0.c >= 0 && ck0.c <= CMAX;
         let scan_end = if bb.stmt_len > si + 48 {
@@ -2129,13 +1877,11 @@ extend Bce {
             }
             let p2 = b.place(s2.place);
             if p2.proj_len != 0 {
-                break; // an interior or deref write can alias the collection
+                break;
             }
             if p2.base == ik.l || lk.is_local && p2.base == lk.l || lb.ok && p2.base == b.place(lb.pl).base {
-                break; // the root index, the length value, or the collection itself is redefined
+                break;
             }
-            // resolve one whole-local-copy operand to an absolute root offset, through the
-            // in-window aliases first, then the clean pre-window chains
             let rv2 = b.rvalue(s2.rvalue);
             let k2 = rv2.kind;
             let mut bind_aff = false;
@@ -2144,7 +1890,7 @@ extend Bce {
             let mut bind_pl: u32 = 0;
             if k2 == ir::RV_INTRINSIC && rv2.c == ir::IN_BOUNDS {
                 if rv2.item.node == ir::CHECK_LANES {
-                    break; // a lane check keeps its own trap text
+                    break;
                 }
                 let iop2 = b.oper_arg(rv2.a as usize);
                 let lop2 = b.oper_arg((rv2.a + 1) as usize);
@@ -2155,7 +1901,6 @@ extend Bce {
                     x = self.fx.whole_local(b, o2.data);
                 }
                 let have2 = self.root_off(b, x, iop2, &ik, &mut off2);
-                // length identity: same value key, or an in-window copy of the same length place
                 let mut same_len = false;
                 let k3 = self.vkey_c(b, lop2);
                 if lk.is_const {
@@ -2178,13 +1923,13 @@ extend Bce {
                     }
                 }
                 if !have2 || !same_len || off2 < ik.off || !self.reach_ok(off2 - ik.off) {
-                    break; // an unrelated check is another possible panic: never move past it
+                    break;
                 }
                 if off2 > maxoff {
                     maxoff = off2;
                 }
                 members += 1;
-                bind_aff = true; // the checked-index temp carries the member value
+                bind_aff = true;
                 bind_off = off2;
             } else if k2 == ir::RV_USE {
                 let o2 = b.operand(rv2.a);
@@ -2204,26 +1949,20 @@ extend Bce {
                 }
             } else if k2 == ir::RV_BINARY && (rv2.c == tt::TokenType::Plus as u8 || rv2.c == tt::TokenType::Minus as u8) {
                 if !self.check_affine_step(b, &rv2, &ik, &mut bind_aff, &mut bind_off) {
-                    break; // an overflow trap would come before the group's panic
+                    break;
                 }
-            } else if k2 == ir::RV_BINARY && (rv2.c == tt::TokenType::LessThan as u8 || rv2.c == tt::TokenType::LessThanEqual as u8) {
-                // pure comparison
-            } else if k2 == ir::RV_INTRINSIC && rv2.c == ir::IN_BOUNDS_PROVEN {
-                // cannot panic
-            } else if k2 == ir::RV_LEN {
+            } else if k2 == ir::RV_BINARY && (rv2.c == tt::TokenType::LessThan as u8 || rv2.c == tt::TokenType::LessThanEqual as u8) {} else if k2 == ir::RV_INTRINSIC && rv2.c == ir::IN_BOUNDS_PROVEN {} else if k2 == ir::RV_LEN {
                 if lb.ok && self.fx.places_eq(b, rv2.a, lb.pl) {
                     bind_len = true;
                     bind_pl = rv2.a;
                 }
             } else if k2 == ir::RV_REF || k2 == ir::RV_ADDR || k2 == ir::RV_DISCRIMINANT {
-                // pure reads
                 if !self.wsized && k2 != ir::RV_DISCRIMINANT && self.elem_step(b, rv2.a, &ik) {
                     self.wsized = true;
                 }
             } else {
-                break; // anything else may write memory, allocate, or panic
+                break;
             }
-            // a reassigned local no longer names its old value anywhere below
             self.cwritten.set(p2.base as usize, self.cstamp);
             let mut q2: usize = 0;
             while q2 < self.la_dest.len() {
@@ -2252,7 +1991,6 @@ extend Bce {
         if members == 0 || maxoff <= ik.off {
             return 0;
         }
-        // rewrite this check to the group form: (index, len, width)
         let w = maxoff - ik.off + 1;
         let ut = b.rvalue(rid as u32).target;
         let start = b.push_group_ops(iop, lop, w, ut);
@@ -2261,7 +1999,6 @@ extend Bce {
         rv0.b = 3;
         rv0.c = ir::IN_BOUNDS_GROUP;
         b.set_rv(rid as u32, rv0);
-        // per-offset facts: the group proves root+k < len for every covered offset
         for k in 0..w {
             let mut ikk = ik;
             ikk.off = ik.off + k;
@@ -2270,9 +2007,6 @@ extend Bce {
         return members;
     }
 
-    // ---- guard widening ------------------------------------------------------------------------
-
-    // The block a panic-guard path from `blk0` ends in (the `doomed_panic` walk), or IR_NONE.
     const fn doomed_end(self: &Self, b: &ir::CoreBody, blk0: u32) u32 {
         let mut cur = blk0;
         for _h in 0..4 {
@@ -2285,9 +2019,6 @@ extend Bce {
         return ir::IR_NONE;
     }
 
-    // The value operand `opid` names on the panic-guard path from `blk0`: a constant (its id), or the
-    // qualified-name rvalue the path last assigned its whole local (its id, `is_rv` set). IR_NONE for
-    // anything else.
     const fn path_value(self: &Self, b: &ir::CoreBody, blk0: u32, opid: u32, is_rv: &mut bool) u32 {
         *is_rv = false;
         let op = b.operand(opid);
@@ -2328,9 +2059,6 @@ extend Bce {
         return found;
     }
 
-    /// Do the panic-guard paths from `d1` and `d2` fail alike: both end in an unreachable trap, or
-    /// both call one `@noreturn` callee with equal constant arguments (one literal of one source, or
-    /// the qualified name of one type)?
     const fn same_panic(self: &Self, b: &ir::CoreBody, d1: u32, d2: u32) bool {
         let e1 = self.doomed_end(b, d1);
         let e2 = self.doomed_end(b, d2);
@@ -2365,7 +2093,6 @@ extend Bce {
                 return false;
             }
             if x.kind == ir::CK_STR {
-                // Two literals of one text (`val` keeps their form).
                 if self.const_text(b, &x) != self.const_text(b, &y) {
                     return false;
                 }
@@ -2376,7 +2103,6 @@ extend Bce {
         return true;
     }
 
-    // The source text of constant `c`: an inlined one spans the module its `item` names.
     const fn const_text(self: &Self, b: &ir::CoreBody, c: &ir::Constant) str {
         let m = pick(c.item.node != NODE_NONE, c.item.module, b.module);
         let src = self.fx.p().modules.at(m as usize).source.as_str();
@@ -2386,7 +2112,6 @@ extend Bce {
         return src.slice(c.raw.start as usize, c.raw.end as usize);
     }
 
-    // The local a length identity's place is based on.
     const fn lp_base(self: &Self, b: &ir::CoreBody, lb: &LenBind) u32 {
         if (lb.pl & fx::SYNTH_PL) != 0 {
             return lb.pl & ~fx::SYNTH_PL;
@@ -2394,7 +2119,6 @@ extend Bce {
         return b.place(lb.pl).base;
     }
 
-    // The statement of block `blk` that last assigns whole local `l`, or IR_NONE.
     const fn def_in(self: &Self, b: &ir::CoreBody, blk: u32, l: u32) u32 {
         let bb = b.block(blk);
         let mut si = bb.stmt_len;
@@ -2408,10 +2132,6 @@ extend Bce {
         return ir::IR_NONE;
     }
 
-    /// The panic guard block `blk` ends in, branching on the comparison statement `sid`: when one
-    /// edge is a pure panic and the other needs a strict `index < len`, sets the index and length
-    /// operands, the survivor and the doomed block, and `len_b` when the length is the canonical
-    /// right side (`index < len`; else the guard panics on `len <= index`).
     const fn guard_shape(
         self: &Self,
         b: &ir::CoreBody,
@@ -2429,7 +2149,6 @@ extend Bce {
         if rv.kind != ir::RV_BINARY {
             return false;
         }
-        // canonical `ca OP cb` with OP in {<, <=}
         let swap = rv.c == tt::TokenType::GreaterThan as u8 || rv.c == tt::TokenType::GreaterThanEqual as u8;
         let le = rv.c == tt::TokenType::LessThanEqual as u8 || rv.c == tt::TokenType::GreaterThanEqual as u8;
         if !swap && !le && rv.c != tt::TokenType::LessThan as u8 {
@@ -2458,8 +2177,6 @@ extend Bce {
         return false;
     }
 
-    // How many operands read whole local `l`: counted once per body, since the run adds no operand
-    // that reads a local and rewrites none.
     fn local_reads(self: &mut Self, b: &ir::CoreBody, l: u32) u32 {
         if self.reads.len() == 0 {
             self.reads.resize_default(b.locals_len());
@@ -2474,7 +2191,6 @@ extend Bce {
         return self.reads[l as usize];
     }
 
-    // The place operand `opid` reads in place (a copy of a projected place), else IR_NONE.
     const fn in_place_read(self: &Self, b: &ir::CoreBody, opid: u32) u32 {
         let op = b.operand(opid);
         if (op.kind == ir::OP_COPY || op.kind == ir::OP_MOVE) && b.place(op.data).proj_len != 0 {
@@ -2483,10 +2199,6 @@ extend Bce {
         return ir::IR_NONE;
     }
 
-    /// One statement of a widening window: true when it writes no memory, cannot panic (the
-    /// arithmetic `try_coalesce` crosses too) and redefines none of the index root `ik`, the length
-    /// local `lk` and the locals `pr` the length read is based on. Records in-window affine aliases of
-    /// the root (like `try_coalesce`), references, and copies of in-place reads.
     fn widen_step(self: &mut Self, b: &ir::CoreBody, s2: &ir::Statement, ik: &fx::VKey, lk: &fx::VKey, pr: &[u32; 3]) bool {
         if s2.kind == ir::ST_STORAGE_LIVE {
             return true;
@@ -2506,8 +2218,8 @@ extend Bce {
         let k2 = rv2.kind;
         let mut bind_aff = false;
         let mut bind_off: i64 = 0;
-        let mut bind_pl = ir::IR_NONE; // the place an in-place read copies
-        let mut bind_rf = ir::IR_NONE; // the place a reference is taken of
+        let mut bind_pl = ir::IR_NONE;
+        let mut bind_rf = ir::IR_NONE;
         if k2 == ir::RV_USE {
             let o2 = b.operand(rv2.a);
             if o2.kind == ir::OP_COPY || o2.kind == ir::OP_MOVE {
@@ -2530,16 +2242,11 @@ extend Bce {
             }
         } else if k2 == ir::RV_BINARY && (rv2.c == tt::TokenType::Plus as u8 || rv2.c == tt::TokenType::Minus as u8) {
             if !self.check_affine_step(b, &rv2, ik, &mut bind_aff, &mut bind_off) {
-                return false; // an overflow trap would come before the widened guard's panic
+                return false;
             }
-        } else if k2 == ir::RV_BINARY && (rv2.c == tt::TokenType::LessThan as u8 || rv2.c == tt::TokenType::LessThanEqual as u8 || rv2.c == tt::TokenType::GreaterThan as u8 || rv2.c == tt::TokenType::GreaterThanEqual as u8) {
-            // a pure comparison
-        } else if k2 == ir::RV_INTRINSIC && (rv2.c == ir::IN_BOUNDS_PROVEN || rv2.c == ir::IN_BOUNDS_GROUP_PROVEN || rv2.c == ir::IN_GROUP_FITS) {
-            // cannot panic
-        } else if k2 != ir::RV_ADDR && k2 != ir::RV_LEN && k2 != ir::RV_DISCRIMINANT {
-            return false; // anything else may write memory, allocate, or panic
+        } else if k2 == ir::RV_BINARY && (rv2.c == tt::TokenType::LessThan as u8 || rv2.c == tt::TokenType::LessThanEqual as u8 || rv2.c == tt::TokenType::GreaterThan as u8 || rv2.c == tt::TokenType::GreaterThanEqual as u8) {} else if k2 == ir::RV_INTRINSIC && (rv2.c == ir::IN_BOUNDS_PROVEN || rv2.c == ir::IN_BOUNDS_GROUP_PROVEN || rv2.c == ir::IN_GROUP_FITS) {} else if k2 != ir::RV_ADDR && k2 != ir::RV_LEN && k2 != ir::RV_DISCRIMINANT {
+            return false;
         }
-        // a reassigned local no longer names its old value anywhere below
         self.cwritten.set(p2.base as usize, self.cstamp);
         for q in 0..self.la_dest.len() {
             if self.la_dest[q] == p2.base {
@@ -2602,7 +2309,6 @@ extend Bce {
         return self.quiet_step(*bind_aff, *bind_off, ik.off);
     }
 
-    // The place window table `dest`/`pl` binds local `x` to, else IR_NONE.
     const fn window_copy(self: &Self, dest: &Vector<u32>, pl: &Vector<u32>, x: u32) u32 {
         let mut q = dest.len();
         while q > 0 {
@@ -2614,8 +2320,6 @@ extend Bce {
         return ir::IR_NONE;
     }
 
-    // Read place `pl` written from its root: when it first derefs a reference bound to `&q` (in the
-    // window, else by the walk and not reassigned in the window), `q` with `skip` 1; else IR_NONE.
     const fn read_root(self: &Self, b: &ir::CoreBody, pl: u32, skip: &mut u32) u32 {
         *skip = 0;
         let p = b.place(pl);
@@ -2638,7 +2342,6 @@ extend Bce {
         return ir::IR_NONE;
     }
 
-    // Projection `i` of read place `pl` written from its root `root` (IR_NONE: `pl` itself) past `skip`.
     const fn read_proj(self: &Self, b: &ir::CoreBody, root: u32, pl: u32, skip: u32, i: u32) ir::Projection {
         let n0 = if root == ir::IR_NONE {
             0u32
@@ -2651,7 +2354,6 @@ extend Bce {
         return b.proj(b.place(pl).proj_start + skip + i - n0);
     }
 
-    // The projection count of root `r` (IR_NONE: none).
     const fn root_len(self: &Self, b: &ir::CoreBody, r: u32) u32 {
         if r == ir::IR_NONE {
             return 0;
@@ -2659,8 +2361,6 @@ extend Bce {
         return b.place(r).proj_len;
     }
 
-    /// Do read places `p1` and `p2` name one place once each is written from its root: one base local
-    /// and equal projections (no dynamic index)?
     const fn same_read(self: &Self, b: &ir::CoreBody, p1: u32, p2: u32) bool {
         let mut s1: u32 = 0;
         let mut s2: u32 = 0;
@@ -2683,7 +2383,6 @@ extend Bce {
         return true;
     }
 
-    // The base locals read place `pl` depends on: its own base, and its root's (`read_root`).
     const fn read_bases(self: &Self, b: &ir::CoreBody, pl: u32, pr: &mut [u32; 3]) {
         let mut sk: u32 = 0;
         let r = self.read_root(b, pl, &mut sk);
@@ -2695,8 +2394,6 @@ extend Bce {
         };
     }
 
-    // The place length operand `lop` reads in place, through an in-window copy (`widen_step`), else
-    // IR_NONE.
     const fn window_read(self: &Self, b: &ir::CoreBody, lop: u32) u32 {
         let r = self.in_place_read(b, lop);
         if r != ir::IR_NONE {
@@ -2713,18 +2410,14 @@ extend Bce {
         return self.window_copy(&self.ll_dest, &self.ll_pl, x);
     }
 
-    // The place whole local `l` holds a read of, through the copies made of it in block `blk` and in
-    // the blocks that reach it alone by a goto, when nothing after the read writes memory or a base
-    // local the read depends on (`read_bases`); IR_NONE else.
     fn block_read(self: &Self, b: &ir::CoreBody, blk: u32, l: u32) u32 {
-        let mut chain: [u32; 4] = [[0] = ir::IR_NONE]; // the blocks after `cur`, up to `blk`
+        let mut chain: [u32; 4] = [[0] = ir::IR_NONE];
         let mut nc: usize = 0;
         let mut cur = blk;
         let mut x = l;
         for _h in 0..8 {
             let sid = self.def_in(b, cur, x);
             if sid == ir::IR_NONE {
-                // the read is in the one block that reaches `cur`, by a goto
                 if nc == 4 || self.fx.npred[cur as usize] != 1 {
                     return ir::IR_NONE;
                 }
@@ -2771,7 +2464,6 @@ extend Bce {
         return ir::IR_NONE;
     }
 
-    // Do statements `lo..hi` write no memory and none of the locals `pr`?
     const fn no_write_since(self: &Self, b: &ir::CoreBody, lo: u32, hi: u32, pr: &[u32; 3]) bool {
         for k in lo..hi {
             let s = b.stmt(k);
@@ -2786,18 +2478,10 @@ extend Bce {
         return true;
     }
 
-    /// Guard widening. Block `blk` ends in a panic guard on local `cl` (comparison `cb`, unproven)
-    /// whose survivor needs `index < len`. Lookahead along the survivor for later guards
-    /// `root + k < len` over the same root and the same length that panic alike, separated only by
-    /// statements `widen_step` accepts. On a hit the guard's comparison becomes
-    /// `IN_GROUP_FITS(index, len, width)` over the widest offset and keeps its panic: a member that
-    /// would fail panics with the same panic, only before pure statements. The true edge then
-    /// proves every member, which folds. Returns the number of members.
-    /// Its steps are proved by the lemmas at the end of the file: `bc_group_fits`.
     fn try_widen(self: &mut Self, b: &mut ir::CoreBody, blk: u32, cl: u32, cb: &CmpBind) u32 {
         let sid = self.def_in(b, blk, cl);
         if sid == ir::IR_NONE || self.local_reads(b, cl) != 1 {
-            return 0; // the branch must be the comparison's only reader
+            return 0;
         }
         let mut iop = ir::IR_NONE;
         let mut lop = ir::IR_NONE;
@@ -2809,7 +2493,6 @@ extend Bce {
         }
         let ik = pick(len_b, cb.a, cb.b);
         let lk = pick(len_b, cb.b, cb.a);
-        // a fresh window: no table of an earlier one (of this body or another) may answer for this one
         self.cstamp += 1;
         self.la_dest.clear();
         self.la_off.clear();
@@ -2817,7 +2500,6 @@ extend Bce {
         self.ll_pl.clear();
         self.rf_dest.clear();
         self.rf_pl.clear();
-        // the length read in place, directly or by a copy this block made
         let mut lread = self.in_place_read(b, lop);
         let lo = b.operand(lop);
         if lread == ir::IR_NONE && (lo.kind == ir::OP_COPY || lo.kind == ir::OP_MOVE) && self.fx.whole_local(b, lo.data) != ir::IR_NONE {
@@ -2827,7 +2509,6 @@ extend Bce {
             return 0;
         }
         let lb = pick(len_b, cb.b_lp, cb.a_lp);
-        // the window keeps every local the length read depends on
         let mut pr: [u32; 3] = [[0] = ir::IR_NONE];
         if lread != ir::IR_NONE {
             self.read_bases(b, lread, &mut pr);
@@ -2892,7 +2573,6 @@ extend Bce {
             ) || !self.same_panic(b, doom, doom2) {
                 break;
             }
-            // the member's index: an affine offset of the root
             let mut off2: i64 = 0;
             let o3 = b.operand(iop2);
             let mut x = ir::IR_NONE;
@@ -2902,8 +2582,6 @@ extend Bce {
             if !self.root_off(b, x, iop2, &ik, &mut off2) || off2 < ik.off || !self.reach_ok(off2 - ik.off) {
                 break;
             }
-            // its length: the same value, or the same place read again (the window wrote no memory
-            // and kept the place's base)
             let k3 = self.vkey_c(b, lop2);
             let lread2 = self.window_read(b, lop2);
             let same_len = lk.is_const && k3.is_const && k3.c == lk.c || lk.is_local && k3.is_local && k3.l == lk.l && k3.v == lk.v && k3.off == lk.off || lread != ir::IR_NONE && lread2 != ir::IR_NONE && self.same_read(
@@ -2923,7 +2601,6 @@ extend Bce {
         if members == 0 || maxoff <= ik.off {
             return 0;
         }
-        // the comparison becomes IN_GROUP_FITS(index, len, width); true is the survivor
         let w = maxoff - ik.off + 1;
         let start = b.push_group_ops(iop, lop, w, Ast::builtin(BuiltinType::BT_USIZE));
         let rid = b.stmt(sid).rvalue as usize;
@@ -2950,9 +2627,6 @@ extend Bce {
         );
         return members;
     }
-    /// At join `j` of two forward edges from the branch of its immediate dominator `d` on `a < b`
-    /// (or `a <= b`): a local each side copies, `a` on the true side and `b` on the false one, is
-    /// their minimum (`l <= a`, `l <= b`); swapped, their maximum.
     fn phi_facts(self: &mut Self, b: &ir::CoreBody, j: u32, d: u32) {
         let t = b.block(d).term;
         let tt9 = bool_target(b, &t, true);
@@ -2968,7 +2642,6 @@ extend Bce {
         if !cb.ok || cb.my_v != ck.v || cb.w != 0 || !cb.a.is_local || !cb.b.is_local {
             return;
         }
-        // each predecessor's chain of one-predecessor blocks back to its side's first block
         let p0 = self.fx.plist[self.fx.pstart[j as usize] as usize];
         let p1 = self.fx.plist[self.fx.pstart[j as usize] as usize + 1];
         let pt = pick(self.side_of(p0, tt9), p0, p1);
@@ -2976,7 +2649,6 @@ extend Bce {
         if !self.side_of(pt, tt9) || !self.side_of(pf, ft9) {
             return;
         }
-        // the locals the true side's chain writes, from its last block back
         let mut x = pt;
         for _g in 0..SIDE_MAX {
             let bt = b.block(x);
@@ -2993,13 +2665,10 @@ extend Bce {
         }
     }
 
-    /// The minimum (maximum) rule of `phi_facts` for local `l`, written on the sides ending in `pt`
-    /// (true) and `pf` (false) of comparison `cb`.
     fn phi_local(self: &mut Self, cb: &CmpBind, pt: u32, pf: u32, l: u32) {
         if l == ir::IR_NONE {
             return;
         }
-        // the last copy into `l` on each side
         let kt = self.side_copy(pt, l);
         let kf = self.side_copy(pf, l);
         if !kt.is_local || !kf.is_local {
@@ -3016,13 +2685,6 @@ extend Bce {
         }
     }
 
-    /// `x + y` (operands `xo`, `yo`, either order) bounded by either:
-    /// 1. `x < d` / `x <= d` (`x < d + 1`) where `d = a - y` (`diffof`) is exact (overflow traps, or
-    ///    `y <= a`), giving `x + y < a` (`strict = true`) or `x + y <= a` (`strict = false`); or
-    /// 2. unsigned `x <= m` (`m = const_hi <= 63`) and `y + k <= a` (`k > m`) or `y + k < a`
-    ///    (`k >= m`) where `y + k` does not wrap (`sum_ok`), giving `x + y < a` (`strict = true`),
-    ///    or `y + m <= a` giving `x + y <= a` (`strict = false`).
-    /// Its steps are proved by `bc_window`, `bc_window_strict`, and `bc_window_off`.
     fn window_fact(self: &Self, b: &ir::CoreBody, xo: u32, yo: u32, strict: &mut bool, out_lp: &mut LenBind) fx::VKey {
         *strict = false;
         *out_lp = lenbind_none();
@@ -3153,12 +2815,6 @@ extend Bce {
         return best_a;
     }
 
-    /// Is `rv` (a binary operation) the midpoint `m = lo + (x - lo) / c` (`c >= 2`, or `>> c` with
-    /// `c >= 1`) or `m = (lo + x) / c` (or `>> c`; `sym`: `lo` and `x` may swap) of unsigned `lo`
-    /// and `x`, its parts defined once in statements `s0 ..` of its block before its own `sid`, with
-    /// no write of `lo` or `x` from the first part on? Where `lo <= x` holds, `m <= x`, and where
-    /// `lo < x`, `m < x` (a wrapped sum is below `x` too).
-    /// Its steps are proved by the lemmas at the end of the file: `bc_mid_div`, `bc_mid_shr`, `bc_mid_sum`.
     fn mid_shape(
         self: &Self,
         b: &ir::CoreBody,
@@ -3252,7 +2908,6 @@ extend Bce {
         return true;
     }
 
-    /// Does binary `rv` divide by a constant of 2 or more, or shift right by 1 or more?
     const fn halves(self: &Self, b: &ir::CoreBody, rv: &ir::Rvalue) bool {
         if rv.kind != ir::RV_BINARY {
             return false;
@@ -3266,7 +2921,6 @@ extend Bce {
         return op == tt::TokenType::Slash as u8 && v >= 2 || op == tt::TokenType::RightShift as u8 && v >= 1 && v < 64;
     }
 
-    /// The one definition of local `l` when it is a statement in `s0 .. before`, else IR_NONE.
     const fn part_def(self: &Self, b: &ir::CoreBody, l: u32, s0: u32, before: u32) u32 {
         if l == ir::IR_NONE || l as usize >= self.fx.def1.len() {
             return ir::IR_NONE;
@@ -3278,11 +2932,6 @@ extend Bce {
         return d;
     }
 
-    /// A local `x` the loop writes once, `x = m`, with `m` a midpoint of `x` and `lo` (`mid_shape`) in
-    /// a block `M` outside nested loops that the staying edge `stay` of exit test `e` (`x rel lo`, `rel`
-    /// `>` or `>=`, compared in `e`) dominates, and whose write of `x` and every write of `lo` come
-    /// after it (in blocks `M` strictly dominates): each iteration's `M` reads the `x` and `lo` its test
-    /// read, so `m <= x`, and `x` stays at most its entry value (a counter stepping down).
     fn mid_try(self: &mut Self, b: &ir::CoreBody, e: u32, stay: u32, rel: u8, cs: u32, io: u32, yo: u32) {
         let x = self.op_local(b, io);
         let lo = self.op_local(b, yo);
@@ -3334,7 +2983,7 @@ extend Bce {
         if !self.mid_shape(b, b.block(mb).stmt_start, ms, &mrv, &mut l2, &mut x2, &mut sym) || !(l2 == lo && x2 == x || sym && l2 == x && x2 == lo) {
             return;
         }
-        let ek = self.vkey(b, io); // the value on entry (not yet bumped)
+        let ek = self.vkey(b, io);
         self.ivs.push(
             IvCand {
                 yk: fx::vkey_none(),
@@ -3349,8 +2998,6 @@ extend Bce {
         );
     }
 
-    /// Is block `p` side target `s` or reached from it through blocks of one predecessor (at most
-    /// SIDE_MAX)?
     const fn side_of(self: &Self, p: u32, s: u32) bool {
         let mut x = p;
         for _g in 0..SIDE_MAX {
@@ -3365,8 +3012,6 @@ extend Bce {
         return x == s;
     }
 
-    /// The source key of the last copy into local `l` the walk recorded in a block of the chain of
-    /// one-predecessor blocks ending in `p` (at most SIDE_MAX blocks back), or none.
     const fn side_copy(self: &Self, p: u32, l: u32) fx::VKey {
         let mut x = p;
         for _g in 0..SIDE_MAX {
@@ -3384,14 +3029,6 @@ extend Bce {
         return fx::vkey_none();
     }
 
-    /// Find the counters of the loop at header `h` (its blocks in `fx.lblocks`, versions not yet
-    /// bumped) into `ivs`: an unsigned local whose one write in the loop is `l = l + 1` (or `l - 1`),
-    /// outside every nested loop, and an exit test outside them that compares it with a constant or
-    /// a value the loop does not write, whose staying edge, of one predecessor, keeps it below
-    /// (`stay_rel`: `<` or `!=` for a step up, `>` or `!= 0` for a step down). Before the step, the
-    /// staying edge dominates the step and the step every back edge; after it (a step up), the step
-    /// dominates the test and the staying edge every back edge.
-    /// Its steps are proved by the lemmas at the end of the file: `bc_iv_up`, `bc_iv_down`.
     fn iv_scan(self: &mut Self, b: &mut ir::CoreBody, h: u32) {
         self.ivs.clear();
         self.ivb.clear();
@@ -3406,7 +3043,6 @@ extend Bce {
         }
         self.iv_stamp += 1;
         let st = self.iv_stamp;
-        // the loop's whole-local writes; a call's destination counts as two
         for q in 0..nlb {
             let x = self.fx.lblocks[q];
             let bb = b.block(x);
@@ -3423,7 +3059,6 @@ extend Bce {
                 }
             }
         }
-        // the blocks of nested loops: back from each inner back edge's source to its header
         for k in 0..self.fx.backs.len() {
             let e9 = self.fx.backs[k];
             let g = (e9 & 0xFFFFFFFFu64) as u32;
@@ -3447,7 +3082,6 @@ extend Bce {
                 }
             }
         }
-        // locals every write bounds by one value the loop leaves
         for i in 0..self.ivm_list.len() {
             let l = self.ivm_list[i];
             let nk = self.ivm_k[l as usize];
@@ -3474,7 +3108,7 @@ extend Bce {
             let tt9 = (b.switch_pair(t.sw_start as usize) & 0xFFFFFFFFu64) as u32;
             let in_t = self.fx.lmark[tt9 as usize] == self.fx.lstamp;
             if in_t == (self.fx.lmark[t.t0 as usize] == self.fx.lstamp) {
-                continue; // no edge leaves the loop, or none stays
+                continue;
             }
             let stay = pick(in_t, tt9, t.t0);
             let c = self.op_local(b, t.a);
@@ -3494,9 +3128,6 @@ extend Bce {
         }
     }
 
-    /// Record the bound a loop write `pl = rv` gives an unsigned local (`x % n`: below `n`, `x & m`:
-    /// at most `m`, through one temporary): one value for every write, else none.
-    /// Its steps are proved by the lemmas at the end of the file: `bc_iv_bound`.
     fn iv_bound_write(self: &mut Self, b: &ir::CoreBody, pl: u32, rvid: u32) {
         let d = self.fx.whole_local(b, pl);
         if d == ir::IR_NONE || !self.uns_ty(b, b.local(d).ty) {
@@ -3534,7 +3165,6 @@ extend Bce {
         self.ivm_n.set(d as usize, self.ivm_n[d as usize] + 1);
     }
 
-    /// Record a whole write of place `pl` (`n` writes) in the loop `iv_scan` reads.
     const fn iv_write(self: &mut Self, b: &ir::CoreBody, pl: u32, n: u32, blk: u32, sid: u32) {
         let d = self.fx.whole_local(b, pl);
         if d == ir::IR_NONE {
@@ -3549,15 +3179,11 @@ extend Bce {
         self.ivw_i.set(d as usize, sid);
     }
 
-    /// A counter read by operand `io` of exit test `e` (staying edge `stay`, which keeps `io rel yo`).
     fn iv_try(self: &mut Self, b: &mut ir::CoreBody, h: u32, e: u32, stay: u32, rel: u8, cs: u32, io: u32, yo: u32) {
         let mut l = self.op_local(b, io);
         let st = self.iv_stamp;
-        // `t = l + d` in the test's block, `t < y`: the test reads the counter at offset `d`
         let mut dd: i64 = 0;
         if l != ir::IR_NONE && l as usize < self.fx.def1.len() && self.fx.def1[l as usize] != ir::IR_NONE {
-            // its block in the loop, outside nested loops, dominates the test: each iteration reads
-            // the counter there before its one write, which the staying edge dominates
             let ts = self.fx.def1[l as usize];
             let mut tb = ir::IR_NONE;
             for q in 0..self.fx.lblocks.len() {
@@ -3589,7 +3215,6 @@ extend Bce {
         let ib = self.ivw_b[l as usize];
         let mut srv = b.rvalue(b.stmt(self.ivw_i[l as usize]).rvalue);
         if srv.kind == ir::RV_USE {
-            // `t = l + 1; l = t`: the step through a temporary written once
             let t = self.op_local(b, srv.a);
             if t != ir::IR_NONE && t as usize < self.fx.def1.len() && self.fx.def1[t as usize] != ir::IR_NONE {
                 srv = b.rvalue(b.stmt(self.fx.def1[t as usize]).rvalue);
@@ -3602,8 +3227,6 @@ extend Bce {
         if one.kind != ir::OP_CONST || b.constant(one.data).kind != ir::CK_INT {
             return;
         }
-        // a step of `k` (up, the test before it): `l + d < y` with `d >= k - 1`, or `l + d <= y` with
-        // `d >= k`, leaves `l + k <= y`
         let k = b.constant(one.data).val;
         let wide = k != 1 || dd != 0;
         if wide && (k < 1 || k > 64 || srv.c != tt::TokenType::Plus as u8 && srv.c != tt::TokenType::PlusEqual as u8 || !(rel == tt::TokenType::LessThan as u8 && dd >= k - 1 || rel == tt::TokenType::LessThanEqual as u8 && dd >= k)) {
@@ -3616,14 +3239,11 @@ extend Bce {
         } else {
             0
         };
-        // the bound: a constant, a local the loop does not write, or a place the loop reads into a
-        // local each iteration (whether the loop leaves it, `iv_facts` checks)
         let mut yk = self.vkey(b, yo);
         let yl = self.op_local(b, yo);
         let mut ylp = lenbind_none();
         let mut yopid = ir::IR_NONE;
         if !yk.is_const && (yl == ir::IR_NONE || !yk.is_local || self.ivw_s[yl as usize] == st || self.fx.exposed[yl as usize]) {
-            // Find the block containing the exit comparison `cs`; every write to the limit must dominate it.
             let mut use_b = ir::IR_NONE;
             let eb = b.block(e);
             if cs >= eb.stmt_start && cs < eb.stmt_start + eb.stmt_len {
@@ -3642,7 +3262,6 @@ extend Bce {
                 return;
             }
             let mut use_s = cs;
-            // through at most one more copy the loop makes
             let mut x = yl;
             let mut pop = ir::IR_NONE;
             for _g in 0..2 {
@@ -3690,7 +3309,7 @@ extend Bce {
         if !ok {
             return;
         }
-        let ek = self.fx.local_key(l); // the counter's value on entry (not yet bumped)
+        let ek = self.fx.local_key(l);
         let mut up = false;
         if step == 1 {
             let nlp = lenbind_none();
@@ -3707,8 +3326,6 @@ extend Bce {
             );
         }
         if wide {
-            // `l <= y` holds on entry and `l + d` does not wrap: overflow traps, or `y` is a constant,
-            // or a length of elements of a nonzero size (at most isize::MAX, which `l` stays below)
             let ylp2 = if ylp.ok {
                 ylp
             } else if yk.is_local && yk.off == 0 {
@@ -3728,7 +3345,6 @@ extend Bce {
         );
     }
 
-    /// Does block `x` dominate every back edge's source into header `h`?
     const fn dominates_latches(self: &Self, x: u32, h: u32) bool {
         for k in 0..self.fx.backs.len() {
             let e9 = self.fx.backs[k];
@@ -3739,9 +3355,6 @@ extend Bce {
         return true;
     }
 
-    /// The facts each counter `iv_scan` found holds at its header, over its fresh version: a step up
-    /// keeps `entry <= l` and, where the entry meets it, `l <= y` (`l < y` with the test after the
-    /// step); a step down keeps `l <= entry`.
     fn iv_facts(self: &mut Self, b: &mut ir::CoreBody) {
         if self.fx.lkilled {
             return;
@@ -3764,7 +3377,6 @@ extend Bce {
                 if c.up && c.yk.is_local {
                     self.push_fact(key_fact(kind, &lh, &c.yk));
                 } else if c.up && c.ylp.ok {
-                    // a place the loop's bumps left as it was on entry
                     let now = self.oper_len_lp(b, c.yop);
                     if self.lp_same(b, &now, &c.ylp) {
                         let none = fx::vkey_none();
@@ -3780,7 +3392,6 @@ extend Bce {
                     }
                 }
             } else if c.ek.is_local {
-                // `l <= n`, and by the place `n` read when it holds a length
                 let mut f = key_fact(1, &lh, &c.ek);
                 let lp = if c.ek.off == 0 && self.fx.ver(c.ek.l) == c.ek.v {
                     self.len_place_of(c.ek.l)
@@ -3803,18 +3414,11 @@ extend Bce {
         }
     }
 
-    /// Push the facts an edge on which condition operand `opid` has value `val` gives, from
-    /// `in_facts[st0]` on: an order (`a < b`, `a <= b`) or its negation, an equality as two `<=`
-    /// facts, a disequality as a strict bound (`0 < x` for an unsigned `x != 0`, `a < b` where
-    /// `a <= b` holds), and `!c` as `c` with the other value.
-    /// Its steps are proved by the lemmas at the end of the file: `bc_cond`.
     fn cond_facts(self: &mut Self, b: &ir::CoreBody, opid: u32, val: bool, st0: usize, depth: u32) {
         let ck = self.vkey(b, opid);
         self.cond_key_facts(b, &ck, val, st0, depth);
     }
 
-    /// `cond_facts` for the condition's value key `ck`.
-    /// Its steps are proved by the lemmas at the end of the file: `bc_rem_align`.
     fn cond_key_facts(self: &mut Self, b: &ir::CoreBody, ck: &fx::VKey, val: bool, st0: usize, depth: u32) {
         if !ck.is_local || ck.off != 0 {
             return;
@@ -3822,14 +3426,12 @@ extend Bce {
         let cb = *self.cmpof.at(ck.l as usize);
         if cb.ok && cb.my_v == ck.v {
             if !val {
-                // `!(a < b)` is `b <= a`, `!(a <= b)` is `b < a`
                 if cb.w == 0 && (cb.b.is_const || cb.b.is_local) && (cb.a.is_local && self.int_local(b, cb.a.l) || !cb.a.is_local && cb.a_lp.ok || cb.a.is_const) {
                     self.edge_fact(!cb.le, cb.b, cb.a, cb.a_lp, st0);
                 } else if cb.w == 0 && !cb.b.is_const && !cb.b.is_local && cb.b_lp.ok && (cb.a.is_local || cb.a_lp.ok || cb.a.is_const) {
                     self.place_fact(!cb.le, &cb.b_lp, &cb.a, &cb.a_lp, st0);
                 }
             } else if cb.w > 0 && cb.a.is_local && (cb.b.is_local || cb.b_lp.ok) {
-                // a widened guard: every member offset is below the length
                 for k in 0..cb.w {
                     let mut ak = cb.a;
                     ak.off = cb.a.off + k;
@@ -3838,9 +3440,8 @@ extend Bce {
             } else if cb.w == 0 && !cb.a.is_const && !cb.a.is_local && cb.a_lp.ok && (cb.b.is_local || cb.b_lp.ok || cb.b.is_const) {
                 self.place_fact(cb.le, &cb.a_lp, &cb.b, &cb.b_lp, st0);
             } else if cb.w == 0 && (cb.a.is_const || cb.a.is_local) && (cb.b.is_local || cb.b_lp.ok || cb.b.is_const) {
-                self.edge_fact(cb.le, cb.a, cb.b, cb.b_lp, st0); // the length place, captured at the comparison
+                self.edge_fact(cb.le, cb.a, cb.b, cb.b_lp, st0);
                 if cb.b.is_local && cb.b.off == 0 {
-                    // `x < lim` with `lim = IN_CHUNK(i, e)`: also `x < e`
                     for ci in 0..self.chunks.len() {
                         let ch = self.chunks[ci];
                         if ch.l == cb.b.l && ch.my_v == cb.b.v && ch.e.is_local {
@@ -3883,9 +3484,6 @@ extend Bce {
         }
     }
 
-    // Push the true-edge fact of comparison `cb` with its right side read as `rk` (length place
-    // `lp`; a value key only when `rk` is a local), within the edge's fact budget (the edge's facts
-    // start at `st0`).
     fn edge_fact(self: &mut Self, le: bool, ik: fx::VKey, rk: fx::VKey, lp: LenBind, st0: usize) {
         if self.in_facts.len() - st0 >= MAX_EDGE_FACTS || ik.is_const && rk.is_const {
             return;
@@ -3893,16 +3491,10 @@ extend Bce {
         self.in_facts.push(key_fact_lp(le as u8, &ik, &rk, &lp));
     }
 
-    /// The short-circuit join `j` of `a && b` (`pol` true; `a || b` with `pol` false) entered from
-    /// `blk` (which computed `t = b`): `j` (and the single-predecessor gotos after it) only copy `t`
-    /// and branch on it, and every other predecessor enters `j` on the `!pol` edge of a branch on
-    /// `t`. Then the branch's `pol` successor runs only after `blk` with `b == pol`: returns that
-    /// successor (one predecessor, not yet filled) and sets `*tl` to `t`; IR_NONE else.
     fn and_join(self: &Self, b: &ir::CoreBody, blk: u32, j: u32, tl: &mut u32, pol: bool) u32 {
         if self.fx.fwd[j as usize] < 2 || self.fx.npred[j as usize] != self.fx.fwd[j as usize] {
             return ir::IR_NONE;
         }
-        // the chain j -> k1 -> .. -> the branch block, through single-predecessor gotos
         let mut chain: [u32; 4] = [[0] = ir::IR_NONE];
         let mut nc: usize = 0;
         let mut cur = j;
@@ -3936,7 +3528,6 @@ extend Bce {
         if u == ir::IR_NONE {
             return ir::IR_NONE;
         }
-        // back through the chain's copies; it writes no projected place and nothing but copies
         let mut ci = nc;
         while ci > 0 {
             ci -= 1;
@@ -3956,7 +3547,7 @@ extend Bce {
                     return ir::IR_NONE;
                 }
                 if b.place(st.place).base != u {
-                    continue; // another local's copy
+                    continue;
                 }
                 let so = b.operand(rv.a);
                 if so.kind == ir::OP_CONST || self.fx.whole_local(b, so.data) == ir::IR_NONE {
@@ -3965,7 +3556,6 @@ extend Bce {
                 u = self.fx.whole_local(b, so.data);
             }
         }
-        // the chain must not write the branched-on local `u` itself
         for c2 in 0..nc {
             let jb = b.block(chain[c2]);
             for k in 0..jb.stmt_len {
@@ -3993,26 +3583,20 @@ extend Bce {
             }
         }
         if n9 != 1 {
-            return ir::IR_NONE; // `blk` reaches the join once, by its goto
+            return ir::IR_NONE;
         }
         *tl = u;
         return tt9;
     }
 
-    /// Do the facts at the end of `blk` flow into successor `s`: its only forward predecessor edge,
-    /// not yet filled?
     const fn flows(self: &Self, blk: u32, s: u32) bool {
         return !self.in_set[s as usize] && self.fx.fwd[s as usize] == 1 && self.fx.rpo_of[blk as usize] < self.fx.rpo_of[s as usize];
     }
 
-    /// Reset every per-body table for a fresh body; capacity persists across the bodies one
-    /// DropCtx emits.
     fn begin_body(self: &mut Self, b: &ir::CoreBody, pkg: &loader::Package, scan_doom: bool) {
         let nl = b.locals_len();
         let nb = b.blocks_len();
         self.fx.begin(b, pkg);
-        // the per-local bindings carry over: each names the version it was made at, below the floor
-        // of every later body
         self.chunks.clear();
         self.lreads.clear();
         while self.lenof.len() < nl {
@@ -4077,7 +3661,6 @@ extend Bce {
         self.out_set.resize_default(nb);
         self.jdom.clear();
         self.jdom.resize_default(nb);
-        // the panic shape of each two-way branch's targets, the only blocks it is asked of
         self.pvals.clear();
         self.doom.clear();
         self.doom.resize_default(nb);
@@ -4115,10 +3698,9 @@ extend Bce {
         self.cstamp = 0;
     }
 
-    /// Record that local `l` (its current version) holds the length its binding names.
     fn note_read(self: &mut Self, l: u32) {
         if !self.iwant {
-            return; // only an interval proof reads them
+            return;
         }
         if self.lreads.len() >= LREADS_MAX {
             let _ = self.lreads.remove(0);
@@ -4126,10 +3708,6 @@ extend Bce {
         self.lreads.push(LRead { lb: *self.lenof.at(l as usize), l: l, v: self.fx.ver(l) });
     }
 
-    /// Solve the integer facts now when a check with length operand `lop` could use them: its
-    /// length is a fixed array's or a constant, or a length compared with a constant, or an alignment
-    /// is bound.
-    /// The scratch then holds the facts at the current statement.
     fn ints_for(self: &mut Self, b: &ir::CoreBody, lop: u32) bool {
         if self.fx.ion {
             return true;
@@ -4158,10 +3736,6 @@ extend Bce {
         return self.fx.ion;
     }
 
-    /// Prove `x < len` (`strict`) or `x <= len` from the solved interval of `x` and of an earlier
-    /// read of the same length (same place, same generations, its local unchanged).
-    /// The length place length operand `lop` reads: through its local, or in place as a guard's
-    /// length operand (`glp`).
     const fn lop_place(self: &Self, b: &ir::CoreBody, lop: u32) LenBind {
         let lk = self.vkey(b, lop);
         if lk.is_local && lk.off == 0 {
@@ -4173,9 +3747,6 @@ extend Bce {
         return lenbind_none();
     }
 
-    /// Do the solved integer facts prove `x < len` (`strict`) or `x <= len`: the interval of `x` against the
-    /// least value of a local that holds the length operand `lop` reads?
-    /// Its steps are proved by the lemmas at the end of the file: `bc_ints`.
     fn int_len_bound(self: &Self, b: &ir::CoreBody, xop: u32, lop: u32, strict: bool) bool {
         let mut xw: u32 = 0;
         let mut xs = false;
@@ -4200,7 +3771,6 @@ extend Bce {
         return false;
     }
 
-    /// Two reads of one value: the same key, or the same length place at the same generations.
     fn same_value(self: &Self, b: &ir::CoreBody, x: &fx::VKey, xlp: &LenBind, a: &fx::VKey, alp: &LenBind) bool {
         if x.is_local && a.is_local && x.l == a.l && x.v == a.v && x.off == a.off {
             return true;
@@ -4208,9 +3778,6 @@ extend Bce {
         return xlp.ok && alp.ok && self.lp_same(b, xlp, alp);
     }
 
-    /// Process statement `stm` (index `si` of block `bb`): prove its check, record what it binds,
-    /// and apply its effect to the versions and the integer facts.
-    /// Its steps are proved by the lemmas at the end of the file: `bc_rem_align`.
     fn statement(
         self: &mut Self,
         b: &mut ir::CoreBody,
@@ -4236,7 +3803,6 @@ extend Bce {
             let wo = b.operand(b.oper_arg((rv.a + 2) as usize));
             let ik = self.vkey(b, iop);
             if rv.item.node == ir::CHECK_VEC {
-                // A vector access's own check, provable like an element check of its last lane.
                 let mut reason: u8 = BR_UNKNOWN_INDEX;
                 let mut proven = false;
                 if wo.kind == ir::OP_CONST {
@@ -4265,8 +3831,6 @@ extend Bce {
             }
             if ik.is_local && wo.kind == ir::OP_CONST {
                 let wc = b.constant(wo.data);
-                // Each element's fact when the group is small; a wider vector access records its last
-                // lane only, which proves the same access again.
                 let mut k0 = wc.val;
                 if wc.val <= 8 {
                     k0 = 0;
@@ -4300,7 +3864,6 @@ extend Bce {
                     }
                 } else {
                     let mut grouped: u32 = 0;
-                    // A lane check keeps its own trap text: it never joins a group.
                     if rv.c == ir::IN_BOUNDS && rv.item.node != ir::CHECK_LANES {
                         grouped = self.try_coalesce(b, bb, si, rid, iop, lop);
                     }
@@ -4317,7 +3880,6 @@ extend Bce {
                     }
                 }
             }
-            // success establishes idx < len for later identical sites
             let ik = self.vkey(b, iop);
             self.fact_from_check(b, 0, ik, lop);
         } else if rv.kind == ir::RV_INTRINSIC && (rv.c == ir::IN_RANGE_BOUNDS || rv.c == ir::IN_RANGE_BOUNDS_PROVEN) {
@@ -4345,32 +3907,28 @@ extend Bce {
                     }
                 }
             }
-            // success establishes end <= len
             let ek = self.vkey(b, eop);
             self.fact_from_check(b, 1, ek, lop);
         }
-        // what the statement binds, read before its write
         let usz = rv.target == Ast::builtin(BuiltinType::BT_USIZE);
         let op9 = tt::TokenType::Percent as u8;
-        let mut ck = fx::vkey_none(); // chunk end / comparison or remainder left side
-        let mut ck2 = fx::vkey_none(); // comparison right side
+        let mut ck = fx::vkey_none();
+        let mut ck2 = fx::vkey_none();
         let mut lp1 = lenbind_none();
         let mut lp2 = lenbind_none();
         let mut le = false;
-        let mut gw: i64 = 0; // an IN_GROUP_FITS width
-        let mut cao = ir::IR_NONE; // a comparison's canonical operands
+        let mut gw: i64 = 0;
+        let mut cao = ir::IR_NONE;
         let mut cbo = ir::IR_NONE;
         let is_cmp = rv.kind == ir::RV_BINARY && (rv.c == tt::TokenType::LessThan as u8 || rv.c == tt::TokenType::LessThanEqual as u8 || rv.c == tt::TokenType::GreaterThan as u8 || rv.c == tt::TokenType::GreaterThanEqual as u8);
         let is_eq = !self.no_eq && rv.kind == ir::RV_BINARY && (rv.c == tt::TokenType::EqualEqual as u8 || rv.c == tt::TokenType::BangEqual as u8) && self.int_ty(
             b,
             b.operand(rv.a).ty,
         );
-        // the alignment pattern `a - a % c` exists only in a body with a remainder by a constant
         let is_rem = self.fx.grem && rv.kind == ir::RV_BINARY && (rv.c == op9 || rv.c == tt::TokenType::PercentEqual as u8) && usz;
         let is_sub = self.fx.grem && rv.kind == ir::RV_BINARY && (rv.c == tt::TokenType::Minus as u8 || rv.c == tt::TokenType::MinusEqual as u8) && usz;
         let mut flp = lenbind_none();
         let mut vlp = lenbind_none();
-        // `d = a % n`, `a / c`, `a >> c`, `a & m` over unsigned values: bounded by a side
         let rop = fx::norm_op(rv.c);
         let is_bnd = !self.no_bnd && dest != ir::IR_NONE && rv.kind == ir::RV_BINARY && (rop == op9 || rop == tt::TokenType::Slash as u8 || rop == tt::TokenType::RightShift as u8 || rop == tt::TokenType::Ampersand as u8 || rop == tt::TokenType::Minus as u8 && b.operand(
             rv.b,
@@ -4379,7 +3937,6 @@ extend Bce {
         let mut bk2 = fx::vkey_none();
         let mut blp1 = lenbind_none();
         let mut blp2 = lenbind_none();
-        // a midpoint of `lo` and `x` is below `x` where `lo < x` (at most `x` where `lo <= x`)
         let mut mid_k: u8 = 2;
         let mut mid_x = fx::vkey_none();
         let mut mlo = ir::IR_NONE;
@@ -4430,7 +3987,6 @@ extend Bce {
                 }
             }
         }
-        // `x + b` with `x < a - b` / `x <= a - b`, or `x <= m` with `b + k <= a` (`k > m`)
         let mut win_strict = false;
         let mut win_lp = lenbind_none();
         let win_a = if !self.no_bnd && dest != ir::IR_NONE && rv.kind == ir::RV_BINARY && rop == tt::TokenType::Plus as u8 && self.uns_ty(
@@ -4462,7 +4018,6 @@ extend Bce {
                     gw = b.constant(wo.data).val;
                 }
             } else if is_cmp {
-                // canonical form: > and >= swap operands (a > b == b < a; a >= b == b <= a)
                 let swap = rv.c == tt::TokenType::GreaterThan as u8 || rv.c == tt::TokenType::GreaterThanEqual as u8;
                 let aop = pick(swap, rv.b, rv.a);
                 let bop = pick(swap, rv.a, rv.b);
@@ -4490,28 +4045,22 @@ extend Bce {
                 ck2 = self.vkey(b, rv.b);
                 lp1 = self.oper_len_lp(b, rv.a);
             } else if rv.kind == ir::RV_USE {
-                // a direct `[r, deref, .len]` read of a prelude view is a length capture: the
-                // inlined std `len()` body reads the field where the call read the method
                 let op = b.operand(rv.a);
                 if (op.kind == ir::OP_COPY || op.kind == ir::OP_MOVE) && self.fx.whole_local(b, op.data) == ir::IR_NONE {
                     flp = self.oper_len_lp(b, rv.a);
                 }
             } else if rv.kind == ir::RV_AGGREGATE && rv.c == ir::AGG_STRUCT {
-                // An inlined prelude view getter (`as_slice`/`as_mut_slice`/`as_str`) lowers to a
-                // struct literal whose `.len` field reads the receiver's length.
                 let lop = cap::view_len_operand(unsafe &*self.fx.pkg, b, &rv);
                 if lop != ir::IR_NONE {
                     vlp = self.oper_len_lp(b, lop);
                 }
             }
         }
-        // a copy's source key, for the joins its block reaches (`phi_facts`)
         let cpk = if dest != ir::IR_NONE && (rv.kind == ir::RV_USE || self.fx.widen_cast(b, &rv)) {
             self.vkey(b, rv.a)
         } else {
             fx::vkey_none()
         };
-        // the write
         self.fx.apply_stmt(b, &stm);
         self.fx.istep(b, sid);
         if dest == ir::IR_NONE {
@@ -4523,13 +4072,12 @@ extend Bce {
         }
         let mut cpk2 = cpk;
         if !cpk2.is_local && !cpk2.is_const && rv.kind == ir::RV_BINARY {
-            // an affine step (`j = n - 1`) is a copy of its source at an offset
             let rk = self.fx.local_key(dest);
             if rk.is_local && rk.l != dest {
                 cpk2 = rk;
             }
         }
-        self.note_copy(dest, &cpk2); // another write records no source
+        self.note_copy(dest, &cpk2);
         if self.fx.cast_prev != ir::IR_NONE {
             self.rename_facts(self.fx.cast_prev, self.fx.cast_prev_v, dest, dv);
         }
@@ -4556,9 +4104,8 @@ extend Bce {
         if is_bnd {
             let dk = fx::VKey { is_const: false, c: 0, is_local: true, l: dest, v: dv, off: 0 };
             if rop == op9 {
-                self.stmt_fact(0, &dk, &bk2, &blp2); // a remainder by zero traps
+                self.stmt_fact(0, &dk, &bk2, &blp2);
             } else if rop == tt::TokenType::Minus as u8 {
-                // `a - b` is at most `a` where it does not wrap: an overflow traps, or `b <= a`
                 if self.traps || self.fold_proved(b, &bk2, &bk1, &blp1, true) {
                     self.stmt_fact(1, &dk, &bk1, &blp1);
                 }
@@ -4566,7 +4113,6 @@ extend Bce {
                     self.diffof.set(dest as usize, DiffBind { a: bk1, b: bk2, my_v: dv, ok: true });
                 }
             } else {
-                // `a / c` (`c >= 2`) and `a >> c` (`c >= 1`) lie below a positive `a`
                 let shrink = (rop == tt::TokenType::Slash as u8 && bk2.is_const && bk2.c >= 2 || rop == tt::TokenType::RightShift as u8 && bk2.is_const && bk2.c >= 1) && (bk1.is_const && bk1.c >= 1 || bk1.is_local && bk1.off == 0 && self.lower_of(
                     b,
                     bk1.l,
@@ -4609,7 +4155,6 @@ extend Bce {
                 self.remof.set(dest as usize, RemBind { x: ck, x_lp: lp1, c: ck2.c, my_v: dv, ok: true });
             }
         } else if is_sub {
-            // `d = a - a % c`: d <= a and d is a multiple of c
             if ck2.is_local && ck2.off == 0 && ck.is_local {
                 let rb = *self.remof.at(ck2.l as usize);
                 if rb.ok && rb.my_v == ck2.v && self.same_value(b, &rb.x, &rb.x_lp, &ck, &lp1) {
@@ -4640,7 +4185,6 @@ extend Bce {
             if op.kind == ir::OP_COPY || op.kind == ir::OP_MOVE {
                 let srcl = self.fx.whole_local(b, op.data);
                 if srcl != ir::IR_NONE {
-                    // a copy of a length keeps its place identity
                     let slb = self.len_place_of(srcl);
                     if slb.ok {
                         self.lenof.set(dest as usize, lenbind_at(slb, dv));
@@ -4680,10 +4224,9 @@ pub(package) fn stats_line(st: &BceStats, out: &mut String) {
     }
 }
 
-/// Run BCE over one final elaborated body, rewriting provable checks to their PROVEN twins.
-/// `z` is the emission-lifetime state pooled in the caller's DropCtx; every per-body table is
-/// reset here. `check_only` re-proves instead: a PROVEN operation this pass cannot re-prove is
-/// a compiler error (the SC_CORE_IR development verification), returned as a non-empty reason.
+/// Prove and eliminate or coalesce bounds checks in elaborated body `b` using pooled state `z`.
+/// When `check_only` is true (`SC_CORE_IR` re-verification), re-proves existing `*_PROVEN` checks
+/// without mutating `b` and returns a non-empty failure reason if any proven check cannot be re-proved.
 pub(package) fn run(b: &mut ir::CoreBody, pkg: &loader::Package, z: &mut Bce, st: &mut BceStats, check_only: bool) str<
     'static
 > {
@@ -4699,7 +4242,6 @@ pub(package) fn run(b: &mut ir::CoreBody, pkg: &loader::Package, z: &mut Bce, st
     z.lay_used = false;
     z.init_sbk(pkg);
     z.traps = pkg.bc_value(BC_OVERFLOW_CHECKS) != 0;
-    // most bodies carry no provable checks at all: skip every allocation for them
     let mut checks = false;
     let mut has_len = b.entry_ranges.len() != 0 || b.entry_rels.len() != 0;
     for i in 0..b.rvalues_len() {
@@ -4775,9 +4317,6 @@ pub(package) fn run(b: &mut ir::CoreBody, pkg: &loader::Package, z: &mut Bce, st
     z.begin_body(b, pkg, checks || any_panic);
     z.rep_fn.clear();
     z.rep_batch.truncate(0);
-    // the integer facts serve the checks and the panic guards, solved on demand: a body without a
-    // length comparison they can use allocates no solver state; a guard against a constant of 2 or
-    // more (an inlined `Array::index`) seeds them
     if checks || any_panic {
         for i in 0..nb {
             if z.fold_site(b, i as u32) {
@@ -4800,9 +4339,6 @@ pub(package) fn run(b: &mut ir::CoreBody, pkg: &loader::Package, z: &mut Bce, st
     z.clens.clear();
     z.reads.clear();
     let mut err: str<'static> = "";
-    // Only a check or a fold candidate gets a result, and facts flow only forward: the walk ends
-    // with the last block in reverse postorder that holds one. The SC_CORE_IR re-proof walks every
-    // block, its folded sites included.
     let mut end = z.fx.rpo.len();
     while !check_only && end > 0 && end - 1 != z.fx.clast as usize && !z.fold_site(b, z.fx.rpo[end - 1]) && !z.sbk_site(
         b,
@@ -4813,7 +4349,7 @@ pub(package) fn run(b: &mut ir::CoreBody, pkg: &loader::Package, z: &mut Bce, st
     for bi in 0..end {
         let blk = z.fx.rpo[bi] as usize;
         z.facts.clear();
-        let mut jphi = ir::IR_NONE; // a join's immediate dominator
+        let mut jphi = ir::IR_NONE;
         let mut cur_start: u32 = 0;
         let mut cur_len: u32 = 0;
         let mut has_slice = true;
@@ -4835,7 +4371,6 @@ pub(package) fn run(b: &mut ir::CoreBody, pkg: &loader::Package, z: &mut Bce, st
             z.phi_facts(b, blk as u32, jphi);
         }
         if z.fx.is_header(blk as u32) {
-            // the loop's counters, read with their entry keys before the loop's writes are bumped
             z.fx.loop_scan(blk as u32);
             z.iv_scan(b, blk as u32);
             z.fx.loop_bump(b);
@@ -4848,7 +4383,6 @@ pub(package) fn run(b: &mut ir::CoreBody, pkg: &loader::Package, z: &mut Bce, st
             z.cur_sid = bb.stmt_start + si;
             z.statement(b, &bb, si, st, check_only, &mut err);
         }
-        // terminator: panic-guard folding, then effects, then fact propagation
         let mut t = bb.term;
         if t.kind == ir::TM_SWITCH && t.sw_len == 1 && b.switch_pair(t.sw_start as usize) >> 32 == 1 && t.a != ir::IR_NONE {
             let tt9 = (b.switch_pair(t.sw_start as usize) & 0xFFFFFFFFu64) as u32;
@@ -4857,19 +4391,18 @@ pub(package) fn run(b: &mut ir::CoreBody, pkg: &loader::Package, z: &mut Bce, st
             if ck.is_local && ck.off == 0 {
                 let cb = *z.cmpof.at(ck.l as usize);
                 if cb.ok && cb.my_v == ck.v && cb.w == 0 {
-                    // the condition is a canonical `a OP b`; a proof of it (or of its negation)
-                    // whose doomed successor is a pure panic shape folds the branch away
                     let mut dir: u32 = 0;
-                    // only a branch with a panic on one side folds or widens: no proof else
-                    if check_only || z.no_fold || !z.doomed_panic(ft9) && !z.doomed_panic(tt9) {
-                        // no fold here: skip the proof
-                    } else if z.fold_proved(b, &cb.a, &cb.b, &cb.b_lp, cb.le) {
-                        dir = 1; // always true
+                    if check_only || z.no_fold || !z.doomed_panic(ft9) && !z.doomed_panic(tt9) {} else if z.fold_proved(
+                        b,
+                        &cb.a,
+                        &cb.b,
+                        &cb.b_lp,
+                        cb.le,
+                    ) {
+                        dir = 1;
                     } else if z.fold_proved(b, &cb.b, &cb.a, &cb.a_lp, !cb.le) {
-                        dir = 2; // always false (the negation swaps sides and flips strictness)
+                        dir = 2;
                     } else if cb.ao != ir::IR_NONE {
-                        // A strict comparison an element check's proof shows (the aligned strides, the
-                        // solved intervals): `a < b`, or for `a <= b` its negation `b < a`.
                         let mut why: u8 = 0;
                         z.glp = pick(cb.le, cb.a_lp, cb.b_lp);
                         if !cb.le && z.prove_elem(b, cb.ao, cb.bo, &mut why) {
@@ -4889,7 +4422,6 @@ pub(package) fn run(b: &mut ir::CoreBody, pkg: &loader::Package, z: &mut Bce, st
                         }
                     }
                 } else if !check_only && !z.no_fold && !z.no_eq {
-                    // an equality guard: false where one side is below the other
                     let eb = *z.eqof.at(ck.l as usize);
                     if eb.ok && eb.my_v == ck.v {
                         let dir = if z.doomed_panic(ft9) && z.eq_always(b, &eb, true) {
@@ -4906,7 +4438,6 @@ pub(package) fn run(b: &mut ir::CoreBody, pkg: &loader::Package, z: &mut Bce, st
                 }
             }
         } else if check_only && t.kind == ir::TM_GOTO && (t.args_len == 1 || t.args_len == 2) && t.a != ir::IR_NONE {
-            // SC_CORE_IR re-proof of a folded site
             let ck = z.vkey(b, t.a);
             let mut ok9 = false;
             if ck.is_local && ck.off == 0 {
@@ -4965,7 +4496,7 @@ pub(package) fn run(b: &mut ir::CoreBody, pkg: &loader::Package, z: &mut Bce, st
             for k in 0..t.dests_len {
                 let dl = z.fx.whole_local(b, b.dest_arg((t.dests_start + k) as usize));
                 if dl != ir::IR_NONE {
-                    z.note_copy(dl, &none); // a call's result is no copy
+                    z.note_copy(dl, &none);
                 }
             }
         }
@@ -4999,11 +4530,9 @@ pub(package) fn run(b: &mut ir::CoreBody, pkg: &loader::Package, z: &mut Bce, st
             z.out_len.set(blk, cur_len);
             z.out_set.set(blk, true);
         }
-        // facts flow along the edge into a block with one forward predecessor (a switch on a literal
-        // has its live edge only: `ir::const_switch_edge`)
         let mut succ0 = ir::IR_NONE;
         let mut succ_true = ir::IR_NONE;
-        let mut ce = ir::IR_NONE; // the live target of a switch on a literal
+        let mut ce = ir::IR_NONE;
         if t.kind == ir::TM_SWITCH {
             let k = ir::const_switch_edge(b, blk as u32);
             if k != ir::IR_NONE {
@@ -5020,7 +4549,6 @@ pub(package) fn run(b: &mut ir::CoreBody, pkg: &loader::Package, z: &mut Bce, st
             succ0 = t.t0;
             succ_true = bool_target(b, &t, true);
             if succ_true == t.t0 {
-                // `switch t [0 -> f] otherwise x`: the shared edge is the true one
                 succ0 = bool_target(b, &t, false);
             }
         }
@@ -5028,7 +4556,6 @@ pub(package) fn run(b: &mut ir::CoreBody, pkg: &loader::Package, z: &mut Bce, st
             if succ_true != ir::IR_NONE || t.kind == ir::TM_ASSERT && !z.no_eq {
                 let st0 = z.in_facts.len();
                 z.in_facts.extend_copy(&z.facts);
-                // a branch condition on its false edge, an assertion's on success
                 if succ_true != ir::IR_NONE {
                     z.cond_facts(b, t.a, false, st0, 0);
                 } else {
@@ -5064,7 +4591,6 @@ pub(package) fn run(b: &mut ir::CoreBody, pkg: &loader::Package, z: &mut Bce, st
             let st0 = z.in_facts.len();
             z.in_facts.extend_copy(&z.facts);
             let st_i = succ_true as usize;
-            // the branch condition itself, on its true edge
             z.cond_facts(b, t.a, true, st0, 0);
             if z.in_facts.len() == st0 + z.facts.len() {
                 if has_slice {
@@ -5082,8 +4608,6 @@ pub(package) fn run(b: &mut ir::CoreBody, pkg: &loader::Package, z: &mut Bce, st
             }
             z.in_set.set(st_i, true);
         }
-        // `a && b`: the join's true edge is reachable with a true condition from this block only
-        // (`a || b`: its false edge with a false one)
         let mut tl = ir::IR_NONE;
         let mut pol = true;
         let mut tj = if t.kind == ir::TM_GOTO {
@@ -5124,36 +4648,22 @@ pub(package) fn run(b: &mut ir::CoreBody, pkg: &loader::Package, z: &mut Bce, st
     return err;
 }
 
-// ---- The bounds-check rules, proved ----------------------------------------------------------------------
-
-// Each lemma states one arithmetic step of the rules above, for every value it covers; the build proves it.
-// A key `(l, v) + off` is the exact sum where the rule reads it (`sum_ok`), so the steps are over `int`; the
-// steps that keep a sum from wrapping are over the type's mask `m`. A rule's comment names its lemmas.
-
-// `fold_proved`, `le_len`, `prove_elem`, `prove_aligned`: two facts chain (`i < n`, `n <= len`), each over a value
-// at an offset.
 lemma bc_chain(x: int, y: int, z: int, a: int, b: int)
     requires x + a <= y && y + b <= z
     ensures x + a + b <= z
 {}
 
-// `offset_lt`: a fact `x + fo + fneed <= y + flo` gives `x + io + need <= y + lo` where
-// `io - fo + need - fneed <= lo - flo` (one value or one length place on the right).
 lemma bc_offset(x: int, y: int, fo: int, fneed: int, flo: int, io: int, need: int, lo: int)
     requires x + fo + fneed <= y + flo && io - fo + need - fneed <= lo - flo
     ensures x + io + need <= y + lo
 {}
 
-// `const_hi`, `const_lt`: a constant bound `x + ioff <= c` bounds `x + off` by `c - ioff + off`; a bound `hi`
-// with `hi + need <= lo` and `lo <= y` gives `x + need <= y`.
 lemma bc_const(x: int, ioff: int, c: int, off: int, need: int, lo: int, y: int)
     requires x + ioff <= c
     ensures x + off <= c - ioff + off
     ensures !(c - ioff + off + need <= lo && lo <= y) || x + off + need <= y
 {}
 
-// `const_hi`: a value of stride `st` and phase `ph` at most `hx` is at most the greatest value of its phase
-// there: `hx - (hx - ph) % st`.
 lemma bc_stride(x: int, q: int, st: int, ph: int, hx: int)
     requires st >= 1 && 0 <= ph && ph < st && q >= 0 && x == q * st + ph && x <= hx
     ensures x <= hx - (hx - ph) % st
@@ -5167,50 +4677,39 @@ lemma bc_stride(x: int, q: int, st: int, ph: int, hx: int)
     arith::mul_le(q, qq, st);
 }
 
-// `nowrap`: a step down by at most the least value, or up by at most the room above the greatest, stays in
-// the type; a value at most a length of elements of a nonzero size (at most `isize::MAX`) has room for 64;
-// strict bounds `x + k < y` for every `k < off` leave `x + off <= y`.
 lemma bc_nowrap(x: int, lo: int, hi: int, d: int, m: int)
     requires lo <= x && x <= hi && 0 <= lo && hi <= m
     ensures !(0 <= d && d <= lo) || 0 <= x - d
     ensures !(0 <= d && hi <= m - d) || x + d <= m
 {}
 
-// `nowrap`: the length case.
 lemma bc_nowrap_len(x: int, n: int, d: int, m: int)
     requires x <= n && n <= m / 2 && 0 <= d && d <= 64 && m >= 255
     ensures x + d <= m
 {}
 
-// `nowrap`: the strict-bounds case, by the last one (`x + off - 1 < y`).
 lemma bc_nowrap_strict(x: int, y: int, off: int, m: int)
     requires off >= 1 && x + off - 1 < y && y <= m
     ensures x + off <= m
 {}
 
-// `narrow_below`: an unsigned value of `w0` bits (at most `2^w0 - 1`) is below a length of at least `2^w0`.
 lemma bc_narrow(x: int, w0: nat, len: int)
     requires 0 <= x && x < arith::pow2(w0) && arith::pow2(w0) <= len
     ensures x < len
 {}
 
-// `prove_group`: a last lane `start + w - 1` below the length (`w` at least 1) leaves `start <= len` and
-// `w <= len - start`; so do intervals with `start <= len.lo - w`.
 lemma bc_group(s: int, w: int, len: int, sh: int, ll: int)
     requires 0 <= s && w >= 1
     ensures !(s + w - 1 < len) || s <= len && w <= len - s
     ensures !(s <= sh && ll <= len && w <= ll && sh <= ll - w) || s <= len && w <= len - s
 {}
 
-// `int_le`, `int_len_bound`, `prove_range`: intervals `x <= xh` and `yl <= y` with `xh < yl` (`<=`) order the
-// values; a signed value of a non-negative interval is its unsigned one.
 lemma bc_ints(x: int, xh: int, y: int, yl: int)
     requires x <= xh && yl <= y
     ensures !(xh < yl) || x < y
     ensures !(xh <= yl) || x <= y
 {}
 
-// `prove_aligned`: `l` and `y` of one phase `ph` of stride `a`, `l < y`: `l + c < y` for every `c < a`.
 lemma bc_aligned(l: int, y: int, q1: int, q2: int, a: int, ph: int, c: int)
     requires a >= 1 && l == q1 * a + ph && y == q2 * a + ph && l < y && 0 <= c && c < a
     ensures l + c < y
@@ -5221,8 +4720,6 @@ lemma bc_aligned(l: int, y: int, q1: int, q2: int, a: int, ph: int, c: int)
     arith::mul_le(q1 + 1, q2, a);
 }
 
-// `prove_aligned`: a value of stride `a * s` and phase `p` has stride `a` (the strides' common divisor) and
-// phase `p % a`.
 lemma bc_phase(l: int, i: int, a: int, s: int, p: int)
     requires a >= 1 && p >= 0 && l == i * (a * s) + p
     ensures l == (i * s + p / a) * a + p % a
@@ -5230,21 +4727,16 @@ lemma bc_phase(l: int, i: int, a: int, s: int, p: int)
     arith::div_mod(p, a);
 }
 
-// `quiet_step`, `reach_ok`: past a first member `x + o < n` (an index below its length), `x + o + d` stays in
-// the type for `d <= 1`, and for `d < 8` where `n` is at most `isize::MAX`.
 lemma bc_reach(x: int, o: int, n: int, d: int, m: int)
     requires x + o < n && n <= m && 0 <= d && (d <= 1 || n <= m / 2 && d < 8) && m >= 255
     ensures x + o + d <= m
 {}
 
-// `window_fact`: `x <= a - y` with `y <= a` gives `x + y <= a`, so the sum does not wrap.
 lemma bc_window(x: int, y: int, a: int)
     requires 0 <= y && y <= a && x <= a - y
     ensures x + y <= a
 {}
 
-// `mid_shape`: a midpoint `lo + (x - lo) / c` (`c` at least 2) is at most `x` where `lo <= x`, below it where
-// `lo < x`.
 lemma bc_mid_div(lo: int, x: int, c: int)
     requires 0 <= lo && lo <= x && c >= 2
     ensures lo + (x - lo) / c <= x
@@ -5254,15 +4746,12 @@ lemma bc_mid_div(lo: int, x: int, c: int)
     arith::mul_le(2, c, (x - lo) / c);
 }
 
-// `mid_shape`: a midpoint `lo + ((x - lo) >> c)` (`c` at least 1) likewise.
 lemma bc_mid_shr(lo: u64, x: u64, c: u64)
     requires lo <= x && c >= 1 && c < 64
     ensures lo + (x - lo >> c) <= x
     ensures !(lo < x) || lo + (x - lo >> c) < x
 {}
 
-// `mid_shape`: a midpoint `(lo + x) / c` of the wrapped sum (`c` at least 2) likewise: a sum that wraps is
-// below `x`.
 lemma bc_mid_sum(lo: int, x: int, c: int, m: int)
     requires 0 <= lo && lo <= x && x <= m && c >= 2
     ensures (lo + x) % (m + 1) / c <= x
@@ -5280,28 +4769,21 @@ lemma bc_mid_sum(lo: int, x: int, c: int, m: int)
     arith::mul_le(2, c, r / c);
 }
 
-// `iv_scan`: a step `k` up from a test `l + d < y` with `d >= k - 1` (or `l + d <= y` with `d >= k`) leaves
-// `l + k <= y`: by induction over the iterations, `entry <= l <= y` at the header where the entry meets it.
 lemma bc_iv_up(l: int, d: int, k: int, y: int, e: int)
     requires e <= l && k >= 1 && (l + d < y && d >= k - 1 || l + d <= y && d >= k)
     ensures e <= l + k && l + k <= y
 {}
 
-// `iv_scan`: a step down by 1 past a test `l > lo` (or `l != 0`, unsigned) does not wrap and keeps
-// `l <= entry`.
 lemma bc_iv_down(l: int, lo: int, e: int)
     requires 0 <= lo && l <= e && (l > lo || l != 0 && l >= 0)
     ensures 0 <= l - 1 && l - 1 <= e
 {}
 
-// `iv_bound_write`: a write `x % n` (`n` at least 1) is below `n`; `x & m` is at most `m`.
 lemma bc_iv_bound(x: u64, n: u64, m: u64)
     requires n >= 1
     ensures x % n < n && (x & m) <= m
 {}
 
-// `cond_facts`: the false edge of `a < b` gives `b <= a`; an equality two `<=`; `x != 0` for an unsigned `x`
-// gives `0 < x`; `a != b` where `a <= b` gives `a < b`.
 lemma bc_cond(a: int, b: int)
     ensures a < b || b <= a
     ensures !(a == b) || a <= b && b <= a
@@ -5309,8 +4791,6 @@ lemma bc_cond(a: int, b: int)
     ensures !(0 <= a && a != 0) || 0 < a
 {}
 
-// `statement`, `cond_key_facts`: `l = x % c` (`c` at least 1) gives `x - l <= x`, a multiple of `c`; `IN_CHUNK`'s
-// `l <= e` passes a bound `i < l` on to `e`.
 lemma bc_rem_align(x: int, c: int, i: int, e: int)
     requires x >= 0 && c >= 1
     ensures x - x % c <= x && x - x % c == x / c * c
@@ -5319,13 +4799,11 @@ lemma bc_rem_align(x: int, c: int, i: int, e: int)
     arith::div_mod(x, c);
 }
 
-// `try_widen`: `IN_GROUP_FITS(a, b, w)` true gives `a + k < b` for every `k < w` (from `a + w <= b`).
 lemma bc_group_fits(a: int, b: int, w: int, k: int)
     requires a + w <= b && 0 <= k && k < w
     ensures a + k < b
 {}
 
-// Affine scaled index from division: `i < num / d` with `1 <= a <= d` gives `a * i + r < num` for `0 <= r < a`.
 lemma bc_mul_div(i: int, a: int, d: int, num: int, r: int)
     requires 0 <= i && 1 <= a && a <= d && 0 <= num && i < num / d && 0 <= r && r < a
     ensures 0 <= a * i + r && a * i + r < num
@@ -5335,8 +4813,6 @@ lemma bc_mul_div(i: int, a: int, d: int, num: int, r: int)
     arith::mul_le(a, d, i + 1);
 }
 
-// Affine scaled index with offset: `i < (len - b) / d` with `1 <= a <= d` and `0 <= b <= len` gives
-// `a * i + r < len` for `0 <= r < a + b`.
 lemma bc_mul_div_off(i: int, a: int, d: int, len: int, b: int, r: int)
     requires 0 <= i && 1 <= a && a <= d && 0 <= b && b <= len && i < (len - b) / d && 0 <= r && r < a + b
     ensures 0 <= a * i + r && a * i + r < len
@@ -5347,7 +4823,6 @@ lemma bc_mul_div_off(i: int, a: int, d: int, len: int, b: int, r: int)
     arith::mul_le(a, d, i + 1);
 }
 
-// Affine scaled index from product bound: `i < n` and `a * n <= len` gives `a * i + r < len` for `0 <= r < a`.
 lemma bc_mul_bound(i: int, n: int, a: int, len: int, r: int)
     requires 0 <= i && i < n && 1 <= a && a * n <= len && 0 <= r && r < a
     ensures 0 <= a * i + r && a * i + r < len
@@ -5355,7 +4830,6 @@ lemma bc_mul_bound(i: int, n: int, a: int, len: int, r: int)
     arith::mul_le(i + 1, n, a);
 }
 
-// Quotient scaled back down: `(n / a) * a <= n`.
 lemma bc_div_mul_le(n: int, a: int)
     requires 0 <= n && 1 <= a
     ensures 0 <= n / a * a && n / a * a <= n
@@ -5363,13 +4837,11 @@ lemma bc_div_mul_le(n: int, a: int)
     arith::div_mod(n, a);
 }
 
-// Unsigned shift-right then shift-left never exceeds the original value.
 lemma bc_shr_shl_le(n: u64, k: u64)
     requires k < 64
     ensures n >> k << k <= n
 {}
 
-// Unsigned shift-scaled index: `i < (n >> k)` and `r < (1 << k)` implies `(i << k) + r < n` with no wrap.
 lemma bc_shr_mul(i: u64, n: u64, k: u64, r: u64)
     requires k >= 1 && k < 64 && i < n >> k && r < 1u64 << k
     ensures i << k <= ~0u64 - r && (i << k) + r < n
@@ -5380,50 +4852,42 @@ lemma bc_shr_mul(i: u64, n: u64, k: u64, r: u64)
     assert(i + 1 << k <= q << k);
 }
 
-// Strict unsigned subtraction: `1 <= b <= a` gives `0 <= a - b < a`.
 lemma bc_sub_strict(a: int, b: int)
     requires 1 <= b && b <= a
     ensures 0 <= a - b && a - b < a
 {}
 
-// Relative subslice offset: `0 <= lo <= i` preserves `<` and `<=` against `hi - lo`.
 lemma bc_sub_diff(i: int, lo: int, hi: int)
     requires 0 <= lo && lo <= i
     ensures !(i < hi) || 0 <= i - lo && i - lo < hi - lo
     ensures !(i <= hi) || 0 <= i - lo && i - lo <= hi - lo
 {}
 
-// Same-base difference: `(x + oa) - (x + ob) == oa - ob`.
 lemma bc_same_base_sub(x: int, oa: int, ob: int)
     requires oa >= ob
     ensures x + oa - (x + ob) == oa - ob && x + oa - (x + ob) >= 0
 {}
 
-// Strict window addition: `x < a - y` with `0 <= y <= a` gives `x + y < a` without wrap.
 lemma bc_window_strict(x: int, y: int, a: int)
     requires 0 <= y && y <= a && x < a - y
     ensures x + y < a
 {}
 
-// Non-unit countdown IV: stepping down by `k >= 1` past `l >= k` (or `l > k - 1`) stays in `[0, e]`.
 lemma bc_iv_down_k(l: int, k: int, lo: int, e: int)
     requires k >= 1 && l <= e && (l >= lo && lo >= k || l > lo && lo >= k - 1)
     ensures 0 <= l - k && l - k < l && l - k <= e
 {}
 
-// Non-unit step-up IV wrap-safety: `l < y <= m - k + 1` keeps `l + k` in `[e, m]`.
 lemma bc_iv_up_nowrap(l: int, k: int, y: int, e: int, m: int)
     requires 0 <= e && e <= l && l < y && k >= 1 && y <= m - k + 1
     ensures e <= l + k && l + k <= m
 {}
 
-// Monotonicity of unsigned right shift against a constant upper bound.
 lemma bc_shr_hi(x: u64, hi: u64, c: u64)
     requires x <= hi && c < 64
     ensures x >> c <= hi >> c
 {}
 
-// Monotonicity of non-negative division against a constant upper bound.
 lemma bc_div_hi(x: int, hi: int, c: int)
     requires 0 <= x && x <= hi && c >= 1
     ensures 0 <= x / c && x / c <= hi / c
@@ -5435,7 +4899,6 @@ lemma bc_div_hi(x: int, hi: int, c: int)
     }
 }
 
-// Unsigned narrowing truncation never exceeds the source value: `x % 2^w <= x`.
 lemma bc_narrow_uns(x: int, w: nat)
     requires 0 <= x
     ensures 0 <= x % arith::pow2(w) && x % arith::pow2(w) <= x
@@ -5445,7 +4908,6 @@ lemma bc_narrow_uns(x: int, w: nat)
     arith::div_mod(x, p);
 }
 
-// Signed cast of an unsigned length: if `0 <= i` and `i < (l as Signed<w>)` (or `<=`), then `i < l` (`<= l`).
 lemma bc_signed_cast_bound(l: int, i: int, w: nat)
     requires 0 <= l && w >= 1 && 0 <= i
     ensures !(i < if l % arith::pow2(w) < arith::pow2(w - 1) {
@@ -5464,13 +4926,11 @@ lemma bc_signed_cast_bound(l: int, i: int, w: nat)
     arith::div_mod(l, p);
 }
 
-// Non-negative signed IV stepping up by 1 under `l < y <= smax` stays non-negative and within `smax`.
 lemma bc_signed_iv_up(l: int, y: int, e: int, smax: int)
     requires 0 <= e && e <= l && l < y && y <= smax
     ensures 0 <= l + 1 && e <= l + 1 && l + 1 <= y && l + 1 <= smax
 {}
 
-// `phi_facts`: two-branch min and max joins (covering both local and constant operands).
 lemma bc_phi_minmax(a: int, b: int, r: int)
     ensures !(a < b && r == a || !(a < b) && r == b) || r <= a && r <= b
     ensures !(a <= b && r == a || !(a <= b) && r == b) || r <= a && r <= b
@@ -5478,38 +4938,32 @@ lemma bc_phi_minmax(a: int, b: int, r: int)
     ensures !(a <= b && r == b || !(a <= b) && r == a) || a <= r && b <= r
 {}
 
-// `phi_facts`: one-sided clamp join (`if x >= b { x = w }` or `if x < b { x = w }`).
 lemma bc_phi_clamp(x: int, w: int, b: int, r: int)
     ensures !(x < b && r == x || !(x < b) && r == w && w < b) || r < b
     ensures !(x <= b && r == x || !(x <= b) && r == w && w <= b) || r <= b
     ensures !(b <= x && r == x || !(b <= x) && r == w && b <= w) || b <= r
 {}
 
-// `cond_key_facts`: boolean conjunction true and disjunction false decompose to both sides.
 lemma bc_cond_bool(a: bool, b: bool)
     ensures !(a && b) || a && b
     ensures !!(a || b) || !a && !b
 {}
 
-// Exhaustive switch arms `0..k` on a non-negative scrutinee imply `k <= x` on the default arm.
 lemma bc_switch_default(x: int, k: int)
     requires 0 <= x && k >= 1 && forall v in 0..k { x != v }
     ensures k <= x
 {}
 
-// Dominated prior check (`x < len` and `j <= x`) and transitive subslice chain (`lo <= i < hi <= len`).
 lemma bc_dominance_prior(lo: int, i: int, hi: int, len: int)
     ensures !(i <= hi && hi < len) || i < len
     ensures !(lo <= i && i < hi && hi <= len) || i < len && lo <= len
 {}
 
-// Unsigned division/remainder safety: a divisor of at least 1 is non-zero.
 lemma bc_div_uns(b: int)
     requires b >= 1
     ensures b != 0
 {}
 
-// Signed division/remainder safety: `b >= 1`, `b <= -2`, or `b != 0 && a > smin` avoids both `/ 0` and `MIN / -1`.
 lemma bc_div_signed(a: int, b: int, smin: int)
     requires smin < 0
     ensures !(b >= 1) || b != 0 && !(a == smin && b == -1)
@@ -5517,32 +4971,26 @@ lemma bc_div_signed(a: int, b: int, smin: int)
     ensures !(b != 0 && a > smin) || b != 0 && !(a == smin && b == -1)
 {}
 
-// Shift-count safety: `0 <= c <= hi < bits` implies `0 <= c < bits`.
 lemma bc_shift_safe(c: int, hi: int, bits: int)
     requires 0 <= c && c <= hi && hi < bits
     ensures 0 <= c && c < bits
 {}
 
-// Unsigned addition overflow safety from upper bounds `a <= ah`, `b <= bh`, `ah <= m - bh`.
 lemma bc_add_uns_safe(a: int, b: int, ah: int, bh: int, m: int)
     requires 0 <= a && a <= ah && 0 <= b && b <= bh && ah <= m - bh
     ensures 0 <= a + b && a + b <= m
 {}
 
-// Unit step overflow safety for signed or unsigned integers: `lo <= a < y <= hi` gives `lo <= a + 1 <= hi`,
-// and `lo <= y < a <= hi` gives `lo <= a - 1 <= hi`.
 lemma bc_step_safe(a: int, y: int, lo: int, hi: int)
     ensures !(lo <= a && a < y && y <= hi) || lo <= a + 1 && a + 1 <= hi
     ensures !(lo <= y && y < a && a <= hi) || lo <= a - 1 && a - 1 <= hi
 {}
 
-// Unsigned subtraction underflow safety: `0 <= b <= a <= m` keeps `a - b` in `[0, m]`.
 lemma bc_sub_uns_safe(a: int, b: int, m: int)
     requires 0 <= b && b <= a && a <= m
     ensures 0 <= a - b && a - b <= m
 {}
 
-// Unsigned multiplication overflow safety: `a <= ah`, `b <= bh`, and `bh == 0 || ah <= m / bh` keeps `a * b <= m`.
 lemma bc_mul_uns_safe(a: int, b: int, ah: int, bh: int, m: int)
     requires 0 <= a && a <= ah && 0 <= b && b <= bh && m >= 0 && (bh == 0 || ah <= m / bh)
     ensures 0 <= a * b && a * b <= m
@@ -5555,7 +5003,6 @@ lemma bc_mul_uns_safe(a: int, b: int, ah: int, bh: int, m: int)
     }
 }
 
-// Signed interval arithmetic overflow safety for `+`, `-`, and `*` (four-corner product envelope).
 lemma bc_signed_arith_safe(a: int, b: int, al: int, ah: int, bl: int, bh: int, smin: int, smax: int)
     requires al <= a && a <= ah && bl <= b && b <= bh
     ensures !(smin <= al + bl && ah + bh <= smax) || smin <= a + b && a + b <= smax
@@ -5591,13 +5038,11 @@ lemma bc_signed_arith_safe(a: int, b: int, al: int, ah: int, bl: int, bh: int, s
     }
 }
 
-// Immutable `const` item integer literal resolves to its exact value (`const_item_val`).
 lemma bc_const_item(x: int, c: int, off: int)
     requires x == c
     ensures x + off == c + off
 {}
 
-// Induction variable starting at a multiple of `stride` and stepping by `stride` stays a multiple (`iv_facts`).
 lemma bc_iv_stride(init: int, q: int, stride: int, n: int)
     requires stride >= 2 && init >= 0 && init % stride == 0 && q == init / stride && n >= 0
     ensures init == q * stride && init + n * stride == (q + n) * stride
@@ -5605,7 +5050,6 @@ lemma bc_iv_stride(init: int, q: int, stride: int, n: int)
     arith::div_mod(init, stride);
 }
 
-// Aligned unsigned step loop cannot wrap (`iv_try`): `i % k == 0 && y % k == 0 && i < y ==> i + k <= y`.
 lemma bc_iv_aligned_nowrap(i: u64, y: u64, k: u64)
     requires k >= 2 && i % k == 0 && y % k == 0 && i < y
     ensures i <= u64::MAX - k && i + k <= y
@@ -5619,15 +5063,11 @@ lemma bc_iv_aligned_nowrap(i: u64, y: u64, k: u64)
     assert((qi + 1) * k <= qy * k);
 }
 
-// Forward join intersection of invariant facts (`join_intersect` Case A): a bound holding on both
-// predecessors holds after the join; weakening `<` + `<=` yields `<=`.
 lemma bc_join_intersect(c: bool, x: int, y: int)
     requires (c ==> x < y) && (!c ==> x <= y)
     ensures x <= y
 {}
 
-// Forward join intersection of merged-local facts (`join_intersect` Case B): if every arm assigns
-// a value `< y` (or `<= y`) to `x` against an arm-invariant bound `y`, the merged value satisfies it.
 lemma bc_join_merged_local(c: bool, x1: int, x2: int, y: int)
     requires x1 < y && x2 < y
     ensures if c {
@@ -5637,8 +5077,6 @@ lemma bc_join_merged_local(c: bool, x1: int, x2: int, y: int)
     } < y
 {}
 
-// Forward join intersection of merged-local constant bounds (`join_intersect` Case C):
-// if arm 1 bounds `x1 <= c1` and arm 2 bounds `x2 <= c2`, the merged value satisfies `x <= max(c1, c2)`.
 lemma bc_join_const_max(c: bool, x1: int, x2: int, c1: int, c2: int)
     requires x1 <= c1 && x2 <= c2
     ensures if c {
@@ -5652,28 +5090,21 @@ lemma bc_join_const_max(c: bool, x1: int, x2: int, c1: int, c2: int)
     }
 {}
 
-// Shift-bound dominance (`statement`): after a checked shift of width `w` succeeds, the shift count
-// satisfies `0 <= s < w`, so indexing an array of length `>= w` is in bounds.
 lemma bc_shift_dom_bound(s: int, w: int, len: int)
     requires 0 <= s && s < w && w <= len
     ensures 0 <= s && s < len
 {}
 
-// Exact unsigned narrowing cast (`statement`): if `0 <= x < 2^dw`, truncating `x` to `dw` bits
-// preserves its exact value (`x % 2^dw == x`).
 lemma bc_trunc_exact_bound(x: int, mod_w: int)
     requires 0 <= x && x < mod_w
     ensures x % mod_w == x
 {}
 
-// Proved `requires` entry-range import (`import_entry_ranges`): `lo <= x <= hi` bounds `x`.
 lemma bc_entry_range(x: int, lo: int, hi: int, len: int)
     requires lo <= x && x <= hi && hi < len
     ensures lo <= x && x < len
 {}
 
-// Conditional guarded counter (`iv_scan`, `iv_try`): incrementing `l` by 1 only inside a `l < y`
-// guard preserves `entry <= l <= y` at header and exits.
 lemma bc_iv_cond_up(entry: int, l: int, y: int, inc: bool)
     requires entry <= l && l <= y && (inc ==> l < y)
     ensures entry <= if inc {
@@ -5687,8 +5118,6 @@ lemma bc_iv_cond_up(entry: int, l: int, y: int, inc: bool)
     } <= y
 {}
 
-// Slow counter / write cursor (`iv_scan`, `iv_facts`): incrementing `w` by 1 at most once per
-// iteration while `m < y` preserves `w <= m <= y`.
 lemma bc_slow_iv_le(w: int, m: int, y: int, inc: bool)
     requires 0 <= w && w <= m && m < y
     ensures if inc {
@@ -5702,8 +5131,6 @@ lemma bc_slow_iv_le(w: int, m: int, y: int, inc: bool)
     } <= y
 {}
 
-// Bounded-offset window addition (`window_fact`): `0 <= x <= m` with `y + k <= a` (`k > m`) or
-// `y + k < a` (`k >= m`) gives `x + y < a`.
 lemma bc_window_off(x: int, y: int, a: int, m: int, k: int)
     requires 0 <= x && 0 <= y
     ensures !(x <= m && (k > m && y + k <= a || k >= m && y + k < a)) || x + y < a

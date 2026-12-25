@@ -1,36 +1,34 @@
-// Result<T, E>: success `Ok(T)` or failure `Err(E)`. A two-parameter payload-bearing generic enum,
-// monomorphized per (T, E). Value-yielding methods CONSUME `self` (matching the owned value moves the
-// payload out; a payload or argument a method discards is freed); read-only methods take `&self` and bind
-// the payload by reference (`switch` binding modes), and a closure that only reads a payload borrows it.
-// `Result<T, E>` has no `Free` extend: it derives `Free` whenever `T` or `E` is `Free`, and freeing it
-// frees the live payload. Every operation is O(1) besides the closures and payload methods it calls.
-//
-// The constructors are `Result::ok(v)` and `Result::err(e)`, so the accessors to an `Option` are `get_ok`
-// and `get_err` (Rust's `ok()` and `err()`). As for `Option`, the operations on one nested instance are
-// associated functions: `Result::copied(r)`, `Result::cloned(r)`, `Result::flatten(r)`,
-// `Result::transpose(r)`. Ordering puts every `Ok` before every `Err`. There is no `Default`: neither arm
-// is a natural empty value.
-
+// Fallible outcome enum `Result<T, E>` representing either success `Ok(T)` or failure `Err(E)`.
+// Value-extracting combinators consume `self` and free discarded payloads; query methods borrow `&self`.
+// Derives `Free` when `T` or `E` is `Free`, and implements `Clone`, `Eq`, `Ord` (`Ok` before `Err`),
+// `Hash`, and `Format` conditionally when both payloads conform.
 import std::spec::seq as *;
 
-/// A success value `Ok(T)` or a failure `Err(E)`.
+/// Fallible result holding either a success value [`Ok`] or an error value [`Err`].
+///
+/// ```superc
+/// let ok = Result::<i32, str>::ok(21).map(|x: i32| x * 2);
+/// assert_eq(ok.unwrap(), 42);
+/// let err = Result::<i32, str>::err("bad");
+/// assert_eq(err.unwrap_or(0), 0);
+/// ```
 pub enum Result<T, E> {
-    Ok(T),
-    Err(E),
+    Ok(T), /// success payload
+    Err(E), /// failure payload
 }
 
 extend<T, E> Result<T, E> {
-    /// `Ok(value)`.
+    /// Construct an [`Ok`] result containing `value`.
     pub const fn ok(value: T) Result<T, E> {
         return Ok(value);
     }
 
-    /// `Err(error)`.
+    /// Construct an [`Err`] result containing `error`.
     pub const fn err(error: E) Result<T, E> {
         return Err(error);
     }
 
-    /// True for `Ok`.
+    /// Return true if `self` is [`Ok`].
     pub const fn is_ok(self: &Result<T, E>) bool {
         return switch self {
             Ok(_) => true,
@@ -38,7 +36,7 @@ extend<T, E> Result<T, E> {
         };
     }
 
-    /// True for `Err`.
+    /// Return true if `self` is [`Err`].
     pub const fn is_err(self: &Result<T, E>) bool {
         return switch self {
             Ok(_) => false,
@@ -46,8 +44,10 @@ extend<T, E> Result<T, E> {
         };
     }
 
-    /// The success value; panics on `Err`. Consumes `self`. A panic aborts the process with no
-    /// unwinding, so the discarded payload is never cleaned up.
+    /// Return the contained [`Ok`] value.
+    ///
+    /// Panics: `self` is [`Err`].
+    /// Ownership: consumes `self`.
     pub const fn unwrap(self: Result<T, E>) T {
         return switch self {
             Ok(v) => v,
@@ -55,7 +55,10 @@ extend<T, E> Result<T, E> {
         };
     }
 
-    /// The success value; panics with `msg` on `Err`. Consumes `self`.
+    /// Return the contained [`Ok`] value, or panic with `msg` on [`Err`].
+    ///
+    /// Panics: `self` is [`Err`].
+    /// Ownership: consumes `self`.
     pub const fn expect(self: Result<T, E>, msg: str) T {
         return switch self {
             Ok(v) => v,
@@ -63,7 +66,10 @@ extend<T, E> Result<T, E> {
         };
     }
 
-    /// The error value; panics on `Ok`. Consumes `self`.
+    /// Return the contained [`Err`] value.
+    ///
+    /// Panics: `self` is [`Ok`].
+    /// Ownership: consumes `self`.
     pub const fn unwrap_err(self: Result<T, E>) E {
         return switch self {
             Ok(_) => panic("Result::unwrap_err on Ok"),
@@ -71,8 +77,9 @@ extend<T, E> Result<T, E> {
         };
     }
 
-    /// The success value, or `default` on `Err`. Consumes `self`; the discarded `Err` payload is freed and
-    /// the unused `default` (on the `Ok` path) is freed by auto-`Free`.
+    /// Return the contained [`Ok`] value, or `default` on [`Err`].
+    ///
+    /// Ownership: consumes `self` and frees the unused payload or `default`.
     pub const fn unwrap_or(self: Result<T, E>, default: T) T {
         return switch self {
             Ok(v) => v,
@@ -82,7 +89,9 @@ extend<T, E> Result<T, E> {
         };
     }
 
-    /// The error value, or `default` on `Ok`. Consumes `self`; the discarded `Ok` payload is freed.
+    /// Return the contained [`Err`] value, or `default` on [`Ok`].
+    ///
+    /// Ownership: consumes `self` and frees the unused payload or `default`.
     pub const fn err_or(self: Result<T, E>, default: E) E {
         return switch self {
             Ok(v) => {
@@ -92,7 +101,9 @@ extend<T, E> Result<T, E> {
         };
     }
 
-    /// The success value, or `f(error)` computed lazily on the error case. Consumes `self`.
+    /// Return the contained [`Ok`] value, or compute a fallback from the error via `f`.
+    ///
+    /// Ownership: consumes `self`.
     pub const fn unwrap_or_else(self: Result<T, E>, f: fn(E) T) T {
         return switch self {
             Ok(v) => v,
@@ -100,7 +111,9 @@ extend<T, E> Result<T, E> {
         };
     }
 
-    /// Map the success value through `f`, leaving an error untouched. Consumes `self`.
+    /// Transform the [`Ok`] value with `f`, leaving [`Err`] unchanged.
+    ///
+    /// Ownership: consumes `self`.
     pub const fn map<U, F: fn(T) U>(self: Result<T, E>, f: F) Result<U, E> {
         return switch self {
             Ok(v) => Ok(f(v)),
@@ -108,7 +121,9 @@ extend<T, E> Result<T, E> {
         };
     }
 
-    /// Map the error value through `f`, leaving a success untouched. Consumes `self`.
+    /// Transform the [`Err`] value with `f`, leaving [`Ok`] unchanged.
+    ///
+    /// Ownership: consumes `self`.
     pub const fn map_err<F, M: fn(E) F>(self: Result<T, E>, f: M) Result<T, F> {
         return switch self {
             Ok(v) => Ok(v),
@@ -116,7 +131,9 @@ extend<T, E> Result<T, E> {
         };
     }
 
-    /// Chain a fallible step on the success value; `f` returns its own `Result` (flat-map). Consumes `self`.
+    /// Chain a fallible computation `f` on the [`Ok`] value, passing through [`Err`].
+    ///
+    /// Ownership: consumes `self`.
     pub const fn and_then<U, F: fn(T) Result<U, E>>(self: Result<T, E>, f: F) Result<U, E> {
         return switch self {
             Ok(v) => f(v),
@@ -124,8 +141,9 @@ extend<T, E> Result<T, E> {
         };
     }
 
-    /// `self` when it is `Ok`, otherwise `other`. Consumes both; the discarded `Err` payload is freed and
-    /// the unused `other` (on the `Ok` path) is freed by auto-`Free`.
+    /// Return `self` if [`Ok`], otherwise `other`.
+    ///
+    /// Ownership: consumes both arguments and frees the discarded value.
     pub const fn or(self: Result<T, E>, other: Result<T, E>) Result<T, E> {
         return switch self {
             Ok(v) => Ok(v),
@@ -135,8 +153,9 @@ extend<T, E> Result<T, E> {
         };
     }
 
-    /// The success value as an `Option` (`Err` becomes `None`). Consumes `self`; the discarded `Err` payload
-    /// is freed.
+    /// Convert to [`Option`], keeping [`Ok`] as [`Some`] and discarding [`Err`] as [`None`].
+    ///
+    /// Ownership: consumes `self` and frees any discarded error.
     pub const fn get_ok(self: Result<T, E>) Option<T> {
         return switch self {
             Ok(v) => Some(v),
@@ -146,8 +165,9 @@ extend<T, E> Result<T, E> {
         };
     }
 
-    /// The error value as an `Option` (`Ok` becomes `None`). Consumes `self`; the discarded `Ok` payload is
-    /// freed.
+    /// Convert to [`Option`], keeping [`Err`] as [`Some`] and discarding [`Ok`] as [`None`].
+    ///
+    /// Ownership: consumes `self` and frees any discarded value.
     pub const fn get_err(self: Result<T, E>) Option<E> {
         return switch self {
             Ok(v) => {
@@ -157,7 +177,7 @@ extend<T, E> Result<T, E> {
         };
     }
 
-    /// True for `Ok(v)` when `f(&v)` holds. `f` borrows the payload.
+    /// Return true if `self` is [`Ok`] and `f` returns true for a borrow of its value.
     pub const fn is_ok_and<F: fn(&T) bool>(self: &Result<T, E>, f: F) bool {
         return switch self {
             Ok(v) => f(v),
@@ -165,7 +185,7 @@ extend<T, E> Result<T, E> {
         };
     }
 
-    /// True for `Err(e)` when `f(&e)` holds. `f` borrows the payload.
+    /// Return true if `self` is [`Err`] and `f` returns true for a borrow of its error.
     pub const fn is_err_and<F: fn(&E) bool>(self: &Result<T, E>, f: F) bool {
         return switch self {
             Ok(_) => false,
@@ -173,7 +193,7 @@ extend<T, E> Result<T, E> {
         };
     }
 
-    /// A borrow of either payload, as a `Result<&T, &E>`.
+    /// Convert `&Result<T, E>` to `Result<&T, &E>` borrowing the inner payload.
     pub const fn as_ref(self: &Result<T, E>) Result<&T, &E> {
         return switch self {
             Ok(v) => Ok(v),
@@ -181,7 +201,7 @@ extend<T, E> Result<T, E> {
         };
     }
 
-    /// A mutable borrow of either payload, as a `Result<&mut T, &mut E>`.
+    /// Convert `&mut Result<T, E>` to `Result<&mut T, &mut E>` mutably borrowing the inner payload.
     pub const fn as_mut(self: &mut Result<T, E>) Result<&mut T, &mut E> {
         return switch self {
             Ok(v) => Ok(v),
@@ -189,8 +209,9 @@ extend<T, E> Result<T, E> {
         };
     }
 
-    /// `f(v)` for `Ok(v)`, `default` for `Err`. Consumes `self`; the discarded payload and an unused
-    /// `default` are freed.
+    /// Apply `f` to the [`Ok`] value, or return `default` on [`Err`].
+    ///
+    /// Ownership: consumes `self` and frees the unused payload or `default`.
     pub const fn map_or<U, F: fn(T) U>(self: Result<T, E>, default: U, f: F) U {
         return switch self {
             Ok(v) => f(v),
@@ -200,7 +221,9 @@ extend<T, E> Result<T, E> {
         };
     }
 
-    /// `f(v)` for `Ok(v)`, `default(e)` for `Err(e)`; exactly one of them runs. Consumes `self`.
+    /// Apply `f` to the [`Ok`] value or `default` to the [`Err`] value; exactly one closure runs.
+    ///
+    /// Ownership: consumes `self`.
     pub const fn map_or_else<U, D: fn(E) U, F: fn(T) U>(self: Result<T, E>, default: D, f: F) U {
         return switch self {
             Ok(v) => f(v),
@@ -208,7 +231,9 @@ extend<T, E> Result<T, E> {
         };
     }
 
-    /// `self` when it is `Ok`, otherwise `op(error)`; `op` runs only on the error. Consumes `self`.
+    /// Return `self` if [`Ok`], otherwise invoke `op` on the error value.
+    ///
+    /// Ownership: consumes `self`.
     pub const fn or_else<G, O: fn(E) Result<T, G>>(self: Result<T, E>, op: O) Result<T, G> {
         return switch self {
             Ok(v) => Ok(v),
@@ -216,8 +241,9 @@ extend<T, E> Result<T, E> {
         };
     }
 
-    /// `other` when `self` is `Ok`, otherwise `self`'s error. Consumes both; the discarded `Ok` payload
-    /// and an unused `other` are freed.
+    /// Return `other` if `self` is [`Ok`], otherwise return `self`'s error.
+    ///
+    /// Ownership: consumes both arguments and frees the discarded value.
     pub const fn and<U>(self: Result<T, E>, other: Result<U, E>) Result<U, E> {
         return switch self {
             Ok(v) => {
@@ -227,7 +253,10 @@ extend<T, E> Result<T, E> {
         };
     }
 
-    /// The error value; panics with `msg` on `Ok`. Consumes `self`.
+    /// Return the contained [`Err`] value, or panic with `msg` on [`Ok`].
+    ///
+    /// Panics: `self` is [`Ok`].
+    /// Ownership: consumes `self`.
     pub const fn expect_err(self: Result<T, E>, msg: str) E {
         return switch self {
             Ok(_) => panic(msg),
@@ -235,7 +264,7 @@ extend<T, E> Result<T, E> {
         };
     }
 
-    /// Runs `f` on the success value when there is one, then returns `self`. `f` borrows the payload.
+    /// Call `f` with a borrow of the [`Ok`] value if present, then return `self` unchanged.
     pub fn inspect<F: fn(&T) void>(self: Result<T, E>, f: F) Result<T, E> {
         switch &self {
             Ok(v) => f(v),
@@ -244,7 +273,7 @@ extend<T, E> Result<T, E> {
         return self;
     }
 
-    /// Runs `f` on the error value when there is one, then returns `self`. `f` borrows the payload.
+    /// Call `f` with a borrow of the [`Err`] value if present, then return `self` unchanged.
     pub fn inspect_err<F: fn(&E) void>(self: Result<T, E>, f: F) Result<T, E> {
         switch &self {
             Ok(_) => {},
@@ -253,7 +282,7 @@ extend<T, E> Result<T, E> {
         return self;
     }
 
-    /// An iterator over the success value: one `&T` for `Ok`, nothing for `Err`.
+    /// Return a borrowing iterator yielding one `&T` on [`Ok`] or zero items on [`Err`].
     pub const fn iter(self: &Result<T, E>) OptionIter<T> {
         return switch self {
             Ok(v) => OptionIter::<T> { item: Option::<&T>::some(v) },
@@ -261,8 +290,7 @@ extend<T, E> Result<T, E> {
         };
     }
 
-    /// The inner Result of `Ok(inner)`, and the error of `Err(e)` (`Result::flatten(r)`). An associated
-    /// function: an extend cannot target the instance `Result<Result<T, E>, E>` alone.
+    /// Flatten one level of nested [`Result`] (`Result::flatten(r)`).
     pub const fn flatten(r: Result<Result<T, E>, E>) Result<T, E> {
         return switch r {
             Ok(inner) => inner,
@@ -270,8 +298,7 @@ extend<T, E> Result<T, E> {
         };
     }
 
-    /// `Ok(None)` turned into `None`, `Ok(Some(v))` into `Some(Ok(v))`, `Err(e)` into `Some(Err(e))`
-    /// (`Result::transpose(r)`).
+    /// Transpose a `Result<Option<T>, E>` into an `Option<Result<T, E>>` (`Result::transpose(r)`).
     pub const fn transpose(r: Result<Option<T>, E>) Option<Result<T, E>> {
         return switch r {
             Ok(o) => switch o {
@@ -284,7 +311,9 @@ extend<T, E> Result<T, E> {
 }
 
 extend<T: Default, E> Result<T, E> {
-    /// The success value, or `T::default()` on `Err`. Consumes `self`; the discarded error is freed.
+    /// Return the contained [`Ok`] value, or `T::default()` on [`Err`].
+    ///
+    /// Ownership: consumes `self` and frees any discarded error.
     pub fn unwrap_or_default(self: Result<T, E>) T {
         return switch self {
             Ok(v) => v,
@@ -296,7 +325,7 @@ extend<T: Default, E> Result<T, E> {
 }
 
 extend<T: Copy, E> Result<T, E> {
-    /// `Ok(*r)` for `Ok(r)`, the error unchanged (`Result::copied(r)`).
+    /// Copy the borrowed [`Ok`] payload out of `Result<&T, E>` (`Result::copied(r)`).
     pub const fn copied(r: Result<&T, E>) Result<T, E> {
         return switch r {
             Ok(v) => Ok(*v),
@@ -306,7 +335,7 @@ extend<T: Copy, E> Result<T, E> {
 }
 
 extend<T: Clone, E> Result<T, E> {
-    /// `Ok(r.clone())` for `Ok(r)`, the error unchanged (`Result::cloned(r)`).
+    /// Clone the borrowed [`Ok`] payload out of `Result<&T, E>` (`Result::cloned(r)`).
     pub const fn cloned(r: Result<&T, E>) Result<T, E> {
         return switch r {
             Ok(v) => Ok(v.clone()),
@@ -315,8 +344,6 @@ extend<T: Clone, E> Result<T, E> {
     }
 }
 
-// Conditional conformances: a Result is Clone/Eq/Ord/Hash exactly when both its arms are (read-only,
-// ref-binding).
 extend<T: Clone, E: Clone> Result<T, E> as Clone {
     pub const fn clone(self: &Result<T, E>) Result<T, E> {
         return switch self {
@@ -327,7 +354,6 @@ extend<T: Clone, E: Clone> Result<T, E> as Clone {
 }
 
 extend<T: Eq, E: Eq> Result<T, E> as Eq {
-    /// One arm, with equivalent payloads.
     spec fn equiv(self: &Result<T, E>, other: &Result<T, E>) bool {
         return switch self {
             Ok(a) => switch other {
@@ -419,7 +445,6 @@ extend<T: Eq, E: Eq> Result<T, E> as Eq {
 }
 
 extend<T: Ord, E: Ord> Result<T, E> as Ord {
-    /// `Ok` before `Err`; two values of one arm as their payloads.
     spec fn less(self: &Result<T, E>, other: &Result<T, E>) bool {
         return switch self {
             Ok(a) => switch other {
@@ -433,7 +458,6 @@ extend<T: Ord, E: Ord> Result<T, E> as Ord {
         };
     }
 
-    /// `Ok` orders before `Err`; two values of one arm compare their payloads.
     pub const fn cmp(self: &Result<T, E>, other: &Result<T, E>) i32 {
         return switch self {
             Ok(a) => switch other {
@@ -529,7 +553,6 @@ extend<T: Hash, E: Hash> Result<T, E> as Hash {
         }
     }
 
-    /// An arm byte (0 `Ok`, 1 `Err`), then the payload.
     pub fn hash_into<H: Hasher>(self: &Result<T, E>, h: &mut H) {
         ghost let h0 = &old(*h);
         switch self {

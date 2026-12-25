@@ -1,15 +1,8 @@
-// Less common functions: associated min and max, 32-bit integer functions, logarithms to a base, small
-// powers, Gauss functions, gradients, handedness, principal component analysis, QR and RQ factorization,
-// cross and mixed products, row- and column-major construction, texture levels, bounds tests, `fmod`,
-// `extend_by`, `normalize_dot` and rotation around a normalized axis. `std::math::all` does not import
-// this module: write `import std::math::extra as *;` next to it. Every name is unique across std::math:
-// `log_base`, `pow_int`, `sqrt_int`, `mod_int` and `cross_2d` carry a suffix, `extend` (a keyword) is
-// `extend_by`, the 3- and 4-pair forms are `associated_min3`/`4` and `associated_max3`/`4`, and the
-// matrix forms of `row_majorN` and `col_majorN` are `row_major2_from_mat`..`4` and
-// `col_major2_from_mat`..`4`. Multiple results are tuples: `qr_decompose` and `rq_decompose` return
-// (left, right) with `m == left * right`, `find_eigenvalues_sym_real` returns (count, eigenvalues,
-// eigenvectors), `sort_eigenvalues` returns the sorted pair. `find_msb` and `log2_int` give the floor
-// log2 of an integer.
+// Extended math utilities not re-exported by `std::math::all`: associated min/max, 32-bit integer helpers,
+// small powers, Gaussian density, gradients, handedness, covariance/PCA, QR/RQ factorization, skew-symmetric
+// cross matrices, row/column-major builders, mipmap levels, bounds checks, and normalized-axis rotation.
+// Multi-value results return tuples: `(left, right)` for decompositions and `(count, values, vectors)` for eigensolvers.
+
 import std::math::scalar as *;
 import std::math::vec as *;
 import std::math::mat as *;
@@ -17,67 +10,62 @@ import std::math::quat as *;
 import std::math::geometric as *;
 import std::math::integer as *;
 
-// Factors `factorial` multiplies at most. After 128 factors a wrapping integer product is 0 (64 of
-// them are even), and a float product above 1 overflows to infinity within 171 factors; neither
-// changes after, so the bound changes no result an unbounded loop reaches.
 const FACTORIAL_FACTORS_MAX: i32 = 256;
 
-// Newton steps `sqrt_int` takes at most: from x / 2 each step at least shrinks the guess by 3/8 until
-// it is within twice the root, then the error squares; 32-bit inputs need fewer than 32.
 const SQRT_INT_STEPS_MAX: i32 = 64;
 
-// The QL iterations `find_eigenvalues_sym_real` allows per eigenvalue.
 const EIGEN_ITERATIONS_MAX: i32 = 30;
 
-// Associated min and max.
-
-/// A key type of `associated_min` and `associated_max` with values of type `A`: scalar keys with
-/// scalar values, vector keys with vector values, scalar keys with vector values, or vector keys with
-/// scalar values (a number). Keys compare with `<` and `>`: a NaN key loses each test.
+/// Key-value dispatch for [`associated_min`] and [`associated_max`] over scalar and vector combinations.
+///
+/// Keys compare with `<` and `>`; NaN keys lose each comparison.
 pub interface AssociatedMinMax<A>: Copy {
-    /// The result: `A` for scalar keys and values, else the vector of the value type.
+    /// Result type for minimum selection (and [`associated_max4`]).
     type Out;
-    /// The result of the 2- and 3-pair `associated_max`: `Out`, except for scalar keys with vector
-    /// values, where it is the vector of the key type (each value converted with `cast`).
+    /// Result type for 2- and 3-way maximum selection.
     type MaxOut;
+    /// Selects the value associated with the smaller of two keys.
     fn associated_min(self: Self, a: A, y: Self, b: A) Self::Out;
+    /// Selects the value associated with the smallest of three keys.
     fn associated_min3(self: Self, a: A, y: Self, b: A, z: Self, c: A) Self::Out;
+    /// Selects the value associated with the smallest of four keys.
     fn associated_min4(self: Self, a: A, y: Self, b: A, z: Self, c: A, w: Self, d: A) Self::Out;
+    /// Selects the value associated with the larger of two keys.
     fn associated_max(self: Self, a: A, y: Self, b: A) Self::MaxOut;
+    /// Selects the value associated with the largest of three keys.
     fn associated_max3(self: Self, a: A, y: Self, b: A, z: Self, c: A) Self::MaxOut;
+    /// Selects the value associated with the largest of four keys.
     fn associated_max4(self: Self, a: A, y: Self, b: A, z: Self, c: A, w: Self, d: A) Self::Out;
 }
 
-/// The value of the smaller key, `x < y ? a : b` per component.
+/// Returns the value associated with the smaller key (`x < y ? a : b`) per component.
 pub fn associated_min<X: AssociatedMinMax<A>, A>(x: X, a: A, y: X, b: A) X::Out {
     return x.associated_min(a, y, b);
 }
 
-/// `x < y ? (x < z ? a : c) : (y < z ? b : c)` per component. Vector keys with scalar values follow the
-/// vector form.
+/// Returns the value associated with the smallest of three keys (`x < y ? (x < z ? a : c) : (y < z ? b : c)`).
 pub fn associated_min3<X: AssociatedMinMax<A>, A>(x: X, a: A, y: X, b: A, z: X, c: A) X::Out {
     return x.associated_min3(a, y, b, z, c);
 }
 
-/// The value of the smaller key of each pair, then of the smaller of the two pair minimums
-/// (`min(x, y) < min(z, w)`), per component.
+/// Returns the value associated with the smallest of four keys by comparing pair minimums per component.
 pub fn associated_min4<X: AssociatedMinMax<A>, A>(x: X, a: A, y: X, b: A, z: X, c: A, w: X, d: A) X::Out {
     return x.associated_min4(a, y, b, z, c, w, d);
 }
 
-/// The value of the larger key, `x > y ? a : b` per component. With vector keys and scalar values each
-/// value passes through the key type (`cast` to it and back).
+/// Returns the value associated with the larger key (`x > y ? a : b`) per component.
+///
+/// With vector keys and scalar values, values convert through the key scalar type.
 pub fn associated_max<X: AssociatedMinMax<A>, A>(x: X, a: A, y: X, b: A) X::MaxOut {
     return x.associated_max(a, y, b);
 }
 
-/// `x > y ? (x > z ? a : c) : (y > z ? b : c)` per component, with the conversions of `associated_max`.
+/// Returns the value associated with the largest of three keys, matching [`associated_max`] conversions.
 pub fn associated_max3<X: AssociatedMinMax<A>, A>(x: X, a: A, y: X, b: A, z: X, c: A) X::MaxOut {
     return x.associated_max3(a, y, b, z, c);
 }
 
-/// The value of the larger key of each pair, then of the larger of the two pair maximums
-/// (`max(x, y) > max(z, w)`), per component.
+/// Returns the value associated with the largest of four keys by comparing pair maximums per component.
 pub fn associated_max4<X: AssociatedMinMax<A>, A>(x: X, a: A, y: X, b: A, z: X, c: A, w: X, d: A) X::Out {
     return x.associated_max4(a, y, b, z, c, w, d);
 }
@@ -118,7 +106,6 @@ fn assoc_max4<T: Scalar, V: Copy>(x: T, a: V, y: T, b: V, z: T, c: V, w: T, d: V
     return assoc_max2(max_of(x, y), assoc_max2(x, a, y, b), max_of(z, w), assoc_max2(z, c, w, d));
 }
 
-// `(y < x) ? y : x`: with a NaN operand the result is `x`.
 fn min_of<T: Scalar>(x: T, y: T) T {
     if y.less(x) {
         return y;
@@ -126,7 +113,6 @@ fn min_of<T: Scalar>(x: T, y: T) T {
     return x;
 }
 
-// `(x < y) ? y : x`: with a NaN operand the result is `x`.
 fn max_of<T: Scalar>(x: T, y: T) T {
     if x.less(y) {
         return y;
@@ -134,44 +120,45 @@ fn max_of<T: Scalar>(x: T, y: T) T {
     return x;
 }
 
-// 32-bit integer functions.
-
-/// A 32-bit integer `pow_int`, `sqrt_int` and `mod_int` take: `i32` or `u32`.
+/// 32-bit integer types (`i32` and `u32`) accepted by [`pow_int`], [`sqrt_int`], and [`mod_int`].
 pub interface PowSqrtMod: Copy {
+    /// Raises `self` to non-negative integer power `y`.
     fn pow_int(self: Self, y: u32) Self
         panics if true;
+    /// Returns the floor integer square root of `self`.
     fn sqrt_int(self: Self) Self
         panics if false;
+    /// Returns the floored/unsigned modulo of `self` by `y`.
     fn mod_int(self: Self, y: Self) Self;
 }
 
-/// `x` multiplied `y` times. `pow_int(x, 0)` is 1, and -1 for a negative `i32` `x`. A `u32` product
-/// wraps; an `i32` overflow traps in a checked profile.
+/// Raises 32-bit integer `x` to power `y` (`1` at `y == 0`, or `-1` for negative `i32`).
+///
+/// `u32` products wrap; `i32` overflow traps in checked-overflow profiles.
 pub const fn pow_int<X: PowSqrtMod>(x: X, y: u32) X {
     return x.pow_int(y);
 }
 
-/// The floor of the square root by Newton's method (Musial, Graphics Gems); `x <= 1` (a negative `i32`
-/// included) gives `x`.
+/// Returns the floor integer square root of `x` (`x <= 1`, including negative `i32`, returns `x`).
 pub const fn sqrt_int<X: PowSqrtMod>(x: X) X {
     return x.sqrt_int();
 }
 
-/// `((x % y) + y) % y` for `i32`, the floored modulo for `y > 0`; `x - y * (x / y)` for `u32`. A zero
-/// `y` traps; so does an `i32` overflow of `x % y + y` in a checked profile.
+/// Returns `((x % y) + y) % y` for `i32` (floored modulo for `y > 0`) or `x - y * (x / y)` for `u32`.
+///
+/// Division by zero traps; `i32` addition overflow traps in checked-overflow profiles.
 pub const fn mod_int<X: PowSqrtMod>(x: X, y: X) X {
     return x.mod_int(y);
 }
 
-/// The number of leading zero bits, 32 for 0 (`31 - find_msb(x)`).
+/// Returns the number of leading zero bits in `x` (`32` for `0`).
 pub const fn nlz(x: u32) u32 {
     return x.leading_zeros() as u32;
 }
 
-/// `x * (x - 1) * ..` down to the last factor above 1 (1 for `x <= 1`), per component; a float `x`
-/// works too. A product of `u8`..`u64`, `i8` or `i16` wraps; an `i32` or `i64` overflow (13! and 21!)
-/// traps in a checked profile. After 256 factors the product stops changing, so the loop stops there:
-/// an infinite or huge float gives infinity.
+/// Computes `x * (x - 1) * ...` down to the last factor above `1` (`1` for `x <= 1`) per component.
+///
+/// Caps at 256 factors (huge or infinite floats yield infinity). `i32`/`i64` overflow traps in checked profiles.
 pub fn factorial<T: Scalar, G: Gen<T>>(x: G) G {
     let mut r = x;
     for i in 0..G::len() {
@@ -193,9 +180,7 @@ fn factorial_of<T: Scalar>(x: T) T {
     return result;
 }
 
-// Logarithms to a base, small powers, Gauss functions, gradients and handedness.
-
-/// `ln(x) / ln(base)` per component.
+/// Returns `ln(x) / ln(base)` component-wise.
 pub fn log_base<T: Float, G: Gen<T>>(x: G, base: G) G {
     let mut r = x;
     for i in 0..G::len() {
@@ -204,7 +189,7 @@ pub fn log_base<T: Float, G: Gen<T>>(x: G, base: G) G {
     return r;
 }
 
-/// `x * x` per component.
+/// Returns `x * x` component-wise.
 pub fn pow2<T: Scalar, G: Gen<T>>(x: G) G {
     let mut r = x;
     for i in 0..G::len() {
@@ -214,7 +199,7 @@ pub fn pow2<T: Scalar, G: Gen<T>>(x: G) G {
     return r;
 }
 
-/// `x * x * x` per component.
+/// Returns `x * x * x` component-wise.
 pub fn pow3<T: Scalar, G: Gen<T>>(x: G) G {
     let mut r = x;
     for i in 0..G::len() {
@@ -224,7 +209,7 @@ pub fn pow3<T: Scalar, G: Gen<T>>(x: G) G {
     return r;
 }
 
-/// `(x * x) * (x * x)` per component.
+/// Returns `(x * x) * (x * x)` component-wise.
 pub fn pow4<T: Scalar, G: Gen<T>>(x: G) G {
     let mut r = x;
     for i in 0..G::len() {
@@ -234,13 +219,14 @@ pub fn pow4<T: Scalar, G: Gen<T>>(x: G) G {
     return r;
 }
 
-/// A value `gauss` takes: an f32 or f64 scalar or `Vec<T, 2>`.
+/// Types accepted by [`gauss`]: float scalars and `Vec<T, 2>`.
 pub interface Gauss<T: Float>: Copy {
+    /// Evaluates the 1D normalized or 2D unnormalized Gaussian at `self`.
     fn gauss(self: Self, expected_value: Self, standard_deviation: Self) T;
 }
 
-/// For a scalar the normal density `exp(-(x - mu)^2 / (2 sd^2)) / (sd sqrt(2 pi))`; for a `Vec<T, 2>`
-/// the unnormalized `exp(-(sq.x + sq.y))` with `sq = (x - mu)^2 / (2 sd sd)` per component.
+/// Evaluates the normal density `exp(-(x - mu)^2 / (2 * sd^2)) / (sd * sqrt(2 * pi))` for scalars,
+/// or unnormalized `exp(-((x - mu)^2 / (2 * sd^2)).x - ((x - mu)^2 / (2 * sd^2)).y)` for `Vec<T, 2>`.
 pub fn gauss<T: Float, G: Gauss<T>>(x: G, expected_value: G, standard_deviation: G) T {
     return x.gauss(expected_value, standard_deviation);
 }
@@ -265,7 +251,7 @@ extend<T: Float> Vec<T, 2> as Gauss<T> {
     }
 }
 
-/// The gradient ratio at `position` of the radial gradient of `center`, `radius` and `focal` point.
+/// Returns the interpolation factor of `position` within the radial gradient defined by `center`, `radius`, and `focal`.
 pub fn radial_gradient<T: Float>(center: Vec<T, 2>, radius: T, focal: Vec<T, 2>, position: Vec<T, 2>) T {
     let f = focal - center;
     let d = position - focal;
@@ -280,26 +266,23 @@ pub fn radial_gradient<T: Float>(center: Vec<T, 2>, radius: T, focal: Vec<T, 2>,
     return numerator / denominator;
 }
 
-/// The projection ratio of `position` on the segment `point0`, `point1`.
+/// Returns the projection ratio of `position` onto the line segment from `point0` to `point1`.
 pub fn linear_gradient<T: Float>(point0: Vec<T, 2>, point1: Vec<T, 2>, position: Vec<T, 2>) T {
     let dist = point1 - point0;
     return (dist.e[0] * (position.e[0] - point0.e[0]) + dist.e[1] * (position.e[1] - point0.e[1])) / dot(dist, dist);
 }
 
-/// True when `dot(cross(normal, tangent), binormal) > 0`.
+/// Returns `true` when `dot(cross(normal, tangent), binormal) > 0`.
 pub fn right_handed<T: Float>(tangent: Vec<T, 3>, binormal: Vec<T, 3>, normal: Vec<T, 3>) bool {
     return dot(cross(normal, tangent), binormal).greater(T::zero());
 }
 
-/// True when `dot(cross(normal, tangent), binormal) < 0`.
+/// Returns `true` when `dot(cross(normal, tangent), binormal) < 0`.
 pub fn left_handed<T: Float>(tangent: Vec<T, 3>, binormal: Vec<T, 3>, normal: Vec<T, 3>) bool {
     return dot(cross(normal, tangent), binormal).less(T::zero());
 }
 
-// Principal component analysis.
-
-/// The covariance matrix of the points `v` relative to their center, `sum(v[x] * v[y]) / len` per
-/// element, summed in slice order; zero for an empty slice.
+/// Computes the covariance matrix of centered points `v` (`sum(v[k][i] * v[k][j]) / len`), or zero if empty.
 pub fn compute_covariance_matrix<T: Scalar, const N: usize>(v: []Vec<T, N>) Mat<T, N, N> {
     let mut m = Mat::<T, N, N>::zero();
     for p in v {
@@ -311,7 +294,7 @@ pub fn compute_covariance_matrix<T: Scalar, const N: usize>(v: []Vec<T, N>) Mat<
     return m;
 }
 
-/// The covariance matrix of the absolute points `v` about their center `c`.
+/// Computes the covariance matrix of points `v` about center `c`, or zero if empty.
 pub fn compute_covariance_matrix_with_center<T: Scalar, const N: usize>(v: []Vec<T, N>, c: Vec<T, N>) Mat<T, N, N> {
     let mut m = Mat::<T, N, N>::zero();
     for p in v {
@@ -323,7 +306,6 @@ pub fn compute_covariance_matrix_with_center<T: Scalar, const N: usize>(v: []Vec
     return m;
 }
 
-// m[x][y] += v[x] * v[y].
 const fn add_outer<T: Scalar, const N: usize>(m: &mut Mat<T, N, N>, v: Vec<T, N>) {
     for x in 0..N {
         for y in 0..N {
@@ -332,19 +314,16 @@ const fn add_outer<T: Scalar, const N: usize>(m: &mut Mat<T, N, N>, v: Vec<T, N>
     }
 }
 
-/// (count, eigenvalues, eigenvectors) of the symmetric real matrix `covar` by Householder reduction and
-/// the QL algorithm; eigenvector i is column i. The count is N, or 0 when an eigenvalue needs more than
-/// 30 QL iterations; then the eigenvalues and eigenvectors are zero.
+/// Computes `(count, eigenvalues, eigenvectors)` of symmetric real matrix `covar` via Householder tridiagonalization and QL iteration.
+///
+/// Column `i` of `eigenvectors` corresponds to `eigenvalues[i]`. Returns `(0, zero, zero)` if QL fails to converge in 30 iterations.
 pub fn find_eigenvalues_sym_real<T: Float, const N: usize>(covar: Mat<T, N, N>) (u32, Vec<T, N>, Mat<T, N, N>) {
-    // The row-major workspace a[r * N + c] = covar[c][r] is `covar` itself: element (r, c) is
-    // `a.c[c].e[r]`, and the eigenvectors read back from it are its columns.
     let mut a = covar;
     let mut d = [T::zero(); N];
     let mut e = [T::zero(); N];
     let eps = T::from_f64(0.0000001);
     let two = T::from_i64(2);
     let (zero, one) = (T::zero(), T::one());
-    // 1. Householder reduction; the indices count from 1.
     for t in 0..N - 1 {
         let i = N - t;
         let l = i - 1;
@@ -420,13 +399,11 @@ pub fn find_eigenvalues_sym_real<T: Float, const N: usize>(covar: Mat<T, N, N>) 
             a.c[i - 1].e[j - 1] = zero;
         }
     }
-    // 2. Eigenvalues and eigenvectors by the QL algorithm.
     for i in 2..=N {
         e[i - 2] = e[i - 1];
     }
     e[N - 1] = zero;
     for l in 1..=N {
-        // Iteration `iter` follows `iter` splits: the last one breaks or returns.
         for iter in 0..=EIGEN_ITERATIONS_MAX {
             let mut m = l;
             while m <= N - 1 {
@@ -485,7 +462,6 @@ pub fn find_eigenvalues_sym_real<T: Float, const N: usize>(covar: Mat<T, N, N>) 
     return (N as u32, Vec::<T, N> { e: d }, a);
 }
 
-// `x >= 0 ? x : -x`: -0 stays -0 and a NaN changes sign.
 fn abs_of<T: Scalar>(x: T) T {
     if x.greater_equal(T::zero()) {
         return x;
@@ -497,8 +473,6 @@ fn equal_of<T: Scalar>(x: T, y: T, eps: T) bool {
     return abs_of(x - y).less_equal(eps);
 }
 
-// `abs_of(v)` with the sign of `s` by the test `s >= 0`: an `s` of -0 gives `abs_of(v)`, a NaN `s` its
-// negation.
 fn transfer_sign<T: Float>(v: T, s: T) T {
     if s.greater_equal(T::zero()) {
         return abs_of(v);
@@ -506,7 +480,6 @@ fn transfer_sign<T: Float>(v: T, s: T) T {
     return -abs_of(v);
 }
 
-// `sqrt(a^2 + b^2)` without overflow.
 fn pythag<T: Float>(a: T, b: T) T {
     let mut absa = abs_of(a);
     let mut absb = abs_of(b);
@@ -523,9 +496,9 @@ fn pythag<T: Float>(a: T, b: T) T {
     return absb * (T::one() + absa).sqrt();
 }
 
-/// The eigenvalues from the largest to the smallest with the eigenvector columns moved alike, for N = 2,
-/// 3 or 4 (another N is a compile error), by a swap network of `<` tests (a pair with a NaN does not
-/// swap).
+/// Sorts eigenvalues in descending order and permutes corresponding eigenvector columns for `N` in `2..=4`.
+///
+/// Pairs containing NaN do not swap. Other `N` values fail at compile time.
 pub fn sort_eigenvalues<T: Scalar, const N: usize>(eigenvalues: Vec<T, N>, eigenvectors: Mat<T, N, N>) (
     Vec<T, N>,
     Mat<T, N, N>
@@ -549,7 +522,6 @@ pub fn sort_eigenvalues<T: Scalar, const N: usize>(eigenvalues: Vec<T, N>, eigen
     return (values, vectors);
 }
 
-// Swap entries i and j (i < j < N) when values[i] < values[j].
 fn sort_eigen_pair<T: Scalar, const N: usize>(values: &mut Vec<T, N>, vectors: &mut Mat<T, N, N>, i: usize, j: usize) {
     if values.e[i].less(values.e[j]) {
         let v = values.e[i];
@@ -561,9 +533,7 @@ fn sort_eigen_pair<T: Scalar, const N: usize>(values: &mut Vec<T, N>, vectors: &
     }
 }
 
-// Matrix factorization.
-
-/// The columns of `m` in reverse order.
+/// Reverses the column order of `m`.
 pub const fn fliplr<T: Scalar, const C: usize, const R: usize>(m: Mat<T, C, R>) Mat<T, C, R> {
     let mut out = m;
     for i in 0..C {
@@ -572,7 +542,7 @@ pub const fn fliplr<T: Scalar, const C: usize, const R: usize>(m: Mat<T, C, R>) 
     return out;
 }
 
-/// The rows of `m` in reverse order.
+/// Reverses the row order of `m`.
 pub const fn flipud<T: Scalar, const C: usize, const R: usize>(m: Mat<T, C, R>) Mat<T, C, R> {
     let mut out = m;
     for i in 0..C {
@@ -583,23 +553,26 @@ pub const fn flipud<T: Scalar, const C: usize, const R: usize>(m: Mat<T, C, R>) 
     return out;
 }
 
-/// A matrix `qr_decompose` and `rq_decompose` take: an f32 or f64 matrix of 2 to 4 columns and
-/// rows. With K = min(C, R) the factors are `Left` = `Mat<T, K, R>` and `Right` = `Mat<T, C, K>`.
+/// Float matrices of 2..=4 rows and columns supporting [`qr_decompose`] and [`rq_decompose`].
 pub interface QrDecompose: Copy {
+    /// Left factor matrix `Mat<T, min(C, R), R>`.
     type Left;
+    /// Right factor matrix `Mat<T, C, min(C, R)>`.
     type Right;
+    /// Computes QR factorization `(q, r)` with `self == q * r`.
     fn qr_decompose(self: Self) (Self::Left, Self::Right);
+    /// Computes RQ factorization `(r, q)` with `self == r * q`.
     fn rq_decompose(self: Self) (Self::Left, Self::Right);
 }
 
-/// (q, r) by modified Gram-Schmidt, with orthonormal columns in `q`, `r` upper triangular and
-/// `m == q * r`. A rank-deficient `m` gives NaNs.
+/// Computes `(q, r)` via modified Gram-Schmidt with orthonormal columns in `q`, upper-triangular `r`, and `m == q * r`.
+///
+/// Rank-deficient matrices produce NaN entries.
 pub fn qr_decompose<M: QrDecompose>(m: M) (M::Left, M::Right) {
     return m.qr_decompose();
 }
 
-/// (r, q) with `r` upper triangular, orthonormal rows in `q` and `m == r * q`, by `qr_decompose` of the
-/// flipped transpose.
+/// Computes `(r, q)` with upper-triangular `r`, orthonormal rows in `q`, and `m == r * q`.
 pub fn rq_decompose<M: QrDecompose>(m: M) (M::Left, M::Right) {
     return m.rq_decompose();
 }
@@ -726,9 +699,7 @@ extend<T: Float> Mat<T, 4, 4> as QrDecompose {
     }
 }
 
-// Cross and mixed products.
-
-/// The matrix `M` with `M * y == cross(x, y)`.
+/// Builds the 3x3 skew-symmetric matrix `M` satisfying `M * y == cross(x, y)`.
 pub fn matrix_cross3<T: Scalar>(x: Vec<T, 3>) Mat<T, 3, 3> {
     let mut r = Mat::<T, 3, 3>::zero();
     r.c[0].e[1] = x.e[2];
@@ -740,7 +711,7 @@ pub fn matrix_cross3<T: Scalar>(x: Vec<T, 3>) Mat<T, 3, 3> {
     return r;
 }
 
-/// `matrix_cross3(x)` in a 4x4 matrix with zero row and column 3.
+/// Embeds [`matrix_cross3`] in a 4x4 matrix with zero fourth row and column.
 pub fn matrix_cross4<T: Scalar>(x: Vec<T, 3>) Mat<T, 4, 4> {
     let mut r = Mat::<T, 4, 4>::zero();
     r.c[0].e[1] = x.e[2];
@@ -752,84 +723,81 @@ pub fn matrix_cross4<T: Scalar>(x: Vec<T, 3>) Mat<T, 4, 4> {
     return r;
 }
 
-/// `dot(cross(v1, v2), v3)`.
+/// Returns the scalar triple product `dot(cross(v1, v2), v3)`.
 pub fn mixed_product<T: Float>(v1: Vec<T, 3>, v2: Vec<T, 3>, v3: Vec<T, 3>) T {
     return dot(cross(v1, v2), v3);
 }
 
-/// The 2D cross product `v.x * u.y - u.x * v.y`.
+/// Returns the 2D perpendicular dot product `v.x * u.y - u.x * v.y`.
 pub const fn cross_2d<T: Float>(v: Vec<T, 2>, u: Vec<T, 2>) T {
     return v.e[0] * u.e[1] - u.e[0] * v.e[1];
 }
 
-// Row- and column-major construction.
-
-/// The matrix whose rows are `v1` and `v2`.
+/// Constructs a 2x2 matrix with rows `v1` and `v2`.
 pub fn row_major2<T: Scalar>(v1: Vec<T, 2>, v2: Vec<T, 2>) Mat<T, 2, 2> {
     return transpose(Mat::<T, 2, 2>::cols(v1, v2));
 }
 
-/// The transpose of `m`.
+/// Returns the transpose of 2x2 matrix `m`.
 pub fn row_major2_from_mat<T: Scalar>(m: Mat<T, 2, 2>) Mat<T, 2, 2> {
     return transpose(m);
 }
 
-/// The matrix whose rows are `v1`, `v2` and `v3`.
+/// Constructs a 3x3 matrix with rows `v1`, `v2`, and `v3`.
 pub fn row_major3<T: Scalar>(v1: Vec<T, 3>, v2: Vec<T, 3>, v3: Vec<T, 3>) Mat<T, 3, 3> {
     return transpose(Mat::<T, 3, 3>::cols(v1, v2, v3));
 }
 
-/// The transpose of `m`.
+/// Returns the transpose of 3x3 matrix `m`.
 pub fn row_major3_from_mat<T: Scalar>(m: Mat<T, 3, 3>) Mat<T, 3, 3> {
     return transpose(m);
 }
 
-/// The matrix whose rows are `v1` to `v4`.
+/// Constructs a 4x4 matrix with rows `v1`..`v4`.
 pub fn row_major4<T: Scalar>(v1: Vec<T, 4>, v2: Vec<T, 4>, v3: Vec<T, 4>, v4: Vec<T, 4>) Mat<T, 4, 4> {
     return transpose(Mat::<T, 4, 4>::cols(v1, v2, v3, v4));
 }
 
-/// The transpose of `m`.
+/// Returns the transpose of 4x4 matrix `m`.
 pub fn row_major4_from_mat<T: Scalar>(m: Mat<T, 4, 4>) Mat<T, 4, 4> {
     return transpose(m);
 }
 
-/// The matrix whose columns are `v1` and `v2`.
+/// Constructs a 2x2 matrix with columns `v1` and `v2`.
 pub const fn col_major2<T: Scalar>(v1: Vec<T, 2>, v2: Vec<T, 2>) Mat<T, 2, 2> {
     return Mat::<T, 2, 2>::cols(v1, v2);
 }
 
-/// `m` unchanged.
+/// Returns 2x2 matrix `m` unchanged.
 pub const fn col_major2_from_mat<T: Scalar>(m: Mat<T, 2, 2>) Mat<T, 2, 2> {
     return m;
 }
 
-/// The matrix whose columns are `v1`, `v2` and `v3`.
+/// Constructs a 3x3 matrix with columns `v1`, `v2`, and `v3`.
 pub const fn col_major3<T: Scalar>(v1: Vec<T, 3>, v2: Vec<T, 3>, v3: Vec<T, 3>) Mat<T, 3, 3> {
     return Mat::<T, 3, 3>::cols(v1, v2, v3);
 }
 
-/// `m` unchanged.
+/// Returns 3x3 matrix `m` unchanged.
 pub const fn col_major3_from_mat<T: Scalar>(m: Mat<T, 3, 3>) Mat<T, 3, 3> {
     return m;
 }
 
-/// The matrix whose columns are `v1` to `v4`.
+/// Constructs a 4x4 matrix with columns `v1`..`v4`.
 pub const fn col_major4<T: Scalar>(v1: Vec<T, 4>, v2: Vec<T, 4>, v3: Vec<T, 4>, v4: Vec<T, 4>) Mat<T, 4, 4> {
     return Mat::<T, 4, 4>::cols(v1, v2, v3, v4);
 }
 
-/// `m` unchanged.
+/// Returns 4x4 matrix `m` unchanged.
 pub const fn col_major4_from_mat<T: Scalar>(m: Mat<T, 4, 4>) Mat<T, 4, 4> {
     return m;
 }
 
-// Texture levels, `fmod`, bounds tests and `extend_by`.
-
-/// A number `fmod` and `levels` take: for f32 and f64 the float remainder `fmod` and `log2`; for an
-/// integer `%` and `log2_int` (the index of the highest set bit, -1 for 0).
+/// Scalar types supporting [`fmod`] and [`levels`].
 pub interface FmodLog2: Scalar {
+    /// Returns floating-point remainder `fmod` or integer `%`.
     fn fmod_of(self: Self, y: Self) Self;
+    /// Returns `log2` for floats or floor `log2` (`-1` for `0`) for integers.
     fn log2_of(self: Self) Self;
 }
 
@@ -860,8 +828,7 @@ extend f64 as FmodLog2 {
     }
 }
 
-/// The mipmap level count of a texture of size `extent`, `log2` of the largest component plus 1 (an
-/// integer extent takes the floor log2; a float one the unrounded `log2`).
+/// Returns the mipmap level count `log2(max_component(extent)) + 1` (floor `log2` for integers).
 pub fn levels<T: FmodLog2, G: Gen<T>>(extent: G) T {
     if G::len() == 0 {
         return T::zero();
@@ -873,7 +840,7 @@ pub fn levels<T: FmodLog2, G: Gen<T>>(extent: G) T {
     return m.log2_of() + T::one();
 }
 
-/// True for each subnormal component: nonzero with a magnitude below the smallest positive normal value.
+/// Returns `true` for each subnormal component (non-zero with magnitude below `T::min_positive()`).
 pub fn isdenormal<T: Float, G: Gen<T> + GenAs<bool, O>, O>(x: G) O {
     let mut r = G::out_of(false);
     for i in 0..G::len() {
@@ -883,8 +850,9 @@ pub fn isdenormal<T: Float, G: Gen<T> + GenAs<bool, O>, O>(x: G) O {
     return r;
 }
 
-/// The float remainder `fmod(x, y)` per component for floats, `x % y` for integers (a zero `y` traps);
-/// `y` has the type of `x` or is a scalar.
+/// Returns `fmod(x, y)` for floats or `x % y` for integers per component, broadcasting scalar `y`.
+///
+/// Division by zero traps for integer types.
 pub fn fmod<T: FmodLog2, G: Gen<T>, B: Arg<G>>(x: G, y: B) G {
     let d = y.to_gen();
     let mut r = x;
@@ -894,7 +862,7 @@ pub fn fmod<T: FmodLog2, G: Gen<T>, B: Arg<G>>(x: G, y: B) G {
     return r;
 }
 
-/// `min < value && value < max` per component.
+/// Returns `min < value && value < max` per component.
 pub fn open_bounded<T: Scalar, const N: usize>(value: Vec<T, N>, min: Vec<T, N>, max: Vec<T, N>) Vec<bool, N> {
     let mut r = Vec::<bool, N>::splat(false);
     for i in 0..N {
@@ -903,7 +871,7 @@ pub fn open_bounded<T: Scalar, const N: usize>(value: Vec<T, N>, min: Vec<T, N>,
     return r;
 }
 
-/// `min <= value && value <= max` per component.
+/// Returns `min <= value && value <= max` per component.
 pub fn close_bounded<T: Scalar, const N: usize>(value: Vec<T, N>, min: Vec<T, N>, max: Vec<T, N>) Vec<bool, N> {
     let mut r = Vec::<bool, N>::splat(false);
     for i in 0..N {
@@ -912,8 +880,7 @@ pub fn close_bounded<T: Scalar, const N: usize>(value: Vec<T, N>, min: Vec<T, N>
     return r;
 }
 
-/// `origin + (source - origin) * distance` per component; `distance` has the type of `origin` or is a
-/// scalar.
+/// Extends `origin` along `source - origin` by `distance`, broadcasting scalar `distance`.
 pub fn extend_by<T: Scalar, G: Gen<T>, B: Arg<G>>(origin: G, source: G, distance: B) G {
     let d = distance.to_gen();
     let mut r = origin;
@@ -923,15 +890,12 @@ pub fn extend_by<T: Scalar, G: Gen<T>, B: Arg<G>>(origin: G, source: G, distance
     return r;
 }
 
-// Normalized dot product and rotation around a normalized axis.
-
-/// The cosine of the angle between `x` and `y`: `dot(x, y) * (1 / sqrt(dot(x, x) * dot(y, y)))`.
+/// Returns the cosine of the angle between `x` and `y`: `dot(x, y) / sqrt(dot(x, x) * dot(y, y))`.
 pub fn normalize_dot<T: Float, const N: usize>(x: Vec<T, N>, y: Vec<T, N>) T {
     return dot(x, y) * (T::one() / (dot(x, x) * dot(y, y)).sqrt());
 }
 
-/// `normalize_dot` with a fast inverse square root: for f32 the bit estimate `0x5f375a86 - (bits >> 1)`
-/// refined by one Newton step, for f64 `1 / sqrt`.
+/// Approximates [`normalize_dot`] using a single Newton step over the fast inverse-square-root bit estimate for `f32` (exact `1 / sqrt` for `f64`).
 pub fn fast_normalize_dot<T: Float, const N: usize>(x: Vec<T, N>, y: Vec<T, N>) T {
     return dot(x, y) * fast_inverse_sqrt_of(dot(x, x) * dot(y, y));
 }
@@ -946,18 +910,17 @@ fn fast_inverse_sqrt_of<T: Float>(x: T) T {
     return t * (T::from_f32(1.5) - xhalf * t * t);
 }
 
-/// A value `rotate_normalized_axis` takes: a 4x4 matrix or a quaternion.
+/// Types accepted by [`rotate_normalized_axis`]: 4x4 matrices and quaternions.
 pub interface RotateNormalizedAxis<T: Float>: Copy {
+    /// Rotates `self` by `angle` radians around unit `axis`.
     fn rotate_normalized_axis(self: Self, angle: T, axis: Vec<T, 3>) Self;
 }
 
-/// `x` rotated by `angle` radians around `axis`, which must be normalized (unlike `rotate`, nothing
-/// normalizes it).
+/// Rotates `x` by `angle` radians around `axis`, which caller must normalize before calling.
 pub fn rotate_normalized_axis<T: Float, G: RotateNormalizedAxis<T>>(x: G, angle: T, axis: Vec<T, 3>) G {
     return x.rotate_normalized_axis(angle, axis);
 }
 
-// `m` times the rotation, column by column; the `0 +` of the off-diagonal terms turns -0 into +0.
 extend<T: Float> Mat<T, 4, 4> as RotateNormalizedAxis<T> {
     pub fn rotate_normalized_axis(self: Mat<T, 4, 4>, angle: T, axis: Vec<T, 3>) Mat<T, 4, 4> {
         let c = angle.cos();
@@ -984,7 +947,6 @@ extend<T: Float> Mat<T, 4, 4> as RotateNormalizedAxis<T> {
     }
 }
 
-// `q * (cos(angle / 2), v * sin(angle / 2))`.
 extend<T: Float> Quat<T> as RotateNormalizedAxis<T> {
     pub fn rotate_normalized_axis(self: Quat<T>, angle: T, axis: Vec<T, 3>) Quat<T> {
         let half = angle * T::from_f64(0.5);
@@ -992,8 +954,6 @@ extend<T: Float> Quat<T> as RotateNormalizedAxis<T> {
         return self * Quat::<T>::new(half.cos(), axis.e[0] * s, axis.e[1] * s, axis.e[2] * s);
     }
 }
-
-// The conformances of `AssociatedMinMax`.
 
 extend<T: Scalar, U: Elem> T as AssociatedMinMax<U> {
     type Out = U;
@@ -1089,7 +1049,6 @@ extend<T: Scalar, U: Elem, const N: usize> Vec<T, N> as AssociatedMinMax<Vec<U, 
     }
 }
 
-// Scalar keys pick whole vectors; the 2- and 3-pair max converts the pick to a vector of the key type.
 extend<T: Scalar, U: Scalar, const N: usize> T as AssociatedMinMax<Vec<U, N>> {
     type Out = Vec<U, N>;
     type MaxOut = Vec<T, N>;
@@ -1113,8 +1072,6 @@ extend<T: Scalar, U: Scalar, const N: usize> T as AssociatedMinMax<Vec<U, N>> {
     }
 }
 
-// Vector keys pick a scalar per component; the 2- and 3-pair max stores the pick in a vector of the
-// key type and converts it back.
 extend<T: Scalar, U: Scalar, const N: usize> Vec<T, N> as AssociatedMinMax<U> {
     type Out = Vec<U, N>;
     type MaxOut = Vec<U, N>;
@@ -1162,9 +1119,7 @@ extend<T: Scalar, U: Scalar, const N: usize> Vec<T, N> as AssociatedMinMax<U> {
     }
 }
 
-// The conformances of `PowSqrtMod`.
-
-/// Exact integer value of `pow_int` on `i32`: `x^n` for `n >= 1`, and `1` (or `-1` for `x < 0`) at `n == 0`.
+/// Exact mathematical specification of [`pow_int`] on `i32` (`1` or `-1` for `x < 0` at `n == 0`).
 pub spec fn pow_i32(x: i32, n: u32) int
     decreases n
 {
@@ -1181,7 +1136,7 @@ pub spec fn pow_i32(x: i32, n: u32) int
     return pow_i32(x, n - 1) * x as int;
 }
 
-/// Whether every intermediate multiplication of `pow_int(x, n)` stays in `i32`.
+/// Specification predicate holding when every intermediate product of [`pow_int`] stays within `i32`.
 pub spec fn pow_i32_ok(x: i32, n: u32) bool
     decreases n
 {
@@ -1446,7 +1401,7 @@ extend i32 as PowSqrtMod {
     }
 }
 
-/// `x` multiplied `n` times, modulo 2^32: the value of `pow_int` on `u32`.
+/// Specification of [`pow_int`] on `u32` modulo `2^32`.
 pub spec fn pow_u32(x: u32, n: u32) u32
     decreases n
 {

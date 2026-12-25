@@ -1,9 +1,8 @@
-// The stable codes of the compiler's diagnostics: a client branches on a code, never on message text. A
-// code keeps its number and its name once given; a new diagnostic takes the next number, and a removed one
-// leaves its number unused, with an empty name (5). The names are provisional until
-// the compiler API promotes the diagnostic schema.
+// Stable numeric codes and snake_case names for compiler diagnostics.
+// Clients branch on codes, never on message text. Assigned numbers and names are never reused;
+// removed diagnostics leave their number unused with an empty name (for example, code 5).
 
-/// No code: a diagnostic of a tool that gave none.
+/// Uncoded diagnostic sentinel.
 pub(package) const NONE: u16 = 0;
 pub(package) const LEXICAL_ERROR: u16 = 1;
 pub(package) const UNEXPECTED_CHARACTER: u16 = 2;
@@ -597,10 +596,9 @@ pub(package) const DOC_PRIVATE_ITEM: u16 = 590;
 pub(package) const DOC_BROKEN_LINK: u16 = 591;
 pub(package) const DOC_MISSING_MODULE_HEADER: u16 = 592;
 
-/// The number of codes, `NONE` included.
 pub(package) const COUNT: u16 = 593;
 
-/// The stable name of `code` (`mismatched_types_expected_found`), empty for `NONE` or an unknown code.
+/// Return the stable snake_case name of `code`, or empty for `NONE` or unknown codes.
 pub(package) const fn name(code: u16) str<'static> {
     return switch code {
         1 => "lexical_error",
@@ -1198,7 +1196,7 @@ pub(package) const fn name(code: u16) str<'static> {
     };
 }
 
-/// The code named `n`, or `NONE`.
+/// Return the code with stable name `n`, or `NONE` on miss.
 pub(package) const fn by_name(n: str) u16 {
     if n.len() == 0 {
         return NONE;

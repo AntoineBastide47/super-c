@@ -1,6 +1,6 @@
 // Driver for `super-c doc`: loads project (and optional std) modules via `module::loader`,
-// builds the deterministic `DocSite` IR, and writes the static HTML/Markdown/`llms.txt` output.
-
+// builds a deterministic `DocSite` IR, and writes HTML, Markdown, and `llms.txt` outputs.
+// In `check_only` mode, validates doc structure and intra-doc links without emitting files.
 import doc::html as html;
 import doc::model as model;
 import driver::lint_doc as ldoc;
@@ -10,7 +10,6 @@ import module::loader as loader;
 import target::table as tgt;
 import utils::errors as diag;
 
-/// Configuration for `super-c doc` package loading and static site generation.
 pub(package) struct DocOpts {
     pub(package) out_dir: String,
     pub(package) site_name: String,
@@ -27,7 +26,6 @@ pub(package) struct DocOpts {
     pub(package) ce_mem: u64,
 }
 
-/// Default host-targeted `DocOpts`.
 pub(package) fn default_opts() DocOpts {
     return DocOpts {
         out_dir: String::from_str("build/doc"),
@@ -46,8 +44,8 @@ pub(package) fn default_opts() DocOpts {
     };
 }
 
-/// Load and parse `files` against `root_dir`/`alt_dir`, filter for the target platform, and
-/// construct the deterministic `DocSite`. Returns `(0, site)` on success or `(1, empty)` on error.
+/// Load `files`, filter for target platform, and build `DocSite`.
+/// Errors: returns `(1, empty)` if loading fails.
 pub(package) fn load_and_build_site(files: &Vector<String>, root_dir: str, alt_dir: str, opts: &DocOpts) (
     i32,
     model::DocSite
@@ -110,8 +108,8 @@ pub(package) fn load_and_build_site(files: &Vector<String>, root_dir: str, alt_d
     return 0, site;
 }
 
-/// Load `files`, build the documentation IR, and emit the static site unless `opts.check_only` is set.
-/// In `check_only` mode, also verifies intra-doc links and `///` placement via `driver::lint_doc`.
+/// Load `files` and emit the doc site, or validate via `driver::lint_doc` when `opts.check_only`.
+/// Errors: returns 1 on load, validation, or write failure; 0 on success.
 pub(package) fn run_doc_files(files: &Vector<String>, root_dir: str, alt_dir: str, opts: &DocOpts) i32 {
     if opts.check_only {
         let sname = if opts.site_name.len() != 0 {

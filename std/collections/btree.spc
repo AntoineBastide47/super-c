@@ -1,61 +1,8 @@
-// BTreeMap<K, V, A = Global> and BTreeSet<T, A = Global>: ordered maps and sets over a B-tree of
-// order B = 8. A node holds 7 to 15 keys (the root 1 to 15) and their values in flat arrays, an internal
-// node also 8 to 16 child edges, and each node its parent and its edge index there. Keys are unique by
-// `K::cmp`; iteration is in increasing key order from either end. A set is a map whose value is
-// zero-sized.
-//
-// Complexity (n entries, h <= log_8((n + 1) / 2) the height; C++ [associative.reqmts] as the reference):
-//   len, is_empty, new, new_in                            O(1)
-//   get, get_mut, get_key_value, contains_key, entry     O(log n): at most 15 (h + 1) key comparisons
-//   insert, VacantEntry::insert                          O(log n) comparisons; node splits amortized O(1)
-//   remove, remove_entry, pop_first, pop_last,
-//   OccupiedEntry::remove                                O(log n); steals and merges amortized O(1)
-//   first_key_value, last_key_value, first, last         O(log n): one descent, no comparison
-//   iter, iter_mut, keys, values, values_mut             O(log n) to create; each step amortized O(1),
-//                                                        O(log n) worst; a whole walk O(n)
-//   range                                                O(log n): two searches; steps as for iter
-//   retain                                               O(n) predicate calls, O(log n) per removal
-//   append                                               O(n + m) merge into full nodes, or m inserts
-//                                                        when m < n / 16 (whichever is cheaper)
-//   extend_from                                          O(k log(n + k)) for k pairs
-//   clear, drop, clone, eq, hash, fmt                    O(n)
-//   From<[](K, V)>                                       O(n) when the keys strictly increase (full
-//                                                        nodes), else O(n log n)
-//   union_with, intersection, difference,
-//   symmetric_difference, is_subset, is_superset,
-//   is_disjoint                                          O(n + m): one merge walk of both sets
-// C++ `std::map::begin` is O(1); here the first element costs one descent.
-//
-// Invalidation: an insert, remove, pop, retain, append, clear or entry insert or remove moves entries
-// between nodes and frees nodes, so it invalidates every iterator and every reference into the map
-// (C++ `std::map` keeps them; a B-tree cannot). The borrow rules reject such a use in safe code. A
-// reference from `get`, `get_mut`, an iterator or an entry stays valid until the next of these
-// mutations; `get_mut`, `iter_mut` and `values_mut` move nothing.
-//
-// Ranges: `range(lo, hi)` takes one `Bound` per end. [a, b) is `range(Included(&a), Excluded(&b))`,
-// [a, b] is `(Included(&a), Included(&b))`, (a, ..) is `(Excluded(&a), Unbounded)`. It panics when the
-// start is above the end, or when both ends exclude one key.
-//
-// Allocation: one block per node through `A` (a leaf: a 16-byte header and 15 key and value slots; an
-// internal node: also 16 edges), none per element. Nodes are freed as they empty; an empty map holds
-// no block. `clone` and `append` build full nodes through the map's allocator.
-//
-// Thread safety: no internal synchronization. A map is Send and Sync when K, V and A are: shared reads
-// from several threads are safe, a mutation needs exclusive access.
-//
-// Node shape, measured (Apple M5 Pro, release, random keys; ns per insert / hit / remove at 65536
-// entries, 1M for u64 too): B = 8 with a linear node search gives u64 57 / 59 / 73 (1M: 80 / 130 /
-// 142) and String 135 / 124 / 139; B = 6 gives u64 59 / 62 / 75 (84 / 148 / 162) and String 139 / 128
-// / 149; B = 12 gives u64 55 / 56 / 66 (78 / 129 / 132) and String 140 / 130 / 143. A binary node search
-// is slower on every String figure (insert 237 at B = 8) and on u64 inserts.
-//
-// Against a sorted Vector<(K, V)> with binary search (C++ <flat_map>), u64 keys (bench/btree_bench.spc,
-// ns per operation): the B-tree is faster for insert from 96 entries (16: 13.9 against 9.0; 256: 17.7
-// against 33.3; 65536: 60 against 4793) and for remove from 48 entries (65536: 67 against 6747). A hit
-// costs about the same up to 48 entries, the B-tree is up to 13% faster up to 256 entries, and the
-// sorted vector is 26% faster at 65536 (42.7 against 57.7). In-order iteration is about 3 times faster
-// over the vector (0.16 against 0.5). A small or read-mostly map is a sorted Vector; a map that changes
-// is a BTreeMap.
+// Ordered maps ([`BTreeMap`]) and sets ([`BTreeSet`]) backed by an order-8 B-tree.
+// Non-root nodes hold 7 to 15 keys (the root holds 1 to 15) in flat arrays; lookup, insert, and
+// remove are O(log n), full in-order walks are O(n), and set algebra merges in O(n + m).
+// Inserting, removing, popping, retaining, appending, or clearing may split, merge, or free nodes
+// and invalidates raw pointers and iterators into the tree; an empty tree holds no allocation.
 
 import std::spec::quant as *;
 import std::mem::ptr;
@@ -68,21 +15,14 @@ extern "C" {
     fn memcpy(dst: *mut void, src: *const void, n: usize) *mut void;
 }
 
-// The B-tree order: a node other than the root holds MIN_LEN to CAPACITY keys, an internal node one
-// more child than keys.
 const B: usize = 8;
 const CAPACITY: usize = 2 * B - 1;
 const MIN_LEN: usize = B - 1;
 
-// `append` inserts each entry of the other map when it holds fewer than 1/APPEND_INSERT_RATIO of this
-// map's entries, else it merges both into new full nodes: a merge costs about 5 ns per entry of either
-// map, an insert 70 to 110 ns at 65536 entries, so the two meet near 1/16.
 const APPEND_INSERT_RATIO: usize = 16;
 
 static_assert(B >= 2, "a B-tree node splits into two nodes of at least one key");
 
-// Prefetch the next B-tree node's key cache lines during descent on targets without Apple Silicon's
-// hardware data-memory prefetcher (DMP).
 @platform(linux | android | windows)
 @always_inline
 const fn prefetch_node<K, V>(p: *const Leaf<K, V>)
@@ -100,34 +40,25 @@ const fn prefetch_node<K, V>(_p: *const Leaf<K, V>)
     panics if false
 {}
 
-// A node. A leaf is this struct alone; an internal node is an `Internal`, whose first field is this
-// header, so a pointer to either is a `*mut Leaf`. Only the first `len` key and value slots hold
-// live values; the node never drops them itself.
 struct Leaf<K, V> {
-    parent: *mut Leaf<K, V>, // the internal node above, null at the root
-    parent_idx: u16, // the edge of `parent` that points here
+    parent: *mut Leaf<K, V>,
+    parent_idx: u16,
     len: u16,
     keys: [K; CAPACITY],
     vals: [V; CAPACITY],
-    ghost gi: int, // the node's index in its map's node set (`BTreeMap::nodes`)
+    ghost gi: int,
 }
 
-// An internal node: edge i leads to the keys between keys[i - 1] and keys[i]; edges 0..=len are live, the
-// others empty.
 struct Internal<K, V, A: Allocator> {
     @ordered
-    data: Leaf<K, V>, // first, so a `*mut Internal` is a `*mut Leaf`
+    data: Leaf<K, V>,
     edges: [Edge<K, V, A>; CAPACITY + 1],
 }
 
-// The link to a child node, which holds the child's block: its address, plus 1 for a leaf (a node is
-// aligned to a pointer, so bit 0 tells the kind); 0 for none. Both kinds of node take the alignment of
-// an internal one, so that one clause states either block.
 struct Edge<K, V, A: Allocator> {
     bits: usize,
 }
 
-// Whether `bits` is no edge, or names a node block that `A` gave.
 spec fn edge_ok<K, V, A: Allocator>(bits: usize) bool {
     return bits == 0 || A::owns(
         ptr::from_addr_mut::<Leaf<K, V>>(bits - (bits & 1)),
@@ -136,7 +67,6 @@ spec fn edge_ok<K, V, A: Allocator>(bits: usize) bool {
     );
 }
 
-// The block size of the node edge `bits` names.
 spec fn node_bytes<K, V, A: Allocator>(bits: usize) usize {
     if (bits & 1) == 1 {
         return sizeof(Leaf<K, V>);
@@ -144,7 +74,6 @@ spec fn node_bytes<K, V, A: Allocator>(bits: usize) usize {
     return sizeof(Internal<K, V, A>);
 }
 
-// `node_bytes` in code.
 @always_inline
 const fn node_size<K, V, A: Allocator>(bits: usize) usize
     ensures |r| r == node_bytes::<K, V, A>(bits)
@@ -156,7 +85,6 @@ const fn node_size<K, V, A: Allocator>(bits: usize) usize
     };
 }
 
-// The node edge `bits` names.
 @always_inline
 const fn edge_node<K, V>(bits: usize) *mut Leaf<K, V>
     ensures |r| r == ptr::from_addr_mut::<Leaf<K, V>>(bits - (bits & 1))
@@ -164,14 +92,10 @@ const fn edge_node<K, V>(bits: usize) *mut Leaf<K, V>
     return ptr::from_addr_mut::<Leaf<K, V>>(bits - (bits & 1));
 }
 
-// ---- The model: the entries of a subtree in key order (ghost) ----
-
-// The node edge `bits` names, in ghost code.
 spec fn node_at<K, V>(bits: usize) *mut Leaf<K, V> {
     return ptr::from_addr_mut::<Leaf<K, V>>(bits - (bits & 1));
 }
 
-// Raw header fields of node `n`, in ghost code.
 spec fn raw_len<K, V>(n: *mut Leaf<K, V>) u16 {
     return unsafe (*n).len;
 }
@@ -188,7 +112,6 @@ spec fn raw_pidx<K, V>(n: *mut Leaf<K, V>) u16 {
     return unsafe (*n).parent_idx;
 }
 
-// The live slots of node `n`: its `len`, at most CAPACITY.
 spec fn node_len<K, V>(n: *mut Leaf<K, V>) int {
     let l = raw_len(n) as int;
     return if l > CAPACITY as int {
@@ -198,39 +121,32 @@ spec fn node_len<K, V>(n: *mut Leaf<K, V>) int {
     };
 }
 
-// The keys in the live slots of node `n`, in slot order.
 spec fn node_keys<K, V>(n: *mut Leaf<K, V>) Seq<K> {
     let ks: []K = unsafe (*n).keys;
     return ks.view().take(node_len(n));
 }
 
-// The values in the live slots of node `n`, in slot order.
 spec fn node_vals<K, V>(n: *mut Leaf<K, V>) Seq<V> {
     let vs: []V = unsafe (*n).vals;
     return vs.view().take(node_len(n));
 }
 
-// Every key slot of node `n`, live or not.
 spec fn slot_keys<K, V>(n: *mut Leaf<K, V>) Seq<K> {
     let ks: []K = unsafe (*n).keys;
     return ks.view();
 }
 
-// Every value slot of node `n`.
 spec fn slot_vals<K, V>(n: *mut Leaf<K, V>) Seq<V> {
     let vs: []V = unsafe (*n).vals;
     return vs.view();
 }
 
-// `s` with its `n` elements from `di` replaced by those of `t` from `si`: a copy of slots.
 spec fn moved<T>(s: Seq<T>, di: int, t: Seq<T>, si: int, n: int) Seq<T>
     requires 0 <= di && 0 <= si && 0 <= n && di + n <= s.len() && si + n <= t.len()
 {
     return s.take(di).concat(t.subrange(si, si + n)).concat(s.skip(di + n));
 }
 
-// `r` holds `s`'s elements `si..si + n - j` one slot up from `si + j + 1`, `z` at `si + j` once `j < n`,
-// and `s`'s elsewhere: an upward shift of `n` slots done for its last `n - j`.
 spec fn shifted_to<T>(s: Seq<T>, r: Seq<T>, si: int, j: int, n: int, z: T) bool {
     if r.len() != s.len() || si < 0 || j < 0 || j > n || si + n >= s.len() {
         return false;
@@ -240,7 +156,6 @@ spec fn shifted_to<T>(s: Seq<T>, r: Seq<T>, si: int, j: int, n: int, z: T) bool 
     };
 }
 
-// One more slot of that shift: slot `si + j` taken (`z`) into `si + j + 1`.
 lemma shift_step<T>(s: Seq<T>, c: Seq<T>, r: Seq<T>, si: int, j: int, n: int, z: T, i1: int, i2: int, e: T)
     requires 0 <= j && j < n && shifted_to::<T>(s, c, si, j + 1, n, z) && i1 == si + j && i2 == si + j + 1
     requires 0 <= i1 && i1 < c.len() && e == c[i1] && r == c.update(i1, z).update(i2, e)
@@ -249,19 +164,16 @@ lemma shift_step<T>(s: Seq<T>, c: Seq<T>, r: Seq<T>, si: int, j: int, n: int, z:
     assert c[si + j] == s[si + j] by {};
 }
 
-// No shift: the sequence.
 lemma shifted_none<T>(s: Seq<T>, r: Seq<T>, si: int, z: T)
     requires shifted_to::<T>(s, r, si, 0, 0, z)
     ensures r == s
 {}
 
-// The whole shift: `moved` one slot up, `z` at `si`.
 lemma shifted_all<T>(s: Seq<T>, r: Seq<T>, si: int, n: int, z: T)
     requires 0 < n && shifted_to::<T>(s, r, si, 0, n, z)
     ensures r == moved(s, si + 1, s, si, n).update(si, z)
 {}
 
-// `r` holds `t`'s first `j` elements from `si` at `di`, and `s`'s elsewhere.
 spec fn copied_to<T>(s: Seq<T>, r: Seq<T>, di: int, t: Seq<T>, si: int, j: int) bool {
     if r.len() != s.len() || di < 0 || si < 0 || j < 0 || di + j > s.len() || si + j > t.len() {
         return false;
@@ -271,7 +183,6 @@ spec fn copied_to<T>(s: Seq<T>, r: Seq<T>, di: int, t: Seq<T>, si: int, j: int) 
     };
 }
 
-// One more element of that copy, taken (`z`) from the source.
 lemma copy_step<T>(
     s: Seq<T>,
     c: Seq<T>,
@@ -294,43 +205,36 @@ lemma copy_step<T>(
     ensures copied_to::<T>(s, r, di, t, si, j + 1) && kept_out::<T>(t, u2, si, si + j + 1)
 {}
 
-// `u` holds `t`'s elements outside `lo..hi`.
 spec fn kept_out<T>(t: Seq<T>, u: Seq<T>, lo: int, hi: int) bool {
     return u.len() == t.len() && forall x in 0..t.len() { lo <= x && x < hi || u[x] == t[x] };
 }
 
-// Those elements below `lo`: `t`'s first `lo`.
 lemma kept_take<T>(t: Seq<T>, u: Seq<T>, lo: int, hi: int)
     requires 0 <= lo && lo <= t.len() && kept_out::<T>(t, u, lo, hi)
     ensures u.take(lo) == t.take(lo)
 {}
 
-// A copy of all `n`: `moved`.
 lemma moved_from<T>(s: Seq<T>, r: Seq<T>, di: int, t: Seq<T>, si: int, n: int)
     requires 0 <= n && di + n <= s.len() && si + n <= t.len() && copied_to::<T>(s, r, di, t, si, n)
     ensures r == moved(s, di, t, si, n)
 {}
 
-// Two updates at one index: the second.
 lemma upd_twice<T>(s: Seq<T>, i: int, x: T, y: T)
     requires 0 <= i && i < s.len()
     ensures s.update(i, x).update(i, y) == s.update(i, y)
 {}
 
-// A `moved` of no elements: the sequence.
 lemma moved_none<T>(s: Seq<T>, di: int, si: int)
     requires 0 <= di && di <= s.len() && 0 <= si && si <= s.len()
     ensures moved(s, di, s, si, 0) == s
 {}
 
-// `moved` one slot up from `idx`: slot `j` past it holds the old slot `j - 1`.
 lemma moved_up<K>(s0: Seq<K>, s1: Seq<K>, idx: int, l: int)
     requires 0 <= idx && idx <= l && l < s0.len()
     requires s1 == moved(s0, idx + 1, s0, idx, l - idx)
     ensures forall j in idx + 1..l + 1 { s1[j] == s0[j - 1] }
 {}
 
-// `moved` one slot up from `idx`: the slots below it stay.
 lemma moved_below<K>(s0: Seq<K>, s1: Seq<K>, idx: int, l: int)
     requires 0 <= idx && idx <= l && l < s0.len()
     requires s1 == moved(s0, idx + 1, s0, idx, l - idx)
@@ -338,13 +242,11 @@ lemma moved_below<K>(s0: Seq<K>, s1: Seq<K>, idx: int, l: int)
     ensures forall j in 0..idx { s1[j] == s0[j] }
 {}
 
-// The first `n` slots after a copy of `n` elements of `t` from `si` to slot 0: those elements.
 lemma moved_front<T>(s: Seq<T>, t: Seq<T>, si: int, n: int)
     requires 0 <= si && 0 <= n && n <= s.len() && si + n <= t.len()
     ensures moved(s, 0, t, si, n).take(n) == t.subrange(si, si + n)
 {}
 
-// Each slot of `r == moved(s, 0, t, si, n)`: `t[si + q]` below `n`, `s` from `n` up.
 lemma moved_at<T>(s: Seq<T>, r: Seq<T>, t: Seq<T>, si: int, n: int)
     requires 0 <= si && 0 <= n && n <= s.len() && si + n <= t.len() && r == moved(s, 0, t, si, n)
     ensures r.len() == s.len()
@@ -352,19 +254,16 @@ lemma moved_at<T>(s: Seq<T>, r: Seq<T>, t: Seq<T>, si: int, n: int)
     ensures forall q in 0..s.len() - n { r[n + q] == s[n + q] }
 {}
 
-// The elements of the first `m` from `lo`: the elements from `lo` to before `m`.
 lemma take_skip<T>(t: Seq<T>, lo: int, m: int)
     requires 0 <= lo && lo <= m && m <= t.len()
     ensures t.take(m).skip(lo) == t.subrange(lo, m)
 {}
 
-// An insert into an empty sequence: the one element.
 lemma insert_empty<K>(s: Seq<K>, k: K)
     requires s.len() == 0
     ensures s.take(0).push(k).concat(s.skip(0)) == Seq::<K>::empty().push(k)
 {}
 
-// The keys of a node after an insert at `idx`: the old ones before it, the key, the old ones after it.
 lemma inserted<K>(s0: Seq<K>, s1: Seq<K>, idx: int, l: int, k: K)
     requires 0 <= idx && idx <= l && l < s0.len() && s1.len() == s0.len()
     requires forall j in 0..idx { s1[j] == s0[j] }
@@ -372,7 +271,6 @@ lemma inserted<K>(s0: Seq<K>, s1: Seq<K>, idx: int, l: int, k: K)
     ensures s1.update(idx, k).take(l + 1) == s0.take(l).take(idx).push(k).concat(s0.take(l).skip(idx))
 {}
 
-// The height whose block a node of this kind takes: an internal node's or a leaf's (`nheld`).
 spec fn kind_h(internal: bool) int {
     return if internal {
         1
@@ -381,20 +279,13 @@ spec fn kind_h(internal: bool) int {
     };
 }
 
-// Every edge slot of internal node `n`, live or not. An edge's layout does not depend on the allocator, so
-// its slots are read through any one.
 spec fn slot_edges<K, V>(n: *mut Leaf<K, V>) Seq<Edge<K, V, Global>> {
     let es: []Edge<K, V, Global> = unsafe (*(n as *mut Internal<K, V, Global>)).edges;
     return es.view();
 }
 
-// ---- In-order walks: the climb to the next key, the descent to the first leaf ----
-
-// The fuel of a climb (`climb_node`): more levels than a tree has.
 const CLIMB: usize = usize::MAX;
 
-// The node gap `i` of node `n` climbs to (`Gaps::next_kv`): `n` where `i` is below its `len`, else its
-// parent's gap at its edge, at most `f` levels up.
 spec fn climb_node<K, V>(n: *mut Leaf<K, V>, i: int, f: int) *mut Leaf<K, V>
     decreases f
 {
@@ -405,7 +296,6 @@ spec fn climb_node<K, V>(n: *mut Leaf<K, V>, i: int, f: int) *mut Leaf<K, V>
     };
 }
 
-// The gap `climb_node` ends at.
 spec fn climb_idx<K, V>(n: *mut Leaf<K, V>, i: int, f: int) int
     decreases f
 {
@@ -416,7 +306,6 @@ spec fn climb_idx<K, V>(n: *mut Leaf<K, V>, i: int, f: int) int
     };
 }
 
-// The levels `climb_node` climbs.
 spec fn climb_up<K, V>(n: *mut Leaf<K, V>, i: int, f: int) int
     decreases f
 {
@@ -427,14 +316,11 @@ spec fn climb_up<K, V>(n: *mut Leaf<K, V>, i: int, f: int) int
     };
 }
 
-// Whether the climb from gap `i` of node `n` ends at a key of a node of at most CAPACITY keys within `f`
-// levels.
 spec fn climb_ends<K, V>(n: *mut Leaf<K, V>, i: int, f: int) bool {
     let c = climb_node::<K, V>(n, i, f);
     return climb_idx::<K, V>(n, i, f) < raw_len(c) as int && raw_len(c) as int <= CAPACITY as int;
 }
 
-// The leftmost node `h` levels below node `n` (`Leaf::first_leaf`).
 spec fn first_at<K, V>(n: *mut Leaf<K, V>, h: int) *mut Leaf<K, V>
     decreases h
 {
@@ -445,7 +331,6 @@ spec fn first_at<K, V>(n: *mut Leaf<K, V>, h: int) *mut Leaf<K, V>
     };
 }
 
-// The rightmost node `h` levels below node `n` (`Leaf::last_leaf`).
 spec fn last_at<K, V>(n: *mut Leaf<K, V>, h: int) *mut Leaf<K, V>
     decreases h
 {
@@ -456,7 +341,6 @@ spec fn last_at<K, V>(n: *mut Leaf<K, V>, h: int) *mut Leaf<K, V>
     };
 }
 
-// Whether every node above the end of the rightmost path `h` levels below node `n` has at most CAPACITY keys.
 spec fn last_path<K, V>(n: *mut Leaf<K, V>, h: int) bool
     decreases h
 {
@@ -466,8 +350,6 @@ spec fn last_path<K, V>(n: *mut Leaf<K, V>, h: int) bool
     );
 }
 
-// The front after the step from gap `j` of `n` (`Gaps::next_kv`): past the key the climb ends at, in its
-// node where the climb stays at a leaf, else in the first leaf right of it.
 spec fn next_front<K, V>(n: *mut Leaf<K, V>, j: int) *mut Leaf<K, V> {
     let cn = climb_node::<K, V>(n, j, CLIMB as int);
     let up = climb_up::<K, V>(n, j, CLIMB as int);
@@ -478,7 +360,6 @@ spec fn next_front<K, V>(n: *mut Leaf<K, V>, j: int) *mut Leaf<K, V> {
     return first_at::<K, V>(node_at::<K, V>(slot_edges::<K, V>(cn)[ci + 1].bits), up - 1);
 }
 
-// The gap `next_front` is at.
 spec fn next_idx<K, V>(n: *mut Leaf<K, V>, j: int) int {
     return if climb_up::<K, V>(n, j, CLIMB as int) == 0 {
         climb_idx::<K, V>(n, j, CLIMB as int) + 1
@@ -487,7 +368,6 @@ spec fn next_idx<K, V>(n: *mut Leaf<K, V>, j: int) int {
     };
 }
 
-// Edge `i` of internal node `n`.
 spec fn node_edge<K, V, A: Allocator>(n: *mut Leaf<K, V>, i: int) usize
     requires 0 <= i && i <= CAPACITY as int
 {
@@ -495,14 +375,10 @@ spec fn node_edge<K, V, A: Allocator>(n: *mut Leaf<K, V>, i: int) usize
     return es.view()[i].bits;
 }
 
-// ---- The ghost model of the nodes (`BTreeMap::nodes`) ----
-
-// Whether `n` is a block of `A` the size of a node of height `h`.
 spec fn nheld<K, V, A: Allocator>(n: *mut Leaf<K, V>, h: int) bool {
     return A::owns(n, height_bytes::<K, V, A>(h), alignof(Internal<K, V, A>));
 }
 
-// The bytes of a node of height `h`: a leaf's or an internal node's.
 spec fn height_bytes<K, V, A: Allocator>(h: int) usize {
     return if h == 0 {
         sizeof(Leaf<K, V>)
@@ -511,7 +387,6 @@ spec fn height_bytes<K, V, A: Allocator>(h: int) usize {
     };
 }
 
-// The bits of the first `n` edges of `s`.
 spec fn bits_of<K, V>(s: Seq<Edge<K, V, Global>>, n: int) Seq<usize>
     requires 0 <= n && n <= s.len()
     decreases n
@@ -523,7 +398,6 @@ spec fn bits_of<K, V>(s: Seq<Edge<K, V, Global>>, n: int) Seq<usize>
     };
 }
 
-// Each of those bits.
 lemma bits_at<K, V>(s: Seq<Edge<K, V, Global>>, n: int)
     requires 0 <= n && n <= s.len()
     ensures bits_of::<K, V>(s, n).len() == n && forall j in 0..n { bits_of::<K, V>(s, n)[j] == s[j].bits }
@@ -540,7 +414,6 @@ lemma bits_at<K, V>(s: Seq<Edge<K, V, Global>>, n: int)
     }
 }
 
-// The bits of a sequence of edges whose bits are `es`: those of `es`, one by one.
 lemma bits_eq_at<K, V>(s: Seq<Edge<K, V, Global>>, n: int, es: Seq<usize>)
     requires 0 <= n && n <= s.len() && bits_of::<K, V>(s, n) == es
     ensures es.len() == n && forall q in 0..n { s[q].bits == es[q] }
@@ -548,7 +421,6 @@ lemma bits_eq_at<K, V>(s: Seq<Edge<K, V, Global>>, n: int, es: Seq<usize>)
     bits_at::<K, V>(s, n);
 }
 
-// Bits equal one by one: the sequence of them.
 lemma bits_ext<K, V>(s: Seq<Edge<K, V, Global>>, n: int, es: Seq<usize>)
     requires 0 <= n && n <= s.len() && es.len() == n && forall j in 0..n { s[j].bits == es[j] }
     ensures bits_of::<K, V>(s, n) == es
@@ -556,7 +428,6 @@ lemma bits_ext<K, V>(s: Seq<Edge<K, V, Global>>, n: int, es: Seq<usize>)
     bits_at::<K, V>(s, n);
 }
 
-// Whether the edge bits `es` (one per live edge) are internal node `n`'s, held at height `h`.
 spec fn edges_match<K, V, A: Allocator>(n: *mut Leaf<K, V>, h: int, es: Seq<usize>) bool
     requires h > 0 && nheld::<K, V, A>(n, h)
 {
@@ -564,10 +435,6 @@ spec fn edges_match<K, V, A: Allocator>(n: *mut Leaf<K, V>, h: int, es: Seq<usiz
     return es.len() <= CAPACITY as int + 1 && bits_of::<K, V>(ev.view(), es.len()) == es;
 }
 
-// ---- Pairs of keys and values ----
-
-// The pairs of `a`'s and `b`'s elements at each index of `a` (`b` at least as long). Opaque: its lemmas
-// read it.
 @opaque
 spec fn pairs<K, V>(a: Seq<K>, b: Seq<V>) Seq<(K, V)>
     decreases a.len()
@@ -579,7 +446,6 @@ spec fn pairs<K, V>(a: Seq<K>, b: Seq<V>) Seq<(K, V)>
     return pairs::<K, V>(a.take(n), b.take(n)).push((a[n], b[n]));
 }
 
-// Pairs of empty sequences are empty.
 lemma pairs_nil<K, V>(a: Seq<K>, b: Seq<V>)
     requires a.len() == 0 && b.len() == 0
     ensures pairs::<K, V>(a, b) == Seq::<(K, V)>::empty()
@@ -588,7 +454,6 @@ lemma pairs_nil<K, V>(a: Seq<K>, b: Seq<V>)
     assert pairs::<K, V>(a, b) == Seq::<(K, V)>::empty() by {};
 }
 
-// `pairs` by elements.
 lemma pairs_at<K, V>(a: Seq<K>, b: Seq<V>)
     requires a.len() == b.len()
     ensures pairs::<K, V>(a, b).len() == a.len()
@@ -602,7 +467,6 @@ lemma pairs_at<K, V>(a: Seq<K>, b: Seq<V>)
     }
 }
 
-// Pairs of equal sequences are equal, and pairs of each sequence's prefix are the pairs' prefix.
 lemma pairs_take<K, V>(a: Seq<K>, b: Seq<V>, n: int)
     requires a.len() == b.len() && 0 <= n && n <= a.len()
     ensures pairs::<K, V>(a.take(n), b.take(n)) == pairs::<K, V>(a, b).take(n)
@@ -655,7 +519,6 @@ lemma pairs_concat<K, V>(a: Seq<K>, b: Seq<V>, c: Seq<K>, d: Seq<V>)
     assert pairs::<K, V>(a.concat(c), b.concat(d)) == pairs::<K, V>(a, b).concat(pairs::<K, V>(c, d)) by {};
 }
 
-// The pairs' members are the sequences again.
 lemma pairs_parts<K, V>(a: Seq<K>, b: Seq<V>, j: int)
     requires a.len() == b.len() && 0 <= j && j < a.len()
     ensures pairs::<K, V>(a, b)[j].0 == a[j] && pairs::<K, V>(a, b)[j].1 == b[j]
@@ -663,8 +526,6 @@ lemma pairs_parts<K, V>(a: Seq<K>, b: Seq<V>, j: int)
     pairs_at::<K, V>(a, b);
 }
 
-// Inserting a key and a value at `i` of their sequences inserts their pair there.
-// A value replaced at `i`: the pair there with it.
 lemma pairs_set<K, V>(a: Seq<K>, b: Seq<V>, i: int, v: V)
     requires a.len() == b.len() && 0 <= i && i < a.len()
     ensures pairs::<K, V>(a, b.update(i, v)) == pairs::<K, V>(a, b).update(i, (a[i], v))
@@ -675,7 +536,6 @@ lemma pairs_set<K, V>(a: Seq<K>, b: Seq<V>, i: int, v: V)
     assert p.len() == a.len() && forall q in 0..a.len() { pairs::<K, V>(a, b.update(i, v))[q] == p[q] } by {};
 }
 
-// The key and the value of pair `x` replaced at `i`: `x` there.
 lemma pairs_put<K, V>(a: Seq<K>, b: Seq<V>, i: int, x: (K, V))
     requires a.len() == b.len() && 0 <= i && i < a.len()
     ensures pairs::<K, V>(a.update(i, x.0), b.update(i, x.1)) == pairs::<K, V>(a, b).update(i, x)
@@ -699,7 +559,6 @@ lemma pairs_ins<K, V>(a: Seq<K>, b: Seq<V>, i: int, k: K, v: V)
     pairs_concat::<K, V>(a.take(i).push(k), b.take(i).push(v), a.skip(i), b.skip(i));
 }
 
-// Pairs without element `i`: the pairs of the sequences without it.
 lemma pairs_del<K, V>(a: Seq<K>, b: Seq<V>, i: int)
     requires a.len() == b.len() && 0 <= i && i < a.len()
     ensures pairs::<K, V>(del::<K>(a, i), del::<V>(b, i)) == del::<(K, V)>(pairs::<K, V>(a, b), i)
@@ -710,7 +569,6 @@ lemma pairs_del<K, V>(a: Seq<K>, b: Seq<V>, i: int)
     pairs_concat::<K, V>(a.take(i), b.take(i), a.skip(i + 1), b.skip(i + 1));
 }
 
-// The slots after a shift down over slot `idx` of the first `l`: the first `l - 1` are those without `idx`.
 lemma removed<T>(s0: Seq<T>, s1: Seq<T>, idx: int, l: int)
     requires 0 <= idx && idx < l && l <= s0.len() && s1 == moved(s0, idx, s0, idx + 1, l - idx - 1)
     ensures s1.take(l - 1) == del::<T>(s0.take(l), idx)
@@ -730,26 +588,21 @@ lemma removed<T>(s0: Seq<T>, s1: Seq<T>, idx: int, l: int)
     assert forall j in 0..l - 1 { s1.take(l - 1)[j] == del::<T>(s0.take(l), idx)[j] } by {};
 }
 
-// The first `l` key and value slots of node `n`, paired.
 spec fn kvs_take<K, V>(n: *mut Leaf<K, V>, l: int) Seq<(K, V)>
     requires 0 <= l && l <= CAPACITY as int
 {
     return pairs::<K, V>(slot_keys::<K, V>(n).take(l), slot_vals::<K, V>(n).take(l));
 }
 
-// The live keys and values of node `n`, paired.
 spec fn node_kvs<K, V>(n: *mut Leaf<K, V>) Seq<(K, V)> {
     return kvs_take::<K, V>(n, node_len::<K, V>(n));
 }
 
-// `node_kvs` as the pairs of the live keys and values, with their count.
 lemma kvs_def<K, V>(n: *mut Leaf<K, V>)
     ensures node_kvs::<K, V>(n) == pairs::<K, V>(node_keys::<K, V>(n), node_vals::<K, V>(n))
     ensures node_keys::<K, V>(n).len() == node_len::<K, V>(n) && node_vals::<K, V>(n).len() == node_len::<K, V>(n)
 {}
 
-// Whether held node `n` of height `h` is its model: `len` live slots whose keys are `keys`, parent
-// `par` at edge `pidx`, and for an internal node the edge bits `es`.
 spec fn node_matches<K, V, A: Allocator>(
     n: *mut Leaf<K, V>,
     h: int,
@@ -772,7 +625,6 @@ spec fn node_matches<K, V, A: Allocator>(
     >(n, h, es));
 }
 
-// A position before `p` after an insert at `p`: the same element.
 lemma ins_before<T>(s: Seq<T>, p: int, x: T, k: int)
     requires 0 <= k && k < p && p <= s.len()
     ensures s.take(p).push(x).concat(s.skip(p))[k] == s[k]
@@ -780,7 +632,6 @@ lemma ins_before<T>(s: Seq<T>, p: int, x: T, k: int)
     ins_seq::<T>(s, p, x);
 }
 
-// A position past `p` after an insert at `p`: the element one below.
 lemma ins_after<T>(s: Seq<T>, p: int, x: T, k: int)
     requires 0 <= p && p < k && k <= s.len()
     ensures s.take(p).push(x).concat(s.skip(p))[k] == s[k - 1]
@@ -788,7 +639,6 @@ lemma ins_after<T>(s: Seq<T>, p: int, x: T, k: int)
     ins_seq::<T>(s, p, x);
 }
 
-// `n` elements of `s` from `o > p` (`ks`) are, after an insert at `p` (`t`), at `o2 = o + 1` (`ks2 == ks`).
 lemma ins_shifted<T>(s: Seq<T>, t: Seq<T>, p: int, x: T, o: int, o2: int, n: int, ks: Seq<T>, ks2: Seq<T>)
     requires 0 <= p && p < o && o2 == o + 1 && 0 <= n && o + n <= s.len() && ks.len() >= n && ks2 == ks
     requires t == s.take(p).push(x).concat(s.skip(p)) && forall j in 0..n { s[o + j] == ks[j] }
@@ -797,7 +647,6 @@ lemma ins_shifted<T>(s: Seq<T>, t: Seq<T>, p: int, x: T, o: int, o2: int, n: int
     ins_seq::<T>(s, p, x);
 }
 
-// `n` elements of `s` from `o` (`ks`), all before `p`, are at `o2 == o` after an insert at `p` (`t`).
 lemma ins_kept<T>(s: Seq<T>, t: Seq<T>, p: int, x: T, o: int, o2: int, n: int, ks: Seq<T>, ks2: Seq<T>)
     requires 0 <= o && o2 == o && 0 <= n && o + n <= p && p <= s.len() && ks.len() >= n && ks2 == ks
     requires t == s.take(p).push(x).concat(s.skip(p)) && forall j in 0..n { s[o + j] == ks[j] }
@@ -806,8 +655,6 @@ lemma ins_kept<T>(s: Seq<T>, t: Seq<T>, p: int, x: T, o: int, o2: int, n: int, k
     ins_seq::<T>(s, p, x);
 }
 
-// The keys of a leaf after `x` goes in at its gap `idx` (`k1`), at `o2 == o`: its range of `t`, the
-// sequence after `x` goes in at `p = o + idx`.
 lemma ins_leaf_keys<T>(s: Seq<T>, t: Seq<T>, p: int, x: T, o: int, o2: int, idx: int, n: int, k0: Seq<T>, k1: Seq<T>)
     requires 0 <= o && o2 == o && 0 <= idx && idx <= n && p == o + idx && o + n <= s.len() && k0.len() == n
     requires t == s.take(p).push(x).concat(s.skip(p)) && k1 == k0.take(idx).push(x).concat(k0.skip(idx))
@@ -824,8 +671,6 @@ lemma ins_leaf_keys<T>(s: Seq<T>, t: Seq<T>, p: int, x: T, o: int, o2: int, idx:
     assert forall j in idx + 1..n + 1 { t[o2 + j] == k1[j] } by {};
 }
 
-// An update at `g` holds its value there.
-// An update keeps every other element.
 lemma upd_keep<T>(s: Seq<T>, t: Seq<T>, g: int, x: T)
     requires 0 <= g && g < s.len() && t == s.update(g, x)
     ensures t.len() == s.len() && forall i in 0..s.len() { i == g || t[i] == s[i] }
@@ -836,18 +681,15 @@ lemma upd_same<T>(s: Seq<T>, t: Seq<T>, g: int, x: T)
     ensures t[g] == x && t.len() == s.len()
 {}
 
-// A push keeps the element at each index below the old length.
 lemma push_at<T>(s: Seq<T>, x: T, i: int)
     requires 0 <= i && i < s.len()
     ensures s.push(x)[i] == s[i] && s.push(x).len() == s.len() + 1
 {}
 
-// A push puts its element at the old length.
 lemma push_last<T>(s: Seq<T>, x: T)
     ensures s.push(x)[s.len()] == x && s.push(x).len() == s.len() + 1
 {}
 
-// The first `t` keys of a run of `n` keys of `g` from `o`: a run of `g2 == g` from `o`.
 lemma take_keys<T>(g: Seq<T>, g2: Seq<T>, o: int, n: int, ks: Seq<T>, t: int, ks2: Seq<T>)
     requires 0 <= t && t <= n && ks.len() == n && ks2 == ks.take(t) && g2 == g
     requires forall j in 0..n { g[o + j] == ks[j] }
@@ -856,7 +698,6 @@ lemma take_keys<T>(g: Seq<T>, g2: Seq<T>, o: int, n: int, ks: Seq<T>, t: int, ks
     assert forall j in 0..t { ks2[j] == ks[j] } by {};
 }
 
-// The keys past `t` of a run of `n` keys of `g` from `o`: a run of `g2 == g` from `o2 == o + t`.
 lemma skip_keys<T>(g: Seq<T>, g2: Seq<T>, o: int, o2: int, n: int, ks: Seq<T>, t: int, ks2: Seq<T>)
     requires 0 <= t && t <= n && ks.len() == n && ks2 == ks.skip(t) && g2 == g && o2 == o + t
     requires forall j in 0..n { g[o + j] == ks[j] }
@@ -866,31 +707,25 @@ lemma skip_keys<T>(g: Seq<T>, g2: Seq<T>, o: int, o2: int, n: int, ks: Seq<T>, t
     assert forall j in 0..n - t { g[o + (t + j)] == ks[t + j] } by {};
 }
 
-// A sequence of one element.
 lemma one_seq<T>(x: T)
     ensures Seq::<T>::empty().push(x).len() == 1 && Seq::<T>::empty().push(x)[0] == x
 {}
 
-// A run of `n` keys of `g` from `o`, named by equal terms.
 lemma keys_same<T>(g: Seq<T>, g2: Seq<T>, o: int, o2: int, n: int, ks: Seq<T>, ks2: Seq<T>)
     requires g2 == g && o2 == o && ks2 == ks && forall j in 0..n { g[o + j] == ks[j] }
     ensures forall j in 0..n { g2[o2 + j] == ks2[j] }
 {}
 
-// One key of a run of `n` keys of `g` from `o`.
 lemma key_at<T>(g: Seq<T>, o: int, n: int, ks: Seq<T>, j: int)
     requires 0 <= j && j < n && forall x in 0..n { g[o + x] == ks[x] }
     ensures g[o + j] == ks[j]
 {}
 
-// An update at `g` keeps the element at `i != g`.
 lemma upd_other<T>(s: Seq<T>, t: Seq<T>, g: int, x: T, i: int)
     requires 0 <= g && g < s.len() && 0 <= i && i < s.len() && i != g && t == s.update(g, x)
     ensures t[i] == s[i] && t.len() == s.len()
 {}
 
-// The positions of `s` after `x` goes in at `p`: those before keep theirs, `x` is at `p`, those from `p`
-// on move one up.
 lemma ins_seq<T>(s: Seq<T>, p: int, x: T)
     requires 0 <= p && p <= s.len()
     ensures s.take(p).push(x).concat(s.skip(p)).len() == s.len() + 1
@@ -899,8 +734,6 @@ lemma ins_seq<T>(s: Seq<T>, p: int, x: T)
     ensures forall k in p + 1..s.len() as int + 1 { s.take(p).push(x).concat(s.skip(p))[k] == s[k - 1] }
 {}
 
-// The keys of a leaf whose range is a run of `s` from `o`, read in `del(s, p)`: from `o` where the run
-// ends before `p`, from `o - 1` where it starts past `p`.
 lemma del_kept<T>(s: Seq<T>, p: int, o: int, l: int, ks: Seq<T>)
     requires 0 <= p && p < s.len() && 0 <= o && 0 <= l && o + l <= p && ks.len() >= l
     requires forall j in 0..l { s[o + j] == ks[j] }
@@ -917,13 +750,11 @@ lemma del_shifted<T>(s: Seq<T>, p: int, o: int, l: int, ks: Seq<T>)
     del_at::<T>(s, p);
 }
 
-// A run of keys of a sequence, through equal names.
 lemma run_at<T>(gk1: Seq<T>, o1: int, ks1: Seq<T>, l1: int, gk: Seq<T>, o: int, ks: Seq<T>, l: int)
     requires gk1 == gk && o1 == o && ks1 == ks && l1 == l && forall q in 0..l { gk[o + q] == ks[q] }
     ensures forall q in 0..l1 { gk1[o1 + q] == ks1[q] }
 {}
 
-// The keys of leaf `g` without key `j`, read in `del(s, o + j)` from `o`.
 lemma del_leaf_keys<T>(s: Seq<T>, o: int, j: int, l: int, ks: Seq<T>)
     requires 0 <= o && 0 <= j && j < l && o + l <= s.len() && ks.len() == l
     requires forall q in 0..l { s[o + q] == ks[q] }
@@ -934,8 +765,6 @@ lemma del_leaf_keys<T>(s: Seq<T>, o: int, j: int, l: int, ks: Seq<T>)
     del_at::<T>(ks, j);
 }
 
-// The elements of `a`, then `x`, then those of `b`, each at its place of the run of `g` from `o`: the run
-// is `a.push(x).concat(b)`.
 lemma run_cat<T>(g: Seq<T>, o: int, a: Seq<T>, x: T, b: Seq<T>, ox: int, ob: int, na: int, nb: int, s: Seq<T>)
     requires a.len() == na && b.len() == nb && 0 <= o && ox == o + na && ob == ox + 1 && ob + nb <= g.len()
     requires forall j in 0..na { g[o + j] == a[j] } && g[ox] == x
@@ -953,7 +782,6 @@ lemma run_cat<T>(g: Seq<T>, o: int, a: Seq<T>, x: T, b: Seq<T>, ox: int, ob: int
     };
 }
 
-// That run's first `a` elements from `o`, and those past `a + 1` from `o + a + 1`.
 lemma run_take<T>(g: Seq<T>, o: int, s: Seq<T>, a: int)
     requires 0 <= a && a < s.len() && forall j in 0..s.len() { g[o + j] == s[j] }
     ensures s.take(a).len() == a && forall j in 0..a { g[o + j] == s.take(a)[j] } && g[o + a] == s[a]
@@ -968,7 +796,6 @@ lemma run_skip<T>(g: Seq<T>, o: int, s: Seq<T>, a: int)
     assert forall j in 0..s.len() - a - 1 { s.skip(a + 1)[j] == s[a + 1 + j] } by {};
 }
 
-// Node `i`'s index once node `n - 1` moves to `x`.
 spec fn ren(i: int, x: int, n: int) int {
     return if i == n - 1 {
         x
@@ -977,7 +804,6 @@ spec fn ren(i: int, x: int, n: int) int {
     };
 }
 
-// The index before that move of node `i`.
 spec fn src(i: int, x: int, n: int) int {
     return if i == x {
         n - 1
@@ -986,7 +812,6 @@ spec fn src(i: int, x: int, n: int) int {
     };
 }
 
-// `b` with each index renamed (`ren`), its first `k` elements.
 spec fn ren_seq(b: Seq<int>, x: int, n: int, k: int) Seq<int>
     requires 0 <= k && k <= b.len()
     decreases k
@@ -1008,7 +833,6 @@ lemma ren_seq_at(b: Seq<int>, x: int, n: int, k: int)
     }
 }
 
-// Whether `a` is `b` with each index renamed.
 @opaque
 spec fn ren_all(a: Seq<int>, b: Seq<int>, x: int, n: int) bool {
     return a.len() == b.len() && forall e in 0..b.len() { a[e] == ren(b[e], x, n) };
@@ -1030,8 +854,6 @@ lemma ren_mk(b: Seq<int>, x: int, n: int)
     ren_seq_at(b, x, n, b.len());
 }
 
-// Node `i`'s parent once child `r` merges into its left sibling `l` (`q` its parent before): none for
-// `r`, `l` for the children of `r`.
 spec fn mg_par(q: int, i: int, r: int, l: int) int {
     return if i == r {
         -1
@@ -1042,8 +864,6 @@ spec fn mg_par(q: int, i: int, r: int, l: int) int {
     };
 }
 
-// Node `i`'s edge index then (`x` before): past `l`'s `ln + 1` edges for a child of `r`, one less for a
-// child of `p` after edge `k + 1`.
 spec fn mg_pidx(q: int, x: int, i: int, p: int, k: int, r: int, ln: int) int {
     return if i == r {
         x
@@ -1056,8 +876,6 @@ spec fn mg_pidx(q: int, x: int, i: int, p: int, k: int, r: int, ln: int) int {
     };
 }
 
-// `mg_par` and `mg_pidx` of a node `i != r` whose parent was `q` at edge `x`: as before (not under `r`), under
-// `l` past its `ln + 1` edges, or one edge lower under `p`.
 lemma mgp_case(
     q: int,
     x: int,
@@ -1079,7 +897,6 @@ lemma mgp_case(
     ensures q1 == q && x1 == x && q != r || q == r && hr > 0 && q1 == l && ln + 1 <= x1 && x1 < ln + rn + 2 || q == p && q1 == p && k + 1 <= x1 && x1 < pn
 {}
 
-// `mg_par` and `mg_pidx` of a child of `p` after edge `k + 1`, of a child of `r`, and of another node.
 lemma mgp_p(q: int, x: int, i: int, p: int, k: int, r: int, l: int, ln: int)
     requires i != r && q == p && p != r && x > k + 1
     ensures mg_par(q, i, r, l) == p && mg_pidx(q, x, i, p, k, r, ln) == x - 1
@@ -1095,7 +912,6 @@ lemma mgp_o(q: int, x: int, i: int, p: int, k: int, r: int, l: int, ln: int)
     ensures mg_par(q, i, r, l) == q && mg_pidx(q, x, i, p, k, r, ln) == x
 {}
 
-// Node `i`'s parent once the root's one child `c` takes index 0: none for `c`, 0 for `c`'s children.
 spec fn sh_par(q: int, i: int, c: int) int {
     return if i == c {
         -1
@@ -1106,8 +922,6 @@ spec fn sh_par(q: int, i: int, c: int) int {
     };
 }
 
-// Node `i`'s parent once the children of siblings `l` and `r` (`l`'s `ln + 1` first) are dealt again,
-// the first `a + 1` to `l` (`q` its parent before, `x` its edge index).
 spec fn ird_par(q: int, x: int, l: int, r: int, ln: int, a: int) int {
     if q != l && q != r {
         return q;
@@ -1124,7 +938,6 @@ spec fn ird_par(q: int, x: int, l: int, r: int, ln: int, a: int) int {
     };
 }
 
-// Node `i`'s edge index then.
 spec fn ird_pidx(q: int, x: int, l: int, r: int, ln: int, a: int) int {
     if q != l && q != r {
         return x;
@@ -1141,8 +954,6 @@ spec fn ird_pidx(q: int, x: int, l: int, r: int, ln: int, a: int) int {
     };
 }
 
-// `ird_par` and `ird_pidx` of child `j` of the run that goes to `l` (`j <= a`) and to `r`, and of
-// another node.
 lemma irdp_lo(q: int, x: int, l: int, r: int, ln: int, a: int, j: int)
     requires l != r && j <= a && (q == l && x == j && j <= ln || q == r && x == j - ln - 1 && j > ln)
     ensures ird_par(q, x, l, r, ln, a) == l && ird_pidx(q, x, l, r, ln, a) == j
@@ -1158,8 +969,6 @@ lemma irdp_o(q: int, x: int, l: int, r: int, ln: int, a: int)
     ensures ird_par(q, x, l, r, ln, a) == q && ird_pidx(q, x, l, r, ln, a) == x
 {}
 
-// The parent link (`p1`, `x1`) after a steal at cut `a` of a node whose link was `q`, `x`: its own, child
-// `0..` of `r`, or after a steal to `l` (`right`) its child `a`.
 lemma ird_case(q: int, x: int, l: int, r: int, ln: int, rn: int, a: int, right: bool, p1: int, x1: int)
     requires l != r && 0 <= ln && 0 <= rn && (q == l ==> 0 <= x && x <= ln) && (q == r ==> 0 <= x && x <= rn)
     requires right ==> a == ln + 1 && rn >= 1
@@ -1184,7 +993,6 @@ lemma ird_case(q: int, x: int, l: int, r: int, ln: int, rn: int, a: int, right: 
     }
 }
 
-// Element `j` of the first `n` of `b`, and element `j` of those past the first `n` at `t == n + j`.
 lemma take_at<T>(b: Seq<T>, n: int, j: int)
     requires 0 <= j && j < n && n <= b.len()
     ensures b.take(n).len() == n && b.take(n)[j] == b[j]
@@ -1195,7 +1003,6 @@ lemma skip_to<T>(b: Seq<T>, n: int, j: int, t: int)
     ensures b.skip(n).len() == b.len() - n && b.skip(n)[j] == b[t]
 {}
 
-// Element `q` of `s` without element `i`, before and after `i`.
 lemma del_lo<T>(s: Seq<T>, i: int, q: int)
     requires 0 <= q && q < i && i < s.len()
     ensures del::<T>(s, i).len() == s.len() - 1 && del::<T>(s, i)[q] == s[q]
@@ -1217,13 +1024,11 @@ lemma del_len<T>(s: Seq<T>, i: int)
     del_at::<T>(s, i);
 }
 
-// A run of `g` from `o`, read in an equal sequence.
 lemma run_eq<T>(g: Seq<T>, g1: Seq<T>, o: int, s: Seq<T>)
     requires g1 == g && forall j in 0..s.len() { g[o + j] == s[j] }
     ensures forall j in 0..s.len() { g1[o + j] == s[j] }
 {}
 
-// Element `q` of `a.concat(b)`, in `a` and in `b`.
 lemma cat_lo<T>(a: Seq<T>, b: Seq<T>, q: int)
     requires 0 <= q && q < a.len()
     ensures a.concat(b).len() == a.len() + b.len() && a.concat(b)[q] == a[q]
@@ -1234,7 +1039,6 @@ lemma cat_hi<T>(a: Seq<T>, b: Seq<T>, q: int, t: int)
     ensures a.concat(b).len() == a.len() + b.len() && a.concat(b)[t] == b[q]
 {}
 
-// Each element of `s == a.concat(b)`: `a`'s then `b`'s.
 lemma cat_all<T>(a: Seq<T>, b: Seq<T>, s: Seq<T>)
     requires s == a.concat(b)
     ensures s.len() == a.len() + b.len()
@@ -1254,7 +1058,6 @@ lemma cat_all<T>(a: Seq<T>, b: Seq<T>, s: Seq<T>)
     }
 }
 
-// The run `a`, then `x`, then `b`, element by element.
 lemma run3_at<T>(a: Seq<T>, x: T, b: Seq<T>, s: Seq<T>)
     requires s == a.push(x).concat(b)
     ensures s.len() == a.len() + 1 + b.len() && s[a.len()] == x
@@ -1264,14 +1067,12 @@ lemma run3_at<T>(a: Seq<T>, x: T, b: Seq<T>, s: Seq<T>)
     assert forall q in 0..b.len() { s[a.len() + 1 + q] == b[q] } by {};
 }
 
-// Element `q` of `moved(s, di, t, si, n)` outside the copied window: `s`'s.
 lemma mv_out<T>(s: Seq<T>, di: int, t: Seq<T>, si: int, n: int, q: int)
     requires 0 <= di && 0 <= si && 0 <= n && di + n <= s.len() && si + n <= t.len() && 0 <= q && q < s.len()
     requires q < di || q >= di + n
     ensures moved(s, di, t, si, n).len() == s.len() && moved(s, di, t, si, n)[q] == s[q]
 {}
 
-// Every element of `moved(s, di, t, si, n)`: the window `t`'s, the rest `s`'s.
 lemma mv_all<T>(s: Seq<T>, di: int, t: Seq<T>, si: int, n: int)
     requires 0 <= di && 0 <= si && 0 <= n && di + n <= s.len() && si + n <= t.len()
     ensures moved(s, di, t, si, n).len() == s.len()
@@ -1280,8 +1081,6 @@ lemma mv_all<T>(s: Seq<T>, di: int, t: Seq<T>, si: int, n: int)
     ensures forall q in di + n..s.len() as int { moved(s, di, t, si, n)[q] == s[q] }
 {}
 
-// The slots of a right child after `steal_left_kv`'s moves: its `rn` slots up `c`, then `x` at `c - 1`, then
-// `c - 1` slots of the left child `l0` from `ln - c + 1` at 0.
 lemma sl_slots<T>(s0: Seq<T>, l0: Seq<T>, s1: Seq<T>, s2: Seq<T>, s3: Seq<T>, x: T, ln: int, rn: int, c: int)
     requires s0.len() == CAPACITY as int && l0.len() == CAPACITY as int && 0 <= rn && rn + c <= CAPACITY as int && 0 < c && c <= ln && ln <= CAPACITY as int
     requires s1 == moved(s0, c, s0, 0, rn) && s2 == s1.update(c - 1, x) && s3 == moved(s2, 0, l0, ln - c + 1, c - 1)
@@ -1298,8 +1097,6 @@ lemma sl_slots<T>(s0: Seq<T>, l0: Seq<T>, s1: Seq<T>, s2: Seq<T>, s3: Seq<T>, x:
     assert forall q in 0..rn { s2[c + q] == s0[q] } by {};
 }
 
-// The pairs of the first `c - 1 + 1 + rn` slots `ks`, `vs`: the last `c - 1` pairs of `lk` (in slots `lks`,
-// `lvs`), then `x`, then `rk` (in slots `rks`, `rvs`).
 lemma sl_pairs<K, V>(
     lk: Seq<(K, V)>,
     rk: Seq<(K, V)>,
@@ -1329,8 +1126,6 @@ lemma sl_pairs<K, V>(
     pairs_eq_triple::<K, V>(ks, vs, a, x, rk, c - 1, rn);
 }
 
-// The pairs of the first `n1 + 1 + n2` keys and values: the pairs `a` of the first `n1`, then `x`, then
-// the pairs `b` of the next `n2`.
 lemma pairs_eq_triple<K, V>(ks: Seq<K>, vs: Seq<V>, a: Seq<(K, V)>, x: (K, V), b: Seq<(K, V)>, n1: int, n2: int)
     requires 0 <= n1 && 0 <= n2 && ks.len() >= n1 + 1 + n2 && vs.len() >= n1 + 1 + n2 && a.len() == n1 && b.len() == n2
     requires forall q in 0..n1 { ks[q] == a[q].0 && vs[q] == a[q].1 }
@@ -1352,7 +1147,6 @@ lemma pairs_eq_triple<K, V>(ks: Seq<K>, vs: Seq<V>, a: Seq<(K, V)>, x: (K, V), b
     pairs_eq::<K, V>(ks, vs, t, n);
 }
 
-// The pairs of the first `n` keys and values, each the members of `t`'s pair: `t`.
 lemma pairs_eq<K, V>(a: Seq<K>, b: Seq<V>, t: Seq<(K, V)>, n: int)
     requires 0 <= n && n <= a.len() && n <= b.len() && t.len() == n
     requires forall q in 0..n { a[q] == t[q].0 && b[q] == t[q].1 }
@@ -1362,7 +1156,6 @@ lemma pairs_eq<K, V>(a: Seq<K>, b: Seq<V>, t: Seq<(K, V)>, n: int)
     assert forall q in 0..n { pairs::<K, V>(a.take(n), b.take(n))[q] == t[q] } by {};
 }
 
-// The live pairs of node `n`: each the key and value in its slot.
 lemma kvs_slots<K, V>(n: *mut Leaf<K, V>, t: Seq<(K, V)>, l: int)
     requires node_kvs::<K, V>(n) == t && raw_len(n) as int == l && l <= CAPACITY as int
     ensures t.len() == l && slot_keys::<K, V>(n).len() == CAPACITY as int && slot_vals::<K, V>(n).len() == CAPACITY as int
@@ -1376,7 +1169,6 @@ lemma kvs_slots<K, V>(n: *mut Leaf<K, V>, t: Seq<(K, V)>, l: int)
     } by {};
 }
 
-// The pairs of the first `n` slots after slot `i` takes `x`: `t` with `x` at `i`.
 lemma kvs_upd<K, V>(t: Seq<(K, V)>, ks: Seq<K>, vs: Seq<V>, ks1: Seq<K>, vs1: Seq<V>, i: int, x: (K, V), n: int)
     requires t.len() == n && 0 <= i && i < n && n <= ks.len() && n <= vs.len()
     requires forall q in 0..n { ks[q] == t[q].0 && vs[q] == t[q].1 }
@@ -1390,7 +1182,6 @@ lemma kvs_upd<K, V>(t: Seq<(K, V)>, ks: Seq<K>, vs: Seq<V>, ks1: Seq<K>, vs1: Se
     pairs_eq::<K, V>(ks1, vs1, u, n);
 }
 
-// The pairs of the first `n + 1` slots after slot `n` takes `x`: `t` and `x`.
 lemma kvs_push<K, V>(t: Seq<(K, V)>, ks: Seq<K>, vs: Seq<V>, ks1: Seq<K>, vs1: Seq<V>, x: (K, V), n: int)
     requires t.len() == n && 0 <= n && n < ks.len() && n < vs.len()
     requires forall q in 0..n { ks[q] == t[q].0 && vs[q] == t[q].1 }
@@ -1404,7 +1195,6 @@ lemma kvs_push<K, V>(t: Seq<(K, V)>, ks: Seq<K>, vs: Seq<V>, ks1: Seq<K>, vs1: S
     pairs_eq::<K, V>(ks1, vs1, u, n + 1);
 }
 
-// The pairs of the first `n - d` slots after the slots from `d` move to 0: `t` past its first `d`.
 lemma kvs_down<K, V>(t: Seq<(K, V)>, ks: Seq<K>, vs: Seq<V>, ks1: Seq<K>, vs1: Seq<V>, d: int, n: int)
     requires t.len() == n && 0 <= d && d <= n && n <= ks.len() && n <= vs.len()
     requires forall q in 0..n { ks[q] == t[q].0 && vs[q] == t[q].1 }
@@ -1419,8 +1209,6 @@ lemma kvs_down<K, V>(t: Seq<(K, V)>, ks: Seq<K>, vs: Seq<V>, ks1: Seq<K>, vs1: S
     pairs_eq::<K, V>(ks1, vs1, u, n - d);
 }
 
-// The pairs of a left child's first `ln + 1 + rn` slots after a merge: slot `ln` takes `x`, then the right
-// child's `rn` slots (`rks`, `rvs`) follow: `lk`, `x`, `rk`.
 lemma kvs_cat<K, V>(
     lk: Seq<(K, V)>,
     x: (K, V),
@@ -1456,7 +1244,6 @@ lemma kvs_cat<K, V>(
     pairs_eq_triple::<K, V>(ks2, vs2, lk, x, rk, ln, rn);
 }
 
-// The live pairs of node `n` with slots `ks`, `vs` and length `m`.
 lemma kvs_is<K, V>(n: *mut Leaf<K, V>, ks: Seq<K>, vs: Seq<V>, m: int)
     requires slot_keys::<K, V>(n) == ks && slot_vals::<K, V>(n) == vs && raw_len(n) as int == m && 0 <= m && m <= CAPACITY as int
     ensures node_kvs::<K, V>(n) == pairs::<K, V>(ks.take(m), vs.take(m))
@@ -1464,7 +1251,6 @@ lemma kvs_is<K, V>(n: *mut Leaf<K, V>, ks: Seq<K>, vs: Seq<V>, m: int)
     kvs_def::<K, V>(n);
 }
 
-// The live pairs of node `n` cut to `m` of its `l` pairs `t` (in slots `ks`, `vs`): `t`'s first `m`.
 lemma kvs_shrink<K, V>(n: *mut Leaf<K, V>, t: Seq<(K, V)>, ks: Seq<K>, vs: Seq<V>, l: int, m: int)
     requires slot_keys::<K, V>(n) == ks && slot_vals::<K, V>(n) == vs && raw_len(n) as int == m && 0 <= m && m <= l && t.len() == l
     requires l <= CAPACITY as int && forall q in 0..l { ks[q] == t[q].0 && vs[q] == t[q].1 }
@@ -1474,7 +1260,6 @@ lemma kvs_shrink<K, V>(n: *mut Leaf<K, V>, t: Seq<(K, V)>, ks: Seq<K>, vs: Seq<V
     slots_kvs::<K, V>(n, t.take(m), m);
 }
 
-// The live pairs of node `n` from its slots: each the key and value of `t`'s pair.
 lemma slots_kvs<K, V>(n: *mut Leaf<K, V>, t: Seq<(K, V)>, l: int)
     requires raw_len(n) as int == l && 0 <= l && l <= CAPACITY as int && t.len() == l
     requires forall q in 0..l { slot_keys::<K, V>(n)[q] == t[q].0 && slot_vals::<K, V>(n)[q] == t[q].1 }
@@ -1483,32 +1268,26 @@ lemma slots_kvs<K, V>(n: *mut Leaf<K, V>, t: Seq<(K, V)>, l: int)
     pairs_eq::<K, V>(slot_keys::<K, V>(n), slot_vals::<K, V>(n), t, l);
 }
 
-// The first `n` elements: `n` of them.
 lemma take_len<T>(b: Seq<T>, n: int)
     requires 0 <= n && n <= b.len()
     ensures b.take(n).len() == n
 {}
 
-// All past the first `n` elements: the rest.
 lemma skip_len<T>(b: Seq<T>, n: int)
     requires 0 <= n && n <= b.len()
     ensures b.skip(n).len() == b.len() - n
 {}
 
-// Element `j` of all past the first `n`: element `n + j`.
 lemma skip_at<T>(b: Seq<T>, n: int, j: int)
     requires 0 <= n && n <= b.len() && 0 <= j && j < b.len() - n
     ensures b.skip(n).len() == b.len() - n && b.skip(n)[j] == b[n + j]
 {}
 
-// `cut_low` and `cut_high` of an internal node's edges.
 lemma cut_in<T>(x: Seq<T>, s: int, h: int)
     requires h != 0 && 0 <= s && s + 1 <= x.len()
     ensures cut_low::<T>(x, s, h) == x.take(s + 1) && cut_high::<T>(x, s, h) == x.skip(s + 1)
 {}
 
-// The edges an internal node (height `h > 0`) keeps when it splits at key `s`: those up to `s`; a leaf keeps
-// its (unused) edge entries.
 spec fn cut_low<T>(x: Seq<T>, s: int, h: int) Seq<T> {
     return if h == 0 || s < 0 || s + 1 > x.len() {
         x
@@ -1517,7 +1296,6 @@ spec fn cut_low<T>(x: Seq<T>, s: int, h: int) Seq<T> {
     };
 }
 
-// The edges such a node gives the new node: those past `s`; none for a leaf.
 spec fn cut_high<T>(x: Seq<T>, s: int, h: int) Seq<T> {
     return if h == 0 || s < 0 || s + 1 > x.len() {
         Seq::<T>::empty()
@@ -1526,13 +1304,11 @@ spec fn cut_high<T>(x: Seq<T>, s: int, h: int) Seq<T> {
     };
 }
 
-// The tag bit of an edge to a node of height `h`, seen from its parent at height `h + 1`.
 lemma tag_up(b: usize, h: int, h2: int)
     requires h2 == h + 1 && (b & 1) == 1 == (h == 0)
     ensures (b & 1) == 1 == (h2 == 1)
 {}
 
-// An edge's tag bit says a leaf child exactly where the node is one level up: kept by equal values.
 lemma tag_same(b: usize, b2: usize, h: int, h2: int)
     requires b2 == b && h2 == h && b != 0 && (b & 1) == 1 == (h == 1)
     ensures b2 != 0 && (b2 & 1) == 1 == (h2 == 1)
@@ -1606,7 +1382,6 @@ struct Model<E, K, V> {
 }
 
 extend<E, K, V> Model<E, K, V> {
-    // An empty model with no nodes and no keys.
     spec fn empty() Model<E, K, V> {
         let mut m = Model::<E, K, V> {};
         m.nodes = Seq::<NodeModel<E, K, V>>::empty();
@@ -1614,7 +1389,6 @@ extend<E, K, V> Model<E, K, V> {
         return m;
     }
 
-    // A model of one leaf `root` holding one key `key`.
     spec fn singleton(root: *mut Leaf<K, V>, key: E) Model<E, K, V> {
         let mut m = Model::<E, K, V> {};
         m.nodes = Seq::<NodeModel<E, K, V>>::empty().push(
@@ -1635,7 +1409,6 @@ extend<E, K, V> Model<E, K, V> {
         return m;
     }
 
-    // The model's parent pointer of node `i`: none at index -1.
     spec fn mparent(self: &Model<E, K, V>, p: int) *mut Leaf<K, V> {
         return if p < 0 || p >= self.nodes.len() {
             null
@@ -1656,8 +1429,6 @@ extend<E, K, V> Model<E, K, V> {
         return self.anc(i, self.nodes[g].par, d - 1);
     }
 
-    // The node below `i` on `g`'s parent chain, at most `d` links up from `g`: `g` itself where its
-    // parent is `i`.
     spec fn chain_below(self: &Model<E, K, V>, i: int, g: int, d: int) int
         decreases d
     {
@@ -1667,7 +1438,6 @@ extend<E, K, V> Model<E, K, V> {
         return self.chain_below(i, self.nodes[g].par, d - 1);
     }
 
-    // No node is on the chain above the root (`par == -1`) but the root.
     lemma anc_none(self: &Model<E, K, V>, i: int, d: int)
         requires 0 <= i
         ensures !self.anc(i, -1, d)
@@ -1680,7 +1450,6 @@ extend<E, K, V> Model<E, K, V> {
         self.anc_none(i, d - 1);
     }
 
-    // One link up: the parent of an ancestor `c` of `g` is an ancestor of `g`, one link further.
     lemma anc_par(self: &Model<E, K, V>, c: int, g: int, d: int)
         requires self.anc(c, g, d) && 0 <= c && c < self.nodes.len() && d >= 0
         ensures self.anc(self.nodes[c].par, g, d + 1)
@@ -1694,7 +1463,6 @@ extend<E, K, V> Model<E, K, V> {
         self.anc_more(self.nodes[c].par, self.nodes[g].par, g, d);
     }
 
-    // An ancestor at most `d` links up is one at most `d2 >= d` links up.
     lemma anc_deep(self: &Model<E, K, V>, i: int, g: int, d: int, d2: int)
         requires self.anc(i, g, d) && d <= d2
         ensures self.anc(i, g, d2)
@@ -1705,13 +1473,11 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // One link down: an ancestor of `g`'s parent is an ancestor of `g`, one link further.
     lemma anc_more(self: &Model<E, K, V>, i: int, q: int, g: int, d: int)
         requires 0 <= g && g < self.nodes.len() && self.nodes[g].par == q && self.anc(i, q, d) && d >= 0
         ensures self.anc(i, g, d + 1)
     {}
 
-    // Whether `m1` keeps the pointers and heights of `self`.
     @opaque
     spec fn same_ptrs_hs(self: &Model<E, K, V>, m1: &Model<E, K, V>) bool {
         return m1.nodes.len() == self.nodes.len() && forall i in 0..self.nodes.len() {
@@ -1745,7 +1511,6 @@ extend<E, K, V> Model<E, K, V> {
         ensures self.same_ptrs_hs(m2)
     {}
 
-    // Whether `m1` keeps `ptr`, `h` of every node and `len`, `ch` of every node except `a` and `b`.
     @opaque
     spec fn same_but2_lc(self: &Model<E, K, V>, m1: &Model<E, K, V>, a: int, b: int) bool {
         return self.same_ptrs_hs(m1) && forall i in 0..self.nodes.len() {
@@ -1779,7 +1544,6 @@ extend<E, K, V> Model<E, K, V> {
         ensures self.same_but2_lc(m1, a, b)
     {}
 
-    // Whether `m2` has `self`'s pointers and heights with index `y` replaced by the last and dropped.
     @opaque
     spec fn drop_ptrs_hs(self: &Model<E, K, V>, m2: &Model<E, K, V>, y: int) bool {
         let n = self.nodes.len();
@@ -1835,7 +1599,6 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // Whether `m1` has the same node pointers as `self`.
     @opaque
     spec fn same_ptrs(self: &Model<E, K, V>, m1: &Model<E, K, V>) bool {
         return m1.nodes.len() == self.nodes.len() && forall i in 0..self.nodes.len() {
@@ -1853,7 +1616,6 @@ extend<E, K, V> Model<E, K, V> {
         ensures m1.mparent(p) == self.mparent(p)
     {}
 
-    // Whether `m1` has the same parent links as `self`.
     @opaque
     spec fn same_pars(self: &Model<E, K, V>, m1: &Model<E, K, V>) bool {
         return m1.nodes.len() == self.nodes.len() && forall i in 0..self.nodes.len() {
@@ -1861,7 +1623,6 @@ extend<E, K, V> Model<E, K, V> {
         };
     }
 
-    // Whether `m1` keeps the structural fields (`ptr`, `h`, `edge`, `par`, `pidx`, `ch`) of `self`.
     @opaque
     spec fn same_shape(self: &Model<E, K, V>, m1: &Model<E, K, V>) bool {
         return m1.nodes.len() == self.nodes.len() && forall i in 0..self.nodes.len() {
@@ -1889,7 +1650,6 @@ extend<E, K, V> Model<E, K, V> {
         ensures self.same_ptrs(m1) && self.same_ptrs_hs(m1) && self.same_pars(m1)
     {}
 
-    // Whether `m1` keeps every field of `self.nodes` except `keys`.
     @opaque
     spec fn same_layout(self: &Model<E, K, V>, m1: &Model<E, K, V>) bool {
         return m1.nodes.len() == self.nodes.len() && forall i in 0..self.nodes.len() {
@@ -1924,8 +1684,6 @@ extend<E, K, V> Model<E, K, V> {
         ensures self.same_layout(m2)
     {}
 
-    // Node `i`'s offset after a key goes in at position `p` of leaf `g`: one more where its subtree starts
-    // after `p`, or at `p` without holding `g`.
     spec fn off_after(self: &Model<E, K, V>, g: int, p: int, i: int) int
         requires 0 <= i && i < self.nodes.len()
     {
@@ -1936,7 +1694,6 @@ extend<E, K, V> Model<E, K, V> {
         };
     }
 
-    // Node `i`'s subtree size after that insert: one more where it holds `g`.
     spec fn size_after(self: &Model<E, K, V>, g: int, i: int) int
         requires 0 <= i && i < self.nodes.len()
     {
@@ -1947,7 +1704,6 @@ extend<E, K, V> Model<E, K, V> {
         };
     }
 
-    // Node `i`'s offset after the key at `p` leaves the map's keys: one less where its range starts past `p`.
     spec fn off_del(self: &Model<E, K, V>, p: int, i: int) int
         requires 0 <= i && i < self.nodes.len()
     {
@@ -1958,7 +1714,6 @@ extend<E, K, V> Model<E, K, V> {
         };
     }
 
-    // Node `i`'s subtree size after a key of leaf `g` leaves: one less where it holds `g`.
     spec fn size_del(self: &Model<E, K, V>, g: int, i: int) int
         requires 0 <= i && i < self.nodes.len()
     {
@@ -1969,8 +1724,6 @@ extend<E, K, V> Model<E, K, V> {
         };
     }
 
-    // Node `i`'s edge index once edge `e + 1` of node `p` takes a new child and node `c` moves its edges past
-    // `s` to a new node.
     spec fn pidx_after(self: &Model<E, K, V>, p: int, e: int, c: int, s: int, i: int) int
         requires 0 <= i && i < self.nodes.len()
     {
@@ -1998,7 +1751,6 @@ extend<E, K, V> Model<E, K, V> {
         ensures self.pidx_after(p, e, c, s, i) == self.nodes[i].pidx - (s + 1)
     {}
 
-    // Node `i`'s parent once node `c` moves its edges past `s` to new node `n`.
     spec fn par_after(self: &Model<E, K, V>, c: int, s: int, n: int, i: int) int
         requires 0 <= i && i < self.nodes.len()
     {
@@ -2019,7 +1771,6 @@ extend<E, K, V> Model<E, K, V> {
         ensures self.par_after(c, s, n, i) == n
     {}
 
-    // Whether every node but `z` holds a key (`z` = -1: every node).
     @opaque
     spec fn filled(self: &Model<E, K, V>, z: int) bool {
         return forall i in 0..self.nodes.len() { i == z || self.nodes[i].len >= 1 };
@@ -2082,7 +1833,6 @@ extend<E, K, V> Model<E, K, V> {
         m1.fill_of_n(-1, n);
     }
 
-    // Whether node `t[k]` of path `t` is full, of height `k`, and the parent of `t[k - 1]`.
     spec fn path_at(self: &Model<E, K, V>, t: Seq<int>, k: int) bool {
         if k < 0 || k >= t.len() || t[k] < 0 || t[k] >= self.nodes.len() {
             return false;
@@ -2111,7 +1861,6 @@ extend<E, K, V> Model<E, K, V> {
         assert self.path_at(t, d + 1) by {};
     }
 
-    // Whether spares `s` from `k` are apart from `self.nodes` and from each other.
     @opaque
     spec fn spares_ok(self: &Model<E, K, V>, s: Seq<*mut Leaf<K, V>>, k: int) bool {
         return 0 <= k && forall j in k..s.len() as int { forall x in 0..self.nodes.len() { self.nodes[x].ptr != s[j] } } && forall a in k..s.len() as int {
@@ -2213,9 +1962,6 @@ extend<E, K, V> Model<E, K, V> {
         m1.apart_in(s, k + 1);
     }
 
-    // Whether model node `i` is well formed: its height (the root's at most) and slots, its parent link
-    // (`up_ok`), its subtree's range of `gk`; a leaf's keys are that range (`leaf_ok`), an internal
-    // node's children are well linked and split the range in order (`child_ok`). Ghost values only.
     spec fn model_ok(self: &Model<E, K, V>, i: int) bool
         requires 0 <= i && i < self.nodes.len()
     {
@@ -2227,7 +1973,6 @@ extend<E, K, V> Model<E, K, V> {
         ) && range && (h != 0 || self.leaf_ok(i)) && (h == 0 || self.inner_ok(i));
     }
 
-    // `model_ok` but with up to one key over capacity: a node a split is about to divide.
     spec fn over_ok(self: &Model<E, K, V>, i: int) bool
         requires 0 <= i && i < self.nodes.len()
     {
@@ -2239,14 +1984,12 @@ extend<E, K, V> Model<E, K, V> {
         ) && range && (h != 0 || self.leaf_ok(i)) && (h == 0 || self.inner_ok(i));
     }
 
-    // Whether internal node `i`'s edges are well formed (`child_ok`).
     spec fn inner_ok(self: &Model<E, K, V>, i: int) bool {
         return 0 <= i && i < self.nodes.len() && self.inner_lens(i) && forall e in 0..self.nodes[i].len + 1 {
             self.child_ok(i, e)
         };
     }
 
-    // Whether internal node `i` has one key per edge but the last.
     spec fn inner_lens(self: &Model<E, K, V>, i: int) bool
         requires 0 <= i && i < self.nodes.len()
     {
@@ -2254,8 +1997,6 @@ extend<E, K, V> Model<E, K, V> {
         return 0 <= l && self.nodes[i].keys.len() == l && self.nodes[i].ch.len() == l + 1 && self.nodes[i].edge.len() == l + 1;
     }
 
-    // Whether node `i` is the root without a parent, or the child of its parent at its edge, one level
-    // down.
     spec fn up_ok(self: &Model<E, K, V>, i: int) bool
         requires 0 <= i && i < self.nodes.len()
     {
@@ -2267,7 +2008,6 @@ extend<E, K, V> Model<E, K, V> {
         };
     }
 
-    // Whether leaf `i`'s keys are its range of `gk`.
     spec fn leaf_ok(self: &Model<E, K, V>, i: int) bool
         requires 0 <= i && i < self.nodes.len()
     {
@@ -2277,16 +2017,12 @@ extend<E, K, V> Model<E, K, V> {
         );
     }
 
-    // Whether leaf `i`'s keys are the `gk` keys from its offset, one by one.
     spec fn leaf_keys(self: &Model<E, K, V>, i: int) bool {
         return 0 <= i && i < self.nodes.len() && forall j in 0..self.nodes[i].len {
             0 <= self.nodes[i].off + j && self.nodes[i].off + j < self.gk.len() && j < self.nodes[i].keys.len() && self.gk[self.nodes[i].off + j] == self.nodes[i].keys[j]
         };
     }
 
-    // Whether edge `e` of internal node `i` names a child one level down that names it back, through edge
-    // bits of the child's node (a tag bit exactly for a leaf), whose range lies in `i`'s: the first at its
-    // start, the last at its end, and each next one past the key of `i` between them.
     spec fn child_ok(self: &Model<E, K, V>, i: int, e: int) bool
         requires 0 <= i && i < self.nodes.len() && 0 <= e && e <= self.nodes[i].len
         requires self.nodes[i].ch.len() == self.nodes[i].len + 1 && self.nodes[i].edge.len() == self.nodes[i].len + 1 && self.nodes[i].keys.len() == self.nodes[i].len
@@ -2294,8 +2030,6 @@ extend<E, K, V> Model<E, K, V> {
         return self.child_link(i, e) && self.child_range(i, e) && self.child_step(i, e);
     }
 
-    // Whether edge `e` of internal node `i` names a child one level down that names it back, through edge
-    // bits of the child's node (a tag bit exactly for a leaf).
     spec fn child_link(self: &Model<E, K, V>, i: int, e: int) bool
         requires 0 <= i && i < self.nodes.len() && 0 <= e && e <= self.nodes[i].len
         requires self.nodes[i].ch.len() == self.nodes[i].len + 1 && self.nodes[i].edge.len() == self.nodes[i].len + 1
@@ -2308,8 +2042,6 @@ extend<E, K, V> Model<E, K, V> {
         >(b) == self.nodes[c].ptr && b != 0 && (b & 1) == 1 == (self.nodes[i].h == 1);
     }
 
-    // Whether the child at edge `e` of internal node `i` has its range in `i`'s: the first at its start,
-    // the last at its end.
     spec fn child_range(self: &Model<E, K, V>, i: int, e: int) bool
         requires 0 <= i && i < self.nodes.len() && 0 <= e && e <= self.nodes[i].len
         requires self.nodes[i].ch.len() == self.nodes[i].len + 1
@@ -2319,8 +2051,6 @@ extend<E, K, V> Model<E, K, V> {
         return 0 <= c && c < self.nodes.len() && 0 <= self.nodes[c].sz && o <= self.nodes[c].off && self.nodes[c].off + self.nodes[c].sz <= o + self.nodes[i].sz && (e > 0 || self.nodes[c].off == o) && (e < self.nodes[i].len || self.nodes[c].off + self.nodes[c].sz == o + self.nodes[i].sz);
     }
 
-    // Whether the child after edge `e` of internal node `i`, where there is one, starts past the key
-    // between them (`child_next`).
     spec fn child_step(self: &Model<E, K, V>, i: int, e: int) bool
         requires 0 <= i && i < self.nodes.len() && 0 <= e && e <= self.nodes[i].len
         requires self.nodes[i].ch.len() == self.nodes[i].len + 1 && self.nodes[i].keys.len() == self.nodes[i].len
@@ -2328,7 +2058,6 @@ extend<E, K, V> Model<E, K, V> {
         return e >= self.nodes[i].len || self.child_next(i, e);
     }
 
-    // Whether the child after edge `e < len` of internal node `i` starts past the key between them.
     spec fn child_next(self: &Model<E, K, V>, i: int, e: int) bool
         requires 0 <= i && i < self.nodes.len() && 0 <= e && e < self.nodes[i].len
         requires self.nodes[i].ch.len() == self.nodes[i].len + 1 && self.nodes[i].keys.len() == self.nodes[i].len
@@ -2342,28 +2071,23 @@ extend<E, K, V> Model<E, K, V> {
         return 0 <= d && d < self.nodes.len() && self.nodes[d].off == s + 1 && 0 <= s && s < self.nodes[i].off + self.nodes[i].sz && s < self.gk.len() && self.gk[s] == self.nodes[i].keys[e];
     }
 
-    // Whether every model node is well formed (`model_ok`).
     @opaque
     spec fn model_wf(self: &Model<E, K, V>) bool {
         return forall i in 0..self.nodes.len() { trigger(self.model_ok(i)) };
     }
 
-    // Whether every model node is well formed (`model_ok`), but node `c`, which may hold one key over
-    // capacity (`over_ok`).
     spec fn wf_over(self: &Model<E, K, V>, c: int) bool {
         return 0 <= c && c < self.nodes.len() && self.over_ok(c) && forall i in 0..self.nodes.len() {
             i == c || trigger(self.model_ok(i))
         };
     }
 
-    // `wf_over` from its parts.
     lemma wf_over_intro(self: &Model<E, K, V>, c: int)
         requires 0 <= c && c < self.nodes.len() && self.over_ok(c)
         requires forall i in 0..self.nodes.len() { i == c || trigger(self.model_ok(i)) }
         ensures self.wf_over(c)
     {}
 
-    // A well formed model is well formed but at any node `c`.
     lemma wf_to_over(self: &Model<E, K, V>, c: int)
         requires self.model_wf() && 0 <= c && c < self.nodes.len()
         ensures self.wf_over(c)
@@ -2374,7 +2098,6 @@ extend<E, K, V> Model<E, K, V> {
         self.wf_over_intro(c);
     }
 
-    // A model well formed but at `c`, where `c` holds no more than capacity, is well formed.
     lemma over_wf(self: &Model<E, K, V>, c: int)
         requires self.wf_over(c) && self.nodes[c].len <= CAPACITY as int
         ensures self.model_wf()
@@ -2384,13 +2107,11 @@ extend<E, K, V> Model<E, K, V> {
         assert forall i in 0..self.nodes.len() { trigger(self.model_ok(i)) } by {};
     }
 
-    // Node `i` of a well formed model is well formed.
     lemma wf_at(self: &Model<E, K, V>, i: int)
         requires self.model_wf() && 0 <= i && i < self.nodes.len()
         ensures self.model_ok(i)
     {}
 
-    // A leaf whose live slots are its range of `gk`, key by key, is well formed.
     lemma leaf_intro(self: &Model<E, K, V>, i: int)
         requires 0 <= i && i < self.nodes.len()
         requires self.nodes[i].sz == self.nodes[i].len && self.nodes[i].keys.len() == self.nodes[i].len && 0 <= self.nodes[i].off && self.nodes[i].off + self.nodes[i].sz <= self.gk.len()
@@ -2398,7 +2119,6 @@ extend<E, K, V> Model<E, K, V> {
         ensures self.leaf_ok(i)
     {}
 
-    // `child_next` of edge `e` of `i` from its parts, named: children `c` and `d`, the end `s` of `c`'s range.
     lemma next_at(self: &Model<E, K, V>, i: int, e: int, c: int, d: int, s: int)
         requires 0 <= i && i < self.nodes.len() && 0 <= e && e < self.nodes[i].len
         requires self.nodes[i].ch.len() == self.nodes[i].len + 1 && self.nodes[i].keys.len() == self.nodes[i].len
@@ -2408,15 +2128,12 @@ extend<E, K, V> Model<E, K, V> {
         ensures self.child_next(i, e)
     {}
 
-    // `up_intro` at parent `q`, edge `e`, named.
     lemma parent_at(self: &Model<E, K, V>, i: int, q: int, e: int)
         requires 0 < i && i < self.nodes.len() && self.nodes[i].par == q && self.nodes[i].pidx == e
         requires 0 <= q && q < self.nodes.len() && 0 <= e && e < self.nodes[q].ch.len() && self.nodes[q].ch[e] == i && self.nodes[q].h == self.nodes[i].h + 1
         ensures self.up_ok(i)
     {}
 
-    // A node but the root that its parent names at its edge, one level up, has a well formed parent
-    // link.
     lemma up_intro(self: &Model<E, K, V>, i: int)
         requires 0 < i && i < self.nodes.len() && 0 <= self.nodes[i].par && self.nodes[i].par < self.nodes.len()
         requires 0 <= self.nodes[i].pidx && self.nodes[i].pidx < self.nodes[self.nodes[i].par].ch.len() && self.nodes[self.nodes[i].par].ch[self.nodes[i].pidx] == i
@@ -2424,7 +2141,6 @@ extend<E, K, V> Model<E, K, V> {
         ensures self.up_ok(i)
     {}
 
-    // A well formed node's parent link, and a node's of a model well formed but at `c`.
     lemma up_from(self: &Model<E, K, V>, c: int, i: int)
         requires self.wf_over(c) && 0 <= i && i < self.nodes.len()
         ensures self.up_ok(i)
@@ -2436,7 +2152,6 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // A child of internal node `c` of a model well formed but at `c` has an edge index below its edge count.
     lemma over_kid(self: &Model<E, K, V>, c: int, i: int)
         requires self.wf_over(c) && 0 <= i && i < self.nodes.len() && 0 <= c && c < self.nodes.len() && self.nodes[i].par == c && self.nodes[c].h > 0
         ensures 0 <= self.nodes[i].pidx && self.nodes[i].pidx < self.nodes[c].len + 1
@@ -2447,7 +2162,6 @@ extend<E, K, V> Model<E, K, V> {
         assert self.inner_lens(c) by {};
     }
 
-    // No node of a model well formed but at `c` is a child of leaf `c`.
     lemma no_leaf_kid(self: &Model<E, K, V>, c: int, i: int)
         requires self.wf_over(c) && 0 <= i && i < self.nodes.len() && 0 <= c && c < self.nodes.len() && self.nodes[c].h == 0
         ensures self.nodes[i].par != c
@@ -2460,21 +2174,17 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // The root's parent link: none.
     lemma root_up(self: &Model<E, K, V>)
         requires 0 < self.nodes.len() && self.nodes[0].par == -1
         ensures self.up_ok(0)
     {}
 
-    // The parent link of a node but the root.
     lemma up_of(self: &Model<E, K, V>, i: int)
         requires 0 < i && i < self.nodes.len() && self.up_ok(i)
         ensures 0 <= self.nodes[i].par && self.nodes[i].par < self.nodes.len() && 0 <= self.nodes[i].pidx && self.nodes[i].pidx < self.nodes[self.nodes[i].par].ch.len()
         ensures self.nodes[self.nodes[i].par].ch[self.nodes[i].pidx] == i && self.nodes[self.nodes[i].par].h == self.nodes[i].h + 1
     {}
 
-    // An internal node whose edges are all well formed has well formed edges.
-    // An internal node with no key whose one edge is well formed.
     lemma inner_one(self: &Model<E, K, V>, i: int)
         requires 0 <= i && i < self.nodes.len() && self.nodes[i].len == 0
         requires self.nodes[i].keys.len() == 0 && self.nodes[i].ch.len() == 1 && self.nodes[i].edge.len() == 1 && self.child_ok(
@@ -2494,7 +2204,6 @@ extend<E, K, V> Model<E, K, V> {
         ensures self.inner_ok(i)
     {}
 
-    // `model_intro_leaf` with up to one key over capacity.
     lemma over_intro_leaf(self: &Model<E, K, V>, i: int)
         requires 0 <= i && i < self.nodes.len() && self.nodes[i].h == 0 && 0 <= self.nodes[0].h
         requires 0 <= self.nodes[i].len && self.nodes[i].len <= CAPACITY as int + 1 && self.nodes[i].keys.len() == self.nodes[i].len && self.up_ok(
@@ -2506,13 +2215,11 @@ extend<E, K, V> Model<E, K, V> {
         ensures self.over_ok(i)
     {}
 
-    // A well formed node is well formed but for one key over capacity.
     lemma model_over(self: &Model<E, K, V>, i: int)
         requires 0 <= i && i < self.nodes.len() && self.model_ok(i)
         ensures self.over_ok(i)
     {}
 
-    // A leaf with well formed bounds, parent link, range and keys is well formed.
     lemma model_intro_leaf(self: &Model<E, K, V>, i: int)
         requires 0 <= i && i < self.nodes.len() && self.nodes[i].h == 0 && 0 <= self.nodes[0].h
         requires 0 <= self.nodes[i].len && self.nodes[i].len <= CAPACITY as int && self.nodes[i].keys.len() == self.nodes[i].len && self.up_ok(
@@ -2524,7 +2231,6 @@ extend<E, K, V> Model<E, K, V> {
         ensures self.model_ok(i)
     {}
 
-    // An internal node with well formed bounds, parent link, range and edges is well formed.
     lemma model_intro_inner(self: &Model<E, K, V>, i: int)
         requires 0 <= i && i < self.nodes.len() && self.nodes[i].h > 0 && self.nodes[i].h <= self.nodes[0].h
         requires 0 <= self.nodes[i].len && self.nodes[i].len <= CAPACITY as int && self.nodes[i].keys.len() == self.nodes[i].len && self.up_ok(
@@ -2536,7 +2242,6 @@ extend<E, K, V> Model<E, K, V> {
         ensures self.model_ok(i)
     {}
 
-    // The parent link of node `i` holds in `m1` with the same shape.
     lemma up_same(self: &Model<E, K, V>, m1: &Model<E, K, V>, i: int)
         requires 0 <= i && i < self.nodes.len() && self.up_ok(i) && self.same_shape(m1)
         ensures m1.up_ok(i)
@@ -2547,8 +2252,6 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // A well formed leaf holds exactly its keys: its range is its live slots.
-    // The facts of leaf `g` an insert reads: its keys are its slots and its range of `gk`.
     lemma leaf_facts(self: &Model<E, K, V>, g: int)
         requires self.model_wf() && 0 <= g && g < self.nodes.len() && self.nodes[g].h == 0
         ensures self.nodes[g].sz == self.nodes[g].len && self.nodes[g].keys.len() == self.nodes[g].len && self.nodes[g].len <= CAPACITY as int
@@ -2563,7 +2266,6 @@ extend<E, K, V> Model<E, K, V> {
         ensures self.leaf_ok(g) && self.nodes[g].sz == self.nodes[g].len && self.nodes[g].keys.len() == self.nodes[g].len
     {}
 
-    // An over-full leaf holds exactly its keys, from its offset.
     lemma over_leaf_of(self: &Model<E, K, V>, g: int)
         requires 0 <= g && g < self.nodes.len() && self.over_ok(g) && self.nodes[g].h == 0
         ensures self.leaf_ok(g) && self.nodes[g].sz == self.nodes[g].len && self.nodes[g].keys.len() == self.nodes[g].len
@@ -2574,7 +2276,6 @@ extend<E, K, V> Model<E, K, V> {
         assert self.leaf_keys(g) by {};
     }
 
-    // An over-full internal node's edges are well formed.
     lemma over_inner_of(self: &Model<E, K, V>, g: int)
         requires 0 <= g && g < self.nodes.len() && self.over_ok(g) && self.nodes[g].h > 0
         ensures self.inner_ok(g) && self.nodes[g].keys.len() == self.nodes[g].len && 0 <= self.nodes[g].len && self.nodes[g].len <= CAPACITY as int + 1
@@ -2583,7 +2284,6 @@ extend<E, K, V> Model<E, K, V> {
         ) && self.nodes[g].h <= self.nodes[0].h
     {}
 
-    // The bounds of a node well formed but for one key over capacity.
     lemma over_range(self: &Model<E, K, V>, g: int)
         requires 0 <= g && g < self.nodes.len() && self.over_ok(g)
         ensures 0 <= self.nodes[g].off && 0 <= self.nodes[g].sz && self.nodes[g].off + self.nodes[g].sz <= self.gk.len() && self.up_ok(
@@ -2593,7 +2293,6 @@ extend<E, K, V> Model<E, K, V> {
         ensures self.nodes[g].keys.len() == self.nodes[g].len
     {}
 
-    // One key of an over-full leaf.
     lemma over_key(self: &Model<E, K, V>, g: int, j: int)
         requires 0 <= g && g < self.nodes.len() && self.over_ok(g) && self.nodes[g].h == 0 && 0 <= j && j < self.nodes[g].len
         ensures self.gk[self.nodes[g].off + j] == self.nodes[g].keys[j]
@@ -2602,7 +2301,6 @@ extend<E, K, V> Model<E, K, V> {
         key_at::<E>(self.gk, self.nodes[g].off, self.nodes[g].len, self.nodes[g].keys, j);
     }
 
-    // `model_intro_inner` with up to one key over capacity.
     lemma over_intro_inner(self: &Model<E, K, V>, i: int)
         requires 0 <= i && i < self.nodes.len() && self.nodes[i].h > 0 && self.nodes[i].h <= self.nodes[0].h
         requires 0 <= self.nodes[i].len && self.nodes[i].len <= CAPACITY as int + 1 && self.nodes[i].keys.len() == self.nodes[i].len && self.up_ok(
@@ -2614,20 +2312,17 @@ extend<E, K, V> Model<E, K, V> {
         ensures self.over_ok(i)
     {}
 
-    // A well formed node above the leaves has well formed edges.
     lemma inner_at(self: &Model<E, K, V>, i: int)
         requires 0 <= i && i < self.nodes.len() && self.model_ok(i) && self.nodes[i].h > 0
         ensures self.inner_ok(i)
     {}
 
-    // Edge `e` of internal node `i` with well formed edges is well formed.
     lemma child_at(self: &Model<E, K, V>, i: int, e: int)
         requires 0 <= i && i < self.nodes.len() && self.inner_ok(i) && 0 <= e && e <= self.nodes[i].len
         ensures self.nodes[i].ch.len() == self.nodes[i].len + 1 && self.nodes[i].edge.len() == self.nodes[i].len + 1 && self.nodes[i].keys.len() == self.nodes[i].len
         ensures self.child_ok(i, e)
     {}
 
-    // The link facts of edge `e` of a well formed internal node.
     lemma link_of(self: &Model<E, K, V>, i: int, e: int)
         requires 0 <= i && i < self.nodes.len() && self.inner_ok(i) && 0 <= e && e <= self.nodes[i].len
         ensures self.nodes[i].ch.len() == self.nodes[i].len + 1 && self.nodes[i].edge.len() == self.nodes[i].len + 1 && self.nodes[i].keys.len() == self.nodes[i].len
@@ -2641,7 +2336,6 @@ extend<E, K, V> Model<E, K, V> {
         assert self.child_link(i, e) by {};
     }
 
-    // The range facts of edge `e` of a well formed internal node.
     lemma range_of(self: &Model<E, K, V>, i: int, e: int)
         requires 0 <= i && i < self.nodes.len() && self.inner_ok(i) && 0 <= e && e <= self.nodes[i].len
         ensures 0 <= self.nodes[self.nodes[i].ch[e]].sz && self.nodes[i].off <= self.nodes[self.nodes[i].ch[e]].off
@@ -2653,7 +2347,6 @@ extend<E, K, V> Model<E, K, V> {
         assert self.child_range(i, e) by {};
     }
 
-    // `range_of` for child `x` at edge `e`.
     lemma range_at(self: &Model<E, K, V>, i: int, e: int, x: int)
         requires 0 <= i && i < self.nodes.len() && self.inner_ok(i) && 0 <= e && e <= self.nodes[i].len
         requires self.nodes[i].ch.len() == self.nodes[i].len + 1 && self.nodes[i].ch[e] == x
@@ -2664,7 +2357,6 @@ extend<E, K, V> Model<E, K, V> {
         self.range_of(i, e);
     }
 
-    // The step facts of edge `e < len` of a well formed internal node.
     lemma next_of(self: &Model<E, K, V>, i: int, e: int)
         requires 0 <= i && i < self.nodes.len() && self.inner_ok(i) && 0 <= e && e < self.nodes[i].len
         ensures 0 <= self.nodes[i].ch[e + 1] && self.nodes[i].ch[e + 1] < self.nodes.len()
@@ -2678,7 +2370,6 @@ extend<E, K, V> Model<E, K, V> {
         assert self.child_next(i, e) by {};
     }
 
-    // The link of edge `e` of node `i` from its facts.
     lemma link_intro(self: &Model<E, K, V>, i: int, e: int, x: int, b: usize)
         requires 0 <= i && i < self.nodes.len() && 0 <= e && e <= self.nodes[i].len
         requires self.nodes[i].ch.len() == self.nodes[i].len + 1 && self.nodes[i].edge.len() == self.nodes[i].len + 1
@@ -2687,7 +2378,6 @@ extend<E, K, V> Model<E, K, V> {
         ensures self.child_link(i, e)
     {}
 
-    // The range of edge `e` of node `i` from its facts.
     lemma range_intro(self: &Model<E, K, V>, i: int, e: int, x: int)
         requires 0 <= i && i < self.nodes.len() && 0 <= e && e <= self.nodes[i].len && self.nodes[i].ch.len() == self.nodes[i].len + 1
         requires self.nodes[i].ch[e] == x && 0 <= x && x < self.nodes.len() && 0 <= self.nodes[x].sz && self.nodes[i].off <= self.nodes[x].off
@@ -2696,7 +2386,6 @@ extend<E, K, V> Model<E, K, V> {
         ensures self.child_range(i, e)
     {}
 
-    // `range_intro` over the values of the entries.
     lemma range_vals(self: &Model<E, K, V>, i: int, e: int, x: int, o: int, sz: int, xo: int, xs: int, l: int)
         requires 0 <= i && i < self.nodes.len() && self.nodes[i].len == l && 0 <= e && e <= l && self.nodes[i].ch.len() == l + 1
         requires self.nodes[i].ch[e] == x && 0 <= x && x < self.nodes.len()
@@ -2707,7 +2396,6 @@ extend<E, K, V> Model<E, K, V> {
         self.range_intro(i, e, x);
     }
 
-    // `step_intro` for edge `e < len` from values: children `x` and `d`, range end `t`, key `k`.
     lemma step_vals(self: &Model<E, K, V>, i: int, e: int, x: int, d: int, t: int, k: E)
         requires 0 <= i && i < self.nodes.len() && 0 <= e && e < self.nodes[i].len
         requires self.nodes[i].ch.len() == self.nodes[i].len + 1 && self.nodes[i].keys.len() == self.nodes[i].len
@@ -2720,7 +2408,6 @@ extend<E, K, V> Model<E, K, V> {
         self.step_intro(i, e, x, d);
     }
 
-    // The step after edge `e < len` of node `i` from its facts.
     lemma step_intro(self: &Model<E, K, V>, i: int, e: int, x: int, d: int)
         requires 0 <= i && i < self.nodes.len() && 0 <= e && e <= self.nodes[i].len
         requires self.nodes[i].ch.len() == self.nodes[i].len + 1 && self.nodes[i].keys.len() == self.nodes[i].len
@@ -2735,7 +2422,6 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // Edge `e` of internal node `i` from its link, range and step.
     lemma child_intro(self: &Model<E, K, V>, i: int, e: int)
         requires 0 <= i && i < self.nodes.len() && 0 <= e && e <= self.nodes[i].len
         requires self.nodes[i].ch.len() == self.nodes[i].len + 1 && self.nodes[i].edge.len() == self.nodes[i].len + 1 && self.nodes[i].keys.len() == self.nodes[i].len
@@ -2743,7 +2429,6 @@ extend<E, K, V> Model<E, K, V> {
         ensures self.child_ok(i, e)
     {}
 
-    // The ranges of a well formed internal node's children end in edge order.
     lemma edge_ends(self: &Model<E, K, V>, i: int, j: int, k: int)
         requires 0 <= i && i < self.nodes.len() && self.inner_ok(i) && 0 <= j && j <= k && k <= self.nodes[i].len
         ensures self.nodes[i].ch.len() == self.nodes[i].len + 1
@@ -2758,7 +2443,6 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // The child at edge `j <= s` of internal node `c` ends at most at `split_mid(c, s)`, at it for `j == s`.
     lemma mid_after(self: &Model<E, K, V>, c: int, s: int, j: int)
         requires 0 <= c && c < self.nodes.len() && self.inner_ok(c) && self.nodes[c].h != 0 && 0 <= j && j <= s && s <= self.nodes[c].len
         ensures self.nodes[c].ch.len() == self.nodes[c].len + 1
@@ -2773,8 +2457,6 @@ extend<E, K, V> Model<E, K, V> {
         self.mid_inner(c, s);
     }
 
-    // The child at edge `k > s` of internal node `c` starts past `split_mid(c, s)`, just past it for
-    // `k == s + 1`.
     lemma mid_before(self: &Model<E, K, V>, c: int, s: int, k: int)
         requires 0 <= c && c < self.nodes.len() && self.inner_ok(c) && self.nodes[c].h != 0 && 0 <= s && s < k && k <= self.nodes[c].len
         ensures self.nodes[c].ch.len() == self.nodes[c].len + 1 && self.split_mid(c, s) + 1 <= self.nodes[self.nodes[c].ch[k]].off
@@ -2786,7 +2468,6 @@ extend<E, K, V> Model<E, K, V> {
         self.mid_inner(c, s);
     }
 
-    // The ranges of a well formed internal node's children start in edge order.
     lemma edge_starts(self: &Model<E, K, V>, i: int, j: int, k: int)
         requires 0 <= i && i < self.nodes.len() && self.inner_ok(i) && 0 <= j && j <= k && k <= self.nodes[i].len
         ensures self.nodes[i].ch.len() == self.nodes[i].len + 1 && self.nodes[self.nodes[i].ch[j]].off <= self.nodes[self.nodes[i].ch[k]].off
@@ -2800,7 +2481,6 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // Every node descends from the root: the root is its ancestor, `hs[0] - hs[g]` links up.
     lemma root_anc(self: &Model<E, K, V>, g: int)
         requires self.model_wf() && 0 <= g && g < self.nodes.len()
         ensures self.anc(0, g, self.nodes[0].h - self.nodes[g].h)
@@ -2818,7 +2498,6 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // The children of internal node `i` in edge order: child `e1` ends before child `e2 > e1` starts.
     lemma child_order(self: &Model<E, K, V>, i: int, e1: int, e2: int)
         requires 0 <= i && i < self.nodes.len() && self.inner_ok(i)
         requires 0 <= e1 && e1 < e2 && e2 <= self.nodes[i].len
@@ -2841,7 +2520,6 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // The node below an ancestor `i != g` of `g` on `g`'s chain is a child of `i` and an ancestor of `g`.
     lemma below_child(self: &Model<E, K, V>, i: int, g: int, d: int)
         requires self.model_wf() && 0 <= i && i < self.nodes.len() && 0 <= g && g < self.nodes.len()
         requires i != g && self.anc(i, g, d)
@@ -2874,7 +2552,6 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // A node holds leaf `g` (`anc`), or its range of keys lies before `g`'s or after it, a key apart.
     lemma side(self: &Model<E, K, V>, i: int, g: int)
         requires self.model_wf() && 0 <= i && i < self.nodes.len() && 0 <= g && g < self.nodes.len() && self.nodes[g].h == 0
         ensures self.anc(i, g, self.nodes[i].h) || self.nodes[i].off + self.nodes[i].sz < self.nodes[g].off || self.nodes[i].off > self.nodes[g].off + self.nodes[g].sz
@@ -2884,7 +2561,6 @@ extend<E, K, V> Model<E, K, V> {
         assert self.nodes[i].h - self.nodes[g].h == self.nodes[i].h by {};
     }
 
-    // `side` of any node `g` no higher than `i`: `i` holds `g` (`anc`), or their ranges lie a key apart.
     lemma side_any(self: &Model<E, K, V>, i: int, g: int)
         requires self.model_wf() && 0 <= i && i < self.nodes.len() && 0 <= g && g < self.nodes.len() && self.nodes[g].h <= self.nodes[i].h
         ensures self.anc(i, g, self.nodes[i].h - self.nodes[g].h) || self.nodes[i].off + self.nodes[i].sz < self.nodes[g].off || self.nodes[i].off > self.nodes[g].off + self.nodes[g].sz
@@ -2936,8 +2612,6 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // After a key goes in at gap `idx` of leaf `g` (`m1`): a node whose range lies before `g`'s keeps its
-    // offset and size.
     lemma pos_left(self: &Model<E, K, V>, m1: &Model<E, K, V>, g: int, idx: int, x: int)
         requires self.model_wf() && 0 <= g && g < self.nodes.len() && self.nodes[g].h == 0 && 0 <= idx && idx <= self.nodes[g].len
         requires 0 <= x && x < self.nodes.len() && x < m1.nodes.len()
@@ -2957,7 +2631,6 @@ extend<E, K, V> Model<E, K, V> {
         assert self.nodes[x].off < self.nodes[g].off + idx by {};
     }
 
-    // A node whose range lies after `g`'s moves one key up.
     lemma pos_right(self: &Model<E, K, V>, m1: &Model<E, K, V>, g: int, idx: int, x: int)
         requires self.model_wf() && 0 <= g && g < self.nodes.len() && self.nodes[g].h == 0 && 0 <= idx && idx <= self.nodes[g].len
         requires 0 <= x && x < self.nodes.len() && x < m1.nodes.len()
@@ -2977,7 +2650,6 @@ extend<E, K, V> Model<E, K, V> {
         assert self.nodes[x].off > self.nodes[g].off + idx by {};
     }
 
-    // A node that holds `g` keeps its offset and holds one key more.
     lemma pos_anc(self: &Model<E, K, V>, m1: &Model<E, K, V>, g: int, idx: int, x: int)
         requires self.model_wf() && 0 <= g && g < self.nodes.len() && self.nodes[g].h == 0 && 0 <= idx && idx <= self.nodes[g].len
         requires 0 <= x && x < self.nodes.len() && x < m1.nodes.len()
@@ -2994,7 +2666,6 @@ extend<E, K, V> Model<E, K, V> {
         assert self.nodes[x].off <= self.nodes[g].off + idx by {};
     }
 
-    // The link of edge `e` of `i` holds in `m1` with the same shape.
     lemma link_same(self: &Model<E, K, V>, m1: &Model<E, K, V>, i: int, e: int)
         requires 0 <= i && i < self.nodes.len() && 0 <= e && e <= self.nodes[i].len
         requires self.nodes[i].ch.len() == self.nodes[i].len + 1 && self.nodes[i].edge.len() == self.nodes[i].len + 1 && self.child_link(
@@ -3008,8 +2679,6 @@ extend<E, K, V> Model<E, K, V> {
         self.same_shape_at(m1, self.nodes[i].ch[e]);
     }
 
-    // The range of the child at edge `e` of `i` after offsets and sizes move by deltas that keep it in
-    // `i`'s: `m1` is `self` with node `i` at `moff + di`, `msz + gi`, its child at `moff + dc`, `msz + gc`.
     lemma range_after(self: &Model<E, K, V>, m1: &Model<E, K, V>, i: int, e: int, di: int, gi: int, dc: int, gc: int)
         requires 0 <= i && i < self.nodes.len() && 0 <= e && e <= self.nodes[i].len
         requires self.nodes[i].ch.len() == self.nodes[i].len + 1 && self.child_range(i, e)
@@ -3020,9 +2689,6 @@ extend<E, K, V> Model<E, K, V> {
         ensures m1.child_range(i, e)
     {}
 
-    // The step from edge `e < len` of `i` to the next child after deltas that keep it: child `c` at `moff +
-    // dc`, `msz + gc`, the next one at `moff + dc + gc`, node `i` at `moff + di`, `msz + gi`, and the key
-    // between them at the moved position of `gk`.
     lemma step_after(self: &Model<E, K, V>, m1: &Model<E, K, V>, i: int, e: int, di: int, gi: int, dc: int, gc: int)
         requires 0 <= i && i < self.nodes.len() && 0 <= e && e < self.nodes[i].len
         requires self.nodes[i].ch.len() == self.nodes[i].len + 1 && self.nodes[i].keys.len() == self.nodes[i].len && self.child_range(
@@ -3049,7 +2715,6 @@ extend<E, K, V> Model<E, K, V> {
         assert m1.child_next(i, e) by {};
     }
 
-    // The key count and keys of node `i` after inserting `key` at `idx` of leaf `g`.
     spec fn ins_len(self: &Model<E, K, V>, g: int, i: int) int
         requires 0 <= g && g < self.nodes.len() && 0 <= i && i < self.nodes.len()
     {
@@ -3089,7 +2754,6 @@ extend<E, K, V> Model<E, K, V> {
         return n;
     }
 
-    // The first `k` nodes after inserting `key` at slot `idx` of leaf `g`.
     @opaque
     spec fn nodes_ins(self: &Model<E, K, V>, g: int, idx: int, key: E, p: int, k: int) Seq<NodeModel<E, K, V>>
         requires 0 <= g && g < self.nodes.len() && 0 <= idx && idx <= self.nodes[g].keys.len()
@@ -3146,8 +2810,6 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // Whether `m1` is `self` with `key` inserted at slot `idx` of leaf `g`: the leaf's keys and the key
-    // order `gk` take it, and every range at or after it moves (`off_after`, `size_after`).
     @opaque
     spec fn ins_rel(self: &Model<E, K, V>, m1: &Model<E, K, V>, g: int, idx: int, key: E) bool {
         let n = self.nodes.len();
@@ -3173,7 +2835,6 @@ extend<E, K, V> Model<E, K, V> {
         };
     }
 
-    // `ins_rel` from `nodes_ins`.
     lemma ins_fold(self: &Model<E, K, V>, m1: &Model<E, K, V>, g: int, idx: int, key: E)
         requires 0 <= g && g < self.nodes.len() && self.nodes[g].h == 0 && 0 <= idx && idx <= self.nodes[g].len
         requires self.nodes[g].keys.len() == self.nodes[g].len && self.nodes[g].off >= 0 && self.nodes[g].off + idx <= self.gk.len()
@@ -3210,7 +2871,6 @@ extend<E, K, V> Model<E, K, V> {
         self.same_shape_in(m1);
     }
 
-    // The non-target nodes of `ins_rel` keep their lengths and keys.
     lemma ins_others(self: &Model<E, K, V>, m1: &Model<E, K, V>, g: int, idx: int, key: E)
         requires self.ins_rel(m1, g, idx, key)
         ensures forall i in 0..self.nodes.len() {
@@ -3230,7 +2890,6 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // The global facts of `ins_rel`.
     lemma ins_unfold(self: &Model<E, K, V>, m1: &Model<E, K, V>, g: int, idx: int, key: E)
         requires self.ins_rel(m1, g, idx, key)
         ensures self.model_wf() && 0 <= g && g < self.nodes.len() && self.nodes[g].h == 0 && 0 <= idx && idx <= self.nodes[g].len
@@ -3239,7 +2898,6 @@ extend<E, K, V> Model<E, K, V> {
         ensures m1.gk == self.gk.take(self.nodes[g].off + idx).push(key).concat(self.gk.skip(self.nodes[g].off + idx))
     {}
 
-    // The per-node facts of `ins_rel` at node `i`.
     lemma ins_get(self: &Model<E, K, V>, m1: &Model<E, K, V>, g: int, idx: int, key: E, i: int)
         requires self.ins_rel(m1, g, idx, key) && 0 <= i && i < self.nodes.len()
         ensures m1.nodes.len() == self.nodes.len()
@@ -3262,7 +2920,6 @@ extend<E, K, V> Model<E, K, V> {
         self.same_shape_at(m1, i);
     }
 
-    // `filled` after an insert into leaf `g`: every node keeps or increases its key count.
     lemma ins_filled(self: &Model<E, K, V>, m1: &Model<E, K, V>, g: int, idx: int, key: E, z: int)
         requires self.ins_rel(m1, g, idx, key) && self.filled(z) && (z == g || z < 0)
         ensures m1.filled(-1)
@@ -3284,7 +2941,6 @@ extend<E, K, V> Model<E, K, V> {
         m1.fill_of(-1);
     }
 
-    // After that insert, the range of the child at edge `e` of internal node `i` lies in `i`'s.
     lemma ins_child_range(self: &Model<E, K, V>, m1: &Model<E, K, V>, g: int, idx: int, key: E, i: int, e: int)
         requires self.ins_rel(m1, g, idx, key)
         requires 0 <= i && i < self.nodes.len() && self.nodes[i].h > 0 && 0 <= e && e <= self.nodes[i].len
@@ -3340,7 +2996,6 @@ extend<E, K, V> Model<E, K, V> {
         self.link_same(m1, i, e);
     }
 
-    // After that insert, the step from edge `e < len` of internal node `i` to the next child holds.
     lemma ins_child_step(self: &Model<E, K, V>, m1: &Model<E, K, V>, g: int, idx: int, key: E, i: int, e: int)
         requires self.ins_rel(m1, g, idx, key)
         requires 0 <= i && i < self.nodes.len() && self.nodes[i].h > 0 && 0 <= e && e < self.nodes[i].len
@@ -3359,7 +3014,6 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // The step of `ins_child_step` for a node that holds `g`.
     lemma step_path(self: &Model<E, K, V>, m1: &Model<E, K, V>, g: int, idx: int, key: E, i: int, e: int)
         requires self.ins_rel(m1, g, idx, key)
         requires 0 <= i && i < self.nodes.len() && self.nodes[i].h > 0 && 0 <= e && e < self.nodes[i].len
@@ -3423,7 +3077,6 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // The step of `ins_child_step` for a node before or after `g`.
     lemma step_side(self: &Model<E, K, V>, m1: &Model<E, K, V>, g: int, idx: int, key: E, i: int, e: int)
         requires self.ins_rel(m1, g, idx, key)
         requires 0 <= i && i < self.nodes.len() && self.nodes[i].h > 0 && 0 <= e && e < self.nodes[i].len
@@ -3467,7 +3120,6 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // The model insert's facts a map's insert reads: a well-formed model with one more key.
     lemma ins_wf(self: &Model<E, K, V>, m1: &Model<E, K, V>, g: int, idx: int, key: E)
         requires self.model_wf() && 0 <= g && g < self.nodes.len() && self.nodes[g].h == 0 && 0 <= idx && idx <= self.nodes[g].len
         requires self.nodes[g].keys.len() == self.nodes[g].len && self.nodes[g].off >= 0 && self.nodes[g].off + self.nodes[g].sz <= self.gk.len() && self.nodes[g].sz == self.nodes[g].len
@@ -3490,7 +3142,6 @@ extend<E, K, V> Model<E, K, V> {
         ins_seq::<E>(self.gk, self.nodes[g].off + idx, key);
     }
 
-    // After that insert, a leaf holds its keys: `g` the new one at `idx`, another its old ones.
     lemma ins_leaf(self: &Model<E, K, V>, m1: &Model<E, K, V>, g: int, idx: int, key: E, i: int)
         requires self.ins_rel(m1, g, idx, key)
         requires 0 <= i && i < self.nodes.len() && self.nodes[i].h == 0
@@ -3504,7 +3155,6 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // `ins_leaf` for `g` itself.
     lemma ins_leaf_g(self: &Model<E, K, V>, m1: &Model<E, K, V>, g: int, idx: int, key: E)
         requires self.ins_rel(m1, g, idx, key)
         ensures m1.leaf_ok(g)
@@ -3534,7 +3184,6 @@ extend<E, K, V> Model<E, K, V> {
         m1.leaf_intro(g);
     }
 
-    // `ins_leaf` for another leaf.
     lemma ins_leaf_other(self: &Model<E, K, V>, m1: &Model<E, K, V>, g: int, idx: int, key: E, i: int)
         requires self.ins_rel(m1, g, idx, key)
         requires 0 <= i && i < self.nodes.len() && self.nodes[i].h == 0 && i != g
@@ -3551,7 +3200,6 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // `ins_leaf` for a leaf before `g`.
     lemma ins_leaf_left(self: &Model<E, K, V>, m1: &Model<E, K, V>, g: int, idx: int, key: E, i: int)
         requires self.ins_rel(m1, g, idx, key)
         requires 0 <= i && i < self.nodes.len() && self.nodes[i].h == 0 && i != g
@@ -3582,7 +3230,6 @@ extend<E, K, V> Model<E, K, V> {
         m1.leaf_intro(i);
     }
 
-    // `ins_leaf` for a leaf after `g`.
     lemma ins_leaf_right(self: &Model<E, K, V>, m1: &Model<E, K, V>, g: int, idx: int, key: E, i: int)
         requires self.ins_rel(m1, g, idx, key)
         requires 0 <= i && i < self.nodes.len() && self.nodes[i].h == 0 && i != g
@@ -3613,7 +3260,6 @@ extend<E, K, V> Model<E, K, V> {
         m1.leaf_intro(i);
     }
 
-    // After that insert, the first `k` edges of internal node `i` are well formed.
     lemma ins_edges(self: &Model<E, K, V>, m1: &Model<E, K, V>, g: int, idx: int, key: E, i: int, k: int)
         requires self.ins_rel(m1, g, idx, key)
         requires 0 <= i && i < self.nodes.len() && self.nodes[i].h > 0 && 0 <= k && k <= self.nodes[i].len + 1
@@ -3637,7 +3283,6 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // After that insert, leaf `g` holds one key more, within its capacity.
     lemma ins_slots_g(self: &Model<E, K, V>, m1: &Model<E, K, V>, g: int, idx: int, key: E)
         requires self.ins_rel(m1, g, idx, key)
         ensures m1.nodes[g].len == self.nodes[g].len + 1 && m1.nodes[g].len <= CAPACITY as int + 1 && m1.nodes[g].keys.len() == m1.nodes[g].len
@@ -3650,7 +3295,6 @@ extend<E, K, V> Model<E, K, V> {
         ins_seq::<E>(self.nodes[g].keys, idx, key);
     }
 
-    // After that insert, another node keeps its slots and keys.
     lemma ins_slots_other(self: &Model<E, K, V>, m1: &Model<E, K, V>, g: int, idx: int, key: E, i: int)
         requires self.ins_rel(m1, g, idx, key)
         requires 0 <= i && i < self.nodes.len() && i != g
@@ -3659,7 +3303,6 @@ extend<E, K, V> Model<E, K, V> {
         self.ins_get(m1, g, idx, key, i);
     }
 
-    // After that insert, node `i`'s range lies in `gk`.
     lemma ins_range(self: &Model<E, K, V>, m1: &Model<E, K, V>, g: int, idx: int, key: E, i: int)
         requires self.ins_rel(m1, g, idx, key)
         requires 0 <= i && i < self.nodes.len()
@@ -3685,7 +3328,6 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // After that insert, node `i`'s slots, keys and range are within bounds.
     lemma ins_bounds(self: &Model<E, K, V>, m1: &Model<E, K, V>, g: int, idx: int, key: E, i: int)
         requires self.ins_rel(m1, g, idx, key)
         requires 0 <= i && i < self.nodes.len()
@@ -3704,7 +3346,6 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // After that insert, node `i` is well formed.
     lemma ins_node(self: &Model<E, K, V>, m1: &Model<E, K, V>, g: int, idx: int, key: E, i: int)
         requires self.ins_rel(m1, g, idx, key)
         requires 0 <= i && i < self.nodes.len()
@@ -3733,7 +3374,6 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // After that insert, the first `k` nodes are well formed.
     lemma ins_all(self: &Model<E, K, V>, m1: &Model<E, K, V>, g: int, idx: int, key: E, k: int)
         requires self.ins_rel(m1, g, idx, key)
         requires 0 <= k && k <= self.nodes.len()
@@ -3747,7 +3387,6 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // After that insert the model is well formed, its root's range starts at 0 and holds one key more.
     lemma ins_model(self: &Model<E, K, V>, m1: &Model<E, K, V>, g: int, idx: int, key: E)
         requires self.ins_rel(m1, g, idx, key)
         requires self.nodes[0].off == 0
@@ -3806,7 +3445,6 @@ extend<E, K, V> Model<E, K, V> {
         return n;
     }
 
-    // The first `k` nodes after removing key `j` of leaf `g`.
     @opaque
     spec fn nodes_del(self: &Model<E, K, V>, g: int, j: int, p: int, k: int) Seq<NodeModel<E, K, V>>
         requires 0 <= g && g < self.nodes.len() && 0 <= j && j < self.nodes[g].keys.len()
@@ -3863,8 +3501,6 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // Whether `m1` is `self` without key `j` of leaf `g`: the leaf's keys and the key order `gk` lose it,
-    // and every range past it moves down a key (`off_del`, `size_del`).
     @opaque
     spec fn del_rel(self: &Model<E, K, V>, m1: &Model<E, K, V>, g: int, j: int) bool {
         let n = self.nodes.len();
@@ -3888,7 +3524,6 @@ extend<E, K, V> Model<E, K, V> {
         };
     }
 
-    // `del_rel` from `nodes_del`.
     lemma del_fold(self: &Model<E, K, V>, m1: &Model<E, K, V>, g: int, j: int)
         requires 0 <= g && g < self.nodes.len() && self.nodes[g].h == 0 && 0 <= j && j < self.nodes[g].len
         requires self.nodes[g].keys.len() == self.nodes[g].len && self.nodes[g].off >= 0 && self.nodes[g].off + j < self.gk.len()
@@ -3925,7 +3560,6 @@ extend<E, K, V> Model<E, K, V> {
         self.same_shape_in(m1);
     }
 
-    // The global facts of `del_rel`.
     lemma del_unfold(self: &Model<E, K, V>, m1: &Model<E, K, V>, g: int, j: int)
         requires self.del_rel(m1, g, j)
         ensures self.model_wf() && 0 <= g && g < self.nodes.len() && self.nodes[g].h == 0 && 0 <= j && j < self.nodes[g].len
@@ -3936,7 +3570,6 @@ extend<E, K, V> Model<E, K, V> {
         )
     {}
 
-    // The per-node facts of `del_rel` at node `i`.
     lemma del_get(self: &Model<E, K, V>, m1: &Model<E, K, V>, g: int, j: int, i: int)
         requires self.del_rel(m1, g, j) && 0 <= i && i < self.nodes.len()
         ensures m1.nodes.len() == self.nodes.len()
@@ -3959,7 +3592,6 @@ extend<E, K, V> Model<E, K, V> {
         self.same_shape_at(m1, i);
     }
 
-    // The structure that removal keeps.
     lemma del_shape(self: &Model<E, K, V>, m1: &Model<E, K, V>, g: int, j: int)
         requires self.del_rel(m1, g, j)
         ensures self.model_wf() && 0 <= g && g < self.nodes.len() && self.nodes[g].h == 0 && 0 <= j && j < self.nodes[g].len
@@ -3968,7 +3600,6 @@ extend<E, K, V> Model<E, K, V> {
         self.same_shape_ptrs_pars(m1);
     }
 
-    // `filled` after removing a key of leaf `g`: every node but `z1` (`g` when `g` empties, else `-1`) holds a key.
     lemma del_filled(self: &Model<E, K, V>, m1: &Model<E, K, V>, g: int, j: int, z1: int)
         requires self.del_rel(m1, g, j) && self.filled(-1) && (self.nodes[g].len - 1 >= 1 || z1 == g)
         ensures m1.filled(z1)
@@ -3988,8 +3619,6 @@ extend<E, K, V> Model<E, K, V> {
         m1.fill_of(z1);
     }
 
-    // The range of the child at edge `e` of `i` after offsets and sizes move: node `i` at `moff + di`,
-    // `msz + gi`, the child at `moff + dc`, `msz + gc`, still inside `i`'s.
     lemma range_moved(self: &Model<E, K, V>, m1: &Model<E, K, V>, i: int, e: int, di: int, gi: int, dc: int, gc: int)
         requires 0 <= i && i < self.nodes.len() && 0 <= e && e <= self.nodes[i].len
         requires self.nodes[i].ch.len() == self.nodes[i].len + 1 && self.child_range(i, e)
@@ -4002,8 +3631,6 @@ extend<E, K, V> Model<E, K, V> {
         ensures m1.child_range(i, e)
     {}
 
-    // The step from edge `e < len` of `i` after offsets and sizes move: node `i` by `di`, `gi`, the child
-    // at `e` by `dc`, `gc`, the next one to start one past it, and the key between them at its moved rank.
     lemma step_moved(self: &Model<E, K, V>, m1: &Model<E, K, V>, i: int, e: int, di: int, gi: int, dc: int, gc: int)
         requires 0 <= i && i < self.nodes.len() && 0 <= e && e < self.nodes[i].len
         requires self.nodes[i].ch.len() == self.nodes[i].len + 1 && self.nodes[i].keys.len() == self.nodes[i].len && self.child_next(
@@ -4027,7 +3654,6 @@ extend<E, K, V> Model<E, K, V> {
         m1.step_vals(i, e, c, d, m1.nodes[i].off + m1.nodes[i].sz, self.nodes[i].keys[e]);
     }
 
-    // After that removal: every model sequence has one entry per node, and `gk` one key less.
     lemma del_lens(self: &Model<E, K, V>, m1: &Model<E, K, V>, g: int, j: int)
         requires self.del_rel(m1, g, j)
         ensures m1.gk.len() == self.gk.len() - 1
@@ -4036,7 +3662,6 @@ extend<E, K, V> Model<E, K, V> {
         del_at::<E>(self.gk, self.nodes[g].off + j);
     }
 
-    // After that removal, a node whose range lies before `g`'s keeps its offset and size.
     lemma pos_left_d(self: &Model<E, K, V>, m1: &Model<E, K, V>, g: int, j: int, x: int)
         requires self.del_rel(m1, g, j)
         requires 0 <= x && x < self.nodes.len() && self.nodes[x].off + self.nodes[x].sz < self.nodes[g].off
@@ -4052,7 +3677,6 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // A node whose range lies after `g`'s moves one key down.
     lemma pos_right_d(self: &Model<E, K, V>, m1: &Model<E, K, V>, g: int, j: int, x: int)
         requires self.del_rel(m1, g, j)
         requires 0 <= x && x < self.nodes.len() && self.nodes[x].off > self.nodes[g].off + self.nodes[g].sz
@@ -4069,7 +3693,6 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // A node that holds `g` keeps its offset and holds one key less.
     lemma pos_anc_d(self: &Model<E, K, V>, m1: &Model<E, K, V>, g: int, j: int, x: int)
         requires self.del_rel(m1, g, j)
         requires 0 <= x && x < self.nodes.len() && self.anc(x, g, self.nodes[x].h)
@@ -4084,7 +3707,6 @@ extend<E, K, V> Model<E, K, V> {
         self.anc_range(x, g, self.nodes[x].h);
     }
 
-    // After that removal, another node keeps its slots and keys.
     lemma del_slots_other(self: &Model<E, K, V>, m1: &Model<E, K, V>, g: int, j: int, i: int)
         requires self.del_rel(m1, g, j)
         requires 0 <= i && i < self.nodes.len() && i != g
@@ -4093,7 +3715,6 @@ extend<E, K, V> Model<E, K, V> {
         self.del_get(m1, g, j, i);
     }
 
-    // After that removal, leaf `g` holds one key less.
     lemma del_slots_g(self: &Model<E, K, V>, m1: &Model<E, K, V>, g: int, j: int)
         requires self.del_rel(m1, g, j)
         ensures m1.nodes[g].len == self.nodes[g].len - 1 && 0 <= m1.nodes[g].len && m1.nodes[g].len <= CAPACITY as int && m1.nodes[g].keys == del::<
@@ -4107,7 +3728,6 @@ extend<E, K, V> Model<E, K, V> {
         del_at::<E>(self.nodes[g].keys, j);
     }
 
-    // After that removal, node `i`'s range lies in `gk`.
     lemma del_range(self: &Model<E, K, V>, m1: &Model<E, K, V>, g: int, j: int, i: int)
         requires self.del_rel(m1, g, j)
         requires 0 <= i && i < self.nodes.len()
@@ -4130,7 +3750,6 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // After that removal, leaf `g` holds its keys but key `j`.
     lemma del_leaf_g(self: &Model<E, K, V>, m1: &Model<E, K, V>, g: int, j: int)
         requires self.del_rel(m1, g, j)
         ensures m1.leaf_ok(g)
@@ -4148,7 +3767,6 @@ extend<E, K, V> Model<E, K, V> {
         m1.leaf_intro(g);
     }
 
-    // After that removal, another leaf holds its keys at its moved offset.
     lemma del_leaf_other(self: &Model<E, K, V>, m1: &Model<E, K, V>, g: int, j: int, i: int)
         requires self.del_rel(m1, g, j)
         requires 0 <= i && i < self.nodes.len() && self.nodes[i].h == 0 && i != g
@@ -4165,7 +3783,6 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // `del_leaf_other` for a leaf before `g` (`left`) or after it.
     lemma del_leaf_side(self: &Model<E, K, V>, m1: &Model<E, K, V>, g: int, j: int, i: int, left: bool)
         requires self.del_rel(m1, g, j)
         requires 0 <= i && i < self.nodes.len() && self.nodes[i].h == 0 && i != g
@@ -4202,7 +3819,6 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // After that removal, the child at edge `e` of internal node `i` is linked and in `i`'s range.
     lemma del_child_range(self: &Model<E, K, V>, m1: &Model<E, K, V>, g: int, j: int, i: int, e: int)
         requires self.del_rel(m1, g, j)
         requires 0 <= i && i < self.nodes.len() && self.nodes[i].h > 0 && 0 <= e && e <= self.nodes[i].len
@@ -4237,7 +3853,6 @@ extend<E, K, V> Model<E, K, V> {
         self.link_same(m1, i, e);
     }
 
-    // `del_child_range` for an internal node `i` that holds `g`.
     lemma cr_anc(self: &Model<E, K, V>, m1: &Model<E, K, V>, g: int, j: int, i: int, e: int)
         requires self.del_rel(m1, g, j)
         requires 0 <= i && i < self.nodes.len() && self.nodes[i].h > 0 && 0 <= e && e <= self.nodes[i].len && self.anc(
@@ -4276,7 +3891,6 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // After that removal, the step from edge `e < len` of internal node `i` to the next child holds.
     lemma del_child_step(self: &Model<E, K, V>, m1: &Model<E, K, V>, g: int, j: int, i: int, e: int)
         requires self.del_rel(m1, g, j)
         requires 0 <= i && i < self.nodes.len() && self.nodes[i].h > 0 && 0 <= e && e < self.nodes[i].len
@@ -4306,7 +3920,6 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // `del_child_step` for an internal node `i` before or after `g`.
     lemma cs_side(self: &Model<E, K, V>, m1: &Model<E, K, V>, g: int, j: int, i: int, e: int)
         requires self.del_rel(m1, g, j)
         requires 0 <= i && i < self.nodes.len() && self.nodes[i].h > 0 && 0 <= e && e < self.nodes[i].len && !self.anc(
@@ -4350,7 +3963,6 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // A key of `gk` but the one removed, in the `gk` after: at its rank, or one lower past the removed one.
     lemma del_gk_at(self: &Model<E, K, V>, m1: &Model<E, K, V>, g: int, j: int, s: int)
         requires self.del_rel(m1, g, j) && 0 <= s && s < self.gk.len() && s != self.nodes[g].off + j
         ensures m1.gk.len() == self.gk.len() - 1
@@ -4361,7 +3973,6 @@ extend<E, K, V> Model<E, K, V> {
         del_at::<E>(self.gk, self.nodes[g].off + j);
     }
 
-    // `del_child_step` for an internal node `i` that holds `g`.
     lemma cs_anc(self: &Model<E, K, V>, m1: &Model<E, K, V>, g: int, j: int, i: int, e: int)
         requires self.del_rel(m1, g, j)
         requires 0 <= i && i < self.nodes.len() && self.nodes[i].h > 0 && 0 <= e && e < self.nodes[i].len && self.anc(
@@ -4420,7 +4031,6 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // A key of internal node `i` is no key of leaf `g`: its rank lies outside `g`'s range.
     lemma key_not_leaf(self: &Model<E, K, V>, g: int, j: int, i: int, e: int)
         requires self.model_wf() && 0 <= g && g < self.nodes.len() && self.nodes[g].h == 0 && 0 <= j && j < self.nodes[g].len
         requires 0 <= i && i < self.nodes.len() && self.nodes[i].h > 0 && 0 <= e && e < self.nodes[i].len
@@ -4448,7 +4058,6 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // After that removal, the first `k` edges of internal node `i` are well formed.
     lemma del_edges(self: &Model<E, K, V>, m1: &Model<E, K, V>, g: int, j: int, i: int, k: int)
         requires self.del_rel(m1, g, j)
         requires 0 <= i && i < self.nodes.len() && self.nodes[i].h > 0 && 0 <= k && k <= self.nodes[i].len + 1
@@ -4471,7 +4080,6 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // After that removal, node `i` is well formed.
     lemma del_node(self: &Model<E, K, V>, m1: &Model<E, K, V>, g: int, j: int, i: int)
         requires self.del_rel(m1, g, j)
         requires 0 <= i && i < self.nodes.len()
@@ -4497,7 +4105,6 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // `del_node` for a leaf other than `g`.
     lemma del_node_leaf(self: &Model<E, K, V>, m1: &Model<E, K, V>, g: int, j: int, i: int)
         requires self.del_rel(m1, g, j)
         requires 0 <= i && i < self.nodes.len() && i != g && self.nodes[i].h == 0 && self.model_ok(i) && m1.up_ok(i)
@@ -4512,7 +4119,6 @@ extend<E, K, V> Model<E, K, V> {
         m1.model_intro_leaf(i);
     }
 
-    // `del_node` for an internal node.
     lemma del_node_inner(self: &Model<E, K, V>, m1: &Model<E, K, V>, g: int, j: int, i: int)
         requires self.del_rel(m1, g, j)
         requires 0 <= i && i < self.nodes.len() && self.nodes[i].h > 0 && self.model_ok(i) && m1.up_ok(i)
@@ -4529,7 +4135,6 @@ extend<E, K, V> Model<E, K, V> {
         m1.model_intro_inner(i);
     }
 
-    // After that removal, the first `k` nodes are well formed.
     lemma del_all(self: &Model<E, K, V>, m1: &Model<E, K, V>, g: int, j: int, k: int)
         requires self.del_rel(m1, g, j)
         requires 0 <= k && k <= self.nodes.len()
@@ -4543,7 +4148,6 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // After that removal the model is well formed, its root's range starts at 0 and holds one key less.
     lemma del_model(self: &Model<E, K, V>, m1: &Model<E, K, V>, g: int, j: int)
         requires self.del_rel(m1, g, j)
         requires self.nodes[0].off == 0
@@ -4558,15 +4162,12 @@ extend<E, K, V> Model<E, K, V> {
         self.pos_anc_d(m1, g, j, 0);
     }
 
-    // The keys of children `l` and `r` with key `x` between them, as one run.
     spec fn pk(self: &Model<E, K, V>, l: int, x: E, r: int) Seq<E>
         requires 0 <= l && l < self.nodes.len() && 0 <= r && r < self.nodes.len()
     {
         return self.nodes[l].keys.push(x).concat(self.nodes[r].keys);
     }
 
-    // A well formed pair `l`, `r` of leaf children `k`, `k + 1` of `p`: apart, under `p`, and their keys
-    // with `p`'s key `k` between them one run `s` of `gk` from `l`'s offset to `r`'s end.
     lemma pair_leaves(self: &Model<E, K, V>, p: int, k: int, l: int, r: int, s: Seq<E>)
         requires self.model_wf() && 0 <= p && p < self.nodes.len() && 0 <= k && k < self.nodes[p].len
         requires self.nodes[p].ch.len() == self.nodes[p].len + 1 && self.nodes[p].keys.len() == self.nodes[p].len && l == self.nodes[p].ch[k] && r == self.nodes[p].ch[k + 1]
@@ -4606,13 +4207,11 @@ extend<E, K, V> Model<E, K, V> {
         );
     }
 
-    // `pk` by its definition.
     lemma pk_def(self: &Model<E, K, V>, l: int, x: E, r: int)
         requires 0 <= l && l < self.nodes.len() && 0 <= r && r < self.nodes.len()
         ensures self.pk(l, x, r) == self.nodes[l].keys.push(x).concat(self.nodes[r].keys)
     {}
 
-    // A leaf whose keys `s` are the run of `gk` from its offset `o`, its size their number.
     lemma leaf_vals(self: &Model<E, K, V>, i: int, s: Seq<E>, o: int)
         requires 0 <= i && i < self.nodes.len() && self.nodes[i].len == s.len() && self.nodes[i].keys == s
         requires self.nodes[i].off == o && self.nodes[i].sz == s.len() && 0 <= o && o + s.len() <= self.gk.len()
@@ -4622,33 +4221,28 @@ extend<E, K, V> Model<E, K, V> {
         self.leaf_intro(i);
     }
 
-    // Every node but `x` well formed, from its facts.
     lemma wf_but_intro(self: &Model<E, K, V>, x: int)
         requires forall i in 0..self.nodes.len() { i == x || trigger(self.model_ok(i)) }
         ensures self.wf_but(x)
     {}
 
-    // Node `x` out of the tree from its facts.
     lemma detached_intro(self: &Model<E, K, V>, x: int)
         requires 0 <= x && x < self.nodes.len() && self.nodes[x].par == -1
         requires forall i in 0..self.nodes.len() { i == x || self.nodes[i].par != x }
         ensures self.detached(x)
     {}
 
-    // A well formed node's height and range.
     lemma ok_range(self: &Model<E, K, V>, i: int)
         requires 0 <= i && i < self.nodes.len() && self.model_ok(i)
         ensures 0 <= self.nodes[i].h && self.nodes[i].h <= self.nodes[0].h && 0 <= self.nodes[i].len && self.nodes[i].len <= CAPACITY as int
         ensures 0 <= self.nodes[i].off && 0 <= self.nodes[i].sz && self.nodes[i].off + self.nodes[i].sz <= self.gk.len()
     {}
 
-    // The root's parent link: no parent.
     lemma up_root(self: &Model<E, K, V>, i: int)
         requires i == 0 && 0 < self.nodes.len() && self.nodes[i].par == -1
         ensures self.up_ok(i)
     {}
 
-    // A well formed leaf's keys, its range of `gk`.
     lemma leaf_run(self: &Model<E, K, V>, i: int)
         requires 0 <= i && i < self.nodes.len() && self.model_ok(i) && self.nodes[i].h == 0
         ensures self.nodes[i].sz == self.nodes[i].len && self.nodes[i].keys.len() == self.nodes[i].len && 0 <= self.nodes[i].off && self.nodes[i].off + self.nodes[i].sz <= self.gk.len()
@@ -4660,7 +4254,6 @@ extend<E, K, V> Model<E, K, V> {
         assert self.leaf_keys(i) by {};
     }
 
-    // The root has no parent, and a height.
     lemma root_par(self: &Model<E, K, V>)
         requires self.model_wf() && self.nodes.len() > 0
         ensures self.nodes[0].par == -1 && 0 <= self.nodes[0].h
@@ -4669,7 +4262,6 @@ extend<E, K, V> Model<E, K, V> {
         assert self.up_ok(0) by {};
     }
 
-    // The step from edge `e` of `i` to the next child, from the values of its terms.
     lemma next_vals(self: &Model<E, K, V>, i: int, e: int, c: int, d: int, oc: int, sc: int, t: int, x: E)
         requires 0 <= i && i < self.nodes.len() && 0 <= e && e < self.nodes[i].len
         requires self.nodes[i].ch.len() == self.nodes[i].len + 1 && self.nodes[i].keys.len() == self.nodes[i].len && self.nodes[i].ch[e] == c && self.nodes[i].ch[e + 1] == d
@@ -4679,14 +4271,11 @@ extend<E, K, V> Model<E, K, V> {
         ensures self.child_next(i, e) && self.child_step(i, e)
     {}
 
-    // An edge whose link, range and step hold is well formed.
-    // `model_wf` from every node's `model_ok`.
     lemma wf_of_oks(self: &Model<E, K, V>)
         requires forall i in 0..self.nodes.len() { trigger(self.model_ok(i)) }
         ensures self.model_wf()
     {}
 
-    // The child and edge counts of internal nodes `l` and `r`, of a well formed model.
     lemma kid_lens(self: &Model<E, K, V>, l: int, r: int)
         requires self.model_wf() && 0 <= l && l < self.nodes.len() && 0 <= r && r < self.nodes.len() && self.nodes[l].h > 0 && self.nodes[r].h > 0
         ensures self.nodes[l].ch.len() == self.nodes[l].len + 1 && self.nodes[l].edge.len() == self.nodes[l].len + 1
@@ -4695,7 +4284,6 @@ extend<E, K, V> Model<E, K, V> {
         assert self.model_ok(l) && self.model_ok(r) by {};
     }
 
-    // Node `i`'s parent and edge index, of a well formed model: the root's none, another's within its parent.
     lemma par_range(self: &Model<E, K, V>, i: int)
         requires self.model_wf() && 0 <= i && i < self.nodes.len()
         ensures i == 0 && self.nodes[i].par == -1 || i != 0 && 0 <= self.nodes[i].par && self.nodes[i].par < self.nodes.len() && 0 <= self.nodes[i].pidx && self.nodes[i].pidx < self.nodes[self.nodes[i].par].ch.len()
@@ -4704,7 +4292,6 @@ extend<E, K, V> Model<E, K, V> {
         assert self.model_ok(i) by {};
     }
 
-    // Node `p`'s parent, of a well formed model: neither of nodes `l` and `r` one level below `p`.
     lemma par_not_kid(self: &Model<E, K, V>, p: int, l: int, r: int)
         requires self.model_wf() && 0 <= p && p < self.nodes.len() && 0 <= l && l < self.nodes.len() && 0 <= r && r < self.nodes.len()
         requires self.nodes[l].h == self.nodes[p].h - 1 && self.nodes[r].h == self.nodes[p].h - 1
@@ -4713,7 +4300,6 @@ extend<E, K, V> Model<E, K, V> {
         self.par_range(p);
     }
 
-    // Node `i`'s key count, of a well formed model.
     lemma keys_len(self: &Model<E, K, V>, i: int)
         requires self.model_wf() && 0 <= i && i < self.nodes.len()
         ensures self.nodes[i].keys.len() == self.nodes[i].len && 0 <= self.nodes[i].len && self.nodes[i].len <= CAPACITY as int && self.nodes[i].h >= 0
@@ -4728,14 +4314,12 @@ extend<E, K, V> Model<E, K, V> {
         ensures self.child_ok(i, e)
     {}
 
-    // The last edge's step holds.
     lemma step_last(self: &Model<E, K, V>, i: int, e: int)
         requires 0 <= i && i < self.nodes.len() && 0 <= self.nodes[i].len && e == self.nodes[i].len
         requires self.nodes[i].ch.len() == self.nodes[i].len + 1 && self.nodes[i].keys.len() == self.nodes[i].len
         ensures self.child_step(i, e)
     {}
 
-    // Leaf `s` of `self` as leaf `i` of `m1`, with its fields and the same keys.
     lemma leaf_same(self: &Model<E, K, V>, m1: &Model<E, K, V>, s: int, i: int)
         requires 0 <= s && s < self.nodes.len() && 0 <= i && i < m1.nodes.len()
         requires self.model_ok(s) && self.nodes[s].h == 0 && m1.gk == self.gk && m1.nodes[i].len == self.nodes[s].len && m1.nodes[i].keys == self.nodes[s].keys
@@ -4747,7 +4331,6 @@ extend<E, K, V> Model<E, K, V> {
         m1.leaf_intro(i);
     }
 
-    // Leaf `s` of `self` as leaf `i` of `m1`, with its fields and the same keys, and pair `x` pushed on `gk`.
     lemma leaf_push(self: &Model<E, K, V>, m1: &Model<E, K, V>, s: int, i: int, x: E)
         requires 0 <= s && s < self.nodes.len() && 0 <= i && i < m1.nodes.len()
         requires self.model_ok(s) && self.nodes[s].h == 0 && m1.gk == self.gk.push(x) && m1.nodes[i].len == self.nodes[s].len && m1.nodes[i].keys == self.nodes[s].keys
@@ -4759,8 +4342,6 @@ extend<E, K, V> Model<E, K, V> {
         m1.leaf_intro(i);
     }
 
-    // A node of `self` well formed is so in `m1`, which has `self`'s nodes, heights and keys, and the node's
-    // and its children's fields, and its parent link holds in `m1` (`up_ok`), with any parent and edge index.
     lemma ok_up(self: &Model<E, K, V>, m1: &Model<E, K, V>, i: int)
         requires 0 <= i && i < self.nodes.len() && self.model_ok(i) && m1.up_ok(i)
         requires self.same_ptrs_hs(m1) && m1.gk == self.gk
@@ -4784,7 +4365,6 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // `ok_kept` for the first `q` edges of internal node `i`.
     lemma kept_edges(self: &Model<E, K, V>, m1: &Model<E, K, V>, i: int, q: int)
         requires 0 <= i && i < self.nodes.len() && self.inner_ok(i) && 0 <= q && q <= self.nodes[i].len + 1
         requires self.same_ptrs_hs(m1) && m1.gk == self.gk
@@ -4838,7 +4418,6 @@ extend<E, K, V> Model<E, K, V> {
         return nd;
     }
 
-    // The first `k` nodes once node `n - 1` moves to `x`.
     @opaque
     spec fn nodes_drop(self: &Model<E, K, V>, x: int, n: int, k: int) Seq<NodeModel<E, K, V>>
         requires n == self.nodes.len() && 0 < x && x < n && 0 <= k && k <= n - 1
@@ -4885,8 +4464,6 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // Whether `m1` is `self` without node `x != 0`, whose place the last node takes: each index `n - 1`
-    // in a parent or a child list becomes `x` (`ren`).
     @opaque
     spec fn drop_rel(self: &Model<E, K, V>, m1: &Model<E, K, V>, x: int) bool {
         let n = self.nodes.len();
@@ -4910,7 +4487,6 @@ extend<E, K, V> Model<E, K, V> {
         };
     }
 
-    // That relation's facts at new node `i`, the old node `s`.
     lemma drop_get(self: &Model<E, K, V>, m1: &Model<E, K, V>, x: int, i: int, s: int)
         requires self.drop_rel(m1, x) && 0 <= i && i < self.nodes.len() - 1 && s == src(i, x, self.nodes.len())
         ensures 0 < x && x < self.nodes.len() && m1.nodes.len() == self.nodes.len() - 1 && m1.gk == self.gk
@@ -4925,19 +4501,16 @@ extend<E, K, V> Model<E, K, V> {
         )
     {}
 
-    // Whether node `x` is out of the tree: no parent, and no node's parent.
     spec fn detached(self: &Model<E, K, V>, x: int) bool {
         return 0 <= x && x < self.nodes.len() && self.nodes[x].par == -1 && forall i in 0..self.nodes.len() {
             i == x || self.nodes[i].par != x
         };
     }
 
-    // Whether every node but `x` is well formed.
     spec fn wf_but(self: &Model<E, K, V>, x: int) bool {
         return forall i in 0..self.nodes.len() { i == x || trigger(self.model_ok(i)) };
     }
 
-    // After that drop, the parent link of new node `i` holds.
     lemma drop_up(self: &Model<E, K, V>, m1: &Model<E, K, V>, x: int, i: int)
         requires self.drop_rel(m1, x) && self.wf_but(x) && self.detached(x) && 0 <= i && i < self.nodes.len() - 1
         ensures m1.up_ok(i)
@@ -4963,7 +4536,6 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // After that drop, edge `e` of new node `i`, internal, is well formed.
     lemma drop_edge(self: &Model<E, K, V>, m1: &Model<E, K, V>, x: int, i: int, e: int)
         requires self.drop_rel(m1, x) && self.wf_but(x) && self.detached(x) && 0 <= i && i < self.nodes.len() - 1
         requires self.nodes[src(i, x, self.nodes.len())].h > 0 && 0 <= e && e <= self.nodes[src(i, x, self.nodes.len())].len
@@ -5020,7 +4592,6 @@ extend<E, K, V> Model<E, K, V> {
         m1.ok_parts(i, e);
     }
 
-    // After that drop, the first `q` edges of new node `i`, internal, are well formed.
     lemma drop_edges(self: &Model<E, K, V>, m1: &Model<E, K, V>, x: int, i: int, q: int)
         requires self.drop_rel(m1, x) && self.wf_but(x) && self.detached(x) && 0 <= i && i < self.nodes.len() - 1
         requires self.nodes[src(i, x, self.nodes.len())].h > 0 && 0 <= q && q <= self.nodes[src(i, x, self.nodes.len())].len + 1
@@ -5036,7 +4607,6 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // After that drop, new node `i` is well formed.
     lemma drop_ok(self: &Model<E, K, V>, m1: &Model<E, K, V>, x: int, i: int)
         requires self.drop_rel(m1, x) && self.wf_but(x) && self.detached(x) && 0 <= i && i < self.nodes.len() - 1
         ensures m1.model_ok(i)
@@ -5058,7 +4628,6 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // After that drop, the first `q` nodes are well formed.
     lemma drop_all(self: &Model<E, K, V>, m1: &Model<E, K, V>, x: int, q: int)
         requires self.drop_rel(m1, x) && self.wf_but(x) && self.detached(x) && 0 <= q && q <= self.nodes.len() - 1
         ensures forall i in 0..q { trigger(m1.model_ok(i)) }
@@ -5070,7 +4639,6 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // After that drop the model is well formed, with the root's range and the same keys.
     lemma drop_wf(self: &Model<E, K, V>, m1: &Model<E, K, V>, x: int)
         requires self.drop_rel(m1, x) && self.wf_but(x) && self.detached(x)
         ensures m1.model_wf() && m1.nodes.len() == self.nodes.len() - 1 && m1.gk == self.gk
@@ -5081,7 +4649,6 @@ extend<E, K, V> Model<E, K, V> {
         assert m1.model_wf() by {};
     }
 
-    // The model of that drop from `nodes_drop`.
     lemma drop_mk(self: &Model<E, K, V>, m1: &Model<E, K, V>, x: int)
         requires 0 < x && x < self.nodes.len()
         requires m1.nodes == self.nodes_drop(x, self.nodes.len(), self.nodes.len() - 1) && m1.gk == self.gk
@@ -5119,7 +4686,6 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // The guard of a merge of child `k + 1` of node `p` into child `k`.
     spec fn mg_g(self: &Model<E, K, V>, p: int, k: int) bool {
         let n = self.nodes.len();
         if p < 0 || p >= n || k < 0 || k >= self.nodes[p].len || self.nodes[p].ch.len() != self.nodes[p].len + 1 {
@@ -5220,7 +4786,6 @@ extend<E, K, V> Model<E, K, V> {
         return nd;
     }
 
-    // The first `q` nodes after merging child `k + 1` of node `p` into child `k`.
     @opaque
     spec fn nodes_mg(self: &Model<E, K, V>, p: int, k: int, q: int) Seq<NodeModel<E, K, V>>
         requires self.mg_g(p, k) && 0 <= q && q <= self.nodes.len()
@@ -5278,9 +4843,6 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // Whether `m1` is `self` with child `r` (edge `k + 1` of node `p`) merged into its left sibling `l`
-    // (edge `k`) through `p`'s key `k`: `l` takes that key and `r`'s keys (`pk`) and edges, `p` loses key
-    // `k` and edge `k + 1`, and `r` is out of the tree (`detached`).
     @opaque
     spec fn mg_rel(self: &Model<E, K, V>, m1: &Model<E, K, V>, p: int, k: int) bool {
         let n = self.nodes.len();
@@ -5339,7 +4901,6 @@ extend<E, K, V> Model<E, K, V> {
         ensures self.mg_rel(m1, p, k)
     {}
 
-    // `mg_rel` from `nodes_mg`.
     lemma mg_intro(self: &Model<E, K, V>, m1: &Model<E, K, V>, p: int, k: int)
         requires self.model_wf() && self.mg_g(p, k) && self.nodes[p].h > 0
         requires self.pk(self.nodes[p].ch[k], self.nodes[p].keys[k], self.nodes[p].ch[k + 1]).len() <= CAPACITY as int
@@ -5382,7 +4943,6 @@ extend<E, K, V> Model<E, K, V> {
         self.mg_rel_in(m1, p, k);
     }
 
-    // The nodes of `mg_rel`.
     lemma mg_in(self: &Model<E, K, V>, m1: &Model<E, K, V>, p: int, k: int)
         requires self.mg_rel(m1, p, k)
         ensures self.model_wf() && self.mg_g(p, k) && 0 <= p && p < self.nodes.len() && 0 <= k && k < self.nodes[p].len && self.nodes[p].h > 0
@@ -5391,7 +4951,6 @@ extend<E, K, V> Model<E, K, V> {
         ensures self.same_ptrs_hs(m1) && m1.nodes.len() == self.nodes.len() && m1.gk == self.gk
     {}
 
-    // The nodes and heights of `mg_rel`'s model.
     lemma mg_nodes(self: &Model<E, K, V>, m1: &Model<E, K, V>, p: int, k: int)
         requires self.mg_rel(m1, p, k)
         ensures self.same_ptrs_hs(m1) && self.same_ptrs(m1) && m1.nodes.len() == self.nodes.len() && m1.gk == self.gk
@@ -5399,7 +4958,6 @@ extend<E, K, V> Model<E, K, V> {
         self.same_ptrs_hs_ptrs(m1);
     }
 
-    // The per-node facts of `mg_rel` at node `i`.
     lemma mg_get(self: &Model<E, K, V>, m1: &Model<E, K, V>, p: int, k: int, i: int)
         requires self.mg_rel(m1, p, k) && 0 <= i && i < self.nodes.len()
         ensures m1.nodes.len() == self.nodes.len() && m1.gk == self.gk
@@ -5421,7 +4979,6 @@ extend<E, K, V> Model<E, K, V> {
         self.same_ptrs_hs_at(m1, i);
     }
 
-    // The facts of `mg_rel`, for its nodes `l`, `r`, `p` and run `s`.
     lemma mg_open(self: &Model<E, K, V>, m1: &Model<E, K, V>, p: int, k: int, l: int, r: int, s: Seq<E>)
         requires self.mg_rel(m1, p, k)
         requires 0 <= p && p < self.nodes.len() && 0 <= k && k < self.nodes[p].len && self.nodes[p].ch.len() == self.nodes[p].len + 1
@@ -5450,7 +5007,6 @@ extend<E, K, V> Model<E, K, V> {
         self.mg_get(m1, p, k, 0);
     }
 
-    // That merge's parent and edge index of node `i`.
     lemma mg_link(self: &Model<E, K, V>, m1: &Model<E, K, V>, p: int, k: int, i: int)
         requires self.mg_rel(m1, p, k) && 0 <= i && i < self.nodes.len()
         ensures 0 <= p && p < self.nodes.len() && 0 <= k && k < self.nodes[p].len && self.nodes[p].ch.len() == self.nodes[p].len + 1
@@ -5470,8 +5026,6 @@ extend<E, K, V> Model<E, K, V> {
         self.mg_get(m1, p, k, i);
     }
 
-    // After that merge, node `i`'s parent link: the same (not under `r`), or under `l` past its old edges
-    // (a child of `r`, `r` internal), or one edge lower under `p` (after edge `k + 1`).
     lemma mg_pos(self: &Model<E, K, V>, m1: &Model<E, K, V>, p: int, k: int, i: int)
         requires self.mg_rel(m1, p, k) && 0 <= i && i < self.nodes.len() && i != self.nodes[p].ch[k + 1]
         ensures m1.nodes[i].par == self.nodes[i].par && m1.nodes[i].pidx == self.nodes[i].pidx && self.nodes[i].par != self.nodes[p].ch[k + 1] || self.nodes[i].par == self.nodes[p].ch[k + 1] && self.nodes[self.nodes[p].ch[k + 1]].h > 0 && m1.nodes[i].par == self.nodes[p].ch[k] && self.nodes[self.nodes[p].ch[k]].len + 1 <= m1.nodes[i].pidx && m1.nodes[i].pidx < self.nodes[self.nodes[p].ch[k]].len + self.nodes[self.nodes[p].ch[k + 1]].len + 2 || self.nodes[i].par == p && m1.nodes[i].par == p && k + 1 <= m1.nodes[i].pidx && m1.nodes[i].pidx < self.nodes[p].len
@@ -5503,7 +5057,6 @@ extend<E, K, V> Model<E, K, V> {
         );
     }
 
-    // A parent index `q != x` of `self` after node `x` goes (`drop_rel`, `ren`): the same node.
     lemma drop_par(self: &Model<E, K, V>, m1: &Model<E, K, V>, x: int, q: int)
         requires self.drop_rel(m1, x) && q != x
         ensures m1.mparent(ren(q, x, self.nodes.len())) == self.mparent(q)
@@ -5517,8 +5070,6 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // A well formed pair `l`, `r` of children `k`, `k + 1` of `p`, at any height: apart, under `p`, one
-    // after the other with `p`'s key `k` between them.
     lemma pair_of(self: &Model<E, K, V>, p: int, k: int, l: int, r: int)
         requires self.model_wf() && 0 <= p && p < self.nodes.len() && 0 <= k && k < self.nodes[p].len && self.nodes[p].h > 0
         requires self.nodes[p].ch.len() == self.nodes[p].len + 1 && self.nodes[p].keys.len() == self.nodes[p].len && l == self.nodes[p].ch[k] && r == self.nodes[p].ch[k + 1]
@@ -5544,7 +5095,6 @@ extend<E, K, V> Model<E, K, V> {
         self.root_par();
     }
 
-    // The run of `l`'s keys, `x`, `r`'s keys, element by element.
     lemma pk_at(self: &Model<E, K, V>, l: int, x: E, r: int, s: Seq<E>)
         requires 0 <= l && l < self.nodes.len() && 0 <= r && r < self.nodes.len() && s == self.pk(l, x, r)
         ensures s.len() == self.nodes[l].keys.len() + 1 + self.nodes[r].keys.len() && s[self.nodes[l].keys.len()] == x
@@ -5555,7 +5105,6 @@ extend<E, K, V> Model<E, K, V> {
         run3_at::<E>(self.nodes[l].keys, x, self.nodes[r].keys, s);
     }
 
-    // Element `q` of that run: in `l`'s keys, the key between, in `r`'s keys.
     lemma pk_lo(self: &Model<E, K, V>, l: int, x: E, r: int, s: Seq<E>, q: int)
         requires 0 <= l && l < self.nodes.len() && 0 <= r && r < self.nodes.len() && s == self.pk(l, x, r) && 0 <= q && q < self.nodes[l].keys.len()
         ensures s[q] == self.nodes[l].keys[q]
@@ -5578,7 +5127,6 @@ extend<E, K, V> Model<E, K, V> {
         self.pk_at(l, x, r, s);
     }
 
-    // After that merge, a child `i` of `r` hangs from `l`, past `l`'s edges.
     lemma mg_up_r(self: &Model<E, K, V>, m1: &Model<E, K, V>, p: int, k: int, i: int)
         requires self.mg_rel(m1, p, k) && 0 < i && i < self.nodes.len() && i != self.nodes[p].ch[k + 1] && self.nodes[i].par == self.nodes[p].ch[k + 1]
         ensures m1.up_ok(i)
@@ -5604,7 +5152,6 @@ extend<E, K, V> Model<E, K, V> {
         m1.up_intro(i);
     }
 
-    // After that merge, a child `i` of `p` but `r` hangs from `p`, one edge lower past edge `k + 1`.
     lemma mg_up_p(self: &Model<E, K, V>, m1: &Model<E, K, V>, p: int, k: int, i: int)
         requires self.mg_rel(m1, p, k) && 0 < i && i < self.nodes.len() && i != self.nodes[p].ch[k + 1] && self.nodes[i].par == p
         ensures m1.up_ok(i)
@@ -5631,7 +5178,6 @@ extend<E, K, V> Model<E, K, V> {
         m1.up_intro(i);
     }
 
-    // After that merge, a node but `r` whose parent is neither `p` nor `r` keeps its link.
     lemma mg_up_o(self: &Model<E, K, V>, m1: &Model<E, K, V>, p: int, k: int, i: int)
         requires self.mg_rel(m1, p, k) && 0 <= i && i < self.nodes.len() && i != self.nodes[p].ch[k + 1]
         requires self.nodes[i].par != p && self.nodes[i].par != self.nodes[p].ch[k + 1]
@@ -5663,7 +5209,6 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // After that merge, every node but `r` keeps a parent link.
     lemma mg_up(self: &Model<E, K, V>, m1: &Model<E, K, V>, p: int, k: int, i: int)
         requires self.mg_rel(m1, p, k) && 0 <= i && i < self.nodes.len() && i != self.nodes[p].ch[k + 1]
         ensures m1.up_ok(i)
@@ -5683,7 +5228,6 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // After that merge, edge `e < k` of `p` is as it was.
     lemma mg_pe_lo(self: &Model<E, K, V>, m1: &Model<E, K, V>, p: int, k: int, e: int)
         requires self.mg_rel(m1, p, k) && 0 <= e && e < k
         ensures m1.nodes[p].ch.len() == m1.nodes[p].len + 1 && m1.nodes[p].edge.len() == m1.nodes[p].len + 1 && m1.nodes[p].keys.len() == m1.nodes[p].len
@@ -5733,7 +5277,6 @@ extend<E, K, V> Model<E, K, V> {
         );
     }
 
-    // After that merge, edge `k` of `p` leads to `l`, which ends where `r` did.
     lemma mg_pe_k(self: &Model<E, K, V>, m1: &Model<E, K, V>, p: int, k: int)
         requires self.mg_rel(m1, p, k)
         ensures m1.nodes[p].ch.len() == m1.nodes[p].len + 1 && m1.nodes[p].edge.len() == m1.nodes[p].len + 1 && m1.nodes[p].keys.len() == m1.nodes[p].len
@@ -5778,7 +5321,6 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // After that merge, edge `e > k` of `p` is its edge `e + 1` before.
     lemma mg_pe_hi(self: &Model<E, K, V>, m1: &Model<E, K, V>, p: int, k: int, e: int)
         requires self.mg_rel(m1, p, k) && k < e && e < self.nodes[p].len
         ensures m1.nodes[p].ch.len() == m1.nodes[p].len + 1 && m1.nodes[p].edge.len() == m1.nodes[p].len + 1 && m1.nodes[p].keys.len() == m1.nodes[p].len
@@ -5834,7 +5376,6 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // After that merge, the first `q` edges of `p` are well formed.
     lemma mg_pes(self: &Model<E, K, V>, m1: &Model<E, K, V>, p: int, k: int, q: int)
         requires self.mg_rel(m1, p, k) && 0 <= q && q <= self.nodes[p].len
         ensures m1.nodes[p].ch.len() == m1.nodes[p].len + 1 && m1.nodes[p].edge.len() == m1.nodes[p].len + 1 && m1.nodes[p].keys.len() == m1.nodes[p].len
@@ -5854,7 +5395,6 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // After that merge, node `p` is well formed: one key and one edge less.
     lemma mg_p(self: &Model<E, K, V>, m1: &Model<E, K, V>, p: int, k: int)
         requires self.mg_rel(m1, p, k)
         ensures m1.model_ok(p) && m1.nodes[p].len == self.nodes[p].len - 1
@@ -5872,7 +5412,6 @@ extend<E, K, V> Model<E, K, V> {
         m1.model_intro_inner(p);
     }
 
-    // After that merge, leaf `l` holds the run of `l`'s keys, `p`'s key `k` and `r`'s keys.
     lemma mg_lf(self: &Model<E, K, V>, m1: &Model<E, K, V>, p: int, k: int)
         requires self.mg_rel(m1, p, k) && self.nodes[self.nodes[p].ch[k]].h == 0
         ensures m1.model_ok(self.nodes[p].ch[k])
@@ -5890,7 +5429,6 @@ extend<E, K, V> Model<E, K, V> {
         m1.model_intro_leaf(l);
     }
 
-    // After that merge, edge `e <= ln` of internal `l` links the same child.
     lemma mg_le_lnk(self: &Model<E, K, V>, m1: &Model<E, K, V>, p: int, k: int, e: int)
         requires self.mg_rel(m1, p, k) && self.nodes[self.nodes[p].ch[k]].h > 0 && 0 <= e && e <= self.nodes[self.nodes[p].ch[k]].len
         ensures m1.nodes[self.nodes[p].ch[k]].ch.len() == m1.nodes[self.nodes[p].ch[k]].len + 1 && m1.nodes[self.nodes[p].ch[k]].edge.len() == m1.nodes[self.nodes[p].ch[k]].len + 1
@@ -5919,7 +5457,6 @@ extend<E, K, V> Model<E, K, V> {
         m1.link_intro(l, e, c, self.nodes[l].edge[e]);
     }
 
-    // After that merge, edge `e <= ln` of internal `l` keeps its range; edge `ln` now steps to `r`'s first.
     lemma mg_le_lo(self: &Model<E, K, V>, m1: &Model<E, K, V>, p: int, k: int, e: int)
         requires self.mg_rel(m1, p, k) && self.nodes[self.nodes[p].ch[k]].h > 0 && 0 <= e && e <= self.nodes[self.nodes[p].ch[k]].len
         ensures m1.nodes[self.nodes[p].ch[k]].ch.len() == m1.nodes[self.nodes[p].ch[k]].len + 1 && m1.nodes[self.nodes[p].ch[k]].edge.len() == m1.nodes[self.nodes[p].ch[k]].len + 1
@@ -5968,8 +5505,6 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // The last child `c` of internal `l` and the first `d` of internal `r` of a pair (`pair_of`): `c`
-    // ends where `l` does, `d` starts where `r` does.
     lemma pair_mid(self: &Model<E, K, V>, p: int, k: int, l: int, r: int)
         requires self.model_wf() && 0 <= p && p < self.nodes.len() && 0 <= k && k < self.nodes[p].len && self.nodes[p].h > 1
         requires self.nodes[p].ch.len() == self.nodes[p].len + 1 && self.nodes[p].keys.len() == self.nodes[p].len && l == self.nodes[p].ch[k] && r == self.nodes[p].ch[k + 1]
@@ -5990,7 +5525,6 @@ extend<E, K, V> Model<E, K, V> {
         self.range_of(r, 0);
     }
 
-    // After that merge, edge `ln` of internal `l` steps over `p`'s key `k` to `r`'s first child.
     lemma mg_le_mid(self: &Model<E, K, V>, m1: &Model<E, K, V>, p: int, k: int)
         requires self.mg_rel(m1, p, k) && self.nodes[self.nodes[p].ch[k]].h > 0
         ensures m1.nodes[self.nodes[p].ch[k]].ch.len() == m1.nodes[self.nodes[p].ch[k]].len + 1 && m1.nodes[self.nodes[p].ch[k]].keys.len() == m1.nodes[self.nodes[p].ch[k]].len
@@ -6023,7 +5557,6 @@ extend<E, K, V> Model<E, K, V> {
         );
     }
 
-    // After that merge, edge `ln + 1 + j` of internal `l` links `r`'s child `j`.
     lemma mg_le_hnk(self: &Model<E, K, V>, m1: &Model<E, K, V>, p: int, k: int, j: int)
         requires self.mg_rel(m1, p, k) && self.nodes[self.nodes[p].ch[k]].h > 0 && 0 <= j && j <= self.nodes[self.nodes[p].ch[k + 1]].len
         ensures m1.nodes[self.nodes[p].ch[k]].ch.len() == m1.nodes[self.nodes[p].ch[k]].len + 1 && m1.nodes[self.nodes[p].ch[k]].edge.len() == m1.nodes[self.nodes[p].ch[k]].len + 1
@@ -6053,7 +5586,6 @@ extend<E, K, V> Model<E, K, V> {
         m1.link_intro(l, e, c, self.nodes[r].edge[j]);
     }
 
-    // After that merge, edge `ln + 1 + j` of internal `l` is `r`'s edge `j`: its range and step.
     lemma mg_le_hi(self: &Model<E, K, V>, m1: &Model<E, K, V>, p: int, k: int, j: int)
         requires self.mg_rel(m1, p, k) && self.nodes[self.nodes[p].ch[k]].h > 0 && 0 <= j && j <= self.nodes[self.nodes[p].ch[k + 1]].len
         ensures m1.nodes[self.nodes[p].ch[k]].ch.len() == m1.nodes[self.nodes[p].ch[k]].len + 1 && m1.nodes[self.nodes[p].ch[k]].edge.len() == m1.nodes[self.nodes[p].ch[k]].len + 1
@@ -6084,7 +5616,6 @@ extend<E, K, V> Model<E, K, V> {
         m1.range_vals(l, e, c, self.nodes[l].off, sz, self.nodes[c].off, self.nodes[c].sz, s.len());
     }
 
-    // After that merge, the step from edge `ln + 1 + j` of internal `l`: `r`'s step from edge `j`.
     lemma mg_le_hs(self: &Model<E, K, V>, m1: &Model<E, K, V>, p: int, k: int, j: int)
         requires self.mg_rel(m1, p, k) && self.nodes[self.nodes[p].ch[k]].h > 0 && 0 <= j && j <= self.nodes[self.nodes[p].ch[k + 1]].len
         ensures m1.nodes[self.nodes[p].ch[k]].ch.len() == m1.nodes[self.nodes[p].ch[k]].len + 1 && m1.nodes[self.nodes[p].ch[k]].keys.len() == m1.nodes[self.nodes[p].ch[k]].len
@@ -6126,7 +5657,6 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // After that merge, the first `q` edges of internal `l` are well formed.
     lemma mg_les(self: &Model<E, K, V>, m1: &Model<E, K, V>, p: int, k: int, q: int)
         requires self.mg_rel(m1, p, k) && self.nodes[self.nodes[p].ch[k]].h > 0 && 0 <= q && q <= m1.nodes[self.nodes[p].ch[k]].len + 1
         ensures m1.nodes[self.nodes[p].ch[k]].ch.len() == m1.nodes[self.nodes[p].ch[k]].len + 1 && m1.nodes[self.nodes[p].ch[k]].edge.len() == m1.nodes[self.nodes[p].ch[k]].len + 1
@@ -6160,7 +5690,6 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // After that merge, internal `l` is well formed with all the edges of `l` and `r`.
     lemma mg_li(self: &Model<E, K, V>, m1: &Model<E, K, V>, p: int, k: int)
         requires self.mg_rel(m1, p, k) && self.nodes[self.nodes[p].ch[k]].h > 0
         ensures m1.model_ok(self.nodes[p].ch[k])
@@ -6180,7 +5709,6 @@ extend<E, K, V> Model<E, K, V> {
         m1.model_intro_inner(l);
     }
 
-    // After that merge, the first `q` children of a node `i` but `p`, `l`, `r` keep their fields.
     lemma mg_kids(self: &Model<E, K, V>, m1: &Model<E, K, V>, p: int, k: int, i: int, q: int)
         requires self.mg_rel(m1, p, k) && 0 <= i && i < self.nodes.len() && i != p && i != self.nodes[p].ch[k + 1] && self.inner_ok(
             i,
@@ -6197,7 +5725,6 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // `mg_kids` at edge `e`.
     lemma mg_kid(self: &Model<E, K, V>, m1: &Model<E, K, V>, p: int, k: int, i: int, e: int)
         requires self.mg_rel(m1, p, k) && 0 <= i && i < self.nodes.len() && i != p && i != self.nodes[p].ch[k + 1] && self.inner_ok(
             i,
@@ -6217,8 +5744,6 @@ extend<E, K, V> Model<E, K, V> {
         mgp_o(i, e, c, p, k, r, l, self.nodes[l].len);
     }
 
-    // After that merge, a node but `p`, `l` and `r` is well formed: its fields and its children's are the
-    // same, and its parent link holds (`mg_up`).
     lemma mg_other(self: &Model<E, K, V>, m1: &Model<E, K, V>, p: int, k: int, i: int)
         requires self.mg_rel(m1, p, k) && 0 <= i && i < self.nodes.len()
         requires i != p && i != self.nodes[p].ch[k] && i != self.nodes[p].ch[k + 1]
@@ -6239,7 +5764,6 @@ extend<E, K, V> Model<E, K, V> {
         self.ok_up(m1, i);
     }
 
-    // After that merge, node `i` but `r` is well formed.
     lemma mg_node(self: &Model<E, K, V>, m1: &Model<E, K, V>, p: int, k: int, i: int)
         requires self.mg_rel(m1, p, k) && 0 <= i && i < self.nodes.len() && i != self.nodes[p].ch[k + 1]
         ensures m1.model_ok(i)
@@ -6259,7 +5783,6 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // After that merge, the first `q` nodes but `r` are well formed.
     lemma mg_all(self: &Model<E, K, V>, m1: &Model<E, K, V>, p: int, k: int, x: int, q: int)
         requires self.mg_rel(m1, p, k) && 0 <= q && q <= self.nodes.len() && 0 <= p && p < self.nodes.len()
         requires 0 <= k && k + 1 < self.nodes[p].ch.len() && x == self.nodes[p].ch[k + 1]
@@ -6275,7 +5798,6 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // After that merge, `r` is out of the tree: no parent, and no node's parent.
     lemma mg_detached(self: &Model<E, K, V>, m1: &Model<E, K, V>, p: int, k: int)
         requires self.mg_rel(m1, p, k)
         ensures m1.detached(self.nodes[p].ch[k + 1])
@@ -6292,7 +5814,6 @@ extend<E, K, V> Model<E, K, V> {
         m1.detached_intro(r);
     }
 
-    // After that merge, no node of the first `q` has parent `r`.
     lemma mg_off(self: &Model<E, K, V>, m1: &Model<E, K, V>, p: int, k: int, q: int)
         requires self.mg_rel(m1, p, k) && 0 <= q && q <= self.nodes.len()
         ensures forall i in 0..q { i == self.nodes[p].ch[k + 1] || m1.nodes[i].par != self.nodes[p].ch[k + 1] }
@@ -6316,8 +5837,6 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // After that merge the model is well formed but for `r`, which is out of the tree, with the root's
-    // range and the same keys.
     lemma mg_wf(self: &Model<E, K, V>, m1: &Model<E, K, V>, p: int, k: int)
         requires self.mg_rel(m1, p, k)
         ensures m1.wf_but(self.nodes[p].ch[k + 1])
@@ -6337,9 +5856,6 @@ extend<E, K, V> Model<E, K, V> {
         self.mg_get(m1, p, k, 0);
     }
 
-    // A node of `self` well formed is so in `m1` with its fields, its children's, and its parent link in
-    // `m1` (`up_ok`), when `m1`'s root may be lower: its height and its children's are the same and at
-    // most the root's.
     lemma ok_gen(self: &Model<E, K, V>, m1: &Model<E, K, V>, i: int)
         requires 0 <= i && i < self.nodes.len() && self.model_ok(i) && m1.up_ok(i)
         requires m1.nodes.len() == self.nodes.len() && m1.gk == self.gk && m1.nodes[i].h == self.nodes[i].h && self.nodes[i].h <= m1.nodes[0].h
@@ -6359,7 +5875,6 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // Whether child `e` of `i` has in `m1` its node, height, range, parent and edge index.
     spec fn kid_same(self: &Model<E, K, V>, m1: &Model<E, K, V>, i: int, e: int) bool {
         if i < 0 || i >= self.nodes.len() || e < 0 || e >= self.nodes[i].ch.len() {
             return true;
@@ -6368,7 +5883,6 @@ extend<E, K, V> Model<E, K, V> {
         return c < 0 || c >= self.nodes.len() || c < m1.nodes.len() && m1.nodes[c].ptr == self.nodes[c].ptr && m1.nodes[c].h == self.nodes[c].h && m1.nodes[c].off == self.nodes[c].off && m1.nodes[c].sz == self.nodes[c].sz && m1.nodes[c].par == self.nodes[c].par && m1.nodes[c].pidx == self.nodes[c].pidx;
     }
 
-    // `ok_gen` for the first `q` edges of internal node `i`.
     lemma gen_edges(self: &Model<E, K, V>, m1: &Model<E, K, V>, i: int, q: int)
         requires 0 <= i && i < self.nodes.len() && self.inner_ok(i) && 0 <= q && q <= self.nodes[i].len + 1
         requires m1.nodes.len() == self.nodes.len() && m1.gk == self.gk && m1.nodes[i].h == self.nodes[i].h
@@ -6386,7 +5900,6 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // `gen_edges` at edge `e`.
     lemma gen_edge(self: &Model<E, K, V>, m1: &Model<E, K, V>, i: int, e: int)
         requires 0 <= i && i < self.nodes.len() && self.inner_ok(i) && 0 <= e && e <= self.nodes[i].len
         requires m1.nodes.len() == self.nodes.len() && m1.gk == self.gk && m1.nodes[i].h == self.nodes[i].h
@@ -6458,7 +5971,6 @@ extend<E, K, V> Model<E, K, V> {
         return nd;
     }
 
-    // The first `q` nodes after shrinking the empty root to its child `c`.
     @opaque
     spec fn nodes_sh(self: &Model<E, K, V>, c: int, q: int) Seq<NodeModel<E, K, V>>
         requires 0 <= c && c < self.nodes.len() && 0 <= q && q <= self.nodes.len()
@@ -6511,8 +6023,6 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // Whether `m1` is `self` with its root, internal with no key, gone: its one child `c` takes index 0
-    // with its fields, `c`'s children hang from 0, and `c`'s old index is out of the tree (`detached`).
     @opaque
     spec fn sh_rel(self: &Model<E, K, V>, m1: &Model<E, K, V>) bool {
         let n = self.nodes.len();
@@ -6528,7 +6038,6 @@ extend<E, K, V> Model<E, K, V> {
         };
     }
 
-    // The facts of `sh_rel` at node `i`, with `c` the old root's child.
     lemma sh_get(self: &Model<E, K, V>, m1: &Model<E, K, V>, c: int, i: int)
         requires self.sh_rel(m1) && 0 <= i && i < self.nodes.len() && self.nodes.len() > 0 && self.nodes[0].ch.len() > 0
         requires c == self.nodes[0].ch[0]
@@ -6545,7 +6054,6 @@ extend<E, K, V> Model<E, K, V> {
         ensures m1.nodes[0].ch == self.nodes[c].ch && m1.nodes[0].edge == self.nodes[c].edge && m1.nodes[0].off == self.nodes[c].off && m1.nodes[0].sz == self.nodes[c].sz && m1.nodes[0].pidx == 0
     {}
 
-    // The old root's child `c`: a node but the root, under it at edge 0, with its range, one lower.
     lemma sh_kid(self: &Model<E, K, V>, c: int)
         requires self.model_wf() && self.nodes.len() > 0 && self.nodes[0].h > 0 && self.nodes[0].len == 0
         requires self.nodes[0].ch.len() == 1 && c == self.nodes[0].ch[0]
@@ -6559,7 +6067,6 @@ extend<E, K, V> Model<E, K, V> {
         self.root_par();
     }
 
-    // Every node but the root is lower than it: its parent is at most as high.
     lemma below_root(self: &Model<E, K, V>, i: int)
         requires self.model_wf() && 0 < i && i < self.nodes.len()
         ensures self.nodes[i].h < self.nodes[0].h && 0 <= self.nodes[i].par && self.nodes[i].par < self.nodes.len() && self.nodes[self.nodes[i].par].h == self.nodes[i].h + 1
@@ -6570,7 +6077,6 @@ extend<E, K, V> Model<E, K, V> {
         self.wf_at(self.nodes[i].par);
     }
 
-    // After that shrink, the new root is well formed: `c`'s fields, its children under index 0.
     lemma sh_root(self: &Model<E, K, V>, m1: &Model<E, K, V>)
         requires self.sh_rel(m1)
         ensures m1.model_ok(0)
@@ -6594,7 +6100,6 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // After that shrink, the first `q` edges of the new root, `c`'s, are well formed.
     lemma sh_edges(self: &Model<E, K, V>, m1: &Model<E, K, V>, c: int, q: int)
         requires self.sh_rel(m1) && self.nodes.len() > 0 && self.nodes[0].ch.len() > 0 && c == self.nodes[0].ch[0]
         requires 0 <= c && c < self.nodes.len() && self.inner_ok(c) && 0 <= q && q <= self.nodes[c].len + 1
@@ -6610,7 +6115,6 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // `sh_edges` at edge `e`: child `d` of `c` under index 0.
     lemma sh_edge(self: &Model<E, K, V>, m1: &Model<E, K, V>, c: int, e: int)
         requires self.sh_rel(m1) && self.nodes.len() > 0 && self.nodes[0].ch.len() > 0 && c == self.nodes[0].ch[0]
         requires 0 <= c && c < self.nodes.len() && self.inner_ok(c) && 0 <= e && e <= self.nodes[c].len
@@ -6658,7 +6162,6 @@ extend<E, K, V> Model<E, K, V> {
         m1.ok_parts(0, e);
     }
 
-    // After that shrink, a child `i` of `c` hangs from index 0.
     lemma sh_up_c(self: &Model<E, K, V>, m1: &Model<E, K, V>, c: int, i: int)
         requires self.sh_rel(m1) && self.nodes.len() > 0 && self.nodes[0].ch.len() > 0 && c == self.nodes[0].ch[0]
         requires 0 < i && i < self.nodes.len() && self.nodes[i].par == c
@@ -6674,7 +6177,6 @@ extend<E, K, V> Model<E, K, V> {
         m1.up_intro(i);
     }
 
-    // After that shrink, a node but 0 and `c` whose parent is not `c` keeps its link.
     lemma sh_up_o(self: &Model<E, K, V>, m1: &Model<E, K, V>, c: int, i: int)
         requires self.sh_rel(m1) && self.nodes.len() > 0 && self.nodes[0].ch.len() > 0 && c == self.nodes[0].ch[0]
         requires 0 < i && i < self.nodes.len() && i != c && self.nodes[i].par != c
@@ -6696,7 +6198,6 @@ extend<E, K, V> Model<E, K, V> {
         m1.up_intro(i);
     }
 
-    // After that shrink, node `i`, neither the root nor `c`, is well formed.
     lemma sh_node(self: &Model<E, K, V>, m1: &Model<E, K, V>, c: int, i: int)
         requires self.sh_rel(m1) && self.nodes.len() > 0 && self.nodes[0].ch.len() > 0 && c == self.nodes[0].ch[0]
         requires 0 < i && i < self.nodes.len() && i != c
@@ -6733,7 +6234,6 @@ extend<E, K, V> Model<E, K, V> {
         self.ok_gen(m1, i);
     }
 
-    // After that shrink, the first `q` children of node `i`, neither 0 nor `c`, keep their facts.
     lemma sh_kids(self: &Model<E, K, V>, m1: &Model<E, K, V>, c: int, i: int, q: int)
         requires self.sh_rel(m1) && self.nodes.len() > 0 && self.nodes[0].ch.len() > 0 && c == self.nodes[0].ch[0]
         requires 0 < i && i < self.nodes.len() && i != c && self.inner_ok(i) && 0 <= q && q <= self.nodes[i].len + 1
@@ -6754,7 +6254,6 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // After that shrink, the first `q` nodes but `c` are well formed.
     lemma sh_all(self: &Model<E, K, V>, m1: &Model<E, K, V>, c: int, q: int)
         requires self.sh_rel(m1) && self.nodes.len() > 0 && self.nodes[0].ch.len() > 0 && c == self.nodes[0].ch[0]
         requires 0 <= q && q <= self.nodes.len()
@@ -6771,7 +6270,6 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // After that shrink, no node of the first `q` has parent `c`.
     lemma sh_off(self: &Model<E, K, V>, m1: &Model<E, K, V>, c: int, q: int)
         requires self.sh_rel(m1) && self.nodes.len() > 0 && self.nodes[0].ch.len() > 0 && c == self.nodes[0].ch[0]
         requires 0 <= q && q <= self.nodes.len()
@@ -6789,8 +6287,6 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // After that shrink the model is well formed but for `c`, out of the tree, with the root's range
-    // and the same keys, one level lower.
     lemma sh_wf(self: &Model<E, K, V>, m1: &Model<E, K, V>)
         requires self.sh_rel(m1)
         ensures self.nodes.len() > 0 && self.nodes[0].ch.len() == 1
@@ -6811,7 +6307,6 @@ extend<E, K, V> Model<E, K, V> {
         m1.detached_intro(c);
     }
 
-    // `sh_rel` from `nodes_sh`.
     lemma sh_mk(self: &Model<E, K, V>, m1: &Model<E, K, V>)
         requires self.model_wf() && self.nodes.len() > 0 && self.nodes[0].h > 0 && self.nodes[0].len == 0 && self.nodes[0].ch.len() == 1
         requires m1.nodes == self.nodes_sh(self.nodes[0].ch[0], self.nodes.len()) && m1.gk == self.gk
@@ -6835,21 +6330,18 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // The children of internal siblings `l` and `r`, as one run.
     spec fn pch(self: &Model<E, K, V>, l: int, r: int) Seq<int>
         requires 0 <= l && l < self.nodes.len() && 0 <= r && r < self.nodes.len()
     {
         return self.nodes[l].ch.concat(self.nodes[r].ch);
     }
 
-    // Their edges, as one run.
     spec fn ped(self: &Model<E, K, V>, l: int, r: int) Seq<usize>
         requires 0 <= l && l < self.nodes.len() && 0 <= r && r < self.nodes.len()
     {
         return self.nodes[l].edge.concat(self.nodes[r].edge);
     }
 
-    // Child `j` of the child run of `l` and `r`, and the runs' lengths.
     lemma pch_at(self: &Model<E, K, V>, l: int, r: int, j: int)
         requires 0 <= l && l < self.nodes.len() && 0 <= r && r < self.nodes.len() && 0 <= j && j < self.nodes[l].ch.len() + self.nodes[r].ch.len()
         ensures self.pch(l, r).len() == self.nodes[l].ch.len() + self.nodes[r].ch.len() && self.ped(l, r).len() == self.nodes[l].edge.len() + self.nodes[r].edge.len()
@@ -6864,13 +6356,11 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // The length of the key run of `l`, `x` and `r`.
     lemma pk_len(self: &Model<E, K, V>, l: int, x: E, r: int)
         requires 0 <= l && l < self.nodes.len() && 0 <= r && r < self.nodes.len()
         ensures self.pk(l, x, r).len() == self.nodes[l].keys.len() + 1 + self.nodes[r].keys.len()
     {}
 
-    // `pch` and `ped` by their definitions.
     lemma pch_def(self: &Model<E, K, V>, l: int, r: int)
         requires 0 <= l && l < self.nodes.len() && 0 <= r && r < self.nodes.len()
         ensures self.pch(l, r) == self.nodes[l].ch.concat(self.nodes[r].ch) && self.ped(l, r) == self.nodes[l].edge.concat(
@@ -6879,8 +6369,6 @@ extend<E, K, V> Model<E, K, V> {
         ensures self.pch(l, r).len() == self.nodes[l].ch.len() + self.nodes[r].ch.len() && self.ped(l, r).len() == self.nodes[l].edge.len() + self.nodes[r].edge.len()
     {}
 
-    // Child `j <= ln` of the run of internal children `l`, `r` of `p` (`pch`): `l`'s child `j`, its link
-    // and range.
     lemma cv_kl(self: &Model<E, K, V>, p: int, k: int, l: int, r: int, j: int, c: int)
         requires self.model_wf() && 0 <= p && p < self.nodes.len() && 0 <= k && k < self.nodes[p].len && self.nodes[p].h > 1
         requires self.nodes[p].ch.len() == self.nodes[p].len + 1 && self.nodes[p].keys.len() == self.nodes[p].len && l == self.nodes[p].ch[k] && r == self.nodes[p].ch[k + 1]
@@ -6905,7 +6393,6 @@ extend<E, K, V> Model<E, K, V> {
         cat_lo::<usize>(self.nodes[l].edge, self.nodes[r].edge, j);
     }
 
-    // Child `j > ln` of that run: `r`'s child `j - ln - 1`, its link and range.
     lemma cv_kr(self: &Model<E, K, V>, p: int, k: int, l: int, r: int, j: int, c: int)
         requires self.model_wf() && 0 <= p && p < self.nodes.len() && 0 <= k && k < self.nodes[p].len && self.nodes[p].h > 1
         requires self.nodes[p].ch.len() == self.nodes[p].len + 1 && self.nodes[p].keys.len() == self.nodes[p].len && l == self.nodes[p].ch[k] && r == self.nodes[p].ch[k + 1]
@@ -6931,7 +6418,6 @@ extend<E, K, V> Model<E, K, V> {
         cat_hi::<usize>(self.nodes[l].edge, self.nodes[r].edge, j - ln - 1, j);
     }
 
-    // Child `j` of that run: its link and range (`cv_kl`, `cv_kr`).
     lemma cv_kid(self: &Model<E, K, V>, p: int, k: int, l: int, r: int, j: int, c: int)
         requires self.model_wf() && 0 <= p && p < self.nodes.len() && 0 <= k && k < self.nodes[p].len && self.nodes[p].h > 1
         requires self.nodes[p].ch.len() == self.nodes[p].len + 1 && self.nodes[p].keys.len() == self.nodes[p].len && l == self.nodes[p].ch[k] && r == self.nodes[p].ch[k + 1]
@@ -6952,7 +6438,6 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // The step from child `j < ln` of that run to child `j + 1`: `l`'s step over its key `j`.
     lemma cv_sl(self: &Model<E, K, V>, p: int, k: int, l: int, r: int, s: Seq<E>, j: int)
         requires self.model_wf() && 0 <= p && p < self.nodes.len() && 0 <= k && k < self.nodes[p].len && self.nodes[p].h > 1
         requires self.nodes[p].ch.len() == self.nodes[p].len + 1 && self.nodes[p].keys.len() == self.nodes[p].len && l == self.nodes[p].ch[k] && r == self.nodes[p].ch[k + 1]
@@ -6987,7 +6472,6 @@ extend<E, K, V> Model<E, K, V> {
         self.pk_lo(l, self.nodes[p].keys[k], r, s, j);
     }
 
-    // The step from child `ln` of that run, `l`'s last, to `r`'s first, over `p`'s key `k`.
     lemma cv_sm(self: &Model<E, K, V>, p: int, k: int, l: int, r: int, s: Seq<E>, j: int)
         requires self.model_wf() && 0 <= p && p < self.nodes.len() && 0 <= k && k < self.nodes[p].len && self.nodes[p].h > 1
         requires self.nodes[p].ch.len() == self.nodes[p].len + 1 && self.nodes[p].keys.len() == self.nodes[p].len && l == self.nodes[p].ch[k] && r == self.nodes[p].ch[k + 1]
@@ -7017,7 +6501,6 @@ extend<E, K, V> Model<E, K, V> {
         cat_hi::<int>(self.nodes[l].ch, self.nodes[r].ch, 0, j + 1);
     }
 
-    // The step from child `j > ln` of that run: `r`'s step over its key `j - ln - 1`.
     lemma cv_sr(self: &Model<E, K, V>, p: int, k: int, l: int, r: int, s: Seq<E>, j: int)
         requires self.model_wf() && 0 <= p && p < self.nodes.len() && 0 <= k && k < self.nodes[p].len && self.nodes[p].h > 1
         requires self.nodes[p].ch.len() == self.nodes[p].len + 1 && self.nodes[p].keys.len() == self.nodes[p].len && l == self.nodes[p].ch[k] && r == self.nodes[p].ch[k + 1]
@@ -7053,7 +6536,6 @@ extend<E, K, V> Model<E, K, V> {
         self.pk_hi(l, self.nodes[p].keys[k], r, s, j - ln - 1, j);
     }
 
-    // The step from child `j` of that run to child `j + 1`: over key `j` of the keys' run `s` (`pk`).
     lemma cv_step(self: &Model<E, K, V>, p: int, k: int, l: int, r: int, s: Seq<E>, j: int)
         requires self.model_wf() && 0 <= p && p < self.nodes.len() && 0 <= k && k < self.nodes[p].len && self.nodes[p].h > 1
         requires self.nodes[p].ch.len() == self.nodes[p].len + 1 && self.nodes[p].keys.len() == self.nodes[p].len && l == self.nodes[p].ch[k] && r == self.nodes[p].ch[k + 1]
@@ -7085,7 +6567,6 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // The children of that run start and end in order: child `j` before child `f`.
     lemma cv_mono(self: &Model<E, K, V>, p: int, k: int, l: int, r: int, s: Seq<E>, j: int, f: int)
         requires self.model_wf() && 0 <= p && p < self.nodes.len() && 0 <= k && k < self.nodes[p].len && self.nodes[p].h > 1
         requires self.nodes[p].ch.len() == self.nodes[p].len + 1 && self.nodes[p].keys.len() == self.nodes[p].len && l == self.nodes[p].ch[k] && r == self.nodes[p].ch[k + 1]
@@ -7119,7 +6600,6 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // Whether a deal at cut `a` of children `k` and `k + 1` of node `p` names valid nodes and runs.
     spec fn ird_g(self: &Model<E, K, V>, p: int, k: int, a: int) bool {
         let n = self.nodes.len();
         if p < 0 || p >= n || self.nodes[p].h <= 0 || k < 0 || k >= self.nodes[p].keys.len() || k + 1 >= self.nodes[p].ch.len() {
@@ -7140,7 +6620,6 @@ extend<E, K, V> Model<E, K, V> {
         return a + 1 < ch.len() && self.ped(l, r).len() == ch.len() && 0 <= ch[a] && ch[a] < n && 0 <= ch[a + 1] && ch[a + 1] < n;
     }
 
-    // `ird_g` from its parts.
     lemma ird_g_in(self: &Model<E, K, V>, p: int, k: int, a: int)
         requires 0 <= p && p < self.nodes.len() && self.nodes[p].h > 0 && 0 <= k && k < self.nodes[p].keys.len() && k + 1 < self.nodes[p].ch.len()
         requires 0 <= self.nodes[p].ch[k] && self.nodes[p].ch[k] < self.nodes.len() && 0 <= self.nodes[p].ch[k + 1] && self.nodes[p].ch[k + 1] < self.nodes.len() && self.nodes[p].ch[k] != self.nodes[p].ch[k + 1] && self.nodes[p].ch[k] != p && self.nodes[p].ch[k + 1] != p
@@ -7285,7 +6764,6 @@ extend<E, K, V> Model<E, K, V> {
         return nd;
     }
 
-    // The first `q` nodes after dealing siblings `k` and `k + 1` of `p` at cut `a`.
     @opaque
     spec fn nodes_ird(self: &Model<E, K, V>, p: int, k: int, a: int, q: int) Seq<NodeModel<E, K, V>>
         requires self.ird_g(p, k, a) && 0 <= q && q <= self.nodes.len()
@@ -7344,9 +6822,6 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // Whether `m1` is `self` with the keys (and for internal nodes, children) of siblings `l` and `r`,
-    // children `k` and `k + 1` of `p`, and `p`'s key `k` between them (`pk`, `pch`), dealt again: the
-    // first `a` keys (and `a + 1` children) to `l`, the next key up to `p`, the rest to `r`.
     @opaque
     spec fn ird_rel(self: &Model<E, K, V>, m1: &Model<E, K, V>, p: int, k: int, a: int) bool {
         let n = self.nodes.len();
@@ -7381,7 +6856,6 @@ extend<E, K, V> Model<E, K, V> {
         };
     }
 
-    // The parent links of that deal: each node's parent and edge index (`ird_par`, `ird_pidx`).
     @opaque
     spec fn ird_ups(self: &Model<E, K, V>, m1: &Model<E, K, V>, p: int, k: int, a: int) bool {
         let n = self.nodes.len();
@@ -7400,7 +6874,6 @@ extend<E, K, V> Model<E, K, V> {
         };
     }
 
-    // The per-node facts of `ird_rel` at node `i`.
     lemma ird_get(self: &Model<E, K, V>, m1: &Model<E, K, V>, p: int, k: int, a: int, i: int)
         requires self.ird_rel(m1, p, k, a) && 0 <= i && i < self.nodes.len()
         ensures m1.nodes.len() == self.nodes.len() && m1.gk == self.gk
@@ -7412,7 +6885,6 @@ extend<E, K, V> Model<E, K, V> {
         self.same_ptrs_hs_at(m1, i);
     }
 
-    // The nodes of `ird_rel`.
     lemma ird_in(self: &Model<E, K, V>, m1: &Model<E, K, V>, p: int, k: int, a: int)
         requires self.ird_rel(m1, p, k, a)
         ensures self.model_wf() && self.ird_g(p, k, a) && 0 <= p && p < self.nodes.len() && 0 <= k && k < self.nodes[p].len && self.nodes[p].h > 0
@@ -7428,7 +6900,6 @@ extend<E, K, V> Model<E, K, V> {
         ensures self.same_ptrs_hs(m1) && m1.nodes.len() == self.nodes.len() && m1.gk == self.gk
     {}
 
-    // The offset and size facts of `ird_open` for an internal deal (`h > 1`).
     lemma ird_open_inner(
         self: &Model<E, K, V>,
         m1: &Model<E, K, V>,
@@ -7455,7 +6926,6 @@ extend<E, K, V> Model<E, K, V> {
         self.ird_get(m1, p, k, a, r);
     }
 
-    // The node and run facts of `ird_open`, without `ird_ups` in scope.
     lemma ird_open_base(
         self: &Model<E, K, V>,
         m1: &Model<E, K, V>,
@@ -7500,7 +6970,6 @@ extend<E, K, V> Model<E, K, V> {
         self.ird_get(m1, p, k, a, 0);
     }
 
-    // The facts of `ird_rel`, for its nodes `l`, `r`, `p`, key run `s` and child run `ch`.
     lemma ird_open(
         self: &Model<E, K, V>,
         m1: &Model<E, K, V>,
@@ -7545,7 +7014,6 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // The last child of `r` after `ird_rel`'s deal of internal `l` and `r`: its last child before.
     lemma ird_last(self: &Model<E, K, V>, m1: &Model<E, K, V>, p: int, k: int, a: int)
         requires self.ird_rel(m1, p, k, a) && self.ird_ups(m1, p, k, a) && self.nodes[p].h > 1
         ensures 0 <= self.nodes[p].ch[k + 1] && self.nodes[p].ch[k + 1] < self.nodes.len()
@@ -7563,7 +7031,6 @@ extend<E, K, V> Model<E, K, V> {
         skip_at::<int>(ch, a + 1, s.len() - 1 - a);
     }
 
-    // The ranges of internal `ird_rel`: the offsets and sizes of `l` and `r`.
     lemma ird_ofs(
         self: &Model<E, K, V>,
         m1: &Model<E, K, V>,
@@ -7599,7 +7066,6 @@ extend<E, K, V> Model<E, K, V> {
         skip_len::<E>(s, a + 1);
     }
 
-    // That deal's parent and edge index of node `i`.
     lemma ird_link(self: &Model<E, K, V>, m1: &Model<E, K, V>, p: int, k: int, a: int, i: int)
         requires self.ird_rel(m1, p, k, a) && self.ird_ups(m1, p, k, a) && 0 <= i && i < self.nodes.len()
         ensures 0 <= p && p < self.nodes.len() && 0 <= k && k < self.nodes[p].len && self.nodes[p].ch.len() == self.nodes[p].len + 1
@@ -7625,8 +7091,6 @@ extend<E, K, V> Model<E, K, V> {
         self.ird_get(m1, p, k, a, i);
     }
 
-    // Node `i`'s parent link after a steal (`ird_rel` at cut `a`, keys to `l` (`right`) or to `r`): its own,
-    // or child `0..` of `r`, or after a steal to `l` its child `a`.
     lemma ird_pos(self: &Model<E, K, V>, m1: &Model<E, K, V>, p: int, k: int, a: int, right: bool, i: int)
         requires self.ird_rel(m1, p, k, a) && self.ird_ups(m1, p, k, a) && self.nodes[p].h > 1 && 0 <= i && i < self.nodes.len()
         requires right ==> a == self.nodes[self.nodes[p].ch[k]].len + 1
@@ -7655,7 +7119,6 @@ extend<E, K, V> Model<E, K, V> {
         );
     }
 
-    // Node `i`'s parent link after that deal, its parent neither `l` nor `r`: its own.
     lemma ird_fixed(self: &Model<E, K, V>, m1: &Model<E, K, V>, p: int, k: int, a: int, i: int)
         requires self.ird_rel(m1, p, k, a) && self.ird_ups(m1, p, k, a) && 0 <= i && i < self.nodes.len()
         requires self.nodes[i].par != self.nodes[p].ch[k] && self.nodes[i].par != self.nodes[p].ch[k + 1]
@@ -7672,8 +7135,6 @@ extend<E, K, V> Model<E, K, V> {
         );
     }
 
-    // Child `j` of the child run of the deal's nodes (`c`, edge `b`): a node one level below them, its edge,
-    // and after the deal child `j` of `l` (`j <= a`) or `j - a - 1` of `r`.
     lemma ird_run_kid(self: &Model<E, K, V>, m1: &Model<E, K, V>, p: int, k: int, a: int, j: int)
         requires self.ird_rel(m1, p, k, a) && self.ird_ups(m1, p, k, a) && self.nodes[p].h > 1 && 0 <= j && j < self.pch(
             self.nodes[p].ch[k],
@@ -7720,7 +7181,6 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // After that deal, edge `e` of `l` links child `e` of the run.
     lemma ird_lnk(self: &Model<E, K, V>, m1: &Model<E, K, V>, p: int, k: int, a: int, e: int)
         requires self.ird_rel(m1, p, k, a) && self.ird_ups(m1, p, k, a) && self.nodes[p].h > 1 && 0 <= e && e <= a
         ensures m1.nodes[self.nodes[p].ch[k]].ch.len() == m1.nodes[self.nodes[p].ch[k]].len + 1 && m1.nodes[self.nodes[p].ch[k]].edge.len() == m1.nodes[self.nodes[p].ch[k]].len + 1
@@ -7741,7 +7201,6 @@ extend<E, K, V> Model<E, K, V> {
         m1.link_intro(l, e, c, self.ped(l, r)[e]);
     }
 
-    // After that deal, edge `e` of `l`: its range and step.
     lemma ird_lrs(self: &Model<E, K, V>, m1: &Model<E, K, V>, p: int, k: int, a: int, e: int)
         requires self.ird_rel(m1, p, k, a) && self.ird_ups(m1, p, k, a) && self.nodes[p].h > 1 && 0 <= e && e <= a
         ensures m1.nodes[self.nodes[p].ch[k]].ch.len() == m1.nodes[self.nodes[p].ch[k]].len + 1 && m1.nodes[self.nodes[p].ch[k]].keys.len() == m1.nodes[self.nodes[p].ch[k]].len
@@ -7776,7 +7235,6 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // After that deal, the step from edge `e` of `l`.
     lemma ird_ls(self: &Model<E, K, V>, m1: &Model<E, K, V>, p: int, k: int, a: int, e: int)
         requires self.ird_rel(m1, p, k, a) && self.ird_ups(m1, p, k, a) && self.nodes[p].h > 1 && 0 <= e && e <= a
         ensures m1.nodes[self.nodes[p].ch[k]].ch.len() == m1.nodes[self.nodes[p].ch[k]].len + 1 && m1.nodes[self.nodes[p].ch[k]].keys.len() == m1.nodes[self.nodes[p].ch[k]].len
@@ -7808,7 +7266,6 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // After that deal, edge `e` of `r` links child `a + 1 + e` of the run.
     lemma ird_rnk(self: &Model<E, K, V>, m1: &Model<E, K, V>, p: int, k: int, a: int, e: int)
         requires self.ird_rel(m1, p, k, a) && self.ird_ups(m1, p, k, a) && self.nodes[p].h > 1 && 0 <= e && e <= m1.nodes[self.nodes[p].ch[k + 1]].len
         ensures m1.nodes[self.nodes[p].ch[k + 1]].ch.len() == m1.nodes[self.nodes[p].ch[k + 1]].len + 1
@@ -7832,7 +7289,6 @@ extend<E, K, V> Model<E, K, V> {
         m1.link_intro(r, e, c, self.ped(l, r)[j]);
     }
 
-    // After that deal, edge `e` of `r`: its range and step.
     lemma ird_rrs(self: &Model<E, K, V>, m1: &Model<E, K, V>, p: int, k: int, a: int, e: int)
         requires self.ird_rel(m1, p, k, a) && self.ird_ups(m1, p, k, a) && self.nodes[p].h > 1 && 0 <= e && e <= m1.nodes[self.nodes[p].ch[k + 1]].len
         ensures m1.nodes[self.nodes[p].ch[k + 1]].ch.len() == m1.nodes[self.nodes[p].ch[k + 1]].len + 1
@@ -7869,7 +7325,6 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // After that deal, the step from edge `e` of `r`.
     lemma ird_rs(self: &Model<E, K, V>, m1: &Model<E, K, V>, p: int, k: int, a: int, e: int)
         requires self.ird_rel(m1, p, k, a) && self.ird_ups(m1, p, k, a) && self.nodes[p].h > 1 && 0 <= e && e <= m1.nodes[self.nodes[p].ch[k + 1]].len
         ensures m1.nodes[self.nodes[p].ch[k + 1]].ch.len() == m1.nodes[self.nodes[p].ch[k + 1]].len + 1
@@ -7903,7 +7358,6 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // After that deal, the first `q` edges of `l` are well formed.
     lemma ird_les(self: &Model<E, K, V>, m1: &Model<E, K, V>, p: int, k: int, a: int, q: int)
         requires self.ird_rel(m1, p, k, a) && self.ird_ups(m1, p, k, a) && self.nodes[p].h > 1 && 0 <= q && q <= a + 1
         ensures m1.nodes[self.nodes[p].ch[k]].ch.len() == m1.nodes[self.nodes[p].ch[k]].len + 1 && m1.nodes[self.nodes[p].ch[k]].edge.len() == m1.nodes[self.nodes[p].ch[k]].len + 1
@@ -7922,7 +7376,6 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // After that deal, the first `q` edges of `r` are well formed.
     lemma ird_res(self: &Model<E, K, V>, m1: &Model<E, K, V>, p: int, k: int, a: int, q: int)
         requires self.ird_rel(m1, p, k, a) && self.ird_ups(m1, p, k, a) && self.nodes[p].h > 1 && 0 <= q && q <= m1.nodes[self.nodes[p].ch[k + 1]].len + 1
         ensures m1.nodes[self.nodes[p].ch[k + 1]].ch.len() == m1.nodes[self.nodes[p].ch[k + 1]].len + 1
@@ -7942,7 +7395,6 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // After that deal, edge `k` of `p` leads to `l`, which ends before key `a` of the run.
     lemma ird_parent_left(self: &Model<E, K, V>, m1: &Model<E, K, V>, p: int, k: int, a: int)
         requires self.ird_rel(m1, p, k, a) && self.ird_ups(m1, p, k, a)
         ensures m1.nodes[p].ch.len() == m1.nodes[p].len + 1 && m1.nodes[p].edge.len() == m1.nodes[p].len + 1 && m1.nodes[p].keys.len() == m1.nodes[p].len
@@ -7979,7 +7431,6 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // After that deal, edge `k + 1` of `p` leads to `r`, which starts after key `a` of the run.
     lemma ird_parent_right(self: &Model<E, K, V>, m1: &Model<E, K, V>, p: int, k: int, a: int)
         requires self.ird_rel(m1, p, k, a) && self.ird_ups(m1, p, k, a)
         ensures m1.nodes[p].ch.len() == m1.nodes[p].len + 1 && m1.nodes[p].edge.len() == m1.nodes[p].len + 1 && m1.nodes[p].keys.len() == m1.nodes[p].len
@@ -8027,7 +7478,6 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // After that deal, edge `e` of `p` but `k` and `k + 1` is as it was.
     lemma ird_parent_other(self: &Model<E, K, V>, m1: &Model<E, K, V>, p: int, k: int, a: int, e: int)
         requires self.ird_rel(m1, p, k, a) && self.ird_ups(m1, p, k, a) && 0 <= e && e <= self.nodes[p].len && e != k && e != k + 1
         ensures m1.nodes[p].ch.len() == m1.nodes[p].len + 1 && m1.nodes[p].edge.len() == m1.nodes[p].len + 1 && m1.nodes[p].keys.len() == m1.nodes[p].len
@@ -8085,7 +7535,6 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // After that deal, the first `q` edges of `p` are well formed.
     lemma ird_parent_edges(self: &Model<E, K, V>, m1: &Model<E, K, V>, p: int, k: int, a: int, q: int)
         requires self.ird_rel(m1, p, k, a) && self.ird_ups(m1, p, k, a) && 0 <= q && q <= self.nodes[p].len + 1
         ensures m1.nodes[p].ch.len() == m1.nodes[p].len + 1 && m1.nodes[p].edge.len() == m1.nodes[p].len + 1 && m1.nodes[p].keys.len() == m1.nodes[p].len
@@ -8108,8 +7557,6 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // After that deal, the parent link of node `i` but `l` and `r`'s old children holds as it was; theirs
-    // name `l` or `r` at their place in the run.
     lemma ird_up(self: &Model<E, K, V>, m1: &Model<E, K, V>, p: int, k: int, a: int, i: int)
         requires self.ird_rel(m1, p, k, a) && self.ird_ups(m1, p, k, a) && 0 <= i && i < self.nodes.len()
         ensures m1.up_ok(i)
@@ -8142,7 +7589,6 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // `ird_up` for an old child `i` of `l` or `r`: child `j` of the run (`ird_up_at`).
     lemma ird_up_kid(self: &Model<E, K, V>, m1: &Model<E, K, V>, p: int, k: int, a: int, i: int)
         requires self.ird_rel(m1, p, k, a) && self.ird_ups(m1, p, k, a) && 0 < i && i < self.nodes.len()
         requires self.nodes[i].par == self.nodes[p].ch[k] || self.nodes[i].par == self.nodes[p].ch[k + 1]
@@ -8168,7 +7614,6 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // `ird_up` for child `j` of the run, `i`.
     lemma ird_up_at(self: &Model<E, K, V>, m1: &Model<E, K, V>, p: int, k: int, a: int, i: int, j: int)
         requires self.ird_rel(m1, p, k, a) && self.ird_ups(m1, p, k, a) && self.nodes[p].h > 1 && 0 < i && i < self.nodes.len() && 0 <= p && p < self.nodes.len()
         requires 0 <= k && k + 1 < self.nodes[p].ch.len() && 0 <= self.nodes[p].ch[k] && self.nodes[p].ch[k] < self.nodes.len()
@@ -8201,7 +7646,6 @@ extend<E, K, V> Model<E, K, V> {
         m1.up_intro(i);
     }
 
-    // After that deal, node `p` is well formed: its key `k` the run's key `a`.
     lemma ird_p(self: &Model<E, K, V>, m1: &Model<E, K, V>, p: int, k: int, a: int)
         requires self.ird_rel(m1, p, k, a) && self.ird_ups(m1, p, k, a)
         ensures m1.model_ok(p)
@@ -8220,7 +7664,6 @@ extend<E, K, V> Model<E, K, V> {
         m1.model_intro_inner(p);
     }
 
-    // After that deal, node `l` is well formed: the run's first `a` keys (and `a + 1` children if internal).
     lemma ird_l(self: &Model<E, K, V>, m1: &Model<E, K, V>, p: int, k: int, a: int)
         requires self.ird_rel(m1, p, k, a) && self.ird_ups(m1, p, k, a)
         ensures m1.model_ok(self.nodes[p].ch[k])
@@ -8254,7 +7697,6 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // After that deal, node `r` is well formed: the run's keys past `a + 1` (and children past `a` if internal).
     lemma ird_r(self: &Model<E, K, V>, m1: &Model<E, K, V>, p: int, k: int, a: int)
         requires self.ird_rel(m1, p, k, a) && self.ird_ups(m1, p, k, a)
         ensures m1.model_ok(self.nodes[p].ch[k + 1])
@@ -8286,7 +7728,6 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // After that deal, the first `q` children of a node `i` but `l` and `r` keep their facts.
     lemma ird_kids(self: &Model<E, K, V>, m1: &Model<E, K, V>, p: int, k: int, a: int, i: int, q: int)
         requires self.ird_rel(m1, p, k, a) && self.ird_ups(m1, p, k, a) && 0 <= i && i < self.nodes.len() && i != p && i != self.nodes[p].ch[k] && i != self.nodes[p].ch[k + 1]
         requires self.inner_ok(i) && 0 <= q && q <= self.nodes[i].len + 1
@@ -8301,7 +7742,6 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // `ird_kids` at edge `e`.
     lemma ird_kid(self: &Model<E, K, V>, m1: &Model<E, K, V>, p: int, k: int, a: int, i: int, e: int)
         requires self.ird_rel(m1, p, k, a) && self.ird_ups(m1, p, k, a) && 0 <= i && i < self.nodes.len() && i != p && i != self.nodes[p].ch[k] && i != self.nodes[p].ch[k + 1]
         requires self.inner_ok(i) && 0 <= e && e <= self.nodes[i].len
@@ -8318,8 +7758,6 @@ extend<E, K, V> Model<E, K, V> {
         irdp_o(i, e, l, r, self.nodes[l].len, a);
     }
 
-    // After that deal, a node but `p`, `l` and `r` is well formed: its fields and its children's are the
-    // same, and its parent link holds (`ird_up`).
     lemma ird_other(self: &Model<E, K, V>, m1: &Model<E, K, V>, p: int, k: int, a: int, i: int)
         requires self.ird_rel(m1, p, k, a) && self.ird_ups(m1, p, k, a) && 0 <= i && i < self.nodes.len()
         requires i != p && i != self.nodes[p].ch[k] && i != self.nodes[p].ch[k + 1]
@@ -8341,7 +7779,6 @@ extend<E, K, V> Model<E, K, V> {
         self.ok_up(m1, i);
     }
 
-    // After that deal, node `i` is well formed.
     lemma ird_node(self: &Model<E, K, V>, m1: &Model<E, K, V>, p: int, k: int, a: int, i: int)
         requires self.ird_rel(m1, p, k, a) && self.ird_ups(m1, p, k, a) && 0 <= i && i < self.nodes.len()
         ensures m1.model_ok(i)
@@ -8358,7 +7795,6 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // After that deal, the first `q` nodes are well formed.
     lemma ird_all(self: &Model<E, K, V>, m1: &Model<E, K, V>, p: int, k: int, a: int, q: int)
         requires self.ird_rel(m1, p, k, a) && self.ird_ups(m1, p, k, a) && 0 <= q && q <= self.nodes.len()
         ensures forall i in 0..q { trigger(m1.model_ok(i)) }
@@ -8419,7 +7855,6 @@ extend<E, K, V> Model<E, K, V> {
         ensures self.ird_ups(m1, p, k, a)
     {}
 
-    // The model of a deal at cut `a` (`nodes_ird`): `ird_rel` and `ird_ups`, well formed.
     lemma ird_build(self: &Model<E, K, V>, m1: &Model<E, K, V>, p: int, k: int, a: int)
         requires self.model_wf() && self.ird_g(p, k, a) && k < self.nodes[p].len && self.nodes[p].h > 0
         requires a <= CAPACITY as int && self.pk(self.nodes[p].ch[k], self.nodes[p].keys[k], self.nodes[p].ch[k + 1]).len() - 1 - a >= 0 && self.pk(
@@ -8490,7 +7925,6 @@ extend<E, K, V> Model<E, K, V> {
         m1.wf_of_oks();
     }
 
-    // After that deal, the root's range is the same, as are the nodes, heights and keys.
     lemma ird_root(self: &Model<E, K, V>, m1: &Model<E, K, V>, p: int, k: int, a: int)
         requires self.ird_rel(m1, p, k, a) && self.ird_ups(m1, p, k, a)
         ensures self.same_ptrs_hs(m1) && self.same_ptrs(m1) && m1.gk == self.gk
@@ -8505,7 +7939,6 @@ extend<E, K, V> Model<E, K, V> {
         self.same_ptrs_hs_ptrs(m1);
     }
 
-    // A model of one leaf, the root, with one key: well formed.
     lemma one_leaf(self: &Model<E, K, V>, key: E)
         requires self.nodes.len() == 1 && self.nodes[0].h == 0 && self.nodes[0].len == 1
         requires self.nodes[0].keys == Seq::<E>::empty().push(key) && self.nodes[0].edge == Seq::<usize>::empty()
@@ -8520,8 +7953,6 @@ extend<E, K, V> Model<E, K, V> {
         assert forall i in 0..self.nodes.len() { self.model_ok(i) } by {};
     }
 
-    // The parent of a node `c` but the root in a model well formed but at `c`: an internal node with an
-    // edge to `c`.
     lemma parent_of(self: &Model<E, K, V>, c: int)
         requires self.wf_over(c) && c != 0
         ensures 0 <= self.nodes[c].par && self.nodes[c].par < self.nodes.len() && self.nodes[c].par != c && self.nodes[self.nodes[c].par].h == self.nodes[c].h + 1
@@ -8539,8 +7970,6 @@ extend<E, K, V> Model<E, K, V> {
         assert self.inner_lens(q) by {};
     }
 
-    // The position in `gk` of key `s` of node `c`: a leaf's slot `s`, else the end of the range of its
-    // child before that key.
     spec fn split_mid(self: &Model<E, K, V>, c: int, s: int) int {
         if c < 0 || c >= self.nodes.len() {
             return 0;
@@ -8558,10 +7987,6 @@ extend<E, K, V> Model<E, K, V> {
         return self.nodes[x].off + self.nodes[x].sz;
     }
 
-    // Whether `m1` is `self` after a split of over-full node `c` at key `s` into `c` (the keys below `s`,
-    // and for an internal node the edges up to `s`) and a new node `rp` at index `nodes.len()` (the keys
-    // and edges above, the children re-parented), the key at `s` moving up into `c`'s parent before the
-    // Per-field helpers for `nodes_split`: splitting over-full node `c` at `s` with new right sibling `rp`/`rb`.
     spec fn split_len_at(self: &Model<E, K, V>, c: int, s: int, q: int, i: int) int
         requires 0 <= c && c < self.nodes.len() && 0 <= q && q < self.nodes.len() && 0 <= i && i < self.nodes.len()
     {
@@ -8701,7 +8126,6 @@ extend<E, K, V> Model<E, K, V> {
         };
     }
 
-    // All nodes after splitting `c` at `s` with new sibling `rp`/`rb`.
     spec fn nodes_split(self: &Model<E, K, V>, c: int, s: int, rp: *mut Leaf<K, V>, rb: usize) Seq<NodeModel<E, K, V>>
         requires 0 <= c && c < self.nodes.len()
         requires 0 <= self.nodes[c].par && self.nodes[c].par < self.nodes.len()
@@ -8861,7 +8285,6 @@ extend<E, K, V> Model<E, K, V> {
         ensures self.split_rel(m1, c, s, rp, rb)
     {}
 
-    // Pointwise loop for `split_build`, kept separate from `split_rel`.
     lemma split_build_loop(self: &Model<E, K, V>, m1: &Model<E, K, V>, c: int, s: int, rp: *mut Leaf<K, V>, rb: usize)
         requires self.wf_over(c) && self.nodes[c].len == CAPACITY as int + 1 && c != 0 && 1 <= s && s <= CAPACITY as int
         requires 0 <= self.nodes[c].par && self.nodes[c].par < self.nodes.len() && 0 <= self.nodes[c].pidx && self.nodes[c].pidx <= self.nodes[self.nodes[c].par].len
@@ -8929,7 +8352,6 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // `split_rel` from `nodes_split`.
     lemma split_build(self: &Model<E, K, V>, m1: &Model<E, K, V>, c: int, s: int, rp: *mut Leaf<K, V>, rb: usize)
         requires self.wf_over(c) && self.nodes[c].len == CAPACITY as int + 1 && c != 0 && 1 <= s && s <= CAPACITY as int
         requires 0 <= self.nodes[c].par && self.nodes[c].par < self.nodes.len() && 0 <= self.nodes[c].pidx && self.nodes[c].pidx <= self.nodes[self.nodes[c].par].len
@@ -8961,7 +8383,6 @@ extend<E, K, V> Model<E, K, V> {
         self.split_rel_in(m1, c, s, rp, rb);
     }
 
-    // The global facts of `split_rel`.
     lemma split_unfold(self: &Model<E, K, V>, m1: &Model<E, K, V>, c: int, s: int, rp: *mut Leaf<K, V>, rb: usize)
         requires self.split_rel(m1, c, s, rp, rb)
         ensures 0 <= self.nodes[c].par && self.nodes[c].par < self.nodes.len() && 0 <= self.nodes[c].pidx && self.nodes[c].pidx <= self.nodes[self.nodes[c].par].len
@@ -8975,7 +8396,6 @@ extend<E, K, V> Model<E, K, V> {
         ensures node_at::<K, V>(rb) == rp && rb != 0 && (rb & 1) == 1 == (self.nodes[c].h == 0)
     {}
 
-    // The per-node facts of `split_rel` at an existing node `i < self.nodes.len()`.
     lemma split_get(self: &Model<E, K, V>, m1: &Model<E, K, V>, c: int, s: int, rp: *mut Leaf<K, V>, rb: usize, i: int)
         requires self.split_rel(m1, c, s, rp, rb) && 0 <= i && i < self.nodes.len()
         ensures m1.nodes.len() == self.nodes.len() + 1 && m1.gk == self.gk
@@ -8989,7 +8409,6 @@ extend<E, K, V> Model<E, K, V> {
         ensures m1.nodes[i].pidx == self.pidx_after(self.nodes[c].par, self.nodes[c].pidx, c, s, i)
     {}
 
-    // `filled` after a split of node `c` at `s >= 1` (`s < CAPACITY`): every node holds a key.
     lemma split_filled(
         self: &Model<E, K, V>,
         m1: &Model<E, K, V>,
@@ -9021,7 +8440,6 @@ extend<E, K, V> Model<E, K, V> {
         m1.fill_of(-1);
     }
 
-    // After a split, `m1` has one more node and the same keys.
     lemma split_lens(self: &Model<E, K, V>, m1: &Model<E, K, V>, c: int, s: int, rp: *mut Leaf<K, V>, rb: usize)
         requires self.split_rel(m1, c, s, rp, rb)
         ensures m1.nodes.len() == self.nodes.len() + 1
@@ -9031,20 +8449,17 @@ extend<E, K, V> Model<E, K, V> {
         self.split_unfold(m1, c, s, rp, rb);
     }
 
-    // `split_mid` of a leaf: its slot `s`.
     lemma mid_leaf(self: &Model<E, K, V>, c: int, s: int)
         requires 0 <= c && c < self.nodes.len() && self.nodes[c].h == 0
         ensures self.split_mid(c, s) == self.nodes[c].off + s
     {}
 
-    // `split_mid` of an internal node: the end of the range of its child at edge `s`.
     lemma mid_inner(self: &Model<E, K, V>, c: int, s: int)
         requires 0 <= c && c < self.nodes.len() && self.nodes[c].h != 0 && 0 <= s && s < self.nodes[c].ch.len()
         requires 0 <= self.nodes[c].ch[s] && self.nodes[c].ch[s] < self.nodes.len()
         ensures self.split_mid(c, s) == self.nodes[self.nodes[c].ch[s]].off + self.nodes[self.nodes[c].ch[s]].sz
     {}
 
-    // The middle key of that split: inside `c`'s range, at `split_mid`; a leaf's slot `s`.
     lemma split_mid_of(self: &Model<E, K, V>, m1: &Model<E, K, V>, c: int, s: int, rp: *mut Leaf<K, V>, rb: usize)
         requires self.split_rel(m1, c, s, rp, rb)
         ensures self.nodes[c].keys.len() == self.nodes[c].len && self.nodes[c].off <= self.split_mid(c, s) && 0 <= self.split_mid(
@@ -9071,7 +8486,6 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // After that split, node `c`'s entries: its keys below `s`, its range cut there, its parent link kept.
     lemma split_at_c(self: &Model<E, K, V>, m1: &Model<E, K, V>, c: int, s: int, rp: *mut Leaf<K, V>, rb: usize)
         requires self.split_rel(m1, c, s, rp, rb)
         ensures m1.nodes[c].h == self.nodes[c].h && m1.nodes[c].len == s && m1.nodes[c].keys == self.nodes[c].keys.take(
@@ -9097,8 +8511,6 @@ extend<E, K, V> Model<E, K, V> {
         ins_seq::<int>(self.nodes[q].ch, e + 1, n);
     }
 
-    // After that split, the new node's entries: the keys above `s`, its range past the key that moved up,
-    // the edge after `c`'s in their parent.
     lemma split_at_n(self: &Model<E, K, V>, m1: &Model<E, K, V>, c: int, s: int, rp: *mut Leaf<K, V>, rb: usize)
         requires self.split_rel(m1, c, s, rp, rb)
         ensures m1.nodes[self.nodes.len()].h == self.nodes[c].h && m1.nodes[self.nodes.len()].len == CAPACITY as int - s && m1.nodes[self.nodes.len()].ptr == rp
@@ -9121,8 +8533,6 @@ extend<E, K, V> Model<E, K, V> {
         ins_seq::<usize>(self.nodes[q].edge, e + 1, rb);
     }
 
-    // After that split, the parent's entries: one key more at `c`'s edge and one edge more after it, the
-    // rest kept.
     lemma split_at_p(self: &Model<E, K, V>, m1: &Model<E, K, V>, c: int, s: int, rp: *mut Leaf<K, V>, rb: usize)
         requires self.split_rel(m1, c, s, rp, rb)
         ensures m1.nodes[self.nodes[c].par].len == self.nodes[self.nodes[c].par].len + 1 && m1.nodes[self.nodes[c].par].h == self.nodes[self.nodes[c].par].h
@@ -9152,8 +8562,6 @@ extend<E, K, V> Model<E, K, V> {
         self.pidx_same(q, e, c, s, q);
     }
 
-    // After that split, a node but `c` and its parent keeps its entries; its edge index moves one up where
-    // it is a later child of the parent (`pidx_after`).
     lemma split_at_other(
         self: &Model<E, K, V>,
         m1: &Model<E, K, V>,
@@ -9173,7 +8581,6 @@ extend<E, K, V> Model<E, K, V> {
         self.split_get(m1, c, s, rp, rb, i);
     }
 
-    // After that split, `c` is a well formed leaf.
     lemma split_ok_c(self: &Model<E, K, V>, m1: &Model<E, K, V>, c: int, s: int, rp: *mut Leaf<K, V>, rb: usize)
         requires self.split_rel(m1, c, s, rp, rb)
         requires self.nodes[c].h == 0
@@ -9191,7 +8598,6 @@ extend<E, K, V> Model<E, K, V> {
         m1.model_intro_leaf(c);
     }
 
-    // After a split of internal node `c`, edge `j` of half `h` (`c` when `!right`, new node `n` when `right`).
     lemma split_hedge(
         self: &Model<E, K, V>,
         m1: &Model<E, K, V>,
@@ -9234,7 +8640,6 @@ extend<E, K, V> Model<E, K, V> {
         m1.child_intro(h, j);
     }
 
-    // `split_hedge`: the link.
     lemma split_half_link(
         self: &Model<E, K, V>,
         m1: &Model<E, K, V>,
@@ -9341,7 +8746,6 @@ extend<E, K, V> Model<E, K, V> {
         m1.link_intro(h, j, x, self.nodes[c].edge[jj]);
     }
 
-    // `split_hedge`: the range.
     lemma split_half_range(
         self: &Model<E, K, V>,
         m1: &Model<E, K, V>,
@@ -9432,7 +8836,6 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // `split_hedge`: the step.
     lemma split_half_step(
         self: &Model<E, K, V>,
         m1: &Model<E, K, V>,
@@ -9545,7 +8948,6 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // After that split, the first `k` edges of half `h` (`c` or `n`) are well formed.
     lemma split_hedges(
         self: &Model<E, K, V>,
         m1: &Model<E, K, V>,
@@ -9580,7 +8982,6 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // After a split of internal node `c`, half `h` (`c` when `!right`, new node `n` when `right`) is well formed.
     lemma split_ok_half_in(
         self: &Model<E, K, V>,
         m1: &Model<E, K, V>,
@@ -9625,7 +9026,6 @@ extend<E, K, V> Model<E, K, V> {
         m1.model_intro_inner(h);
     }
 
-    // After that split, `c` keeps its parent link.
     lemma split_up_c(self: &Model<E, K, V>, m1: &Model<E, K, V>, c: int, s: int, rp: *mut Leaf<K, V>, rb: usize)
         requires self.split_rel(m1, c, s, rp, rb)
         ensures m1.up_ok(c)
@@ -9637,7 +9037,6 @@ extend<E, K, V> Model<E, K, V> {
         m1.up_intro(c);
     }
 
-    // After that split, the new node is the child of `c`'s parent at the edge after `c`'s.
     lemma split_up_n(self: &Model<E, K, V>, m1: &Model<E, K, V>, c: int, s: int, rp: *mut Leaf<K, V>, rb: usize)
         requires self.split_rel(m1, c, s, rp, rb)
         ensures m1.up_ok(self.nodes.len())
@@ -9661,7 +9060,6 @@ extend<E, K, V> Model<E, K, V> {
         m1.up_intro(n);
     }
 
-    // After that split, the new node is a well formed leaf.
     lemma split_ok_n(self: &Model<E, K, V>, m1: &Model<E, K, V>, c: int, s: int, rp: *mut Leaf<K, V>, rb: usize)
         requires self.split_rel(m1, c, s, rp, rb)
         requires self.nodes[c].h == 0
@@ -9696,13 +9094,10 @@ extend<E, K, V> Model<E, K, V> {
         m1.model_intro_leaf(n);
     }
 
-    // Whether node `x` has the same height, parent link, range and node in `m1`.
     spec fn same_child(self: &Model<E, K, V>, m1: &Model<E, K, V>, x: int) bool {
         return 0 <= x && x < self.nodes.len() && x < m1.nodes.len() && m1.nodes[x].h == self.nodes[x].h && m1.nodes[x].par == self.nodes[x].par && m1.nodes[x].pidx == self.nodes[x].pidx && m1.nodes[x].off == self.nodes[x].off && m1.nodes[x].sz == self.nodes[x].sz && m1.nodes[x].ptr == self.nodes[x].ptr;
     }
 
-    // Edge `e` of an internal node `i` with the same entries in `m1`, to children with the same entries,
-    // is well formed in `m1`.
     lemma same_edge(self: &Model<E, K, V>, m1: &Model<E, K, V>, i: int, e: int)
         requires 0 <= i && i < self.nodes.len() && i < m1.nodes.len() && m1.gk == self.gk
         requires m1.nodes[i].h == self.nodes[i].h && m1.nodes[i].len == self.nodes[i].len && m1.nodes[i].keys == self.nodes[i].keys && m1.nodes[i].off == self.nodes[i].off
@@ -9728,7 +9123,6 @@ extend<E, K, V> Model<E, K, V> {
         assert m1.child_step(i, e) by {};
     }
 
-    // The first `k` edges of that node are well formed in `m1`.
     lemma same_edges(self: &Model<E, K, V>, m1: &Model<E, K, V>, i: int, k: int)
         requires 0 <= i && i < self.nodes.len() && i < m1.nodes.len() && m1.gk == self.gk
         requires m1.nodes[i].h == self.nodes[i].h && m1.nodes[i].len == self.nodes[i].len && m1.nodes[i].keys == self.nodes[i].keys && m1.nodes[i].off == self.nodes[i].off
@@ -9745,8 +9139,6 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // A node with the same entries in `m1`, a well formed parent link there, and children with the same
-    // entries, is well formed in `m1`.
     lemma same_node(self: &Model<E, K, V>, m1: &Model<E, K, V>, i: int)
         requires 0 <= i && i < self.nodes.len() && i < m1.nodes.len() && m1.gk == self.gk
         requires m1.nodes[i].h == self.nodes[i].h && m1.nodes[i].len == self.nodes[i].len && m1.nodes[i].keys == self.nodes[i].keys && m1.nodes[i].off == self.nodes[i].off
@@ -9780,7 +9172,6 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // After that split, a node but `c` whose parent is not `c`'s parent keeps its entries.
     lemma split_same(self: &Model<E, K, V>, m1: &Model<E, K, V>, c: int, s: int, rp: *mut Leaf<K, V>, rb: usize, x: int)
         requires self.split_rel(m1, c, s, rp, rb)
         requires 0 <= x && x < self.nodes.len() && x != c && self.nodes[x].par != self.nodes[c].par && self.nodes[x].par != c
@@ -9801,7 +9192,6 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // After that split, the first `k` children of a node but `c` and its parent keep their entries.
     lemma split_children(
         self: &Model<E, K, V>,
         m1: &Model<E, K, V>,
@@ -9832,8 +9222,6 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // After that split, a node but `c` and its parent has a well formed parent link: a later child of
-    // `c`'s parent one edge further.
     lemma split_up_other(
         self: &Model<E, K, V>,
         m1: &Model<E, K, V>,
@@ -9865,7 +9253,6 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // After that split, the edge index of a node below the new one (`pidx_after`), and its parent.
     lemma split_mpidx(
         self: &Model<E, K, V>,
         m1: &Model<E, K, V>,
@@ -9887,7 +9274,6 @@ extend<E, K, V> Model<E, K, V> {
         self.split_get(m1, c, s, rp, rb, i);
     }
 
-    // `split_up_other` for a sibling of `c`.
     lemma split_up_sib(
         self: &Model<E, K, V>,
         m1: &Model<E, K, V>,
@@ -9924,7 +9310,6 @@ extend<E, K, V> Model<E, K, V> {
         m1.up_intro(i);
     }
 
-    // `split_up_kid` for a child up to edge `s`.
     lemma split_up_kept(
         self: &Model<E, K, V>,
         m1: &Model<E, K, V>,
@@ -9960,7 +9345,6 @@ extend<E, K, V> Model<E, K, V> {
         m1.up_intro(i);
     }
 
-    // `split_up_kid` for a child past edge `s`, moved to the new node.
     lemma split_up_moved(
         self: &Model<E, K, V>,
         m1: &Model<E, K, V>,
@@ -9997,7 +9381,6 @@ extend<E, K, V> Model<E, K, V> {
         m1.up_intro(i);
     }
 
-    // `split_up_other` for a child of `c`: one up to edge `s` stays, a later one moves to the new node.
     lemma split_up_kid(
         self: &Model<E, K, V>,
         m1: &Model<E, K, V>,
@@ -10018,7 +9401,6 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // `split_up_other` for a node whose parent is not `c`'s.
     lemma split_up_far(
         self: &Model<E, K, V>,
         m1: &Model<E, K, V>,
@@ -10045,7 +9427,6 @@ extend<E, K, V> Model<E, K, V> {
         m1.up_intro(i);
     }
 
-    // After that split, a node but `c` and its parent is well formed.
     lemma split_ok_other(
         self: &Model<E, K, V>,
         m1: &Model<E, K, V>,
@@ -10070,7 +9451,6 @@ extend<E, K, V> Model<E, K, V> {
         self.same_node(m1, i);
     }
 
-    // After that split, edge `j` of `c`'s parent: the link.
     lemma split_pedge_link(
         self: &Model<E, K, V>,
         m1: &Model<E, K, V>,
@@ -10134,7 +9514,6 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // After that split, edge `j` of `c`'s parent: the range.
     lemma split_pedge_range(
         self: &Model<E, K, V>,
         m1: &Model<E, K, V>,
@@ -10204,7 +9583,6 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // After that split, edge `j` of `c`'s parent: the step.
     lemma split_pedge_step(
         self: &Model<E, K, V>,
         m1: &Model<E, K, V>,
@@ -10294,7 +9672,6 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // After that split, edge `j` of `c`'s parent is well formed.
     lemma split_pedge(
         self: &Model<E, K, V>,
         m1: &Model<E, K, V>,
@@ -10316,7 +9693,6 @@ extend<E, K, V> Model<E, K, V> {
         m1.child_intro(self.nodes[c].par, j);
     }
 
-    // After that split, the first `k` edges of `c`'s parent are well formed.
     lemma split_pedges_to(
         self: &Model<E, K, V>,
         m1: &Model<E, K, V>,
@@ -10337,7 +9713,6 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // After that split, every edge of `c`'s parent is well formed.
     lemma split_pedges(self: &Model<E, K, V>, m1: &Model<E, K, V>, c: int, s: int, rp: *mut Leaf<K, V>, rb: usize)
         requires self.split_rel(m1, c, s, rp, rb)
         ensures forall j in 0..m1.nodes[self.nodes[c].par].len + 1 { m1.child_ok(self.nodes[c].par, j) }
@@ -10348,7 +9723,6 @@ extend<E, K, V> Model<E, K, V> {
         self.split_pedges_to(m1, c, s, rp, rb, self.nodes[self.nodes[c].par].len + 2);
     }
 
-    // After that split, `c`'s parent keeps its parent link.
     lemma split_up_p(self: &Model<E, K, V>, m1: &Model<E, K, V>, c: int, s: int, rp: *mut Leaf<K, V>, rb: usize)
         requires self.split_rel(m1, c, s, rp, rb)
         ensures m1.up_ok(self.nodes[c].par)
@@ -10370,7 +9744,6 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // After that split, the lengths of the sequences of `c`'s parent.
     lemma split_plens(self: &Model<E, K, V>, m1: &Model<E, K, V>, c: int, s: int, rp: *mut Leaf<K, V>, rb: usize)
         requires self.split_rel(m1, c, s, rp, rb)
         ensures 0 <= self.nodes[c].par && self.nodes[c].par < m1.nodes.len() && m1.nodes[self.nodes[c].par].len == self.nodes[self.nodes[c].par].len + 1
@@ -10389,7 +9762,6 @@ extend<E, K, V> Model<E, K, V> {
         ins_seq::<E>(self.nodes[q].keys, self.nodes[c].pidx, self.nodes[c].keys[s]);
     }
 
-    // After that split, `c`'s parent has well formed edges.
     lemma split_inner_p(self: &Model<E, K, V>, m1: &Model<E, K, V>, c: int, s: int, rp: *mut Leaf<K, V>, rb: usize)
         requires self.split_rel(m1, c, s, rp, rb)
         ensures m1.inner_ok(self.nodes[c].par)
@@ -10401,7 +9773,6 @@ extend<E, K, V> Model<E, K, V> {
         m1.inner_intro(self.nodes[c].par);
     }
 
-    // After that split, the height, size, range and key count of `c`'s parent are in bounds.
     lemma split_rest_p(self: &Model<E, K, V>, m1: &Model<E, K, V>, c: int, s: int, rp: *mut Leaf<K, V>, rb: usize)
         requires self.split_rel(m1, c, s, rp, rb)
         ensures m1.nodes[self.nodes[c].par].h > 0 && m1.nodes[self.nodes[c].par].h <= m1.nodes[0].h && 0 <= m1.nodes[self.nodes[c].par].len
@@ -10421,7 +9792,6 @@ extend<E, K, V> Model<E, K, V> {
         self.split_get(m1, c, s, rp, rb, 0);
     }
 
-    // After that split, `c`'s parent is well formed but for one key over capacity.
     lemma split_ok_p(self: &Model<E, K, V>, m1: &Model<E, K, V>, c: int, s: int, rp: *mut Leaf<K, V>, rb: usize)
         requires self.split_rel(m1, c, s, rp, rb)
         ensures m1.over_ok(self.nodes[c].par)
@@ -10435,7 +9805,6 @@ extend<E, K, V> Model<E, K, V> {
         m1.over_intro_inner(q);
     }
 
-    // After that split, node `i` but `c`'s parent is well formed.
     lemma split_ok_at(
         self: &Model<E, K, V>,
         m1: &Model<E, K, V>,
@@ -10466,7 +9835,6 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // After that split, the first `k` nodes but `c`'s parent are well formed.
     lemma split_ok_to(
         self: &Model<E, K, V>,
         m1: &Model<E, K, V>,
@@ -10489,7 +9857,6 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // After that split, every node but `c`'s parent is well formed.
     lemma split_ok_all(self: &Model<E, K, V>, m1: &Model<E, K, V>, c: int, s: int, rp: *mut Leaf<K, V>, rb: usize)
         requires self.split_rel(m1, c, s, rp, rb)
         ensures forall i in 0..m1.nodes.len() { i == self.nodes[c].par || trigger(m1.model_ok(i)) }
@@ -10499,7 +9866,6 @@ extend<E, K, V> Model<E, K, V> {
         assert m1.nodes.len() == self.nodes.len() + 1 by {};
     }
 
-    // A leaf split: every node is well formed but `c`'s parent, which may hold one key over capacity.
     lemma split_model(self: &Model<E, K, V>, m1: &Model<E, K, V>, c: int, s: int, rp: *mut Leaf<K, V>, rb: usize)
         requires self.split_rel(m1, c, s, rp, rb)
         ensures m1.wf_over(self.nodes[c].par)
@@ -10576,7 +9942,6 @@ extend<E, K, V> Model<E, K, V> {
         };
     }
 
-    // All nodes after pushing a new root `rp` above the old root (edge `rb`).
     spec fn nodes_root(self: &Model<E, K, V>, rp: *mut Leaf<K, V>, rb: usize) Seq<NodeModel<E, K, V>>
         requires self.nodes.len() > 0
     {
@@ -10638,8 +10003,6 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // Whether `m1` is `self` with a new root `rp` at index 0 above the old root, which moves to index
-    // `nodes.len()` as the new root's one child through edge `rb`; the old root's children name it.
     @opaque
     spec fn root_rel(self: &Model<E, K, V>, m1: &Model<E, K, V>, rp: *mut Leaf<K, V>, rb: usize) bool {
         let n = self.nodes.len();
@@ -10660,7 +10023,6 @@ extend<E, K, V> Model<E, K, V> {
         };
     }
 
-    // `root_rel` from `nodes_root`.
     lemma root_build(self: &Model<E, K, V>, m1: &Model<E, K, V>, rp: *mut Leaf<K, V>, rb: usize)
         requires self.wf_over(0) && m1.nodes == self.nodes_root(rp, rb) && m1.gk == self.gk
         requires node_at::<K, V>(rb) == self.nodes[0].ptr && rb != 0 && (rb & 1) == 1 == (self.nodes[0].h == 0)
@@ -10693,7 +10055,6 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // The global facts of `root_rel`.
     lemma root_unfold(self: &Model<E, K, V>, m1: &Model<E, K, V>, rp: *mut Leaf<K, V>, rb: usize)
         requires self.root_rel(m1, rp, rb)
         ensures self.wf_over(0) && 0 < self.nodes.len() && m1.nodes.len() == self.nodes.len() + 1 && m1.gk == self.gk
@@ -10703,7 +10064,6 @@ extend<E, K, V> Model<E, K, V> {
         ensures node_at::<K, V>(rb) == self.nodes[0].ptr && rb != 0 && (rb & 1) == 1 == (self.nodes[0].h == 0)
     {}
 
-    // `filled` after pushing a new empty root above the old root: every node but 0 holds a key.
     lemma root_filled(self: &Model<E, K, V>, m1: &Model<E, K, V>, rp: *mut Leaf<K, V>, rb: usize)
         requires self.root_rel(m1, rp, rb) && self.filled(-1)
         ensures m1.filled(0)
@@ -10724,7 +10084,6 @@ extend<E, K, V> Model<E, K, V> {
         m1.fill_of(0);
     }
 
-    // After that push, `m1` has one more node and the same keys.
     lemma root_lens(self: &Model<E, K, V>, m1: &Model<E, K, V>, rp: *mut Leaf<K, V>, rb: usize)
         requires self.root_rel(m1, rp, rb)
         ensures m1.nodes.len() == self.nodes.len() + 1 && self.wf_over(0) && m1.gk == self.gk
@@ -10732,7 +10091,6 @@ extend<E, K, V> Model<E, K, V> {
         self.root_unfold(m1, rp, rb);
     }
 
-    // After that push, the new root's entries: no key, one edge to the old root.
     lemma root_split_at_root(self: &Model<E, K, V>, m1: &Model<E, K, V>, rp: *mut Leaf<K, V>, rb: usize)
         requires self.root_rel(m1, rp, rb)
         ensures m1.nodes[0].h == self.nodes[0].h + 1 && m1.nodes[0].len == 0 && m1.nodes[0].keys == Seq::<E>::empty() && m1.nodes[0].ptr == rp
@@ -10742,7 +10100,6 @@ extend<E, K, V> Model<E, K, V> {
         ensures m1.nodes[0].par == -1 && m1.nodes[0].pidx == self.nodes[0].pidx && m1.nodes[0].off == self.nodes[0].off && m1.nodes[0].sz == self.nodes[0].sz
     {}
 
-    // After that push, the old root's entries at index `nodes.len()`, below the new root.
     lemma root_at_n(self: &Model<E, K, V>, m1: &Model<E, K, V>, rp: *mut Leaf<K, V>, rb: usize)
         requires self.root_rel(m1, rp, rb)
         ensures m1.nodes[self.nodes.len()].h == self.nodes[0].h && m1.nodes[self.nodes.len()].len == self.nodes[0].len && m1.nodes[self.nodes.len()].keys == self.nodes[0].keys
@@ -10751,8 +10108,6 @@ extend<E, K, V> Model<E, K, V> {
         ensures m1.nodes[self.nodes.len()].off == self.nodes[0].off && m1.nodes[self.nodes.len()].sz == self.nodes[0].sz
     {}
 
-    // After that push, a node but the roots keeps its entries; a child of the old root names it at its
-    // new index (`par_after`).
     lemma root_at_other(self: &Model<E, K, V>, m1: &Model<E, K, V>, rp: *mut Leaf<K, V>, rb: usize, i: int)
         requires self.root_rel(m1, rp, rb)
         requires 0 < i && i < self.nodes.len()
@@ -10761,7 +10116,6 @@ extend<E, K, V> Model<E, K, V> {
         ensures m1.nodes[i].par == self.par_after(0, -1, self.nodes.len(), i) && m1.nodes[i].pidx == self.nodes[i].pidx
     {}
 
-    // After that push, the new root is well formed.
     lemma root_split_ok_root(self: &Model<E, K, V>, m1: &Model<E, K, V>, rp: *mut Leaf<K, V>, rb: usize)
         requires self.root_rel(m1, rp, rb)
         ensures m1.model_ok(0)
@@ -10785,7 +10139,6 @@ extend<E, K, V> Model<E, K, V> {
         m1.model_intro_inner(0);
     }
 
-    // After that push, the old root's edge `j`: the same child, which names its new index.
     lemma root_nedge(self: &Model<E, K, V>, m1: &Model<E, K, V>, rp: *mut Leaf<K, V>, rb: usize, j: int)
         requires self.root_rel(m1, rp, rb)
         requires self.nodes[0].h > 0 && 0 <= j && j <= self.nodes[0].len
@@ -10799,7 +10152,6 @@ extend<E, K, V> Model<E, K, V> {
         m1.child_intro(self.nodes.len(), j);
     }
 
-    // `root_nedge`: the link.
     lemma root_nl(self: &Model<E, K, V>, m1: &Model<E, K, V>, rp: *mut Leaf<K, V>, rb: usize, j: int)
         requires self.root_rel(m1, rp, rb)
         requires self.nodes[0].h > 0 && 0 <= j && j <= self.nodes[0].len
@@ -10820,7 +10172,6 @@ extend<E, K, V> Model<E, K, V> {
         m1.link_intro(n, j, x, m1.nodes[n].edge[j]);
     }
 
-    // `root_nedge`: the range.
     lemma root_nr(self: &Model<E, K, V>, m1: &Model<E, K, V>, rp: *mut Leaf<K, V>, rb: usize, j: int)
         requires self.root_rel(m1, rp, rb)
         requires self.nodes[0].h > 0 && 0 <= j && j <= self.nodes[0].len
@@ -10848,7 +10199,6 @@ extend<E, K, V> Model<E, K, V> {
         );
     }
 
-    // `root_nedge`: the step.
     lemma root_ns(self: &Model<E, K, V>, m1: &Model<E, K, V>, rp: *mut Leaf<K, V>, rb: usize, j: int)
         requires self.root_rel(m1, rp, rb)
         requires self.nodes[0].h > 0 && 0 <= j && j <= self.nodes[0].len
@@ -10874,7 +10224,6 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // After that push, the first `k` edges of the old root are well formed.
     lemma root_nedges(self: &Model<E, K, V>, m1: &Model<E, K, V>, rp: *mut Leaf<K, V>, rb: usize, k: int)
         requires self.root_rel(m1, rp, rb)
         requires self.nodes[0].h > 0 && 0 <= k && k <= self.nodes[0].len + 1
@@ -10887,7 +10236,6 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // After that push, the old root is well formed but for one key over capacity, below the new root.
     lemma root_ok_n(self: &Model<E, K, V>, m1: &Model<E, K, V>, rp: *mut Leaf<K, V>, rb: usize)
         requires self.root_rel(m1, rp, rb)
         ensures m1.over_ok(self.nodes.len())
@@ -10920,8 +10268,6 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // After that push, a node but the two roots keeps its parent link, through the old root's new index
-    // for a child of it.
     lemma root_up_other(self: &Model<E, K, V>, m1: &Model<E, K, V>, rp: *mut Leaf<K, V>, rb: usize, i: int)
         requires self.root_rel(m1, rp, rb)
         requires 0 < i && i < self.nodes.len()
@@ -10943,7 +10289,6 @@ extend<E, K, V> Model<E, K, V> {
         m1.up_intro(i);
     }
 
-    // After that push, the first `k` children of a node but the roots keep their entries.
     lemma root_children(self: &Model<E, K, V>, m1: &Model<E, K, V>, rp: *mut Leaf<K, V>, rb: usize, i: int, k: int)
         requires self.root_rel(m1, rp, rb)
         requires 0 < i && i < self.nodes.len() && self.nodes[i].h > 0 && self.model_ok(i) && 0 <= k && k <= self.nodes[i].len + 1
@@ -10963,7 +10308,6 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // After that push, a node but the roots is well formed.
     lemma root_ok_other(self: &Model<E, K, V>, m1: &Model<E, K, V>, rp: *mut Leaf<K, V>, rb: usize, i: int)
         requires self.root_rel(m1, rp, rb)
         requires 0 < i && i < self.nodes.len()
@@ -10980,7 +10324,6 @@ extend<E, K, V> Model<E, K, V> {
         self.same_node(m1, i);
     }
 
-    // After that push, the first `k` nodes but the old root are well formed.
     lemma root_ok_to(self: &Model<E, K, V>, m1: &Model<E, K, V>, rp: *mut Leaf<K, V>, rb: usize, k: int)
         requires self.root_rel(m1, rp, rb)
         requires 0 <= k && k <= self.nodes.len() + 1
@@ -10997,7 +10340,6 @@ extend<E, K, V> Model<E, K, V> {
         }
     }
 
-    // A root push: every node is well formed but the old root, which may hold one key over capacity.
     lemma root_model(self: &Model<E, K, V>, m1: &Model<E, K, V>, rp: *mut Leaf<K, V>, rb: usize)
         requires self.root_rel(m1, rp, rb)
         ensures m1.wf_over(self.nodes.len())
@@ -11009,7 +10351,6 @@ extend<E, K, V> Model<E, K, V> {
         m1.wf_over_intro(self.nodes.len());
     }
 
-    // Node `i`, `g` or an ancestor of it at most `d` links up (`anc`), holds `g`'s range of keys.
     lemma anc_range(self: &Model<E, K, V>, i: int, g: int, d: int)
         requires self.model_wf() && 0 <= i && i < self.nodes.len() && 0 <= g && g < self.nodes.len()
         requires self.anc(i, g, d)
@@ -11040,7 +10381,6 @@ extend<E, K, V> Model<E, K, V> {
     }
 }
 
-// Take edge `i` of internal node `n`: its child leaves the node, which keeps no edge there.
 const fn take_edge<K, V, A: Allocator>(n: *mut Leaf<K, V>, i: usize) Edge<K, V, A>
     requires i <= CAPACITY
     ensures |r| r.bits == old(slot_edges::<K, V>(n))[i as int].bits
@@ -11055,7 +10395,6 @@ const fn take_edge<K, V, A: Allocator>(n: *mut Leaf<K, V>, i: usize) Edge<K, V, 
     return e;
 }
 
-// Link `e` as edge `i` of internal node `n`, a slot without a child.
 const fn put_edge<K, V, A: Allocator>(n: *mut Leaf<K, V>, i: usize, e: Edge<K, V, A>)
     requires i <= CAPACITY
     ensures node_edge::<K, V, A>(n, i as int) == old(e.bits)
@@ -11071,23 +10410,18 @@ const fn put_edge<K, V, A: Allocator>(n: *mut Leaf<K, V>, i: usize, e: Edge<K, V
     unsafe (*(n as *mut Internal<K, V, A>)).edges[i] = e;
 }
 
-// Edges `a..a + j` of `s` with the bits of edges `b..b + j` of `t`, and edge `a + j` with `b + j`'s: the
-// first `j + 1`.
 lemma bits_one<K, V>(s: Seq<Edge<K, V, Global>>, t: Seq<Edge<K, V, Global>>, a: int, b: int, j: int)
     requires 0 <= a && 0 <= b && 0 <= j && a + j < s.len() && b + j < t.len()
     requires forall q in 0..j { s[a + q].bits == t[b + q].bits } && s[a + j].bits == t[b + j].bits
     ensures forall q in 0..j + 1 { s[a + q].bits == t[b + q].bits }
 {}
 
-// Edges `a + j + 1..a + c` of `s` with the bits of edges `b + j + 1..b + c` of `t`, and edge `a + j` with
-// `b + j`'s: those from `j`.
 lemma bits_lo<K, V>(s: Seq<Edge<K, V, Global>>, t: Seq<Edge<K, V, Global>>, a: int, b: int, j: int, c: int)
     requires 0 <= a && 0 <= b && 0 <= j && j < c && a + c <= s.len() && b + c <= t.len()
     requires forall q in j + 1..c { s[a + q].bits == t[b + q].bits } && s[a + j].bits == t[b + j].bits
     ensures forall q in j..c { s[a + q].bits == t[b + q].bits }
 {}
 
-// Move edge `s` of internal node `n` to slot `d`: slot `s` then holds no edge.
 const fn move_edge<K, V, A: Allocator>(n: *mut Leaf<K, V>, d: usize, s: usize)
     requires d <= CAPACITY && s <= CAPACITY
     ensures slot_edges::<K, V>(n) == old(slot_edges::<K, V>(n)).update(s as int, Edge::<K, V, Global> { bits: 0 }).update(
@@ -11104,7 +10438,6 @@ const fn move_edge<K, V, A: Allocator>(n: *mut Leaf<K, V>, d: usize, s: usize)
     put_edge::<K, V, A>(n, d, e);
 }
 
-// `t`, `s` with element `a` then element `b` replaced: `y` at `b`, and `s`'s element at every other index.
 lemma upd_two<T>(s: Seq<T>, t: Seq<T>, a: int, x: T, b: int, y: T)
     requires 0 <= a && a < s.len() && 0 <= b && b < s.len() && t == s.update(a, x).update(b, y)
     ensures t.len() == s.len() && t[b] == y && forall i in 0..s.len() { i == a || i == b || t[i] == s[i] }
@@ -11114,8 +10447,6 @@ lemma upd_two<T>(s: Seq<T>, t: Seq<T>, a: int, x: T, b: int, y: T)
     upd_same::<T>(s.update(a, x), t, b, y);
 }
 
-// The edges `t` of a node after edge `k + 1` of `ep` (its first `pn + 1` bits `bs`) is cleared (`e1`) and
-// `c` edges move from `si` down to `di`: `bs` without bit `k + 1`, the first `pn`.
 lemma edel_seq<K, V>(
     t: Seq<Edge<K, V, Global>>,
     e1: Seq<Edge<K, V, Global>>,
@@ -11156,8 +10487,6 @@ lemma edel_seq<K, V>(
     bits_eq::<K, V>(t, es, pn);
 }
 
-// The edges `t` of node `l` after `c` edges of `er` move onto `el` at `di`: `l`'s first `ln + 1` bits, then
-// `er`'s first `rn + 1`.
 lemma ecat_seq<K, V>(
     t: Seq<Edge<K, V, Global>>,
     el: Seq<Edge<K, V, Global>>,
@@ -11193,9 +10522,6 @@ lemma ecat_seq<K, V>(
     bits_eq::<K, V>(t, es, ln + rn + 2);
 }
 
-// Merge child `r` (edge `k + 1` of node `p`) of height `h` into its left sibling `l` (edge `k`) through `p`'s
-// key `k`: `l` takes that key, `r`'s keys and, above the leaves, `r`'s edges; `p` loses key `k` and edge
-// `k + 1`, whose edge (`r`'s) the result is.
 const fn merge_nodes<K, V, A: Allocator>(p: *mut Leaf<K, V>, k: usize, l: *mut Leaf<K, V>, r: *mut Leaf<K, V>, h: usize) Edge<
     K,
     V,
@@ -11245,8 +10571,6 @@ const fn merge_nodes<K, V, A: Allocator>(p: *mut Leaf<K, V>, k: usize, l: *mut L
     return g;
 }
 
-// Take edge `k + 1` of internal node `p` of `pn` keys out, the later ones one slot down: `p`'s first `pn` edges
-// lose edge `k + 1`, whose edge the result is.
 const fn edges_del<K, V, A: Allocator>(p: *mut Leaf<K, V>, k: usize, pn: usize) Edge<K, V, A>
     requires nheld::<K, V, A>(p, 1) && k < pn && pn <= CAPACITY
     ensures |g| g.bits == old(bits_of::<K, V>(slot_edges::<K, V>(p), pn as int + 1))[k as int + 1]
@@ -11283,7 +10607,6 @@ const fn edges_del<K, V, A: Allocator>(p: *mut Leaf<K, V>, k: usize, pn: usize) 
     return g;
 }
 
-// Append the `rn + 1` edges of internal node `r` to the `ln + 1` of internal node `l`.
 const fn edges_cat<K, V, A: Allocator>(l: *mut Leaf<K, V>, r: *mut Leaf<K, V>, ln: usize, rn: usize)
     requires nheld::<K, V, A>(l, 1) && nheld::<K, V, A>(r, 1) && l != r && ln as int + rn as int + 2 <= CAPACITY as int + 1
     ensures bits_of::<K, V>(slot_edges::<K, V>(l), ln as int + rn as int + 2) == old(bits_of::<K, V>(
@@ -11305,8 +10628,6 @@ const fn edges_cat<K, V, A: Allocator>(l: *mut Leaf<K, V>, r: *mut Leaf<K, V>, l
     ecat_seq::<K, V>(slot_edges::<K, V>(l), el, er, ln as int, rn as int, (ln + 1) as int, (rn + 1) as int);
 }
 
-// Move edge 0 of internal node `r` (edges `0..b + 1`) onto the end of internal node `l` (edge `a`), and
-// shift `r`'s others down one: a steal from the right's edges.
 const fn edges_right<K, V, A: Allocator>(l: *mut Leaf<K, V>, r: *mut Leaf<K, V>, a: usize, b: usize)
     requires nheld::<K, V, A>(l, 1) && nheld::<K, V, A>(r, 1) && l != r && a <= CAPACITY && b <= CAPACITY
     ensures nheld::<K, V, A>(l, 1) && nheld::<K, V, A>(r, 1)
@@ -11357,8 +10678,6 @@ const fn edges_right<K, V, A: Allocator>(l: *mut Leaf<K, V>, r: *mut Leaf<K, V>,
     bits_eq::<K, V>(slot_edges::<K, V>(r), rs, b as int);
 }
 
-// Move the last `c` edges of internal node `l` (`a + 1` edges) onto the front of internal node `r` (`b + 1`
-// edges), whose edges shift up `c`: a steal of `c` keys from the left's edges.
 const fn edges_left<K, V, A: Allocator>(l: *mut Leaf<K, V>, r: *mut Leaf<K, V>, a: usize, b: usize, c: usize)
     requires nheld::<K, V, A>(l, 1) && nheld::<K, V, A>(r, 1) && l != r && 0 < c && c <= a && a <= CAPACITY && b <= CAPACITY - c
     ensures nheld::<K, V, A>(l, 1) && nheld::<K, V, A>(r, 1)
@@ -11415,19 +10734,16 @@ const fn edges_left<K, V, A: Allocator>(l: *mut Leaf<K, V>, r: *mut Leaf<K, V>, 
     bits_eq::<K, V>(sr, es, b as int + 1 + c as int);
 }
 
-// Edge bits `0..n` of `s` equal to `es`'s and edge `n`'s too: `0..n + 1`.
 lemma bits_pt<K, V>(s: Seq<Edge<K, V, Global>>, es: Seq<usize>, n: int)
     requires 0 <= n && n < s.len() && n < es.len() && forall q in 0..n { s[q].bits == es[q] } && s[n].bits == es[n]
     ensures forall q in 0..n + 1 { s[q].bits == es[q] }
 {}
 
-// Elements `0..n` of `t`, `s` with element `i >= n` replaced: `s`'s.
 lemma upd_below<T>(s: Seq<T>, t: Seq<T>, i: int, x: T, n: int)
     requires 0 <= i && i < s.len() && 0 <= n && n <= i && t == s.update(i, x)
     ensures forall q in 0..n { t[q] == s[q] }
 {}
 
-// The bits of the first `n` edge slots, each `es`'s: `es`.
 lemma bits_eq<K, V>(s: Seq<Edge<K, V, Global>>, es: Seq<usize>, n: int)
     requires 0 <= n && n <= s.len() && es.len() == n && forall q in 0..n { s[q].bits == es[q] }
     ensures bits_of::<K, V>(s, n) == es
@@ -11436,7 +10752,6 @@ lemma bits_eq<K, V>(s: Seq<Edge<K, V, Global>>, es: Seq<usize>, n: int)
     assert forall q in 0..n { bits_of::<K, V>(s, n)[q] == es[q] } by {};
 }
 
-// Whether `s` is `s0` with `count` edge bits moved from `si` to `di` and slots below both unchanged.
 @opaque
 spec fn edges_shifted<K, V>(s: Seq<Edge<K, V, Global>>, s0: Seq<Edge<K, V, Global>>, di: int, si: int, count: int) bool {
     return s.len() == s0.len() && forall q in 0..count { s[di + q].bits == s0[si + q].bits } && forall q in 0..s0.len() as int {
@@ -11458,8 +10773,6 @@ lemma edges_shifted_open<K, V>(s: Seq<Edge<K, V, Global>>, s0: Seq<Edge<K, V, Gl
     ensures forall q in 0..s0.len() as int { q >= di || q >= si || s[q] == s0[q] }
 {}
 
-// Move `count` edges of internal node `src` from `si` to node `dst` at `di`, each taken before it is
-// linked: within a node (ranges may overlap), or into another node.
 const fn move_edges<K, V, A: Allocator>(dst: *mut Leaf<K, V>, di: usize, src: *mut Leaf<K, V>, si: usize, count: usize)
     requires di as int + count as int <= CAPACITY as int + 1 && si as int + count as int <= CAPACITY as int + 1
     requires dst == src || nheld::<K, V, A>(dst, 1) && nheld::<K, V, A>(src, 1)
@@ -11668,7 +10981,6 @@ const fn move_edges<K, V, A: Allocator>(dst: *mut Leaf<K, V>, di: usize, src: *m
     }
 }
 
-// A new empty leaf from `alloc`, without a parent.
 fn new_leaf<K, V, A: Allocator>(alloc: &mut A) Edge<K, V, A>
     panics if false
     ensures |r| (r.bits & 1) == 1 && r.bits != 1 && nheld::<K, V, A>(node_at::<K, V>(r.bits), 0)
@@ -11681,7 +10993,6 @@ fn new_leaf<K, V, A: Allocator>(alloc: &mut A) Edge<K, V, A>
     return Edge::<K, V, A> { bits: n as usize + 1 };
 }
 
-// A new empty internal node from `alloc`, without a parent or a child.
 fn new_internal<K, V, A: Allocator>(alloc: &mut A) Edge<K, V, A>
     panics if false
     ensures |r| (r.bits & 1) == 0 && r.bits != 0 && nheld::<K, V, A>(node_at::<K, V>(r.bits), 1)
@@ -11695,7 +11006,6 @@ fn new_internal<K, V, A: Allocator>(alloc: &mut A) Edge<K, V, A>
     return Edge::<K, V, A> { bits: node as usize };
 }
 
-// Free the node `e` names through `alloc`.
 fn free_edge<K, V, A: Allocator>(alloc: &mut A, e: Edge<K, V, A>)
     requires edge_ok::<K, V, A>(e.bits)
 {
@@ -11705,22 +11015,20 @@ fn free_edge<K, V, A: Allocator>(alloc: &mut A, e: Edge<K, V, A>)
     }
 }
 
-/// One end of a range: `Included(x)` and `Excluded(x)` bound the range at `x`, `Unbounded` does not
-/// bound that end.
+/// Endpoint bound for a key range passed to [`BTreeMap::range`] or [`BTreeSet::range`].
 pub enum Bound<T> {
+    /// Inclusive bound containing the endpoint value.
     Included(T),
+    /// Exclusive bound omitting the endpoint value.
     Excluded(T),
+    /// Unbounded endpoint with no limit in this direction.
     Unbounded,
 }
 
-// ---- Key order and the dict of a map ----
-
-// Whether the keys of `s` strictly increase.
 spec fn sorted_kv<K: Ord, V>(s: Seq<(K, V)>) bool {
     return forall i in 1..s.len() { K::less(&s[i - 1].0, &s[i].0) };
 }
 
-// The dict of the pairs of `s`, a later pair's value winning. Opaque: `dict_def` unfolds it one pair.
 @opaque
 spec fn dict_of<K: Ord, V>(s: Seq<(K, V)>) Dict<K, V>
     decreases s.len()
@@ -11732,8 +11040,6 @@ spec fn dict_of<K: Ord, V>(s: Seq<(K, V)>) Dict<K, V>
     return dict_of::<K, V>(s.take(n)).insert(s[n].0, s[n].1);
 }
 
-// `dict_of` one pair down: the empty dict of no pair, else the dict of all but the last pair with the last
-// one inserted.
 lemma dict_def<K: Ord, V>(s: Seq<(K, V)>)
     ensures s.len() == 0 ==> dict_of::<K, V>(s) == Dict::<K, V>::empty()
     ensures s.len() > 0 ==> dict_of::<K, V>(s) == dict_of::<K, V>(s.take(s.len() - 1)).insert(
@@ -11742,7 +11048,6 @@ lemma dict_def<K: Ord, V>(s: Seq<(K, V)>)
     )
 {}
 
-// A sorted sequence's keys are in order at any two indexes, and none is equivalent to another.
 lemma sorted_at<K: Ord, V>(s: Seq<(K, V)>, i: int, j: int)
     requires sorted_kv::<K, V>(s) && 0 <= i && i < j && j < s.len()
     ensures K::less(&s[i].0, &s[j].0) && !K::equiv(&s[i].0, &s[j].0)
@@ -11764,7 +11069,6 @@ lemma sorted_at<K: Ord, V>(s: Seq<(K, V)>, i: int, j: int)
     }
 }
 
-// A prefix of a sorted sequence is sorted.
 lemma sorted_take<K: Ord, V>(s: Seq<(K, V)>, n: int)
     requires sorted_kv::<K, V>(s) && 0 <= n && n <= s.len()
     ensures sorted_kv::<K, V>(s.take(n))
@@ -11772,7 +11076,6 @@ lemma sorted_take<K: Ord, V>(s: Seq<(K, V)>, n: int)
     assert forall i in 1..n { s.take(n)[i - 1] == s[i - 1] && s.take(n)[i] == s[i] } by {};
 }
 
-// Key `k` equivalent to the key at `i` of sorted `s`: the dict has it, with the value at `i`.
 lemma dict_at<K: Ord, V>(s: Seq<(K, V)>, i: int, k: K)
     requires sorted_kv::<K, V>(s) && 0 <= i && i < s.len() && K::equiv(&s[i].0, &k)
     ensures dict_of::<K, V>(s).has(k) && dict_of::<K, V>(s).get(k) == s[i].1
@@ -11799,7 +11102,6 @@ lemma dict_at<K: Ord, V>(s: Seq<(K, V)>, i: int, k: K)
     }
 }
 
-// Key `k` equivalent to no key of `s`: the dict does not have it.
 lemma dict_none<K: Ord, V>(s: Seq<(K, V)>, k: K)
     requires forall i in 0..s.len() { !K::equiv(&s[i].0, &k) }
     ensures !dict_of::<K, V>(s).has(k)
@@ -11820,12 +11122,10 @@ lemma dict_none<K: Ord, V>(s: Seq<(K, V)>, k: K)
     }
 }
 
-// Whether `k` lies strictly between the keys of `s` around gap `p`.
 spec fn gap_ok<K: Ord, V>(s: Seq<(K, V)>, p: int, k: K) bool {
     return 0 <= p && p <= s.len() && (p == 0 || K::less(&s[p - 1].0, &k)) && (p == s.len() || K::less(&k, &s[p].0));
 }
 
-// Sorted keys without the pair at `p`: sorted, with that pair's key between the pairs around `p`.
 lemma sorted_del<K: Ord, V>(s: Seq<(K, V)>, p: int)
     requires sorted_kv::<K, V>(s) && 0 <= p && p < s.len()
     ensures sorted_kv::<K, V>(del::<(K, V)>(s, p)) && gap_ok::<K, V>(del::<(K, V)>(s, p), p, s[p].0)
@@ -11845,7 +11145,6 @@ lemma sorted_del<K: Ord, V>(s: Seq<(K, V)>, p: int)
     }
 }
 
-// The dict of the pairs without the one at `p`: the dict without its key.
 lemma dict_del<K: Ord, V>(s: Seq<(K, V)>, p: int)
     requires sorted_kv::<K, V>(s) && 0 <= p && p < s.len()
     ensures dict_of::<K, V>(del::<(K, V)>(s, p)) == dict_of::<K, V>(s).remove(s[p].0)
@@ -11863,14 +11162,12 @@ lemma dict_del<K: Ord, V>(s: Seq<(K, V)>, p: int)
     assert d.insert(k, v).remove(k) == d by {};
 }
 
-// `s` with pair `x` at `p`.
 spec fn ins_kv<K, V>(s: Seq<(K, V)>, p: int, x: (K, V)) Seq<(K, V)>
     requires 0 <= p && p <= s.len()
 {
     return s.take(p).push(x).concat(s.skip(p));
 }
 
-// Whether `a` is `b` with pair `x` at `p`. Opaque: a change of several steps carries it.
 @opaque
 spec fn gk_ins<K, V>(a: Seq<(K, V)>, b: Seq<(K, V)>, p: int, x: (K, V)) bool {
     return 0 <= p && p <= b.len() && a == ins_kv::<K, V>(b, p, x);
@@ -11881,7 +11178,6 @@ lemma gk_ins_intro<K, V>(a: Seq<(K, V)>, b: Seq<(K, V)>, p: int, x: (K, V))
     ensures gk_ins::<K, V>(a, b, p, x)
 {}
 
-// An insert at the end is a push.
 lemma ins_kv_end<K, V>(s: Seq<(K, V)>, x: (K, V))
     ensures ins_kv::<K, V>(s, s.len(), x) == s.push(x)
 {
@@ -11893,7 +11189,6 @@ lemma gk_ins_elim<K, V>(a: Seq<(K, V)>, b: Seq<(K, V)>, p: int, x: (K, V))
     ensures 0 <= p && p <= b.len() && a == ins_kv::<K, V>(b, p, x)
 {}
 
-// Inserting a key between its neighbors keeps the keys sorted.
 lemma sorted_ins<K: Ord, V>(s: Seq<(K, V)>, p: int, k: K, v: V)
     requires sorted_kv::<K, V>(s) && gap_ok::<K, V>(s, p, k)
     ensures sorted_kv::<K, V>(ins_kv::<K, V>(s, p, (k, v)))
@@ -11905,7 +11200,6 @@ lemma sorted_ins<K: Ord, V>(s: Seq<(K, V)>, p: int, k: K, v: V)
     assert forall i in p + 1..s.len() as int + 1 { t[i] == s[i - 1] } by {};
 }
 
-// `sorted_ins` of a pair.
 lemma sorted_ins_kv<K: Ord, V>(s: Seq<(K, V)>, p: int, x: (K, V))
     requires sorted_kv::<K, V>(s) && gap_ok::<K, V>(s, p, x.0)
     ensures sorted_kv::<K, V>(ins_kv::<K, V>(s, p, x))
@@ -11914,7 +11208,6 @@ lemma sorted_ins_kv<K: Ord, V>(s: Seq<(K, V)>, p: int, x: (K, V))
     assert (x.0, x.1) == x by {};
 }
 
-// `dict_ins` of a pair.
 lemma dict_ins_kv<K: Ord, V>(s: Seq<(K, V)>, p: int, x: (K, V))
     requires sorted_kv::<K, V>(s) && gap_ok::<K, V>(s, p, x.0)
     ensures dict_of::<K, V>(ins_kv::<K, V>(s, p, x)) == dict_of::<K, V>(s).insert(x.0, x.1)
@@ -11923,7 +11216,6 @@ lemma dict_ins_kv<K: Ord, V>(s: Seq<(K, V)>, p: int, x: (K, V))
     assert (x.0, x.1) == x by {};
 }
 
-// The dict of no pairs, and of one.
 lemma dict_one<K: Ord, V>(x: (K, V))
     ensures dict_of::<K, V>(Seq::<(K, V)>::empty()) == Dict::<K, V>::empty()
     ensures dict_of::<K, V>(Seq::<(K, V)>::empty().push(x)) == Dict::<K, V>::empty().insert(x.0, x.1)
@@ -11935,7 +11227,6 @@ lemma dict_one<K: Ord, V>(x: (K, V))
     assert dict_of::<K, V>(t) == dict_of::<K, V>(t.take(0)).insert(t[0].0, t[0].1) by {};
 }
 
-// Inserting a new key at its sorted place inserts it into the dict.
 lemma dict_ins<K: Ord, V>(s: Seq<(K, V)>, p: int, k: K, v: V)
     requires sorted_kv::<K, V>(s) && gap_ok::<K, V>(s, p, k)
     ensures dict_of::<K, V>(ins_kv::<K, V>(s, p, (k, v))) == dict_of::<K, V>(s).insert(k, v)
@@ -11963,7 +11254,6 @@ lemma dict_ins<K: Ord, V>(s: Seq<(K, V)>, p: int, k: K, v: V)
         dict_def::<K, V>(s);
         assert dict_of::<K, V>(t) == dict_of::<K, V>(t0).insert(s[n - 1].0, s[n - 1].1) by {};
         assert dict_of::<K, V>(s) == dict_of::<K, V>(s0).insert(s[n - 1].0, s[n - 1].1) by {};
-        // `k` is less than the last key: not equivalent to it, so the two inserts commute.
         if p < n - 1 {
             sorted_at::<K, V>(s, p, n - 1);
             K::less_trans(&k, &s[p].0, &s[n - 1].0);
@@ -11980,7 +11270,6 @@ lemma dict_ins<K: Ord, V>(s: Seq<(K, V)>, p: int, k: K, v: V)
     }
 }
 
-// Replacing the value at `i` maps its key to the new value.
 lemma dict_set<K: Ord, V>(s: Seq<(K, V)>, i: int, v: V)
     requires sorted_kv::<K, V>(s) && 0 <= i && i < s.len()
     ensures dict_of::<K, V>(s.update(i, (s[i].0, v))) == dict_of::<K, V>(s).insert(s[i].0, v)
@@ -12014,7 +11303,6 @@ lemma dict_set<K: Ord, V>(s: Seq<(K, V)>, i: int, v: V)
     }
 }
 
-// A sorted sequence's dict has one key per pair.
 lemma dict_len<K: Ord, V>(s: Seq<(K, V)>)
     requires sorted_kv::<K, V>(s)
     ensures dict_of::<K, V>(s).len() == s.len()
@@ -12041,7 +11329,6 @@ lemma dict_len<K: Ord, V>(s: Seq<(K, V)>)
     }
 }
 
-// Every key before index `j` of a sorted sequence is less than key `j`, and none is equivalent to it.
 lemma sorted_all<K: Ord, V>(s: Seq<(K, V)>, j: int)
     requires sorted_kv::<K, V>(s) && 0 <= j && j < s.len()
     ensures forall i in 0..j { K::less(&s[i].0, &s[j].0) && !K::equiv(&s[i].0, &s[j].0) }
@@ -12056,8 +11343,23 @@ lemma sorted_all<K: Ord, V>(s: Seq<(K, V)>, j: int)
     }
 }
 
-/// An ordered map from K to V through allocator A: a B-tree of nodes that hold up to 15 keys and
-/// values each in flat arrays. Iteration is in increasing key order.
+/// Ordered map from keys `K` to values `V` backed by an order-8 B-tree allocated through `A`.
+///
+/// Keys are unique under `K::cmp` and iterated in strictly ascending order.
+///
+/// ```superc
+/// # import std::collections::btree as *;
+/// # fn main() i32 {
+/// let mut m = BTreeMap::<i32, i32>::new();
+/// m.insert(20, 2);
+/// m.insert(10, 1);
+/// m.insert(30, 3);
+/// assert(*m.get(&20).unwrap() == 2);
+/// assert(m.pop_first() == Some((10, 1)));
+/// assert(m.len() == 2);
+/// # return 0;
+/// # }
+/// ```
 pub struct BTreeMap<K: Ord, V, A: Allocator = Global>
     invariant sorted_kv::<K, V>(self.m.gk)
     invariant self.len == 0 == (self.root.bits == 0) && self.root.bits == 0 == (self.m.nodes.len() == 0)
@@ -12067,20 +11369,13 @@ pub struct BTreeMap<K: Ord, V, A: Allocator = Global>
     invariant self.m.model_wf()
     invariant self.m.filled(-1)
 {
-    root: Edge<K, V, A>, // no edge exactly when len == 0
-    height: usize, // edges from the root to every leaf
+    root: Edge<K, V, A>,
+    height: usize,
     len: usize,
     alloc: A,
-    // Every node of the tree, the root first (`node_held`). Each knows its index (`Leaf::gi`), so no two
-    // are one. The model of each (`model_ok`): its height, live slots, keys, edge bits, parent index and
-    // edge, children's indexes, and its subtree's range in `gk`, the map's keys in order.
     ghost m: Model<(K, V), K, V>,
 }
 
-// ---- The descent to a key ----
-
-// Whether `key` lies in node `i`'s range of the map's keys: after the key before the range, before the
-// key after it.
 spec fn in_range<K: Ord, V>(m: &Model<(K, V), K, V>, i: int, key: K) bool
     requires 0 <= i && i < m.nodes.len()
 {
@@ -12092,8 +11387,6 @@ spec fn in_range<K: Ord, V>(m: &Model<(K, V), K, V>, i: int, key: K) bool
     ));
 }
 
-// The index in the map's keys of key `j` of node `i`: a leaf's from its offset, an internal node's at the
-// end of the child before it.
 spec fn key_pos<K, V>(m: &Model<(K, V), K, V>, i: int, j: int) int
     requires 0 <= i && i < m.nodes.len() && 0 <= j && j < m.nodes[i].len
 {
@@ -12107,7 +11400,6 @@ spec fn key_pos<K, V>(m: &Model<(K, V), K, V>, i: int, j: int) int
     return m.nodes[c].off + m.nodes[c].sz;
 }
 
-// Key `j` of node `i` is the map's key at `key_pos`.
 lemma pos_ok<K, V>(m: &Model<(K, V), K, V>, i: int, j: int)
     requires m.model_wf() && 0 <= i && i < m.nodes.len() && 0 <= j && j < m.nodes[i].len
     ensures 0 <= key_pos::<K, V>(m, i, j) && key_pos::<K, V>(m, i, j) < m.gk.len() && m.nodes[i].keys.len() == m.nodes[i].len
@@ -12121,8 +11413,6 @@ lemma pos_ok<K, V>(m: &Model<(K, V), K, V>, i: int, j: int)
     }
 }
 
-// The child at edge `e` of internal node `i` holds `key` in its range where `key` is in `i`'s and lies
-// between the keys of `i` around the edge.
 lemma child_in<K: Ord, V>(m: &Model<(K, V), K, V>, i: int, e: int, key: K)
     requires m.model_wf() && 0 <= i && i < m.nodes.len() && m.nodes[i].h > 0 && 0 <= e && e <= m.nodes[i].len
     requires in_range::<K, V>(m, i, key) && m.nodes[i].keys.len() == m.nodes[i].len
@@ -12162,8 +11452,6 @@ lemma child_in<K: Ord, V>(m: &Model<(K, V), K, V>, i: int, e: int, key: K)
     assert in_range::<K, V>(m, c, key) by {};
 }
 
-// In leaf `i`, gap `idx` between keys less and greater than `key` in `i`'s range: `key`'s place in the
-// map's keys.
 lemma leaf_in<K: Ord, V>(m: &Model<(K, V), K, V>, i: int, idx: int, key: K)
     requires m.model_wf() && 0 <= i && i < m.nodes.len() && m.nodes[i].h == 0 && 0 <= idx && idx <= m.nodes[i].len
     requires in_range::<K, V>(m, i, key) && m.nodes[i].keys.len() == m.nodes[i].len
@@ -12176,7 +11464,6 @@ lemma leaf_in<K: Ord, V>(m: &Model<(K, V), K, V>, i: int, idx: int, key: K)
     assert m.leaf_ok(i) && m.leaf_keys(i) by {};
 }
 
-// Held node `i`'s slots: its keys and values the model's, and an internal node's edges its edge bits.
 lemma held_slots<K, V, A: Allocator>(m: &Model<(K, V), K, V>, i: int)
     requires m.model_wf() && 0 <= i && i < m.nodes.len() && mem_body::<K, V, A>(m, i)
     ensures raw_len(m.nodes[i].ptr) as int == m.nodes[i].len && m.nodes[i].len <= CAPACITY as int
@@ -12206,8 +11493,6 @@ lemma held_slots<K, V, A: Allocator>(m: &Model<(K, V), K, V>, i: int)
     }
 }
 
-// Whether `key` is past the first `idx` keys of node `n` and before the next one: the result of a search
-// of the node's slots (`search_node`).
 spec fn slots_at<K: Ord, V>(n: *mut Leaf<K, V>, idx: int, key: K) bool {
     let l = raw_len(n) as int;
     return 0 <= idx && idx <= l && l <= CAPACITY as int && forall j in 0..idx {
@@ -12215,7 +11500,6 @@ spec fn slots_at<K: Ord, V>(n: *mut Leaf<K, V>, idx: int, key: K) bool {
     } && (idx == l || K::less(&key, &slot_keys::<K, V>(n)[idx]));
 }
 
-// The model's keys of node `i` around gap `idx` where its slots put `key` there.
 lemma around_keys<K: Ord, V>(m: &Model<(K, V), K, V>, i: int, idx: int, key: K)
     requires 0 <= i && i < m.nodes.len() && slots_at::<K, V>(m.nodes[i].ptr, idx, key)
     requires raw_len(m.nodes[i].ptr) as int == m.nodes[i].len && m.nodes[i].keys.len() == m.nodes[i].len
@@ -12225,8 +11509,6 @@ lemma around_keys<K: Ord, V>(m: &Model<(K, V), K, V>, i: int, idx: int, key: K)
     ensures idx == m.nodes[i].len || K::less(&key, &m.nodes[i].keys[idx].0)
 {}
 
-// A step down from internal node `i`, whose slots put `key` at edge `idx`: the child there holds `key` in its
-// range, and the edge's bits name it.
 lemma step_child<K: Ord, V, A: Allocator>(m: &Model<(K, V), K, V>, i: int, idx: int, key: K)
     requires m.model_wf() && 0 <= i && i < m.nodes.len() && mem_body::<K, V, A>(m, i) && m.nodes[i].h > 0
     requires in_range::<K, V>(m, i, key) && slots_at::<K, V>(m.nodes[i].ptr, idx, key)
@@ -12243,7 +11525,6 @@ lemma step_child<K: Ord, V, A: Allocator>(m: &Model<(K, V), K, V>, i: int, idx: 
     m.link_of(i, idx);
 }
 
-// The end of a descent at leaf `i`, whose slots put `key` at gap `idx`: `key`'s place in the map's keys.
 lemma step_leaf<K: Ord, V, A: Allocator>(m: &Model<(K, V), K, V>, i: int, idx: int, key: K)
     requires m.model_wf() && 0 <= i && i < m.nodes.len() && mem_body::<K, V, A>(m, i) && raw_gi(m.nodes[i].ptr) == i && m.nodes[i].h == 0
     requires in_range::<K, V>(m, i, key) && slots_at::<K, V>(m.nodes[i].ptr, idx, key)
@@ -12256,7 +11537,6 @@ lemma step_leaf<K: Ord, V, A: Allocator>(m: &Model<(K, V), K, V>, i: int, idx: i
     leaf_in::<K, V>(m, i, idx, key);
 }
 
-// A key of node `i`'s slots that `key` is equivalent to: its key in the model.
 lemma step_found<K: Ord, V, A: Allocator>(m: &Model<(K, V), K, V>, i: int, idx: int, key: K)
     requires m.model_wf() && 0 <= i && i < m.nodes.len() && mem_body::<K, V, A>(m, i)
     requires 0 <= idx && idx < raw_len(m.nodes[i].ptr) as int && K::equiv(&key, &slot_keys::<K, V>(m.nodes[i].ptr)[idx])
@@ -12266,7 +11546,6 @@ lemma step_found<K: Ord, V, A: Allocator>(m: &Model<(K, V), K, V>, i: int, idx: 
     held_slots::<K, V, A>(m, i);
 }
 
-// Key `j` of node `i` lies in `i`'s range.
 lemma pos_in<K, V>(m: &Model<(K, V), K, V>, i: int, j: int)
     requires m.model_wf() && 0 <= i && i < m.nodes.len() && 0 <= j && j < m.nodes[i].len
     ensures m.nodes[i].off <= key_pos::<K, V>(m, i, j) && key_pos::<K, V>(m, i, j) < m.nodes[i].off + m.nodes[i].sz
@@ -12281,7 +11560,6 @@ lemma pos_in<K, V>(m: &Model<(K, V), K, V>, i: int, j: int)
     }
 }
 
-// Key `j` of internal node `i` lies in none of its children's ranges.
 lemma pos_out<K, V>(m: &Model<(K, V), K, V>, i: int, j: int, e: int)
     requires m.model_wf() && 0 <= i && i < m.nodes.len() && m.nodes[i].h > 0 && 0 <= j && j < m.nodes[i].len && 0 <= e && e <= m.nodes[i].len
     ensures 0 <= m.nodes[i].ch[e] && m.nodes[i].ch[e] < m.nodes.len()
@@ -12314,7 +11592,6 @@ lemma pos_out<K, V>(m: &Model<(K, V), K, V>, i: int, j: int, e: int)
     }
 }
 
-// Two slots of the model hold two positions of the map's keys: each position has one slot.
 lemma pos_unique<K, V>(m: &Model<(K, V), K, V>, i: int, j: int, g: int, k: int)
     requires m.model_wf() && 0 <= i && i < m.nodes.len() && 0 <= j && j < m.nodes[i].len
     requires 0 <= g && g < m.nodes.len() && 0 <= k && k < m.nodes[g].len && (i != g || j != k)
@@ -12344,7 +11621,6 @@ lemma pos_unique<K, V>(m: &Model<(K, V), K, V>, i: int, j: int, g: int, k: int)
     }
 }
 
-// `pos_unique` of two nodes, `i` the higher.
 lemma pos_apart<K, V>(m: &Model<(K, V), K, V>, i: int, j: int, g: int, k: int)
     requires m.model_wf() && 0 <= i && i < m.nodes.len() && 0 <= j && j < m.nodes[i].len
     requires 0 <= g && g < m.nodes.len() && 0 <= k && k < m.nodes[g].len && i != g && m.nodes[g].h <= m.nodes[i].h
@@ -12369,7 +11645,6 @@ lemma pos_apart<K, V>(m: &Model<(K, V), K, V>, i: int, j: int, g: int, k: int)
     }
 }
 
-// Whether `a` is `b` but at index `p`. Opaque: its lemmas read it at one index (`but_get`).
 @opaque
 spec fn but_at<T>(a: Seq<T>, b: Seq<T>, p: int) bool {
     return a.len() == b.len() && forall q in 0..b.len() { q == p || a[q] == b[q] };
@@ -12390,7 +11665,6 @@ lemma but_upd<T>(b: Seq<T>, p: int, x: T)
     ensures but_at::<T>(b.update(p, x), b, p) && b.update(p, x)[p] == x && b.update(p, x).len() == b.len()
 {}
 
-// Whether `m1` is `m0` with the pair at slot `j` of node `g`, and at its position in the map's keys, `x`.
 @opaque
 spec fn set_rel<K, V>(m0: &Model<(K, V), K, V>, m1: &Model<(K, V), K, V>, g: int, j: int, x: (K, V)) bool {
     if g < 0 || g >= m0.nodes.len() || j < 0 || j >= m0.nodes[g].len {
@@ -12404,7 +11678,6 @@ spec fn set_rel<K, V>(m0: &Model<(K, V), K, V>, m1: &Model<(K, V), K, V>, g: int
     >(m1.gk, m0.gk, p) && m1.gk[p] == x;
 }
 
-// The facts of `set_rel`.
 lemma set_open<K, V>(m0: &Model<(K, V), K, V>, m1: &Model<(K, V), K, V>, g: int, j: int, x: (K, V))
     requires set_rel::<K, V>(m0, m1, g, j, x)
     ensures 0 <= g && g < m0.nodes.len() && 0 <= j && j < m0.nodes[g].len && m1.nodes.len() == m0.nodes.len()
@@ -12418,7 +11691,6 @@ lemma set_open<K, V>(m0: &Model<(K, V), K, V>, m1: &Model<(K, V), K, V>, g: int,
     ensures m1.gk[key_pos::<K, V>(m0, g, j)] == x
 {}
 
-// Node `i` after `set_rel`: all fields except `keys` match `m0`; for `i != g`, the whole `NodeModel` matches.
 lemma set_get<K, V>(m0: &Model<(K, V), K, V>, m1: &Model<(K, V), K, V>, g: int, j: int, x: (K, V), i: int)
     requires set_rel::<K, V>(m0, m1, g, j, x) && 0 <= i && i < m0.nodes.len()
     ensures m1.nodes.len() == m0.nodes.len()
@@ -12433,7 +11705,6 @@ lemma set_get<K, V>(m0: &Model<(K, V), K, V>, m1: &Model<(K, V), K, V>, g: int, 
     }
 }
 
-// `set_rel` preserves layout, shape, and pointers.
 lemma set_layout<K, V>(m0: &Model<(K, V), K, V>, m1: &Model<(K, V), K, V>, g: int, j: int, x: (K, V))
     requires set_rel::<K, V>(m0, m1, g, j, x)
     ensures m0.same_layout(m1) && m0.same_shape(m1) && m0.same_ptrs(m1) && m0.same_ptrs_hs(m1)
@@ -12453,7 +11724,6 @@ lemma set_layout<K, V>(m0: &Model<(K, V), K, V>, m1: &Model<(K, V), K, V>, g: in
     m0.same_layout_shape(m1);
 }
 
-// Row `i` of the change: node `i`'s pairs, `x` at slot `j` of node `g`.
 lemma set_row<K, V>(m0: &Model<(K, V), K, V>, m1: &Model<(K, V), K, V>, g: int, j: int, x: (K, V), i: int, q: int)
     requires set_rel::<K, V>(m0, m1, g, j, x) && m0.model_wf() && 0 <= i && i < m0.nodes.len()
     requires 0 <= q && q < m0.nodes[i].len
@@ -12471,7 +11741,6 @@ lemma set_row<K, V>(m0: &Model<(K, V), K, V>, m1: &Model<(K, V), K, V>, g: int, 
     }
 }
 
-// The length of row `i` after the change.
 lemma set_rowlen<K, V>(m0: &Model<(K, V), K, V>, m1: &Model<(K, V), K, V>, g: int, j: int, x: (K, V), i: int)
     requires set_rel::<K, V>(m0, m1, g, j, x) && m0.model_wf() && 0 <= i && i < m0.nodes.len()
     ensures m0.nodes[i].keys.len() == m0.nodes[i].len && m1.nodes[i].keys.len() == m0.nodes[i].len && m1.nodes.len() == m0.nodes.len()
@@ -12485,7 +11754,6 @@ lemma set_rowlen<K, V>(m0: &Model<(K, V), K, V>, m1: &Model<(K, V), K, V>, g: in
     }
 }
 
-// Position `q` of the map's keys after the change.
 lemma set_key<K, V>(m0: &Model<(K, V), K, V>, m1: &Model<(K, V), K, V>, g: int, j: int, x: (K, V), q: int)
     requires set_rel::<K, V>(m0, m1, g, j, x) && 0 <= q && q < m0.gk.len()
     ensures m1.gk.len() == m0.gk.len()
@@ -12498,7 +11766,6 @@ lemma set_key<K, V>(m0: &Model<(K, V), K, V>, m1: &Model<(K, V), K, V>, g: int, 
     }
 }
 
-// Node `i` after the change is well formed.
 lemma set_node<K, V>(m0: &Model<(K, V), K, V>, m1: &Model<(K, V), K, V>, g: int, j: int, x: (K, V), i: int)
     requires set_rel::<K, V>(m0, m1, g, j, x) && m0.model_wf() && 0 <= i && i < m0.nodes.len()
     ensures m1.model_ok(i)
@@ -12516,7 +11783,6 @@ lemma set_node<K, V>(m0: &Model<(K, V), K, V>, m1: &Model<(K, V), K, V>, g: int,
     }
 }
 
-// `set_node` of a leaf.
 lemma set_leaf<K, V>(m0: &Model<(K, V), K, V>, m1: &Model<(K, V), K, V>, g: int, j: int, x: (K, V), i: int)
     requires set_rel::<K, V>(m0, m1, g, j, x) && m0.model_wf() && 0 <= i && i < m0.nodes.len()
     requires m0.nodes[i].h == 0 && m1.up_ok(i)
@@ -12549,7 +11815,6 @@ lemma set_leaf<K, V>(m0: &Model<(K, V), K, V>, m1: &Model<(K, V), K, V>, g: int,
     m1.model_intro_leaf(i);
 }
 
-// `set_node` of an internal node.
 lemma set_inner<K, V>(m0: &Model<(K, V), K, V>, m1: &Model<(K, V), K, V>, g: int, j: int, x: (K, V), i: int)
     requires set_rel::<K, V>(m0, m1, g, j, x) && m0.model_wf() && 0 <= i && i < m0.nodes.len()
     requires m0.nodes[i].h > 0 && m1.up_ok(i)
@@ -12578,7 +11843,6 @@ lemma set_inner<K, V>(m0: &Model<(K, V), K, V>, m1: &Model<(K, V), K, V>, g: int
     m1.model_intro_inner(i);
 }
 
-// Edge `e` of internal node `i` after the change is well formed.
 lemma set_edge<K, V>(m0: &Model<(K, V), K, V>, m1: &Model<(K, V), K, V>, g: int, j: int, x: (K, V), i: int, e: int)
     requires set_rel::<K, V>(m0, m1, g, j, x) && m0.model_wf() && 0 <= i && i < m0.nodes.len()
     requires m0.nodes[i].h > 0 && 0 <= e && e <= m0.nodes[i].len
@@ -12616,7 +11880,6 @@ lemma set_edge<K, V>(m0: &Model<(K, V), K, V>, m1: &Model<(K, V), K, V>, g: int,
     m1.child_intro(i, e);
 }
 
-// The model after the change is well formed.
 lemma set_wf<K, V>(m0: &Model<(K, V), K, V>, m1: &Model<(K, V), K, V>, g: int, j: int, x: (K, V))
     requires set_rel::<K, V>(m0, m1, g, j, x) && m0.model_wf()
     ensures m1.model_wf()
@@ -12637,7 +11900,6 @@ lemma set_wf<K, V>(m0: &Model<(K, V), K, V>, m1: &Model<(K, V), K, V>, g: int, j
     m1.over_wf(g);
 }
 
-// `set_rel` of the updated sequences.
 lemma set_intro<K, V>(m0: &Model<(K, V), K, V>, m1: &Model<(K, V), K, V>, g: int, j: int, x: (K, V))
     requires m0.model_wf() && 0 <= g && g < m0.nodes.len() && 0 <= j && j < m0.nodes[g].len
     requires m1.nodes == m0.nodes.update(g, m0.nodes[g].with_keys(m0.nodes[g].keys.update(j, x)))
@@ -12653,7 +11915,6 @@ lemma set_intro<K, V>(m0: &Model<(K, V), K, V>, m1: &Model<(K, V), K, V>, g: int
     but_upd::<(K, V)>(m0.gk, key_pos::<K, V>(m0, g, j), x);
 }
 
-// The memory facts of the nodes but `g` (`mem_body`, `mem_link`) of `m0` are those of `m1`.
 lemma set_mem<K, V, A: Allocator>(m0: &Model<(K, V), K, V>, m1: &Model<(K, V), K, V>, g: int, j: int, x: (K, V))
     requires set_rel::<K, V>(m0, m1, g, j, x) && m0.model_wf()
     requires forall i in 0..m0.nodes.len() { i == g || mem_held::<K, V, A>(m0, i) && mem_body::<K, V, A>(m0, i) }
@@ -12683,8 +11944,6 @@ lemma set_mem<K, V, A: Allocator>(m0: &Model<(K, V), K, V>, m1: &Model<(K, V), K
     }
 }
 
-// Every node of `m1` held and matching its model: nodes `g` and `g2` from their facts, each other node from
-// `m0`'s, whose memory and model it shares. One lemma, so that its claims move once.
 lemma but_held<K, V, A: Allocator>(m0: &Model<(K, V), K, V>, m1: &Model<(K, V), K, V>, g: int, g2: int)
     requires m0.same_shape(m1)
     requires 0 <= g && g < m0.nodes.len() && 0 <= g2 && g2 < m0.nodes.len()
@@ -12721,7 +11980,6 @@ lemma but_held<K, V, A: Allocator>(m0: &Model<(K, V), K, V>, m1: &Model<(K, V), 
     work_map::<K, V, A>(m1);
 }
 
-// After the write of the new value into node `g`, which holds its new pairs: every node is its model.
 lemma set_held<K, V, A: Allocator>(m0: &Model<(K, V), K, V>, m1: &Model<(K, V), K, V>, g: int, j: int, x: (K, V))
     requires set_rel::<K, V>(m0, m1, g, j, x) && m0.model_wf()
     requires forall i in 0..m0.nodes.len() { i == g || mem_held::<K, V, A>(m0, i) && mem_body::<K, V, A>(m0, i) }
@@ -12744,8 +12002,6 @@ lemma set_held<K, V, A: Allocator>(m0: &Model<(K, V), K, V>, m1: &Model<(K, V), 
     work_map::<K, V, A>(m1);
 }
 
-// The model and key facts of that change: well formed, sorted keys, and the dict with the key at `g`'s
-// slot `j` mapped to `v`.
 lemma set_keys<K: Ord, V>(m0: &Model<(K, V), K, V>, m1: &Model<(K, V), K, V>, g: int, j: int, v: V)
     requires m0.model_wf() && sorted_kv::<K, V>(m0.gk) && 0 <= g && g < m0.nodes.len() && 0 <= j && j < m0.nodes[g].len
     requires m1.nodes == m0.nodes.update(
@@ -12770,7 +12026,6 @@ lemma set_keys<K: Ord, V>(m0: &Model<(K, V), K, V>, m1: &Model<(K, V), K, V>, g:
     dict_set::<K, V>(m0.gk, p, v);
 }
 
-// Held leaf `g` before its pair `j` leaves: its block, slots and pairs as in the model.
 lemma take_pre<K, V, A: Allocator>(m0: &Model<(K, V), K, V>, g: int, j: int)
     requires m0.model_wf() && 0 <= g && g < m0.nodes.len() && m0.nodes[g].h == 0 && held_m::<K, V, A>(m0, g) && 0 <= j && j < m0.nodes[g].len
     ensures nheld::<K, V, A>(m0.nodes[g].ptr, 0) && raw_gi(m0.nodes[g].ptr) == g
@@ -12831,7 +12086,6 @@ lemma val_pre<K, V, A: Allocator>(m0: &Model<(K, V), K, V>, g: int, j: int, v: V
     assert vs.update(j, v).take(l) == vs.take(l).update(j, v) && ks.take(l)[j] == m0.nodes[g].keys[j].0 by {};
 }
 
-// Held node `g` before pair `x` goes in its slot `j`: its pairs with `x` there are the new model's.
 lemma kv_pre<K, V, A: Allocator>(m0: &Model<(K, V), K, V>, g: int, j: int, x: (K, V))
     requires m0.model_wf() && 0 <= g && g < m0.nodes.len() && held_m::<K, V, A>(m0, g) && 0 <= j && j < m0.nodes[g].len
     ensures m0.nodes[g].h >= 0 && nheld::<K, V, A>(m0.nodes[g].ptr, m0.nodes[g].h) && raw_gi(m0.nodes[g].ptr) == g
@@ -12872,7 +12126,6 @@ lemma kv_pre<K, V, A: Allocator>(m0: &Model<(K, V), K, V>, g: int, j: int, x: (K
     ) by {};
 }
 
-// Replacing the value at `p` keeps the keys sorted.
 lemma sorted_set<K: Ord, V>(s: Seq<(K, V)>, p: int, v: V)
     requires sorted_kv::<K, V>(s) && 0 <= p && p < s.len()
     ensures sorted_kv::<K, V>(s.update(p, (s[p].0, v)))
@@ -12881,7 +12134,6 @@ lemma sorted_set<K: Ord, V>(s: Seq<(K, V)>, p: int, v: V)
     assert t.len() == s.len() && forall q in 0..s.len() { t[q].0 == s[q].0 } by {};
 }
 
-// Two positions of sorted keys with one pair: one position.
 lemma sorted_one<K: Ord, V>(s: Seq<(K, V)>, a: int, b: int)
     requires sorted_kv::<K, V>(s) && 0 <= a && a < s.len() && 0 <= b && b < s.len() && s[a] == s[b]
     ensures a == b
@@ -12894,7 +12146,6 @@ lemma sorted_one<K: Ord, V>(s: Seq<(K, V)>, a: int, b: int)
     }
 }
 
-// Key `j` of node `i` lies at one place of two models of one layout.
 lemma pos_same<K, V>(m0: &Model<(K, V), K, V>, m1: &Model<(K, V), K, V>, i: int, j: int)
     requires m0.model_wf() && 0 <= i && i < m0.nodes.len() && 0 <= j && j < m0.nodes[i].len
     requires m0.same_layout(m1)
@@ -12910,7 +12161,6 @@ lemma pos_same<K, V>(m0: &Model<(K, V), K, V>, m1: &Model<(K, V), K, V>, i: int,
     }
 }
 
-// A key at its gap of sorted keys is equivalent to none of them.
 lemma gap_none<K: Ord, V>(s: Seq<(K, V)>, p: int, k: K)
     requires sorted_kv::<K, V>(s) && gap_ok::<K, V>(s, p, k)
     ensures forall q in 0..s.len() { !K::equiv(&s[q].0, &k) }
@@ -12944,14 +12194,13 @@ lemma gap_none<K: Ord, V>(s: Seq<(K, V)>, p: int, k: K)
     }
 }
 
-// BTreeMap public API.
 extend<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
-    /// The map's entries as a dict: each key mapped to its value.
+    /// Logical dictionary of key-value pairs for verification specs.
     pub spec fn view(self: &BTreeMap<K, V, A>) Dict<K, V> {
         return dict_of::<K, V>(self.m.gk);
     }
 
-    /// An empty map whose nodes come from `alloc`.
+    /// Creates an empty map backed by `alloc` without allocating.
     pub const fn new_in(alloc: A) BTreeMap<K, V, A>
         ensures |r| r.m.gk.len() == 0 && r.view().len() == 0
         panics if false
@@ -12963,12 +12212,12 @@ extend<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
         return b;
     }
 
-    /// The entries in key order.
+    /// Logical sequence of `(key, value)` entries in strictly ascending key order for verification specs.
     pub spec fn entries(self: &BTreeMap<K, V, A>) Seq<(K, V)> {
         return self.m.gk;
     }
 
-    /// The number of entries.
+    /// Returns the number of entries in the map.
     pub const fn len(self: &BTreeMap<K, V, A>) usize
         ensures |r| r as int == self.view().len()
         panics if false
@@ -12977,7 +12226,7 @@ extend<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
         return self.len;
     }
 
-    /// Whether the map has no entry.
+    /// Returns `true` when the map contains no entries.
     pub const fn is_empty(self: &BTreeMap<K, V, A>) bool
         ensures |r| r == (self.view().len() == 0)
         panics if false
@@ -12986,7 +12235,9 @@ extend<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
         return self.len == 0;
     }
 
-    /// The value at the key equivalent to `key`, or `None` when the map has none.
+    /// Returns a reference to the value for `key`, or `None` if absent.
+    ///
+    /// Complexity: O(log n).
     pub fn get(self: &BTreeMap<K, V, A>, key: &K) Option<&V>
         ensures |r| r.is_some() == self.view().has(*key)
         panics if false
@@ -13003,7 +12254,9 @@ extend<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
         return None;
     }
 
-    /// The value at the key equivalent to `key`, to change, or `None` when the map has none.
+    /// Returns a mutable reference to the value for `key`, or `None` if absent.
+    ///
+    /// Complexity: O(log n).
     pub fn get_mut(self: &mut BTreeMap<K, V, A>, key: &K) Option<&mut V>
         ensures |r| r.is_some() == old(self.view()).has(*key)
         panics if false
@@ -13020,7 +12273,9 @@ extend<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
         return None;
     }
 
-    /// The stored key equivalent to `key` and its value, or `None` when the map has none.
+    /// Returns references to the stored key and value matching `key`, or `None` if absent.
+    ///
+    /// Complexity: O(log n).
     pub fn get_key_value(self: &BTreeMap<K, V, A>, key: &K) Option<(&K, &V)>
         ensures |r| r.is_some() == self.view().has(*key)
         panics if false
@@ -13037,7 +12292,9 @@ extend<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
         return None;
     }
 
-    /// Drops every entry and frees every node.
+    /// Frees every entry and deallocates all tree nodes.
+    ///
+    /// Complexity: O(n).
     pub const fn clear(self: &mut BTreeMap<K, V, A>)
         ensures self.entries().len() == 0 && self.view().len() == 0
         panics if false
@@ -13046,7 +12303,9 @@ extend<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
         dict_len::<K, V>(self.m.gk);
     }
 
-    /// The entry with the smallest key, or `None` when the map is empty.
+    /// Returns references to the smallest key and its value, or `None` if empty.
+    ///
+    /// Complexity: O(log n).
     pub const fn first_key_value(self: &BTreeMap<K, V, A>) Option<(&K, &V)>
         ensures |r| r.is_some() == self.entries().len() > 0
         panics if false
@@ -13058,7 +12317,9 @@ extend<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
         return Some((n.key_ref(0), n.val_ref(0)));
     }
 
-    /// The entry with the largest key, or `None` when the map is empty.
+    /// Returns references to the largest key and its value, or `None` if empty.
+    ///
+    /// Complexity: O(log n).
     pub const fn last_key_value(self: &BTreeMap<K, V, A>) Option<(&K, &V)>
         ensures |r| r.is_some() == self.entries().len() > 0
         panics if false
@@ -13077,7 +12338,9 @@ extend<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
         return Some((n.key_ref(i), n.val_ref(i)));
     }
 
-    /// Whether the map has a key equivalent to `key`.
+    /// Returns `true` if the map contains a key equivalent to `key`.
+    ///
+    /// Complexity: O(log n).
     pub fn contains_key(self: &BTreeMap<K, V, A>, key: &K) bool
         ensures |r| r == self.view().has(*key)
         panics if false
@@ -13091,8 +12354,11 @@ extend<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
         return found;
     }
 
-    /// Insert `key` -> `value` and return the replaced value, or `None` when the key is new. On
-    /// replacement the stored key stays and the argument key is dropped.
+    /// Inserts `key` and `value`, returning the previous value if an equivalent key was present.
+    ///
+    /// On replacement, the existing stored key is kept and the passed `key` is freed.
+    /// Panics: if `len == usize::MAX` when inserting a new key.
+    /// Complexity: O(log n).
     pub fn insert(self: &mut BTreeMap<K, V, A>, key: K, value: V) Option<V>
         ensures self.view() == old(self.view()).insert(key, value)
         ensures |r| r.is_some() == old(self.view()).has(key)
@@ -13111,7 +12377,6 @@ extend<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
             let v = self.set_val(node, idx, value);
             return Some(v);
         }
-        // A release build wraps an overflow: the count must not.
         if self.len == usize::MAX {
             panic("BTreeMap: the length overflows");
         }
@@ -13124,8 +12389,9 @@ extend<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
         return None;
     }
 
-    /// Remove the key equivalent to `key` and return its value, or `None` when the map has none; the stored
-    /// key is dropped.
+    /// Removes the entry matching `key`, freeing the stored key and returning its value, or `None` if absent.
+    ///
+    /// Complexity: O(log n).
     pub fn remove(self: &mut BTreeMap<K, V, A>, key: &K) Option<V>
         ensures self.view() == old(self.view()).remove(*key)
         ensures |r| r.is_some() == old(self.view()).has(*key)
@@ -13138,8 +12404,9 @@ extend<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
         };
     }
 
-    /// Remove the key equivalent to `key` and return the stored key and its value, or `None` when the map
-    /// has none.
+    /// Removes and returns the stored `(key, value)` pair matching `key`, or `None` if absent.
+    ///
+    /// Complexity: O(log n).
     pub fn remove_entry(self: &mut BTreeMap<K, V, A>, key: &K) Option<(K, V)>
         ensures self.view() == old(self.view()).remove(*key)
         ensures |r| r.is_some() == old(self.view()).has(*key)
@@ -13166,7 +12433,9 @@ extend<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
         return Some(r);
     }
 
-    /// Remove and return the entry with the smallest key, or `None` when the map is empty.
+    /// Removes and returns the entry with the smallest key, or `None` if empty.
+    ///
+    /// Complexity: O(log n).
     pub fn pop_first(self: &mut BTreeMap<K, V, A>) Option<(K, V)>
         ensures |r| old(self.entries()).len() > 0 ==> r == Some(old(self.entries())[0]) && self.entries() == old(self.entries()).skip(
             1,
@@ -13192,7 +12461,9 @@ extend<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
         return Some(r);
     }
 
-    /// Remove and return the entry with the largest key, or `None` when the map is empty.
+    /// Removes and returns the entry with the largest key, or `None` if empty.
+    ///
+    /// Complexity: O(log n).
     pub fn pop_last(self: &mut BTreeMap<K, V, A>) Option<(K, V)>
         ensures |r| old(self.entries()).len() > 0 ==> r == Some(old(self.entries())[old(self.entries()).len() - 1]) && self.entries() == old(self.entries()).take(
             old(self.entries()).len() - 1,
@@ -13220,8 +12491,10 @@ extend<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
         return Some(r);
     }
 
-    /// Move every entry of `other` into this map, leaving `other` empty. A key in both maps keeps the
-    /// stored key of this map and the value of `other`.
+    /// Moves all entries from `other` into `self`, leaving `other` empty.
+    ///
+    /// For keys present in both maps, `self`'s stored key is kept and `other`'s value replaces the old value.
+    /// Complexity: O(n + m) merge, or O(m log(n + m)) when `other` is small relative to `self`.
     pub fn append(self: &mut BTreeMap<K, V, A>, other: &mut BTreeMap<K, V, A>) {
         if other.len == 0 {
             return;
@@ -13230,7 +12503,9 @@ extend<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
         self.take_all(d);
     }
 
-    /// Insert every pair of `iter` in turn, as `insert` does.
+    /// Inserts all `(key, value)` pairs yielded by `iter` using [`BTreeMap::insert`].
+    ///
+    /// Complexity: O(k log(n + k)) for `k` yielded pairs.
     pub fn extend_from<I: Iterator<(K, V)>>(self: &mut BTreeMap<K, V, A>, iter: I) {
         let mut it = iter;
         while let Some((k, v)) = it.next() {
@@ -13238,10 +12513,10 @@ extend<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
         }
     }
 
-    /// A structure self-check for tests, O(n): panics unless every node holds 7 to 15 keys (the root 1
-    /// to 15) in strictly increasing order between its parent's keys, every child links back to its
-    /// parent edge, every leaf is at one depth and `len` counts the elements. Returns the height: the
-    /// edges from the root to every leaf.
+    /// Verifies all B-tree structural invariants and returns the tree height.
+    ///
+    /// Panics: if node occupancy, key ordering, parent links, leaf depth, or `len` is corrupted.
+    /// Complexity: O(n).
     pub fn check_invariants(self: &BTreeMap<K, V, A>) usize {
         if self.root.bits == 0 {
             assert(self.len == 0, "BTreeMap: a map without nodes has elements");
@@ -13254,42 +12529,44 @@ extend<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
         return self.height;
     }
 
-    /// An iterator over the `(&K, &V)` pairs in key order.
+    /// Returns a double-ended borrowing iterator over `(&K, &V)` pairs in ascending key order.
     pub const fn iter(self: &BTreeMap<K, V, A>) BTreeIter<K, V>
         ensures |r| r.len == self.len
     {
         return BTreeIter::<K, V> { gaps: self.gaps_all(), len: self.len };
     }
 
-    /// An iterator over the `(&K, &mut V)` pairs in key order.
+    /// Returns a double-ended iterator over `(&K, &mut V)` pairs in ascending key order.
     pub const fn iter_mut(self: &mut BTreeMap<K, V, A>) BTreeIterMut<K, V>
         ensures |r| r.len == self.len
     {
         return BTreeIterMut::<K, V> { gaps: self.gaps_all(), len: self.len };
     }
 
-    /// An iterator over the keys in order.
+    /// Returns a double-ended borrowing iterator over keys in ascending order.
     pub const fn keys(self: &BTreeMap<K, V, A>) BTreeKeys<K, V>
         ensures |r| r.it.len == self.len
     {
         return BTreeKeys::<K, V> { it: self.iter() };
     }
 
-    /// An iterator over the values in key order.
+    /// Returns a double-ended borrowing iterator over values in ascending key order.
     pub const fn values(self: &BTreeMap<K, V, A>) BTreeValues<K, V>
         ensures |r| r.it.len == self.len
     {
         return BTreeValues::<K, V> { it: self.iter() };
     }
 
-    /// An iterator over the values in key order, by mutable reference.
+    /// Returns a double-ended mutably borrowing iterator over values in ascending key order.
     pub const fn values_mut(self: &mut BTreeMap<K, V, A>) BTreeValuesMut<K, V>
         ensures |r| r.it.len == self.len
     {
         return BTreeValuesMut::<K, V> { it: self.iter_mut() };
     }
 
-    /// The entry of `key`, for an in-place update or insert with one search.
+    /// Looks up `key` once and returns a [`BTreeEntry`] for in-place inspection, mutation, or insertion.
+    ///
+    /// Complexity: O(log n).
     pub fn entry(self: &mut BTreeMap<K, V, A>, key: K) BTreeEntry<K, V, A> {
         if self.len == 0 {
             let mut e = BTreeVacantEntry::<K, V, A> { map: self, key: key, leaf: null, idx: 0 };
@@ -13308,7 +12585,9 @@ extend<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
         return Vacant(e);
     }
 
-    /// Keep only the entries for which `pred` returns true, in key order; drops the others.
+    /// Retains only entries for which `pred` returns `true` in ascending key order, freeing rejected entries.
+    ///
+    /// Complexity: O(n) predicate calls plus O(log n) per removal.
     pub fn retain<F: fn(&K, &mut V) bool>(self: &mut BTreeMap<K, V, A>, pred: F)
         ensures self.len <= old(self.len)
     {
@@ -13350,15 +12629,17 @@ extend<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
         }
     }
 
-    /// An iterator over the entries whose keys lie between `lo` and `hi`, in key order. Panics when `lo`
-    /// is above `hi`, or when both are `Excluded` at one key.
+    /// Returns a double-ended iterator over entries whose keys fall between `lo` and `hi` in ascending order.
+    ///
+    /// Panics: if `lo` exceeds `hi`, or if both bounds are `Excluded` for equivalent keys.
+    /// Complexity: O(log n) to construct; amortized O(1) per step.
     pub fn range<'s>(self: &'s BTreeMap<K, V, A>, lo: Bound<&K>, hi: Bound<&K>) BTreeRange<'s, K, V> {
         return BTreeRange::<K, V> { gaps: self.range_gaps(lo, hi) };
     }
 }
 
 extend<K: Ord, V, A: Allocator + Default> BTreeMap<K, V, A> {
-    /// An empty map through the allocator's default.
+    /// Creates an empty map on the default allocator without allocating.
     pub const fn new() BTreeMap<K, V, A>
         ensures |r| r.m.gk.len() == 0 && r.view().len() == 0
         panics if false
@@ -13367,15 +12648,15 @@ extend<K: Ord, V, A: Allocator + Default> BTreeMap<K, V, A> {
     }
 }
 
-// BTreeMap interface conformances.
 extend<K: Ord, V, A: Allocator> BTreeMap<K, V, A> as Free {
+    /// Frees every entry and deallocates all tree nodes.
     pub fn free(self: &mut BTreeMap<K, V, A>) {
         self.clear();
     }
 }
 
 extend<K: Ord + Clone, V: Clone, A: Allocator> BTreeMap<K, V, A> as Clone {
-    /// A deep copy through the same allocator, with full nodes.
+    /// Deep-clones all entries into a new B-tree with full nodes using the same allocator handle.
     pub fn clone(self: &BTreeMap<K, V, A>) BTreeMap<K, V, A> {
         let mut out = Builder::<K, V, A>::new_in(self.alloc);
         if self.len == 0 {
@@ -13390,7 +12671,6 @@ extend<K: Ord + Clone, V: Clone, A: Allocator> BTreeMap<K, V, A> as Clone {
             let (a1, na, ia) = self.step(a);
             a = a1;
             self.slot_rank(a.kn, ia as int);
-            // A clone may write memory: the slot's key and value in the epoch after each clone (`slot_rank`).
             let k = (&unsafe na.keys()[ia]).clone();
             self.slot_rank(a.kn, ia as int);
             assert clone_keeps(&self.m.gk[r as int].0, &k) by {};
@@ -13410,7 +12690,6 @@ extend<K: Ord + Clone, V: Clone, A: Allocator> BTreeMap<K, V, A> as Clone {
 }
 
 extend<K: Ord, V: Eq, A: Allocator> BTreeMap<K, V, A> as Eq {
-    /// Equivalent keys and values, in key order.
     spec fn equiv(self: &BTreeMap<K, V, A>, other: &BTreeMap<K, V, A>) bool {
         return seq_equiv(self.m.gk, other.m.gk);
     }
@@ -13427,6 +12706,7 @@ extend<K: Ord, V: Eq, A: Allocator> BTreeMap<K, V, A> as Eq {
         seq_equiv_trans(a.m.gk, b.m.gk, c.m.gk);
     }
 
+    /// Returns `true` when both maps have the same length and equal `(key, value)` pairs in ascending order.
     pub fn eq(self: &BTreeMap<K, V, A>, other: &BTreeMap<K, V, A>) bool {
         if self.len != other.len {
             return false;
@@ -13467,15 +12747,14 @@ extend<K: Ord, V: Eq, A: Allocator> BTreeMap<K, V, A> as Eq {
 }
 
 extend<K: Ord, V, A: Allocator + Default> BTreeMap<K, V, A> as Default {
+    /// Creates an empty map on the default allocator.
     pub const fn default() BTreeMap<K, V, A> {
         return BTreeMap::<K, V, A>::new();
     }
 }
 
-// Build from a list of pairs: `let m: BTreeMap<i32, i32> = [(1, 10), (2, 20)].into();` A later pair with
-// the same key wins, as through `insert`. The slice borrows, so both halves are cloned in. A list in
-// strictly increasing key order builds full nodes in O(n) (`Builder`).
 extend<K: Ord + Clone, V: Clone, A: Allocator + Default> BTreeMap<K, V, A> as From<[](K, V)> {
+    /// Builds a map by cloning pairs from `value`, using O(n) bulk loading if keys are strictly increasing.
     pub fn from(value: [](K, V)) BTreeMap<K, V, A> {
         let n = value.len();
         let mut sorted = true;
@@ -13519,7 +12798,7 @@ extend<K: Ord + Clone, V: Clone, A: Allocator + Default> BTreeMap<K, V, A> as Fr
 }
 
 extend<K: Ord + Format, V: Format, A: Allocator> BTreeMap<K, V, A> as Format {
-    /// `{k0: v0, k1: v1, ...}` in key order.
+    /// Formats entries in ascending key order as `{k0: v0, k1: v1, ...}`.
     pub fn fmt(self: &BTreeMap<K, V, A>) String {
         let mut s = String::from_str("{");
         let mut first = true;
@@ -13549,7 +12828,7 @@ extend<K: Ord + Hash, V: Hash, A: Allocator> BTreeMap<K, V, A> as Hash {
         chunks_of_equiv(Seq::<Seq<u8>>::empty().push(le_u64(a.len as u64)), a.m.gk, b.m.gk, a.m.gk.len());
     }
 
-    /// The length, then each key and value through its own `hash_into`, in key order.
+    /// Hashes the entry count followed by each key and value in ascending key order.
     pub fn hash_into<H: Hasher>(self: &BTreeMap<K, V, A>, h: &mut H) {
         ghost let h0 = &old(*h);
         ghost let hd = Seq::<Seq<u8>>::empty().push(le_u64(self.len as u64));
@@ -13587,8 +12866,6 @@ extend<K: Ord + Hash, V: Hash, A: Allocator> BTreeMap<K, V, A> as Hash {
     }
 }
 
-// The first of node `node`'s `len` keys not less than `key`: whether it is equivalent to `key`, and its
-// index (`len` where every key is less).
 fn search_node<K: Ord, V>(node: *mut Leaf<K, V>, key: &K) (bool, usize)
     requires raw_len(node) as int <= CAPACITY as int
     ensures |r| r.1 as int <= raw_len(node) as int
@@ -13611,10 +12888,7 @@ fn search_node<K: Ord, V>(node: *mut Leaf<K, V>, key: &K) (bool, usize)
     return (false, n);
 }
 
-// BTreeMap internal helpers.
 extend<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
-    // The node and slot of the key equivalent to `key` where the map has one (`true`), else the leaf and the
-    // gap where `key` belongs; the node's height.
     fn find(self: &BTreeMap<K, V, A>, key: &K) (bool, *mut Leaf<K, V>, usize, usize)
         requires self.len != 0
         ensures |r| 0 <= raw_gi(r.1) && raw_gi(r.1) < self.m.nodes.len() && self.m.nodes[raw_gi(r.1)].ptr == r.1
@@ -13678,7 +12952,6 @@ extend<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
         }
     }
 
-    // The root node, null for none.
     @always_inline
     const fn root_node(self: &BTreeMap<K, V, A>) *mut Leaf<K, V>
         ensures |r| r == node_at::<K, V>(self.root.bits)
@@ -13686,7 +12959,6 @@ extend<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
         return edge_node::<K, V>(self.root.bits);
     }
 
-    // Every node's links (`links_ok`), from the nodes the map holds.
     lemma links(self: &BTreeMap<K, V, A>)
         ensures links_ok::<K, V>(&self.m)
     {
@@ -13715,33 +12987,27 @@ extend<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
         links_intro::<K, V>(m);
     }
 
-    // Whether node `i` is a block of the allocator that knows its index and is its model.
     spec fn node_held(self: &BTreeMap<K, V, A>, i: int) bool {
         return held_m::<K, V, A>(&self.m, i);
     }
 
-    // Whether `leaf` is a leaf of the model and `idx` one of its gaps.
     spec fn leaf_at(self: &BTreeMap<K, V, A>, leaf: *mut Leaf<K, V>, idx: usize) bool {
         let g = raw_gi(leaf);
         return 0 <= g && g < self.m.nodes.len() && self.m.nodes[g].ptr == leaf && self.m.nodes[g].h == 0 && idx as int <= self.m.nodes[g].len;
     }
 
-    // Whether `key` belongs at gap `idx` of `leaf` (`leaf_at`) in key order: between the keys around that
-    // place of the map's keys.
     spec fn gap_at(self: &BTreeMap<K, V, A>, leaf: *mut Leaf<K, V>, idx: usize, key: &K) bool
         requires self.leaf_at(leaf, idx)
     {
         return gap_ok::<K, V>(self.m.gk, self.m.nodes[raw_gi(leaf)].off + idx as int, *key);
     }
 
-    // The rank of pair `idx` of node `node` in the map's pairs.
     spec fn rank_at(self: &BTreeMap<K, V, A>, node: *mut Leaf<K, V>, idx: usize) int
         requires 0 <= raw_gi(node) && raw_gi(node) < self.m.nodes.len() && idx as int < self.m.nodes[raw_gi(node)].len
     {
         return key_pos::<K, V>(&self.m, raw_gi(node), idx as int);
     }
 
-    // What `find` gives of the dict: a key that it finds is a key of the dict, else `key` is none.
     lemma has_at(self: &BTreeMap<K, V, A>, found: bool, node: *mut Leaf<K, V>, idx: usize, key: &K)
         requires 0 <= raw_gi(node) && raw_gi(node) < self.m.nodes.len() && self.m.nodes[raw_gi(node)].ptr == node
         requires found ==> idx as int < self.m.nodes[raw_gi(node)].len && self.m.nodes[raw_gi(node)].keys.len() == self.m.nodes[raw_gi(
@@ -13762,8 +13028,6 @@ extend<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
         }
     }
 
-    // Put `value` in value slot `idx` of map node `node`: the map maps the key there to `value`. The value
-    // before.
     const fn set_val(self: &mut BTreeMap<K, V, A>, node: *mut Leaf<K, V>, idx: usize, value: V) V
         requires 0 <= raw_gi(node) && raw_gi(node) < self.m.nodes.len() && self.m.nodes[raw_gi(node)].ptr == node
         requires idx as int < self.m.nodes[raw_gi(node)].len && self.m.nodes[raw_gi(node)].keys.len() == self.m.nodes[raw_gi(
@@ -13801,9 +13065,6 @@ extend<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
         return v0;
     }
 
-    // Insert `key` and `value` at gap `idx` of `leaf`: the node and slot of the pair after it. A full leaf
-    // splits and keeps the pairs before the split point, so the pair is at `idx` there, or the walk from the
-    // leaf's end reaches it.
     fn insert_gap(self: &mut BTreeMap<K, V, A>, leaf: *mut Leaf<K, V>, idx: usize, key: K, value: V) (
         *mut Leaf<K, V>,
         usize
@@ -13812,7 +13073,6 @@ extend<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
         ensures self.view() == old(self.view()).insert(key, value)
         panics if self.len == usize::MAX
     {
-        // A release build wraps an overflow: the count must not.
         if self.len == usize::MAX {
             panic("BTreeMap: the length overflows");
         }
@@ -13853,7 +13113,6 @@ extend<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
         return (n, i);
     }
 
-    // Put the first key into an empty map: a root leaf, and return it.
     fn insert_root(self: &mut BTreeMap<K, V, A>, key: K, value: V)
         requires self.m.nodes.len() == 0
         ensures dict_of::<K, V>(self.m.gk) == old(dict_of::<K, V>(self.m.gk)).insert(key, value) && self.len == 1
@@ -13876,7 +13135,6 @@ extend<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
         assert self.node_held(0) by {};
     }
 
-    // Insert a new key at gap `idx` of `leaf`, which has room.
     fn insert_room(self: &mut BTreeMap<K, V, A>, leaf: *mut Leaf<K, V>, idx: usize, key: K, value: V, n1: usize)
         requires n1 as int == self.len as int + 1 && self.leaf_at(leaf, idx) && raw_len(leaf) as usize < CAPACITY
         requires self.gap_at(leaf, idx, &key)
@@ -13908,7 +13166,6 @@ extend<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
         ghost self.m = wr.m;
     }
 
-    // Insert `key` and `value` at gap `idx` of full leaf `leaf` (`insert_work`).
     fn insert_full(self: &mut BTreeMap<K, V, A>, leaf: *mut Leaf<K, V>, idx: usize, key: K, value: V, n1: usize)
         requires n1 as int == self.len as int + 1 && self.leaf_at(leaf, idx)
         requires raw_len(leaf) as usize == CAPACITY
@@ -13917,7 +13174,6 @@ extend<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
         ensures leaf_kept::<K, V>(&old(self.m), &self.m, old(raw_gi(leaf)))
         panics if false
     {
-        // Every node holds a key: a tree of fewer than usize::MAX keys is below 63 levels (`two_size`).
         ghost let m0 = self.m;
         assert m0.nodes.len() > 0 && m0.nodes[0].h == self.height as int && m0.nodes[0].sz == self.len as int by {};
         two_size::<K, V>(&m0);
@@ -13964,8 +13220,6 @@ extend<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
         ghost self.m = m1;
     }
 
-    // Remove pair `idx` of node `node`, of height `h`, and track leaf gap `g` when `track` is true
-    // (`remove_work`). The pair and the updated leaf gap.
     fn remove_kv_gap(
         self: &mut BTreeMap<K, V, A>,
         node: *mut Leaf<K, V>,
@@ -14028,7 +13282,6 @@ extend<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
         return ((k, v), rg);
     }
 
-    // Remove pair `idx` of node `node`, of height `h` (std's `remove_kv`, `remove_work`). The pair.
     fn remove_kv(self: &mut BTreeMap<K, V, A>, node: *mut Leaf<K, V>, idx: usize, h: usize) (K, V)
         requires 0 <= raw_gi(node) && raw_gi(node) < self.m.nodes.len() && self.m.nodes[raw_gi(node)].ptr == node
         requires self.m.nodes[raw_gi(node)].h == h as int && idx as int < self.m.nodes[raw_gi(node)].len
@@ -14042,7 +13295,6 @@ extend<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
         return kv;
     }
 
-    // Moves every element out into a drain and leaves the map empty.
     const fn drain(self: &mut BTreeMap<K, V, A>) Drain<K, V, A>
         ensures |r| r.m.gk == old(self.m.gk) && r.len == old(self.len) && self.m.gk.len() == 0
         panics if false
@@ -14091,7 +13343,6 @@ extend<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
         return d;
     }
 
-    // Move every element of `b` into this map, as `append` does.
     fn take_all(self: &mut BTreeMap<K, V, A>, b: Drain<K, V, A>) {
         let mut d = b;
         if d.len < self.len / APPEND_INSERT_RATIO {
@@ -14104,8 +13355,6 @@ extend<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
         self.merge_from(a, d);
     }
 
-    // Build this map, which `a` drained, from the elements of `a` and `b` in key order, `b`'s value for a
-    // key in both.
     fn merge_from(self: &mut BTreeMap<K, V, A>, a: Drain<K, V, A>, b: Drain<K, V, A>)
         requires self.len == 0
         panics if a.len as int + b.len as int > usize::MAX as int
@@ -14175,7 +13424,6 @@ extend<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
                             out.push_last(k, v);
                         }
                     }
-                    // The kept key is equivalent to `b`'s: it orders as that one does.
                     assert ib < db.m.gk.len() ==> K::less(&da.m.gk[ia - 1].0, &db.m.gk[ib].0) by {
                         if ib < db.m.gk.len() {
                             K::less_equiv(&da.m.gk[ia - 1].0, &db.m.gk[ib - 1].0, &db.m.gk[ib].0);
@@ -14192,13 +13440,11 @@ extend<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
         *self = out.finish();
     }
 
-    // Whether walk `g`'s front is a leaf gap of the map at rank `g.frank`.
     spec fn walk_at(self: &BTreeMap<K, V, A>, g: &Gaps<K, V>) bool {
         let q = g.fleaf;
         return 0 <= q && q < self.m.nodes.len() && self.m.nodes[q].ptr == g.front && self.m.nodes[q].h == 0 && g.front_idx as int <= self.m.nodes[q].len && self.m.nodes[q].off + g.front_idx as int == g.frank;
     }
 
-    // A walk from the first key of a map with keys.
     const fn walk(self: &BTreeMap<K, V, A>) Gaps<K, V>
         requires self.len != 0
         ensures |r| self.walk_at(&r) && r.frank == 0
@@ -14217,8 +13463,6 @@ extend<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
         return g;
     }
 
-    // Walk `g` past the key at its front, the map's at rank `g.frank` (`Gaps::next_kv`): the walk after it, and
-    // the key's node, `kn` of the model, and slot.
     const fn step(self: &BTreeMap<K, V, A>, g: Gaps<K, V>) (Gaps<K, V>, *mut Leaf<K, V>, usize)
         requires self.walk_at(&g) && g.frank < self.len as int
         ensures |r| self.walk_at(&r.0) && r.0.frank == g.frank + 1
@@ -14245,7 +13489,6 @@ extend<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
         return (h, n, i);
     }
 
-    // Key and value `j` of node `q`: its slots.
     lemma slot_rank(self: &BTreeMap<K, V, A>, q: int, j: int)
         requires 0 <= q && q < self.m.nodes.len() && 0 <= j && j < self.m.nodes[q].len
         ensures j < CAPACITY as int && slot_keys::<K, V>(self.m.nodes[q].ptr)[j] == self.m.nodes[q].keys[j].0 && slot_vals::<
@@ -14257,7 +13500,6 @@ extend<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
         slot_at::<K, V>(&self.m, q, j);
     }
 
-    // Gaps before the first key and after the last.
     const fn gaps_all(self: &BTreeMap<K, V, A>) Gaps<K, V> {
         if self.root.bits == 0 {
             return Gaps::<K, V> { front: null, front_idx: 0, back: null, back_idx: 0 };
@@ -14275,7 +13517,6 @@ extend<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
         };
     }
 
-    // The height of node `node` above the leaves: the map's height less its parent links to the root.
     const fn node_height(self: &BTreeMap<K, V, A>, node: *mut Leaf<K, V>) usize
         requires 0 <= raw_gi(node) && raw_gi(node) < self.m.nodes.len() && self.m.nodes[raw_gi(node)].ptr == node
         ensures |r| r as int == self.m.nodes[raw_gi(node)].h
@@ -14310,8 +13551,6 @@ extend<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
         return h;
     }
 
-    // Apply `rule` to the pair at slot `i` of node `n`: the callee may write the value alone, and the model
-    // takes the slot's value after it.
     fn pred_at<R: SlotRule<K, V>>(self: &mut BTreeMap<K, V, A>, n: *mut Leaf<K, V>, i: usize, rule: &R) bool
         requires 0 <= raw_gi(n) && raw_gi(n) < self.m.nodes.len() && self.m.nodes[raw_gi(n)].ptr == n
         requires i as int < self.m.nodes[raw_gi(n)].len
@@ -14337,7 +13576,6 @@ extend<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
             es0,
             m0.nodes[q].edge.len(),
         ) == m0.nodes[q].edge by {};
-        // The callee may write the value alone: the model takes the slot's value after it.
         let keep = rule.apply(&unsafe (*n).keys[i], &mut unsafe (*n).vals[i]);
         ghost let vs1 = slot_vals::<K, V>(n);
         ghost let mut m1 = m0;
@@ -14376,9 +13614,6 @@ extend<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
         return keep;
     }
 
-    // Remove the pair at slot `i` of node `n` (height `h`), updating leaf walk `g` at its rank (`retain`).
-    // The leaf position before the first key that `b` admits as a lower bound (`lower`), or after the
-    // last key it admits as an upper bound.
     fn gap_of(self: &BTreeMap<K, V, A>, b: &Bound<&K>, lower: bool) (*mut Leaf<K, V>, usize) {
         if self.root.bits == 0 {
             return (null, 0);
@@ -14404,7 +13639,6 @@ extend<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
         return (node, count_below(node, key, strict));
     }
 
-    // The leaf positions that bound the keys between `lo` and `hi`; panics as `range` does.
     fn range_gaps(self: &BTreeMap<K, V, A>, lo: Bound<&K>, hi: Bound<&K>) Gaps<K, V> {
         let mut lk: Option<&K> = None;
         let mut hk: Option<&K> = None;
@@ -14446,10 +13680,6 @@ extend<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
     }
 }
 
-// ---- In-order walks over the model ----
-
-// The rank of gap `i` of node `x`: the count of the map's keys before it. A leaf's from its offset, an
-// internal node's at the end of the child at edge `i` (`key_pos` of a key).
 spec fn gap_pos<K, V>(m: &Model<(K, V), K, V>, x: int, i: int) int
     requires 0 <= x && x < m.nodes.len()
 {
@@ -14463,8 +13693,6 @@ spec fn gap_pos<K, V>(m: &Model<(K, V), K, V>, x: int, i: int) int
     return m.nodes[c].off + m.nodes[c].sz;
 }
 
-// Node `q`'s memory as model `m` states it: its index, its live count, its parent link, and an internal
-// node's edge bits.
 spec fn link_mem<K, V>(m: &Model<(K, V), K, V>, q: int) bool {
     if q < 0 || q >= m.nodes.len() {
         return false;
@@ -14482,14 +13710,11 @@ spec fn link_mem<K, V>(m: &Model<(K, V), K, V>, q: int) bool {
     >(slot_edges::<K, V>(n), m.nodes[q].edge.len()) == m.nodes[q].edge);
 }
 
-// Whether every node's memory is as model `m` states it (`link_mem`). Opaque: a proof reads one node's at
-// a time (`link_at`).
 @opaque
 spec fn links_ok<K, V>(m: &Model<(K, V), K, V>) bool {
     return forall q in 0..m.nodes.len() { trigger(link_mem::<K, V>(m, q)) };
 }
 
-// One node's index, live count and parent link.
 lemma link_at<K, V>(m: &Model<(K, V), K, V>, q: int)
     requires links_ok::<K, V>(m) && 0 <= q && q < m.nodes.len()
     ensures raw_gi(m.nodes[q].ptr) == q && 0 <= m.nodes[q].h && raw_len(m.nodes[q].ptr) as int == m.nodes[q].len && 0 <= m.nodes[q].len && m.nodes[q].len <= CAPACITY as int
@@ -14498,7 +13723,6 @@ lemma link_at<K, V>(m: &Model<(K, V), K, V>, q: int)
     assert link_mem::<K, V>(m, q) by {};
 }
 
-// Edge `e` of internal node `q`: its bits.
 lemma edge_at<K, V>(m: &Model<(K, V), K, V>, q: int, e: int)
     requires links_ok::<K, V>(m) && 0 <= q && q < m.nodes.len() && m.nodes[q].h > 0 && 0 <= e && e < m.nodes[q].edge.len()
     ensures slot_edges::<K, V>(m.nodes[q].ptr)[e].bits == m.nodes[q].edge[e]
@@ -14507,14 +13731,11 @@ lemma edge_at<K, V>(m: &Model<(K, V), K, V>, q: int, e: int)
     bits_eq_at::<K, V>(slot_edges::<K, V>(m.nodes[q].ptr), m.nodes[q].edge.len(), m.nodes[q].edge);
 }
 
-// Every node's links.
 lemma links_intro<K, V>(m: &Model<(K, V), K, V>)
     requires forall q in 0..m.nodes.len() { link_mem::<K, V>(m, q) }
     ensures links_ok::<K, V>(m)
 {}
 
-// Edge `e` of internal node `y`: its child one level down, which its bits name, and the child's range,
-// whose end is the edge's rank, one before the next child's start.
 lemma edge_kid<K, V>(m: &Model<(K, V), K, V>, y: int, e: int)
     requires m.model_wf() && 0 <= y && y < m.nodes.len() && m.nodes[y].h > 0 && 0 <= e && e <= m.nodes[y].len
     ensures m.nodes[y].ch.len() == m.nodes[y].len + 1 && m.nodes[y].edge.len() == m.nodes[y].len + 1 && m.nodes[y].keys.len() == m.nodes[y].len && m.nodes[y].len <= CAPACITY as int
@@ -14535,7 +13756,6 @@ lemma edge_kid<K, V>(m: &Model<(K, V), K, V>, y: int, e: int)
     }
 }
 
-// The parent of node `x` but the root: one level up, its edge to `x` at the rank at `x`'s end.
 lemma up_at<K, V>(m: &Model<(K, V), K, V>, x: int)
     requires m.model_wf() && 0 < x && x < m.nodes.len()
     ensures 0 <= m.nodes[x].par && m.nodes[x].par < m.nodes.len() && 0 <= m.nodes[x].pidx && m.nodes[x].pidx <= m.nodes[m.nodes[x].par].len
@@ -14550,7 +13770,6 @@ lemma up_at<K, V>(m: &Model<(K, V), K, V>, x: int)
     assert m.inner_lens(p) by {};
 }
 
-// The range of node `x` in the map's keys.
 lemma off_at<K, V>(m: &Model<(K, V), K, V>, x: int)
     requires m.model_wf() && 0 <= x && x < m.nodes.len()
     ensures 0 <= m.nodes[x].off && 0 <= m.nodes[x].sz && m.nodes[x].off + m.nodes[x].sz <= m.gk.len()
@@ -14558,7 +13777,6 @@ lemma off_at<K, V>(m: &Model<(K, V), K, V>, x: int)
     m.wf_at(x);
 }
 
-// The rank at the end of node `x`: past its range.
 lemma end_at<K, V>(m: &Model<(K, V), K, V>, x: int)
     requires m.model_wf() && 0 <= x && x < m.nodes.len()
     ensures gap_pos::<K, V>(m, x, m.nodes[x].len) == m.nodes[x].off + m.nodes[x].sz && 0 <= m.nodes[x].h && m.nodes[x].h <= m.nodes[0].h
@@ -14572,7 +13790,6 @@ lemma end_at<K, V>(m: &Model<(K, V), K, V>, x: int)
     }
 }
 
-// One level of a climb: a gap at or past `n`'s live slots climbs from its parent's gap at its edge.
 lemma climb_one<K, V>(n: *mut Leaf<K, V>, i: int, f: int)
     requires f > 0 && i >= raw_len(n) as int
     ensures climb_node::<K, V>(n, i, f) == climb_node::<K, V>(raw_parent(n), raw_pidx(n) as int, f - 1)
@@ -14580,14 +13797,11 @@ lemma climb_one<K, V>(n: *mut Leaf<K, V>, i: int, f: int)
     ensures climb_up::<K, V>(n, i, f) == climb_up::<K, V>(raw_parent(n), raw_pidx(n) as int, f - 1) + 1
 {}
 
-// A gap below `n`'s live count ends the climb there.
 lemma climb_stop<K, V>(n: *mut Leaf<K, V>, i: int, f: int)
     requires i < raw_len(n) as int
     ensures climb_node::<K, V>(n, i, f) == n && climb_idx::<K, V>(n, i, f) == i && climb_up::<K, V>(n, i, f) == 0
 {}
 
-// The climb from gap `i` of node `x`, at a rank below the map's length and with fuel `f` for the levels up
-// to the root, ends at a key of a node at the same rank, `climb_up` levels up.
 lemma climb_at<K, V>(m: &Model<(K, V), K, V>, x: int, i: int, f: int)
     requires m.model_wf() && links_ok::<K, V>(m) && m.nodes.len() != 0 && m.nodes[0].off == 0 && m.nodes[0].sz == m.gk.len() && m.nodes[0].par == -1
     requires 0 <= x && x < m.nodes.len() && 0 <= i && i <= m.nodes[x].len && 0 <= gap_pos::<K, V>(m, x, i) && gap_pos::<
@@ -14628,7 +13842,6 @@ lemma climb_at<K, V>(m: &Model<(K, V), K, V>, x: int, i: int, f: int)
     climb_at::<K, V>(m, p, pe, f - 1);
 }
 
-// The leftmost leaf below node `x`: a leaf at `x`'s offset.
 lemma first_ok<K, V>(m: &Model<(K, V), K, V>, x: int)
     requires m.model_wf() && links_ok::<K, V>(m) && 0 <= x && x < m.nodes.len()
     ensures 0 <= raw_gi(first_at::<K, V>(m.nodes[x].ptr, m.nodes[x].h)) && raw_gi(
@@ -14654,8 +13867,6 @@ lemma first_ok<K, V>(m: &Model<(K, V), K, V>, x: int)
     }
 }
 
-// The rightmost leaf below node `x`: a leaf whose range ends where `x`'s does, on a path of nodes of at most
-// CAPACITY keys.
 lemma last_ok<K, V>(m: &Model<(K, V), K, V>, x: int)
     requires m.model_wf() && links_ok::<K, V>(m) && 0 <= x && x < m.nodes.len()
     ensures last_path::<K, V>(m.nodes[x].ptr, m.nodes[x].h)
@@ -14686,7 +13897,6 @@ lemma last_ok<K, V>(m: &Model<(K, V), K, V>, x: int)
     }
 }
 
-// Key and value `j` of node `q`: its slots.
 lemma slot_at<K, V>(m: &Model<(K, V), K, V>, q: int, j: int)
     requires links_ok::<K, V>(m) && 0 <= q && q < m.nodes.len() && 0 <= j && j < m.nodes[q].len
     ensures j < CAPACITY as int && slot_keys::<K, V>(m.nodes[q].ptr)[j] == m.nodes[q].keys[j].0 && slot_vals::<K, V>(
@@ -14704,9 +13914,6 @@ lemma slot_at<K, V>(m: &Model<(K, V), K, V>, q: int, j: int)
     >(n)[j] by {};
 }
 
-// The step from gap `j` of leaf `g`, at rank `r` below the map's length (`Gaps::next_kv`): the climb ends
-// at the key and value at rank `r`, and the next gap is at rank `r + 1`, of the same leaf where the climb
-// stays, else of the first leaf right of the key.
 lemma step_at<K, V>(m: &Model<(K, V), K, V>, g: int, j: int)
     requires m.model_wf() && links_ok::<K, V>(m) && m.nodes.len() != 0 && m.nodes[0].off == 0 && m.nodes[0].sz == m.gk.len() && m.nodes[0].par == -1
     requires m.nodes[0].h <= CLIMB as int && 0 <= g && g < m.nodes.len() && m.nodes[g].h == 0 && 0 <= j && j <= m.nodes[g].len && m.nodes[g].off + j < m.gk.len()
@@ -14745,7 +13952,6 @@ lemma step_at<K, V>(m: &Model<(K, V), K, V>, g: int, j: int)
     }
 }
 
-// Whether the climb from gap `j` of `n` ends at a key of model `m` at rank `r`.
 spec fn climb_key<K, V>(m: &Model<(K, V), K, V>, n: *mut Leaf<K, V>, j: int, r: int) bool {
     let cn = climb_node::<K, V>(n, j, CLIMB as int);
     let y = raw_gi(cn);
@@ -14753,13 +13959,11 @@ spec fn climb_key<K, V>(m: &Model<(K, V), K, V>, n: *mut Leaf<K, V>, j: int, r: 
     return 0 <= y && y < m.nodes.len() && m.nodes[y].ptr == cn && 0 <= ci && ci < m.nodes[y].len && m.nodes[y].keys.len() == m.nodes[y].len && 0 <= r && r < m.gk.len() && m.nodes[y].keys[ci] == m.gk[r];
 }
 
-// Whether gap `i` of `z` is a leaf gap of model `m` at rank `r`.
 spec fn gap_at<K, V>(m: &Model<(K, V), K, V>, z: *mut Leaf<K, V>, i: int, r: int) bool {
     let q = raw_gi(z);
     return 0 <= q && q < m.nodes.len() && m.nodes[q].ptr == z && m.nodes[q].h == 0 && 0 <= i && i <= m.nodes[q].len && m.nodes[q].off + i == r;
 }
 
-// The first leaf right of key `ci` of internal node `y`: gap 0 of a leaf at the rank after the key's.
 lemma next_first<K, V>(m: &Model<(K, V), K, V>, y: int, ci: int)
     requires m.model_wf() && links_ok::<K, V>(m) && 0 <= y && y < m.nodes.len() && m.nodes[y].h > 0 && 0 <= ci && ci < m.nodes[y].len
     ensures front_at::<K, V>(
@@ -14780,14 +13984,11 @@ lemma next_first<K, V>(m: &Model<(K, V), K, V>, y: int, ci: int)
     >(m.nodes[c].ptr, m.nodes[c].h) by {};
 }
 
-// Whether `z` is a leaf of model `m` at rank `r`: its gap 0 is.
 spec fn front_at<K, V>(m: &Model<(K, V), K, V>, z: *mut Leaf<K, V>, r: int) bool {
     let q = raw_gi(z);
     return 0 <= q && q < m.nodes.len() && m.nodes[q].ptr == z && m.nodes[q].h == 0 && m.nodes[q].off == r && 0 <= m.nodes[q].len;
 }
 
-// Insert `key` -> `value` (`w0.kv`) at gap `idx` of leaf `leaf` (`w0.ci`), which has room: the model with
-// the pair at its place, every node its memory.
 fn room_work<K, V, A: Allocator>(w0: Work<K, V>, leaf: *mut Leaf<K, V>, idx: usize, key: K, value: V) Work<K, V>
     requires w0.m.model_wf() && w0.m.nodes[0].off == 0 && forall i in 0..w0.m.nodes.len() {
         held_m::<K, V, A>(&w0.m, i)
@@ -14817,7 +14018,6 @@ fn room_work<K, V, A: Allocator>(w0: Work<K, V>, leaf: *mut Leaf<K, V>, idx: usi
     ghost w.ex2 = -1;
     ghost w.exat2 = 0;
     ghost w.slo = 0;
-    // The model's insert.
     assert m0.nodes[g].off >= 0 && m0.nodes[g].off + m0.nodes[g].sz <= m0.gk.len() && m0.nodes[g].sz == m0.nodes[g].len by {};
     m0.ins_fold(&m1, g, idx as int, w0.kv[0]);
     m0.ins_unfold(&m1, g, idx as int, w0.kv[0]);
@@ -14836,7 +14036,6 @@ fn room_work<K, V, A: Allocator>(w0: Work<K, V>, leaf: *mut Leaf<K, V>, idx: usi
     return w;
 }
 
-// A new leaf from `alloc` that holds `key` -> `value` alone: a root at index 0.
 fn root_leaf<K, V, A: Allocator>(alloc: &mut A, key: K, value: V) Edge<K, V, A>
     ensures |r| (r.bits & 1) == 1 && r.bits != 1 && nheld::<K, V, A>(node_at::<K, V>(r.bits), 0)
     ensures |r| raw_len(node_at::<K, V>(r.bits)) == 1 && raw_parent(node_at::<K, V>(r.bits)) == null
@@ -14857,43 +14056,35 @@ fn root_leaf<K, V, A: Allocator>(alloc: &mut A, key: K, value: V) Edge<K, V, A>
     return e;
 }
 
-// Whether the first `n` pairs of `a` and `b` are equivalent, key and value. Opaque: a walk carries it
-// (`pairs_equiv_push`, `pairs_equiv_all`).
 @opaque
 spec fn pairs_equiv<K: Eq, V: Eq>(a: Seq<(K, V)>, b: Seq<(K, V)>, n: int) bool {
     return forall q in 0..n { K::equiv(&a[q].0, &b[q].0) && V::equiv(&a[q].1, &b[q].1) };
 }
 
-// No pair yet.
 lemma pairs_equiv_nil<K: Eq, V: Eq>(a: Seq<(K, V)>, b: Seq<(K, V)>)
     ensures pairs_equiv::<K, V>(a, b, 0)
 {}
 
-// One more equivalent pair.
 lemma pairs_equiv_push<K: Eq, V: Eq>(a: Seq<(K, V)>, b: Seq<(K, V)>, n: int)
     requires pairs_equiv::<K, V>(a, b, n) && K::equiv(&a[n].0, &b[n].0) && V::equiv(&a[n].1, &b[n].1)
     ensures pairs_equiv::<K, V>(a, b, n + 1)
 {}
 
-// Every pair equivalent: the sequences are (`seq_equiv`).
 lemma pairs_equiv_all<K: Eq, V: Eq>(a: Seq<(K, V)>, b: Seq<(K, V)>)
     requires a.len() == b.len() && pairs_equiv::<K, V>(a, b, a.len())
     ensures seq_equiv(a, b)
 {}
 
-// A pair not equivalent: the sequences are not.
 lemma pairs_differ<K: Eq, V: Eq>(a: Seq<(K, V)>, b: Seq<(K, V)>, n: int)
     requires 0 <= n && n < a.len() && n < b.len() && !(K::equiv(&a[n].0, &b[n].0) && V::equiv(&a[n].1, &b[n].1))
     ensures !seq_equiv(a, b)
 {}
 
-// A build's model and right border between the steps of a `Builder` method.
 struct Bs<K, V> {
     ghost m: Model<(K, V), K, V>,
     ghost rbn: Seq<int>,
 }
 
-// Of the old root `r` (`root_down_b`), node `n` of model `m1` after `root_rel`, whose memory was its model.
 lemma root_old_b<K, V, A: Allocator>(m0: &Model<(K, V), K, V>, m1: &Model<(K, V), K, V>, rp: *mut Leaf<K, V>, rb: usize)
     requires m0.root_rel(m1, rp, rb) && mem_body::<K, V, A>(m0, 0)
     requires nheld::<K, V, A>(m0.nodes[0].ptr, m0.nodes[0].h) && raw_gi(m0.nodes[0].ptr) == m0.nodes.len()
@@ -14908,8 +14099,6 @@ lemma root_old_b<K, V, A: Allocator>(m0: &Model<(K, V), K, V>, m1: &Model<(K, V)
     m0.root_split_at_root(m1, rp, rb);
 }
 
-// Node `i` of model `m0`, neither root, held with its memory and link, as node `i` of `m1` after a root push
-// (`root_rel`).
 lemma root_node_b<K, V, A: Allocator>(
     m0: &Model<(K, V), K, V>,
     m1: &Model<(K, V), K, V>,
@@ -14935,7 +14124,6 @@ lemma root_node_b<K, V, A: Allocator>(
     assert m1.mparent(m1.nodes[i].par) == m0.mparent(m0.nodes[i].par) by {};
 }
 
-// A root push (`root_rel`) of a well formed model: well formed, the new root with no key over the old.
 lemma bump_model<K, V>(m0: &Model<(K, V), K, V>, m1: &Model<(K, V), K, V>, rp: *mut Leaf<K, V>, rb: usize)
     requires m0.root_rel(m1, rp, rb) && m0.model_wf()
     ensures m1.model_wf() && m1.nodes.len() == m0.nodes.len() + 1
@@ -14951,7 +14139,6 @@ lemma bump_model<K, V>(m0: &Model<(K, V), K, V>, m1: &Model<(K, V), K, V>, rp: *
     m1.over_wf(m0.nodes.len());
 }
 
-// The border of a model after a root push (`root_rel`): the new root, the old one at `n`, then the rest.
 lemma border_bump<K, V>(
     m0: &Model<(K, V), K, V>,
     m1: &Model<(K, V), K, V>,
@@ -15032,8 +14219,6 @@ lemma border_bump<K, V>(
     }
 }
 
-// After a root push (`root_rel`) above a full root whose border levels below are full, the levels below
-// the new root of the border after it are full.
 lemma full_bump<K, V>(m0: &Model<(K, V), K, V>, m1: &Model<(K, V), K, V>, rp: *mut Leaf<K, V>, rb: usize, rbn: Seq<int>)
     requires m0.root_rel(m1, rp, rb) && border_ok::<K, V>(m0, rbn)
     ensures full_below::<K, V>(m0, rbn, 0) && m0.nodes[0].len == CAPACITY as int ==> full_below::<K, V>(
@@ -15068,7 +14253,6 @@ lemma full_bump<K, V>(m0: &Model<(K, V), K, V>, m1: &Model<(K, V), K, V>, rp: *m
     }
 }
 
-// Build `s` as a change `w` with no insert pending, its nodes' facts as `mem_ok` (`map_work`'s).
 lemma work_at<K, V, A: Allocator>(s: &Bs<K, V>, w: &Work<K, V>)
     requires forall i in 0..s.m.nodes.len() { held_m::<K, V, A>(&s.m, i) }
     requires w.m == s.m && w.ex == -1 && w.ex2 == -1 && w.ci == 0
@@ -15079,7 +14263,6 @@ lemma work_at<K, V, A: Allocator>(s: &Bs<K, V>, w: &Work<K, V>)
     held_works::<K, V, A>(&s.m);
 }
 
-// Every node of change `w` (nothing pending) held (`held_m`).
 lemma work_all<K, V, A: Allocator>(w: Work<K, V>)
     requires w.ex == -1 && w.ex2 == -1
     requires forall i in 0..w.m.nodes.len() { mem_ok::<K, V, A>(&w, i) }
@@ -15091,8 +14274,6 @@ lemma work_all<K, V, A: Allocator>(w: Work<K, V>)
     work_map::<K, V, A>(&w.m);
 }
 
-// Root `r` (node 0 of change `w`, nothing pending) as the child of new root `rp` at index `n`: no other node
-// changes.
 fn root_down_w<K, V, A: Allocator>(w: Work<K, V>, r: *mut Leaf<K, V>, rp: *mut Leaf<K, V>)
     requires w.m.nodes.len() > 0 && w.m.nodes[0].ptr == r && w.ex == -1 && w.ex2 == -1
     requires pend_ok::<K, V, A>(&w)
@@ -15130,8 +14311,6 @@ fn root_down_w<K, V, A: Allocator>(w: Work<K, V>, r: *mut Leaf<K, V>, rp: *mut L
     fits_body::<K, V, A>(&w.m, 0, r);
 }
 
-// Change `w` (nothing pending) as change `w1` after a new root `rp` (`root_rel`), whose memory the writes made
-// (`root_init`, `root_down_w`).
 lemma root_work_b<K, V, A: Allocator>(w: Work<K, V>, w1: Work<K, V>, rp: *mut Leaf<K, V>, rb: usize)
     requires w.m.root_rel(&w1.m, rp, rb) && w.ex == -1 && w.ex2 == -1 && w1.ex == -1 && w1.ex2 == -1
     requires forall i in 1..w.m.nodes.len() { mem_ok::<K, V, A>(&w, i) }
@@ -15171,8 +14350,6 @@ lemma root_work_b<K, V, A: Allocator>(w: Work<K, V>, w1: Work<K, V>, rp: *mut Le
     }
 }
 
-// The root push of change `w` (nothing pending; `root_rel`): root `r` (edge bits `rb`) under new root `rp`, a
-// spare; the change after it, nothing pending.
 fn bump_mem<K, V, A: Allocator>(w: Work<K, V>, r: *mut Leaf<K, V>, rp: *mut Leaf<K, V>, rb: usize) Work<K, V>
     requires w.m.model_wf() && w.m.nodes.len() > 0 && w.m.nodes[0].ptr == r && w.ex == -1 && w.ex2 == -1
     requires node_at::<K, V>(rb) == r && rb != 0 && (rb & 1) == 1 == (w.m.nodes[0].h == 0)
@@ -15202,9 +14379,6 @@ fn bump_mem<K, V, A: Allocator>(w: Work<K, V>, r: *mut Leaf<K, V>, rp: *mut Leaf
     return w1;
 }
 
-// Grow build `s` by new root `rp` (a spare internal block) above its root `root` (edge bits `rb`): the old root
-// at index `n`, the new root with no key and that one child; the border starts at the new root and ends at the
-// same leaf.
 fn bump_at<K, V, A: Allocator>(s: Bs<K, V>, root: *mut Leaf<K, V>, rb: usize, rp: *mut Leaf<K, V>) Bs<K, V>
     requires s.m.model_wf() && s.m.nodes[0].off == 0 && forall i in 0..s.m.nodes.len() { held_m::<K, V, A>(&s.m, i) }
     requires border_ok::<K, V>(&s.m, s.rbn) && s.m.nodes[0].ptr == root && node_at::<K, V>(rb) == root && rb != 0 && (rb & 1) == 1 == (s.m.nodes[0].h == 0)
@@ -15244,18 +14418,15 @@ fn bump_at<K, V, A: Allocator>(s: Bs<K, V>, root: *mut Leaf<K, V>, rb: usize, rp
     return r;
 }
 
-// No level of border `rbn` is below its last.
 lemma full_none<K, V>(m: &Model<(K, V), K, V>, rbn: Seq<int>)
     ensures full_below::<K, V>(m, rbn, rbn.len() as int - 1)
 {}
 
-// The levels of border `rbn` below level `d - 1` are full where those below `d` and `d` itself are.
 lemma full_up<K, V>(m: &Model<(K, V), K, V>, rbn: Seq<int>, d: int)
     requires full_below::<K, V>(m, rbn, d) && 0 < d && d < rbn.len() && 0 <= rbn[d] && rbn[d] < m.nodes.len() && m.nodes[rbn[d]].len == CAPACITY as int
     ensures full_below::<K, V>(m, rbn, d - 1)
 {}
 
-// The fields of node `i` of model `m` that memory holds (`held_m`): its length and its parent.
 lemma held_read<K, V, A: Allocator>(m: &Model<(K, V), K, V>, i: int)
     requires m.model_wf() && 0 <= i && i < m.nodes.len() && held_m::<K, V, A>(m, i)
     ensures held_m::<K, V, A>(m, i)
@@ -15266,8 +14437,6 @@ lemma held_read<K, V, A: Allocator>(m: &Model<(K, V), K, V>, i: int)
     work_held::<K, V, A>(m, i);
 }
 
-// The open node of a push past full tail `t` of build `s`, at level `k` of its border (`rbn`): up the border
-// while full, to the first node with room or to the root; the levels below it are full.
 fn climb<K, V, A: Allocator>(s: Bs<K, V>, t: *mut Leaf<K, V>, height: usize) (*mut Leaf<K, V>, usize)
     requires s.m.model_wf() && border_ok::<K, V>(&s.m, s.rbn) && forall i in 0..s.m.nodes.len() {
         held_m::<K, V, A>(&s.m, i)
@@ -15304,9 +14473,6 @@ fn climb<K, V, A: Allocator>(s: Bs<K, V>, t: *mut Leaf<K, V>, height: usize) (*m
     return (p, k);
 }
 
-// Whether block `b` is in memory an empty node of a chain (`chain_rel`) of index `gi`, under `par` at its edge
-// `pidx`, with edge bits `es` for an internal node (`hh` 1). Opaque, as `node_fits`, and like it without the
-// block, which another fact holds: a write elsewhere carries it whole (`chain_node_in`, `chain_node_out`).
 @opaque
 spec fn chain_node<K, V, A: Allocator>(
     b: *mut Leaf<K, V>,
@@ -15348,13 +14514,10 @@ lemma chain_node_out<K, V, A: Allocator>(
     ensures hh == 0 || es.len() <= CAPACITY as int + 1 && bits_of::<K, V>(slot_edges::<K, V>(b), es.len()) == es
 {}
 
-// A ghost index.
 struct Gi {
     ghost i: int,
 }
 
-// Set block `b` as an empty node of index `g.i` under `par` at its edge `pidx`; an internal one (`hh` 1) with
-// first edge bits `edge`. Its fields, for `chain_node_in`.
 fn chain_node_set<K, V, A: Allocator>(
     b: *mut Leaf<K, V>,
     hh: usize,
@@ -15377,8 +14540,6 @@ fn chain_node_set<K, V, A: Allocator>(
     }
 }
 
-// Whether spare `s[h - 1 - t]` is node `t` of a chain of `h` (top first) under node `o` at its edge `l + 1`, whose
-// nodes are at index `n` on (`chain_node`): its one edge to the next node.
 spec fn spine_at<K, V, A: Allocator>(s: Seq<*mut Leaf<K, V>>, h: int, t: int, o: *mut Leaf<K, V>, l: int, n: int) bool {
     if t < 0 || t >= h || h > s.len() {
         return false;
@@ -15405,8 +14566,6 @@ spec fn spine_at<K, V, A: Allocator>(s: Seq<*mut Leaf<K, V>>, h: int, t: int, o:
     );
 }
 
-// The blocks of a chain of `h` nodes (`chain_rel`) under node `o` (internal node `g.i` of build `b`) of `l`
-// keys, from spares `sp` (`spare_arr`, in `a`): their memory set (`spine_at`). The nodes of `b` stay held.
 fn spine_init<K, V, A: Allocator>(
     b: Bs<K, V>,
     a: &mut [*mut Leaf<K, V>; SPARES],
@@ -15481,7 +14640,6 @@ fn spine_init<K, V, A: Allocator>(
     }
 }
 
-// Held internal node `i` of model `m` (`held_m`): its memory, field by field.
 lemma held_node<K, V, A: Allocator>(m: &Model<(K, V), K, V>, i: int)
     requires held_m::<K, V, A>(m, i) && m.nodes[i].h > 0
     ensures nheld::<K, V, A>(m.nodes[i].ptr, m.nodes[i].h) && raw_gi(m.nodes[i].ptr) == i && raw_len(m.nodes[i].ptr) as int == m.nodes[i].len
@@ -15493,13 +14651,11 @@ lemma held_node<K, V, A: Allocator>(m: &Model<(K, V), K, V>, i: int)
     ensures raw_parent(m.nodes[i].ptr) == m.mparent(m.nodes[i].par) && raw_pidx(m.nodes[i].ptr) as int == m.nodes[i].pidx
 {}
 
-// A block held at one height is held at another of the same kind: a leaf's, or an internal node's.
 lemma nheld_as<K, V, A: Allocator>(n: *mut Leaf<K, V>, a: int, b: int)
     requires nheld::<K, V, A>(n, a) && a == 0 == (b == 0)
     ensures nheld::<K, V, A>(n, b)
 {}
 
-// The last `k` elements of `s`, the last first.
 spec fn tops<T>(s: Seq<T>, k: int) Seq<T>
     decreases k
 {
@@ -15510,7 +14666,6 @@ spec fn tops<T>(s: Seq<T>, k: int) Seq<T>
     };
 }
 
-// Each element of `tops`.
 lemma tops_at<T>(s: Seq<T>, k: int)
     requires 0 <= k && k <= s.len()
     ensures tops(s, k).len() == k && forall j in 0..k { tops(s, k)[j] == s[s.len() - 1 - j] }
@@ -15521,7 +14676,6 @@ lemma tops_at<T>(s: Seq<T>, k: int)
     }
 }
 
-// The bits of edges `s` with one more edge, of bits `x`, after the first `n`.
 lemma bits_push<K, V>(s: Seq<Edge<K, V, Global>>, n: int, es: Seq<usize>, x: usize)
     requires 0 <= n && n < s.len() && bits_of::<K, V>(s, n) == es
     ensures bits_of::<K, V>(s.update(n, Edge::<K, V, Global> { bits: x }), n + 1) == es.push(x)
@@ -15532,8 +14686,6 @@ lemma bits_push<K, V>(s: Seq<Edge<K, V, Global>>, n: int, es: Seq<usize>, x: usi
     bits_ext::<K, V>(t, n + 1, es.push(x));
 }
 
-// The pair last into node `o` (internal node `g.i` of build `b`, with room) with an edge of bits `bits` after
-// it, as std's `push` of a key, a value and an edge. The other nodes of `b` keep their memory.
 fn chain_top<K, V, A: Allocator>(b: Bs<K, V>, o: *mut Leaf<K, V>, g: Gi, key: K, value: V, bits: usize)
     requires forall i in 0..b.m.nodes.len() { held_m::<K, V, A>(&b.m, i) }
     requires 0 <= g.i && g.i < b.m.nodes.len() && b.m.nodes[g.i].ptr == o && b.m.nodes[g.i].h > 0
@@ -15561,8 +14713,6 @@ fn chain_top<K, V, A: Allocator>(b: Bs<K, V>, o: *mut Leaf<K, V>, g: Gi, key: K,
     bits_push::<K, V>(e0, l as int + 1, m.nodes[g.i].edge, bits);
 }
 
-// Spares `s` apart from `m0`'s nodes: the first `k` of them, without the last, `s[k]`, are apart from `m1`'s
-// nodes after a root push of `s[k]` (`bump_at`).
 lemma spares_bump<K, V>(m0: &Model<(K, V), K, V>, s: Seq<*mut Leaf<K, V>>, k: int, m1: &Model<(K, V), K, V>, rb: usize)
     requires m0.spares_ok(s, 0) && s.len() == k + 1 && 0 <= k && m0.nodes.len() > 0 && m0.root_rel(m1, s[k], rb)
     ensures m1.spares_ok(s.take(k), 0) && s.take(k).len() == k && forall j in 0..k { s.take(k)[j] == s[j] }
@@ -15593,7 +14743,6 @@ lemma spares_bump<K, V>(m0: &Model<(K, V), K, V>, s: Seq<*mut Leaf<K, V>>, k: in
     m1.apart_in(t, 0);
 }
 
-// Element `j` of `tops(s, k)`: element `q` of `s`, the read index given (`chain_new`'s `t`).
 lemma tops_get<T>(s: Seq<T>, k: int, j: int, q: int)
     requires 0 <= j && j < k && k <= s.len() && q == s.len() - 1 - j
     ensures tops(s, k)[j] == s[q] && tops(s, k).len() == k
@@ -15601,10 +14750,6 @@ lemma tops_get<T>(s: Seq<T>, k: int, j: int, q: int)
     tops_at::<T>(s, k);
 }
 
-// The memory of a chain push (`chain_rel`): spares `sp` (in `a`: a leaf's block, then internal blocks) as an
-// empty chain of `h` nodes under node `o` (index `g.i`, internal, with room) at its edge after its last
-// (`spine_init`), then the pair last into `o` with that edge (`chain_top`). Every other node of build `b`
-// keeps its memory.
 fn chain_mem<K, V, A: Allocator>(
     b: Bs<K, V>,
     a: &mut [*mut Leaf<K, V>; SPARES],
@@ -15649,8 +14794,6 @@ fn chain_mem<K, V, A: Allocator>(
     chain_top::<K, V, A>(b, o, g, key, value, bits);
 }
 
-// `push_last` of `key` and `value` into tail leaf `t` of build `s`, which has room: the model with the pair
-// last, every node held, the same border.
 fn push_room_w<K, V, A: Allocator>(s: Bs<K, V>, t: *mut Leaf<K, V>, key: K, value: V) Bs<K, V>
     requires s.m.model_wf() && s.m.nodes[0].off == 0 && s.m.nodes[0].sz == s.m.gk.len() && forall i in 0..s.m.nodes.len() {
         held_m::<K, V, A>(&s.m, i)
@@ -15694,9 +14837,6 @@ fn push_room_w<K, V, A: Allocator>(s: Bs<K, V>, t: *mut Leaf<K, V>, key: K, valu
     return r;
 }
 
-// ---- The height of a build ----
-
-// (CAPACITY + 1)^h: the edges `h` levels below a full node (`full_size`).
 spec fn fan_pow(h: int) int
     decreases h
 {
@@ -15707,8 +14847,6 @@ spec fn fan_pow(h: int) int
     };
 }
 
-// Whether a build of height `h` holds enough keys, `n`, for its height: `fan_pow(h) <= n + 1`. Opaque:
-// `fan_ok_out` and `fan_ok_in`.
 @opaque
 spec fn fan_ok(h: int, n: int) bool {
     return fan_pow(h) <= n + 1;
@@ -15724,13 +14862,11 @@ lemma fan_ok_in(h: int, n: int)
     ensures fan_ok(h, n)
 {}
 
-// One key more.
 lemma fan_ok_more(h: int, n: int)
     requires fan_ok(h, n)
     ensures fan_ok(h, n + 1)
 {}
 
-// `fan_pow` grows with its exponent.
 lemma fan_mono(a: int, b: int)
     requires 0 <= a && a <= b
     ensures 1 <= fan_pow(a) && fan_pow(a) <= fan_pow(b)
@@ -15743,7 +14879,6 @@ lemma fan_mono(a: int, b: int)
     }
 }
 
-// A height whose `fan_pow` is at most `n + 1` for a length `n` below usize::MAX: below 16.
 lemma fan_bound(h: int, n: int)
     requires 0 <= h && fan_pow(h) <= n + 1 && n < usize::MAX as int
     ensures h < 16
@@ -15758,8 +14893,6 @@ lemma fan_bound(h: int, n: int)
     }
 }
 
-// Internal node `i` of a model whose nodes are all full, each child's subtree at least `s` keys: its subtree
-// holds at least `(CAPACITY + 1) * (s + 1) - 1`.
 lemma kids_size<K, V>(m: &Model<(K, V), K, V>, i: int, s: int)
     requires m.model_wf() && 0 <= i && i < m.nodes.len() && m.nodes[i].h > 0 && m.nodes[i].len == CAPACITY as int && 0 <= s
     requires forall e in 0..m.nodes[i].len + 1 {
@@ -15788,7 +14921,6 @@ lemma kids_size<K, V>(m: &Model<(K, V), K, V>, i: int, s: int)
     assert n * (s + 1) == CAPACITY as int * s + CAPACITY as int by {};
 }
 
-// The children of internal node `i` of a well formed model: nodes one level lower.
 lemma kids_links<K, V>(m: &Model<(K, V), K, V>, i: int)
     requires m.model_wf() && 0 <= i && i < m.nodes.len() && m.nodes[i].h > 0
     ensures m.nodes[i].ch.len() == m.nodes[i].len + 1
@@ -15816,8 +14948,6 @@ lemma kids_links<K, V>(m: &Model<(K, V), K, V>, i: int)
     }
 }
 
-// A node `i` at height `d` of a model whose nodes are all full: its subtree holds at least `fan_pow(d + 1) - 1`
-// keys, where every node one level lower does (`d > 0`).
 lemma level_node<K, V>(m: &Model<(K, V), K, V>, d: int, i: int)
     requires m.model_wf() && 0 <= d && 0 <= i && i < m.nodes.len() && forall j in 0..m.nodes.len() {
         m.nodes[j].len == CAPACITY as int
@@ -15843,8 +14973,6 @@ lemma level_node<K, V>(m: &Model<(K, V), K, V>, d: int, i: int)
     assert (CAPACITY as int + 1) * fan_pow(d) == fan_pow(d + 1) by {};
 }
 
-// The root of a model whose nodes are all full: its tree holds at least `fan_pow(h + 1) - 1` keys, for its
-// height `h`.
 lemma full_size<K, V>(m: &Model<(K, V), K, V>)
     requires m.model_wf() && m.nodes.len() > 0 && forall j in 0..m.nodes.len() { m.nodes[j].len == CAPACITY as int }
     ensures m.nodes[0].sz >= fan_pow(m.nodes[0].h + 1) - 1
@@ -15852,7 +14980,6 @@ lemma full_size<K, V>(m: &Model<(K, V), K, V>)
     m.keys_len(0);
     let n = m.nodes.len() as int;
     let mut d: int = 0;
-    // Level by level from the leaves: every node below level `d` holds a full subtree.
     while d <= m.nodes[0].h
         invariant 0 <= d && d <= m.nodes[0].h + 1 && forall j in 0..m.nodes.len() {
             m.nodes[j].h >= d || m.nodes[j].sz >= fan_pow(m.nodes[j].h + 1) - 1
@@ -15878,7 +15005,6 @@ lemma full_size<K, V>(m: &Model<(K, V), K, V>)
     assert m.nodes[0].h < d by {};
 }
 
-// `2^h`.
 spec fn two_pow(h: int) int
     decreases h
 {
@@ -15889,7 +15015,6 @@ spec fn two_pow(h: int) int
     };
 }
 
-// `two_pow` of a sum: the product.
 lemma two_add(a: int, b: int)
     requires 0 <= a && 0 <= b
     ensures two_pow(a + b) == two_pow(a) * two_pow(b)
@@ -15905,7 +15030,6 @@ lemma two_add(a: int, b: int)
     }
 }
 
-// `two_pow` grows with its exponent.
 lemma two_mono(a: int, b: int)
     requires 0 <= a && a <= b
     ensures 1 <= two_pow(a) && two_pow(a) <= two_pow(b)
@@ -15930,7 +15054,6 @@ lemma two_pow_64()
     two_add(32, 32);
 }
 
-// A height `h` whose tree of `n` keys below usize::MAX holds at least `two_pow(h + 1) - 1`: below 63.
 lemma two_bound(h: int, n: int)
     requires 0 <= h && two_pow(h + 1) - 1 <= n && n <= usize::MAX as int
     ensures h < 64 && (n < usize::MAX as int ==> h < 63)
@@ -15944,8 +15067,6 @@ lemma two_bound(h: int, n: int)
     }
 }
 
-// Internal node `i` with a key, each child's subtree at least `s` keys: its subtree holds at least
-// `2 * s + 1`.
 lemma kids_two<K, V>(m: &Model<(K, V), K, V>, i: int, s: int)
     requires m.model_wf() && 0 <= i && i < m.nodes.len() && m.nodes[i].h > 0 && m.nodes[i].len >= 1 && 0 <= s
     requires forall e in 0..m.nodes[i].len + 1 {
@@ -15971,8 +15092,6 @@ lemma kids_two<K, V>(m: &Model<(K, V), K, V>, i: int, s: int)
     assert m.nodes[c].off + m.nodes[c].sz == m.nodes[i].off + m.nodes[i].sz && m.nodes[c].sz >= s by {};
 }
 
-// A node `i` at height `d` of a model whose nodes all hold a key: its subtree holds at least
-// `two_pow(d + 1) - 1` keys, where every node one level lower does (`d > 0`).
 lemma level_two<K, V>(m: &Model<(K, V), K, V>, d: int, i: int)
     requires m.model_wf() && 0 <= d && 0 <= i && i < m.nodes.len() && m.filled(-1)
     requires d == 0 || forall j in 0..m.nodes.len() { m.nodes[j].h != d - 1 || m.nodes[j].sz >= two_pow(d) - 1 }
@@ -15997,8 +15116,6 @@ lemma level_two<K, V>(m: &Model<(K, V), K, V>, d: int, i: int)
     assert 2 * two_pow(d) == two_pow(d + 1) by {};
 }
 
-// The root of a model whose nodes all hold a key: its tree holds at least `two_pow(h + 1) - 1` keys, for its
-// height `h`.
 lemma two_size<K, V>(m: &Model<(K, V), K, V>)
     requires m.model_wf() && m.nodes.len() > 0 && m.filled(-1)
     ensures m.nodes[0].sz >= two_pow(m.nodes[0].h + 1) - 1
@@ -16031,8 +15148,6 @@ lemma two_size<K, V>(m: &Model<(K, V), K, V>)
     assert m.nodes[0].h < d by {};
 }
 
-// A build whose root and border levels are full, of height `h`: it holds at least `fan_pow(h + 1) - 1` keys
-// (`push_grow` then adds a level).
 lemma grow_bound<K, V>(m: &Model<(K, V), K, V>, rbn: Seq<int>)
     requires border_ok::<K, V>(m, rbn) && m.model_wf() && m.nodes[0].len == CAPACITY as int && full_below::<K, V>(
         m,
@@ -16047,7 +15162,6 @@ lemma grow_bound<K, V>(m: &Model<(K, V), K, V>, rbn: Seq<int>)
     fan_ok_in(m.nodes[0].h + 1, m.nodes[0].sz + 1);
 }
 
-// The parts of `full_below`.
 lemma full_all<K, V>(m: &Model<(K, V), K, V>, rbn: Seq<int>, d: int)
     requires full_below::<K, V>(m, rbn, d)
     ensures forall k in d + 1..rbn.len() as int {
@@ -16055,7 +15169,6 @@ lemma full_all<K, V>(m: &Model<(K, V), K, V>, rbn: Seq<int>, d: int)
     }
 {}
 
-// A build whose root and border levels are full: every node is.
 lemma all_full<K, V>(m: &Model<(K, V), K, V>, rbn: Seq<int>)
     requires border_ok::<K, V>(m, rbn) && m.nodes[0].len == CAPACITY as int && full_below::<K, V>(m, rbn, 0)
     ensures forall j in 0..m.nodes.len() { m.nodes[j].len == CAPACITY as int }
@@ -16065,10 +15178,6 @@ lemma all_full<K, V>(m: &Model<(K, V), K, V>, rbn: Seq<int>)
     assert forall j in 0..m.nodes.len() { m.nodes[j].len == CAPACITY as int } by {};
 }
 
-// ---- The end of a build (std's `fix_right_border_of_plentiful`) ----
-
-// Whether node `i` of model `m` holds a key where it is at most `d` levels deep, and is on border `rbn` or
-// full deeper (`bd_full`).
 spec fn fin_at<K, V>(m: &Model<(K, V), K, V>, rbn: Seq<int>, d: int, i: int) bool {
     if i < 0 || i >= m.nodes.len() {
         return false;
@@ -16080,8 +15189,6 @@ spec fn fin_at<K, V>(m: &Model<(K, V), K, V>, rbn: Seq<int>, d: int, i: int) boo
     };
 }
 
-// The state of a build's end at level `d` of border `rbn` of model `m`: each level from `d` down the last
-// child of the one above, and every node `fin_at`. Opaque: `fin_out` and `fin_in`.
 @opaque
 spec fn fin_ok<K, V>(m: &Model<(K, V), K, V>, rbn: Seq<int>, d: int) bool {
     if m.nodes.len() == 0 || m.nodes[0].h < 0 || rbn.len() != m.nodes[0].h + 1 || d < 0 || d > m.nodes[0].h {
@@ -16092,7 +15199,6 @@ spec fn fin_ok<K, V>(m: &Model<(K, V), K, V>, rbn: Seq<int>, d: int) bool {
     } && forall i in 0..m.nodes.len() { fin_at::<K, V>(m, rbn, d, i) };
 }
 
-// The parts of `fin_ok`.
 lemma fin_out<K, V>(m: &Model<(K, V), K, V>, rbn: Seq<int>, d: int)
     requires fin_ok::<K, V>(m, rbn, d)
     ensures m.nodes.len() > 0 && 0 <= m.nodes[0].h && rbn.len() == m.nodes[0].h + 1 && 0 <= d && d <= m.nodes[0].h && rbn[0] == 0
@@ -16101,7 +15207,6 @@ lemma fin_out<K, V>(m: &Model<(K, V), K, V>, rbn: Seq<int>, d: int)
     ensures forall i in 0..m.nodes.len() { fin_at::<K, V>(m, rbn, d, i) }
 {}
 
-// `fin_ok` from its parts.
 lemma fin_in<K, V>(m: &Model<(K, V), K, V>, rbn: Seq<int>, d: int)
     requires m.nodes.len() > 0 && 0 <= m.nodes[0].h && rbn.len() == m.nodes[0].h + 1 && 0 <= d && d <= m.nodes[0].h && rbn[0] == 0
     requires forall k in 0..m.nodes[0].h + 1 { bd_at::<K, V>(m, rbn, k) }
@@ -16110,7 +15215,6 @@ lemma fin_in<K, V>(m: &Model<(K, V), K, V>, rbn: Seq<int>, d: int)
     ensures fin_ok::<K, V>(m, rbn, d)
 {}
 
-// A build's border (`border_ok`) with a key in its root: `fin_ok` at the root.
 lemma fin_start<K, V>(m: &Model<(K, V), K, V>, rbn: Seq<int>)
     requires border_ok::<K, V>(m, rbn) && m.nodes[0].len >= 1
     ensures fin_ok::<K, V>(m, rbn, 0)
@@ -16120,7 +15224,6 @@ lemma fin_start<K, V>(m: &Model<(K, V), K, V>, rbn: Seq<int>)
     fin_in::<K, V>(m, rbn, 0);
 }
 
-// `fin_ok` at the leaves' level: every node holds a key.
 lemma fin_end<K, V>(m: &Model<(K, V), K, V>, rbn: Seq<int>, d: int)
     requires fin_ok::<K, V>(m, rbn, d) && d == m.nodes[0].h
     ensures m.filled(-1)
@@ -16130,7 +15233,6 @@ lemma fin_end<K, V>(m: &Model<(K, V), K, V>, rbn: Seq<int>, d: int)
     m.fill_of_n(-1, m.nodes.len());
 }
 
-// `bd_next` at level `k` past `d + 1` of `fin_step`'s model after: its model before at `k`.
 lemma fin_next_at<K, V>(
     m0: &Model<(K, V), K, V>,
     m1: &Model<(K, V), K, V>,
@@ -16152,7 +15254,6 @@ lemma fin_next_at<K, V>(
     }
 }
 
-// `fin_at` at node `i` and level `d + 1` of `fin_step`'s model after: from `fin_at` at `d` before.
 lemma fin_at_at<K, V>(
     m0: &Model<(K, V), K, V>,
     m1: &Model<(K, V), K, V>,
@@ -16171,7 +15272,6 @@ lemma fin_at_at<K, V>(
     m0.same_but2_lc_at(m1, li, ri, i);
 }
 
-// `fin_next_at` at every level past `d + 1`.
 lemma fin_nexts<K, V>(m0: &Model<(K, V), K, V>, m1: &Model<(K, V), K, V>, rbn: Seq<int>, d: int, li: int, ri: int)
     requires m0.same_but2_lc(m1, li, ri) && 0 <= d + 1
     requires forall k in 0..m0.nodes[0].h + 1 { bd_at::<K, V>(m0, rbn, k) } && forall k in d..m0.nodes[0].h {
@@ -16194,7 +15294,6 @@ lemma fin_nexts<K, V>(m0: &Model<(K, V), K, V>, m1: &Model<(K, V), K, V>, rbn: S
     }
 }
 
-// `fin_at_at` at every node.
 lemma fin_ats<K, V>(m0: &Model<(K, V), K, V>, m1: &Model<(K, V), K, V>, rbn: Seq<int>, d: int, li: int, ri: int)
     requires m0.same_but2_lc(m1, li, ri)
     requires forall i in 0..m0.nodes.len() { fin_at::<K, V>(m0, rbn, d, i) } && 0 <= d + 1 && d + 1 < rbn.len() && ri == rbn[d + 1]
@@ -16215,8 +15314,6 @@ lemma fin_ats<K, V>(m0: &Model<(K, V), K, V>, m1: &Model<(K, V), K, V>, rbn: Seq
     }
 }
 
-// `fin_ok` one level down, after the moves (`fix_level`) between nodes `li` and `ri = rbn[d + 1]`, one level
-// below `d`, that leave each a key, `ri` its last child, and the other nodes their keys and children.
 lemma fin_step<K, V>(m0: &Model<(K, V), K, V>, m1: &Model<(K, V), K, V>, rbn: Seq<int>, d: int, li: int, ri: int)
     requires fin_ok::<K, V>(m0, rbn, d) && d < m0.nodes[0].h && m0.same_but2_lc(m1, li, ri)
     requires 0 <= d + 1 && d + 1 < rbn.len() && ri == rbn[d + 1] && 0 <= li && li < m0.nodes.len() && m0.nodes[li].h == m0.nodes[0].h - d - 1
@@ -16241,8 +15338,6 @@ lemma fin_step<K, V>(m0: &Model<(K, V), K, V>, m1: &Model<(K, V), K, V>, rbn: Se
     fin_in::<K, V>(m1, rbn, d + 1);
 }
 
-// `c` keys of node `w.cx` onto the front of its right sibling `w.cy`, children `k` and `k + 1` of node `p`
-// (`w.ci`) of height `h + 1` (`steal_lf`, `steal_in`).
 fn steal_left<K, V, A: Allocator>(w: Rem<K, V>, p: *mut Leaf<K, V>, k: usize, h: usize, c: usize) Rem<K, V>
     requires w.m.model_wf() && forall i in 0..w.m.nodes.len() { held_m::<K, V, A>(&w.m, i) }
     requires 0 <= w.ci && w.ci < w.m.nodes.len() && w.m.nodes[w.ci].ptr == p && w.m.nodes[w.ci].h == h as int + 1
@@ -16267,14 +15362,10 @@ fn steal_left<K, V, A: Allocator>(w: Rem<K, V>, p: *mut Leaf<K, V>, k: usize, h:
     return steal_in::<K, V, A>(w, p, k, false, h, c);
 }
 
-// A build's right border (`border_ok`), for `fix_level`.
 struct Bd {
     ghost rbn: Seq<int>,
 }
 
-// One level of a build's end: border node `p`, at level `d` of `b.rbn` (`fin_ok`) and of height `h + 1`, holds
-// a key; its last child takes `MIN_LEN - r.len()` keys from its left sibling, full, in bulk (`steal_lf`,
-// `steal_in`). The state after, and that child.
 fn fix_level<K, V, A: Allocator>(w: Rem<K, V>, p: *mut Leaf<K, V>, d: usize, h: usize, b: Bd) (
     Rem<K, V>,
     *mut Leaf<K, V>
@@ -16330,8 +15421,6 @@ fn fix_level<K, V, A: Allocator>(w: Rem<K, V>, p: *mut Leaf<K, V>, d: usize, h: 
     return (w1, r);
 }
 
-// The end of a build (std's `fix_right_border_of_plentiful`): `fix_level` at each level of border `b.rbn`
-// of model `w.m`, from its root, `root`, of height `height`, down. Every node then holds a key.
 fn fix_border<K, V, A: Allocator>(w: Rem<K, V>, root: *mut Leaf<K, V>, height: usize, b: Bd) Rem<K, V>
     requires w.m.model_wf() && forall i in 0..w.m.nodes.len() { held_m::<K, V, A>(&w.m, i) }
     requires fin_ok::<K, V>(&w.m, b.rbn, 0) && w.m.nodes[0].h == height as int && root == w.m.nodes[0].ptr
@@ -16363,8 +15452,6 @@ fn fix_border<K, V, A: Allocator>(w: Rem<K, V>, root: *mut Leaf<K, V>, height: u
     return w0;
 }
 
-// A map built by appending keys in order (`push_last`, std's clone): every node held and its model's, the
-// nodes off the right border (`rbn`) full; `tail` the last leaf.
 struct Builder<K: Ord, V, A: Allocator>
     invariant sorted_kv::<K, V>(self.m.gk)
     invariant self.len == 0 == (self.root.bits == 0) && self.root.bits == 0 == (self.m.nodes.len() == 0)
@@ -16384,7 +15471,6 @@ struct Builder<K: Ord, V, A: Allocator>
 }
 
 extend<K: Ord, V, A: Allocator> Builder<K, V, A> {
-    // An empty build through `alloc`.
     const fn new_in(alloc: A) Builder<K, V, A>
         ensures |r| r.m.gk.len() == 0 && r.m.nodes.len() == 0
         panics if false
@@ -16403,8 +15489,6 @@ extend<K: Ord, V, A: Allocator> Builder<K, V, A> {
         return b;
     }
 
-    // The map of the build: each node of its right border below the root takes keys from its left sibling,
-    // up to MIN_LEN (std's `fix_right_border_of_plentiful`).
     fn finish(self: Builder<K, V, A>) BTreeMap<K, V, A>
         ensures |r| r.m.gk == self.m.gk
         panics if false
@@ -16429,7 +15513,6 @@ extend<K: Ord, V, A: Allocator> Builder<K, V, A> {
         return map;
     }
 
-    // Append `key` and `value` after every built key, which are below `key` (std's `push_last`).
     fn push_last(self: &mut Builder<K, V, A>, key: K, value: V)
         requires self.m.gk.len() == 0 || K::less(&self.m.gk[self.m.gk.len() - 1].0, &key)
         ensures self.m.gk == old(self.m.gk).push((key, value)) && self.m.gk[old(self.m.gk).len()] == (key, value)
@@ -16468,8 +15551,6 @@ extend<K: Ord, V, A: Allocator> Builder<K, V, A> {
         self.push_full(key, value);
     }
 
-    // `push_last` past the full tail leaf: up the border to the first node with room (`push_open`), or to the
-    // root, full, under a new root (`push_grow`) (std's `push_last`).
     fn push_full(self: &mut Builder<K, V, A>, key: K, value: V)
         requires self.root.bits != 0 && raw_len(self.tail) as usize >= CAPACITY && sorted_kv::<K, V>(
             self.m.gk.push((key, value)),
@@ -16495,8 +15576,6 @@ extend<K: Ord, V, A: Allocator> Builder<K, V, A> {
         }
     }
 
-    // `push_last` into border node `p` (level `k`, with room, each level below it full) above a new chain of
-    // empty nodes down to a new tail leaf. Its blocks are taken before the first write.
     fn push_open(self: &mut Builder<K, V, A>, p: *mut Leaf<K, V>, k: usize, key: K, value: V)
         requires self.root.bits != 0 && sorted_kv::<K, V>(self.m.gk.push((key, value))) && self.len < usize::MAX && self.height < SPARES - 2
         requires k < self.height && p == self.m.nodes[self.rbn[k as int]].ptr && self.m.nodes[self.rbn[k as int]].len < CAPACITY as int
@@ -16527,8 +15606,6 @@ extend<K: Ord, V, A: Allocator> Builder<K, V, A> {
         border_out::<K, V>(&self.m, self.rbn);
     }
 
-    // `push_last` past a full root, each level below it full: a new root above it, then the pair in the new
-    // root above a new chain of empty nodes down to a new tail leaf. Its blocks are taken before the first write.
     fn push_grow(self: &mut Builder<K, V, A>, key: K, value: V)
         requires self.root.bits != 0 && sorted_kv::<K, V>(self.m.gk.push((key, value))) && self.len < usize::MAX && self.height < SPARES - 2
         requires self.m.nodes[0].len == CAPACITY as int && full_below::<K, V>(&self.m, self.rbn, 0)
@@ -16562,7 +15639,6 @@ extend<K: Ord, V, A: Allocator> Builder<K, V, A> {
         border_out::<K, V>(&self.m, self.rbn);
     }
 
-    // `push_last` into the tail leaf, which has room.
     fn push_room(self: &mut Builder<K, V, A>, key: K, value: V)
         requires self.root.bits != 0 && raw_len(self.tail) as usize < CAPACITY && sorted_kv::<K, V>(
             self.m.gk.push((key, value)),
@@ -16584,46 +15660,34 @@ extend<K: Ord, V, A: Allocator> Builder<K, V, A> {
     }
 }
 
-// ---- Drains ----
-
-// Whether elements of node `x`'s subtree are left, those from rank `p` on: a drain still holds `x`.
 spec fn drain_live<K, V>(m: &Model<(K, V), K, V>, x: int, p: int) bool {
     return 0 <= x && x < m.nodes.len() && m.nodes[x].off + m.nodes[x].sz > p;
 }
 
-// Whether node `x`'s subtree ends at rank `p` and `x` is at height `h` or above: a climb from height `h`
-// that put out every element before `p` still holds `x`.
 spec fn drain_end<K, V>(m: &Model<(K, V), K, V>, x: int, p: int, h: int) bool {
     return 0 <= x && x < m.nodes.len() && m.nodes[x].off + m.nodes[x].sz == p && m.nodes[x].h >= h;
 }
 
-// Whether node `x`'s subtree ends at rank `p` or after: a drain at rank `p` holds `x`.
 spec fn drain_kept<K, V>(m: &Model<(K, V), K, V>, x: int, p: int) bool {
     return 0 <= x && x < m.nodes.len() && m.nodes[x].off + m.nodes[x].sz >= p;
 }
 
-// Whether a drain at rank `p` holds every node of model `m` it has not passed (`drain_kept`).
 spec fn drain_keeps<K, V, A: Allocator>(m: &Model<(K, V), K, V>, p: int) bool {
     return forall x in 0..m.nodes.len() { trigger(drain_kept::<K, V>(m, x, p)) ==> held_m::<K, V, A>(m, x) };
 }
 
-// Whether a drain holds every node of model `m` whose subtree has elements from rank `p` on (`drain_live`).
 spec fn drain_holds<K, V, A: Allocator>(m: &Model<(K, V), K, V>, p: int) bool {
     return forall x in 0..m.nodes.len() { trigger(drain_live::<K, V>(m, x, p)) ==> held_m::<K, V, A>(m, x) };
 }
 
-// Whether a climb from height `h` holds every node of model `m` whose subtree ends at rank `p` at that height
-// or above (`drain_end`).
 spec fn climb_holds<K, V, A: Allocator>(m: &Model<(K, V), K, V>, p: int, h: int) bool {
     return forall x in 0..m.nodes.len() { trigger(drain_end::<K, V>(m, x, p, h)) ==> held_m::<K, V, A>(m, x) };
 }
 
-// Whether `bits`, a root's edge, names the root of model `m` with every key.
 spec fn drain_root<K, V>(m: &Model<(K, V), K, V>, bits: usize) bool {
     return m.nodes.len() > 0 && bits != 0 && m.nodes[0].ptr == node_at::<K, V>(bits) && m.nodes[0].par == -1 && m.nodes[0].off == 0 && m.nodes[0].sz == m.gk.len() && (bits & 1) == 1 == (m.nodes[0].h == 0) && m.nodes[0].h < 64;
 }
 
-// Whether slot `i` of node `n`, index `q` and height `h` of model `m`, holds the key at rank `p`.
 spec fn drain_at<K, V>(m: &Model<(K, V), K, V>, q: int, n: *mut Leaf<K, V>, i: int, h: int, p: int) bool {
     return 0 <= q && q < m.nodes.len() && m.nodes[q].ptr == n && m.nodes[q].h == h && 0 <= i && i < m.nodes[q].len && key_pos::<
         K,
@@ -16631,7 +15695,6 @@ spec fn drain_at<K, V>(m: &Model<(K, V), K, V>, q: int, n: *mut Leaf<K, V>, i: i
     >(m, q, i) == p;
 }
 
-// A key of node `q` lies in its subtree's range.
 lemma key_inside<K, V>(m: &Model<(K, V), K, V>, q: int, i: int)
     requires m.model_wf() && 0 <= q && q < m.nodes.len() && 0 <= i && i < m.nodes[q].len
     ensures m.nodes[q].off <= key_pos::<K, V>(m, q, i) && key_pos::<K, V>(m, q, i) < m.nodes[q].off + m.nodes[q].sz
@@ -16644,7 +15707,6 @@ lemma key_inside<K, V>(m: &Model<(K, V), K, V>, q: int, i: int)
     }
 }
 
-// Key and value `j` of node `q`, whose memory is its model's: its slots.
 lemma link_slot<K, V>(m: &Model<(K, V), K, V>, q: int, j: int)
     requires link_mem::<K, V>(m, q) && 0 <= j && j < m.nodes[q].len
     ensures j < CAPACITY as int && slot_keys::<K, V>(m.nodes[q].ptr)[j] == m.nodes[q].keys[j].0 && slot_vals::<K, V>(
@@ -16661,7 +15723,6 @@ lemma link_slot<K, V>(m: &Model<(K, V), K, V>, q: int, j: int)
     >(n)[j] by {};
 }
 
-// Edge `e` of internal node `q`, whose memory is its model's: its bits, its child's.
 lemma link_edge<K, V>(m: &Model<(K, V), K, V>, q: int, e: int)
     requires m.model_wf() && link_mem::<K, V>(m, q) && m.nodes[q].h > 0 && 0 <= e && e <= m.nodes[q].len
     ensures slot_edges::<K, V>(m.nodes[q].ptr)[e].bits == m.nodes[q].edge[e] && m.nodes[q].edge[e] != 0 && (m.nodes[q].edge[e] & 1) == 1 == (m.nodes[q].h == 1)
@@ -16679,7 +15740,6 @@ lemma link_edge<K, V>(m: &Model<(K, V), K, V>, q: int, e: int)
     bits_at::<K, V>(slot_edges::<K, V>(m.nodes[q].ptr), m.nodes[q].edge.len());
 }
 
-// The bounds of node `x` of a well-formed model: its height, slots and subtree's range.
 lemma node_range<K, V>(m: &Model<(K, V), K, V>, x: int)
     requires m.model_wf() && 0 <= x && x < m.nodes.len()
     ensures 0 <= m.nodes[x].h && m.nodes[x].h <= m.nodes[0].h && 0 <= m.nodes[x].len && m.nodes[x].len <= CAPACITY as int
@@ -16689,7 +15749,6 @@ lemma node_range<K, V>(m: &Model<(K, V), K, V>, x: int)
     m.wf_at(x);
 }
 
-// The gap of node `q`'s parent right after `q`: at the end of `q`'s subtree.
 lemma up_gap<K, V>(m: &Model<(K, V), K, V>, q: int)
     requires m.model_wf() && 0 < q && q < m.nodes.len()
     ensures 0 <= m.nodes[q].par && m.nodes[q].par < m.nodes.len() && m.nodes[m.nodes[q].par].h == m.nodes[q].h + 1 && m.nodes[m.nodes[q].par].h <= m.nodes[0].h
@@ -16705,7 +15764,6 @@ lemma up_gap<K, V>(m: &Model<(K, V), K, V>, q: int)
     assert m.child_ok(pq, m.nodes[q].pidx) by {};
 }
 
-// The bits of edge `i` of internal node `n`.
 const fn edge_bits<K, V, A: Allocator>(n: *mut Leaf<K, V>, i: usize) usize
     requires i <= CAPACITY
     ensures |r| r == slot_edges::<K, V>(n)[i as int].bits
@@ -16713,15 +15771,12 @@ const fn edge_bits<K, V, A: Allocator>(n: *mut Leaf<K, V>, i: usize) usize
     return unsafe (*(n as *mut Internal<K, V, A>)).edges[i].bits;
 }
 
-// A drain's model and a node of it, for the steps of `Drain::next`.
 struct Up<K, V> {
     ghost m: Model<(K, V), K, V>,
     ghost q: int,
     ghost p: int,
 }
 
-// Free node `n` (index `w.q`, height `h`) of a drain's model through its edge `e`: the node a climb leaves,
-// whose subtree ends at rank `w.p`. The drain holds the other nodes still.
 fn drain_free<K, V, A: Allocator>(w: Up<K, V>, alloc: &mut A, e: Edge<K, V, A>, n: *mut Leaf<K, V>, h: usize)
     requires 0 <= w.q && w.q < w.m.nodes.len() && w.m.nodes[w.q].ptr == n && w.m.nodes[w.q].h == h as int && w.m.nodes[w.q].off + w.m.nodes[w.q].sz == w.p
     requires e.bits != 0 && node_at::<K, V>(e.bits) == n && (e.bits & 1) == 1 == (h == 0)
@@ -16746,9 +15801,6 @@ fn drain_free<K, V, A: Allocator>(w: Up<K, V>, alloc: &mut A, e: Edge<K, V, A>, 
     } by {};
 }
 
-// Climb from node `n` (index `w.q`, height `h`), whose subtree ends at rank `w.p` with every element before it
-// out, freeing each node it leaves, to the key at rank `w.p`: its node, slot and height, and the node's
-// index. Null at the end, with the root freed.
 fn drain_up<K, V, A: Allocator>(w: Up<K, V>, alloc: &mut A, root: &mut Edge<K, V, A>, n: *mut Leaf<K, V>, h: usize) (
     Up<K, V>,
     *mut Leaf<K, V>,
@@ -16822,8 +15874,6 @@ fn drain_up<K, V, A: Allocator>(w: Up<K, V>, alloc: &mut A, root: &mut Edge<K, V
     return drain_up::<K, V, A>(r, alloc, root, up, h + 1);
 }
 
-// The first leaf right of key `i` of internal node `n` (index `w.q`, height `h`), the key before rank `w.p`,
-// and the leaf's index.
 fn drain_down<K, V, A: Allocator>(w: Up<K, V>, n: *mut Leaf<K, V>, i: usize, h: usize) (Up<K, V>, *mut Leaf<K, V>)
     requires w.m.model_wf() && 0 <= w.q && w.q < w.m.nodes.len() && w.m.nodes[w.q].ptr == n && w.m.nodes[w.q].h == h as int && h > 0
     requires i as int < w.m.nodes[w.q].len && key_pos::<K, V>(&w.m, w.q, i as int) + 1 == w.p
@@ -16861,13 +15911,10 @@ fn drain_down<K, V, A: Allocator>(w: Up<K, V>, n: *mut Leaf<K, V>, i: usize, h: 
     return (r, c);
 }
 
-// Whether gap `i` of leaf `n`, index `q` of model `m`, is at rank `p`.
 spec fn drain_front<K, V>(m: &Model<(K, V), K, V>, q: int, n: *mut Leaf<K, V>, i: int, p: int) bool {
     return 0 <= q && q < m.nodes.len() && m.nodes[q].ptr == n && m.nodes[q].h == 0 && 0 <= i && i <= m.nodes[q].len && m.nodes[q].off + i == p;
 }
 
-// Moves every element out in key order and frees each node once the walk has passed it. Dropping it drops the
-// elements it did not reach and frees the rest of the nodes.
 struct Drain<K: Ord, V, A: Allocator>
     invariant self.m.model_wf() && self.m.filled(-1) && sorted_kv::<K, V>(self.m.gk)
     invariant self.len as int <= self.m.gk.len() && (self.root.bits == 0 ==> self.len == 0)
@@ -16880,17 +15927,16 @@ struct Drain<K: Ord, V, A: Allocator>
     )
     invariant self.root.bits == 0 || drain_keeps::<K, V, A>(&self.m, self.m.gk.len() - self.len as int)
 {
-    front: *mut Leaf<K, V>, // the leaf of the next element
-    idx: usize, // the gap before the next element in `front`, its length where the element is above it
-    len: usize, // the elements left
-    root: Edge<K, V, A>, // the tree's root, freed last
+    front: *mut Leaf<K, V>,
+    idx: usize,
+    len: usize,
+    root: Edge<K, V, A>,
     alloc: A,
-    ghost m: Model<(K, V), K, V>, // the tree when the drain began
-    ghost fq: int, // `front` in `m`
+    ghost m: Model<(K, V), K, V>,
+    ghost fq: int,
 }
 
 extend<K: Ord, V, A: Allocator> Drain<K, V, A> {
-    // The next element, the tree's at rank `m.gk.len() - len`. With none left, the nodes not freed yet are.
     fn next(self: &mut Drain<K, V, A>) Option<(K, V)>
         ensures self.m.gk == old(self.m.gk)
         ensures |r| old(self.len) == 0 ==> r.is_none() && self.len == 0
@@ -16985,7 +16031,6 @@ extend<K: Ord, V, A: Allocator> Drain<K, V, A> as Free {
     }
 }
 
-// The key after a key of sorted pairs is greater.
 lemma sorted_step<K: Ord, V>(s: Seq<(K, V)>, i: int)
     requires sorted_kv::<K, V>(s) && 0 < i
     ensures i < s.len() ==> K::less(&s[i - 1].0, &s[i].0)
@@ -16995,7 +16040,6 @@ lemma sorted_step<K: Ord, V>(s: Seq<(K, V)>, i: int)
     }
 }
 
-// The key of a present pair.
 const fn key_of<K, V>(o: &Option<(K, V)>) &K
     requires o.is_some()
     panics if false
@@ -17006,7 +16050,6 @@ const fn key_of<K, V>(o: &Option<(K, V)>) &K
     panic("BTreeMap: key of an absent pair");
 }
 
-// The chunks of one more pair: its key's, then its value's.
 lemma chunks_kv<K: Hash, V: Hash>(hd: Seq<Seq<u8>>, s: Seq<(K, V)>, r: int)
     requires 0 <= r && r < s.len()
     ensures chunks_of(hd, s, r + 1) == chunks_of(hd, s, r).concat(s[r].0.hash_chunks()).concat(s[r].1.hash_chunks())
@@ -17020,7 +16063,7 @@ lemma chunks_kv<K: Hash, V: Hash>(hd: Seq<Seq<u8>>, s: Seq<(K, V)>, r: int)
 }
 
 extend<'a, K: Ord, V, A: Allocator> BTreeEntry<'a, K, V, A> {
-    /// The value of the entry, after inserting `default` when it is vacant.
+    /// Ensures a value is in the entry by inserting `default` if vacant, then returns a mutable reference to it.
     pub fn or_insert(self: BTreeEntry<'a, K, V, A>, default: V) &'a mut V {
         return switch self {
             Occupied(e) => e.into_mut(),
@@ -17028,7 +16071,7 @@ extend<'a, K: Ord, V, A: Allocator> BTreeEntry<'a, K, V, A> {
         };
     }
 
-    /// The value of the entry, after inserting `f()` when it is vacant; `f` runs only then.
+    /// Ensures a value is in the entry by inserting `f()` if vacant, then returns a mutable reference to it.
     pub fn or_insert_with<F: fn() V>(self: BTreeEntry<'a, K, V, A>, f: F) &'a mut V {
         return switch self {
             Occupied(e) => e.into_mut(),
@@ -17036,7 +16079,7 @@ extend<'a, K: Ord, V, A: Allocator> BTreeEntry<'a, K, V, A> {
         };
     }
 
-    /// Run `f` on the value when the entry is occupied, and return the entry.
+    /// Applies `f` to the value if occupied, then returns the entry unchanged.
     pub fn and_modify<F: fn(&mut V)>(self: BTreeEntry<'a, K, V, A>, f: F) BTreeEntry<'a, K, V, A> {
         switch self {
             Occupied(e) => {
@@ -17050,7 +16093,7 @@ extend<'a, K: Ord, V, A: Allocator> BTreeEntry<'a, K, V, A> {
         }
     }
 
-    /// The key of the entry.
+    /// Returns a reference to this entry's key.
     pub const fn key(self: &BTreeEntry<'a, K, V, A>) &K {
         return switch self {
             Occupied(e) => e.key(),
@@ -17060,7 +16103,7 @@ extend<'a, K: Ord, V, A: Allocator> BTreeEntry<'a, K, V, A> {
 }
 
 extend<'a, K: Ord, V: Default, A: Allocator> BTreeEntry<'a, K, V, A> {
-    /// The value of the entry, after inserting `V::default()` when it is vacant.
+    /// Ensures a value is in the entry by inserting `V::default()` if vacant, then returns a mutable reference to it.
     pub fn or_default(self: BTreeEntry<'a, K, V, A>) &'a mut V {
         return switch self {
             Occupied(e) => e.into_mut(),
@@ -17070,43 +16113,42 @@ extend<'a, K: Ord, V: Default, A: Allocator> BTreeEntry<'a, K, V, A> {
 }
 
 extend<'a, K: Ord, V, A: Allocator> BTreeOccupiedEntry<'a, K, V, A> {
-    /// The stored key.
+    /// Returns a reference to the stored key.
     pub const fn key(self: &BTreeOccupiedEntry<'a, K, V, A>) &K {
         return self.node.key_ref(self.idx);
     }
 
-    /// A borrow of the value.
+    /// Returns a reference to the stored value.
     pub const fn get(self: &BTreeOccupiedEntry<'a, K, V, A>) &V {
         return self.node.val_ref(self.idx);
     }
 
-    /// A mutable borrow of the value, for as long as the entry lives.
+    /// Returns a mutable reference to the stored value tied to this entry's borrow.
     pub const fn get_mut(self: &mut BTreeOccupiedEntry<'a, K, V, A>) &mut V {
         return self.node.val_mut(self.idx);
     }
 
-    /// The value, borrowed for as long as the map borrow of the entry.
+    /// Consumes the entry and returns a mutable reference to the value with the map borrow's lifetime `'a`.
     pub const fn into_mut(self: BTreeOccupiedEntry<'a, K, V, A>) &'a mut V {
         return switch self {
             BTreeOccupiedEntry { map: _map, node: node, idx: idx, height: _h } => node.val_mut(idx),
         };
     }
 
-    // Run `f` on the value.
     fn modify<F: fn(&mut V)>(self: &mut BTreeOccupiedEntry<'a, K, V, A>, f: F) {
         assert self.map.node_held(self.g) by {};
         let rule = ModifyAll::<F> { f: f };
         let _ = self.map.pred_at(self.node, self.idx, &rule);
     }
 
-    /// Replace the value and return the old one.
+    /// Replaces the stored value with `value` and returns the previous value.
     pub const fn insert(self: &mut BTreeOccupiedEntry<'a, K, V, A>, value: V) V {
         assert self.map.node_held(self.g) by {};
         self.map.m.wf_at(self.g);
         return self.map.set_val(self.node, self.idx, value);
     }
 
-    /// Remove the entry from the map and return its value; the stored key is dropped.
+    /// Removes the entry from the map, freeing the stored key and returning its value.
     pub fn remove(self: BTreeOccupiedEntry<'a, K, V, A>) V {
         ghost let g = self.g;
         assert self.map.node_held(g) && raw_gi(self.node) == g by {};
@@ -17121,12 +16163,14 @@ extend<'a, K: Ord, V, A: Allocator> BTreeOccupiedEntry<'a, K, V, A> {
 }
 
 extend<'a, K: Ord, V, A: Allocator> BTreeVacantEntry<'a, K, V, A> {
-    /// The key the entry would insert.
+    /// Returns a reference to the key that would be inserted.
     pub const fn key(self: &BTreeVacantEntry<'a, K, V, A>) &K {
         return &self.key;
     }
 
-    /// Insert `value` under the entry's key and return a borrow of it.
+    /// Inserts `value` under this entry's key and returns a mutable reference to the inserted value.
+    ///
+    /// Panics: if `map.len == usize::MAX`.
     pub fn insert(self: BTreeVacantEntry<'a, K, V, A>, value: V) &'a mut V
         panics if self.map.len == usize::MAX
     {
@@ -17146,34 +16190,47 @@ extend<'a, K: Ord, V, A: Allocator> BTreeVacantEntry<'a, K, V, A> {
     }
 }
 
-/// The zero-sized value every member of a set maps to.
+/// Zero-sized marker value stored internally for every member of a [`BTreeSet`].
 @derive(Clone, Eq, Hash)
 pub struct Member {}
 
-/// An ordered set of T through allocator A: a BTreeMap<T, Member, A> whose value takes no space.
+/// Ordered set of unique elements `T` backed by a [`BTreeMap`] with zero-sized [`Member`] values.
+///
+/// ```superc
+/// # import std::collections::btree as *;
+/// # fn main() i32 {
+/// let mut s = BTreeSet::<i32>::new();
+/// assert(s.insert(3));
+/// assert(s.insert(1));
+/// assert(!s.insert(3));
+/// assert(*s.first().unwrap() == 1);
+/// assert(s.contains(&3));
+/// # return 0;
+/// # }
+/// ```
 pub struct BTreeSet<T: Ord, A: Allocator = Global> {
     m: BTreeMap<T, Member, A>,
 }
 
-/// Iterator over a set's elements in order; borrows the set.
+/// Double-ended borrowing iterator over the elements of a [`BTreeSet`] in ascending order.
 pub struct BTreeSetIter<'a, T> {
     it: BTreeIter<'a, T, Member>,
 }
 
-/// Iterator over the elements of a range of a set, in order.
+/// Double-ended borrowing iterator over a bounded range of a [`BTreeSet`] in ascending order.
 pub struct BTreeSetRange<'a, T> {
     it: BTreeRange<'a, T, Member>,
 }
 
-/// The elements of either set, in order, each once.
+/// Borrowing iterator yielding elements in either of two [`BTreeSet`]s once, in ascending order.
 pub struct BTreeUnion<'a, T> {
     a: BTreeSetIter<'a, T>,
     b: BTreeSetIter<'a, T>,
-    pa: Option<&'a T>, // the next element of `a`, None at its end
+    pa: Option<&'a T>,
     pb: Option<&'a T>,
 }
 
-/// The elements of both sets, in order.
+/// Borrowing iterator yielding elements common to two [`BTreeSet`]s, in ascending order.
 pub struct BTreeIntersection<'a, T> {
     a: BTreeSetIter<'a, T>,
     b: BTreeSetIter<'a, T>,
@@ -17181,7 +16238,7 @@ pub struct BTreeIntersection<'a, T> {
     pb: Option<&'a T>,
 }
 
-/// The elements of the first set that are not in the second, in order.
+/// Borrowing iterator yielding elements in the first [`BTreeSet`] but not the second, in ascending order.
 pub struct BTreeDifference<'a, T> {
     a: BTreeSetIter<'a, T>,
     b: BTreeSetIter<'a, T>,
@@ -17189,7 +16246,7 @@ pub struct BTreeDifference<'a, T> {
     pb: Option<&'a T>,
 }
 
-/// The elements of exactly one of the two sets, in order.
+/// Borrowing iterator yielding elements in exactly one of two [`BTreeSet`]s, in ascending order.
 pub struct BTreeSymmetricDifference<'a, T> {
     a: BTreeSetIter<'a, T>,
     b: BTreeSetIter<'a, T>,
@@ -17197,8 +16254,6 @@ pub struct BTreeSymmetricDifference<'a, T> {
     pb: Option<&'a T>,
 }
 
-// The elements below `node` of height `h`, after checking them; every key lies strictly between `lo`
-// and `hi` (None: unbounded).
 fn check_node<K: Ord, V>(node: *mut Leaf<K, V>, h: usize, lo: Option<&K>, hi: Option<&K>, root: bool) usize {
     let n = node.len();
     assert(n <= CAPACITY, "BTreeMap: a node holds more than CAPACITY keys");
@@ -17242,17 +16297,17 @@ fn check_node<K: Ord, V>(node: *mut Leaf<K, V>, h: usize, lo: Option<&K>, hi: Op
 }
 
 extend<T: Ord, A: Allocator> BTreeSet<T, A> {
-    /// The set's members as a dict: each member mapped to the marker.
+    /// Logical membership dictionary for verification specs.
     pub spec fn view(self: &BTreeSet<T, A>) Dict<T, Member> {
         return self.m.view();
     }
 
-    /// The entries in element order.
+    /// Logical sequence of `(element, Member)` entries in ascending order for verification specs.
     pub spec fn entries(self: &BTreeSet<T, A>) Seq<(T, Member)> {
         return self.m.entries();
     }
 
-    /// An empty set backed by an explicit allocator value; no allocation until the first insert.
+    /// Creates an empty set backed by `alloc` without allocating.
     pub const fn new_in(alloc: A) BTreeSet<T, A>
         ensures |r| r.entries().len() == 0 && r.view().len() == 0
         panics if false
@@ -17260,7 +16315,7 @@ extend<T: Ord, A: Allocator> BTreeSet<T, A> {
         return BTreeSet::<T, A> { m: BTreeMap::<T, Member, A>::new_in(alloc) };
     }
 
-    /// Number of elements.
+    /// Returns the number of elements in the set.
     pub const fn len(self: &BTreeSet<T, A>) usize
         ensures |r| r as int == self.view().len()
         panics if false
@@ -17268,7 +16323,7 @@ extend<T: Ord, A: Allocator> BTreeSet<T, A> {
         return self.m.len();
     }
 
-    /// True when no element is stored.
+    /// Returns `true` when the set contains no elements.
     pub const fn is_empty(self: &BTreeSet<T, A>) bool
         ensures |r| r == (self.view().len() == 0)
         panics if false
@@ -17276,7 +16331,7 @@ extend<T: Ord, A: Allocator> BTreeSet<T, A> {
         return self.m.is_empty();
     }
 
-    /// Drops every element and frees every node.
+    /// Frees every element and deallocates all tree nodes.
     pub const fn clear(self: &mut BTreeSet<T, A>)
         ensures self.entries().len() == 0 && self.view().len() == 0
         panics if false
@@ -17284,7 +16339,10 @@ extend<T: Ord, A: Allocator> BTreeSet<T, A> {
         self.m.clear();
     }
 
-    /// Insert `value`; true when it was not a member. A duplicate is dropped and the stored element kept.
+    /// Inserts `value`, returning `true` if absent; duplicates are freed and the stored element is kept.
+    ///
+    /// Panics: if `len == usize::MAX` when inserting a new element.
+    /// Complexity: O(log n).
     pub fn insert(self: &mut BTreeSet<T, A>, value: T) bool
         ensures self.view() == old(self.view()).insert(value, Member {})
         ensures |r| r == !old(self.view()).has(value)
@@ -17295,7 +16353,9 @@ extend<T: Ord, A: Allocator> BTreeSet<T, A> {
         return self.m.insert(value, Member {}).is_none();
     }
 
-    /// Remove `value` and drop the stored element; true when it was a member.
+    /// Removes and frees the element matching `value`, returning `true` if it was present.
+    ///
+    /// Complexity: O(log n).
     pub fn remove(self: &mut BTreeSet<T, A>, value: &T) bool
         ensures self.view() == old(self.view()).remove(*value)
         ensures |r| r == old(self.view()).has(*value)
@@ -17304,7 +16364,9 @@ extend<T: Ord, A: Allocator> BTreeSet<T, A> {
         return self.m.remove(value).is_some();
     }
 
-    /// True when `value` is a member.
+    /// Returns `true` if the set contains an element equivalent to `value`.
+    ///
+    /// Complexity: O(log n).
     pub fn contains(self: &BTreeSet<T, A>, value: &T) bool
         ensures |r| r == self.view().has(*value)
         panics if false
@@ -17312,7 +16374,9 @@ extend<T: Ord, A: Allocator> BTreeSet<T, A> {
         return self.m.contains_key(value);
     }
 
-    /// The smallest element, or `None` when empty.
+    /// Returns a reference to the smallest element, or `None` if empty.
+    ///
+    /// Complexity: O(log n).
     pub const fn first(self: &BTreeSet<T, A>) Option<&T>
         ensures |r| r.is_some() == self.entries().len() > 0
         panics if false
@@ -17323,7 +16387,9 @@ extend<T: Ord, A: Allocator> BTreeSet<T, A> {
         return None;
     }
 
-    /// The largest element, or `None` when empty.
+    /// Returns a reference to the largest element, or `None` if empty.
+    ///
+    /// Complexity: O(log n).
     pub const fn last(self: &BTreeSet<T, A>) Option<&T>
         ensures |r| r.is_some() == self.entries().len() > 0
         panics if false
@@ -17334,7 +16400,9 @@ extend<T: Ord, A: Allocator> BTreeSet<T, A> {
         return None;
     }
 
-    /// Remove and return the smallest element, or `None` when empty.
+    /// Removes and returns the smallest element, or `None` if empty.
+    ///
+    /// Complexity: O(log n).
     pub fn pop_first(self: &mut BTreeSet<T, A>) Option<T>
         ensures |r| old(self.entries()).len() > 0 ==> r == Some(old(self.entries())[0].0) && self.entries() == old(self.entries()).skip(
             1,
@@ -17349,7 +16417,9 @@ extend<T: Ord, A: Allocator> BTreeSet<T, A> {
         return None;
     }
 
-    /// Remove and return the largest element, or `None` when empty.
+    /// Removes and returns the largest element, or `None` if empty.
+    ///
+    /// Complexity: O(log n).
     pub fn pop_last(self: &mut BTreeSet<T, A>) Option<T>
         ensures |r| old(self.entries()).len() > 0 ==> r == Some(old(self.entries())[old(self.entries()).len() - 1].0) && self.entries() == old(self.entries()).take(
             old(self.entries()).len() - 1,
@@ -17364,19 +16434,23 @@ extend<T: Ord, A: Allocator> BTreeSet<T, A> {
         return None;
     }
 
-    /// An iterator over the elements in order.
+    /// Returns a double-ended borrowing iterator over elements in ascending order.
     pub const fn iter(self: &BTreeSet<T, A>) BTreeSetIter<T>
         ensures |r| r.it.len == self.m.len
     {
         return BTreeSetIter::<T> { it: self.m.iter() };
     }
 
-    /// An iterator over the elements between `lo` and `hi`, in order. Panics as `BTreeMap::range` does.
+    /// Returns a double-ended borrowing iterator over elements between `lo` and `hi` in ascending order.
+    ///
+    /// Panics: if `lo` exceeds `hi`, or if both bounds are `Excluded` for equivalent elements.
     pub fn range<'s>(self: &'s BTreeSet<T, A>, lo: Bound<&T>, hi: Bound<&T>) BTreeSetRange<'s, T> {
         return BTreeSetRange::<T> { it: BTreeRange::<T, Member> { gaps: self.m.range_gaps(lo, hi) } };
     }
 
-    /// The elements of this set or `other`, in order. O(n + m) for the whole walk.
+    /// Returns an iterator yielding elements in `self` or `other` once, in ascending order.
+    ///
+    /// Complexity: O(n + m) for a full traversal.
     pub const fn union_with<'s>(self: &'s BTreeSet<T, A>, other: &'s BTreeSet<T, A>) BTreeUnion<'s, T> {
         let mut a = self.iter();
         let mut b = other.iter();
@@ -17385,7 +16459,9 @@ extend<T: Ord, A: Allocator> BTreeSet<T, A> {
         return BTreeUnion::<T> { a: a, b: b, pa: pa, pb: pb };
     }
 
-    /// The elements of both this set and `other`, in order. O(n + m) for the whole walk.
+    /// Returns an iterator yielding elements present in both `self` and `other`, in ascending order.
+    ///
+    /// Complexity: O(n + m) for a full traversal.
     pub const fn intersection<'s>(self: &'s BTreeSet<T, A>, other: &'s BTreeSet<T, A>) BTreeIntersection<'s, T> {
         let mut a = self.iter();
         let mut b = other.iter();
@@ -17394,7 +16470,9 @@ extend<T: Ord, A: Allocator> BTreeSet<T, A> {
         return BTreeIntersection::<T> { a: a, b: b, pa: pa, pb: pb };
     }
 
-    /// The elements of this set that are not in `other`, in order. O(n + m) for the whole walk.
+    /// Returns an iterator yielding elements in `self` but not in `other`, in ascending order.
+    ///
+    /// Complexity: O(n + m) for a full traversal.
     pub const fn difference<'s>(self: &'s BTreeSet<T, A>, other: &'s BTreeSet<T, A>) BTreeDifference<'s, T> {
         let mut a = self.iter();
         let mut b = other.iter();
@@ -17403,7 +16481,9 @@ extend<T: Ord, A: Allocator> BTreeSet<T, A> {
         return BTreeDifference::<T> { a: a, b: b, pa: pa, pb: pb };
     }
 
-    /// The elements of exactly one of this set and `other`, in order. O(n + m) for the whole walk.
+    /// Returns an iterator yielding elements in exactly one of `self` and `other`, in ascending order.
+    ///
+    /// Complexity: O(n + m) for a full traversal.
     pub const fn symmetric_difference<'s>(self: &'s BTreeSet<T, A>, other: &'s BTreeSet<T, A>) BTreeSymmetricDifference<
         's,
         T
@@ -17415,7 +16495,9 @@ extend<T: Ord, A: Allocator> BTreeSet<T, A> {
         return BTreeSymmetricDifference::<T> { a: a, b: b, pa: pa, pb: pb };
     }
 
-    /// True when every element of this set is in `other`. O(n + m).
+    /// Returns `true` if every element of `self` is contained in `other`.
+    ///
+    /// Complexity: O(n + m).
     pub fn is_subset(self: &BTreeSet<T, A>, other: &BTreeSet<T, A>) bool {
         if self.len() > other.len() {
             return false;
@@ -17442,12 +16524,16 @@ extend<T: Ord, A: Allocator> BTreeSet<T, A> {
         return true;
     }
 
-    /// True when every element of `other` is in this set. O(n + m).
+    /// Returns `true` if every element of `other` is contained in `self`.
+    ///
+    /// Complexity: O(n + m).
     pub fn is_superset(self: &BTreeSet<T, A>, other: &BTreeSet<T, A>) bool {
         return other.is_subset(self);
     }
 
-    /// True when no element is in both sets. O(n + m).
+    /// Returns `true` if `self` and `other` share no elements.
+    ///
+    /// Complexity: O(n + m).
     pub fn is_disjoint(self: &BTreeSet<T, A>, other: &BTreeSet<T, A>) bool {
         let mut it = self.intersection(other);
         return it.next().is_none();
@@ -17455,14 +16541,17 @@ extend<T: Ord, A: Allocator> BTreeSet<T, A> {
 }
 
 extend<T: Ord, A: Allocator> BTreeSet<T, A> {
-    /// The structure self-check of `BTreeMap::check_invariants`, O(n); returns the height.
+    /// Verifies the underlying B-tree structural invariants and returns the tree height.
+    ///
+    /// Panics: if any B-tree invariant is violated.
+    /// Complexity: O(n).
     pub fn check_invariants(self: &BTreeSet<T, A>) usize {
         return self.m.check_invariants();
     }
 }
 
 extend<T: Ord, A: Allocator + Default> BTreeSet<T, A> {
-    /// An empty set using the default allocator; no allocation until the first insert.
+    /// Creates an empty set on the default allocator without allocating.
     pub const fn new() BTreeSet<T, A>
         ensures |r| r.entries().len() == 0 && r.view().len() == 0
         panics if false
@@ -17471,7 +16560,6 @@ extend<T: Ord, A: Allocator + Default> BTreeSet<T, A> {
     }
 }
 
-// The next element of a set iterator, borrowing the set for `'a`.
 extend<'a, T> BTreeSetIter<'a, T> {
     const fn next_ref(self: &mut BTreeSetIter<'a, T>) Option<&'a T>
         ensures |r| old(self.it.len) == 0 ==> r.is_none() && self.it.len == 0
@@ -17487,6 +16575,7 @@ extend<'a, T> BTreeSetIter<'a, T> {
 }
 
 extend<'a, T> BTreeSetIter<'a, T> as Iterator<&T> {
+    /// Returns the next element in ascending order, or `None` when exhausted.
     pub fn next(self: &mut BTreeSetIter<'a, T>) Option<&T>
         ensures |r| old(self.it.len) == 0 ==> r.is_none() && self.it.len == 0
         ensures |r| old(self.it.len) > 0 ==> r.is_some() && self.it.len == old(self.it.len) - 1
@@ -17494,6 +16583,7 @@ extend<'a, T> BTreeSetIter<'a, T> as Iterator<&T> {
         return self.next_ref();
     }
 
+    /// Returns the exact remaining element count as `(len, Some(len))`.
     pub fn size_hint(self: &BTreeSetIter<'a, T>) (usize, Option<usize>)
         ensures |r| r.0 == self.it.len && r.1 == Option::<usize>::Some(self.it.len)
     {
@@ -17502,6 +16592,7 @@ extend<'a, T> BTreeSetIter<'a, T> as Iterator<&T> {
 }
 
 extend<'a, T> BTreeSetIter<'a, T> as DoubleEndedIterator<&T> {
+    /// Returns the next element from the back in descending order, or `None` when exhausted.
     pub fn next_back(self: &mut BTreeSetIter<'a, T>) Option<&T>
         ensures |r| old(self.it.len) == 0 ==> r.is_none() && self.it.len == 0
         ensures |r| old(self.it.len) > 0 ==> r.is_some() && self.it.len == old(self.it.len) - 1
@@ -17516,6 +16607,7 @@ extend<'a, T> BTreeSetIter<'a, T> as DoubleEndedIterator<&T> {
 }
 
 extend<'a, T> BTreeSetRange<'a, T> as Iterator<&T> {
+    /// Returns the next element in the range in ascending order, or `None` when exhausted.
     pub fn next(self: &mut BTreeSetRange<'a, T>) Option<&T>
         ensures |r| old(self.it.gaps.is_empty()) ==> r.is_none()
         ensures |r| !old(self.it.gaps.is_empty()) ==> r.is_some()
@@ -17529,6 +16621,7 @@ extend<'a, T> BTreeSetRange<'a, T> as Iterator<&T> {
 }
 
 extend<'a, T> BTreeSetRange<'a, T> as DoubleEndedIterator<&T> {
+    /// Returns the next element from the back of the range in descending order, or `None` when exhausted.
     pub fn next_back(self: &mut BTreeSetRange<'a, T>) Option<&T>
         ensures |r| old(self.it.gaps.is_empty()) ==> r.is_none()
         ensures |r| !old(self.it.gaps.is_empty()) ==> r.is_some()
@@ -17542,6 +16635,7 @@ extend<'a, T> BTreeSetRange<'a, T> as DoubleEndedIterator<&T> {
 }
 
 extend<'a, T: Ord> BTreeUnion<'a, T> as Iterator<&T> {
+    /// Returns the next union element in ascending order, or `None` when both inputs are exhausted.
     pub fn next(self: &mut BTreeUnion<'a, T>) Option<&T>
         ensures |r| r.is_none() ==> self.pa.is_none() && self.pb.is_none()
         ensures |r| self.a.it.len <= old(self.a.it.len) && self.b.it.len <= old(self.b.it.len)
@@ -17569,6 +16663,7 @@ extend<'a, T: Ord> BTreeUnion<'a, T> as Iterator<&T> {
 }
 
 extend<'a, T: Ord> BTreeIntersection<'a, T> as Iterator<&T> {
+    /// Returns the next shared element in ascending order, or `None` when exhausted.
     pub fn next(self: &mut BTreeIntersection<'a, T>) Option<&T>
         ensures |r| r.is_none() ==> self.pa.is_none() || self.pb.is_none()
         ensures |r| self.a.it.len <= old(self.a.it.len) && self.b.it.len <= old(self.b.it.len)
@@ -17599,6 +16694,7 @@ extend<'a, T: Ord> BTreeIntersection<'a, T> as Iterator<&T> {
 }
 
 extend<'a, T: Ord> BTreeDifference<'a, T> as Iterator<&T> {
+    /// Returns the next element in the first set not in the second, or `None` when exhausted.
     pub fn next(self: &mut BTreeDifference<'a, T>) Option<&T>
         ensures |r| r.is_none() ==> self.pa.is_none()
         ensures |r| self.a.it.len <= old(self.a.it.len) && self.b.it.len <= old(self.b.it.len)
@@ -17629,6 +16725,7 @@ extend<'a, T: Ord> BTreeDifference<'a, T> as Iterator<&T> {
 }
 
 extend<'a, T: Ord> BTreeSymmetricDifference<'a, T> as Iterator<&T> {
+    /// Returns the next element present in exactly one set in ascending order, or `None` when exhausted.
     pub fn next(self: &mut BTreeSymmetricDifference<'a, T>) Option<&T>
         ensures |r| r.is_none() ==> self.pa.is_none() && self.pb.is_none()
         ensures |r| self.a.it.len <= old(self.a.it.len) && self.b.it.len <= old(self.b.it.len)
@@ -17665,30 +16762,32 @@ extend<'a, T: Ord> BTreeSymmetricDifference<'a, T> as Iterator<&T> {
 }
 
 extend<T: Ord, A: Allocator> BTreeSet<T, A> as Free {
+    /// Frees every element and deallocates all tree nodes.
     pub fn free(self: &mut BTreeSet<T, A>) {
         self.m.clear();
     }
 }
 
 extend<T: Ord, A: Allocator + Default> BTreeSet<T, A> as Default {
+    /// Creates an empty set on the default allocator.
     pub const fn default() BTreeSet<T, A> {
         return BTreeSet::<T, A>::new();
     }
 }
 
 extend<T: Ord + Clone, A: Allocator> BTreeSet<T, A> as Clone {
-    /// A deep copy through the same allocator, with full nodes.
+    /// Deep-clones all elements into a new set with full nodes using the same allocator handle.
     pub fn clone(self: &BTreeSet<T, A>) BTreeSet<T, A> {
         return BTreeSet::<T, A> { m: self.m.clone() };
     }
 }
 
-// Equal when both hold equivalent elements in order: their maps are equal.
 extend<T: Ord, A: Allocator> BTreeSet<T, A> as Eq {
     spec fn equiv(self: &BTreeSet<T, A>, other: &BTreeSet<T, A>) bool {
         return BTreeMap::<T, Member, A>::equiv(&self.m, &other.m);
     }
 
+    /// Returns `true` when both sets contain the same elements.
     pub fn eq(self: &BTreeSet<T, A>, other: &BTreeSet<T, A>) bool {
         return self.m.eq(&other.m);
     }
@@ -17715,14 +16814,14 @@ extend<T: Ord + Hash, A: Allocator> BTreeSet<T, A> as Hash {
         BTreeMap::<T, Member, A>::hash_equiv(&a.m, &b.m);
     }
 
-    /// The length, then each element through its own `hash_into`, in order (`Member` writes nothing).
+    /// Hashes the element count followed by each element in ascending order.
     pub fn hash_into<H: Hasher>(self: &BTreeSet<T, A>, h: &mut H) {
         self.m.hash_into(h);
     }
 }
 
 extend<T: Ord + Format, A: Allocator> BTreeSet<T, A> as Format {
-    /// `{e0, e1, ...}` in order.
+    /// Formats elements in ascending order as `{e0, e1, ...}`.
     pub fn fmt(self: &BTreeSet<T, A>) String {
         let mut s = String::from_str("{");
         let mut first = true;
@@ -17740,9 +16839,8 @@ extend<T: Ord + Format, A: Allocator> BTreeSet<T, A> as Format {
     }
 }
 
-// Build from a list of elements: `let s: BTreeSet<i32> = [3, 1, 2].into();` (duplicates collapse). The
-// slice borrows, so each element is cloned in.
 extend<T: Ord + Clone, A: Allocator + Default> BTreeSet<T, A> as From<[]T> {
+    /// Creates a set by cloning and inserting all elements of `value`.
     pub fn from(value: []T) BTreeSet<T, A> {
         let mut out = BTreeSet::<T, A>::new();
         for i in 0..value.len() {
@@ -17752,27 +16850,24 @@ extend<T: Ord + Clone, A: Allocator + Default> BTreeSet<T, A> as From<[]T> {
     }
 }
 
-// A BTreeMap owns its keys and values, so it is Send / Sync when they and its allocator are.
+// Safety: `BTreeMap` exclusively owns all allocated nodes and entries through `alloc`, so moving
+// it across threads is sound when `K`, `V`, and `A` are `Send`.
 unsafe extend<K: Ord + Send, V: Send, A: Allocator + Send> BTreeMap<K, V, A> as Send {}
 
+// Safety: shared `&BTreeMap<K, V, A>` performs only shared reads of `K`, `V`, and `A` with no interior mutation.
 unsafe extend<K: Ord + Sync, V: Sync, A: Allocator + Sync> BTreeMap<K, V, A> as Sync {}
 
-// The two leaf positions an iterator has not passed: the gap before its next element from the front,
-// and the gap after its next element from the back. Every gap between two neighbor elements is exactly
-// one leaf position, so two positions are equal exactly when no element lies between them.
 struct Gaps<K, V> {
     front: *mut Leaf<K, V>,
     front_idx: usize,
     back: *mut Leaf<K, V>,
     back_idx: usize,
-    ghost fleaf: int, // a walk's front leaf in its map's model (`BTreeMap::walk_at`)
-    ghost frank: int, // the keys before the front
-    ghost kn: int, // the node of the key the last step took (`BTreeMap::step`)
+    ghost fleaf: int,
+    ghost frank: int,
+    ghost kn: int,
 }
 
 extend<K, V> Gaps<K, V> {
-    // The node and index of the next element from the front, which the climb from the front reaches
-    // (`climb_ends`); the front moves past it.
     const fn next_kv(self: &mut Gaps<K, V>) (*mut Leaf<K, V>, usize)
         requires climb_ends::<K, V>(self.front, self.front_idx as int, CLIMB as int)
         ensures |r| r.0 == old(climb_node::<K, V>(self.front, self.front_idx as int, CLIMB as int))
@@ -17818,11 +16913,7 @@ extend<K, V> Gaps<K, V> {
     }
 }
 
-// The iterators' steps over a map they borrow: no contract, as the other containers' iterators (`next_kv`
-// is the cursor's, which proves its climb).
 extend<K, V> Gaps<K, V> {
-    // The node and index of the next element from the front, which the caller's count proves exists; the
-    // front moves past it.
     const fn iter_next_kv(self: &mut Gaps<K, V>) (*mut Leaf<K, V>, usize)
         ensures true
     {
@@ -17849,8 +16940,6 @@ extend<K, V> Gaps<K, V> {
         return (n, i);
     }
 
-    // The node and index of the next element from the back, which the caller's count proves exists; the
-    // back moves before it.
     const fn iter_next_back_kv(self: &mut Gaps<K, V>) (*mut Leaf<K, V>, usize)
         ensures true
     {
@@ -17896,7 +16985,6 @@ extend<K, V> Gaps<K, V> {
     }
 }
 
-// The leaf gap of `key` in `node`: the count of keys below it, or with `strict` at most it.
 fn count_below<K: Ord, V>(node: *mut Leaf<K, V>, key: &K, strict: bool) usize {
     let n = node.len();
     for i in 0..n {
@@ -17908,12 +16996,10 @@ fn count_below<K: Ord, V>(node: *mut Leaf<K, V>, key: &K, strict: bool) usize {
     return n;
 }
 
-// What `BTreeMap::pred_at` does to a pair: whether the map keeps it, and what it writes to the value.
 interface SlotRule<K, V> {
     fn apply(self: &Self, key: &K, value: &mut V) bool;
 }
 
-// A caller's rule over the key and the value (`retain`).
 struct KeepIf<F> {
     f: F,
 }
@@ -17925,7 +17011,6 @@ extend<K, V, F: fn(&K, &mut V) bool> KeepIf<F> as SlotRule<K, V> {
     }
 }
 
-// A caller's change of the value alone, which keeps every pair (`and_modify`).
 struct ModifyAll<F> {
     f: F,
 }
@@ -17938,13 +17023,15 @@ extend<K, V, F: fn(&mut V)> ModifyAll<F> as SlotRule<K, V> {
     }
 }
 
-/// The entry of a key in a map: in the map or not (`BTreeMap::entry`).
+/// View into a single key slot in a [`BTreeMap`], returned by [`BTreeMap::entry`].
 pub enum BTreeEntry<'a, K: Ord, V, A: Allocator> {
+    /// Entry whose key is already present in the map.
     Occupied(BTreeOccupiedEntry<'a, K, V, A>),
+    /// Entry whose key is absent from the map.
     Vacant(BTreeVacantEntry<'a, K, V, A>),
 }
 
-/// An entry whose key is in the map. Holds the map borrowed mutably.
+/// Handle to an existing entry in a [`BTreeMap`], mutably borrowing the map.
 pub struct BTreeOccupiedEntry<'a, K: Ord, V, A: Allocator>
     invariant 0 <= self.g && self.g < self.map.m.nodes.len() && self.map.m.nodes[self.g].ptr == self.node
     invariant self.map.m.nodes[self.g].h == self.height as int && self.idx as int < self.map.m.nodes[self.g].len
@@ -17952,12 +17039,11 @@ pub struct BTreeOccupiedEntry<'a, K: Ord, V, A: Allocator>
     map: &'a mut BTreeMap<K, V, A>,
     node: *mut Leaf<K, V>,
     idx: usize,
-    height: usize, // of `node`
-    ghost g: int, // `node` in the map's model
+    height: usize,
+    ghost g: int,
 }
 
-/// An entry whose key is not in the map; it owns the key until `insert`. Holds the map borrowed
-/// mutably.
+/// Handle to an absent key slot in a [`BTreeMap`], owning the candidate key until [`BTreeVacantEntry::insert`].
 pub struct BTreeVacantEntry<'a, K: Ord, V, A: Allocator>
     invariant self.map.len == 0 || 0 <= self.g && self.g < self.map.m.nodes.len() && self.map.m.nodes[self.g].ptr == self.leaf && self.map.m.nodes[self.g].h == 0
     invariant self.map.len == 0 || self.idx as int <= self.map.m.nodes[self.g].len && gap_ok::<K, V>(
@@ -17968,44 +17054,45 @@ pub struct BTreeVacantEntry<'a, K: Ord, V, A: Allocator>
 {
     map: &'a mut BTreeMap<K, V, A>,
     key: K,
-    leaf: *mut Leaf<K, V>, // where the key goes, null for an empty map
+    leaf: *mut Leaf<K, V>,
     idx: usize,
-    ghost g: int, // `leaf` in the map's model
+    ghost g: int,
 }
 
-/// Iterator over a map's `(&K, &V)` pairs in key order; borrows the map.
+/// Double-ended borrowing iterator over `(&K, &V)` pairs of a [`BTreeMap`] in ascending key order.
 pub struct BTreeIter<'a, K, V> {
     gaps: Gaps<K, V>,
     len: usize,
 }
 
-/// Iterator over a map's `(&K, &mut V)` pairs in key order; borrows the map mutably.
+/// Double-ended mutably borrowing iterator over `(&K, &mut V)` pairs of a [`BTreeMap`] in ascending key order.
 pub struct BTreeIterMut<'a, K, V> {
     gaps: Gaps<K, V>,
     len: usize,
 }
 
-/// Iterator over a map's keys in order.
+/// Double-ended borrowing iterator over the keys of a [`BTreeMap`] in ascending order.
 pub struct BTreeKeys<'a, K, V> {
     it: BTreeIter<'a, K, V>,
 }
 
-/// Iterator over a map's values in key order.
+/// Double-ended borrowing iterator over the values of a [`BTreeMap`] in ascending key order.
 pub struct BTreeValues<'a, K, V> {
     it: BTreeIter<'a, K, V>,
 }
 
-/// Iterator over a map's values in key order, by mutable reference.
+/// Double-ended mutably borrowing iterator over the values of a [`BTreeMap`] in ascending key order.
 pub struct BTreeValuesMut<'a, K, V> {
     it: BTreeIterMut<'a, K, V>,
 }
 
-/// Iterator over the `(&K, &V)` pairs of a key range in key order; borrows the map.
+/// Double-ended borrowing iterator over a bounded key range of a [`BTreeMap`] in ascending order.
 pub struct BTreeRange<'a, K, V> {
     gaps: Gaps<K, V>,
 }
 
 extend<'a, K, V> BTreeIter<'a, K, V> as Iterator<(&K, &V)> {
+    /// Returns the next `(&K, &V)` pair in ascending key order, or `None` when exhausted.
     pub fn next(self: &mut BTreeIter<'a, K, V>) Option<(&K, &V)>
         ensures |r| old(self.len) == 0 ==> r.is_none() && self.len == 0
         ensures |r| old(self.len) > 0 ==> r.is_some() && self.len == old(self.len) - 1
@@ -18018,6 +17105,7 @@ extend<'a, K, V> BTreeIter<'a, K, V> as Iterator<(&K, &V)> {
         return Some((n.key_ref(i), n.val_ref(i)));
     }
 
+    /// Returns the exact remaining pair count as `(len, Some(len))`.
     pub fn size_hint(self: &BTreeIter<'a, K, V>) (usize, Option<usize>)
         ensures |r| r.0 == self.len && r.1 == Option::<usize>::Some(self.len)
     {
@@ -18026,6 +17114,7 @@ extend<'a, K, V> BTreeIter<'a, K, V> as Iterator<(&K, &V)> {
 }
 
 extend<'a, K, V> BTreeIter<'a, K, V> as DoubleEndedIterator<(&K, &V)> {
+    /// Returns the next `(&K, &V)` pair from the back in descending key order, or `None` when exhausted.
     pub fn next_back(self: &mut BTreeIter<'a, K, V>) Option<(&K, &V)>
         ensures |r| old(self.len) == 0 ==> r.is_none() && self.len == 0
         ensures |r| old(self.len) > 0 ==> r.is_some() && self.len == old(self.len) - 1
@@ -18040,6 +17129,7 @@ extend<'a, K, V> BTreeIter<'a, K, V> as DoubleEndedIterator<(&K, &V)> {
 }
 
 extend<'a, K, V> BTreeIterMut<'a, K, V> as Iterator<(&K, &mut V)> {
+    /// Returns the next `(&K, &mut V)` pair in ascending key order, or `None` when exhausted.
     pub fn next(self: &mut BTreeIterMut<'a, K, V>) Option<(&K, &mut V)>
         ensures |r| old(self.len) == 0 ==> r.is_none() && self.len == 0
         ensures |r| old(self.len) > 0 ==> r.is_some() && self.len == old(self.len) - 1
@@ -18052,6 +17142,7 @@ extend<'a, K, V> BTreeIterMut<'a, K, V> as Iterator<(&K, &mut V)> {
         return Some((n.key_ref(i), n.val_mut(i)));
     }
 
+    /// Returns the exact remaining pair count as `(len, Some(len))`.
     pub fn size_hint(self: &BTreeIterMut<'a, K, V>) (usize, Option<usize>)
         ensures |r| r.0 == self.len && r.1 == Option::<usize>::Some(self.len)
     {
@@ -18060,6 +17151,7 @@ extend<'a, K, V> BTreeIterMut<'a, K, V> as Iterator<(&K, &mut V)> {
 }
 
 extend<'a, K, V> BTreeIterMut<'a, K, V> as DoubleEndedIterator<(&K, &mut V)> {
+    /// Returns the next `(&K, &mut V)` pair from the back in descending key order, or `None` when exhausted.
     pub fn next_back(self: &mut BTreeIterMut<'a, K, V>) Option<(&K, &mut V)>
         ensures |r| old(self.len) == 0 ==> r.is_none() && self.len == 0
         ensures |r| old(self.len) > 0 ==> r.is_some() && self.len == old(self.len) - 1
@@ -18074,6 +17166,7 @@ extend<'a, K, V> BTreeIterMut<'a, K, V> as DoubleEndedIterator<(&K, &mut V)> {
 }
 
 extend<'a, K, V> BTreeKeys<'a, K, V> as Iterator<&K> {
+    /// Returns the next key in ascending order, or `None` when exhausted.
     pub fn next(self: &mut BTreeKeys<'a, K, V>) Option<&K>
         ensures |r| old(self.it.len) == 0 ==> r.is_none() && self.it.len == 0
         ensures |r| old(self.it.len) > 0 ==> r.is_some() && self.it.len == old(self.it.len) - 1
@@ -18086,6 +17179,7 @@ extend<'a, K, V> BTreeKeys<'a, K, V> as Iterator<&K> {
         return Some(n.key_ref(i));
     }
 
+    /// Returns the exact remaining key count as `(len, Some(len))`.
     pub fn size_hint(self: &BTreeKeys<'a, K, V>) (usize, Option<usize>)
         ensures |r| r.0 == self.it.len && r.1 == Option::<usize>::Some(self.it.len)
     {
@@ -18094,6 +17188,7 @@ extend<'a, K, V> BTreeKeys<'a, K, V> as Iterator<&K> {
 }
 
 extend<'a, K, V> BTreeKeys<'a, K, V> as DoubleEndedIterator<&K> {
+    /// Returns the next key from the back in descending order, or `None` when exhausted.
     pub fn next_back(self: &mut BTreeKeys<'a, K, V>) Option<&K>
         ensures |r| old(self.it.len) == 0 ==> r.is_none() && self.it.len == 0
         ensures |r| old(self.it.len) > 0 ==> r.is_some() && self.it.len == old(self.it.len) - 1
@@ -18108,6 +17203,7 @@ extend<'a, K, V> BTreeKeys<'a, K, V> as DoubleEndedIterator<&K> {
 }
 
 extend<'a, K, V> BTreeValues<'a, K, V> as Iterator<&V> {
+    /// Returns the next value in ascending key order, or `None` when exhausted.
     pub fn next(self: &mut BTreeValues<'a, K, V>) Option<&V>
         ensures |r| old(self.it.len) == 0 ==> r.is_none() && self.it.len == 0
         ensures |r| old(self.it.len) > 0 ==> r.is_some() && self.it.len == old(self.it.len) - 1
@@ -18120,6 +17216,7 @@ extend<'a, K, V> BTreeValues<'a, K, V> as Iterator<&V> {
         return Some(n.val_ref(i));
     }
 
+    /// Returns the exact remaining value count as `(len, Some(len))`.
     pub fn size_hint(self: &BTreeValues<'a, K, V>) (usize, Option<usize>)
         ensures |r| r.0 == self.it.len && r.1 == Option::<usize>::Some(self.it.len)
     {
@@ -18128,6 +17225,7 @@ extend<'a, K, V> BTreeValues<'a, K, V> as Iterator<&V> {
 }
 
 extend<'a, K, V> BTreeValues<'a, K, V> as DoubleEndedIterator<&V> {
+    /// Returns the next value from the back in descending key order, or `None` when exhausted.
     pub fn next_back(self: &mut BTreeValues<'a, K, V>) Option<&V>
         ensures |r| old(self.it.len) == 0 ==> r.is_none() && self.it.len == 0
         ensures |r| old(self.it.len) > 0 ==> r.is_some() && self.it.len == old(self.it.len) - 1
@@ -18142,6 +17240,7 @@ extend<'a, K, V> BTreeValues<'a, K, V> as DoubleEndedIterator<&V> {
 }
 
 extend<'a, K, V> BTreeValuesMut<'a, K, V> as Iterator<&mut V> {
+    /// Returns the next mutable value reference in ascending key order, or `None` when exhausted.
     pub fn next(self: &mut BTreeValuesMut<'a, K, V>) Option<&mut V>
         ensures |r| old(self.it.len) == 0 ==> r.is_none() && self.it.len == 0
         ensures |r| old(self.it.len) > 0 ==> r.is_some() && self.it.len == old(self.it.len) - 1
@@ -18154,6 +17253,7 @@ extend<'a, K, V> BTreeValuesMut<'a, K, V> as Iterator<&mut V> {
         return Some(n.val_mut(i));
     }
 
+    /// Returns the exact remaining value count as `(len, Some(len))`.
     pub fn size_hint(self: &BTreeValuesMut<'a, K, V>) (usize, Option<usize>)
         ensures |r| r.0 == self.it.len && r.1 == Option::<usize>::Some(self.it.len)
     {
@@ -18162,6 +17262,7 @@ extend<'a, K, V> BTreeValuesMut<'a, K, V> as Iterator<&mut V> {
 }
 
 extend<'a, K, V> BTreeValuesMut<'a, K, V> as DoubleEndedIterator<&mut V> {
+    /// Returns the next mutable value reference from the back in descending key order, or `None` when exhausted.
     pub fn next_back(self: &mut BTreeValuesMut<'a, K, V>) Option<&mut V>
         ensures |r| old(self.it.len) == 0 ==> r.is_none() && self.it.len == 0
         ensures |r| old(self.it.len) > 0 ==> r.is_some() && self.it.len == old(self.it.len) - 1
@@ -18176,6 +17277,7 @@ extend<'a, K, V> BTreeValuesMut<'a, K, V> as DoubleEndedIterator<&mut V> {
 }
 
 extend<'a, K, V> BTreeRange<'a, K, V> as Iterator<(&K, &V)> {
+    /// Returns the next `(&K, &V)` pair in the range in ascending key order, or `None` when exhausted.
     pub fn next(self: &mut BTreeRange<'a, K, V>) Option<(&K, &V)>
         ensures |r| old(self.gaps.is_empty()) ==> r.is_none()
         ensures |r| !old(self.gaps.is_empty()) ==> r.is_some()
@@ -18189,6 +17291,7 @@ extend<'a, K, V> BTreeRange<'a, K, V> as Iterator<(&K, &V)> {
 }
 
 extend<'a, K, V> BTreeRange<'a, K, V> as DoubleEndedIterator<(&K, &V)> {
+    /// Returns the next `(&K, &V)` pair from the back of the range in descending key order, or `None` when exhausted.
     pub fn next_back(self: &mut BTreeRange<'a, K, V>) Option<(&K, &V)>
         ensures |r| old(self.gaps.is_empty()) ==> r.is_none()
         ensures |r| !old(self.gaps.is_empty()) ==> r.is_some()
@@ -18202,7 +17305,6 @@ extend<'a, K, V> BTreeRange<'a, K, V> as DoubleEndedIterator<(&K, &V)> {
 }
 
 extend<K, V> Leaf<K, V> {
-    // The leftmost leaf below this node of height `h`.
     const fn first_leaf(self: *mut Leaf<K, V>, h: usize) *mut Leaf<K, V>
         ensures |r| r == first_at::<K, V>(self, h as int)
         panics if false
@@ -18216,7 +17318,6 @@ extend<K, V> Leaf<K, V> {
         return n;
     }
 
-    // The rightmost leaf below this node of height `h`.
     const fn last_leaf(self: *mut Leaf<K, V>, h: usize) *mut Leaf<K, V>
         requires last_path::<K, V>(self, h as int)
         ensures |r| r == last_at::<K, V>(self, h as int)
@@ -18272,9 +17373,6 @@ extend<K, V> Leaf<K, V> {
         }
     }
 
-    // Node accessors through the raw node pointer. Each caller proves `self` is a live node, and an index
-    // is inside the slots the access needs; the edge accessors need an internal node.
-
     @always_inline
     const fn len(self: *mut Leaf<K, V>) usize
         ensures |r| r == raw_len(self) as usize
@@ -18296,8 +17394,6 @@ extend<K, V> Leaf<K, V> {
         return (unsafe (*self).parent_idx) as usize;
     }
 
-    // The child at edge `i` of this internal node. An edge's layout does not depend on the allocator, so
-    // its bits are read through any one.
     @always_inline
     const fn edge(self: *mut Leaf<K, V>, i: usize) *mut Leaf<K, V>
         ensures |r| r == node_at::<K, V>(slot_edges::<K, V>(self)[i as int].bits)
@@ -18306,7 +17402,6 @@ extend<K, V> Leaf<K, V> {
         return edge_node::<K, V>(unsafe (*(self as *mut Internal<K, V, Global>)).edges[i].bits);
     }
 
-    // Put `value` in value slot `idx`: the value there before.
     @always_inline
     const fn put_val(self: *mut Leaf<K, V>, idx: usize, value: V) V
         requires idx < CAPACITY
@@ -18353,7 +17448,6 @@ extend<K, V> Leaf<K, V> {
         unsafe (*self).parent_idx = idx as u16;
     }
 
-    // Its index in its parent as `idx`, whatever it is: a root's.
     @always_inline
     const fn set_pidx(self: *mut Leaf<K, V>, idx: u16)
         ensures raw_pidx(self) == idx && raw_parent(self) == old(raw_parent(self))
@@ -18366,7 +17460,6 @@ extend<K, V> Leaf<K, V> {
         unsafe (*self).parent_idx = idx;
     }
 
-    // Move keys and values si..si + n of this node to di (the ranges may overlap).
     @always_inline
     const fn shift_kvs(self: *mut Leaf<K, V>, di: usize, si: usize, n: usize)
         requires n <= CAPACITY && di <= CAPACITY - n && si <= CAPACITY - n
@@ -18394,8 +17487,6 @@ extend<K, V> Leaf<K, V> {
         unsafe memmove(self.vals() + di, self.vals() + si, n * sizeof(V));
     }
 
-    // Move `n` keys and values from `src` at `si` to this node at `di`: two nodes, so the ranges do not
-    // overlap.
     const fn copy_kvs<A: Allocator>(self: *mut Leaf<K, V>, di: usize, src: *mut Leaf<K, V>, si: usize, n: usize)
         requires nheld::<K, V, A>(self, 0) && nheld::<K, V, A>(src, 0) || nheld::<K, V, A>(self, 1) && nheld::<K, V, A>(
             src,
@@ -18443,8 +17534,6 @@ extend<K, V> Leaf<K, V> {
         unsafe memcpy(self.vals() + di, src.vals() + si, n * sizeof(V));
     }
 
-    // Insert into an internal node with room: the key at `idx`, `edge` to its right. The children past it
-    // move one edge up; their parent links are the caller's.
     const fn insert_fit_edge<A: Allocator>(self: *mut Leaf<K, V>, idx: usize, key: K, value: V, edge: Edge<K, V, A>)
         requires nheld::<K, V, A>(self, 1)
         requires raw_len(self) as usize < CAPACITY && idx <= raw_len(self) as usize
@@ -18494,9 +17583,6 @@ extend<K, V> Leaf<K, V> {
         }
     }
 
-    // Move the keys after `mid` of this full node (and for an internal node the edges after it) into the
-    // empty node `right` of its kind, and return the key and value at `mid`, which leave this node. The
-    // moved children's parent links are the caller's.
     const fn split<A: Allocator>(self: *mut Leaf<K, V>, right: *mut Leaf<K, V>, mid: usize, internal: bool) (K, V)
         requires nheld::<K, V, A>(self, kind_h(internal)) && nheld::<K, V, A>(right, kind_h(internal)) && self != right
         requires raw_len(self) as usize == CAPACITY && mid < CAPACITY
@@ -18546,7 +17632,6 @@ extend<K, V> Leaf<K, V> {
         return (k, v);
     }
 
-    // Take the key and value at `idx` out of a node: the slots after it move down one.
     const fn remove_fit<A: Allocator>(self: *mut Leaf<K, V>, idx: usize) (K, V)
         requires nheld::<K, V, A>(self, 0) || nheld::<K, V, A>(self, 1)
         requires idx < raw_len(self) as usize && raw_len(self) as usize <= CAPACITY
@@ -18576,7 +17661,6 @@ extend<K, V> Leaf<K, V> {
         return (k, v);
     }
 
-    // Write key and value `si` of node `src` into slot `di` of this node, another node.
     @always_inline
     const fn move_kv<A: Allocator>(self: *mut Leaf<K, V>, di: usize, src: *mut Leaf<K, V>, si: usize)
         requires (nheld::<K, V, A>(self, 0) || nheld::<K, V, A>(self, 1)) && (nheld::<K, V, A>(src, 0) || nheld::<
@@ -18618,7 +17702,6 @@ extend<K, V> Leaf<K, V> {
         unsafe self.vals()[di] = unsafe src.vals()[si];
     }
 
-    // Swap key and value `di` of this node with key and value `si` of node `src`, another node.
     const fn swap_kv<A: Allocator>(self: *mut Leaf<K, V>, di: usize, src: *mut Leaf<K, V>, si: usize)
         requires (nheld::<K, V, A>(self, 0) || nheld::<K, V, A>(self, 1)) && (nheld::<K, V, A>(src, 0) || nheld::<
             K,
@@ -18667,9 +17750,6 @@ extend<K, V> Leaf<K, V> {
         unsafe src.vals()[si] = v;
     }
 
-    // Move `c` keys of left child `l` through key `kv` of this node into the front of right child `r`: `r`
-    // takes `l`'s last `c - 1` keys and key `kv`, and key `kv` takes `l`'s key `ln - c`. The edges are the
-    // caller's.
     const fn steal_left_kv<A: Allocator>(
         self: *mut Leaf<K, V>,
         kv: usize,
@@ -18776,7 +17856,6 @@ extend<K, V> Leaf<K, V> {
         kvs_is::<K, V>(self, pk1, pv1, pn as int);
     }
 
-    // `steal_right_kv` between internal nodes, with the edge that moves with the key (`edges_right`).
     const fn steal_right_in<A: Allocator>(
         self: *mut Leaf<K, V>,
         kv: usize,
@@ -18829,7 +17908,6 @@ extend<K, V> Leaf<K, V> {
         assert nheld::<K, V, A>(self, h as int + 1) && nheld::<K, V, A>(l, h as int) && nheld::<K, V, A>(r, h as int) by {};
     }
 
-    // `steal_left_kv` of `c` keys between internal nodes, with the `c` edges that move with them (`edges_left`).
     const fn steal_left_in<A: Allocator>(
         self: *mut Leaf<K, V>,
         kv: usize,
@@ -18886,8 +17964,6 @@ extend<K, V> Leaf<K, V> {
         assert nheld::<K, V, A>(self, h as int + 1) && nheld::<K, V, A>(l, h as int) && nheld::<K, V, A>(r, h as int) by {};
     }
 
-    // Move one key of right child `r` through key `kv` of this node onto the end of left child `l`: `l`
-    // takes key `kv`, and key `kv` takes `r`'s first. The edges are the caller's.
     const fn steal_right_kv<A: Allocator>(self: *mut Leaf<K, V>, kv: usize, l: *mut Leaf<K, V>, r: *mut Leaf<K, V>)
         requires nheld::<K, V, A>(self, 1) && (nheld::<K, V, A>(l, 0) && nheld::<K, V, A>(r, 0) || nheld::<K, V, A>(
             l,
@@ -18973,8 +18049,6 @@ extend<K, V> Leaf<K, V> {
         kvs_is::<K, V>(self, pk1, pv1, pn as int);
     }
 
-    // Merge right child `r` and key `kv` of this node into left child `l`: `l` takes key `kv` and `r`'s
-    // keys, and this node loses key `kv`. The edges are the caller's.
     const fn merge_kv<A: Allocator>(self: *mut Leaf<K, V>, kv: usize, l: *mut Leaf<K, V>, r: *mut Leaf<K, V>)
         requires nheld::<K, V, A>(self, 1) && (nheld::<K, V, A>(l, 0) && nheld::<K, V, A>(r, 0) || nheld::<K, V, A>(
             l,
@@ -19051,7 +18125,6 @@ extend<K, V> Leaf<K, V> {
         kvs_is::<K, V>(self, pk1, pv1, pn as int - 1);
     }
 
-    // Insert into a node with room, at key index `idx`.
     const fn insert_fit<A: Allocator>(self: *mut Leaf<K, V>, idx: usize, key: K, value: V)
         requires nheld::<K, V, A>(self, 0) || nheld::<K, V, A>(self, 1)
         requires raw_len(self) as usize < CAPACITY && idx <= raw_len(self) as usize
@@ -19115,8 +18188,6 @@ extend<K, V> Leaf<K, V> {
     }
 }
 
-// Node `q` (not the root) of change `w`'s model, whose nodes' memory is their model (`held_m`): its parent
-// in range, a level up, linked in memory.
 lemma up_node_w<K, V, A: Allocator>(w: Work<K, V>, q: int)
     requires w.m.model_wf() && forall i in 0..w.m.nodes.len() { held_m::<K, V, A>(&w.m, i) } && 0 < q && q < w.m.nodes.len()
     ensures 0 <= w.m.nodes[q].par && w.m.nodes[q].par < w.m.nodes.len() && w.m.nodes[w.m.nodes[q].par].h == w.m.nodes[q].h + 1
@@ -19133,8 +18204,6 @@ lemma up_node_w<K, V, A: Allocator>(w: Work<K, V>, q: int)
     w.m.wf_at(p);
 }
 
-// The full nodes up from full leaf `leaf` = `w.ci` of change `w`'s model (root height `height`), as
-// `BTreeMap::full_path` finds them.
 fn full_path_w<K, V, A: Allocator>(w: Work<K, V>, height: usize, leaf: *mut Leaf<K, V>, pa: Path) (
     usize,
     *mut Leaf<K, V>,
@@ -19190,10 +18259,6 @@ fn full_path_w<K, V, A: Allocator>(w: Work<K, V>, height: usize, leaf: *mut Leaf
     }
 }
 
-// ---- A change of several steps (`insert_split`) ----
-
-// Whether model `m1` keeps each node of `m0` but the root: its block, its height and its first key's rank. A
-// split and a new root add nodes after them (`split_rel`, `root_rel`).
 spec fn pre_kept<K, V>(m0: &Model<(K, V), K, V>, m1: &Model<(K, V), K, V>) bool {
     return m0.nodes.len() <= m1.nodes.len() && forall x in 1..m0.nodes.len() {
         m1.nodes[x].ptr == m0.nodes[x].ptr && m1.nodes[x].h == m0.nodes[x].h && m1.nodes[x].off == m0.nodes[x].off
@@ -19205,7 +18270,6 @@ lemma pre_trans<K, V>(m0: &Model<(K, V), K, V>, m1: &Model<(K, V), K, V>, m2: &M
     ensures pre_kept::<K, V>(m0, m2)
 {}
 
-// A split adds the new node after the old ones, keeping every old node except the root.
 lemma pre_split<K, V>(
     m0: &Model<(K, V), K, V>,
     m1: &Model<(K, V), K, V>,
@@ -19232,7 +18296,6 @@ lemma pre_split<K, V>(
     }
 }
 
-// A new root keeps the nodes but the old root, which it adds after them.
 lemma pre_root<K, V>(m0: &Model<(K, V), K, V>, m1: &Model<(K, V), K, V>, rp: *mut Leaf<K, V>, rb: usize)
     requires m0.root_rel(m1, rp, rb)
     ensures pre_kept::<K, V>(m0, m1)
@@ -19252,8 +18315,6 @@ lemma pre_root<K, V>(m0: &Model<(K, V), K, V>, m1: &Model<(K, V), K, V>, rp: *mu
     }
 }
 
-// Where the node at index `c` of `m0` is in `m1` after an insert: at `c`, but the root leaf, which a new
-// root moves after the old nodes (`root_rel`).
 spec fn kept_ix(c: int, n: int) int {
     return if c == 0 {
         n
@@ -19262,13 +18323,11 @@ spec fn kept_ix(c: int, n: int) int {
     };
 }
 
-// Whether model `m1` keeps node `c` of `m0` (`kept_ix`): its block, its height and its first key's rank.
 spec fn leaf_kept<K, V>(m0: &Model<(K, V), K, V>, m1: &Model<(K, V), K, V>, c: int) bool {
     let x = kept_ix(c, m0.nodes.len());
     return 0 <= c && c < m0.nodes.len() && 0 <= x && x < m1.nodes.len() && m1.nodes[x].ptr == m0.nodes[c].ptr && m1.nodes[x].h == m0.nodes[c].h && m1.nodes[x].off == m0.nodes[c].off;
 }
 
-// `leaf_kept` across a pending insert (`m0` to `w`, which keeps the nodes and `g`'s rank) and the steps after it.
 lemma leaf_kept_in<K, V>(m0: &Model<(K, V), K, V>, w: &Model<(K, V), K, V>, m1: &Model<(K, V), K, V>, g: int)
     requires 0 <= g && g < m0.nodes.len()
     requires m0.same_ptrs_hs(w) && w.nodes[g].off == m0.nodes[g].off && pre_kept::<K, V>(w, m1)
@@ -19278,26 +18337,21 @@ lemma leaf_kept_in<K, V>(m0: &Model<(K, V), K, V>, w: &Model<(K, V), K, V>, m1: 
     m0.same_ptrs_hs_at(w, g);
 }
 
-// The model a change of several steps works on between its steps: the map's own model (`BTreeMap::m`)
-// is its model at each method's boundary.
 struct Work<K, V> {
     ghost m: Model<(K, V), K, V>,
-    ghost ex: int, // the node with an insert pending (`pend_body`), or -1
-    ghost exat: int, // where its model holds the pending key
-    ghost ex2: int, // during a split, its parent, which the next step inserts into, or -1
+    ghost ex: int,
+    ghost exat: int,
+    ghost ex2: int,
     ghost exat2: int,
-    ghost ci: int, // the node a step changes
-    ghost slo: int, // the first child of `ci` whose link an insert into `ci` leaves stale
-    ghost kv: Seq<(K, V)>, // the pair an insert adds, at 0: a callee reads it as the caller has it
+    ghost ci: int,
+    ghost slo: int,
+    ghost kv: Seq<(K, V)>,
 }
 
-// Whether node `i` is a held block that knows its index and whose memory is its model, but for the node
-// with an insert pending (`pend_ok`); links aside.
 spec fn mem_ok<K, V, A: Allocator>(w: &Work<K, V>, i: int) bool {
     return mem_held::<K, V, A>(&w.m, i) && (i == w.ex || i == w.ex2 || mem_body::<K, V, A>(&w.m, i));
 }
 
-// Whether the nodes with an insert pending, if any, are their model without that key (`pend_body`).
 spec fn pend_ok<K, V, A: Allocator>(w: &Work<K, V>) bool {
     return (w.ex < 0 || pend_body::<K, V, A>(&w.m, w.ex, w.exat)) && (w.ex2 < 0 || pend_body::<K, V, A>(
         &w.m,
@@ -19306,7 +18360,6 @@ spec fn pend_ok<K, V, A: Allocator>(w: &Work<K, V>) bool {
     ));
 }
 
-// Whether node `i` of model `m` is a block of `A` that knows its index.
 spec fn mem_held<K, V, A: Allocator>(m: &Model<(K, V), K, V>, i: int) bool {
     return 0 <= i && i < m.nodes.len() && i < m.nodes.len() && m.nodes[i].h >= 0 && nheld::<K, V, A>(
         m.nodes[i].ptr,
@@ -19314,8 +18367,6 @@ spec fn mem_held<K, V, A: Allocator>(m: &Model<(K, V), K, V>, i: int) bool {
     ) && unsafe (*m.nodes[i].ptr).gi == i;
 }
 
-// Whether node `i`'s memory is its model but for its parent link (`node_fits` at the link memory holds),
-// and for its block, which `mem_held` holds.
 spec fn mem_body<K, V, A: Allocator>(m: &Model<(K, V), K, V>, i: int) bool {
     if i < 0 || i >= m.nodes.len() {
         return false;
@@ -19332,7 +18383,6 @@ spec fn mem_body<K, V, A: Allocator>(m: &Model<(K, V), K, V>, i: int) bool {
     );
 }
 
-// Whether node `i`'s parent link in memory is its model's.
 spec fn mem_link<K, V>(m: &Model<(K, V), K, V>, i: int) bool {
     if i < 0 || i >= m.nodes.len() {
         return false;
@@ -19341,19 +18391,14 @@ spec fn mem_link<K, V>(m: &Model<(K, V), K, V>, i: int) bool {
     return raw_parent(n) == m.mparent(m.nodes[i].par) && raw_pidx(n) as int == m.nodes[i].pidx;
 }
 
-// Whether node `i` is a child of the parent with an insert pending (`ex2`) after its pending edge: a link
-// that parent's insert moves, which its next step sets (`adopt_kids`).
 spec fn up_stale<K, V>(w: &Work<K, V>, i: int) bool {
     return w.ex2 >= 0 && 0 <= i && i < w.m.nodes.len() && i < w.m.nodes.len() && w.m.nodes[i].par == w.ex2 && w.exat2 + 1 <= w.m.nodes[i].pidx;
 }
 
-// Whether node `i` is a child of the node with an insert pending (`ex`) after its pending edge: a link that
-// insert moves, which its step sets.
 spec fn ex_stale<K, V>(w: &Work<K, V>, i: int) bool {
     return w.ex >= 0 && w.ex < w.m.nodes.len() && 0 <= i && i < w.m.nodes.len() && i < w.m.nodes.len() && w.m.nodes[i].par == w.ex && w.exat + 1 <= w.m.nodes[i].pidx && w.m.nodes[i].pidx < w.m.nodes[w.ex].len + 1;
 }
 
-// Whether child `j` of node `ci` is in the model: the node its edge names, which names `ci` at `j`.
 spec fn kid_at<K, V>(m: &Model<(K, V), K, V>, ci: int, j: int) bool {
     if ci < 0 || ci >= m.nodes.len() || j < 0 || j >= m.nodes[ci].ch.len() || j >= m.nodes[ci].edge.len() {
         return false;
@@ -19362,7 +18407,6 @@ spec fn kid_at<K, V>(m: &Model<(K, V), K, V>, ci: int, j: int) bool {
     return 0 <= x && x < m.nodes.len() && m.nodes[x].ptr == node_at::<K, V>(m.nodes[ci].edge[j]) && m.nodes[x].par == ci && m.nodes[x].pidx == j && m.nodes[x].h == m.nodes[ci].h - 1;
 }
 
-// Child `e` of internal node `y` of a well formed model: a node.
 lemma kid_in<K, V>(m: &Model<(K, V), K, V>, y: int, e: int)
     requires m.model_wf() && 0 <= y && y < m.nodes.len() && m.nodes[y].h > 0 && 0 <= e && e <= m.nodes[y].len
     ensures 0 <= m.nodes[y].ch[e] && m.nodes[y].ch[e] < m.nodes.len()
@@ -19371,7 +18415,6 @@ lemma kid_in<K, V>(m: &Model<(K, V), K, V>, y: int, e: int)
     m.link_of(y, e);
 }
 
-// Children `lo..hi` of internal node `ci` of a well formed model: each one's node, its edge, its link.
 lemma kids_range<K, V>(m: &Model<(K, V), K, V>, ci: int, lo: int, hi: int)
     requires m.model_wf() && 0 <= ci && ci < m.nodes.len() && m.nodes[ci].h > 0 && 0 <= lo && lo <= hi && hi <= m.nodes[ci].len + 1
     ensures forall j in lo..hi { kid_at::<K, V>(m, ci, j) }
@@ -19388,7 +18431,6 @@ lemma kids_range<K, V>(m: &Model<(K, V), K, V>, ci: int, lo: int, hi: int)
     }
 }
 
-// The children of node `ci` of a well formed model: each the one its edge index names.
 lemma kids_one<K, V>(m: &Model<(K, V), K, V>, ci: int)
     requires m.model_wf() && 0 <= ci
     ensures forall i in 0..m.nodes.len() {
@@ -19399,7 +18441,6 @@ lemma kids_one<K, V>(m: &Model<(K, V), K, V>, ci: int)
     kids_unique::<K, V>(m, ci);
 }
 
-// The one node that is child `j` of node `ci`: the one its edge names.
 lemma kid_unique<K, V>(m: &Model<(K, V), K, V>, ci: int, j: int)
     requires kid_at::<K, V>(m, ci, j)
     requires forall i in 0..m.nodes.len() {
@@ -19408,7 +18449,6 @@ lemma kid_unique<K, V>(m: &Model<(K, V), K, V>, ci: int, j: int)
     ensures forall i in 0..m.nodes.len() { m.nodes[i].par != ci || m.nodes[i].pidx != j || i == m.nodes[ci].ch[j] }
 {}
 
-// Unfold `mem_held` and `mem_body` of `child` before `set_parent`, and refold them with `mem_link` after.
 lemma relink_pre<K, V, A: Allocator>(m: &Model<(K, V), K, V>, child: *mut Leaf<K, V>)
     requires 0 <= raw_gi(child) && raw_gi(child) < m.nodes.len() && child == m.nodes[raw_gi(child)].ptr
     requires mem_held::<K, V, A>(m, raw_gi(child)) && mem_body::<K, V, A>(m, raw_gi(child))
@@ -19461,8 +18501,6 @@ lemma relink_post<K, V, A: Allocator>(m: &Model<(K, V), K, V>, child: *mut Leaf<
     );
 }
 
-// Point children `lo..hi` of internal node `c` (index `ci` of the model) at `c`: each one's parent link
-// becomes its model's.
 fn adopt_kids<K, V, A: Allocator>(w: Work<K, V>, c: *mut Leaf<K, V>, lo: usize, hi: usize)
     requires 0 <= w.ci
     requires w.ci < w.m.nodes.len() && w.m.nodes[w.ci].ptr == c && w.m.nodes[w.ci].h > 0
@@ -19524,14 +18562,12 @@ fn adopt_kids<K, V, A: Allocator>(w: Work<K, V>, c: *mut Leaf<K, V>, lo: usize, 
     }
 }
 
-// `s` without its element `i`.
 spec fn del<T>(s: Seq<T>, i: int) Seq<T>
     requires 0 <= i && i < s.len()
 {
     return s.take(i).concat(s.skip(i + 1));
 }
 
-// The elements of `s` without element `i`: those before `i`, then those after it.
 lemma del_at<T>(s: Seq<T>, i: int)
     requires 0 <= i && i < s.len()
     ensures del::<T>(s, i).len() == s.len() - 1
@@ -19539,13 +18575,11 @@ lemma del_at<T>(s: Seq<T>, i: int)
     ensures forall q in i..s.len() as int - 1 { del::<T>(s, i)[q] == s[q + 1] }
 {}
 
-// Element `i` of an insert at `i` taken out again: the sequence before the insert.
 lemma del_ins<T>(s: Seq<T>, i: int, x: T)
     requires 0 <= i && i <= s.len()
     ensures s.take(i).push(x).concat(s.skip(i)).len() == s.len() + 1 && del::<T>(s.take(i).push(x).concat(s.skip(i)), i) == s
 {}
 
-// An insert of the pair `(key, value)` that is element `i` back into `s` without it: `s`.
 lemma undel_kv<K, V>(s: Seq<(K, V)>, i: int, key: K, value: V)
     requires 0 <= i && i < s.len() && s[i] == (key, value)
     ensures del(s, i).take(i).push((key, value)).concat(del(s, i).skip(i)) == s
@@ -19553,19 +18587,16 @@ lemma undel_kv<K, V>(s: Seq<(K, V)>, i: int, key: K, value: V)
     undel::<(K, V)>(s, i);
 }
 
-// Element `i` of a sequence equal to `b` is `b`'s.
 lemma idx_eq<T>(a: Seq<T>, b: Seq<T>, i: int, x: T)
     requires a == b && 0 <= i && i < b.len() && b[i] == x
     ensures a[i] == x
 {}
 
-// An insert of element `i` back into `s` without it: `s`.
 lemma undel<T>(s: Seq<T>, i: int)
     requires 0 <= i && i < s.len()
     ensures del(s, i).take(i).push(s[i]).concat(del(s, i).skip(i)) == s
 {}
 
-// The slots below an insert of edge `x` at `i + 1` into slots `o`: those of `o`.
 lemma edges_low<K, V>(o: Seq<Edge<K, V, Global>>, r: Seq<Edge<K, V, Global>>, i: int, l: int, x: Edge<K, V, Global>)
     requires 0 <= i && i <= l && l + 2 <= o.len() && r == moved(o, i + 2, o, i + 1, l - i).update(i + 1, x)
     ensures r.len() == o.len() && forall q in 0..i + 1 { r[q] == o[q] }
@@ -19573,7 +18604,6 @@ lemma edges_low<K, V>(o: Seq<Edge<K, V, Global>>, r: Seq<Edge<K, V, Global>>, i:
     moved_below::<Edge<K, V, Global>>(o, moved(o, i + 2, o, i + 1, l - i), i + 1, l + 1);
 }
 
-// The slots above it: those of `o` one slot down.
 lemma edges_high<K, V>(o: Seq<Edge<K, V, Global>>, r: Seq<Edge<K, V, Global>>, i: int, l: int, x: Edge<K, V, Global>)
     requires 0 <= i && i <= l && l + 2 <= o.len() && r == moved(o, i + 2, o, i + 1, l - i).update(i + 1, x)
     ensures r[i + 1] == x && forall q in i + 2..l + 2 { r[q] == o[q - 1] }
@@ -19581,8 +18611,6 @@ lemma edges_high<K, V>(o: Seq<Edge<K, V, Global>>, r: Seq<Edge<K, V, Global>>, i
     moved_up::<Edge<K, V, Global>>(o, moved(o, i + 2, o, i + 1, l - i), i + 1, l + 1);
 }
 
-// Edge slots `r` after an insert of edge `x` at `i + 1` into slots `o` of `l + 1` live edges whose bits are
-// `es` without its element `i + 1`: their first `l + 2` bits are `es`.
 lemma edges_in<K, V>(
     o: Seq<Edge<K, V, Global>>,
     r: Seq<Edge<K, V, Global>>,
@@ -19612,9 +18640,6 @@ lemma edges_in<K, V>(
     bits_ext::<K, V>(r, es.len(), es);
 }
 
-// Whether node `n` of height `h` holds `len` live slots whose keys are `keys`, parent `par` at edge `pidx`,
-// and for an internal node the edge bits `es` (`node_matches` but for its block, which another fact holds).
-// Opaque: a proof reads it at a node it changes (`fits_def`), and elsewhere only carries it.
 @opaque
 spec fn node_fits<K, V, A: Allocator>(
     n: *mut Leaf<K, V>,
@@ -19636,7 +18661,6 @@ spec fn node_fits<K, V, A: Allocator>(
     ) == es);
 }
 
-// `node_fits`'s definition.
 lemma fits_def<K, V, A: Allocator>(
     n: *mut Leaf<K, V>,
     h: int,
@@ -19655,7 +18679,6 @@ lemma fits_def<K, V, A: Allocator>(
     >(slot_edges::<K, V>(n), es.len()) == es))
 {}
 
-// `node_fits` of a held node is `node_matches`.
 lemma fits_matches<K, V, A: Allocator>(
     n: *mut Leaf<K, V>,
     h: int,
@@ -19669,7 +18692,6 @@ lemma fits_matches<K, V, A: Allocator>(
     ensures node_matches::<K, V, A>(n, h, len, keys, par, pidx, es)
 {}
 
-// `node_matches` is `node_fits`.
 lemma matches_fits<K, V, A: Allocator>(
     n: *mut Leaf<K, V>,
     h: int,
@@ -19683,7 +18705,6 @@ lemma matches_fits<K, V, A: Allocator>(
     ensures h >= 0 && nheld::<K, V, A>(n, h) && node_fits::<K, V, A>(n, h, len, keys, par, pidx, es)
 {}
 
-// Whether node `i`'s memory is its model without key `at` (and edge `at + 1`): an insert there is pending.
 spec fn pend_body<K, V, A: Allocator>(m: &Model<(K, V), K, V>, i: int, at: int) bool {
     if i < 0 || i >= m.nodes.len() {
         return false;
@@ -19707,8 +18728,6 @@ spec fn pend_body<K, V, A: Allocator>(m: &Model<(K, V), K, V>, i: int, at: int) 
     );
 }
 
-// Put key `key` (and edge `e` when `internal`) into node `c` with room at `at`, the node with an insert
-// pending: no other node's memory changes.
 fn fit_node<K, V, A: Allocator>(
     w: Work<K, V>,
     c: *mut Leaf<K, V>,
@@ -19759,7 +18778,6 @@ fn fit_node<K, V, A: Allocator>(
     assert mem_held::<K, V, A>(&w.m, w.ci) && mem_link::<K, V>(&w.m, w.ci) == old(mem_link::<K, V>(&w.m, w.ci)) by {};
 }
 
-// Node `g`'s memory is its model where its fields are its model's.
 lemma body_of<K, V, A: Allocator>(m: &Model<(K, V), K, V>, g: int)
     requires 0 <= g && g < m.nodes.len() && m.nodes[g].h >= 0
     requires raw_len(m.nodes[g].ptr) as int == m.nodes[g].len && m.nodes[g].len <= CAPACITY as int && node_kvs::<K, V>(
@@ -19783,7 +18801,6 @@ lemma body_of<K, V, A: Allocator>(m: &Model<(K, V), K, V>, g: int)
     );
 }
 
-// Node `g` with an insert pending at `at` (`pend_body`): its memory without that key and edge.
 lemma pend_inner<K, V, A: Allocator>(m: &Model<(K, V), K, V>, g: int, at: int)
     requires 0 <= g && g < m.nodes.len() && pend_body::<K, V, A>(m, g, at)
     requires m.nodes[g].h > 0 && 0 <= at && at < m.nodes[g].len && m.nodes[g].keys.len() == m.nodes[g].len && m.nodes[g].edge.len() == m.nodes[g].len + 1
@@ -19806,8 +18823,6 @@ lemma pend_inner<K, V, A: Allocator>(m: &Model<(K, V), K, V>, g: int, at: int)
     );
 }
 
-// The node with the pending insert is its model once more: every node is, and `w2`, `w` without a pending
-// insert, holds.
 lemma all_ok<K, V, A: Allocator>(w: Work<K, V>, w2: Work<K, V>, g: int)
     requires w.ex == g && w.ex2 < 0 && mem_body::<K, V, A>(&w.m, g)
     requires w2.m == w.m && w2.ex == -1 && w2.ex2 == -1
@@ -19819,15 +18834,12 @@ lemma all_ok<K, V, A: Allocator>(w: Work<K, V>, w2: Work<K, V>, g: int)
     } by {};
 }
 
-// Every node's memory is its model once node `g`, the one with the pending insert, is.
 lemma all_body<K, V, A: Allocator>(w: Work<K, V>, g: int)
     requires w.ex == g && w.ex2 < 0 && mem_body::<K, V, A>(&w.m, g)
     requires forall i in 0..w.m.nodes.len() { mem_ok::<K, V, A>(&w, i) }
     ensures forall i in 0..w.m.nodes.len() { mem_held::<K, V, A>(&w.m, i) && mem_body::<K, V, A>(&w.m, i) }
 {}
 
-// Put key `key` into leaf `c` (index `ci`) with room, where its model has it at `at`: its memory becomes its
-// model; the other pending node (`ex2`), if any, stays pending.
 fn refit_leaf<K, V, A: Allocator>(w: Work<K, V>, c: *mut Leaf<K, V>, at: usize, key: K, value: V)
     requires 0 <= w.ci
     requires w.ci < w.m.nodes.len() && w.m.nodes[w.ci].ptr == c && w.m.nodes[w.ci].h == 0
@@ -19863,7 +18875,6 @@ fn refit_leaf<K, V, A: Allocator>(w: Work<K, V>, c: *mut Leaf<K, V>, at: usize, 
     body_of::<K, V, A>(&w.m, g);
 }
 
-// Put key `key` into leaf `c` (index `ci`) with room, where its model has it at `at`: every node's memory is its model then.
 fn fit_at_leaf<K, V, A: Allocator>(w: Work<K, V>, c: *mut Leaf<K, V>, at: usize, key: K, value: V)
     requires 0 <= w.ci
     requires w.ci < w.m.nodes.len() && w.m.nodes[w.ci].ptr == c && w.m.nodes[w.ci].h == 0
@@ -19880,8 +18891,6 @@ fn fit_at_leaf<K, V, A: Allocator>(w: Work<K, V>, c: *mut Leaf<K, V>, at: usize,
     all_body::<K, V, A>(w, w.ci);
 }
 
-// Put key `key` into internal node `c` with room, where its model has it at `at`: its own memory becomes its
-// model (`fit_inner`), its children's links aside.
 fn refit_inner<K, V, A: Allocator>(w: Work<K, V>, c: *mut Leaf<K, V>, at: usize, key: K, value: V, e: Edge<K, V, A>) usize
     requires 0 <= w.ci && w.slo <= at as int + 1
     requires w.ci < w.m.nodes.len() && w.m.nodes[w.ci].ptr == c && w.m.nodes[w.ci].h > 0
@@ -19948,8 +18957,6 @@ fn fit_at_inner<K, V, A: Allocator>(w: Work<K, V>, c: *mut Leaf<K, V>, at: usize
     } by {};
 }
 
-// After a split of `c` (`split_rel`), the memory of every old node but `c` and its parent, which the next
-// steps make their model's, is its model in the new model.
 lemma bodies_kept<K, V, A: Allocator>(
     m0: &Model<(K, V), K, V>,
     w2: Work<K, V>,
@@ -19979,7 +18986,6 @@ lemma bodies_kept<K, V, A: Allocator>(
     }
 }
 
-// After a split, the old nodes and their heights keep their indexes.
 lemma nodes_kept<K, V>(
     m0: &Model<(K, V), K, V>,
     m1: &Model<(K, V), K, V>,
@@ -20007,7 +19013,6 @@ lemma nodes_kept<K, V>(
     }
 }
 
-// After a split, one entry per node in each model sequence.
 lemma split_lens_of<K, V>(
     m0: &Model<(K, V), K, V>,
     m1: &Model<(K, V), K, V>,
@@ -20022,7 +19027,6 @@ lemma split_lens_of<K, V>(
     m0.split_unfold(m1, c, s, rp, rb);
 }
 
-// A split node's parent: an internal node other than it.
 lemma split_par<K, V>(
     m0: &Model<(K, V), K, V>,
     m1: &Model<(K, V), K, V>,
@@ -20041,15 +19045,12 @@ lemma split_par<K, V>(
     assert m0.over_ok(c) by {};
 }
 
-// The keys of a full node `o` (its model `k` without key `at`) split at `mid` with the key put back into
-// the left part (at <= mid): the model's split at `s = mid + 1`.
 lemma split_left<T>(k: Seq<T>, at: int, mid: int)
     requires 0 <= at && at <= mid && mid + 1 < k.len()
     ensures del::<T>(k, at).take(mid).take(at).push(k[at]).concat(del::<T>(k, at).take(mid).skip(at)) == k.take(mid + 1)
     ensures del::<T>(k, at)[mid] == k[mid + 1] && del::<T>(k, at).skip(mid + 1) == k.skip(mid + 2)
 {}
 
-// The same with the key put back into the right part (at > mid): the model's split at `s = mid`.
 lemma split_right<T>(k: Seq<T>, at: int, mid: int)
     requires 0 <= mid && mid < at && at < k.len()
     ensures del::<T>(k, at).take(mid) == k.take(mid) && del::<T>(k, at)[mid] == k[mid]
@@ -20058,8 +19059,6 @@ lemma split_right<T>(k: Seq<T>, at: int, mid: int)
     ) == k.skip(mid + 1)
 {}
 
-// Split full node `c` (the node with the pending insert) at `mid` into spare block `pr`, edges with it when
-// `internal`: no other node's memory changes.
 fn split_node<K, V, A: Allocator>(w: Work<K, V>, c: *mut Leaf<K, V>, pr: *mut Leaf<K, V>, mid: usize, internal: bool) (
     K,
     V
@@ -20106,8 +19105,6 @@ fn split_node<K, V, A: Allocator>(w: Work<K, V>, c: *mut Leaf<K, V>, pr: *mut Le
     return r;
 }
 
-// The pairs of a split node `c` and its new right node `pr` (`split_inner`) from their keys and values: the
-// pairs `kv0` of the keys `k0` and values `v0` before, taken and skipped around `mid`.
 lemma split_kvs<K, V>(c: *mut Leaf<K, V>, pr: *mut Leaf<K, V>, k0: Seq<K>, v0: Seq<V>, kv0: Seq<(K, V)>, mid: int)
     requires k0.len() == CAPACITY as int && v0.len() == CAPACITY as int && kv0 == pairs::<K, V>(k0, v0) && 0 <= mid && mid < CAPACITY as int
     requires node_keys::<K, V>(c) == k0.take(mid) && node_vals::<K, V>(c) == v0.take(mid)
@@ -20123,9 +19120,6 @@ lemma split_kvs<K, V>(c: *mut Leaf<K, V>, pr: *mut Leaf<K, V>, k0: Seq<K>, v0: S
     pairs_parts::<K, V>(k0, v0, mid);
 }
 
-// After a split of internal node `c` at key `s` (`split_rel`), whose children after edge `j` had stale
-// links, node `i`'s memory link is its model's but where it is a later child of `c`'s parent, a child of `c`
-// after edge `j`, or a child of the new node.
 lemma link_split_in_at<K, V>(
     m0: &Model<(K, V), K, V>,
     m1: &Model<(K, V), K, V>,
@@ -20163,7 +19157,6 @@ lemma link_split_in_at<K, V>(
     }
 }
 
-// `link_split_in_at` at every node, the new one a later child of `c`'s parent.
 lemma links_split_in<K, V>(
     m0: &Model<(K, V), K, V>,
     m1: &Model<(K, V), K, V>,
@@ -20196,7 +19189,6 @@ lemma links_split_in<K, V>(
     }
 }
 
-// Edge bits `es` of slots `old`, of which slots `a..a + n` are the first `n` of `new`: `new`'s first `n` bits.
 lemma edges_half<K, V>(old: Seq<Edge<K, V, Global>>, new: Seq<Edge<K, V, Global>>, es: Seq<usize>, a: int, n: int)
     requires 0 <= a && 0 <= n && es.len() <= old.len() && a + n <= es.len() && n <= new.len()
     requires bits_of::<K, V>(old, es.len()) == es && new.take(n) == old.subrange(a, a + n)
@@ -20209,7 +19201,6 @@ lemma edges_half<K, V>(old: Seq<Edge<K, V, Global>>, new: Seq<Edge<K, V, Global>
     bits_ext::<K, V>(new, n, es.subrange(a, a + n));
 }
 
-// The children of internal node `x` of a model well formed but at `q`: the nodes its edges name.
 lemma kids_of<K, V>(m: &Model<(K, V), K, V>, x: int)
     requires 0 <= x && x < m.nodes.len() && m.model_ok(x) && m.nodes[x].h > 0
     ensures m.nodes[x].len <= CAPACITY as int && forall j in 0..m.nodes[x].len + 1 { kid_at::<K, V>(m, x, j) }
@@ -20227,7 +19218,6 @@ lemma kids_of<K, V>(m: &Model<(K, V), K, V>, x: int)
     }
 }
 
-// Every node's parent link in a model well formed but at `q`.
 lemma ups_of<K, V>(m: &Model<(K, V), K, V>, q: int)
     requires m.wf_over(q)
     ensures forall i in 0..m.nodes.len() { m.up_ok(i) }
@@ -20243,7 +19233,6 @@ lemma ups_of<K, V>(m: &Model<(K, V), K, V>, q: int)
     }
 }
 
-// A child of node `x` has an edge index below `x`'s edge count.
 lemma kids_bound<K, V>(m: &Model<(K, V), K, V>, x: int)
     requires 0 <= x && x < m.nodes.len() && m.nodes[x].ch.len() == m.nodes[x].len + 1
     requires forall i in 0..m.nodes.len() { m.up_ok(i) }
@@ -20264,7 +19253,6 @@ lemma kids_bound<K, V>(m: &Model<(K, V), K, V>, x: int)
     }
 }
 
-// Each node is the child its parent's edge names (`up_ok`).
 lemma kids_unique<K, V>(m: &Model<(K, V), K, V>, x: int)
     requires 0 <= x && forall i in 0..m.nodes.len() { m.up_ok(i) }
     ensures forall i in 0..m.nodes.len() {
@@ -20284,8 +19272,6 @@ lemma kids_unique<K, V>(m: &Model<(K, V), K, V>, x: int)
     }
 }
 
-// After a split of leaf `c` (`split_rel`), node `i`'s memory link is its model's but where it is a later
-// child of `c`'s parent than `c`, whose index the split moves.
 lemma link_split_at<K, V>(
     m0: &Model<(K, V), K, V>,
     m1: &Model<(K, V), K, V>,
@@ -20317,8 +19303,6 @@ lemma link_split_at<K, V>(
     }
 }
 
-// After a split of leaf `c` into a new node, every node's memory link is its model's but the later
-// children of `c`'s parent, the new node among them: the links the parent's pending insert moves.
 lemma links_split<K, V>(
     m0: &Model<(K, V), K, V>,
     m1: &Model<(K, V), K, V>,
@@ -20348,8 +19332,6 @@ lemma links_split<K, V>(
     }
 }
 
-// The parent of a split node whose memory is its model is, after the split (`split_rel`), the node with
-// the moved-up key and the new edge pending at the split node's edge.
 lemma pend_up<K, V, A: Allocator>(
     m0: &Model<(K, V), K, V>,
     m1: &Model<(K, V), K, V>,
@@ -20374,8 +19356,6 @@ lemma pend_up<K, V, A: Allocator>(
     assert del::<(K, V)>(m1.nodes[q].keys, j) == m0.nodes[q].keys && del::<usize>(m1.nodes[q].edge, j + 1) == m0.nodes[q].edge by {};
 }
 
-// Where a full node of CAPACITY keys splits when one more key goes in at `edge_idx`: the index of the
-// key that moves up, whether the new key goes into the left half, and its index there.
 const fn splitpoint(edge_idx: usize) (usize, bool, usize)
     ensures |r| r.1 && r.0 as int + 1 == split_s(edge_idx as int) && r.2 == edge_idx && edge_idx <= r.0 || !r.1 && r.0 as int == split_s(
         edge_idx as int,
@@ -20395,8 +19375,6 @@ const fn splitpoint(edge_idx: usize) (usize, bool, usize)
     return (B, false, edge_idx - (B + 1));
 }
 
-// The key of the over-full model node, with the new key at `idx`, that moves up (`splitpoint`): the left
-// half keeps the keys below it.
 spec fn split_s(idx: int) int {
     return if idx < B as int - 1 {
         B as int - 1
@@ -20409,7 +19387,6 @@ spec fn split_s(idx: int) int {
     };
 }
 
-// Removing element `at` before taking `t`: the take of the removal.
 lemma del_take<T>(k: Seq<T>, at: int, t: int)
     requires 0 <= at && at < t && t <= k.len()
     ensures del::<T>(k.take(t), at) == del::<T>(k, at).take(t - 1)
@@ -20418,7 +19395,6 @@ lemma del_take<T>(k: Seq<T>, at: int, t: int)
     del_at::<T>(k.take(t), at);
 }
 
-// Removing element `at` past a skip of `u`: the skip of the removal.
 lemma del_skip<T>(k: Seq<T>, u: int, at: int)
     requires 0 <= u && u <= at && at < k.len()
     ensures del::<T>(k.skip(u), at - u) == del::<T>(k, at).skip(u)
@@ -20427,7 +19403,6 @@ lemma del_skip<T>(k: Seq<T>, u: int, at: int)
     del_at::<T>(k.skip(u), at - u);
 }
 
-// Leaf `g` with an insert pending at `at` (`pend_body`): its memory without that key.
 lemma pend_leaf<K, V, A: Allocator>(m: &Model<(K, V), K, V>, g: int, at: int)
     requires 0 <= g && g < m.nodes.len() && pend_body::<K, V, A>(m, g, at)
     requires m.nodes[g].h == 0 && 0 <= at && at < m.nodes[g].len && m.nodes[g].keys.len() == m.nodes[g].len
@@ -20448,7 +19423,6 @@ lemma pend_leaf<K, V, A: Allocator>(m: &Model<(K, V), K, V>, g: int, at: int)
     );
 }
 
-// A leaf whose memory is its model without key `at` has that insert pending (`pend_body`).
 lemma pend_from<K, V, A: Allocator>(m: &Model<(K, V), K, V>, g: int, at: int)
     requires 0 <= g && g < m.nodes.len() && m.nodes[g].h == 0 && 0 <= at && at < m.nodes[g].keys.len()
     requires raw_len(m.nodes[g].ptr) as int == m.nodes[g].len - 1 && m.nodes[g].len - 1 <= CAPACITY as int
@@ -20467,14 +19441,10 @@ lemma pend_from<K, V, A: Allocator>(m: &Model<(K, V), K, V>, g: int, at: int)
     );
 }
 
-// Whether node `i` of `w` is the split node `c`, the parent with the pending insert (`ex2`), or a node whose
-// memory is its model.
 spec fn kept_ok<K, V, A: Allocator>(w: &Work<K, V>, c: int, i: int) bool {
     return i == c || i == w.ex2 || mem_body::<K, V, A>(&w.m, i);
 }
 
-// The nodes of a split of node `c` of `w` (`split_rel`) into spare block `rp`, with the insert pending at
-// `wt.ex` and its parent at `wt.ex2`: the other half of the split node, `o`, is its model.
 lemma retarget<K, V, A: Allocator>(
     w: Work<K, V>,
     wt: Work<K, V>,
@@ -20507,10 +19477,6 @@ lemma retarget<K, V, A: Allocator>(
     assert mem_ok::<K, V, A>(&wt, n) by {};
 }
 
-// Split full internal node `c` (index `w.ci`, its model over-full with the new key at `w.exat` and edge
-// after it) at `mid` into spare block `pr`, which knows its index `n` in the split model `w2.m`
-// (`split_rel`): every other node's memory is its model there, `c`'s parent has the moved-up key pending,
-// and the links stale are the parent's later children, `c`'s after the pending edge and `n`'s.
 fn split_inner_a<K, V, A: Allocator>(
     w: Work<K, V>,
     w2: Work<K, V>,
@@ -20590,8 +19556,6 @@ fn split_inner_a<K, V, A: Allocator>(
     return r;
 }
 
-// The split model of an internal split (`split_rel`) from the memory of every other node: their bodies,
-// the parent's pending insert, and the links stale.
 lemma split_model_in<K, V, A: Allocator>(w: Work<K, V>, w2: Work<K, V>, pr: *mut Leaf<K, V>, rb: usize)
     requires 0 <= w.ci && w.ci < w.m.nodes.len() && w.m.nodes[w.ci].h > 0 && w.ex == w.ci && w.ex2 == -1
     requires w.m.split_rel(&w2.m, w.ci, split_s(w.exat), pr, rb) && w2.ex2 == w.m.nodes[w.ci].par && w2.exat2 == w.m.nodes[w.ci].pidx
@@ -20616,9 +19580,6 @@ lemma split_model_in<K, V, A: Allocator>(w: Work<K, V>, w2: Work<K, V>, pr: *mut
     bodies_kept::<K, V, A>(&w.m, w2, g, s, pr, rb);
 }
 
-// Split full leaf `c` (index `w.ci`, its model over-full with the new key at `idx`) at `mid` into spare
-// block `pr`, which becomes node `n` of the split model `w2.m` (`split_rel` at `s`): every other node's
-// memory is its model there, `c`'s parent has the moved-up key pending, and the links that insert moves.
 fn split_leaf_a<K, V, A: Allocator>(
     w: Work<K, V>,
     w2: Work<K, V>,
@@ -20659,7 +19620,6 @@ fn split_leaf_a<K, V, A: Allocator>(
     return r;
 }
 
-// The half of a split of node `c` into new node `n` that `left` names.
 spec fn half_of(left: bool, c: int, n: int) int {
     return if left {
         c
@@ -20668,7 +19628,6 @@ spec fn half_of(left: bool, c: int, n: int) int {
     };
 }
 
-// The insert pending at `w2.ex` done (its memory is its model): `w1`, with only the parent's pending.
 lemma settle<K, V, A: Allocator>(w2: Work<K, V>, w1: Work<K, V>)
     requires w1.m == w2.m && w1.ex == w2.ex2 && w1.exat == w2.exat2 && w1.ex2 == -1 && w2.ex != w2.ex2
     requires forall i in 0..w2.m.nodes.len() { mem_ok::<K, V, A>(&w2, i) } && mem_body::<K, V, A>(&w2.m, w2.ex)
@@ -20701,8 +19660,6 @@ lemma settle<K, V, A: Allocator>(w2: Work<K, V>, w1: Work<K, V>)
     }
 }
 
-// The two halves of full leaf `c` split at `mid` with the new key at `idx <= mid` in the left one, in the
-// split model `m2` (`split_rel` at `mid + 1`): `c` has that insert pending, the new node `n` is its model.
 lemma half_left<K, V, A: Allocator>(
     m: &Model<(K, V), K, V>,
     m2: &Model<(K, V), K, V>,
@@ -20737,8 +19694,6 @@ lemma half_left<K, V, A: Allocator>(
     body_of::<K, V, A>(m2, n);
 }
 
-// The same with the new key at `idx > mid` in the right half, at `at`, the split at `mid`: the new node has
-// the insert pending, `c` is its model.
 lemma half_right<K, V, A: Allocator>(
     m: &Model<(K, V), K, V>,
     m2: &Model<(K, V), K, V>,
@@ -20775,7 +19730,6 @@ lemma half_right<K, V, A: Allocator>(
     pend_from::<K, V, A>(m2, n, at);
 }
 
-// Removing element `a` keeps the elements past it, one place down.
 lemma del_skip_after<T>(k: Seq<T>, a: int, u: int)
     requires 0 <= a && a <= u && u < k.len()
     ensures del::<T>(k, a).skip(u) == k.skip(u + 1)
@@ -20783,7 +19737,6 @@ lemma del_skip_after<T>(k: Seq<T>, a: int, u: int)
     del_at::<T>(k, a);
 }
 
-// Removing element `a` keeps the elements before it.
 lemma del_take_before<T>(k: Seq<T>, a: int, t: int)
     requires 0 <= t && t <= a && a < k.len()
     ensures del::<T>(k, a).take(t) == k.take(t)
@@ -20791,7 +19744,6 @@ lemma del_take_before<T>(k: Seq<T>, a: int, t: int)
     del_at::<T>(k, a);
 }
 
-// An internal node whose memory is its model without key `at` and edge `at + 1` has that insert pending.
 lemma pend_from_in<K, V, A: Allocator>(m: &Model<(K, V), K, V>, g: int, at: int)
     requires 0 <= g && g < m.nodes.len() && m.nodes[g].h > 0 && 0 <= at && at < m.nodes[g].keys.len()
     requires m.nodes[g].edge.len() == m.nodes[g].len + 1 && m.nodes[g].keys.len() == m.nodes[g].len
@@ -20816,9 +19768,6 @@ lemma pend_from_in<K, V, A: Allocator>(m: &Model<(K, V), K, V>, g: int, at: int)
     );
 }
 
-// Full internal node `c` split at `mid` with the new key at `j <= mid` and edge at `j + 1` in its left
-// half, in the split model `m2` (`split_rel` at `mid + 1`): `c` has that insert pending. `olde`: `c`'s slots
-// before the split.
 lemma left_c_in<K, V, A: Allocator>(
     m: &Model<(K, V), K, V>,
     m2: &Model<(K, V), K, V>,
@@ -20862,7 +19811,6 @@ lemma left_c_in<K, V, A: Allocator>(
     pend_from_in::<K, V, A>(m2, g, j);
 }
 
-// The same split: the new node `n` is its model.
 lemma left_n_in<K, V, A: Allocator>(
     m: &Model<(K, V), K, V>,
     m2: &Model<(K, V), K, V>,
@@ -20903,8 +19851,6 @@ lemma left_n_in<K, V, A: Allocator>(
     body_of::<K, V, A>(m2, n);
 }
 
-// Full internal node `c` split at `mid` with the new key at `j > mid` in its right half (`split_rel` at
-// `mid` into `m2`): `c` is its model.
 lemma right_c_in<K, V, A: Allocator>(
     m: &Model<(K, V), K, V>,
     m2: &Model<(K, V), K, V>,
@@ -20945,7 +19891,6 @@ lemma right_c_in<K, V, A: Allocator>(
     body_of::<K, V, A>(m2, g);
 }
 
-// The same split: the new node `n` has the insert pending at `at = j - mid - 1`.
 lemma right_n_in<K, V, A: Allocator>(
     m: &Model<(K, V), K, V>,
     m2: &Model<(K, V), K, V>,
@@ -20996,8 +19941,6 @@ lemma right_n_in<K, V, A: Allocator>(
     pend_from_in::<K, V, A>(m2, n, at);
 }
 
-// The key a split of full leaf `c` at `mid` moves up (key `mid` of its memory, the model's without key
-// `idx`) is the key the parent has pending in the split model (`split_rel` at `split_s(idx)`).
 lemma up_key<K, V>(
     m: &Model<(K, V), K, V>,
     m2: &Model<(K, V), K, V>,
@@ -21026,14 +19969,11 @@ lemma up_key<K, V>(
     ins_get::<(K, V)>(m.nodes[m.nodes[g].par].keys, m.nodes[g].pidx, ks[split_s(idx)]);
 }
 
-// The element an insert at `j` puts in.
 lemma ins_get<T>(s: Seq<T>, j: int, x: T)
     requires 0 <= j && j <= s.len()
     ensures s.take(j).push(x).concat(s.skip(j))[j] == x
 {}
 
-// Every node's memory facts (`mem_ok`) of change `wa` for change `wb` of the same model and pending
-// inserts.
 lemma mem_same<K, V, A: Allocator>(wa: Work<K, V>, wb: Work<K, V>)
     requires wa.m == wb.m && wa.ex == wb.ex && wa.ex2 == wb.ex2
     requires forall i in 0..wa.m.nodes.len() { mem_ok::<K, V, A>(&wa, i) }
@@ -21051,7 +19991,6 @@ lemma mem_same<K, V, A: Allocator>(wa: Work<K, V>, wb: Work<K, V>)
     }
 }
 
-// The node facts of `wa` are `wb`'s: one model and pending inserts.
 lemma same_work<K, V, A: Allocator>(wa: Work<K, V>, wb: Work<K, V>)
     requires wa.m == wb.m && wa.ex == wb.ex && wa.exat == wb.exat && wa.ex2 == wb.ex2 && wa.exat2 == wb.exat2
     requires pend_ok::<K, V, A>(&wa)
@@ -21087,7 +20026,6 @@ lemma same_work<K, V, A: Allocator>(wa: Work<K, V>, wb: Work<K, V>)
     }
 }
 
-// `settle` after an insert into internal node `w2.ci`, whose children from `w2.slo` it leaves stale.
 lemma settle_in<K, V, A: Allocator>(w2: Work<K, V>, w1: Work<K, V>)
     requires w1.m == w2.m && w1.ex == w2.ex2 && w1.exat == w2.exat2 && w1.ex2 == -1 && w2.ex != w2.ex2
     requires 0 <= w1.ex && w1.ex < w2.m.nodes.len() && 0 <= w2.ci && w2.ci < w2.m.nodes.len()
@@ -21127,7 +20065,6 @@ lemma settle_in<K, V, A: Allocator>(w2: Work<K, V>, w1: Work<K, V>)
     }
 }
 
-// The links after an internal split (`split_inner_a`) in the form the new node's adoption reads.
 lemma links_adopt<K, V>(w: Work<K, V>, wb: Work<K, V>)
     requires 0 <= w.ci && w.ci < w.m.nodes.len() && w.ci < wb.m.nodes.len() && w.m.nodes.len() < wb.m.nodes.len()
     requires wb.ex == w.ci && wb.exat == w.exat && wb.ex2 == w.m.nodes[w.ci].par && wb.exat2 == w.m.nodes[w.ci].pidx && wb.ci == w.m.nodes.len()
@@ -21154,7 +20091,6 @@ lemma links_adopt<K, V>(w: Work<K, V>, wb: Work<K, V>)
     }
 }
 
-// After a split of internal node `c` into new node `n`: `n`'s children, each the child its edge names.
 lemma new_kids<K, V>(m0: &Model<(K, V), K, V>, m1: &Model<(K, V), K, V>, c: int, s: int, rp: *mut Leaf<K, V>, rb: usize)
     requires m0.split_rel(m1, c, s, rp, rb) && m0.nodes[c].h > 0
     ensures m1.nodes.len() == m0.nodes.len() + 1 && m1.nodes[m0.nodes.len()].ptr == rp
@@ -21177,8 +20113,6 @@ lemma new_kids<K, V>(m0: &Model<(K, V), K, V>, m1: &Model<(K, V), K, V>, c: int,
     kids_unique::<K, V>(m1, n);
 }
 
-// After a split of internal node `c` (`w`) into spare block `pr` with the insert in `c` (`w2.ex`), every
-// node's block in the split model, and the new node's children linked to it.
 fn adopt_new_in<K, V, A: Allocator>(w: Work<K, V>, w2: Work<K, V>, pr: *mut Leaf<K, V>, rb: usize)
     requires w.ex == w.ci && w.ex2 < 0 && 0 <= w.ci && w.ci < w.m.nodes.len() && w.m.nodes[w.ci].h > 0
     requires w.m.split_rel(&w2.m, w.ci, split_s(w.exat), pr, rb) && w2.ex2 == w.m.nodes[w.ci].par && w2.exat2 == w.m.nodes[w.ci].pidx
@@ -21213,9 +20147,6 @@ fn adopt_new_in<K, V, A: Allocator>(w: Work<K, V>, w2: Work<K, V>, pr: *mut Leaf
     same_work::<K, V, A>(w2n, w2);
 }
 
-// Put key `key` and edge `e` into half `t` (`w2.ci`) of an internal split (`w2`), and adopt its children
-// from `lo`: then every node's memory is its model but the parent's (`w1`), and the links stale are the
-// parent's later children.
 fn fit_in<K, V, A: Allocator>(
     w2: Work<K, V>,
     w1: Work<K, V>,
@@ -21258,9 +20189,6 @@ fn fit_in<K, V, A: Allocator>(
     same_work::<K, V, A>(w1c, w1);
 }
 
-// Put key `key` into leaf `t`, the half of the split of leaf `c` (`w`, `split_rel` into `w2.m`) with the
-// pending insert (`w2.ex`) at `at`, where the other half `o` is its model: then every node's memory is its
-// model but the parent's, which has the moved-up key pending (`w1`).
 fn fit_half<K, V, A: Allocator>(w2: Work<K, V>, w1: Work<K, V>, t: *mut Leaf<K, V>, at: usize, key: K, value: V)
     requires 0 <= w2.ci && w2.ci == w2.ex && w2.exat == at as int && w2.ex2 != w2.ci
     requires w2.ci < w2.m.nodes.len() && w2.m.nodes[w2.ci].ptr == t && w2.m.nodes[w2.ci].h == 0
@@ -21280,8 +20208,6 @@ fn fit_half<K, V, A: Allocator>(w2: Work<K, V>, w1: Work<K, V>, t: *mut Leaf<K, 
     settle::<K, V, A>(w2, w1);
 }
 
-// Put key `key` into the half of the split of full leaf `c` (`w`, at `mid`, into spare block `pr`: model
-// `w2.m`) that `left` names: then every node's memory is its model but the parent's (`w1`).
 fn finish_half<K, V, A: Allocator>(
     w: Work<K, V>,
     w2: Work<K, V>,
@@ -21335,9 +20261,6 @@ fn finish_half<K, V, A: Allocator>(
     fit_half::<K, V, A>(w2, w1, t, at, key, value);
 }
 
-// Split full leaf `c` (index `w.ci`, its model over-full with the new key at `idx`) into spare block `pr`
-// and put the key into its half: in model `w1.m`, the split of `w.m` (`split_rel`), every node's memory is
-// its model but its parent's, which has the moved-up key pending (`w1.ex`), and the links that insert moves.
 fn split_at_leaf<K, V, A: Allocator>(
     w: Work<K, V>,
     w1: Work<K, V>,
@@ -21386,8 +20309,6 @@ fn split_at_leaf<K, V, A: Allocator>(
     return r;
 }
 
-// The links after an internal split with the insert in the new node (`w2.ci`) in the form its fit reads:
-// `c`'s stale range is empty.
 lemma links_right<K, V>(w: Work<K, V>, w2: Work<K, V>)
     requires 0 <= w.ci && w.ci < w.m.nodes.len() && w.m.nodes.len() < w2.m.nodes.len()
     requires w2.ci == w.m.nodes.len() && w2.slo == 0 && w2.ex2 == w.m.nodes[w.ci].par && w2.exat2 == w.m.nodes[w.ci].pidx && 0 <= w2.ex2
@@ -21414,7 +20335,6 @@ lemma links_right<K, V>(w: Work<K, V>, w2: Work<K, V>)
     }
 }
 
-// The links after the new node's adoption, with the insert in `c` (`w2.ci`), in the form its fit reads.
 lemma links_left<K, V>(w2: Work<K, V>)
     requires w2.ci == w2.ex && w2.slo == w2.exat + 1
     requires forall i in 0..w2.m.nodes.len() {
@@ -21439,8 +20359,6 @@ lemma links_left<K, V>(w2: Work<K, V>)
     }
 }
 
-// The split model's facts a fit and adoption read: both halves well formed, every parent link, and the
-// parent's edges.
 lemma split_facts_in<K, V>(
     m0: &Model<(K, V), K, V>,
     m1: &Model<(K, V), K, V>,
@@ -21467,8 +20385,6 @@ lemma split_facts_in<K, V>(
     assert m1.inner_lens(m0.nodes[c].par) by {};
 }
 
-// Finish an internal split (`split_at_inner`): for the left half (`left`), the new node adopts its children
-// and the key and edge go into `c`; for the right half, they go into `pr`, which then adopts its children.
 fn finish_in<K, V, A: Allocator>(
     w: Work<K, V>,
     w2: Work<K, V>,
@@ -21532,10 +20448,6 @@ fn finish_in<K, V, A: Allocator>(
     }
 }
 
-// Split full internal node `c` (index `w.ci`, its model over-full with the new key at `idx` and edge `e`
-// after it) into spare block `pr` and put the key and edge into its half: in model `w1.m`, the split of
-// `w.m` (`split_rel`), every node's memory is its model but its parent's, which has the moved-up key
-// pending (`w1.ex`), and the links stale are that parent's later children.
 fn split_at_inner<K, V, A: Allocator>(
     w: Work<K, V>,
     w1: Work<K, V>,
@@ -21592,8 +20504,6 @@ fn split_at_inner<K, V, A: Allocator>(
     return r;
 }
 
-// Leaf `g` of model `m0` whose memory is its model is, in model `m1` with key `key` inserted at `idx`,
-// the node with that insert pending.
 lemma pend_of<K, V, A: Allocator>(m0: &Model<(K, V), K, V>, m1: &Model<(K, V), K, V>, g: int, idx: int, key: (K, V))
     requires m0.ins_rel(m1, g, idx, key) && m0.nodes[g].h == 0 && m0.nodes[g].keys.len() == m0.nodes[g].len
     requires 0 <= idx && idx <= m0.nodes[g].len
@@ -21628,8 +20538,6 @@ lemma pend_of<K, V, A: Allocator>(m0: &Model<(K, V), K, V>, m1: &Model<(K, V), K
     ) by {};
 }
 
-// Models `m0` and `m1` that differ in node `g`'s keys alone (and in `gk`): each node `m0` holds but `g`,
-// with `g`, which `m1` holds, makes every node one `m1` holds.
 lemma held_one<K, V, A: Allocator>(m0: &Model<(K, V), K, V>, m1: &Model<(K, V), K, V>, g: int)
     requires 0 <= g && g < m0.nodes.len() && m0.same_layout(m1)
     requires forall i in 0..m0.nodes.len() { i == g || m1.nodes[i].keys == m0.nodes[i].keys }
@@ -21653,8 +20561,6 @@ lemma held_one<K, V, A: Allocator>(m0: &Model<(K, V), K, V>, m1: &Model<(K, V), 
     }
 }
 
-// Whether node `i` of model `m` is a block of `A` that knows its index and whose memory is its model
-// (`BTreeMap::node_held`).
 spec fn held_m<K, V, A: Allocator>(m: &Model<(K, V), K, V>, i: int) bool {
     if !mem_held::<K, V, A>(m, i) {
         return false;
@@ -21670,7 +20576,6 @@ spec fn held_m<K, V, A: Allocator>(m: &Model<(K, V), K, V>, i: int) bool {
     );
 }
 
-// Every node of model `m` as a node of a change (`held_work`).
 lemma held_works<K, V, A: Allocator>(m: &Model<(K, V), K, V>)
     requires forall i in 0..m.nodes.len() { held_m::<K, V, A>(m, i) }
     ensures forall i in 0..m.nodes.len() { mem_held::<K, V, A>(m, i) && mem_body::<K, V, A>(m, i) }
@@ -21694,7 +20599,6 @@ lemma held_works<K, V, A: Allocator>(m: &Model<(K, V), K, V>)
     }
 }
 
-// A node of the map is a node of a change (`Work`) over its model: its block, its memory, its link.
 lemma held_work<K, V, A: Allocator>(m: &Model<(K, V), K, V>, i: int)
     requires held_m::<K, V, A>(m, i)
     ensures mem_held::<K, V, A>(m, i) && mem_body::<K, V, A>(m, i) && mem_link::<K, V>(m, i)
@@ -21711,7 +20615,6 @@ lemma held_work<K, V, A: Allocator>(m: &Model<(K, V), K, V>, i: int)
     );
 }
 
-// Back: a node of a change whose memory is its model, links included, is a node of the map.
 lemma work_held<K, V, A: Allocator>(m: &Model<(K, V), K, V>, i: int)
     requires mem_held::<K, V, A>(m, i) && mem_body::<K, V, A>(m, i) && mem_link::<K, V>(m, i)
     ensures held_m::<K, V, A>(m, i)
@@ -21728,8 +20631,6 @@ lemma work_held<K, V, A: Allocator>(m: &Model<(K, V), K, V>, i: int)
     );
 }
 
-// The map's nodes of model `m0` as the nodes of change `w`, whose model `w.m` has `m0`'s nodes, and its
-// lengths and keys but at node `g` (`w.ex`, its insert pending).
 lemma map_work<K, V, A: Allocator>(m0: &Model<(K, V), K, V>, w: Work<K, V>, g: int)
     requires forall i in 0..m0.nodes.len() { held_m::<K, V, A>(m0, i) }
     requires m0.same_shape(&w.m)
@@ -21754,7 +20655,6 @@ lemma map_work<K, V, A: Allocator>(m0: &Model<(K, V), K, V>, w: Work<K, V>, g: i
     }
 }
 
-// Back: every node of model `m` whose memory is its model, links included, is a node of the map.
 lemma work_map<K, V, A: Allocator>(m: &Model<(K, V), K, V>)
     requires forall i in 0..m.nodes.len() { mem_held::<K, V, A>(m, i) && mem_body::<K, V, A>(m, i) }
     requires forall i in 0..m.nodes.len() { mem_link::<K, V>(m, i) }
@@ -21772,12 +20672,10 @@ lemma work_map<K, V, A: Allocator>(m: &Model<(K, V), K, V>)
     }
 }
 
-// The node indexes up from a leaf, the leaf first: each the parent of the one before it.
 struct Path {
     ghost p: Seq<int>,
 }
 
-// A node of height `hs[0]` in a well formed model is the root.
 lemma top_root<K, V>(m: &Model<(K, V), K, V>, q: int)
     requires m.model_wf() && 0 <= q && q < m.nodes.len() && m.nodes[q].h == m.nodes[0].h
     ensures q == 0
@@ -21789,12 +20687,10 @@ lemma top_root<K, V>(m: &Model<(K, V), K, V>, q: int)
     }
 }
 
-// Whether `s[j]` is a spare block's address: not null, even.
 spec fn spare_k<K, V, A: Allocator>(s: Seq<*mut Leaf<K, V>>, j: int) bool {
     return 0 <= j && j < s.len() && (s[j] as usize & 1) == 0 && s[j] != null;
 }
 
-// The height of spare `j`'s node: a leaf's at 0, an internal node's after.
 spec fn spare_h(j: int) int {
     return if j == 0 {
         0
@@ -21803,7 +20699,6 @@ spec fn spare_h(j: int) int {
     };
 }
 
-// The spares `o` (`spare_k`), the first `n` of `s`, are spares there.
 lemma spare_keep<K, V, A: Allocator>(o: Seq<*mut Leaf<K, V>>, s: Seq<*mut Leaf<K, V>>, n: int)
     requires 0 <= n && n <= o.len() && n <= s.len() && forall j in 0..n { s[j] == o[j] && spare_k::<K, V, A>(o, j) }
     ensures forall j in 0..n { spare_k::<K, V, A>(s, j) }
@@ -21819,7 +20714,6 @@ lemma spare_keep<K, V, A: Allocator>(o: Seq<*mut Leaf<K, V>>, s: Seq<*mut Leaf<K
     }
 }
 
-// The spares `s` below `n`, and `s[n]` one: the spares below `n + 1`; likewise distinct.
 lemma spare_ext<K, V, A: Allocator>(s: Seq<*mut Leaf<K, V>>, n: int)
     requires 0 <= n && forall j in 0..n { spare_k::<K, V, A>(s, j) } && spare_k::<K, V, A>(s, n)
     requires forall a in 0..n { forall b in 0..a { s[b] != s[a] } } && forall b in 0..n { s[b] != s[n] }
@@ -21827,7 +20721,6 @@ lemma spare_ext<K, V, A: Allocator>(s: Seq<*mut Leaf<K, V>>, n: int)
     ensures forall a in 0..n + 1 { forall b in 0..a { s[b] != s[a] } }
 {}
 
-// The spare facts at the end of their loop (`i == k`), over `0..k + 1`.
 lemma spare_done<K, V, A: Allocator>(s: Seq<*mut Leaf<K, V>>, m: &Model<(K, V), K, V>, i: int, k: int)
     requires i == k
     requires forall j in 0..i + 1 { forall x in 0..m.nodes.len() { m.nodes[x].ptr != s[j] } }
@@ -21836,7 +20729,6 @@ lemma spare_done<K, V, A: Allocator>(s: Seq<*mut Leaf<K, V>>, m: &Model<(K, V), 
     ensures forall a in 0..k + 1 { forall b in 0..a { s[b] != s[a] } }
 {}
 
-// Blocks `o` (the first `n` of `s`) apart from nodes of `m`, and `s[n]` too: the first `n + 1` of `s` are.
 lemma apart_ext<K, V>(o: Seq<*mut Leaf<K, V>>, s: Seq<*mut Leaf<K, V>>, m: &Model<(K, V), K, V>, n: int)
     requires 0 <= n && n <= o.len() && n < s.len() && forall j in 0..n { s[j] == o[j] }
     requires forall j in 0..n { forall x in 0..m.nodes.len() { m.nodes[x].ptr != o[j] } } && forall x in 0..m.nodes.len() {
@@ -21854,7 +20746,6 @@ lemma apart_ext<K, V>(o: Seq<*mut Leaf<K, V>>, s: Seq<*mut Leaf<K, V>>, m: &Mode
     }
 }
 
-// A spare internal node's block, from `alloc`.
 fn spare_in<K, V, A: Allocator>(alloc: &mut A) *mut Leaf<K, V>
     ensures |n| nheld::<K, V, A>(n, 1) && (n as usize & 1) == 0 && n != null
     panics if false
@@ -21865,7 +20756,6 @@ fn spare_in<K, V, A: Allocator>(alloc: &mut A) *mut Leaf<K, V>
     return n;
 }
 
-// A spare leaf's block, from `alloc`.
 fn spare_leaf<K, V, A: Allocator>(alloc: &mut A) *mut Leaf<K, V>
     ensures |n| nheld::<K, V, A>(n, 0) && (n as usize & 1) == 0 && n != null
     panics if false
@@ -21877,10 +20767,6 @@ fn spare_leaf<K, V, A: Allocator>(alloc: &mut A) *mut Leaf<K, V>
     return n;
 }
 
-// ---- A new root (`root_rel`) ----
-
-// Spare block `rp`, no node, as the root above edge `rb`: no key, that one edge, no parent, index `pidx`. No
-// node changes.
 fn root_init<K, V, A: Allocator>(w: Work<K, V>, rp: *mut Leaf<K, V>, rb: usize, pidx: u16)
     requires nheld::<K, V, A>(rp, 1) && forall i in 0..w.m.nodes.len() { w.m.nodes[i].ptr != rp }
     requires pend_ok::<K, V, A>(&w)
@@ -21901,7 +20787,6 @@ fn root_init<K, V, A: Allocator>(w: Work<K, V>, rp: *mut Leaf<K, V>, rb: usize, 
     bits_ext::<K, V>(slot_edges::<K, V>(rp), 1, Seq::<usize>::empty().push(rb));
 }
 
-// Node `r`'s memory as a pending node's (`pend_body` at `at`) is its own: not its parent link.
 lemma pend_kept<K, V, A: Allocator>(
     m: &Model<(K, V), K, V>,
     g: int,
@@ -21925,7 +20810,6 @@ lemma pend_kept<K, V, A: Allocator>(
     fits_def::<K, V, A>(r, m.nodes[g].h, m.nodes[g].len - 1, ks, raw_parent(r), raw_pidx(r) as int, es);
 }
 
-// The parts of `pend_body` at `at` of node `g`, `r`.
 lemma pend_parts<K, V, A: Allocator>(m: &Model<(K, V), K, V>, g: int, at: int, r: *mut Leaf<K, V>)
     requires pend_body::<K, V, A>(m, g, at) && m.nodes[g].ptr == r
     ensures 0 <= g && g < m.nodes.len() && 0 <= at && at < m.nodes[g].keys.len()
@@ -21953,7 +20837,6 @@ lemma pend_parts<K, V, A: Allocator>(m: &Model<(K, V), K, V>, g: int, at: int, r
     );
 }
 
-// Root `r` (node 0, its insert pending) as the child of new root `rp` at index `n`: no other node changes.
 fn root_down<K, V, A: Allocator>(w: Work<K, V>, r: *mut Leaf<K, V>, rp: *mut Leaf<K, V>)
     requires w.m.nodes.len() > 0 && w.m.nodes[0].ptr == r && w.ex == 0 && w.ex2 == -1
     requires pend_ok::<K, V, A>(&w)
@@ -21966,7 +20849,6 @@ fn root_down<K, V, A: Allocator>(w: Work<K, V>, r: *mut Leaf<K, V>, rp: *mut Lea
     panics if false
 {
     assert mem_held::<K, V, A>(&w.m, 0) by {};
-    // No other node is `r`: their indexes differ.
     assert forall i in 1..w.m.nodes.len() { mem_held::<K, V, A>(&w.m, i) } by {};
     assert forall i in 1..w.m.nodes.len() { w.m.nodes[i].ptr != r } by {};
     assert pend_body::<K, V, A>(&w.m, 0, w.exat) by {};
@@ -21981,8 +20863,6 @@ fn root_down<K, V, A: Allocator>(w: Work<K, V>, r: *mut Leaf<K, V>, rp: *mut Lea
     pend_kept::<K, V, A>(&w.m, 0, w.exat, r, del::<(K, V)>(w.m.nodes[0].keys, w.exat), es);
 }
 
-// Node `i` but the root of a model well formed but at the root: its parent is a node, and its index there
-// is not negative.
 lemma up_in<K, V>(m: &Model<(K, V), K, V>, i: int)
     requires m.wf_over(0) && 0 < i && i < m.nodes.len()
     ensures 0 <= m.nodes[i].par && m.nodes[i].par < m.nodes.len() && 0 <= m.nodes[i].pidx
@@ -21992,7 +20872,6 @@ lemma up_in<K, V>(m: &Model<(K, V), K, V>, i: int)
     m.up_of(i);
 }
 
-// Node `i` of change `w` (root pending) as node `i` of `w1`, the model after a new root (`root_rel`).
 lemma root_node<K, V, A: Allocator>(w: Work<K, V>, w1: Work<K, V>, rp: *mut Leaf<K, V>, rb: usize, i: int)
     requires w.m.root_rel(&w1.m, rp, rb) && w.ex == 0 && w.ex2 == -1
     requires w1.ex == w.m.nodes.len() && w1.exat == w.exat && w1.ex2 == -1
@@ -22019,7 +20898,6 @@ lemma root_node<K, V, A: Allocator>(w: Work<K, V>, w1: Work<K, V>, rp: *mut Leaf
     assert mem_body::<K, V, A>(&w1.m, i) by {};
 }
 
-// Of the new root `rp` (`root_init`), node 0 of model `m1` after `root_rel`: held, its memory, its link.
 lemma root_top<K, V, A: Allocator>(m0: &Model<(K, V), K, V>, m1: &Model<(K, V), K, V>, rp: *mut Leaf<K, V>, rb: usize)
     requires m0.root_rel(m1, rp, rb)
     requires nheld::<K, V, A>(rp, 1) && raw_gi(rp) == 0 && raw_len(rp) == 0 && raw_parent(rp) == null
@@ -22047,7 +20925,6 @@ lemma root_top<K, V, A: Allocator>(m0: &Model<(K, V), K, V>, m1: &Model<(K, V), 
     m0.root_unfold(m1, rp, rb);
 }
 
-// Of the old root `r` (`root_down`), node `n` of model `m1` after `root_rel`, its insert pending at `at`.
 lemma root_old<K, V, A: Allocator>(
     m0: &Model<(K, V), K, V>,
     m1: &Model<(K, V), K, V>,
@@ -22076,8 +20953,6 @@ lemma root_old<K, V, A: Allocator>(
     pend_kept::<K, V, A>(m1, n, at, r, del::<(K, V)>(m0.nodes[0].keys, at), es);
 }
 
-// Change `w` with the root pending as change `w1` after a new root `rp` (`root_rel`), whose memory the
-// writes made (`root_init`, `root_down`).
 lemma root_work<K, V, A: Allocator>(w: Work<K, V>, w1: Work<K, V>, rp: *mut Leaf<K, V>, rb: usize)
     requires w.m.root_rel(&w1.m, rp, rb) && w.ex == 0 && w.ex2 == -1
     requires w1.ex == w.m.nodes.len() && w1.exat == w.exat && w1.ex2 == -1
@@ -22106,7 +20981,6 @@ lemma root_work<K, V, A: Allocator>(w: Work<K, V>, w1: Work<K, V>, rp: *mut Leaf
     assert pend_ok::<K, V, A>(&w1) by {};
 }
 
-// Nodes `1..n` of change `w` (root pending) as those of `w1` after a new root (`root_rel`).
 lemma root_mid<K, V, A: Allocator>(w: Work<K, V>, w1: Work<K, V>, rp: *mut Leaf<K, V>, rb: usize)
     requires w.m.root_rel(&w1.m, rp, rb) && w.ex == 0 && w.ex2 == -1
     requires w1.ex == w.m.nodes.len() && w1.exat == w.exat && w1.ex2 == -1
@@ -22131,7 +21005,6 @@ lemma root_mid<K, V, A: Allocator>(w: Work<K, V>, w1: Work<K, V>, rp: *mut Leaf<
     }
 }
 
-// Node 0, nodes `1..n` and node `n` of change `w`: nodes `0..n + 1`.
 lemma work_ends<K, V, A: Allocator>(w: Work<K, V>, n: int)
     requires 0 < n && w.m.nodes.len() == n + 1
     requires forall q in 1..n { mem_ok::<K, V, A>(&w, q) && (mem_link::<K, V>(&w.m, q) || ex_stale::<K, V>(&w, q)) }
@@ -22141,7 +21014,6 @@ lemma work_ends<K, V, A: Allocator>(w: Work<K, V>, n: int)
     ensures forall q in 0..w.m.nodes.len() { mem_link::<K, V>(&w.m, q) || ex_stale::<K, V>(&w, q) }
 {}
 
-// `root_top` as node `i`, 0, of change `w1`.
 lemma root_top_w<K, V, A: Allocator>(w: Work<K, V>, w1: Work<K, V>, rp: *mut Leaf<K, V>, rb: usize, i: int)
     requires w.m.root_rel(&w1.m, rp, rb) && i == 0
     requires nheld::<K, V, A>(rp, 1) && raw_gi(rp) == 0 && raw_len(rp) == 0 && raw_parent(rp) == null
@@ -22154,7 +21026,6 @@ lemma root_top_w<K, V, A: Allocator>(w: Work<K, V>, w1: Work<K, V>, rp: *mut Lea
     w.m.root_split_at_root(&w1.m, rp, rb);
 }
 
-// `root_old` as node `i`, the one with the insert pending, of change `w1`.
 lemma root_old_w<K, V, A: Allocator>(w: Work<K, V>, w1: Work<K, V>, rp: *mut Leaf<K, V>, rb: usize, i: int)
     requires w.m.root_rel(&w1.m, rp, rb) && pend_body::<K, V, A>(&w.m, 0, w.exat) && i == w.m.nodes.len() && w1.ex == i
     requires nheld::<K, V, A>(w.m.nodes[0].ptr, w.m.nodes[0].h) && raw_gi(w.m.nodes[0].ptr) == w.m.nodes.len()
@@ -22170,8 +21041,6 @@ lemma root_old_w<K, V, A: Allocator>(w: Work<K, V>, w1: Work<K, V>, rp: *mut Lea
     w.m.root_at_n(&w1.m, rp, rb);
 }
 
-// Root `r` (node 0, edge `rb`, its insert pending, its model over-full) below new root `rp`, a spare: the
-// change after (`root_rel`), the old root at index `n` with the insert pending.
 fn grow_root<K, V, A: Allocator>(w: Work<K, V>, r: *mut Leaf<K, V>, rb: usize, rp: *mut Leaf<K, V>) Work<K, V>
     requires w.m.wf_over(0) && w.m.nodes[0].ptr == r && node_at::<K, V>(rb) == r && rb != 0 && (rb & 1) == 1 == (w.m.nodes[0].h == 0)
     requires w.ex == 0 && w.ex2 == -1 && pend_ok::<K, V, A>(&w) && w.m.filled(-1) && w.m.nodes[0].len == CAPACITY as int + 1
@@ -22206,8 +21075,6 @@ fn grow_root<K, V, A: Allocator>(w: Work<K, V>, r: *mut Leaf<K, V>, rb: usize, r
     return w1;
 }
 
-// The change `w1` after a split of over-full node `w.ci` with the insert at `idx` (key `split_s(idx)` moves up)
-// into a new node `rp` of edge `rb` (`split_rel`), the moved-up key pending in its parent.
 lemma mk_split<K, V>(w: &Work<K, V>, idx: usize, rp: *mut Leaf<K, V>, rb: usize, w1: &Work<K, V>)
     requires w.m.wf_over(w.ci) && w.m.nodes[w.ci].len == CAPACITY as int + 1 && 0 < w.ci && w.ci < w.m.nodes.len() && idx <= CAPACITY
     requires node_at::<K, V>(rb) == rp && rb != 0 && (rb & 1) == 1 == (w.m.nodes[w.ci].h == 0)
@@ -22238,7 +21105,6 @@ lemma mk_split<K, V>(w: &Work<K, V>, idx: usize, rp: *mut Leaf<K, V>, rb: usize,
     pre_split::<K, V>(&w.m, &w1.m, c, s, rp, rb);
 }
 
-// A child `i` of node `p` in a model well formed but at `p`: its index is at most `p`'s key count.
 lemma kid_bound<K, V>(m: &Model<(K, V), K, V>, p: int, i: int)
     requires m.wf_over(p) && 0 <= i && i < m.nodes.len() && m.nodes[i].par == p
     ensures m.nodes[i].pidx < m.nodes[p].len + 1
@@ -22256,7 +21122,6 @@ lemma kid_bound<K, V>(m: &Model<(K, V), K, V>, p: int, i: int)
     }
 }
 
-// The pending node's later children as stale links (`ex_stale`): their indexes are in range.
 lemma stale_form<K, V>(w: Work<K, V>)
     requires w.m.wf_over(w.ci) && w.ex == w.ci
     requires forall i in 0..w.m.nodes.len() {
@@ -22279,7 +21144,6 @@ lemma stale_form<K, V>(w: Work<K, V>)
     }
 }
 
-// Of a split (`split_rel`) of `c` at `s`: the moved-up key and the new edge at `c`'s place in its parent.
 lemma split_up_facts<K, V>(
     m0: &Model<(K, V), K, V>,
     m1: &Model<(K, V), K, V>,
@@ -22313,8 +21177,6 @@ lemma split_up_facts<K, V>(
     m0.split_get(m1, c, s, rp, rb, q);
 }
 
-// What a split of `c` (`m0` to `m1`) keeps of the whole: the keys and the root's range (`kept_at`: of
-// each old node).
 spec fn split_kept<K, V>(m0: &Model<(K, V), K, V>, m1: &Model<(K, V), K, V>, c: int) bool {
     if m0.nodes.len() == 0 || m1.nodes.len() != m0.nodes.len() + 1 || c < 0 || c >= m0.nodes.len() {
         return false;
@@ -22322,8 +21184,6 @@ spec fn split_kept<K, V>(m0: &Model<(K, V), K, V>, m1: &Model<(K, V), K, V>, c: 
     return m1.gk == m0.gk && m1.nodes[0].off == m0.nodes[0].off && m1.nodes[0].sz == m0.nodes[0].sz;
 }
 
-// What a split of `c` keeps at old node `x`: the node, its height, its key count but at `c` and its parent,
-// its parent but for `c`'s children.
 spec fn kept_at<K, V>(m0: &Model<(K, V), K, V>, m1: &Model<(K, V), K, V>, c: int, x: int) bool {
     if x < 0 || x >= m0.nodes.len() || m1.nodes.len() < m0.nodes.len() || c < 0 || c >= m0.nodes.len() {
         return false;
@@ -22331,7 +21191,6 @@ spec fn kept_at<K, V>(m0: &Model<(K, V), K, V>, m1: &Model<(K, V), K, V>, c: int
     return m1.nodes[x].ptr == m0.nodes[x].ptr && m1.nodes[x].h == m0.nodes[x].h && (x == c || x == m0.nodes[c].par || m1.nodes[x].len == m0.nodes[x].len) && (m0.nodes[x].par == c || m1.nodes[x].par == m0.nodes[x].par);
 }
 
-// A split keeps old node `x` (`kept_at`).
 lemma split_kept_at<K, V>(
     m0: &Model<(K, V), K, V>,
     m1: &Model<(K, V), K, V>,
@@ -22354,7 +21213,6 @@ lemma split_kept_at<K, V>(
     }
 }
 
-// A split keeps what `split_kept` names.
 lemma split_frame<K, V>(
     m0: &Model<(K, V), K, V>,
     m1: &Model<(K, V), K, V>,
@@ -22391,7 +21249,6 @@ lemma split_frame<K, V>(
     assert 0 <= c && c < m0.nodes.len() by {};
 }
 
-// After a root push (`grow_step`), the old root, now at the last index, keeps its pending key.
 lemma grow_at<K, V>(w: Work<K, V>, wg: Work<K, V>, c: *mut Leaf<K, V>, at: int, key: (K, V))
     requires at_node::<K, V>(&w, c, at, key) && w.ci == 0
     requires wg.ci == w.m.nodes.len() && wg.ex == wg.ci && wg.exat == w.exat && wg.ex2 == -1
@@ -22400,7 +21257,6 @@ lemma grow_at<K, V>(w: Work<K, V>, wg: Work<K, V>, c: *mut Leaf<K, V>, at: int, 
     ensures at_node::<K, V>(&wg, c, at, key)
 {}
 
-// After a root push (`grow_step`), the old root keeps its edge after the pending key.
 lemma grow_edge<K, V>(w: Work<K, V>, wg: Work<K, V>, at: int, eb: usize)
     requires at_edge::<K, V>(&w, at, eb) && w.ci == 0
     requires wg.ci == w.m.nodes.len() && wg.m.nodes.len() == w.m.nodes.len() + 1
@@ -22408,8 +21264,6 @@ lemma grow_edge<K, V>(w: Work<K, V>, wg: Work<K, V>, at: int, eb: usize)
     ensures at_edge::<K, V>(&wg, at, eb)
 {}
 
-// After a root push under block `pg` (even, not null, edge bits its address), the root is `pg`, one level
-// higher.
 lemma grow_root_at<K, V>(m0: &Model<(K, V), K, V>, m1: &Model<(K, V), K, V>, pg: *mut Leaf<K, V>, rb: usize, h: int)
     requires m0.root_rel(m1, pg, rb) && m0.nodes[0].h + 1 == h && (pg as usize & 1) == 0 && pg != null && node_at::<
         K,
@@ -22421,7 +21275,6 @@ lemma grow_root_at<K, V>(m0: &Model<(K, V), K, V>, m1: &Model<(K, V), K, V>, pg:
     m0.root_split_at_root(m1, pg, rb);
 }
 
-// A root push keeps block `keep`, no node and not the new root, out of the nodes.
 lemma root_apart<K, V>(
     m0: &Model<(K, V), K, V>,
     m1: &Model<(K, V), K, V>,
@@ -22446,7 +21299,6 @@ lemma root_apart<K, V>(
     }
 }
 
-// Of a model well formed but at leaf `p`: no node names `p` as its parent.
 lemma leaf_no_kid<K, V>(m: &Model<(K, V), K, V>, p: int, i: int)
     requires m.wf_over(p) && m.nodes[p].h == 0 && 0 <= i && i < m.nodes.len()
     ensures m.nodes[i].par != p
@@ -22461,7 +21313,6 @@ lemma leaf_no_kid<K, V>(m: &Model<(K, V), K, V>, p: int, i: int)
     }
 }
 
-// Where the node with an insert pending is a leaf, every link is in the model.
 lemma leaf_links<K, V>(w: Work<K, V>)
     requires w.m.wf_over(w.ex) && w.m.nodes[w.ex].h == 0
     requires forall i in 0..w.m.nodes.len() { mem_link::<K, V>(&w.m, i) || ex_stale::<K, V>(&w, i) }
@@ -22481,7 +21332,6 @@ lemma leaf_links<K, V>(w: Work<K, V>)
     }
 }
 
-// The parent of node `x` (not the root) of a model well formed but at `c`: a node one level up.
 lemma par_hs<K, V>(m: &Model<(K, V), K, V>, c: int, x: int)
     requires m.wf_over(c) && 0 < x && x < m.nodes.len()
     ensures 0 <= m.nodes[x].par && m.nodes[x].par < m.nodes.len() && m.nodes[m.nodes[x].par].h == m.nodes[x].h + 1
@@ -22494,8 +21344,6 @@ lemma par_hs<K, V>(m: &Model<(K, V), K, V>, c: int, x: int)
     m.up_of(x);
 }
 
-// The full path above `p[k]` (`path_at`) after a split of `c` = `p[k]`, which keeps it but `p[k + 1]`,
-// the next over-full node; and `q`, the parent of the path's top, where it has one.
 lemma path_step<K, V>(m0: &Model<(K, V), K, V>, m1: &Model<(K, V), K, V>, c: int, p: Seq<int>, k: int, d: int, q: int)
     requires 0 <= k && k < d && p.len() == d + 1 && p[k] == c && m0.nodes[c].h == k && 0 <= c && c < m0.nodes.len()
     requires m1.nodes.len() == m0.nodes.len() + 1
@@ -22522,19 +21370,16 @@ lemma path_step<K, V>(m0: &Model<(K, V), K, V>, m1: &Model<(K, V), K, V>, c: int
     }
 }
 
-// The edge bits of a leaf block `p` (not null, even): its address with the tag bit.
 lemma leaf_bits<K, V>(p: *mut Leaf<K, V>)
     requires (p as usize & 1) == 0 && p != null
     ensures p as usize < usize::MAX && node_at::<K, V>(p as usize + 1) == p && (p as usize + 1 & 1) == 1 && p as usize + 1 != 0
 {}
 
-// The edge bits of an internal node's block `p` (not null, even): its address.
 lemma in_bits<K, V>(p: *mut Leaf<K, V>)
     requires (p as usize & 1) == 0 && p != null
     ensures node_at::<K, V>(p as usize) == p && (p as usize & 1) == 0 && p as usize != 0
 {}
 
-// Node `w1.ci`, block `pn`, with the moved-up key `k` pending at `pi` before edge bits `eb`.
 lemma up_node<K, V>(w1: Work<K, V>, pn: *mut Leaf<K, V>, pi: int, k: (K, V), eb: usize)
     requires w1.ex == w1.ci && w1.ex2 == -1 && w1.exat == pi && 0 <= w1.ci && w1.ci < w1.m.nodes.len()
     requires w1.m.nodes[w1.ci].ptr == pn && w1.m.nodes[w1.ci].keys.len() == w1.m.nodes[w1.ci].len && 0 <= pi && pi < w1.m.nodes[w1.ci].len
@@ -22542,21 +21387,17 @@ lemma up_node<K, V>(w1: Work<K, V>, pn: *mut Leaf<K, V>, pi: int, k: (K, V), eb:
     ensures at_node::<K, V>(&w1, pn, pi, k) && at_edge::<K, V>(&w1, pi, eb)
 {}
 
-// The parts of `at_node`.
 lemma at_open<K, V>(w: Work<K, V>, c: *mut Leaf<K, V>, at: int, key: (K, V))
     requires at_node::<K, V>(&w, c, at, key)
     ensures w.ex == w.ci && w.exat == at && w.ex2 == -1 && w.m.nodes[w.ci].ptr == c && w.m.nodes[w.ci].keys.len() == w.m.nodes[w.ci].len
     ensures 0 <= at && at < w.m.nodes[w.ci].len && w.m.nodes[w.ci].keys[at] == key
 {}
 
-// The parts of `at_edge`.
 lemma edge_open<K, V>(w: Work<K, V>, at: int, eb: usize)
     requires at_edge::<K, V>(&w, at, eb)
     ensures w.m.nodes[w.ci].edge.len() == w.m.nodes[w.ci].len + 1 && w.m.nodes[w.ci].edge[at + 1] == eb
 {}
 
-// Split over-full internal node `c` (`w.ci`, its insert pending at `idx`: key `key`, edge `e` after it) into
-// spare `pr`: the change after, the key moved up pending in `c`'s parent before the new node's edge.
 fn split_up_in<K, V, A: Allocator>(
     w: Work<K, V>,
     c: *mut Leaf<K, V>,
@@ -22595,7 +21436,6 @@ fn split_up_in<K, V, A: Allocator>(
     par_node::<K, V>(&w.m, w.ci);
     let pn = c.parent();
     let pi = c.parent_idx() as u16;
-    // The spare is no node: their indexes are not negative.
     in_bits::<K, V>(pr);
     let rb = pr as usize;
     w.m.parent_of(w.ci);
@@ -22623,8 +21463,6 @@ fn split_up_in<K, V, A: Allocator>(
     return (w1, k2, v2, rb, pn, pi as usize);
 }
 
-// Split over-full leaf `c` (`w.ci`, its insert pending at `idx`: key `key`) into spare leaf block `pr`: the
-// change after, the key moved up pending in `c`'s parent before the new leaf's edge.
 fn split_up_leaf<K, V, A: Allocator>(
     w: Work<K, V>,
     c: *mut Leaf<K, V>,
@@ -22685,8 +21523,6 @@ fn split_up_leaf<K, V, A: Allocator>(
     return (w1, k2, v2, rb, pn, pi as usize);
 }
 
-// Of internal node `ci` of a model well formed but at `ci`, where `ci` has room: each child names its edge
-// (`kid_at`), and each node naming `ci` as its parent is the child at that edge.
 lemma kids_fit<K, V>(m: &Model<(K, V), K, V>, ci: int, at: int)
     requires m.wf_over(ci) && m.nodes[ci].h > 0 && m.nodes[ci].len <= CAPACITY as int && 0 <= at
     ensures m.model_wf() && forall j in at + 1..m.nodes[ci].len + 1 { kid_at::<K, V>(m, ci, j) }
@@ -22718,8 +21554,6 @@ lemma kids_fit<K, V>(m: &Model<(K, V), K, V>, ci: int, at: int)
     }
 }
 
-// Put the moved-up key, its value and edge `e` into internal node `c` (`w.ci`, the key pending at `at`),
-// which has room: every node's memory is its model's.
 fn fit_up<K, V, A: Allocator>(w: Work<K, V>, c: *mut Leaf<K, V>, at: usize, key: K, value: V, e: Edge<K, V, A>)
     requires w.m.wf_over(w.ci) && w.m.nodes[w.ci].ptr == c && w.m.nodes[w.ci].h > 0 && w.m.nodes[w.ci].len <= CAPACITY as int
     requires at_node::<K, V>(&w, c, at as int, (key, value)) && at_edge::<K, V>(&w, at as int, e.bits) && work_ok::<
@@ -22746,8 +21580,6 @@ fn fit_up<K, V, A: Allocator>(w: Work<K, V>, c: *mut Leaf<K, V>, at: usize, key:
     done_in::<K, V, A>(&w.m);
 }
 
-// The model `m1` after inserting `kv` at gap `idx` of full leaf `g` of `m0`: over-full at `g`, filled,
-// `gk_ins`, with `g`'s offset kept.
 lemma over_model<K, V>(m0: &Model<(K, V), K, V>, m1: &Model<(K, V), K, V>, g: int, idx: int, kv: (K, V))
     requires m0.model_wf() && m0.nodes[0].off == 0 && 0 <= g && g < m0.nodes.len() && m0.nodes[g].h == 0
     requires m0.nodes[g].len == CAPACITY as int && 0 <= idx && idx <= m0.nodes[g].len && m0.filled(-1)
@@ -22775,51 +21607,41 @@ lemma over_model<K, V>(m0: &Model<(K, V), K, V>, m1: &Model<(K, V), K, V>, g: in
     assert m0.anc(g, g, m0.nodes[g].h) && m1.nodes[g].off == m0.nodes[g].off by {};
 }
 
-// `kept_at` at every old node. Opaque: carried from a split to the facts it keeps (`kept_up`).
 @opaque
 spec fn kept_all<K, V>(m0: &Model<(K, V), K, V>, m1: &Model<(K, V), K, V>, c: int) bool {
     return forall x in 0..m0.nodes.len() { kept_at::<K, V>(m0, m1, c, x) };
 }
 
-// `kept_all` from its parts.
 lemma kept_all_in<K, V>(m0: &Model<(K, V), K, V>, m1: &Model<(K, V), K, V>, c: int)
     requires forall x in 0..m0.nodes.len() { kept_at::<K, V>(m0, m1, c, x) }
     ensures kept_all::<K, V>(m0, m1, c)
 {}
 
-// The parts of `kept_all`.
 lemma kept_all_out<K, V>(m0: &Model<(K, V), K, V>, m1: &Model<(K, V), K, V>, c: int)
     requires kept_all::<K, V>(m0, m1, c)
     ensures forall x in 0..m0.nodes.len() { kept_at::<K, V>(m0, m1, c, x) }
 {}
 
-// Whether model `m` is well formed and every node's memory is its model (`held_m`): a change done.
 spec fn done_ok<K, V, A: Allocator>(m: &Model<(K, V), K, V>) bool {
     return m.model_wf() && forall i in 0..m.nodes.len() { held_m::<K, V, A>(m, i) } && m.filled(-1);
 }
 
-// `done_ok` from its parts.
 lemma done_in<K, V, A: Allocator>(m: &Model<(K, V), K, V>)
     requires m.model_wf() && forall i in 0..m.nodes.len() { held_m::<K, V, A>(m, i) } && m.filled(-1)
     ensures done_ok::<K, V, A>(m)
 {}
 
-// The parts of `done_ok`.
 lemma done_out<K, V, A: Allocator>(m: &Model<(K, V), K, V>)
     requires done_ok::<K, V, A>(m)
     ensures m.model_wf() && forall i in 0..m.nodes.len() { held_m::<K, V, A>(m, i) } && m.filled(-1)
 {}
 
-// Whether every node of change `w` is a held block that knows its index, whose memory is its model but
-// for the pending inserts, and whose link is in the model or stale after the pending insert.
 spec fn work_ok<K, V, A: Allocator>(w: &Work<K, V>) bool {
     return pend_ok::<K, V, A>(w) && forall i in 0..w.m.nodes.len() { mem_ok::<K, V, A>(w, i) } && forall i in 0..w.m.nodes.len() {
         mem_link::<K, V>(&w.m, i) || ex_stale::<K, V>(w, i)
     } && w.m.filled(thin_of::<K, V>(&w.m, w.ci));
 }
 
-// The node of model `m` that may hold no key while node `ci` takes an insert: the root while its child
-// `ci` is over full, which a new root makes; else none. Opaque: `thin_def` reads it.
 @opaque
 spec fn thin_of<K, V>(m: &Model<(K, V), K, V>, ci: int) int {
     return if 0 < ci && ci < m.nodes.len() && ci < m.nodes.len() && m.nodes[ci].len == CAPACITY as int + 1 && m.nodes[ci].par == 0 {
@@ -22829,7 +21651,6 @@ spec fn thin_of<K, V>(m: &Model<(K, V), K, V>, ci: int) int {
     };
 }
 
-// `thin_of` by its cases.
 lemma thin_def<K, V>(m: &Model<(K, V), K, V>, ci: int)
     ensures thin_of::<K, V>(m, ci) == if 0 < ci && ci < m.nodes.len() && ci < m.nodes.len() && m.nodes[ci].len == CAPACITY as int + 1 && m.nodes[ci].par == 0 {
         0
@@ -22838,7 +21659,6 @@ lemma thin_def<K, V>(m: &Model<(K, V), K, V>, ci: int)
     }
 {}
 
-// `work_ok` from its parts.
 lemma work_in<K, V, A: Allocator>(w: Work<K, V>)
     requires pend_ok::<K, V, A>(&w)
     requires forall i in 0..w.m.nodes.len() { mem_ok::<K, V, A>(&w, i) }
@@ -22847,7 +21667,6 @@ lemma work_in<K, V, A: Allocator>(w: Work<K, V>)
     ensures work_ok::<K, V, A>(&w)
 {}
 
-// The parts of `work_ok`.
 lemma work_out<K, V, A: Allocator>(w: Work<K, V>)
     requires work_ok::<K, V, A>(&w)
     ensures pend_ok::<K, V, A>(&w)
@@ -22856,27 +21675,21 @@ lemma work_out<K, V, A: Allocator>(w: Work<K, V>)
     ensures w.m.filled(thin_of::<K, V>(&w.m, w.ci))
 {}
 
-// Whether `p[j]` for each `j` in `lo..hi` is a full node of height `j`, the parent of `p[j - 1]`
-// (`path_at`). Opaque: an insert's steps read it (`path_out`), its driver only carries it.
 @opaque
 spec fn path_ok<K, V>(m: &Model<(K, V), K, V>, p: Seq<int>, lo: int, hi: int) bool {
     return forall j in lo..hi { m.path_at(p, j) };
 }
 
-// `path_ok` from its parts.
 lemma path_in<K, V>(m: &Model<(K, V), K, V>, p: Seq<int>, lo: int, hi: int)
     requires forall j in lo..hi { m.path_at(p, j) }
     ensures path_ok::<K, V>(m, p, lo, hi)
 {}
 
-// The parts of `path_ok`.
 lemma path_out<K, V>(m: &Model<(K, V), K, V>, p: Seq<int>, lo: int, hi: int)
     requires path_ok::<K, V>(m, p, lo, hi)
     ensures forall j in lo..hi { m.path_at(p, j) }
 {}
 
-// The internal spares an insert up a full path of `d` nodes takes beyond one per level: one where the
-// path reaches the root, `height` levels up, which grows.
 spec fn grow_n(d: int, height: int) int {
     return if d == height {
         1
@@ -22885,33 +21698,26 @@ spec fn grow_n(d: int, height: int) int {
     };
 }
 
-// Whether node `w.ci` of change `w` is block `c` with an insert pending at `at`, of key `key`.
 spec fn at_node<K, V>(w: &Work<K, V>, c: *mut Leaf<K, V>, at: int, key: (K, V)) bool {
     return 0 <= w.ci && w.ci < w.m.nodes.len() && w.ex == w.ci && w.exat == at && w.ex2 == -1 && w.m.nodes[w.ci].ptr == c && w.m.nodes[w.ci].keys.len() == w.m.nodes[w.ci].len && 0 <= at && at < w.m.nodes[w.ci].len && w.m.nodes[w.ci].keys[at] == key;
 }
 
-// Whether internal node `w.ci` names edge bits `eb` after its pending key at `at`.
 spec fn at_edge<K, V>(w: &Work<K, V>, at: int, eb: usize) bool {
     return 0 <= w.ci && w.ci < w.m.nodes.len() && 0 <= at && w.m.nodes[w.ci].edge.len() == w.m.nodes[w.ci].len + 1 && at + 1 < w.m.nodes[w.ci].edge.len() && w.m.nodes[w.ci].edge[at + 1] == eb;
 }
 
-// Whether the root of model `m` is node 0, named by edge bits `rb`, of height `h`.
 spec fn root_at<K, V>(m: &Model<(K, V), K, V>, rb: usize, h: int) bool {
     return m.nodes.len() != 0 && m.nodes[0].ptr == node_at::<K, V>(rb) && rb != 0 && (rb & 1) == 1 == (m.nodes[0].h == 0) && m.nodes[0].h == h && m.nodes[0].par == -1;
 }
 
-// Whether the top of full path `p` (`d` nodes above its leaf) is the root, `height` levels up, or has a
-// parent with room.
 spec fn top_at<K, V>(m: &Model<(K, V), K, V>, p: Seq<int>, d: int, height: int) bool {
     return p.len() == d + 1 && 0 <= d && d <= height && 0 <= p[d] && p[d] < m.nodes.len() && (d == height ==> p[d] == 0) && (d < height ==> 0 <= m.nodes[p[d]].par && m.nodes[p[d]].par < m.nodes.len() && m.nodes[m.nodes[p[d]].par].h == d + 1 && m.nodes[m.nodes[p[d]].par].len < CAPACITY as int);
 }
 
-// Whether `m1` holds `m0`'s keys and root range.
 spec fn keys_kept<K, V>(m0: &Model<(K, V), K, V>, m1: &Model<(K, V), K, V>) bool {
     return m0.nodes.len() != 0 && m1.nodes.len() != 0 && m1.gk == m0.gk && m1.nodes[0].off == m0.nodes[0].off && m1.nodes[0].sz == m0.nodes[0].sz;
 }
 
-// The facts of a split of `c` (`m0` to `m1`) at what it keeps: the root and the path above `c` = `p[k]`.
 lemma kept_up<K, V>(
     m0: &Model<(K, V), K, V>,
     m1: &Model<(K, V), K, V>,
@@ -22945,13 +21751,11 @@ lemma kept_up<K, V>(
     assert kept_at::<K, V>(m0, m1, c, p[k + 1]) by {};
 }
 
-// The parent link of node `i`, in the model (`mem_link`), not the root's: its parent's block and edge.
 lemma par_node<K, V>(m: &Model<(K, V), K, V>, i: int)
     requires mem_link::<K, V>(m, i) && 0 <= m.nodes[i].par && m.nodes[i].par < m.nodes.len()
     ensures raw_parent(m.nodes[i].ptr) == m.nodes[m.nodes[i].par].ptr && raw_pidx(m.nodes[i].ptr) as int == m.nodes[i].pidx
 {}
 
-// Node `w.ci`, over-full with an insert pending, not the root: its link is in the model.
 lemma ci_link<K, V>(w: Work<K, V>)
     requires w.m.wf_over(w.ci) && w.ex == w.ci && 0 < w.ci
     requires forall i in 0..w.m.nodes.len() { mem_link::<K, V>(&w.m, i) || ex_stale::<K, V>(&w, i) }
@@ -22961,10 +21765,6 @@ lemma ci_link<K, V>(w: Work<K, V>)
     assert mem_link::<K, V>(&w.m, w.ci) || ex_stale::<K, V>(&w, w.ci) by {};
 }
 
-// The first split of an insert into full leaf `c` (`w.ci` = `p[0]`, the pending key `key` at `idx`), into
-// spare leaf block `pr`, below a full path of `d` nodes that does not reach the root: the change after,
-// at the next node of the path (`p[1]`), its block, the moved-up key and value, the new edge's bits and
-// the pending key's index.
 fn up_leaf<K, V, A: Allocator>(
     w: Work<K, V>,
     c: *mut Leaf<K, V>,
@@ -23007,8 +21807,6 @@ fn up_leaf<K, V, A: Allocator>(
     return (w1, k1, v1, e1, pn, pi);
 }
 
-// A split of over-full internal node `c` (`w.ci` = `p[k]`, the pending key `key` at `at` before edge bits
-// `eb`) into spare `pr`, inside a full path of `d` nodes: the change after, at `p[k + 1]`, as `up_leaf` (`up_inner`).
 fn up_inner<K, V, A: Allocator>(
     w: Work<K, V>,
     c: *mut Leaf<K, V>,
@@ -23058,7 +21856,6 @@ fn up_inner<K, V, A: Allocator>(
     return (w1, k1, v1, e1, pn, pi);
 }
 
-// A split of `c` (not the root) keeps the root and the keys.
 lemma root_keep<K, V>(m0: &Model<(K, V), K, V>, m1: &Model<(K, V), K, V>, c: int, rb: usize, h: int)
     requires split_kept::<K, V>(m0, m1, c) && kept_all::<K, V>(m0, m1, c) && root_at::<K, V>(m0, rb, h) && 0 < c
     ensures root_at::<K, V>(m1, rb, h) && keys_kept::<K, V>(m0, m1)
@@ -23067,9 +21864,6 @@ lemma root_keep<K, V>(m0: &Model<(K, V), K, V>, m1: &Model<(K, V), K, V>, c: int
     assert kept_at::<K, V>(m0, m1, c, 0) by {};
 }
 
-// The last split of an insert up a full path of `d` nodes (`d` > 0) that stops below the root: over-full
-// internal node `c` (`w.ci` = `p[d]`) into spare `pr`, then the moved-up key into its parent, which has
-// room. Every node's memory is its model's after.
 fn up_last<K, V, A: Allocator>(
     w: Work<K, V>,
     c: *mut Leaf<K, V>,
@@ -23104,8 +21898,6 @@ fn up_last<K, V, A: Allocator>(
     return w1;
 }
 
-// The only split of an insert into full leaf `c` (`w.ci`, not the root) whose parent has room: into spare
-// leaf block `pr`, then the moved-up key into the parent (`up_last`).
 fn up_last_leaf<K, V, A: Allocator>(
     w: Work<K, V>,
     c: *mut Leaf<K, V>,
@@ -23140,8 +21932,6 @@ fn up_last_leaf<K, V, A: Allocator>(
     return w1;
 }
 
-// Grow over-full root `c` (`w.ci` = 0, height `height`, edge bits `rb`) under spare `pg`: the change after,
-// the old root over-full at the last index with its keys and edges, the root `pg`, spare `pr` still no node.
 fn root_grow<K, V, A: Allocator>(
     w: Work<K, V>,
     c: *mut Leaf<K, V>,
@@ -23182,8 +21972,6 @@ fn root_grow<K, V, A: Allocator>(
     return wg;
 }
 
-// The last split of an insert up a full path that reaches the root: grow over-full internal root `c` (`w.ci`
-// = 0, edge bits `rb`) under spare `pg`, split it into spare `pr`, then the moved-up key into the new root.
 fn up_root<K, V, A: Allocator>(
     w: Work<K, V>,
     c: *mut Leaf<K, V>,
@@ -23224,8 +22012,6 @@ fn up_root<K, V, A: Allocator>(
     return w1;
 }
 
-// An insert into full leaf `c` that is the root (`w.ci` = 0, edge bits `rb`): grow under spare `pg`, split
-// the leaf into spare leaf block `pr`, then the moved-up key into the new root.
 fn up_root_leaf<K, V, A: Allocator>(
     w: Work<K, V>,
     c: *mut Leaf<K, V>,
@@ -23265,19 +22051,12 @@ fn up_root_leaf<K, V, A: Allocator>(
     return w1;
 }
 
-// The most spares an insert takes: one per level split and one for a new root. A tree of 63 levels
-// holds that many full nodes on a path only beyond any count of keys a `usize` gives with the splits an
-// insert makes; the model does not bound the height, so `insert_full` checks it.
 const SPARES: usize = 64;
 
-// The spare blocks of an insert (`spare_arr`), as a sequence.
 struct Spares<K, V> {
     ghost s: Seq<*mut Leaf<K, V>>,
 }
 
-// The spare blocks an insert's splits take, from `alloc`, into `a`: a leaf's block, then `k` internal
-// nodes' blocks (`spare_k`), as the returned sequence; each another and none a node of change `w`, whose
-// blocks and memory stay.
 fn spare_arr<K, V, A: Allocator>(alloc: &mut A, a: &mut [*mut Leaf<K, V>; SPARES], k: usize, w: Work<K, V>) Spares<K, V>
     requires k < SPARES && forall i in 0..w.m.nodes.len() { held_m::<K, V, A>(&w.m, i) }
     ensures forall i in 0..w.m.nodes.len() { held_m::<K, V, A>(&w.m, i) }
@@ -23321,27 +22100,21 @@ fn spare_arr<K, V, A: Allocator>(alloc: &mut A, a: &mut [*mut Leaf<K, V>; SPARES
     return sp;
 }
 
-// Whether model `m` is well formed but for over-full node `c` (`wf_over`). Opaque: the driver of an insert
-// carries it between steps (`step_ok`), which read it (`wf_out`).
 @opaque
 spec fn wf_at<K, V>(m: &Model<(K, V), K, V>, c: int) bool {
     return m.wf_over(c);
 }
 
-// `wf_at` from `wf_over`.
 lemma wf_in<K, V>(m: &Model<(K, V), K, V>, c: int)
     requires m.wf_over(c)
     ensures wf_at::<K, V>(m, c)
 {}
 
-// `wf_over` from `wf_at`.
 lemma wf_out<K, V>(m: &Model<(K, V), K, V>, c: int)
     requires wf_at::<K, V>(m, c)
     ensures m.wf_over(c)
 {}
 
-// Whether change `w` is at level `k` of an insert up full path `pt` of `d` nodes (root height `height`,
-// edge bits `rb`): over-full internal node `c` = `p[k]`, its pending key `key` at `at` before edge bits `eb`.
 spec fn step_ok<K, V, A: Allocator>(
     w: &Work<K, V>,
     c: *mut Leaf<K, V>,
@@ -23363,7 +22136,6 @@ spec fn step_ok<K, V, A: Allocator>(
     >(&w.m, pt.p, d, height) && root_at::<K, V>(&w.m, rb, height);
 }
 
-// `step_ok` from its parts.
 lemma step_in<K, V, A: Allocator>(
     w: &Work<K, V>,
     c: *mut Leaf<K, V>,
@@ -23386,7 +22158,6 @@ lemma step_in<K, V, A: Allocator>(
     ensures step_ok::<K, V, A>(w, c, at, key, eb, pt, k, d, height, rb)
 {}
 
-// The parts of `step_ok`.
 lemma step_out<K, V, A: Allocator>(
     w: &Work<K, V>,
     c: *mut Leaf<K, V>,
@@ -23409,10 +22180,6 @@ lemma step_out<K, V, A: Allocator>(
     >(&w.m, pt.p, d, height) && root_at::<K, V>(&w.m, rb, height)
 {}
 
-// The steps of an insert up a full path `pt` of `d` nodes from over-full internal node `c` (`w.ci` = `p[k]`,
-// its pending key `key` at `at` before edge bits `eb`), with spares `sv` (`spare_arr`, as `sp`): `sv[j]` splits
-// level `j`, `sv[d + 1]` grows the root where the path reaches it, `height` levels up (edge bits `rb`).
-// The change after, every node's memory its model's; the root's edge bits and height.
 fn up_from<K, V, A: Allocator>(
     w: Work<K, V>,
     c: *mut Leaf<K, V>,
@@ -23471,7 +22238,6 @@ fn up_from<K, V, A: Allocator>(
     return (wr, rr, hr);
 }
 
-// The path facts from level `lo` on (`lo` >= 1) after node `g`, a leaf, changed its key count.
 lemma path_keep<K, V>(m0: &Model<(K, V), K, V>, m1: &Model<(K, V), K, V>, t: Seq<int>, lo: int, hi: int, g: int)
     requires 1 <= lo && m0.same_shape(m1) && 0 <= g && g < m0.nodes.len() && m0.nodes[g].h == 0 && forall i in 0..m0.nodes.len() {
         i == g || m1.nodes[i].len == m0.nodes[i].len
@@ -23492,7 +22258,6 @@ lemma path_keep<K, V>(m0: &Model<(K, V), K, V>, m1: &Model<(K, V), K, V>, t: Seq
     }
 }
 
-// The top facts of full path `p` (`top_at`) after node `g`, a leaf, changed its keys and count.
 lemma top_keep<K, V>(m0: &Model<(K, V), K, V>, m1: &Model<(K, V), K, V>, p: Seq<int>, d: int, height: int, g: int)
     requires top_at::<K, V>(m0, p, d, height) && m0.same_shape(m1)
     requires 0 <= g && g < m0.nodes.len() && m0.nodes[g].h == 0
@@ -23507,9 +22272,6 @@ lemma top_keep<K, V>(m0: &Model<(K, V), K, V>, m1: &Model<(K, V), K, V>, p: Seq<
     }
 }
 
-// The steps of an insert at gap `idx` of over-full leaf `leaf` (`w.ci`) up full path `pt` of `d` nodes, with
-// spares `sv` (`spare_arr`, as `sp`): `sv[0]` splits the leaf, `sv[j]` level `j`, `sv[d + 1]` grows the root
-// where the path reaches it. The change after, every node's memory its model's; the root's edge bits and height.
 fn insert_steps<K, V, A: Allocator>(
     w: Work<K, V>,
     leaf: *mut Leaf<K, V>,
@@ -23568,7 +22330,6 @@ fn insert_steps<K, V, A: Allocator>(
     return (wr, rr, hr);
 }
 
-// Pure ghost setup for `insert_over`: turns the inserted over-full model `w` into the preconditions of `insert_steps`.
 lemma over_prep<K, V, A: Allocator>(
     w0: Work<K, V>,
     w: Work<K, V>,
@@ -23627,9 +22388,6 @@ lemma over_prep<K, V, A: Allocator>(
     w0.m.same_shape_at(&w.m, g);
 }
 
-// The insert of `insert_work` once its spares are taken (`spare_arr`, `sv` as `sp`) for full path `pt` of
-// `d` nodes (`full_path_w`): the change over-full at the leaf (`over_model`), then its splits
-// (`insert_steps`).
 fn insert_over<K, V, A: Allocator>(
     w0: Work<K, V>,
     leaf: *mut Leaf<K, V>,
@@ -23690,10 +22448,6 @@ fn insert_over<K, V, A: Allocator>(
     return (wr, rr, hr);
 }
 
-// Insert `key` and `value` at gap `idx` of full leaf `leaf` = `w0.ci` of the map's model `w0.m` (root edge
-// bits `rb`, height `height`): split it and the full nodes above it (`full_path_w`) into the spare blocks
-// `spare_arr` takes first, and grow the root where they reach it. The change after, every node's memory
-// its model's, one key more; the root's edge bits and height.
 fn insert_work<K, V, A: Allocator>(
     w0: Work<K, V>,
     alloc: &mut A,
@@ -23736,43 +22490,34 @@ fn insert_work<K, V, A: Allocator>(
     return insert_over::<K, V, A>(w0, leaf, &mut sv, sp, idx, key, value, pt, d, height, rb);
 }
 
-// A removal's state: the model, and the node a removal may leave without a key (`filled`), or -1.
 struct Rem<K, V> {
     ghost m: Model<(K, V), K, V>,
     ghost z: int,
-    ghost ci: int, // the node a step changes
-    ghost cx: int, // the other nodes it changes, for `close_steal_leaf`
+    ghost ci: int,
+    ghost cx: int,
     ghost cy: int,
-    ghost gf: int, // tracked leaf gap's model index, for `retain`
-    ghost gp: int, // tracked leaf gap's rank
+    ghost gf: int,
+    ghost gp: int,
 }
 
-// Whether leaf `gl` (model index `gf`) at slot `gi` is a leaf gap of model `m` at rank `p`.
 spec fn leaf_gap<K, V>(m: &Model<(K, V), K, V>, gf: int, gl: *mut Leaf<K, V>, gi: int, p: int) bool {
     return 0 <= gf && gf < m.nodes.len() && m.nodes[gf].ptr == gl && m.nodes[gf].h == 0 && 0 <= gi && gi <= m.nodes[gf].len && m.nodes[gf].off + gi == p;
 }
 
-// Whether every node of removal state `w` is its model's held block, and every node but `w.z` holds a key.
 spec fn rm_ok<K, V, A: Allocator>(w: &Rem<K, V>) bool {
     return w.m.model_wf() && forall i in 0..w.m.nodes.len() { held_m::<K, V, A>(&w.m, i) } && w.m.filled(w.z);
 }
 
-// The parts of `rm_ok`.
 lemma rm_out<K, V, A: Allocator>(w: &Rem<K, V>)
     requires rm_ok::<K, V, A>(w)
     ensures w.m.model_wf() && forall i in 0..w.m.nodes.len() { held_m::<K, V, A>(&w.m, i) } && w.m.filled(w.z)
 {}
 
-// `rm_ok` from its parts.
 lemma rm_in<K, V, A: Allocator>(w: &Rem<K, V>)
     requires w.m.model_wf() && forall i in 0..w.m.nodes.len() { held_m::<K, V, A>(&w.m, i) } && w.m.filled(w.z)
     ensures rm_ok::<K, V, A>(w)
 {}
 
-// Remove pair `idx` of node `node` (`w.ci`), of height `h`, from removal state `w` (std's `remove_kv`): an
-// internal pair swaps with its successor (`swap_succ`), which then leaves its leaf (`rem_leaf`); the tree
-// rebalances from that leaf (`rebalance_w`). The pair, the state after, the root's edge and height, and the
-// updated leaf gap `(gl, gi)`.
 fn remove_work<K, V, A: Allocator>(
     w: Rem<K, V>,
     alloc: &mut A,
@@ -23910,7 +22655,6 @@ lemma del_other_nodes<K, V>(m0: &Model<(K, V), K, V>, m1: &Model<(K, V), K, V>, 
     }
 }
 
-// Pair `p` and its next one swapped, then the next one gone: pair `p` gone.
 lemma del_swap<T>(s: Seq<T>, p: int)
     requires 0 <= p && p + 1 < s.len()
     ensures del::<T>(s.update(p, s[p + 1]).update(p + 1, s[p]), p + 1) == del::<T>(s, p)
@@ -23924,8 +22668,6 @@ lemma del_swap<T>(s: Seq<T>, p: int)
     } by {};
 }
 
-// Swap pair `idx` of internal node `node` (`w.ci`) with its successor, the first pair of leaf `leaf`, the
-// leftmost leaf right of it (std's `remove_kv`): the map's pairs at the two ranks change places.
 fn swap_succ<K, V, A: Allocator>(w: Rem<K, V>, node: *mut Leaf<K, V>, idx: usize, leaf: *mut Leaf<K, V>) Rem<K, V>
     requires rm_ok::<K, V, A>(&w) && w.z == -1 && 0 <= w.ci && w.ci < w.m.nodes.len() && w.m.nodes[w.ci].ptr == node && w.m.nodes[w.ci].h > 0
     requires idx as int < w.m.nodes[w.ci].len
@@ -24019,8 +22761,6 @@ fn swap_succ<K, V, A: Allocator>(w: Rem<K, V>, node: *mut Leaf<K, V>, idx: usize
     return w1;
 }
 
-// Take the key and value at slot `j` of leaf `leaf` (node `w.ci`) out of removal state `w` (`remove_fit`): the
-// pairs without the one at its rank, the same nodes and links. The leaf may then hold no key (the state's `z`).
 fn rem_leaf<K, V, A: Allocator>(w: Rem<K, V>, leaf: *mut Leaf<K, V>, j: usize) (K, V, Rem<K, V>)
     requires rm_ok::<K, V, A>(&w) && w.z == -1 && w.m.nodes[0].off == 0
     requires 0 <= w.ci && w.ci < w.m.nodes.len() && w.m.nodes[w.ci].ptr == leaf && w.m.nodes[w.ci].h == 0 && j as int < w.m.nodes[w.ci].len
@@ -24085,8 +22825,6 @@ fn rem_leaf<K, V, A: Allocator>(w: Rem<K, V>, leaf: *mut Leaf<K, V>, j: usize) (
     return (k, v, w1);
 }
 
-// A step's adoption state: model `m`, whose parent links are its memory's but for those of the children
-// of node `c1` from an edge index on (`ad_st`) below `hi1`, and of the children `lo2..hi2` of node `c2`.
 struct Ad<K, V> {
     ghost m: Model<(K, V), K, V>,
     ghost c1: int,
@@ -24096,21 +22834,17 @@ struct Ad<K, V> {
     ghost hi2: int,
 }
 
-// Whether node `i`'s parent link may differ from model `w.m`'s: a child of `w.c1` at `lo..w.hi1`, or of
-// `w.c2` at `w.lo2..w.hi2`.
 spec fn ad_st<K, V>(w: &Ad<K, V>, i: int, lo: int) bool {
     let m = &w.m;
     return 0 <= i && i < m.nodes.len() && i < m.nodes.len() && (m.nodes[i].par == w.c1 && lo <= m.nodes[i].pidx && m.nodes[i].pidx < w.hi1 || m.nodes[i].par == w.c2 && w.lo2 <= m.nodes[i].pidx && m.nodes[i].pidx < w.hi2);
 }
 
-// The second group of `w`'s stale links (`ad_st`) as the first of `w2`, once `w`'s first group is done.
 lemma ad_next<K, V>(w: &Ad<K, V>, w2: &Ad<K, V>)
     requires w2.m == w.m && w2.c1 == w.c2 && w2.hi1 == w.hi2 && w2.lo2 >= w2.hi2
     requires forall i in 0..w.m.nodes.len() { mem_link::<K, V>(&w.m, i) || ad_st::<K, V>(w, i, w.hi1) }
     ensures forall i in 0..w2.m.nodes.len() { mem_link::<K, V>(&w2.m, i) || ad_st::<K, V>(w2, i, w.lo2) }
 {}
 
-// No stale link left: every link `w`'s model's.
 lemma ad_done<K, V>(w: &Ad<K, V>)
     requires w.lo2 >= w.hi2 && forall i in 0..w.m.nodes.len() {
         mem_link::<K, V>(&w.m, i) || ad_st::<K, V>(w, i, w.hi1)
@@ -24118,8 +22852,6 @@ lemma ad_done<K, V>(w: &Ad<K, V>)
     ensures forall i in 0..w.m.nodes.len() { mem_link::<K, V>(&w.m, i) }
 {}
 
-// Point children `lo..hi` of internal node `c` (`w.c1`) at `c`: each one's parent link becomes its model's,
-// and only those of `w.c2`'s children `w.lo2..w.hi2` may still differ.
 fn adopt_ad<K, V, A: Allocator>(w: &Ad<K, V>, c: *mut Leaf<K, V>, lo: usize, hi: usize)
     requires 0 <= w.c1 && w.c1 < w.m.nodes.len() && w.m.nodes[w.c1].ptr == c && w.m.nodes[w.c1].h > 0 && w.c1 != w.c2
     requires lo <= hi && hi as int == w.hi1 && w.hi1 <= w.m.nodes[w.c1].len + 1 && w.m.nodes[w.c1].len <= CAPACITY as int
@@ -24166,8 +22898,6 @@ fn adopt_ad<K, V, A: Allocator>(w: &Ad<K, V>, c: *mut Leaf<K, V>, lo: usize, hi:
     }
 }
 
-// Node `i` of `m1`, with `m0`'s node, height, key count, pairs and edges: held and its memory its model's
-// as in `m0`.
 lemma body_same<K, V, A: Allocator>(m0: &Model<(K, V), K, V>, m1: &Model<(K, V), K, V>, i: int)
     requires 0 <= i && i < m0.nodes.len() && m1.nodes.len() == m0.nodes.len()
     requires m1.nodes[i].ptr == m0.nodes[i].ptr && m1.nodes[i].h == m0.nodes[i].h && m1.nodes[i].len == m0.nodes[i].len && m1.nodes[i].keys == m0.nodes[i].keys && m1.nodes[i].edge == m0.nodes[i].edge
@@ -24175,7 +22905,6 @@ lemma body_same<K, V, A: Allocator>(m0: &Model<(K, V), K, V>, m1: &Model<(K, V),
     ensures mem_body::<K, V, A>(m1, i)
 {}
 
-// Node `i`'s parent link of `m1`, with `m0`'s nodes and `i`'s parent and edge index: as in `m0`.
 lemma link_same<K, V>(m0: &Model<(K, V), K, V>, m1: &Model<(K, V), K, V>, i: int)
     requires 0 <= i && i < m0.nodes.len() && m0.same_ptrs(m1)
     requires m1.nodes[i].par == m0.nodes[i].par && m1.nodes[i].pidx == m0.nodes[i].pidx && mem_link::<K, V>(m0, i)
@@ -24185,8 +22914,6 @@ lemma link_same<K, V>(m0: &Model<(K, V), K, V>, m1: &Model<(K, V), K, V>, i: int
     m0.mparent_same(m1, m0.nodes[i].par);
 }
 
-// Every node of `m1` held and its memory its model's, from its memory facts and the held nodes of `m0`, a
-// model of the same nodes and heights.
 lemma bodies_after_steal<K, V, A: Allocator>(m0: &Model<(K, V), K, V>, m1: &Model<(K, V), K, V>, x: int, y: int, z: int)
     requires m0.same_ptrs_hs(m1)
     requires forall i in 0..m0.nodes.len() { i == x || i == y || i == z || mem_held::<K, V, A>(m0, i) }
@@ -24206,8 +22933,6 @@ lemma bodies_after_steal<K, V, A: Allocator>(m0: &Model<(K, V), K, V>, m1: &Mode
     }
 }
 
-// Every node's parent link of `ad.m` its memory's or one `ad` names (`ad_st`), from the others' and nodes
-// `x`, `y` and `z`'s.
 lemma links_after_steal<K, V>(ad: &Ad<K, V>, x: int, y: int, z: int)
     requires forall i in 0..ad.m.nodes.len() {
         i == x || i == y || i == z || mem_link::<K, V>(&ad.m, i) || ad_st::<K, V>(ad, i, 0)
@@ -24216,7 +22941,6 @@ lemma links_after_steal<K, V>(ad: &Ad<K, V>, x: int, y: int, z: int)
     ensures forall i in 0..ad.m.nodes.len() { mem_link::<K, V>(&ad.m, i) || ad_st::<K, V>(ad, i, 0) }
 {}
 
-// `ird_mems`'s parent link at node `i`.
 lemma ird_link_at<K, V>(m0: &Model<(K, V), K, V>, ad: &Ad<K, V>, p: int, k: int, a: int, right: bool, i: int)
     requires m0.ird_rel(&ad.m, p, k, a) && m0.ird_ups(&ad.m, p, k, a) && 0 <= p && p < m0.nodes.len() && m0.nodes[p].h > 1 && 0 <= k && k + 1 < m0.nodes[p].ch.len()
     requires right ==> a == m0.nodes[m0.nodes[p].ch[k]].len + 1
@@ -24237,7 +22961,6 @@ lemma ird_link_at<K, V>(m0: &Model<(K, V), K, V>, ad: &Ad<K, V>, p: int, k: int,
     }
 }
 
-// `ird_mems` at node `i`.
 lemma ird_mem_at<K, V, A: Allocator>(
     m0: &Model<(K, V), K, V>,
     ad: &Ad<K, V>,
@@ -24265,8 +22988,6 @@ lemma ird_mem_at<K, V, A: Allocator>(
     body_same::<K, V, A>(m0, m1, i);
 }
 
-// The nodes but `l`, `r` and `p` (`w.m`'s `ird_rel` children `k` and `k + 1` of `p`) after a steal: held, their
-// memory the model `ad.m`'s, and their parent links but those `ad` names (`ad_st`).
 lemma ird_mems<K, V, A: Allocator>(
     m0: &Model<(K, V), K, V>,
     ad: &Ad<K, V>,
@@ -24309,8 +23030,6 @@ lemma ird_mems<K, V, A: Allocator>(
     }
 }
 
-// Every node but `x`, `y` and `z` of `m1`, with `m0`'s nodes, heights, edges and parents, and its slots but
-// at those: its block, memory and link as in `m0`.
 lemma mem_other_after_steal<K, V, A: Allocator>(
     m0: &Model<(K, V), K, V>,
     m1: &Model<(K, V), K, V>,
@@ -24356,8 +23075,6 @@ lemma mem_other_after_steal<K, V, A: Allocator>(
     }
 }
 
-// Nodes `x`, `y` and `z` of `m1` with their block, memory and link, and every other node with them: every
-// node is its model.
 lemma held_after_steal<K, V, A: Allocator>(m1: &Model<(K, V), K, V>, x: int, y: int, z: int)
     requires 0 <= x && x < m1.nodes.len() && 0 <= y && y < m1.nodes.len() && 0 <= z && z < m1.nodes.len()
     requires forall i in 0..m1.nodes.len() {
@@ -24376,8 +23093,6 @@ lemma held_after_steal<K, V, A: Allocator>(m1: &Model<(K, V), K, V>, x: int, y: 
     work_map::<K, V, A>(m1);
 }
 
-// The parts of the run `lk`, `x`, `rk` cut at `a < lk.len()`: the first `a` of `lk`, `lk`'s element `a`, the
-// rest.
 lemma pk_cut_lo<T>(lk: Seq<T>, x: T, rk: Seq<T>, s: Seq<T>, a: int)
     requires s == lk.push(x).concat(rk) && 0 <= a && a < lk.len()
     ensures s.take(a) == lk.take(a) && s[a] == lk[a] && s.skip(a + 1) == lk.skip(a + 1).push(x).concat(rk)
@@ -24399,8 +23114,6 @@ lemma pk_cut_lo<T>(lk: Seq<T>, x: T, rk: Seq<T>, s: Seq<T>, a: int)
     };
 }
 
-// The parts of the run `lk`, `x`, `rk` cut at `lk.len() + 1`, with `rk` not empty: `lk` and `x`, `rk`'s first,
-// the rest of `rk`.
 lemma pk_cut_hi<T>(lk: Seq<T>, x: T, rk: Seq<T>, s: Seq<T>)
     requires s == lk.push(x).concat(rk) && rk.len() > 0
     ensures s.take(lk.len() + 1) == lk.push(x) && s[lk.len() + 1] == rk[0] && s.skip(lk.len() + 2) == rk.skip(1)
@@ -24411,7 +23124,6 @@ lemma pk_cut_hi<T>(lk: Seq<T>, x: T, rk: Seq<T>, s: Seq<T>)
     assert forall q in 0..rk.len() - 1 { s.skip(n + 2)[q] == s[n + 1 + (q + 1)] && rk.skip(1)[q] == rk[q + 1] } by {};
 }
 
-// Every node's links (`links_ok`) of a model whose nodes are held.
 lemma held_links<K, V, A: Allocator>(m: &Model<(K, V), K, V>)
     requires forall i in 0..m.nodes.len() { held_m::<K, V, A>(m, i) }
     ensures links_ok::<K, V>(m) && forall i in 0..m.nodes.len() { held_m::<K, V, A>(m, i) }
@@ -24439,7 +23151,6 @@ lemma held_links<K, V, A: Allocator>(m: &Model<(K, V), K, V>)
     links_intro::<K, V>(m);
 }
 
-// No node of a model of held blocks but `x` is `x`'s: each knows its index.
 lemma nodes_apart<K, V>(m: &Model<(K, V), K, V>, x: int)
     requires links_ok::<K, V>(m) && 0 <= x && x < m.nodes.len()
     ensures forall i in 0..m.nodes.len() { i == x || m.nodes[i].ptr != m.nodes[x].ptr }
@@ -24450,7 +23161,6 @@ lemma nodes_apart<K, V>(m: &Model<(K, V), K, V>, x: int)
     };
 }
 
-// Internal node `q`'s live edge bits: its model's.
 lemma edges_link<K, V>(m: &Model<(K, V), K, V>, q: int)
     requires links_ok::<K, V>(m) && 0 <= q && q < m.nodes.len() && m.nodes[q].h > 0
     ensures m.nodes[q].edge.len() <= CAPACITY as int + 1 && bits_of::<K, V>(
@@ -24461,7 +23171,6 @@ lemma edges_link<K, V>(m: &Model<(K, V), K, V>, q: int)
     assert link_mem::<K, V>(m, q) by {};
 }
 
-// Node `q`'s length, pairs and, above the leaves, its edge bits are those of `m`.
 lemma node_link<K, V>(m: &Model<(K, V), K, V>, q: int)
     requires links_ok::<K, V>(m) && m.model_wf() && 0 <= q && q < m.nodes.len()
     ensures raw_len(m.nodes[q].ptr) as int == m.nodes[q].len && node_kvs::<K, V>(m.nodes[q].ptr) == m.nodes[q].keys
@@ -24482,8 +23191,6 @@ lemma kvs_link<K, V>(m: &Model<(K, V), K, V>, q: int)
     kvs_is::<K, V>(m.nodes[q].ptr, slot_keys::<K, V>(m.nodes[q].ptr), slot_vals::<K, V>(m.nodes[q].ptr), m.nodes[q].len);
 }
 
-// The facts of children `li` and `ri` (`k` and `k + 1`) of node `pi` (`p`) that a move between them reads:
-// distinct blocks, their lengths, `p`'s edges to them, and no other node is one of them.
 lemma pair_nodes<K, V>(m: &Model<(K, V), K, V>, pi: int, k: int, li: int, ri: int, p: *mut Leaf<K, V>)
     requires m.model_wf() && links_ok::<K, V>(m) && 0 <= pi && pi < m.nodes.len() && m.nodes[pi].ptr == p && m.nodes[pi].h > 0
     requires 0 <= k && k < m.nodes[pi].len && k + 1 < m.nodes[pi].ch.len() && li == m.nodes[pi].ch[k] && ri == m.nodes[pi].ch[k + 1]
@@ -24511,7 +23218,6 @@ lemma pair_nodes<K, V>(m: &Model<(K, V), K, V>, pi: int, k: int, li: int, ri: in
     nodes_apart_triple::<K, V>(m, li, ri, pi);
 }
 
-// No node of a model of held blocks but `x`, `y` and `z` is one of theirs.
 lemma nodes_apart_triple<K, V>(m: &Model<(K, V), K, V>, x: int, y: int, z: int)
     requires links_ok::<K, V>(m) && 0 <= x && x < m.nodes.len() && 0 <= y && y < m.nodes.len() && 0 <= z && z < m.nodes.len()
     ensures forall i in 0..m.nodes.len() {
@@ -24523,8 +23229,6 @@ lemma nodes_apart_triple<K, V>(m: &Model<(K, V), K, V>, x: int, y: int, z: int)
     nodes_apart::<K, V>(m, z);
 }
 
-// The memory of that move (`steal_right_kv`, `steal_left_kv`): `l` takes the first `a` keys of the pair's
-// run, `p` key `a`, `r` the rest.
 fn steal_lf_mem<K, V, A: Allocator>(w: Rem<K, V>, p: *mut Leaf<K, V>, k: usize, right: bool, c: usize)
     requires w.m.model_wf() && forall i in 0..w.m.nodes.len() { held_m::<K, V, A>(&w.m, i) }
     requires in_pair::<K, V>(&w, k as int, right, c as int) && w.m.nodes[w.ci].h == 1 && w.m.nodes[w.ci].ptr == p
@@ -24587,20 +23291,16 @@ fn steal_lf_mem<K, V, A: Allocator>(w: Rem<K, V>, p: *mut Leaf<K, V>, k: usize, 
     }
 }
 
-// Two sequences equal to a third: equal.
 lemma seq_tr<T>(x: Seq<T>, y: Seq<T>, z: Seq<T>)
     requires x == z && y == z
     ensures x == y
 {}
 
-// The bits of the first `n1 == n2` edges of `s`: `x` either way.
 lemma bits_n<K, V>(s: Seq<Edge<K, V, Global>>, n1: int, n2: int, x: Seq<usize>)
     requires n1 == n2 && 0 <= n1 && n1 <= s.len() && bits_of::<K, V>(s, n1) == x
     ensures bits_of::<K, V>(s, n2) == x
 {}
 
-// The edges of runs `el` and `er` (`ed`) after one edge moves from `er` onto `el` (`right`) or `el.len() - (a + 1)`
-// edges move from `el` onto `er`, as `steal_in_op` gives them (`nl`, `nr`): its cut after `a + 1`.
 lemma in_eseq<T>(el: Seq<T>, er: Seq<T>, ed: Seq<T>, a: int, right: bool, nl: Seq<T>, nr: Seq<T>)
     requires ed == el.concat(er)
     requires right ==> er.len() > 0 && a + 1 == el.len() + 1 && nl == el.push(er[0]) && nr == er.skip(1)
@@ -24616,9 +23316,6 @@ lemma in_eseq<T>(el: Seq<T>, er: Seq<T>, ed: Seq<T>, a: int, right: bool, nl: Se
     }
 }
 
-// The parts of the run `lk`, `x`, `rk` (`s`) after one key moves from `rk` onto `lk` (`right`) or keys move
-// from `lk` onto `rk`, as `steal_lf_mem` gives them (`nl`, `nr`, and `np` for parent pairs `pr` with `x` at
-// `k`): its cut at `a`.
 lemma lf_seq<T>(
     lk: Seq<T>,
     x: T,
@@ -24650,7 +23347,6 @@ lemma lf_seq<T>(
     }
 }
 
-// The cut of that move: `l`'s keys after it.
 spec fn lf_cut<K, V>(w: &Rem<K, V>, right: bool, c: int) int {
     if w.cx < 0 || w.cx >= w.m.nodes.len() {
         return 0;
@@ -24662,7 +23358,6 @@ spec fn lf_cut<K, V>(w: &Rem<K, V>, right: bool, c: int) int {
     };
 }
 
-// `rm_ok`'s every-node-filled part.
 lemma rm_fill<K, V, A: Allocator>(w: &Rem<K, V>)
     requires rm_ok::<K, V, A>(w)
     ensures rm_ok::<K, V, A>(w) && w.m.filled(w.z)
@@ -24670,8 +23365,6 @@ lemma rm_fill<K, V, A: Allocator>(w: &Rem<K, V>)
     rm_out::<K, V, A>(w);
 }
 
-// Whether `w`'s model names siblings `l = w.cx` and `r = w.cy`, children `k` and `k + 1` of node
-// `p = w.ci`, with keys to move: one from `r` onto `l` (`right`) or `c` from `l` onto `r`.
 spec fn in_pair<K, V>(w: &Rem<K, V>, k: int, right: bool, c: int) bool {
     let m = &w.m;
     let p = w.ci;
@@ -24683,7 +23376,6 @@ spec fn in_pair<K, V>(w: &Rem<K, V>, k: int, right: bool, c: int) bool {
     return m.model_wf() && m.nodes[p].h > 0 && k < m.nodes[p].len && l == m.nodes[p].ch[k] && r == m.nodes[p].ch[k + 1] && 0 <= l && l < m.nodes.len() && 0 <= r && r < m.nodes.len() && (right ==> c == 1 && m.nodes[r].len >= 2 && m.nodes[l].len < CAPACITY as int) && (!right ==> 1 <= c && c < m.nodes[l].len && m.nodes[r].len + c <= CAPACITY as int);
 }
 
-// The pairs and edges of internal nodes `li` and `ri` and node `pi` (`p`): their models'.
 lemma pair_mem<K, V>(m: &Model<(K, V), K, V>, li: int, ri: int, pi: int, p: *mut Leaf<K, V>)
     requires m.model_wf() && links_ok::<K, V>(m) && 0 <= pi && pi < m.nodes.len() && m.nodes[pi].ptr == p && m.nodes[pi].h > 0
     requires 0 <= li && li < m.nodes.len() && 0 <= ri && ri < m.nodes.len() && m.nodes[li].h > 0 && m.nodes[ri].h > 0
@@ -24713,7 +23405,6 @@ lemma pair_mem<K, V>(m: &Model<(K, V), K, V>, li: int, ri: int, pi: int, p: *mut
     edges_link::<K, V>(m, pi);
 }
 
-// The heights and lengths of `in_pair`'s nodes.
 lemma in_hs<K, V>(w: &Rem<K, V>, k: int, right: bool, c: int)
     requires in_pair::<K, V>(w, k, right, c)
     ensures w.m.nodes[w.ci].h > 0 && w.m.nodes[w.cx].h == w.m.nodes[w.ci].h - 1 && w.m.nodes[w.cy].h == w.m.nodes[w.ci].h - 1 && 0 <= k && k < w.m.nodes[w.ci].keys.len() && w.m.nodes[w.ci].len <= CAPACITY as int
@@ -24737,7 +23428,6 @@ lemma in_hs<K, V>(w: &Rem<K, V>, k: int, right: bool, c: int)
     }
 }
 
-// The guard of a deal (`ird_g`) of `in_pair`'s nodes at their move's cut (`lf_cut`).
 lemma in_g<K, V>(w: &Rem<K, V>, k: int, right: bool, c: int)
     requires in_pair::<K, V>(w, k, right, c)
     ensures w.m.ird_g(w.ci, k, lf_cut::<K, V>(w, right, c))
@@ -24751,7 +23441,6 @@ lemma in_g<K, V>(w: &Rem<K, V>, k: int, right: bool, c: int)
     }
 }
 
-// `in_g` of a steal from the right.
 lemma in_g_r<K, V>(w: &Rem<K, V>, k: int)
     requires in_pair::<K, V>(w, k, true, 1)
     ensures w.m.ird_g(w.ci, k, lf_cut::<K, V>(w, true, 1)) && lf_cut::<K, V>(w, true, 1) == w.m.nodes[w.cx].len + 1
@@ -24774,7 +23463,6 @@ lemma in_g_r<K, V>(w: &Rem<K, V>, k: int)
     w.m.ird_g_in(w.ci, k, a);
 }
 
-// `in_g` of a steal from the left.
 lemma in_g_l<K, V>(w: &Rem<K, V>, k: int, c: int)
     requires in_pair::<K, V>(w, k, false, c)
     ensures w.m.ird_g(w.ci, k, lf_cut::<K, V>(w, false, c)) && lf_cut::<K, V>(w, false, c) == w.m.nodes[w.cx].len - c
@@ -24797,7 +23485,6 @@ lemma in_g_l<K, V>(w: &Rem<K, V>, k: int, c: int)
     w.m.ird_g_in(w.ci, k, a);
 }
 
-// Pointwise frame properties of `in_model` after `ird_build`.
 lemma in_model_loop<K, V>(w: &Rem<K, V>, m1: &Model<(K, V), K, V>, k: int, a: int, l: int, r: int)
     requires w.m.ird_rel(m1, w.ci, k, a) && w.m.ird_ups(m1, w.ci, k, a)
     requires 0 <= w.ci && w.ci < w.m.nodes.len() && 0 <= k && k + 1 < w.m.nodes[w.ci].ch.len()
@@ -24844,8 +23531,6 @@ lemma in_model_loop<K, V>(w: &Rem<K, V>, m1: &Model<(K, V), K, V>, k: int, a: in
     }
 }
 
-// The model `m1` of a move between `in_pair`'s nodes (`nodes_ird` at the move's cut `a`): `ird_rel` and `ird_ups`,
-// well formed, every node filled.
 lemma in_model<K, V>(w: &Rem<K, V>, m1: &Model<(K, V), K, V>, k: int, right: bool, c: int, a: int)
     requires in_pair::<K, V>(w, k, right, c)
     requires a == lf_cut::<K, V>(w, right, c) && m1.nodes == w.m.nodes_ird(w.ci, k, a, w.m.nodes.len()) && m1.gk == w.m.gk
@@ -24886,8 +23571,6 @@ lemma in_model<K, V>(w: &Rem<K, V>, m1: &Model<(K, V), K, V>, k: int, right: boo
     }
 }
 
-// The fields of `in_model`'s model at `in_pair`'s nodes, for key run `s`, child run `ch` and edge run `ed`:
-// the cut of the runs at `a`, and the nodes' parent links stay.
 lemma in_vals<K, V>(
     w: &Rem<K, V>,
     m1: &Model<(K, V), K, V>,
@@ -24932,8 +23615,6 @@ lemma in_vals<K, V>(
     m0.pch_def(w.cx, w.cy);
 }
 
-// The pairs and lengths of `in_pair`'s nodes after a steal from the right (`steal_in_op`), `nl`, `nr`, `np`
-// and `ll`, `lr`: the model's (`in_model`'s `m1`).
 lemma in_kv_r<K, V>(
     w: &Rem<K, V>,
     m1: &Model<(K, V), K, V>,
@@ -24976,7 +23657,6 @@ lemma in_kv_r<K, V>(
     seq_tr::<(K, V)>(np, m1.nodes[w.ci].keys, w.m.nodes[w.ci].keys.update(k, s[a]));
 }
 
-// `in_kv_r` of a steal from the left.
 lemma in_kv_l<K, V>(
     w: &Rem<K, V>,
     m1: &Model<(K, V), K, V>,
@@ -25023,7 +23703,6 @@ lemma in_kv_l<K, V>(
     seq_tr::<(K, V)>(np, m1.nodes[w.ci].keys, w.m.nodes[w.ci].keys.update(k, s[a]));
 }
 
-// The edges of `in_pair`'s nodes after a steal from the right (`steal_in_op`): the model's.
 lemma in_ed_r<K, V>(w: &Rem<K, V>, m1: &Model<(K, V), K, V>, k: int, a: int)
     requires in_pair::<K, V>(w, k, true, 1) && w.m.nodes[w.ci].h > 1 && m1.model_wf() && w.m.same_ptrs_hs(m1)
     requires a == lf_cut::<K, V>(w, true, 1) && w.m.ird_rel(m1, w.ci, k, a) && w.m.ird_ups(m1, w.ci, k, a)
@@ -25081,7 +23760,6 @@ lemma in_ed_r<K, V>(w: &Rem<K, V>, m1: &Model<(K, V), K, V>, k: int, a: int)
     );
 }
 
-// `in_ed_r` of a steal from the left.
 lemma in_ed_l<K, V>(w: &Rem<K, V>, m1: &Model<(K, V), K, V>, k: int, c: int, a: int)
     requires in_pair::<K, V>(w, k, false, c) && w.m.nodes[w.ci].h > 1 && m1.model_wf() && w.m.same_ptrs_hs(m1)
     requires a == lf_cut::<K, V>(w, false, c) && w.m.ird_rel(m1, w.ci, k, a) && w.m.ird_ups(m1, w.ci, k, a)
@@ -25139,8 +23817,6 @@ lemma in_ed_l<K, V>(w: &Rem<K, V>, m1: &Model<(K, V), K, V>, k: int, c: int, a: 
     );
 }
 
-// The nodes of a move between `in_pair`'s nodes after its memory, its pairs and edges the model's
-// (`in_kv_r`, `in_ed_r`, ...): their memory and parent links the model's (`in_model`'s `m1`).
 lemma in_three<K, V, A: Allocator>(w: &Rem<K, V>, m1: &Model<(K, V), K, V>, k: int, right: bool, c: int, a: int)
     requires in_pair::<K, V>(w, k, right, c) && w.m.nodes[w.ci].h > 1 && a == lf_cut::<K, V>(w, right, c) && w.m.ird_rel(
         m1,
@@ -25189,14 +23865,11 @@ lemma in_three<K, V, A: Allocator>(w: &Rem<K, V>, m1: &Model<(K, V), K, V>, k: i
     link_same::<K, V>(&w.m, m1, w.ci);
 }
 
-// The bytes of a node of height `h > 0`: an internal node's.
 lemma hb_int<K, V, A: Allocator>(h: int)
     requires h > 0
     ensures height_bytes::<K, V, A>(h) == height_bytes::<K, V, A>(1)
 {}
 
-// The facts a move between `in_pair`'s nodes reads (`steal_in_op`'s requirements), from `rm_ok`, and those
-// nodes: `p`'s children `k` and `k + 1`.
 fn steal_in_pre<K, V, A: Allocator>(w: Rem<K, V>, p: *mut Leaf<K, V>, k: usize, right: bool, h: usize, c: usize) (
     *mut Leaf<K, V>,
     *mut Leaf<K, V>
@@ -25254,8 +23927,6 @@ fn steal_in_pre<K, V, A: Allocator>(w: Rem<K, V>, p: *mut Leaf<K, V>, k: usize, 
     return (l, r);
 }
 
-// The memory of a move between `in_pair`'s internal nodes `l` and `r` (`steal_right_in`, `steal_left_in`):
-// keys and edges. The children that move keep their parent links (`adopt_ad` sets them).
 fn steal_in_op<K, V, A: Allocator>(
     w: Rem<K, V>,
     p: *mut Leaf<K, V>,
@@ -25357,8 +24028,6 @@ fn steal_in_op<K, V, A: Allocator>(
     }
 }
 
-// Rebalance leaves `l` and `r`, children `k` and `k + 1` of node `p` (`in_pair` at height 1), through `p`'s key `k`:
-// one key from `r` onto the end of `l` (`right`), or `c` from `l` onto the front of `r`. Both then hold a key.
 fn steal_lf<K, V, A: Allocator>(w: Rem<K, V>, p: *mut Leaf<K, V>, k: usize, right: bool, c: usize) Rem<K, V>
     requires w.m.model_wf() && forall i in 0..w.m.nodes.len() { held_m::<K, V, A>(&w.m, i) } && in_pair::<K, V>(
         &w,
@@ -25422,7 +24091,6 @@ fn steal_lf<K, V, A: Allocator>(w: Rem<K, V>, p: *mut Leaf<K, V>, k: usize, righ
     return w1;
 }
 
-// The children `in_adopt` points at their parents: each one's node, edge and link, and the one its index names.
 lemma ad_kids<K, V>(ad: &Ad<K, V>, lo: int, a: int, b: int, right: bool)
     requires ad.m.model_wf() && 0 <= ad.c1 && ad.c1 < ad.m.nodes.len() && ad.m.nodes[ad.c1].h > 0 && ad.hi1 == ad.m.nodes[ad.c1].len + 1
     requires right ==> 0 <= ad.c2 && ad.c2 < ad.m.nodes.len() && ad.m.nodes[ad.c2].h > 0 && b == ad.m.nodes[ad.c2].len + 1
@@ -25444,9 +24112,6 @@ lemma ad_kids<K, V>(ad: &Ad<K, V>, lo: int, a: int, b: int, right: bool)
     }
 }
 
-// The memory of every node after a move between `in_pair`'s nodes (`steal_in_mem`), its three nodes' pairs and
-// edges the model's (`in_kv_r`, `in_ed_r`, ...): held, as the model `ad.m` says (`in_model`), but the parent
-// links of the children that moved (`ad_st`).
 lemma in_mems<K, V, A: Allocator>(w: &Rem<K, V>, ad: &Ad<K, V>, k: int, right: bool, c: int, a: int)
     requires in_pair::<K, V>(w, k, right, c) && w.m.nodes[w.ci].h > 1 && a == lf_cut::<K, V>(w, right, c) && w.m.ird_rel(
         &ad.m,
@@ -25471,7 +24136,6 @@ lemma in_mems<K, V, A: Allocator>(w: &Rem<K, V>, ad: &Ad<K, V>, k: int, right: b
     ird_mems::<K, V, A>(&w.m, ad, w.ci, k, a, right, w.cx, w.cy);
 }
 
-// Whether node `w.cy`, child `k + 1` of node `w.ci`, can merge into its left sibling `w.cx` through key `k`.
 spec fn mg_pair<K, V>(w: &Rem<K, V>, k: int) bool {
     let m = &w.m;
     let p = w.ci;
@@ -25483,7 +24147,6 @@ spec fn mg_pair<K, V>(w: &Rem<K, V>, k: int) bool {
     return m.model_wf() && m.nodes[p].h > 0 && k < m.nodes[p].len && l == m.nodes[p].ch[k] && r == m.nodes[p].ch[k + 1] && 0 <= l && l < m.nodes.len() && 0 <= r && r < m.nodes.len() && m.nodes[l].len + 1 + m.nodes[r].len <= CAPACITY as int;
 }
 
-// The facts of `mg_pair`.
 lemma mg_hs<K, V>(w: &Rem<K, V>, k: int)
     requires mg_pair::<K, V>(w, k)
     ensures w.m.model_wf() && w.m.nodes[w.ci].h > 0 && w.m.nodes[w.cx].h == w.m.nodes[w.ci].h - 1 && w.m.nodes[w.cy].h == w.m.nodes[w.ci].h - 1
@@ -25501,8 +24164,6 @@ lemma mg_hs<K, V>(w: &Rem<K, V>, k: int)
     w.m.pk_len(w.cx, w.m.nodes[w.ci].keys[k], w.cy);
 }
 
-// Whether `m1` is the model after a merge of `mg_pair`'s nodes and `m2` the one after the right one goes,
-// from a state whose nodes but `w.z` hold a key. Opaque: it keeps the relations folded.
 @opaque
 spec fn merge_models<K, V>(w: &Rem<K, V>, m1: &Model<(K, V), K, V>, m2: &Model<(K, V), K, V>, k: int) bool {
     return mg_pair::<K, V>(w, k) && w.m.filled(w.z) && (w.z == -1 || w.z == w.cx || w.z == w.cy) && w.m.mg_rel(
@@ -25524,8 +24185,6 @@ lemma mgd_out<K, V>(w: &Rem<K, V>, m1: &Model<(K, V), K, V>, m2: &Model<(K, V), 
     ensures w.m.mg_rel(m1, w.ci, k) && m1.drop_rel(m2, w.cy)
 {}
 
-// Node `i` of the model after a merge of `mg_pair`'s nodes and the drop of the right one: a key, but at
-// the parent's new index.
 lemma merge_fill_at<K, V>(w: &Rem<K, V>, m1: &Model<(K, V), K, V>, m2: &Model<(K, V), K, V>, k: int, i: int)
     requires merge_models::<K, V>(w, m1, m2, k) && 0 <= i && i < w.m.nodes.len() - 1
     ensures i == ren(w.ci, w.cy, w.m.nodes.len()) || m2.nodes[i].len >= 1
@@ -25552,14 +24211,11 @@ lemma merge_fill_at<K, V>(w: &Rem<K, V>, m1: &Model<(K, V), K, V>, m2: &Model<(K
     }
 }
 
-// Node `i` of a model after node `x` goes: its old index is `p` just when `i` is `p`'s new one.
 lemma ren_src(i: int, x: int, n: int, p: int)
     requires 0 <= i && i < n - 1 && 0 <= p && p < n && p != x && 0 <= x && x < n
     ensures src(i, x, n) == p == (i == ren(p, x, n)) && src(i, x, n) != x && 0 <= src(i, x, n) && src(i, x, n) < n
 {}
 
-// The models of a merge of `mg_pair`'s nodes (`nodes_mg`'s `m1`) and the drop of the right one (`m2`): `m2` well
-// formed, every node a key but the parent.
 lemma mg_model<K, V>(w: &Rem<K, V>, m1: &Model<(K, V), K, V>, m2: &Model<(K, V), K, V>, k: int)
     requires mg_pair::<K, V>(w, k) && w.m.filled(w.z) && (w.z == -1 || w.z == w.cx || w.z == w.cy)
     requires m1.nodes == w.m.nodes_mg(w.ci, k, w.m.nodes.len()) && m1.nodes.len() == w.m.nodes.len() && m1.gk == w.m.gk
@@ -25581,7 +24237,6 @@ lemma mg_model<K, V>(w: &Rem<K, V>, m1: &Model<(K, V), K, V>, m2: &Model<(K, V),
     mg_fills::<K, V>(w, m1, m2, k);
 }
 
-// `merge_fill_at` at every node.
 lemma mg_fills<K, V>(w: &Rem<K, V>, m1: &Model<(K, V), K, V>, m2: &Model<(K, V), K, V>, k: int)
     requires merge_models::<K, V>(w, m1, m2, k) && m2.nodes.len() == w.m.nodes.len() - 1
     ensures m2.filled(ren(w.ci, w.cy, w.m.nodes.len()))
@@ -25599,8 +24254,6 @@ lemma mg_fills<K, V>(w: &Rem<K, V>, m1: &Model<(K, V), K, V>, m2: &Model<(K, V),
     m2.fill_of_n(z, n - 1);
 }
 
-// The groups of stale parent links after a merge of `mg_pair`'s nodes and the drop of the right one: the
-// parent's children after edge `k` (now one lower), and the right node's children under the left one.
 @opaque
 spec fn mg_ad<K, V>(w: &Rem<K, V>, ad: &Ad<K, V>, _k: int) bool {
     let n = w.m.nodes.len();
@@ -25616,7 +24269,6 @@ spec fn mg_ad<K, V>(w: &Rem<K, V>, ad: &Ad<K, V>, _k: int) bool {
     ) && ad.lo2 == ln + 1 && ad.hi2 == ln + rn + 2) && (w.m.nodes[w.cy].h <= 0 ==> ad.c2 == -1 && ad.lo2 == 0 && ad.hi2 == 0);
 }
 
-// The parent link of node `s` of `m0` as node `j` of `m1`, of the same parent node and edge.
 lemma link_mv<K, V>(m0: &Model<(K, V), K, V>, m1: &Model<(K, V), K, V>, s: int, j: int)
     requires 0 <= s && s < m0.nodes.len() && 0 <= j && j < m1.nodes.len()
     requires m1.nodes[j].ptr == m0.nodes[s].ptr && m1.mparent(m1.nodes[j].par) == m0.mparent(m0.nodes[s].par) && m1.nodes[j].pidx == m0.nodes[s].pidx
@@ -25624,7 +24276,6 @@ lemma link_mv<K, V>(m0: &Model<(K, V), K, V>, m1: &Model<(K, V), K, V>, s: int, 
     ensures mem_link::<K, V>(m1, j)
 {}
 
-// `mg_ad` from its parts.
 lemma mg_ad_in<K, V>(w: &Rem<K, V>, ad: &Ad<K, V>, k: int)
     requires 0 <= w.cx && w.cx < w.m.nodes.len() && 0 <= w.cy && w.cy < w.m.nodes.len() && 0 <= w.ci && w.ci < w.m.nodes.len()
     requires ad.c1 == ren(w.ci, w.cy, w.m.nodes.len()) && ad.hi1 == w.m.nodes[w.ci].len
@@ -25633,7 +24284,6 @@ lemma mg_ad_in<K, V>(w: &Rem<K, V>, ad: &Ad<K, V>, k: int)
     ensures mg_ad::<K, V>(w, ad, k)
 {}
 
-// The memory of node `s` of `m0` as node `j` of `m1`, of the same fields.
 lemma body_mv<K, V, A: Allocator>(m0: &Model<(K, V), K, V>, m1: &Model<(K, V), K, V>, s: int, j: int)
     requires 0 <= s && s < m0.nodes.len() && 0 <= j && j < m1.nodes.len()
     requires m1.nodes[j].ptr == m0.nodes[s].ptr && m1.nodes[j].h == m0.nodes[s].h && m1.nodes[j].len == m0.nodes[s].len && m1.nodes[j].keys == m0.nodes[s].keys && m1.nodes[j].edge == m0.nodes[s].edge
@@ -25641,7 +24291,6 @@ lemma body_mv<K, V, A: Allocator>(m0: &Model<(K, V), K, V>, m1: &Model<(K, V), K
     ensures mem_body::<K, V, A>(m1, j)
 {}
 
-// Node `j` of the model after a merge and drop (`merge_models`), not the merged nodes: its memory the model's.
 lemma merge_body_at<K, V, A: Allocator>(
     w: &Rem<K, V>,
     m1: &Model<(K, V), K, V>,
@@ -25664,8 +24313,6 @@ lemma merge_body_at<K, V, A: Allocator>(
     body_mv::<K, V, A>(&w.m, m2, s, j);
 }
 
-// Node `j`'s parent link after a merge and drop (`merge_models`), not the merged nodes: its memory's, or a stale one
-// `mg_ad` names.
 lemma merge_link_at<K, V>(w: &Rem<K, V>, m1: &Model<(K, V), K, V>, ad: &Ad<K, V>, k: int, j: int)
     requires merge_models::<K, V>(w, m1, &ad.m, k) && mg_ad::<K, V>(w, ad, k) && 0 <= j && j < w.m.nodes.len() - 1
     requires src(j, w.cy, w.m.nodes.len()) != w.cx && src(j, w.cy, w.m.nodes.len()) != w.ci
@@ -25697,20 +24344,16 @@ lemma merge_link_at<K, V>(w: &Rem<K, V>, m1: &Model<(K, V), K, V>, ad: &Ad<K, V>
     }
 }
 
-// `ad_st` of a node of the first group.
 lemma adopt_stale_first<K, V>(ad: &Ad<K, V>, i: int, lo: int)
     requires 0 <= i && i < ad.m.nodes.len() && i < ad.m.nodes.len() && ad.m.nodes[i].par == ad.c1 && lo <= ad.m.nodes[i].pidx && ad.m.nodes[i].pidx < ad.hi1
     ensures ad_st::<K, V>(ad, i, lo)
 {}
 
-// `ad_st` of a node of the second group.
 lemma adopt_stale_second<K, V>(ad: &Ad<K, V>, i: int, lo: int)
     requires 0 <= i && i < ad.m.nodes.len() && i < ad.m.nodes.len() && ad.m.nodes[i].par == ad.c2 && ad.lo2 <= ad.m.nodes[i].pidx && ad.m.nodes[i].pidx < ad.hi2
     ensures ad_st::<K, V>(ad, i, lo)
 {}
 
-// The nodes of the model after a merge and drop (`merge_models`) but the merged ones (`ren(w.cx)`, `ren(w.ci)`): their
-// memory the model's, their parent links too or stale ones `mg_ad` names.
 lemma mgd_mems<K, V, A: Allocator>(w: &Rem<K, V>, m1: &Model<(K, V), K, V>, ad: &Ad<K, V>, k: int)
     requires merge_models::<K, V>(w, m1, &ad.m, k) && mg_ad::<K, V>(w, ad, k)
     requires forall i in 0..w.m.nodes.len() {
@@ -25748,8 +24391,6 @@ lemma mgd_mems<K, V, A: Allocator>(w: &Rem<K, V>, m1: &Model<(K, V), K, V>, ad: 
     }
 }
 
-// The left node of a merge and drop (`merge_models`), now node `ren(w.cx)`: its fields the run `nl` of `ll` keys and,
-// above the leaves, edges `el`; its parent link as before.
 lemma mgd_l<K, V>(
     w: &Rem<K, V>,
     m1: &Model<(K, V), K, V>,
@@ -25782,7 +24423,6 @@ lemma mgd_l<K, V>(
     }
 }
 
-// The left node of a merge and drop (`merge_models`), now node `ren(w.cx)`: its node, height and key count.
 lemma mgd_lx<K, V>(w: &Rem<K, V>, m1: &Model<(K, V), K, V>, m2: &Model<(K, V), K, V>, k: int)
     requires merge_models::<K, V>(w, m1, m2, k)
     ensures 0 <= ren(w.cx, w.cy, w.m.nodes.len()) && ren(w.cx, w.cy, w.m.nodes.len()) < m2.nodes.len() && m2.nodes[ren(
@@ -25800,8 +24440,6 @@ lemma mgd_lx<K, V>(w: &Rem<K, V>, m1: &Model<(K, V), K, V>, m2: &Model<(K, V), K
     m1.drop_get(m2, w.cy, ren(w.cx, w.cy, w.m.nodes.len()), w.cx);
 }
 
-// The parent of a merge and drop (`merge_models`), now node `ren(w.ci)`: one key (`del`) and edge fewer, its parent link
-// as before.
 lemma mgd_p<K, V>(w: &Rem<K, V>, m1: &Model<(K, V), K, V>, m2: &Model<(K, V), K, V>, k: int)
     requires merge_models::<K, V>(w, m1, m2, k)
     ensures 0 <= ren(w.ci, w.cy, w.m.nodes.len()) && ren(w.ci, w.cy, w.m.nodes.len()) < m2.nodes.len() && m2.nodes[ren(
@@ -25829,8 +24467,6 @@ lemma mgd_p<K, V>(w: &Rem<K, V>, m1: &Model<(K, V), K, V>, m2: &Model<(K, V), K,
     del_len::<usize>(w.m.nodes[w.ci].edge, k + 1);
 }
 
-// Node `x`'s parent link after a merge and drop (`merge_models`), its parent not the right node and its edge not one
-// that moves: the same node and edge.
 lemma mgd_lnk<K, V>(w: &Rem<K, V>, m1: &Model<(K, V), K, V>, m2: &Model<(K, V), K, V>, k: int, x: int)
     requires merge_models::<K, V>(w, m1, m2, k) && 0 <= x && x < w.m.nodes.len() && x != w.cy && w.m.nodes[x].par != w.cy
     requires w.m.nodes[x].par != w.ci || w.m.nodes[x].pidx <= k + 1
@@ -25849,7 +24485,6 @@ lemma mgd_lnk<K, V>(w: &Rem<K, V>, m1: &Model<(K, V), K, V>, m2: &Model<(K, V), 
     m1.drop_par(m2, w.cy, w.m.nodes[x].par);
 }
 
-// The left node of a merge and drop (`merge_models`) after its memory (`mg_mem`): its memory and parent link the model's.
 lemma mgd_lb<K, V, A: Allocator>(w: &Rem<K, V>, m1: &Model<(K, V), K, V>, m2: &Model<(K, V), K, V>, k: int)
     requires merge_models::<K, V>(w, m1, m2, k) && mem_link::<K, V>(&w.m, w.cx)
     requires raw_len(w.m.nodes[w.cx].ptr) as int == w.m.nodes[w.cx].len + 1 + w.m.nodes[w.cy].len
@@ -25884,7 +24519,6 @@ lemma mgd_lb<K, V, A: Allocator>(w: &Rem<K, V>, m1: &Model<(K, V), K, V>, m2: &M
     link_mv::<K, V>(&w.m, m2, w.cx, ren(w.cx, w.cy, w.m.nodes.len()));
 }
 
-// The parent of a merge and drop (`merge_models`) after its memory (`mg_mem`): its memory and parent link the model's.
 lemma mgd_pb<K, V, A: Allocator>(w: &Rem<K, V>, m1: &Model<(K, V), K, V>, m2: &Model<(K, V), K, V>, k: int)
     requires merge_models::<K, V>(w, m1, m2, k) && mem_link::<K, V>(&w.m, w.ci)
     requires raw_len(w.m.nodes[w.ci].ptr) as int == w.m.nodes[w.ci].len - 1 && node_kvs::<K, V>(w.m.nodes[w.ci].ptr) == del::<
@@ -25909,8 +24543,6 @@ lemma mgd_pb<K, V, A: Allocator>(w: &Rem<K, V>, m1: &Model<(K, V), K, V>, m2: &M
     link_mv::<K, V>(&w.m, m2, w.ci, ren(w.ci, w.cy, w.m.nodes.len()));
 }
 
-// Every node of `ad.m` of `n` nodes: its memory the model's and its parent link too or one `ad` names, from
-// the others' and nodes `x`'s and `y`'s.
 lemma merge_mem_pair<K, V, A: Allocator>(ad: &Ad<K, V>, n: int, x: int, y: int, lo: int)
     requires ad.m.nodes.len() == n
     requires forall j in 0..n { j == x || j == y || mem_body::<K, V, A>(&ad.m, j) }
@@ -25923,21 +24555,17 @@ lemma merge_mem_pair<K, V, A: Allocator>(ad: &Ad<K, V>, n: int, x: int, y: int, 
     ensures forall j in 0..n { mem_link::<K, V>(&ad.m, j) || ad_st::<K, V>(ad, j, lo) }
 {}
 
-// The edge `bits` of held node `n` of height `h`: what `free_edge` frees.
 lemma edge_held<K, V, A: Allocator>(bits: usize, n: *mut Leaf<K, V>, h: int)
     requires bits != 0 && node_at::<K, V>(bits) == n && (bits & 1) == 1 == (h == 0) && nheld::<K, V, A>(n, h)
     ensures edge_ok::<K, V, A>(bits)
 {}
 
-// Every node of `m` but `y` held, from the others' and nodes `x`'s and `z`'s.
 lemma held_after_merge<K, V, A: Allocator>(m: &Model<(K, V), K, V>, x: int, y: int, z: int)
     requires forall i in 0..m.nodes.len() { i == x || i == y || i == z || mem_held::<K, V, A>(m, i) }
     requires mem_held::<K, V, A>(m, x) && mem_held::<K, V, A>(m, z)
     ensures forall i in 0..m.nodes.len() { i == y || mem_held::<K, V, A>(m, i) }
 {}
 
-// The index the node written by `mg_gi` gets after a merge and drop: the dropped one's, or, when the
-// dropped node was the last, the parent's own.
 spec fn mg_tj<K, V>(w: &Rem<K, V>) int {
     return if w.cy + 1 == w.m.nodes.len() {
         w.ci
@@ -25946,8 +24574,6 @@ spec fn mg_tj<K, V>(w: &Rem<K, V>) int {
     };
 }
 
-// Node `mg_tj` of the model after a merge and drop gets its index: every node held as `ad.m` says, its memory
-// facts kept.
 lemma mg_wgi<K, V, A: Allocator>(w: Rem<K, V>, ad: &Ad<K, V>, k: usize)
     requires w.m.nodes.len() >= 2 && ad.m.nodes.len() == w.m.nodes.len() - 1
     requires 0 <= mg_tj::<K, V>(&w) && mg_tj::<K, V>(&w) < w.m.nodes.len() - 1 && ad.m.nodes[mg_tj::<K, V>(&w)].h >= 0
@@ -26001,8 +24627,6 @@ lemma mg_wgi<K, V, A: Allocator>(w: Rem<K, V>, ad: &Ad<K, V>, k: usize)
     assert forall j in 0..n { j == tj || mem_link::<K, V>(&ad.m, j) || ad_st::<K, V>(ad, j, k as int + 1) } by {};
 }
 
-// The held nodes of `w.m` but the right one (freed) as nodes of `ad.m`, the model after the drop: all but
-// node `mg_tj` (`t`, the old last one or the parent) held as `ad.m` says, `t` held with its old index.
 lemma mg_held_mv<K, V, A: Allocator>(w: &Rem<K, V>, ad: &Ad<K, V>)
     requires w.m.nodes.len() >= 2 && 0 <= w.cx && w.cx < w.m.nodes.len() && 0 <= w.cy && w.cy < w.m.nodes.len() && 0 <= w.ci && w.ci < w.m.nodes.len()
     requires w.cx != w.cy && w.cx != w.ci && w.cy != w.ci
@@ -26025,7 +24649,6 @@ lemma mg_held_mv<K, V, A: Allocator>(w: &Rem<K, V>, ad: &Ad<K, V>)
     }
 }
 
-// `mg_held_mv` when the dropped node `y` is not the last: node `n - 1` takes index `y`.
 lemma held_mv_a<K, V, A: Allocator>(m0: &Model<(K, V), K, V>, m2: &Model<(K, V), K, V>, y: int)
     requires m0.nodes.len() >= 2 && 0 <= y && y < m0.nodes.len() - 1 && m0.drop_ptrs_hs(m2, y)
     requires forall i in 0..m0.nodes.len() { i == y || mem_held::<K, V, A>(m0, i) }
@@ -26050,7 +24673,6 @@ lemma held_mv_a<K, V, A: Allocator>(m0: &Model<(K, V), K, V>, m2: &Model<(K, V),
     }
 }
 
-// `mg_held_mv` when the dropped node `y` is the last: the others keep their indexes; node `z` stays itself.
 lemma held_mv_b<K, V, A: Allocator>(m0: &Model<(K, V), K, V>, m2: &Model<(K, V), K, V>, y: int, z: int)
     requires m0.nodes.len() >= 2 && y == m0.nodes.len() - 1 && 0 <= z && z < y && m0.drop_ptrs_hs(m2, y)
     requires forall i in 0..m0.nodes.len() { i == y || mem_held::<K, V, A>(m0, i) }
@@ -26075,7 +24697,6 @@ lemma held_mv_b<K, V, A: Allocator>(m0: &Model<(K, V), K, V>, m2: &Model<(K, V),
     }
 }
 
-// Free held node `n` of height `h` through its edge `e`.
 fn free_node<K, V, A: Allocator>(alloc: &mut A, e: Edge<K, V, A>, n: *mut Leaf<K, V>, h: usize)
     requires e.bits != 0 && node_at::<K, V>(e.bits) == n && (e.bits & 1) == 1 == (h == 0) && nheld::<K, V, A>(
         n,
@@ -26086,7 +24707,6 @@ fn free_node<K, V, A: Allocator>(alloc: &mut A, e: Edge<K, V, A>, n: *mut Leaf<K
     free_edge::<K, V, A>(alloc, e);
 }
 
-// The edge of `mg_pair`'s right node in the parent: that node's, with the leaf bit of its height.
 lemma mg_gone<K, V>(w: &Rem<K, V>, k: int)
     requires mg_pair::<K, V>(w, k)
     ensures w.m.nodes[w.ci].edge[k + 1] != 0 && node_at::<K, V>(w.m.nodes[w.ci].edge[k + 1]) == w.m.nodes[w.cy].ptr
@@ -26099,7 +24719,6 @@ lemma mg_gone<K, V>(w: &Rem<K, V>, k: int)
     w.m.pair_of(w.ci, k, w.cx, w.cy);
 }
 
-// The nodes of the model after the drop of node `w.cy`: none is that node, from `w.cy`'s apartness.
 lemma mgd_apart<K, V>(w: &Rem<K, V>, m2: &Model<(K, V), K, V>)
     requires w.m.nodes.len() >= 2 && 0 <= w.cy && w.cy < w.m.nodes.len() && 0 <= w.cx && w.cx < w.m.nodes.len() && 0 <= w.ci && w.ci < w.m.nodes.len()
     requires w.m.drop_ptrs_hs(m2, w.cy)
@@ -26120,9 +24739,6 @@ lemma mgd_apart<K, V>(w: &Rem<K, V>, m2: &Model<(K, V), K, V>)
     }
 }
 
-// The memory facts of the model after a merge and drop (`merge_models`), from the old model's and the merged nodes'
-// memory (`mg_mem`): every node's memory the model's, its parent link too or a stale one `mg_ad` names; and
-// no node is the dropped one.
 lemma mgd_all<K, V, A: Allocator>(w: &Rem<K, V>, m1: &Model<(K, V), K, V>, ad: &Ad<K, V>, k: int)
     requires merge_models::<K, V>(w, m1, &ad.m, k) && mg_ad::<K, V>(w, ad, k) && ad.m.nodes.len() + 1 == w.m.nodes.len()
     requires w.m.drop_ptrs_hs(&ad.m, w.cy)
@@ -26166,8 +24782,6 @@ lemma mgd_all<K, V, A: Allocator>(w: &Rem<K, V>, m1: &Model<(K, V), K, V>, ad: &
     mgd_apart::<K, V>(w, &ad.m);
 }
 
-// The parent's children a merge and drop (`merge_models`) leaves with stale parent links (`mg_ad`'s first group,
-// after edge `k`): each one's node and link, the one its index names.
 lemma merge_adopt_parent<K, V>(w: &Rem<K, V>, m1: &Model<(K, V), K, V>, ad: &Ad<K, V>, k: int)
     requires merge_models::<K, V>(w, m1, &ad.m, k) && mg_ad::<K, V>(w, ad, k) && ad.m.model_wf()
     ensures ad.hi1 == ad.m.nodes[ad.c1].len + 1 && 0 <= ad.c1 && ad.c1 < ad.m.nodes.len() && ad.m.nodes[ad.c1].h > 0 && ad.m.nodes[ad.c1].len <= CAPACITY as int
@@ -26187,8 +24801,6 @@ lemma merge_adopt_parent<K, V>(w: &Rem<K, V>, m1: &Model<(K, V), K, V>, ad: &Ad<
     ad.m.keys_len(ad.c1);
 }
 
-// The left node's children a merge and drop (`merge_models`) above the leaves leaves with stale parent links
-// (`mg_ad`'s second group, edges `a..b`): each one's node and link, the one its index names.
 lemma merge_adopt_left<K, V>(w: &Rem<K, V>, m1: &Model<(K, V), K, V>, ad: &Ad<K, V>, k: int, a: int, b: int)
     requires merge_models::<K, V>(w, m1, &ad.m, k) && mg_ad::<K, V>(w, ad, k) && ad.m.model_wf() && w.m.nodes[w.cx].h > 0
     requires a == w.m.nodes[w.cx].len + 1 && b == w.m.nodes[w.cx].len + w.m.nodes[w.cy].len + 2
@@ -26209,8 +24821,6 @@ lemma merge_adopt_left<K, V>(w: &Rem<K, V>, m1: &Model<(K, V), K, V>, ad: &Ad<K,
     ad.m.keys_len(ad.c2);
 }
 
-// `mg_ad`'s second group as `in_adopt` reads it: above the leaves, the left node's children after its old
-// edges, each one's node and link; none at the leaves.
 @opaque
 spec fn adopt_second_group<K, V>(w: &Rem<K, V>, ad: &Ad<K, V>, right: bool) bool {
     return (right ==> 0 <= w.cx && w.cx < w.m.nodes.len() && 0 <= w.cy && w.cy < w.m.nodes.len() && 0 <= ad.c2 && ad.c2 < ad.m.nodes.len() && ad.c2 != ad.c1 && ad.m.nodes[ad.c2].h > 0 && ad.m.nodes[ad.c2].len <= CAPACITY as int && ad.m.nodes[ad.c2].ptr == w.m.nodes[w.cx].ptr && ad.lo2 == w.m.nodes[w.cx].len + 1 && ad.hi2 == w.m.nodes[w.cx].len + w.m.nodes[w.cy].len + 2 && ad.hi2 == ad.m.nodes[ad.c2].len + 1 && ad.lo2 <= ad.hi2 && forall j in ad.lo2..ad.hi2 {
@@ -26220,7 +24830,6 @@ spec fn adopt_second_group<K, V>(w: &Rem<K, V>, ad: &Ad<K, V>, right: bool) bool
     }) && (!right ==> ad.c2 == -1 && ad.lo2 == 0 && ad.hi2 == 0);
 }
 
-// `adopt_second_group` above the leaves, from its parts.
 lemma ad_c2_r<K, V>(w: &Rem<K, V>, ad: &Ad<K, V>)
     requires 0 <= w.cx && w.cx < w.m.nodes.len() && 0 <= w.cy && w.cy < w.m.nodes.len()
     requires 0 <= ad.c2 && ad.c2 < ad.m.nodes.len() && ad.c2 != ad.c1 && ad.m.nodes[ad.c2].h > 0 && ad.m.nodes[ad.c2].len <= CAPACITY as int && ad.m.nodes[ad.c2].ptr == w.m.nodes[w.cx].ptr
@@ -26232,13 +24841,11 @@ lemma ad_c2_r<K, V>(w: &Rem<K, V>, ad: &Ad<K, V>)
     ensures adopt_second_group::<K, V>(w, ad, true)
 {}
 
-// `adopt_second_group` at the leaves, from its parts.
 lemma ad_c2_l<K, V>(w: &Rem<K, V>, ad: &Ad<K, V>)
     requires ad.c2 == -1 && ad.lo2 == 0 && ad.hi2 == 0
     ensures adopt_second_group::<K, V>(w, ad, false)
 {}
 
-// `adopt_second_group` in `in_adopt`'s terms, for its bounds `a` and `b` and the left node `l`.
 lemma ad_c2_out<K, V>(w: &Rem<K, V>, ad: &Ad<K, V>, right: bool, l: *mut Leaf<K, V>, a: int, b: int)
     requires adopt_second_group::<K, V>(w, ad, right) && l == w.m.nodes[w.cx].ptr && a == w.m.nodes[w.cx].len + 1 && b == w.m.nodes[w.cx].len + w.m.nodes[w.cy].len + 2
     ensures right ==> 0 <= ad.c2 && ad.c2 < ad.m.nodes.len() && ad.c2 != ad.c1 && ad.m.nodes[ad.c2].ptr == l && ad.m.nodes[ad.c2].h > 0
@@ -26250,7 +24857,6 @@ lemma ad_c2_out<K, V>(w: &Rem<K, V>, ad: &Ad<K, V>, right: bool, l: *mut Leaf<K,
     }
 {}
 
-// `mg_ad`'s second group: `merge_adopt_left` above the leaves, none at them.
 lemma mgd_c2h<K, V>(w: &Rem<K, V>, m1: &Model<(K, V), K, V>, ad: &Ad<K, V>, k: int, a: int, b: int, right: bool)
     requires merge_models::<K, V>(w, m1, &ad.m, k) && mg_ad::<K, V>(w, ad, k) && ad.m.model_wf()
     requires a == w.m.nodes[w.cx].len + 1 && b == w.m.nodes[w.cx].len + w.m.nodes[w.cy].len + 2 && right == w.m.nodes[w.cx].h > 0
@@ -26267,15 +24873,11 @@ lemma mgd_c2h<K, V>(w: &Rem<K, V>, m1: &Model<(K, V), K, V>, ad: &Ad<K, V>, k: i
     }
 }
 
-// `mg_ad`'s second group at the leaves: none.
 lemma mgd_c2z<K, V>(w: &Rem<K, V>, ad: &Ad<K, V>, k: int)
     requires mg_ad::<K, V>(w, ad, k) && w.m.nodes[w.cy].h <= 0
     ensures ad.c2 == -1 && ad.lo2 == 0 && ad.hi2 == 0
 {}
 
-// ---- Shrink: the root, internal with no key, gives way to its one child ----
-
-// The root of `w.m`, internal with no key: its one child, below it at edge 0, by edge bits `w.m.nodes[0].edge[0]`.
 lemma sh_pre<K, V>(w: &Rem<K, V>)
     requires w.m.model_wf() && w.m.nodes.len() > 0 && w.m.nodes[0].len == 0 && w.m.nodes[0].h > 0
     ensures w.m.nodes[0].ch.len() == 1 && w.m.nodes[0].edge.len() == 1 && w.m.nodes[0].par == -1 && w.m.nodes.len() >= 2
@@ -26290,8 +24892,6 @@ lemma sh_pre<K, V>(w: &Rem<K, V>)
     w.m.sh_kid(w.m.nodes[0].ch[0]);
 }
 
-// Whether `m2` is `w.m` after its root, internal with no key, gives way to its one child `w.cx` (`sh_rel`,
-// model `m1`) and the child's old index goes (`drop_rel`).
 @opaque
 spec fn shrink_models<K, V>(w: &Rem<K, V>, m1: &Model<(K, V), K, V>, m2: &Model<(K, V), K, V>) bool {
     return w.m.model_wf() && w.m.nodes.len() >= 2 && w.m.nodes[0].h > 0 && w.m.nodes[0].len == 0 && w.m.nodes[0].ch.len() == 1 && w.cx == w.m.nodes[0].ch[0] && w.m.sh_rel(
@@ -26299,21 +24899,18 @@ spec fn shrink_models<K, V>(w: &Rem<K, V>, m1: &Model<(K, V), K, V>, m2: &Model<
     ) && m1.drop_rel(m2, w.cx);
 }
 
-// `shrink_models` from its parts.
 lemma shd_in<K, V>(w: &Rem<K, V>, m1: &Model<(K, V), K, V>, m2: &Model<(K, V), K, V>)
     requires w.m.model_wf() && w.m.nodes.len() >= 2 && w.m.nodes[0].h > 0 && w.m.nodes[0].len == 0 && w.m.nodes[0].ch.len() == 1 && w.cx == w.m.nodes[0].ch[0]
     requires w.m.sh_rel(m1) && m1.drop_rel(m2, w.cx)
     ensures shrink_models::<K, V>(w, m1, m2)
 {}
 
-// The parts of `shrink_models`.
 lemma shd_out<K, V>(w: &Rem<K, V>, m1: &Model<(K, V), K, V>, m2: &Model<(K, V), K, V>)
     requires shrink_models::<K, V>(w, m1, m2)
     ensures w.m.model_wf() && w.m.nodes.len() >= 2 && w.m.nodes[0].h > 0 && w.m.nodes[0].len == 0 && w.m.nodes[0].ch.len() == 1 && w.cx == w.m.nodes[0].ch[0]
     ensures w.m.sh_rel(m1) && m1.drop_rel(m2, w.cx)
 {}
 
-// Every node of the model after a shrink (`shrink_models`) holds a key: the old root, the only one without, is gone.
 lemma sh_fills<K, V>(w: &Rem<K, V>, m1: &Model<(K, V), K, V>, m2: &Model<(K, V), K, V>)
     requires shrink_models::<K, V>(w, m1, m2) && w.m.filled(0)
     ensures m2.filled(-1)
@@ -26343,8 +24940,6 @@ lemma sh_fills<K, V>(w: &Rem<K, V>, m1: &Model<(K, V), K, V>, m2: &Model<(K, V),
     m2.fill_of_n(-1, n - 1);
 }
 
-// The model after a shrink: `shrink_models` of the constructor forms, well formed, every node with a key, the child at
-// the root.
 lemma sh_model<K, V>(w: &Rem<K, V>, m1: &Model<(K, V), K, V>, m2: &Model<(K, V), K, V>)
     requires w.m.model_wf() && w.m.nodes.len() > 0 && w.m.nodes[0].len == 0 && w.m.nodes[0].h > 0 && w.m.filled(0)
     requires w.m.nodes[0].ch.len() == 1 && w.cx == w.m.nodes[0].ch[0]
@@ -26367,7 +24962,6 @@ lemma sh_model<K, V>(w: &Rem<K, V>, m1: &Model<(K, V), K, V>, m2: &Model<(K, V),
     sh_fills::<K, V>(w, m1, m2);
 }
 
-// `mem_body` of node `i` of `m`, node `n`, from its fit.
 lemma fits_body<K, V, A: Allocator>(m: &Model<(K, V), K, V>, i: int, n: *mut Leaf<K, V>)
     requires 0 <= i && i < m.nodes.len() && m.nodes[i].ptr == n
     requires node_fits::<K, V, A>(
@@ -26382,8 +24976,6 @@ lemma fits_body<K, V, A: Allocator>(m: &Model<(K, V), K, V>, i: int, n: *mut Lea
     ensures mem_body::<K, V, A>(m, i)
 {}
 
-// A shrink's root: node `w.ci`, the root of `w.m`, at `p` (height `h`), with no pairs and one child, node
-// `w.cx`. Opaque: the memory step (`sh_mem`) reads node `w.ci`, never node 0.
 @opaque
 spec fn sh_at<K, V>(w: &Rem<K, V>, p: *mut Leaf<K, V>, h: int) bool {
     return w.ci == 0 && w.m.nodes.len() > 0 && w.m.nodes[0].len == 0 && w.m.nodes[0].h > 0 && w.m.nodes[0].ptr == p && h == w.m.nodes[0].h && w.m.nodes[0].ch.len() == 1 && w.cx == w.m.nodes[0].ch[0];
@@ -26399,8 +24991,6 @@ lemma sh_at_out<K, V>(w: &Rem<K, V>, p: *mut Leaf<K, V>, h: int)
     ensures w.ci == 0 && w.m.nodes.len() > 0 && w.m.nodes[0].len == 0 && w.m.nodes[0].h > 0 && w.m.nodes[0].ptr == p && h == w.m.nodes[0].h && w.m.nodes[0].ch.len() == 1 && w.cx == w.m.nodes[0].ch[0]
 {}
 
-// The facts a shrink's memory step reads (`sh_mem`), from `rm_ok`: the root `p`'s child, its edge 0, the
-// result, and every node's memory.
 fn sh_pre_m<K, V, A: Allocator>(w: Rem<K, V>, p: *mut Leaf<K, V>, h: usize) *mut Leaf<K, V>
     requires rm_ok::<K, V, A>(&w) && sh_at::<K, V>(&w, p, h as int)
     ensures w.m.nodes[w.ci].ch.len() == 1 && w.m.nodes[w.ci].edge.len() == 1
@@ -26438,8 +25028,6 @@ fn sh_pre_m<K, V, A: Allocator>(w: Rem<K, V>, p: *mut Leaf<K, V>, h: usize) *mut
     return ch;
 }
 
-// Take edge 0 of root `p` (height `h`, node 0 of `w.m`) and unlink its child `c` (node `w.cx`), which that edge
-// names: `c` has no parent, and is node 0 (`gi`). The root's own edge `e` back.
 const fn shrink_nodes<K, V, A: Allocator>(
     w: Rem<K, V>,
     p: *mut Leaf<K, V>,
@@ -26465,9 +25053,6 @@ const fn shrink_nodes<K, V, A: Allocator>(
     return (g, e);
 }
 
-// Parts of the memory of every node of `w.m` but the root and its one child, each folded (a shrink's
-// frees, `sh_free`).
-// A node of `m` but the root and its one child `c`: its parent is not the root.
 lemma sh_not_root<K, V>(m: &Model<(K, V), K, V>, c: int, s: int)
     requires m.model_wf() && m.nodes.len() > 0 && m.nodes[0].ch.len() == 1 && c == m.nodes[0].ch[0] && 0 < s && s < m.nodes.len() && s != c
     ensures m.nodes[s].par != 0
@@ -26476,7 +25061,6 @@ lemma sh_not_root<K, V>(m: &Model<(K, V), K, V>, c: int, s: int)
     assert m.up_ok(s) by {};
 }
 
-// Node `j` of the model after a shrink (`shrink_models`), below the root: its memory the model's, from its old node's.
 lemma shd_one<K, V, A: Allocator>(w: &Rem<K, V>, m1: &Model<(K, V), K, V>, m2: &Model<(K, V), K, V>, j: int)
     requires shrink_models::<K, V>(w, m1, m2) && 0 < j && j < w.m.nodes.len() - 1
     requires src(j, w.cx, w.m.nodes.len()) != w.cx
@@ -26520,7 +25104,6 @@ lemma shd_one<K, V, A: Allocator>(w: &Rem<K, V>, m1: &Model<(K, V), K, V>, m2: &
     link_mv::<K, V>(&w.m, m2, s, j);
 }
 
-// The root of the model after a shrink (`shrink_models`): the old root's child, its memory the model's.
 lemma shd_root<K, V, A: Allocator>(w: &Rem<K, V>, m1: &Model<(K, V), K, V>, m2: &Model<(K, V), K, V>)
     requires shrink_models::<K, V>(w, m1, m2) && mem_body::<K, V, A>(&w.m, w.cx)
     requires raw_parent(w.m.nodes[w.cx].ptr) == null && raw_pidx(w.m.nodes[w.cx].ptr) == 0
@@ -26535,8 +25118,6 @@ lemma shd_root<K, V, A: Allocator>(w: &Rem<K, V>, m1: &Model<(K, V), K, V>, m2: 
     body_mv::<K, V, A>(&w.m, m2, c, 0);
 }
 
-// The memory of the model after a shrink (`shrink_models`), from the old nodes' but the root's and its child's, and
-// the child's own.
 lemma shd_all<K, V, A: Allocator>(w: &Rem<K, V>, m1: &Model<(K, V), K, V>, m2: &Model<(K, V), K, V>)
     requires shrink_models::<K, V>(w, m1, m2)
     requires forall i in 0..w.m.nodes.len() {
@@ -26565,8 +25146,6 @@ lemma shd_all<K, V, A: Allocator>(w: &Rem<K, V>, m1: &Model<(K, V), K, V>, m2: &
     }
 }
 
-// The held claims of the model after a shrink's first step (`sh_rel`, model `m1`): the child, of index 0
-// now (`gi`), at the root; the others where they were, but the child's old index.
 lemma shrink_held_at<K, V, A: Allocator>(w: &Rem<K, V>, m1: &Model<(K, V), K, V>)
     requires w.m.nodes.len() > 0 && w.m.nodes[0].ch.len() > 0 && w.cx == w.m.nodes[0].ch[0] && w.m.sh_rel(m1)
     requires forall i in 0..w.m.nodes.len() { i == 0 || i == w.cx || mem_held::<K, V, A>(&w.m, i) }
@@ -26586,8 +25165,6 @@ lemma shrink_held_at<K, V, A: Allocator>(w: &Rem<K, V>, m1: &Model<(K, V), K, V>
     }
 }
 
-// The held claims of model `ad.m`, model `w.m` without node `w.cy` (the last moved there): every node held
-// where it was, but the one at `mg_tj`, which may not know its index yet.
 lemma held_mv<K, V, A: Allocator>(w: &Rem<K, V>, ad: &Ad<K, V>)
     requires w.m.nodes.len() >= 2 && 0 <= w.ci && w.ci < w.m.nodes.len() && 0 <= w.cy && w.cy < w.m.nodes.len() && w.cy != w.ci
     requires w.m.drop_ptrs_hs(&ad.m, w.cy)
@@ -26606,21 +25183,17 @@ lemma held_mv<K, V, A: Allocator>(w: &Rem<K, V>, ad: &Ad<K, V>)
     }
 }
 
-// Every parent link of model `ad.m` its memory's, where `ad` names no stale one.
 lemma ad_none<K, V>(ad: &Ad<K, V>, lo: int)
     requires ad.c1 == -1 && ad.c2 == -1 && ad.hi1 <= lo && ad.hi2 <= ad.lo2
     requires forall i in 0..ad.m.nodes.len() { mem_link::<K, V>(&ad.m, i) || ad_st::<K, V>(ad, i, lo) }
     ensures forall i in 0..ad.m.nodes.len() { mem_link::<K, V>(&ad.m, i) }
 {}
 
-// Every parent link of model `ad.m` its memory's or a stale one.
 lemma ad_any<K, V>(ad: &Ad<K, V>, lo: int)
     requires forall i in 0..ad.m.nodes.len() { mem_link::<K, V>(&ad.m, i) }
     ensures forall i in 0..ad.m.nodes.len() { mem_link::<K, V>(&ad.m, i) || ad_st::<K, V>(ad, i, lo) }
 {}
 
-// The memory step of a shrink: root `p` (height `h`) gives up its edge 0, the result, and is freed through
-// its edge `e`; its child has no parent, and index 0 (`gi`).
 fn sh_mem<K, V, A: Allocator>(w: Rem<K, V>, alloc: &mut A, e: Edge<K, V, A>, p: *mut Leaf<K, V>, h: usize) Edge<K, V, A>
     requires rm_ok::<K, V, A>(&w) && sh_at::<K, V>(&w, p, h as int)
     requires e.bits != 0 && node_at::<K, V>(e.bits) == p && (e.bits & 1) == 0
@@ -26644,7 +25217,6 @@ fn sh_mem<K, V, A: Allocator>(w: Rem<K, V>, alloc: &mut A, e: Edge<K, V, A>, p: 
     return ce;
 }
 
-// Any leaf index `q` through `shrink_in`: moves to `0` if it was the promoted child `c`, else `ren(q, c, n)`.
 lemma sh_gap_step<K, V>(m0: &Model<(K, V), K, V>, m1: &Model<(K, V), K, V>, m2: &Model<(K, V), K, V>, c: int, q: int)
     requires m0.nodes.len() >= 2 && m0.nodes[0].h > 0 && 0 < c && c < m0.nodes.len() && m0.nodes[0].ch.len() == 1 && c == m0.nodes[0].ch[0]
     requires m0.sh_rel(m1) && m1.drop_rel(m2, c)
@@ -26688,8 +25260,6 @@ lemma sh_gap_step<K, V>(m0: &Model<(K, V), K, V>, m1: &Model<(K, V), K, V>, m2: 
     }
 }
 
-// Shrink the root `p` (height `h`, edge `e`), internal with no key: it is freed and its one child is the
-// root, at index 0, of a tree one lower. The child's edge.
 fn shrink_in<K, V, A: Allocator>(w: Rem<K, V>, alloc: &mut A, e: Edge<K, V, A>, p: *mut Leaf<K, V>, h: usize) (
     Rem<K, V>,
     Edge<K, V, A>
@@ -26750,8 +25320,6 @@ fn shrink_in<K, V, A: Allocator>(w: Rem<K, V>, alloc: &mut A, e: Edge<K, V, A>, 
     return (r, ce);
 }
 
-// The end of a merge (`merge_in`) after the memory step: the held claims move to model `ad.m`, the moved
-// node takes its new index, the stale children take their parents, and the state closes.
 fn mg_fin<K, V, A: Allocator>(
     w: Rem<K, V>,
     ad: &Ad<K, V>,
@@ -26802,7 +25370,6 @@ fn mg_fin<K, V, A: Allocator>(
     return w1;
 }
 
-// The only node at the root's height is the root.
 lemma root_height<K, V>(m: &Model<(K, V), K, V>, i: int)
     requires m.model_wf() && 0 <= i && i < m.nodes.len() && m.nodes[i].h == m.nodes[0].h
     ensures i == 0
@@ -26812,8 +25379,6 @@ lemma root_height<K, V>(m: &Model<(K, V), K, V>, i: int)
     }
 }
 
-// The dict of `s` without its pair `p`, whose key is equivalent to `key`: the dict without `key`, which it
-// maps to the pair's value.
 lemma dict_rm<K: Ord, V>(s: Seq<(K, V)>, p: int, key: K)
     requires sorted_kv::<K, V>(s) && 0 <= p && p < s.len() && K::equiv(&key, &s[p].0)
     ensures dict_of::<K, V>(del::<(K, V)>(s, p)) == dict_of::<K, V>(s).remove(key)
@@ -26825,7 +25390,6 @@ lemma dict_rm<K: Ord, V>(s: Seq<(K, V)>, p: int, key: K)
     dict_at::<K, V>(s, p, key);
 }
 
-// The edge bits of block `p`: its address, with the tag bit for a leaf.
 spec fn ebits<K, V>(p: *mut Leaf<K, V>, leaf: bool) usize {
     return if leaf {
         p as usize | 1
@@ -26834,8 +25398,6 @@ spec fn ebits<K, V>(p: *mut Leaf<K, V>, leaf: bool) usize {
     };
 }
 
-// The edge bits of a node's block `p` (not null, even) name it, are not 0, and have the tag bit exactly for a
-// leaf.
 lemma ebits_of<K, V>(p: *mut Leaf<K, V>, leaf: bool)
     requires (p as usize & 1) == 0 && p != null
     ensures node_at::<K, V>(ebits::<K, V>(p, leaf)) == p && ebits::<K, V>(p, leaf) != 0 && (ebits::<K, V>(p, leaf) & 1) == 1 == leaf
@@ -26882,7 +25444,6 @@ spec fn chain_new_off(gkl: int) int {
     return gkl + 1;
 }
 
-// The first `k` nodes of `chain_rel`'s model (`0 <= k <= m0.nodes.len() + ns.len()`).
 spec fn nodes_chain<K, V>(m0: &Model<(K, V), K, V>, o: int, ns: Seq<*mut Leaf<K, V>>, x: (K, V), k: int) Seq<
     NodeModel<(K, V), K, V>
 >
@@ -27079,9 +25640,6 @@ lemma nodes_chain_get<K, V>(m0: &Model<(K, V), K, V>, o: int, ns: Seq<*mut Leaf<
     }
 }
 
-// Whether `m1` is model `m0` after its pair `x` goes last into node `o` (internal, with room, its range ending
-// at the end of the pairs) before a new edge to a chain `ns` of empty nodes down to a leaf, at index
-// `nodes.len()` on (std's `push_last` into a full tail). Opaque: `chain_lens`, `chain_old`, `chain_new`.
 @opaque
 spec fn chain_rel<K, V>(m0: &Model<(K, V), K, V>, m1: &Model<(K, V), K, V>, o: int, ns: Seq<*mut Leaf<K, V>>, x: (K, V)) bool {
     let n = m0.nodes.len();
@@ -27092,7 +25650,6 @@ spec fn chain_rel<K, V>(m0: &Model<(K, V), K, V>, m1: &Model<(K, V), K, V>, o: i
     return m1.nodes == nodes_chain::<K, V>(m0, o, ns, x, n + h) && m1.gk == m0.gk.push(x);
 }
 
-// `chain_rel`'s model has `m0.nodes.len() + ns.len()` nodes and one more key.
 lemma chain_lens<K, V>(m0: &Model<(K, V), K, V>, m1: &Model<(K, V), K, V>, o: int, ns: Seq<*mut Leaf<K, V>>, x: (K, V))
     requires chain_rel::<K, V>(m0, m1, o, ns, x)
     ensures m1.nodes.len() == m0.nodes.len() + ns.len() && m1.gk.len() == m0.gk.len() + 1
@@ -27100,7 +25657,6 @@ lemma chain_lens<K, V>(m0: &Model<(K, V), K, V>, m1: &Model<(K, V), K, V>, o: in
     nodes_chain_len::<K, V>(m0, o, ns, x, m0.nodes.len() + ns.len());
 }
 
-// The fields of `chain_rel`'s model: an old node's.
 lemma chain_old<K, V>(
     m0: &Model<(K, V), K, V>,
     m1: &Model<(K, V), K, V>,
@@ -27138,7 +25694,6 @@ lemma chain_old<K, V>(
     nodes_chain_get::<K, V>(m0, o, ns, x, m0.nodes.len() + ns.len(), i);
 }
 
-// The fields of `chain_rel`'s model: node `n + j` of the chain.
 lemma chain_new<K, V>(
     m0: &Model<(K, V), K, V>,
     m1: &Model<(K, V), K, V>,
@@ -27176,7 +25731,6 @@ lemma chain_new<K, V>(
     nodes_chain_get::<K, V>(m0, o, ns, x, m0.nodes.len() + ns.len(), t);
 }
 
-// The `k` node indices from `n` up.
 spec fn ups(n: int, k: int) Seq<int>
     decreases k
 {
@@ -27197,14 +25751,12 @@ lemma ups_at(n: int, k: int)
     }
 }
 
-// The border after a chain push at level `d` (`chain_rel`): the old levels down to `o`, then the chain.
 spec fn chain_rbn(rbn: Seq<int>, d: int, n: int, h: int) Seq<int>
     requires 0 <= d && d < rbn.len()
 {
     return rbn.take(d + 1).concat(ups(n, h));
 }
 
-// Level `k` of `chain_rbn`: the old one down to level `d`, below it chain node `t`.
 lemma chain_rbn_at(rbn: Seq<int>, d: int, n: int, h: int, k: int, t: int)
     requires 0 <= d && d < rbn.len() && 0 <= h && 0 <= k && k < d + 1 + h && t == n + k - d - 1
     ensures chain_rbn(rbn, d, n, h).len() == d + 1 + h && chain_rbn(rbn, d, n, h)[k] == if k <= d {
@@ -27224,12 +25776,10 @@ lemma chain_rbn_at(rbn: Seq<int>, d: int, n: int, h: int, k: int, t: int)
     }
 }
 
-// Whether level `k` of border `rbn` of model `m` is a node at the root's height less `k`.
 spec fn bd_at<K, V>(m: &Model<(K, V), K, V>, rbn: Seq<int>, k: int) bool {
     return 0 <= k && k < rbn.len() && 0 <= rbn[k] && rbn[k] < m.nodes.len() && m.nodes[rbn[k]].h == m.nodes[0].h - k;
 }
 
-// Whether level `k + 1` of border `rbn` of model `m` is the last child of level `k`.
 spec fn bd_next<K, V>(m: &Model<(K, V), K, V>, rbn: Seq<int>, k: int) bool {
     if k < 0 || k + 1 >= rbn.len() || rbn[k] < 0 || rbn[k] >= m.nodes.len() {
         return false;
@@ -27238,7 +25788,6 @@ spec fn bd_next<K, V>(m: &Model<(K, V), K, V>, rbn: Seq<int>, k: int) bool {
     return 0 <= m.nodes[x].len && m.nodes[x].len < m.nodes[x].ch.len() && rbn[k + 1] == m.nodes[x].ch[m.nodes[x].len];
 }
 
-// Whether node `i` of model `m` is on border `rbn` at its level, or full.
 spec fn bd_full<K, V>(m: &Model<(K, V), K, V>, rbn: Seq<int>, i: int) bool {
     if i < 0 || i >= m.nodes.len() {
         return false;
@@ -27247,8 +25796,6 @@ spec fn bd_full<K, V>(m: &Model<(K, V), K, V>, rbn: Seq<int>, i: int) bool {
     return 0 <= m.nodes[i].h && 0 <= d && d < rbn.len() && (i == rbn[d] || m.nodes[i].len == CAPACITY as int);
 }
 
-// Whether `rbn` is the right border of model `m`: the root, then each one's last child, down to a leaf; every
-// node off it full. Opaque: `border_out` and `border_in`.
 @opaque
 spec fn border_ok<K, V>(m: &Model<(K, V), K, V>, rbn: Seq<int>) bool {
     if m.nodes.len() == 0 || m.nodes[0].h < 0 || rbn.len() != m.nodes[0].h + 1 {
@@ -27259,7 +25806,6 @@ spec fn border_ok<K, V>(m: &Model<(K, V), K, V>, rbn: Seq<int>) bool {
     } && forall i in 0..m.nodes.len() { bd_full::<K, V>(m, rbn, i) };
 }
 
-// The parts of `border_ok`.
 lemma border_out<K, V>(m: &Model<(K, V), K, V>, rbn: Seq<int>)
     requires border_ok::<K, V>(m, rbn)
     ensures m.nodes.len() > 0 && m.nodes[0].h >= 0 && rbn.len() == m.nodes[0].h + 1 && rbn[0] == 0
@@ -27268,7 +25814,6 @@ lemma border_out<K, V>(m: &Model<(K, V), K, V>, rbn: Seq<int>)
     ensures forall i in 0..m.nodes.len() { bd_full::<K, V>(m, rbn, i) }
 {}
 
-// `border_ok` from its parts.
 lemma border_in<K, V>(m: &Model<(K, V), K, V>, rbn: Seq<int>)
     requires m.nodes.len() > 0 && m.nodes[0].h >= 0 && rbn.len() == m.nodes[0].h + 1 && rbn[0] == 0
     requires forall k in 0..m.nodes[0].h + 1 { bd_at::<K, V>(m, rbn, k) }
@@ -27277,8 +25822,6 @@ lemma border_in<K, V>(m: &Model<(K, V), K, V>, rbn: Seq<int>)
     ensures border_ok::<K, V>(m, rbn)
 {}
 
-// The context of a chain push (`chain_rel`): node `o` of well formed model `m0`, at level `d` of border `rbn`,
-// internal with room, its range ending at the end of the pairs; chain `ns` of its height of even blocks.
 spec fn chain_at<K, V>(m0: &Model<(K, V), K, V>, rbn: Seq<int>, o: int, d: int, ns: Seq<*mut Leaf<K, V>>) bool {
     if !m0.model_wf() || !border_ok::<K, V>(m0, rbn) || m0.nodes.len() == 0 || d < 0 || d >= m0.nodes[0].h || d >= rbn.len() {
         return false;
@@ -27289,7 +25832,6 @@ spec fn chain_at<K, V>(m0: &Model<(K, V), K, V>, rbn: Seq<int>, o: int, d: int, 
     >(ns) && full_below::<K, V>(m0, rbn, d);
 }
 
-// Whether the levels of border `rbn` of model `m` below level `d` are full. Opaque: `full_at`.
 @opaque
 spec fn full_below<K, V>(m: &Model<(K, V), K, V>, rbn: Seq<int>, d: int) bool {
     return forall k in d + 1..rbn.len() as int {
@@ -27297,25 +25839,21 @@ spec fn full_below<K, V>(m: &Model<(K, V), K, V>, rbn: Seq<int>, d: int) bool {
     };
 }
 
-// Level `k` below level `d` of border `rbn` is full (`full_below`).
 lemma full_at<K, V>(m: &Model<(K, V), K, V>, rbn: Seq<int>, d: int, k: int)
     requires full_below::<K, V>(m, rbn, d) && d < k && k < rbn.len()
     ensures 0 <= rbn[k] && rbn[k] < m.nodes.len() && m.nodes[rbn[k]].len == CAPACITY as int
 {}
 
-// Whether each of blocks `ns` is even and not null, a node's. Opaque: `block_at`.
 @opaque
 spec fn blocks_ok<K, V>(ns: Seq<*mut Leaf<K, V>>) bool {
     return forall j in 0..ns.len() { (ns[j] as usize & 1) == 0 && ns[j] != null };
 }
 
-// Block `j` of `blocks_ok` blocks `ns`.
 lemma block_at<K, V>(ns: Seq<*mut Leaf<K, V>>, j: int)
     requires blocks_ok::<K, V>(ns) && 0 <= j && j < ns.len()
     ensures (ns[j] as usize & 1) == 0 && ns[j] != null
 {}
 
-// The parent link of node `n + j` of the chain of `chain_rel`'s model.
 lemma chain_up_new<K, V>(
     m0: &Model<(K, V), K, V>,
     m1: &Model<(K, V), K, V>,
@@ -27345,7 +25883,6 @@ lemma chain_up_new<K, V>(
     }
 }
 
-// The edge of node `n + j` of the chain of `chain_rel`'s model, above the leaf: to the next node.
 lemma chain_kid_new<K, V>(
     m0: &Model<(K, V), K, V>,
     m1: &Model<(K, V), K, V>,
@@ -27380,8 +25917,6 @@ lemma chain_kid_new<K, V>(
     m1.inner_one(i);
 }
 
-// A child `c` at edge `e` of old internal node `i` of `chain_rel`'s model: one more pair in its range exactly
-// where it is an ancestor of `o` (`size_after`), and then it is `i`'s last child and `i` an ancestor too.
 lemma chain_kid_size<K, V>(
     m0: &Model<(K, V), K, V>,
     m1: &Model<(K, V), K, V>,
@@ -27449,7 +25984,6 @@ lemma chain_kid_size<K, V>(
     }
 }
 
-// Edge `e` of old internal node `i != o` of `chain_rel`'s model is well formed.
 lemma chain_kid_old<K, V>(
     m0: &Model<(K, V), K, V>,
     m1: &Model<(K, V), K, V>,
@@ -27477,7 +26011,6 @@ lemma chain_kid_old<K, V>(
     assert m0.child_link(i, e) && m0.child_range(i, e) && m0.child_step(i, e) by {};
     assert m1.nodes[i].ch == m0.nodes[i].ch && m1.nodes[i].edge == m0.nodes[i].edge && m1.nodes[i].keys == m0.nodes[i].keys by {};
     assert m1.child_link(i, e) by {};
-    // One more pair in the ranges of `i` and `c` where they are ancestors of `o`: both at the last edge.
     let gi: int = if m0.anc(i, o, m0.nodes[i].h) {
         1
     } else {
@@ -27502,8 +26035,6 @@ lemma chain_kid_old<K, V>(
     assert m1.child_step(i, e) by {};
 }
 
-// The step of old edge `e` of node `o` of `chain_rel`'s model: to the next old child, or for the last one over
-// the new pair `x` to the chain.
 lemma chain_step_o<K, V>(
     m0: &Model<(K, V), K, V>,
     m1: &Model<(K, V), K, V>,
@@ -27552,7 +26083,6 @@ lemma chain_step_o<K, V>(
         assert 0 <= s0 && s0 < m1.nodes[o].off + m1.nodes[o].sz && s0 < m1.gk.len() && m1.gk[s0] == m1.nodes[o].keys[e] by {};
         m1.next_at(o, e, c, dn, s0);
     } else {
-        // The old last child ends where `o` did, at the end of the pairs: the new pair `x` follows it.
         chain_new::<K, V>(m0, m1, o, ns, x, 0, n);
         push_last::<int>(m0.nodes[o].ch, n);
         push_last::<(K, V)>(m0.nodes[o].keys, x);
@@ -27566,7 +26096,6 @@ lemma chain_step_o<K, V>(
     assert m1.child_step(o, e) by {};
 }
 
-// Old edge `e` of node `o` of `chain_rel`'s model is well formed: the last one now steps to the chain over `x`.
 lemma chain_kid_o<K, V>(
     m0: &Model<(K, V), K, V>,
     m1: &Model<(K, V), K, V>,
@@ -27596,7 +26125,6 @@ lemma chain_kid_o<K, V>(
     push_at::<usize>(m0.nodes[o].edge, ebits::<K, V>(ns[0], ns.len() == 1), e);
     assert m0.child_link(o, e) && m0.child_range(o, e) by {};
     assert m1.nodes[o].ch[e] == c && m1.nodes[o].edge[e] == m0.nodes[o].edge[e] by {};
-    // `c`, a child of `o`, is below it: no ancestor of `o`.
     m0.wf_at(c);
     assert m0.nodes[c].h == m0.nodes[o].h - 1 by {};
     if m0.anc(c, o, m0.nodes[c].h) {
@@ -27609,7 +26137,6 @@ lemma chain_kid_o<K, V>(
     assert m1.child_step(o, e) by {};
 }
 
-// The new last edge of node `o` of `chain_rel`'s model, to the chain, is well formed.
 lemma chain_kid_top<K, V>(
     m0: &Model<(K, V), K, V>,
     m1: &Model<(K, V), K, V>,
@@ -27643,7 +26170,6 @@ lemma chain_kid_top<K, V>(
     assert m1.child_step(o, e) by {};
 }
 
-// Old leaf `i` of `chain_rel`'s model keeps its keys: the new pair goes past every old range.
 lemma chain_leaf_old<K, V>(
     m0: &Model<(K, V), K, V>,
     m1: &Model<(K, V), K, V>,
@@ -27666,7 +26192,6 @@ lemma chain_leaf_old<K, V>(
     m0.leaf_push(m1, i, i, x);
 }
 
-// The parent link of old node `i` of `chain_rel`'s model holds: `o` keeps its old children's edges.
 lemma chain_up_old<K, V>(
     m0: &Model<(K, V), K, V>,
     m1: &Model<(K, V), K, V>,
@@ -27698,7 +26223,6 @@ lemma chain_up_old<K, V>(
     }
 }
 
-// The first `k` edges of old internal node `i` of `chain_rel`'s model are well formed.
 lemma chain_edges_old<K, V>(
     m0: &Model<(K, V), K, V>,
     m1: &Model<(K, V), K, V>,
@@ -27741,7 +26265,6 @@ lemma chain_edges_old<K, V>(
     }
 }
 
-// Old node `i` of `chain_rel`'s model is well formed.
 lemma chain_ok_old<K, V>(
     m0: &Model<(K, V), K, V>,
     m1: &Model<(K, V), K, V>,
@@ -27772,7 +26295,6 @@ lemma chain_ok_old<K, V>(
     }
 }
 
-// The first `k` nodes of `chain_rel`'s model are well formed.
 lemma chain_all<K, V>(
     m0: &Model<(K, V), K, V>,
     m1: &Model<(K, V), K, V>,
@@ -27798,7 +26320,6 @@ lemma chain_all<K, V>(
     }
 }
 
-// `chain_rel`'s model is well formed, its root's range from 0 holding the new pair too.
 lemma chain_model<K, V>(
     m0: &Model<(K, V), K, V>,
     m1: &Model<(K, V), K, V>,
@@ -27819,7 +26340,6 @@ lemma chain_model<K, V>(
     m0.anc_deep(0, o, m0.nodes[0].h - m0.nodes[o].h, m0.nodes[0].h);
 }
 
-// Level `k` of the border after a chain push (`chain_rbn`) is a node at the root's height less `k`.
 lemma chain_bd_at<K, V>(
     m0: &Model<(K, V), K, V>,
     m1: &Model<(K, V), K, V>,
@@ -27850,7 +26370,6 @@ lemma chain_bd_at<K, V>(
     }
 }
 
-// Level `k + 1` of the border after a chain push is the last child of level `k`.
 lemma chain_bd_next<K, V>(
     m0: &Model<(K, V), K, V>,
     m1: &Model<(K, V), K, V>,
@@ -27894,7 +26413,6 @@ lemma chain_bd_next<K, V>(
     }
 }
 
-// Node `i` after a chain push is on its border at its level, or full.
 lemma chain_bd_full<K, V>(
     m0: &Model<(K, V), K, V>,
     m1: &Model<(K, V), K, V>,
@@ -27937,7 +26455,6 @@ lemma chain_bd_full<K, V>(
     }
 }
 
-// The first `k` levels, links and nodes of the border after a chain push.
 lemma chain_bds<K, V>(
     m0: &Model<(K, V), K, V>,
     m1: &Model<(K, V), K, V>,
@@ -27984,7 +26501,6 @@ lemma chain_bd_fulls<K, V>(
     }
 }
 
-// The border after a chain push: the old levels down to `o`, then the chain.
 lemma chain_border<K, V>(
     m0: &Model<(K, V), K, V>,
     m1: &Model<(K, V), K, V>,
@@ -28010,21 +26526,17 @@ lemma chain_border<K, V>(
     border_in::<K, V>(m1, r1);
 }
 
-// `blocks_ok` from its parts.
 lemma blocks_in<K, V>(ns: Seq<*mut Leaf<K, V>>)
     requires forall j in 0..ns.len() { (ns[j] as usize & 1) == 0 && ns[j] != null }
     ensures blocks_ok::<K, V>(ns)
 {}
 
-// `chain_rel` from `nodes_chain`.
 lemma chain_intro<K, V>(m0: &Model<(K, V), K, V>, m1: &Model<(K, V), K, V>, o: int, ns: Seq<*mut Leaf<K, V>>, x: (K, V))
     requires 0 <= o && o < m0.nodes.len() && ns.len() >= 1 && m0.nodes[o].h == ns.len()
     requires m1.nodes == nodes_chain::<K, V>(m0, o, ns, x, m0.nodes.len() + ns.len()) && m1.gk == m0.gk.push(x)
     ensures chain_rel::<K, V>(m0, m1, o, ns, x)
 {}
 
-// Old node `i` (not `o`) of `chain_rel`'s model, whose memory was its model's: its memory is its model in the
-// new model too.
 lemma chain_body_old<K, V, A: Allocator>(
     m0: &Model<(K, V), K, V>,
     m1: &Model<(K, V), K, V>,
@@ -28047,8 +26559,6 @@ lemma chain_body_old<K, V, A: Allocator>(
     }
 }
 
-// Node `o` of `chain_rel`'s model, whose memory has the pair `x` last and the edge to the chain: its memory is
-// its model in the new model.
 lemma chain_body_o<K, V, A: Allocator>(
     m0: &Model<(K, V), K, V>,
     m1: &Model<(K, V), K, V>,
@@ -28080,8 +26590,6 @@ lemma chain_body_o<K, V, A: Allocator>(
     body_of::<K, V, A>(m1, o);
 }
 
-// Node `n + t` of the chain of `chain_rel`'s model, set by `spine_init` from spare `s[h - 1 - t]`: its memory is
-// its model in the new model, and it knows its index.
 lemma chain_body_new<K, V, A: Allocator>(
     m0: &Model<(K, V), K, V>,
     m1: &Model<(K, V), K, V>,
@@ -28148,15 +26656,11 @@ lemma chain_body_new<K, V, A: Allocator>(
     body_of::<K, V, A>(m1, i);
 }
 
-// The bytes of a node of one height and of another of the same kind (a leaf or an internal node).
 lemma height_same<K, V, A: Allocator>(a: int, b: int)
     requires a == 0 == (b == 0)
     ensures height_bytes::<K, V, A>(a) == height_bytes::<K, V, A>(b)
 {}
 
-// Every node of `chain_rel`'s model is held and its model: the old nodes but `o` kept their memory, `o` has
-// the pair last and the edge to the chain (`chain_top`), the chain's nodes are `spine_init`'s spares `s`. One
-// lemma, so that its claims move once (`but_held`).
 lemma chain_held<K, V, A: Allocator>(
     m0: &Model<(K, V), K, V>,
     m1: &Model<(K, V), K, V>,
@@ -28215,10 +26719,6 @@ lemma chain_held<K, V, A: Allocator>(
     work_map::<K, V, A>(m1);
 }
 
-// `push_last` of `key` and `value` into build `s` whose tail leaf is full: the pair goes last into border node
-// `o` (level `d`, with room, each level below it full), above a new chain of `h` empty nodes from spares `sp`
-// (in `a`) down to a new tail leaf (`chain_rel`), as std's `push_last` with `push_internal_level` and `push`.
-// The new build and tail.
 fn chain_w<K, V, A: Allocator>(
     s: Bs<K, V>,
     a: &mut [*mut Leaf<K, V>; SPARES],
@@ -28291,10 +26791,6 @@ fn chain_w<K, V, A: Allocator>(
     return (r, (*a)[0]);
 }
 
-// `push_last` of `key` and `value` past full root `root` (edge bits `rb`) of build `s`, each level below it full,
-// with spares `sp` (in `a`): the last, `(*a)[h]`, a new root above it (`bump_at`, std's `push_internal_level`),
-// then the pair in the new root above a chain of the other `h` spares down to a new tail leaf (`chain_w`). The
-// new build, tail and root.
 fn grow_w<K, V, A: Allocator>(
     s: Bs<K, V>,
     a: &mut [*mut Leaf<K, V>; SPARES],
@@ -28344,7 +26840,6 @@ fn grow_w<K, V, A: Allocator>(
     return (r, tail, rp);
 }
 
-// Node `n + j` of the chain of `chain_rel`'s model is well formed.
 lemma chain_ok_new<K, V>(
     m0: &Model<(K, V), K, V>,
     m1: &Model<(K, V), K, V>,
@@ -28373,7 +26868,6 @@ lemma chain_ok_new<K, V>(
     }
 }
 
-// Level `k > 0` of border `rbn`: the last child of level `k - 1`, which is its parent.
 lemma border_par<K, V>(m: &Model<(K, V), K, V>, rbn: Seq<int>, k: int)
     requires m.model_wf() && border_ok::<K, V>(m, rbn) && 0 < k && k <= m.nodes[0].h
     ensures 0 <= rbn[k - 1] && rbn[k - 1] < m.nodes.len() && 0 <= rbn[k] && rbn[k] < m.nodes.len()
@@ -28387,8 +26881,6 @@ lemma border_par<K, V>(m: &Model<(K, V), K, V>, rbn: Seq<int>, k: int)
     m.child_at(p, m.nodes[p].len);
 }
 
-// A node on the parent chain (`anc`, at most `dd` links) of level `d` of border `rbn` is the border's node at
-// its height.
 lemma border_anc<K, V>(m: &Model<(K, V), K, V>, rbn: Seq<int>, d: int, i: int, dd: int)
     requires m.model_wf() && border_ok::<K, V>(m, rbn) && 0 <= d && d <= m.nodes[0].h && 0 <= i && i < m.nodes.len()
     requires m.anc(i, rbn[d], dd)
@@ -28413,7 +26905,6 @@ lemma border_anc<K, V>(m: &Model<(K, V), K, V>, rbn: Seq<int>, d: int, i: int, d
     border_anc::<K, V>(m, rbn, d - 1, i, dd - 1);
 }
 
-// The ranges of the border's nodes end where the root's does.
 lemma border_end<K, V>(m: &Model<(K, V), K, V>, rbn: Seq<int>)
     requires m.model_wf() && border_ok::<K, V>(m, rbn)
     ensures forall k in 0..m.nodes[0].h + 1 {
@@ -28437,7 +26928,6 @@ lemma border_end<K, V>(m: &Model<(K, V), K, V>, rbn: Seq<int>)
     }
 }
 
-// The border of a model whose last leaf alone changed its count: the same border.
 lemma border_leaf<K, V>(m0: &Model<(K, V), K, V>, m1: &Model<(K, V), K, V>, rbn: Seq<int>, idx: int, kv: (K, V))
     requires border_ok::<K, V>(m0, rbn) && m0.ins_rel(m1, rbn[m0.nodes[0].h], idx, kv)
     ensures border_ok::<K, V>(m1, rbn)
@@ -28478,7 +26968,6 @@ lemma border_leaf<K, V>(m0: &Model<(K, V), K, V>, m1: &Model<(K, V), K, V>, rbn:
     border_in::<K, V>(m1, rbn);
 }
 
-// A sorted sequence with a pair of a greater key after its last: sorted.
 lemma sorted_push<K: Ord, V>(s: Seq<(K, V)>, x: (K, V))
     requires sorted_kv::<K, V>(s) && (s.len() == 0 || K::less(&s[s.len() - 1].0, &x.0))
     ensures sorted_kv::<K, V>(s.push(x))
@@ -28486,7 +26975,6 @@ lemma sorted_push<K: Ord, V>(s: Seq<(K, V)>, x: (K, V))
     assert forall i in 1..s.len() + 1 { K::less(&s.push(x)[i - 1].0, &s.push(x)[i].0) } by {};
 }
 
-// A model with a node, each holding a key, has a key.
 lemma gk_some<K, V>(m: &Model<(K, V), K, V>)
     requires m.model_wf() && m.filled(-1)
     ensures m.nodes.len() > 0 ==> m.gk.len() > 0
@@ -28497,13 +26985,11 @@ lemma gk_some<K, V>(m: &Model<(K, V), K, V>)
     }
 }
 
-// A model with no node: well formed, every node holding a key.
 lemma wf_none<K, V>(m: &Model<(K, V), K, V>)
     requires m.nodes.len() == 0
     ensures m.model_wf() && m.filled(-1)
 {}
 
-// The child at edge `e` of internal node `q`: the node its slot's bits name, of its index, with its live count.
 lemma kid_mem<K, V>(m: &Model<(K, V), K, V>, q: int, e: int)
     requires links_ok::<K, V>(m) && m.model_wf() && 0 <= q && q < m.nodes.len() && m.nodes[q].h > 0 && 0 <= e && e <= m.nodes[q].len
     ensures m.nodes[q].ch.len() == m.nodes[q].len + 1 && m.nodes[q].len <= CAPACITY as int
@@ -28516,7 +27002,6 @@ lemma kid_mem<K, V>(m: &Model<(K, V), K, V>, q: int, e: int)
     link_at::<K, V>(m, m.nodes[q].ch[e]);
 }
 
-// The parent of node `i` below the root: its index and the edge to `i`, which the node's links name.
 lemma par_mem<K, V>(m: &Model<(K, V), K, V>, i: int)
     requires links_ok::<K, V>(m) && m.model_wf() && 0 < i && i < m.nodes.len()
     ensures 0 <= m.nodes[i].par && m.nodes[i].par < m.nodes.len() && 0 <= m.nodes[i].pidx && m.nodes[i].pidx <= m.nodes[m.nodes[i].par].len
@@ -28529,10 +27014,6 @@ lemma par_mem<K, V>(m: &Model<(K, V), K, V>, i: int)
     link_at::<K, V>(m, i);
 }
 
-// One level of a removal's rebalance (std's `rebalance`) at node `node`, index `w.ci` below the root, of
-// height `h`, with fewer than MIN_LEN keys: takes a key from its left sibling (or right sibling if child 0)
-// where that sibling holds more than MIN_LEN, and stops; else merges them and goes on at the parent, which
-// may then hold no key. Updates tracked leaf gap `(gl, gi)` when `track` is true.
 fn rb_step<K, V, A: Allocator>(
     w: Rem<K, V>,
     alloc: &mut A,
@@ -28664,9 +27145,6 @@ fn rb_step<K, V, A: Allocator>(
     return (r, parent, false, gl1, gi1);
 }
 
-// The end of a removal's rebalance at the root `node` (edge `e`, height `h`) with fewer than MIN_LEN keys: a
-// leaf root with no key goes, and the model has no node; an internal one with no key gives way to its one
-// child (`shrink_in`); else nothing changes. The root's edge and height after.
 fn rb_root<K, V, A: Allocator>(
     w: Rem<K, V>,
     alloc: &mut A,
@@ -28721,10 +27199,6 @@ fn rb_root<K, V, A: Allocator>(
     return (w1, e, h);
 }
 
-// A removal's rebalance (std's `rebalance`) from node `node` (index `w.ci`, height `h`) up: each node with
-// fewer than MIN_LEN keys takes a key from a sibling or merges with it (`rb_left`, `rb_right`), up to the root
-// (`rb_root`), the only node at the root's height. The root's edge `e`, height `height`, and updated leaf gap
-// `(gl, gi)` after.
 fn rebalance_w<K, V, A: Allocator>(
     w: Rem<K, V>,
     alloc: &mut A,
@@ -28793,8 +27267,6 @@ fn rebalance_w<K, V, A: Allocator>(
     }
 }
 
-// Leaf `q` (not `ri`) through `merge_in`: moves to `ren(q, ri, n)` with the same pointer, height, and offset,
-// and its length (or the merged length if `q == li`).
 lemma mg_gap_step<K, V>(
     m0: &Model<(K, V), K, V>,
     m1: &Model<(K, V), K, V>,
@@ -28839,8 +27311,6 @@ lemma mg_gap_step<K, V>(
     }
 }
 
-// Merge node `r`, child `k + 1` of node `p` (`mg_pair`), of height `h`, into its left sibling `l` through `p`'s
-// key `k`, and free it: `p` loses that key and edge, and may then hold no key (the state's `z`).
 fn merge_in<K, V, A: Allocator>(w: Rem<K, V>, alloc: &mut A, p: *mut Leaf<K, V>, k: usize, h: usize) Rem<K, V>
     requires rm_ok::<K, V, A>(&w) && mg_pair::<K, V>(&w, k as int) && w.m.nodes[w.ci].ptr == p && h as int == w.m.nodes[w.cx].h
     requires w.z == -1 || w.z == w.cx || w.z == w.cy
@@ -28922,7 +27392,6 @@ fn merge_in<K, V, A: Allocator>(w: Rem<K, V>, alloc: &mut A, p: *mut Leaf<K, V>,
     return mg_fin::<K, V, A>(w, &ad, l, p, k, a, b, pn, h > 0);
 }
 
-// The facts a merge of `mg_pair`'s nodes reads (`merge_nodes`'s requirements), from `rm_ok`, and those nodes.
 fn mg_pre<K, V, A: Allocator>(w: Rem<K, V>, p: *mut Leaf<K, V>, k: usize, h: usize) (*mut Leaf<K, V>, *mut Leaf<K, V>)
     requires rm_ok::<K, V, A>(&w) && mg_pair::<K, V>(&w, k as int) && w.m.nodes[w.ci].ptr == p && h as int == w.m.nodes[w.cx].h
     ensures |r| r.0 == w.m.nodes[w.cx].ptr && r.1 == w.m.nodes[w.cy].ptr
@@ -28969,7 +27438,6 @@ fn mg_pre<K, V, A: Allocator>(w: Rem<K, V>, p: *mut Leaf<K, V>, k: usize, h: usi
     return (l, r);
 }
 
-// The merge step of `mg_mem`, returning the detached right edge `g` before freeing it.
 fn mg_merge_step<K, V, A: Allocator>(w: Rem<K, V>, p: *mut Leaf<K, V>, k: usize, h: usize) (
     *mut Leaf<K, V>,
     *mut Leaf<K, V>,
@@ -29021,7 +27489,6 @@ fn mg_merge_step<K, V, A: Allocator>(w: Rem<K, V>, p: *mut Leaf<K, V>, k: usize,
     return (l, r, g, ln + 1, pn, b);
 }
 
-// Whether node `i` is outside the three nodes touched by a merge (`w.cx`, `w.cy`, `w.ci`).
 @opaque
 spec fn mg_other<K, V>(w: &Rem<K, V>, i: int) bool {
     return 0 <= i && i < w.m.nodes.len() && i != w.cx && i != w.cy && i != w.ci;
@@ -29031,7 +27498,6 @@ lemma mg_other_all<K, V>(w: &Rem<K, V>)
     ensures forall i in 0..w.m.nodes.len() { trigger(mg_other::<K, V>(w, i)) == (i != w.cx && i != w.cy && i != w.ci) }
 {}
 
-// Free the detached right node `r` of a merge while keeping every other node's memory intact.
 fn mg_free_node<K, V, A: Allocator>(w: Rem<K, V>, alloc: &mut A, g: Edge<K, V, A>, r: *mut Leaf<K, V>, h: usize)
     requires 0 <= w.cx && w.cx < w.m.nodes.len() && 0 <= w.cy && w.cy < w.m.nodes.len() && 0 <= w.ci && w.ci < w.m.nodes.len()
     requires w.m.nodes[w.ci].h > 0 && w.m.nodes[w.cx].h == h as int
@@ -29075,8 +27541,6 @@ fn mg_free_node<K, V, A: Allocator>(w: Rem<K, V>, alloc: &mut A, g: Edge<K, V, A
     free_node::<K, V, A>(alloc, g, r, h);
 }
 
-// The memory of a merge of `mg_pair`'s nodes (`mg_pre`, `merge_nodes`): the right node `r`'s edge out of the
-// parent (the result's third), its keys and edges in the left node `l`.
 fn mg_mem<K, V, A: Allocator>(w: Rem<K, V>, alloc: &mut A, p: *mut Leaf<K, V>, k: usize, h: usize) (
     *mut Leaf<K, V>,
     usize,
@@ -29125,7 +27589,6 @@ fn mg_mem<K, V, A: Allocator>(w: Rem<K, V>, alloc: &mut A, p: *mut Leaf<K, V>, k
     return (l, a, pn, b);
 }
 
-// The memory of `steal_in`: `steal_in_pre`, then `steal_in_op`.
 fn steal_in_mem<K, V, A: Allocator>(w: Rem<K, V>, p: *mut Leaf<K, V>, k: usize, right: bool, h: usize, c: usize) (
     *mut Leaf<K, V>,
     *mut Leaf<K, V>
@@ -29194,8 +27657,6 @@ fn steal_in_mem<K, V, A: Allocator>(w: Rem<K, V>, p: *mut Leaf<K, V>, k: usize, 
     return (l, r);
 }
 
-// Point the children of `r` (node `ad.c1`, children `0..hi`) and, after a steal from the right, child `a` of
-// `l` (node `ad.c2`) at their parents: every parent link then the model's.
 fn in_adopt<K, V, A: Allocator>(
     ad: &Ad<K, V>,
     l: *mut Leaf<K, V>,
@@ -29242,9 +27703,6 @@ fn in_adopt<K, V, A: Allocator>(
     }
 }
 
-// Rebalance internal nodes `l` and `r`, children `k` and `k + 1` of node `p` (`in_pair`), of height `h`, through
-// `p`'s key `k`: one key and one edge from `r` onto the end of `l` (`right`), or `c` keys and `c` edges from `l`
-// onto the front of `r`. Both then hold a key.
 fn steal_in<K, V, A: Allocator>(w: Rem<K, V>, p: *mut Leaf<K, V>, k: usize, right: bool, h: usize, c: usize) Rem<K, V>
     requires w.m.model_wf() && forall i in 0..w.m.nodes.len() { held_m::<K, V, A>(&w.m, i) } && in_pair::<K, V>(
         &w,
@@ -29345,8 +27803,6 @@ fn steal_in<K, V, A: Allocator>(w: Rem<K, V>, p: *mut Leaf<K, V>, k: usize, righ
     return w1;
 }
 
-// The state `w1` after a change of nodes `x`, `y` and `z` of `w0`'s model that keeps its nodes, heights,
-// edges and parents: those three nodes' memory is `w1`'s model, the others' `w0`'s.
 lemma close_steal_leaf<K, V, A: Allocator>(w0: &Rem<K, V>, w1: &Rem<K, V>)
     requires w1.cx == w0.cx && w1.cy == w0.cy && w1.ci == w0.ci
     requires w1.m.model_wf() && w0.m.same_shape(&w1.m)

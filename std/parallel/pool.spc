@@ -1,22 +1,19 @@
-// SyncPool<A = Global>: a `std::alloc::pool::Pool` that every thread and task can share, after C++
-// `std::pmr::synchronized_pool_resource` ([mem.res.pool]). Each operation takes a `std::parallel::sync::Mutex`
-// around the pool, so the size classes, complexity, alignment, overhead, lifetime rules and exhaustion
-// behavior are the pool's (see std/alloc/pool.spc), plus one lock and one unlock per call. A contended lock
-// parks a coroutine instead of blocking its worker. The handle `SyncPoolAlloc` is `Send` and `Sync` when
-// `A` is `Send`, so containers that hold it can cross to other tasks while the pool lives.
-
+// Thread- and task-safe synchronized size-class pool allocator wrapping `std::alloc::pool::Pool<A>`
+// in a task-aware `Mutex`.
+// Contended allocations park coroutines instead of blocking OS worker threads; [`SyncPoolAlloc`]
+// handles are `Copy`, `Send`, and `Sync` when `A: Send`.
 import std::alloc::pool as apool;
 import std::parallel::sync;
 
-/// A size-class allocator shared by every thread and task, behind a task-aware lock. Owns its chunks and
-/// returns them upstream when freed. Containers allocate through `allocator()`.
+/// Synchronized size-class allocator shared across threads and tasks via a task-aware `Mutex`.
+///
+/// Containers allocate through handles returned by [`SyncPool::allocator`].
 @no_const
 pub struct SyncPool<A: Allocator = Global> {
     pool: sync::Mutex<apool::Pool<A>>,
 }
 
-/// The `Allocator` handle of a `SyncPool`: one reference, `Copy`, valid while the pool is borrowed for
-/// `'a`.
+/// Borrowed `Allocator` handle for a [`SyncPool`], `Copy`, `Send`, and `Sync` when `A: Send`.
 @no_const
 @derive(Copy)
 pub struct SyncPoolAlloc<'a, A: Allocator = Global> {
@@ -24,30 +21,28 @@ pub struct SyncPoolAlloc<'a, A: Allocator = Global> {
 }
 
 extend<A: Allocator> SyncPool<A> {
-    /// An empty pool whose chunks come from `upstream`; it requests nothing before the first `alloc`.
+    /// Create an empty synchronized pool backed by `upstream`.
     pub fn new_in(upstream: A) SyncPool<A> {
         return SyncPool::<A> { pool: sync::Mutex::<apool::Pool<A>>::new(apool::Pool::<A>::new_in(upstream)) };
     }
 
-    /// The allocator handle for containers. Every copy borrows the pool: it cannot be released, moved or
-    /// freed while a handle is live.
+    /// Return a `Copy` [`SyncPoolAlloc`] handle borrowing this pool.
     pub fn allocator(self: &SyncPool<A>) SyncPoolAlloc<A> {
         return SyncPoolAlloc::<A> { pool: &self.pool };
     }
 
-    /// Return every chunk upstream: every pooled block becomes invalid. No lock: `&mut self` excludes
-    /// every handle.
+    /// Return all pooled chunks to `upstream`, invalidating all pooled blocks.
     pub fn release(self: &mut SyncPool<A>) {
         self.pool.get_mut().release();
     }
 
-    /// Bytes of the chunks the pool holds for its size classes, under the lock.
+    /// Return total bytes held in pooled size-class chunks.
     pub fn bytes_reserved(self: &SyncPool<A>) usize {
         let g = self.pool.lock();
         return g.get().bytes_reserved();
     }
 
-    /// Bytes of the live blocks above `POOL_BLOCK_SIZE_MAX`, under the lock.
+    /// Return total bytes of live allocations above the pooled limit forwarded upstream.
     pub fn bytes_unpooled(self: &SyncPool<A>) usize {
         let g = self.pool.lock();
         return g.get().bytes_unpooled();
@@ -55,14 +50,13 @@ extend<A: Allocator> SyncPool<A> {
 }
 
 extend<A: Allocator + Default> SyncPool<A> {
-    /// An empty pool over a default-constructed upstream allocator.
+    /// Create an empty synchronized pool backed by `A::default()`.
     pub fn new() SyncPool<A> {
         return SyncPool::<A>::new_in(A::default());
     }
 }
 
 extend<'a, A: Allocator> SyncPoolAlloc<'a, A> as Allocator {
-    // A block of the shared pool: its allocator's, which the calls below take and give.
     pub spec fn owns(ptr: *mut void, size: usize, align: usize) bool {
         return apool::PoolAlloc::<A>::owns(ptr, size, align);
     }

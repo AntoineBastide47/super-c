@@ -1,16 +1,12 @@
-// The block counts of a `-fblock-counts` build (`build_system::manifest::CG_BLOCK_COUNTS`): each function
-// the compiler lowers counts the executions of each of its Core IR blocks into a contiguous flat counter
-// array (`__sc_bcr.main` on the main thread, and a private per-thread copy addressed via `__sc_bc_delta`
-// on every worker thread), and the registry (`__sc_bc_table`, `__sc_bc_len`, `Lower::count_registry`) names
-// them. The program's `main` calls `__sc_bc_init` and hands `__sc_bc_dump` to `atexit`. The loader adds
-// this module to such builds only (`Package::rt_counts`).
+// Runtime Core IR block-execution counter support linked only in `-fblock-counts` builds.
+// Maintains flat per-thread counter tables via `__sc_bc_delta`, merges worker tables on exit, and
+// writes the profile to `$SC_BLOCK_COUNTS` (`%p` expanded to PID) in `__sc_bc_dump`.
+
 import stdio;
 import stdlib;
 @platform(macos | ios | linux | android)
 import unistd;
 
-// One function of the registry: its symbol's name, its starting word offset in the counter buffer, and its
-// Core IR block count.
 struct Entry {
     name: *const u8,
     len: usize,
@@ -18,7 +14,6 @@ struct Entry {
     blocks: usize,
 }
 
-// One live worker thread's private counter buffer, linked into `BC_HEAD` under `BC_LOCK`.
 struct BufNode {
     next: *mut BufNode,
     prev: *mut BufNode,
@@ -30,7 +25,6 @@ const RELAXED: i32 = 0;
 const ACQUIRE: i32 = 1;
 const RELEASE: i32 = 2;
 
-// The registry and TLS delta accessor the compiler defines in the program (`Lower::count_registry`).
 extern "C" {
     fn __sc_bc_table() *const Entry;
     fn __sc_bc_len() usize;
@@ -44,7 +38,6 @@ extern "C" {
     fn atomic_store_i32(p: *mut i32, v: i32, mo: i32);
 }
 
-// Raw C allocator so per-thread counter buffers bypass the leak tracker.
 extern "C" "stdlib.h" {
     @import("malloc")
     fn c_malloc(n: usize) *mut void;
@@ -73,7 +66,6 @@ fn bc_unlock() {
     unsafe atomic_store_i32(&mut BC_LOCK, 0, RELEASE);
 }
 
-// Allocate a private zeroed counter buffer for this worker thread and point `__sc_bc_delta` to it.
 fn thread_enter() {
     let words = unsafe __sc_bc_words();
     if words == 0 {
@@ -102,7 +94,6 @@ fn thread_enter() {
     unsafe __sc_bc_set_delta(delta);
 }
 
-// Merge this exiting worker thread's buffer into `__sc_bcr.main` and release it.
 fn thread_exit() {
     unsafe __sc_bc_set_delta(0);
     let node = unsafe BC_NODE;
@@ -135,17 +126,13 @@ fn thread_exit() {
     unsafe c_free(node);
 }
 
-/// Install the per-thread counter hooks before user code spawns worker threads.
+/// Installs per-thread block-counter hooks before user code spawns worker threads.
 @export("__sc_bc_init")
 pub fn init() {
     unsafe __sc_rt_bc_hooks(thread_enter, thread_exit);
 }
 
-/// Append `name<TAB>count` for each function that ran, `count` the executions of its blocks, to the file
-/// that $SC_BLOCK_COUNTS names, and `name<TAB>c0 c1 ..`, the executions of each of its blocks, to the file
-/// that $SC_BLOCK_PROFILE names (a profile `SC_PROFILE_USE` reads), with each `%p` in a name this
-/// process's id, so the processes of one run write files of their own. Nothing for a variable not set or
-/// a file that does not open.
+/// Merges thread-local block counters and writes the profile to `$SC_BLOCK_COUNTS` (no-op if unset).
 @export("__sc_bc_dump")
 pub fn dump() {
     let want_totals = stdlib::getenv("SC_BLOCK_COUNTS") != null;
@@ -154,7 +141,6 @@ pub fn dump() {
         return;
     }
     let main_ptr = unsafe __sc_bc_main();
-    // Fold any still-alive worker threads (such as parked scheduler pool threads) into `main_ptr`.
     bc_lock();
     let mut node = unsafe BC_HEAD;
     while node != null {
@@ -212,7 +198,6 @@ pub fn dump() {
     }
 }
 
-// Append `text` to the file the variable `var` names, each `%p` in the name this process's id (`dump`).
 fn append(var: str, text: &String) {
     let v = stdlib::getenv(var);
     if v == null {

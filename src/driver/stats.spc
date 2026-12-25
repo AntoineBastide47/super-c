@@ -1,76 +1,68 @@
-// Build statistics for one engine build: a monotonic timestamp at every phase boundary and memory
-// samples at the five reporting boundaries, published as one JSON object when SC_BUILD_STATS names a sink ("-" is stderr; anything else is a file the
-// object is appended to as one line). SC_BUILD_MEM additionally turns the runtime allocation
-// tracker on for the build, so the samples carry requested bytes, allocation counts, retained
-// bytes and the survivors of every earlier phase; without it those fields stay zero. With neither
-// variable set every entry point returns on a null pointer and the build pays nothing.
+// Per-build phase timing and memory statistics (`SC_BUILD_STATS`, `SC_BUILD_MEM`).
+// Records monotonic timestamps across `B_*` pipeline boundaries and allocation/RSS samples
+// at five memory boundaries, appending one JSON object to stderr (`"-"`) or a file.
+// Zero-overhead no-op when neither `SC_BUILD_STATS` nor `arm()` is active.
 import stdio;
 import stdlib;
 import std::platform::process;
 import std::parallel::platform as platform;
 import lsp::json as ljson;
 
-// Allocation statistics of the runtime's leak tracker (std/rt/base.spc), bound by C symbol.
+// Bound to `std/rt/base.spc` leak tracker counters.
 extern "C" {
     fn sc_lk_stats_enable() i32;
     fn sc_lk_epoch_set(e: u32) void;
     fn sc_lk_stats(out: *mut u64) void;
 }
 
-/// Phase boundaries in pipeline order: phase `k` runs from boundary `k - 1` to boundary `k`, so
-/// the phases partition the build and their sum is the total by construction.
+/// Pipeline phase boundaries in execution order; phase `k` spans `t[k - 1]..t[k]`.
 pub(package) const B_START: usize = 0;
-pub(package) const B_SETUP: usize = 1; // the profile, the jobs and the link record's paths
-pub(package) const B_STAMP: usize = 2; // emit-stamp check
-pub(package) const B_LOAD: usize = 3; // load, lex, parse
+pub(package) const B_SETUP: usize = 1;
+pub(package) const B_STAMP: usize = 2;
+pub(package) const B_LOAD: usize = 3;
 pub(package) const B_RESOLVE: usize = 4;
-pub(package) const B_TYPECHECK: usize = 5; // typecheck and deferred signature work
-pub(package) const B_BORROWCK: usize = 6; // Core IR lowering and borrow analysis
-pub(package) const B_CHECKS: usize = 7; // layout, facts verification, always-panics, deferred asserts
-pub(package) const B_PREPARE: usize = 8; // runtime and external C wrappers, live set, emit order
-pub(package) const B_PLAN: usize = 9; // instance discovery and emission planning
-pub(package) const B_RENDER: usize = 10; // C rendering, or LIR lowering (to S_LOWERED) and optimization in a native build
-pub(package) const B_PUBLISH: usize = 11; // native objects (to S_GENERATED), files written, per-TU cache, orphan prune, emit stamp record
-pub(package) const B_SYNC: usize = 12; // external transpiler record and stamp install
-pub(package) const B_LINK: usize = 13; // the own linker
+pub(package) const B_TYPECHECK: usize = 5;
+pub(package) const B_BORROWCK: usize = 6;
+pub(package) const B_CHECKS: usize = 7;
+pub(package) const B_PREPARE: usize = 8;
+pub(package) const B_PLAN: usize = 9;
+pub(package) const B_RENDER: usize = 10;
+pub(package) const B_PUBLISH: usize = 11;
+pub(package) const B_SYNC: usize = 12;
+pub(package) const B_LINK: usize = 13;
 pub(package) const B_COUNT: usize = 14;
-/// Boundaries inside the backend's phases, past B_COUNT, which only the phase hook sees (`mark_sub`; the
-/// record keeps B_RENDER and B_PUBLISH whole): in `render`, the bodies lowered to LIR before the optimizer
-/// runs; in `publish`, the native objects generated before the files are written.
+/// Backend sub-boundaries past `B_COUNT`, delivered only to `PhaseHook` via `mark_sub`.
 pub(package) const S_LOWERED: usize = B_COUNT;
 pub(package) const S_GENERATED: usize = B_COUNT + 1;
 
-// Memory boundaries, as indexes into the samples: frontend, borrow analysis, C plan, C output
-// published, build complete. Epoch `k` covers the allocations made before memory boundary `k`.
 const MEM_N: usize = 5;
-const EPOCHS: usize = 8; // SC_LK_EPOCHS in the runtime
-const STATS_WORDS: usize = 18; // the sc_lk_stats record: 2 + 2 * EPOCHS
-const LIVE_N: usize = 80; // MEM_N * EPOCHS * 2
+const EPOCHS: usize = 8;
+const STATS_WORDS: usize = 18;
+const LIVE_N: usize = 80;
 static_assert(STATS_WORDS == 2 + 2 * EPOCHS, "the sc_lk_stats record is two counters plus a pair per epoch");
 static_assert(LIVE_N == MEM_N * EPOCHS * 2, "one (count, bytes) pair per boundary and epoch");
 
 pub(package) struct BuildStats {
-    pub(package) t: Array<u64, B_COUNT>, // ns; 0 = boundary not reached
+    pub(package) t: Array<u64, B_COUNT>,
     pub(package) mem_on: bool,
     pub(package) rss: Array<i64, MEM_N>,
     pub(package) alloc_n: Array<u64, MEM_N>,
     pub(package) alloc_bytes: Array<u64, MEM_N>,
-    pub(package) live: Array<u64, LIVE_N>, // per boundary, per epoch: count, bytes
+    pub(package) live: Array<u64, LIVE_N>,
     pub(package) skip_emit: bool,
     pub(package) jobs: u32,
-    pub(package) total_c: usize, // the objects the link takes
-    pub(package) stale_n: usize, // the objects this build wrote
+    pub(package) total_c: usize,
+    pub(package) stale_n: usize,
     pub(package) linked: bool,
     pub(package) rc: i32,
     pub(package) profile: String,
     pub(package) bin: String,
-    pub(package) relower_reflect: u64, // instance re-lowerings for a reflection binder (emit::probe)
-    pub(package) relower_zst: u64, // instance re-lowerings for a zero-size condition
+    pub(package) relower_reflect: u64,
+    pub(package) relower_zst: u64,
 }
 
-/// An observer of the phase boundaries: `at(ctx, b)` runs at every `mark(b)`, whether or not a record
-/// is being collected. The in-process benchmark samples its own counters through it, so its phases are
-/// the build's phases by construction.
+/// Phase boundary observer invoked by `mark` and `mark_sub` even when stats collection is off.
+/// Ownership: caller must keep the pointee alive while installed via `set_hook`.
 pub(package) struct PhaseHook {
     pub(package) ctx: *mut void,
     pub(package) at: fn(*mut void, usize) void,
@@ -81,23 +73,22 @@ static mut G_STATS: *mut BuildStats = null
 static mut G_ARMED: bool = false;
 static mut G_HOOK: *const PhaseHook = null;
 
-/// Install `h` as the phase observer; null removes it. The caller keeps `h` alive while it is installed.
+/// Install phase observer `h`; pass `null` to clear.
 pub(package) fn set_hook(h: *const PhaseHook) {
     unsafe G_HOOK = h;
 }
 
-/// Collect the next build's statistics even when SC_BUILD_STATS is unset (the in-process benchmark
-/// reads them back through `last`).
+/// Force stats retention for the next build even when `SC_BUILD_STATS` is unset.
 pub(package) fn arm() {
     unsafe G_ARMED = true;
 }
 
-/// The statistics of the build in progress, or of the last finished one; null when collection is off.
+/// Return the active or last retained stats record, or `null` when collection is off.
 pub(package) fn last() *mut BuildStats {
     return unsafe G_STATS;
 }
 
-/// Drop the retained record. `finish` does this itself unless `arm` asked for the record to stay.
+/// Free the retained stats record, if any.
 pub(package) fn release() {
     let g = unsafe G_STATS;
     if g == null {
@@ -109,15 +100,13 @@ pub(package) fn release() {
     unsafe ga.dealloc(g, sizeof(BuildStats), alignof(BuildStats));
 }
 
-/// Start collecting for a build when SC_BUILD_STATS is set or `arm` was called; SC_BUILD_MEM turns
-/// the allocation tracker on. Called once per engine build, before any phase work.
+/// Initialize stats collection for a build; call once before any phase work.
 pub(package) fn begin() {
     release();
     if stdlib::getenv("SC_BUILD_STATS") == null && !unsafe G_ARMED {
         return;
     }
-    // `mem.on` is false when the runtime this compiler links predates the tracker's counters (a
-    // bootstrap build): the record then carries no allocation columns rather than zeros.
+    // Bootstrap binaries linked against an older runtime return 0; omit memory columns rather than logging zeros.
     let mem = stdlib::getenv("SC_BUILD_MEM") != null && unsafe sc_lk_stats_enable() != 0;
     let mut ga = Global {};
     let g = (unsafe ga.alloc(sizeof(BuildStats), alignof(BuildStats))) as *mut BuildStats;
@@ -145,7 +134,6 @@ pub(package) fn begin() {
     }
 }
 
-// The memory boundary a phase boundary reports at, or MEM_N for the others.
 const fn mem_index(b: usize) usize {
     if b == B_TYPECHECK {
         return 0;
@@ -165,8 +153,8 @@ const fn mem_index(b: usize) usize {
     return MEM_N;
 }
 
-/// Record that boundary `b` was reached now. Every boundary before it that was never reached
-/// (a skipped emission) is stamped with the same instant, so the phases stay a partition.
+/// Stamp boundary `b` with the current monotonic timestamp, backfilling any unreached
+/// earlier boundaries with the same instant so phase durations partition the build.
 pub(package) fn mark(b: usize) {
     let h = unsafe G_HOOK;
     if h != null {
@@ -195,7 +183,6 @@ pub(package) fn mark(b: usize) {
     }
 }
 
-/// Tell the phase hook that sub-boundary `s` (`S_LOWERED`, `S_GENERATED`) was reached now.
 pub(package) fn mark_sub(s: usize) {
     let h = unsafe G_HOOK;
     if h != null {
@@ -204,7 +191,6 @@ pub(package) fn mark_sub(s: usize) {
     }
 }
 
-// The tracker's sample at boundary k: cumulative counters and the live-by-epoch table.
 fn sample(g: &mut BuildStats, k: usize) {
     let mut w = Array::<u64, STATS_WORDS>::new();
     unsafe sc_lk_stats(&mut w[0]);
@@ -216,7 +202,6 @@ fn sample(g: &mut BuildStats, k: usize) {
     }
 }
 
-/// The emission's per-instance re-lowering counts, by reason (from the merged emission probe).
 pub(package) fn relower(reflect: u64, zst: u64) {
     let gp = unsafe G_STATS;
     if gp == null {
@@ -227,8 +212,8 @@ pub(package) fn relower(reflect: u64, zst: u64) {
     g.relower_zst = zst;
 }
 
-/// The build finished with `rc`: publish the record to the SC_BUILD_STATS sink when one is named,
-/// then drop it unless `arm` keeps it for `last`.
+/// Finalize the build with exit code `rc`, emit JSON to `SC_BUILD_STATS` if set, and
+/// release the record unless `arm()` requested retention.
 pub(package) fn finish(rc: i32) {
     let g = unsafe G_STATS;
     if g == null {
@@ -260,7 +245,6 @@ pub(package) fn finish(rc: i32) {
     }
 }
 
-/// The name of the phase that ends at boundary `k + 1`.
 pub(package) const PHASE_NAMES: [str<'static>; 13] = [
     "setup",
     "stamp",
@@ -296,9 +280,6 @@ fn push_bool(out: &mut String, v: bool) {
     }
 }
 
-/// The record as one JSON object (no trailing newline). Every "ms" entry is a phase of the
-/// partition and `total` is their sum; `units` counts the objects the link takes, `stale` the ones this
-/// build wrote.
 pub(package) fn json(g: &BuildStats, out: &mut String) {
     out.push_str("{\"v\":2,\"ok\":");
     push_bool(out, g.rc == 0);
@@ -361,8 +342,6 @@ pub(package) fn json(g: &BuildStats, out: &mut String) {
         out.push_u64(live_n);
         out.push_str(",\"live_mib\":");
         push_mib(out, live_b);
-        // Survivors by origin: entry e is what epoch e (the phase ending at memory boundary e)
-        // allocated and still holds here; e == k is the phase that just ended.
         out.push_str(",\"survivors\":[");
         for e in 0..k + 1 {
             if e != 0 {

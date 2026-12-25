@@ -1,20 +1,19 @@
-// What structured control flow needs from a LIR body's control-flow graph (Ramsey, "Beyond Relooper",
-// ICFP 2022): reverse postorder, immediate dominators (Cooper, Harvey and Kennedy's iteration), the
-// forward in-edges of each block, the loop headers, and each block's dominator-tree children in reverse
-// postorder. The graph is reducible (the verifier checks it), so an edge to a block whose number is not
-// above its source's is a back edge, and its target dominates its source.
+// CFG structural analysis for structured-control-flow backends (Ramsey, "Beyond Relooper", ICFP 2022).
+// Consumes a LIR `Body` and its `Live` RPO/predecessor tables to compute immediate dominators,
+// forward in-edge counts, loop headers, and RPO-ordered dominator-tree children. Assumes a
+// reducible CFG (enforced by `lir::verify`), where `rpo[t] <= rpo[s]` characterizes back edges.
+
 import lir::ir as *;
 import codegen::live as lv;
 
-/// The structure of one body.
 pub(package) struct Shape {
-    pub(package) rpo: Vector<u32>, // per block, its reverse postorder number (NONE: unreachable)
-    pub(package) order: Vector<u32>, // the reachable blocks in reverse postorder
-    pub(package) idom: Vector<u32>, // per block, its immediate dominator (the entry's is itself)
-    pub(package) fwd: Vector<u32>, // per block, its forward in-edges, one per edge
-    pub(package) header: Vector<bool>, // per block, the target of a back edge
-    pub(package) kids_at: Vector<u32>, // per block, the start of its children in `kids`; one more entry at the end
-    pub(package) kids: Vector<u32>, // the dominator-tree children, each block's in reverse postorder
+    pub(package) rpo: Vector<u32>, /// per-block RPO rank (`NONE` if unreachable)
+    pub(package) order: Vector<u32>, /// reachable block IDs in RPO order
+    pub(package) idom: Vector<u32>, /// immediate dominator per block (entry's is itself)
+    pub(package) fwd: Vector<u32>, /// non-back-edge predecessor count per block
+    pub(package) header: Vector<bool>, /// true for back-edge targets
+    pub(package) kids_at: Vector<u32>, /// CSR offsets into `kids` (len `nb + 1`)
+    pub(package) kids: Vector<u32>, /// dominator-tree children per block in RPO order
     succ: Vector<u32>,
 }
 
@@ -23,17 +22,15 @@ extend Shape {
         return Shape {};
     }
 
-    /// Whether block `k` is a merge node: two or more forward in-edges.
     pub(package) const fn merge(self: &Self, k: u32) bool {
         return self.fwd[k as usize] >= 2;
     }
 
-    /// Whether the edge from block `s` to block `t` is a back edge.
     pub(package) const fn back(self: &Self, s: u32, t: u32) bool {
         return is_back_edge(self.rpo[s as usize], self.rpo[t as usize]);
     }
 
-    /// Analyze `b`, which `l` analyzed (`Live::run`): its reverse postorder and predecessor lists.
+    /// Compute dominators, loop headers, and dominator children for `b` from `l`'s RPO and predecessors.
     pub(package) fn run(self: &mut Self, b: &Body, l: &lv::Live) {
         let nb = b.blocks.len();
         self.rpo.truncate(0);
@@ -53,7 +50,6 @@ extend Shape {
                 self.order[self.rpo[k] as usize] = k as u32;
             }
         }
-        // Forward edges and loop headers.
         for q in 0..self.order.len() {
             let k = self.order[q];
             let t = b.insts[(b.blocks[k as usize].start + b.blocks[k as usize].len - 1) as usize];
@@ -68,7 +64,6 @@ extend Shape {
             }
         }
         self.dominators(b, l);
-        // The children of each block, in reverse postorder (CSR over `order`).
         fill(&mut self.kids_at, nb + 1, 0);
         for q in 1..self.order.len() {
             let k = self.order[q];
@@ -88,15 +83,13 @@ extend Shape {
         }
     }
 
-    // Immediate dominators by Cooper, Harvey and Kennedy's iteration over reverse postorder, over `l`'s
-    // predecessor lists. A reducible graph settles in two passes; each pass is bounded by the edges.
+    // Cooper-Harvey-Kennedy iterative dominators; reducible CFGs converge in two RPO passes.
     const fn dominators(self: &mut Self, b: &Body, l: &lv::Live) {
         let nb = b.blocks.len();
         if self.order.len() == 0 {
             return;
         }
         self.idom[self.order[0] as usize] = self.order[0];
-        // Each pass that changes nothing ends the iteration; a pass changes at most every block.
         for _ in 0..nb + 1 {
             let mut changed = false;
             for q in 1..self.order.len() {
@@ -124,7 +117,6 @@ extend Shape {
         }
     }
 
-    // Whether block `d` dominates block `x` in `self.idom`.
     const fn dominates(self: &Self, d: u32, x: u32) bool {
         let mut k = x;
         for _ in 0..self.idom.len() + 1 {
@@ -139,8 +131,8 @@ extend Shape {
         return false;
     }
 
-    /// Post-pass verification of `Shape::run`: validates RPO bijection, dominator tree acyclicity
-    /// and dominance equation over reachable predecessors, and exact CSR consistency of `kids_at`/`kids`.
+    /// Validate RPO bijection, dominator soundness over predecessors, and `kids_at`/`kids` CSR order.
+    /// Returns `""` on success or a static tag naming the first violated invariant.
     pub(package) const fn verify_shape(self: &Self, b: &Body, l: &lv::Live) str<'static> {
         let nb = b.blocks.len();
         if self.rpo.len() != nb || self.idom.len() != nb || self.fwd.len() != nb || self.header.len() != nb || self.kids_at.len() != nb + 1 {
@@ -194,14 +186,12 @@ extend Shape {
     }
 }
 
-/// Whether an edge from RPO position `rpo_s` to `rpo_t` is a back edge in a reducible CFG.
 pub(package) const fn is_back_edge(rpo_s: u32, rpo_t: u32) bool
     ensures |r| r == rpo_t <= rpo_s
 {
     return rpo_t <= rpo_s;
 }
 
-// Forward edges strictly increase RPO rank, so the forward subgraph of a reducible CFG is a DAG.
 lemma reducible_forward_dag(rpo_s: u32, rpo_t: u32)
     requires !is_back_edge(rpo_s, rpo_t)
     ensures rpo_s < rpo_t

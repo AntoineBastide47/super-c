@@ -1,8 +1,7 @@
-// The compiler's own process glue, the parts that are no portable operating-system facility (those are in
-// std::platform): the build target of the running compiler, the argv[0] a WASI module is known by, the
-// process-tree jobserver (byte-range locks on one shared slot file) and the crash trace printed on SIGABRT.
-// POSIX (macOS, iOS, Linux, Android) goes through libc, Windows through the Win32 API, and wasm through
-// std::rt::libc, which has neither locks nor signals: there the jobserver is off and the trace is a no-op.
+// Non-portable compiler process glue: host platform/arch IDs, WASI `argv[0]` capture,
+// process-tree jobserver (`SC_JOBSERVER` byte-range locks on a shared slot file), and
+// SIGABRT crash traces. Uses libc on POSIX, Win32 on Windows, and no-ops on WASI where
+// neither file locks nor signals exist.
 import errno;
 import fcntl;
 import signal;
@@ -10,8 +9,6 @@ import stdio;
 import stdlib;
 import string as cstring;
 import unistd;
-
-// ---- C bindings: POSIX ------------------------------------------------------------------------------
 
 @platform(macos | ios | linux | android)
 extern "C" "stdlib.h" {
@@ -64,17 +61,14 @@ extern "C" "execinfo.h" {
     fn backtrace_symbols_fd(frames: *const *mut void, size: i32, fd: i32) void;
 }
 
-// ---- C bindings: Windows ----------------------------------------------------------------------------
-
 @platform(windows)
 extern "C" "windows.h" {
-    // `Offset` and `OffsetHigh` are the members of an anonymous union that overlays `Pointer`.
     @import("OVERLAPPED")
     struct OVERLAPPED {
         pub(package) Internal: usize,
         pub(package) InternalHigh: usize,
-        pub(package) Offset: u32,
-        pub(package) OffsetHigh: u32,
+        pub(package) Offset: u32, // overlays anonymous union Pointer low word
+        pub(package) OffsetHigh: u32, // overlays anonymous union Pointer high word
         pub(package) hEvent: *mut void,
     }
     fn CreateFileA(
@@ -114,10 +108,7 @@ extern "C" "windows.h" {
     const MAX_PATH: u32 = 260;
 }
 
-// ---- Build target -----------------------------------------------------------------------------------
-
-/// Platform index of the build: 0 windows, 1 macos (and ios), 2 linux, 3 wasm, 5 android (the default
-/// --target).
+/// Host platform index (0 windows, 1 macos/ios, 2 linux, 3 wasm, 5 android).
 pub(package) unsafe const fn sc_host_platform() i32 {
     return switch PLATFORM {
         Windows => 0,
@@ -128,7 +119,7 @@ pub(package) unsafe const fn sc_host_platform() i32 {
     };
 }
 
-/// Instruction set of the build: 0 x86_64, 1 aarch64, 2 wasm32 (the default --arch).
+/// Host architecture index (0 x86_64, 1 aarch64, 2 wasm32).
 pub(package) unsafe const fn sc_host_arch() i32 {
     return switch ARCH {
         X86_64 => 0,
@@ -137,26 +128,21 @@ pub(package) unsafe const fn sc_host_arch() i32 {
     };
 }
 
-// ---- argv[0] ----------------------------------------------------------------------------------------
-
-// The host's argv[0]: WASI has no other name for the running module.
 @platform(wasm)
 static mut ARGV0: *const char = null;
 
-/// Record the process's argv[0], which must outlive every `argv0_path` call: under WASI, where the
-/// module has no other name, an absolute argv[0] is the path `argv0_path` reports.
+/// Record the process `argv[0]` for WASI module path discovery.
+/// Safety: `argv0` must be null or a NUL-terminated string outliving every `argv0_path` call.
 @platform(wasm)
 pub(package) unsafe fn sc_set_argv0(argv0: *const char) {
     ARGV0 = argv0;
 }
-/// Record the process's argv[0], which must outlive every `argv0_path` call: under WASI, where the
-/// module has no other name, an absolute argv[0] is the path `argv0_path` reports.
+/// No-op on non-WASI hosts where the OS reports the executable path directly.
 @platform(!wasm)
 pub(package) unsafe const fn sc_set_argv0(_argv0: *const char) {}
 
-/// The path of the running module under WASI: an absolute argv[0] names the module file through a
-/// preopened root (`wasmtime run --dir=/ --argv0 <abs path>`); a relative one resolves against the
-/// guest's cwd, not the host's, so it gives the empty string, as does any other target.
+/// Return the running WASI module's path when `argv[0]` is absolute; empty otherwise.
+/// Relative paths resolve against guest cwd rather than host and are rejected.
 @platform(wasm)
 pub(package) fn argv0_path() String {
     let a = unsafe ARGV0;
@@ -165,36 +151,26 @@ pub(package) fn argv0_path() String {
     }
     return unsafe String::from_cstr(a);
 }
-/// The path of the running module under WASI: an absolute argv[0] names the module file through a
-/// preopened root (`wasmtime run --dir=/ --argv0 <abs path>`); a relative one resolves against the
-/// guest's cwd, not the host's, so it gives the empty string, as does any other target.
+/// Return empty string on non-WASI hosts.
 @platform(!wasm)
 pub(package) fn argv0_path() String {
     return String::new();
 }
 
-// ---- Process-tree jobserver ------------------------------------------------------------------------
-
-// The process-tree jobserver: `capacity` slots for the whole tree, one of them implicit to the process
-// that made it. Each other slot is one byte of a slot file, held by a byte-range lock: fcntl F_SETLK
-// (POSIX) or LockFileEx (Windows). The system drops a process's locks when it ends, by an exit, an abort
-// or a kill, so a slot is never lost, and a forked child does not inherit its parent's POSIX locks.
-// SC_JOBSERVER names the file to every process of the tree: "<slots>,<fd>" on POSIX, the inherited
-// descriptor of the unlinked file; "<slots>,<path>" on Windows, a temporary file the system deletes when
-// its last handle closes.
+// Process-tree jobserver state: one implicit slot belongs to the current process, and up to
+// `JS_SLOTS` extra slots are byte-range locks on the shared slot file (`SC_JOBSERVER`:
+// "<slots>,<fd>" on POSIX, "<slots>,<path>" on Windows). OS kernel releases locks on process exit.
 const JS_MAX: i32 = 1024;
 static mut JS_CLAIMED: i32 = 0;
 static mut JS_RELEASE_REGISTERED: bool = false;
 static mut JS_LOADED: bool = false;
 static mut JS_SLOTS: i32 = 0;
-static mut JS_OWN: [bool; JS_MAX as usize] = [false; JS_MAX as usize]; // the slot bytes this process holds
+static mut JS_OWN: [bool; JS_MAX as usize] = [false; JS_MAX as usize];
 @platform(windows)
 static mut JS_FILE: *mut void = null;
 @platform(macos | ios | linux | android)
 static mut JS_FD: i32 = -1;
 
-// A decimal integer at `s[*i]` as `sscanf`'s `%d` reads it: leading white space, an optional sign, at
-// least one digit. Advances `*i` past it; None when there is no digit or the value leaves i32.
 @platform(!wasm)
 const fn scan_int(s: str, i: &mut usize) Option<i32> {
     while *i < s.len() && (s.byte_at(*i) == b' ' || s.byte_at(*i) >= b'\t' && s.byte_at(*i) <= b'\r') {
@@ -225,7 +201,6 @@ const fn scan_int(s: str, i: &mut usize) Option<i32> {
     return Some(v as i32);
 }
 
-// The slots beside the implicit one that a budget of `capacity` workers gives, at most JS_MAX.
 @platform(!wasm)
 const fn js_extra_slots(capacity: i32) i32 {
     if capacity < 1 {
@@ -266,7 +241,8 @@ unsafe fn jobserver_load() bool {
     return true;
 }
 
-/// Create the process-tree jobserver when none exists. Returns 1 when a shared budget is active.
+/// Join an existing `SC_JOBSERVER` or create a new process-tree slot file for `capacity` total slots.
+/// Returns 1 when a shared jobserver is active, 0 on setup failure.
 @platform(windows)
 pub(package) unsafe fn sc_jobserver_init(capacity: i32) i32 {
     if jobserver_load() {
@@ -299,7 +275,7 @@ pub(package) unsafe fn sc_jobserver_init(capacity: i32) i32 {
     return 1;
 }
 
-// Lock (`lock`) or unlock slot byte `i`: 1 done, 0 another process holds it, -1 an error.
+// Lock or unlock slot byte `i`; returns 1 on success, 0 if held by another process, -1 on error.
 @platform(windows)
 unsafe fn jobserver_lock(i: i32, lock: bool) i32 {
     let mut ov = zeroed::<OVERLAPPED>();
@@ -328,7 +304,6 @@ unsafe fn jobserver_load() bool {
     if v == null {
         return false;
     }
-    // "<slots>,<fd>" and nothing after it.
     let s = str::from_cstr(v);
     let mut i: usize = 0;
     let mut n: i32 = 0;
@@ -359,7 +334,8 @@ unsafe fn jobserver_load() bool {
     return true;
 }
 
-/// Create the process-tree jobserver when none exists. Returns 1 when a shared budget is active.
+/// Join an existing `SC_JOBSERVER` or create a new unlinked slot file for `capacity` total slots.
+/// Leaves `fd` without `FD_CLOEXEC` so child processes inherit it. Returns 1 when active, 0 on failure.
 @platform(macos | ios | linux | android)
 pub(package) unsafe fn sc_jobserver_init(capacity: i32) i32 {
     if jobserver_load() {
@@ -376,7 +352,6 @@ pub(package) unsafe fn sc_jobserver_init(capacity: i32) i32 {
     if path.len() >= 1024 {
         return 0;
     }
-    // No FD_CLOEXEC: every process the tree starts inherits the descriptor.
     let fd = mkstemp(path.cstr_mut());
     if fd < 0 {
         return 0;
@@ -397,7 +372,7 @@ pub(package) unsafe fn sc_jobserver_init(capacity: i32) i32 {
     return 1;
 }
 
-// Lock (`lock`) or unlock slot byte `i`: 1 done, 0 another process holds it, -1 an error.
+// Lock or unlock slot byte `i`; returns 1 on success, 0 if held by another process, -1 on error.
 @platform(macos | ios | linux | android)
 unsafe fn jobserver_lock(i: i32, lock: bool) i32 {
     let mut fl = zeroed::<flock>();
@@ -409,7 +384,6 @@ unsafe fn jobserver_lock(i: i32, lock: bool) i32 {
     fl.l_whence = stdio::SEEK_SET as i16;
     fl.l_start = i;
     fl.l_len = 1;
-    // Bounded by the signals that interrupt the call.
     loop {
         if fcntl::fcntl(JS_FD, F_SETLK, &mut fl) == 0 {
             return 1;
@@ -424,7 +398,7 @@ unsafe fn jobserver_lock(i: i32, lock: bool) i32 {
     }
 }
 
-/// Create the process-tree jobserver when none exists. Returns 1 when a shared budget is active.
+/// Disabled on WASI (no child processes or file locks); always returns 0.
 @platform(wasm)
 pub(package) unsafe fn sc_jobserver_init(_capacity: i32) i32 {
     return 0;
@@ -440,7 +414,6 @@ unsafe fn jobserver_lock(_i: i32, _lock: bool) i32 {
     return -1;
 }
 
-// Take a free slot: true, or false when every slot is held. A lock error is fatal: the tree's budget is gone.
 unsafe fn jobserver_try_acquire() bool {
     if !jobserver_load() {
         return false;
@@ -461,7 +434,6 @@ unsafe fn jobserver_try_acquire() bool {
     return false;
 }
 
-// Give back one held slot: true, or false when this process holds none.
 unsafe fn jobserver_release() bool {
     if !jobserver_load() {
         return false;
@@ -478,7 +450,8 @@ unsafe fn jobserver_release() bool {
     return false;
 }
 
-/// Return all extra worker slots before this process waits on child work.
+/// Release all extra jobserver slots held by this process before waiting on child work.
+/// Panics: aborts if unlocking a held slot fails.
 pub(package) unsafe fn sc_jobserver_release_claim() {
     while JS_CLAIMED > 1 {
         if !jobserver_release() {
@@ -493,7 +466,8 @@ fn release_claim_at_exit() {
     unsafe sc_jobserver_release_claim();
 }
 
-/// Reserve up to `wanted` worker slots, including this process's inherited slot.
+/// Reserve up to `wanted` worker slots (including the implicit slot), registering an `atexit`
+/// release handler. Returns the granted slot count (>= 1); aborts on OS lock or `atexit` failure.
 pub(package) unsafe fn sc_jobserver_claim(wanted: i32) i32 {
     let want = wanted.max(1);
     if !jobserver_load() {
@@ -515,18 +489,13 @@ pub(package) unsafe fn sc_jobserver_claim(wanted: i32) i32 {
     return JS_CLAIMED;
 }
 
-// ---- Crash trace -----------------------------------------------------------------------------------
-
-// Every panic ends in abort(), which raises SIGABRT before the process dies: a handler is the one place a
-// stack survives to be printed. POSIX prints symbolized frames; Windows has no DWARF-aware symbolizer at
-// run time, so it prints each return address as an offset from the PE base (stable under ASLR) for
-// addr2line against the same binary.
 @platform(macos | ios | linux | android)
 fn trace_abort(_sig: i32) {
     let mut bt: [*mut void; 32] = [null as *mut void; 32];
     let n = unsafe backtrace(&mut bt[0], 32);
     unsafe backtrace_symbols_fd(&bt[0], n, 2);
 }
+// Prints ASLR-independent offsets from the PE image base for offline `addr2line` lookup.
 @platform(windows)
 fn trace_abort(_sig: i32) {
     let mut bt: [*mut void; 32] = [null as *mut void; 32];
@@ -540,13 +509,11 @@ fn trace_abort(_sig: i32) {
     unsafe stdio::fflush(stdio::stderr());
 }
 
-/// Install the crash handler that prints a backtrace on SIGABRT: every panic aborts, and would die
-/// silent otherwise. A no-op under WASI, which has neither signals nor a backtrace.
+/// Install the SIGABRT handler so panics print a backtrace before aborting.
 @platform(!wasm)
 pub(package) unsafe fn sc_trace_install() {
     signal::signal(signal::SIGABRT, trace_abort);
 }
-/// Install the crash handler that prints a backtrace on SIGABRT: every panic aborts, and would die
-/// silent otherwise. A no-op under WASI, which has neither signals nor a backtrace.
+/// No-op on WASI (no signals or runtime backtrace).
 @platform(wasm)
 pub(package) unsafe fn sc_trace_install() {}

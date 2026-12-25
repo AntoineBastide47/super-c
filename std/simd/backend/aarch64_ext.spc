@@ -1,4 +1,5 @@
-// Extended Advanced SIMD (Neon) entries (`@simd_impl`) for operations beyond the original 96 codes.
+// Extended AArch64 Neon `@simd_impl` lowerings for swizzle, widening arithmetic, dot
+// products, and opt-in approximate floating-point operations beyond the core op table.
 import std::cpu;
 import std::simd;
 import arm_neon as *;
@@ -103,8 +104,6 @@ fn v_u64(r: uint64x2_t) u64x2 {
     return x;
 }
 
-// ---- Swizzle2OrZero -----------------------------------------------------------------------------------
-
 @arch(aarch64)
 @simd_impl(simd::Op::Swizzle2OrZero, [cpu::Feature::Neon])
 fn swizzle2_or_zero_i8x16(a: i8x16, b: i8x16, idx: u8x16) i8x16 {
@@ -146,8 +145,6 @@ fn swizzle2_or_zero_u8x32(a: u8x32, b: u8x32, idx: u8x32) u8x32 {
     unsafe vst1q_u8(o + 16, vqtbl4q_u8(t, vld1q_u8(i + 16)));
     return r;
 }
-
-// ---- Widening add/mul ---------------------------------------------------------------------------------
 
 @arch(aarch64)
 @simd_impl(simd::Op::WidenAddLo, [cpu::Feature::Neon])
@@ -293,8 +290,6 @@ fn widen_mul_hi_u32x4(a: u32x4, b: u32x4) u64x2 {
     return v_u64(vmull_high_u32(q_u32(a), q_u32(b)));
 }
 
-// ---- Pairwise widen & dot -----------------------------------------------------------------------------
-
 @arch(aarch64)
 @simd_impl(simd::Op::PairwiseAddWiden, [cpu::Feature::Neon])
 fn pairwise_add_widen_i8x16(a: i8x16) i16x8 {
@@ -379,8 +374,6 @@ fn pairwise_dot_u32x4(a: u32x4, b: u32x4) u64x2 {
     return v_u64(vpaddq_u64(vmull_u32(vget_low_u32(qa), vget_low_u32(qb)), vmull_high_u32(qa, qb)));
 }
 
-// ---- Dot4Add ------------------------------------------------------------------------------------------
-
 @arch(aarch64)
 @simd_impl(simd::Op::Dot4Add, [cpu::Feature::Dotprod])
 fn dot4_add_i8x16_i8x16(acc: i32x4, a: i8x16, b: i8x16) i32x4 {
@@ -392,8 +385,6 @@ fn dot4_add_i8x16_i8x16(acc: i32x4, a: i8x16, b: i8x16) i32x4 {
 fn dot4_add_u8x16_u8x16(acc: i32x4, a: u8x16, b: u8x16) i32x4 {
     return v_s32(vreinterpretq_s32_u32(vdotq_u32(vreinterpretq_u32_s32(q_s32(acc)), q_u8(a), q_u8(b))));
 }
-
-// ---- Approx float ops ---------------------------------------------------------------------------------
 
 @arch(aarch64)
 @target_feature([cpu::Feature::Neon])

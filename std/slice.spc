@@ -1,34 +1,47 @@
-// Slice<T> / SliceMut<T>: borrowed (ptr, len) views over a contiguous run of `T`. Non-owning; they
-// never allocate or resize; the backing storage outlives them. `Slice<T>` is read-only; `SliceMut<T>`
-// permits in-place writes and is exclusive like Rust's `&mut [T]` (not `Copy`). These are the prelude
-// types `[]T` and `[]mut T` lower to (the `[]` sugar and array->slice coercion are wired separately);
-// the two public fields make them plain fat pointers, so `s.ptr` / `s.len` read directly, with the
-// methods mirroring the `str` / `Vector` surface. Building a view or writing a field needs `unsafe`.
+// Borrowed contiguous element views (`Slice<'a, T>` / `[]T` and `SliceMut<'a, T>` / `[]mut T`).
+// Non-owning `(ptr, len)` fat pointers; `Slice` is shared and `Copy`, `SliceMut` is exclusive
+// and permits in-place mutation, sorting, partitioning, and binary-heap algorithms.
+// Constructing a slice from raw pointers or writing its fields requires `unsafe`.
 
 import std::spec::seq as *;
 import std::spec::arith as arith;
 
-/// A borrowed, read-only view over `len` consecutive `T` at `ptr`.
+/// Borrowed read-only view (`[]T`) over `len` contiguous `T` elements at `ptr`.
+///
+/// Examples:
+///
+/// ```superc
+/// let mut v: Vector<i32> = Vector::new();
+/// v.push(3);
+/// v.push(1);
+/// v.push(2);
+/// v.as_mut_slice().sort();
+/// let s: Slice<i32> = v.as_slice();
+/// assert(s.is_sorted());
+/// assert(s.binary_search(&2) == Ok(1));
+/// ```
 pub struct Slice<'a, T> {
-    pub ptr: *const T, // first element
-    pub len: usize, // number of elements
+    /// Pointer to the first element (unused when `len == 0`).
+    pub ptr: *const T,
+    /// Number of elements in the slice.
+    pub len: usize,
 }
 
 extend<T> Slice<T> as Len {
-    /// Number of elements (the field and this method are the same value).
     pub const fn len(self: &Slice<T>) usize {
         return self.len;
     }
 }
 
 extend<T> Slice<T> {
-    /// True when the view has no elements.
+    /// Returns `true` if the slice contains zero elements.
     pub const fn is_empty(self: &Slice<T>) bool {
         return self.len == 0;
     }
 
-    /// Bounds-checked borrow of the element at `i`: panics when `i >= len`. Returns `&T` (not `T` by
-    /// value): a by-value copy would duplicate ownership of a `Free` element and double-free it.
+    /// Borrows the element at `i`.
+    ///
+    /// Panics: if `i >= self.len`.
     pub const fn get(self: &Slice<T>, i: usize) &T {
         if i >= self.len {
             panic("Slice::get: index out of bounds");
@@ -36,7 +49,9 @@ extend<T> Slice<T> {
         return &unsafe self.ptr[i];
     }
 
-    /// Bounds-checked borrow: panics when `i >= len`.
+    /// Borrows the element at `i`.
+    ///
+    /// Panics: if `i >= self.len`.
     pub const fn at(self: &Slice<T>, i: usize) &T {
         if i >= self.len {
             panic("Slice::at: index out of bounds");
@@ -44,13 +59,14 @@ extend<T> Slice<T> {
         return &unsafe self.ptr[i];
     }
 
-    /// Unchecked borrow: the caller PROVES `i < len` (hot loops with an established bound). Out of
-    /// range is undefined behavior, hence `unsafe`.
+    /// Borrows the element at `i` without bounds checking.
+    ///
+    /// Safety: `i` must be `< self.len`.
     pub unsafe const fn get_unsafe(self: &Slice<T>, i: usize) &T {
         return &self.ptr[i];
     }
 
-    /// Bounds-checked borrow: `Some(&elem)` when `i < len`, else `None`.
+    /// Borrows the element at `i` as `Some(&T)`, or returns `None` if `i >= self.len`.
     pub const fn get_checked(self: &Slice<T>, i: usize) Option<&T> {
         if i >= self.len {
             return None;
@@ -58,7 +74,9 @@ extend<T> Slice<T> {
         return Some(&unsafe self.ptr[i]);
     }
 
-    /// Borrows the first element; panics when the slice is empty.
+    /// Borrows the first element.
+    ///
+    /// Panics: if the slice is empty.
     pub const fn first(self: &Slice<T>) &T {
         if self.len == 0 {
             panic("Slice::first on an empty slice");
@@ -66,7 +84,9 @@ extend<T> Slice<T> {
         return &unsafe self.ptr[0];
     }
 
-    /// Borrows the last element; panics when the slice is empty.
+    /// Borrows the last element.
+    ///
+    /// Panics: if the slice is empty.
     pub const fn last(self: &Slice<T>) &T {
         if self.len == 0 {
             panic("Slice::last on an empty slice");
@@ -74,32 +94,35 @@ extend<T> Slice<T> {
         return &unsafe self.ptr[self.len - 1];
     }
 
-    /// A read-only pointer to the first element (the view's backing storage).
+    /// Returns a read-only raw pointer to the first element.
     pub const fn as_ptr(self: &Slice<T>) *const T {
         return self.ptr;
     }
 }
 
-/// A borrowed, writable view over `len` consecutive `T` at `ptr`.
+/// Borrowed exclusive mutable view (`[]mut T`) over `len` contiguous `T` elements at `ptr`.
 pub struct SliceMut<'a, T> {
-    pub ptr: *mut T, // first element
-    pub len: usize, // number of elements
+    /// Pointer to the first element (unused when `len == 0`).
+    pub ptr: *mut T,
+    /// Number of elements in the slice.
+    pub len: usize,
 }
 
 extend<T> SliceMut<T> as Len {
-    /// Number of elements in the view.
     pub const fn len(self: &SliceMut<T>) usize {
         return self.len;
     }
 }
 
 extend<T> SliceMut<T> {
+    /// Returns `true` if the mutable slice contains zero elements.
     pub const fn is_empty(self: &SliceMut<T>) bool {
         return self.len == 0;
     }
 
-    /// Bounds-checked borrow: panics when `i >= len`. Returns `&T` (not `T` by value) so a `Free`
-    /// element is never copied out into a second owner.
+    /// Borrows the element at `i`.
+    ///
+    /// Panics: if `i >= self.len`.
     pub const fn get(self: &SliceMut<T>, i: usize) &T {
         if i >= self.len {
             panic("SliceMut::get: index out of bounds");
@@ -107,7 +130,9 @@ extend<T> SliceMut<T> {
         return &unsafe self.ptr[i];
     }
 
-    /// Bounds-checked borrow: panics when `i >= len`.
+    /// Borrows the element at `i`.
+    ///
+    /// Panics: if `i >= self.len`.
     pub const fn at(self: &SliceMut<T>, i: usize) &T {
         if i >= self.len {
             panic("SliceMut::at: index out of bounds");
@@ -115,13 +140,14 @@ extend<T> SliceMut<T> {
         return &unsafe self.ptr[i];
     }
 
-    /// Unchecked borrow: the caller PROVES `i < len` (hot loops with an established bound). Out of
-    /// range is undefined behavior, hence `unsafe`.
+    /// Borrows the element at `i` without bounds checking.
+    ///
+    /// Safety: `i` must be `< self.len`.
     pub unsafe const fn get_unsafe(self: &SliceMut<T>, i: usize) &T {
         return &self.ptr[i];
     }
 
-    /// Bounds-checked shared borrow: `Some(&elem)` when `i < len`, else `None`.
+    /// Borrows the element at `i` as `Some(&T)`, or returns `None` if `i >= self.len`.
     pub const fn get_checked(self: &SliceMut<T>, i: usize) Option<&T> {
         if i >= self.len {
             return None;
@@ -129,19 +155,20 @@ extend<T> SliceMut<T> {
         return Some(&unsafe self.ptr[i]);
     }
 
-    /// Overwrite the element at `i`, freeing the replaced one: panics when `i >= len`. Takes the view by
-    /// value, as a call argument does: it is reborrowed for the call, so it needs no `mut` binding, and a
-    /// live borrow of an element from `get` rejects the call, as it rejects `s[i] = v`.
+    /// Replaces the element at `i` with `value`, freeing the overwritten element.
+    ///
+    /// Panics: if `i >= self.len`.
     pub const fn set(self: SliceMut<T>, i: usize, value: T) {
         if i >= self.len {
             panic("SliceMut::set: index out of bounds");
         }
-        // A store through the raw pointer frees nothing, so the replaced element is freed first.
         unsafe self.ptr[i].free();
         unsafe self.ptr[i] = value;
     }
 
-    /// Borrows the first element; panics when the slice is empty.
+    /// Borrows the first element.
+    ///
+    /// Panics: if the slice is empty.
     pub const fn first(self: &SliceMut<T>) &T {
         if self.len == 0 {
             panic("SliceMut::first on an empty slice");
@@ -149,7 +176,9 @@ extend<T> SliceMut<T> {
         return &unsafe self.ptr[0];
     }
 
-    /// Borrows the last element; panics when the slice is empty.
+    /// Borrows the last element.
+    ///
+    /// Panics: if the slice is empty.
     pub const fn last(self: &SliceMut<T>) &T {
         if self.len == 0 {
             panic("SliceMut::last on an empty slice");
@@ -157,22 +186,17 @@ extend<T> SliceMut<T> {
         return &unsafe self.ptr[self.len - 1];
     }
 
-    /// Pointer to the first element; never dereferenced for an empty view.
+    /// Returns a read-only raw pointer to the first element.
     pub const fn as_ptr(self: &SliceMut<T>) *const T {
         return self.ptr;
     }
 
-    /// Takes `&self` for the same reason as `set`: the mutable view exposes its `*mut T` without needing a
-    /// mutable binding, so `[]mut T` value parameters can hand the pointer to FFI without a redundant `mut`.
+    /// Returns a writable raw pointer to the first element.
     pub const fn as_mut_ptr(self: &SliceMut<T>) *mut T {
         return self.ptr;
     }
 }
 
-// Index conformances: the `[]` operator on a view calls them. Bounds-checked (panic) like the rest of
-// the surface; `get_unsafe` is the unchecked tier. `index_range` honors the written bounds: `..=`
-// includes `r.end`; an open end arrives as `len()`. A shared view's element and sub-view borrow what
-// the view borrows, not the view itself.
 extend<T> Slice<T> as Index<T, []T> {
     pub const fn index<'a>(self: &Slice<'a, T>, i: usize) &'a T {
         if i >= self.len {
@@ -182,8 +206,6 @@ extend<T> Slice<T> as Index<T, []T> {
     }
     @always_inline
     pub const fn index_range<'a>(self: &Slice<'a, T>, r: Range<usize>) []'a T {
-        // An inclusive end validates before `end + 1`, so `end == usize::MAX` cannot wrap past the
-        // check. One comparison per guard: the bounds-check pass removes each it proves.
         let hi = if r.inclusive {
             if r.end >= self.len {
                 panic_parts(type_info::<Self>().qualified_name, "[a..b]: range out of bounds");
@@ -211,8 +233,6 @@ extend<T> SliceMut<T> as Index<T, []T> {
     }
     @always_inline
     pub const fn index_range(self: &SliceMut<T>, r: Range<usize>) []T {
-        // An inclusive end validates before `end + 1`, so `end == usize::MAX` cannot wrap past the
-        // check. One comparison per guard: the bounds-check pass removes each it proves.
         let hi = if r.inclusive {
             if r.end >= self.len {
                 panic_parts(type_info::<Self>().qualified_name, "[a..b]: range out of bounds");
@@ -240,8 +260,6 @@ extend<T> SliceMut<T> as IndexMut<T, []mut T> {
     }
     @always_inline
     pub const fn index_range_mut(self: &mut SliceMut<T>, r: Range<usize>) []mut T {
-        // An inclusive end validates before `end + 1`, so `end == usize::MAX` cannot wrap past the
-        // check. One comparison per guard: the bounds-check pass removes each it proves.
         let hi = if r.inclusive {
             if r.end >= self.len {
                 panic_parts(type_info::<Self>().qualified_name, "[a..b]: range out of bounds");
@@ -260,65 +278,20 @@ extend<T> SliceMut<T> as IndexMut<T, []mut T> {
     }
 }
 
-// ---- Shared sequence algorithms ------------------------------------------------------------------------
-//
-// One implementation of sorting, selection, heaps, searching and rearrangement serves every contiguous
-// container: `Vector`, `Array` and `StaticVector` call these through their views. The algorithms move
-// elements bitwise through raw pointers and never copy one: a slot read hands its value to exactly one
-// destination. A comparator that panics aborts the process (there is no unwinding), so no caller can
-// observe a partly moved sequence.
-//
-// Complexity (n = length; the bounds are the C++ <algorithm> requirements or better):
-//   sort, sort_by, sort_by_key        O(n log n) comparisons in the worst case, O(n) on sorted, reversed
-//                                     or all-equal input; not stable; no allocation; O(log n) stack.
-//   sort_stable*                      O(n log n) comparisons in the worst case, O(n) on sorted or
-//                                     strictly reversed input; stable; one scratch block of n elements.
-//                                     Builtin integers in their natural order: O(n) (radix).
-//   sort_stable_in_place*             O(n log n) comparisons and O(n log^2 n) moves in the worst case,
-//                                     O(n) on sorted or strictly reversed input; stable; no heap memory
-//                                     (a 4 KiB stack buffer); O(log n) stack.
-//   select_nth_unstable*              O(n) comparisons on average and in the worst case; no allocation.
-//   heapify / push_heap / pop_heap    O(n) / O(log n) / O(log n); sort_heap O(n log n).
-//   binary_search*, partition_point   O(log n) comparisons; the sequence must be ordered by the same key.
-//   partition                         O(n) predicate calls, each element moved at most once; not stable.
-//   partition_dedup*                  O(n) comparisons; keeps the first of each run of equal elements.
-//   reverse, rotate_left, rotate_right   O(n) moves.
-//
-// Sorting is pattern-defeating quicksort (Peters, arXiv:2106.05123): insertion sort below 21 elements,
-// a median-of-three or Tukey-ninther pivot, a branchless Lomuto partition with a moving gap for elements
-// up to 96 bytes and a Hoare partition above, an equal-elements partition when the pivot equals the
-// previous one, pattern breaking after an unbalanced partition, and an in-place Powersort fallback once
-// the bad partitions exceed log2(n), which bounds both element and key-byte comparisons in the worst
-// case (primitive SIMD paths keep heapsort since scalar comparisons are O(1)). The stable sort is Powersort (Munro and Wild, ESA 2018)
-// over natural runs (extended to at least 16 elements by insertion sort) with a branchless buffered merge
-// using scratch for half the input; integers in their natural order take a least-significant-digit radix
-// sort instead from 512 elements. The in-place stable sort is blitsort's rotate quicksort (van den Hoven):
-// a stable partition through a 4 KiB stack buffer around a median of 9 or of about n^(1/3) samples,
-// halves joined by one rotation when a run exceeds the buffer, rotations through the buffer when a side
-// or the sides' difference fits it, and a strict split that ends every copy of a repeated pivot. Runs up
-// to 96 elements, runs of mostly one key and runs past 2 log2(n) levels take the same Powersort merge
-// engine, falling back to an in-place merge by symmetric comparisons and rotations (Kim and Kutzner,
-// ESA 2004) when a run exceeds the stack buffer. Selection is introselect: quickselect with the same
-// partitions, falling back to the median of medians (Blum et al., 1973) for a linear worst case.
+const SORT_INSERTION_MAX: usize = 20;
+const SORT_NINTHER_MIN: usize = 50;
+const SORT_PIVOT_SWAPS_MAX: usize = 12;
+const SORT_PARTIAL_STEPS: usize = 5;
+const SORT_PARTIAL_SHIFT_MIN: usize = 50;
+const SORT_LOMUTO_SIZE_MAX: usize = 96;
+const STABLE_BLOCK: usize = 16;
+const STABLE_STACK_BYTES: usize = 4096;
+const ROTATE_DIRECT_BYTES: usize = 256;
+const STABLE_QUICK_MIN: usize = 96;
+const STABLE_SAMPLE_MIN: usize = 2048;
+const SORT_RADIX_MIN: usize = 512;
+const SELECT_SMALL: usize = 10;
 
-const SORT_INSERTION_MAX: usize = 20; // at or below this length, insertion sort
-const SORT_NINTHER_MIN: usize = 50; // from this length the pivot is Tukey's ninther
-const SORT_PIVOT_SWAPS_MAX: usize = 12; // every pivot comparison swapped: the input looks descending
-const SORT_PARTIAL_STEPS: usize = 5; // out-of-order pairs a partial insertion sort fixes before giving up
-const SORT_PARTIAL_SHIFT_MIN: usize = 50; // below this length a partial insertion sort does not shift
-const SORT_LOMUTO_SIZE_MAX: usize = 96; // largest element the branchless partition moves twice per step
-const STABLE_BLOCK: usize = 16; // the stable sort insertion sorts blocks of this length before merging
-const STABLE_STACK_BYTES: usize = 4096; // the in-place stable sort's and rotations' stack buffer
-const ROTATE_DIRECT_BYTES: usize = 256; // a rotation of at most this many bytes uses no buffer
-const STABLE_QUICK_MIN: usize = 96; // at or below this length the in-place stable sort merges
-const STABLE_SAMPLE_MIN: usize = 2048; // above this length the in-place pivot is a median of n^(1/3) samples
-const SORT_RADIX_MIN: usize = 512; // from this length a stable sort of integers in their order is a radix sort
-const SELECT_SMALL: usize = 10; // at or below this length, selection sorts
-
-// The strict order a sort follows: `lt(a, b)` when `a` goes before `b`. Passed by value through the
-// recursion, so every comparison is a direct call the C compiler inlines. When `ordered()` holds (such
-// as `OrdLess`), `lt` matches `lt_spec` and satisfies strict weak ordering; otherwise (arbitrary `sort_by`
-// comparators) algorithms still stay in bounds and produce a permutation of the input.
 interface SortLess<T>: Copy {
     spec fn ordered() bool;
     spec fn lt_spec(a: &T, b: &T) bool;
@@ -335,7 +308,6 @@ interface SortLess<T>: Copy {
         ensures !Self::lt_spec(a, c);
 }
 
-// The natural order of `Ord`.
 @derive(Copy)
 struct OrdLess<T> {}
 
@@ -373,7 +345,6 @@ extend<T: Ord> OrdLess<T> as SortLess<T> {
     }
 }
 
-// The order of a three-way comparator: negative means before.
 struct CmpLess<T, F> {
     pub f: F,
 }
@@ -397,7 +368,6 @@ extend<T, F: fn(&T, &T) i32> CmpLess<T, F> as SortLess<T> {
     lemma lt_neg_trans(self: &CmpLess<T, F>, a: &T, b: &T, c: &T) {}
 }
 
-// The order of a key.
 struct KeyLess<T, K, F> {
     pub f: F,
 }
@@ -421,7 +391,6 @@ extend<T, K: Ord, F: fn(&T) K> KeyLess<T, K, F> as SortLess<T> {
     lemma lt_neg_trans(self: &KeyLess<T, K, F>, a: &T, b: &T, c: &T) {}
 }
 
-// Non-decreasing under `L::lt_spec`.
 spec fn seq_sorted_less<T, L: SortLess<T>>(s: Seq<T>) bool {
     return forall i in 0..s.len() as int - 1 { !L::lt_spec(&s[i + 1], &s[i]) };
 }
@@ -1335,7 +1304,6 @@ lemma seq_filter_less_swap_disjoint_x<T, L: SortLess<T>>(less: L, a: Seq<T>, b: 
 {
     seq_filter_less_concat::<T, L>(b, a, x);
     seq_filter_less_concat::<T, L>(a, b, x);
-    // At most one of `a` and `b` can have an element equivalent to `x`.
     if seq_filter_less::<T, L>(a, x).len() > 0 && seq_filter_less::<T, L>(b, x).len() > 0 {
         let mut ia: int = 0;
         let mut found_a = false;
@@ -1380,7 +1348,6 @@ lemma seq_filter_less_strict_desc_rev_x<T, L: SortLess<T>>(less: L, s0: Seq<T>, 
     let n = hi - lo;
     let a = s0.subrange(lo, hi);
     let b = s1.subrange(lo, hi);
-    // Strict decrease across all pairs in `a`.
     let mut i: int = 0;
     let mut found = false;
     let mut pos: int = 0;
@@ -1394,7 +1361,6 @@ lemma seq_filter_less_strict_desc_rev_x<T, L: SortLess<T>>(less: L, s0: Seq<T>, 
     {
         if less_equiv::<T, L>(&a[i], &x) {
             if found {
-                // `pos < i` implies `a[i] < a[pos]`, contradicting both equivalent to `x`.
                 strict_desc_pair::<T, L>(less, s0, lo, hi, lo + pos, lo + i);
                 less.lt_neg_trans(&a[i], &x, &a[pos]);
             }
@@ -1466,7 +1432,6 @@ lemma strict_desc_pair<T, L: SortLess<T>>(less: L, s: Seq<T>, lo: int, hi: int, 
     }
 }
 
-// The predicate a partition pass splits by against a fixed pivot element: elements that pass go first.
 interface SortPivotPred<T>: Copy {
     spec fn holds(x: &T, piv: &T) bool;
     spec fn pure() bool;
@@ -1475,7 +1440,6 @@ interface SortPivotPred<T>: Copy {
         panics if true;
 }
 
-// Less than the pivot.
 struct BelowLess<T, L> {
     pub less: L,
 }
@@ -1493,7 +1457,6 @@ extend<T, L: SortLess<T>> BelowLess<T, L> as SortPivotPred<T> {
     }
 }
 
-// Not greater than the pivot.
 struct UpToLess<T, L> {
     pub less: L,
 }
@@ -2119,12 +2082,10 @@ lemma partitioned_widen<T, L: SortLess<T>>(s: Seq<T>, lo0: int, lo: int, k: int,
     ensures seq_partitioned_range::<T, L>(s, lo0, k, hi0)
 {}
 
-// The predicate a partition pass splits by: elements that pass go first.
 interface SortPred<T>: Copy {
     fn test(self: Self, x: &T) bool;
 }
 
-// A caller's predicate.
 struct FnPred<P> {
     pub f: P,
 }
@@ -2136,12 +2097,10 @@ extend<T, P: fn(&T) bool> FnPred<P> as SortPred<T> {
     }
 }
 
-// Where an element lies from the target of a search: negative before it, zero on it, positive after.
 interface SortProbe<T>: Copy {
     fn probe(self: Self, e: &T) i32;
 }
 
-// A caller's probe.
 struct FnProbe<F> {
     pub f: F,
 }
@@ -2153,7 +2112,6 @@ extend<T, F: fn(&T) i32> FnProbe<F> as SortProbe<T> {
     }
 }
 
-// The target key in the order of a key.
 struct KeyProbe<K, F> {
     pub key: *const K,
     pub f: F,
@@ -2166,12 +2124,10 @@ extend<T, K: Ord, F: fn(&T) K> KeyProbe<K, F> as SortProbe<T> {
     }
 }
 
-// Whether two adjacent elements belong to one run of a deduplication.
 interface SortSame<T>: Copy {
     fn same(self: Self, earlier: &T, later: &T) bool;
 }
 
-// A caller's relation.
 struct FnSame<F> {
     pub f: F,
 }
@@ -2183,7 +2139,6 @@ extend<T, F: fn(&T, &T) bool> FnSame<F> as SortSame<T> {
     }
 }
 
-// Equal keys.
 struct KeySame<K, F> {
     pub f: F,
 }
@@ -2195,7 +2150,6 @@ extend<T, K: Eq, F: fn(&T) K> KeySame<K, F> as SortSame<T> {
     }
 }
 
-// Exchange two slots of slice `v`.
 const fn slice_swap<T>(v: []mut T, i: usize, j: usize)
     requires i < v.len() && j < v.len()
     ensures v.view() == old(v.view()).update(i as int, old(v.view())[j as int]).update(
@@ -2214,7 +2168,6 @@ const fn slice_swap<T>(v: []mut T, i: usize, j: usize)
     seq_perm_swap(s0, i as int, j as int);
 }
 
-// Reverse `v[lo..hi)` in place.
 const fn seq_reverse_slice<T>(v: []mut T, lo: usize, hi: usize)
     requires lo <= hi && hi <= v.len()
     ensures v.view().len() == old(v.view()).len()
@@ -2368,7 +2321,6 @@ lemma insert_tail_end_cf<T, L: SortLess<T>>(less: L, s0: Seq<T>, s1: Seq<T>, lo:
     }
 }
 
-// Insert `v[i]` into the sorted prefix `v[lo..i)`, after every element it does not precede (stable).
 fn sort_insert_tail<T, L: SortLess<T>>(v: []mut T, lo: usize, i: usize, less: L)
     requires lo < i && i < v.len()
     ensures v.view().len() == old(v.view()).len()
@@ -2452,7 +2404,6 @@ lemma insert_tail_sorted<T, L: SortLess<T>>(less: L, s0: Seq<T>, s1: Seq<T>, lo:
     }
 }
 
-// Insert `v[lo]` into the sorted suffix `v[lo + 1..hi)`, before every element that does not precede it (stable).
 fn sort_insert_head<T, L: SortLess<T>>(v: []mut T, lo: usize, hi: usize, less: L)
     requires lo <= hi && hi <= v.len()
     ensures v.view().len() == old(v.view()).len()
@@ -2529,8 +2480,6 @@ fn sort_insertion<T, L: SortLess<T>>(v: []mut T, lo: usize, hi: usize, less: L)
     }
 }
 
-// Restore the max-heap order of `v[0..n)` below `root` by moving the hole down to a leaf along the
-// larger children, then the value back up (Floyd): about log2(n) comparisons instead of 2 * log2(n).
 fn heap_sift_down<T, L: SortLess<T>>(v: []mut T, n: usize, root: usize, less: L)
     requires n <= v.len() && root < n
     ensures v.view().len() == old(v.view()).len()
@@ -2549,7 +2498,6 @@ fn heap_sift_down<T, L: SortLess<T>>(v: []mut T, n: usize, root: usize, less: L)
         let x = v.ptr[root];
         assert v.view().update(i as int, x) == s0 by {};
         seq_perm_refl(s0);
-        // `i < n / 2` is `2 * i + 1 < n`, the first child in the heap.
         let half = n / 2;
         while i < half
             invariant root <= i && i < n && is_desc(root as int, i as int)
@@ -2624,7 +2572,6 @@ fn heap_sift_down<T, L: SortLess<T>>(v: []mut T, n: usize, root: usize, less: L)
     }
 }
 
-// Move `v[i0]` up the max-heap `v[0..i0]`.
 fn heap_sift_up<T, L: SortLess<T>>(v: []mut T, i0: usize, less: L)
     requires i0 < v.len()
     ensures v.view().len() == old(v.view()).len()
@@ -2727,7 +2674,6 @@ fn heap_make<T, L: SortLess<T>>(v: []mut T, n: usize, less: L)
     };
 }
 
-// Move the largest element of the heap `v[0..n)` to `v[n - 1]`; `v[0..n - 1)` stays a heap.
 fn heap_pop<T, L: SortLess<T>>(v: []mut T, n: usize, less: L)
     requires n <= v.len()
     ensures v.view().len() == old(v.view()).len()
@@ -2818,7 +2764,6 @@ fn heap_sort<T, L: SortLess<T>>(v: []mut T, n: usize, less: L)
     };
 }
 
-// Order three indices in `[lo, hi)` so `v[b]` is their median, counting the swaps of indices.
 fn sort_order3<T, L: SortLess<T>>(
     v: []mut T,
     lo: usize,
@@ -2857,8 +2802,6 @@ fn sort_order3<T, L: SortLess<T>>(
     }
 }
 
-// A pivot index in `[lo, hi)` and how many pivot comparisons swapped: none means the input looks
-// ascending, SORT_PIVOT_SWAPS_MAX or more that it looks descending.
 fn sort_choose_pivot<T, L: SortLess<T>>(v: []mut T, lo: usize, hi: usize, less: L) (usize, usize)
     requires lo < hi && hi <= v.len()
     ensures |r| lo <= r.0 && r.0 < hi && v.view().len() == old(v.view()).len()
@@ -2873,7 +2816,6 @@ fn sort_choose_pivot<T, L: SortLess<T>>(v: []mut T, lo: usize, hi: usize, less: 
     let mut swaps: usize = 0;
     if n >= 8 {
         if n >= SORT_NINTHER_MIN {
-            // Tukey's ninther: each of the three becomes the median of itself and its neighbours.
             let mut l1 = a - 1;
             let mut h1 = a + 1;
             sort_order3(v, lo, hi, &mut l1, &mut a, &mut h1, &mut swaps, less);
@@ -2889,8 +2831,6 @@ fn sort_choose_pivot<T, L: SortLess<T>>(v: []mut T, lo: usize, hi: usize, less: 
     return (b, swaps);
 }
 
-// Swap three elements at pseudo-random positions around the middle of `v[lo..hi)`: after an unbalanced
-// partition this breaks the patterns an adversary or a regular input built for the pivot rule.
 const fn sort_break_patterns<T>(v: []mut T, lo: usize, hi: usize)
     requires lo <= hi && hi <= v.len()
     ensures v.view().len() == old(v.view()).len()
@@ -2926,7 +2866,6 @@ const fn sort_break_patterns<T>(v: []mut T, lo: usize, hi: usize)
         invariant seq_perm(v.view(), s0)
         decreases 3 - i as int
     {
-        // xorshift64
         seed = seed ^ seed << 13;
         seed = seed ^ seed >> 7;
         seed = seed ^ seed << 17;
@@ -2943,7 +2882,6 @@ const fn sort_break_patterns<T>(v: []mut T, lo: usize, hi: usize)
     }
 }
 
-// Sort a nearly sorted `v[lo..hi)` by fixing at most a few out-of-order pairs: true when it is sorted.
 fn sort_partial_insertion<T, L: SortLess<T>>(v: []mut T, lo: usize, hi: usize, less: L) bool
     requires lo <= hi && hi <= v.len()
     ensures v.view().len() == old(v.view()).len()
@@ -3075,9 +3013,6 @@ lemma lomuto_end_perm<T>(sb: Seq<T>, sn: Seq<T>, s0: Seq<T>, lo: int, hi: int, l
     seq_eq_outside_trans(sn, cur, s0, lo, hi);
 }
 
-// Move the elements of `v[lo..hi)` that satisfy `pred(_, &v[piv])` before the others, by a branchless
-// Lomuto pass: the slot of the first element is a gap that walks right, so each step is two moves and
-// no branch. Returns how many satisfy `pred`. `piv` lies outside `[lo, hi)`.
 fn part_lomuto_pivot<T, P: SortPivotPred<T>>(v: []mut T, lo: usize, hi: usize, piv: usize, pred: P) usize
     requires lo <= hi && hi <= v.len() && piv < v.len() && (piv < lo || piv >= hi)
     ensures |r| r <= hi - lo && v.view().len() == old(v.view()).len()
@@ -3154,8 +3089,6 @@ fn part_lomuto_pivot<T, P: SortPivotPred<T>>(v: []mut T, lo: usize, hi: usize, p
     }
 }
 
-// Hoare partition of `v[lo..hi)` against `v[piv]`: moves only misplaced elements (for large `T` or
-// descending runs). Always in bounds and a permutation for any predicate.
 fn part_hoare_pivot<T, P: SortPivotPred<T>>(v: []mut T, lo: usize, hi: usize, piv: usize, pred: P) usize
     requires lo <= hi && hi <= v.len() && piv < v.len() && (piv < lo || piv >= hi)
     ensures |r| r <= hi - lo && v.view().len() == old(v.view()).len()
@@ -3238,8 +3171,6 @@ fn part_hoare_pivot<T, P: SortPivotPred<T>>(v: []mut T, lo: usize, hi: usize, pi
     return l - lo;
 }
 
-// Hoare partition of `v[lo..hi)`: moves elements satisfying `left` before the others, returning the
-// split offset relative to `lo` (`0..=hi - lo`). Always in bounds and a permutation for any predicate.
 fn part_hoare_slice<T, P: SortPred<T>>(v: []mut T, lo: usize, hi: usize, left: P) usize
     requires lo <= hi && hi <= v.len()
     ensures |r| r <= hi - lo && v.view().len() == old(v.view()).len()
@@ -3297,10 +3228,6 @@ fn part_hoare_slice<T, P: SortPred<T>>(v: []mut T, lo: usize, hi: usize, left: P
     return l - lo;
 }
 
-// Partition `v[lo..hi)` around the pivot at `pi`: elements less than it, the pivot at the returned
-// index `mid` (`lo <= mid < hi`), the rest. Also reports whether the input was already partitioned.
-// With `hoare`, the Hoare pass: on descending input it swaps mirror pairs, so both sides come out
-// ascending, where the gap pass would move every element.
 fn sort_partition_by<T, L: SortLess<T>>(v: []mut T, lo: usize, hi: usize, pi: usize, less: L, hoare: bool) (usize, bool)
     requires lo <= pi && pi < hi && hi <= v.len()
     ensures |r| lo <= r.0 && r.0 < hi && v.view().len() == old(v.view()).len()
@@ -3425,9 +3352,6 @@ lemma part_by_finish<T, L: SortLess<T>>(sb: Seq<T>, s: Seq<T>, lo: int, mid: int
     ensures elem_le_range::<T, L>(s, mid, mid + 1, hi)
 {}
 
-// Partition `v[lo..hi)` around the pivot at `pi` known to equal every element not greater than it (the
-// previous pivot is not less than it): the elements equal to it first. Returns how many, pivot
-// included.
 fn sort_partition_equal<T, L: SortLess<T>>(v: []mut T, lo: usize, hi: usize, pi: usize, less: L) usize
     requires lo <= pi && pi < hi && hi <= v.len()
     ensures |r| 1 <= r && r <= hi - lo && v.view().len() == old(v.view()).len()
@@ -3457,7 +3381,6 @@ fn sort_partition_equal<T, L: SortLess<T>>(v: []mut T, lo: usize, hi: usize, pi:
     return 1 + k;
 }
 
-// Max-heap predicate on subrange `v[lo..lo + n)` from node `start`.
 @opaque
 spec fn sub_heap_from<T, L: SortLess<T>>(s: Seq<T>, lo: int, start: int, n: int) bool {
     return 0 <= lo && 0 <= start && start <= n && lo + n <= s.len() && forall i in start..n {
@@ -3577,7 +3500,6 @@ lemma sub_heap_start_sift<T, L: SortLess<T>>(s: Seq<T>, lo: int, root: int, n: i
     }
 {}
 
-// Top-down sift-down on `v[lo..lo + n)` from `root` for the PDQSort worst-case heapsort fallback.
 fn pdq_heap_sift_down<T, L: SortLess<T>>(v: []mut T, lo: usize, n: usize, root: usize, less: L)
     requires lo <= v.len() && n <= v.len() - lo && root < n
     ensures v.view().len() == old(v.view()).len()
@@ -3800,7 +3722,6 @@ lemma pdq_heap_pop_step<T, L: SortLess<T>>(less: L, sb: Seq<T>, s: Seq<T>, lo: i
     pdq_heap_pop_range::<T, L>(less, sb, s, lo, end, hi);
 }
 
-// Heapsort `v[lo..hi)` in place: O(n log n) worst-case fallback for PDQSort.
 fn pdq_heapsort<T, L: SortLess<T>>(v: []mut T, lo: usize, hi: usize, less: L)
     requires lo <= hi && hi <= v.len()
     ensures v.view().len() == old(v.view()).len()
@@ -4300,9 +4221,6 @@ lemma elem_le_sub_cf<T, L: SortLess<T>>(s: Seq<T>, pred: int, lo: int, mid: int,
     ensures cell_free::<T>() && L::ordered() ==> elem_le_range::<T, L>(s, pred, lo, mid)
 {}
 
-// Cold in-place fallback for PDQSort after `limit` unbalanced partitions: Powersort + SymMerge over a
-// 4 KiB stack buffer keeps every element to O(log^2 n) comparisons (avoiding heapsort's Theta(n)
-// re-comparisons on variable-length keys) with no heap allocation and O(log n) stack.
 @noinline
 fn pdq_fallback<T, L: SortLess<T>>(v: []mut T, lo: usize, hi: usize, less: L)
     requires lo <= hi && hi <= v.len()
@@ -4331,9 +4249,6 @@ fn pdq_fallback<T, L: SortLess<T>>(v: []mut T, lo: usize, hi: usize, less: L)
     stable_powersort(v, lo, hi, less, buf);
 }
 
-// Pattern-defeating quicksort of `v[lo0..hi0)`. When `has_pred0` is true, `v[pred0]` is a pivot to the
-// left of `lo0` that is not greater than any element in `[lo0, hi0)`. After `limit0` unbalanced
-// partitions the rest falls back to in-place Powersort (`pdq_fallback`).
 fn sort_pdq<T, L: SortLess<T>>(v: []mut T, lo0: usize, hi0: usize, less: L, has_pred0: bool, pred0: usize, limit0: u32)
     requires lo0 <= hi0 && hi0 <= v.len() && (!has_pred0 || pred0 < lo0)
     requires cell_free::<T>() && L::ordered() && has_pred0 ==> elem_le_range::<T, L>(
@@ -4418,7 +4333,6 @@ fn sort_pdq<T, L: SortLess<T>>(v: []mut T, lo0: usize, hi0: usize, less: L, has_
         let mut pi = pi0;
         let mut likely_sorted = swaps == 0;
         if swaps >= SORT_PIVOT_SWAPS_MAX {
-            // Descending input: reversed, it is ascending.
             ghost let sb = v.view();
             seq_reverse_slice(v, lo, hi);
             seq_eq_outside_from_take_skip(v.view(), sb, lo as int, hi as int);
@@ -4460,7 +4374,6 @@ fn sort_pdq<T, L: SortLess<T>>(v: []mut T, lo0: usize, hi0: usize, less: L, has_
         let right_n = hi - mid - 1;
         was_balanced = left_n.min(right_n) >= n / 8;
         was_partitioned = part;
-        // Recurse into the shorter side and loop on the longer one: O(log n) stack.
         if left_n < right_n {
             ghost let sb_rec = v.view();
             if has_pred {
@@ -6224,7 +6137,6 @@ lemma merge_eq_outside_step_cf<T>(d0_s: Seq<T>, d1_s: Seq<T>, s0: Seq<T>, a: int
     }
 }
 
-// Copy one element from `src[si]` to non-overlapping `dst[di]` without dropping the old slot.
 @always_inline
 const fn slice_copy_one<T>(dst: []mut T, di: usize, src: []mut T, si: usize)
     requires di < dst.len() && si < src.len() && sizeof(T) > 0
@@ -6237,7 +6149,6 @@ const fn slice_copy_one<T>(dst: []mut T, di: usize, src: []mut T, si: usize)
     }
 }
 
-// Move one element within `v` from `si` to `di` without dropping the old slot.
 @always_inline
 const fn slice_move_one<T>(v: []mut T, di: usize, si: usize)
     requires di < v.len() && si < v.len() && sizeof(T) > 0
@@ -6265,8 +6176,6 @@ lemma seq_sorted_subrange_zero<T, L: SortLess<T>>(s: Seq<T>, lo: int, hi: int)
     }
 }
 
-// Merge runs `v[a..m)` and `v[m..b)` into disjoint `d[0..b - a)`, stable: an element of `v[m..b)`
-// goes first only when it is less. Always produces a permutation of `v[a..b)` even for a non-SWO comparator.
 fn stable_merge_linear<T, L: SortLess<T>>(v: []mut T, a: usize, m: usize, b: usize, d: []mut T, less: L)
     requires a <= m && m <= b && b <= v.len() && b - a <= d.len() && sizeof(T) > 0
     ensures v.view().len() == old(v.view()).len() && d.view().len() == old(d.view()).len()
@@ -6936,10 +6845,6 @@ fn stable_merge_bidir_tail<T, L: SortLess<T>>(
     }
 }
 
-// Merge runs `v[a..m)` and `v[m..b)` into disjoint `d[0..b - a)`, stable, from both ends at once
-// (two independent comparison chains for `min(la, lb)` steps, then the remainder). If a non-SWO
-// comparator causes the front and back cursors to cross, falls back to `stable_merge_linear` so the
-// output is always a valid permutation.
 fn stable_merge_bidir<T, L: SortLess<T>>(v: []mut T, a: usize, m: usize, b: usize, d: []mut T, less: L)
     requires a <= m && m <= b && b <= v.len() && b - a <= d.len() && sizeof(T) > 0
     ensures v.view().len() == old(v.view()).len() && d.view().len() == old(d.view()).len()
@@ -7338,9 +7243,6 @@ fn stable_merge_slice_right<T, L: SortLess<T>>(v: []mut T, a: usize, m: usize, b
     );
 }
 
-// Merge the sorted runs `v[a..m)` and `v[m..b)` in place through `buf`, which holds the shorter run,
-// stable: the shorter run moves to `buf`, then the merge fills `v[a..b)` from the end the other run
-// does not occupy.
 fn stable_merge_slice<T, L: SortLess<T>>(v: []mut T, a: usize, m: usize, b: usize, buf: []mut T, less: L)
     requires a <= m && m <= b && b <= v.len() && (m - a).min(b - m) <= buf.len() && sizeof(T) > 0
     ensures v.view().len() == old(v.view()).len() && buf.view().len() == old(buf.view()).len()
@@ -8004,10 +7906,6 @@ lemma symmerge_join_cf<T, L: SortLess<T>>(
     }
 }
 
-// Merge the sorted runs `v[a..m)` and `v[m..b)` in place, stable, by symmetric comparisons and
-// rotations (Kim and Kutzner, "Stable Minimum Storage Merging by Symmetric Comparisons", ESA 2004):
-// O(m log(n / m + 1)) comparisons for the shorter run m, and no memory beyond O(log n) stack. A
-// sub-merge whose shorter run fits `buf.len()` elements is the buffered merge.
 fn stable_symmerge<T, L: SortLess<T>>(v: []mut T, a: usize, m: usize, b: usize, less: L, buf: []mut T)
     requires a < m && m < b && b <= v.len() && b <= isize::MAX as usize && (buf.len() == 0 || sizeof(T) > 0)
     ensures v.view().len() == old(v.view()).len() && buf.view().len() == old(buf.view()).len()
@@ -8036,7 +7934,6 @@ fn stable_symmerge<T, L: SortLess<T>>(v: []mut T, a: usize, m: usize, b: usize, 
         return;
     }
     if m - a == 1 {
-        // One element on the left: binary search its place in the right run, then shift it there.
         let mut lo = m;
         let mut hi = b;
         while lo < hi
@@ -8073,7 +7970,6 @@ fn stable_symmerge<T, L: SortLess<T>>(v: []mut T, a: usize, m: usize, b: usize, 
         return;
     }
     if b - m == 1 {
-        // One element on the right: its place is after every left element not greater than it.
         let mut lo = a;
         let mut hi = m;
         while lo < hi
@@ -8176,9 +8072,6 @@ fn stable_symmerge<T, L: SortLess<T>>(v: []mut T, a: usize, m: usize, b: usize, 
     symmerge_join_cf::<T, L>(s0, s1, s2, v.view(), a as int, mid as int, b as int, ord_ok);
 }
 
-// Position of the most significant differing bit of the binary expansions of `(s1 + e1) / (2 * n)` and
-// `(e1 + e2) / (2 * n)` for adjacent runs `[s1, e1)` and `[e1, e2)` in `[0, n)` (Powersort, Munro and
-// Wild, ESA 2018).
 const fn powersort_power(n: usize, s1: usize, e1: usize, e2: usize) u32
     requires n > 0 && n <= isize::MAX as usize && s1 < e1 && e1 < e2 && e2 <= n
     ensures |r| r >= 1 && r <= 64
@@ -8203,9 +8096,6 @@ const fn powersort_power(n: usize, s1: usize, e1: usize, e2: usize) u32
     return p;
 }
 
-// Scan the next natural run starting at `start` in `v[lo..hi)`: non-decreasing as is, or strictly
-// descending reversed in place (preserving stability). Short runs are extended to `STABLE_BLOCK` by
-// insertion sort. Returns the run's end index.
 fn stable_next_run<T, L: SortLess<T>>(v: []mut T, lo: usize, hi: usize, start: usize, less: L) usize
     requires lo <= start && start < hi && hi <= v.len()
     ensures |r| start < r && r <= hi && v.view().len() == old(v.view()).len()
@@ -8321,8 +8211,6 @@ fn stable_next_run<T, L: SortLess<T>>(v: []mut T, lo: usize, hi: usize, start: u
     return end;
 }
 
-// Merge adjacent sorted runs `v[a..m)` and `v[m..b)` using `buf` when the shorter side fits, else in
-// place via `stable_symmerge`. Skips pairs already in order.
 fn stable_merge_runs<T, L: SortLess<T>>(v: []mut T, a: usize, m: usize, b: usize, less: L, buf: []mut T)
     requires a < m && m < b && b <= v.len() && b <= isize::MAX as usize && (buf.len() == 0 || sizeof(T) > 0)
     ensures v.view().len() == old(v.view()).len() && buf.view().len() == old(buf.view()).len()
@@ -8639,9 +8527,6 @@ fn stable_powersort_flush<T, L: SortLess<T>>(
     powersort_inv_top(starts, powers, 0, lo as int, cur_s as int);
 }
 
-// Stable Powersort (Munro and Wild, ESA 2018) of `v[lo..hi)` using `buf`: scans natural runs, merges
-// them in optimal binary-tree order, and uses buffered merge when the shorter run fits `buf` or
-// `stable_symmerge` otherwise.
 fn stable_powersort<T, L: SortLess<T>>(v: []mut T, lo: usize, hi: usize, less: L, buf: []mut T)
     requires lo <= hi && hi <= v.len() && hi <= isize::MAX as usize && (buf.len() == 0 || sizeof(T) > 0)
     ensures v.view().len() == old(v.view()).len() && buf.view().len() == old(buf.view()).len()
@@ -8778,8 +8663,6 @@ fn stable_powersort<T, L: SortLess<T>>(v: []mut T, lo: usize, hi: usize, less: L
     powersort_step_cf::<T, L>(s0, sb_fl, v.view(), lo as int, hi as int, lo as int, hi as int);
 }
 
-// Probe 32 spread triples of `v[0..n)` to detect run-structured (partially sorted or sawtooth) inputs:
-// on random data E=10.7/32 triples are monotonic, vs ~30/32 on multi-run inputs.
 fn has_natural_runs<T, L: SortLess<T>>(v: []mut T, n: usize, asc: usize, desc: usize, less: L) bool
     requires n <= v.len()
     ensures v.view().len() == old(v.view()).len()
@@ -8809,9 +8692,6 @@ fn has_natural_runs<T, L: SortLess<T>>(v: []mut T, n: usize, asc: usize, desc: u
     return mono >= 22;
 }
 
-// Stable sort of `v[0..v.len())` with scratch from `alloc`. Input that is one ascending or strictly
-// descending run finishes in n - 1 comparisons without allocating; all other inputs run Powersort
-// with scratch for `n` elements.
 fn sort_stable_impl<T, A: Allocator, L: SortLess<T>>(v: []mut T, alloc0: A, less: L)
     requires sizeof(T) == 0 || v.len() as int <= isize::MAX as int / sizeof(T) as int
     ensures v.view().len() == old(v.view()).len()
@@ -8889,15 +8769,11 @@ fn sort_stable_impl<T, A: Allocator, L: SortLess<T>>(v: []mut T, alloc0: A, less
         }
         return;
     }
-    // `n * sizeof(T)` stays within `isize::MAX`: the `requires` bounds `n` by the quotient.
     arith::mul_le(n as int, isize::MAX as int / sizeof(T) as int, sizeof(T) as int);
     arith::div_mod(isize::MAX as int, sizeof(T) as int);
     let mut alloc = alloc0;
     let buf_ptr = (unsafe alloc.alloc(n * sizeof(T), alignof(T))) as *mut T;
     let buf = unsafe SliceMut::<T> { ptr: buf_ptr, len: n };
-    // Driftsort dispatch: detect natural runs (ascending/descending prefix or monotonic triples across
-    // 32 spread sample points) and route run-structured inputs to Powersort; otherwise run branchless
-    // stable quicksort with `buf`.
     if sizeof(T) <= 64 && alignof(T) <= 8 && n > STABLE_QUICK_MIN && !has_natural_runs(v, n, asc, desc, less) {
         let depth = 2 * (64 - (n as u64).leading_zeros() as u32);
         stable_quick(v, 0, n, buf, less, depth);
@@ -8907,7 +8783,6 @@ fn sort_stable_impl<T, A: Allocator, L: SortLess<T>>(v: []mut T, alloc0: A, less
     unsafe alloc.dealloc(buf_ptr, n * sizeof(T), alignof(T));
 }
 
-// Copy `count` elements from `src[si..si + count)` to non-overlapping `dst[di..di + count)`.
 @always_inline
 const fn slice_copy<T>(dst: []mut T, di: usize, src: []mut T, si: usize, count: usize)
     requires di <= dst.len() && count <= dst.len() - di && si <= src.len() && count <= src.len() - si
@@ -8927,7 +8802,6 @@ const fn slice_copy<T>(dst: []mut T, di: usize, src: []mut T, si: usize, count: 
     }
 }
 
-// Move `count` elements within `v` from `[si..si + count)` to `[di..di + count)` (may overlap).
 @always_inline
 const fn slice_move<T>(v: []mut T, di: usize, si: usize, count: usize)
     requires di <= v.len() && count <= v.len() - di && si <= v.len() && count <= v.len() - si
@@ -9193,7 +9067,6 @@ lemma rot_trinity_mid_r<T>(s0: Seq<T>, s: Seq<T>, lo: int, hi: int, left: int, a
     }
 }
 
-// Conjoined triple-reversal rotation (Branch 5 of `stable_rotate_slice`, 0 buffer).
 const fn stable_rotate_trinity_l<T>(v: []mut T, lo: usize, hi: usize, left: usize)
     requires lo <= hi && hi <= v.len() && left <= hi - lo && left < hi - lo - left
     ensures v.view().len() == old(v.view()).len()
@@ -9484,11 +9357,6 @@ const fn stable_rotate_bridge_l<T>(v: []mut T, lo: usize, hi: usize, left: usize
     rot_bridge_l_join(s0, b0, v1, v.view(), lo as int, hi as int, left as int);
 }
 
-// Rotate `v[lo..hi)` left by `left` (blitsort's trinity rotation). When the shorter side fits `buf`,
-// it waits there while one `memmove` shifts the other side: n moves at memory speed. When the sides
-// differ by at most `buf.len()`, that difference waits in `buf` while the sides trade places pairwise:
-// about n moves. Otherwise a conjoined triple reversal: each element moves once, through four-element
-// cycles.
 const fn stable_rotate_slice<T>(v: []mut T, lo: usize, hi: usize, left: usize, buf: []mut T)
     requires lo <= hi && hi <= v.len() && left <= hi - lo
     requires buf.len() == 0 || sizeof(T) > 0
@@ -10373,10 +10241,6 @@ fn stable_partition_base<T, P: SortPivotPred<T>>(v: []mut T, lo: usize, hi: usiz
     return l;
 }
 
-// Stable partition of `v[lo..hi)`: the elements that satisfy `left` keep their order at the front,
-// the others theirs after them; returns the split index `r` in `lo..=hi`. A run of at most
-// `buf.len()` elements takes one branchless pass; a longer run partitions its halves and joins them
-// with one rotation: O(n log(n / room)) moves.
 fn stable_partition_pivot<T, P: SortPivotPred<T>>(v: []mut T, lo: usize, hi: usize, piv: []mut T, left: P, buf: []mut T) usize
     requires lo <= hi && hi <= v.len() && piv.len() >= 1 && buf.len() >= 1 && sizeof(T) > 0
     ensures |r| lo <= r && r <= hi && v.view().len() == old(v.view()).len() && piv.view().len() == old(piv.view()).len() && buf.view().len() == old(buf.view()).len()
@@ -10413,10 +10277,6 @@ fn stable_partition_pivot<T, P: SortPivotPred<T>>(v: []mut T, lo: usize, hi: usi
     return stable_partition_base(v, lo, hi, piv, left, buf);
 }
 
-// Copy a pivot for `v[lo..hi)` to `piv[0]`: the median of 9 spread samples up to STABLE_SAMPLE_MIN
-// elements, else of about the cube root of n samples (32 up to `buf.len()`), sorted in `buf`. False
-// when the larger sample's ends are equal: the run is then mostly one key, which a quicksort serves
-// badly.
 fn stable_pivot<T, L: SortLess<T>>(v: []mut T, lo: usize, hi: usize, piv: []mut T, buf: []mut T, less: L) bool
     requires lo < hi && hi <= v.len() && hi - lo > STABLE_QUICK_MIN && piv.len() >= 1 && buf.len() >= 32 && sizeof(T) > 0
     ensures v.view().len() == old(v.view()).len() && piv.view().len() == old(piv.view()).len() && buf.view().len() == old(buf.view()).len()
@@ -10920,7 +10780,6 @@ fn stable_quick_loop<T, L: SortLess<T>>(
         ghost let s1 = v.view();
         quick_part_upto_cf::<T, L>(less, s0, sb_u, s1, pv, lo as int, a as int, hi as int, hi0 as int);
         if a == hi {
-            // The pivot is the largest key: its copies end the run.
             let a2 = if hi - lo <= buf.len() {
                 stable_partition_base(v, lo, hi, piv, BelowLess::<T, L> { less: less }, buf)
             } else {
@@ -10957,12 +10816,6 @@ fn stable_quick_loop<T, L: SortLess<T>>(
     quick_finish_prefix_cf::<T, L>(s0, sb_end, sb_end, lo as int, hi as int, hi0 as int);
 }
 
-// Stable quicksort of `v[lo..hi0)` in place (blitsort's rotate quicksort): split by a sampled pivot
-// with `stable_partition_pivot`, recurse into the greater side, loop on the rest. When a later pivot
-// equals the one before it (every element of the rest is at most that one), a strict split ends all
-// its copies at once, so many equal keys cost linear time. A run of at most STABLE_QUICK_MIN
-// elements, a run of mostly one key and a run past `depth0` levels take Powersort: O(n log n)
-// comparisons in the worst case. Pivot copies live in this frame: elements of at most 64 bytes.
 fn stable_quick<T, L: SortLess<T>>(v: []mut T, lo: usize, hi0: usize, buf: []mut T, less: L, depth0: u32)
     requires lo <= hi0 && hi0 <= v.len() && hi0 <= isize::MAX as usize && sizeof(T) > 0 && sizeof(T) <= 64 && buf.len() >= 64
     ensures v.view().len() == old(v.view()).len() && buf.view().len() == old(buf.view()).len()
@@ -10984,8 +10837,6 @@ fn stable_quick<T, L: SortLess<T>>(v: []mut T, lo: usize, hi0: usize, buf: []mut
     stable_quick_loop(v, lo, hi0, buf, piv, mx, less, depth0);
 }
 
-// Stable sort of `v[0..v.len())` with no heap memory: a STABLE_STACK_BYTES stack buffer serves the
-// partitions, rotations and short merges. Sorted input and strictly descending input end after one pass.
 fn sort_stable_in_place_impl<T, L: SortLess<T>>(v: []mut T, less: L)
     requires sizeof(T) == 0 || v.len() as int <= isize::MAX as int / sizeof(T) as int
     ensures v.view().len() == old(v.view()).len()
@@ -11062,7 +10913,6 @@ fn sort_stable_in_place_impl<T, L: SortLess<T>>(v: []mut T, less: L)
     arith::div_mod(isize::MAX as int, sizeof(T) as int);
     let mut stack: [u64; 512] = [0; 512];
     let buf_ptr = ((&mut stack[0]) as *mut u64) as *mut T;
-    // The buffer holds whole elements of an alignment it meets, else none.
     let room: usize = if alignof(T) <= 8 {
         STABLE_STACK_BYTES / sizeof(T)
     } else {
@@ -11077,8 +10927,6 @@ fn sort_stable_in_place_impl<T, L: SortLess<T>>(v: []mut T, less: L)
     }
 }
 
-// Unsigned order-preserving byte key of a builtin 1..=8-byte integer (`k ^ sign_bit` for signed)
-// or IEEE-754 f32/f64 (`f32_total_key`/`f64_total_key`).
 spec fn radix_type_ok<T>(signed: bool) bool {
     return if signed {
         type_info::<T>().kind == TypeTag::Int || type_info::<T>().kind == TypeTag::Float && (sizeof(T) == 4 || sizeof(T) == 8)
@@ -12598,7 +12446,6 @@ fn sort_radix_body<T: Ord>(v: []mut T, buf: []mut T, counts: []mut usize, signed
     radix_perm_to_stable(v.view(), s0, signed);
 }
 
-// Stable least-significant-digit radix sort of builtin 1..=8-byte integers and IEEE-754 floats through `buf`.
 fn sort_radix_ord<T: Ord>(v: []mut T, buf: []mut T, signed: bool)
     requires v.len() > 0 && buf.len() == v.len() && sizeof(T) > 0 && sizeof(T) <= 8
     requires radix_type_ok::<T>(signed)
@@ -12962,8 +12809,6 @@ lemma select_eq_step_cf<T, L: SortLess<T>>(
     }
 }
 
-// Median of medians: reorder `v[lo0..hi0)` so `v[k]` holds the element sorted order puts there in
-// linear time whatever the input.
 fn select_mom<T, L: SortLess<T>>(v: []mut T, lo0: usize, hi0: usize, k: usize, less: L)
     requires lo0 <= k && k < hi0 && hi0 <= v.len()
     ensures v.view().len() == old(v.view()).len()
@@ -13026,7 +12871,6 @@ fn select_mom<T, L: SortLess<T>>(v: []mut T, lo0: usize, hi0: usize, k: usize, l
             select_finish_sorted_cf::<T, L>(less, v.view(), lo0 as int, lo as int, k as int, hi as int, hi0 as int);
             return;
         }
-        // The median of each group of five moves to the front.
         let groups = n / 5;
         let mut g: usize = 0;
         while g < groups
@@ -13138,8 +12982,6 @@ fn select_mom<T, L: SortLess<T>>(v: []mut T, lo0: usize, hi0: usize, k: usize, l
     }
 }
 
-// Introselect: reorder `v[0..v.len())` so `v[k]` holds the element sorted order puts there, nothing
-// before it greater and nothing after it less.
 fn sort_select<T, L: SortLess<T>>(v: []mut T, k: usize, less: L)
     requires k < v.len()
     ensures v.view().len() == old(v.view()).len()
@@ -13241,8 +13083,6 @@ fn sort_select<T, L: SortLess<T>>(v: []mut T, k: usize, less: L)
             lo += eq;
             continue;
         }
-        // Samples in order or all reversed: the Hoare pass, which moves nothing already on its side,
-        // where the branchless pass writes every element.
         ghost let sb_part = v.view();
         let (mid, _) = sort_partition_by(v, lo, hi, pi, less, swaps == 0 || swaps >= SORT_PIVOT_SWAPS_MAX);
         select_keep_cf::<T, L>(
@@ -13287,7 +13127,6 @@ fn sort_select<T, L: SortLess<T>>(v: []mut T, k: usize, less: L)
     }
 }
 
-// Move the first element of every run that `same` joins to the front, in order: the kept length.
 fn seq_dedup<T, S: SortSame<T>>(v: []mut T, same: S) usize
     ensures |r| r <= v.len() && v.view().len() == old(v.view()).len()
     ensures cell_free::<T>() ==> seq_perm(v.view(), old(v.view()))
@@ -13317,8 +13156,6 @@ fn seq_dedup<T, S: SortSame<T>>(v: []mut T, same: S) usize
     return w;
 }
 
-// Rotate `v` left by `mid`: `stable_rotate_slice` through a stack buffer, or with none when the
-// sequence is at most ROTATE_DIRECT_BYTES (zeroing the buffer would cost more than it saves).
 const fn seq_rotate_left<T>(v: []mut T, mid: usize)
     requires mid <= v.len()
     ensures v.view() == old(v.view()).skip(mid as int).concat(old(v.view()).take(mid as int))
@@ -13337,8 +13174,6 @@ const fn seq_rotate_left<T>(v: []mut T, mid: usize)
     assert v.view().subrange(0, n as int) == v.view() && old(v.view()).subrange(0, n as int) == old(v.view()) by {};
 }
 
-// Binary search of `v[0..n)` ordered by `cmp`: `Ok` of a match or `Err` of the insertion point. The
-// bisection keeps no early exit, so each halving is one comparison and a conditional move.
 fn seq_bisect<T, P: SortProbe<T>>(v: *const T, n: usize, cmp: P) Result<usize, usize>
     ensures |r| switch r {
         Ok(i) => i < n,
@@ -13375,8 +13210,6 @@ extern "C" {
     fn memcmp(a: *const void, b: *const void, n: usize) i32;
 }
 
-/// Restore the max-heap order of `v` after its first element changed (a heap's top, modified in
-/// place): one sift down, O(log n). For `std::collections::heap`.
 pub(package) fn heap_restore_top<T: Ord>(v: []mut T)
     ensures v.view().len() == old(v.view()).len()
     ensures seq_perm(v.view(), old(v.view()))
@@ -13397,14 +13230,16 @@ pub(package) fn heap_restore_top<T: Ord>(v: []mut T)
 }
 
 extend<T> Slice<T> {
-    /// A borrowing iterator over the elements in order, double-ended, with an exact size.
+    /// Returns a double-ended borrowing iterator over `&T` elements with an exact size hint.
     pub const fn iter(self: &Slice<T>) VecIter<T>
         ensures |r| r.idx == 0 && r.stop == self.len && r.data == self.ptr
     {
         return VecIter::<T> { data: self.ptr, idx: 0, stop: self.len };
     }
 
-    /// The views `[0, mid)` and `[mid, len)`; panics when `mid > len`.
+    /// Splits the slice into `(self[0..mid], self[mid..len])`.
+    ///
+    /// Panics: if `mid > self.len`.
     pub const fn split_at(self: &Slice<T>, mid: usize) ([]T, []T) {
         if mid > self.len {
             panic("Slice::split_at: index out of bounds");
@@ -13415,20 +13250,21 @@ extend<T> Slice<T> {
         );
     }
 
-    /// Binary search of a sequence ordered by `cmp(element)` (negative: the element comes before the
-    /// target): `Ok(i)` of a matching element (any one when several match), or `Err(i)`, where the
-    /// target would be inserted to keep the order. O(log n).
+    /// Binary-searches a slice ordered by `cmp(elem)` (`< 0` means `elem` precedes the target).
+    ///
+    /// Returns `Ok(i)` for a matching index or `Err(pos)` for the sorted insertion index. Complexity: O(log n).
     pub fn binary_search_by<F: fn(&T) i32>(self: &Slice<T>, cmp: F) Result<usize, usize> {
         return seq_bisect(self.ptr, self.len, FnProbe::<F> { f: cmp });
     }
 
-    /// `binary_search_by` on a key that orders the sequence.
+    /// Binary-searches for `key` using key extractor `f` on a slice sorted by `f`. Complexity: O(log n).
     pub fn binary_search_by_key<K: Ord, F: fn(&T) K>(self: &Slice<T>, key: &K, f: F) Result<usize, usize> {
         return seq_bisect(self.ptr, self.len, KeyProbe::<K, F> { key: key, f: f });
     }
 
-    /// The index of the first element for which `pred` is false, in a sequence where every element
-    /// that satisfies it comes first (C++ partition_point, lower_bound). O(log n).
+    /// Returns the index of the first element for which `pred` returns `false` in a partitioned slice.
+    ///
+    /// Complexity: O(log n).
     pub fn partition_point<P: fn(&T) bool>(self: &Slice<T>, pred: P) usize
         ensures |r| r <= self.len()
         panics if true
@@ -13450,7 +13286,7 @@ extend<T> Slice<T> {
         return base;
     }
 
-    /// True when `cmp` orders every adjacent pair (`cmp(a, b) <= 0`).
+    /// Returns `true` if every adjacent pair satisfies `cmp(a, b) <= 0`.
     pub fn is_sorted_by<F: fn(&T, &T) i32>(self: &Slice<T>, cmp: F) bool {
         let mut i: usize = 1;
         while i < self.len {
@@ -13462,7 +13298,7 @@ extend<T> Slice<T> {
         return true;
     }
 
-    /// True when the keys of adjacent elements never decrease.
+    /// Returns `true` if `key` is non-decreasing across adjacent elements.
     pub fn is_sorted_by_key<K: Ord, F: fn(&T) K>(self: &Slice<T>, key: F) bool {
         let mut i: usize = 1;
         while i < self.len {
@@ -13474,7 +13310,7 @@ extend<T> Slice<T> {
         return true;
     }
 
-    /// True when every element that satisfies `pred` comes before every one that does not.
+    /// Returns `true` if every element satisfying `pred` precedes every element that does not.
     pub fn is_partitioned<P: fn(&T) bool>(self: &Slice<T>, pred: P) bool {
         let mut i: usize = 0;
         while i < self.len && pred(&self[i]) {
@@ -13489,7 +13325,7 @@ extend<T> Slice<T> {
         return true;
     }
 
-    /// True when the sequence is a max-heap under `cmp` (every parent not less than its children).
+    /// Returns `true` if the slice forms a max-heap under comparator `cmp`.
     pub fn is_heap_by<F: fn(&T, &T) i32>(self: &Slice<T>, cmp: F) bool {
         let mut i: usize = 1;
         while i < self.len {
@@ -13561,7 +13397,9 @@ lemma sorted_gt_suffix<T: Ord>(s: Seq<T>, lo: int, x: &T)
 }
 
 extend<T: Ord> Slice<T> {
-    /// Binary search of an ascending sequence for `x` (see `binary_search_by`). O(log n).
+    /// Binary-searches an ascending slice for `x`, returning `Ok(i)` or `Err(insert_pos)`.
+    ///
+    /// Complexity: O(log n).
     pub const fn binary_search(self: &Slice<T>, x: &T) Result<usize, usize>
         ensures |r| switch r {
             Ok(i) => i < self.len() && T::equiv(&self.view()[i as int], x),
@@ -13638,7 +13476,7 @@ extend<T: Ord> Slice<T> {
         return Err(base);
     }
 
-    /// True when the elements never decrease.
+    /// Returns `true` if elements are non-decreasing under `Ord`.
     pub const fn is_sorted(self: &Slice<T>) bool
         ensures |r| r == seq_sorted(self.view())
         panics if false
@@ -13661,7 +13499,7 @@ extend<T: Ord> Slice<T> {
         return true;
     }
 
-    /// True when the sequence is a max-heap.
+    /// Returns `true` if the slice forms a max-heap under `Ord`.
     pub const fn is_heap(self: &Slice<T>) bool
         ensures |r| r == seq_heap(self.view())
         panics if false
@@ -13682,7 +13520,7 @@ extend<T: Ord> Slice<T> {
 }
 
 extend<T: Eq> Slice<T> {
-    /// True when an element equals `x`. O(n).
+    /// Returns `true` if any element equals `x`. Complexity: O(n).
     pub const fn contains(self: &Slice<T>, x: &T) bool
         ensures |r| r == exists i in 0..self.len() as int { T::equiv(&self.view()[i], x) }
         panics if false
@@ -13697,7 +13535,7 @@ extend<T: Eq> Slice<T> {
         return false;
     }
 
-    /// True when the sequence begins with `prefix`.
+    /// Returns `true` if the slice begins with `prefix`.
     pub const fn starts_with(self: &Slice<T>, prefix: []T) bool
         ensures |r| r == (prefix.len() <= self.len() && seq_equiv(self.view().take(prefix.len() as int), prefix.view()))
         panics if false
@@ -13715,7 +13553,7 @@ extend<T: Eq> Slice<T> {
         return true;
     }
 
-    /// True when the sequence ends with `suffix`.
+    /// Returns `true` if the slice ends with `suffix`.
     pub const fn ends_with(self: &Slice<T>, suffix: []T) bool
         ensures |r| r == (suffix.len() <= self.len() && seq_equiv(
             self.view().skip((self.len() - suffix.len()) as int),
@@ -13741,7 +13579,6 @@ extend<T: Eq> Slice<T> {
 }
 
 extend<T: Eq> Slice<T> as Eq {
-    /// The same length, and equivalent elements in order.
     spec fn equiv(self: &Slice<T>, other: &Slice<T>) bool {
         return seq_equiv(self.view(), other.view());
     }
@@ -13750,8 +13587,6 @@ extend<T: Eq> Slice<T> as Eq {
         if self.len != other.len {
             return false;
         }
-        // Integers and booleans are equal when their bytes are: one `memcmp`, which the optimizer expands
-        // for a length it knows.
         let k = type_info::<T>().kind;
         if k == TypeTag::Int || k == TypeTag::Uint || k == TypeTag::Bool {
             return self.len == 0 || unsafe memcmp(self.ptr, other.ptr, self.len * sizeof(T)) == 0;
@@ -13779,9 +13614,7 @@ extend<T: Eq> Slice<T> as Eq {
     }
 }
 
-// Lexicographic: the first unequal element decides, then the length.
 extend<T: Ord> Slice<T> as Ord {
-    /// The elements' lexicographic order (`seq_less`).
     spec fn less(self: &Slice<T>, other: &Slice<T>) bool {
         return seq_less(self.view(), other.view());
     }
@@ -13835,7 +13668,6 @@ extend<T: Hash> Slice<T> as Hash {
         chunks_of_equiv(Seq::<Seq<u8>>::empty().push(le_u64(a.len() as u64)), a.view(), b.view(), a.len() as int);
     }
 
-    /// The length, then every element, as `Vector::hash_into`.
     pub fn hash_into<H: Hasher>(self: &Slice<T>, h: &mut H) {
         ghost let h0 = &old(*h);
         after_one(h0, le_u64(self.len as u64));
@@ -13858,7 +13690,6 @@ extend<T: Hash> Slice<T> as Hash {
 }
 
 extend<T: Format> Slice<T> as Format {
-    /// `[e0, e1, ...]` with each element rendered through its own `fmt`.
     pub fn fmt(self: &Slice<T>) String {
         let mut s = String::from_str("[");
         for i in 0..self.len {
@@ -13873,8 +13704,7 @@ extend<T: Format> Slice<T> as Format {
     }
 }
 
-/// A borrowing iterator over the elements of a `[]mut T`, yielding `&mut T` in order. Double-ended,
-/// with an exact size.
+/// Double-ended borrowing iterator yielding `&mut T` over a [`SliceMut`].
 pub struct SliceIterMut<'a, T>
     invariant self.idx <= self.stop
 {
@@ -13917,22 +13747,22 @@ extend<'a, T> SliceIterMut<'a, T> as DoubleEndedIterator<&'a mut T> {
     }
 }
 
-// The mutating algorithms take the view by value: it is reborrowed for the call, as a `[]mut T`
-// argument is, so they need no `mut` binding and conflict with any live borrow of an element.
 extend<T> SliceMut<T> {
-    /// The read-only view of the same elements.
+    /// Reborrows this mutable slice as a read-only [`Slice`].
     pub const fn as_slice(self: &SliceMut<T>) []T {
         return unsafe Slice::<T> { ptr: self.ptr, len: self.len };
     }
 
-    /// A borrowing iterator over the elements, yielding `&mut T`.
+    /// Returns a double-ended borrowing iterator yielding `&mut T` elements.
     pub const fn iter_mut(self: SliceMut<T>) SliceIterMut<T>
         ensures |r| r.idx == 0 && r.stop == self.len && r.data == self.ptr
     {
         return SliceIterMut::<T> { data: self.ptr, idx: 0, stop: self.len };
     }
 
-    /// The writable views `[0, mid)` and `[mid, len)`; panics when `mid > len`.
+    /// Splits the slice into two disjoint mutable views `(self[0..mid], self[mid..len])`.
+    ///
+    /// Panics: if `mid > self.len`.
     pub const fn split_at_mut(self: SliceMut<T>, mid: usize) ([]mut T, []mut T) {
         if mid > self.len {
             panic("SliceMut::split_at_mut: index out of bounds");
@@ -13943,7 +13773,9 @@ extend<T> SliceMut<T> {
         );
     }
 
-    /// Exchange the elements at `i` and `j`; panics when either is out of bounds.
+    /// Exchanges the elements at indices `i` and `j`.
+    ///
+    /// Panics: if `i >= self.len` or `j >= self.len`.
     pub const fn swap(self: SliceMut<T>, i: usize, j: usize)
         panics if i >= self.len() || j >= self.len()
         ensures self.view() == old(self.view()).update(i as int, old(self.view())[j as int]).update(
@@ -13958,7 +13790,7 @@ extend<T> SliceMut<T> {
         slice_swap(self, i, j);
     }
 
-    /// Reverse the order of the elements.
+    /// Reverses the element order in place.
     pub const fn reverse(self: SliceMut<T>)
         ensures self.view().len() == old(self.view()).len()
         ensures forall k in 0..self.len() as int { self.view()[k] == old(self.view())[self.len() as int - 1 - k] }
@@ -13968,7 +13800,9 @@ extend<T> SliceMut<T> {
         seq_reverse_slice(self, 0, self.len);
     }
 
-    /// Rotate so the element at `mid` comes first; panics when `mid > len`. O(n).
+    /// Rotates elements left so element `mid` moves to index `0`. Complexity: O(n).
+    ///
+    /// Panics: if `mid > self.len`.
     pub const fn rotate_left(self: SliceMut<T>, mid: usize)
         panics if mid > self.len()
         ensures self.view() == old(self.view()).skip(mid as int).concat(old(self.view()).take(mid as int))
@@ -13980,7 +13814,9 @@ extend<T> SliceMut<T> {
         seq_rotate_left(self, mid);
     }
 
-    /// Rotate so the last `k` elements come first; panics when `k > len`. O(n).
+    /// Rotates elements right so the last `k` elements move to the front. Complexity: O(n).
+    ///
+    /// Panics: if `k > self.len`.
     pub const fn rotate_right(self: SliceMut<T>, k: usize)
         panics if k > self.len()
         ensures self.view() == old(self.view()).skip(self.len() as int - k as int).concat(
@@ -13994,7 +13830,9 @@ extend<T> SliceMut<T> {
         seq_rotate_left(self, self.len - k);
     }
 
-    /// Exchange every element with the one at the same index of `other`; panics on a length mismatch.
+    /// Exchanges every element with the corresponding element of `other`.
+    ///
+    /// Panics: if `self.len != other.len`.
     pub const fn swap_with_slice(self: SliceMut<T>, other: []mut T)
         panics if self.len() != other.len()
         ensures self.view() == old(other.view()) && other.view() == old(self.view())
@@ -14017,8 +13855,7 @@ extend<T> SliceMut<T> {
         }
     }
 
-    /// Sort by `cmp` (negative: `a` before `b`), unstable: pattern-defeating quicksort, O(n log n)
-    /// worst case, no allocation.
+    /// Sorts in place with comparator `cmp` using unstable pattern-defeating quicksort (O(n log n) worst case, zero allocation).
     pub const fn sort_by<F: fn(&T, &T) i32>(self: SliceMut<T>, cmp: F)
         ensures self.view().len() == old(self.view()).len()
         ensures cell_free::<T>() ==> seq_perm(self.view(), old(self.view()))
@@ -14027,7 +13864,7 @@ extend<T> SliceMut<T> {
         sort_unstable(self, 0, self.len, CmpLess::<T, F> { f: cmp });
     }
 
-    /// Sort by a key, unstable. The key is computed twice per comparison.
+    /// Sorts in place by key extractor `key` (unstable; evaluates `key` twice per comparison).
     pub const fn sort_by_key<K: Ord, F: fn(&T) K>(self: SliceMut<T>, key: F)
         ensures self.view().len() == old(self.view()).len()
         ensures cell_free::<T>() ==> seq_perm(self.view(), old(self.view()))
@@ -14036,7 +13873,7 @@ extend<T> SliceMut<T> {
         sort_unstable(self, 0, self.len, KeyLess::<T, K, F> { f: key });
     }
 
-    /// Stable sort by `cmp` with scratch for `len` elements from the C heap.
+    /// Stable-sorts in place with `cmp` using a temporary heap scratch buffer of `self.len` elements.
     pub fn sort_stable_by<F: fn(&T, &T) i32>(self: SliceMut<T>, cmp: F)
         ensures self.view().len() == old(self.view()).len()
         ensures cell_free::<T>() ==> seq_perm(self.view(), old(self.view()))
@@ -14045,7 +13882,7 @@ extend<T> SliceMut<T> {
         sort_stable_impl(self, Global {}, CmpLess::<T, F> { f: cmp });
     }
 
-    /// Stable sort by `cmp` with scratch for `len` elements from `alloc`, released before return.
+    /// Stable-sorts in place with `cmp` using temporary scratch storage from `alloc`.
     pub fn sort_stable_by_in<A: Allocator, F: fn(&T, &T) i32>(self: SliceMut<T>, alloc: A, cmp: F)
         ensures self.view().len() == old(self.view()).len()
         ensures cell_free::<T>() ==> seq_perm(self.view(), old(self.view()))
@@ -14054,7 +13891,7 @@ extend<T> SliceMut<T> {
         sort_stable_impl(self, alloc, CmpLess::<T, F> { f: cmp });
     }
 
-    /// Stable sort by a key. The key is computed twice per comparison.
+    /// Stable-sorts in place by key extractor `key` using heap scratch storage.
     pub fn sort_stable_by_key<K: Ord, F: fn(&T) K>(self: SliceMut<T>, key: F)
         ensures self.view().len() == old(self.view()).len()
         ensures cell_free::<T>() ==> seq_perm(self.view(), old(self.view()))
@@ -14063,9 +13900,7 @@ extend<T> SliceMut<T> {
         sort_stable_impl(self, Global {}, KeyLess::<T, K, F> { f: key });
     }
 
-    /// Stable sort by `cmp` in place: no heap memory (a 4 KiB stack buffer), O(n log n) comparisons and
-    /// O(n log^2 n) moves in the worst case. Slower than `sort_stable_by` (about 1.25x on a million
-    /// random keys), which borrows a scratch block of `len` elements.
+    /// Stable-sorts in place with `cmp` using no heap allocation (4 KiB stack buffer, O(n log n) comparisons, O(n log^2 n) worst-case moves).
     pub fn sort_stable_in_place_by<F: fn(&T, &T) i32>(self: SliceMut<T>, cmp: F)
         ensures self.view().len() == old(self.view()).len()
         ensures cell_free::<T>() ==> seq_perm(self.view(), old(self.view()))
@@ -14074,7 +13909,7 @@ extend<T> SliceMut<T> {
         sort_stable_in_place_impl(self, CmpLess::<T, F> { f: cmp });
     }
 
-    /// Stable sort by a key in place, as `sort_stable_in_place_by`.
+    /// Stable-sorts in place by key extractor `key` with no heap allocation.
     pub fn sort_stable_in_place_by_key<K: Ord, F: fn(&T) K>(self: SliceMut<T>, key: F)
         ensures self.view().len() == old(self.view()).len()
         ensures cell_free::<T>() ==> seq_perm(self.view(), old(self.view()))
@@ -14083,7 +13918,7 @@ extend<T> SliceMut<T> {
         sort_stable_in_place_impl(self, KeyLess::<T, K, F> { f: key });
     }
 
-    /// Stable sort by a key with scratch from `alloc`.
+    /// Stable-sorts in place by key extractor `key` using scratch storage from `alloc`.
     pub fn sort_stable_by_key_in<A: Allocator, K: Ord, F: fn(&T) K>(self: SliceMut<T>, alloc: A, key: F)
         ensures self.view().len() == old(self.view()).len()
         ensures cell_free::<T>() ==> seq_perm(self.view(), old(self.view()))
@@ -14092,8 +13927,9 @@ extend<T> SliceMut<T> {
         sort_stable_impl(self, alloc, KeyLess::<T, K, F> { f: key });
     }
 
-    /// Reorder so the element at `k` is the one sorted order puts there, with nothing greater before it
-    /// and nothing less after it (C++ nth_element); panics when `k >= len`. O(n) worst case.
+    /// Reorders the slice so index `k` holds its sorted-order element under `cmp`, with smaller elements before and larger after.
+    ///
+    /// Panics: if `k >= self.len`.
     pub const fn select_nth_unstable_by<F: fn(&T, &T) i32>(self: SliceMut<T>, k: usize, cmp: F)
         ensures self.view().len() == old(self.view()).len()
         ensures cell_free::<T>() ==> seq_perm(self.view(), old(self.view()))
@@ -14105,7 +13941,9 @@ extend<T> SliceMut<T> {
         sort_select(self, k, CmpLess::<T, F> { f: cmp });
     }
 
-    /// `select_nth_unstable_by` on a key.
+    /// Reorders the slice so index `k` holds its sorted-order element by `key`.
+    ///
+    /// Panics: if `k >= self.len`.
     pub const fn select_nth_unstable_by_key<K: Ord, F: fn(&T) K>(self: SliceMut<T>, k: usize, key: F)
         ensures self.view().len() == old(self.view()).len()
         ensures cell_free::<T>() ==> seq_perm(self.view(), old(self.view()))
@@ -14117,8 +13955,7 @@ extend<T> SliceMut<T> {
         sort_select(self, k, KeyLess::<T, K, F> { f: key });
     }
 
-    /// Move every element that satisfies `pred` before every one that does not, and return how many
-    /// satisfy it. Not stable; each element moves at most once. O(n).
+    /// Moves all elements satisfying `pred` before those that do not (unstable) and returns the count of matching elements. Complexity: O(n).
     pub fn partition<P: fn(&T) bool>(self: SliceMut<T>, pred: P) usize
         ensures |r| r <= self.len() && self.view().len() == old(self.view()).len()
         ensures cell_free::<T>() ==> seq_perm(self.view(), old(self.view()))
@@ -14127,8 +13964,7 @@ extend<T> SliceMut<T> {
         return part_hoare_slice(self, 0, self.len, FnPred::<P> { f: pred });
     }
 
-    /// Keep the first element of every run of consecutive elements that `same(earlier, later)` joins,
-    /// in order, at the front; move the others behind them. Returns the length of the kept prefix. O(n).
+    /// Moves the first element of each consecutive `same` run to the front in order, placing duplicates after, and returns the deduplicated prefix length.
     pub fn partition_dedup_by<F: fn(&T, &T) bool>(self: SliceMut<T>, same: F) usize
         ensures |r| r <= self.len() && self.view().len() == old(self.view()).len()
         ensures cell_free::<T>() ==> seq_perm(self.view(), old(self.view()))
@@ -14137,7 +13973,7 @@ extend<T> SliceMut<T> {
         return seq_dedup(self, FnSame::<F> { f: same });
     }
 
-    /// `partition_dedup_by` on a key.
+    /// Deduplicates consecutive elements sharing equal keys from `key`, returning the unique prefix length.
     pub fn partition_dedup_by_key<K: Eq, F: fn(&T) K>(self: SliceMut<T>, key: F) usize
         ensures |r| r <= self.len() && self.view().len() == old(self.view()).len()
         ensures cell_free::<T>() ==> seq_perm(self.view(), old(self.view()))
@@ -14146,7 +13982,7 @@ extend<T> SliceMut<T> {
         return seq_dedup(self, KeySame::<K, F> { f: key });
     }
 
-    /// Reorder into a max-heap under `cmp` (C++ make_heap). O(n).
+    /// Reorders the slice into a max-heap under comparator `cmp`. Complexity: O(n).
     pub fn heapify_by<F: fn(&T, &T) i32>(self: SliceMut<T>, cmp: F)
         ensures self.view().len() == old(self.view()).len()
         ensures cell_free::<T>() ==> seq_perm(self.view(), old(self.view()))
@@ -14155,8 +13991,7 @@ extend<T> SliceMut<T> {
         heap_make(self, self.len, CmpLess::<T, F> { f: cmp });
     }
 
-    /// Restore the heap after the last element was appended to the heap `[0, len - 1)` (C++ push_heap).
-    /// O(log n).
+    /// Restores the max-heap invariant under `cmp` after appending an element to `self[0..len - 1]`. Complexity: O(log n).
     pub fn push_heap_by<F: fn(&T, &T) i32>(self: SliceMut<T>, cmp: F)
         ensures self.view().len() == old(self.view()).len()
         ensures cell_free::<T>() ==> seq_perm(self.view(), old(self.view()))
@@ -14168,8 +14003,7 @@ extend<T> SliceMut<T> {
         }
     }
 
-    /// Move the largest element of the heap to the end; `[0, len - 1)` stays a heap (C++ pop_heap).
-    /// O(log n).
+    /// Moves the maximum element under `cmp` to `self[len - 1]` while keeping `self[0..len - 1]` a max-heap. Complexity: O(log n).
     pub fn pop_heap_by<F: fn(&T, &T) i32>(self: SliceMut<T>, cmp: F)
         ensures self.view().len() == old(self.view()).len()
         ensures cell_free::<T>() ==> seq_perm(self.view(), old(self.view()))
@@ -14178,7 +14012,7 @@ extend<T> SliceMut<T> {
         heap_pop(self, self.len, CmpLess::<T, F> { f: cmp });
     }
 
-    /// Sort a heap in ascending order (C++ sort_heap). O(n log n).
+    /// Sorts a max-heap under `cmp` into ascending order in place. Complexity: O(n log n).
     pub fn sort_heap_by<F: fn(&T, &T) i32>(self: SliceMut<T>, cmp: F)
         ensures self.view().len() == old(self.view()).len()
         ensures cell_free::<T>() ==> seq_perm(self.view(), old(self.view()))
@@ -14187,17 +14021,6 @@ extend<T> SliceMut<T> {
         heap_sort(self, self.len, CmpLess::<T, F> { f: cmp });
     }
 }
-
-// SIMD sorting, partitioning, selection, and sortedness kernels for the ten primitive `SimdElement`
-// numeric types (`i8`, `u8`, `i16`, `u16`, `i32`, `u32`, `i64`, `u64`, `f32`, `f64`).
-//
-// Each 4-lane (`i32`/`u32`/`f32`) or 4x2B (`i16`/`u16`) partition packs both `< piv` (lanes `0..lt`)
-// and `>= piv` (lanes `lt..4`) in ONE `swizzle_or_zero` (`TBL`/`PSHUFB`) lookup, then stores to both
-// write pointers without branches or a stack buffer (400 bytes of rodata tables total); 64-bit uses
-// a zero-spill branchless Lomuto partition, and 8-bit uses a 16-lane network (`<= 64`) or 256-bucket
-// counting sort with 16-byte SIMD fills (`> 64`). Floats convert in registers via `f32_total_key`/
-// `f64_total_key` so memory loads and stores stay at the element type (`f32`/`f64`) under
-// `-fstrict-aliasing` while matching `Ord` on `-0.0`, `+0.0`, and every NaN payload.
 
 const SIMD_POP4: [u8; 16] = [0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4];
 const SIMD_PERM4_32: [u8; 256] = [
@@ -14589,9 +14412,6 @@ const SIMD_PERM4_16: [u8; 128] = [
     7,
 ];
 
-// Branchless SIMD total-order key bijection for `f32x4` and `f64x2`, matching `f32_total_key` and
-// `f64_total_key` in `std/core.spc`.
-// Structural/bit-exact equality on any `T` (including IEEE NaN and `-0.0` vs `+0.0`).
 spec fn simd_val_eq<T>(a: T, b: T) bool {
     return Seq::<T>::empty().push(a) == Seq::<T>::empty().push(b);
 }
@@ -14744,7 +14564,6 @@ const fn simd_f64_from_key(k: Simd<u64, 2>) Simd<f64, 2>
     return Simd::<f64, 2>::from_bits(k ^ mask);
 }
 
-// Integer lane order bridge: connects hardware `<`/`<=` and top sentinel `MAX` to `Ord::less`.
 interface SimdMax: SimdInt + Ord + Copy {
     spec fn max_spec() Self;
     const fn max_value() Self
@@ -14839,7 +14658,6 @@ extend u64 as SimdMax {
     lemma max_antisym(a: u64, b: u64) {}
 }
 
-// Key adapter between a `SimdElement` value `T` and an integer vector lane `K` whose `<` matches `T::Ord`.
 interface SimdOrder<T: SimdElement + Ord + Copy, K: SimdMax, const N: usize>: Copy {
     spec fn to_key_spec(x: T) K;
     spec fn key_max_spec() K;
@@ -15174,7 +14992,6 @@ lemma simd_sorted_vec_step<T: SimdElement + Ord + Copy, K: SimdMax, const N: usi
     }
 }
 
-// Vectorized sortedness check over `v[lo..hi)` for any `SimdOrder`.
 const fn simd_is_sorted_vec<T: SimdElement + Ord + Copy, K: SimdMax, const N: usize, O: SimdOrder<T, K, N>>(
     v: []T,
     lo: usize,
@@ -15236,8 +15053,6 @@ const fn simd_is_sorted_mut_vec<T: SimdElement + Ord + Copy, K: SimdMax, const N
 {
     return simd_is_sorted_vec::<T, K, N, O>(unsafe Slice::<T> { ptr: v.ptr, len: v.len }, lo, hi, ord);
 }
-
-// --- Shared 0-1 bitonic sorting network & permutation proof helpers ---
 
 spec fn simd_seq_rec<K: SimdElement, const N: usize>(v: Simd<K, N>, k: int) Seq<K>
     requires 0 <= k && k <= N as int
@@ -16300,8 +16115,6 @@ lemma seq_subrange_replace_perm_sorted<T: Ord>(s0: Seq<T>, s1: Seq<T>, lo: int, 
     );
     seq_sorted_range_from_subrange(s1, lo, hi);
 }
-
-// --- 2-lane (`i64`, `u64`, `f64`) bitonic sorting networks (up to 16 elements in 8 registers) ---
 
 @always_inline
 const fn simd_sort_v2<K: SimdMax>(v: Simd<K, 2>) Simd<K, 2>
@@ -17416,8 +17229,6 @@ const fn simd_sort_small_v2<T: SimdElement + Ord + Copy, K: SimdMax, O: SimdOrde
     simd_sort_small_v2_16(v, lo, hi, ord, max_k);
 }
 
-// --- Shared finite-depth bitonic helpers (`v4`, `v8`, `v16`) ---
-
 spec fn seq_bitonic_up_to<K: SimdMax>(s: Seq<K>, k: nat) bool
     decreases k
 {
@@ -17763,7 +17574,6 @@ lemma sort4_net_lane<K: SimdMax>(
     cx2_pair_ok(a0, a2, b0, b2);
     cx2_pair_ok(a1, a3, b1, b3);
     cx2_pair_ok(b1, b2, c1, c2);
-    // b0 <= a0 <= a1 and b0 <= a2 <= a3, so b0 <= b1 and b0 <= b2 => b0 <= c1
     assert !K::less(&a0, &b0) && !K::less(&a2, &b0) by {
         if K::less(&a0, &a2) {
             K::less_irrefl(&a0);
@@ -17775,7 +17585,6 @@ lemma sort4_net_lane<K: SimdMax>(
     ord_le_trans(&b0, &a2, &a3);
     assert !K::less(&b1, &b0) && !K::less(&b2, &b0) by {};
     assert !K::less(&c1, &b0) by {};
-    // a0 <= a1 <= b3 and a2 <= a3 <= b3, so b1 <= b3 and b2 <= b3 => c2 <= b3
     assert !K::less(&b3, &a1) && !K::less(&b3, &a3) by {
         if K::less(&a1, &a3) {
             K::less_irrefl(&a3);
@@ -18095,8 +17904,6 @@ lemma seq_take_skip_from_eq_outside<T>(a: Seq<T>, b: Seq<T>, lo: int, hi: int)
         assert forall k in 0..a.len() - hi { a.skip(hi)[k] == b.skip(hi)[k] } by {};
     };
 }
-
-// --- 4-lane (`i32`, `u32`, `f32`) bitonic sorting networks (up to 32 elements in 8 registers) ---
 
 @always_inline
 const fn simd_clean_v4<K: SimdMax>(v: Simd<K, 4>) Simd<K, 4>
@@ -19667,10 +19474,6 @@ const fn simd_sort_small_v4<T: SimdElement + Ord + Copy, K: SimdMax, O: SimdOrde
     simd_sort_small_v4_32(v, lo, hi, ord, max_k);
 }
 
-// --- 8-lane (`i16`, `u16`) bitonic sorting networks (up to 64 elements in 8 registers) ---
-
-// --- Shared direct-key & higher-width bitonic helpers (`v8`, `v16`) ---
-
 lemma seq_bitonic_at_rev<K: Ord>(r: Seq<K>, s: Seq<K>, t: K)
     requires seq_is_rev(r, s) && seq_bitonic_at(s, t)
     ensures seq_bitonic_at(r, t)
@@ -20979,8 +20782,6 @@ const fn simd_sort_small_v8<T: SimdMax>(v: []mut T, lo: usize, hi: usize, max_va
     }
     simd_sort_small_v8_64(v, lo, hi, max_val);
 }
-
-// --- 16-lane (`i8`, `u8`) bitonic sorting networks (up to 64 elements in 4 registers) + counting sort ---
 
 lemma seq_is_rev_8<K>(r: Seq<K>, s: Seq<K>)
     requires r.len() == 8 && s.len() == 8
@@ -22833,11 +22634,6 @@ const fn simd_sort_count_i8(v: []mut i8)
     seq_perm_from_i8_counts(v.view(), s0);
 }
 
-// --- 4-vector batched branchless two-sided in-place SIMD partitions (`v2`, `v4`, `v4_16`) ---
-
-// Branchless Lomuto in-place partition for 64-bit elements (`i64`, `u64`, `f64`): uses only 5 live
-// registers (zero stack spills) and streams sequentially forward for hardware prefetching while
-// comparing `f64` through `f64_total_key` with zero strict-aliasing violations.
 const fn simd_partition_v2<T: SimdElement + Ord + Copy, K: SimdMax, O: SimdOrder<T, K, 2>, const STRICT: usize>(
     v: []mut T,
     lo: usize,
@@ -25766,7 +25562,6 @@ const fn simd_partition_v4<
     return simd_part_large_v4::<T, K, O, M, STRICT>(v, lo, hi, piv, ord);
 }
 
-// Proved pivot-placing partition wrappers matching `sort_partition_by` and `sort_partition_equal`.
 interface SimdSortKernel<T: Ord + Copy>: Copy {
     spec fn small_max_spec() usize;
     fn small_max(self: Self) usize
@@ -25985,9 +25780,6 @@ extend<T: SimdMax> SimdKernelV16Bit<T> as SimdSortKernel<T> {
     }
 }
 
-// Proved SIMD PDQSort: bitonic sorting networks at leaves, batched branchless two-sided SIMD
-// partitions, vectorized presorted detection, equal-elements skipping, pattern-defeating shuffles,
-// and heapsort fallback for guaranteed O(n log n) worst case.
 fn simd_pdq<T: Ord + Copy, S: SimdSortKernel<T>>(
     v: []mut T,
     lo0: usize,
@@ -26244,8 +26036,6 @@ fn simd_sort_with<T: Ord + Copy, S: SimdSortKernel<T>>(v: []mut T, kern: S)
     seq_sorted_range_to_ord::<T>(v.view());
 }
 
-// Proved SIMD introselect: batched branchless SIMD partitions, bitonic sorting networks at leaves,
-// and median-of-medians fallback for guaranteed linear worst case.
 fn simd_select_with<T: Ord + Copy, S: SimdSortKernel<T>>(v: []mut T, k: usize, kern: S)
     requires k < v.len()
     ensures v.view().len() == old(v.view()).len()
@@ -26391,9 +26181,6 @@ fn simd_select_with<T: Ord + Copy, S: SimdSortKernel<T>>(v: []mut T, k: usize, k
         }
     }
 }
-
-// Type-identity dispatch bridges: `type_info::<T>().name.len() <= 3` excludes `isize`/`usize` so every
-// pointer cast is between identical types (no strict-aliasing violation on any target).
 
 @always_inline
 const fn simd_is_sorted_bridge<T: Ord, E: SimdElement + Ord + Copy, K: SimdMax, const N: usize, O: SimdOrder<E, K, N>>(
@@ -26756,8 +26543,7 @@ fn simd_select_dispatch<T: Ord>(v: []mut T, k: usize) bool
 }
 
 extend<T: Ord> SliceMut<T> {
-    /// Sort in ascending order, unstable: pattern-defeating quicksort, O(n log n) worst case, no
-    /// allocation.
+    /// Sorts in ascending order using unstable pattern-defeating quicksort (O(n log n) worst case, zero allocation).
     pub const fn sort(self: SliceMut<T>)
         ensures self.view().len() == old(self.view()).len()
         ensures seq_perm(self.view(), old(self.view()))
@@ -26773,7 +26559,7 @@ extend<T: Ord> SliceMut<T> {
         };
     }
 
-    /// Sort in ascending order, stable, with scratch for `len` elements from the C heap.
+    /// Stable-sorts in ascending order using temporary heap scratch storage.
     pub fn sort_stable(self: SliceMut<T>)
         ensures self.view().len() == old(self.view()).len()
         ensures seq_perm(self.view(), old(self.view()))
@@ -26784,7 +26570,7 @@ extend<T: Ord> SliceMut<T> {
         self.sort_stable_in(Global {});
     }
 
-    /// Stable ascending sort in place, as `sort_stable_in_place_by`: no allocation.
+    /// Stable-sorts in ascending order in place with no heap allocation.
     pub fn sort_stable_in_place(self: SliceMut<T>)
         ensures self.view().len() == old(self.view()).len()
         ensures seq_perm(self.view(), old(self.view()))
@@ -26808,7 +26594,7 @@ extend<T: Ord> SliceMut<T> {
         };
     }
 
-    /// Stable ascending sort with scratch from `alloc`.
+    /// Stable-sorts in ascending order using temporary scratch storage from `alloc`.
     pub fn sort_stable_in<A: Allocator>(self: SliceMut<T>, alloc: A)
         ensures self.view().len() == old(self.view()).len()
         ensures seq_perm(self.view(), old(self.view()))
@@ -26844,7 +26630,9 @@ extend<T: Ord> SliceMut<T> {
         };
     }
 
-    /// `select_nth_unstable_by` in ascending order.
+    /// Reorders the slice so index `k` holds its ascending-order element.
+    ///
+    /// Panics: if `k >= self.len`.
     pub fn select_nth_unstable(self: SliceMut<T>, k: usize)
         ensures self.view().len() == old(self.view()).len()
         ensures seq_perm(self.view(), old(self.view()))
@@ -26867,7 +26655,7 @@ extend<T: Ord> SliceMut<T> {
         };
     }
 
-    /// Reorder into a max-heap. O(n).
+    /// Reorders the slice into a max-heap under `Ord`. Complexity: O(n).
     pub fn heapify(self: SliceMut<T>)
         ensures self.view().len() == old(self.view()).len()
         ensures seq_perm(self.view(), old(self.view()))
@@ -26881,7 +26669,7 @@ extend<T: Ord> SliceMut<T> {
         };
     }
 
-    /// `push_heap_by` in the natural order.
+    /// Restores the max-heap invariant under `Ord` after appending an element. Complexity: O(log n).
     pub fn push_heap(self: SliceMut<T>)
         ensures self.view().len() == old(self.view()).len()
         ensures seq_perm(self.view(), old(self.view()))
@@ -26910,7 +26698,7 @@ extend<T: Ord> SliceMut<T> {
         }
     }
 
-    /// `pop_heap_by` in the natural order.
+    /// Moves the maximum element to the end while keeping `self[0..len - 1]` a max-heap. Complexity: O(log n).
     pub fn pop_heap(self: SliceMut<T>)
         ensures self.view().len() == old(self.view()).len()
         ensures seq_perm(self.view(), old(self.view()))
@@ -26935,7 +26723,7 @@ extend<T: Ord> SliceMut<T> {
         };
     }
 
-    /// `sort_heap_by` in the natural order.
+    /// Sorts a max-heap into ascending order in place. Complexity: O(n log n).
     pub fn sort_heap(self: SliceMut<T>)
         ensures self.view().len() == old(self.view()).len()
         ensures seq_perm(self.view(), old(self.view()))
@@ -26958,7 +26746,7 @@ extend<T: Ord> SliceMut<T> {
 }
 
 extend<T: Eq> SliceMut<T> {
-    /// `partition_dedup_by` with `==`.
+    /// Deduplicates consecutive equal elements in place, moving duplicates to the tail and returning the unique prefix length.
     pub fn partition_dedup(self: SliceMut<T>) usize
         ensures |r| r <= self.len() && self.view().len() == old(self.view()).len() && seq_perm(
             self.view(),
@@ -26991,8 +26779,7 @@ extend<T: Eq> SliceMut<T> {
 }
 
 extend<T: Clone> SliceMut<T> {
-    /// Overwrite every element with a clone of `value` (the last takes `value` itself), freeing each
-    /// replaced element.
+    /// Overwrites every element with clones of `value` (moving `value` into the last slot), freeing replaced elements.
     pub fn fill(self: SliceMut<T>, value: T) {
         let n = self.len;
         if n == 0 {
@@ -27004,7 +26791,9 @@ extend<T: Clone> SliceMut<T> {
         self[n - 1] = value;
     }
 
-    /// Overwrite every element with a clone of the same element of `src`; panics on a length mismatch.
+    /// Clones each element of `src` into the corresponding slot of `self`.
+    ///
+    /// Panics: if `self.len != src.len`.
     pub fn clone_from_slice(self: SliceMut<T>, src: []T) {
         if self.len != src.len {
             panic("SliceMut::clone_from_slice: length mismatch");
@@ -27016,7 +26805,9 @@ extend<T: Clone> SliceMut<T> {
 }
 
 extend<T: Copy> SliceMut<T> {
-    /// Copy every element of `src` in one block copy; panics on a length mismatch.
+    /// Copies all elements of `src` into `self` in one block copy.
+    ///
+    /// Panics: if `self.len != src.len`.
     pub const fn copy_from_slice(self: SliceMut<T>, src: []T)
         panics if self.len() != src.len()
         ensures self.view() == src.view()

@@ -1,6 +1,7 @@
-// A script compile (`super-c <file.spc>`): load the file and its imports with the build settings the
-// command line gives, then emit and link through the one compile entry point (`run_package`). Shared by
-// the command line and the compiler API, which asks for the program's LIR (`lir_out`).
+// Standalone `.spc` compilation entry point (`super-c <file.spc>` and compiler API).
+// Loads the script closure with CLI target/profile settings, compiles via `run_package`,
+// and links or executes tests under `topts`. Serializes writes per output directory with
+// `tree_lock`.
 import stdio;
 import stdlib;
 import std::parallel::runtime as prt;
@@ -15,7 +16,6 @@ import build_system::build as bsys;
 import build_system::objcache as ocache;
 import utils::wasm_dts as wdts;
 
-/// Compile script `path` with std from `std_dir` and the command line's settings (see `super-c --help`);
 pub(package) struct ScriptOpts<'a> {
     pub(package) path: str<'a>,
     pub(package) std_dir: str<'a>,
@@ -45,9 +45,8 @@ pub(package) struct ScriptOpts<'a> {
     pub(package) forbid_capabilities: *const Vector<String>,
 }
 
-/// Compile and link (or run, under `topts.enabled`) a standalone `.spc` file without a `build.toml`.
-/// Returns the exit status. `opt`, `cg_on` and `cg_off` are the `-O` and `-f` flags over the profile's
-/// (`build_system::build::apply_flags`). With `lir_out` set, the program's LIR text form lands there.
+/// Compile and link (or run tests when `topts.enabled`) a standalone `.spc` file without
+/// `build.toml`, returning the process exit code. Writes LIR text into `o.lir_out` when non-null.
 pub(package) fn run_script(o: &ScriptOpts) i32 {
     let path = o.path;
     let std_dir = o.std_dir;
@@ -75,7 +74,6 @@ pub(package) fn run_script(o: &ScriptOpts) i32 {
     let emit_dts = o.emit_dts;
     loader::set_load_jobs(jobs);
     let tl0 = ticks_ms();
-    // The build settings the prelude's build constants spell, set before the load.
     let mut p = loader::package_new(loader::dirname_of(path), "", std_dir);
     p.arch = arch;
     p.features = features;
@@ -127,8 +125,6 @@ pub(package) fn run_script(o: &ScriptOpts) i32 {
         eprintln("phase load: {} ms", ticks_ms() - tl0);
     }
     loader::set_load_jobs(1);
-    // `--out-dir` applies to a bare build exactly as to a manifest one: the emitted tree goes under the
-    // named directory.
     if out_dir.len() != 0 {
         let mut g = String::from_str(out_dir);
         g.push_byte(b'/');
@@ -136,9 +132,7 @@ pub(package) fn run_script(o: &ScriptOpts) i32 {
         g.push_str("/raw");
         p.gen_root = g;
     }
-    // A standalone script is a binary with no test suite to count as callers: unreachable pub
-    // functions are dead weight. Project trees get this from the whole-workspace lint instead,
-    // where @test roots keep test-only helpers alive.
+    // Standalone scripts have no test suite or workspace callers, so unreachable `pub` fns are dead.
     let manf = stdio::fopen("build.toml", "rb");
     if manf != null {
         unsafe stdio::fclose(manf);
@@ -146,13 +140,13 @@ pub(package) fn run_script(o: &ScriptOpts) i32 {
         p.lint_pub = lint;
     }
     let mut rc: i32 = 1;
+    // Parallel loading may have started the worker pool; shut it down before leak checks.
     if !p.ok && jobs != 1 {
-        prt::shutdown(); // parallel loading started the pool; the leak gate needs it gone
+        prt::shutdown();
     }
     if p.ok {
         p.jobs = jobs;
         p.cir = &mut cirv;
-        // One process builds a tree at a time, as in a manifest build.
         default_gen_root(&mut p);
         let lk = bsys::tree_lock(loader::dirname_of(&p.gen_root));
         if lk.held() {

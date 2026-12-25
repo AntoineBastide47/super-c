@@ -1,20 +1,18 @@
-// The WebAssembly SIMD128 entries of the portable vector operations (`@simd_impl`), one per
-// operation, lane type and lane count: 128 bits, and for a cast the 64 or 256 bits whose other
-// side is 128. The lowering planner splits a wider vector into these; an operation without an
-// entry keeps its lane loop. Each entry gives the operation's exact result for every input: a
-// trapping operator's `Overflow` entry, or its count check, runs before its wrapping twin.
+// WebAssembly SIMD128 `@simd_impl` lowerings for portable `Simd` operations: 128-bit
+// kernels and 64/256-bit conversions whose other side is 128 bits. The lowering planner
+// splits wider vectors into these entries and falls back to scalar lane loops otherwise.
+// Every entry matches portable lane semantics bit-for-bit; trapping checks precede
+// wrapping twins.
 import std::cpu;
 import std::simd;
 import wasm_simd128 as *;
 
-// The register a vector's 128 bits fill.
 @arch(wasm32)
 @target_feature([cpu::Feature::Simd128])
 fn reg<T: SimdElement, const N: usize>(x: Simd<T, N>) v128_t {
     return unsafe wasm_v128_load((&x) as *const Simd<T, N>);
 }
 
-// The vector of a register's 128 bits.
 @arch(wasm32)
 @target_feature([cpu::Feature::Simd128])
 fn vec<T: SimdElement, const N: usize>(r: v128_t) Simd<T, N> {
@@ -288,7 +286,6 @@ fn min_f32x4(a: f32x4, b: f32x4) f32x4 {
     let y = reg(b);
     let nx = wasm_f32x4_ne(x, x);
     let m = wasm_v128_bitselect(y, wasm_f32x4_min(x, y), nx);
-    // Two NaNs give `x` quieted.
     let xq = wasm_v128_bitselect(wasm_v128_or(x, wasm_i32x4_splat(0x400000)), x, nx);
     return vec::<f32, 4>(wasm_v128_bitselect(xq, m, wasm_f32x4_ne(y, y)));
 }
@@ -300,7 +297,6 @@ fn max_f32x4(a: f32x4, b: f32x4) f32x4 {
     let y = reg(b);
     let nx = wasm_f32x4_ne(x, x);
     let m = wasm_v128_bitselect(y, wasm_f32x4_max(x, y), nx);
-    // Two NaNs give `x` quieted.
     let xq = wasm_v128_bitselect(wasm_v128_or(x, wasm_i32x4_splat(0x400000)), x, nx);
     return vec::<f32, 4>(wasm_v128_bitselect(xq, m, wasm_f32x4_ne(y, y)));
 }
@@ -396,7 +392,6 @@ fn min_f64x2(a: f64x2, b: f64x2) f64x2 {
     let y = reg(b);
     let nx = wasm_f64x2_ne(x, x);
     let m = wasm_v128_bitselect(y, wasm_f64x2_min(x, y), nx);
-    // Two NaNs give `x` quieted.
     let xq = wasm_v128_bitselect(wasm_v128_or(x, wasm_i64x2_splat(0x8000000000000)), x, nx);
     return vec::<f64, 2>(wasm_v128_bitselect(xq, m, wasm_f64x2_ne(y, y)));
 }
@@ -408,7 +403,6 @@ fn max_f64x2(a: f64x2, b: f64x2) f64x2 {
     let y = reg(b);
     let nx = wasm_f64x2_ne(x, x);
     let m = wasm_v128_bitselect(y, wasm_f64x2_max(x, y), nx);
-    // Two NaNs give `x` quieted.
     let xq = wasm_v128_bitselect(wasm_v128_or(x, wasm_i64x2_splat(0x8000000000000)), x, nx);
     return vec::<f64, 2>(wasm_v128_bitselect(xq, m, wasm_f64x2_ne(y, y)));
 }
@@ -1424,7 +1418,6 @@ fn cast_f64x4_f32x4(a: f64x4) f32x4 {
     return vec::<f32, 4>(unsafe wasm_i64x2_shuffle(lo, hi, 0, 2));
 }
 
-// The truncating narrowing casts: the low bytes of each lane of both halves, one shuffle.
 @arch(wasm32)
 @simd_impl(simd::Op::Cast, [cpu::Feature::Simd128])
 fn cast_i32x8_i16x8(a: i32x8) i16x8 {
@@ -1956,7 +1949,6 @@ fn reduce_mul_tree_f64x2(v: f64x2) f64 {
 @arch(wasm32)
 @simd_impl(simd::Op::ReduceAdd, [cpu::Feature::Simd128])
 fn reduce_add_i8x16(v: i8x16) i8 {
-    // The byte lanes summed exactly in four u32 lanes, then those; the low byte is the wrapping sum.
     let mut x = wasm_u32x4_extadd_pairwise_u16x8(wasm_u16x8_extadd_pairwise_u8x16(reg(v)));
     x = wasm_i32x4_add(x, unsafe wasm_i32x4_shuffle(x, x, 2, 3, 2, 3));
     x = wasm_i32x4_add(x, unsafe wasm_i32x4_shuffle(x, x, 1, 1, 2, 3));
@@ -1988,7 +1980,6 @@ fn reduce_max_i8x16(v: i8x16) i8 {
 @arch(wasm32)
 @simd_impl(simd::Op::ReduceAdd, [cpu::Feature::Simd128])
 fn reduce_add_u8x16(v: u8x16) u8 {
-    // The byte lanes summed exactly in four u32 lanes, then those; the low byte is the wrapping sum.
     let mut x = wasm_u32x4_extadd_pairwise_u16x8(wasm_u16x8_extadd_pairwise_u8x16(reg(v)));
     x = wasm_i32x4_add(x, unsafe wasm_i32x4_shuffle(x, x, 2, 3, 2, 3));
     x = wasm_i32x4_add(x, unsafe wasm_i32x4_shuffle(x, x, 1, 1, 2, 3));
@@ -2020,7 +2011,6 @@ fn reduce_max_u8x16(v: u8x16) u8 {
 @arch(wasm32)
 @simd_impl(simd::Op::ReduceAdd, [cpu::Feature::Simd128])
 fn reduce_add_i16x8(v: i16x8) i16 {
-    // The lanes summed exactly in four u32 lanes, then those; the low half is the wrapping sum.
     let mut x = wasm_u32x4_extadd_pairwise_u16x8(reg(v));
     x = wasm_i32x4_add(x, unsafe wasm_i32x4_shuffle(x, x, 2, 3, 2, 3));
     x = wasm_i32x4_add(x, unsafe wasm_i32x4_shuffle(x, x, 1, 1, 2, 3));
@@ -2050,7 +2040,6 @@ fn reduce_max_i16x8(v: i16x8) i16 {
 @arch(wasm32)
 @simd_impl(simd::Op::ReduceAdd, [cpu::Feature::Simd128])
 fn reduce_add_u16x8(v: u16x8) u16 {
-    // The lanes summed exactly in four u32 lanes, then those; the low half is the wrapping sum.
     let mut x = wasm_u32x4_extadd_pairwise_u16x8(reg(v));
     x = wasm_i32x4_add(x, unsafe wasm_i32x4_shuffle(x, x, 2, 3, 2, 3));
     x = wasm_i32x4_add(x, unsafe wasm_i32x4_shuffle(x, x, 1, 1, 2, 3));

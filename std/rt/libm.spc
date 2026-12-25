@@ -1,15 +1,7 @@
-// wasm's C math library (`loader::Package::rt_libm`), with `std::rt::libc`: the <math.h> functions the
-// prelude, the ffi bindings and the compiler call, as wasi-libc computes them. `sqrt`, `floor`, `ceil`,
-// `trunc`, `rint`, `nearbyint`, `fabs` and `copysign` are single wasm instructions, as wasi-libc compiles
-// them; the others are ports of musl's code (FreeBSD's msun and ARM's optimized routines), so every
-// result is wasi-libc's to the bit, but `acosh`'s from -2 down: NaN, where musl's is -inf or a number for
-// a large magnitude. See LICENSE in this directory.
-//
-// wasm has no floating-point exceptions and one rounding mode, to nearest: musl's code that only raises
-// an exception (`FORCE_EVAL`) is left out. Its unsigned arithmetic that wraps on purpose uses the
-// wrapping methods.
-
-// ---- the instruction functions ---------------------------------------------------------------------------
+// WebAssembly `<math.h>` library (`std::rt::libm`) paired with `std::rt::libc`.
+// Uses native wasm instructions for `sqrt`, `floor`, `ceil`, `trunc`, `rint`, `nearbyint`, `fabs`,
+// and `copysign`; transcendental and special functions are ported from musl/msun/ARM routines
+// assuming wasm's round-to-nearest mode with no floating-point exceptions.
 
 asm(M"(
 .globl sqrt
@@ -128,7 +120,6 @@ f32.copysign
 end_function
 )");
 
-// The functions above, as this module calls them.
 extern "C" {
     @import("sqrt")
     fn sqrt_i(x: f64) f64;
@@ -143,8 +134,6 @@ extern "C" {
     @import("fabsf")
     fn fabsf_i(x: f32) f32;
 }
-
-// ---- bits ------------------------------------------------------------------------------------------------
 
 union U64 {
     pub f: f64,
@@ -176,7 +165,6 @@ const fn flt(i: u32) f32 {
     return u.f;
 }
 
-// The high and low words of a double, and a double from them (musl's EXTRACT_WORDS and INSERT_WORDS).
 const fn hi(x: f64) u32 {
     return (bits(x) >> 32) as u32;
 }
@@ -224,7 +212,6 @@ const fn isnanf(x: f32) bool {
     return x != x;
 }
 
-// musl's `__math_*`: the results of the special cases, computed so they are correctly signed.
 const fn xflow(sign: u32, y: f64) f64 {
     return if sign != 0 {
         -y
@@ -281,12 +268,10 @@ const fn divzerof(sign: u32) f32 {
     } / 0.0f32;
 }
 
-// ---- rounding, remainders, min and max -------------------------------------------------------------------
-
 const TOINT: f64 = 1.0 / 2.220446049250313e-16;
 const TOINTF: f32 = 1.0f32 / 1.1920929e-7f32;
 
-/// x rounded to the nearest integer, a half away from zero.
+/// Rounds `x0` to the nearest integer `f64`, rounding halfway cases away from zero.
 @export("round")
 pub const fn round(x0: f64) f64 {
     let mut x = x0;
@@ -315,7 +300,7 @@ pub const fn round(x0: f64) f64 {
     return y;
 }
 
-/// x rounded to the nearest integer, a half away from zero.
+/// Rounds `x0` to the nearest integer `f32`, rounding halfway cases away from zero.
 @export("roundf")
 pub const fn roundf(x0: f32) f32 {
     let mut x = x0;
@@ -344,7 +329,7 @@ pub const fn roundf(x0: f32) f32 {
     return y;
 }
 
-/// x - n*y, n the quotient truncated, exactly.
+/// Computes the floating-point remainder of `x / y` truncated toward zero (`f64`).
 @export("fmod")
 pub const fn fmod(x: f64, y: f64) f64 {
     let ux = bits(x);
@@ -362,7 +347,6 @@ pub const fn fmod(x: f64, y: f64) f64 {
         }
         return x;
     }
-    // Normalize x and y.
     if ex == 0 {
         let mut i = uxi << 12;
         while i >> 63 == 0 {
@@ -385,7 +369,6 @@ pub const fn fmod(x: f64, y: f64) f64 {
         uy &= ~0u64 >> 12;
         uy |= 1u64 << 52;
     }
-    // x mod y
     while ex > ey {
         let i = uxi.wrapping_sub(uy);
         if i >> 63 == 0 {
@@ -408,7 +391,6 @@ pub const fn fmod(x: f64, y: f64) f64 {
         uxi <<= 1;
         ex -= 1;
     }
-    // Scale the result.
     if ex > 0 {
         uxi -= 1u64 << 52;
         uxi |= ex as u64 << 52;
@@ -419,7 +401,7 @@ pub const fn fmod(x: f64, y: f64) f64 {
     return dbl(uxi);
 }
 
-/// x - n*y, n the quotient truncated, exactly.
+/// Computes the floating-point remainder of `x / y` truncated toward zero (`f32`).
 @export("fmodf")
 pub const fn fmodf(x: f32, y: f32) f32 {
     let ux = bitsf(x);
@@ -491,7 +473,7 @@ pub const fn fmodf(x: f32, y: f32) f32 {
     return flt(uxi);
 }
 
-/// x - n*y, n the quotient rounded to nearest even; the low bits of n through `quo`.
+/// Computes IEEE remainder of `x0 / y0` (`f64`) and stores low quotient bits in `*quo`.
 @export("remquo")
 pub const fn remquo(x0: f64, y0: f64, quo: *mut i32) f64 {
     let mut x = x0;
@@ -592,7 +574,7 @@ pub const fn remquo(x0: f64, y0: f64, quo: *mut i32) f64 {
     };
 }
 
-/// x - n*y, n the quotient rounded to nearest even; the low bits of n through `quo`.
+/// Computes IEEE remainder of `x0 / y0` (`f32`) and stores low quotient bits in `*quo`.
 @export("remquof")
 pub const fn remquof(x0: f32, y0: f32, quo: *mut i32) f32 {
     let mut x = x0;
@@ -693,21 +675,21 @@ pub const fn remquof(x0: f32, y0: f32, quo: *mut i32) f32 {
     };
 }
 
-/// x - n*y, n the quotient rounded to nearest even.
+/// Computes the IEEE 754 round-to-even remainder of `x / y` (`f64`).
 @export("remainder")
 pub const fn remainder(x: f64, y: f64) f64 {
     let mut q: i32 = 0;
     return remquo(x, y, &mut q);
 }
 
-/// x - n*y, n the quotient rounded to nearest even.
+/// Computes the IEEE 754 round-to-even remainder of `x / y` (`f32`).
 @export("remainderf")
 pub const fn remainderf(x: f32, y: f32) f32 {
     let mut q: i32 = 0;
     return remquof(x, y, &mut q);
 }
 
-/// The smaller of x and y, a NaN ignored, -0 below +0.
+/// Returns the smaller of `x` and `y` (`f64`), preferring the non-NaN operand.
 @export("fmin")
 pub const fn fmin(x: f64, y: f64) f64 {
     if isnan(x) {
@@ -731,7 +713,7 @@ pub const fn fmin(x: f64, y: f64) f64 {
     };
 }
 
-/// The larger of x and y, a NaN ignored, +0 above -0.
+/// Returns the larger of `x` and `y` (`f64`), preferring the non-NaN operand.
 @export("fmax")
 pub const fn fmax(x: f64, y: f64) f64 {
     if isnan(x) {
@@ -755,7 +737,7 @@ pub const fn fmax(x: f64, y: f64) f64 {
     };
 }
 
-/// The smaller of x and y, a NaN ignored, -0 below +0.
+/// Returns the smaller of `x` and `y` (`f32`), preferring the non-NaN operand.
 @export("fminf")
 pub const fn fminf(x: f32, y: f32) f32 {
     if isnanf(x) {
@@ -779,7 +761,7 @@ pub const fn fminf(x: f32, y: f32) f32 {
     };
 }
 
-/// The larger of x and y, a NaN ignored, +0 above -0.
+/// Returns the larger of `x` and `y` (`f32`), preferring the non-NaN operand.
 @export("fmaxf")
 pub const fn fmaxf(x: f32, y: f32) f32 {
     if isnanf(x) {
@@ -803,7 +785,7 @@ pub const fn fmaxf(x: f32, y: f32) f32 {
     };
 }
 
-/// x * 2^n, rounded once.
+/// Scales `x` by `2^n0` efficiently via exponent adjustment (`f64`).
 @export("scalbn")
 pub const fn scalbn(x: f64, n0: i32) f64 {
     let mut n = n0;
@@ -819,7 +801,6 @@ pub const fn scalbn(x: f64, n0: i32) f64 {
             }
         }
     } else if n < -1022 {
-        // Two steps, so a subnormal result rounds once.
         y *= 0x1p-1022 * 0x1p53;
         n += 1022 - 53;
         if n < -1022 {
@@ -833,7 +814,7 @@ pub const fn scalbn(x: f64, n0: i32) f64 {
     return y * dbl((0x3ff + n) as u64 << 52);
 }
 
-/// x * 2^n, rounded once.
+/// Scales `x` by `2^n0` efficiently via exponent adjustment (`f32`).
 @export("scalbnf")
 pub const fn scalbnf(x: f32, n0: i32) f32 {
     let mut n = n0;
@@ -862,22 +843,18 @@ pub const fn scalbnf(x: f32, n0: i32) f32 {
     return y * flt((0x7f + n) as u32 << 23);
 }
 
-/// x * 2^n.
+/// Multiplies `x` by `2^n` (`f64`).
 @export("ldexp")
 pub const fn ldexp(x: f64, n: i32) f64 {
     return scalbn(x, n);
 }
 
-/// x * 2^n.
+/// Multiplies `x` by `2^n` (`f32`).
 @export("ldexpf")
 pub const fn ldexpf(x: f32, n: i32) f32 {
     return scalbnf(x, n);
 }
 
-// ---- fused multiply-add ----------------------------------------------------------------------------------
-
-// A finite nonzero double as m * 2^e with m a 54-bit integer (the significand doubled), or e >= ZEROINFNAN
-// for zero, an infinity or a NaN.
 const ZEROINFNAN: i32 = 0x7ff - 0x3ff - 52 - 1;
 
 struct Num {
@@ -907,7 +884,6 @@ const fn normalize(x: f64) Num {
     return Num { m: ix, e: e, sign: sign };
 }
 
-// The 128-bit product of x and y.
 const fn mul128(hi: &mut u64, lo: &mut u64, x: u64, y: u64) {
     let xlo = x & 0xFFFFFFFF;
     let xhi = x >> 32;
@@ -924,7 +900,7 @@ const fn clz64(x: u64) i32 {
     return x.leading_zeros() as i32;
 }
 
-/// x * y + z, rounded once.
+/// Computes fused multiply-add `(x * y) + z` with a single final rounding (`f64`).
 @export("fma")
 pub const fn fma(x: f64, y: f64, z: f64) f64 {
     let nx = normalize(x);
@@ -935,22 +911,17 @@ pub const fn fma(x: f64, y: f64, z: f64) f64 {
     }
     if nz.e >= ZEROINFNAN {
         if nz.e > ZEROINFNAN {
-            // z is 0
             return x * y + z;
         }
         return z;
     }
-    // mul: r = x*y
     let mut rhi: u64 = 0;
     let mut rlo: u64 = 0;
     let mut zhi: u64 = 0;
     let mut zlo: u64 = 0;
     mul128(&mut rhi, &mut rlo, nx.m, ny.m);
-    // Either top 20 or 21 bits of rhi and last 2 bits of rlo are 0.
-    // Align exponents.
     let mut e = nx.e + ny.e;
     let mut d = nz.e - e;
-    // Shift bits z<<=kz, r>>=kr, so kz+kr == d, set e = e+kr (== ez-kz).
     if d > 0 {
         if d < 64 {
             zlo = nz.m << d as u64;
@@ -960,9 +931,7 @@ pub const fn fma(x: f64, y: f64, z: f64) f64 {
             zhi = nz.m;
             e = nz.e - 64;
             d -= 64;
-            if d == 0 {
-                // Nothing.
-            } else if d < 64 {
+            if d == 0 {} else if d < 64 {
                 rlo = rhi << (64 - d) as u64 | rlo >> d as u64 | (rlo << (64 - d) as u64 != 0) as u64;
                 rhi = rhi >> d as u64;
             } else {
@@ -981,16 +950,13 @@ pub const fn fma(x: f64, y: f64, z: f64) f64 {
             zlo = 1;
         }
     }
-    // Add.
     let mut sign = nx.sign ^ ny.sign;
     let samesign = (sign ^ nz.sign) == 0;
     let mut nonzero = true;
     if samesign {
-        // r += z
         rlo = rlo.wrapping_add(zlo);
         rhi = rhi.wrapping_add(zhi).wrapping_add((rlo < zlo) as u64);
     } else {
-        // r -= z
         let t = rlo;
         rlo = rlo.wrapping_sub(zlo);
         rhi = rhi.wrapping_sub(zhi).wrapping_sub((t < rlo) as u64);
@@ -1001,11 +967,9 @@ pub const fn fma(x: f64, y: f64, z: f64) f64 {
         }
         nonzero = rhi != 0;
     }
-    // Set rhi to the top 63 bits of the result (last bit is sticky).
     if nonzero {
         e += 64;
         d = clz64(rhi) - 1;
-        // Note: d > 0.
         rhi = rhi << d as u64 | rlo >> (64 - d) as u64 | (rlo << d as u64 != 0) as u64;
     } else if rlo != 0 {
         d = clz64(rlo) - 1;
@@ -1015,44 +979,35 @@ pub const fn fma(x: f64, y: f64, z: f64) f64 {
             rhi = rlo << d as u64;
         }
     } else {
-        // Exact +-0.
         return x * y + z;
     }
     e -= d;
-    // Convert to double.
-    let mut i = rhi as i64; // i is in [1<<62,(1<<63)-1]
+    let mut i = rhi as i64;
     if sign != 0 {
         i = 0 - i;
     }
-    let mut r = i as f64; // |r| is in [0x1p62,0x1p63]
+    let mut r = i as f64;
     if e < -1022 - 62 {
-        // Result is subnormal before rounding.
         if e == -1022 - 63 {
             let mut c: f64 = 0x1p63;
             if sign != 0 {
                 c = -c;
             }
             if r == c {
-                // Min normal after rounding, underflow depends on arch behaviour which can be imitated
-                // by a double to float conversion.
                 let fltmin = (0x0.ffffff8p-63 * 1.17549435e-38f32 as f64 * r) as f32;
                 return 2.2250738585072014e-308 / 1.17549435e-38f32 as f64 * fltmin as f64;
             }
-            // One bit is lost when scaled, add another top bit to only round once at conversion if it
-            // is inexact.
             if rhi << 53 != 0 {
                 i = (rhi >> 1 | rhi & 1 | 1u64 << 62) as i64;
                 if sign != 0 {
                     i = 0 - i;
                 }
                 r = i as f64;
-                r = 2.0 * r - c; // remove top bit
-                // Raise underflow portably, such that it cannot be optimized away.
+                r = 2.0 * r - c;
                 let tiny = 2.2250738585072014e-308 / 1.17549435e-38f32 as f64 * r;
                 r += tiny * tiny * (r - r);
             }
         } else {
-            // Only round once when scaled.
             d = 10;
             i = ((rhi >> d as u64 | (rhi << (64 - d) as u64 != 0) as u64) << d as u64) as i64;
             if sign != 0 {
@@ -1064,20 +1019,16 @@ pub const fn fma(x: f64, y: f64, z: f64) f64 {
     return scalbn(r, e);
 }
 
-/// x * y + z, rounded once: the double product is exact, and a sum that lands exactly between two floats
-/// is corrected toward the true value.
+/// Computes fused multiply-add `(x * y) + z` with a single final rounding (`f32`).
 @export("fmaf")
 pub const fn fmaf(x: f32, y: f32, z: f32) f32 {
     let xy = x as f64 * y as f64;
     let result = xy + z as f64;
     let mut ui = bits(result);
     let e = (ui >> 52 & 0x7ff) as i32;
-    // Common case: the double precision result is fine.
     if (ui & 0x1fffffff) != 0x10000000 || e == 0x7ff || result - xy == z as f64 && result - z as f64 == xy {
         return result as f32;
     }
-    // If result is inexact, and exactly halfway between two float values, we need to adjust the low-order
-    // bit in the direction of the error.
     let neg = ui >> 63 != 0;
     let err = if neg == z as f64 > xy {
         xy - result + z as f64
@@ -1092,9 +1043,6 @@ pub const fn fmaf(x: f32, y: f32, z: f32) f32 {
     return dbl(ui) as f32;
 }
 
-// ---- argument reduction ----------------------------------------------------------------------------------
-
-// The bits of 2/pi, 24 per entry: enough for any double.
 const IPIO2: [i32; 66] = [
     0xA2F983,
     0x6E4E44,
@@ -1164,7 +1112,6 @@ const IPIO2: [i32; 66] = [
     0xC08C6B,
 ];
 
-// pi/2 in 24-bit pieces.
 const PIO2: [f64; 8] = [
     1.57079625129699707031e+00,
     7.54978941586159635335e-08,
@@ -1176,8 +1123,6 @@ const PIO2: [f64; 8] = [
     2.16741683877804819444e-51,
 ];
 
-// musl's `__rem_pio2_large` (Payne and Hanek) for `prec` 0 (24 bits, one result word) and 1 (53 bits,
-// two): x (`nx` 24-bit pieces, scaled by 2^-e0) minus n*pi/2 into `y`, and n mod 8.
 fn rem_pio2_large(x: &[f64; 3], y: &mut [f64; 2], e0: i32, nx: i32, prec: i32) i32 {
     let mut iq = [0i32; 20];
     let mut f: [f64; 20] = [0.0; 20];
@@ -1189,14 +1134,12 @@ fn rem_pio2_large(x: &[f64; 3], y: &mut [f64; 2], e0: i32, nx: i32, prec: i32) i
         4
     };
     let jp = jk;
-    // Determine jx, jv, q0; note that 3 > q0.
     let jx = nx - 1;
     let mut jv = (e0 - 3) / 24;
     if jv < 0 {
         jv = 0;
     }
     let mut q0 = e0 - 24 * (jv + 1);
-    // Set up f[0] to f[jx+jk] where f[jx+jk] = ipio2[jv+jk].
     let mut j = jv - jx;
     let m = jx + jk;
     for i in 0..(m + 1) as usize {
@@ -1207,7 +1150,6 @@ fn rem_pio2_large(x: &[f64; 3], y: &mut [f64; 2], e0: i32, nx: i32, prec: i32) i
         };
         j += 1;
     }
-    // Compute q[0], q[1], ... q[jk].
     for i in 0..(jk + 1) as usize {
         let mut fw: f64 = 0.0;
         for jj in 0..(jx + 1) as usize {
@@ -1219,9 +1161,7 @@ fn rem_pio2_large(x: &[f64; 3], y: &mut [f64; 2], e0: i32, nx: i32, prec: i32) i
     let mut z: f64 = 0.0;
     let mut n: i32 = 0;
     let mut ih: i32 = 0;
-    // Each pass widens the slice of 2/pi until the result has bits, a fixed number of times for a double.
     loop {
-        // Distill q[] into iq[] reversingly.
         let mut i: usize = 0;
         let mut jj = jz as usize;
         z = q[jz as usize];
@@ -1232,15 +1172,13 @@ fn rem_pio2_large(x: &[f64; 3], y: &mut [f64; 2], e0: i32, nx: i32, prec: i32) i
             i += 1;
             jj -= 1;
         }
-        // Compute n.
-        z = scalbn(z, q0); // actual value of z
-        z -= 8.0 * floor(z * 0.125); // trim off integer >= 8
+        z = scalbn(z, q0);
+        z -= 8.0 * floor(z * 0.125);
         n = z as i32;
         z -= n as f64;
         ih = 0;
         let top = (jz - 1) as usize;
         if q0 > 0 {
-            // need iq[jz-1] to determine n
             let i2 = iq[top] >> 24 - q0;
             n += i2;
             iq[top] -= i2 << 24 - q0;
@@ -1251,11 +1189,9 @@ fn rem_pio2_large(x: &[f64; 3], y: &mut [f64; 2], e0: i32, nx: i32, prec: i32) i
             ih = 2;
         }
         if ih > 0 {
-            // q > 0.5
             n += 1;
             let mut carry = 0;
             for k in 0..jz as usize {
-                // compute 1-q
                 let jw = iq[k];
                 if carry == 0 {
                     if jw != 0 {
@@ -1267,7 +1203,6 @@ fn rem_pio2_large(x: &[f64; 3], y: &mut [f64; 2], e0: i32, nx: i32, prec: i32) i
                 }
             }
             if q0 > 0 {
-                // rare case: chance is 1 in 12
                 if q0 == 1 {
                     iq[top] &= 0x7fffff;
                 } else if q0 == 2 {
@@ -1281,7 +1216,6 @@ fn rem_pio2_large(x: &[f64; 3], y: &mut [f64; 2], e0: i32, nx: i32, prec: i32) i
                 }
             }
         }
-        // Check if recomputation is needed.
         if z == 0.0 {
             let mut jw = 0;
             let mut k = jz - 1;
@@ -1290,13 +1224,11 @@ fn rem_pio2_large(x: &[f64; 3], y: &mut [f64; 2], e0: i32, nx: i32, prec: i32) i
                 k -= 1;
             }
             if jw == 0 {
-                // need recomputation
                 let mut kk: i32 = 1;
                 while iq[(jk - kk) as usize] == 0 {
-                    kk += 1; // k = no. of terms needed
+                    kk += 1;
                 }
                 for ii in (jz + 1) as usize..(jz + kk + 1) as usize {
-                    // add q[jz+1] to q[jz+k]
                     f[jx as usize + ii] = IPIO2[jv as usize + ii] as f64;
                     let mut fw: f64 = 0.0;
                     for jj2 in 0..(jx + 1) as usize {
@@ -1310,7 +1242,6 @@ fn rem_pio2_large(x: &[f64; 3], y: &mut [f64; 2], e0: i32, nx: i32, prec: i32) i
         }
         break;
     }
-    // Chop off zero terms.
     if z == 0.0 {
         jz -= 1;
         q0 -= 24;
@@ -1319,7 +1250,6 @@ fn rem_pio2_large(x: &[f64; 3], y: &mut [f64; 2], e0: i32, nx: i32, prec: i32) i
             q0 -= 24;
         }
     } else {
-        // break z into 24-bit if necessary
         z = scalbn(z, 0 - q0);
         if z >= 0x1p24 {
             let fw = ((0x1p-24 * z) as i32) as f64;
@@ -1331,7 +1261,6 @@ fn rem_pio2_large(x: &[f64; 3], y: &mut [f64; 2], e0: i32, nx: i32, prec: i32) i
             iq[jz as usize] = z as i32;
         }
     }
-    // Convert integer "bit" chunk to floating-point value.
     let mut fw = scalbn(1.0, q0);
     let mut i = jz;
     while i >= 0 {
@@ -1339,7 +1268,6 @@ fn rem_pio2_large(x: &[f64; 3], y: &mut [f64; 2], e0: i32, nx: i32, prec: i32) i
         fw *= 0x1p-24;
         i -= 1;
     }
-    // Compute PIo2[0,...,jp]*q[jz,...,0].
     i = jz;
     while i >= 0 {
         let mut fw2: f64 = 0.0;
@@ -1351,7 +1279,6 @@ fn rem_pio2_large(x: &[f64; 3], y: &mut [f64; 2], e0: i32, nx: i32, prec: i32) i
         fq[(jz - i) as usize] = fw2;
         i -= 1;
     }
-    // Compress fq[] into y[].
     let mut fw3: f64 = 0.0;
     i = jz;
     while i >= 0 {
@@ -1386,18 +1313,15 @@ const PIO2_2T: f64 = 2.02226624879595063154e-21;
 const PIO2_3: f64 = 2.02226624871116645580e-21;
 const PIO2_3T: f64 = 8.47842766036889956997e-32;
 
-// The medium-size reduction of `__rem_pio2` (Cody and Waite, with the extra pieces of pi/2 when bits
-// cancel). wasi-libc leaves out upstream musl's correction of n by one.
 const fn rem_pio2_medium(x: f64, ix: u32, y: &mut [f64; 2]) i32 {
     let fn_ = x * INVPIO2 + TOINT_R - TOINT_R;
     let n = fn_ as i32;
     let mut r = x - fn_ * PIO2_1;
-    let mut w = fn_ * PIO2_1T; // 1st round, good to 85 bits
+    let mut w = fn_ * PIO2_1T;
     y[0] = r - w;
     let mut ey = (bits(y[0]) >> 52 & 0x7ff) as i32;
     let ex = (ix >> 20) as i32;
     if ex - ey > 16 {
-        // 2nd round, good to 118 bits
         let mut t = r;
         w = fn_ * PIO2_2;
         r = t - w;
@@ -1405,7 +1329,6 @@ const fn rem_pio2_medium(x: f64, ix: u32, y: &mut [f64; 2]) i32 {
         y[0] = r - w;
         ey = (bits(y[0]) >> 52 & 0x7ff) as i32;
         if ex - ey > 49 {
-            // 3rd round, good to 151 bits, covers all cases
             t = r;
             w = fn_ * PIO2_3;
             r = t - w;
@@ -1417,21 +1340,17 @@ const fn rem_pio2_medium(x: f64, ix: u32, y: &mut [f64; 2]) i32 {
     return n;
 }
 
-// musl's `__rem_pio2`: x - n*pi/2 as y[0] + y[1], and n.
 fn rem_pio2(x: f64, y: &mut [f64; 2]) i32 {
     let u = bits(x);
     let sign = u >> 63 != 0;
     let ix = (u >> 32 & 0x7fffffff) as u32;
     if ix <= 0x400f6a7a {
-        // |x| ~<= 5pi/4
         if (ix & 0xfffff) == 0x921fb {
-            // |x| ~= pi/2 or 2pi/2: cancellation, use the medium case
             return rem_pio2_medium(x, ix, y);
         }
         if ix <= 0x4002d97c {
-            // |x| ~<= 3pi/4
             if !sign {
-                let z = x - PIO2_1; // one round good to 85 bits
+                let z = x - PIO2_1;
                 y[0] = z - PIO2_1T;
                 y[1] = z - y[0] - PIO2_1T;
                 return 1;
@@ -1453,11 +1372,8 @@ fn rem_pio2(x: f64, y: &mut [f64; 2]) i32 {
         return -2;
     }
     if ix <= 0x401c463b {
-        // |x| ~<= 9pi/4
         if ix <= 0x4015fdbc {
-            // |x| ~<= 7pi/4
             if ix == 0x4012d97c {
-                // |x| ~= 3pi/2
                 return rem_pio2_medium(x, ix, y);
             }
             if !sign {
@@ -1472,7 +1388,6 @@ fn rem_pio2(x: f64, y: &mut [f64; 2]) i32 {
             return -3;
         }
         if ix == 0x401921fb {
-            // |x| ~= 4pi/2
             return rem_pio2_medium(x, ix, y);
         }
         if !sign {
@@ -1487,17 +1402,13 @@ fn rem_pio2(x: f64, y: &mut [f64; 2]) i32 {
         return -4;
     }
     if ix < 0x413921fb {
-        // |x| ~< 2^20*(pi/2), medium size
         return rem_pio2_medium(x, ix, y);
     }
-    // all other (large) arguments
     if ix >= 0x7ff00000 {
-        // x is inf or NaN
         y[0] = x - x;
         y[1] = y[0];
         return 0;
     }
-    // set z = scalbn(|x|,-ilogb(x)+23)
     let mut z = dbl(u & ~0u64 >> 12 | (0x3ff + 23) as u64 << 52);
     let mut tx: [f64; 3] = [0.0; 3];
     let mut ty: [f64; 2] = [0.0; 2];
@@ -1508,7 +1419,6 @@ fn rem_pio2(x: f64, y: &mut [f64; 2]) i32 {
         i += 1;
     }
     tx[i] = z;
-    // skip zero terms, first term is non-zero
     while tx[i] == 0.0 {
         i -= 1;
     }
@@ -1526,26 +1436,21 @@ fn rem_pio2(x: f64, y: &mut [f64; 2]) i32 {
 const PIO2F_1: f64 = 1.57079631090164184570e+00;
 const PIO2F_1T: f64 = 1.58932547735281966916e-08;
 
-// musl's `__rem_pio2f`: x - n*pi/2 in `*y`, and n.
 fn rem_pio2f(x: f32, y: &mut f64) i32 {
     let u = bitsf(x);
     let ix = u & 0x7fffffff;
-    // 25+53 bit pi is good enough for medium size
     if ix < 0x4dc90fdb {
-        // |x| ~< 2^28*(pi/2), medium size
         let fn_ = x as f64 * INVPIO2 + TOINT_R - TOINT_R;
         let n = fn_ as i32;
         *y = x as f64 - fn_ * PIO2F_1 - fn_ * PIO2F_1T;
         return n;
     }
     if ix >= 0x7f800000 {
-        // x is inf or NaN
         *y = x - x;
         return 0;
     }
-    // scale x into [2^23, 2^24-1]
     let sign = u >> 31 != 0;
-    let e0 = (ix >> 23) as i32 - (0x7f + 23); // e0 = ilogb(|x|)-23, positive
+    let e0 = (ix >> 23) as i32 - (0x7f + 23);
     let tx = [flt(ix - (e0 as u32 << 23)) as f64, 0.0, 0.0];
     let mut ty: [f64; 2] = [0.0; 2];
     let n = rem_pio2_large(&tx, &mut ty, e0, 1, 0);
@@ -1557,8 +1462,6 @@ fn rem_pio2f(x: f32, y: &mut f64) i32 {
     return n;
 }
 
-// ---- sin, cos, tan ---------------------------------------------------------------------------------------
-
 const S1: f64 = -1.66666666666666324348e-01;
 const S2: f64 = 8.33333333332248946124e-03;
 const S3: f64 = -1.98412698298579493134e-04;
@@ -1566,7 +1469,6 @@ const S4: f64 = 2.75573137070700676789e-06;
 const S5: f64 = -2.50507602534068634195e-08;
 const S6: f64 = 1.58969099521155010221e-10;
 
-// sin(x + y) on [-pi/4, pi/4], y the tail of x when `iy` is 1.
 const fn k_sin(x: f64, y: f64, iy: i32) f64 {
     let z = x * x;
     let w = z * z;
@@ -1585,7 +1487,6 @@ const C4: f64 = -2.75573143513906633035e-07;
 const C5: f64 = 2.08757232129817482790e-09;
 const C6: f64 = -1.13596475577881948265e-11;
 
-// cos(x + y) on [-pi/4, pi/4].
 const fn k_cos(x: f64, y: f64) f64 {
     let z = x * x;
     let mut w = z * z;
@@ -1613,12 +1514,11 @@ const TT: [f64; 13] = [
 const PIO4: f64 = 7.85398163397448278999e-01;
 const PIO4LO: f64 = 3.06161699786838301793e-17;
 
-// tan(x + y) on [-pi/4, pi/4], or -1/tan when `odd` is 1.
 const fn k_tan(x0: f64, y0: f64, odd: i32) f64 {
     let mut x = x0;
     let mut y = y0;
     let hx = hi(x);
-    let big = (hx & 0x7fffffff) >= 0x3FE59428; // |x| >= 0.6744
+    let big = (hx & 0x7fffffff) >= 0x3FE59428;
     let sign = hx >> 31 != 0;
     if big {
         if sign {
@@ -1647,31 +1547,26 @@ const fn k_tan(x0: f64, y0: f64, odd: i32) f64 {
     if odd == 0 {
         return w;
     }
-    // -1.0/(x+r) has up to 2ulp error, so compute it accurately
     let w0 = dbl(bits(w) & 0xFFFFFFFF00000000);
-    v = r - (w0 - x); // w0+v = r+x
+    v = r - (w0 - x);
     let a = -1.0 / w;
     let a0 = dbl(bits(a) & 0xFFFFFFFF00000000);
     return a0 + a * (1.0 + a0 * w0 + a0 * v);
 }
 
-/// The sine of x radians.
+/// Computes the sine of `x` in radians (`f64`).
 @export("sin")
 pub fn sin(x: f64) f64 {
     let ix = hi(x) & 0x7fffffff;
-    // |x| ~< pi/4
     if ix <= 0x3fe921fb {
         if ix < 0x3e500000 {
-            // |x| < 2**-26
             return x;
         }
         return k_sin(x, 0.0, 0);
     }
-    // sin(Inf or NaN) is NaN
     if ix >= 0x7ff00000 {
         return x - x;
     }
-    // argument reduction needed
     let mut y: [f64; 2] = [0.0; 2];
     let n = rem_pio2(x, &mut y) as u32;
     let k = n & 3;
@@ -1687,19 +1582,16 @@ pub fn sin(x: f64) f64 {
     return -k_cos(y[0], y[1]);
 }
 
-/// The cosine of x radians.
+/// Computes the cosine of `x` in radians (`f64`).
 @export("cos")
 pub fn cos(x: f64) f64 {
     let ix = hi(x) & 0x7fffffff;
-    // |x| ~< pi/4
     if ix <= 0x3fe921fb {
         if ix < 0x3e46a09e {
-            // |x| < 2**-27 * sqrt(2)
             return 1.0;
         }
         return k_cos(x, 0.0);
     }
-    // cos(Inf or NaN) is NaN
     if ix >= 0x7ff00000 {
         return x - x;
     }
@@ -1718,19 +1610,16 @@ pub fn cos(x: f64) f64 {
     return k_sin(y[0], y[1], 1);
 }
 
-/// The tangent of x radians.
+/// Computes the tangent of `x` in radians (`f64`).
 @export("tan")
 pub fn tan(x: f64) f64 {
     let ix = hi(x) & 0x7fffffff;
-    // |x| ~< pi/4
     if ix <= 0x3fe921fb {
         if ix < 0x3e400000 {
-            // |x| < 2**-27
             return x;
         }
         return k_tan(x, 0.0, 0);
     }
-    // tan(Inf or NaN) is NaN
     if ix >= 0x7ff00000 {
         return x - x;
     }
@@ -1739,7 +1628,6 @@ pub fn tan(x: f64) f64 {
     return k_tan(y[0], y[1], (n & 1) as i32);
 }
 
-// |sin(x)/x - s(x)| < 2**-37.5 (~[-4.89e-12, 4.824e-12]).
 const SF1: f64 = -0x15555554cbac77.0p-55;
 const SF2: f64 = 0x111110896efbb2.0p-59;
 const SF3: f64 = -0x1a00f9e2cae774.0p-65;
@@ -1753,7 +1641,6 @@ const fn k_sindf(x: f64) f32 {
     return (x + s * (SF1 + z * SF2) + s * w * r) as f32;
 }
 
-// |cos(x) - c(x)| < 2**-34.1 (~[-5.37e-11, 5.295e-11]).
 const CF0: f64 = -0x1ffffffd0c5e81.0p-54;
 const CF1: f64 = 0x155553e1053a42.0p-57;
 const CF2: f64 = -0x16c087e80f1e27.0p-62;
@@ -1766,7 +1653,6 @@ const fn k_cosdf(x: f64) f32 {
     return (1.0 + z * CF0 + w * CF1 + w * z * r) as f32;
 }
 
-// |tan(x)/x - t(x)| < 2**-25.5 (~[-2e-08, 2e-08]).
 const TF: [f64; 6] = [
     0x15554d3418c99f.0p-54,
     0x1112fd38999f72.0p-55,
@@ -1796,7 +1682,7 @@ const PIO2_D2: f64 = 2.0 * 1.57079632679489661923;
 const PIO2_D3: f64 = 3.0 * 1.57079632679489661923;
 const PIO2_D4: f64 = 4.0 * 1.57079632679489661923;
 
-/// The sine of x radians.
+/// Computes the sine of `x` in radians (`f32`).
 @export("sinf")
 pub fn sinf(x: f32) f32 {
     let u = bitsf(x);
@@ -1804,17 +1690,13 @@ pub fn sinf(x: f32) f32 {
     let ix = u & 0x7fffffff;
     let xd = x as f64;
     if ix <= 0x3f490fda {
-        // |x| ~<= pi/4
         if ix < 0x39800000 {
-            // |x| < 2**-12
             return x;
         }
         return k_sindf(xd);
     }
     if ix <= 0x407b53d1 {
-        // |x| ~<= 5*pi/4
         if ix <= 0x4016cbe3 {
-            // |x| ~<= 3pi/4
             if sign {
                 return -k_cosdf(xd + PIO2_D1);
             }
@@ -1829,9 +1711,7 @@ pub fn sinf(x: f32) f32 {
         );
     }
     if ix <= 0x40e231d5 {
-        // |x| ~<= 9*pi/4
         if ix <= 0x40afeddf {
-            // |x| ~<= 7*pi/4
             if sign {
                 return k_cosdf(xd + PIO2_D3);
             }
@@ -1845,11 +1725,9 @@ pub fn sinf(x: f32) f32 {
             },
         );
     }
-    // sin(Inf or NaN) is NaN
     if ix >= 0x7f800000 {
         return x - x;
     }
-    // general argument reduction needed
     let mut y: f64 = 0.0;
     let n = rem_pio2f(x, &mut y) as u32;
     let k = n & 3;
@@ -1865,7 +1743,7 @@ pub fn sinf(x: f32) f32 {
     return -k_cosdf(y);
 }
 
-/// The cosine of x radians.
+/// Computes the cosine of `x` in radians (`f32`).
 @export("cosf")
 pub fn cosf(x: f32) f32 {
     let u = bitsf(x);
@@ -1873,17 +1751,13 @@ pub fn cosf(x: f32) f32 {
     let ix = u & 0x7fffffff;
     let xd = x as f64;
     if ix <= 0x3f490fda {
-        // |x| ~<= pi/4
         if ix < 0x39800000 {
-            // |x| < 2**-12
             return 1.0f32;
         }
         return k_cosdf(xd);
     }
     if ix <= 0x407b53d1 {
-        // |x| ~<= 5*pi/4
         if ix > 0x4016cbe3 {
-            // |x| ~> 3*pi/4
             return -k_cosdf(
                 if sign {
                     xd + PIO2_D2
@@ -1898,9 +1772,7 @@ pub fn cosf(x: f32) f32 {
         return k_sindf(PIO2_D1 - xd);
     }
     if ix <= 0x40e231d5 {
-        // |x| ~<= 9*pi/4
         if ix > 0x40afeddf {
-            // |x| ~> 7*pi/4
             return k_cosdf(
                 if sign {
                     xd + PIO2_D4
@@ -1914,7 +1786,6 @@ pub fn cosf(x: f32) f32 {
         }
         return k_sindf(xd - PIO2_D3);
     }
-    // cos(Inf or NaN) is NaN
     if ix >= 0x7f800000 {
         return x - x;
     }
@@ -1933,7 +1804,7 @@ pub fn cosf(x: f32) f32 {
     return k_sindf(y);
 }
 
-/// The tangent of x radians.
+/// Computes the tangent of `x` in radians (`f32`).
 @export("tanf")
 pub fn tanf(x: f32) f32 {
     let u = bitsf(x);
@@ -1941,17 +1812,13 @@ pub fn tanf(x: f32) f32 {
     let ix = u & 0x7fffffff;
     let xd = x as f64;
     if ix <= 0x3f490fda {
-        // |x| ~<= pi/4
         if ix < 0x39800000 {
-            // |x| < 2**-12
             return x;
         }
         return k_tandf(xd, 0);
     }
     if ix <= 0x407b53d1 {
-        // |x| ~<= 5*pi/4
         if ix <= 0x4016cbe3 {
-            // |x| ~<= 3pi/4
             return k_tandf(
                 if sign {
                     xd + PIO2_D1
@@ -1971,9 +1838,7 @@ pub fn tanf(x: f32) f32 {
         );
     }
     if ix <= 0x40e231d5 {
-        // |x| ~<= 9*pi/4
         if ix <= 0x40afeddf {
-            // |x| ~<= 7*pi/4
             return k_tandf(
                 if sign {
                     xd + PIO2_D3
@@ -1992,22 +1857,14 @@ pub fn tanf(x: f32) f32 {
             0,
         );
     }
-    // tan(Inf or NaN) is NaN
     if ix >= 0x7f800000 {
         return x - x;
     }
-    // argument reduction
     let mut y: f64 = 0.0;
     let n = rem_pio2f(x, &mut y) as u32;
     return k_tandf(y, (n & 1) as i32);
 }
 
-// ---- exp, exp2, log, log2, pow ---------------------------------------------------------------------------
-// ARM's optimized routines as musl carries them, with wasi-libc's WANT_ROUNDING 0 (wasm has one rounding
-// mode) and without fused multiply-add (`__FP_FAST_FMA` is unset on wasm).
-
-// The data of exp, exp2 and pow: 2^(k/128) = H[k] * (1 + T[k]) with EXP_TAB[2k] = bits(T[k]) and
-// EXP_TAB[2k+1] = bits(H[k]) - (k << 52) / 128.
 const EXP_INVLN2N: f64 = 0x1.71547652b82fep+7;
 const EXP_SHIFT: f64 = 0x1.8000000000000p+52;
 const EXP_NEGLN2HIN: f64 = -0x1.62e42fefa0000p-8;
@@ -2284,23 +2141,17 @@ const fn top12(x: f64) u32 {
     return (bits(x) >> 52) as u32;
 }
 
-// exp(x) in the cases scale * (1 + tmp) overflows or underflows: k is out of the exponent range.
 const fn exp_special(tmp: f64, sbits0: u64, ki: u64) f64 {
     let mut sbits = sbits0;
     if (ki & 0x80000000) == 0 {
-        // k > 0, the exponent of scale might have overflowed by <= 460.
         sbits = sbits.wrapping_sub(1009u64 << 52);
         let scale = dbl(sbits);
         return 0x1p1009 * (scale + scale * tmp);
     }
-    // k < 0, need special care in the subnormal range.
     sbits = sbits.wrapping_add(1022u64 << 52);
     let scale = dbl(sbits);
     let mut y = scale + scale * tmp;
     if y < 1.0 {
-        // Round y to the right precision before scaling it into the subnormal range to avoid double
-        // rounding that can cause 0.5+E/2 ulp error where E is the worst-case ulp error outside the
-        // subnormal range.
         let mut lo = scale - y + scale * tmp;
         let hi = 1.0 + y;
         lo = 1.0 - hi + y + lo;
@@ -2309,13 +2160,12 @@ const fn exp_special(tmp: f64, sbits0: u64, ki: u64) f64 {
     return 0x1p-1022 * y;
 }
 
-/// e^x.
+/// Computes the base-`e` exponential `e^x` (`f64`).
 @export("exp")
 pub const fn exp(x: f64) f64 {
     let mut abstop = top12(x) & 0x7ff;
     if abstop.wrapping_sub(top12(0x1p-54)) >= top12(512.0) - top12(0x1p-54) {
         if abstop.wrapping_sub(top12(0x1p-54)) >= 0x80000000 {
-            // Avoid spurious underflow for tiny x. Note: 0 is common input.
             return 1.0;
         }
         if abstop >= top12(1024.0) {
@@ -2330,47 +2180,33 @@ pub const fn exp(x: f64) f64 {
             }
             return oflow(0);
         }
-        // Large x is special cased below.
         abstop = 0;
     }
-    // exp(x) = 2^(k/N) * exp(r), with exp(r) in [2^(-1/2N),2^(1/2N)].
-    // x = ln2/N*k + r, with int k and r in [-ln2/2N, ln2/2N].
     let z = EXP_INVLN2N * x;
-    // z - kd is in [-1, 1] in non-nearest rounding modes.
     let mut kd = z + EXP_SHIFT;
     let ki = bits(kd);
     kd -= EXP_SHIFT;
     let r = x + kd * EXP_NEGLN2HIN + kd * EXP_NEGLN2LON;
-    // 2^(k/N) ~= scale * (1 + tail).
     let idx = (2 * (ki % 128)) as usize;
     let top = ki << 52 - 7;
     let tail = dbl(EXP_TAB[idx]);
-    // This is only a valid scale when -1023*N < k < 1024*N.
     let sbits = EXP_TAB[idx + 1].wrapping_add(top);
-    // exp(x) = 2^(k/N) * exp(r) ~= scale + scale * (tail + exp(r) - 1).
-    // Evaluation is optimized assuming superscalar pipelined execution.
     let r2 = r * r;
-    // Without fma the worst case error is 0.25/N ulp larger.
-    // Worst case error is less than 0.5+1.11/N+(abs poly error * 2^53) ulp.
     let tmp = tail + r + r2 * (EXP_POLY[0] + r * EXP_POLY[1]) + r2 * r2 * (EXP_POLY[2] + r * EXP_POLY[3]);
     if abstop == 0 {
         return exp_special(tmp, sbits, ki);
     }
     let scale = dbl(sbits);
-    // Note: tmp == 0 or |tmp| > 2^-200 and scale > 2^-739, so there is no spurious underflow here even
-    // without fma.
     return scale + scale * tmp;
 }
 
 const fn exp2_special(tmp: f64, sbits0: u64, ki: u64) f64 {
     let mut sbits = sbits0;
     if (ki & 0x80000000) == 0 {
-        // k > 0, the exponent of scale might have overflowed by 1.
         sbits = sbits.wrapping_sub(1u64 << 52);
         let scale = dbl(sbits);
         return 2.0 * (scale + scale * tmp);
     }
-    // k < 0, need special care in the subnormal range.
     sbits = sbits.wrapping_add(1022u64 << 52);
     let scale = dbl(sbits);
     let mut y = scale + scale * tmp;
@@ -2383,13 +2219,12 @@ const fn exp2_special(tmp: f64, sbits0: u64, ki: u64) f64 {
     return 0x1p-1022 * y;
 }
 
-/// 2^x.
+/// Computes the base-2 exponential `2^x` (`f64`).
 @export("exp2")
 pub const fn exp2(x: f64) f64 {
     let mut abstop = top12(x) & 0x7ff;
     if abstop.wrapping_sub(top12(0x1p-54)) >= top12(512.0) - top12(0x1p-54) {
         if abstop.wrapping_sub(top12(0x1p-54)) >= 0x80000000 {
-            // Avoid spurious underflow for tiny x. Note: 0 is common input.
             return 1.0;
         }
         if abstop >= top12(1024.0) {
@@ -2406,38 +2241,26 @@ pub const fn exp2(x: f64) f64 {
             }
         }
         if bits(x) << 1 > bits(928.0) << 1 {
-            // Large x is special cased below.
             abstop = 0;
         }
     }
-    // exp2(x) = 2^(k/N) * 2^r, with 2^r in [2^(-1/2N),2^(1/2N)].
-    // x = k/N + r, with int k and r in [-1/2N, 1/2N].
     let mut kd = x + EXP_EXP2_SHIFT;
-    let ki = bits(kd); // k
-    kd -= EXP_EXP2_SHIFT; // k/N for int k
+    let ki = bits(kd);
+    kd -= EXP_EXP2_SHIFT;
     let r = x - kd;
-    // 2^(k/N) ~= scale * (1 + tail).
     let idx = (2 * (ki % 128)) as usize;
     let top = ki << 52 - 7;
     let tail = dbl(EXP_TAB[idx]);
-    // This is only a valid scale when -1023*N < k < 1024*N.
     let sbits = EXP_TAB[idx + 1].wrapping_add(top);
-    // exp2(x) = 2^(k/N) * 2^r ~= scale + scale * (tail + 2^r - 1).
-    // Evaluation is optimized assuming superscalar pipelined execution.
     let r2 = r * r;
-    // Without fma the worst case error is 0.5/N ulp larger.
-    // Worst case error is less than 0.5+0.86/N+(abs poly error * 2^53) ulp.
     let tmp = tail + r * EXP2_POLY[0] + r2 * (EXP2_POLY[1] + r * EXP2_POLY[2]) + r2 * r2 * (EXP2_POLY[3] + r * EXP2_POLY[4]);
     if abstop == 0 {
         return exp2_special(tmp, sbits, ki);
     }
     let scale = dbl(sbits);
-    // Note: tmp == 0 or |tmp| > 2^-65 and scale > 2^-928, so there is no spurious underflow here even
-    // without fma.
     return scale + scale * tmp;
 }
 
-// The data of log: LOG_TAB holds (invc, logc) pairs and LOG_TAB2 (chi, clo) pairs, 128 of each.
 const LOG_LN2HI: f64 = 0x1.62e42fefa3800p-1;
 const LOG_LN2LO: f64 = 0x1.ef35793c76730p-45;
 const LOG_POLY: [f64; 5] = [
@@ -2981,7 +2804,7 @@ const fn top16(x: f64) u32 {
     return (bits(x) >> 48) as u32;
 }
 
-/// The natural logarithm of x.
+/// Computes the natural logarithm `ln(x)` (`f64`).
 @export("log")
 pub const fn log(x: f64) f64 {
     let mut ix = bits(x);
@@ -2989,16 +2812,14 @@ pub const fn log(x: f64) f64 {
     let lo_b = bits(1.0 - 0x1p-4);
     let hi_b = bits(1.0 + 0x1.09p-4);
     if ix.wrapping_sub(lo_b) < hi_b - lo_b {
-        // Handle close to 1.0 inputs separately.
         let r = x - 1.0;
         let r2 = r * r;
         let r3 = r * r2;
         let mut y = r3 * (LOG_POLY1[1] + r * LOG_POLY1[2] + r2 * LOG_POLY1[3] + r3 * (LOG_POLY1[4] + r * LOG_POLY1[5] + r2 * LOG_POLY1[6] + r3 * (LOG_POLY1[7] + r * LOG_POLY1[8] + r2 * LOG_POLY1[9] + r3 * LOG_POLY1[10])));
-        // Worst-case error is around 0.507 ULP.
         let mut w = r * 0x1p27;
         let rhi = r + w - w;
         let rlo = r - rhi;
-        w = rhi * rhi * LOG_POLY1[0]; // B[0] == -0.5.
+        w = rhi * rhi * LOG_POLY1[0];
         let hi = r + w;
         let mut lo = r - hi + w;
         lo += LOG_POLY1[0] * rlo * (rhi + r);
@@ -3007,50 +2828,34 @@ pub const fn log(x: f64) f64 {
         return y;
     }
     if top.wrapping_sub(0x0010) >= 0x7ff0 - 0x0010 {
-        // x < 0x1p-1022 or inf or nan.
         if ix << 1 == 0 {
             return divzero(1);
         }
         if ix == bits(INF) {
-            // log(inf) == inf.
             return x;
         }
         if (top & 0x8000) != 0 || (top & 0x7ff0) == 0x7ff0 {
             return invalid(x);
         }
-        // x is subnormal, normalize it.
         ix = bits(x * 0x1p52);
         ix = ix.wrapping_sub(52u64 << 52);
     }
-    // x = 2^k z; where z is in range [OFF,2*OFF) and exact.
-    // The range is split into N subintervals.
-    // The ith subinterval contains z and c is near its center.
     let tmp = ix.wrapping_sub(0x3fe6000000000000);
     let i = ((tmp >> 52 - 7) % 128) as usize;
-    let k = (tmp as i64 >> 52) as i32; // arithmetic shift
+    let k = (tmp as i64 >> 52) as i32;
     let iz = ix.wrapping_sub(tmp & 0xfffu64 << 52);
     let invc = LOG_TAB[2 * i];
     let logc = LOG_TAB[2 * i + 1];
     let z = dbl(iz);
-    // log(x) = log1p(z/c-1) + log(c) + k*Ln2.
-    // r ~= z/c - 1, |r| < 1/(2*N).
-    // rounding error: 0x1p-55/N + 0x1p-66.
     let r = (z - LOG_TAB2[2 * i] - LOG_TAB2[2 * i + 1]) * invc;
     let kd = k as f64;
-    // hi + lo = r + log(c) + k*Ln2.
     let w = kd * LOG_LN2HI + logc;
     let hi = w + r;
     let lo = w - hi + r + kd * LOG_LN2LO;
-    // log(x) = lo + (log1p(r) - r) + hi.
-    let r2 = r * r; // rounding error: 0x1p-54/N^2.
-    // Worst case error if |y| > 0x1p-5:
-    // 0.5 + 4.13/N + abs-poly-error*2^57 ULP (+ 0.002 ULP without fma)
-    // Worst case error if |y| > 0x1p-4:
-    // 0.5 + 2.06/N + abs-poly-error*2^56 ULP (+ 0.001 ULP without fma).
+    let r2 = r * r;
     return lo + r2 * LOG_POLY[0] + r * r2 * (LOG_POLY[1] + r * LOG_POLY[2] + r2 * (LOG_POLY[3] + r * LOG_POLY[4])) + hi;
 }
 
-// The data of log2: LOG2_TAB holds (invc, logc) pairs and LOG2_TAB2 (chi, clo) pairs, 64 of each.
 const LOG2_INVLN2HI: f64 = 0x1.7154765200000p+0;
 const LOG2_INVLN2LO: f64 = 0x1.705fc2eefa200p-33;
 const LOG2_POLY: [f64; 6] = [
@@ -3334,7 +3139,7 @@ const LOG2_TAB2: [f64; 128] = [
     -0x1.180902e30e93ep-54,
 ];
 
-/// The base-2 logarithm of x.
+/// Computes the base-2 logarithm `log2(x)` (`f64`).
 @export("log2")
 pub const fn log2(x: f64) f64 {
     let mut ix = bits(x);
@@ -3342,15 +3147,13 @@ pub const fn log2(x: f64) f64 {
     let lo_b = bits(1.0 - 0x1.5b51p-5);
     let hi_b = bits(1.0 + 0x1.6ab2p-5);
     if ix.wrapping_sub(lo_b) < hi_b - lo_b {
-        // Handle close to 1.0 inputs separately.
         let r = x - 1.0;
         let rhi = dbl(bits(r) & ~0u64 << 32);
         let rlo = r - rhi;
         let hi = rhi * LOG2_INVLN2HI;
         let mut lo = rlo * LOG2_INVLN2HI + r * LOG2_INVLN2LO;
-        let r2 = r * r; // rounding error: 0x1p-62.
+        let r2 = r * r;
         let r4 = r2 * r2;
-        // Worst-case error is less than 0.54 ULP (0.55 ULP without fma).
         let p = r2 * (LOG2_POLY1[0] + r * LOG2_POLY1[1]);
         let mut y = hi + p;
         lo += hi - y + p;
@@ -3359,55 +3162,40 @@ pub const fn log2(x: f64) f64 {
         return y;
     }
     if top.wrapping_sub(0x0010) >= 0x7ff0 - 0x0010 {
-        // x < 0x1p-1022 or inf or nan.
         if ix << 1 == 0 {
             return divzero(1);
         }
         if ix == bits(INF) {
-            // log(inf) == inf.
             return x;
         }
         if (top & 0x8000) != 0 || (top & 0x7ff0) == 0x7ff0 {
             return invalid(x);
         }
-        // x is subnormal, normalize it.
         ix = bits(x * 0x1p52);
         ix = ix.wrapping_sub(52u64 << 52);
     }
-    // x = 2^k z; where z is in range [OFF,2*OFF) and exact.
-    // The range is split into N subintervals.
-    // The ith subinterval contains z and c is near its center.
     let tmp = ix.wrapping_sub(0x3fe6000000000000);
     let i = ((tmp >> 52 - 6) % 64) as usize;
-    let k = (tmp as i64 >> 52) as i32; // arithmetic shift
+    let k = (tmp as i64 >> 52) as i32;
     let iz = ix.wrapping_sub(tmp & 0xfffu64 << 52);
     let invc = LOG2_TAB[2 * i];
     let logc = LOG2_TAB[2 * i + 1];
     let z = dbl(iz);
     let kd = k as f64;
-    // log2(x) = log2(z/c) + log2(c) + k.
-    // r ~= z/c - 1, |r| < 1/(2*N).
-    // rounding error: 0x1p-55/N + 0x1p-65.
     let r = (z - LOG2_TAB2[2 * i] - LOG2_TAB2[2 * i + 1]) * invc;
     let rhi = dbl(bits(r) & ~0u64 << 32);
     let rlo = r - rhi;
     let t1 = rhi * LOG2_INVLN2HI;
     let t2 = rlo * LOG2_INVLN2HI + r * LOG2_INVLN2LO;
-    // hi + lo = r/ln2 + log2(c) + k.
     let t3 = kd + logc;
     let hi = t3 + t1;
     let lo = t3 - hi + t1 + t2;
-    // log2(r+1) = r/ln2 + r^2*poly(r).
-    // Evaluation is optimized assuming superscalar pipelined execution.
-    let r2 = r * r; // rounding error: 0x1p-54/N^2.
+    let r2 = r * r;
     let r4 = r2 * r2;
-    // Worst-case error if |y| > 0x1p-4: 0.547 ULP (0.550 ULP without fma).
-    // ~ 0.5 + 2/N/ln2 + abs-poly-error*0x1p56 ULP (+ 0.003 ULP without fma).
     let p = LOG2_POLY[0] + r * LOG2_POLY[1] + r2 * (LOG2_POLY[2] + r * LOG2_POLY[3]) + r4 * (LOG2_POLY[4] + r * LOG2_POLY[5]);
     return lo + r2 * p + hi;
 }
 
-// The data of pow's logarithm: POW_TAB holds (invc, pad, logc, logctail) quadruples, 128 of them.
 const POW_LN2HI: f64 = 0x1.62e42fefa3800p-1;
 const POW_LN2LO: f64 = 0x1.ef35793c76730p-45;
 const POW_POLY: [f64; 7] = [
@@ -3934,45 +3722,33 @@ const POW_TAB: [f64; 512] = [
     -0x1.a0b2a08a465dcp-47,
 ];
 
-// log(x) as hi + *tail, for pow: about 68 bits.
 const fn pow_log(ix: u64, tail: &mut f64) f64 {
-    // x = 2^k z; where z is in range [OFF,2*OFF) and exact.
-    // The range is split into N subintervals.
-    // The ith subinterval contains z and c is near its center.
     let tmp = ix.wrapping_sub(0x3fe6955500000000);
     let i = ((tmp >> 52 - 7) % 128) as usize;
-    let k = (tmp as i64 >> 52) as i32; // arithmetic shift
+    let k = (tmp as i64 >> 52) as i32;
     let iz = ix.wrapping_sub(tmp & 0xfffu64 << 52);
     let z = dbl(iz);
     let kd = k as f64;
-    // log(x) = k*Ln2 + log(c) + log1p(z/c-1).
     let invc = POW_TAB[4 * i];
     let logc = POW_TAB[4 * i + 2];
     let logctail = POW_TAB[4 * i + 3];
-    // Note: 1/c is j/N or j/N/2 where j is an integer in [N,2N) and |z/c - 1| < 1/N, so r = z/c - 1 is
-    // exactly representible.
-    // Split z such that rhi, rlo and rhi*rhi are exact and not subnormal.
     let zhi = dbl(iz.wrapping_add(1u64 << 31) & ~0u64 << 32);
     let zlo = z - zhi;
     let rhi = zhi * invc - 1.0;
     let rlo = zlo * invc;
     let r = rhi + rlo;
-    // k*Ln2 + log(c) + r.
     let t1 = kd * POW_LN2HI + logc;
     let t2 = t1 + r;
     let lo1 = kd * POW_LN2LO + logctail;
     let lo2 = t1 - t2 + r;
-    // Evaluation is optimized assuming superscalar pipelined execution.
-    let ar = POW_POLY[0] * r; // A[0] = -0.5.
+    let ar = POW_POLY[0] * r;
     let ar2 = r * ar;
     let ar3 = r * ar2;
-    // k*Ln2 + log(c) + r + A[0]*r*r.
     let arhi = POW_POLY[0] * rhi;
     let arhi2 = rhi * arhi;
     let hi = t2 + arhi2;
     let lo3 = rlo * (ar + arhi);
     let lo4 = t2 - hi + arhi2;
-    // p = log1p(r) - r - A[0]*r*r.
     let p = ar3 * (POW_POLY[1] + r * POW_POLY[2] + ar2 * (POW_POLY[3] + r * POW_POLY[4] + ar2 * (POW_POLY[5] + r * POW_POLY[6])));
     let lo = lo1 + lo2 + lo3 + lo4 + p;
     let y = hi + lo;
@@ -3983,20 +3759,14 @@ const fn pow_log(ix: u64, tail: &mut f64) f64 {
 fn pow_special(tmp: f64, sbits0: u64, ki: u64) f64 {
     let mut sbits = sbits0;
     if (ki & 0x80000000) == 0 {
-        // k > 0, the exponent of scale might have overflowed by <= 460.
         sbits = sbits.wrapping_sub(1009u64 << 52);
         let scale = dbl(sbits);
         return 0x1p1009 * (scale + scale * tmp);
     }
-    // k < 0, need special care in the subnormal range.
     sbits = sbits.wrapping_add(1022u64 << 52);
-    // Note: sbits is signed scale.
     let scale = dbl(sbits);
     let mut y = scale + scale * tmp;
     if fabs(y) < 1.0 {
-        // Round y to the right precision before scaling it into the subnormal range to avoid double
-        // rounding that can cause 0.5+E/2 ulp error where E is the worst-case ulp error outside the
-        // subnormal range. So this is only useful if the goal is better than 1 ulp worst-case error.
         let one = if y < 0.0 {
             -1.0
         } else {
@@ -4006,7 +3776,6 @@ fn pow_special(tmp: f64, sbits0: u64, ki: u64) f64 {
         let hi = one + y;
         lo = one - hi + y + lo;
         y = hi + lo - one;
-        // Fix the sign of 0.
         if y == 0.0 {
             y = dbl(sbits & 0x8000000000000000);
         }
@@ -4016,12 +3785,10 @@ fn pow_special(tmp: f64, sbits0: u64, ki: u64) f64 {
 
 const SIGN_BIAS: u32 = 0x800 << 7;
 
-// exp(x + xtail), negated when `sign_bias` is SIGN_BIAS: the second half of pow.
 fn pow_exp(x: f64, xtail: f64, sign_bias: u32) f64 {
     let mut abstop = top12(x) & 0x7ff;
     if abstop.wrapping_sub(top12(0x1p-54)) >= top12(512.0) - top12(0x1p-54) {
         if abstop.wrapping_sub(top12(0x1p-54)) >= 0x80000000 {
-            // Avoid spurious underflow for tiny x. Note: 0 is common input.
             return if sign_bias != 0 {
                 -1.0
             } else {
@@ -4029,47 +3796,32 @@ fn pow_exp(x: f64, xtail: f64, sign_bias: u32) f64 {
             };
         }
         if abstop >= top12(1024.0) {
-            // Note: inf and nan are already handled.
             if bits(x) >> 63 != 0 {
                 return uflow(sign_bias);
             }
             return oflow(sign_bias);
         }
-        // Large x is special cased below.
         abstop = 0;
     }
-    // exp(x) = 2^(k/N) * exp(r), with exp(r) in [2^(-1/2N),2^(1/2N)].
-    // x = ln2/N*k + r, with int k and r in [-ln2/2N, ln2/2N].
     let z = EXP_INVLN2N * x;
-    // z - kd is in [-1, 1] in non-nearest rounding modes.
     let mut kd = z + EXP_SHIFT;
     let ki = bits(kd);
     kd -= EXP_SHIFT;
     let mut r = x + kd * EXP_NEGLN2HIN + kd * EXP_NEGLN2LON;
-    // The code assumes 2^-200 < |xtail| < 2^-8/N.
     r += xtail;
-    // 2^(k/N) ~= scale * (1 + tail).
     let idx = (2 * (ki % 128)) as usize;
     let top = ki.wrapping_add(sign_bias) << 52 - 7;
     let tail = dbl(EXP_TAB[idx]);
-    // This is only a valid scale when -1023*N < k < 1024*N.
     let sbits = EXP_TAB[idx + 1].wrapping_add(top);
-    // exp(x) = 2^(k/N) * exp(r) ~= scale + scale * (tail + exp(r) - 1).
-    // Evaluation is optimized assuming superscalar pipelined execution.
     let r2 = r * r;
-    // Without fma the worst case error is 0.25/N ulp larger.
-    // Worst case error is less than 0.5+1.11/N+(abs poly error * 2^53) ulp.
     let tmp = tail + r + r2 * (EXP_POLY[0] + r * EXP_POLY[1]) + r2 * r2 * (EXP_POLY[2] + r * EXP_POLY[3]);
     if abstop == 0 {
         return pow_special(tmp, sbits, ki);
     }
     let scale = dbl(sbits);
-    // Note: tmp == 0 or |tmp| > 2^-200 and scale > 2^-739, so there is no spurious underflow here even
-    // without fma.
     return scale + scale * tmp;
 }
 
-// 0 when y is not an integer, 1 when it is odd, 2 when it is even.
 const fn checkint(iy: u64) i32 {
     let e = (iy >> 52 & 0x7ff) as i32;
     if e < 0x3ff {
@@ -4087,12 +3839,11 @@ const fn checkint(iy: u64) i32 {
     return 2;
 }
 
-// Whether x (its bits) is zero, an infinity or a NaN.
 const fn zeroinfnan(i: u64) bool {
     return (i << 1).wrapping_sub(1) >= (bits(INF) << 1) - 1;
 }
 
-/// x^y.
+/// Computes `x` raised to the power `y` (`f64`).
 @export("pow")
 pub fn pow(x: f64, y: f64) f64 {
     let mut sign_bias: u32 = 0;
@@ -4101,9 +3852,6 @@ pub fn pow(x: f64, y: f64) f64 {
     let mut topx = top12(x);
     let topy = top12(y);
     if topx.wrapping_sub(0x001) >= 0x7ff - 0x001 || (topy & 0x7ff).wrapping_sub(0x3be) >= 0x43e - 0x3be {
-        // Note: if |y| > 1075 * ln2 * 2^53 ~= 0x1.749p62 then pow(x,y) = inf/0 and if |y| < 2^-54 / 1075
-        // ~= 0x1.e7b6p-65 then pow(x,y) = +-1.
-        // Special cases: (x < 0x1p-126 or inf or nan) or (|y| < 0x1p-65 or |y| >= 0x1p63 or nan).
         if zeroinfnan(iy) {
             if iy << 1 == 0 {
                 return 1.0;
@@ -4118,10 +3866,8 @@ pub fn pow(x: f64, y: f64) f64 {
                 return 1.0;
             }
             if ix << 1 < bits(1.0) << 1 == (iy >> 63 == 0) {
-                // |x|<1 && y==inf or |x|>1 && y==-inf.
                 return 0.0;
             }
-            // |x|>1 && y==inf or |x|<1 && y==-inf.
             return y * y;
         }
         if zeroinfnan(ix) {
@@ -4129,17 +3875,13 @@ pub fn pow(x: f64, y: f64) f64 {
             if ix >> 63 != 0 && checkint(iy) == 1 {
                 x2 = -x2;
             }
-            // Without the barrier some versions of clang hoist the 1/x2 and thus division by zero
-            // exception can be signaled spuriously.
             return if iy >> 63 != 0 {
                 1.0 / x2
             } else {
                 x2
             };
         }
-        // Here x and y are non-zero finite.
         if ix >> 63 != 0 {
-            // Finite x < 0.
             let yint = checkint(iy);
             if yint == 0 {
                 return invalid(x);
@@ -4151,12 +3893,10 @@ pub fn pow(x: f64, y: f64) f64 {
             topx &= 0x7ff;
         }
         if (topy & 0x7ff).wrapping_sub(0x3be) >= 0x43e - 0x3be {
-            // Note: sign_bias == 0 here because y is not odd.
             if ix == bits(1.0) {
                 return 1.0;
             }
             if (topy & 0x7ff) < 0x3be {
-                // |y| < 2^-65, x^y ~= 1 + y*log(x).
                 return 1.0;
             }
             return if ix > bits(1.0) == topy < 0x800 {
@@ -4166,7 +3906,6 @@ pub fn pow(x: f64, y: f64) f64 {
             };
         }
         if topx == 0 {
-            // Normalize subnormal x so exponent becomes negative.
             ix = bits(x * 0x1p52);
             ix &= 0x7fffffffffffffff;
             ix = ix.wrapping_sub(52u64 << 52);
@@ -4179,13 +3918,10 @@ pub fn pow(x: f64, y: f64) f64 {
     let lhi = dbl(bits(hi) & ~0u64 << 27);
     let llo = hi - lhi + lo;
     let ehi = yhi * lhi;
-    let elo = ylo * lhi + y * llo; // |elo| < |y| * 0x1p-25.
+    let elo = ylo * lhi + y * llo;
     return pow_exp(ehi, elo, sign_bias);
 }
 
-// ---- expf, exp2f, logf, log2f, powf ----------------------------------------------------------------------
-
-// The data of expf, exp2f and powf: EXP2F_TAB[i] = bits(2^(i/32)) - (i << 52) / 32.
 const EXP2F_TAB: [u64; 32] = [
     0x3ff0000000000000,
     0x3fefd9b0d3158574,
@@ -4230,13 +3966,12 @@ const fn top12f(x: f32) u32 {
     return bitsf(x) >> 20;
 }
 
-/// e^x.
+/// Computes the base-`e` exponential `e^x` (`f32`).
 @export("expf")
 pub const fn expf(x: f32) f32 {
     let xd = x as f64;
     let abstop = top12f(x) & 0x7ff;
     if abstop >= top12f(88.0f32) {
-        // |x| >= 88 or x is nan.
         if bitsf(x) == bitsf(-INFF) {
             return 0.0f32;
         }
@@ -4244,23 +3979,17 @@ pub const fn expf(x: f32) f32 {
             return x + x;
         }
         if x > 0x1.62e42ep6f32 {
-            // x > log(0x1p128) ~= 88.72
             return oflowf(0);
         }
         if x < -0x1.9fe368p6f32 {
-            // x < log(0x1p-150) ~= -103.97
             return uflowf(0);
         }
     }
-    // x*N/Ln2 = k + r with r in [-1/2, 1/2] and int k.
     let mut z = EXP2F_INVLN2_SCALED * xd;
-    // Round and convert z to int, the result is in [-150*N, 128*N] and ideally ties-to-even rule is used,
-    // otherwise the magnitude of r can be bigger which gives larger approximation error.
     let mut kd = z + EXP2F_SHIFT;
     let ki = bits(kd);
     kd -= EXP2F_SHIFT;
     let r = z - kd;
-    // exp(x) = 2^(k/N) * 2^(r/N) ~= s * (C0*r^3 + C1*r^2 + C2*r + 1)
     let mut t = EXP2F_TAB[(ki % 32) as usize];
     t = t.wrapping_add(ki << 52 - 5);
     let s = dbl(t);
@@ -4272,13 +4001,12 @@ pub const fn expf(x: f32) f32 {
     return y as f32;
 }
 
-/// 2^x.
+/// Computes the base-2 exponential `2^x` (`f32`).
 @export("exp2f")
 pub const fn exp2f(x: f32) f32 {
     let xd = x as f64;
     let abstop = top12f(x) & 0x7ff;
     if abstop >= top12f(128.0f32) {
-        // |x| >= 128 or x is nan.
         if bitsf(x) == bitsf(-INFF) {
             return 0.0f32;
         }
@@ -4292,12 +4020,10 @@ pub const fn exp2f(x: f32) f32 {
             return uflowf(0);
         }
     }
-    // x = k/N + r with r in [-1/(2N), 1/(2N)] and int k.
     let mut kd = xd + EXP2F_SHIFT_SCALED;
     let ki = bits(kd);
-    kd -= EXP2F_SHIFT_SCALED; // k/N for int k
+    kd -= EXP2F_SHIFT_SCALED;
     let r = xd - kd;
-    // exp2(x) = 2^(k/N) * 2^r ~= s * (C0*r^3 + C1*r^2 + C2*r + 1)
     let mut t = EXP2F_TAB[(ki % 32) as usize];
     t = t.wrapping_add(ki << 52 - 5);
     let s = dbl(t);
@@ -4309,7 +4035,6 @@ pub const fn exp2f(x: f32) f32 {
     return y as f32;
 }
 
-// The data of logf: LOGF_TAB holds (invc, logc) pairs, 16 of them.
 const LOGF_TAB: [f64; 32] = [
     0x1.661ec79f8f3bep+0,
     -0x1.57bf7808caadep-2,
@@ -4347,40 +4072,32 @@ const LOGF_TAB: [f64; 32] = [
 const LOGF_LN2: f64 = 0x1.62e42fefa39efp-1;
 const LOGF_POLY: [f64; 3] = [-0x1.00ea348b88334p-2, 0x1.5575b0be00b6ap-2, -0x1.ffffef20a4123p-2];
 
-/// The natural logarithm of x.
+/// Computes the natural logarithm `ln(x)` (`f32`).
 @export("logf")
 pub const fn logf(x: f32) f32 {
     let mut ix = bitsf(x);
     if ix.wrapping_sub(0x00800000) >= 0x7f800000 - 0x00800000 {
-        // x < 0x1p-126 or inf or nan.
         if ix << 1 == 0 {
             return divzerof(1);
         }
         if ix == 0x7f800000 {
-            // log(inf) == inf.
             return x;
         }
         if (ix & 0x80000000) != 0 || ix << 1 >= 0xff000000 {
             return invalidf(x);
         }
-        // x is subnormal, normalize it.
         ix = bitsf(x * 0x1p23f32);
         ix = ix.wrapping_sub(23 << 23);
     }
-    // x = 2^k z; where z is in range [OFF,2*OFF] and exact.
-    // The range is split into N subintervals.
-    // The ith subinterval contains z and c is near its center.
     let tmp = ix.wrapping_sub(0x3f330000);
     let i = ((tmp >> 23 - 4) % 16) as usize;
-    let k = tmp as i32 >> 23; // arithmetic shift
+    let k = tmp as i32 >> 23;
     let iz = ix.wrapping_sub(tmp & 0x1ff << 23);
     let invc = LOGF_TAB[2 * i];
     let logc = LOGF_TAB[2 * i + 1];
     let z = flt(iz) as f64;
-    // log(x) = log1p(z/c-1) + log(c) + k*Ln2
     let r = z * invc - 1.0;
     let y0 = logc + k as f64 * LOGF_LN2;
-    // Pipelined polynomial evaluation to approximate log1p(r).
     let r2 = r * r;
     let mut y = LOGF_POLY[1] * r + LOGF_POLY[2];
     y = LOGF_POLY[0] * r2 + y;
@@ -4388,7 +4105,6 @@ pub const fn logf(x: f32) f32 {
     return y as f32;
 }
 
-// The data of log2f: LOG2F_TAB holds (invc, logc) pairs, 16 of them.
 const LOG2F_TAB: [f64; 32] = [
     0x1.661ec79f8f3bep+0,
     -0x1.efec65b963019p-2,
@@ -4425,41 +4141,33 @@ const LOG2F_TAB: [f64; 32] = [
 ];
 const LOG2F_POLY: [f64; 4] = [-0x1.712b6f70a7e4dp-2, 0x1.ecabf496832e0p-2, -0x1.715479ffae3dep-1, 0x1.715475f35c8b8p+0];
 
-/// The base-2 logarithm of x.
+/// Computes the base-2 logarithm `log2(x)` (`f32`).
 @export("log2f")
 pub const fn log2f(x: f32) f32 {
     let mut ix = bitsf(x);
     if ix.wrapping_sub(0x00800000) >= 0x7f800000 - 0x00800000 {
-        // x < 0x1p-126 or inf or nan.
         if ix << 1 == 0 {
             return divzerof(1);
         }
         if ix == 0x7f800000 {
-            // log2(inf) == inf.
             return x;
         }
         if (ix & 0x80000000) != 0 || ix << 1 >= 0xff000000 {
             return invalidf(x);
         }
-        // x is subnormal, normalize it.
         ix = bitsf(x * 0x1p23f32);
         ix = ix.wrapping_sub(23 << 23);
     }
-    // x = 2^k z; where z is in range [OFF,2*OFF] and exact.
-    // The range is split into N subintervals.
-    // The ith subinterval contains z and c is near its center.
     let tmp = ix.wrapping_sub(0x3f330000);
     let i = ((tmp >> 23 - 4) % 16) as usize;
     let top = tmp & 0xff800000;
     let iz = ix.wrapping_sub(top);
-    let k = tmp as i32 >> 23; // arithmetic shift
+    let k = tmp as i32 >> 23;
     let invc = LOG2F_TAB[2 * i];
     let logc = LOG2F_TAB[2 * i + 1];
     let z = flt(iz) as f64;
-    // log2(x) = log1p(z/c-1)/ln2 + log2(c) + k
     let r = z * invc - 1.0;
     let y0 = logc + k as f64;
-    // Pipelined polynomial evaluation to approximate log1p(r)/ln2.
     let r2 = r * r;
     let mut y = LOG2F_POLY[1] * r + LOG2F_POLY[2];
     y = LOG2F_POLY[0] * r2 + y;
@@ -4476,23 +4184,17 @@ const POWF_POLY: [f64; 5] = [
     0x1.71547652ab82bp+0,
 ];
 
-// log2(x), x a normal positive float given by its bits, to about 1.27 ulp of a double.
 const fn powf_log2(ix: u32) f64 {
-    // x = 2^k z; where z is in range [OFF,2*OFF] and exact.
-    // The range is split into N subintervals.
-    // The ith subinterval contains z and c is near its center.
     let tmp = ix.wrapping_sub(0x3f330000);
     let i = ((tmp >> 23 - 4) % 16) as usize;
     let top = tmp & 0xff800000;
     let iz = ix.wrapping_sub(top);
-    let k = top as i32 >> 23; // arithmetic shift
+    let k = top as i32 >> 23;
     let invc = LOG2F_TAB[2 * i];
     let logc = LOG2F_TAB[2 * i + 1];
     let z = flt(iz) as f64;
-    // log2(x) = log1p(z/c-1)/ln2 + log2(c) + k
     let r = z * invc - 1.0;
     let y0 = logc + k as f64;
-    // Pipelined polynomial evaluation to approximate log1p(r)/ln2.
     let r2 = r * r;
     let mut y = POWF_POLY[0] * r + POWF_POLY[1];
     let p = POWF_POLY[2] * r + POWF_POLY[3];
@@ -4505,14 +4207,11 @@ const fn powf_log2(ix: u32) f64 {
 
 const SIGN_BIASF: u32 = 1 << 5 + 11;
 
-// 2^xd, negated when `sign_bias` is SIGN_BIASF: the second half of powf.
 const fn powf_exp2(xd: f64, sign_bias: u32) f32 {
-    // x = k/N + r with r in [-1/(2N), 1/(2N)]
     let mut kd = xd + EXP2F_SHIFT_SCALED;
     let ki = bits(kd);
-    kd -= EXP2F_SHIFT_SCALED; // k/N
+    kd -= EXP2F_SHIFT_SCALED;
     let r = xd - kd;
-    // exp2(x) = 2^(k/N) * 2^r ~= s * (C0*r^3 + C1*r^2 + C2*r + 1)
     let mut t = EXP2F_TAB[(ki % 32) as usize];
     let ski = ki.wrapping_add(sign_bias);
     t = t.wrapping_add(ski << 52 - 5);
@@ -4525,7 +4224,6 @@ const fn powf_exp2(xd: f64, sign_bias: u32) f32 {
     return y as f32;
 }
 
-// 0 when y is not an integer, 1 when it is odd, 2 when it is even.
 const fn checkintf(iy: u32) i32 {
     let e = (iy >> 23 & 0xff) as i32;
     if e < 0x7f {
@@ -4543,19 +4241,17 @@ const fn checkintf(iy: u32) i32 {
     return 2;
 }
 
-// Whether x (its bits) is zero, an infinity or a NaN.
 const fn zeroinfnanf(ix: u32) bool {
     return (ix << 1).wrapping_sub(1) >= (0x7f800000u32 << 1) - 1;
 }
 
-/// x^y.
+/// Computes `x` raised to the power `y` (`f32`).
 @export("powf")
 pub const fn powf(x: f32, y: f32) f32 {
     let mut sign_bias: u32 = 0;
     let mut ix = bitsf(x);
     let iy = bitsf(y);
     if ix.wrapping_sub(0x00800000) >= 0x7f800000 - 0x00800000 || zeroinfnanf(iy) {
-        // Either (x < 0x1p-126 or inf or nan) or (y is 0 or inf or nan).
         if zeroinfnanf(iy) {
             if iy << 1 == 0 {
                 return 1.0f32;
@@ -4570,10 +4266,8 @@ pub const fn powf(x: f32, y: f32) f32 {
                 return 1.0f32;
             }
             if ix << 1 < 0x3f800000u32 << 1 == ((iy & 0x80000000) == 0) {
-                // |x|<1 && y==inf or |x|>1 && y==-inf.
                 return 0.0f32;
             }
-            // |x|>1 && y==inf or |x|<1 && y==-inf.
             return y * y;
         }
         if zeroinfnanf(ix) {
@@ -4581,17 +4275,13 @@ pub const fn powf(x: f32, y: f32) f32 {
             if (ix & 0x80000000) != 0 && checkintf(iy) == 1 {
                 x2 = -x2;
             }
-            // Without the barrier some versions of clang hoist the 1/x2 and thus division by zero
-            // exception can be signaled spuriously.
             return if (iy & 0x80000000) != 0 {
                 1.0f32 / x2
             } else {
                 x2
             };
         }
-        // x and y are non-zero finite.
         if (ix & 0x80000000) != 0 {
-            // Finite x < 0.
             let yint = checkintf(iy);
             if yint == 0 {
                 return invalidf(x);
@@ -4602,18 +4292,15 @@ pub const fn powf(x: f32, y: f32) f32 {
             ix &= 0x7fffffff;
         }
         if ix < 0x00800000 {
-            // Normalize subnormal x so exponent becomes negative.
             ix = bitsf(x * 0x1p23f32);
             ix &= 0x7fffffff;
             ix = ix.wrapping_sub(23 << 23);
         }
     }
     let logx = powf_log2(ix);
-    let ylogx = y as f64 * logx; // Note: cannot overflow, y is single prec.
+    let ylogx = y as f64 * logx;
     if (bits(ylogx) >> 47 & 0xffff) >= bits(126.0) >> 47 {
-        // |y*log(x)| >= 126.
         if ylogx > 0x1.fffffffd1d571p+6 {
-            // |x^y| > 0x1.ffffffp127.
             return oflowf(sign_bias);
         }
         if ylogx <= -150.0 {
@@ -4622,8 +4309,6 @@ pub const fn powf(x: f32, y: f32) f32 {
     }
     return powf_exp2(ylogx, sign_bias);
 }
-
-// ---- asin, acos, atan, atan2 -----------------------------------------------------------------------------
 
 const PIO2_HI: f64 = 1.57079632679489655800e+00;
 const PIO2_LO: f64 = 6.12323399573676603587e-17;
@@ -4638,45 +4323,37 @@ const QS2: f64 = 2.02094576023350569471e+00;
 const QS3: f64 = -6.88283971605453293030e-01;
 const QS4: f64 = 7.70381505559019352791e-02;
 
-// (asin(sqrt(z)) - sqrt(z)) / sqrt(z)^3, a rational approximation.
 const fn asin_r(z: f64) f64 {
     let p = z * (PS0 + z * (PS1 + z * (PS2 + z * (PS3 + z * (PS4 + z * PS5)))));
     let q = 1.0 + z * (QS1 + z * (QS2 + z * (QS3 + z * QS4)));
     return p / q;
 }
 
-/// The arcsine of x, in [-pi/2, pi/2].
+/// Computes the principal arc sine of `x0` in `[-pi/2, pi/2]` (`f64`).
 @export("asin")
 pub fn asin(x0: f64) f64 {
     let mut x = x0;
     let hx = hi(x);
     let ix = hx & 0x7fffffff;
-    // |x| >= 1 or nan
     if ix >= 0x3ff00000 {
         let lx = lo(x);
         if (ix - 0x3ff00000 | lx) == 0 {
-            // asin(1) = +-pi/2 with inexact
             return x * PIO2_HI + 0x1p-120;
         }
         return 0.0 / (x - x);
     }
-    // |x| < 0.5
     if ix < 0x3fe00000 {
-        // if 0x1p-1022 <= |x| < 0x1p-26, avoid raising underflow
         if ix < 0x3e500000 && ix >= 0x00100000 {
             return x;
         }
         return x + x * asin_r(x * x);
     }
-    // 1 > |x| >= 0.5
     let z = (1.0 - fabs(x)) * 0.5;
     let s = sqrt(z);
     let r = asin_r(z);
     if ix >= 0x3fef3333 {
-        // if |x| > 0.975
         x = PIO2_HI - (2.0 * (s + s * r) - PIO2_LO);
     } else {
-        // f+c = sqrt(z)
         let f = words(hi(s), 0);
         let c = (z - f * f) / (s + f);
         x = 0.5 * PIO2_HI - (2.0 * s * r - (PIO2_LO - 2.0 * c) - (0.5 * PIO2_HI - 2.0 * f));
@@ -4687,16 +4364,14 @@ pub fn asin(x0: f64) f64 {
     return x;
 }
 
-/// The arccosine of x, in [0, pi].
+/// Computes the principal arc cosine of `x0` in `[0, pi]` (`f64`).
 @export("acos")
 pub fn acos(x: f64) f64 {
     let hx = hi(x);
     let ix = hx & 0x7fffffff;
-    // |x| >= 1 or nan
     if ix >= 0x3ff00000 {
         let lx = lo(x);
         if (ix - 0x3ff00000 | lx) == 0 {
-            // acos(1)=0, acos(-1)=pi
             if hx >> 31 != 0 {
                 return 2.0 * PIO2_HI + 0x1p-120;
             }
@@ -4704,22 +4379,18 @@ pub fn acos(x: f64) f64 {
         }
         return 0.0 / (x - x);
     }
-    // |x| < 0.5
     if ix < 0x3fe00000 {
         if ix <= 0x3c600000 {
-            // |x| < 2**-57
             return PIO2_HI + 0x1p-120;
         }
         return PIO2_HI - (x - (PIO2_LO - x * asin_r(x * x)));
     }
-    // x < -0.5
     if hx >> 31 != 0 {
         let z = (1.0 + x) * 0.5;
         let s = sqrt(z);
         let w = asin_r(z) * s - PIO2_LO;
         return 2.0 * (PIO2_HI - (s + w));
     }
-    // x > 0.5
     let z = (1.0 - x) * 0.5;
     let s = sqrt(z);
     let df = words(hi(s), 0);
@@ -4739,29 +4410,24 @@ const fn asinf_r(z: f32) f32 {
     return p / q;
 }
 
-/// The arcsine of x, in [-pi/2, pi/2].
+/// Computes the principal arc sine of `x0` in `[-pi/2, pi/2]` (`f32`).
 @export("asinf")
 pub fn asinf(x: f32) f32 {
     let pio2: f64 = 1.570796326794896558e+00;
     let hx = bitsf(x);
     let ix = hx & 0x7fffffff;
     if ix >= 0x3f800000 {
-        // |x| >= 1
         if ix == 0x3f800000 {
-            // |x| == 1
-            return (x as f64 * pio2 + 0x1p-120) as f32; // asin(+-1) = +-pi/2 with inexact
+            return (x as f64 * pio2 + 0x1p-120) as f32;
         }
-        return 0.0f32 / (x - x); // asin(|x|>1) is NaN
+        return 0.0f32 / (x - x);
     }
     if ix < 0x3f000000 {
-        // |x| < 0.5
-        // if 0x1p-126 <= |x| < 0x1p-12, avoid raising underflow
         if ix < 0x39800000 && ix >= 0x00800000 {
             return x;
         }
         return x + x * asinf_r(x * x);
     }
-    // 1 > |x| >= 0.5
     let z = (1.0f32 - fabsf(x)) * 0.5f32;
     let s = sqrt(z);
     let r = (pio2 - 2.0 * (s + s * asinf_r(z) as f64)) as f32;
@@ -4774,12 +4440,11 @@ pub fn asinf(x: f32) f32 {
 const PIO2F_HI: f32 = 1.5707962513e+00f32;
 const PIO2F_LO: f32 = 7.5497894159e-08f32;
 
-/// The arccosine of x, in [0, pi].
+/// Computes the principal arc cosine of `x0` in `[0, pi]` (`f32`).
 @export("acosf")
 pub fn acosf(x: f32) f32 {
     let hx = bitsf(x);
     let ix = hx & 0x7fffffff;
-    // |x| >= 1 or nan
     if ix >= 0x3f800000 {
         if ix == 0x3f800000 {
             if hx >> 31 != 0 {
@@ -4789,22 +4454,18 @@ pub fn acosf(x: f32) f32 {
         }
         return 0.0f32 / (x - x);
     }
-    // |x| < 0.5
     if ix < 0x3f000000 {
         if ix <= 0x32800000 {
-            // |x| < 2**-26
             return PIO2F_HI + 0x1p-120f32;
         }
         return PIO2F_HI - (x - (PIO2F_LO - x * asinf_r(x * x)));
     }
-    // x < -0.5
     if hx >> 31 != 0 {
         let z = (1.0f32 + x) * 0.5f32;
         let s = sqrtf(z);
         let w = asinf_r(z) * s - PIO2F_LO;
         return 2.0f32 * (PIO2F_HI - (s + w));
     }
-    // x > 0.5
     let z = (1.0f32 - x) * 0.5f32;
     let s = sqrtf(z);
     let df = flt(bitsf(s) & 0xfffff000);
@@ -4814,16 +4475,16 @@ pub fn acosf(x: f32) f32 {
 }
 
 const ATANHI: [f64; 4] = [
-    4.63647609000806093515e-01, // atan(0.5)hi
-    7.85398163397448278999e-01, // atan(1.0)hi
-    9.82793723247329054082e-01, // atan(1.5)hi
-    1.57079632679489655800e+00, // atan(inf)hi
+    4.63647609000806093515e-01,
+    7.85398163397448278999e-01,
+    9.82793723247329054082e-01,
+    1.57079632679489655800e+00,
 ];
 const ATANLO: [f64; 4] = [
-    2.26987774529616870924e-17, // atan(0.5)lo
-    3.06161699786838301793e-17, // atan(1.0)lo
-    1.39033110312309984516e-17, // atan(1.5)lo
-    6.12323399573676603587e-17, // atan(inf)lo
+    2.26987774529616870924e-17,
+    3.06161699786838301793e-17,
+    1.39033110312309984516e-17,
+    6.12323399573676603587e-17,
 ];
 const AT: [f64; 11] = [
     3.33333333333329318027e-01,
@@ -4839,7 +4500,7 @@ const AT: [f64; 11] = [
     1.62858201153657823623e-02,
 ];
 
-/// The arctangent of x, in [-pi/2, pi/2].
+/// Computes the principal arc tangent of `x0` in `[-pi/2, pi/2]` (`f64`).
 @export("atan")
 pub fn atan(x0: f64) f64 {
     let mut x = x0;
@@ -4847,7 +4508,6 @@ pub fn atan(x0: f64) f64 {
     let sign = ix >> 31;
     ix &= 0x7fffffff;
     if ix >= 0x44100000 {
-        // if |x| >= 2^66
         if isnan(x) {
             return x;
         }
@@ -4860,38 +4520,29 @@ pub fn atan(x0: f64) f64 {
     }
     let mut id: i32 = -1;
     if ix < 0x3fdc0000 {
-        // |x| < 0.4375
         if ix < 0x3e400000 {
-            // |x| < 2^-27
             return x;
         }
     } else {
         x = fabs(x);
         if ix < 0x3ff30000 {
-            // |x| < 1.1875
             if ix < 0x3fe60000 {
-                // 7/16 <= |x| < 11/16
                 id = 0;
                 x = (2.0 * x - 1.0) / (2.0 + x);
             } else {
-                // 11/16 <= |x| < 19/16
                 id = 1;
                 x = (x - 1.0) / (x + 1.0);
             }
         } else if ix < 0x40038000 {
-            // |x| < 2.4375
             id = 2;
             x = (x - 1.5) / (1.0 + 1.5 * x);
         } else {
-            // 2.4375 <= |x| < 2^66
             id = 3;
             x = -1.0 / x;
         }
     }
-    // end of argument reduction
     let mut z = x * x;
     let w = z * z;
-    // break sum from i=0 to 10 aT[i]z**(i+1) into odd and even poly
     let s1 = z * (AT[0] + w * (AT[2] + w * (AT[4] + w * (AT[6] + w * (AT[8] + w * AT[10])))));
     let s2 = w * (AT[1] + w * (AT[3] + w * (AT[5] + w * (AT[7] + w * AT[9]))));
     if id < 0 {
@@ -4908,7 +4559,7 @@ pub fn atan(x0: f64) f64 {
 const PI: f64 = 3.1415926535897931160E+00;
 const PI_LO: f64 = 1.2246467991473531772E-16;
 
-/// The angle of the point (x, y), in [-pi, pi].
+/// Computes the quadrant-aware arc tangent of `y / x` in `[-pi, pi]` (`f64`).
 @export("atan2")
 pub fn atan2(y: f64, x: f64) f64 {
     if isnan(x) || isnan(y) {
@@ -4919,23 +4570,20 @@ pub fn atan2(y: f64, x: f64) f64 {
     let mut iy = hi(y);
     let ly = lo(y);
     if (ix.wrapping_sub(0x3ff00000) | lx) == 0 {
-        // x = 1.0
         return atan(y);
     }
-    let m = iy >> 31 & 1 | ix >> 30 & 2; // 2*sign(x)+sign(y)
+    let m = iy >> 31 & 1 | ix >> 30 & 2;
     ix = ix & 0x7fffffff;
     iy = iy & 0x7fffffff;
-    // when y = 0
     if (iy | ly) == 0 {
         if m <= 1 {
-            return y; // atan(+-0,+anything)=+-0
+            return y;
         }
         if m == 2 {
-            return PI; // atan(+0,-anything) = pi
+            return PI;
         }
-        return -PI; // atan(-0,-anything) =-pi
+        return -PI;
     }
-    // when x = 0
     if (ix | lx) == 0 {
         return if (m & 1) != 0 {
             -PI / 2.0
@@ -4943,32 +4591,30 @@ pub fn atan2(y: f64, x: f64) f64 {
             PI / 2.0
         };
     }
-    // when x is INF
     if ix == 0x7ff00000 {
         if iy == 0x7ff00000 {
             if m == 0 {
-                return PI / 4.0; // atan(+INF,+INF)
+                return PI / 4.0;
             }
             if m == 1 {
-                return -PI / 4.0; // atan(-INF,+INF)
+                return -PI / 4.0;
             }
             if m == 2 {
-                return 3.0 * PI / 4.0; // atan(+INF,-INF)
+                return 3.0 * PI / 4.0;
             }
-            return -3.0 * PI / 4.0; // atan(-INF,-INF)
+            return -3.0 * PI / 4.0;
         }
         if m == 0 {
-            return 0.0; // atan(+...,+INF)
+            return 0.0;
         }
         if m == 1 {
-            return -0.0; // atan(-...,+INF)
+            return -0.0;
         }
         if m == 2 {
-            return PI; // atan(+...,-INF)
+            return PI;
         }
-        return -PI; // atan(-...,-INF)
+        return -PI;
     }
-    // |y/x| > 0x1p64
     if ix + (64 << 20) < iy || iy == 0x7ff00000 {
         return if (m & 1) != 0 {
             -PI / 2.0
@@ -4976,23 +4622,21 @@ pub fn atan2(y: f64, x: f64) f64 {
             PI / 2.0
         };
     }
-    // z = atan(|y/x|) without spurious underflow
     let z = if (m & 2) != 0 && iy + (64 << 20) < ix {
-        // |y/x| < 0x1p-64, x<0
         0.0
     } else {
         atan(fabs(y / x))
     };
     if m == 0 {
-        return z; // atan(+,+)
+        return z;
     }
     if m == 1 {
-        return -z; // atan(-,+)
+        return -z;
     }
     if m == 2 {
-        return PI - (z - PI_LO); // atan(+,-)
+        return PI - (z - PI_LO);
     }
-    return z - PI_LO - PI; // atan(-,-)
+    return z - PI_LO - PI;
 }
 
 const ATANHIF: [f32; 4] = [4.6364760399e-01f32, 7.8539812565e-01f32, 9.8279368877e-01f32, 1.5707962513e+00f32];
@@ -5005,7 +4649,7 @@ const ATF: [f32; 5] = [
     6.1687607318e-02f32,
 ];
 
-/// The arctangent of x, in [-pi/2, pi/2].
+/// Computes the principal arc tangent of `x0` in `[-pi/2, pi/2]` (`f32`).
 @export("atanf")
 pub fn atanf(x0: f32) f32 {
     let mut x = x0;
@@ -5013,7 +4657,6 @@ pub fn atanf(x0: f32) f32 {
     let sign = ix >> 31;
     ix &= 0x7fffffff;
     if ix >= 0x4c800000 {
-        // if |x| >= 2**26
         if isnanf(x) {
             return x;
         }
@@ -5026,38 +4669,29 @@ pub fn atanf(x0: f32) f32 {
     }
     let mut id: i32 = -1;
     if ix < 0x3ee00000 {
-        // |x| < 0.4375
         if ix < 0x39800000 {
-            // |x| < 2**-12
             return x;
         }
     } else {
         x = fabsf(x);
         if ix < 0x3f980000 {
-            // |x| < 1.1875
             if ix < 0x3f300000 {
-                // 7/16 <= |x| < 11/16
                 id = 0;
                 x = (2.0f32 * x - 1.0f32) / (2.0f32 + x);
             } else {
-                // 11/16 <= |x| < 19/16
                 id = 1;
                 x = (x - 1.0f32) / (x + 1.0f32);
             }
         } else if ix < 0x401c0000 {
-            // |x| < 2.4375
             id = 2;
             x = (x - 1.5f32) / (1.0f32 + 1.5f32 * x);
         } else {
-            // 2.4375 <= |x| < 2**26
             id = 3;
             x = -1.0f32 / x;
         }
     }
-    // end of argument reduction
     let mut z = x * x;
     let w = z * z;
-    // break sum from i=0 to 10 aT[i]z**(i+1) into odd and even poly
     let s1 = z * (ATF[0] + w * (ATF[2] + w * ATF[4]));
     let s2 = w * (ATF[1] + w * ATF[3]);
     if id < 0 {
@@ -5074,7 +4708,7 @@ pub fn atanf(x0: f32) f32 {
 const PIF: f32 = 3.1415927410e+00f32;
 const PIF_LO: f32 = -8.7422776573e-08f32;
 
-/// The angle of the point (x, y), in [-pi, pi].
+/// Computes the quadrant-aware arc tangent of `y / x` in `[-pi, pi]` (`f32`).
 @export("atan2f")
 pub fn atan2f(y: f32, x: f32) f32 {
     if isnanf(x) || isnanf(y) {
@@ -5083,23 +4717,20 @@ pub fn atan2f(y: f32, x: f32) f32 {
     let mut ix = bitsf(x);
     let mut iy = bitsf(y);
     if ix == 0x3f800000 {
-        // x=1.0
         return atanf(y);
     }
-    let m = iy >> 31 & 1 | ix >> 30 & 2; // 2*sign(x)+sign(y)
+    let m = iy >> 31 & 1 | ix >> 30 & 2;
     ix &= 0x7fffffff;
     iy &= 0x7fffffff;
-    // when y = 0
     if iy == 0 {
         if m <= 1 {
-            return y; // atan(+-0,+anything)=+-0
+            return y;
         }
         if m == 2 {
-            return PIF; // atan(+0,-anything) = pi
+            return PIF;
         }
-        return -PIF; // atan(-0,-anything) =-pi
+        return -PIF;
     }
-    // when x = 0
     if ix == 0 {
         return if (m & 1) != 0 {
             -PIF / 2.0f32
@@ -5107,32 +4738,30 @@ pub fn atan2f(y: f32, x: f32) f32 {
             PIF / 2.0f32
         };
     }
-    // when x is INF
     if ix == 0x7f800000 {
         if iy == 0x7f800000 {
             if m == 0 {
-                return PIF / 4.0f32; // atan(+INF,+INF)
+                return PIF / 4.0f32;
             }
             if m == 1 {
-                return -PIF / 4.0f32; // atan(-INF,+INF)
+                return -PIF / 4.0f32;
             }
             if m == 2 {
-                return 3.0f32 * PIF / 4.0f32; // atan(+INF,-INF)
+                return 3.0f32 * PIF / 4.0f32;
             }
-            return -3.0f32 * PIF / 4.0f32; // atan(-INF,-INF)
+            return -3.0f32 * PIF / 4.0f32;
         }
         if m == 0 {
-            return 0.0f32; // atan(+...,+INF)
+            return 0.0f32;
         }
         if m == 1 {
-            return -0.0f32; // atan(-...,+INF)
+            return -0.0f32;
         }
         if m == 2 {
-            return PIF; // atan(+...,-INF)
+            return PIF;
         }
-        return -PIF; // atan(-...,-INF)
+        return -PIF;
     }
-    // |y/x| > 0x1p26
     if ix + (26 << 23) < iy || iy == 0x7f800000 {
         return if (m & 1) != 0 {
             -PIF / 2.0f32
@@ -5140,47 +4769,40 @@ pub fn atan2f(y: f32, x: f32) f32 {
             PIF / 2.0f32
         };
     }
-    // z = atan(|y/x|) with correct underflow
     let z = if (m & 2) != 0 && iy + (26 << 23) < ix {
-        // |y/x| < 0x1p-26, x < 0
         0.0f32
     } else {
         atanf(fabsf(y / x))
     };
     if m == 0 {
-        return z; // atan(+,+)
+        return z;
     }
     if m == 1 {
-        return -z; // atan(-,+)
+        return -z;
     }
     if m == 2 {
-        return PIF - (z - PIF_LO); // atan(+,-)
+        return PIF - (z - PIF_LO);
     }
-    return z - PIF_LO - PIF; // atan(-,-)
+    return z - PIF_LO - PIF;
 }
-
-// ---- expm1, log1p, log10 ---------------------------------------------------------------------------------
 
 const O_THRESHOLD: f64 = 7.09782712893383973096e+02;
 const LN2_HI: f64 = 6.93147180369123816490e-01;
 const LN2_LO: f64 = 1.90821492927058770002e-10;
 const INVLN2: f64 = 1.44269504088896338700e+00;
-// Scaled coefficients related to expm1.
 const EQ1: f64 = -3.33333333333331316428e-02;
 const EQ2: f64 = 1.58730158725481460165e-03;
 const EQ3: f64 = -7.93650757867487942473e-05;
 const EQ4: f64 = 4.00821782732936239552e-06;
 const EQ5: f64 = -2.01099218183624371326e-07;
 
-/// e^x - 1, accurate for x near 0.
+/// Computes `e^x0 - 1` accurately for small `x0` (`f64`).
 @export("expm1")
 pub const fn expm1(x0: f64) f64 {
     let mut x = x0;
     let hx = (bits(x) >> 32 & 0x7fffffff) as u32;
     let sign = bits(x) >> 63 != 0;
-    // filter out huge and non-finite argument
     if hx >= 0x4043687A {
-        // if |x|>=56*ln2
         if isnan(x) {
             return x;
         }
@@ -5194,13 +4816,10 @@ pub const fn expm1(x0: f64) f64 {
     }
     let mut k: i32 = 0;
     let mut c: f64 = 0.0;
-    // argument reduction
     if hx > 0x3fd62e42 {
-        // if |x| > 0.5 ln2
         let mut hi_: f64 = 0.0;
         let mut lo_: f64 = 0.0;
         if hx < 0x3FF0A2B2 {
-            // and |x| < 1.5 ln2
             if !sign {
                 hi_ = x - LN2_HI;
                 lo_ = LN2_LO;
@@ -5217,28 +4836,24 @@ pub const fn expm1(x0: f64) f64 {
                 0.5
             }) as i32;
             let t = k as f64;
-            hi_ = x - t * LN2_HI; // t*ln2_hi is exact here
+            hi_ = x - t * LN2_HI;
             lo_ = t * LN2_LO;
         }
         x = hi_ - lo_;
         c = hi_ - x - lo_;
     } else if hx < 0x3c900000 {
-        // |x| < 2**-54, return x
         return x;
     }
-    // x is now in primary range
     let hfx = 0.5 * x;
     let hxs = x * hfx;
     let r1 = 1.0 + hxs * (EQ1 + hxs * (EQ2 + hxs * (EQ3 + hxs * (EQ4 + hxs * EQ5))));
     let t = 3.0 - r1 * hfx;
     let mut e = hxs * ((r1 - t) / (6.0 - x * t));
     if k == 0 {
-        // c is 0
         return x - (x * e - hxs);
     }
     e = x * (e - c) - c;
     e -= hxs;
-    // exp(x) ~ 2^k (Xreduced - e + 1)
     if k == -1 {
         return 0.5 * (x - e) - 0.5;
     }
@@ -5248,9 +4863,8 @@ pub const fn expm1(x0: f64) f64 {
         }
         return 1.0 + 2.0 * (x - e);
     }
-    let twopk = dbl((0x3ff + k) as u64 << 52); // 2^k
+    let twopk = dbl((0x3ff + k) as u64 << 52);
     if k < 0 || k > 56 {
-        // suffice to return exp(x)-1
         let mut y = x - e + 1.0;
         if k == 1024 {
             y = y * 2.0 * 0x1p1023;
@@ -5259,7 +4873,7 @@ pub const fn expm1(x0: f64) f64 {
         }
         return y - 1.0;
     }
-    let u = dbl((0x3ff - k) as u64 << 52); // 2^-k
+    let u = dbl((0x3ff - k) as u64 << 52);
     if k < 20 {
         return (x - e + (1.0 - u)) * twopk;
     }
@@ -5269,42 +4883,33 @@ pub const fn expm1(x0: f64) f64 {
 const LN2F_HI: f32 = 6.9313812256e-01f32;
 const LN2F_LO: f32 = 9.0580006145e-06f32;
 const INVLN2F: f32 = 1.4426950216e+00f32;
-// Domain [-0.34568, 0.34568], range ~[-6.694e-10, 6.696e-10]: |6 / x * (1 + 2 * (1 / (exp(x) - 1) - 1 /
-// x)) - q(x)| < 2**-30.04.
-const EQ1F: f32 = -3.3333212137e-2f32; // -0x888868.0p-28
-const EQ2F: f32 = 1.5807170421e-3f32; //  0xcf3010.0p-33
+const EQ1F: f32 = -3.3333212137e-2f32;
+const EQ2F: f32 = 1.5807170421e-3f32;
 
-/// e^x - 1, accurate for x near 0.
+/// Computes `e^x0 - 1` accurately for small `x0` (`f32`).
 @export("expm1f")
 pub const fn expm1f(x0: f32) f32 {
     let mut x = x0;
     let hx = bitsf(x) & 0x7fffffff;
     let sign = bitsf(x) >> 31 != 0;
-    // filter out huge and non-finite argument
     if hx >= 0x4195b844 {
-        // if |x|>=27*ln2
         if hx > 0x7f800000 {
-            // NaN
             return x;
         }
         if sign {
             return -1.0f32;
         }
         if hx > 0x42b17217 {
-            // x > log(FLT_MAX)
             x *= 0x1p127f32;
             return x;
         }
     }
     let mut k: i32 = 0;
     let mut c: f32 = 0.0f32;
-    // argument reduction
     if hx > 0x3eb17218 {
-        // if |x| > 0.5 ln2
         let mut hi_: f32 = 0.0f32;
         let mut lo_: f32 = 0.0f32;
         if hx < 0x3F851592 {
-            // and |x| < 1.5 ln2
             if !sign {
                 hi_ = x - LN2F_HI;
                 lo_ = LN2F_LO;
@@ -5321,28 +4926,24 @@ pub const fn expm1f(x0: f32) f32 {
                 0.5f32
             }) as i32;
             let t = k as f32;
-            hi_ = x - t * LN2F_HI; // t*ln2_hi is exact here
+            hi_ = x - t * LN2F_HI;
             lo_ = t * LN2F_LO;
         }
         x = hi_ - lo_;
         c = hi_ - x - lo_;
     } else if hx < 0x33000000 {
-        // when |x|<2**-25, return x
         return x;
     }
-    // x is now in primary range
     let hfx = 0.5f32 * x;
     let hxs = x * hfx;
     let r1 = 1.0f32 + hxs * (EQ1F + hxs * EQ2F);
     let t = 3.0f32 - r1 * hfx;
     let mut e = hxs * ((r1 - t) / (6.0f32 - x * t));
     if k == 0 {
-        // c is 0
         return x - (x * e - hxs);
     }
     e = x * (e - c) - c;
     e -= hxs;
-    // exp(x) ~ 2^k (Xreduced - e + 1)
     if k == -1 {
         return 0.5f32 * (x - e) - 0.5f32;
     }
@@ -5352,9 +4953,8 @@ pub const fn expm1f(x0: f32) f32 {
         }
         return 1.0f32 + 2.0f32 * (x - e);
     }
-    let twopk = flt((0x7f + k) as u32 << 23); // 2^k
+    let twopk = flt((0x7f + k) as u32 << 23);
     if k < 0 || k > 56 {
-        // suffice to return exp(x)-1
         let mut y = x - e + 1.0f32;
         if k == 128 {
             y = y * 2.0f32 * 0x1p127f32;
@@ -5363,7 +4963,7 @@ pub const fn expm1f(x0: f32) f32 {
         }
         return y - 1.0f32;
     }
-    let u = flt((0x7f - k) as u32 << 23); // 2^-k
+    let u = flt((0x7f - k) as u32 << 23);
     if k < 23 {
         return (x - e + (1.0f32 - u)) * twopk;
     }
@@ -5378,7 +4978,7 @@ const LG5: f64 = 1.818357216161805012e-01;
 const LG6: f64 = 1.531383769920937332e-01;
 const LG7: f64 = 1.479819860511658591e-01;
 
-/// log(1 + x), accurate for x near 0.
+/// Computes `ln(1 + x)` accurately for small `x` (`f64`).
 @export("log1p")
 pub const fn log1p(x: f64) f64 {
     let hx = hi(x);
@@ -5386,20 +4986,16 @@ pub const fn log1p(x: f64) f64 {
     let mut c: f64 = 0.0;
     let mut f: f64 = 0.0;
     if hx < 0x3fda827a || hx >> 31 != 0 {
-        // 1+x < sqrt(2)+
         if hx >= 0xbff00000 {
-            // x <= -1.0
             if x == -1.0 {
-                return x / 0.0; // log1p(-1) = -inf
+                return x / 0.0;
             }
-            return (x - x) / 0.0; // log1p(x<-1) = NaN
+            return (x - x) / 0.0;
         }
         if hx << 1 < 0x3ca00000u32 << 1 {
-            // |x| < 2**-53
             return x;
         }
         if hx <= 0xbfd2bec4 {
-            // sqrt(2)/2- <= 1+x < sqrt(2)+
             k = 0;
             c = 0.0;
             f = x;
@@ -5412,7 +5008,6 @@ pub const fn log1p(x: f64) f64 {
         let mut hu = hi(uf);
         hu += 0x3ff00000 - 0x3fe6a09e;
         k = (hu >> 20) as i32 - 0x3ff;
-        // correction term ~ log(1+x)-log(u), avoid underflow in c/u
         if k < 54 {
             c = if k >= 2 {
                 1.0 - (uf - x)
@@ -5423,7 +5018,6 @@ pub const fn log1p(x: f64) f64 {
         } else {
             c = 0.0;
         }
-        // reduce u into [sqrt(2)/2, sqrt(2)]
         hu = (hu & 0x000fffff) + 0x3fe6a09e;
         f = words(hu, lo(uf)) - 1.0;
     }
@@ -5438,13 +5032,12 @@ pub const fn log1p(x: f64) f64 {
     return s * (hfsq + r) + (dk * LN2_LO + c) - hfsq + f + dk * LN2_HI;
 }
 
-// |(log(1+s)-log(1-s))/s - Lg(s)| < 2**-34.24 (~[-4.95e-11, 4.97e-11]).
-const LG1F: f32 = 0xaaaaaa.0p-24f32; // 0.66666662693
-const LG2F: f32 = 0xccce13.0p-25f32; // 0.40000972152
-const LG3F: f32 = 0x91e9ee.0p-25f32; // 0.28498786688
-const LG4F: f32 = 0xf89e26.0p-26f32; // 0.24279078841
+const LG1F: f32 = 0xaaaaaa.0p-24f32;
+const LG2F: f32 = 0xccce13.0p-25f32;
+const LG3F: f32 = 0x91e9ee.0p-25f32;
+const LG4F: f32 = 0xf89e26.0p-26f32;
 
-/// log(1 + x), accurate for x near 0.
+/// Computes `ln(1 + x)` accurately for small `x` (`f32`).
 @export("log1pf")
 pub const fn log1pf(x: f32) f32 {
     let ix = bitsf(x);
@@ -5452,20 +5045,16 @@ pub const fn log1pf(x: f32) f32 {
     let mut c: f32 = 0.0f32;
     let mut f: f32 = 0.0f32;
     if ix < 0x3ed413d0 || ix >> 31 != 0 {
-        // 1+x < sqrt(2)+
         if ix >= 0xbf800000 {
-            // x <= -1.0
             if x == -1.0f32 {
-                return x / 0.0f32; // log1p(-1)=+inf
+                return x / 0.0f32;
             }
-            return (x - x) / 0.0f32; // log1p(x<-1)=NaN
+            return (x - x) / 0.0f32;
         }
         if ix << 1 < 0x33800000u32 << 1 {
-            // |x| < 2**-24
             return x;
         }
         if ix <= 0xbe95f619 {
-            // sqrt(2)/2- <= 1+x < sqrt(2)+
             k = 0;
             c = 0.0f32;
             f = x;
@@ -5478,7 +5067,6 @@ pub const fn log1pf(x: f32) f32 {
         let mut iu = bitsf(uf);
         iu += 0x3f800000 - 0x3f3504f3;
         k = (iu >> 23) as i32 - 0x7f;
-        // correction term ~ log(1+x)-log(u), avoid underflow in c/u
         if k < 25 {
             c = if k >= 2 {
                 1.0f32 - (uf - x)
@@ -5489,7 +5077,6 @@ pub const fn log1pf(x: f32) f32 {
         } else {
             c = 0.0f32;
         }
-        // reduce u into [sqrt(2)/2, sqrt(2)]
         iu = (iu & 0x007fffff) + 0x3f3504f3;
         f = flt(iu) - 1.0f32;
     }
@@ -5509,7 +5096,7 @@ const IVLN10LO: f64 = 2.50829467116452752298e-11;
 const LOG10_2HI: f64 = 3.01029995663611771306e-01;
 const LOG10_2LO: f64 = 3.69423907715893078616e-13;
 
-/// The base-10 logarithm of x.
+/// Computes the base-10 logarithm `log10(x0)` (`f64`).
 @export("log10")
 pub const fn log10(x0: f64) f64 {
     let mut x = x0;
@@ -5517,12 +5104,11 @@ pub const fn log10(x0: f64) f64 {
     let mut k: i32 = 0;
     if hx < 0x00100000 || hx >> 31 != 0 {
         if bits(x) << 1 == 0 {
-            return -1.0 / (x * x); // log(+-0)=-inf
+            return -1.0 / (x * x);
         }
         if hx >> 31 != 0 {
-            return (x - x) / 0.0; // log(-#) = NaN
+            return (x - x) / 0.0;
         }
-        // subnormal number, scale x up
         k -= 54;
         x *= 0x1p54;
         hx = hi(x);
@@ -5531,7 +5117,6 @@ pub const fn log10(x0: f64) f64 {
     } else if hx == 0x3ff00000 && bits(x) << 32 == 0 {
         return 0.0;
     }
-    // reduce x into [sqrt(2)/2, sqrt(2)]
     hx += 0x3ff00000 - 0x3fe6a09e;
     k += (hx >> 20) as i32 - 0x3ff;
     hx = (hx & 0x000fffff) + 0x3fe6a09e;
@@ -5544,17 +5129,12 @@ pub const fn log10(x0: f64) f64 {
     let t1 = w * (LG2 + w * (LG4 + w * LG6));
     let t2 = z * (LG1 + w * (LG3 + w * (LG5 + w * LG7)));
     let r = t2 + t1;
-    // hi+lo = f - hfsq + s*(hfsq+R) ~ log(1+f)
     let hi_ = dbl(bits(f - hfsq) & ~0u64 << 32);
     let lo_ = f - hi_ - hfsq + s * (hfsq + r);
-    // val_hi+val_lo ~ log10(1+f) + k*log10(2)
     let mut val_hi = hi_ * IVLN10HI;
     let dk = k as f64;
     let y = dk * LOG10_2HI;
     let mut val_lo = dk * LOG10_2LO + (lo_ + hi_) * IVLN10LO + lo_ * IVLN10HI;
-    // Extra precision in for adding y is not strictly needed since there is no very large cancellation
-    // near x = sqrt(2) or x = 1/sqrt(2), but we do it anyway since it costs little on CPUs with some
-    // parallelism and it reduces the error for many args.
     w = y + val_hi;
     val_lo += y - w + val_hi;
     val_hi = w;
@@ -5566,21 +5146,19 @@ const IVLN10LOF: f32 = -3.1689971365e-05f32;
 const LOG10_2HIF: f32 = 3.0102920532e-01f32;
 const LOG10_2LOF: f32 = 7.9034151668e-07f32;
 
-/// The base-10 logarithm of x.
+/// Computes the base-10 logarithm `log10(x0)` (`f32`).
 @export("log10f")
 pub const fn log10f(x0: f32) f32 {
     let mut x = x0;
     let mut ix = bitsf(x);
     let mut k: i32 = 0;
     if ix < 0x00800000 || ix >> 31 != 0 {
-        // x < 2**-126
         if ix << 1 == 0 {
-            return -1.0f32 / (x * x); // log(+-0)=-inf
+            return -1.0f32 / (x * x);
         }
         if ix >> 31 != 0 {
-            return (x - x) / 0.0f32; // log(-#) = NaN
+            return (x - x) / 0.0f32;
         }
-        // subnormal number, scale up x
         k -= 25;
         x *= 0x1p25f32;
         ix = bitsf(x);
@@ -5589,7 +5167,6 @@ pub const fn log10f(x0: f32) f32 {
     } else if ix == 0x3f800000 {
         return 0.0f32;
     }
-    // reduce x into [sqrt(2)/2, sqrt(2)]
     ix += 0x3f800000 - 0x3f3504f3;
     k += (ix >> 23) as i32 - 0x7f;
     ix = (ix & 0x007fffff) + 0x3f3504f3;
@@ -5608,66 +5185,49 @@ pub const fn log10f(x0: f32) f32 {
     return dk * LOG10_2LOF + (lo_ + hi_) * IVLN10LOF + lo_ * IVLN10HIF + hi_ * IVLN10HIF + dk * LOG10_2HIF;
 }
 
-// ---- sinh, cosh, tanh ------------------------------------------------------------------------------------
-
-// exp(x)/2 for x >= log(DBL_MAX), slightly better than 0.5*exp(x/2)*exp(x/2).
 const fn expo2(x: f64) f64 {
-    // note that k is odd and scale*scale overflows
     let scale = words((0x3ff + 2043 / 2) as u32 << 20, 0);
-    // exp(x - k ln2) * 2**(k-1)
     return exp(x - 0x1.62066151add8bp+10) * scale * scale;
 }
 
-// expf(x)/2 for x >= log(FLT_MAX), slightly better than 0.5f*expf(x/2)*expf(x/2).
 const fn expo2f(x: f32) f32 {
-    // note that k is odd and scale*scale overflows
     let scale = flt((0x7f + 235 / 2) as u32 << 23);
-    // exp(x - k ln2) * 2**(k-1)
     return expf(x - 0x1.45c778p+7f32) * scale * scale;
 }
 
-/// The hyperbolic sine of x.
+/// Computes the hyperbolic sine of `x` (`f64`).
 @export("sinh")
 pub const fn sinh(x: f64) f64 {
     let mut h: f64 = 0.5;
     if bits(x) >> 63 != 0 {
         h = -h;
     }
-    // |x|
     let ui = bits(x) & 0x7fffffffffffffff;
     let absx = dbl(ui);
     let w = (ui >> 32) as u32;
-    // |x| < log(DBL_MAX)
     if w < 0x40862e42 {
         let t = expm1(absx);
         if w < 0x3ff00000 {
             if w < 0x3ff00000 - (26 << 20) {
-                // note: inexact and underflow are raised by expm1 handling them separately would only
-                // matter for underflow
                 return x;
             }
             return h * (2.0 * t - t * t / (t + 1.0));
         }
-        // note: |x|>log(0x1p26)+eps could be just h*exp(x)
         return h * (t + t / (t + 1.0));
     }
-    // |x| > log(DBL_MAX) or nan
-    // note: the result is stored to handle overflow
     return 2.0 * h * expo2(absx);
 }
 
-/// The hyperbolic sine of x.
+/// Computes the hyperbolic sine of `x` (`f32`).
 @export("sinhf")
 pub const fn sinhf(x: f32) f32 {
     let mut h: f32 = 0.5f32;
     if bitsf(x) >> 31 != 0 {
         h = -h;
     }
-    // |x|
     let ui = bitsf(x) & 0x7fffffff;
     let absx = flt(ui);
     let w = ui;
-    // |x| < log(FLT_MAX)
     if w < 0x42b17217 {
         let t = expm1f(absx);
         if w < 0x3f800000 {
@@ -5678,18 +5238,15 @@ pub const fn sinhf(x: f32) f32 {
         }
         return h * (t + t / (t + 1.0f32));
     }
-    // |x| > logf(FLT_MAX) or nan
     return 2.0f32 * h * expo2f(absx);
 }
 
-/// The hyperbolic cosine of x.
+/// Computes the hyperbolic cosine of `x0` (`f64`).
 @export("cosh")
 pub const fn cosh(x0: f64) f64 {
-    // |x|
     let ui = bits(x0) & 0x7fffffffffffffff;
     let x = dbl(ui);
     let w = (ui >> 32) as u32;
-    // |x| < log(2)
     if w < 0x3fe62e42 {
         if w < 0x3ff00000 - (26 << 20) {
             return 1.0;
@@ -5697,25 +5254,19 @@ pub const fn cosh(x0: f64) f64 {
         let t = expm1(x);
         return 1.0 + t * t / (2.0 * (1.0 + t));
     }
-    // |x| < log(DBL_MAX)
     if w < 0x40862e42 {
         let t = exp(x);
-        // note: if x>log(0x1p26) then the 1/t is not needed
         return 0.5 * (t + 1.0 / t);
     }
-    // |x| > log(DBL_MAX) or nan
-    // note: the result is stored to handle overflow
     return expo2(x);
 }
 
-/// The hyperbolic cosine of x.
+/// Computes the hyperbolic cosine of `x0` (`f32`).
 @export("coshf")
 pub const fn coshf(x0: f32) f32 {
-    // |x|
     let ui = bitsf(x0) & 0x7fffffff;
     let x = flt(ui);
     let w = ui;
-    // |x| < log(2)
     if w < 0x3f317217 {
         if w < 0x3f800000 - (12 << 23) {
             return 1.0f32;
@@ -5723,45 +5274,35 @@ pub const fn coshf(x0: f32) f32 {
         let t = expm1f(x);
         return 1.0f32 + t * t / (2.0f32 * (1.0f32 + t));
     }
-    // |x| < log(FLT_MAX)
     if w < 0x42b17217 {
         let t = expf(x);
         return 0.5f32 * (t + 1.0f32 / t);
     }
-    // |x| > log(FLT_MAX) or nan
     return expo2f(x);
 }
 
-/// The hyperbolic tangent of x.
+/// Computes the hyperbolic tangent of `x0` (`f64`).
 @export("tanh")
 pub const fn tanh(x0: f64) f64 {
     let sign = bits(x0) >> 63 != 0;
-    // x = |x|
     let ui = bits(x0) & 0x7fffffffffffffff;
     let x = dbl(ui);
     let w = (ui >> 32) as u32;
     let mut t: f64 = 0.0;
     if w > 0x3fe193ea {
-        // |x| > log(3)/2 ~= 0.5493 or nan
         if w > 0x40340000 {
-            // |x| > 20 or nan
-            // note: this branch avoids raising overflow
             t = 1.0 - 0.0 / x;
         } else {
             t = expm1(2.0 * x);
             t = 1.0 - 2.0 / (t + 2.0);
         }
     } else if w > 0x3fd058ae {
-        // |x| > log(5/3)/2 ~= 0.2554
         t = expm1(2.0 * x);
         t = t / (t + 2.0);
     } else if w >= 0x00100000 {
-        // |x| >= 0x1p-1022, up to 2ulp error in [0.1,0.2554]
         t = expm1(-2.0 * x);
         t = -t / (t + 2.0);
     } else {
-        // |x| is subnormal
-        // note: the branch above would not raise underflow in [0x1p-1023,0x1p-1022)
         t = x;
     }
     return if sign {
@@ -5771,34 +5312,28 @@ pub const fn tanh(x0: f64) f64 {
     };
 }
 
-/// The hyperbolic tangent of x.
+/// Computes the hyperbolic tangent of `x0` (`f32`).
 @export("tanhf")
 pub const fn tanhf(x0: f32) f32 {
     let sign = bitsf(x0) >> 31 != 0;
-    // x = |x|
     let ui = bitsf(x0) & 0x7fffffff;
     let x = flt(ui);
     let w = ui;
     let mut t: f32 = 0.0f32;
     if w > 0x3f0c9f54 {
-        // |x| > log(3)/2 ~= 0.5493 or nan
         if w > 0x41200000 {
-            // |x| > 10
             t = 1.0f32 + 0.0f32 / x;
         } else {
             t = expm1f(2.0f32 * x);
             t = 1.0f32 - 2.0f32 / (t + 2.0f32);
         }
     } else if w > 0x3e82c578 {
-        // |x| > log(5/3)/2 ~= 0.2554
         t = expm1f(2.0f32 * x);
         t = t / (t + 2.0f32);
     } else if w >= 0x00800000 {
-        // |x| >= 0x1p-126
         t = expm1f(-2.0f32 * x);
         t = -t / (t + 2.0f32);
     } else {
-        // |x| is subnormal
         t = x;
     }
     return if sign {
@@ -5808,26 +5343,20 @@ pub const fn tanhf(x0: f32) f32 {
     };
 }
 
-// ---- asinh, acosh, atanh ---------------------------------------------------------------------------------
-
 const LN2: f64 = 0.693147180559945309417232121458176568;
 const LN2F: f32 = 0.693147180559945309417232121458176568f32;
 
-/// The inverse hyperbolic sine of x.
+/// Computes the inverse hyperbolic sine of `x0` (`f64`).
 @export("asinh")
 pub fn asinh(x0: f64) f64 {
     let e = (bits(x0) >> 52 & 0x7ff) as u32;
     let s = bits(x0) >> 63 != 0;
-    // |x|
     let mut x = dbl(bits(x0) & 0x7fffffffffffffff);
     if e >= 0x3ff + 26 {
-        // |x| >= 0x1p26 or inf or nan
         x = log(x) + LN2;
     } else if e >= 0x3ff + 1 {
-        // |x| >= 2
         x = log(2.0 * x + 1.0 / (sqrt(x * x + 1.0) + x));
     } else if e >= 0x3ff - 26 {
-        // |x| >= 0x1p-26, up to 1.6ulp in [0.125,0.5]
         x = log1p(x + x * x / (sqrt(x * x + 1.0) + 1.0));
     }
     return if s {
@@ -5837,21 +5366,17 @@ pub fn asinh(x0: f64) f64 {
     };
 }
 
-/// The inverse hyperbolic sine of x.
+/// Computes the inverse hyperbolic sine of `x0` (`f32`).
 @export("asinhf")
 pub fn asinhf(x0: f32) f32 {
     let i = bitsf(x0) & 0x7fffffff;
     let s = bitsf(x0) >> 31 != 0;
-    // |x|
     let mut x = flt(i);
     if i >= 0x3f800000 + (12 << 23) {
-        // |x| >= 0x1p12 or inf or nan
         x = logf(x) + LN2F;
     } else if i >= 0x3f800000 + (1 << 23) {
-        // |x| >= 2
         x = logf(2.0f32 * x + 1.0f32 / (sqrtf(x * x + 1.0f32) + x));
     } else if i >= 0x3f800000 - (12 << 23) {
-        // |x| >= 0x1p-12, up to 1.6ulp in [0.125,0.5]
         x = log1pf(x + x * x / (sqrtf(x * x + 1.0f32) + 1.0f32));
     }
     return if s {
@@ -5861,57 +5386,44 @@ pub fn asinhf(x0: f32) f32 {
     };
 }
 
-/// The inverse hyperbolic cosine of x.
+/// Computes the inverse hyperbolic cosine of `x0` (`NaN` for `x0 < 1`, `f64`).
 @export("acosh")
 pub fn acosh(x: f64) f64 {
-    // The second test keeps the sign, as `acoshf`'s does: musl's drops it, so its x <= -2 takes the
-    // second branch, which gives -inf or a number instead of NaN.
     let se = (bits(x) >> 52) as u32;
-    // x < 1 domain error is handled in the called functions
     if (se & 0x7ff) < 0x3ff + 1 {
-        // |x| < 2, up to 2ulp error in [1,1.125]
         return log1p(x - 1.0 + sqrt((x - 1.0) * (x - 1.0) + 2.0 * (x - 1.0)));
     }
     if se < 0x3ff + 26 {
-        // 2 <= x < 0x1p26
         return log(2.0 * x - 1.0 / (x + sqrt(x * x - 1.0)));
     }
-    // x >= 0x1p26, x <= -2 or nan
     return log(x) + LN2;
 }
 
-/// The inverse hyperbolic cosine of x.
+/// Computes the inverse hyperbolic cosine of `x0` (`NaN` for `x0 < 1`, `f32`).
 @export("acoshf")
 pub fn acoshf(x: f32) f32 {
     let u = bitsf(x);
     let a = u & 0x7fffffff;
     if a < 0x3f800000 + (1 << 23) {
-        // |x| < 2, invalid if x < 1
-        // up to 2ulp error in [1,1.125]
         return log1pf(x - 1.0f32 + sqrtf((x - 1.0f32) * (x - 1.0f32) + 2.0f32 * (x - 1.0f32)));
     }
     if u < 0x3f800000 + (12 << 23) {
-        // 2 <= x < 0x1p12
         return logf(2.0f32 * x - 1.0f32 / (x + sqrtf(x * x - 1.0f32)));
     }
-    // x >= 0x1p12 or x <= -2 or nan
     return logf(x) + LN2F;
 }
 
-/// The inverse hyperbolic tangent of x.
+/// Computes the inverse hyperbolic tangent of `x0` (`f64`).
 @export("atanh")
 pub const fn atanh(x: f64) f64 {
     let e = (bits(x) >> 52 & 0x7ff) as u32;
     let s = bits(x) >> 63 != 0;
-    // |x|
     let mut y = dbl(bits(x) & 0x7fffffffffffffff);
     if e < 0x3ff - 1 {
         if e >= 0x3ff - 32 {
-            // |x| < 0.5, up to 1.7ulp error
             y = 0.5 * log1p(2.0 * y + 2.0 * y * y / (1.0 - y));
         }
     } else {
-        // avoid overflow
         y = 0.5 * log1p(2.0 * (y / (1.0 - y)));
     }
     return if s {
@@ -5921,20 +5433,17 @@ pub const fn atanh(x: f64) f64 {
     };
 }
 
-/// The inverse hyperbolic tangent of x.
+/// Computes the inverse hyperbolic tangent of `x0` (`f32`).
 @export("atanhf")
 pub const fn atanhf(x: f32) f32 {
     let s = bitsf(x) >> 31 != 0;
-    // |x|
     let u = bitsf(x) & 0x7fffffff;
     let mut y = flt(u);
     if u < 0x3f800000 - (1 << 23) {
         if u >= 0x3f800000 - (32 << 23) {
-            // |x| < 0.5, up to 1.7ulp error
             y = 0.5f32 * log1pf(2.0f32 * y + 2.0f32 * y * y / (1.0f32 - y));
         }
     } else {
-        // avoid overflow
         y = 0.5f32 * log1pf(2.0f32 * (y / (1.0f32 - y)));
     }
     return if s {
@@ -5944,33 +5453,27 @@ pub const fn atanhf(x: f32) f32 {
     };
 }
 
-// ---- cbrt, hypot -----------------------------------------------------------------------------------------
-
-const CB1: u32 = 715094163; // B1 = (1023-1023/3-0.03306235651)*2**20
-const CB2: u32 = 696219795; // B2 = (1023-1023/3-54/3-0.03306235651)*2**20
-// |1/cbrt(x) - p(x)| < 2**-23.5 (~[-7.93e-8, 7.929e-8]).
+const CB1: u32 = 715094163;
+const CB2: u32 = 696219795;
 const CP0: f64 = 1.87595182427177009643;
 const CP1: f64 = -1.88497979543377169875;
 const CP2: f64 = 1.621429720105354466140;
 const CP3: f64 = -0.758397934778766047437;
 const CP4: f64 = 0.145996192886612446982;
 
-/// The cube root of x.
+/// Computes the real cube root of `x` (`f64`).
 @export("cbrt")
 pub const fn cbrt(x: f64) f64 {
     let mut ui = bits(x);
     let mut hx = (ui >> 32 & 0x7fffffff) as u32;
     if hx >= 0x7ff00000 {
-        // cbrt(NaN,INF) is itself
         return x + x;
     }
-    // Rough cbrt to 5 bits.
     if hx < 0x00100000 {
-        // zero or subnormal?
         ui = bits(x * 0x1p54);
         hx = (ui >> 32 & 0x7fffffff) as u32;
         if hx == 0 {
-            return x; // cbrt(0) is itself
+            return x;
         }
         hx = hx / 3 + CB2;
     } else {
@@ -5979,37 +5482,31 @@ pub const fn cbrt(x: f64) f64 {
     ui &= 1u64 << 63;
     ui |= hx as u64 << 32;
     let mut t = dbl(ui);
-    // New cbrt to 23 bits: cbrt(x) = t*cbrt(x/t**3) ~= t*P(t**3/x).
     let mut r = t * t * (t / x);
     t = t * (CP0 + r * (CP1 + r * CP2) + r * r * r * (CP3 + r * CP4));
-    // Round t away from zero to 23 bits.
     t = dbl(bits(t) + 0x80000000 & 0xffffffffc0000000);
-    // one step Newton iteration to 53 bits with error < 0.667 ulps
-    let s = t * t; // t*t is exact
-    r = x / s; // error <= 0.5 ulps; |r| < |t|
-    let w = t + t; // t+t is exact
-    r = (r - t) / (w + r); // r-t is exact; w+r ~= 3*t
-    t = t + t * r; // error <= 0.5 + 0.5/3 + epsilon
+    let s = t * t;
+    r = x / s;
+    let w = t + t;
+    r = (r - t) / (w + r);
+    t = t + t * r;
     return t;
 }
 
-const CB1F: u32 = 709958130; // B1 = (127-127.0/3-0.03306235651)*2**23
-const CB2F: u32 = 642849266; // B2 = (127-127.0/3-24/3-0.03306235651)*2**23
+const CB1F: u32 = 709958130;
+const CB2F: u32 = 642849266;
 
-/// The cube root of x.
+/// Computes the real cube root of `x` (`f32`).
 @export("cbrtf")
 pub const fn cbrtf(x: f32) f32 {
     let mut ui = bitsf(x);
     let mut hx = ui & 0x7fffffff;
     if hx >= 0x7f800000 {
-        // cbrt(NaN,INF) is itself
         return x + x;
     }
-    // rough cbrt to 5 bits
     if hx < 0x00800000 {
-        // zero or subnormal?
         if hx == 0 {
-            return x; // cbrt(+-0) is itself
+            return x;
         }
         ui = bitsf(x * 0x1p24f32);
         hx = ui & 0x7fffffff;
@@ -6019,20 +5516,15 @@ pub const fn cbrtf(x: f32) f32 {
     }
     ui &= 0x80000000;
     ui |= hx;
-    // First step Newton iteration (solving t*t-x/t == 0) to 16 bits. In double precision so that its
-    // terms can be arranged for efficiency without causing overflow or underflow.
     let xd = x as f64;
     let mut t = flt(ui) as f64;
     let mut r = t * t * t;
     t = t * (xd + xd + r) / (xd + r + r);
-    // Second step Newton iteration to 47 bits. In double precision for efficiency and accuracy.
     r = t * t * t;
     t = t * (xd + xd + r) / (xd + r + r);
-    // rounding to 24 bits is perfect in round-to-nearest mode
     return t as f32;
 }
 
-// x*x as hi + lo exactly.
 const fn sq(hi_: &mut f64, lo_: &mut f64, x: f64) {
     let xc = x * (0x1p27 + 1.0);
     let xh = x - xc + xc;
@@ -6041,35 +5533,29 @@ const fn sq(hi_: &mut f64, lo_: &mut f64, x: f64) {
     *lo_ = xh * xh - *hi_ + 2.0 * xh * xl + xl * xl;
 }
 
-/// sqrt(x^2 + y^2) without undue overflow or underflow.
+/// Computes `sqrt(x0^2 + y0^2)` without undue intermediate overflow or underflow (`f64`).
 @export("hypot")
 pub fn hypot(x0: f64, y0: f64) f64 {
     let mut ux = bits(x0) & ~0u64 >> 1;
     let mut uy = bits(y0) & ~0u64 >> 1;
-    // arrange |x| >= |y|
     if ux < uy {
         let ut = ux;
         ux = uy;
         uy = ut;
     }
-    // special cases
     let ex = (ux >> 52) as i32;
     let ey = (uy >> 52) as i32;
     let mut x = dbl(ux);
     let mut y = dbl(uy);
-    // note: hypot(inf,nan) == inf
     if ey == 0x7ff {
         return y;
     }
     if ex == 0x7ff || uy == 0 {
         return x;
     }
-    // note: hypot(x,y) ~= x + y*y/x/2 with inexact for small y/x 64 difference is enough for ld80 double_t
     if ex - ey > 64 {
         return x + y;
     }
-    // precise sqrt argument in nearest rounding mode without overflow xh*xh must not overflow and xl*xl
-    // must not underflow in sq
     let mut z: f64 = 1.0;
     if ex > 0x3ff + 510 {
         z = 0x1p700;
@@ -6089,7 +5575,7 @@ pub fn hypot(x0: f64, y0: f64) f64 {
     return z * sqrt(ly + lx + hy + hx);
 }
 
-/// sqrt(x^2 + y^2) without undue overflow or underflow.
+/// Computes `sqrt(x0^2 + y0^2)` without undue intermediate overflow or underflow (`f32`).
 @export("hypotf")
 pub fn hypotf(x0: f32, y0: f32) f32 {
     let mut ux = bitsf(x0) & ~0u32 >> 1;
@@ -6119,8 +5605,6 @@ pub fn hypotf(x0: f32, y0: f32) f32 {
     }
     return z * sqrtf((x as f64 * x as f64 + y as f64 * y as f64) as f32);
 }
-
-// ---- erf -------------------------------------------------------------------------------------------------
 
 const EERX: f64 = 8.45062911510467529297e-01;
 const EEFX8: f64 = 1.02703333676410069053e+00;
@@ -6234,7 +5718,6 @@ const ESB5F: f32 = 2.5530502930e+03f32;
 const ESB6F: f32 = 4.7452853394e+02f32;
 const ESB7F: f32 = -2.2440952301e+01f32;
 
-// erfc(x) for 0.84375 <= |x| < 1.25.
 fn erfc1(x: f64) f64 {
     let s = fabs(x) - 1.0;
     let p = EPA0 + s * (EPA1 + s * (EPA2 + s * (EPA3 + s * (EPA4 + s * (EPA5 + s * EPA6)))));
@@ -6242,10 +5725,8 @@ fn erfc1(x: f64) f64 {
     return 1.0 - EERX - p / q;
 }
 
-// erfc(x) for 0.84375 <= |x| < 28, `ix` the high word of |x|.
 fn erfc2(ix: u32, x0: f64) f64 {
     if ix < 0x3ff40000 {
-        // |x| < 1.25
         return erfc1(x0);
     }
     let x = fabs(x0);
@@ -6253,11 +5734,9 @@ fn erfc2(ix: u32, x0: f64) f64 {
     let mut r: f64 = 0.0;
     let mut ss: f64 = 0.0;
     if ix < 0x4006db6d {
-        // |x| < 1/.35 ~ 2.85714
         r = ERA0 + s * (ERA1 + s * (ERA2 + s * (ERA3 + s * (ERA4 + s * (ERA5 + s * (ERA6 + s * ERA7))))));
         ss = 1.0 + s * (ESA1 + s * (ESA2 + s * (ESA3 + s * (ESA4 + s * (ESA5 + s * (ESA6 + s * (ESA7 + s * ESA8)))))));
     } else {
-        // |x| > 1/.35
         r = ERB0 + s * (ERB1 + s * (ERB2 + s * (ERB3 + s * (ERB4 + s * (ERB5 + s * ERB6)))));
         ss = 1.0 + s * (ESB1 + s * (ESB2 + s * (ESB3 + s * (ESB4 + s * (ESB5 + s * (ESB6 + s * ESB7))))));
     }
@@ -6265,21 +5744,17 @@ fn erfc2(ix: u32, x0: f64) f64 {
     return exp(-z * z - 0.5625) * exp((z - x) * (z + x) + r / ss) / x;
 }
 
-/// The error function of x.
+/// Computes the Gauss error function `erf(x)` (`f64`).
 @export("erf")
 pub fn erf(x: f64) f64 {
     let mut ix = hi(x);
     let sign = (ix >> 31) as i32;
     ix &= 0x7fffffff;
     if ix >= 0x7ff00000 {
-        // erf(nan)=nan, erf(+-inf)=+-1
         return (1 - 2 * sign) as f64 + 1.0 / x;
     }
     if ix < 0x3feb0000 {
-        // |x| < 0.84375
         if ix < 0x3e300000 {
-            // |x| < 2**-28
-            // avoid underflow
             return 0.125 * (8.0 * x + EEFX8 * x);
         }
         let z = x * x;
@@ -6289,7 +5764,6 @@ pub fn erf(x: f64) f64 {
         return x + x * y;
     }
     let y = if ix < 0x40180000 {
-        // 0.84375 <= |x| < 6
         1.0 - erfc2(ix, x)
     } else {
         1.0 - 0x1p-1022
@@ -6310,7 +5784,6 @@ fn erfc1f(x: f32) f32 {
 
 fn erfc2f(ix: u32, x0: f32) f32 {
     if ix < 0x3fa00000 {
-        // |x| < 1.25
         return erfc1f(x0);
     }
     let x = fabsf(x0);
@@ -6318,11 +5791,9 @@ fn erfc2f(ix: u32, x0: f32) f32 {
     let mut r: f32 = 0.0f32;
     let mut ss: f32 = 0.0f32;
     if ix < 0x4036db6d {
-        // |x| < 1/0.35
         r = ERA0F + s * (ERA1F + s * (ERA2F + s * (ERA3F + s * (ERA4F + s * (ERA5F + s * (ERA6F + s * ERA7F))))));
         ss = 1.0f32 + s * (ESA1F + s * (ESA2F + s * (ESA3F + s * (ESA4F + s * (ESA5F + s * (ESA6F + s * (ESA7F + s * ESA8F)))))));
     } else {
-        // |x| >= 1/0.35
         r = ERB0F + s * (ERB1F + s * (ERB2F + s * (ERB3F + s * (ERB4F + s * (ERB5F + s * ERB6F)))));
         ss = 1.0f32 + s * (ESB1F + s * (ESB2F + s * (ESB3F + s * (ESB4F + s * (ESB5F + s * (ESB6F + s * ESB7F))))));
     }
@@ -6330,21 +5801,17 @@ fn erfc2f(ix: u32, x0: f32) f32 {
     return expf(-z * z - 0.5625f32) * expf((z - x) * (z + x) + r / ss) / x;
 }
 
-/// The error function of x.
+/// Computes the Gauss error function `erf(x)` (`f32`).
 @export("erff")
 pub fn erff(x: f32) f32 {
     let mut ix = bitsf(x);
     let sign = (ix >> 31) as i32;
     ix &= 0x7fffffff;
     if ix >= 0x7f800000 {
-        // erf(nan)=nan, erf(+-inf)=+-1
         return (1 - 2 * sign) as f32 + 1.0f32 / x;
     }
     if ix < 0x3f580000 {
-        // |x| < 0.84375
         if ix < 0x31800000 {
-            // |x| < 2**-28
-            // avoid underflow
             return 0.125f32 * (8.0f32 * x + EEFX8F * x);
         }
         let z = x * x;
@@ -6354,7 +5821,6 @@ pub fn erff(x: f32) f32 {
         return x + x * y;
     }
     let y = if ix < 0x40c00000 {
-        // |x| < 6
         1.0f32 - erfc2f(ix, x)
     } else {
         1.0f32 - 0x1p-120f32
@@ -6366,20 +5832,17 @@ pub fn erff(x: f32) f32 {
     };
 }
 
-/// The complementary error function of x, 1 - erf(x).
+/// Computes the complementary error function `1 - erf(x)` (`f64`).
 @export("erfc")
 pub fn erfc(x: f64) f64 {
     let mut ix = hi(x);
     let sign = (ix >> 31) as i32;
     ix &= 0x7fffffff;
     if ix >= 0x7ff00000 {
-        // erfc(nan)=nan, erfc(+-inf)=0,2
         return (2 * sign) as f64 + 1.0 / x;
     }
     if ix < 0x3feb0000 {
-        // |x| < 0.84375
         if ix < 0x3c700000 {
-            // |x| < 2**-56
             return 1.0 - x;
         }
         let z = x * x;
@@ -6387,13 +5850,11 @@ pub fn erfc(x: f64) f64 {
         let s = 1.0 + z * (EQQ1 + z * (EQQ2 + z * (EQQ3 + z * (EQQ4 + z * EQQ5))));
         let y = r / s;
         if sign != 0 || ix < 0x3fd00000 {
-            // x < 1/4
             return 1.0 - (x + x * y);
         }
         return 0.5 - (x - 0.5 + x * y);
     }
     if ix < 0x403c0000 {
-        // 0.84375 <= |x| < 28
         return if sign != 0 {
             2.0 - erfc2(ix, x)
         } else {
@@ -6407,20 +5868,17 @@ pub fn erfc(x: f64) f64 {
     };
 }
 
-/// The complementary error function of x, 1 - erf(x).
+/// Computes the complementary error function `1 - erf(x)` (`f32`).
 @export("erfcf")
 pub fn erfcf(x: f32) f32 {
     let mut ix = bitsf(x);
     let sign = (ix >> 31) as i32;
     ix &= 0x7fffffff;
     if ix >= 0x7f800000 {
-        // erfc(nan)=nan, erfc(+-inf)=0,2
         return (2 * sign) as f32 + 1.0f32 / x;
     }
     if ix < 0x3f580000 {
-        // |x| < 0.84375
         if ix < 0x23800000 {
-            // |x| < 2**-56
             return 1.0f32 - x;
         }
         let z = x * x;
@@ -6428,13 +5886,11 @@ pub fn erfcf(x: f32) f32 {
         let s = 1.0f32 + z * (EQQ1F + z * (EQQ2F + z * (EQQ3F + z * (EQQ4F + z * EQQ5F))));
         let y = r / s;
         if sign != 0 || ix < 0x3e800000 {
-            // x < 1/4
             return 1.0f32 - (x + x * y);
         }
         return 0.5f32 - (x - 0.5f32 + x * y);
     }
     if ix < 0x41e00000 {
-        // |x| < 28
         return if sign != 0 {
             2.0f32 - erfc2f(ix, x)
         } else {
@@ -6448,10 +5904,7 @@ pub fn erfcf(x: f32) f32 {
     };
 }
 
-// ---- frexp, modf, nextafter --------------------------------------------------------------------------------
-
-/// The fraction of x in [0.5, 1), with its sign, and through `e` the power of two that scales it back to x;
-/// x and 0 for a zero, an infinity or a NaN.
+/// Splits `x` into normalized significand in `[0.5, 1)` and base-2 exponent `*e` (`f64`).
 @export("frexp")
 pub fn frexp(x: f64, e: *mut i32) f64 {
     let i = bits(x);
@@ -6473,8 +5926,7 @@ pub fn frexp(x: f64, e: *mut i32) f64 {
     return dbl(i & 0x800fffffffffffff | 0x3fe0000000000000);
 }
 
-/// The fraction of x in [0.5, 1), with its sign, and through `e` the power of two that scales it back to x;
-/// x and 0 for a zero, an infinity or a NaN.
+/// Splits `x` into normalized significand in `[0.5, 1)` and base-2 exponent `*e` (`f32`).
 @export("frexpf")
 pub fn frexpf(x: f32, e: *mut i32) f32 {
     let i = bitsf(x);
@@ -6496,13 +5948,12 @@ pub fn frexpf(x: f32, e: *mut i32) f32 {
     return flt(i & 0x807fffff | 0x3f000000);
 }
 
-/// The fractional part of x, with x's sign, and through `ip` its integral part.
+/// Splits `x` into signed fractional return value and integer part stored in `*ip` (`f64`).
 @export("modf")
 pub const fn modf(x: f64, ip: *mut f64) f64 {
     let i = bits(x);
     let e = (i >> 52 & 0x7ff) as i32 - 0x3ff;
     if e >= 52 {
-        // No fractional part.
         unsafe *ip = x;
         if e == 0x400 && i << 12 != 0 {
             return x;
@@ -6510,7 +5961,6 @@ pub const fn modf(x: f64, ip: *mut f64) f64 {
         return dbl(i & 1u64 << 63);
     }
     if e < 0 {
-        // No integral part.
         unsafe *ip = dbl(i & 1u64 << 63);
         return x;
     }
@@ -6524,13 +5974,12 @@ pub const fn modf(x: f64, ip: *mut f64) f64 {
     return x - n;
 }
 
-/// The fractional part of x, with x's sign, and through `ip` its integral part.
+/// Splits `x` into signed fractional return value and integer part stored in `*ip` (`f32`).
 @export("modff")
 pub const fn modff(x: f32, ip: *mut f32) f32 {
     let i = bitsf(x);
     let e = (i >> 23 & 0xff) as i32 - 0x7f;
     if e >= 23 {
-        // No fractional part.
         unsafe *ip = x;
         if e == 0x80 && i << 9 != 0 {
             return x;
@@ -6538,7 +5987,6 @@ pub const fn modff(x: f32, ip: *mut f32) f32 {
         return flt(i & 0x80000000);
     }
     if e < 0 {
-        // No integral part.
         unsafe *ip = flt(i & 0x80000000);
         return x;
     }
@@ -6552,7 +6000,7 @@ pub const fn modff(x: f32, ip: *mut f32) f32 {
     return x - n;
 }
 
-/// The next double after x toward y; y when they are equal, a NaN when either is one.
+/// Returns the next representable `f64` value after `x` in the direction of `y`.
 @export("nextafter")
 pub const fn nextafter(x: f64, y: f64) f64 {
     if x != x || y != y {
@@ -6578,7 +6026,7 @@ pub const fn nextafter(x: f64, y: f64) f64 {
     return dbl(ux);
 }
 
-/// The next float after x toward y; y when they are equal, a NaN when either is one.
+/// Returns the next representable `f32` value after `x` in the direction of `y`.
 @export("nextafterf")
 pub const fn nextafterf(x: f32, y: f32) f32 {
     if x != x || y != y {
@@ -6603,8 +6051,6 @@ pub const fn nextafterf(x: f32, y: f32) f32 {
     }
     return flt(ux);
 }
-
-// ---- lgamma, tgamma -----------------------------------------------------------------------------------
 
 const LG_PI: f64 = 3.14159265358979311600e+00;
 const LG_A0: f64 = 7.72156649015328655494e-02;
@@ -6732,10 +6178,8 @@ const LGF_W4: f32 = -5.9518753551e-04f32;
 const LGF_W5: f32 = 8.3633989561e-04f32;
 const LGF_W6: f32 = -1.6309292987e-03f32;
 
-// sin(pi*x) for x > 0, as tgamma and lgamma need it; an integer x gives 0.
 fn sin_pi(x0: f64) f64 {
-    // spurious inexact if odd int
-    let mut x = 2.0 * (x0 * 0.5 - floor(x0 * 0.5)); // x mod 2.0
+    let mut x = 2.0 * (x0 * 0.5 - floor(x0 * 0.5));
     let mut n = (x * 4.0) as i32;
     n = (n + 1) / 2;
     x -= n as f64 * 0.5;
@@ -6749,22 +6193,19 @@ fn sin_pi(x0: f64) f64 {
     if n == 3 {
         return -k_cos(x, 0.0);
     }
-    // n is 0 or 4: x is in [0, 2)
     return k_sin(x, 0.0, 0);
 }
 
-/// The sign of the gamma function at the argument of the last `lgamma` or `lgammaf`: 1 or -1.
+/// Sign (`+1` or `-1`) of `Gamma(x)` set by the most recent [`lgamma`] or [`lgammaf`] call.
 @export("signgam")
 pub static mut SIGNGAM: i32 = 0;
 
-// log(|gamma(x)|), the sign of gamma(x) in `*signgamp`.
 fn lgamma_r(x0: f64, signgamp: &mut i32) f64 {
     let mut x = x0;
     let u = bits(x);
     let mut t: f64 = 0.0;
     let mut nadj: f64 = 0.0;
     let mut r: f64 = 0.0;
-    // purge off +-inf, NaN, +-0, tiny and negative arguments
     *signgamp = 1;
     let sign = u >> 63 != 0;
     let ix = (u >> 32 & 0x7fffffff) as u32;
@@ -6772,7 +6213,6 @@ fn lgamma_r(x0: f64, signgamp: &mut i32) f64 {
         return x * x;
     }
     if ix < 0x3ff - 70 << 20 {
-        // |x|<2**-70, return -log(|x|)
         if sign {
             x = -x;
             *signgamp = -1;
@@ -6783,7 +6223,6 @@ fn lgamma_r(x0: f64, signgamp: &mut i32) f64 {
         x = -x;
         t = sin_pi(x);
         if t == 0.0 {
-            // -integer
             return 1.0 / (x - x);
         }
         if t > 0.0 {
@@ -6793,15 +6232,12 @@ fn lgamma_r(x0: f64, signgamp: &mut i32) f64 {
         }
         nadj = log(LG_PI / (t * x));
     }
-    // purge off 1 and 2
     if (ix == 0x3ff00000 || ix == 0x40000000) && u as u32 == 0 {
         r = 0.0;
     } else if ix < 0x40000000 {
-        // for x < 2.0
         let mut y: f64 = 0.0;
         let mut i: i32 = 0;
         if ix <= 0x3feccccc {
-            // lgamma(x) = lgamma(x+1)-log(x)
             r = -log(x);
             if ix >= 0x3FE76944 {
                 y = 1.0 - x;
@@ -6816,11 +6252,9 @@ fn lgamma_r(x0: f64, signgamp: &mut i32) f64 {
         } else {
             r = 0.0;
             if ix >= 0x3FFBB4C3 {
-                // [1.7316,2]
                 y = 2.0 - x;
                 i = 0;
             } else if ix >= 0x3FF3B4C4 {
-                // [1.23,1.73]
                 y = x - LG_TC;
                 i = 1;
             } else {
@@ -6837,7 +6271,7 @@ fn lgamma_r(x0: f64, signgamp: &mut i32) f64 {
         } else if i == 1 {
             let z = y * y;
             let w = z * y;
-            let p1 = LG_T0 + w * (LG_T3 + w * (LG_T6 + w * (LG_T9 + w * LG_T12))); // parallel comp
+            let p1 = LG_T0 + w * (LG_T3 + w * (LG_T6 + w * (LG_T9 + w * LG_T12)));
             let p2 = LG_T1 + w * (LG_T4 + w * (LG_T7 + w * (LG_T10 + w * LG_T13)));
             let p3 = LG_T2 + w * (LG_T5 + w * (LG_T8 + w * (LG_T11 + w * LG_T14)));
             let p = z * p1 - (LG_TT - w * (p2 + y * p3));
@@ -6848,13 +6282,11 @@ fn lgamma_r(x0: f64, signgamp: &mut i32) f64 {
             r += -0.5 * y + p1 / p2;
         }
     } else if ix < 0x40200000 {
-        // x < 8.0
         let i = x as i32;
         let y = x - i as f64;
         let p = y * (LG_S0 + y * (LG_S1 + y * (LG_S2 + y * (LG_S3 + y * (LG_S4 + y * (LG_S5 + y * LG_S6))))));
         let q = 1.0 + y * (LG_R1 + y * (LG_R2 + y * (LG_R3 + y * (LG_R4 + y * (LG_R5 + y * LG_R6)))));
         r = 0.5 * y + p / q;
-        // lgamma(1+s) = log(s) + lgamma(s): C's switch from case i down to case 3
         if i >= 3 {
             let mut z: f64 = 1.0;
             let mut k = i;
@@ -6865,14 +6297,12 @@ fn lgamma_r(x0: f64, signgamp: &mut i32) f64 {
             r += log(z);
         }
     } else if ix < 0x43900000 {
-        // 8.0 <= x < 2**58
         t = log(x);
         let z = 1.0 / x;
         let y = z * z;
         let w = LG_W0 + z * (LG_W1 + y * (LG_W2 + y * (LG_W3 + y * (LG_W4 + y * (LG_W5 + y * LG_W6)))));
         r = (x - 0.5) * (t - 1.0) + w;
     } else {
-        // 2**58 <= x <= inf
         r = x * (log(x) - 1.0);
     }
     if sign {
@@ -6881,7 +6311,7 @@ fn lgamma_r(x0: f64, signgamp: &mut i32) f64 {
     return r;
 }
 
-/// log(|gamma(x)|); the sign of gamma(x) goes to `signgam`.
+/// Computes `ln(|Gamma(x)|)` (`f64`) and records the sign of `Gamma(x)` in [`SIGNGAM`].
 @export("lgamma")
 pub fn lgamma(x: f64) f64 {
     let mut s: i32 = 0;
@@ -6891,8 +6321,7 @@ pub fn lgamma(x: f64) f64 {
 }
 
 fn sin_pif(x0: f32) f32 {
-    // spurious inexact if odd int
-    let x = 2.0f32 * (x0 * 0.5f32 - floorf(x0 * 0.5f32)); // x mod 2.0
+    let x = 2.0f32 * (x0 * 0.5f32 - floorf(x0 * 0.5f32));
     let mut n = (x * 4.0f32) as i32;
     n = (n + 1) / 2;
     let mut y = (x - n as f32 * 0.5f32) as f64;
@@ -6915,7 +6344,6 @@ fn lgammaf_r(x0: f32, signgamp: &mut i32) f32 {
     let mut t: f32 = 0.0f32;
     let mut nadj: f32 = 0.0f32;
     let mut r: f32 = 0.0f32;
-    // purge off +-inf, NaN, +-0, tiny and negative arguments
     *signgamp = 1;
     let sign = u >> 31 != 0;
     let ix = u & 0x7fffffff;
@@ -6923,7 +6351,6 @@ fn lgammaf_r(x0: f32, signgamp: &mut i32) f32 {
         return x * x;
     }
     if ix < 0x35000000 {
-        // |x| < 2**-21, return -log(|x|)
         if sign {
             *signgamp = -1;
             x = -x;
@@ -6934,7 +6361,6 @@ fn lgammaf_r(x0: f32, signgamp: &mut i32) f32 {
         x = -x;
         t = sin_pif(x);
         if t == 0.0f32 {
-            // -integer
             return 1.0f32 / (x - x);
         }
         if t > 0.0f32 {
@@ -6944,15 +6370,12 @@ fn lgammaf_r(x0: f32, signgamp: &mut i32) f32 {
         }
         nadj = logf(LGF_PI / (t * x));
     }
-    // purge off 1 and 2
     if ix == 0x3f800000 || ix == 0x40000000 {
         r = 0.0f32;
     } else if ix < 0x40000000 {
-        // for x < 2.0
         let mut y: f32 = 0.0f32;
         let mut i: i32 = 0;
         if ix <= 0x3f666666 {
-            // lgamma(x) = lgamma(x+1)-log(x)
             r = -logf(x);
             if ix >= 0x3f3b4a20 {
                 y = 1.0f32 - x;
@@ -6967,11 +6390,9 @@ fn lgammaf_r(x0: f32, signgamp: &mut i32) f32 {
         } else {
             r = 0.0f32;
             if ix >= 0x3fdda618 {
-                // [1.7316,2]
                 y = 2.0f32 - x;
                 i = 0;
             } else if ix >= 0x3F9da620 {
-                // [1.23,1.73]
                 y = x - LGF_TC;
                 i = 1;
             } else {
@@ -6988,7 +6409,7 @@ fn lgammaf_r(x0: f32, signgamp: &mut i32) f32 {
         } else if i == 1 {
             let z = y * y;
             let w = z * y;
-            let p1 = LGF_T0 + w * (LGF_T3 + w * (LGF_T6 + w * (LGF_T9 + w * LGF_T12))); // parallel comp
+            let p1 = LGF_T0 + w * (LGF_T3 + w * (LGF_T6 + w * (LGF_T9 + w * LGF_T12)));
             let p2 = LGF_T1 + w * (LGF_T4 + w * (LGF_T7 + w * (LGF_T10 + w * LGF_T13)));
             let p3 = LGF_T2 + w * (LGF_T5 + w * (LGF_T8 + w * (LGF_T11 + w * LGF_T14)));
             let p = z * p1 - (LGF_TT - w * (p2 + y * p3));
@@ -6999,13 +6420,11 @@ fn lgammaf_r(x0: f32, signgamp: &mut i32) f32 {
             r += -0.5f32 * y + p1 / p2;
         }
     } else if ix < 0x41000000 {
-        // x < 8.0
         let i = x as i32;
         let y = x - i as f32;
         let p = y * (LGF_S0 + y * (LGF_S1 + y * (LGF_S2 + y * (LGF_S3 + y * (LGF_S4 + y * (LGF_S5 + y * LGF_S6))))));
         let q = 1.0f32 + y * (LGF_R1 + y * (LGF_R2 + y * (LGF_R3 + y * (LGF_R4 + y * (LGF_R5 + y * LGF_R6)))));
         r = 0.5f32 * y + p / q;
-        // lgamma(1+s) = log(s) + lgamma(s): C's switch from case i down to case 3
         if i >= 3 {
             let mut z: f32 = 1.0f32;
             let mut k = i;
@@ -7016,14 +6435,12 @@ fn lgammaf_r(x0: f32, signgamp: &mut i32) f32 {
             r += logf(z);
         }
     } else if ix < 0x5c800000 {
-        // 8.0 <= x < 2**58
         t = logf(x);
         let z = 1.0f32 / x;
         let y = z * z;
         let w = LGF_W0 + z * (LGF_W1 + y * (LGF_W2 + y * (LGF_W3 + y * (LGF_W4 + y * (LGF_W5 + y * LGF_W6)))));
         r = (x - 0.5f32) * (t - 1.0f32) + w;
     } else {
-        // 2**58 <= x <= inf
         r = x * (logf(x) - 1.0f32);
     }
     if sign {
@@ -7032,7 +6449,7 @@ fn lgammaf_r(x0: f32, signgamp: &mut i32) f32 {
     return r;
 }
 
-/// log(|gamma(x)|); the sign of gamma(x) goes to `signgam`.
+/// Computes `ln(|Gamma(x)|)` (`f32`) and records the sign of `Gamma(x)` in [`SIGNGAM`].
 @export("lgammaf")
 pub fn lgammaf(x: f32) f32 {
     let mut s: i32 = 0;
@@ -7041,8 +6458,6 @@ pub fn lgammaf(x: f32) f32 {
     return r;
 }
 
-// Lanczos approximation of gamma: gamma(x) ~ S(x) * pow(x + G - 1/2, x - 1/2) / exp(x + G - 1/2), G
-// = 6.024680040776729583740234375 (Boost's g), N = 12 terms; S as a rational function.
 const GMHALF: f64 = 5.524680040776729583740234375;
 const SNUM: [f64; 13] = [
     23531376880.410759688572007674451636754734846804940,
@@ -7074,7 +6489,6 @@ const SDEN: [f64; 13] = [
     66.0,
     1.0,
 ];
-// n! for n in [0, 22]: tgamma(n + 1).
 const FACT: [f64; 23] = [
     1.0,
     1.0,
@@ -7101,11 +6515,9 @@ const FACT: [f64; 23] = [
     1124000727777607680000.0,
 ];
 
-// S(x) rational function for positive x.
 const fn lanczos_s(x: f64) f64 {
     let mut num: f64 = 0.0;
     let mut den: f64 = 0.0;
-    // to avoid overflow handle large x differently
     if x < 8.0 {
         let mut i: usize = 13;
         while i > 0 {
@@ -7122,24 +6534,19 @@ const fn lanczos_s(x: f64) f64 {
     return num / den;
 }
 
-/// The gamma function of x.
+/// Computes the gamma function `Gamma(x0)` (`f64`).
 @export("tgamma")
 pub fn tgamma(x0: f64) f64 {
     let mut x = x0;
     let ui = bits(x);
     let ix = (ui >> 32 & 0x7fffffff) as u32;
     let sign = ui >> 63 != 0;
-    // special cases
     if ix >= 0x7ff00000 {
-        // tgamma(nan)=nan, tgamma(inf)=inf, tgamma(-inf)=nan with invalid
         return x + INF;
     }
     if ix < 0x3ff - 54 << 20 {
-        // |x| < 2^-54: tgamma(x) ~ 1/x, +-0 raises div-by-zero
         return 1.0 / x;
     }
-    // integer arguments
-    // raise inexact when non-integer
     if x == floor(x) {
         if sign {
             return 0.0 / 0.0;
@@ -7148,10 +6555,7 @@ pub fn tgamma(x0: f64) f64 {
             return FACT[x as usize - 1];
         }
     }
-    // x >= 172: tgamma(x)=inf with overflow
-    // x =< -184: tgamma(x)=+-0 with underflow
     if ix >= 0x40670000 {
-        // |x| >= 184
         if sign {
             if floor(x) * 0.5 == floor(x * 0.5) {
                 return 0.0;
@@ -7166,7 +6570,6 @@ pub fn tgamma(x0: f64) f64 {
     } else {
         x
     };
-    // handle the error of x + g - 0.5
     let mut y = absx + GMHALF;
     let mut dy: f64 = 0.0;
     if absx > GMHALF {
@@ -7179,8 +6582,6 @@ pub fn tgamma(x0: f64) f64 {
     let mut z = absx - 0.5;
     let mut r = lanczos_s(absx) * exp(-y);
     if x < 0.0 {
-        // reflection formula for negative x
-        // sinpi(absx) is not 0, integers are already handled
         r = -LG_PI / (sin_pi(absx) * absx * r);
         dy = -dy;
         z = -z;
@@ -7191,7 +6592,7 @@ pub fn tgamma(x0: f64) f64 {
     return y;
 }
 
-/// The gamma function of x.
+/// Computes the gamma function `Gamma(x0)` (`f32`).
 @export("tgammaf")
 pub fn tgammaf(x: f32) f32 {
     return tgamma(x) as f32;

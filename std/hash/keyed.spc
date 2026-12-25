@@ -1,29 +1,15 @@
-// Keyed hashing for hash tables whose keys come from untrusted input. Import with
-// `import std::hash::keyed;` and build a map with `Map::<K, V, Global, keyed::KeyedHash>::with_hasher(
-// keyed::KeyedHash::random())`.
-//
-// The prelude's `DefaultHash` is deterministic and unkeyed: anyone who knows it can choose keys that
-// share a slot, and every operation on such a map probes linearly in its size. `KeyedHash` hashes with
-// SipHash-1-3 under a 128-bit secret key, so colliding keys cannot be chosen without the key; the map's
-// operations stay O(1) on average. The key comes from an explicit argument (`with_key`) or from the
-// operating system's entropy (`random`). The output is NOT stable across processes or releases: never
-// store it or send it.
-//
-// SipHash is Aumasson and Bernstein's pseudorandom function ("SipHash: a fast short-input PRF",
-// INDOCRYPT 2012); `SipHasher<C, D>` runs C compression rounds per 8-byte block and D finalization
-// rounds. SipHash-2-4 is the paper's conservative choice; SipHash-1-3 (what `KeyedHash` uses, as Rust's
-// HashMap does) halves the per-block cost and keeps the flooding resistance a hash table needs.
-//
-// Cost: one compression per 8 bytes of key plus D rounds at `finish`; no allocation. Thread safety: the
-// hashers and the builder are plain values. `random` reads the process key with an acquire load, and
-// publishes it once with a compare-and-swap; it never blocks.
-
+// Keyed SipHash-C-D hashing (`SipHasher`, `KeyedHash`) for hash-flooding-resistant maps.
+// `KeyedHash` uses SipHash-1-3 under a 128-bit secret key drawn once per process from OS
+// entropy or supplied explicitly. Outputs are not stable across processes or releases; never
+// persist or transmit them. Verified streaming equivalence: any chunking gives the same digest.
 import atomic;
 import std::platform::entropy as entropy;
 import std::spec::seq as *;
 
-/// SipHash with C compression rounds and D finalization rounds over a 128-bit key, as a `Hasher`:
-/// `write` of any split of a byte stream gives the same digest as one `write` of the whole stream.
+/// Streaming SipHash-`C`-`D` hasher over a 128-bit secret key implementing `Hasher`.
+///
+/// Note: any chunking of a byte sequence produces the identical digest from `finish()`.
+/// Complexity: O(n) time (`C` compression rounds per 8 bytes plus `D` finalization rounds), zero allocations.
 pub struct SipHasher<const C: u32, const D: u32>
     invariant self.ntail < 8 && self.tail >> (8 * self.ntail) as u64 == 0
 {
@@ -31,18 +17,16 @@ pub struct SipHasher<const C: u32, const D: u32>
     v1: u64,
     v2: u64,
     v3: u64,
-    tail: u64, // the pending bytes of a partial block, little-endian
-    ntail: u32, // how many: 0 to 7
-    len: u64, // bytes written, modulo 2^64 (the finalization uses the low byte)
+    tail: u64,
+    ntail: u32,
+    len: u64,
 }
 
-// Taking bytes from `i`: byte `i`, then the rest.
 lemma took_step<const C: u32, const D: u32>(s: SipHasher<C, D>, b: Seq<u8>, i: int)
     requires s.ntail < 8 && 0 <= i && i < b.len()
     ensures s.took_all(b, i) == s.took(b[i]).took_all(b, i + 1)
 {}
 
-// Eight bytes taken from an empty block: one compression of their word, the block empty again.
 lemma took8<const C: u32, const D: u32>(s: SipHasher<C, D>, b: Seq<u8>, i: int)
     requires s.ntail == 0 && s.tail == 0 && 0 <= i && i + 8 <= b.len()
     ensures s.took_all(b, i) == s.compressed(le_word(b, i, 8)).took_all(b, i + 8)
@@ -59,7 +43,6 @@ lemma took8<const C: u32, const D: u32>(s: SipHasher<C, D>, b: Seq<u8>, i: int)
     took_step(s.with_block(le_word(b, i, 7), 7), b, i + 7);
 }
 
-// The word of 8 bytes `b[i..i + 8]` equals `u64::from_le_bytes` of those bytes.
 lemma le_word_from_bytes(b: Seq<u8>, i: int, a: [u8; 8])
     requires 0 <= i && i + 8 <= b.len()
     requires a[0] == b[i] && a[1] == b[i + 1] && a[2] == b[i + 2] && a[3] == b[i + 3] && a[4] == b[i + 4] && a[5] == b[i + 5] && a[6] == b[i + 6] && a[7] == b[i + 7]
@@ -76,14 +59,14 @@ lemma le_word_from_bytes(b: Seq<u8>, i: int, a: [u8; 8])
     assert le_word(b, i, 8) == (le_word(b, i, 7) | a[7] as u64 << 56) by {};
 }
 
-/// The variant `KeyedHash` uses.
+/// SipHash-1-3 hasher used by [`KeyedHash`] for hash tables.
 pub type SipHasher13 = SipHasher<1, 3>;
 
-/// The paper's conservative variant.
+/// SipHash-2-4 conservative hasher variant from the original SipHash specification.
 pub type SipHasher24 = SipHasher<2, 4>;
 
 extend<const C: u32, const D: u32> SipHasher<C, D> {
-    /// A hasher under the key `(k0, k1)`, the key's two little-endian halves.
+    /// Initialize a [`SipHasher`] from the two little-endian 64-bit halves `(k0, k1)` of a 128-bit key.
     pub const fn new(k0: u64, k1: u64) SipHasher<C, D> {
         return SipHasher::<C, D> {
             v0: k0 ^ 0x736f6d6570736575,
@@ -96,7 +79,6 @@ extend<const C: u32, const D: u32> SipHasher<C, D> {
         };
     }
 
-    // The state after one SipRound (`round`).
     spec fn rounded(self: &SipHasher<C, D>) SipHasher<C, D> {
         let a0 = self.v0.wrapping_add(self.v1);
         let a1 = self.v1.rotate_left(13) ^ a0;
@@ -118,7 +100,6 @@ extend<const C: u32, const D: u32> SipHasher<C, D> {
         };
     }
 
-    // This state with pending block `tail` of `ntail` bytes.
     spec fn with_block(self: &SipHasher<C, D>, tail: u64, ntail: u32) SipHasher<C, D> {
         return SipHasher::<C, D> {
             v0: self.v0,
@@ -131,7 +112,6 @@ extend<const C: u32, const D: u32> SipHasher<C, D> {
         };
     }
 
-    // The state after `c` rounds.
     spec fn rounds(self: &SipHasher<C, D>, c: u32) SipHasher<C, D>
         decreases c
     {
@@ -142,7 +122,6 @@ extend<const C: u32, const D: u32> SipHasher<C, D> {
         };
     }
 
-    // The state after `compress(m)`: the rounds read only the four words.
     spec fn compressed(self: &SipHasher<C, D>, m: u64) SipHasher<C, D> {
         let r = SipHasher::<C, D> { v0: self.v0, v1: self.v1, v2: self.v2, v3: self.v3 ^ m, tail: 0, ntail: 0, len: 0 }.rounds(
             C,
@@ -158,7 +137,6 @@ extend<const C: u32, const D: u32> SipHasher<C, D> {
         };
     }
 
-    // The state after taking byte `b` into the pending block: a full block compresses.
     spec fn took(self: &SipHasher<C, D>, b: u8) SipHasher<C, D>
         requires self.ntail < 8
     {
@@ -186,7 +164,6 @@ extend<const C: u32, const D: u32> SipHasher<C, D> {
         };
     }
 
-    // The state after taking bytes `b[i..]`.
     spec fn took_all(self: &SipHasher<C, D>, b: Seq<u8>, i: int) SipHasher<C, D>
         requires 0 <= i && i <= b.len() && self.ntail < 8
         decreases b.len() - i
@@ -218,7 +195,6 @@ extend<const C: u32, const D: u32> SipHasher<C, D> {
         self.v2 = self.v2.rotate_left(32);
     }
 
-    // Absorb one 8-byte block.
     @always_inline
     const fn compress(self: &mut SipHasher<C, D>, m: u64)
         ensures *self == old(*self).compressed(m)
@@ -248,7 +224,6 @@ extend<const C: u32, const D: u32> SipHasher<C, D> {
 }
 
 extend<const C: u32, const D: u32> SipHasher<C, D> {
-    // Take byte `b` into the pending block; a full block compresses.
     @always_inline
     const fn take(self: &mut SipHasher<C, D>, b: u8)
         ensures *self == old(*self).took(b)
@@ -264,7 +239,6 @@ extend<const C: u32, const D: u32> SipHasher<C, D> {
         }
     }
 
-    // Complete a pending partial block from the first bytes of `bytes`: how many it took.
     @always_inline
     const fn fill(self: &mut SipHasher<C, D>, bytes: []u8) usize
         ensures |r| r <= bytes.len() && (r < bytes.len() ==> self.ntail == 0 && self.tail == 0)
@@ -283,7 +257,6 @@ extend<const C: u32, const D: u32> SipHasher<C, D> {
         return i;
     }
 
-    // Keep the last bytes `bytes[i..]` as the pending block: they fill no block.
     @always_inline
     const fn keep(self: &mut SipHasher<C, D>, bytes: []u8, i0: usize)
         requires i0 <= bytes.len() && self.ntail as int + (bytes.len() - i0) as int < 8
@@ -303,7 +276,6 @@ extend<const C: u32, const D: u32> SipHasher<C, D> {
         }
     }
 
-    // Compress the 8 bytes `bytes[i..i + 8]` with no block pending.
     @always_inline
     const fn take_block(self: &mut SipHasher<C, D>, bytes: []u8, i: usize)
         requires self.ntail == 0 && self.tail == 0 && i as int + 8 <= bytes.len() as int
@@ -355,7 +327,6 @@ extend<const C: u32, const D: u32> SipHasher<C, D> as Hasher {
         self.keep(bytes, i);
     }
 
-    /// The bytes of `v`, little-endian: one compression when no partial block is pending.
     pub fn write_u64(self: &mut SipHasher<C, D>, v: u64) {
         le_word_u64(v);
         if self.ntail == 0 {
@@ -386,37 +357,35 @@ extend<const C: u32, const D: u32> SipHasher<C, D> as Hasher {
     }
 }
 
-/// A keyed hash builder: SipHash-1-3 under a 128-bit key, over the stream a key's `Hash::hash_into`
-/// feeds. Two builders with one key hash alike.
+/// `BuildHasher` producing SipHash-1-3 digests under a 128-bit secret key.
+///
+/// Note: two builders with the same key produce identical hashes; outputs are not stable across releases.
 @derive(Copy)
 pub struct KeyedHash {
     k0: u64,
     k1: u64,
 }
 
-// The process key: KEY_STATE is 0 (none), 1 (being published) or 2 (KEY0 and KEY1 hold it). Only the
-// compare-and-swap winner writes the key, before its release store of 2; a reader reads it after an
-// acquire load of 2.
+// Process-wide lazy key publication state: 0 = uninitialized, 1 = publishing, 2 = ready.
+// Only the CAS(0 -> 1) winner writes KEY0/KEY1 before release-storing 2; readers acquire-load 2.
 static mut KEY_STATE: i32 = 0;
 static mut KEY0: u64 = 0;
 static mut KEY1: u64 = 0;
 
-// The memory-order codes of the `atomic` intrinsics.
 const ACQUIRE: i32 = 1;
 const RELEASE: i32 = 2;
 const ACQ_REL: i32 = 3;
 
 extend KeyedHash {
-    /// A builder under an explicit key: for reproducible tests, or a key the program manages.
+    /// Construct a [`KeyedHash`] builder with explicit 128-bit key halves `(k0, k1)`.
     pub const fn with_key(k0: u64, k1: u64) KeyedHash {
         return KeyedHash { k0: k0, k1: k1 };
     }
 
-    /// A builder under this process's random key: the first call draws 16 bytes from the operating
-    /// system's entropy (`std::platform::entropy::fill`) and publishes them; later calls return the same
-    /// key without a system call. Two first calls that race may each draw a key; one is published, and
-    /// a builder that holds the other is still correct. A process whose entropy source fails panics:
-    /// there is no deterministic fallback, because a predictable key removes the protection.
+    /// Return a [`KeyedHash`] seeded from the process-wide 128-bit OS entropy key.
+    ///
+    /// Panics: OS entropy generation fails (no predictable fallback is permitted).
+    /// Complexity: O(1) acquire load after the first call initializes the process key.
     pub fn random() KeyedHash {
         if unsafe atomic::load_i32(&KEY_STATE, ACQUIRE) == 2 {
             return KeyedHash { k0: unsafe KEY0, k1: unsafe KEY1 };
@@ -442,7 +411,7 @@ extend KeyedHash {
         return k;
     }
 
-    /// The key's two halves.
+    /// Return the 128-bit key halves `(k0, k1)` held by this builder.
     pub const fn key(self: &KeyedHash) (u64, u64) {
         return (self.k0, self.k1);
     }

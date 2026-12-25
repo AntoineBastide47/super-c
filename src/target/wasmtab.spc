@@ -1,8 +1,7 @@
-// The wasm instruction table: one row per instruction, read by the assembler and the disassembler
-// (`wasmasm`) and checked against every instruction the code generator (`wasmgen`) emits. A row is a
-// mnemonic (LLVM's assembly syntax), the opcode (a prefix byte, 0xFC or 0xFD, and its LEB code; else
-// one byte), the immediates' kind and a memory access's natural alignment. An instruction is a row and
-// its immediates; it encodes to bytes and decodes back, a relocated field in a padded 5-byte LEB.
+// WebAssembly instruction table, binary encoder, and decoder shared by `target::wasmasm` and
+// `target::wasmgen`. Each `Row` binds an LLVM-syntax mnemonic to its opcode (prefix `0xFC`/`0xFD`
+// + LEB code, or single byte), immediate shape (`K::*`), and natural memory alignment. Relocated
+// immediates encode as padded 5-byte LEBs flagged in `Ins.wide`.
 import target::wasm as w;
 import ast::ast as ast;
 import codegen::obj as ob;
@@ -11,37 +10,36 @@ pub(package) struct Row {
     pub(package) mn: str<'static>,
     pub(package) pfx: u8,
     pub(package) code: u32,
-    pub(package) imm: u8, // `K::*`
-    pub(package) al: u8, // the natural alignment's log2 of a memory access
+    pub(package) imm: u8,
+    pub(package) al: u8,
 }
 
 extend Row as Copy {}
 
-/// Immediate kinds.
 pub(package) struct K {}
 
 extend K {
     pub(package) const NONE: u8 = 0;
-    pub(package) const BT: u8 = 1; // a block type: empty or one value type
-    pub(package) const LABEL: u8 = 2; // a branch depth
-    pub(package) const BRTABLE: u8 = 3; // depths, the default last
-    pub(package) const FUNC: u8 = 4; // a function index
-    pub(package) const CALLI: u8 = 5; // a type index and a table index
+    pub(package) const BT: u8 = 1;
+    pub(package) const LABEL: u8 = 2;
+    pub(package) const BRTABLE: u8 = 3;
+    pub(package) const FUNC: u8 = 4;
+    pub(package) const CALLI: u8 = 5;
     pub(package) const LOCAL: u8 = 6;
     pub(package) const GLOBAL: u8 = 7;
-    pub(package) const MEM: u8 = 8; // an alignment's log2 and an offset
+    pub(package) const MEM: u8 = 8;
     pub(package) const I32: u8 = 9;
     pub(package) const I64: u8 = 10;
-    pub(package) const F32: u8 = 11; // the bits
+    pub(package) const F32: u8 = 11;
     pub(package) const F64: u8 = 12;
-    pub(package) const MEMIDX: u8 = 13; // memory 0
-    pub(package) const MEMIDX2: u8 = 14; // memories 0 and 0
-    pub(package) const V128: u8 = 15; // 16 bytes
-    pub(package) const SHUF: u8 = 16; // 16 lane indices
+    pub(package) const MEMIDX: u8 = 13;
+    pub(package) const MEMIDX2: u8 = 14;
+    pub(package) const V128: u8 = 15;
+    pub(package) const SHUF: u8 = 16;
     pub(package) const LANE: u8 = 17;
-    pub(package) const MEMLANE: u8 = 18; // an alignment, an offset and a lane
-    pub(package) const SEG: u8 = 19; // a data segment index
-    pub(package) const SEGMEM: u8 = 20; // a data segment index and memory 0
+    pub(package) const MEMLANE: u8 = 18;
+    pub(package) const SEG: u8 = 19;
+    pub(package) const SEGMEM: u8 = 20;
 }
 
 const fn r(mn: str<'static>, pfx: u8, code: u32, imm: u8, al: u8) Row {
@@ -505,12 +503,7 @@ pub(package) const ROWS: [Row; 454] = [
     r("i32x4.relaxed_dot_i8x16_i7x16_add_s", 0xFD, 0x113, K::NONE, 0),
 ];
 
-// ---- Instructions ----
-
-/// An instruction: its row and immediates. `a`: an index, a depth, a block type, a constant (a float's
-/// bits) or an alignment's log2; `b`: an offset or a table index; `lo` and `hi`: 16 bytes, or a lane in
-/// `lo`; `wide`: the fields in a padded 5-byte LEB (bit 0 `a`, bit 1 `b`); `targets`: `br_table`'s
-/// depths, the default last.
+/// Decoded or unencoded wasm instruction: `a` holds index/depth/block-type/scalar/align, `b` holds memarg offset or table index, `lo`/`hi` hold 16-byte payloads (or lane in `lo`), and `wide` marks 5-byte padded LEB fields (bit 0 = `a`, bit 1 = `b`).
 pub(package) struct Ins {
     pub(package) row: u32,
     pub(package) a: i64,
@@ -527,14 +520,11 @@ extend Ins {
     }
 }
 
-/// A field of an encoding: its offset from the instruction's start, its size, whether it is a padded
-/// LEB.
 pub(package) struct Field {
     pub(package) at: u32,
     pub(package) wide: bool,
 }
 
-// A 32-bit unsigned field: padded to 5 bytes when `wide`.
 fn u32f(out: &mut Vector<u8>, v: i64, wide: bool) bool {
     if v < 0 || v > 0xFFFFFFFF {
         return false;
@@ -547,7 +537,6 @@ fn u32f(out: &mut Vector<u8>, v: i64, wide: bool) bool {
     return true;
 }
 
-// A 32-bit signed field: padded to 5 bytes when `wide`.
 fn s32f(out: &mut Vector<u8>, v: i64, wide: bool) bool {
     if v < -0x80000000 || v > 0x7FFFFFFF {
         return false;
@@ -560,13 +549,11 @@ fn s32f(out: &mut Vector<u8>, v: i64, wide: bool) bool {
     return true;
 }
 
-/// Whether `t` is a block type: empty (0x40) or a value type.
 pub(package) const fn block_type(t: i64) bool {
     return t == 0x40 || t == w::I32 || t == w::I64 || t == w::F32 || t == w::F64 || t == w::V128 || t == w::FUNCREF;
 }
 
-/// Append the encoding of `n` to `out`; false when an immediate is out of its range. `f` gets the
-/// first relocatable field (an index, a constant, an offset), `f2` the second (a call's table).
+/// Append binary encoding of `n` to `out`, recording primary and secondary relocatable field offsets in `f` and `f2`; return false if an immediate is out of range.
 pub(package) fn encode(n: &Ins, out: &mut Vector<u8>, f: &mut Field, f2: &mut Field) bool {
     let rows: []Row = ROWS;
     let r = rows[n.row as usize];
@@ -677,7 +664,6 @@ pub(package) fn encode(n: &Ins, out: &mut Vector<u8>, f: &mut Field, f2: &mut Fi
     return true;
 }
 
-/// The lane count of a lane instruction's shape (its mnemonic's first part).
 pub(package) const fn lanes(mn: str) u32 {
     if mn.starts_with("i8x16") {
         return 16;
@@ -688,8 +674,6 @@ pub(package) const fn lanes(mn: str) u32 {
     return ast::pick(mn.starts_with("i32x4") || mn.starts_with("f32x4"), 4, 2);
 }
 
-// An unsigned (`!signed`) or signed LEB at `b[*p..end]`: its bits in `*v`, and whether it used more
-// bytes than the minimal encoding; false past `end` or past 10 bytes.
 const fn get_leb(b: []u8, p: &mut usize, end: usize, signed: bool, v: &mut u64, padded: &mut bool) bool {
     let st = *p;
     let mut x: u64 = 0;
@@ -727,9 +711,7 @@ const fn get_leb(b: []u8, p: &mut usize, end: usize, signed: bool, v: &mut u64, 
     return false;
 }
 
-/// Decode the instruction at `b[at..end]` into `n`: its length, 0 when no row encodes those bytes. A
-/// padded LEB of 5 bytes sets its `wide` bit; one of another length does not decode (`encode` gives
-/// none).
+/// Decode one instruction from `b[at..end]` into `n`, returning byte length or `0` on invalid bytes or non-5-byte overlong LEBs.
 pub(package) fn decode(b: []u8, at: usize, end: usize, n: &mut Ins) u32 {
     if at >= end {
         return 0;
@@ -836,7 +818,6 @@ pub(package) fn decode(b: []u8, at: usize, end: usize, n: &mut Ins) u32 {
         if !ok {
             return 0;
         }
-        // The bytes are this row's encoding of the immediates: a padded field took exactly 5 bytes.
         let mut tmp = Vector::<u8>::with_capacity(q - at);
         let mut f = Field { at: 0, wide: false };
         let mut f2 = Field { at: 0, wide: false };

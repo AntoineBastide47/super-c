@@ -1,24 +1,19 @@
-// Poly1305 (RFC 8439, 2.5), proved: the specification is the RFC's algorithm on integers (`tag`), and
-// `poly1305` computes exactly the tag it defines. The implementation holds the accumulator in five 26-bit
-// limbs of `Secret<u64>` words; each function runs in constant time on the key and the message bytes
-// (`@constant_time`): only the message length picks a branch or an index. No operation panics. Import with
-// `import std::crypto::poly1305;`.
-
+// Formally verified constant-time Poly1305 one-time authenticator (RFC 8439, Section 2.5).
+// Uses a five-limb 26-bit `Secret<u64>` accumulator modulo 2^130 - 5, proved against the exact
+// integer specification `tag` and panic-free. Every key must authenticate at most one message;
+// reusing a key across two messages reveals the secret key.
 import std::crypto::secret as *;
 import std::spec::arith;
 import std::spec::seq as *;
 
-// The prime 2^130 - 5.
 pub(package) spec fn p() int {
     return 0x3fffffffffffffffffffffffffffffffb;
 }
 
-// The value of limbs `h`, 26 bits each.
 pub(package) spec fn val(h: [Secret<u64>; 5]) int {
     return h[0].value() as int + h[1].value() as int * 0x4000000 + h[2].value() as int * 0x10000000000000 + h[3].value() as int * 0x40000000000000000000 + h[4].value() as int * 0x100000000000000000000000000;
 }
 
-// The limbs `carry` leaves: each below 2^26 but the second, below 2^26 + 2^13.
 pub(package) spec fn carried(h: [Secret<u64>; 5]) bool {
     return h[0].value() < 0x4000000 && h[1].value() < 0x4002000 && h[2].value() < 0x4000000 && h[3].value() < 0x4000000 && h[4].value() < 0x4000000;
 }
@@ -31,7 +26,6 @@ lemma mul_id(h0: int, h1: int, h2: int, h3: int, h4: int, r0: int, r1: int, r2: 
     ensures (h0 + h1 * 0x4000000 + h2 * 0x10000000000000 + h3 * 0x40000000000000000000 + h4 * 0x100000000000000000000000000) * (r0 + r1 * 0x4000000 + r2 * 0x10000000000000 + r3 * 0x40000000000000000000 + r4 * 0x100000000000000000000000000) == h0 * r0 + 5 * (h1 * r4 + h2 * r3 + h3 * r2 + h4 * r1) + (h0 * r1 + h1 * r0 + 5 * (h2 * r4 + h3 * r3 + h4 * r2)) * 0x4000000 + (h0 * r2 + h1 * r1 + h2 * r0 + 5 * (h3 * r4 + h4 * r3)) * 0x10000000000000 + (h0 * r3 + h1 * r2 + h2 * r1 + h3 * r0 + 5 * h4 * r4) * 0x40000000000000000000 + (h0 * r4 + h1 * r3 + h2 * r2 + h3 * r1 + h4 * r0) * 0x100000000000000000000000000 + p() * (h1 * r4 + h2 * r3 + h3 * r2 + h4 * r1 + (h2 * r4 + h3 * r3 + h4 * r2) * 0x4000000 + (h3 * r4 + h4 * r3) * 0x10000000000000 + h4 * r4 * 0x40000000000000000000)
 {}
 
-// `c + a * b`, below 2^64.
 @constant_time
 const fn mul_add(c: Secret<u64>, a: Secret<u64>, b: Secret<u64>) Secret<u64>
     requires c.value() <= 0x800000000000000 && a.value() < 0x10000000 && b.value() < 0x20000000
@@ -41,7 +35,6 @@ const fn mul_add(c: Secret<u64>, a: Secret<u64>, b: Secret<u64>) Secret<u64>
     return c + a * b;
 }
 
-// `5 * r`.
 @constant_time
 const fn times5(r: Secret<u64>) Secret<u64>
     requires r.value() < 0x1000000000000000
@@ -50,7 +43,6 @@ const fn times5(r: Secret<u64>) Secret<u64>
     return r * Secret::new(5u64);
 }
 
-// `a + b`, below 2^64.
 @constant_time
 pub(package) const fn add(a: Secret<u64>, b: Secret<u64>) Secret<u64>
     requires a.value() as int + b.value() as int < 0x10000000000000000
@@ -59,8 +51,6 @@ pub(package) const fn add(a: Secret<u64>, b: Secret<u64>) Secret<u64>
     return a + b;
 }
 
-// Sum `k` of the products of `h` and `r` at weight 2^(26k), the weights past 2^130 folded by 2^130 = 5
-// mod p: `a` holds `r` from index `k` down, `s` holds `5 * r`.
 @constant_time
 const fn product_sum(
     h: [Secret<u64>; 5],
@@ -79,7 +69,6 @@ const fn product_sum(
     return mul_add(mul_add(mul_add(mul_add(mul_add(z, h[0], a0), h[1], a1), h[2], a2), h[3], a3), h[4], a4);
 }
 
-// `x` split at bit 26.
 lemma split(x: u64)
     ensures x as int == (x & 0x3ffffff) as int + 0x4000000 * (x >> 26) as int
     ensures (x & 0x3ffffff) < 0x4000000
@@ -89,7 +78,6 @@ lemma split(x: u64)
     assert x as int == (x % 0x4000000) as int + 0x4000000 * (x / 0x4000000) as int by {};
 }
 
-// The low 26 bits of `x` and the carry past them.
 @constant_time
 const fn carry_out(x: Secret<u64>) [Secret<u64>; 2]
     ensures |o| x.value() as int == o[0].value() as int + 0x4000000 * o[1].value() as int
@@ -99,7 +87,6 @@ const fn carry_out(x: Secret<u64>) [Secret<u64>; 2]
     return [x & Secret::new(0x3ffffffu64), x >> 26];
 }
 
-// Limbs of the value of sums `d` modulo p: each below 2^26 but the second, below 2^26 + 2^13.
 @constant_time
 fn carry(d: [Secret<u64>; 5]) [Secret<u64>; 5]
     requires below(d, 0x1000000000000000)
@@ -118,7 +105,6 @@ fn carry(d: [Secret<u64>; 5]) [Secret<u64>; 5]
     return h;
 }
 
-// `h * r` modulo p, as limbs of `carry`.
 @constant_time
 pub(package) fn mul_r(h: [Secret<u64>; 5], r: [Secret<u64>; 5]) [Secret<u64>; 5]
     requires below(h, 0x10000000) && below(r, 0x4000000)
@@ -163,8 +149,6 @@ pub(package) fn mul_r(h: [Secret<u64>; 5], r: [Secret<u64>; 5]) [Secret<u64>; 5]
     return carry(d);
 }
 
-// Byte `i` (0 to 16) of block `j` of `m`, padded (2.5): the block's bytes, then 1, then 0. With `whole` a
-// block is 16 bytes, its bytes past `m` 0, and its 1 at byte 16: the padding of the AEAD's data (2.8).
 pub(package) spec fn pad(m: Seq<Secret<u8>>, j: int, i: int, whole: bool) int {
     let left = m.len() as int - 16 * j;
     let n = if whole || left >= 16 {
@@ -181,7 +165,6 @@ pub(package) spec fn pad(m: Seq<Secret<u8>>, j: int, i: int, whole: bool) int {
     };
 }
 
-// The number of block `j` of `m`: its padded bytes, little-endian.
 pub(package) spec fn block(m: Seq<Secret<u8>>, j: int, whole: bool) int {
     return pad(m, j, 0, whole) + pad(m, j, 1, whole) * 0x100 + pad(m, j, 2, whole) * 0x10000 + pad(m, j, 3, whole) * 0x1000000 + pad(
         m,
@@ -211,7 +194,6 @@ pub(package) spec fn block(m: Seq<Secret<u8>>, j: int, whole: bool) int {
     ) * 0x100000000000000000000000000000000;
 }
 
-// Padded byte `i` of block `j` (`pad`).
 @constant_time
 fn pad_ct(m: []Secret<u8>, j: usize, i: usize, whole: bool) Secret<u64>
     requires 16 * j as int < m.len() as int && i <= 16
@@ -233,7 +215,6 @@ fn pad_ct(m: []Secret<u8>, j: usize, i: usize, whole: bool) Secret<u64>
     return Secret::new(0u64);
 }
 
-// `x + 2^8 y + 2^16 z`.
 @constant_time
 const fn join3(x: Secret<u64>, y: Secret<u64>, z: Secret<u64>) Secret<u64>
     requires x.value() < 256 && y.value() < 256 && z.value() < 256
@@ -243,7 +224,6 @@ const fn join3(x: Secret<u64>, y: Secret<u64>, z: Secret<u64>) Secret<u64>
     return x + (y << 8) + (z << 16);
 }
 
-// `(a >> k) + 2^(8 - k) * (b + 2^8 c + 2^16 (d & (2^k - 1)))`: limb bits from byte `a` bit `k` on.
 @constant_time
 const fn limb_at(a: Secret<u64>, b: Secret<u64>, c: Secret<u64>, d: Secret<u64>, k: usize) Secret<u64>
     requires a.value() < 256 && b.value() < 256 && c.value() < 256 && d.value() < 256 && (k == 2 || k == 4 || k == 6)
@@ -261,7 +241,6 @@ const fn limb_at(a: Secret<u64>, b: Secret<u64>, c: Secret<u64>, d: Secret<u64>,
     return (a >> 6) + (join3(b, c, d) << 2);
 }
 
-// `a + 2^8 b + 2^16 c + 2^24 (d & 3)`.
 @constant_time
 const fn limb_low(a: Secret<u64>, b: Secret<u64>, c: Secret<u64>, d: Secret<u64>) Secret<u64>
     requires a.value() < 256 && b.value() < 256 && c.value() < 256 && d.value() < 256
@@ -271,7 +250,6 @@ const fn limb_low(a: Secret<u64>, b: Secret<u64>, c: Secret<u64>, d: Secret<u64>
     return join3(a, b, c) + ((d & Secret::new(3u64)) << 24);
 }
 
-// Byte `b` split at bit `k`: its low `k` bits and the rest.
 lemma byte_split(b: u64)
     requires b < 256
     ensures b as int == (b & 3) as int + 4 * (b >> 2) as int
@@ -284,7 +262,6 @@ lemma byte_split(b: u64)
     assert (b & 63) == b % 64 && b >> 6 == b / 64 by {};
 }
 
-// The 26-bit limbs of the 17-byte little-endian number `b`.
 @constant_time
 pub(package) const fn limbs_of(b: [Secret<u64>; 17]) [Secret<u64>; 5]
     requires b[0].value() < 256 && b[1].value() < 256 && b[2].value() < 256 && b[3].value() < 256 && b[4].value() < 256 && b[5].value() < 256 && b[6].value() < 256 && b[7].value() < 256 && b[8].value() < 256 && b[9].value() < 256 && b[10].value() < 256 && b[11].value() < 256 && b[12].value() < 256 && b[13].value() < 256 && b[14].value() < 256 && b[15].value() < 256 && b[16].value() < 2
@@ -303,7 +280,6 @@ pub(package) const fn limbs_of(b: [Secret<u64>; 17]) [Secret<u64>; 5]
     return [l0, l1, l2, l3, l4];
 }
 
-// Block `j` of `m` as limbs.
 @constant_time
 fn load(m: []Secret<u8>, j: usize, whole: bool) [Secret<u64>; 5]
     requires 16 * j as int < m.len() as int
@@ -332,7 +308,6 @@ fn load(m: []Secret<u8>, j: usize, whole: bool) [Secret<u64>; 5]
     );
 }
 
-// `h + b` limb by limb.
 @constant_time
 pub(package) const fn add_limbs(h: [Secret<u64>; 5], b: [Secret<u64>; 5]) [Secret<u64>; 5]
     requires carried(h) && below(b, 0x4000000)
@@ -341,8 +316,6 @@ pub(package) const fn add_limbs(h: [Secret<u64>; 5], b: [Secret<u64>; 5]) [Secre
     return [add(h[0], b[0]), add(h[1], b[1]), add(h[2], b[2]), add(h[3], b[3]), add(h[4], b[4])];
 }
 
-// The accumulator after blocks `0..j` of `m` from `a`, with key part `r` (2.5): each block added, then the
-// sum times `r`, modulo p.
 pub(package) spec fn acc(r: int, m: Seq<Secret<u8>>, j: int, whole: bool, a: int) int
     decreases j
 {
@@ -358,7 +331,6 @@ lemma acc_step(r: int, m: Seq<Secret<u8>>, j: int, whole: bool, a: int)
     ensures acc(r, m, j + 1, whole, a) == (acc(r, m, j, whole, a) + block(m, j, whole)) * r % p()
 {}
 
-// `(h + b) * r` modulo p depends on `h` modulo p only.
 pub(package) lemma step_mod(h: int, b: int, r: int)
     requires h >= 0 && b >= 0 && r >= 0
     ensures (h + b) * r % p() == (h % p() + b) * r % p()
@@ -372,7 +344,6 @@ pub(package) lemma step_mod(h: int, b: int, r: int)
     arith::mul_eq(r % p(), (h + b) % p(), (h % p() + b) % p());
 }
 
-// One block on the limbs: `h` holds `a` modulo p, `x` is `h` plus the block `b`, and `n` holds `x * r`.
 pub(package) lemma absorb_step(h: int, x: int, b: int, r: int, a: int, n: int)
     requires h >= 0 && b >= 0 && r >= 0
     requires h % p() == a && x == h + b && n % p() == x * r % p()
@@ -382,7 +353,6 @@ pub(package) lemma absorb_step(h: int, x: int, b: int, r: int, a: int, n: int)
     step_mod(h, b, r);
 }
 
-// The accumulator of the blocks of `m` from `h`, with key part `r`, as limbs.
 @constant_time
 pub(package) fn absorb(r: [Secret<u64>; 5], m: []Secret<u8>, whole: bool, h: [Secret<u64>; 5]) [Secret<u64>; 5]
     requires below(r, 0x4000000) && carried(h)
@@ -412,17 +382,15 @@ pub(package) fn absorb(r: [Secret<u64>; 5], m: []Secret<u8>, whole: bool, h: [Se
     return x;
 }
 
-// `r`, the first half of key `key` with bits cleared (2.5).
 pub(package) spec fn r_of(key: [u8; 32]) int {
     return (key[0] & 0xff) as int + (key[1] & 0xff) as int * 0x100 + (key[2] & 0xff) as int * 0x10000 + (key[3] & 0x0f) as int * 0x1000000 + (key[4] & 0xfc) as int * 0x100000000 + (key[5] & 0xff) as int * 0x10000000000 + (key[6] & 0xff) as int * 0x1000000000000 + (key[7] & 0x0f) as int * 0x100000000000000 + (key[8] & 0xfc) as int * 0x10000000000000000 + (key[9] & 0xff) as int * 0x1000000000000000000 + (key[10] & 0xff) as int * 0x100000000000000000000 + (key[11] & 0x0f) as int * 0x10000000000000000000000 + (key[12] & 0xfc) as int * 0x1000000000000000000000000 + (key[13] & 0xff) as int * 0x100000000000000000000000000 + (key[14] & 0xff) as int * 0x10000000000000000000000000000 + (key[15] & 0x0f) as int * 0x1000000000000000000000000000000;
 }
 
-// `s`, the second half of key `key`.
 pub(package) spec fn s_of(key: [u8; 32]) int {
     return key[16] as int + key[17] as int * 0x100 + key[18] as int * 0x10000 + key[19] as int * 0x1000000 + key[20] as int * 0x100000000 + key[21] as int * 0x10000000000 + key[22] as int * 0x1000000000000 + key[23] as int * 0x100000000000000 + key[24] as int * 0x10000000000000000 + key[25] as int * 0x1000000000000000000 + key[26] as int * 0x100000000000000000000 + key[27] as int * 0x10000000000000000000000 + key[28] as int * 0x1000000000000000000000000 + key[29] as int * 0x100000000000000000000000000 + key[30] as int * 0x10000000000000000000000000000 + key[31] as int * 0x1000000000000000000000000000000;
 }
 
-/// The values of the bytes of `key`.
+/// Extract the ghost byte values of a 32-byte secret key.
 pub spec fn key_values(key: [Secret<u8>; 32]) [u8; 32] {
     return [
         key[0].value(),
@@ -460,18 +428,16 @@ pub spec fn key_values(key: [Secret<u8>; 32]) [u8; 32] {
     ];
 }
 
-/// The value of tag `t`, little-endian.
+/// Interpret a 16-byte secret Poly1305 tag as a little-endian integer.
 pub spec fn tag_value(t: [Secret<u8>; 16]) int {
     return t[0].value() as int + t[1].value() as int * 0x100 + t[2].value() as int * 0x10000 + t[3].value() as int * 0x1000000 + t[4].value() as int * 0x100000000 + t[5].value() as int * 0x10000000000 + t[6].value() as int * 0x1000000000000 + t[7].value() as int * 0x100000000000000 + t[8].value() as int * 0x10000000000000000 + t[9].value() as int * 0x1000000000000000000 + t[10].value() as int * 0x100000000000000000000 + t[11].value() as int * 0x10000000000000000000000 + t[12].value() as int * 0x1000000000000000000000000 + t[13].value() as int * 0x100000000000000000000000000 + t[14].value() as int * 0x10000000000000000000000000000 + t[15].value() as int * 0x1000000000000000000000000000000;
 }
 
-/// The Poly1305 tag of `m` under the one-time key `key` (RFC 8439, 2.5) as a number: the accumulator of
-/// the blocks of `m` with `r`, plus `s`, modulo 2^128.
+/// Compute the exact RFC 8439 Poly1305 tag integer of `m` under one-time `key` modulo 2^128.
 pub spec fn tag(key: [u8; 32], m: Seq<Secret<u8>>) int {
     return (acc(r_of(key), m, (m.len() as int + 15) / 16, false, 0) + s_of(key)) % 0x100000000000000000000000000000000;
 }
 
-// `r` as limbs.
 @constant_time
 pub(package) fn load_r(key: [Secret<u8>; 32]) [Secret<u64>; 5]
     ensures |o| val(o) == r_of(key_values(key)) && below(o, 0x4000000)
@@ -499,7 +465,6 @@ pub(package) fn load_r(key: [Secret<u8>; 32]) [Secret<u64>; 5]
     );
 }
 
-// The limbs of the block of lengths `a` and `c` (2.8): `a + 2^64 c` and its 1 at byte 16.
 @constant_time
 const fn length_limbs(a: u64, c: u64) [Secret<u64>; 5]
     ensures |o| val(o) == a as int + c as int * 0x10000000000000000 + 0x100000000000000000000000000000000
@@ -516,7 +481,6 @@ const fn length_limbs(a: u64, c: u64) [Secret<u64>; 5]
     ];
 }
 
-// The block of lengths `a` and `c` absorbed into `h`.
 @constant_time
 pub(package) fn absorb_lengths(r: [Secret<u64>; 5], h: [Secret<u64>; 5], a: u64, c: u64) [Secret<u64>; 5]
     requires below(r, 0x4000000) && carried(h)
@@ -539,7 +503,6 @@ pub(package) fn absorb_lengths(r: [Secret<u64>; 5], h: [Secret<u64>; 5], a: u64,
     return n;
 }
 
-// `(x + l1) * r1` and `(y + l2) * r2` modulo p are equal where `x == y`, `l1 == l2` and `r1 == r2`.
 pub(package) lemma mul_mod_eq(x: int, y: int, l1: int, l2: int, r1: int, r2: int)
     requires x == y && l1 == l2 && r1 == r2
     ensures (x + l1) * r1 % p() == (y + l2) * r2 % p()
@@ -548,7 +511,6 @@ pub(package) lemma mul_mod_eq(x: int, y: int, l1: int, l2: int, r1: int, r2: int
     arith::mul_eq(r2, x + l1, y + l2);
 }
 
-// The limbs of `h + c`, each below 2^26, and the carry past 2^130.
 @constant_time
 const fn chain(h: [Secret<u64>; 5], c: Secret<u64>) [Secret<u64>; 6]
     requires below(h, 0x4002000) && c.value() < 0x100
@@ -565,7 +527,6 @@ const fn chain(h: [Secret<u64>; 5], c: Secret<u64>) [Secret<u64>; 6]
     return [a0[0], a1[0], a2[0], a3[0], a4[0], a4[1]];
 }
 
-// `a` where `c` is 1, else `b`.
 @constant_time
 fn pick_word(c: Secret<u64>, a: Secret<u64>, b: Secret<u64>) Secret<u64>
     requires c.value() < 2
@@ -575,7 +536,6 @@ fn pick_word(c: Secret<u64>, a: Secret<u64>, b: Secret<u64>) Secret<u64>
     return Secret::pick(c.eq(Secret::new(1u64)), a, b);
 }
 
-// `a` where `c` is 1, else `b`.
 @constant_time
 fn choose(c: Secret<u64>, a: [Secret<u64>; 5], b: [Secret<u64>; 5]) [Secret<u64>; 5]
     requires c.value() < 2 && below(a, 0x4000000) && below(b, 0x4000000)
@@ -591,8 +551,6 @@ fn choose(c: Secret<u64>, a: [Secret<u64>; 5], b: [Secret<u64>; 5]) [Secret<u64>
     ];
 }
 
-// The reduction modulo p on values: `v` is `k` plus `k5` times 2^130, `u` is `k + 5 k5` less `u5`
-// times 2^130, `g` is `u + 5` less `g5` times 2^130, and `o` is `g` where `g5` is 1, else `u`.
 lemma reduced(v: int, k: int, k5: int, u: int, u5: int, g: int, g5: int, o: int)
     requires 0 <= k
     requires k < 0x400000000000000000000000000000000
@@ -616,7 +574,6 @@ lemma reduced(v: int, k: int, k5: int, u: int, u5: int, g: int, g5: int, o: int)
     arith::mod_unique(u, g5, o, p());
 }
 
-// The limbs of `h` modulo p, each below 2^26.
 @constant_time
 pub(package) fn reduce(h: [Secret<u64>; 5]) [Secret<u64>; 5]
     requires carried(h)
@@ -633,7 +590,6 @@ pub(package) fn reduce(h: [Secret<u64>; 5]) [Secret<u64>; 5]
     return o;
 }
 
-// Limb `x` (below 2^26) split at bits 6, 12, 18 and 24.
 lemma limb_split(x: u64)
     requires x < 0x4000000
     ensures x as int == (x & 0x3f) as int + 0x40 * (x >> 6) as int && x >> 6 < 0x100000
@@ -647,7 +603,6 @@ lemma limb_split(x: u64)
     assert (x & 0xffffff) == x % 0x1000000 && x >> 24 == x / 0x1000000 by {};
 }
 
-// `lo + hi * m`, below 2^64.
 @constant_time
 const fn mul_add_k(lo: Secret<u64>, hi: Secret<u64>, m: u64) Secret<u64>
     requires hi.value() < 0x100000000 && m <= 0x4000000 && lo.value() < 0x100000000
@@ -656,7 +611,6 @@ const fn mul_add_k(lo: Secret<u64>, hi: Secret<u64>, m: u64) Secret<u64>
     return lo + hi * Secret::new(m);
 }
 
-// `x & m`.
 @constant_time
 const fn mask(x: Secret<u64>, m: u64) Secret<u64>
     ensures |o| o.value() == (x.value() & m)
@@ -664,8 +618,6 @@ const fn mask(x: Secret<u64>, m: u64) Secret<u64>
     return x & Secret::new(m);
 }
 
-// The low 128 bits of the value of limbs `f` (each below 2^26) as four 32-bit words; `f[4] >> 24` holds
-// the bits past them.
 @constant_time
 const fn words_of(f: [Secret<u64>; 5]) [Secret<u64>; 4]
     requires below(f, 0x4000000)
@@ -686,7 +638,6 @@ const fn words_of(f: [Secret<u64>; 5]) [Secret<u64>; 4]
     ];
 }
 
-// The little-endian word of bytes `a`, `b`, `c` and `d`.
 @constant_time
 pub(package) fn le_word(a: Secret<u8>, b: Secret<u8>, c: Secret<u8>, d: Secret<u8>) Secret<u64>
     ensures |o| o.value() as int == a.value() as int + 0x100 * b.value() as int + 0x10000 * c.value() as int + 0x1000000 * d.value() as int
@@ -695,7 +646,6 @@ pub(package) fn le_word(a: Secret<u8>, b: Secret<u8>, c: Secret<u8>, d: Secret<u
     return mul_add_k(join3(a.cast::<u64>(), b.cast::<u64>(), c.cast::<u64>()), d.cast::<u64>(), 0x1000000);
 }
 
-// `x` (below 2^34) split at bit 32.
 @constant_time
 const fn split32(x: Secret<u64>) [Secret<u64>; 2]
     requires x.value() < 0x400000000
@@ -706,14 +656,12 @@ const fn split32(x: Secret<u64>) [Secret<u64>; 2]
     return [mask(x, 0xffffffff), x >> 32];
 }
 
-// `y` split at bit 8: its low byte and the rest.
 lemma split8(y: u64)
     ensures y as int == (y as u8) as int + 0x100 * (y >> 8) as int
 {
     assert (y as u8) as u64 == y % 0x100 && y >> 8 == y / 0x100 by {};
 }
 
-// The bytes of word `w` (below 2^32), little-endian.
 @constant_time
 pub(package) fn word_bytes(w: Secret<u64>) [Secret<u8>; 4]
     requires w.value() < 0x100000000
@@ -727,7 +675,6 @@ pub(package) fn word_bytes(w: Secret<u64>) [Secret<u8>; 4]
     return [w.cast::<u8>(), (w >> 8).cast::<u8>(), (w >> 16).cast::<u8>(), (w >> 24).cast::<u8>()];
 }
 
-// The tag bytes: `val(f) + s` modulo 2^128, little-endian.
 @constant_time
 pub(package) fn finish(f: [Secret<u64>; 5], key: [Secret<u8>; 32]) [Secret<u8>; 16]
     requires below(f, 0x4000000)
@@ -773,8 +720,10 @@ pub(package) fn finish(f: [Secret<u64>; 5], key: [Secret<u8>; 32]) [Secret<u8>; 
     return t;
 }
 
-/// The Poly1305 tag of `m` under the one-time key `key` (RFC 8439, 2.5). A key authenticates one message:
-/// two tags under one key reveal it.
+/// Compute the 16-byte RFC 8439 Poly1305 authentication tag of `m` under one-time `key`.
+///
+/// Note: proved constant-time on `key` and `m` and panic-free. Each 32-byte `key` must be used
+/// for at most one message; reusing `key` breaks authenticity and leaks the key.
 @constant_time
 pub fn poly1305(key: [Secret<u8>; 32], m: []Secret<u8>) [Secret<u8>; 16]
     ensures |t| tag_value(t) == tag(key_values(key), m.view())

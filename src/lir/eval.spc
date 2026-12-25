@@ -1,10 +1,7 @@
-// The LIR evaluator: runs a package's bodies with the host data model, so the lowering can be checked
-// against the CTFE interpreter (`ir::interp`) and an optimizer pass against its input. Memory is
-// byte-addressed per object: each stack slot, heap block, data symbol and function is an object, and a
-// pointer is `object << 32 | offset`, so an access outside its object, through a freed object or through
-// null is an error, as in the interpreter, while a pointer still converts to an integer and back. Calls
-// run on an explicit frame stack. The C library and runtime routines the interpreter models are modeled
-// here alike; any other extern call ends the run as FFI. Steps, memory and call depth are budgeted.
+// Host-model LIR interpreter and constant-folding arithmetic oracle. Runs a `Package` body on an
+// explicit frame stack with per-object byte-addressed memory (`object << 32 | offset`) so
+// out-of-bounds, use-after-free, and null accesses trap. Exports exact scalar, 128-bit, binary16,
+// and IEEE-754 folding functions shared by `lir::opt`, `lir::pairs`, and `lir::loops`.
 import std::spec::arith as arith;
 import lir::ir as *;
 import lir::ir as ir;
@@ -16,67 +13,58 @@ import math;
 import stdlib;
 import ir::core as core;
 
-/// How a run ended (`Outcome.kind`): the interpreter's trap kinds (`ir::interp::IT_TRAP_*`), or one of these.
+/// Outcome kind codes (`Outcome.kind`): `EV_OK`, `EV_FFI`, `EV_ERROR`, or `ir::interp::IT_TRAP_*`.
 pub(package) const EV_OK: u8 = 0;
-/// An extern call or inline assembly the evaluator does not model.
 pub(package) const EV_FFI: u8 = 100;
-/// An instruction the evaluator cannot run: a malformed body or an unsupported operation.
 pub(package) const EV_ERROR: u8 = 101;
 
-/// The end of a run: its kind, the message, the location of the instruction that ended it (a panic, a
-/// trap, the failing access), and a scalar result.
+/// Terminal state of an [`Eval::run`] execution, with trap location (`loc`), outermost frame
+/// statement (`top`), diagnostic message, and scalar return bits.
 pub(package) struct Outcome {
     pub(package) kind: u8,
     pub(package) msg: String,
     pub(package) loc: Loc,
-    /// The location of the outermost frame's instruction when the run ended (the test's statement).
     pub(package) top: Loc,
     pub(package) value: u64,
 }
 
-// Object kinds.
 const OB_STACK: u8 = 0;
 const OB_HEAP: u8 = 1;
 const OB_DATA: u8 = 2;
 const OB_FUNC: u8 = 3;
 
-// An object: `size` bytes at `base` of its arena (the stack arena for a slot, the heap arena else).
 struct Obj {
     pub(package) base: u64,
     pub(package) size: u64,
     pub(package) kind: u8,
     pub(package) live: bool,
-    pub(package) sym: u32, // a data or function object's symbol
+    pub(package) sym: u32,
 }
 
-// One call: its body, the next instruction, its values' first word, and where its result goes.
 struct Frame {
     pub(package) body: u32,
     pub(package) pc: u32,
     pub(package) vbase: u32,
-    pub(package) obj0: u32, // the object of its slot 0
-    pub(package) stack_mark: u64, // the stack arena's length at entry
-    pub(package) ret_word: u32, // the caller's word for the result, NONE without one
+    pub(package) obj0: u32,
+    pub(package) stack_mark: u64,
+    pub(package) ret_word: u32,
     pub(package) ret_ty: u8,
-    pub(package) va: u32, // its variadic arguments' first word in `vargs`
+    pub(package) va: u32,
     pub(package) nva: u32,
-    pub(package) va_ty: u32, // their types' first entry in `vatys`
+    pub(package) va_ty: u32,
 }
 
-// Per body, the first word of each value: instructions, then block parameters.
 struct Words {
     pub(package) off: Vector<u32>,
     pub(package) total: u32,
 }
 
-/// The evaluator over one package.
 pub(package) struct Eval {
     pkg: *const Package,
     ptr_bytes: u32,
     pub(package) max_steps: u64,
     pub(package) max_bytes: u64,
     pub(package) max_depth: u32,
-    /// The value of `SYS_SVE`: whether the evaluated processor has SVE (the masked last iterations run).
     pub(package) sve: bool,
     steps: u64,
     objs: Vector<Obj>,
@@ -84,17 +72,17 @@ pub(package) struct Eval {
     heap: Vector<u8>,
     vals: Vector<u64>,
     frames: Vector<Frame>,
-    words: Vector<Words>, // per body, built on first call
-    sym_obj: Vector<u32>, // per symbol, its object, 0 before its first address
-    icode: Vector<u8>, // per symbol, the routine the evaluator models (`IC_*`), Ic::NONE for none
+    words: Vector<Words>,
+    sym_obj: Vector<u32>,
+    icode: Vector<u8>,
     vargs: Vector<u64>,
     vatys: Vector<u8>,
     tmp: Vector<u64>,
     succ: Vector<u32>,
-    trace: bool, // SC_LIR_TRACE: print each call with its argument words and each return with its result words
-    acct_on: bool, // the allocation accounting (`sc_bs_alloc_enable`) is on
-    acct_calls: u64, // the malloc, calloc and realloc calls counted
-    acct_bytes: u64, // the bytes they requested
+    trace: bool,
+    acct_on: bool,
+    acct_calls: u64,
+    acct_bytes: u64,
     out: Outcome,
 }
 
@@ -113,7 +101,6 @@ extend Eval {
             trace: stdlib::getenv("SC_LIR_TRACE") != null,
             out: Outcome { kind: EV_OK },
         };
-        // Object 0 is null.
         e.objs.push(Obj { base: 0, size: 0, kind: OB_HEAP, live: false, sym: NONE });
         e.sym_obj.resize_default(pkg.syms.len());
         e.icode.reserve(pkg.syms.len());
@@ -133,8 +120,7 @@ extend Eval {
         return e;
     }
 
-    /// Run function symbol `sym` with the scalar arguments `args` (one word each) from the package's
-    /// initial memory; the outcome.
+    /// Execute function symbol `sym` with scalar word arguments `args` from initial package memory.
     pub(package) fn run(self: &mut Self, sym: u32, args: []u64) Outcome {
         self.acct_on = false;
         self.acct_calls = 0;
@@ -154,6 +140,7 @@ extend Eval {
             self.sym_obj[k] = 0;
         }
         let pk_ptr = self.pkg;
+        // Safety: `self.pkg` was initialized from `&Package` in `Eval::new` and outlives `self`.
         let pk = unsafe &*pk_ptr;
         if sym as usize >= pk.syms.len() {
             self.stop(EV_ERROR, "no such symbol");
@@ -175,6 +162,7 @@ extend Eval {
     }
 
     const fn pk(self: &Self) &Package {
+        // Safety: `self.pkg` was initialized from `&Package` in `Eval::new` and outlives `self`.
         return unsafe &*self.pkg;
     }
 
@@ -200,7 +188,6 @@ extend Eval {
         return false;
     }
 
-    // The location of frame `fi`'s current instruction.
     const fn frame_loc(self: &Self, fi: usize) Loc {
         let f = self.frames[fi];
         let b = &self.pk().bodies[f.body as usize];
@@ -214,8 +201,6 @@ extend Eval {
         return Loc { file: 0, line: 0, col: 0 };
     }
 
-    // The location of frame `fi`'s current statement: its instruction's, or the call that instruction was
-    // inlined from.
     const fn frame_site(self: &Self, fi: usize) Loc {
         let f = self.frames[fi];
         let b = &self.pk().bodies[f.body as usize];
@@ -230,7 +215,6 @@ extend Eval {
         return self.frame_loc(fi);
     }
 
-    // The value words of body `bi`.
     fn words_of(self: &mut Self, pk: &Package, bi: u32) {
         if self.words[bi as usize].total != NONE {
             return;
@@ -241,7 +225,6 @@ extend Eval {
         let mut n: u32 = 0;
         for i in 0..b.insts.len() {
             off.push(n);
-            // A checked operation's flag is the word after its value (of one word).
             n += value_words(b.insts[i].ty, ptr) + ast::pick(op_info(b.insts[i].op).form == F_OVF, 1u32, 0);
         }
         for i in 0..b.params.len() {
@@ -251,8 +234,6 @@ extend Eval {
         self.words[bi as usize] = Words { off: off, total: n };
     }
 
-    // Push a frame for body `bi` with the arguments in `tmp` (one word each, wide values in order) as its
-    // entry parameters; its result goes to the caller's word `ret_word`.
     fn enter(self: &mut Self, pk: &Package, bi: u32, ret_word: u32, ret_ty: u8) bool {
         if self.frames.len() as u32 >= self.max_depth {
             return self.stop(iri::IT_TRAP_BUDGET_DEPTH, "call depth exceeded");
@@ -300,7 +281,6 @@ extend Eval {
                 w += 1;
             }
         }
-        // The words past the fixed parameters are the variadic arguments.
         let va = self.vargs.len() as u32;
         let nva = (self.tmp.len() - w) as u32;
         for j in w..self.tmp.len() {
@@ -323,8 +303,6 @@ extend Eval {
         return true;
     }
 
-    // Leave the top frame: its slots die, its values and variadic words go, and its result (in `tmp`)
-    // reaches the caller.
     fn leave(self: &mut Self, pk: &Package) {
         let f = self.frames[self.frames.len() - 1];
         let b = &pk.bodies[f.body as usize];
@@ -352,7 +330,6 @@ extend Eval {
         }
     }
 
-    // The first word of value `v` of the top frame.
     const fn word(self: &Self, f: &Frame, b: &Body, v: Value) u32 {
         let w = &self.words[f.body as usize];
         if (v & VPARAM) != 0 {
@@ -369,7 +346,6 @@ extend Eval {
     }
 
     fn exec(self: &mut Self, pk: &Package) {
-        // Each step runs one instruction; the step budget bounds the loop (`step`).
         while self.frames.len() != 0 && self.out.kind == EV_OK {
             let _ = self.step(pk);
         }
@@ -380,9 +356,6 @@ extend Eval {
         let f = self.frames[fi];
         let b = &pk.bodies[f.body as usize];
         let t = b.insts[f.pc as usize];
-        // The budget counts the instructions the native code runs: a constant or an address the code
-        // generators compute at each use (`codegen::live::remat_inst`), which the lowering defines in the
-        // entry block, runs in none.
         let tls = t.op == O_SYMADDR && pk.syms[b.syms[t.a as usize] as usize].kind == SK_TLS;
         if t.op != O_ICONST && t.op != O_FCONST && t.op != O_SLOTADDR && (t.op != O_SYMADDR || tls) {
             self.steps += 1;
@@ -756,8 +729,6 @@ extend Eval {
             return self.stop(iri::IT_TRAP_UNSUPPORTED, "a return address has no evaluated value");
         }
         if op == O_SYS {
-            // A spin hint and the barriers change no value; the processor's other operations the evaluator
-            // does not model, as an extern call.
             if t.aux == SYS_SPIN || t.aux == SYS_BARRIER || t.aux == SYS_KEEP || sys_is_prefetch(t.aux) || t.aux == SYS_SFENCE {
                 return true;
             }
@@ -768,8 +739,6 @@ extend Eval {
             return self.stop(EV_FFI, "a system operation");
         }
         if op == O_ASM {
-            // An empty template without outputs runs nothing (a compiler barrier); other machine code the
-            // evaluator does not model, as an extern call.
             if asm_nout(b, t.c) == 0 && pk.spell(pk.msgs[b.msgs[asm_template(b, t.c) as usize] as usize]).trim().len() == 0 {
                 return true;
             }
@@ -782,7 +751,6 @@ extend Eval {
             return self.vop(&f, b, t, dst);
         }
         if op == O_VASTART {
-            // A va_list holds the frame's first variadic word and the next one to read.
             return self.store1(self.val(&f, b, t.a), T_I64, f.va as u64 << 32);
         }
         if op == O_VAARG {
@@ -843,7 +811,6 @@ extend Eval {
         return self.stop(EV_ERROR, "an unknown opcode");
     }
 
-    // Take edge `e` of the top frame: its arguments (read first) become its target's parameters.
     fn take(self: &mut Self, f: &Frame, b: &Body, e: u32) bool {
         let tb = b.edge_target(e);
         let blk = b.blocks[tb as usize];
@@ -869,7 +836,6 @@ extend Eval {
         return true;
     }
 
-    // A 128-bit integer operation: each value is two words, the low one first.
     fn int128(self: &mut Self, f: &Frame, b: &Body, t: Inst, dst: u32) bool {
         let op = t.op;
         let wa = self.word(f, b, t.a);
@@ -928,7 +894,6 @@ extend Eval {
         }
         let x = self.val(f, b, t.a);
         if t.ty == T_I128 && (t.op == O_SEXT || t.op == O_ZEXT) {
-            // The low word extended to 64 bits, the high word its sign or 0.
             let fb = type_bits(from, ptr);
             let lo = if t.op == O_SEXT {
                 sign_extend(x, fb) as u64
@@ -954,9 +919,6 @@ extend Eval {
         return true;
     }
 
-    // ---- Memory ----
-
-    // The object and offset of pointer `p` for an access of `n` bytes, or an error stop.
     fn locate(self: &mut Self, p: u64, n: u64, out_base: &mut u64, heap: &mut bool) bool {
         let o = (p >> 32) as u32;
         let off = p & 0xFFFFFFFF;
@@ -984,13 +946,11 @@ extend Eval {
         return true;
     }
 
-    // Read a value of type `ty` at `p` into the words from `dst`.
     fn load(self: &mut Self, p: u64, ty: u8, dst: u32) bool {
         let n = type_bytes(ty, self.ptr_bytes) as u64;
         return self.load_bytes(p, ty, dst, n);
     }
 
-    // `load` of a MEM_BLOCK vector: the bytes of the object of its first byte, 0 for those past its end.
     fn load_block(self: &mut Self, p: u64, ty: u8, dst: u32) bool {
         let n = type_bytes(ty, self.ptr_bytes) as u64;
         let o = (p >> 32) as usize;
@@ -1003,7 +963,6 @@ extend Eval {
         return self.load_bytes(p, ty, dst, have);
     }
 
-    // `load` of the first `have` bytes of the value, the rest 0.
     fn load_bytes(self: &mut Self, p: u64, ty: u8, dst: u32, have: u64) bool {
         let ptr = self.ptr_bytes;
         let n = type_bytes(ty, ptr) as u64;
@@ -1070,7 +1029,6 @@ extend Eval {
         }
     }
 
-    // Write the value of type `ty` in the words from `src` at `p`.
     fn store(self: &mut Self, p: u64, ty: u8, src: u32) bool {
         let nw = value_words(ty, self.ptr_bytes);
         self.tmp.truncate(0);
@@ -1080,7 +1038,6 @@ extend Eval {
         return self.store_words(p, ty);
     }
 
-    // Write the value of type `ty` in `tmp` at `p`.
     fn store_words(self: &mut Self, p: u64, ty: u8) bool {
         let n = type_bytes(ty, self.ptr_bytes) as u64;
         let mut base: u64 = 0;
@@ -1104,8 +1061,6 @@ extend Eval {
         return true;
     }
 
-    // Copy `n` bytes from `src` to `dst`; the regions may overlap (memmove), and a zero count touches
-    // nothing.
     fn copy_bytes(self: &mut Self, dst: u64, src: u64, n: u64) bool {
         if n == 0 {
             return true;
@@ -1117,7 +1072,6 @@ extend Eval {
         if !self.locate(src, n, &mut sb, &mut sh) || !self.locate(dst, n, &mut db, &mut dh) {
             return false;
         }
-        // Within one arena, copy away from the overlap: forward when the destination is below the source.
         let back = sh == dh && db > sb;
         for k in 0..n {
             let j = ast::pick(back, n - 1 - k, k);
@@ -1142,7 +1096,6 @@ extend Eval {
         return true;
     }
 
-    // A new heap object of `n` bytes, zeroed; its pointer, 0 past the memory budget.
     fn heap_new(self: &mut Self, n: u64, kind: u8, sym: u32) u64 {
         if self.stack.len() as u64 + self.heap.len() as u64 + n > self.max_bytes || n > 0xFFFFFFFF {
             let _ = self.stop(iri::IT_TRAP_BUDGET_MEMORY, "memory budget exceeded");
@@ -1154,8 +1107,6 @@ extend Eval {
         return (self.objs.len() - 1) as u64 << 32;
     }
 
-    // The object of symbol `s`, made on first use: a function's (no bytes), or a data symbol's with its
-    // initial bytes and relocations; 0 after an error stop (an extern data symbol).
     fn sym_object(self: &mut Self, pk: &Package, s: u32) u32 {
         if self.sym_obj[s as usize] != 0 {
             return self.sym_obj[s as usize];
@@ -1196,8 +1147,6 @@ extend Eval {
         return o;
     }
 
-    // ---- Calls ----
-
     fn call(self: &mut Self, pk: &Package, f: &Frame, b: &Body, t: Inst, dst: u32) bool {
         let ptr = self.ptr_bytes;
         let mut s: u32 = NONE;
@@ -1219,8 +1168,6 @@ extend Eval {
                 self.tmp.push(self.vals[(w + j) as usize]);
             }
         }
-        // A routine the interpreter models runs as modeled, even where the package defines it (the
-        // runtime's allocator and traps are Super-C).
         let sy = pk.syms[s as usize];
         let ic = self.icode[s as usize];
         if ic != Ic::NONE {
@@ -1232,18 +1179,12 @@ extend Eval {
         return self.stop(EV_FFI, pk.spell(sy.name));
     }
 
-    // The routines the interpreter models (`icode_of`): the C heap and memory routines, the traps, the
-    // runtime's arithmetic and bit-count primitives, and libm.
-    // Value word `dst` (NONE: an unused result) takes `v`.
     const fn put(self: &mut Self, dst: u32, v: u64) {
         if dst != NONE {
             self.vals[dst as usize] = v;
         }
     }
 
-    // An arm64 SHA3 or SHA512 instruction's intrinsic (`Ic::A64_CRYPTO`) on the argument words in `tmp`:
-    // 16-byte vectors of two words each (lane 0 first), `vxarq_u64`'s rotation last. Arm's pseudocode;
-    // the two-word result at `dst`.
     fn a64_crypto(self: &mut Self, name0: str, dst: u32) bool {
         let name = if name0.starts_with("__sc_x_") {
             name0.slice(7, name0.len())
@@ -1301,7 +1242,6 @@ extend Eval {
         if ic == Ic::A64_CRYPTO {
             return self.a64_crypto(name, dst);
         }
-        // Every modeled routine takes at most four words.
         let n = self.tmp.len();
         let mut args: [u64; 4] = [0, 0, 0, 0];
         for k in 0..n.min(4) {
@@ -1324,7 +1264,6 @@ extend Eval {
                 return true;
             },
             Ic::ACCT_SNAPSHOT => {
-                // calls, bytes, one thread, no shared line.
                 let words: [u64; 4] = [self.acct_calls, self.acct_bytes, 1, 0];
                 for k in 0..4u64 {
                     if !self.store1(args[0] + k * 8, T_I64, words[k as usize]) {
@@ -1505,7 +1444,6 @@ extend Eval {
             },
             _ => {},
         }
-        // libm: a trailing `f` selects the f32 function.
         let f32suf = name.len() > 1 && name.ends_with("f") && rt == T_F32;
         let base = if f32suf {
             name.slice(0, name.len() - 1)
@@ -1557,9 +1495,7 @@ extend Eval {
         return self.stop(EV_FFI, name);
     }
 
-    // The NUL-terminated string at `p` into `out`.
     fn cstring(self: &mut Self, p: u64, out: &mut String) bool {
-        // An offset has 32 bits, so a string ends, or leaves its object, within 2^32 bytes.
         for k in 0..0x100000000u64 {
             let mut c: u8 = 0;
             if !self.byte_at(p + k, &mut c) {
@@ -1572,8 +1508,6 @@ extend Eval {
         }
         return self.stop(iri::IT_TRAP_UB_OOB, "out-of-bounds access");
     }
-
-    // ---- Vectors ----
 
     fn vec_int(self: &mut Self, f: &Frame, b: &Body, t: Inst, dst: u32) bool {
         let ptr = self.ptr_bytes;
@@ -1645,10 +1579,6 @@ extend Eval {
         return true;
     }
 
-    // ---- Vector operations ----
-
-    // A `vop`: the portable vector operation of its code over its operands' lanes, as the CTFE
-    // interpreter's lane rules define it; a lane that traps traps at the lowest lane.
     fn vop(self: &mut Self, f: &Frame, b: &Body, t: Inst, dst: u32) bool {
         let code = (t.aux & VOP_CODE) as u32;
         let sg = (t.aux & VOP_SIGNED) != 0;
@@ -1764,7 +1694,6 @@ extend Eval {
         return true;
     }
 
-    // A conversion of each lane of the vector at word `w` (type `from`) to the result's lane type.
     fn vcast(self: &mut Self, t: Inst, w: u32, from: u8, dst: u32) bool {
         let fl = lane_type(from);
         let tl = lane_type(t.ty);
@@ -1803,7 +1732,6 @@ extend Eval {
     }
 }
 
-/// The text of an outcome for a report: its kind, message and location.
 pub(package) fn outcome_text(p: &Package, o: &Outcome, out: &mut String) {
     out.format_into("kind {} \"{}\"", o.kind, o.msg.as_str());
     if o.loc.line != 0 {
@@ -1811,15 +1739,13 @@ pub(package) fn outcome_text(p: &Package, o: &Outcome, out: &mut String) {
     }
 }
 
-/// `int_fold`'s outcomes: the result, or the trap the operation raises.
 pub(package) const FOLD_OK: u8 = 0;
 pub(package) const FOLD_DIV_ZERO: u8 = 1;
 pub(package) const FOLD_OVERFLOW: u8 = 2;
 pub(package) const FOLD_SHIFT: u8 = 3;
 
-/// Integer operation `op` (`O_ADD` to `O_NOT`; `O_NEG` and `O_NOT` read `x` alone) of a scalar integer
-/// or pointer type `ty` on `x` and `y` into `out`, truncated to the type: the evaluator's arithmetic,
-/// which the optimizer folds with. FOLD_OK, or the trap it raises (and `out` unchanged).
+/// Fold scalar integer or pointer opcode `op` (`O_ADD`..`O_NOT`) on `x`, `y` truncated to `ty`.
+/// Returns `FOLD_OK` and writes `out`, or returns a `FOLD_*` trap code leaving `out` unchanged.
 pub(package) const fn int_fold(op: u8, ty: u8, ptr: u32, x: u64, y: u64, out: &mut u64) u8 {
     let bits = type_bits(ty, ptr);
     let sx = sign_extend(x, bits);
@@ -1897,8 +1823,6 @@ const fn value_words(t: u8, ptr: u32) u32 {
     return (type_bytes(t, ptr) + 7) / 8;
 }
 
-/// The f32 encoding of IEEE binary16 encoding `h`: exact; a NaN quiet, its payload's bits on top (as
-/// FCVT and VCVTPH2PS give it).
 pub(package) const fn half_to_f32_bits(h: u32) u32 {
     let s = (h & 0x8000) << 16;
     let e = h >> 10 & 0x1F;
@@ -1912,7 +1836,6 @@ pub(package) const fn half_to_f32_bits(h: u32) u32 {
     if m == 0 {
         return s;
     }
-    // A subnormal, normalized: each step moves the significand's top bit up one, at most 10 steps.
     let mut k: u32 = 0;
     let mut n = m;
     while (n & 0x400) == 0 {
@@ -1922,8 +1845,6 @@ pub(package) const fn half_to_f32_bits(h: u32) u32 {
     return s | 113 - k << 23 | (n & 0x3FF) << 13;
 }
 
-/// The IEEE binary16 encoding of f32 encoding `x`, rounded to nearest, ties to even; a NaN quiet, the top
-/// bits of its payload kept (as FCVT and VCVTPS2PH give it).
 pub(package) const fn f32_bits_to_half(x: u32) u32 {
     let s = x >> 16 & 0x8000;
     let e = (x >> 23 & 0xFF) as i32;
@@ -1931,12 +1852,10 @@ pub(package) const fn f32_bits_to_half(x: u32) u32 {
     if e == 0xFF {
         return s | ast::pick(m != 0, 0x7E00 | m >> 13 & 0x1FF, 0x7C00u32);
     }
-    // An f32 below 2^-126 lies far below half the smallest binary16 step (2^-25): zero.
     if e == 0 {
         return s;
     }
     let sig = m | 0x800000;
-    // The binary16 exponent field; at 0 or below, the result is subnormal and keeps fewer bits.
     let he = e - 127 + 15;
     let sh = if he >= 1 {
         13i32
@@ -1953,10 +1872,8 @@ pub(package) const fn f32_bits_to_half(x: u32) u32 {
         r += 1;
     }
     if he < 1 {
-        // A subnormal that rounds up to 0x400 is the smallest normal: its field bits say so.
         return s | r;
     }
-    // A significand that rounds up to 2^11 moves the exponent up one.
     let mut ef = he as u32;
     if r == 0x800 {
         r = 0x400;
@@ -1968,9 +1885,8 @@ pub(package) const fn f32_bits_to_half(x: u32) u32 {
     return s | ef << 10 | r & 0x3FF;
 }
 
-/// Integer operation `op` (`O_ADD` to `O_NOT`) on 128-bit `x` and `y` (low and high words; `O_NEG` and
-/// `O_NOT` read `x` alone): FOLD_OK and the result's words, or the trap it raises. The evaluator's
-/// arithmetic, which the optimizer folds with.
+/// Fold 128-bit integer opcode `op` (`O_ADD`..`O_NOT`) on `(xl, xh)` and `(yl, yh)`, returning
+/// `(FOLD_OK, lo, hi)` or a `FOLD_*` trap code.
 pub(package) const fn int128_fold(op: u8, xl: u64, xh: u64, yl: u64, yh: u64) (u8, u64, u64) {
     let mut rl: u64 = 0;
     let mut rh: u64 = 0;
@@ -1991,10 +1907,8 @@ pub(package) const fn int128_fold(op: u8, xl: u64, xh: u64, yl: u64, yh: u64) (u
         if signed && xh == 0x8000000000000000 && xl == 0 && yl == 0xFFFFFFFFFFFFFFFF && yh == 0xFFFFFFFFFFFFFFFF {
             return (FOLD_OVERFLOW, 0, 0);
         }
-        // Magnitudes divided; the quotient negative when the signs differ, the remainder with the dividend's.
         let (al, ah) = neg_if(xn, xl, xh);
         let (bl, bh) = neg_if(yn, yl, yh);
-        // The divisor's magnitude is 0 where the divisor is.
         if bl == 0 && bh == 0 {
             return (FOLD_DIV_ZERO, 0, 0);
         }
@@ -2045,7 +1959,6 @@ const fn mul64(x: u64, y: u64) (u64, u64) {
     return (mid << 32 | p00 & 0xFFFFFFFF, x1 * y1 + (p01 >> 32) + (p10 >> 32) + (mid >> 32));
 }
 
-// The 128-bit value `(l, h)`, negated when `neg`.
 const fn neg_if(neg: bool, l: u64, h: u64) (u64, u64) {
     if !neg {
         return (l, h);
@@ -2053,7 +1966,6 @@ const fn neg_if(neg: bool, l: u64, h: u64) (u64, u64) {
     return (0u64.wrapping_sub(l), (~h).wrapping_add((l == 0) as u64));
 }
 
-// `(l, h)` shifted by `n` (below 128) by shift operation `op`.
 const fn shift128(op: u8, l: u64, h: u64, n: u32) (u64, u64) {
     if n == 0 {
         return (l, h);
@@ -2083,7 +1995,6 @@ const fn shift128(op: u8, l: u64, h: u64, n: u32) (u64, u64) {
     return (l >> k | h << 64 - k, hi);
 }
 
-// Bit `i` of the 128-bit value of `al`, `ah` (in bit 0, with the bits above it).
 const fn bit_at(al: u64, ah: u64, i: u32) u64 {
     return if i >= 64 {
         ah >> (i - 64) as u64
@@ -2092,7 +2003,6 @@ const fn bit_at(al: u64, ah: u64, i: u32) u64 {
     };
 }
 
-// The words of a quotient and a remainder.
 struct DivWords {
     ql: u64,
     qh: u64,
@@ -2100,13 +2010,11 @@ struct DivWords {
     rh: u64,
 }
 
-// One step of `divmod128` on the words of the quotient and the remainder, at the dividend's bit `i`.
 const fn div_step(i: u32, al: u64, ah: u64, bl: u64, bh: u64, ql: u64, qh: u64, rl: u64, rh: u64) DivWords
     requires i < 128
     ensures |s| as128(s.rl, s.rh) == r_next(as128(al, ah), as128(bl, bh), as128(rl, rh), i as usize)
     ensures |s| as128(s.ql, s.qh) == q_next(as128(al, ah), as128(bl, bh), as128(rl, rh), as128(ql, qh), i as usize)
 {
-    // r = r << 1 | bit i of a.
     let b = bit_at(al, ah, i) & 1;
     let l = rl << 1 | b;
     let h = rh << 1 | rl >> 63;
@@ -2127,7 +2035,6 @@ const fn div_step(i: u32, al: u64, ah: u64, bl: u64, bh: u64, ql: u64, qh: u64, 
     return DivWords { ql: ql, qh: qh, rl: l, rh: h };
 }
 
-// The unsigned quotient and remainder of `(al, ah)` by `(bl, bh)` (not 0), one bit per step.
 const fn divmod128(al: u64, ah: u64, bl: u64, bh: u64) DivWords
     requires bl != 0 || bh != 0
     ensures |d| as128(d.rl, d.rh) < as128(bl, bh)
@@ -2150,7 +2057,6 @@ const fn divmod128(al: u64, ah: u64, bl: u64, bh: u64) DivWords
     return s;
 }
 
-// Condition `c` between the 128-bit values `(xl, xh)` and `(yl, yh)`.
 pub(package) const fn icmp128(c: u16, xl: u64, xh: u64, yl: u64, yh: u64) bool {
     if c == C_EQ || c == C_NE {
         return (xl == yl && xh == yh) == (c == C_EQ);
@@ -2170,14 +2076,11 @@ pub(package) const fn icmp128(c: u16, xl: u64, xh: u64, yl: u64, yh: u64) bool {
     return !less;
 }
 
-// Lane `k` of `bits`-bit lanes of the vector whose words start at `w`.
 const fn get_lane(vals: &Vector<u64>, w: u32, k: u32, bits: u32) u64 {
     let bit = k as u64 * bits as u64;
     return trunc_bits(vals[(w as u64 + bit / 64) as usize] >> bit % 64, bits);
 }
 
-// The high `bits` bits of the `2 * bits`-bit product of the low `bits` bits of `x` and `y`, signed when
-// `signed` (`O_MULHS`, else `O_MULHU`).
 pub(package) const fn mul_high(signed: bool, x: u64, y: u64, bits: u32) u64 {
     if signed {
         let p = sign_extend(x, bits) as i128 * sign_extend(y, bits);
@@ -2194,7 +2097,6 @@ const fn set_lane(vals: &mut Vector<u64>, w: u32, k: u32, bits: u32, v: u64) {
     vals[at] = vals[at] & ~mask | trunc_bits(v, bits) << sh;
 }
 
-/// Whether checked operation `op` (`O_ADDO`, `O_SUBO`, `O_MULO`) of `x` and `y` of type `ty` overflows.
 pub(package) const fn overflows(op: u8, ty: u8, ptr: u32, signed: bool, x: u64, y: u64) bool {
     let bits = type_bits(ty, ptr);
     if signed {
@@ -2226,7 +2128,6 @@ pub(package) const fn overflows(op: u8, ty: u8, ptr: u32, signed: bool, x: u64, 
     return r != trunc_bits(r, bits);
 }
 
-// Whether 64-bit `op` of `x` and `y` overflows.
 const fn ov64(op: u8, signed: bool, x: u64, y: u64) bool {
     if signed {
         let a = (x as i64) as i128;
@@ -2285,7 +2186,6 @@ const fn fcmp(c: u16, x: f64, y: f64) bool {
     };
 }
 
-/// Float comparison `c` of encoded `ty` (`T_F32` or `T_F64`) values `x` and `y`.
 pub(package) const fn fcmp_bits(c: u16, ty: u8, x: u64, y: u64) bool {
     return fcmp(c, to_f64(ty, x), to_f64(ty, y));
 }
@@ -2294,8 +2194,8 @@ const fn to_f64(ty: u8, w: u64) f64 {
     return ast::pick(ty == T_F32, fl::f32_from_bits(w as u32), fl::f64_from_bits(w));
 }
 
-/// A float operation on f32 rounds to f32. A NaN result is the first NaN operand quieted, else the
-/// positive quiet NaN, as LLVM folds it: the host's own NaN (x86's is negative) never shows.
+/// Fold `f32`/`f64` operation `op` with deterministic NaN canonicalization (first NaN operand
+/// quieted, else positive quiet NaN) so host NaN polarity never leaks into compiled output.
 pub(package) const fn float_op(op: u8, ty: u8, x: u64, y: u64) u64 {
     if ty == T_F32 {
         let a = fl::f32_from_bits(x as u32);
@@ -2329,8 +2229,6 @@ pub(package) const fn float_op(op: u8, ty: u8, x: u64, y: u64) u64 {
     return ast::pick(a != a, x | 0x8000000000000, ast::pick(c != c, y | 0x8000000000000, 0x7FF8000000000000u64));
 }
 
-// Integer conversion `op` (`O_SEXT`, `O_ZEXT`, `O_TRUNC`, `O_PTRTOINT`, `O_INTTOPTR`) of `x` from `from` to
-// `to`.
 pub(package) const fn int_convert(op: u8, from: u8, to: u8, ptr: u32, x: u64) u64 {
     let tb = type_bits(to, ptr);
     if op == O_SEXT {
@@ -2339,7 +2237,6 @@ pub(package) const fn int_convert(op: u8, from: u8, to: u8, ptr: u32, x: u64) u6
     return trunc_bits(x, tb);
 }
 
-// Scalar conversion `op` of `x` from `from` to `to`; false for an unchecked float conversion out of range.
 pub(package) const fn scalar_convert(op: u8, aux: u16, from: u8, to: u8, ptr: u32, x: u64, out: &mut u64) bool {
     let fb = type_bits(from, ptr);
     let tb = type_bits(to, ptr);
@@ -2361,7 +2258,6 @@ pub(package) const fn scalar_convert(op: u8, aux: u16, from: u8, to: u8, ptr: u3
         } else {
             x as f64
         };
-        // A 64-bit integer converts with one rounding, straight to f32 when that is the result.
         if to == T_F32 {
             let r: f32 = if op == O_SITOFP {
                 sign_extend(x, fb) as f32
@@ -2374,7 +2270,6 @@ pub(package) const fn scalar_convert(op: u8, aux: u16, from: u8, to: u8, ptr: u3
         }
         return true;
     }
-    // A float to an integer: truncate, saturating (NaN is 0) unless unchecked.
     let v = to_f64(from, x);
     let signed = op == O_FPTOSI;
     let lo: f64 = if signed {
@@ -2417,7 +2312,6 @@ const fn wrap_name(n: str) bool {
     return n == "sc_wadd64" || n == "sc_wsub64" || n == "sc_wmul64" || n == "sc_wshl64" || n == "sc_wshr64" || n == "sc_wsar64" || n == "sc_mulo_u64" || n == "sc_mulo_i64";
 }
 
-// The routines the evaluator models.
 struct Ic {}
 
 extend Ic {
@@ -2444,33 +2338,28 @@ extend Ic {
     const WRAP: u8 = 20;
     const BITS: u8 = 21;
     const LIBM: u8 = 22;
-    const ALIGNED: u8 = 23; // sc_lk_aligned_alloc(n, align)
-    const ACCT_ON: u8 = 24; // std::testing::bench_sys's allocation accounting switch
+    const ALIGNED: u8 = 23;
+    const ACCT_ON: u8 = 24;
     const ACCT_ENABLED: u8 = 25;
     const ACCT_SNAPSHOT: u8 = 26;
-    const INDEX_BOUNDS: u8 = 27; // __sc_index_bounds(i, n)
-    const VEC_BOUNDS: u8 = 28; // __sc_vec_bounds(w, i, n)
-    const LANE_BOUNDS: u8 = 29; // __sc_lane_bounds(lane, x, n, start)
-    const LANE_PANIC: u8 = 30; // __sc_lane_panic(lane, m)
-    const A64_CRYPTO: u8 = 31; // arm64's SHA3 and SHA512 instructions (`a64_crypto`)
+    const INDEX_BOUNDS: u8 = 27;
+    const VEC_BOUNDS: u8 = 28;
+    const LANE_BOUNDS: u8 = 29;
+    const LANE_PANIC: u8 = 30;
+    const A64_CRYPTO: u8 = 31;
 }
 
-/// Whether the evaluator runs function `name` as it models it, not its body.
 pub(package) const fn modeled(name: str) bool {
     return icode_of(name) != Ic::NONE;
 }
 
-/// Whether the inliner must keep direct calls to `name` out of line: modeled runtime, libc, and
-/// trap routines whose symbolic call name the optimizer or evaluator relies on, excluding pure
-/// wrapping integer (`Ic::WRAP`) and bit-count (`Ic::BITS`) helpers whose bodies inline into
-/// native operations.
+/// Return true if the inliner must keep direct calls to `name` out of line (modeled runtime,
+/// libc, and trap hooks whose symbol names passes rely on; excludes pure wrap/bit helpers).
 pub(package) const fn keep_call(name: str) bool {
     let c = icode_of(name);
     return c != Ic::NONE && c != Ic::WRAP && c != Ic::BITS;
 }
 
-/// Whether `name` is a modeled heap allocation routine (`malloc`, `calloc`, `realloc`, or their
-/// leak-checked/aligned wrappers; excludes `free` so destructors still inline cleanly).
 pub(package) const fn is_alloc(name: str) bool {
     let c = icode_of(name);
     return switch c {
@@ -2479,12 +2368,10 @@ pub(package) const fn is_alloc(name: str) bool {
     };
 }
 
-/// Whether `name` is a coroutine preemption or cancellation runtime hook.
 pub(package) const fn is_preempt(name: str) bool {
     return name == "__sc_preempt_check" || name == "__sc_cancel_tick";
 }
 
-/// Whether `name` is a modeled trap, panic, bounds-check, or abort routine.
 pub(package) const fn is_trap(name: str) bool {
     let c = icode_of(name);
     return switch c {
@@ -2493,7 +2380,6 @@ pub(package) const fn is_trap(name: str) bool {
     };
 }
 
-// The routine function symbol `name` names (`__sc_x_<c name>` is a C library name's alias).
 const fn icode_of(name0: str) u8 {
     let name = if name0.starts_with("__sc_x_") {
         name0.slice(7, name0.len())
@@ -2551,11 +2437,8 @@ const fn icode_of(name0: str) u8 {
 }
 
 extend Eval {
-    // The element-wise operations: comparisons and choices, integer and float lane rules, the lane
-    // count changes (halves, concatenation, narrowing) and `bitcast`.
     fn vlanes(self: &mut Self, t: Inst, c: u8, sg: bool, dsg: bool, w: &[u32; 4], ty: &[u8; 4], dst: u32) bool {
         let rule = core::simd_op(c).rule;
-        // The vector the lanes come from: the choice's first, else operand 0, else the result.
         let vt = if rule == core::SR_CHOOSE {
             ty[1]
         } else if rule == core::SR_ANY {
@@ -2568,7 +2451,6 @@ extend Eval {
         let n = lanes(vt);
         let fl = is_float(lt);
         if rule == core::SR_BITCAST {
-            // Lanes are little-endian bytes in the words: the same bits.
             for k in 0..value_words(t.ty, 8) {
                 self.vals[(dst + k) as usize] = self.vals[(w[0] + k) as usize];
             }
@@ -2604,7 +2486,6 @@ extend Eval {
             } else {
                 get_lane(&self.vals, w[0], i, lb)
             };
-            // Operand 1: a lane, or one scalar for every lane (a count).
             let c2 = if rule == core::SR_CHOOSE {
                 get_lane(&self.vals, w[2], i, lb)
             } else if ty[1] != T_NONE && is_vec(ty[1]) {
@@ -2643,7 +2524,6 @@ extend Eval {
             } else if fl {
                 r = lane_float(c, (t.aux & VOP_NUM) != 0, a, c2, c3, lt, &mut bit);
             } else if !self.lane_int(c, a, c2, lt, sg, rlt, dsg, &mut r, &mut bit) {
-                // The trap names its lane, as a lane check does.
                 let m = replace(&mut self.out.msg, format("lane {}: ", i));
                 self.out.msg.push_string(&m);
                 return false;
@@ -2660,8 +2540,6 @@ extend Eval {
         return true;
     }
 
-    // Integer lane rule `c` on lanes `a`, `c2` (bits) of `lt`, signed `sg`, into `r` (a lane of `rlt`,
-    // signed `rsg`) or the mask bit `bit`; false when the lane traps.
     fn lane_int(
         self: &mut Self,
         c: u8,
@@ -2795,12 +2673,10 @@ extend Eval {
     }
 }
 
-// Lane bits `x` of `w` bits as a value: sign-extended for a signed lane.
 const fn lane_val(x: u64, w: u32, sg: bool) i64 {
     return ast::pick(sg, sign_extend(x, w), trunc_bits(x, w) as i64);
 }
 
-// Whether `v` fits a lane of `w` bits (signed `sg`).
 const fn lane_fits(v: i64, w: u32, sg: bool) bool {
     if w >= 64 {
         return sg || v >= 0;
@@ -2808,7 +2684,6 @@ const fn lane_fits(v: i64, w: u32, sg: bool) bool {
     return ast::pick(sg, sign_extend(trunc_bits(v as u64, w), w) == v, v >= 0 && v as u64 >> w as u64 == 0);
 }
 
-// Comparison `c` (SIMD_CMP_EQ to SIMD_CMP_GE) of lanes `a`, `b` of `lt`.
 const fn lane_cmp(c: u8, a: u64, b: u64, lt: u8, sg: bool) bool {
     if is_float(lt) {
         let x = to_f64(lt, a);
@@ -2836,8 +2711,6 @@ const fn lane_cmp(c: u8, a: u64, b: u64, lt: u8, sg: bool) bool {
     };
 }
 
-// Whether casting lane `a` of `bt` (signed `bs`) to lane `d` of `rt` (signed `rs`) changed its value,
-// or `a` is a NaN (the interpreter's `lane_changed`).
 fn lane_changed(a: u64, bt: u8, bs: bool, d: u64, rt: u8, rs: bool) bool {
     let ff = is_float(bt);
     let tf = is_float(rt);
@@ -2845,7 +2718,6 @@ fn lane_changed(a: u64, bt: u8, bs: bool, d: u64, rt: u8, rs: bool) bool {
         let x = to_f64(bt, a);
         return x != x || to_f64(rt, d) != x;
     }
-    // The exact float range of the integer side: [lo, hi).
     let ib = ast::pick(ff, rt, bt);
     let isg = ast::pick(ff, rs, bs);
     let iw = type_bits(ib, 8) as i32 - ast::pick(isg, 1i32, 0);
@@ -2879,8 +2751,6 @@ fn lane_changed(a: u64, bt: u8, bs: bool, d: u64, rt: u8, rs: bool) bool {
     return !lane_fits(av, rw, rs);
 }
 
-// Float lane rule `c` on lanes `a`, `c2`, `c3` (bits) of `lt`: the result lane's bits, or a mask code's
-// lane bit in `bit` (the interpreter's `lane_float`, `fminmax` and `fsign_lane`).
 fn lane_float(c: u8, num: bool, a0: u64, c20: u64, c30: u64, lt: u8, bit: &mut bool) u64 {
     let f32l = lt == T_F32;
     let a = to_f64(lt, a0);
@@ -2897,7 +2767,6 @@ fn lane_float(c: u8, num: bool, a0: u64, c20: u64, c30: u64, lt: u8, bit: &mut b
         let lo = c == core::SIMD_MIN || c == core::SIMD_MINIMUM;
         let nan = c >= core::SIMD_MINIMUM;
         if !nan && a != a && c2 != c2 {
-            // Two NaNs: `a` with its quiet bit set (IEEE 754 minimumNumber).
             return a0 | ast::pick(f32l, 1u64 << 22, 1u64 << 51);
         }
         let pick_a = fminmax(a, c2, lo, nan);
@@ -2922,8 +2791,6 @@ fn lane_float(c: u8, num: bool, a0: u64, c20: u64, c30: u64, lt: u8, bit: &mut b
         return 0;
     }
     if c == core::SIMD_FMA && f32l {
-        // `fmaf`: the product of two f32 lanes is exact in f64, the sum's error exact (two-sum), and
-        // the sum rounded to odd keeps the one f32 rounding.
         let p = a * c2;
         let s = p + c3;
         let bb = s - p;
@@ -2949,8 +2816,6 @@ fn lane_float(c: u8, num: bool, a0: u64, c20: u64, c30: u64, lt: u8, bit: &mut b
     return from_f64(lt, r);
 }
 
-// IEEE 754-2019 minimumNumber (`min`, else maximumNumber) of `a`, `c`, or with `nan` minimum
-// (maximum): whether `a` is the kept operand.
 const fn fminmax(a: f64, c: f64, min: bool, nan: bool) bool {
     if a != a || c != c {
         return ast::pick(nan, a != a, c != c);
@@ -2961,7 +2826,6 @@ const fn fminmax(a: f64, c: f64, min: bool, nan: bool) bool {
     return fl::f64_bits(a) >> 63 != 0 == min;
 }
 
-// `x` as the bits of a lane of float type `lt` (an f32 lane rounds once).
 const fn from_f64(lt: u8, x: f64) u64 {
     if lt == T_F32 {
         return fl::f32_bits(x as f32);
@@ -2970,8 +2834,6 @@ const fn from_f64(lt: u8, x: f64) u64 {
 }
 
 extend Eval {
-    // The element of type `lt` `k` elements past address `p`, read into (`load`) or written from lane
-    // `i` of the vector at word `vw`.
     fn lane_mem(self: &mut Self, p: u64, k: u64, lt: u8, vw: u32, i: u32, load: bool) bool {
         let lb = type_bits(lt, 8);
         let at = p + k * (lb / 8) as u64;
@@ -2991,8 +2853,6 @@ extend Eval {
         return ok;
     }
 
-    // `load`, `store` and their raw forms: N elements from the slice's pointer at the checked start,
-    // or through the pointer.
     fn vmem(self: &mut Self, t: Inst, c: u8, w: &[u32; 4], ty: &[u8; 4], dst: u32) bool {
         let ptr = self.ptr_bytes;
         let raw = c == core::SIMD_LOAD_RAW || c == core::SIMD_STORE_RAW;
@@ -3000,7 +2860,6 @@ extend Eval {
         let mut p = self.vals[w[0] as usize];
         let mut start: u64 = 0;
         if !raw {
-            // Operand 0 is the slice view's address: its pointer is the first field.
             if !self.load1(p, T_PTR, &mut p) {
                 return false;
             }
@@ -3016,8 +2875,6 @@ extend Eval {
         return true;
     }
 
-    // The masked, partial and gather forms: every active lane is checked before the first access,
-    // and the lowest failing one traps; an inactive lane never touches its element.
     fn vmem_masked(self: &mut Self, t: Inst, c: u8, w: &[u32; 4], ty: &[u8; 4], dst: u32) bool {
         let ptr = self.ptr_bytes;
         let op = core::simd_op(c);
@@ -3045,7 +2902,6 @@ extend Eval {
         } else {
             0
         };
-        // The index vector of a gather or scatter.
         let iw = w[1];
         let ib = if gat {
             type_bits(lane_type(ty[1]), 8)
@@ -3102,7 +2958,6 @@ extend Eval {
                 }
             }
         }
-        // A load starts from the fallback lanes.
         if !store {
             self.copy_words(dst, vw0, value_words(t.ty, ptr));
         }
@@ -3114,7 +2969,6 @@ extend Eval {
             }
             let mut base = p;
             let at = if ptrs {
-                // Lane i's pointer: element i of the pointer array at operand 0's address.
                 if !self.load1(p + i as u64 * ptr as u64, T_PTR, &mut base) {
                     return false;
                 }
@@ -3139,8 +2993,6 @@ extend Eval {
 }
 
 extend Eval {
-    // The reductions and `dot` over the lanes of operand 0 (and 1): a left-to-right fold, the
-    // halving tree, the lowest extreme lane, or the exact-result test.
     fn vreduce(self: &mut Self, t: Inst, c: u8, sg: bool, w: &[u32; 4], ty: &[u8; 4], dst: u32) bool {
         let vt = ty[0];
         let lt = lane_type(vt);
@@ -3152,8 +3004,6 @@ extend Eval {
             return true;
         }
         if c >= core::SIMD_ARG_MIN && c <= core::SIMD_ARG_MAX_NUM {
-            // The lowest lane whose value beats every lane before it; a NaN lane never does, and -0.0
-            // is below +0.0.
             let min = c == core::SIMD_ARG_MIN || c == core::SIMD_ARG_MIN_NUM;
             let mut best = n;
             for i in 0..n {
@@ -3184,12 +3034,10 @@ extend Eval {
             self.put(dst, best);
             return true;
         }
-        // The accumulator's type: the result's (`dot` widens each product to it).
         let at = t.ty;
         let ab = type_bits(at, 8);
         let add = c == core::SIMD_REDUCE_ADD || c == core::SIMD_REDUCE_ADD_ORD || c == core::SIMD_REDUCE_ADD_TREE || c == core::SIMD_DOT;
         let mul = c == core::SIMD_REDUCE_MUL || c == core::SIMD_REDUCE_MUL_ORD || c == core::SIMD_REDUCE_MUL_TREE;
-        // Lane i as the accumulator's type: for `dot` the product, rounded or wrapped there.
         let w0 = self.vals.len() as u32;
         for i in 0..n {
             let mut a = get_lane(&self.vals, w[0], i, lb);
@@ -3209,7 +3057,6 @@ extend Eval {
         }
         let fop = ast::pick(add, O_FADD, O_FMUL);
         if c == core::SIMD_REDUCE_ADD_TREE || c == core::SIMD_REDUCE_MUL_TREE {
-            // Halves: lane i of the lower half with lane i of the upper, until one lane.
             let mut h = n / 2;
             while h != 0 {
                 for i in 0..h {
@@ -3237,7 +3084,6 @@ extend Eval {
             if ffold {
                 acc = float_op(fop, at, acc, a);
             } else if fl {
-                // min_num, max_num, minimum, maximum: the lane rule, the kept operand itself.
                 let lo = c == core::SIMD_REDUCE_MIN_NUM || c == core::SIMD_REDUCE_MINIMUM;
                 acc = ast::pick(fminmax(to_f64(at, acc), to_f64(at, a), lo, c >= core::SIMD_REDUCE_MINIMUM), acc, a);
             } else if c == core::SIMD_REDUCE_AND {
@@ -3262,8 +3108,6 @@ extend Eval {
         return true;
     }
 
-    // The index forms (`swizzle`, `shuffle`, `swizzle_or_zero`, `swizzle_oob`) and `compress`,
-    // `expand`.
     const fn vrearrange(self: &mut Self, b: &Body, t: Inst, c: u8, w: &[u32; 4], ty: &[u8; 4], dst: u32) bool {
         let rule = core::simd_op(c).rule;
         let vt = ast::pick(rule == core::SR_MASKED, ty[1], ty[0]);
@@ -3271,8 +3115,6 @@ extend Eval {
         let lb = type_bits(lt, 8);
         let n = lanes(vt);
         if rule == core::SR_MASKED {
-            // compress: the active lanes of v from position 0; expand: active lane i takes the next
-            // packed lane. The rest come from `fill`.
             for i in 0..n {
                 let x = get_lane(&self.vals, w[2], i, lb);
                 set_lane(&mut self.vals, dst, i, lb, x);
@@ -3323,7 +3165,6 @@ extend Eval {
             } else if (c == core::SIMD_SHUFFLE || c == core::SIMD_SWIZZLE2_ZERO) && k < 2 * n as u64 {
                 get_lane(&self.vals, w[1], (k - n as u64) as u32, lb)
             } else if c == core::SIMD_SHUFFLE {
-                // Of three vectors (`lir::loops`' groups of every third element).
                 get_lane(&self.vals, w[2], (k - 2 * n as u64) as u32, lb)
             } else {
                 0
@@ -3337,9 +3178,6 @@ extend Eval {
     }
 }
 
-// Whether the exact sum (`add`) or product of the `n` integer lanes of `lb` bits (signed `sg`) at
-// word `w` fits their type. The sum runs in 128 bits (`hi`:`lo`); a product with no zero lane only
-// grows in magnitude, so one past 64 bits never fits.
 const fn exact_fits(add: bool, vals: &Vector<u64>, w: u32, n: u32, lb: u32, sg: bool) bool {
     let mut lo: u64 = ast::pick(add, 0u64, 1);
     let mut hi: i64 = 0;
@@ -3376,7 +3214,6 @@ const fn exact_fits(add: bool, vals: &Vector<u64>, w: u32, n: u32, lb: u32, sg: 
 }
 
 extend Eval {
-    // Count one malloc-family call of `n` bytes when the accounting is on.
     const fn count_alloc(self: &mut Self, n: u64) {
         if self.acct_on {
             self.acct_calls += 1;
@@ -3385,7 +3222,6 @@ extend Eval {
     }
 }
 
-// `float_op`: a NaN with its quiet bit set is a NaN, the result `float_op` gives for a NaN operand.
 lemma quiet_holds(v: f64, u: f32)
     requires v != v && u != u
     ensures f64::from_bits(v.to_bits() | 0x8000000000000) != f64::from_bits(v.to_bits() | 0x8000000000000)
@@ -3394,24 +3230,18 @@ lemma quiet_holds(v: f64, u: f32)
     ensures f32::from_bits(0x7FC00000) != f32::from_bits(0x7FC00000)
 {}
 
-// ---- The 128-bit arithmetic, proved ----
-
-// A 64-bit word's split at bit 32.
 lemma split32(v: u64)
     ensures v as int == (v >> 32) as int * 4294967296 + (v & 0xFFFFFFFF) as int
 {}
-// The schoolbook product of two numbers of two 32-bit digits.
 lemma expand(x1: int, x0: int, y1: int, y0: int)
     ensures (x1 * 4294967296 + x0) * (y1 * 4294967296 + y0) == x1 * y1 * 18446744073709551616 + (x0 * y1 + x1 * y0) * 4294967296 + x0 * y0
 {}
 
-// The carries of the middle digits: the low word and the high word of the sum.
 lemma carries(a: int, ph0: int, pl0: int, ph1: int, pl1: int, ph2: int, pl2: int, mh: int, ml: int)
     requires ph0 + pl1 + pl2 == mh * 4294967296 + ml
     ensures (a + ph1 + ph2 + mh) * 18446744073709551616 + (ml * 4294967296 + pl0) == a * 18446744073709551616 + (ph1 * 4294967296 + pl1 + (ph2 * 4294967296 + pl2)) * 4294967296 + (ph0 * 4294967296 + pl0)
 {}
 
-// The words of the product of `x` and `y`: `x * y == hi * 2^64 + lo`.
 lemma mul64_value(x: u64, y: u64)
     ensures x as int * y as int == mul64(x, y).1 as int * 18446744073709551616 + mul64(x, y).0 as int
 {
@@ -3442,7 +3272,6 @@ lemma mul64_value(x: u64, y: u64)
     );
 }
 
-// `mul64`, by 32-bit halves: the product's low word and its high word, `mul_high`'s 64-bit form.
 pub(package) lemma mul64_holds(x: u64, y: u64)
     ensures mul64(x, y).0 == x.wrapping_mul(y)
     ensures mul64(x, y).1 == mul_high(false, x, y, 64)
@@ -3450,7 +3279,6 @@ pub(package) lemma mul64_holds(x: u64, y: u64)
     mul64_value(x, y);
 }
 
-// The 128-bit value of words `l` and `h`, unsigned and signed.
 spec fn v128(l: u64, h: u64) int {
     return h as int * 18446744073709551616 + l as int;
 }
@@ -3459,12 +3287,10 @@ spec fn s128(l: u64, h: u64) int {
     return (h as i64) as int * 18446744073709551616 + l as int;
 }
 
-// 2^128.
 spec fn m128() int {
     return 340282366920938463463374607431768211456;
 }
 
-// The words of `int128_fold`'s result.
 spec fn f_lo(op: u8, xl: u64, xh: u64, yl: u64, yh: u64) u64 {
     let (_, l, _) = int128_fold(op, xl, xh, yl, yh);
     return l;
@@ -3475,7 +3301,6 @@ spec fn f_hi(op: u8, xl: u64, xh: u64, yl: u64, yh: u64) u64 {
     return h;
 }
 
-// A word sum and its carry; a word difference and its borrow.
 lemma carry64(a: u64, b: u64)
     ensures a.wrapping_add(b) as int + if a.wrapping_add(b) < a {
         18446744073709551616
@@ -3489,7 +3314,6 @@ lemma carry64(a: u64, b: u64)
     }
 {}
 
-// `int128_fold`'s sum and difference: the 128-bit result modulo 2^128.
 lemma add128_holds(xl: u64, xh: u64, yl: u64, yh: u64)
     ensures v128(f_lo(O_ADD, xl, xh, yl, yh), f_hi(O_ADD, xl, xh, yl, yh)) == v128(xl, xh) + v128(yl, yh) || v128(
         f_lo(O_ADD, xl, xh, yl, yh),
@@ -3512,20 +3336,17 @@ lemma sub128_holds(xl: u64, xh: u64, yl: u64, yh: u64)
     carry64(xh.wrapping_sub(yh), (xl < yl) as u64);
 }
 
-// A wrapped word product and sum: the exact value less its multiple of 2^64.
 lemma wrap64(a: u64, b: u64)
     ensures a.wrapping_mul(b) as int == a as int * b as int - a as int * b as int / 18446744073709551616 * 18446744073709551616
     ensures a.wrapping_add(b) as int == a as int + b as int - (a as int + b as int) / 18446744073709551616 * 18446744073709551616
 {}
 
-// The words of a product of two 128-bit values, as the product less the multiple `k` of 2^128.
 lemma mul_digits(xl: int, xh: int, yl: int, yh: int, pl: int, ph: int, rh: int, w: int)
     requires xl * yl == ph * 18446744073709551616 + pl
     requires rh == ph + xl * yh + xh * yl - w * 18446744073709551616
     ensures (xh * 18446744073709551616 + xl) * (yh * 18446744073709551616 + yl) - (rh * 18446744073709551616 + pl) == (xh * yh + w) * m128()
 {}
 
-// `int128_fold`'s product: the 128-bit product modulo 2^128.
 lemma mul128_holds(xl: u64, xh: u64, yl: u64, yh: u64)
     ensures v128(f_lo(O_MUL, xl, xh, yl, yh), f_hi(O_MUL, xl, xh, yl, yh)) == v128(xl, xh) * v128(yl, yh) % m128()
 {
@@ -3545,7 +3366,6 @@ lemma mul128_holds(xl: u64, xh: u64, yl: u64, yh: u64)
     arith::mod_unique(v128(xl, xh) * v128(yl, yh), xh as int * yh as int + w, v128(pl, s1.wrapping_add(b)), m128());
 }
 
-// The words of `neg_if`'s negation.
 spec fn n_lo(l: u64, h: u64) u64 {
     let (a, _) = neg_if(true, l, h);
     return a;
@@ -3556,7 +3376,6 @@ spec fn n_hi(l: u64, h: u64) u64 {
     return b;
 }
 
-// `neg_if`'s negation, and `int128_fold`'s: 2^128 less the value (0 for 0).
 lemma neg128_holds(l: u64, h: u64)
     ensures v128(n_lo(l, h), n_hi(l, h)) == if v128(l, h) == 0 {
         0
@@ -3578,7 +3397,6 @@ lemma neg128_holds(l: u64, h: u64)
     }
 }
 
-// Two-digit numbers in base 2^64 compare by their high digits, then their low ones.
 lemma digits_order(a: int, b: int, l1: int, l2: int)
     requires l1 >= 0 && l1 < 18446744073709551616 && l2 >= 0 && l2 < 18446744073709551616
     ensures a * 18446744073709551616 + l1 < b * 18446744073709551616 + l2 == (a < b || a == b && l1 < l2)
@@ -3592,7 +3410,6 @@ lemma digits_order(a: int, b: int, l1: int, l2: int)
     }
 }
 
-// Two pairs of words are equal where their values are.
 lemma words_eq(xl: u64, xh: u64, yl: u64, yh: u64)
     ensures v128(xl, xh) == v128(yl, yh) == (xl == yl && xh == yh)
     ensures s128(xl, xh) == s128(yl, yh) == (xl == yl && xh == yh)
@@ -3602,7 +3419,6 @@ lemma words_eq(xl: u64, xh: u64, yl: u64, yh: u64)
     assert (xh as i64) as int == (yh as i64) as int == (xh == yh) by {};
 }
 
-// `icmp128`: the order of the 128-bit values, unsigned and signed.
 lemma icmp128_holds(xl: u64, xh: u64, yl: u64, yh: u64)
     ensures icmp128(C_EQ, xl, xh, yl, yh) == (v128(xl, xh) == v128(yl, yh))
     ensures icmp128(C_ULT, xl, xh, yl, yh) == v128(xl, xh) < v128(yl, yh) && icmp128(C_ULE, xl, xh, yl, yh) == v128(
@@ -3632,13 +3448,10 @@ lemma icmp128_holds(xl: u64, xh: u64, yl: u64, yh: u64)
     assert (xh as i64) as int == (yh as i64) as int == (xh == yh) by {};
 }
 
-// The words as one 128-bit integer.
 const fn as128(l: u64, h: u64) u128 {
     return h as u128 << 64usize | l;
 }
 
-// An arithmetic shift of a 128-bit value: its logical shift, with the bits shifted in set when the value
-// is negative.
 lemma ashr128_fill(v: u128, n: usize)
     requires n < 128
     ensures (v as i128 >> n) as u128 == (v >> n | if v >> 127usize != 0 {
@@ -3648,13 +3461,11 @@ lemma ashr128_fill(v: u128, n: usize)
     })
 {}
 
-// A shift by `64 - k` (`k` 1 to 63) is one by 1, then one by `63 - k`.
 lemma cross64(l: u64, h: u64, k: u64)
     requires k >= 1 && k < 64
     ensures l >> 64 - k == l >> 1 >> 63 - k && h << 64 - k == h << 1 << 63 - k
 {}
 
-// The words of `shift128`'s result.
 spec fn sh_lo(op: u8, l: u64, h: u64, n: u32) u64 {
     let (a, _) = shift128(op, l, h, n);
     return a;
@@ -3665,8 +3476,6 @@ spec fn sh_hi(op: u8, l: u64, h: u64, n: u32) u64 {
     return b;
 }
 
-// `shift128`: the 128-bit shifts of the words' value (an arithmetic shift as `i128`'s), below 64 and from
-// 64.
 lemma shift128_in(l: u64, h: u64, n: u32)
     requires n < 64
     ensures as128(sh_lo(O_SHL, l, h, n), sh_hi(O_SHL, l, h, n)) == as128(l, h) << n as usize
@@ -3688,7 +3497,6 @@ lemma shift128_past(l: u64, h: u64, n: u32)
     ashr_past(l, h, n);
 }
 
-// The arithmetic shifts apart: their 128-bit constants make a proof's numbers wide, the others' stay narrow.
 lemma ashr_in(l: u64, h: u64, n: u32)
     requires n < 64
     ensures as128(sh_lo(O_ASHR, l, h, n), sh_hi(O_ASHR, l, h, n)) == (as128(l, h) as i128 >> n as usize) as u128
@@ -3712,9 +3520,6 @@ lemma ashr_past(l: u64, h: u64, n: u32)
     }) by {};
 }
 
-// ---- The long division ----
-
-// `x >> s`, 0 from 128 on.
 spec fn sh(x: u128, s: usize) u128 {
     return if s >= 128 {
         0u128
@@ -3723,7 +3528,6 @@ spec fn sh(x: u128, s: usize) u128 {
     };
 }
 
-// Whether the bits of `x` below `s` are 0.
 spec fn lowz(x: u128, s: usize) bool {
     return if s >= 128 {
         x == 0
@@ -3736,7 +3540,6 @@ lemma low_bit(x: u128)
     ensures (x >> 1usize << 1usize | x & 1) == x
 {}
 
-// The dividend's bits from `i` on: those from `i + 1` on, then bit `i`.
 lemma prefix_bits(a: u128, i: usize)
     requires i < 128
     ensures sh(a, i) == (sh(a, i + 1) << 1usize | a >> i & 1)
@@ -3749,7 +3552,6 @@ lemma prefix_bits(a: u128, i: usize)
     }
 }
 
-// The quotient's bits from `i` on, with bit `i` set or not.
 lemma quotient_bits(q: u128, i: usize)
     requires i < 128 && lowz(q, i + 1)
     ensures sh(q | 1u128 << i, i) == (sh(q, i + 1) << 1usize | 1)
@@ -3783,8 +3585,6 @@ lemma twice(x: u128, b: u128)
     assert (x << 1usize | b) == x * 2 + b by {};
 }
 
-// One step on the values: the remainder doubled, with the dividend's bit `i`, less the divisor where it
-// holds it, and then the quotient's bit `i` set.
 spec fn r_next(a: u128, b: u128, r: u128, i: usize) u128
     requires i < 128
 {
@@ -3806,8 +3606,6 @@ spec fn q_next(a: u128, b: u128, r: u128, q: u128, i: usize) u128
     };
 }
 
-// The step keeps the invariant: `r < b`, and `r + b * q'` is the dividend's bits from `i` on, with `q'` the
-// quotient's bits from `i` on, those below 0.
 lemma step_holds(a: u128, b: u128, r: u128, q: u128, i: usize)
     requires i < 128 && b != 0 && r < b && lowz(q, i + 1)
     requires r as int + b as int * sh(q, i + 1) as int == sh(a, i + 1) as int
@@ -3835,7 +3633,6 @@ lemma step_holds(a: u128, b: u128, r: u128, q: u128, i: usize)
     }
 }
 
-// The word forms of the step, on the values.
 lemma div_bit_words(al: u64, ah: u64, i: u32)
     requires i < 128
     ensures (bit_at(al, ah, i) & 1) as u128 == (as128(al, ah) >> i as usize & 1)
@@ -3870,7 +3667,6 @@ lemma words_nonzero(l: u64, h: u64)
     ensures as128(l, h) > 0 && as128(0, 0) == 0
 {}
 
-// `int128_fold`'s unsigned quotient and remainder: the 128-bit `/` and `%`.
 lemma udiv128_holds(xl: u64, xh: u64, yl: u64, yh: u64)
     requires yl != 0 || yh != 0
     ensures as128(f_lo(O_UDIV, xl, xh, yl, yh), f_hi(O_UDIV, xl, xh, yl, yh)) == as128(xl, xh) / as128(yl, yh)
@@ -3883,7 +3679,6 @@ lemma udiv128_holds(xl: u64, xh: u64, yl: u64, yh: u64)
     assert as128(f_lo(O_UREM, xl, xh, yl, yh), f_hi(O_UREM, xl, xh, yl, yh)) == as128(d.rl, d.rh) by {};
 }
 
-// The words' value as an integer, unsigned and signed.
 lemma as128_value(l: u64, h: u64)
     ensures as128(l, h) as int == v128(l, h)
     ensures (as128(l, h) as i128) as int == s128(l, h)
@@ -3906,7 +3701,6 @@ lemma as128_value(l: u64, h: u64)
     }
 }
 
-// The words of `neg_if`'s result.
 spec fn ng_lo(neg: bool, l: u64, h: u64) u64 {
     let (a, _) = neg_if(neg, l, h);
     return a;
@@ -3917,7 +3711,6 @@ spec fn ng_hi(neg: bool, l: u64, h: u64) u64 {
     return b;
 }
 
-// The magnitude of the signed value of `l`, `h`: its words negated where it is negative.
 lemma magnitude(l: u64, h: u64)
     ensures as128(ng_lo(h >> 63 != 0, l, h), ng_hi(h >> 63 != 0, l, h)) as int == if (as128(l, h) as i128) as int < 0 {
         -((as128(l, h) as i128) as int)
@@ -3935,8 +3728,6 @@ lemma magnitude(l: u64, h: u64)
     }
 }
 
-// The truncated quotient and remainder of `x` by `y` (not 0) are the only `q`, `r` with `x == q * y + r`,
-// `|r| < |y|` and `r` 0 or of `x`'s sign.
 lemma trunc_unique(x: int, y: int, q: int, r: int)
     requires y != 0 && x == q * y + r
     requires r == 0 || r > 0 == x > 0
@@ -3970,8 +3761,6 @@ lemma trunc_unique(x: int, y: int, q: int, r: int)
     }
 }
 
-// A magnitude below 2^127 (2^127 itself for the quotient of the least value by 1) negated or not, read
-// as `i128`.
 lemma signed_words(neg: bool, l: u64, h: u64)
     requires as128(l, h) as int < 170141183460469231731687303715884105728 || neg && as128(l, h) as int == 170141183460469231731687303715884105728
     ensures (as128(ng_lo(neg, l, h), ng_hi(neg, l, h)) as i128) as int == if neg {
@@ -3990,8 +3779,6 @@ lemma signed_words(neg: bool, l: u64, h: u64)
     }
 }
 
-// Truncated division from that of the magnitudes: `a` and `b` of `x` and `y`, `q` and `r` their quotient
-// and remainder. The quotient's sign is the product's of the signs, the remainder's the dividend's.
 lemma signed_division(x: int, y: int, b: int, q: int, r: int)
     requires y != 0 && b == if y < 0 {
         -y
@@ -4032,8 +3819,6 @@ lemma signed_division(x: int, y: int, b: int, q: int, r: int)
     );
 }
 
-// The words `int128_fold` gives a signed quotient and remainder: the magnitudes' (`divmod128`) negated
-// where the signs say.
 lemma sdiv_words(xl: u64, xh: u64, yl: u64, yh: u64)
     requires ng_lo(yh >> 63 != 0, yl, yh) != 0 || ng_hi(yh >> 63 != 0, yl, yh) != 0
     requires !(xh == 0x8000000000000000 && xl == 0 && yl == 0xFFFFFFFFFFFFFFFF && yh == 0xFFFFFFFFFFFFFFFF)
@@ -4099,7 +3884,6 @@ lemma sdiv_words(xl: u64, xh: u64, yl: u64, yh: u64)
     )
 {}
 
-// A quotient of a magnitude of at most 2^127 is below 2^127, but for 2^127 by 1.
 lemma quotient_bound(a: int, b: int, q: int, r: int)
     requires 0 <= a && a <= 170141183460469231731687303715884105728 && b >= 1 && 0 <= r && r < b && q >= 0
     requires a == r + b * q
@@ -4111,8 +3895,6 @@ lemma quotient_bound(a: int, b: int, q: int, r: int)
     }
 }
 
-// The signed quotient and remainder from the magnitudes' (`ql`, `qh`, `rl`, `rh`, as `divmod128` gives
-// them), negated where the signs say.
 lemma sdiv_value(xl: u64, xh: u64, yl: u64, yh: u64, ql: u64, qh: u64, rl: u64, rh: u64)
     requires yl != 0 || yh != 0
     requires !(xh == 0x8000000000000000 && xl == 0 && yl == 0xFFFFFFFFFFFFFFFF && yh == 0xFFFFFFFFFFFFFFFF)
@@ -4150,8 +3932,6 @@ lemma sdiv_value(xl: u64, xh: u64, yl: u64, yh: u64, ql: u64, qh: u64, rl: u64, 
     signed_words(xn, rl, rh);
 }
 
-// `int128_fold`'s signed quotient and remainder: `i128`'s `/` and `%` (truncated toward zero), the least
-// value by -1 excluded (`FOLD_OVERFLOW`).
 lemma sdiv128_holds(xl: u64, xh: u64, yl: u64, yh: u64)
     requires yl != 0 || yh != 0
     requires !(xh == 0x8000000000000000 && xl == 0 && yl == 0xFFFFFFFFFFFFFFFF && yh == 0xFFFFFFFFFFFFFFFF)
@@ -4177,10 +3957,6 @@ lemma sdiv128_holds(xl: u64, xh: u64, yl: u64, yh: u64)
     sdiv_value(xl, xh, yl, yh, d.ql, d.qh, d.rl, d.rh);
 }
 
-// ---- Binary16, checked overflow, mul_high, fcmp and int_fold proved ----
-
-// Every binary16 encoding round-trips through `half_to_f32_bits` and `f32_bits_to_half` when not NaN,
-// preserves its sign bit, ±0 and ±inf, and quiets every NaN.
 @prove_exhaustive
 lemma half_roundtrip_holds(h: u16)
     ensures half_to_f32_bits(h) >> 31 == h as u32 >> 15
@@ -4190,7 +3966,6 @@ lemma half_roundtrip_holds(h: u16)
     ) & 0x7E00) == 0x7E00
 {}
 
-// `ov64` equals exact out-of-range checks in unbounded `int` for signed and unsigned 64-bit ops.
 lemma ov64_holds(x: u64, y: u64)
     ensures ov64(O_ADDO, false, x, y) == x as int + y as int > u64::MAX as int
     ensures ov64(O_SUBO, false, x, y) == x as int < y as int
@@ -4200,7 +3975,6 @@ lemma ov64_holds(x: u64, y: u64)
     ensures ov64(O_MULO, true, x, y) == ((x as i64) as int * (y as i64) as int < i64::MIN as int || (x as i64) as int * (y as i64) as int > i64::MAX as int)
 {}
 
-// `overflows` on unsigned `O_ADDO`, `O_SUBO`, `O_MULO` at each integer width against exact `int`.
 lemma overflows_u_8(x: u64, y: u64)
     requires x <= 0xFF && y <= 0xFF
     ensures overflows(O_ADDO, T_I8, 8, false, x, y) == x as int + y as int > 0xFF
@@ -4230,7 +4004,6 @@ lemma overflows_u_64(x: u64, y: u64)
     ov64_holds(x, y);
 }
 
-// `sign_extend(r, bits) != r` iff `r` lies outside the signed `bits`-bit range.
 lemma sign_extend_range(r: i64, bits: u32, lo: i64, hi: i64)
     requires bits == 8 && lo == -128 && hi == 127 || bits == 16 && lo == -32768 && hi == 32767 || bits == 32 && lo == -2147483648 && hi == 2147483647
     ensures r != sign_extend(r as u64, bits) == (r < lo || r > hi)
@@ -4238,7 +4011,6 @@ lemma sign_extend_range(r: i64, bits: u32, lo: i64, hi: i64)
     if bits == 8 {} else if bits == 16 {} else {}
 }
 
-// Signed `i64` arithmetic on 32-bit values never wraps.
 lemma i64_arith_exact(a: i64, c: i64)
     requires a >= -2147483648 && a <= 2147483647 && c >= -2147483648 && c <= 2147483647
     ensures a.wrapping_add(c) as int == a as int + c as int
@@ -4246,7 +4018,6 @@ lemma i64_arith_exact(a: i64, c: i64)
     ensures a.wrapping_mul(c) as int == a as int * c as int
 {}
 
-// `overflows` on signed `O_ADDO`, `O_SUBO`, `O_MULO` at each integer width against exact `int`.
 lemma overflows_s_8(x: u64, y: u64)
     requires x <= 0xFF && y <= 0xFF
     ensures overflows(O_ADDO, T_I8, 8, true, x, y) == (sign_extend(x, 8) as int + sign_extend(y, 8) as int < -128 || sign_extend(
@@ -4324,7 +4095,6 @@ lemma overflows_s_64(x: u64, y: u64)
     ov64_holds(x, y);
 }
 
-// `mul_high` unsigned equals floor((x * y) / 2^bits) for 8, 16, 32 and 64 bits.
 lemma mul_high_u_8(x: u64, y: u64)
     requires x <= 0xFF && y <= 0xFF
     ensures mul_high(false, x, y, 8) as int == x as int * y as int / 256
@@ -4347,7 +4117,6 @@ lemma mul_high_u_64(x: u64, y: u64)
     mul64_value(x, y);
 }
 
-// `fcmp` IEEE-754 laws: NaN ordering, negation duality, and symmetry.
 lemma fcmp_laws(x: f64, y: f64)
     ensures !(x != x || y != y) || !fcmp(C_OEQ, x, y) && !fcmp(C_ONE, x, y) && !fcmp(C_OLT, x, y) && !fcmp(C_OLE, x, y) && !fcmp(
         C_OGT,
@@ -4374,7 +4143,6 @@ spec fn fold_val(op: u8, ty: u8, x: u64, y: u64) u64 {
     return r;
 }
 
-// `int_fold` trap conditions and division-remainder identity.
 lemma int_fold_laws(ty: u8, x: u64, y: u64)
     requires ty >= T_I8 && ty <= T_I64
     requires x == trunc_bits(x, type_bits(ty, 8)) && y == trunc_bits(y, type_bits(ty, 8))

@@ -1,93 +1,109 @@
-// NUMA-aware topology queries, node-local allocation, thread pinning, and parallel first-touch memory ops.
-
+// NUMA topology queries, node-local memory placement, thread affinity, and parallel first-touch ops.
+// Exposes owned [`NumaBuffer`] and per-node [`Replicated`] tables alongside low-level policy
+// allocators and non-temporal streaming copy/fill routines. Falls back cleanly to single-node
+// behavior on UMA targets.
 import string as cstring;
 import std::mem::volatile as vol;
 import std::parallel::data as pdata;
 import std::platform::numa as pnuma;
 
-// Chunk size for parallel copy/fill: 64 KiB ensures every worker touches distinct OS pages (4 KiB / 16 KiB)
-// for NUMA first-touch locality without false sharing.
+// 64 KiB chunks keep workers on disjoint OS pages (4 KiB / 16 KiB) for NUMA first-touch locality.
 const PAR_CHUNK_BYTES: usize = 65536;
-// Above 512 KiB on discrete-memory / multi-socket NUMA platforms, stream via `write_nontemporal` + `sfence`
-// to avoid RFO cache-line reads. On Apple Silicon (`macos | ios`), unified-memory `memcpy`/`memset`
-// (`stp` + `dc zva`) outperforms `stnp`.
+// Above 512 KiB on discrete-memory targets, non-temporal stores avoid RFO cache-line reads;
+// disabled by default on Apple Silicon unified memory where stp + dc zva is faster than stnp.
 const NT_STREAM_THRESHOLD: usize = 524288;
 @platform(macos | ios)
 const NT_STREAM_AUTO: bool = false;
 @platform(linux | android | windows | wasm)
 const NT_STREAM_AUTO: bool = true;
 
-/// NUMA page placement policy (`Default`, `Preferred(node)`, `Bind(node)`, `Interleave(node_mask)`).
+/// NUMA page placement policy (`Default`, `Preferred(node)`, `Bind(node)`, `Interleave(mask)`).
 pub type MemPolicy = pnuma::MemPolicy;
 
-/// Number of online NUMA nodes (always at least 1; 1 on UMA platforms).
+/// Return the number of online NUMA nodes (always `>= 1`; `1` on UMA platforms).
 pub fn node_count() usize {
     return pnuma::node_count();
 }
 
-/// NUMA node backing the page containing `ptr`, or `-1` if unknown or `ptr == null`.
+/// Return the NUMA node backing the page containing `ptr`, or `-1` if unknown or `ptr == null`.
 pub fn node_of(ptr: *const void) i32 {
     return pnuma::node_of(ptr);
 }
 
-/// Logical CPU index currently running the calling thread (advisory).
+/// Return the advisory logical CPU index currently running the calling thread.
 pub fn current_cpu() i32 {
     return pnuma::current_cpu();
 }
 
-/// NUMA node currently running the calling thread (`0` on UMA platforms).
+/// Return the NUMA node currently executing the calling thread (`0` on UMA platforms).
 pub fn current_node() usize {
     return pnuma::current_node();
 }
 
 /// Pin the calling OS thread to the CPUs of NUMA `node`.
-/// Returns `false` if `SC_NUMA_NO_AFFINITY=1`, `node >= node_count()`, or the OS refuses affinity.
+///
+/// Errors: returns `false` if `SC_NUMA_NO_AFFINITY=1`, `node >= node_count()`, or the OS refuses affinity.
 pub fn pin_thread_to_node(node: usize) bool {
     return pnuma::pin_thread_to_node(node);
 }
 
-/// Pin the calling OS thread to a single logical `cpu`.
-/// Returns `false` if `SC_NUMA_NO_AFFINITY=1`, `cpu` is out of range, or the OS lacks hard pinning.
+/// Pin the calling OS thread to logical CPU `cpu`.
+///
+/// Errors: returns `false` if `SC_NUMA_NO_AFFINITY=1`, `cpu` is out of range, or the OS lacks hard pinning.
 pub fn pin_thread_to_cpu(cpu: usize) bool {
     return pnuma::pin_thread_to_cpu(cpu);
 }
 
-/// Pin the calling OS thread to the logical CPUs selected by `mask` (bit `c % 64` of `mask[c / 64]`).
+/// Pin the calling OS thread to the CPUs selected by `mask` (bit `c % 64` of `mask[c / 64]`).
 pub fn pin_thread_to_cpus(mask: []u64) bool {
     return pnuma::pin_thread_to_cpus(mask);
 }
 
-/// Apply NUMA placement `policy` to the mapped range `[ptr, ptr + len)` (`mbind` on Linux).
+/// Apply NUMA placement `policy` to mapped memory `[ptr, ptr + len)` (`mbind` on Linux).
+///
+/// Safety: `[ptr, ptr + len)` must refer to a valid mapped address range.
 pub unsafe fn set_memory_policy(ptr: *mut void, len: usize, policy: MemPolicy) bool {
     return pnuma::set_memory_policy(ptr, len, policy);
 }
 
-/// Allocate `bytes` aligned to `align` using NUMA placement `policy` (free with `free_with_policy`).
+/// Allocate `bytes` aligned to `align` under NUMA placement `policy`.
+///
+/// Safety: `align` must be a non-zero power of two; free the returned non-null pointer with
+/// [`free_with_policy`] using the exact same `(bytes, align)`.
 pub unsafe fn alloc_with_policy(policy: MemPolicy, bytes: usize, align: usize) *mut u8 {
     return pnuma::alloc_with_policy(policy, bytes, align);
 }
 
-/// Release memory previously returned by `alloc_with_policy` with the exact same `(bytes, align)`.
+/// Release memory previously returned by [`alloc_with_policy`].
+///
+/// Safety: `ptr` must have been returned by [`alloc_with_policy`] with the exact same `(bytes, align)`
+/// and must not be freed again or accessed afterward.
 pub unsafe fn free_with_policy(ptr: *mut u8, bytes: usize, align: usize) {
     pnuma::free_with_policy(ptr, bytes, align);
 }
 
-/// Allocate `bytes` aligned to `align` bound to NUMA `node` (must be freed with `free_on_node`).
+/// Allocate `bytes` aligned to `align` bound to NUMA `node`.
+///
+/// Safety: `align` must be a non-zero power of two; free the returned non-null pointer with
+/// [`free_on_node`] using the exact same `(bytes, align)`.
 pub unsafe fn alloc_on_node(node: usize, bytes: usize, align: usize) *mut u8 {
     return pnuma::alloc_on_node(node, bytes, align);
 }
 
-/// Release memory previously returned by `alloc_on_node` with the exact same `(bytes, align)`.
+/// Release memory previously returned by [`alloc_on_node`].
+///
+/// Safety: `ptr` must have been returned by [`alloc_on_node`] with the exact same `(bytes, align)`
+/// and must not be freed again or accessed afterward.
 pub unsafe fn free_on_node(ptr: *mut u8, bytes: usize, align: usize) {
     pnuma::free_on_node(ptr, bytes, align);
 }
 
-/// Parse a Linux sysfs node/CPU range string (e.g. `"0-3,8-11"`) into a bitset; returns `max_id + 1`.
+/// Parse a Linux sysfs node or CPU range string (such as `"0-3,8-11"`) into `bits`, returning `max_id + 1`.
 pub const fn parse_sysfs_list(text: str, bits: []mut u64) usize {
     return pnuma::parse_sysfs_list(text, bits);
 }
 
-/// Owning contiguous buffer of `T` allocated with a NUMA placement policy.
+/// Owning contiguous buffer of `T` allocated under a [`MemPolicy`] and released on drop.
 @no_const
 pub struct NumaBuffer<T> {
     ptr: *mut T,
@@ -96,6 +112,7 @@ pub struct NumaBuffer<T> {
     mem_policy: MemPolicy,
 }
 
+// Safety: `NumaBuffer<T>` exclusively owns its backing allocation of `T`.
 unsafe extend<T: Send> NumaBuffer<T> as Send {}
 unsafe extend<T: Sync> NumaBuffer<T> as Sync {}
 
@@ -111,7 +128,9 @@ extend<T> NumaBuffer<T> as Free {
 }
 
 extend<T: Copy> NumaBuffer<T> {
-    /// Allocate `len` elements with placement `policy` and fill each slot with `val`.
+    /// Allocate `len` elements under `policy` and initialize every slot to `val`.
+    ///
+    /// Panics: allocation fails.
     pub fn new_with_policy(policy: MemPolicy, len: usize, val: T) NumaBuffer<T> {
         let node = switch policy {
             Bind(n) => n,
@@ -133,71 +152,89 @@ extend<T: Copy> NumaBuffer<T> {
         return NumaBuffer::<T> { ptr: ptr, len: len, node_id: node, mem_policy: policy };
     }
 
-    /// Allocate `len` elements bound to NUMA `node` and fill each slot with `val`.
+    /// Allocate `len` elements bound to NUMA `node` and initialize every slot to `val`.
+    ///
+    /// Panics: allocation fails.
     pub fn new_filled(node: usize, len: usize, val: T) NumaBuffer<T> {
         return NumaBuffer::<T>::new_with_policy(MemPolicy::Bind(node), len, val);
     }
 }
 
 extend<T: Copy + Default> NumaBuffer<T> {
-    /// Allocate `len` elements with placement `policy`, initialized with `T::default()`.
+    /// Allocate `len` elements under `policy`, initialized with `T::default()`.
+    ///
+    /// Panics: allocation fails.
     pub fn new_zeroed_with_policy(policy: MemPolicy, len: usize) NumaBuffer<T> {
         return NumaBuffer::<T>::new_with_policy(policy, len, T::default());
     }
 
     /// Allocate `len` elements bound to NUMA `node`, initialized with `T::default()`.
+    ///
+    /// Panics: allocation fails.
     pub fn new_zeroed(node: usize, len: usize) NumaBuffer<T> {
         return NumaBuffer::<T>::new_filled(node, len, T::default());
     }
 }
 
 extend<T> NumaBuffer<T> {
+    /// Return the number of elements in the buffer.
     pub fn len(self: &Self) usize {
         return self.len;
     }
 
+    /// Return `true` when the buffer holds zero elements.
     pub fn is_empty(self: &Self) bool {
         return self.len == 0;
     }
 
+    /// Return the primary NUMA node associated with this buffer's policy (`0` for non-node policies).
     pub fn node(self: &Self) usize {
         return self.node_id;
     }
 
+    /// Return the [`MemPolicy`] used to allocate this buffer.
     pub fn policy(self: &Self) MemPolicy {
         return self.mem_policy;
     }
 
+    /// Return a raw immutable pointer to the first element (may be `null` when empty or ZST).
     pub fn as_ptr(self: &Self) *const T {
         return self.ptr;
     }
 
+    /// Return a raw mutable pointer to the first element (may be `null` when empty or ZST).
     pub fn as_mut_ptr(self: &mut Self) *mut T {
         return self.ptr;
     }
 
+    /// Borrow the buffer elements as an immutable slice.
     pub fn as_slice(self: &Self) []T {
         return unsafe Slice::<T> { ptr: self.ptr, len: self.len };
     }
 
+    /// Borrow the buffer elements as a mutable slice.
     pub fn as_mut_slice(self: &mut Self) []mut T {
         return unsafe SliceMut::<T> { ptr: self.ptr, len: self.len };
     }
 }
 
-/// Read-only per-NUMA-node replicated table: keeps one node-bound `NumaBuffer<T>` replica per online
-/// NUMA node so threads read locally without cross-socket interconnect traffic.
+/// Read-only per-NUMA-node replicated table holding one node-bound [`NumaBuffer`] per online node.
+///
+/// Note: allows threads on every socket to read locally without cross-socket interconnect traffic.
 @no_const
 pub struct Replicated<T> {
     replicas: Vector<NumaBuffer<T>>,
     len: usize,
 }
 
+// Safety: owns disjoint per-node `NumaBuffer<T>` replicas and exposes read-only views only.
 unsafe extend<T: Send> Replicated<T> as Send {}
 unsafe extend<T: Sync> Replicated<T> as Sync {}
 
 extend<T: Copy> Replicated<T> {
-    /// Replicate `src` onto every online NUMA node (`0..node_count()`).
+    /// Copy `src` onto every online NUMA node (`0..node_count()`).
+    ///
+    /// Panics: any replica allocation fails.
     pub fn from_slice(src: []T) Replicated<T> {
         let nc = node_count();
         let n = src.len();
@@ -220,22 +257,22 @@ extend<T: Copy> Replicated<T> {
 }
 
 extend<T> Replicated<T> {
-    /// Number of node-local replicas (equals `node_count()` at construction).
+    /// Return the number of node-local replicas (equal to [`node_count`] at construction).
     pub fn node_count(self: &Self) usize {
         return self.replicas.len();
     }
 
-    /// Number of elements in each replica.
+    /// Return the element count of each replica.
     pub fn len(self: &Self) usize {
         return self.len;
     }
 
-    /// Whether each replica has zero elements.
+    /// Return `true` when each replica has zero elements.
     pub fn is_empty(self: &Self) bool {
         return self.len == 0;
     }
 
-    /// Read-only view of the replica bound to NUMA `node` (falls back to node 0 if `node >= node_count()`).
+    /// Return the read-only slice for NUMA `node`, falling back to node `0` if out of range.
     pub fn for_node(self: &Self, node: usize) []T {
         let idx = if node < self.replicas.len() {
             node
@@ -245,7 +282,7 @@ extend<T> Replicated<T> {
         return self.replicas[idx].as_slice();
     }
 
-    /// Read-only view of the replica local to the calling thread's current NUMA node.
+    /// Return the read-only slice local to the calling thread's current NUMA node.
     pub fn local(self: &Self) []T {
         return self.for_node(current_node());
     }
@@ -347,29 +384,31 @@ fn fill_parallel_impl(dst: []mut u8, val: u8, force_stream: bool) {
     );
 }
 
-/// Copy `src` into `dst` in parallel across page-aligned 64 KiB chunks for NUMA first-touch bandwidth.
-/// Uses non-temporal streaming stores when `src.len() >= 512 KiB` on discrete-memory targets.
-/// Panics if `dst.len() != src.len()`.
+/// Copy `src` into `dst` in parallel across 64 KiB chunks for NUMA first-touch locality.
+///
+/// Panics: `dst.len() != src.len()`.
+/// Note: automatically switches to non-temporal stores at `>= 512 KiB` on discrete-memory targets.
 pub fn copy_parallel(dst: []mut u8, src: []u8) {
     assert(dst.len() == src.len(), "numa::copy_parallel: length mismatch");
     copy_parallel_impl(dst, src, false);
 }
 
-/// Fill `dst` with `val` in parallel across page-aligned 64 KiB chunks for NUMA first-touch placement.
-/// Uses non-temporal streaming stores when `dst.len() >= 512 KiB` on discrete-memory targets.
+/// Fill `dst` with `val` in parallel across 64 KiB chunks for NUMA first-touch placement.
+///
+/// Note: automatically switches to non-temporal stores at `>= 512 KiB` on discrete-memory targets.
 pub fn fill_parallel(dst: []mut u8, val: u8) {
     fill_parallel_impl(dst, val, false);
 }
 
-/// Stream `src` into `dst` using non-temporal stores across parallel 64 KiB chunks when large,
-/// bypassing cache allocation for outputs exceeding LLC. Panics if `dst.len() != src.len()`.
+/// Stream `src` into `dst` via non-temporal stores, parallelized in 64 KiB chunks when large.
+///
+/// Panics: `dst.len() != src.len()`.
 pub fn copy_non_temporal(dst: []mut u8, src: []u8) {
     assert(dst.len() == src.len(), "numa::copy_non_temporal: length mismatch");
     copy_parallel_impl(dst, src, true);
 }
 
-/// Stream `val` into `dst` using non-temporal stores across parallel 64 KiB chunks when large,
-/// bypassing cache allocation for outputs exceeding LLC.
+/// Stream `val` into `dst` via non-temporal stores, parallelized in 64 KiB chunks when large.
 pub fn fill_non_temporal(dst: []mut u8, val: u8) {
     fill_parallel_impl(dst, val, true);
 }

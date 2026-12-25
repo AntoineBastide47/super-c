@@ -1,15 +1,10 @@
-// ChaCha20 (RFC 8439), proved: the specification is the RFC's text as spec functions (the quarter round
-// of 2.1, the state and the block function of 2.3, the key stream of 2.4), and `chacha20` computes exactly
-// the bytes it defines. Every function runs in constant time on the key and the data (`@constant_time`):
-// only the lengths, the nonce and the counter, which are public, pick a branch or an index. No operation
-// panics: the prover proves each check. The block counter wraps at 2^32, as the 32-bit counter of the RFC
-// does; a message of more than 2^32 blocks reuses the key stream. Import with
-// `import std::crypto::chacha20;`.
-
+// Formally verified constant-time ChaCha20 stream cipher (RFC 8439, Sections 2.1-2.4).
+// Every operation runs in `@constant_time` on key and message bytes (only lengths, nonce, and
+// counter influence control flow) and is proved panic-free. The 32-bit block counter wraps
+// modulo 2^32 per RFC 8439; callers must never exceed 2^32 blocks (256 GiB) per (key, nonce).
 import std::crypto::secret as *;
 import std::spec::seq as *;
 
-// The quarter round on words `a`, `b`, `c` and `d` (2.1).
 spec fn quarter(a: u32, b: u32, c: u32, d: u32) [u32; 4] {
     let a1 = a.wrapping_add(b);
     let d1 = (d ^ a1).rotate_left(16);
@@ -22,7 +17,6 @@ spec fn quarter(a: u32, b: u32, c: u32, d: u32) [u32; 4] {
     return [a2, b2, c2, d2];
 }
 
-// The quarter rounds on the columns of the state (2.3).
 spec fn column_round(s: [u32; 16]) [u32; 16] {
     let q0 = quarter(s[0], s[4], s[8], s[12]);
     let q1 = quarter(s[1], s[5], s[9], s[13]);
@@ -48,7 +42,6 @@ spec fn column_round(s: [u32; 16]) [u32; 16] {
     ];
 }
 
-// The quarter rounds on the diagonals of the state (2.3).
 spec fn diagonal_round(s: [u32; 16]) [u32; 16] {
     let q0 = quarter(s[0], s[5], s[10], s[15]);
     let q1 = quarter(s[1], s[6], s[11], s[12]);
@@ -74,7 +67,6 @@ spec fn diagonal_round(s: [u32; 16]) [u32; 16] {
     ];
 }
 
-// The state after `n` double rounds.
 spec fn rounds(s: [u32; 16], n: u32) [u32; 16]
     requires n <= 10
     decreases n
@@ -86,7 +78,6 @@ spec fn rounds(s: [u32; 16], n: u32) [u32; 16]
     };
 }
 
-// The values of the words of state `s`.
 pub(package) spec fn values(s: [Secret<u32>; 16]) [u32; 16] {
     return [
         s[0].value(),
@@ -108,19 +99,16 @@ pub(package) spec fn values(s: [Secret<u32>; 16]) [u32; 16] {
     ];
 }
 
-// The little-endian word of bytes `a`, `b`, `c` and `d`.
 spec fn le32(a: u8, b: u8, c: u8, d: u8) u32 {
     return a as u32 | b as u32 << 8 | c as u32 << 16 | d as u32 << 24;
 }
 
-// Word `j` of the key.
 spec fn key_word(key: [Secret<u8>; 32], j: usize) u32
     requires j < 8
 {
     return le32(key[4 * j].value(), key[4 * j + 1].value(), key[4 * j + 2].value(), key[4 * j + 3].value());
 }
 
-// The initial state (2.3).
 spec fn init(key: [Secret<u8>; 32], counter: u32, nonce: [u8; 12]) [u32; 16] {
     return [
         0x61707865,
@@ -142,7 +130,6 @@ spec fn init(key: [Secret<u8>; 32], counter: u32, nonce: [u8; 12]) [u32; 16] {
     ];
 }
 
-// The block function's words (2.3).
 pub(package) spec fn block(key: [Secret<u8>; 32], counter: u32, nonce: [u8; 12]) [u32; 16] {
     let s = init(key, counter, nonce);
     let x = rounds(s, 10);
@@ -166,15 +153,15 @@ pub(package) spec fn block(key: [Secret<u8>; 32], counter: u32, nonce: [u8; 12])
     ];
 }
 
-// Byte `j` of words `w`, little-endian.
 pub(package) spec fn byte_of(w: [u32; 16], j: usize) u8
     requires j < 64
 {
     return (w[j / 4] >> (j % 4 * 8) as u32) as u8;
 }
 
-/// Byte `i` of the ChaCha20 key stream of `key` and `nonce` from block `counter` on (RFC 8439, 2.4):
-/// byte `i % 64` of block `counter + i / 64`, the counter modulo 2^32.
+/// Return byte `i` of the RFC 8439 ChaCha20 keystream for `key`, `nonce`, and starting block `counter`.
+///
+/// Note: equals byte `i % 64` of block `(counter + i / 64) mod 2^32`.
 pub spec fn stream(key: [Secret<u8>; 32], nonce: [u8; 12], counter: u32, i: int) u8
     requires i >= 0
 {
@@ -270,7 +257,6 @@ lemma rounds_next(s: [u32; 16], a: [u32; 16], i: u32)
     rounds_step(s, i);
 }
 
-// Double round `i` on the state after rounds `0..i`.
 @constant_time
 fn next_rounds(s: [Secret<u32>; 16], i: u32, x: [Secret<u32>; 16]) [Secret<u32>; 16]
     requires i < 10
@@ -358,7 +344,6 @@ pub(package) fn block_ct(key: [Secret<u8>; 32], counter: u32, nonce: [u8; 12]) [
     ];
 }
 
-// Byte `j` of block words `w`.
 @constant_time
 pub(package) fn stream_byte(w: [Secret<u32>; 16], j: usize) Secret<u8>
     requires j < 64
@@ -367,7 +352,6 @@ pub(package) fn stream_byte(w: [Secret<u32>; 16], j: usize) Secret<u8>
     return (w[j / 4] >> j % 4 * 8).cast::<u8>();
 }
 
-// Byte `p + j` lies in block `p / 64`, at `j`.
 lemma block_index(p: usize, j: usize)
     requires p % 64 == 0 && j < 64
     ensures ((p as int + j as int) / 64) as u32 == (p / 64) as u32
@@ -389,7 +373,6 @@ lemma stream_in_block(key: [Secret<u8>; 32], nonce: [u8; 12], counter: u32, i: i
     ensures stream(key, nonce, counter, i) == byte_of(w, (i % 64) as usize)
 {}
 
-// Byte `p + j` of the key stream: byte `j` of block `p / 64`, `w`.
 lemma stream_at(key: [Secret<u8>; 32], nonce: [u8; 12], counter: u32, p: usize, j: usize, w: [u32; 16])
     requires p % 64 == 0 && j < 64
     requires w == block(key, counter.wrapping_add((p / 64) as u32), nonce)
@@ -406,7 +389,6 @@ lemma stream_at(key: [Secret<u8>; 32], nonce: [u8; 12], counter: u32, p: usize, 
     stream_in_block(key, nonce, counter, p as int + j as int, w);
 }
 
-// Bytes `p..p + m` of `output`: `input` XOR the key stream, the block of `p` in `w`.
 @constant_time
 fn xor_block(
     key: [Secret<u8>; 32],
@@ -440,8 +422,10 @@ fn xor_block(
     }
 }
 
-/// `input` XOR the ChaCha20 key stream (RFC 8439, 2.4) of `key` and `nonce` from block `counter`, into
-/// `output`.
+/// XOR `input` with the RFC 8439 ChaCha20 keystream of `(key, nonce, counter)` into `output`.
+///
+/// Note: proved constant-time on `key` and `input` and panic-free (`requires output.len() == input.len()`).
+/// Never reuse a `(key, nonce)` pair or process more than 2^32 blocks under one `(key, nonce)`.
 @constant_time
 pub fn chacha20(key: [Secret<u8>; 32], nonce: [u8; 12], counter: u32, input: []Secret<u8>, output: []mut Secret<u8>)
     requires output.len() == input.len()

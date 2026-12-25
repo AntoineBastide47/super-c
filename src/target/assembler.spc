@@ -1,8 +1,6 @@
-// The assembler for module-level assembly: GNU syntax statements into an object (`codegen::obj`).
-// Labels, sections, data, symbol attributes and call frame directives are shared; each instruction
-// goes to its instruction set's assembler (`a64asm`, `x64asm`). A reference to a label of the same
-// section resolves in place, any other becomes a relocation. On x86-64 a branch to a label behind takes
-// the shortest form; one to a label ahead takes 32 bits, as no pass relaxes it.
+// Module-level and inline GNU-syntax assembler targeting `codegen::obj` and `codegen::wasmobj`.
+// Same-section label references resolve in place; all other references emit relocations.
+// x86-64 forward branches always use 32-bit displacements (no relaxation pass); backward branches pick the shortest form.
 import codegen::obj as ob;
 import target::a64 as a;
 import target::a64asm as aa;
@@ -13,25 +11,19 @@ import target::wasmasm as wa;
 import target::wasmobj as wo;
 import ast::ast as ast;
 
-/// Instruction sets.
 pub(package) const ISA_A64: u8 = 0;
 pub(package) const ISA_X64: u8 = 1;
-/// Object formats: the symbol names they spell and the directives they take.
 pub(package) const FMT_MACHO: u8 = 0;
 pub(package) const FMT_ELF: u8 = 1;
 pub(package) const FMT_COFF: u8 = 2;
 
-// ---- Statements ----
-
-/// The statements of `text`, one per line or `;`, without comments (`//`, `/* */`; `#` to the end of
-/// the line for x86-64): each holds its labels and the rest (a directive or an instruction).
 pub(package) struct Stmt {
     pub(package) labels: Vector<String>,
     pub(package) body: String,
     pub(package) line: u32,
 }
 
-/// Split `text` into statements.
+/// Split `text` into labeled statements on newlines and `;`, stripping `//`, `/* */`, and (when `hash_comment`) `#` comments.
 pub(package) fn statements(text: str, hash_comment: bool, out: &mut Vector<Stmt>) {
     let mut cur = String::new();
     let mut line: u32 = 1;
@@ -101,11 +93,9 @@ pub(package) fn statements(text: str, hash_comment: bool, out: &mut Vector<Stmt>
     }
 }
 
-// One statement's labels (`name:`, `1:`) and body.
 fn push_stmt(s0: str, line: u32, out: &mut Vector<Stmt>) {
     let mut s = s0.trim();
     let mut st = Stmt { labels: Vector::<String>::new(), body: String::new(), line: line };
-    // Each step removes one label.
     loop {
         let mut j: usize = 0;
         let digits = s.len() != 0 && s.byte_at(0) >= b'0' && s.byte_at(0) <= b'9';
@@ -125,12 +115,10 @@ fn push_stmt(s0: str, line: u32, out: &mut Vector<Stmt>) {
     out.push(st);
 }
 
-/// Whether `c` may be byte `first`-or-later of a symbol name.
 pub(package) const fn is_sym_byte(c: u8, first: bool) bool {
     return c >= b'a' && c <= b'z' || c >= b'A' && c <= b'Z' || c == b'_' || c == b'.' || c == b'$' || !first && c >= b'0' && c <= b'9';
 }
 
-// Whether `w` is a numeric local label (`1`, `23`).
 const fn numeric(w: str) bool {
     if w.len() == 0 {
         return false;
@@ -143,9 +131,6 @@ const fn numeric(w: str) bool {
     return true;
 }
 
-// ---- The assembler ----
-
-// A label: its section and offset, the statement it is defined at (numeric labels repeat).
 struct Label {
     pub(package) name: String,
     pub(package) sec: u8,
@@ -153,7 +138,6 @@ struct Label {
     pub(package) stmt: u32,
 }
 
-// A reference to resolve once every label is known: at byte `off` of section `sec`, kind `kind`.
 struct Ref {
     pub(package) sec: u8,
     pub(package) off: u32,
@@ -164,7 +148,6 @@ struct Ref {
     pub(package) line: u32,
 }
 
-// The call frame of a `.cfi_startproc`: its section, start, CFA offset and rules so far.
 struct Cfi {
     pub(package) open: bool,
     pub(package) sec: u8,
@@ -185,7 +168,7 @@ pub(package) struct Asm {
     parts: Vector<(u8, u64, u64)>,
     globals: Vector<String>,
     hidden: Vector<String>,
-    alts: Vector<String>, // `.alt_entry`: global labels inside the code before them (`ob::SF_ALT`)
+    alts: Vector<String>, // `.alt_entry` global labels inside code before them (`ob::SF_ALT`)
     funcs: Vector<String>,
     cfi: Cfi,
     seh: Seh,
@@ -193,9 +176,6 @@ pub(package) struct Asm {
     line: u32,
 }
 
-// The Microsoft x64 unwind codes of a `.seh_proc`: its section and start, its prologue's size,
-// its frame register and offset, and the codes in prologue order (`groups`: each one's first byte in
-// `codes`).
 struct Seh {
     pub(package) open: bool,
     pub(package) sec: u8,
@@ -232,7 +212,7 @@ extend Asm {
         return false;
     }
 
-    /// Assemble `text` into `o`; false with `err` set when a statement does not assemble.
+    /// Assemble module-level `text` into `o`; returns false with `self.err` set on error.
     pub(package) fn module(self: &mut Self, o: &mut ob::Obj, text: str) bool {
         let mut sts = Vector::<Stmt>::new();
         statements(text, self.isa == ISA_X64, &mut sts);
@@ -266,7 +246,6 @@ extend Asm {
         return self.symbols(o) && self.resolve(o);
     }
 
-    // The C name of assembly symbol `name`: Mach-O spells C names with a leading `_`.
     const fn c_name<'a>(self: &Self, name: str<'a>) str<'a> {
         if self.fmt == FMT_MACHO && name.starts_with("_") {
             return name.slice(1, name.len());
@@ -274,7 +253,6 @@ extend Asm {
         return name;
     }
 
-    // Whether `name` is in `list`.
     const fn listed(list: &Vector<String>, name: str) bool {
         for i in 0..list.len() {
             if list[i].as_str() == name {
@@ -284,7 +262,6 @@ extend Asm {
         return false;
     }
 
-    // Define the symbols of the global labels, and every label a relocation names.
     fn symbols(self: &mut Self, o: &mut ob::Obj) bool {
         for i in 0..self.globals.len() {
             let g = self.globals[i].clone();
@@ -319,15 +296,12 @@ extend Asm {
                 break;
             }
             if !found {
-                // A `.globl` of a symbol defined elsewhere names it, as GNU as does.
                 let _ = o.sym(self.c_name(&g));
             }
         }
         return true;
     }
 
-    // The label `name` a reference at statement `stmt` means: the global or plain label of that name,
-    // or for `<n>f` / `<n>b` the next or the last definition of local label n. -1 when none.
     const fn find(self: &Self, name: str, stmt: u32) i64 {
         let last = name.byte_at(name.len() - 1);
         let low = if last >= b'A' && last <= b'Z' {
@@ -360,8 +334,6 @@ extend Asm {
         return -1;
     }
 
-    // Resolve every reference: in place for a label of the same section, else a relocation of the
-    // label's symbol (a local one for a label nothing makes global) or of an external symbol.
     fn resolve(self: &mut Self, o: &mut ob::Obj) bool {
         for i in 0..self.parts.len() {
             self.one_part(o, self.parts[i].0, self.parts[i].1, self.parts[i].2);
@@ -392,7 +364,6 @@ extend Asm {
                 );
             }
             let k = if li >= 0 && !Asm::listed(&self.globals, &r.name) {
-                // A local label: a local symbol of its own name.
                 let l = &self.labels[li as usize];
                 let nm = format(".Lsc_asm{}", li);
                 let s = o.sym(&nm);
@@ -409,11 +380,9 @@ extend Asm {
         return true;
     }
 
-    // A writer that gives each function its own section (`ob::parts_of`) and a Mach-O linker
-    // (`MH_SUBSECTIONS_VIA_SYMBOLS`) split a section at its symbols, then keep, drop and place each part on
-    // its own: a reference resolved in place from offset `a` of section `sec` to `b` has no relocation
-    // that ties two parts, so no symbol after the lower offset up to the higher one starts a part
-    // (`ob::SF_ALT`).
+    // Mach-O `MH_SUBSECTIONS_VIA_SYMBOLS` and per-function section writers (`ob::parts_of`) split
+    // sections at symbols; mark symbols in `(lo, hi]` with `ob::SF_ALT` so an in-place PC-relative
+    // resolution cannot be separated from its target across subsections.
     fn one_part(self: &Self, o: &mut ob::Obj, sec: u8, a: u64, b: u64) {
         let (lo, hi) = (a.min(b), a.max(b));
         for k in 0..o.syms.len() {
@@ -424,7 +393,6 @@ extend Asm {
         }
     }
 
-    // Whether a reference of kind `k` to a label of its own section resolves in place.
     const fn local_kind(self: &Self, k: u8) bool {
         if self.isa == ISA_X64 {
             return k == x::R_PLT32 || k == x::R_PC32;
@@ -432,11 +400,9 @@ extend Asm {
         return k == a::R_BRANCH26 || k == aa::FX_B19 || k == aa::FX_B14 || k == aa::FX_ADR;
     }
 
-    // Patch the field of the instruction at `off` of section `sec` to `delta` bytes.
     fn patch(self: &Self, o: &mut ob::Obj, sec: u8, off: u32, k: u8, delta: i64) bool {
         let at = off as usize;
         if self.isa == ISA_X64 {
-            // A 32-bit field relative to its instruction's end: `delta` counts from the field.
             if delta < -0x80000000 || delta > 0x7FFFFFFF {
                 return false;
             }
@@ -460,7 +426,6 @@ extend Asm {
         return true;
     }
 
-    // An instruction statement.
     fn inst(self: &mut Self, o: &mut ob::Obj, body: str) bool {
         if !o.secs[self.sec as usize].code && self.sec != ob::S_TEXT {
             return self.fail("an instruction outside a code section");
@@ -494,7 +459,6 @@ extend Asm {
         return true;
     }
 
-    // An x86-64 instruction statement.
     fn inst_x64(self: &mut Self, o: &mut ob::Obj, body: str) bool {
         let off = o.secs[self.sec as usize].size;
         let mut b = Vector::<u8>::with_capacity(16);
@@ -504,7 +468,6 @@ extend Asm {
             return self.fail(&e);
         }
         if fx.kind == x::R_PLT32 {
-            // A branch to a label behind in this section: its distance picks the form.
             let li = self.find(&fx.name, self.stmt);
             if li >= 0 && self.labels[li as usize].sec == self.sec && self.labels[li as usize].stmt <= self.stmt && !Asm::listed(
                 &self.globals,
@@ -536,8 +499,6 @@ extend Asm {
         o.put(self.sec, b[0..b.len()]);
         return true;
     }
-
-    // ---- Directives ----
 
     fn directive(self: &mut Self, o: &mut ob::Obj, body: str) bool {
         let mut j: usize = 0;
@@ -575,7 +536,6 @@ extend Asm {
             return self.names(rest, 2);
         }
         if d == ".type" {
-            // `.type name, @function` (`%function`, `STT_FUNC`).
             let c = rest.find_byte(b',');
             if c < 0 {
                 return self.fail("'.type' takes a name and a type");
@@ -604,14 +564,12 @@ extend Asm {
         if d.starts_with(".seh_") && self.fmt == FMT_COFF {
             return self.seh_dir(o, d, rest);
         }
-        // Directives that change nothing in the object.
         if d == ".size" || d == ".arch_extension" || d == ".arch" || d == ".cpu" || d == ".file" || d == ".ident" || d == ".subsections_via_symbols" || d == ".build_version" || d == ".macosx_version_min" || d == ".addrsig" {
             return true;
         }
         return self.fail(format("the directive '{}' is not one this assembler takes", d).as_str());
     }
 
-    // `.section`: a section kind by its usual name, else a named section.
     fn section(self: &mut Self, o: &mut ob::Obj, rest: str) bool {
         let mut name = rest;
         if self.fmt != FMT_MACHO {
@@ -620,7 +578,6 @@ extend Asm {
                 name = rest.slice(0, c as usize).trim();
             }
         } else {
-            // `segment,section[,type]`: the kinds by their segment and section.
             let c = rest.find_byte(b',');
             if c >= 0 {
                 let rest2 = rest.slice(c as usize + 1, rest.len());
@@ -677,7 +634,6 @@ extend Asm {
         return true;
     }
 
-    // The names of a comma-separated list into the globals (`what` 0) or the hidden ones (1).
     fn names(self: &mut Self, rest: str, what: u32) bool {
         let mut it = rest.split(",");
         loop {
@@ -706,7 +662,6 @@ extend Asm {
         return true;
     }
 
-    // A number of a directive.
     const fn num(s: str, out: &mut i64) bool {
         let t = s.trim();
         let neg = t.starts_with("-");
@@ -733,7 +688,6 @@ extend Asm {
         };
     }
 
-    // `.p2align n[, fill]`, `.balign n`, `.align n` (a power of two on arm64, bytes on x86-64 ELF).
     fn align(self: &mut Self, o: &mut ob::Obj, d: str, rest: str) bool {
         let c = rest.find_byte(b',');
         let first = if c >= 0 {
@@ -762,7 +716,6 @@ extend Asm {
         let start = o.secs[self.sec as usize].size;
         let at = o.align(self.sec, lg);
         if code && self.isa == ISA_A64 && (at - start) % 4 == 0 {
-            // Padding in code is NOPs, as GNU as writes it.
             let bm = o.secs.index_mut(self.sec as usize);
             let mut p = start;
             while p < at {
@@ -774,7 +727,6 @@ extend Asm {
             }
         }
         if code && self.isa == ISA_X64 {
-            // The NOPs GNU as and LLVM write: the longest, 10 bytes, then the rest's.
             let bm = o.secs.index_mut(self.sec as usize);
             let mut p = start as usize;
             while p < at as usize {
@@ -793,7 +745,6 @@ extend Asm {
         return true;
     }
 
-    // `.byte`, `.short`, `.word` (4 bytes on arm64), `.quad`, `.inst`: numbers, or symbols for 8-byte ones.
     fn data(self: &mut Self, o: &mut ob::Obj, d: str, rest: str) bool {
         let size: u32 = if d == ".byte" {
             1
@@ -820,7 +771,6 @@ extend Asm {
                 if size != 8 || t.len() == 0 || !is_sym_byte(t.byte_at(0), true) {
                     return self.fail(format("'{}' is no number", t).as_str());
                 }
-                // A symbol, with an optional addend.
                 let mut e: usize = 0;
                 while e < t.len() && is_sym_byte(t.byte_at(e), e == 0) {
                     e += 1;
@@ -860,7 +810,6 @@ extend Asm {
         return true;
     }
 
-    // `.ascii "..."`, `.asciz "..."` (NUL-terminated).
     fn ascii(self: &mut Self, o: &mut ob::Obj, rest: str, nul: bool) bool {
         let t = rest.trim();
         if t.len() < 2 || t.byte_at(0) != b'"' || t.byte_at(t.len() - 1) != b'"' {
@@ -905,7 +854,6 @@ extend Asm {
         return true;
     }
 
-    // `.zero n`, `.space n[, fill]`.
     fn space(self: &mut Self, o: &mut ob::Obj, rest: str) bool {
         let c = rest.find_byte(b',');
         let mut n: i64 = 0;
@@ -933,9 +881,6 @@ extend Asm {
         return true;
     }
 
-    // ---- Call frame information ----
-
-    // The DWARF number of register `r` (`x30`, `d8`, `sp`); -1 when unknown.
     const fn dwarf_reg(self: &Self, r0: str) i64 {
         let r = r0.trim();
         if self.isa == ISA_X64 {
@@ -976,7 +921,6 @@ extend Asm {
         return -1;
     }
 
-    // Advance the open frame's rules to the current offset.
     fn cfi_advance(self: &mut Self, o: &mut ob::Obj) {
         let here = o.secs[self.cfi.sec as usize].size;
         let factor: u64 = ast::pick(self.isa == ISA_A64, 4, 1);
@@ -999,8 +943,6 @@ extend Asm {
         self.cfi.last = here;
     }
 
-    // The symbol of the label at `off` of section `sec` a frame names: its global symbol, else a local
-    // one; 0xFFFFFFFF for none.
     fn frame_sym(self: &Self, o: &mut ob::Obj, sec: u8, off: u64) u32 {
         for i in 0..self.labels.len() {
             let l = &self.labels[i];
@@ -1024,10 +966,6 @@ extend Asm {
         return 0xFFFFFFFF;
     }
 
-    // ---- Microsoft x64 unwind directives ----
-
-    // One unwind code: the prologue offset (the bytes so far), the operation and its info, and
-    // `extra` 16-bit slots of `v`.
     fn seh_code(self: &mut Self, o: &ob::Obj, op: u32, info: u32, extra: u32, v: u32) bool {
         let here = o.secs[self.seh.sec as usize].size - self.seh.start;
         if here > 255 || self.seh.prolog != 0xFFFFFFFF {
@@ -1047,6 +985,7 @@ extend Asm {
             if self.seh.open {
                 return self.fail("a '.seh_proc' inside another");
             }
+            // Match GNU as and LLVM: function start sits at `.seh_proc` so subsequent alignment is part of the prologue.
             self.seh.open = true;
             self.seh.sec = self.sec;
             self.seh.start = o.secs[self.sec as usize].size;
@@ -1087,16 +1026,13 @@ extend Asm {
             if self.seh.prolog == 0xFFFFFFFF {
                 self.seh.prolog = 0;
             }
-            // The function starts at the directive, as GNU as and LLVM place it: an alignment after it
-            // belongs to the prologue.
             let sym = o.sym(format(".Lsc_seh{}", o.frames.len()).as_str());
             let y = o.syms.index_mut(sym as usize);
             y.sec = self.seh.sec;
             y.off = self.seh.start;
-            // UNWIND_INFO: version 1, the prologue's size, the slot count, the frame register, then the
-            // codes from the prologue's end back to its start, to an even count.
             let at = o.cfi.len() as u32;
             let nslots = self.seh.codes.len() / 2;
+            // Emit Win64 UNWIND_INFO header (version 1) followed by unwind code groups in reverse prologue order.
             o.cfi.push(1);
             o.cfi.push(self.seh.prolog as u8);
             o.cfi.push(nslots as u8);
@@ -1283,7 +1219,7 @@ extend Asm {
     }
 }
 
-/// A symbol an inline template names: the word it is in, the relocation kind, the C name, the addend.
+/// Symbol relocation recorded for an assembled inline template (`at` is word index on ARM64, byte offset on x86-64).
 pub(package) struct InlRel {
     pub(package) at: u32,
     pub(package) kind: u8,
@@ -1292,9 +1228,8 @@ pub(package) struct InlRel {
 }
 
 extend Asm {
-    /// Assemble the arm64 inline template `text` (operands substituted) into `words`; each symbol it names
-    /// into `rels` (C names: `apple` spells them with a leading `_`). A label of the template resolves in
-    /// place. False with `err` set when a statement does not assemble.
+    /// Assemble an ARM64 inline template into `words` and `rels` (Mach-O strips leading `_` when `apple` is true).
+    /// Local labels resolve in place; returns false with `err` set on failure.
     pub(package) fn inline_a64(
         text: str,
         apple: bool,
@@ -1387,9 +1322,7 @@ extend Asm {
     }
 }
 
-// The VEX form of legacy SSE statement `body` into `out`: its mnemonic with `v`, and where that form
-// takes one operand more, the destination as the first source too (`addps %xmm1, %xmm0`:
-// `vaddps %xmm1, %xmm0, %xmm0`). False when it has none: no SSE statement, or one in its VEX form.
+// Rewrite a legacy SSE instruction to its 3-operand VEX form (`v`-prefixed, duplicating destination as first source when needed).
 fn vex_text(body: str, out: &mut String) bool {
     if body.len() == 0 || body.byte_at(0) == b'v' || body.find("%xmm") < 0 {
         return false;
@@ -1402,7 +1335,6 @@ fn vex_text(body: str, out: &mut String) bool {
     if xa::assemble(out.as_str(), xa::NOTGT, &mut code, &mut fx, &mut e) {
         return true;
     }
-    // The destination: the text past the last comma outside parentheses.
     let mut depth: u32 = 0;
     let mut at: usize = 0;
     for i in 0..body.len() {
@@ -1422,11 +1354,8 @@ fn vex_text(body: str, out: &mut String) bool {
 }
 
 extend Asm {
-    /// Assemble the x86-64 inline template `text` (operands substituted) onto `code`; each symbol it
-    /// names into `rels` (`at`: its field's position in `code`). A label of the template resolves in
-    /// place: a branch to one behind takes the shortest form, one to a label ahead 32 bits. With `vex`
-    /// (an intrinsic in a body compiled for AVX) a legacy SSE statement takes its VEX form (`vex_text`).
-    /// False with `err` set when a statement does not assemble.
+    /// Assemble an x86-64 inline template into `code` and `rels`, promoting legacy SSE to VEX when `vex` is true.
+    /// Local labels resolve in place; returns false with `err` set on failure.
     pub(package) fn inline_x64(text: str, vex: bool, code: &mut Vector<u8>, rels: &mut Vector<InlRel>, err: &mut String) bool {
         let mut sts = Vector::<Stmt>::new();
         statements(text, true, &mut sts);
@@ -1528,7 +1457,7 @@ extend Asm {
     }
 }
 
-// The x86-64 NOPs GNU as and LLVM write, of 1 to 10 bytes: the one of `n` bytes starts at n(n-1)/2.
+// Canonical x86-64 NOP encodings for lengths 1..=10 packed contiguously; length `n` starts at `n * (n - 1) / 2`.
 const NOPS: [u8; 55] = [
     0x90,
     0x66,
@@ -1587,8 +1516,6 @@ const NOPS: [u8; 55] = [
     0x00,
 ];
 
-// The encoding number of x86-64 register `r` (a 64-bit general register 0..15, xmm 16..31); -1 for
-// none.
 const fn x64_reg_number(r: str) i64 {
     for i in 0..16usize {
         if xa::gp_name(i, 8) == r {
@@ -1608,8 +1535,6 @@ const fn x64_reg_number(r: str) i64 {
     return -1;
 }
 
-// The DWARF number of x86-64 register `r`: rax rdx rcx rbx rsi rdi rbp rsp r8..r15 rip xmm0..15; -1 for
-// none.
 const fn x64_dwarf(r: str) i64 {
     if r == "rip" {
         return 16;
@@ -1631,7 +1556,6 @@ const fn x64_dwarf(r: str) i64 {
     };
 }
 
-// A reference of an inline template: its word, kind, name, addend and statement.
 struct InlRef {
     pub(package) at: u32,
     pub(package) kind: u8,
@@ -1640,10 +1564,6 @@ struct InlRef {
     pub(package) stmt: u32,
 }
 
-// ---- wasm ----
-
-// A function of a wasm module-level block: its symbol's name, locals, code and the references to
-// resolve once every `.functype` is known.
 struct WasmFn {
     pub(package) name: String,
     pub(package) locals: Vector<u8>,
@@ -1651,15 +1571,13 @@ struct WasmFn {
     pub(package) fixes: Vector<wa::Fix>,
 }
 
-// The type of a `.functype` name.
 pub(package) struct WasmType {
     pub(package) name: String,
     pub(package) enc: Vector<u8>,
 }
 
-/// The relocation of reference `fx` at byte `off` of a wasm body in object `o`; `types` gives the
-/// `.functype` of a name the object does not type yet. False with `err` set when the name has no type
-/// a call needs, or the reference has no relocation.
+/// Resolve Wasm fixup `fx` at byte offset `off` into `rel`, using `types` for untyped `.functype` callees.
+/// Returns false with `err` set if a callee lacks a signature or the fixup has no relocation encoding.
 pub(package) fn wasm_reloc(
     o: &mut wo::WObj,
     fx: &wa::Fix,
@@ -1677,7 +1595,6 @@ pub(package) fn wasm_reloc(
     }
     *rel = wo::WRel { kind: fx.kind, off: off, sym: 0, addend: fx.addend as i32 };
     if fx.kind == w::R_FUNCTION_INDEX_LEB || fx.kind == w::R_MEMORY_ADDR_SLEB && ty >= 0 {
-        // A function: called, or its table index taken.
         let s = o.sym(name, wo::K_FUNC);
         if o.syms[s as usize].kind != wo::K_FUNC {
             err.format_into("'{}' is no function", name);
@@ -1739,12 +1656,10 @@ pub(package) fn wasm_reloc(
     return false;
 }
 
-// The rest of `s` after `n` bytes, trimmed.
 const fn after(s: str, n: usize) str {
     return s.slice(n, s.len()).trim();
 }
 
-// The two comma-separated names of `s`.
 const fn two_names<'a>(s: str<'a>, a: &mut str<'a>, b: &mut str<'a>) bool {
     let c = s.find_byte(b',');
     if c < 0 {
@@ -1755,9 +1670,7 @@ const fn two_names<'a>(s: str<'a>, a: &mut str<'a>, b: &mut str<'a>) bool {
     return a.len() != 0 && b.len() != 0;
 }
 
-/// Assemble wasm module-level `text` (LLVM's syntax: `.functype`, `.import_module`, `.import_name`,
-/// `.globl`, `.hidden`, functions from their label to `end_function`) into `o`. False with `err` set
-/// when a statement does not assemble.
+/// Assemble LLVM-syntax Wasm module assembly into `o`; returns false with `err` set on error.
 pub(package) fn wasm_module(o: &mut wo::WObj, text: str, err: &mut String) bool {
     let mut sts = Vector::<Stmt>::new();
     statements(text, true, &mut sts);
@@ -1856,7 +1769,6 @@ pub(package) fn wasm_module(o: &mut wo::WObj, text: str, err: &mut String) bool 
             continue;
         }
         if body.byte_at(0) == b'.' {
-            // Directives that change nothing in a wasm object.
             if body.starts_with(".type") || body.starts_with(".size") || body.starts_with(".text") || body.starts_with(
                 ".section",
             ) || body.starts_with(".p2align") || body.starts_with(".globaltype") || body.starts_with(".file") || body.starts_with(
@@ -1891,7 +1803,6 @@ pub(package) fn wasm_module(o: &mut wo::WObj, text: str, err: &mut String) bool 
         err.push_str("a function without its 'end_function'");
         return false;
     }
-    // The functions into the object.
     for k in 0..fns.len() {
         let name = fns[k].name.as_str();
         let mut enc = Vector::<u8>::new();
@@ -1934,7 +1845,6 @@ pub(package) fn wasm_module(o: &mut wo::WObj, text: str, err: &mut String) bool 
         }
         o.define_func(s, ty, fl, wf);
     }
-    // The imports' modules and names, of the functions the object calls.
     for k in 0..o.syms.len() {
         let nm = String::from_str(o.name_of(k as u32));
         let y = o.syms[k];

@@ -1,7 +1,8 @@
-// Where a native generator keeps each value and how it moves values between those places: the homes, the
-// locations and the parallel-move resolver the arm64 and x86-64 generators (`target::a64gen`,
-// `target::x64gen`) share, the aggregate arguments a call takes from the stores before it, and the object
-// symbols of a body's package symbols.
+// Shared native codegen value-placement state (`Core`), parallel-move resolver (`resolve_moves`),
+// calling-convention selectors (`preserve_most`/`sc_conv`), aggregate relay analysis, and narrow
+// zero-extension fixpoint (`plan_clean_z`). Consumed by both `target::a64gen` and `target::x64gen`;
+// callers keep `Core.pkg`, `Core.bp`, and `Core.o` valid for the duration of body emission.
+
 import lir::ir as *;
 import codegen::live as lv;
 import codegen::verify as cgv;
@@ -13,23 +14,15 @@ import std::float as fl;
 import ast::ast as ast;
 
 pub(package) const NOREG: u8 = 0xFF;
-/// `Core.seg_reg`: no register of the segment's class was free where it opened; it holds none.
-pub(package) const SEG_DEAD: u8 = 0xFE;
+pub(package) const SEG_DEAD: u8 = 0xFE; /// `Core.seg_reg` sentinel: no register free where segment opened
 
-// Homes.
-pub(package) const H_NONE: u8 = 0; // only a register
-pub(package) const H_SLOT: u8 = 1; // a stack slot at the stack pointer + off
-pub(package) const H_ARG: u8 = 2; // an incoming stack argument at the frame pointer + off (read-only)
-pub(package) const H_FIXED: u8 = 3; // `reg` for its whole range
-/// A copy or fill of a constant size up to this many bytes is inline (`mem_block` of each generator): 8
-/// vector registers hold an overlapping copy's bytes before its first store.
-pub(package) const MEM_INLINE: u64 = 128;
+pub(package) const H_NONE: u8 = 0; /// register-only value (no memory home)
+pub(package) const H_SLOT: u8 = 1; /// stack slot at `sp + off`
+pub(package) const H_ARG: u8 = 2; /// read-only incoming stack argument at `fp + off`
+pub(package) const H_FIXED: u8 = 3; /// pinned to `Va.reg` for its whole live range
+pub(package) const MEM_INLINE: u64 = 128; /// max byte length of inline `memcpy`/`memset` (8 vector regs hold overlap)
 
-/// Whether copy or fill `t` of `b` is inline through the generators' own scratch registers alone (x16,
-/// x17, q30 and q31 on arm64; r10, r11 and the vector scratch pair on x86-64), which no home takes: a
-/// constant size up to `lim` for `memset` and non-overlapping `memcpy`, or an overlapping copy up to
-/// 16 bytes of a power-of-two size (larger overlaps load every chunk into temporaries before storing).
-/// Such an instruction calls nothing.
+/// Return true when `memcpy`/`memset` `t` lowers inline using only reserved scratch registers (no call).
 pub(package) const fn inline_mem(b: &Body, t: Inst, lim: u64) bool {
     let mut n: u64 = 0;
     if t.op != O_MEMCPY && t.op != O_MEMSET || !lv::const_of(b, t.c, &mut n) {
@@ -40,29 +33,22 @@ pub(package) const fn inline_mem(b: &Body, t: Inst, lim: u64) bool {
     }
     return n <= 16 && (n == 0 || (n & n - 1) == 0);
 }
-pub(package) const H_REMAT: u8 = 4; // a constant or an address, recomputed at each use
-pub(package) const H_SPADDR: u8 = 5; // the address stack pointer + off
-pub(package) const H_FPADDR: u8 = 6; // the address frame pointer + off
-// An aggregate parameter's parts in the registers they arrive in, kept for the one call that reads it
-// (`parts_passed`); `off` is the parameter's index.
-pub(package) const H_PASSED: u8 = 7;
-// A memory value at the address the stack slot at the stack pointer + off holds (read-only): a by-reference
-// parameter in the caller's memory (`Core::stored_only`).
-pub(package) const H_REF: u8 = 8;
+pub(package) const H_REMAT: u8 = 4; /// constant or address recomputed at each use
+pub(package) const H_SPADDR: u8 = 5; /// address `sp + off`
+pub(package) const H_FPADDR: u8 = 6; /// address `fp + off`
+pub(package) const H_PASSED: u8 = 7; /// entry aggregate parts held in arrival regs for one forwarding call (`off` = param index)
+pub(package) const H_REF: u8 = 8; /// read-only memory value behind pointer stored at `sp + off`
 
-/// Per value: where it is.
 pub(package) struct Va {
-    pub(package) reg: u8, // NOREG or the register holding it
+    pub(package) reg: u8,
     pub(package) home: u8,
-    pub(package) dirty: bool, // the register holds it and the home does not
-    pub(package) clean: bool, // its register's bits above its width are zero (an i8 compare result, say)
+    pub(package) dirty: bool, /// register holds newer value than memory home
+    pub(package) clean: bool, /// upper register bits above value width are zero
     pub(package) off: i32,
 }
 
 extend Va as Copy {}
 
-// A relocation of the body's code: at code position `at` (a word on arm64, a byte on x86-64; before the
-// prologue), of kind `kind` against object symbol `sym` plus `addend`.
 pub(package) struct CRel {
     pub(package) at: u32,
     pub(package) kind: u8,
@@ -72,10 +58,6 @@ pub(package) struct CRel {
 
 extend CRel as Copy {}
 
-/// Function `from`'s calls into `out` (`ob::OCall`): each relocation of `rels` of kind `kind` (a call's or
-/// a sibling call's) weighs the runs per entry of the block that holds it, found by its position among the
-/// blocks' first positions `blk_at` (per block; NONE: no code) in layout order; one at `end` or past it (after the blocks: an
-/// epilogue's sibling call) runs once. One record per callee, its calls' weights summed. `tmp`: scratch.
 pub(package) fn calls_of(
     out: &mut Vector<ob::OCall>,
     lv: &lv::Live,
@@ -93,8 +75,6 @@ pub(package) fn calls_of(
             tmp.push(blk_at[k] as u64 << 32 | q as u64);
         }
     }
-    // By first position, then layout position: of blocks that start at one position (all but the last
-    // empty), the last.
     tmp.sort();
     let nb = tmp.len();
     for q in 0..rels.len() {
@@ -127,7 +107,6 @@ pub(package) fn calls_of(
     let n = tmp.len();
     tmp[nb..n].sort();
     let mut q = nb;
-    // Each step passes the calls of one callee.
     while q < n {
         let to = (tmp[q] >> 32) as u32;
         let mut w: u64 = 0;
@@ -139,7 +118,6 @@ pub(package) fn calls_of(
     }
 }
 
-// A move of the parallel-move resolver: `src` to `dst` (locations), `bytes` wide in register file `v`.
 pub(package) struct Mv {
     pub(package) src: Lc,
     pub(package) dst: Lc,
@@ -150,8 +128,6 @@ pub(package) struct Mv {
 
 extend Mv as Copy {}
 
-// A pending condition: the flags hold the result of the instruction before, which a branch or select
-// right after reads instead of a value.
 pub(package) struct Cond {
     pub(package) inst: u32,
     pub(package) cc: u32,
@@ -159,12 +135,11 @@ pub(package) struct Cond {
 
 extend Cond as Copy {}
 
-// A location: a register, memory at base + off, or a value to rematerialize.
 pub(package) struct Lc {
-    pub(package) kind: u8, // LC_REG, LC_MEM, LC_VAL
-    pub(package) reg: u8, // the register, or the base register of memory
+    pub(package) kind: u8,
+    pub(package) reg: u8,
     pub(package) off: i32,
-    pub(package) val: u32, // LC_VAL: the value index
+    pub(package) val: u32,
 }
 
 extend Lc as Copy {}
@@ -173,25 +148,18 @@ pub(package) const LC_REG: u8 = 0;
 pub(package) const LC_MEM: u8 = 1;
 pub(package) const LC_VAL: u8 = 2;
 
-/// The register file of type `t`: false for the general registers, true for the vector ones. Memory types
-/// are neither (`in_mem`).
 pub(package) const fn is_v(t: u8) bool {
     return is_float(t);
 }
 
-/// Whether values of type `t` live in memory.
 pub(package) const fn in_mem(t: u8) bool {
     return t == T_I128 || is_vec(t);
 }
 
-/// Whether memory value type `t` may also be in a vector register: a vector of 8 or 16 bytes.
 pub(package) const fn in_vreg(t: u8) bool {
     return is_vec(t) && (type_bytes(t, 8) == 8 || type_bytes(t, 8) == 16);
 }
 
-/// Whether instruction `v` of `b` (in block `bk`) is followed by a zero extension or a truncation of it
-/// alone, which the block returns next (a narrow result widened for the return, a wide one cut to it):
-/// either reads `v` in the return's register.
 pub(package) const fn zext_returned(b: &Body, bk: Block, v: u32) bool {
     if v + 2 >= bk.start + bk.len {
         return false;
@@ -201,8 +169,6 @@ pub(package) const fn zext_returned(b: &Body, bk: Block, v: u32) bool {
     return (z.op == O_ZEXT || z.op == O_TRUNC && is_int(z.ty)) && z.a == v && r.op == O_RET && r.a == v + 1;
 }
 
-/// Whether instruction `v` of `b` (in block `bk`) is followed by a plain store of it, then a return of it
-/// (a result also written through a pointer).
 pub(package) const fn store_returned(b: &Body, bk: Block, v: u32) bool {
     if v + 2 >= bk.start + bk.len {
         return false;
@@ -212,8 +178,6 @@ pub(package) const fn store_returned(b: &Body, bk: Block, v: u32) bool {
     return s.op == O_STORE && s.b == v && s.a != v && (s.aux & MEM_VOLATILE) == 0 && r.op == O_RET && r.a == v;
 }
 
-/// The location value index `x` is read from now (`va`): its register, its slot at stack pointer `sp` +
-/// off, its incoming argument at frame pointer `fp` + off, else the value to rematerialize.
 pub(package) const fn loc_of(va: &Vector<Va>, x: u32, sp: u8, fp: u8) Lc {
     let a = va[x as usize];
     if a.reg != NOREG {
@@ -244,16 +208,11 @@ pub(package) const fn mv_reg(src: Lc, reg: u8, v: bool, bytes: u32) Mv {
     return Mv { src: src, dst: lc_reg(reg), v: v, bytes: bytes, done: false };
 }
 
-/// A generator the parallel-move resolver (`resolve_moves`) drives.
 pub(package) interface Mover {
-    /// One move of `bytes` bytes (`v`: a float or memory value) from `src` to `dst`.
     fn do_move(self: &mut Self, src: Lc, dst: Lc, v: bool, bytes: u32);
-    /// A location that breaks a cycle by holding move `m`'s source: a free register of its file, else a free
-    /// stack location of 64 bytes, aligned 16.
     fn scratch(self: &mut Self, m: Mv) Lc;
 }
 
-/// The registers the pending moves of `mv` read or write, a bit each (a memory location's base too).
 pub(package) const fn move_regs(mv: &Vector<Mv>) u64 {
     let mut r: u64 = 0;
     for i in 0..mv.len() {
@@ -271,12 +230,11 @@ pub(package) const fn move_regs(mv: &Vector<Mv>) u64 {
     return r;
 }
 
-/// Perform the pending moves of `g` as one parallel move: a move waits while its destination is a pending
-/// move's source; a cycle breaks through a scratch register or slot (`Mover::scratch`).
+/// Execute `g`'s pending moves as a simultaneous parallel move, breaking cycles via `Mover::scratch`.
+/// Terminates in at most `2 * n` rounds (each round retires a move or breaks one cycle).
 pub(package) fn resolve_moves<G: RegGen + Mover>(g: &mut G) {
     let n = g.cr_ref().mv.len();
     let mut left = n;
-    // Each round performs a move or breaks a cycle (which frees one): at most 2n rounds.
     for _ in 0..2 * n + 1 {
         if left == 0 {
             return;
@@ -307,9 +265,6 @@ pub(package) fn resolve_moves<G: RegGen + Mover>(g: &mut G) {
     assert(left == 0, "a parallel move did not finish");
 }
 
-// Whether writing `dst` (`dst_bytes`) overwrites `src` (`src_bytes`): either `dst` is a register
-// read by `src` (directly or as a memory base), or both are memory with the same base register and
-// overlapping byte intervals.
 pub(package) const fn moves_conflict(dst: Lc, dst_bytes: u32, src: Lc, src_bytes: u32) bool
     ensures |r| !(src.kind != LC_VAL && dst.kind == LC_REG && src.reg == dst.reg) || r
     ensures |r| !(src.kind == LC_MEM && dst.kind == LC_MEM && src.reg == dst.reg && dst.off as i64 < src.off as i64 + src_bytes as i64 && src.off as i64 < dst.off as i64 + dst_bytes as i64) || r
@@ -327,7 +282,6 @@ pub(package) const fn moves_conflict(dst: Lc, dst_bytes: u32, src: Lc, src_bytes
     return false;
 }
 
-// Whether move `i` of `mv` writes another pending move's source.
 const fn blocked(mv: &Vector<Mv>, i: usize) bool
     ensures |r| !(i as int < mv.view().len()) || r == exists j in 0..mv.view().len() {
         j != i as int && !mv.view()[j].done && moves_conflict(
@@ -359,27 +313,18 @@ const fn blocked(mv: &Vector<Mv>, i: usize) bool
     return false;
 }
 
-// Non-overwrite soundness of `moves_conflict`: when two memory moves on the same base do not
-// conflict, no stack byte offset `x` lies in both the written range and the read range.
 lemma moves_conflict_mem_disjoint(dst: Lc, dst_bytes: u32, src: Lc, src_bytes: u32, x: i64)
     requires dst.kind == LC_MEM && src.kind == LC_MEM && dst.reg == src.reg
     requires !moves_conflict(dst, dst_bytes, src, src_bytes)
     ensures !(dst.off as i64 <= x && x < dst.off as i64 + dst_bytes as i64 && src.off as i64 <= x && x < src.off as i64 + src_bytes as i64)
 {}
 
-// Parallel-move termination bound (`resolve_moves`): `n` pending moves take at most `n` progress
-// rounds and at most `n` cycle-breaking rounds, so `2 * n` rounds always drain `left` to 0.
 lemma resolve_moves_rounds_bound(n: nat, done_rounds: nat, break_rounds: nat)
     requires done_rounds <= n && break_rounds <= n
     ensures done_rounds + break_rounds <= 2 * n
     ensures done_rounds + break_rounds < 2 * n + 1
 {}
 
-/// The header parameter whose home block parameter `x` (a value index of `b`, homes `va`) may share: the
-/// one its block's jump back passes it to alone, of a home of its own of the same type, when nothing in
-/// the block or the jump reads that parameter; else NONE. The block may end in a branch whose one edge
-/// goes back and whose other leaves with that parameter dead (no argument of the edge, not live into
-/// its target), when `x`'s range ends in the block: the parameter's home is `x`'s to the block's end.
 pub(package) fn back_share(b: &Body, lv: &lv::Live, va: &Vector<Va>, x: u32) u32 {
     let ni = b.insts.len() as u32;
     let p = x - ni;
@@ -389,7 +334,6 @@ pub(package) fn back_share(b: &Body, lv: &lv::Live, va: &Vector<Va>, x: u32) u32
     if t.op != O_JMP && t.op != O_BR {
         return NONE;
     }
-    // The edge back (`be`) and, of a branch, the other (`oe`).
     let mut be = t.a;
     let mut oe = NONE;
     if t.op == O_BR {
@@ -416,14 +360,12 @@ pub(package) fn back_share(b: &Body, lv: &lv::Live, va: &Vector<Va>, x: u32) u32
             px = ni + hb.param_start + q;
         }
     }
-    // A value with segments changes places: it shares no home.
     if px == NONE || va[px as usize].home != H_FIXED && va[px as usize].home != H_SLOT || lv::xty(b, px) != lv::xty(
         b,
         x,
     ) || lv.seg_val(px) || lv.seg_val(x) {
         return NONE;
     }
-    // No instruction of the block, nor its jump, reads the header parameter.
     let pv = VPARAM | px - ni;
     let mut us = Vector::<Value>::new();
     for i in jb.start..jb.start + jb.len - 1 {
@@ -452,9 +394,6 @@ pub(package) fn back_share(b: &Body, lv: &lv::Live, va: &Vector<Va>, x: u32) u32
     return px;
 }
 
-/// Whether `b` has a call, copy or fill right before a return: the only place a sibling call may be (the
-/// generators' `sib_shape`, `mem_tail_shape`), which `tail_ok`'s frame test (`lir::verify::frame_escapes`)
-/// serves.
 pub(package) const fn tail_candidate(b: &Body) bool {
     for i in 1..b.insts.len() {
         let op = b.insts[i - 1].op;
@@ -465,9 +404,6 @@ pub(package) const fn tail_candidate(b: &Body) bool {
     return false;
 }
 
-/// The block parameter whose stack slot instruction `x` of `b` (homes `va`), spilled without a home, may
-/// take as its own (`lv::Live::slot_partner`): a parameter `x` reads, in a slot of its own, of `x`'s type,
-/// a value in a register. NONE else.
 pub(package) fn step_slot(b: &Body, lv: &lv::Live, va: &Vector<Va>, x: u32) u32 {
     let ni = b.insts.len() as u32;
     if x >= ni || lv.seg_val(x) {
@@ -491,8 +427,6 @@ pub(package) fn step_slot(b: &Body, lv: &lv::Live, va: &Vector<Va>, x: u32) u32 
     return NONE;
 }
 
-/// A line row at code position `at` for location `loc` (a `lines` index) into `rows` when it differs from
-/// the last: code position << 32 | location.
 pub(package) fn row(rows: &mut Vector<u64>, at: u64, loc: u32) {
     let n = rows.len();
     if loc == 0 || n != 0 && (rows[n - 1] & 0xFFFFFFFF) as u32 == loc {
@@ -505,9 +439,6 @@ pub(package) fn row(rows: &mut Vector<u64>, at: u64, loc: u32) {
     rows.push(at << 32 | loc as u64);
 }
 
-/// A generator's object symbols (`osym_of`): per package symbol, its object symbol in the generator's
-/// object (NONE until used), and the package symbols set. An object sets a few hundred of the entries, so
-/// one table serves the objects a worker compiles in turn (`clear`).
 pub(package) struct Osyms {
     pub(package) at: Vector<u32>,
     pub(package) set: Vector<u32>,
@@ -518,7 +449,6 @@ extend Osyms {
         return Osyms { at: Vector::<u32>::new(), set: Vector::<u32>::new() };
     }
 
-    /// The table of a new object: every entry NONE.
     pub(package) fn clear(self: &mut Self) {
         for i in 0..self.set.len() {
             self.at[self.set[i] as usize] = NONE;
@@ -527,8 +457,6 @@ extend Osyms {
     }
 }
 
-/// The object symbol of body symbol `s` of `b` (package `p`) in object `o`, through the per package
-/// symbol cache `osym`.
 pub(package) fn osym_of(p: &Package, b: &Body, o: &mut ob::Obj, osym: &mut Osyms, s: u32) u32 {
     if osym.at.len() < p.syms.len() {
         let old = osym.at.len();
@@ -541,7 +469,6 @@ pub(package) fn osym_of(p: &Package, b: &Body, o: &mut ob::Obj, osym: &mut Osyms
     if osym.at[g] == NONE {
         let ps = p.syms[g];
         let nm0 = p.spell(ps.name);
-        // `__sc_x_<name>` is a C library name's alias (a macro of a scoped extern header).
         let nm = if !p.defines(g as u32) && nm0.starts_with("__sc_x_") {
             nm0.slice(7, nm0.len())
         } else {
@@ -553,26 +480,17 @@ pub(package) fn osym_of(p: &Package, b: &Body, o: &mut ob::Obj, osym: &mut Osyms
     return osym.at[g];
 }
 
-/// A safepoint tick's call of `__sc_preempt_check` that a register-keeping thunk takes (`tick_calls`): the
-/// thunk saves every register a value may hold (or GP registers only when no vector register is live), makes
-/// the call and returns its result in the generator's scratch register, so the call writes no home and needs
-/// no save around it. It runs once in 2048 ticks.
+/// Safepoint tick-thunk tags (`Core.tick`): `TK_PRE` wraps `__sc_preempt_check` in a register-saving
+/// thunk returning in the primary scratch reg; `TK_BOTH` combines `__sc_preempt_check` + `__sc_cancel_tick`
+/// (results in secondary and primary scratch regs); `TK_SKIP` elides the paired second call.
 pub(package) const TK_PRE: u8 = 1;
-/// That call with the call of `__sc_cancel_tick` right after it (a combined safepoint's), which the thunk
-/// makes too: the thunk returns the first call's result in the second scratch register (`IP1` / `r10d`) and
-/// the second call's result in the primary scratch register (`IP0` / `r11d`).
 pub(package) const TK_BOTH: u8 = 2;
-/// The second call of a TK_BOTH pair: its thunk makes it, and it emits nothing.
 pub(package) const TK_SKIP: u8 = 3;
-/// The thunks' object symbols: global and hidden in the object that defines `__sc_preempt_check`
-/// (`tick_syms`), which each object's tick calls name.
 pub(package) const TK_PRE_SYM: str<'static> = "__sc_tk.pre";
 pub(package) const TK_BOTH_SYM: str<'static> = "__sc_tk.both";
 pub(package) const TK_PRE_GP_SYM: str<'static> = "__sc_tk.pre_gp";
 pub(package) const TK_BOTH_GP_SYM: str<'static> = "__sc_tk.both_gp";
 
-/// The package symbols of `__sc_preempt_check` and `__sc_cancel_tick` when package `p` defines both (the
-/// object that defines the first makes the thunks), else NONE: the tick calls are then plain calls.
 pub(package) const fn tick_syms(p: &Package) (u32, u32) {
     let pre = p.find_symbol("__sc_preempt_check");
     let can = p.find_symbol("__sc_cancel_tick");
@@ -582,9 +500,6 @@ pub(package) const fn tick_syms(p: &Package) (u32, u32) {
     return (pre, can);
 }
 
-/// Per instruction of body `b` (`out`), how a tick thunk takes it (`TK_*`, 0 for none): a call of package
-/// symbol `pre` with no argument, paired with a call of `can` with no argument right after it in its block
-/// (`TK_BOTH` / `TK_SKIP`). Nothing when `pre` is NONE (`tick_syms`).
 pub(package) fn tick_calls(b: &Body, lv: &lv::Live, pre: u32, can: u32, out: &mut Vector<u8>) {
     fill(out, b.insts.len(), 0);
     if pre == NONE {
@@ -614,6 +529,7 @@ pub(package) fn arg_relays_with<T>(
     lay_call: fn(&mut T, Inst) bool,
 ) {
     let bp = cr_ref(g).bp;
+    // Safety: `Core.bp` points to the immutable `Body` currently being compiled and outlives this call.
     let b = unsafe &*bp;
     let ni = b.insts.len();
     let l0 = &mut cr_of(g).lv;
@@ -622,8 +538,6 @@ pub(package) fn arg_relays_with<T>(
     l0.relay_lo.truncate(0);
     let mut us = replace(&mut cr_of(g).ar_us, Vector::<Value>::new());
     let mut stores = replace(&mut cr_of(g).ar_stores, Vector::<u32>::new());
-    // The groups: per argument, its slot << 32 | its call; per store, its group << 32 | the store
-    // (bit 31: a part's value). `covered`: per slot, the uses its groups account for.
     let mut groups = replace(&mut cr_of(g).ar_groups, Vector::<u64>::new());
     let mut gst = replace(&mut cr_of(g).ar_gst, Vector::<u64>::new());
     let mut covered = replace(&mut cr_of(g).ar_cov, Vector::<u32>::new());
@@ -655,7 +569,6 @@ pub(package) fn arg_relays_with<T>(
                     continue;
                 }
                 let s = b.insts[v as usize].a;
-                // The stores into the slot before the call, nearest first; each part's first is its value.
                 stores.truncate(0);
                 let mut seen: u32 = 0;
                 let mut whole = true;
@@ -664,7 +577,6 @@ pub(package) fn arg_relays_with<T>(
                     j -= 1;
                     let u = b.insts[j as usize];
                     if u.op != O_STORE || (u.a & (VPARAM | VFLAG)) != 0 || b.insts[u.a as usize].op != O_SLOTADDR || b.insts[u.a as usize].a != s {
-                        // Another use of the slot's addresses (an earlier call's argument) ends the run.
                         if lv::reads_slot(b, u, s, &mut us) {
                             break;
                         }
@@ -686,8 +598,6 @@ pub(package) fn arg_relays_with<T>(
                     continue;
                 }
                 let gr = groups.len() as u64;
-                // The argument, and each store once: another argument of this call from the slot has
-                // counted its stores.
                 let mut h = groups.len();
                 let mut again = false;
                 while h > 0 && groups[h - 1] as u32 == c {
@@ -706,7 +616,6 @@ pub(package) fn arg_relays_with<T>(
     if groups.len() == 0 {
         return;
     }
-    // Each slot's address uses: operands, call arguments and edge arguments.
     let mut uses = replace(&mut cr_of(g).ar_uses, Vector::<u32>::new());
     defer {
         cr_of(g).ar_uses = uses;
@@ -721,7 +630,6 @@ pub(package) fn arg_relays_with<T>(
             }
         }
     }
-    // A slot whose every address use its groups account for: their stores relay.
     let l = &mut cr_of(g).lv;
     for z in 0..gst.len() {
         let gr = groups[(gst[z] >> 32) as usize];
@@ -754,8 +662,6 @@ pub(package) fn arg_relays_with<T>(
     }
 }
 
-// Whether call `t` of `b` passes an aggregate as a slot's address (`arg_relays`' arguments, before their
-// layout).
 const fn slot_agg_arg(b: &Body, t: Inst) bool {
     for q in 0..b.pool[t.b as usize] {
         let v = b.pool[(t.c + q) as usize];
@@ -766,9 +672,6 @@ const fn slot_agg_arg(b: &Body, t: Inst) bool {
     return false;
 }
 
-/// Aggregate argument `v` (`loc`) of call `i` taken from its relayed stores' values (`arg_relays`): into
-/// `cr.mv` for those in a register or a home, else into `vals` (part register << 32 | value) for after it;
-/// whether it is.
 pub(package) fn relay_parts<G: RegGen>(g: &mut G, i: u32, v: Value, loc: ab::ALoc, vals: &mut Vector<u64>) bool {
     let b = g.cr_ref().b();
     if g.cr_ref().lv.relay.len() == 0 || (v & (VPARAM | VFLAG)) != 0 || b.insts[v as usize].op != O_SLOTADDR {
@@ -801,12 +704,8 @@ pub(package) fn relay_parts<G: RegGen>(g: &mut G, i: u32, v: Value, loc: ab::ALo
     return any;
 }
 
-/// `parts_taken`'s mark of a 16-byte vector load of two 8-byte vector register parts, the first's number below.
 pub(package) const SPAN: u32 = 0x80000000;
 
-/// The 16-byte vector access `t` (pointers `ptr` bytes) spans, whole, vector register parts `q` and `q + 1` of
-/// 8 bytes each of location `loc` of call layout `lay` (System V's two eightbytes of floats): `q | SPAN`, else
-/// NONE.
 pub(package) const fn span_part(lay: &ab::CallLayout, ptr: u32, loc: ab::ALoc, ty: u8, off: u32) u32 {
     if !is_vec(ty) || type_bytes(ty, ptr) != 16 {
         return NONE;
@@ -821,11 +720,6 @@ pub(package) const fn span_part(lay: &ab::CallLayout, ptr: u32, loc: ab::ALoc, t
     return NONE;
 }
 
-/// Whether every use of parameter value index `x` of `b` (an aggregate the body takes in registers, `loc`
-/// of its own layout `lay`, pointers `ptr` bytes) is a load in the entry block, before any instruction
-/// that `clobbers` registers, of one whole part of 4 bytes or more, or a 16-byte vector of two 8-byte vector
-/// parts (`span_part`), no two of the same part: then each load takes its part's register, appended to
-/// `taken` (part << 32 | load); else `taken` stays as it was. `uses` is scratch.
 pub(package) fn parts_taken(
     b: &Body,
     lv: &lv::Live,
@@ -849,7 +743,6 @@ pub(package) fn parts_taken(
             reads += (uses[q] == v) as u32;
         }
         if reads == 0 {
-            // A call before a load would take its register.
             if clobbers(b, t) {
                 break;
             }
@@ -868,7 +761,6 @@ pub(package) fn parts_taken(
                 part = q;
             }
         }
-        // The parts a load takes: one, or two for a span.
         let lo = part & ~SPAN;
         let hi = lo + ((part & SPAN) != 0) as u32;
         for q in mark..taken.len() {
@@ -902,9 +794,6 @@ pub(package) fn held_params(b: &Body, lay: &ab::CallLayout, out: &mut Vector<boo
     }
 }
 
-/// Whether address `v` of `b` may point into the frame: a slot's address or that of an entry parameter
-/// `held` marks (an aggregate whose memory the frame holds), through `ptradd` bases and `select`s, followed
-/// FRAME_DEPTH steps; a block parameter or an integer made a pointer may, being followed no further.
 pub(package) fn frame_based(b: &Body, held: &Vector<bool>, v: Value, depth: u32) bool {
     if v == VNONE || (v & VFLAG) != 0 {
         return false;
@@ -934,11 +823,8 @@ pub(package) fn frame_based(b: &Body, held: &Vector<bool>, v: Value, depth: u32)
     return false;
 }
 
-/// `frame_based` follows at most FRAME_DEPTH steps.
 pub(package) const FRAME_DEPTH: u32 = 8;
 
-/// Per slot of `b`, the uses of its addresses (`lv.uses`, before the code generator consumes any), into
-/// `out`.
 pub(package) fn slot_uses(b: &Body, lv: &lv::Live, out: &mut Vector<u32>) {
     out.truncate(0);
     out.resize_default(b.slots.len());
@@ -950,11 +836,6 @@ pub(package) fn slot_uses(b: &Body, lv: &lv::Live, out: &mut Vector<u32>) {
     }
 }
 
-/// The count of the loads right after call `i` of `b` whose values its aggregate result's register parts
-/// (`lay`'s result, pointers `ptr` bytes) give: each reads one whole part or half of one (`result_part`) at the
-/// result's address, a slot's whose addresses nothing uses but the call and those loads (`suse`, from
-/// `slot_uses`), and none folds into its user (`lv.pfold`: a memory operand reads the slot); then the
-/// call stores nothing. 0 when not.
 pub(package) const fn result_loads(b: &Body, lv: &lv::Live, lay: &ab::CallLayout, ptr: u32, suse: &Vector<u32>, i: u32) u32 {
     let t = b.insts[i as usize];
     let rl = lay.ret;
@@ -962,7 +843,6 @@ pub(package) const fn result_loads(b: &Body, lv: &lv::Live, lay: &ab::CallLayout
     if rl.kind != ab::L_REG || (rv & (VPARAM | VFLAG)) != 0 || b.insts[rv as usize].op != O_SLOTADDR {
         return 0;
     }
-    // A 16-byte vector part: two loads of its halves.
     let mut most = rl.n as u32;
     for q in 0..rl.n as u32 {
         let pa = lay.parts[(rl.p0 + q) as usize];
@@ -982,8 +862,6 @@ pub(package) const fn result_loads(b: &Body, lv: &lv::Live, lay: &ab::CallLayout
     return ast::pick(suse[b.insts[rv as usize].a as usize] == n + 1, n, 0);
 }
 
-/// The part (0 ..) of call layout `lay`'s register result that load `u` reads whole (pointers `ptr`
-/// bytes), or an 8-byte integer half of (`half_part`), else NONE.
 pub(package) const fn result_part(lay: &ab::CallLayout, ptr: u32, u: Inst) u32 {
     let rl = lay.ret;
     let sz = type_bytes(u.ty, ptr);
@@ -998,14 +876,9 @@ pub(package) const fn result_part(lay: &ab::CallLayout, ptr: u32, u: Inst) u32 {
     return half_part(lay, ptr, rl, u.ty, u.c);
 }
 
-/// `half_part`'s marks of the low and the high 8 bytes of a 16-byte vector register part, the part's number
-/// below.
 pub(package) const HALF_LO: u32 = 0x40000000;
 pub(package) const HALF_HI: u32 = 0x20000000;
 
-/// The 16-byte vector register part of location `loc` of call layout `lay` (Microsoft x64's xmm0 of a
-/// 128-bit integer) whose low (`q | HALF_LO`) or high (`q | HALF_HI`) 8 bytes the 8-byte integer access of
-/// type `ty` at `off` is (pointers `ptr` bytes), else NONE: a `movq` and a byte shift move such a half.
 pub(package) const fn half_part(lay: &ab::CallLayout, ptr: u32, loc: ab::ALoc, ty: u8, off: u32) u32 {
     if loc.n != 1 || !is_int(ty) || type_bytes(ty, ptr) != 8 || ty == T_I128 {
         return NONE;
@@ -1019,8 +892,6 @@ pub(package) const fn half_part(lay: &ab::CallLayout, ptr: u32, loc: ab::ALoc, t
     return NONE;
 }
 
-/// The part (0 ..) of register-passed argument `loc` (of call layout `lay`, pointers `ptr` bytes) that
-/// store `u` of `b` writes whole, else NONE.
 pub(package) const fn arg_part(b: &Body, lay: &ab::CallLayout, ptr: u32, loc: ab::ALoc, u: Inst) u32 {
     if (u.aux & MEM_VOLATILE) != 0 || (u.b & VFLAG) != 0 {
         return NONE;
@@ -1035,44 +906,33 @@ pub(package) const fn arg_part(b: &Body, lay: &ab::CallLayout, ptr: u32, loc: ab
     return NONE;
 }
 
-/// Sentinel in `Core.salias`: the slot's bytes live in the caller's sret memory.
-pub(package) const SLOT_RET: u32 = NONE - 1;
+pub(package) const SLOT_RET: u32 = NONE - 1; /// `Core.salias` sentinel: slot aliases caller's sret memory
 
-/// The register and slot state both register code generators keep per body, and the methods they share
-/// over it.
+/// Shared per-body register, stack-slot, join-snapshot, and segment state for `a64gen` and `x64gen`.
+/// `pkg`, `bp`, and `o` are borrowed raw pointers valid between `rebind` and `detach`.
 pub(package) struct Core {
-    pub(package) err: String, // the first refusal, empty when every body compiled
+    pub(package) err: String,
     pub(package) o: *mut ob::Obj,
     pub(package) ptr: u32,
-    // ---- per body ----
     pub(package) bp: *const Body,
     pub(package) lv: lv::Live,
     pub(package) va: Vector<Va>,
-    pub(package) owner: Vector<u32>, // per register number, the value index it holds, NONE
-    /// Per register number, the parameter of a block after a loop that shares it with the loop's parameter
-    /// (`lv::Live::share`): it holds the register on when the value that holds it now (the loop's
-    /// parameter, or the step `def_step` defines in its register) is released. NONE else.
-    pub(package) held: u64, // a bit per register whose `owner` is a value
-    pub(package) lock: u64, // registers the current instruction reads or writes
-    pub(package) tmps: u64, // registers the current instruction took as temporaries
+    pub(package) owner: Vector<u32>,
+    pub(package) held: u64,
+    pub(package) lock: u64,
+    pub(package) tmps: u64,
     pub(package) fixed_busy: u64,
-    pub(package) rstore: Vector<u32>, // per instruction, 1 + the result part a store moves into its register (`ret_stores`), else 0
-    pub(package) pos: u32, // the layout position of the block being compiled
-    pub(package) shared: Vector<u32>, // the values that share another's slot, which that one frees (`back_share`, `step_slot`)
-    pub(package) dying: Vector<u32>, // values whose register frees after the current instruction
-    pub(package) pheld: Vector<bool>, // per entry parameter, an aggregate whose memory the frame holds (`frame_escapes`)
-    pub(package) ends: Vector<u32>, // values by the position their range ends at (CSR, `ends_at`)
+    pub(package) rstore: Vector<u32>,
+    pub(package) pos: u32,
+    pub(package) shared: Vector<u32>,
+    pub(package) dying: Vector<u32>,
+    pub(package) pheld: Vector<bool>,
+    pub(package) ends: Vector<u32>,
     pub(package) ends_at: Vector<u32>,
     pub(package) spill_base: u32,
     pub(package) spill_top: u32,
-    pub(package) free_slots: Vector<u64>, // size << 32 | offset of a released spill slot
+    pub(package) free_slots: Vector<u64>,
     pub(package) tail_ok: bool,
-    // A block that does not keep the register state (`lv::Live::continues`) and whose predecessors are all before it in
-    // the layout starts with the registers its branches into it agree on (`join_in`): per block, its
-    // predecessors' count when they are all before it (`jneed`, NONE), the snapshot of its branches'
-    // registers (`jat`, into `jpool`: per register the instruction value it holds, NONE), the predecessors
-    // that branched into it so far (`jcnt`, the last one `jlast`), and whether a stub branched into it
-    // (`jbad`); `stubbing` while the late stubs are emitted.
     pub(package) jneed: Vector<u32>,
     jat: Vector<u32>,
     jmask: Vector<u64>,
@@ -1082,18 +942,13 @@ pub(package) struct Core {
     jlast: Vector<u32>,
     jbad: Vector<bool>,
     pub(package) stubbing: bool,
-    // Register segments (`lv::Live::segments`): per segment, its register (NOREG until a block or an edge
-    // opens it, `SEG_DEAD`); per value with segments, its stack home (`H_SLOT` or `H_ARG`; `H_NONE`: none
-    // yet) and that home's offset.
     pub(package) seg_reg: Vector<u8>,
     pub(package) sv_home: Vector<u8>,
     pub(package) sv_off: Vector<i32>,
     pub(package) sv_written: Vector<bool>,
-    // Calls.
     pub(package) lay: ab::CallLayout,
     pub(package) self_lay: ab::CallLayout,
     pub(package) uses: Vector<Value>,
-    // Shared generator state.
     pub(package) pkg: *const Package,
     pub(package) vregs: u32,
     pub(package) stepping: bool,
@@ -1182,7 +1037,6 @@ pub(package) struct Core {
     pub(package) kwords: Vector<u64>,
     pub(package) cg_verify: bool,
     pub(package) vscratch: cgv::Scratch,
-    // Reused per-body scratch for `arg_relays`.
     pub(package) ar_us: Vector<Value>,
     pub(package) ar_stores: Vector<u32>,
     pub(package) ar_groups: Vector<u64>,
@@ -1192,7 +1046,6 @@ pub(package) struct Core {
 }
 
 extend Core {
-    /// The state of a generator for package `pkg` writing `o`, with `nregs` register numbers.
     pub(package) fn new(pkg: &Package, o: &mut ob::Obj, nregs: u32) Core {
         let mut owner = Vector::<u32>::with_capacity(nregs as usize);
         for _ in 0..nregs {
@@ -1227,8 +1080,6 @@ extend Core {
         };
     }
 
-    /// Rebind this pooled generator core to a new package and object, clearing all object-scoped state
-    /// while retaining per-body scratch vector capacities.
     pub(package) fn rebind(self: &mut Self, pkg: &Package, o: &mut ob::Obj) {
         self.err.clear();
         self.o = o;
@@ -1287,7 +1138,6 @@ extend Core {
         self.cg_verify = cgv::enabled();
     }
 
-    /// Clear transient pointers and object symbol maps before returning this core to a pool.
     pub(package) fn unbind(self: &mut Self) {
         self.o = null;
         self.pkg = null;
@@ -1300,13 +1150,9 @@ extend Core {
         return pref(self.pkg);
     }
 
-    // The home register of the parameter jump `t` passes `v` to (once), when the jump is no back edge, so
-    // nothing reads that parameter's earlier value here (`def_step` takes the back edges): `v` defined
-    // there needs no move. NOREG else.
     pub(package) const fn jump_reg(self: &Self, b: &Body, t: Inst, v: Value) u8 {
         let tg = b.edge_target(t.a);
         let mut h = self.lv.inner[self.lv.def_blk[v as usize] as usize];
-        // Each step leaves one loop: at most one per block.
         for _ in 0..b.blocks.len() {
             if h == NONE {
                 break;
@@ -1331,11 +1177,8 @@ extend Core {
         return ast::pick(r == NOREG || ((self.lock | self.tmps) & bit(r)) != 0, NOREG, r);
     }
 
-    // Free value index `x`'s register and slot.
     pub(package) fn release(self: &mut Self, x: u32) {
         let va = self.va[x as usize];
-        // The plan's register stays a home to its block's end (`lv::Live::bmask`), but one no other value
-        // of the plan takes there (`lv::Live::solo`): a temporary may then.
         if va.reg != NOREG && self.owner[va.reg as usize] == x {
             self.set_owner(va.reg, NONE);
             if va.home == H_FIXED && self.lv.seg_val(x) && self.lv.releases_reg(self.b(), self.pos, self.cur, x, va.reg) {
@@ -1350,7 +1193,6 @@ extend Core {
             };
             self.free_slots.push(n as u64 << 32 | (va.off as u32) as u64);
         }
-        // A segment's value that ends in the segment's register: its stack home too.
         if va.home == H_FIXED && self.lv.seg_val(x) && self.sv_home[x as usize] == H_SLOT {
             let n = type_bytes(self.xty(x), self.ptr).max(8);
             self.free_slots.push(n as u64 << 32 | (self.sv_off[x as usize] as u32) as u64);
@@ -1362,9 +1204,7 @@ extend Core {
         w.dirty = false;
     }
 
-    // `same_moves` one way: each move of edge `e` is one of edge `o`'s.
     pub(package) const fn moves_within(self: &Self, e: u32, o: u32) bool {
-        // An edge into a segment loads its value on that edge alone.
         if self.seg_enters(e) || self.seg_enters(o) {
             return false;
         }
@@ -1397,7 +1237,6 @@ extend Core {
         return true;
     }
 
-    // A stack slot of `size` bytes aligned to `al` (memory values and spills); its sp offset.
     pub(package) const fn slot_alloc(self: &mut Self, size0: u32, al0: u32) u32 {
         let size = ast::pick(size0 < 8, 8u32, size0);
         let al = ast::pick(al0 < 8, 8u32, al0);
@@ -1430,10 +1269,6 @@ extend Core {
         return i + 2 == bk.start + bk.len && r.op == O_RET && r.a == VNONE;
     }
 
-    // Whether call `t`, instruction `i`, is right before the return of its result (or of nothing, for a call
-    // of no result), not into memory: a sibling call's shape, which `shrinkable` reads with `tail_ok` (when
-    // the call is no sibling call all the same, the warm code calls, and the body is compiled again
-    // unshrunk).
     pub(package) const fn call_tail_shape(self: &Self, i: u32, t: Inst) bool {
         let b = self.b();
         if t.op != O_CALL && t.op != O_CALLIND {
@@ -1447,9 +1282,6 @@ extend Core {
         return r.op == O_RET && (r.a == i && t.ty != T_NONE || r.a == VNONE && t.ty == T_NONE) && (b.pool[t.b as usize + 2] & AGG) == 0;
     }
 
-    /// Whether edge `e` of the current block's terminator runs less often than its other edge `o`: its
-    /// target is a rare block and `o`'s is not, or it leaves the block's innermost loop and `o` stays in
-    /// it. Such an edge's moves go on its own path, and the branch taken is `o`'s.
     pub(package) const fn colder(self: &Self, e: u32, o: u32) bool {
         let b = self.b();
         let te = b.edge_target(e);
@@ -1483,13 +1315,11 @@ extend Core {
         return false;
     }
 
-    // Whether instruction `j` emits no flag-modifying machine code (and therefore leaves CPU flags untouched).
     pub(package) const fn zero_emit(self: &Self, j: u32) bool {
         let jj = j as usize;
         return !self.lv.seg_val(j) && (self.va[jj].home == H_REMAT || self.lv.pfold[jj] || self.lv.seen(j) != j);
     }
 
-    // Whether the next emitting instruction of the block after `i` is a branch or a select on value `v`.
     pub(package) const fn next_reads(self: &Self, i: u32, v: Value) bool {
         let b = self.b();
         let k = self.lv.def_blk[i as usize];
@@ -1506,7 +1336,6 @@ extend Core {
         return (n.op == O_BR || n.op == O_SELECT) && self.vx(n.a) == self.vx(v);
     }
 
-    // Move trailing empty blocks and debug rows from `old_at` back to `new_at` after eliding a fallthrough jump.
     pub(package) fn shift_tail(self: &mut Self, q: u32, old_at: u32, new_at: u32) {
         let mut j = q;
         while j > 0 {
@@ -1542,7 +1371,6 @@ extend Core {
         ));
     }
 
-    // Register `r` holds value `x` from now on (NONE: no value).
     pub(package) const fn set_owner(self: &mut Self, r: u8, x: u32) {
         if self.cg_verify && x != NONE {
             let old = self.owner[r as usize];
@@ -1559,7 +1387,6 @@ extend Core {
         }
     }
 
-    // Bind register `r` to value index `x` as its newest copy.
     pub(package) fn bind(self: &mut Self, x: u32, r: u8) {
         self.set_owner(r, x);
         self.lock |= bit(r);
@@ -1569,8 +1396,6 @@ extend Core {
         va.clean = false;
     }
 
-    // Whether value index `x` shares another value's slot, which that one frees (`back_share`,
-    // `step_slot`).
     pub(package) const fn is_shared(self: &Self, x: u32) bool {
         for k in 0..self.shared.len() {
             if self.shared[k] == x {
@@ -1580,7 +1405,6 @@ extend Core {
         return false;
     }
 
-    // Whether value index `x` has its last use in the current instruction.
     pub(package) const fn dies(self: &Self, x: u32) bool {
         for k in 0..self.dying.len() {
             if self.dying[k] == x {
@@ -1590,7 +1414,6 @@ extend Core {
         return false;
     }
 
-    // Whether the current instruction reads value `x`.
     pub(package) const fn read_now(self: &Self, x: u32) bool {
         let us = self.lv.uses_of(self.cur);
         for k in 0..us.len() {
@@ -1601,7 +1424,6 @@ extend Core {
         return false;
     }
 
-    // The value whose low bits value `v` is: the source of a folded truncation (`lv::FOLD_TRUNC`), else `v`.
     pub(package) const fn narrow_src(self: &Self, v: Value) Value {
         return if v != VNONE && (v & (VPARAM | VFLAG)) == 0 && self.lv.pfold[v as usize] && self.b().insts[v as usize].op == O_TRUNC {
             self.b().insts[v as usize].a
@@ -1610,7 +1432,6 @@ extend Core {
         };
     }
 
-    // One use of value index `x` done: it frees after the current instruction when that was its last.
     pub(package) fn use_once(self: &mut Self, x: u32) {
         self.lv.uses[x as usize] -= 1;
         if self.lv.uses[x as usize] == 0 && self.lv.end[x as usize] == self.pos {
@@ -1618,7 +1439,6 @@ extend Core {
         }
     }
 
-    // The memory value instruction `i` defines: a slot; its sp offset.
     pub(package) fn mdef(self: &mut Self, i: u32) i64 {
         let x = self.vx(i);
         let t = self.xty(x);
@@ -1628,10 +1448,6 @@ extend Core {
         return off;
     }
 
-    // Whether memory value `i`, a load of the stack bytes at sp offset `off`, takes those bytes as its home
-    // (no copy): its range ends in its block and no instruction up to its last read there writes memory but
-    // into another slot, or as that last read, a call (the span of the slot it loads reaches that read, `lv::Live::place_slots`, so no
-    // slot that shares its bytes is written while it lives). Bound when so.
     pub(package) fn load_in_place(self: &mut Self, i: u32, off: i64) bool {
         let b = self.b();
         let k = self.lv.def_blk[i as usize];
@@ -1648,7 +1464,6 @@ extend Core {
         for j in i + 1..bk.start + bk.len {
             let t = b.insts[j as usize];
             let other = (t.op == O_STORE || t.op == O_MEMSET || t.op == O_MEMCPY) && s != NONE && (t.a & (VPARAM | VFLAG)) == 0 && b.insts[t.a as usize].op == O_SLOTADDR && b.insts[t.a as usize].a != s;
-            // A call that is the last read takes its arguments before it runs.
             let last_arg = (t.op == O_CALL || t.op == O_CALLIND) && !self.lv.reads_after(b, k, j, i);
             if lv::writes_mem(t) && !other && !last_arg && self.lv.reads_after(b, k, j - 1, i) {
                 return false;
@@ -1661,11 +1476,6 @@ extend Core {
         return true;
     }
 
-    // Whether memory value index `x` (value `v`), an argument call `i` passes by reference, may pass its own
-    // bytes rather than a copy: the call is its last use and reads it once, and the bytes are its alone (no
-    // other value's, `is_shared`) or a slot it was loaded from in place (`load_in_place`, sp offsets
-    // `slot_off`) whose last access is the call (`lv::Live::slot_end`), so what the callee writes there
-    // nothing reads.
     pub(package) const fn lends_home(self: &Self, x: u32, v: Value, i: u32, slot_off: &Vector<u32>) bool {
         let va = self.va[x as usize];
         if va.home != H_SLOT || !self.dies(x) {
@@ -1693,10 +1503,6 @@ extend Core {
         return n == 1;
     }
 
-    // The slot of `b` whose bytes are always those of entry parameter `x`, a memory value whose home holds it
-    // for the whole call (`H_REF`, `H_ARG`): every write of the slot is a whole store of `x` at its start,
-    // of its size, and every other use of its address a load, which may read `x`'s home in its place; the
-    // stores then copy nothing. NONE for none.
     pub(package) fn slot_alias(self: &Self, x: u32) u32 {
         let b = self.b();
         let ni = b.insts.len() as u32;
@@ -1733,10 +1539,6 @@ extend Core {
         return s;
     }
 
-    // The slot of `b` that a memory result goes through, and the load of it the returns read, when the
-    // slot's bytes may be the caller's result memory itself: every return returns that one whole load of
-    // the slot's start, which nothing else reads, and every other use of the slot's address is a store into
-    // it. (NONE, NONE) for none.
     pub(package) fn result_slot(self: &Self) (u32, u32) {
         let b = self.b();
         let ni = b.insts.len() as u32;
@@ -1782,10 +1584,6 @@ extend Core {
         return (s, l);
     }
 
-    // The store call `i`'s result in memory goes to, and its slot, when the result memory may be that slot
-    // in place of a slot of its own: the result's one use is a whole store into the slot's start, of the
-    // slot's size, after it but for slot addresses (`into_store`), which then writes nothing (the slot's
-    // span begins at the call, `lv::Live::place_slots`). (NONE, NONE) for none.
     pub(package) fn result_into(self: &Self, i: u32) (u32, u32) {
         let b = self.b();
         let ni = b.insts.len() as u32;
@@ -1810,9 +1608,6 @@ extend Core {
         return (j, s);
     }
 
-    // Whether entry parameter `x`, a memory value the caller passes by reference, is only the value of
-    // whole stores (a wide vector's split, `lir::wide`): it may then stay in the caller's memory (`H_REF`),
-    // which only those stores read.
     pub(package) fn stored_only(self: &Self, x: u32) bool {
         let b = self.b();
         let ni = b.insts.len() as u32;
@@ -1846,13 +1641,10 @@ extend Core {
         self.dying.truncate(0);
     }
 
-    // The type of value index `x`.
     pub(package) const fn xty(self: &Self, x: u32) u8 {
-        // A value a zero extension is a view of is stored with the zeros above its bits (`lv::Live::wide`).
         return ast::pick(self.lv.wide_at(x), T_I64, lv::xty(self.b(), x));
     }
 
-    // The body being compiled and the object: both outlive the generator's borrows.
     pub(package) const fn b(self: &Self) &'static Body {
         return bref(self.bp);
     }
@@ -1861,17 +1653,14 @@ extend Core {
         return oref(self.o);
     }
 
-    // Whether `v` is an integer constant; its bits in `out`.
     pub(package) const fn const_of(self: &Self, v: Value, out: &mut u64) bool {
         return lv::const_of(self.b(), v, out);
     }
 
-    // Whether value `x` is used after the current instruction.
     pub(package) const fn live_on(self: &Self, x: u32) bool {
         return self.lv.uses[x as usize] != 0 || self.lv.end[x as usize] > self.pos;
     }
 
-    // Whether value `x` is live into any outgoing edge of the current block.
     pub(package) fn live_out_any(self: &mut Self, x: u32) bool {
         let pos = self.pos;
         if self.lv.end[x as usize] <= pos {
@@ -1890,18 +1679,14 @@ extend Core {
         return false;
     }
 
-    // The type of value `v`.
     pub(package) const fn vt(self: &Self, v: Value) u8 {
         return self.b().type_of(v);
     }
 
-    // The value index of `v`.
     pub(package) const fn vx(self: &Self, v: Value) u32 {
         return self.lv.vix(self.b(), v);
     }
 
-    // Whether `v` is a view (`lv::FOLD_VIEW`) of a wider value: its register's bits above `v`'s are that
-    // value's, which no reader of `v` may write.
     pub(package) const fn narrow(self: &Self, v: Value) bool {
         let r = self.lv.seen(v);
         return r != v && type_bits(self.vt(v), self.ptr) < type_bits(self.vt(r), self.ptr);
@@ -1915,10 +1700,8 @@ extend Core {
         for j in 0..d.nbytes {
             zero = zero && p.bytes[(d.bytes + j) as usize] == 0;
         }
-        // COFF has no zero-filled thread-local section: `.tls$` holds every byte.
         zero = zero && !(tls && coff);
         let sec = if ps.sect != NONE {
-            // Its own section: every byte written.
             self.obj().named(p.spell(ps.sect), false)
         } else if tls && zero {
             ob::S_TBSS
@@ -2443,8 +2226,6 @@ extend Core {
     }
 }
 
-/// Build the thunk symbol name for rare void call `i` (`t`) when all arguments are integer/pointer
-/// constants or direct symbol addresses, and at most `max_regs` arguments are passed.
 pub(package) fn const_call_key(cr: &mut Core, i: u32, t: Inst, max_regs: u32, got_pic: bool, out: &mut String) bool {
     let p = cr.p();
     let b = cr.b();
@@ -2480,11 +2261,12 @@ pub(package) fn const_call_key(cr: &mut Core, i: u32, t: Inst, max_regs: u32, go
     return true;
 }
 
-/// The mask of register `r`.
 pub(package) const fn bit(r: u8) u64 {
     return 1u64 << r as u64;
 }
 
+// Safety: `Core.pkg`, `Core.bp`, and `Core.o` are installed by `rebind`/body setup and remain valid
+// and non-aliased (for `o`) until `detach` clears them before pooling.
 const fn pref(p: *const Package) &'static Package {
     return unsafe &*p;
 }
@@ -2497,18 +2279,14 @@ const fn oref(p: *mut ob::Obj) &'static mut ob::Obj {
     return unsafe &mut *p;
 }
 
-/// The chunk of a copy with `left` bytes to go: the largest power of two up to both `left` and `max` (a
-/// power of two), at least 1.
 pub(package) const fn chunk(left: u32, max: u32) u32 {
     let mut s = max;
-    // Each step halves `s`.
     while s > left && s > 1 {
         s /= 2;
     }
     return s;
 }
 
-/// The bits of integer `k` converted to a float of lane type `lt` (`T_F32` or `T_F64`).
 pub(package) const fn float_bits(lt: u8, k: u32) u64 {
     if lt == T_F32 {
         return fl::f32_bits(k as f32);
@@ -2516,18 +2294,14 @@ pub(package) const fn float_bits(lt: u8, k: u32) u64 {
     return fl::f64_bits(k as f64);
 }
 
-/// Whether function symbol `y` named `nm` uses the internal preserve-most calling convention: either
-/// marked `@cold`, an inferred package-internal rare-only callee (`Sym.rare_callee`), or an internal std
-/// collection growth/rehash slow path (`__grow_for`, `__rehash_to`) which cannot be marked `@cold` without
-/// `estimate` marking warm `Vector::new(); v.push()` blocks rare.
+/// Return true when `y` uses the cold/preserve-most path: `@cold`, inferred rare-only callee, or
+/// internal `std` growth/rehash slow paths (which avoid `@cold` so warm `Vector::new(); push()` stays warm).
 pub(package) const fn cold_abi(y: Sym, nm: str) bool {
     return y.cold || y.rare_callee || nm.ends_with("__grow_for") || nm.ends_with("__rehash_to");
 }
 
-/// Whether package function symbol `s` with signature flags `sig_flags` uses the internal preserve-most
-/// calling convention: a `@cold` or growth slow-path function defined by the program, not C-reachable
-/// (`used`, `ext`, named section), not variadic, and not `main`. Standard C-ABI callers remain valid
-/// because preserve-most preserves a strict superset of the C ABI callee-saved registers.
+/// Return true when package-defined symbol `s` uses the internal preserve-most ABI (strict superset
+/// of C callee-saved regs; excludes C-reachable, variadic, tail-calling, and `main` functions).
 pub(package) const fn preserve_most(p: &Package, s: u32, sig_flags: u32) bool {
     let y = p.syms[s as usize];
     let nm = p.spell(y.name);
@@ -2537,23 +2311,17 @@ pub(package) const fn preserve_most(p: &Package, s: u32, sig_flags: u32) bool {
     ) && nm != "main";
 }
 
-/// Whether package function symbol `s` takes Super-C's own calling convention (`sc`): a function of the
-/// program no C code reaches by name (not an extern binding, not `@export` or `@used`, not in a custom
-/// section). C reaches address-taken `sc` functions through `target::win64::thunks`.
 pub(package) const fn sc_conv(p: &Package, s: u32) bool {
     let y = p.syms[s as usize];
     return y.kind == SK_FUNC && !y.ext && !y.used && y.sect == NONE;
 }
 
-/// Whether package function symbol `s` with signature flags `sig_flags` passes and returns aggregates of 17
-/// to 32 bytes in registers under Super-C's own calling convention: excludes variadic and `preserve_most`
-/// functions, whose caller-saved mask does not cover `x2..x3`, `rcx`, `r8`, or `xmm2..xmm3`.
+/// Return true when `s` passes/returns 17..=32 byte aggregates in registers under Super-C's internal ABI
+/// (excludes variadic and `preserve_most`, whose caller-saved sets omit the extra aggregate regs).
 pub(package) const fn sc_wide_ret(p: &Package, s: u32, sig_flags: u32) bool {
     return sc_conv(p, s) && (sig_flags & SIG_VARIADIC) == 0 && !preserve_most(p, s, sig_flags);
 }
 
-/// The text section of function symbol `ps` of `p`: its own section, `cold` for a cold function, else
-/// `S_TEXT`.
 pub(package) fn text_section(o: &mut ob::Obj, p: &Package, ps: Sym, cold: str) u8 {
     if ps.sect != NONE {
         return o.named(p.spell(ps.sect), true);
@@ -2575,8 +2343,6 @@ pub(package) fn text_section(o: &mut ob::Obj, p: &Package, ps: Sym, cold: str) u
     return ob::S_TEXT;
 }
 
-/// The object flags of function symbol `ps`: global when its linkage is and `global`, used when it is
-/// `@used` and `used`.
 pub(package) const fn func_flags(ps: Sym, global: bool, used: bool) u8 {
     return ob::SF_FUNC | ast::pick(ps.linkage == SL_GLOBAL && global, ob::SF_GLOBAL, 0) | ast::pick(
         ps.used && !ps.no_retain && used,
@@ -2585,11 +2351,7 @@ pub(package) const fn func_flags(ps: Sym, global: bool, used: bool) u8 {
     );
 }
 
-// The register state a block takes from its predecessors' branches (`join_in`), for a block that does not
-// keep its layout predecessor's (`lv::Live::continues`).
 extend Core {
-    // The join tables of the body (`jneed` ...): per block, its predecessors' count when the layout puts each
-    // before it, else NONE.
     pub(package) fn join_tables(self: &mut Self) {
         let nb = self.b().blocks.len();
         fill(&mut self.jneed, nb, NONE);
@@ -2612,7 +2374,6 @@ extend Core {
                 let p = lv.preds[j as usize];
                 let pp = lv.pos[p as usize];
                 ok = ok && pp != NONE && pp < pk;
-                // A predecessor with two edges into the block counts once (`join_note`).
                 let mut seen = false;
                 for i in lv.pat[k]..j {
                     seen = seen || lv.preds[i as usize] == p;
@@ -2625,14 +2386,10 @@ extend Core {
         }
     }
 
-    // A branch into block `k` from the current block: the instruction values the registers hold, which the
-    // edge's moves (into its parameters' homes alone) leave, join `k`'s snapshot.
     pub(package) fn join_note(self: &mut Self, k: u32) {
         if k as usize >= self.jneed.len() || self.jneed[k as usize] == NONE {
             return;
         }
-        // From a late stub: the predecessor jumping to the stub already recorded its state (`join_note`)
-        // and the stub only writes parameter homes using reserved scratch registers.
         if self.stubbing {
             return;
         }
@@ -2705,10 +2462,6 @@ extend Core {
     }
 }
 
-// Register segments (`lv::Live::segments`): a value holds its segment's register through the blocks the
-// plan lists it for (`lv::Live::sin`) and is in its stack home in the others. The plan's state per block is
-// the generator's: a block's start binds and unbinds (`seg_leave`, `seg_in`), and an edge from a block
-// that does not hold the value in the register into one that does moves it there (`seg_moves`).
 extend Core {
     /// The home of block parameter `px` as its own block holds it, which an edge into that block writes: its
     /// home now, but for a parameter with segments, whose place in the current block may be another (the
@@ -2735,8 +2488,6 @@ extend Core {
         return va;
     }
 
-    /// Whether parameter `px`, passed to itself by an edge into its block, moves: it has segments and is
-    /// not where its block holds it (`pva`).
     pub(package) const fn seg_moved(self: &Self, px: u32) bool {
         if !self.lv.seg_val(px) {
             return false;
@@ -2750,17 +2501,13 @@ extend Core {
         };
     }
 
-    /// Whether segment `s`'s value is in the segment's register now.
     pub(package) const fn seg_holds(self: &Self, s: u32) bool {
         let r = self.seg_reg[s as usize];
         let x = self.lv.seg_x[s as usize];
         let va = self.va[x as usize];
-        // A register holds several values in turn: the one that owns it now.
         return va.home == H_FIXED && va.reg == r && self.owner[r as usize] == x;
     }
 
-    // Segment value `x`, which no longer holds its segment's register (another value took it, or its
-    // block does not hold it there), is in its stack home, when it has one.
     fn seg_out(self: &mut Self, x: u32) {
         let home = self.sv_home[x as usize];
         let off = self.sv_off[x as usize];
@@ -2771,9 +2518,6 @@ extend Core {
         w.dirty = false;
     }
 
-    // Whether edge `e`, into a block that segment `s` holds its value through, moves that value into the
-    // segment's register: the value is not there, and the target does not define it (an instruction of
-    // its own, or a parameter the edge's argument moves into).
     const fn seg_entry(self: &Self, s: u32, e: u32) bool {
         let x = self.lv.seg_x[s as usize];
         let r = self.seg_reg[s as usize];
@@ -2782,8 +2526,6 @@ extend Core {
         return r != SEG_DEAD && !own && !self.seg_holds(s) && !in_reg;
     }
 
-    /// Whether edge `e` of the current block's terminator enters a segment: its target holds a value in a
-    /// segment's register that is not there now. Not from a stub, which no block's state enters.
     pub(package) const fn seg_enters(self: &Self, e: u32) bool {
         if self.lv.segd.len() == 0 || self.stubbing {
             return false;
@@ -2809,9 +2551,6 @@ extend Core {
         return false;
     }
 
-    /// The moves of edge `e` into the segments it enters (`seg_enters`), onto `out`: each value from where
-    /// it is now (a temporary register, or its stack home at `sp` or `fp`) into its segment's register,
-    /// which the terminator's `edge_homes` opened.
     pub(package) fn seg_moves(self: &Self, e: u32, sp: u8, fp: u8, out: &mut Vector<Mv>) {
         if self.lv.segd.len() == 0 || self.stubbing {
             return;
@@ -2865,7 +2604,6 @@ extend Core {
         let x = self.lv.seg_x[s as usize];
         let r = self.seg_reg[s as usize];
         let va = self.va[x as usize];
-        // The plan's value that held the register before: it is dead here, or `x` takes its place.
         let o = self.owner[r as usize];
         if o != NONE && o != x && self.va[o as usize].home == H_FIXED && self.va[o as usize].reg == r {
             self.seg_out(o);
@@ -2878,8 +2616,6 @@ extend Core {
             self.set_owner(va.reg, NONE);
         }
         self.set_owner(r, x);
-        // A value made before (in a temporary, in its stack home, in a block the layout put earlier) is the
-        // same bits where it goes: it stays zero-extended (`clean`) when it was. One made here is not yet.
         let made = va.reg != NOREG || va.home != H_NONE || self.lv.pos[self.lv.def_blk[x as usize] as usize] < self.pos;
         let w = self.va.index_mut(x as usize);
         w.reg = r;
@@ -2888,9 +2624,6 @@ extend Core {
         w.clean = made && va.clean;
     }
 
-    /// Whether segment value `x`, in its register over all of its live blocks (`lv::Live::seg_past`), lives
-    /// past instruction `i` of the current block: a later instruction of the block reads it, or a block the
-    /// block's edges enter holds it from its start.
     pub(package) const fn seg_lives_past(self: &Self, x: u32, i: u32) bool {
         let l = self.lv.read_last(x, self.pos);
         if l != NONE && l > i {
@@ -2915,7 +2648,6 @@ extend Core {
         return false;
     }
 
-    /// The stack slot of segment value `x`, made when it has no stack home yet: its offset.
     pub(package) const fn seg_slot(self: &mut Self, x: u32) i32 {
         if self.sv_home[x as usize] == H_NONE {
             let n = type_bytes(self.xty(x), self.ptr);
@@ -2925,8 +2657,6 @@ extend Core {
         return self.sv_off[x as usize];
     }
 
-    /// Whether caller-saved segment value `x` can reload after a call without a pre-call save store
-    /// (it is rematerializable, an immutable stack argument, or already written to its dedicated slot).
     pub(package) const fn can_reload_scratch(self: &Self, x: u32) bool {
         if x as usize >= self.sv_home.len() {
             return false;
@@ -2936,24 +2666,12 @@ extend Core {
     }
 }
 
-/// A body of at most this many instructions counts as one loop (`copy_levels`).
 pub(package) const COPY_SMALL: usize = 64;
 
-/// Bodies larger than this are not cloned into `.base`/`.l<k>` scalar feature copies (`copy_levels`):
-/// duplicating multi-kilobyte functions for a few scalar bit-ops bloats `.text` and I-cache.
 pub(package) const COPY_MAX: usize = 384;
 
-/// A body gets a run-time copy for a level when the level's flags save at least one instruction in this
-/// many of one of its loops (`copy_levels`): the copy's size against the time it saves.
 pub(package) const COPY_GAIN: usize = 8;
 
-/// The levels (1-based, `Package.copy_flags`) body `b` of `p` gets a run-time copy for, lowest first, into
-/// `out`: each level whose flags beyond the last copy's (the body's own at first) save instructions
-/// (`differs` of an instruction and those flags: the instructions it saves) where it pays: one in
-/// COPY_GAIN of the body, when it has at most COPY_SMALL instructions, or of one of its loops (`loops_of`;
-/// a copy of a large body for a change outside its loops, or rare in them, costs its size for little
-/// time). None for a naked body, or one that reads the level byte `__sc_simd_lv` itself (a
-/// function with copies of its vector code picks one in its prologue).
 pub(package) fn copy_levels(p: &Package, b: &Body, differs: fn(&Body, Inst, u32) u32, out: &mut Vector<u32>) {
     out.truncate(0);
     if p.copy_flags.len() == 0 || b.naked || b.insts.len() > COPY_MAX {
@@ -2966,8 +2684,6 @@ pub(package) fn copy_levels(p: &Package, b: &Body, differs: fn(&Body, Inst, u32)
         }
     }
     let small = b.insts.len() <= COPY_SMALL;
-    // The loops' blocks, or one set of every block in a small body; per block the instructions the level
-    // saves.
     let mut blocks = Vector::<u32>::new();
     let mut ends = Vector::<u32>::new();
     if small {
@@ -3011,12 +2727,6 @@ pub(package) fn copy_levels(p: &Package, b: &Body, differs: fn(&Body, Inst, u32)
     }
 }
 
-/// The loops of `b`, nested ones each on its own, into `blocks` and `ends`: loop `l` is the blocks
-/// `blocks[ends[l - 1]..ends[l]]` (from 0 for the first). A loop is a strongly connected set of blocks
-/// with more than one block or an edge to itself; the loops inside it are those of the set without its
-/// header, the block the search entered it by (Tarjan's algorithm without recursion, then again on each
-/// loop without its header: each pass takes each block and edge of the sets it searches once, and a block
-/// is in at most as many sets as loops hold it).
 pub(package) fn loops_of(b: &Body, blocks: &mut Vector<u32>, ends: &mut Vector<u32>) {
     blocks.truncate(0);
     ends.truncate(0);
@@ -3034,7 +2744,6 @@ pub(package) fn loops_of(b: &Body, blocks: &mut Vector<u32>, ends: &mut Vector<u
             succ[k].push(b.edge_target(eds[e]));
         }
     }
-    // The set each block is searched in (NONE: in none), the sets to search as ranges of `members`.
     let mut set = Vector::<u32>::new();
     let mut members = Vector::<u32>::new();
     let mut todo = Vector::<(u32, u32, u32)>::new();
@@ -3056,7 +2765,6 @@ pub(package) fn loops_of(b: &Body, blocks: &mut Vector<u32>, ends: &mut Vector<u
     let mut walk = Vector::<u32>::new();
     let mut comp = Vector::<u32>::new();
     let mut t: usize = 0;
-    // Each set is a loop's blocks but its header, or all blocks: at most one set per block and one more.
     while t < todo.len() {
         assert(t <= n + 1, "loops_of: a set per header");
         let (sid, lo, hi) = todo[t];
@@ -3108,7 +2816,6 @@ pub(package) fn loops_of(b: &Body, blocks: &mut Vector<u32>, ends: &mut Vector<u
                 if low[v] != index[v] {
                     continue;
                 }
-                // A component, the stack's blocks down to `v`, its header.
                 comp.truncate(0);
                 loop {
                     let x = stack.pop().unwrap();
@@ -3130,8 +2837,6 @@ pub(package) fn loops_of(b: &Body, blocks: &mut Vector<u32>, ends: &mut Vector<u
                 }
                 ends.push(blocks.len() as u32);
                 if comp.len() > 1 {
-                    // In block order: a search of the set enters each inner loop by its first block, its
-                    // header in a layout whose loops start at their headers.
                     comp.sort();
                     let start = members.len() as u32;
                     for q in 0..comp.len() {
@@ -3152,7 +2857,6 @@ pub(package) fn loops_of(b: &Body, blocks: &mut Vector<u32>, ends: &mut Vector<u
 
 pub(package) const OVER_ALL: u32 = NONE - 1;
 
-/// Target primitives shared by `a64gen` and `x64gen` register-home and edge-move helpers.
 pub(package) interface RegGen {
     fn cr_ref(self: &Self) &Core;
     fn cr_mut(self: &mut Self) &mut Core;
@@ -3580,7 +3284,6 @@ pub(package) const fn rt128_conv(op: u8, from: u8, to: u8) str<'static> {
     return ast::pick(fd, "__fixunsdfti", "__fixunssfti");
 }
 
-/// Compiler-rt helper name for i128 multiply/divide/remainder (`O_MUL`, `O_SDIV`..`O_UREM`).
 pub(package) const fn rt128_arith(op: u8) str<'static> {
     if op == O_MUL {
         return "__multi3";
@@ -3594,7 +3297,6 @@ pub(package) const fn rt128_arith(op: u8) str<'static> {
     return ast::pick(op == O_SREM, "__modti3", "__umodti3");
 }
 
-/// Sign- or zero-extend the low `bits` bits of constant `k` to 32 bits.
 pub(package) const fn extend_const(k: u64, signed: bool, bits: u32) u64 {
     let lo = k & (1u64 << bits as u64) - 1;
     let neg = signed && (lo >> (bits - 1) as u64 & 1) != 0;
@@ -3653,7 +3355,6 @@ pub(package) fn slot_layout(cr: &mut Core, out: u32, a16: []bool) u32 {
     return top;
 }
 
-/// Record uses of instruction `i` and (for terminators) its edge parameters on `cr`.
 pub(package) fn begin_uses(cr: &mut Core, i: u32) {
     let a = cr.lv.ua[i as usize];
     let end = a + cr.lv.un[i as usize];
@@ -3671,8 +3372,6 @@ pub(package) fn begin_uses(cr: &mut Core, i: u32) {
     }
 }
 
-/// Expand `%`-substitutions in inline assembly template `tpl` into `text` using `fmt_op`.
-/// Returns an empty string on success, or the refusal reason on failure.
 pub(package) fn format_asm_tpl(
     i: u32,
     tpl: str,
@@ -3752,9 +3451,6 @@ pub(package) const fn frame_moves(mv: &Vector<Mv>, cs: u64) bool {
     return false;
 }
 
-// Pull into `cr.lv.after` every non-entry warm block that can reach `after` and cannot reach any warm
-// function exit (`O_RET`/`O_TRAP`/`O_UNREACHABLE`) without entering `after`. Never moves entry block 0
-// or any block inside a loop headed by block 0.
 pub(package) fn shrink_close_after(cr: &mut Core) {
     let b = cr.b();
     let nb = b.blocks.len();
@@ -3921,7 +3617,6 @@ pub(package) fn call_tables_init(cr: &mut Core, aux: &mut Vector<u32>, pre: u32,
     tick_calls(b, &cr.lv, pre, can, &mut cr.tick);
 }
 
-/// Reserve stack canary (if protected) and return updated stack offset `at`.
 pub(package) const fn frame_canary(cr: &mut Core, at0: u32) u32 {
     let mut at = at0;
     cr.canary = -1;
@@ -3934,7 +3629,6 @@ pub(package) const fn frame_canary(cr: &mut Core, at0: u32) u32 {
 }
 
 extend Core {
-    /// Whether `v` is proven zero-extended in its physical register (`need64`: bits `bits..63`, else `bits..31`).
     pub(package) const fn is_clean_z(self: &Self, v: Value, need64: bool) bool {
         if v == VNONE {
             return false;
@@ -3956,10 +3650,8 @@ extend Core {
         return self.clean_z[x] >= ast::pick(need64, 2u8, 1u8);
     }
 
-    /// Forward CFG fixpoint over SSA values `0..nv`: `clean_z[x]` is `2` when bits `bits..63` are
-    /// guaranteed zero in every physical register holding `x`, `1` when bits `bits..31` are guaranteed
-    /// zero, else `0`. Sound for ARM64 (`a64 = true`) and x86-64 (`a64 = false`, where same-block
-    /// `bytes_only` `O_ICMP` uses raw `setcc` and `O_SELECT` uses 64-bit `cmovq`).
+    /// Compute forward CFG fixpoint `clean_z[x]` for narrow `i8`/`i16` values: `2` = bits `bits..63`
+    /// zero in every register holding `x`, `1` = bits `bits..31` zero, `0` = unknown.
     pub(package) fn plan_clean_z(self: &mut Self, a64: bool) {
         let b = self.b();
         let ni = b.insts.len();
@@ -3969,7 +3661,6 @@ extend Core {
             return;
         }
         let nb = b.blocks.len();
-        // 1. Entry parameters (`arrived_ext`) and optimistic init for reachable non-entry narrow VPARAMs.
         let e0 = b.blocks[0];
         for q in 0..e0.param_len as usize {
             let p = e0.param_start as usize + q;
@@ -3991,7 +3682,6 @@ extend Core {
                 }
             }
         }
-        // 2. Base instructions whose ARM64 emission unconditionally produces zero-extended narrow results.
         let mut is_taken = Vector::<bool>::new();
         is_taken.resize_default(ni);
         for q in 0..self.taken.len() {
@@ -4000,9 +3690,6 @@ extend Core {
                 is_taken[ti] = true;
             }
         }
-        // Aggregate call results relayed in registers (`relay_result`) push their following `O_LOAD`s
-        // onto `taken` at codegen time and skip `ldrb`/`ldrh`, leaving upper register bits populated
-        // with adjacent fields/lanes.
         let rlim = ni.min(self.rload.len());
         for c in 0..rlim {
             let rl = self.rload[c] as usize;
@@ -4027,6 +3714,7 @@ extend Core {
             let mask = (1u64 << bits as u64) - 1;
             let op = t.op;
             if op == O_LOAD {
+                // Relayed aggregate-part loads skip `ldrb`/`ldrh` and leave upper bits from adjacent fields.
                 let is_part = i < self.lv.part_in.len() && self.lv.part_in[i] != lv::REG_NONE;
                 if i as u32 != self.ret_load && !is_taken[i] && !is_part {
                     self.clean_z[i] = 2;
@@ -4086,11 +3774,9 @@ extend Core {
                     }
                 }
             } else if op == O_ZEXT {
-                // O_ZEXT from T_I8 -> T_I16 emits uxtb (clean64) or reuses a clean input (downgraded to 1 if input is level 1).
                 self.clean_z[i] = 2;
             }
         }
-        // 3. Optimistic propagation through O_SELECT, O_AND, O_OR, O_XOR, O_ZEXT, and block parameters.
         for i in 0..ni {
             if self.clean_z[i] != 0 || self.lv.pfold[i] {
                 continue;
@@ -4151,8 +3837,6 @@ extend Core {
                 if op == O_SELECT {
                     let cb = self.val_clean_level(t.b, mask);
                     let cc = self.val_clean_level(t.c, mask);
-                    // ARM64 32-bit `csel wD, wB, wC` zeroes bits 32..63 when both inputs have clean `bits..31`;
-                    // x86-64 64-bit `cmovq` preserves the minimum clean level of its two inputs.
                     nxt = if a64 {
                         ast::pick(cb != 0 && cc != 0, 2u8, 0u8)
                     } else {
@@ -4162,8 +3846,6 @@ extend Core {
                     let ca = self.val_clean_level(t.a, mask);
                     let mut cb = self.val_clean_level(t.b, mask);
                     let mut ck: u64 = 0;
-                    // On x86-64, `int_op` sign-extends narrow `i8`/`i16` constant `t.b` to `i32` via `imm32_of`,
-                    // so constants with the narrow sign bit set have 1s in bits `bits..31` and do not mask them.
                     if !a64 && self.const_of(t.b, &mut ck) && (ck & 1u64 << (bits - 1) as u64) != 0 {
                         cb = 0;
                     }
@@ -4279,8 +3961,6 @@ extend Core {
         return self.clean_z[x];
     }
 
-    /// Whether `v` is an entry parameter of 8 or 16 bits in a register that the caller extended to 32 bits
-    /// as `signed` asks (`lv.ext_args`: Apple arm64).
     pub(package) const fn arrived_ext(self: &Self, v: Value, signed: bool) bool {
         if !self.lv.ext_args || (v & (VPARAM | VFLAG)) != VPARAM {
             return false;
@@ -4296,7 +3976,6 @@ extend Core {
         return (ty == T_I8 || ty == T_I16) && (f & AGG) == 0 && (f & SIG_SEXT) != 0 == signed;
     }
 
-    /// Whether address `v` is a slot or frame address no register holds, with its base register and offset.
     pub(package) const fn frame_addr(self: &Self, v: Value, sp: u8, fp: u8, fallback: u8) (bool, u8, i64) {
         let va = self.va[self.vx(v) as usize];
         if va.home == H_SPADDR {
@@ -4328,7 +4007,6 @@ extend Core {
         return false;
     }
 
-    /// Stack offset for a non-aggregate `L_SRET` call result, targeting the following store's slot when possible.
     pub(package) fn call_result_into(self: &mut Self, i: u32) i64 {
         let (j, s) = self.result_into(i);
         if s != NONE {
@@ -4352,6 +4030,7 @@ extend Core {
     }
 
     pub(package) const fn tls_sym(self: &Self, s: u32) bool {
+        // Safety: `self.pkg` outlives `Core` while bound to a compilation unit.
         return lv::tls_sym(unsafe &*self.pkg, self.b(), s);
     }
 
@@ -4376,7 +4055,6 @@ extend Core {
         self.mv.push(mv_reg(src, reg, v, bytes));
     }
 
-    /// Define a local read-only symbol in `self.obj()` holding `bytes`, aligned to `1 << align_log2`.
     pub(package) fn rodata_sym(self: &mut Self, prefix: str, bytes: []u8, align_log2: u8) u32 {
         let o = self.obj();
         let nm = format("{}{}", prefix, o.syms.len());
@@ -4388,7 +4066,6 @@ extend Core {
         return k;
     }
 
-    /// Deduplicated read-only symbol holding little-endian words `ws`, aligned to their size up to 64 bytes.
     pub(package) fn const_sym(self: &mut Self, prefix: str, ws: []u64) u32 {
         for q in 0..self.kcon.len() {
             let (at, n, ks) = self.kcon[q];
@@ -4408,12 +4085,10 @@ extend Core {
         return k;
     }
 
-    /// Whether the next instruction of the block reads value `v` (its only use) as a condition (`br` or `select`).
     pub(package) const fn fusable(self: &Self, i: u32, v: Value) bool {
         return self.lv.uses[self.vx(v) as usize] == 1 && self.next_reads(i, v);
     }
 
-    /// Whether `v` is the callee of an indirect call right after it in its block (optionally non-variadic).
     pub(package) const fn callee_next(self: &Self, v: Value, no_variadic: bool) bool {
         if (v & (VPARAM | VFLAG)) != 0 || self.lv.uses[v as usize] != 1 {
             return false;
@@ -4427,10 +4102,10 @@ extend Core {
         return t.op == O_CALLIND && t.a == v && (!no_variadic || (b.pool[t.b as usize + 1] & SIG_VARIADIC) == 0);
     }
 
-    /// Whether `ptradd` `t` folds its constant offset directly into a non-TLS local `O_SYMADDR` base.
     pub(package) const fn ptradd_sym(self: &Self, t: Inst) (bool, u32, i64) {
         if t.b == VNONE && (t.a & (VPARAM | VFLAG)) == 0 && self.va[t.a as usize].home == H_REMAT && self.va[t.a as usize].reg == NOREG {
             let it = self.b().insts[t.a as usize];
+            // Safety: `self.pkg` outlives `Core` while bound to a compilation unit.
             let p = unsafe &*self.pkg;
             if it.op == O_SYMADDR && !self.tls_sym(it.a) && !p.syms[self.b().syms[it.a as usize] as usize].ext {
                 return (true, it.a, (it.b as i32) as i64 + (t.c as i32) as i64);

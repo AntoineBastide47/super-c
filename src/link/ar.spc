@@ -1,7 +1,8 @@
-// The archiver: objects into a static library, with the symbol index a linker reads to find the member
-// that defines a symbol. Mach-O archives take the BSD layout (`#1/<n>` names, a sorted `__.SYMDEF`);
-// the others the System V layout every other linker reads (a `/` index, a `//` table of long names).
-// The output is deterministic: no times, owners or modes but the fixed ones.
+// Deterministic static-library archiver and archive reader for BSD (`__.SYMDEF SORTED`, Mach-O)
+// and System V (`/`, `//`, ELF/COFF/Wasm) formats. Emits fixed zero timestamps and `644` modes for
+// reproducible builds, resolves archive members with LLD's first-archive-wins rule (`Archives`),
+// and extracts COFF import library symbols (`read_coff_imports`).
+
 import link::util as lu;
 import std::platform::batch_fs as bfs;
 import target::native as nat;
@@ -9,10 +10,11 @@ import utils::names as nm;
 import codegen::obj as ob;
 import ast::ast as ast;
 
-/// Archive the objects `objs` (object format `fmt`, `target::native::OBJ_*`) into `out`. False with the reason in `err` when it fails.
+/// Write a deterministic static archive of `objs` (object format `fmt`, `target::native::OBJ_*`)
+/// to `out`. Returns false with the failure reason in `err`.
 pub(package) fn archive(fmt: u8, out: str, objs: &Vector<String>, err: &mut String) bool {
     let mut data = Vector::<Vector<u8>>::new();
-    let mut syms = Vector::<(String, u32)>::new(); // (name, member)
+    let mut syms = Vector::<(String, u32)>::new();
     for i in 0..objs.len() {
         let d = lu::read_err(&objs[i], err);
         if d.is_none() {
@@ -32,7 +34,7 @@ pub(package) fn archive(fmt: u8, out: str, objs: &Vector<String>, err: &mut Stri
         data.push(bytes);
     }
     let mut a = Vector::<u8>::new();
-    a.extend_from_slice([0x21u8, 0x3C, 0x61, 0x72, 0x63, 0x68, 0x3E, 0x0A]); // "!<arch>\n"
+    a.extend_from_slice([0x21u8, 0x3C, 0x61, 0x72, 0x63, 0x68, 0x3E, 0x0A]);
     if fmt == nat::OBJ_MACHO {
         bsd(objs, &data, &mut syms, &mut a);
     } else {
@@ -45,19 +47,15 @@ pub(package) fn archive(fmt: u8, out: str, objs: &Vector<String>, err: &mut Stri
     return true;
 }
 
-/// An object member of an archive `read` found: its name and its bytes' place in the archive.
 pub(package) struct Member {
     pub(package) name: String,
     pub(package) at: usize,
     pub(package) size: usize,
 }
 
-/// The object members of archive `b` (object format `fmt`) into `members`, and each external symbol a
-/// member defines into `syms` as (name, member), in member order. The BSD and System V layouts with
-/// their long names; the symbol indexes, the long-name table and members of another format are not
-/// object members. `imports` is set when a member is a COFF import (a short import object, or GNU
-/// dlltool's object of `.idata$` sections): the archive is then an import library. False with the
-/// reason in `err` when `b` is no archive or is malformed.
+/// Parse archive `b` (format `fmt`) into object `members` and defined external `(name, member_idx)`
+/// pairs. Sets `imports` when a COFF short-import or `.idata$` member is encountered.
+/// Returns false with a reason in `err` on malformed or thin archives.
 pub(package) fn read<'a>(
     fmt: u8,
     b: Slice<'a, u8>,
@@ -70,11 +68,10 @@ pub(package) fn read<'a>(
         err.push_str(ast::pick(b.len() >= 8 && lu::cstr(b[0..8], 0) == "!<thin>\n", "a thin archive", "not an archive"));
         return false;
     }
-    let mut longs: usize = 0; // the `//` member's data
+    let mut longs: usize = 0;
     let mut nlongs: usize = 0;
     let mut h: usize = 8;
     let mut names = Vector::<str<'a>>::new();
-    // Each step reads one member: at least its 60-byte header.
     while h < b.len() {
         if h + 60 > b.len() || b[h + 58] != b'`' || b[h + 59] != b'\n' {
             err.format_into("a malformed member header at byte {}", h);
@@ -99,7 +96,6 @@ pub(package) fn read<'a>(
         let mut name = String::new();
         let mut special = false;
         if field[0] == b'#' && field[1] == b'1' && field[2] == b'/' {
-            // BSD: the name's length, the name first in the data.
             let n = dec_digits(field[3..16]);
             if n > size {
                 err.format_into("a malformed member name at byte {}", h);
@@ -111,7 +107,6 @@ pub(package) fn read<'a>(
             special = name.as_str().starts_with("__.SYMDEF");
         } else if field[0] == b'/' {
             if field[1] >= b'0' && field[1] <= b'9' {
-                // System V: an offset into the long-name table, the name ending in `/\n` (GNU) or NUL.
                 let off = dec_digits(field[1..16]);
                 if off >= nlongs {
                     err.format_into("a long member name outside the name table at byte {}", h);
@@ -124,9 +119,9 @@ pub(package) fn read<'a>(
                 if e > longs + off && b[e - 1] == b'/' {
                     e -= 1;
                 }
+                // Safety: `longs + off <= e <= longs + nlongs <= b.len()`, covering the ASCII member name.
                 name.push_str(unsafe str::from_raw(b.as_ptr() + longs + off, e - longs - off));
             } else {
-                // `/`, `/SYM64/`, `//` and other tables.
                 special = true;
                 if field[1] == b'/' {
                     longs = at;
@@ -138,6 +133,7 @@ pub(package) fn read<'a>(
             while e > 0 && (field[e - 1] == b' ' || field[e - 1] == b'/') {
                 e -= 1;
             }
+            // Safety: `e <= 16 == field.len()`, covering the header's ASCII name bytes.
             name.push_str(unsafe str::from_raw(field.as_ptr(), e));
             special = name.as_str().starts_with("__.SYMDEF");
         }
@@ -158,16 +154,15 @@ pub(package) fn read<'a>(
     return true;
 }
 
-/// The static libraries of a link, read whole, and the member that defines each of their symbols: the
-/// first archive and member that defines it, as the inputs come (LLD's rule). A linker takes a member
-/// when a symbol it still needs is one of them (`find`, then `take`), and reads its bytes as an object.
+/// Loaded static libraries and first-definition symbol index (LLD first-archive-wins rule).
+/// `defs[name_id]` stores `(archive << 32 | member) + 1`, or `0` when absent.
 pub(package) struct Archives {
     pub(package) paths: Vector<String>,
     pub(package) data: Vector<Vector<u8>>,
     pub(package) members: Vector<Vector<Member>>,
     pub(package) taken: Vector<Vector<bool>>,
-    pub(package) names: nm::Names, // the defined symbols' names
-    pub(package) defs: Vector<u64>, // per `names` id: (archive << 32 | member) + 1, 0 for none
+    pub(package) names: nm::Names,
+    pub(package) defs: Vector<u64>,
 }
 
 extend Archives {
@@ -182,7 +177,6 @@ extend Archives {
         };
     }
 
-    /// Add archive `path` (object format `fmt`). False with the reason in `err` when it cannot be read.
     pub(package) fn add(self: &mut Self, fmt: u8, path: str, err: &mut String) bool {
         let d = lu::read_err(path, err);
         if d.is_none() {
@@ -194,7 +188,6 @@ extend Archives {
             return false;
         }
         let mut ms = Vector::<Member>::new();
-        // The names borrow the bytes until the archive keeps them.
         {
             let mut syms = Vector::<(str, u32)>::new();
             let mut why = String::new();
@@ -223,7 +216,7 @@ extend Archives {
         return true;
     }
 
-    /// The member that defines `name` and was not taken yet, as archive << 32 | member; None otherwise.
+    /// Return `Some(archive << 32 | member)` for the first untaken member defining `name`, or `None`.
     pub(package) const fn find(self: &Self, name: str) Option<u64> {
         let id = self.names.find(name);
         if id < 0 || id as usize >= self.defs.len() || self.defs[id as usize] == 0 {
@@ -236,18 +229,15 @@ extend Archives {
         return Some(am);
     }
 
-    /// Mark member `am` (`find`'s value) taken.
     pub(package) fn take(self: &mut Self, am: u64) {
         self.taken.index_mut((am >> 32) as usize).set((am & 0xFFFFFFFF) as usize, true);
     }
 
-    /// The bytes of member `am`.
     pub(package) fn bytes(self: &Self, am: u64) []u8 {
         let m = &self.members[(am >> 32) as usize][(am & 0xFFFFFFFF) as usize];
         return self.data[(am >> 32) as usize].index_range(m.at..m.at + m.size);
     }
 
-    /// The name of member `am` for messages: `<archive>(<member>)`.
     pub(package) fn name(self: &Self, am: u64) String {
         return format(
             "{}({})",
@@ -257,23 +247,17 @@ extend Archives {
     }
 }
 
-/// A linker that takes archive members (`take_members`).
+/// Linker callback interface driven by `load_inputs` and `take_members`.
 pub(package) interface Members {
-    /// The number of globals.
     fn globals(self: &Self) usize;
-    /// Whether an archive member may define global `g`: it is undefined and strongly referenced.
     fn wanted(self: &Self, g: usize) bool;
-    /// The name of global `g`.
     fn global_name(self: &Self, g: usize) str;
-    /// Enter member `name`, the bytes of `blob` from `at` on; false, with the error, when it does not
-    /// parse or clashes.
     fn enter_member(self: &mut Self, name: str, at: usize, blob: &mut Vector<u8>) bool;
-    /// Error buffer for input loading.
     fn err_mut(self: &mut Self) &mut String;
 }
 
-/// Load positional inputs `objs` (archives into `ars`, objects into `blob` + `parse`), reading held
-/// in-memory objects from `mem` first.
+/// Load positional inputs `objs`: archives register into `ars`, while objects load from `mem` (when
+/// non-null), batched file I/O, or disk into `blob` and are parsed via `parse`.
 pub(package) fn load_inputs<M: Members>(
     l: &mut M,
     ars: &mut Archives,
@@ -285,6 +269,7 @@ pub(package) fn load_inputs<M: Members>(
 ) bool {
     if mem != null {
         let mut est: usize = 0;
+        // Safety: caller guarantees non-null `mem` points to a valid `lu::Mem` for this link.
         let m = unsafe &*mem;
         for i in 0..objs.len() {
             if let Some(v) = m.objs.get(&objs[i]) {
@@ -303,6 +288,7 @@ pub(package) fn load_inputs<M: Members>(
         b_slot.resize_default(objs.len());
         for i in 0..objs.len() {
             let p = objs[i].as_str();
+            // Safety: `mem` is non-null and valid for the duration of `load_inputs`.
             let in_mem = mem != null && unsafe (*mem).objs.contains_key(&objs[i]);
             if !in_mem && !is_archive(p) {
                 need_paths.push(objs[i].clone());
@@ -346,13 +332,11 @@ pub(package) fn load_inputs<M: Members>(
     return true;
 }
 
-/// Take into `l` each member of `ars` that defines a global `l` wants, its bytes appended to `blob`, until
-/// none does. False when a member does not enter.
+/// Iteratively pull archive members from `ars` into `l` (appending bytes to `blob`) until no
+/// remaining wanted undefined global is defined by any untaken archive member.
 pub(package) fn take_members<L: Members>(l: &mut L, ars: &mut Archives, blob: &mut Vector<u8>) bool {
     let mut more = ars.paths.len() != 0;
-    // Per global, whether no archive defined it at its lookup: a member is only ever taken, so none will.
     let mut miss = Vector::<bool>::new();
-    // Each pass takes at least one member, or ends.
     while more {
         more = false;
         for g in 0..l.globals() {
@@ -390,7 +374,6 @@ const fn dec_digits(b: []u8) usize {
     return n;
 }
 
-// A Mach-O universal file becomes its arm64 slice; any other file stays. False if no arm64 slice.
 fn arm64_slice(b: &mut Vector<u8>) bool {
     let (ok, off, size) = lu::fat_arm64(b.as_slice());
     if !ok {
@@ -404,12 +387,10 @@ fn arm64_slice(b: &mut Vector<u8>) bool {
     return true;
 }
 
-/// Whether input `path` names a static library: `.a`, or `.lib` on Windows.
 pub(package) const fn is_archive(path: str) bool {
     return path.ends_with(".a") || path.ends_with(".lib");
 }
 
-// A member header: the name field, then the fixed fields, the size, the terminator.
 fn header(a: &mut Vector<u8>, name: str, size: u64) {
     field(a, name, 16);
     field(a, "0           0     0     644", 32);
@@ -443,8 +424,6 @@ pub(package) const fn base<'a>(p: str<'a>) str<'a> {
     return p.slice(i, p.len());
 }
 
-// System V: the `/` index (the member count, each symbol's member offset, big-endian, then the names),
-// the `//` long names, then the members, each on an even offset.
 fn sysv(objs: &Vector<String>, data: &Vector<Vector<u8>>, syms: &Vector<(String, u32)>, a: &mut Vector<u8>) {
     let mut longs = Vector::<u8>::new();
     let mut names = Vector::<String>::new();
@@ -495,14 +474,10 @@ fn sysv(objs: &Vector<String>, data: &Vector<Vector<u8>>, syms: &Vector<(String,
     }
 }
 
-// The name field of a BSD member: `#1/<n>`, the name's `n` bytes (zero-padded so the data starts on 8
-// bytes) leading the data.
 const fn bsd_name_len(at: u64, name: str) u64 {
     return lu::align_up(at + 60 + name.len() as u64 + 1, 8) - at - 60;
 }
 
-// BSD: `__.SYMDEF SORTED` (the size of the ranlib entries, each a name offset and a member offset, then
-// the size of the names and the names), then the members, every data on 8 bytes.
 fn bsd(objs: &Vector<String>, data: &Vector<Vector<u8>>, syms: &mut Vector<(String, u32)>, a: &mut Vector<u8>) {
     syms.sort();
     let mut strs = Vector::<u8>::new();
@@ -542,7 +517,6 @@ fn bsd(objs: &Vector<String>, data: &Vector<Vector<u8>>, syms: &mut Vector<(Stri
     }
 }
 
-// The external symbols object `b` (format `fmt`) defines, into `out`; false when it is not one.
 fn defined<'a>(fmt: u8, b: Slice<'a, u8>, out: &mut Vector<str<'a>>) bool {
     if fmt == nat::OBJ_MACHO {
         return macho_syms(b, out);
@@ -570,8 +544,6 @@ fn macho_syms<'a>(b: Slice<'a, u8>, out: &mut Vector<str<'a>>) bool {
             for k in 0..n {
                 let e = so + 16 * k;
                 let ty = b[e + 4];
-                // External, not private, defined (in a section or absolute) or common (undefined with a
-                // size), no debug entry.
                 let common = (ty & 0x0E) == 0 && lu::r64(b, e + 8) != 0;
                 if (ty & 0xE0) == 0 && (ty & 0x01) != 0 && (ty & 0x10) == 0 && ((ty & 0x0E) != 0 || common) {
                     out.push(lu::cstr(b, st + lu::r32(b, e) as usize));
@@ -609,8 +581,6 @@ fn elf_syms<'a>(b: Slice<'a, u8>, out: &mut Vector<str<'a>>) bool {
     return true;
 }
 
-// Whether COFF archive member `b` is an import: a short import object (signatures 0 and 0xFFFF), or an
-// x86-64 object with an `.idata$` section.
 const fn coff_import(b: Slice<u8>) bool {
     if b.len() >= 4 && lu::r16(b, 0) == 0 && lu::r16(b, 2) == 0xFFFF {
         return true;
@@ -627,9 +597,8 @@ const fn coff_import(b: Slice<u8>) bool {
     return false;
 }
 
-/// Extract exported `(name, hint)` pairs from a COFF import library archive (`b`), supporting both
-/// short COFF import headers (`sig1 == 0, sig2 == 0xFFFF`) and GNU dlltool `.idata$6` members.
-/// Returns false with the reason in `err` when `b` is not a valid archive.
+/// Extract exported `(symbol, hint)` pairs from a COFF import archive `b` (handling both short
+/// COFF import headers `sig1=0, sig2=0xFFFF` and GNU dlltool `.idata$6` members).
 pub(package) fn read_coff_imports<'a>(b: Slice<'a, u8>, out: &mut Vector<(str<'a>, u32)>, err: &mut String) bool {
     if b.len() < 8 || lu::cstr(b[0..8], 0) != "!<arch>\n" {
         err.push_str("not an archive");
@@ -709,11 +678,9 @@ fn coff_syms<'a>(b: Slice<'a, u8>, out: &mut Vector<str<'a>>) bool {
     let nsym = lu::r32(b, 12) as usize;
     let strtab = symtab + 18 * nsym;
     let mut k: usize = 0;
-    // Each step reads one symbol and skips its auxiliary records.
     while k < nsym {
         let e = symtab + 18 * k;
         let sec = lu::r16(b, e + 12) as i16;
-        // A common definition (no section, a size) counts, as GNU ld and LLD take its member.
         if b[e + 16] == 2 && (sec != 0 || lu::r32(b, e + 8) != 0) || b[e + 16] == 105 {
             if lu::r32(b, e) == 0 {
                 out.push(lu::cstr(b, strtab + lu::r32(b, e + 4) as usize));
@@ -731,7 +698,6 @@ fn wasm_syms<'a>(b: Slice<'a, u8>, out: &mut Vector<str<'a>>) bool {
         return false;
     }
     let mut p: usize = 8;
-    // Each step reads one section; only `linking` is read.
     while p < b.len() {
         let id = b[p];
         p += 1;
@@ -740,6 +706,7 @@ fn wasm_syms<'a>(b: Slice<'a, u8>, out: &mut Vector<str<'a>>) bool {
         if id == 0 {
             let mut q = p;
             let nl = lu::read_uleb(b, &mut q) as usize;
+            // Safety: valid Wasm object section header guarantees `q + nl <= end <= b.len()` and UTF-8 name.
             let name = unsafe str::from_raw(b.as_ptr() + q, nl);
             q += nl;
             if name == "linking" {
@@ -769,6 +736,7 @@ fn wasm_syms<'a>(b: Slice<'a, u8>, out: &mut Vector<str<'a>>) bool {
                             let mut s = "";
                             if has_name {
                                 let n2 = lu::read_uleb(b, &mut q) as usize;
+                                // Safety: valid Wasm linking symbol entry guarantees `q + n2 <= se <= b.len()`.
                                 s = unsafe str::from_raw(b.as_ptr() + q, n2);
                                 q += n2;
                             }

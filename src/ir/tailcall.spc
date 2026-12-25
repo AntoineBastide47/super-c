@@ -1,63 +1,50 @@
-// Self tail calls to loops, in every build profile. A direct call of the body's function to itself
-// whose result is the function's return value becomes stores of the arguments into the parameters
-// and a jump back to the start of the body, so the recursion runs in one frame. The pass runs on an
-// elaborated body (every drop is a `TM_DROP`), once per kept body in the borrow pass and once per
-// body emission lowers itself, and converts a call only when the jump keeps the program's meaning:
-//
-// - nothing runs after the call but moves of its result into the return slot (of each member into
-//   its slot, for several results), storage markers and stores of constants into the frame (drop
-//   flags): no drop, no deferred block, no cancellation check, no other use of the result;
-// - the call reaches the instance the body runs as (the function's own generic parameters);
-// - each argument reaches its parameter unchanged, or through an adjustment the pass repeats (a
-//   safe numeric widening, an implicit borrow or dereference);
-// - no parameter's new value may hold a borrow of the frame, which the next iteration overwrites,
-//   and no raw address of the frame is made anywhere in the body (it could be read after the call).
-//
-// A call that stays a call is reported as a `TailMiss`; `@tail_recurse` makes each one an error.
+// Self tail-call conversion to in-frame loops and `@tail_call` verification over elaborated `CoreBody`s.
+// Rewrites qualifying direct self-calls into argument stores plus a back-edge jump to body entry,
+// preserving semantics (no post-call drops, defers, cancellation checks, frame borrows, or raw frame
+// addresses); calls that stay calls are reported as `TailMiss` records.
 import ast::ast as *;
 import lexer::token as tok;
 import ir::core as ir;
 import module::loader as loader;
 import borrowck::facts as bfx;
 
-/// Why a call of the body's function to itself stays a call (`TailMiss.reason`).
-pub(package) const TR_NOT_TAIL: u8 = 1; // the result is not returned as it is
-pub(package) const TR_DROP: u8 = 2; // `local` is dropped after the call returns
-pub(package) const TR_AFTER: u8 = 3; // the statement at `at` runs after the call returns
-pub(package) const TR_INSTANCE: u8 = 4; // the call may reach another instance of the function
-pub(package) const TR_ADJUST: u8 = 5; // argument `arg` has another type than its parameter
-pub(package) const TR_BORROW: u8 = 6; // argument `arg` may hold a borrow of `local`, which the jump overwrites
-pub(package) const TR_ADDRESS: u8 = 7; // a raw address of `local` exists: it could be read after the call
-pub(package) const TR_CANCEL: u8 = 8; // the call can accept a task cancellation: its check runs after it
-pub(package) const TR_VARIADIC: u8 = 9; // the function or call is variadic
-// The call never runs: an argument diverges (internal, never a miss).
+/// Rejection reason codes for `TailMiss.reason`.
+pub(package) const TR_NOT_TAIL: u8 = 1; /// result is not returned directly
+pub(package) const TR_DROP: u8 = 2; /// local dropped after call returns
+pub(package) const TR_AFTER: u8 = 3; /// statement runs after call returns
+pub(package) const TR_INSTANCE: u8 = 4; /// call may target a different generic instance
+pub(package) const TR_ADJUST: u8 = 5; /// argument needs an unrepeatable type adjustment
+pub(package) const TR_BORROW: u8 = 6; /// argument may borrow a frame local overwritten by the jump
+pub(package) const TR_ADDRESS: u8 = 7; /// raw address of frame storage exists in the body
+pub(package) const TR_CANCEL: u8 = 8; /// call can trigger a post-call task cancellation check
+pub(package) const TR_VARIADIC: u8 = 9; /// function or call is variadic
+// Internal sentinel: call is unreachable because an argument diverges (never reported as a miss).
 const TR_DEAD: u8 = 255;
 
-/// A frame local the analysis cannot name (`TailMiss.local`).
+/// Sentinel for `TailMiss.local` when the frame local cannot be named.
 pub(package) const LOCAL_UNKNOWN: u32 = 0xFFFFFFFE;
 
-/// One call of the body's function to itself that the pass leaves a call.
+/// Diagnostic record for a self-call (or `@tail_call` site) that could not become a tail jump.
 pub(package) struct TailMiss {
-    pub(package) span: tok::Span, // the call
-    pub(package) at: tok::Span, // TR_AFTER, TR_DROP: what runs after the call
-    pub(package) local: u32, // TR_DROP, TR_BORROW, TR_ADDRESS: the local, or LOCAL_UNKNOWN
-    pub(package) arg: u32, // TR_ADJUST, TR_BORROW: the argument index
+    pub(package) span: tok::Span,
+    pub(package) at: tok::Span,
+    pub(package) local: u32,
+    pub(package) arg: u32,
     pub(package) reason: u8,
 }
 
-// The taint of the frame over one body, flow-insensitive: which locals may hold a borrow of frame
-// storage (a local, an argument or a temporary of this call), which locals have their storage
-// borrowed, and whether a raw address of frame storage exists.
+// Flow-insensitive frame-borrow taint: `src` maps tainted locals to the borrowed frame local
+// (or `LOCAL_UNKNOWN`), and `raw` records any frame local whose raw address was taken (`IR_NONE` if none).
 struct Taint {
     pub(package) on: Vector<bool>,
-    pub(package) src: Vector<u32>, // per tainted local: the frame local it may borrow, or LOCAL_UNKNOWN
+    pub(package) src: Vector<u32>,
     pub(package) addr: Vector<bool>,
-    pub(package) raw: u32, // the frame local whose raw address exists, LOCAL_UNKNOWN, or IR_NONE: none
+    pub(package) raw: u32,
 }
 
-/// Convert every call of `b`'s function to itself that a jump can replace (see the module comment);
-/// every other one that can run is appended to `misses`. The number of calls converted, plus the
-/// calls that never run (an argument diverges).
+/// Rewrite every semantics-preserving self tail call in elaborated body `b` into a back-edge jump,
+/// appending non-qualifying reachable self calls to `misses`.
+/// Returns the count of converted calls plus statically unreachable self calls.
 pub(package) fn convert(b: &mut ir::CoreBody, ow: &mut bfx::Owner, misses: &mut Vector<TailMiss>) u32 {
     let mut sites = Vector::<u32>::new();
     for bi in 0..b.blocks_len() {
@@ -88,9 +75,6 @@ pub(package) fn convert(b: &mut ir::CoreBody, ow: &mut bfx::Owner, misses: &mut 
     return ok.len() as u32 + dead;
 }
 
-// Whether block `start` reaches `TM_RETURN` through only `TM_GOTO`, `TM_DROP`, storage markers,
-// and drop-flag constant writes (used to distinguish a void tail call followed by a drop from an
-// earlier helper call in a `@tail_call` function).
 const fn reaches_return_cleanup(b: &ir::CoreBody, start: u32) bool {
     let mut cur = start;
     for _ in 0..b.blocks_len() + 1 {
@@ -120,9 +104,8 @@ const fn reaches_return_cleanup(b: &ir::CoreBody, start: u32) bool {
     return false;
 }
 
-/// Verify every returning call (direct, mutual, or indirect) in a `@tail_call` body `b`.
-/// Calls that fail a tail-call precondition append a `TailMiss` to `misses`.
-/// Returns the number of returning tail-call sites found (valid or missed).
+/// Verify every returning call (direct, mutual, or indirect) in a `@tail_call` body `b`,
+/// appending failed sites to `misses` and returning the total count of returning tail-call sites.
 pub(package) fn check_tail_calls(b: &ir::CoreBody, ow: &mut bfx::Owner, misses: &mut Vector<TailMiss>) u32 {
     let p = ow.p();
     let a = p.module_ast_const(b.owner.module);
@@ -224,8 +207,6 @@ pub(package) fn check_tail_calls(b: &ir::CoreBody, ow: &mut bfx::Owner, misses: 
     return found;
 }
 
-// A body whose calls to itself can become jumps: a function of its own (not a closure, a constant
-// or an interface default, whose calls dispatch per implementor) without variadic parameters.
 fn candidate(p: &loader::Package, b: &ir::CoreBody) bool {
     let a = p.module_ast_const(b.owner.module);
     let n = a.at_const(b.owner.node);
@@ -236,7 +217,6 @@ fn candidate(p: &loader::Package, b: &ir::CoreBody) bool {
     return c == NODE_NONE || a.at_const(c).kind == NodeKind::NODE_EXTEND;
 }
 
-// The reason call block `bi` stays a call, or a miss with reason 0.
 fn check_site(b: &ir::CoreBody, ow: &mut bfx::Owner, tn: &Taint, bi: u32) TailMiss {
     let t = b.block(bi).term;
     let mut m = TailMiss { span: t.span, at: t.span, local: LOCAL_UNKNOWN, arg: 0, reason: 0 };
@@ -271,7 +251,6 @@ fn check_site(b: &ir::CoreBody, ow: &mut bfx::Owner, tn: &Taint, bi: u32) TailMi
             m.reason = TR_ADJUST;
             return m;
         }
-        // The frame local the parameter's new value may borrow.
         let src = if ak == AK_REF {
             place_root(b, tn, o.data)
         } else if ow.carries(b.module, pt) {
@@ -292,11 +271,6 @@ fn check_site(b: &ir::CoreBody, ow: &mut bfx::Owner, tn: &Taint, bi: u32) TailMi
     return m;
 }
 
-// Does call `t` reach the instance the body runs as? No interface dispatch and no named receiver
-// type, and every generic argument is the function's own parameter: its own list, or for a keyed
-// extend the extend's list, then its own. A method of a generic extend reached through its
-// receiver argument is the same instance when the arguments have the parameters' types, which the
-// argument check requires.
 fn same_instance(p: &loader::Package, b: &ir::CoreBody, t: &ir::Terminator) bool {
     if t.iface != TYPE_NONE || t.recv != TYPE_NONE {
         return false;
@@ -311,7 +285,6 @@ fn same_instance(p: &loader::Package, b: &ir::CoreBody, t: &ir::Terminator) bool
     };
     if t.targs_len == own.len {
         if eg.len != 0 && !has_receiver(a, b) {
-            // An associated function of a generic extend names its instance by type alone.
             return false;
         }
         return own_params(a, b, t.targs_start, own);
@@ -322,7 +295,6 @@ fn same_instance(p: &loader::Package, b: &ir::CoreBody, t: &ir::Terminator) bool
     return false;
 }
 
-// Do the `list.len` generic arguments at `targ_pool[start]` name `list`'s parameters in order?
 fn own_params(a: &Ast, b: &ir::CoreBody, start: u32, list: NodeList) bool {
     for k in 0..list.len {
         let y = *a.type_at(b.targ_pool[(start + k) as usize]);
@@ -333,7 +305,6 @@ fn own_params(a: &Ast, b: &ir::CoreBody, start: u32, list: NodeList) bool {
     return true;
 }
 
-// Does the function take a parameter of its extend's target type (`Self`, `&Self`, `&mut Self`)?
 fn has_receiver(a: &Ast, b: &ir::CoreBody) bool {
     let ext = a.container_of(b.owner.node);
     let tgt = a.type_of(a.ext(ext).extend_def.target_type);
@@ -350,10 +321,7 @@ fn has_receiver(a: &Ast, b: &ir::CoreBody) bool {
     return false;
 }
 
-// How an argument reaches its parameter (`arg_kind`), as the call spells it in C (`CEmit::
-// emit_call_arg`): unchanged (a function as a function pointer too, as a `let` stores it), through
-// an implicit borrow of its place, through an implicit dereference, or converted (a safe numeric
-// widening). AK_NONE: another adjustment, which the pass does not repeat.
+// Argument-to-parameter adjustment matching `CEmit::emit_call_arg`; `AK_NONE` rejects conversion.
 const AK_NONE: u8 = 0;
 const AK_SAME: u8 = 1;
 const AK_REF: u8 = 2;
@@ -385,12 +353,10 @@ fn arg_kind(ow: &bfx::Owner, m: ModuleId, o: &ir::Operand, pt: TypeId) u8 {
     return AK_NONE;
 }
 
-// An integer or floating-point builtin.
 const fn numeric(t: BuiltinType) bool {
     return t as u32 >= BuiltinType::BT_I8 as u32 && t as u32 <= BuiltinType::BT_F64 as u32;
 }
 
-// The field declarations of the tuple type `ty` (of `b`'s module), in order; empty for any other type.
 fn result_fields(p: &loader::Package, b: &ir::CoreBody, ty: TypeId) Vector<NodeId> {
     let mut out = Vector::<NodeId>::new();
     let a = p.module_ast_const(b.module);
@@ -410,9 +376,6 @@ fn result_fields(p: &loader::Package, b: &ir::CoreBody, ty: TypeId) Vector<NodeI
     return out;
 }
 
-// The member of the call's result that projection `pj` of a holder of the whole result reads: the
-// index of its field declaration (`pj.sub`) in `fields` (a single tuple result), else slot `pj.data`
-// (several results).
 const fn member_of(b: &ir::CoreBody, fields: &Vector<NodeId>, pj: ir::Projection) u32 {
     if pj.kind != ir::PJ_FIELD {
         return ir::IR_NONE;
@@ -428,8 +391,6 @@ const fn member_of(b: &ir::CoreBody, fields: &Vector<NodeId>, pj: ir::Projection
     return ir::IR_NONE;
 }
 
-// Whether `rv` builds a tuple of the members of the call's result in order: member `i` read from a
-// holder of the whole result (`whole`) or from a holder of member `i` (`mem_l`, `mem_k`).
 const fn rebuilds(
     b: &ir::CoreBody,
     rv: &ir::Rvalue,
@@ -464,13 +425,6 @@ const fn rebuilds(
     return true;
 }
 
-// Walk the path after call `t` to the return. The path may only move the result into the return
-// slots: with one slot the whole result through whole-local copies, or a tuple rebuilt from its
-// members in order (`let (a, b) = f(..); return a, b;`); with several each member `k` into slot `k`
-// (the call's one destination is a temporary the caller copies whole and reads as members
-// `0..returns`, `inline::multi_alias`). Anything more sets `m.reason`. With `deads`, the
-// storage deaths of the path's locals other than arguments and return slots are appended to it,
-// and the path's blocks to `blocks`.
 fn path_after(
     p: &loader::Package,
     b: &ir::CoreBody,
@@ -506,18 +460,14 @@ fn path_after_ex(
     } else {
         (1u64 << b.returns as u64) - 1
     };
-    // A single result's fields (a tuple's members are its fields, in order).
     let fields = result_fields(p, b, dp.ty);
-    // The locals holding the whole result, and those holding one member of it (`mem_k`).
     let mut whole = Vector::<u32>::new();
     let mut mem_l = Vector::<u32>::new();
     let mut mem_k = Vector::<u32>::new();
     whole.push(dp.base);
-    // Bit `k`: return slot `k` holds its part of the result.
     let mut done: u64 = 0;
     let mut seen_cancel = false;
     let mut cur = t.t0;
-    // A path visits each block at most once on its way to the return.
     for _ in 0..b.blocks_len() + 1 {
         let blk = b.block(cur);
         if collect && !seen_cancel {
@@ -541,7 +491,6 @@ fn path_after_ex(
             if d.proj_len == 0 && rv.kind == ir::RV_USE && b.operand(rv.a).kind != ir::OP_CONST {
                 let sp = b.place(b.operand(rv.a).data);
                 let same = d.ty == sp.ty;
-                // The member `k` the read takes: a whole holder's field, or a member holder.
                 let mut k: u32 = ir::IR_NONE;
                 if sp.proj_len == 1 && whole.contains(&sp.base) {
                     k = member_of(b, &fields, b.proj(sp.proj_start));
@@ -584,7 +533,6 @@ fn path_after_ex(
             let ds = b.local(d.base).storage;
             let held = whole.contains(&d.base) || mem_l.contains(&d.base);
             if d.proj_len == 0 && rv.kind == ir::RV_USE && b.operand(rv.a).kind == ir::OP_CONST && ds != ir::LS_RET && ds != ir::LS_STATIC_REF && !held {
-                // A constant into the frame (a drop flag): nothing reads the frame after the return.
                 continue;
             }
             if done == all && b.returns > 0 {
@@ -621,7 +569,6 @@ fn path_after_ex(
             return;
         }
         if tm.kind == ir::TM_UNREACHABLE {
-            // The call does not return.
             if !seen_cancel {
                 *diverged = true;
             }
@@ -671,7 +618,6 @@ fn path_after_ex(
     }
 }
 
-// Does `rv` read any of `ls`?
 fn reads_any(b: &ir::CoreBody, rv: &ir::Rvalue, ls: &Vector<u32>) bool {
     for i in 0..ls.len() {
         if rv_reads(b, rv, ls[i]) {
@@ -681,7 +627,6 @@ fn reads_any(b: &ir::CoreBody, rv: &ir::Rvalue, ls: &Vector<u32>) bool {
     return false;
 }
 
-// Does place `pl` read local `l` (as its base or in an index)?
 fn place_reads(b: &ir::CoreBody, pl: u32, l: u32) bool {
     let p = b.place(pl);
     if p.base == l {
@@ -701,7 +646,7 @@ fn op_reads(b: &ir::CoreBody, o: u32, l: u32) bool {
     return op.kind != ir::OP_CONST && place_reads(b, op.data, l);
 }
 
-// The operands of `rv` (the places of the place-reading kinds go through `rv_places`).
+/// Append all operand IDs read by `rv` to `out` (place-reading rvalues are checked via `rv_place`).
 pub(package) fn rv_operands(b: &ir::CoreBody, rv: &ir::Rvalue, out: &mut Vector<u32>) {
     out.truncate(0);
     if rv.kind == ir::RV_USE || rv.kind == ir::RV_UNARY || rv.kind == ir::RV_CAST || rv.kind == ir::RV_DYN {
@@ -726,7 +671,7 @@ pub(package) fn rv_operands(b: &ir::CoreBody, rv: &ir::Rvalue, out: &mut Vector<
     }
 }
 
-// Is `rv` a kind whose `a` is a place (a borrow, an address, a length or a discriminant read)?
+/// Return true when `rv.a` is a `PlaceId` (borrow, address-of, len, or discriminant read).
 pub(package) const fn rv_place(rv: &ir::Rvalue) bool {
     return rv.kind == ir::RV_REF || rv.kind == ir::RV_ADDR || rv.kind == ir::RV_LEN || rv.kind == ir::RV_DISCRIMINANT || rv.kind == ir::RV_SLICE;
 }
@@ -775,9 +720,6 @@ fn term_reads(b: &ir::CoreBody, t: &ir::Terminator, l: u32) bool {
     return false;
 }
 
-// The frame local whose storage place `pl` lies in, LOCAL_UNKNOWN for frame storage the taint
-// cannot name, or IR_NONE outside the frame (a static, or behind a reference that holds no borrow
-// of the frame).
 const fn place_root(b: &ir::CoreBody, tn: &Taint, pl: u32) u32 {
     let p = b.place(pl);
     if b.local(p.base).storage == ir::LS_STATIC_REF {
@@ -792,7 +734,6 @@ const fn place_root(b: &ir::CoreBody, tn: &Taint, pl: u32) u32 {
     return ir::IR_NONE;
 }
 
-// The frame local operand `o` may carry a borrow of (LOCAL_UNKNOWN when unnamed), or IR_NONE.
 fn operand_taint(b: &ir::CoreBody, tn: &Taint, o: u32) u32 {
     let op = b.operand(o);
     if op.kind == ir::OP_CONST {
@@ -818,7 +759,6 @@ fn place_taint(b: &ir::CoreBody, tn: &Taint, pl: u32) u32 {
     return ir::IR_NONE;
 }
 
-// Mark local `l` as holding a borrow of `src` when its type can hold one. True when that is new.
 fn mark(tn: &mut Taint, ow: &mut bfx::Owner, b: &ir::CoreBody, l: u32, src: u32) bool {
     if tn.on[l as usize] || b.local(l).storage == ir::LS_STATIC_REF || !ow.carries(b.module, b.local(l).ty) {
         return false;
@@ -828,8 +768,6 @@ fn mark(tn: &mut Taint, ow: &mut bfx::Owner, b: &ir::CoreBody, l: u32, src: u32)
     return true;
 }
 
-// A borrow may have been stored where it cannot be followed: every local whose storage is
-// borrowed and whose type can hold a borrow may now hold one.
 fn mark_borrowed(tn: &mut Taint, ow: &mut bfx::Owner, b: &ir::CoreBody) bool {
     let mut grew = false;
     for l in 0..b.locals_len() {
@@ -840,8 +778,6 @@ fn mark_borrowed(tn: &mut Taint, ow: &mut bfx::Owner, b: &ir::CoreBody) bool {
     return grew;
 }
 
-// Solve the frame taint of `b` to its fixed point: each round sets a bit or ends, so at most one
-// round per local and two more run.
 fn taint(b: &ir::CoreBody, ow: &mut bfx::Owner) Taint {
     let n = b.locals_len();
     let mut tn = Taint {
@@ -865,9 +801,6 @@ fn taint(b: &ir::CoreBody, ow: &mut bfx::Owner) Taint {
             }
             let rv = b.rvalue(st.rvalue);
             let d = b.place(st.place);
-            // The frame local the value may borrow, or IR_NONE. A slice of a fixed array views the
-            // array's storage; a slice of any other value (a view, a vector, a string) views the
-            // buffer it refers to, as a dereference does.
             let mut src = ir::IR_NONE;
             let viewed = rv.kind == ir::RV_SLICE && ow.ast_of(b.module).type_at(b.place(rv.a).ty).kind != TypeKind::TYPE_ARRAY;
             if !viewed && (rv.kind == ir::RV_REF || rv.kind == ir::RV_SLICE || rv.kind == ir::RV_ADDR || rv.kind == ir::RV_USE && rv.b != 0) {
@@ -887,7 +820,6 @@ fn taint(b: &ir::CoreBody, ow: &mut bfx::Owner) Taint {
                 }
             }
             if rv.kind == ir::RV_CLOSURE {
-                // A capture may be taken by reference.
                 rv_operands(b, &rv, &mut ops);
                 for i in 0..ops.len() {
                     let op = b.operand(ops[i]);
@@ -919,15 +851,12 @@ fn taint(b: &ir::CoreBody, ow: &mut bfx::Owner) Taint {
                 continue;
             }
             if rv.kind == ir::RV_INTRINSIC && (rv.c == ir::IN_ASM || rv.c == ir::IN_VOLATILE_STORE || rv.c == ir::IN_NT_STORE || rv.c == ir::IN_SIMD_STORE_NT || rv.c == ir::IN_SIMD_STORE_INTERLEAVED) && tn.raw == ir::IR_NONE {
-                // Inline assembly can keep any address it is given; a volatile store keeps the one
-                // it stores.
                 tn.raw = src;
                 grew = true;
             }
             let dk = ow.ast_of(b.module).type_at(d.ty).kind;
             let cast_out = rv.kind == ir::RV_CAST && !ow.carries(b.module, rv.target);
             if (cast_out || dk == TypeKind::TYPE_POINTER) && tn.raw == ir::IR_NONE {
-                // A borrow of the frame becomes a raw pointer or an integer.
                 tn.raw = src;
                 grew = true;
             }
@@ -936,8 +865,6 @@ fn taint(b: &ir::CoreBody, ow: &mut bfx::Owner) Taint {
                 grew = true;
             }
             if b.place_has_deref(st.place) {
-                // Stored through a reference: into a borrowed local the taint cannot name (a value
-                // that holds no borrow stores none).
                 if ow.carries(b.module, d.ty) && mark_borrowed(&mut tn, ow, b) {
                     grew = true;
                 }
@@ -958,7 +885,6 @@ fn taint(b: &ir::CoreBody, ow: &mut bfx::Owner) Taint {
     return tn;
 }
 
-// The declared parameters of call `t`'s callee function; none for a function value or a closure.
 fn callee_params(ow: &bfx::Owner, t: &ir::Terminator) NodeList {
     if t.callee.node == NODE_NONE {
         return NodeList { start: 0, len: 0 };
@@ -970,14 +896,10 @@ fn callee_params(ow: &bfx::Owner, t: &ir::Terminator) NodeList {
     return ow.ast_of(t.callee.module).ext(t.callee.node).function.params;
 }
 
-// The taint call `t` moves: a call given a borrow of the frame (a borrowing argument, or an
-// implicit borrow of a frame place) may return it, and given two may store one into the other.
-// A borrow given to a raw-pointer parameter becomes a raw address. True when the taint grew.
 fn call_taint(b: &ir::CoreBody, ow: &mut bfx::Owner, tn: &mut Taint, t: &ir::Terminator) bool {
     let mut grew = false;
     let mut given: u32 = 0;
     let mut src = ir::IR_NONE;
-    // The taint the result may hold: an implicit borrow reaches it only through the signature.
     let mut rsrc = ir::IR_NONE;
     let ps = callee_params(ow, t);
     if t.a != ir::IR_NONE {
@@ -991,7 +913,6 @@ fn call_taint(b: &ir::CoreBody, ow: &mut bfx::Owner, tn: &mut Taint, t: &ir::Ter
         let o = b.oper_arg((t.args_start + k) as usize);
         let op = b.operand(o);
         let mut s = operand_taint(b, tn, o);
-        // The declared parameter kind: an implicit borrow of a value, or a raw pointer.
         let mut pk = TypeKind::TYPE_ERROR;
         if k < ps.len {
             let ca = ow.ast_of(t.callee.module);
@@ -1046,9 +967,6 @@ fn call_taint(b: &ir::CoreBody, ow: &mut bfx::Owner, tn: &mut Taint, t: &ir::Ter
     return grew;
 }
 
-// Does call `t` return what its implicit borrow of argument `k` borrows: the reference parameter's
-// lifetime appears in a result (an elided one: when that parameter can be the elision source), or a
-// declared outlives bound may widen it there?
 fn autoref_returned(ow: &mut bfx::Owner, t: &ir::Terminator, k: u32) bool {
     let ps = callee_params(ow, t);
     if k >= ps.len {
@@ -1065,7 +983,6 @@ fn autoref_returned(ow: &mut bfx::Owner, t: &ir::Terminator, k: u32) bool {
     if tk != 0 && (rel & 0xFFFF) != 0 {
         return true;
     }
-    // An elided result lifetime is the `self` reference's when there is one.
     let p0 = ca.at_const(ca.list(ps)[0]);
     let self_ref = ca.at_const(p0.as_data.parameter.ty).is_ref_type() && ow.span_text_is(
         cm,
@@ -1082,8 +999,6 @@ fn autoref_returned(ow: &mut bfx::Owner, t: &ir::Terminator, k: u32) bool {
     return false;
 }
 
-// Does type node `tn` of module `m` name lifetime token `tk` (when `tk != 0`) or hold an elided
-// lifetime position (when `tk == 0`)? `Self` may match either.
 fn node_has_lt(ow: &bfx::Owner, m: ModuleId, tn: NodeId, tk: u64, depth: i32) bool {
     if tn == NODE_NONE || depth > 6 {
         return false;
@@ -1135,13 +1050,8 @@ fn node_has_lt(ow: &bfx::Owner, m: ModuleId, tn: NodeId, tk: u64, depth: i32) bo
     return d.node != NODE_NONE && ow.ast_of(d.module).lifetimes_of(d.node).len > named;
 }
 
-// Replace each call block in `sites` with the parameter stores and a jump to the start of the body.
-// The start moves to a new empty entry block that jumps to the old one, so the loop's head has a
-// predecessor of its own. Each argument goes to its parameter in order; one that reads a parameter
-// an earlier store overwrote (or a part of its own) is first copied to a temporary. The path's
-// storage deaths follow, as at a loop's back edge. The blocks of a path no longer reachable are
-// emptied, and the operands of their moves made constants, so no read of the call's result is
-// left behind. The statement pool is rebuilt in block order.
+// Prepend a fresh entry block so the loop header has a dedicated preheader; stage parameter reads
+// into temporaries before storing into parameters, then rebuild the statement pool in block order.
 fn rewrite(b: &mut ir::CoreBody, ow: &bfx::Owner, tn: &Taint, sites: &Vector<u32>) {
     let mut bt = b.unseal();
     let head = b.entry;
@@ -1150,13 +1060,12 @@ fn rewrite(b: &mut ir::CoreBody, ow: &bfx::Owner, tn: &Taint, sites: &Vector<u32
     bt.blocks[e as usize].term = ir::goto_term(head, sp0);
     bt.blocks[e as usize].sealed = true;
     b.entry = e;
-    // Per block: IR_NONE, or the index of its extra statements in `extra_at`.
     let mut slot = Vector::<u32>::new();
     for _ in 0..bt.blocks.len() {
         slot.push(ir::IR_NONE);
     }
     let mut extra = Vector::<ir::Statement>::new();
-    let mut extra_at = Vector::<u32>::new(); // run starts, then the end
+    let mut extra_at = Vector::<u32>::new();
     let mut rvs = Vector::<ir::Rvalue>::new();
     let mut tmps = Vector::<u32>::new();
     let mut paths = Vector::<u32>::new();
@@ -1168,7 +1077,6 @@ fn rewrite(b: &mut ir::CoreBody, ow: &bfx::Owner, tn: &Taint, sites: &Vector<u32
         rvs.truncate(0);
         tmps.truncate(0);
         let n = t.args_len;
-        // The value of each argument: its operand, or the implicit borrow of its place.
         for k in 0..n {
             let o = bt.oper_pool[(t.args_start + k) as usize];
             let op = *bt.operands.at(o as usize);
@@ -1179,7 +1087,6 @@ fn rewrite(b: &mut ir::CoreBody, ow: &bfx::Owner, tn: &Taint, sites: &Vector<u32
                 let mt = (y.qualifier == TypeQualifier::TYPE_QUAL_MUT as u8) as u32;
                 rvs.push(ir::rv(ir::RV_REF, op.data, mt, 0, pt));
             } else if ak == AK_DEREF {
-                // A copy of the referent: the argument's place, then a dereference.
                 let src = *bt.places.at(op.data as usize);
                 let ps = bt.projections.len() as u32;
                 for i in 0..src.proj_len {
@@ -1196,7 +1103,6 @@ fn rewrite(b: &mut ir::CoreBody, ow: &bfx::Owner, tn: &Taint, sites: &Vector<u32
             }
             tmps.push(ir::IR_NONE);
         }
-        // Copies first: every read of a parameter happens before the first store into one.
         for k in 0..n {
             let rv = rvs[k as usize];
             if identity_t(&bt, &rv, b.returns + k) || !needs_copy_t(&bt, b.returns, tn, &rv, k) {
@@ -1218,7 +1124,6 @@ fn rewrite(b: &mut ir::CoreBody, ow: &bfx::Owner, tn: &Taint, sites: &Vector<u32
                 bt.operands.push(ir::Operand { kind: ir::OP_MOVE, data: bt.places.len() as u32 - 1, ty: rv.target });
                 rv = ir::rv(ir::RV_USE, bt.operands.len() as u32 - 1, 0, 0, rv.target);
             }
-            // The parameter is written now: a `&mut` one is not `restrict` (`CEmit`).
             bt.locals.index_mut(pl as usize).is_mutable = true;
             extra.push(store(&mut bt, pl, rv, t.span));
         }
@@ -1287,7 +1192,6 @@ fn rewrite(b: &mut ir::CoreBody, ow: &bfx::Owner, tn: &Taint, sites: &Vector<u32
     b.seal(bt);
 }
 
-// `out[k]`: block `k` of `b` is reachable from the entry.
 fn reachable(b: &ir::CoreBody, out: &mut Vector<bool>) {
     out.clear();
     out.resize_default(b.blocks_len());
@@ -1295,7 +1199,6 @@ fn reachable(b: &ir::CoreBody, out: &mut Vector<bool>) {
     let mut next = Vector::<u32>::new();
     stack.push(b.entry);
     out.set(b.entry as usize, true);
-    // Each block is pushed once.
     while stack.len() != 0 {
         let t = b.block(stack[stack.len() - 1]).term;
         stack.truncate(stack.len() - 1);

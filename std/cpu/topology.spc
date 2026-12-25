@@ -1,40 +1,34 @@
-// CPU cache hierarchy and core topology queries (allocation-free).
-// Queries L1i/L1d/L2/L3 cache sizes, cache-line size, physical vs logical (SMT) core counts, and
-// shared-cache sibling groups for dynamic cache blocking and SMT-aware scheduling.
-// Import with `import std::cpu::topology;`.
-
+// Allocation-free CPU cache hierarchy and core topology queries (`CpuTopology`, `CacheLevel`).
+// Reports L1i/L1d/L2/L3 cache capacities, cache-line size, physical vs logical (SMT) core
+// counts, and shared last-level-cache sibling groups via sysctlbyname (macOS/iOS), sysfs
+// (Linux/Android), GetLogicalProcessorInformationEx (Windows), or single-core fallback (WASI).
 import sc_runtime;
 
-/// Maximum number of shared-cache sibling groups stored inline in `CpuTopology`.
+/// Maximum shared-cache sibling groups stored inline in [`CpuTopology`].
 pub const MAX_SIBLING_GROUPS: usize = 32;
 
-/// Descriptor of one cache level.
+/// Capacity, line size, and sharing degree of one CPU cache level.
 @derive(Copy, Eq)
 pub struct CacheLevel {
-    /// Total capacity of one cache instance in bytes (0 if absent or unknown).
-    pub size_bytes: usize,
-    /// Cache line size in bytes (0 if unknown).
-    pub line_size: usize,
-    /// Number of logical CPUs sharing one instance of this cache (0 if absent or unknown).
-    pub shared_by: usize,
+    pub size_bytes: usize, /// capacity of one cache instance in bytes (`0` if absent or unknown)
+    pub line_size: usize, /// cache line size in bytes (`0` if unknown)
+    pub shared_by: usize, /// logical CPUs sharing one cache instance (`0` if absent or unknown)
 }
 
-/// Bitmask of logical CPUs sharing one last-level cache instance (up to 256 logical CPUs).
+/// Bitmask of up to 256 logical CPUs sharing one last-level cache instance.
 @derive(Copy)
 pub struct SiblingGroup {
-    /// Bit `cpu % 64` of `mask[cpu / 64]` is set when logical CPU `cpu` belongs to this group.
-    pub mask: [u64; 4],
-    /// Number of logical CPUs in this group.
-    pub cpu_count: usize,
+    pub mask: [u64; 4], /// bit `cpu % 64` of `mask[cpu / 64]` marks membership of logical CPU `cpu`
+    pub cpu_count: usize, /// number of logical CPUs in this group
 }
 
 extend SiblingGroup {
-    /// Empty sibling group.
+    /// Return an empty sibling group with zero CPUs.
     pub const fn empty() SiblingGroup {
         return SiblingGroup { mask: [0, 0, 0, 0], cpu_count: 0 };
     }
 
-    /// Whether logical CPU `cpu` belongs to this group.
+    /// Return `true` if logical CPU index `cpu` is a member of this group (`false` for `cpu >= 256`).
     pub const fn contains(self: &Self, cpu: usize) bool {
         if cpu >= 256 {
             return false;
@@ -42,7 +36,7 @@ extend SiblingGroup {
         return (self.mask[cpu / 64] >> (cpu % 64) as u64 & 1) != 0;
     }
 
-    /// Lowest logical CPU index in this group, or `-1` if empty.
+    /// Return the lowest logical CPU index in this group, or `-1` when empty.
     pub const fn first_cpu(self: &Self) i32 {
         for w in 0..4usize {
             let bits = self.mask[w];
@@ -74,31 +68,22 @@ extend SiblingGroup as Eq {
     lemma equiv_trans(a: &SiblingGroup, b: &SiblingGroup, c: &SiblingGroup) {}
 }
 
-/// Snapshot of CPU core counts, cache hierarchy, and shared-cache sibling groups.
+/// Snapshot of host CPU core counts, cache hierarchy, and shared-LLC sibling groups.
 @derive(Copy)
 pub struct CpuTopology {
-    /// Online logical CPUs (SMT hardware threads), always at least 1.
-    pub logical_cores: usize,
-    /// Physical CPU cores, always at least 1 and at most `logical_cores`.
-    pub physical_cores: usize,
-    /// L1 data cache line size in bytes (e.g. 128 on Apple Silicon, 64 on x86-64/Linux arm64).
-    pub cache_line_size: usize,
-    /// L1 instruction cache (performance cores on asymmetric CPUs).
-    pub l1i: CacheLevel,
-    /// L1 data cache (performance cores on asymmetric CPUs).
-    pub l1d: CacheLevel,
-    /// L2 unified cache (performance cluster on asymmetric CPUs).
-    pub l2: CacheLevel,
-    /// L3 / last-level unified cache (`size_bytes == 0` when absent, e.g. Apple Silicon).
-    pub l3: CacheLevel,
-    /// Distinct shared-cache sibling groups for the last-level cache (L3 if present, else L2).
-    pub llc_groups: [SiblingGroup; MAX_SIBLING_GROUPS],
-    /// Number of populated entries in `llc_groups`.
-    pub llc_group_count: usize,
+    pub logical_cores: usize, /// online logical CPUs (SMT threads), always `>= 1`
+    pub physical_cores: usize, /// physical CPU cores, always in `1..=logical_cores`
+    pub cache_line_size: usize, /// L1 data cache line size in bytes (128 on Apple Silicon, 64 on x86-64/Linux arm64)
+    pub l1i: CacheLevel, /// L1 instruction cache (performance cluster on asymmetric CPUs)
+    pub l1d: CacheLevel, /// L1 data cache (performance cluster on asymmetric CPUs)
+    pub l2: CacheLevel, /// L2 unified cache (performance cluster on asymmetric CPUs)
+    pub l3: CacheLevel, /// L3 unified cache (`size_bytes == 0` when absent)
+    pub llc_groups: [SiblingGroup; MAX_SIBLING_GROUPS], /// distinct last-level-cache sibling groups
+    pub llc_group_count: usize, /// number of populated entries in `llc_groups`
 }
 
 extend CpuTopology {
-    /// Hardware threads per physical core (1 when SMT is absent or disabled).
+    /// Return hardware threads per physical core (`1` when SMT is absent or disabled).
     pub const fn smt_threads_per_core(self: &Self) usize {
         if self.physical_cores == 0 {
             return 1;
@@ -111,12 +96,12 @@ extend CpuTopology {
         };
     }
 
-    /// Whether simultaneous multithreading (SMT / Hyper-Threading) is active.
+    /// Return `true` when simultaneous multithreading (SMT) is active (`logical_cores > physical_cores`).
     pub const fn has_smt(self: &Self) bool {
         return self.logical_cores > self.physical_cores;
     }
 
-    /// Last-level cache descriptor (`l3` if present, else `l2`, else `l1d`).
+    /// Return the last-level cache descriptor (`l3` if present, else `l2`, else `l1d`).
     pub const fn llc(self: &Self) CacheLevel {
         if self.l3.size_bytes > 0 {
             return self.l3;
@@ -127,12 +112,12 @@ extend CpuTopology {
         return self.l1d;
     }
 
-    /// Total capacity of one last-level cache instance in bytes (0 if unknown).
+    /// Return the total capacity of one last-level cache instance in bytes (`0` if unknown).
     pub const fn llc_bytes(self: &Self) usize {
         return self.llc().size_bytes;
     }
 
-    /// Per-sharing-core last-level cache share in bytes for dynamic cache blocking (0 if unknown).
+    /// Return the per-sharing-core last-level cache budget in bytes (`0` if unknown).
     pub const fn llc_bytes_per_core(self: &Self) usize {
         let c = self.llc();
         if c.size_bytes == 0 {
@@ -146,13 +131,13 @@ extend CpuTopology {
         return c.size_bytes / div;
     }
 
-    /// Populated shared-cache sibling groups.
+    /// Return a slice over the populated shared-cache [`SiblingGroup`] entries.
     pub const fn groups(self: &Self) []SiblingGroup {
         return &self.llc_groups[0..self.llc_group_count];
     }
 }
 
-/// Parse a Linux sysfs cache size string (e.g. `"32K\n"`, `"16M"`, `"1G"`, or plain bytes).
+/// Parse a Linux sysfs size string with optional `K`/`M`/`G` binary suffix into bytes (`0` on invalid input).
 pub const fn parse_size_text(text: str) usize {
     let n = text.len();
     let mut val: usize = 0;
@@ -184,7 +169,9 @@ pub const fn parse_size_text(text: str) usize {
     return val;
 }
 
-/// Parse a Linux sysfs CPU list (e.g. `"0-3,8-11\n"`) into a `SiblingGroup` bitmask.
+/// Parse a Linux sysfs CPU range list (such as `"0-3,8-11\n"`) into a [`SiblingGroup`] bitmask.
+///
+/// Note: CPU indices `>= 256` are ignored.
 pub const fn parse_cpu_list(text: str) SiblingGroup {
     let mut g = SiblingGroup::empty();
     let n = text.len();
@@ -289,8 +276,6 @@ const fn empty_topology() CpuTopology {
         llc_group_count: 0,
     };
 }
-
-// ---------- macOS / iOS (sysctlbyname) ----------
 
 @platform(macos | ios)
 extern "C" "sys/sysctl.h" {
@@ -419,8 +404,6 @@ fn query_topology() CpuTopology {
     }
     return t;
 }
-
-// ---------- Linux / Android (sysfs) ----------
 
 @platform(linux | android)
 extern "C" "fcntl.h" {
@@ -616,8 +599,6 @@ fn query_topology() CpuTopology {
     return t;
 }
 
-// ---------- Windows (GetLogicalProcessorInformationEx) ----------
-
 @platform(windows)
 extern "C" "windows.h" {
     fn GetLogicalProcessorInformationEx(rel: u32, buf: *mut void, len: *mut u32) i32;
@@ -661,7 +642,6 @@ fn query_topology() CpuTopology {
 
     let mut buf: [u8; 16384] = [0; 16384];
 
-    // 1. RelationProcessorCore (0): count physical cores.
     let mut len: u32 = 16384;
     if unsafe GetLogicalProcessorInformationEx(0, &mut buf[0], &mut len) != 0 {
         let mut off: usize = 0;
@@ -683,7 +663,6 @@ fn query_topology() CpuTopology {
         t.physical_cores = t.logical_cores;
     }
 
-    // 2. RelationCache (2): cache levels and shared-cache masks.
     let mut clen: u32 = 16384;
     let mut llc_level: u8 = 0;
     if unsafe GetLogicalProcessorInformationEx(2, &mut buf[0], &mut clen) != 0 {
@@ -696,7 +675,7 @@ fn query_topology() CpuTopology {
             let level = buf[off + 8];
             let line = read_u16_le(buf[0..16384], off + 10) as usize;
             let csz = read_u32_le(buf[0..16384], off + 12) as usize;
-            let ctype = read_u32_le(buf[0..16384], off + 16); // 0=Unified, 1=Instruction, 2=Data
+            let ctype = read_u32_le(buf[0..16384], off + 16);
             let mask = read_u64_le(buf[0..16384], off + 40);
             let shared = popcount64(mask);
             let cl = CacheLevel {
@@ -732,7 +711,6 @@ fn query_topology() CpuTopology {
             off += sz;
         }
 
-        // Collect distinct sibling groups at `llc_level`.
         if llc_level > 0 {
             off = 0;
             while off + 56 <= clen as usize && t.llc_group_count < MAX_SIBLING_GROUPS {
@@ -775,8 +753,6 @@ fn query_topology() CpuTopology {
     return t;
 }
 
-// ---------- WebAssembly (WASI fallback) ----------
-
 @platform(wasm)
 fn query_topology() CpuTopology {
     let mut t = empty_topology();
@@ -785,32 +761,32 @@ fn query_topology() CpuTopology {
     return t;
 }
 
-/// Query the host CPU core counts, cache hierarchy, and shared-cache sibling groups.
+/// Query the host CPU core counts, cache hierarchy, and shared-LLC sibling groups.
 pub fn topology() CpuTopology {
     return query_topology();
 }
 
-/// Logical CPU count (SMT hardware threads), always at least 1.
+/// Return the number of online logical CPUs (SMT hardware threads), always `>= 1`.
 pub fn logical_cores() usize {
     return query_topology().logical_cores;
 }
 
-/// Physical CPU core count (excluding SMT siblings), always at least 1.
+/// Return the number of physical CPU cores (excluding SMT siblings), always `>= 1`.
 pub fn physical_cores() usize {
     return query_topology().physical_cores;
 }
 
-/// Host L1 data cache line size in bytes.
+/// Return the host L1 data cache line size in bytes.
 pub fn cache_line_size() usize {
     return query_topology().cache_line_size;
 }
 
-/// Total capacity of one last-level cache instance in bytes (0 if unknown).
+/// Return the total capacity of one last-level cache instance in bytes (`0` if unknown).
 pub fn llc_bytes() usize {
     return query_topology().llc_bytes();
 }
 
-/// Per-sharing-core last-level cache share in bytes (0 if unknown).
+/// Return the per-sharing-core last-level cache share in bytes (`0` if unknown).
 pub fn llc_bytes_per_core() usize {
     return query_topology().llc_bytes_per_core();
 }

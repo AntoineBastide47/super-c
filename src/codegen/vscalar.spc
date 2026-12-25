@@ -1,7 +1,8 @@
-// Target-independent scalar lowering of portable vector operations (`O_VOP`) and fallback vector
-// conversions that a target backend does not emit in vector hardware. Runs once per package inside
-// `target::native::prepare`, leaving every hardware-supported `O_VOP` untouched and replacing every
-// remaining one with standard scalar LIR instructions.
+// Target-independent scalar lowering for portable vector operations (`O_VOP`) and vector
+// conversions unsupported by the target hardware. Runs once per package inside
+// `target::native::prepare`: retains every instruction accepted by the backend's `keeps` predicate
+// and rewrites remaining vector ops into scalar LIR. Bodies without unkept vector ops are not copied.
+
 import lir::ir as *;
 import lir::rebuild as rb;
 import ir::core as core;
@@ -35,7 +36,6 @@ fn body_needs_lower(cpu: Cpu, b: &Body, keeps: fn(Cpu, &Body, u32, Inst) bool) b
     return false;
 }
 
-/// Whether any body in `p` has an `O_VOP` or vector conversion that `keeps` does not retain.
 pub(package) fn needs_lower(p: &Package, keeps: fn(Cpu, &Body, u32, Inst) bool) bool {
     for bi in 0..p.bodies.len() {
         let b = &p.bodies[bi];
@@ -46,8 +46,8 @@ pub(package) fn needs_lower(p: &Package, keeps: fn(Cpu, &Body, u32, Inst) bool) 
     return false;
 }
 
-/// Lower every `O_VOP` (and vector conversion) in `p` for which `keeps(cpu, b, i, t)` is false into
-/// scalar LIR instructions. Bodies without any unkept vector instruction are skipped without copying.
+/// Rewrite every `O_VOP` and vector conversion in `p` rejected by `keeps(cpu, b, i, t)` into
+/// scalar LIR. Skips bodies where `keeps` accepts all vector ops without allocating a new body.
 pub(package) fn lower_package(p: &mut Package, has_fma: bool, has_bitrev: bool, keeps: fn(Cpu, &Body, u32, Inst) bool) {
     let mut ls = Lowerer::new(has_fma, has_bitrev);
     for bi in 0..p.bodies.len() {

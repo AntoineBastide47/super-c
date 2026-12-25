@@ -1,8 +1,7 @@
-// Concurrency lints run over typed modules in `lint_package`:
-// 1. Unbounded blocking waits (`std::parallel::*` send/recv/wait/acquire/join) inside `Free::free`
-//    (destructors run with cancellation masked; unbounded waits can hang shutdown).
-// 2. Loop arms matching wait/cancellation outcomes (`None`/`Rejected`/`Err`/`Cancelled`/`Closed` or
-//    `is_cancelled()`) without exiting the loop or mutating the `while` condition.
+// Concurrency lint pass over typed modules: flags unbounded blocking `std::parallel::*`
+// waits inside `Free::free` outside `within(...)` (destructors run with cancellation masked)
+// and loop arms matching cancellation/close outcomes without exiting or updating the `while`
+// condition.
 import ast::ast as ast;
 import lexer::token_type as tt;
 import module::loader as loader;
@@ -107,7 +106,6 @@ fn extend_is_free(src: str, a: &ast::Ast, iface_ty: ast::NodeId) bool {
     return t == "Free" || t.ends_with("::Free");
 }
 
-// Walk a `Free::free` body flagging unbounded `std::parallel::*` waits outside `within(...)`.
 fn check_free_body(
     p: &loader::Package,
     a: &ast::Ast,
@@ -195,7 +193,7 @@ fn check_free_body(
             check_free_body(p, a, src, d.end, in_within, errs);
         },
         NODE_CLOSURE => {
-            // Only closures passed directly to `within(...)` run synchronously inside `free`.
+            // Only closures passed directly to `within(...)` execute synchronously inside `free`.
             if in_within {
                 check_free_body(p, a, src, a.ext(id).closure.body, in_within, errs);
             }
@@ -249,7 +247,6 @@ fn check_free_body(
     }
 }
 
-// Collect all identifier names appearing in a `while` condition expression.
 fn collect_cond_idents(a: &ast::Ast, src: str, id: ast::NodeId, out: &mut Vector<String>) {
     if !id_valid(a, id) {
         return;
@@ -306,8 +303,6 @@ const fn has_str(v: &Vector<String>, s: str) bool {
     return false;
 }
 
-// True if `expr` exits the enclosing loop (`break`, `return`, `panic`, `abort`, `exit`) or writes
-// to any variable referenced in the enclosing `while` condition.
 fn arm_exits_or_updates_cond(a: &ast::Ast, src: str, id: ast::NodeId, cond_vars: &Vector<String>) bool {
     if !id_valid(a, id) {
         return false;
@@ -332,7 +327,6 @@ fn arm_exits_or_updates_cond(a: &ast::Ast, src: str, id: ast::NodeId, cond_vars:
         },
         NODE_ASSIGNMENT => {
             let d = n.as_binary();
-            // Check target root identifier against `cond_vars`.
             let mut lhs = d.left;
             while id_valid(a, lhs) {
                 let ln = *a.at_const(lhs);
@@ -389,7 +383,7 @@ fn arm_exits_or_updates_cond(a: &ast::Ast, src: str, id: ast::NodeId, cond_vars:
         NODE_MATCH_ARM => {
             return arm_exits_or_updates_cond(a, src, n.as_data.match_arm.body, cond_vars);
         },
-        // Do not count `break` of an inner loop as exiting the outer loop; `return` still exits.
+        // Inner loop `break` does not exit the outer loop.
         NODE_WHILE | NODE_FOR | NODE_CLOSURE => {
             return false;
         },
@@ -549,7 +543,6 @@ fn check_loop_body(
             check_loop_body(p, a, src, d.else_branch, cond_vars, wait_vars, errs);
         },
         NODE_WHILE => {
-            // Nested loop starts its own condition-variable set.
             let wd = n.as_while();
             let mut inner_cond = Vector::<String>::new();
             collect_cond_idents(a, src, wd.condition, &mut inner_cond);
@@ -624,7 +617,7 @@ fn check_fn_loops(p: &loader::Package, a: &ast::Ast, src: str, id: ast::NodeId, 
     }
 }
 
-/// Run concurrency lints on module `mi`, recording any warnings into `errs`.
+/// Run concurrency lints on typed module `mi`, appending any warnings to `errs`.
 pub(package) fn check_module(p: &loader::Package, mi: usize, errs: &mut diag::Errors) {
     if !p.modules[mi].has_ast {
         return;

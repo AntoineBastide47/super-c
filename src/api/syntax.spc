@@ -1,8 +1,7 @@
-// Source-preserving syntax views: one file's text parsed by the compiler's own lexer and parser alone, as a
-// tree of nodes over byte ranges, with every token of the text (comments included) in order. Parsing needs no
-// project and always completes: an invalid file is a tree with errors. A token the tree drops (a parenthesis,
-// a comment) stays in the token list and inside its node's range. A tree is owned; its views borrow it.
-// Also here: checked text edits over a session, a builder for generated source, and the formatter.
+// Syntax tree, token stream, formatting, workspace text edits, and structured source builder.
+// Consumes raw source text or Session files; produces navigable SyntaxTrees and parser-checked WorkspaceEdits.
+// Node and Token handles borrow their SyntaxTree and address source text by half-open UTF-8 byte ranges [start, end).
+
 import lexer::lexer as lex;
 import lexer::token as tok;
 import lexer::token_type as tt;
@@ -14,7 +13,7 @@ import api::errors as *;
 import api::source as *;
 import api::session as ses;
 
-/// Bytes `[start, end)` of a text.
+/// Half-open UTF-8 byte span `[start, end)` within a source file.
 pub struct TextRange {
     pub start: u32,
     pub end: u32,
@@ -22,7 +21,7 @@ pub struct TextRange {
 
 extend TextRange as Copy {}
 
-/// What a node is. `Error` is a node the parser could not make sense of.
+/// Public classification of a parsed `Node`, mapped from internal parser `NodeKind` values.
 @derive(Eq, Format)
 pub enum SyntaxKind {
     Error,
@@ -106,22 +105,22 @@ pub enum SyntaxKind {
     Matches,
 }
 
-/// What a token is.
+/// Public classification of a lexed `Token`, including comments and doc-comments.
 @derive(Eq, Format)
 pub enum TokenKind {
     Ident,
-    Keyword, // reserved words, `true`, `false`, `null`, `_`
-    Label, // a lifetime or a loop label: `'a`
+    Keyword,
+    Label,
     Int,
     Float,
     Char,
-    String, // every string form, matchertext included
+    String,
     Punct,
     Comment,
     DocComment,
 }
 
-/// A lexer or parser error at a range of the text.
+/// Lexer or parser diagnostic recorded while constructing a `SyntaxTree`.
 pub struct SyntaxError {
     pub range: TextRange,
     pub message: String,
@@ -129,20 +128,19 @@ pub struct SyntaxError {
 
 const NONE: u32 = 0xFFFFFFFF;
 
-/// One file's parse.
+/// Parsed syntax tree and full trivia-preserving token stream for one source file.
 pub struct SyntaxTree {
     path: String,
-    text: String, // padded with lexer::SOURCE_PAD NULs past its length
-    tokens: Vector<tok::Token>, // every token, comments included, in order; no end-of-file token
+    text: String,
+    tokens: Vector<tok::Token>,
     ast: Ast,
-    nodes: Vector<NodeId>, // in preorder: a node, then its subtree
-    ends: Vector<u32>, // per preorder index: one past its last descendant
-    parents: Vector<u32>, // per preorder index: its parent's, NONE for the root
-    pos: Vector<u32>, // per dense AST index (`Ast::dense`): its preorder index
+    nodes: Vector<NodeId>,
+    ends: Vector<u32>,
+    parents: Vector<u32>,
+    pos: Vector<u32>,
     errors: Vector<SyntaxError>,
 }
 
-// Copy the records of `e` into `out` as syntax errors: the message and its first note line.
 fn take_errors(e: &diag::Errors, out: &mut Vector<SyntaxError>) {
     for k in 0..e.errors.len() {
         let d = e.errors.at(k);
@@ -160,7 +158,9 @@ const fn is_comment(k: tt::TokenType) bool {
 }
 
 extend SyntaxTree {
-    /// The parse of `text`, the contents of file `path` (the name errors carry).
+    /// Lexes and parses `text` (labeled `path`) without expanding `@derive` attributes.
+    ///
+    /// Preserves comments in `tokens()` and collects all lexer and parser errors in `errors()`.
     pub fn parse(path: str, text: str) SyntaxTree {
         let mut src = String::with_capacity(text.len() + lex::SOURCE_PAD);
         src.push_str(text);
@@ -186,7 +186,6 @@ extend SyntaxTree {
             }
         }
         let mut ps = par::Parser::new(sig, &src, path);
-        // The tree holds what the text says: no extend the parser would synthesize for `@derive`.
         ps.expand_derive = false;
         ps.build_ast();
         take_errors(&ps.errors, &mut errors);
@@ -196,9 +195,8 @@ extend SyntaxTree {
         return t;
     }
 
-    // The preorder, parents and subtree ends: the tree the node ranges nest into. A node contains the nodes
-    // whose ranges lie inside its own; the parser makes a child before its parent, so of two equal ranges
-    // the later node (a module-arena node before a body-arena one) is the parent.
+    // Build a preorder node array (`nodes`), subtree end offsets (`ends`), and parent links (`parents`)
+    // by sorting AST spans outermost-first and maintaining an enclosing-span stack.
     fn shape(self: &mut Self) {
         let n = self.ast.nnodes();
         let mut ids = Vector::<NodeId>::with_capacity(n);
@@ -239,22 +237,22 @@ extend SyntaxTree {
         self.nodes = ids;
     }
 
-    /// The file name the tree was parsed under.
+    /// File path label supplied to `parse`.
     pub const fn path(self: &Self) str {
         return self.path.as_str();
     }
 
-    /// The parsed text.
+    /// Original source text of the parsed file (excluding lexer NUL padding).
     pub const fn text(self: &Self) str {
         return self.text.as_str();
     }
 
-    /// The root: the whole file.
+    /// Root `Program` node spanning the entire source file.
     pub const fn root(self: &Self) Node {
         return Node { t: self, i: 0 };
     }
 
-    /// The node of identity `id` (`Node::id`), or None.
+    /// Looks up a node by its dense preorder `id`, or `None` if out of range.
     pub const fn node(self: &Self, id: u32) Option<Node> {
         if id as usize >= self.nodes.len() {
             return None;
@@ -262,22 +260,22 @@ extend SyntaxTree {
         return Some(Node { t: self, i: id });
     }
 
-    /// The lexer and parser errors, in the order they were found.
+    /// All lexer and parser errors encountered while parsing this tree.
     pub const fn errors(self: &Self) Slice<SyntaxError> {
         return self.errors.as_slice();
     }
 
-    /// Whether the text lexes and parses without an error.
+    /// Reports whether parsing succeeded with zero lexer or parser errors.
     pub const fn is_valid(self: &Self) bool {
         return self.errors.len() == 0;
     }
 
-    /// Every token, comments included, in text order.
+    /// Iterator over every token in the file (including comments, excluding EOF).
     pub const fn tokens(self: &Self) Tokens {
         return Tokens { t: self, at: 0, end: self.tokens.len() as u32 };
     }
 
-    /// The token that holds byte `off`, or None in whitespace.
+    /// Returns the token whose half-open byte range covers `off`, if any.
     pub const fn token_at(self: &Self, off: u32) Option<Token> {
         let k = self.first_token_from(off);
         if k < self.tokens.len() && self.tokens[k].start() <= off && off < self.tokens[k].end() {
@@ -286,7 +284,6 @@ extend SyntaxTree {
         return None;
     }
 
-    // The first token that ends after `off`.
     const fn first_token_from(self: &Self, off: u32) usize {
         let mut lo: usize = 0;
         let mut hi = self.tokens.len();
@@ -301,10 +298,9 @@ extend SyntaxTree {
         return lo;
     }
 
-    /// The innermost node whose range holds byte `off`; the root when no other does.
+    /// Returns the innermost syntax node covering byte offset `off`, falling back to `root()`.
     pub fn node_at(self: &Self, off: u32) Node {
         let mut cur: u32 = 0;
-        // Each step descends one level.
         for _ in 0..self.nodes.len() {
             let mut next = NONE;
             let mut c = cur + 1;
@@ -328,7 +324,6 @@ extend SyntaxTree {
         return node_range(&self.ast, self.text.len() as u32, self.nodes[i as usize]);
     }
 
-    // The view of AST node `id`, or None for NODE_NONE.
     fn view(self: &Self, id: NodeId) Option<Node> {
         if id == NODE_NONE {
             return None;
@@ -337,8 +332,6 @@ extend SyntaxTree {
     }
 }
 
-// A node's range: its span inside the text (a node the parser made while it recovered from an error may
-// hold a span past the text or an inverted one), the whole text for the program.
 fn node_range(a: &Ast, len: u32, id: NodeId) TextRange {
     let n = a.at_const(id);
     if n.kind == NodeKind::NODE_PROGRAM {
@@ -348,7 +341,9 @@ fn node_range(a: &Ast, len: u32, id: NodeId) TextRange {
     return TextRange { start: s, end: n.span.end.min(len).max(s) };
 }
 
-// Preorder: by start, the longer range first, then the later-made node first.
+// Order nodes for preorder tree reconstruction: earlier start, then longer end.
+// On identical spans, non-body nodes precede body nodes and higher NodeIds precede lower so parent
+// wrapper nodes (allocated after their inner children) appear before their children in the DFS stack.
 fn node_order(a: &Ast, len: u32, x: NodeId, y: NodeId) i32 {
     let rx = node_range(a, len, x);
     let ry = node_range(a, len, y);
@@ -384,7 +379,7 @@ fn node_order(a: &Ast, len: u32, x: NodeId, y: NodeId) i32 {
     };
 }
 
-/// A node of a tree.
+/// Borrowed handle to a node inside a `SyntaxTree`.
 pub struct Node<'t> {
     t: &'t SyntaxTree,
     i: u32,
@@ -397,28 +392,27 @@ extend<'t> Node<'t> {
         return self.t.ast.at_const(self.t.nodes[self.i as usize]);
     }
 
-    // The payload the node keeps outside itself (`ast::Ast::ext`).
     fn ast_ext(self: &Self) &'t ast::NodeExt {
         return self.t.ast.ext(self.t.nodes[self.i as usize]);
     }
 
-    /// What it is.
+    /// Syntactic kind of this node.
     pub fn kind(self: &Self) SyntaxKind {
         return kind_of(self.ast_node().kind);
     }
 
-    /// Its byte range: its first token's start to its last token's end (the whole text for the root).
+    /// Half-open UTF-8 byte range covered by this node.
     pub fn range(self: &Self) TextRange {
         return self.t.range_of(self.i);
     }
 
-    /// Its text.
+    /// Source slice covered by this node's byte range.
     pub fn text(self: &Self) str<'t> {
         let r = self.range();
         return self.t.text.as_str().slice(r.start as usize, r.end as usize);
     }
 
-    /// The node it is part of; None for the root.
+    /// Enclosing parent node, or `None` for the root `Program` node.
     pub const fn parent(self: &Self) Option<Node<'t>> {
         let p = self.t.parents[self.i as usize];
         if p == NONE {
@@ -427,17 +421,17 @@ extend<'t> Node<'t> {
         return Some(Node { t: self.t, i: p });
     }
 
-    /// Its direct children, in text order.
+    /// Iterator over direct child nodes in source order.
     pub const fn children(self: &Self) Children<'t> {
         return Children { t: self.t, at: self.i + 1, end: self.t.ends[self.i as usize] };
     }
 
-    /// Every node inside it, in preorder (text order, an outer node before the nodes it holds).
+    /// Iterator over all strict descendant nodes in preorder.
     pub const fn descendants(self: &Self) Descendants<'t> {
         return Descendants { t: self.t, at: self.i + 1, end: self.t.ends[self.i as usize] };
     }
 
-    /// The tokens inside its range, comments included.
+    /// Iterator over all tokens strictly contained within this node's byte range.
     pub fn tokens(self: &Self) Tokens<'t> {
         let r = self.range();
         let mut k = self.t.first_token_from(r.start);
@@ -451,7 +445,7 @@ extend<'t> Node<'t> {
         return Tokens { t: self.t, at: k as u32, end: e as u32 };
     }
 
-    /// Its name, for a declaration, parameter, field or variant: the name node.
+    /// Declared name node for named declarations (`fn`, `struct`, `enum`, `let`, etc.), if present.
     pub fn name(self: &Self) Option<Node<'t>> {
         let n = self.ast_node();
         let id = switch n.kind {
@@ -469,12 +463,12 @@ extend<'t> Node<'t> {
         return self.t.view(id);
     }
 
-    /// Its identity in its tree (`SyntaxTree::node`): a number, valid while the tree lives.
+    /// Dense preorder identifier valid for lookup via `SyntaxTree::node`.
     pub const fn id(self: &Self) u32 {
         return self.i;
     }
 
-    /// The function view of a `Function` node.
+    /// Downcasts this node to a typed `FnSyntax` view when `kind() == SyntaxKind::Function`.
     pub fn as_fn(self: &Self) Option<FnSyntax<'t>> {
         if self.ast_node().kind != NodeKind::NODE_FUNCTION {
             return None;
@@ -482,7 +476,7 @@ extend<'t> Node<'t> {
         return Some(FnSyntax { n: *self });
     }
 
-    /// The aggregate view of a `Struct` or `Enum` node.
+    /// Downcasts this node to a typed `AggregateSyntax` view when it is a `struct`, `union`, or `enum`.
     pub fn as_aggregate(self: &Self) Option<AggregateSyntax<'t>> {
         let k = self.ast_node().kind;
         if k != NodeKind::NODE_STRUCT && k != NodeKind::NODE_ENUM {
@@ -491,7 +485,7 @@ extend<'t> Node<'t> {
         return Some(AggregateSyntax { n: *self });
     }
 
-    /// The import view of an `Import` node.
+    /// Downcasts this node to a typed `ImportSyntax` view when `kind() == SyntaxKind::Import`.
     pub fn as_import(self: &Self) Option<ImportSyntax<'t>> {
         if self.ast_node().kind != NodeKind::NODE_IMPORT {
             return None;
@@ -499,7 +493,7 @@ extend<'t> Node<'t> {
         return Some(ImportSyntax { n: *self });
     }
 
-    /// The call view of a `Call` node.
+    /// Downcasts this node to a typed `CallSyntax` view when `kind() == SyntaxKind::Call`.
     pub fn as_call(self: &Self) Option<CallSyntax<'t>> {
         if self.ast_node().kind != NodeKind::NODE_CALL {
             return None;
@@ -507,7 +501,7 @@ extend<'t> Node<'t> {
         return Some(CallSyntax { n: *self });
     }
 
-    /// The `let` view of a `Let` node.
+    /// Downcasts this node to a typed `LetSyntax` view when `kind() == SyntaxKind::Let`.
     pub fn as_let(self: &Self) Option<LetSyntax<'t>> {
         if self.ast_node().kind != NodeKind::NODE_LET {
             return None;
@@ -520,43 +514,45 @@ extend<'t> Node<'t> {
     }
 }
 
-/// A function: `fn name<generics>(params) returns where .. { body }`.
+/// Typed syntax view over a `Function` declaration node.
 pub struct FnSyntax<'t> {
     n: Node<'t>,
 }
 
 extend<'t> FnSyntax<'t> {
+    /// Underlying untyped `Node`.
     pub const fn node(self: &Self) Node<'t> {
         return self.n;
     }
 
+    /// Function name identifier node, if present.
     pub fn name(self: &Self) Option<Node<'t>> {
         return self.n.name();
     }
 
-    /// The generic parameters, lifetimes first as written.
+    /// Iterator over generic type and lifetime parameter nodes.
     pub fn generics(self: &Self) NodeIter<'t> {
         return self.n.list(self.n.ast_ext().function.generics);
     }
 
-    /// The parameters (`Parameter` nodes; `name()` and `ty()` read them).
+    /// Iterator over parameter nodes.
     pub fn params(self: &Self) NodeIter<'t> {
         return self.n.list(self.n.ast_ext().function.params);
     }
 
-    /// The result types: none for `void`, several for a result list.
+    /// Iterator over return type nodes.
     pub fn returns(self: &Self) NodeIter<'t> {
         return self.n.list(self.n.ast_ext().function.returns);
     }
 
-    /// The body block; None for a declaration without one.
+    /// Function body block node, or `None` for bodyless prototypes.
     pub fn body(self: &Self) Option<Node<'t>> {
         return self.n.t.view(self.n.ast_ext().function.body);
     }
 }
 
 extend<'t> Node<'t> {
-    /// The written type of a `Parameter`, `Field` or `Let` node.
+    /// Explicit type annotation node for `Parameter`, `Field`, or `Let` nodes, if present.
     pub fn ty(self: &Self) Option<Node<'t>> {
         let n = self.ast_node();
         let id = switch n.kind {
@@ -569,104 +565,117 @@ extend<'t> Node<'t> {
     }
 }
 
-/// A struct, union or enum.
+/// Typed syntax view over a `Struct`, `union`, or `Enum` declaration node.
 pub struct AggregateSyntax<'t> {
     n: Node<'t>,
 }
 
 extend<'t> AggregateSyntax<'t> {
+    /// Underlying untyped `Node`.
     pub const fn node(self: &Self) Node<'t> {
         return self.n;
     }
 
+    /// Declared type name node, if present.
     pub fn name(self: &Self) Option<Node<'t>> {
         return self.n.name();
     }
 
-    /// The fields of a struct or union, the variants of an enum.
+    /// Iterator over field or variant member nodes.
     pub fn members(self: &Self) NodeIter<'t> {
         return self.n.list(self.n.ast_ext().aggregate.members);
     }
 
+    /// Reports whether this aggregate was declared as a `union`.
     pub fn is_union(self: &Self) bool {
+        // Safety: `Node::as_aggregate` restricts construction to `NODE_STRUCT` / `NODE_ENUM`,
+        // where `NodeExt.aggregate` is the active union member.
         return unsafe self.n.ast_ext().aggregate.is_union;
     }
 }
 
-/// An import: `import a::b as c;` or `import a::b as *;`.
+/// Typed syntax view over an `Import` declaration node.
 pub struct ImportSyntax<'t> {
     n: Node<'t>,
 }
 
 extend<'t> ImportSyntax<'t> {
+    /// Underlying untyped `Node`.
     pub const fn node(self: &Self) Node<'t> {
         return self.n;
     }
 
-    /// The path segments (`Identifier` nodes).
+    /// Iterator over path segment identifier nodes.
     pub fn path(self: &Self) NodeIter<'t> {
         return self.n.list(self.n.ast_node().as_data.import_decl.path);
     }
 
-    /// The `as` name; None without one or for a glob.
+    /// Optional `as <alias>` identifier node.
     pub fn alias(self: &Self) Option<Node<'t>> {
         return self.n.t.view(self.n.ast_node().as_data.import_decl.alias);
     }
 
+    /// Reports whether this is a glob (`as *`) import.
     pub fn is_glob(self: &Self) bool {
         return self.n.ast_node().as_import().glob;
     }
 }
 
-/// A call: `callee(args)`.
+/// Typed syntax view over a `Call` expression node.
 pub struct CallSyntax<'t> {
     n: Node<'t>,
 }
 
 extend<'t> CallSyntax<'t> {
+    /// Underlying untyped `Node`.
     pub const fn node(self: &Self) Node<'t> {
         return self.n;
     }
 
+    /// Callee expression node, if present.
     pub fn callee(self: &Self) Option<Node<'t>> {
         return self.n.t.view(self.n.ast_node().as_data.call.callee);
     }
 
+    /// Iterator over call argument expression nodes.
     pub fn args(self: &Self) NodeIter<'t> {
         return self.n.list(self.n.ast_node().as_data.call.args);
     }
 }
 
-/// A `let` statement.
+/// Typed syntax view over a `Let` binding statement node.
 pub struct LetSyntax<'t> {
     n: Node<'t>,
 }
 
 extend<'t> LetSyntax<'t> {
+    /// Underlying untyped `Node`.
     pub const fn node(self: &Self) Node<'t> {
         return self.n;
     }
 
-    /// The bound name or pattern.
+    /// Binding pattern or identifier node, if present.
     pub fn pattern(self: &Self) Option<Node<'t>> {
         return self.n.name();
     }
 
+    /// Optional type annotation node.
     pub fn ty(self: &Self) Option<Node<'t>> {
         return self.n.ty();
     }
 
+    /// Optional initializer expression node.
     pub fn value(self: &Self) Option<Node<'t>> {
         return self.n.t.view(self.n.ast_node().as_data.let_stmt.value);
     }
 
+    /// Reports whether the binding includes the `mut` qualifier.
     pub fn is_mutable(self: &Self) bool {
         return self.n.ast_node().as_let().is_mutable;
     }
 }
 
-/// The nodes of a list a typed view reads (parameters, members, arguments), in order. A list entry the
-/// parser left empty is skipped.
+/// Iterator over an AST node list exposed by typed syntax views.
 pub struct NodeIter<'t> {
     t: &'t SyntaxTree,
     ids: []'t NodeId,
@@ -674,6 +683,7 @@ pub struct NodeIter<'t> {
 }
 
 extend<'t> NodeIter<'t> as Iterator<Node<'t>> {
+    /// Yields the next non-empty node in the list.
     pub fn next(self: &mut Self) Option<Node<'t>> {
         while self.at as usize < self.ids.len() {
             let id = self.ids[self.at as usize];
@@ -685,12 +695,13 @@ extend<'t> NodeIter<'t> as Iterator<Node<'t>> {
         return None;
     }
 
+    /// Returns `(0, Some(remaining))` because list slots may contain `NODE_NONE`.
     pub fn size_hint(self: &Self) (usize, Option<usize>) {
         return (0, Option::<usize>::Some(self.ids.len() - self.at as usize));
     }
 }
 
-/// The children of a node.
+/// Iterator over the direct child nodes of a `Node` in source order.
 pub struct Children<'t> {
     t: &'t SyntaxTree,
     at: u32,
@@ -698,6 +709,7 @@ pub struct Children<'t> {
 }
 
 extend<'t> Children<'t> as Iterator<Node<'t>> {
+    /// Yields the next direct child node by advancing past its subtree end index.
     pub fn next(self: &mut Self) Option<Node<'t>> {
         if self.at >= self.end {
             return None;
@@ -708,7 +720,7 @@ extend<'t> Children<'t> as Iterator<Node<'t>> {
     }
 }
 
-/// The nodes inside a node, in preorder.
+/// Preorder iterator over all strict descendants of a `Node`.
 pub struct Descendants<'t> {
     t: &'t SyntaxTree,
     at: u32,
@@ -716,6 +728,7 @@ pub struct Descendants<'t> {
 }
 
 extend<'t> Descendants<'t> as Iterator<Node<'t>> {
+    /// Yields the next descendant node in preorder.
     pub fn next(self: &mut Self) Option<Node<'t>> {
         if self.at >= self.end {
             return None;
@@ -724,13 +737,14 @@ extend<'t> Descendants<'t> as Iterator<Node<'t>> {
         return Some(Node { t: self.t, i: self.at - 1 });
     }
 
+    /// Exact remaining descendant count.
     pub fn size_hint(self: &Self) (usize, Option<usize>) {
         let n = (self.end - self.at) as usize;
         return (n, Option::<usize>::Some(n));
     }
 }
 
-/// A token of a tree.
+/// Borrowed handle to a single token inside a `SyntaxTree`.
 pub struct Token<'t> {
     t: &'t SyntaxTree,
     i: u32,
@@ -739,27 +753,30 @@ pub struct Token<'t> {
 extend<'t> Token<'t> as Copy {}
 
 extend<'t> Token<'t> {
+    /// Public token category.
     pub const fn kind(self: &Self) TokenKind {
         return token_kind(self.t.tokens[self.i as usize].kind());
     }
 
+    /// Half-open UTF-8 byte span of this token.
     pub const fn range(self: &Self) TextRange {
         let k = self.t.tokens[self.i as usize];
         return TextRange { start: k.start(), end: k.end() };
     }
 
+    /// Source slice of this token.
     pub const fn text(self: &Self) str<'t> {
         let k = self.t.tokens[self.i as usize];
         return self.t.text.as_str().slice(k.start() as usize, k.end() as usize);
     }
 
-    /// The innermost node whose range holds it.
+    /// Innermost syntax node covering this token's start offset.
     pub fn parent(self: &Self) Node<'t> {
         return self.t.node_at(self.range().start);
     }
 }
 
-/// Consecutive tokens of a tree.
+/// Iterator over a contiguous slice of `Token` handles in source order.
 pub struct Tokens<'t> {
     t: &'t SyntaxTree,
     at: u32,
@@ -767,6 +784,7 @@ pub struct Tokens<'t> {
 }
 
 extend<'t> Tokens<'t> as Iterator<Token<'t>> {
+    /// Yields the next token in source order.
     pub fn next(self: &mut Self) Option<Token<'t>> {
         if self.at >= self.end {
             return None;
@@ -775,13 +793,13 @@ extend<'t> Tokens<'t> as Iterator<Token<'t>> {
         return Some(Token { t: self.t, i: self.at - 1 });
     }
 
+    /// Exact remaining token count.
     pub fn size_hint(self: &Self) (usize, Option<usize>) {
         let n = (self.end - self.at) as usize;
         return (n, Option::<usize>::Some(n));
     }
 }
 
-/// The syntax kind of AST node kind `k`. Not part of the API.
 pub(package) const fn kind_of(k: NodeKind) SyntaxKind {
     return switch k {
         NODE_NONE_KIND => Error,
@@ -886,7 +904,9 @@ const fn token_kind(k: tt::TokenType) TokenKind {
     };
 }
 
-/// The tree of file `path` as session `s` holds it: its buffer's text, else its provider's.
+/// Parses the current text of `path` as held by `s` (buffer override or file provider).
+///
+/// Errors: `InvalidArgument` if `path` does not exist in `s`.
 pub fn tree_of(s: &mut ses::Session, path: str) Result<SyntaxTree, ApiError> {
     let t = s.text(path)?;
     if t.is_none() {
@@ -895,8 +915,9 @@ pub fn tree_of(s: &mut ses::Session, path: str) Result<SyntaxTree, ApiError> {
     return Ok(SyntaxTree::parse(path, t.unwrap().as_str()));
 }
 
-/// `text`, the contents of file `path`, in the canonical format at line width `width` (120 for `super-c
-/// fmt`). `ParseFailed` when it does not lex or parse.
+/// Formats `text` (labeled `path`) to canonical Super-C layout at target line `width` (120 by default).
+///
+/// Errors: `ParseFailed` with the first lexer or parser error when `text` cannot be parsed.
 pub fn format_file(path: str, text: str, width: u32) Result<String, ApiError> {
     let mut src = String::from_str(text);
     let mut out = String::new();
@@ -914,7 +935,7 @@ pub fn format_file(path: str, text: str, width: u32) Result<String, ApiError> {
     return Ok(out);
 }
 
-/// One replacement in a file: bytes `[start, end)` of its current text become `text`.
+/// Single half-open byte-range replacement `[start, end) -> text` in one file.
 pub struct TextEdit {
     pub file: String,
     pub start: u32,
@@ -922,41 +943,40 @@ pub struct TextEdit {
     pub text: String,
 }
 
-/// Edits of several files, applied together. `versions` names the file versions (`Session::version`) the
-/// edits were made against; a file at another version rejects the whole edit.
+/// Multi-file batch of `TextEdit`s with optional per-file version preconditions.
 pub struct WorkspaceEdit {
     pub edits: Vector<TextEdit>,
     pub versions: Vector<FileVersion>,
 }
 
-/// A file and its version.
+/// Expected file version precondition checked against `Session::version`.
 pub struct FileVersion {
     pub file: String,
     pub version: i64,
 }
 
-/// A file's text after an edit.
+/// Resulting full file contents produced by `WorkspaceEdit::preview`.
 pub struct EditedFile {
     pub file: String,
     pub text: String,
 }
 
 extend WorkspaceEdit {
+    /// Creates an empty `WorkspaceEdit`.
     pub fn new() WorkspaceEdit {
         return WorkspaceEdit { edits: Vector::<TextEdit>::new(), versions: Vector::<FileVersion>::new() };
     }
 
-    /// Add the replacement of bytes `[start, end)` of `file` by `text`.
+    /// Appends a replacement of byte range `[start, end)` in `file` with `text`.
     pub fn replace(self: &mut Self, file: str, start: u32, end: u32, text: str) {
         self.edits.push(TextEdit { file: String::from_str(file), start: start, end: end, text: String::from_str(text) });
     }
 
-    /// Require `file` at `version` when the edit applies.
+    /// Requires `Session::version(file)` to equal `version` when previewing or applying this edit.
     pub fn expect(self: &mut Self, file: str, version: i64) {
         self.versions.push(FileVersion { file: String::from_str(file), version: version });
     }
 
-    // The changes per file, in first-edit order, checked against the session's texts and versions.
     fn changes(self: &Self, s: &mut ses::Session) Result<Vector<ses::Change>, ApiError> {
         let mut out = Vector::<ses::Change>::new();
         for i in 0..self.edits.len() {
@@ -985,9 +1005,10 @@ extend WorkspaceEdit {
         return Ok(out);
     }
 
-    /// The texts the edit gives each file it changes, in first-edit order, without applying it: edits sorted
-    /// per file, overlaps and stale versions rejected (`InvalidArgument`), and a file that parsed before and
-    /// does not parse after rejected (`VerificationFailed`). `apply` applies exactly these texts.
+    /// Computes post-edit file texts in first-edit file order without mutating `s`.
+    ///
+    /// Errors: `InvalidArgument` on missing files, version mismatches, or overlapping edits;
+    /// `VerificationFailed` if a previously valid file fails to parse after the edit.
     pub fn preview(self: &Self, s: &mut ses::Session) Result<Vector<EditedFile>, ApiError> {
         let cs = self.changes(s)?;
         let mut out = Vector::<EditedFile>::with_capacity(cs.len());
@@ -1015,8 +1036,7 @@ extend WorkspaceEdit {
         return Ok(out);
     }
 
-    /// Check the edit as `preview` does, then apply it to the session as one change. Returns the session's
-    /// new revision.
+    /// Validates via `preview`, then applies all resulting file texts atomically and returns the new revision.
     pub fn apply(self: &Self, s: &mut ses::Session) Result<u64, ApiError> {
         let files = self.preview(s)?;
         let mut cs = Vector::<ses::Change>::with_capacity(files.len());
@@ -1041,19 +1061,19 @@ extend WorkspaceEdit {
     }
 }
 
-/// Generated source, line by line, checked by the parser before use. Indentation is four spaces per open
-/// block.
+/// Line-oriented Super-C source generator with 4-space block indentation and parser-checked `finish`.
 pub struct Builder {
     out: String,
     depth: u32,
 }
 
 extend Builder {
+    /// Creates an empty `Builder` at indentation depth 0.
     pub fn new() Builder {
         return Builder { out: String::new(), depth: 0 };
     }
 
-    /// Add one line at the current indentation.
+    /// Appends `text` followed by a newline at the current indentation depth.
     pub fn line(self: &mut Self, text: str) {
         for _ in 0..self.depth {
             self.out.push_str("    ");
@@ -1062,7 +1082,7 @@ extend Builder {
         self.out.push_byte(b'\n');
     }
 
-    /// Add `head {` and indent the lines after it.
+    /// Appends `head {` at the current indentation and increments block depth by 1.
     pub fn open(self: &mut Self, head: str) {
         for _ in 0..self.depth {
             self.out.push_str("    ");
@@ -1072,7 +1092,7 @@ extend Builder {
         self.depth += 1;
     }
 
-    /// End the innermost open block with `}`.
+    /// Decrements block depth (clamped at 0) and appends `}`.
     pub fn close(self: &mut Self) {
         if self.depth != 0 {
             self.depth -= 1;
@@ -1080,13 +1100,14 @@ extend Builder {
         self.line("}");
     }
 
-    /// The text so far, unchecked.
+    /// Raw unvalidated text accumulated so far.
     pub const fn text(self: &Self) str {
         return self.out.as_str();
     }
 
-    /// The text as items of a module, in the canonical format; `ParseFailed` (with the parser's first
-    /// error) when it does not parse, or when a block is still open.
+    /// Parses and formats the accumulated source at width 120.
+    ///
+    /// Errors: `ParseFailed` if any block remains open or the generated source fails to parse.
     pub fn finish(self: &Self) Result<String, ApiError> {
         if self.depth != 0 {
             return Err(ApiError::new(Code::ParseFailed, "a block is still open"));

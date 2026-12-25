@@ -1,19 +1,9 @@
-// The shared pattern compiler: one algorithm for usefulness, exhaustiveness,
-// unreachable arms, and match lowering. Typed source patterns normalize into a flat constructor
-// form (or-patterns expand into extra rows, cap-bounded); a classic specialization matrix answers
-// usefulness queries; a decision tree drives Core IR match lowering so no place is retested after
-// its constructor is known on a path.
-//
-// Reads go through the typed-facts boundary plus package/declaration structure only. Constructor
-// completeness is decided from the constructors themselves: the distinct enum variants seen against
-// the declared member count, booleans as a pair, tuples and structs as single constructors, and
-// integer values and ranges (every spelling, limit and named constant, valued by the type checker in
-// `Ast.pat_vals`) as intervals of the matched type: a column of them splits the type's domain at every
-// bound, so each head covers a piece whole or not at all, and the pieces decide completeness,
-// usefulness and the decision tree's edges. Strings, floats and every other literal are never
-// complete; two of them are one constructor when they are spelled alike. A work budget bounds
-// adversarial or-pattern expansion; on overflow every query answers conservatively (assume
-// exhaustive, assume reachable).
+// Shared pattern compiler for usefulness, exhaustiveness, unreachable-arm detection, and match lowering.
+// Normalizes typed source patterns via `TypedFacts` into flat constructor pools (bounded or-expansion),
+// splits integer/range columns into disjoint domain intervals, and builds decision trees for Core IR.
+// A work budget caps adversarial expansion; on overflow, queries answer conservatively (exhaustive/reachable)
+// and `DecisionTree.ok` is false so lowering falls back to sequential checks.
+
 import lexer::token as tok;
 import lexer::token_type as tt;
 import ast::ast as *;
@@ -21,112 +11,101 @@ import ast::facts as facts;
 import module::loader as loader;
 import ir::layout as lay;
 
-/// Normalized constructor kinds.
-pub(package) const PC_WILD: u8 = 0; // wildcard or a pure binding
-pub(package) const PC_VARIANT: u8 = 1; // val = ordinal; decl = variant; subs = payload
-pub(package) const PC_BOOL: u8 = 2; // val = 0/1
-pub(package) const PC_INT: u8 = 3; // val = the value's bits
-pub(package) const PC_RANGE: u8 = 4; // valued (arity 0 or 1): val..=hi, bits; opaque (arity 2): keyed by node
-pub(package) const PC_TUPLE: u8 = 5; // subs = elements (single, always-complete constructor)
-pub(package) const PC_STRUCT: u8 = 6; // decl = struct; subs = every field in decl order (absent = wild)
-pub(package) const PC_OPAQUE: u8 = 7; // string/float literal: only a wildcard or the same spelling covers it
-pub(package) const PC_SLICE: u8 = 8; // slice pattern: val = prefix_len, hi = suffix_len (or -1 if exact), subs = prefix ++ suffix
+/// Normalized pattern constructor tags. `PC_RANGE` encodes empty (`arity=0`), valued (`arity=1`),
+/// or opaque (`arity=2`); `PC_SLICE` stores `val=prefix_len` and `hi=suffix_len` (`-1` if exact).
+pub(package) const PC_WILD: u8 = 0;
+pub(package) const PC_VARIANT: u8 = 1;
+pub(package) const PC_BOOL: u8 = 2;
+pub(package) const PC_INT: u8 = 3;
+pub(package) const PC_RANGE: u8 = 4;
+pub(package) const PC_TUPLE: u8 = 5;
+pub(package) const PC_STRUCT: u8 = 6;
+pub(package) const PC_OPAQUE: u8 = 7;
+pub(package) const PC_SLICE: u8 = 8;
 
-/// The absent pattern, path, or node index.
+/// Sentinel absent index for normalized patterns, decision-tree paths, and nodes.
 pub(package) const P_NONE: u32 = 0xFFFFFFFF;
 
-/// One normalized pattern node (flat pools; subs index `subs` which indexes `pats`).
 pub(package) struct NPat {
     pub(package) kind: u8,
-    pub(package) uns: bool, // PC_INT/PC_RANGE: the values compare unsigned
-    pub(package) bits: u8, // PC_INT/PC_RANGE: the matched type's width
+    pub(package) uns: bool,
+    pub(package) bits: u8,
     pub(package) val: i64,
-    pub(package) hi: i64, // PC_RANGE: the inclusive upper bound
-    pub(package) decl: DefId, // variant/struct declaration
-    pub(package) node: NodeId, // originating pattern node (bindings + diagnostics); NODE_NONE for a split piece
+    pub(package) hi: i64,
+    pub(package) decl: DefId,
+    pub(package) node: NodeId,
     pub(package) sub_start: u32,
     pub(package) sub_len: u32,
-    pub(package) arity: u32, // constructor arity (payload/field/element count); PC_RANGE: 0 = empty, 1 = valued, 2 = opaque
+    pub(package) arity: u32,
 }
 
-// One matrix row: a pattern per column plus its arm.
 struct Row {
-    pub(package) start: u32, // into ctx.cols (NPat ids)
+    pub(package) start: u32,
     pub(package) len: u32,
     pub(package) arm: u32,
 }
 
-/// The pattern-compiler context for one match: pools + budget.
+/// Per-match pattern compiler context with watermark-disciplined flat arenas (`mcells`/`mrows`
+/// and `trows`/`tpats`/`toccs`) that truncate on recursion exit without per-level allocation.
 pub(package) struct PatCx<'a> {
     pub(package) pkg: &'a loader::Package,
     pub(package) f: facts::TypedFacts,
     pub(package) src: str<'a>,
     pub(package) pats: Vector<NPat>,
-    pub(package) subs: Vector<u32>, // flat sub-pattern id pool
-    cols: Vector<u32>, // flat row storage (NPat ids)
+    pub(package) subs: Vector<u32>,
+    cols: Vector<u32>,
     rows: Vector<Row>,
-    // Usefulness arena: matrices live as (start, len) row descriptors over a flat cell pool;
-    // every recursion level appends behind a watermark and truncates on return, so a whole
-    // query allocates only on first-capacity growth (the plan's flat-row requirement).
     mcells: Vector<u32>,
-    mrows: Vector<u64>, // start << 32 | len
-    seen: Vector<u32>, // distinct-head scratch, watermark-disciplined like the arenas
-    cuts: Vector<i64>, // integer-column piece starts, watermark-disciplined like the arenas
-    ptr32: bool, // usize and isize are 32-bit on the target
-    // Decision-tree arena: rows over parallel pattern/occurrence cell pools, watermarked like the
-    // usefulness arena.
+    mrows: Vector<u64>,
+    seen: Vector<u32>,
+    cuts: Vector<i64>,
+    ptr32: bool,
     trows: Vector<Row>,
     tpats: Vector<u32>,
-    toccs: Vector<u32>, // DtPath ids, parallel to tpats
-    pub(package) budget: u32, // remaining work units; 0 = overflow, answer conservatively
+    toccs: Vector<u32>,
+    pub(package) budget: u32,
     pub(package) overflow: bool,
-    // A column holds constructors the tree cannot tell apart (literals whose spellings may name one
-    // value, an unvalued integer): the match keeps sequential lowering.
     tree_refused: bool,
 }
 
-/// Decision-tree node kinds.
-pub(package) const DT_LEAF: u8 = 0; // arm chosen
-pub(package) const DT_TEST: u8 = 1; // test `place` against edge constructors; default child otherwise
-pub(package) const DT_FAIL: u8 = 2; // no row matches (unreachable for exhaustive matches)
+/// Decision-tree node tags: `DT_LEAF` (arm), `DT_TEST` (place + edges + default), `DT_FAIL` (no match).
+pub(package) const DT_LEAF: u8 = 0;
+pub(package) const DT_TEST: u8 = 1;
+pub(package) const DT_FAIL: u8 = 2;
 
-/// A scrutinee sub-place: the projection path a test or binding reads.
 pub(package) struct DtPath {
-    pub(package) parent: u32, // DtPath id; P_NONE = the scrutinee itself
-    pub(package) downcast: i64, // variant ordinal applied before the field, -1 = none
-    pub(package) vdecl: DefId, // the variant declaration for the downcast
-    pub(package) field: u32, // field/element ordinal after the (optional) downcast
-    pub(package) fdecl: NodeId, // resolved field decl for named fields; NODE_NONE for tuple elements
-    pub(package) pat: NodeId, // a pattern node whose checked type describes this sub-place
+    pub(package) parent: u32,
+    pub(package) downcast: i64,
+    pub(package) vdecl: DefId,
+    pub(package) field: u32,
+    pub(package) fdecl: NodeId,
+    pub(package) pat: NodeId,
 }
 
-/// One outgoing edge of a DT_TEST: constructor -> child node.
 pub(package) struct DtEdge {
-    pub(package) pat: u32, // representative NPat id (its constructor identifies the edge)
+    pub(package) pat: u32,
     pub(package) child: u32,
 }
 
-/// One decision-tree node: a leaf naming its arm, a test over a place with an edge range, or a
-/// failure.
 pub(package) struct DtNode {
     pub(package) kind: u8,
-    pub(package) arm: u32, // DT_LEAF
-    pub(package) place: u32, // DT_TEST: DtPath id
+    pub(package) arm: u32,
+    pub(package) place: u32,
     pub(package) edge_start: u32,
     pub(package) edge_len: u32,
-    pub(package) default_child: u32, // DT_TEST: fallthrough child (P_NONE when the edge set is complete)
+    pub(package) default_child: u32,
 }
 
-/// The lowering-facing result: nodes/edges/paths/bindings in flat pools; `root` enters the tree.
+/// Flat decision-tree result for match lowering; `ok == false` signals budget overflow or
+/// indistinguishable opaque literals, requiring sequential lowering.
 pub(package) struct DecisionTree {
     pub(package) nodes: Vector<DtNode>,
     pub(package) edges: Vector<DtEdge>,
     pub(package) paths: Vector<DtPath>,
     pub(package) root: u32,
-    pub(package) ok: bool, // false: budget exceeded; the caller keeps sequential lowering
+    pub(package) ok: bool,
 }
 
-/// The smallest value of the integer type of width `bits`, as bits.
 pub(package) const fn dom_min(uns: bool, bits: u8) i64 {
     if uns {
         return 0;
@@ -134,7 +113,6 @@ pub(package) const fn dom_min(uns: bool, bits: u8) i64 {
     return (1u64 << (bits - 1) as u64).wrapping_neg() as i64;
 }
 
-/// The largest value of the integer type of width `bits`, as bits.
 pub(package) const fn dom_max(uns: bool, bits: u8) i64 {
     if uns && bits == 64 {
         return 0xFFFFFFFFFFFFFFFFu64 as i64;
@@ -145,7 +123,6 @@ pub(package) const fn dom_max(uns: bool, bits: u8) i64 {
     return ((1u64 << (bits - 1) as u64) - 1) as i64;
 }
 
-// `a <= b` for values of one integer type.
 const fn ile(uns: bool, a: i64, b: i64) bool {
     if uns {
         return a as u64 <= b as u64;
@@ -153,22 +130,18 @@ const fn ile(uns: bool, a: i64, b: i64) bool {
     return a <= b;
 }
 
-// `a < b` for values of one integer type.
 const fn ilt(uns: bool, a: i64, b: i64) bool {
     return !ile(uns, b, a);
 }
 
-// The value after `a`, which is below its type's largest (the bits wrap for a signed -1).
 const fn inext(a: i64) i64 {
     return (a as u64).wrapping_add(1) as i64;
 }
 
-// The value before `a`, which is above its type's smallest.
 const fn iprev(a: i64) i64 {
     return (a as u64).wrapping_sub(1) as i64;
 }
 
-// Sort `v[from..]` ascending in the integer order (heapsort: no allocation, O(n log n)).
 const fn sort_vals(v: &mut Vector<i64>, from: usize, uns: bool) {
     let n = v.len() - from;
     let mut k = n / 2;
@@ -184,7 +157,6 @@ const fn sort_vals(v: &mut Vector<i64>, from: usize, uns: bool) {
     }
 }
 
-// Restore the max-heap `v[from..from + n]` below position `k`.
 const fn sift_down(v: &mut Vector<i64>, from: usize, k: usize, n: usize, uns: bool) {
     let mut r = k;
     while 2 * r + 1 < n {
@@ -200,20 +172,16 @@ const fn sift_down(v: &mut Vector<i64>, from: usize, k: usize, n: usize, uns: bo
     }
 }
 
-// Whether `p` is a valued integer constructor: a value, or a valued range (maybe empty).
 const fn is_ival(p: &NPat) bool {
     return p.kind == PC_INT || p.kind == PC_RANGE && p.arity <= 1;
 }
 
-// The inclusive interval `lo..=hi` of valued integer constructor `p`; false when it is empty.
 const fn ival_of(p: &NPat, lo: &mut i64, hi: &mut i64) bool {
     *lo = p.val;
     *hi = pick(p.kind == PC_INT, p.val, p.hi);
     return p.kind == PC_INT || p.arity == 1;
 }
 
-// One child's normalized alternatives during norm_children: its sub-slot, its run in the
-// alternative list, and the cartesian cursor over that run.
 struct ChildAlts {
     pub(package) slot: i64,
     pub(package) start: u32,
@@ -222,7 +190,6 @@ struct ChildAlts {
 }
 
 extend<'a> PatCx<'a> {
-    /// A pattern context over module `ast` of `pkg` (both must outlive it) with empty pools.
     pub(package) fn new(pkg: &'a loader::Package, ast: &Ast, src: str<'a>) Self {
         return PatCx {
             pkg: pkg,
@@ -260,7 +227,6 @@ extend<'a> PatCx<'a> {
         return self.leaf(PC_WILD, 0, node);
     }
 
-    // Append a pattern of `kind` with value `val` and no declaration or sub-patterns; its index.
     fn leaf(self: &mut Self, kind: u8, val: i64, node: NodeId) u32 {
         self.pats.push(
             NPat {
@@ -279,7 +245,6 @@ extend<'a> PatCx<'a> {
         return self.pats.len() as u32 - 1;
     }
 
-    /// The enum decl containing variant `vd`, its ordinal, and the member count; ord -1 = unknown.
     pub(package) fn variant_ordinal(self: &Self, vd: DefId, count: &mut u32) i64 {
         let mut ord: i64 = 0;
         let en = self.pkg.variant_enum(vd, &mut ord);
@@ -291,14 +256,11 @@ extend<'a> PatCx<'a> {
         return ord;
     }
 
-    // The payload arity of variant `vd`.
     const fn variant_arity(self: &Self, vd: DefId) u32 {
         let a = self.pkg.module_ast_const(vd.module);
         return a.at_const(vd.node).as_data.variant.payload.len;
     }
 
-    // The declared field ordinal of `fdecl` inside variant payload / struct member list `ms` of
-    // module `m`; -1 when absent.
     fn field_ordinal(self: &Self, m: ModuleId, ms: NodeList, fdecl: NodeId) i64 {
         let a = self.pkg.module_ast_const(m);
         for j in 0..ms.len {
@@ -309,8 +271,6 @@ extend<'a> PatCx<'a> {
         return -1;
     }
 
-    /// Normalize pattern `pid` into one or more alternatives appended to `out` (or-patterns fan
-    /// out; every other shape contributes exactly one id).
     pub(package) fn normalize(self: &mut Self, pid: NodeId, out: &mut Vector<u32>) {
         if !self.spend(1) {
             return;
@@ -340,7 +300,6 @@ extend<'a> PatCx<'a> {
                 return;
             }
             if pd.children.len != 0 {
-                // `name @ sub`: the name binds; the subpattern decides matching.
                 self.normalize(self.f.list(pd.children)[0], out);
                 return;
             }
@@ -367,7 +326,6 @@ extend<'a> PatCx<'a> {
                 return;
             }
             if pd.children.len == 1 {
-                // Parenthesized pattern.
                 self.normalize(self.f.list(pd.children)[0], out);
                 return;
             }
@@ -407,7 +365,6 @@ extend<'a> PatCx<'a> {
             out.push(self.wild(pid));
             return;
         }
-        // Unknown pattern shape: cover nothing beyond itself.
         out.push(self.leaf(PC_OPAQUE, pid, pid));
     }
 
@@ -419,8 +376,6 @@ extend<'a> PatCx<'a> {
         return a.at_const(d.node).kind;
     }
 
-    // The value of integer constant pattern `b` (a PATTERN_LITERAL or a bare bound) as bits, with the
-    // matched type's order and width, from the type checker's record; false when it has none.
     fn int_val(self: &Self, b: NodeId, v: &mut i64, uns: &mut bool, bits: &mut u8) bool {
         let e = if self.f.node(b).kind == NodeKind::NODE_PATTERN_LITERAL {
             self.f.node(b).as_data.single.value
@@ -450,8 +405,6 @@ extend<'a> PatCx<'a> {
         };
     }
 
-    // A range pattern: valued as the inclusive interval of its bounds (an open end at its type's
-    // extreme; an exclusive one below its end, empty below the type's smallest), else opaque.
     fn norm_range(self: &mut Self, pid: NodeId) u32 {
         let rd = self.f.node(pid).as_pattern_range();
         let mut uns = false;
@@ -483,7 +436,6 @@ extend<'a> PatCx<'a> {
                 kind: PC_RANGE,
                 uns: uns,
                 bits: bits,
-                // An opaque range is keyed by its node: it covers nothing and equals only itself.
                 val: pick(valued, lo, pid),
                 hi: pick(valued, hi, pid),
                 decl: DefId { module: 0, node: NODE_NONE },
@@ -517,12 +469,9 @@ extend<'a> PatCx<'a> {
             out.push(self.int_pat(iv, iv, uns, bits, pid));
             return;
         }
-        // Strings, floats, library-integer literals: opaque, keyed by node.
         out.push(self.leaf(PC_OPAQUE, pid, pid));
     }
 
-    // A variant pattern: subs = the full payload in declaration order (`by_name` aligns struct-
-    // payload fields through their resolved field decls; positional payloads align by index).
     fn norm_variant(self: &mut Self, pid: NodeId, vd: DefId, ch: NodeList, by_name: bool, out: &mut Vector<u32>) {
         let mut count: u32 = 0;
         let ord = self.variant_ordinal(vd, &mut count);
@@ -534,7 +483,6 @@ extend<'a> PatCx<'a> {
 
     fn norm_struct(self: &mut Self, pid: NodeId, sd: DefId, out: &mut Vector<u32>) {
         if sd.node == NODE_NONE || self.decl_kind(sd) != NodeKind::NODE_STRUCT {
-            // An unresolved struct pattern covers nothing beyond itself.
             out.push(self.leaf(PC_OPAQUE, pid, pid));
             return;
         }
@@ -544,8 +492,6 @@ extend<'a> PatCx<'a> {
         self.norm_children(pid, sd, ch, true, ms, ms.len, PC_STRUCT, 0, out);
     }
 
-    // Shared child alignment: build `arity` sub-slots (wild by default), place each listed child
-    // pattern at its slot, expanding or-children into alternative parents (bounded).
     fn norm_children(
         self: &mut Self,
         pid: NodeId,
@@ -562,8 +508,6 @@ extend<'a> PatCx<'a> {
             out.push(self.wild(pid));
             return;
         }
-        // Normalize each child into its alternatives first: kids[i] names child i's slot and its run
-        // in `alts`.
         let mut alts = Vector::<u32>::new();
         let mut kids = Vector::<ChildAlts>::new();
         for i in 0..ch.len {
@@ -571,8 +515,6 @@ extend<'a> PatCx<'a> {
             let mut slot: i64 = i;
             let mut sub = cid;
             if by_name {
-                // PATTERN_FIELD-shaped child: name resolves to the field decl; children[0] is the
-                // sub-pattern (missing = a pure binding of the field name).
                 let fpd = self.f.node(cid).as_data.pattern;
                 let fd = self.f.res(fpd.name);
                 slot = self.field_ordinal(decl.module, dlist, fd.node);
@@ -608,15 +550,12 @@ extend<'a> PatCx<'a> {
         kids: &mut Vector<ChildAlts>,
         out: &mut Vector<u32>,
     ) {
-        // Cartesian expansion over children with several alternatives (nested or-patterns), bounded
-        // by the budget; the common case is one alternative each = one parent.
         loop {
             if !self.spend(arity + 1) {
                 out.push(self.wild(pid));
                 return;
             }
             let sub_start = self.subs.len() as u32;
-            // Default every slot to wild, then place the children.
             for _s in 0..arity {
                 self.subs.push(P_NONE);
             }
@@ -647,7 +586,6 @@ extend<'a> PatCx<'a> {
                 },
             );
             out.push(self.pats.len() as u32 - 1);
-            // Advance the cartesian cursor.
             let mut carried = true;
             let mut i2: usize = 0;
             while carried && i2 < kids.len() {
@@ -666,9 +604,6 @@ extend<'a> PatCx<'a> {
         }
     }
 
-    // Normalize a slice/array pattern `[p0, .., pk]`: on a fixed array `[T; N]` it expands directly
-    // to a `PC_TUPLE` of arity `N` (filling the rest gap with wildcards); on a dynamic slice it
-    // produces `PC_SLICE` with `val = prefix_len`, `hi = suffix_len` (or `-1` if exact).
     fn norm_slice(self: &mut Self, pid: NodeId, out: &mut Vector<u32>) {
         let pd = self.f.node(pid).as_data.pattern;
         let mut pre = Vector::<NodeId>::new();
@@ -737,7 +672,6 @@ extend<'a> PatCx<'a> {
         self.expand_cartesian(pid, kind, val, hi, DefId { module: 0, node: NODE_NONE }, arity, &alts, &mut kids, out);
     }
 
-    /// Append arm pattern `pid` (all alternatives) as single-column rows for arm `arm`.
     pub(package) fn add_arm(self: &mut Self, pid: NodeId, arm: u32) {
         let mut alts = Vector::<u32>::new();
         self.normalize(pid, &mut alts);
@@ -748,7 +682,6 @@ extend<'a> PatCx<'a> {
         }
     }
 
-    // Does constructor pattern `q` fall inside row-head `r` (r covers q)?
     const fn head_covers(self: &Self, r: u32, q: u32) bool {
         let rp = self.pats.at(r as usize);
         let qp = self.pats.at(q as usize);
@@ -756,7 +689,6 @@ extend<'a> PatCx<'a> {
             return true;
         }
         if is_ival(rp) && is_ival(qp) {
-            // An interval covers every interval inside it; an empty one covers and is covered by none.
             let mut rl: i64 = 0;
             let mut rh: i64 = 0;
             let mut ql: i64 = 0;
@@ -785,11 +717,9 @@ extend<'a> PatCx<'a> {
         if rp.kind == PC_SLICE {
             return rp.val == qp.val && rp.hi == qp.hi;
         }
-        // Tuple/struct: single constructor.
         return true;
     }
 
-    // The raw spelling of literal pattern `pid` (a PATTERN_LITERAL over a literal); empty otherwise.
     const fn lit_raw(self: &Self, pid: NodeId) tok::Span {
         let none = tok::Span { start: 0, end: 0 };
         if pid == NODE_NONE || self.f.node(pid).kind != NodeKind::NODE_PATTERN_LITERAL {
@@ -802,7 +732,6 @@ extend<'a> PatCx<'a> {
         return self.f.node(v).as_data.literal.raw;
     }
 
-    // Whether literal patterns `a` and `b` are spelled alike, so they match one value.
     const fn same_spelling(self: &Self, a: NodeId, b: NodeId) bool {
         let x = self.lit_raw(a);
         let y = self.lit_raw(b);
@@ -812,8 +741,6 @@ extend<'a> PatCx<'a> {
         );
     }
 
-    // Whether literal pattern `pid` is a string literal spelled without escapes: two of them spelled
-    // differently match different values.
     const fn plain_string(self: &Self, pid: NodeId) bool {
         let r = self.lit_raw(pid);
         if r.end <= r.start {
@@ -824,8 +751,6 @@ extend<'a> PatCx<'a> {
         return tk == tt::TokenType::StringLiteral && text.byte_at(0) == b'"' && text.find_byte(b'\\') < 0;
     }
 
-    // Push onto `cuts` the start of every piece that the bounds of the integer heads `seen[from..]`
-    // cut `lo..=hi` into, ascending and distinct: each head then covers a piece whole or not at all.
     fn split(self: &mut Self, from: usize, lo: i64, hi: i64, uns: bool) {
         let wm = self.cuts.len();
         self.cuts.push(lo);
@@ -854,7 +779,6 @@ extend<'a> PatCx<'a> {
         self.cuts.truncate(w);
     }
 
-    // The last value of piece `i` of the `n` pieces at `cuts[wm..]` that end at `hi`.
     const fn piece_end(self: &Self, wm: usize, i: usize, n: usize, hi: i64) i64 {
         if i + 1 < n {
             return iprev(self.cuts[wm + i + 1]);
@@ -862,8 +786,6 @@ extend<'a> PatCx<'a> {
         return hi;
     }
 
-    // Whether an integer head among `seen[from..to]` holds value `a`, and in `rep` the head whose
-    // interval is exactly `a..=b` (P_NONE when none is).
     const fn piece_heads(self: &Self, from: usize, to: usize, a: i64, b: i64, uns: bool, rep: &mut u32) bool {
         *rep = P_NONE;
         let mut covered = false;
@@ -881,8 +803,6 @@ extend<'a> PatCx<'a> {
         return covered;
     }
 
-    // The integer constructor `a..=b` (a value when it holds one) of pattern `node` (NODE_NONE for a
-    // split piece); its index.
     fn int_pat(self: &mut Self, a: i64, b: i64, uns: bool, bits: u8, node: NodeId) u32 {
         self.pats.push(
             NPat {
@@ -901,7 +821,6 @@ extend<'a> PatCx<'a> {
         return self.pats.len() as u32 - 1;
     }
 
-    // Whether the non-wild heads `seen[from..]` are all integer constructors (at least one).
     const fn int_column(self: &Self, from: usize) bool {
         for s2 in from..self.seen.len() {
             if !is_ival(self.pats.at(self.seen[s2] as usize)) {
@@ -911,10 +830,6 @@ extend<'a> PatCx<'a> {
         return self.seen.len() > from;
     }
 
-    // Usefulness of query row `qrow`, whose first column takes a value in `lo..=hi`, against rows
-    // `rs..rs+rn` whose integer heads are `seen[from..]`: useful on some piece of the split. The pieces
-    // no head holds all answer alike (only the wildcard rows reach them), so one of them is asked; a
-    // piece a head holds is not asked in a one-column query, whose row then matches it whole.
     fn useful_split(self: &mut Self, rs: usize, rn: usize, qrow: usize, from: usize, lo: i64, hi: i64, h0: NPat) bool {
         let one_col = (self.mrows[qrow] & 0xFFFFFFFFu64) == 1;
         let wm_k = self.cuts.len();
@@ -952,7 +867,6 @@ extend<'a> PatCx<'a> {
         return found;
     }
 
-    // Whether the non-wild heads `seen[from..]` are all slice constructors (at least one).
     const fn slice_column(self: &Self, from: usize) bool {
         for s2 in from..self.seen.len() {
             if self.pats.at(self.seen[s2] as usize).kind != PC_SLICE {
@@ -962,8 +876,6 @@ extend<'a> PatCx<'a> {
         return self.seen.len() > from;
     }
 
-    // Push `arity` element columns for slice head `hp` at concrete length `len` (when `!open_tail`)
-    // or at open tail (`open_tail`, with `max_pre` prefix slots and `max_suf` suffix slots).
     fn push_slice_elems(self: &mut Self, hp: NPat, len: u32, open_tail: bool, max_pre: u32, max_suf: u32) {
         let arity = pick(open_tail, max_pre + max_suf, len);
         if hp.kind == PC_WILD {
@@ -996,7 +908,6 @@ extend<'a> PatCx<'a> {
         }
     }
 
-    // Whether a slice head `hp` matches concrete length `len` (or open tail when `open_tail`).
     const fn slice_matches_len(hp: NPat, len: u32, open_tail: bool) bool {
         if hp.kind == PC_WILD {
             return true;
@@ -1013,7 +924,6 @@ extend<'a> PatCx<'a> {
         return (hp.val + hp.hi) as u32 <= len;
     }
 
-    // Specialize a slice column for one length `len` (or open tail) and check usefulness.
     fn useful_slice_one(
         self: &mut Self,
         rs: usize,
@@ -1065,7 +975,6 @@ extend<'a> PatCx<'a> {
         return res;
     }
 
-    // Usefulness for a slice-headed column (either a PC_SLICE query or a PC_WILD query over PC_SLICE heads).
     fn useful_slice_col(self: &mut Self, rs: usize, rn: usize, qrow: usize) bool {
         let q = self.mrows[qrow];
         let qs = (q >> 32) as usize;
@@ -1133,12 +1042,10 @@ extend<'a> PatCx<'a> {
         return self.useful_slice_one(rs, rn, qrow, hi_len + 1, true, max_pre, max_suf);
     }
 
-    // Usefulness of the query row at mrows[qrow] against the matrix rows mrows[rs..rs+rn]
-    // (classic specialization; or-patterns were expanded at normalization). All storage is the
-    // watermarked arena: each level appends its specialized matrix + query and truncates on return.
+    // Specialization-matrix usefulness check over watermarked arenas; returns false on budget overflow
+    // so callers conservatively treat the pattern as covered and never emit false unreachable errors.
     fn useful_rec(self: &mut Self, rs: usize, rn: usize, qrow: usize) bool {
         if !self.spend(rn as u32 + 1) {
-            // Conservative: not useful => assume covered / unreachable never fires.
             return false;
         }
         let q = self.mrows[qrow];
@@ -1163,7 +1070,6 @@ extend<'a> PatCx<'a> {
             self.cut(wm_c, wm_r, wm_p);
             return r;
         }
-        // Distinct head constructors.
         let wm_s = self.seen.len();
         for r in 0..rn {
             let row = self.mrows[rs + r];
@@ -1174,8 +1080,6 @@ extend<'a> PatCx<'a> {
             self.note_head(wm_s, h);
         }
         if q0k != PC_WILD || self.int_column(wm_s) {
-            // An integer query, or a wildcard over integer heads: the interval it takes (the whole
-            // domain for a wildcard; none for an empty range) splits at the heads' bounds.
             let h0 = if q0k != PC_WILD {
                 q0p
             } else {
@@ -1195,10 +1099,8 @@ extend<'a> PatCx<'a> {
             self.cut(wm_c, wm_r, wm_p);
             return r;
         }
-        // Wildcard q0: completeness.
         let complete = self.ctors_complete(&self.seen, wm_s);
         if !complete {
-            // Default matrix: wild-headed rows, minus the column.
             let drs = self.mrows.len();
             let mut drn: usize = 0;
             for r in 0..rn {
@@ -1226,7 +1128,6 @@ extend<'a> PatCx<'a> {
             self.seen.truncate(wm_s);
             return r;
         }
-        // Complete head set: useful iff useful under some constructor.
         let mut found = false;
         for s2 in wm_s..self.seen.len() {
             found = self.useful_by(rs, rn, qrow, self.seen[s2], false);
@@ -1239,14 +1140,12 @@ extend<'a> PatCx<'a> {
         return found;
     }
 
-    // Drop the arena cells, rows and patterns appended past watermarks `wc`, `wr`, `wp`.
     fn cut(self: &mut Self, wc: usize, wr: usize, wp: usize) {
         self.mcells.truncate(wc);
         self.mrows.truncate(wr);
         self.pats.truncate(wp);
     }
 
-    // Append head constructor `h` to `seen` unless `seen[from..]` already holds the same one.
     fn note_head(self: &mut Self, from: usize, h: u32) {
         for s2 in from..self.seen.len() {
             if self.same_ctor(self.seen[s2], h) {
@@ -1256,15 +1155,10 @@ extend<'a> PatCx<'a> {
         self.seen.push(h);
     }
 
-    // Whether head constructors `a` and `b` cover each other.
     const fn same_ctor(self: &Self, a: u32, b: u32) bool {
         return self.head_covers(a, b) && self.head_covers(b, a);
     }
 
-    // Specialize on constructor `c` and recurse. With `from_query`, `c` is the query's own head:
-    // rows whose head covers it stay, and the query contributes c's sub-patterns. Otherwise `c` is a
-    // head constructor of the rows: wild rows and rows with the same constructor stay, and the query
-    // (wild-headed) contributes wildcards.
     fn useful_by(self: &mut Self, rs: usize, rn: usize, qrow: usize, c: u32, from_query: bool) bool {
         let q = self.mrows[qrow];
         let qs = (q >> 32) as usize;
@@ -1322,7 +1216,6 @@ extend<'a> PatCx<'a> {
         return self.useful_rec(nrs, nrn, nq);
     }
 
-    // Copy the recorded arm rows (those before `limit_arm`) into the arena as the root matrix.
     fn snapshot_arena(self: &mut Self, limit_arm: u32) usize {
         let mut n: usize = 0;
         for r in 0..self.rows.len() {
@@ -1340,7 +1233,6 @@ extend<'a> PatCx<'a> {
         return n;
     }
 
-    // Run one usefulness query for probe pattern `probe` against rows before `limit_arm`.
     fn query(self: &mut Self, probe: u32, limit_arm: u32) bool {
         let wm_c = self.mcells.len();
         let wm_r = self.mrows.len();
@@ -1356,7 +1248,6 @@ extend<'a> PatCx<'a> {
         return r;
     }
 
-    /// Is a wildcard still useful after every recorded row? (true = the match is NOT exhaustive.)
     pub(package) fn wildcard_useful(self: &mut Self) bool {
         if self.overflow {
             return false;
@@ -1365,7 +1256,6 @@ extend<'a> PatCx<'a> {
         return self.query(w, 0xFFFFFFFF) && !self.overflow;
     }
 
-    /// Is enum variant `vd` (ordinal `ord`) still reachable after every recorded row?
     pub(package) fn variant_missing(self: &mut Self, vd: DefId, ord: i64) bool {
         if self.overflow {
             return false;
@@ -1394,8 +1284,8 @@ extend<'a> PatCx<'a> {
         return self.query(probe, 0xFFFFFFFF) && !self.overflow;
     }
 
-    /// Is arm `arm`'s pattern `pid` reachable given every earlier recorded row? (Earlier guarded
-    /// arms must NOT be recorded: a failed guard falls through, so they cover nothing here.)
+    /// Reports whether arm `arm`'s pattern `pid` is reachable after earlier recorded rows.
+    /// Callers must omit earlier guarded arms because a failed guard falls through.
     pub(package) fn arm_reachable(self: &mut Self, pid: NodeId, arm: u32) bool {
         if self.overflow {
             return true;
@@ -1410,8 +1300,8 @@ extend<'a> PatCx<'a> {
         return self.overflow;
     }
 
-    /// Build the decision tree for the recorded rows (call add_arm for EVERY arm first; matches
-    /// with guards must keep sequential lowering and never reach this). `ok=false` on overflow.
+    /// Builds the decision tree for all recorded arms (`add_arm` must be called for every arm first).
+    /// Matches with guards must stay on sequential lowering; returns `ok == false` on overflow or refusal.
     pub(package) fn build_tree(self: &mut Self) DecisionTree {
         let mut t = DecisionTree {
             nodes: Vector::<DtNode>::new(),
@@ -1420,7 +1310,6 @@ extend<'a> PatCx<'a> {
             root: 0,
             ok: true,
         };
-        // Path 0 is the scrutinee itself.
         t.paths.push(
             DtPath {
                 parent: P_NONE,
@@ -1455,12 +1344,10 @@ extend<'a> PatCx<'a> {
         return t.nodes.len() as u32 - 1;
     }
 
-    // The subtree for arena rows trows[rs..rs+rn].
     fn tree_rec(self: &mut Self, t: &mut DecisionTree, rs: usize, rn: usize) u32 {
         if !self.spend(rn as u32 + 1) || rn == 0 {
             return self.tree_leaf(t, DT_FAIL, 0);
         }
-        // First row all-wild: it matches; later rows are this path's dead tail.
         let r0 = *self.trows.at(rs);
         let mut col: i64 = -1;
         for c in 0..r0.len {
@@ -1474,8 +1361,6 @@ extend<'a> PatCx<'a> {
         }
         let c = col as u32;
         let occ = self.toccs[(r0.start + c) as usize];
-        // Distinct head constructors in the column go to `seen` behind its watermark, then the child
-        // built for each: constructors at [wm_s, wm_s + n), children at [wm_s + n, wm_s + 2n).
         let wm_s = self.seen.len();
         for r in 0..rn {
             let row = *self.trows.at(rs + r);
@@ -1497,12 +1382,10 @@ extend<'a> PatCx<'a> {
         let complete = self.ctors_complete(&self.seen, wm_s);
         let wm_r = self.trows.len();
         let wm_c = self.tpats.len();
-        // Build one child per constructor.
         for s2 in 0..n {
             let rep = self.seen[wm_s + s2];
             let repp = *self.pats.at(rep as usize);
             let arity = repp.sub_len;
-            // Sub-occurrence paths for this constructor: t.paths[sp0 .. sp0 + arity).
             let sp0 = t.paths.len() as u32;
             for f in 0..arity {
                 let dc: i64 = if repp.kind == PC_VARIANT {
@@ -1550,7 +1433,6 @@ extend<'a> PatCx<'a> {
             self.toccs.truncate(wm_c);
             self.seen.push(child);
         }
-        // Default child for an incomplete constructor set.
         let dchild = if !complete {
             self.tree_default(t, rs, rn, c, wm_r, wm_c)
         } else {
@@ -1584,9 +1466,8 @@ extend<'a> PatCx<'a> {
         return dchild;
     }
 
-    // Whether the tree tells the distinct heads `seen[from..]` of a column apart by testing them in
-    // turn: no integer head among other kinds, no opaque range, and no two literals whose different
-    // spellings may name one value (only escape-free strings are known apart).
+    // Refuses tree dispatch when heads cannot be pairwise distinguished (mixed integer/non-integer,
+    // opaque ranges, or escaped/non-string literals whose distinct spellings may denote equal values).
     fn tree_distinct(self: &Self, from: usize) bool {
         for s2 in from..self.seen.len() {
             let p = self.pats.at(self.seen[s2] as usize);
@@ -1597,10 +1478,8 @@ extend<'a> PatCx<'a> {
         return true;
     }
 
-    // The subtree for rows trows[rs..rs+rn] tested on integer column `c` (place `occ`) whose heads are
-    // seen[wm_s..]: one edge per piece of the type's domain that a head holds (the head itself when its
-    // interval is the piece, so the test keeps its spelling), whose child keeps the rows holding the
-    // piece, and a default child for the values no head holds.
+    // Splits an integer column into disjoint covered domain pieces (reusing a head directly when its
+    // interval equals the piece) plus a default child for uncovered values.
     fn tree_ints(self: &mut Self, t: &mut DecisionTree, rs: usize, rn: usize, c: u32, occ: u32, wm_s: usize) u32 {
         let h0 = *self.pats.at(self.seen[wm_s] as usize);
         let lo = dom_min(h0.uns, h0.bits);
@@ -1662,7 +1541,6 @@ extend<'a> PatCx<'a> {
         return t.nodes.len() as u32 - 1;
     }
 
-    // Append every cell of arena row `row` except column `c` (patterns and occurrences).
     fn push_other_columns(self: &mut Self, row: Row, c: u32) {
         for c2 in 0..row.len {
             if c2 != c {
@@ -1672,7 +1550,6 @@ extend<'a> PatCx<'a> {
         }
     }
 
-    // Is the head-constructor set seen[from..] complete for its column type?
     fn ctors_complete(self: &Self, seen: &Vector<u32>, from: usize) bool {
         let mut tcov = false;
         let mut fcov = false;
@@ -1705,7 +1582,6 @@ extend<'a> PatCx<'a> {
         return variant_count != 0 && nvar >= variant_count;
     }
 
-    // The declared field node a constructor's slot `f` reads (named payloads/structs), or NONE.
     const fn slot_field_decl(self: &Self, p: &NPat, f: u32) NodeId {
         if p.kind == PC_STRUCT && p.decl.node != NODE_NONE {
             let a = self.pkg.module_ast_const(p.decl.module);
@@ -1724,7 +1600,6 @@ extend<'a> PatCx<'a> {
         return NODE_NONE;
     }
 
-    // A pattern node whose checked type describes slot `f` (for the lowerer's place types).
     const fn slot_pat_node(self: &Self, p: &NPat, f: u32) NodeId {
         if f < p.sub_len {
             let sub = self.subs[(p.sub_start + f) as usize];

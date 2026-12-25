@@ -1,8 +1,7 @@
-// Input-fact generation for the Core IR loan analysis: dense points, origins, loans,
-// point-local subset edges, accesses, kills, and the init/move event stream, produced in one walk of
-// a verified CoreBody. Facts are integers in Core IR order: two serial runs generate identical
-// vectors. Raw pointers, `str`, and slice views carry no origin here: their storage discipline is the
-// unsafe world's contract, and tracking them would reject programs the language accepts.
+// Fact generator for Core IR borrow and move analysis: produces dense program points, origins,
+// loans, point-local subset edges, accesses, kills, and init/move events in one walk of a verified
+// `CoreBody`. Facts are integers in Core IR order so serial runs produce identical outputs. Raw
+// pointers, `str`, and slice views carry no origin (unsafe-world storage contract).
 import ast::ast as *;
 import lexer::token as tok;
 import module::loader as loader;
@@ -12,78 +11,64 @@ import borrowck::move_paths as mp;
 import utils::bits as bits;
 import atomic;
 
-/// The absent fact index, place, local, or origin.
+/// Sentinel for an absent origin, point, local, or slot id in `BodyFacts`.
 pub(package) const BF_NONE: u32 = 0xFFFFFFFF;
 
-/// Loan kinds (Loan.kind).
+/// Loan kinds for `Loan.kind`.
 pub(package) const LK_SHARED: u8 = 0;
 pub(package) const LK_MUT: u8 = 1;
-pub(package) const LK_RESERVED: u8 = 2; // two-phase mutable: reads stay legal until activation
-pub(package) const LK_CAP: u8 = 3; // closure mutable capture: exclusive like LK_MUT; diagnostics name the capture
+pub(package) const LK_RESERVED: u8 = 2; // two-phase `&mut` borrow before activation
+pub(package) const LK_CAP: u8 = 3; // closure capture loan
 
-/// Access kinds. FREE and CAP invalidate like moves; they exist so diagnostics can name the
-/// operation (an explicit `.free()`, a closure capture) instead of a generic move.
+/// Access kinds for `Access.kind` (`ACC_DEAD = 5` is defined in `borrowck::loans`).
 pub(package) const ACC_READ: u8 = 0;
 pub(package) const ACC_WRITE: u8 = 1;
 pub(package) const ACC_MOVE: u8 = 2;
 pub(package) const ACC_FREE: u8 = 3;
 pub(package) const ACC_CAP: u8 = 4;
-pub(package) const ACC_ACT: u8 = 6; // a reserved (two-phase) loan's exclusivity claim at its activation
+pub(package) const ACC_ACT: u8 = 6; // two-phase activation read
 
-/// Init/move events (dataflow transfer replays these per block).
-pub(package) const EV_ASSIGN: u8 = 0; // path fully (re)initialized
-pub(package) const EV_MOVE: u8 = 1; // path moved out
-pub(package) const EV_USE: u8 = 2; // path read (init required)
-pub(package) const EV_DEAD: u8 = 3; // local storage ends (path = local root)
-pub(package) const EV_MOVE_CUT: u8 = 4; // moved THROUGH a reference (unsafe ref-take): drops-visible only
+/// Init/move event kinds packed into the high byte of `Event.pk`.
+pub(package) const EV_ASSIGN: u8 = 0;
+pub(package) const EV_MOVE: u8 = 1;
+pub(package) const EV_USE: u8 = 2;
+pub(package) const EV_DEAD: u8 = 3;
+pub(package) const EV_MOVE_CUT: u8 = 4; // move behind a cut (deref/index) place
 
-/// One borrow the body issues: the borrowed place, its kind, and the point and origin it lives at.
 pub(package) struct Loan {
-    pub(package) through: bool, // the borrowed storage lies behind a reference or a view (`Gen::behind`, or a
-    // reborrow through a call argument): never this body's storage, so neither its escape nor the
-    // death of the place's base local is checked; the reference's own loans carry that.
-    pub(package) pin: bool, // a receiver pin from a carrying call result (a view into the receiver's storage)
-    pub(package) deref: bool, // a reborrow through a call argument: the loan is on the POINTEE of the reference
-    // in `place`, so overwriting `place` itself only replaces the reference (it kills the loan).
-    pub(package) level: u8, // the reference level of its origin it is issued at (see SD_KEEP)
+    pub(package) through: bool,
+    pub(package) pin: bool,
+    pub(package) deref: bool,
+    pub(package) level: u8,
     pub(package) place: ir::PlaceId,
     pub(package) kind: u8,
     pub(package) origin: u32,
     pub(package) issued_at: u32,
-    pub(package) activated_at: u32, // BF_NONE until a reserved loan's first use point is known
+    pub(package) activated_at: u32,
     pub(package) span: tok::Span,
 }
 
-/// One access to a place or a whole local at a point, with its ACC_* kind.
 pub(package) struct Access {
-    pub(package) place: ir::PlaceId, // BF_NONE for a whole-local access (storage death)
-    pub(package) local: u32, // BF_NONE for a place access
+    pub(package) place: ir::PlaceId,
+    pub(package) local: u32,
     pub(package) kind: u8,
-    pub(package) copy_out: bool, // a call argument read as a borrow-free value: its base is used at `point` only
-    pub(package) def: bool, // a store of the whole local (a `&mut` claim of it is a use: the value survives)
+    pub(package) copy_out: bool,
+    pub(package) def: bool,
     pub(package) point: u32,
     pub(package) span: tok::Span,
 }
 
-/// Subset edge kinds. A loan sits at reference level 0 of an origin when the value holds it
-/// directly (its own reference or view borrows it), at level 1 when it lies behind exactly one of
-/// the value's references, and at level 2 when it lies behind at least two (saturated: no edge
-/// drops it). A level is never below the loan's true level. An edge maps levels 0 and 1 to a level
-/// or to SD_DROP (level 2 stays 2): its kind packs the image of level 0 in bits 0-1 and of level 1
-/// in bits 2-3. KEEP preserves every level; DEREF (a value read from behind one reference) drops
-/// level 0; DEREF2 (behind two) drops levels 0 and 1; REF (a value placed behind one reference)
-/// adds one level; SAT places a value behind references of a depth the facts do not know, so every
-/// level saturates. An edge whose depth change is not exact must over-count its references and
-/// under-count its dereferences (`sd_lift`, `sd_sink`).
+/// 4-bit subset-edge level transformers mapping reference nesting depth `{0, 1}` (2 bits each);
+/// level 2 is absorbing and `SD_DROP` (3) discards the loan along the edge.
 pub(package) const SD_DROP: u8 = 3;
-pub(package) const SD_KEEP: u8 = 4; // 0 -> 0, 1 -> 1
-pub(package) const SD_DEREF: u8 = 3; // 0 -> drop, 1 -> 0
-pub(package) const SD_DEREF2: u8 = 15; // 0 -> drop, 1 -> drop
-pub(package) const SD_REF: u8 = 9; // 0 -> 1, 1 -> 2
-pub(package) const SD_SAT: u8 = 10; // 0 -> 2, 1 -> 2
-pub(package) const SD_KEEP_SAT: u8 = 8; // 0 -> 0, 1 -> 2: a flow whose deeper levels the facts do not know
+pub(package) const SD_KEEP: u8 = 4;
+pub(package) const SD_DEREF: u8 = 3;
+pub(package) const SD_DEREF2: u8 = 15;
+pub(package) const SD_REF: u8 = 9;
+pub(package) const SD_SAT: u8 = 10;
+pub(package) const SD_KEEP_SAT: u8 = 8;
 
-/// The level a loan at level `d` (0, 1 or 2) reaches over an edge of kind `e`, or SD_DROP.
+/// Apply 4-bit edge transformer `e` to reference level `d` (level >= 2 saturates at 2).
 pub(package) const fn sd_level(e: u8, d: u32) u32 {
     if d >= 2 {
         return 2;
@@ -91,7 +76,6 @@ pub(package) const fn sd_level(e: u8, d: u32) u32 {
     return e >> (2 * d) as u8 & 3u8;
 }
 
-/// Edge `a` followed by edge `b`.
 pub(package) const fn sd_then(a: u8, b: u8) u8 {
     let mut r: u8 = 0;
     for d in 0..2u32 {
@@ -106,7 +90,6 @@ pub(package) const fn sd_then(a: u8, b: u8) u8 {
     return r;
 }
 
-/// The edge of a value placed behind `k` references: KEEP, REF, or SAT from two on.
 pub(package) const fn sd_lift(k: u32) u8 {
     if k == 0 {
         return SD_KEEP;
@@ -117,7 +100,6 @@ pub(package) const fn sd_lift(k: u32) u8 {
     return SD_SAT;
 }
 
-/// The edge of a value read from behind `k` references: KEEP, DEREF, or DEREF2 from two on.
 pub(package) const fn sd_sink(k: u32) u8 {
     if k == 0 {
         return SD_KEEP;
@@ -128,8 +110,6 @@ pub(package) const fn sd_sink(k: u32) u8 {
     return SD_DEREF2;
 }
 
-/// Edge `e` without the `k` levels a store behind `k` references added: a saturated level stays
-/// saturated, and a level below `k` (not lifted by the store) stays at 0.
 pub(package) const fn sd_unlift(e: u8, k: u32) u8 {
     let mut r: u8 = 0;
     for d in 0..2u32 {
@@ -146,35 +126,22 @@ pub(package) const fn sd_unlift(e: u8, k: u32) u8 {
     return r;
 }
 
-/// Does edge `e` keep level 0 where it is (a copy, or a flow of unknown depth below it)?
 pub(package) const fn sd_keeps(e: u8) bool {
     return sd_level(e, 0) == 0;
 }
 
-/// An elided lifetime position in a token list (named tokens set bit 63, generic ones are
-/// `module << 32 | node`).
 const ELIDED_TOK: u64 = 1u64 << 62;
 
-/// The parameters whose `'static` edge `CallSig::fl` records (two bits each above bit 8); a later
-/// parameter's argument never flows into `'static`.
 const STATIC_PARAMS_MAX: u32 = 28;
 
-/// What a call site reads of its callee's signature alone (`Gen::call_sig`), memoized per callee:
-/// call sites re-read the same signatures constantly. A call's own lifetime ties (`call_lt_pairs`)
-/// widen the relation at the site.
 pub(package) struct CallSig {
-    // 4 | explicit `self` first parameter << 0 | named `free` << 1 | the return has an elided
-    // lifetime position << 3; from bit 8, two bits per parameter below STATIC_PARAMS_MAX: the edge
-    // its argument takes into `'static` (0 = the type names no `'static`, 1 = the whole value, 2 =
-    // what lies behind the parameter's own reference). 0 for a fn-value call.
     pub(package) fl: u64,
-    pub(package) rel: u64, // the outlives relation (`Owner::callee_rel`)
-    pub(package) rbeh: u64, // the return's tokens behind a reference level (`behind_range`), 0 for no function
-    pub(package) rtok: u64, // the return's lifetime tokens: start << 16 | len in tok_pool
-    pub(package) lts: u64, // bit i: parameter i (below 64) has a lifetime position (`sig_lt`)
+    pub(package) rel: u64,
+    pub(package) rbeh: u64,
+    pub(package) rtok: u64,
+    pub(package) lts: u64,
 }
 
-/// An origin subset edge `from: to` established at `point`, of SD_* kind `delta`.
 pub(package) struct SubsetAt {
     pub(package) from: u32,
     pub(package) to: u32,
@@ -182,10 +149,6 @@ pub(package) struct SubsetAt {
     pub(package) delta: u8,
 }
 
-/// A store of origin `from` through the reference whose origin is `via`, at `point`, with the
-/// argument's edge `e` and the edge `te` into a frame-owned container (see `resolve_stores`).
-/// `inner`: the container the store reaches may store the value on through its own references (a
-/// member `member_bounds` marks MB_THROUGH), so the store continues one level from there.
 pub(package) struct StoreVia {
     pub(package) from: u32,
     pub(package) via: u32,
@@ -193,8 +156,7 @@ pub(package) struct StoreVia {
     pub(package) e: u8,
     pub(package) te: u8,
     pub(package) inner: bool,
-    pub(package) more: u8, // reference levels the store passes past the container it reaches (`**p`: one)
-    // A call through closure `cnode` stores into its captures in `caps` only (`CapTag`); NODE_NONE: all.
+    pub(package) more: u8,
     pub(package) cnode: NodeId,
     pub(package) caps: u64,
 }
@@ -229,8 +191,6 @@ extend StoreVia {
     }
 }
 
-/// A loan (`loan`) or a copy edge (`from` into `to`, `loan` BF_NONE) that capture `k` of closure
-/// `node` puts into the closure value: a store through the value reaches the capture through it.
 pub(package) struct CapTag {
     pub(package) loan: u32,
     pub(package) from: u32,
@@ -239,17 +199,11 @@ pub(package) struct CapTag {
     pub(package) k: u32,
 }
 
-/// `Owner.interior_memo`'s mark of a declaration whose mask is being computed (a recursive type).
 const INTERIOR_BUSY: u64 = 1u64 << 63;
 
-/// What a value stored into a member must outlive besides its container (see `Gen::member_bounds`).
 const MB_STATIC: u8 = 1;
 const MB_THROUGH: u8 = 2;
 
-/// The destruction of an observed local (`BodyFacts.observed`) at its storage end: a use of its
-/// liveness slot `slot` at `point` of `block`, unless the local is moved out on every path there
-/// (`BodyFacts::drop_use`). `path` is the local's root move path, `access` its storage-death access,
-/// `seen` whether the block defined the slot before the point.
 pub(package) struct DropUse {
     pub(package) block: u32,
     pub(package) slot: u32,
@@ -259,97 +213,81 @@ pub(package) struct DropUse {
     pub(package) seen: bool,
 }
 
-/// A loan killed (its storage or reference overwritten) at `point`.
 pub(package) struct KillAt {
     pub(package) loan: u32,
     pub(package) point: u32,
 }
 
-/// Two arguments of the call at `span` that reach overlapping borrowed storage, at least one of
-/// them mutably: `first` and `second` are their `share` levels (1 shared, 2 mutable), in order.
 pub(package) struct ArgClash {
     pub(package) span: tok::Span,
     pub(package) first: u8,
     pub(package) second: u8,
 }
 
-/// One init/move fact, packed to 16 bytes: replays stream millions of these, so `kind` rides in
-/// `pk`'s top byte over the 24-bit path id (move-path creation checks the id fits).
+/// Packed init/move event (`pk = kind << 24 | path_id`); sized to 16 bytes for cache density.
 pub(package) struct Event {
-    pub(package) pk: u32, // kind << 24 | path; build with `ev()`, read via kind()/path()
+    pub(package) pk: u32,
     pub(package) point: u32,
     pub(package) span: tok::Span,
 }
 
 static_assert(sizeof(Event) == 16, "Event is deliberately packed to a quarter cache line");
 
-/// An init/move event of `kind` on move path `path` (packed into 24 bits) at `point`.
 pub(package) const fn ev(kind: u8, path: u32, point: u32, span: tok::Span) Event {
     return Event { pk: kind as u32 << 24 | path, point: point, span: span };
 }
 
 extend Event {
-    /// The EV_* kind.
     pub(package) const fn kind(self: &Self) u8 {
         return (self.pk >> 24) as u8;
     }
 
-    /// The move path the event is on.
     pub(package) const fn path(self: &Self) u32 {
         return self.pk & 0xFFFFFF;
     }
 }
 
-/// Every fact the loan and move analyses read for one body: points, loans, accesses, origin
-/// subsets, kills, and init/move events, all in Core IR order.
+/// Generated borrow/move facts for one `CoreBody`; rebuilt in place via `Owner::generate_into`.
 pub(package) struct BodyFacts {
     pub(package) npoints: u32,
-    pub(package) nmoves: u32, // move/move-cut events in the body: 0 (with no split-init decl) skips MoveFlow
-    pub(package) block_base: Vector<u32>, // per block: first point (2 per statement + 2 for the terminator)
+    pub(package) nmoves: u32,
+    pub(package) block_base: Vector<u32>,
     pub(package) norigins: u32,
-    pub(package) nuniversal: u32, // origins [0, nuniversal): 0 = 'static, then per-arg/declared placeholders
-    pub(package) local_origin: Vector<u32>, // per local: its origin, or BF_NONE (type carries no borrow)
-    pub(package) origin_local: Vector<u32>, // per origin: the owning local (BF_NONE for placeholders)
-    pub(package) uni_name: Vector<tok::Span>, // per universal origin: declared lifetime name (empty = elided)
-    pub(package) named: Vector<u64>, // `origin << 32 | universal`: a closure value naming that lifetime holds it
-    pub(package) arg_universal: Vector<u32>, // per local: seeded placeholder, or BF_NONE
-    pub(package) ret_origin: Vector<u32>, // per return slot: placeholder origin
+    pub(package) nuniversal: u32,
+    pub(package) local_origin: Vector<u32>,
+    pub(package) origin_local: Vector<u32>,
+    pub(package) uni_name: Vector<tok::Span>,
+    pub(package) named: Vector<u64>,
+    pub(package) arg_universal: Vector<u32>,
+    pub(package) ret_origin: Vector<u32>,
     pub(package) loans: Vector<Loan>,
-    pub(package) origin_loans: Vector<u32>, // per origin: its newest loan, or BF_NONE; older ones chain by loan_next
-    pub(package) loan_next: Vector<u32>, // per loan: the next older loan of the same origin, or BF_NONE
+    pub(package) origin_loans: Vector<u32>,
+    pub(package) loan_next: Vector<u32>,
     pub(package) subsets: Vector<SubsetAt>,
     pub(package) accesses: Vector<Access>,
     pub(package) kills: Vector<KillAt>,
     pub(package) clashes: Vector<ArgClash>,
     pub(package) events: Vector<Event>,
-    pub(package) ev_start: Vector<u32>, // per block: first event (+ one sentinel entry at the end)
-    // The state-CHANGING events only (assign/dead/move), same order and block ranges: the move/init
-    // fixpoint's silent replays stream these, skipping the read events that dominate the full list.
-    // A block with no entry here has an identity transfer even when it is full of reads.
+    pub(package) ev_start: Vector<u32>,
     pub(package) mev: Vector<Event>,
     pub(package) mev_start: Vector<u32>,
-    pub(package) rep_blk: Vector<bool>, // per block: any USE/MOVE/MOVE_CUT event (the reporting replay can say something)
-    pub(package) easy_blk: Vector<bool>, // per block: only assign/root-leaf-use events, so a clean entry state cannot error
-    pub(package) easy_use: Vector<u64>, // per block x ewords: root-leaf paths the block USES (easy-block clearance mask)
-    pub(package) freed: Vector<u32>, // move paths consumed by an explicit `.free()` (wording refinement)
-    pub(package) observed: Vector<bool>, // per local: owned carrier whose destruction observes stored borrows
-    pub(package) cuts: Vector<u64>, // origin << 32 | stmt entry: whole-local rebind severs earlier flows there
-    pub(package) ewords: u32, // easy_use row width (ceil(nlocals/64))
-    // Liveness slots: the locals, then one per closure local whose destruction observes what its
-    // owned captures hold (`drop_slot`): its drop origin is live where that destruction is.
+    pub(package) rep_blk: Vector<bool>,
+    pub(package) easy_blk: Vector<bool>,
+    pub(package) easy_use: Vector<u64>,
+    pub(package) freed: Vector<u32>,
+    pub(package) observed: Vector<bool>,
+    pub(package) cuts: Vector<u64>,
+    pub(package) ewords: u32,
     pub(package) nlive: u32,
-    pub(package) drop_slot: Vector<u32>, // per local: its drop origin's liveness slot, or BF_NONE
-    pub(package) drop_origin: Vector<u32>, // per local: its drop origin, or BF_NONE
-    pub(package) lwords: u32, // liveness row width (ceil(nlive/64))
-    pub(package) luse: Vector<u64>, // per block: liveness slots read before any full definition
-    pub(package) ldef: Vector<u64>, // per block: locals fully defined
-    pub(package) drop_uses: Vector<DropUse>, // the destructions of observed locals, applied by `drop_use`
-    pub(package) dead_free: Vector<u32>, // ascending: storage-death accesses whose local is moved out there
+    pub(package) drop_slot: Vector<u32>,
+    pub(package) drop_origin: Vector<u32>,
+    pub(package) lwords: u32,
+    pub(package) luse: Vector<u64>,
+    pub(package) ldef: Vector<u64>,
+    pub(package) drop_uses: Vector<DropUse>,
+    pub(package) dead_free: Vector<u32>,
 }
 
-// One substitution entry for member walks under a generic instance: parameter decl -> the argument
-// as a (module, TypeId) pair in the QUERYING pool, read under the frame `[f0, f1)` of `Owner.subst`
-// that was active where the instance was named (its arguments may name outer parameters).
 struct OwnSubst {
     pub(package) pmod: ModuleId,
     pub(package) pdecl: NodeId,
@@ -359,102 +297,79 @@ struct OwnSubst {
     pub(package) f1: u32,
 }
 
-// Owner walk bounds: `low` sentinels (see Owner::busy_enter) and the recursion depth cap.
 const BUSY_NONE: i64 = 0x7FFFFFFFFFFFFFFFi64;
 const BUSY_CUT: i64 = -1i64;
 const BUSY_HIT: i64 = -2i64;
 const WALK_DEPTH_MAX: u32 = 64;
-// The most distinct interfaces `iface_requires_copy` visits in one superinterface closure.
 const COPY_CLOSURE_MAX: usize = 16;
 
-/// Package-level type classification, package-stable and independent of any checker state. `owns`
-/// mirrors the emitter's Free verdicts (explicit conformance, bound-filtered generic conformance,
-/// member-derived ownership); `carries` says whether a value of the type can HOLD a tracked borrow
-/// (references, and aggregates/closures embedding them). Raw pointers never count for either.
+/// Cross-body ownership, borrow-carrying, variance, and lifetime-relation memo cache.
+/// Ownership: `pkg` (and optional `shared`) must outlive `Owner`.
 pub(package) struct Owner {
     pub(package) pkg: *const loader::Package,
-    pub(package) slice_mut: DefId, // the prelude's `[]mut T` struct: a value of it passes write access
-    pub(package) slice: DefId, // the prelude's `[]T` struct
-    pub(package) str_def: DefId, // the prelude's `str` struct
-    free_ext: Map<u64, u64>, // (tmod << 32 | tdecl) -> extend (emod << 32 | enode) + 1; absent = none
+    pub(package) slice_mut: DefId,
+    pub(package) slice: DefId,
+    pub(package) str_def: DefId,
+    free_ext: Map<u64, u64>,
     ext_built: bool,
-    // Owns/carries are pure functions of (mid, ty) on concrete types, and type ids are dense per
-    // module, so a `[mid][ty]` byte array replaces the u64-keyed hashmap on these very hot recursive
-    // queries (the single biggest borrowck cost was the Map probe). -1 = unknown, 0 = no, 1 = yes.
     owns_arr: Vector<Vector<u64>>,
     carry_arr: Vector<Vector<u64>>,
     obs_arr: Vector<Vector<u64>>,
-    // Walk state of owns/carries: the busy stack and its lowest assumed index (see busy_enter),
-    // the substitution frames, and the member-type stack (each call truncates back to its base).
     busy: Vector<u64>,
     low: i64,
-    at: DefId, // the body an `owns` query asks for (see `param_owns`)
+    at: DefId,
     subst: Vector<OwnSubst>,
     tys: Vector<TypeId>,
-    // Per-callee and per-type-node caches: call boundaries re-read the same signatures constantly.
-    pub(package) call_sigs: Map<u64, CallSig>, // (mod << 32 | node) -> its signature summary
-    pub(package) gen_sigs: Map<u64, TypeId>, // generic parameter or closure (mod << 32 | node) -> its function type
-    pub(package) gen_cls: Map<u64, u64>, // closure (mod << 32 | node) -> its classes, start << 16 | len in gen_cls_pool
+    pub(package) call_sigs: Map<u64, CallSig>,
+    pub(package) gen_sigs: Map<u64, TypeId>,
+    pub(package) gen_cls: Map<u64, u64>,
     pub(package) gen_cls_pool: Vector<u8>,
-    // Closure (mod << 32 | node) -> start << 16 | len in cap_reach_pool: per parameter, the captures
-    // (bit k) its argument may be stored into (`bc_closure_escape`).
     pub(package) cap_reach: Map<u64, u64>,
     pub(package) cap_reach_pool: Vector<u64>,
-    // Closure (mod << 32 | node) -> the captures (bit k) whose contents its destruction may read:
-    // the ones it owns whose destruction observes borrows, and what its body stores into them.
     pub(package) cap_keep: Map<u64, u64>,
-    // Closure (mod << 32 | node) -> true when its results hold only what lies behind its
-    // by-reference captures: no loan on a capture's own storage, nothing a by-value capture holds
-    // (`bc_closure_result`). Absent: unknown.
     pub(package) res_deep: Map<u64, bool>,
-    pub(package) kinds_memo: Map<u64, u64>, // (mod << 32 | node) -> start << 16 | len into kinds_pool
+    pub(package) kinds_memo: Map<u64, u64>,
     pub(package) kinds_pool: Vector<u8>,
-    pub(package) tok_memo: Map<u64, u64>, // (mod << 32 | type node) -> start << 16 | len into tok_pool
-    pub(package) beh_memo: Map<u64, u64>, // the same key, or a callee's -> its behind-reference tokens in tok_pool
+    pub(package) tok_memo: Map<u64, u64>,
+    pub(package) beh_memo: Map<u64, u64>,
     pub(package) tok_pool: Vector<u64>,
-    rel_memo: Map<u64, u64>, // a function's or declaration's key -> its outlives pairs in rel_pool (see callee_rel)
+    rel_memo: Map<u64, u64>,
     rel_pool: Vector<u64>,
-    // Gen scratch (capacity survives across bodies).
     sc_assign_sites: Vector<KillSite>,
     sc_seen: Vector<u64>,
-    // Per-call and per-body scratch of the fact walk (taken and handed back, capacity kept).
     pub(package) sc_kinds: Vector<u8>,
     pub(package) sc_ptyn: Vector<NodeId>,
     pub(package) sc_tys: Vector<TypeId>,
     pub(package) sc_lb_start: Vector<u32>,
     pub(package) sc_lb_flat: Vector<u32>,
     pub(package) sc_curp: Vector<u32>,
-    pub(package) sc_tok_a: Vector<u64>, // lifetime-token scratch: the outer (parameter/return) side
-    pub(package) sc_tok_b: Vector<u64>, // the inner (argument) side
-    pub(package) sc_tok_r: Vector<u64>, // the return's tokens, read across a call's arguments
-    pub(package) sc_tok_c: Vector<u64>, // a store's walk down a parameter's `&mut` levels (`store_more`)
-    pub(package) sc_stat: Vector<u64>, // the tokens a declaration or a callee's signature makes `'static`
-    pub(package) sc_stores: Vector<StoreVia>, // the walk's stores through reference arguments
-    pub(package) sc_visit: Vector<u64>, // resolve_stores: visited origins (bits)
+    pub(package) sc_tok_a: Vector<u64>,
+    pub(package) sc_tok_b: Vector<u64>,
+    pub(package) sc_tok_r: Vector<u64>,
+    pub(package) sc_tok_c: Vector<u64>,
+    pub(package) sc_stat: Vector<u64>,
+    pub(package) sc_stores: Vector<StoreVia>,
+    pub(package) sc_visit: Vector<u64>,
     pub(package) sc_ties: Vector<u64>,
     pub(package) sc_istores: Vector<StoreVia>,
-    unsafe_cell: DefId, // the prelude's `UnsafeCell`: what a shared reference may write through
-    interior_memo: Map<u64, u64>, // (mod << 32 | decl) -> `interior_mask` (INTERIOR_BUSY while computed)
-    cell_memo: Map<u64, bool>, // (mod << 32 | decl) -> `decl_has_cell` (false while computed)
-    var_memo: Map<u64, u64>, // (mod << 32 | decl) -> 2-bit variance per lifetime+type param (INTERIOR_BUSY while computed)
-    /// The memos the parallel borrow jobs share (null: the arrays above alone).
+    unsafe_cell: DefId,
+    interior_memo: Map<u64, u64>,
+    cell_memo: Map<u64, bool>,
+    var_memo: Map<u64, u64>,
     pub(package) shared: *const SharedMemos,
 }
 
-/// The owns, carries and observes memos the parallel borrow jobs share (`Owner::shared`): per module, a row
-/// of each, of the words a memo of the type ids the stage starts with takes (`memo_words`). An answer is a
-/// pure function of (module, type), so jobs that set one at once write the same bits, by an atomic or; a
-/// type id past its row stays in the job's own memo.
+/// Lock-free 2-bit per-type memo table (`0 = unknown, 1 = false, 2 = true`) shared across parallel
+/// borrowck workers for `owns`, `carries`, and `observes` queries. Buffers are fixed-size after `new`.
 pub(package) struct SharedMemos {
-    gwords: UnsafeCell<Vector<u64>>, // published package-wide types: 3 rows of `gw` words
+    gwords: UnsafeCell<Vector<u64>>,
     gw: usize,
-    words: UnsafeCell<Vector<u64>>, // per-module provisional types: 3 rows of `n[m]` words
-    at: Vector<usize>, // per module, its first provisional row's first word
-    n: Vector<usize>, // per module, the words of a provisional row
+    words: UnsafeCell<Vector<u64>>,
+    at: Vector<usize>,
+    n: Vector<usize>,
 }
 
 extend SharedMemos {
-    /// The shared global rows (published types) and per-module provisional rows of package `p`.
     pub(package) fn new(p: &loader::Package) SharedMemos {
         let nm = p.modules.len();
         let mut gw: usize = 0;
@@ -499,13 +414,13 @@ const fn memo_words_for(a: &Ast, global: bool) usize {
     return (a.pool.len() + 31) / 32;
 }
 
-// The shared word of memo `k` (0 owns, 1 carries, 2 observes) that holds type index `i` (global
-// published id when `global`, else module `mid`'s provisional index), null when out of range.
 @always_inline
 const fn shared_word(sh: *const SharedMemos, k: usize, mid: ModuleId, i: usize, global: bool) *mut u64 {
     if sh == null {
         return null;
     }
+    // Safety: non-null `sh` outlives all workers; `gwords`/`words` have fixed length from `SharedMemos::new`
+    // and index bounds (`i >> 5 < gw` or `s.n[m]`, `k < 3`) keep the returned pointer in bounds.
     let s = unsafe &*sh;
     if global {
         if i >> 5 >= s.gw {
@@ -523,8 +438,6 @@ const fn shared_word(sh: *const SharedMemos, k: usize, mid: ModuleId, i: usize, 
     return unsafe (base + off);
 }
 
-// Read a cache entry of memo `k` (`shared_word` or local `arr`); -1 means uncomputed. Published
-// global types share one row (`slot = 0` locally, `gwords` in `SharedMemos`) across all modules.
 @always_inline
 const fn cache_get(
     arr: &mut Vector<Vector<u64>>,
@@ -541,6 +454,7 @@ const fn cache_get(
     };
     let w = shared_word(sh, k, mid, i, global);
     if w != null {
+        // Safety: `w` is an aligned in-bounds `u64` slot updated only by monotone atomic ORs.
         return (unsafe atomic::load_u64(w, 0) >> (i & 31) as u64 * 2 & 3) as i32 - 1;
     }
     let slot = if global {
@@ -577,6 +491,7 @@ fn cache_set(
         } else {
             1
         };
+        // Safety: `w` is an aligned in-bounds `u64` slot; 2-bit entry transitions monotonically from 0 to 1 or 2.
         let _ = unsafe atomic::or_u64(w, val << (i & 31) as u64 * 2, 0);
         return;
     }
@@ -595,8 +510,6 @@ fn cache_set(
     memo2_set(v, i, r);
 }
 
-/// Bucket `loans` by their place's base local (counting sort): the loans on local `l` are
-/// `flat[start[l]..start[l + 1]]`, in ascending loan id. `cur` is scratch.
 pub(package) fn bucket_loans_by_base(
     b: &ir::CoreBody,
     loans: &Vector<Loan>,
@@ -625,12 +538,10 @@ pub(package) fn bucket_loans_by_base(
     }
 }
 
-// The token of `'static` (see `Owner::lt_tok`).
 const fn static_tok() u64 {
     return 1u64 << 63 | fnv("'static") & 0x7FFFFFFFFFFFFFFF;
 }
 
-// Whether position `k` of classes `cls` has the lifetime token `tk` names (`tc::lt_class_tok`).
 const fn lt_class_hit(cls: &Vector<u8>, k: usize, tk: u64) bool {
     let c = (tk >> 32 & 255) as u8;
     if c == LC_OUTER {
@@ -639,7 +550,6 @@ const fn lt_class_hit(cls: &Vector<u8>, k: usize, tk: u64) bool {
     return cls[k] == c;
 }
 
-// Whether positions `a0..a1` of classes `ca` and `b0..b1` of `cb` share a lifetime group.
 const fn lt_meet(ca: &Vector<u8>, a0: u32, a1: u32, cb: &Vector<u8>, b0: u32, b1: u32) bool {
     for i in a0..a1 {
         for j in b0..b1 {
@@ -651,8 +561,6 @@ const fn lt_meet(ca: &Vector<u8>, a0: u32, a1: u32, cb: &Vector<u8>, b0: u32, b1
     return false;
 }
 
-// Whether positions `s0..s1` of `cls` share a lifetime group with a position `base + k` that
-// `reach[k]` marks.
 const fn lt_meet_where(cls: &Vector<u8>, s0: u32, s1: u32, base: u32, reach: &Vector<bool>) bool {
     for k in 0..reach.len() {
         if reach[k] && lt_meet(cls, s0, s1, cls, base + k as u32, base + k as u32 + 1) {
@@ -662,7 +570,6 @@ const fn lt_meet_where(cls: &Vector<u8>, s0: u32, s1: u32, base: u32, reach: &Ve
     return false;
 }
 
-// Record `sup: sub` in an outlives pair list; an elided or trivial pair says nothing.
 fn rel_push(out: &mut Vector<u64>, sup: u64, sub: u64) {
     if sup != 0 && sub != 0 && sup != sub {
         out.push(sup);
@@ -670,7 +577,6 @@ fn rel_push(out: &mut Vector<u64>, sup: u64, sub: u64) {
     }
 }
 
-// Whether two lifetime-token lists share a token.
 const fn tokens_meet(a: &Vector<u64>, b: &Vector<u64>) bool {
     for x in 0..a.len() {
         if b.contains(&a[x]) {
@@ -680,62 +586,48 @@ const fn tokens_meet(a: &Vector<u64>, b: &Vector<u64>) bool {
     return false;
 }
 
-/// One statement-order walk of a verified body. Reads happen at a statement's entry point, writes,
-/// loan issues, and kills at its exit point, so an assignment's own read never conflicts with the
-/// loan or kill it produces.
 pub(package) struct Gen {
     pub(package) ow: *mut Owner,
     pub(package) b: *const ir::CoreBody,
     pub(package) mf: *const mp::MoveForest,
     pub(package) f: BodyFacts,
-    pub(package) assign_sites: Vector<KillSite>, // every overwrite, paired against loans for kills afterwards
+    pub(package) assign_sites: Vector<KillSite>,
     pub(package) cur_block: u32,
-    pub(package) ghost: Vector<u64>, // the blocks of the contract sites no build runs (`ir::ghost_blocks`)
-    pub(package) in_ghost: bool, // walking one of them: a read moves and uses nothing
-    pub(package) in_caps: bool, // reading closure-capture operands: owned moves record ACC_CAP
-    pub(package) calling: bool, // reading a callee-position operand: calling borrows the env, never moves it
-    pub(package) plain_copy: bool, // reading an RV_USE operand: a `&mut` place copy consumes the binding
-    pub(package) no_drop: bool, // a flow into a closure value that its destruction never reads (`drop_origin`)
-    pub(package) copy_out: bool, // reading a call argument whose value holds no borrow
-    pub(package) loans: bool, // record origins, loans, accesses, subsets, kills and liveness rows (else moves only)
-    pub(package) seen: Vector<u64>, // per-block first-touch words for luse/ldef construction
-    pub(package) stores: Vector<StoreVia>, // stores through reference arguments, resolved after the walk
-    // Invariant ties (`a << 32 | b` origins) between values that share an interior type argument
-    // (`let tx = ch.sender()`), and the stores into such values (`tx.send(x)`), resolved after the walk.
+    pub(package) ghost: Vector<u64>,
+    pub(package) in_ghost: bool,
+    pub(package) in_caps: bool,
+    pub(package) calling: bool,
+    pub(package) plain_copy: bool,
+    pub(package) no_drop: bool,
+    pub(package) copy_out: bool,
+    pub(package) loans: bool,
+    pub(package) seen: Vector<u64>,
+    pub(package) stores: Vector<StoreVia>,
     pub(package) ties: Vector<u64>,
     pub(package) istores: Vector<StoreVia>,
-    // Per origin: the placeholder of the closure capture the origin belongs to when the closure
-    // captures it by reference (its writes land in the enclosing frame's binding), else BF_NONE.
     pub(package) cap_ph: Vector<u32>,
-    pub(package) cap_tags: Vector<CapTag>, // what each closure creation's captures put into the closure value
-    pub(package) ext: NodeId, // the extend of the callee whose signature the type walks read (`unself`)
+    pub(package) cap_tags: Vector<CapTag>,
+    pub(package) ext: NodeId,
     pub(package) ext_mod: ModuleId,
-    pub(package) rel: u64, // the outlives relation of the callee under walk (`Owner::callee_rel`; 0: none)
-    // The statement's flows into a destination behind references: subset index << 8 | the edge
-    // before the store's lift (`flow_into`, read by `store_through`).
+    pub(package) rel: u64,
     pub(package) pre_v: Vector<u64>,
 }
 
-/// One overwrite site for kill pairing: a place, or a whole local from a storage marker.
 pub(package) struct KillSite {
-    pub(package) place: ir::PlaceId, // BF_NONE for a whole-local site
-    pub(package) local: u32, // BF_NONE for a place site
+    pub(package) place: ir::PlaceId,
+    pub(package) local: u32,
     pub(package) point: u32,
 }
 
 extend BodyFacts {
-    /// Facts with no body and no heap storage; `generate_into` fills them.
     pub(package) const fn empty() BodyFacts {
         return BodyFacts {};
     }
 
-    /// Heap bytes kept across bodies (capacity, not length).
     pub(package) const fn scratch_bytes(self: &Self) u64 {
         return (self.block_base.capacity() * sizeof(u32) + self.local_origin.capacity() * sizeof(u32) + self.origin_local.capacity() * sizeof(u32) + self.uni_name.capacity() * sizeof(tok::Span) + self.named.capacity() * sizeof(u64) + self.arg_universal.capacity() * sizeof(u32) + self.ret_origin.capacity() * sizeof(u32) + self.loans.capacity() * sizeof(Loan) + (self.origin_loans.capacity() + self.loan_next.capacity()) * sizeof(u32) + self.subsets.capacity() * sizeof(SubsetAt) + self.accesses.capacity() * sizeof(Access) + self.kills.capacity() * sizeof(KillAt) + self.clashes.capacity() * sizeof(ArgClash) + self.events.capacity() * sizeof(Event) + self.ev_start.capacity() * sizeof(u32) + self.mev.capacity() * sizeof(Event) + self.mev_start.capacity() * sizeof(u32) + self.rep_blk.capacity() * sizeof(bool) + self.easy_blk.capacity() * sizeof(bool) + self.easy_use.capacity() * sizeof(u64) + self.freed.capacity() * sizeof(u32) + self.observed.capacity() * sizeof(bool) + (self.drop_slot.capacity() + self.drop_origin.capacity()) * sizeof(u32) + self.cuts.capacity() * sizeof(u64) + self.luse.capacity() * sizeof(u64) + self.ldef.capacity() * sizeof(u64) + self.drop_uses.capacity() * sizeof(DropUse) + self.dead_free.capacity() * sizeof(u32)) as u64;
     }
 
-    /// Apply destruction `i` (`drop_uses`): when the local may hold a value there (`runs`), its slot
-    /// is used at the point; else its storage-death access observes nothing (`dead_free`).
     pub(package) fn drop_use(self: &mut Self, i: usize, runs: bool) {
         let du = *self.drop_uses.at(i);
         if !runs {
@@ -748,7 +640,6 @@ extend BodyFacts {
         }
     }
 
-    /// Truncate every vector (keeping heap capacity) and clear scalars, for reuse across bodies.
     pub(package) fn reset(self: &mut Self) {
         self.npoints = 0;
         self.nmoves = 0;
@@ -792,14 +683,17 @@ extend BodyFacts {
 
 extend Gen {
     const fn body(self: &Self) &ir::CoreBody {
+        // Safety: `Owner::generate_into` borrows `b`, `mf`, and `ow` for the lifetime of `Gen`.
         return unsafe &*self.b;
     }
 
     const fn forest(self: &Self) &mp::MoveForest {
+        // Safety: `Owner::generate_into` borrows `mf` for the lifetime of `Gen`.
         return unsafe &*self.mf;
     }
 
     const fn owner(self: &Self) &mut Owner {
+        // Safety: `Owner::generate_into` holds exclusive `&mut Owner` for the lifetime of `Gen`.
         return unsafe &mut *self.ow;
     }
 
@@ -821,8 +715,6 @@ extend Gen {
         return self.f.block_base[blk as usize] + self.body().block_ref(blk).stmt_len * 2;
     }
 
-    // The name of lifetime node `lt` of module `m`, empty when elided: absent or `'_`, which
-    // names a fresh lifetime at each occurrence.
     fn lt_name(self: &Self, m: ModuleId, lt: NodeId) tok::Span {
         if lt == NODE_NONE {
             return tok::Span::empty();
@@ -837,7 +729,6 @@ extend Gen {
         return n.as_data.name.text;
     }
 
-    // The declared lifetime on a parameter/return slot's outermost reference type, or empty.
     fn slot_lifetime(self: &Self, m: ModuleId, slot: NodeId) tok::Span {
         if slot == NODE_NONE {
             return tok::Span::empty();
@@ -858,9 +749,6 @@ extend Gen {
         return s.slice(a.start as usize, a.end as usize) == s.slice(bsp.start as usize, bsp.end as usize);
     }
 
-    // Append to `out` the lifetime names the function types inside type node `tyn` (module `m`) fix:
-    // those a position names that no enclosing function type's `for<..>` (`binders`) binds,
-    // `'static` aside.
     fn fn_type_names(
         self: &Self,
         m: ModuleId,
@@ -922,7 +810,6 @@ extend Gen {
         }
     }
 
-    // The universal origin for declared name `nm` (empty = always fresh), created on first use.
     fn universal_for(self: &mut Self, nm: tok::Span) u32 {
         if nm.end > nm.start {
             for i in 1..self.f.nuniversal {
@@ -943,7 +830,6 @@ extend Gen {
         if !self.loans {
             return;
         }
-        // origin 0 = 'static.
         self.f.norigins = 1;
         self.f.nuniversal = 1;
         self.f.origin_local.push(BF_NONE);
@@ -962,7 +848,6 @@ extend Gen {
         for _l in 0..nlocals {
             self.f.arg_universal.push(BF_NONE);
         }
-        // Universal placeholders for borrow-carrying arguments, keyed by declared name.
         for i in 0..nargs {
             let l = (nrets + i) as usize;
             if l >= nlocals {
@@ -980,7 +865,6 @@ extend Gen {
             let u = self.universal_for(nm);
             self.f.arg_universal.set(l, u);
         }
-        // Return-slot placeholders.
         for r in 0..nrets {
             let lty = self.body().local(r).ty;
             if !self.owner().carries(bmod, lty) {
@@ -995,8 +879,6 @@ extend Gen {
             let u = self.universal_for(nm);
             self.f.ret_origin.push(u);
         }
-        // The placeholders of the enclosing function's lifetimes a local's function type names
-        // (local, placeholder pairs in `fnames`), before the first inference origin.
         let mut fnames = Vector::<u32>::new();
         let mut names = Vector::<tok::Span>::new();
         let mut binders = Vector::<NodeId>::new();
@@ -1021,7 +903,6 @@ extend Gen {
                 fnames.push(self.universal_for(names[k]));
             }
         }
-        // Inference origins: one per borrow-carrying local.
         for l in 0..nlocals {
             let ld = self.body().local(l as u32);
             if ld.storage == ir::LS_STATIC_REF {
@@ -1030,8 +911,6 @@ extend Gen {
                 continue;
             }
             let mut o = BF_NONE;
-            // Untyped temps are multi-return call destinations; assume they carry so argument
-            // borrows flow through the destructure into the bindings.
             let lcar = self.owner().carries(bmod, ld.ty);
             if lcar || ld.ty == TYPE_NONE && ld.storage == ir::LS_TEMP {
                 o = self.f.norigins;
@@ -1043,9 +922,6 @@ extend Gen {
             );
             self.f.local_origin.push(o);
         }
-        // A closure local whose destruction observes stored borrows gets a drop origin: what its
-        // owned captures hold, live where it is destroyed, while what it only refers to (a capture
-        // taken by reference) ends at its last use, as Rust drops a closure's fields.
         self.f.nlive = nlocals as u32;
         for l in 0..nlocals {
             let mut d = BF_NONE;
@@ -1065,16 +941,12 @@ extend Gen {
             }
             self.f.drop_origin.push(d);
         }
-        // A local annotated with a function type naming the enclosing function's lifetimes holds
-        // them: a call through it stores its arguments there (`sig_call`).
         for k in 0..fnames.len() / 2 {
             let o = self.f.local_origin[fnames[2 * k] as usize];
             if o != BF_NONE {
                 self.f.subsets.push(SubsetAt { from: fnames[2 * k + 1], to: o, point: 0, delta: SD_KEEP });
             }
         }
-        // Loans arriving through arguments: placeholder flows into the argument's own origin. A
-        // mutable-reference argument also flows back out (stores through it reach the caller).
         for l in 0..nlocals {
             if self.f.arg_universal[l] == BF_NONE || self.f.local_origin[l] == BF_NONE {
                 continue;
@@ -1082,12 +954,7 @@ extend Gen {
             self.f.subsets.push(
                 SubsetAt { from: self.f.arg_universal[l], to: self.f.local_origin[l], point: 0, delta: SD_KEEP },
             );
-            // No omnipresent backflow edge in this direction: a store through the argument (a
-            // call's, an assignment's) flows into the placeholder at the store (`resolve_stores`).
         }
-        // A closure's capture taken by `&mut` is the enclosing frame's binding, and one it holds by
-        // value lives in the closure value across calls: what the body stores into either lands in
-        // storage that outlives the call (`subset_d`, `push_loan`).
         if fnode != NODE_NONE && self.owner().ast_of(bmod).at_const(fnode).kind == NodeKind::NODE_CLOSURE {
             let mut ncaps: u32 = 0;
             let mut ref_caps: u64 = 0;
@@ -1122,8 +989,6 @@ extend Gen {
         return self.f.local_origin[self.place_of(p).base as usize];
     }
 
-    // The kind of type `ty` (module `m`) as an argument: a borrowed `dyn` (`&dyn I`, `&mut dyn I`)
-    // is a reference, passed as it is, never autoref'd.
     const fn ref_kind(self: &Self, m: ModuleId, ty: TypeId) TypeKind {
         let y = self.owner().ast_of(m).type_at(ty);
         if y.kind == TypeKind::TYPE_DYN && y.qualifier != TypeQualifier::TYPE_QUAL_NONE as u8 {
@@ -1132,9 +997,6 @@ extend Gen {
         return y.kind;
     }
 
-    // A place rooted in or reached through a raw pointer belongs to the unsafe world: accesses are
-    // recorded, but no tracked loan ever forms on it. A raw pointer's only projections reach its
-    // pointee: a dereference, or an index (`p[i]`, as `*(p + i)`).
     const fn behind_raw(self: &Self, pid: ir::PlaceId) bool {
         let pl = self.place_of(pid);
         let a = self.owner().ast_of(self.body().module);
@@ -1152,8 +1014,6 @@ extend Gen {
         return false;
     }
 
-    // Is `ty` (the body's pool) a view value: a `[]T`, a `[]mut T` or a `str`? Its elements are the
-    // storage it borrows, not its own.
     const fn view_ty(self: &Self, ty: TypeId) bool {
         if ty == TYPE_NONE {
             return false;
@@ -1170,8 +1030,6 @@ extend Gen {
         return it.module == self.owner().slice.module && it.decl == self.owner().slice.node || it.module == self.owner().slice_mut.module && it.decl == self.owner().slice_mut.node;
     }
 
-    // The reference levels place `p` passes on the way to its storage: each dereference, and each
-    // index into a view value (`s[i]` of a `[]T` is the viewed storage, as `(*r)[i]` is).
     const fn ref_steps(self: &Self, p: ir::PlaceId) u32 {
         let pl = self.place_of(p);
         let mut prev = self.body().local(pl.base).ty;
@@ -1188,18 +1046,14 @@ extend Gen {
         return n;
     }
 
-    // Does place `p` reach storage through a reference or a view (`ref_steps`)?
     const fn behind(self: &Self, p: ir::PlaceId) bool {
         return self.ref_steps(p) != 0;
     }
 
-    // Is the place's value a `[]mut T` view: an argument of it hands the callee its elements to write,
-    // as a `&mut` does?
     const fn mut_view_place(self: &Self, pid: ir::PlaceId) bool {
         return self.mut_view_ty(self.place_of(pid).ty);
     }
 
-    // Is `ty` (the body's pool) a `[]mut T` view?
     const fn mut_view_ty(self: &Self, ty: TypeId) bool {
         let a = self.owner().ast_of(self.body().module);
         if ty == TYPE_NONE || a.type_at(ty).kind != TypeKind::TYPE_INSTANCE {
@@ -1209,8 +1063,6 @@ extend Gen {
         return it.decl == self.owner().slice_mut.node && it.module == self.owner().slice_mut.module;
     }
 
-    // Is the place's value a `&mut` reference (the only reference whose pointee a reborrow can
-    // conflict over)?
     const fn mut_ref_place(self: &Self, pid: ir::PlaceId) bool {
         let ty = self.place_of(pid).ty;
         if ty == TYPE_NONE {
@@ -1220,9 +1072,6 @@ extend Gen {
         return y.kind == TypeKind::TYPE_REFERENCE && y.qualifier == TypeQualifier::TYPE_QUAL_MUT as u8;
     }
 
-    // True when the place derefs a SHARED reference on the way: a `&mut` of such a place is the
-    // language's unsafe interior-mutability escape (type checking already demanded the `unsafe`),
-    // so no loan tracks it: exactly like a raw-pointer base.
     fn shared_deref(self: &Self, p: ir::PlaceId) bool {
         let pl = self.place_of(p);
         let mut prev = self.body().local(pl.base).ty;
@@ -1260,13 +1109,11 @@ extend Gen {
         let base = self.cur_block as usize * self.f.lwords as usize;
         self.f.ldef.set(base + w, self.f.ldef[base + w] | bit);
         self.seen.set(w, self.seen[w] | bit);
-        // A new value of a closure local ends the destruction its drop origin stands for.
         if l as usize < self.f.drop_slot.len() && self.f.drop_slot[l as usize] != BF_NONE {
             self.live_def(self.f.drop_slot[l as usize]);
         }
     }
 
-    // Record a new loan (not yet activated) as its origin's newest.
     fn push_loan(
         self: &mut Self,
         pin: bool,
@@ -1285,10 +1132,8 @@ extend Gen {
         self.f.loan_next.push(self.f.origin_loans[o]);
         self.f.origin_loans.set(o, self.f.loans.len() as u32);
         if o < self.cap_ph.len() && self.cap_ph[o] != BF_NONE {
-            // Issued into a `&mut` capture: the enclosing frame's binding holds it.
             self.f.subsets.push(SubsetAt { from: origin, to: self.cap_ph[o], point: issued_at, delta: SD_KEEP });
         }
-        // Issued into a closure value: its destruction reads it unless the value only refers to it.
         let d = self.drop_of(origin);
         if d != BF_NONE && !self.no_drop {
             self.push_loan(pin, deref, level, place, kind, d, issued_at, span);
@@ -1309,8 +1154,6 @@ extend Gen {
         );
     }
 
-    // A view of type `vty` read out of place `pl` pins the container when the view carries borrows,
-    // the container does not, and the frame owns the container (no raw base, no deref on the way).
     fn pin_view(self: &mut Self, pl: ir::PlaceId, vty: TypeId, dor: u32, level: u8, exit: u32, sp: tok::Span) {
         let bty = self.body().local(self.place_of(pl).base).ty;
         let m = self.body().module;
@@ -1322,12 +1165,10 @@ extend Gen {
         }
     }
 
-    // The reference level a value stored into place `p` sits at in its local's origin.
     const fn store_level(self: &Self, p: ir::PlaceId) u8 {
         return sd_level(self.store_edge(p), 0) as u8;
     }
 
-    // The newest loan of origin `o` (BF_NONE: none, or `o` is BF_NONE).
     const fn origin_first_loan(self: &Self, o: u32) u32 {
         if o as usize >= self.f.origin_loans.len() {
             return BF_NONE;
@@ -1352,8 +1193,6 @@ extend Gen {
         }
     }
 
-    // A flow of value edge `v` stored into place `dst` (origin `to`): the edge takes the store's lift,
-    // and a store behind references records `v` for `store_through`, which the lift would hide.
     fn flow_into(self: &mut Self, from: u32, to: u32, point: u32, v: u8, dst: ir::PlaceId) {
         let k = self.f.subsets.len();
         self.subset_d(from, to, point, sd_then(v, self.store_edge(dst)));
@@ -1371,8 +1210,6 @@ extend Gen {
             return;
         }
         self.f.subsets.push(SubsetAt { from: from, to: to, point: point, delta: delta });
-        // What flows into a closure value reaches its destruction too, unless its creation says the
-        // value only refers to it (`no_drop`); from another one, what reaches that one's.
         let dt = self.drop_of(to);
         if dt != BF_NONE && !self.no_drop {
             let df = self.drop_of(from);
@@ -1394,7 +1231,6 @@ extend Gen {
         }
     }
 
-    // Whether `t` (this body's module) is a closure's type.
     const fn closure_ty(self: &Self, t: TypeId) bool {
         let y = *self.owner().ast_of(self.body().module).type_at(t);
         return y.kind == TypeKind::TYPE_FUNCTION && !y.fn_sig() && self.owner().ast_of(y.module).at_const(
@@ -1402,7 +1238,6 @@ extend Gen {
         ).kind == NodeKind::NODE_CLOSURE;
     }
 
-    // The drop origin of the closure local origin `o` belongs to, or BF_NONE.
     const fn drop_of(self: &Self, o: u32) u32 {
         let l = self.f.origin_local[o as usize];
         if l == BF_NONE || l as usize >= self.f.drop_origin.len() {
@@ -1411,10 +1246,6 @@ extend Gen {
         return self.f.drop_origin[l as usize];
     }
 
-    // A store of origin `from` through an argument of origin `via`: into a frame-owned container
-    // at once, else into the storage the reference reaches once the body's facts exist. `through`:
-    // the container may store the value on through its own references (`member_bounds`).
-    // `more`: the `&mut` levels past the container the store goes on through (`store_more`).
     fn store(self: &mut Self, from: u32, via: u32, owned: bool, point: u32, e: u8, te: u8, through: bool, more: u8) {
         if owned {
             self.subset_d(from, via, point, sd_then(e, te));
@@ -1423,7 +1254,6 @@ extend Gen {
                 self.stores.push(StoreVia::plain(from, via, point, e, te, false, 0));
             }
             if more != 0 {
-                // The frame's container is the first level: what its references reach takes the rest.
                 let te2 = sd_lift(more - 1);
                 self.stores.push(StoreVia::plain(from, via, point, e, te2, false, more - 1));
             }
@@ -1432,8 +1262,6 @@ extend Gen {
         }
     }
 
-    // The tokens of the type arguments type node `tn` (module `cm`) keeps interior (`interior_mask`):
-    // what a shared reference to such a value can store.
     fn interior_tokens(self: &mut Self, cm: ModuleId, tn0: NodeId, out: &mut Vector<u64>) {
         if tn0 == NODE_NONE {
             return;
@@ -1465,7 +1293,6 @@ extend Gen {
         }
     }
 
-    // The pointee of reference type node `tn` (module `cm`), else `tn`.
     const fn pointee_node(self: &Self, cm: ModuleId, tn: NodeId) NodeId {
         let pn = self.owner().ast_of(cm).at_const(tn);
         if pn.is_ref_type() {
@@ -1474,8 +1301,6 @@ extend Gen {
         return tn;
     }
 
-    // The `&mut` levels of pointee type `tn` (module `cm`) a store of a value with tokens `itok` passes
-    // through: `&'b mut &'a T` takes an `'a` value one level down.
     fn store_more(self: &mut Self, cm: ModuleId, tn: NodeId, itok: &Vector<u64>) u8 {
         let mut n: u8 = 0;
         let mut cur = tn;
@@ -1497,12 +1322,6 @@ extend Gen {
         return n;
     }
 
-    // An assignment through a reference (`place` dereferences on the way) of a value that can hold
-    // a borrow stores the value into the storage the reference reaches: each edge the statement
-    // added into the reference's origin since `mark` becomes a store, and so does a value the
-    // statement reads from the reference's own local (`*p.x = p.y`), which adds no edge. The value
-    // lands in the reached storage at its own level when the place dereferences once, else behind a
-    // reference.
     fn store_through(self: &mut Self, s: &ir::Statement, mark: usize, entry: u32) {
         let place = s.place;
         if !self.loans || !self.behind(place) || self.behind_raw(place) || !self.owner().carries(
@@ -1523,7 +1342,6 @@ extend Gen {
         for k in mark..self.f.subsets.len() {
             let sb = *self.f.subsets.at(k);
             if sb.to == dor && sb.from != dor {
-                // The edge lifted the value behind the references; the store keeps its own level.
                 let mut e = sd_unlift(sb.delta, derefs);
                 for j in 0..self.pre_v.len() {
                     if (self.pre_v[j] >> 8) as usize == k {
@@ -1560,7 +1378,6 @@ extend Gen {
         }
     }
 
-    // The struct or enum a value of type `ty` (the body's pool) is, or an instance of; NODE_NONE else.
     fn agg_decl(self: &Self, ty: TypeId) DefId {
         if ty == TYPE_NONE {
             return DefId { module: 0, node: NODE_NONE };
@@ -1577,11 +1394,6 @@ extend Gen {
         return DefId { module: 0, node: NODE_NONE };
     }
 
-    // What a value stored into a member of type node `ftn` of struct or enum `d` must outlive besides
-    // its container: MB_STATIC when the type names `'static` or a lifetime `d` bounds by it (`struct
-    // S<'a: 'static>`), MB_THROUGH when it names a lifetime `d` declares to outlive another of its own
-    // (`struct S<'a, 'b: 'a>`): the container's code (its `Free`) may store the value on through the
-    // container's references.
     fn member_bounds(self: &mut Self, d: DefId, ftn: NodeId) u8 {
         let rel = self.owner().decl_rel(d);
         let mut stat = replace(&mut self.owner().sc_stat, Vector::<u64>::new());
@@ -1601,8 +1413,6 @@ extend Gen {
         return r;
     }
 
-    // The `member_bounds` of every member place `pid`'s path selects (a struct field, or a variant's
-    // payload element after its downcast).
     fn place_bounds(self: &mut Self, pid: ir::PlaceId) u8 {
         let pl = self.place_of(pid);
         let mut prev = self.body().local(pl.base).ty;
@@ -1633,8 +1443,6 @@ extend Gen {
         return r;
     }
 
-    // The type node of a member of struct `d` (field decl `field`, else positional member `idx`), or of
-    // payload element `idx` of variant `var` of enum `d`; NODE_NONE when the member is not found.
     fn member_type_node(self: &Self, d: DefId, var: NodeId, idx: u32, field: NodeId) NodeId {
         if d.node == NODE_NONE {
             return NODE_NONE;
@@ -1662,16 +1470,11 @@ extend Gen {
         return e;
     }
 
-    // Does a value of type `ty` store what it holds on through its own references: a struct or enum
-    // declaring one of its lifetimes to outlive another (see `member_bounds`)?
     fn type_through(self: &mut Self, ty: TypeId) bool {
         let d = self.agg_decl(ty);
         return d.node != NODE_NONE && self.owner().rel_sup_any(self.owner().decl_rel(d));
     }
 
-    // Member `i` of aggregate `rv` takes the value of place `vp` (origin `aor`) into destination `dst`
-    // (origin `dor`): a member `member_bounds` marks sends it into `'static`, or on through the
-    // aggregate's references.
     fn member_value(
         self: &mut Self,
         rv: &ir::Rvalue,
@@ -1711,10 +1514,6 @@ extend Gen {
         }
     }
 
-    // A store into a member `place_bounds` marks: the stored value (each edge the statement added into
-    // the destination's origin since `mark`) flows into `'static` (MB_STATIC) and, into a frame-owned
-    // container, on through the container's references (MB_THROUGH; `store_through` marks a store
-    // through a reference).
     fn member_store(self: &mut Self, s: &ir::Statement, mark: usize) {
         if !self.loans || mark == self.f.subsets.len() {
             return;
@@ -1742,21 +1541,11 @@ extend Gen {
         }
     }
 
-    // Resolve each store through a reference to the storage the reference reaches. An origin
-    // reaches the place of each of its loans (through a reborrow's reference, what that reference
-    // reaches) and what each of its KEEP sources (copies, reborrows) reaches; an argument
-    // placeholder is caller storage. Flow-insensitive, like NLL's outlives constraints: a
-    // reference that may reach several containers stores into each. An origin that reaches
-    // nothing known takes the store behind its own reference level.
-    // A store into a value with an interior type argument lands in every value tied to it
-    // (`ties`), flow-insensitively: the sender, the channel and the receiver share one buffer.
     fn resolve_interior(self: &mut Self) {
         if self.istores.len() == 0 || self.ties.len() == 0 {
             return;
         }
         let no = self.f.norigins as usize;
-        // Copies between values of interior types carry the tie: `let tx = ch.sender()` copies the
-        // result into `tx`.
         let nt = self.ties.len();
         for k in 0..self.f.subsets.len() {
             let e = *self.f.subsets.at(k);
@@ -1773,7 +1562,6 @@ extend Gen {
             stack.truncate(0);
             seen.set(st.via as usize, true);
             stack.push(st.via);
-            // Each origin is pushed at most once.
             while stack.len() != 0 {
                 let x = stack[stack.len() - 1];
                 stack.truncate(stack.len() - 1);
@@ -1798,14 +1586,12 @@ extend Gen {
         self.ties.truncate(nt);
     }
 
-    // A store into origin `via` of a value with an interior type also lands in the values tied to it.
     fn interior_store(self: &mut Self, from: u32, via: u32, point: u32, e: u8, te: u8) {
         if self.interior_origin(via) {
             self.istores.push(StoreVia::plain(from, via, point, e, te, false, 0));
         }
     }
 
-    // Does origin `o` belong to a local whose type keeps a type argument interior (`interior_mask`)?
     fn interior_origin(self: &mut Self, o: u32) bool {
         if o >= self.f.norigins {
             return false;
@@ -1818,8 +1604,6 @@ extend Gen {
         return d.node != NODE_NONE && self.owner().interior_mask(d.module, d.node, 0) != 0;
     }
 
-    // Whether store `st` through a closure passes over loan `l`, or the copy edge from `from` into
-    // `to` (`l` BF_NONE): one a capture outside `st.caps` put into the closure value.
     const fn cap_skip(self: &Self, st: &StoreVia, l: u32, from: u32, to: u32) bool {
         if st.cnode == NODE_NONE {
             return false;
@@ -1840,8 +1624,6 @@ extend Gen {
         }
         let no = self.f.norigins as usize;
         let nsub = self.f.subsets.len();
-        // KEEP sources per origin, by counting sort on the target (only the walk's subsets: the
-        // resolved edges appended below are no sources).
         let mut start = replace(&mut self.owner().sc_lb_start, Vector::<u32>::new());
         let mut flat = replace(&mut self.owner().sc_lb_flat, Vector::<u32>::new());
         let mut stack = replace(&mut self.owner().sc_curp, Vector::<u32>::new());
@@ -1869,9 +1651,6 @@ extend Gen {
             }
         }
         let vw = (no + 63) / 64;
-        // A store reaching a container that stores on through its references (MB_THROUGH, `inner`)
-        // continues from that container's origin: the walk's stores (the first `ns`) append at most
-        // one continuation per loan they reach, and a continuation appends none.
         let mut si: usize = 0;
         while si < self.stores.len() {
             let st = *self.stores.at(si);
@@ -1881,7 +1660,6 @@ extend Gen {
             stack.truncate(0);
             stack.push(st.via);
             bits::bit_set(&mut visit, st.via);
-            // Each origin is pushed at most once.
             while stack.len() != 0 {
                 let x = stack[stack.len() - 1];
                 stack.truncate(stack.len() - 1);
@@ -1902,8 +1680,6 @@ extend Gen {
                         } else {
                             self.subset_d(st.from, ob, st.point, sd_then(st.e, st.te));
                             self.interior_store(st.from, ob, st.point, st.e, st.te);
-                            // A view's elements are the storage it borrows: a store reaching a borrow
-                            // of the view itself (`index_mut(&mut s, i)`) lands there too.
                             if self.view_ty(self.place_of(lo.place).ty) && !bits::bit_get(&visit, ob) {
                                 bits::bit_set(&mut visit, ob);
                                 stack.push(ob);
@@ -1917,9 +1693,6 @@ extend Gen {
                                     StoreVia::with_cap(st.from, ob, st.point, st.e, st.te, false, 0, st.cnode, st.caps),
                                 );
                             }
-                            // A store through more reference levels goes on from what this container
-                            // refers to. Past the bound the value must be 'static: over-rejection,
-                            // never a lost store.
                             if st.more != 0 {
                                 if self.stores.len() < ns * 4 + self.f.loans.len() + 64 {
                                     let te2 = sd_lift(st.more - 1);
@@ -1968,18 +1741,14 @@ extend Gen {
         self.owner().sc_visit = visit;
     }
 
-    // The edge a read of place `p` takes: a value read from behind a reference leaves the
-    // reference's own loans behind.
     const fn place_edge(self: &Self, p: ir::PlaceId) u8 {
         return sd_sink(self.ref_steps(p));
     }
 
-    // The edge a value stored into place `p` takes: a store through references lands behind each.
     const fn store_edge(self: &Self, p: ir::PlaceId) u8 {
         return sd_lift(self.ref_steps(p));
     }
 
-    // A value read of a place: liveness, init/move event, and the matching access.
     @always_inline
     fn op_read(self: &mut Self, opid: ir::OperandId, point: u32, sp: tok::Span) {
         let op = self.body().operand(opid);
@@ -1988,8 +1757,6 @@ extend Gen {
         }
         let pl = self.place_of(op.data);
         self.live_use(pl.base);
-        // A closure value read whole passes its destruction on (a move or a copy into another
-        // closure local): its drop origin stays live to here.
         if self.loans && pl.proj_len == 0 && self.f.drop_slot[pl.base as usize] != BF_NONE {
             self.live_use(self.f.drop_slot[pl.base as usize]);
         }
@@ -2000,9 +1767,6 @@ extend Gen {
         }
         let owned = self.owner().owns(self.body().owner, self.body().module, pl.ty) && !self.calling;
         if owned {
-            // A move THROUGH a reference has no full path: it lands on the nearest tracked
-            // ancestor (the cut), so overwrite guards learn the maybe-moved state AND the drop
-            // rewriter can clear the guard flag at this point.
             let mut mpath = path;
             if mpath == mp::MP_NONE {
                 mpath = self.forest().place_cut[op.data as usize];
@@ -2012,7 +1776,6 @@ extend Gen {
                 let ek = if mpath == path {
                     EV_MOVE
                 } else {
-                    // Through-a-reference: invisible to the checker, real to drops.
                     EV_MOVE_CUT
                 };
                 self.push_ev(ek, mpath, point, sp);
@@ -2020,8 +1783,6 @@ extend Gen {
                 return;
             }
         }
-        // A plain copy of a `&mut` or `[]mut T` place consumes the binding (exclusivity); passing
-        // one to a call reborrows instead, so only stored operands take this branch.
         if self.plain_copy && path != mp::MP_NONE && (self.mut_ref_place(op.data) || self.mut_view_place(op.data)) {
             self.push_ev(EV_MOVE, path, point, sp);
             self.access(op.data, BF_NONE, ACC_MOVE, point, sp);
@@ -2037,9 +1798,6 @@ extend Gen {
         self.access(op.data, BF_NONE, ACC_READ, point, sp);
     }
 
-    // A write of a place: liveness def, init event, write access, and a kill site. A whole-local
-    // write of an origin-carrying value is a REBIND: earlier flows through that origin end here
-    // (the solver's cut), which is what lets `r = p; return r` stop implicating the old borrow.
     fn write_place(self: &mut Self, pid: ir::PlaceId, point: u32, sp: tok::Span) {
         let pl = self.place_of(pid);
         if pl.proj_len == 0 {
@@ -2055,8 +1813,6 @@ extend Gen {
         if path != mp::MP_NONE {
             self.push_ev(EV_ASSIGN, path, point, sp);
         } else {
-            // Writing through a dereference READS the pointer: a moved `&mut` used as a store
-            // target must still be a use-after-move.
             let upath = self.forest().place_cut[pid as usize];
             if upath != mp::MP_NONE && pl.proj_len != 0 {
                 self.push_ev(EV_USE, upath, point - 1, sp);
@@ -2078,9 +1834,6 @@ extend Gen {
         }
     }
 
-    // The function-pointer type of callee operand `op` when it names lifetimes (`TyInstance.lts`):
-    // a function pointer's, a `dyn fn`'s signature, a generic parameter's `fn(..)` bound; else
-    // TYPE_NONE.
     fn value_sig(self: &Self, op: u32, ckey: &mut u64) TypeId {
         let a = self.owner().ast_of(self.body().module);
         let y = *a.type_at(self.body().operand(op).ty);
@@ -2108,8 +1861,6 @@ extend Gen {
         return sig;
     }
 
-    // The (sup, sub) token pairs the arguments of the call at `sp` make the callee's lifetimes
-    // outlive (`Ast::call_lts`), into `out`.
     fn call_lt_pairs(self: &Self, sp: tok::Span, out: &mut Vector<u64>) {
         let a = self.owner().ast_of(self.body().module);
         if a.call_lts.len() == 0 {
@@ -2131,9 +1882,6 @@ extend Gen {
         }
     }
 
-    // Apply to the classes `cls` of a call through a function value at `sp` what its arguments make
-    // the value's lifetimes outlive (`lt_class_tok` tokens): `'static` makes their positions
-    // `'static`; another of them, one lifetime with it.
     fn call_lt_classes(self: &Self, sp: tok::Span, cls: &mut Vector<u8>) {
         let mut ext = Vector::<u64>::new();
         self.call_lt_pairs(sp, &mut ext);
@@ -2162,11 +1910,6 @@ extend Gen {
         }
     }
 
-    // A call `t` through a function value of type `sig`, which names lifetimes: the result borrows
-    // from the callee value and from each argument at a position whose lifetime a result position
-    // has; an argument at a `'static` position flows into `'static`; an argument sharing a lifetime
-    // with what a `&mut` argument points at (or the interior of what a shared one points at) is
-    // stored there.
     fn sig_call(self: &mut Self, t: &ir::Terminator, sig: TypeId, ckey: u64, entry: u32) {
         let bm = self.body().module;
         let sy = *self.owner().ast_of(bm).type_at(sig);
@@ -2181,7 +1924,6 @@ extend Gen {
             &mut nres,
             &mut loader::Invariant {},
         );
-        // A closure's classes (`Owner::gen_cls`), which its function type may not hold.
         switch self.owner().gen_cls.get(&ckey) {
             Some(r) => {
                 let st = (*r >> 16) as usize;
@@ -2193,7 +1935,6 @@ extend Gen {
         }
         self.call_lt_classes(t.span, &mut cls);
         let np = self.owner().ast_of(bm).sig_len(&sy, false).min(t.args_len);
-        // Parameter `i`'s positions are `at[i]..at[i + 1]`.
         let mut at = Vector::<u32>::new();
         let mut p = nres;
         for i in 0..np {
@@ -2212,7 +1953,6 @@ extend Gen {
                     self.subset_d(self.origin_of_place(cop.data), dor, entry, SD_KEEP_SAT);
                 }
             }
-            // The classes give no reference depths: what lies behind a reference saturates.
             for i in 0..np {
                 let oi = self.body().operand(self.body().oper_arg((t.args_start + i) as usize));
                 if (oi.kind == ir::OP_COPY || oi.kind == ir::OP_MOVE) && lt_meet(
@@ -2237,8 +1977,6 @@ extend Gen {
             }
             let s0 = at[i as usize];
             let s1 = at[i as usize + 1];
-            // A `'static` position: the whole argument when no reference of the parameter holds it,
-            // else what lies behind the argument.
             let mut st = false;
             let mut whole = false;
             for k in s0..s1 {
@@ -2252,10 +1990,6 @@ extend Gen {
                 self.subset_d(self.origin_of_place(oi.data), 0, entry, sd_then(self.place_edge(oi.data), e));
             }
         }
-        // An argument at a lifetime fixed outside the type is stored where the callee value keeps
-        // that lifetime: the captures of a closure its body stores the parameter into
-        // (`Owner::cap_reach`; every capture before its body is checked), or the caller storage a
-        // parameter's type names.
         let cop = if t.a != ir::IR_NONE {
             self.body().operand(t.a)
         } else {
@@ -2287,13 +2021,11 @@ extend Gen {
                 if aor == BF_NONE || !outer {
                     continue;
                 }
-                // The argument's own reference is stored only when its lifetime is the fixed one.
                 let mut e = self.place_edge(oi.data);
                 let pk = self.owner().ast_of(bm).type_at(self.owner().ast_of(bm).sig_at(&sy, false, i)).kind;
                 if (pk == TypeKind::TYPE_REFERENCE || pk == TypeKind::TYPE_SLICE) && cls[s0 as usize] < LC_OUTER {
                     e = sd_then(e, SD_DEREF);
                 }
-                // Where the callee value keeps the argument, at a depth its type does not give.
                 if cnode == NODE_NONE {
                     self.store(aor, tor, false, entry, e, SD_SAT, true, 0);
                     continue;
@@ -2307,7 +2039,6 @@ extend Gen {
                     continue;
                 }
                 self.stores.push(StoreVia::with_cap(aor, tor, entry, e, SD_SAT, true, 0, cnode, caps));
-                // A capture the closure owns holds the argument in the closure value itself.
                 if (caps & self.owned_caps(ckey)) == 0 {
                     continue;
                 }
@@ -2324,8 +2055,6 @@ extend Gen {
             if py.kind != TypeKind::TYPE_REFERENCE {
                 continue;
             }
-            // The positions a store through argument `j` reaches: behind a `&mut`, or in the
-            // interior arguments of what a shared reference points at.
             let mut reach = Vector::<bool>::new();
             reach.push(false);
             if py.qualifier == TypeQualifier::TYPE_QUAL_MUT as u8 {
@@ -2374,14 +2103,11 @@ extend Gen {
                 if aor == BF_NONE || !lt_meet_where(&cls, s0, s1, at[j as usize], &reach) {
                     continue;
                 }
-                // The argument's own reference is stored only when its lifetime is one reached.
                 let mut e = self.place_edge(oi.data);
                 let it = self.owner().ast_of(bm).type_at(self.owner().ast_of(bm).sig_at(&sy, false, i)).kind;
                 if it == TypeKind::TYPE_REFERENCE && !lt_meet_where(&cls, s0, s0 + 1, at[j as usize], &reach) {
                     e = sd_then(e, SD_DEREF);
                 }
-                // A store reaching a position behind a reference within the pointee lands there, at
-                // a depth the classes do not give.
                 let mut te = SD_KEEP;
                 for k in 0..behind.len() {
                     let pk = at[j as usize] + 1 + k as u32;
@@ -2402,8 +2128,6 @@ extend Gen {
         }
     }
 
-    // The captures closure `ckey` (mod << 32 | node) holds by value and owns: a store into one stays
-    // in the closure value.
     fn owned_caps(self: &mut Self, ckey: u64) u64 {
         let m = (ckey >> 32) as ModuleId;
         let c = (ckey & 0xFFFFFFFFu64) as NodeId;
@@ -2422,8 +2146,6 @@ extend Gen {
         return r;
     }
 
-    // The `&mut` levels past pointee `pt` (whose positions start at `p0` of `cls`) a store of an
-    // argument with positions `s0..s1` passes through: `&mut &'a T` takes an `'a` value one level down.
     fn sig_store_more(self: &Self, cls: &Vector<u8>, p0: u32, pt0: TypeId, s0: u32, s1: u32) u8 {
         let bm = self.body().module;
         let mut n: u8 = 0;
@@ -2445,8 +2167,6 @@ extend Gen {
         return n;
     }
 
-    // Mark in `reach` (one entry per position of the reference's own, then of pointee `pt`) the
-    // positions of `pt`'s interior arguments: those its declaration keeps behind an `UnsafeCell`.
     fn interior_reach(self: &mut Self, pt: TypeId, reach: &mut Vector<bool>) {
         let bm = self.body().module;
         let y = *self.owner().ast_of(bm).type_at(pt);
@@ -2458,7 +2178,6 @@ extend Gen {
         }
         let it = *self.owner().ast_of(bm).instance(y.as_data.inst);
         let mask = self.owner().interior_mask(it.module, it.decl, 0);
-        // The declaration's own lifetimes: reachable where it keeps anything behind an `UnsafeCell`.
         for _ in 0..self.owner().p().decl_nlt(self.owner().ast_of(bm), it.module, it.decl) {
             reach.push(mask != 0);
         }
@@ -2470,8 +2189,6 @@ extend Gen {
         }
     }
 
-    // Terminator `t0`, a call through a local holding a function (not a closure, not a function
-    // pointer) resolved to that function: the call runs it, so its signature applies.
     fn call_term(self: &Self, t0: ir::Terminator) ir::Terminator {
         let mut t = t0;
         if t.kind != ir::TM_CALL || t.callee.node != NODE_NONE || t.a == ir::IR_NONE {
@@ -2484,9 +2201,6 @@ extend Gen {
         return t;
     }
 
-    // Parameter passing modes for a direct call: 0 = by value, 1 = &, 2 = &mut, 3 = raw pointer.
-    // Super-C methods declare `self` explicitly, so terminator arguments align with the callee's
-    // parameter list.
     fn arg_kinds(self: &mut Self, callee: DefId, n: u32, out: &mut Vector<u8>) {
         out.clear();
         out.resize_default(n as usize);
@@ -2552,9 +2266,6 @@ extend Gen {
         self.owner().sc_tys = tys;
     }
 
-    // Can values of `ty` STORE borrows by type: declared lifetime params, or borrow-carrying
-    // instance arguments (`Vector<&T>`)? A struct merely embedding a view field has no slot a
-    // caller-side store could legally fill, so it is not a store target.
     fn stores_borrows(self: &mut Self, mid: ModuleId, ty: TypeId) bool {
         if ty == TYPE_NONE {
             return false;
@@ -2578,9 +2289,6 @@ extend Gen {
         return false;
     }
 
-    // Collect the lifetime-carrying TOKENS of a type node: FNV hashes of named-lifetime texts and
-    // resolved generic-parameter decls. Two parameter positions sharing a token are tied by the
-    // callee's signature. Memoized per (module, node): signatures are re-read at every call site.
     fn lt_tokens(self: &mut Self, m: ModuleId, tyn: NodeId, out: &mut Vector<u64>, depth: i32) {
         if tyn == NODE_NONE || depth > 6 {
             return;
@@ -2613,9 +2321,6 @@ extend Gen {
         self.owner().tok_memo.insert(key, start as u64 << 16 | (out.len() - mark) as u64);
     }
 
-    // The tokens of the arguments of bound list `bs` (module `m`): `Put<'a, X>` gives `'a` and X's;
-    // a function type bound `fn() &'a T` the tokens its positions name that its own `for<..>` does
-    // not bind: a value of it may return what it holds there.
     fn bound_tokens(self: &mut Self, m: ModuleId, bs: NodeList, out: &mut Vector<u64>, depth: i32) {
         for i in 0..bs.len {
             let b = self.owner().ast_of(m).list(bs)[i as usize];
@@ -2638,8 +2343,6 @@ extend Gen {
         }
     }
 
-    // The tokens function type node `fnn` (module `m`) names in its results, and in its parameters
-    // when `params`, but for the lifetimes its own `for<..>` binds.
     fn fn_type_tokens(self: &mut Self, m: ModuleId, fnn: NodeId, out: &mut Vector<u64>, depth: i32, params: bool) {
         let ft = self.owner().ast_of(m).at_const(fnn).as_fn_type();
         let mark = out.len();
@@ -2717,8 +2420,6 @@ extend Gen {
             return;
         }
         if k == NodeKind::NODE_TYPE_PATH {
-            // A path naming a generic parameter is a token itself (`x: T` ties into `Vector<T>`), and
-            // its bounds' arguments ride in it: `T: Put<'a>` can hold an `'a` borrow.
             let d = self.owner().ast_of(m).path_def(tyn);
             let dk = if d.node != NODE_NONE {
                 self.owner().ast_of(d.module).at_const(d.node).kind
@@ -2738,8 +2439,6 @@ extend Gen {
                     }
                 }
             } else if dk == NodeKind::NODE_INTERFACE {
-                // `Self` of an interface: a conforming type may hold any of the interface's lifetime
-                // and type parameters.
                 let ia = self.owner().ast_of(d.module);
                 let lts = ia.lifetimes_of(d.node);
                 for i in 0..lts.len {
@@ -2761,11 +2460,6 @@ extend Gen {
         }
     }
 
-    // The lifetime tokens of type node `tyn` (of every return type of function `tyn` when `ret`)
-    // that sit BEHIND a reference level of the value: in a reference's or slice's pointee, or in a
-    // lifetime-generic aggregate, whose fields may place its lifetimes and type arguments behind
-    // references. An elided lifetime there is ELIDED_TOK. Memoized: call sites re-read the same
-    // signatures. Returns start << 16 | len into tok_pool.
     fn behind_range(self: &mut Self, m: ModuleId, tyn: NodeId, ret: bool) u64 {
         let key = skey_mix(0, m as u64 << 32 | tyn as u64);
         switch self.owner().beh_memo.get(&key) {
@@ -2792,7 +2486,6 @@ extend Gen {
         return r;
     }
 
-    // Is token `tk` in tok_pool range `r`?
     const fn range_has(self: &Self, r: u64, tk: u64) bool {
         let st = (r >> 16) as usize;
         for i in 0..r & 0xFFFF {
@@ -2803,7 +2496,6 @@ extend Gen {
         return false;
     }
 
-    // Does tok_pool range `r` share a token with `toks`?
     const fn range_meets(self: &Self, r: u64, toks: &Vector<u64>) bool {
         let st = (r >> 16) as usize;
         for i in 0..r & 0xFFFF {
@@ -2820,8 +2512,6 @@ extend Gen {
         return parts.len == 1 && self.owner().span_text_is(m, a.at_const(a.list(parts)[0]).as_data.name.text, "Self");
     }
 
-    // Shared lifetime-token walk for `behind_range` (`own == false`: `param != 0` is `behind`) and
-    // `own_range` (`own == true`: `param` is `refs` remaining to cross).
     fn tok_walk(self: &mut Self, m: ModuleId, tyn0: NodeId, own: bool, param: u32, out: &mut Vector<u64>, depth: i32) {
         if tyn0 == NODE_NONE {
             return;
@@ -2907,10 +2597,6 @@ extend Gen {
         }
     }
 
-    // The lifetime tokens of type node `tyn` that can sit within `refs` references of the value's
-    // own level (0: outside every reference or slice pointee; an elided position is ELIDED_TOK). A
-    // generic parameter or an interface's `Self` gives all its tokens. Memoized like `behind_range`;
-    // returns start << 16 | len into tok_pool.
     fn own_range(self: &mut Self, m: ModuleId, tyn: NodeId, refs: u32) u64 {
         let key = skey_mix(skey_mix(0, m as u64 << 32 | tyn as u64), 1 + refs as u64);
         switch self.owner().beh_memo.get(&key) {
@@ -2919,7 +2605,6 @@ extend Gen {
             },
             _ => {},
         }
-        // The walk reads `lt_tokens`, which appends to tok_pool: collect apart, then copy.
         let mut own = Vector::<u64>::new();
         self.tok_walk(m, tyn, true, refs, &mut own, 0);
         let start = self.owner().tok_pool.len();
@@ -2931,9 +2616,6 @@ extend Gen {
         return r;
     }
 
-    // Can a token of `toks`, or an elided position when `elided`, sit within `refs` references of
-    // the own level of a value of type node `ptn` (`own_range`, widened by the call's outlives
-    // relation)?
     fn own_ties(self: &mut Self, cm: ModuleId, ptn: NodeId, toks: &Vector<u64>, elided: bool, refs: u32) bool {
         let r = self.own_range(cm, ptn, refs);
         if elided && self.range_has(r, ELIDED_TOK) {
@@ -2951,10 +2633,6 @@ extend Gen {
         return tokens_meet(&ts, toks);
     }
 
-    // The fewest references of a value of type node `ptn` above a position of `toks` (or an elided
-    // position when `elided`): 0, 1, or 2 for two or more. A value tied only through such positions
-    // passes on only what lies behind that many of its references: `Option<&K>` tied through `K`
-    // keeps nothing its own reference borrows.
     fn tie_depth(self: &mut Self, cm: ModuleId, ptn: NodeId, toks: &Vector<u64>, elided: bool) u32 {
         if self.own_ties(cm, ptn, toks, elided, 0) {
             return 0;
@@ -2965,8 +2643,6 @@ extend Gen {
         return 2;
     }
 
-    // Does the autoref or reborrow of reference parameter `i` land behind a reference level of the
-    // result: its lifetime (named, or elided when the elision rule picks it) appears in `rbeh`?
     fn ref_deep(self: &Self, cm: ModuleId, ptyn: &Vector<NodeId>, rbeh: u64, i: u32) bool {
         if i as usize >= ptyn.len() {
             return true;
@@ -2982,20 +2658,12 @@ extend Gen {
         if (self.rel & 0xFFFF) == 0 {
             return self.range_has(rbeh, tk);
         }
-        // A lifetime the parameter's outlives lands where that one does.
         let mut ts = Vector::<u64>::new();
         ts.push(tk);
         self.owner().rel_widen(self.rel, false, &mut ts);
         return self.range_meets(rbeh, &ts);
     }
 
-    // The edge of argument `i`'s value into a result the signature ties it to: what lies behind the
-    // references of the argument above every tied position is all the result can hold of it (a
-    // reference whose own lifetime is not tied contributes only what lies behind it; a value tied by
-    // the return's tokens `rtok` (`by_tok`) through `K` of `Option<&K>` only what lies behind the
-    // Option's reference), and a value whose lifetimes reach a position behind a reference of the
-    // result lands there, at a depth the signature does not give (saturated). An autoref'd place is
-    // the pointee of the reference the callee receives.
     fn tie_edge(
         self: &mut Self,
         cm: ModuleId,
@@ -3022,8 +2690,6 @@ extend Gen {
         let ptn = ptyn[i as usize];
         let pn = *self.owner().ast_of(cm).at_const(ptn);
         if k != 0 && yk != TypeKind::TYPE_POINTER && (pn.is_ref_type() || yk == TypeKind::TYPE_REFERENCE) {
-            // A reference parameter: the edge of the reference the callee receives (an alias spells
-            // no pointee to read depths from).
             let mut r = ast::pick(self.ref_deep(cm, ptyn, rbeh, i), SD_SAT, SD_KEEP);
             if !lvl && !pn.is_ref_type() {
                 r = sd_then(SD_DEREF, self.tie_lift(cm, ptn, rbeh, picked, 1));
@@ -3038,7 +2704,6 @@ extend Gen {
             if yk == TypeKind::TYPE_REFERENCE {
                 return sd_then(e, r);
             }
-            // The place lies behind that reference.
             return sd_then(e, sd_then(SD_REF, r));
         }
         if k != 0 && yk != TypeKind::TYPE_POINTER {
@@ -3058,12 +2723,6 @@ extend Gen {
         return sd_then(e, sd_then(sd_sink(d), self.tie_lift(cm, ptn, rbeh, picked, d)));
     }
 
-    // The tokens a closure of type `ty` passed as parameter type `ptn` can carry out of the call into
-    // `out`: `ptn`'s own token and those of its bounds' results, when `ptn` is a type parameter
-    // bounded only by function types and no parameter of the closure can take a store
-    // (`takes_store`), so its captures leave only through what it returns. False, `out` unchanged,
-    // True when `ptn` (in module `cm`) names a generic parameter whose bounds are all function
-    // types and that has no own `where` clause; writes its DefId to `out_d`.
     fn fn_bounded_param(self: &Self, cm: ModuleId, ptn: NodeId, out_d: &mut DefId) bool {
         if self.owner().ast_of(cm).at_const(ptn).kind != NodeKind::NODE_TYPE_PATH {
             return false;
@@ -3092,7 +2751,6 @@ extend Gen {
         return true;
     }
 
-    // otherwise.
     fn callable_out_tokens(self: &mut Self, cm: ModuleId, ptn: NodeId, ty: TypeId, out: &mut Vector<u64>) bool {
         let mut d = DefId { module: 0, node: NODE_NONE };
         if ty == TYPE_NONE || !self.closure_ty(ty) || !self.fn_bounded_param(cm, ptn, &mut d) {
@@ -3118,9 +2776,6 @@ extend Gen {
         return true;
     }
 
-    // Can a closure parameter of type `pt` (this body's pool) take a borrow the closure stores
-    // through it: a `&mut` to a borrow-carrying pointee, a raw pointer, a shared reference to one
-    // whose pointee reaches an `UnsafeCell` (`reaches_cell`), or a value holding either?
     fn takes_store(self: &mut Self, pt: TypeId) bool {
         let m = self.body().module;
         let y = *self.owner().ast_of(m).type_at(pt);
@@ -3136,8 +2791,6 @@ extend Gen {
         return self.owner().carries(m, pt) && (self.holds_mut(pt, 0) || self.reaches_cell(pt, 0));
     }
 
-    // Does a value of type `ty` (this body's pool) reach an `UnsafeCell`, so that a shared reference
-    // to it can store? A type parameter, an erased object, a closure and a raw pointer may.
     fn reaches_cell(self: &mut Self, ty: TypeId, depth: i32) bool {
         if ty == TYPE_NONE || depth > 6 {
             return true;
@@ -3171,10 +2824,6 @@ extend Gen {
         return false;
     }
 
-    // Is a value of closure type `ty` passed as parameter type `ptn` tied to the result only through
-    // what the closure returns: `ptn` is a type parameter whose bounds are all function types, the
-    // return names it nowhere (`rtok`), and the closure's results hold nothing of its own level
-    // (`Owner::res_deep`): its by-reference captures' storage stays out of the result.
     fn closure_result_tie(self: &mut Self, cm: ModuleId, ptn: NodeId, rtok: &Vector<u64>, ty: TypeId) bool {
         if ty == TYPE_NONE || !self.closure_ty(ty) {
             return false;
@@ -3191,11 +2840,6 @@ extend Gen {
         return !rtok.contains(&(d.module as u64 << 32 | d.node as u64));
     }
 
-    // The edge of a value of parameter type `ptn`, its levels counted from `d` references into it,
-    // into a result that may hold it behind a reference: from the shallowest position whose token
-    // (or an elided position the elision rule picks) is in the return's behind-reference tokens
-    // `rbeh`, its levels land there at a depth the signature does not give (saturated); the levels
-    // above it keep theirs.
     fn tie_lift(self: &mut Self, cm: ModuleId, ptn: NodeId, rbeh: u64, picked: bool, d: u32) u8 {
         if (rbeh & 0xFFFF) == 0 {
             return SD_KEEP;
@@ -3218,9 +2862,6 @@ extend Gen {
         return r;
     }
 
-    // The edge of argument `pid` (passed as parameter type `ptn` in mode `k`) stored into a
-    // container: only what lies behind the references above every position the store names
-    // (`tie_depth`); a reference whose own named lifetime the store names is stored itself.
     fn store_arg_edge(self: &mut Self, cm: ModuleId, pid: ir::PlaceId, k: u8, ptn: NodeId, jtok: &Vector<u64>) u8 {
         let e = self.place_edge(pid);
         let ty = self.place_of(pid).ty;
@@ -3244,13 +2885,9 @@ extend Gen {
         if yk == TypeKind::TYPE_REFERENCE {
             return sd_then(e, r);
         }
-        // An autoref'd place lies behind the reference the callee receives.
         return sd_then(e, sd_then(SD_REF, r));
     }
 
-    // The edge into a container of pointee type node `ptn` (a `&mut P` parameter) for an argument
-    // with tokens `itok`: a store reaching a position behind a reference of P lands there, at a
-    // depth the type does not give.
     fn store_target_edge(self: &mut Self, cm: ModuleId, ptn: NodeId, itok: &Vector<u64>) u8 {
         let pn = *self.owner().ast_of(cm).at_const(ptn);
         if !pn.is_ref_type() {
@@ -3269,11 +2906,6 @@ extend Gen {
         }
     }
 
-    // The tokens under which argument `place`, passed as parameter type `ptn` in mode `kind`, can be
-    // stored. A reference-typed source can only be STORED through its own named lifetime; its
-    // pointee's tokens matter only when the pointee value itself carries borrows (`swap<T>(&mut T,
-    // &mut T)` with T = &i32). By-value sources, and references spelled through an alias, use all
-    // their tokens.
     fn arg_tokens(self: &mut Self, cm: ModuleId, place: ir::PlaceId, kind: u8, ptn: NodeId, out: &mut Vector<u64>) {
         let oty = self.place_of(place).ty;
         let mut pointee_carries = false;
@@ -3287,15 +2919,10 @@ extend Gen {
         if (kind == 1 || kind == 2) && !pointee_carries && a.at_const(ptn).is_ref_type() {
             self.lt_name_token(cm, a.at_const(ptn).as_data.indirect_type.lifetime, out);
         } else {
-            // A reference spelled through an alias (`IntRef<'a>`) names its lifetime as an argument.
             self.lt_tokens(cm, ptn, out, 0);
         }
     }
 
-    // Does the callee's signature tie the lifetime of reference parameter `i` to its return? A named
-    // lifetime ties when the return names it too; an elided one follows the elision rule when the
-    // return has an elided position: the `self` reference when there is one, else the single
-    // borrowing input. A call with no declared parameter types (a fn value) ties conservatively.
     fn reborrow_ties(
         self: &Self,
         cm: ModuleId,
@@ -3327,9 +2954,6 @@ extend Gen {
         return nborrowing == 1 && i == bidx;
     }
 
-    // Does type node `tyn` hold an elided lifetime position: a reference or slice without a named lifetime,
-    // or a path to a lifetime-generic declaration naming fewer lifetimes than it declares? `Self` names
-    // the whole receiver type, its lifetimes included.
     fn has_elided_lt(self: &Self, m: ModuleId, tyn: NodeId, depth: i32) bool {
         if tyn == NODE_NONE || depth > 6 {
             return false;
@@ -3375,7 +2999,6 @@ extend Gen {
         return d.node != NODE_NONE && self.owner().ast_of(d.module).lifetimes_of(d.node).len > nlt;
     }
 
-    // Read callee `callee`'s signature: `Self` there names the target type of its extend.
     fn enter_callee(self: &mut Self, callee: DefId) {
         self.ext = NODE_NONE;
         if callee.node == NODE_NONE {
@@ -3389,8 +3012,6 @@ extend Gen {
         }
     }
 
-    // Type node `tyn` of module `m`, a `Self` of the callee's signature read as its extend's target
-    // type, which spells the lifetimes `Self` stands for.
     const fn unself(self: &Self, m: ModuleId, tyn: NodeId) NodeId {
         if self.ext == NODE_NONE || m != self.ext_mod {
             return tyn;
@@ -3407,7 +3028,6 @@ extend Gen {
         return tt;
     }
 
-    // The signature summary of `callee` (`CallSig`), memoized; all zero for a fn-value call.
     fn call_sig(self: &mut Self, callee: DefId) CallSig {
         let mut cs = CallSig { fl: 0, rel: 0, rbeh: 0, rtok: 0, lts: 0 };
         if callee.node == NODE_NONE {
@@ -3492,8 +3112,6 @@ extend Gen {
         return cs;
     }
 
-    // Does parameter type node `ptn` of module `m` have a lifetime position: an elided one, or a
-    // named lifetime token?
     fn sig_lt(self: &mut Self, m: ModuleId, ptn: NodeId) bool {
         if self.has_elided_lt(m, ptn, 0) {
             return true;
@@ -3511,10 +3129,6 @@ extend Gen {
         return lt;
     }
 
-    // How an argument passed as parameter type `ptn` reaches `'static`: 0 = the type names no
-    // `'static`, 1 = the whole value (`&'static T`, `S<'static>`), 2 = only what lies behind the
-    // parameter's own reference (`&Vector<&'static T>`). `stat` holds the tokens the signature makes
-    // `'static` (`Owner::rel_static`).
     fn static_kind(self: &Self, m: ModuleId, ptn: NodeId, stat: &Vector<u64>) u8 {
         if ptn == NODE_NONE {
             return 0;
@@ -3535,8 +3149,6 @@ extend Gen {
         return 0;
     }
 
-    // Does type node `tyn` name a lifetime of `stat` (`'static`, or one the signature makes `'static`)
-    // at some lifetime position?
     fn names_static(self: &Self, m: ModuleId, tyn0: NodeId, stat: &Vector<u64>, depth: i32) bool {
         if tyn0 == NODE_NONE || depth > 6 {
             return false;
@@ -3559,14 +3171,13 @@ extend Gen {
             return self.names_static(m, n.as_data.array_type.element, stat, depth + 1);
         }
         if n.kind == NodeKind::NODE_DYN_TYPE && n.as_indirect_type().qualifier == TypeQualifier::TYPE_QUAL_NONE {
-            return true; // an owned `dyn I` is `dyn I + 'static`
+            return true;
         }
         let mut es = NodeList { start: 0, len: 0 };
         if n.kind == NodeKind::NODE_TUPLE_TYPE {
             es = n.as_data.array_literal.elements;
         } else if n.kind == NodeKind::NODE_TYPE_PATH {
             es = a.at_const(tyn).as_data.type_path.args;
-            // A type parameter bounded `'static` (`F: fn() + 'static`) holds only `'static` borrows.
             let d = a.path_def(tyn);
             if d.node != NODE_NONE && self.owner().ast_of(d.module).at_const(d.node).kind == NodeKind::NODE_GENERIC_PARAM {
                 if stat.contains(&(d.module as u64 << 32 | d.node as u64)) {
@@ -3593,19 +3204,12 @@ extend Gen {
         return false;
     }
 
-    // A `&mut` or `[]mut T` place `p` stored into a field of, or a member of a literal for, place `dst`
-    // (origin `dor`) reborrows its referent for as long as `dst` holds it, as Rust reborrows at a
-    // coercion site: a use of `p` conflicts until then, and overwriting `p` only ends the loan.
     fn reborrow_store(self: &mut Self, p: ir::PlaceId, dor: u32, dst: ir::PlaceId, exit: u32, sp: tok::Span) {
         if self.loans && dor != BF_NONE && !self.behind_raw(p) && (self.mut_ref_place(p) || self.mut_view_place(p)) {
             self.push_loan(false, true, self.store_level(dst), p, LK_MUT, dor, exit, sp);
         }
     }
 
-    // How argument `i` of call `t`, a copy or move of place `p` passed to a parameter of kind `k`,
-    // shares borrowed storage with the callee: 2 mutably (a `&mut` or `[]mut` it hands over, or a
-    // `&mut` autoref), 1 shared (any other borrow-carrying value, or a shared autoref), 0 not at all
-    // (a value without borrows, or a reference erased to a raw pointer).
     fn arg_share(self: &mut Self, t: &ir::Terminator, k: u8, p: ir::PlaceId) u8 {
         let ty = self.place_of(p).ty;
         if ty == TYPE_NONE {
@@ -3628,9 +3232,6 @@ extend Gen {
         return 0;
     }
 
-    // Record a clash when two arguments of call `t` reach overlapping borrowed storage and one of them
-    // shares it mutably. Each argument only reads its place at the call's entry, so no loan orders the
-    // pair, yet the callee would hold two live paths to storage one of them writes.
     fn arg_clashes(self: &mut Self, t: &ir::Terminator, kinds: &Vector<u8>) {
         for j in 1..t.args_len {
             let oj = self.body().operand(self.body().oper_arg((t.args_start + j) as usize));
@@ -3656,9 +3257,6 @@ extend Gen {
         }
     }
 
-    // An argument the callee receives by reference while the operand names a non-reference place:
-    // the checker's autoref, implicit in Core IR. It reads or claims the place for the call and,
-    // when the call produces a borrow-carrying result, opens a loan owned by that result's origin.
     fn implicit_borrow(
         self: &mut Self,
         pid: ir::PlaceId,
@@ -3671,8 +3269,6 @@ extend Gen {
         mutres: bool,
         sp: tok::Span,
     ) {
-        // A tie whose lifetime the result holds behind its own references (`deep`) places the
-        // autoref at a depth the signature does not give: it saturates.
         let pl = self.place_of(pid);
         self.live_use(pl.base);
         let mut upath = self.forest().place_path[pid as usize];
@@ -3685,12 +3281,6 @@ extend Gen {
         let ak = ast::pick(k == 2, ACC_WRITE, ACC_READ);
         self.access(pid, BF_NONE, ak, entry, sp);
         if dorigin != BF_NONE && !self.behind_raw(pid) {
-            // The pin a carrying RESULT holds is SHARED unless the result can write (`mutres`: a
-            // `&mut`, a `[]mut` view or a value holding one) through a `&mut` autoref: the exclusive
-            // claim then lives as long as the result. Else it lives in the access above and ends with
-            // the call. The result pins the place when the signature ties the autoref's lifetime to
-            // the return; a place that itself CARRIES borrows also contributes what it holds, behind
-            // the autoref when tied.
             if self.owner().carries(self.body().module, pl.ty) {
                 let mut e = self.place_edge(pid);
                 if tie {
@@ -3725,8 +3315,6 @@ extend Gen {
         }
     }
 
-    // Can a value of type `ty` (the body's pool) write what it reaches: a `&mut`, a `[]mut` view, or an
-    // instance holding one (`Option<&mut T>`)?
     fn grants_write(self: &Self, ty: TypeId, depth: i32) bool {
         if ty == TYPE_NONE || depth > 4 {
             return false;
@@ -3751,8 +3339,6 @@ extend Gen {
         return false;
     }
 
-    // Is `ty` (this body's module) a type parameter whose bounds name a type or a lifetime? A method of
-    // such a bound may store a borrow into a value of it.
     fn bounded_param(self: &Self, ty: TypeId) bool {
         let y = *self.owner().ast_of(self.body().module).type_at(ty);
         if y.kind != TypeKind::TYPE_GENERIC {
@@ -3778,8 +3364,6 @@ extend Gen {
         return false;
     }
 
-    // Does a value of type `ty` (this body's module) hold a `&mut` or a `[]mut` view a callee taking it
-    // whole can store through: itself, in a type argument, or in a field of its declaration?
     fn holds_mut(self: &Self, ty: TypeId, depth: i32) bool {
         if self.grants_write(ty, depth) {
             return true;
@@ -3788,7 +3372,6 @@ extend Gen {
         return d.node != NODE_NONE && self.decl_holds_mut(d, depth + 1);
     }
 
-    // Does a field of struct or enum `d` hold a `&mut` or a `[]mut` view by its declared type?
     fn decl_holds_mut(self: &Self, d: DefId, depth: i32) bool {
         if depth > 4 {
             return false;
@@ -3824,7 +3407,6 @@ extend Gen {
         return false;
     }
 
-    // Does type node `tn` of module `m` spell a `&mut`, a `[]mut` view, or a declaration holding one?
     fn node_holds_mut(self: &Self, m: ModuleId, tn: NodeId, depth: i32) bool {
         if tn == NODE_NONE || depth > 4 {
             return false;
@@ -3866,7 +3448,6 @@ extend Gen {
         let lw = ((self.f.nlive + 63) / 64).max(1);
         self.f.ewords = ew;
         self.f.lwords = lw;
-        // `generate_into` reset the rows.
         let rows = nb * lw as usize;
         self.f.easy_use.resize_default(nb * ew as usize);
         if self.loans {
@@ -3902,10 +3483,6 @@ extend Gen {
                     if self.loans {
                         self.assign_sites.push(KillSite { place: BF_NONE, local: s.a, point: exit });
                         if s.kind == ir::ST_STORAGE_DEAD {
-                            // An owned carrier's destruction observes what it stores (`Free` runs),
-                            // so the local counts as USED here: stored borrows must survive to it.
-                            // Recorded, not applied: the destruction runs only where the local may
-                            // still hold a value (`BodyFacts::drop_use`).
                             if self.f.observed[s.a as usize] {
                                 let slot = if self.f.drop_slot[s.a as usize] != BF_NONE {
                                     self.f.drop_slot[s.a as usize]
@@ -3933,7 +3510,6 @@ extend Gen {
             let exit = entry + 1;
             if t.kind == ir::TM_SWITCH || t.kind == ir::TM_ASSERT {
                 self.op_read(t.a, entry, t.span);
-                // An assert's message and reported values are read, never moved.
                 self.calling = true;
                 for i2 in 0..t.args_len {
                     self.op_read(self.body().oper_arg((t.args_start + i2) as usize), entry, t.span);
@@ -3942,8 +3518,6 @@ extend Gen {
             } else if t.kind == ir::TM_CALL {
                 self.enter_callee(t.callee);
                 let cs = self.call_sig(t.callee);
-                // A signature relating two lifetimes (`'b: 'a`) ties them as one name would; so do
-                // the function values the call passes (`Ast::call_lts`).
                 self.rel = ast::pick(self.loans, cs.rel, 0u64);
                 let mut cext = Vector::<u64>::new();
                 if self.loans && t.callee.node != NODE_NONE {
@@ -3953,7 +3527,6 @@ extend Gen {
                     }
                 }
                 if t.callee.node != NODE_NONE && self.owner().ast_of(t.callee.module).at_const(t.callee.node).kind == NodeKind::NODE_CLOSURE {
-                    // A closure called as its hoisted function follows the lifetimes its parameters name.
                     let csig = switch self.owner().gen_sigs.get(&(t.callee.module as u64 << 32 | t.callee.node as u64)) {
                         Some(v) => *v,
                         None => TYPE_NONE,
@@ -3971,8 +3544,6 @@ extend Gen {
                     if sig != TYPE_NONE {
                         self.sig_call(&t, sig, ckey, entry);
                     }
-                    // A fn-value call without a type naming lifetimes: conservatively derive carrying
-                    // dests from every carrying argument AND the callee value's own captures.
                     for d2 in 0..t.dests_len {
                         if sig != TYPE_NONE {
                             break;
@@ -3994,7 +3565,6 @@ extend Gen {
                         }
                     }
                 }
-                // The first borrow-carrying destination owns loans the call opens on autoref args.
                 let mut dor0 = BF_NONE;
                 let mut dsd0 = SD_KEEP;
                 let mut dmut0 = false;
@@ -4008,8 +3578,6 @@ extend Gen {
                 }
                 let mut kinds = replace(&mut self.owner().sc_kinds, Vector::<u8>::new());
                 self.arg_kinds(t.callee, t.args_len, &mut kinds);
-                // The callee's parameter type nodes for the arguments it declares: the signature ties
-                // below read them.
                 let mut ptyn = replace(&mut self.owner().sc_ptyn, Vector::<NodeId>::new());
                 ptyn.truncate(0);
                 if self.loans && t.callee.node != NODE_NONE {
@@ -4022,8 +3590,6 @@ extend Gen {
                         }
                     }
                 }
-                // What the SIGNATURE ties to the return: the return's lifetime tokens, whether it has
-                // an elided position, and the borrowing inputs the elision rule picks from.
                 let recv = t.args_len != 0 && (cs.fl & 1) != 0;
                 let mut rtok = replace(&mut self.owner().sc_tok_r, Vector::<u64>::new());
                 rtok.truncate(0);
@@ -4031,7 +3597,7 @@ extend Gen {
                 let mut relided = false;
                 let mut nborrowing: u32 = 0;
                 let mut bidx: u32 = 0;
-                let mut rbeh: u64 = 0; // the return's tokens behind a reference level (tok_pool range)
+                let mut rbeh: u64 = 0;
                 if self.loans && t.callee.node != NODE_NONE {
                     rbeh = cs.rbeh;
                     let rst = (cs.rtok >> 16) as usize;
@@ -4039,15 +3605,9 @@ extend Gen {
                         let tv = self.owner().tok_pool[rst + r3];
                         rtok.push(tv);
                     }
-                    // An argument whose lifetime outlives the return's is tied to it.
                     self.owner().rel_widen(self.rel, true, &mut rtok);
-                    // No named token on the return: any borrow-carrying result elides; its borrows
-                    // come from the single borrowing input (rule 2/3; receiver ties are separate).
-                    // The dest-origin guards below keep this to carrying results.
                     relide = rtok.len() == 0;
                     relided = (cs.fl & 8) != 0;
-                    // The inputs with a lifetime position: references, and views or aggregates
-                    // whose lifetimes are elided or named.
                     for i3 in 0..t.args_len {
                         let mut lt = kinds[i3 as usize] == 1 || kinds[i3 as usize] == 2;
                         if !lt && i3 as usize < ptyn.len() {
@@ -4064,9 +3624,8 @@ extend Gen {
                     }
                 }
                 let ref_self = recv && kinds[0] != 0;
-                // Explicit `.free()` consumes its receiver even though the parameter is `&mut`.
                 let frees = t.args_len == 1 && (cs.fl & 2) != 0;
-                let mut autoref: u64 = 0; // the arguments below STATIC_PARAMS_MAX taken by implicit autoref
+                let mut autoref: u64 = 0;
                 for i in 0..t.args_len {
                     let opid = self.body().oper_arg((t.args_start + i) as usize);
                     let op = self.body().operand(opid);
@@ -4102,23 +3661,16 @@ extend Gen {
                         let deep = tie && self.ref_deep(t.callee.module, &ptyn, rbeh, i);
                         self.implicit_borrow(op.data, kinds[i as usize], entry, dor0, tie, deep, dsd0, dmut0, t.span);
                     } else {
-                        // A value that holds no borrow is copied out before the call runs: the
-                        // loans its base holds end at the read, ahead of the callee's `&mut` claims.
                         if self.loans && (op.kind == ir::OP_COPY || op.kind == ir::OP_MOVE) {
                             self.copy_out = !self.owner().carries(self.body().module, self.place_of(op.data).ty);
                         }
                         self.op_read(opid, entry, t.span);
                         self.copy_out = false;
-                        // A `&mut` passed to a `&mut` parameter (every parameter of a fn value
-                        // taking one is) reborrows its pointee: the call claims `*r` exactly like an
-                        // autoref claims its place. A `[]mut T` view argument claims it alike.
                         if (op.kind == ir::OP_COPY || op.kind == ir::OP_MOVE) && ((kinds[i as usize] == 2 || t.callee.node == NODE_NONE) && self.mut_ref_place(
                             op.data,
                         ) || self.mut_view_place(op.data)) {
                             self.access(op.data, BF_NONE, ACC_WRITE, entry, t.span);
                         }
-                        // ref -> pointer at an argument erases the borrow: the reference leaves the
-                        // checked world here, exactly like the walk's erase rule.
                         if self.loans && kinds[i as usize] == 3 && (op.kind == ir::OP_COPY || op.kind == ir::OP_MOVE) {
                             let oty = self.place_of(op.data).ty;
                             if oty != TYPE_NONE && self.owner().ast_of(self.body().module).type_at(oty).kind == TypeKind::TYPE_REFERENCE {
@@ -4134,11 +3686,6 @@ extend Gen {
                 if self.loans {
                     self.arg_clashes(&t, &kinds);
                 }
-                // A parameter naming `'static` keeps what its argument borrows for the whole
-                // program: the argument's origin flows into `'static` (origin 0), so a borrow of
-                // frame storage escapes, and a caller region must be declared `'static`. An
-                // autoref'd place is the pointee itself: `'static` holds its contents at their own
-                // level, and a `&'static` parameter's implicit borrow of the place.
                 let mut sfl = if self.loans && t.callee.node != NODE_NONE {
                     cs.fl >> 8
                 } else {
@@ -4162,7 +3709,6 @@ extend Gen {
                             let e = ast::pick(sk == 1 || auto, SD_KEEP, SD_DEREF);
                             self.subset_d(self.origin_of_place(oi.data), 0, entry, sd_then(self.place_edge(oi.data), e));
                             if auto && sk == 1 && !self.behind_raw(oi.data) {
-                                // The implicit reference gets an origin of its own, held by `'static`.
                                 let o = self.f.norigins;
                                 self.f.norigins += 1;
                                 self.f.origin_local.push(BF_NONE);
@@ -4172,13 +3718,6 @@ extend Gen {
                         }
                     }
                 }
-                // Arguments the callee's SIGNATURE ties to the pointee of a `&mut` parameter can
-                // be stored through it (`put<'a>(s: &mut Slot<'a>, x: &'a i32)`, `push_into<T>(v:
-                // &mut Vector<T>, x: T)`; the reference's own lifetime stores nothing): flow them
-                // into the storage that argument reaches.
-                // A shared reference stores too where its pointee keeps a type argument behind an
-                // `UnsafeCell` (`send(self: &Sender<T>, value: T)`): those arguments' tokens only.
-                // A value taken whole that holds a `&mut` or a `[]mut` view stores through it alike.
                 for j in 0..ptyn.len() {
                     let mut interior = false;
                     if kinds[j] == 0 {
@@ -4208,9 +3747,6 @@ extend Gen {
                     self.owner().rel_widen(self.rel, true, &mut jtok);
                     if jtok.len() != 0 {
                         let oj = self.body().operand(self.body().oper_arg((t.args_start + j as u32) as usize));
-                        // A pointee that can hold a borrow takes the store: a frame-owned container
-                        // (an autoref with no deref on the way) here, else the storage the reference
-                        // reaches, resolved once the whole body's facts exist.
                         let mut tor = BF_NONE;
                         let mut owned = false;
                         let mut through = false;
@@ -4222,7 +3758,6 @@ extend Gen {
                             if y.kind == TypeKind::TYPE_REFERENCE {
                                 pointee_ty = y.as_data.elem;
                             } else if interior && self.mut_view_ty(jty) {
-                                // A `[]mut E` taken whole is written only in its elements.
                                 pointee_ty = self.owner().ast_of(bmod).instance(y.as_data.inst).args[0];
                             }
                             if y.kind != TypeKind::TYPE_POINTER && (self.owner().carries(bmod, pointee_ty) || self.bounded_param(
@@ -4266,21 +3801,14 @@ extend Gen {
                     }
                     self.owner().sc_tok_a = jtok;
                 }
-                // A `&mut self` receiver whose pointee holds borrows is a STORE TARGET: argument
-                // borrows can land in the container (`v.push(&x)`), so they flow into the
-                // receiver's origin. Other cross-argument stores are the signature checks' job.
                 if self.loans && t.args_len != 0 && kinds[0] == 2 && (cs.fl & 1) != 0 {
                     let op0 = self.body().operand(self.body().oper_arg(t.args_start as usize));
                     if op0.kind == ir::OP_COPY || op0.kind == ir::OP_MOVE {
-                        // A container the FRAME owns (no deref on the way, non-reference base)
-                        // takes the store here; through a reference it lands in the storage the
-                        // reference reaches (caller storage for a parameter).
                         let mut tor = BF_NONE;
                         let mut through0 = false;
                         let p0 = self.place_of(op0.data);
                         let mut owned0 = !self.behind(op0.data);
                         let b0ty = self.body().local(p0.base).ty;
-                        // A `&dyn` / `&mut dyn` value points at its object like a reference.
                         if b0ty != TYPE_NONE && (self.owner().ast_of(self.body().module).type_at(b0ty).kind == TypeKind::TYPE_REFERENCE || self.owner().ast_of(
                             self.body().module,
                         ).type_at(b0ty).kind == TypeKind::TYPE_DYN) {
@@ -4294,8 +3822,6 @@ extend Gen {
                                 inner = y0.as_data.elem;
                                 owned0 = false;
                             }
-                            // A `dyn` or generic receiver may be any conforming type: the signature
-                            // tokens below decide what it can take.
                             let ik = self.owner().ast_of(self.body().module).type_at(inner).kind;
                             if self.stores_borrows(self.body().module, inner) || ik == TypeKind::TYPE_DYN || ik == TypeKind::TYPE_GENERIC {
                                 tor = self.origin_of_place(op0.data);
@@ -4303,15 +3829,12 @@ extend Gen {
                             }
                         }
                         if tor != BF_NONE {
-                            // Same signature gate as the `&mut`-parameter ties: an argument lands
-                            // in the container only when the receiver's type tokens admit it.
                             let mut jtok0 = replace(&mut self.owner().sc_tok_a, Vector::<u64>::new());
                             jtok0.truncate(0);
                             if ptyn.len() != 0 {
                                 self.lt_tokens(t.callee.module, ptyn[0], &mut jtok0, 0);
                             }
                             self.owner().rel_widen(self.rel, true, &mut jtok0);
-                            // An argument the callee does not declare has no tokens, so no tie.
                             for j in 1..ptyn.len() {
                                 let oj = self.body().operand(self.body().oper_arg(t.args_start as usize + j));
                                 if oj.kind != ir::OP_COPY && oj.kind != ir::OP_MOVE {
@@ -4356,9 +3879,6 @@ extend Gen {
                     let dp = self.body().dest_arg((t.dests_start + d) as usize);
                     self.write_place(dp, exit, t.span);
                 }
-                // A borrow-carrying result derives from its RECEIVER (the walk's result-pin hook)
-                // and from the arguments the SIGNATURE ties to the return: shared lifetime/generic
-                // tokens, or the elision rule (one borrowing input feeds an elided return).
                 if self.loans {
                     for d in 0..t.dests_len {
                         let dp = self.body().dest_arg((t.dests_start + d) as usize);
@@ -4378,9 +3898,6 @@ extend Gen {
                             }
                             let mut tie = i == 0 && recv;
                             if !tie && relide && relided && nborrowing == 1 && i == bidx {
-                                // Elision: the single borrowing input feeds the return's elided
-                                // positions. A return without one holds only `'static` borrows: an
-                                // owned `dyn` in a signature (`Box<dyn I>`, a field of one) is.
                                 tie = true;
                             }
                             let mut by_tok = false;
@@ -4425,9 +3942,6 @@ extend Gen {
                                     );
                                     self.subset_d(aor, dor, entry, sd_then(e, self.store_edge(dp)));
                                 }
-                                // A tie through a type argument the argument keeps interior is
-                                // invariant: what the result holds may land in the argument too
-                                // (`let tx = ch.sender(); tx.send(..)` fills the channel).
                                 if i as usize < ptyn.len() {
                                     let mut itok3 = replace(&mut self.owner().sc_tok_c, Vector::<u64>::new());
                                     itok3.truncate(0);
@@ -4444,13 +3958,6 @@ extend Gen {
                                     }
                                 }
                             }
-                            // A `&mut` handed to a reference parameter is reborrowed: when the
-                            // signature ties that parameter's own lifetime to the return, the result
-                            // holds a loan on the pointee, so a later claim or write of `*r`
-                            // conflicts, whatever other borrows the pointee holds (those flow above).
-                            // Through a `&mut` parameter (any parameter of a fn value) into a result
-                            // that grants write, the loan is exclusive, as an autoref's is
-                            // (`implicit_borrow`): a later read of `*r` conflicts too.
                             let kd = kinds[i as usize];
                             if (kd == 1 || kd == 2 || t.callee.node == NODE_NONE) && self.mut_ref_place(op.data) && lvl {
                                 let level = if self.ref_deep(t.callee.module, &ptyn, rbeh, i) {
@@ -4481,11 +3988,6 @@ extend Gen {
                 }
             } else if t.kind == ir::TM_DROP {
                 if t.a != ir::IR_NONE {
-                    // At analysis time only USER-written destruction exists (`d.free()` on a dyn);
-                    // elaboration inserts its drops afterwards. It consumes the place, unless the
-                    // place is (or is reached through) a raw pointer: `p.free()` destroys the
-                    // POINTEE, unsafe-world storage the checker never tracks, and only reads the
-                    // pointer.
                     self.live_use(self.place_of(t.a).base);
                     let path = self.forest().place_path[t.a as usize];
                     if self.behind_raw(t.a) {
@@ -4507,11 +4009,6 @@ extend Gen {
         self.f.mev_start.push(self.f.mev.len() as u32);
     }
 
-    // Push one event, mirroring it into the fixpoint's mutating stream and the block's report and
-    // easy flags as it lands, so no later pass re-reads the whole stream. A block stays "easy"
-    // while it holds only assigns (which strictly improve state) and uses of root-leaf paths
-    // (whose error checks reduce to that path's own entry bits): the reporting pass can then
-    // clear it against the entry rows in O(words) instead of replaying.
     @always_inline
     fn push_ev(self: &mut Self, kind: u8, path: u32, point: u32, sp: tok::Span) {
         self.f.events.push(ev(kind, path, point, sp));
@@ -4535,20 +4032,14 @@ extend Gen {
         }
     }
 
-    // A borrow of place `src` stored into `s.place` (origin `dor`): `&src` / `&mut src`, or an array's
-    // slice view.
     fn borrow_place(self: &mut Self, s: &ir::Statement, src: ir::PlaceId, mutb: bool, dor: u32, entry: u32, exit: u32) {
         let spl = self.place_of(src);
         self.live_use(spl.base);
-        // The borrow itself reads (shared) or claims (mutable) the place. A two-phase `&mut`
-        // (temp destination) claims nothing at issue: its activation carries the claim.
         let mut ak = ACC_READ;
         if mutb && self.body().local(self.place_of(s.place).base).storage != ir::LS_TEMP {
             ak = ACC_WRITE;
         }
         self.access(src, BF_NONE, ak, entry, s.span);
-        // Init requirement: every borrow reads the place's current value. A `&mut` of a moved or
-        // uninitialized path would let its holder read or drop the stale bytes.
         let mut upath = self.forest().place_path[src as usize];
         if upath == mp::MP_NONE {
             upath = self.forest().place_cut[src as usize];
@@ -4568,8 +4059,6 @@ extend Gen {
             if org == BF_NONE {
                 org = 0;
             }
-            // A borrow stored into a member `place_bounds` marks starts in an origin of its own that
-            // flows into the destination's, so `member_store` finds it as a stored value.
             let mut own = BF_NONE;
             if dor != BF_NONE && self.place_of(s.place).proj_len != 0 && !self.behind_raw(s.place) && self.place_bounds(
                 s.place,
@@ -4582,12 +4071,7 @@ extend Gen {
             if !self.behind_raw(src) && !(mutb && self.shared_deref(src)) {
                 self.push_loan(false, false, self.store_level(s.place), src, kind, org, exit, s.span);
             }
-            // A reborrow's validity chains to the reference it went through (its loans keep their
-            // level); a borrow of a slot that itself HOLDS borrows links the slot's origin, whose
-            // loans now lie behind the new reference: both ways when mutable, because stores
-            // through the reference land in the slot (invariance).
             let src_carries = self.owner().carries(self.body().module, self.place_of(src).ty);
-            // A reborrow through a raw pointer is unbounded: the pointer carries no origin.
             if !self.behind_raw(src) {
                 if self.behind(src) {
                     self.flow_into(self.f.local_origin[spl.base as usize], org, entry, SD_KEEP, s.place);
@@ -4599,8 +4083,6 @@ extend Gen {
                 }
             }
             if own != BF_NONE {
-                // No local keeps `own` live between the points: its flows into it at the entry
-                // (reborrow chains) and its loan at the exit pass on where they arrive.
                 self.subset_d(own, dor, entry, SD_KEEP);
                 self.subset_d(own, dor, exit, SD_KEEP);
             }
@@ -4608,9 +4090,6 @@ extend Gen {
         self.write_place(s.place, exit, s.span);
     }
 
-    // What by-reference capture `p` holds lies behind the closure value's reference to it (origin
-    // `org`, stored into `dst`), as it does behind `&p`: a call of the closure through a value or a
-    // bound returns those borrows.
     fn cap_contents(self: &mut Self, p: ir::PlaceId, org: u32, entry: u32, dst: ir::PlaceId) {
         let po = self.f.local_origin[self.place_of(p).base as usize];
         if self.behind(p) {
@@ -4623,8 +4102,6 @@ extend Gen {
     fn stmt_assign(self: &mut Self, s: &ir::Statement, entry: u32, exit: u32) {
         let rv = self.body().rvalue(s.rvalue);
         let mut dor = self.origin_of_place(s.place);
-        // A raw-pointer destination is the unsafe world's handoff: the stored value's origins do
-        // not flow through it.
         {
             let dty = self.place_of(s.place).ty;
             if dty != TYPE_NONE && self.owner().ast_of(self.body().module).type_at(dty).kind == TypeKind::TYPE_POINTER {
@@ -4635,7 +4112,6 @@ extend Gen {
             self.borrow_place(s, rv.a, rv.b == 1, dor, entry, exit);
             return;
         }
-        // An array's slice view borrows the array like `&x` / `&mut x`: the view holds the loan.
         if rv.kind == ir::RV_USE && rv.b != 0 {
             let op = self.body().operand(rv.a);
             if op.kind == ir::OP_COPY || op.kind == ir::OP_MOVE {
@@ -4644,7 +4120,6 @@ extend Gen {
             }
         }
         if rv.kind == ir::RV_ADDR {
-            // Raw addresses live in the unsafe world; the base local stays live, nothing else.
             self.live_use(self.place_of(rv.a).base);
             self.write_place(s.place, exit, s.span);
             return;
@@ -4662,7 +4137,6 @@ extend Gen {
             if org == BF_NONE {
                 org = 0;
             }
-            // A closure whose body names a lifetime of this function holds that region.
             if self.loans && rv.item.node != NODE_NONE {
                 let bm = self.body().module;
                 for k in 0..self.owner().ast_of(bm).closure_lts.len() {
@@ -4685,11 +4159,8 @@ extend Gen {
                     continue;
                 }
                 let l0 = self.f.loans.len() as u32;
-                // A capture the closure's destruction cannot read flows into it, not into its drop
-                // origin (`Owner::cap_keep`).
                 self.no_drop = i < 64 && (self.owner().cap_keep_of(self.body().module, rv.item.node) >> i as u64 & 1u64) == 0;
                 if (mut_caps >> i as u64 & 1u64) != 0 {
-                    // A mutable capture is a mutable borrow held by the closure value.
                     let pl = self.place_of(op.data);
                     self.live_use(pl.base);
                     self.access(op.data, BF_NONE, ACC_WRITE, entry, s.span);
@@ -4698,7 +4169,6 @@ extend Gen {
                         self.cap_contents(op.data, org, entry, s.place);
                     }
                 } else if (ref_caps >> i as u64 & 1u64) != 0 {
-                    // A borrowed capture is a shared borrow held by the closure value.
                     let pl = self.place_of(op.data);
                     self.live_use(pl.base);
                     self.access(op.data, BF_NONE, ACC_READ, entry, s.span);
@@ -4715,7 +4185,6 @@ extend Gen {
                     if aor != BF_NONE && dor != BF_NONE && aor != dor {
                         self.cap_tags.push(CapTag { loan: BF_NONE, from: aor, to: dor, node: rv.item.node, k: i });
                     }
-                    // A copied `&mut` or `[]mut T` capture is a unique reborrow held by the closure.
                     self.reborrow_store(op.data, dor, s.place, exit, s.span);
                 }
                 for l in l0..self.f.loans.len() as u32 {
@@ -4726,12 +4195,7 @@ extend Gen {
             self.write_place(s.place, exit, s.span);
             return;
         }
-        // Value-carrying rvalues: read operands, flow borrow-carrying operand origins into the
-        // destination, then write.
         if rv.kind == ir::RV_USE || rv.kind == ir::RV_CAST || rv.kind == ir::RV_UNARY || rv.kind == ir::RV_DYN || rv.kind == ir::RV_REPEAT {
-            // The `&mut`-copy-consumes rule is a REBIND rule: a `&mut` or `[]mut T` copied whole into a
-            // local of its own kind (`let r2 = r1`) moves; a store into a field reborrows below, and a
-            // coercion into the raw-pointer world does neither.
             let mut field_store = false;
             if rv.kind == ir::RV_USE {
                 let dpl = self.place_of(s.place);
@@ -4748,17 +4212,12 @@ extend Gen {
                 if field_store {
                     self.reborrow_store(op.data, dor, s.place, exit, s.span);
                 }
-                // Reading a VIEW value out of a non-carrying container (`v[0..2]` copies a slice)
-                // pins the container exactly like the call-result hook.
                 let opl = self.place_of(op.data);
                 if dor != BF_NONE && rv.kind == ir::RV_USE && opl.ty != TYPE_NONE && opl.proj_len != 0 {
                     self.pin_view(op.data, opl.ty, dor, self.store_level(s.place), exit, s.span);
                 }
             }
         } else if rv.kind == ir::RV_SLICE {
-            // Structural slicing yields a VIEW of the container's storage. An owned container (an
-            // array, a vector, a string the frame holds) is borrowed like `&c` / `&mut c`: the view
-            // holds the loan, and what the container holds lies behind it.
             let sub_mut = self.mut_view_ty(rv.target);
             if !self.behind(rv.a) && !self.view_ty(self.place_of(rv.a).ty) && !self.behind_raw(rv.a) {
                 if rv.b != ir::IR_NONE {
@@ -4770,8 +4229,6 @@ extend Gen {
                 self.borrow_place(s, rv.a, sub_mut, dor, entry, exit);
                 return;
             }
-            // A container reached through a reference or a view, or a view itself: the sub-view
-            // views the same storage, so it holds the reference's or the view's loans at their levels.
             let bpl = self.place_of(rv.a);
             self.live_use(bpl.base);
             self.access(rv.a, BF_NONE, ACC_READ, entry, s.span);
@@ -4782,30 +4239,19 @@ extend Gen {
                 self.op_read(rv.item.node, entry, s.span);
             }
             self.flow_into(self.origin_of_place(rv.a), dor, entry, SD_KEEP, s.place);
-            // A sub-view of a `[]mut T` reborrows its elements: shared for a `[]T`, exclusive for a
-            // `[]mut T`, for as long as the sub-view lives.
             if dor != BF_NONE && self.loans && self.mut_view_place(rv.a) && !self.behind_raw(rv.a) {
                 let lk = ast::pick(sub_mut, LK_MUT, LK_SHARED);
                 self.push_loan(false, true, self.store_level(s.place), rv.a, lk, dor, exit, s.span);
             }
         } else if rv.kind == ir::RV_BINARY {
-            // An operator never consumes its operands: an owning operand only reaches a built-in
-            // binary operator as a comparison, which the backend evaluates through the operands'
-            // addresses, so the read is not a move and the owner still drops it.
             self.calling = true;
             self.op_read(rv.a, entry, s.span);
             self.op_read(rv.b, entry, s.span);
             self.calling = false;
-        } else if rv.kind == ir::RV_INTRINSIC && ir::type_payload(rv.c) {
-            // No operands: `b` is the measured/described type.
-        } else if rv.kind == ir::RV_AGGREGATE || rv.kind == ir::RV_INTRINSIC || rv.kind == ir::RV_SIMD {
-            // A vector operation reads its operands; a store (whole, masked, scatter or compressing)
-            // writes through its `[]mut T` slice, as a call taking the view does (a raw pointer
-            // carries no loan).
+        } else if rv.kind == ir::RV_INTRINSIC && ir::type_payload(rv.c) {} else if rv.kind == ir::RV_AGGREGATE || rv.kind == ir::RV_INTRINSIC || rv.kind == ir::RV_SIMD {
             for i in 0..rv.b {
                 let opid = self.body().oper_arg((rv.a + i) as usize);
                 if opid == ir::IR_NONE {
-                    // Omitted struct member: no operand, C zero-fills.
                     continue;
                 }
                 self.op_read(opid, entry, s.span);
@@ -4835,8 +4281,6 @@ extend Gen {
         self.write_place(s.place, exit, s.span);
     }
 
-    // Kills: an assignment that overwrites a loan's borrowed storage (its path is a must-equal
-    // prefix of the loan's) ends the loan. Storage markers kill every loan based on their local.
     fn finish(self: &mut Self) {
         if !self.loans {
             return;
@@ -4847,9 +4291,6 @@ extend Gen {
             return;
         }
         if na * nl >= 1024 {
-            // Loans bucketed by their place's base local: a site can only kill loans on its own
-            // base (kill_covers demands equal bases), so the na*nl sweep shrinks to the matches.
-            // Bucket order is ascending loan id: exactly the subsequence the sweep pushed.
             let mut lb_start = replace(&mut self.owner().sc_lb_start, Vector::<u32>::new());
             let mut lb_flat = replace(&mut self.owner().sc_lb_flat, Vector::<u32>::new());
             let mut curp = replace(&mut self.owner().sc_curp, Vector::<u32>::new());
@@ -4902,10 +4343,6 @@ extend Gen {
                 }
             }
         }
-        // Reserved loans activate at the first later read of the holder temp. The pre-activation
-        // access list is point-sorted (the walk emits blocks and statements in order; ACC_ACT
-        // records appended below stay past the snapshot), so a lower bound plus a short forward
-        // scan replaces the full sweeps: the first ascending match IS the earliest point.
         let nacc = self.f.accesses.len();
         for l in 0..nl {
             if self.f.loans.at(l).kind != LK_RESERVED {
@@ -4939,8 +4376,6 @@ extend Gen {
             a = lo2;
             while a < nacc {
                 let ac = *self.f.accesses.at(a);
-                // A `&mut` holder temp is consumed (ACC_MOVE) when it lands in a user binding; that
-                // copy is the activation read.
                 if (ac.kind == ACC_READ || ac.kind == ACC_MOVE) && ac.place != BF_NONE && ac.point > ip && self.place_of(
                     ac.place,
                 ).base == holder {
@@ -4951,7 +4386,6 @@ extend Gen {
             }
             self.f.loans[l].activated_at = act;
             if act != BF_NONE {
-                // Activation asserts the mutable claim against every OTHER required loan.
                 let lpl = self.f.loans.at(l).place;
                 let lsp = self.f.loans.at(l).span;
                 self.access(lpl, BF_NONE, ACC_ACT, act, lsp);
@@ -4959,7 +4393,6 @@ extend Gen {
         }
     }
 
-    // Is `a`'s projection path a must-equal prefix of `b`'s (same base)?
     const fn kill_covers(self: &Self, a: ir::PlaceId, bp: ir::PlaceId) bool {
         let pa = self.place_of(a);
         let pb = self.place_of(bp);
@@ -4979,7 +4412,6 @@ extend Gen {
                 return false;
             }
             if ea.kind == ir::PJ_INDEX_OP {
-                // A dynamic index cannot prove it hits the borrowed element.
                 return false;
             }
         }
@@ -4987,8 +4419,6 @@ extend Gen {
     }
 }
 
-/// May accesses of `a` and `b` touch overlapping storage? Same base local, and neither path proves
-/// disjointness (differing fields, variants, or constant indexes) before one ends.
 pub(package) const fn places_conflict(b: &ir::CoreBody, a: ir::PlaceId, c: ir::PlaceId) bool {
     let pa = b.place(a);
     let pc = b.place(c);
@@ -5000,17 +4430,12 @@ pub(package) const fn places_conflict(b: &ir::CoreBody, a: ir::PlaceId, c: ir::P
         let ea = b.proj(pa.proj_start + i);
         let ec = b.proj(pc.proj_start + i);
         if ea.kind != ec.kind {
-            // Differing shapes at the same depth still reach overlapping storage only through the
-            // same chain; stay conservative and report overlap.
             return true;
         }
         if ea.kind == ir::PJ_FIELD && ea.data == ir::IR_NONE && ea.sub == NODE_NONE {
-            // A reflection-binder member has no per-field identity yet; expansion re-proves each
-            // copy, so two such projections never conflict here.
             return false;
         }
         if ea.kind == ir::PJ_FIELD && (ea.data == ir::PJ_UNION_FIELD || ec.data == ir::PJ_UNION_FIELD) {
-            // Union members share storage whatever the field.
             return true;
         }
         if ea.kind == ir::PJ_FIELD && ir::fields_differ(&ea, &ec) {
@@ -5024,8 +4449,9 @@ pub(package) const fn places_conflict(b: &ir::CoreBody, a: ir::PlaceId, c: ir::P
 }
 
 extend Owner {
-    /// An ownership oracle over `pkg` (which must outlive it) with empty memo tables.
+    /// Ownership: `pkg` must remain valid and immutable for the lifetime of `Owner`.
     pub(package) fn new(pkg: *const loader::Package) Owner {
+        // Safety: caller guarantees `pkg` is a valid `Package` pointer outliving `Owner`.
         let p = unsafe &*pkg;
         let sm = p.prelude_lookup("SliceMut", true);
         let sl = p.prelude_lookup("Slice", true);
@@ -5043,16 +4469,17 @@ extend Owner {
     }
 
     pub(package) const fn p(self: &Self) &'static loader::Package {
+        // Safety: `Owner::new` requires `self.pkg` to outlive `self` as a valid immutable `Package`.
         return unsafe &*self.pkg;
     }
 
-    /// Module `m`'s frozen AST (types are read through it).
     pub(package) const fn ast_of(self: &Self, m: ModuleId) &'static Ast {
         return self.p().module_syntax(m);
     }
 
     fn src_of(self: &Self, m: ModuleId) str<'static> {
         let s = self.p().source_of(m as usize);
+        // Safety: `s` is backed by the immutable `Package`-owned module source buffer.
         return unsafe str::from_raw(s.ptr(), s.len());
     }
 
@@ -5064,7 +4491,6 @@ extend Owner {
         return s.slice(sp.start as usize, sp.end as usize) == what;
     }
 
-    /// The name of lifetime node `lt` of `a` (a use or a declaration), or empty.
     fn lt_name(self: &Self, a: &Ast, lt: NodeId) tok::Span {
         if lt == NODE_NONE {
             return tok::Span::empty();
@@ -5076,9 +4502,6 @@ extend Owner {
         return n.as_data.name.text;
     }
 
-    /// Does function `callee` take a `&'static` parameter (or a reference whose lifetime its signature
-    /// declares or implies to outlive `'static`)? An implicit autoref passed to one borrows for the
-    /// whole program.
     pub(package) fn takes_static_ref(self: &mut Self, callee: DefId) bool {
         let rel = self.callee_rel(callee);
         let mut stat = replace(&mut self.sc_stat, Vector::<u64>::new());
@@ -5102,8 +4525,7 @@ extend Owner {
         return r;
     }
 
-    /// The token of lifetime node `lt` of module `m`, a use or a declaration: its name's hash with bit
-    /// 63 set, 0 when elided (absent or `'_`). Equal names give equal tokens in every module.
+    /// Return a module-independent token for lifetime `lt` (bit 63 set | 63-bit name hash), or `0` if elided.
     pub(package) fn lt_tok(self: &Self, m: ModuleId, lt: NodeId) u64 {
         let sp = self.lt_name(self.ast_of(m), lt);
         if sp.end <= sp.start || self.span_text_is(m, sp, "'_") {
@@ -5112,11 +4534,8 @@ extend Owner {
         return 1u64 << 63 | fnv(self.src_of(m).slice(sp.start as usize, sp.end as usize)) & 0x7FFFFFFFFFFFFFFF;
     }
 
-    /// The outlives relation function `callee` declares between lifetime tokens: `(sup, sub)` pairs in
-    /// `rel_pool`, as the range `start << 16 | count`. It holds the bounds of the function's and its
-    /// extend's lifetime parameters, its `where` predicates, and the bounds its parameter types and
-    /// its extend's target imply through the declarations they name (`S<'x>` of `struct S<'a:
-    /// 'static>` gives `'x: 'static`). Memoized: call sites re-read the same signatures.
+    /// Return packed range `start << 16 | count` into `rel_pool` of `(sup, sub)` lifetime outlives
+    /// bounds declared or implied by `callee`'s signature and enclosing `extend`.
     pub(package) fn callee_rel(self: &mut Self, callee: DefId) u64 {
         if callee.node == NODE_NONE {
             return 0;
@@ -5135,8 +4554,6 @@ extend Owner {
         return self.rel_keep(key, start);
     }
 
-    /// The outlives relation among the lifetime parameters of struct or enum `d`, as `callee_rel`
-    /// gives it.
     pub(package) fn decl_rel(self: &mut Self, d: DefId) u64 {
         let key = skey_mix(skey_mix(0, d.module as u64 << 32 | d.node as u64), 2);
         switch self.rel_memo.get(&key) {
@@ -5152,7 +4569,6 @@ extend Owner {
         return self.rel_keep(key, start);
     }
 
-    // Record the pairs the relation appended to `rel_pool` from `start` as `key`'s relation.
     fn rel_keep(self: &mut Self, key: u64, start: usize) u64 {
         let r = start as u64 << 16 | ((self.rel_pool.len() - start) / 2) as u64;
         self.rel_memo.insert(key, r);
@@ -5191,7 +4607,6 @@ extend Owner {
         }
     }
 
-    // The bounds of lifetime parameters `lts` of module `m`.
     fn rel_lts(self: &Self, m: ModuleId, lts: NodeList, out: &mut Vector<u64>) {
         let a = self.ast_of(m);
         for i in 0..lts.len {
@@ -5203,9 +4618,6 @@ extend Owner {
         }
     }
 
-    // The bounds type node `tyn` of module `m` implies: each path to a struct or enum with bounded
-    // lifetime parameters relates the path's lifetime arguments as the declaration relates its
-    // parameters.
     fn rel_implied(self: &Self, m: ModuleId, tyn: NodeId, out: &mut Vector<u64>, depth: i32) {
         if tyn == NODE_NONE || depth > 6 {
             return;
@@ -5245,7 +4657,6 @@ extend Owner {
         if dk != NodeKind::NODE_STRUCT && dk != NodeKind::NODE_ENUM || lts.len == 0 {
             return;
         }
-        // The path's lifetime arguments by parameter position (0: elided).
         let mut toks = Vector::<u64>::new();
         toks.resize_default(lts.len as usize);
         let mut k: usize = 0;
@@ -5274,10 +4685,6 @@ extend Owner {
         }
     }
 
-    /// Add to `toks` every token relation `rel` relates to one of them, transitively: each token that
-    /// outlives one when `up`, else each token one outlives.
-    /// Relation `rel` with the (sup, sub) token pairs `extra` added, those of `tc::lt_class_tok`
-    /// aside.
     pub(package) fn rel_extend(self: &mut Self, rel: u64, extra: &Vector<u64>) u64 {
         let st = (rel >> 16) as usize;
         let n = (rel & 0xFFFF) as usize;
@@ -5301,7 +4708,6 @@ extend Owner {
         if n == 0 || toks.len() == 0 {
             return;
         }
-        // A pass that changes nothing ends the walk; each other pass adds one of at most 2n tokens.
         for _pass in 0..2 * n + 1 {
             let mut grew = false;
             for i in 0..n {
@@ -5320,15 +4726,12 @@ extend Owner {
         }
     }
 
-    /// The tokens relation `rel` makes `'static` into `out`: `'static` and each token declared or
-    /// implied to outlive it.
     pub(package) fn rel_static(self: &Self, rel: u64, out: &mut Vector<u64>) {
         out.truncate(0);
         out.push(static_tok());
         self.rel_widen(rel, true, out);
     }
 
-    /// Does relation `rel` declare a lifetime to outlive another lifetime than `'static`?
     pub(package) const fn rel_sup_any(self: &Self, rel: u64) bool {
         let st = (rel >> 16) as usize;
         let stt = static_tok();
@@ -5340,7 +4743,6 @@ extend Owner {
         return false;
     }
 
-    /// Does relation `rel` declare a lifetime of `toks` to outlive another lifetime than `'static`?
     pub(package) const fn rel_sup_in(self: &Self, rel: u64, toks: &Vector<u64>) bool {
         let st = (rel >> 16) as usize;
         let stt = static_tok();
@@ -5352,7 +4754,6 @@ extend Owner {
         return false;
     }
 
-    // Scan every module's items once for `extend T as Free`.
     fn build_ext(self: &mut Self) {
         if self.ext_built {
             return;
@@ -5435,10 +4836,6 @@ extend Owner {
         return false;
     }
 
-    // Is interface `d` the `Copy` marker, or does its superinterface closure reach it? The closure is
-    // built breadth-first over at most `COPY_CLOSURE_MAX` distinct interfaces (a larger hierarchy answers
-    // false, the conservative verdict: the parameter owns), as the typechecker's `dyn_super_closure` does
-    // for `tc_iface_requires_copy`, so both agree.
     fn iface_requires_copy(self: &Self, d: DefId) bool {
         let mut seen = Array::<DefId, COPY_CLOSURE_MAX> {};
         let mut n: usize = 0;
@@ -5485,8 +4882,6 @@ extend Owner {
         return false;
     }
 
-    // Is one of `bs` a `fn` bound (`*is_fn` set, the result is its `move` mark) or a bound that reaches
-    // `Copy` (the result is false)? True when neither: the bounds leave the parameter owning.
     fn bounds_own(self: &Self, m: ModuleId, bs: NodeList, is_fn: &mut bool) bool {
         let a = self.ast_of(m);
         for i in 0..bs.len {
@@ -5502,10 +4897,6 @@ extend Owner {
         return true;
     }
 
-    // Does a value of the type parameter `gp` own in the body of `self.at`? Rust's default: yes, unless
-    // its bounds (inline, or in a `where` clause that applies there: `Ast::where_scope`) reach `Copy`. A `fn` bound keeps its own rule: `fn move` owns, a
-    // plain `fn` copies. `Self` inside an interface's default body is copyable only when the interface
-    // requires `Copy`.
     fn param_owns(self: &Self, m: ModuleId, gp: NodeId) bool {
         let a = self.ast_of(m);
         let k = a.at_const(gp).kind;
@@ -5538,8 +4929,6 @@ extend Owner {
         return true;
     }
 
-    /// The captures of closure `node` (module `m`) its destruction may read (`cap_keep`); all when
-    /// its body was not analyzed.
     pub(package) fn cap_keep_of(self: &Self, m: ModuleId, node: NodeId) u64 {
         return switch self.cap_keep.get(&(m as u64 << 32 | node as u64)) {
             Some(v) => *v,
@@ -5553,14 +4942,11 @@ extend Owner {
         return self.owns_f(mid, ty, 0, 0, 0);
     }
 
-    // `[f0, f1)` is the substitution frame in `subst` that the generic parameters of `ty` read.
     fn owns_f(self: &mut Self, mid: ModuleId, ty: TypeId, f0: u32, f1: u32, depth: u32) bool {
         if ty == TYPE_NONE {
             return false;
         }
         if depth > WALK_DEPTH_MAX {
-            // Only an unbounded chain of ever-growing substitutions gets here, and each step adds
-            // nothing that owns: the least fixpoint is false. Never cached.
             self.low = BUSY_CUT;
             return false;
         }
@@ -5576,7 +4962,6 @@ extend Owner {
             return self.param_owns(y.module, y.as_data.decl);
         }
         if y.kind == TypeKind::TYPE_ASSOC {
-            // `T::Output` is known per instance only: it owns, as an unbounded parameter does.
             return true;
         }
         if y.kind != TypeKind::TYPE_ARRAY && y.kind != TypeKind::TYPE_DYN && y.kind != TypeKind::TYPE_FUNCTION && y.kind != TypeKind::TYPE_STRUCT && y.kind != TypeKind::TYPE_ENUM && y.kind != TypeKind::TYPE_INSTANCE {
@@ -5585,8 +4970,6 @@ extend Owner {
         if !y.concrete {
             return self.owns_raw(mid, &y, f0, f1, depth);
         }
-        // A concrete type reads no frame, so its verdict is a pure function of (mid, ty) — and of
-        // `ty` alone when published in the package table.
         let global = (ty & TYPE_PROV) == 0 && a.gt.p != null;
         let c = cache_get(&mut self.owns_arr, self.shared, 0, mid, ty, global);
         if c >= 0 {
@@ -5660,7 +5043,6 @@ extend Owner {
         while i < gens.len && i as u8 < it.n {
             let gid = self.ast_of(ext.module).list(gens)[i as usize];
             if self.param_has_free_bound(ext.module, gid) && !self.owns_f(mid, it.args[i as usize], f0, f1, depth + 1) {
-                // The extend does not cover this instance: it derives ownership from its members.
                 return self.derives(mid, y, f0, f1, depth);
             }
             i = i + 1;
@@ -5668,9 +5050,6 @@ extend Owner {
         return true;
     }
 
-    // Member-derived ownership: a non-union aggregate with no explicit conformance owns memory when
-    // any member does. Instances judge members under their argument substitution, whose arguments
-    // read the caller's frame.
     fn derives(self: &mut Self, mid: ModuleId, y: &Ty, f0: u32, f1: u32, depth: u32) bool {
         let mut om: ModuleId = 0;
         let mut od = NODE_NONE;
@@ -5732,7 +5111,6 @@ extend Owner {
         return r;
     }
 
-    // Push the member types of aggregate `dn` (fields, tuple members, variant payloads) onto `tys`.
     fn push_member_types(self: &mut Self, om: ModuleId, od: NodeId) {
         let is_enum = self.ast_of(om).at_const(od).kind == NodeKind::NODE_ENUM;
         let ms = self.ast_of(om).ext(od).aggregate.members;
@@ -5740,7 +5118,6 @@ extend Owner {
         for i in 0..ms.len {
             let mid2 = self.ast_of(om).list(ms)[i as usize];
             let mn = *self.ast_of(om).at_const(mid2);
-            // Tuple members are bare type nodes; named members are NODE_FIELD.
             if !is_enum && (mn.kind == NodeKind::NODE_FIELD || is_tuple) {
                 let tn = self.ast_of(om).member_type_node(mid2, true);
                 self.tys.push(self.ast_of(om).type_of(tn));
@@ -5754,13 +5131,6 @@ extend Owner {
         }
     }
 
-    // Cycle handling for the owns and carries walks. `busy` holds the (mid, ty) keys on the walk's
-    // stack. A walk that meets a busy key assumes false: both verdicts are unions over members, so
-    // a cycle adds nothing and false is the least fixpoint. The assumption is exact for the type
-    // that opened the cycle, but a type inside the cycle computed under it may be wrong, so a
-    // verdict is final only when it assumed nothing about a type entered before it. `low` is the
-    // lowest stack index assumed so far: BUSY_NONE when none, BUSY_CUT after a depth cut.
-    // Enter `(mid, ty)`: its stack index, or BUSY_HIT when it is already on the stack.
     fn busy_enter(self: &mut Self, mid: ModuleId, ty: TypeId) i64 {
         let key = mid as u64 << 32 | ty as u64;
         for b in 0..self.busy.len() {
@@ -5776,8 +5146,6 @@ extend Owner {
         return self.busy.len() as i64 - 1;
     }
 
-    // Close the entry at stack index `at` (`outer` is `low` from before the entry): true when its
-    // verdict is final, so the caller may cache it.
     const fn busy_leave(self: &mut Self, at: i64, outer: i64) bool {
         let _ = self.busy.pop();
         let exact = self.low >= at;
@@ -5787,8 +5155,6 @@ extend Owner {
         return exact;
     }
 
-    /// The field declarations and member types of a struct (or struct instance) value; false for
-    /// every other shape. Types are the OWNER module's recorded member types (`om`).
     pub(package) fn agg_fields(
         self: &mut Self,
         mid: ModuleId,
@@ -5823,7 +5189,6 @@ extend Owner {
             for i in 0..ms.len {
                 let mid2 = oa.list(ms)[i as usize];
                 let mn = *oa.at_const(mid2);
-                // Tuple members are bare type nodes named `_i`; named members are NODE_FIELD.
                 if is_tuple {
                     decls.push(mid2);
                     tys.push(oa.type_of(mid2));
@@ -5837,10 +5202,8 @@ extend Owner {
         return true;
     }
 
-    /// Does destroying a value of `(mid, ty)` observe the borrows it carries? Only an explicit
-    /// `Free` can read through them: derived destruction frees owned members and never reads a
-    /// reference. So a carrying type observes when it has an explicit conformance or a member does
-    /// (for an instance: a type argument or a concrete member). Other kinds answer yes.
+    /// Return true when dropping `(mid, ty)` can observe borrows it carries (only an explicit `Free`
+    /// impl or a member with one can read through references; derived drops never do).
     pub(package) fn observes(self: &mut Self, mid: ModuleId, ty: TypeId) bool {
         return self.observes_f(mid, ty, 0);
     }
@@ -5880,8 +5243,6 @@ extend Owner {
             return self.observes_f(mid, y.as_data.arr.elem, depth + 1);
         }
         if y.kind == TypeKind::TYPE_FUNCTION && !y.fn_sig() && self.ast_of(y.module).at_const(y.as_data.decl).kind == NodeKind::NODE_CLOSURE {
-            // A closure has no destructor of its own: it destroys the captures it holds by value and
-            // never reads one it holds by reference.
             let by_ptr = switch self.ast_of(y.module).closure_fact_ref(y.as_data.decl) {
                 Some(cf) => cf.mut_caps | cf.ref_caps,
                 None => 0u64,
@@ -5938,8 +5299,7 @@ extend Owner {
         return r;
     }
 
-    /// Set `forest.covered` for every path of body module `mid` whose struct or tuple type has a
-    /// tracked child for each member. Enums, unions and every other kind stay unset.
+    /// Mark `forest.covered` for every struct or tuple path whose every member has a tracked child.
     pub(package) fn mark_covered(self: &Self, mid: ModuleId, forest: &mut mp::MoveForest) {
         for p in 0..forest.paths.len() {
             let ty = forest.paths.at(p).ty;
@@ -5972,7 +5332,7 @@ extend Owner {
                 } else if self.ast_of(om).at_const(m).kind == NodeKind::NODE_FIELD {
                     forest.field_child(p as u32, m)
                 } else {
-                    0u32 // not a field: nothing to track
+                    0u32
                 };
                 if c == mp::MP_NONE {
                     all = false;
@@ -5985,9 +5345,7 @@ extend Owner {
         }
     }
 
-    /// The generic parameters of aggregate `(m, decl)` that reach an `UnsafeCell` through its fields
-    /// (directly, behind pointers or references, or as an argument another aggregate keeps interior):
-    /// a shared reference to such a value can store values of those parameters. Bit i: parameter i.
+    /// Return a bitmask of generic parameters of `(m, decl)` that reach an `UnsafeCell` through fields.
     pub(package) fn interior_mask(self: &mut Self, m: ModuleId, decl: NodeId, depth: u32) u64 {
         if decl == NODE_NONE || depth > 6 {
             return 0;
@@ -6034,9 +5392,6 @@ extend Owner {
         return mask;
     }
 
-    /// Does a field or variant payload of declaration `(m, decl)`, through its declared types,
-    /// reach an `UnsafeCell` (its own type parameters aside: their arguments decide)? A recursive
-    /// type adds no cell by recursing.
     pub(package) fn decl_has_cell(self: &mut Self, m: ModuleId, decl: NodeId, depth: u32) bool {
         if decl == NODE_NONE {
             return false;
@@ -6083,7 +5438,6 @@ extend Owner {
         return r;
     }
 
-    // Does type node `tyn` (module `m`) reach an `UnsafeCell` (`decl_has_cell`)?
     fn node_has_cell(self: &mut Self, m: ModuleId, tyn: NodeId, depth: u32) bool {
         if tyn == NODE_NONE {
             return false;
@@ -6123,7 +5477,6 @@ extend Owner {
         return d.node != NODE_NONE && self.decl_has_cell(d.module, d.node, depth + 1);
     }
 
-    // The parameters of `decl` (module `m`) that type node `tyn` places in an interior position.
     fn interior_in(self: &mut Self, m: ModuleId, decl: NodeId, tyn: NodeId, depth: u32) u64 {
         if tyn == NODE_NONE || depth > 6 {
             return 0;
@@ -6168,7 +5521,6 @@ extend Owner {
         return r;
     }
 
-    // The generic parameters of `decl` (module `m`) type node `tyn` names anywhere.
     fn params_named(self: &Self, m: ModuleId, decl: NodeId, tyn: NodeId, depth: u32) u64 {
         if tyn == NODE_NONE || depth > 8 {
             return 0;
@@ -6203,7 +5555,6 @@ extend Owner {
         return r;
     }
 
-    /// Combine two 2-bit variances (1: covariant, 2: contravariant, 3: invariant, 0: unused).
     pub(package) const fn var_combine(outer: u64, inner: u64) u64 {
         if outer == 0 || inner == 0 {
             return 0;
@@ -6217,7 +5568,6 @@ extend Owner {
         return inner ^ 3;
     }
 
-    /// The 2-bit variance of parameter `idx` in `mask` (past 31 parameters: conservatively invariant).
     pub(package) const fn var_slot(mask: u64, idx: u32) u64 {
         if idx >= 31 {
             return 3;
@@ -6225,8 +5575,8 @@ extend Owner {
         return mask >> (2 * idx) as u64 & 3u64;
     }
 
-    /// Per-parameter 2-bit variance of aggregate `(m, decl)`: lifetimes `0..nlt`, then type params
-    /// `nlt..nlt + nt` (1: covariant, 2: contravariant, 3: invariant, 0: unused).
+    /// Return per-parameter 2-bit variance mask of `(m, decl)` (lifetimes first, then type params;
+    /// 0 unused, 1 covariant, 2 contravariant, 3 invariant).
     pub(package) fn var_mask(self: &mut Self, m: ModuleId, decl: NodeId, depth: u32) u64 {
         if decl == NODE_NONE || depth > 6 {
             return 0;
@@ -6423,8 +5773,6 @@ extend Owner {
             return false;
         }
         if depth > WALK_DEPTH_MAX {
-            // Unreachable for real types (every step enters a distinct busy key); may-hold is the
-            // sound answer. Never cached.
             self.low = BUSY_CUT;
             return true;
         }
@@ -6436,8 +5784,6 @@ extend Owner {
         if y.kind != TypeKind::TYPE_ARRAY && y.kind != TypeKind::TYPE_FUNCTION && y.kind != TypeKind::TYPE_STRUCT && y.kind != TypeKind::TYPE_ENUM && y.kind != TypeKind::TYPE_INSTANCE {
             return false;
         }
-        // `carries_go` reads no substitution frame, so its verdict is a pure function of (mid, ty)
-        // even for non-concrete types, and of `ty` alone when published in the package table.
         let global = (ty & TYPE_PROV) == 0 && a.gt.p != null;
         let c = cache_get(&mut self.carry_arr, self.shared, 1, mid, ty, global);
         if c >= 0 {
@@ -6462,8 +5808,6 @@ extend Owner {
             return self.carries_f(mid, e, depth + 1);
         }
         if y.fn_sig() {
-            // A function pointer whose type fixes a lifetime outside it holds that region: a call
-            // stores those arguments where the value keeps them (`Gen::sig_call`).
             for k in 0..self.ast_of(mid).sig_lt_len(&y) {
                 if self.ast_of(mid).sig_lt_class(&y, k) >= LC_OUTER {
                     return true;
@@ -6479,7 +5823,6 @@ extend Owner {
                     if (cf.mut_caps | cf.ref_caps) != 0 {
                         return true;
                     }
-                    // A body naming an enclosing function's lifetime holds that region.
                     let cls = &a.closure_lts;
                     for k in 0..cls.len() {
                         if (cls[k] >> 32) as NodeId == y.as_data.decl {
@@ -6524,8 +5867,6 @@ extend Owner {
         } else {
             return false;
         }
-        // A view type (a `str`, a slice, any aggregate declaring lifetime params) is a borrow by
-        // declaration even when its fields are raw: values of it pin what they were made from.
         if od != NODE_NONE && self.ast_of(om).lifetimes_of(od).len != 0 {
             return true;
         }
@@ -6546,18 +5887,15 @@ extend Owner {
         return r;
     }
 
-    /// The facts of body `b` over move forest `mf`, freshly allocated.
     pub(package) fn generate(self: &mut Self, b: &ir::CoreBody, mf: &mp::MoveForest) BodyFacts {
         let mut f = BodyFacts::empty();
         self.generate_into(b, mf, &mut f, true);
         return f;
     }
 
-    /// Fill `dst` in place, reusing its vector capacity across bodies (the reusable-context path). The
-    /// generator owns a BodyFacts by value, so `dst`'s reset storage is moved in, filled, and moved back.
-    /// With `loans` false only the move/init facts are produced (events, their block ranges and the
-    /// easy-block masks): origins, loans, accesses, subsets, kills and the liveness rows stay empty.
-    /// That is all drop elaboration reads, and all a body the loan-skip predicate cleared needs.
+    /// Populate `dst` in place for `b` over `mf`, reusing vector capacity across bodies.
+    /// When `loans` is false, emit only move/init events and easy-block masks (skipping origins,
+    /// loans, accesses, subsets, kills, and liveness summaries).
     pub(package) fn generate_into(
         self: &mut Self,
         b: &ir::CoreBody,
@@ -6596,8 +5934,6 @@ extend Owner {
         g.resolve_stores();
         g.resolve_interior();
         g.finish();
-        // Hand the filled facts back to `dst` and the scratch back to the owner; the throwaway
-        // empties return to `g`, freed when it drops.
         replace(dst, replace(&mut g.f, BodyFacts::empty()));
         self.sc_assign_sites = replace(&mut g.assign_sites, Vector::<KillSite>::new());
         self.sc_seen = replace(&mut g.seen, Vector::<u64>::new());
@@ -6607,9 +5943,6 @@ extend Owner {
     }
 }
 
-// ---- Reference-level edge algebra and Event packing proofs -----------------------------------------------
-
-/// Level 2 is absorbing under every edge, and canonical edges map levels 0 and 1 as documented.
 lemma bf_sd_level_canonical(e: u8, d: u32)
     ensures d >= 2 ==> sd_level(e, d) == 2
     ensures sd_level(SD_KEEP, 0) == 0 && sd_level(SD_KEEP, 1) == 1
@@ -6620,7 +5953,6 @@ lemma bf_sd_level_canonical(e: u8, d: u32)
     ensures sd_level(SD_KEEP_SAT, 0) == 0 && sd_level(SD_KEEP_SAT, 1) == 2
 {}
 
-/// `sd_then(a, b)` acts by function composition on reference levels 0, 1, and 2.
 lemma bf_sd_then_action(a: u8, b: u8, d: u32)
     requires d <= 2
     ensures sd_level(sd_then(a, b), d) == if sd_level(a, d) == SD_DROP {
@@ -6630,22 +5962,18 @@ lemma bf_sd_then_action(a: u8, b: u8, d: u32)
     }
 {}
 
-/// `SD_KEEP` is the left and right identity of `sd_then` on valid 4-bit edge encodings (`< 16`).
 lemma bf_sd_then_identity(e: u8)
     requires e < 16
     ensures sd_then(SD_KEEP, e) == e
     ensures sd_then(e, SD_KEEP) == e
 {}
 
-/// `sd_then` is associative on all valid 4-bit edge encodings (`16^3 = 4096` cases).
 @prove_exhaustive
 lemma bf_sd_then_assoc(a: u8, b: u8, c: u8)
     requires a < 16 && b < 16 && c < 16
     ensures sd_then(sd_then(a, b), c) == sd_then(a, sd_then(b, c))
 {}
 
-/// Lifting through one reference then dereferencing preserves level 0; lifting past 1 saturates;
-/// unlifting by 1 recovers level 0 from `SD_REF` while keeping level 2 saturated.
 lemma bf_sd_lift_sink_unlift(k: u32)
     ensures sd_level(sd_then(SD_REF, SD_DEREF), 0) == 0
     ensures sd_level(sd_then(SD_REF, SD_DEREF), 1) == 2
@@ -6654,7 +5982,6 @@ lemma bf_sd_lift_sink_unlift(k: u32)
     ensures k >= 2 ==> sd_lift(k) == SD_SAT && sd_sink(k) == SD_DEREF2
 {}
 
-/// `Event` packs `kind` (8 bits) and `path` (24 bits) without overlap or truncation.
 lemma bf_event_pack_roundtrip(kind: u8, path: u32, point: u32, sp: tok::Span)
     requires path <= 0xFFFFFFu32
     ensures ev(kind, path, point, sp).kind() == kind

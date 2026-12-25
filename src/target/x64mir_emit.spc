@@ -1,5 +1,7 @@
-// Post-RA x86-64 MIR edit application, post-RA MIR peepholes, and linear `x64::Code` emitter
-// (`target::x64mir_emit`).
+// Post-RA x86-64 MIR pipeline: applies `greedy_ra` edits into physical registers (`apply_ra`),
+// runs physical-register peepholes and spill-slot compaction (`post_ra_opt`), and emits `x64::Code`
+// bytes (`emit`). `apply_ra` consumes virtual-register `MirFn` and guarantees no live virtual
+// registers remain for `post_ra_opt` and `emit`.
 import lir::ir as *;
 import codegen::obj as ob;
 import codegen::place as place;
@@ -14,8 +16,6 @@ import target::intrin as intrin;
 const TAIL_REG: u32 = 0xFFFFFF00;
 const X64_PHYS_MAX: u32 = 48; // 0..15 GP, 16..47 XMM0..XMM31
 const X64_PHYS_MASK: u64 = 0x0000FFFFFFFFFFFFu64;
-
-// ---- Physical/virtual register & operand predicates ----
 
 const fn is_vreg(r: u32) bool {
     return r >= m::VREG_BASE && r < m::MEM_OUT;
@@ -119,10 +119,6 @@ const fn is_tied_op(op: u8, sub: u8) bool {
     return op == m::MI_ATOMIC && (sub == m::AT_XCHG || sub == m::AT_XADD);
 }
 
-// ============================================================================
-// 1. Apply RA edits & rewrite virtual registers to physical registers
-// ============================================================================
-
 fn emit_spill_store(mf: &m::MirFn, ra_res: &gra::RaResult, e: gra::RaEdit, line_idx: u16, out: &mut Vector<m::MInst>) bool {
     if e.phys >= m::VREG_BASE as u8 || e.slot as usize >= mf.slot_off.len() {
         return false;
@@ -164,7 +160,6 @@ fn emit_before_edit(mf: &m::MirFn, ra_res: &gra::RaResult, e: gra::RaEdit, line_
         if e.phys >= m::VREG_BASE as u8 {
             return false;
         }
-        // `e.vreg` from `greedy_ra` is always a 0-based vreg index (`0..mf.nvregs`).
         let vid = e.vreg;
         if vid as usize >= mf.vreg_def.len() {
             return false;
@@ -360,8 +355,8 @@ const fn rewrite_fold_mem(ins: &mut m::MInst, fold_op: u8, fold_slot: u32, ra_re
     return true;
 }
 
-/// Rewrite virtual-register `mf` into physical-register `mf` by applying `ra_res` edits.
 @noinline
+/// Rewrite virtual-register `mf` into physical registers by applying `ra_res` edits; return false on invalid assignment or edit.
 pub(package) fn apply_ra(mf: &mut m::MirFn, ra_res: &gra::RaResult, cfg: &m::MirCfg) bool {
     let ninst = mf.insts.len();
     if ra_res.inst_rd.len() != ninst || ra_res.inst_wr.len() != ninst {
@@ -372,7 +367,6 @@ pub(package) fn apply_ra(mf: &mut m::MirFn, ra_res: &gra::RaResult, cfg: &m::Mir
     mf.slot_off.truncate(0);
     mf.slot_off.extend_copy(&ra_res.slot_off);
 
-    // Check if `ra_res.edits` is already sorted by `inst`; if not, stably sort edit indices.
     let ned = ra_res.edits.len();
     let mut sorted = true;
     for k in 1..ned {
@@ -395,10 +389,6 @@ pub(package) fn apply_ra(mf: &mut m::MirFn, ra_res: &gra::RaResult, cfg: &m::Mir
         }
     }
 
-    // Rematerialize spilled single-def `MI_LEA(dst=v, base=vb, idx=NO_REG, disp)` directly from `vb`'s
-    // physical CSR `p` whenever `p` is exclusively owned by `vb` (defined once in block 0 and never
-    // written anywhere else in the function, e.g. `self`, `pk`, `b`), eliminating spill stores/loads
-    // before stack-slot coloring merges slots across unrelated vregs.
     let nv = mf.nvregs as usize;
     let mut remat_lea_p = Vector::<u8>::new();
     let mut remat_lea_disp = Vector::<i32>::new();
@@ -616,7 +606,7 @@ pub(package) fn apply_ra(mf: &mut m::MirFn, ra_res: &gra::RaResult, cfg: &m::Mir
             let mut ins = mf.insts[i];
             let line_idx = ins.line_idx;
 
-            // Phase 0: `EDIT_STORE_BEFORE` strictly precedes Phase 1 (`RELOAD`/`REMAT`/`COPY`).
+            // `EDIT_STORE_BEFORE` must precede reload/remat/copy edits so evicted values save before registers overwrite.
             for k in e_lo..e_hi {
                 let ei = if sorted {
                     k
@@ -631,7 +621,6 @@ pub(package) fn apply_ra(mf: &mut m::MirFn, ra_res: &gra::RaResult, cfg: &m::Mir
                 }
             }
 
-            // Phase 1: before-inst edits (RELOAD, REMAT, COPY) and scan at-inst edits.
             let before_lo = new_insts.len();
             let mut del_copy = false;
             let mut has_fold = false;
@@ -674,7 +663,6 @@ pub(package) fn apply_ra(mf: &mut m::MirFn, ra_res: &gra::RaResult, cfg: &m::Mir
                 }
             }
 
-            // Phase 2: at-inst operand rewrite & fold.
             if (ins.fl & m::MIF_DEAD) == 0 && !del_copy {
                 let rd_map = ra_res.inst_rd[i];
                 let wr_map = ra_res.inst_wr[i];
@@ -749,7 +737,6 @@ pub(package) fn apply_ra(mf: &mut m::MirFn, ra_res: &gra::RaResult, cfg: &m::Mir
                     }
                 }
 
-                // Ensure two-address invariant `dst == src0` (preserving EFLAGS via pure copy if needed).
                 if (is_tied_op(ins.op, ins.sub) || (ins.op == m::MI_SIMD || ins.op == m::MI_ASM && ins.sub == 1) && (ins.fl & m::MIF_TIED) != 0) && is_phys(
                     ins.dst,
                 ) && is_phys(ins.src0) && ins.dst != ins.src0 {
@@ -761,9 +748,6 @@ pub(package) fn apply_ra(mf: &mut m::MirFn, ra_res: &gra::RaResult, cfg: &m::Mir
                         ins.src0 = ins.src1;
                         ins.src1 = tmp;
                     } else if ins.dst != ins.src1 && ins.dst != ins.base && ins.dst != ins.idx && !(ins.op == m::MI_SHIFT_CL && ins.dst == x::RCX) {
-                        // If `ins.src0` came solely from a Phase 1 `MI_SPILL_LD` (reload) and is not
-                        // also used by another operand or subsequent before-edit, retarget that reload
-                        // directly into `ins.dst` to eliminate the extra copy.
                         let mut retargeted = false;
                         if ins.src0 != ins.src1 && ins.src0 != ins.base && ins.src0 != ins.idx && is_fp(ins.dst) == is_fp(
                             ins.src0,
@@ -820,7 +804,6 @@ pub(package) fn apply_ra(mf: &mut m::MirFn, ra_res: &gra::RaResult, cfg: &m::Mir
                 new_insts.push(ins);
             }
 
-            // Phase 3: after-inst edits (STORE).
             for k in e_lo..e_hi {
                 let ei = if sorted {
                     k
@@ -842,7 +825,6 @@ pub(package) fn apply_ra(mf: &mut m::MirFn, ra_res: &gra::RaResult, cfg: &m::Mir
         mf.blocks.index_mut(b).hi = new_insts.len() as u32;
     }
 
-    // Final invariant check: no live physical instruction holds a virtual register or invalid phys sentinel.
     for i in 0..new_insts.len() {
         let ins = new_insts[i];
         if (ins.fl & m::MIF_DEAD) != 0 {
@@ -856,10 +838,6 @@ pub(package) fn apply_ra(mf: &mut m::MirFn, ra_res: &gra::RaResult, cfg: &m::Mir
     mf.insts = new_insts;
     return true;
 }
-
-// ============================================================================
-// 2. Post-RA physical-register MIR peepholes
-// ============================================================================
 
 const CAN_REWRITE_ANY_MASK: u64 = 1u64 << m::MI_CMP_RR | 1u64 << m::MI_CMP_RI | 1u64 << m::MI_CMP_RM | 1u64 << m::MI_TEST_RR | 1u64 << m::MI_TEST_RI | 1u64 << m::MI_TEST_RM | 1u64 << m::MI_BT_RR | 1u64 << m::MI_BT_RI | 1u64 << m::MI_FP_CMP_RR | 1u64 << m::MI_FP_CMP_RM | 1u64 << m::MI_STORE | 1u64 << m::MI_FP_STORE | 1u64 << m::MI_LOAD | 1u64 << m::MI_FP_LOAD | 1u64 << m::MI_MOVSX_M | 1u64 << m::MI_MOVZX_M | 1u64 << m::MI_LEA | 1u64 << m::MI_MOVSX | 1u64 << m::MI_MOVZX | 1u64 << m::MI_IMUL_RRI | 1u64 << m::MI_BIT | 1u64 << m::MI_SHX | 1u64 << m::MI_COPY;
 const CAN_REWRITE_NONTIED_MASK: u64 = 1u64 << m::MI_ALU_RR | 1u64 << m::MI_IMUL_RR | 1u64 << m::MI_CMOV_RR | 1u64 << m::MI_FP_ALU_RR | 1u64 << m::MI_ALU_RM | 1u64 << m::MI_IMUL_RM | 1u64 << m::MI_CMOV_RM | 1u64 << m::MI_FP_ALU_RM;
@@ -1185,7 +1163,6 @@ const fn can_prop_read(r: u32, copy_of: &[u32; 48], copy_full: &[bool; 48], need
     return src;
 }
 
-// Backward transfer of GP registers (0..15) whose bits 8..63 are read before overwrite across block `b`.
 @inline
 const fn wide_transfer_block(
     mf: &m::MirFn,
@@ -1266,13 +1243,9 @@ const fn wide_transfer_block(
             if is_gp(ins.idx) {
                 w |= rbit(ins.idx);
             }
-        } else if ins.op == m::MI_SPILL_ST && ins.sz == 1 {
-            // 1-byte spill store only reads low byte.
-        } else if (ins.op == m::MI_MOVZX || ins.op == m::MI_MOVSX) && ins.sub == 1 {
-            // `movzbl`/`movsbl` reads only low byte.
-        } else if ins.op == m::MI_RET && ins.sz == 1 && mf.ret_mask == rbit(x::RAX) {
-            // 1-byte scalar return reads only `%al`.
-        } else {
+        } else if ins.op == m::MI_SPILL_ST && ins.sz == 1 {} else if (ins.op == m::MI_MOVZX || ins.op == m::MI_MOVSX) && ins.sub == 1 {} else if ins.op == m::MI_RET && ins.sz == 1 && mf.ret_mask == rbit(
+            x::RAX,
+        ) {} else {
             w |= rmask;
         }
         if ins.op == m::MI_CALL {
@@ -1310,9 +1283,6 @@ const fn wide_transfer_block(
     return (w & 0xFFFFu64) as u16;
 }
 
-// Distance-N private `MI_SPILL_LD` into consumer folding: private spill slots cannot alias heap
-// memory, so fold a `MI_SPILL_LD` up to 10 live instructions forward into its sole consumer when
-// `rd` is untouched and the slot is not overwritten in between.
 @noinline
 fn post_ra_spill_fold(
     mf: &mut m::MirFn,
@@ -1361,7 +1331,6 @@ fn post_ra_spill_fold(
             steps += 1;
             k += 1;
         }
-        // Distance-0 (adjacent) is already handled by Pass 3 with zero extra forward liveness scan.
         if target_k >= hi || steps == 0 {
             continue;
         }
@@ -1529,10 +1498,6 @@ fn post_ra_spill_fold(
     }
 }
 
-// Try to keep GP register `r` unclobbered over `mf.blocks[blk_id]` starting at `scan_lo` by
-// renaming a single dead-at-exit local def of `r` (plus its local reads in the same block) to a
-// free caller-saved or already-used CSR GP register. Returns `true` iff `r` is now unclobbered
-// across `[scan_lo..blk.hi)`.
 fn try_free_reg_for_sink(
     mf: &mut m::MirFn,
     blk_id: usize,
@@ -1638,8 +1603,7 @@ fn try_free_reg_for_sink(
     return true;
 }
 
-/// Run post-RA physical-register MIR peepholes (self-copy, z32 zero-ext, copy prop,
-/// spill store-load fwd / dead spill store, flag reuse, dead pure writes).
+/// Run physical-register MIR peepholes (copy/const/spill forwarding, flag reuse, dead writes, spill compaction, and trampoline cleanup) on `mf`.
 pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
     let nb = mf.blocks.len();
     let nslots = mf.slot_off.len();
@@ -1650,9 +1614,6 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
     slot_sz.resize_default(nslots);
     slot_st.resize_default(nslots);
 
-    // Precompute acyclic forward predecessor sets (up to 4 preds, all `p < b`, no jump-table targets)
-    // so Pass 1 intersects live spill-slot bindings, `copy_of`, and `z32` across both fallthrough
-    // edges and diamond merges (keeping `slot_st` strictly block-local).
     let mut pred_cnt = Vector::<u8>::with_capacity(nb);
     let mut pred_bad = Vector::<bool>::with_capacity(nb);
     let mut pred_list = Vector::<u32>::with_capacity(nb * 4);
@@ -1861,7 +1822,6 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
         let lo = mf.blocks[b].lo as usize;
         let hi = mf.blocks[b].hi as usize;
 
-        // ---- Pass 1: Forward self-copy, z32, copy/const propagation, spill store-to-load fwd & dead spill stores ----
         let mut copy_of: [u32; 48] = [m::NO_REG; 48];
         let mut copy_full: [bool; 48] = [false; 48];
         let mut const_idx: [u32; 16] = [m::NO_REG; 16];
@@ -2014,7 +1974,6 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
                 continue;
             }
 
-            // 1a. Self-copy, redundant same-value copy, and redundant XMM zero-fill elimination.
             if ins.op == m::MI_COPY && is_phys(ins.dst) && is_phys(ins.src0) {
                 let same_val = ins.dst == ins.src0 || copy_of[ins.dst as usize] == ins.src0 && (is_fp(ins.dst) && copy_full[ins.dst as usize] || !is_fp(
                     ins.dst,
@@ -2081,7 +2040,6 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
                 }
             }
 
-            // 1b. Spill store-to-load forwarding & dead spill-store elimination.
             if ins.op == m::MI_SPILL_LD && ins.disp >= 0 && ins.disp as usize < nslots {
                 let s = ins.disp as usize;
                 let r = slot_reg[s];
@@ -2124,7 +2082,6 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
                 }
             } else if ins.op == m::MI_SPILL_ST && ins.disp >= 0 && ins.disp as usize < nslots {
                 let s = ins.disp as usize;
-                // Propagate copy into `MI_SPILL_ST` src0 if available.
                 let need_full = (ins.fl & m::MIF_FP) != 0 || ins.sz == 0 || ins.sz > 4;
                 let ps = can_prop_read(ins.src0, &copy_of, &copy_full, need_full);
                 if ps != m::NO_REG {
@@ -2144,7 +2101,6 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
                 continue;
             }
 
-            // 1b2. Local `[MEM_RSP + disp]` store-to-load forwarding (exact offset, zero-alias window).
             if rsp_n != 0 && ins.base == m::MEM_RSP && ins.idx == m::NO_REG && (ins.fl & m::MIF_VOLATILE) == 0 {
                 let mut hit: usize = 4;
                 for rk in 0..rsp_n {
@@ -2158,7 +2114,6 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
                 }
             }
 
-            // 1b3. Immutable incoming stack-arg (`[MEM_FB + disp]`) load caching & forwarding.
             if track_fb && fb_n != 0 && ins.base == m::MEM_FB && ins.idx == m::NO_REG && (ins.fl & m::MIF_VOLATILE) == 0 {
                 let mut fhit: usize = 4;
                 for fk in 0..fb_n {
@@ -2172,8 +2127,6 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
                 }
             }
 
-            // If this instruction reads a folded spill slot whose value is still live in a GP register,
-            // forward it back to register-register/reg-imm form (avoiding the stack read and allowing dead-store elim).
             if ins.base == m::MEM_SPILL && ins.disp >= 0 && ins.disp as usize < nslots {
                 let s = ins.disp as usize;
                 let r = slot_reg[s];
@@ -2276,8 +2229,6 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
                 }
             }
 
-            // 1c. Forward copy propagation into read operands (skipping fixed-reg, tied src0,
-            // early-clobber dst, and MI_SIMD scratch clobbers).
             let fixed_op = ins.op == m::MI_IDIV || ins.op == m::MI_CALL || ins.op == m::MI_TAILCALL || ins.op == m::MI_RET || ins.op == m::MI_JTBL || ins.op == m::MI_ASM || ins.op == m::MI_SYS || ins.op == m::MI_ATOMIC;
             if !fixed_op {
                 let tied = (ins.fl & m::MIF_TIED) != 0 || is_tied_op(ins.op, ins.sub);
@@ -2330,7 +2281,6 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
                 }
             }
 
-            // Copy propagation may have turned a `MI_COPY` into a self-copy or redundant same-value copy.
             if ins.op == m::MI_COPY && is_phys(ins.dst) && is_phys(ins.src0) {
                 let same_val = ins.dst == ins.src0 || copy_of[ins.dst as usize] == ins.src0 && (is_fp(ins.dst) && copy_full[ins.dst as usize] || !is_fp(
                     ins.dst,
@@ -2339,7 +2289,6 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
                     mf.insts.index_mut(i).fl |= m::MIF_DEAD;
                     continue;
                 }
-                // Propagate a small (u32) `MI_MOVI` constant through `MI_COPY` so Pass 3 DCE drops the temp movi.
                 if is_gp(ins.dst) && is_gp(ins.src0) && const_idx[ins.src0 as usize] != m::NO_REG {
                     ins.op = m::MI_MOVI;
                     ins.imm_idx = const_idx[ins.src0 as usize];
@@ -2350,8 +2299,6 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
                 }
             }
 
-            // Propagate a small signed-32-bit `MI_MOVI` constant into `MI_STORE` -> `MI_STOREI`,
-            // `MI_CMP_RR` -> `MI_CMP_RI`, `MI_ALU_RR` -> `MI_ALU_RI`, and `MI_TEST_RR` -> `MI_TEST_RI`.
             if ins.op == m::MI_STORE && (ins.fl & m::MIF_VOLATILE) == 0 && is_gp(ins.src0) && const_idx[ins.src0 as usize] != m::NO_REG {
                 let c_idx = const_idx[ins.src0 as usize];
                 if c_idx as usize < mf.imm_pool.len() {
@@ -2407,10 +2354,8 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
                 }
             }
 
-            // 1c2. Rewrite unfused `test reg, sign_bit` -> macro-fused `test reg, reg` (`js`/`jns`)
-            // and `test r32, high_mask` (e.g. `0xC0000000`) -> macro-fused `cmp r32, low_mask` (`jbe`/`ja`).
             if ins.op == m::MI_TEST_RI && is_gp(ins.src0) && (ins.sz == 1 || ins.sz == 4) {
-                let mut kind_rw: u8 = 0; // 1 = test_rr (E->NS, NE->S), 2 = cmp_ri (E->BE, NE->A)
+                let mut kind_rw: u8 = 0;
                 let mut cmp_lo: u32 = 0;
                 if ins.sz == 1 {
                     if (imm_of(mf, &ins) as u64 & 0xFFu64) == 0x80u64 {
@@ -2488,7 +2433,6 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
                 }
             }
 
-            // 1d. Redundant 32-bit zero-extension elimination (`z32`).
             if ins.op == m::MI_MOVZX && ins.sub == 4 && ins.sz == 8 && is_gp(ins.src0) && (z32 & 1u32 << ins.src0) != 0 {
                 if ins.dst == ins.src0 {
                     mf.insts.index_mut(i).fl |= m::MIF_DEAD;
@@ -2500,12 +2444,9 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
                 mf.insts[i] = ins;
             }
 
-            // Update tracking state after `ins`.
             let prev_z32 = z32;
             let wr = inst_writes_mask(mf, &ins);
 
-            // Transfer cached spill-slot / frame-slot register bindings to any unclobbered
-            // copy alias before invalidating `copy_of` for written/clobbered registers.
             if wr != 0 {
                 for s in 0..nslots {
                     let sr = slot_reg[s];
@@ -2637,7 +2578,6 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
                 rsp_n = 0;
             }
 
-            // Record small u32 `MI_MOVI` constants for copy folding and zeroed XMM registers.
             if is_fp_zero_imm(mf, &ins) {
                 xmm_zero |= 1u32 << ins.dst - m::FP_BASE;
             }
@@ -2671,7 +2611,6 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
                 copy_full[ins.dst as usize] = (prev_z32 & 1u32 << ins.src0) != 0;
             }
 
-            // Update `z32` for GP writes that zero bits 32..63.
             if inst_produces_z32(mf, &ins, prev_z32) {
                 z32 |= 1u32 << ins.dst;
             }
@@ -2715,7 +2654,6 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
             }
         }
 
-        // ---- Pass 1.5: 3-address `MI_COPY` + `ADD`/`SUB` -> `MI_LEA` (64-bit and 32-bit) fusion ----
         let mut i15 = lo;
         while i15 < hi {
             let ci = mf.insts[i15];
@@ -2784,7 +2722,6 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
                 }
             }
             if can_lea {
-                // Verify EFLAGS written by `nj` are not read before the next flag write / block end.
                 let mut fdead = true;
                 for k15 in j15 + 1..hi {
                     let u = mf.insts[k15];
@@ -2809,14 +2746,13 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
             i15 += 1;
         }
 
-        // ---- Pass 2: Flag reuse (GP ALU + `MI_SETCC` -> redundant `cmp dst, 0` / `test dst, dst` + duplicate cmp/test) ----
         let mut flag_reg: u32 = m::NO_REG;
         let mut flag_sz: u8 = 0;
-        let mut flag_logic = false; // true for AND/OR/XOR (OF=0, CF=0 exact); false for ADD/SUB/NEG (ZF/SF/PF only)
+        let mut flag_logic = false;
         let mut setcc_reg: u32 = m::NO_REG;
         let mut setcc_cc: u8 = 0;
-        let mut b8_clean: u32 = 0; // GP regs whose bits 8..31 are known zero (`0..=255`)
-        let mut b16_clean: u32 = 0; // GP regs whose bits 16..63 are known zero (`0..=65535`)
+        let mut b8_clean: u32 = 0;
+        let mut b16_clean: u32 = 0;
         let mut flag_pred: u32 = m::NONE_BLK;
         let mut live_cmp_op: u8 = 0;
         let mut live_cmp_sz: u8 = 0;
@@ -2853,8 +2789,6 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
             if (ins.fl & m::MIF_DEAD) != 0 {
                 continue;
             }
-            // Identical live-flag `MI_CMP_RR` / `MI_CMP_RI` / `MI_TEST_RR` / `MI_TEST_RI` elimination
-            // (e.g. `cmpl a, b; cmovb; [dead cmpl a, b]; cmova` or `if x < K {} else if x == K {}`).
             if live_cmp_op != 0 && ins.op == live_cmp_op && ins.sz == live_cmp_sz {
                 let same_cmp = if ins.op == m::MI_CMP_RR {
                     ins.src0 == live_cmp_a && ins.src1 == live_cmp_b
@@ -2872,7 +2806,6 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
                     continue;
                 }
             }
-            // Carry-flag fold: `setb %r; [movzbl %r, %r]; add/sub %r, dst` -> `adc/sbb $0, dst`.
             if setcc_reg != m::NO_REG && setcc_cc == x::CC_B as u8 && ins.op == m::MI_ALU_RR && (ins.sub == x::ADD as u8 || ins.sub == x::SUB as u8) && ins.sz >= 4 && is_gp(
                 ins.dst,
             ) && ins.dst == ins.src0 && ins.src1 == setcc_reg && ins.dst != setcc_reg {
@@ -2950,9 +2883,6 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
             if flag_reg != m::NO_REG && (is_zero_cmp || is_self_test) {
                 let mut ok = flag_logic && ins.sz == flag_sz;
                 if !ok {
-                    // For ADD/SUB/NEG (or narrow `testb` on `b8_clean` 32-bit logic op): verify every flag
-                    // consumer before the next flag write uses only ZF (for narrow) or ZF/SF/PF and flags
-                    // do not escape the block live.
                     let zf_only = ins.sz != flag_sz;
                     ok = true;
                     let mut ended = false;
@@ -2978,8 +2908,6 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
                             break;
                         }
                     }
-                    // Also safe if block ends in `MI_JCC` (the conditional jump already checked above, and the
-                    // other successor does not read flags).
                     if !ended {
                         let mut last_live = m::MI_NOP;
                         for j in i + 1..hi {
@@ -3002,7 +2930,6 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
                 }
             }
 
-            // Redundant 8/16->32/64 zero-extension elimination (`b8_clean` / `b16_clean`).
             if ins.op == m::MI_MOVZX && (ins.sz == 4 || ins.sz == 8) && is_gp(ins.src0) && (ins.sub == 1 && (b8_clean & 1u32 << ins.src0) != 0 || ins.sub == 2 && (b16_clean & 1u32 << ins.src0) != 0) {
                 if ins.dst == ins.src0 {
                     mf.insts.index_mut(i).fl |= m::MIF_DEAD;
@@ -3013,9 +2940,6 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
                 ins.sub = 0;
                 mf.insts[i] = ins;
             }
-            // Merge back-to-back `and r, k1; and r, k2` (same 32/64-bit GP reg, non-negative imms) and
-            // drop redundant `and r, 0xFF` / `and r, 0xFFFF` on already-clean regs when the next live
-            // instruction clobbers flags without reading them.
             if ins.op == m::MI_ALU_RI && ins.sub == x::AND as u8 && (ins.sz == 4 || ins.sz == 8) && is_gp(ins.dst) {
                 let v1 = imm_of(mf, &ins);
                 let mut nxt = i + 1;
@@ -3040,7 +2964,6 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
                 }
             }
 
-            // Update `b8_clean` (0..=255) and `b16_clean` (0..=65535) in bits 0..63.
             let prev_b8 = b8_clean;
             let prev_b16 = b16_clean;
             let wr_gp = inst_writes_mask(mf, &ins) as u32 & 0xFFFFu32;
@@ -3206,10 +3129,6 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
         }
     }
 
-    // Delete any `MI_SPILL_ST` to a spill slot that has zero live reads anywhere in the function
-    // (exposed by Pass 1 intra-block and multi-pred spill store-to-load forwarding), and narrow
-    // `MI_SPILL_ST` to 1 byte (`movb`) when every reader of that slot reads only byte 0 so
-    // `wide_live` drops redundant `movzbl` after feeding `MI_SETCC`.
     if nslots > 0 {
         let nb_st = mf.blocks.len();
         let mut slot_reads = Vector::<bool>::new();
@@ -3254,9 +3173,6 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
         }
     }
 
-    // ---- Inter-block physical-register liveness (`live_out[b]`) for Pass 3 ----
-    // Enables folding `MI_LOAD + MI_CMP/MI_TEST/MI_ALU` across block-ending branches and killing
-    // pure writes that are dead on all outgoing CFG paths.
     let nblk_l = mf.blocks.len();
     let keep_mask = rbit(x::RSP) | if cfg.fb < 16 {
         rbit(cfg.fb)
@@ -3380,8 +3296,6 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
         }
     }
 
-    // Inter-block backward `wide_live` (GP regs whose bits 8..63 are read before overwrite),
-    // computed only when the function contains `MI_SETCC` so byte-only booleans omit `movzbl`.
     let mut wide_out = Vector::<u16>::with_capacity(nblk_l);
     if has_setcc && converged {
         let mut wide_in = Vector::<u16>::with_capacity(nblk_l);
@@ -3439,9 +3353,6 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
             continue;
         }
 
-        // ---- Pass 2.9: Producer + `MI_COPY d, r` + trailing read-only uses of `r` -> write `d` directly ----
-        // Handles loop-latch patterns like `movl 12(%rcx), %ecx; movq %rcx, %rdx; cmpl $-1, %ecx; jne`
-        // where `r` is only kept alive past the copy by pure reads before dying at block exit or overwrite.
         for c in lo..hi {
             let cp = mf.insts[c];
             if (cp.fl & m::MIF_DEAD) != 0 || cp.op != m::MI_COPY || !is_phys(cp.dst) || !is_phys(cp.src0) || cp.dst == cp.src0 || is_fp(
@@ -3454,8 +3365,6 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
             if (keep_mask & (rbit(r) | rbit(d))) != 0 {
                 continue;
             }
-            // Find the non-tied producer `p < c` of `r` (or a `MI_COPY r, orig` + tied GP ALU/SHIFT/UNARY `r` pair)
-            // with no intervening reads/writes of `r` or `d`.
             let mut prod: usize = hi;
             let mut prod2: usize = hi;
             let mut prod_comm = false;
@@ -3489,7 +3398,6 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
                 }
                 let is_tied_gp_alu = !(flags_live_out[b] && inst_writes_flags(&pi)) && !is_fp(r) && pi.dst == r && pi.src0 == r && pi.src1 != d && pi.sz >= 4 && (cp.sz >= 8 || cp.sz == 4 && pi.sz == 4) && (pi.op == m::MI_ALU_RR || pi.op == m::MI_ALU_RI || pi.op == m::MI_SHIFT_RI || pi.op == m::MI_UNARY);
                 if is_tied_gp_alu {
-                    // Look backward for `MI_COPY r, orig` feeding `pi` with no intervening touch of `r` or `d`.
                     let mut q = p;
                     let mut qsteps: usize = 0;
                     while q > lo && qsteps < 8 {
@@ -3525,8 +3433,6 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
             if prod >= hi {
                 continue;
             }
-            // Scan forward from `c + 1`: ensure every remaining read of `r` is rewritable to `d`
-            // while `d` holds the copied value, and that `r` dies before block exit or is not live-out.
             let mut rewrites: [usize; 16] = [0; 16];
             let mut n_rew: usize = 0;
             let mut ok = true;
@@ -3644,8 +3550,6 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
                 mf.insts.index_mut(idx).fl |= m::MIF_DEAD;
                 continue;
             }
-            // Dead-destination `AND -> TEST` and `SUB -> CMP` when `dst` is dead and only flags are live.
-            // Also folds an immediately preceding non-narrowing `MI_COPY` so Pass 3 kills the copy.
             if !flags_dead && is_gp(ins.dst) && (overwritten & rbit(ins.dst)) != 0 {
                 let is_and_ri = ins.op == m::MI_ALU_RI && ins.sub == x::AND as u8 && ins.src0 == ins.dst;
                 let is_and_rr = ins.op == m::MI_ALU_RR && ins.sub == x::AND as u8 && ins.src0 == ins.dst && is_gp(
@@ -3683,7 +3587,6 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
                     mf.insts[idx] = ins;
                 }
             }
-            // Dead in-place `MI_MOVZX`/`MI_MOVSX` whose sole immediate consumer only reads `<= ins.sub` bytes.
             if next_idx < hi && (ins.op == m::MI_MOVZX || ins.op == m::MI_MOVSX) && is_gp(ins.dst) && ins.dst == ins.src0 && ins.sub != 0 && (ov_after_next & rbit(
                 ins.dst,
             )) != 0 {
@@ -3695,9 +3598,6 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
                     continue;
                 }
             }
-            // Narrow `MI_LOAD(sz=8, r)` / `MI_SPILL_LD(sz=8, r)` immediately followed by zero-extending
-            // `MI_COPY(sz=4, d, r)` into a 32-bit load directly into `d` (`movq mem, %rcx; movl %ecx, %ecx`
-            // -> `movl mem, %ecx`) when `d == r` or `r` is dead after the copy.
             if next_idx < hi && (ins.op == m::MI_LOAD || ins.op == m::MI_SPILL_LD && (ins.fl & m::MIF_FP) == 0) && ins.sz == 8 && is_gp(
                 ins.dst,
             ) && ins.base != m::MEM_RIP && (ins.fl & (m::MIF_GOT | m::MIF_VOLATILE)) == 0 {
@@ -3726,11 +3626,6 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
                     continue;
                 }
             }
-            // Fold an immediately preceding `MI_LOAD` / `MI_FP_LOAD` / `MI_SPILL_LD` into the next live
-            // consumer (`MI_CMP_*`, `MI_TEST_*`, `MI_ALU_RR`, `MI_IMUL_RR`, `MI_CMOV_RR`, `MI_MOVZX`,
-            // `MI_MOVSX`, `MI_FP_ALU_RR`, `MI_FP_CMP_RR`) when the loaded register is dead after that
-            // consumer. Because no live instruction executes between the load and the consumer, memory
-            // aliasing cannot occur.
             let is_gp_ld = (ins.op == m::MI_LOAD || ins.op == m::MI_SPILL_LD && (ins.fl & m::MIF_FP) == 0) && is_gp(
                 ins.dst,
             );
@@ -3769,7 +3664,6 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
                         u.src1 = m::NO_REG;
                         folded = true;
                     } else if u.op == m::MI_CMP_RR && u.src0 == rd && u.src1 != rd && sz_ok {
-                        // Mirror `cmp(mem, reg)` -> `cmp(reg, mem)` + mirrored CC on the sole flag user.
                         let mut n2 = next_idx + 1;
                         while n2 < hi && (mf.insts[n2].fl & m::MIF_DEAD) != 0 {
                             n2 += 1;
@@ -3877,7 +3771,6 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
                     }
                     mf.insts[next_idx] = u;
                     mf.insts.index_mut(idx).fl |= m::MIF_DEAD;
-                    // Recompute liveness state across the rewritten consumer `u`.
                     overwritten = ov_after_next;
                     wide_live = wl_after_next;
                     flags_dead = fd_after_next;
@@ -3901,9 +3794,6 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
                     continue;
                 }
             }
-            // Backward copy-destination retargeting: if a non-tied producer writes `r` and a later
-            // `MI_COPY d, r` (where `r` dies and neither `r` nor `d` is touched in between) moves it
-            // to `d`, write directly into `d` and delete the `MI_COPY`.
             let retarget_op = !is_tied_op(ins.op, ins.sub) && (ins.fl & m::MIF_TIED) == 0 && (switch ins.op {
                 m::MI_LOAD | m::MI_FP_LOAD | m::MI_SPILL_LD | m::MI_MOVI | m::MI_FP_MOVI | m::MI_LEA | m::MI_MOVSX | m::MI_MOVZX | m::MI_MOVSX_M | m::MI_MOVZX_M | m::MI_IMUL_RRI | m::MI_SHX => true,
                 m::MI_BIT => ins.sub != m::BIT_BSWAP && ins.sub != m::BIT_BTC_RI,
@@ -3937,7 +3827,6 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
                     }
                 }
             }
-            // Fold `MI_SETCC dst; xor dst, 1` (with dead flags) -> invert `MI_SETCC` condition.
             if ins.op == m::MI_SETCC && is_gp(ins.dst) && next_idx < hi && fd_after_next {
                 let ni = mf.insts[next_idx];
                 if ni.op == m::MI_ALU_RI && ni.sub == x::XOR as u8 && ni.dst == ins.dst && ni.src0 == ins.dst && imm_of(
@@ -3959,8 +3848,6 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
             let cp_cand = ins.op == m::MI_COPY && is_phys(ins.dst) && is_phys(ins.src0) && ins.dst != ins.src0 && (overwritten & rbit(
                 ins.src0,
             )) != 0;
-            // If `MI_SETCC` writes a GP reg whose upper bits (8..63) are never read before overwrite,
-            // mark `sz = 0` so emission skips the redundant `movzbl %r8, %r32`.
             if ins.op == m::MI_SETCC && is_gp(ins.dst) && (wide_live & rbit(ins.dst)) == 0 {
                 mf.insts.index_mut(idx).sz = 0;
             }
@@ -3997,7 +3884,6 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
                 }
             }
             overwritten &= ~rmask;
-            // Track reads that may depend on bits 8..63 of a GP register.
             if ins.op == m::MI_TEST_RR || ins.op == m::MI_TEST_RI || ins.op == m::MI_CMP_RR || ins.op == m::MI_CMP_RI {
                 if ins.sz != 1 {
                     wide_live |= rmask & 0xFFFFu64;
@@ -4046,13 +3932,9 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
                 if is_gp(ins.idx) {
                     wide_live |= rbit(ins.idx);
                 }
-            } else if ins.op == m::MI_SPILL_ST && ins.sz == 1 {
-                // 1-byte spill store only reads the low byte of `src0`.
-            } else if ins.op == m::MI_MOVZX && ins.sub == 1 {
-                // `movzbl` reads only the low byte of `src0`.
-            } else if ins.op == m::MI_RET && ins.sz == 1 && mf.ret_mask == rbit(x::RAX) {
-                // 1-byte scalar return reads only `%al`.
-            } else {
+            } else if ins.op == m::MI_SPILL_ST && ins.sz == 1 {} else if ins.op == m::MI_MOVZX && ins.sub == 1 {} else if ins.op == m::MI_RET && ins.sz == 1 && mf.ret_mask == rbit(
+                x::RAX,
+            ) {} else {
                 wide_live |= rmask & 0xFFFFu64;
             }
             if ins.op == m::MI_CALL {
@@ -4091,8 +3973,6 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
                 flags_dead = false;
             }
         }
-        // Hoist `MI_MOVI(0, dst=r)` past an immediately preceding flag-setting `CMP`/`TEST`/`BT`
-        // that does not read `r`, unlocking 2-byte zero-cycle `xorl r32, r32` before `MI_CMOV`.
         let mut prev_live: usize = hi;
         for i in lo..hi {
             let cur = mf.insts[i];
@@ -4105,7 +3985,6 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
                 if is_cmp && !inst_reads_flags(&pv) && (inst_reads_mask(mf, &pv, cfg) & rbit(cur.dst)) == 0 {
                     mf.insts[prev_live] = cur;
                     mf.insts[i] = pv;
-                    // `pv` is now at `i`, so keep `prev_live = i` for chained zero-inits.
                     prev_live = i;
                     continue;
                 }
@@ -4114,9 +3993,6 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
         }
     }
 
-    // ---- Pass 3.2: Cross-block dead spill-store elimination & spill-store sinking past early exits ----
-    // Moves entry-block (and non-loop) `MI_SPILL_ST` past conditional fast-exit branches into the
-    // single-predecessor successor that actually reads the slot, and kills cross-block dead spill stores.
     let nslots_c = mf.slot_off.len();
     if nslots_c > 0 && nslots_c <= 128 && nblk_l >= 2 && converged {
         let mut s_use0 = Vector::<u64>::with_capacity(nblk_l);
@@ -4257,9 +4133,6 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
         }
         s_succ_off.push(s_succs.len() as u32);
         if sp_safe {
-            // Pre-sinking sole-predecessor `MI_SPILL_LD` forwarding: propagate up to 8 live
-            // `(slot -> phys_reg)` bindings across `sp_pred[b] == 1 && sp_sole[b] < b` chains.
-            // Deleting reloads on fast-exit blocks exposes their slots as dead for Pass 3.2 sinking.
             let mut out_bind = Vector::<u32>::new();
             out_bind.resize_default(nblk_l * 8);
             let mut slot_from_pred = Vector::<bool>::new();
@@ -4549,8 +4422,6 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
                             } else {
                                 (s_in1[t1 as usize] & 1u64 << (s - 64) as u64) != 0
                             };
-                            // Determine sink target: sole-pred successor (`sink_side = 0/1`) or
-                            // 2-pred short-circuit diamond (`b -> {mid, slow}`, `mid -> {fast, slow}`).
                             let mut sink_side: i32 = -1;
                             let mut d_mid: usize = nblk_l;
                             if in0 && !in1 && can_s0 {
@@ -4611,8 +4482,6 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
                             if sink_side < 0 {
                                 continue;
                             }
-                            // If `r` was clobbered in `b`, check for a live copy alias `r2` first,
-                            // else try renaming the single dead local def of `r` in `b`.
                             if r_clob && is_gp(r) {
                                 let mut alias_r = m::NO_REG;
                                 for k in i + 1..blk.hi as usize {
@@ -4657,8 +4526,6 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
                                 continue;
                             }
                             if d_mid < nblk_l {
-                                // Ensure `r` is also unclobbered across `d_mid` (renaming a dead
-                                // local scratch def inside `d_mid` if needed, e.g. `mov $mask, r10`).
                                 let mblk = mf.blocks[d_mid];
                                 let mut m_clob = false;
                                 for mk in mblk.lo as usize..mblk.hi as usize {
@@ -4776,11 +4643,6 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
         }
     }
 
-    // ---- Pass 3.3: Post-DCE & post-sinking redundant `MI_SPILL_LD` / `MEM_SPILL` forwarding ----
-    // Pass 3 DCE deletes dead `MI_COPY`s that invalidated `slot_reg` in Pass 1, and Pass 3.2
-    // prepends sunk `MI_SPILL_ST`s directly into consumer blocks; a fast local scan deletes
-    // now-redundant reloads and unfolds `MEM_SPILL` compares/ALU back to reg-reg/reg-imm
-    // (avoiding partial store-to-load forwarding stalls), then drops any now-unread `MI_SPILL_ST`.
     if nslots_c > 0 && nslots_c <= nslots {
         let mut any_p33_fwd = false;
         for b in 0..nblk_l {
@@ -4968,10 +4830,6 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
         }
     }
 
-    // ---- Pass 3.4: Spill-slot RMW folding ----
-    // Fold `MI_SPILL_LD(s -> r); MI_ALU_RI/RR(op, sz, r, imm/r2); MI_SPILL_ST(r -> s)` into a single
-    // `MI_RMW_MI`/`MI_RMW_MR` on `MEM_SPILL` when `r` is dead after the store and either `sz == 8` or
-    // every store to `s` is proven `z32` (upper 32 bits invariantly zero, e.g. spilled tick counters).
     if nslots_c > 0 && converged {
         let mut slot_z32 = Vector::<bool>::with_capacity(nslots_c);
         for _ in 0..nslots_c {
@@ -5107,10 +4965,6 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
         }
     }
 
-    // ---- Pass 3.4b: Narrow single-byte `MI_TEST_RM`/`MI_TEST_RI` masks to `testb` ----
-    // Eliminates `0x66 F7` Intel LCP decoder stalls on 16-bit `testw` and shrinks 32/64-bit
-    // single-byte flag tests (e.g. `testl $0x800000, disp(r)` -> `testb $0x80, disp+2(r)`) when
-    // downstream flag readers consume only ZF (`CC_E`/`CC_NE`).
     for b in 0..nblk_l {
         let blk = mf.blocks[b];
         let lo = blk.lo as usize;
@@ -5176,8 +5030,6 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
                 }
                 mf.insts[i] = ins;
             } else {
-                // Widen remaining 16-bit `testw $imm16, r16` to `testl $imm16, r32` (zero-extended
-                // imm16): identical `ZF` regardless of upper 16 bits, eliminates `66 F7` Intel LCP stalls.
                 let nidx = mf.imm_pool.len() as u32;
                 mf.imm_pool.push(u as i64);
                 ins.sz = 4;
@@ -5187,11 +5039,6 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
         }
     }
 
-    // ---- Pass 3.5: Dead spill-slot compaction & hotness-descending `disp8` layout ----
-    // Reclaims spill slots left unused by Pass 1 forwarding / Pass 2.5 / Pass 3 DCE and places the
-    // hottest live spill slots at the lowest `[rsp + spill_base + off]` offsets (`disp8` = 5 B vs 8 B).
-    // When swapping spills ahead of local LIR slots (`[out_size..out_size + sp_al)`) moves more hot
-    // spill weight into `disp8` (`< 128 B`) than local weight pushed out of `disp8`, swap them.
     if nslots_c > 0 {
         let mut slot_wt = Vector::<u64>::with_capacity(nslots_c);
         let mut slot_sz = Vector::<u8>::with_capacity(nslots_c);
@@ -5327,10 +5174,6 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
         }
     }
 
-    // ---- Pass 3b: Hoist non-clobbering single-pred edge-copy trampolines before `cmp`/`test` ----
-    // Turns `cmp a, b; jcc E; jmp other` + `E: mov dst, src; jmp tgt` into `mov dst, src; cmp a, b; jcc tgt; jmp other`
-    // whenever `dst` is dead on `other` and not read by `cmp`/`test`, eliminating the trampoline jump and
-    // restoring x86-64 `cmp+jcc` macro-fusion on loop back-edges.
     if converged {
         let mut pred_cnt = Vector::<u32>::new();
         pred_cnt.resize_default(nblk_l);
@@ -5446,8 +5289,6 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
                 if !ok || ncp == 0 || real_tgt == 0xFFFFFFFF {
                     continue;
                 }
-                // If `side == 1` and `i_jmp == 0xFFFFFFFF` (fallthrough to `e_blk`), only hoist when
-                // we can emit an explicit `MI_JMP real_tgt` after `MI_JCC`.
                 let new_lo = mf.insts.len() as u32;
                 for bi in blk.lo as usize..i_cmp {
                     let bins = mf.insts[bi];
@@ -5495,10 +5336,6 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
         }
     }
 
-    // ---- Pass 4: Empty-trampoline jump threading & fallthrough branch inversion ----
-    // After coalescing deletes edge copies, trampoline blocks often hold only a single `MI_JMP`.
-    // Thread branches and jump tables directly to the final target, kill dead empty trampolines,
-    // and invert `MI_JCC cc, next_live; MI_JMP other` -> `MI_JCC cc^1, other` so `next_live` falls through.
     let nblk = mf.blocks.len();
     let mut direct_jmp = Vector::<u32>::with_capacity(nblk);
     for b in 0..nblk {
@@ -5537,7 +5374,6 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
         }
         fwd.push(cur);
     }
-    // Rewrite branch and jump-table targets through `fwd`.
     for b in 0..nblk {
         let blk = mf.blocks[b];
         for i in blk.lo as usize..blk.hi as usize {
@@ -5573,7 +5409,6 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
             mf.jtbls.index_mut(k).def_blk = fwd[db as usize];
         }
     }
-    // Kill empty jump-only trampolines whose incoming edges were all redirected (and previous block does not fall through).
     let mut blk_in_ref = Vector::<bool>::new();
     blk_in_ref.resize_default(nblk);
     let mut explicit_ref = Vector::<bool>::new();
@@ -5624,9 +5459,6 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
             mf.blocks.index_mut(b).succ1 = m::NONE_BLK;
         }
     }
-    // Pass 4a: Identical edge-stub merging — share one stub across identical short jump/ret/trap
-    // blocks in the same shrink-wrap region (`MBF_AFTER`), shrinking code and sharing late edge stubs.
-    // When `!cfg.opt_tail`, only merge pure edge-copy stubs (`<= 3` insns of `MI_COPY`/`MI_MOVI` + `MI_JMP`).
     {
         let max_stub: usize = if cfg.opt_tail {
             6usize
@@ -5828,7 +5660,6 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
             }
         }
     }
-    // Compute next live block after `b` (skipping completely dead empty blocks) for fallthrough inversion.
     let mut next_live = Vector::<u32>::new();
     next_live.resize_default(nblk);
     let mut cur_nl: u32 = m::NONE_BLK;
@@ -5888,8 +5719,6 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
             mf.blocks.index_mut(b).succ0 = nl;
             mf.blocks.index_mut(b).succ1 = m::NONE_BLK;
         } else if mf.insts[last1].op == m::MI_JCC && nl != m::NONE_BLK {
-            // Invert `b: jcc t1` falling through to a fallthrough-only trampoline `nl: jmp t2`
-            // directly before `t1`, turning `jcc +5; jmp t2; t1:` into `jcc^1 t2; t1:`.
             let t1 = mf.insts[last1].disp as u32;
             let nlu = nl as usize;
             if t1 == nl {
@@ -5929,20 +5758,11 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
     post_ra_layout(mf);
 }
 
-// Zero-alloc fast-skip post-RA loop-latch side-arm deferral: when a loop block `cur` tests
-// `cmp $K, r; jne latch` (`K != 0 && K != -1`, e.g. `op == O_PTRADD`) jumping over a private
-// side-arm `[tf .. latch)` (`<= 12` blocks, `in_deg[tf] == 1`) to a loop latch `latch` (ending in
-// a backward branch to `<= cur`), defer `[tf .. latch)` to right after the loop latch so the hot
-// skip path `cur -> latch` becomes a zero-cycle fallthrough. Non-matching functions return with
-// zero heap allocations and zero code bloat.
 fn post_ra_layout(mf: &mut m::MirFn) {
     let nblk = mf.blocks.len();
     if nblk < 4 || (mf.blocks[0].flags & m::MBF_AFTER) != 0 {
         return;
     }
-    // Zero-allocation fast pre-check: require either (a) a loop block ending in
-    // `MI_CMP_RI(imm != 0 && imm != -1); MI_JCC(CC_NE, latch)` where `latch` is a loop latch,
-    // or (b) a tiny fallthrough block ending in `MI_JMP tj` jumping over an intervening side arm.
     let mut has_cand = false;
     for b in 0..nblk {
         let blk = mf.blocks[b];
@@ -5995,7 +5815,6 @@ fn post_ra_layout(mf: &mut m::MirFn) {
         if tj <= b + 1 || tj >= nblk || tj - b > 14 || mf.blocks[tj].loop_depth != blk.loop_depth || (mf.blocks[tj].flags & m::MBF_AFTER) != (blk.flags & m::MBF_AFTER) {
             continue;
         }
-        // Confirm `tj` is a loop latch (ends with backward branch to `<= b`).
         let tblk = mf.blocks[tj];
         let mut tlast: usize = 0xFFFFFFFF;
         let mut ti = tblk.hi as usize;
@@ -6122,11 +5941,7 @@ fn post_ra_layout(mf: &mut m::MirFn) {
                 impl_fall[b] = nl;
                 in_deg[nl as usize] += 1;
             }
-        } else if op1 == m::MI_RET || op1 == m::MI_TAILCALL || op1 == m::MI_TRAP || op1 == m::MI_JTBL {
-            // No fallthrough.
-        } else if op1 == m::MI_CALL && mf.insts[last1].imm_idx as usize < mf.calls.len() && mf.calls[mf.insts[last1].imm_idx as usize].is_noret {
-            // Noreturn call.
-        } else if nl != m::NONE_BLK {
+        } else if op1 == m::MI_RET || op1 == m::MI_TAILCALL || op1 == m::MI_TRAP || op1 == m::MI_JTBL {} else if op1 == m::MI_CALL && mf.insts[last1].imm_idx as usize < mf.calls.len() && mf.calls[mf.insts[last1].imm_idx as usize].is_noret {} else if nl != m::NONE_BLK {
             s_jmp[b] = nl;
             impl_fall[b] = nl;
             in_deg[nl as usize] += 1;
@@ -6166,9 +5981,6 @@ fn post_ra_layout(mf: &mut m::MirFn) {
         if !is_live[cur] || (mf.blocks[cur].flags & m::MBF_FLAGS_OUT) != 0 {
             continue;
         }
-        // Pattern B: `p -> cur (fallthrough, in_deg == 1, <= 8 live insts, ends in MI_JMP tj)`
-        // jumping over a single-entry side arm `cur+1..tj` branched to from `p`'s `MI_JCC`.
-        // Defer `cur+1..tj` to the end of `zone[cur]` so `p -> cur -> tj` falls straight through.
         if cur > 0 && in_deg[cur] == 1 && s_jmp[cur] != m::NONE_BLK && impl_fall[cur] == m::NONE_BLK && s_jcc[cur] == m::NONE_BLK {
             let tj = s_jmp[cur] as usize;
             let p = cur - 1;
@@ -6238,7 +6050,6 @@ fn post_ra_layout(mf: &mut m::MirFn) {
         if zone[tf] != z || zone[tj] != z || mf.blocks[tf].loop_depth != ld || mf.blocks[tj].loop_depth != ld {
             continue;
         }
-        // Confirm `tj` is a loop latch (has a backward branch to `<= cur`).
         let is_back = s_jcc[tj] != m::NONE_BLK && s_jcc[tj] as usize <= cur || s_jmp[tj] != m::NONE_BLK && s_jmp[tj] as usize <= cur;
         if !is_back {
             continue;
@@ -6305,7 +6116,6 @@ fn post_ra_layout(mf: &mut m::MirFn) {
                 b = tj;
                 continue;
             }
-            // Flush deferred arm immediately after its loop latch `tj`.
             if def_lo.len() != 0 {
                 let mut k: usize = 0;
                 while k < def_lo.len() {
@@ -6433,7 +6243,6 @@ fn post_ra_layout(mf: &mut m::MirFn) {
     }
     mf.blocks = new_blocks;
     mf.insts = new_insts;
-    // Final fallthrough cleanup after reordering: elide `MI_JMP next_live` and invert `MI_JCC next_live; MI_JMP other`.
     let mut nl2 = Vector::<u32>::with_capacity(nblk);
     for _ in 0..nblk {
         nl2.push(m::NONE_BLK);
@@ -6486,10 +6295,6 @@ fn post_ra_layout(mf: &mut m::MirFn) {
         }
     }
 }
-
-// ============================================================================
-// 3. Linear `x64::Code` emitter
-// ============================================================================
 
 fn reloc_rip(cr: &mut place::Core, c: &x::Code, kind: u8, sym: u32, addend: i64) {
     let at = c.rip_at;
@@ -6638,7 +6443,6 @@ fn emit_panic_thunk(cr: &mut place::Core, cfg: &m::MirCfg, msg_idx: u32, prefix:
     let o = cr.obj();
     let at = o.define(k, sec, 4, 12, ob::SF_FUNC);
     let ps = o.sym(target);
-    // lea r, [rip + disp32]; jmp rel32.
     let bs: [u8; 12] = [0x48 | (r >> 3 & 1) << 2, 0x8D, (r & 7) << 3 | 5, 0, 0, 0, 0, 0xE9, 0, 0, 0, 0];
     o.put(sec, bs);
     o.reloc(sec, x::R_PC32, at as u32 + 3, os, -4);
@@ -6761,8 +6565,7 @@ const MEM_FAST_SET: u32 = 2048;
 const MEM_FAST_CPY: u32 = 512;
 const MEM_FAST_MOVE: u32 = 64;
 
-/// Emit (once per object) and return the object symbol for the shared SSE2 fast-path leaf stub
-/// (`__sc_out.mset0`, `__sc_out.mset`, `__sc_out.mcpy`, `__sc_out.mmov`, `__sc_out.mcmp0`).
+/// Emit once per object and return the object symbol for shared SSE2 memory helper stub `kind` (`0..4`: `mset0`, `mset`, `mcpy`, `mmov`, `mcmp0`).
 pub(package) fn ensure_mem_stub(cr: &mut place::Core, win: bool, mem_stubs: &mut [u32; 5], kind: usize, name: str) u32 {
     let mut sym = mem_stubs[kind];
     if sym != 0 {
@@ -7119,8 +6922,6 @@ pub(package) fn ensure_mem_stub(cr: &mut place::Core, win: bool, mem_stubs: &mut
     let mut cfi_pts: [u32; 14] = [0; 14];
     let has_slow_cfi = kind == 0 && !win;
     if has_slow_cfi {
-        // Preserve caller-saved GP regs (`rcx, rdx, rsi, r8, r9, r10`) across the rare `> lim` libc
-        // `memset` fallback so callers keep live GP scratch registers across `__sc_out.mset0`.
         sc.push(x::RCX);
         cfi_pts[0] = sc.len();
         sc.push(x::RDX);
@@ -7536,8 +7337,7 @@ fn emit_bit_op(c: &mut x::Code, ins: &m::MInst, cfg: &m::MirCfg) bool {
     }
     if ins.sub == m::BIT_HI8 {
         if src < 4 && dst < 8 {
-            // movzx r32, {ah,ch,dh,bh} (`0F B6 /r` where rm = 4 + src; MUST NOT have a REX prefix
-            // or x86-64 decodes rm=4..7 as spl/bpl/sil/dil!).
+            // `movzbl {ah,ch,dh,bh}, r32` (`0F B6 /r`, `rm = 4 + src`) must omit REX or x86-64 decodes `rm = 4..7` as `spl/bpl/sil/dil`.
             c.mark_written(1u64 << dst as u64);
             c.byte(0x0F);
             c.byte(0xB6);
@@ -7982,7 +7782,7 @@ fn emit_fp_cvt(cr: &mut place::Core, c: &mut x::Code, ins: &m::MInst) bool {
     return false;
 }
 
-/// Emit physical-register `mf` linearly into `c` (`x64::Code`) and populate `cr` / `out` for `x64gen::finish`.
+/// Emit physical-register `mf` linearly into `c` and populate `cr`, `calls`, jump tables, and `out` for `x64gen::finish`; return false on unsupported MIR.
 pub(package) fn emit(
     mf: &m::MirFn,
     cr: &mut place::Core,
@@ -8030,6 +7830,7 @@ pub(package) fn emit(
     let mut warm_written: u64 = 0;
     let mut shrink_cfg_bad = false;
     if cr.shrink {
+        // Shrink-wrap requires a monotonic `0..first_after` / `first_after..nblk` partition with no `after -> warm` edges so `f.leave` cannot clobber live CSRs.
         let mut first_after: usize = nblk;
         for b in 0..nblk {
             if (mf.blocks[b].flags & m::MBF_AFTER) != 0 {
@@ -8040,9 +7841,6 @@ pub(package) fn emit(
         if first_after == 0 || first_after >= nblk {
             shrink_cfg_bad = true;
         } else {
-            // `x64mir` shrink-wrap requires a monotonic `0..first_after` / `first_after..nblk`
-            // partition with NO `after -> warm` edges (`f.leave` pops CSRs and would clobber
-            // CSR-held values live across `after -> warm` or `after -> warm -> after`).
             for b in first_after..nblk {
                 let bk = mf.blocks[b];
                 if (bk.flags & m::MBF_AFTER) == 0 {
@@ -8125,7 +7923,6 @@ pub(package) fn emit(
             return false;
         }
 
-        // Find last non-dead instruction in block `b` and precompute per-instruction flag & CF liveness.
         let blen = hi - lo;
         flags_live.truncate(0);
         flags_live.resize_default(blen);
@@ -8170,9 +7967,6 @@ pub(package) fn emit(
             if (ins.fl & m::MIF_DEAD) != 0 {
                 continue;
             }
-            // Pre-zero the destination of an immediately following zero-extending `MI_SETCC`
-            // before a `CMP`/`TEST` that does not read that register: `xorl r32, r32; cmp/test; setcc r8`
-            // replaces the dependent `movzbl r8, r32` with a 0-cycle rename-stage zero idiom.
             if ins.op == m::MI_CMP_RR || ins.op == m::MI_CMP_RI || ins.op == m::MI_CMP_RM || ins.op == m::MI_TEST_RR || ins.op == m::MI_TEST_RI || ins.op == m::MI_TEST_RM {
                 let mut ni = i + 1;
                 while ni < hi && (mf.insts[ni].fl & m::MIF_DEAD) != 0 {
@@ -8371,7 +8165,6 @@ pub(package) fn emit(
                             let ti = cr.obj().sym("_tls_index");
                             c.rm(0, 0x8B, false, x::R10, x::rip(), false);
                             reloc_rip(cr, c, x::R_PC32, ti, 0);
-                            // mov dst, gs:[0x58]
                             c.mark_written(1u64 << dst as u64);
                             c.byte(0x65);
                             c.byte(0x48 | dst >> 3 << 2);
@@ -8380,7 +8173,6 @@ pub(package) fn emit(
                             c.byte(0x25);
                             c.d32(0x58);
                             c.rm(0, 0x8B, true, dst, x::ix(dst, x::R10, 3, 0), false);
-                            // lea dst, [dst + os@SECREL + addend]
                             c.mark_written(1u64 << dst as u64);
                             c.byte(0x48 | dst >> 3 << 2 | dst >> 3);
                             c.byte(0x8D);
@@ -8393,7 +8185,6 @@ pub(package) fn emit(
                             cr.rels.push(place::CRel { at: at, kind: x::R_SECREL, sym: os, addend: ms.addend });
                         } else if !cr.p().pic && !ps.ext {
                             cr.obj().syms.index_mut(os as usize).flags |= ob::SF_TLS;
-                            // mov dst, fs:[0]
                             c.mark_written(1u64 << dst as u64);
                             c.byte(0x64);
                             c.byte(0x48 | dst >> 3 << 2);
@@ -8401,7 +8192,6 @@ pub(package) fn emit(
                             c.byte((dst & 7) << 3 | 4);
                             c.byte(0x25);
                             c.d32(0);
-                            // lea dst, [dst + os@TPOFF32 + addend]
                             c.mark_written(1u64 << dst as u64);
                             c.byte(0x48 | dst >> 3 << 2 | dst >> 3);
                             c.byte(0x8D);
@@ -8448,7 +8238,7 @@ pub(package) fn emit(
                             cr.obj().syms.index_mut(os as usize).flags |= ob::SF_TLS;
                             let dst = ins.dst as u8;
                             c.mark_written(1u64 << dst as u64);
-                            c.byte(0x64); // fs:
+                            c.byte(0x64);
                             if ins.sz == 1 || ins.sz == 2 {
                                 if dst >= 8 {
                                     c.byte(0x44);
@@ -8502,7 +8292,7 @@ pub(package) fn emit(
                             let os = cr.osym_of(ms.lir_sym);
                             cr.obj().syms.index_mut(os as usize).flags |= ob::SF_TLS;
                             let src = ins.src0 as u8;
-                            c.byte(0x64); // fs:
+                            c.byte(0x64);
                             if ins.sz == 2 {
                                 c.byte(0x66);
                             }
@@ -8587,7 +8377,7 @@ pub(package) fn emit(
                         if ps.kind == SK_TLS && !cfg.win && !cr.p().pic && !ps.ext {
                             let os = cr.osym_of(ms.lir_sym);
                             cr.obj().syms.index_mut(os as usize).flags |= ob::SF_TLS;
-                            c.byte(0x64); // fs:
+                            c.byte(0x64);
                             if ins.sz == 2 {
                                 c.byte(0x66);
                             } else if ins.sz == 8 {
@@ -8600,8 +8390,8 @@ pub(package) fn emit(
                                     0xC7u8
                                 },
                             );
-                            c.byte(0x04); // ModRM /0 + SIB
-                            c.byte(0x25); // SIB disp32
+                            c.byte(0x04);
+                            c.byte(0x25);
                             let at = c.len();
                             c.d32(0);
                             if ins.sz == 1 {
@@ -9440,7 +9230,6 @@ pub(package) fn emit(
                         let rel_idx = cr.rels.len() as u32;
                         reloc_rip(cr, c, x::R_PC32, tk, 0);
                         let from = c.len();
-                        // movzx r10d, byte ptr [r11 + r10] (upgraded in place by `finish_in` if needed)
                         c.byte(0x47);
                         c.byte(0x0F);
                         c.byte(0xB6);

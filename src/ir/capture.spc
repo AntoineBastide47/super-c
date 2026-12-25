@@ -1,39 +1,23 @@
-// Which reference and pointer parameters a call may let outlive it: per kept function body (the borrow
-// checker's lowerings, `irl::Keep`), the parameters whose pointer, or a pointer into whose referent, the
-// body stores outside its locals and its result, turns into an integer, captures in a closure, or hands
-// to a call that may let it escape. A reference erased to a raw pointer ends its borrow at once and the
-// pointer stays valid, so after the call anyone may write such a parameter's target; the Core facts
-// (`ir::facts`) take a `&mut` argument of any other call to stay in the call. A pointer the body loads
-// from the referent is not followed: it points at storage the referent owns, or at storage whose
-// address the caller stored into it, which the caller's own escape scan marks.
-//
-// One scan per body, flow-insensitive over the values each local may hold (a fixed number of rounds,
-// else every parameter escapes), then one worklist over the call edges: a parameter escapes when an
-// argument it reaches does, or reaches a call of no kept body (a function value, an extern function).
-// A call of an interface member reaches every kept body of its name that a conformance or the
-// interface declares (the borrow pass keeps each conformance method of a member a kept body calls).
-// Linear in the bodies' statements and call edges.
+// Interprocedural parameter-escape and returned-view-length analysis over kept `CoreBody`s.
+// Consumes `irl::Keep` and builds `CaptureStore` summaries queried by `ir::facts` and `ir::h2s`.
+// Runs a bounded flow-insensitive local fixpoint plus call-graph worklist; bodies exceeding
+// `SCAN_ROUNDS` or `RET_SCANS` degrade conservatively to all parameters escaping/aliasing.
 import ast::ast as *;
 import ir::core as ir;
 import ir::lower as irl;
 import module::loader as loader;
 
-// The rounds a body's scan runs before it gives up (every parameter escapes).
 const SCAN_ROUNDS: u32 = 8;
 
-// The scans per entry the results' summaries (`CaptureStore.ret`) may take before every result points
-// into every parameter.
 const RET_SCANS: usize = 8;
 
-// An edge target that is the group of an interface member's name (`CaptureStore.gix`), not a body.
+// High-bit tag distinguishing interface-member group keys (`gix`) from concrete body keys (`ix`).
 const GROUP: u64 = 1u64 << 63;
 
 const fn key_of(d: DefId) u64 {
     return d.module as u64 << 32 | d.node as u64;
 }
 
-// A call edge: argument `arg` of a call in body `from` (index into `CaptureStore.esc`) points into
-// what parameter `bit` of that body points into; the call runs entry `to`.
 @derive(Copy)
 struct Edge {
     to: u32,
@@ -42,19 +26,19 @@ struct Edge {
     arg: u32,
 }
 
+/// Per-body and per-interface-group escape, return-alias, and returned-view-length summaries.
 pub(package) struct CaptureStore {
-    ix: Map<u64, u64>, // body key -> index into `esc`
-    gix: Map<u64, u64>, // interface member name -> index into `esc` of its group
-    esc: Vector<u64>, // per kept function body and per group, the parameters (bits, the first 64) that may escape
-    ret: Vector<u64>, // per entry of `esc`, the parameters the result may point into
-    rlen: Vector<u32>, // per entry of `esc`, the parameter every result's view length equals, or IR_NONE
-    grp: Vector<u32>, // per entry of `esc`, the group a body belongs to, or IR_NONE
-    src: Vector<u32>, // per entry of `esc`, the index of its body in the keep, or IR_NONE for a group
-    blk: Vector<u32>, // per entry of `esc`, the start of its body's blocks in `tgt`
-    tgt: Vector<u32>, // per block of each body, the entry its call runs, or IR_NONE (no call, none known)
+    ix: Map<u64, u64>, // body key -> entry index
+    gix: Map<u64, u64>, // interface-member name hash -> group entry index
+    esc: Vector<u64>, // bitmask of parameters (0..63) that may outlive the call
+    ret: Vector<u64>, // bitmask of parameters the return value may point into
+    rlen: Vector<u32>, // parameter index equal to returned view length, or IR_NONE
+    grp: Vector<u32>, // enclosing interface group entry, or IR_NONE
+    src: Vector<u32>, // index into `Keep`, or IR_NONE for a group entry
+    blk: Vector<u32>, // start offset into `tgt` per body
+    tgt: Vector<u32>, // per-block callee entry index, or IR_NONE
 }
 
-// What one scan of a body found: the parameters that escape, and those the result may point into.
 struct Scan {
     esc: u64,
     ret: u64,
@@ -65,7 +49,6 @@ extend CaptureStore {
         return CaptureStore {};
     }
 
-    // The entry call target `to` (`target`) runs, or IR_NONE: no kept body, or none known.
     fn entry(self: &Self, to: u64) u32 {
         if to == 0 {
             return ir::IR_NONE;
@@ -81,29 +64,26 @@ extend CaptureStore {
         };
     }
 
-    /// Whether call `t` keeps no pointer it reaches from its argument `i` past the call: each kept body
-    /// it may run lets parameter `i` escape nowhere.
+    /// Return true when every kept body reachable from call `t` lets argument `i` escape nowhere.
     pub(package) fn keeps_none(self: &Self, pkg: &loader::Package, t: &ir::Terminator, i: u32) bool {
         let x = self.entry(target(pkg, t));
         return x != ir::IR_NONE && i < 64 && (self.esc[x as usize] >> i as u64 & 1) == 0;
     }
 
-    /// Whether any kept body call `t` may run can capture a pointer reached from argument `i` past
-    /// the call (false when no kept body answers for `t`).
+    /// Return true when some kept body reachable from call `t` may let argument `i` outlive the call;
+    /// returns false when no kept body answers for `t`.
     pub(package) fn may_keep(self: &Self, pkg: &loader::Package, t: &ir::Terminator, i: u32) bool {
         let x = self.entry(target(pkg, t));
         return x != ir::IR_NONE && (i >= 64 || (self.esc[x as usize] >> i as u64 & 1) != 0);
     }
 
-    /// Whether no result of call `t` may point into what its argument `i` points into (each kept body it
-    /// may run returns no pointer from parameter `i`).
+    /// Return true when no kept body reachable from call `t` can return a pointer derived from argument `i`.
     pub(package) fn returns_none(self: &Self, pkg: &loader::Package, t: &ir::Terminator, i: u32) bool {
         let x = self.entry(target(pkg, t));
         return x != ir::IR_NONE && i < 64 && (self.ret[x as usize] >> i as u64 & 1) == 0;
     }
 
-    /// The argument of call `t` that the length of the view it returns equals (each kept body it may run
-    /// builds its result from that parameter, `view_len_param`), or IR_NONE.
+    /// Return the argument index equal to the returned view's length across all callees of `t`, or `IR_NONE`.
     pub(package) fn returns_len(self: &Self, pkg: &loader::Package, t: &ir::Terminator) u32 {
         let x = self.entry(target(pkg, t));
         return if x == ir::IR_NONE {
@@ -113,8 +93,7 @@ extend CaptureStore {
         };
     }
 
-    /// The facts a direct call of function `d` reads (`keeps_none`, `returns_none`, `returns_len`) as one
-    /// hash; 0 when no kept body answers for it.
+    /// Return a combined hash of `keeps_none`, `returns_none`, and `returns_len` for `d`, or `0` if unknown.
     pub(package) fn summary(self: &Self, p: &loader::Package, d: DefId) u64 {
         let a = p.module_ast_const(d.module);
         let c = a.container_of(d.node);
@@ -132,7 +111,7 @@ extend CaptureStore {
         return h.wrapping_mul(0x100000001B3u64) ^ self.rlen[x as usize] as u64 | 1;
     }
 
-    /// The parameters of every kept function body of `keep` that may escape.
+    /// Compute escape, return-alias, and view-length summaries for all kept bodies in `keep`.
     pub(package) fn build(self: &mut Self, pkg: &loader::Package, keep: &irl::Keep) {
         let nk = keep.kept.len();
         self.ix.reserve(nk);
@@ -162,10 +141,6 @@ extend CaptureStore {
                 self.grp.set(at as usize, (*self.gix.get(&g).unwrap()) as u32);
             }
         }
-        // The parameters each result may point into, from none up to the least fixed point: a body scans
-        // again when the result of an entry one of its calls with destinations runs grows (`pairs`, from
-        // `first`). Past the bound on rescans, every result may point into every parameter. Then one scan
-        // per body finds its escapes and call edges under the final results.
         let n = self.esc.len();
         let mut total_blks: usize = 0;
         for x in 0..n {
@@ -175,18 +150,17 @@ extend CaptureStore {
         }
         self.blk.reserve(n);
         self.tgt.reserve(total_blks);
-        let mut pairs = Vector::<u64>::with_capacity(n * 2 + 16); // entry << 32 | calling body
+        let mut pairs = Vector::<u64>::with_capacity(n * 2 + 16);
         let mut queued = Vector::<bool>::new();
         queued.resize_default(n);
         let mut rescan = Vector::<u32>::with_capacity(n);
-        let mut views = Vector::<u32>::new(); // the entries whose body returns a prelude view
+        let mut views = Vector::<u32>::new();
         for x in 0..n {
             self.blk.push(self.tgt.len() as u32);
             if self.src[x] == ir::IR_NONE {
                 continue;
             }
             let b = &keep.kept.at(self.src[x] as usize).body;
-            // A scalar result returns no pointer: its body needs no scan for it, and no rescan.
             let scalar = scalar_result(pkg, b);
             if !scalar {
                 rescan.push(x as u32);
@@ -209,7 +183,7 @@ extend CaptureStore {
             }
         }
         pairs.sort();
-        let mut first = Vector::<u32>::new(); // per entry, the start of its callers in `pairs`
+        let mut first = Vector::<u32>::new();
         first.resize_default(n + 1);
         for q in 0..pairs.len() {
             let e = (pairs[q] >> 32) as usize;
@@ -242,7 +216,6 @@ extend CaptureStore {
                 self.ret.set(g as usize, self.ret[g as usize] | r);
                 grew = g;
             }
-            // The callers of the body, and of its group when the group's result grew.
             let mut e = x as u32;
             for _ in 0..2 {
                 for q in first[e as usize]..first[e as usize + 1] {
@@ -258,8 +231,6 @@ extend CaptureStore {
                 e = grew;
             }
         }
-        // The parameter each view result's length equals, from none: a summary is set only from those
-        // already set, so every round's summaries hold; rounds stop when none changes, at most RET_SCANS.
         let mut lv = Vector::<u32>::new();
         for _ in 0..RET_SCANS {
             let mut changed = false;
@@ -281,7 +252,6 @@ extend CaptureStore {
                 self.esc.set(x, e);
             }
         }
-        // A group lets a parameter escape when one of its bodies does.
         for x in 0..self.esc.len() {
             let g = self.grp[x];
             if g != ir::IR_NONE {
@@ -289,8 +259,7 @@ extend CaptureStore {
                 self.esc.set(g as usize, m);
             }
         }
-        // The edges by the entry they run (`into`, from `efirst`), for the worklist.
-        let mut into = Vector::<u64>::with_capacity(edges.len()); // entry << 32 | edge
+        let mut into = Vector::<u64>::with_capacity(edges.len());
         for e in 0..edges.len() {
             into.push(edges[e].to as u64 << 32 | e as u64);
         }
@@ -313,7 +282,6 @@ extend CaptureStore {
                 }
             }
         }
-        // Each (entry, parameter) enters the worklist once: when its bit is set.
         while work.len() != 0 {
             let w = work.pop().unwrap();
             let x = (w >> 6) as usize;
@@ -329,14 +297,12 @@ extend CaptureStore {
                 }
             }
         }
-        // Build-only indices have no reader once `esc`, `ret`, and `rlen` are finalized.
         self.grp = Vector::<u32>::new();
         self.src = Vector::<u32>::new();
         self.blk = Vector::<u32>::new();
         self.tgt = Vector::<u32>::new();
     }
 
-    // A new entry for kept body `src` (IR_NONE: a group): nothing escapes or returns yet.
     fn push_entry(self: &mut Self, src: u32) {
         self.esc.push(0);
         self.ret.push(0);
@@ -345,7 +311,6 @@ extend CaptureStore {
         self.src.push(src);
     }
 
-    // Parameter `bit` of entry `x` escapes; newly, it joins the worklist.
     fn set(self: &mut Self, x: u32, bit: u32, work: &mut Vector<u64>) {
         let m = 1u64 << bit as u64;
         let old = self.esc[x as usize];
@@ -356,8 +321,6 @@ extend CaptureStore {
     }
 }
 
-// The name of function `d` as a hash, when a call of an interface member may run its body: a member
-// of an interface (a default) or of a conformance; else 0.
 fn group_of(pkg: &loader::Package, d: DefId) u64 {
     let p = pkg;
     let a = p.module_ast_const(d.module);
@@ -372,7 +335,6 @@ fn group_of(pkg: &loader::Package, d: DefId) u64 {
     return name_key(p, d);
 }
 
-// Whether every result of body `b` is a scalar: it returns no pointer into a parameter.
 fn scalar_result(pkg: &loader::Package, b: &ir::CoreBody) bool {
     let da = pkg.module_ast_const(b.module);
     for i in 0..b.returns {
@@ -383,7 +345,6 @@ fn scalar_result(pkg: &loader::Package, b: &ir::CoreBody) bool {
     return true;
 }
 
-// Whether body `b` returns one value of a prelude struct (a view: a slice, a string).
 fn view_result(pkg: &loader::Package, b: &ir::CoreBody) bool {
     if b.returns != 1 || b.locals_len() == 0 {
         return false;
@@ -401,7 +362,6 @@ fn view_result(pkg: &loader::Package, b: &ir::CoreBody) bool {
     return m as usize < p.modules.len() && p.modules.at(m as usize).prelude;
 }
 
-/// Whether member `sub` of a value of type `view_ty` (in `b`'s module) is the prelude struct field `name`.
 pub(package) const fn prelude_field(pkg: &loader::Package, b: &ir::CoreBody, view_ty: TypeId, sub: NodeId, name: str) bool {
     if view_ty == TYPE_NONE || sub == NODE_NONE {
         return false;
@@ -430,7 +390,7 @@ pub(package) const fn prelude_field(pkg: &loader::Package, b: &ir::CoreBody, vie
     return src.slice(ns.start as usize, ns.end as usize) == name;
 }
 
-/// The operand of the `len` member of struct literal `rv` of a prelude view, or IR_NONE.
+/// Return the operand supplying the `len` field of prelude view struct literal `rv`, or `IR_NONE`.
 pub(package) fn view_len_operand(pkg: &loader::Package, b: &ir::CoreBody, rv: &ir::Rvalue) u32 {
     let pk = pkg;
     if rv.kind != ir::RV_AGGREGATE || rv.c != ir::AGG_STRUCT || rv.item.node == NODE_NONE || !pk.modules.at(
@@ -449,13 +409,11 @@ pub(package) fn view_len_operand(pkg: &loader::Package, b: &ir::CoreBody, rv: &i
     return ir::IR_NONE;
 }
 
-// A local's state in `view_len_param`: no definition seen yet, or definitions that disagree or are not
-// tracked; a tracked value is a parameter index plus LV_PARAM.
+// Abstract lattice for `view_len_param`: unset, untracked/conflicting, or `LV_PARAM + param_idx`.
 const LV_UNSET: u32 = 0;
 const LV_NONE: u32 = 1;
 const LV_PARAM: u32 = 2;
 
-// `s` after one more definition of value `v` (LV_UNSET: not known yet, skipped).
 const fn lv_merge(s: u32, v: u32) u32 {
     return if v == LV_UNSET || s == v {
         s
@@ -466,7 +424,6 @@ const fn lv_merge(s: u32, v: u32) u32 {
     };
 }
 
-// The whole local operand `opid` copies or moves, or IR_NONE.
 const fn whole_op_local(b: &ir::CoreBody, opid: u32) u32 {
     if opid == ir::IR_NONE {
         return ir::IR_NONE;
@@ -478,13 +435,6 @@ const fn whole_op_local(b: &ir::CoreBody, opid: u32) u32 {
     return b.place(op.data).base;
 }
 
-// The parameter whose value the length of every view body `b` returns equals, or IR_NONE: the result
-// is a prelude view literal whose `len` is that parameter, a copy of such a value, or the result of a
-// call that returns a view of that parameter (`CaptureStore::returns_len`), and no statement writes or
-// borrows the parameter. Flow-insensitive over the definitions of whole locals (statements and call
-// destinations write locals; a source not defined yet counts at its definition); a local written in
-// part, borrowed or addressed is not tracked. `lv` is scratch: per local the value it holds (`n`), then the view length
-// it holds (`n + l`).
 fn view_len_param(pkg: &loader::Package, st: &CaptureStore, b: &ir::CoreBody, lv: &mut Vector<u32>) u32 {
     let n = b.locals_len();
     if b.has_reflect || b.has_lists {
@@ -571,7 +521,6 @@ fn view_len_param(pkg: &loader::Package, st: &CaptureStore, b: &ir::CoreBody, lv
     };
 }
 
-// One definition of local `l`: value `val` and view length `vl`. True when either state changed.
 const fn lv_def(lv: &mut Vector<u32>, n: usize, l: usize, val: u32, vl: u32) bool {
     let a = lv_merge(lv[l], val);
     let c = lv_merge(lv[n + l], vl);
@@ -581,7 +530,6 @@ const fn lv_def(lv: &mut Vector<u32>, n: usize, l: usize, val: u32, vl: u32) boo
     return changed;
 }
 
-// Local `l` is borrowed: neither its value nor its view length is tracked. True when either changed.
 const fn lv_kill(lv: &mut Vector<u32>, n: usize, l: usize) bool {
     let changed = lv[l] != LV_NONE || lv[n + l] != LV_NONE;
     lv.set(l, LV_NONE);
@@ -589,7 +537,6 @@ const fn lv_kill(lv: &mut Vector<u32>, n: usize, l: usize) bool {
     return changed;
 }
 
-// The FNV-1a hash of function `d`'s name, never 0.
 fn name_key(p: &loader::Package, d: DefId) u64 {
     let a = p.module_ast_const(d.module);
     let s = a.at_const(a.ext_name(d.node)).as_data.name.text;
@@ -601,9 +548,6 @@ fn name_key(p: &loader::Package, d: DefId) u64 {
     return h & ~GROUP | 1;
 }
 
-// What call `t` runs: the key of its callee's body; GROUP | the callee's name for an interface member
-// (any conformance's method of that name, or the default); 0 when unknown (a function value, a
-// variadic or verified intrinsic call, an inherited default dispatched by `iface` on no member).
 fn target(pkg: &loader::Package, t: &ir::Terminator) u64 {
     if t.callee.node == NODE_NONE || t.is_variadic || t.intr != ir::CI_NONE {
         return 0;
@@ -623,7 +567,6 @@ fn target(pkg: &loader::Package, t: &ir::Terminator) u64 {
     return key_of(t.callee);
 }
 
-// Whether `ty` (in `da`) is a non-owning prelude view (`[]T` / `Slice`, `[]mut T` / `SliceMut`, `str`).
 fn is_view_ty(pkg: &loader::Package, da: &Ast, ty: TypeId) bool {
     if ty == TYPE_NONE {
         return false;
@@ -657,9 +600,6 @@ fn is_view_ty(pkg: &loader::Package, da: &Ast, ty: TypeId) bool {
     return nm == "Slice" || nm == "SliceMut" || nm == "str";
 }
 
-// The parameters (bits) operand `opid` may point into, by the values `src` gives each local: a whole
-// local or a field of one. A value read through a pointer is not followed (see the top). None for a
-// constant or a view's scalar `.len` field.
 fn op_bits(pkg: &loader::Package, b: &ir::CoreBody, da: &Ast, src: &Vector<u64>, opid: u32) u64 {
     if opid == ir::IR_NONE {
         return 0;
@@ -685,9 +625,8 @@ fn op_bits(pkg: &loader::Package, b: &ir::CoreBody, da: &Ast, src: &Vector<u64>,
     return src[p.base as usize];
 }
 
-// The number of derefs among place `pl`'s projections: an index of anything but an array or a vector
-// value (a pointer, a view) reads the storage it points at, as a deref does. Dereferencing `&Slice` /
-// `&SliceMut` / `&str` to read its `.ptr` or `.len` field does not cross into an unrelated referent.
+// Count deref-equivalent projections; dereferencing `&Slice`/`&SliceMut`/`&str` to read header
+// fields does not step into an unrelated referent.
 fn derefs(pkg: &loader::Package, b: &ir::CoreBody, da: &Ast, pl: u32) u32 {
     let p = b.place(pl);
     let mut n: u32 = 0;
@@ -709,9 +648,6 @@ fn derefs(pkg: &loader::Package, b: &ir::CoreBody, da: &Ast, pl: u32) u32 {
     return n;
 }
 
-// The parameters (bits) the address of place `pl` may point into: a place through one deref of what
-// its local holds (a reborrow of a referent, a field or element of it). Through two derefs, the storage
-// a loaded pointer names.
 fn place_bits(pkg: &loader::Package, b: &ir::CoreBody, da: &Ast, src: &Vector<u64>, pl: u32) u64 {
     if derefs(pkg, b, da, pl) != 1 {
         return 0;
@@ -719,9 +655,6 @@ fn place_bits(pkg: &loader::Package, b: &ir::CoreBody, da: &Ast, src: &Vector<u6
     return src[b.place(pl).base as usize];
 }
 
-// Value `v` (bits) is written to place `pl`: a local, or a field of one, holds it (true when its bits
-// grew); the result, or a field of it, returns it (`ret`: a caller's call destinations take the bits
-// of those arguments); any other place keeps it out of sight (`esc`).
 fn flow(pkg: &loader::Package, b: &ir::CoreBody, da: &Ast, held: &mut Vector<u64>, o: &mut Scan, pl: u32, v: u64) bool {
     if v == 0 {
         return false;
@@ -743,10 +676,6 @@ fn flow(pkg: &loader::Package, b: &ir::CoreBody, da: &Ast, held: &mut Vector<u64
     return true;
 }
 
-// Body `b` (entry `at` of `st`): the parameters that escape in it and those its result may point into,
-// by the results' summaries so far (`st.ret`); with `collect`, its call edges (`edges`). `held` is
-// scratch. A parameter of no reference or pointer type (a generic one may bind either) escapes and
-// returns.
 fn scan(
     pkg: &loader::Package,
     st: &CaptureStore,
@@ -779,7 +708,6 @@ fn scan(
     }
     let mut o = Scan { esc: 0, ret: 0 };
     let mut settled = false;
-    // Each round adds bits to locals; a body the rounds do not settle lets every parameter escape.
     for _ in 0..SCAN_ROUNDS {
         let mut changed = false;
         for k in 0..b.blocks_len() {
@@ -799,31 +727,26 @@ fn scan(
                     v = op_bits(pkg, b, da, held, rv.a);
                     let ty = da.type_at(rv.target);
                     if ty.kind != TypeKind::TYPE_POINTER && ty.kind != TypeKind::TYPE_REFERENCE {
-                        // An address as an integer may be kept anywhere.
                         o.esc |= v;
                     }
                 } else if rv.kind == ir::RV_REF || rv.kind == ir::RV_ADDR || rv.kind == ir::RV_SLICE {
                     v = place_bits(pkg, b, da, held, rv.a);
                     if derefs(pkg, b, da, rv.a) == 0 {
-                        // The address of a local: a read through it is out of this scan's sight.
                         o.esc |= held[b.place(rv.a).base as usize];
                     }
                 } else if rv.kind == ir::RV_AGGREGATE {
-                    // An aggregate holds what its operands hold: a field read of its local reads them.
                     for q in 0..rv.b {
                         v |= op_bits(pkg, b, da, held, b.oper_arg((rv.a + q) as usize));
                     }
                 } else if rv.kind == ir::RV_REPEAT || rv.kind == ir::RV_DYN {
                     o.esc |= op_bits(pkg, b, da, held, rv.a);
                 } else if ir::has_op_range(&rv) {
-                    // Captured by a closure, or an operand of a vector operation or an intrinsic.
                     for q in 0..rv.b {
                         o.esc |= op_bits(pkg, b, da, held, b.oper_arg((rv.a + q) as usize));
                     }
                 }
                 changed = flow(pkg, b, da, held, &mut o, s.place, v) || changed;
             }
-            // A call's destinations may point into what the arguments its callee may return do.
             let t = bb.term;
             if t.kind == ir::TM_CALL && t.dests_len != 0 {
                 let te = st.tgt[(st.blk[at as usize] + k as u32) as usize];
@@ -857,8 +780,6 @@ fn scan(
     for k in 0..b.blocks_len() {
         let t = b.block(k as u32).term;
         if t.kind == ir::TM_DROP {
-            // The drop glue of a value behind a parameter, or of a local holding a pointer into one, gets
-            // a pointer to it. A scalar, a pointer, a reference, or a non-owning view has none.
             let dty = b.place(t.a).ty;
             let dk = da.type_at(dty).kind;
             if dk != TypeKind::TYPE_BUILTIN && dk != TypeKind::TYPE_POINTER && dk != TypeKind::TYPE_REFERENCE && !is_view_ty(
@@ -883,8 +804,6 @@ fn scan(
                 continue;
             }
             if t.intr != ir::CI_NONE && (i == 0 || t.intr <= ir::CI_ATOMIC_LOAD) {
-                // A verified memory or atomic routine reads and writes through its pointers and keeps
-                // none; an atomic store, exchange or compare stores its later arguments.
                 continue;
             }
             if to == ir::IR_NONE || i >= 64 {

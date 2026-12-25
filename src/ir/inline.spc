@@ -1,47 +1,8 @@
-// Core IR inliner: replaces qualifying direct TM_CALLs with the callee's lowered body so the
-// caller-local BCE pass sees the callee's checks and guards. Runs on the emission path only, over ELABORATED bodies: the borrow pass rewrote
-// every kept body with its drop terminators (`ir::drops`), so a callee splices in with its own
-// drops, flag temps and storage markers, and no ownership analysis runs on the merged body (the
-// caller was elaborated before its splices too). A parameter the callee never writes, drops or
-// addresses reads its argument in place (`param_facts`, `splice`): a constant argument is the
-// constant, an autoref receiver's `(*self).f` is the caller's `x.f`, and any other argument's place
-// is read where the parameter was when nothing the callee runs can change it (a callee that writes
-// no memory, or a place in a local whose storage no pointer reaches: `exposed`). Every other
-// parameter takes a prelude copy of its argument, in the call's argument order. Every early return
-// becomes a jump to one join block that moves the return slots into the call's destinations.
-//
-// Candidate policy: direct non-variadic calls to known function bodies of at most
-// MAX_CALLEE_STMTS statements / MAX_CALLEE_BLOCKS blocks / MAX_CALLEE_LOCALS locals (VEC_SCALE
-// times more for a vector signature; a body past them with a switch on a const-generic parameter is
-// sized per call by the arms its bindings take; `@always_inline` lifts them), non-recursive through
-// the active splice chain, at
-// most MAX_DEPTH splices deep and MAX_ADDED_STMTS statements per caller (VEC_SCALE times more in a
-// caller that holds a vector), without asm, closures, variadic intrinsics, reflection, asserts, wide
-// literals, statics of a generic scope, or `from` coercions, and without attributes beyond the
-// inline hints, the build gates and `@target_feature` (@noinline and @noreturn therefore
-// reject). The splice translates every type, type argument,
-// receiver and interface of the callee into the caller's types, so an inner call spells and demands
-// in the caller's unit as the caller's own call: a function with a body, an interface method, a
-// function value, a non-variadic extern function (every unit sees its declaration) or a runtime
-// atomic; not an associated function of a generic extend that names its
-// receiver by no type of the call (`env_receiver`: the instance env names it). A callee that reads a
-// module's constant or static, or whose inner call names another function than a concrete public
-// one or a non-variadic extern one, inlines into a caller that holds a vector only
-// (`CalleeInfo.vec_only`, `holds_vector`): vector code gains the most, and elsewhere the C compiler's
-// own inlining serves without the larger C. A generic callee whose
-// body defers a static_assert per instantiation records the call in the caller's `demands`, so the
-// guard still fires. Generic callees inline when every generic parameter binds through the call
-// (signature unification plus the recorded type arguments) and every body type substitutes into a
-// package type; a const-generic parameter bound to a value reads as that constant, one bound to the
-// caller's own parameter reads as that parameter. A switch whose scrutinee is then a constant takes
-// its one edge (`CFlow` lays out no other), and a block no edge reaches inlines nothing. Never into a
-// body holding IN_REFLECT binder placeholders. The emitter's bound variants (`ground_body`) turn a
-// generic instance concrete, so a call through an interface the instance resolves inlines too.
-//
-// Spliced constants keep their raw spans and mark the callee module in `item` (the emitter's
-// foreign-source convention for CK_STR, extended to CK_FLOAT and CK_INT); IR_NONE sentinels are
-// preserved through every pool remap. Declared callee locals become LS_INL (a declared local of
-// the merged body whose decl node lives in another module's syntax).
+// Post-elaboration Core IR inliner: splices qualifying direct non-variadic `TM_CALL`s in place so
+// caller-local BCE and LIR lowering see callee checks, guards, and proved `!panics if` bodies.
+// Operates strictly on elaborated bodies (`ir::drops` already ran on both caller and callee),
+// preserving drop terminators and guard flags without re-running borrowck; translates callee types
+// and generic bindings into the caller module and enforces bounded depth (`MAX_DEPTH`) and growth.
 import ast::ast as *;
 import lexer::token as tok;
 import module::loader as loader;
@@ -55,21 +16,18 @@ import utils::par as par;
 import atomic;
 import stdlib;
 
-// Rejection reasons (SC_INLINE_STATS report order).
-pub(package) const IJ_NOT_FN: u8 = 0; // extern, bodiless, attributed, needing features the caller lacks, or not a plain function
+/// Rejection reason codes (ordered for `SC_INLINE_STATS` reporting).
+pub(package) const IJ_NOT_FN: u8 = 0; /// extern, bodiless, disallowed attribute, or missing caller CPU features
 pub(package) const IJ_RECURSIVE: u8 = 1;
-pub(package) const IJ_SHAPE: u8 = 2; // asm/closure/reflect/assert/coercion/wide-literal body content
+pub(package) const IJ_SHAPE: u8 = 2; /// asm, closure, reflection, assert, `from` coercion, or wide literal
 pub(package) const IJ_TOO_BIG: u8 = 3;
 pub(package) const IJ_BUDGET: u8 = 4;
 pub(package) const IJ_DEPTH: u8 = 5;
-pub(package) const IJ_GENERIC: u8 = 6; // unbound generic parameter or untranslatable type
-pub(package) const IJ_ARITY: u8 = 7; // variadic call or argument/destination count mismatch
+pub(package) const IJ_GENERIC: u8 = 6; /// unbound generic parameter or untranslatable type
+pub(package) const IJ_ARITY: u8 = 7; /// variadic call or arg/dest count mismatch
 pub(package) const IJ_COUNT: usize = 8;
 
-/// Emission-mode env switches: every setting that changes the C a body renders to, and the LIR check
-/// (`SC_LIR`), which a replayed module passed when its record was written. Build stamps and TU-cache
-/// keys read the list by index, so a new switch joins here once and every consumer follows; the order
-/// is part of the recorded keys.
+/// Environment variables affecting emission-mode caches; index order is part of build stamps and TU-cache keys.
 pub(package) const EMIT_MODE_ENV_N: usize = 5;
 
 pub(package) fn emit_mode_env(i: usize) str<'static> {
@@ -93,23 +51,13 @@ const MAX_CALLEE_STMTS: usize = 40;
 const MAX_CALLEE_BLOCKS: usize = 10;
 const MAX_CALLEE_LOCALS: usize = 32;
 
-/// A callee that passes or returns a vector takes limits this many times larger: its call spills
-/// every live vector register (no x86-64 vector register survives a call) and returns several
-/// vectors through memory.
 const VEC_SCALE: usize = 4;
 
-/// The callee size gate over a body's current shape (`VEC_SCALE` for a vector signature, package
-/// `pkg`). The borrow pass records the answer for the pre-elaboration shape in
-/// `CoreBody.inline_size_ok` (the shape the limits were tuned for), and the vet reads that bit.
-/// The blocks, statements and locals the counted-loop lowering added (`count_blocks`, `chunks`)
-/// and the contract checks added (`contract_blocks`, `contract_stmts`, `contract_locals`) do not
-/// count.
+/// Return true if `b`'s pre-elaboration size (excluding strip-mined loop and contract overhead) fits callee limits.
 pub(package) fn callee_size_ok(b: &ir::CoreBody, pkg: &loader::Package) bool {
     return size_within(b, size_scale(b, pkg));
 }
 
-// Whether `b`'s statements, blocks and locals are within `k` times the callee limits, the counted-loop
-// lowering's and the contract checks' aside (`callee_size_ok`).
 const fn size_within(b: &ir::CoreBody, k: usize) bool {
     let ns = b.stmts_len() - 2 * b.chunks as usize - b.contract_stmts as usize;
     let nb = b.blocks_len() - b.count_blocks as usize - b.contract_blocks as usize;
@@ -127,8 +75,6 @@ pub(package) const fn has_native_lanes(b: &ir::CoreBody) bool {
     return false;
 }
 
-/// Whether a local of `b` (package `pkg`) is a vector: vector code, where the inliner reaches further
-/// (`CalleeInfo.vec_only`).
 pub(package) fn holds_vector(b: &ir::CoreBody, pkg: &loader::Package) bool {
     let a = pkg.module_ast_const(b.module);
     for i in 0..b.locals_len() {
@@ -140,8 +86,6 @@ pub(package) fn holds_vector(b: &ir::CoreBody, pkg: &loader::Package) bool {
     return has_native_lanes(b);
 }
 
-// Whether block `k` of `b` reaches itself through the successors of the blocks' terminators (switch targets
-// and the primary successor). `seen` and `work` are scratch; each block is visited at most once.
 fn in_cycle(b: &ir::CoreBody, k: u32, seen: &mut Vector<bool>, work: &mut Vector<u32>) bool {
     seen.truncate(0);
     seen.resize_default(b.blocks_len());
@@ -173,7 +117,6 @@ fn in_cycle(b: &ir::CoreBody, k: u32, seen: &mut Vector<bool>, work: &mut Vector
     return false;
 }
 
-/// `VEC_SCALE` when a parameter or result of `b` (package `pkg`) is a vector, else 1.
 fn size_scale(b: &ir::CoreBody, pkg: &loader::Package) usize {
     let a = pkg.module_ast_const(b.module);
     for i in 0..(b.returns + b.args) as usize {
@@ -184,49 +127,40 @@ fn size_scale(b: &ir::CoreBody, pkg: &loader::Package) usize {
     }
     return 1;
 }
-/// Per caller body: total statements added by all splices (nested ones included); VEC_SCALE times more
-/// in a caller that holds a vector.
 const MAX_ADDED_STMTS: usize = 512;
-/// Nested splice depth (a spliced call inlining its own calls); the budget above bounds the growth.
 pub(package) const MAX_DEPTH: usize = 6;
 
-// keep_ix value encoding: slot index, or REJ_BASE | reason for a cached rejection.
 const REJ_BASE: u64 = 0xFFFFFFFF00000000u64;
 
-// How an argument meets its parameter (`run`'s wire, one per argument).
-const W_EXACT: u8 = 0; // the parameter's type
-const W_AUTOREF: u8 = 1; // a place for a reference parameter: the callee receives its address
-const W_DEREF: u8 = 2; // a reference for a by-value parameter: the callee receives the referent
-const W_PTR: u8 = 3; // a pointer or reference of another qualifier: the same C value
-const W_FN: u8 = 4; // a function for a function-pointer parameter
+const W_EXACT: u8 = 0;
+const W_AUTOREF: u8 = 1;
+const W_DEREF: u8 = 2;
+const W_PTR: u8 = 3;
+const W_FN: u8 = 4;
 
-// Parameter facts of a callee (`param_facts`), one byte per parameter.
-const PF_WRITE: u8 = 1; // a store, a call result or a drop names its own storage
-const PF_ADDR: u8 = 2; // its own storage may be addressed: a borrow, a receiver, an array argument
-const PF_PLACE: u8 = 4; // a place of it outside an operand, or a projected place
-const PF_BARE: u8 = 8; // a place of it whose path does not start with a dereference
+const PF_WRITE: u8 = 1;
+const PF_ADDR: u8 = 2;
+const PF_PLACE: u8 = 4;
+const PF_BARE: u8 = 8;
 
-// How a parameter reads its argument (`splice`), kept in its facts byte from bit SUB_SHIFT.
 const SUB_SHIFT: u8 = 4;
-const SUB_NONE: u8 = 0; // a prelude copy
-const SUB_PLACE: u8 = 1; // the argument's place: `a.f` reads `x.f`
-const SUB_REF: u8 = 2; // through an autoref receiver: `(*self).f` reads `x.f`
-const SUB_CONST: u8 = 3; // the argument constant
+const SUB_NONE: u8 = 0;
+const SUB_PLACE: u8 = 1;
+const SUB_REF: u8 = 2;
+const SUB_CONST: u8 = 3;
 
-/// One cached callee: its lowered, elaborated body plus the generic-parameter decl list in targ
-/// order (extend parameters first, then the function's own).
+/// Cached vetted callee: compact elaborated `CoreBody` plus generic parameter decls in targ order
+/// (extend parameters followed by the trailing `fg` function parameters).
 pub(package) struct CalleeInfo {
     pub(package) body: ir::CoreBody,
     pub(package) gp: Vector<NodeId>,
-    pub(package) fg: u32, // trailing entries of `gp` that are the function's own parameters
-    pub(package) demand: bool, // a generic body with a per-instantiation static_assert: the splice keeps the demand
-    pub(package) big: bool, // past the size gate, with a switch on a const-generic parameter: sized per call (`live_size`)
-    pub(package) vec_only: bool, // inlines into a caller that holds a vector only (`vet_body`)
-    /// `@always_inline` in a native build: past the size, budget and vector gates (`always_native`).
+    pub(package) fg: u32,
+    pub(package) demand: bool,
+    pub(package) big: bool,
+    pub(package) vec_only: bool,
     pub(package) always: bool,
 }
 
-/// Whether `d` is `@always_inline`: the splice takes it whatever its size.
 fn always_inline(p: &loader::Package, d: DefId) bool {
     return p.modules.at(d.module as usize).has_ast && p.module_ast_const(d.module).attr_of(
         d.node,
@@ -234,27 +168,23 @@ fn always_inline(p: &loader::Package, d: DefId) bool {
     ) != null;
 }
 
-/// Whether `d` is `@always_inline` in a native build of `pkg`: the splice also passes the budget and the
-/// vector gates (the C compiler inlines it in a C build; the LIR inliner, `Sym.always`, past this one).
+/// Return true if `d` is `@always_inline` in a native build, bypassing size, budget, and vector gates.
 pub(package) fn always_native(pkg: &loader::Package, d: DefId) bool {
     let p = pkg;
     return p.native && always_inline(p, d);
 }
 
-/// One generic-parameter binding: `(pm, pnode)` resolves to the caller's type `at`.
 pub(package) struct GBind {
     pub(package) pm: ModuleId,
     pub(package) pnode: NodeId,
     pub(package) at: TypeId,
 }
 
-/// Splice provenance of an appended block (recursion and depth guard for nested inlining).
 pub(package) struct Origin {
-    pub(package) parent: u32, // origin index of the block the call sat in; IR_NONE at top level
-    pub(package) key: u64, // callee identity key
+    pub(package) parent: u32,
+    pub(package) key: u64,
 }
 
-/// The elements splices add to each pool of a caller (`expect_growth`).
 struct Growth {
     pub(package) locals: usize,
     pub(package) blocks: usize,
@@ -282,91 +212,64 @@ extend InlineStats {
     }
 }
 
-/// The package's inline candidates: every kept env-free lowering vetted once before emission
-/// (`build`; a verdict depends only on the body's own content), the accepted ones copied compact.
-/// Read by every emission task through `Package.inl_store`; the kept bodies themselves move out to
-/// the emitter and the body syntax is released, so this copy is the callee's only source.
+/// Shared read-only store of vetted elaborated callees (`Package.inl_store`) consulted by emission tasks.
+/// `keep_ix` maps callee key to `kept` index or `REJ_BASE | IJ_*`; `vec_bodies` stores vector-holding
+/// copies for feature-clone re-emission, and `lir_small` marks small callees deferred to LIR inlining.
 pub(package) struct InlineStore {
-    pub(package) keep_ix: Map<u64, u64>, // callee key -> kept slot, or REJ_BASE | reason
+    pub(package) keep_ix: Map<u64, u64>,
     pub(package) kept: Vector<CalleeInfo>,
-    /// The kept functions whose bodies hold a vector and no closure: callee key -> `vec_bodies` slot.
-    /// A call of one from a function with features beyond the build's runs a copy compiled with
-    /// that function's features (the emitter's feature clones), lowered from this copy: the kept
-    /// body itself moves to its own emission.
     pub(package) vec_ix: Map<u64, u64>,
     pub(package) vec_bodies: Vector<ir::CoreBody>,
-    /// Under `native && lir_opt`, small functions not copied into `kept` that LIR can inline:
-    /// `InstGraph::reach` skips emitting them as forced external seeds without cloning Core IR.
     pub(package) lir_small: Set<u64>,
 }
 
-/// Per-DropCtx state: the type-translation caches over the shared store's slots, and the splice
-/// scratch. Decisions depend only on body and AST content, never on cache state.
+/// Per-worker inliner state: shared `InlineStore` pointer, cached type-translation tables (`xm_*`),
+/// re-lowered generic-list callees (`rl_*`), and reusable splice scratch. Decisions never depend on cache state.
 pub(package) struct InlineCtx {
     pub(package) off: bool,
-    /// Record each callee a run looks at into `deps`, as `module << 32 | node` (the per-TU cache's
-    /// dependencies of a module's section, `driver::tuc::dep_hash`).
     pub(package) deps_on: bool,
     pub(package) deps: Vector<u64>,
-    /// Splice only the callees whose result the caller's instance fixes (`fixed_result`): a bound
-    /// variant of scalar code (`driver::emit::bind_calls`).
     pub(package) only_fixed: bool,
-    /// Splice only `CP_NO_PANIC` calls (proved `!panics if` callees in native builds where LIR handles
-    /// general inlining, so their unreachable panic edges fold away before LIR lowering).
     pub(package) only_nopanic: bool,
     pub(package) stats_on: bool,
     pub(package) store: *const InlineStore,
-    /// Type-translation cache: one entry per distinct (callee slot, caller module, binds) call
-    /// shape. Filling a table walks the whole callee type table through `xty`; the same shape
-    /// repeats at every call site of a callee, so the walk runs once per shape instead. The
-    /// entries fill two shared pools in order: entry `e` starts at `xm_ko[e]` in `xm_keys` and at
-    /// `xm_to[e]` in `xm_tys`, and ends where entry `e + 1` starts (the last at the pool's end).
-    pub(package) xm_ix: Map<u64, u64>, // shape hash -> entry index
-    pub(package) xm_keys: Vector<u64>, // exact shape per entry: slot, cm, then (pm<<32|pnode, at) pairs
+    pub(package) xm_ix: Map<u64, u64>,
+    pub(package) xm_keys: Vector<u64>,
     pub(package) xm_ko: Vector<u32>,
-    pub(package) xm_tys: Vector<u64>, // translation table per entry (`ty_table`)
+    pub(package) xm_tys: Vector<u64>,
     pub(package) xm_to: Vector<u32>,
-    /// Per entry: where the callee's parameter facts under that translation start in `xm_pfs`
-    /// (`param_facts`, one byte per parameter), and whether it writes no memory (0 not computed, 1
-    /// no, 2 yes).
     pub(package) xm_pfo: Vector<u32>,
     pub(package) xm_wf: Vector<u8>,
     pub(package) xm_pfs: Vector<u8>,
-    /// Callees with vector index lists over their parameters (`CoreBody.has_lists`) re-lowered under
-    /// one call shape's bindings, where the lists resolve: shape hash -> `rl` index, or a rejection.
     pub(package) rl_ix: Map<u64, u64>,
     pub(package) rl: Vector<CalleeInfo>,
-    // `run` scratch (capacity survives across bodies).
     pub(package) sc_blk_origin: Vector<u32>,
     pub(package) sc_origins: Vector<Origin>,
     pub(package) sc_binds: Vector<GBind>,
-    pub(package) sc_tymap: Map<u64, u64>, // the callee types translated so far: callee type -> caller type
-    pub(package) sc_pairs: Vector<u64>, // the same, as `ty_table` input
-    pub(package) sc_tys: Vector<u64>, // the table of a shape the cache cannot index (a hash collision)
+    pub(package) sc_tymap: Map<u64, u64>,
+    pub(package) sc_pairs: Vector<u64>,
+    pub(package) sc_tys: Vector<u64>,
     pub(package) sc_wire: Vector<u8>,
     pub(package) sc_probe: Vector<TypeId>,
     pub(package) sc_shape: Vector<u64>,
     pub(package) sc_live: Vector<bool>,
     pub(package) sc_stack: Vector<u32>,
-    pub(package) sc_expo: Vector<u32>, // per caller local: the operations that may address its storage (`exposed`)
-    pub(package) sc_writes: Writes, // per caller local: its writes (`once_aggregate`, `agg_field`)
-    pub(package) sc_oref: Vector<u32>, // per caller operand: a mark (`unread`)
-    pub(package) sc_orph: Vector<u32>, // the call operands of arguments read in place (`unread`)
-    pub(package) sc_pf: Vector<u8>, // per callee parameter: its `PF_*` facts
+    pub(package) sc_expo: Vector<u32>,
+    pub(package) sc_writes: Writes,
+    pub(package) sc_oref: Vector<u32>,
+    pub(package) sc_orph: Vector<u32>,
+    pub(package) sc_pf: Vector<u8>,
 }
 
 fn bind_add(binds: &mut Vector<GBind>, pm: ModuleId, pnode: NodeId, at: TypeId) {
     for i in 0..binds.len() {
         if binds.at(i).pm == pm && binds.at(i).pnode == pnode {
-            return; // first binding wins (signature unification runs before targ fill)
+            return;
         }
     }
     binds.push(GBind { pm: pm, pnode: pnode, at: at });
 }
 
-/// Structural unification of a callee type against the caller type the checker matched
-/// it with: every callee generic parameter met in a matching position binds to the caller type.
-/// Mismatched shapes (coercions) contribute nothing; the final translation decides viability.
 fn unify(
     pkg: &loader::Package,
     km: ModuleId,
@@ -387,8 +290,6 @@ fn unify(
     }
     let z = *p.module_ast_const(cm).type_at(ct);
     if z.kind != y.kind {
-        // one-sided reference: the checker's autoref/deref adjustment is applied at the call
-        // boundary, not in the operand type -- peel it and keep unifying (wire() decides validity)
         if y.kind == TypeKind::TYPE_REFERENCE {
             unify(pkg, km, y.as_data.elem, cm, ct, binds, depth + 1);
         } else if z.kind == TypeKind::TYPE_REFERENCE {
@@ -400,7 +301,6 @@ fn unify(
         unify(pkg, km, y.as_data.elem, cm, z.as_data.elem, binds, depth + 1);
         if y.arr_sym() {
             let ca = unsafe &mut *p.module_ast_ptr(cm);
-            // A count binds a bare length parameter as a value of that parameter's type.
             let ly = *p.module_ast_const(km).type_at(y.as_data.arr.len);
             let zl = if z.arr_sym() {
                 z.as_data.arr.len
@@ -424,9 +324,6 @@ fn unify(
     }
 }
 
-/// Callee type `kt` with the bound generic parameters substituted, interned for the caller
-/// module. TYPE_NONE on failure (unbound parameter, const-generic expression, or a function or
-/// closure item's type under an active substitution).
 fn xty(pkg: &loader::Package, km: ModuleId, kt: TypeId, cm: ModuleId, binds: &Vector<GBind>, depth: u32) TypeId {
     if kt == TYPE_NONE || depth > 24 {
         return TYPE_NONE;
@@ -459,8 +356,6 @@ fn xty_i(pkg: &loader::Package, km: ModuleId, kt: TypeId, cm: ModuleId, binds: &
     return xty_ty(pkg, km, kt, y, cm, binds, depth);
 }
 
-// `xty` of pattern type `y` (at `kt`): its base, then its pattern's bounds (`usize is 0..N`), an
-// exclusive bound made constant inclusive, as the checker's substitution leaves it.
 fn xty_pat(pkg: &loader::Package, km: ModuleId, kt: TypeId, y: Ty, cm: ModuleId, binds: &Vector<GBind>, depth: u32) TypeId {
     let p = pkg;
     let ka = p.module_ast_const(km);
@@ -501,7 +396,6 @@ fn xty_pat(pkg: &loader::Package, km: ModuleId, kt: TypeId, y: Ty, cm: ModuleId,
     return ca.with_pat(b, pt);
 }
 
-// `xty` of type `y`, the record at `kt` (TYPE_NONE for a record no id names: a pattern type's base).
 fn xty_ty(pkg: &loader::Package, km: ModuleId, kt: TypeId, y: Ty, cm: ModuleId, binds: &Vector<GBind>, depth: u32) TypeId {
     let p = pkg;
     let ka = p.module_ast_const(km);
@@ -518,7 +412,6 @@ fn xty_ty(pkg: &loader::Package, km: ModuleId, kt: TypeId, y: Ty, cm: ModuleId, 
             r
         },
         TYPE_CONST_EXPR => {
-            // A form over const-generic parameters (`{N / 2}`): its value under the bindings.
             let l = *ka.const_lin_at(y.as_data.inst);
             let mut v = l.k;
             let mut ok = true;
@@ -545,9 +438,6 @@ fn xty_ty(pkg: &loader::Package, km: ModuleId, kt: TypeId, y: Ty, cm: ModuleId, 
         },
         TYPE_FIELD_PROJECTION | TYPE_ERROR => TYPE_NONE,
         TYPE_FUNCTION => {
-            // A function-pointer type substitutes its signature; a function or closure item is
-            // nominal (module, declaration): the package id itself, sound only without a
-            // substitution to apply.
             let mut r = TYPE_NONE;
             if y.fn_sig() {
                 let mut it = *ka.instance(y.as_data.fnp.sig);
@@ -618,7 +508,6 @@ fn xty_ty(pkg: &loader::Package, km: ModuleId, kt: TypeId, y: Ty, cm: ModuleId, 
     };
 }
 
-/// The NODE_EXTEND whose item list contains `fnode`, or NODE_NONE.
 fn extend_of(a: &Ast, fnode: NodeId) NodeId {
     let c = a.container_of(fnode);
     if c != NODE_NONE && a.at_const(c).kind == NodeKind::NODE_EXTEND {
@@ -631,8 +520,6 @@ const fn callee_key(d: DefId) u64 {
     return skey_mix(3, d.module as u64 << 32 | d.node as u64);
 }
 
-/// A function with a body, or an interface method a call dispatches per receiver: its call spells
-/// from the call's own types (the splice translates them) and demands what it names, in any TU.
 fn is_spelled_fn(pkg: &loader::Package, d: DefId) bool {
     let p = pkg;
     if d.node == NODE_NONE || d.module as usize >= p.modules.len() || !p.modules.at(d.module as usize).has_ast {
@@ -647,8 +534,6 @@ fn is_spelled_fn(pkg: &loader::Package, d: DefId) bool {
     return a.ext(d.node).function.body != NODE_NONE || c != NODE_NONE && a.at_const(c).kind == NodeKind::NODE_INTERFACE;
 }
 
-/// A public non-extern CONCRETE function with a body (no generics of its own, and any enclosing
-/// extend non-generic): an inner call of it keeps a callee a candidate for any caller (`vet_body`).
 fn is_concrete_pub_fn(pkg: &loader::Package, d: DefId) bool {
     let p = pkg;
     let a = p.module_ast_const(d.module);
@@ -664,10 +549,6 @@ fn is_concrete_pub_fn(pkg: &loader::Package, d: DefId) bool {
     return ext == NODE_NONE || a.ext(ext).extend_def.generics.len == 0;
 }
 
-/// A non-variadic extern function whose header is not scoped. Every TU sees its declaration: the
-/// header of its block in `__sc_fwd.h`, a header the runtime includes, or the prototype the emitter
-/// writes into `__sc_fwd.h` (`CEmit::collect_extern_proto`), so a call to it spells the same in any
-/// TU. A scoped header (`Package::extern_header_scoped`) would bring its macros into the caller's.
 fn is_global_extern_fn(pkg: &loader::Package, d: DefId) bool {
     let p = pkg;
     if d.node == NODE_NONE || d.module as usize >= p.modules.len() || !p.modules.at(d.module as usize).has_ast || p.extern_item_scoped(
@@ -680,12 +561,9 @@ fn is_global_extern_fn(pkg: &loader::Package, d: DefId) bool {
     return n.kind == NodeKind::NODE_FUNCTION && a.ext(d.node).function.is_extern() && !a.ext(d.node).function.is_variadic();
 }
 
-// Whether type `t` of module `m` is, or reaches through pointers, references, slices and arrays, a
-// type of an extern block whose header is scoped (`Package::extern_item_scoped`).
 fn ty_scoped(p: &loader::Package, m: ModuleId, t: TypeId) bool {
     let a = p.module_ast_const(m);
     let mut x = t;
-    // An element chain is acyclic: it ends at a type of another kind.
     for _d in 0..ELEM_CHAIN_MAX {
         if x == TYPE_NONE {
             return false;
@@ -702,11 +580,9 @@ fn ty_scoped(p: &loader::Package, m: ModuleId, t: TypeId) bool {
     panic("an element chain longer than ELEM_CHAIN_MAX");
 }
 
-// The most element levels a type holds (`ty_scoped`).
 const ELEM_CHAIN_MAX: u32 = 4096;
 
 extend InlineCtx {
-    /// Bytes the translation tables hold (SC_TYPE_STATS): the tables, the shape keys and their index.
     pub(package) const fn xm_bytes(self: &Self) u64 {
         let b = (self.xm_tys.len() + self.xm_keys.len()) * 8 + self.xm_ko.len() * 13;
         return (b + self.xm_ix.len() * 17 * 2 + self.xm_pfs.len()) as u64;
@@ -724,9 +600,6 @@ extend InlineCtx {
         return unsafe &*self.store;
     }
 
-    /// Callee `d` (at `slot` in `store.kept`) re-lowered under the call's bindings `binds` (types of
-    /// caller module `cm`), its index lists resolved; `None` when they do not resolve, or when the
-    /// kept body drops something (a fresh lowering carries no elaborated drops).
     fn relowered(self: &mut Self, pkg: &loader::Package, slot: usize, d: DefId, cm: ModuleId, binds: &Vector<GBind>) Option<
         usize
     > {
@@ -770,7 +643,7 @@ extend InlineCtx {
             lay::target_for(pk.arch).ptr == 4,
         );
         let mut body = ir::CoreBody::compact_from(&lw.body);
-        body.elaborated = true; // nothing to elaborate: the kept body drops nothing
+        body.elaborated = true;
         let gp = self.st().kept.at(slot).gp.clone();
         let fg = self.st().kept.at(slot).fg;
         let demand = self.st().kept.at(slot).demand;
@@ -785,14 +658,10 @@ extend InlineCtx {
         return Some(ri);
     }
 
-    /// Whether the shared store keeps callee `d` as a candidate.
     pub(package) fn kept(self: &Self, d: DefId) bool {
         return self.st().keeps(d);
     }
 
-    /// Whether kept callee `d` (package `pkg`) computes its result from the instance's arguments
-    /// alone: no parameter, no call, and no static it reads but its const-generic parameters
-    /// (`V<N>::len()`, `return N;`), so its splice is a constant of the caller's instance.
     pub(package) fn fixed_result(self: &Self, pkg: &loader::Package, d: DefId) bool {
         let slot = self.callee_slot(d);
         if slot >= REJ_BASE {
@@ -815,8 +684,6 @@ extend InlineCtx {
         return true;
     }
 
-    /// The shared store's verdict for callee `d`: the kept slot, or REJ_BASE|reason (a body the
-    /// keep never held is no candidate).
     fn callee_slot(self: &Self, d: DefId) u64 {
         let key = callee_key(d);
         switch self.st().keep_ix.get(&key) {
@@ -830,18 +697,12 @@ extend InlineCtx {
     }
 }
 
-// Is `d` a generic parameter (an item local of a const-generic parameter names it)?
 const fn is_param(p: &loader::Package, d: DefId) bool {
     return d.node != NODE_NONE && p.module_ast_const(d.module).at_const(d.node).kind == NodeKind::NODE_GENERIC_PARAM;
 }
 
-// The operand switch scrutinee `o` of `b` copies: through locals of `l0..`, each written once among
-// statements `s0..` (blocks `bl0..` for call destinations) and never borrowed there, and through the
-// discriminant of a payload-less enum (its value): what a `switch` on a value lowers into. `o` itself
-// when it reads no such temp.
 fn scrutinee(p: &loader::Package, b: &ir::CoreBody, o0: u32, s0: usize, l0: u32, bl0: usize) u32 {
     let mut o = o0;
-    // Each hop crosses one temp: a scrutinee lowers through two at most.
     for _ in 0..4 {
         let op = b.operand(o);
         if op.kind != ir::OP_COPY && op.kind != ir::OP_MOVE {
@@ -868,8 +729,6 @@ fn scrutinee(p: &loader::Package, b: &ir::CoreBody, o0: u32, s0: usize, l0: u32,
     return o;
 }
 
-// The one assignment's rvalue of the local place `pl` of `b` names (`scrutinee`: a temp or a binding,
-// not a parameter, result or item), else an rvalue of kind RV_CLOSURE (no such assignment).
 const fn temp_source(b: &ir::CoreBody, pl0: u32, s0: usize, l0: u32, bl0: usize) ir::Rvalue {
     let none = ir::rv(ir::RV_CLOSURE, 0, 0, 0, TYPE_NONE);
     let pl = b.place(pl0);
@@ -908,14 +767,11 @@ const fn temp_source(b: &ir::CoreBody, pl0: u32, s0: usize, l0: u32, bl0: usize)
     return pick(n == 1, src, none);
 }
 
-// The exact value of integer or boolean constant `c` of `b`, an integer's read from its spelling
-// (`Constant::int_value`).
 const fn const_value(p: &loader::Package, b: &ir::CoreBody, c: &ir::Constant, v: &mut i64) bool {
     *v = c.val;
     if c.kind != ir::CK_INT {
         return c.kind == ir::CK_BOOL;
     }
-    // An inlined constant's span indexes its own module (`item` marks it).
     let m = if c.item.node != NODE_NONE {
         c.item.module
     } else {
@@ -924,8 +780,6 @@ const fn const_value(p: &loader::Package, b: &ir::CoreBody, c: &ir::Constant, v:
     return c.int_value(&p.modules.at(m as usize).source, v);
 }
 
-// Whether a switch may read scrutinee `o` of `b` in place of its temp: a constant whose `val`, the
-// value `CFlow` and `reach` match the cases against, is the value its spelling holds.
 const fn switch_on_const(p: &loader::Package, b: &ir::CoreBody, o: u32) bool {
     if b.operand(o).kind != ir::OP_CONST {
         return false;
@@ -935,8 +789,6 @@ const fn switch_on_const(p: &loader::Package, b: &ir::CoreBody, o: u32) bool {
     return c.kind != ir::CK_INT || const_value(p, b, &c, &mut v) && v == c.val;
 }
 
-// The integer value of operand `o` of `b` when it is a constant or a read of a const-generic
-// parameter `binds` bind (types of module `cm`).
 fn int_operand(p: &loader::Package, b: &ir::CoreBody, o: u32, cm: ModuleId, binds: &Vector<GBind>, v: &mut i64) bool {
     let op = b.operand(o);
     if op.kind == ir::OP_CONST {
@@ -954,9 +806,6 @@ fn int_operand(p: &loader::Package, b: &ir::CoreBody, o: u32, cm: ModuleId, bind
     );
 }
 
-// The block switch `tm` of `b` goes to when its operand, or the scrutinee temp it reads
-// (`scrutinee`), has a known value (`int_operand`); IR_NONE otherwise. A value past the u32 case
-// encoding stays unknown.
 fn switch_goes(p: &loader::Package, b: &ir::CoreBody, tm: &ir::Terminator, cm: ModuleId, binds: &Vector<GBind>) u32 {
     let mut v: i64 = 0;
     let mut o = tm.a;
@@ -975,14 +824,10 @@ fn switch_goes(p: &loader::Package, b: &ir::CoreBody, tm: &ir::Terminator, cm: M
     return tm.t0;
 }
 
-// Mark in `live` the blocks of `b` reachable from `from` that are not marked yet, a switch with a
-// constant operand taking its one edge (as `CFlow` lays the C out); the statements of the marked
-// blocks. `live` covers every block; `stack` is scratch.
 fn reach(b: &ir::CoreBody, from: u32, live: &mut Vector<bool>, stack: &mut Vector<u32>) usize {
     let mut ns: usize = 0;
     stack.clear();
     stack.push(from);
-    // Each block is pushed once per in-edge at most, and marked once.
     while stack.len() != 0 {
         let x = stack.pop().unwrap();
         if live[x as usize] {
@@ -1017,8 +862,6 @@ fn reach(b: &ir::CoreBody, from: u32, live: &mut Vector<bool>, stack: &mut Vecto
     return ns;
 }
 
-// The statements and blocks of callee `k` reachable from its entry when every switch on a const-generic
-// parameter `binds` bind (types of caller module `cm`) takes its one edge.
 fn live_size(p: &loader::Package, k: &ir::CoreBody, cm: ModuleId, binds: &Vector<GBind>, nb: &mut usize) usize {
     let mut live = Vector::<bool>::new();
     live.resize_default(k.blocks_len());
@@ -1053,10 +896,7 @@ fn live_size(p: &loader::Package, k: &ir::CoreBody, cm: ModuleId, binds: &Vector
     return ns;
 }
 
-// Whether `k` holds a switch on a const-generic parameter (`scrutinee`): its live size depends on the
-// call's bindings (`live_size`).
 fn param_switch(p: &loader::Package, k: &ir::CoreBody) bool {
-    // Most bodies read no const-generic parameter: one pass over the locals answers for them.
     let mut reads = false;
     for i in 0..k.locals_len() {
         reads = reads || k.local(i as u32).storage == ir::LS_STATIC_REF && is_param(p, k.local(i as u32).item);
@@ -1076,7 +916,6 @@ fn param_switch(p: &loader::Package, k: &ir::CoreBody) bool {
     return false;
 }
 
-// Whether operand `o` of `b` reads a const-generic parameter.
 const fn b_param_read(p: &loader::Package, b: &ir::CoreBody, o: u32) bool {
     let op = b.operand(o);
     if op.kind == ir::OP_CONST {
@@ -1087,10 +926,6 @@ const fn b_param_read(p: &loader::Package, b: &ir::CoreBody, o: u32) bool {
     return pl.proj_len == 0 && l.storage == ir::LS_STATIC_REF && is_param(p, l.item);
 }
 
-// Whether call `t` of `b` reaches a function of a generic extend without a `self` parameter whose
-// receiver instance no type of the call names: not the call's receiver type, not its one result's
-// type, not its type arguments (`Type::<Args>::f()`). The emitter then takes it from the active
-// bindings (`CEmit::callee_sym_i`).
 fn env_receiver(p: &loader::Package, b: &ir::CoreBody, t: &ir::Terminator) bool {
     let d = t.callee;
     let a = p.module_ast_const(d.module);
@@ -1104,7 +939,6 @@ fn env_receiver(p: &loader::Package, b: &ir::CoreBody, t: &ir::Terminator) bool 
             return false;
         }
     }
-    // The extend's target declaration.
     let tn = a.ext(a.container_of(d.node)).extend_def.target_type;
     let mut tg = TyInstance {};
     let mut tdecl = a.resolution_def(tn);
@@ -1135,8 +969,6 @@ fn env_receiver(p: &loader::Package, b: &ir::CoreBody, t: &ir::Terminator) bool 
     ).aggregate.generics.len == t.targs_len);
 }
 
-// Is `d` a const or static outside any generic scope: a module's, or a non-generic extend's? Every TU
-// spells it as its symbol and declares it at the use (`CEmit`'s static stubs), as the caller's own.
 fn is_plain_item(p: &loader::Package, d: DefId) bool {
     if d.node == NODE_NONE || Ast::in_body(d.node) {
         return false;
@@ -1146,7 +978,6 @@ fn is_plain_item(p: &loader::Package, d: DefId) bool {
     return c == NODE_NONE || a.at_const(c).kind == NodeKind::NODE_EXTEND && a.ext(c).extend_def.generics.len == 0;
 }
 
-// Is operand `o` of `b` a constant, or a read of a const-generic parameter (a constant once spliced)?
 const fn const_or_param(p: &loader::Package, b: &ir::CoreBody, o: u32) bool {
     let op = b.operand(o);
     if op.kind == ir::OP_CONST {
@@ -1156,8 +987,6 @@ const fn const_or_param(p: &loader::Package, b: &ir::CoreBody, o: u32) bool {
     return pl.proj_len == 0 && b.local(pl.base).storage == ir::LS_STATIC_REF && is_param(p, b.local(pl.base).item);
 }
 
-// The caller's own const-generic parameter `d` binds to under `binds` (caller types of module `cm`),
-// node NONE when it binds to none: a symbolic count (`N`) the caller's instance env folds.
 fn param_param(p: &loader::Package, d: DefId, cm: ModuleId, binds: &Vector<GBind>) DefId {
     for i in 0..binds.len() {
         let g = binds.at(i);
@@ -1170,7 +999,6 @@ fn param_param(p: &loader::Package, d: DefId, cm: ModuleId, binds: &Vector<GBind
     return DefId { module: 0, node: NODE_NONE };
 }
 
-// The value of const-generic parameter `d` under `binds` (caller types of module `cm`), or false.
 fn param_value(p: &loader::Package, d: DefId, cm: ModuleId, binds: &Vector<GBind>, v: &mut i64) bool {
     for i in 0..binds.len() {
         let g = binds.at(i);
@@ -1183,9 +1011,6 @@ fn param_value(p: &loader::Package, d: DefId, cm: ModuleId, binds: &Vector<GBind
     return false;
 }
 
-// A multi-return call's one destination is a temp the caller copies whole into other temps and
-// reads only as members `0..nret` (`_t._0`). `alias` receives the temp and its copies; true when
-// every other read of them is a member read, which the splice redirects to the return slots.
 fn multi_alias(b: &ir::CoreBody, dpl: u32, nret: u32, alias: &mut Vector<u32>) bool {
     alias.truncate(0);
     alias.push(b.place(dpl).base);
@@ -1202,7 +1027,6 @@ fn multi_alias(b: &ir::CoreBody, dpl: u32, nret: u32, alias: &mut Vector<u32>) b
             }
         }
     }
-    // the operands the alias copies read
     let mut cops = Vector::<u32>::new();
     for k in 0..b.stmts_len() {
         if alias_copy(b, k, alias) != ir::IR_NONE {
@@ -1216,7 +1040,6 @@ fn multi_alias(b: &ir::CoreBody, dpl: u32, nret: u32, alias: &mut Vector<u32>) b
         }
         let p = b.place(o.data);
         if p.proj_len == 0 {
-            // only an alias copy reads the whole temp
             if !cops.contains(&(i as u32)) {
                 return false;
             }
@@ -1227,7 +1050,6 @@ fn multi_alias(b: &ir::CoreBody, dpl: u32, nret: u32, alias: &mut Vector<u32>) b
     return true;
 }
 
-// The local statement `i` of `b` copies a whole `alias` local into (`x = copy _t`), else IR_NONE.
 const fn alias_copy(b: &ir::CoreBody, i: usize, alias: &Vector<u32>) u32 {
     let st = b.stmt(i as u32);
     if st.kind != ir::ST_ASSIGN || b.place(st.place).proj_len != 0 {
@@ -1262,8 +1084,6 @@ const fn alias_copy_t(bt: &ir::CoreTables, i: usize, alias: &Vector<u32>) u32 {
     return bt.places.at(st.place as usize).base;
 }
 
-// The declaration-level checks: 0 = a candidate worth keeping, else the rejection. A candidate's
-// enclosing extend block (or NODE_NONE) is written to `ext`.
 fn vet_decl(pkg: &loader::Package, d: DefId, ext: &mut NodeId, demand: &mut bool) u64 {
     let p = pkg;
     if d.module as usize >= p.modules.len() || !p.modules.at(d.module as usize).has_ast {
@@ -1275,7 +1095,6 @@ fn vet_decl(pkg: &loader::Package, d: DefId, ext: &mut NodeId, demand: &mut bool
         return REJ_BASE | IJ_NOT_FN as u64;
     }
     let f = a.ext(d.node).function;
-    // An interface's member dispatches per receiver: its default body, kept for the proofs, is no call's code.
     let c = a.container_of(d.node);
     if f.is_extern() || f.body == NODE_NONE || c != NODE_NONE && a.at_const(c).kind == NodeKind::NODE_INTERFACE {
         return REJ_BASE | IJ_NOT_FN as u64;
@@ -1284,7 +1103,6 @@ fn vet_decl(pkg: &loader::Package, d: DefId, ext: &mut NodeId, demand: &mut bool
         if a.attrs.at(k).owner != d.node {
             continue;
         }
-        // The build filter and the feature checks have read the gates and features: no code of theirs.
         let kd = a.attrs.at(k).kind;
         let benign = kd == AttrKind::ATTR_INLINE as u8 || kd == AttrKind::ATTR_ALWAYS_INLINE as u8 || kd == AttrKind::ATTR_USED as u8 || kd == AttrKind::ATTR_UNUSED as u8 || kd == AttrKind::ATTR_FMT_SKIP as u8 || kd == AttrKind::ATTR_NO_CONST as u8 || kd == AttrKind::ATTR_PLATFORM as u8 || kd == AttrKind::ATTR_ARCH as u8 || kd == AttrKind::ATTR_WHEN as u8 || kd == AttrKind::ATTR_TARGET_FEATURE as u8 || kd == AttrKind::ATTR_TAIL_RECURSE as u8 || kd == AttrKind::ATTR_PROVE_EXHAUSTIVE as u8 || kd == AttrKind::ATTR_REFINES as u8;
         if !benign {
@@ -1292,18 +1110,12 @@ fn vet_decl(pkg: &loader::Package, d: DefId, ext: &mut NodeId, demand: &mut bool
         }
     }
     *ext = extend_of(a, d.node);
-    // A GENERIC body carrying a static_assert (`Ast.assert_fns`) defers it per instantiation; that
-    // guard fires only when a call site DEMANDS the instance, so a splice of it records the call in
-    // the caller's `demands` (`demand`).
     *demand = (f.generics.len != 0 || *ext != NODE_NONE && a.ext(*ext).extend_def.generics.len != 0) && a.assert_fns.contains(
         &d.node,
     );
     return 0;
 }
 
-// The bit of function `d` in a called set whose per-module first words are `base` (one entry per
-// module and a last one: a module's words end where the next one's start), or -1 when its module
-// holds no such bit: a module without an Ast, or a node of the body arena, which `build` never vets.
 const fn called_bit(base: &Vector<usize>, d: DefId) i64 {
     let m = d.module as usize;
     if Ast::in_body(d.node) || d.node as usize >= (base[m + 1] - base[m]) * 64 {
@@ -1313,7 +1125,6 @@ const fn called_bit(base: &Vector<usize>, d: DefId) i64 {
 }
 
 extend InlineStore {
-    /// Whether callee `d` is an inline candidate.
     pub(package) fn keeps(self: &Self, d: DefId) bool {
         return switch self.keep_ix.get(&callee_key(d)) {
             Some(v) => *v < REJ_BASE,
@@ -1321,8 +1132,6 @@ extend InlineStore {
         };
     }
 
-    /// Whether `InstGraph::reach` may defer emitting `d` as a forced external seed (`keeps` or
-    /// small LIR-inlineable candidate under `native && lir_opt`).
     pub(package) fn reach_skips(self: &Self, d: DefId) bool {
         let k = callee_key(d);
         if self.lir_small.len() != 0 && self.lir_small.contains(&k) {
@@ -1344,7 +1153,6 @@ extend InlineStore {
         };
     }
 
-    /// The copy of kept function `d`'s body when it holds a vector and no closure (`vec_ix`), else null.
     pub(package) fn vec_body(self: &Self, d: DefId) *const ir::CoreBody {
         return switch self.vec_ix.get(&callee_key(d)) {
             Some(v) => self.vec_bodies.at((*v) as usize),
@@ -1371,6 +1179,8 @@ struct InlineCalledCtx {
 }
 
 fn inline_called_chunk(raw: *mut void, c: usize) {
+    // Safety: caller keeps `InlineCalledCtx` and its backing `pkg`/`keep`/`base`/`called` slices alive
+    // across the parallel job; workers partition `[0, nk)` disjointly and update `called` atomically.
     let ctx = unsafe &*(raw as *const InlineCalledCtx);
     let lo = ctx.nk * c / ctx.nchunks;
     let hi = ctx.nk * (c + 1) / ctx.nchunks;
@@ -1389,8 +1199,6 @@ fn inline_called_chunk(raw: *mut void, c: usize) {
                 }
             }
         }
-        // A conformance's method: a call through its interface reaches it once an instance names
-        // the receiver (the emitter's bound variants).
         let d = b.owner;
         let at = called_bit(base, d);
         if at >= 0 {
@@ -1426,6 +1234,7 @@ struct InlineVetCtx {
 }
 
 fn inline_vet_chunk(raw: *mut void, c: usize) {
+    // Safety: caller keeps `InlineVetCtx` alive across the parallel job; each worker `c` owns `outs[c]` exclusively.
     let ctx = unsafe &*(raw as *const InlineVetCtx);
     let lo = ctx.nk * c / ctx.nchunks;
     let hi = ctx.nk * (c + 1) / ctx.nchunks;
@@ -1436,7 +1245,6 @@ fn inline_vet_chunk(raw: *mut void, c: usize) {
     for i in lo..hi {
         let lw = keep.kept.at(i);
         let d = lw.body.owner;
-        // A closure of a releasable body: never a named callee, and its node may be released.
         if Ast::in_body(d.node) {
             continue;
         }
@@ -1475,12 +1283,8 @@ fn inline_vet_chunk(raw: *mut void, c: usize) {
 }
 
 extend InlineStore {
-    /// Vet every kept env-free function lowering of `keep` (the borrow checker's product, the same
-    /// lowering an on-demand vet would build) and copy the accepted callees.
+    /// Vet every kept env-free function body in `keep` and compact-copy accepted callees into this store.
     pub(package) fn build(self: &mut Self, pkg: &loader::Package, keep: &irl::Keep) {
-        // Only a body some kept body calls can be inlined: collect the call targets first, so
-        // the vetting (an attribute walk and a statement scan per body) runs for those alone.
-        // A bit per module node (`called_bit`): a call costs a store, not a table insert.
         let p = pkg;
         let mut base = Vector::<usize>::new();
         let mut words: usize = 0;
@@ -1512,8 +1316,6 @@ extend InlineStore {
                 lir_mode: lir_mode,
             };
             par::chunks(nchunks, p.jobs, inline_called_chunk, &mut cctx);
-            // Under LIR optimization (`native && lir_opt`), Core IR only splices interface methods,
-            // `CP_NO_PANIC` calls, and helpers reachable from `@simd_impl` entries (`cemit_simd_entries`).
             if lir_mode && p.simd_table.len() != 0 {
                 let mut simd_set = Vector::<u64>::new();
                 simd_set.resize_default(words);
@@ -1617,10 +1419,6 @@ extend InlineStore {
                 }
             }
         }
-        // A body that calls, inside a loop, a vector body small enough to inline is vector code too: inlined
-        // there, the callee's check of the CPU level would run at every call, where the caller's own runs
-        // once at its entry (`lir::inline` strips the callee's) and its run-time copies run the callee's.
-        // The callers of the bodies a pass adds, at most MAX_DEPTH times.
         if !vec_prog {
             return;
         }
@@ -1649,9 +1447,6 @@ extend InlineStore {
         }
     }
 
-    // Whether a block of `b` in a cycle of its blocks calls a vector body (`vec_body`) by name, without type
-    // arguments, within the size gate of vector code (`VEC_SCALE` times the callee limits, `size_within`).
-    // `seen` and `work` are scratch.
     fn loops_into_vector(self: &Self, b: &ir::CoreBody, seen: &mut Vector<bool>, work: &mut Vector<u32>) bool {
         for k in 0..b.blocks_len() {
             let t = &b.block_ref(k as u32).term;
@@ -1676,9 +1471,6 @@ extend InlineStore {
     }
 }
 
-// The body-level checks on the env-free lowering of `d` (in extend block `ext`, or NODE_NONE)
-// with `nclosures` hoisted closures, after the size gate passed: returns 0 and sets `out_info`
-// when accepted, or returns the rejection code.
 fn vet_body_ro(
     pkg: &loader::Package,
     d: DefId,
@@ -1693,10 +1485,6 @@ fn vet_body_ro(
     let a = p.module_ast_const(d.module);
     let f = a.ext(d.node).function;
     let shape = REJ_BASE | IJ_SHAPE as u64;
-    // A callee that reads a module's constant or static, or makes an inner call another function
-    // than a concrete public one or a non-variadic extern one names, inlines into vector code
-    // only: there each call spills the live vector registers, and kernel helpers read their
-    // tables; elsewhere the C compiler's own inlining serves, without the larger C.
     let mut vec_only = false;
     if body.has_reflect || body.has_zst_cond || nclosures != 0 {
         return shape;
@@ -1704,19 +1492,11 @@ fn vet_body_ro(
     for i in 0..body.blocks_len() {
         let tk = &body.block_ref(i as u32).term;
         if tk.kind == ir::TM_RETURN && tk.args_len == ir::RET_CANCEL {
-            // A cancellation-edge return unwinds the CALLER too; rewiring it as a goto
-            // would read the poison value and resume normal flow.
             return shape;
         }
         if tk.kind == ir::TM_ASSERT && tk.proved != ir::CP_ASSUME {
-            return shape; // the assert message renders from the callee module's source
+            return shape;
         }
-        // Inner calls splice into a FOREIGN TU: a function with a body or an interface method
-        // (`is_spelled_fn`; the splice translates its type arguments, receiver and interface
-        // into the caller's types, so the emitter spells and demands it there as the caller's
-        // own call), a call through a function value, a non-variadic extern function (its
-        // declaration is global, `is_global_extern_fn`) or a runtime atomic (a verified
-        // intrinsic call, `static inline` in every TU's runtime header).
         vec_only = vec_only || tk.kind == ir::TM_CALL && tk.intr < ir::CI_ATOMIC_LOAD && (tk.targs_len != 0 || tk.callee.node == NODE_NONE || !is_concrete_pub_fn(
             pkg,
             tk.callee,
@@ -1727,21 +1507,16 @@ fn vet_body_ro(
         ) && !is_global_extern_fn(pkg, tk.callee) {
             return shape;
         }
-        // An associated function of a generic extend whose call names its receiver by no type
-        // names it by the instance's own bindings, which the caller's do not hold.
         if tk.kind == ir::TM_CALL && tk.callee.node != NODE_NONE && env_receiver(p, body, tk) {
             return shape;
         }
     }
     for i in 0..body.locals_len() {
-        // A value of a scoped extern header's type, or its static, would bring the header, and its
-        // macros, into the caller's unit (`Package::extern_header_scoped`).
         if ty_scoped(p, body.module, body.local(i as u32).ty) || body.local(i as u32).storage == ir::LS_STATIC_REF && p.extern_item_scoped(
             body.local(i as u32).item,
         ) {
             return shape;
         }
-        // A const-generic parameter's value becomes a constant at the splice.
         if body.local(i as u32).storage == ir::LS_STATIC_REF && !is_param(p, body.local(i as u32).item) && !is_plain_item(
             p,
             body.local(i as u32).item,
@@ -1759,7 +1534,7 @@ fn vet_body_ro(
             bad = true;
         }
         if rv.kind == ir::RV_REPEAT && body.is_generic && !const_or_param(p, body, rv.b) {
-            bad = true; // a symbolic repeat count must re-lower per instance
+            bad = true;
         }
         if bad {
             return shape;
@@ -1768,10 +1543,10 @@ fn vet_body_ro(
     for i in 0..body.consts_len() {
         let c9 = body.constant(i as u32);
         if c9.kind == ir::CK_WIDE {
-            return shape; // wide-literal records index the callee module's Ast
+            return shape;
         }
         if c9.kind == ir::CK_ITEM && !is_spelled_fn(pkg, c9.item) {
-            return shape; // fn-value symbols follow the inner-call rule
+            return shape;
         }
         vec_only = vec_only || c9.kind == ir::CK_ITEM && (c9.targ_len() != 0 || !is_concrete_pub_fn(pkg, c9.item));
     }
@@ -1783,7 +1558,6 @@ fn vet_body_ro(
     }
     let always = always_native(pkg, d);
     vec_only = vec_only && !always;
-    // A program without vectors has no caller for it.
     if vec_only && !vec_prog {
         return shape;
     }
@@ -1813,7 +1587,6 @@ fn vet_body_ro(
     return 0;
 }
 
-/// Statistics line, bce::stats_line style.
 pub(package) fn stats_line(st: &InlineStats, out: &mut String) {
     out.push_str("inline considered ");
     out.push_u64(st.considered);
@@ -1826,9 +1599,7 @@ pub(package) fn stats_line(st: &InlineStats, out: &mut String) {
     }
 }
 
-/// Inline qualifying calls of `lw.body` in place. Appended blocks are revisited, so a spliced
-/// body's own calls inline up to MAX_DEPTH; every decision depends only on the bodies and ASTs.
-/// The caller skips the call when `cx.off`.
+/// Inline qualifying calls inside `lw.body` in place, revisiting spliced blocks up to `MAX_DEPTH`.
 pub(package) fn run(lw: &mut irl::Lowerer, cx: &mut InlineCtx, st: &mut InlineStats) {
     let mut any = false;
     for i in 0..lw.body.blocks_len() {
@@ -1841,8 +1612,6 @@ pub(package) fn run(lw: &mut irl::Lowerer, cx: &mut InlineCtx, st: &mut InlineSt
     if !any {
         return;
     }
-    // A body carrying reflection-binder forms is expanded by the emitter around its ORIGINAL
-    // call/operand shapes: splicing into it breaks that pattern match. Leave it whole.
     for i in 0..lw.body.rvalues_len() {
         let rv = lw.body.rvalue(i as u32);
         if rv.kind == ir::RV_INTRINSIC && rv.c == ir::IN_REFLECT {
@@ -1851,7 +1620,6 @@ pub(package) fn run(lw: &mut irl::Lowerer, cx: &mut InlineCtx, st: &mut InlineSt
     }
     let pkg = lw.p();
     let owner_key = callee_key(lw.body.owner);
-    // splice provenance: per block, an origin-record index (IR_NONE = original block)
     let mut blk_origin = replace(&mut cx.sc_blk_origin, Vector::<u32>::new());
     blk_origin.truncate(0);
     blk_origin.resize_default(lw.body.blocks_len());
@@ -1869,24 +1637,20 @@ pub(package) fn run(lw: &mut irl::Lowerer, cx: &mut InlineCtx, st: &mut InlineSt
     let mut probe = replace(&mut cx.sc_probe, Vector::<TypeId>::new());
     let mut shape = replace(&mut cx.sc_shape, Vector::<u64>::new());
     let mut alias = Vector::<u32>::new();
-    // A block a constant switch skips (a callee's arm another binding takes) inlines nothing.
     let mut live = replace(&mut cx.sc_live, Vector::<bool>::new());
     let mut stack = replace(&mut cx.sc_stack, Vector::<u32>::new());
     live.clear();
     live.resize_default(lw.body.blocks_len());
     let _ = reach(&lw.body, lw.body.entry, &mut live, &mut stack);
     let vec_caller = holds_vector(&lw.body, pkg);
-    // Built at the first splice (`exposed`).
     let mut expo = replace(&mut cx.sc_expo, Vector::<u32>::new());
     let mut oref = replace(&mut cx.sc_oref, Vector::<u32>::new());
     let mut orph = replace(&mut cx.sc_orph, Vector::<u32>::new());
     orph.truncate(0);
     let mut expo_on = false;
-    // Built at the first splice (`once_aggregate`, `agg_field`).
     let mut wr = replace(&mut cx.sc_writes, Writes { cnt: Vector::<u32>::new(), rv: Vector::<u32>::new() });
     let mut wr_on = false;
     let mut pf = replace(&mut cx.sc_pf, Vector::<u8>::new());
-    // A closure's captures live in its environment, which the closure value owns.
     let cl = pkg.module_ast_const(lw.body.owner.module).closure_fact_ref(lw.body.owner.node).is_some();
     let budget = MAX_ADDED_STMTS * pick(vec_caller, VEC_SCALE, 1usize);
     let mut reserved = false;
@@ -1913,7 +1677,6 @@ pub(package) fn run(lw: &mut irl::Lowerer, cx: &mut InlineCtx, st: &mut InlineSt
             continue;
         }
         let key = callee_key(t.callee);
-        // recursion and depth through the splice chain
         let mut depth: usize = 0;
         let mut cyc = key == owner_key;
         let mut oi = blk_origin[bi - 1];
@@ -1932,8 +1695,6 @@ pub(package) fn run(lw: &mut irl::Lowerer, cx: &mut InlineCtx, st: &mut InlineSt
             st.reasons[IJ_DEPTH as usize] = st.reasons[IJ_DEPTH as usize] + 1;
             continue;
         }
-        // A callee that needs features its caller lacks runs only after the caller's run-time check:
-        // its body never splices into the caller (whose C has no `target` attribute for them).
         let ca = pkg.module_ast_const(t.callee.module);
         if ca.at_const(t.callee.node).kind == NodeKind::NODE_FUNCTION && ca.ext(t.callee.node).function.needs_features() && !cf::contains(
             pkg.fn_set(lw.body.owner.module, lw.body.owner.node),
@@ -1950,8 +1711,6 @@ pub(package) fn run(lw: &mut irl::Lowerer, cx: &mut InlineCtx, st: &mut InlineSt
         }
         let ki0 = cx.st().kept.at(slot as usize);
         let k0 = &ki0.body;
-        // A void callee has no return slot, but its call keeps the one void destination the
-        // lowering gives every call; the splice leaves that destination unwritten.
         let mut void_dest = false;
         if k0.returns == 0 && t.dests_len == 1 {
             let dpl = lw.body.dest_arg(t.dests_start as usize);
@@ -1970,7 +1729,6 @@ pub(package) fn run(lw: &mut irl::Lowerer, cx: &mut InlineCtx, st: &mut InlineSt
             st.reasons[IJ_BUDGET as usize] = st.reasons[IJ_BUDGET as usize] + 1;
             continue;
         }
-        // ---- generic bindings: signature unification, then recorded type arguments -------------
         binds.truncate(0);
         let cm = lw.body.module;
         let km = t.callee.module;
@@ -1985,8 +1743,6 @@ pub(package) fn run(lw: &mut irl::Lowerer, cx: &mut InlineCtx, st: &mut InlineSt
                 unify(pkg, km, k0.local(r).ty, cm, lw.body.place(dpl).ty, &mut binds, 0);
             }
         }
-        // A function of a generic extend called through its receiver type (`V::<3>::len()`, a bound
-        // call made direct) binds the extend's parameters from that type, `Terminator.recv`.
         let ka = pkg.module_ast_const(km);
         if t.recv != TYPE_NONE && ka.extend_arity(t.callee.node) > 0 {
             let xt = ka.ext(ka.container_of(t.callee.node)).extend_def.target_type;
@@ -2003,7 +1759,6 @@ pub(package) fn run(lw: &mut irl::Lowerer, cx: &mut InlineCtx, st: &mut InlineSt
                 bind_add(&mut binds, km, ki0.gp[base0 + i], lw.body.targ_pool[t.targs_start as usize + skip + i]);
             }
         }
-        // A callee whose index lists name its parameters runs as re-lowered under these bindings.
         let has_lists = k0.has_lists;
         let mut rl_idx: usize = usize::MAX;
         if has_lists {
@@ -2023,7 +1778,6 @@ pub(package) fn run(lw: &mut irl::Lowerer, cx: &mut InlineCtx, st: &mut InlineSt
             cx.st().kept.at(slot as usize)
         };
         let k = &ki.body;
-        // A callee past the size gate inlines when the arms its bindings take fit it.
         let mut kstmts = k.stmts_len();
         if ki.big {
             let mut nb: usize = 0;
@@ -2038,9 +1792,6 @@ pub(package) fn run(lw: &mut irl::Lowerer, cx: &mut InlineCtx, st: &mut InlineSt
                 continue;
             }
         }
-        // ---- translate every callee type up front; any failure rejects the site ----------------
-        // The translation depends only on (callee slot, caller module, binds): repeated call
-        // shapes reuse the finished table instead of re-walking the callee type table.
         let mut tok9 = true;
         shape.truncate(0);
         shape.push(slot);
@@ -2113,17 +1864,12 @@ pub(package) fn run(lw: &mut irl::Lowerer, cx: &mut InlineCtx, st: &mut InlineSt
         } else {
             tys[0..tys.len()]
         };
-        // ---- call-boundary shapes: exact match, or the one implicit autoref/deref adjustment ---
-        // (the C call emitter applies autoref, Box hops, and array-to-slice wraps; only the
-        // adjustments the splice reproduces in IR are accepted, anything else rejects the site)
         wire.truncate(0);
         let mut wok = true;
         for j in 0..k.args {
             let opid = lw.body.oper_arg((t.args_start + j) as usize);
             let op = lw.body.operand(opid);
             let pt = mty(tyr, k.local(k.returns + j).ty);
-            // the C emitter reads a place operand as the PLACE's value: shapes compare against
-            // the place type, not the operand's recorded (possibly post-adjustment) type
             let mut sty = op.ty;
             if op.kind == ir::OP_COPY || op.kind == ir::OP_MOVE {
                 sty = eff_pty(&lw.body, op.data);
@@ -2135,10 +1881,6 @@ pub(package) fn run(lw: &mut irl::Lowerer, cx: &mut InlineCtx, st: &mut InlineSt
             let ca = pkg.module_ast_const(cm);
             let mut mode: u8 = 255;
             if pt != TYPE_NONE && sty != TYPE_NONE {
-                // &mut T into a &T parameter, *mut T into *const T, a reference into a pointer
-                // parameter, any pointer into a `*void` one, a function into a function-pointer
-                // parameter (the checker matched the signatures): the same C value, no adjustment
-                // needed
                 let py0 = *ca.type_at(pt);
                 let sy0 = *ca.type_at(sty);
                 let ptr_like = py0.kind == sy0.kind && (py0.kind == TypeKind::TYPE_REFERENCE || py0.kind == TypeKind::TYPE_POINTER) || py0.kind == TypeKind::TYPE_POINTER && sy0.kind == TypeKind::TYPE_REFERENCE;
@@ -2154,12 +1896,12 @@ pub(package) fn run(lw: &mut irl::Lowerer, cx: &mut InlineCtx, st: &mut InlineSt
             if mode == 255 && pt != TYPE_NONE && op.kind == ir::OP_COPY {
                 let py = *ca.type_at(pt);
                 if py.kind == TypeKind::TYPE_REFERENCE && py.as_data.elem == sty {
-                    mode = W_AUTOREF; // the callee receives a reference to the caller's place
+                    mode = W_AUTOREF;
                 }
                 if mode == 255 && sty != TYPE_NONE {
                     let oy = *ca.type_at(sty);
                     if oy.kind == TypeKind::TYPE_REFERENCE && oy.as_data.elem == pt {
-                        mode = W_DEREF; // a reference argument into a by-value parameter
+                        mode = W_DEREF;
                     }
                 }
             }
@@ -2183,7 +1925,6 @@ pub(package) fn run(lw: &mut irl::Lowerer, cx: &mut InlineCtx, st: &mut InlineSt
                 wok = multi_alias(&lw.body, lw.body.dest_arg(t.dests_start as usize), k.returns, &mut alias);
             }
         }
-        // Every const-generic parameter the body reads has a constant binding.
         for i in 0..k.locals_len() {
             let mut v: i64 = 0;
             let it = k.local(i as u32).item;
@@ -2201,14 +1942,12 @@ pub(package) fn run(lw: &mut irl::Lowerer, cx: &mut InlineCtx, st: &mut InlineSt
             st.reasons[IJ_GENERIC as usize] = st.reasons[IJ_GENERIC as usize] + 1;
             continue;
         }
-        // ---- splice (infallible from here) -----------------------------------------------------
         if !multi {
             alias.truncate(0);
         }
         let prelude = lw.body.blocks_len() + k.blocks_len();
         let cma = pkg.module_ast_const(cm);
         let b_old = lw.body.blocks_len();
-        // The facts depend on the callee and its translation only: one computation per call shape.
         let mut wfree = false;
         if cix >= 0 && cx.xm_wf[cix as usize] != 0 {
             pf.truncate(0);
@@ -2227,8 +1966,6 @@ pub(package) fn run(lw: &mut irl::Lowerer, cx: &mut InlineCtx, st: &mut InlineSt
                 cx.xm_wf.set(cix as usize, pick(wfree, 2u8, 1u8));
             }
         }
-        // The exposure counts (`exposed`), built at the first decision that reads them; from then on
-        // the call leaves them and what the splice adds joins them.
         if !expo_on && !wfree && reads_exposure(&lw.body, cma, &t, &wire, &pf) {
             scan_all(pkg, &lw.body, cma, &mut expo);
             expo_on = true;
@@ -2237,8 +1974,6 @@ pub(package) fn run(lw: &mut irl::Lowerer, cx: &mut InlineCtx, st: &mut InlineSt
             expose_term(pkg, &lw.body, cma, &t, &mut expo, false);
         }
         if !reserved {
-            // A kept caller's pools hold no slack (`compact_from`): grow each once for the run's
-            // splices instead of at each one.
             reserved = true;
             expect_growth(cx, &lw.body, bi - 1, &live, owner_key, budget).reserve_in(&mut lw.body);
         }
@@ -2264,20 +1999,17 @@ pub(package) fn run(lw: &mut irl::Lowerer, cx: &mut InlineCtx, st: &mut InlineSt
             cl,
         );
         if expo_on && multi {
-            // The splice moved member reads of the call's temporary onto the return slots.
             scan_all(pkg, &lw.body, cma, &mut expo);
         } else if expo_on {
             expo.resize_default(lw.body.locals_len());
             scan_from(pkg, &lw.body, cma, b_old, &mut expo);
         }
-        // The call's results now come from the spliced returns.
         if multi {
             writes_all(&lw.body, &mut wr);
         } else {
             writes_term(&lw.body, &t, &mut wr, false);
             writes_from(&lw.body, b_old, &mut wr);
         }
-        // An argument read in place leaves the call's operand unread (`unread`).
         if !ki.demand {
             for j in 0..t.args_len {
                 let o = lw.body.oper_arg((t.args_start + j) as usize);
@@ -2312,9 +2044,6 @@ pub(package) fn run(lw: &mut irl::Lowerer, cx: &mut InlineCtx, st: &mut InlineSt
     cx.sc_pf = pf;
 }
 
-/// What the splices of a run are expected to add to caller `b`: from block `from` on, each live
-/// call of a kept callee other than `owner` adds that callee, its prelude and its join, and so does
-/// each kept callee it calls other than itself and `owner`, until the statement `budget` is spent.
 fn expect_growth(cx: &InlineCtx, b: &ir::CoreBody, from: usize, live: &Vector<bool>, owner: u64, budget: usize) Growth {
     let mut g = Growth {};
     let kept = &cx.st().kept;
@@ -2347,7 +2076,6 @@ fn expect_growth(cx: &InlineCtx, b: &ir::CoreBody, from: usize, live: &Vector<bo
     return g;
 }
 
-/// Every type `k` names, into `out`: the ones a splice or `ground_body` translates.
 fn body_types(k: &ir::CoreBody, out: &mut Vector<TypeId>) {
     out.truncate(0);
     out.reserve(
@@ -2385,14 +2113,12 @@ fn body_types(k: &ir::CoreBody, out: &mut Vector<TypeId>) {
     }
 }
 
-// Whether `rv.b` is a type (`body_types`).
 const fn takes_type(rv: &ir::Rvalue) bool {
     return rv.kind == ir::RV_DYN || rv.kind == ir::RV_INTRINSIC && ir::type_payload(rv.c);
 }
 
-/// Body `lw.body` with every generic parameter `binds` names substituted (`xty`): one instance's
-/// concrete body, so a call the instance resolves to a concrete method splices with matching types
-/// (`run`). False, the body unchanged, when a type does not substitute.
+/// Substitute generic bindings `binds` across `lw.body` in place; returns false leaving `lw.body` unchanged
+/// if any type fails to substitute.
 pub(package) fn ground_body(lw: &mut irl::Lowerer, binds: &Vector<GBind>) bool {
     let pkg = lw.p();
     let m = lw.body.module;
@@ -2448,8 +2174,6 @@ pub(package) fn ground_body(lw: &mut irl::Lowerer, binds: &Vector<GBind>) bool {
         }
     }
     b.seal(bt);
-    // A const-generic parameter read is its value, and a switch on one takes its one edge, as in a
-    // splice.
     for i in 0..b.operands_len() {
         let mut v: i64 = 0;
         let op = b.operand(i as u32);
@@ -2478,9 +2202,6 @@ pub(package) fn ground_body(lw: &mut irl::Lowerer, binds: &Vector<GBind>) bool {
     return true;
 }
 
-/// The C-authoritative type of a place: the base local's declared type for a bare place, else the
-/// last projection's result type. `Place.ty` may carry a checker coercion (an autoref'd view) the
-/// emitted storage does not have.
 const fn eff_pty(b: &ir::CoreBody, plid: ir::PlaceId) TypeId {
     let pl = b.place(plid);
     if pl.proj_len == 0 {
@@ -2489,8 +2210,6 @@ const fn eff_pty(b: &ir::CoreBody, plid: ir::PlaceId) TypeId {
     return b.proj(pl.proj_start + pl.proj_len - 1).ty;
 }
 
-/// Where entry `e` of a pool its entries fill in order ends: where entry `e + 1` starts (`starts`),
-/// or at the pool's length `n` for the last.
 const fn pool_end(starts: &Vector<u32>, n: usize, e: usize) usize {
     if e + 1 < starts.len() {
         return starts[e + 1] as usize;
@@ -2498,7 +2217,6 @@ const fn pool_end(starts: &Vector<u32>, n: usize, e: usize) usize {
     return n;
 }
 
-/// Whether `a` holds the words of `b`.
 const fn same_words(a: []u64, b: &Vector<u64>) bool {
     if a.len() != b.len() {
         return false;
@@ -2511,15 +2229,10 @@ const fn same_words(a: []u64, b: &Vector<u64>) bool {
     return true;
 }
 
-/// The slot of type `t` in a translation table of `n` slots (a power of two).
 const fn ty_slot(t: TypeId, n: usize) usize {
     return ((t as u64).wrapping_mul(0x9E3779B97F4A7C15u64) >> 32) as usize & n - 1;
 }
 
-/// Append the translation table of `pairs` (`callee type << 32 | caller type` words, each callee type
-/// once) to `out`: open addressing with linear probing over a power-of-two slot count at least twice
-/// the pairs, 0 a free slot (`TYPE_NONE` is 0 and never translates). One table per call shape fills a
-/// shared pool, so a new shape costs no allocation of its own.
 fn ty_table(pairs: &Vector<u64>, out: &mut Vector<u64>) {
     let mut n: usize = 2;
     while n < 2 * pairs.len() {
@@ -2528,7 +2241,6 @@ fn ty_table(pairs: &Vector<u64>, out: &mut Vector<u64>) {
     let s = out.len();
     out.resize_default(s + n);
     for i in 0..pairs.len() {
-        // At most half the slots are taken: the probe meets a free one.
         let mut j = ty_slot((pairs[i] >> 32) as TypeId, n);
         for _ in 0..n {
             if out[s + j] == 0 {
@@ -2540,11 +2252,6 @@ fn ty_table(pairs: &Vector<u64>, out: &mut Vector<u64>) {
     }
 }
 
-/// Type `t` of a callee in the caller, through translation table `tymap` (`ty_table`); TYPE_NONE
-/// stays TYPE_NONE, and so does a type the table lacks.
-// Whether a drop of a callee place of type `t` drops a value the substitution `tymap` makes a reference
-// or a pointer, where the callee's own type is neither (types of the package table, read through
-// module `m`).
 fn drop_of_borrow(p: &loader::Package, m: ModuleId, t: TypeId, tymap: []u64) bool {
     let a = p.module_ast_const(m);
     let st = mty(tymap, t);
@@ -2575,16 +2282,6 @@ const fn mty(tymap: []u64, t: TypeId) TypeId {
     return TYPE_NONE;
 }
 
-// ---- argument substitution ------------------------------------------------------------------
-// A substituted parameter reads its argument where it was read, so the argument must keep its value
-// (or, for an autoref receiver, its address) from the call to the callee's last read. Only the
-// callee's own code runs in between: it writes its fresh locals, and caller storage only through a
-// pointer, a call, a drop or a substituted receiver. So a place keeps its value when the callee
-// writes no memory (`param_facts`), or when it lies in a local's own storage (`resident`) that no
-// pointer can reach (`exposed`).
-
-/// Whether a value of type `t` (a type of `a`) passes as a pointer or a reference: a call never
-/// takes its address.
 fn ref_like(a: &Ast, t: TypeId) bool {
     if t == TYPE_NONE {
         return false;
@@ -2593,7 +2290,6 @@ fn ref_like(a: &Ast, t: TypeId) bool {
     return k == TypeKind::TYPE_REFERENCE || k == TypeKind::TYPE_POINTER;
 }
 
-/// Whether type `t` (of `a`) is an array or may bind to one: C passes an array by its address.
 fn maybe_array(a: &Ast, t: TypeId) bool {
     if t == TYPE_NONE {
         return true;
@@ -2602,9 +2298,6 @@ fn maybe_array(a: &Ast, t: TypeId) bool {
     return k == TypeKind::TYPE_ARRAY || k == TypeKind::TYPE_GENERIC || k == TypeKind::TYPE_ASSOC || k == TypeKind::TYPE_ERROR || k == TypeKind::TYPE_CONST || k == TypeKind::TYPE_CONST_EXPR || k == TypeKind::TYPE_FIELD_PROJECTION;
 }
 
-/// Whether place `p` of `b` (types of `a`) is a part of its base local's own storage at a fixed
-/// offset: no dereference, no operand index, and only arrays indexed (a slice's elements are
-/// memory).
 fn resident(b: &ir::CoreBody, a: &Ast, p: ir::PlaceId) bool {
     let pl = b.place(p);
     let mut pre = b.local(pl.base).ty;
@@ -2621,7 +2314,6 @@ fn resident(b: &ir::CoreBody, a: &Ast, p: ir::PlaceId) bool {
     return true;
 }
 
-/// Count (`up`) or uncount the operations of `b` that may address the storage of place `p`'s base.
 fn expose(b: &ir::CoreBody, p: ir::PlaceId, cnt: &mut Vector<u32>, up: bool) {
     if b.place_has_deref(p) {
         return;
@@ -2641,14 +2333,10 @@ fn expose_op(b: &ir::CoreBody, o: ir::OperandId, cnt: &mut Vector<u32>, up: bool
     }
 }
 
-// An intrinsic that writes or addresses its operands' storage.
 const fn effect_intrinsic(c: u8) bool {
     return c == ir::IN_ASM || c == ir::IN_VA_START || c == ir::IN_VA_ARG || c == ir::IN_VA_END;
 }
 
-/// Count the operations of statement `s` that may address a local's storage: a borrow, a slice
-/// view, an array's slice view, a conversion method's receiver, a `dyn` or closure operand, an
-/// effect intrinsic's operand, and an aggregate comparison (dispatched by address).
 fn expose_stmt(b: &ir::CoreBody, a: &Ast, s: &ir::Statement, cnt: &mut Vector<u32>, up: bool) {
     if s.kind != ir::ST_ASSIGN {
         return;
@@ -2668,7 +2356,6 @@ fn expose_stmt(b: &ir::CoreBody, a: &Ast, s: &ir::Statement, cnt: &mut Vector<u3
     }
 }
 
-// An aggregate operand of a comparison: compared through its address.
 fn expose_cmp(b: &ir::CoreBody, a: &Ast, o: ir::OperandId, cnt: &mut Vector<u32>, up: bool) {
     let op = b.operand(o);
     if op.kind != ir::OP_CONST {
@@ -2679,9 +2366,6 @@ fn expose_cmp(b: &ir::CoreBody, a: &Ast, o: ir::OperandId, cnt: &mut Vector<u32>
     }
 }
 
-/// Count the operations of terminator `t` that may address a local's storage: a drop, a called
-/// value (a closure takes its environment by address), a receiver that is no pointer (an implicit
-/// `&`), and an array argument.
 fn expose_term(p: &loader::Package, b: &ir::CoreBody, a: &Ast, t: &ir::Terminator, cnt: &mut Vector<u32>, up: bool) {
     if t.kind == ir::TM_DROP {
         expose(b, t.a, cnt, up);
@@ -2701,8 +2385,6 @@ fn expose_term(p: &loader::Package, b: &ir::CoreBody, a: &Ast, t: &ir::Terminato
     }
 }
 
-/// Count the blocks of `b` from `b0`: per local, the operations that may address its storage
-/// (`expose_stmt`, `expose_term`).
 fn scan_from(p: &loader::Package, b: &ir::CoreBody, a: &Ast, b0: usize, expo: &mut Vector<u32>) {
     for bi in b0..b.blocks_len() {
         let blk = b.block(bi as u32);
@@ -2714,16 +2396,12 @@ fn scan_from(p: &loader::Package, b: &ir::CoreBody, a: &Ast, b0: usize, expo: &m
     }
 }
 
-/// `scan_from` over the whole body.
 fn scan_all(p: &loader::Package, b: &ir::CoreBody, a: &Ast, expo: &mut Vector<u32>) {
     expo.truncate(0);
     expo.resize_default(b.locals_len());
     scan_from(p, b, a, 0, expo);
 }
 
-/// Whether a substitution decision for call `t` of `b` (types of `a`) reads the exposure counts
-/// (`splice`, for a callee that writes memory): an argument read in place at a fixed offset of a
-/// local, or an autoref receiver elsewhere, of a parameter that admits it (`pf`).
 fn reads_exposure(b: &ir::CoreBody, a: &Ast, t: &ir::Terminator, wire: &Vector<u8>, pf: &Vector<u8>) bool {
     for j in 0..t.args_len {
         let op = b.operand(b.oper_arg((t.args_start + j) as usize));
@@ -2742,16 +2420,12 @@ fn reads_exposure(b: &ir::CoreBody, a: &Ast, t: &ir::Terminator, wire: &Vector<u
     return false;
 }
 
-// Mark (`mark[o] = 2`) operand `o` when it is a candidate (`mark[o] == 1`): something references it.
 const fn ref_mark(o: ir::OperandId, mark: &mut Vector<u32>) {
     if o != ir::IR_NONE && mark[o as usize] == 1 {
         mark.set(o as usize, 2);
     }
 }
 
-/// The call operands `orph` of arguments read in place that nothing in `b` references any more
-/// become a unit constant, so no pass that scans the operand pool counts them as reads. One that a
-/// statement, a terminator or a projection still references (an operand the lowering shared) stays.
 fn unread(b: &mut ir::CoreBody, orph: &Vector<u32>, mark: &mut Vector<u32>) {
     mark.truncate(0);
     mark.resize_default(b.operands_len());
@@ -2829,9 +2503,6 @@ fn unread(b: &mut ir::CoreBody, orph: &Vector<u32>, mark: &mut Vector<u32>) {
     b.seal(bt);
 }
 
-/// Whether call `t`'s first parameter may be a reference, so the C call takes a receiver that is
-/// no pointer by its address (`CEmit::emit_call_arg`). A function value takes its arguments as
-/// they are.
 fn recv_ref(p: &loader::Package, t: &ir::Terminator) bool {
     if t.callee.node == NODE_NONE {
         return false;
@@ -2860,8 +2531,6 @@ fn recv_ref(p: &loader::Package, t: &ir::Terminator) bool {
     return k == TypeKind::TYPE_REFERENCE || k == TypeKind::TYPE_GENERIC || k == TypeKind::TYPE_ASSOC || k == TypeKind::TYPE_ERROR;
 }
 
-/// Whether item `d` (an item local's) holds one value for the whole program: a constant that is no
-/// static and no extern, a const-generic parameter, or a function.
 fn item_fixed(p: &loader::Package, d: DefId) bool {
     if d.node == NODE_NONE || Ast::in_body(d.node) || !p.modules.at(d.module as usize).has_ast {
         return false;
@@ -2873,9 +2542,6 @@ fn item_fixed(p: &loader::Package, d: DefId) bool {
     return n.kind == NodeKind::NODE_CONST && !n.as_const_def().is_static_mut && !n.as_const_def().is_extern;
 }
 
-/// Whether local `x` of `b` can change while code that holds no pointer it was given runs: an
-/// operation addresses it (`cnt`), or it is an item that can change (`item_fixed`), an array
-/// argument (a pointer in C) or a closure's capture (`cl`: the environment is the closure value's).
 fn exposed(p: &loader::Package, b: &ir::CoreBody, a: &Ast, x: u32, cnt: &Vector<u32>, cl: bool) bool {
     let d = b.local(x);
     if d.storage == ir::LS_STATIC_REF {
@@ -2887,8 +2553,6 @@ fn exposed(p: &loader::Package, b: &ir::CoreBody, a: &Ast, x: u32, cnt: &Vector<
     return cnt[x as usize] != 0;
 }
 
-/// Whether call `t` of `b` hands the storage of local `x` to its callee: an autoref receiver
-/// (`wire`) whose place lies in `x`.
 const fn receives(b: &ir::CoreBody, t: &ir::Terminator, wire: &Vector<u8>, x: u32) bool {
     for j in 0..t.args_len {
         let op = b.operand(b.oper_arg((t.args_start + j) as usize));
@@ -2899,9 +2563,6 @@ const fn receives(b: &ir::CoreBody, t: &ir::Terminator, wire: &Vector<u8>, x: u3
     return false;
 }
 
-/// Whether the address of place `p` of `b` stays the same while the callee runs: the callee
-/// writes no memory (`wfree`), or `p` lies at a fixed offset in a local (`resident`), or in the
-/// referent of a local pointer that nothing else can change (`exposed`).
 fn addr_kept(pk: &loader::Package, b: &ir::CoreBody, a: &Ast, p: ir::PlaceId, cnt: &Vector<u32>, cl: bool, wfree: bool) bool {
     if wfree || resident(b, a, p) {
         return true;
@@ -2924,14 +2585,12 @@ fn addr_kept(pk: &loader::Package, b: &ir::CoreBody, a: &Ast, p: ir::PlaceId, cn
     return !exposed(pk, b, a, pl.base, cnt, cl);
 }
 
-// The intrinsics that write no memory.
 const fn pure_intrinsic(c: u8) bool {
     return ir::type_payload(c) || c == ir::IN_ZEROED || c == ir::IN_DYN_TID || c == ir::IN_DYN_DATA || c == ir::IN_LIKELY || c == ir::IN_UNLIKELY || c == ir::IN_DECLASSIFY || c == ir::IN_GROUP_FITS || ir::is_check(
         c,
     );
 }
 
-// Add `bits` to the facts of the parameter place `p` of `k` names, if any.
 const fn pmark(k: &ir::CoreBody, p: ir::PlaceId, bits: u8, pf: &mut Vector<u8>) {
     let x = k.place(p).base;
     if x >= k.returns && x < k.returns + k.args {
@@ -2949,8 +2608,6 @@ const fn pmark_op(k: &ir::CoreBody, o: ir::OperandId, bits: u8, pf: &mut Vector<
     }
 }
 
-// Mark a use of place `p` of `k` (an operand's read when `operand`): a projected place or another
-// use is PF_PLACE, a path that does not start with a dereference PF_BARE; its index operands are reads.
 fn pf_use(k: &ir::CoreBody, p: ir::PlaceId, operand: bool, pf: &mut Vector<u8>) {
     let pl = k.place(p);
     let lead = pl.proj_len != 0 && k.proj(pl.proj_start).kind == ir::PJ_DEREF;
@@ -2969,7 +2626,6 @@ fn pf_use_op(k: &ir::CoreBody, o: ir::OperandId, pf: &mut Vector<u8>) {
     }
 }
 
-// Mark the uses of rvalue `rv`'s places and operands (`pf_use`).
 fn pf_uses(k: &ir::CoreBody, rv: &ir::Rvalue, pf: &mut Vector<u8>) {
     if rv.kind == ir::RV_USE || rv.kind == ir::RV_UNARY || rv.kind == ir::RV_CAST || rv.kind == ir::RV_DYN {
         pf_use_op(k, rv.a, pf);
@@ -2989,9 +2645,6 @@ fn pf_uses(k: &ir::CoreBody, rv: &ir::Rvalue, pf: &mut Vector<u8>) {
     }
 }
 
-/// The `PF_*` facts of each parameter of callee `k` (into `pf`; types translated by `tymap` into
-/// those of caller module `a`), and whether `k` writes no memory a caller place can name: no call,
-/// no drop, no store through a dereference, an index or into a static, no effect operation.
 fn param_facts(p: &loader::Package, k: &ir::CoreBody, a: &Ast, tymap: []u64, pf: &mut Vector<u8>) bool {
     pf.truncate(0);
     pf.resize_default(k.args as usize);
@@ -3000,7 +2653,6 @@ fn param_facts(p: &loader::Package, k: &ir::CoreBody, a: &Ast, tymap: []u64, pf:
         let blk = k.block(bi as u32);
         for si in 0..blk.stmt_len {
             let s = k.stmt(blk.stmt_start + si);
-            // A storage marker of a substituted parameter marks a local nothing reads.
             if s.kind != ir::ST_ASSIGN {
                 continue;
             }
@@ -3014,7 +2666,7 @@ fn param_facts(p: &loader::Package, k: &ir::CoreBody, a: &Ast, tymap: []u64, pf:
             for q in 0..dp.proj_len {
                 let pk = k.proj(dp.proj_start + q).kind;
                 if pk == ir::PJ_INDEX_OP || pk == ir::PJ_INDEX_CONST {
-                    wfree = false; // a slice's element is memory
+                    wfree = false;
                 }
             }
             let rv = k.rvalue(s.rvalue);
@@ -3082,11 +2734,7 @@ fn param_facts(p: &loader::Package, k: &ir::CoreBody, a: &Ast, tymap: []u64, pf:
     return wfree;
 }
 
-/// Append the callee body to the caller with every index rebased, rewrite the call block to jump
-/// into it, and join every callee return back to the call's continuation.
-// Per caller local: how many operations may write it (an assignment to it or into it, a borrow of
-// it, a call result into it), and its one whole assignment's rvalue + 1 (0: none, WR_MULTI: a
-// second one, or an assignment into it). Kept in step with the splices (`writes_from`).
+/// Per-local write count and single whole-assignment rvalue (`0` none, `WR_MULTI` multiple/partial).
 pub(package) struct Writes {
     pub(package) cnt: Vector<u32>,
     pub(package) rv: Vector<u32>,
@@ -3094,7 +2742,6 @@ pub(package) struct Writes {
 
 const WR_MULTI: u32 = 0xFFFFFFFF;
 
-// Add the writes of statement `st`.
 const fn writes_stmt(b: &ir::CoreBody, st: &ir::Statement, w: &mut Writes) {
     if st.kind != ir::ST_ASSIGN {
         return;
@@ -3117,7 +2764,6 @@ const fn writes_stmt(b: &ir::CoreBody, st: &ir::Statement, w: &mut Writes) {
     }
 }
 
-// Add (`up`) or remove the call results of terminator `t`.
 const fn writes_term(b: &ir::CoreBody, t: &ir::Terminator, w: &mut Writes, up: bool) {
     if t.kind != ir::TM_CALL {
         return;
@@ -3132,7 +2778,6 @@ const fn writes_term(b: &ir::CoreBody, t: &ir::Terminator, w: &mut Writes, up: b
     }
 }
 
-// Add the writes of the blocks of `b` from `b0`.
 fn writes_from(b: &ir::CoreBody, b0: usize, w: &mut Writes) {
     w.cnt.resize_default(b.locals_len());
     w.rv.resize_default(b.locals_len());
@@ -3146,15 +2791,12 @@ fn writes_from(b: &ir::CoreBody, b0: usize, w: &mut Writes) {
     }
 }
 
-// `writes_from` over the whole body.
 fn writes_all(b: &ir::CoreBody, w: &mut Writes) {
     w.cnt.truncate(0);
     w.rv.truncate(0);
     writes_from(b, 0, w);
 }
 
-// The struct aggregate rvalue that alone defines place `p`, a whole caller temporary; IR_NONE when it
-// is no such place or another operation writes it.
 const fn once_aggregate(bt: &ir::CoreTables, w: &Writes, p: ir::PlaceId) u32 {
     let pl = *bt.places.at(p as usize);
     if pl.proj_len != 0 || bt.locals.at(pl.base as usize).storage != ir::LS_TEMP {
@@ -3172,15 +2814,11 @@ const fn once_aggregate(bt: &ir::CoreTables, w: &Writes, p: ir::PlaceId) u32 {
     return r;
 }
 
-// The operand of struct aggregate rvalue `r` for the field projection `pj` names, when it is a
-// constant, or a whole local of a builtin type that keeps its value (a temporary one operation
-// defines, a parameter nothing writes), else IR_NONE.
 fn agg_field(p: &loader::Package, bm: ModuleId, bt: &ir::CoreTables, w: &Writes, r: u32, pj: &ir::Projection) u32 {
     let rv = *bt.rvalues.at(r as usize);
     let a = p.module_ast_const(bm);
     let mut i = pj.data;
     if i == ir::IR_NONE {
-        // The struct's declaration: the aggregate's item, else its type's.
         let mut d = rv.item;
         if d.node == NODE_NONE && rv.target != TYPE_NONE {
             let y = *a.type_at(rv.target);
@@ -3216,8 +2854,6 @@ fn agg_field(p: &loader::Package, bm: ModuleId, bt: &ir::CoreTables, w: &Writes,
     if pl.proj_len != 0 || sg != ir::LS_TEMP && sg != ir::LS_ARG || o.ty == TYPE_NONE || a.type_at(o.ty).kind != TypeKind::TYPE_BUILTIN {
         return ir::IR_NONE;
     }
-    // A temporary's one definition, or a parameter nothing writes (a borrow of it counts: a store
-    // through it could write).
     if w.cnt[pl.base as usize] != pick(sg == ir::LS_ARG, 0u32, 1u32) {
         return ir::IR_NONE;
     }
@@ -3246,7 +2882,6 @@ fn splice(
     let pkg9 = unsafe &*pkg_ptr;
     let b = &mut lw.body;
     let sp = t.span;
-    // How each parameter reads its argument, decided over the caller as the call left it.
     {
         let ca = pkg9.module_ast_const(b.module);
         for j in 0..k.args {
@@ -3285,8 +2920,6 @@ fn splice(
             pf.set(j as usize, f | sub << SUB_SHIFT);
         }
     }
-    // A spliced loop keeps its callee's tick rule: the merged body prints ticks by the instance only
-    // when both do.
     if !k.inst_ticks && k.has_safepoint() {
         b.inst_ticks = false;
     }
@@ -3308,22 +2941,19 @@ fn splice(
     let nkb = k.blocks_len() as u32;
     let prelude = b0 + nkb;
     let join = prelude + 1;
-    // locals: return slots and parameters become plain temps; decl clears so no consumer indexes
-    // the callee's Ast through the caller module
     for i in 0..k.locals_len() {
         let mut d = k.local(i as u32);
         d.ty = mty(tymap, d.ty);
-        // Declared callee locals (args and user bindings) become LS_INL: still declared for every
-        // consumer that asks (`decl` must clear: it names a node in the CALLEE module's Ast).
-        // Return slots become plain temps: the join moves them out.
         let mut v: i64 = 0;
-        if d.storage == ir::LS_STATIC_REF && !is_param(pkg9, d.item) {
-            // a const or static (`is_plain_item`): the caller spells it by its item
-        } else if d.storage == ir::LS_STATIC_REF && !param_value(pkg9, d.item, b.module, binds, &mut v) {
-            // a const-generic parameter bound to the caller's own (`param_param`): read as that one
+        if d.storage == ir::LS_STATIC_REF && !is_param(pkg9, d.item) {} else if d.storage == ir::LS_STATIC_REF && !param_value(
+            pkg9,
+            d.item,
+            b.module,
+            binds,
+            &mut v,
+        ) {
             d.item = param_param(pkg9, d.item, b.module, binds);
         } else if d.storage == ir::LS_RET || d.storage == ir::LS_STATIC_REF {
-            // a const-generic parameter's reads became its constant: the local stays unused
             d.storage = ir::LS_TEMP;
             d.item = DefId { module: 0, node: NODE_NONE };
         } else if d.storage == ir::LS_ARG || d.decl != NODE_NONE {
@@ -3353,13 +2983,10 @@ fn splice(
             SUB_NONE
         };
         if sub == SUB_PLACE || sub == SUB_REF {
-            // The argument's path, then the parameter's: past its dereference for a receiver.
             let j = x - k.returns;
             let ap = *bt.places.at(bt.operands.at(bt.oper_pool[(t.args_start + j) as usize] as usize).data as usize);
             let skip = pick(sub == SUB_REF, 1u32, 0u32);
             if ap.proj_len == 0 && !(sub == SUB_PLACE && wire[j as usize] == W_DEREF) {
-                // A whole local: the parameter's own path, already copied (a receiver place no use
-                // names has no dereference to drop).
                 pl.base = ap.base;
                 if pl.proj_len != 0 {
                     pl.proj_start += skip;
@@ -3395,7 +3022,6 @@ fn splice(
             c.val = ir::targ_val(c.targ_start() + tg0, c.targ_len());
         }
         if c.kind == ir::CK_BYTES {
-            // The bytes move to the caller's pool.
             let at = b.bytes.len() as i64;
             for q in 0..c.val & 0xFFFFFFFF {
                 b.bytes.push(k.bytes[((c.val >> 32) + q) as usize]);
@@ -3403,17 +3029,12 @@ fn splice(
             c.val = at << 32 | c.val & 0xFFFFFFFF;
         }
         if c.kind == ir::CK_STR || c.kind == ir::CK_FLOAT || c.kind == ir::CK_INT {
-            // the spelling spans a FOREIGN module's source; item marks it (established CK_STR
-            // convention, extended to CK_FLOAT and CK_INT in the emitter, which spells an integer
-            // literal from its span)
             if c.item.node == NODE_NONE {
                 c.item = DefId { module: km, node: k.owner.node };
             }
         }
         bt.constants.push(c);
     }
-    // Per parameter read in place: the struct aggregate its argument (a caller temporary) was built
-    // by once, or IR_NONE.
     let mut agg = Vector::<u32>::new();
     for j in 0..k.args {
         let mut r = ir::IR_NONE;
@@ -3442,11 +3063,9 @@ fn splice(
             }
         }
         if px >= k.returns && px < k.returns + k.args && pf[(px - k.returns) as usize] >> SUB_SHIFT == SUB_CONST {
-            // A read of a parameter whose argument is a constant: the constant.
             o.kind = ir::OP_CONST;
             o.data = bt.operands.at(bt.oper_pool[(t.args_start + px - k.returns) as usize] as usize).data;
         } else if fo != ir::IR_NONE {
-            // A field of an argument built once from a constant or a scalar temporary: that value.
             let f = *bt.operands.at(fo as usize);
             o.kind = if f.kind == ir::OP_CONST {
                 ir::OP_CONST
@@ -3461,7 +3080,6 @@ fn splice(
             binds,
             &mut v,
         ) {
-            // A const-generic parameter read: its bound value.
             bt.constants.push(
                 ir::Constant {
                     kind: ir::CK_INT,
@@ -3566,7 +3184,6 @@ fn splice(
         s.span = sp;
         bt.statements.push(s);
     }
-    // callee blocks (returns become jumps to the join block)
     let orec = origins.len() as u32;
     origins.push(Origin { parent: blk_origin[call_blk], key: callee_key(k.owner) });
     for i in 0..k.blocks_len() {
@@ -3589,14 +3206,11 @@ fn splice(
                 }
                 tm.t0 += b0;
             } else if tm.kind == ir::TM_DROP && drop_of_borrow(pkg9, b.module, k.place(tm.a).ty, tymap) {
-                // The scheduled drop of a value of a parameter the call binds to a reference or a
-                // pointer owns nothing; as a drop of a reference-typed place it would read as an
-                // explicit free of the referent (`p.free()`).
                 tm = ir::goto_term(tm.t0 + b0, sp);
             } else if tm.kind == ir::TM_DROP {
                 tm.a += p0;
                 if tm.args_len == 1 {
-                    tm.args_start += l0; // the guard flag is a callee local
+                    tm.args_start += l0;
                 }
                 tm.t0 += b0;
             } else if tm.kind == ir::TM_CALL {
@@ -3625,8 +3239,6 @@ fn splice(
         bt.blocks.push(ir::BasicBlock { stmt_start: kb.stmt_start + s0, stmt_len: kb.stmt_len, term: tm, sealed: true });
         blk_origin.push(orec);
     }
-    // A `CP_NO_PANIC` callee's panic calls became `TM_UNREACHABLE`: fold any 2-way switch whose one arm
-    // directly terminates in `TM_UNREACHABLE` to an unconditional jump to the live arm.
     if t.proved == ir::CP_NO_PANIC {
         let b_end = bt.blocks.len();
         for bi in b0 as usize..b_end {
@@ -3642,9 +3254,6 @@ fn splice(
             }
         }
     }
-    // prelude: the parameters that read no argument in place take the call's argument operands
-    // (original read order), each with the call's own implicit adjustment (autoref/deref) reproduced
-    // in IR, then jump to the entry
     {
         let ps = bt.statements.len() as u32;
         for j in 0..k.args {
@@ -3657,7 +3266,6 @@ fn splice(
             if mode == W_EXACT || mode == W_PTR || mode == W_FN {
                 bt.assign_local_use(al, opid, sp);
             } else if mode == W_AUTOREF {
-                // the callee's reference parameter takes the caller's place directly
                 let aty = bt.locals.at(al as usize).ty;
                 let src9 = bt.operands.at(opid as usize).data;
                 let a9 = pkg9.module_ast_const(b.module);
@@ -3667,7 +3275,6 @@ fn splice(
                 }
                 bt.assign_local(al, ir::rv(ir::RV_REF, src9, mf, 0, aty), sp);
             } else {
-                // deref: a reference argument feeds a by-value parameter through one more hop
                 let aty = bt.locals.at(al as usize).ty;
                 let spl = *bt.places.at(bt.operands.at(opid as usize).data as usize);
                 for q in 0..spl.proj_len {
@@ -3697,8 +3304,6 @@ fn splice(
         );
         blk_origin.push(orec);
     }
-    // join: move each return slot into the call's destination, then continue at the call's target.
-    // A multi-return call's member reads of its one destination read the return slots instead.
     {
         let js = bt.statements.len() as u32;
         let multi = alias.len() != 0;
@@ -3712,8 +3317,6 @@ fn splice(
                     pl.proj_len -= 1;
                 }
             }
-            // the copies of the temp become storage markers of their destination, and their
-            // operands read return slot 0 (the operand pool is scanned whole): nothing reads the temps
             let slot0 = bt.places.len() as u32;
             bt.places.push(ir::Place { base: l0, proj_start: 0, proj_len: 0, ty: bt.locals.at(l0 as usize).ty });
             for i in 0..s0 as usize {
@@ -3756,8 +3359,6 @@ fn splice(
     }
     bt.blocks[call_blk].term = ir::goto_term(prelude, sp);
     b.seal(bt);
-    // A switch on a const-generic parameter, through the temp a `switch` lowers it into, now reads a
-    // constant: the C layout takes its one edge (`CFlow`).
     for i in b0..b0 + nkb {
         let tm = b.block(i).term;
         if tm.kind != ir::TM_SWITCH || b.operand(tm.a).kind == ir::OP_CONST {
@@ -3768,9 +3369,6 @@ fn splice(
             b.set_term_a(i, o);
         }
     }
-    // So does a switch on the tag of an enum value whose variant the splice sees: one a variant
-    // aggregate of the callee built, or of the caller as the argument (`known_variant`). The other
-    // arms would read payload bytes the value never set.
     for i in b0..b0 + nkb {
         let tm = lw.body.block(i).term;
         if tm.kind != ir::TM_SWITCH {
@@ -3798,14 +3396,9 @@ fn splice(
     }
 }
 
-// The variant enum place `pl0` of `b` holds when copies of whole locals lead to a variant aggregate:
-// each copy the one write of a spliced local (`temp_source` over statements `s0..`, locals `l0..`,
-// blocks `bl0..`), or the caller local's value as call block `cb` leaves it (`block_source`). Its
-// node is NODE_NONE otherwise.
 fn known_variant(b: &ir::CoreBody, pl0: u32, s0: usize, l0: u32, bl0: usize, cb: usize) DefId {
     let none = DefId { module: 0, node: NODE_NONE };
     let mut pl = pl0;
-    // Each hop crosses one copy: a parameter's scrutinee copies its argument through two.
     for _ in 0..4 {
         if b.place(pl).proj_len != 0 {
             return none;
@@ -3830,9 +3423,6 @@ fn known_variant(b: &ir::CoreBody, pl0: u32, s0: usize, l0: u32, bl0: usize, cb:
     return none;
 }
 
-// The rvalue whole-local place `pl` of `b` holds at the end of block `cb`: its last assignment in the
-// block, when no later statement there can write it (through a pointer, or after taking its
-// address); else an rvalue of kind RV_CLOSURE. A call ends a block, so none runs in between.
 fn block_source(b: &ir::CoreBody, pl: u32, cb: usize) ir::Rvalue {
     let none = ir::rv(ir::RV_CLOSURE, 0, 0, 0, TYPE_NONE);
     let x = b.place(pl).base;
@@ -3857,7 +3447,6 @@ fn block_source(b: &ir::CoreBody, pl: u32, cb: usize) ir::Rvalue {
 }
 
 extend Growth {
-    /// Count one splice of callee `k`: its pools, and the prelude and join it brings.
     const fn add(self: &mut Self, k: &ir::CoreBody) {
         let io = (k.args + k.returns) as usize;
         self.locals += k.locals_len();
@@ -3874,9 +3463,6 @@ extend Growth {
         self.targ_pool += k.targ_pool.len();
     }
 
-    /// Room for the growth in every pool of `b`, plus a quarter for what the estimate leaves out (deeper
-    /// splices, argument paths read in place): on the self-build fewer allocations and bytes than
-    /// none or a half.
     fn reserve_in(self: &Self, b: &mut ir::CoreBody) {
         b.reserve_pools(
             self.locals + self.locals / 4,
@@ -3895,7 +3481,6 @@ extend Growth {
     }
 }
 
-/// True when `d` is `std::core::panic` or `std::core::panic_parts`.
 pub(package) fn is_panic_callee(p: &loader::Package, d: DefId) bool {
     if d.node == NODE_NONE || (d.node & NODE_BODY) != 0 || d.module != p.core_module {
         return false;
@@ -3912,8 +3497,8 @@ pub(package) fn is_panic_callee(p: &loader::Package, d: DefId) bool {
     return nm == "panic" || nm == "panic_parts";
 }
 
-/// Classify a std container bounds-checked method call `d` (`args_len` arguments) into `ir::SBK_*`,
-/// or `ir::SBK_NONE` for any other callee. Shared by `ir/inline`, `lir/lower`, and `emit/cemit`.
+/// Classify a std container bounds-checked method call `d` (`args_len` args) into `ir::SBK_*`,
+/// or `ir::SBK_NONE` for other callees; shared by `ir::inline`, `lir::lower`, and `emit::cemit`.
 pub(package) fn std_bounds_kind(p: &loader::Package, d: DefId, args_len: u32) u8 {
     if d.node == NODE_NONE || (d.node & NODE_BODY) != 0 || d.module as usize >= p.modules.len() {
         return ir::SBK_NONE;

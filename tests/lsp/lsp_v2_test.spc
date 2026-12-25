@@ -478,13 +478,13 @@ fn lsp_navigation_and_hover_suite() {
 
     // Reflection hovers.
     assert(response_of(o, "\"id\":21,").contains("A non-owning descriptor of `T`"), "hover 21");
-    assert(response_of(o, "\"id\":22,").contains("The methods the type declares"), "hover 22");
+    assert(response_of(o, "\"id\":22,").contains("Inherent and applicable generic conformance methods"), "hover 22");
     assert(response_of(o, "\"id\":23,").contains("The field binder of a struct"), "hover 23");
     assert(response_of(o, "\"id\":24,").contains("Whether the declaration carries the `@reflect` entry"), "hover 24");
     assert(response_of(o, "\"id\":25,").contains("The field's position"), "hover 25");
     assert(response_of(o, "\"id\":26,").contains("Whether the subject holds this variant"), "hover 26");
     assert(response_of(o, "\"id\":27,").contains("The variant's discriminant"), "hover 27");
-    assert(response_of(o, "\"id\":28,").contains("The first method named"), "hover 28");
+    assert(response_of(o, "\"id\":28,").contains("Returns the first method named"), "hover 28");
 
     // Header type field hover + definition.
     let r29 = response_of(o, "\"id\":29,");

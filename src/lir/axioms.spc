@@ -1,12 +1,11 @@
-// Debug/verification lowering of LIR axioms (`check_package`): turns `O_ASSUME`, entry `ranges`,
-// `rels`, `field_ranges`, `field_rels`, `bools`, `ref ... nonnull`, and return-value `retseed` /
-// `RET_RANGE_PARAM` / `REL_RET_PARAM` / `FREL_RET` facts into runtime checks branching to `O_PANIC`,
-// then clears the axiom metadata so a subsequent optimizer pass does not fold the checks away.
+// Runtime axiom verification lowering for LIR bodies. Consumes a `Package` carrying `O_ASSUME`,
+// entry/return range and relation metadata, non-null markers, and external call summaries;
+// lowers each axiom into runtime checks branching to `O_PANIC` and clears the lowered metadata
+// so subsequent optimization passes cannot fold the checks away.
 import ast::ast as ast;
 import lir::ir as *;
 import lir::verify as lv;
 
-// Whether body `b` carries any axiom (or calls an extern with an external summary) that `check_body` lowers.
 const fn has_axioms(pk: &Package, b: &Body) bool {
     if b.naked || b.blocks.len() == 0 {
         return false;
@@ -34,7 +33,6 @@ const fn has_axioms(pk: &Package, b: &Body) bool {
     return false;
 }
 
-// Local message index in `out` for message text `text` (interned in `pk`).
 fn msg_id(pk: &mut Package, out: &mut Body, text: str) u32 {
     let gm = pk.add_message(text);
     for i in 0..out.msgs.len() {
@@ -46,7 +44,6 @@ fn msg_id(pk: &mut Package, out: &mut Body, text: str) u32 {
     return out.msgs.len() as u32 - 1;
 }
 
-// Emit instruction `t` into `out` at location `loc` (with `inl_val` when `has_inl`).
 fn put(out: &mut Body, loc: u32, has_inl: bool, inl_val: u32, t: Inst) Value {
     let v = out.emit(t, loc);
     if has_inl {
@@ -55,7 +52,6 @@ fn put(out: &mut Body, loc: u32, has_inl: bool, inl_val: u32, t: Inst) Value {
     return v;
 }
 
-// Emit a properly masked integer constant of scalar type `ty`.
 fn emit_iconst(out: &mut Body, ptr_bytes: u32, loc: u32, has_inl: bool, inl_val: u32, ty: u8, val: u64) Value {
     let m = mask_of(type_bits(ty, ptr_bytes));
     let k = val & m;
@@ -68,8 +64,6 @@ fn emit_iconst(out: &mut Body, ptr_bytes: u32, loc: u32, has_inl: bool, inl_val:
     );
 }
 
-// Emit `if !cond { panic(msg) }` by splitting the current block into a cold trap block and a
-// continuation block. All previously defined values dominate the continuation block.
 fn emit_check(pk: &mut Package, out: &mut Body, loc: u32, has_inl: bool, inl_val: u32, cond: Value, msg: str) {
     let cur = out.current();
     let cur_flags = out.blocks[cur as usize].flags;
@@ -88,7 +82,6 @@ fn emit_check(pk: &mut Package, out: &mut Body, loc: u32, has_inl: bool, inl_val
     out.begin(cont_blk);
 }
 
-// Map a `REL_*` code + signedness to an `O_ICMP` condition code.
 const fn rel_cond(sg: bool, op: u64) u16 {
     if op == REL_EQ {
         return C_EQ;
@@ -102,7 +95,6 @@ const fn rel_cond(sg: bool, op: u64) u16 {
     return ast::pick(sg, C_SLE, C_ULE);
 }
 
-// Emit a range check `lo <= v <= hi` (signed if `sg`) for scalar integer `v` of type `ty`.
 fn check_int_range(
     pk: &mut Package,
     out: &mut Body,
@@ -150,14 +142,12 @@ fn check_int_range(
     }
 }
 
-// Emit a non-null check `v != null` on pointer `v`.
 fn check_nonnull(pk: &mut Package, out: &mut Body, loc: u32, has_inl: bool, inl_val: u32, v: Value, msg: str) {
     let z = emit_iconst(out, pk.ptr_bytes, loc, has_inl, inl_val, T_PTR, 0);
     let c = put(out, loc, has_inl, inl_val, Inst { op: O_ICMP, ty: T_I8, aux: C_NE, a: v, b: z, c: VNONE });
     emit_check(pk, out, loc, has_inl, inl_val, c, msg);
 }
 
-// Emit IEEE-754 float class checks (`AF_NONNAN`, `AF_FINITE`, `AF_NONNEG`, `AF_NO_NEG0`) on float `v`.
 fn check_float_flags(
     pk: &mut Package,
     out: &mut Body,
@@ -199,7 +189,6 @@ fn check_float_flags(
     }
 }
 
-// Emit pointer alignment check `(ptrtoint(v) & ((1 << log2) - 1)) == 0`.
 fn check_align(pk: &mut Package, out: &mut Body, loc: u32, has_inl: bool, inl_val: u32, v: Value, log2: u16, msg: str) {
     if log2 == 0 || log2 > 30 {
         return;
@@ -213,12 +202,10 @@ fn check_align(pk: &mut Package, out: &mut Body, loc: u32, has_inl: bool, inl_va
     emit_check(pk, out, loc, has_inl, inl_val, ok, msg);
 }
 
-// Load a field of type `mty` at byte offset `off` from entry pointer parameter `pk_val` (align 0).
 fn load_field(out: &mut Body, loc: u32, has_inl: bool, inl_val: u32, base: Value, off: u32, mty: u8) Value {
     return put(out, loc, has_inl, inl_val, Inst { op: O_LOAD, ty: mty, aux: 0, a: base, b: VNONE, c: off });
 }
 
-// Remap old value `v` through `vals` (preserving `VFLAG`).
 const fn map_val(vals: []Value, ni: usize, v: Value) Value {
     if v == VNONE {
         return VNONE;
@@ -233,7 +220,6 @@ const fn map_val(vals: []Value, ni: usize, v: Value) Value {
     return ast::pick((v & VFLAG) != 0, m | VFLAG, m);
 }
 
-// Rewrite edge `e` from `b` into `out` using value mapping `vals`.
 fn map_edge(b: &Body, out: &mut Body, vals: []Value, ni: usize, args: &mut Vector<Value>, e: u32) u32 {
     let tk = b.edge_target(e);
     let na = b.edge_nargs(e);
@@ -244,7 +230,6 @@ fn map_edge(b: &Body, out: &mut Body, vals: []Value, ni: usize, args: &mut Vecto
     return out.edge(tk, args.as_slice());
 }
 
-// Rewrite pool list of `n` values at `at` from `b` into `out`.
 fn map_list(b: &Body, out: &mut Body, vals: []Value, ni: usize, args: &mut Vector<Value>, at: u32, n: u32) u32 {
     args.truncate(0);
     for q in 0..n {
@@ -253,7 +238,6 @@ fn map_list(b: &Body, out: &mut Body, vals: []Value, ni: usize, args: &mut Vecto
     return out.pool_list(args.as_slice());
 }
 
-// Emit entry-parameter axiom checks at the start of entry block `b0`.
 fn emit_entry_checks(pk: &mut Package, b: &Body, out: &mut Body, loc: u32, has_inl: bool) {
     let e0 = b.blocks[0];
     let np = b.pool[b.sig as usize];
@@ -356,7 +340,6 @@ fn emit_entry_checks(pk: &mut Package, b: &Body, out: &mut Body, loc: u32, has_i
     }
 }
 
-// Emit return-value axiom checks right before `ret rv`.
 fn emit_ret_checks(pk: &mut Package, b: &Body, out: &mut Body, loc: u32, has_inl: bool, inl_val: u32, rv: Value) {
     let rty = out.type_of(rv);
     let np = b.pool[b.sig as usize];
@@ -477,7 +460,6 @@ fn emit_ret_checks(pk: &mut Package, b: &Body, out: &mut Body, loc: u32, has_inl
     }
 }
 
-// Emit runtime postcondition checks for a direct call `cv` to a declared-only symbol with `BodySum` `es`.
 fn emit_ext_call_checks(
     pk: &mut Package,
     b: &Body,
@@ -542,7 +524,6 @@ fn emit_ext_call_checks(
     }
 }
 
-// Lower all axioms in body `bi` of `pk` into runtime trap checks.
 fn check_body(pk: &mut Package, bi: usize) {
     if !has_axioms(pk, &pk.bodies[bi]) {
         return;
@@ -719,7 +700,8 @@ fn check_body(pk: &mut Package, bi: usize) {
     pk.bodies[bi] = out.compact();
 }
 
-/// Lower every axiom in every defined body of `pk` into runtime trap checks.
+/// Lower all axioms in every defined body of `pk` into runtime `O_PANIC` checks and clear
+/// return facts on `pk.ext_sums` once their call-site checks are emitted.
 pub(package) fn check_package(pk: &mut Package) {
     for bi in 0..pk.bodies.len() {
         check_body(pk, bi);

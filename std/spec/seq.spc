@@ -1,57 +1,56 @@
-// Mathematical sequences for proofs: `Seq<T>`, and `view()`, the sequence a collection holds. Only ghost
-// code calls these functions; no build runs them. The functions without a body are axioms, which the
-// prover gives their meaning (`prove::prove`): each states it in its documentation, and nothing else holds
-// of it.
+// Ghost mathematical sequences (`Seq<T>`) and collection views for formal proofs.
+// Covers sequence axioms (`empty`, `len`, `index`, `push`, `update`, `subrange`, `concat`),
+// raw `@owned` block views (`block`), little-endian byte/word specs, UTF-8 encoding specs,
+// lexicographic ordering, permutations, sorting, heaps, and stability lemmas.
 
-/// A finite sequence of values of `T`, indexed from 0. Two sequences are equal when they have the same
-/// length and the same element at each index.
+/// Ghost finite 0-indexed mathematical sequence of `T` values for formal specification.
+///
+/// Note: two sequences are equal iff they have equal lengths and equal elements at every index.
 @derive(Copy)
 pub struct Seq<T> {
     _e: *const T,
 }
 
 extend<T> Seq<T> {
-    /// The sequence with no element: its length is 0.
+    /// Return the empty sequence (`len() == 0`).
     @trusted
     pub spec fn empty() Seq<T>;
 
-    /// The number of elements.
+    /// Return the number of elements in `self`.
     @trusted
     pub spec fn len(self: Seq<T>) nat;
 
-    /// The element at index `i`: `s[i]`.
+    /// Return a reference to the element at index `i` (`requires 0 <= i < self.len()`).
     @trusted
     pub spec fn index(self: &Seq<T>, i: int) &T
         requires 0 <= i && i < self.len();
 
-    /// The sequence with `x` after the last element: its length is one more, its element at the old length
-    /// is `x`, and the other elements are the elements of `self`.
+    /// Return `self` with `x` appended at the end (`len() + 1`, last element `x`).
     @trusted
     pub spec fn push(self: Seq<T>, x: T) Seq<T>;
 
-    /// The sequence with the element at index `i` replaced by `x`.
+    /// Return `self` with index `i` replaced by `x` (`requires 0 <= i < self.len()`).
     @trusted
     pub spec fn update(self: Seq<T>, i: int, x: T) Seq<T>
         requires 0 <= i && i < self.len();
 
-    /// The elements from index `lo` to before index `hi`: its length is `hi - lo`, its element at `i` the
-    /// element of `self` at `lo + i`.
+    /// Return the slice of elements `[lo, hi)` (`requires 0 <= lo <= hi <= self.len()`).
     @trusted
     pub spec fn subrange(self: Seq<T>, lo: int, hi: int) Seq<T>
         requires 0 <= lo && lo <= hi && hi <= self.len();
 
-    /// The elements of `self`, then the elements of `t`.
+    /// Return the concatenation of `self` followed by `t`.
     @trusted
     pub spec fn concat(self: Seq<T>, t: Seq<T>) Seq<T>;
 
-    /// The first `n` elements.
+    /// Return the prefix of the first `n` elements (`requires 0 <= n <= self.len()`).
     pub spec fn take(self: Seq<T>, n: int) Seq<T>
         requires 0 <= n && n <= self.len()
     {
         return self.subrange(0, n);
     }
 
-    /// The elements after the first `n`.
+    /// Return the suffix after skipping the first `n` elements (`requires 0 <= n <= self.len()`).
     pub spec fn skip(self: Seq<T>, n: int) Seq<T>
         requires 0 <= n && n <= self.len()
     {
@@ -59,21 +58,20 @@ extend<T> Seq<T> {
     }
 }
 
-/// The elements of the block an `@owned` field points to, in order: `block(self.ptr)[i]` is
-/// `self.ptr[i]`, and an index into the field below `block(self.ptr).len()` is inside the block. A write
-/// through the field changes it; a write through another pointer, or a call that receives one, may.
-/// The argument is the field itself: of another pointer the sequence is unknown.
+/// Return the ghost sequence backing an `@owned` pointer field `p` (`block(p)[i] == p[i]`).
+///
+/// Note: applies only when `p` is the `@owned` field expression itself; unknown for other pointers.
 @trusted
 pub spec fn block<T>(p: *mut T) Seq<T>;
 
-/// The 8 bytes of `v`, least significant first: what `Hasher::write_u64` writes.
+/// Return the 8-byte little-endian sequence of `v` (matching `Hasher::write_u64`).
 pub spec fn le_u64(v: u64) Seq<u8> {
     return Seq::<u8>::empty().push(v as u8).push((v >> 8) as u8).push((v >> 16) as u8).push((v >> 24) as u8).push(
         (v >> 32) as u8,
     ).push((v >> 40) as u8).push((v >> 48) as u8).push((v >> 56) as u8);
 }
 
-/// The little-endian word of bytes `b[i..i + n]` (`n` at most 8).
+/// Assemble `n` (`0 <= n <= 8`) little-endian bytes starting at `b[i]` into a `u64`.
 pub spec fn le_word(b: Seq<u8>, i: int, n: int) u64
     requires 0 <= n && n <= 8 && 0 <= i && i + n <= b.len()
     decreases n
@@ -85,14 +83,14 @@ pub spec fn le_word(b: Seq<u8>, i: int, n: int) u64
     };
 }
 
-/// The word of the one byte `v` is `v`.
+/// Prove that assembling a 1-byte sequence `[v]` with [`le_word`] yields `v as u64`.
 pub lemma le_word_u8(v: u8)
     ensures Seq::<u8>::empty().push(v).len() == 1 && le_word(Seq::<u8>::empty().push(v), 0, 1) == v as u64
 {
     assert le_word(Seq::<u8>::empty().push(v), 0, 0) == 0 by {};
 }
 
-/// The word of the 8 bytes of `v` is `v`.
+/// Prove that [`le_word`] over [`le_u64`] round-trips `v`.
 pub lemma le_word_u64(v: u64)
     ensures le_u64(v).len() == 8 && le_word(le_u64(v), 0, 8) == v
 {
@@ -109,8 +107,7 @@ pub lemma le_word_u64(v: u64)
     assert le_word(le_u64(v), 0, 7) == (v & 0xFFFFFFFFFFFFFF) by {};
 }
 
-/// The UTF-8 encoding of scalar value `c`, the bytes `String::push` appends: one byte below 0x80, two
-/// below 0x800, three below 0x10000, four else.
+/// Return the 1-to-4-byte UTF-8 encoding of Unicode scalar value `c` (matching `String::push`).
 pub spec fn utf8(c: u32) Seq<u8> {
     let e = Seq::<u8>::empty();
     return if c < 0x80 {
@@ -126,90 +123,90 @@ pub spec fn utf8(c: u32) Seq<u8> {
     };
 }
 
-/// The view after a push of `x` at index `n` of block `b1`, of length `m`: the elements before (`b0`), then `x`.
+/// Prove that writing `x` at index `n` of `b1` extends its `n`-prefix `b0` to `b0.push(x)`.
 pub lemma push_view<T>(b0: Seq<T>, b1: Seq<T>, n: int, m: int, x: T)
     requires 0 <= n && n < b1.len() && m == n + 1 && b1.take(n) == b0
     ensures b1.update(n, x).take(m) == b0.push(x)
 {}
 
-/// An update of an element among the first `n`, then the first `n`: the first `n`, then the update.
+/// Commute [`Seq::update`] at `i < n` with [`Seq::take`] of length `n`.
 pub lemma upd_take<T>(b: Seq<T>, n: int, i: int, x: T)
     requires 0 <= i && i < n && n <= b.len()
     ensures b.update(i, x).take(n) == b.take(n).update(i, x)
 {}
 
-/// An update of an element past the first `n`, then the first `n`: the first `n`.
+/// Prove that updating an index `i >= n` leaves `b.take(n)` unchanged.
 pub lemma upd_take_out<T>(b: Seq<T>, n: int, i: int, x: T)
     requires 0 <= n && n <= i && i < b.len()
     ensures b.update(i, x).take(n) == b.take(n)
 {}
 
-/// The elements from `lo` to before `hi`: element `lo`, then the elements after it.
+/// Peel the first element `b[lo]` off a non-empty subrange `b.subrange(lo, hi)`.
 pub lemma sub_head<T>(b: Seq<T>, lo: int, hi: int)
     requires 0 <= lo && lo < hi && hi <= b.len()
     ensures b.subrange(lo, hi) == Seq::<T>::empty().push(b[lo]).concat(b.subrange(lo + 1, hi))
 {}
 
-/// An update of element `i` that a subrange leaves out: the subrange.
+/// Prove that updating an index outside `[lo, hi)` leaves `b.subrange(lo, hi)` unchanged.
 pub lemma upd_sub_out<T>(b: Seq<T>, i: int, lo: int, hi: int, x: T)
     requires 0 <= i && i < b.len() && 0 <= lo && lo <= hi && hi <= b.len() && (i < lo || hi <= i)
     ensures b.update(i, x).subrange(lo, hi) == b.subrange(lo, hi)
 {}
 
-/// A subrange of the first `n` elements: the subrange.
+/// Simplify `b.take(n).subrange(lo, hi)` to `b.subrange(lo, hi)` when `hi <= n`.
 pub lemma take_sub<T>(b: Seq<T>, n: int, lo: int, hi: int)
     requires 0 <= lo && lo <= hi && hi <= n && n <= b.len()
     ensures b.take(n).subrange(lo, hi) == b.subrange(lo, hi)
 {}
 
-/// The first `n + 1` elements, element `i` among them: the ones before it, it, then the ones after it.
+/// Split `f.take(n + 1)` around index `i <= n` into prefix, `f[i]`, and suffix.
 pub lemma take_split<T>(f: Seq<T>, i: int, n: int)
     requires 0 <= i && i <= n && n < f.len()
     ensures f.take(n + 1) == f.take(i).push(f[i]).concat(f.subrange(i + 1, n + 1))
 {}
 
-/// Element `j` of the first `n`: element `j`.
+/// Prove `b.take(n)[j] == b[j]` for `0 <= j < n <= b.len()`.
 pub lemma take_at<T>(b: Seq<T>, n: int, j: int)
     requires 0 <= j && j < n && n <= b.len()
     ensures b.take(n)[j] == b[j]
 {}
 
-/// A sequence and one element after it: the sequence with the element pushed.
+/// Prove that concatenating a singleton sequence `[x]` equals `s.push(x)`.
 pub lemma concat_one<T>(s: Seq<T>, x: T)
     ensures s.concat(Seq::<T>::empty().push(x)) == s.push(x)
 {}
 
-/// The first `m` elements of the first `n`: the first `m`.
+/// Collapse nested prefixes `b.take(n).take(m)` to `b.take(m)` when `m <= n`.
 pub lemma take_take<T>(b: Seq<T>, n: int, m: int)
     requires 0 <= m && m <= n && n <= b.len()
     ensures b.take(n).take(m) == b.take(m)
 {}
 
-/// The first `n` elements: the first `i`, then the ones from `i` to before `n`.
+/// Split `b.take(n)` at `i <= n` into `b.take(i).concat(b.subrange(i, n))`.
 pub lemma take_cat<T>(b: Seq<T>, i: int, n: int)
     requires 0 <= i && i <= n && n <= b.len()
     ensures b.take(n) == b.take(i).concat(b.subrange(i, n))
 {}
 
-/// The elements from `lo` to `hi`: the ones before `hi`, then element `hi`.
+/// Peel the last element `b[hi]` off `b.subrange(lo, hi + 1)`.
 pub lemma sub_tail<T>(b: Seq<T>, lo: int, hi: int)
     requires 0 <= lo && lo <= hi && hi < b.len()
     ensures b.subrange(lo, hi + 1) == b.subrange(lo, hi).push(b[hi])
 {}
 
-/// Element `j` of the elements from `lo` to before `hi`: element `lo + j`.
+/// Prove `b.subrange(lo, hi)[j] == b[lo + j]` for `0 <= j < hi - lo`.
 pub lemma sub_at<T>(b: Seq<T>, lo: int, hi: int, j: int)
     requires 0 <= lo && lo <= hi && hi <= b.len() && 0 <= j && j < hi - lo
     ensures b.subrange(lo, hi)[j] == b[lo + j]
 {}
 
-/// A subrange of a subrange: the subrange of the shifted bounds.
+/// Collapse nested subranges `b.subrange(lo, hi).subrange(lo2, hi2)` to shifted bounds.
 pub lemma sub_sub<T>(b: Seq<T>, lo: int, hi: int, lo2: int, hi2: int)
     requires 0 <= lo && lo <= hi && hi <= b.len() && 0 <= lo2 && lo2 <= hi2 && hi2 <= hi - lo
     ensures b.subrange(lo, hi).subrange(lo2, hi2) == b.subrange(lo + lo2, lo + hi2)
 {}
 
-/// Two equal subranges from `lo`: equal first elements, and equal subranges from `lo + 1`.
+/// Deduce head equality `a[lo] == b[lo]` and tail equality from equal non-empty subranges.
 pub lemma sub_eq_head<T>(a: Seq<T>, b: Seq<T>, lo: int, hi: int)
     requires 0 <= lo && lo < hi && hi <= a.len() && hi <= b.len() && a.subrange(lo, hi) == b.subrange(lo, hi)
     ensures a[lo] == b[lo] && a.subrange(lo + 1, hi) == b.subrange(lo + 1, hi)
@@ -221,30 +218,29 @@ pub lemma sub_eq_head<T>(a: Seq<T>, b: Seq<T>, lo: int, hi: int)
 }
 
 extend str {
-    /// Its bytes in order.
+    /// Return the ghost byte sequence of this string slice.
     @trusted
     pub spec fn view(self: str) Seq<u8>;
 }
 
 extend<T> Slice<T> {
-    /// Its elements in order: `s[i]` is `s.view()[i]`, `s.len()` its length.
+    /// Return the ghost element sequence of this immutable slice.
     @trusted
     pub spec fn view(self: &Slice<T>) Seq<T>;
 }
 
 extend<T> SliceMut<T> {
-    /// Its elements in order: `s[i]` is `s.view()[i]`, `s.len()` its length; a write `s[i] = x` changes it.
+    /// Return the ghost element sequence of this mutable slice.
     @trusted
     pub spec fn view(self: &SliceMut<T>) Seq<T>;
 }
 
-/// Element-wise equivalence of sequences (`Eq::equiv` of each pair): the `equiv` of a collection whose `eq`
-/// compares its elements in order. An equivalence, as each element's is (`seq_equiv_refl`, `seq_equiv_sym`,
-/// `seq_equiv_trans`).
+/// Return `true` iff `a` and `b` have equal length and element-wise `Eq::equiv` pairs.
 pub spec fn seq_equiv<T: Eq>(a: Seq<T>, b: Seq<T>) bool {
     return a.len() == b.len() && forall i in 0..a.len() as int { T::equiv(&a[i], &b[i]) };
 }
 
+/// Prove reflexivity of [`seq_equiv`].
 pub lemma seq_equiv_refl<T: Eq>(a: Seq<T>)
     ensures seq_equiv(a, a)
 {
@@ -259,6 +255,7 @@ pub lemma seq_equiv_refl<T: Eq>(a: Seq<T>)
     }
 }
 
+/// Prove symmetry of [`seq_equiv`].
 pub lemma seq_equiv_sym<T: Eq>(a: Seq<T>, b: Seq<T>)
     requires seq_equiv(a, b)
     ensures seq_equiv(b, a)
@@ -274,6 +271,7 @@ pub lemma seq_equiv_sym<T: Eq>(a: Seq<T>, b: Seq<T>)
     }
 }
 
+/// Prove transitivity of [`seq_equiv`].
 pub lemma seq_equiv_trans<T: Eq>(a: Seq<T>, b: Seq<T>, c: Seq<T>)
     requires seq_equiv(a, b) && seq_equiv(b, c)
     ensures seq_equiv(a, c)
@@ -281,8 +279,7 @@ pub lemma seq_equiv_trans<T: Eq>(a: Seq<T>, b: Seq<T>, c: Seq<T>)
     seq_prefix_trans(a, b, c, a.len());
 }
 
-/// The first position from `i` whose elements of `a` and `b` are not equivalent, or the shorter length
-/// where there is none (`seq_diff_facts`).
+/// Return the first index `>= i` where `a` and `b` are not `Eq::equiv`, or `min(a.len(), b.len())`.
 pub spec fn seq_diff<T: Eq>(a: Seq<T>, b: Seq<T>, i: int) int
     decreases a.len() - i
 {
@@ -292,10 +289,7 @@ pub spec fn seq_diff<T: Eq>(a: Seq<T>, b: Seq<T>, i: int) int
     return seq_diff(a, b, i + 1);
 }
 
-/// Lexicographic order of sequences: the elements' `Ord::less` at their first pair that is not
-/// equivalent (`seq_diff`), and where there is none, the shorter sequence first. A strict order whose
-/// incomparable sequences are the `seq_equiv` ones, as each element's is (`seq_less_irrefl`,
-/// `seq_less_trans`, `seq_less_total`, `seq_less_equiv`).
+/// Return `true` iff `a` precedes `b` in lexicographic order under `Ord::less` (shorter prefix first).
 pub spec fn seq_less<T: Ord>(a: Seq<T>, b: Seq<T>) bool {
     let k = seq_diff(a, b, 0);
     return if 0 <= k && k < a.len() && k < b.len() {
@@ -305,8 +299,7 @@ pub spec fn seq_less<T: Ord>(a: Seq<T>, b: Seq<T>) bool {
     };
 }
 
-/// `seq_diff(a, b, i)` is at least `i` and at most both lengths, the pairs before it are equivalent, and the
-/// pair at it, where both have one, is not.
+/// Establish bounds, prefix equivalence, and mismatch at [`seq_diff`].
 pub lemma seq_diff_facts<T: Eq>(a: Seq<T>, b: Seq<T>, i: int)
     requires 0 <= i && i <= a.len() && i <= b.len()
     ensures i <= seq_diff(a, b, i) && seq_diff(a, b, i) <= a.len() && seq_diff(a, b, i) <= b.len()
@@ -322,8 +315,7 @@ pub lemma seq_diff_facts<T: Eq>(a: Seq<T>, b: Seq<T>, i: int)
     }
 }
 
-/// The position `d` whose pairs before are equivalent and whose own, where both have one, is not:
-/// `seq_diff(a, b, 0)`.
+/// Characterize [`seq_diff`] uniquely from an equivalent prefix `[0, d)` and mismatch at `d`.
 pub lemma seq_diff_is<T: Eq>(a: Seq<T>, b: Seq<T>, d: int)
     requires 0 <= d && d <= a.len() && d <= b.len() && forall j in 0..d { T::equiv(&a[j], &b[j]) }
     requires d < a.len() && d < b.len() ==> !T::equiv(&a[d], &b[d])
@@ -332,7 +324,7 @@ pub lemma seq_diff_is<T: Eq>(a: Seq<T>, b: Seq<T>, d: int)
     seq_diff_facts(a, b, 0);
 }
 
-/// The first pair that is not equivalent is the same both ways.
+/// Prove symmetry of the first differing index: `seq_diff(b, a, 0) == seq_diff(a, b, 0)`.
 pub lemma seq_diff_sym<T: Eq>(a: Seq<T>, b: Seq<T>)
     ensures seq_diff(b, a, 0) == seq_diff(a, b, 0)
 {
@@ -352,6 +344,7 @@ pub lemma seq_diff_sym<T: Eq>(a: Seq<T>, b: Seq<T>)
     seq_diff_is(b, a, d);
 }
 
+/// Prove irreflexivity of [`seq_less`].
 pub lemma seq_less_irrefl<T: Ord>(a: Seq<T>)
     ensures !seq_less(a, a)
 {
@@ -362,6 +355,7 @@ pub lemma seq_less_irrefl<T: Ord>(a: Seq<T>)
     }
 }
 
+/// Prove trichotomy of [`seq_less`] with respect to [`seq_equiv`].
 pub lemma seq_less_total<T: Ord>(a: Seq<T>, b: Seq<T>)
     ensures seq_less(a, b) || seq_equiv(a, b) || seq_less(b, a)
 {
@@ -376,7 +370,7 @@ pub lemma seq_less_total<T: Ord>(a: Seq<T>, b: Seq<T>)
     }
 }
 
-/// Pairs `0..n` of `a` and `b`, and of `b` and `c`, equivalent: so are those of `a` and `c`.
+/// Prove transitivity of element-wise `Eq::equiv` over prefixes `0..n`.
 pub lemma seq_prefix_trans<T: Eq>(a: Seq<T>, b: Seq<T>, c: Seq<T>, n: int)
     requires 0 <= n && n <= a.len() && n <= b.len() && n <= c.len()
     requires forall j in 0..n { T::equiv(&a[j], &b[j]) } && forall j in 0..n { T::equiv(&b[j], &c[j]) }
@@ -392,6 +386,7 @@ pub lemma seq_prefix_trans<T: Eq>(a: Seq<T>, b: Seq<T>, c: Seq<T>, n: int)
     }
 }
 
+/// Prove transitivity of [`seq_less`].
 pub lemma seq_less_trans<T: Ord>(a: Seq<T>, b: Seq<T>, c: Seq<T>)
     requires seq_less(a, b) && seq_less(b, c)
     ensures seq_less(a, c)
@@ -408,7 +403,6 @@ pub lemma seq_less_trans<T: Ord>(a: Seq<T>, b: Seq<T>, c: Seq<T>)
     seq_prefix_trans(a, b, c, m);
     if m < a.len() && m < c.len() {
         if d1 < d2 {
-            // `b`, `c` agree at `m`: `a` is less than `c` there as than `b`.
             T::less_equiv(&b[m], &c[m], &a[m]);
             if T::equiv(&a[m], &c[m]) {
                 T::equiv_sym(&b[m], &c[m]);
@@ -432,6 +426,7 @@ pub lemma seq_less_trans<T: Ord>(a: Seq<T>, b: Seq<T>, c: Seq<T>)
     seq_diff_is(a, c, m);
 }
 
+/// Prove congruence of [`seq_less`] with respect to [`seq_equiv`].
 pub lemma seq_less_equiv<T: Ord>(a: Seq<T>, b: Seq<T>, c: Seq<T>)
     requires seq_equiv(a, b)
     ensures seq_less(a, c) == seq_less(b, c) && seq_less(c, a) == seq_less(c, b)
@@ -440,8 +435,6 @@ pub lemma seq_less_equiv<T: Ord>(a: Seq<T>, b: Seq<T>, c: Seq<T>)
     seq_diff_facts(b, c, 0);
     let d = seq_diff(a, c, 0);
     let e = seq_diff(b, c, 0);
-    // At the earlier of the two, `a`'s and `b`'s elements are both equivalent to `c`'s or neither: it is
-    // both.
     let m = if d < e {
         d
     } else {
@@ -461,13 +454,13 @@ pub lemma seq_less_equiv<T: Ord>(a: Seq<T>, b: Seq<T>, c: Seq<T>)
     seq_diff_sym(b, c);
 }
 
-/// Byte sequences whose bytes are equivalent in order are the same sequence.
+/// Lift element-wise equivalence of byte sequences to structural equality `a == b`.
 pub lemma bytes_equiv(a: Seq<u8>, b: Seq<u8>)
     requires seq_equiv(a, b)
     ensures a == b
 {}
 
-/// Number of occurrences of `x` in `s` (structural equality).
+/// Count structural occurrences (`==`) of `x` in `s`.
 pub spec fn seq_count<T>(s: Seq<T>, x: T) nat
     decreases s.len()
 {
@@ -482,7 +475,7 @@ pub spec fn seq_count<T>(s: Seq<T>, x: T) nat
     };
 }
 
-/// Whether `a` and `b` are permutations of each other (same length and same multiplicity of every element).
+/// Return `true` iff `a` and `b` are permutations (same length and equal [`seq_count`] for every element).
 @opaque
 pub spec fn seq_perm<T>(a: Seq<T>, b: Seq<T>) bool {
     return a.len() == b.len() && forall i in 0..a.len() as int { seq_count(a, a[i]) == seq_count(b, a[i]) } && forall i in 0..b.len() as int {
@@ -490,7 +483,7 @@ pub spec fn seq_perm<T>(a: Seq<T>, b: Seq<T>) bool {
     };
 }
 
-/// Every element occurring in `s` has positive count, and positive count implies an occurrence.
+/// Relate positive [`seq_count`] to existential membership in `s`.
 pub lemma seq_count_has<T>(s: Seq<T>, x: T)
     ensures seq_count(s, x) > 0 == exists i in 0..s.len() as int { s[i] == x }
     decreases s.len()
@@ -517,7 +510,7 @@ pub lemma seq_count_has<T>(s: Seq<T>, x: T)
     }
 }
 
-/// Element count in a pushed sequence.
+/// Compute [`seq_count`] after [`Seq::push`].
 pub lemma seq_count_push<T>(s: Seq<T>, y: T, x: T)
     ensures seq_count(s.push(y), x) == seq_count(s, x) + if y == x {
         1
@@ -528,7 +521,7 @@ pub lemma seq_count_push<T>(s: Seq<T>, y: T, x: T)
     assert s.push(y).take(s.len()) == s by {};
 }
 
-/// Element count in a concatenation is the sum of counts.
+/// Distribute [`seq_count`] additively over [`Seq::concat`].
 pub lemma seq_count_concat<T>(a: Seq<T>, b: Seq<T>, x: T)
     ensures seq_count(a.concat(b), x) == seq_count(a, x) + seq_count(b, x)
     decreases b.len()
@@ -542,7 +535,7 @@ pub lemma seq_count_concat<T>(a: Seq<T>, b: Seq<T>, x: T)
     }
 }
 
-/// Element count after updating one slot.
+/// Relate [`seq_count`] before and after replacing element `i` with `v`.
 pub lemma seq_count_update<T>(s: Seq<T>, i: int, v: T, x: T)
     requires 0 <= i && i < s.len()
     ensures seq_count(s.update(i, v), x) + if s[i] == x {
@@ -565,13 +558,13 @@ pub lemma seq_count_update<T>(s: Seq<T>, i: int, v: T, x: T)
     }
 }
 
-/// Permutations have equal length.
+/// Deduce equal lengths from [`seq_perm`].
 pub lemma seq_perm_len<T>(a: Seq<T>, b: Seq<T>)
     requires seq_perm(a, b)
     ensures a.len() == b.len()
 {}
 
-/// Permutations agree on the count of every value `x`.
+/// Deduce equal [`seq_count`] for arbitrary value `x` from [`seq_perm`].
 pub lemma seq_perm_count<T>(a: Seq<T>, b: Seq<T>, x: T)
     requires seq_perm(a, b)
     ensures seq_count(a, x) == seq_count(b, x)
@@ -580,7 +573,7 @@ pub lemma seq_perm_count<T>(a: Seq<T>, b: Seq<T>, x: T)
     seq_count_has(b, x);
 }
 
-/// Every element of `a` appears at some index of any permutation `b` of `a`.
+/// Exhibit an index in permutation `b` equal to `a[i]`.
 pub lemma seq_perm_has<T>(a: Seq<T>, b: Seq<T>, i: int)
     requires seq_perm(a, b) && 0 <= i && i < a.len()
     ensures exists j in 0..b.len() as int { b[j] == a[i] }
@@ -591,7 +584,7 @@ pub lemma seq_perm_has<T>(a: Seq<T>, b: Seq<T>, i: int)
     seq_count_has(b, a[i]);
 }
 
-/// Two permutations that agree after `n` have permutations as their `n`-prefixes.
+/// Restrict a permutation to its `n`-prefix when both sequences agree on `skip(n)`.
 pub lemma seq_perm_prefix<T>(a: Seq<T>, b: Seq<T>, n: int)
     requires seq_perm(a, b) && 0 <= n && n <= a.len() && a.skip(n) == b.skip(n)
     ensures seq_perm(a.take(n), b.take(n))
@@ -619,7 +612,7 @@ pub lemma seq_perm_prefix<T>(a: Seq<T>, b: Seq<T>, n: int)
     seq_perm_intro(ap, bp);
 }
 
-/// Two permutations that agree outside `[lo, hi)` have permutations on `[lo, hi)`.
+/// Restrict a permutation to `[lo, hi)` when both sequences agree outside `[lo, hi)`.
 pub lemma seq_perm_subrange<T>(a: Seq<T>, b: Seq<T>, lo: int, hi: int)
     requires seq_perm(a, b) && 0 <= lo && lo <= hi && hi <= a.len()
     requires a.take(lo) == b.take(lo) && a.skip(hi) == b.skip(hi)
@@ -652,7 +645,7 @@ pub lemma seq_perm_subrange<T>(a: Seq<T>, b: Seq<T>, lo: int, hi: int)
     seq_perm_intro(asub, bsub);
 }
 
-/// Two sequences of equal length that agree on every element's count are permutations.
+/// Introduce [`seq_perm`] from equal lengths and matching element multiplicities.
 pub lemma seq_perm_intro<T>(a: Seq<T>, b: Seq<T>)
     requires a.len() == b.len()
     requires forall i in 0..a.len() as int { seq_count(a, a[i]) == seq_count(b, a[i]) }
@@ -660,15 +653,18 @@ pub lemma seq_perm_intro<T>(a: Seq<T>, b: Seq<T>)
     ensures seq_perm(a, b)
 {}
 
+/// Prove reflexivity of [`seq_perm`].
 pub lemma seq_perm_refl<T>(a: Seq<T>)
     ensures seq_perm(a, a)
 {}
 
+/// Prove symmetry of [`seq_perm`].
 pub lemma seq_perm_sym<T>(a: Seq<T>, b: Seq<T>)
     requires seq_perm(a, b)
     ensures seq_perm(b, a)
 {}
 
+/// Prove transitivity of [`seq_perm`].
 pub lemma seq_perm_trans<T>(a: Seq<T>, b: Seq<T>, c: Seq<T>)
     requires seq_perm(a, b) && seq_perm(b, c)
     ensures seq_perm(a, c)
@@ -692,7 +688,7 @@ pub lemma seq_perm_trans<T>(a: Seq<T>, b: Seq<T>, c: Seq<T>)
     seq_perm_intro(a, c);
 }
 
-/// Swapping two elements yields a permutation.
+/// Prove that swapping elements `i` and `j` yields a permutation of `s`.
 pub lemma seq_perm_swap<T>(s: Seq<T>, i: int, j: int)
     requires 0 <= i && i < s.len() && 0 <= j && j < s.len()
     ensures seq_perm(s.update(i, s[j]).update(j, s[i]), s)
@@ -716,7 +712,7 @@ pub lemma seq_perm_swap<T>(s: Seq<T>, i: int, j: int)
     seq_perm_intro(s2, s);
 }
 
-/// Concatenation of permutations is a permutation.
+/// Prove that concatenating two pairs of permutations produces a permutation.
 pub lemma seq_perm_concat<T>(a1: Seq<T>, a2: Seq<T>, b1: Seq<T>, b2: Seq<T>)
     requires seq_perm(a1, b1) && seq_perm(a2, b2)
     ensures seq_perm(a1.concat(a2), b1.concat(b2))
@@ -746,7 +742,7 @@ pub lemma seq_perm_concat<T>(a1: Seq<T>, a2: Seq<T>, b1: Seq<T>, b2: Seq<T>)
     seq_perm_intro(a, b);
 }
 
-/// Permuting a subrange `[lo, hi)` while keeping the prefix and suffix unchanged permutes the whole sequence.
+/// Lift a subrange permutation on `[lo, hi)` to the full sequence when prefix and suffix match.
 pub lemma seq_perm_sub<T>(a: Seq<T>, b: Seq<T>, lo: int, hi: int)
     requires a.len() == b.len() && 0 <= lo && lo <= hi && hi <= a.len()
     requires a.take(lo) == b.take(lo) && a.skip(hi) == b.skip(hi)
@@ -766,7 +762,7 @@ pub lemma seq_perm_sub<T>(a: Seq<T>, b: Seq<T>, lo: int, hi: int)
     );
 }
 
-/// Rotating a concatenation (`a ++ b` to `b ++ a`) yields a permutation.
+/// Prove that rotating `a.concat(b)` to `b.concat(a)` produces a permutation.
 pub lemma seq_perm_rotate<T>(a: Seq<T>, b: Seq<T>)
     ensures seq_perm(a.concat(b), b.concat(a))
 {
@@ -789,12 +785,12 @@ pub lemma seq_perm_rotate<T>(a: Seq<T>, b: Seq<T>)
     seq_perm_intro(x, y);
 }
 
-/// Whether `s` is non-decreasing under `Ord::less`.
+/// Return `true` iff `s` is non-decreasing under `Ord::less`.
 pub spec fn seq_sorted<T: Ord>(s: Seq<T>) bool {
     return forall i in 0..s.len() as int - 1 { !T::less(&s[i + 1], &s[i]) };
 }
 
-/// In a sorted sequence, no later element is less than an earlier one.
+/// Deduce `!T::less(&s[j], &s[i])` for any `i <= j` in a [`seq_sorted`] sequence.
 pub lemma seq_sorted_pair<T: Ord>(s: Seq<T>, i: int, j: int)
     requires seq_sorted(s) && 0 <= i && i <= j && j < s.len()
     ensures !T::less(&s[j], &s[i])
@@ -816,12 +812,12 @@ pub lemma seq_sorted_pair<T: Ord>(s: Seq<T>, i: int, j: int)
     }
 }
 
-/// Whether `s` is a binary max-heap under `Ord::less` (no parent is less than its child).
+/// Return `true` iff `s` satisfies the binary max-heap property under `Ord::less`.
 pub spec fn seq_heap<T: Ord>(s: Seq<T>) bool {
     return forall i in 1..s.len() as int { !T::less(&s[(i - 1) / 2], &s[i]) };
 }
 
-/// In a max-heap, the root `s[0]` is not less than any element.
+/// Prove that root `s[0]` of a [`seq_heap`] is not less than any element `s[i]`.
 pub lemma seq_heap_max<T: Ord>(s: Seq<T>, i: int)
     requires seq_heap(s) && 0 <= i && i < s.len()
     ensures !T::less(&s[0], &s[i])
@@ -843,7 +839,7 @@ pub lemma seq_heap_max<T: Ord>(s: Seq<T>, i: int)
     }
 }
 
-/// Subsequence of elements of `s` equivalent to `x` (`Eq::equiv`), in their order in `s`.
+/// Return the subsequence of elements in `s` equivalent to `x` (`Eq::equiv`), preserving order.
 pub spec fn seq_filter_equiv<T: Eq>(s: Seq<T>, x: T) Seq<T>
     decreases s.len()
 {
@@ -858,13 +854,12 @@ pub spec fn seq_filter_equiv<T: Eq>(s: Seq<T>, x: T) Seq<T>
     };
 }
 
-/// Whether `a` is a stable permutation of `b` under `Eq::equiv`: same multiset and every equivalence
-/// class keeps its exact relative order.
+/// Return `true` iff `a` is a stable permutation of `b` preserving relative order within each `Eq::equiv` class.
 pub spec fn seq_stable<T: Eq>(a: Seq<T>, b: Seq<T>) bool {
     return seq_perm(a, b) && forall i in 0..b.len() as int { seq_filter_equiv(a, b[i]) == seq_filter_equiv(b, b[i]) };
 }
 
-/// Filtering a concatenation distributes over `concat`.
+/// Distribute [`seq_filter_equiv`] over [`Seq::concat`].
 pub lemma seq_filter_concat<T: Eq>(a: Seq<T>, b: Seq<T>, x: T)
     ensures seq_filter_equiv(a.concat(b), x) == seq_filter_equiv(a, x).concat(seq_filter_equiv(b, x))
     decreases b.len()
@@ -884,12 +879,14 @@ pub lemma seq_filter_concat<T: Eq>(a: Seq<T>, b: Seq<T>, x: T)
     }
 }
 
+/// Prove reflexivity of [`seq_stable`].
 pub lemma seq_stable_refl<T: Eq>(a: Seq<T>)
     ensures seq_stable(a, a)
 {
     seq_perm_refl(a);
 }
 
+/// Prove transitivity of [`seq_stable`].
 pub lemma seq_stable_trans<T: Eq>(a: Seq<T>, b: Seq<T>, c: Seq<T>)
     requires seq_stable(a, b) && seq_stable(b, c)
     ensures seq_stable(a, c)
@@ -909,7 +906,7 @@ pub lemma seq_stable_trans<T: Eq>(a: Seq<T>, b: Seq<T>, c: Seq<T>)
     }
 }
 
-/// Stably permuting a subrange `[lo, hi)` while keeping the prefix and suffix unchanged is stable overall.
+/// Lift stability on subrange `[lo, hi)` to the full sequence when prefix and suffix match.
 pub lemma seq_stable_sub<T: Eq>(a: Seq<T>, b: Seq<T>, lo: int, hi: int)
     requires a.len() == b.len() && 0 <= lo && lo <= hi && hi <= a.len()
     requires a.take(lo) == b.take(lo) && a.skip(hi) == b.skip(hi)
@@ -942,7 +939,7 @@ pub lemma seq_stable_sub<T: Eq>(a: Seq<T>, b: Seq<T>, lo: int, hi: int)
     }
 }
 
-/// Stable permutations agree on `seq_filter_equiv` for every value `x`.
+/// Prove that [`seq_stable`] sequences agree on [`seq_filter_equiv`] for every value `x`.
 pub lemma seq_stable_filter_eq<T: Eq>(a: Seq<T>, b: Seq<T>, x: T)
     requires seq_stable(a, b)
     ensures seq_filter_equiv(a, x) == seq_filter_equiv(b, x)
@@ -977,7 +974,7 @@ pub lemma seq_stable_filter_eq<T: Eq>(a: Seq<T>, b: Seq<T>, x: T)
     seq_filter_none(a, x);
 }
 
-/// Equivalent filter targets yield the same filtered subsequence.
+/// Prove that equivalent targets `x` and `y` produce identical [`seq_filter_equiv`] subsequences.
 pub lemma seq_filter_equiv_eq<T: Eq>(s: Seq<T>, x: T, y: T)
     requires T::equiv(&x, &y)
     ensures seq_filter_equiv(s, x) == seq_filter_equiv(s, y)
@@ -996,7 +993,7 @@ pub lemma seq_filter_equiv_eq<T: Eq>(s: Seq<T>, x: T, y: T)
     }
 }
 
-/// A sequence with no element equivalent to `x` filters to the empty sequence.
+/// Prove that [`seq_filter_equiv`] returns `Seq::empty()` when no element is equivalent to `x`.
 pub lemma seq_filter_none<T: Eq>(s: Seq<T>, x: T)
     requires forall i in 0..s.len() as int { !T::equiv(&s[i], &x) }
     ensures seq_filter_equiv(s, x) == Seq::<T>::empty()

@@ -1,23 +1,8 @@
-// Per-TU emission cache (see cemit_package): for every module whose fingerprint is unchanged the
-// seed loop skips lowering and replays the module's journaled side effects (chunk texts, demand/
-// glue/agg/proto attempts, liveness edges) through the emitter's own dedup gates. Sections are
-// POSITION-INDEPENDENT: every TypeId a journaled event carries is translated to a section-local
-// structural type table at record time and re-interned at replay, so a section records and replays
-// under any pool state, including the parallel seed frontier, whose intern order is scheduling-
-// dependent.
-// The fingerprint is deliberately package-aware where emission is: it hashes the module's own source,
-// what its items reach of the other modules' items (`keys_compute`: each item's shape, closed over what its
-// declaration reads; the prelude whole), the ordered module path list (short-prefix collisions and ModuleId
-// order rename symbols in UNRELATED TUs), the prelude-live bit, and the compiler binary itself. A section
-// lists the functions its bodies call with what it read of each (`dep_hash`) and the method names its
-// emission looked up over every module's extends with what defines each (`method_surface`), which must
-// still hold for it to replay; it names another module's nodes by name key and offset (`dref`), so an
-// item added or removed elsewhere in that module moves none. A module's key also holds the functions
-// the type check's evaluations ran for the modules of its closure and the values they computed for those
-// modules' constants (`ce_sites`: a value may come from any of them), and the functions whose module is
-// not known for every module. Shared headers, the instance TU, layout
-// asserts and TU liveness are recomputed every build, so a replayed module's bytes land in a fully
-// fresh assembly.
+// Position-independent per-TU emission cache (`.tu_cache`) and canonical AST hashing.
+// Fingerprints each module by source, transitive closure shapes, module-path order, CTFE
+// evaluations, and `compiler_id`. Cache hits replay journaled side effects through the
+// emitter's dedup gates using section-local structural type tables and stable foreign
+// declaration refs (`DREF`), safe under parallel interning order.
 import ast::ast as *;
 import build_system::manifest as bman;
 import emit::mangle as mbe;
@@ -38,7 +23,8 @@ import graph::items as gitems;
 import lir::ocache as oc;
 import utils::par as par;
 
-const TUC_MAGIC: u32 = 0x53435455; // "UTCS" little-endian spells SCTU on disk
+const TUC_MAGIC: u32 = 0x53435455; // "SCTU" little-endian
+// Format version; bump whenever the on-disk `.tu_cache` layout changes.
 const TUC_VER: u32 = 31;
 
 const fn fnv_mix(h: u64, v: u64) u64 {
@@ -71,7 +57,6 @@ fn w128(o: &mut String, v: i128) {
     w64(o, v.limb(1));
 }
 
-// Overwrite the u32 at `at` (a slot `w32` reserved).
 const fn p32(o: &mut String, at: usize, v: u32) {
     o.set_byte(at, (v & 0xFF) as u8);
     o.set_byte(at + 1, (v >> 8 & 0xFF) as u8);
@@ -84,8 +69,8 @@ fn wstr(o: &mut String, s: str) {
     o.push_str(s);
 }
 
-/// Bounds-checked little-endian cursor over the loaded cache image. Any overrun latches `ok=false`
-/// and every later read returns zero, so a truncated or corrupt file degrades to a cache miss.
+/// Bounds-checked little-endian cursor over a loaded cache image.
+/// Any overrun latches `ok = false` and returns 0 so corrupt/truncated files degrade to a miss.
 pub(package) struct Rd<'a> {
     pub(package) sp: Slice<'a, u8>,
     pub(package) at: usize,
@@ -93,52 +78,39 @@ pub(package) struct Rd<'a> {
     pub(package) ok: bool,
 }
 
-/// The per-TU cache for one build: per-module keys, the previous image, and per-module hit flags.
+/// Per-build TU cache state: module keys, loaded previous image, per-module hit flags,
+/// held native optimizer records (`hraw`/`hoff`/`hlen`/`hnat`), and next-image section buffer.
 pub(package) struct Tuc {
     pub(package) on: bool,
     pub(package) hdr: u64,
     pub(package) keys: Vector<u64>,
-    pub(package) raw: String, // previous cache image ("" = none)
+    pub(package) raw: String,
     pub(package) hit: Vector<bool>,
-    pub(package) soff: Vector<u64>, // payload offset per module in `raw` (past key, len and dependencies)
+    pub(package) soff: Vector<u64>,
     pub(package) slen: Vector<u64>,
-    pub(package) doff: Vector<u64>, // offset per module of its section's dependencies in `raw`
-    // What the keys and the dependencies read of each module (`shapes`).
+    pub(package) doff: Vector<u64>,
     pub(package) sh: Shapes,
-    // The previous image's held records (`lir::hold`, after its sections), which outlive `raw`; per module,
-    // its record's offset in `hraw`, length (0: none) and the native key it was written under
-    // (its emission key xor `driver::emit::nat_base`).
     pub(package) hraw: String,
     pub(package) hoff: Vector<u64>,
     pub(package) hlen: Vector<u64>,
     pub(package) hnat: Vector<u64>,
-    // The next cache image's sections, assembled section by section in module order; the held records
-    // follow them in its file (`image_begin`).
     pub(package) out: String,
     pub(package) path: String,
-    // The directory of the optimizer's results (`lir::ocache`), beside the image.
     pub(package) opt: String,
-    // Scratch of the live section `sec_rec` writes, reused across sections.
     pub(package) tt: TtRec,
     pub(package) xs: Vector<u32>,
     pub(package) sat: Vector<u32>,
-    // Each item by its module and name key (`fnv_mix(skey, module)`), for the declaration tables.
     pub(package) items: Map<u64, u32>,
-    // Per method name (its FNV), the hash of the extends with a method of that name, in module and
-    // declaration order (`method_surface`): what a lookup by name over every module reads.
     pub(package) msurf: Map<u64, u64>,
 }
 
 fn header_hash(p: &loader::Package, target: i32) u64 {
-    // The compiler's content hash: a different compiler at the same path, with any mtime, must not match.
     let cid = compiler_id();
     if cid == 0 {
         return 0;
     }
     let mut h = fnv_mix(FNV_BASIS, cid);
     h = fnv_mix(h, TUC_VER);
-    // Emission-mode switches change the C a body renders to or its checks: a record written under one
-    // mode must never replay under another.
     for i in 0..inl::EMIT_MODE_ENV_N {
         let e = stdlib::get_env(inl::emit_mode_env(i));
         if e.is_some() {
@@ -147,13 +119,8 @@ fn header_hash(p: &loader::Package, target: i32) u64 {
         }
     }
     h = fnv_mix(h, target as u64 ^ p.arch as u64 << 8);
-    // The project's steps and the installed hooks (`build::ext_id`).
     h = fnv_mix(h, ext::id());
-    // The CPU features and the backend table decide the vector entries a body
-    // calls: every entry's key, features and name.
     h = fnv_mix(fnv_mix(fnv_mix(h, p.features.w[0]), p.features.w[1]), p.simd_width);
-    // The build constants of the profile's configuration select code; a native build renders whole
-    // slice parameters (no `__r` split, `cbe::native_on`).
     h = fnv_mix(fnv_mix(h, p.build_cfg), p.native as u64);
     for i in 0..p.simd_levels.len() {
         h = fnv_mix(fnv_mix(h, p.simd_levels[i].w[0]), p.simd_levels[i].w[1]);
@@ -161,9 +128,6 @@ fn header_hash(p: &loader::Package, target: i32) u64 {
     for i in 0..p.simd_hwcap.len() {
         h = fnv_mix(h, p.simd_hwcap[i]);
     }
-    // The features of the program's functions with their own (`fn_union`): with the levels they give the
-    // widest vector register a body compiles for, which decides the form of a body its callers inline
-    // (`lir::ir::Package.vec_max`).
     h = fnv_mix(fnv_mix(h, p.fn_union.w[0]), p.fn_union.w[1]);
     for i in 0..p.simd_table.len() {
         let e = *p.simd_table.at(i);
@@ -174,20 +138,16 @@ fn header_hash(p: &loader::Package, target: i32) u64 {
     }
     h = fnv_mix(h, p.bootstrap as u64);
     h = fnv_mix(h, p.modules.len() as u64);
-    // The ordered path list: prefixing (`user_mods > 1`), short-prefix collisions and ModuleId
-    // numbering are all pure functions of it.
     for i in 0..p.modules.len() {
         h = fnv_cont(h, &p.modules[i].path);
         h = fnv_mix(h, p.modules[i].has_ast as u64);
     }
-    // The reachability's package-wide answers; each module's rows key that module (`keys_compute`).
     let mut reach = p.co_state as u64 | p.cancel_state as u64 << 8;
     reach = reach | p.cancel_used as u64 << 16 | p.cancel_fnv as u64 << 17;
     h = fnv_mix(h, reach);
     return fnv_mix(h, p.cancel_fnv_mask);
 }
 
-// Module `m`'s coroutine and cancellation rows (`reach_fold`), order-free.
 const fn rows_hash(p: &loader::Package, m: usize) u64 {
     let mut h = FNV_BASIS;
     if m < p.co_spans.len() {
@@ -211,57 +171,32 @@ const fn rows_hash(p: &loader::Package, m: usize) u64 {
     return h;
 }
 
-/// What the other modules' emission reads of each module, computed while the body syntax is live
-/// (`shapes`). A body that is not generic, not a `const fn`, not an interface member and not a member of
-/// a generic `extend` lives in the body arena (`Ast.b`): its text and nodes reach another module only
-/// through a call of it, which the calling module's section lists (`dep_hash`), and in a build whose LIR
-/// optimizer runs through what the module's functions reach (`reach_mix`). The rest is the module's
-/// shape: its source outside those bodies' blocks and the kinds of its module-arena nodes, whose ids the
-/// sections and the type tables name.
+/// Pre-body-release per-module declaration shapes, function block spans, item token hashes,
+/// and CTFE digests; fields remain empty when caching is disabled.
 pub(package) struct Shapes {
     pub(package) mh: Vector<u64>,
-    /// Per module: the kinds of its module-arena nodes, the hash of its text outside the blocks, and the
-    /// hash of that text's tokens (`token_hash`), which the image keeps under it: the text of a module
-    /// lexes again only when it changed.
     pub(package) kh: Vector<u64>,
     pub(package) raw: Vector<u64>,
     pub(package) tok: Vector<u64>,
-    /// The functions with a body in the body arena or past the declarations (`Ast::past_decls`), as
-    /// `module << 32 | node` ascending, each one's block span (`start << 32 | end`), and per module the
-    /// first of its functions (`fo[m]..fo[m + 1]`).
     pub(package) fns: Vector<u64>,
     pub(package) blk: Vector<u64>,
     pub(package) fo: Vector<u32>,
-    /// Per module, what the type check's evaluations ran and computed for it, the unknown site's, then per
-    /// module the part outside function bodies (`ce_sites`); empty until `tuc_setup` fills it.
     pub(package) ceh: Vector<u64>,
-    /// Per function, what the evaluations inside its body ran (`body_evals`); empty until `tuc_setup` fills
-    /// it.
     pub(package) beh: Map<u64, u64>,
-    /// Per item, the hash of its text's tokens outside those blocks with its attributes (`itok`); per
-    /// module, the same of its text before its first item (`htok`): what an importer reads of an item it
-    /// reaches (`keys_compute`). The image keeps them per module in item order (`item_toks`), so an
-    /// unchanged module's text is not lexed again.
     pub(package) itok: Vector<u64>,
     pub(package) htok: Vector<u64>,
-    /// Per constant item, the hash of the values the evaluations computed for it (`Package.ce_vals`).
     pub(package) cv: Map<u32, u64>,
 }
 
-// Whether a build of `p` into `gen_root` may keep the cache. The evaluator check runs every test's body as
-// the emitter lowers it, and a build that asks for the LIR text (`lir_out`) or whose hooks read the LIR
-// (`ext::reads_ir`) needs every body: a replayed body is not rendered. So does `--emit-c` of constant-time
-// code: their object holds every one (`ct_object`); a `-fblock-counts` build, whose registry names
-// every body's counter (`Lower::count_registry`); and a build a profile guides (`SC_PROFILE_USE`), whose
-// file no cache key holds.
+// Builds that require every body rendered (`lir_out`, IR-reading hooks, `SC_LIR_EVAL`,
+// `SC_PROFILE_USE`, `--emit-c` constant-time object, block/branch instrumentation) disable caching.
 fn cacheable(p: &loader::Package, gen_root: str) bool {
     return !(gen_root.len() == 0 || p.modules.len() == 0 || p.lir_out != null || ext::reads_ir() || stdlib::getenv(
         "SC_LIR_EVAL",
     ) != null || stdlib::getenv("SC_PROFILE_USE") != null || !p.native && lct::loaded(p) || (p.cg & (bman::CG_BLOCK_COUNTS | bman::CG_BRANCH_HINTS)) != 0);
 }
 
-/// The shapes of `p`'s modules (`Shapes`) for a cache in `gen_root`, none when the build keeps no cache
-/// there. `shapes_finish` gives the hashes.
+/// Collect per-module shapes while body syntax is live; returns empty `Shapes` when caching is off.
 pub(package) fn shapes(p: &loader::Package, gen_root: str) Shapes {
     let mut s = Shapes {};
     if !cacheable(p, gen_root) || stdlib::getenv("SC_NO_TU_CACHE") != null {
@@ -277,8 +212,6 @@ pub(package) fn shapes(p: &loader::Package, gen_root: str) Shapes {
             continue;
         }
         let a = p.module_ast_const(m as ModuleId);
-        // The declarations' nodes: the pinned bodies past them count by their callers (`dep_hash`,
-        // `reach_mix`).
         let nb = pick(a.decl_end != 0, a.decl_end as usize, a.nodes.len());
         let mut h = fnv_mix(FNV_BASIS, nb as u64);
         for id in 0..nb {
@@ -322,8 +255,6 @@ pub(package) fn shapes(p: &loader::Package, gen_root: str) Shapes {
     return s;
 }
 
-// The text between extend item `i`'s braces (its members are items, each with its own text, their
-// comments too), `(0, 0)` for another item: an extend's text is its head alone.
 fn ext_inner(p: &loader::Package, a: &Ast, src: str, i: usize) (usize, usize) {
     let it = *p.idx().items.at(i);
     if it.kind != loader::ItemKind::IK_EXTEND as u8 {
@@ -344,9 +275,7 @@ fn ext_inner(p: &loader::Package, a: &Ast, src: str, i: usize) (usize, usize) {
     return (at + 1, sd.end as usize - 1);
 }
 
-/// The shapes of `p`'s modules as the prover reads them (`driver::emit::prove_keys`), finished: a module's
-/// token hash is the cache image's in `gen_root` when its text outside the blocks is the same. None (empty)
-/// when the build keeps no cache there.
+/// Collect finalized module shapes for prover keys, reusing token hashes from `.tu_cache` when unchanged.
 pub(package) fn shapes_early(p: &loader::Package, gen_root: str) Shapes {
     let mut s = shapes(p, gen_root);
     if s.kh.len() == 0 {
@@ -395,8 +324,6 @@ pub(package) fn shapes_early(p: &loader::Package, gen_root: str) Shapes {
     return s;
 }
 
-// Each piece of module `m`'s source `src` outside its functions' blocks, in source order, to `f`; `sp`
-// is scratch. Nested blocks lie inside a block the walk skips.
 fn outside<F: fn(str)>(s: &Shapes, m: usize, src: str, sp: &mut Vector<u64>, f: F) {
     sp.truncate(0);
     for k in s.fo[m] as usize..s.fo[m + 1] as usize {
@@ -416,8 +343,6 @@ fn outside<F: fn(str)>(s: &Shapes, m: usize, src: str, sp: &mut Vector<u64>, f: 
     f(src.slice(at, src.len()));
 }
 
-// The shapes' hashes (`Shapes.mh`): a module's token hash is the previous image's (`oraw`, `otok`) when
-// its text outside the blocks is the same, else its text lexes again.
 fn shapes_finish(p: &loader::Package, s: &mut Shapes, oraw: &Vector<u64>, otok: &Vector<u64>) {
     let n = p.modules.len();
     s.mh.resize_default(n);
@@ -433,7 +358,6 @@ fn shapes_finish(p: &loader::Package, s: &mut Shapes, oraw: &Vector<u64>, otok: 
         if m < oraw.len() && oraw[m] == s.raw[m] {
             th = otok[m];
         } else {
-            // A block's braces are tokens at a token boundary, so the text between two blocks lexes alone.
             text.truncate(0);
             outside(
                 s,
@@ -452,12 +376,6 @@ fn shapes_finish(p: &loader::Package, s: &mut Shapes, oraw: &Vector<u64>, otok: 
     }
 }
 
-// The shapes' hashes (`shapes_finish`) with the items' and module heads' token hashes (`Shapes.itok`,
-// `htok`), which the keys alone read: the previous image's when the module's text outside the blocks is
-// the same (`oraw`, `otok`; `oit` from `ooff[m]`, its items' in order, then its head's; all empty without a
-// previous image), else the module's text lexes once for all of them. A token counts for the innermost item whose
-// text holds it (`ext_inner`: an extend's head alone; each of the items of one span), for the head before
-// the first item, else for the module alone.
 fn item_toks(
     p: &loader::Package,
     s: &mut Shapes,
@@ -497,7 +415,6 @@ fn item_toks(
         }
         let a = p.module_ast_const(m as ModuleId);
         let src = p.modules[m].source.as_str();
-        // Each item's tokens start from its attributes' hash (kind, expression, argument, text).
         at.clear();
         for k in 0..a.attrs.len() {
             let r = a.attrs.at(k);
@@ -508,8 +425,6 @@ fn item_toks(
             }
             at.insert(r.owner, h);
         }
-        // The text `outside` gives, with per piece its start in the text and in the source (a block's
-        // braces stand at the block's start).
         text.truncate(0);
         pm.truncate(0);
         outside(
@@ -548,7 +463,6 @@ fn item_toks(
             let t = lx.tokens[q];
             let sp9 = b.slice(t.start() as usize, t.end() as usize);
             h = fnv_cont(fnv_mix(h, t.kind() as u64), sp9);
-            // The token's source offset: past its piece's start, or its block's for a block's braces.
             while k + 1 < pm.len() && (pm[k + 1] >> 32) as u32 <= t.start() {
                 k += 1;
             }
@@ -574,7 +488,6 @@ fn item_toks(
             if c as usize != last {
                 continue;
             }
-            // Items of one span (the extends one attribute generates) hold the same tokens.
             let sp0 = a.at_const(p.idx().items.at(last).node).span;
             let mut r = j - 1;
             while r > 0 {
@@ -602,9 +515,6 @@ fn item_toks(
     }
 }
 
-// The item whose text holds source offset `o` of its module, `c` the last item whose text starts at or
-// before it: `c`, or the extend that holds `c` where `o` is in neither the extend's members nor between its
-// braces (`ext_inner`); ITEM_NONE between items.
 fn tok_owner(p: &loader::Package, a: &Ast, src: str, c: usize, o: usize) loader::ItemId {
     let it = *p.idx().items.at(c);
     if o < a.at_const(it.node).span.end as usize {
@@ -618,8 +528,6 @@ fn tok_owner(p: &loader::Package, a: &Ast, src: str, c: usize, o: usize) loader:
     return pick(o >= lo && o < hi, loader::ITEM_NONE, it.owner);
 }
 
-// `h` continued over the tokens of `text` (their kinds and spellings): a comment or a change of spacing
-// leaves it as it is.
 fn token_hash(h0: u64, text: &mut String, toks: &mut Vector<tok::Token>) u64 {
     let mut lx = lex::Lexer::new(text, "");
     toks.clear();
@@ -635,10 +543,8 @@ fn token_hash(h0: u64, text: &mut String, toks: &mut Vector<tok::Token>) u64 {
     return h;
 }
 
-/// What a call of function `d` reads of it beyond its module's shape: its block's text when the Core IR
-/// inliner may splice it (`ir::inline::InlineStore`), with its line for a feature clone, the capture facts
-/// of the call (`ir::capture`), and its coroutine and cancellation marks. 0 when `d` is no function of the
-/// package.
+/// Return callee `d`'s cross-module dependency digest (inlinable body text, feature-clone line,
+/// capture facts, coroutine/cancellation marks, proved bounds checks), or 0 if not a package fn.
 pub(package) fn dep_hash(p: &loader::Package, s: &Shapes, d: DefId) u64 {
     if d.module as usize >= p.modules.len() || !p.modules[d.module as usize].has_ast {
         return 0;
@@ -650,8 +556,6 @@ pub(package) fn dep_hash(p: &loader::Package, s: &Shapes, d: DefId) u64 {
     let sp = a.at_const(d.node).span;
     let src = p.modules[d.module as usize].source.as_str();
     let mut h = fnv_mix(FNV_BASIS, sid(p, d.module, d.node));
-    // The declaration's text outside its block: a callee's module may lie outside the caller's closure.
-    // A pinned body (generic, `const fn`, interface default) counts whole: no shape holds it.
     let mut bs: u64 = 0;
     let key = d.module as u64 << 32 | d.node as u64;
     if let Ok(i) = s.fns.binary_search(&key) {
@@ -669,8 +573,6 @@ pub(package) fn dep_hash(p: &loader::Package, s: &Shapes, d: DefId) u64 {
         clone = isr.vec_body_ref(d).is_some();
         copied = clone || isr.keeps(d);
     }
-    // A feature clone compiles the body with its own locations (an assertion's line, the debug rows): its
-    // line counts. A splice spells none: its statements take the call's (`ir::inline`).
     if clone {
         h = fnv_mix(h, line_at(p, d.module as usize, sp.start));
     }
@@ -683,8 +585,6 @@ pub(package) fn dep_hash(p: &loader::Package, s: &Shapes, d: DefId) u64 {
     if cs != null {
         h = fnv_mix(h, (unsafe &*cs).summary(p, d));
     }
-    // What the evaluations computed for its module's declarations, and for a copy what those inside its
-    // body ran: the copy holds their values.
     let n = p.modules.len();
     if s.ceh.len() == 2 * n + 1 {
         h = fnv_mix(h, s.ceh[n + 1 + d.module as usize]);
@@ -694,7 +594,6 @@ pub(package) fn dep_hash(p: &loader::Package, s: &Shapes, d: DefId) u64 {
             h = fnv_mix(h, *b);
         }
     }
-    // The bounds checks the prover proved in it: an inlined copy drops them too.
     if let Some(f) = p.prove_fd.get(&key) {
         h = fnv_mix(h, *f);
     }
@@ -702,9 +601,7 @@ pub(package) fn dep_hash(p: &loader::Package, s: &Shapes, d: DefId) u64 {
     return fnv_mix(h, marks) | 1;
 }
 
-/// Fold `p`'s coroutine and cancellation reachability into hash `h0`. It is package-wide: a launched
-/// body in one module decides the safepoints and cancellation probes emitted in modules it never
-/// imports. The language server reads it to see whether a solve changed the answer.
+/// Fold package-wide coroutine and cancellation reachability into `h0` (order-independent).
 pub(package) const fn reach_fold(h0: u64, p: &loader::Package) u64 {
     let mut h = h0;
     let mut reach = p.co_state as u64 | p.cancel_state as u64 << 8;
@@ -733,7 +630,6 @@ pub(package) const fn reach_fold(h0: u64, p: &loader::Package) u64 {
     for i in 0..p.cancel_marks.len() {
         let marks = p.cancel_marks.at(i);
         h = fnv_mix(h, marks.len() as u64);
-        // Order-independent fold: the set's iteration order is not part of the key.
         let mut acc: u64 = 0;
         let mut it = marks.iter();
         loop {
@@ -751,13 +647,6 @@ pub(package) const fn reach_fold(h0: u64, p: &loader::Package) u64 {
     return h;
 }
 
-// Per-module fingerprint: the module's source and coroutine and cancellation rows, the shapes of the
-// other modules of its transitive import closure (prelude included), the types of that closure that keep
-// their declared order (`Package::c_shaped`: a signature in a module outside the closure can mark one),
-// the module's own identity, and its prelude-live bit. Everything package-shaped lives in the header; what
-// a module reads of the bodies it calls, its section's dependencies (`dep_hash`). The closure is a bit
-// set: clearing and reading it in module order costs a word per 64 modules. Into `sk`, per module, the
-// shapes of its closure, its own included (`reach_mix`).
 fn keys_compute(
     p: &loader::Package,
     sh: &Shapes,
@@ -773,8 +662,6 @@ fn keys_compute(
     let mut own = Vector::<u64>::new();
     let mut shp = Vector::<u64>::new();
     let mut pre = Vector::<u32>::new();
-    // A module counts with what the evaluations ran and computed for it (`ce_sites`); an importer with the
-    // part outside its function bodies, and with its head; a prelude module whole.
     for i in 0..n {
         let o = fnv_mix(fnv_mix(p.modules[i].src_id, rows_hash(p, i)), sh.ceh[i]);
         own.push(o);
@@ -785,7 +672,6 @@ fn keys_compute(
             shp.push(fnv_mix(fnv_mix(sh.htok[i], sh.ceh[n + 1 + i]), p.modules[i].has_ast as u64));
         }
     }
-    // Order-free: the set's iteration order is not part of the key.
     let mut it = p.c_shaped.iter();
     while let Some(k) = it.next() {
         let i = (*k >> 32) as usize;
@@ -793,10 +679,6 @@ fn keys_compute(
         own.set(i, own[i] ^ c);
         shp.set(i, shp[i] ^ c);
     }
-    // What another module reads of an item: its name key, its text's tokens with its attributes, the
-    // values the evaluations computed for it, and its module's head and declarations' evaluations (`shp`).
-    // No node id: the sections name another module's nodes by name key and offset (`dref`), so an item
-    // added or removed elsewhere in its module changes none of its readers' keys.
     let ish = lite;
     ish.reserve(ni);
     for i in 0..ni {
@@ -804,12 +686,8 @@ fn keys_compute(
         let h = fnv_mix(fnv_mix(p.sched.skey[i], sh.itok[i]), sh.cv.get(&(i as u32)).map(|v: &u64| *v).unwrap_or(0));
         ish.push(fnv_mix(h, shp[x.module as usize]));
     }
-    // Per item, that and what it reaches through its declaration (`shp_edges`), closed: over the
-    // components of that graph, dependencies first, each component's items and its dependencies' hashes
-    // in order, so a change anywhere below an item changes its hash.
     let mut comp = Vector::<u32>::new();
     let nc = gitems::condense(ni, &p.sched.shp_off, &p.sched.shp_edges, &mut comp);
-    // The items by component, ascending in each (a counting sort: the components are dense).
     let mut cat = Vector::<u32>::new();
     cat.resize_default(nc + 1);
     for i in 0..ni {
@@ -826,8 +704,6 @@ fn keys_compute(
         cof[fill[c] as usize] = i as u32;
         fill[c] += 1;
     }
-    // Each set of dependencies counts each component once (`seen`, stamped with its owner's stamp: a
-    // component's is 1 + its index, an item's 1 + nc + its index) and in no order (a sum of mixed hashes).
     let mut seen = Vector::<u32>::new();
     seen.resize_default(nc);
     let mut hc = Vector::<u64>::new();
@@ -848,8 +724,6 @@ fn keys_compute(
         }
         hc.set(c, fnv_mix(h, ds));
     }
-    // Per item, what its code reads: the closed hashes of the items its edges name (`fin_edges`, the
-    // schedule's `pre_edges` with each type's extends) and its own, each once.
     let mut ri = Vector::<u64>::with_capacity(ni);
     for i in 0..ni {
         let st = (nc + 1 + i) as u32;
@@ -898,23 +772,14 @@ fn keys_compute(
                 },
             );
         }
-        // What the evaluations whose site is not known ran: any module may read their values.
         keys.push(fnv_mix(h, sh.ceh[n]));
         mk.push(fnv_mix(s, sh.ceh[m]));
     }
-    // A copy of one of its bodies holds what the evaluations of the body computed (`ce_sites`).
     for i in 0..ni {
         sk.push(fnv_mix(ri[i], sh.ceh[p.idx().items.at(i).module as usize]));
     }
 }
 
-// Per method name (its FNV, as `mbe::Mangler::find_method` logs it), the extends with a method of that
-// name, in module and declaration order, each by its module and name key, with the method's text outside
-// its body (`Shapes.itok`): a lookup by name over every module's extends (`find_method`) picks the first
-// that applies, so a method added, removed, renamed or given another signature anywhere changes what the
-// sections that looked its name up read, and only those.
-// The conformances to each interface name likewise, for the sections that asked for an interface's one
-// conformance (`CEmit::sole_slot`).
 fn method_surface(p: &loader::Package, sh: &Shapes) Map<u64, u64> {
     let mut out = Map::<u64, u64>::new();
     for i in 0..p.idx().items.len() {
@@ -930,8 +795,6 @@ fn method_surface(p: &loader::Package, sh: &Shapes) Map<u64, u64> {
         let h = out.get(&nh).map(|x: &u64| *x).unwrap_or(FNV_BASIS);
         out.insert(nh, fnv_mix(fnv_mix(fnv_mix(h, it.module), p.sched.skey[it.owner as usize]), sh.itok[i]));
     }
-    // Per interface name (`mbe::conf_key`), the extends conforming to an interface of that name, in
-    // package order, the same way: what `CEmit::sole_conformer` reads.
     for i in 0..p.idx().items.len() {
         let it = *p.idx().items.at(i);
         if it.kind != loader::ItemKind::IK_EXTEND as u8 {
@@ -948,10 +811,6 @@ fn method_surface(p: &loader::Package, sh: &Shapes) Map<u64, u64> {
     return out;
 }
 
-// What the code of the item owning node `node` of module `m` reads (`keys_compute`'s `sk`), its module's
-// (`mk`) for a node no item owns.
-// A reach unit's declaration `d` (`module << 32 | node`): its text (`body_hash`), what its item reads
-// (`ItemSched.skey` keyed `sk`, else its module's `mk`), its stable identity (`sid`) and its line.
 fn unit_hash(p: &loader::Package, sk: &Vector<u64>, mk: &Vector<u64>, d: u64) u64 {
     let m = (d >> 32 & 0xFFFF) as usize;
     let node = (d & 0xFFFFFFFF) as NodeId;
@@ -965,15 +824,11 @@ fn unit_hash(p: &loader::Package, sk: &Vector<u64>, mk: &Vector<u64>, d: u64) u6
     return fnv_mix(fnv_mix(body_hash_sid(p, d, s), rd), s ^ decl_line(p, d) << 40);
 }
 
-// Node `node` of module `m` as a key reads it: its owner item's name key and its offset there
-// (`gitems::stable_ref`), which an item added or removed elsewhere in the module leaves as they are; its
-// id when no item owns it.
 fn sid(p: &loader::Package, m: ModuleId, node: NodeId) u64 {
     let (it, off) = gitems::stable_ref(p, m, node);
     return sid_of(p, m, node, it, off);
 }
 
-// `sid` of node `node` of module `m` from its `gitems::stable_ref`, `(it, off)`.
 const fn sid_of(p: &loader::Package, m: ModuleId, node: NodeId, it: loader::ItemId, off: u32) u64 {
     if it == loader::ITEM_NONE {
         let mh = if m as usize < p.modules.len() {
@@ -986,10 +841,8 @@ const fn sid_of(p: &loader::Package, m: ModuleId, node: NodeId, it: loader::Item
     return fnv_mix(p.sched.skey[it as usize], off) | 1u64 << 63;
 }
 
-// `reach_mix`'s units per chunk of `unit_chunk`.
 const UNIT_CHUNK: usize = 1024;
 
-// The tables `unit_chunk` reads, and the contents it writes, one slot per unit.
 struct UnitCtx {
     p: *const loader::Package,
     g: *const ig::InstGraph,
@@ -998,7 +851,6 @@ struct UnitCtx {
     content: *mut u64,
 }
 
-// The contents of the units of chunk `c` (`reach_mix`): each chunk writes its own slots.
 fn unit_chunk(ctx: *mut void, c: usize) {
     let x = unsafe &*(ctx as *const UnitCtx);
     let p = unsafe &*x.p;
@@ -1009,9 +861,6 @@ fn unit_chunk(ctx: *mut void, c: usize) {
     for u in c * UNIT_CHUNK..(c * UNIT_CHUNK + UNIT_CHUNK).min(keys.len()) {
         let k = keys[u];
         let kind = k >> 61;
-        // The declaration's identity and line too: a closure or a pinned body's node past the declarations
-        // has no text of its own here, its name key and offset spell symbols (`closure_s<key>_<offset>`),
-        // and its line the locations an inlined copy spells.
         let h = if kind == ig::UK_FN || kind == ig::UK_TY || kind == ig::UK_CALL {
             fnv_mix(unit_hash(p, sk, mk, k & 0x1FFFFFFFFFFFFFFFu64), kind)
         } else if kind == ig::UK_REC && k as usize < g.recs.len() {
@@ -1024,12 +873,6 @@ fn unit_chunk(ctx: *mut void, c: usize) {
     }
 }
 
-// What each module's code in a build whose LIR optimizer runs reads of the program beyond its closure's
-// shapes: that optimizer inlines bodies across modules and infers each function's effects from its
-// callees. Per module, the hashes of what its functions reach (`InstGraph::reach_hashes`), with what every
-// module's code reaches implicitly (`roots` outside the project: the runtime's functions, the methods
-// the emitter's fixed text calls). A function, a spliced call and an aggregate's declaration count by
-// their text (`body_hash`) and the shapes of their module's closure (`sk`), a record by its declaration's.
 fn reach_mix(p: &loader::Package, g: &ig::InstGraph, roots: &Vector<DefId>, sk: &Vector<u64>, mk: &Vector<u64>) Vector<
     u64
 > {
@@ -1062,7 +905,6 @@ fn reach_mix(p: &loader::Package, g: &ig::InstGraph, roots: &Vector<DefId>, sk: 
     for _ in 0..n {
         out.push(imp);
     }
-    // A module's functions in any order: the sum is order-free.
     for u in 0..keys.len() {
         let k = keys[u];
         if k >> 61 == ig::UK_FN {
@@ -1075,9 +917,8 @@ fn reach_mix(p: &loader::Package, g: &ig::InstGraph, roots: &Vector<DefId>, sk: 
     return out;
 }
 
-/// The next image's temporary file (`tmp_of` its path), opened with `out`, the image's sections, written
-/// into it; every module's held record follows in module order (`held_head` and the record, or
-/// `held_old`), then `Writer::finish`. None when it does not open.
+/// Open the next cache image's temp file with `t.out` sections written; caller appends held
+/// records in module order via `held_head`/`held_old` and calls `Writer::finish`.
 pub(package) fn image_begin(t: &mut Tuc) Option<Writer> {
     let tmp = tmp_of(&t.path);
     let f = stdio::fopen(&tmp, "wb");
@@ -1090,7 +931,6 @@ pub(package) fn image_begin(t: &mut Tuc) Option<Writer> {
     return Some(w);
 }
 
-// The 0-based line of byte `off` of module `m` (`Package.lines`, which every emitting build fills).
 fn line_at(p: &loader::Package, m: usize, off: u32) u64 {
     if m >= p.lines.len() {
         return 0;
@@ -1102,7 +942,6 @@ fn line_at(p: &loader::Package, m: usize, off: u32) u64 {
     };
 }
 
-// The line declaration `d` (`module << 32 | node`) starts on, 0 for a body-arena node or none.
 fn decl_line(p: &loader::Package, d: u64) u64 {
     let m = (d >> 32) as usize;
     let node = (d & 0xFFFFFFFF) as NodeId;
@@ -1116,17 +955,8 @@ fn decl_line(p: &loader::Package, d: u64) u64 {
     return line_at(p, m, a.at_const(node).span.start);
 }
 
-/// Per module, the hash of the functions the evaluations so far ran for it (`Package.ce_reads` by site,
-/// `Package.ce_breads` by the function whose body they evaluated), each with its text (`body_hash`), and of
-/// the values they computed for its constant items (`Package.ce_vals`): a constant counts by its value, not
-/// by what computing it ran; in slot `n` the hash of the functions whose site is not known; in slot
-/// `n + 1 + m` module `m`'s hash without the evaluations inside its functions' bodies, whose values reach
-/// those functions' code alone (`body_evals`): what an importer reads of the module (`keys_compute`). Each
-/// set of functions counts closed over what the evaluations inside their bodies ran (`ce_close`). The type
-/// check's evaluations are complete before the proofs and the emission read them; a value one of them
-/// computed for a module reaches only that module's code and declarations, which the modules of its
-/// importers' closures read (the values the emission's constants pass computes go to the instance data,
-/// which every build renders again).
+/// Compute per-module CTFE read/value hashes: slots `0..n` hold full module hashes, slot `n`
+/// unknown-site reads, and slots `n + 1..2n + 1` declaration-only hashes read by importers.
 pub(package) fn ce_sites(p: &loader::Package) Vector<u64> {
     let n = p.modules.len();
     let br = ce_pairs(p.ce_breads.get_ref());
@@ -1137,7 +967,6 @@ pub(package) fn ce_sites(p: &loader::Package) Vector<u64> {
     for _ in 0..2 * n + 1 {
         out.push(0);
     }
-    // The entries sort by site, then the pairs by function: each module's ranges in turn.
     let mut i: usize = 0;
     let mut b: usize = 0;
     let mut set = Vector::<u64>::new();
@@ -1163,7 +992,6 @@ pub(package) fn ce_sites(p: &loader::Package) Vector<u64> {
     for k in 0..cv.len() {
         let m = (cv[k].key >> 32) as usize;
         if m < n {
-            // An importer reads the value through the constant's item (`Shapes.cv`).
             out.set(
                 m,
                 fnv_mix(
@@ -1179,8 +1007,6 @@ pub(package) fn ce_sites(p: &loader::Package) Vector<u64> {
     return out;
 }
 
-/// Per module, the hash of the constant item values computed for it (`Package.ce_vals`),
-/// independent of module numbering; 0 for none.
 pub(package) fn ce_mod_vals(p: &loader::Package) Vector<u64> {
     let n = p.modules.len();
     let mut out = Vector::<u64>::with_capacity(n);
@@ -1199,9 +1025,6 @@ pub(package) fn ce_mod_vals(p: &loader::Package) Vector<u64> {
     return out;
 }
 
-/// Per function (`module << 32 | node`), the hash of the functions the evaluations inside its body ran
-/// (`Package.ce_breads`), closed (`ce_close`), each with its text (`body_hash`): what a copy of its body
-/// holds of them (`dep_hash`).
 pub(package) fn body_evals(p: &loader::Package) Map<u64, u64> {
     let br = ce_pairs(p.ce_breads.get_ref());
     let mut out = Map::<u64, u64>::new();
@@ -1220,9 +1043,6 @@ pub(package) fn body_evals(p: &loader::Package) Map<u64, u64> {
     return out;
 }
 
-// Close `set` over the functions the evaluations inside each member's body ran (`br`, sorted by function),
-// then sort it. A run of a body the borrow pass lowered holds the values its folds computed, where a body
-// the evaluator lowers runs the same functions itself: either way the set comes out the same.
 fn ce_close(br: &Vector<CeVal>, set: &mut Vector<u64>) {
     let mut seen = Set::<u64>::new();
     let mut w: usize = 0;
@@ -1238,7 +1058,6 @@ fn ce_close(br: &Vector<CeVal>, set: &mut Vector<u64>) {
     while q < set.len() {
         let f = set[q];
         q += 1;
-        // The first pair of `f` (binary search over the sorted functions).
         let mut lo: usize = 0;
         let mut hi = br.len();
         while lo < hi {
@@ -1260,8 +1079,6 @@ fn ce_close(br: &Vector<CeVal>, set: &mut Vector<u64>) {
     set.sort();
 }
 
-// The hash of the functions of `set`, each with its text (`body_hash`), independent of module numbering;
-// 0 for none.
 fn set_hash(p: &loader::Package, set: &Vector<u64>) u64 {
     if set.len() == 0 {
         return 0;
@@ -1279,7 +1096,6 @@ fn set_hash(p: &loader::Package, set: &Vector<u64>) u64 {
     return h;
 }
 
-// The pairs of `v` (`Package.ce_vals`, `ce_breads`), sorted, each once.
 fn ce_pairs(v: &Vector<u64>) Vector<CeVal> {
     let mut cv = Vector::<CeVal>::with_capacity(v.len() / 2);
     for i in 0..v.len() / 2 {
@@ -1304,15 +1120,11 @@ fn ce_pairs(v: &Vector<u64>) Vector<CeVal> {
     return cv;
 }
 
-// A pair of `Package.ce_vals` (a constant item and its value's hash) or `ce_breads` (a function and a
-// function the evaluations inside its body ran).
 struct CeVal {
     key: u64,
     h: u64,
 }
 
-/// The hash of function `key`'s (`module << 32 | node`) whole text with its module's path, or of the whole
-/// module's source for NODE_NONE (a closure's function); 0 when the package has no such function.
 pub(package) fn body_hash(p: &loader::Package, key: u64) u64 {
     let m = (key >> 32) as usize;
     let node = (key & 0xFFFFFFFF) as NodeId;
@@ -1330,7 +1142,6 @@ pub(package) fn body_hash(p: &loader::Package, key: u64) u64 {
     );
 }
 
-// `body_hash` of function `key` with its `sid` `s` (0 for NODE_NONE).
 fn body_hash_sid(p: &loader::Package, key: u64, s: u64) u64 {
     let m = (key >> 32) as usize;
     let node = (key & 0xFFFFFFFF) as NodeId;
@@ -1353,8 +1164,7 @@ fn body_hash_sid(p: &loader::Package, key: u64, s: u64) u64 {
     return fnv_mix(h, canon_fn_hash(p, m as ModuleId, node, true)) | 1;
 }
 
-/// Into `w`, module `m`'s held record header: the module's key, native key `nat` and the record's length
-/// `len`, padded so that the record starts at a multiple of 16 bytes.
+/// Write module `m`'s held-record header into `w`, zero-padding to 16-byte alignment for payload reads.
 pub(package) fn held_head(t: &Tuc, w: &mut Writer, m: usize, nat: u64, len: usize) {
     let mut h = String::with_capacity(HELD_HEAD + 15);
     w64(&mut h, t.keys[m]);
@@ -1366,8 +1176,6 @@ pub(package) fn held_head(t: &Tuc, w: &mut Writer, m: usize, nat: u64, len: usiz
     w.bytes(h.as_str().ptr(), h.len());
 }
 
-/// Into `w`, module `m`'s held record when the module replays (the previous image's, under native key
-/// `nat`), else none, with its header.
 pub(package) fn held_old(t: &Tuc, w: &mut Writer, m: usize, nat: u64) {
     let rec = if t.hit[m] {
         held_of(t, m, nat)
@@ -1378,11 +1186,10 @@ pub(package) fn held_old(t: &Tuc, w: &mut Writer, m: usize, nat: u64) {
     w.bytes(rec.ptr(), rec.len());
 }
 
-// A held record's header: the module's key, its native key and the record's length.
 const HELD_HEAD: usize = 20;
 
-/// Module `m`'s held record in the previous image under native key `nat` (low two bits aside); empty
-/// when there is none.
+/// Return module `m`'s held record from the previous image when its native key matches `nat`
+/// (ignoring the low two flag bits), or `""` on miss.
 pub(package) const fn held_of(t: &Tuc, m: usize, nat: u64) str {
     if t.hlen.len() <= m || t.hlen[m] == 0 || (t.hnat[m] & ~3u64) != (nat & ~3u64) {
         return "";
@@ -1390,9 +1197,8 @@ pub(package) const fn held_of(t: &Tuc, m: usize, nat: u64) str {
     return t.hraw.as_str().slice(t.hoff[m] as usize, (t.hoff[m] + t.hlen[m]) as usize);
 }
 
-/// Open the cache for this build: compute every live module's key, load the previous image from
-/// `gen_root`, mark the modules whose sections still match, and reserve `est` bytes for the next image.
-/// Off when SC_NO_TU_CACHE is set, which also removes an existing image.
+/// Fingerprint all live modules, validate the previous `.tu_cache` image in `gen_root`, and
+/// mark per-module hits. Unlinks existing `.tu_cache`/`.opt_cache` when `SC_NO_TU_CACHE` is set.
 pub(package) fn tuc_setup(
     p: &loader::Package,
     sh: Shapes,
@@ -1417,8 +1223,7 @@ pub(package) fn tuc_setup(
         return t;
     }
     if stdlib::getenv("SC_NO_TU_CACHE") != null {
-        // Remove the image an earlier cached build left: prune_orphans keeps every non-C file, so
-        // the tree would otherwise hold a cache this build did not produce.
+        // Orphan pruning skips hidden files, so remove stale caches explicitly when caching is disabled.
         let mut old = String::from_str(gen_root);
         old.push_str("/.tu_cache");
         let _ = fs::unlink(&old);
@@ -1435,7 +1240,6 @@ pub(package) fn tuc_setup(
     t.path.push_str("/.tu_cache");
     t.opt.push_str(gen_root);
     t.opt.push_str("/.opt_cache");
-    // Remove temp files a stopped build left behind (the build holds the tree lock).
     if let Ok(mut d) = fs::read_dir(gen_root) {
         let mut stale = Vector::<String>::new();
         while let Some(Ok(e)) = d.next() {
@@ -1452,7 +1256,6 @@ pub(package) fn tuc_setup(
         None => String::new(),
     });
     let mut r = Rd { sp: ast::str_bytes(&t.raw), at: 0, end: t.raw.len(), ok: true };
-    // A stale image (another header) misses every module; the new image still gets written.
     let same = t.raw.len() != 0 && r.r32() == TUC_MAGIC && r.r32() == TUC_VER && r.r64() == t.hdr && r.r32() as usize == n;
     let mut oraw = Vector::<u64>::new();
     let mut otok = Vector::<u64>::new();
@@ -1463,7 +1266,6 @@ pub(package) fn tuc_setup(
             oraw.push(r.r64());
             otok.push(r.r64());
         }
-        // Per module, its items' and its head's token hashes (`item_toks`).
         for _ in 0..n {
             let c = r.r32() as usize;
             if !r.ok || c as u64 * 8 > (r.end - r.at) as u64 {
@@ -1497,7 +1299,6 @@ pub(package) fn tuc_setup(
     t.msurf = method_surface(p, &t.sh);
     let mut lite = Vector::<u64>::new();
     keys_compute(p, &t.sh, live, &mut t.keys, &mut sk, &mut mk, &mut lite);
-    // What the declaration tables read (`dref`, `Rd::read_table`).
     for i in 0..lite.len() {
         t.items.insert(fnv_mix(p.sched.skey[i], p.idx().items.at(i).module), i as u32);
     }
@@ -1509,8 +1310,6 @@ pub(package) fn tuc_setup(
             t.keys.set(m, fnv_mix(t.keys[m], rx[m]));
         }
     }
-    // The functions the seed pass emits per module (`salt`): a section holds the chunks of its own set;
-    // and the bounds checks the prover proved in its bodies (`Package.prove_fd`), which their code drops.
     let mut fd = Vector::<u64>::new();
     fd.resize_default(n);
     for (k, h) in p.prove_fd.iter() {
@@ -1522,8 +1321,6 @@ pub(package) fn tuc_setup(
     for m in 0..n {
         t.keys.set(m, fnv_mix(fnv_mix(t.keys[m], salt[m]), fd[m]));
     }
-    // Modules calling `Reflect::annotated` / `Reflect::annotated_fns` depend on the package-wide
-    // set of top-level custom-attributed items across all modules.
     let mut has_ann_q = false;
     for m in 0..n {
         if p.modules[m].has_ast && p.modules[m].ast.get_ref().annotated_queries.len() != 0 {
@@ -1545,8 +1342,6 @@ pub(package) fn tuc_setup(
         }
     }
     t.on = true;
-    // The next image starts now: each module's text hashes (`Shapes.raw`, `tok`), then the sections in
-    // module order as the seed loop runs.
     t.out.reserve(est);
     w32(&mut t.out, TUC_MAGIC);
     w32(&mut t.out, TUC_VER);
@@ -1576,7 +1371,6 @@ pub(package) fn tuc_setup(
         }
         let end = r.at + ln as usize;
         t.doff.set(m, r.at as u64);
-        // The section's dependencies: each callee's `DefId` and its `dep_hash` when the section was made.
         if ln != 0 && ln < 4 {
             return t;
         }
@@ -1622,8 +1416,6 @@ pub(package) fn tuc_setup(
         t.hit.set(m, same);
         r.at = end;
     }
-    // The held records (`held_put`): a module's counts under its section's key. They move to `hraw` from a
-    // multiple of 16 bytes on, so each stays 16-byte aligned.
     let hb = r.at / 16 * 16;
     for m in 0..n {
         let key = r.r64();
@@ -1644,22 +1436,15 @@ pub(package) fn tuc_setup(
     if r.at == r.end {
         t.hraw = String::from_str(t.raw.as_str().slice(hb, r.end));
     }
+    // Reject the entire image on trailing garbage bytes.
     if r.at != r.end {
         for m in 0..n {
-            // Trailing garbage: distrust the whole image.
             t.hit.set(m, false);
             t.hlen.set(m, 0);
         }
     }
     return t;
 }
-
-// Payload layout: evb u32 | nev u32 | events (evb bytes) | ntab u32 | type-table entries. The events
-// stream straight into the image and fill the table as they go, so the table follows them.
-// Events carry table INDICES where they carried TypeIds (0xFFFFFFFF = TYPE_NONE); the table entry
-// is a structural description whose children are earlier entries, re-interned at replay into the
-// pool the consuming field names. Node ids and declaring modules are stable under the key (the
-// sources of the whole import closure), so nominal leaves serialize as raw Ty bytes.
 
 const TT_NONE: u32 = 0xFFFFFFFFu32;
 const TT_RAW: u8 = 0;
@@ -1668,20 +1453,14 @@ const TT_ARR: u8 = 2;
 const TT_INST: u8 = 3;
 const TT_PROJ: u8 = 4;
 const TT_LIN: u8 = 5;
-// A pattern type: `r0` its base, `aux` its pattern.
 const TT_PAT: u8 = 6;
-// A TYPE_PATTERN: `r0` and `aux` its bounds (TT_NONE when open).
 const TT_PATREC: u8 = 7;
 
-/// Structural type table under construction for one recorded section: types are written by
-/// structure, never by TypeId, so a replay re-interns them under any pool state.
+/// Structural type and foreign-declaration table builder for one recorded section.
 pub(package) struct TtRec {
-    pub(package) memo: Map<u64, u64>, // (am << 32 | at) -> table index
+    pub(package) memo: Map<u64, u64>,
     pub(package) tab: String,
     pub(package) count: u32,
-    // The section's declaration table (`dref`): another module's nodes by their owner item's name key and
-    // offset (`gitems::stable_ref`) with that item's hash (`lite`), so an item added or removed elsewhere in
-    // that module moves none; `m` the section's module, whose own nodes stay ids (its key holds its text).
     pub(package) m: u32,
     pub(package) dmemo: Map<u64, u32>,
     pub(package) dt: String,
@@ -1690,13 +1469,9 @@ pub(package) struct TtRec {
     pub(package) kh: Vector<u64>,
 }
 
-/// The tag of a node field that names an entry of its section's declaration table (`dref`).
+// High bit tags foreign-module declaration table indices vs module-local `NodeId`s.
 const DREF: u32 = 0x80000000;
 
-// Node `node` of module `dm` as section `r.m`'s record holds it: an id of its own module, else the index of
-// its declaration table entry (DREF), added on first sight: the module, the owner's name key and offset
-// and the owner's hash (`lite`), or for a node no item owns name key 0, the id and the module's node
-// kinds (`Shapes.kh`).
 fn dref(p: &loader::Package, r: &mut TtRec, dm: u32, node: u32) u32 {
     if dm == r.m || node == NODE_NONE || dm as usize >= p.modules.len() {
         return node;
@@ -1716,7 +1491,6 @@ fn dref(p: &loader::Package, r: &mut TtRec, dm: u32, node: u32) u32 {
         w32(&mut r.dt, off);
         w64(&mut r.dt, r.lite[it as usize]);
     }
-    // The node's kind, which the node it resolves to must have (`Rd::read_table`).
     w32(&mut r.dt, node_kind(p, dm, node));
     let k = r.dcount;
     r.dcount += 1;
@@ -1724,7 +1498,6 @@ fn dref(p: &loader::Package, r: &mut TtRec, dm: u32, node: u32) u32 {
     return DREF | k;
 }
 
-// The kind of node `node` of module `m`, a body-arena node's too.
 fn node_kind(p: &loader::Package, m: u32, node: NodeId) u32 {
     if !p.modules[m as usize].has_ast {
         return 0xFFFF;
@@ -1733,8 +1506,6 @@ fn node_kind(p: &loader::Package, m: u32, node: NodeId) u32 {
     return pick(a.valid(node), a.at_const(node).kind as u32, 0xFFFF);
 }
 
-// Node field `v` of a record back as a node of this build (`dn`, the resolved table): an id as it is,
-// NODE_NONE for an index outside the table.
 const fn dnode(dn: &Vector<NodeId>, v: u32) NodeId {
     if (v & DREF) == 0 {
         return v;
@@ -1747,17 +1518,15 @@ const fn dnode(dn: &Vector<NodeId>, v: u32) NodeId {
     };
 }
 
-// Whether type kind `k` holds a declaration node in `as_data.decl` (a raw table entry, `tt_ref`).
 const fn decl_kind(k: TypeKind) bool {
     return k == TypeKind::TYPE_STRUCT || k == TypeKind::TYPE_ENUM || k == TypeKind::TYPE_GENERIC || k == TypeKind::TYPE_OPAQUE || k == TypeKind::TYPE_FUNCTION;
 }
 
-/// An empty type table.
 pub(package) const fn tt_new() TtRec {
     return TtRec {};
 }
 
-/// Table index for `(am, at)`, appending the entry (children first) on first sight.
+/// Map `(am, at)` to a section-local structural type table index, emitting children before parents.
 pub(package) fn tt_ref(p: &loader::Package, r: &mut TtRec, am: ModuleId, at: TypeId) u32 {
     if at == TYPE_NONE {
         return TT_NONE;
@@ -1773,7 +1542,6 @@ pub(package) fn tt_ref(p: &loader::Package, r: &mut TtRec, am: ModuleId, at: Typ
     let ty = *a.type_at(at);
     let k = ty.kind;
     if ty.has_pat() {
-        // The base is interned already: the pattern type was built from it.
         let br = tt_ref(p, r, am, unsafe (*p.module_ast_ptr(am)).pat_base(at));
         let pr = tt_ref(p, r, am, ty.pat());
         r.tab.push_byte(TT_PAT);
@@ -1798,7 +1566,6 @@ pub(package) fn tt_ref(p: &loader::Package, r: &mut TtRec, am: ModuleId, at: Typ
         w32(&mut r.tab, er);
     } else if k == TypeKind::TYPE_ARRAY {
         let er = tt_ref(p, r, am, ty.as_data.arr.elem);
-        // A symbolic length is a type too: its table ref replaces the pool id.
         let lr = if ty.arr_sym() {
             tt_ref(p, r, am, ty.as_data.arr.len)
         } else {
@@ -1811,7 +1578,6 @@ pub(package) fn tt_ref(p: &loader::Package, r: &mut TtRec, am: ModuleId, at: Typ
         w32(&mut r.tab, er);
         w32(&mut r.tab, lr);
     } else if ty.rec() != NO_REC || ty.is_vec() {
-        // A vector or mask replays as the instance it stands for, which interns back to it.
         let mut it = TyInstance {};
         if !a.targs_of(at, &mut it) {
             it = *a.instance(ty.rec());
@@ -1866,7 +1632,6 @@ pub(package) fn tt_ref(p: &loader::Package, r: &mut TtRec, am: ModuleId, at: Typ
             w128(&mut r.tab, l.c[i as usize]);
         }
     } else {
-        // Nominal / leaf payloads carry no pool-relative data: raw bytes round-trip.
         r.tab.push_byte(TT_RAW);
         let mut t2 = ty;
         if decl_kind(t2.kind) {
@@ -1883,15 +1648,14 @@ pub(package) fn tt_ref(p: &loader::Package, r: &mut TtRec, am: ModuleId, at: Typ
     return idx;
 }
 
-/// One decoded table entry; fields are tag-specific.
 pub(package) struct TtEnt {
     pub(package) tag: u8,
     pub(package) kind: u8,
     pub(package) qual: u8,
     pub(package) conc: u8,
     pub(package) module: u32,
-    pub(package) r0: u32, // elem/owner ref
-    pub(package) aux: u32, // array len / projection binder
+    pub(package) r0: u32,
+    pub(package) aux: u32,
     pub(package) im: u32,
     pub(package) idecl: u32,
     pub(package) n: u8,
@@ -1901,12 +1665,11 @@ pub(package) struct TtEnt {
     pub(package) lin: ConstLin,
 }
 
-// Whether child ref `r` of table entry `i` is absent or names an earlier entry.
 const fn tt_earlier(r: u32, i: usize) bool {
     return r == TT_NONE || r as usize < i;
 }
 
-/// Intern table entry `idx` (children first) into module `am`'s pool. `cache` keys (idx, am).
+/// Re-intern structural type table entry `idx` into module `am`'s pool, memoized in `cache`.
 pub(package) fn tt_id(p: &loader::Package, tab: &Vector<TtEnt>, cache: &mut Map<u64, u64>, idx: u32, am: ModuleId) TypeId {
     if idx == TT_NONE {
         return TYPE_NONE;
@@ -2010,7 +1773,6 @@ pub(package) fn tt_id(p: &loader::Package, tab: &Vector<TtEnt>, cache: &mut Map<
     return id;
 }
 
-// The id slots per event kind (see RK_*): each pairs a TypeId field with the field naming its pool.
 fn ev_tr(
     p: &loader::Package,
     r: &mut TtRec,
@@ -2050,12 +1812,10 @@ fn ev_tr(
     }
 }
 
-// A table ref an event carries: none, or an entry of the section's table.
 const fn tt_ref_ok(tab: &Vector<TtEnt>, r: u32) bool {
     return r == TT_NONE || r as usize < tab.len();
 }
 
-// Every table ref `ev_patch` rewrites is in range.
 const fn ev_refs_ok(tab: &Vector<TtEnt>, ev: &mbe::RecEv) bool {
     if (ev.kind == mbe::RK_GLUE || ev.kind == mbe::RK_STAT || ev.kind == mbe::RK_DYNTAB || ev.kind == mbe::RK_CA) && !tt_ref_ok(
         tab,
@@ -2086,8 +1846,8 @@ const fn ev_refs_ok(tab: &Vector<TtEnt>, ev: &mbe::RecEv) bool {
     return true;
 }
 
-/// Rewrite a decoded event's table refs back to live TypeIds interned into the consuming pools. False,
-/// with nothing rewritten, when a ref is outside the section's table: the section does not match.
+/// Rewrite decoded event `ev`'s type-table and declaration-table refs into live pool IDs.
+/// Returns `false` without mutating `ev` if any ref is out of bounds.
 pub(package) fn ev_patch(
     p: &loader::Package,
     tab: &Vector<TtEnt>,
@@ -2098,7 +1858,6 @@ pub(package) fn ev_patch(
     if !ev_refs_ok(tab, ev) {
         return false;
     }
-    // The nodes the declaration table names (`dref`).
     if ev.kind == mbe::RK_DEMAND || ev.kind == mbe::RK_STAT || ev.kind == mbe::RK_AGG || ev.kind == mbe::RK_CA {
         ev.c = dnode(dn, ev.c);
     } else if ev.kind == mbe::RK_BLK || ev.kind == mbe::RK_FNREF {
@@ -2131,7 +1890,6 @@ pub(package) fn ev_patch(
     return true;
 }
 
-// `xs` and `sat` are scratch reused across events.
 fn ser_ev_tr(
     p: &loader::Package,
     r: &mut TtRec,
@@ -2219,10 +1977,8 @@ extend<'a> Rd<'a> {
         self.at += n;
     }
 
-    /// Read the section's type table into `out`, then leave the cursor on the event count and end it at
-    /// the last event; false when the image is truncated or malformed. The writer puts children first,
-    /// so every child ref names an earlier entry: a self or forward ref (a cycle for `tt_id`) is
-    /// malformed.
+    /// Decode the section's structural type and declaration tables, leaving the cursor at the
+    /// event count. Rejects cyclic or forward type refs and truncated images by returning `false`.
     pub(package) fn read_table(
         self: &mut Self,
         p: &loader::Package,
@@ -2339,7 +2095,6 @@ extend<'a> Rd<'a> {
             }
             out.push(e);
         }
-        // The declaration table (`dref`): each entry as a node of this build, or the section does not hold.
         let ndt = self.r32() as usize;
         if !self.ok || ndt as u64 * 28 > (self.end - self.at) as u64 {
             return false;
@@ -2401,7 +2156,6 @@ extend<'a> Rd<'a> {
         return true;
     }
 
-    /// Read one journaled event into `ev` (its vectors are reused); false when the image is truncated.
     pub(package) fn read_ev(self: &mut Self, ev: &mut mbe::RecEv) bool {
         ev.kind = self.r8();
         ev.a = self.r32();
@@ -2433,8 +2187,6 @@ extend<'a> Rd<'a> {
 }
 
 extend Tuc {
-    /// The node of module `dm` an earlier build named by its owner's name key `key` and offset `off`
-    /// (`gitems::stable_ref`) in this build, NODE_NONE when no item has that key.
     pub(package) fn node_of(self: &Self, p: &loader::Package, dm: u32, key: u64, off: u32) NodeId {
         return switch self.items.get(&fnv_mix(key, dm)) {
             Some(it) => gitems::stable_node(p, *it, off),
@@ -2442,7 +2194,6 @@ extend Tuc {
         };
     }
 
-    /// A reader over module `m`'s section of the previous image; the caller checked `hit[m]`.
     pub(package) const fn open<'a>(self: &'a Self, m: usize) Rd<'a> {
         return Rd {
             sp: ast::str_bytes(&self.raw),
@@ -2452,9 +2203,7 @@ extend Tuc {
         };
     }
 
-    /// Append module `m`'s live section to the next image: the events `evs[from..]`, chunk texts read
-    /// from `bodies` (see `RK_CHUNK`), with every TypeId slot rewritten to an index of the section's
-    /// structural type table.
+    /// Serialize module `m`'s journaled events `evs[from..]` and dependency surface into `self.out`.
     pub(package) fn sec_rec(
         self: &mut Self,
         p: &loader::Package,
@@ -2468,11 +2217,10 @@ extend Tuc {
     ) {
         w64(&mut self.out, self.keys[m]);
         let at0 = self.out.len();
-        w32(&mut self.out, 0); // section length
+        w32(&mut self.out, 0);
         w32(&mut self.out, deps.len() as u32);
         for i in 0..deps.len() {
             let d = DefId { module: (deps[i] >> 32) as ModuleId, node: (deps[i] & 0xFFFFFFFF) as NodeId };
-            // By the callee's name key and offset (`gitems::stable_ref`), its id when no item owns it.
             let (it, off) = gitems::stable_ref(p, d.module, d.node);
             w32(&mut self.out, d.module);
             if it == loader::ITEM_NONE {
@@ -2484,8 +2232,6 @@ extend Tuc {
             }
             w64(&mut self.out, dep_hash(p, &self.sh, d));
         }
-        // The method names the emission looked up over every module's extends, each once, with what
-        // defines each (`msurf`).
         let mut names = Vector::<u64>::with_capacity(mlog.len() - mfrom);
         for i in mfrom..mlog.len() {
             names.push(mlog[i]);
@@ -2498,7 +2244,7 @@ extend Tuc {
             w64(&mut self.out, self.msurf.get(&names[i]).map(|x: &u64| *x).unwrap_or(0));
         }
         let at = self.out.len() - 4;
-        w32(&mut self.out, 0); // evb
+        w32(&mut self.out, 0);
         w32(&mut self.out, (evs.len() - from) as u32);
         self.tt.memo.clear();
         self.tt.tab.truncate(0);
@@ -2510,7 +2256,6 @@ extend Tuc {
         for i in from..evs.len() {
             let ev = evs.at(i);
             if ev.kind == mbe::RK_CHUNK && ev.s1.len() == 0 {
-                // Chunk text lives in the bodies buffer at record time (a/b are its bounds).
                 let o = &mut self.out;
                 o.push_byte(ev.kind);
                 w32(o, 0);
@@ -2535,22 +2280,19 @@ extend Tuc {
         p32(&mut self.out, at + 4, evb as u32);
     }
 
-    /// Carry a hit module's previous section into the next image byte for byte.
+    /// Copy hit module `m`'s verified section bytes verbatim from the previous image into `self.out`.
     pub(package) fn sec_keep(self: &mut Self, m: usize) {
         w64(&mut self.out, self.keys[m]);
         w32(&mut self.out, (self.soff[m] + self.slen[m] - self.doff[m]) as u32);
         self.out.push_str(self.raw.as_str().slice(self.doff[m] as usize, (self.soff[m] + self.slen[m]) as usize));
     }
 
-    /// A module with no cacheable section (it emits nothing, or its replay failed after a hit): an empty
-    /// payload never matches on load, so the next build re-emits it live.
+    /// Emit an unmatchable empty section placeholder for module `m` so the next build re-emits it live.
     pub(package) fn sec_void(self: &mut Self, m: usize) {
         w64(&mut self.out, self.keys[m] ^ 0x5555555555555555u64);
         w32(&mut self.out, 0);
     }
 }
-
-// ---- AST-normalized canonical hashing (comment-, whitespace-, and local-rename-invariant) ---------
 
 struct CanonHasher<'a> {
     a: *const Ast,
@@ -2739,7 +2481,6 @@ extend<'a> CanonHasher<'a> {
                 self.mix_tokens_of(a.at_const(wid).span);
             }
         }
-        // Parameters: hash mutability + type tokens + canonical local ordinal (NOT parameter spelling).
         self.hash_params_and_returns(fd.params, fd.returns);
         self.mix(fd.named_returns.len);
         for i in 0..fd.named_returns.len {
@@ -2754,7 +2495,6 @@ extend<'a> CanonHasher<'a> {
             if self.node_ok(fd.body) {
                 self.hash_node(fd.body, 0);
             } else {
-                // Body arena unloaded: fall back to comment/whitespace-invariant token hash of fn span.
                 self.mix_tokens_of(a.at_const(fn_node).span);
             }
         }
@@ -2806,7 +2546,6 @@ extend<'a> CanonHasher<'a> {
                 } else {
                     self.mix(0);
                 }
-                // Hash initializer BEFORE binding the new local so shadowing `let x = x + 1` sees outer x.
                 self.hash_node(ld.value, depth + 1);
                 if self.node_ok(ld.name) && a.at_const(ld.name).kind == NodeKind::NODE_PATTERN_TUPLE {
                     let ch = a.at_const(ld.name).as_data.pattern.children;
@@ -2983,7 +2722,6 @@ extend<'a> CanonHasher<'a> {
                 } else {
                     DefId { module: 0, node: NODE_NONE }
                 };
-                // Unit enum variants keep their spelling; pattern bindings take canonical ordinals.
                 let is_bind = d.node == id && d.module == a.module;
                 if is_bind {
                     self.bind_local(id);
@@ -3007,7 +2745,6 @@ extend<'a> CanonHasher<'a> {
                     self.mix_span_text(a.at_const(pd.name).as_data.name.text);
                 }
                 if pd.children.len == 0 {
-                    // Shorthand `S { x }`: field name was hashed above; also register binding ordinal.
                     self.bind_local(pd.name);
                 } else {
                     self.hash_list(pd.children, depth + 1);
@@ -3209,23 +2946,20 @@ extend<'a> CanonHasher<'a> {
     }
 }
 
-/// Comment-, whitespace-, and local/parameter-rename-invariant hash of function `fn_node` in `a`.
-/// When `include_body` is false, only the signature, attributes, generics, and contracts are hashed
-/// (signature early cutoff).
+/// Return a comment-, whitespace-, and local/parameter-rename-invariant hash of `fn_node`.
+/// When `include_body` is `false`, hashes only signature, attributes, generics, and contracts.
 pub(package) fn canon_ast_fn_hash(a: &Ast, src: str, fn_node: NodeId, include_body: bool) u64 {
     let mut ch = CanonHasher::new(a, src);
     ch.hash_fn(fn_node, include_body);
     return ch.h;
 }
 
-/// Comment-, whitespace-, and local/parameter-rename-invariant hash of a whole module AST.
 pub(package) fn canon_ast_module_hash(a: &Ast, src: str) u64 {
     let mut ch = CanonHasher::new(a, src);
     ch.hash_module_ast();
     return ch.h;
 }
 
-/// Canonical AST hash of function `fn_node` in module `m` of package `p`.
 pub(package) fn canon_fn_hash(p: &loader::Package, m: ModuleId, fn_node: NodeId, include_body: bool) u64 {
     if m as usize >= p.modules.len() || !p.modules[m as usize].has_ast {
         return 0;
@@ -3235,7 +2969,6 @@ pub(package) fn canon_fn_hash(p: &loader::Package, m: ModuleId, fn_node: NodeId,
     return canon_ast_fn_hash(a, src, fn_node, include_body);
 }
 
-/// Canonical AST hash of module `m` of package `p`.
 pub(package) fn canon_module_hash(p: &loader::Package, m: ModuleId) u64 {
     if m as usize >= p.modules.len() || !p.modules[m as usize].has_ast {
         return 0;
@@ -3245,8 +2978,8 @@ pub(package) fn canon_module_hash(p: &loader::Package, m: ModuleId) u64 {
     return canon_ast_module_hash(a, src);
 }
 
-/// Deterministic digest of all top-level custom-attributed items across the package, used to
-/// invalidate TU and proof caches of modules that call `Reflect::annotated` / `Reflect::annotated_fns`.
+/// Deterministic digest of all top-level custom-attributed items across `p` for invalidating
+/// `Reflect::annotated` / `Reflect::annotated_fns` callers.
 pub(package) fn ann_pkg_digest(p: &loader::Package) u64 {
     let nm = p.modules.len();
     let mut order = Vector::<usize>::new();
@@ -3297,9 +3030,8 @@ pub(package) fn ann_pkg_digest(p: &loader::Package) u64 {
     return h;
 }
 
-/// Comment- and whitespace-invariant hash of all non-function declarations and struct invariants in
-/// module `m` of package `p` (skips regular function bodies, which `prove_cached` hashes in parallel
-/// via canonical Core IR).
+/// Return a comment- and whitespace-invariant hash of non-function declarations and struct
+/// invariants in module `m` (excluding regular function bodies, hashed separately via Core IR).
 pub(package) fn canon_nonfn_module_hash(p: &loader::Package, m: ModuleId) u64 {
     if m as usize >= p.modules.len() || !p.modules[m as usize].has_ast {
         return 0;

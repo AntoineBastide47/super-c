@@ -1,18 +1,8 @@
-// The wasm32 code generator: one LIR body into one wasm function of the object (`wasmobj`).
-//
-// wasm has no registers: every scalar value is a local of its wasm type (i8, i16, i32 and pointers in i32
-// locals, zero-extended as the evaluator keeps them), constants and addresses rematerialize at each use,
-// and i128 and vector values live in frame memory but a vector of 4, 8 or 16 bytes with simd128
-// (`Package.vector`), which lives in the low bytes of a v128 local unless an instruction computes it lane by
-// lane (`vec_homes`). Values share a local (a frame home) when their live
-// ranges, in the analysis pass's layout positions (`codegen::live`), do not overlap; a block parameter's
-// range starts at its block and covers the edges into it, which write it (it takes an argument's local
-// when one is free), and a value whose range ends in its own block frees its local at its last use.
-//
-// The frame is on the linear stack below the imported global `__stack_pointer`: the call area (copies of
-// arguments, variadic buffers, results in memory) at its base, then the LIR slots, the entry's spills and
-// the homes of the memory values. Control flow is Ramsey's structured translation (`codegen::structure`),
-// run with an explicit task stack so a deep dominator tree does not deepen the compiler's own stack.
+// Wasm32 code generator: compiles LIR bodies and data into a `codegen::wasmobj` object.
+// Scalars live in Wasm locals (sub-32-bit values zero-extended); 4/8/16-byte vectors use v128 locals when
+// `simd128` is active, while i128 and larger vectors live on the linear stack below `__stack_pointer`.
+// Control flow uses Ramsey's structured translation (`codegen::structure`) on an explicit task stack,
+// followed by local-to-operand-stack folding (`stack_values`) and in-place local compaction (`drop_locals`).
 import lir::ir as *;
 import lir::verify as lver;
 import codegen::live as lv;
@@ -31,7 +21,6 @@ import target::intrin as intrin;
 import std::float as fl;
 import ast::ast as ast;
 
-// The local and home classes: the four scalar wasm types, then v128.
 const CL_I32: u32 = 0;
 const CL_I64: u32 = 1;
 const CL_F32: u32 = 2;
@@ -39,8 +28,6 @@ const CL_F64: u32 = 3;
 const CL_V128: u32 = 4;
 const CL_N: u32 = 5;
 
-// Label frames of the structured code: a block whose end the code of block `blk` follows, the loop
-// headed by block `blk`, an `if`.
 const LB_BLOCK: u8 = 0;
 const LB_LOOP: u8 = 1;
 const LB_IF: u8 = 2;
@@ -48,14 +35,11 @@ const LB_IF: u8 = 2;
 struct Label {
     pub(package) kind: u8,
     pub(package) blk: u32,
-    pub(package) at: u32, // the code byte of its block type
+    pub(package) at: u32,
 }
 
 extend Label as Copy {}
 
-// Tasks of the structured translation, run last pushed first: the code of a dominator-tree node; a node
-// inside blocks for its first `b` merge children; the end of the innermost label; an edge (its moves,
-// then a branch or the inlined target); the cases of a switch from case `b`.
 const TK_TREE: u8 = 0;
 const TK_WITHIN: u8 = 1;
 const TK_END: u8 = 2;
@@ -66,137 +50,124 @@ struct Task {
     pub(package) kind: u8,
     pub(package) a: u32,
     pub(package) b: u32,
-    pub(package) x: u32, // TK_SWITCH: the switch's block
+    pub(package) x: u32,
 }
 
 extend Task as Copy {}
 
-/// The code generator of one object.
 pub(package) struct Gen {
-    pub(package) err: String, // the first refusal, empty when every body compiled
+    pub(package) err: String, /// first refusal reason; empty when every compiled body succeeded
     pkg: *const Package,
     o: *mut wo::WObj,
     vregs: u32,
-    // ---- per body ----
     bp: *const Body,
     lv: lv::Live,
     sh: st::Shape,
     c: w::Code,
     rels: Vector<wo::WRel>,
-    rows: Vector<u64>, // with debug information, per change of location: its code byte << 32 | its `lines` index
-    body_at: u32, // where the body starts past the prologue
-    asm_code: bool, // the body holds assembled code, whose local accesses `Code::local` does not see
-    ret_end: u32, // the code byte past the last `return`
-    tail_end: u32, // the code byte past the last `return_call` / `return_call_indirect`
-    tail_ok: bool, // `@tail_call` body eligible for wasm tail calls
-    tail_ret: u32, // `O_RET` instruction already fused into a preceding tail call (NONE: none)
-    loop_end: u32, // the code byte past the last `end` that closed a loop
-    loop_at: u32, // that loop's block type byte
-    nxt: Vector<u32>, // `stack_values`: per local access, the next of its local (NONE: none)
-    last_of: Vector<u32>, // `stack_values`: per local, its access seen last
-    cuts: Vector<u64>, // `stack_values`: the code ranges it removes, start << 32 | end
-    /// `stack_order`: the writes (`Code.acc` indices) of the values the block's code so far leaves on the
-    /// operand stack for a later instruction, the last on top.
+    rows: Vector<u64>,
+    body_at: u32,
+    asm_code: bool,
+    ret_end: u32,
+    tail_end: u32,
+    tail_ok: bool,
+    tail_ret: u32,
+    loop_end: u32,
+    loop_at: u32,
+    nxt: Vector<u32>,
+    last_of: Vector<u32>,
+    cuts: Vector<u64>,
     pend: Vector<u32>,
-    /// `stack_order`: per value it keeps on the stack, its write's and its read's `Code.acc` indices and the
-    /// reader's first access.
     held: Vector<u32>,
-    is_held: Vector<bool>, // `stack_values`: per local access, whether `held` holds it
-    me: wa::WSig, // the body's own signature
-    cs: wa::WSig, // a call's
+    is_held: Vector<bool>,
+    me: wa::WSig,
+    cs: wa::WSig,
     enc: Vector<u8>,
-    nwp: u32, // the wasm parameters
-    locals: Vector<u8>, // the types of the locals past the parameters
-    local_of: Vector<u32>, // per value index, its local (NONE: rematerialized, in memory, or unused)
-    simd: bool, // vectors of up to 16 bytes compute in v128 values (`Cpu.vector`: simd128)
-    vreg: Vector<bool>, // per value index, a vector in a v128 local (`vec_homes`)
-    home: Vector<u32>, // per value index, the frame offset of a memory value (NONE: none)
-    remat: Vector<bool>, // per instruction
-    // The flag of an unsigned sum (`ovf`) the next instruction reads, computed there from the sum's and its
-    // first operand's locals: the sum's instruction, the two locals, whether 64-bit; NONE as the first.
+    nwp: u32,
+    locals: Vector<u8>,
+    local_of: Vector<u32>,
+    simd: bool,
+    vreg: Vector<bool>,
+    home: Vector<u32>,
+    remat: Vector<bool>,
     lazy: (u32, u32, u32, u32),
-    free: Vector<Vector<u32>>, // per class, the free locals
-    lref: Vector<u32>, // `assign`: per local, the values holding it
-    gone: Vector<bool>, // `assign`: per value index, whether its local or home is released
-    seen: Vector<u32>, // `dead_from`: per block, the walk that reached it
-    walk: u32, // `dead_from`: the walks so far
-    budget: u32, // `dead_from`: the instructions the body's walks may still read
+    free: Vector<Vector<u32>>,
+    lref: Vector<u32>,
+    gone: Vector<bool>,
+    seen: Vector<u32>,
+    walk: u32,
+    budget: u32,
     wstack: Vector<u32>,
     wsucc: Vector<u32>,
-    free_home: Vector<u64>, // size << 32 | offset of a free home
-    // Per value of the body at hand, whether a use reads more than whether it is 0 (`truth_only`); empty until
-    // the first question.
+    free_home: Vector<u64>,
     not_truth: Vector<bool>,
-    scratch: Vector<Vector<u32>>, // per class, the scratch locals (live within one instruction)
-    nscr: Vector<u32>, // per class, the scratch locals the current instruction took
-    fp: u32, // the frame base local, NONE without a frame
-    osp: u32, // the stack pointer at entry, for a frame aligned past 16 bytes (NONE: none)
+    scratch: Vector<Vector<u32>>,
+    nscr: Vector<u32>,
+    fp: u32,
+    osp: u32,
     frame: u32,
     falign: u32,
-    warm_area: u32, // the call area the blocks but the failure paths (`fails`) need
-    /// Per block, whether it is a failure path's: a rare block (`BLOCK_RARE`) that ends in a panic or a
-    /// trap, or whose every successor is a failure path's (`failing`).
+    warm_area: u32,
     fails: Vector<bool>,
-    /// Per block, whether it opens the failure paths' frame (`lazy_frame`): a failure-path block that a
-    /// block of no failure path jumps to. Empty: the prologue sets the frame up.
     cold_entry: Vector<bool>,
     slot_off: Vector<u32>,
-    pspill: Vector<u32>, // per entry parameter, the frame offset of its spill (NONE: none)
+    pspill: Vector<u32>,
     home_base: u32,
     home_top: u32,
-    va_local: u32, // the variadic buffer's pointer (NONE: not variadic)
-    sret_local: u32, // the result's prepended pointer (NONE: none)
-    res_slot: u32, // the frame offset of an aggregate result passed as one scalar (NONE)
-    res_local: [u32; 4], // wasm locals holding a non-escaping direct/P_MULTI aggregate result (NONE)
-    res_local_dirty: [u8; 4], // written byte mask per `res_local` lane in single-block bodies
-    res_local_n: u8, // active `res_local` count (0 = none)
-    res_local_ok: bool, // whether the aggregate result lives in `res_local` instead of `res_slot`
-    leaf_frame: bool, // frame with no calls: red-zone read of $__stack_pointer without global.set
-    shared_epilogue: bool, // multi-return framed body shares one epilogue via an outer block
-    ret_br_at: u32, // byte offset of the last `br 0` targeting the shared epilogue block (NONE)
-    v128_dummy: u32, // per-body shared dummy v128 local for single-source `i8x16.shuffle` (NONE)
-    col_on: bool, // `assign`: exact CFG multi-block interference coloring active
-    col_idx: Vector<u32>, // `assign`: per value index, its multi-block id in `0..col_n` (NONE)
-    col_adj: Vector<u64>, // `assign`: 4 x u64 interference bitmask per multi-block value
-    col_holders: Vector<u64>, // `assign`: 4 x u64 active multi-block holders per local
-    col_class: Vector<u8>, // `assign`: wasm class per local
-    col_ok: Vector<bool>, // `assign`: whether local is eligible for multi-block coloring reuse
-    canary: u32, // the frame offset of the stack canary above the LIR slots (NONE)
+    va_local: u32,
+    sret_local: u32,
+    res_slot: u32,
+    res_local: [u32; 4],
+    res_local_dirty: [u8; 4],
+    res_local_n: u8,
+    res_local_ok: bool,
+    leaf_frame: bool,
+    shared_epilogue: bool,
+    ret_br_at: u32,
+    v128_dummy: u32,
+    col_on: bool,
+    col_idx: Vector<u32>,
+    col_adj: Vector<u64>,
+    col_holders: Vector<u64>,
+    col_class: Vector<u8>,
+    col_ok: Vector<bool>,
+    canary: u32,
     labels: Vector<Label>,
-    brs: Vector<u64>, // per `br` in the code, its code byte << 32 | its depth
-    end_at: Vector<u32>, // per `end` of a label in the code, its code byte (ascending)
-    end_lb: Vector<Label>, // per `end_at`, the label it closes
+    brs: Vector<u64>,
+    end_at: Vector<u32>,
+    end_lb: Vector<Label>,
     tasks: Vector<Task>,
-    mk_at: Vector<u32>, // per block, its merge children's start in `mk` (ascending reverse postorder)
+    mk_at: Vector<u32>,
     mk: Vector<u32>,
-    osym: Vector<u32>, // per package symbol, its object symbol in this generator's object (NONE until used)
-    osym_used: Vector<u32>, // package symbols populated in `osym` for O(touched) `rebind` clear
-    pkg_mv: Vector<bool>, // fallback per-symbol `P_MULTI` flags when `pkg.wasm_mv` was not precomputed
-    itpl: Vector<str<'static>>, // per symbol of the body at hand, its intrinsic's instructions (`intrin::of_symbols`)
+    osym: Vector<u32>,
+    osym_used: Vector<u32>,
+    pkg_mv: Vector<bool>,
+    itpl: Vector<str<'static>>,
     sp_sym: u32,
     table_sym: u32,
-    local: bool, // the function compiling is a local copy
-    msg_sym: Map<String, u32>, // per C string text, its data symbol
-    msg_key: String, // `cstr`'s lookup key
+    local: bool,
+    msg_sym: Map<String, u32>,
+    msg_key: String,
     cstr_n: u32,
     uses: Vector<Value>,
     succ: Vector<u32>,
-    sw_tab: Vector<u32>, // a `br_table` switch's entries: per value less the lowest case, its case (n: the default)
-    sw_blk: Vector<u32>, // per case and the default, its block (NONE: an enclosing label)
-    sw_case: Vector<u32>, // per block, its case
+    sw_tab: Vector<u32>,
+    sw_blk: Vector<u32>,
+    sw_case: Vector<u32>,
     cg_verify: bool,
     vscratch: cgv::Scratch,
 }
 
+// Safety: `p` points to the active `Body` inside `Gen.pkg`, which outlives `func()`.
 const fn bref(p: *const Body) &'static Body {
     return unsafe &*p;
 }
 
+// Safety: `p` points to the caller-owned `WObj` bound via `new()`/`rebind()`, non-null and uniquely accessed.
 const fn oref(p: *mut wo::WObj) &'static mut wo::WObj {
     return unsafe &mut *p;
 }
 
-// The local class of wasm type `t`.
 const fn class_of(t: u8) u32 {
     if t == w::I64 {
         return CL_I64;
@@ -210,7 +181,6 @@ const fn class_of(t: u8) u32 {
     return ast::pick(t == w::V128, CL_V128, CL_I32);
 }
 
-// The mask of a narrow integer type's bits, 0 for a type of 32 bits or more.
 const fn narrow_mask(t: u8) u32 {
     if t == T_I8 {
         return 0xFF;
@@ -218,15 +188,13 @@ const fn narrow_mask(t: u8) u32 {
     return ast::pick(t == T_I16, 0xFFFF, 0);
 }
 
-/// Compute per-symbol eligibility for direct wasm multi-value returns (`P_MULTI`) once per package.
 pub(package) fn compute_pkg_mv(pkg: &Package, out: &mut Vector<bool>) {
     compute_pkg_mv_with(pkg, false, out);
 }
 
-/// Like `compute_pkg_mv`; when `thunks_done` is true (`native::prepare` already redirected every
-/// `O_SYMADDR` and data relocation through `win64::thunks(THUNK_WASM)`), every `place::sc_conv`
-/// function with a `P_MULTI` return uses multi-value returns deterministically across units and
-/// incremental replays.
+/// Compute per-symbol `P_MULTI` multi-value return eligibility.
+/// When `thunks_done` is true (`native::prepare` already redirected indirect calls through `THUNK_WASM`),
+/// every `place::sc_conv` `P_MULTI` function uses multi-value returns deterministically across units and replays.
 pub(package) fn compute_pkg_mv_with(pkg: &Package, thunks_done: bool, out: &mut Vector<bool>) {
     out.truncate(0);
     out.resize_default(pkg.syms.len());
@@ -257,8 +225,6 @@ pub(package) fn compute_pkg_mv_with(pkg: &Package, thunks_done: bool, out: &mut 
                 out[s] = true;
             }
         }
-        // A direct-called function from a replayed unit has neither `def` nor `sig` in this package;
-        // classify it from its call-site signature so callers match the defining unit's `P_MULTI` ABI.
         for bi in 0..pkg.bodies.len() {
             let cb = &pkg.bodies[bi];
             for j in 0..cb.insts.len() {
@@ -274,6 +240,8 @@ pub(package) fn compute_pkg_mv_with(pkg: &Package, thunks_done: bool, out: &mut 
                 if y.def != NONE || y.sig != NONE {
                     continue;
                 }
+                // External callee from a replayed unit has neither `def` nor `sig` here; classify from the call site
+                // so caller and defining unit agree on the `P_MULTI` ABI.
                 wa::classify_mv(cb, t.b, pkg.vec_regs, true, &mut dsg);
                 if dsg.ret.kind == wa::P_MULTI && !dsg.unknown {
                     out[ps] = true;
@@ -406,7 +374,7 @@ extend Gen {
         };
     }
 
-    /// Rebind this pooled generator to a new package and object while keeping allocated buffers.
+    /// Rebind this pooled generator to a new package and object, retaining allocated scratch buffers.
     pub(package) fn rebind(self: &mut Self, pkg: &Package, o: &mut wo::WObj) {
         self.err.clear();
         self.pkg = pkg;
@@ -453,6 +421,7 @@ extend Gen {
         return oref(self.o);
     }
 
+    // Safety: `self.pkg` points to the caller-owned `Package` bound via `new()`/`rebind()`.
     const fn p(self: &Self) &'static Package {
         return unsafe &*self.pkg;
     }
@@ -464,12 +433,10 @@ extend Gen {
         return false;
     }
 
-    // The value index of `v`.
     const fn vx(self: &Self, v: Value) u32 {
         return self.lv.vix(self.b(), v);
     }
 
-    // The LIR type of `v`.
     const fn vt(self: &Self, v: Value) u8 {
         if (v & VFLAG) != 0 {
             return T_I8;
@@ -477,14 +444,10 @@ extend Gen {
         return self.b().type_of(v);
     }
 
-    // ---- Object symbols ----
-
-    // The object symbol of body symbol `s`: a function or data (thread-locals are plain data: no threads).
     fn osym_of(self: &mut Self, s: u32) u32 {
         return self.pkg_osym(self.b().syms[s as usize]);
     }
 
-    // The object symbol of package symbol `ps`.
     fn pkg_osym(self: &mut Self, ps: u32) u32 {
         if self.osym.len() == 0 {
             fill(&mut self.osym, self.p().syms.len(), NONE);
@@ -499,9 +462,7 @@ extend Gen {
     fn pkg_osym_new(self: &mut Self, ps: u32) u32 {
         let y = self.p().syms[ps as usize];
         let nm0 = self.p().spell(y.name);
-        // `__sc_x_<name>` is a C library name's alias (a macro of a scoped extern header). The C entry
-        // `main` takes argc and argv (`cemit_main_wrapper`), which a wasm C compiler names
-        // `__main_argc_argv`: the name the entry point of `std::rt::libc` calls.
+        // Strip `__sc_x_` scoped-extern aliases and rename `main` to `__main_argc_argv` for `std::rt::libc`.
         let nm = if !self.p().defines(ps) && nm0.starts_with("__sc_x_") {
             nm0.slice(7, nm0.len())
         } else if y.kind == SK_FUNC && nm0 == "main" {
@@ -513,12 +474,10 @@ extend Gen {
         return self.obj().sym(nm, kind);
     }
 
-    // A relocation at the next byte of the code.
     fn reloc(self: &mut Self, kind: u8, sym: u32, addend: i32) {
         self.rels.push(wo::WRel { kind: kind, off: self.c.len(), sym: sym, addend: addend });
     }
 
-    // `global.get` (`set`: `global.set`) of the stack pointer.
     fn sp_access(self: &mut Self, set: bool) {
         if self.sp_sym == NONE {
             self.sp_sym = self.obj().sym("__stack_pointer", wo::K_GLOBAL);
@@ -528,7 +487,6 @@ extend Gen {
         self.c.uleb5(0);
     }
 
-    // `call` of object function symbol `k` of wasm type `ty`.
     fn call_sym(self: &mut Self, k: u32, ty: u32) {
         self.obj().import_type(k, ty);
         self.c.op(w::CALL);
@@ -544,7 +502,6 @@ extend Gen {
         self.c.uleb5(0);
     }
 
-    // `call` of runtime function `name` whose wasm type has parameters `ps` and results `rs`.
     fn call_rt(self: &mut Self, name: str, ps: []u8, rs: []u8) {
         self.enc.truncate(0);
         ob::uleb(&mut self.enc, ps.len() as u64);
@@ -556,9 +513,7 @@ extend Gen {
         self.call_sym(k, ty);
     }
 
-    // The data symbol of C string `text`, one per text.
     fn cstr(self: &mut Self, text: str) u32 {
-        // The key in a reused buffer: a text seen before allocates nothing.
         self.msg_key.clear();
         self.msg_key.push_byte(b's');
         self.msg_key.push_str(text);
@@ -585,7 +540,6 @@ extend Gen {
         return k;
     }
 
-    // Deduplicated 16-byte-aligned `.rodata` shuffle LUT for `SIMD_COMPRESS`/`SIMD_EXPAND` (`n <= 4`).
     fn ce_lut(self: &mut Self, comp: bool, n: u32, eb: u32) u32 {
         self.msg_key.clear();
         self.msg_key.format_into("l__sc_ce_{}_{}_{}", comp as u32, n, eb);
@@ -624,14 +578,11 @@ extend Gen {
         return k;
     }
 
-    // `i32.const` of the address of data symbol `k` plus `addend`.
     fn data_addr(self: &mut Self, k: u32, addend: i32) {
         self.c.op(w::I32_CONST);
         self.reloc(w::R_MEMORY_ADDR_SLEB, k, addend);
         self.c.sleb5(0);
     }
-
-    // ---- Scratch locals: live within one instruction ----
 
     fn tmp(self: &mut Self, t: u8) u32 {
         let k = class_of(t);
@@ -656,11 +607,8 @@ extend Gen {
     }
 }
 
-// ---- The body ----
-
 extend Gen {
-    /// Compile the body of package function symbol `s` into the object. False (with `err`) when the body
-    /// uses what the generator does not compile.
+    /// Compile package function `s` into the bound object; returns false with `self.err` set on unsupported IR.
     pub(package) fn func(self: &mut Self, s: u32, local: bool) bool {
         self.local = local;
         let ps = self.p().syms[s as usize];
@@ -670,13 +618,11 @@ extend Gen {
             return self.refuse("a data model whose pointers are not 32-bit");
         }
         intrin::of_symbols(self.p(), b, "wasm32", &mut self.itpl);
-        // A shift's count masked to the width is the shift's own (wasm shifts take the count modulo it).
         self.lv.fold_ops = lv::FOLD_FREE_ZEXT | lv::FOLD_CMP | lv::FOLD_SHAMT | lv::FOLD_SINC | lv::FOLD_WIDEN | lv::FOLD_SINK | ast::pick(
             self.simd,
             lv::FOLD_VSINK,
             0,
         );
-        // The structured code emits a rare block where reverse postorder puts it.
         self.lv.in_place = true;
         self.lv.run(b);
         self.sh.run(b, &self.lv);
@@ -729,8 +675,6 @@ extend Gen {
         self.remat.truncate(0);
         for k in 0..b.insts.len() {
             let op = b.insts[k].op;
-            // A wide constant that only vector shifts in v128 values read, as their count (`shift_count`: an
-            // immediate), is never made.
             let count = self.simd && op == O_WCONST && self.lv.uses[k] != 0;
             self.remat.push(
                 op == O_ICONST || op == O_FCONST || op == O_SYMADDR || op == O_SLOTADDR || op == O_RETADDR || count,
@@ -749,7 +693,6 @@ extend Gen {
                 }
             }
         }
-        // The wasm parameters: the result's pointer, the fixed parameters' values, the variadic buffer.
         wa::encode(&self.me, &mut self.enc);
         self.nwp = self.enc[0];
         self.vec_homes();
@@ -794,7 +737,6 @@ extend Gen {
         }
         self.body_at = self.c.bytes.len() as u32;
         self.tasks.push(Task { kind: TK_TREE, a: 0, b: 0, x: 0 });
-        // Each task emits code once; the tasks a node pushes are bounded by its edges and children.
         while self.tasks.len() != 0 {
             let tk = self.tasks.pop().unwrap();
             if !self.task(tk) {
@@ -811,9 +753,7 @@ extend Gen {
                 if self.brs.len() != 0 && (self.brs[self.brs.len() - 1] >> 32) as u32 == self.ret_br_at {
                     let _ = self.brs.pop();
                 }
-            } else if self.tail_end == self.c.len() {
-                // A final `return_call` / `return_call_indirect` already ends the block.
-            } else {
+            } else if self.tail_end == self.c.len() {} else {
                 self.c.op(w::UNREACHABLE);
             }
             self.end_at.push(self.c.len());
@@ -822,15 +762,11 @@ extend Gen {
             self.end_lb.push(l);
             self.epilogue();
         } else if self.ret_end == self.c.len() {
-            // A return that ends the code: the function's end returns the values. One that ends the outermost
-            // loop, which ends the code: the loop gives them (a branch to a loop carries no value), no return.
             let _ = self.c.bytes.pop();
             if self.c.ctl.len() != 0 && self.c.ctl[self.c.ctl.len() - 1] == self.c.len() {
                 let _ = self.c.ctl.pop();
             }
-        } else if self.tail_end == self.c.len() {
-            // A final `return_call` / `return_call_indirect` already ends the function.
-        } else if self.loop_end == self.c.len() && self.ret_end != NONE && self.ret_end + 1 == self.c.len() && self.labels.len() == 0 && (self.me.ret.kind != wa::P_MULTI || self.me.mret_n == 1) {
+        } else if self.tail_end == self.c.len() {} else if self.loop_end == self.c.len() && self.ret_end != NONE && self.ret_end + 1 == self.c.len() && self.labels.len() == 0 && (self.me.ret.kind != wa::P_MULTI || self.me.mret_n == 1) {
             let r = self.me.ret;
             self.c.bytes[self.loop_at as usize] = if r.kind == wa::P_DIRECT {
                 wa::wtype(r.ty)
@@ -853,9 +789,6 @@ extend Gen {
         return self.finish(s);
     }
 
-    // Exact backward bitmask liveness over the emitted structured Wasm CFG. Computes `live_after[i]` for
-    // each active access `i` (`alive.len() == 0 || alive[i]`). Returns false if the function exceeds the
-    // bitmask cap (`nl > 1024` or `m * nw > 65536`) so the caller falls back to `uncov`.
     fn wasm_cfg_liveness(self: &Self, alive: &Vector<bool>, nl: usize, live_after: &mut Vector<bool>) bool {
         let n = self.c.acc.len();
         let m = self.c.ctl.len();
@@ -1071,11 +1004,8 @@ extend Gen {
         return true;
     }
 
-    // The values an instruction or an edge writes to their local that the code reads at once (`local.set l`
-    // then `local.get l`, adjacent bytes: the read runs right after the write, and only then) stay on the
-    // operand stack. Exact backward CFG liveness (`wasm_cfg_liveness`) determines whether `l` is live after
-    // the read (or falls back to `uncov` past the bitmask cap); a second pass deletes adjacent self-copies
-    // and any `local.tee` / `local.set` whose local is dead on every reachable path.
+    // Fold `local.set`/`local.get` pairs onto the Wasm operand stack, elide fallthrough `br`s, and delete dead
+    // writes using exact backward CFG liveness (falling back to conservative `uncov` past the bitmask cap).
     fn stack_values(self: &mut Self) {
         let n = self.c.acc.len();
         self.cuts.truncate(0);
@@ -1086,7 +1016,6 @@ extend Gen {
         fill(&mut self.nxt, n, NONE);
         fill(&mut self.last_of, nl, NONE);
         let mut i = n;
-        // Each step visits one access, last first.
         while i > 0 {
             i -= 1;
             let l = (self.c.acc[i] & 0xFFFFFFFF) as usize;
@@ -1096,7 +1025,6 @@ extend Gen {
         let mut live_after = Vector::<bool>::new();
         let empty_alive = Vector::<bool>::new();
         let has_cfg = self.wasm_cfg_liveness(&empty_alive, nl, &mut live_after);
-        // Fallback when `nl > 1024` or CFG bitmask cap exceeded.
         let mut uncov = Vector::<bool>::new();
         if !has_cfg {
             uncov.resize_default(nl);
@@ -1119,7 +1047,6 @@ extend Gen {
                 prev[l] = q as u32;
             }
         }
-        // Stage 1a: held operands (`stack_order`).
         fill(&mut self.is_held, n, false);
         let mut h: usize = 0;
         while h < self.held.len() {
@@ -1158,7 +1085,6 @@ extend Gen {
                 self.cuts.push(at as u64 << 32 | (at + 1 + uleb_len(l)) as u64);
             }
         }
-        // Stage 1b: adjacent `local.set l; local.get l` (including scratch locals when `has_cfg`).
         let mut cq: usize = 0;
         for i in 0..n - 1 {
             let j = self.nxt[i];
@@ -1197,7 +1123,6 @@ extend Gen {
                 self.cuts.push(at as u64 << 32 | (jat + len) as u64);
             }
         }
-        // Compute surviving accesses after Stage 1.
         self.cuts.sort();
         let mut read = Vector::<bool>::with_capacity(nl);
         read.resize_default(nl);
@@ -1211,12 +1136,7 @@ extend Gen {
             let cut = r < self.cuts.len() && (self.cuts[r] >> 32) as u32 <= at;
             alive.push(!cut);
         }
-        // Stage 1c: post-cut adjacency cleanup over surviving accesses (bounded fixpoint):
-        // fuses any `local.set L; local.get L` that became adjacent after Stage 1a/1b cuts (or non-`VW_VALUE`
-        // pairs when `!has_cfg`) into `local.tee L`, and cuts any adjacent self-copy `local.get L; local.set L`.
         self.fuse_adj_locals(&mut alive, false, &live_after);
-        // Stage 2: exact CFG liveness on surviving accesses cuts every dead `local.tee` and turns every
-        // dead `local.set` into `drop`.
         let has_cfg2 = if has_cfg {
             self.wasm_cfg_liveness(&alive, nl, &mut live_after)
         } else {
@@ -1256,7 +1176,6 @@ extend Gen {
                 alive[i] = false;
             }
         }
-        // Stage 2b: fuse any `local.set L; local.get L` or self-copy made adjacent by Stage 2 dead-tee cuts.
         self.fuse_adj_locals(&mut alive, has_cfg2, &live_after);
         if self.cuts.len() == 0 {
             return;
@@ -1264,7 +1183,6 @@ extend Gen {
         if self.cuts.len() != ncut {
             self.cuts.sort();
         }
-        // The code without the cuts, which follow in order.
         let mut out: usize = 0;
         let mut q: usize = 0;
         let total = self.c.bytes.len();
@@ -1279,7 +1197,6 @@ extend Gen {
             out += 1;
         }
         self.c.bytes.truncate(out);
-        // The relocations and the rows in code order, each walk past the cuts before them.
         let mut cut = Cursor { q: 0, d: 0 };
         self.body_at = self.moved(&mut cut, self.body_at);
         cut = Cursor { q: 0, d: 0 };
@@ -1287,7 +1204,6 @@ extend Gen {
             let o = self.rels[r].off;
             self.rels.index_mut(r).off = self.moved(&mut cut, o);
         }
-        // Rows at one byte after the move: the last stands.
         cut = Cursor { q: 0, d: 0 };
         let mut m: usize = 0;
         for r in 0..self.rows.len() {
@@ -1302,9 +1218,8 @@ extend Gen {
         self.rows.truncate(m);
     }
 
-    // The locals that no access reads or writes once `stack_values` cut its accesses go; the others keep their
-    // order. Rewrites surviving indices in place using their original LEB byte width (valid Wasm because
-    // `to[l] <= l`), keeping code length, relocations, and line rows unchanged even past 128 locals.
+    // Remove locals left unused after `stack_values` and rewrite surviving indices in place using their original
+    // LEB width (valid because `to[l] <= l`), preserving code offsets, relocations, and line tables.
     fn drop_locals(self: &mut Self) {
         let nw = self.nwp as usize;
         let nl = nw + self.locals.len();
@@ -1315,14 +1230,12 @@ extend Gen {
         let mut used = Vector::<bool>::with_capacity(nl);
         used.resize_default(nl);
         let mut alive = Vector::<bool>::with_capacity(n);
-        // The accesses and the cuts in code order, neither cut overlapping another.
         let mut q: usize = 0;
         for i in 0..n {
             let at = (self.c.acc[i] >> 32) as u32;
             while q < self.cuts.len() && (self.cuts[q] & 0xFFFFFFFF) as u32 <= at {
                 q += 1;
             }
-            // A cut from the byte after the opcode leaves a `drop` (`stack_values`): no access either.
             let cut = q < self.cuts.len() && (self.cuts[q] >> 32) as u32 <= at + 1;
             alive.push(!cut);
             if !cut {
@@ -1366,8 +1279,6 @@ extend Gen {
         self.locals = kept;
     }
 
-    // Remove code byte `o`, the last instruction's but one: the control positions, relocations and line rows past
-    // it move back.
     fn cut_byte(self: &mut Self, o: u32) {
         let _ = self.c.bytes.remove(o as usize);
         let mut k: usize = 0;
@@ -1406,15 +1317,11 @@ extend Gen {
         }
     }
 
-    // `stack_values`' cuts of the `br`s that fall through: a `br d` the `end`s of its `d + 1` innermost labels
-    // follow at once, each of no block type, the last not a loop's, goes where the code after those ends
-    // runs. Each `br` looks at `d + 1` ends.
     fn dead_brs(self: &mut Self) {
         for q in 0..self.brs.len() {
             let p = (self.brs[q] >> 32) as u32;
             let d = self.brs[q] as u32;
             let at = p + 1 + uleb_len(d);
-            // The first `end` at `at`: a binary search.
             let mut lo: usize = 0;
             let mut hi = self.end_at.len();
             while lo < hi {
@@ -1439,7 +1346,6 @@ extend Gen {
         }
     }
 
-    // Whether every byte in `[a..b)` is covered by sorted `self.cuts` (so `a` and `b` are adjacent after cuts).
     const fn cuts_cover(self: &Self, a: u32, b: u32) bool {
         if a >= b {
             return a == b;
@@ -1470,8 +1376,6 @@ extend Gen {
         return pos >= b;
     }
 
-    // Fuse post-cut adjacent `local.set L; local.get L` -> `local.tee L` (or cut both when dead)
-    // and delete post-cut adjacent self-copies `local.get L; local.set L`.
     fn fuse_adj_locals(self: &mut Self, alive: &mut Vector<bool>, has_cfg: bool, live_after: &Vector<bool>) {
         let n = self.c.acc.len();
         for _pass in 0..4usize {
@@ -1504,7 +1408,6 @@ extend Gen {
                                     self.c.bytes[pat as usize] = w::LOCAL_TEE;
                                     self.cuts.push(iat as u64 << 32 | (iat + len) as u64);
                                     alive[i] = false;
-                                    // `p` (now `local.tee`) remains the last surviving access.
                                 }
                                 did = true;
                                 continue;
@@ -1549,10 +1452,7 @@ extend Gen {
         return lo < self.c.ctl.len() && self.c.ctl[lo] < b;
     }
 
-    // Code byte `o` past the cuts (`stack_values`), `o` at least the last one `at` saw: less the bytes cut
-    // before it; one inside a cut, at the cut's start.
     const fn moved(self: &Self, at: &mut Cursor, o: u32) u32 {
-        // Each step passes one cut.
         while at.q < self.cuts.len() && self.cuts[at.q] as u32 <= o {
             at.d += self.cuts[at.q] as u32 - (self.cuts[at.q] >> 32) as u32;
             at.q += 1;
@@ -1563,12 +1463,9 @@ extend Gen {
         return o - at.d;
     }
 
-    // The frame: the call area, the slots, the entry's spills; the homes follow (`assign`). False when a
-    // call passes an aggregate whose class is unknown.
     fn frame_layout(self: &mut Self) bool {
         let b = self.b();
         let mut area: u32 = 0;
-        // Per instruction, whether its block is a failure path's (`fails`).
         self.failing();
         let mut cold = Vector::<bool>::with_capacity(b.insts.len());
         cold.resize_default(b.insts.len());
@@ -1589,7 +1486,6 @@ extend Gen {
                 }
                 need = self.call_bytes(t);
             } else if t.op == O_JMP || t.op == O_BR || t.op == O_SWITCH {
-                // An edge passing several memory values goes through the area.
                 b.succ_edges(t, &mut self.succ);
                 for e in 0..self.succ.len() {
                     let mut n: u32 = 0;
@@ -1620,14 +1516,12 @@ extend Gen {
             let err = cgv::verify_slot_layout_with(b, &self.lv, slot_base, at, &self.slot_off, &mut self.vscratch);
             assert(err.len() == 0, err);
         }
-        // The canary between the slots and the frame memory above them.
         self.canary = NONE;
         if lver::protected(self.p().protect, b) {
             at = at + 3 & ~3u32;
             self.canary = at;
             at += 4;
         }
-        // The entry's spills: a parameter or result passed as one scalar of an aggregate.
         let np = b.pool[b.sig as usize];
         fill(&mut self.pspill, np as usize, NONE);
         for k in 0..np {
@@ -1654,8 +1548,6 @@ extend Gen {
         return true;
     }
 
-    // The call area bytes call `t` needs: copies of its memory values passed by reference, and its
-    // variadic buffer.
     const fn call_bytes(self: &Self, t: Inst) u32 {
         let b = self.b();
         let np = b.pool[t.b as usize];
@@ -1676,7 +1568,6 @@ extend Gen {
         return n;
     }
 
-    // Per block, its merge children in ascending reverse postorder.
     fn merge_kids(self: &mut Self) {
         let nb = self.b().blocks.len();
         fill(&mut self.mk_at, nb + 1, 0);
@@ -1694,13 +1585,10 @@ extend Gen {
     }
 }
 
-// log2 of power of two `n`.
 const fn log2u(n: u32) u32 {
     return n.trailing_zeros() as u32;
 }
 
-// i32.add .. i32.shr_s in the order of O_ADD .. O_ASHR (`lshr` before `ashr`); each i64 form is
-// `I64_ADD - I32_ADD` past its i32 one.
 const INT_OPS: [u8; 13] = [
     w::I32_ADD,
     w::I32_SUB,
@@ -1717,7 +1605,6 @@ const INT_OPS: [u8; 13] = [
     w::I32_SHR_S,
 ];
 
-// i32.eq .. i32.ge_u in the order of C_EQ .. C_UGE; each i64 form is `I64_EQ - I32_EQ` past its i32 one.
 const CMP_OPS: [u8; 10] = [
     w::I32_EQ,
     w::I32_NE,
@@ -1731,7 +1618,6 @@ const CMP_OPS: [u8; 10] = [
     w::I32_GE_U,
 ];
 
-// The f32 comparison of float condition `c`: C_OEQ, C_UNE, C_OLT, C_OLE, C_OGT, else C_OGE.
 const fn fcmp_op(c: u16) u8 {
     return if c == C_OEQ {
         w::F32_EQ
@@ -1748,30 +1634,23 @@ const fn fcmp_op(c: u16) u8 {
     };
 }
 
-// A walk over the cuts of `Gen::stack_values` in code order: the next cut, the bytes the ones before it cut.
 struct Cursor {
     q: usize,
     d: u32,
 }
 
-// The instructions the walks of `Gen::dead_from` may read per body, while it takes locals and again while it
-// emits the code.
 const WALK_BUDGET: u32 = 16384;
 
-// The marks `Gen::value_write` puts on a local access's opcode (`Code.acc_op`): the write of a value, of one
-// read; the opcode's bits.
+// Tag bits stored in bits 6–7 of `wasm::Code.acc_op` to mark value writes and single-use writes for `stack_values`.
 const VW_VALUE: u8 = 0x80;
 const VW_ONE: u8 = 0x40;
 const VW_OP: u8 = 0x3F;
 
-// At most PEND_MAX values wait on the operand stack (`Gen::stack_order`); the oldest leaves past them.
 const PEND_MAX: usize = 32;
 
-// The bytes of `x` as an unsigned LEB128.
 const fn uleb_len(x: u32) u32 {
     let mut n: u32 = 1;
     let mut y = x >> 7;
-    // Each step takes 7 bits.
     while y != 0 {
         n += 1;
         y >>= 7;
@@ -1779,7 +1658,6 @@ const fn uleb_len(x: u32) u32 {
     return n;
 }
 
-// Decode an unsigned LEB128 from `bytes` starting at `*p`, advancing `*p`.
 const fn read_uleb(bytes: &Vector<u8>, p: &mut usize) u32 {
     let mut v: u32 = 0;
     let mut sh: u32 = 0;
@@ -1795,8 +1673,6 @@ const fn read_uleb(bytes: &Vector<u8>, p: &mut usize) u32 {
     return v;
 }
 
-// Whether a line of a Wasm intrinsic template emits a control-flow or local instruction that
-// `Code::op` / `Code::local` would not observe if assembled as raw bytes.
 const fn wasm_ctl_or_local(line: str) bool {
     let s = line.trim();
     return s.starts_with("local.") || s.starts_with("block") || s.starts_with("loop") || s.starts_with("if") || s.starts_with(
@@ -1804,12 +1680,7 @@ const fn wasm_ctl_or_local(line: str) bool {
     ) || s.starts_with("end") || s.starts_with("br") || s.starts_with("return") || s.starts_with("unreachable");
 }
 
-// ---- Locals and homes ----
-
 extend Gen {
-    // Whether a single-scalar aggregate result (`me.ret.kind == P_DIRECT && me.ret.leaf`) is written only
-    // by plain `O_STORE` of `me.ret.ty` at offset 0 and never escapes, so it can live in `res_local`
-    // instead of linear-memory `res_slot`.
     const fn can_res_local(self: &Self) bool {
         let r = self.me.ret;
         let is_dir = r.kind == wa::P_DIRECT && r.leaf && !pl::in_mem(r.ty);
@@ -1880,9 +1751,6 @@ extend Gen {
         return true;
     }
 
-    // Build exact per-block CFG interference (`col_idx`, `col_adj`) for multi-block scalar values so
-    // `take()` can color non-interfering values into an existing local of the same wasm type without
-    // inserting any copies. Capped at 256 multi-block values and 512 blocks.
     fn build_color_graph(self: &mut Self, need: &Vector<bool>, one: &Vector<bool>) {
         self.col_on = false;
         let b = self.b();
@@ -1980,13 +1848,9 @@ extend Gen {
                 }
             }
         }
-        // Build symmetric interference matrix `col_adj[nm * 4]`.
         fill(&mut self.col_adj, nm * nw, 0);
-        // 1. Values co-live in `b_in[k]` or `b_out[k]`, plus values defined in block `k` vs `b_in[k]` and
-        //    vs each other (`b_def[k]`).
         for k in 0..nb {
             let base = k * nw;
-            // Co-live in `b_in[k]`.
             for w_i in 0..nw {
                 let mut m = b_in[base + w_i];
                 while m != 0 {
@@ -1998,7 +1862,6 @@ extend Gen {
                     }
                 }
             }
-            // Co-live in `b_out[k]`.
             for w_i in 0..nw {
                 let mut m = b_out[base + w_i];
                 while m != 0 {
@@ -2010,7 +1873,6 @@ extend Gen {
                     }
                 }
             }
-            // Values defined in block `k` interfere with each other and with `b_in[k]` / `b_out[k]`.
             for w_i in 0..nw {
                 let mut m = b_def[base + w_i];
                 while m != 0 {
@@ -2024,7 +1886,6 @@ extend Gen {
                 }
             }
         }
-        // 2. Block parameters interfere with values live-out of any predecessor edge and edge arguments.
         for k in 0..nb {
             let bk = b.blocks[k];
             let base = k * nw;
@@ -2058,7 +1919,6 @@ extend Gen {
                 }
             }
         }
-        // Symmetrize `col_adj` and clear self-bits.
         for a in 0..nm {
             self.col_adj[a * nw + (a >> 6)] &= ~(1u64 << (a & 63) as u64);
             for w_i in 0..nw {
@@ -2078,7 +1938,6 @@ extend Gen {
         self.col_on = true;
     }
 
-    // Ensure `col_holders`/`col_class`/`col_ok` cover local `l`.
     fn col_ensure(self: &mut Self, l: u32) {
         let need = l as usize + 1;
         while self.col_ok.len() < need {
@@ -2090,7 +1949,6 @@ extend Gen {
         }
     }
 
-    // Record that value `x` now holds local `l` (class `k`).
     fn col_bind(self: &mut Self, x: u32, l: u32, k: u8) {
         if !self.col_on {
             return;
@@ -2108,7 +1966,6 @@ extend Gen {
         self.col_holders[l as usize * 4 + (ci as usize >> 6)] |= 1u64 << (ci & 63) as u64;
     }
 
-    // Find an already-active local of class `k` whose current multi-block holders do not interfere with `x`.
     const fn col_find(self: &Self, x: u32, k: u8) u32 {
         if !self.col_on {
             return NONE;
@@ -2134,8 +1991,6 @@ extend Gen {
         return NONE;
     }
 
-    // The local or home of every value: the entry's parameters at their wasm parameters, the others in
-    // live-range order (see the file comment).
     fn assign(self: &mut Self) {
         let b = self.b();
         let n = self.lv.end.len();
@@ -2147,10 +2002,6 @@ extend Gen {
         self.walk = 0;
         self.budget = WALK_BUDGET;
         let npos = self.lv.order.len();
-        // Ranges: from the definition's position to `end` (`Live::ranges` widened a block parameter's end
-        // over the edges into it). A block parameter's range starts at its block: an edge writes it on its
-        // own path, past the branch, where no value its source's position holds lives on (that value would
-        // live in the target's position).
         let mut start = Vector::<u32>::new();
         let mut end = Vector::<u32>::new();
         fill(&mut start, n, NONE);
@@ -2163,12 +2014,9 @@ extend Gen {
             }
         }
         let ni = b.insts.len() as u32;
-        // The entry's parameters: where the convention passes them.
         self.entry_params();
         let e0 = ni + b.blocks[0].param_start;
         let e1 = e0 + b.pool[b.sig as usize];
-        // Which values need storage: a used result that does not rematerialize, a parameter. An entry
-        // parameter in its wasm parameter frees it past its range.
         let mut need = Vector::<bool>::new();
         need.resize_default(n);
         for x in 0..n {
@@ -2178,7 +2026,6 @@ extend Gen {
             if self.local_of[x] != NONE {
                 if x as u32 >= e0 && x as u32 < e1 {
                     if self.lv.uses[x] == 0 && self.lv.reads(x as u32) == 0 {
-                        // Dead entry parameter: free its wasm parameter local immediately for reuse.
                         self.gone[x] = true;
                         self.free.index_mut(class_of(self.wty(x as u32)) as usize).push(self.local_of[x]);
                     } else {
@@ -2189,7 +2036,6 @@ extend Gen {
                 continue;
             }
             if x < ni as usize {
-                // A memory result needs its home even unused: the instruction writes it.
                 let t = b.insts[x];
                 need[x] = t.ty != T_NONE && !self.remat[x] && !self.lv.pfold[x] && (self.lv.uses[x] != 0 || self.mem_x(
                     x as u32,
@@ -2198,9 +2044,6 @@ extend Gen {
                 need[x] = (self.lv.uses[x] != 0 || x < (ni + b.params.len() as u32) as usize) && !(self.res_local_ok && x as u32 == e1);
             }
         }
-        // A value whose range is one position is freed at its last use (`one`) when it is an instruction's
-        // result or an entry parameter in its wasm parameter that no edge writes; the others when the
-        // position past their range starts.
         let mut one = Vector::<bool>::new();
         one.resize_default(n);
         for x in 0..n {
@@ -2246,12 +2089,11 @@ extend Gen {
             if need[x] && !one[x] {
                 by_start[sf[start[x] as usize] as usize] = x as u32;
                 sf[start[x] as usize] += 1;
-                // Freed when position end + 1 starts.
                 by_end[ef[end[x] as usize + 1] as usize] = x as u32;
                 ef[end[x] as usize + 1] += 1;
             }
         }
-        let mut left = Vector::<u32>::new(); // per value, its uses left in its own block
+        let mut left = Vector::<u32>::new();
         fill(&mut left, n, 0);
         for q in 0..npos {
             for j in e_at[q]..e_at[q + 1] {
@@ -2269,12 +2111,10 @@ extend Gen {
             let k = self.lv.order[q];
             let blk = b.blocks[k as usize];
             for i in blk.start..blk.start + blk.len {
-                // A memory result takes its home before its operands free theirs: a lowering may write
-                // the result's lanes before it reads every operand lane (a gather's fallback lanes). So
-                // does a signed 32- or 64-bit sum or difference whose overflow flag is read: the flag reads
-                // the operands after the value is written (`ovf`).
                 let own = one[i as usize];
                 let ti = b.insts[i as usize];
+                // Memory results and signed 32/64-bit checked add/sub write their destination before all operand reads
+                // finish, so allocate their home/local before releasing operand storage.
                 let early = own && (self.mem_x(i) || (ti.op == O_ADDO || ti.op == O_SUBO) && ti.aux == OV_SIGNED && type_bits(
                     ti.ty,
                     4,
@@ -2309,10 +2149,6 @@ extend Gen {
         }
     }
 
-    // Instruction `i` of the block at position `q` takes the local of a block parameter `p` an edge out of
-    // the block passes it to, so that edge moves nothing (a loop's new value into its parameter's local):
-    // the first of at most 4 such parameters of its type that holds its local alone, whose range ends in
-    // the block and that nothing after `i` there reads (no edge passes it on). Whether it did.
     fn join_param(self: &mut Self, i: u32, q: u32) bool {
         if self.mem_x(i) {
             return false;
@@ -2321,7 +2157,6 @@ extend Gen {
         let bk = b.blocks[self.lv.order[q as usize] as usize];
         let ti = bk.start + bk.len - 1;
         let ni = b.insts.len() as u32;
-        // The candidates first: `take` reuses `succ`.
         let mut cand: [u32; 4] = [NONE; 4];
         let mut nc: usize = 0;
         b.succ_edges(b.insts[ti as usize], &mut self.succ);
@@ -2343,7 +2178,6 @@ extend Gen {
         return false;
     }
 
-    // `join_param` of instruction `i` to parameter `p`, the block at position `q` ending at instruction `ti`.
     fn join_to(self: &mut Self, i: u32, p: u32, q: u32, ti: u32) bool {
         let b = self.b();
         let k = self.lv.order[q as usize];
@@ -2351,7 +2185,6 @@ extend Gen {
         if self.wty(p) != self.wty(i) || self.lv.end[p as usize] != q {
             return false;
         }
-        // A parameter of this block that the position's start has not placed yet takes its local first.
         if self.local_of[p as usize] == NONE && self.lv.def_blk[p as usize] == k && !self.mem_x(p) {
             self.take(p);
         }
@@ -2363,7 +2196,6 @@ extend Gen {
             return false;
         }
         let pv = VPARAM | p - ni;
-        // A folded or moved value reads it where its reader is (`uses_at`).
         for j in i + 1..ti + 1 {
             self.lv.uses_at(b, j, &mut self.uses);
             for u in 0..self.uses.len() {
@@ -2378,7 +2210,6 @@ extend Gen {
         return true;
     }
 
-    // A local or home for value `x`.
     fn take(self: &mut Self, x: u32) {
         let t = self.xty(x);
         if self.mem_x(x) {
@@ -2415,10 +2246,6 @@ extend Gen {
         self.col_bind(x, l, k as u8);
     }
 
-    // For block parameter `x` (class `k`), the local of an argument an edge into its block passes it, so
-    // that edge moves nothing: a free one (off the free list), or the argument's own when no code the
-    // block reaches reads the argument (`dead_from`) and no other value holds it (another parameter of the
-    // block may have taken it), which both then hold. NONE when there is none.
     fn arg_local(self: &mut Self, x: u32, k: usize) u32 {
         let b = self.b();
         let ni = b.insts.len() as u32;
@@ -2440,8 +2267,6 @@ extend Gen {
                 }
                 let l = self.local_of[ax as usize];
                 if !self.gone[ax as usize] {
-                    // Only while the argument alone holds it: a parameter that took it already (an edge
-                    // passing one value to two parameters) lives on beside this one.
                     if self.lref[l as usize] == 1 && self.dead_from(tb, ax) {
                         return l;
                     }
@@ -2462,15 +2287,12 @@ extend Gen {
         return NONE;
     }
 
-    // Whether no code block `k` reaches (`k` too) reads value index `ax`. False past the body's walk
-    // budget.
     fn dead_from(self: &mut Self, k: u32, ax: u32) bool {
         let b = self.b();
         self.walk += 1;
         self.wstack.truncate(0);
         self.wstack.push(k);
         self.seen[k as usize] = self.walk;
-        // Each step reads one block, which the walk marks once; the budget bounds the instructions.
         while let Some(y) = self.wstack.pop() {
             let blk = b.blocks[y as usize];
             if blk.len > self.budget {
@@ -2498,7 +2320,6 @@ extend Gen {
         return true;
     }
 
-    // Value `x`'s local or home is free.
     fn release(self: &mut Self, x: u32) {
         if self.home[x as usize] != NONE {
             let sz = type_bytes(self.xty(x), 4) + 15 & ~15u32;
@@ -2528,18 +2349,15 @@ extend Gen {
         }
     }
 
-    // Whether value index `x` lives in frame memory: an i128, or a vector not in a v128 local.
     const fn mem_x(self: &Self, x: u32) bool {
         return pl::in_mem(self.xty(x)) && !self.vreg[x as usize];
     }
 
-    // Whether value `v` lives in frame memory (`mem_x`).
     const fn mem_v(self: &Self, v: Value) bool {
         let x = self.vx(v);
         return pl::in_mem(self.vt(v)) && (x == NONE || !self.vreg[x as usize]);
     }
 
-    // The wasm type of value index `x`'s local.
     const fn wty(self: &Self, x: u32) u8 {
         if self.vreg[x as usize] {
             return w::V128;
@@ -2547,13 +2365,10 @@ extend Gen {
         return wa::wtype(self.xty(x));
     }
 
-    // The LIR type of value index `x`.
     const fn xty(self: &Self, x: u32) u8 {
         return lv::xty(self.b(), x);
     }
 
-    // The entry block's parameters: a scalar passed as one wasm value is its wasm parameter's local; the
-    // others take homes (filled by the prologue) or are the frame address of their spill.
     const fn entry_params(self: &mut Self) {
         let b = self.b();
         let ni = b.insts.len() as u32;
@@ -2580,7 +2395,6 @@ extend Gen {
             } else if pa.kind == wa::P_I128 {
                 wp += 2;
             } else if pa.kind == wa::P_REF && (b.pool[(b.sig + 3 + k) as usize] & AGG) != 0 {
-                // An aggregate's address is the pointer.
                 self.local_of[x as usize] = wp;
                 wp += 1;
             } else if pa.kind != wa::P_SKIP {
@@ -2590,8 +2404,6 @@ extend Gen {
         if self.me.variadic {
             self.va_local = wp;
         }
-        // An aggregate result: the prepended pointer, or the spill slot (its address, a local the prologue
-        // sets).
         let rt = b.pool[b.sig as usize + 2];
         if (rt & AGG) != 0 && self.me.sret() {
             self.local_of[(ni + e0 + np) as usize] = 0;
@@ -2599,10 +2411,7 @@ extend Gen {
     }
 }
 
-// ---- The prologue and the epilogue ----
-
 extend Gen {
-    // The frame and the entry's parameters that do not arrive as their own wasm value.
     fn prologue(self: &mut Self) {
         let b = self.b();
         if self.res_local_ok {
@@ -2625,8 +2434,6 @@ extend Gen {
         self.shared_epilogue = false;
         self.ret_br_at = NONE;
         if needs_frame && self.lazy_frame() {
-            // The failure paths alone use the frame: each entry into them sets it up (`cold_entry`), and no
-            // return restores it.
             self.fp = self.new_local(w::I32);
         } else if needs_frame {
             self.fp = self.new_local(w::I32);
@@ -2679,8 +2486,6 @@ extend Gen {
             let pt = b.pool[(b.sig + 3 + k) as usize];
             let used = self.lv.uses[x as usize] != 0;
             if pa.kind == wa::P_DIRECT && !pa.leaf {
-                // A narrow signed integer: zero-extended, as every value of its type (the caller extends an
-                // unsigned one so already, as the C convention has it).
                 let m = narrow_mask(pa.ty);
                 if m != 0 && used && pa.sext {
                     self.c.local(w::LOCAL_GET, wp);
@@ -2690,7 +2495,6 @@ extend Gen {
                 }
                 wp += 1;
             } else if pa.kind == wa::P_DIRECT {
-                // An aggregate's one scalar: spilled, the value its spill's address.
                 let off = self.pspill[k as usize];
                 self.c.local(w::LOCAL_GET, self.fp);
                 self.c.local(w::LOCAL_GET, wp);
@@ -2703,7 +2507,6 @@ extend Gen {
                 }
                 wp += 1;
             } else if pa.kind == wa::P_I128 && pa.leaf {
-                // An aggregate of one i128: its halves spilled, the value its spill's address.
                 let off = self.pspill[k as usize];
                 for h in 0..2u32 {
                     self.c.local(w::LOCAL_GET, self.fp);
@@ -2738,7 +2541,6 @@ extend Gen {
                 }
                 wp += 1;
             } else if pa.kind == wa::P_REF && (pt & AGG) == 0 {
-                // A memory value passed by reference: its bytes into its home.
                 if self.home[x as usize] != NONE {
                     let h = self.home[x as usize];
                     self.copy_mem(self.fp, h, wp, 0, type_bytes(pa.ty, 4));
@@ -2748,7 +2550,6 @@ extend Gen {
                 wp += 1;
             }
         }
-        // An aggregate result in a spill: its address is the result parameter's value.
         let rt = b.pool[b.sig as usize + 2];
         let rx = (ni + e0 + np) as usize;
         if (rt & AGG) != 0 && self.res_slot != NONE && self.local_of[rx] != NONE {
@@ -2759,8 +2560,6 @@ extend Gen {
         }
     }
 
-    // `fails`: the rare blocks that end in a panic or a trap, then those whose successors all fail, in rounds
-    // (at most one per block).
     fn failing(self: &mut Self) {
         let b = self.b();
         let n = b.blocks.len();
@@ -2793,9 +2592,6 @@ extend Gen {
         }
     }
 
-    // Whether only the failure paths (`fails`, which do not return nor lead back) use the frame: no
-    // canary, over-aligned frame, entry spill, result slot or variadic buffer, no parameter home, and every
-    // home, read of a slot's address and call area need in a failure path's block. Sets `cold_entry` when so.
     fn lazy_frame(self: &mut Self) bool {
         let b = self.b();
         if self.canary != NONE || self.falign > 16 || self.res_slot != NONE || self.warm_area != 0 || self.me.variadic || self.fails[0] {
@@ -2828,7 +2624,6 @@ extend Gen {
                 if self.home[i as usize] != NONE {
                     return false;
                 }
-                // A slot's address is made where it is read (`remat`): no read of one here.
                 let us = self.lv.uses_of(i);
                 for q in 0..us.len() {
                     let u = us[q];
@@ -2851,7 +2646,6 @@ extend Gen {
         return true;
     }
 
-    // The frame of a failure path (`lazy_frame`): the stack pointer less the frame, the frame base.
     fn open_frame(self: &mut Self) {
         self.sp_access(false);
         self.c.i32_const(self.frame as i32);
@@ -2860,15 +2654,12 @@ extend Gen {
         self.sp_access(true);
     }
 
-    // The value of `__stack_chk_guard` on the operand stack.
     fn guard(self: &mut Self) {
         let k = self.obj().sym("__stack_chk_guard", wo::K_DATA);
         self.data_addr(k, 0);
         self.load_op(T_I32, 0);
     }
 
-    // Check the canary, then restore the stack pointer before a return: on a mismatch
-    // `__stack_chk_fail`, which does not return.
     fn epilogue(self: &mut Self) {
         if self.fp == NONE || self.cold_entry.len() != 0 || self.leaf_frame {
             return;
@@ -2894,7 +2685,6 @@ extend Gen {
         self.sp_access(true);
     }
 
-    // Define function symbol `s` with the code.
     fn finish(self: &mut Self, s: u32) bool {
         let ps = self.p().syms[s as usize];
         let k = self.pkg_osym(s);
@@ -2921,7 +2711,6 @@ extend Gen {
             lines: Vector::<ob::OLine>::with_capacity(self.rows.len()),
             body: self.body_at,
         };
-        // The rows, the first from the function's start: the prologue takes its location.
         for q in 0..self.rows.len() {
             let l = self.b().lines[(self.rows[q] & 0xFFFFFFFF) as usize];
             let off = if q == 0 {
@@ -2939,10 +2728,7 @@ extend Gen {
     }
 }
 
-// ---- Values ----
-
 extend Gen {
-    // Push scalar value `v`.
     fn get(self: &mut Self, v: Value) {
         if (v & VFLAG) != 0 && (v & VPARAM) == 0 && (v & ~VFLAG) == self.lazy.0 {
             let (i, x, xa, xb) = self.lazy;
@@ -2955,16 +2741,11 @@ extend Gen {
             self.remat_value(v);
             return;
         }
-        // A comparison only conditions read (`lv::FOLD_CMP`); a zero extension or a truncation the locals
-        // hold so already, a 64-bit value's truncation its low word (`lv::FOLD_FREE_ZEXT`); an extension to
-        // 64 bits at its use (`lv::FOLD_WIDEN`).
         if (v & (VPARAM | VFLAG)) == 0 && self.lv.pfold[v as usize] {
             let t = self.b().insts[v as usize];
             if t.op == O_ICMP {
-                // A condition's truth, or a moved comparison's 0 or 1 (`lv::FOLD_SINK`).
                 self.cmp_push(t, t.aux, !self.lv.sunk[v as usize]);
             } else if self.lv.sunk[v as usize] {
-                // A value its reader computes where it reads it (`lv::FOLD_SINK`).
                 if is_vec(t.ty) {
                     assert(self.vreg[v as usize], "wasmgen: a moved vector in memory");
                     if t.op == O_LOAD {
@@ -2984,7 +2765,6 @@ extend Gen {
                     self.int_push(t);
                 }
             } else if t.ty != T_I64 || t.op != O_ZEXT && t.op != O_SEXT || !self.ext_load_push(t) {
-                // An extension of a moved narrow load is one extending load (`ext_load_push`).
                 self.get(t.a);
                 if t.ty == T_I64 && (t.op == O_ZEXT || t.op == O_SEXT) {
                     self.c.op(ast::pick(t.op == O_ZEXT, w::I64_EXTEND_I32_U, w::I64_EXTEND_I32_S));
@@ -3008,7 +2788,6 @@ extend Gen {
         self.c.local(w::LOCAL_GET, l);
     }
 
-    // Push the value of rematerialized instruction `i`.
     fn remat_value(self: &mut Self, i: u32) {
         let t = self.b().insts[i as usize];
         let op = t.op;
@@ -3047,14 +2826,10 @@ extend Gen {
                 self.c.op(w::I32_ADD);
             }
         } else {
-            // O_RETADDR: wasm walks no frames; C's value is null.
             self.c.i32_const(0);
         }
     }
 
-    // Function object symbol `k` (package symbol `ps`) whose address is taken: an import needs its type,
-    // from its body when the package defines it, else from the signature the lowering recorded
-    // (`Sym.sig`), else from a call of it anywhere in the package.
     fn fn_type_known(self: &mut Self, ps: u32, k: u32) {
         if self.obj().syms[k as usize].ty != wo::NONE {
             return;
@@ -3072,7 +2847,6 @@ extend Gen {
             wa::classify(db, db.sig, self.vregs, &mut sg);
             found = true;
         } else {
-            // Bounded by the package's instructions.
             for bi in 0..p.bodies.len() {
                 let cb = &p.bodies[bi];
                 for j in 0..cb.insts.len() {
@@ -3098,7 +2872,6 @@ extend Gen {
         self.obj().import_type(k, ty);
     }
 
-    // Pop the stack into instruction `i`'s local; drop it when the result has none.
     fn put(self: &mut Self, i: u32) {
         let l = self.local_of[i as usize];
         if l == NONE {
@@ -3109,14 +2882,11 @@ extend Gen {
         self.value_write(self.vx(i));
     }
 
-    // The last local access, a `local.set` of value index `x`: marked for `stack_values` (VW_VALUE, and
-    // VW_ONE when one instruction or edge reads it, which no loop keeps).
     const fn value_write(self: &mut Self, x: u32) {
         let n = self.c.acc_op.len();
         self.c.acc_op[n - 1] = w::LOCAL_SET | VW_VALUE | ast::pick(self.lv.reads(x) == 1, VW_ONE, 0);
     }
 
-    // The frame offset of memory value `v`.
     fn mhome(self: &mut Self, v: Value) u32 {
         let x = self.vx(v);
         let h = if x == NONE {
@@ -3131,7 +2901,6 @@ extend Gen {
         return h;
     }
 
-    // Push the address of memory value `v`.
     fn maddr(self: &mut Self, v: Value) {
         let h = self.mhome(v);
         self.c.local(w::LOCAL_GET, self.fp);
@@ -3141,19 +2910,16 @@ extend Gen {
         }
     }
 
-    // Push the i64 word `k` of memory value `v`.
     fn mword(self: &mut Self, v: Value, k: u32) {
         let h = self.mhome(v);
         self.c.local(w::LOCAL_GET, self.fp);
         self.load_op(T_I64, h + 8 * k);
     }
 
-    // A load of LIR scalar type `t` at offset `off` of the address on the stack (natural alignment).
     fn load_op(self: &mut Self, t: u8, off: u32) {
         self.load_al(t, off, 15);
     }
 
-    // A load whose alignment claims at most 2^`al` bytes.
     fn load_al(self: &mut Self, t: u8, off: u32, al: u32) {
         let (op, nat) = if t == T_I8 {
             (w::I32_LOAD8_U, 0u32)
@@ -3172,7 +2938,6 @@ extend Gen {
         self.c.memarg(ast::pick(al < nat, al, nat), off);
     }
 
-    // A store of LIR scalar type `t` at offset `off` of the address under the value on the stack.
     fn store_op(self: &mut Self, t: u8, off: u32) {
         self.store_al(t, off, 15);
     }
@@ -3195,7 +2960,6 @@ extend Gen {
         self.c.memarg(ast::pick(al < nat, al, nat), off);
     }
 
-    // Copy `n` bytes from `sl + soff` to `dl + doff` (both locals holding addresses).
     fn copy_chunk_load(self: &mut Self, kind: u8, off: u32) {
         if kind == T_NONE {
             self.sop(w::V128_LOAD);
@@ -3218,8 +2982,6 @@ extend Gen {
         self.copy_mem_ex(dl, doff, sl, soff, n, false);
     }
 
-    // Copy `n` bytes from `sl + soff` to `dl + doff` using SIMD128/scalar chunks with overlapping tails.
-    // When `overlap` is true, loads every chunk onto the Wasm value stack before any store (exact memmove).
     fn copy_mem_ex(self: &mut Self, dl: u32, doff: u32, sl: u32, soff: u32, n: u32, overlap: bool) {
         if n == 0 {
             return;
@@ -3297,8 +3059,6 @@ extend Gen {
         }
     }
 
-    // Address `v` as `(local, offset)`: folds a stack slot's frame offset without a scratch local when
-    // `so + n` stays in unsigned 32-bit memarg range.
     fn mem_base(self: &mut Self, v: Value, n: u32) (u32, u32) {
         let mut so: u32 = 0;
         if self.slot_addr_of(v, 0, &mut so) && so <= 0xFFFFFFFFu32 - n {
@@ -3310,8 +3070,6 @@ extend Gen {
         return (l, 0);
     }
 
-    // Fill `n` bytes at `dl + doff` with `byte`, using `v128.store` (when SIMD128 is enabled) or `i64.store`
-    // and overlapping tail stores to avoid `memory.fill` hostcalls on small constant sizes.
     fn fill_mem(self: &mut Self, dl: u32, doff: u32, byte: Value, n: u32) {
         if n == 0 {
             return;
@@ -3478,7 +3236,6 @@ extend Gen {
         }
     }
 
-    // Narrow integer of type `t` on the stack (zero-extended in i32): sign-extended to 32 bits.
     fn sx(self: &mut Self, t: u8) {
         if t == T_I8 {
             self.c.op(w::I32_EXTEND8_S);
@@ -3487,7 +3244,6 @@ extend Gen {
         }
     }
 
-    // An i32 on the stack truncated to narrow type `t`'s bits.
     fn canon(self: &mut Self, t: u8) {
         let m = narrow_mask(t);
         if m != 0 {
@@ -3496,7 +3252,6 @@ extend Gen {
         }
     }
 
-    // Push value `v` sign-extended when `signed` and narrow.
     fn get_ext(self: &mut Self, v: Value, signed: bool) {
         self.get(v);
         if signed {
@@ -3506,10 +3261,7 @@ extend Gen {
     }
 }
 
-// ---- Instructions ----
-
 extend Gen {
-    // Compile non-terminator instruction `i`.
     fn inst(self: &mut Self, i: u32) bool {
         let b = self.b();
         let t = b.insts[i as usize];
@@ -3543,7 +3295,6 @@ extend Gen {
             return true;
         }
         if op == O_VEXTRACT {
-            // The lane's load from the vector's home; an integer narrowed to its i32 local.
             self.ld_lane(t.a, t.aux, t.ty, false, false);
             if !is_float(t.ty) && wa::wtype(t.ty) == w::I32 {
                 self.c.op(w::I32_WRAP_I64);
@@ -3555,7 +3306,6 @@ extend Gen {
             return self.vector(i, t);
         }
         if op == O_HTOF || op == O_FTOH {
-            // wasm32 converts no binary16 value (`Package.half` is HALF_NONE there).
             return self.refuse("a binary16 conversion");
         }
         if op >= O_ADD && op <= O_NOT {
@@ -3587,7 +3337,6 @@ extend Gen {
             return self.mulhu(i, t);
         }
         if op == O_FMA {
-            // wasm has no scalar fused multiply-add: the C library's, which rounds once.
             self.get(t.a);
             self.get(t.b);
             self.get(t.c);
@@ -3625,8 +3374,6 @@ extend Gen {
             return true;
         }
         if op == O_SYS {
-            // wasm has no spin instruction; the barriers emit nothing. Its other operations are other
-            // processors'.
             if t.aux == SYS_SPIN || t.aux == SYS_BARRIER || t.aux == SYS_KEEP || sys_is_prefetch(t.aux) || t.aux == SYS_SFENCE {
                 return true;
             }
@@ -3650,7 +3397,6 @@ extend Gen {
                 }
                 return true;
             }
-            // The bulk memory forms (`memory.copy` takes overlapping regions as memmove does), on memory 0.
             self.get(t.a);
             self.get(t.b);
             self.get(t.c);
@@ -3690,7 +3436,6 @@ extend Gen {
         return self.refuse("an instruction the wasm generator does not compile");
     }
 
-    // Scalar float operation `t` (O_FADD .. O_FNEG, O_FSQRT) onto the stack.
     fn float_push(self: &mut Self, t: Inst) {
         let op = t.op;
         let d = t.ty == T_F64;
@@ -3708,7 +3453,6 @@ extend Gen {
         }
     }
 
-    // Pointer sum `t` onto the stack: the base, the index times its scale, the offset.
     fn ptradd_push(self: &mut Self, t: Inst) {
         self.get(t.a);
         if t.b != VNONE {
@@ -3752,7 +3496,6 @@ extend Gen {
                 self.c.op(w::I32_XOR);
             }
         } else {
-            // A commutative operation reads first the operand that keeps more values on the stack.
             let comm = op == O_ADD || op == O_MUL || op >= O_AND && op <= O_XOR;
             let swap = comm && self.swap_reads(t.a, t.b);
             self.get_ext(ast::pick(swap, t.b, t.a), signed);
@@ -3777,8 +3520,6 @@ extend Gen {
         }
     }
 
-    // The high half of a product (`O_MULHU`, `O_MULHS`): up to 32 bits, the extended operands' 64-bit
-    // product shifted down; 64 bits, `mulh64` of the operands.
     fn mulhu(self: &mut Self, i: u32, t: Inst) bool {
         let sgn = t.op == O_MULHS;
         if t.ty != T_I64 {
@@ -3792,14 +3533,12 @@ extend Gen {
             self.c.i64_const(bits);
             self.c.op(ast::pick(sgn, w::I64_SHR_S, w::I64_SHR_U));
             self.c.op(w::I32_WRAP_I64);
-            // A signed narrow result back to its bits zero-extended, as every value of its type.
             if sgn {
                 self.canon(t.ty);
             }
             self.put(i);
             return true;
         }
-        // A signed one reads the operands again (their signs): in locals, their own when they have them.
         let la = self.plain_local(t.a);
         let lb = self.plain_local(t.b);
         if sgn {
@@ -3813,10 +3552,6 @@ extend Gen {
         return true;
     }
 
-    // Push the high 64 bits of the product of i64 locals `x` and `y` (signed `sgn`; NONE: values `va` and
-    // `vb`, read once), from the four products of their 32-bit halves (wasm has no wider multiply): high =
-    // ah * bh + (ah * bl >> 32) + (cross >> 32), cross = (al * bl >> 32) + (ah * bl & m) + al * bh, less for a
-    // signed one each operand where the other is negative.
     fn mulh64(self: &mut Self, sgn: bool, x: u32, y: u32, va: Value, vb: Value) {
         let al = self.tmp(w::I64);
         let ah = self.tmp(w::I64);
@@ -3831,12 +3566,10 @@ extend Gen {
             self.get(vb);
         }
         self.halves(y, bl, bh);
-        // hl = ah * bl
         self.c.local(w::LOCAL_GET, ah);
         self.c.local(w::LOCAL_GET, bl);
         self.c.op(w::I64_MUL);
         self.c.local(w::LOCAL_SET, hl);
-        // ah * bh + (hl >> 32)
         self.c.local(w::LOCAL_GET, ah);
         self.c.local(w::LOCAL_GET, bh);
         self.c.op(w::I64_MUL);
@@ -3844,7 +3577,6 @@ extend Gen {
         self.c.i64_const(32);
         self.c.op(w::I64_SHR_U);
         self.c.op(w::I64_ADD);
-        // cross = (al * bl >> 32) + (hl & m) + al * bh, then its high half
         self.c.local(w::LOCAL_GET, al);
         self.c.local(w::LOCAL_GET, bl);
         self.c.op(w::I64_MUL);
@@ -3878,8 +3610,6 @@ extend Gen {
         }
     }
 
-    // The high halves of the products of each pair of lanes of vectors `t.a` and `t.b` (`O_MULHU`,
-    // `O_MULHS`): lanes below 8 bytes as the extended lanes' product shifted down, 8-byte ones by `mulh64`.
     fn vec_mulh(self: &mut Self, i: u32, t: Inst) {
         let sgn = t.op == O_MULHS;
         let lt = lane_type(t.ty);
@@ -3904,9 +3634,7 @@ extend Gen {
         }
     }
 
-    // The 32-bit halves of i64 local `v` (NONE: the value on the stack) into locals `lo` and `hi`.
     fn halves(self: &mut Self, v: u32, lo: u32, hi: u32) {
-        // From local `v`, read twice; else from the stack, through `lo`.
         let src = if v != NONE {
             self.c.local(w::LOCAL_GET, v);
             v
@@ -3923,11 +3651,7 @@ extend Gen {
         self.c.local(w::LOCAL_SET, lo);
     }
 
-    // The bytes of `t.a` reversed (`O_BSWAP`; wasm has no instruction for it). 32 bits: the even bytes rotated
-    // right by 8 or the value rotated right by 24, each kept to its bytes `0x00FF00FF` (LLVM's form); 16: the
-    // two bytes swapped; 64: bytes, then halves of 32 bits swapped in pairs, then the words rotated.
     fn byte_swap(self: &mut Self, i: u32, t: Inst) bool {
-        // The operand's own local, when it has one, serves as the copy the two halves read.
         let own = self.plain_local(t.a);
         if t.ty == T_I16 {
             let x = self.copy_of(t.a, own);
@@ -3976,7 +3700,6 @@ extend Gen {
         return true;
     }
 
-    // Bit count `t` onto the stack.
     fn count_push(self: &mut Self, t: Inst) {
         let ty = t.ty;
         let bits = type_bits(ty, 4);
@@ -4003,7 +3726,6 @@ extend Gen {
         }
     }
 
-    // 64-bit value `v` in a local: its own (`own`, from `plain_local`), else a scratch one it is written to.
     fn local_for(self: &mut Self, v: Value, own: u32) u32 {
         if own != NONE {
             return own;
@@ -4014,8 +3736,6 @@ extend Gen {
         return x;
     }
 
-    // 32-bit value `v` on the stack and a local holding it: its own (`own`, from `plain_local`), else a
-    // scratch one it is written to.
     fn copy_of(self: &mut Self, v: Value, own: u32) u32 {
         self.get(v);
         if own != NONE {
@@ -4026,7 +3746,6 @@ extend Gen {
         return x;
     }
 
-    // The local `get` reads value `v` from, NONE when it makes it otherwise (a constant, a fold) or has none.
     const fn plain_local(self: &Self, v: Value) u32 {
         if v == VNONE || (v & VFLAG) != 0 || (v & VPARAM) == 0 && (self.remat[v as usize] || self.lv.pfold[v as usize]) {
             return NONE;
@@ -4039,7 +3758,6 @@ extend Gen {
         };
     }
 
-    // A checked operation: its wrapped value and its flag (1 when the exact result does not fit).
     fn ovf(self: &mut Self, i: u32, t: Inst) bool {
         let ty = t.ty;
         let op = t.op;
@@ -4055,9 +3773,7 @@ extend Gen {
         }
         let wide = ty == T_I64;
         let bits = type_bits(ty, 4);
-        // An i32 product is exact in 64 bits.
         let big = op == O_MULO && bits == 32;
-        // Fast path: overflow flag is unused, so emit the plain wrapped operation with zero scratch locals.
         if fl == NONE {
             if self.local_of[i as usize] == NONE {
                 return true;
@@ -4085,7 +3801,6 @@ extend Gen {
         }
         let wt = ast::pick(wide || big, w::I64, w::I32);
         if bits < 32 || big {
-            // In 32 bits (a narrow type) or 64 (an i32 product): exact, then compared with its truncation.
             let x = self.tmp(wt);
             let big_r = big;
             for q in 0..2 {
@@ -4120,7 +3835,6 @@ extend Gen {
                 self.c.local(w::LOCAL_SET, self.local_of[i as usize]);
                 self.value_write(i);
             }
-            // Emit the overflow flag last so an immediately following `O_BR` / `O_SELECT` fuses `local.set fl; local.get fl`.
             self.c.local(w::LOCAL_GET, x);
             if big_r {
                 self.c.local(w::LOCAL_GET, x);
@@ -4139,9 +3853,6 @@ extend Gen {
             self.value_write(fx);
             return true;
         }
-        // 32 or 64 bits, add or subtract: the wrapped value, and the flag from its operands. An operand in a
-        // local is read there again (an unsigned sum does not read its second again); the value goes to its
-        // own local when that is neither operand's.
         let add = op == O_ADDO;
         let la = self.plain_local(t.a);
         let lb = self.plain_local(t.b);
@@ -4175,8 +3886,6 @@ extend Gen {
         };
         self.c.op(o + d);
         self.c.local(w::LOCAL_SET, x);
-        // A flag that only the next instruction reads, a select, with nothing written between: computed
-        // there (`lazy`), from the value's and the operands' own locals (an unsigned sum reads no second).
         if x == li && la != NONE && (add && !signed || lb != NONE) && self.next_reads_flag(i) {
             self.value_write(i);
             self.lazy = (i, x, xa, xb);
@@ -4196,11 +3905,8 @@ extend Gen {
         return true;
     }
 
-    // Push the overflow flag of the 32- or 64-bit (`wide`) sum or difference (`add`), signed or not, whose
-    // value is in local `x` and operands in `xa` and `xb` (an unsigned sum reads no `xb`).
     fn ovf_flag(self: &mut Self, add: bool, signed: bool, wide: bool, x: u32, xa: u32, xb: u32) {
         if signed {
-            // add: (b < 0) ^ (x < a); sub: (b < 0) ^ (a < x).
             self.c.local(w::LOCAL_GET, xb);
             if wide {
                 self.c.i64_const(0);
@@ -4213,14 +3919,12 @@ extend Gen {
             self.c.op(ast::pick(wide, w::I64_LT_S, w::I32_LT_S));
             self.c.op(w::I32_XOR);
         } else {
-            // add: x < a; sub: a < b.
             self.c.local(w::LOCAL_GET, ast::pick(add, x, xa));
             self.c.local(w::LOCAL_GET, ast::pick(add, xa, xb));
             self.c.op(ast::pick(wide, w::I64_LT_U, w::I32_LT_U));
         }
     }
 
-    // Whether instruction `i`'s flag has one reader, the next instruction of its block, a select on it.
     fn next_reads_flag(self: &Self, i: u32) bool {
         let b = self.b();
         let k = self.lv.def_blk[i as usize];
@@ -4248,8 +3952,6 @@ extend Gen {
         return true;
     }
 
-    // Inline checked 64-bit product with a fast 32-bit range check (zero calls, zero shadow-stack
-    // traffic) and exact trap-free division check on the rare wide path.
     fn mulo64(self: &mut Self, i: u32, t: Inst, signed: bool, fx: u32, fl: u32) bool {
         if fl == NONE {
             if self.local_of[i as usize] != NONE {
@@ -4276,7 +3978,6 @@ extend Gen {
             self.value_write(i);
         }
         if signed {
-            // If both operands fit in signed i32, |a * b| <= 2^62 < 2^63: overflow is impossible.
             self.c.local(w::LOCAL_GET, la);
             self.c.i64_const(32);
             self.c.op(w::I64_SHL);
@@ -4323,7 +4024,6 @@ extend Gen {
             self.c.op(w::END);
             self.c.op(w::END);
         } else {
-            // If both operands fit in u32, a * b <= (2^32 - 1)^2 < 2^64: overflow is impossible.
             self.c.local(w::LOCAL_GET, la);
             self.c.local(w::LOCAL_GET, lb);
             self.c.op(w::I64_OR);
@@ -4387,7 +4087,6 @@ extend Gen {
                     self.c.op(w::I32_EQZ);
                 }
             } else {
-                // The high words strictly, or equal high words and the low words unsigned.
                 let strict: []u8 = [
                     0,
                     0,
@@ -4432,12 +4131,8 @@ extend Gen {
         return true;
     }
 
-    // Push scalar integer comparison `t` under condition `c` (its own or the inverse). With `truth`, for a
-    // reader that tests for nonzero only (a select's or a branch's condition), a 32-bit value's
-    // inequality with 0 is the value.
     fn cmp_push(self: &mut Self, t: Inst, c: u16, truth: bool) {
         let ty = self.vt(t.a);
-        // An equality with 0: `eqz`.
         let mut z: u64 = 1;
         let x = if (c == C_EQ || c == C_NE) && self.const_of(t.b, &mut z) && z == 0 {
             t.a
@@ -4466,8 +4161,6 @@ extend Gen {
         );
     }
 
-    // Push branch or select condition `v`, negated when `neg`: any nonzero value for true when `truth`
-    // (`cmp_push`), else 1.
     fn get_cond(self: &mut Self, v: Value, neg: bool, truth: bool) {
         if (v & (VPARAM | VFLAG)) == 0 && self.lv.pfold[v as usize] && self.b().insts[v as usize].op == O_ICMP {
             let t = self.b().insts[v as usize];
@@ -4524,7 +4217,6 @@ extend Gen {
         return true;
     }
 
-    // Conversions O_SEXT .. O_INTTOPTR between scalars, and those of i128.
     fn convert(self: &mut Self, i: u32, t: Inst) bool {
         let op = t.op;
         let from = self.vt(t.a);
@@ -4570,7 +4262,6 @@ extend Gen {
             let s = op == O_SITOFP;
             self.get_ext(t.a, s);
             let base = ast::pick(to == T_F32, w::F32_CONVERT_I32_S, w::F64_CONVERT_I32_S);
-            // _i32_s, _i32_u, _i64_s, _i64_u in order.
             let k = ast::pick(from == T_I64, 2u8, 0) + ast::pick(s, 0u8, 1);
             self.c.op(base + k);
             self.put(i);
@@ -4579,8 +4270,6 @@ extend Gen {
         return self.fp_to_int(i, t);
     }
 
-    // A float to an integer: truncated, saturating (NaN is 0) unless unchecked, as the evaluator converts. To
-    // 32 or 64 bits that is `trunc_sat` (0xFC 0..7) on the operand as it comes.
     fn fp_to_int(self: &mut Self, i: u32, t: Inst) bool {
         let fd = self.vt(t.a) == T_F64;
         let tb = type_bits(t.ty, 4);
@@ -4600,12 +4289,9 @@ extend Gen {
         return true;
     }
 
-    // Push float local `x` (f64 when `fd`) truncated to integer type `to` (signed `signed`): an i64 for
-    // i64, else an i32 holding the canonical value. Saturating, NaN to 0, unless `unchecked`.
     fn trunc_sat(self: &mut Self, x: u32, fd: bool, to: u8, signed: bool, unchecked: bool) {
         let tb = type_bits(to, 4);
         let wide = to == T_I64;
-        // The truncation: to i32 (signed for a narrow type, which fits either way) or i64.
         let tr = if wide {
             ast::pick(fd, w::I64_TRUNC_F64_S, w::I64_TRUNC_F32_S) + ast::pick(signed, 0u8, 1)
         } else {
@@ -4640,7 +4326,6 @@ extend Gen {
         } else {
             trunc_to(~0u64, tb)
         };
-        // NaN: 0.
         self.c.local(w::LOCAL_GET, x);
         self.c.local(w::LOCAL_GET, x);
         self.c.op(ast::pick(fd, w::F64_NE, w::F32_NE));
@@ -4648,7 +4333,6 @@ extend Gen {
         self.c.op(rt);
         self.int_const(wide, 0);
         self.c.op(w::ELSE);
-        // At or below lo - 1: the minimum. The bounds compare in f64, where they are exact.
         self.c.local(w::LOCAL_GET, x);
         if !fd {
             self.c.op(w::F64_PROMOTE_F32);
@@ -4679,7 +4363,6 @@ extend Gen {
         self.c.op(w::END);
     }
 
-    // An i32 (or i64 when `wide`) constant of bits `v`.
     fn int_const(self: &mut Self, wide: bool, v: u64) {
         if wide {
             self.c.i64_const(v as i64);
@@ -4692,7 +4375,6 @@ extend Gen {
         let from = self.vt(t.a);
         let to = t.ty;
         if self.simd && self.cast_fits(t) {
-            // A scalar is lane 0 of the vector; an i128 is in memory.
             let vin = is_vec(from) || from == T_I128;
             let sc = ast::pick(vin, to, from);
             let lt = ast::pick(is_float(sc), sc, ast::pick(type_bytes(sc, 4) == 8, T_I64, T_I32));
@@ -4816,7 +4498,6 @@ extend Gen {
         return true;
     }
 
-    // An i128 operation on the halves, or through compiler-rt.
     fn int128(self: &mut Self, i: u32, t: Inst) bool {
         let op = t.op;
         let h = self.home[i as usize];
@@ -4862,7 +4543,6 @@ extend Gen {
             self.c.local(w::LOCAL_GET, ah);
             self.c.local(w::LOCAL_GET, bh);
             self.c.op(ast::pick(add, w::I64_ADD, w::I64_SUB));
-            // The carry (rl < al) or the borrow (al < bl).
             if add {
                 self.c.local(w::LOCAL_GET, rl);
                 self.c.local(w::LOCAL_GET, al);
@@ -4925,8 +4605,6 @@ extend Gen {
         return true;
     }
 
-    // `rl`, `rh` = (`al`, `ah`) shifted by `n` (below 128): the form below 64 bits, replaced at 64 and above.
-    // `(x >> 1) >> (63 - n)` is `x >> (64 - n)` that stays 0 at n = 0.
     fn shift128(self: &mut Self, op: u8, al: u32, ah: u32, n: u32, rl: u32, rh: u32) {
         let left = op == O_SHL;
         let sh_hi = ast::pick(op == O_ASHR, w::I64_SHR_S, w::I64_SHR_U);
@@ -4965,7 +4643,6 @@ extend Gen {
             self.c.op(sh_hi);
             self.c.local(w::LOCAL_SET, rh);
         }
-        // 64 and above: one word moves, shifted by n - 64 (the count wasm takes modulo 64).
         self.c.local(w::LOCAL_GET, n);
         self.c.i64_const(64);
         self.c.op(w::I64_GE_U);
@@ -4995,8 +4672,6 @@ extend Gen {
         self.c.op(w::END);
     }
 
-    // Whether address `v` is a stack slot (`O_SLOTADDR`) whose offset plus `off` fits an unsigned 32-bit
-    // memarg offset (`wasm::memarg_slot_fold_holds`).
     const fn slot_addr_of(self: &Self, v: Value, off: i32, out_off: &mut u32) bool {
         if (v & (VPARAM | VFLAG)) != 0 || !self.remat[v as usize] {
             return false;
@@ -5013,7 +4688,6 @@ extend Gen {
         return true;
     }
 
-    // Push the base address for a memory access at `v + off` and return its non-negative memarg offset.
     fn addr_push(self: &mut Self, v: Value, off: i32) u32 {
         let mut so: u32 = 0;
         if self.slot_addr_of(v, off, &mut so) {
@@ -5029,7 +4703,6 @@ extend Gen {
         return 0;
     }
 
-    // Vector load `t` onto the stack: `v128.load`, `v128.load64_zero` or `v128.load32_zero`.
     fn vload_push(self: &mut Self, t: Inst) {
         let off = t.c as i32;
         let al = if t.op == O_LOAD {
@@ -5070,7 +4743,6 @@ extend Gen {
         return true;
     }
 
-    // Push the value of scalar load `t`.
     fn load_push(self: &mut Self, t: Inst) {
         let off = t.c as i32;
         let al = if t.op == O_LOAD {
@@ -5082,10 +4754,6 @@ extend Gen {
         self.load_al(t.ty, mo, al);
     }
 
-    // Extension `t` (`sext` or `zext`) of a narrow integer load its reader computes in place
-    // (`lv::FOLD_SINK`) as one extending load: `i32.load8_s` and `i32.load16_s` for a signed extension to
-    // 32 bits or fewer (a zero one is the load as it is), `i64.load8_s` to `i64.load32_u` to 64 bits. Whether
-    // it pushed the value; a narrower result than 32 bits is the caller's to canonicalize.
     fn ext_load_push(self: &mut Self, t: Inst) bool {
         let v = t.a;
         if (v & (VPARAM | VFLAG)) != 0 || !self.lv.pfold[v as usize] || !self.lv.sunk[v as usize] {
@@ -5120,7 +4788,6 @@ extend Gen {
         return true;
     }
 
-    // Local `a` = the address in `v` plus `off`.
     fn addr_into(self: &mut Self, v: Value, off: i32, a: u32) {
         let mut so: u32 = 0;
         if self.slot_addr_of(v, off, &mut so) {
@@ -5252,7 +4919,6 @@ extend Gen {
         }
         let o = self.addr_push(t.a, off);
         if is_vec(vt) {
-            // `v128.store`, or `v128.store64_lane` or `v128.store32_lane` of lane 0.
             let n = type_bytes(vt, 4);
             self.get(t.b);
             self.sop(ast::pick(n == 16, w::V128_STORE, ast::pick(n == 8, 0x5Bu32, 0x5A)));
@@ -5267,7 +4933,6 @@ extend Gen {
         return true;
     }
 
-    // O_ARMW and O_ACAS: plain memory operations (no threads).
     fn atomic(self: &mut Self, i: u32, t: Inst) bool {
         let ty = if t.op == O_ACAS {
             self.vt(t.b)
@@ -5388,8 +5053,6 @@ extend Gen {
         return true;
     }
 
-    // Whether 32-bit select `t` is `c ? -1 : x` for strict comparisons `c` and `x` (`x` zero-extended or
-    // not) of the same two values that never both hold: `a < b` and `a > b` (or `b < a`), signed or unsigned.
     const fn minus_or_bit(self: &Self, t: Inst) bool {
         let b = self.b();
         let mut z: u64 = 0;
@@ -5418,10 +5081,7 @@ extend Gen {
         return x.a == c.a && x.b == c.b && x.aux == other || x.a == c.b && x.b == c.a && x.aux == c.aux;
     }
 
-    // Push the value of scalar select `t`.
     fn select_push(self: &mut Self, t: Inst) {
-        // A value or it plus 1 (`lv::FOLD_SINC`): the value plus the condition as 0 or 1 (inverted for the
-        // false side).
         let s = self.inc_fold(t);
         if s != 0 {
             self.get(ast::pick(s == 1, t.c, t.b));
@@ -5434,16 +5094,12 @@ extend Gen {
             }
             return;
         }
-        // -1 or a 0 or 1 that holds only when the condition does not (a three-way comparison): that bit less
-        // the condition's.
         if self.minus_or_bit(t) {
             self.get(t.c);
             self.get_cond(t.a, false, false);
             self.c.op(w::I32_SUB);
             return;
         }
-        // A constant true side under a comparison that folds in goes second, the comparison inverted: the
-        // false side, computed last, may stay on the stack.
         let a = t.a;
         let swap = (a & (VPARAM | VFLAG)) == 0 && self.lv.pfold[a as usize] && self.b().insts[a as usize].op == O_ICMP && self.is_remat(
             t.b,
@@ -5454,14 +5110,11 @@ extend Gen {
         self.c.op(w::SELECT);
     }
 
-    // The side (1 or 2) of select `t` that is the other side plus 1, that sum folded into it (`lv::FOLD_SINC`);
-    // else 0.
     const fn inc_fold(self: &Self, t: Inst) u8 {
         let s = lv::inc_side(self.b(), t);
         return ast::pick(s != 0 && self.lv.pfold[ast::pick(s == 1, t.b, t.c) as usize], s, 0);
     }
 
-    // Whether `v` rematerializes at each use.
     const fn is_remat(self: &Self, v: Value) bool {
         return (v & (VPARAM | VFLAG)) == 0 && self.remat[v as usize];
     }
@@ -5503,7 +5156,6 @@ extend Gen {
     }
 }
 
-// 2^k as an f64 (k at most 64).
 const fn fpow2(k: u32) f64 {
     let mut x: f64 = 1.0;
     for _ in 0..k {
@@ -5512,7 +5164,6 @@ const fn fpow2(k: u32) f64 {
     return x;
 }
 
-// `v` truncated to `bits` bits.
 const fn trunc_to(v: u64, bits: u32) u64 {
     if bits >= 64 {
         return v;
@@ -5520,15 +5171,11 @@ const fn trunc_to(v: u64, bits: u32) u64 {
     return v & (1u64 << bits as u64) - 1;
 }
 
-// ---- Control flow ----
-
 extend Gen {
-    // Whether a branch from block `s` to block `t` is a `br`: a back edge, or to a merge node.
     const fn brable(self: &Self, s: u32, t: u32) bool {
         return self.sh.back(s, t) || self.sh.merge(t);
     }
 
-    // The `br` depth of the label a branch to block `t` takes (`back`: the loop it heads).
     fn depth(self: &mut Self, t: u32, back: bool) u32 {
         let kind = ast::pick(back, LB_LOOP, LB_BLOCK);
         let n = self.labels.len();
@@ -5562,7 +5209,6 @@ extend Gen {
         if tk.kind == TK_WITHIN {
             let x = tk.a;
             if tk.b != 0 {
-                // The highest-numbered remaining merge child follows a block around the rest.
                 let y = self.mk[(self.mk_at[x as usize] + tk.b - 1) as usize];
                 self.open(w::BLOCK, LB_BLOCK, y);
                 self.tasks.push(Task { kind: TK_TREE, a: y, b: 0, x: 0 });
@@ -5589,7 +5235,6 @@ extend Gen {
         return self.switch_case(tk.x, tk.a, tk.b);
     }
 
-    // The instructions of block `x`, then its terminator.
     fn block_code(self: &mut Self, x: u32) bool {
         let blk = self.b().blocks[x as usize];
         let dbg = self.p().debug;
@@ -5597,7 +5242,6 @@ extend Gen {
             self.open_frame();
         }
         self.pend.truncate(0);
-        // The previous instruction's code without control instructions, for `pre_push` (NONE: none).
         let mut pa0 = NONE;
         let mut ps0 = NONE;
         let ti = blk.start + blk.len - 1;
@@ -5621,8 +5265,6 @@ extend Gen {
             if self.tail_ret == ti {
                 break;
             }
-            // When `pre_push` moved an operand before the previous instruction (`s0 != s00`), the operand
-            // stack is non-empty at `s0`, so the next instruction must not pre-push at `s0` above it.
             if ctl || s0 != s00 {
                 pa0 = NONE;
                 ps0 = NONE;
@@ -5645,8 +5287,6 @@ extend Gen {
         return ok;
     }
 
-    // Whether commutative operands `a` and `b` read in the other order take more waiting writes off the
-    // stack (`stack_order`: reads at the code's start take writes in the order they wait).
     fn swap_reads(self: &Self, a: Value, b: Value) bool {
         let pa = self.wait_pos(a);
         let pb = self.wait_pos(b);
@@ -5667,8 +5307,6 @@ extend Gen {
         return ba > ab;
     }
 
-    // The position in `pend` of the write of value `v`'s local, NONE when none waits (or `v` has no local). A
-    // moved integer operation's (`lv::FOLD_SINK`) is its first operand's, which its code reads first.
     fn wait_pos(self: &Self, v: Value) u32 {
         if v != VNONE && (v & (VPARAM | VFLAG)) == 0 && self.lv.sunk[v as usize] {
             let t = self.b().insts[v as usize];
@@ -5694,12 +5332,9 @@ extend Gen {
         return NONE;
     }
 
-    // An instruction's code (from local access `a0` and code byte `s0`, the previous one's from `pa0` and
-    // `ps0`, neither with control instructions) that pushes a constant or a local's value first, then reads
-    // the value whose write ends the previous code, the one write waiting (`pend`): that push goes before
-    // the previous code, so the write and the read meet (`stack_order`, `stack_values`). The previous code
-    // reads no waiting value nor that local, and the constant has no relocation. The current code's new
-    // start.
+    // Each emitted LIR instruction starts and ends on an empty operand stack, so when the current instruction's
+    // leading constant/`local.get` precedes a read of the sole pending write, hoist that push before the previous
+    // instruction so the write and read become adjacent for stackification.
     fn pre_push(self: &mut Self, pa0: u32, ps0: u32, a0: u32, s0: u32) (u32, u32) {
         let a1 = self.c.acc.len() as u32;
         if s0 >= self.c.len() || self.pend.len() != 1 || self.pend[0] + 1 != a0 || a0 == pa0 || (self.c.acc_op[(a0 - 1) as usize] & VW_OP) != w::LOCAL_SET {
@@ -5707,7 +5342,6 @@ extend Gen {
         }
         let l = self.c.acc[(a0 - 1) as usize] & 0xFFFFFFFF;
         let op = self.c.bytes[s0 as usize];
-        // The push's length and whether it is the code's first local access.
         let (lc, get) = if op == w::I32_CONST || op == w::I64_CONST {
             let mut k = s0 + 1;
             while k < self.c.len() && (self.c.bytes[k as usize] & 0x80) != 0 {
@@ -5719,7 +5353,6 @@ extend Gen {
         } else {
             return (a0, s0);
         };
-        // The read of the value right after the push.
         let r = a0 + get as u32;
         if r >= a1 || (self.c.acc_op[r as usize] & VW_OP) != w::LOCAL_GET || (self.c.acc[r as usize] & 0xFFFFFFFF) != l || (self.c.acc[r as usize] >> 32) as u32 != s0 + lc {
             return (a0, s0);
@@ -5744,7 +5377,6 @@ extend Gen {
                 return (a0, s0);
             }
         }
-        // The push's bytes before the previous code; that code, its accesses, relocations and rows after.
         let mut tmp: [u8; 16] = [0; 16];
         for k in 0..lc {
             tmp[k as usize] = self.c.bytes[(s0 + k) as usize];
@@ -5766,8 +5398,6 @@ extend Gen {
                 self.rels.index_mut(q).off = o + lc;
             }
         }
-        // The previous code's row stays at its start (the push takes its line); those in it and the current
-        // code's at its start move with the code.
         for q in 0..self.rows.len() {
             let o = (self.rows[q] >> 32) as u32;
             if o > ps0 && o <= s0 {
@@ -5777,7 +5407,6 @@ extend Gen {
         if !get {
             return (a0, s0 + lc);
         }
-        // The push's access moves before the previous code's: those and the waiting write one later.
         let ga = self.c.acc[a0 as usize] & 0xFFFFFFFF | ps0 as u64 << 32;
         let gop = self.c.acc_op[a0 as usize];
         let mut q = a0;
@@ -5797,18 +5426,8 @@ extend Gen {
         return (a0 + 1, s0 + lc);
     }
 
-    // The code of one instruction, from local access `a0` and code byte `s0` (`ctl`: it holds control
-    // instructions or ends the block): the values it reads first, in the order they were written, stay on the operand stack
-    // (`held`) when the writes still on it (`pend`) end in them. Each instruction's code starts and ends at
-    // an empty operand stack, so the code between a write and its read runs above the value: equal to the
-    // code that reads it from the local. After control instructions, no written value waits; the
-    // code's last access, the write of a value, waits for the instruction that reads it first (a value
-    // of more reads keeps its write, as `local.tee`, for the others).
     fn stack_order(self: &mut Self, a0: u32, s0: u32, ctl: bool) {
         let a1 = self.c.acc.len() as u32;
-        // The reads at the code's start, in a row, take waiting writes of their locals in the order they wait
-        // (each local waits once): the first read's and those above it it matches stay on the stack, the other
-        // writes above it leave the wait (no value of theirs is on the stack, none may come above these).
         let mut m: u32 = 0;
         let mut at = s0;
         let mut first: usize = self.pend.len();
@@ -5832,9 +5451,6 @@ extend Gen {
             if p == NONE as usize {
                 break;
             }
-            // A later read of the local before a write needs the value there; past control instructions, a
-            // write may not run on the path of a later read. (A value of more reads keeps its write, a
-            // `local.tee`.)
             let s = self.pend[p];
             let mut ok = true;
             let mut r = g + 1;
@@ -5859,7 +5475,6 @@ extend Gen {
         if ctl {
             self.pend.truncate(0);
         }
-        // A write whose local the code reaches otherwise no longer waits: the read is not the value's.
         for r in a0 + m..a1 {
             let l = self.c.acc[r as usize] & 0xFFFFFFFF;
             let mut k: usize = 0;
@@ -5885,18 +5500,14 @@ extend Gen {
         }
     }
 
-    // A line row at the next code byte for location `loc` (a `lines` index) when it differs from the last.
     fn row(self: &mut Self, loc: u32) {
         pl::row(&mut self.rows, self.c.bytes.len() as u64, loc);
     }
 
-    // Edge `e` of block `s`: the target's parameters, then a `br`, or the target's code inline.
     fn edge(self: &mut Self, s: u32, e: u32) bool {
         return self.edge_after(s, e, NONE);
     }
 
-    // Like `edge(s, e)`, skipping any scalar move that `prev_e` (hoisted before a preceding `br_if`)
-    // already performed with the identical source value and destination local.
     fn edge_after(self: &mut Self, s: u32, e: u32, prev_e: u32) bool {
         let t = self.b().edge_target(e);
         self.moves_after(e, prev_e);
@@ -5911,7 +5522,6 @@ extend Gen {
         return true;
     }
 
-    // Whether edge `prev_e` already wrote destination local `dst_l` with identical value `a`.
     const fn done_by_prev(self: &Self, prev_e: u32, a: Value, dst_l: u32) bool {
         if prev_e == NONE || dst_l == NONE {
             return false;
@@ -5931,8 +5541,6 @@ extend Gen {
         return false;
     }
 
-    // The arguments of edge `e` into its target's parameters, as one parallel move: the scalars through the
-    // stack, the memory values through the call area when several move.
     fn moves(self: &mut Self, e: u32) {
         self.moves_after(e, NONE);
     }
@@ -5975,7 +5583,6 @@ extend Gen {
         if nmem == 0 {
             return;
         }
-        // Memory values: straight when one moves, else every source to the call area first.
         let mut at: u32 = 0;
         for k in 0..n {
             let a = b.edge_arg(e, k);
@@ -6015,8 +5622,6 @@ extend Gen {
         }
     }
 
-    // Whether evaluating edge argument `a` (including any `pfold` / sunk operand tree or pending lazy
-    // overflow flag) reads a local in `wr`.
     fn edge_arg_reads_wr(self: &Self, a: Value, wr: u64) bool {
         let b = self.b();
         let mut work = Vector::<Value>::new();
@@ -6056,11 +5661,6 @@ extend Gen {
         return false;
     }
 
-    // Whether the moves of edge `e` (no memory value among its arguments) may run before the branch on the
-    // path of edge `o` too: no value of a local they write is an argument of `o` or read in code its target
-    // reaches (`dead_from`) where it may hold that local: a value whose definition does not strictly dominate
-    // the target is not live there (edge `o` writes the target's own parameters). The locals they write; NONE
-    // when they may not.
     fn early_moves(self: &mut Self, e: u32, o: u32) u32 {
         let b = self.b();
         let ni = b.insts.len() as u32;
@@ -6099,11 +5699,8 @@ extend Gen {
         return wr.count_ones() as u32;
     }
 
-    // Whether block `d` dominates block `k` (`k`'s dominators come before it in reverse postorder); true past
-    // the walk budget (`dead_from` then answers).
     const fn dominates(self: &mut Self, d: u32, k: u32) bool {
         let mut x = k;
-        // Each step goes one level up the dominator tree and takes one of the budget.
         while x != d && self.sh.rpo[x as usize] > self.sh.rpo[d as usize] {
             if self.budget == 0 {
                 return true;
@@ -6114,7 +5711,6 @@ extend Gen {
         return x == d;
     }
 
-    // Whether edge `e` moves no value: each argument already in its parameter's local.
     const fn no_moves(self: &Self, e: u32) bool {
         let b = self.b();
         let ps = b.insts.len() as u32 + b.blocks[b.edge_target(e) as usize].param_start;
@@ -6142,9 +5738,6 @@ extend Gen {
         if op == O_BR {
             let tt = b.edge_target(t.b);
             let tf = b.edge_target(t.c);
-            // A back edge and another edge to a label, neither moving a value: the back edge
-            // branches (its condition inverted for free when the true edge is the other: a folded
-            // comparison), the other's `br` after it, which may fall through (`dead_brs`).
             let cmp = (t.a & (VPARAM | VFLAG)) == 0 && self.lv.pfold[t.a as usize] && b.insts[t.a as usize].op == O_ICMP;
             let bt = self.sh.back(x, tt) && !self.sh.back(x, tf);
             let bf = self.sh.back(x, tf) && !self.sh.back(x, tt) && cmp;
@@ -6176,9 +5769,6 @@ extend Gen {
                 self.c.uleb(d);
                 return self.edge(x, t.b);
             }
-            // An edge with arguments to a label: the condition, the edge's moves above it, then a `br_if`,
-            // when the other path reads none of the locals they write (a loop's back edge, its exit after);
-            // of two such edges, the one that writes fewer.
             let wt = if self.brable(x, tt) {
                 self.early_moves(t.b, t.c)
             } else {
@@ -6203,7 +5793,6 @@ extend Gen {
                 self.c.uleb(d);
                 return self.edge_after(x, o, e);
             }
-            // The true edge inside an `if`; the false one after it.
             self.get(t.a);
             self.open(w::IF, LB_IF, NONE);
             self.tasks.push(Task { kind: TK_EDGE, a: x, b: t.c, x: 0 });
@@ -6228,7 +5817,6 @@ extend Gen {
                 self.data_addr(k, 0);
                 self.call_rt("__sc_panic", [w::I32], []);
             } else {
-                // The lowest set lane of the mask.
                 self.get(t.b);
                 if self.vt(t.b) == T_I64 {
                     self.c.op(w::I64_CTZ);
@@ -6249,8 +5837,6 @@ extend Gen {
         return self.refuse("internal: a terminator the verifier rejects");
     }
 
-    // The cases of switch instruction `i` from case `k`: a compare and a `br_if` per case that branches with
-    // no arguments, an `if` around the others, the default edge last.
     fn switch_case(self: &mut Self, x: u32, i: u32, k0: u32) bool {
         let b = self.b();
         let t = b.insts[i as usize];
@@ -6259,7 +5845,6 @@ extend Gen {
         let bits = type_bits(ty, 4);
         let n = t.aux as u32;
         let mut k = k0;
-        // Each case is compared once.
         while k < n {
             let e = b.switch_edge(t, k);
             let tg = b.edge_target(e);
@@ -6282,8 +5867,6 @@ extend Gen {
         return self.edge(x, b.switch_edge(t, n));
     }
 
-    // The lowest case value of switch `t` and the span to its highest, when a table over them is dense: 4
-    // cases or more, the span at most 4 times their count. A span of 0 otherwise.
     const fn table_span(self: &Self, t: Inst) (u64, u32) {
         let b = self.b();
         let n = t.aux as u32;
@@ -6308,10 +5891,6 @@ extend Gen {
         return (lo, (hi - lo) as u32 + 1);
     }
 
-    // Switch instruction `i` of block `x` through one `br_table` indexed by its value less `lo` (the
-    // lowest case; `span` entries): an entry whose edge takes no argument to a label already open branches
-    // there, any other edge takes a block, the innermost first, after whose end its moves and its target
-    // follow. A value off the table takes the default edge.
     fn switch_table(self: &mut Self, x: u32, i: u32, lo: u64, span: u32) bool {
         let b = self.b();
         let t = b.insts[i as usize];
@@ -6320,7 +5899,6 @@ extend Gen {
         let wide = ty == T_I64;
         let bits = type_bits(ty, 4);
         fill(&mut self.sw_tab, span as usize, n);
-        // A later case of an equal value never matches, as in a chain of compares.
         let mut k = n;
         while k > 0 {
             k -= 1;
@@ -6372,7 +5950,6 @@ extend Gen {
             };
             self.c.uleb(d);
         }
-        // Run last pushed first: the innermost block's end and its edge first.
         let mut j = m;
         while j > 0 {
             j -= 1;
@@ -6382,7 +5959,6 @@ extend Gen {
         return true;
     }
 
-    // Return: the result where the convention returns it, the stack pointer restored.
     fn ret(self: &mut Self, t: Inst) bool {
         let r = self.me.ret;
         let b = self.b();
@@ -6416,7 +5992,6 @@ extend Gen {
         } else if r.kind == wa::P_V128 {
             self.vget(t.a);
         } else if (r.kind == wa::P_I128 || r.kind == wa::P_REF) && (rt & AGG) == 0 {
-            // A memory value: its bytes to the prepended pointer.
             let h = self.mhome(t.a);
             self.copy_mem(self.sret_local, 0, self.fp, h, type_bytes(self.vt(t.a), 4));
         }
@@ -6440,7 +6015,6 @@ extend Gen {
     }
 }
 
-// Peel constant-offset `O_PTRADD` chains (up to 8 steps) to `(base, total_offset)`.
 const fn peel_ptr(b: &Body, v: Value) (Value, i64) {
     let mut x = v;
     let mut off: i64 = 0;
@@ -6458,7 +6032,6 @@ const fn peel_ptr(b: &Body, v: Value) (Value, i64) {
     return (x, off);
 }
 
-// Whether two LIR return types (scalars or aggregate layout descriptors in `b.pool`) are identical.
 const fn same_ret_type(b: &Body, a: u32, c: u32) bool {
     if a == c {
         return true;
@@ -6480,10 +6053,8 @@ const fn same_ret_type(b: &Body, a: u32, c: u32) bool {
     return true;
 }
 
-// Whether call `i` (`t`) in `blk` is in tail-return position:
-// 0: not a tail return;
-// 1: directly followed by `O_RET` (including zero-offset `ptradd` aliases of caller's `sret`);
-// 2: followed only by a copy from a temporary result slot into caller's `sret` and then `O_RET`.
+// Classify tail-return calls: 0 = not tail, 1 = directly followed by `O_RET` (or `sret` alias),
+// 2 = followed only by a copy from a staging result slot to caller's `sret` and `O_RET`.
 fn tail_call_kind(b: &Body, blk: Block, i: u32, t: Inst) u8 {
     if blk.len < 2 {
         return 0;
@@ -6619,12 +6190,9 @@ const fn wasm_derived(d: &Vector<bool>, ni: usize, v: Value) bool {
     return d[v as usize];
 }
 
-// ---- Calls ----
-
 extend Gen {
-    // Like `lver::frame_escapes(self.p(), b, [])`, excluding tail-call arguments whose bytes wasm loads onto
-    // the operand stack before `epilogue()` (`P_SKIP`/`P_DIRECT`/`P_I128` aggregates) and temp return slots
-    // elided or forwarded to caller's `sret` (`tail_call_kind == 2`).
+    // Like `lver::frame_escapes`, excluding tail-call aggregate arguments loaded before `epilogue()` and
+    // staging return slots forwarded directly to caller's `sret` (`tail_call_kind == 2`).
     fn wasm_frame_escapes(self: &Self) bool {
         let pk = self.p();
         let b = self.b();
@@ -6748,20 +6316,14 @@ extend Gen {
         return false;
     }
 
-    // The instructions of the intrinsic body symbol `s` names (`target::intrin`, `itpl`); empty for another
-    // function.
     const fn intrinsic(self: &Self, s: u32) str<'static> {
         return self.itpl[s as usize];
     }
 
-    // Whether `v` is an integer constant: its bits in `out`.
     const fn const_of(self: &Self, v: Value, out: &mut u64) bool {
         return lv::const_of(self.b(), v, out);
     }
 
-    // Intrinsic `tpl` in place of call `t`, its arguments on the operand stack: its instructions, with
-    // `local.get k` argument `k`. Arguments in order the instructions take as they are; else they go to
-    // locals first.
     fn intrinsic_call(self: &mut Self, t: Inst, tpl: str) bool {
         let b = self.b();
         let np = b.pool[t.b as usize];
@@ -6786,7 +6348,6 @@ extend Gen {
                 },
             }
         }
-        // The arguments on the stack: those the instructions read.
         let mut args = Vector::<u32>::new();
         for k in 0..np {
             if reads_arg(tpl, k) {
@@ -6816,7 +6377,6 @@ extend Gen {
         fill(&mut tmps, np as usize, NONE);
         for q in 0..args.len() {
             let k = args[q];
-            // A vector on the stack is a v128 (`wtype` gives a vector's by-reference form).
             let pa = self.cs.params[k as usize];
             tmps[k as usize] = self.tmp(
                 if pa.kind == wa::P_V128 {
@@ -6882,7 +6442,6 @@ extend Gen {
         } else {
             ""
         };
-        // An intrinsic takes its vectors as v128 values.
         let mv = t.op == O_CALL && tpl.len() == 0 && self.is_mv(b.syms[t.a as usize] as usize);
         wa::classify_mv(b, sig, ast::pick(tpl.len() != 0, 16u32, self.vregs), mv, &mut self.cs);
         if self.cs.ret.kind == wa::P_MULTI && self.cs.mret_n > 1 {
@@ -6890,11 +6449,9 @@ extend Gen {
         }
         let np = b.pool[sig as usize];
         let rt = b.pool[sig as usize + 2];
-        // The call area: copies of memory values passed by reference, then the variadic buffer.
         let mut at: u32 = 0;
         let mut refs = Vector::<u32>::new();
         fill(&mut refs, np as usize, NONE);
-        // The variadic arguments' copies too, before the buffer.
         for k in 0..ast::pick(self.cs.variadic, np, self.cs.nfixed) {
             let pa = self.cs.params[k as usize];
             let pt = b.pool[(sig + 3 + k) as usize];
@@ -6985,7 +6542,6 @@ extend Gen {
                 return self.refuse("tail call in '@tail_call' function cannot lower to wasm return_call");
             }
         }
-        // The wasm arguments.
         if self.cs.sret() {
             if can_tail && fwd_sret {
                 self.c.local(w::LOCAL_GET, self.sret_local);
@@ -6999,7 +6555,7 @@ extend Gen {
             let pa = self.cs.params[k as usize];
             let v = b.pool[(t.c + k) as usize];
             if tpl.len() != 0 && !reads_arg(tpl, k) {
-                continue; // an intrinsic's immediate
+                continue;
             }
             if pa.kind == wa::P_DIRECT && !pa.leaf {
                 self.get(v);
@@ -7065,8 +6621,6 @@ extend Gen {
         } else {
             self.emit_call_indirect(t.a, false);
         }
-        // The result. A narrow one comes extended (the C ABI's `zeroext` and `signext`, `ret`): a signed one
-        // back to its bits zero-extended.
         let r = self.cs.ret;
         if r.kind == wa::P_DIRECT && !r.leaf {
             if r.sext {
@@ -7136,7 +6690,6 @@ extend Gen {
     }
 }
 
-// Whether intrinsic template `tpl` reads argument `k` (a line `local.get k`).
 const fn reads_arg(tpl: str, k: u32) bool {
     let mut it = tpl.split("\n");
     loop {
@@ -7152,10 +6705,7 @@ const fn reads_arg(tpl: str, k: u32) bool {
     }
 }
 
-// ---- Data ----
-
 extend Gen {
-    /// Define package data symbol `s` as a segment of the object.
     pub(package) fn data(self: &mut Self, s: u32, local: bool) bool {
         let p = self.p();
         let ps = p.syms[s as usize];
@@ -7165,7 +6715,6 @@ extend Gen {
             zero = zero && p.bytes[(d.bytes + j) as usize] == 0;
         }
         let nm = p.spell(ps.name);
-        // Thread-locals are plain data: no threads.
         let name = if ps.sect != NONE {
             String::from_str(p.spell(ps.sect))
         } else if zero && !d.readonly {
@@ -7206,7 +6755,6 @@ extend Gen {
         if o.syms[k as usize].def != wo::NONE {
             return self.refuse("data defined twice in one object");
         }
-        // A copy of data no unit owns: as `ob::copy_flags` makes it.
         let mut fl = if local && (p.split & ob::SPLIT_DATA) != 0 {
             wo::F_WEAK | wo::F_HIDDEN
         } else if ps.linkage == SL_GLOBAL && !local {
@@ -7222,17 +6770,7 @@ extend Gen {
     }
 }
 
-// ---- Vectors ----
-//
-// Vectors live in frame memory and their operations are lane loops (no simd128): an integer lane computes
-// in an i64 local (loaded extended by its sign; the bit operations take it zero-extended) and stores its
-// low bits, a float lane computes in a local of its type. The semantics are the evaluator's
-// (`lir::eval`), as `a64gen`'s lane code follows them: a float min or max keeps one operand's bits, a
-// float to integer conversion saturates unless unchecked, a failing lane panics with the lowest such
-// lane.
-
 extend Gen {
-    // Instruction `i`'s home (a vector result).
     fn vdef(self: &mut Self, i: u32) u32 {
         let h = self.home[i as usize];
         if h == NONE {
@@ -7242,8 +6780,6 @@ extend Gen {
         return h;
     }
 
-    // Push lane `k` of memory value `v` (lanes of `lt`): an integer extended to i64 (signed `sg`), a float
-    // as itself, or with `raw` a float's bits zero-extended to i64.
     fn ld_lane(self: &mut Self, v: Value, k: u32, lt: u8, sg: bool, raw: bool) {
         let eb = type_bytes(lt, 4);
         let off = self.mhome(v) + k * eb;
@@ -7251,7 +6787,6 @@ extend Gen {
         self.lane_load(lt, sg, raw, off);
     }
 
-    // The load of a lane of `lt` at offset `off` of the address on the stack (`ld_lane`'s kinds).
     fn lane_load(self: &mut Self, lt: u8, sg: bool, raw: bool, off: u32) {
         let eb = type_bytes(lt, 4);
         let al = log2u(eb);
@@ -7275,15 +6810,12 @@ extend Gen {
         self.c.local(w::LOCAL_SET, l);
     }
 
-    // Store local `l` (an i64 for an integer lane or with `raw`, else the float) as lane `k` of the vector
-    // at frame offset `d`.
     fn st_lane(self: &mut Self, l: u32, d: u32, k: u32, lt: u8, raw: bool) {
         self.c.local(w::LOCAL_GET, self.fp);
         self.c.local(w::LOCAL_GET, l);
         self.lane_store(lt, raw, d + k * type_bytes(lt, 4));
     }
 
-    // The store of the value on the stack as a lane of `lt` at offset `off` of the address under it.
     fn lane_store(self: &mut Self, lt: u8, raw: bool, off: u32) {
         let eb = type_bytes(lt, 4);
         let op = if is_float(lt) && !raw {
@@ -7301,7 +6833,6 @@ extend Gen {
         self.c.memarg(log2u(eb), off);
     }
 
-    // Push scalar `v` as an i64 (zero-extended).
     fn get64(self: &mut Self, v: Value) {
         self.get(v);
         if wa::wtype(self.vt(v)) == w::I32 {
@@ -7321,7 +6852,6 @@ extend Gen {
             return self.refuse("an unlowered vector operation");
         }
         if op == O_SPLAT {
-            // The scalar in a local, stored to each lane.
             let lt = lane_type(t.ty);
             let d = self.vdef(i);
             let l = if is_float(lt) {
@@ -7350,7 +6880,6 @@ extend Gen {
             return true;
         }
         if op == O_VINSERT {
-            // The vector's lanes copied, then the scalar as lane `t.aux`.
             let lt = lane_type(t.ty);
             let d = self.vdef(i);
             let x = self.tmp(w::I64);
@@ -7371,7 +6900,6 @@ extend Gen {
             return true;
         }
         if op == O_VZIPLO || op == O_VZIPHI {
-            // Lane 2k is lane h + k of `a`, lane 2k + 1 that of `b` (h: 0, or half the lanes).
             let lt = lane_type(t.ty);
             let n = lanes(t.ty);
             let h = if op == O_VZIPHI {
@@ -7392,7 +6920,6 @@ extend Gen {
             return true;
         }
         if op == O_VMULW {
-            // Lane k the product of lanes `h + k` of `a` and `b` extended.
             let lt = lane_type(t.ty);
             let nl = lane_type(self.vt(t.a));
             let sg = (t.aux & MULW_SIGNED) != 0;
@@ -7410,7 +6937,6 @@ extend Gen {
             return true;
         }
         if op == O_VDOT {
-            // Lane k of `a` plus the products of lanes `k * g` to `k * g + g - 1` of `b` and `c`.
             let lt = lane_type(t.ty);
             let nl = lane_type(self.vt(t.b));
             let sg = (t.aux & DOT_SIGNED) != 0;
@@ -7432,7 +6958,6 @@ extend Gen {
             return true;
         }
         if op == O_VSUMW {
-            // Lane k of `a` plus lanes `k * g` to `k * g + g - 1` of `b` zero-extended.
             let lt = lane_type(t.ty);
             let nl = lane_type(self.vt(t.b));
             let n = lanes(t.ty);
@@ -7456,7 +6981,6 @@ extend Gen {
             return true;
         }
         if op == O_VUNZIP {
-            // Lane k is lane 2k (2k + 1 for the odd lanes) of `a ++ b`.
             let lt = lane_type(t.ty);
             let n = lanes(t.ty);
             let d = self.vdef(i);
@@ -7474,7 +6998,6 @@ extend Gen {
             return true;
         }
         if op == O_VSEL {
-            // Per lane `c ^ ((b ^ c) & mask)` on the lanes' bits.
             let lt = lane_type(t.ty);
             let d = self.vdef(i);
             let x = self.tmp(w::I64);
@@ -7494,8 +7017,6 @@ extend Gen {
         return self.refuse("a vector instruction the verifier rejects");
     }
 
-    // Lane-wise comparison `t` into mask `i`, lane by lane: the comparison's 0 or 1 negated to the lane's
-    // mask.
     fn vcmp(self: &mut Self, i: u32, t: Inst) {
         let vt = self.vt(t.a);
         let lt = lane_type(vt);
@@ -7524,7 +7045,6 @@ extend Gen {
         }
     }
 
-    // Vector arithmetic: O_ADD .. O_NOT, O_FADD .. O_FNEG and O_FSQRT, lane by lane.
     fn vec_arith(self: &mut Self, i: u32, t: Inst) {
         let op = t.op;
         let lt = lane_type(t.ty);
@@ -7571,18 +7091,6 @@ extend Gen {
     }
 }
 
-// ---- SIMD128 ----
-//
-// With simd128 (`simd`) a vector of 4, 8 or 16 bytes (`vfit`) computes in the low bytes of v128 values,
-// whatever the bytes past it hold: an instruction with a SIMD128 form (`vform`) reads its vector operands
-// from their v128 locals or their homes (`vget`; a home holds 16 bytes) and writes its result to its local
-// or home (`vpre`, `vpost`); a conversion to or from a 32-byte vector reads or writes that vector's home.
-// The lane loops above compute the other instructions, whose vectors `vec_homes` keeps in memory. The
-// semantics are the lane loops': a float to integer conversion saturates (NaN to 0), a shift's count past
-// the lane width is undefined.
-
-// Per lane size (1, 2, 4, 8 bytes), the SIMD128 codes of the integer lanes (NOP: none). A shift's arithmetic
-// form follows it, then its logical one; an extraction is the unsigned one.
 const NOP: u32 = 0xFFFF;
 const V_ADD: [u32; 4] = [0x6E, 0x8E, 0xAE, 0xCE];
 const V_SUB: [u32; 4] = [0x71, 0x91, 0xB1, 0xD1];
@@ -7593,44 +7101,28 @@ const V_SPLAT: [u32; 4] = [0x0F, 0x10, 0x11, 0x12];
 const V_EXTRACT: [u32; 4] = [0x16, 0x19, 0x1B, 0x1D];
 const V_REPLACE: [u32; 4] = [0x17, 0x1A, 0x1C, 0x1E];
 const V_EQ: [u32; 4] = [0x23, 0x2D, 0x37, 0xD6];
-// Per narrow lane size (1, 2, 4 bytes): the products of the low lanes in lanes of twice the size, signed
-// (+1: the high lanes; +2: unsigned); the low lanes extended to twice their size, signed (+1: the high
-// lanes; +2: unsigned).
 const V_EXTMUL: [u32; 3] = [0x9C, 0xBC, 0xDC];
-// `i32x4.dot_i16x8_s`.
 const V_DOT_I16: u32 = 0xBA;
-// Relaxed SIMD's `i8x16.relaxed_swizzle`, and `i8x16.relaxed_laneselect` (then the 2-, 4- and 8-byte
-// lanes').
 const V_RELAXED_SWIZZLE: u32 = 0x100;
 const V_LANESELECT: u32 = 0x109;
 const V_EXTEND: [u32; 3] = [0x87, 0xA7, 0xC7];
-// Per integer condition (C_EQ .. C_UGE), its comparison's offset from the lanes' `eq`: 1, 2 and 4-byte lanes
-// (eq, ne, lt_s, lt_u, gt_s, gt_u, le_s, le_u, ge_s, ge_u), 8-byte lanes (eq, ne, lt_s, gt_s, le_s, ge_s).
 const V_CMP: [u32; 10] = [0, 1, 2, 6, 4, 8, 3, 7, 5, 9];
 const V_CMP64: [u32; 6] = [0, 1, 2, 4, 3, 5];
 
-// The lane operations of `lane_op`.
 const VL_SPLAT: u8 = 0;
 const VL_EXTRACT: u8 = 1;
 const VL_REPLACE: u8 = 2;
 
-// Whether `t` is a vector of 4, 8 or 16 bytes: one a v128 value holds.
 const fn vfit(t: u8) bool {
     let n = type_bytes(t, 4);
     return is_vec(t) && (n == 4 || n == 8 || n == 16);
 }
 
-// log2 of the bytes of scalar type `t`.
 const fn size_log(t: u8) u32 {
     return log2u(type_bytes(t, 4));
 }
 
 extend Gen {
-    // `vreg`: per value index, whether it is a vector in a v128 local (`vfit`): with simd128, one no
-    // instruction defines or reads in memory. An instruction with a SIMD128 form (`vform`, `vop_form`), a
-    // load, a store, a select, a bitcast of a vector to or from one of its size, a lane's extraction, a
-    // call or a return that passes it as a v128, and an edge take either; an edge's argument and its
-    // parameter live alike.
     fn vec_homes(self: &mut Self) {
         let b = self.b();
         let n = self.lv.end.len();
@@ -7679,7 +7171,6 @@ extend Gen {
                 }
             }
         }
-        // Each round unmarks a value or ends: at most n + 1 rounds.
         for _ in 0..n + 1 {
             let mut changed = false;
             for k in 0..b.blocks.len() {
@@ -7704,7 +7195,6 @@ extend Gen {
         }
     }
 
-    // `vec_homes` of call `i`: a vector it passes or returns other than as a fixed v128 lives in memory.
     fn call_homes(self: &mut Self, i: u32, t: Inst) {
         let b = self.b();
         let tpl = if t.op == O_CALL {
@@ -7731,7 +7221,6 @@ extend Gen {
         }
     }
 
-    // A SIMD128 instruction: the prefix and `code`.
     fn sop(self: &mut Self, code: u32) {
         self.c.simd(code);
         self.obj().simd = true;
@@ -7740,14 +7229,12 @@ extend Gen {
         }
     }
 
-    // `v128.const` of the words `lo`, `hi`.
     fn vconst(self: &mut Self, lo: u64, hi: u64) {
         self.sop(w::V128_CONST);
         self.c.u64le(lo);
         self.c.u64le(hi);
     }
 
-    // `i8x16.shuffle` of the two v128 values on the stack: result byte j is byte `idx[j]` of their 32 bytes.
     fn shuffle(self: &mut Self, idx: &[u8; 16]) {
         self.sop(w::I8X16_SHUFFLE);
         for j in 0..16usize {
@@ -7755,7 +7242,6 @@ extend Gen {
         }
     }
 
-    // Push 16-byte value `v` as a v128: its local, or a load of its home.
     fn vget(self: &mut Self, v: Value) {
         if !self.mem_v(v) {
             self.get(v);
@@ -7767,8 +7253,6 @@ extend Gen {
         self.c.memarg(4, h);
     }
 
-    // Push 16-byte value `v`, then a second operand for a shuffle that reads no lane of it: reuse `v`'s
-    // own v128 local when it has one, else a single per-body dummy v128 local (wasm locals start as zero).
     fn vget_one(self: &mut Self, v: Value) {
         self.vget(v);
         let l = if !self.mem_v(v) {
@@ -7786,14 +7270,12 @@ extend Gen {
         self.c.local(w::LOCAL_GET, self.v128_dummy);
     }
 
-    // Before a 16-byte result of instruction `i` on the stack: its home's base, when it has one.
     fn vpre(self: &mut Self, i: u32) {
         if self.mem_x(i) && self.home[i as usize] != NONE {
             self.c.local(w::LOCAL_GET, self.fp);
         }
     }
 
-    // Pop the 16-byte result of instruction `i` into its local or home (`vpre`).
     fn vpost(self: &mut Self, i: u32) {
         if !self.mem_x(i) {
             self.put(i);
@@ -7805,7 +7287,6 @@ extend Gen {
         }
     }
 
-    // The lane operation `kind` (VL_*) on lanes of `lt`; an extraction or a replacement takes its lane next.
     fn lane_op(self: &mut Self, kind: u8, lt: u8) {
         let code = if is_float(lt) {
             let f = ast::pick(lt == T_F64, 1u32, 0);
@@ -7827,8 +7308,6 @@ extend Gen {
         self.sop(code);
     }
 
-    // Whether instruction `t` (not an O_VOP) has a SIMD128 form: its 16-byte vector operands and result may
-    // live in v128 locals or in memory.
     const fn vform(self: &Self, t: Inst) bool {
         let op = t.op;
         if op >= O_SEXT && op <= O_UITOFP {
@@ -7859,7 +7338,6 @@ extend Gen {
         return op >= O_FADD && op <= O_FNEG || op == O_FSQRT || op == O_SPLAT || op == O_VSEL || op == O_VINSERT || op == O_VZIPLO || op == O_VZIPHI || op == O_VUNZIP;
     }
 
-    // Whether vector `v` holds one value in every lane: a splat, or a wide constant whose lanes repeat.
     const fn uniform(self: &Self, v: Value) bool {
         if (v & (VPARAM | VFLAG)) != 0 {
             return false;
@@ -7877,7 +7355,6 @@ extend Gen {
         return lb == 64 || (x >> lb | x << 64 - lb) == x;
     }
 
-    // Push the i32 count of a shift by uniform vector `v` (lanes of `lt`): its lane 0.
     fn shift_count(self: &mut Self, v: Value, lt: u8) {
         let t = self.b().insts[v as usize];
         if t.op == O_WCONST {
@@ -7892,7 +7369,6 @@ extend Gen {
         }
     }
 
-    // Instruction `i` (`vform`) in SIMD128.
     fn vinst(self: &mut Self, i: u32, t: Inst) bool {
         let op = t.op;
         if op >= O_SEXT && op <= O_UITOFP {
@@ -7905,7 +7381,6 @@ extend Gen {
         return true;
     }
 
-    // Instruction `i` (`vform`, not a conversion) onto the stack.
     fn vpush(self: &mut Self, i: u32, t: Inst) {
         let op = t.op;
         let lt = lane_type(t.ty);
@@ -7925,8 +7400,6 @@ extend Gen {
             self.vget(t.b);
             self.vget(t.c);
             self.vget(t.a);
-            // Of a lane mask (each lane all ones or 0) relaxed SIMD's lane select takes either bit of a
-            // lane: the bit select's result.
             let mt = self.vt(t.a);
             if self.p().cpu_of(self.b()).relaxed && is_int(lane_type(mt)) && lane_mask(self.b(), t.a, lv::MASK_DEPTH) {
                 self.sop(V_LANESELECT + type_bytes(lane_type(mt), 4).trailing_zeros() as u32);
@@ -7934,8 +7407,6 @@ extend Gen {
                 self.sop(0x52);
             }
         } else if op == O_VZIPLO || op == O_VZIPHI || op == O_VUNZIP {
-            // Lane j of a zip is lane j / 2 (plus half the lanes for the high halves) of `a` (j even) or `b`;
-            // of an unzip lane 2j + aux of `a ++ b`. `b`'s lanes start at byte 16.
             let eb = type_bytes(lt, 4);
             let n = lanes(t.ty);
             let nr = 16 / eb;
@@ -7956,7 +7427,6 @@ extend Gen {
             self.vget(t.b);
             self.shuffle(&idx);
         } else if op == O_VSUMW && zero_vec(self.b(), t.a) {
-            // A zero accumulator, which the sum does not read: the sums alone.
             self.vsum_pairs(t.b, lane_type(self.vt(t.b)), lt);
         } else if op == O_VSUMW {
             self.vget(t.a);
@@ -7967,7 +7437,6 @@ extend Gen {
             let sg = (t.aux & DOT_SIGNED) != 0;
             let zero = zero_vec(self.b(), t.a);
             if eb == 2 {
-                // `i32x4.dot_i16x8_s` of the operands, plus the accumulator.
                 if !zero {
                     self.vget(t.a);
                 }
@@ -7983,7 +7452,6 @@ extend Gen {
                 let b_i7 = cb && kb <= 127;
                 let c_i7 = cc && kc <= 127;
                 if sg && self.p().cpu_of(self.b()).relaxed && (b_i7 || c_i7) {
-                    // `i32x4.relaxed_dot_i8x16_i7x16_add_s(signed_data, i7_const, acc)`.
                     let (sv, kv) = if c_i7 {
                         (t.b, t.c)
                     } else {
@@ -8009,7 +7477,6 @@ extend Gen {
                         self.sop(V_ADD[k]);
                     }
                 } else {
-                    // General 1-byte dot product: `extmul_low`/`high` -> `extadd_pairwise` -> shuffle+add.
                     let u = ast::pick(!sg, 2u32, 0);
                     let pa = ast::pick(sg, 0x7Eu32, 0x7F);
                     let lo = self.tmp(w::V128);
@@ -8042,7 +7509,6 @@ extend Gen {
                 }
             }
         } else if op == O_VMULW {
-            // `extmul` of the operands' low or high lanes, unsigned 2 past the signed form.
             self.vget(t.a);
             self.vget(t.b);
             self.sop(
@@ -8053,7 +7519,6 @@ extend Gen {
                 ),
             );
         } else if op == O_MULHS || op == O_MULHU {
-            // The double-width products of the low and high lanes, then each one's high half.
             let u = ast::pick(op == O_MULHU, 2u32, 0);
             let eb = 1u32 << k as u32;
             self.vget(t.a);
@@ -8091,8 +7556,6 @@ extend Gen {
         } else if op == O_MUL && k == 0 {
             self.vmul_i8x16(t.a, t.b);
         } else {
-            // A commutative operation reads the value the instruction before computed first: it stays on the
-            // stack (`stack_values`).
             let swap = op != O_SUB && (t.b & (VPARAM | VFLAG)) == 0 && t.b + 1 == i;
             self.vget(ast::pick(swap, t.b, t.a));
             self.vget(ast::pick(swap, t.a, t.b));
@@ -8113,8 +7576,6 @@ extend Gen {
         }
     }
 
-    // The lane-wise comparison `t` of 16-byte vectors (`O_VCMP`): its mask on the stack. Unsigned 8-byte lanes
-    // compare as signed with their sign bits flipped.
     fn vcmp_reg(self: &mut Self, t: Inst) {
         let lt = lane_type(self.vt(t.a));
         let c = t.aux;
@@ -8151,8 +7612,6 @@ extend Gen {
         self.sop(V_EQ[3] + V_CMP64[sc as usize]);
     }
 
-    // Push 16-byte integer vector `v` (lanes of `nl`) with its runs of adjacent lanes summed into lanes of
-    // `lt`, zero-extended (`O_VSUMW`): each step doubles the lane width, at most three.
     fn vsum_pairs(self: &mut Self, v: Value, nl: u8, lt: u8) {
         self.vget(v);
         let mut eb = type_bytes(nl, 4);
@@ -8190,7 +7649,6 @@ extend Gen {
     }
 
     fn vsum_u32_to_u64(self: &mut Self) {
-        // Each 8-byte lane: its low 4 bytes plus its high 4.
         let x = self.tmp(w::V128);
         self.c.local(w::LOCAL_TEE, x);
         self.vconst(0xFFFFFFFF, 0xFFFFFFFF);
@@ -8217,8 +7675,6 @@ extend Gen {
         self.shuffle(&idx);
     }
 
-    // Whether bitcast `t` has a SIMD128 form: between a vector that fits a v128 (`vfit`) and a vector or an
-    // i128 of its size, or a scalar of its size (lane 0).
     const fn cast_fits(self: &Self, t: Inst) bool {
         let from = self.vt(t.a);
         let n = type_bytes(t.ty, 4);
@@ -8233,9 +7689,6 @@ extend Gen {
         return conv_form_of(self.b(), t);
     }
 
-    // Push vector `v` (lanes of `fl`, at most 16 bytes) as a v128 of its low lanes extended to `te` bytes
-    // (signed `sg`): a vector of 8 bytes in memory takes the first step in its load (`i16x8.load8x8_s` ..);
-    // each step doubles the lane width, at most three.
     fn vext_low(self: &mut Self, v: Value, fl: u8, sg: bool, te: u32) {
         let mut e = type_bytes(fl, 4);
         if !self.mem_v(v) || type_bytes(self.vt(v), 4) != 8 || e >= te {
@@ -8252,7 +7705,6 @@ extend Gen {
         }
     }
 
-    // Conversion `t` (`conv_form`) into instruction `i`.
     fn vconv(self: &mut Self, i: u32, t: Inst) {
         let op = t.op;
         let st = self.vt(t.a);
@@ -8264,7 +7716,6 @@ extend Gen {
         let sg = op == O_SEXT || op == O_SITOFP || op == O_FPTOSI;
         let mut idx: [u8; 16] = [0; 16];
         if tb == 32 {
-            // A widening of 16 bytes: the low lanes' result, then the high lanes'.
             let h = self.home[i as usize];
             if h == NONE {
                 return;
@@ -8298,7 +7749,6 @@ extend Gen {
         }
         self.vpre(i);
         if fb == 32 {
-            // A narrowing of 32 bytes: each half's lanes, then the bytes of both.
             let h = self.mhome(t.a);
             for half in 0..2u32 {
                 self.c.local(w::LOCAL_GET, self.fp);
@@ -8321,7 +7771,6 @@ extend Gen {
         } else if op == O_SEXT || op == O_ZEXT {
             self.vext_low(t.a, fl, sg, te);
         } else if op == O_TRUNC {
-            // Each lane's low bytes.
             self.vget_one(t.a);
             for j in 0..16u32 {
                 idx[j as usize] = (j / te % (16 / fe) * fe + j % te) as u8;
@@ -8335,9 +7784,8 @@ extend Gen {
             self.sop(0x5E);
         } else if op == O_SITOFP || op == O_UITOFP {
             if te == 8 && fe == 8 {
-                // Exact 64-bit integer to f64 via 32-bit magic-exponent split (single rounding).
+                // Exact single-rounding 64-bit int -> f64 via 32-bit magic-exponent split (2^52 and 2^84 biases).
                 let x = self.vlocal(t.a);
-                // hi = ((x >> 32) ^ (sg ? 0x80000000 : 0)) | 0x4530000000000000 - bias.
                 self.c.local(w::LOCAL_GET, x);
                 self.c.i32_const(32);
                 self.sop(V_SHL[3] + 2);
@@ -8349,14 +7797,13 @@ extend Gen {
                 self.sop(0x50);
                 let bias: u64 = ast::pick(sg, 0x4530000080100000u64, 0x4530000000100000);
                 self.vconst(bias, bias);
-                self.sop(0xF1); // f64x2.sub
-                // lo = (x & 0xFFFFFFFF) | 0x4330000000000000.
+                self.sop(0xF1);
                 self.c.local(w::LOCAL_GET, x);
                 self.vconst(0x00000000FFFFFFFF, 0x00000000FFFFFFFF);
                 self.sop(0x4E);
                 self.vconst(0x4330000000000000, 0x4330000000000000);
                 self.sop(0x50);
-                self.sop(0xF0); // f64x2.add
+                self.sop(0xF0);
             } else if te == 8 {
                 self.vget(t.a);
                 self.sop(ast::pick(sg, 0xFEu32, 0xFF));
@@ -8372,13 +7819,10 @@ extend Gen {
     }
 }
 
-// Per narrow lane size (1, 2, 4 bytes): the signed minimum (+1: unsigned; +2: the maximums); per size (1, 2
-// bytes) the signed saturating sum (+1: unsigned; +3: the differences).
 const V_MIN: [u32; 3] = [0x76, 0x96, 0xB6];
 const V_SAT: [u32; 2] = [0x6F, 0x8F];
 
 extend Gen {
-    // A local holding 16-byte value `v`: its own, or a scratch one loaded from its home.
     fn vlocal(self: &mut Self, v: Value) u32 {
         let x = self.vx(v);
         if !self.mem_v(v) && x != NONE && self.local_of[x as usize] != NONE {
@@ -8398,9 +7842,6 @@ extend Gen {
         return vop_form_of(self.p().cpu_of(self.b()), self.b(), t);
     }
 
-    // Masked pointer access `t` of `mask_v128` into instruction `i`: constant full mask uses `v128.load`/`store`;
-    // constant contiguous 4/8/12-byte prefixes use `load/store64_lane` & `32_lane`; general constant or dynamic
-    // masks use per-lane `v128.load/store<bits>_lane` (guarded by `if` when dynamic).
     fn vmask_reg(self: &mut Self, i: u32, t: Inst) {
         let b = self.b();
         let store = (t.aux & VOP_CODE) as u32 == core::OP_SIMD + core::SIMD_STORE_MASKED_PTR as u32;
@@ -8587,9 +8028,6 @@ extend Gen {
         let c = (code - core::OP_SIMD) as u8;
         let rule = core::simd_op(c).rule;
         if c >= core::SIMD_CMP_EQ && c <= core::SIMD_CMP_GE && !is_vec(t.ty) {
-            // A comparison's bits (`vop_form`): the lane mask's signs by `bitmask` (0x64 with the lane
-            // size's log times 0x20: `i8x16`, `i16x8`, `i32x4`, `i64x2`). A signed `lt` with zeros is the
-            // first operand's signs.
             let (cc, p, q) = mask_cmp_of(b, t).unwrap();
             if cc == C_SLT && zero_vec(b, q) {
                 self.vget(p);
@@ -8626,7 +8064,6 @@ extend Gen {
             self.sop(w::V128_LOAD);
             self.c.memarg(4, 0);
             self.c.local(w::LOCAL_SET, idx);
-            // bitselect(fill, swizzle(v, idx), idx >>s 7): 0xFF picks fill, 0..15 picks swizzle.
             self.vget(b.pool[t.a as usize + 2]);
             self.vget(b.pool[t.a as usize + 1]);
             self.c.local(w::LOCAL_GET, idx);
@@ -8640,7 +8077,6 @@ extend Gen {
         }
         self.vpre(i);
         if c == core::SIMD_SWIZZLE_ZERO && t.c == VNONE {
-            // Indices below 16: relaxed SIMD's swizzle gives the exact one's lanes.
             let ix = b.pool[t.a as usize + 1];
             self.vget(a);
             self.vget(ix);
@@ -8651,8 +8087,6 @@ extend Gen {
             return true;
         }
         if rule == core::SR_INDEX {
-            // Lane j is lane idx[j] of `a` (`a ++ b` for a shuffle, `b`'s lanes from byte 16). Of three
-            // vectors, a second shuffle takes the third's lanes (from byte 16) beside the first's others.
             let eb = type_bytes(lt, 4);
             let n = lanes(self.vt(a));
             let cnt = b.pool[t.c as usize];
@@ -8718,7 +8152,6 @@ extend Gen {
             self.vget(b.pool[t.a as usize + 2]);
             self.sop(ast::pick(lt == T_F64, 0x107u32, 0x105));
         } else if c == core::SIMD_BSWAP {
-            // Byte j of a lane from byte eb - 1 - j.
             let eb = type_bytes(lt, 4);
             let mut idx: [u8; 16] = [0; 16];
             for j in 0..16u32 {
@@ -8727,8 +8160,6 @@ extend Gen {
             self.vget_one(a);
             self.shuffle(&idx);
         } else if c == core::SIMD_POPCNT {
-            // Per byte, then sums of pairs up to the lane: `i16x8.extadd_pairwise_i8x16_u`,
-            // `i32x4.extadd_pairwise_i16x8_u`, and low+high 32-bit halves for 64-bit lanes.
             let eb = type_bytes(lt, 4);
             self.vget(a);
             self.sop(w::I8X16_POPCNT);
@@ -8753,8 +8184,6 @@ extend Gen {
         return true;
     }
 
-    // Push the lane rule `c` (`core::SR_VEC`) of 16-byte vectors `a` and `y` (VNONE for one operand), lanes
-    // of `lt` (signed `sg`); `number`: a float minimum's or maximum's `a` holds no NaN (VOP_NUMBER).
     fn vec_rule(self: &mut Self, c: u8, a: Value, y: Value, lt: u8, sg: bool, number: bool) {
         let k = size_log(lt) as usize;
         let f = ast::pick(lt == T_F64, 1u32, 0);
@@ -8766,7 +8195,6 @@ extend Gen {
             let x = self.vlocal(a);
             let z = self.vlocal(y);
             if c == core::SIMD_ABS_DIFF {
-                // The larger lane less the smaller.
                 self.int_minmax(x, z, lt, sg, true);
                 self.int_minmax(x, z, lt, sg, false);
                 self.sop(V_SUB[k]);
@@ -8808,10 +8236,8 @@ extend Gen {
         } else if c == core::SIMD_SAT_ADD || c == core::SIMD_SAT_SUB {
             V_SAT[k] + ast::pick(c == core::SIMD_SAT_SUB, 3u32, 0) + ast::pick(sg, 0u32, 1)
         } else if sg {
-            // A signed lane's absolute value, the lowest value its own.
             0x60 + 0x20 * k as u32
         } else {
-            // An unsigned lane is its absolute value.
             NOP
         };
         if code != NOP {
@@ -8819,8 +8245,6 @@ extend Gen {
         }
     }
 
-    // Push the lane-wise minimum (`max`: maximum) of v128 locals `x` and `z` (lanes of `lt`, signed `sg`).
-    // 8-byte lanes select by a comparison, unsigned ones with their sign bits flipped.
     fn int_minmax(self: &mut Self, x: u32, z: u32, lt: u8, sg: bool, max: bool) {
         let k = size_log(lt) as usize;
         if k < 3 {
@@ -8829,7 +8253,6 @@ extend Gen {
             self.sop(V_MIN[k] + ast::pick(max, 2u32, 0) + ast::pick(sg, 0u32, 1));
             return;
         }
-        // bitselect(x, z, x > z) is the maximum; bitselect(z, x, x > z) the minimum.
         self.c.local(w::LOCAL_GET, ast::pick(max, x, z));
         self.c.local(w::LOCAL_GET, ast::pick(max, z, x));
         let ls: [u32; 2] = [x, z];
@@ -8844,11 +8267,6 @@ extend Gen {
         self.sop(0x52);
     }
 
-    // Push the float lane rule `c` (SIMD_MIN, SIMD_MAX, SIMD_MINIMUM, SIMD_MAXIMUM) of 16-byte vectors `a`
-    // and `y` (f64 lanes when `dd`) by the lane loops' `fminmax`: SIMD128's `min` or `max`, which orders -0
-    // below +0, past the NaNs. SIMD_MIN and SIMD_MAX take the other operand of a NaN, and of two NaNs `a`
-    // with its quiet bit set; SIMD_MINIMUM and SIMD_MAXIMUM take a NaN operand, `a` first. An `a` without a
-    // NaN (`number`) is the result where `y` holds one.
     fn float_minmax(self: &mut Self, c: u8, a: Value, y: Value, dd: bool, number: bool) {
         let x = self.vlocal(a);
         let z = self.vlocal(y);
@@ -8870,7 +8288,6 @@ extend Gen {
         self.c.local(w::LOCAL_GET, x);
         self.sop(ne);
         self.c.local(w::LOCAL_SET, an);
-        // `a`'s lanes where the second mask holds (SIMD_MIN, SIMD_MAX: `y`'s NaNs; else `a`'s).
         self.c.local(w::LOCAL_GET, x);
         if num {
             self.c.local(w::LOCAL_GET, an);
@@ -8879,8 +8296,6 @@ extend Gen {
             self.sop(0x4E);
             self.sop(0x50);
         }
-        // `y`'s lanes where the first holds (SIMD_MIN, SIMD_MAX: `a`'s NaNs; else `y`'s), else the minimum or
-        // maximum.
         self.c.local(w::LOCAL_GET, z);
         self.c.local(w::LOCAL_GET, x);
         self.c.local(w::LOCAL_GET, z);
@@ -8897,8 +8312,6 @@ extend Gen {
         }
     }
 
-    // Whether every use of instruction `i`'s value tests whether it is 0: a branch's or a select's condition,
-    // a comparison with 0 for (in)equality. One pass over the body answers for every value.
     fn truth_only(self: &mut Self, i: u32) bool {
         let b = self.b();
         let n = b.insts.len();
@@ -8912,8 +8325,6 @@ extend Gen {
                     if (x & (VPARAM | VFLAG)) != 0 || x == VNONE {
                         continue;
                     }
-                    // A condition's comparison folded into it reads `x` there. A select that adds its
-                    // condition (`inc_fold`) reads it whole.
                     let at_cond = t.op == O_BR || t.op == O_SELECT && t.b != x && t.c != x && self.inc_fold(t) == 0;
                     let c = if at_cond && (t.a & (VPARAM | VFLAG)) == 0 && self.lv.pfold[t.a as usize] {
                         b.insts[t.a as usize]
@@ -8928,7 +8339,6 @@ extend Gen {
                         self.not_truth[x as usize] = true;
                         continue;
                     }
-                    // A second read of `x` in one instruction (an edge's argument) reads it whole.
                     let mut occ: u32 = 0;
                     for q in 0..us.len() {
                         occ += ast::pick(us[q] == x, 1u32, 0);
@@ -8942,8 +8352,6 @@ extend Gen {
         return self.lv.uses[i as usize] != 0 && !self.not_truth[i as usize];
     }
 
-    // Reduction `c` (`vop_form`) of vector `a` (lanes of `lt`, signed `sg`) into instruction `i`:
-    // each step folds the upper half of the lanes it has left into the lower half, at most four; then lane 0.
     fn vreduce_reg(self: &mut Self, i: u32, c: u8, a: Value, lt: u8, sg: bool) {
         let eb = type_bytes(lt, 4);
         let k = size_log(lt) as usize;
@@ -8962,8 +8370,6 @@ extend Gen {
         } else {
             V_MUL[k]
         };
-        // An `or` of 16 bytes whose uses test it against 0 alone: whether a lane is not 0 (in an 8-byte vector,
-        // the register's upper lanes are not its own).
         if c == core::SIMD_REDUCE_OR && type_bytes(self.vt(a), 4) == 16 && self.truth_only(i) {
             self.vget(a);
             self.sop(0x53);
@@ -8989,7 +8395,6 @@ extend Gen {
         let pair = (c == core::SIMD_REDUCE_MIN || c == core::SIMD_REDUCE_MAX) && k == 3;
         let acc = self.tmp(w::V128);
         let s = self.tmp(w::V128);
-        // The first step reads a vector in its own local there (no copy to `acc`).
         let own = if pair || self.mem_v(a) {
             NONE
         } else {
@@ -9030,17 +8435,12 @@ extend Gen {
     }
 }
 
-// ---- Inline assembly ----
-
 extend Gen {
-    // The text of body message `m`.
     const fn msg_text(self: &Self, m: u32) str {
         let p = self.p();
         return p.spell(p.msgs[self.b().msgs[m as usize] as usize]);
     }
 
-    // Inline assembly (`O_ASM`) without operands: its instructions in place, which leave the operand
-    // stack as they find it. A template that names operands has no form here.
     fn asm_inst(self: &mut Self, t: Inst) bool {
         let b = self.b();
         if asm_nout(b, t.c) + asm_nin(b, t.c) != 0 {
@@ -9050,7 +8450,6 @@ extend Gen {
         return self.asm_text(&tpl);
     }
 
-    // Assemble template `text` onto the code, its symbols as relocations.
     fn asm_text(self: &mut Self, text: str) bool {
         return self.asm_text_opt(text, true);
     }
@@ -9118,7 +8517,6 @@ extend Gen {
         return true;
     }
 
-    // A naked function: its templates' code alone, then the body's `end`.
     fn naked(self: &mut Self, s: u32) bool {
         self.c.clear();
         self.rels.truncate(0);
@@ -9139,7 +8537,7 @@ extend Gen {
     }
 }
 
-/// Whether the wasm generator keeps `O_VOP` or vector conversion `t` for SIMD128 lowering.
+/// Return whether `wasmgen` lowers `O_VOP` or vector conversion `t` via SIMD128.
 pub(package) const fn keeps_vop(cpu: Cpu, b: &Body, _i: u32, t: Inst) bool {
     if cpu.vector < 16 {
         return false;

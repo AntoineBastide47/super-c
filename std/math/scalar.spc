@@ -1,9 +1,7 @@
-// The element types of std::math. `Elem` is every vector element (`bool` and the numbers), `Scalar` the
-// numbers, `Float` f32, f64 and every `Float<E, F>` (f16, bf16, f128, ..), `Int` the built-in integers,
-// `Int<N>` and `UInt<N>`. `+ - * / %`, negation and shifts of `u8`..`u64`, `i8` and `i16` wrap; on `i32`,
-// `i64`, `Int<N>` and `UInt<N>` they keep Super-C's checked overflow: a trap in a profile with overflow
-// checks. A `Float<E, F>` rounds once per operation, as its own operators do; its elementary functions are
-// std::math::wide's. Float comparisons are IEEE (NaN is unordered), not the total order of `Ord`.
+// Element type interfaces (`Elem`, `Scalar`, `Float`, `Int`) and mathematical constants for `std::math`.
+// Built-in `u8`..`u64`, `i8`, and `i16` arithmetic wraps; `i32`, `i64`, `Int<N>`, and `UInt<N>` use checked overflow.
+// `Float<E, F>` rounds once per operation and delegates elementary functions to `std::math::wide`; `f32`/`f64` use libc.
+// Float comparisons follow IEEE semantics (NaN is unordered), distinct from the total order of `Eq`/`Ord`.
 
 import std::float as sf;
 import std::int as si;
@@ -20,173 +18,214 @@ extern "C" {
     fn nextafterf(x: f32, y: f32) f32;
 }
 
-/// A vector element: `bool` or a `Scalar`. `equal` and `not_equal` are IEEE for floats; `==` is the type's
-/// `Eq`, a float's total order.
+/// Vector element type: `bool` or a [`Scalar`].
+///
+/// [`Elem::equal`] and [`Elem::not_equal`] use IEEE semantics for floats, whereas `==` uses `Eq` total order.
 pub interface Elem: Copy + Eq {
+    /// Returns whether `self` equals `other` (IEEE semantics for floats).
     const fn equal(self: Self, other: Self) bool
         panics if false;
+    /// Returns whether `self` differs from `other` (IEEE semantics for floats).
     const fn not_equal(self: Self, other: Self) bool
         panics if false;
 }
 
-/// A number: `i8`..`i64`, `u8`..`u64`, `f32`, `f64`, `Int<N>`, `UInt<N>` or `Float<E, F>`. The operators
-/// of a generic `T: Scalar` dispatch to these methods.
+/// Numeric element type: `i8`..`i64`, `u8`..`u64`, `f32`, `f64`, `Int<N>`, `UInt<N>`, or `Float<E, F>`.
 pub interface Scalar: Elem {
+    /// Adds `self` and `other`.
     fn add(self: &Self, other: &Self) Self;
+    /// Subtracts `other` from `self`.
     fn sub(self: &Self, other: &Self) Self;
+    /// Multiplies `self` by `other`.
     fn mul(self: &Self, other: &Self) Self;
-    /// Traps on an integer division by zero and on `MIN / -1` of `i32` and `i64`.
+    /// Divides `self` by `other`.
     fn div(self: &Self, other: &Self) Self;
+    /// Negates `self`.
     fn neg(self: &Self) Self;
+    /// Returns whether `self < other` (IEEE semantics for floats).
     const fn less(self: Self, other: Self) bool
         panics if false;
+    /// Returns whether `self <= other` (IEEE semantics for floats).
     const fn less_equal(self: Self, other: Self) bool
         panics if false;
+    /// Returns whether `self > other` (IEEE semantics for floats).
     const fn greater(self: Self, other: Self) bool
         panics if false;
+    /// Returns whether `self >= other` (IEEE semantics for floats).
     const fn greater_equal(self: Self, other: Self) bool
         panics if false;
+    /// Returns the additive identity `0`.
     const fn zero() Self
         panics if false;
+    /// Returns the multiplicative identity `1`.
     const fn one() Self
         panics if false;
-    /// `v as Self`: rounds to nearest for a float, truncates and saturates for an integer.
+    /// Converts `v` from `f64` to `Self`.
     fn from_f64(v: f64) Self;
+    /// Converts `v` from `f32` to `Self`.
     fn from_f32(v: f32) Self;
-    /// `v as Self`: wraps for an integer, rounds to nearest for a float.
+    /// Converts `v` from `i64` to `Self`.
     fn from_i64(v: i64) Self;
+    /// Converts `v` from `u64` to `Self`.
     fn from_u64(v: u64) Self;
-    /// `v as Self`, once from the exact value: rounds to nearest for a float, truncates and saturates
-    /// for an integer (NaN gives 0).
+    /// Converts a software float `v` to `Self`.
     fn from_float<const E: usize, const F: usize, const FAM: sf::FloatFamily>(v: sf::Float<E, F, FAM>) Self;
-    /// `v as Self`: wraps for an integer, rounds to nearest for a float.
+    /// Converts a fixed-width unsigned integer `v` to `Self`.
     fn from_uint<const M: usize>(v: si::UInt<M>) Self;
+    /// Converts a fixed-width signed integer `v` to `Self`.
     fn from_int<const M: usize>(v: si::Int<M>) Self;
-    /// A constant written as the f64 literal `v` and the decimal text `digits` of its exact value (60 or more
-    /// significant digits): `from_f64(v)` for f32, f64, the integers and the float formats exact in f64,
-    /// `digits` rounded once for a wider float format (decimal text needs an exponent field of at most 28
-    /// bits).
+    /// Converts a decimal constant given by `f64` approximation `v` and decimal string `digits` to `Self`.
     fn from_decimal(v: f64, digits: str) Self;
-    /// `self` converted to `U` with `as`, once from the exact value.
+    /// Converts `self` to target scalar type `U`.
     fn cast<U: Scalar>(self: Self) U;
-    /// The type letters of a vector, matrix or quaternion name: "" for f32, "d" for f64, "i" and "u" for
-    /// i32 and u32, "i8" .. "u64" for the other built-in integers, "i128", "u256", .. for `Int<N>` and
-    /// `UInt<N>`, a float format's std alias ("f16", "bf16", "f128", ..) or "f<bits>e<E>m<F>".
+    /// Appends the formatted scalar type name to `s`.
     fn push_name(s: &mut String);
-    /// The text of a component: C's `%f` of a built-in float or of a format exact in f64, C's `%d` of the
-    /// low 32 bits of a built-in integer, a wider float format's own `to_string` (`1.5e+0`: the digits that
-    /// read back as the value, in scientific notation), and the decimal value of `Int<N>` and `UInt<N>`.
+    /// Appends the formatted representation of `v` to `s`.
     fn push_value(s: &mut String, v: Self);
+    /// Returns `true` for floating-point types and `false` for integer types.
     const fn is_float() bool
         panics if false;
+    /// Returns `true` for signed types (signed integers and floats) and `false` for unsigned integers.
     const fn is_signed() bool
         panics if false;
 }
 
-/// `f32`, `f64` or a `Float<E, F>`. The functions of f32 and f64 are the C library's (`sqrt`, `sin`, ..),
-/// those of `Float<E, F>` std::math::wide's.
+/// Floating-point scalar type: `f32`, `f64`, or `Float<E, F>`.
+///
+/// Elementary functions call libc on `f32`/`f64` and `std::math::wide` on `Float<E, F>`.
 pub interface Float: Scalar {
-    /// The signed integer of the same width (`i32`, `i64`, `Int<1 + E + F>`).
+    /// Same-width signed integer type for bit reinterpretation.
     type Int;
-    /// The unsigned integer of the same width (`u32`, `u64`, `UInt<1 + E + F>`).
+    /// Same-width unsigned integer type for bit reinterpretation.
     type UInt;
+    /// Returns `self >= 0 ? self : -self` (`-0.0` remains `-0.0`, NaN remains NaN).
     const fn abs(self: Self) Self
         panics if false;
+    /// Rounds `self` toward negative infinity.
     fn floor(self: Self) Self;
+    /// Rounds `self` toward positive infinity.
     fn ceil(self: Self) Self;
+    /// Rounds `self` toward zero.
     const fn trunc(self: Self) Self;
-    /// Halves away from zero.
+    /// Rounds `self` to the nearest integer, ties away from zero.
     fn round(self: Self) Self;
+    /// Returns the square root of `self`.
     fn sqrt(self: Self) Self;
+    /// Returns `e^self`.
     fn exp(self: Self) Self;
+    /// Returns `2^self`.
     fn exp2(self: Self) Self;
-    /// The natural logarithm.
+    /// Returns the natural logarithm of `self`.
     fn ln(self: Self) Self;
+    /// Returns the base-2 logarithm of `self`.
     fn log2(self: Self) Self;
+    /// Returns `self^e`.
     fn pow(self: Self, e: Self) Self;
+    /// Returns the sine of `self` in radians.
     fn sin(self: Self) Self;
+    /// Returns the cosine of `self` in radians.
     fn cos(self: Self) Self;
+    /// Returns the tangent of `self` in radians.
     fn tan(self: Self) Self;
+    /// Returns the arc sine of `self` in radians.
     fn asin(self: Self) Self;
+    /// Returns the arc cosine of `self` in radians.
     fn acos(self: Self) Self;
+    /// Returns the arc tangent of `self` in radians.
     fn atan(self: Self) Self;
-    /// `atan2(self, x)`.
+    /// Returns the four-quadrant arc tangent of `self / x` in `[-pi, pi]`.
     fn atan2(self: Self, x: Self) Self;
+    /// Returns the hyperbolic sine of `self`.
     fn sinh(self: Self) Self;
+    /// Returns the hyperbolic cosine of `self`.
     fn cosh(self: Self) Self;
+    /// Returns the hyperbolic tangent of `self`.
     fn tanh(self: Self) Self;
+    /// Returns the inverse hyperbolic sine of `self`.
     fn asinh(self: Self) Self;
+    /// Returns the inverse hyperbolic cosine of `self`.
     fn acosh(self: Self) Self;
+    /// Returns the inverse hyperbolic tangent of `self`.
     fn atanh(self: Self) Self;
-    /// `self * a + b` rounded once.
+    /// Returns `self * a + b` with a single rounding.
     fn fma(self: Self, a: Self, b: Self) Self;
-    /// C's `fmod`: the remainder of `self / y`, with the sign of `self`.
+    /// Returns the floating-point remainder of `self / y`.
     fn fmod(self: Self, y: Self) Self;
-    /// C's `fmin`: the smaller value; a NaN loses to a number.
+    /// Returns the smaller of `self` and `other`, ignoring NaN when the other operand is a number.
     fn fmin(self: Self, other: Self) Self;
-    /// C's `fmax`: the larger value; a NaN loses to a number.
+    /// Returns the larger of `self` and `other`, ignoring NaN when the other operand is a number.
     fn fmax(self: Self, other: Self) Self;
-    /// C's `modf`: (fractional part, integral part), both with the sign of `self`.
+    /// Splits `self` into `(fractional, integral)` parts, both carrying the sign of `self`.
     fn modf(self: Self) (Self, Self);
-    /// C's `frexp`: (mantissa in [0.5, 1), exponent).
+    /// Splits `self` into `(mantissa, exponent)` with `|mantissa|` in `[0.5, 1)` for finite non-zeros.
     fn frexp(self: Self) (Self, i32);
-    /// C's `ldexp`: `self * 2^e`.
+    /// Returns `self * 2^e`.
     fn ldexp(self: Self, e: i32) Self;
-    /// C's `nextafter`: the next representable value after `self` toward `toward`.
+    /// Returns the next representable value after `self` in the direction of `toward`.
     fn next_after(self: Self, toward: Self) Self;
+    /// Returns `true` when `self` is NaN.
     const fn is_nan(self: Self) bool
         panics if false;
+    /// Returns `true` when `self` is positive or negative infinity.
     const fn is_inf(self: Self) bool
         panics if false;
-    /// The bit pattern, zero-extended (the low 32 bits for `f32`; the low 64 of a wider format).
+    /// Returns the low 64 bits of the IEEE bit encoding of `self`.
     const fn to_bits(self: Self) u64;
-    /// The value of the low `size * 8` bits of `b`.
+    /// Reinterprets `b` (zero-extended above 64 bits for wider floats) as `Self`.
     const fn from_bits(b: u64) Self;
-    /// The bit pattern as a signed integer.
+    /// Reinterprets `self`'s bit pattern as `Self::Int`.
     const fn bits_int(self: Self) Self::Int;
-    /// The bit pattern as an unsigned integer.
+    /// Reinterprets `self`'s bit pattern as `Self::UInt`.
     const fn bits_uint(self: Self) Self::UInt;
-    /// The value of the bit pattern `b`.
+    /// Reinterprets signed bit pattern `b` as `Self`.
     const fn from_bits_int(b: Self::Int) Self;
-    /// The value of the bit pattern `b`.
+    /// Reinterprets unsigned bit pattern `b` as `Self`.
     const fn from_bits_uint(b: Self::UInt) Self;
-    /// The distance of the encodings of `self` and `other` (the values between them, one more) when both
-    /// have the same sign bit; `u64::MAX` for different sign bits or a distance past it.
+    /// Returns the distance in ULPs between `self` and `other`.
     fn ulp_distance(self: Self, other: Self) u64;
-    /// The difference between 1 and the next larger value.
+    /// Returns machine epsilon, the difference between `1` and the next representable value.
     const fn epsilon() Self;
-    /// The largest finite value.
+    /// Returns the largest finite value of `Self`.
     fn max_finite() Self;
-    /// The smallest positive normal value.
+    /// Returns the smallest positive normal value of `Self`.
     fn min_positive() Self;
+    /// Returns positive infinity, or the largest finite value for `FINITE_ONLY` formats.
     fn infinity() Self;
-    /// A quiet NaN.
+    /// Returns a quiet NaN value of `Self`.
     const fn nan() Self;
 }
 
-/// `i8`..`i64`, `u8`..`u64`, `Int<N>` or `UInt<N>`. Shift counts have the shifted type.
+/// Integer scalar type: `i8`..`i64`, `u8`..`u64`, `Int<N>`, or `UInt<N>`.
 pub interface Int: Scalar {
-    /// Traps on a zero divisor and on `MIN % -1` of `i32` and `i64`.
+    /// Returns the remainder of `self / other`.
     fn rem(self: &Self, other: &Self) Self;
+    /// Returns bitwise AND of `self` and `other`.
     fn bit_and(self: &Self, other: &Self) Self;
+    /// Returns bitwise OR of `self` and `other`.
     fn bit_or(self: &Self, other: &Self) Self;
+    /// Returns bitwise XOR of `self` and `other`.
     fn bit_xor(self: &Self, other: &Self) Self;
+    /// Returns bitwise NOT of `self`.
     fn bit_not(self: &Self) Self;
-    /// Traps on a count below 0 or of 32 or more for 8-, 16- and 32-bit types (an 8- or 16-bit value
-    /// shifts as an `i32`), of 64 or more for 64-bit ones.
+    /// Shifts `self` left by `n` bits.
     fn shl(self: &Self, n: Self) Self;
-    /// Arithmetic for a signed type; the same counts trap as for `shl`.
+    /// Shifts `self` right by `n` bits (arithmetic for signed types, logical for unsigned).
     fn shr(self: &Self, n: Self) Self;
+    /// Returns the number of set bits in `self`.
     const fn count_ones(self: Self) i32;
-    /// The bit width for zero.
+    /// Returns the number of leading zero bits in `self`.
     const fn leading_zeros(self: Self) i32;
-    /// The bit width for zero.
+    /// Returns the number of trailing zero bits in `self`.
     const fn trailing_zeros(self: Self) i32;
+    /// Returns the bit width of `Self`.
     const fn bits() i32;
+    /// Returns the minimum representable value of `Self`.
     const fn min_value() Self;
+    /// Returns the maximum representable value of `Self`.
     const fn max_value() Self;
-    /// Sign-extended for a signed type, zero-extended for an unsigned one.
+    /// Returns the low 64 bits of `self` as `i64` (sign-extended for narrower signed types).
     const fn to_i64(self: Self) i64;
+    /// Returns the low 64 bits of `self` as `u64`.
     const fn to_u64(self: Self) u64;
 }
 
@@ -1800,15 +1839,12 @@ extend u64 as Int {
     }
 }
 
-// Each constant is its literal rounded to f64, then converted to `T` with `as` (an integer `T`
-// truncates).
-
-/// The difference between 1 and the next larger `T`.
+/// Returns machine epsilon, the difference between `1` and the next larger representable `T`.
 pub fn epsilon<T: Float>() T {
     return T::epsilon();
 }
 
-/// pi.
+/// Returns `pi`.
 pub fn pi<T: Float>() T {
     return T::from_decimal(
         3.14159265358979323846264338327950288,
@@ -1816,7 +1852,7 @@ pub fn pi<T: Float>() T {
     );
 }
 
-/// cos(1 / 2).
+/// Returns `cos(1 / 2)`.
 pub fn cos_one_over_two<T: Scalar>() T {
     return T::from_decimal(
         0.877582561890372716130286068203503191,
@@ -1824,7 +1860,7 @@ pub fn cos_one_over_two<T: Scalar>() T {
     );
 }
 
-/// 0.
+/// Returns `0`.
 pub const fn zero<T: Scalar>() T
     ensures |r| r == T::zero()
     panics if false
@@ -1832,7 +1868,7 @@ pub const fn zero<T: Scalar>() T
     return T::zero();
 }
 
-/// 1.
+/// Returns `1`.
 pub const fn one<T: Scalar>() T
     ensures |r| r == T::one()
     panics if false
@@ -1840,7 +1876,7 @@ pub const fn one<T: Scalar>() T
     return T::one();
 }
 
-/// pi * 2.
+/// Returns `2 * pi`.
 pub fn two_pi<T: Scalar>() T {
     return T::from_decimal(
         6.28318530717958647692528676655900576,
@@ -1848,12 +1884,12 @@ pub fn two_pi<T: Scalar>() T {
     );
 }
 
-/// pi * 2, the unit circle's circumference.
+/// Returns `tau = 2 * pi`, the circumference of the unit circle.
 pub fn tau<T: Scalar>() T {
     return two_pi::<T>();
 }
 
-/// The square root of pi.
+/// Returns `sqrt(pi)`.
 pub fn root_pi<T: Scalar>() T {
     return T::from_decimal(
         1.772453850905516027,
@@ -1861,7 +1897,7 @@ pub fn root_pi<T: Scalar>() T {
     );
 }
 
-/// pi / 2.
+/// Returns `pi / 2`.
 pub fn half_pi<T: Scalar>() T {
     return T::from_decimal(
         1.57079632679489661923132169163975144,
@@ -1869,7 +1905,7 @@ pub fn half_pi<T: Scalar>() T {
     );
 }
 
-/// pi * 3 / 2.
+/// Returns `3 * pi / 2`.
 pub fn three_over_two_pi<T: Scalar>() T {
     return T::from_decimal(
         4.71238898038468985769396507491925432,
@@ -1877,7 +1913,7 @@ pub fn three_over_two_pi<T: Scalar>() T {
     );
 }
 
-/// pi / 4.
+/// Returns `pi / 4`.
 pub fn quarter_pi<T: Scalar>() T {
     return T::from_decimal(
         0.785398163397448309615660845819875721,
@@ -1885,7 +1921,7 @@ pub fn quarter_pi<T: Scalar>() T {
     );
 }
 
-/// 1 / pi.
+/// Returns `1 / pi`.
 pub fn one_over_pi<T: Scalar>() T {
     return T::from_decimal(
         0.318309886183790671537767526745028724,
@@ -1893,7 +1929,7 @@ pub fn one_over_pi<T: Scalar>() T {
     );
 }
 
-/// 1 / (pi * 2).
+/// Returns `1 / (2 * pi)`.
 pub fn one_over_two_pi<T: Scalar>() T {
     return T::from_decimal(
         0.159154943091895335768883763372514362,
@@ -1901,7 +1937,7 @@ pub fn one_over_two_pi<T: Scalar>() T {
     );
 }
 
-/// 2 / pi.
+/// Returns `2 / pi`.
 pub fn two_over_pi<T: Scalar>() T {
     return T::from_decimal(
         0.636619772367581343075535053490057448,
@@ -1909,7 +1945,7 @@ pub fn two_over_pi<T: Scalar>() T {
     );
 }
 
-/// 4 / pi.
+/// Returns `4 / pi`.
 pub fn four_over_pi<T: Scalar>() T {
     return T::from_decimal(
         1.273239544735162686151070106980114898,
@@ -1917,7 +1953,7 @@ pub fn four_over_pi<T: Scalar>() T {
     );
 }
 
-/// 2 / sqrt(pi).
+/// Returns `2 / sqrt(pi)`.
 pub fn two_over_root_pi<T: Scalar>() T {
     return T::from_decimal(
         1.12837916709551257389615890312154517,
@@ -1925,7 +1961,7 @@ pub fn two_over_root_pi<T: Scalar>() T {
     );
 }
 
-/// 1 / sqrt(2).
+/// Returns `1 / sqrt(2)`.
 pub fn one_over_root_two<T: Scalar>() T {
     return T::from_decimal(
         0.707106781186547524400844362104849039,
@@ -1933,7 +1969,7 @@ pub fn one_over_root_two<T: Scalar>() T {
     );
 }
 
-/// sqrt(pi / 2).
+/// Returns `sqrt(pi / 2)`.
 pub fn root_half_pi<T: Scalar>() T {
     return T::from_decimal(
         1.253314137315500251,
@@ -1941,7 +1977,7 @@ pub fn root_half_pi<T: Scalar>() T {
     );
 }
 
-/// sqrt(pi * 2).
+/// Returns `sqrt(2 * pi)`.
 pub fn root_two_pi<T: Scalar>() T {
     return T::from_decimal(
         2.506628274631000502,
@@ -1949,7 +1985,7 @@ pub fn root_two_pi<T: Scalar>() T {
     );
 }
 
-/// sqrt(ln(4)).
+/// Returns `sqrt(ln(4))`.
 pub fn root_ln_four<T: Scalar>() T {
     return T::from_decimal(
         1.17741002251547469,
@@ -1957,7 +1993,7 @@ pub fn root_ln_four<T: Scalar>() T {
     );
 }
 
-/// e.
+/// Returns Euler's number `e`.
 pub fn e<T: Scalar>() T {
     return T::from_decimal(
         2.71828182845904523536,
@@ -1965,7 +2001,7 @@ pub fn e<T: Scalar>() T {
     );
 }
 
-/// Euler's constant.
+/// Returns the Euler-Mascheroni constant `gamma`.
 pub fn euler<T: Scalar>() T {
     return T::from_decimal(
         0.577215664901532860606,
@@ -1973,7 +2009,7 @@ pub fn euler<T: Scalar>() T {
     );
 }
 
-/// sqrt(2).
+/// Returns `sqrt(2)`.
 pub fn root_two<T: Scalar>() T {
     return T::from_decimal(
         1.41421356237309504880168872420969808,
@@ -1981,7 +2017,7 @@ pub fn root_two<T: Scalar>() T {
     );
 }
 
-/// sqrt(3).
+/// Returns `sqrt(3)`.
 pub fn root_three<T: Scalar>() T {
     return T::from_decimal(
         1.73205080756887729352744634150587236,
@@ -1989,7 +2025,7 @@ pub fn root_three<T: Scalar>() T {
     );
 }
 
-/// sqrt(5).
+/// Returns `sqrt(5)`.
 pub fn root_five<T: Scalar>() T {
     return T::from_decimal(
         2.23606797749978969640917366873127623,
@@ -1997,7 +2033,7 @@ pub fn root_five<T: Scalar>() T {
     );
 }
 
-/// ln(2).
+/// Returns `ln(2)`.
 pub fn ln_two<T: Scalar>() T {
     return T::from_decimal(
         0.693147180559945309417232121458176568,
@@ -2005,7 +2041,7 @@ pub fn ln_two<T: Scalar>() T {
     );
 }
 
-/// ln(10).
+/// Returns `ln(10)`.
 pub fn ln_ten<T: Scalar>() T {
     return T::from_decimal(
         2.30258509299404568401799145468436421,
@@ -2013,7 +2049,7 @@ pub fn ln_ten<T: Scalar>() T {
     );
 }
 
-/// ln(ln(2)).
+/// Returns `ln(ln(2))`.
 pub fn ln_ln_two<T: Scalar>() T {
     return T::from_decimal(
         -0.3665129205816643,
@@ -2021,7 +2057,7 @@ pub fn ln_ln_two<T: Scalar>() T {
     );
 }
 
-/// 1 / 3.
+/// Returns `1 / 3`.
 pub fn third<T: Scalar>() T {
     return T::from_decimal(
         0.3333333333333333333333333333333333333333,
@@ -2029,7 +2065,7 @@ pub fn third<T: Scalar>() T {
     );
 }
 
-/// 2 / 3.
+/// Returns `2 / 3`.
 pub fn two_thirds<T: Scalar>() T {
     return T::from_decimal(
         0.666666666666666666666666666666666666667,
@@ -2037,17 +2073,13 @@ pub fn two_thirds<T: Scalar>() T {
     );
 }
 
-/// The golden ratio.
+/// Returns the golden ratio `(1 + sqrt(5)) / 2`.
 pub fn golden_ratio<T: Scalar>() T {
     return T::from_decimal(
         1.61803398874989484820458683436563811,
         "1.6180339887498948482045868343656381177203091798057628621354486227052604628189024",
     );
 }
-
-// ---- Int<N>, UInt<N> and Float<E, F> --------------------------------------------------------------------
-// Their arithmetic is their own operators': checked overflow (a trap in a profile with overflow checks)
-// for `Int<N>` and `UInt<N>`, one rounding to nearest for `Float<E, F>`.
 
 extend<const B: usize> si::UInt<B> as Elem {
     pub const fn equal(self: si::UInt<B>, other: si::UInt<B>) bool {
@@ -2071,7 +2103,6 @@ extend<const B: usize> si::UInt<B> as Scalar {
     pub fn div(self: &si::UInt<B>, other: &si::UInt<B>) si::UInt<B> {
         return *self / *other;
     }
-    /// `0 - self`: a trap for every value but 0 in a profile with overflow checks.
     pub fn neg(self: &si::UInt<B>) si::UInt<B> {
         return si::UInt::<B>::zero() - *self;
     }
@@ -2138,8 +2169,6 @@ extend<const B: usize> si::UInt<B> as Scalar {
     }
 }
 
-// A shift count of `Int`'s `shl` and `shr`: past the width it shifts every bit out, as the type's own
-// shift does.
 const fn wide_count<const B: usize>(n: si::UInt<B>) usize {
     if n >= si::UInt::<B>::from_u64(B as u64) {
         return B;
@@ -2163,7 +2192,6 @@ extend<const B: usize> si::UInt<B> as Int {
     pub fn bit_not(self: &si::UInt<B>) si::UInt<B> {
         return ~*self;
     }
-    /// Past the width every bit shifts out, as the type's own `<<` does.
     pub fn shl(self: &si::UInt<B>, n: si::UInt<B>) si::UInt<B> {
         return *self << wide_count(n);
     }
@@ -2188,7 +2216,6 @@ extend<const B: usize> si::UInt<B> as Int {
     pub const fn max_value() si::UInt<B> {
         return si::UInt::<B>::max();
     }
-    /// The low 64 bits.
     pub const fn to_i64(self: si::UInt<B>) i64 {
         return self.to_u64() as i64;
     }
@@ -2219,7 +2246,6 @@ extend<const B: usize> si::Int<B> as Scalar {
     pub fn div(self: &si::Int<B>, other: &si::Int<B>) si::Int<B> {
         return *self / *other;
     }
-    /// `0 - self`: a trap for `MIN` in a profile with overflow checks.
     pub fn neg(self: &si::Int<B>) si::Int<B> {
         return si::Int::<B>::zero() - *self;
     }
@@ -2302,14 +2328,12 @@ extend<const B: usize> si::Int<B> as Int {
     pub fn bit_not(self: &si::Int<B>) si::Int<B> {
         return ~*self;
     }
-    /// Past the width every bit shifts out, as the type's own `<<` does; a negative count traps.
     pub fn shl(self: &si::Int<B>, n: si::Int<B>) si::Int<B> {
         if n.is_negative() {
             panic("attempt to shift left with overflow");
         }
         return *self << wide_count(n.to_unsigned());
     }
-    /// Arithmetic; past the width the sign fills every bit, as the type's own `>>` does.
     pub fn shr(self: &si::Int<B>, n: si::Int<B>) si::Int<B> {
         if n.is_negative() {
             panic("attempt to shift right with overflow");
@@ -2334,7 +2358,6 @@ extend<const B: usize> si::Int<B> as Int {
     pub const fn max_value() si::Int<B> {
         return si::Int::<B>::max();
     }
-    /// The low 64 bits, sign-extended below 64.
     pub const fn to_i64(self: si::Int<B>) i64 {
         return self.to_i64();
     }
@@ -2343,8 +2366,6 @@ extend<const B: usize> si::Int<B> as Int {
     }
 }
 
-// `==` and `<` of a `Float<E, F>` element are IEEE's (NaN unordered, -0 == +0), as for f32 and f64; the
-// type's own `==` is its total order over the encodings.
 extend<const E: usize, const F: usize, const FAM: sf::FloatFamily> sf::Float<E, F, FAM> as Elem {
     pub const fn equal(self: sf::Float<E, F, FAM>, other: sf::Float<E, F, FAM>) bool {
         return self.ieee_eq(&other);
@@ -2461,8 +2482,6 @@ extend<const E: usize, const F: usize, const FAM: sf::FloatFamily> sf::Float<E, 
     }
 }
 
-// The functions are std::math::wide's: through f64 for a format exact there, in extended precision for a
-// wider one.
 extend<const E: usize, const F: usize, const FAM: sf::FloatFamily> sf::Float<E, F, FAM> as Float {
     type Int = si::Int<{1 + E + F}>;
     type UInt = si::UInt<{1 + E + F}>;
@@ -2560,7 +2579,6 @@ extend<const E: usize, const F: usize, const FAM: sf::FloatFamily> sf::Float<E, 
         if self.is_nan() || self.is_infinite() || self.is_zero() {
             return (self, 0);
         }
-        // The exponent of the leading bit, plus one.
         let (_, eb, fr) = self.to_parts();
         let bias = (1i64 << (E - 1) as i64) - 1;
         let e = if eb == 0 {
@@ -2591,11 +2609,9 @@ extend<const E: usize, const F: usize, const FAM: sf::FloatFamily> sf::Float<E, 
     pub const fn is_inf(self: sf::Float<E, F, FAM>) bool {
         return self.is_infinite();
     }
-    /// The low 64 bits of the encoding.
     pub const fn to_bits(self: sf::Float<E, F, FAM>) u64 {
         return self.to_raw().to_u64();
     }
-    /// The value of an encoding whose bits past 64 are zero.
     pub const fn from_bits(b: u64) sf::Float<E, F, FAM> {
         return sf::Float::<E, F, FAM>::from_raw(si::UInt::<{1 + E + F}>::from_u64(b));
     }
@@ -2634,13 +2650,10 @@ extend<const E: usize, const F: usize, const FAM: sf::FloatFamily> sf::Float<E, 
     pub fn max_finite() sf::Float<E, F, FAM> {
         return sf::Float::<E, F, FAM>::max_finite(false);
     }
-    /// The smallest positive normal value, 2^(1 - bias).
     pub fn min_positive() sf::Float<E, F, FAM> {
         let bias = (1i64 << (E - 1) as i64) - 1;
         return sf::Float::<E, F, FAM>::one().scalbn(1 - bias);
     }
-    /// Infinity; the largest finite value for a format without one (`FINITE_ONLY`), where overflow
-    /// saturates there.
     pub fn infinity() sf::Float<E, F, FAM> {
         if FAM == sf::FloatFamily::FF_FINITE_ONLY {
             return sf::Float::<E, F, FAM>::max_finite(false);

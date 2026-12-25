@@ -1,16 +1,11 @@
-// SHA-256 (FIPS 180-4), proved: the specification is the standard's text as spec functions (the
-// functions of 4.1.2, the schedule and the rounds of 6.2.2, the padding of 5.1.1 and the initial state of
-// 5.3.3), and `sha256` computes exactly the digest it defines. Every function runs in constant time on
-// the message bytes (`@constant_time`): only the message length, which is public, picks a branch or an
-// index. No operation panics: the prover proves each check. The length field is the message's length in
-// bits modulo 2^64; the standard defines no message of 2^64 bits or more. Import with
-// `import std::crypto::sha256;`.
-
+// Formally verified constant-time SHA-256 cryptographic hash (FIPS 180-4).
+// Proved exact against the standard's specification (`digest`) and panic-free. Automatically
+// dispatches to arm64 FEAT_SHA256 or x86-64 SHA-NI+SSE4.1 when available, with a proved
+// constant-time software path (`sha256_portable`). Only message length affects control flow.
 import std::crypto::secret as *;
 import std::cpu;
 import std::cpu::detect as detect;
 
-// The functions of FIPS 180-4, 4.1.2.
 spec fn ch(x: u32, y: u32, z: u32) u32 {
     return x & y ^ ~x & z;
 }
@@ -35,7 +30,6 @@ spec fn small_sigma1(x: u32) u32 {
     return x.rotate_right(17) ^ x.rotate_right(19) ^ x >> 10;
 }
 
-// The round constants (4.2.2).
 const K: [u32; 64] = [
     0x428a2f98,
     0x71374491,
@@ -103,8 +97,6 @@ const K: [u32; 64] = [
     0xc67178f2,
 ];
 
-// Word `t` of the message schedule of block `m` (6.2.2, step 1), defined up to word 79 so that the
-// window of 16 words the loop keeps is defined at each of its 64 steps.
 spec fn sched(m: [Secret<u32>; 16], t: u32) u32
     requires t < 80
     decreases t
@@ -118,14 +110,12 @@ spec fn sched(m: [Secret<u32>; 16], t: u32) u32
     };
 }
 
-// One round on the working variables `a..h` (6.2.2, step 3).
 spec fn round(s: [u32; 8], w: u32, k: u32) [u32; 8] {
     let t1 = s[7].wrapping_add(big_sigma1(s[4])).wrapping_add(ch(s[4], s[5], s[6])).wrapping_add(k).wrapping_add(w);
     let t2 = big_sigma0(s[0]).wrapping_add(maj(s[0], s[1], s[2]));
     return [t1.wrapping_add(t2), s[0], s[1], s[2], s[3].wrapping_add(t1), s[4], s[5], s[6]];
 }
 
-// The working variables after rounds `0..t` from state `h`.
 spec fn rounds(h: [u32; 8], m: [Secret<u32>; 16], t: u32) [u32; 8]
     requires t <= 64
     decreases t
@@ -137,7 +127,6 @@ spec fn rounds(h: [u32; 8], m: [Secret<u32>; 16], t: u32) [u32; 8]
     };
 }
 
-// The state after block `m` (6.2.2, step 4).
 spec fn compress(h: [u32; 8], m: [Secret<u32>; 16]) [u32; 8] {
     let s = rounds(h, m, 64);
     return [
@@ -152,18 +141,14 @@ spec fn compress(h: [u32; 8], m: [Secret<u32>; 16]) [u32; 8] {
     ];
 }
 
-// The initial state (5.3.3).
 spec fn h0() [u32; 8] {
     return [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
 }
 
-// The length of the padded message of `n` bytes: the message, 0x80, zeros and the 8 length bytes, a
-// multiple of 64.
 spec fn padded_len(n: int) int {
     return (n + 8) / 64 * 64 + 64;
 }
 
-// Byte `p` of the padded message (5.1.1); 0 outside it.
 spec fn padded(msg: []Secret<u8>, p: int) u8 {
     let n = msg.len() as int;
     let end = padded_len(n);
@@ -180,7 +165,6 @@ spec fn padded(msg: []Secret<u8>, p: int) u8 {
     };
 }
 
-// The big-endian word at byte `p` of the padded message.
 spec fn word(msg: []Secret<u8>, p: int) u32 {
     return padded(msg, p) as u32 << 24 | padded(msg, p + 1) as u32 << 16 | padded(msg, p + 2) as u32 << 8 | padded(
         msg,
@@ -188,7 +172,6 @@ spec fn word(msg: []Secret<u8>, p: int) u32 {
     ) as u32;
 }
 
-// Block `b` of the padded message as 16 words (5.2.1).
 spec fn block(msg: []Secret<u8>, b: int) [Secret<u32>; 16] {
     let p = b * 64;
     return [
@@ -211,7 +194,6 @@ spec fn block(msg: []Secret<u8>, b: int) [Secret<u32>; 16] {
     ];
 }
 
-// The state after blocks `0..b` of the padded message.
 spec fn hashes(msg: []Secret<u8>, b: int) [u32; 8]
     decreases b
 {
@@ -222,7 +204,6 @@ spec fn hashes(msg: []Secret<u8>, b: int) [u32; 8]
     };
 }
 
-// The state's words as big-endian bytes.
 spec fn be_bytes(h: [u32; 8]) [u8; 32] {
     return [
         (h[0] >> 24) as u8,
@@ -260,12 +241,12 @@ spec fn be_bytes(h: [u32; 8]) [u8; 32] {
     ];
 }
 
-/// The SHA-256 digest of `msg` (FIPS 180-4, 6.2), the specification `sha256` meets.
+/// Return the FIPS 180-4 SHA-256 specification digest of `msg`.
 pub spec fn digest(msg: []Secret<u8>) [u8; 32] {
     return be_bytes(hashes(msg, (msg.len() as int + 8) / 64 + 1));
 }
 
-/// The values of the bytes of `d`.
+/// Extract the ghost byte values of a 32-byte secret digest.
 pub spec fn byte_values(d: [Secret<u8>; 32]) [u8; 32] {
     return [
         d[0].value(),
@@ -303,7 +284,6 @@ pub spec fn byte_values(d: [Secret<u8>; 32]) [u8; 32] {
     ];
 }
 
-// The values of the words of state `s`.
 spec fn state_values(s: [Secret<u32>; 8]) [u32; 8] {
     return [
         s[0].value(),
@@ -339,7 +319,6 @@ fn sched_ct(a: Secret<u32>, b: Secret<u32>, c: Secret<u32>, d: Secret<u32>) Secr
     return (a.rotate_right(17) ^ a.rotate_right(19) ^ a >> 10) + b + (c.rotate_right(7) ^ c.rotate_right(18) ^ c >> 3) + d;
 }
 
-// Schedule word `t + 16` from words `t`, `t + 1`, `t + 9` and `t + 14`.
 @constant_time
 fn next_word(m: [Secret<u32>; 16], t: u32, w0: Secret<u32>, w1: Secret<u32>, w9: Secret<u32>, w14: Secret<u32>) Secret<
     u32
@@ -354,7 +333,6 @@ fn next_word(m: [Secret<u32>; 16], t: u32, w0: Secret<u32>, w1: Secret<u32>, w9:
     return sched_ct(w14, w9, w1, w0);
 }
 
-// Round `t` on the working variables after rounds `0..t`.
 @constant_time
 fn next_state(h: [Secret<u32>; 8], m: [Secret<u32>; 16], t: u32, s: [Secret<u32>; 8], w0: Secret<u32>) [Secret<u32>; 8]
     requires t < 64
@@ -365,7 +343,6 @@ fn next_state(h: [Secret<u32>; 8], m: [Secret<u32>; 16], t: u32, s: [Secret<u32>
     return round_ct(s, w0, K[t]);
 }
 
-// Block `m` on state `h`. The window `w` holds schedule words `t..t + 16`.
 @constant_time
 fn compress_ct(h: [Secret<u32>; 8], m: [Secret<u32>; 16]) [Secret<u32>; 8]
     ensures |r| state_values(r) == compress(state_values(h), m)
@@ -403,7 +380,6 @@ fn compress_ct(h: [Secret<u32>; 8], m: [Secret<u32>; 16]) [Secret<u32>; 8]
     return [h[0] + s[0], h[1] + s[1], h[2] + s[2], h[3] + s[3], h[4] + s[4], h[5] + s[5], h[6] + s[6], h[7] + s[7]];
 }
 
-// Byte `p` of the padded message.
 @constant_time
 const fn pad_byte(msg: []Secret<u8>, p: usize) Secret<u8>
     requires p as int < padded_len(msg.len() as int)
@@ -423,7 +399,6 @@ const fn pad_byte(msg: []Secret<u8>, p: usize) Secret<u8>
     return Secret::new(0u8);
 }
 
-// The big-endian word at byte `p` of the padded message.
 @constant_time
 fn word_at(msg: []Secret<u8>, p: usize) Secret<u32>
     requires p as int + 4 <= padded_len(msg.len() as int)
@@ -436,7 +411,6 @@ fn word_at(msg: []Secret<u8>, p: usize) Secret<u32>
     return a << 24 | b << 16 | c << 8 | d;
 }
 
-// The big-endian word at byte `p` of the message, inside it.
 @constant_time
 fn msg_word_at(msg: []Secret<u8>, p: usize) Secret<u32>
     requires p as int + 4 <= msg.len() as int
@@ -447,7 +421,6 @@ fn msg_word_at(msg: []Secret<u8>, p: usize) Secret<u32>
     >();
 }
 
-// Block `b` of the message, inside it: no padding byte.
 @constant_time
 fn load_full_block(msg: []Secret<u8>, b: usize) [Secret<u32>; 16]
     requires (b as int + 1) * 64 <= msg.len() as int
@@ -474,7 +447,6 @@ fn load_full_block(msg: []Secret<u8>, b: usize) [Secret<u32>; 16]
     ];
 }
 
-// Block `b` of the padded message.
 @constant_time
 fn load_block(msg: []Secret<u8>, b: usize) [Secret<u32>; 16]
     requires (b as int + 1) * 64 <= padded_len(msg.len() as int)
@@ -549,7 +521,6 @@ lemma hashes_step(msg: []Secret<u8>, b: int)
     ensures hashes(msg, b + 1) == compress(hashes(msg, b), block(msg, b))
 {}
 
-// Block `b` on the state after blocks `0..b`.
 @constant_time
 fn absorb(msg: []Secret<u8>, b: usize, h: [Secret<u32>; 8], hw: bool) [Secret<u32>; 8]
     requires (b as int + 1) * 64 <= padded_len(msg.len() as int)
@@ -561,14 +532,6 @@ fn absorb(msg: []Secret<u8>, b: usize, h: [Secret<u32>; 8], hw: bool) [Secret<u3
     return compress_on(h, m, hw);
 }
 
-// ---- The processor's SHA-256 instructions ----
-//
-// arm64's SHA256H, SHA256H2, SHA256SU0, SHA256SU1 (FEAT_SHA256) and x86-64's SHA256RNDS2, SHA256MSG1,
-// SHA256MSG2 (SHA-NI) compute four or two rounds, or four schedule words, per instruction. Their meaning is
-// the vendor's pseudocode (`std::crypto::secret`); the lemmas below prove the paths that use them compute
-// `compress`. Each orders its sums differently from FIPS 180-4's text: wrapping addition is associative
-// and commutative, one step at a time.
-
 lemma add_comm(a: u32, b: u32)
     ensures a.wrapping_add(b) == b.wrapping_add(a)
 {}
@@ -577,7 +540,6 @@ lemma add_assoc(a: u32, b: u32, c: u32)
     ensures a.wrapping_add(b).wrapping_add(c) == a.wrapping_add(b.wrapping_add(c))
 {}
 
-// The first four words of `s`, and the last four.
 spec fn lo4(s: [u32; 8]) [u32; 4] {
     return [s[0], s[1], s[2], s[3]];
 }
@@ -586,31 +548,26 @@ spec fn hi4(s: [u32; 8]) [u32; 4] {
     return [s[4], s[5], s[6], s[7]];
 }
 
-// Schedule words `t..t + 4` of block `m`.
 spec fn sched4(m: [Secret<u32>; 16], t: u32) [u32; 4]
     requires t <= 76
 {
     return [sched(m, t), sched(m, t + 1), sched(m, t + 2), sched(m, t + 3)];
 }
 
-// Round constants `t..t + 4`.
 spec fn k4(t: u32) [u32; 4]
     requires t <= 60
 {
     return [K[t], K[t + 1], K[t + 2], K[t + 3]];
 }
 
-// The lanes' sums `w + k`.
 spec fn add4(w: [u32; 4], k: [u32; 4]) [u32; 4] {
     return [w[0].wrapping_add(k[0]), w[1].wrapping_add(k[1]), w[2].wrapping_add(k[2]), w[3].wrapping_add(k[3])];
 }
 
-// Four rounds from `s` with words `w` and constants `k`.
 spec fn round4(s: [u32; 8], w: [u32; 4], k: [u32; 4]) [u32; 8] {
     return round(round(round(round(s, w[0], k[0]), w[1], k[1]), w[2], k[2]), w[3], k[3]);
 }
 
-// Rounds `t..t + 4`, one at a time.
 lemma rounds_four(h: [u32; 8], m: [Secret<u32>; 16], t: u32)
     requires t <= 60
     ensures rounds(h, m, t + 4) == round4(rounds(h, m, t), sched4(m, t), k4(t))
@@ -621,7 +578,6 @@ lemma rounds_four(h: [u32; 8], m: [Secret<u32>; 16], t: u32)
     assert rounds(h, m, t + 4) == round(rounds(h, m, t + 3), sched(m, t + 3), K[t + 3]) by {};
 }
 
-// The sum `h + sigma1(e) + ch(e, f, g) + k + w` of a round, with `w + k` added at once.
 lemma t1_order(x: u32, k: u32, w: u32)
     ensures x.wrapping_add(k).wrapping_add(w) == x.wrapping_add(w.wrapping_add(k))
 {
@@ -629,7 +585,6 @@ lemma t1_order(x: u32, k: u32, w: u32)
     add_comm(k, w);
 }
 
-// One iteration of Arm's SHA256hash is one round.
 lemma arm_step_is_round(s: [u32; 8], w: u32, k: u32)
     ensures arm_sha256_step(s, w.wrapping_add(k)) == round(s, w, k)
 {
@@ -642,7 +597,6 @@ lemma arm_step_is_round(s: [u32; 8], w: u32, k: u32)
     add_comm(t1, s[3]);
 }
 
-// Arm's SHA256H and SHA256H2 on the halves of `s` are its next four rounds.
 lemma arm_hash_is_round4(s: [u32; 8], w: [u32; 4], k: [u32; 4])
     ensures arm_sha256_hash(lo4(s), hi4(s), add4(w, k), true) == lo4(round4(s, w, k))
     ensures arm_sha256_hash(lo4(s), hi4(s), add4(w, k), false) == hi4(round4(s, w, k))
@@ -657,8 +611,6 @@ lemma arm_hash_is_round4(s: [u32; 8], w: [u32; 4], k: [u32; 4])
     arm_step_is_round(s3, w[3], k[3]);
 }
 
-// Schedule word `t + 16` from words `t`, `t + 1`, `t + 9` and `t + 14` as SHA256SU0 and SHA256SU1 (or
-// SHA256MSG1, an addition and SHA256MSG2) sum them.
 lemma sched_order(w0: u32, s0: u32, w9: u32, s1: u32)
     ensures s1.wrapping_add(w9).wrapping_add(s0).wrapping_add(w0) == s1.wrapping_add(s0.wrapping_add(w0)).wrapping_add(
         w9,
@@ -667,19 +619,16 @@ lemma sched_order(w0: u32, s0: u32, w9: u32, s1: u32)
         s1,
     )
 {
-    // s1 + w9 + s0 + w0 == s1 + (w9 + (s0 + w0)) == s1 + ((s0 + w0) + w9) == (s1 + (s0 + w0)) + w9.
     add_assoc(s1, w9, s0);
     add_assoc(s1, w9.wrapping_add(s0), w0);
     add_assoc(w9, s0, w0);
     add_comm(w9, s0.wrapping_add(w0));
     add_assoc(s1, s0.wrapping_add(w0), w9);
-    // (w0 + s0 + w9) + s1 == s1 + ((s0 + w0) + w9).
     add_comm(w0, s0);
     add_comm(s0.wrapping_add(w0).wrapping_add(w9), s1);
     add_assoc(s0, w0, w9);
 }
 
-// Schedule words `t + 16..t + 20`: SHA256SU1 of SHA256SU0's first halves.
 lemma arm_sched(m: [Secret<u32>; 16], t: u32)
     requires t <= 60
     ensures arm_sha256_su1(arm_sha256_su0(sched4(m, t), sched4(m, t + 4)), sched4(m, t + 8), sched4(m, t + 12)) == sched4(
@@ -693,7 +642,6 @@ lemma arm_sched(m: [Secret<u32>; 16], t: u32)
     sched_order(sched(m, t + 3), small_sigma0(sched(m, t + 4)), sched(m, t + 12), small_sigma1(sched(m, t + 17)));
 }
 
-// Rounds `t..t + 4` on the working variables after rounds `0..t`, with arm64's SHA256H and SHA256H2.
 @always_inline
 @constant_time
 @arch(aarch64)
@@ -726,7 +674,6 @@ fn rounds_a64(h: [Secret<u32>; 8], m: [Secret<u32>; 16], t: u32, s: [Secret<u32>
     return [nx[0], nx[1], nx[2], nx[3], ny[0], ny[1], ny[2], ny[3]];
 }
 
-// Schedule words `t + 16..t + 20` with arm64's SHA256SU0 and SHA256SU1.
 @always_inline
 @constant_time
 @arch(aarch64)
@@ -748,8 +695,6 @@ fn sched_a64(
     return sha256su1(sha256su0(w0, w1), w2, w3);
 }
 
-// Block `m` on state `h` with arm64's SHA-256 instructions. The window `w0..w3` holds schedule words
-// `t..t + 16`.
 @constant_time
 @arch(aarch64)
 @target_feature([cpu::Feature::Sha2])
@@ -761,7 +706,6 @@ fn compress_a64(h: [Secret<u32>; 8], m: [Secret<u32>; 16]) [Secret<u32>; 8]
     let mut w1: [Secret<u32>; 4] = [m[4], m[5], m[6], m[7]];
     let mut w2: [Secret<u32>; 4] = [m[8], m[9], m[10], m[11]];
     let mut w3: [Secret<u32>; 4] = [m[12], m[13], m[14], m[15]];
-    // The 64 rounds in order, four at a time, each window taking its next words in place once read.
     s = rounds_a64(h, m, 0, s, w0);
     w0 = sched_a64(m, 0, w0, w1, w2, w3);
     s = rounds_a64(h, m, 4, s, w1);
@@ -793,7 +737,6 @@ fn compress_a64(h: [Secret<u32>; 8], m: [Secret<u32>; 16]) [Secret<u32>; 8]
     return [h[0] + s[0], h[1] + s[1], h[2] + s[2], h[3] + s[3], h[4] + s[4], h[5] + s[5], h[6] + s[6], h[7] + s[7]];
 }
 
-// One round of Intel's SHA256RNDS2 is one round.
 lemma intel_round_is_round(s: [u32; 8], w: u32, k: u32)
     ensures intel_sha256_round(s, w.wrapping_add(k)) == round(s, w, k)
 {
@@ -802,7 +745,6 @@ lemma intel_round_is_round(s: [u32; 8], w: u32, k: u32)
     let x = w.wrapping_add(k);
     let p = s[7].wrapping_add(e1).wrapping_add(c);
     t1_order(p, k, w);
-    // ((c + e1) + x) + h == ((h + e1) + c) + x.
     add_assoc(c.wrapping_add(e1), x, s[7]);
     add_comm(x, s[7]);
     add_assoc(c.wrapping_add(e1), s[7], x);
@@ -816,13 +758,10 @@ lemma intel_round_is_round(s: [u32; 8], w: u32, k: u32)
     add_comm(t, s[3]);
 }
 
-// The words of `s` as SHA256RNDS2 holds them: A, B, E, F in lanes 3 to 0 of the first four, C, D, G, H
-// of the last four.
 spec fn abef_cdgh(s: [u32; 8]) [u32; 8] {
     return [s[5], s[4], s[1], s[0], s[7], s[6], s[3], s[2]];
 }
 
-// Two SHA256RNDS2 are four rounds: the first gives A, B, E, F after two, which are C, D, G, H after four.
 lemma intel_rnds2_is_round4(s: [u32; 8], w: [u32; 4], k: [u32; 4])
     ensures intel_sha256_rnds2(hi4(abef_cdgh(s)), lo4(abef_cdgh(s)), add4(w, k)) == hi4(abef_cdgh(round4(s, w, k)))
     ensures intel_sha256_rnds2(
@@ -840,7 +779,6 @@ lemma intel_rnds2_is_round4(s: [u32; 8], w: [u32; 4], k: [u32; 4])
     intel_round_is_round(s3, w[3], k[3]);
 }
 
-// Schedule words `t + 16..t + 20`: SHA256MSG2 of SHA256MSG1's first halves plus words `t + 9..t + 13`.
 lemma intel_sched(m: [Secret<u32>; 16], t: u32)
     requires t <= 60
     ensures intel_sha256_msg2(
@@ -857,7 +795,6 @@ lemma intel_sched(m: [Secret<u32>; 16], t: u32)
     sched_order(sched(m, t + 3), small_sigma0(sched(m, t + 4)), sched(m, t + 12), small_sigma1(sched(m, t + 17)));
 }
 
-// Rounds `t..t + 4` with x86-64's SHA256RNDS2, the working variables as it holds them (`abef_cdgh`).
 @always_inline
 @constant_time
 @arch(x86_64)
@@ -890,7 +827,6 @@ fn rounds_x64(h: [Secret<u32>; 8], m: [Secret<u32>; 16], t: u32, s: [Secret<u32>
     return [full[0], full[1], full[2], full[3], half[0], half[1], half[2], half[3]];
 }
 
-// Schedule words `t + 16..t + 20` with x86-64's SHA256MSG1 and SHA256MSG2.
 @always_inline
 @constant_time
 @arch(x86_64)
@@ -913,7 +849,6 @@ fn sched_x64(
     return sha256msg2([h[0] + w2[1], h[1] + w2[2], h[2] + w2[3], h[3] + w3[0]], w3);
 }
 
-// Block `m` on state `h` with x86-64's SHA-256 instructions.
 @constant_time
 @arch(x86_64)
 @target_feature([cpu::Feature::Sha, cpu::Feature::Sse41])
@@ -926,7 +861,6 @@ fn compress_x64(h: [Secret<u32>; 8], m: [Secret<u32>; 16]) [Secret<u32>; 8]
     let mut w2: [Secret<u32>; 4] = [m[8], m[9], m[10], m[11]];
     let mut w3: [Secret<u32>; 4] = [m[12], m[13], m[14], m[15]];
     assert rounds(state_values(h), m, 0) == state_values(h) by {};
-    // The 64 rounds in order, four at a time, each window taking its next words in place once read.
     s = rounds_x64(h, m, 0, s, w0);
     w0 = sched_x64(m, 0, w0, w1, w2, w3);
     s = rounds_x64(h, m, 4, s, w1);
@@ -958,8 +892,6 @@ fn compress_x64(h: [Secret<u32>; 8], m: [Secret<u32>; 16]) [Secret<u32>; 8]
     return [h[0] + s[3], h[1] + s[2], h[2] + s[7], h[3] + s[6], h[4] + s[1], h[5] + s[0], h[6] + s[5], h[7] + s[4]];
 }
 
-// Block `m` on state `h`, with the processor's SHA-256 instructions when `hw` (the machine has them,
-// `hw_ok`).
 @constant_time
 @arch(aarch64)
 fn compress_on(h: [Secret<u32>; 8], m: [Secret<u32>; 16], hw: bool) [Secret<u32>; 8]
@@ -990,7 +922,6 @@ fn compress_on(h: [Secret<u32>; 8], m: [Secret<u32>; 16], _hw: bool) [Secret<u32
     return compress_ct(h, m);
 }
 
-// Whether this machine has the SHA-256 instructions `compress_on` uses.
 @always_inline
 @arch(aarch64)
 fn hw_ok() bool {
@@ -1013,8 +944,20 @@ const fn hw_ok() bool {
     return false;
 }
 
-/// The SHA-256 digest of `msg` (FIPS 180-4), with the processor's SHA-256 instructions where the
-/// machine has them (arm64 FEAT_SHA256, x86-64 SHA-NI with SSE4.1).
+/// Compute the 32-byte FIPS 180-4 SHA-256 digest of `msg`, using hardware SHA-256 instructions when present.
+///
+/// Note: proved constant-time on message bytes and panic-free; message bit length is encoded modulo 2^64.
+///
+/// ```superc
+/// # import std::crypto::secret as *;
+/// # import std::crypto::sha256;
+/// # fn main() i32 {
+/// let msg = [Secret::<u8>::new(b'a'), Secret::<u8>::new(b'b'), Secret::<u8>::new(b'c')];
+/// let d = sha256::sha256(&msg[0..3]);
+/// assert(d[0].declassify() == 0xba && d[1].declassify() == 0x78 && d[31].declassify() == 0xad);
+/// # return 0;
+/// # }
+/// ```
 @constant_time
 pub fn sha256(msg: []Secret<u8>) [Secret<u8>; 32]
     ensures |d| byte_values(d) == digest(msg)
@@ -1022,7 +965,7 @@ pub fn sha256(msg: []Secret<u8>) [Secret<u8>; 32]
     return digest_with(msg, hw_ok());
 }
 
-/// The SHA-256 digest of `msg` without the processor's SHA-256 instructions: the same digest as `sha256`.
+/// Compute the 32-byte FIPS 180-4 SHA-256 digest of `msg` using the portable constant-time software path.
 @constant_time
 pub fn sha256_portable(msg: []Secret<u8>) [Secret<u8>; 32]
     ensures |d| byte_values(d) == digest(msg)
@@ -1030,7 +973,6 @@ pub fn sha256_portable(msg: []Secret<u8>) [Secret<u8>; 32]
     return digest_with(msg, false);
 }
 
-// The digest of `msg`, with the processor's instructions when `hw`.
 @constant_time
 fn digest_with(msg: []Secret<u8>, hw: bool) [Secret<u8>; 32]
     ensures |d| byte_values(d) == digest(msg)

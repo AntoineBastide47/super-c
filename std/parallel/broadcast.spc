@@ -1,18 +1,17 @@
-// Backpressured bounded broadcast channel: every live subscriber receives every published
-// message in FIFO order without silent drops. Senders wait when the ring is full relative to
-// the slowest active subscriber; dropping a slow subscriber immediately reclaims its unread
-// slots and unblocks waiting senders. Import with `import std::parallel::broadcast;`.
-
+// Backpressured bounded MPMC broadcast channel delivering every message in FIFO order to all
+// active subscribers without silent drops.
+// Senders block when the ring is full relative to the slowest live subscriber; dropping a slow
+// subscriber immediately reclaims its unread slots and wakes blocked senders. All waits honor task
+// cancellation and `task::within` deadlines.
 import std::parallel::arc as arc;
 import std::parallel::runtime as runtime;
 import std::parallel::sync as sync;
 import std::time as time;
 
-/// Outcome of a broadcast `send`: `Sent`, or `Rejected(value)` when closed, cancelled, timed
-/// out, or when no subscribers exist.
+/// Outcome of a broadcast send operation.
 pub enum SendResult<T> {
-    Sent,
-    Rejected(T),
+    Sent, /// message was enqueued for all active subscribers
+    Rejected(T), /// send failed (closed, no subscribers, cancelled, or timed out), returning the value
 }
 
 struct SubSlot {
@@ -37,12 +36,12 @@ struct BroadcastInner<T> {
     not_full: sync::Condvar,
 }
 
-/// Cloneable sender handle of a backpressured broadcast channel.
+/// Cloneable publisher handle for a backpressured broadcast channel.
 pub struct Sender<T: Send + Clone> {
     inner: arc::Arc<BroadcastInner<T>>,
 }
 
-/// Cloneable subscriber handle of a backpressured broadcast channel.
+/// Cloneable subscriber handle for a backpressured broadcast channel.
 pub struct Receiver<T: Send + Clone> {
     inner: arc::Arc<BroadcastInner<T>>,
     sub_id: usize,
@@ -59,8 +58,6 @@ fn effective_deadline(deadline: u64) u64 {
     return deadline;
 }
 
-// Advance `head_seq` to the minimum cursor among live subscribers, freeing consumed ring slots.
-// Returns true if at least one slot was reclaimed.
 fn reclaim_locked<T>(st: &mut BroadcastState<T>) bool {
     let mut min_seq = st.tail_seq;
     for i in 0..st.subs.len() {
@@ -95,8 +92,9 @@ fn alloc_sub_locked<T>(st: &mut BroadcastState<T>, start_seq: u64) usize {
     return id;
 }
 
-/// Create a bounded backpressured broadcast channel with capacity `cap` (must be > 0),
-/// returning the initial `(Sender<T>, Receiver<T>)` pair.
+/// Create a bounded backpressured broadcast channel of capacity `cap`, returning `(Sender, Receiver)`.
+///
+/// Panics: `cap == 0`.
 pub fn channel<T: Send + Clone>(cap: usize) (Sender<T>, Receiver<T>) {
     assert(cap > 0, "broadcast channel capacity must be > 0");
     let mut ring = Vector::<Option<T>>::with_capacity(cap);
@@ -128,13 +126,12 @@ pub fn channel<T: Send + Clone>(cap: usize) (Sender<T>, Receiver<T>) {
 }
 
 extend<T: Send + Clone> Sender<T> {
-    /// Publish `value` to all active subscribers, waiting for buffer space if the slowest
-    /// subscriber has not yet drained a full ring.
+    /// Publish `value` to all active subscribers, waiting for space when the ring is full.
     pub fn send(self: &Sender<T>, value: T) SendResult<T> {
         return self.send_until(value, 0);
     }
 
-    /// Publish `value`, waiting until `deadline` (0 = unbounded) if the ring is full.
+    /// Publish `value`, waiting until monotonic `deadline` (`0` means unbounded) if the ring is full.
     pub fn send_until(self: &Sender<T>, value: T, deadline: u64) SendResult<T> {
         let eff_dl = effective_deadline(deadline);
         let mut g = self.inner.get().state.lock();
@@ -170,7 +167,7 @@ extend<T: Send + Clone> Sender<T> {
         return self.send_until(value, time::deadline_in(d));
     }
 
-    /// Attempt to publish `value` without blocking.
+    /// Publish `value` without blocking, returning [`SendResult::Rejected`] if full, closed, or no subscribers exist.
     pub fn try_send(self: &Sender<T>, value: T) SendResult<T> {
         let mut g = self.inner.get().state.lock();
         let st = g.get_mut();
@@ -185,7 +182,7 @@ extend<T: Send + Clone> Sender<T> {
         return Sent;
     }
 
-    /// Attach a new subscriber starting at the next message to be published.
+    /// Attach a new [`Receiver`] positioned at the next message to be published.
     pub fn subscribe(self: &Sender<T>) Receiver<T> {
         let id: usize;
         {
@@ -197,7 +194,7 @@ extend<T: Send + Clone> Sender<T> {
         return Receiver::<T> { inner: self.inner.clone(), sub_id: id };
     }
 
-    /// Close the channel: receivers drain buffered messages then see `None`; new sends reject.
+    /// Close the channel so receivers drain buffered items then receive `None` and future sends reject.
     pub fn close(self: &Sender<T>) {
         let mut g = self.inner.get().state.lock();
         g.get_mut().closed = true;
@@ -205,7 +202,7 @@ extend<T: Send + Clone> Sender<T> {
         self.inner.get().not_full.notify_all();
     }
 
-    /// Number of currently live subscribers.
+    /// Return the number of currently active subscribers.
     pub fn receiver_count(self: &Sender<T>) usize {
         let g = self.inner.get().state.lock();
         return g.get().active_subs;
@@ -238,13 +235,12 @@ extend<T: Send + Clone> Sender<T> as Free {
 }
 
 extend<T: Send + Clone> Receiver<T> {
-    /// Wait for the next message in this subscriber's stream. Returns `None` once closed and
-    /// drained, or if cancelled / `task::within` deadline expires.
+    /// Wait for the next broadcast message, returning `None` when closed and drained, cancelled, or expired.
     pub fn recv(self: &mut Receiver<T>) Option<T> {
         return self.recv_until(0);
     }
 
-    /// Wait until `deadline` (0 = unbounded) for the next message.
+    /// Wait until monotonic `deadline` (`0` means unbounded) for the next broadcast message.
     pub fn recv_until(self: &mut Receiver<T>, deadline: u64) Option<T> {
         let eff_dl = effective_deadline(deadline);
         let mut g = self.inner.get().state.lock();
@@ -290,12 +286,12 @@ extend<T: Send + Clone> Receiver<T> {
         return None;
     }
 
-    /// Wait up to `d` for the next message.
+    /// Wait up to `d` for the next broadcast message.
     pub fn recv_timeout(self: &mut Receiver<T>, d: time::Duration) Option<T> {
         return self.recv_until(time::deadline_in(d));
     }
 
-    /// Non-blocking receive.
+    /// Return the next buffered message without blocking, or `None` if none is available.
     pub fn try_recv(self: &mut Receiver<T>) Option<T> {
         let mut g = self.inner.get().state.lock();
         return self.try_recv_locked(g.get_mut());

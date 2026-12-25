@@ -1,14 +1,8 @@
-// The constant-time check: in each `@constant_time` body (`Body.ct`) of the LIR the code generators
-// receive, no branch, memory address or variable-time operation depends on a secret. A value is secret
-// when it is an `O_SECRET` (a read from inside a `std::crypto::secret::Secret`), a parameter some caller
-// passes a secret, or an operand, argument or edge argument of it is, except an `O_PUBLIC` (`declassify`).
-// Only a constant-time body reads a secret. A secret passes to a function with a body, which is then
-// checked under the same rules with that parameter secret (`Check::masks`, a fixpoint over the calls), or
-// to an intrinsic whose instructions the vendor lists as data-independent (`intrin::constant_time`); a
-// body returns only the secrets of its parameters, so a secret the program read leaves a constant-time
-// body only inside a `Secret`. No body calls a C function
-// that takes a `Secret` or takes its address. Then every `O_SECRET` and `O_PUBLIC` of every body is
-// replaced by its operand, so the generators see the code the program has without them.
+// Constant-time taint verifier for LIR packages: checks `@constant_time` bodies and their
+// secret-receiving callees so no branch, memory address, or variable-time operation depends on
+// a `Secret` (`O_SECRET`). Reports source-level diagnostics on `loader::Package` and strips all
+// `O_SECRET`/`O_PUBLIC` markers before codegen. Caller must preserve source text and line tables
+// until `run` completes when `loaded(p)` is true.
 import lir::ir as *;
 import lir::verify as lv;
 import module::loader as loader;
@@ -18,7 +12,6 @@ import ir::core as core;
 import target::intrin as intrin;
 import target::table as tgt;
 
-/// The rules a secret breaks (`Check::violations`), one message each.
 pub(package) const R_BRANCH: u8 = 0;
 pub(package) const R_ADDR: u8 = 1;
 pub(package) const R_DIV: u8 = 2;
@@ -36,7 +29,6 @@ pub(package) const R_ASM: u8 = 13;
 pub(package) const R_BIT: u8 = 14;
 pub(package) const RULE_COUNT: u8 = 15;
 
-// Per rule, its message (`message`).
 const MESSAGES: [str<'static>; 15] = [
     "a branch depends on a secret value",
     "a memory address depends on a secret value",
@@ -55,14 +47,13 @@ const MESSAGES: [str<'static>; 15] = [
     "a bit-count operation on a secret value: its code may branch or vary in time on this target",
 ];
 
-/// The message of rule `r`.
 pub(package) const fn message(r: u8) str<'static> {
     return MESSAGES[r as usize];
 }
 
-/// Check every body of `pk`, the LIR of `p` (`Check::violations`), and report each violation at its source;
-/// then remove the secret marks of every body. Whether no body broke a rule. A package that does not load
-/// `std::crypto::secret` holds no secret and no mark.
+/// Verify constant-time rules across all bodies in `pk`, emit diagnostics on `p`, and strip all
+/// `O_SECRET`/`O_PUBLIC` markers. Returns true if no violation occurred; no-op when `loaded(p)`
+/// is false.
 pub(package) fn run(p: &mut loader::Package, pk: &mut Package) bool {
     if !loaded(p) {
         return true;
@@ -99,8 +90,6 @@ pub(package) fn run(p: &mut loader::Package, pk: &mut Package) bool {
     return ok;
 }
 
-// The rules body `b` of `pk`, which is not constant-time, breaks: R_OUTSIDE at each read of a secret, and
-// R_CALL_SEC at each call or address of a C function that takes a `Secret`.
 fn outside(pk: &Package, b: &Body, out: &mut Vector<u64>) {
     for i in 0..b.insts.len() {
         let t = b.insts[i];
@@ -112,37 +101,34 @@ fn outside(pk: &Package, b: &Body, out: &mut Vector<u64>) {
     }
 }
 
-// Whether instruction `t` of `b` calls or takes the address of a C function that takes a `Secret`
-// (`Sym.sec`), which may read the secret with any operation.
 const fn takes_secret(pk: &Package, b: &Body, t: Inst) bool {
     return (t.op == O_CALL || t.op == O_SYMADDR) && pk.syms[b.syms[t.a as usize] as usize].sec;
 }
 
-/// Whether package `p` loads `std::crypto::secret`: its LIR may hold secrets, and the check reports at the
-/// sources, so the line tables and the source text stay to the end (`driver::emit::syntax_done`).
+/// Return true if `p` imports `std::crypto::secret`, requiring line tables and source text to
+/// remain loaded until [`run`] finishes.
 pub(package) fn loaded(p: &loader::Package) bool {
     return p.find("std::crypto::secret") >= 0;
 }
 
-/// The check's tables, reused from body to body.
 pub(package) struct Check {
-    taint: Vector<bool>, // per instruction, then per block parameter: the value is secret
-    own: Vector<bool>, // the same for the secrets the body reads itself (`O_SECRET`), not its parameters'
-    slot_taint: Vector<bool>, // per stack slot: the slot holds a secret value
-    slot_own: Vector<bool>, // per stack slot: the slot holds an owned secret
-    slot_ptr_sec: Vector<bool>, // per stack slot: the slot holds a pointer to secret memory
-    slot_ptr_own: Vector<bool>, // per stack slot: the slot holds a pointer to owned secret memory
-    ptr_sec: Vector<bool>, // per instruction, then per block parameter: pointer to secret memory
-    ptr_own: Vector<bool>, // per instruction, then per block parameter: pointer to owned secret memory
-    sp: Vector<u64>, // per body, the parameters (below 64) some caller passes a secret (`masks`)
-    sp_ptr: Vector<u64>, // per body, the pointer parameters (below 64) some caller passes pointing to secret memory
+    taint: Vector<bool>,
+    own: Vector<bool>,
+    slot_taint: Vector<bool>,
+    slot_own: Vector<bool>,
+    slot_ptr_sec: Vector<bool>,
+    slot_ptr_own: Vector<bool>,
+    ptr_sec: Vector<bool>,
+    ptr_own: Vector<bool>,
+    sp: Vector<u64>,
+    sp_ptr: Vector<u64>,
     us: Vector<Value>,
-    rep: Vector<Value>, // `strip`: per instruction, the value that replaces it
-    fmod: Map<u32, u32>, // file id to module
-    seen: Set<u64>, // the rule and location of each violation reported
-    errs: Vector<diag::Errors>, // one per module with an error, in order of first error
+    rep: Vector<Value>,
+    fmod: Map<u32, u32>,
+    seen: Set<u64>,
+    errs: Vector<diag::Errors>,
     errs_mod: Vector<u32>,
-    found: Vector<u64>, // `violations` of the body `run` checks
+    found: Vector<u64>,
 }
 
 extend Check {
@@ -190,8 +176,6 @@ extend Check {
         return self.ptr_own[(v & ~VFLAG) as usize];
     }
 
-    // Stack slot index that pointer value `v` derives from (`O_SLOTADDR` through `O_PTRADD`/`O_BITCAST`),
-    // or NONE when `v` does not trace to a single stack slot.
     const fn ptr_slot(b: &Body, v0: Value) u32 {
         let mut v = v0;
         for _ in 0..32u32 {
@@ -211,8 +195,6 @@ extend Check {
         return NONE;
     }
 
-    // Root SSA index in `[0, n + params.len())` for pointer value `v` through `O_PTRADD`/`O_BITCAST`,
-    // or `usize::MAX` if `v == VNONE`.
     const fn ptr_root_idx(b: &Body, n: usize, v0: Value) usize {
         let mut v = v0;
         for _ in 0..32u32 {
@@ -239,7 +221,6 @@ extend Check {
         };
     }
 
-    // Whether a value instruction `t` of `b` uses (its edges' arguments aside) is secret.
     fn any_secret(self: &mut Self, b: &Body, n: usize, t: Inst) bool {
         lv::uses(b, t, &mut self.us);
         for q in 0..self.us.len() {
@@ -250,7 +231,6 @@ extend Check {
         return false;
     }
 
-    // Whether a value instruction `t` of `b` uses is a secret the body read itself.
     fn any_owned(self: &mut Self, b: &Body, n: usize, t: Inst) bool {
         lv::uses(b, t, &mut self.us);
         for q in 0..self.us.len() {
@@ -261,7 +241,6 @@ extend Check {
         return false;
     }
 
-    // The body a call `t` of `b` calls, NONE for a C function or another instruction.
     const fn callee(pk: &Package, b: &Body, t: Inst) u32 {
         if t.op != O_CALL {
             return NONE;
@@ -269,10 +248,8 @@ extend Check {
         return pk.syms[b.syms[t.a as usize] as usize].def;
     }
 
-    /// Per body of `pk` (`sp`, `sp_ptr`), the parameters (the first 64) some checked caller passes a secret
-    /// (or a pointer to secret memory): each call of a body with a secret argument marks that parameter, and
-    /// the callee is then checked with it secret; repeated until no mark changes (each sweep that changes one
-    /// marks one more bit).
+    /// Compute interprocedural secret parameter bitmasks (`sp`, `sp_ptr`) for the first 64
+    /// parameters of every body in `pk` to a monotone fixpoint.
     pub(package) fn masks(self: &mut Self, pk: &Package) {
         fill(&mut self.sp, pk.bodies.len(), 0);
         fill(&mut self.sp_ptr, pk.bodies.len(), 0);
@@ -319,9 +296,6 @@ extend Check {
         }
     }
 
-    // The secret values and tainted memory locations of constant-time body `b` (`taint`, `own`,
-    // `slot_taint`, `slot_own`, `ptr_sec`, `ptr_own`), its entry's parameters of `mask` secret and
-    // `pmask` pointing to secret memory.
     fn settle(self: &mut Self, b: &Body, mask: u64, pmask: u64) {
         let n = b.insts.len();
         let total = n + b.params.len();
@@ -353,7 +327,6 @@ extend Check {
                 }
             }
         }
-        // Each sweep that changes marks at least one more bit across taint/own/ptr/slot lattices.
         let mut changed = true;
         let mut sweeps: usize = 0;
         let cap = 4 * total + 4 * ns + 1;
@@ -392,8 +365,6 @@ extend Check {
                     self.own[i] = no;
                     changed = true;
                 }
-                // Pointer-to-secret propagation across slot addresses, pointer arithmetic, bitcasts, selects,
-                // and pointer loads from slots that hold pointers to secret memory (e.g. slice headers).
                 let mut ps = self.ptr_sec[i];
                 let mut po = self.ptr_own[i];
                 if t.op == O_SLOTADDR && t.a as usize < ns {
@@ -420,9 +391,6 @@ extend Check {
                     self.ptr_own[i] = po;
                     changed = true;
                 }
-                // Propagate secrets written into stack slots or pointer-addressed memory. Storing a public
-                // pointer that points to secret memory marks `slot_ptr_sec`, never `slot_taint`, so loading
-                // that pointer back preserves pointee taint without tainting the pointer address itself.
                 if t.op == O_STORE || t.op == O_MEMSET {
                     if self.secret(n, t.b) {
                         let wo = self.owned(n, t.b);
@@ -449,6 +417,8 @@ extend Check {
                                 }
                             }
                         }
+                        // Storing a public pointer to secret memory taints `slot_ptr_sec`, not `slot_taint`,
+                        // so reloading the pointer keeps pointee taint without tainting the address itself.
                     } else if t.op == O_STORE && self.ptr_is_sec(n, t.b) {
                         let sl = Check::ptr_slot(b, t.a);
                         if sl != NONE && sl as usize < ns {
@@ -534,9 +504,8 @@ extend Check {
         }
     }
 
-    /// The rules body `k` of `pk` breaks, appended to `out` in instruction order: `i << 8 | rule` for
-    /// instruction `i`. A body that is not constant-time and receives no secret breaks R_OUTSIDE and
-    /// R_CALL_SEC alone (`outside`).
+    /// Append violations of body `k` to `out` in instruction order, packed as `inst << 8 | rule`.
+    /// Non-constant-time bodies that receive no secret are checked for `R_OUTSIDE` and `R_CALL_SEC` only.
     pub(package) fn violations(self: &mut Self, pk: &Package, k: u32, out: &mut Vector<u64>) {
         let b = &pk.bodies[k as usize];
         let mask = if k as usize < self.sp.len() {
@@ -563,7 +532,6 @@ extend Check {
         }
     }
 
-    // The rule instruction `t` of `b` breaks, NONE for none.
     fn rule(self: &mut Self, pk: &Package, b: &Body, n: usize, t: Inst) u32 {
         let op = t.op;
         let f = op_form(op);
@@ -587,13 +555,10 @@ extend Check {
         let vcmp_fl = op == O_VCMP && is_vec(b.type_of(t.a)) && is_float(lane_type(b.type_of(t.a)));
         let call_ok = tracked || intrin_ct;
         let narrow = is_int(t.ty) && t.ty != T_I128 || t.ty == T_PTR;
-        // On ISAs whose `O_CLZ`/`O_CTZ` lower to secret-dependent branches (e.g. `bsr`/`bsf` zero checks)
-        // or are not documented constant-time, reject secret bit counts.
         let bit_ct = tgt::isa(tgt::axis_index(pk.isa, true)).bit_ct;
         return op_rule(op, narrow, b.ct, sec_a, sec_b, sec_c, any_sec, own_a, takes_sec, call_ok, pvop, vcmp_fl, bit_ct);
     }
 
-    // Whether call `t` of `b` calls a body and passes a secret in none of its arguments past the 64th.
     const fn tracked(self: &Self, pk: &Package, b: &Body, n: usize, t: Inst) bool {
         if Check::callee(pk, b, t) == NONE {
             return false;
@@ -606,10 +571,6 @@ extend Check {
         return true;
     }
 
-    // Whether `vop` `t` of `b` is constant-time on every target: a cast between integer lanes or a bitcast,
-    // a wrapping integer add, subtract, multiply or negation, a shift by a public count, or a fixed lane
-    // move (a half, a concatenation, a shuffle or swizzle by its constant index list). The plain vector
-    // operations are instructions of their own, which the rules take as they take scalars.
     const fn plain_vop(self: &Self, b: &Body, n: usize, t: Inst) bool {
         let code = (t.aux & VOP_CODE) as u32;
         let ints = is_vec(t.ty) && is_int(lane_type(t.ty));
@@ -634,14 +595,11 @@ extend Check {
             return true;
         }
         if (c == core::SIMD_LOAD_MASKED_PTR as u32 || c == core::SIMD_STORE_MASKED_PTR as u32) && t.b == 3 {
-            // Its code branches on the mask's lanes alone (or sets a predicate from them), and its address
-            // is the pointer's: a public mask and pointer keep it constant-time.
             return !self.secret(n, b.pool[t.a as usize]) && !self.secret(n, b.pool[(t.a + 1) as usize]);
         }
         return c == core::SIMD_SHUFFLE as u32 || c == core::SIMD_SWIZZLE as u32;
     }
 
-    // Each file of `pk` that is a module's source, to that module (`offset`).
     fn map_files(self: &mut Self, p: &loader::Package, pk: &Package) {
         let mut by_path = Map::<str, u32>::new();
         for m in 0..p.modules.len() {
@@ -655,8 +613,6 @@ extend Check {
         }
     }
 
-    // Report rule `r` at instruction `i` of the body of symbol `s`, once per rule and location; without a
-    // location, by the symbol's name.
     fn report(self: &mut Self, p: &loader::Package, pk: &Package, s: u32, i: usize, r: u8) {
         let b = &pk.bodies[pk.syms[s as usize].def as usize];
         let mut li = b.locs[i];
@@ -669,7 +625,6 @@ extend Check {
             li = site;
         }
         if li == 0 {
-            // No location: the body's first one.
             for j in 0..b.locs.len() {
                 if b.locs[j] != 0 {
                     li = b.locs[j];
@@ -717,7 +672,6 @@ extend Check {
         }
     }
 
-    // The module and byte offset of location `l`; NONE for a file no module has.
     const fn offset(self: &Self, p: &loader::Package, l: Loc) (u32, u32) {
         let m = switch self.fmod.get(&l.file) {
             Some(x) => *x,
@@ -729,8 +683,8 @@ extend Check {
         return (m, p.lines[m as usize][(l.line - 1) as usize] + l.col - 1);
     }
 
-    /// Replace each `O_SECRET` and `O_PUBLIC` of `b` by its operand, then make it a constant nothing reads,
-    /// which no generator emits.
+    /// Replace every `O_SECRET` and `O_PUBLIC` in `b` with its operand and turn the mark
+    /// instructions into dead constants so codegen sees unmarked IR.
     pub(package) fn strip(self: &mut Self, b: &mut Body) {
         let n = b.insts.len();
         let mut any = false;
@@ -744,8 +698,7 @@ extend Check {
         for i in 0..n {
             self.rep.push(i as Value);
         }
-        // A mark's operand is defined before it in a dominator, not always at a lower index: chains of
-        // marks resolve in at most `n` steps each.
+        // A mark's operand lives in a dominator, not necessarily at a lower index; resolve chains in <= n steps.
         for i in 0..n {
             let mut v = i as Value;
             let mut steps: usize = 0;
@@ -792,7 +745,6 @@ extend Check {
         clear_marks(&mut b.insts);
     }
 
-    // The value that replaces value `v` (`strip`).
     const fn re(self: &Self, v: Value) Value {
         if v == VNONE || (v & VPARAM) != 0 {
             return v;
@@ -804,7 +756,6 @@ extend Check {
     }
 }
 
-// Replace every remaining `O_SECRET` and `O_PUBLIC` instruction with a dead `iconst.i8 0`.
 const fn clear_marks(insts: &mut Vector<Inst>)
     ensures insts.view().len() == old(insts.view()).len()
     ensures forall i in 0..insts.view().len() { insts.view()[i].op != O_SECRET && insts.view()[i].op != O_PUBLIC }
@@ -827,8 +778,6 @@ const fn clear_marks(insts: &mut Vector<Inst>)
     }
 }
 
-// Per-instruction taint transfer in `settle`: `O_SECRET` introduces taint, `O_PUBLIC` introduces none,
-// and every other op propagates taint from any secret operand.
 const fn inst_taint_next(op: u8, prev: bool, any_u: bool) bool {
     if prev {
         return true;
@@ -842,7 +791,6 @@ const fn inst_taint_next(op: u8, prev: bool, any_u: bool) bool {
     return any_u;
 }
 
-// Per-instruction body-owned secret transfer in `settle`.
 const fn inst_own_next(op: u8, prev: bool, any_u: bool) bool {
     if prev {
         return true;
@@ -853,14 +801,10 @@ const fn inst_own_next(op: u8, prev: bool, any_u: bool) bool {
     return op == O_SECRET || any_u;
 }
 
-// Per-edge-argument taint transfer into a block parameter.
 const fn edge_taint_next(prev: bool, arg_sec: bool) bool {
     return prev || arg_sec;
 }
 
-// Pure constant-time rule decision for one instruction (`Check::rule`).
-// Exhaustively proved across all LIR opcodes and flag combinations by `op_rule_any_sec_complete`
-// and `op_rule_operand_positions` below.
 const fn op_rule(
     op: u8,
     narrow: bool,
@@ -898,8 +842,6 @@ const fn op_rule(
             NONE
         };
     }
-    // The generators lower a lane select (`O_VSEL`) to bitwise operations, and a select of an integer
-    // of up to 64 bits or of a pointer to a conditional move; another select may branch.
     if op == O_SELECT {
         return if sec_a && !narrow {
             R_SELECT
@@ -910,8 +852,6 @@ const fn op_rule(
     if op == O_SECRET && !ct {
         return R_OUTSIDE;
     }
-    // A secret argument goes to a body (checked with that parameter secret; past the 64th, untracked)
-    // or to an intrinsic of data-independent instructions, whose result is secret.
     if op == O_CALL && any_sec && !call_ok {
         return R_CALL;
     }
@@ -921,8 +861,6 @@ const fn op_rule(
     if op == O_CALL {
         return NONE;
     }
-    // A secret of a parameter returns to the caller, which passed it; one the body read itself would
-    // leave it outside a `Secret`.
     if op == O_RET {
         return if own_a {
             R_RET
@@ -963,8 +901,6 @@ const fn op_rule(
     };
 }
 
-// --- Taint-propagation lattice specifications and proofs ---
-
 spec fn taint_le(a: bool, b: bool) bool {
     return !a || b;
 }
@@ -981,12 +917,10 @@ spec fn mask_join(a: u64, b: u64) u64 {
     return a | b;
 }
 
-// Pure integer/bitwise/vector-lane ops that are always data-independent on secret operands.
 const fn ct_pure_op(op: u8, vcmp_fl: bool, bit_ct: bool) bool {
     return op >= O_ADD && op <= O_MUL || op >= O_AND && op <= O_ICMP || op >= O_FNEG && op <= O_TRUNC || op >= O_BITCAST && op <= O_PTRADD || (op == O_CLZ || op == O_CTZ) && bit_ct || op == O_POPCNT || op >= O_MULHU && op <= O_VUNZIP && !(op == O_VCMP && vcmp_fl) || op >= O_VZIPLO && op <= O_VMULW || op >= O_PUBLIC && op <= O_ASSUME;
 }
 
-// Exhaustive rule soundness and completeness across all 93 LIR opcodes and flag combinations.
 @prove_exhaustive
 lemma op_rule_any_sec_complete(
     op: u8,
@@ -1072,7 +1006,6 @@ const fn op_rule_check_all(
     return ok;
 }
 
-// Exhaustive operand-position check for branch, memory, select, and panic rules over all `(sec_a, sec_b, sec_c)`.
 @prove_exhaustive
 lemma op_rule_operand_positions(op: u8, narrow: bool, sec_a: bool, sec_b: bool, sec_c: bool)
     requires op == O_LOAD || op == O_STORE || op == O_MEMCPY || op == O_MEMSET || op == O_SELECT || op == O_VASTART || op == O_VAARG || op == O_VAEND || op == O_BR || op == O_SWITCH || op == O_PANIC
@@ -1104,7 +1037,6 @@ const fn op_rule_check_pos(op: u8, narrow: bool, sec_a: bool, sec_b: bool, sec_c
     return ok;
 }
 
-// The boolean taint lattice is a bounded join-semilattice with monotone join.
 lemma taint_lattice_laws(a: bool, b: bool, c: bool, d: bool)
     ensures taint_le(a, a)
     ensures !(taint_le(a, b) && taint_le(b, a)) || a == b
@@ -1118,8 +1050,6 @@ lemma taint_lattice_laws(a: bool, b: bool, c: bool, d: bool)
     ensures !(taint_le(a, b) && taint_le(c, d)) || taint_le(taint_join(a, c), taint_join(b, d))
 {}
 
-// The 64-bit interprocedural parameter-mask lattice (`Check.sp`) is a bounded join-semilattice,
-// and setting any tracked parameter bit `q < 64` is inflationary and sets that bit.
 lemma mask_lattice_laws(a: u64, b: u64, c: u64, q: u64)
     requires q < 64
     ensures mask_le(a, a)
@@ -1132,9 +1062,6 @@ lemma mask_lattice_laws(a: u64, b: u64, c: u64, q: u64)
     ensures (mask_join(a, 1u64 << q) >> q & 1) == 1
 {}
 
-// Per-instruction and per-edge transfer soundness: monotone, inflationary, preserves `own <= taint`,
-// taints `O_SECRET`, propagates across edges, and keeps every non-`O_PUBLIC` op tainted whenever
-// any operand is tainted.
 lemma inst_taint_transfer_laws(op: u8, t0: bool, t1: bool, u0: bool, u1: bool, o0: bool, ou0: bool)
     ensures taint_le(t0, inst_taint_next(op, t0, u0))
     ensures taint_le(o0, inst_own_next(op, o0, ou0))
@@ -1156,8 +1083,6 @@ lemma inst_taint_transfer_laws(op: u8, t0: bool, t1: bool, u0: bool, u1: bool, o
     ensures op != O_PUBLIC || inst_taint_next(op, false, u0) == false && inst_own_next(op, false, ou0) == false
 {}
 
-// Fixpoint termination bound: on a finite lattice of height `cap`, if each changing sweep increases
-// the rank by at least 1, at most `cap` changing sweeps occur before a final unchanged sweep.
 lemma fixpoint_sweep_bound(sweeps: nat, rank: nat, cap: nat)
     requires rank <= cap && sweeps <= rank
     ensures sweeps <= cap

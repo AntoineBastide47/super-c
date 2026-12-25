@@ -1,10 +1,7 @@
-// Post-inline Core IR heap-to-stack conversion: promotes non-escaping local fixed-size heap structs
-// (`Box<T, Global>`) and proven upper-bounded dynamic containers (`Vector<T, Global>`, `String<Global>`)
-// to private stack storage, eliding heap allocation and deallocation for both `--emit-c` and native LIR.
-//
-// Reuses `ir::facts::Facts` (CFG, dominators, natural loops, interval solver), `CoreBody.ranges` /
-// `entry_ranges` / `entry_field_ranges`, `ir::capture::CaptureStore` (`pkg.cap_store`), `ir::layout::Svc`,
-// and `borrowck::facts::Owner` (destructibility). Every loop and table is strictly bounded.
+// Post-inline Core IR heap-to-stack conversion for `Box<T, Global>`, `Vector<T, Global>`, and `String<Global>`.
+// Promotes non-escaping, single-live-per-slot locals with proved capacity bounds (<= `H2S_CORE_MAX_ONE`
+// bytes each, `H2S_CORE_MAX_TOTAL` per body) to stack storage, eliding heap allocation and deallocation
+// for both C emission and native LIR. Skips generic, `@constant_time`, and directly self-recursive bodies.
 import ast::ast as *;
 import borrowck::facts as bfx;
 import ir::capture as cap;
@@ -35,7 +32,6 @@ const FP_CAP: u8 = 2;
 const FP_PTR: u8 = 3;
 const FP_DEREF_VAL: u8 = 4;
 
-// One candidate local's collected metadata before rewrite.
 @derive(Copy)
 struct Cand {
     local: u32,
@@ -48,33 +44,30 @@ struct Cand {
     ok: bool,
 }
 
-// One recognized constructor site (call or inlined empty aggregate).
 @derive(Copy)
 struct InitSite {
     blk: u32,
-    stmt_idx: u32, // IR_NONE for TM_CALL constructor; statement index in block for inlined empty agg
-    has_alloc: bool, // true for *_in constructors
-    val_op: u32, // Box::new / Box::new_in value operand
-    alloc_op: u32, // *_in allocator operand
+    stmt_idx: u32,
+    has_alloc: bool,
+    val_op: u32,
+    alloc_op: u32,
 }
 
-// One drop or explicit free site.
 @derive(Copy)
 struct DropSite {
     blk: u32,
-    is_call: bool, // true = TM_CALL free(&mut l), false = TM_DROP(l)
+    is_call: bool,
 }
 
-// One growing container operation (`push`, `push_byte`, `push_char`, `push_str`, `extend_from_slice`, `reserve*`).
 @derive(Copy)
 struct GrowSite {
     blk: u32,
-    delta: u64, // upper bound on elements added per execution (0 for reserve)
-    reserve: u64, // upper bound on `additional` for reserve/reserve_exact (0 otherwise)
-    len_cap: u64, // dominating `l.len() < C` guard cap (u64::MAX = none)
+    delta: u64,
+    reserve: u64,
+    len_cap: u64,
 }
 
-/// Pooled per-worker Core IR heap-to-stack conversion state (lives in `DropCtx`).
+/// Reusable per-worker heap-to-stack analysis and rewrite state pooled in `DropCtx`.
 pub(package) struct H2s {
     pub(package) fx: fx::Facts,
     pub(package) lay: lay::Svc,
@@ -97,21 +90,18 @@ pub(package) struct H2s {
     str_large_len_fid: NodeId,
     str_large_cap_fid: NodeId,
     str_small_len_fid: NodeId,
-    // Reused per-body scratch tables.
     loop_hdrs: Vector<u32>,
     loop_trips: Vector<u64>,
     blk_loop_mask: Vector<u32>,
     blk_loop_over: Vector<bool>,
     vis: Vector<bool>,
     work: Vector<u32>,
-    role: Vector<u8>, // 0 = unrelated, 1 = self, 2 = &l, 3 = &mut l, 4 = derived ref/ptr/view
-    ref_uses: Vector<u32>, // use count for role 3 (`&mut l`) locals
+    role: Vector<u8>,
+    ref_uses: Vector<u32>,
     inits: Vector<InitSite>,
     drops: Vector<DropSite>,
     grows: Vector<GrowSite>,
-    resets: Vector<u32>, // blocks containing clear() / truncate(0)
-    // Length-getter local bindings: local -> container local (IR_NONE if not `l.len()`),
-    // and target block immediately following the `l.len()` call (for freshness verification).
+    resets: Vector<u32>,
     len_of: Vector<u32>,
     len_blk: Vector<u32>,
 }
@@ -212,7 +202,6 @@ extend H2s {
         self.str_large_cap_fid = NODE_NONE;
         self.str_small_len_fid = NODE_NONE;
 
-        // Locate `Box.ptr` field in `std::box`.
         if self.def_box.node != NODE_NONE {
             let bm = self.def_box.module;
             let ba = pkg.module_ast_const(bm);
@@ -230,7 +219,6 @@ extend H2s {
             }
         }
 
-        // Locate `Vector::clear` and `Vector.{ptr, len, cap}` fields in `std::vector`.
         if self.def_vec.node != NODE_NONE {
             let vm = self.def_vec.module;
             let va = pkg.module_ast_const(vm);
@@ -267,7 +255,6 @@ extend H2s {
                 let cont = va.container_of(nid);
                 if cont != NODE_NONE && va.at_const(cont).kind == NodeKind::NODE_EXTEND {
                     let ex = unsafe va.ext(cont).extend_def;
-                    // Match inherent `extend<T, A: Allocator> Vector<T, A>` (no interface conformance).
                     if ex.interface_type == NODE_NONE && ex.target_type != NODE_NONE {
                         let td = va.resolution_def(ex.target_type);
                         let mut matches = td.node != NODE_NONE && td.module == vm && td.node == self.def_vec.node;
@@ -287,7 +274,6 @@ extend H2s {
             }
         }
 
-        // Locate `StringLarge`, `StringRepr`, and their fields in `std::string`.
         if self.def_str.node != NODE_NONE {
             let sm = self.def_str.module;
             let sa = pkg.module_ast_const(sm);
@@ -358,7 +344,6 @@ extend H2s {
         }
     }
 
-    // Whether `ty` in module `mid` is the `Global` allocator struct.
     fn is_global_ty(self: &Self, pkg: &loader::Package, mid: ModuleId, ty: TypeId) bool {
         if ty == TYPE_NONE || self.def_global.node == NODE_NONE {
             return false;
@@ -368,7 +353,6 @@ extend H2s {
         return y.kind == TypeKind::TYPE_STRUCT && y.module == self.def_global.module && y.as_data.decl == self.def_global.node;
     }
 
-    // Classify local type `ty` in `b.module`: returns `(CK_*, elem_ty, alloc_ty)`.
     fn classify_local(self: &Self, pkg: &loader::Package, mid: ModuleId, ty: TypeId) (u8, TypeId, TypeId) {
         if ty == TYPE_NONE {
             return (CK_NONE, TYPE_NONE, TYPE_NONE);
@@ -392,7 +376,6 @@ extend H2s {
         return (CK_NONE, TYPE_NONE, TYPE_NONE);
     }
 
-    // Name of function `callee`, and whether it belongs to the module of `CK_*`.
     fn callee_method(self: &Self, pkg: &loader::Package, callee: DefId, kind: u8) str<'static> {
         if callee.node == NODE_NONE {
             return "";
@@ -446,7 +429,6 @@ extend H2s {
         return method_tag(src.slice(ns.start as usize, ns.end as usize));
     }
 
-    // Check if block `a` dominates block `b` using `self.fx` dominator pre/post numbers.
     const fn dominates(self: &Self, a: u32, b: u32) bool {
         if !self.fx.dom_ok || a as usize >= self.fx.dpre.len() || b as usize >= self.fx.dpre.len() {
             return false;
@@ -454,7 +436,6 @@ extend H2s {
         return self.fx.dpre[a as usize] <= self.fx.dpre[b as usize] && self.fx.dpost[b as usize] <= self.fx.dpost[a as usize];
     }
 
-    // Build natural loop headers, per-block loop masks, and proved max trip counts.
     fn build_loops(self: &mut Self, b: &ir::CoreBody, pkg: &loader::Package) {
         let nb = b.blocks_len();
         self.loop_hdrs.truncate(0);
@@ -499,7 +480,6 @@ extend H2s {
         }
     }
 
-    // Proved non-negative upper bound for integer constant `cid`, or `u64::MAX`.
     fn const_u64(pkg: &loader::Package, b: &ir::CoreBody, cid: u32) u64 {
         let c = b.constant(cid);
         if c.kind != ir::CK_INT {
@@ -522,7 +502,6 @@ extend H2s {
         return v as u64;
     }
 
-    // Proved unsigned upper bound for local `l` from `b.entry_ranges`, or `u64::MAX`.
     const fn entry_range_ub(b: &ir::CoreBody, l: u32) u64 {
         let mut best = u64::MAX;
         let mut k: usize = 0;
@@ -543,7 +522,6 @@ extend H2s {
         return best;
     }
 
-    // Proved unsigned upper bound for a place `pl` matching `b.entry_field_ranges`, or `u64::MAX`.
     const fn entry_field_ub(b: &ir::CoreBody, pl: u32) u64 {
         if b.entry_field_ranges.len() == 0 {
             return u64::MAX;
@@ -568,7 +546,6 @@ extend H2s {
         return best;
     }
 
-    // Check dominating `TM_SWITCH` branch guards on local `l` along the dominator chain ending at `at_blk`.
     fn dom_branch_ub(self: &Self, b: &ir::CoreBody, pkg: &loader::Package, l: u32, at_blk: u32) u64 {
         let mut best = u64::MAX;
         let mut cur = at_blk;
@@ -584,8 +561,6 @@ extend H2s {
                 let cval = (pair >> 32) as u32;
                 let ctgt = pair as u32;
                 let otgt = it.t0;
-                // Check which arm exclusively leads to `cur` (must be single-predecessor target so no
-                // alternate fallthrough edge can bypass the branch condition).
                 let takes_case = ctgt != otgt && ctgt as usize < self.fx.npred.len() && self.fx.npred[ctgt as usize] == 1 && self.dominates(
                     ctgt,
                     cur,
@@ -614,7 +589,6 @@ extend H2s {
         return best;
     }
 
-    // Decode `cmp_l = (a OP b)` in block `blk` to prove an upper bound on `target_l` when `cond_true`.
     fn cmp_local_ub(
         self: &Self,
         b: &ir::CoreBody,
@@ -625,7 +599,6 @@ extend H2s {
         cond_true: bool,
     ) u64 {
         let bk = b.block(blk);
-        // Walk statements backwards to find the last assignment to `cmp_l`.
         let mut s = bk.stmt_len;
         while s > 0 {
             s -= 1;
@@ -644,7 +617,6 @@ extend H2s {
             let op = rv.c as tt::TokenType;
             let oa = b.operand(rv.a);
             let ob = b.operand(rv.b);
-            // Match `target_l OP const` or `const OP target_l`.
             let a_is = oa.kind != ir::OP_CONST && b.place(oa.data).proj_len == 0 && b.place(oa.data).base == target_l;
             let b_is = ob.kind != ir::OP_CONST && b.place(ob.data).proj_len == 0 && b.place(ob.data).base == target_l;
             if a_is && ob.kind == ir::OP_CONST {
@@ -666,7 +638,6 @@ extend H2s {
         return u64::MAX;
     }
 
-    // Proved unsigned upper bound for operand `opid` at block `at_blk` (after `at_blk`'s statements).
     fn ub_operand(self: &mut Self, b: &ir::CoreBody, pkg: &loader::Package, opid: u32, at_blk: u32) u64 {
         let op = b.operand(opid);
         if op.kind == ir::OP_CONST {
@@ -675,7 +646,6 @@ extend H2s {
         return self.ub_place(b, pkg, op.data, at_blk);
     }
 
-    // Proved unsigned upper bound for place `pl` at end of block `at_blk`.
     fn ub_place(self: &mut Self, b: &ir::CoreBody, pkg: &loader::Package, pl: u32, at_blk: u32) u64 {
         return self.ub_place_rec(b, pkg, pl, at_blk, 0);
     }
@@ -693,7 +663,6 @@ extend H2s {
             if br < best {
                 best = br;
             }
-            // Query `ir::facts::Facts` abstract-interpretation interval at end of `at_blk`.
             if self.fx.ion && at_blk as usize < self.fx.ent_set.len() && self.fx.ent_set[at_blk as usize] {
                 self.fx.ienter(b, at_blk);
                 let bk = b.block(at_blk);
@@ -708,8 +677,6 @@ extend H2s {
             if depth >= 3 {
                 return best;
             }
-            // If `l` was assigned from `RV_LEN(slice_pl)`, `RV_USE(src)`, or a `len()` call in `at_blk`
-            // or a dominating preheader (for single-assignment locals like loop end temps), propagate bounds!
             let mut single_def = true;
             let mut def_cnt: u32 = 0;
             for ri in 0..self.fx.rpo.len() {
@@ -754,7 +721,6 @@ extend H2s {
             while hop < max_hops && cur != ir::IR_NONE {
                 let bk = b.block(cur);
                 let mut found = false;
-                // Check terminator `TM_CALL` writing `l` when looking at a strict dominator block (`hop > 0`).
                 if hop > 0 && bk.term.kind == ir::TM_CALL && bk.term.dests_len == 1 && bk.term.args_len == 1 {
                     let dpl = b.place(b.dest_arg(bk.term.dests_start as usize));
                     if dpl.proj_len == 0 && dpl.base == l && bk.term.callee.node != NODE_NONE {
@@ -821,7 +787,6 @@ extend H2s {
         return best;
     }
 
-    // Proved upper bound on `.len()` of a slice/array/str place `pl`.
     fn ub_len_place(self: &Self, b: &ir::CoreBody, pkg: &loader::Package, pl: u32) u64 {
         let a = pkg.module_ast_const(b.module);
         let p = b.place(pl);
@@ -835,7 +800,6 @@ extend H2s {
                 return y.as_data.arr.len;
             }
         }
-        // Check `entry_field_ranges` for any field named `len` on `pl.base`.
         let mut best = u64::MAX;
         let mut k: usize = 0;
         while k + 2 < b.entry_field_ranges.len() {
@@ -880,13 +844,11 @@ extend H2s {
         return best;
     }
 
-    // Proved upper bound on `arg_op`'s length (for `extend_from_slice` / `push_str`).
     fn ub_view_len(self: &Self, b: &ir::CoreBody, pkg: &loader::Package, arg_op: u32) u64 {
         let op = b.operand(arg_op);
         if op.kind == ir::OP_CONST {
             let c = b.constant(op.data);
             if c.kind == ir::CK_STR {
-                // String literal raw span (upper bound on UTF-8 byte length; escapes only shrink).
                 if c.raw.end >= c.raw.start {
                     return c.raw.end - c.raw.start;
                 }
@@ -898,15 +860,12 @@ extend H2s {
         return self.ub_len_place(b, pkg, op.data);
     }
 
-    // Prove an upper bound on trip count of natural loop with header `hdr`, or `u64::MAX`.
     fn prove_loop_trips(self: &mut Self, b: &ir::CoreBody, pkg: &loader::Package, hdr: u32) u64 {
-        // 1. Check `CoreBody.ranges` (`RangeLoop` recorded for `for i in lo..hi`).
         for r in 0..b.ranges.len() {
             let rl = b.ranges.at(r);
             if rl.head != hdr {
                 continue;
             }
-            // Verify induction variable starts non-negative on entry (unsigned or interval lo >= 0).
             let ind_ty = b.local(rl.ind).ty;
             let a = pkg.module_ast_const(b.module);
             let iy = *a.type_at(ind_ty);
@@ -918,8 +877,6 @@ extend H2s {
                     nonneg = true;
                 }
             }
-            // Fallback for signed `for i in 0..N`: verify `rl.ind` is initialized to a non-negative constant
-            // in the loop preheader (`idom[hdr]`) before entering the range loop.
             if !nonneg && hdr as usize < self.fx.idom.len() {
                 let pre = self.fx.idom[hdr as usize];
                 if pre != ir::IR_NONE && pre != hdr {
@@ -963,7 +920,6 @@ extend H2s {
         return u64::MAX;
     }
 
-    // Whether `lb` reaches `dst` along at most 4 pure `TM_GOTO` single-predecessor edges with no write to `l`.
     const fn is_fresh_len_blk(self: &Self, b: &ir::CoreBody, l: u32, lb: u32, dst: u32) bool {
         if lb == ir::IR_NONE {
             return false;
@@ -971,7 +927,6 @@ extend H2s {
         let mut cur = lb;
         for _ in 0..4u32 {
             if cur == dst {
-                // Verify `dst` itself has no direct write to `l` (no `TM_CALL` runs before its terminator).
                 let dbk = b.block(dst);
                 for s in 0..dbk.stmt_len {
                     let st = b.stmt(dbk.stmt_start + s);
@@ -1000,8 +955,6 @@ extend H2s {
         return false;
     }
 
-    // Check whether an immediate dominating `l.len() < C` or `l.len() <= C` branch guard caps `l`'s
-    // length at `at_blk` (verifying `ll = l.len()` ran immediately before the branch with no intervening mutation).
     fn dom_len_cap(self: &Self, b: &ir::CoreBody, pkg: &loader::Package, l: u32, at_blk: u32) u64 {
         if at_blk as usize >= self.fx.idom.len() {
             return u64::MAX;
@@ -1046,14 +999,12 @@ extend H2s {
         return best;
     }
 
-    // Check whether every path from any constructor block back to any constructor block passes a drop site.
     fn single_live_per_slot(self: &mut Self, b: &ir::CoreBody) bool {
         let nb = b.blocks_len();
         for ci in 0..self.inits.len() {
             let start = self.inits[ci].blk;
             fill_vec(&mut self.vis, nb, false);
             self.work.truncate(0);
-            // Push successors of `start`.
             let s0 = self.fx.sstart[start as usize] as usize;
             let sc = self.fx.succ_count(b, start as usize) as usize;
             for e in s0..s0 + sc {
@@ -1067,13 +1018,11 @@ extend H2s {
             while self.work.len() != 0 && steps <= nb {
                 steps += 1;
                 let k = self.work.pop().unwrap();
-                // Did we hit a constructor site before dropping?
                 for cj in 0..self.inits.len() {
                     if self.inits[cj].blk == k {
                         return false;
                     }
                 }
-                // Stop traversal at any drop site (previous instance is freed here).
                 let mut dropped = false;
                 for di in 0..self.drops.len() {
                     if self.drops[di].blk == k {
@@ -1098,8 +1047,6 @@ extend H2s {
         return true;
     }
 
-    // Whether loop `li` (header `hdr`) resets `l` (`clear`/`truncate(0)`/constructor) dominating `grow_blk`
-    // inside loop `li`, so `grow_blk`'s growth does NOT accumulate across iterations of `li`.
     const fn loop_resets_before(self: &Self, li: usize, grow_blk: u32) bool {
         let bit = 1u32 << li as u32;
         for ri in 0..self.resets.len() {
@@ -1117,8 +1064,6 @@ extend H2s {
         return false;
     }
 
-    // Analyze one candidate local `c`: populates `self.inits`, `self.drops`, `self.grows`, `self.resets`
-    // and sets `c.ok` and `c.max_cap`.
     fn analyze_cand(self: &mut Self, b: &ir::CoreBody, pkg: &loader::Package, c: &mut Cand) {
         let nl = b.locals_len();
         let l = c.local;
@@ -1132,7 +1077,6 @@ extend H2s {
         self.resets.truncate(0);
         self.role.set(l as usize, 1u8);
 
-        // Pass 1: classify `&l` (2), `&mut l` (3), and transitively derived refs/views (4).
         for _ in 0..MAX_DERIVE_ROUNDS {
             let mut changed = false;
             for ri in 0..self.fx.rpo.len() {
@@ -1163,10 +1107,9 @@ extend H2s {
                             return;
                         }
                     } else if rv.kind == ir::RV_REF || rv.kind == ir::RV_ADDR || rv.kind == ir::RV_SLICE {
+                        // Only element references/slices (`FP_DEREF_VAL`) or further derivations from role 4
+                        // become role 4; never downgrade `&mut (&mut l)` (`sr == 3`), which could grow/realloc `l`.
                         let sr = self.role[b.place(rv.a).base as usize];
-                        // Only element references/slices (`FP_DEREF_VAL`) or further derivations from `role == 4`
-                        // become `role == 4`; NEVER downgrade `&mut (&mut l)` (`sr == 3, proj_len == 0`), which
-                        // would let an arbitrary callee grow/reallocate `l` through `&mut Container`!
                         if (sr == 4 || sr >= 1 && sr <= 3 && self.field_proj_kind(b, rv.a, c.kind) == FP_DEREF_VAL) && self.role[dst as usize] == 0 {
                             self.role.set(dst as usize, 4u8);
                             changed = true;
@@ -1202,7 +1145,6 @@ extend H2s {
                             }
                         }
                     } else if rv.kind == ir::RV_AGGREGATE && self.role[dst as usize] == 0 {
-                        // Inlined `Slice { ptr: v.ptr, len: v.len }` or `str` view construction.
                         let mut has_ptr = false;
                         for oi in 0..rv.b {
                             let opid = b.oper_arg((rv.a + oi) as usize);
@@ -1264,7 +1206,6 @@ extend H2s {
             }
         }
 
-        // Pass 2: verify EVERY statement and terminator in reachable blocks against strict non-escape rules.
         let mut init_cap_ub: u64 = 0;
         let mut all_init_const = true;
         let mut first_const_cap: u64 = u64::MAX;
@@ -1278,11 +1219,9 @@ extend H2s {
                 }
                 let dpl = b.place(st.place);
                 let rv = b.rvalue(st.rvalue);
-                // Direct write to `l` or through `&l`/`&mut l` deref (`(*self).field = ...`).
                 let d_role = self.role[dpl.base as usize];
                 if dpl.base == l || d_role >= 2 && d_role <= 3 && dpl.proj_len != 0 {
                     if dpl.base == l && dpl.proj_len == 0 {
-                        // Allow inlined empty `Vector::new()` aggregate (`{ null, 0, 0, Global }`).
                         if c.kind == CK_VEC && is_empty_vec_agg(b, pkg, &rv, self.def_vec) {
                             self.inits.push(
                                 InitSite {
@@ -1300,7 +1239,6 @@ extend H2s {
                         return;
                     }
                     let dfp = self.field_proj_kind(b, st.place, c.kind);
-                    // Allow inlined `v.clear()` / `v.clear_copy()` (`v.len = 0`) and element writes through `*b.ptr` / `*v.ptr`.
                     if dfp == FP_LEN && rv.kind == ir::RV_USE && b.operand(rv.a).kind == ir::OP_CONST && H2s::const_u64(
                         pkg,
                         b,
@@ -1315,7 +1253,6 @@ extend H2s {
                     c.ok = false;
                     return;
                 }
-                // Check if `rv` reads `l`, `&l`, `&mut l`, or derived locals.
                 if !self.check_stmt_reads(b, pkg, &dpl, &rv, c) {
                     c.ok = false;
                     return;
@@ -1328,10 +1265,7 @@ extend H2s {
                 let dr = self.role[dpl.base as usize];
                 if dpl.base == l && dpl.proj_len == 0 {
                     self.drops.push(DropSite { blk: bi, is_call: false });
-                } else if dr >= 1 && dr <= 3 && self.field_proj_kind(b, tm.a, c.kind) == FP_DEREF_VAL {
-                    // Dropping an element inside the buffer (e.g. inlined `Vector::clear`) never frees the buffer.
-                } else if dr >= 1 {
-                    // Dropping a ref/view is a no-op; dropping anything owning a derived ptr is rejected.
+                } else if dr >= 1 && dr <= 3 && self.field_proj_kind(b, tm.a, c.kind) == FP_DEREF_VAL {} else if dr >= 1 {
                     let a = pkg.module_ast_const(b.module);
                     let dt = a.type_at(dpl.ty).kind;
                     if dpl.base == l || dt != TypeKind::TYPE_REFERENCE && dt != TypeKind::TYPE_POINTER && dt != TypeKind::TYPE_SLICE && dt != TypeKind::TYPE_BUILTIN {
@@ -1349,7 +1283,6 @@ extend H2s {
                 continue;
             }
             if tm.kind == ir::TM_CALL {
-                // Destination check: constructor writes to `l`.
                 let mut writes_l = false;
                 for di in 0..tm.dests_len {
                     let dpl = b.place(b.dest_arg((tm.dests_start + di) as usize));
@@ -1360,7 +1293,6 @@ extend H2s {
                         }
                         writes_l = true;
                     } else if self.role[dpl.base as usize] == 2 || self.role[dpl.base as usize] == 3 {
-                        // A ref-to-l local must not be overwritten by a call.
                         c.ok = false;
                         return;
                     }
@@ -1393,7 +1325,6 @@ extend H2s {
                             return;
                         }
                     } else {
-                        // Vector / String constructors.
                         if mname == "new" && tm.args_len == 0 {
                             self.inits.push(
                                 InitSite {
@@ -1456,7 +1387,6 @@ extend H2s {
                         }
                     }
                 }
-                // Check callee value operand (indirect call).
                 if tm.callee.node == NODE_NONE && tm.a != ir::IR_NONE {
                     let fop = b.operand(tm.a);
                     if fop.kind != ir::OP_CONST && self.role[b.place(fop.data).base as usize] != 0 {
@@ -1464,7 +1394,6 @@ extend H2s {
                         return;
                     }
                 }
-                // Check every argument of the call.
                 for ai in 0..tm.args_len {
                     let aop = b.oper_arg((tm.args_start + ai) as usize);
                     let op = b.operand(aop);
@@ -1476,7 +1405,6 @@ extend H2s {
                     if r == 0 {
                         continue;
                     }
-                    // Scalar field read (`v.len`, `v.cap`) or dereferenced element read (`*b.ptr`) never escapes!
                     if r >= 1 && r <= 3 && apl.proj_len != 0 {
                         let fp = self.field_proj_kind(b, op.data, c.kind);
                         if fp == FP_LEN || fp == FP_DEREF_VAL {
@@ -1497,7 +1425,6 @@ extend H2s {
                     if r == 4 && b.place_has_deref(op.data) {
                         continue;
                     }
-                    // Handle elided automatic `&self` / `&mut self` borrows where Core IR passes `l` directly.
                     let mut eff_r = r;
                     if eff_r == 1 && apl.proj_len == 0 {
                         let er = elided_ref_kind(pkg, &tm, ai);
@@ -1506,12 +1433,10 @@ extend H2s {
                         }
                     }
                     if eff_r == 1 {
-                        // Direct pass of `l` by value -> escapes!
                         c.ok = false;
                         return;
                     }
                     if eff_r == 3 {
-                        // `&mut l`: must be arg 0 of a known safe method on this container!
                         if ai != 0 || apl.proj_len != 0 {
                             c.ok = false;
                             return;
@@ -1527,7 +1452,6 @@ extend H2s {
                         continue;
                     }
                     if eff_r == 2 {
-                        // `&l`: known shared method OR non-escaping callee via CaptureStore!
                         if ai == 0 && apl.proj_len == 0 {
                             let mname = self.callee_method(pkg, tm.callee, c.kind);
                             if mname.len() != 0 {
@@ -1542,11 +1466,9 @@ extend H2s {
                             c.ok = false;
                             return;
                         }
-                        // An arbitrary callee receiving `&Vector` / `&String` may read `.capacity()`.
                         c.observes_cap = true;
                         continue;
                     }
-                    // r == 4 (derived ref/ptr/view): allow verified memory intrinsics or non-escaping callees.
                     if tm.intr == ir::CI_MEMCPY || tm.intr == ir::CI_MEMMOVE || tm.intr == ir::CI_MEMSET {
                         continue;
                     }
@@ -1558,7 +1480,6 @@ extend H2s {
             }
         }
 
-        // Must have at least one constructor and every `&mut l` temp used at most once.
         if self.inits.len() == 0 {
             c.ok = false;
             return;
@@ -1569,7 +1490,6 @@ extend H2s {
                 return;
             }
         }
-        // Verify single live instance per slot across loops / re-initializations.
         if !self.single_live_per_slot(b) {
             c.ok = false;
             return;
@@ -1581,7 +1501,6 @@ extend H2s {
             return;
         }
 
-        // Compute proved upper bound on container capacity (`Vector` / `String`), order-independent.
         let mut max_capped: u64 = 0;
         let mut unguarded_ub: u64 = 0;
         let mut max_reserve: u64 = 0;
@@ -1593,7 +1512,6 @@ extend H2s {
                 }
                 continue;
             }
-            // Direct `l.len() < C` guard caps the length produced by this site at `C + delta - 1`.
             if g.len_cap != u64::MAX {
                 let capped = sat_add(g.len_cap, g.delta);
                 if capped > max_capped {
@@ -1640,23 +1558,19 @@ extend H2s {
             need
         };
         if k == 0 {
-            // Empty non-growing container: 1-element stack buffer (or skip `String` which is already SSO).
             k = 1;
         }
-        // If user code observes `v.capacity()`, only promote when capacity matches exact constant `with_capacity(K)`.
         if c.observes_cap {
             if !all_init_const || first_const_cap == u64::MAX || first_const_cap != k {
                 c.ok = false;
                 return;
             }
         }
-        // Check byte budget (`K * elem_sz <= H2S_CORE_MAX_ONE`).
         let bytes = sat_mul(k, c.elem_sz);
         if bytes == 0 || bytes > H2S_CORE_MAX_ONE {
             c.ok = false;
             return;
         }
-        // `String<Global>` already stores `<= SSO_CAP` bytes inline with zero heap allocation.
         if c.kind == CK_STR {
             let pw = lay::target_for(pkg.arch).ptr;
             let sso_cap = pw * 3 - 1;
@@ -1669,7 +1583,6 @@ extend H2s {
         c.ok = true;
     }
 
-    // Check `&mut self` method call on `c` in block `bi`.
     fn check_mut_method(
         self: &mut Self,
         b: &ir::CoreBody,
@@ -1720,7 +1633,6 @@ extend H2s {
             }
             return false;
         }
-        // CK_STR
         if mname == "clear" {
             self.resets.push(bi);
             return true;
@@ -1787,7 +1699,6 @@ extend H2s {
         return true;
     }
 
-    // Classify a field projection on `l` (role 1) or `&l` / `&mut l` (role 2/3) into `FP_*`.
     const fn field_proj_kind(self: &Self, b: &ir::CoreBody, pl_id: u32, kind: u8) u8 {
         let p = b.place(pl_id);
         let r = self.role[p.base as usize];
@@ -1840,7 +1751,6 @@ extend H2s {
             }
             return FP_NONE;
         }
-        // CK_STR: `s.repr.{large.{ptr, len, cap} | small.len}`.
         if f0.sub == self.str_repr_fid && self.str_repr_fid != NODE_NONE && rem >= 2 {
             let f1 = b.proj(p.proj_start + idx + 1);
             let f2 = b.proj(p.proj_start + idx + 2);
@@ -1870,7 +1780,6 @@ extend H2s {
         return FP_NONE;
     }
 
-    // Verify that `st`'s rvalue `rv` does not escape `l`, `&l`, `&mut l`, or any derived local.
     fn check_stmt_reads(
         self: &Self,
         b: &ir::CoreBody,
@@ -1899,7 +1808,6 @@ extend H2s {
                 return false;
             }
             if sr >= 2 {
-                // Derived ref/addr/slice must land in a tracked derived local.
                 return dst_ok_derived;
             }
             if rv.kind == ir::RV_SLICE {
@@ -1914,7 +1822,6 @@ extend H2s {
         }
         if rv.kind == ir::RV_LEN || rv.kind == ir::RV_DISCRIMINANT {
             let sr = self.role[b.place(rv.a).base as usize];
-            // Reading `.len()` or discriminant of a derived slice/view never escapes the pointer.
             return sr != 1;
         }
         if rv.kind == ir::RV_USE {
@@ -1941,7 +1848,6 @@ extend H2s {
                 }
                 return false;
             }
-            // sr == 4: either loading a value THROUGH deref (`*p` / `s[i]`), or copying derived ref/view to another derived local.
             if b.place_has_deref(op.data) {
                 return true;
             }
@@ -1970,7 +1876,6 @@ extend H2s {
             if sr == 4 && b.place_has_deref(op.data) {
                 return true;
             }
-            // Allow ptr/slice casts only if target stays pointer/ref/slice and destination is tracked derived.
             if sr == 4 && dst_ok_derived && rv.target != TYPE_NONE {
                 let tk = pkg.module_ast_const(b.module).type_at(rv.target).kind;
                 if tk == TypeKind::TYPE_POINTER || tk == TypeKind::TYPE_REFERENCE || tk == TypeKind::TYPE_SLICE {
@@ -2003,7 +1908,6 @@ extend H2s {
                 if self.op_val_safe(b, oi, c) {
                     continue;
                 }
-                // Allow building a derived `Slice`/`SliceMut`/`str` view in a tracked role-4 local.
                 if rv.kind == ir::RV_AGGREGATE && dst_ok_derived {
                     let op = b.operand(oi);
                     if op.kind != ir::OP_CONST {
@@ -2023,7 +1927,6 @@ extend H2s {
         return true;
     }
 
-    // Operand does not reference `l` or any tracked ref/derived local at all.
     const fn op_unrelated(self: &Self, b: &ir::CoreBody, oi: u32) bool {
         let op = b.operand(oi);
         if op.kind == ir::OP_CONST {
@@ -2032,7 +1935,6 @@ extend H2s {
         return self.role[b.place(op.data).base as usize] == 0;
     }
 
-    // Operand is safe as a non-escaping value input (unrelated, scalar `.len`/`.cap`, or dereferenced read).
     const fn op_val_safe(self: &Self, b: &ir::CoreBody, oi: u32, c: &mut Cand) bool {
         let op = b.operand(oi);
         if op.kind == ir::OP_CONST {
@@ -2055,7 +1957,6 @@ extend H2s {
         return false;
     }
 
-    // Rewrite one promoted `Box<T, Global>` local into a stack `slot: T`.
     fn rewrite_box(self: &Self, lw: &mut irl::Lowerer, pkg: &loader::Package, c: &Cand) {
         let da = unsafe &mut *pkg.module_ast_ptr(lw.body.module);
         let ptr_ty = da.intern_type(
@@ -2083,7 +1984,6 @@ extend H2s {
         let g_op = bt.operands.len() as u32;
         bt.operands.push(ir::Operand { kind: ir::OP_COPY, data: g_pl, ty: c.alloc_ty });
 
-        // Rewrite constructor blocks: `bi` -> `nb` -> `old_t0`.
         for ii in 0..self.inits.len() {
             let ins = self.inits[ii];
             let old_t0 = bt.blocks[ins.blk as usize].term.t0;
@@ -2116,7 +2016,6 @@ extend H2s {
             bt.blocks.set(ins.blk as usize, obk);
         }
 
-        // Rewrite drop and explicit free blocks to drop `slot` directly (no `Global::dealloc`).
         for di in 0..self.drops.len() {
             let ds = self.drops[di];
             let mut bk = bt.blocks[ds.blk as usize];
@@ -2135,7 +2034,6 @@ extend H2s {
         b.seal(bt);
     }
 
-    // Rewrite one promoted `Vector<T, Global>` local to stack `[T; K]` backing storage.
     fn rewrite_vec(self: &Self, lw: &mut irl::Lowerer, pkg: &loader::Package, ow: &mut bfx::Owner, c: &Cand) {
         let needs_drop = ow.owns(lw.body.owner, lw.body.module, c.elem_ty);
         if needs_drop && self.def_vec_clear.node == NODE_NONE {
@@ -2155,7 +2053,6 @@ extend H2s {
         );
         let b = &mut lw.body;
 
-        // Pre-populate `targ_pool` for `Vector::clear` if `T` needs drop.
         let clr_targs_start = b.targ_pool.len() as u32;
         if needs_drop {
             b.targ_pool.push(c.elem_ty);
@@ -2203,11 +2100,9 @@ extend H2s {
         let ck_op = bt.operands.len() as u32;
         bt.operands.push(ir::Operand { kind: ir::OP_CONST, data: ck_id, ty: usize_ty });
 
-        // Rewrite constructor sites.
         for ii in 0..self.inits.len() {
             let ins = self.inits[ii];
             if ins.stmt_idx == ir::IR_NONE {
-                // TM_CALL constructor -> fresh init block `nb` -> `old_t0`.
                 let old_t0 = bt.blocks[ins.blk as usize].term.t0;
                 let tsp = bt.blocks[ins.blk as usize].term.span;
                 let nb = bt.add_block();
@@ -2238,8 +2133,6 @@ extend H2s {
                 obk.term = ir::goto_term(nb, tsp);
                 bt.blocks.set(ins.blk as usize, obk);
             } else {
-                // Inlined empty `Vector { null, 0, 0, Global }` statement: copy block statements,
-                // prepend `p_tmp = &mut buf[0]`, and update the aggregate operands in place.
                 let obk = bt.blocks[ins.blk as usize];
                 let new_start = bt.statements.len() as u32;
                 for s in 0..obk.stmt_len {
@@ -2269,7 +2162,6 @@ extend H2s {
             }
         }
 
-        // Rewrite drop and explicit free sites.
         for di in 0..self.drops.len() {
             let ds = self.drops[di];
             let mut bk = bt.blocks[ds.blk as usize];
@@ -2279,7 +2171,6 @@ extend H2s {
                 if !ds.is_call {
                     bk.term = ir::goto_term(old_t0, tsp);
                 } else if self.vec_len_fid != NODE_NONE {
-                    // Explicit `v.free()` on POD vector: reset `v.len = 0` without dealloc.
                     let nb = bt.add_block();
                     let s0 = bt.statements.len() as u32;
                     let lpj = bt.projections.len() as u32;
@@ -2299,11 +2190,9 @@ extend H2s {
                 }
                 bt.blocks.set(ds.blk as usize, bk);
             } else if ds.is_call {
-                // Explicit `v.free()` on destructible vector -> `v.clear()` (keeps same `&mut v` arg & targs).
                 bk.term.callee = self.def_vec_clear;
                 bt.blocks.set(ds.blk as usize, bk);
             } else {
-                // `TM_DROP(v)` on destructible vector -> call `Vector::clear(&mut v)` (guarded if drop flag present).
                 let ref_l = bt.add_local(ir::LocalDecl::anon(ref_mut_vec_ty, ir::LS_TEMP, tsp));
                 let ref_pl = bt.places.len() as u32;
                 bt.places.push(ir::Place { base: ref_l, proj_start: 0, proj_len: 0, ty: ref_mut_vec_ty });
@@ -2346,7 +2235,6 @@ extend H2s {
         b.seal(bt);
     }
 
-    // Rewrite one promoted `String<Global>` local to stack `[u8; K]` backing storage (large repr, no dealloc).
     fn rewrite_str(self: &Self, lw: &mut irl::Lowerer, pkg: &loader::Package, c: &Cand) {
         if self.def_str_large.node == NODE_NONE || self.def_str_repr.node == NODE_NONE {
             return;
@@ -2431,7 +2319,6 @@ extend H2s {
             let mut lrv = ir::rv(ir::RV_AGGREGATE, lg_ops, 3, ir::AGG_STRUCT, lg_ty);
             lrv.item = self.def_str_large;
             bt.push_assign(lg_pl, lrv, tsp);
-            // `StringRepr { large: lg_tmp }` (union field 0 = `large`, field 1 omitted).
             let rp_ops = bt.oper_pool.len() as u32;
             bt.oper_pool.push(lg_op);
             bt.oper_pool.push(ir::IR_NONE);
@@ -2462,7 +2349,6 @@ extend H2s {
             bt.blocks.set(ins.blk as usize, obk);
         }
 
-        // Rewrite drop / explicit free blocks (no heap dealloc; explicit free resets `large.len = 0`).
         for di in 0..self.drops.len() {
             let ds = self.drops[di];
             let mut bk = bt.blocks[ds.blk as usize];
@@ -2498,7 +2384,6 @@ extend H2s {
     }
 }
 
-// Returns 3 when callee param `i` is an elided `&mut` borrow, 2 for `&`, 0 otherwise.
 const fn elided_ref_kind(pkg: &loader::Package, tm: &ir::Terminator, i: u32) u8 {
     if tm.callee.node == NODE_NONE || Ast::in_body(tm.callee.node) {
         return 0;
@@ -2526,7 +2411,6 @@ const fn elided_ref_kind(pkg: &loader::Package, tm: &ir::Terminator, i: u32) u8 
     };
 }
 
-// Saturating u64 addition/multiplication for capacity bounds.
 const fn sat_add(a: u64, b: u64) u64 {
     return if a >= u64::MAX - b {
         u64::MAX
@@ -2546,7 +2430,6 @@ const fn sat_mul(a: u64, b: u64) u64 {
     };
 }
 
-// Normalize method name to a static tag string (avoids borrowing module source across mutations).
 const fn method_tag(s: str) str<'static> {
     return switch s {
         "new" => "new",
@@ -2603,7 +2486,6 @@ const fn method_tag(s: str) str<'static> {
     };
 }
 
-// Whether a method returns a reference/pointer/view into the container's backing storage.
 const fn is_view_method(kind: u8, mname: str) bool {
     if kind == CK_BOX {
         return mname == "get" || mname == "deref" || mname == "deref_mut" || mname == "as_ptr";
@@ -2614,7 +2496,6 @@ const fn is_view_method(kind: u8, mname: str) bool {
     return mname == "as_str" || mname == "as_bytes" || mname == "as_ptr" || mname == "as_mut_ptr";
 }
 
-// Whether a `&self` method is safe for stack promotion (tracks `observes_cap`).
 const fn check_shared_method(c: &mut Cand, mname: str) bool {
     if c.kind == CK_BOX {
         return mname == "get" || mname == "deref" || mname == "as_ptr" || mname == "eq" || mname == "hash_into" || mname == "map" || mname == "clone";
@@ -2624,7 +2505,6 @@ const fn check_shared_method(c: &mut Cand, mname: str) bool {
         return true;
     }
     if mname == "as_ptr" {
-        // Conservatively reject raw pointer inspection on empty-possible dynamic containers.
         return false;
     }
     if c.kind == CK_VEC {
@@ -2633,7 +2513,6 @@ const fn check_shared_method(c: &mut Cand, mname: str) bool {
     return mname == "len" || mname == "is_empty" || mname == "byte_at" || mname == "as_str" || mname == "as_bytes" || mname == "equals" || mname == "starts_with" || mname == "ends_with" || mname == "contains" || mname == "eq" || mname == "hash_into" || mname == "clone";
 }
 
-// Structural equality of two places (same base local and matching field/const-index projections).
 const fn same_place_struct(b: &ir::CoreBody, a: u32, c: u32) bool {
     let pa = b.place(a);
     let pc = b.place(c);
@@ -2661,9 +2540,7 @@ const fn same_place_struct(b: &ir::CoreBody, a: u32, c: u32) bool {
     return true;
 }
 
-// Convert `(x OP cv)` (or `(cv OP x)` when `swapped`) with `cond_true` into an upper bound on `x`.
 const fn cmp_ub_val(op: tt::TokenType, cv: u64, cond_true: bool, swapped: bool) u64 {
-    // Normalize `cv OP x` to `x OP' cv`.
     let norm = if !swapped {
         op
     } else {
@@ -2697,7 +2574,6 @@ const fn cmp_ub_val(op: tt::TokenType, cv: u64, cond_true: bool, swapped: bool) 
     return u64::MAX;
 }
 
-// Whether `rv` is an inlined `Vector::new()` aggregate `{ ptr: null, len: 0, cap: 0, alloc: Global }`.
 fn is_empty_vec_agg(b: &ir::CoreBody, pkg: &loader::Package, rv: &ir::Rvalue, def_vec: DefId) bool {
     if rv.kind != ir::RV_AGGREGATE || rv.c != ir::AGG_STRUCT || rv.b != 4 || !same_def(rv.item, def_vec) {
         return false;
@@ -2718,7 +2594,8 @@ fn is_empty_vec_agg(b: &ir::CoreBody, pkg: &loader::Package, rv: &ir::Rvalue, de
     return true;
 }
 
-/// Run post-inline Core IR heap-to-stack conversion on `lw.body`. Returns the number of promoted locals.
+/// Promote qualifying non-escaping `Box`, `Vector`, and `String` locals in `lw.body` to stack storage.
+/// Returns the number of promoted locals; never rewrites `std::box`, `std::vector`, or `std::string` itself.
 pub(package) fn run(lw: &mut irl::Lowerer, ow: &mut bfx::Owner, z: &mut H2s) u32 {
     let pkg = lw.p();
     if lw.body.is_generic || lw.body.blocks_len() == 0 || lw.body.blocks_len() > MAX_BLOCKS || lw.body.locals_len() == 0 {
@@ -2735,13 +2612,11 @@ pub(package) fn run(lw: &mut irl::Lowerer, ow: &mut bfx::Owner, z: &mut H2s) u32
     if z.def_box.node == NODE_NONE && z.def_vec.node == NODE_NONE && z.def_str.node == NODE_NONE {
         return 0;
     }
-    // Never rewrite the container implementations themselves (`std::box`, `std::vector`, `std::string`).
     let bm = lw.body.module;
     if z.def_box.node != NODE_NONE && bm == z.def_box.module || z.def_vec.node != NODE_NONE && bm == z.def_vec.module || z.def_str.node != NODE_NONE && bm == z.def_str.module {
         return 0;
     }
 
-    // Fast pre-scan: find candidate locals (`Box<T, Global>`, `Vector<T, Global>`, `String<Global>`).
     let nl = lw.body.locals_len();
     let start_l = (lw.body.returns + lw.body.args) as usize;
     let mut cands: [Cand; MAX_CANDS] = [Cand {
@@ -2789,7 +2664,6 @@ pub(package) fn run(lw: &mut irl::Lowerer, ow: &mut bfx::Owner, z: &mut H2s) u32
         return 0;
     }
 
-    // Skip directly self-recursive functions to keep stack frame growth strictly bounded.
     if owner.node != NODE_NONE {
         for bi in 0..lw.body.blocks_len() {
             let tm = lw.body.block(bi as u32).term;
@@ -2799,7 +2673,6 @@ pub(package) fn run(lw: &mut irl::Lowerer, ow: &mut bfx::Owner, z: &mut H2s) u32
         }
     }
 
-    // Build shared CFG, dominators, interval facts, and natural loops once for the body.
     z.fx.begin(&lw.body, pkg);
     z.fx.build_doms(&lw.body);
     if !z.fx.dom_ok {
@@ -2831,7 +2704,6 @@ pub(package) fn run(lw: &mut irl::Lowerer, ow: &mut bfx::Owner, z: &mut H2s) u32
             z.rewrite_str(lw, pkg, &c);
             promoted += 1;
         }
-        // Re-sync CFG facts if more candidates remain in the same body (rewrite adds init/drop blocks).
         if ci + 1 < ncands {
             z.fx.begin(&lw.body, pkg);
             z.fx.build_doms(&lw.body);

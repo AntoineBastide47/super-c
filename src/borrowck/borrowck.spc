@@ -1,14 +1,8 @@
-// The borrow checker: a pipeline stage of its own, run after the whole package is typed. The
-// typechecker records types and resolutions; this pass owns every borrow, move and lifetime
-// analysis. It extends TypeChecker rather than defining a new context so the analyses read the same
-// state and helpers the type walk built (types, resolutions, the lifetime side table, diagnostics).
-//
-// Two layers: the DECLARATION-LEVEL lifetime analyses (Rust's elision rules on return types, the
-// requirement that a reference or borrowing type stored in an aggregate names the lifetime it
-// borrows for, the modular return-lifetime check), and the flow analysis (bc_fn), which lowers each
-// body to Core IR, replays its event tape, and tracks moves, partial moves, borrows, definite-init,
-// frees and region ties. Callee resolution is never re-derived here: the typechecker's call_info
-// side table is the bridge (bc_call_info).
+// Borrow-checker pipeline stage extending `TypeChecker`, run after whole-package typing. Owns
+// declaration-level lifetime checks (elision, aggregate field lifetimes, modular return lifetimes)
+// and per-body flow analysis (`bc_fn`), which lowers each body to Core IR, replays its event tape,
+// and dispatches Core IR loan/move analysis (`borrowck::flow_ir`). Reads callee resolutions from
+// the typechecker's `call_info` side table without re-deriving them.
 import lexer::token as tok;
 import ast::ast as *;
 import typechecker::typechecker as tc;
@@ -20,8 +14,6 @@ import ir::core as ir;
 import utils::errors as diag;
 import utils::diag_codes as dc;
 
-// Capacities of the TypeChecker's flow tables: `moved`, and `late` and `borrows`. A FlowState
-// snapshot holds at most as many, so saving a state never truncates it.
 const BC_MOVED_CAP: u32 = 1024;
 const BC_TABLE_CAP: u32 = 256;
 
@@ -30,7 +22,6 @@ const fn rep_bm(st: &mut bfi::RepSt) u32 {
     return st.bms.pop().unwrap_or(0);
 }
 
-// Depth-slot flow push: a depth's slots keep their buffers and are refilled.
 fn rep_flow_push(t: &mut tc::TypeChecker, st: &mut bfi::RepSt) {
     let d = st.fdepth;
     if st.pre.len() <= d {
@@ -55,29 +46,21 @@ fn rep_flow_push(t: &mut tc::TypeChecker, st: &mut bfi::RepSt) {
 }
 
 extend tc::TypeChecker {
-    /// Entry point: run the declaration-level checks and the flow walk over every item of the
-    /// current module, then finalize its diagnostics.
-    /// Single-module entry (tests, harness): private oracle and pipeline, discarded after. The
-    /// package's types must be published first (`publish_checkpoint`), as before every borrow
-    /// frontier of the driver.
     pub(package) fn borrowck_solo(self: &mut Self) {
         let mut ow = bfx::Owner::new(self.package);
         let mut ctx = bfi::BorrowCtx::new();
         self.borrowck(&mut ow, &mut ctx);
     }
 
-    /// `ow`/`ctx` are the package-level ownership oracle and borrow pipeline: one of each per
-    /// build, so their memo tables and vector capacities survive across modules.
+    /// Run borrow checking over the current module's items using shared `ow` and `ctx` pools.
     pub(package) fn borrowck(self: &mut Self, ow: &mut bfx::Owner, ctx: &mut bfi::BorrowCtx) {
         let tp = ctx.st.pr.start();
         if self.pkg().co_state == 0 || self.pkg().cancel_state == 0 {
-            // Single-threaded phase: the const package pointer is the one place mutated (cir precedent).
+            // Safety: `borrowck` holds exclusive pipeline access to `self.package` before any parallel body work.
             unsafe (&mut *self.package).reach_compute();
         }
         ctx.st.pr.stop(bfi::BP_REACH, tp);
         let items = self.ast_ref().at_const(self.ast_ref().root).as_data.program.items;
-        // The lowered bodies of the function under analysis: one vector for the module, emptied
-        // after every function (a per-function vector reserves eight Lowerer slots on its first push).
         let mut bodies = Vector::<irl::Lowerer>::new();
         for i in 0..items.len {
             let id = self.ast_ref().list(items)[i as usize];
@@ -92,8 +75,6 @@ extend tc::TypeChecker {
         ctx.st.pr.stop(bfi::BP_SETUP, ts);
     }
 
-    /// Borrow-check one top-level item: functions get the body walk, aggregates their field-lifetime
-    /// checks, extends recurse into their methods.
     pub(package) fn bc_item(
         self: &mut Self,
         id: NodeId,
@@ -123,7 +104,6 @@ extend tc::TypeChecker {
                     return;
                 }
                 self.tc_check_field_lifetimes(id, agg.members);
-                // Every layout is settled here: a type no object can hold is reported once.
                 if agg.generics.len == 0 {
                     let _ = self.tc_size_limit(self.named_type_of(self.cur_module(), id), self.name_span(agg.name));
                 }
@@ -139,8 +119,6 @@ extend tc::TypeChecker {
                     self.bc_item(self.ast_ref().list(ms)[j as usize], ow, ctx, bodies);
                 }
             },
-            // A default body: the proofs prove it once, over any `Self`, and read a spec function's at each
-            // conformance that takes it.
             NODE_INTERFACE => {
                 let ms = self.ast_ref().ext(id).interface_def.items;
                 for j in 0..ms.len {
@@ -154,9 +132,6 @@ extend tc::TypeChecker {
         }
     }
 
-    // A lifetime of extend `id` that an associated type names must appear in the target or in the
-    // interface's arguments: otherwise the conformance hands out the type at every lifetime at once
-    // (`type Output = Ref<'a>` for any `'a`), so a `'static` bound on it proves nothing.
     pub(package) fn bc_check_assoc_lifetimes(self: &mut Self, id: NodeId) {
         let ed = self.ast_ref().ext_extend(id);
         if ed.interface_type == NODE_NONE {
@@ -191,8 +166,6 @@ extend tc::TypeChecker {
         }
     }
 
-    /// Definition-site elision: a return type with an elided lifetime is an error unless rule 3 (a
-    /// `self` receiver) or rule 2 (exactly one borrowing input) pins which input it borrows from.
     pub(package) fn tc_check_elision(self: &mut Self, fnid: NodeId) {
         let fnd = self.ast_ref().ext(fnid).function;
         if fnd.returns.len == 0 || self.tc_elision_source(fnid) >= 0 {
@@ -220,9 +193,6 @@ extend tc::TypeChecker {
         }
     }
 
-    /// The index of the parameter whose lifetime an elided output takes: a `self` receiver (rule 3),
-    /// else the only parameter with a lifetime position when there is exactly one position (rule 2);
-    /// -1 when neither rule applies.
     pub(package) fn tc_elision_source(self: &mut Self, fnid: NodeId) i32 {
         let params = self.ast_ref().ext(fnid).function.params;
         let mut inputs: i32 = 0;
@@ -245,8 +215,6 @@ extend tc::TypeChecker {
         return pick(inputs == 1, src, -1);
     }
 
-    /// Number of lifetime positions in type node `tyn` of module `m` (each reference and slice, plus
-    /// path lifetime args); 0 past depth 6.
     pub(package) fn tc_count_lt_positions(self: &mut Self, m: ModuleId, tyn: NodeId, depth: i32) i32 {
         if tyn == NODE_NONE || depth > 6 {
             return 0;
@@ -284,8 +252,6 @@ extend tc::TypeChecker {
         return c;
     }
 
-    /// True when type node `tyn` has an elided lifetime position: a reference or slice with no named
-    /// lifetime, or a path naming fewer lifetimes than its declaration.
     pub(package) fn tc_has_elided_lt(self: &mut Self, m: ModuleId, tyn: NodeId, depth: i32) bool {
         if tyn == NODE_NONE || depth > 6 {
             return false;
@@ -342,8 +308,6 @@ extend tc::TypeChecker {
         return false;
     }
 
-    /// Report fields of aggregate `decl` whose reference types name a lifetime the declaration does not
-    /// declare.
     pub(package) fn tc_check_field_lifetimes(self: &mut Self, decl: NodeId, members: NodeList) {
         let is_tuple = self.ast_ref().ext_agg(decl).is_tuple;
         for i in 0..members.len {
@@ -356,9 +320,6 @@ extend tc::TypeChecker {
         }
     }
 
-    /// Report a lifetime position in field type node `tyn` (a reference, a slice, a borrowing
-    /// aggregate's arguments) that names no lifetime (`'_` names none). The resolver rejects a name the
-    /// type does not declare.
     pub(package) fn tc_check_ref_lifetime_named(self: &mut Self, tyn: NodeId, depth: i32) {
         if tyn == NODE_NONE || depth > 6 {
             return;
@@ -394,8 +355,6 @@ extend tc::TypeChecker {
             return;
         }
         if n.kind == NodeKind::NODE_TYPE_PATH {
-            // A field whose type is itself a BORROWING type (`str`, `Slice<T>`, any aggregate with
-            // lifetime params) must name the lifetime it borrows for, exactly as a bare reference must.
             let dd = self.ast_ref().resolution_def(tyn);
             let args = self.ast_ref().at_const(tyn).as_data.type_path.args;
             let mut named = false;
@@ -423,19 +382,14 @@ extend tc::TypeChecker {
         }
     }
 
-    /// True when lifetime node `lt` is absent or `'_`.
     const fn tc_lt_elided(self: &Self, lt: NodeId) bool {
         return self.tc_span_empty(self.tc_lt_name(lt));
     }
 
-    /// Watermark into borrows[]; borrow_release_to(mark) drops the transients created since.
     pub(package) const fn borrow_mark(self: &Self) u32 {
         return self.nborrows;
     }
 
-    /// Report that the function under check needs more than `cap` entries in one fixed flow table
-    /// (`what` names its entries): past the cap the analysis would lose facts. Reported once per
-    /// function, at its name.
     @cold
     fn bc_flow_limit(self: &mut Self, what: str, cap: u32) {
         let sp = self.name_span(self.ast_ref().ext_name(self.icx.current_fn));
@@ -449,8 +403,6 @@ extend tc::TypeChecker {
         self.errors.note(format("this is a compiler limitation; split the function into smaller functions"));
     }
 
-    /// Append a borrow of `place` rooted at `root`. New borrows start TRANSIENT (binding ==
-    /// NODE_NONE) until a store ties them to a binding. False when the table is full (reported).
     pub(package) fn borrow_push(self: &mut Self, root: NodeId, kind: u8, place: NodeId, origin: NodeId) bool {
         if self.nborrows >= BC_TABLE_CAP {
             self.bc_flow_limit("live borrows", BC_TABLE_CAP);
@@ -469,7 +421,6 @@ extend tc::TypeChecker {
         return true;
     }
 
-    /// Append a copy of `b` tied to `binding` at `region` (dropped and reported when the table is full).
     fn borrow_push_bound(self: &mut Self, b: Borrow, binding: NodeId, region: u16) {
         if self.borrow_push(b.root, b.kind, b.place, b.origin) {
             let k = self.nborrows - 1;
@@ -478,7 +429,6 @@ extend tc::TypeChecker {
         }
     }
 
-    /// Record `decl` as moved, with its moved bit (reported when the table is full).
     fn bc_push_moved(self: &mut Self, decl: NodeId) {
         if self.nmoved >= BC_MOVED_CAP {
             self.bc_flow_limit("moved bindings", BC_MOVED_CAP);
@@ -490,7 +440,6 @@ extend tc::TypeChecker {
         self.ms_bit_set(decl);
     }
 
-    /// Conflict-check, then record: a reported conflict suppresses the new borrow.
     pub(package) fn borrow_create(self: &mut Self, place: NodeId, kind: u8, origin: NodeId) {
         let root = self.borrow_place_root(place);
         if root == NODE_NONE {
@@ -501,7 +450,6 @@ extend tc::TypeChecker {
         }
     }
 
-    /// Drop the transient (unbound) borrows at indices >= mark; bound borrows survive, compacted down.
     pub(package) const fn borrow_release_to(self: &mut Self, mark: u32) {
         if self.nborrows <= mark {
             return;
@@ -518,14 +466,11 @@ extend tc::TypeChecker {
         self.nborrows = w;
     }
 
-    /// Tombstone entry `i` (root = NODE_NONE); every scan skips tombstones.
     pub(package) const fn borrow_tombstone_at(self: &mut Self, i: u32) {
         self.borrows[i as usize].root = NODE_NONE;
         self.borrows[i as usize].binding = NODE_NONE;
     }
 
-    /// Tombstone every live borrow produced by expression `origin` (a reference erased into a raw
-    /// pointer).
     pub(package) const fn borrow_erase_origin(self: &mut Self, origin: NodeId) {
         if origin == NODE_NONE {
             return;
@@ -537,8 +482,6 @@ extend tc::TypeChecker {
         }
     }
 
-    /// True (with a diagnostic) when a live overlapping borrow conflicts with taking `kind` on
-    /// `place`; provably dead borrows met on the way are tombstoned instead.
     pub(package) fn borrow_report_conflict(self: &mut Self, place: NodeId, kind: u8, origin: NodeId) bool {
         let root = self.borrow_place_root(place);
         if root == NODE_NONE {
@@ -552,10 +495,6 @@ extend tc::TypeChecker {
             ) {
                 continue;
             }
-            // Two-phase borrow: a reserved receiver `&mut` does not conflict with a TRANSIENT shared
-            // borrow this same call produced while evaluating its arguments (indices >= the watermark).
-            // Those borrows were spent computing the argument values; the `&mut` only truly activates
-            // once the call runs.
             if i >= self.tc_twophase_wm && b.kind == BORROW_SHARED && b.binding == NODE_NONE {
                 continue;
             }
@@ -563,13 +502,11 @@ extend tc::TypeChecker {
                 self.borrow_tombstone_at(i);
                 continue;
             }
-            // The IR loan analysis owns the conflict wording.
             return true;
         }
         return false;
     }
 
-    /// Only a live BOUND shared borrow blocks a write: transients die with their own statement.
     pub(package) fn borrow_conflicting_write(self: &mut Self, place: NodeId, after: NodeId) bool {
         let root = self.borrow_place_root(place);
         if root == NODE_NONE {
@@ -592,8 +529,6 @@ extend tc::TypeChecker {
         return false;
     }
 
-    /// `let r2 = r1` with a reference RHS: a `&mut` borrow MOVES to the new binding (the source is
-    /// marked moved: `&mut` is not duplicable); shared borrows are duplicated onto it.
     pub(package) fn borrow_transfer_ref(self: &mut Self, init: NodeId, binding: NodeId) {
         let e = self.ast_ref().peel(init, false);
         if self.ast_ref().at_const(e).kind != NodeKind::NODE_IDENTIFIER {
@@ -622,16 +557,10 @@ extend tc::TypeChecker {
         }
     }
 
-    /// NLL last-use: true when `b`'s binding is provably unused after `after`, so the borrow may be
-    /// tombstoned.
     pub(package) fn borrow_dead_after(self: &mut Self, b: Borrow, after: NodeId) bool {
         if b.binding == NODE_NONE {
             return false;
         }
-        // Inside a loop, only a binding confined to that loop's body may use source-order last-use;
-        // anything longer-lived stays conservatively live across the back edge. This replaces a blanket
-        // "never dead inside any loop" bail, which rejected every borrow that ended before a later
-        // mutation in the same iteration.
         if self.loop_depth != 0 && !self.tc_binding_in_innermost_loop(b.binding) {
             return false;
         }
@@ -655,10 +584,6 @@ extend tc::TypeChecker {
         return true;
     }
 
-    /// Per-statement NLL: after statement `si`, drop borrows bound at this scope whose binding is not
-    /// mentioned again in the block; borrows reaching a kept binding are kept too. The mention scan
-    /// walks node ids in (stmt id, block id): a block node is allocated after its children, so that
-    /// range is exactly the later statements' subtrees.
     pub(package) fn borrow_nll_drop(self: &mut Self, block_id: NodeId, stmt_id: NodeId) {
         if self.nborrows == 0 {
             return;
@@ -705,16 +630,12 @@ extend tc::TypeChecker {
         self.nborrows = w;
     }
 
-    /// The base binding of place expression `place` through at most PLACE_MAX_STEPS projections, or
-    /// NODE_NONE.
     pub(package) fn borrow_place_root(self: &mut Self, place: NodeId) NodeId {
         let mut steps = Steps16 {};
         let mut n: i32 = 0;
         return self.place_decompose(place, &mut steps, &mut n);
     }
 
-    /// Escape class of what `binding`'s live borrows point at: 0 none, 1 a local, 2 a parameter
-    /// (caller-owned storage). Bounded at depth 8.
     pub(package) fn borrow_escape_of_binding(self: &mut Self, binding: NodeId, depth: u32) i32 {
         if depth > 8 {
             return 0;
@@ -734,12 +655,10 @@ extend tc::TypeChecker {
         return esc;
     }
 
-    /// True when two borrow records name the same root, kind, region, and origin.
     pub(package) const fn borrow_same(self: &Self, a: Borrow, b: Borrow) bool {
         return a.root == b.root && a.kind == b.kind && a.region == b.region && a.origin == b.origin;
     }
 
-    /// Copy the move/split-init/borrow flow state into `s` (a branch checkpoint).
     pub(package) fn tc_flow_save(self: &Self, s: &mut FlowState) {
         s.moved.truncate(0);
         for i in 0..self.nmoved {
@@ -755,7 +674,6 @@ extend tc::TypeChecker {
         }
     }
 
-    /// Restore the flow state saved in `s`, rebuilding the moved-bit index.
     pub(package) fn tc_flow_set(self: &mut Self, s: &FlowState) {
         for i in 0..self.nmoved {
             self.ms_bit_clear(self.moved[i as usize]);
@@ -775,15 +693,12 @@ extend tc::TypeChecker {
         }
     }
 
-    /// Reset `s` to the empty flow state.
     pub(package) fn tc_flow_clear(self: &Self, s: &mut FlowState) {
         s.moved.truncate(0);
         s.late.truncate(0);
         s.borrows.truncate(0);
     }
 
-    /// Union this state's flow facts into `acc` (deduplicated). A union past a table's capacity is
-    /// reported: the join would otherwise drop facts.
     pub(package) fn tc_flow_collect(self: &mut Self, acc: &mut FlowState) {
         'm: for i in 0..self.nmoved {
             for j in 0..acc.moved.len() {
@@ -823,16 +738,12 @@ extend tc::TypeChecker {
         }
     }
 
-    /// The move rule the Core IR cannot see: moving an owning `const` out through a `.free()`
-    /// receiver is an error. Every other move check belongs to the Core IR move
-    /// analysis and free-move rules.
     pub(package) fn tc_mark_move(self: &mut Self, expr0: NodeId) {
         if expr0 == NODE_NONE {
             return;
         }
         let expr = self.ast_ref().peel(expr0, false);
         let xk = self.ast_ref().at_const(expr).kind;
-        // A constant is named bare (`V`) or qualified (`data::V`); both must reach the const rule below.
         let path_const = xk == NodeKind::NODE_MEMBER && self.ast_ref().at_const(expr).as_member().path;
         if xk != NodeKind::NODE_IDENTIFIER && !path_const {
             return;
@@ -844,21 +755,13 @@ extend tc::TypeChecker {
         if d.node == NODE_NONE {
             return;
         }
-        // A `const` is checked WHEREVER it was declared: an owning one imported from another module is
-        // the same hazard, and skipping foreign decls let a copy of it reach a free().
         if d.module != self.cur_module() && d.module as usize >= self.pkg_count() {
             return;
         }
         if self.mod_ast_ref(d.module).at_const(d.node).kind != NodeKind::NODE_CONST {
             return;
         }
-        // An owning `const` stays put: read it or borrow it, never move it. A local one is a runtime
-        // value freed at scope exit, so a copy would double-free; a top-level one lives in the binary,
-        // so a copy would free storage the allocator never handed out.
         let cd = self.mod_ast_ref(d.module).at_const(d.node).as_const_def();
-        // A `.free()` receiver reaches the IR as a `&mut` temp, never a marked move: its const check
-        // stays here even when the IR rules are authoritative. So does a call FOLDED to its value:
-        // the fold erased the move from the IR.
         if !cd.is_static_mut && !cd.is_extern && self.tc_type_is_free(self.ast_ref().type_of(expr)) {
             let sp = self.ast_ref().at_const(expr).span;
             self.errors.emit_span(
@@ -874,7 +777,6 @@ extend tc::TypeChecker {
         }
     }
 
-    /// Revive `decl` after a store: remove one moved entry and clear its bit once no duplicate remains.
     pub(package) fn tc_unmark_move(self: &mut Self, decl: NodeId) {
         let mut i: u32 = 0;
         while i < self.nmoved {
@@ -885,8 +787,6 @@ extend tc::TypeChecker {
             }
             i = i + 1;
         }
-        // Moved[] can hold duplicates (closure captures push unguarded): only drop the bit once
-        // no entry remains.
         let mut still = false;
         i = 0;
         while i < self.nmoved {
@@ -901,7 +801,6 @@ extend tc::TypeChecker {
         }
     }
 
-    /// O(1) membership: moved_bits is a bitset over the dense node index mirroring moved[] (duplicates share one bit).
     pub(package) const fn is_moved(self: &Self, decl: NodeId) bool {
         let dk = self.ast_ref().dense(decl);
         let idx = dk >> 6;
@@ -911,7 +810,6 @@ extend tc::TypeChecker {
         return (self.moved_bits[idx] >> (dk & 63) as u64 & 1u64) != 0u64;
     }
 
-    /// Set `d`'s moved bit, growing the bitset on demand.
     pub(package) fn ms_bit_set(self: &mut Self, d: NodeId) {
         let dk = self.ast_ref().dense(d);
         let idx = dk >> 6;
@@ -921,7 +819,6 @@ extend tc::TypeChecker {
         self.moved_bits.set(idx, self.moved_bits[idx] | 1u64 << (dk & 63) as u64);
     }
 
-    /// Clear `d`'s moved bit; a no-op when the bitset is shorter.
     pub(package) const fn ms_bit_clear(self: &mut Self, d: NodeId) {
         let dk = self.ast_ref().dense(d);
         let idx = dk >> 6;
@@ -930,8 +827,6 @@ extend tc::TypeChecker {
         }
     }
 
-    /// Leave the current scope: drop every borrow whose region is this scope, keeping borrows rooted in
-    /// reference bindings that point outward.
     pub(package) fn tc_scope_exit(self: &mut Self) {
         let d = self.scope_depth;
         let mut w: u32 = 0;
@@ -940,18 +835,12 @@ extend tc::TypeChecker {
             if b.region as u32 >= d {
                 continue;
             }
-            // A borrow whose ROOT is a reference-typed binding borrows that reference's REFERENT, and
-            // a reference cannot outlive what it points at, so leaving this scope destroys the
-            // reference variable, not the data (`td: &JSON` bound from a parameter stays valid).
-            // Whenever such a reference does borrow a local, that local is the root of its OWN borrow
-            // and is still reported here, so this is not a hole.
             if b.root != NODE_NONE && self.tc_root_is_reference(b.root) {
                 self.borrows[w as usize] = self.borrows[i as usize];
                 w = w + 1;
                 continue;
             }
             if b.binding != NODE_NONE && b.root != NODE_NONE && self.tc_binding_depth(b.root) >= d {
-                // The loan solver owns the block-scope dangle wording.
                 continue;
             }
             self.borrows[w as usize] = self.borrows[i as usize];
@@ -963,14 +852,12 @@ extend tc::TypeChecker {
         }
     }
 
-    /// Record that `decl` was bound at the current scope depth.
     pub(package) fn tc_record_binding_depth(self: &mut Self, decl: NodeId) {
         if decl != NODE_NONE {
             self.binding_depth.insert(decl, self.scope_depth);
         }
     }
 
-    /// The scope depth `decl` was bound at; 0 for parameters and unknown bindings.
     pub(package) fn tc_binding_depth(self: &Self, decl: NodeId) u32 {
         if decl == NODE_NONE || self.ast_ref().at_const(decl).kind == NodeKind::NODE_PARAMETER {
             return 0;
@@ -984,7 +871,6 @@ extend tc::TypeChecker {
         return 0;
     }
 
-    /// True when `binding` was bound inside the innermost enclosing loop body.
     pub(package) fn tc_binding_in_innermost_loop(self: &Self, binding: NodeId) bool {
         if self.nloops == 0 {
             return false;
@@ -992,8 +878,6 @@ extend tc::TypeChecker {
         return self.tc_binding_depth(binding) > self.loop_stack[(self.nloops - 1) as usize].depth;
     }
 
-    /// Escape class of `e0` used as an address/reference source: 0 = none, 1 = borrows a local,
-    /// 2 = borrows a by-value parameter.
     pub(package) fn addr_escape_at(self: &mut Self, e0: NodeId, depth: u32) i32 {
         let e = self.ast_ref().peel(e0, true);
         let n = self.ast_ref().at_const(e);
@@ -1016,8 +900,6 @@ extend tc::TypeChecker {
         return 0;
     }
 
-    /// Escape class of storing a borrow of `place`: 0 none (through a parameter reference), 1 a local,
-    /// 2 a parameter.
     pub(package) fn place_escape(self: &mut Self, place: NodeId, depth: u32) i32 {
         let mut steps = Steps16 {};
         let mut ns: i32 = 0;
@@ -1043,10 +925,6 @@ extend tc::TypeChecker {
         return 1;
     }
 
-    /// The lifetime slots a type NODE denotes, in order: `&'l T` and `[]'l T` -> ['l]; an aggregate
-    /// `S<'l, ..>` -> its lifetime args. Returns the count; fills `out` (up to `cap`). This is the
-    /// structural lifetime vector of a signature type, which relates a returned value's lifetimes to
-    /// the return type's.
     pub(package) fn tc_collect_slot_lts(self: &mut Self, m: ModuleId, tyn: NodeId, out: &mut Spans8) i32 {
         if tyn == NODE_NONE {
             return 0;
@@ -1060,7 +938,6 @@ extend tc::TypeChecker {
         if k != NodeKind::NODE_TYPE_PATH || self.tc_path_is_self(m, tyn) {
             return n;
         }
-        // Lifetime params the path leaves unwritten are elided slots.
         let dd = self.mod_ast_ref(m).resolution_def(tyn);
         if dd.node == NODE_NONE {
             return n;
@@ -1073,9 +950,6 @@ extend tc::TypeChecker {
         return n;
     }
 
-    /// The lifetime a return TYPE node denotes overall (first slot), for call-site precision.
-    /// `m` is the module whose ast `ret_tyn` indexes: the CALLEE's for a cross-module call; a
-    /// foreign id read against the caller's pool answers from unrelated storage (or past its end).
     pub(package) fn tc_return_dest_lifetime(self: &mut Self, m: ModuleId, ret_tyn: NodeId) tok::Span {
         let mut dest = Spans8 {};
         let n = self.tc_collect_slot_lts(m, ret_tyn, &mut dest);
@@ -1085,14 +959,6 @@ extend tc::TypeChecker {
         return tok::Span { start: 0, end: 0 };
     }
 
-    /// MODULAR definition-site check: each lifetime a returned value borrows for must be DECLARED to
-    /// outlive the return type's lifetime in the same slot, using only the signature's outlives edges:
-    /// exactly Rust's rule. `fn f<'a,'b>(x:&'a,y:&'b) &'a { return y; }` (and its aggregate form) needs
-    /// `'b: 'a`; without it the body does not honour its signature, so it is wrong at the DEFINITION
-    /// regardless of any caller. This is what lets call sites TRUST the signature (relate_result_precision)
-    /// instead of tying the result to every argument. An elided input lifetime is its own anonymous
-    /// region: only `'static` outlives it and it outlives nothing else. An elided output slot is the
-    /// elision source's lifetime.
     pub(package) fn tc_check_return_lifetime(self: &mut Self, ow: &mut bfx::Owner, vid: NodeId, ret_tyn: NodeId) {
         let mut dest = Spans8 {};
         let nd = self.tc_collect_slot_lts(self.cur_module(), ret_tyn, &mut dest);
@@ -1119,8 +985,6 @@ extend tc::TypeChecker {
         for i in 0..n {
             let mut d = dest[i as usize];
             if self.tc_span_empty(d) {
-                // Rule 3 or 2 gives the slot the source parameter's lifetime; returning that parameter
-                // itself matches. Without a source the elision check already reported the signature.
                 let es = self.tc_elision_source(self.icx.current_fn);
                 if es < 0 {
                     continue;
@@ -1146,7 +1010,6 @@ extend tc::TypeChecker {
         }
     }
 
-    /// Report returned value `vid` whose lifetime is not declared to outlive the return type's.
     fn tc_return_lifetime_diag(self: &mut Self, vid: NodeId) {
         let sp = self.ast_ref().at_const(vid).span;
         let di = self.tc_region_diag(
@@ -1165,21 +1028,18 @@ extend tc::TypeChecker {
         );
     }
 
-    /// A fresh RegionVid.
     pub(package) const fn region_new(self: &mut Self) u32 {
         let r = self.region_next;
         self.region_next = r + 1;
         return r;
     }
 
-    /// Fresh region universe for `fnid`: a region per declared lifetime plus its declared outlives edges.
     pub(package) fn region_reset(self: &mut Self, fnid: NodeId) {
         self.region_next = REGION_STATIC + 1;
         if fnid == NODE_NONE {
             return;
         }
         self.outlives.clear();
-        // The function's lifetime parameters, then its extend's.
         for which in 0..2u32 {
             let lts = self.tc_scope_lts(fnid, which);
             for i in 0..lts.len {
@@ -1188,8 +1048,6 @@ extend tc::TypeChecker {
                 self.lt_region.insert(lp, r);
             }
         }
-        // Seed the declared outlives edges: `<'a: 'b>` param bounds (the extend's too) and `where 'a:
-        // 'b` predicates.
         for which in 0..2u32 {
             let lts = self.tc_scope_lts(fnid, which);
             for i in 0..lts.len {
@@ -1202,8 +1060,6 @@ extend tc::TypeChecker {
                 }
             }
         }
-        // The bounds the parameter types and the extend's target imply (`s: &S<'x>` of `struct S<'a:
-        // 'static>` gives `'x: 'static`): a caller proves them for its arguments.
         let ps = self.ast_ref().ext(fnid).function.params;
         for i in 0..ps.len {
             let ptn = self.ast_ref().at_const(self.ast_ref().list(ps)[i as usize]).as_data.parameter.ty;
@@ -1229,14 +1085,10 @@ extend tc::TypeChecker {
         }
     }
 
-    /// The RegionVid a lifetime name denotes in the current function: REGION_STATIC for `'static`,
-    /// REGION_NONE when undeclared.
     pub(package) fn tc_lt_region_of_name(self: &Self, name: tok::Span) u32 {
         if self.tc_span_empty(name) {
             return REGION_NONE;
         }
-        // `'static` is not a declared parameter: it is THE universal region that outlives every other,
-        // so it needs no signature entry and is available in any function.
         if span_is(self.source, name, "'static") {
             return REGION_STATIC;
         }
@@ -1261,7 +1113,6 @@ extend tc::TypeChecker {
         return REGION_NONE;
     }
 
-    /// The lifetime parameters in scope in function `fnid`: its own (`which` 0), its extend's (1).
     pub(package) fn tc_scope_lts(self: &Self, fnid: NodeId, which: u32) NodeList {
         if which == 0 {
             return self.ast_ref().lifetimes_of(fnid);
@@ -1273,8 +1124,6 @@ extend tc::TypeChecker {
         return self.ast_ref().lifetimes_of(ext);
     }
 
-    // Record the outlives edges type node `tyn` (current module) implies: a path to a struct or enum
-    // whose lifetime parameters are bounded relates the path's lifetime arguments the same way.
     fn region_implied(self: &mut Self, tyn: NodeId, depth: i32) {
         if tyn == NODE_NONE || depth > 6 {
             return;
@@ -1334,8 +1183,6 @@ extend tc::TypeChecker {
         }
     }
 
-    // The region of lifetime argument `i` (by parameter position) among path arguments `es`
-    // (current module); REGION_NONE when elided.
     fn region_of_lt_arg(self: &Self, es: NodeList, i: u32) u32 {
         let a = self.ast_ref();
         let mut k: u32 = 0;
@@ -1351,8 +1198,6 @@ extend tc::TypeChecker {
         return REGION_NONE;
     }
 
-    /// Record the declared edge `sup: sub` (sup outlives sub); trivial or REGION_NONE edges are
-    /// dropped.
     pub(package) fn region_add_outlives(self: &mut Self, sup: u32, sub: u32) {
         if sup == REGION_NONE || sub == REGION_NONE || sup == sub {
             return;
@@ -1360,8 +1205,7 @@ extend tc::TypeChecker {
         self.outlives.push(sup as u64 << 32 | sub as u64);
     }
 
-    /// Reflexive-transitive over declared edges ('static outlives all); the DFS caps at 32 regions
-    /// and fails closed.
+    /// Return true iff region `a` outlives region `b` (`'static` outlives all; equal or transitive).
     pub(package) const fn region_outlives(self: &Self, a: u32, b: u32) bool {
         if a == REGION_NONE || b == REGION_NONE {
             return false;
@@ -1410,8 +1254,6 @@ extend tc::TypeChecker {
         return false;
     }
 
-    /// True when lifetime name `src` provably outlives `dst`: `'static` (which outlives every lifetime,
-    /// an elided one too), the same name, or a path in the declared outlives graph.
     pub(package) fn tc_lifetime_outlives(self: &mut Self, src: tok::Span, dst: tok::Span) bool {
         if span_is(self.source, src, "'static") {
             return true;
@@ -1425,8 +1267,6 @@ extend tc::TypeChecker {
         return self.region_outlives(self.tc_lt_region_of_name(src), self.tc_lt_region_of_name(dst));
     }
 
-    /// The lifetime name of the reference `value` evaluates to (through casts, `move`, `unsafe`), or
-    /// the empty span.
     pub(package) fn tc_value_source_lifetime(self: &mut Self, value: NodeId) tok::Span {
         let p = self.tc_ident_ref_param(value);
         if p == NODE_NONE {
@@ -1435,8 +1275,6 @@ extend tc::TypeChecker {
         return self.tc_ref_typenode_lt(self.ast_ref().at_const(p).as_data.parameter.ty);
     }
 
-    /// The lifetime arguments written on type path `tyn` of module `m` into `out` (at most 8); returns
-    /// the count.
     pub(package) fn tc_collect_lt_args(self: &Self, m: ModuleId, tyn: NodeId, out: &mut Spans8) i32 {
         if tyn == NODE_NONE || self.mod_ast_ref(m).at_const(tyn).kind != NodeKind::NODE_TYPE_PATH {
             return 0;
@@ -1453,8 +1291,6 @@ extend tc::TypeChecker {
         return n;
     }
 
-    /// The first lifetime argument written on parameter type node `ptyn` (through references), or the
-    /// empty span.
     pub(package) fn tc_container_elem_lt(self: &Self, m: ModuleId, ptyn: NodeId) tok::Span {
         if ptyn == NODE_NONE {
             return tok::Span { start: 0, end: 0 };
@@ -1475,8 +1311,6 @@ extend tc::TypeChecker {
         return tok::Span { start: 0, end: 0 };
     }
 
-    /// The reference-typed parameter that argument expression `arg0` names directly (through casts,
-    /// `move`, `unsafe`), or NODE_NONE.
     pub(package) fn tc_ident_ref_param(self: &mut Self, arg0: NodeId) NodeId {
         let e = self.ast_ref().peel(arg0, true);
         if self.ast_ref().at_const(e).kind != NodeKind::NODE_IDENTIFIER {
@@ -1489,7 +1323,6 @@ extend tc::TypeChecker {
         return d.node;
     }
 
-    /// True when `node` is a parameter declared with a reference type.
     pub(package) fn tc_is_ref_param(self: &mut Self, node: NodeId) bool {
         if node == NODE_NONE {
             return false;
@@ -1505,8 +1338,6 @@ extend tc::TypeChecker {
         return t != TYPE_NONE && self.type_at(t).kind == TypeKind::TYPE_REFERENCE;
     }
 
-    /// The binding a `&place` / `&mut place` argument borrows, or the argument's own base binding;
-    /// NODE_NONE when neither.
     pub(package) fn tc_ref_arg_referent(self: &Self, arg0: NodeId) NodeId {
         let a = self.ast_ref();
         let e = a.peel(arg0, true);
@@ -1517,7 +1348,6 @@ extend tc::TypeChecker {
         return self.tc_place_base_binding(e);
     }
 
-    /// True when `elem` is generic param `(vm, vd)` itself or an aggregate instantiated with it.
     pub(package) fn tc_ref_covers_generic(self: &mut Self, elem: TypeId, vd: NodeId, vm: ModuleId) bool {
         if elem == TYPE_NONE {
             return false;
@@ -1545,7 +1375,6 @@ extend tc::TypeChecker {
         return false;
     }
 
-    /// True when type node `node` of module `m` mentions lifetime `lt` anywhere.
     pub(package) fn tc_typenode_covers_lt(self: &Self, m: ModuleId, node: NodeId, lt: tok::Span) bool {
         if node == NODE_NONE || self.tc_span_empty(lt) {
             return false;
@@ -1580,30 +1409,21 @@ extend tc::TypeChecker {
         return false;
     }
 
-    /// For a `&mut T` parameter type node, the pointee type when writes through it can smuggle a
-    /// shorter borrow (T mentions a callee type variable or is invariant); TYPE_NONE otherwise.
     pub(package) fn tc_mut_ref_invariant_elem(self: &mut Self, fmod: ModuleId, pn: NodeId) TypeId {
         let lt = self.decl_type_in(fmod, pn);
         if lt == TYPE_NONE || self.type_at(lt).kind != TypeKind::TYPE_REFERENCE || self.type_at(lt).qualifier != TypeQualifier::TYPE_QUAL_MUT as u8 {
             return TYPE_NONE;
         }
         let elem = self.type_at(lt).as_data.elem;
-        // (a) `&mut <ref/ptr mentioning a callee type variable>`: two such args can be swapped by
-        // the callee, so a too-short borrow in one is stored into the other (the original rule).
         if self.tc_type_mentions_generic(elem, 0) {
             return elem;
         }
-        // (b) `&mut <aggregate invariant in one of its lifetime/type params>`: the variance
-        // generalization: an invariant param means the pointee cannot be shortened, so two such args
-        // are likewise swappable. `&'a mut i32` alone is covariant in 'a (the invariance is in the
-        // pointee), so this only fires when a lifetime reaches an invariant slot, e.g. `&'a mut &'a i32`.
         if self.tc_aggregate_has_invariant_param(elem) {
             return elem;
         }
         return TYPE_NONE;
     }
 
-    /// True when `ty` is an aggregate with at least one INVARIANT parameter slot.
     pub(package) fn tc_aggregate_has_invariant_param(self: &mut Self, ty: TypeId) bool {
         let mut om: ModuleId = 0;
         let mut od = NODE_NONE;
@@ -1623,7 +1443,6 @@ extend tc::TypeChecker {
         return false;
     }
 
-    /// True when `ty` contains a generic parameter anywhere (bounded at depth 6).
     pub(package) fn tc_type_mentions_generic(self: &mut Self, ty: TypeId, depth: i32) bool {
         if ty == TYPE_NONE || depth > 6 {
             return false;
@@ -1654,8 +1473,6 @@ extend tc::TypeChecker {
         return false;
     }
 
-    /// Duplicate every borrow bound to `from_ref` onto `to_ref` (with `to_ref`'s region): after a
-    /// possible cross-store, both referents must pin the same borrows.
     pub(package) fn tc_cross_tie(self: &mut Self, from_ref: NodeId, to_ref: NodeId) {
         let region = self.tc_binding_depth(to_ref) as u16;
         let n = self.nborrows;
@@ -1667,9 +1484,6 @@ extend tc::TypeChecker {
         }
     }
 
-    /// Cross-tie the borrows of argument pairs passed to invariant `&mut` parameters of one element
-    /// type: the callee may swap either into the other's storage. `skip` leading params are the
-    /// receiver.
     pub(package) fn tc_check_invariant_args(
         self: &mut Self,
         fmod: ModuleId,
@@ -1681,7 +1495,6 @@ extend tc::TypeChecker {
         if self.mod_ast_ref(fmod).at_const(fdecl).kind != NodeKind::NODE_FUNCTION {
             return;
         }
-        // Parameters `skip..end` take arguments `0..end - skip`.
         let end = params.len.min(args.len + skip);
         for i in skip..end {
             let ai = i - skip;
@@ -1706,8 +1519,6 @@ extend tc::TypeChecker {
         }
     }
 
-    /// Report call arguments that violate a `T: 'static` bound on the callee's generic params. `skip`
-    /// leading params are the receiver.
     pub(package) fn tc_check_type_outlives_bounds(
         self: &mut Self,
         fmod: ModuleId,
@@ -1728,7 +1539,6 @@ extend tc::TypeChecker {
             if !self.tc_generic_has_static_bound(fmod, fdecl, g) {
                 continue;
             }
-            // Every parameter declared as exactly this type variable must receive a borrow-free type.
             for pi in skip..params.len.min(args.len + skip) {
                 let ai = pi - skip;
                 let pt = self.decl_type_in(fmod, self.mod_ast_ref(fmod).list(params)[pi as usize]);
@@ -1771,7 +1581,6 @@ extend tc::TypeChecker {
         }
     }
 
-    /// True when generic param `g` of function `(fmod, fdecl)` carries a `'static` bound.
     pub(package) fn tc_generic_has_static_bound(self: &mut Self, fmod: ModuleId, fdecl: NodeId, g: NodeId) bool {
         if self.tc_bounds_have_static(fmod, self.mod_ast_ref(fmod).ext(g).generic_param.bounds) {
             return true;
@@ -1786,8 +1595,6 @@ extend tc::TypeChecker {
         return false;
     }
 
-    /// True when method `md`'s parameter `idx` is a bare type variable the receiver instantiates with a
-    /// borrow-carrying type, so the argument must outlive the receiver.
     pub(package) fn tc_param_shares_recv_region(self: &mut Self, md: DefId, recv_ty: TypeId, idx: i32, arg: NodeId) bool {
         let fnn = self.mod_ast_ref(md.module).at_const(md.node);
         if fnn.kind != NodeKind::NODE_FUNCTION || self.mod_ast_ref(md.module).ext(md.node).function.params.len as i32 <= idx {
@@ -1798,16 +1605,10 @@ extend tc::TypeChecker {
         if ptyn == NODE_NONE {
             return false;
         }
-        // The DECLARED param type must be a bare type variable (`value: T`), not `&T` or a concrete
-        // type: that is what shares its region with the container's elements. `x: &T` (as in
-        // `contains`) reads through a fresh reference and is excluded here.
         let pt = self.decl_type_in(md.module, pdecl);
         if pt == TYPE_NONE || self.type_at(pt).kind != TypeKind::TYPE_GENERIC {
             return false;
         }
-        // Exclude the method's OWN generic params: those (`fn map<U, F>(f: F)`) are not bound to the
-        // receiver, so their region is unrelated. Only a type variable inherited from the extend/type
-        // (`extend<T, A> Vector<T, A> { fn push(value: T) }`) shares the receiver's region.
         let gdecl = self.type_at(pt).as_data.decl;
         let gmod = self.type_at(pt).module;
         let own = self.mod_ast_ref(md.module).ext(md.node).function.generics;
@@ -1816,23 +1617,14 @@ extend tc::TypeChecker {
                 return false;
             }
         }
-        // A keyed extend's parameters (`ext_keyed`) are the target itself or solved by the interface's
-        // arguments: none is an element type of the receiver.
         let ext = self.enclosing(md.module, md.node, NodeKind::NODE_EXTEND);
         if ext != NODE_NONE && self.tc_ext_keyed(md.module, ext) {
             return false;
         }
-        // Receiver-inherited type variable: is it a borrow-carrying type in THIS instantiation?
-        // A capturing closure argument counts even when its substituted type is `dyn fn` (which
-        // erases the captured borrow): the closure VALUE carries a borrow of its captured referent,
-        // and storing it as an element ties that referent to the container exactly as `push(&local)` does.
         let subst = self.tc_method_param(recv_ty, md, idx);
         return self.tc_carries_borrow(subst) || arg != NODE_NONE && self.tc_expr_is_closure(arg);
     }
 
-    /// Is `e` a closure literal (possibly wrapped in `move`/`unsafe`)? Store sites use this to decide
-    /// whether the RHS may have re-exposed captured borrows (bc_closure) that must be tied to the
-    /// destination's region: the closure's own stored type is `dyn fn` and cannot carry that borrow.
     pub(package) fn tc_expr_is_closure(self: &Self, e0: NodeId) bool {
         let a = self.ast_ref();
         let mut e = e0;
@@ -1846,7 +1638,6 @@ extend tc::TypeChecker {
         }
     }
 
-    /// True when binding `root` has a reference type.
     pub(package) const fn tc_root_is_reference(self: &mut Self, root: NodeId) bool {
         if root == NODE_NONE {
             return false;
@@ -1855,8 +1646,6 @@ extend tc::TypeChecker {
         return t != TYPE_NONE && self.type_at(t).kind == TypeKind::TYPE_REFERENCE;
     }
 
-    /// A use through `recv_n` re-exposes the borrows its base binding holds, as fresh borrows with
-    /// origin `origin` (a reborrow).
     pub(package) fn tc_reborrow_inherit(self: &mut Self, recv_n: NodeId, origin: NodeId) {
         let root = self.tc_place_base_binding(recv_n);
         if root == NODE_NONE {
@@ -1871,8 +1660,6 @@ extend tc::TypeChecker {
         }
     }
 
-    /// Record the borrow a slicing result holds on `obj_n`: a fresh shared borrow of an owner, or the
-    /// inherited borrows of a view.
     pub(package) fn tc_slice_result_borrows(self: &mut Self, obj_n: NodeId, result: TypeId) {
         if result == TYPE_NONE || !self.tc_carries_borrow(result) {
             return;
@@ -1885,11 +1672,6 @@ extend tc::TypeChecker {
         }
     }
 
-    /// Moving a whole borrow-carrying value out of one binding into another (`outer = inner`,
-    /// `let x = inner`) must carry the borrows the source holds to the destination: otherwise the
-    /// destination silently outlives them. Borrows freshly minted by a struct-literal or call RHS are
-    /// already retied by the [bm, nborrows) scan at the store; this covers the identifier-RHS whole-value
-    /// move that scan misses (the source holds the borrows from an earlier statement, not this one).
     pub(package) fn bc_move_held_borrows(self: &mut Self, from_expr: NodeId, to_binding: NodeId, to_region: u16) {
         if to_binding == NODE_NONE {
             return;
@@ -1911,7 +1693,6 @@ extend tc::TypeChecker {
         }
     }
 
-    /// The local binding a place expression is rooted in, or NODE_NONE (foreign items, paths, rvalues).
     pub(package) fn tc_place_base_binding(self: &Self, place: NodeId) NodeId {
         let a = self.ast_ref();
         let pn = a.at_const(place);
@@ -1941,24 +1722,16 @@ extend tc::TypeChecker {
         }
     }
 
-    /// Region diagnostics insert in source order after err_wm (the per-function error watermark bc_fn sets).
     pub(package) fn tc_region_diag(self: &mut Self, code: u16, at: u32, len: u32, msg: String) usize {
         return self.errors.emit_ordered(code, self.err_wm, at, len, msg);
     }
 
-    /// The name span of lifetime node `lt` (a NODE_LIFETIME or the generic param wrapping one); the
-    /// empty span for an elided lifetime: NODE_NONE or `'_`, which names a fresh lifetime at each
-    /// occurrence.
     pub(package) fn tc_lt_name(self: &Self, lt: NodeId) tok::Span {
         return self.tc_lt_name_in(self.cur_module(), lt);
     }
 
-    // Mirrors the typechecker's evaluation order over an already-typed AST, firing only the
-    // borrow/move/lifetime analyses. Types and resolutions are read back from the AST; nothing here
-    // types anything.
-    /// Flow-check one function: reset every per-function fact (moves, freed, borrows,
-    /// scopes, regions, error watermark) and walk the body in evaluation order. `irbodies` is the
-    /// caller's empty scratch for the lowerings; it is empty again on return.
+    /// Lower function `id` to Core IR, replay its event tape, run Core IR loan/move analysis, and
+    /// optionally retain lowered bodies in `ctx.keep` and register them in `ctx.recur`.
     pub(package) fn bc_fn(
         self: &mut Self,
         id: NodeId,
@@ -1967,16 +1740,11 @@ extend tc::TypeChecker {
         irbodies: &mut Vector<irl::Lowerer>,
     ) {
         let fnd = self.ast_ref().ext(id).function;
-        // An intrinsic only `--bootstrap-tags` accepts has no operation to fill its empty body with.
         if fnd.body == NODE_NONE || self.tc_unknown_intrinsic(self.cur_module(), id) {
             return;
         }
         self.bc_flow_reset(id);
         self.err_wm = self.errors.errors.len();
-        // Lower first (the tape and the facts come from the lowerings), replay the tape (the same
-        // helper calls the walk made, without traversing the expression tree), then analyze the
-        // lowered bodies against the final side tables and emit the flow diagnostics. A body that
-        // fails to lower was reported as an error by bc_ir_lower: nothing further to check.
         self.bc_unsafe_spans.truncate(0);
         let tl = ctx.st.pr.start();
         let quiet = self.bc_ir_lower(id, ctx, irbodies);
@@ -2002,16 +1770,17 @@ extend tc::TypeChecker {
             self.bc_ir_emit(&mut irres);
             ctx.st.pr.stop(bfi::BP_EMIT, te);
         }
-        // Recycle the spent Lowerers (and their CoreBody pools) instead of freeing them.
         loop {
             switch irbodies.pop() {
                 Some(lw) => {
                     if ctx.keep != null {
                         let tk = ctx.st.pr.start();
+                        // Safety: non-null `ctx.keep` points to the driver-owned body keep valid for this pass.
                         unsafe (&mut *ctx.keep).put(&lw);
                         ctx.st.pr.stop(bfi::BP_KEEP, tk);
                     }
                     if ctx.recur != null && lw.body.owner.node == id {
+                        // Safety: non-null `ctx.recur` points to the driver-owned recursion table valid for this pass.
                         unsafe (&mut *ctx.recur).add(self.pkg(), &lw.body);
                     }
                     ctx.lower_pool.push(lw);
@@ -2024,7 +1793,6 @@ extend tc::TypeChecker {
         self.bc_flow_reset(NODE_NONE);
     }
 
-    // Clear the per-function flow facts and make `f` the function under check.
     fn bc_flow_reset(self: &mut Self, f: NodeId) {
         for mi in 0..self.nmoved {
             self.ms_bit_clear(self.moved[mi as usize]);
@@ -2037,9 +1805,8 @@ extend tc::TypeChecker {
         self.icx.current_fn = f;
     }
 
-    /// Replay the lowerer's event tape in place of the quiet walk: the same helper calls at the
-    /// same AST sites, without traversing the expression tree. `st` carries the nesting stacks;
-    /// pairs are strictly nested so one stack per family suffices.
+    /// Replay the lowerer's event tape `bodies[bi].tape[lo..hi]` to drive call-boundary, region,
+    /// and lexical-scope borrow checks alongside Core IR analysis.
     pub(package) fn bc_replay(
         self: &mut Self,
         ow: &mut bfx::Owner,
@@ -2065,9 +1832,6 @@ extend tc::TypeChecker {
             } else if k == ir::TP_SCOPE_PUSH {
                 self.scope_depth = self.scope_depth + 1;
             } else if k == ir::TP_SCOPE_POP {
-                // Block exit: the scope's borrows and regions die. Defers need no re-walk here: the
-                // lowerer tapes every defer body at every exit (marked), so their per-exit flow
-                // effects replay in place.
                 self.tc_scope_exit();
             } else if k == ir::TP_NLL {
                 if self.nborrows != 0 {
@@ -2099,8 +1863,6 @@ extend tc::TypeChecker {
                 self.bc_return_post(node, bm);
             } else if k == ir::TP_CALL {
                 if aux == 1 {
-                    // `d.free()` on a dyn receiver or synthesized destructor: check Box/borrowed
-                    // free-through-ref rules and mark owned destruction as a move.
                     let callee = self.ast_ref().at_const(node).as_data.call.callee;
                     let mem = self.ast_ref().at_const(callee).as_data.member.member;
                     let obj = self.ast_ref().at_const(callee).as_data.member.object;
@@ -2198,7 +1960,6 @@ extend tc::TypeChecker {
                 };
                 st.les.push(self.tc_loop_push(lbl, node, false));
             } else if k == ir::TP_LOOP_POP {
-                // Leave the loop entered at stack height `le` (negative: no loop was pushed).
                 let le = st.les.pop().unwrap_or(-1);
                 if le >= 0 {
                     self.nloops = le as u32;
@@ -2208,7 +1969,6 @@ extend tc::TypeChecker {
                 let nk9 = self.ast_ref().at_const(node).kind;
                 if nk9 == NodeKind::NODE_FOR || nk9 == NodeKind::NODE_INLINE_FOR {
                     self.tc_record_binding_depth(node);
-                    // A pattern binding's names are declarations of their own.
                     self.bc_pattern_depths(self.ast_ref().ext(node).for_stmt.binding);
                 }
                 st.seg.push((i + 1) as u64 << 32 | self.nmoved as u64 << 16 | self.nborrows as u64);
@@ -2227,8 +1987,6 @@ extend tc::TypeChecker {
         }
     }
 
-    /// The walk's return-statement second pass: escape and region checks over the returned
-    /// values, then the statement's borrow release. Shared with the tape replay.
     pub(package) fn bc_return_post(self: &mut Self, id: NodeId, bm: u32) {
         let values = self.ast_ref().at_const(id).as_data.return_stmt.values;
         let mut ret_list = NodeList { start: 0, len: 0 };
@@ -2239,11 +1997,6 @@ extend tc::TypeChecker {
             let vid = self.ast_ref().list(values)[i as usize];
             let esc = self.addr_escape_at(vid, 0);
             if esc != 0 {
-                // The Core IR path reports escapes only for borrow-CARRYING returns; addresses
-                // that leave as raw pointers or integers carry no loan there, so this depth-based
-                // check stays on for every non-carrying return type. The DECLARED return type
-                // decides which path owns the report: a pointer (or integer) return coerces the
-                // borrow away, so no Core IR loan reaches the return there.
                 let mut ret_ptr = false;
                 if i < ret_list.len {
                     let rt2 = self.ast_ref().slot_type_node(self.ast_ref().list(ret_list)[i as usize]);
@@ -2252,7 +2005,6 @@ extend tc::TypeChecker {
                 let vt2 = self.ast_ref().type_of(vid);
                 let vt2k = pick(vt2 != TYPE_NONE, self.type_at(vt2).kind as u8, 0xFF);
                 if !ret_ptr && vt2 != TYPE_NONE && vt2k != TypeKind::TYPE_POINTER as u8 && self.tc_carries_borrow(vt2) {
-                    // The Core IR path reports carrying-return escapes.
                     continue;
                 }
                 let sp = self.ast_ref().at_const(vid).span;
@@ -2267,14 +2019,10 @@ extend tc::TypeChecker {
                     format("returning a pointer/reference to a {}, which does not outlive the call", w),
                 );
             }
-            // Carrying returns: the loan solver owns the borrowed-from-local escape wording.
         }
         self.borrow_release_to(bm);
     }
 
-    /// Tuple-destructuring let: binding depths, then retie the RHS borrows to the whole binding
-    /// when any element is a reference. Shared with the tape replay; depth recording moved after
-    /// the value (the initializer cannot name the binding, so the order is unobservable).
     pub(package) fn bc_let_tuple_post(self: &mut Self, id: NodeId, bm: u32) {
         let nm = self.ast_ref().at_const(id).as_data.let_stmt.name;
         let eids = self.ast_ref().at_const(nm).as_data.pattern.children;
@@ -2292,7 +2040,6 @@ extend tc::TypeChecker {
         }
     }
 
-    /// Plain let: binding depth, then tie or release the initializer's borrows.
     pub(package) fn bc_let_post(self: &mut Self, id: NodeId, bm: u32) {
         let value = self.ast_ref().at_const(id).as_data.let_stmt.value;
         self.tc_record_binding_depth(id);
@@ -2305,10 +2052,6 @@ extend tc::TypeChecker {
                 self.borrows[k as usize].region = self.scope_depth as u16;
             }
         } else if binding_carries && !binding_is_ref && value != NODE_NONE {
-            // Whole-value move of a borrow-carrying aggregate out of an identifier (`let x =
-            // inner`): the RHS holds the borrows from an earlier statement, so no fresh borrow
-            // was minted to retie: carry them across. A bare reference stays on the
-            // transfer-ref path below (copying a `&mut` must MOVE it, not duplicate it).
             self.bc_move_held_borrows(value, id, self.scope_depth as u16);
         } else {
             self.borrow_release_to(bm);
@@ -2318,7 +2061,6 @@ extend tc::TypeChecker {
         }
     }
 
-    /// True when any element of tuple pattern `nm` binds a reference-typed value.
     pub(package) fn bc_tuple_binds_reference(self: &mut Self, nm: NodeId) bool {
         let eids = self.ast_ref().at_const(nm).as_data.pattern.children;
         for k in 0..eids.len {
@@ -2330,8 +2072,6 @@ extend tc::TypeChecker {
         return false;
     }
 
-    /// Record the scope depth of every binding in `pat` and revive names the arm rebinds from the
-    /// scrutinee.
     pub(package) fn bc_pattern_depths(self: &mut Self, pat: NodeId) {
         if pat == NODE_NONE {
             return;
@@ -2339,10 +2079,6 @@ extend tc::TypeChecker {
         let n = self.ast_ref().at_const(pat);
         if n.kind == NodeKind::NODE_PATTERN_NAME {
             self.tc_record_binding_depth(pat);
-            // Entering the arm BINDS this name afresh from the scrutinee, exactly as a `let` with a value
-            // does, so any move recorded for it is from an earlier binding and does not apply. Without
-            // this, the second pass `bc_loop_body` makes over a loop sees a binding the first pass moved
-            // (captured into an owning closure, say) and reports the arm's own use as a use-after-move.
             self.tc_unmark_move(pat);
             return;
         }
@@ -2358,8 +2094,6 @@ extend tc::TypeChecker {
         }
     }
 
-    /// Assignment pre-pass: split-init enforcement and rebind tombstones; everything the walk
-    /// does BEFORE evaluating either side. Shared with the tape replay.
     pub(package) fn bc_assign_pre(self: &mut Self, id: NodeId) {
         let bd = self.ast_ref().at_const(id).as_binary();
         let plain = bd.op == TokenType::Equal;
@@ -2369,9 +2103,6 @@ extend tc::TypeChecker {
         }
         let lhs_local = ld.node != NODE_NONE && ld.module == self.cur_module();
         if lhs_local {
-            // Split initialization of an immutable binding: the assignment is its ONE initialization.
-            // Reject a second one (or one already made on some earlier path), and one inside a loop
-            // the binding does not belong to (it would re-run against the same binding; use `mut`).
             let ln = self.ast_ref().at_const(ld.node);
             if ln.kind == NodeKind::NODE_LET && !ln.as_let().is_mutable {
                 let sp = self.ast_ref().at_const(bd.left).span;
@@ -2408,8 +2139,6 @@ extend tc::TypeChecker {
         }
     }
 
-    /// Assignment post-pass: retie the fresh borrows, then the write-conflict check: everything the
-    /// walk does AFTER both sides. Shared with the tape replay.
     pub(package) fn bc_assign_post(self: &mut Self, id: NodeId, bm: u32) {
         let bd = self.ast_ref().at_const(id).as_binary();
         let plain = bd.op == TokenType::Equal;
@@ -2445,16 +2174,10 @@ extend tc::TypeChecker {
                 self.bc_move_held_borrows(bd.right, proot, region);
             }
         }
-        let _ = self.borrow_conflicting_write(bd.left, id); // the loan solver owns the wording
+        let _ = self.borrow_conflicting_write(bd.left, id);
     }
 
-    /// Call post-pass over the typechecker's recorded callee: pointer-coercion erases, receiver
-    /// borrow/move effects, result reborrows, and the call-boundary lifetime relation. Everything
-    /// the walk does after evaluating receiver and arguments; shared with the tape replay.
     pub(package) fn bc_call_post(self: &mut Self, id: NodeId, arg_bm: u32, arg_end: u32) {
-        // Callee resolution is the one the typechecker computed for this call node: recorded there
-        // (call_info) so the flow pass never re-derives generic instantiation or receiver skip and can
-        // never disagree with it.
         let packed = self.bc_call_info(id);
         let callee_id = self.ast_ref().at_const(id).as_data.call.callee;
         if packed == 0u64 {
@@ -2476,7 +2199,6 @@ extend tc::TypeChecker {
         let skip = (packed & 0xFFu64) as u32;
         let params = self.mod_ast_ref(md.module).ext(md.node).function.params;
         let returns = self.mod_ast_ref(md.module).ext(md.node).function.returns;
-        // A ref->ptr coercion at an argument erases the borrow.
         for pi in skip..params.len.min(args.len + skip) {
             let i = pi - skip;
             let ptyn = self.mod_ast_ref(md.module).at_const(self.mod_ast_ref(md.module).list(params)[pi as usize]).as_data.parameter.ty;
@@ -2491,14 +2213,12 @@ extend tc::TypeChecker {
                 self.borrow_erase_origin(aid);
             }
         }
-        // Receiver borrow/move effects, with this call's own arg borrows two-phase exempted.
         if recv_n != NODE_NONE && skip == 1 {
             let saved_tp = self.tc_twophase_wm;
             self.tc_twophase_wm = arg_bm;
             self.check_call_receiver(callee_id, md.module, params, returns);
             self.tc_twophase_wm = saved_tp;
         }
-        // A result that carries a borrow pins (or reborrows through) its receiver.
         let ret = self.ast_ref().type_of(id);
         let ret_kind = pick(ret != TYPE_NONE, self.type_at(ret).kind as u8, 0xFF);
         if recv_n != NODE_NONE && skip == 1 && ret != TYPE_NONE && ret_kind != TypeKind::TYPE_REFERENCE as u8 && self.tc_carries_borrow(
@@ -2513,15 +2233,7 @@ extend tc::TypeChecker {
                 self.tc_reborrow_inherit(recv_n, recv_n);
             }
         }
-        // The lifetime relation across the argument boundary: a borrow flowing into storage that
-        // outlives the call is tied to (and must outlive) that storage. One uniform storage x consumer
-        // relation, so no argument shape can escape a store it flows into.
         self.relate_call(md, params, args, skip, recv_n, arg_bm, arg_end);
-        // Call-site PRECISION: the signature is verified modularly (tc_check_return_lifetime), so the
-        // result borrows ONLY the arguments whose lifetime the return type names. Release the transient
-        // borrows of arguments that do not flow into the result, instead of conservatively tying every
-        // argument to it: this is what makes `fn first<'a,'b>(x:&'a,y:&'b) &'a { x }` usable with a
-        // short-lived second argument.
         if ret != TYPE_NONE && self.tc_carries_borrow(ret) && recv_n == NODE_NONE {
             let rtn = if returns.len > 0 {
                 self.mod_ast_ref(md.module).list(returns)[0]
@@ -2532,9 +2244,8 @@ extend tc::TypeChecker {
         }
     }
 
-    /// Record the result-attributability verdict of every function of the current module in the
-    /// package's item table (`ItemSched.ret_attr`), right after its type check and before any
-    /// module releases its body syntax: the borrow pass of every caller reads the table instead.
+    /// Precompute return-lifetime attributability flags for every function and method in the current
+    /// module and store them in `Package` before body checking begins.
     pub(package) fn bc_record_ret_attr(self: &mut Self) {
         if !self.pkg().sched.built {
             return;
@@ -2546,6 +2257,7 @@ extend tc::TypeChecker {
             let k = self.ast_ref().at_const(id).kind;
             if k == NodeKind::NODE_FUNCTION {
                 let ra = self.bc_fn_ret_attr(m, id);
+                // Safety: pre-pass runs serially with exclusive write access to `Package` metadata.
                 unsafe (&mut *self.package).set_item_ret_attr(m, id, ra);
             } else if k == NodeKind::NODE_EXTEND && !self.pkg().is_gen_tmpl_ext(m, id) {
                 let ms = self.ast_ref().ext(id).extend_def.items;
@@ -2553,6 +2265,7 @@ extend tc::TypeChecker {
                     let mid = self.ast_ref().list(ms)[j as usize];
                     if self.ast_ref().at_const(mid).kind == NodeKind::NODE_FUNCTION {
                         let ra = self.bc_fn_ret_attr(m, mid);
+                        // Safety: pre-pass runs serially with exclusive write access to `Package` metadata.
                         unsafe (&mut *self.package).set_item_ret_attr(m, mid, ra);
                     }
                 }
@@ -2560,8 +2273,6 @@ extend tc::TypeChecker {
         }
     }
 
-    // The verdict of function `f`: a caller reads it only for a result that carries a borrow, so a
-    // function without results records true without the body scan.
     fn bc_fn_ret_attr(self: &mut Self, m: ModuleId, f: NodeId) bool {
         let fd = self.ast_ref().ext(f).function;
         if fd.returns.len == 0 {
@@ -2583,13 +2294,7 @@ extend tc::TypeChecker {
         return !any_borrow || self.tc_scan_returns_attributable(m, fd.body, 0);
     }
 
-    /// Is `md`'s result lifetime fully attributable to bare-parameter returns? Only then has the modular
-    /// return check verified exactly which parameters the result borrows, so a caller may release the
-    /// non-flowing arguments. A return of a local, a call result, or a value laundered through a local
-    /// is NOT attributable: the signature may be dishonoured there, so the caller stays conservative.
     pub(package) fn tc_result_attributable(self: &mut Self, md: DefId) bool {
-        // The checker recorded the verdict at the end of the callee's body check (its syntax may be
-        // released by now); a call target outside the item table is scanned directly.
         let v = self.pkg().item_ret_attr(md.module, md.node);
         if v == 0 || v == 1 {
             return v != 0;
@@ -2598,8 +2303,6 @@ extend tc::TypeChecker {
         return self.tc_scan_returns_attributable(md.module, body, 0);
     }
 
-    /// True when every `return` reachable in `node` returns a value whose borrows attribute to the
-    /// function's inputs. Conservative: false past the depth bound. A closure's returns are its own.
     pub(package) fn tc_scan_returns_attributable(self: &mut Self, m: ModuleId, node: NodeId, depth: i32) bool {
         if node == NODE_NONE {
             return true;
@@ -2615,12 +2318,9 @@ extend tc::TypeChecker {
                 for i in 0..vals.len {
                     let vid = self.mod_ast_ref(m).list(vals)[i as usize];
                     let vt = self.mod_ast_ref(m).type_of(vid);
-                    // An owned (borrow-free) result attributes to nothing: fine to release all args.
                     if vt != TYPE_NONE && !self.tc_carries_borrow(vt) {
                         continue;
                     }
-                    // A borrow-carrying result must be a bare parameter for the modular check to have
-                    // pinned exactly which lifetimes it carries.
                     if self.tc_returned_param_typenode(m, vid) == NODE_NONE {
                         return false;
                     }
@@ -2693,13 +2393,10 @@ extend tc::TypeChecker {
                 n.as_data.va_op.extra,
                 d,
             ),
-            // Leaves (names, literals, paths, patterns, asm, continue) hold no `return`, `sizeof`
-            // does not evaluate its operand, and a closure's returns leave the closure only.
             _ => true,
         };
     }
 
-    // tc_scan_returns_attributable over every node of `list`.
     fn tc_scan_list_attributable(self: &mut Self, m: ModuleId, list: NodeList, depth: i32) bool {
         for i in 0..list.len {
             if !self.tc_scan_returns_attributable(m, self.mod_ast_ref(m).list(list)[i as usize], depth) {
@@ -2709,10 +2406,6 @@ extend tc::TypeChecker {
         return true;
     }
 
-    /// The parameter type NODE a returned bare-identifier value of module `m` refers to, or NODE_NONE.
-    /// Only a whole parameter's lifetimes are known statically here; other returned expressions are
-    /// covered by the local-escape check and the call-site relation. A parameter resolves only within
-    /// its own function, so the result indexes `m`'s AST.
     pub(package) fn tc_returned_param_typenode(self: &mut Self, m: ModuleId, vid: NodeId) NodeId {
         let e = self.mod_ast_ref(m).peel(vid, true);
         if self.mod_ast_ref(m).at_const(e).kind != NodeKind::NODE_IDENTIFIER {
@@ -2725,11 +2418,8 @@ extend tc::TypeChecker {
         return self.mod_ast_ref(d.module).at_const(d.node).as_data.parameter.ty;
     }
 
-    /// Tombstone the transient, UNSTORED borrows of arguments that do not flow into the call's result,
-    /// so the enclosing let/assign ties the result to only the flowing arguments. Sound because the
-    /// signature was verified: a param flows iff the return type names one of the lifetimes its type
-    /// carries. Only borrows still `binding == NONE` are touched: anything relate_call tied to a
-    /// storage keeps its binding and is left alone.
+    /// Tombstone unstored transient borrows (`binding == NODE_NONE`) of call arguments proven not to
+    /// flow into the return value, leaving storage-tied borrows intact.
     pub(package) fn relate_result_precision(
         self: &mut Self,
         md: DefId,
@@ -2743,13 +2433,12 @@ extend tc::TypeChecker {
         if arg_end <= arg_bm {
             return;
         }
-        // Only trust the signature when the modular return check has verified exactly what the result
-        // borrows; otherwise keep every argument tied (the sound, conservative default).
+        // Trust the signature only when the modular return check verified what the result borrows;
+        // otherwise keep every argument tied conservatively.
         if !self.tc_result_attributable(md) {
             return;
         }
         let dest = self.tc_return_dest_lifetime(md.module, ret_tyn);
-        // Elided return with exactly one input reference: that reference flows (elision rule 1).
         let mut nref: i32 = 0;
         let mut only_ref: i32 = -1;
         for pi in skip..params.len {
@@ -2760,11 +2449,8 @@ extend tc::TypeChecker {
             }
         }
         if self.tc_span_empty(dest) && nref != 1 {
-            // Cannot pin the flowing input: keep the conservative all-args tie.
             return;
         }
-        // A param flows into the result if the return type names a lifetime its type carries (or it is
-        // the single elided input). Collect the flowing arguments' referents first.
         let mut flowing = Nodes8 {};
         let mut nflow: i32 = 0;
         for pi in skip..params.len.min(args.len + skip) {
@@ -2778,7 +2464,6 @@ extend tc::TypeChecker {
             let ai = pi - skip;
             if flows {
                 if nflow == 8 {
-                    // More flowing referents than recorded: keep the conservative all-args tie.
                     return;
                 }
                 flowing[nflow as usize] = self.tc_ref_arg_referent(self.ast_ref().list(args)[ai as usize]);
@@ -2808,7 +2493,6 @@ extend tc::TypeChecker {
                 }
             }
             if shared {
-                // Same referent also flows: do not release.
                 continue;
             }
             for bi in arg_bm..arg_end {
@@ -2819,13 +2503,8 @@ extend tc::TypeChecker {
         }
     }
 
-    /// Unified call-boundary lifetime relation. A parameter (or the method receiver) can denote STORAGE
-    /// that outlives the call: the receiver's container, or a `&mut C<..>` referent. Any parameter
-    /// sharing a type variable or named lifetime with that storage's contents has its argument flow in,
-    /// so the argument's borrows are tied to (and must outlive) the storage. ONE storage x consumer
-    /// enumeration replaces the two per-shape store hooks; 'static bounds and &mut invariance stay
-    /// orthogonal. Correctness by construction: every storage is paired with every consumer here, so no
-    /// argument shape can escape a store it flows into.
+    /// Enforce call-boundary lifetime relations: `'static` bounds, `&mut` invariance, and tying every
+    /// consumer argument's borrows to any receiver or `&mut` storage parameter sharing its region.
     pub(package) fn relate_call(
         self: &mut Self,
         md: DefId,
@@ -2841,7 +2520,6 @@ extend tc::TypeChecker {
         }
         self.tc_check_type_outlives_bounds(md.module, md.node, params, args, skip);
         self.tc_check_invariant_args(md.module, md.node, params, args, skip);
-        // storage index -1 denotes the method receiver; 0.. the parameters.
         let mut sidx: i32 = 0;
         if recv_n != NODE_NONE && skip == 1 {
             sidx = -1;
@@ -2915,8 +2593,6 @@ extend tc::TypeChecker {
         }
     }
 
-    /// Is the storage of a call the parameter binding itself (the receiver `self`, or an argument
-    /// naming the parameter), rather than a place inside it?
     fn tc_storage_is_root(self: &mut Self, is_recv: bool, recv_n: NodeId, args: NodeList, sidx: i32, skip: u32) bool {
         if is_recv {
             return recv_n != NODE_NONE && self.ast_ref().at_const(self.ast_ref().peel(recv_n, true)).kind == NodeKind::NODE_IDENTIFIER;
@@ -2932,8 +2608,6 @@ extend tc::TypeChecker {
         return n.kind == NodeKind::NODE_IDENTIFIER;
     }
 
-    /// Tie every consumer argument that shares the storage's region to the storage, and diagnose a
-    /// borrow that is not declared to outlive it. Shared by the receiver and `&mut C` storage kinds.
     pub(package) fn relate_store_consumers(
         self: &mut Self,
         md: DefId,
@@ -2982,8 +2656,6 @@ extend tc::TypeChecker {
             let cp = self.tc_ident_ref_param(aid);
             let mut escapes = false;
             if is_ref_store && cp != NODE_NONE && cp != store_root {
-                // A storage argument naming the caller's parameter directly relates the callee's
-                // lifetimes position by position; any other storage place uses its element lifetime.
                 let mut sp = NODE_NONE;
                 if !is_recv {
                     sp = self.tc_ident_ref_param(self.ast_ref().list(args)[(sidx as u32 - skip) as usize]);
@@ -2993,8 +2665,6 @@ extend tc::TypeChecker {
                 } else if self.tc_storage_is_root(is_recv, recv_n, args, sidx, skip) {
                     escapes = !self.tc_lifetime_outlives(self.tc_value_source_lifetime(aid), elem_lt);
                 }
-                // A storage place inside the parameter (`self.v`) has its own declared element
-                // lifetime: the flow analysis's universal check reads it there.
             }
             if escapes {
                 let asp = self.ast_ref().at_const(aid).span;
@@ -3016,11 +2686,6 @@ extend tc::TypeChecker {
         }
     }
 
-    /// Rust's outlives check of a call's universal regions: callee parameter `c` stores into the
-    /// pointee `ps_pointee` of `&mut` parameter `sidx`, and both arguments are the caller's reference
-    /// parameters `sp` and `cp`. Each callee lifetime the pointee names is the caller lifetime at the
-    /// same position of `sp`'s pointee (invariant, so exactly that one); every caller lifetime of
-    /// `cp`'s type at a position where parameter `c` names it must outlive it. False when one does not.
     pub(package) fn relate_store_lts_ok(self: &mut Self, md: DefId, c: u32, sp: NodeId, cp: NodeId, ps_pointee: NodeId) bool {
         let params = self.mod_ast_ref(md.module).ext(md.node).function.params;
         let ct = self.mod_ast_ref(md.module).at_const(self.mod_ast_ref(md.module).list(params)[c as usize]).as_data.parameter.ty;
@@ -3043,7 +2708,6 @@ extend tc::TypeChecker {
             let mut ns: i32 = 0;
             self.tc_caller_lts_at(md.module, ct, rct, lts[i], &mut ss, &mut ns, 0);
             if ns as usize > ss.len() {
-                // More positions than recorded: fail closed.
                 return false;
             }
             for k in 0..ns {
@@ -3055,9 +2719,6 @@ extend tc::TypeChecker {
         return true;
     }
 
-    /// Append to `out` the lifetime caller type node `rt` (current module) has at each position where
-    /// callee type node `ct` of module `cm` names lifetime `l`, pairing the two nodes structurally (the
-    /// empty span for an elided caller lifetime). `*n` counts every pair, past `out`'s capacity too.
     pub(package) fn tc_caller_lts_at(
         self: &Self,
         cm: ModuleId,
@@ -3122,8 +2783,6 @@ extend tc::TypeChecker {
             cs = ca.at_const(ct).as_data.type_path.args;
             rs = ra.at_const(rt).as_data.type_path.args;
         }
-        // Lifetime arguments pair by lifetime index and type arguments by type index; an unwritten
-        // caller lifetime argument is elided.
         let mut nlt: u32 = 0;
         let mut nty: u32 = 0;
         for i in 0..cs.len {
@@ -3145,8 +2804,6 @@ extend tc::TypeChecker {
         }
     }
 
-    /// The `k`-th lifetime argument (`lts`) or type argument (otherwise) of current-module list `args`,
-    /// or NODE_NONE.
     pub(package) fn tc_nth_arg(self: &Self, args: NodeList, lts: bool, k: u32) NodeId {
         let a = self.ast_ref();
         let mut seen: u32 = 0;
@@ -3162,9 +2819,6 @@ extend tc::TypeChecker {
         return NODE_NONE;
     }
 
-    /// Does consumer parameter `c` (argument `aid`) share the storage's region? The receiver storage
-    /// shares through a type variable the receiver instantiates; a `&mut C` storage shares when its
-    /// pointee mentions the consumer's type variable or a named lifetime the consumer also carries.
     pub(package) fn relate_consumer_shares(
         self: &mut Self,
         md: DefId,
@@ -3199,9 +2853,6 @@ extend tc::TypeChecker {
         return false;
     }
 
-    /// Closure post-body pass: capture-of-moved/borrowed checks, capture moved-recording, borrow
-    /// re-exposure through the closure value, and implicit mut-capture borrows. Everything the
-    /// walk does after the closure body; shared with the tape replay.
     pub(package) fn bc_closure_caps(self: &mut Self, id: NodeId) {
         let caps = self.ast_ref().ext(id).closure.captures;
         let mut_caps = self.ast_ref().ext(id).closure.mut_caps as u64;
@@ -3213,7 +2864,6 @@ extend tc::TypeChecker {
             if by_ptr || !self.tc_value_owns(cty) {
                 continue;
             }
-            // Capture-of-moved is IR-owned (CAT_C_CAP).
             for f in 0..self.icx.nclos {
                 if self.tc_capture_index(self.icx.clos_stack[f as usize], cid) >= 0 {
                     let sp = self.ast_ref().at_const(id).span;
@@ -3227,14 +2877,11 @@ extend tc::TypeChecker {
             }
             for b in 0..self.nborrows {
                 if self.borrows[b as usize].root == cid && self.borrow_dead_after(self.borrows[b as usize], id) {
-                    // Capture-while-borrowed is IR-owned.
                     self.borrow_tombstone_at(b);
                 }
             }
             self.bc_push_moved(cid);
         }
-        // Re-expose borrows held by the captured bindings as borrows of the closure value itself
-        // (origin = the closure node): storing or returning the closure carries them.
         let cap_bw = self.nborrows;
         for i in 0..caps.len {
             let cid = self.ast_ref().list(caps)[i as usize];
@@ -3245,11 +2892,6 @@ extend tc::TypeChecker {
                 }
             }
         }
-        // A MUTATED capture of a plain local (`mut_caps` bit set, not a reference/pointer binding)
-        // is an implicit `&mut` of that local: the env holds a pointer to it. Give the closure
-        // value a mutable borrow rooted at the local so storing or returning it past the local's
-        // scope is caught exactly like an explicit `&local` capture; a synchronously-consumed
-        // closure never ties the borrow to an outer place, so it stays fine.
         for i in 0..caps.len {
             if (mut_caps >> i as u64 & 1u64) == 0 {
                 continue;
@@ -3261,12 +2903,10 @@ extend tc::TypeChecker {
             }
             let ck = self.type_at(cty).kind;
             if ck == TypeKind::TYPE_REFERENCE || ck == TypeKind::TYPE_POINTER {
-                // A reference/pointer binding's own borrow is re-exposed above.
                 continue;
             }
             self.borrow_push(cid, BORROW_MUT, cid, id);
         }
-        // A BORROWED capture (`ref_caps`) is an implicit `&` of its local, held the same way.
         for i in 0..caps.len {
             if (ref_caps >> i as u64 & 1u64) != 0 {
                 let cid = self.ast_ref().list(caps)[i as usize];
@@ -3275,8 +2915,6 @@ extend tc::TypeChecker {
         }
     }
 
-    // Whether method name `mem` of a `.free()` call names the destructor: the prelude `Free`'s `free`
-    // (through a bound, or an extend of `Free`), or the intrinsic derived one (no method resolved).
     fn free_is_destructor(self: &Self, mem: NodeId) bool {
         let d = self.ast_ref().resolution_def(mem);
         if d.node == NODE_NONE {
@@ -3292,9 +2930,6 @@ extend tc::TypeChecker {
         return itf != NODE_NONE && self.is_free_iface(DefId { module: d.module, node: itf });
     }
 
-    // Whether an explicit `.free()` of place `recv` would leave a freed Box for its owner to free again:
-    // the place is reached through a reference, not through a raw pointer (an unsafe drop in place),
-    // and its value holds a Box (`tc_holds_box`). A destructor (a `free` method) frees its own parts.
     fn free_leaves_box(self: &mut Self, recv: NodeId) bool {
         let mut vt = self.ast_ref().type_of(recv);
         if vt == TYPE_NONE || self.type_at(vt).kind == TypeKind::TYPE_POINTER {
@@ -3368,8 +3003,6 @@ extend tc::TypeChecker {
             if b.binding == thru && b.root != NODE_NONE {
                 let rk = self.ast_ref().at_const(b.root).kind;
                 if rk == NodeKind::NODE_LET || rk == NodeKind::NODE_PATTERN_NAME || rk == NodeKind::NODE_IDENTIFIER || rk == NodeKind::NODE_FOR || rk == NodeKind::NODE_INLINE_FOR {
-                    // A free THROUGH a reference binding never reaches the Core IR free access
-                    // (the receiver operand is already a reference), so that case stays noisy.
                     if rty.kind == TypeKind::TYPE_REFERENCE {
                         let rsp = self.ast_ref().at_const(recv).span;
                         self.errors.emit_span(
@@ -3390,8 +3023,8 @@ extend tc::TypeChecker {
         }
     }
 
-    /// Check a method call's receiver: reject a reference-returning method on an owned temporary and
-    /// tie the returned borrow to the receiver.
+    /// Check a method call receiver: reject borrowing from an owned temporary, verify `.free()` and
+    /// by-value `self` ownership rules, and record the receiver borrow.
     pub(package) fn check_call_receiver(
         self: &mut Self,
         callee_id: NodeId,
@@ -3401,22 +3034,16 @@ extend tc::TypeChecker {
     ) {
         let mem = self.ast_ref().at_const(callee_id).as_data.member.member;
         let recv = self.ast_ref().at_const(callee_id).as_data.member.object;
-        // A method returning a reference borrows its receiver (elision). If the receiver is a
-        // TEMPORARY (an rvalue: a call/constructor result, not a named place), the returned
-        // reference would outlive the temporary: today the temporary is kept alive to back it but
-        // never freed (leak), and any other lowering would dangle. Reject it: bind the receiver to
-        // a variable first. (`self`-by-value methods return an owned value, not a borrow of a temp.)
         let rvk = self.type_at(self.ast_ref().type_of(recv)).kind;
         let recv_is_owned_temp = !self.is_place(recv) && rvk != TypeKind::TYPE_REFERENCE && rvk != TypeKind::TYPE_POINTER;
-        // A method that takes `self` by value cannot return a borrow of it (the callee would return a
-        // reference to its own local): its reference result comes from the borrows the value holds,
-        // which outlive the temporary (`m.entry(k).or_insert(0)`).
         let mut self_by_ref = true;
         if params.len >= 1 {
             let p0 = self.mod_ast_ref(fmod).list(params)[0];
             let pt = self.mod_ast_ref(fmod).at_const(p0).as_data.parameter.ty;
             self_by_ref = pt == NODE_NONE || self.mod_ast_ref(fmod).at_const(pt).kind == NodeKind::NODE_REFERENCE_TYPE;
         }
+        // Reject reference-returning `&self`/`&mut self` calls on owned rvalues: the returned
+        // reference would outlive the temporary. By-value `self` methods return borrows already held inside `self`.
         if returns.len == 1 && recv_is_owned_temp && self_by_ref {
             let r0 = self.mod_ast_ref(fmod).list(returns)[0];
             if self.mod_ast_ref(fmod).at_const(r0).is_ref_type() {
@@ -3440,8 +3067,6 @@ extend tc::TypeChecker {
             ptk = self.mod_ast_ref(fmod).at_const(pt).kind;
         }
         if ptk != NodeKind::NODE_POINTER_TYPE && ptk != NodeKind::NODE_REFERENCE_TYPE {
-            // A by-value `self` reached through a reference moves the referent out of it, which its owner
-            // frees again: only a value that owns nothing may be copied out that way.
             let rt = *self.type_at(self.ast_ref().type_of(recv));
             if rt.kind == TypeKind::TYPE_REFERENCE && self.tc_value_owns(rt.as_data.elem) {
                 self.errors.emit_span(
@@ -3473,7 +3098,6 @@ extend tc::TypeChecker {
             }
         }
     }
-    /// The lifetime name written on reference type node `tyn`, or the empty span.
     pub(package) fn tc_ref_typenode_lt(self: &Self, tyn: NodeId) tok::Span {
         if tyn == NODE_NONE {
             return tok::Span { start: 0, end: 0 };
@@ -3485,8 +3109,8 @@ extend tc::TypeChecker {
         return self.tc_lt_name(n.as_data.indirect_type.lifetime);
     }
 
-    /// The typechecker's recorded callee for call `id`: fmod<<40 | fdecl<<8 | receiver-skip (the
-    /// call_info side table); 0 = no resolution recorded, and bc_call skips the call-boundary analyses.
+    /// Return packed callee resolution (`fmod << 40 | fdecl << 8 | receiver_skip`) from the
+    /// typechecker's `call_info` side table, or `0` when absent.
     pub(package) fn bc_call_info(self: &Self, id: NodeId) u64 {
         return self.ast_ref().call_info_of(id).unwrap_or(0u64);
     }

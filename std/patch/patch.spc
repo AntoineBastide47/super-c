@@ -1,7 +1,6 @@
-// Sparse record patches (`Patch<T>`) and metadata-driven projections (`Projected<T>`) built over
-// Super-C's generative structs and compile-time reflection (`Reflect::fields_of`, `Reflect::fields`).
-// Import with `import std::patch;` or `import std::patch as *;`.
-
+// Sparse struct patches (`Patch<T>`) and metadata-driven projections (`Projected<T>`).
+// Generated via compile-time reflection (`Reflect::fields_of`, `Reflect::fields`) with zero
+// runtime schema overhead; works for both `Copy` and owning struct fields.
 struct FieldPtrs<T> {
     inline for f in Reflect::fields_of::<T>() {
         pub f.name: *mut u8,
@@ -57,8 +56,9 @@ pub(package) unsafe const fn merge_slot<V>(dst: &mut Option<V>, src_ptr: *mut u8
     }
 }
 
-/// A sparse patch over struct `T` where every field `f` of `T` becomes `Option<f.type>`.
-/// Omitted (`None`) fields leave the target field unchanged when applied; `Some(v)` replaces it.
+/// Sparse update record over struct `T` with every field `f` wrapped in `Option<f.type>`.
+///
+/// Note: `Some(v)` replaces the corresponding field on apply; `None` leaves it unchanged.
 pub struct Patch<T> {
     inline for f in Reflect::fields_of::<T>() {
         pub f.name: Option<f.type>,
@@ -66,7 +66,7 @@ pub struct Patch<T> {
 }
 
 extend<T> Patch<T> {
-    /// An empty patch with every field set to `None`.
+    /// Return a patch with every field initialized to `None`.
     pub fn empty() Self {
         return Self {
             inline for f in Reflect::fields_of::<T>() {
@@ -75,7 +75,7 @@ extend<T> Patch<T> {
         };
     }
 
-    /// True when every field of the patch is `None`.
+    /// Return `true` if every field in this patch is `None`.
     pub fn is_empty(self: &Self) bool {
         let mut empty = true;
         inline for f in Reflect::fields(self) {
@@ -86,12 +86,15 @@ extend<T> Patch<T> {
         return empty;
     }
 
-    /// Apply every `Some` field of `self` into `dst` (works for `Copy` and owning fields alike).
+    /// Move every `Some` field from `self` into `dst`, leaving `None` fields untouched.
+    ///
+    /// Ownership: consumes `self` so both `Copy` and non-`Copy` owning fields transfer cleanly.
     pub fn apply(self: Self, dst: &mut T) {
         let mut me = self;
         let mut ptrs = Uninit::<FieldPtrs<T>> { none: 0 };
         let bp = ((&mut ptrs.value) as *mut FieldPtrs<T>) as *mut *mut u8;
         inline for pf in Reflect::fields(&mut me) {
+            // Safety: `pf.index` is the exact field index in `FieldPtrs<T>`, matching `dst`.
             unsafe bp[pf.index] = addr_mut(&mut pf.value);
         }
         inline for df in Reflect::fields(dst) {
@@ -99,7 +102,9 @@ extend<T> Patch<T> {
         }
     }
 
-    /// Overlay `other` onto `self`: every `Some` field in `other` replaces the field in `self`.
+    /// Overlay every `Some` field of `other` onto `self`, replacing prior values.
+    ///
+    /// Ownership: consumes `other`.
     pub fn merge(self: &mut Self, other: Self) {
         let mut src = other;
         let mut ptrs = Uninit::<FieldPtrs<T>> { none: 0 };
@@ -113,7 +118,7 @@ extend<T> Patch<T> {
     }
 }
 
-/// Build a full patch carrying every field of a `Copy` struct `v` wrapped in `Some`.
+/// Construct a full [`Patch`] populated with `Some` copies of every field in `v`.
 pub fn patch_from<T: Copy>(v: &T) Patch<T> {
     let mut out = Patch::<T>::empty();
     let mut ptrs = Uninit::<FieldPtrs<T>> { none: 0 };
@@ -127,7 +132,7 @@ pub fn patch_from<T: Copy>(v: &T) Patch<T> {
     return out;
 }
 
-/// Apply a `Copy`-field patch into `dst` by shared reference, leaving `patch` usable.
+/// Apply a `Copy`-field [`Patch`] into `dst` by shared reference, keeping `patch` reusable.
 pub fn apply_ref<T: Copy>(patch: &Patch<T>, dst: &mut T) {
     let mut ptrs = Uninit::<FieldConstPtrs<T>> { none: 0 };
     let bp = ((&mut ptrs.value) as *mut FieldConstPtrs<T>) as *mut *const u8;
@@ -139,7 +144,7 @@ pub fn apply_ref<T: Copy>(patch: &Patch<T>, dst: &mut T) {
     }
 }
 
-/// A struct projection over `T` containing only fields tagged `@reflect(project)`.
+/// Struct projection over `T` containing only fields annotated with `@reflect(project)`.
 pub struct Projected<T> {
     inline for f in Reflect::fields_of::<T>() {
         if f.has_meta("project") {
@@ -149,7 +154,7 @@ pub struct Projected<T> {
 }
 
 extend<T> Projected<T> {
-    /// Extract all `@reflect(project)` fields from `v` (for `Copy` projected fields).
+    /// Copy all `@reflect(project)` fields out of `v` into a [`Projected`] value.
     pub fn from_ref(v: &T) Self {
         return Self {
             inline for f in Reflect::fields(v) {

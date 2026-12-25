@@ -1,9 +1,7 @@
-// The ELF relocatable object writer for x86-64 and arm64: the header, a section per non-empty object section kind and
-// per named section (with `-ffunction-sections` and `-fdata-sections` the code and the variables split at their symbols
-// into a section each, `.text.<name>`), `.eh_frame` with one common entry and a frame entry per function, `.rela`
-// sections, the symbol table (locals first) and the string tables. A thread-local variable is an STT_TLS symbol in
-// `.tdata` or `.tbss`. `.note.GNU-stack` marks the stack non-executable. The calls between functions
-// (`ob::OCall`) go to `ob::CALLS_ELF`, which no image keeps (SHF_EXCLUDE).
+// ELF64 relocatable object writer for x86-64 and AArch64. Serializes `codegen::obj::Obj`
+// sections (optionally split into `.text.<sym>` / `.data.<sym>` via `ob::SPLIT_*`), `.eh_frame`,
+// `.rela.*`, `.symtab` (with `.symtab_shndx` past 0xFF00 sections), `.note.GNU-stack`, and
+// `SHF_EXCLUDE` call-graph metadata into `out`.
 import codegen::obj as ob;
 import target::x64 as x;
 import target::a64 as a;
@@ -70,16 +68,11 @@ pub(package) const R_AARCH64_TLSDESC_LD64_LO12: u32 = 563;
 pub(package) const R_AARCH64_TLSDESC_ADD_LO12: u32 = 564;
 pub(package) const R_AARCH64_TLSDESC_CALL: u32 = 569;
 
-// The `.eh_frame` common entry: version 1, "zR" (0x7A 0x52), code alignment 1, data alignment -8, return address
-// register 16 (rip), FDE pointers PC-relative signed 4 bytes; at a function's first byte the CFA is rsp + 8
-// and the return address at CFA - 8. 24 bytes with its length.
+// DWARF `.eh_frame` CIEs: version 1, "zR" augmentation, 4-byte PC-relative FDE pointers (0x1B).
 const CIE: [u8; 24] = [20, 0, 0, 0, 0, 0, 0, 0, 1, 0x7A, 0x52, 0, 1, 0x78, 16, 1, 0x1B, 0x0C, 7, 8, 0x90, 1, 0, 0];
 
-// arm64's: code alignment 4, data alignment -8, return address register 30 (x30); at a function's first
-// instruction the CFA is sp + 0. 24 bytes with its length.
 const CIE_A64: [u8; 24] = [20, 0, 0, 0, 0, 0, 0, 0, 1, 0x7A, 0x52, 0, 4, 0x78, 30, 1, 0x1B, 0x0C, 31, 0, 0, 0, 0, 0];
 
-// The name, type and flags of object section `k` of `o`.
 const fn sec_info<'a>(o: &'a ob::Obj, k: u8, name: &mut str<'a>, ty: &mut u32) u64 {
     *ty = SHT_PROGBITS;
     if k >= ob::S_COUNT {
@@ -89,7 +82,6 @@ const fn sec_info<'a>(o: &'a ob::Obj, k: u8, name: &mut str<'a>, ty: &mut u32) u
             return SHF_ALLOC | SHF_EXECINSTR;
         }
         if name.starts_with(".debug_") {
-            // Debug information: no part of the image.
             return 0;
         }
         if *name == ".init_array" {
@@ -134,7 +126,6 @@ const fn sec_info<'a>(o: &'a ob::Obj, k: u8, name: &mut str<'a>, ty: &mut u32) u
     return SHF_ALLOC | SHF_WRITE | SHF_TLS;
 }
 
-// The ELF type of relocation kind `k`.
 const fn rel_type(k: u8) u32 {
     if k == x::R_PC32 {
         return R_X86_64_PC32;
@@ -158,8 +149,6 @@ const fn rel_type(k: u8) u32 {
     return R_X86_64_64;
 }
 
-// The arm64 ELF type of relocation kind `k` on instruction `insn`: a branch's from B or BL, a page
-// offset's from the instruction (ADD, or a load or store of its access size), as Mach-O's linker infers it.
 const fn rel_type_a64(k: u8, insn: u32) u32 {
     if k == a::R_BRANCH26 {
         return ast::pick(insn >> 31 != 0, R_AARCH64_CALL26, R_AARCH64_JUMP26);
@@ -171,8 +160,6 @@ const fn rel_type_a64(k: u8, insn: u32) u32 {
         if (insn & 0x1F000000) == 0x11000000 {
             return R_AARCH64_ADD_ABS_LO12_NC;
         }
-        // A load or store (unsigned offset): bits 31:30 the size, bit 26 a vector register, a 128-bit one
-        // size 0 with opc 2 or 3.
         let size = insn >> 30;
         if (insn >> 26 & 1) != 0 && size == 0 && (insn >> 23 & 1) != 0 {
             return R_AARCH64_LDST128_ABS_LO12_NC;
@@ -209,14 +196,12 @@ const fn rel_type_a64(k: u8, insn: u32) u32 {
     return R_AARCH64_ABS64;
 }
 
-// The word at byte `off` of section `k` of `o`.
 const fn word_at(o: &ob::Obj, k: u8, off: u32) u32 {
     let b = &o.secs[k as usize].bytes;
     let i = off as usize;
     return b[i] as u32 | b[i + 1] as u32 << 8 | b[i + 2] as u32 << 16 | b[i + 3] as u32 << 24;
 }
 
-// One section header.
 struct Shdr {
     pub(package) name: u32,
     pub(package) ty: u32,
@@ -231,7 +216,7 @@ struct Shdr {
 
 extend Shdr as Copy {}
 
-/// Reusable scratch buffers for `write_with`, avoiding 14 per-object vector allocations.
+/// Reusable scratch buffers for `write_with`, avoiding per-object vector allocations.
 pub(package) struct ElfScratch {
     parts: Vector<ob::Part>,
     first: Vector<u32>,
@@ -257,15 +242,13 @@ extend ElfScratch {
     }
 }
 
-/// Write object `o` as an ELF relocatable object for arm64 (`a64`) or x86-64 into `out`, its sections split
-/// at their symbols as `split` asks (`ob::SPLIT_*`). The layout comes first (each section's offset in the
-/// data after the 64-byte header, the section names, the symbols), then the bytes, into `out` at its size.
+/// Serialize `o` as an ELF64 relocatable object for arm64 (`a64`) or x86-64 into `out`, splitting sections per `split` (`ob::SPLIT_*`).
 pub(package) fn write(o: &ob::Obj, a64: bool, split: u8, out: &mut Vector<u8>) {
     let mut sc = ElfScratch::new();
     write_with(o, a64, split, out, &mut sc);
 }
 
-/// Write object `o` as an ELF relocatable object into `out`, reusing `sc`'s buffers across objects.
+/// Serialize `o` as an ELF64 relocatable object into `out`, reusing `sc`'s buffers across objects.
 pub(package) fn write_with(o: &ob::Obj, a64: bool, split: u8, out: &mut Vector<u8>, sc: &mut ElfScratch) {
     let parts = &mut sc.parts;
     let first = &mut sc.first;
@@ -273,8 +256,6 @@ pub(package) fn write_with(o: &ob::Obj, a64: bool, split: u8, out: &mut Vector<u
     first.clear_copy();
     ob::parts_of(o, split, parts, first);
     let np = parts.len();
-    // A part with a symbol the link must keep stays through garbage collection; one with a TLS symbol
-    // keeps `SHF_TLS` even when placed in a custom `@unsafe(link_section = ...)`.
     let retain = &mut sc.retain;
     retain.assign_fill(np, false);
     let has_tls = &mut sc.has_tls;
@@ -293,7 +274,6 @@ pub(package) fn write_with(o: &ob::Obj, a64: bool, split: u8, out: &mut Vector<u
             }
         }
     }
-    // Each part's relocations, in object order: `byp[pfirst[q] .. pfirst[q + 1]]` are part `q`'s.
     let pfirst = &mut sc.pfirst;
     pfirst.assign_fill(np + 1, 0);
     let rpart = &mut sc.rpart;
@@ -326,8 +306,6 @@ pub(package) fn write_with(o: &ob::Obj, a64: bool, split: u8, out: &mut Vector<u
             fill[q as usize] += 1;
         }
     }
-    // The section names and headers at their counts: the null header, a part's, `.note.GNU-stack`,
-    // `.eh_frame`, a part's relocations', `.eh_frame`'s, `.symtab`, `.strtab`, `.shstrtab`.
     let mut nsh: usize = 1 + ".note.GNU-stack".len() + ".symtab".len() + ".strtab".len() + ".shstrtab".len() + 4;
     if eh {
         nsh += ".eh_frame".len() + ".rela.eh_frame".len() + 2;
@@ -356,7 +334,6 @@ pub(package) fn write_with(o: &ob::Obj, a64: bool, split: u8, out: &mut Vector<u
     hdrs.clear_copy();
     hdrs.reserve(nhdr);
     hdrs.push(Shdr { name: 0, ty: 0, flags: 0, off: 0, size: 0, link: 0, info: 0, align: 0, entsize: 0 });
-    // `pos`: the data laid out so far, in header order.
     let mut pos: u64 = 0;
     for q in 0..np {
         let pt = parts[q];
@@ -408,8 +385,6 @@ pub(package) fn write_with(o: &ob::Obj, a64: bool, split: u8, out: &mut Vector<u
             entsize: 0,
         },
     );
-    // .eh_frame: the common entry, then each function's entry with its PC-relative start; an entry is its
-    // length field and that many bytes (`fde_len`).
     let eh_rels = &mut sc.eh_rels;
     eh_rels.clear_copy();
     eh_rels.reserve(o.frames.len());
@@ -460,9 +435,6 @@ pub(package) fn write_with(o: &ob::Obj, a64: bool, split: u8, out: &mut Vector<u
         );
         pos += 12 * o.calls.len() as u64;
     }
-    // Symbols: locals, then defined globals and undefined ones, each group in symbol order. The tables at
-    // their sizes: a name is its bytes and a 0, an entry 24 bytes (the null one, a section's, an object
-    // symbol's).
     let mut nstr: usize = 1;
     for k in 0..o.syms.len() {
         nstr += o.name_of(k as u32).len() + 1;
@@ -484,11 +456,9 @@ pub(package) fn write_with(o: &ob::Obj, a64: bool, split: u8, out: &mut Vector<u
         shndx_tab.push(0);
     }
     let mut nsym: u32 = 1;
-    // A section symbol per part with frames or a relocation through it (`ob::ORel.part`): `.eh_frame` and
-    // the jump tables refer to a function through it, as a relocation against a global symbol would make
-    // the read-only section need one in a shared object.
     let secsym = &mut sc.secsym;
     secsym.assign_fill(np, 0);
+    // Emit STT_SECTION symbols for parts referenced by `.eh_frame` or `ORel.part` so read-only sections avoid dynamic relocs against global symbols in shared objects.
     for f in 0..o.frames.len() + o.rels.len() {
         let k = if f < o.frames.len() {
             o.frames[f].sym
@@ -579,7 +549,6 @@ pub(package) fn write_with(o: &ob::Obj, a64: bool, split: u8, out: &mut Vector<u
         }
     }
     let symtab = hdrs.len() as u32 + nrela;
-    // Relocation sections, each at the next multiple of 8 (a part without relocations pads too).
     let rela0 = hdrs.len();
     for q in 0..np {
         let pt = parts[q];
@@ -701,11 +670,9 @@ pub(package) fn write_with(o: &ob::Obj, a64: bool, split: u8, out: &mut Vector<u
     if shstr_ovf {
         hdrs.index_mut(0).link = shstrndx;
     }
-    // The header, the data at offset 64, then the section headers.
     let size = 64 + pos as usize + 64 * hdrs.len();
     out.truncate(0);
     out.reserve_exact(size);
-    // The identification: magic, 64 bits, little-endian, version 1, the System V ABI, padding.
     ob::w64(out, 0x00010102464C457F);
     ob::w64(out, 0);
     ob::w16(out, 1);
@@ -737,7 +704,6 @@ pub(package) fn write_with(o: &ob::Obj, a64: bool, split: u8, out: &mut Vector<u
         for f in 0..o.frames.len() {
             let fr = o.frames[f];
             let at = out.len() - start;
-            // length, CIE pointer, pc_begin, pc_range, augmentation size 0, the rules, then padding.
             let len = fde_len(fr.cfi_len);
             ob::w32(out, len);
             ob::w32(out, (at + 4) as u32);
@@ -830,19 +796,15 @@ pub(package) fn write_with(o: &ob::Obj, a64: bool, split: u8, out: &mut Vector<u
     assert(out.len() == size, "elf: the object written differs from its layout");
 }
 
-// `p` rounded up to a multiple of `al` (a power of two).
 const fn up(p: u64, al: u64) u64 {
     return p + al - 1 & ~(al - 1);
 }
 
-// The bytes after the length field of a frame entry with `cfi` bytes of rules: CIE pointer, pc_begin,
-// pc_range, augmentation size 0 and the rules, padded so the entry with its length field is a multiple of 8.
 const fn fde_len(cfi: u32) u32 {
     let n = 4 + 4 + 4 + 1 + cfi;
     return (n + 4 + 7 & ~7u32) - 4;
 }
 
-// The bytes of part `pt`'s section name: its section's name, then `.` and its symbol's when it has one.
 const fn part_name_len(o: &ob::Obj, pt: ob::Part) usize {
     let mut name: str = "";
     let mut ty: u32 = 0;
@@ -854,8 +816,6 @@ const fn part_name_len(o: &ob::Obj, pt: ob::Part) usize {
     };
 }
 
-// Append `pre`, `name`, then `.` and symbol `sym`'s name when it is one, and a NUL to string table `t`; its
-// offset.
 fn add_part_name(t: &mut Vector<u8>, o: &ob::Obj, pre: str, name: str, sym: u32) u32 {
     let at = t.len() as u32;
     push_bytes(t, pre);
@@ -868,7 +828,6 @@ fn add_part_name(t: &mut Vector<u8>, o: &ob::Obj, pre: str, name: str, sym: u32)
     return at;
 }
 
-// Append the bytes of `s` to `t`.
 fn push_bytes(t: &mut Vector<u8>, s: str) {
     for i in 0..s.len() {
         t.push(s.byte_at(i));

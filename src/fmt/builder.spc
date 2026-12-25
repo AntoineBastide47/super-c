@@ -1,20 +1,7 @@
-// AST -> Doc builder for the canonical formatter: format_node lowers every NodeKind to the document
-// IR in fmt::doc; the renderer then chooses line breaks by width. Layout policy (user-approved):
-// fully canonical: blocks always break, lists group with IfBreak trailing commas, indentation is
-// structural. Two things the AST does not carry are reconstructed here:
-//   - Parentheses (the parser drops them): re-inserted by precedence. The ladder mirrors the parser:
-//     postfix (call/index/member/?/turbofish) = 14, unary prefix = 13, cast = 12, binary ops use
-//     Parser::precedence (1..11), range = 1, assignment = 0, closures/switch = lowest.
-//   - Trivia (comments and @attributes): the bytes BETWEEN sibling elements are trivia-only (comments,
-//     attrs, separators, whitespace), so every list emitter extracts comment/attr segments from its
-//     inter-element gaps by byte scanning: a segment starting before the gap's first newline is a
-//     trailing comment of the previous element (one space before it), the rest lead the next element.
-//     Blank-line runs between elements are preserved capped at one. `emitted_trivia` counts segments;
-//     the caller compares it against the lexer's comment-token count and refuses to write on mismatch.
-// If-let / while-let are parser-desugared to a two-arm NODE_MATCH (inside a synthesized loop for while-let);
-// the builder recognizes those shapes and prints the written `if let` / `while let` form, since printing the
-// match would rewrite user syntax.
-
+// AST-to-Doc builder for the canonical formatter (`fmt::doc` renderer).
+// Reconstructs dropped parentheses via a precedence ladder matching `ast::parser`, scans inter-node
+// gaps for comments and `@attr` trivia, and recovers written `if let` / `while let` syntax from
+// parser-desugared two-arm match nodes. Returns emitted comment count so callers reject drops.
 import lexer::token as tok;
 import lexer::token_type as tt;
 import lexer::lexer as lex;
@@ -22,37 +9,33 @@ import ast::ast as *;
 import ast::parser as par;
 import fmt::doc as d;
 
-/// Per-file formatter state: the doc pool, the AST being printed, and the source bytes trivia is read from.
 pub(package) struct Builder<'a> {
     pub(package) p: d::DocPool<'a>,
     pub(package) ast: &'a Ast,
     pub(package) src: str<'a>,
-    pub(package) emitted_trivia: usize, // comment segments emitted (attrs are separate and not counted)
-    pub(package) skipped: Vector<NodeId>, // owners of @fmt.skip, sorted
-    pub(package) attr_args: Vector<u64>, // constant-expression attribute arguments: `attrs` index by source start, sorted
-    // Scratch stack of child docs shared by every b_* call: a call records the stack length as its mark,
-    // pushes its parts, and `cat(mark)` concatenates and pops them, so one vector serves the whole file.
-    pub(package) st: Vector<d::DocId>,
-    pub(package) bin_spine: Vector<NodeId>, // `b_expr`'s stack of left-nested binary nodes (shared by nested calls)
-    pub(package) cond_lits: Vector<NodeId>, // struct literals `b_cond` parenthesizes: outside every delimiter of a condition
-    cond_work: Vector<NodeId>, // reusable worklist for `b_cond`
-    trivia: Vector<TriviaSeg>, // reusable stack of trivia segments across gap scans (mark/truncate)
+    pub(package) emitted_trivia: usize, // comment segments emitted (excludes `@attr`)
+    pub(package) skipped: Vector<NodeId>, // sorted `@fmt.skip` owners
+    pub(package) attr_args: Vector<u64>, // sorted `(str_span.start << 32) | attr_idx` for expr attrs
+    pub(package) st: Vector<d::DocId>, // shared scratch stack popped by `cat(mark)`
+    pub(package) bin_spine: Vector<NodeId>,
+    pub(package) cond_lits: Vector<NodeId>, // struct literals in conditions requiring parens
+    cond_work: Vector<NodeId>,
+    trivia: Vector<TriviaSeg>,
 }
 
 struct TriviaSeg {
     pub(package) start: u32,
     pub(package) end: u32,
-    pub(package) trailing: bool, // began before the gap's first newline: belongs to the previous element
+    pub(package) trailing: bool,
     pub(package) is_attr: bool,
-    pub(package) blank_before: bool, // a blank line separated this segment from what precedes it
+    pub(package) blank_before: bool,
     pub(package) embedded_comments: u32,
 }
 
-/// Build and render the whole program. Returns the number of comment segments emitted (the caller
-/// checks it against the lexer's comment-token count and refuses to write on a mismatch).
+/// Format `ast` into `out` at `width` and return the count of emitted comment segments.
+/// Callers compare this count against the lexer's comment count and abort on mismatch.
 pub(package) fn format_program(ast: &Ast, source: str, width: i32, out: &mut String) usize {
     let root = ast.root;
-    // The @fmt.skip owners, collected once: one attribute scan per file, a binary search per item.
     let mut skipped = Vector::<NodeId>::new();
     let mut attr_args = Vector::<u64>::new();
     let na = ast.attrs.len();
@@ -100,10 +83,10 @@ pub(package) fn format_program(ast: &Ast, source: str, width: i32, out: &mut Str
     return b.emitted_trivia;
 }
 
-/// Precedence ladder for parenthesis re-insertion; binary operators use Parser::precedence (1..12).
+// Precedence ladder matching `Parser::precedence` (binary ops occupy 1..=12).
 pub(package) const PREC_ASSIGN: i32 = 0;
 pub(package) const PREC_RANGE: i32 = 1;
-pub(package) const PREC_CAST: i32 = 13; // `as`: looser than prefix ops, tighter than any binary op (parser binary max = 12)
+pub(package) const PREC_CAST: i32 = 13;
 pub(package) const PREC_UNARY: i32 = 14;
 pub(package) const PREC_POSTFIX: i32 = 15;
 pub(package) const PREC_PRIMARY: i32 = 20;
@@ -113,7 +96,6 @@ extend Builder {
         return *self.ast.at_const(id);
     }
 
-    // The payload node `id` keeps outside itself (`Ast::ext`).
     const fn ext(self: &Self, id: NodeId) NodeExt {
         return *self.ast.ext(id);
     }
@@ -142,21 +124,16 @@ extend Builder {
         return self.ast.list(l)[i as usize];
     }
 
-    // Concatenate the scratch entries above `mark` into one doc and pop them.
     fn cat(self: &mut Self, mark: usize) d::DocId {
         let r = self.p.concat(&self.st, mark);
         self.st.truncate(mark);
         return r;
     }
 
-    // The contract clauses of `owner` (a function, a loop or a struct), one condition per line,
-    // indented by one level after the signature or the header, then a break before the `{` when a
-    // `body` follows. Whether it has any.
     fn b_contracts(self: &mut Self, owner: NodeId, body: bool) bool {
         let (cs, ce) = self.ast.contracts_of(owner);
         let m = self.st.len();
         let mut any = false;
-        // The end of the clause before: the comments between two clauses keep their lines.
         let mut prev: u32 = 0;
         for i in cs..ce {
             let c = *self.ast.contracts.at(i as usize);
@@ -207,9 +184,6 @@ extend Builder {
         return self.p.span(s.start, s.end);
     }
 
-    // Scan src[from..to) for comment and @attribute segments, appending them to `self.trivia`.
-    // Returns the number of `\n` bytes seen outside segments (exact gap newline count when no
-    // segments are appended).
     fn scan_gap(self: &mut Self, from: u32, to: u32) i32 {
         let s = self.src;
         let mut i = from as usize;
@@ -300,7 +274,6 @@ extend Builder {
                         }
                         en = en + 1;
                     }
-                    // Strip trailing spaces, tabs and carriage returns of the attr line.
                     while en > st && (s.byte_at(en - 1) == b' ' || s.byte_at(en - 1) == b'\t' || s.byte_at(en - 1) == b'\r') {
                         en = en - 1;
                     }
@@ -308,7 +281,6 @@ extend Builder {
                     is_attr = true;
                 }
                 if is_seg {
-                    // Trim trailing blanks of line comments.
                     let mut e2 = en;
                     while e2 > st && (s.byte_at(e2 - 1) == b' ' || s.byte_at(e2 - 1) == b'\t') {
                         e2 = e2 - 1;
@@ -327,7 +299,7 @@ extend Builder {
                     i = en;
                     continue;
                 }
-                nl_run = 0; // separator punctuation: , ; etc.
+                nl_run = 0;
             }
             i = i + 1;
         }
@@ -346,15 +318,11 @@ extend Builder {
         return c;
     }
 
-    // Emit the gap between two vertical elements (statements/items/fields/arms): trailing comments stay
-    // on the previous line, then a hard/blank separation, then leading comments/attrs each on their own
-    // line. Pushes onto `parts`; the caller emits the next element right after.
     fn emit_gap_vertical(self: &mut Self, from: u32, to: u32) {
         let mark = self.trivia.len();
         let nls = self.scan_gap(from, to);
         let end = self.trivia.len();
         let i = self.push_trailing(mark, end);
-        // Separation after the previous element (before the first leading seg or the next element).
         let blank = if i < end {
             self.trivia.at(i).blank_before
         } else if end == mark {
@@ -371,8 +339,6 @@ extend Builder {
         self.trivia.truncate(mark);
     }
 
-    // Leading trivia at the start of a braced body or file: each segment on its own line, followed by
-    // its separation to whatever comes next.
     fn emit_lead_list(self: &mut Self, from: u32, to: u32) {
         let mark = self.trivia.len();
         let _ = self.scan_gap(from, to);
@@ -381,9 +347,6 @@ extend Builder {
         self.trivia.truncate(mark);
     }
 
-    // Push trivia segment `sg`; a comment (not an attribute) counts toward `emitted_trivia`. An
-    // attribute line prints verbatim except its constant-expression arguments, which print as
-    // expressions (unless their owner is `@fmt.skip`).
     fn push_seg(self: &mut Self, sg: &TriviaSeg) {
         if !sg.is_attr {
             self.st.push(self.p.span(sg.start, sg.end));
@@ -404,7 +367,6 @@ extend Builder {
             }
             self.st.push(self.p.span(cur, at.str_span.start));
             if attr_arity(attr_expr_args(at.kind)) > 1 {
-                // Several arguments: the parser's tuple of them, printed without its parentheses.
                 let es = self.ast.at_const(at.arg).as_data.array_literal.elements;
                 for i in 0..es.len {
                     if i != 0 {
@@ -420,8 +382,6 @@ extend Builder {
         self.st.push(self.p.span(cur, sg.end));
     }
 
-    // Push the trailing segments that open `self.trivia[start..end]`, each after a space; the index of
-    // the first other one.
     fn push_trailing(self: &mut Self, start: usize, end: usize) usize {
         let mut i = start;
         while i < end && self.trivia.at(i).trailing {
@@ -433,8 +393,6 @@ extend Builder {
         return i;
     }
 
-    // Push `self.trivia[i..end]` each on its own line, each followed by its separation (a blank line or
-    // a line break) from what comes next, up to `to`.
     fn push_leading(self: &mut Self, i: usize, end: usize, to: u32) {
         for k in i..end {
             let sg = *self.trivia.at(k);
@@ -452,16 +410,13 @@ extend Builder {
         }
     }
 
-    // Dangling/trailing trivia before a closing brace or end of file.
     fn emit_tail_list(self: &mut Self, from: u32, to: u32) {
         let mark = self.trivia.len();
         let _ = self.scan_gap(from, to);
         let end = self.trivia.len();
         for k in mark..end {
             let sg = *self.trivia.at(k);
-            if from == 0 && k == mark {
-                // A file without items: its first comment starts the output.
-            } else if sg.trailing {
+            if from == 0 && k == mark {} else if sg.trailing {
                 self.st.push(self.p.txt(" "));
             } else if sg.blank_before {
                 self.st.push(self.p.blankline());
@@ -506,14 +461,10 @@ extend Builder {
         }
     }
 
-    // A paren-free condition (`if`, `while`, `for`, `switch`, `if let`, `while let`): the condition
-    // grammar reads a struct literal's `{` outside every delimiter as the body, so each such literal
-    // prints parenthesized.
     fn b_cond(self: &mut Self, id: NodeId) d::DocId {
         let mark = self.cond_lits.len();
         self.cond_work.clear();
         self.cond_work.push(id);
-        // each node of the operator spine enters once
         while let Some(x) = self.cond_work.pop() {
             if x == NODE_NONE {
                 continue;
@@ -555,8 +506,6 @@ extend Builder {
         return e;
     }
 
-    // The node that holds the first token of expression `id`: the left operand, callee, base or operand it
-    // starts with.
     fn leftmost(self: &Self, id: NodeId) NodeId {
         let mut cur = id;
         loop {
@@ -583,8 +532,6 @@ extend Builder {
         }
     }
 
-    // A range bound that starts with a token the parser's `starts_range_bound` refuses (`if`, `loop`, `[`) needs
-    // its parentheses: `a..if c { x } else { y }` reads as a range ending at `if` with a body.
     fn b_range_bound(self: &mut Self, id: NodeId) d::DocId {
         let first = self.nd(self.leftmost(id));
         let refused = first.kind == NodeKind::NODE_IF || first.kind == NodeKind::NODE_WHILE || self.src.byte_at(
@@ -601,7 +548,6 @@ extend Builder {
         return self.cat(v);
     }
 
-    // Does src[from..to) hold a comment or attribute? Decides up front whether a list must print broken.
     const fn gap_has_trivia(self: &Self, from: u32, to: u32) bool {
         let s = self.src;
         let hi = to as usize;
@@ -622,9 +568,6 @@ extend Builder {
         return false;
     }
 
-    // Push the segments of one inter-element gap, splitting them around the element separator: a segment that
-    // began before the gap's first newline trails the PREVIOUS element (`a, // note`), the rest lead the next
-    // one, each on its own line. `sep` is emitted between the two halves.
     fn push_gap_inline(self: &mut Self, from: u32, to: u32, sep: d::DocId) {
         let mark = self.trivia.len();
         let _ = self.scan_gap(from, to);
@@ -639,10 +582,6 @@ extend Builder {
         self.trivia.truncate(mark);
     }
 
-    // The byte offset of the delimiter closing a list, scanning from `from` (the last element's end) and
-    // skipping comments. Only trivia and a separator can sit between the last element and its closer, so no
-    // nesting has to be tracked. `to` bounds the search; on failure it returns `from`, which makes the tail gap
-    // empty and the list keeps its old shape.
     const fn find_close(self: &Self, from: u32, to: u32, close: u8) u32 {
         let src = self.src;
         let mut i = from as usize;
@@ -675,8 +614,6 @@ extend Builder {
         return from;
     }
 
-    // Does any gap in `ids` (between `open_end` and `close_pos`) hold trivia? What decides whether a list needs
-    // the trivia-aware shape at all; every list keeps its existing output byte for byte when it does not.
     fn list_has_trivia(self: &Self, ids: NodeList, open_end: u32, close_pos: u32) bool {
         let mut prev = open_end;
         for i in 0..ids.len {
@@ -689,14 +626,6 @@ extend Builder {
         return self.gap_has_trivia(prev, close_pos);
     }
 
-    // `b_comma_list`, plus the comments living in the gaps between elements. `ids` are the source nodes the
-    // element docs came from (index-aligned), `open_end` the byte just past the opening delimiter and
-    // `close_pos` the closing one, so every gap is scanned exactly once and by exactly one list.
-    //
-    // Any comment forces the list to print BROKEN (a line comment printed flat would swallow the rest of the
-    // line, closing delimiter included), which the `hardline` separators do by making the group's width
-    // infinite. Without this, a comment inside an expression list is dropped, and the whole-file
-    // comment-preservation check then refuses to write the file.
     fn b_comma_list_tr(
         self: &mut Self,
         open: str<'static>,
@@ -707,14 +636,12 @@ extend Builder {
         close: str<'static>,
         trailing_comma: bool,
     ) d::DocId {
-        // A comment in ANY gap breaks the whole list.
         if !self.list_has_trivia(ids, open_end, close_pos) {
             return self.b_comma_list(open, elems, close, trailing_comma);
         }
         return self.b_trivia_list(open, elems, ids, open_end, close_pos, close, trailing_comma);
     }
 
-    // Close an indented list body `ic` inside `open`..`close` with separator `tail` before `close`.
     fn b_wrap_list(self: &mut Self, open: str<'static>, elems: usize, ic: d::DocId, tail: d::DocId, close: str<'static>) d::DocId {
         self.st.truncate(elems);
         self.st.push(self.p.txt(open));
@@ -725,7 +652,6 @@ extend Builder {
         return self.p.group(body);
     }
 
-    // The broken, comment-carrying shape of `b_comma_list_tr`, for a list whose gaps hold trivia.
     fn b_trivia_list(
         self: &mut Self,
         open: str<'static>,
@@ -752,7 +678,6 @@ extend Builder {
         if trailing_comma && n != 0 {
             self.st.push(self.p.txt(","));
         }
-        // Anything left before the closing delimiter: a trailing comment stays on the last element's line.
         let tmark = self.trivia.len();
         let _ = self.scan_gap(prev, close_pos);
         let tend = self.trivia.len();
@@ -780,7 +705,6 @@ extend Builder {
         }
     }
 
-    // `::<types>`, pushed as two entries: a turbofish after a function path or a method name.
     fn b_turbofish(self: &mut Self, types: NodeList) {
         let az = self.st.len();
         for i in 0..types.len {
@@ -791,8 +715,6 @@ extend Builder {
         self.st.push(l);
     }
 
-    // group( open indent(softline join(", "-line, elems)) ifbreak(",") softline close ). The elements are the
-    // scratch entries above `elems`; the call consumes them.
     fn b_comma_list(self: &mut Self, open: str<'static>, elems: usize, close: str<'static>, trailing_comma: bool) d::DocId {
         let n = self.st.len() - elems;
         if n == 0 {
@@ -816,7 +738,6 @@ extend Builder {
         return self.b_wrap_list(open, elems, ic, self.p.softline(), close);
     }
 
-    // Lower each node of `l` with `what`: 0 = expr, 1 = type, 2 = pattern, 3 = parameter, 4 = generic param.
     fn b_each(self: &mut Self, l: NodeList, what: i32) {
         if what == 3 {
             self.b_params(l);
@@ -834,9 +755,6 @@ extend Builder {
         }
     }
 
-    // Parameters. A `a, self: T` group parses into consecutive NODE_PARAMETERs SHARING one `ty` node id
-    // (separately written params each parse their own type), so the written form is recoverable: a
-    // shared-type run prints back as one `a, self: T` group instead of being desugared per name.
     fn b_params(self: &mut Self, l: NodeList) {
         let mut i: u32 = 0;
         while i < l.len {
@@ -874,7 +792,6 @@ extend Builder {
         }
     }
 
-    // Emit `<prefix>['lt ][mut ]` for `&`, `[]`, and borrowed `dyn` types.
     fn b_borrow_prefix(self: &mut Self, prefix: str<'static>, lt: NodeId, qual: TypeQualifier) {
         self.st.push(self.p.txt(prefix));
         if lt != NODE_NONE {
@@ -915,7 +832,6 @@ extend Builder {
                 self.st.push(self.b_type(n.as_data.indirect_type.ty));
             },
             NODE_PATTERN_TYPE => {
-                // `B is P`: a struct variant's braces hold only `..`.
                 let pt = n.as_data.pattern_type;
                 self.st.push(self.b_type(pt.base));
                 self.st.push(self.p.txt(" is "));
@@ -954,8 +870,6 @@ extend Builder {
                 }
             },
             NODE_DYN_TYPE => {
-                // `&dyn T` / `&mut dyn T` fold the borrow into the dyn node as its qualifier; bare `dyn T`
-                // (as in `Box<dyn T>`) carries TYPE_QUAL_NONE.
                 let qual = n.as_indirect_type().qualifier;
                 if qual != TypeQualifier::TYPE_QUAL_NONE {
                     self.b_borrow_prefix("&", n.as_data.indirect_type.lifetime, qual);
@@ -975,10 +889,8 @@ extend Builder {
         return self.cat(v);
     }
 
-    // Return types: one type bare, several as "(A, B)".
     fn b_returns(self: &mut Self, rets: NodeList) d::DocId {
         let __h = self.list_at(rets, 0);
-        // A single NAMED return keeps its parens (`(ret: bool)`); a single unnamed one never has them.
         if rets.len == 1 && self.nd(__h).kind != NodeKind::NODE_PARAMETER {
             return self.b_type(__h);
         }
@@ -991,7 +903,6 @@ extend Builder {
         let n = self.nd(id);
         let v = self.st.len();
         if n.kind != NodeKind::NODE_PARAMETER {
-            // Function-type params may be bare types.
             return self.b_type(id);
         }
         if n.as_parameter().is_mutable {
@@ -1031,7 +942,6 @@ extend Builder {
         return self.cat(v);
     }
 
-    // `for<'a, 'b> `: the higher-ranked prefix of a bound, held in the lifetime side table.
     fn b_hrtb(self: &mut Self, id: NodeId) {
         let lts = self.ast.lifetimes_of(id);
         if lts.len == 0 {
@@ -1045,8 +955,6 @@ extend Builder {
         self.st.push(self.p.txt(" "));
     }
 
-    // Lifetime params live in their own list (erasure is structural), but they are SOURCE-level part of
-    // the same `<...>` and must print back merged, lifetimes first: `<'a, 'b: 'a, T>`.
     fn b_generics_lt(self: &mut Self, lts: NodeList, gens: NodeList) {
         if lts.len == 0 && gens.len == 0 {
             return;
@@ -1069,14 +977,12 @@ extend Builder {
         let v = self.st.len();
         switch n.kind {
             NODE_PATTERN_WILDCARD => {
-                // `_`, or the `..` that ends a tuple payload (the same node).
                 self.st.push(self.p.txt(pick(n.span.end - n.span.start == 2, "..", "_")));
             },
             NODE_PATTERN_LITERAL | NODE_PATTERN_RANGE => {
                 self.st.push(self.node_text(id));
             },
             NODE_PATTERN_NAME => {
-                // A plain name, `mut x` or a binding @ subpattern: emitted from the span.
                 self.st.push(self.node_text(id));
             },
             NODE_PATTERN_TUPLE => {
@@ -1118,7 +1024,6 @@ extend Builder {
                     let __h = self.list_at(p.children, i);
                     self.st.push(self.b_pattern(__h));
                 }
-                // A `..` before the `}` (the node keeps no mark of it): the source's last token.
                 let mut k = n.span.end;
                 while k > n.span.start && (self.src.byte_at((k - 1) as usize) == b'}' || self.src.byte_at(
                     (k - 1) as usize,
@@ -1158,7 +1063,6 @@ extend Builder {
         return self.cat(v);
     }
 
-    // A pattern head (`Option::Some`, `Some`): identifier or type path.
     fn b_pattern_path(self: &mut Self, id: NodeId) d::DocId {
         let n = self.nd(id);
         if n.kind == NodeKind::NODE_TYPE_PATH {
@@ -1171,7 +1075,6 @@ extend Builder {
         return id != NODE_NONE && self.nd(id).kind == NodeKind::NODE_BLOCK;
     }
 
-    // Flat constraint/expression pairs printed as `"c" (expr)`, comma separated.
     fn b_asm_operands(self: &mut Self, ops: NodeList) {
         let mut i: u32 = 0;
         while i + 1 < ops.len {
@@ -1224,10 +1127,6 @@ extend Builder {
                 }
             },
             NODE_BINARY => {
-                // A left-associative chain nests on its left operand: its spine is walked with a loop
-                // and its parts form one flat concatenation, so neither building nor rendering the
-                // document recurses once per operator. `==>` is right-associative: its spine ends
-                // at its left operand, which an `==>` of its own puts in parentheses.
                 let base = self.bin_spine.len();
                 let mut l = id;
                 while self.nd(l).kind == NodeKind::NODE_BINARY {
@@ -1320,10 +1219,6 @@ extend Builder {
                 }
             },
             NODE_CAST => {
-                // Print the operand at POSTFIX, not CAST: prefix-op and chained-cast operands keep
-                // their parens, so the output parses identically under a bootstrap grammar in which
-                // `as` binds tighter than prefix ops. Relax to PREC_CAST once every bootstrap
-                // release contains the precedence flip.
                 self.st.push(self.b_expr_prec(n.as_data.cast.expression, PREC_POSTFIX));
                 self.st.push(
                     self.p.txt(
@@ -1344,9 +1239,6 @@ extend Builder {
                 let c = self.ext_closure(id);
                 let ps = self.st.len();
                 self.b_each(c.params, 3);
-                // `|..|` has no return-type slot; only the `fn(..) T { .. }` spelling does. Both parse to this
-                // node, so a closure that DECLARES a return type has to print in that form: normalising it to
-                // `||` would drop the type from the source.
                 if c.returns.len != 0 {
                     let l = self.b_comma_list("(", ps, ")", true);
                     self.st.push(self.p.txt("fn"));
@@ -1458,7 +1350,6 @@ extend Builder {
                 for i in 0..elems.len {
                     let e = self.list_at(elems, i);
                     if self.nd(e).kind == NodeKind::NODE_FIELD_INITIALIZER {
-                        // Designated element `[index] = value`.
                         let fi = self.nd(e).as_data.field_initializer;
                         let dv = self.st.len();
                         self.st.push(self.p.txt("["));
@@ -1516,7 +1407,6 @@ extend Builder {
                 self.st.push(self.b_field_if(id, 1));
             },
             NODE_IF => {
-                // If-expression (`let x = if c { a; } else { self; };`).
                 self.st.push(self.b_if(id));
             },
             NODE_BLOCK => {
@@ -1529,8 +1419,6 @@ extend Builder {
         return self.cat(v);
     }
 
-    // A type path in EXPRESSION position (struct initializer heads): generic args need the turbofish
-    // (`Vector::<T, A> { .. }`), unlike type position.
     fn b_expr_type_path(self: &mut Self, id: NodeId) d::DocId {
         let n = self.nd(id);
         if n.kind != NodeKind::NODE_TYPE_PATH {
@@ -1541,8 +1429,6 @@ extend Builder {
         return self.cat(v);
     }
 
-    // Push type path `tp`: its parts joined by `::`, then its generic arguments, after a `::` when
-    // `turbofish`; a turbofish follows the part written before it (`Q::<i16>::V { .. }`).
     fn b_type_path(self: &mut Self, tp: TypePathData, binds: NodeList, turbofish: bool) {
         let mut split = tp.parts.len;
         if turbofish && tp.args.len != 0 && tp.parts.len > 1 {
@@ -1567,7 +1453,6 @@ extend Builder {
         }
     }
 
-    // Push the generic arguments of `tp` (see `b_type_path`).
     fn b_type_args(self: &mut Self, tp: TypePathData, binds: NodeList, turbofish: bool) {
         if turbofish {
             self.st.push(self.p.txt("::"));
@@ -1576,7 +1461,6 @@ extend Builder {
         for i in 0..tp.args.len {
             self.b_generic_arg(self.list_at(tp.args, i));
         }
-        // Associated type bindings follow the arguments: `Add<i32, Output = T>`.
         for i in 0..binds.len {
             let bn = self.nd(self.list_at(binds, i)).as_data.type_alias;
             let v = self.st.len();
@@ -1588,9 +1472,6 @@ extend Builder {
         self.st.push(self.b_comma_list("<", az, ">", false));
     }
 
-    // A qualified constant of a written instance spelled without braces (`F<W::<u8>::K>`): the
-    // type-argument grammar reads that path bare, so it prints bare. The braced spelling of the
-    // same path keeps its braces.
     const fn bare_const_path(self: &Self, id: NodeId) bool {
         let mut cur = id;
         let mut spec = false;
@@ -1635,12 +1516,9 @@ extend Builder {
             return self.b_trivia_list("{", fz, fields, open_end, close_pos, "}", false);
         }
         self.b_each(fields, 0);
-        // A comment between the fields only fits the broken shape, which is what the trivia-aware list builds;
-        // without one, keep the flat `{ a: 1 }` form below byte for byte.
         if base == NODE_NONE && self.list_has_trivia(fields, open_end, close_pos) {
             return self.b_trivia_list("{", fz, fields, open_end, close_pos, "}", true);
         }
-        // Struct literals: `{ a: 1, self: 2 }` flat, or broken one per line with a trailing comma.
         let mut has_for = false;
         for i in 0..fields.len {
             let fk = self.nd(self.list_at(fields, i)).kind;
@@ -1747,15 +1625,12 @@ extend Builder {
             RightShiftEqual => ">>=",
             _ => "",
         };
-        // Every binary and assignment operator the parser produces has a spelling above; the output
-        // is not re-parsed, so a missing one must stop the formatter, not print garbage.
         if t.len() == 0 {
             panic("fmt: operator token without a spelling");
         }
         return self.p.txt(t);
     }
 
-    // The types of `l` joined by ` + ` (a bound list).
     fn b_bounds(self: &mut Self, l: NodeList) {
         for i in 0..l.len {
             if i > 0 {
@@ -1773,7 +1648,6 @@ extend Builder {
     fn b_stmt(self: &mut Self, id: NodeId) d::DocId {
         let n = self.nd(id);
         let v = self.st.len();
-        // `ghost let ..` and `ghost x = e;`: the statement owns a CT_GHOST record.
         if n.kind == NodeKind::NODE_LET || n.kind == NodeKind::NODE_EXPRESSION_STATEMENT {
             let (cs, ce) = self.ast.contracts_of(id);
             if ce > cs {
@@ -1801,12 +1675,9 @@ extend Builder {
             },
             NODE_RETURN => {
                 let vals = n.as_data.return_stmt.values;
-                // A bare `return;` in a named-return fn carries the parser-synthesized value whose
-                // span points back INTO the signature: print the bare form the user wrote.
                 if vals.len == 0 || self.nd(self.list_at(vals, 0)).span.start < n.span.start {
                     self.st.push(self.p.txt("return;"));
                 } else {
-                    // `return a, b;` parses to a tuple that starts at its first element: print the list.
                     let v = self.list_at(vals, 0);
                     let vn = self.nd(v);
                     self.st.push(self.p.txt("return "));
@@ -1874,13 +1745,11 @@ extend Builder {
                     self.st.push(self.p.txt("defer "));
                 }
                 self.st.push(self.b_expr(n.as_data.single.value));
-                // A block operand ends the statement: `defer { .. };` does not parse.
                 if self.nd(n.as_data.single.value).kind != NodeKind::NODE_BLOCK {
                     self.st.push(self.p.txt(";"));
                 }
             },
             NODE_LAUNCH => {
-                // Sugar marker (pre-desugar): SingleData wraps the placeholder call; print its sole operand.
                 let inner = n.as_data.single.value;
                 self.st.push(self.p.txt("launch "));
                 self.st.push(self.b_expr(self.list_at(self.nd(inner).as_data.call.args, 0)));
@@ -1905,7 +1774,6 @@ extend Builder {
                     self.st.push(self.b_expr(w.condition));
                     self.st.push(self.p.txt(";"));
                 } else if w.condition == NODE_NONE && self.nd(w.body).span.start == n.span.start {
-                    // `while let`: the parser gives the synthesized loop body the statement's own span.
                     let ms = self.list_at(self.nd(w.body).as_data.block.statements, 0);
                     self.st.push(self.b_let_head("while let ", self.nd(ms).as_data.single.value));
                 } else if w.condition == NODE_NONE {
@@ -1942,7 +1810,6 @@ extend Builder {
                 self.st.push(self.b_block(f.body));
             },
             NODE_PARALLEL_FOR => {
-                // The marker's body is the closure the parser wrapped the block in; print the block.
                 let f = self.ext_for(id);
                 self.st.push(self.p.txt("parallel for "));
                 self.st.push(self.node_text(f.binding));
@@ -1958,7 +1825,6 @@ extend Builder {
                 }
             },
             NODE_BLOCK => {
-                // `assert P by { .. };` or `calc { .. }`: the block owns the clause.
                 let (cs, ce) = self.ast.contracts_of(id);
                 if ce > cs {
                     let c = *self.ast.contracts.at(cs as usize);
@@ -2001,8 +1867,6 @@ extend Builder {
         return self.cat(v);
     }
 
-    // An else branch: `else if`, `else if let` (in a statement `if` chain, the expression statement
-    // the parser wraps it in), or a block.
     fn b_else(self: &mut Self, id: NodeId) d::DocId {
         let k = self.nd(id).kind;
         if k == NodeKind::NODE_IF {
@@ -2017,8 +1881,7 @@ extend Builder {
         return self.b_block(id);
     }
 
-    // `KW let PAT = EXPR BLOCK` from the two-arm match the parser desugars `if let` and `while let` into:
-    // arm 0 holds the pattern and the written block. Printing the match itself would rewrite user syntax.
+    // Reconstruct `if let` / `while let` from the parser's two-arm match desugaring.
     fn b_let_head(self: &mut Self, kw: str<'static>, mid: NodeId) d::DocId {
         let m = self.nd(mid).as_data.match_expr;
         let hit = self.nd(self.list_at(m.arms, 0)).as_data.match_arm;
@@ -2032,7 +1895,6 @@ extend Builder {
         return self.cat(v);
     }
 
-    // `if let`, then its else branch (arm 1). Without a written else, arm 1 is a zero-width parser-made block.
     fn b_if_let(self: &mut Self, id: NodeId) d::DocId {
         let v = self.st.len();
         self.st.push(self.b_let_head("if let ", id));
@@ -2052,7 +1914,6 @@ extend Builder {
         let n = self.nd(id);
         let m = n.as_data.match_expr;
         let v = self.st.len();
-        // `switch` and `match` are keyword synonyms parsed to the same node; keep the author's.
         if self.src.byte_at(n.span.start as usize) == b'm' {
             self.st.push(self.p.txt("match "));
         } else {
@@ -2065,8 +1926,6 @@ extend Builder {
         return self.cat(v);
     }
 
-    // `select { .. }` (sugar marker, pre-desugar). Laid out like `switch`, but its arms carry no separator and
-    // the operation is REBUILT from the pieces the parser kept: `ch.recv()` survives as `ch` alone.
     fn b_select(self: &mut Self, id: NodeId) d::DocId {
         let n = self.nd(id);
         let arms = n.as_data.block.statements;
@@ -2129,9 +1988,6 @@ extend Builder {
         return self.cat(v);
     }
 
-    // A block: `{}` when empty (dangling comments kept), otherwise always broken.
-    // A quantifier's block: `{ E }` on one line when it holds only its value and no comment and fits,
-    // else as any block.
     fn b_quant_block(self: &mut Self, id: NodeId) d::DocId {
         let n = self.nd(id);
         let stmts = n.as_data.block.statements;
@@ -2224,7 +2080,6 @@ extend Builder {
         for i in 0..stmts.len {
             let sid = self.list_at(stmts, i);
             let ssp = self.nd(sid).span;
-            // Parser-synthesized statements (named-return bindings) are not in the source text.
             if ssp.start < n.span.start {
                 continue;
             }
@@ -2268,8 +2123,6 @@ extend Builder {
         return self.cat(v);
     }
 
-    // The comment tokens inside `s`: an item printed verbatim prints them with its text. The lexer
-    // decides, so comment markers inside string literals do not count.
     fn comments_in(self: &Self, s: tok::Span) usize {
         let mut text = String::from_str(self.src.slice(s.start as usize, s.end as usize));
         let mut lx = lex::Lexer::new(&mut text, "");
@@ -2286,7 +2139,6 @@ extend Builder {
         return n;
     }
 
-    // True when the item carries @fmt.skip: it is then emitted verbatim from its source span.
     const fn fmt_skipped(self: &Self, id: NodeId) bool {
         return self.skipped.binary_search(&id).is_ok();
     }
@@ -2326,9 +2178,6 @@ extend Builder {
                 if f.is_variadic() {
                     self.st.push(self.p.txt("..."));
                 }
-                // Parameters normally GROUP (`a, self: i32`), which is not index-aligned with the node list, so a
-                // list carrying comments is built one parameter per doc instead. Grouping is a flat-form
-                // nicety, and a comment forces the broken form anyway.
                 let popen = if f.generics.len != 0 {
                     self.nd(self.list_at(f.generics, f.generics.len - 1)).span.end
                 } else {
@@ -2340,7 +2189,6 @@ extend Builder {
                     popen
                 };
                 if f.params.len != 0 && self.list_has_trivia(f.params, popen, pclose) {
-                    // The grouped docs are not used: the per-parameter docs replace them on the stack.
                     self.st.truncate(ps);
                     let pu = self.st.len();
                     for pi in 0..f.params.len {
@@ -2375,7 +2223,6 @@ extend Builder {
                     }
                     self.st.push(self.b_block(f.body));
                 } else {
-                    // An interface's method without a body: its clauses, then the `;`.
                     let _ = self.b_contracts(id, false);
                     self.st.push(self.p.txt(";"));
                 }
@@ -2396,7 +2243,6 @@ extend Builder {
                 self.st.push(self.node_text(a.name));
                 self.b_generics_lt(self.ast.lifetimes_of(id), a.generics);
                 if a.is_tuple {
-                    // Tuple members are bare type nodes, not NODE_FIELD: render each directly.
                     let fz = self.st.len();
                     for i in 0..a.members.len {
                         self.st.push(self.b_type(self.list_at(a.members, i)));
@@ -2414,7 +2260,6 @@ extend Builder {
                         self.st.push(self.p.txt(" "));
                     }
                     self.st.push(self.p.txt("{"));
-                    // The fields and the ghost fields (`Ast::ghosts_of`), in source order.
                     let gs = self.ast.ghosts_of(id);
                     let what = if n.kind == NodeKind::NODE_ENUM {
                         2
@@ -2698,7 +2543,6 @@ extend Builder {
         return self.cat(v);
     }
 
-    // The `{ items }` body of interfaces, extends, extern blocks: items with gap trivia, always broken.
     fn b_item_body(self: &mut Self, items: NodeList, outer: tok::Span) d::DocId {
         let v = self.st.len();
         if items.len == 0 {
@@ -2711,9 +2555,6 @@ extend Builder {
         return self.cat(v);
     }
 
-    // The nodes of `l` one per line inside the braces of `outer` (its `{` already pushed), each after
-    // its leading trivia, then the trailing trivia, all indented, and a line break. `what`: 0 match
-    // arm, 1 select arm, 2 variant, 3 field (2 and 3 end with ','), 4 item. Nothing for an empty list.
     fn b_vertical(self: &mut Self, l: NodeList, outer: tok::Span, what: i32) {
         if l.len == 0 {
             return;
@@ -2722,7 +2563,6 @@ extend Builder {
         self.b_vertical_ids(a.list(l), outer, what);
     }
 
-    // `b_vertical` over nodes `ids`, in source order.
     fn b_vertical_ids(self: &mut Self, ids: []NodeId, outer: tok::Span, what: i32) {
         if ids.len() == 0 {
             return;
@@ -2762,9 +2602,7 @@ extend Builder {
         self.st.push(self.p.hardline());
     }
 
-    // Find the `{` between `from` and `to` so leading trivia scans start after it. Scans FORWARD and
-    // skips comment interiors: the first member's leading comment may itself contain a brace, and a
-    // backward scan would land inside it, dropping the comment from the lead-trivia window.
+    // Scan forward skipping comment interiors so a `{` inside a leading comment cannot truncate trivia.
     const fn item_gap_floor(self: &Self, from: u32, to: u32) u32 {
         let c = self.find_close(from, to, b'{');
         if c == from && (from >= to || self.src.byte_at(from as usize) != b'{') {

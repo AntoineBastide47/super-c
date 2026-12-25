@@ -1,8 +1,7 @@
-// Refactorings and structural matching. A refactoring computes a workspace edit from a session's syntax and
-// semantics at a selection; `prepare` checks it before it is offered: the edited files must parse, and with
-// semantic validation a scratch session with the edits must report no more errors than the session does. A
-// refactoring never changes the session: applying the offer is the client's step (`WorkspaceEdit::apply`).
-// Matching walks a syntax tree with ordinary predicates; the semantic predicates read the session's analysis.
+// Source-level refactoring framework, built-in refactorings, and structural query predicates.
+// Consumes checked Sessions and UTF-8 byte Selections; produces validated WorkspaceEdits and EditedFile previews.
+// Callers run refactorings through `prepare` to enforce syntax or semantic non-regression checks before applying.
+
 import api::errors as *;
 import api::session as ses;
 import api::syntax as syn;
@@ -14,41 +13,44 @@ import module::loader as loader;
 import driver::emit as emit;
 import ast::ast as *;
 
-/// A range of a file the user selected; an empty range is a cursor.
+/// Half-open UTF-8 byte selection `[start, end)` within a single source file.
 pub struct Selection {
     pub file: String,
     pub start: u32,
     pub end: u32,
 }
 
-/// How far `prepare` checks an edit: the edited files parse, or also no error is added.
+/// Verification gate applied by `prepare` to a refactoring's resulting edits.
 @derive(Eq)
 pub enum Validation {
+    /// Rejects edits that break parsing in any previously valid file.
     Syntax,
+    /// Runs `Syntax` validation and rejects edits that increase semantic error count.
     Semantic,
 }
 
-/// A refactoring action.
+/// Source transformation over a checked `Session` and `Selection`.
 pub interface Refactoring {
-    /// Its stable name: `organize-imports`.
+    /// Stable kebab-case identifier for this refactoring.
     fn id(self: &Self) str;
 
-    /// Whether it applies at `sel`.
+    /// Reports whether the refactoring can be offered at `sel` without computing edits.
     fn applies(self: &mut Self, s: &mut ses::Session, sel: &Selection) bool;
 
-    /// Its edit at `sel` with the parameters `params` (each action documents their form).
+    /// Computes a `WorkspaceEdit` implementing the refactoring with refactoring-specific `params`.
     fn edit(self: &mut Self, s: &mut ses::Session, sel: &Selection, params: str) Result<syn::WorkspaceEdit, ApiError>;
 }
 
-/// A checked edit: the edit and the text it gives each file it changes. Preview and apply use the same edit.
+/// Validated refactoring result pairing the `WorkspaceEdit` with its previewed file texts.
 pub struct Offer {
     pub edit: syn::WorkspaceEdit,
     pub files: Vector<syn::EditedFile>,
 }
 
-/// Compute `r`'s edit at `sel` and check it at level `v`: the session must be checked; the edit is checked
-/// as `WorkspaceEdit::preview` checks one; with `Validation::Semantic` a scratch session with the edited texts
-/// must report no more errors than the session (`VerificationFailed` otherwise). The session does not change.
+/// Checks applicability, computes edits, previews modified files, and enforces validation level `v`.
+///
+/// Errors: `NotChecked` if `s` has no current analysis, `InvalidArgument` if `r` does not apply or
+/// edits overlap, and `VerificationFailed` if syntax or semantic validation fails.
 pub fn prepare<R: Refactoring>(r: &mut R, s: &mut ses::Session, selection: Selection, params: str, v: Validation) Result<
     Offer,
     ApiError
@@ -85,7 +87,6 @@ pub fn prepare<R: Refactoring>(r: &mut R, s: &mut ses::Session, selection: Selec
     return Ok(Offer { edit: e, files: files });
 }
 
-// The module index of `file`; `InvalidArgument` when the analysis has none.
 fn module_of(s: &ses::Session, file: str) Result<usize, ApiError> {
     return switch s.module_of(file) {
         Some(m) => Ok(m.index() as usize),
@@ -97,7 +98,6 @@ const fn src_of(s: &ses::Session, m: usize) str {
     return s.package().modules[m].source.as_str();
 }
 
-// The start of the line holding byte `at`.
 const fn line_start(src: str, at: u32) u32 {
     let mut i = at as usize;
     while i > 0 && src.byte_at(i - 1) != b'\n' {
@@ -106,7 +106,6 @@ const fn line_start(src: str, at: u32) u32 {
     return i as u32;
 }
 
-// One past the end of the line holding byte `at`, its line feed included.
 const fn line_end(src: str, at: u32) u32 {
     let mut i = at as usize;
     while i < src.len() && src.byte_at(i) != b'\n' {
@@ -118,21 +117,21 @@ const fn line_end(src: str, at: u32) u32 {
     return i as u32;
 }
 
-// --- Organize imports ---------------------------------------------------------------------------------
-
-/// `organize-imports`: in the selected file, remove the imports it uses nothing of and, when its imports
-/// form one block (only blank lines between them), sort the block by path. No parameters.
+/// Removes unused imports in a module and sorts contiguous import blocks lexicographically.
 pub struct OrganizeImports {}
 
 extend OrganizeImports as Refactoring {
+    /// Returns `"organize-imports"`.
     pub fn id(self: &Self) str {
         return "organize-imports";
     }
 
+    /// Returns `true` when `sel.file` belongs to the analyzed package.
     pub fn applies(self: &mut Self, s: &mut ses::Session, sel: &Selection) bool {
         return s.module_of(&sel.file).is_some();
     }
 
+    /// Drops unused imports and sorts contiguous import blocks; preserves interleaved layout otherwise.
     pub fn edit(self: &mut Self, s: &mut ses::Session, sel: &Selection, _params: str) Result<
         syn::WorkspaceEdit,
         ApiError
@@ -144,7 +143,7 @@ extend OrganizeImports as Refactoring {
         let a = p.modules[m].ast.get_ref();
         let src = src_of(s, m);
         let mut kept = Vector::<String>::new();
-        let mut spans = Vector::<(u32, u32)>::new(); // every import's whole lines
+        let mut spans = Vector::<(u32, u32)>::new();
         let items = a.at_const(a.root).as_data.program.items;
         for i in 0..items.len {
             let iid = a.list(items)[i as usize];
@@ -162,7 +161,6 @@ extend OrganizeImports as Refactoring {
         if spans.len() == 0 {
             return Ok(we);
         }
-        // One block: only whitespace between consecutive imports.
         let mut block = true;
         for k in 1..spans.len() {
             block = block && src.slice(spans[k - 1].1 as usize, spans[k].0 as usize).trim().len() == 0;
@@ -191,13 +189,9 @@ extend OrganizeImports as Refactoring {
     }
 }
 
-// --- Add import ---------------------------------------------------------------------------------------
-
-/// `add-import`: import the module that declares the name at the selection, which resolves to nothing.
-/// `params`: the module path to import, or empty for the first module that declares the name publicly.
+/// Inserts an `import` statement for the identifier under `sel.start`.
 pub struct AddImport {}
 
-// The identifier text at `off` of module `m`, empty when none.
 const fn word_at(src: str, off: u32) str {
     let mut a = off as usize;
     let mut b = off as usize;
@@ -215,10 +209,12 @@ const fn ident_byte(c: u8) bool {
 }
 
 extend AddImport as Refactoring {
+    /// Returns `"add-import"`.
     pub fn id(self: &Self) str {
         return "add-import";
     }
 
+    /// Returns `true` when the identifier at `sel.start` has at least one candidate module to import.
     pub fn applies(self: &mut Self, s: &mut ses::Session, sel: &Selection) bool {
         let m = switch s.module_of(&sel.file) {
             Some(md) => md.index() as usize,
@@ -230,6 +226,7 @@ extend AddImport as Refactoring {
         return name.len() != 0 && feat::import_candidates(s.package(), m, name).len() != 0;
     }
 
+    /// Inserts `import <module>;` choosing the candidate matching `params`, or the first candidate if empty.
     pub fn edit(self: &mut Self, s: &mut ses::Session, sel: &Selection, params: str) Result<
         syn::WorkspaceEdit,
         ApiError
@@ -262,17 +259,11 @@ extend AddImport as Refactoring {
     }
 }
 
-// --- Extract local ------------------------------------------------------------------------------------
-
-/// `extract-local`: bind the selected expression to a new local before the statement that holds it and use
-/// the local in its place. `params`: the local's name (default `value`).
+/// Extracts a selected expression inside a block into a preceding `let` binding.
 pub struct ExtractLocal {}
 
-// The expression node the selection names exactly in `t`, and the statement that holds it (the node whose
-// parent is a block); None when the selection names no expression inside a block.
 fn extract_site(t: &syn::SyntaxTree, sel: &Selection) Option<(syn::TextRange, syn::TextRange)> {
     let mut n = t.node_at(sel.start);
-    // The outermost node with exactly the selected range.
     let mut found = Option::<syn::Node>::None;
     for _ in 0..1024 {
         let r = n.range();
@@ -308,10 +299,12 @@ fn extract_site(t: &syn::SyntaxTree, sel: &Selection) Option<(syn::TextRange, sy
 }
 
 extend ExtractLocal as Refactoring {
+    /// Returns `"extract-local"`.
     pub fn id(self: &Self) str {
         return "extract-local";
     }
 
+    /// Returns `true` when `sel` matches an extractable expression node inside a block.
     pub fn applies(self: &mut Self, s: &mut ses::Session, sel: &Selection) bool {
         let t = switch syn::tree_of(s, &sel.file) {
             Ok(t) => t,
@@ -322,6 +315,7 @@ extend ExtractLocal as Refactoring {
         return sel.end > sel.start && extract_site(&t, sel).is_some();
     }
 
+    /// Binds the selected expression to `params` (defaulting to `"value"`) before its enclosing statement.
     pub fn edit(self: &mut Self, s: &mut ses::Session, sel: &Selection, params: str) Result<
         syn::WorkspaceEdit,
         ApiError
@@ -359,14 +353,9 @@ extend ExtractLocal as Refactoring {
     }
 }
 
-// --- Change signature ---------------------------------------------------------------------------------
-
-/// `change-signature`: reorder the parameters of the function named at the selection (at its declaration or
-/// a use), and the arguments of every call of it. `params`: the new order of the parameters after `self`, as
-/// comma-separated old positions (`1,0` swaps two).
+/// Reorders non-`self` parameters of a function and all matching call-site arguments.
 pub struct ChangeSignature {}
 
-// The new order `params` gives `n` parameters; None when it is no permutation of 0..n.
 fn parse_order(params: str, n: usize) Option<Vector<usize>> {
     let mut out = Vector::<usize>::new();
     let mut seen = Vector::<bool>::new();
@@ -385,7 +374,6 @@ fn parse_order(params: str, n: usize) Option<Vector<usize>> {
     return Some(out);
 }
 
-// The function declaration `sel` names, or NODE_NONE.
 fn fn_at(s: &ses::Session, sel: &Selection) DefId {
     let m = switch s.module_of(&sel.file) {
         Some(md) => md.index() as usize,
@@ -400,7 +388,6 @@ fn fn_at(s: &ses::Session, sel: &Selection) DefId {
     return d;
 }
 
-// Reorder the items of list text `texts` (the source of each) by `order` into one comma-separated text.
 fn joined(texts: &Vector<String>, order: &Vector<usize>, skip: usize) String {
     let mut out = String::new();
     for k in 0..skip {
@@ -419,14 +406,20 @@ fn joined(texts: &Vector<String>, order: &Vector<usize>, skip: usize) String {
 }
 
 extend ChangeSignature as Refactoring {
+    /// Returns `"change-signature"`.
     pub fn id(self: &Self) str {
         return "change-signature";
     }
 
+    /// Returns `true` when `sel.start` resolves to a function declaration.
     pub fn applies(self: &mut Self, s: &mut ses::Session, sel: &Selection) bool {
         return fn_at(s, sel).node != NODE_NONE;
     }
 
+    /// Permutes non-`self` parameters and call-site arguments according to comma-separated indices in `params`.
+    ///
+    /// Errors: `InvalidArgument` if `params` is not a permutation of `0..N` or any call site has a
+    /// mismatched argument count.
     pub fn edit(self: &mut Self, s: &mut ses::Session, sel: &Selection, params: str) Result<
         syn::WorkspaceEdit,
         ApiError
@@ -436,7 +429,6 @@ extend ChangeSignature as Refactoring {
             return Err(ApiError::at(Code::InvalidArgument, "no function is named here", &sel.file, sel.start, sel.end));
         }
         let dfile = s.package().modules[d.module as usize].file.clone();
-        // The declaration's parameter texts; a `self` parameter stays first.
         let mut ptexts = Vector::<String>::new();
         let mut has_self = false;
         let mut prange = syn::TextRange { start: 0, end: 0 };
@@ -479,7 +471,7 @@ extend ChangeSignature as Refactoring {
         an::hydrate_refs(s.package_mut(), d);
         let refs = feat::references_of_def(s.package(), d, false);
         let mut trees = Vector::<syn::SyntaxTree>::new();
-        let mut tree_of = Vector::<u32>::new(); // module of each tree
+        let mut tree_of = Vector::<u32>::new();
         for i in 0..refs.len() {
             let rm = refs[i].module;
             let mut ti = tree_of.len();
@@ -494,7 +486,6 @@ extend ChangeSignature as Refactoring {
                 tree_of.push(rm);
             }
             let t = &trees[ti];
-            // The call whose callee holds the reference.
             let mut n = t.node_at(refs[i].start);
             let mut call = Option::<syn::Node>::None;
             for _ in 0..64 {
@@ -531,7 +522,6 @@ extend ChangeSignature as Refactoring {
                 ar.end = arg.range().end;
                 atexts.push(String::from_str(arg.text()));
             }
-            // A method call through a receiver passes `self` before the parentheses.
             let callee = cv.callee().unwrap();
             let through = has_self && callee.kind() == syn::SyntaxKind::Member && atexts.len() + 1 == ptexts.len();
             let askip = if has_self && !through {
@@ -558,13 +548,9 @@ extend ChangeSignature as Refactoring {
     }
 }
 
-// --- Implement members --------------------------------------------------------------------------------
-
-/// `implement-members`: in the `extend T as I` block at the selection, add a stub for every method of `I`
-/// that has no default body and the block does not define. No parameters.
+/// Inserts stub definitions for missing required interface methods inside an `extend` conformance.
 pub struct ImplementMembers {}
 
-// The `extend .. as ..` node at `off` of module `m` and the interface it names, or NODE_NONE.
 fn conformance_at(p: &loader::Package, m: usize, off: u32) (NodeId, DefId) {
     let a = p.modules[m].ast.get_ref();
     let mut ext = NODE_NONE;
@@ -592,7 +578,6 @@ fn conformance_at(p: &loader::Package, m: usize, off: u32) (NodeId, DefId) {
     return (ext, idf);
 }
 
-// The names of the methods interface `idf` requires that extend `ext` of module `m` does not define.
 fn missing_methods(p: &loader::Package, m: usize, ext: NodeId, idf: DefId) Vector<String> {
     let a = p.modules[m].ast.get_ref();
     let src = p.modules[m].source.as_str();
@@ -624,10 +609,12 @@ fn missing_methods(p: &loader::Package, m: usize, ext: NodeId, idf: DefId) Vecto
 }
 
 extend ImplementMembers as Refactoring {
+    /// Returns `"implement-members"`.
     pub fn id(self: &Self) str {
         return "implement-members";
     }
 
+    /// Returns `true` when `sel.start` lies inside a conformance block with unimplemented required methods.
     pub fn applies(self: &mut Self, s: &mut ses::Session, sel: &Selection) bool {
         let m = switch s.module_of(&sel.file) {
             Some(md) => md.index() as usize,
@@ -639,6 +626,7 @@ extend ImplementMembers as Refactoring {
         return ext != NODE_NONE && missing_methods(s.package(), m, ext, idf).len() != 0;
     }
 
+    /// Appends method stubs for every required interface method absent from the conformance block.
     pub fn edit(self: &mut Self, s: &mut ses::Session, sel: &Selection, _params: str) Result<
         syn::WorkspaceEdit,
         ApiError
@@ -667,16 +655,9 @@ extend ImplementMembers as Refactoring {
     }
 }
 
-// --- Move item ----------------------------------------------------------------------------------------
-
-/// `move-item`: move the top-level declaration named at the selection to another module of the session,
-/// and rewrite its uses: a use qualified by its old module takes the new one, a use in its old module is
-/// qualified by the new one, and a file that now names the new module imports it. Uses in the declaration of
-/// the items of its old module are qualified by that module, which the new module then imports. `params`:
-/// the target file. A declaration that is not `pub` and is used outside itself cannot move.
+/// Moves a top-level declaration to another module and rewrites qualifiers and imports across references.
 pub struct MoveItem {}
 
-// The top-level declaration whose name `sel` is on, in module `m`, or NODE_NONE.
 fn item_at(p: &loader::Package, m: usize, off: u32) NodeId {
     let d = feat::def_at(p, m, off);
     if d.node == NODE_NONE || d.module as usize != m {
@@ -693,13 +674,10 @@ fn item_at(p: &loader::Package, m: usize, off: u32) NodeId {
     return d.node;
 }
 
-// The bytes of declaration `node` of module `m` with its comment and attribute lines and its trailing line
-// feed.
 fn item_bytes(p: &loader::Package, m: usize, node: NodeId) (u32, u32) {
     let src = p.modules[m].source.as_str();
     let sp = p.modules[m].ast.get_ref().at_const(node).span;
     let mut start = line_start(src, sp.start);
-    // Each step takes one line above.
     for _ in 0..src.len() {
         if start == 0 {
             break;
@@ -714,7 +692,6 @@ fn item_bytes(p: &loader::Package, m: usize, node: NodeId) (u32, u32) {
     return (start, line_end(src, sp.end));
 }
 
-// Whether module `m` imports module path `path` (an import line names it).
 fn imports_path(p: &loader::Package, m: usize, path: str) bool {
     let a = p.modules[m].ast.get_ref();
     let src = p.modules[m].source.as_str();
@@ -733,7 +710,6 @@ fn imports_path(p: &loader::Package, m: usize, path: str) bool {
     return false;
 }
 
-// The last segment of module path `path`: the qualifier its import gives.
 const fn last_segment(path: str) str {
     let mut i = path.len();
     while i > 0 && path.byte_at(i - 1) != b':' {
@@ -742,10 +718,8 @@ const fn last_segment(path: str) str {
     return path.slice(i, path.len());
 }
 
-// The start of the qualifier (`a::b::`) right before byte `at` of `src`, or `at` when none.
 const fn qualifier_start(src: str, at: u32) u32 {
     let mut i = at as usize;
-    // Each step takes one `ident::` segment.
     for _ in 0..64 {
         if i < 2 || src.byte_at(i - 1) != b':' || src.byte_at(i - 2) != b':' {
             break;
@@ -763,10 +737,12 @@ const fn qualifier_start(src: str, at: u32) u32 {
 }
 
 extend MoveItem as Refactoring {
+    /// Returns `"move-item"`.
     pub fn id(self: &Self) str {
         return "move-item";
     }
 
+    /// Returns `true` when `sel.start` names a movable top-level declaration (excluding `extend` and `import`).
     pub fn applies(self: &mut Self, s: &mut ses::Session, sel: &Selection) bool {
         return switch s.module_of(&sel.file) {
             Some(md) => item_at(s.package(), md.index() as usize, sel.start) != NODE_NONE,
@@ -774,6 +750,10 @@ extend MoveItem as Refactoring {
         };
     }
 
+    /// Moves the top-level declaration (with leading attributes and comments) into the module file in `params`.
+    ///
+    /// Errors: `InvalidArgument` if the destination matches the source, the item is non-`pub` with external
+    /// references, or an external reference relies on a glob import.
     pub fn edit(self: &mut Self, s: &mut ses::Session, sel: &Selection, params: str) Result<
         syn::WorkspaceEdit,
         ApiError
@@ -804,7 +784,6 @@ extend MoveItem as Refactoring {
         let it = p.item_of(d.module, d.node);
         let public = p.idx().items[it as usize].vis == VIS_PUB;
         let mut we = syn::WorkspaceEdit::new();
-        // The declaration's own uses of the items of its old module.
         let mut inner = Vector::<Edit>::new();
         let mut needs_a = false;
         {
@@ -830,7 +809,6 @@ extend MoveItem as Refactoring {
                 }
                 let qs = qualifier_start(asrc, sp.start);
                 if rd.module as usize == mb {
-                    // An item of the new module, qualified here: it is local there.
                     if qs != sp.start {
                         inner.push(Edit { start: qs - istart, end: sp.start - istart, text: String::new() });
                     }
@@ -860,7 +838,6 @@ extend MoveItem as Refactoring {
             let at = feat::import_insert_at(p, mb);
             we.replace(&bfile, at, at, format("import {};\n", apath.as_str()).as_str());
         }
-        // The uses outside the declaration.
         let refs = feat::references_of_def(p, d, false);
         let mut importers = Vector::<u32>::new();
         for i in 0..refs.len() {
@@ -913,17 +890,16 @@ extend MoveItem as Refactoring {
     }
 }
 
-// --- Structural matching ------------------------------------------------------------------------------
-
-/// What one match found: the matched node and the nodes it bound, by name, as node identities of the tree
-/// (`syn::Node::id`), so a match holds no borrow.
+/// Named syntax-node captures collected during a structural `find_all` match.
+///
+/// The matched root node is automatically bound under the empty name `""`.
 pub struct Match {
     names: Vector<String>,
     ids: Vector<u32>,
 }
 
 extend Match {
-    /// Bind `name` to `n`, replacing an earlier binding of the name.
+    /// Associates `name` with `n`, overwriting any prior binding for `name`.
     pub fn bind(self: &mut Self, name: str, n: syn::Node) {
         for i in 0..self.names.len() {
             if self.names[i].as_str() == name {
@@ -935,7 +911,7 @@ extend Match {
         self.ids.push(n.id());
     }
 
-    /// The node of tree `t` bound to `name`; the matched node itself is bound to "".
+    /// Looks up the node bound to `name` within syntax tree `t`.
     pub const fn get<'t>(self: &Self, t: &'t syn::SyntaxTree, name: str) Option<syn::Node<'t>> {
         for i in 0..self.names.len() {
             if self.names[i].as_str() == name {
@@ -946,7 +922,7 @@ extend Match {
     }
 }
 
-/// A match for every node of `t`, in preorder, for which `pred` holds, with what `pred` bound for it.
+/// Visits every descendant of `t.root()` in preorder and collects each `Match` for which `pred` returns `true`.
 pub fn find_all<F: fn(syn::Node, &mut Match) bool>(t: &syn::SyntaxTree, pred: F) Vector<Match> {
     let mut out = Vector::<Match>::new();
     for n in t.root().descendants() {
@@ -959,7 +935,7 @@ pub fn find_all<F: fn(syn::Node, &mut Match) bool>(t: &syn::SyntaxTree, pred: F)
     return out;
 }
 
-/// Whether node `n` of `file`, parsed from the session's text, names the declaration `key` names.
+/// Reports whether syntax node `n` in `file` resolves to symbol `key`.
 pub fn refers_to(s: &ses::Session, file: str, n: syn::Node, key: &sem::SymbolKey) bool {
     return switch sem::symbol_at(s, file, n.range().start) {
         Ok(Some(y)) => switch y.key() {
@@ -970,7 +946,7 @@ pub fn refers_to(s: &ses::Session, file: str, n: syn::Node, key: &sem::SymbolKey
     };
 }
 
-/// Whether node `n` of `file` is a call of the declaration `key` names.
+/// Reports whether syntax node `n` is a call expression whose callee's final identifier resolves to `key`.
 pub fn calls(s: &ses::Session, file: str, n: syn::Node, key: &sem::SymbolKey) bool {
     return switch n.as_call() {
         Some(c) => switch c.callee() {
@@ -981,7 +957,6 @@ pub fn calls(s: &ses::Session, file: str, n: syn::Node, key: &sem::SymbolKey) bo
     };
 }
 
-// The last identifier inside node `n` (the member of `a.b`, the last segment of a path).
 fn last_name(n: syn::Node) syn::Node {
     let mut best = n;
     for d in n.descendants() {
@@ -992,7 +967,7 @@ fn last_name(n: syn::Node) syn::Node {
     return best;
 }
 
-/// Whether the expression node `n` of `file` has the type the compiler spells `display`.
+/// Reports whether syntax node `n` in `file` has a resolved type whose formatted display equals `display`.
 pub fn has_type(s: &ses::Session, file: str, n: syn::Node, display: str) bool {
     return switch sem::type_of_range(s, file, n.range().start, n.range().end) {
         Ok(Some(t)) => t.display().as_str() == display,
@@ -1000,10 +975,9 @@ pub fn has_type(s: &ses::Session, file: str, n: syn::Node, display: str) bool {
     };
 }
 
-/// Whether a node of kind `k` holds `n`.
+/// Reports whether any strict ancestor of `n` has syntax kind `k`.
 pub fn inside(n: syn::Node, k: syn::SyntaxKind) bool {
     let mut c = n;
-    // Each step climbs one level.
     for _ in 0..4096 {
         switch c.parent() {
             Some(q) => {

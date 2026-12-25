@@ -1,22 +1,34 @@
-// CRC-32C (Castagnoli: polynomial 0x1EDC6F41, bits reflected, the value inverted before and after), the
-// checksum of iSCSI (RFC 3720), SCTP, ext4 and Btrfs. Where the processor has both CRC-32C and
-// carry-less multiply (x86-64 SSE4.2 + PCLMULQDQ on `x86-64-v2+` and above; arm64 FEAT_CRC32 +
-// FEAT_PMULL), three parallel CRC streams hide the instruction latency and recombine with one
-// carry-less fold; with CRC-32C alone, 8 bytes per instruction; elsewhere a 256-entry table. Every path
-// gives the same value.
+// Hardware-accelerated CRC-32C (Castagnoli, polynomial 0x1EDC6F41, reflected, pre/post-inverted).
+// Dispatches at runtime to 3-way parallel SSE4.2+PCLMULQDQ (x86_64) or FEAT_CRC32+FEAT_PMULL
+// (aarch64), single-stream hardware CRC32, or a 256-entry lookup table fallback. Every path
+// produces identical checksums matching RFC 3720 (iSCSI), SCTP, ext4, and Btrfs.
 import std::cpu;
 import std::cpu::detect as detect;
 import std::mem::ptr;
 import immintrin;
 import arm_neon;
 
-/// The CRC-32C of `data` continued from `crc`, the CRC-32C of the bytes before it (0 for none):
-/// `crc32c(crc32c(0, a), b) == crc32c(0, a ++ b)`. `crc32c(0, "123456789")` is 0xE3069283.
+/// Compute the incremental CRC-32C (Castagnoli) checksum of `data` continued from `crc`.
+///
+/// Note: pass `0` to start a new checksum; incremental calls satisfy
+/// `crc32c(crc32c(0, a), b) == crc32c(0, a ++ b)`.
+/// Complexity: O(n) time, O(1) space, zero allocations.
+///
+/// ```superc
+/// # import std::hash::crc;
+/// # fn main() i32 {
+/// let data: [u8; 9] = [b'1', b'2', b'3', b'4', b'5', b'6', b'7', b'8', b'9'];
+/// assert(crc::crc32c(0, &data[0..9]) == 0xE3069283);
+/// let part = crc::crc32c(0, &data[0..4]);
+/// assert(crc::crc32c(part, &data[4..9]) == 0xE3069283);
+/// # return 0;
+/// # }
+/// ```
 pub fn crc32c(crc: u32, data: []u8) u32 {
     return ~crc32c_on(~crc, data);
 }
 
-// The reflected polynomial's remainder of each byte value, shifted through 8 steps.
+// Reflected Castagnoli polynomial (0x82F63B78) byte-step lookup table.
 const TABLE: [u32; 256] = table();
 
 const fn table() [u32; 256] {
@@ -35,8 +47,7 @@ const fn table() [u32; 256] {
     return t;
 }
 
-// The carry-less folding constant for advancing a 32-bit CRC-32C state by `bytes` zero bytes (bytes >= 5):
-// `crc32_u64(0, clmul(state, shift_const(bytes))) == shift_zeros(state, bytes)`.
+// Carry-less fold constant advancing a 32-bit CRC-32C state by `bytes` zero bytes (`bytes >= 5`).
 const fn shift_const(bytes: usize) u32 {
     let mut c: u32 = 1u32 << 31;
     let steps = bytes * 8 - 33;
@@ -50,7 +61,6 @@ const fn shift_const(bytes: usize) u32 {
     return c;
 }
 
-// Two 3-way parallel chunk sizes: 3 * 1024 = 3072 bytes for large inputs, 3 * 128 = 384 bytes for medium.
 const CHUNK_LG: usize = 1024;
 const CHUNK_SM: usize = 128;
 const K_LG_1: u64 = shift_const(CHUNK_LG);
@@ -58,7 +68,6 @@ const K_LG_2: u64 = shift_const(CHUNK_LG * 2);
 const K_SM_1: u64 = shift_const(CHUNK_SM);
 const K_SM_2: u64 = shift_const(CHUNK_SM * 2);
 
-// The register's value `c` (inverted) after the bytes of `data`, one table step per byte.
 const fn crc32c_table(c0: u32, data: []u8) u32 {
     let mut c = c0;
     for i in 0..data.len() {
@@ -104,7 +113,6 @@ fn crc32c_on(c: u32, data: []u8) u32 {
     return crc32c_table(c, data);
 }
 
-// `crc32c_table` by SSE4.2's `crc32`: 8 bytes per step, then 1.
 @arch(x86_64)
 @target_feature([cpu::Feature::Sse42])
 fn crc32c_sse42(c0: u32, data: []u8) u32 {
@@ -123,7 +131,6 @@ fn crc32c_sse42(c0: u32, data: []u8) u32 {
     return w;
 }
 
-// Combine three parallel CRC-32C lanes (`c0` shifted by 2*L, `c1` shifted by L, `c2` unshifted) on x86-64.
 @always_inline
 @arch(x86_64)
 @target_feature([cpu::Feature::Sse42, cpu::Feature::Pclmulqdq])
@@ -136,7 +143,6 @@ fn fold3_x64(c0: u64, c1: u64, c2: u64, k2: u64, k1: u64) u64 {
     return immintrin::_mm_crc32_u64(0, lo) ^ c2;
 }
 
-// Three parallel SSE4.2 `crc32` streams recombined via `pclmulqdq`, falling back to single-stream for the tail.
 @arch(x86_64)
 @target_feature([cpu::Feature::Sse42, cpu::Feature::Pclmulqdq])
 fn crc32c_sse42_pclmul(c0: u32, data: []u8) u32 {
@@ -201,7 +207,6 @@ fn crc32c_sse42_pclmul(c0: u32, data: []u8) u32 {
     return w;
 }
 
-// `crc32c_table` by FEAT_CRC32's `crc32cx` and `crc32cb`: 8 bytes per step, then 1.
 @arch(aarch64)
 @target_feature([cpu::Feature::Crc])
 fn crc32c_crc(c0: u32, data: []u8) u32 {
@@ -219,7 +224,6 @@ fn crc32c_crc(c0: u32, data: []u8) u32 {
     return c;
 }
 
-// Three parallel FEAT_CRC32 streams recombined via FEAT_PMULL, falling back to single-stream for the tail.
 @arch(aarch64)
 @target_feature([cpu::Feature::Crc, cpu::Feature::Pmull])
 fn crc32c_crc_pmull(c0: u32, data: []u8) u32 {

@@ -1,53 +1,56 @@
-// StaticVector<T, const N: usize>: a fixed-capacity, stack-based vector, monomorphized per (element
-// type, capacity). The backing store is N inline slots (no heap, no allocator); `len` tracks how many
-// hold live elements, so the full length-mutating Vector API exists: `push`/`insert` panic when the
-// N slots are exhausted (capacity can never grow). Same ownership semantics as Vector: peek accessors
-// borrow (`at` -> `&T`, bounds-checked `get`/`first`/`last`/`find` -> `Option<&T>`), removers move the
-// element out, `set` frees the replaced element. Conditionally `Free`: a StaticVector of a Free element
-// type deep-frees its live elements at scope exit; one of plain values stays a plain value.
-//
-// Complexity: push, pop, at, get, set, swap and swap_remove are O(1); insert and remove are O(len -
-// index); the sequence algorithms of `as_mut_slice()` keep the bounds std/slice.spc states. The storage
-// is inline: push and pop never move it, so only moving the StaticVector or mutating it ends a borrow;
-// iteration is in index order. No allocation; a StaticVector is Send / Sync when its elements are.
-
+// Fixed-capacity inline vector `StaticVector<T, const N: usize>` with no heap allocation.
+// Stores up to `N` live elements inline; `push` and `insert` panic when full, and only the
+// first `len` slots hold live values. Conditionally `Free` when `T: Free`, deep-freeing live
+// elements at scope exit; exposes slice views (`AsSlice`, `AsSliceMut`) and indexing.
 import std::spec::seq as *;
 
-/// A vector with inline storage for at most N elements and no heap allocation; pushing past N panics.
+/// Fixed-capacity stack-backed vector holding at most `N` elements with no heap allocation.
+///
+/// ```superc
+/// let mut v = StaticVector::<i32, 4>::new();
+/// v.push(10);
+/// v.push(20);
+/// assert_eq(v.len(), 2);
+/// assert_eq(v.pop().unwrap(), 20);
+/// assert_eq(*v.at(0), 10);
+/// ```
 pub struct StaticVector<T, const N: usize>
     invariant self.len <= N
 {
-    data: [T; N], // inline storage; only the first `len` slots hold live elements (private)
-    len: usize, // elements in use (private)
+    data: [T; N],
+    len: usize,
 }
 
 extend<T, const N: usize> StaticVector<T, N> {
-    /// Empty vector. The unused slots hold no elements (they are never read or freed).
+    /// Construct an empty vector with capacity `N`.
     pub const fn new() StaticVector<T, N>
         ensures |r| r.len == 0
     {
-        let mut v = Uninit::<StaticVector<T, N>> { none: 0 }; // the slots hold no element
+        // Only slots `0..len` are ever read or freed; uninitialized tail slots stay untouched.
+        let mut v = Uninit::<StaticVector<T, N>> { none: 0 };
         let p = (&mut v.value.len) as *mut usize;
         unsafe *p = 0;
         return unsafe v.value;
     }
 
-    /// Always N.
+    /// Return the fixed maximum capacity `N`.
     pub const fn capacity(self: &StaticVector<T, N>) usize {
         return N;
     }
 
-    /// True when no element is stored.
+    /// Return true if no elements are stored.
     pub const fn is_empty(self: &StaticVector<T, N>) bool {
         return self.len == 0;
     }
 
-    /// True when N elements are stored.
+    /// Return true if `len == N`.
     pub const fn is_full(self: &StaticVector<T, N>) bool {
         return self.len == N;
     }
 
-    /// Append `value`. Panics when the N slots are exhausted: the capacity is fixed.
+    /// Append `value` to the end of the vector.
+    ///
+    /// Panics: vector is already full (`len == N`).
     pub const fn push(self: &mut StaticVector<T, N>, value: T)
         panics if self.len == N
         ensures self.len == old(self.len) + 1 && self.data[old(self.len)] == value
@@ -61,7 +64,7 @@ extend<T, const N: usize> StaticVector<T, N> {
         self.len = self.len + 1;
     }
 
-    /// Removes and returns the last element, moving ownership to the caller (`None` when empty).
+    /// Remove and return the last element, or `None` if empty.
     pub const fn pop(self: &mut StaticVector<T, N>) Option<T> {
         if self.len == 0 {
             return None;
@@ -71,7 +74,9 @@ extend<T, const N: usize> StaticVector<T, N> {
         return Some(unsafe p[self.len]);
     }
 
-    /// Bounds-checked element access: panics when `index >= len`. Borrows the element in place.
+    /// Borrow the element at `index`.
+    ///
+    /// Panics: `index >= len`.
     pub const fn at(self: &StaticVector<T, N>, index: usize) &T {
         if index >= self.len {
             panic("StaticVector::at: index out of bounds");
@@ -79,13 +84,14 @@ extend<T, const N: usize> StaticVector<T, N> {
         return &self.data[index];
     }
 
-    /// Unchecked element access: the caller PROVES `index < len` (hot loops with an established
-    /// bound). Out of range is undefined behavior, hence `unsafe`.
+    /// Borrow the element at `index` without bounds checking.
+    ///
+    /// Safety: caller must ensure `index < len`.
     pub unsafe const fn get_unsafe(self: &StaticVector<T, N>, index: usize) &T {
         return &self.data[index];
     }
 
-    /// Bounds-checked element access: borrows the element (`&T`) so the vector keeps sole ownership.
+    /// Borrow the element at `index`, or return `None` if out of bounds.
     pub const fn get(self: &StaticVector<T, N>, index: usize) Option<&T> {
         if index >= self.len {
             return None;
@@ -93,23 +99,25 @@ extend<T, const N: usize> StaticVector<T, N> {
         return Some(&self.data[index]);
     }
 
-    /// Panics when `index >= len`. Frees the replaced element, then takes ownership of `value`.
+    /// Free the element at `index` and store `value` in its place.
+    ///
+    /// Panics: `index >= len`.
     pub const fn set(self: &mut StaticVector<T, N>, index: usize, value: T) {
         if index >= self.len {
             panic("StaticVector::set: index out of bounds");
         }
         let p = (&mut unsafe self.data[0]) as *mut T;
-        // A store through the raw pointer frees nothing, so the replaced element is freed first.
+        // Raw pointer overwrite does not drop the previous element; free it explicitly.
         unsafe p[index].free();
         unsafe p[index] = value;
     }
 
-    /// The first element, None when empty.
+    /// Borrow the first element, or return `None` if empty.
     pub const fn first(self: &StaticVector<T, N>) Option<&T> {
         return self.get(0);
     }
 
-    /// The last element, None when empty.
+    /// Borrow the last element, or return `None` if empty.
     pub const fn last(self: &StaticVector<T, N>) Option<&T> {
         if self.len == 0 {
             return None;
@@ -117,7 +125,7 @@ extend<T, const N: usize> StaticVector<T, N> {
         return Some(&self.data[self.len - 1]);
     }
 
-    /// Frees every live element (len becomes 0); the inline slots themselves have nothing to release.
+    /// Free all live elements and reset length to 0.
     pub const fn clear(self: &mut StaticVector<T, N>) {
         let n = self.len;
         self.len = 0;
@@ -127,7 +135,7 @@ extend<T, const N: usize> StaticVector<T, N> {
         }
     }
 
-    /// Shortens to `new_len` elements, freeing the dropped tail (no-op when already shorter).
+    /// Shorten the vector to `new_len` elements, freeing dropped tail elements (no-op if `new_len >= len`).
     pub const fn truncate(self: &mut StaticVector<T, N>, new_len: usize) {
         if new_len < self.len {
             let old_len = self.len;
@@ -139,12 +147,17 @@ extend<T, const N: usize> StaticVector<T, N> {
         }
     }
 
-    /// Raw pointer into the inline storage; invalidated when the StaticVector is moved.
+    /// Return a raw read-only pointer to the inline storage.
+    ///
+    /// Ownership: invalidated when `self` is moved.
     pub const fn as_ptr(self: &StaticVector<T, N>) *const T {
         return &unsafe self.data[0];
     }
 
-    /// Insert `value` at `index`, shifting later elements right. `index` must be <= len; panics when full.
+    /// Insert `value` at `index`, shifting elements at `index..len` right by one.
+    ///
+    /// Panics: vector is full (`len == N`) or `index > len`.
+    /// Complexity: O(len - index).
     pub const fn insert(self: &mut StaticVector<T, N>, index: usize, value: T)
         panics if self.len == N || index > self.len
     {
@@ -166,7 +179,9 @@ extend<T, const N: usize> StaticVector<T, N> {
         self.len = self.len + 1;
     }
 
-    /// Remove and return the element at `index`, shifting later elements left (`None` if out of range).
+    /// Remove and return the element at `index`, shifting later elements left, or `None` if out of bounds.
+    ///
+    /// Complexity: O(len - index).
     pub const fn remove(self: &mut StaticVector<T, N>, index: usize) Option<T> {
         if index >= self.len {
             return None;
@@ -184,7 +199,9 @@ extend<T, const N: usize> StaticVector<T, N> {
         return Some(removed);
     }
 
-    /// Exchange the elements at `i` and `j`: panics when either is out of range.
+    /// Swap the elements at indices `i` and `j`.
+    ///
+    /// Panics: `i >= len` or `j >= len`.
     pub const fn swap(self: &mut StaticVector<T, N>, i: usize, j: usize) {
         if i >= self.len || j >= self.len {
             panic("StaticVector::swap: index out of bounds");
@@ -195,7 +212,9 @@ extend<T, const N: usize> StaticVector<T, N> {
         unsafe p[j] = tmp;
     }
 
-    /// Remove the element at `index` by swapping in the last one (O(1), reorders; `None` if out of range).
+    /// Remove and return the element at `index` by swapping in the last element, or `None` if out of bounds.
+    ///
+    /// Complexity: O(1); does not preserve element order.
     pub const fn swap_remove(self: &mut StaticVector<T, N>, index: usize) Option<T> {
         if index >= self.len {
             return None;
@@ -207,14 +226,12 @@ extend<T, const N: usize> StaticVector<T, N> {
         return Some(removed);
     }
 
-    /// Reverse the elements in place.
+    /// Reverse the live elements in place.
     pub const fn reverse(self: &mut StaticVector<T, N>) {
         self.as_mut_slice().reverse();
     }
 
-    /// A new vector (same capacity) with `f` applied to every element. `f` BORROWS each element (`&T`):
-    /// this map reads `self` and leaves it owning its elements, so it must not consume them (passing a
-    /// Free element by value would free the vector's still-owned copy).
+    /// Build a new [`StaticVector`] by applying `f` to a borrow of each live element.
     pub const fn map<U, F: fn(&T) U>(self: &StaticVector<T, N>, f: F) StaticVector<U, N> {
         let mut out = StaticVector::<U, N>::new();
         for i in 0..self.len {
@@ -223,7 +240,7 @@ extend<T, const N: usize> StaticVector<T, N> {
         return out;
     }
 
-    /// A borrow of the first element matching `pred`, or `None`. `pred` borrows (`&T`); it must not consume.
+    /// Borrow the first live element satisfying `pred`, or return `None`.
     pub const fn find<F: fn(&T) bool>(self: &StaticVector<T, N>, pred: F) Option<&T> {
         for i in 0..self.len {
             if pred(self.at(i)) {
@@ -233,12 +250,11 @@ extend<T, const N: usize> StaticVector<T, N> {
         return None;
     }
 
-    /// Keep only the elements matching `pred` (in place, preserving order). `pred` borrows (`&T`);
-    /// rejected elements are freed (no-op when T isn't Free) so nothing leaks.
+    /// Retain only elements satisfying `pred` in order, freeing rejected elements.
     pub const fn retain<F: fn(&T) bool>(self: &mut StaticVector<T, N>, pred: F)
         ensures self.len <= old(self.len)
     {
-        // Own no element while `pred` and `free` run so a panic leaves no moved/freed slots live.
+        // Zero `len` while compacting so an abort mid-loop never leaves moved/freed slots marked live.
         let n = self.len;
         self.len = 0;
         let p = (&mut unsafe self.data[0]) as *mut T;
@@ -258,7 +274,7 @@ extend<T, const N: usize> StaticVector<T, N> {
         self.len = w;
     }
 
-    /// A by-reference iterator over the live elements in order.
+    /// Return a borrowing iterator over live elements in index order.
     pub const fn iter(self: &StaticVector<T, N>) VecIter<T>
         ensures |r| r.idx == 0 && r.stop == self.len
     {
@@ -266,9 +282,6 @@ extend<T, const N: usize> StaticVector<T, N> {
     }
 }
 
-// Deep-free the live elements. Conditional: a StaticVector is Free exactly when its element is (there
-// is no buffer to release), so one of plain values (i32, ...) stays a plain copyable value. Sound for
-// the same reason as Vector: the peek accessors borrow (`&T`) and the removers move the element out.
 extend<T: Free, const N: usize> StaticVector<T, N> as Free {
     pub fn free(self: &mut StaticVector<T, N>) {
         for i in 0..self.len {
@@ -278,16 +291,16 @@ extend<T: Free, const N: usize> StaticVector<T, N> as Free {
     }
 }
 
-// Standard-interface conformances.
 extend<T, const N: usize> StaticVector<T, N> as Default {
     pub const fn default() StaticVector<T, N> {
         return StaticVector::<T, N>::new();
     }
 }
 
-// Equality-based algorithms (available when the element type is `Eq`).
 extend<T: Eq, const N: usize> StaticVector<T, N> {
-    /// True if any element equals `x` (per `Eq`); O(n) linear scan.
+    /// Return true if any live element equals `x`.
+    ///
+    /// Complexity: O(len) linear scan.
     pub const fn contains(self: &StaticVector<T, N>, x: &T) bool {
         for i in 0..self.len {
             if self.data[i] == *x {
@@ -297,7 +310,7 @@ extend<T: Eq, const N: usize> StaticVector<T, N> {
         return false;
     }
 
-    /// Index of the first element equal to `x`, or `None`.
+    /// Return the index of the first live element equal to `x`, or `None`.
     pub const fn position(self: &StaticVector<T, N>, x: &T) Option<usize> {
         for i in 0..self.len {
             if self.data[i] == *x {
@@ -307,66 +320,61 @@ extend<T: Eq, const N: usize> StaticVector<T, N> {
         return None;
     }
 
-    /// Remove consecutive runs of equal elements, keeping the first of each run. The dropped duplicates
-    /// are freed (no-op when T isn't Free). O(n); only adjacent equals are removed (sort first for global).
+    /// Remove consecutive equal elements in place, freeing dropped duplicates.
+    ///
+    /// Complexity: O(len); sort first for global deduplication.
     pub const fn dedup(self: &mut StaticVector<T, N>) {
         let k = self.as_mut_slice().partition_dedup();
         self.truncate(k);
     }
 }
 
-// Order-based algorithms: the shared slice algorithms (std/slice.spc) over the live elements.
 extend<T: Ord, const N: usize> StaticVector<T, N> {
-    /// True if the elements are in non-decreasing order (per `Ord`).
+    /// Return true if live elements are in non-decreasing order.
     pub const fn is_sorted(self: &StaticVector<T, N>) bool {
         return self.as_slice().is_sorted();
     }
 
-    /// Binary search of a sorted vector: `Ok(i)` where an equal element lives (any one of several), or
-    /// `Err(i)`, the index a missing element would be inserted at to keep order. O(log n); unspecified
-    /// result if not sorted.
+    /// Binary search a sorted vector for `x`, returning `Ok(index)` or `Err(insert_index)`.
+    ///
+    /// Complexity: O(log len); result is unspecified if unsorted.
     pub const fn binary_search(self: &StaticVector<T, N>, x: &T) Result<usize, usize> {
         return self.as_slice().binary_search(x);
     }
 
-    /// Sort in place into non-decreasing order, unstable (pattern-defeating quicksort: O(n log n) worst
-    /// case, no allocation).
+    /// Sort live elements in place in non-decreasing order (unstable, non-allocating).
+    ///
+    /// Complexity: O(len log len) worst case.
     pub const fn sort(self: &mut StaticVector<T, N>) {
         self.as_mut_slice().sort();
     }
 
-    /// Sort in place into non-decreasing order, stable, with no allocation: O(n log n) comparisons and
-    /// O(n log^2 n) moves (`SliceMut::sort_stable_in_place`).
+    /// Sort live elements stably in place with no allocation.
+    ///
+    /// Complexity: O(len log len) comparisons, O(len log^2 len) moves, O(1) space.
     pub fn sort_stable_in_place(self: &mut StaticVector<T, N>) {
         self.as_mut_slice().sort_stable_in_place();
     }
 }
 
-// Comparator-driven sorting (no `Ord` required: the closure decides the order).
 extend<T, const N: usize> StaticVector<T, N> {
-    /// Sort in place by a comparator returning negative / zero / positive, unstable. O(n log n).
+    /// Sort live elements in place using comparator `cmp` (negative, zero, positive), unstable.
     pub const fn sort_by<F: fn(&T, &T) i32>(self: &mut StaticVector<T, N>, cmp: F) {
         self.as_mut_slice().sort_by(cmp);
     }
 
-    /// Stable `sort_by` with no allocation (`SliceMut::sort_stable_in_place_by`).
+    /// Sort live elements stably in place using comparator `cmp` with no allocation.
     pub fn sort_stable_in_place_by<F: fn(&T, &T) i32>(self: &mut StaticVector<T, N>, cmp: F) {
         self.as_mut_slice().sort_stable_in_place_by(cmp);
     }
 
-    /// Sort in place by a derived `Ord` key, unstable. O(n log n); the key is computed twice per
-    /// comparison.
+    /// Sort live elements in place by derived [`Ord`] key `key` (unstable; `key` runs twice per comparison).
     pub const fn sort_by_key<K: Ord, F: fn(&T) K>(self: &mut StaticVector<T, N>, key: F) {
         self.as_mut_slice().sort_by_key::<K, F>(key);
     }
 }
 
-// Index conformances: `v[i]` borrows the element in place (bounds-checked like `at`: it panics when
-// `i >= len`), and `v[lo..hi]`: any range form, `..=` including the end, an open end meaning the
-// vector's `len()`: is a borrowed `[]T` view of the elements. Views alias the inline buffer, so they
-// are invalidated when the StaticVector is moved.
 extend<T, const N: usize> StaticVector<T, N> as Len {
-    /// Number of live elements.
     pub const fn len(self: &StaticVector<T, N>) usize {
         return self.len;
     }
@@ -395,9 +403,6 @@ extend<T, const N: usize> StaticVector<T, N> as Index<T, []T> {
     }
 }
 
-// The writable counterpart: `v[i] = x` stores through the returned element pointer (a plain `=` over a
-// Free element frees the replaced value first, compiler-inserted: same semantics as `set`);
-// `index_range_mut` is an in-place writable view.
 extend<T, const N: usize> StaticVector<T, N> as IndexMut<T, []mut T> {
     pub const fn index_mut(self: &mut StaticVector<T, N>, i: usize) &mut T {
         if i >= self.len {
@@ -422,10 +427,7 @@ extend<T, const N: usize> StaticVector<T, N> as IndexMut<T, []mut T> {
     }
 }
 
-// Conditional conformances: a StaticVector is Clone/Eq/Hash exactly when its element is. Each dispatches
-// to the element's bound method (`e.clone()`, `a.eq(&b)`, `e.hash_into(h)`), monomorphized per element type.
 extend<T: Clone, const N: usize> StaticVector<T, N> as Clone {
-    /// A deep copy whose elements are independent clones.
     pub const fn clone(self: &StaticVector<T, N>) StaticVector<T, N> {
         let mut out = StaticVector::<T, N>::new();
         for i in 0..self.len
@@ -438,7 +440,6 @@ extend<T: Clone, const N: usize> StaticVector<T, N> as Clone {
 }
 
 extend<T: Eq, const N: usize> StaticVector<T, N> as Eq {
-    /// The same length, and equivalent elements in order.
     spec fn equiv(self: &StaticVector<T, N>, other: &StaticVector<T, N>) bool {
         return self.len == other.len && forall k in 0..self.len { T::equiv(&self.data[k], &other.data[k]) };
     }
@@ -447,7 +448,6 @@ extend<T: Eq, const N: usize> StaticVector<T, N> as Eq {
         if self.len != other.len {
             return false;
         }
-        // A loop with no call: the elements, which may hold a cell, are read in one memory state.
         let mut i: usize = 0;
         while i < self.len
             invariant i <= self.len && forall k in 0..i { T::equiv(&self.data[k], &other.data[k]) }
@@ -482,7 +482,6 @@ extend<T: Hash, const N: usize> StaticVector<T, N> as Hash {
         fixed_chunks_equiv(chunk_u64(a.len as u64), &a.data, &b.data, a.len, a.len as int);
     }
 
-    /// The length, then every element through its own `hash_into`: equal sequences feed equal streams.
     pub fn hash_into<H: Hasher>(self: &StaticVector<T, N>, h: &mut H) {
         ghost let h0 = &old(*h);
         after_one(h0, le_u64(self.len() as u64));
@@ -503,7 +502,6 @@ extend<T: Hash, const N: usize> StaticVector<T, N> as Hash {
 }
 
 extend<T: Format, const N: usize> StaticVector<T, N> as Format {
-    /// `[e0, e1, ...]` with each element rendered through its own `fmt`.
     pub fn fmt(self: &StaticVector<T, N>) String {
         let mut s = String::from_str("[");
         for i in 0..self.len {
@@ -520,14 +518,12 @@ extend<T: Format, const N: usize> StaticVector<T, N> as Format {
 }
 
 extend<T, const N: usize> StaticVector<T, N> as AsSlice<T> {
-    /// A view of the live elements; invalidated when the StaticVector is moved.
     pub const fn as_slice(self: &StaticVector<T, N>) []T {
         return unsafe Slice::<T> { ptr: &self.data[0], len: self.len };
     }
 }
 
 extend<T, const N: usize> StaticVector<T, N> as AsSliceMut<T> {
-    /// A writable view of the live elements: the shared slice algorithms run on it.
     pub const fn as_mut_slice(self: &mut StaticVector<T, N>) []mut T {
         return unsafe SliceMut::<T> { ptr: &mut self.data[0], len: self.len };
     }

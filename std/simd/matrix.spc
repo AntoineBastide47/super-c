@@ -1,8 +1,7 @@
-// Matrix products over row-major slices: on the SME tiles where the CPU has them (ffi/sc_sme.spc, one outer
-// product per tile per step of the inner dimension), the byte products on the AMX tiles (ffi/sc_amx.spc), over `Simd` lanes elsewhere (on x86_64, the build's
-// run-time copies of the lanes kernels: `--simd-dispatch`). Every kernel gives the
-// same bits: element (i, j) is the fused multiply-add chain over p in order from +0.0, NaN payloads
-// aside; `f16` and `bf16` inputs widen exactly to `f32` first.
+// Matrix products and transpose over row-major slices (`f32`, `f64`, `f16`, `bf16`, `i8`, `u8`, `i16`).
+// Dispatches at run time to AArch64 SME2, x86-64 AMX, or portable `Simd` lane kernels (`--simd-dispatch`).
+// Every backend produces bit-identical output (NaN payloads aside): element `(i, j)` is the ordered FMA
+// chain over `p = 0..k` from `+0.0`, with `f16` and `bf16` inputs widened exactly to `f32`.
 import std::cpu;
 import std::cpu::detect as detect;
 import std::cpu::topology as topo;
@@ -11,10 +10,21 @@ import std::simd;
 import sc_sme;
 import sc_amx;
 
-/// `c = a * b` for row-major `f32` matrices: `a` is `m x k`, `b` is `k x n` and `c` is `m x n`. Element
-/// (i, j) of `c` is `fma(a[i][k-1], b[k-1][j], .. fma(a[i][0], b[0][j], +0.0))`, one rounding per step,
-/// the same bits on every machine and kernel. Panics: a slice whose length is not its matrix's element
-/// count.
+/// Compute row-major `c = a * b` for `m x k` matrix `a` and `k x n` matrix `b` into `m x n` matrix `c`.
+///
+/// Panics: `c.len() != m * n`, `a.len() != m * k`, or `b.len() != k * n` (or any product overflows `usize`).
+///
+/// ```superc
+/// # import std::simd::matrix;
+/// # fn main() i32 {
+/// let a: [f32; 4] = [1.0, 2.0, 3.0, 4.0];
+/// let b: [f32; 4] = [2.0, 0.0, 1.0, 2.0];
+/// let mut c: [f32; 4] = [0.0; 4];
+/// matrix::mul_f32(c, a, b, 2, 2, 2);
+/// assert(c[0] == 4.0 && c[3] == 8.0);
+/// # return 0;
+/// # }
+/// ```
 pub fn mul_f32(c: []mut f32, a: []f32, b: []f32, m: usize, k: usize, n: usize) {
     if !fits(c.len(), m, n) || !fits(a.len(), m, k) || !fits(b.len(), k, n) {
         panic("matrix::mul_f32: a slice's length is not its matrix's element count");
@@ -22,9 +32,9 @@ pub fn mul_f32(c: []mut f32, a: []f32, b: []f32, m: usize, k: usize, n: usize) {
     mul_f32_on(c, a, b, m, k, n);
 }
 
-/// `c += a * b` for row-major `f32` matrices (a rank-k update), shaped as `mul_f32`: element (i, j) of
-/// `c` becomes `fma(a[i][k-1], b[k-1][j], .. fma(a[i][0], b[0][j], c[i][j]))`, one rounding per step, the
-/// same bits on every machine and kernel. Panics as `mul_f32`.
+/// Accumulate row-major `c += a * b` for `m x k` matrix `a` and `k x n` matrix `b` into `m x n` matrix `c`.
+///
+/// Panics: `c.len() != m * n`, `a.len() != m * k`, or `b.len() != k * n` (or any product overflows `usize`).
 pub fn mul_add_f32(c: []mut f32, a: []f32, b: []f32, m: usize, k: usize, n: usize) {
     if !fits(c.len(), m, n) || !fits(a.len(), m, k) || !fits(b.len(), k, n) {
         panic("matrix::mul_add_f32: a slice's length is not its matrix's element count");
@@ -32,9 +42,9 @@ pub fn mul_add_f32(c: []mut f32, a: []f32, b: []f32, m: usize, k: usize, n: usiz
     mul_add_f32_on(c, a, b, m, k, n);
 }
 
-/// `c = a * b` for row-major `i8` matrices into `i32`: element (i, j) of `c` is the sum over p of
-/// `(a[i][p] as i32) * (b[p][j] as i32)` modulo 2^32, the same on every machine and kernel (SME outer
-/// products where the CPU has them). Panics as `mul_f32`.
+/// Compute row-major `c = a * b` with signed `i8` inputs accumulated modulo `2^32` into `i32`.
+///
+/// Panics: `c.len() != m * n`, `a.len() != m * k`, or `b.len() != k * n` (or any product overflows `usize`).
 pub fn mul_i8(c: []mut i32, a: []i8, b: []i8, m: usize, k: usize, n: usize) {
     if !fits(c.len(), m, n) || !fits(a.len(), m, k) || !fits(b.len(), k, n) {
         panic("matrix::mul_i8: a slice's length is not its matrix's element count");
@@ -42,9 +52,9 @@ pub fn mul_i8(c: []mut i32, a: []i8, b: []i8, m: usize, k: usize, n: usize) {
     mul_i8_on(c, a, b, m, k, n);
 }
 
-/// `c = a * b` for row-major `i16` matrices into `i32`: element (i, j) of `c` is the sum over p of
-/// `(a[i][p] as i32) * (b[p][j] as i32)` modulo 2^32, the same on every machine and kernel (SME outer
-/// products where the CPU has them). Panics as `mul_f32`.
+/// Compute row-major `c = a * b` with signed `i16` inputs accumulated modulo `2^32` into `i32`.
+///
+/// Panics: `c.len() != m * n`, `a.len() != m * k`, or `b.len() != k * n` (or any product overflows `usize`).
 pub fn mul_i16(c: []mut i32, a: []i16, b: []i16, m: usize, k: usize, n: usize) {
     if !fits(c.len(), m, n) || !fits(a.len(), m, k) || !fits(b.len(), k, n) {
         panic("matrix::mul_i16: a slice's length is not its matrix's element count");
@@ -52,9 +62,9 @@ pub fn mul_i16(c: []mut i32, a: []i16, b: []i16, m: usize, k: usize, n: usize) {
     mul_i16_on(c, a, b, m, k, n);
 }
 
-/// `c = a * b` for row-major `u8` (`a`) and `i8` (`b`) matrices into `i32`: element (i, j) of `c` is the
-/// sum over p of `(a[i][p] as i32) * (b[p][j] as i32)` modulo 2^32, the same on every machine and kernel
-/// (the SME kernel of `mul_i8` where the CPU has it). Panics as `mul_f32`.
+/// Compute row-major `c = a * b` with unsigned `u8` `a` and signed `i8` `b` accumulated modulo `2^32` into `i32`.
+///
+/// Panics: `c.len() != m * n`, `a.len() != m * k`, or `b.len() != k * n` (or any product overflows `usize`).
 pub fn mul_u8i8(c: []mut i32, a: []u8, b: []i8, m: usize, k: usize, n: usize) {
     if !fits(c.len(), m, n) || !fits(a.len(), m, k) || !fits(b.len(), k, n) {
         panic("matrix::mul_u8i8: a slice's length is not its matrix's element count");
@@ -62,8 +72,9 @@ pub fn mul_u8i8(c: []mut i32, a: []u8, b: []i8, m: usize, k: usize, n: usize) {
     mul_u8i8_on(c, a, b, m, k, n);
 }
 
-/// `dst = src^T` for row-major `f32` matrices: `src` is `m x n`, `dst` is `n x m`, each element moved as
-/// its bits (on the SME tiles where the CPU has them). Panics as `mul_f32`.
+/// Transpose row-major `m x n` matrix `src` into `n x m` matrix `dst`.
+///
+/// Panics: `dst.len() != n * m` or `src.len() != m * n` (or `m * n` overflows `usize`).
 pub fn transpose_f32(dst: []mut f32, src: []f32, m: usize, n: usize) {
     if !fits(dst.len(), n, m) || !fits(src.len(), m, n) {
         panic("matrix::transpose_f32: a slice's length is not its matrix's element count");
@@ -71,8 +82,9 @@ pub fn transpose_f32(dst: []mut f32, src: []f32, m: usize, n: usize) {
     transpose_f32_on(dst, src, m, n);
 }
 
-/// `c = a * b` for row-major `f16` matrices into `f32`: each element of `a` and `b` widened to `f32`
-/// (exact), then `mul_f32`: the same bits on every machine and kernel. Panics as `mul_f32`.
+/// Compute row-major `c = a * b` widening `f16` inputs exactly to `f32` before ordered FMA accumulation.
+///
+/// Panics: `c.len() != m * n`, `a.len() != m * k`, or `b.len() != k * n` (or any product overflows `usize`).
 pub fn mul_f16(c: []mut f32, a: []f16, b: []f16, m: usize, k: usize, n: usize) {
     if !fits(c.len(), m, n) || !fits(a.len(), m, k) || !fits(b.len(), k, n) {
         panic("matrix::mul_f16: a slice's length is not its matrix's element count");
@@ -80,7 +92,9 @@ pub fn mul_f16(c: []mut f32, a: []f16, b: []f16, m: usize, k: usize, n: usize) {
     mul_f16_on(c, a, b, m, k, n);
 }
 
-/// `mul_f16` for `bf16` matrices.
+/// Compute row-major `c = a * b` widening `bf16` inputs exactly to `f32` before ordered FMA accumulation.
+///
+/// Panics: `c.len() != m * n`, `a.len() != m * k`, or `b.len() != k * n` (or any product overflows `usize`).
 pub fn mul_bf16(c: []mut f32, a: []bf16, b: []bf16, m: usize, k: usize, n: usize) {
     if !fits(c.len(), m, n) || !fits(a.len(), m, k) || !fits(b.len(), k, n) {
         panic("matrix::mul_bf16: a slice's length is not its matrix's element count");
@@ -88,7 +102,9 @@ pub fn mul_bf16(c: []mut f32, a: []bf16, b: []bf16, m: usize, k: usize, n: usize
     mul_bf16_on(c, a, b, m, k, n);
 }
 
-/// `mul_f32` for `f64` matrices.
+/// Compute row-major `c = a * b` for `m x k` matrix `a` and `k x n` matrix `b` into `m x n` `f64` matrix `c`.
+///
+/// Panics: `c.len() != m * n`, `a.len() != m * k`, or `b.len() != k * n` (or any product overflows `usize`).
 pub fn mul_f64(c: []mut f64, a: []f64, b: []f64, m: usize, k: usize, n: usize) {
     if !fits(c.len(), m, n) || !fits(a.len(), m, k) || !fits(b.len(), k, n) {
         panic("matrix::mul_f64: a slice's length is not its matrix's element count");
@@ -96,7 +112,6 @@ pub fn mul_f64(c: []mut f64, a: []f64, b: []f64, m: usize, k: usize, n: usize) {
     mul_f64_on(c, a, b, m, k, n);
 }
 
-// Whether `len` is the element count of an `r x s` matrix (no overflow).
 const fn fits(len: usize, r: usize, s: usize) bool
     ensures |ok| ok == (r as int * s as int == len as int)
     panics if false
@@ -279,7 +294,6 @@ fn mul_bf16_on(c: []mut f32, a: []bf16, b: []bf16, m: usize, k: usize, n: usize)
     mul_widened::<8, 7>(c, a, b, m, k, n);
 }
 
-// The SME kernel, or the lanes when the target has no kernels or their scratch cannot be allocated.
 @arch(aarch64)
 @target_feature([cpu::Feature::Sme2])
 fn mul_f32_sme(c: []mut f32, a: []f32, b: []f32, m: usize, k: usize, n: usize) {
@@ -341,7 +355,6 @@ fn mul_u8i8_sme(c: []mut i32, a: []u8, b: []i8, m: usize, k: usize, n: usize) {
     }
 }
 
-// The AMX kernels (ffi/sc_amx.spc) once the process has the tile state, else the lanes kernels.
 @arch(x86_64)
 @target_feature([cpu::Feature::AmxInt8])
 fn mul_i8_amx(c: []mut i32, a: []i8, b: []i8, m: usize, k: usize, n: usize) {
@@ -374,8 +387,6 @@ fn mul_u8i8_amx(c: []mut i32, a: []u8, b: []i8, m: usize, k: usize, n: usize) {
     }
 }
 
-// The kernel module widens the encodings itself: a 16-bit `Float` holds its encoding in the low 16 bits
-// of one u64 (`IntBits`), which it reads.
 @arch(aarch64)
 @target_feature([cpu::Feature::Sme2])
 fn mul_f16_sme(c: []mut f32, a: []f16, b: []f16, m: usize, k: usize, n: usize) {
@@ -406,8 +417,6 @@ fn mul_bf16_sme(c: []mut f32, a: []bf16, b: []bf16, m: usize, k: usize, n: usize
     }
 }
 
-// The portable 16-bit product: both matrices widened to f32 (exact), then the f32 product (its kernel
-// by the machine).
 fn mul_widened<const E: usize, const F: usize>(
     c: []mut f32,
     a: []Float<E, F>,
@@ -426,8 +435,6 @@ fn mul_widened<const E: usize, const F: usize>(
     mul_f32_on(c, w[0..m * k], w[m * k..m * k + k * n], m, k, n);
 }
 
-// Column strip width `nb` (multiple of `vec_lanes`) sized so one `c` output strip plus one `b`
-// panel row fits inside L1d (`l1d / 4`), clamped to `[64, 4096]`. Preserves exact `p = 0..k` order.
 fn l1d_strip_elems(elem_bytes: usize, vec_lanes: usize) usize
     requires elem_bytes > 0 && vec_lanes > 0
     ensures |r| r >= vec_lanes
@@ -453,7 +460,6 @@ fn l1d_strip_elems(elem_bytes: usize, vec_lanes: usize) usize
     return blocks * vec_lanes;
 }
 
-// Block edge for `transpose_f32`: one cache line of `f32` elements (16 on 64B lines, 32 on 128B lines).
 fn transpose_block_size() usize
     ensures |r| r >= 16
     panics if true
@@ -465,8 +471,6 @@ fn transpose_block_size() usize
     return 16;
 }
 
-// The portable kernel: each row of `c` from +0.0, then for each p the row of `b` times `a[i][p]` added
-// with one rounding, 16 lanes at a time, tiled by L1d column strips.
 fn mul_f32_lanes(c: []mut f32, a: []f32, b: []f32, m: usize, k: usize, n: usize) {
     if fits(c.len(), m, n) && fits(a.len(), m, k) && fits(b.len(), k, n) {
         fma_rows_f32(c, a, b, m, k, n, true, l1d_strip_elems(4, 16));
@@ -479,8 +483,6 @@ fn mul_add_f32_lanes(c: []mut f32, a: []f32, b: []f32, m: usize, k: usize, n: us
     }
 }
 
-// Per row of `c` (first set to +0.0 when `zero`), the chains of fused multiply-adds over p in order,
-// blocked across columns in strips of `nb` elements so the active output strip stays resident in L1d.
 const fn fma_rows_f32(c: []mut f32, a: []f32, b: []f32, m: usize, k: usize, n: usize, zero: bool, nb: usize)
     requires m as int * n as int == c.len() as int
     requires m as int * k as int == a.len() as int
@@ -597,7 +599,6 @@ fn mul_f64_lanes(c: []mut f64, a: []f64, b: []f64, m: usize, k: usize, n: usize)
     }
 }
 
-// Each row of `c` from 0, then for each p the row of `b` widened to i32 times `a[i][p]`, added modulo 2^32.
 const fn mul_i16_lanes_checked(c: []mut i32, a: []i16, b: []i16, m: usize, k: usize, n: usize, nb: usize)
     requires m as int * n as int == c.len() as int
     requires m as int * k as int == a.len() as int
@@ -716,7 +717,6 @@ fn mul_i8_lanes(c: []mut i32, a: []i8, b: []i8, m: usize, k: usize, n: usize) {
     }
 }
 
-// `mul_i8_lanes` with the rows of `a` unsigned.
 const fn mul_u8i8_lanes_checked(c: []mut i32, a: []u8, b: []i8, m: usize, k: usize, n: usize, nb: usize)
     requires m as int * n as int == c.len() as int
     requires m as int * k as int == a.len() as int
@@ -884,8 +884,6 @@ lemma transpose_rect_merge_rows(d: Seq<f32>, s: Seq<f32>, m: int, n: int, r0: in
     ensures is_transposed_rect(d, s, m, n, r0, r1, c0, c1)
 {}
 
-// The portable transpose: blocks of `blk x blk` (cache-line-sized from `std::cpu::topology`) so source and
-// destination rows stay in cache.
 const fn transpose_f32_blocks_checked(dst: []mut f32, src: []f32, m: usize, n: usize, blk: usize)
     requires n as int * m as int == dst.len() as int
     requires m as int * n as int == src.len() as int
@@ -1086,9 +1084,6 @@ const fn transpose_f32_blocks_checked(dst: []mut f32, src: []f32, m: usize, n: u
     }
 }
 
-// Streaming 16x16 tiled transpose for matrices whose output exceeds LLC per core on targets without
-// Apple Silicon's write-allocate streaming heuristics: gathers each 16x16 source tile into L1 and
-// streams 16-byte-aligned output rows via `simd::store_nt` + `simd::sfence`.
 @platform(linux | android | windows)
 fn transpose_f32_nt(dst: []mut f32, src: []f32, m: usize, n: usize) {
     let mut tile: [f32; 256] = [0.0f32; 256];

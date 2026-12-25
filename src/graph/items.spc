@@ -1,21 +1,14 @@
-// The item schedule index: the package-owned records the item scheduler and the visibility
-// rule read, built from the package index and the resolution side tables. `build` runs once
-// resolution is complete: stable keys, the (module, node) lookup, the schedule graph (the
-// resolved references, each extend to its members, each type's users to its extends) and its
-// strongly connected components with their dependency graph, and the Resolved state.
-// `finalize` refines it on demand once the checks are done: the signature hashes from the
-// post-typecheck signature metadata and the final dependency ranges (the resolutions typecheck
-// added, the engine's dynamic body edges); its consumers (invalidation, instance work) call it,
-// so a build that needs neither pays nothing for it. The batch and the language server share
-// the readiness states. SC_ITEM_STATS=1 prints the measurement (`report`): per-item costs, the
-// graph, and the predicted makespans of the item schedule against the module-level schedule
-// the type check ran before it.
+// Package item schedule index, dependency graphs, Tarjan SCC condensation, and edit-stable node keys.
+// Lifecycle: `open` builds keys and node-order tables; `build` adds precheck edges and components
+// after resolution; `finalize` refines post-typecheck edges and structural signature hashes on demand.
+// `visible` enforces a static schedule-order rule so parallel and serial checks observe identical state.
+
 import ast::ast as *;
 import module::loader as loader;
 import std::parallel::platform as plat;
 
 const NONE: u32 = 0xFFFFFFFF;
-const TMEMO: usize = 1024; // target memo slots (a 10-bit hash)
+const TMEMO: usize = 1024;
 const FNV_OFF: u64 = 0xCBF29CE484222325u64;
 const FNV_PRIME: u64 = 0x100000001B3u64;
 
@@ -23,15 +16,12 @@ const fn mix(h: u64, v: u64) u64 {
     return (h ^ v).wrapping_mul(FNV_PRIME);
 }
 
-// A node-id range [s, e] of one arena and the item `o` that owns it.
 struct Range {
     pub(package) s: u32,
     pub(package) e: u32,
     pub(package) o: u32,
 }
 
-/// Per-module declaration spans for the owner lookup (items in source order; members nest
-/// inside their extend). Read-only once built: the resolve frontier's tasks share them.
 pub(package) struct Spans {
     pub(package) top_s: Vector<u32>,
     pub(package) top_e: Vector<u32>,
@@ -41,9 +31,6 @@ pub(package) struct Spans {
     pub(package) mem_id: Vector<u32>,
 }
 
-// The previous answer of an owner lookup: consecutive nodes share an owner. Only a leaf
-// answer (a member, or a top-level item without members) is reused: an extend's span holds its
-// members' spans.
 struct Cache {
     pub(package) m: u32,
     pub(package) item: u32,
@@ -52,17 +39,14 @@ struct Cache {
     pub(package) leaf: bool,
 }
 
-/// The components one reader depends on, found on demand (`visible`): `seen` marks the
-/// reader's own components and every dependency found so far, and every seen component at or
-/// above `low` has its dependencies marked, so a bit at or above `low` is final. The numbering
-/// is dependency-first, so a sweep down from the reader marks each dependency before it
-/// reaches it. A reader pays for the components and edges between it and the lowest target it
-/// asks about, once; a dense row per component would cost components squared bits.
+/// Lazy per-reader dependency bitset over dependency-first SCCs (`visible`).
+/// Every marked component at or above `low` already has its transitive dependencies expanded,
+/// so bits at or above `low` are final without materializing a dense O(C^2) matrix.
 pub(package) struct Reach {
     seen: Vector<u64>,
-    touched: Vector<u32>, // the words of `seen` that hold a bit
+    touched: Vector<u32>,
     low: usize,
-    src: u32, // the single source component, or NONE
+    src: u32,
 }
 
 const fn cache_none() Cache {
@@ -98,7 +82,6 @@ fn spans_of(p: &loader::Package, m: usize) Spans {
     return sp;
 }
 
-// Index of the last span starting at or before `off` when that span also ends after `off`.
 const fn span_find(s: &Vector<u32>, e: &Vector<u32>, off: u32) u32 {
     let mut lo: usize = 0;
     let mut hi: usize = s.len();
@@ -116,8 +99,6 @@ const fn span_find(s: &Vector<u32>, e: &Vector<u32>, off: u32) u32 {
     return (lo - 1) as u32;
 }
 
-// The innermost item of module `m` whose declaration holds byte `off`, or NONE (an import, a
-// synthesized node without a source span).
 const fn owner_at(p: &loader::Package, sps: &Vector<Spans>, c: &mut Cache, m: u32, off: u32) u32 {
     if c.m == m && c.leaf && off >= c.s && off < c.e {
         return c.item;
@@ -145,17 +126,10 @@ const fn owner_at(p: &loader::Package, sps: &Vector<Spans>, c: &mut Cache, m: u3
     return NONE;
 }
 
-/// The dependency edges of module `m`'s items read from its resolution tables: one
-/// `owner << 32 | target` per resolved reference whose target item differs from the owner
-/// (consecutive duplicates dropped; the CSR layout deduplicates the rest), plus one ownership
-/// edge per associated item to its extend. Pure over the module's frozen tables, the index and
-/// the other modules' declaration spans, so the resolve frontier runs it per task.
-///
-/// Owners come from id ranges: a parse-time item's nodes are contiguous in each arena and end
-/// at the item's node (post-order), the header of an extend precedes its first member, and a
-/// function's body is the run ending at its block; a node past every range (a desugar appended
-/// later) falls back to the declaration spans. A reference to a declaration inside the owner's
-/// own ranges (a local, a parameter) is no edge and needs no lookup.
+/// Extracts `owner << 32 | target` dependency edges from module `m`'s frozen resolution tables
+/// (pure; runs per task on the resolve frontier).
+/// Owners come from contiguous post-order node ranges; post-parse desugared nodes past the last
+/// range fall back to declaration spans, and references inside an owner's own ranges emit no edge.
 pub(package) fn module_edges(p: &loader::Package, m: usize, sps: &Vector<Spans>, out: &mut Vector<u64>, btag: u64) {
     if !p.modules.at(m).has_ast {
         return;
@@ -170,7 +144,6 @@ pub(package) fn module_edges(p: &loader::Package, m: usize, sps: &Vector<Spans>,
             out.push(i as u64 << 32 | ow as u64);
         }
     }
-    // Module-arena ranges [s, e] -> owner, ascending; the per-item own range for the self test.
     let mut rs = Vector::<Range>::new();
     let mut mstart = Vector::<u32>::new();
     mstart.resize_default(nl);
@@ -183,7 +156,6 @@ pub(package) fn module_edges(p: &loader::Package, m: usize, sps: &Vector<Spans>,
         let it = p.sched.by_node[k];
         let meta = *p.idx().items.at(it as usize);
         if meta.owner != loader::ITEM_NONE && !opened[(meta.owner - i0 as u32) as usize] {
-            // The extend's header (generics, target, interface) precedes its first member.
             let he = ext_head(p, meta.owner);
             rs.push(Range { s: prev, e: he, o: meta.owner });
             mstart.set((meta.owner - i0 as u32) as usize, prev);
@@ -198,8 +170,6 @@ pub(package) fn module_edges(p: &loader::Package, m: usize, sps: &Vector<Spans>,
         }
         prev = meta.node + 1;
     }
-    // Body-arena ranges: each function's body run, in node order. Body id 0 is a real node (only
-    // the module arena reserves slot 0), so the starts are inclusive in both arenas.
     let mut bs = Vector::<Range>::new();
     let mut bstart = Vector::<u32>::new();
     bstart.resize_default(nl);
@@ -218,8 +188,6 @@ pub(package) fn module_edges(p: &loader::Package, m: usize, sps: &Vector<Spans>,
             prev = end + 1;
         }
     }
-    // The leading imports' nodes (paths included) precede every item's, the first item's
-    // attribute arguments too.
     let mut imp_hi: u32 = 0;
     let prog = a.at_const(a.root).as_data.program.items;
     for k in 0..prog.len {
@@ -231,7 +199,6 @@ pub(package) fn module_edges(p: &loader::Package, m: usize, sps: &Vector<Spans>,
     }
     let mut oc = cache_none();
     let mut tc = cache_none();
-    // Targets repeat (a hot callee, a field owner): a direct-mapped memo over (module, node).
     let mut tk = Vector::<u64>::new();
     tk.resize_default(TMEMO);
     let mut tv = Vector::<u32>::new();
@@ -282,19 +249,16 @@ pub(package) fn module_edges(p: &loader::Package, m: usize, sps: &Vector<Spans>,
             if r < nr && x as u32 >= rng.at(r).s {
                 owner = rng.at(r).o;
                 if !body && r == 0 && x as u32 <= imp_hi {
-                    continue; // an import path, before the first item
+                    continue;
                 }
             } else {
-                // Past every parse-time range: a desugar; its span names the item it extends.
                 owner = owner_at(p, sps, &mut oc, m as u32, (unsafe &*nv.ptr_at(x)).span.start);
                 if owner == NONE {
                     continue;
                 }
             }
-            // every owner is an item of module m, so it indexes the per-item ranges
             let ol = (owner - i0 as u32) as usize;
             if d.module as usize == m {
-                // Declared inside the owner's own ranges: a local, a parameter, a generic.
                 let tn = d.node & NODE_BODY_MASK;
                 if Ast::in_body(d.node) {
                     if tn >= bstart[ol] && tn <= bend[ol] {
@@ -309,8 +273,6 @@ pub(package) fn module_edges(p: &loader::Package, m: usize, sps: &Vector<Spans>,
             let target = if tk[slot] == dkey {
                 tv[slot]
             } else {
-                // A declaration that is an item answers from the lookup; a nested one (a field,
-                // a variant, a foreign local) from the declaration spans of its module.
                 let mut t = p.item_of(d.module, d.node);
                 if t == loader::ITEM_NONE {
                     let dm = d.module as usize;
@@ -332,14 +294,11 @@ pub(package) fn module_edges(p: &loader::Package, m: usize, sps: &Vector<Spans>,
     }
 }
 
-// Lay `edges` out as CSR ranges over `n` owners, targets deduplicated in first-edge order.
 fn csr(n: usize, edges: &Vector<u64>, off: &mut Vector<u32>, tgt: &mut Vector<u32>) {
     csr_masked(n, edges, ~0u64, off, tgt);
 }
 
 fn csr_masked(n: usize, edges: &Vector<u64>, mask: u64, off: &mut Vector<u32>, tgt: &mut Vector<u32>) {
-    // A counting layout by owner (edge order within a row), then a stamp array over the targets
-    // drops the repeats of each row in place: linear in the edges, no sort.
     off.clear();
     off.resize_default(n + 1);
     for i in 0..edges.len() {
@@ -359,7 +318,6 @@ fn csr_masked(n: usize, edges: &Vector<u64>, mask: u64, off: &mut Vector<u32>, t
         tgt.set((off[a] + fill[a]) as usize, (e & 0xFFFFFFFFu64) as u32);
         fill.set(a, fill[a] + 1);
     }
-    // Dedupe: `seen[t]` holds the owner whose row last kept target `t`, plus one (0 = none).
     let mut seen = Vector::<u32>::new();
     seen.resize_default(n.max(tgt_max(tgt) + 1));
     let mut w: usize = 0;
@@ -380,7 +338,6 @@ fn csr_masked(n: usize, edges: &Vector<u64>, mask: u64, off: &mut Vector<u32>, t
     tgt.truncate(w);
 }
 
-// The largest target id of a CSR's edges (0 when empty): the dedupe stamps are indexed by it.
 const fn tgt_max(tgt: &Vector<u32>) usize {
     let mut m: usize = 0;
     for i in 0..tgt.len() {
@@ -389,14 +346,12 @@ const fn tgt_max(tgt: &Vector<u32>) usize {
     return m;
 }
 
-/// Open the index after the package index exists: keys and the (module, node) lookup, which
-/// `module_edges` reads. `build` completes it.
+/// Opens the item index (keys, `by_node`, own ranges, and `body_hi`/`pin_hi`) before `module_edges`.
 pub(package) fn open(p: &mut loader::Package) {
     p.ensure_index();
     let n = p.idx().items.len();
     let nm = p.modules.len();
     let mut sch = loader::ItemSched {};
-    // Stable keys: the module path, the top-level ordinal, the member ordinal (0 at top level).
     sch.key.reserve(n);
     for m in 0..nm {
         let mh = fnv(&p.modules.at(m).path);
@@ -413,8 +368,6 @@ pub(package) fn open(p: &mut loader::Package) {
             }
         }
     }
-    // Name keys: the module's path, the kind, the name (an extend's target and interface text) and the
-    // owner's name key, then the occurrence among the module's items with that much in common.
     sch.skey.reserve(n);
     let mut seen = Map::<u64, u64>::new();
     let mut keys = Set::<u64>::new();
@@ -448,8 +401,6 @@ pub(package) fn open(p: &mut loader::Package) {
             }
             let k = seen.get(&b).map(|x: &u64| *x).unwrap_or(0);
             seen.insert(b, k + 1);
-            // Unique in its module, which the symbols spelled from it need (`stable_ref`): a collision of
-            // two hashes takes the next one, each step a new value.
             let mut key = mix(b, k);
             for _ in 0..64 {
                 if !keys.contains(&key) {
@@ -462,7 +413,6 @@ pub(package) fn open(p: &mut loader::Package) {
             sch.skey.push(key);
         }
     }
-    // The lookup: each module's items ordered by declaration node.
     sch.by_node.reserve(n);
     for m in 0..nm {
         let i0 = p.idx().mod_items[m] as usize;
@@ -471,7 +421,6 @@ pub(package) fn open(p: &mut loader::Package) {
         for i in i0..i1 {
             sch.by_node.push(i as u32);
         }
-        // Insertion sort: an extend's record precedes its members but its node follows them.
         for i in base + 1..sch.by_node.len() {
             let v = sch.by_node[i];
             let vn = p.idx().items.at(v as usize).node;
@@ -489,10 +438,6 @@ pub(package) fn open(p: &mut loader::Package) {
         let nd = p.idx().items.at(it as usize).node;
         sch.by_node_key.push(nd as u64 << 32 | it as u64);
     }
-    // Own ranges: a top-level item's module-arena nodes are (previous top-level node, its node];
-    // a member shares its extend's. `body_hi` runs over the by_node positions as the largest
-    // body block id so far (bodies follow source order), for the body-arena owner search;
-    // `pin_hi` the same over the pinned bodies past the declarations (`Ast.decl_end`).
     sch.top_lo.resize_default(n);
     sch.body_hi.resize_default(n);
     sch.pin_hi.resize_default(n);
@@ -526,7 +471,6 @@ pub(package) fn open(p: &mut loader::Package) {
                     }
                     pmax = pmax.max(pinned_body(a, meta.node));
                 } else if kind == NodeKind::NODE_INTERFACE {
-                    // An interface's members are no items: their default bodies are the interface's.
                     let ms = a.ext(meta.node).interface_def.items;
                     for j in 0..ms.len {
                         pmax = pmax.max(pinned_body(a, a.list(ms)[j as usize]));
@@ -534,7 +478,6 @@ pub(package) fn open(p: &mut loader::Package) {
                 }
             }
             sch.body_hi.set(k, bmax);
-            // The run it raised `pin_hi` by: its pinned bodies' nodes, from the first past the declarations.
             let before = if k > i0 {
                 sch.pin_hi[k - 1]
             } else {
@@ -555,9 +498,8 @@ pub(package) fn open(p: &mut loader::Package) {
     sch.ret_attr.resize_default(n);
     for i in 0..n {
         sch.state.set(i, loader::IS_RESOLVED);
-        sch.ret_attr.set(i, 2); // unrecorded: the borrow pass scans the body
+        sch.ret_attr.set(i, 2);
     }
-    // The prelude stage's items keep the states, verdicts and dynamic edges it left.
     let c = &p.carry;
     for i in 0..c.items as usize {
         sch.state.set(i, c.state[i]);
@@ -581,19 +523,12 @@ pub(package) fn open(p: &mut loader::Package) {
     p.sched = sch;
 }
 
-/// Complete the index after resolution with the precheck ranges from `edges` (every module's
-/// `module_edges`, any order), their components, and the component graph the scheduler runs.
-///
-/// The schedule graph adds two edge kinds to the resolved references: an extend to each of its
-/// members (the members are checked with their extend, so the extend's job is theirs), and a
-/// dispatch edge from every item that names a type to every extend of that type (a method the
-/// checker resolves by name has no resolved reference, and a constant fold may call it). Both
-/// keep a callee's component before its caller's, which is what the visibility rule reads.
+/// Builds the precheck CSR graph and Tarjan SCCs from every module's `module_edges`.
+/// Adds extend-to-member edges and type-user-to-extend dispatch edges (omitting self-target and
+/// prelude-to-non-prelude edges) so callees precede callers under `visible`.
 pub(package) fn build(p: &mut loader::Package, edges: &Vector<u64>) {
     let t0 = plat::now_ns();
     let n = p.idx().items.len();
-    // Extends by target type item (CSR): the extend's target resolution, or the alias it names;
-    // and per item the type its own extend targets (an extend or a member), for the exemption.
     let mut xe = Vector::<u64>::new();
     let mut self_t = Vector::<u32>::new();
     self_t.resize_default(n);
@@ -642,14 +577,9 @@ pub(package) fn build(p: &mut loader::Package, edges: &Vector<u64>) {
         let e = edges[i];
         all.push(e);
         let t = (e & 0xFFFFFFFFu64) as usize;
-        // A reference to the type an item's own extend targets adds no dispatch edge: the
-        // extends of one type would otherwise form one component with everything that names it.
         if self_t[(e >> 32) as usize] == t as u32 {
             continue;
         }
-        // A prelude item never reaches a method of an extend outside the prelude (it cannot name one,
-        // and such an extend adds only new names), and every prelude component completes before any
-        // other starts (the type check's gate): no edge.
         let pre = p.modules.at(p.idx().items.at((e >> 32) as usize).module as usize).prelude;
         for k in xoff[t] as usize..xoff[t + 1] as usize {
             if !pre || p.modules.at(p.idx().items.at(xtgt[k] as usize).module as usize).prelude {
@@ -668,7 +598,6 @@ pub(package) fn build(p: &mut loader::Package, edges: &Vector<u64>) {
     csr(n, &all, &mut off, &mut tgt);
     let mut comp = Vector::<u32>::new();
     let ncomp = condense(n, &off, &tgt, &mut comp) as u32;
-    // The component graph: dependencies and each component's items ascending.
     let nc = ncomp as usize;
     let mut ce = Vector::<u64>::new();
     for i in 0..n {
@@ -695,13 +624,9 @@ pub(package) fn build(p: &mut loader::Package, edges: &Vector<u64>) {
     p.sched.build_ns = plat::now_ns() - t0;
 }
 
-// The member names of the builtin extends outside the prelude (`extend u8 as I`), for
-// `builtin_edges`: the name's hash << 32 | the extend item, sorted. Read from the syntax, so it
-// exists before resolution: a target that is one builtin name, and the member names of the extend
-// and of every interface named like its interface (whose default body a call may run). Prelude
-// extends get no entry: a prelude item is visible to every item outside the prelude, and inside the
-// prelude the common names (`fmt`, `eq`, `hash`) would merge most of it into one component (940 of
-// 1,832 items where the largest is 336 without them).
+// Collects sorted `(name_hash << 32 | extend_item)` entries for non-prelude builtin extends.
+// Prelude extends are omitted because prelude items are already visible outside the prelude and
+// common names (`fmt`, `eq`, `hash`) would collapse prelude SCCs into one giant component.
 fn builtin_names(p: &loader::Package, sch: &mut loader::ItemSched) {
     let n = p.idx().items.len();
     let names = &mut sch.bnames;
@@ -759,13 +684,9 @@ fn builtin_names(p: &loader::Package, sch: &mut loader::ItemSched) {
     names.sort();
 }
 
-/// The builtin dispatch edges of module `m` for the schedule graph. A member of an extend of a
-/// builtin type is reached through a receiver or a qualifier that no resolved reference names
-/// (`x.get()`, `T::load(p)`, `u8::K`), so the type dispatch in `build` has no user to start from:
-/// every item that spells a member access or a qualified type argument by the name of such a member
-/// depends on that extend (`ItemSched.bnames`). The name over-approximates the checker's choice,
-/// which only costs parallelism; the final ranges carry the checker's resolutions instead. Pure over
-/// the module's syntax and the index, so the resolve frontier runs it per task.
+/// Emits conservative dispatch edges for non-prelude builtin-extend member names (pure; runs on the
+/// resolve frontier). Name matching over-approximates dispatch to preserve soundness; `finalize`
+/// replaces these with checker-resolved edges.
 pub(package) fn builtin_edges(p: &loader::Package, m: usize, sps: &Vector<Spans>, out: &mut Vector<u64>) {
     let names = &p.sched.bnames;
     if names.len() == 0 || !p.modules.at(m).has_ast || p.modules.at(m).prelude {
@@ -781,7 +702,6 @@ pub(package) fn builtin_edges(p: &loader::Package, m: usize, sps: &Vector<Spans>
         a.b.nodes.len()
     };
     for x in 0..nm + nb {
-        // The arenas' contiguous prefixes through raw pointers, as `module_edges` reads them.
         let sv = if x < nm {
             &a.nodes
         } else {
@@ -830,7 +750,6 @@ pub(package) fn builtin_edges(p: &loader::Package, m: usize, sps: &Vector<Spans>
         }
         let mut owner = owner_of(p, m as ModuleId, id);
         if owner == NONE {
-            // A node a desugar appended past every item: its span names the item.
             owner = owner_at(p, sps, &mut c, m as u32, nd.span.start);
             if owner == NONE {
                 continue;
@@ -846,8 +765,6 @@ pub(package) fn builtin_edges(p: &loader::Package, m: usize, sps: &Vector<Spans>
     }
 }
 
-// The 32-bit key of member name `s` in `ItemSched.bnames` (equal names share it, and a collision
-// only adds an edge), marking its bit in the prefilter `mask`.
 const fn name_key(mask: &mut u64, s: str) u64 {
     if s.len() != 0 {
         *mask = *mask | 1u64 << mask_bit(s);
@@ -855,18 +772,14 @@ const fn name_key(mask: &mut u64, s: str) u64 {
     return fnv(s) >> 32;
 }
 
-// The prefilter bit of a nonempty name: its first byte and length, which most member names in a
-// module differ from every builtin extend's in, so `builtin_edges` hashes few of them.
 const fn mask_bit(s: str) u64 {
     return s.byte_at(0) as u64 * 7 + s.len() as u64 & 63;
 }
 
-/// Is item `target`'s checked state visible to a check of item `reader`? A static rule over the
-/// schedule graph, so every worker order answers alike: a dependency component (`r`, the
-/// reader's `Reach`) is complete before the reader starts; inside one component the items are
-/// checked in index order; a prelude item is complete before any non-prelude item. Without the
-/// component graph (the language server opens the index but builds no ranges) the readiness
-/// state decides, as the module-order sweep it runs would.
+/// Reports whether `target`'s checked state is visible to `reader`.
+/// Uses a static schedule-graph rule (dependency SCCs, earlier index within the same SCC, prelude
+/// before non-prelude) so results are independent of worker scheduling; falls back to readiness state
+/// when no component graph was built (LSP).
 pub(package) fn visible(p: &loader::Package, reader: loader::ItemId, target: loader::ItemId, r: &mut Reach) bool {
     if target == reader {
         return true;
@@ -887,11 +800,6 @@ pub(package) fn visible(p: &loader::Package, reader: loader::ItemId, target: loa
     return r.has(p, ct as usize);
 }
 
-/// The `by_node` position of the function whose body holds node `node` of module `m`, a body-arena
-/// node or a pinned body's past the declarations (`Ast::past_decls`, an interface owns its members'
-/// defaults); `mod_items[m + 1]` past every body (a node a desugar appended). `body_hi` and `pin_hi` are the largest block ids so far: an
-/// item without such a body repeats the one before it, and the items before the first body repeat 0,
-/// so the owner is the first position at or past the search that owns one.
 pub(package) fn run_slot(p: &loader::Package, m: usize, node: NodeId) usize {
     let a = p.modules.at(m).ast.get_ref();
     let pinned = !Ast::in_body(node);
@@ -913,7 +821,6 @@ pub(package) fn run_slot(p: &loader::Package, m: usize, node: NodeId) usize {
         }
     }
     while lo < end {
-        // A pinned body's id is past the declarations, never 0: the owner raises `pin_hi`.
         let prev = if lo == p.idx().mod_items[m] as usize {
             0
         } else {
@@ -931,7 +838,6 @@ pub(package) fn run_slot(p: &loader::Package, m: usize, node: NodeId) usize {
     return lo;
 }
 
-// The body of function `f` of tree `a` when it lies past the declarations (`Ast::past_decls`), else 0.
 fn pinned_body(a: &Ast, f: NodeId) u32 {
     if a.at_const(f).kind != NodeKind::NODE_FUNCTION {
         return 0;
@@ -940,10 +846,6 @@ fn pinned_body(a: &Ast, f: NodeId) u32 {
     return pick(b != NODE_NONE && a.past_decls(b), b, 0);
 }
 
-/// The item whose own ranges hold node `node` of module `m`: an item node answers itself; a
-/// module-arena node the first item at or after it in node order (members precede their
-/// extend); a body node the function whose body holds it (`run_slot`). ITEM_NONE past every
-/// range (an appended desugar node, an import path).
 pub(package) fn owner_of(p: &loader::Package, m: ModuleId, node: NodeId) loader::ItemId {
     if !p.sched.built || m as usize + 1 >= p.idx().mod_items.len() {
         return loader::ITEM_NONE;
@@ -966,8 +868,6 @@ pub(package) fn owner_of(p: &loader::Package, m: ModuleId, node: NodeId) loader:
     return it;
 }
 
-// The position in node order (`ItemSched.by_node`) of `owner_of`'s item, the module's end past every
-// range.
 fn owner_slot(p: &loader::Package, m: usize, node: NodeId) usize {
     let a = p.modules.at(m).ast.get_ref();
     if Ast::in_body(node) || a.past_decls(node) {
@@ -986,7 +886,6 @@ fn owner_slot(p: &loader::Package, m: usize, node: NodeId) usize {
     return lo;
 }
 
-// The by_node position of item `it` of module `m` (items ascend by node there).
 const fn node_pos(p: &loader::Package, m: usize, it: loader::ItemId) usize {
     let nd = p.idx().items.at(it as usize).node;
     let mut lo = p.idx().mod_items[m] as usize;
@@ -1002,8 +901,6 @@ const fn node_pos(p: &loader::Package, m: usize, it: loader::ItemId) usize {
     return lo;
 }
 
-// The first node of the own range at by_node position `k` of module `m` in its arena: past the item
-// before it (`by_node`, `body_hi` or `pin_hi`), a pinned body's from the declarations' end.
 fn range_start(p: &loader::Package, m: usize, k: usize, arena: u32) u32 {
     let first = k == p.idx().mod_items[m] as usize;
     if arena == STABLE_PINNED {
@@ -1027,8 +924,6 @@ fn range_start(p: &loader::Package, m: usize, k: usize, arena: u32) u32 {
     if !first {
         return p.idx().items.at(p.sched.by_node[k - 1] as usize).node + 1;
     }
-    // Past the reserved slot 0 and the leading imports' nodes, which precede every item's: so the first
-    // item's offsets are the ones it has behind another item.
     let a = p.modules.at(m).ast.get_ref();
     let prog = a.at_const(a.root).as_data.program.items;
     let mut lo: u32 = 1;
@@ -1042,16 +937,12 @@ fn range_start(p: &loader::Package, m: usize, k: usize, arena: u32) u32 {
     return lo;
 }
 
-/// The arena tag of a stable offset (`stable_ref`) of a pinned body's node past the declarations; a
-/// body-arena node's carries NODE_BODY.
+/// Tag bit for a `stable_ref` offset inside a pinned body past `Ast.decl_end` (body arena uses `NODE_BODY`).
 pub(package) const STABLE_PINNED: u32 = 0x80000000;
 
-// The tag of a stable offset of a node of an extend's head (`ext_head`), which no other arena carries.
+// Tag for a `stable_ref` offset inside an extend's header (`ext_head`), distinct from all arena tags.
 const STABLE_HEAD: u32 = NODE_BODY | STABLE_PINNED;
 
-// The last node of extend item `it`'s head (its generics, target and interface: each subtree's root is
-// its last node), NODE_NONE for another item. The head precedes the members' nodes, so `owner_of` gives
-// it to the first member.
 fn ext_head(p: &loader::Package, it: loader::ItemId) NodeId {
     let x = *p.idx().items.at(it as usize);
     if x.kind != loader::ItemKind::IK_EXTEND as u8 {
@@ -1069,8 +960,6 @@ fn ext_head(p: &loader::Package, it: loader::ItemId) NodeId {
     return hi;
 }
 
-// Where the range of the item at position `k` in node order starts in `arena` (`range_start`); a member's
-// module-arena range past its extend's head, which the extend owns (`stable_ref`).
 fn own_start(p: &loader::Package, m: usize, k: usize, arena: u32) u32 {
     let st = range_start(p, m, k, arena);
     if arena != 0 {
@@ -1083,8 +972,6 @@ fn own_start(p: &loader::Package, m: usize, k: usize, arena: u32) u32 {
     return st.max(ext_head(p, ow) + 1);
 }
 
-// The position in node order (`ItemSched.by_node`) of extend item `it`'s first member, whose range holds
-// its head: its members are the items after it in the index, and their nodes the ones before its own.
 const fn ext_first(p: &loader::Package, m: usize, it: loader::ItemId) usize {
     let mut c: usize = 0;
     let me = p.idx().mod_items[m + 1] as usize;
@@ -1094,10 +981,8 @@ const fn ext_first(p: &loader::Package, m: usize, it: loader::ItemId) usize {
     return node_pos(p, m, it) - c;
 }
 
-/// Node `node` of module `m` named so that an item added or removed elsewhere in its module leaves the
-/// name as it is: its owner item (`owner_of`) and its offset in that item's own range of its arena,
-/// tagged with the arena (NODE_BODY, `STABLE_PINNED`); a node of an extend's head by the extend, at its
-/// offset in the first member's range (`STABLE_HEAD`). ITEM_NONE for a node outside every range.
+/// Encodes `(m, node)` as `(owner_item, arena_tagged_offset)` stable across edits elsewhere in `m`.
+/// Returns `(ITEM_NONE, 0)` for nodes outside item ranges; extend headers map to the extend with `STABLE_HEAD`.
 pub(package) fn stable_ref(p: &loader::Package, m: ModuleId, node: NodeId) (loader::ItemId, u32) {
     if !p.sched.built || m as usize + 1 >= p.idx().mod_items.len() || !p.modules.at(m as usize).has_ast {
         return (loader::ITEM_NONE, 0);
@@ -1107,7 +992,6 @@ pub(package) fn stable_ref(p: &loader::Package, m: ModuleId, node: NodeId) (load
         return (loader::ITEM_NONE, 0);
     }
     let it = p.sched.by_node[k];
-    // The extend itself owns its head when it has no member.
     let mut ow = p.idx().items.at(it as usize).owner;
     if ow == loader::ITEM_NONE {
         ow = it;
@@ -1136,8 +1020,7 @@ pub(package) fn stable_ref(p: &loader::Package, m: ModuleId, node: NodeId) (load
     return (it, arena | b - st);
 }
 
-/// The node `stable_ref` named by item `it` and offset `off`, NODE_NONE when the item's range does not
-/// hold it.
+/// Decodes a `(it, off)` pair from `stable_ref` back to a `NodeId`, or `NODE_NONE` if out of range.
 pub(package) fn stable_node(p: &loader::Package, it: loader::ItemId, off: u32) NodeId {
     let m = p.idx().items.at(it as usize).module as usize;
     let arena = off & STABLE_HEAD;
@@ -1156,9 +1039,6 @@ pub(package) fn stable_node(p: &loader::Package, it: loader::ItemId, off: u32) N
     return pick(o == it, n, NODE_NONE);
 }
 
-/// Into `out`, the spelling of node `node` of module `m` that an item added or removed elsewhere in the
-/// module leaves as it is: its owner's name key and its offset (`stable_ref`), in hex. False, with nothing
-/// written, for a node outside every range or before the index exists.
 pub(package) fn stable_name(p: &loader::Package, m: ModuleId, node: NodeId, out: &mut String) bool {
     if !p.sched.built || p.sched.skey.len() != p.idx().items.len() {
         return false;
@@ -1173,14 +1053,12 @@ pub(package) fn stable_name(p: &loader::Package, m: ModuleId, node: NodeId, out:
     return true;
 }
 
-/// The serial path: open, every module's edges in module order, build.
 pub(package) fn build_serial(p: &mut loader::Package) {
     let t0 = plat::now_ns();
     open(p);
     let t1 = plat::now_ns();
     let sps = spans_all(p);
     let t2 = plat::now_ns();
-    // The prelude stage's modules: their edges as it scanned them.
     let mut edges = replace(&mut p.carry.rs_edges, Vector::<u64>::new());
     for m in p.root_module as usize..p.modules.len() {
         module_edges(p, m, &sps, &mut edges, 0);
@@ -1204,7 +1082,6 @@ pub(package) fn build_serial(p: &mut loader::Package) {
     }
 }
 
-/// Every module's declaration spans (the frontier builds them once, before its tasks).
 pub(package) fn spans_all(p: &loader::Package) Vector<Spans> {
     let mut sps = Vector::<Spans>::new();
     for m in 0..p.modules.len() {
@@ -1213,12 +1090,8 @@ pub(package) fn spans_all(p: &loader::Package) Vector<Spans> {
     return sps;
 }
 
-/// Lay the post-typecheck edges (every module's `module_edges` run at the end of its type check,
-/// with the resolutions the checker added; a reference from a body in the body arena tagged `BODY_EDGE`)
-/// out as the final ranges, and the untagged ones, with each type's extends and the ownership edges, as
-/// the shape ranges (`ItemSched.shp_off`). An extend without an interface reaches none of its members:
-/// a reader reaches the ones it names through its own edges, and the emitter's lookups by name are the
-/// cache sections' (`driver::tuc::method_surface`); an interface's conformance reads them all.
+/// Builds final (`fin_*`) and signature-shape (`shp_*`) CSR ranges from post-typecheck edges.
+/// Plain extends do not own shape edges to members (callers name them directly); interface conformances do.
 pub(package) fn build_final(p: &mut loader::Package, edges: &Vector<u64>) {
     let n = p.idx().items.len();
     let mut shp_n: usize = 0;
@@ -1271,8 +1144,6 @@ pub(package) fn build_final(p: &mut loader::Package, edges: &Vector<u64>) {
     p.sched.final_edges = true;
 }
 
-/// LSP unused-item lint fast path: build ONLY `fin_off`/`fin_edges` via O(N + E) counting sort
-/// (no `shp_off`/`shp_edges`, no O(E log E) sort; `edges` already deduplicated per module).
 pub(package) fn build_final_fin_only(p: &mut loader::Package, edges: &Vector<u64>) {
     let n = p.idx().items.len();
     let mut off = Vector::<u32>::new();
@@ -1306,8 +1177,6 @@ pub(package) fn build_final_fin_only(p: &mut loader::Package, edges: &Vector<u64
     p.sched.final_edges = true;
 }
 
-/// Update ONLY module `m`'s `body_hi` entries in `p.sched` after a body-only edit (declarations
-/// unchanged). Avoids rebuilding `PkgIndex` and `ItemSched` across all modules.
 pub(package) fn refresh_body_hi(p: &mut loader::Package, m: usize) {
     if !p.sched.built || m + 1 >= p.idx().mod_items.len() {
         return;
@@ -1329,12 +1198,10 @@ pub(package) fn refresh_body_hi(p: &mut loader::Package, m: usize) {
     }
 }
 
-/// The tag `module_edges` puts on a reference from a body in the body arena when its caller asks.
 pub(package) const BODY_EDGE: u64 = 1u64 << 63;
 
-/// Refine the index after the checks: signature hashes and the final dependency ranges (the
-/// resolutions typecheck added, the engine's dynamic body edges), then publish the dynamic
-/// edge set empty. Batch builds only.
+/// Refines the schedule index after typecheck with final dependency ranges and structural signature hashes.
+/// Sorts `dyn_edges` before merging so CSR row order does not depend on parallel worker timing.
 pub(package) fn finalize(p: &mut loader::Package) {
     if !p.sched.built || p.sched.finalized {
         return;
@@ -1347,8 +1214,6 @@ pub(package) fn finalize(p: &mut loader::Package) {
     for m in 0..p.modules.len() {
         module_edges(p, m, &sps, &mut edges, 0);
     }
-    // A set iterates in an order its insertion history shapes: sort the dynamic edges, so the rows
-    // do not depend on the order the engine recorded them in (worker count and timing).
     let mut dynv = Vector::<u64>::with_capacity(p.sched.dyn_edges.get_ref().len());
     for e in p.sched.dyn_edges.get_ref().iter() {
         dynv.push(*e);
@@ -1364,8 +1229,6 @@ pub(package) fn finalize(p: &mut loader::Package) {
     let mut hashes = Vector::<u64>::new();
     hashes.resize_default(n);
     let mut c = cache_none();
-    // The current module's attributes as `owner << 32 | index`, sorted: an item reads its own
-    // attributes in declaration order from one range instead of scanning them all.
     let mut akeys = Vector::<u64>::new();
     let mut am = p.modules.len();
     for i in 0..n {
@@ -1386,10 +1249,6 @@ pub(package) fn finalize(p: &mut loader::Package) {
     p.sched.hash_ns = plat::now_ns() - t1;
 }
 
-// The signature hash of item `i`: its key, kind, visibility and attributes, then the semantic
-// signature by kind (parameter and return types, generics and bounds, the owner's target and
-// interface, fields and variants, the aliased or constant type). Types hash structurally with
-// nominal declarations spelled as item keys, so neither node ids nor type numbering enter.
 fn sig_hash(p: &loader::Package, sps: &Vector<Spans>, c: &mut Cache, i: usize, akeys: &Vector<u64>) u64 {
     let it = *p.idx().items.at(i);
     let m = it.module as usize;
@@ -1402,7 +1261,6 @@ fn sig_hash(p: &loader::Package, sps: &Vector<Spans>, c: &mut Cache, i: usize, a
     while k < akeys.len() && akeys[k] >> 32 == it.node as u64 {
         let ai = (akeys[k] & 0xFFFFFFFFu64) as u32;
         let at = a.attrs.at(ai as usize);
-        // A constant-expression argument hashes as its value: `arg` is a node id.
         let v = if at.expr {
             a.attr_value_of(ai).v
         } else {
@@ -1458,7 +1316,6 @@ fn sig_hash(p: &loader::Package, sps: &Vector<Spans>, c: &mut Cache, i: usize, a
         h = node_hash(p, sps, c, m, ed.target_type, h, 0);
         h = node_hash(p, sps, c, m, ed.interface_type, h, 0);
     } else if nd.kind == NodeKind::NODE_INTERFACE {
-        // The method requirements: each member's parameter and return types.
         let idf = a.ext(it.node).interface_def;
         h = mix(h, idf.items.len);
         for k in 0..idf.items.len {
@@ -1477,13 +1334,11 @@ fn sig_hash(p: &loader::Package, sps: &Vector<Spans>, c: &mut Cache, i: usize, a
             }
         }
     } else {
-        // Constants, aliases, interfaces: the declaration's own type.
         h = ty_hash(p, sps, c, it.module, a.type_of(it.node), h, 0);
     }
     return h;
 }
 
-// Hash the resolution and type of node `id` (a generic parameter, a bound, a type annotation).
 fn node_hash(p: &loader::Package, sps: &Vector<Spans>, c: &mut Cache, m: usize, id: NodeId, mut h: u64, depth: u32) u64 {
     if id == NODE_NONE {
         return mix(h, 0);
@@ -1499,15 +1354,11 @@ fn node_hash(p: &loader::Package, sps: &Vector<Spans>, c: &mut Cache, m: usize, 
     return ty_hash(p, sps, c, m as ModuleId, a.type_of(id), h, depth);
 }
 
-// The stable identity of declaration node `node` of module `m`: its item key, or for a nested
-// declaration (a generic parameter, a local) the owning item's key with the node's offset inside
-// that item's text.
 fn decl_key(p: &loader::Package, sps: &Vector<Spans>, c: &mut Cache, m: usize, node: NodeId) u64 {
     let it = p.item_of(m as ModuleId, node);
     if it != loader::ITEM_NONE {
         return p.sched.key[it as usize];
     }
-    // Outside the index's spans (`type_hash`): by its node, which a body edit keeps.
     if sps.len() == 0 {
         return mix(fnv(&p.modules.at(m).path), node);
     }
@@ -1523,16 +1374,12 @@ fn decl_key(p: &loader::Package, sps: &Vector<Spans>, c: &mut Cache, m: usize, n
     return mix(p.sched.key[ow as usize], s - c.s);
 }
 
-/// `ty_hash` of type `t` of module `m` with the index's item keys but none of its spans: a declaration
-/// that is no item counts by its module and node.
 pub(package) fn type_hash(p: &loader::Package, m: ModuleId, t: TypeId, h: u64) u64 {
     let sps = Vector::<Spans>::new();
     let mut c = cache_none();
     return ty_hash(p, &sps, &mut c, m, t, h, 0);
 }
 
-// Structural type hash: kind, qualifier, then the payload by kind; nominal types through
-// `decl_key`, instances through their base and arguments, arrays with their length.
 fn ty_hash(p: &loader::Package, sps: &Vector<Spans>, c: &mut Cache, m: ModuleId, t: TypeId, mut h: u64, depth: u32) u64 {
     if t == TYPE_NONE || depth > 32 {
         return mix(h, 0xFF);
@@ -1593,8 +1440,8 @@ fn ty_hash(p: &loader::Package, sps: &Vector<Spans>, c: &mut Cache, m: ModuleId,
     return h;
 }
 
-// Tarjan's algorithm, iterative, over the CSR graph: `comp[i]` is the component of item `i`,
-// components numbered after every component they reference (dependency-first).
+/// Iterative Tarjan SCC condensation over a CSR graph; numbers components dependency-first
+/// (every referenced component receives a lower id than its referrers).
 pub(package) fn condense(n: usize, off: &Vector<u32>, tgt: &Vector<u32>, comp: &mut Vector<u32>) usize {
     let mut index = Vector::<u32>::new();
     index.resize_default(n);
@@ -1605,7 +1452,7 @@ pub(package) fn condense(n: usize, off: &Vector<u32>, tgt: &Vector<u32>, comp: &
     comp.clear();
     comp.resize_default(n);
     let mut stack = Vector::<u32>::new();
-    let mut work = Vector::<u32>::new(); // (node, next edge) pairs
+    let mut work = Vector::<u32>::new();
     let mut next: u32 = 1;
     let mut ncomp: usize = 0;
     for root in 0..n {
@@ -1665,8 +1512,6 @@ pub(package) fn condense(n: usize, off: &Vector<u32>, tgt: &Vector<u32>, comp: &
     return ncomp;
 }
 
-/// A digest of the index (keys, hashes, precheck and final edges, components, states) for the
-/// serial/parallel identity gate.
 pub(package) const fn digest(p: &loader::Package) u64 {
     let s = &p.sched;
     let mut h = FNV_OFF;
@@ -1682,7 +1527,6 @@ pub(package) const fn digest(p: &loader::Package) u64 {
     return mix(mix(h, s.pre_edges.len() as u64), s.fin_edges.len() as u64);
 }
 
-/// Add `ns` to module `m`'s per-module cost row `k` (0 = emission seed, 1 = always-panics).
 pub(package) fn mod_cost(p: &mut loader::Package, m: usize, k: usize, ns: u64) {
     let want = 2 * p.modules.len();
     if p.icost_mod.len() < want {
@@ -1691,16 +1535,11 @@ pub(package) fn mod_cost(p: &mut loader::Package, m: usize, k: usize, ns: u64) {
     p.icost_mod.set(2 * m + k, p.icost_mod[2 * m + k] + ns);
 }
 
-// A list schedule of `n` jobs over `p` workers: the earliest-free worker takes the earliest-ready
-// job (a job is ready once every dependency finished), first-come order among ties. `cost` is
-// per job; `dep_off`/`deps` the CSR dependency lists. Returns the makespan.
 fn makespan(n: usize, p: usize, cost: &Vector<u64>, dep_off: &Vector<u32>, deps: &Vector<u32>, task_ns: u64) u64 {
     let mut w = Width { max: 0, sum: 0, picks: 0 };
     return makespan_w(n, p, cost, dep_off, deps, task_ns, &mut w);
 }
 
-/// The ready-job width a schedule saw: the largest and the average count of ready jobs at the
-/// moments a worker picked one.
 pub(package) struct Width {
     pub(package) max: u64,
     pub(package) sum: u64,
@@ -1717,7 +1556,6 @@ fn makespan_w(
     wd: &mut Width,
 ) u64 {
     assert(n < 1usize << 20, "the ready heap packs a job id into 20 bits");
-    // Dependents (reverse CSR) and the pending-dependency counts.
     let mut redges = Vector::<u64>::with_capacity(deps.len());
     let mut pending = Vector::<u32>::with_capacity(n);
     for j in 0..n {
@@ -1729,7 +1567,6 @@ fn makespan_w(
     let mut rev_off = Vector::<u32>::new();
     let mut rev = Vector::<u32>::new();
     csr(n, &redges, &mut rev_off, &mut rev);
-    // The ready heap (time << 20 | job): min by ready time, then job id.
     let mut heap = Vector::<u64>::new();
     for j in 0..n {
         if pending[j] == 0 {
@@ -1769,7 +1606,6 @@ fn makespan_w(
     return end;
 }
 
-/// Push `v` onto the binary min-heap `h`.
 pub(package) fn heap_push(h: &mut Vector<u64>, v: u64) {
     h.push(v);
     let mut i = h.len() - 1;
@@ -1781,7 +1617,6 @@ pub(package) fn heap_push(h: &mut Vector<u64>, v: u64) {
     }
 }
 
-/// Remove and return the least value of the non-empty binary min-heap `h`.
 pub(package) fn heap_pop(h: &mut Vector<u64>) u64 {
     let top = h[0];
     let last = h[h.len() - 1];
@@ -1816,15 +1651,11 @@ const fn ms(ns: u64) f64 {
     return ns as f64 / 1000000.0;
 }
 
-/// SC_ITEM_STATS: the measurement behind the index's decision gate. The graph, the typecheck
-/// schedule prediction over the measured per-item costs, the dynamic evaluation edges and the
-/// per-body and per-module frontier balances. `task_ns` is the measured cost of one runtime task.
 pub(package) fn report(p: &mut loader::Package, task_ns: u64) {
     finalize(p);
     let s = &p.sched;
     let n = p.idx().items.len();
     let nm = p.modules.len();
-    // Per-item typecheck cost.
     let mut icost = Vector::<u64>::new();
     icost.resize_default(n);
     let mut tc_sum: u64 = 0;
@@ -1843,7 +1674,6 @@ pub(package) fn report(p: &mut loader::Package, task_ns: u64) {
             icost.set(it as usize, icost[it as usize] + ns);
         }
     }
-    // Component costs and dependency lists (edges to lower components).
     let nc = s.ncomp as usize;
     let mut ccost = Vector::<u64>::new();
     ccost.resize_default(nc);
@@ -1964,8 +1794,6 @@ pub(package) fn report(p: &mut loader::Package, task_ns: u64) {
     frontier_line(p, "emission seed (per module only)", &seed, task_ns);
 }
 
-// One frontier's balance: the serial sum, the largest unit, the largest module, and the
-// makespans of independent jobs by module and by unit at 14 workers.
 fn frontier_line(p: &loader::Package, what: str, rec: &Vector<u64>, task_ns: u64) {
     let nm = p.modules.len();
     let mut per_mod = Vector::<u64>::new();
@@ -2013,14 +1841,11 @@ fn frontier_line(p: &loader::Package, what: str, rec: &Vector<u64>, task_ns: u64
     );
 }
 
-// Longest-job-first order for the independent-job schedules.
 const fn sort_longest_first(v: &mut Vector<u64>) {
     v.sort();
     v.reverse();
 }
 
-/// Import-SCC levels into `lvl` (one per SCC): 1 + the highest level among the imported SCCs. With
-/// `lift`, every non-prelude SCC also sits above every prelude SCC.
 pub(package) fn import_levels(p: &loader::Package, lift: bool, lvl: &mut Vector<u32>) {
     let n = p.modules.len();
     let mut nscc: usize = 0;
@@ -2062,9 +1887,6 @@ pub(package) fn import_levels(p: &loader::Package, lift: bool, lvl: &mut Vector<
     }
 }
 
-// The module-level schedule the type check ran before the item scheduler, over the measured
-// module costs: import-SCC levels, the prelude one sequential group at level 0, every
-// non-prelude level after the prelude's; a level takes its slowest group.
 fn module_schedule_ns(p: &loader::Package, mcost: &Vector<u64>) u64 {
     let n = p.modules.len();
     let mut lvl = Vector::<u32>::new();
@@ -2105,8 +1927,6 @@ extend Reach {
         return Reach { seen: Vector::<u64>::new(), touched: Vector::<u32>::new(), low: 0, src: NONE };
     }
 
-    /// Read as a check of component `c`. A component's items are checked in one job, so the
-    /// dependencies found for one item serve the next.
     pub(package) fn of_comp(self: &mut Self, p: &loader::Package, c: u32) {
         if self.src == c {
             return;
@@ -2117,8 +1937,6 @@ extend Reach {
         self.src = c;
     }
 
-    /// Read as a check after every item of module `m`: the module's own components and every
-    /// component they depend on.
     pub(package) fn of_module(self: &mut Self, p: &loader::Package, m: usize) {
         self.reset(p);
         for it in p.idx().mod_items[m] as usize..p.idx().mod_items[m + 1] as usize {
@@ -2128,8 +1946,6 @@ extend Reach {
         }
     }
 
-    /// Does the reader depend on component `c` (or own it)? Marks the dependencies of every seen
-    /// component above `c`, highest first.
     pub(package) fn has(self: &mut Self, p: &loader::Package, c: usize) bool {
         if self.low > c + 1 {
             let top = self.low - 1 >> 6;
@@ -2137,7 +1953,6 @@ extend Reach {
             for j in 0..top - bot + 1 {
                 let k = top - j;
                 let base = k * 64;
-                // The bits of word `k` below `low` and above `c`.
                 let mut below = if self.low - base < 64 {
                     (1u64 << (self.low - base) as u64) - 1
                 } else {
@@ -2176,7 +1991,6 @@ extend Reach {
         self.seen.set(k, self.seen[k] | 1u64 << (c & 63) as u64);
     }
 
-    // Forget the previous reader (clear the words it touched) and size `seen` to the package.
     fn reset(self: &mut Self, p: &loader::Package) {
         for i in 0..self.touched.len() {
             self.seen.set(self.touched[i] as usize, 0);

@@ -1,7 +1,6 @@
-// Semantic queries over a checked session: what a position names, where it is declared and used, the symbols
-// of a file or of the whole analysis, types with their target layout, calls, interface relations, and rename.
-// Each reads the analysis the session holds, through the language server's own queries: none resolves a name
-// or checks a type again. A position is a file path and a byte offset in the text the session analyzed.
+// Semantic query API over checked Compiler API sessions (`api::semantic`).
+// Provides symbol lookup, stable `SymbolKey` resolution, type rendering and layout, hover,
+// references, document/workspace outlines, interface relations, call outgoing sites, and safe rename.
 import api::session as ses;
 import api::errors as *;
 import api::syntax as syn;
@@ -12,18 +11,18 @@ import ast::ast as *;
 import typechecker::render as rnd;
 import ir::layout as lay;
 
-/// A byte range of a file.
+/// Byte range `[start, end)` within `file`.
 pub struct Location {
     pub file: String,
     pub start: u32,
     pub end: u32,
 }
 
-/// What a symbol declares.
+/// Classification of a declared or referenced Super-C symbol.
 @derive(Eq, Format)
 pub enum SymbolKind {
     Function,
-    Method, // a function of an `extend` or an interface
+    Method,
     Struct,
     Union,
     Enum,
@@ -32,20 +31,16 @@ pub enum SymbolKind {
     Interface,
     TypeAlias,
     Const,
-    Static, // a `static mut`
+    Static,
     Param,
     Local,
     GenericParam,
-    Module, // an import
-    Extend, // an `extend` block (an outline entry)
+    Module,
+    Extend,
     Other,
 }
 
-/// The identity of a declaration that survives edits: its module path, its owner (for a method or an
-/// associated constant, the `extend` it is in, spelled as written: `Vector<T, A>` or `String as Writer`; for
-/// a field or a variant, its type's name; else empty), its kind, its name, and its position among the
-/// declarations of the module with the same owner, kind and name (0 for the first). Locals and parameters
-/// have none.
+/// Revision-independent symbol identifier resolved back to a `Symbol` via `resolve`.
 pub struct SymbolKey {
     pub module: String,
     pub owner: String,
@@ -54,7 +49,7 @@ pub struct SymbolKey {
     pub ordinal: u32,
 }
 
-/// A declaration of a checked session.
+/// Borrowed handle to a resolved declaration within a checked `Session`.
 pub struct Symbol<'s> {
     s: &'s ses::Session,
     d: DefId,
@@ -62,7 +57,6 @@ pub struct Symbol<'s> {
 
 extend<'s> Symbol<'s> as Copy {}
 
-// The module index of file `file` in the session's analysis.
 fn module_index(s: &ses::Session, file: str) Result<usize, ApiError> {
     if !s.checked() {
         return Err(ApiError::new(Code::NotChecked, "the session holds no analysis of its current inputs"));
@@ -77,7 +71,6 @@ const fn ast_of(p: &loader::Package, m: u32) &Ast {
     return p.modules[m as usize].ast.get_ref();
 }
 
-// The text of name node `nm` of module `m`.
 fn name_text(p: &loader::Package, m: u32, nm: NodeId) str {
     let sp = ast_of(p, m).at_const(nm).span;
     return p.modules[m as usize].source.as_str().slice(sp.start as usize, sp.end as usize);
@@ -104,12 +97,11 @@ extend<'s> Symbol<'s> {
         return ast_of(self.p(), self.d.module).at_const(self.d.node);
     }
 
-    // The payload the declaration's node keeps outside itself (`ast::Ast::ext`).
     fn node_ext(self: &Self) &'s ast::NodeExt {
         return ast_of(self.p(), self.d.module).ext(self.d.node);
     }
 
-    /// Its name; empty for a declaration without one.
+    /// Return the symbol's source identifier, or empty for anonymous declarations.
     pub fn name(self: &Self) str<'s> {
         let nm = feat::decl_name(ast_of(self.p(), self.d.module), self.d.node);
         if nm == NODE_NONE {
@@ -118,12 +110,11 @@ extend<'s> Symbol<'s> {
         return name_text(self.p(), self.d.module, nm);
     }
 
-    /// What it declares.
+    /// Return the semantic `SymbolKind` of this declaration.
     pub fn kind(self: &Self) SymbolKind {
         let p = self.p();
         let n = self.node();
         let it = p.item_of(self.d.module, self.d.node);
-        // A function the item index does not hold is an interface member.
         let method = it == loader::ITEM_NONE || p.idx().items[it as usize].kind == loader::ItemKind::IK_METHOD as u8;
         return switch n.kind {
             NODE_FUNCTION => if method {
@@ -154,13 +145,12 @@ extend<'s> Symbol<'s> {
         };
     }
 
-    /// The path of the module that declares it.
+    /// Return the `::`-separated path of the module declaring this symbol.
     pub const fn module_path(self: &Self) str<'s> {
         return self.p().modules[self.d.module as usize].path.as_str();
     }
 
-    /// Where it is declared: its name, else the whole declaration. None for a declaration of a generated
-    /// module (the build constants).
+    /// Return the declaration name span, or `None` if the declaring module has no backing file path.
     pub fn location(self: &Self) Option<Location> {
         let p = self.p();
         if p.modules[self.d.module as usize].file.len() == 0 {
@@ -178,17 +168,17 @@ extend<'s> Symbol<'s> {
         return Some(Location { file: p.modules[self.d.module as usize].file.clone(), start: sp.start, end: sp.end });
     }
 
-    /// Its declaration's head as written: a function up to its body, a type up to its generic parameters.
+    /// Return the formatted declaration signature string.
     pub fn signature(self: &Self) String {
         return feat::decl_signature(self.p(), self.d);
     }
 
-    /// The comment block written directly above it, comment markers removed.
+    /// Return the extracted documentation comment text attached to this declaration.
     pub fn doc(self: &Self) String {
         return feat::decl_doc(self.p(), self.d);
     }
 
-    /// Its stable identity; None for a local, a parameter or a generic parameter.
+    /// Construct a stable `SymbolKey`, or `None` for locals, parameters, modules, extends, and other non-addressable items.
     pub fn key(self: &Self) Option<SymbolKey> {
         let k = self.kind();
         if k == SymbolKind::Local || k == SymbolKind::Param || k == SymbolKind::GenericParam || k == SymbolKind::Module || k == SymbolKind::Extend || k == SymbolKind::Other {
@@ -220,8 +210,6 @@ extend<'s> Symbol<'s> {
     }
 }
 
-// The owner part of the key of `d`: the `extend` of a method or an associated constant, as written, or the
-// type of a field or a variant.
 fn owner_text(p: &loader::Package, d: DefId) String {
     let it = p.item_of(d.module, d.node);
     let a = ast_of(p, d.module);
@@ -248,7 +236,6 @@ fn owner_text(p: &loader::Package, d: DefId) String {
     if k != NodeKind::NODE_FIELD && k != NodeKind::NODE_VARIANT {
         return String::new();
     }
-    // The aggregate whose members hold it.
     let lo = p.idx().mod_items[d.module as usize];
     let hi = p.idx().mod_items[d.module as usize + 1];
     for j in lo..hi {
@@ -266,12 +253,11 @@ fn owner_text(p: &loader::Package, d: DefId) String {
     return String::new();
 }
 
-/// The key of declaration `d` of the session's analysis (`Symbol::key`). Not part of the API.
 pub(package) fn key_of(s: &ses::Session, d: DefId) Option<SymbolKey> {
     return Symbol { s: s, d: d }.key();
 }
 
-/// The declaration `key` names in the session's analysis, or None.
+/// Resolve a `SymbolKey` back to a `Symbol` in checked session `s`, or `None` if absent or unchecked.
 pub fn resolve<'s>(s: &'s ses::Session, key: &SymbolKey) Option<Symbol<'s>> {
     if !s.checked() {
         return None;
@@ -288,7 +274,6 @@ pub fn resolve<'s>(s: &'s ses::Session, key: &SymbolKey) Option<Symbol<'s>> {
         let node = p.idx().items[j as usize].node;
         let sy = Symbol { s: s, d: DefId { module: m as ModuleId, node: node } };
         if key.kind == SymbolKind::Field || key.kind == SymbolKind::Variant {
-            // A member: its type by name, then the member by name.
             let n = a.at_const(node);
             if (n.kind == NodeKind::NODE_STRUCT || n.kind == NodeKind::NODE_ENUM) && sy.name() == key.owner.as_str() {
                 let ms = a.ext(node).aggregate.members;
@@ -315,8 +300,8 @@ pub fn resolve<'s>(s: &'s ses::Session, key: &SymbolKey) Option<Symbol<'s>> {
     return None;
 }
 
-/// The declaration the name at `off` of `file` refers to, or the declaration whose name is there (an
-/// operator names the method the checker chose for it). None when nothing resolves there.
+/// Return the declared or referenced `Symbol` at byte offset `off` in `file`.
+/// Errors: `NotChecked` if `s` is unchecked, or `InvalidArgument` if `file` is not in the session.
 pub fn symbol_at<'s>(s: &'s ses::Session, file: str, off: u32) Result<Option<Symbol<'s>>, ApiError> {
     let m = module_index(s, file)?;
     let d = feat::target_at(s.package(), m, off);
@@ -326,7 +311,7 @@ pub fn symbol_at<'s>(s: &'s ses::Session, file: str, off: u32) Result<Option<Sym
     return Ok(Some(Symbol { s: s, d: d }));
 }
 
-/// A type of a checked session.
+/// Borrowed handle to a checked compiler type within a `Session`.
 pub struct TypeView<'s> {
     s: &'s ses::Session,
     m: u32,
@@ -334,7 +319,7 @@ pub struct TypeView<'s> {
 }
 
 extend<'s> TypeView<'s> {
-    /// The type as the compiler spells it in a diagnostic (`Vector<i32>`, `&mut String`).
+    /// Render the type in Super-C source syntax.
     pub fn display(self: &Self) String {
         let p = self.s.package();
         let mut out = String::new();
@@ -342,8 +327,7 @@ extend<'s> TypeView<'s> {
         return out;
     }
 
-    /// Its size and alignment in bytes on the session's target; None for a type without a layout (an
-    /// unbound generic parameter, `void`).
+    /// Return `(size, align)` in bytes for the session's target, or `None` for unsized/generic/error types.
     pub fn layout(self: &Self) Option<(u64, u64)> {
         let mut svc = lay::Svc::new(self.s.package());
         let l = svc.layout(self.m as ModuleId, self.t);
@@ -354,8 +338,8 @@ extend<'s> TypeView<'s> {
     }
 }
 
-/// The type of the expression at `off` of `file`, or of the binding, parameter or field whose name is there;
-/// None where the analysis has none.
+/// Return the inferred or declared type at byte offset `off` in `file`.
+/// Errors: `NotChecked` if `s` is unchecked, or `InvalidArgument` if `file` is not in the session.
 pub fn type_at<'s>(s: &'s ses::Session, file: str, off: u32) Result<Option<TypeView<'s>>, ApiError> {
     let m = module_index(s, file)?;
     let p = s.package();
@@ -369,7 +353,6 @@ pub fn type_at<'s>(s: &'s ses::Session, file: str, off: u32) Result<Option<TypeV
         t = a.type_of(id);
     }
     if t == TYPE_NONE {
-        // A declaration's name: the type it is written with, else its initializer's.
         let d = feat::def_at(p, m, off);
         if d.node != NODE_NONE && d.module as usize == m {
             let n = a.at_const(d.node);
@@ -393,8 +376,8 @@ pub fn type_at<'s>(s: &'s ses::Session, file: str, off: u32) Result<Option<TypeV
     return Ok(Some(TypeView { s: s, m: m as u32, t: t }));
 }
 
-/// The type of the expression whose range in `file` is exactly `[start, end)` (a syntax node's range); None
-/// where the analysis has none.
+/// Return the type of the AST node spanning exactly `[start, end)` in `file`, if any.
+/// Errors: `NotChecked` if `s` is unchecked, or `InvalidArgument` if `file` is not in the session.
 pub fn type_of_range<'s>(s: &'s ses::Session, file: str, start: u32, end: u32) Result<Option<TypeView<'s>>, ApiError> {
     let m = module_index(s, file)?;
     let a = ast_of(s.package(), m as u32);
@@ -409,16 +392,15 @@ pub fn type_of_range<'s>(s: &'s ses::Session, file: str, start: u32, end: u32) R
     return Ok(None);
 }
 
-/// The text an editor shows for `off` of `file` (Markdown: the type, the declaration's head, its
-/// documentation); None where there is none.
+/// Return formatted hover Markdown (signature, type, and docs) at byte offset `off` in `file`.
+/// Errors: `NotChecked` if `s` is unchecked, or `InvalidArgument` if `file` is not in the session.
 pub fn hover(s: &ses::Session, file: str, off: u32) Result<Option<String>, ApiError> {
     let m = module_index(s, file)?;
     return Ok(feat::hover(s.package(), m, off));
 }
 
-/// Every reference to the declaration at `off` of `file`, by file then position; `include_decl` adds the
-/// declaration's own name. Empty where nothing resolves. Parses back the bodies the search reads. `Limit`
-/// past `opts.result_limit` bytes of results.
+/// Return sorted reference locations for the symbol at `off` in `file` (hydrating closed bodies as needed).
+/// Errors: `NotChecked`, `InvalidArgument`, or `Limit` if `opts.result_limit` is exceeded.
 pub fn references_at(s: &mut ses::Session, file: str, off: u32, include_decl: bool, opts: &ses::RequestOptions) Result<
     Vector<Location>,
     ApiError
@@ -428,7 +410,8 @@ pub fn references_at(s: &mut ses::Session, file: str, off: u32, include_decl: bo
     return refs_of(s, d, include_decl, opts);
 }
 
-/// `references_at` for the declaration `key` names; `InvalidArgument` when it names none.
+/// Return sorted reference locations for `key` (hydrating closed bodies as needed).
+/// Errors: `NotChecked`, `InvalidArgument` if `key` does not resolve, or `Limit`.
 pub fn references_to(s: &mut ses::Session, key: &SymbolKey, include_decl: bool, opts: &ses::RequestOptions) Result<
     Vector<Location>,
     ApiError
@@ -478,8 +461,7 @@ const fn loc_cmp(x: &Location, y: &Location) i32 {
     return x.end.cmp(&y.end);
 }
 
-/// One declaration of a file, as an outline: its name, kind, whole range, name range, and the index of
-/// the entry it is nested in (-1 at the top).
+/// Flat document-outline entry whose `parent` indexes its enclosing entry (`-1` for top-level).
 pub struct OutlineEntry {
     pub name: String,
     pub kind: SymbolKind,
@@ -489,7 +471,6 @@ pub struct OutlineEntry {
     pub parent: i32,
 }
 
-// The symbol kind of an LSP SymbolKind number.
 const fn lsp_kind(k: i32) SymbolKind {
     return switch k {
         2 => Module,
@@ -509,7 +490,8 @@ const fn lsp_kind(k: i32) SymbolKind {
     };
 }
 
-/// The declarations of `file`, in text order, nested as written.
+/// Return the hierarchical symbol outline of `file`.
+/// Errors: `NotChecked` if `s` is unchecked, or `InvalidArgument` if `file` is not in the session.
 pub fn outline(s: &ses::Session, file: str) Result<Vector<OutlineEntry>, ApiError> {
     let m = module_index(s, file)?;
     let syms = feat::document_symbols(s.package(), m, true);
@@ -530,8 +512,8 @@ pub fn outline(s: &ses::Session, file: str) Result<Vector<OutlineEntry>, ApiErro
     return Ok(out);
 }
 
-/// The declarations of every analyzed module outside std whose name holds the letters of `query` in order
-/// (empty: all), at most `limit`.
+/// Search non-std project modules for up to `limit` symbols matching `query`.
+/// Errors: `NotChecked` if `s` is unchecked.
 pub fn find_symbols(s: &ses::Session, query: str, limit: usize) Result<Vector<Location>, ApiError> {
     if !s.checked() {
         return Err(ApiError::new(Code::NotChecked, "the session holds no analysis of its current inputs"));
@@ -552,28 +534,28 @@ pub fn find_symbols(s: &ses::Session, query: str, limit: usize) Result<Vector<Lo
     return Ok(out);
 }
 
-/// The implementations of the interface, interface method or type at `off` of `file`: the conformances of an
-/// interface, the methods that implement an interface method.
+/// Return implementation/conformance locations for the interface or method at `off` in `file`.
+/// Errors: `NotChecked` if `s` is unchecked, or `InvalidArgument` if `file` is not in the session.
 pub fn implementations(s: &ses::Session, file: str, off: u32) Result<Vector<Location>, ApiError> {
     let m = module_index(s, file)?;
     let ls = feat::implementations(s.package(), m, off);
     return Ok(locs_of(s.package(), &ls));
 }
 
-/// The interfaces `sym` (a type) conforms to with `up`, or the types that conform to `sym` (an interface)
-/// without it.
+/// Return related `extend` declarations for `sym` (interfaces implemented when `up`, implementors otherwise).
 pub fn relations(sym: Symbol, up: bool) Vector<Location> {
     let ls = feat::extend_relations(sym.p(), sym.d, up);
     return locs_of(sym.p(), &ls);
 }
 
-/// A call inside a function body: the function it calls and the call's range.
+/// Resolved outgoing call site inside a function body.
 pub struct Call<'s> {
     pub callee: Symbol<'s>,
     pub range: syn::TextRange,
 }
 
-/// The calls the function around `off` of `file` makes, in text order; empty outside a function body.
+/// Return all direct calls made by the function enclosing byte offset `off` in `file`.
+/// Errors: `NotChecked` if `s` is unchecked, or `InvalidArgument` if `file` is not in the session.
 pub fn calls_from<'s>(s: &'s ses::Session, file: str, off: u32) Result<Vector<Call<'s>>, ApiError> {
     let m = module_index(s, file)?;
     let p = s.package();
@@ -594,8 +576,8 @@ pub fn calls_from<'s>(s: &'s ses::Session, file: str, off: u32) Result<Vector<Ca
     return Ok(out);
 }
 
-/// The names visible at `off` of `file`: locals, parameters, items of the module and of its imports, and the
-/// prelude's.
+/// Return identifier names visible in scope at byte offset `off` in `file`.
+/// Errors: `NotChecked` if `s` is unchecked, or `InvalidArgument` if `file` is not in the session.
 pub fn visible_names(s: &ses::Session, file: str, off: u32) Result<Vector<String>, ApiError> {
     let m = module_index(s, file)?;
     let items = feat::complete_general(s.package(), m, off);
@@ -606,10 +588,8 @@ pub fn visible_names(s: &ses::Session, file: str, off: u32) Result<Vector<String
     return Ok(out);
 }
 
-/// The edit that renames the declaration at `off` of `file`, its interface relations (an interface method
-/// and every method that implements it) and every reference to them, to `new_name`. `InvalidArgument` for
-/// a name that is not an identifier or a declaration outside the project (std); `SemanticFailed` with the
-/// reason when the new name would clash.
+/// Compute a validated `WorkspaceEdit` renaming the project symbol at `off` in `file` to `new_name`.
+/// Errors: `NotChecked`, `InvalidArgument` (bad identifier, non-project symbol), or `SemanticFailed` on name conflict.
 pub fn rename(s: &mut ses::Session, file: str, off: u32, new_name: str) Result<syn::WorkspaceEdit, ApiError> {
     let m = module_index(s, file)?;
     if !feat::valid_ident(new_name) {

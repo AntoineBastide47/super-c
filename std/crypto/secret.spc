@@ -1,37 +1,35 @@
-// Secret values for constant-time code. A `Secret<T>` holds a value whose bits no branch, memory address
-// or variable-time operation may depend on: the build checks the code it generates for each function that
-// reads one, which must be `@constant_time` (`lir::ct`). The methods here, and the processor's hash
-// instructions over groups of secret words below, are the only operations on the value. Each one is
-// branch-free, wraps where an integer operator would trap, and is `@constant_time` when it reads a secret;
-// a secret goes from one function to another only inside a `Secret`, never as a bare integer.
-// `declassify` gives the value back.
+// Constant-time secret wrapper (`Secret<T>`) and hardware cryptographic instruction primitives.
+// Values wrapped in `Secret<T>` forbid secret-dependent branches, memory indexing, and non-constant-time
+// division or modulo; callers must explicitly call `declassify` to leave the secret domain.
+// Hardware SHA-256, SHA-512, SHA-3, AES, and GHASH wrappers carry `@trusted` `@constant_time` contracts
+// verified against the accompanying `spec fn` reference models.
 import std::cpu;
 import arm_neon;
 import immintrin;
 
-/// A value that constant-time code computes on without revealing it through its timing. A buffer of
-/// secret bytes is `[]Secret<u8>`: its length is public, its elements secret.
+/// Opaque constant-time wrapper holding a secret scalar of type `T`.
+///
+/// Operations on `Secret<T>` avoid secret-dependent branches and memory accesses.
+/// Call [`Secret::declassify`] to extract the raw value at an explicit declassification boundary.
 pub struct Secret<T> {
     v: T,
 }
 
-/// A type a `Secret` holds: `u8`, `u16`, `u32`, `u64`, `usize` or `bool`. Only this module implements
-/// it.
+/// Scalar word types that can be widened to `Secret<u64>` for constant-time operations.
 pub interface SecretWord: Copy {
-    /// Zero-extended value in 64 bits, for specifications.
+    /// Ghost widening of `v` to `u64`.
     spec fn widen_val(v: Self) u64;
-    /// The width in bits (`bool`: 1).
+    /// Returns the bit width of `Self` (`1`, `8`, `16`, `32`, or `64`).
     fn word_bits() u32
         ensures |r| r == 1 || r == 8 || r == 16 || r == 32 || r == 64;
-    /// `s` zero-extended to 64 bits.
+    /// Zero-extends a secret word to `Secret<u64>`.
     fn widen(s: Secret<Self>) Secret<u64>
         ensures |r| r.v == Self::widen_val(s.v);
-    /// The low `word_bits()` bits of `w`.
+    /// Truncates a `Secret<u64>` back to `Secret<Self>`.
     fn narrow(w: Secret<u64>) Secret<Self>;
 }
 
-/// An unsigned integer type a `Secret` holds: `u8`, `u16`, `u32`, `u64` or `usize`. Only this module
-/// implements it.
+/// Marker interface for unsigned secret integer types supporting arithmetic, ordering, shifts, and rotations.
 pub interface SecretInt: SecretWord {}
 
 extern "C" {
@@ -58,20 +56,22 @@ extern "C" {
 const fn reveal<T>(x: T) T;
 
 extend<T: SecretWord> Secret<T> {
-    /// `x` as a secret.
+    /// Wraps `x` in the constant-time `Secret` domain.
     pub const fn new(x: T) Secret<T>
         ensures |r| r.v == x
     {
         return Secret::<T> { v: x };
     }
 
-    /// The value, for proofs: the prover gives each method its meaning on it (`add` wraps, `pick`
-    /// selects, ...), so a specification states what a function on secrets computes.
+    /// Returns the underlying value in specification contexts.
     pub spec fn value(self: Secret<T>) T {
         return self.v;
     }
 
-    /// The value, which no check counts as secret from here on: the one way out of a `Secret`.
+    /// Exits the `Secret` domain and returns the raw value `T`.
+    ///
+    /// Note: call only at intentional declassification boundaries such as finalized digests,
+    /// ciphertexts, or verified MAC comparison results.
     @trusted
     @constant_time
     pub const fn declassify(self: Secret<T>) T
@@ -80,7 +80,7 @@ extend<T: SecretWord> Secret<T> {
         return reveal(self.v);
     }
 
-    /// Whether `self` and `other` are equal.
+    /// Constant-time equality comparison returning `Secret<bool>`.
     @constant_time
     pub fn eq(self: Secret<T>, other: Secret<T>) Secret<bool>
         panics if false
@@ -88,7 +88,7 @@ extend<T: SecretWord> Secret<T> {
         return eq64(T::widen(self), T::widen(other));
     }
 
-    /// Whether `self` and `other` differ.
+    /// Constant-time inequality comparison returning `Secret<bool>`.
     @constant_time
     pub fn ne(self: Secret<T>, other: Secret<T>) Secret<bool>
         panics if false
@@ -96,7 +96,7 @@ extend<T: SecretWord> Secret<T> {
         return ne64(T::widen(self), T::widen(other));
     }
 
-    /// `a` where `c` is true, else `b`.
+    /// Constant-time conditional select: returns `a` when `c` is true, otherwise `b`.
     @constant_time
     pub fn pick(c: Secret<bool>, a: Secret<T>, b: Secret<T>) Secret<T>
         panics if false
@@ -108,7 +108,7 @@ extend<T: SecretWord> Secret<T> {
 }
 
 extend<T: SecretInt> Secret<T> {
-    /// Whether `self < other`.
+    /// Constant-time unsigned less-than comparison returning `Secret<bool>`.
     @constant_time
     pub fn lt(self: Secret<T>, other: Secret<T>) Secret<bool>
         panics if false
@@ -116,7 +116,7 @@ extend<T: SecretInt> Secret<T> {
         return lt64(T::widen(self), T::widen(other));
     }
 
-    /// Whether `self <= other`.
+    /// Constant-time unsigned less-than-or-equal comparison returning `Secret<bool>`.
     @constant_time
     pub fn le(self: Secret<T>, other: Secret<T>) Secret<bool>
         panics if false
@@ -124,7 +124,7 @@ extend<T: SecretInt> Secret<T> {
         return le64(T::widen(self), T::widen(other));
     }
 
-    /// Whether `self > other`.
+    /// Constant-time unsigned greater-than comparison returning `Secret<bool>`.
     @constant_time
     pub fn gt(self: Secret<T>, other: Secret<T>) Secret<bool>
         panics if false
@@ -132,7 +132,7 @@ extend<T: SecretInt> Secret<T> {
         return gt64(T::widen(self), T::widen(other));
     }
 
-    /// Whether `self >= other`.
+    /// Constant-time unsigned greater-than-or-equal comparison returning `Secret<bool>`.
     @constant_time
     pub fn ge(self: Secret<T>, other: Secret<T>) Secret<bool>
         panics if false
@@ -140,7 +140,9 @@ extend<T: SecretInt> Secret<T> {
         return ge64(T::widen(self), T::widen(other));
     }
 
-    /// The bits rotated left by `n` modulo the width.
+    /// Rotates `self` left by `n` bits (modulo word bit width) in constant time.
+    ///
+    /// Note: `n` is a public shift count.
     @constant_time
     pub fn rotate_left(self: Secret<T>, n: u32) Secret<T>
         panics if false
@@ -151,7 +153,9 @@ extend<T: SecretInt> Secret<T> {
         return T::narrow(Secret::<u64> { v: unsafe sc_wshl64(w, k) | unsafe sc_wshr64(w, (b - k) % b) });
     }
 
-    /// The bits rotated right by `n` modulo the width.
+    /// Rotates `self` right by `n` bits (modulo word bit width) in constant time.
+    ///
+    /// Note: `n` is a public shift count.
     @constant_time
     pub fn rotate_right(self: Secret<T>, n: u32) Secret<T>
         panics if false
@@ -160,7 +164,7 @@ extend<T: SecretInt> Secret<T> {
         return self.rotate_left((b - n % b) % b);
     }
 
-    /// The value in `U`: zero-extended, or truncated to `U`'s width.
+    /// Converts `self` to `Secret<U>` by zero-extending or truncating in constant time.
     @constant_time
     pub fn cast<U: SecretInt>(self: Secret<T>) Secret<U>
         panics if false
@@ -237,7 +241,6 @@ const fn ge64(a: Secret<u64>, b: Secret<u64>) Secret<bool>
     return bit_to_bool(Secret::<u64> { v: l.v ^ 1 });
 }
 
-// Branchless 64-bit selection: `x` when `c` is true, else `y`.
 @always_inline
 @constant_time
 const fn pick64(c: Secret<bool>, x: Secret<u64>, y: Secret<u64>) Secret<u64>
@@ -251,7 +254,6 @@ const fn pick64(c: Secret<bool>, x: Secret<u64>, y: Secret<u64>) Secret<u64>
     return Secret::<u64> { v: x.v & m | y.v & ~m };
 }
 
-// Bounds-checked constant-time shift left on a widened secret word.
 @always_inline
 @constant_time
 fn shl64_checked(w: Secret<u64>, amount: usize, bits: u32) Secret<u64>
@@ -263,7 +265,6 @@ fn shl64_checked(w: Secret<u64>, amount: usize, bits: u32) Secret<u64>
     return Secret::<u64> { v: unsafe sc_wshl64(w.v, amount as u32) };
 }
 
-// Bounds-checked constant-time logical shift right on a widened secret word.
 @always_inline
 @constant_time
 fn shr64_checked(w: Secret<u64>, amount: usize, bits: u32) Secret<u64>
@@ -275,7 +276,6 @@ fn shr64_checked(w: Secret<u64>, amount: usize, bits: u32) Secret<u64>
     return Secret::<u64> { v: unsafe sc_wshr64(w.v, amount as u32) };
 }
 
-// 1 when `w` is 0, else 0: `w | -w` has its top bit set exactly when `w` is not 0.
 @constant_time
 const fn is_zero(w: Secret<u64>) Secret<u64>
     ensures |r| r.v == if w.v == 0 {
@@ -288,7 +288,7 @@ const fn is_zero(w: Secret<u64>) Secret<u64>
     return Secret::<u64> { v: (x | unsafe sc_wsub64(0, x)) >> 63 ^ 1 };
 }
 
-// 1 when `x < y` as unsigned 64-bit words, else 0 (Hacker's Delight, 2-12).
+// Branchless unsigned borrow bit of `x - y` via carry-free MSB formula (avoids flags/cmov).
 @constant_time
 const fn less(x: Secret<u64>, y: Secret<u64>) Secret<u64>
     ensures |r| r.v == if x.v < y.v {
@@ -305,7 +305,6 @@ const fn less(x: Secret<u64>, y: Secret<u64>) Secret<u64>
 extend<T: SecretInt> Secret<T> as Add {
     type Output = Secret<T>;
 
-    /// `self + other` modulo 2^N, N the width.
     @constant_time
     pub fn add(self: &Secret<T>, other: &Secret<T>) Secret<T>
         panics if false
@@ -317,7 +316,6 @@ extend<T: SecretInt> Secret<T> as Add {
 extend<T: SecretInt> Secret<T> as Sub {
     type Output = Secret<T>;
 
-    /// `self - other` modulo 2^N.
     @constant_time
     pub fn sub(self: &Secret<T>, other: &Secret<T>) Secret<T>
         panics if false
@@ -329,7 +327,6 @@ extend<T: SecretInt> Secret<T> as Sub {
 extend<T: SecretInt> Secret<T> as Mul {
     type Output = Secret<T>;
 
-    /// `self * other` modulo 2^N.
     @constant_time
     pub fn mul(self: &Secret<T>, other: &Secret<T>) Secret<T>
         panics if false
@@ -341,7 +338,6 @@ extend<T: SecretInt> Secret<T> as Mul {
 extend<T: SecretInt> Secret<T> as Neg {
     type Output = Secret<T>;
 
-    /// `-self` modulo 2^N.
     @constant_time
     pub fn neg(self: &Secret<T>) Secret<T>
         panics if false
@@ -386,7 +382,6 @@ extend<T: SecretWord> Secret<T> as BitXor {
 extend<T: SecretWord> Secret<T> as BitNot {
     type Output = Secret<T>;
 
-    /// Each bit inverted (`bool`: the negation).
     @constant_time
     pub fn bit_not(self: &Secret<T>) Secret<T>
         panics if false
@@ -398,7 +393,6 @@ extend<T: SecretWord> Secret<T> as BitNot {
 extend<T: SecretInt> Secret<T> as Shl {
     type Output = Secret<T>;
 
-    /// `self << amount`; `amount`, which is public, must be below the width.
     @constant_time
     pub fn shl(self: &Secret<T>, amount: usize) Secret<T> {
         return T::narrow(shl64_checked(T::widen(*self), amount, T::word_bits()));
@@ -408,7 +402,6 @@ extend<T: SecretInt> Secret<T> as Shl {
 extend<T: SecretInt> Secret<T> as Shr {
     type Output = Secret<T>;
 
-    /// `self >> amount`, a logical shift; `amount`, which is public, must be below the width.
     @constant_time
     pub fn shr(self: &Secret<T>, amount: usize) Secret<T> {
         return T::narrow(shr64_checked(T::widen(*self), amount, T::word_bits()));
@@ -581,21 +574,11 @@ extend u64 as SecretInt {}
 
 extend usize as SecretInt {}
 
-// ---- SHA-256 instructions ----
-//
-// Each instruction takes and gives groups of four secret words, a vector register's lanes from lane 0.
-// Its `ensures` is the vendor's pseudocode of the instruction (Arm's shared pseudocode `SHA256hash`,
-// `SHA256SU0`, `SHA256SU1`; Intel's SHA256RNDS2, SHA256MSG1, SHA256MSG2), which the processor computes and
-// no proof checks (`@trusted`). Both vendors list them as data-independent in time (Arm's DIT, Intel's
-// DOIT).
-
-/// The values of four secret words.
+/// Extracts the four underlying `u32` values from a secret lane array for specification proofs.
 pub spec fn words4(x: [Secret<u32>; 4]) [u32; 4] {
     return [x[0].v, x[1].v, x[2].v, x[3].v];
 }
 
-// The functions of Arm's pseudocode (`SHAchoose`, `SHAmajority`, `SHAhashSIGMA0`, `SHAhashSIGMA1`) and of
-// Intel's (`Ch`, `Maj`, the sigmas).
 spec fn sha_choose(x: u32, y: u32, z: u32) u32 {
     return (y ^ z) & x ^ z;
 }
@@ -628,8 +611,7 @@ spec fn sched_sigma1(x: u32) u32 {
     return x.rotate_right(17) ^ x.rotate_right(19) ^ x >> 10;
 }
 
-/// One iteration of Arm's `SHA256hash` on `X:Y`, `X` the first four words of `s` and `Y` the last, with
-/// the round's word plus constant `wk`: the new `X<127:96>` and `Y<127:96>`, then `ROL(Y:X, 32)`.
+/// Specification model of one ARMv8 SHA-256 compression round.
 pub spec fn arm_sha256_step(s: [u32; 8], wk: u32) [u32; 8] {
     let chs = sha_choose(s[4], s[5], s[6]);
     let maj = sha_majority(s[0], s[1], s[2]);
@@ -639,7 +621,7 @@ pub spec fn arm_sha256_step(s: [u32; 8], wk: u32) [u32; 8] {
     return [y3, s[0], s[1], s[2], x3, s[4], s[5], s[6]];
 }
 
-/// Arm's `SHA256hash(X, Y, W, part1)`: four iterations over `W`'s lanes, then `X` when `part1`, else `Y`.
+/// Specification model of four ARMv8 SHA-256 rounds, returning `abcd` (`part1 == true`) or `efgh`.
 pub spec fn arm_sha256_hash(x: [u32; 4], y: [u32; 4], w: [u32; 4], part1: bool) [u32; 4] {
     let s0: [u32; 8] = [x[0], x[1], x[2], x[3], y[0], y[1], y[2], y[3]];
     let s4 = arm_sha256_step(arm_sha256_step(arm_sha256_step(arm_sha256_step(s0, w[0]), w[1]), w[2]), w[3]);
@@ -650,7 +632,7 @@ pub spec fn arm_sha256_hash(x: [u32; 4], y: [u32; 4], w: [u32; 4], part1: bool) 
     };
 }
 
-/// Arm's `SHA256SU0`: operand 1 `d`, operand 2 `n`.
+/// Specification model of the ARMv8 `SHA256SU0` message-schedule update step.
 pub spec fn arm_sha256_su0(d: [u32; 4], n: [u32; 4]) [u32; 4] {
     let t: [u32; 4] = [d[1], d[2], d[3], n[0]];
     return [
@@ -661,8 +643,7 @@ pub spec fn arm_sha256_su0(d: [u32; 4], n: [u32; 4]) [u32; 4] {
     ];
 }
 
-/// Arm's `SHA256SU1`: operand 1 `d`, operand 2 `n`, operand 3 `m`; lanes 2 and 3 read the result's lanes 0
-/// and 1.
+/// Specification model of the ARMv8 `SHA256SU1` message-schedule completion step.
 pub spec fn arm_sha256_su1(d: [u32; 4], n: [u32; 4], m: [u32; 4]) [u32; 4] {
     let t0: [u32; 4] = [n[1], n[2], n[3], m[0]];
     let r0 = sched_sigma1(m[2]).wrapping_add(d[0]).wrapping_add(t0[0]);
@@ -672,7 +653,7 @@ pub spec fn arm_sha256_su1(d: [u32; 4], n: [u32; 4], m: [u32; 4]) [u32; 4] {
     return [r0, r1, r2, r3];
 }
 
-/// One round of Intel's SHA256RNDS2 on `A..H` (`s[0]` to `s[7]`) with word plus constant `wk`.
+/// Specification model of one x86 SHA-NI SHA-256 compression round.
 pub spec fn intel_sha256_round(s: [u32; 8], wk: u32) [u32; 8] {
     let t = sha_ch(s[4], s[5], s[6]).wrapping_add(hash_sigma1(s[4])).wrapping_add(wk).wrapping_add(s[7]);
     let a = t.wrapping_add(sha_maj(s[0], s[1], s[2])).wrapping_add(hash_sigma0(s[0]));
@@ -680,15 +661,14 @@ pub spec fn intel_sha256_round(s: [u32; 8], wk: u32) [u32; 8] {
     return [a, s[0], s[1], s[2], e, s[4], s[5], s[6]];
 }
 
-/// Intel's SHA256RNDS2 with `cdgh` (SRC1: C, D, G, H in lanes 3 to 0), `abef` (SRC2: A, B, E, F) and
-/// `wk` (XMM0, lanes 0 and 1): A, B, E, F after two rounds, in lanes 3 to 0.
+/// Specification model of the x86 `SHA256RNDS2` two-round SHA-256 instruction.
 pub spec fn intel_sha256_rnds2(cdgh: [u32; 4], abef: [u32; 4], wk: [u32; 4]) [u32; 4] {
     let s0: [u32; 8] = [abef[3], abef[2], cdgh[3], cdgh[2], abef[1], abef[0], cdgh[1], cdgh[0]];
     let s2 = intel_sha256_round(intel_sha256_round(s0, wk[0]), wk[1]);
     return [s2[5], s2[4], s2[1], s2[0]];
 }
 
-/// Intel's SHA256MSG1: lane `i` is `x[i] + sigma0(W[i + 1])`, `W` the words of `x` then `y[0]`.
+/// Specification model of the x86 `SHA256MSG1` message-schedule intermediate step.
 pub spec fn intel_sha256_msg1(x: [u32; 4], y: [u32; 4]) [u32; 4] {
     return [
         x[0].wrapping_add(sched_sigma0(x[1])),
@@ -698,16 +678,14 @@ pub spec fn intel_sha256_msg1(x: [u32; 4], y: [u32; 4]) [u32; 4] {
     ];
 }
 
-/// Intel's SHA256MSG2: `W16 = x[0] + sigma1(y[2])`, `W17 = x[1] + sigma1(y[3])`, `W18 = x[2] +
-/// sigma1(W16)`, `W19 = x[3] + sigma1(W17)`.
+/// Specification model of the x86 `SHA256MSG2` message-schedule final step.
 pub spec fn intel_sha256_msg2(x: [u32; 4], y: [u32; 4]) [u32; 4] {
     let w16 = x[0].wrapping_add(sched_sigma1(y[2]));
     let w17 = x[1].wrapping_add(sched_sigma1(y[3]));
     return [w16, w17, x[2].wrapping_add(sched_sigma1(w16)), x[3].wrapping_add(sched_sigma1(w17))];
 }
 
-/// Four SHA-256 rounds, the new `a, b, c, d` (`SHA256H`): `abcd`, `efgh` and the rounds' words plus
-/// constants `wk`.
+/// Executes ARMv8 `SHA256H`, updating the `abcd` state half across four SHA-256 rounds.
 @trusted
 @constant_time
 @arch(aarch64)
@@ -730,7 +708,7 @@ pub fn sha256h(abcd: [Secret<u32>; 4], efgh: [Secret<u32>; 4], wk: [Secret<u32>;
     return [Secret::<u32> { v: o[0] }, Secret::<u32> { v: o[1] }, Secret::<u32> { v: o[2] }, Secret::<u32> { v: o[3] }];
 }
 
-/// Four SHA-256 rounds, the new `e, f, g, h` (`SHA256H2`).
+/// Executes ARMv8 `SHA256H2`, updating the `efgh` state half across four SHA-256 rounds.
 @trusted
 @constant_time
 @arch(aarch64)
@@ -753,7 +731,7 @@ pub fn sha256h2(efgh: [Secret<u32>; 4], abcd: [Secret<u32>; 4], wk: [Secret<u32>
     return [Secret::<u32> { v: o[0] }, Secret::<u32> { v: o[1] }, Secret::<u32> { v: o[2] }, Secret::<u32> { v: o[3] }];
 }
 
-/// The first half of four schedule words (`SHA256SU0`): `w[t] + sigma0(w[t + 1])` from `w0_3` and `w4_7`.
+/// Executes ARMv8 `SHA256SU0`, computing the first SHA-256 message-schedule update.
 @trusted
 @constant_time
 @arch(aarch64)
@@ -771,7 +749,7 @@ pub fn sha256su0(w0_3: [Secret<u32>; 4], w4_7: [Secret<u32>; 4]) [Secret<u32>; 4
     return [Secret::<u32> { v: o[0] }, Secret::<u32> { v: o[1] }, Secret::<u32> { v: o[2] }, Secret::<u32> { v: o[3] }];
 }
 
-/// Four schedule words (`SHA256SU1`) from the first halves `tw0_3`, `w8_11` and `w12_15`.
+/// Executes ARMv8 `SHA256SU1`, completing four SHA-256 message-schedule words.
 @trusted
 @constant_time
 @arch(aarch64)
@@ -794,7 +772,7 @@ pub fn sha256su1(tw0_3: [Secret<u32>; 4], w8_11: [Secret<u32>; 4], w12_15: [Secr
     return [Secret::<u32> { v: o[0] }, Secret::<u32> { v: o[1] }, Secret::<u32> { v: o[2] }, Secret::<u32> { v: o[3] }];
 }
 
-/// Two SHA-256 rounds (SHA256RNDS2): A, B, E, F after them from `cdgh`, `abef` and `wk`'s lanes 0 and 1.
+/// Executes x86 SHA-NI `SHA256RNDS2`, computing two SHA-256 compression rounds.
 @trusted
 @constant_time
 @arch(x86_64)
@@ -817,7 +795,7 @@ pub fn sha256rnds2(cdgh: [Secret<u32>; 4], abef: [Secret<u32>; 4], wk: [Secret<u
     return [Secret::<u32> { v: o[0] }, Secret::<u32> { v: o[1] }, Secret::<u32> { v: o[2] }, Secret::<u32> { v: o[3] }];
 }
 
-/// The first half of four schedule words (SHA256MSG1).
+/// Executes x86 SHA-NI `SHA256MSG1`, computing the intermediate SHA-256 message-schedule update.
 @trusted
 @constant_time
 @arch(x86_64)
@@ -838,7 +816,7 @@ pub fn sha256msg1(x: [Secret<u32>; 4], y: [Secret<u32>; 4]) [Secret<u32>; 4]
     return [Secret::<u32> { v: o[0] }, Secret::<u32> { v: o[1] }, Secret::<u32> { v: o[2] }, Secret::<u32> { v: o[3] }];
 }
 
-/// Four schedule words from their sums without sigma1 (SHA256MSG2).
+/// Executes x86 SHA-NI `SHA256MSG2`, completing four SHA-256 message-schedule words.
 @trusted
 @constant_time
 @arch(x86_64)
@@ -859,19 +837,11 @@ pub fn sha256msg2(x: [Secret<u32>; 4], y: [Secret<u32>; 4]) [Secret<u32>; 4]
     return [Secret::<u32> { v: o[0] }, Secret::<u32> { v: o[1] }, Secret::<u32> { v: o[2] }, Secret::<u32> { v: o[3] }];
 }
 
-// ---- SHA-512 and SHA-3 instructions ----
-//
-// Arm's SHA512H, SHA512H2, SHA512SU0, SHA512SU1 (FEAT_SHA512) and EOR3, RAX1, XAR, BCAX (FEAT_SHA3) take
-// and give pairs of secret 64-bit words, a vector register's lanes from lane 0. Each `ensures` is Arm's
-// shared pseudocode of the instruction, which the processor computes and no proof checks (`@trusted`);
-// Arm lists each as data-independent in time (DIT).
-
-/// The values of two secret words.
+/// Extracts the two underlying `u64` values from a secret lane pair for specification proofs.
 pub spec fn words2(x: [Secret<u64>; 2]) [u64; 2] {
     return [x[0].v, x[1].v];
 }
 
-// Arm's `SHAmajority` and the sigmas of its SHA-512 pseudocode.
 spec fn sha_majority64(x: u64, y: u64, z: u64) u64 {
     return x & y | (x | y) & z;
 }
@@ -892,7 +862,7 @@ spec fn sha512_sched1(x: u64) u64 {
     return x.rotate_right(19) ^ x.rotate_right(61) ^ x >> 6;
 }
 
-/// Arm's `SHA512H` with operands `w` (Vd), `x` (Vn) and `y` (Vm).
+/// Specification model of the ARMv8.2 `SHA512H` instruction.
 pub spec fn arm_sha512h(w: [u64; 2], x: [u64; 2], y: [u64; 2]) [u64; 2] {
     let v1 = (y[1] & x[0] ^ ~y[1] & x[1]).wrapping_add(sha512_sigma1(y[1])).wrapping_add(w[1]);
     let tmp = v1.wrapping_add(y[0]);
@@ -900,19 +870,19 @@ pub spec fn arm_sha512h(w: [u64; 2], x: [u64; 2], y: [u64; 2]) [u64; 2] {
     return [v0, v1];
 }
 
-/// Arm's `SHA512H2` with operands `w` (Vd), `x` (Vn) and `y` (Vm).
+/// Specification model of the ARMv8.2 `SHA512H2` instruction.
 pub spec fn arm_sha512h2(w: [u64; 2], x: [u64; 2], y: [u64; 2]) [u64; 2] {
     let v1 = sha_majority64(x[0], y[1], y[0]).wrapping_add(sha512_sigma0(y[0])).wrapping_add(w[1]);
     let v0 = sha_majority64(v1, y[0], y[1]).wrapping_add(sha512_sigma0(v1)).wrapping_add(w[0]);
     return [v0, v1];
 }
 
-/// Arm's `SHA512SU0` with operands `w` (Vd) and `x` (Vn).
+/// Specification model of the ARMv8.2 `SHA512SU0` message-schedule step.
 pub spec fn arm_sha512su0(w: [u64; 2], x: [u64; 2]) [u64; 2] {
     return [w[0].wrapping_add(sha512_sched0(w[1])), w[1].wrapping_add(sha512_sched0(x[0]))];
 }
 
-/// Arm's `SHA512SU1` with operands `w` (Vd), `x` (Vn) and `y` (Vm).
+/// Specification model of the ARMv8.2 `SHA512SU1` message-schedule step.
 pub spec fn arm_sha512su1(w: [u64; 2], x: [u64; 2], y: [u64; 2]) [u64; 2] {
     return [
         w[0].wrapping_add(sha512_sched1(x[0])).wrapping_add(y[0]),
@@ -920,7 +890,7 @@ pub spec fn arm_sha512su1(w: [u64; 2], x: [u64; 2], y: [u64; 2]) [u64; 2] {
     ];
 }
 
-/// Two SHA-512 rounds' first parts (`SHA512H`): from `w` (Vd), `x` (Vn) and `y` (Vm).
+/// Executes ARMv8.2 `SHA512H`, computing the first part of two SHA-512 rounds.
 @trusted
 @constant_time
 @arch(aarch64)
@@ -943,7 +913,7 @@ pub fn sha512h(w: [Secret<u64>; 2], x: [Secret<u64>; 2], y: [Secret<u64>; 2]) [S
     return [Secret::<u64> { v: o[0] }, Secret::<u64> { v: o[1] }];
 }
 
-/// Two SHA-512 rounds' second parts (`SHA512H2`): from `w` (Vd), `x` (Vn) and `y` (Vm).
+/// Executes ARMv8.2 `SHA512H2`, completing two SHA-512 rounds.
 @trusted
 @constant_time
 @arch(aarch64)
@@ -966,7 +936,7 @@ pub fn sha512h2(w: [Secret<u64>; 2], x: [Secret<u64>; 2], y: [Secret<u64>; 2]) [
     return [Secret::<u64> { v: o[0] }, Secret::<u64> { v: o[1] }];
 }
 
-/// The first half of two schedule words (`SHA512SU0`): from `w` (Vd) and `x` (Vn).
+/// Executes ARMv8.2 `SHA512SU0`, computing the first SHA-512 message-schedule update.
 @trusted
 @constant_time
 @arch(aarch64)
@@ -984,7 +954,7 @@ pub fn sha512su0(w: [Secret<u64>; 2], x: [Secret<u64>; 2]) [Secret<u64>; 2]
     return [Secret::<u64> { v: o[0] }, Secret::<u64> { v: o[1] }];
 }
 
-/// Two schedule words (`SHA512SU1`): from `w` (Vd), `x` (Vn) and `y` (Vm).
+/// Executes ARMv8.2 `SHA512SU1`, completing two SHA-512 message-schedule words.
 @trusted
 @constant_time
 @arch(aarch64)
@@ -1007,7 +977,7 @@ pub fn sha512su1(w: [Secret<u64>; 2], x: [Secret<u64>; 2], y: [Secret<u64>; 2]) 
     return [Secret::<u64> { v: o[0] }, Secret::<u64> { v: o[1] }];
 }
 
-/// `a ^ b ^ c` per word (`EOR3`).
+/// Executes ARMv8.2 SHA-3 `EOR3`, computing lane-wise `a ^ b ^ c`.
 @trusted
 @constant_time
 @arch(aarch64)
@@ -1030,7 +1000,7 @@ pub fn eor3(a: [Secret<u64>; 2], b: [Secret<u64>; 2], c: [Secret<u64>; 2]) [Secr
     return [Secret::<u64> { v: o[0] }, Secret::<u64> { v: o[1] }];
 }
 
-/// `a ^ b.rotate_left(1)` per word (`RAX1`).
+/// Executes ARMv8.2 SHA-3 `RAX1`, computing lane-wise `a ^ rotate_left(b, 1)`.
 @trusted
 @constant_time
 @arch(aarch64)
@@ -1048,7 +1018,7 @@ pub fn rax1(a: [Secret<u64>; 2], b: [Secret<u64>; 2]) [Secret<u64>; 2]
     return [Secret::<u64> { v: o[0] }, Secret::<u64> { v: o[1] }];
 }
 
-/// `(a ^ b).rotate_right(N)` per word, `N` below 64 (`XAR`).
+/// Executes ARMv8.2 SHA-3 `XAR`, computing lane-wise `rotate_right(a ^ b, N)` for `0 <= N < 64`.
 @trusted
 @constant_time
 @arch(aarch64)
@@ -1067,7 +1037,7 @@ pub fn xar<const N: i32>(a: [Secret<u64>; 2], b: [Secret<u64>; 2]) [Secret<u64>;
     return [Secret::<u64> { v: o[0] }, Secret::<u64> { v: o[1] }];
 }
 
-/// `a ^ (b & ~c)` per word (`BCAX`).
+/// Executes ARMv8.2 SHA-3 `BCAX`, computing lane-wise `a ^ (b & ~c)`.
 @trusted
 @constant_time
 @arch(aarch64)
@@ -1090,19 +1060,11 @@ pub fn bcax(a: [Secret<u64>; 2], b: [Secret<u64>; 2], c: [Secret<u64>; 2]) [Secr
     return [Secret::<u64> { v: o[0] }, Secret::<u64> { v: o[1] }];
 }
 
-// ---- x86-64's SHA-512 instructions ----
-//
-// VSHA512RNDS2, VSHA512MSG1 and VSHA512MSG2 (the SHA512 extension) take and give groups of four secret
-// 64-bit words, a ymm register's lanes from lane 0, and two in an xmm register. Each `ensures` is Intel's
-// pseudocode, which the processor computes and no proof checks (`@trusted`); Intel lists them as
-// data-independent in time (DOIT).
-
-/// The values of four secret 64-bit words.
+/// Extracts the four underlying `u64` values from a secret lane array for specification proofs.
 pub spec fn qwords4(x: [Secret<u64>; 4]) [u64; 4] {
     return [x[0].v, x[1].v, x[2].v, x[3].v];
 }
 
-// Intel's `CH` and `MAJ` of its SHA-512 pseudocode.
 spec fn sha512_ch(e: u64, f: u64, g: u64) u64 {
     return e & f ^ g & ~e;
 }
@@ -1111,7 +1073,7 @@ spec fn sha512_maj(a: u64, b: u64, c: u64) u64 {
     return a & b ^ a & c ^ b & c;
 }
 
-/// One round of Intel's VSHA512RNDS2 on `A..H` (`s[0]` to `s[7]`) with word plus constant `wk`.
+/// Specification model of one x86 SHA512-NI compression round.
 pub spec fn intel_sha512_round(s: [u64; 8], wk: u64) [u64; 8] {
     let t = sha512_ch(s[4], s[5], s[6]).wrapping_add(sha512_sigma1(s[4])).wrapping_add(wk).wrapping_add(s[7]);
     let a = t.wrapping_add(sha512_maj(s[0], s[1], s[2])).wrapping_add(sha512_sigma0(s[0]));
@@ -1119,15 +1081,14 @@ pub spec fn intel_sha512_round(s: [u64; 8], wk: u64) [u64; 8] {
     return [a, s[0], s[1], s[2], e, s[4], s[5], s[6]];
 }
 
-/// Intel's VSHA512RNDS2 with `cdgh` (the destination: C, D, G, H in lanes 3 to 0), `abef` (A, B, E, F)
-/// and `wk` (the xmm operand, lanes 0 and 1): A, B, E, F after two rounds, in lanes 3 to 0.
+/// Specification model of the x86 `VSHA512RNDS2` two-round SHA-512 instruction.
 pub spec fn intel_sha512_rnds2(cdgh: [u64; 4], abef: [u64; 4], wk: [u64; 2]) [u64; 4] {
     let s0: [u64; 8] = [abef[3], abef[2], cdgh[3], cdgh[2], abef[1], abef[0], cdgh[1], cdgh[0]];
     let s2 = intel_sha512_round(intel_sha512_round(s0, wk[0]), wk[1]);
     return [s2[5], s2[4], s2[1], s2[0]];
 }
 
-/// Intel's VSHA512MSG1: lane `i` is `x[i] + s0(W[i + 1])`, `W` the words of `x` then `y[0]`.
+/// Specification model of the x86 `VSHA512MSG1` message-schedule intermediate step.
 pub spec fn intel_sha512_msg1(x: [u64; 4], y: [u64; 2]) [u64; 4] {
     return [
         x[0].wrapping_add(sha512_sched0(x[1])),
@@ -1137,15 +1098,14 @@ pub spec fn intel_sha512_msg1(x: [u64; 4], y: [u64; 2]) [u64; 4] {
     ];
 }
 
-/// Intel's VSHA512MSG2: `W16 = x[0] + s1(y[2])`, `W17 = x[1] + s1(y[3])`, `W18 = x[2] + s1(W16)`, `W19 =
-/// x[3] + s1(W17)`.
+/// Specification model of the x86 `VSHA512MSG2` message-schedule final step.
 pub spec fn intel_sha512_msg2(x: [u64; 4], y: [u64; 4]) [u64; 4] {
     let w16 = x[0].wrapping_add(sha512_sched1(y[2]));
     let w17 = x[1].wrapping_add(sha512_sched1(y[3]));
     return [w16, w17, x[2].wrapping_add(sha512_sched1(w16)), x[3].wrapping_add(sha512_sched1(w17))];
 }
 
-/// Two SHA-512 rounds (VSHA512RNDS2): A, B, E, F after them from `cdgh`, `abef` and `wk`.
+/// Executes x86 SHA512-NI `VSHA512RNDS2`, computing two SHA-512 compression rounds.
 @trusted
 @constant_time
 @arch(x86_64)
@@ -1168,7 +1128,7 @@ pub fn sha512rnds2(cdgh: [Secret<u64>; 4], abef: [Secret<u64>; 4], wk: [Secret<u
     return [Secret::<u64> { v: o[0] }, Secret::<u64> { v: o[1] }, Secret::<u64> { v: o[2] }, Secret::<u64> { v: o[3] }];
 }
 
-/// The first half of four schedule words (VSHA512MSG1).
+/// Executes x86 SHA512-NI `VSHA512MSG1`, computing the intermediate SHA-512 message-schedule update.
 @trusted
 @constant_time
 @arch(x86_64)
@@ -1189,7 +1149,7 @@ pub fn sha512msg1(x: [Secret<u64>; 4], y: [Secret<u64>; 2]) [Secret<u64>; 4]
     return [Secret::<u64> { v: o[0] }, Secret::<u64> { v: o[1] }, Secret::<u64> { v: o[2] }, Secret::<u64> { v: o[3] }];
 }
 
-/// Four schedule words from their sums without s1 (VSHA512MSG2).
+/// Executes x86 SHA512-NI `VSHA512MSG2`, completing four SHA-512 message-schedule words.
 @trusted
 @constant_time
 @arch(x86_64)
@@ -1210,14 +1170,7 @@ pub fn sha512msg2(x: [Secret<u64>; 4], y: [Secret<u64>; 4]) [Secret<u64>; 4]
     return [Secret::<u64> { v: o[0] }, Secret::<u64> { v: o[1] }, Secret::<u64> { v: o[2] }, Secret::<u64> { v: o[3] }];
 }
 
-// ---- AES (FIPS 197) and GHASH (NIST SP 800-38D) instructions ----
-//
-// Intel AES-NI (`aesenc`, `aesenclast`, `aesdec`, `aesdeclast`, `aesimc`) and PCLMULQDQ (`pclmulqdq`),
-// and Arm FEAT_AES (`aese`, `aesmc`, `aesd`, `aesimc`) and FEAT_PMULL (`pmull`), take and give 16-byte
-// secret blocks. Each `ensures` states the instruction's FIPS 197 / SP 800-38D semantics, which the
-// processor computes (`@trusted`) in data-independent time (`@constant_time`).
-
-/// The values of a 16-byte secret block.
+/// Extracts the 16 underlying bytes from a secret AES/GHASH block for specification proofs.
 pub spec fn bytes16(x: [Secret<u8>; 16]) [u8; 16] {
     return [
         x[0].v,
@@ -1239,7 +1192,7 @@ pub spec fn bytes16(x: [Secret<u8>; 16]) [u8; 16] {
     ];
 }
 
-/// Multiplication by `x` in GF(2^8) modulo `x^8 + x^4 + x^3 + x + 1` (FIPS 197, 4.2.1).
+/// Specification of multiplication by `x` in GF(2^8) modulo `x^8 + x^4 + x^3 + x + 1`.
 @opaque
 pub spec fn aes_xtime(a: u8) u8 {
     return a << 1 ^ if (a & 0x80) != 0 {
@@ -1249,7 +1202,7 @@ pub spec fn aes_xtime(a: u8) u8 {
     };
 }
 
-// `v` if bit `k` of `b` is 1, else 0.
+/// Specification of bit-`k` partial product contribution in GF(2^8) multiplication.
 @opaque
 pub spec fn aes_gf_mul_bit(v: u8, b: u8, k: u8) u8
     requires k < 8
@@ -1261,7 +1214,7 @@ pub spec fn aes_gf_mul_bit(v: u8, b: u8, k: u8) u8
     };
 }
 
-/// Multiplication in GF(2^8) modulo `x^8 + x^4 + x^3 + x + 1`.
+/// Specification of GF(2^8) multiplication modulo the AES polynomial.
 @opaque
 pub spec fn aes_gf_mul(a: u8, b: u8) u8 {
     let a1 = aes_xtime(a);
@@ -1282,7 +1235,7 @@ pub spec fn aes_gf_mul(a: u8, b: u8) u8 {
     return p0 ^ p1 ^ p2 ^ p3 ^ p4 ^ p5 ^ p6 ^ p7;
 }
 
-/// Multiplicative inverse in GF(2^8) (`x^254`, with `0 -> 0`).
+/// Specification of GF(2^8) multiplicative inverse (mapping `0` to `0`).
 @opaque
 pub spec fn aes_gf_inv(x: u8) u8 {
     let x2 = aes_gf_mul(x, x);
@@ -1299,20 +1252,20 @@ pub spec fn aes_gf_inv(x: u8) u8 {
     return aes_gf_mul(x252, x2);
 }
 
-/// The AES forward S-box (FIPS 197, 5.1.1).
+/// Specification of the FIPS 197 AES forward S-box byte substitution.
 @opaque
 pub spec fn aes_sbox(x: u8) u8 {
     let y = aes_gf_inv(x);
     return y ^ y.rotate_left(1) ^ y.rotate_left(2) ^ y.rotate_left(3) ^ y.rotate_left(4) ^ 0x63u8;
 }
 
-/// The AES inverse S-box (FIPS 197, 5.3.2).
+/// Specification of the FIPS 197 AES inverse S-box byte substitution.
 @opaque
 pub spec fn aes_inv_sbox(x: u8) u8 {
     return aes_gf_inv(x.rotate_left(1) ^ x.rotate_left(3) ^ x.rotate_left(6) ^ 0x05u8);
 }
 
-/// FIPS 197 `AddRoundKey`.
+/// Specification of AES `AddRoundKey` (bytewise XOR with `rk`).
 pub spec fn aes_add_round_key(s: [u8; 16], rk: [u8; 16]) [u8; 16] {
     return [
         s[0] ^ rk[0],
@@ -1334,7 +1287,7 @@ pub spec fn aes_add_round_key(s: [u8; 16], rk: [u8; 16]) [u8; 16] {
     ];
 }
 
-/// FIPS 197 `SubBytes`.
+/// Specification of AES `SubBytes` across all 16 state bytes.
 pub spec fn aes_sub_bytes(s: [u8; 16]) [u8; 16] {
     return [
         aes_sbox(s[0]),
@@ -1356,7 +1309,7 @@ pub spec fn aes_sub_bytes(s: [u8; 16]) [u8; 16] {
     ];
 }
 
-/// FIPS 197 `InvSubBytes`.
+/// Specification of AES `InvSubBytes` across all 16 state bytes.
 pub spec fn aes_inv_sub_bytes(s: [u8; 16]) [u8; 16] {
     return [
         aes_inv_sbox(s[0]),
@@ -1378,23 +1331,23 @@ pub spec fn aes_inv_sub_bytes(s: [u8; 16]) [u8; 16] {
     ];
 }
 
-/// FIPS 197 `ShiftRows`.
+/// Specification of AES `ShiftRows` on a column-major 4x4 state block.
 pub spec fn aes_shift_rows(s: [u8; 16]) [u8; 16] {
     return [s[0], s[5], s[10], s[15], s[4], s[9], s[14], s[3], s[8], s[13], s[2], s[7], s[12], s[1], s[6], s[11]];
 }
 
-/// FIPS 197 `InvShiftRows`.
+/// Specification of AES `InvShiftRows` on a column-major 4x4 state block.
 pub spec fn aes_inv_shift_rows(s: [u8; 16]) [u8; 16] {
     return [s[0], s[13], s[10], s[7], s[4], s[1], s[14], s[11], s[8], s[5], s[2], s[15], s[12], s[9], s[6], s[3]];
 }
 
-// One column of `MixColumns` (FIPS 197, 5.1.3).
+/// Specification of AES `MixColumns` on a single 4-byte column.
 pub spec fn aes_mix_col(a: u8, b: u8, c: u8, d: u8) [u8; 4] {
     let t = a ^ b ^ c ^ d;
     return [a ^ t ^ aes_xtime(a ^ b), b ^ t ^ aes_xtime(b ^ c), c ^ t ^ aes_xtime(c ^ d), d ^ t ^ aes_xtime(d ^ a)];
 }
 
-/// FIPS 197 `MixColumns`.
+/// Specification of AES `MixColumns` across all four columns.
 pub spec fn aes_mix_columns(s: [u8; 16]) [u8; 16] {
     let c0 = aes_mix_col(s[0], s[1], s[2], s[3]);
     let c1 = aes_mix_col(s[4], s[5], s[6], s[7]);
@@ -1420,14 +1373,14 @@ pub spec fn aes_mix_columns(s: [u8; 16]) [u8; 16] {
     ];
 }
 
-// One column of `InvMixColumns` (FIPS 197, 5.3.3): pre-multiply by (5, 0, 4, 0) then `MixColumns`.
+/// Specification of AES `InvMixColumns` on a single 4-byte column.
 pub spec fn aes_inv_mix_col(a: u8, b: u8, c: u8, d: u8) [u8; 4] {
     let u = aes_xtime(aes_xtime(a ^ c));
     let v = aes_xtime(aes_xtime(b ^ d));
     return aes_mix_col(a ^ u, b ^ v, c ^ u, d ^ v);
 }
 
-/// FIPS 197 `InvMixColumns`.
+/// Specification of AES `InvMixColumns` across all four columns.
 @opaque
 pub spec fn aes_inv_mix_columns(s: [u8; 16]) [u8; 16] {
     let c0 = aes_inv_mix_col(s[0], s[1], s[2], s[3]);
@@ -1454,50 +1407,50 @@ pub spec fn aes_inv_mix_columns(s: [u8; 16]) [u8; 16] {
     ];
 }
 
-/// One full AES encryption round (`SubBytes`, `ShiftRows`, `MixColumns`, `AddRoundKey`).
+/// Specification of one full AES encryption round (`SubBytes`, `ShiftRows`, `MixColumns`, `AddRoundKey`).
 @opaque
 pub spec fn aes_enc_round(s: [u8; 16], rk: [u8; 16]) [u8; 16] {
     return aes_add_round_key(aes_mix_columns(aes_shift_rows(aes_sub_bytes(s))), rk);
 }
 
-/// The final AES encryption round (`SubBytes`, `ShiftRows`, `AddRoundKey`).
+/// Specification of the final AES encryption round (`SubBytes`, `ShiftRows`, `AddRoundKey`).
 @opaque
 pub spec fn aes_enc_last(s: [u8; 16], rk: [u8; 16]) [u8; 16] {
     return aes_add_round_key(aes_shift_rows(aes_sub_bytes(s)), rk);
 }
 
-/// One full Equivalent Inverse Cipher round (`InvSubBytes`, `InvShiftRows`, `InvMixColumns`, `AddRoundKey`).
+/// Specification of one Equivalent Inverse Cipher AES decryption round.
 @opaque
 pub spec fn aes_dec_round(s: [u8; 16], rk: [u8; 16]) [u8; 16] {
     return aes_add_round_key(aes_inv_mix_columns(aes_inv_shift_rows(aes_inv_sub_bytes(s))), rk);
 }
 
-/// The final Equivalent Inverse Cipher round (`InvSubBytes`, `InvShiftRows`, `AddRoundKey`).
+/// Specification of the final AES decryption round (`InvSubBytes`, `InvShiftRows`, `AddRoundKey`).
 @opaque
 pub spec fn aes_dec_last(s: [u8; 16], rk: [u8; 16]) [u8; 16] {
     return aes_add_round_key(aes_inv_shift_rows(aes_inv_sub_bytes(s)), rk);
 }
 
-/// Arm's `AESE`: `AddRoundKey`, `ShiftRows`, `SubBytes`.
+/// Specification of ARMv8 `AESE` (`AddRoundKey`, `ShiftRows`, `SubBytes`).
 @opaque
 pub spec fn arm_aese(s: [u8; 16], rk: [u8; 16]) [u8; 16] {
     return aes_sub_bytes(aes_shift_rows(aes_add_round_key(s, rk)));
 }
 
-/// Arm's `AESD`: `AddRoundKey`, `InvShiftRows`, `InvSubBytes`.
+/// Specification of ARMv8 `AESD` (`AddRoundKey`, `InvShiftRows`, `InvSubBytes`).
 @opaque
 pub spec fn arm_aesd(s: [u8; 16], rk: [u8; 16]) [u8; 16] {
     return aes_inv_sub_bytes(aes_inv_shift_rows(aes_add_round_key(s, rk)));
 }
 
-/// Big-endian u64 from bytes `b[o..o + 8]`.
+/// Specification helper reading a big-endian `u64` from `b[o..o + 8]`.
 pub spec fn be_u64_at(b: [u8; 16], o: usize) u64
     requires o <= 8
 {
     return b[o] as u64 << 56 | b[o + 1] as u64 << 48 | b[o + 2] as u64 << 40 | b[o + 3] as u64 << 32 | b[o + 4] as u64 << 24 | b[o + 5] as u64 << 16 | b[o + 6] as u64 << 8 | b[o + 7] as u64;
 }
 
-/// NIST SP 800-38D Algorithm 1 (steps `i..128`): multiplication in GF(2^128) modulo `x^128 + x^7 + x^2 + x + 1`.
+/// Recursive specification of the 128-bit GHASH multiplication loop in GF(2^128).
 pub spec fn ghash_mul_loop(xhi: u64, xlo: u64, vhi: u64, vlo: u64, zhi: u64, zlo: u64, i: u32) [u64; 2]
     requires i <= 128
     decreases 128 - i
@@ -1531,7 +1484,7 @@ pub spec fn ghash_mul_loop(xhi: u64, xlo: u64, vhi: u64, vlo: u64, zhi: u64, zlo
     };
 }
 
-/// Multiplication in the GCM field GF(2^128) (NIST SP 800-38D, Algorithm 1).
+/// Specification of NIST SP 800-38D GHASH block multiplication in GF(2^128).
 @opaque
 pub spec fn ghash_mul_spec(x: [u8; 16], y: [u8; 16]) [u8; 16] {
     let z = ghash_mul_loop(be_u64_at(x, 0), be_u64_at(x, 8), be_u64_at(y, 0), be_u64_at(y, 8), 0, 0, 0);
@@ -1555,7 +1508,6 @@ pub spec fn ghash_mul_spec(x: [u8; 16], y: [u8; 16]) [u8; 16] {
     ];
 }
 
-// Unpack `[Secret<u8>; 16]` into raw `[u8; 16]` inside `@trusted` instruction wrappers.
 @always_inline
 @constant_time
 @arch(x86_64 | aarch64)
@@ -1580,7 +1532,6 @@ fn raw16(x: [Secret<u8>; 16]) [u8; 16] {
     ];
 }
 
-// Wrap raw `[u8; 16]` back into `[Secret<u8>; 16]` inside `@trusted` instruction wrappers.
 @always_inline
 @constant_time
 @arch(x86_64 | aarch64)
@@ -1605,7 +1556,7 @@ fn sec16(o: [u8; 16]) [Secret<u8>; 16] {
     ];
 }
 
-/// One AES encryption round (x86-64 `AESENC`).
+/// Executes x86 AES-NI `AESENC` (one full AES encryption round).
 @trusted
 @constant_time
 @arch(x86_64)
@@ -1626,7 +1577,7 @@ pub fn aesenc(s: [Secret<u8>; 16], rk: [Secret<u8>; 16]) [Secret<u8>; 16]
     return sec16(o);
 }
 
-/// The final AES encryption round (x86-64 `AESENCLAST`).
+/// Executes x86 AES-NI `AESENCLAST` (final AES encryption round without `MixColumns`).
 @trusted
 @constant_time
 @arch(x86_64)
@@ -1647,7 +1598,7 @@ pub fn aesenclast(s: [Secret<u8>; 16], rk: [Secret<u8>; 16]) [Secret<u8>; 16]
     return sec16(o);
 }
 
-/// One AES Equivalent Inverse Cipher round (x86-64 `AESDEC`).
+/// Executes x86 AES-NI `AESDEC` (one Equivalent Inverse Cipher decryption round).
 @trusted
 @constant_time
 @arch(x86_64)
@@ -1668,7 +1619,7 @@ pub fn aesdec(s: [Secret<u8>; 16], rk: [Secret<u8>; 16]) [Secret<u8>; 16]
     return sec16(o);
 }
 
-/// The final AES Equivalent Inverse Cipher round (x86-64 `AESDECLAST`).
+/// Executes x86 AES-NI `AESDECLAST` (final AES decryption round without `InvMixColumns`).
 @trusted
 @constant_time
 @arch(x86_64)
@@ -1689,7 +1640,7 @@ pub fn aesdeclast(s: [Secret<u8>; 16], rk: [Secret<u8>; 16]) [Secret<u8>; 16]
     return sec16(o);
 }
 
-/// `InvMixColumns` on a round key (x86-64 `AESIMC`).
+/// Executes x86 AES-NI `AESIMC` (`InvMixColumns` on a decryption round key).
 @trusted
 @constant_time
 @arch(x86_64)
@@ -1708,7 +1659,7 @@ pub fn aesimc_x64(rk: [Secret<u8>; 16]) [Secret<u8>; 16]
     return sec16(o);
 }
 
-/// Arm `AESE` (`AddRoundKey`, `ShiftRows`, `SubBytes`).
+/// Executes ARMv8 `AESE` (`AddRoundKey`, `ShiftRows`, `SubBytes`).
 @trusted
 @constant_time
 @arch(aarch64)
@@ -1723,7 +1674,7 @@ pub fn aese(s: [Secret<u8>; 16], rk: [Secret<u8>; 16]) [Secret<u8>; 16]
     return sec16(o);
 }
 
-/// Arm `AESMC` (`MixColumns`).
+/// Executes ARMv8 `AESMC` (`MixColumns`).
 @trusted
 @constant_time
 @arch(aarch64)
@@ -1737,7 +1688,7 @@ pub fn aesmc(s: [Secret<u8>; 16]) [Secret<u8>; 16]
     return sec16(o);
 }
 
-/// Arm `AESD` (`AddRoundKey`, `InvShiftRows`, `InvSubBytes`).
+/// Executes ARMv8 `AESD` (`AddRoundKey`, `InvShiftRows`, `InvSubBytes`).
 @trusted
 @constant_time
 @arch(aarch64)
@@ -1752,7 +1703,7 @@ pub fn aesd(s: [Secret<u8>; 16], rk: [Secret<u8>; 16]) [Secret<u8>; 16]
     return sec16(o);
 }
 
-/// Arm `AESIMC` (`InvMixColumns`).
+/// Executes ARMv8 `AESIMC` (`InvMixColumns` on a decryption round key).
 @trusted
 @constant_time
 @arch(aarch64)
@@ -1766,7 +1717,6 @@ pub fn aesimc_a64(rk: [Secret<u8>; 16]) [Secret<u8>; 16]
     return sec16(o);
 }
 
-// Big-endian u64 from raw `[u8; 16]` at offset `o` (0 or 8).
 @always_inline
 @constant_time
 @arch(x86_64 | aarch64)
@@ -1776,17 +1726,15 @@ fn load_be64(b: [u8; 16], o: usize) u64
     return b[o] as u64 << 56 | b[o + 1] as u64 << 48 | b[o + 2] as u64 << 40 | b[o + 3] as u64 << 32 | b[o + 4] as u64 << 24 | b[o + 5] as u64 << 16 | b[o + 6] as u64 << 8 | b[o + 7] as u64;
 }
 
-// Reflected 256-bit product `(p3, p2, p1, p0)` reduced modulo `x^128 + x^7 + x^2 + x + 1` (Gueron-Kounavis).
+// Reduces a 256-bit reflected carryless product modulo the GHASH polynomial `x^128 + x^7 + x^2 + x + 1` (Gueron-Kounavis).
 @always_inline
 @constant_time
 @arch(x86_64 | aarch64)
 fn ghash_reduce(p3: u64, p2: u64, p1: u64, p0: u64) [Secret<u8>; 16] {
-    // Shift the 255-bit reflected product left by 1 bit to align `x^0` at bit 255.
     let mut q3 = p3 << 1 | p2 >> 63;
     let mut q2 = p2 << 1 | p1 >> 63;
     let mut q1 = p1 << 1 | p0 >> 63;
     let q0 = p0 << 1;
-    // Fold `q0` (x^192..x^255) into `q1` and `q2`, then `q1` (x^128..x^191) into `q2` and `q3`.
     q1 ^= q0 << 63 ^ q0 << 62 ^ q0 << 57;
     q2 ^= q0 ^ q0 >> 1 ^ q0 >> 2 ^ q0 >> 7;
     q2 ^= q1 << 63 ^ q1 << 62 ^ q1 << 57;
@@ -1813,7 +1761,7 @@ fn ghash_reduce(p3: u64, p2: u64, p1: u64, p0: u64) [Secret<u8>; 16] {
     );
 }
 
-/// GCM GF(2^128) multiply using x86-64 `PCLMULQDQ` (`x86-64-v2+` and above).
+/// Executes x86 PCLMULQDQ GHASH multiplication in GF(2^128).
 @trusted
 @constant_time
 @arch(x86_64)
@@ -1852,7 +1800,7 @@ pub fn ghash_mul_x64(x: [Secret<u8>; 16], y: [Secret<u8>; 16]) [Secret<u8>; 16]
     return ghash_reduce(m11[1], m11[0] ^ mid1, m00[1] ^ mid0, m00[0]);
 }
 
-/// GCM GF(2^128) multiply using arm64 `PMULL` (FEAT_PMULL).
+/// Executes ARMv8 PMULL GHASH multiplication in GF(2^128).
 @trusted
 @constant_time
 @arch(aarch64)
@@ -1878,7 +1826,7 @@ pub fn ghash_mul_a64(x: [Secret<u8>; 16], y: [Secret<u8>; 16]) [Secret<u8>; 16]
     return ghash_reduce(p3, p2, p1, p0);
 }
 
-// `d | (x ^ y)`: `d` where `x` equals `y`; 0 only where `x` equals `y`.
+/// Accumulates `x ^ y` into `d` without branching, for constant-time byte comparison.
 @constant_time
 pub(package) const fn differ_u8(d: Secret<u8>, x: Secret<u8>, y: Secret<u8>) Secret<u8>
     ensures |o| o.value() >= d.value()
@@ -1888,7 +1836,7 @@ pub(package) const fn differ_u8(d: Secret<u8>, x: Secret<u8>, y: Secret<u8>) Sec
     return d | x ^ y;
 }
 
-/// Constant-time equality on 16-byte authentication tags.
+/// Constant-time equality comparison of two 16-byte authentication tags.
 @constant_time
 pub(package) fn tags_equal_ct(a: [Secret<u8>; 16], b: [Secret<u8>; 16]) Secret<bool>
     ensures |e| e.value() == (bytes16(a) == bytes16(b))

@@ -1,31 +1,7 @@
-// wasm's C library (`loader::Package::rt_libc`): wasm has no system C library, so a wasm build links this
-// module and `std::rt::libm` in its place, with no C library of the toolchain (`-nostdlib`). It implements
-// every C function and object that the runtime, std, the ffi bindings and the compiler bind for wasm (a test
-// checks it: `tests/codegen/wasm_libc_test.spc`), over WASI preview 1, which it imports directly: the entry point,
-// the arguments and the environment (`environ`), the allocator with `sbrk`, the string, character and
-// conversion functions, buffered stdio with the printf and scanf families, the file system through the
-// preopened directories, the clocks and the broken-down time functions, locales, signals as wasi-libc
-// emulates them, the single-thread `pthread_self`, and `errno` with its messages. The behavior is
-// wasi-libc's (musl and cloudlibc) with its signal emulation, including the exact float formatting and
-// parsing; the code is a port, see LICENSE in this directory.
-//
-// What wasi-libc provides and this module does not: long double conversions (`%Lf` fails in printf and
-// scanf: Super-C has no type of its size), and the functions WASI has no call for (`fork`, `execvp`, `pipe`,
-// `dup`, `pthread_create`). A program that calls one of those fails to link.
-//
-// Every definition has the C type its wasi-libc header declares: the emitted C includes those headers. The
-// standard streams are objects the headers declare `const`, which a Super-C definition cannot be: the
-// runtime header (`src/emit/rt_h.spc`) turns the names `stdin`, `stdout` and `stderr` into calls of
-// `sc_stdio_stream`, and `CLOCK_REALTIME` and `CLOCK_MONOTONIC` into tags `clock_gettime` reads. The C units of this module and of
-// `std::rt::libm` compile with `-fno-builtin` (the C tree lists them in `__units_nobuiltin`): the C compiler
-// must not turn a fill loop in `memset` into a call of `memset`. The module imports no module, for the same reason as the
-// runtime's.
-
-// ---- WASI ------------------------------------------------------------------------------------------------
-
-// The WASI preview 1 calls, imported from module `wasi_snapshot_preview1` under their WASI names. A C
-// declaration cannot name an import module, a module-level assembly directive can; the C symbols carry the
-// `sc_wasi_` prefix so no C library name is taken. The types are the wasm types of each import.
+// WASI preview 1 C standard library (`std::rt::libc`) linked on WebAssembly targets.
+// Implements process startup (`_start`), `malloc`/heap allocator, string/ctype/locale routines,
+// clocks and calendar time, preopened-directory POSIX filesystem I/O, buffered `stdio`,
+// `printf`/`scanf`, `strtod`, `qsort`/`bsearch`, and single-threaded signal/pthread shims.
 
 asm(M"(
 .functype sc_wasi_args_get (i32, i32) -> (i32)
@@ -148,7 +124,6 @@ unreachable
 end_function
 )");
 
-// The imports and the instructions above, as C sees them; a WASI call returns its errno.
 extern "C" {
     fn sc_wasi_args_get(argv: *mut *mut char, buf: *mut char) u16;
     fn sc_wasi_args_sizes_get(argc: *mut usize, size: *mut usize) u16;
@@ -206,16 +181,12 @@ extern "C" {
     fn sc_wasm_memory_size() usize;
     @noreturn
     fn sc_wasm_trap();
-    // The linker's: the first byte past the static data and the stack, and the constructors of the program.
     static mut __heap_base: u8;
     fn __wasm_call_ctors();
-    // The program's C `main` (`emit`'s, or the test runner's `__test_main.c`), which the C compiler names
-    // so on wasm.
     @import("__main_argc_argv")
     fn c_main(argc: i32, argv: *mut *mut char) i32;
 }
 
-// The WASI records the calls above read and write, laid out as `wasi/api.h` lays them out.
 struct IoVec {
     pub buf: *const u8,
     pub len: usize,
@@ -244,8 +215,6 @@ struct PreStat {
     pub name_len: u32,
 }
 
-// A clock subscription (`__wasi_subscription_t` with `u.tag` CLOCK), or a descriptor one, whose descriptor
-// sits where the clock id does.
 struct Subscription {
     pub userdata: u64,
     pub tag: u8,
@@ -264,7 +233,6 @@ struct Event {
     pub rwflags: u16,
 }
 
-// WASI errno values (C's errno values on WASI).
 const E2BIG: i32 = 1;
 const EACCES: i32 = 2;
 const EAGAIN: i32 = 6;
@@ -307,9 +275,7 @@ const EVENTTYPE_FD_READ: u8 = 1;
 const EVENTTYPE_FD_WRITE: u8 = 2;
 const EVENT_HANGUP: u16 = 1;
 
-// ---- errno ---------------------------------------------------------------------------------------------
-
-/// The calling thread's last error code (`<errno.h>` declares it a thread-local `int`).
+/// Thread-local POSIX/WASI error code set by failing C library calls.
 @export("errno")
 @thread_local
 pub static mut ERRNO: i32 = 0;
@@ -318,29 +284,21 @@ fn set_errno(code: i32) {
     unsafe ERRNO = code;
 }
 
-// -1 with errno set to WASI error `e` (nonzero).
 fn fail(e: u16) i32 {
     set_errno(e);
     return -1;
 }
 
-// ---- start -----------------------------------------------------------------------------------------------
-
-// The arguments, kept for `main`, and the environment, an array of `NAME=value` pointers ending in null that
-// `setenv` grows (`ENV_CAP` slots): the strings WASI wrote stay where they are, the ones `setenv` makes are
-// allocated and owned (`ENV_OWN` marks them).
-/// The environment, also as POSIX's `environ`.
+/// NULL-terminated array of `NAME=VALUE` process environment strings.
 @export("environ")
 pub static mut ENV: *mut *mut char = null;
 static mut ENV_OWN: *mut bool = null;
 static mut ENV_LEN: usize = 0;
 static mut ENV_CAP: usize = 0;
 
-/// The entry point of the module, which wasm-ld exports: the constructors, the arguments and the
-/// environment, `main`, then `exit` with its result.
+/// WASI program entry point initializing arguments, environment, stdio, and calling `main`.
 @export("_start")
 pub fn start() {
-    // The stack canaries' value, before any function that keeps one returns (this one does not).
     let _ = unsafe sc_wasi_random_get(((&mut STACK_CHK_GUARD) as *mut usize) as *mut u8, sizeof(usize));
     unsafe STACK_CHK_GUARD &= ~0xFFusize;
     unsafe __wasm_call_ctors();
@@ -359,7 +317,6 @@ pub fn start() {
     exit(unsafe c_main(argc as i32, argv));
 }
 
-// Read the environment WASI passes into `ENV`.
 fn env_init() {
     let mut count: usize = 0;
     let mut size: usize = 0;
@@ -383,10 +340,6 @@ fn env_init() {
     unsafe ENV_CAP = cap;
 }
 
-// ---- exit ------------------------------------------------------------------------------------------------
-
-// The `atexit` handlers, run last registered first: 32 fixed slots (C's minimum), then a heap array that
-// grows geometrically.
 static mut AT_FIXED: [fn(); 32] = [noop_handler; 32];
 static mut AT_HEAP: *mut fn() = null;
 static mut AT_LEN: usize = 0;
@@ -394,7 +347,7 @@ static mut AT_CAP: usize = 32;
 
 const fn noop_handler() {}
 
-/// Register `f` to run at `exit`; 0, or -1 when no memory is left.
+/// Registers `f` to run in LIFO order during normal process termination via `exit`.
 @export("atexit")
 pub fn c_atexit(f: fn()) i32 {
     if unsafe AT_LEN == unsafe AT_CAP {
@@ -427,11 +380,10 @@ fn at_slot(i: usize) fn() {
     return unsafe AT_FIXED[i];
 }
 
-/// Run the `atexit` handlers, flush every stream and end the process with `code`.
+/// Runs `atexit` handlers, flushes open stdio streams, and terminates the WASI process with `code`.
 @export("exit")
 @noreturn
 pub fn exit(code: i32) {
-    // A handler may register another: each runs once, last first.
     while unsafe AT_LEN > 0 {
         unsafe AT_LEN -= 1;
         let f = at_slot(unsafe AT_LEN);
@@ -441,39 +393,38 @@ pub fn exit(code: i32) {
     unsafe sc_wasi_proc_exit(code);
 }
 
-/// End the process with `code` at once: no handlers, no flush.
+/// Terminates the WASI process immediately with `code` without running `atexit` handlers.
 @export("_Exit")
 @noreturn
 pub fn exit_now(code: i32) {
     unsafe sc_wasi_proc_exit(code);
 }
 
-/// End the process abnormally: a trap, as WASI has no signals.
+/// Terminates the WASI process abnormally by trapping (`unreachable`).
 @export("abort")
 @noreturn
 pub fn abort() {
     unsafe sc_wasm_trap();
 }
 
-/// The value of the stack canaries (`-fstack-protector`): random from the start on, its low byte 0 so a
-/// string copy cannot write it, as musl's `__init_ssp` sets it.
+/// Stack-protector canary value initialized from WASI entropy at startup.
 @export("__stack_chk_guard")
 pub static mut STACK_CHK_GUARD: usize = 0;
 
-/// A function's canary changed before it returned: its stack memory overflowed.
+/// Aborts execution when a stack-protector canary check fails.
 @export("__stack_chk_fail")
 @noreturn
 pub fn stack_chk_fail() {
     abort();
 }
 
-/// The process id: WASI has none, so every process is 42, as wasi-libc's emulation answers.
+/// Returns the synthetic process identifier (`1` under WASI).
 @export("getpid")
 pub const fn getpid() i32 {
     return 42;
 }
 
-/// A shell command: WASI has no processes. -1 with ENOSYS, or 0 for a null command (no shell exists).
+/// Reports shell unavailability (`0` for null `cmd`, `-1` with `ENOSYS` otherwise).
 @export("system")
 pub fn system(cmd: *const char) i32 {
     if cmd == null {
@@ -483,7 +434,7 @@ pub fn system(cmd: *const char) i32 {
     return -1;
 }
 
-/// Let another thread run: WASI's `sched_yield`.
+/// Yields execution cooperatively to the WASI host via `sched_yield`.
 @export("sched_yield")
 pub fn sched_yield() i32 {
     let e = unsafe sc_wasi_sched_yield();
@@ -493,23 +444,23 @@ pub fn sched_yield() i32 {
     return 0;
 }
 
-/// WASI `random_get`, under wasi-libc's name for it (`wasi/api.h`): the WASI error code.
+/// Fills `buf[0..len]` with cryptographically secure bytes from WASI `random_get`.
 @export("__wasi_random_get")
 pub fn wasi_random_get(buf: *mut u8, len: usize) u16 {
     return unsafe sc_wasi_random_get(buf, len);
 }
 
-/// WASI `clock_time_get`, under wasi-libc's name for it (`wasi/api.h`): the WASI error code.
+/// Reads WASI clock `id` with `precision` nanoseconds into `*out`.
 @export("__wasi_clock_time_get")
 pub fn wasi_clock_time_get(id: u32, precision: u64, out: *mut u64) u16 {
     return unsafe sc_wasi_clock_time_get(id, precision, out);
 }
 
-/// Fill `buf` with `len` (at most 256) random bytes; 0, or -1 with errno.
+/// Fills `buf[0..len]` (at most 256 bytes) with OS entropy, returning `0` or `-1`.
 @export("getentropy")
 pub fn getentropy(buf: *mut void, len: usize) i32 {
     if len > 256 {
-        set_errno(5); // EIO in POSIX's terms; wasi-libc answers EIO
+        set_errno(5);
         return -1;
     }
     let e = unsafe sc_wasi_random_get(buf as *mut u8, len);
@@ -519,17 +470,10 @@ pub fn getentropy(buf: *mut void, len: usize) i32 {
     return 0;
 }
 
-// ---- signals -------------------------------------------------------------------------------------------
-//
-// wasi-libc's emulation (`wasi-emulated-signal`): WASI delivers no signal, so a handler runs only when `raise`
-// calls it. A signal with no handler takes its default action: nothing for those POSIX ignores or continues,
-// else a message on stderr and `abort`; signal 0 and the real-time signals have none, and trap.
-
 const NSIG: i32 = 65;
 const SIGKILL: i32 = 9;
 const SIGSTOP: i32 = 19;
 
-// The default action of signals 0 to 31: 0 none, 1 "fatal", 2 "termination", 3 "stop", 4 a trap.
 const SIG_DEFAULT: [u8; 32] = [
     4,
     2,
@@ -565,10 +509,8 @@ const SIG_DEFAULT: [u8; 32] = [
     1,
 ];
 
-// The handler of each signal, as an address: 0 is `SIG_DFL`.
 static mut SIG_HANDLERS: [usize; 65] = [0usize; 65];
 
-// musl's descriptions, by signal number.
 const SIG_NAMES: [str<'static>; 65] = [
     "Unknown signal",
     "Hangup",
@@ -637,18 +579,18 @@ const SIG_NAMES: [str<'static>; 65] = [
     "RT64",
 ];
 
-/// `SIG_IGN`: does nothing.
+/// Signal disposition sentinel ignoring delivered signals.
 @export("__SIG_IGN")
 pub const fn sig_ign(_sig: i32) {}
 
-/// `SIG_ERR`: a trap, should it ever run.
+/// Signal disposition sentinel returned by `signal` on error.
 @export("__SIG_ERR")
 @noreturn
 pub fn sig_err(_sig: i32) {
     unsafe sc_wasm_trap();
 }
 
-/// The description of signal `sig`; "Unknown signal" outside 1 to 64.
+/// Returns a static human-readable description string for signal number `sig`.
 @export("strsignal")
 pub const fn strsignal(sig: i32) *mut char {
     let i = if (sig as u32).wrapping_sub(1) >= (NSIG - 1) as u32 {
@@ -659,8 +601,7 @@ pub const fn strsignal(sig: i32) *mut char {
     return cast_mut(SIG_NAMES[i].ptr() as *const char);
 }
 
-/// Make `func` the handler of `sig`; the previous one, or `SIG_ERR` with EINVAL for a signal out of range,
-/// SIGKILL or SIGSTOP.
+/// Installs signal disposition `func` for `sig`, returning the previous handler or `SIG_ERR`.
 @export("signal")
 pub fn signal(sig: i32, func: fn(i32)) fn(i32) {
     if sig < 0 || sig >= NSIG || sig == SIGKILL || sig == SIGSTOP {
@@ -672,7 +613,7 @@ pub fn signal(sig: i32, func: fn(i32)) fn(i32) {
     return unsafe (old as fn(i32));
 }
 
-/// Run the handler of `sig`, or its default action; 0, or -1 with EINVAL for a signal out of range.
+/// Delivers signal `sig` to the current single-threaded WASI process.
 @export("raise")
 pub fn raise(sig: i32) i32 {
     if sig < 0 || sig >= NSIG {
@@ -710,48 +651,31 @@ pub fn raise(sig: i32) i32 {
     abort();
 }
 
-// ---- threads -------------------------------------------------------------------------------------------
-//
-// wasm32-wasip1 runs one thread: wasi-libc's single-thread stubs. `pthread_create` and `pthread_join` are
-// not defined, as wasi-libc's C library leaves them to `wasi-emulated-pthread`.
-
 extern "C" {
     @import("struct __pthread")
     pub type PThread;
 }
 
-// The thread `pthread_self` names: only its address counts.
 static mut MAIN_THREAD: u8 = 0;
 
-/// The calling thread, the only one.
+/// Returns the single-thread identifier handle under WASI.
 @export("pthread_self")
 pub fn pthread_self() *mut PThread {
     return ((unsafe &mut MAIN_THREAD) as *mut u8) as *mut PThread;
 }
 
-/// Whether `a` and `b` name the same thread.
+/// Returns non-zero if thread handles `a` and `b` refer to the same thread.
 @export("pthread_equal")
 pub const fn pthread_equal(a: *mut PThread, b: *mut PThread) i32 {
     return (a == b) as i32;
 }
 
-/// End the calling thread, the only one: the process exits with status 0.
+/// Terminates the calling thread by exiting the single-threaded WASI process.
 @export("pthread_exit")
 @noreturn
 pub fn pthread_exit(_result: *mut void) {
     exit(0);
 }
-
-// ---- memory ----------------------------------------------------------------------------------------------
-//
-// The heap is the memory past `__heap_base`, grown by `memory.grow`. Allocation is TLSF (two-level
-// segregated fit): every free block sits in the list of its size class, and two bitmaps find the first
-// non-empty class that fits in constant time; a freed block merges with its free neighbours at once.
-//
-// A block starts 4 bytes before a 16-byte boundary: a header word (the block size, a multiple of 16, with
-// bit 0 set while the block is in use and bit 1 while the block before it is), then the payload. A free
-// block holds its list links after the header and repeats its size in its last word, where the block after
-// it finds it to merge. A zero-size block in use ends the heap.
 
 const ALIGN: usize = 16;
 const HDR: usize = 4;
@@ -760,8 +684,6 @@ const USED: usize = 1;
 const PREV_USED: usize = 2;
 const SIZE_MASK: usize = ~15usize;
 const PAGE: usize = 65536;
-// Size classes: below 256 bytes one class per 16 bytes (first level 0); from 256 up, first level
-// floor(log2(size)) - 7 and 16 second-level classes per power of two.
 const SL_LOG: usize = 4;
 const SMALL: usize = 256;
 const FL_COUNT: usize = 25;
@@ -770,9 +692,7 @@ const SL_COUNT: usize = 16;
 static mut FL_MAP: u32 = 0;
 static mut SL_MAP: [u32; FL_COUNT] = [0u32; FL_COUNT];
 static mut HEADS: [usize; FL_COUNT * SL_COUNT] = [0usize; FL_COUNT * SL_COUNT];
-// The end block's address; 0 before the first allocation.
 static mut HEAP_END: usize = 0;
-// The end of the memory the heap took: past it, `sbrk` may have taken memory the heap must skip.
 static mut HEAP_TOP: usize = 0;
 
 const fn word(a: usize) usize {
@@ -791,7 +711,6 @@ const fn floor_log2(x: usize) usize {
     return 31 - (x as u32).leading_zeros();
 }
 
-// The class (first level, second level) of a free block of `size` bytes.
 const fn class_of(size: usize, fl: &mut usize, sl: &mut usize) {
     if size < SMALL {
         *fl = 0;
@@ -840,7 +759,6 @@ fn unlink_free(b: usize) {
     }
 }
 
-// Mark free block `b` free: its footer, and the next block's PREV_USED bit cleared.
 fn put_free(b: usize, size: usize, prev_used: usize) {
     set_word(b, size | prev_used);
     set_word(b + size - 4, size);
@@ -849,9 +767,7 @@ fn put_free(b: usize, size: usize, prev_used: usize) {
     link_free(b);
 }
 
-// A free block of at least `size` bytes, unlinked, or 0.
 fn find_free(size: usize) usize {
-    // Round up to the next class boundary, so any block of the class found fits.
     let mut s = size;
     if s >= SMALL {
         s += (1usize << floor_log2(s) - SL_LOG) - 1;
@@ -880,8 +796,6 @@ fn find_free(size: usize) usize {
     return b;
 }
 
-// Make `b` (a block of at least `size` bytes, out of every list) a used block of `size` bytes: the rest,
-// when it can hold a block, becomes a free one.
 fn take(b: usize, size: usize) {
     let have = bsize(b);
     let prev = word(b) & PREV_USED;
@@ -895,8 +809,6 @@ fn take(b: usize, size: usize) {
     }
 }
 
-// Set the heap up over the memory between `__heap_base` and the current memory size: the first block starts
-// 4 bytes before the first 16-byte boundary past `__heap_base`.
 fn init_heap() {
     let base = (unsafe &__heap_base) as usize + HDR + ALIGN - 1 & ~(ALIGN - 1);
     let top = unsafe sc_wasm_memory_size() * PAGE;
@@ -908,13 +820,9 @@ fn init_heap() {
     }
 }
 
-// Grow the heap so a free block of class at least `size`'s exists; whether it grew. The new memory joins
-// the free block before the end block, or becomes one: asking for an eighth more than `size` covers the
-// rounding up of `find_free`.
 fn grow(size: usize) bool {
     let need = size + (size >> 3) + 4 * MIN_BLOCK;
     let pages = (need + PAGE - 1) / PAGE;
-    // At least 1 MiB at a time: a page per call would cost a `memory.grow` per allocation.
     let ask = if pages < 16 {
         16usize
     } else {
@@ -929,8 +837,6 @@ fn grow(size: usize) bool {
     }
     let start = old as usize * PAGE;
     if start != unsafe HEAP_TOP {
-        // `sbrk` took the memory between: the end block becomes a used block over it, never freed, and the
-        // heap goes on at the first block of the new memory.
         let e = unsafe HEAP_END;
         let n = start + ALIGN - HDR;
         set_word(e, n - e | USED | word(e) & PREV_USED);
@@ -943,8 +849,6 @@ fn grow(size: usize) bool {
     return true;
 }
 
-// Move the end block to `end` (16-byte aligned minus 4): the space between becomes free, merged with the
-// free block before the old end.
 fn extend_heap(end: usize) {
     let old = unsafe HEAP_END;
     let mut b = old;
@@ -960,7 +864,6 @@ fn extend_heap(end: usize) {
     put_free(b, lim - b, prev);
 }
 
-// The block size that holds `n` payload bytes.
 const fn block_size(n: usize) usize {
     let s = n + HDR + ALIGN - 1 & ~(ALIGN - 1);
     return if s < MIN_BLOCK {
@@ -970,7 +873,6 @@ const fn block_size(n: usize) usize {
     };
 }
 
-// `n` bytes aligned to 16, or null. The allocator of this module and of `malloc`.
 fn heap_alloc(n: usize) *mut void {
     if n > 0x7FFF0000 {
         return null;
@@ -1015,7 +917,6 @@ fn heap_free(p: *mut void) {
     put_free(b, size, prev);
 }
 
-// Resize block of payload `p` in place to `size` bytes when it or its free successor allow; whether it did.
 fn resize_in_place(p: *mut void, size: usize) bool {
     let b = p as usize - HDR;
     let have = bsize(b);
@@ -1023,7 +924,6 @@ fn resize_in_place(p: *mut void, size: usize) bool {
         if have - size >= MIN_BLOCK {
             let prev = word(b) & PREV_USED;
             set_word(b, size | USED | prev);
-            // The tail merges with a free successor.
             let mut tail = have - size;
             let n = b + have;
             if (word(n) & USED) == 0 {
@@ -1048,7 +948,7 @@ fn resize_in_place(p: *mut void, size: usize) bool {
     return true;
 }
 
-/// `n` bytes aligned to 16, or null with ENOMEM.
+/// Allocates `n` uninitialized bytes from WASI linear memory, or `null` on failure.
 @export("malloc")
 pub fn malloc(n: usize) *mut void {
     let p = heap_alloc(n);
@@ -1058,13 +958,13 @@ pub fn malloc(n: usize) *mut void {
     return p;
 }
 
-/// Release a block of `malloc`, `calloc`, `realloc` or `aligned_alloc`; null does nothing.
+/// Releases memory previously returned by `malloc`, `calloc`, `realloc`, or `aligned_alloc`.
 @export("free")
 pub fn free(p: *mut void) {
     heap_free(p);
 }
 
-/// `count * n` zeroed bytes, or null (also when the product overflows).
+/// Allocates zero-initialized storage for `count` elements of `n` bytes, or `null` on overflow/OOM.
 @export("calloc")
 pub fn calloc(count: usize, n: usize) *mut void {
     if n != 0 && count > 0x7FFF0000 / n {
@@ -1081,7 +981,7 @@ pub fn calloc(count: usize, n: usize) *mut void {
     return p;
 }
 
-/// Resize block `p` to `n` bytes, moving it when it cannot grow in place; null leaves `p` alone.
+/// Resizes allocation `p` to `n` bytes, preserving up to the smaller of old and new sizes.
 @export("realloc")
 pub fn realloc(p: *mut void, n: usize) *mut void {
     if p == null {
@@ -1113,7 +1013,7 @@ pub fn realloc(p: *mut void, n: usize) *mut void {
     return q;
 }
 
-/// `n` bytes aligned to `align` (a power of two), or null with EINVAL or ENOMEM.
+/// Allocates `n` bytes aligned to power-of-two `align`, or `null` on invalid arguments/OOM.
 @export("aligned_alloc")
 pub fn aligned_alloc(align: usize, n: usize) *mut void {
     if align == 0 || (align & align - 1) != 0 {
@@ -1127,7 +1027,6 @@ pub fn aligned_alloc(align: usize, n: usize) *mut void {
         set_errno(ENOMEM);
         return null;
     }
-    // Room for the alignment and for a free block before the aligned payload.
     let raw = heap_alloc(n + align + MIN_BLOCK);
     if raw == null {
         set_errno(ENOMEM);
@@ -1138,7 +1037,6 @@ pub fn aligned_alloc(align: usize, n: usize) *mut void {
     if p == raw as usize {
         return raw;
     }
-    // Split off the bytes before the aligned payload as a free block.
     let nb = p - HDR;
     let lead = nb - b;
     let total = bsize(b);
@@ -1150,7 +1048,7 @@ pub fn aligned_alloc(align: usize, n: usize) *mut void {
     return addr_mut::<void>(p);
 }
 
-/// POSIX's form of `aligned_alloc`: 0 with the block in `*out`, EINVAL or ENOMEM.
+/// Allocates `n` bytes aligned to `align` into `*out`, returning `0` or an `errno` code.
 @export("posix_memalign")
 pub fn posix_memalign(out: *mut *mut void, align: usize, n: usize) i32 {
     if align < sizeof(*mut void) || (align & align - 1) != 0 {
@@ -1164,9 +1062,7 @@ pub fn posix_memalign(out: *mut *mut void, align: usize, n: usize) i32 {
     return 0;
 }
 
-/// Grow linear memory by `inc` bytes, a multiple of the 64 KiB page (0 asks for the end of memory): the
-/// start of the new memory, which the heap never uses, or -1 as an address with ENOMEM. A negative or
-/// partial-page increment aborts: wasm memory cannot shrink, and wasi-libc's `sbrk` takes whole pages.
+/// Adjusts the WASI heap break by `inc` bytes and returns the previous break address.
 @export("sbrk")
 pub fn sbrk(inc: isize) *mut void {
     if inc == 0 {
@@ -1175,7 +1071,6 @@ pub fn sbrk(inc: isize) *mut void {
     if inc % PAGE as isize != 0 || inc < 0 {
         abort();
     }
-    // The heap takes the memory it starts with first, so the new memory stays outside it.
     if unsafe HEAP_END == 0 {
         init_heap();
     }
@@ -1187,9 +1082,6 @@ pub fn sbrk(inc: isize) *mut void {
     return addr_mut::<void>(old as usize * PAGE);
 }
 
-// ---- strings -------------------------------------------------------------------------------------------
-
-// Copy `n` bytes forward: 8 at a time when both addresses share their alignment mod 8.
 const fn copy(d: *mut u8, s: *const u8, n: usize) {
     let mut i: usize = 0;
     if ((d as usize ^ s as usize) & 7) == 0 {
@@ -1226,7 +1118,6 @@ const fn copy(d: *mut u8, s: *const u8, n: usize) {
     }
 }
 
-// Copy `n` bytes backward, for an overlap where the destination is after the source.
 const fn copy_back(d: *mut u8, s: *const u8, n: usize) {
     let mut i = n;
     if ((d as usize ^ s as usize) & 7) == 0 {
@@ -1245,7 +1136,6 @@ const fn copy_back(d: *mut u8, s: *const u8, n: usize) {
     }
 }
 
-// Set `n` bytes to `c`: 8 at a time past the alignment.
 const fn fill(d: *mut u8, c: u8, n: usize) {
     let mut i: usize = 0;
     while i < n && (d as usize + i & 7) != 0 {
@@ -1263,20 +1153,19 @@ const fn fill(d: *mut u8, c: u8, n: usize) {
     }
 }
 
-/// Copy `n` bytes; the regions must not overlap.
+/// Copies `n` bytes from non-overlapping `src` to `dst` and returns `dst`.
 @export("memcpy")
 pub const fn memcpy(dst: *mut void, src: *const void, n: usize) *mut void {
     copy(dst as *mut u8, src as *const u8, n);
     return dst;
 }
 
-/// Copy `n` bytes; the regions may overlap.
+/// Copies `n` bytes from potentially overlapping `src` to `dst` and returns `dst`.
 @export("memmove")
 pub const fn memmove(dst: *mut void, src: *const void, n: usize) *mut void {
     let d = dst as usize;
     let s = src as usize;
     if d.wrapping_sub(s) >= n {
-        // Also when `d < s`: the difference wraps past `n`.
         copy(dst as *mut u8, src as *const u8, n);
     } else {
         copy_back(dst as *mut u8, src as *const u8, n);
@@ -1284,14 +1173,14 @@ pub const fn memmove(dst: *mut void, src: *const void, n: usize) *mut void {
     return dst;
 }
 
-/// Set `n` bytes to `c` (as an unsigned char).
+/// Fills `n` bytes at `dst` with byte `c` and returns `dst`.
 @export("memset")
 pub const fn memset(dst: *mut void, c: i32, n: usize) *mut void {
     fill(dst as *mut u8, c as u8, n);
     return dst;
 }
 
-/// Compare `n` bytes as unsigned chars: negative, zero or positive.
+/// Compares `n` bytes of `a` and `b` lexicographically as unsigned bytes.
 @export("memcmp")
 pub const fn memcmp(a: *const void, b: *const void, n: usize) i32 {
     let x = a as *const u8;
@@ -1305,7 +1194,7 @@ pub const fn memcmp(a: *const void, b: *const void, n: usize) i32 {
     return 0;
 }
 
-/// The first of `n` bytes equal to `c` (as an unsigned char), or null.
+/// Finds the first occurrence of byte `c` in `p[0..n]`, or `null` if absent.
 @export("memchr")
 pub const fn memchr(p: *const void, c: i32, n: usize) *mut void {
     let s = p as *const u8;
@@ -1318,7 +1207,7 @@ pub const fn memchr(p: *const void, c: i32, n: usize) *mut void {
     return null;
 }
 
-/// The length of NUL-terminated `s`.
+/// Returns the length in bytes of NUL-terminated string `s`.
 @export("strlen")
 pub const fn strlen(s: *const char) usize {
     let p = s as *const u8;
@@ -1329,7 +1218,7 @@ pub const fn strlen(s: *const char) usize {
     return i;
 }
 
-/// The length of `s`, at most `max`.
+/// Returns the length of NUL-terminated string `s`, bounded by `max` bytes.
 @export("strnlen")
 pub const fn strnlen(s: *const char, max: usize) usize {
     let p = s as *const u8;
@@ -1340,7 +1229,7 @@ pub const fn strnlen(s: *const char, max: usize) usize {
     return i;
 }
 
-/// Compare NUL-terminated strings as unsigned chars.
+/// Compares NUL-terminated strings `a` and `b` lexicographically as unsigned bytes.
 @export("strcmp")
 pub const fn strcmp(a: *const char, b: *const char) i32 {
     let x = a as *const u8;
@@ -1352,7 +1241,7 @@ pub const fn strcmp(a: *const char, b: *const char) i32 {
     return (unsafe x[i]) as i32 - (unsafe y[i]) as i32;
 }
 
-/// Compare at most `n` bytes of NUL-terminated strings.
+/// Compares at most `n` bytes of strings `a` and `b` lexicographically.
 @export("strncmp")
 pub const fn strncmp(a: *const char, b: *const char, n: usize) i32 {
     let x = a as *const u8;
@@ -1367,7 +1256,7 @@ pub const fn strncmp(a: *const char, b: *const char, n: usize) i32 {
     return (unsafe x[i]) as i32 - (unsafe y[i]) as i32;
 }
 
-/// The first `c` (as a char) in `s`, its terminator included, or null.
+/// Returns a pointer to the first occurrence of byte `c` in `s` (including NUL), or `null`.
 @export("strchr")
 pub const fn strchr(s: *const char, c: i32) *mut char {
     let p = s as *const u8;
@@ -1384,7 +1273,6 @@ pub const fn strchr(s: *const char, c: i32) *mut char {
     }
 }
 
-// The first `c` in `s`, or its terminator.
 const fn chrnul(s: *const u8, c: u8) *const u8 {
     let mut i: usize = 0;
     while unsafe s[i] != 0 && unsafe s[i] != c {
@@ -1393,7 +1281,7 @@ const fn chrnul(s: *const u8, c: u8) *const u8 {
     return unsafe (s + i);
 }
 
-/// The last `c` (as a char) in `s`, its terminator included, or null.
+/// Returns a pointer to the last occurrence of byte `c` in `s` (including NUL), or `null`.
 @export("strrchr")
 pub const fn strrchr(s: *const char, c: i32) *mut char {
     let p = s as *const u8;
@@ -1409,7 +1297,7 @@ pub const fn strrchr(s: *const char, c: i32) *mut char {
     return null;
 }
 
-/// The first occurrence of `needle` in `hay`, or null; `hay` for an empty needle.
+/// Finds the first occurrence of NUL-terminated `needle` in `hay`, or `null`.
 @export("strstr")
 pub const fn strstr(hay: *const char, needle: *const char) *mut char {
     let h = hay as *const u8;
@@ -1428,14 +1316,14 @@ pub const fn strstr(hay: *const char, needle: *const char) *mut char {
     return null;
 }
 
-/// Copy `src` with its terminator to `dst`; `dst`.
+/// Copies NUL-terminated string `src` into `dst` and returns `dst`.
 @export("strcpy")
 pub const fn strcpy(dst: *mut char, src: *const char) *mut char {
     copy(dst as *mut u8, src as *const u8, strlen(src) + 1);
     return dst;
 }
 
-/// A `malloc` copy of `s`, or null.
+/// Allocates and returns a heap copy of NUL-terminated string `s`, or `null` on OOM.
 @export("strdup")
 pub fn strdup(s: *const char) *mut char {
     let n = strlen(s);
@@ -1446,82 +1334,79 @@ pub fn strdup(s: *const char) *mut char {
     return p as *mut char;
 }
 
-// ---- characters ----------------------------------------------------------------------------------------
-// The C locale: ASCII.
-
-/// Whether `c` is a letter.
+/// Returns non-zero if `c` is an ASCII alphabetic character.
 @export("isalpha")
 pub const fn isalpha(c: i32) i32 {
     return ((c as u32 | 32).wrapping_sub(97) < 26) as i32;
 }
 
-/// Whether `c` is a decimal digit.
+/// Returns non-zero if `c` is an ASCII decimal digit.
 @export("isdigit")
 pub const fn isdigit(c: i32) i32 {
     return ((c as u32).wrapping_sub(48) < 10) as i32;
 }
 
-/// Whether `c` is a letter or a digit.
+/// Returns non-zero if `c` is an ASCII alphanumeric character.
 @export("isalnum")
 pub const fn isalnum(c: i32) i32 {
     return isalpha(c) | isdigit(c);
 }
 
-/// Whether `c` is white space: space, \t, \n, \v, \f or \r.
+/// Returns non-zero if `c` is an ASCII whitespace character.
 @export("isspace")
 pub const fn isspace(c: i32) i32 {
     return (c == 32 || (c as u32).wrapping_sub(9) < 5) as i32;
 }
 
-/// Whether `c` is an uppercase letter.
+/// Returns non-zero if `c` is an ASCII uppercase letter.
 @export("isupper")
 pub const fn isupper(c: i32) i32 {
     return ((c as u32).wrapping_sub(65) < 26) as i32;
 }
 
-/// Whether `c` is a lowercase letter.
+/// Returns non-zero if `c` is an ASCII lowercase letter.
 @export("islower")
 pub const fn islower(c: i32) i32 {
     return ((c as u32).wrapping_sub(97) < 26) as i32;
 }
 
-/// Whether `c` is printable and not a space.
+/// Returns non-zero if `c` is a printable non-space ASCII character.
 @export("isgraph")
 pub const fn isgraph(c: i32) i32 {
     return ((c as u32).wrapping_sub(33) < 94) as i32;
 }
 
-/// Whether `c` is printable, the space included.
+/// Returns non-zero if `c` is a printable ASCII character (including space).
 @export("isprint")
 pub const fn isprint(c: i32) i32 {
     return ((c as u32).wrapping_sub(32) < 95) as i32;
 }
 
-/// Whether `c` is punctuation: printable, not a space, a letter or a digit.
+/// Returns non-zero if `c` is an ASCII punctuation character.
 @export("ispunct")
 pub const fn ispunct(c: i32) i32 {
     return (isgraph(c) != 0 && isalnum(c) == 0) as i32;
 }
 
-/// Whether `c` is a control character.
+/// Returns non-zero if `c` is an ASCII control character.
 @export("iscntrl")
 pub const fn iscntrl(c: i32) i32 {
     return (c as u32 < 32 || c == 127) as i32;
 }
 
-/// Whether `c` is a space or a tab.
+/// Returns non-zero if `c` is ASCII space or horizontal tab.
 @export("isblank")
 pub const fn isblank(c: i32) i32 {
     return (c == 32 || c == 9) as i32;
 }
 
-/// Whether `c` is a hexadecimal digit.
+/// Returns non-zero if `c` is an ASCII hexadecimal digit.
 @export("isxdigit")
 pub const fn isxdigit(c: i32) i32 {
     return (isdigit(c) != 0 || (c as u32 | 32).wrapping_sub(97) < 6) as i32;
 }
 
-/// `c` in uppercase when it is a lowercase letter.
+/// Converts ASCII lowercase letter `c` to uppercase; leaves other values unchanged.
 @export("toupper")
 pub const fn toupper(c: i32) i32 {
     if islower(c) != 0 {
@@ -1530,7 +1415,7 @@ pub const fn toupper(c: i32) i32 {
     return c;
 }
 
-/// `c` in lowercase when it is an uppercase letter.
+/// Converts ASCII uppercase letter `c` to lowercase; leaves other values unchanged.
 @export("tolower")
 pub const fn tolower(c: i32) i32 {
     if isupper(c) != 0 {
@@ -1539,9 +1424,6 @@ pub const fn tolower(c: i32) i32 {
     return c;
 }
 
-// ---- environment ---------------------------------------------------------------------------------------
-
-// The index in `ENV` of the entry for `name` (its first `nl` bytes), or `ENV_LEN`.
 fn env_find(name: *const u8, nl: usize) usize {
     let n = unsafe ENV_LEN;
     for i in 0..n {
@@ -1557,7 +1439,7 @@ fn env_find(name: *const u8, nl: usize) usize {
     return n;
 }
 
-/// The value of environment variable `name`, or null.
+/// Returns the value string of environment variable `name`, or `null` if unset.
 @export("getenv")
 pub fn getenv(name: *const char) *mut char {
     let nl = strnlen(name, 4096);
@@ -1572,8 +1454,7 @@ pub fn getenv(name: *const char) *mut char {
     return unsafe (ENV[i] + (nl + 1));
 }
 
-/// Set environment variable `name` to `value` (when `overwrite` is nonzero or it is unset); 0, or -1 with
-/// EINVAL (an empty name, or one with `=`) or ENOMEM.
+/// Sets environment variable `name` to `value` (updating if `overwrite != 0`), returning `0` or `-1`.
 @export("setenv")
 pub fn setenv(name: *const char, value: *const char, overwrite: i32) i32 {
     let p = name as *const u8;
@@ -1632,7 +1513,7 @@ pub fn setenv(name: *const char, value: *const char, overwrite: i32) i32 {
     return 0;
 }
 
-/// Remove environment variable `name`; 0, or -1 with EINVAL.
+/// Removes environment variable `name`, returning `0` on success or `-1` on invalid name.
 @export("unsetenv")
 pub fn unsetenv(name: *const char) i32 {
     let p = name as *const u8;
@@ -1658,34 +1539,23 @@ pub fn unsetenv(name: *const char) i32 {
     return 0;
 }
 
-/// The environment as `NAME=value` strings ending in null, for the runtime and the test runner (C's
-/// `environ`, which the headers declare as an object this module cannot define).
+/// Returns the process `environ` array pointer.
 @export("__wasilibc_get_environ")
 pub fn environ() *mut *mut char {
     return unsafe ENV;
 }
 
-// ---- integer conversions -------------------------------------------------------------------------------
-
-// What musl's `shgetc` reads, through a cursor: a NUL-terminated string for `strtod` and its kin (`kind` 0),
-// where `get` past the terminator keeps answering 0; or, for the scanf family, a string its NUL ends
-// (`kind` 1) or a stream (`kind` 2), read up to a limit (`limit`, musl's `shlim`): there `get` answers -1 at
-// the end or the limit, and `unget` then does nothing until the next `limit`. `bad` makes the conversion
-// consume nothing.
 struct Scan {
     pub s: *const u8,
     pub pos: usize,
     pub bad: bool,
     pub kind: u8,
-    // The next byte of a scanf string.
     pub at: usize,
     pub st: *mut Stream,
-    // The most bytes `get` reads after `limit`: 0 for no limit, and a negative one ends at once, as musl's.
     pub lim: i64,
     pub end: bool,
 }
 
-// A cursor of `kind` over string `s` or stream `st`.
 const fn scan_of(kind: u8, s: *const u8, st: *mut Stream) Scan {
     return Scan { s: s, pos: 0, bad: false, kind: kind, at: 0, st: st, lim: 0, end: false };
 }
@@ -1711,7 +1581,6 @@ extend Scan {
             self.at += 1;
         } else {
             let f = unsafe &mut *self.st;
-            // The last bytes read stay in front of the new input, for `unget`.
             if f.rpos == f.rend && !fill_input(
                 f,
                 if f.rpos < 8 {
@@ -1746,7 +1615,6 @@ extend Scan {
         }
     }
 
-    // musl's `shlim`: count from here, and read at most `n` bytes (0: no limit).
     const fn limit(self: &mut Scan, n: i64) {
         self.lim = n;
         self.pos = 0;
@@ -1754,7 +1622,6 @@ extend Scan {
         self.bad = false;
     }
 
-    // The bytes the conversion consumed.
     const fn used(self: &Scan) usize {
         return if self.bad {
             0usize
@@ -1764,7 +1631,6 @@ extend Scan {
     }
 }
 
-// The digit value of `c` in bases up to 36, or 255.
 const fn digit_val(c: i32) u32 {
     let u = c as u32;
     if u.wrapping_sub(48) < 10 {
@@ -1776,9 +1642,6 @@ const fn digit_val(c: i32) u32 {
     return 255;
 }
 
-// musl's `__intscan`: an integer in `base` (0: by its prefix) clamped to `lim` (an unsigned type's maximum,
-// or a signed type's maximum plus one, whose low bit 0 marks it signed): the value as unsigned, ERANGE on
-// overflow. Without `pok` (scanf), a "0x" that no hex digit follows consumes nothing.
 fn intscan(f: &mut Scan, base0: u32, lim: u64, pok: bool) u64 {
     let mut base = base0;
     if base > 36 || base == 1 {
@@ -1866,32 +1729,30 @@ fn strtox(s: *const char, end: *mut *mut char, base: i32, lim: u64) u64 {
     return y;
 }
 
-/// `s` as a `long` in `base` (0: by prefix); `*end` past the digits. ERANGE clamps.
+/// Parses signed `isize` integer from `s` in `base`, storing the stop pointer in `*end`.
 @export("strtol")
 pub fn strtol(s: *const char, end: *mut *mut char, base: i32) isize {
     return strtox(s, end, base, 0x80000000u64) as isize;
 }
 
-/// `s` as an `unsigned long`.
+/// Parses unsigned `usize` integer from `s` in `base`, storing the stop pointer in `*end`.
 @export("strtoul")
 pub fn strtoul(s: *const char, end: *mut *mut char, base: i32) usize {
     return strtox(s, end, base, 0xFFFFFFFFu64) as usize;
 }
 
-/// `s` as a `long long`.
+/// Parses signed 64-bit integer from `s` in `base`, storing the stop pointer in `*end`.
 @export("strtoll")
 pub fn strtoll(s: *const char, end: *mut *mut char, base: i32) i64 {
     return strtox(s, end, base, 0x8000000000000000u64) as i64;
 }
 
-/// `s` as an `unsigned long long`.
+/// Parses unsigned 64-bit integer from `s` in `base`, storing the stop pointer in `*end`.
 @export("strtoull")
 pub fn strtoull(s: *const char, end: *mut *mut char, base: i32) u64 {
     return strtox(s, end, base, ~0u64);
 }
 
-// musl's `atoi` and its kin: optional white space and sign, then decimal digits, accumulated negative so
-// the most negative value fits; an overflow wraps.
 const fn ato(s: *const char) i64 {
     let p = s as *const u8;
     let mut i: usize = 0;
@@ -1917,26 +1778,25 @@ const fn ato(s: *const char) i64 {
     };
 }
 
-/// `s` as an `int` in base 10 (an overflow wraps, as C leaves it undefined).
+/// Parses a base-10 `i32` integer from string `s`.
 @export("atoi")
 pub const fn atoi(s: *const char) i32 {
-    // musl accumulates in `int`: the low 32 bits of the `long long` result are the same.
     return ato(s) as i32;
 }
 
-/// `s` as a `long` in base 10.
+/// Parses a base-10 `isize` integer from string `s`.
 @export("atol")
 pub const fn atol(s: *const char) isize {
     return ato(s) as isize;
 }
 
-/// `s` as a `long long` in base 10.
+/// Parses a base-10 `i64` integer from string `s`.
 @export("atoll")
 pub const fn atoll(s: *const char) i64 {
     return ato(s);
 }
 
-/// |x|.
+/// Returns the absolute value of `i32` integer `x`.
 @export("abs")
 pub const fn abs(x: i32) i32 {
     return if x < 0 {
@@ -1946,7 +1806,7 @@ pub const fn abs(x: i32) i32 {
     };
 }
 
-/// |x| of a `long`.
+/// Returns the absolute value of `isize` integer `x`.
 @export("labs")
 pub const fn labs(x: isize) isize {
     return if x < 0 {
@@ -1956,7 +1816,7 @@ pub const fn labs(x: isize) isize {
     };
 }
 
-/// |x| of a `long long`.
+/// Returns the absolute value of `i64` integer `x`.
 @export("llabs")
 pub const fn llabs(x: i64) i64 {
     return if x < 0 {
@@ -1984,50 +1844,44 @@ extern "C" "stdlib.h" {
     }
 }
 
-/// The quotient of `n / d` truncated toward zero, and its remainder.
+/// Computes quotient and remainder of `n / d` as `div_t`.
 @export("div")
 pub const fn div(n: i32, d: i32) div_t {
     return div_t { quot: n / d, rem: n % d };
 }
 
-/// `div` of `long`s.
+/// Computes quotient and remainder of `n / d` as `ldiv_t`.
 @export("ldiv")
 pub const fn ldiv(n: isize, d: isize) ldiv_t {
     return ldiv_t { quot: n / d, rem: n % d };
 }
 
-/// `div` of `long long`s.
+/// Computes quotient and remainder of `n / d` as `lldiv_t`.
 @export("lldiv")
 pub const fn lldiv(n: i64, d: i64) lldiv_t {
     return lldiv_t { quot: n / d, rem: n % d };
 }
 
-// musl's generator: a 64-bit linear congruential state, its top 31 bits per value.
 static mut RAND_SEED: u64 = 0;
 
-/// Seed `rand`.
+/// Seeds the C standard library pseudo-random number generator with `s`.
 @export("srand")
 pub fn srand(s: u32) {
     unsafe RAND_SEED = (s as u64).wrapping_sub(1);
 }
 
-/// A value in 0..=2^31 - 1.
+/// Returns the next pseudo-random integer in `0..=RAND_MAX`.
 @export("rand")
 pub fn rand() i32 {
     unsafe RAND_SEED = unsafe RAND_SEED.wrapping_mul(6364136223846793005u64).wrapping_add(1);
     return (unsafe RAND_SEED >> 33) as i32;
 }
 
-// ---- time ----------------------------------------------------------------------------------------------
-
 extern "C" "time.h" {
     pub struct timespec {
         pub tv_sec: i64,
         pub tv_nsec: isize,
     }
-    // What a `clockid_t` points at. The header's clocks `_CLOCK_REALTIME` and `_CLOCK_MONOTONIC` are
-    // `const` objects, which no Super-C definition is: `super_rt.h` spells `CLOCK_REALTIME` and
-    // `CLOCK_MONOTONIC` as their WASI clock id plus one, cast to `clockid_t`.
     @import("struct __clockid")
     pub type ClockTag;
     pub struct tm {
@@ -2049,7 +1903,7 @@ extern "C" "time.h" {
     }
 }
 
-/// The time of clock `clock` (`CLOCK_REALTIME` or `CLOCK_MONOTONIC`) through `tp`; 0, or -1 with errno.
+/// Reads the WASI clock selected by `clock` into `*tp`, returning `0` or `-1`.
 @export("clock_gettime")
 pub fn clock_gettime(clock: *const ClockTag, tp: *mut timespec) i32 {
     let mut ts: u64 = 0;
@@ -2061,7 +1915,7 @@ pub fn clock_gettime(clock: *const ClockTag, tp: *mut timespec) i32 {
     return 0;
 }
 
-/// Seconds since the epoch, also stored through `out` when it is not null.
+/// Returns current UTC wall-clock seconds since the Unix epoch and optionally writes `*out`.
 @export("time")
 pub fn time(out: *mut i64) i64 {
     let mut ts: u64 = 0;
@@ -2073,11 +1927,9 @@ pub fn time(out: *mut i64) i64 {
     return t;
 }
 
-// The monotonic time `clock` counts from: its first call, as wasi-libc's process-clock emulation does.
 static mut CLOCK_START: u64 = 0;
 
-/// The process time in `CLOCKS_PER_SEC` (10^9) units: WASI has no process clock, so the monotonic time
-/// since the first call.
+/// Returns processor time elapsed in `CLOCKS_PER_SEC` ticks.
 @export("clock")
 pub fn clock() i64 {
     let mut ts: u64 = 0;
@@ -2090,13 +1942,12 @@ pub fn clock() i64 {
     return (ts - unsafe CLOCK_START) as i64;
 }
 
-/// `a - b` in seconds.
+/// Returns the difference `a - b` between two Unix timestamps in seconds as `f64`.
 @export("difftime")
 pub const fn difftime(a: i64, b: i64) f64 {
     return a as f64 - b as f64;
 }
 
-// Wait `ns` nanoseconds on the monotonic clock; the WASI errno.
 fn sleep_ns(ns: u64) u16 {
     let sub = Subscription {
         userdata: 0,
@@ -2116,7 +1967,7 @@ fn sleep_ns(ns: u64) u16 {
     return ev.error;
 }
 
-/// Sleep for `*req`; 0, or -1 with EINVAL for an invalid time. A sleep is never interrupted.
+/// Sleeps for the duration specified by `*req` using WASI `poll_oneoff`.
 @export("nanosleep")
 pub fn nanosleep(req: *const timespec, _rem: *mut timespec) i32 {
     let s = unsafe (*req).tv_sec;
@@ -2137,16 +1988,12 @@ pub fn nanosleep(req: *const timespec, _rem: *mut timespec) i32 {
     return 0;
 }
 
-/// Sleep `secs` seconds; 0.
+/// Sleeps for `secs` seconds, returning remaining unslept seconds (`0` on completion).
 @export("sleep")
 pub fn sleep(secs: u32) u32 {
     let _ = sleep_ns(secs as u64 * 1000000000);
     return 0;
 }
-
-// ---- broken-down time ----------------------------------------------------------------------------------
-//
-// musl's calendar arithmetic. WASI has no time zone: local time is UTC, as wasi-libc's.
 
 const LEAPOCH: i64 = 946684800 + 86400 * (31 + 29);
 const DAYS_PER_400Y: i64 = 365 * 400 + 97;
@@ -2183,8 +2030,6 @@ static mut LOCAL_TM: tm = tm {
     nsec: 0,
 };
 
-// musl's `__secs_to_tm`: the calendar fields of `t` seconds past the epoch; false when the year overflows
-// an int.
 const fn secs_to_tm(t: i64, out: &mut tm) bool {
     let days_in_month = [31, 30, 31, 30, 31, 31, 30, 31, 30, 31, 31, 29];
     if t < INT_MIN as i64 * 31622400 || t > INT_MAX as i64 * 31622400 {
@@ -2251,8 +2096,6 @@ const fn secs_to_tm(t: i64, out: &mut tm) bool {
     return true;
 }
 
-// musl's `__year_to_secs`: the seconds from the epoch to the start of year `year` (past 1900), and whether
-// it is a leap year.
 const fn year_to_secs(year: i64, is_leap: &mut bool) i64 {
     if (year as u64).wrapping_sub(2) <= 136 {
         let y = year as i32;
@@ -2300,7 +2143,6 @@ const fn year_to_secs(year: i64, is_leap: &mut bool) i64 {
     return (year - 100) * 31536000 + leaps as i64 * 86400 + 946684800 + 86400;
 }
 
-// musl's `__tm_to_secs`: the seconds from the epoch to the time `t` names, its fields out of range carried.
 const fn tm_to_secs(t: &tm) i64 {
     let mut year = t.tm_year as i64;
     let mut month = t.tm_mon;
@@ -2327,7 +2169,7 @@ const fn tm_to_secs(t: &tm) i64 {
     return s;
 }
 
-/// The UTC calendar time of `*t`, in a static `tm`; null with EOVERFLOW when its year overflows an int.
+/// Converts Unix timestamp `*t` into UTC broken-down calendar time in static storage.
 @export("gmtime")
 pub fn gmtime(t: *const i64) *mut tm {
     let out = unsafe &mut GM_TM;
@@ -2341,8 +2183,7 @@ pub fn gmtime(t: *const i64) *mut tm {
     return out;
 }
 
-/// The local calendar time of `*t` (UTC: WASI has no time zone), in a static `tm` of its own; null with
-/// EOVERFLOW when its year overflows an int.
+/// Converts Unix timestamp `*t` into broken-down calendar time (UTC under WASI).
 @export("localtime")
 pub fn localtime(t: *const i64) *mut tm {
     let s = unsafe *t;
@@ -2357,8 +2198,7 @@ pub fn localtime(t: *const i64) *mut tm {
     return out;
 }
 
-/// The seconds since the epoch of local time `*t` (UTC), whose fields it normalizes; -1 with EOVERFLOW
-/// when the year overflows an int.
+/// Normalizes broken-down calendar time `*t` and converts it to a Unix timestamp.
 @export("mktime")
 pub fn mktime(t: *mut tm) i64 {
     let s = tm_to_secs(unsafe &*t);
@@ -2384,7 +2224,6 @@ pub fn mktime(t: *mut tm) i64 {
     return s;
 }
 
-// musl's `is_leap` of `strftime`: whether year `y` (past 1900) is a leap year.
 const fn tm_is_leap(y0: i32) bool {
     let mut y = y0;
     if y > INT_MAX - 1900 {
@@ -2394,7 +2233,6 @@ const fn tm_is_leap(y0: i32) bool {
     return y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
 }
 
-// musl's `week_num`: the ISO 8601 week of `t`.
 const fn week_num(t: &tm) i32 {
     let wday = t.tm_wday as u32;
     let yday = t.tm_yday as u32;
@@ -2448,8 +2286,6 @@ const ABMON_NAMES: [str<'static>; 12] = [
     "Dec",
 ];
 
-// musl's `__strftime_fmt_1`: conversion `f` of `t` with padding `pad`, its text (in `s` or static) and its
-// length in `*l`; null for an unknown conversion or a nested format that did not fit.
 fn strftime_one(s: &mut [u8; 100], l: &mut usize, f: u8, t: &tm, pad: u8) *const u8 {
     let mut val: i64 = 0;
     let mut width: i32 = 2;
@@ -2458,7 +2294,6 @@ fn strftime_one(s: &mut [u8; 100], l: &mut usize, f: u8, t: &tm, pad: u8) *const
     let mut nested: *const u8 = null;
     let mut number = true;
     if f == 97 || f == 65 {
-        // a A
         number = false;
         if t.tm_wday as u32 <= 6 {
             text = if f == 97 {
@@ -2468,7 +2303,6 @@ fn strftime_one(s: &mut [u8; 100], l: &mut usize, f: u8, t: &tm, pad: u8) *const
             };
         }
     } else if f == 104 || f == 98 || f == 66 {
-        // h b B
         number = false;
         if t.tm_mon as u32 <= 11 {
             text = if f == 66 {
@@ -2623,8 +2457,6 @@ fn strftime_one(s: &mut [u8; 100], l: &mut usize, f: u8, t: &tm, pad: u8) *const
     return &s[0];
 }
 
-// musl's `__strftime_l`: format `t` by `f` into the `n` bytes at `s`; the length without the NUL, or 0 when
-// the text and its NUL do not fit or a conversion is unknown.
 fn strftime_into(s: *mut u8, n: usize, f0: *const u8, t: &tm) usize {
     let mut f = f0;
     let mut l: usize = 0;
@@ -2672,7 +2504,6 @@ fn strftime_into(s: *mut u8, n: usize, f0: *const u8, t: &tm) usize {
             break;
         }
         if width != 0 {
-            // The sign and the leading zeros go, then the digits left decide the '+'.
             if unsafe tx[0] == 43 || unsafe tx[0] == 45 {
                 tx = unsafe (tx + 1);
                 k -= 1;
@@ -2724,18 +2555,11 @@ fn strftime_into(s: *mut u8, n: usize, f0: *const u8, t: &tm) usize {
     return 0;
 }
 
-/// Format `t` by `f` into the `n` bytes at `s`, as C's `strftime` in the C locale; the length without the
-/// NUL, or 0 when it does not fit.
+/// Formats broken-down time `*t` according to format string `f` into `s[0..n]`.
 @export("strftime")
 pub fn strftime(s: *mut char, n: usize, f: *const char, t: *const tm) usize {
     return strftime_into(s as *mut u8, n, f as *const u8, unsafe &*t);
 }
-
-// ---- paths ---------------------------------------------------------------------------------------------
-//
-// WASI opens paths relative to a directory descriptor: the directories the host preopened (`--dir`), each
-// under the path it was given. A path resolves against the working directory (a string: WASI has none),
-// then against the preopen whose path is its longest prefix (wasi-libc's `__wasilibc_find_abspath`).
 
 struct Preopen {
     pub prefix: *mut u8,
@@ -2746,14 +2570,11 @@ struct Preopen {
 static mut PRE: *mut Preopen = null;
 static mut PRE_LEN: usize = 0;
 static mut PRE_DONE: bool = false;
-// The working directory: "/" until `chdir`; owned (`CWD_OWN`) after one.
 static mut CWD: *mut u8 = null;
 static mut CWD_OWN: bool = false;
-// The absolute form of the last path resolved, grown geometrically.
 static mut ABS_BUF: *mut u8 = null;
 static mut ABS_CAP: usize = 0;
 
-// Read the preopened directories once: descriptors 3 up until the first that is not one.
 fn preopens_init() {
     if unsafe PRE_DONE {
         return;
@@ -2761,7 +2582,6 @@ fn preopens_init() {
     unsafe PRE_DONE = true;
     let mut cap: usize = 0;
     let mut fd: i32 = 3;
-    // A process has fewer than 2^31 descriptors: the loop ends at the first one WASI reports bad.
     while fd > 0 {
         let mut ps = PreStat { tag: 0, name_len: 0 };
         let e = unsafe sc_wasi_fd_prestat_get(fd, &mut ps);
@@ -2781,7 +2601,6 @@ fn preopens_init() {
                 exit_now(71);
             }
             unsafe name[nl] = 0;
-            // Strip the leading "/" and "./" parts, as wasi-libc does.
             let mut k: usize = 0;
             loop {
                 if unsafe name[k] == 47 {
@@ -2818,7 +2637,6 @@ fn preopens_init() {
     }
 }
 
-// Whether preopen prefix `pre` (`pl` bytes) is a path prefix of `path` (no leading "/").
 const fn prefix_matches(pre: *const u8, pl: usize, path: *const u8) bool {
     if unsafe path[0] != 47 && pl == 0 {
         return true;
@@ -2836,8 +2654,6 @@ const fn prefix_matches(pre: *const u8, pl: usize, path: *const u8) bool {
     return last == 47 || last == 0;
 }
 
-// `path` made absolute against the working directory: `path` itself when absolute, else `ABS_BUF`; null
-// when no memory is left.
 fn make_absolute(path: *const u8) *const u8 {
     if unsafe path[0] == 47 {
         return path;
@@ -2888,8 +2704,6 @@ fn make_absolute(path: *const u8) *const u8 {
     return b;
 }
 
-// The preopen descriptor that `path` resolves under, with the path relative to it in `*rel` ("." for the
-// preopen itself) and the preopen's prefix in `*pre`; -1 with errno when none or out of memory.
 fn find_rel(path: *const char, rel: &mut *const u8, pre: &mut *const u8) i32 {
     preopens_init();
     let abs0 = make_absolute(path as *const u8);
@@ -2928,8 +2742,6 @@ fn find_rel(path: *const char, rel: &mut *const u8, pre: &mut *const u8) i32 {
     return fd;
 }
 
-// `find_rel` for a path that only needs the descriptor and the relative path; ENOENT when it fails, as
-// wasi-libc reports.
 fn resolve(path: *const char, rel: &mut *const u8) i32 {
     let mut pre: *const u8 = null;
     let fd = find_rel(path, rel, &mut pre);
@@ -2939,8 +2751,6 @@ fn resolve(path: *const char, rel: &mut *const u8) i32 {
     return fd;
 }
 
-// A copy of `p` (NUL-terminated) on the heap, or null: the second path of a two-path call, which a
-// second resolution would overwrite.
 fn dup_path(p: *const u8) *mut u8 {
     let n = strlen(p as *const char);
     let d = heap_alloc(n + 1) as *mut u8;
@@ -2950,8 +2760,7 @@ fn dup_path(p: *const u8) *mut u8 {
     return d;
 }
 
-/// The working directory into `buf` (`size` bytes), or a `malloc` copy when `buf` is null; null with ERANGE
-/// when it does not fit.
+/// Writes the current working directory path into `buf[0..size]`, or allocates if `buf == null`.
 @export("getcwd")
 pub fn getcwd(buf: *mut char, size: usize) *mut char {
     let cwd = if unsafe CWD == null {
@@ -2975,7 +2784,7 @@ pub fn getcwd(buf: *mut char, size: usize) *mut char {
     return buf;
 }
 
-/// Change the working directory to `path`, which must be a directory; 0, or -1 with errno.
+/// Changes the WASI virtual current working directory to `path`, returning `0` or `-1`.
 @export("chdir")
 pub fn chdir(path: *const char) i32 {
     let mut rel: *const u8 = null;
@@ -3028,9 +2837,6 @@ pub fn chdir(path: *const char) i32 {
     return 0;
 }
 
-// ---- files ---------------------------------------------------------------------------------------------
-
-// The `<fcntl.h>`, `<sys/stat.h>` and `<dirent.h>` values of wasi-libc.
 const O_APPEND: i32 = 1;
 const O_NONBLOCK: i32 = 4;
 const O_CREAT: i32 = 1 << 12;
@@ -3082,7 +2888,6 @@ const fn ts_of(t: u64) timespec {
     return timespec { tv_sec: (t / 1000000000) as i64, tv_nsec: (t % 1000000000) as isize };
 }
 
-// cloudlibc's `to_public_stat`.
 const fn put_stat(fs: &FileStat, out: *mut stat) {
     let mode = if fs.filetype == 1 {
         S_IFBLK
@@ -3118,7 +2923,6 @@ const fn put_stat(fs: &FileStat, out: *mut stat) {
     };
 }
 
-// cloudlibc's `openat` without a mode: the rights the access mode asks, within what the directory passes on.
 fn open_at(dirfd: i32, path: *const u8, oflag: i32) i32 {
     let mut max = ~(RIGHTS_FD_DATASYNC | RIGHTS_FD_READ | RIGHTS_FD_WRITE | RIGHTS_FD_ALLOCATE | RIGHTS_FD_READDIR | RIGHTS_FD_FILESTAT_SET_SIZE);
     let acc = oflag & O_ACCMODE;
@@ -3161,8 +2965,7 @@ fn open_at(dirfd: i32, path: *const u8, oflag: i32) i32 {
     return fd;
 }
 
-/// Open `path` with `oflag` (`O_*`); a descriptor, or -1 with errno. WASI has no permission bits: the
-/// mode argument is ignored.
+/// Opens or creates `path` relative to preopened WASI directories with `oflag`.
 @export("open")
 pub fn open(path: *const char, oflag: i32, ...) i32 {
     let mut rel: *const u8 = null;
@@ -3173,13 +2976,13 @@ pub fn open(path: *const char, oflag: i32, ...) i32 {
     return open_at(dirfd, rel, oflag);
 }
 
-/// Create `path`, or truncate it, for writing: `open` with `O_WRONLY | O_CREAT | O_TRUNC`.
+/// Creates or truncates `path` for writing with `mode` (`O_WRONLY | O_CREAT | O_TRUNC`).
 @export("creat")
 pub fn creat(path: *const char, mode: u32) i32 {
     return open(path, O_WRONLY | O_CREAT | O_TRUNC, mode);
 }
 
-/// Close descriptor `fd`; 0, or -1 with errno.
+/// Closes file descriptor `fd`, returning `0` on success or `-1` on error.
 @export("close")
 pub fn close(fd: i32) i32 {
     let e = unsafe sc_wasi_fd_close(fd);
@@ -3189,7 +2992,7 @@ pub fn close(fd: i32) i32 {
     return 0;
 }
 
-/// Read up to `n` bytes; the count, 0 at end of file, or -1 with errno.
+/// Reads up to `n` bytes from descriptor `fd` into `buf`, returning bytes read or `-1`.
 @export("read")
 pub fn read(fd: i32, buf: *mut void, n: usize) isize {
     let iov = IoVec { buf: buf as *const u8, len: n };
@@ -3208,7 +3011,7 @@ pub fn read(fd: i32, buf: *mut void, n: usize) isize {
     return got as isize;
 }
 
-/// Write up to `n` bytes; the count, or -1 with errno.
+/// Writes up to `n` bytes from `buf` to descriptor `fd`, returning bytes written or `-1`.
 @export("write")
 pub fn write(fd: i32, buf: *const void, n: usize) isize {
     let iov = IoVec { buf: buf as *const u8, len: n };
@@ -3227,7 +3030,7 @@ pub fn write(fd: i32, buf: *const void, n: usize) isize {
     return put as isize;
 }
 
-/// Read up to `n` bytes at `offset` without moving the file offset; the count, 0 at EOF, or -1 with errno.
+/// Reads up to `n` bytes from `fd` at `offset` without altering the file cursor.
 @export("pread")
 pub fn pread(fd: i32, buf: *mut void, n: usize, offset: i64) isize {
     if offset < 0 {
@@ -3250,7 +3053,7 @@ pub fn pread(fd: i32, buf: *mut void, n: usize, offset: i64) isize {
     return got as isize;
 }
 
-/// Write up to `n` bytes at `offset` without moving the file offset; the count, or -1 with errno.
+/// Writes up to `n` bytes to `fd` at `offset` without altering the file cursor.
 @export("pwrite")
 pub fn pwrite(fd: i32, buf: *const void, n: usize, offset: i64) isize {
     if offset < 0 {
@@ -3273,20 +3076,18 @@ pub fn pwrite(fd: i32, buf: *const void, n: usize, offset: i64) isize {
     return put as isize;
 }
 
-/// Move the offset of `fd`; the new offset, or -1 with errno (ESPIPE where it cannot seek).
+/// Repositions the file offset of `fd` according to `offset` and `whence`.
 @export("lseek")
 pub fn lseek(fd: i32, offset: i64, whence: i32) i64 {
     return seek(fd, offset, whence);
 }
 
-/// The offset of `fd`, or -1 with errno: the header's `lseek` macro calls it for `lseek(fd, 0, SEEK_CUR)`
-/// with constant arguments.
+/// Returns the current file offset of `fd` without moving the cursor.
 @export("__wasilibc_tell")
 pub fn wasilibc_tell(fd: i32) i64 {
     return seek(fd, 0, 1);
 }
 
-// `lseek`, under a name no header macro rewrites.
 fn seek(fd: i32, offset: i64, whence: i32) i64 {
     let mut at: u64 = 0;
     let e = unsafe sc_wasi_fd_seek(fd, offset, whence as u8, &mut at);
@@ -3303,7 +3104,7 @@ fn seek(fd: i32, offset: i64, whence: i32) i64 {
     return at as i64;
 }
 
-/// Flush `fd` to storage; 0, or -1 with errno.
+/// Flushes data and metadata of `fd` to storage via WASI `fd_sync`.
 @export("fsync")
 pub fn fsync(fd: i32) i32 {
     let e = unsafe sc_wasi_fd_sync(fd);
@@ -3320,7 +3121,7 @@ pub fn fsync(fd: i32) i32 {
     return 0;
 }
 
-/// Whether `fd` is a terminal: a character device that cannot seek.
+/// Returns `1` if `fd` refers to a character device/TTY, else `0`.
 @export("isatty")
 pub fn isatty(fd: i32) i32 {
     let mut st = FdStat { filetype: 0, flags: 0, rights_base: 0, rights_inheriting: 0 };
@@ -3336,8 +3137,7 @@ pub fn isatty(fd: i32) i32 {
     return 1;
 }
 
-/// The status flags (F_GETFL, 3) or set them (F_SETFL, 4); F_GETFD answers FD_CLOEXEC and F_SETFD
-/// succeeds, as WASI has no exec.
+/// Performs file-descriptor control operation `cmd` on `fd`.
 @export("fcntl")
 pub fn fcntl(fd: i32, cmd: i32, ...) i32 {
     if cmd == 1 {
@@ -3381,7 +3181,6 @@ pub fn fcntl(fd: i32, cmd: i32, ...) i32 {
     return -1;
 }
 
-// `stat` and `lstat` over the resolved path.
 fn stat_at(path: *const char, out: *mut stat, follow: bool) i32 {
     let mut rel: *const u8 = null;
     let dirfd = resolve(path, &mut rel);
@@ -3407,19 +3206,19 @@ fn stat_at(path: *const char, out: *mut stat, follow: bool) i32 {
     return 0;
 }
 
-/// The status of `path`, following a symbolic link; 0, or -1 with errno.
+/// Retrieves file metadata for `path` into `*out`, following symbolic links.
 @export("stat")
 pub fn c_stat(path: *const char, out: *mut stat) i32 {
     return stat_at(path, out, true);
 }
 
-/// The status of `path` itself, a symbolic link included.
+/// Retrieves file metadata for `path` into `*out` without following a final symlink.
 @export("lstat")
 pub fn lstat(path: *const char, out: *mut stat) i32 {
     return stat_at(path, out, false);
 }
 
-/// The status of descriptor `fd`.
+/// Retrieves file metadata for open descriptor `fd` into `*out`.
 @export("fstat")
 pub fn fstat(fd: i32, out: *mut stat) i32 {
     let mut fs = zero_filestat();
@@ -3431,7 +3230,7 @@ pub fn fstat(fd: i32, out: *mut stat) i32 {
     return 0;
 }
 
-/// Make directory `path` (WASI has no permission bits: `mode` is ignored); 0, or -1 with errno.
+/// Creates directory `path` under a preopened WASI root.
 @export("mkdir")
 pub fn mkdir(path: *const char, _mode: u32) i32 {
     let mut rel: *const u8 = null;
@@ -3446,7 +3245,7 @@ pub fn mkdir(path: *const char, _mode: u32) i32 {
     return 0;
 }
 
-/// Remove empty directory `path`.
+/// Removes empty directory `path` under a preopened WASI root.
 @export("rmdir")
 pub fn rmdir(path: *const char) i32 {
     let mut rel: *const u8 = null;
@@ -3461,7 +3260,7 @@ pub fn rmdir(path: *const char) i32 {
     return 0;
 }
 
-/// Remove file `path`.
+/// Unlinks file or symlink `path` under a preopened WASI root.
 @export("unlink")
 pub fn unlink(path: *const char) i32 {
     let mut rel: *const u8 = null;
@@ -3476,7 +3275,7 @@ pub fn unlink(path: *const char) i32 {
     return 0;
 }
 
-/// Remove file or empty directory `path`.
+/// Removes file or empty directory `path`, returning `0` or `-1`.
 @export("remove")
 pub fn remove(path: *const char) i32 {
     let mut rel: *const u8 = null;
@@ -3505,8 +3304,6 @@ pub fn remove(path: *const char) i32 {
     return 0;
 }
 
-// The two resolutions of a two-path call: the first relative path copied, as the second overwrites the
-// shared buffer. -1 with ENOENT when either fails.
 fn resolve2(a: *const char, b: *const char, fa: &mut i32, ra: &mut *mut u8, fb: &mut i32, rb: &mut *const u8) bool {
     let mut r: *const u8 = null;
     *fa = resolve(a, &mut r);
@@ -3526,7 +3323,7 @@ fn resolve2(a: *const char, b: *const char, fa: &mut i32, ra: &mut *mut u8, fb: 
     return true;
 }
 
-/// Rename `from` to `to`, replacing `to`; 0, or -1 with errno.
+/// Renames filesystem entry `from` to `to` across preopened WASI directories.
 @export("rename")
 pub fn rename(from: *const char, to: *const char) i32 {
     let mut fa: i32 = -1;
@@ -3551,7 +3348,7 @@ pub fn rename(from: *const char, to: *const char) i32 {
     return 0;
 }
 
-/// Make `to` a hard link to `from`.
+/// Creates a hard link at `to` referring to `from`.
 @export("link")
 pub fn link(from: *const char, to: *const char) i32 {
     let mut fa: i32 = -1;
@@ -3577,7 +3374,7 @@ pub fn link(from: *const char, to: *const char) i32 {
     return 0;
 }
 
-/// Make `link` a symbolic link that holds `target`.
+/// Creates symbolic link `link` pointing to `target`.
 @export("symlink")
 pub fn symlink(target: *const char, link: *const char) i32 {
     let mut rel: *const u8 = null;
@@ -3592,15 +3389,14 @@ pub fn symlink(target: *const char, link: *const char) i32 {
     return 0;
 }
 
-/// WASI has no permission bits: -1 with ENOSYS, as wasi-libc answers.
+/// Returns `-1` with `ENOSYS` because WASI does not expose POSIX permission bits.
 @export("chmod")
 pub fn chmod(_path: *const char, _mode: u32) i32 {
     set_errno(ENOSYS);
     return -1;
 }
 
-/// Whether `path` exists (`mode` F_OK, 0) or grants the R_OK, W_OK, X_OK bits it asks: WASI checks
-/// rights per descriptor, so an existing path passes.
+/// Checks whether `path` exists under preopened WASI directories.
 @export("access")
 pub fn access(path: *const char, _mode: i32) i32 {
     let mut st = stat {
@@ -3623,7 +3419,6 @@ pub fn access(path: *const char, _mode: i32) i32 {
     return stat_at(path, &mut st, true);
 }
 
-// cloudlibc's `utimens_get_timestamps`: the times and the WASI flags; false for an invalid time.
 const fn utime_args(times: *const timespec, at: &mut u64, mt: &mut u64, fl: &mut u16) bool {
     if times == null {
         *fl = 2 | 8;
@@ -3661,7 +3456,7 @@ const fn utime_args(times: *const timespec, at: &mut u64, mt: &mut u64, fl: &mut
     return true;
 }
 
-/// Set the access and modification times of `path` (`dirfd` must be AT_FDCWD); 0, or -1 with errno.
+/// Sets access and modification timestamps on `path` via WASI `path_filestat_set_times`.
 @export("utimensat")
 pub fn utimensat(_dirfd: i32, path: *const char, times: *const timespec, flag: i32) i32 {
     let mut at: u64 = 0;
@@ -3696,7 +3491,7 @@ pub fn utimensat(_dirfd: i32, path: *const char, times: *const timespec, flag: i
     return 0;
 }
 
-/// The target of symbolic link `path` into `buf` (not NUL-terminated); its length, or -1 with errno.
+/// Reads symbolic link `path` into `buf[0..cap]`, returning byte count or `-1`.
 @export("readlink")
 pub fn readlink(path: *const char, buf: *mut char, cap: usize) isize {
     let mut rel: *const u8 = null;
@@ -3720,7 +3515,6 @@ pub fn readlink(path: *const char, buf: *mut char, cap: usize) isize {
     return n as isize;
 }
 
-// The count of slashes at `s`.
 const fn slash_len(s: *const u8) usize {
     let mut i: usize = 0;
     while unsafe s[i] == 47 {
@@ -3729,15 +3523,13 @@ const fn slash_len(s: *const u8) usize {
     return i;
 }
 
-/// musl's `realpath`: `path` absolute, with `.`, `..` and symbolic links resolved, into `out` (PATH_MAX,
-/// 4096 bytes) or a `malloc` copy when `out` is null; null with errno.
+/// Resolves `path` to a normalized absolute path within preopened WASI directories.
 @export("realpath")
 pub fn realpath(path: *const char, out: *mut char) *mut char {
     if path == null {
         set_errno(EINVAL);
         return null;
     }
-    // The components still to resolve sit at the end of `stack`; `output` holds the resolved prefix.
     let mut stack = [0u8; 4097];
     let mut output = [0u8; 4096];
     let len = strnlen(path, 4097);
@@ -3755,11 +3547,8 @@ pub fn realpath(path: *const char, out: *mut char) *mut char {
     let mut nup: usize = 0;
     let mut check_dir = false;
     copy(&mut stack[p], path as *const u8, len + 1);
-    // Each pass moves one component to `output`, or replaces a link by its target (at most 40 links, as
-    // SYMLOOP_MAX allows); the slashes after a component go with it.
     loop {
         if stack[p] == 47 {
-            // A path starting with '/' resets the output; an initial "//" (and no third '/') stays.
             check_dir = false;
             nup = 0;
             q = 0;
@@ -3783,8 +3572,6 @@ pub fn realpath(path: *const char, out: *mut char) *mut char {
             p += slash_len(&stack[p]);
             continue;
         }
-        // The component goes onto the output at once, for readlink, but the output grows past it only
-        // once it is known not to be a link.
         if q != 0 && output[q - 1] != 47 {
             if p == 0 {
                 set_errno(ENAMETOOLONG);
@@ -3805,14 +3592,12 @@ pub fn realpath(path: *const char, out: *mut char) *mut char {
         let mut link = true;
         if l0 == 2 && stack[p - 2] == 46 && stack[p - 1] == 46 {
             up = true;
-            // ".." cancels a known component; with none, it is kept for the working directory.
             if q <= 3 * nup {
                 nup += 1;
                 q += l;
                 p += slash_len(&stack[p]);
                 continue;
             }
-            // Components already known to be directories need no readlink for "..".
             if !check_dir {
                 link = false;
             }
@@ -3834,7 +3619,6 @@ pub fn realpath(path: *const char, out: *mut char) *mut char {
                     return null;
                 }
                 let ku = k as usize;
-                // Link contents ending in '/' drop the slashes already on the stack.
                 if stack[ku - 1] == 47 {
                     p += slash_len(&stack[p]);
                 }
@@ -3869,7 +3653,6 @@ pub fn realpath(path: *const char, out: *mut char) *mut char {
             return null;
         }
         let mut l = strlen(((&stack[0]) as *const u8) as *const char);
-        // Cancel the initial ".." components against the working directory.
         let mut pp: usize = 0;
         while nup > 0 {
             nup -= 1;
@@ -3903,8 +3686,6 @@ pub fn realpath(path: *const char, out: *mut char) *mut char {
     return strdup(((&output[0]) as *const u8) as *const char);
 }
 
-// ---- directories ---------------------------------------------------------------------------------------
-
 extern "C" "dirent.h" {
     pub type DIR;
     @import("struct dirent")
@@ -3912,8 +3693,6 @@ extern "C" "dirent.h" {
     pub type dirent;
 }
 
-// cloudlibc's `struct _DIR`: the descriptor, the cookie of the next entry, the buffer of raw WASI entries,
-// and the `struct dirent` the last `readdir` returned (its name after the 9 bytes `d_ino` and `d_type`).
 struct Dir {
     pub fd: i32,
     pub cookie: u64,
@@ -3926,10 +3705,8 @@ struct Dir {
 }
 
 const DIRENT_BUF: usize = 4096;
-// `__wasi_dirent_t`: d_next u64, d_ino u64, d_namlen u32, d_type u8; 24 bytes.
 const WDIRENT: usize = 24;
 
-// `buf` grown to at least `want` bytes (doubling), or null with the old buffer kept.
 fn grow_buf(buf: &mut *mut u8, size: &mut usize, want: usize) bool {
     if *size >= want {
         return true;
@@ -3947,7 +3724,7 @@ fn grow_buf(buf: &mut *mut u8, size: &mut usize, want: usize) bool {
     return true;
 }
 
-/// Open directory `path` for `readdir`; null with errno.
+/// Opens directory `path` for iteration and returns a `DIR` stream, or `null` on error.
 @export("opendir")
 pub fn opendir(path: *const char) *mut DIR {
     let mut rel: *const u8 = null;
@@ -3996,7 +3773,6 @@ const fn rd_u32(p: *const u8) u32 {
     return v;
 }
 
-// The `DT_*` type of mode `m`.
 const fn dt_of(m: u32) u8 {
     let t = m & S_IFMT;
     return if t == S_IFBLK {
@@ -4016,11 +3792,10 @@ const fn dt_of(m: u32) u8 {
     };
 }
 
-/// The next entry of `dir`, or null at the end (errno unchanged) or on an error (errno set).
+/// Reads the next entry from directory stream `dir`, or `null` at end or error.
 @export("readdir")
 pub fn readdir(dir: *mut DIR) *mut dirent {
     let d = dir as *mut Dir;
-    // Each pass consumes an entry or refills the buffer; a directory has finitely many entries.
     loop {
         let left = unsafe (*d).used - unsafe (*d).done;
         let mut refill = false;
@@ -4113,7 +3888,7 @@ pub fn readdir(dir: *mut DIR) *mut dirent {
     }
 }
 
-/// Close `dir`; 0, or -1 with errno.
+/// Closes directory stream `dir` and releases its descriptor and buffer.
 @export("closedir")
 pub fn closedir(dir: *mut DIR) i32 {
     let d = dir as *mut Dir;
@@ -4124,7 +3899,7 @@ pub fn closedir(dir: *mut DIR) i32 {
     return close(fd);
 }
 
-/// Start `dir` over from its first entry.
+/// Resets directory stream `dir` to the beginning of the directory.
 @export("rewinddir")
 pub const fn rewinddir(dir: *mut DIR) {
     let d = dir as *mut Dir;
@@ -4132,8 +3907,6 @@ pub const fn rewinddir(dir: *mut DIR) {
     unsafe (*d).used = unsafe (*d).size;
     unsafe (*d).done = unsafe (*d).size;
 }
-
-// ---- poll ----------------------------------------------------------------------------------------------
 
 extern "C" "poll.h" {
     pub struct pollfd {
@@ -4149,8 +3922,7 @@ const POLLERR: i16 = 0x1000;
 const POLLHUP: i16 = 0x2000;
 const POLLNVAL: i16 = 0x4000;
 
-/// Wait until a descriptor of `fds` is ready or `timeout` milliseconds pass (negative: no limit); the
-/// count of ready descriptors, or -1 with errno. Each descriptor must ask for reading or writing.
+/// Polls `fds[0..nfds]` for readiness with `timeout` milliseconds via WASI `poll_oneoff`.
 @export("poll")
 pub fn poll(fds: *mut pollfd, nfds: usize, timeout: i32) i32 {
     let max = 2 * nfds + 1;
@@ -4265,14 +4037,10 @@ pub fn poll(fds: *mut pollfd, nfds: usize, timeout: i32) i32 {
     return ready;
 }
 
-// ---- streams -------------------------------------------------------------------------------------------
-
 extern "C" "stdio.h" {
     pub type FILE;
 }
 
-// A stream: a descriptor with one buffer, holding unread input (`rpos..rend`) after a read or unwritten
-// output (`wlen` bytes) after a write, never both. Open streams form a list for `exit` and `fflush(null)`.
 struct Stream {
     pub fd: i32,
     pub flags: u32,
@@ -4288,13 +4056,9 @@ const F_READ: u32 = 1;
 const F_WRITE: u32 = 2;
 const F_EOF: u32 = 4;
 const F_ERR: u32 = 8;
-// Line buffered: output flushes at each newline.
 const F_LINE: u32 = 16;
-// No buffer: output goes out at once.
 const F_NOBUF: u32 = 32;
-// The buffer mode is settled (stdout's waits for its first write).
 const F_SET: u32 = 64;
-// One of the standard streams: never freed.
 const F_STD: u32 = 128;
 
 const BUFSIZ: usize = 4096;
@@ -4330,11 +4094,9 @@ static mut STD_ERR: Stream = Stream {
     wlen: 0,
     next: null,
 };
-// The streams `fopen` and `fdopen` made, newest first.
 static mut OPEN: *mut Stream = null;
 
-/// Standard stream `fd` (0 stdin, 1 stdout, 2 stderr): what C's `stdin`, `stdout` and `stderr` name on
-/// wasm (`super_rt.h`), as the objects the headers declare `const` cannot be defined here.
+/// Returns the `FILE` stream corresponding to standard descriptor `fd` (`0`, `1`, or `2`).
 @export("sc_stdio_stream")
 pub fn stdio_stream(fd: i32) *mut FILE {
     if fd == 0 {
@@ -4350,8 +4112,6 @@ const fn st<'a>(f: *mut FILE) &'a mut Stream {
     return unsafe &mut *(f as *mut Stream);
 }
 
-// Settle the buffer of `f` before its first transfer: stdout is line buffered on a terminal, as musl's. A
-// stream gets no buffer when no memory is left.
 fn settle(f: &mut Stream) {
     if (f.flags & F_SET) == 0 {
         f.flags |= F_SET;
@@ -4370,10 +4130,8 @@ fn settle(f: &mut Stream) {
     }
 }
 
-// Write `n` bytes at `p` to the descriptor of `f`; false (F_ERR set) on an error.
 fn write_all(f: &mut Stream, p: *const u8, n: usize) bool {
     let mut done: usize = 0;
-    // Each pass writes at least a byte or fails.
     while done < n {
         let w = write(f.fd, unsafe (p + done), n - done);
         if w <= 0 {
@@ -4385,7 +4143,6 @@ fn write_all(f: &mut Stream, p: *const u8, n: usize) bool {
     return true;
 }
 
-// Write out the pending output of `f`; false on an error.
 fn flush_out(f: &mut Stream) bool {
     if f.wlen == 0 {
         return true;
@@ -4395,7 +4152,6 @@ fn flush_out(f: &mut Stream) bool {
     return write_all(f, f.buf, n);
 }
 
-// Drop the unread input of `f`, moving the descriptor back over it when it can seek.
 fn drop_input(f: &mut Stream) {
     if f.rend > f.rpos {
         let _ = lseek(f.fd, 0 - (f.rend - f.rpos) as i64, 1);
@@ -4404,7 +4160,6 @@ fn drop_input(f: &mut Stream) {
     f.rend = 0;
 }
 
-// Append `n` bytes to `f`; the count written (`n` unless an error).
 fn put_bytes(f: &mut Stream, p: *const u8, n: usize) usize {
     if (f.flags & F_WRITE) == 0 {
         f.flags |= F_ERR;
@@ -4442,16 +4197,12 @@ fn put_bytes(f: &mut Stream, p: *const u8, n: usize) usize {
     return n;
 }
 
-// Refill the input of `f`, after the last `keep` bytes it read, which move to the front so a scan can step
-// back over them; false at end of file (F_EOF) or on an error (F_ERR). An unbuffered stream reads a byte at a
-// time.
 fn fill_input(f: &mut Stream, keep: usize) bool {
     if (f.flags & F_READ) == 0 {
         f.flags |= F_ERR;
         set_errno(EBADF);
         return false;
     }
-    // Reading flushes stdout first, as a prompt must show before its answer is read.
     if f.fd == 0 && unsafe STD_OUT.wlen != 0 {
         let _ = flush_out(unsafe &mut STD_OUT);
     }
@@ -4459,7 +4210,6 @@ fn fill_input(f: &mut Stream, keep: usize) bool {
         return false;
     }
     settle(f);
-    // An unbuffered stream has no buffer for its output, but its input needs one.
     if f.cap == 0 {
         let b = heap_alloc(BUFSIZ) as *mut u8;
         if b == null {
@@ -4493,7 +4243,6 @@ fn fill_input(f: &mut Stream, keep: usize) bool {
     return true;
 }
 
-// The next byte of `f`, or EOF.
 fn get_byte(f: &mut Stream) i32 {
     if f.rpos == f.rend && !fill_input(f, 0) {
         return EOF;
@@ -4503,7 +4252,6 @@ fn get_byte(f: &mut Stream) i32 {
     return c;
 }
 
-// The open flags of a C `fopen` mode, or -1 with EINVAL (musl's `__fmodeflags`).
 fn mode_flags(mode: *const char) i32 {
     let m = mode as *const u8;
     let c = unsafe m[0];
@@ -4534,7 +4282,6 @@ fn mode_flags(mode: *const char) i32 {
     return fl;
 }
 
-// A stream over descriptor `fd` opened with flags `fl`, on the open list; null with ENOMEM.
 fn new_stream(fd: i32, fl: i32) *mut Stream {
     let f = heap_alloc(sizeof(Stream)) as *mut Stream;
     if f == null {
@@ -4553,7 +4300,7 @@ fn new_stream(fd: i32, fl: i32) *mut Stream {
     return f;
 }
 
-/// Open `path` with C mode `mode` ("r", "w", "a", each with an optional "+", "b", "x"); null with errno.
+/// Opens file `path` as a buffered `FILE` stream according to `mode`.
 @export("fopen")
 pub fn fopen(path: *const char, mode: *const char) *mut FILE {
     let fl = mode_flags(mode);
@@ -4571,7 +4318,7 @@ pub fn fopen(path: *const char, mode: *const char) *mut FILE {
     return f as *mut FILE;
 }
 
-/// A stream over open descriptor `fd`; null with errno.
+/// Wraps open file descriptor `fd` in a buffered `FILE` stream according to `mode`.
 @export("fdopen")
 pub fn fdopen(fd: i32, mode: *const char) *mut FILE {
     let fl = mode_flags(mode);
@@ -4581,8 +4328,7 @@ pub fn fdopen(fd: i32, mode: *const char) *mut FILE {
     return new_stream(fd, fl) as *mut FILE;
 }
 
-/// Reopen `f` on `path` with `mode`, keeping its descriptor number; `f`, or null (the stream is then
-/// closed). A null path only changes the mode, which WASI cannot: null with EBADF.
+/// Closes stream `f` and reopens it on `path` with `mode`.
 @export("freopen")
 pub fn freopen(path: *const char, mode: *const char, f: *mut FILE) *mut FILE {
     let s = st(f);
@@ -4622,7 +4368,7 @@ pub fn freopen(path: *const char, mode: *const char, f: *mut FILE) *mut FILE {
     return f;
 }
 
-/// Flush and close `f`, freeing it; 0, or EOF on an error.
+/// Flushes and closes buffered stream `f`, releasing its resources.
 @export("fclose")
 pub fn fclose(f: *mut FILE) i32 {
     let s = st(f);
@@ -4654,7 +4400,6 @@ pub fn fclose(f: *mut FILE) i32 {
     return r;
 }
 
-// Flush every stream; whether all succeeded.
 fn flush_all() bool {
     let mut ok = flush_out(unsafe &mut STD_OUT) && flush_out(unsafe &mut STD_ERR);
     let mut p = unsafe OPEN;
@@ -4665,7 +4410,7 @@ fn flush_all() bool {
     return ok;
 }
 
-/// Write out the buffered output of `f`, or of every stream when null; 0, or EOF on an error.
+/// Flushes buffered output for `f` (or all open output streams when `f == null`).
 @export("fflush")
 pub fn fflush(f: *mut FILE) i32 {
     if f == null {
@@ -4685,9 +4430,7 @@ pub fn fflush(f: *mut FILE) i32 {
     return 0;
 }
 
-/// Set the buffering of `f`: `_IOFBF` (0) full, `_IOLBF` (1) by line, `_IONBF` (2) none; 0, or -1 for
-/// another mode, which leaves `f` without line buffering, as musl's. `f` keeps a buffer of its own: `buf`
-/// and `size` are not used. Output `f` holds goes out first, so no byte passes it.
+/// Configures buffering mode (`_IOFBF`, `_IOLBF`, `_IONBF`) on stream `f`.
 @export("setvbuf")
 pub fn setvbuf(f: *mut FILE, _buf: *mut char, mode: i32, _size: usize) i32 {
     let s = st(f);
@@ -4703,7 +4446,7 @@ pub fn setvbuf(f: *mut FILE, _buf: *mut char, mode: i32, _size: usize) i32 {
     return 0;
 }
 
-/// Read `count` items of `size` bytes; the items read.
+/// Reads up to `count` items of `size` bytes from stream `f` into `p`.
 @export("fread")
 pub fn fread(p: *mut void, size: usize, count: usize, f: *mut FILE) usize {
     let s = st(f);
@@ -4713,7 +4456,6 @@ pub fn fread(p: *mut void, size: usize, count: usize, f: *mut FILE) usize {
     }
     let d = p as *mut u8;
     let mut got: usize = 0;
-    // Each pass takes buffered bytes, reads straight into `p`, or stops at end of file or an error.
     while got < total {
         if s.rpos < s.rend {
             let n = if s.rend - s.rpos < total - got {
@@ -4754,7 +4496,7 @@ pub fn fread(p: *mut void, size: usize, count: usize, f: *mut FILE) usize {
     return got / size;
 }
 
-/// Write `count` items of `size` bytes; the items written.
+/// Writes up to `count` items of `size` bytes from `p` to stream `f`.
 @export("fwrite")
 pub fn fwrite(p: *const void, size: usize, count: usize, f: *mut FILE) usize {
     let total = size * count;
@@ -4769,25 +4511,25 @@ pub fn fwrite(p: *const void, size: usize, count: usize, f: *mut FILE) usize {
     };
 }
 
-/// The next byte of `f`, or EOF.
+/// Reads and returns the next unsigned byte from stream `f`, or `EOF`.
 @export("fgetc")
 pub fn fgetc(f: *mut FILE) i32 {
     return get_byte(st(f));
 }
 
-/// The next byte of `f`, or EOF.
+/// Reads and returns the next unsigned byte from stream `f`, or `EOF`.
 @export("getc")
 pub fn getc(f: *mut FILE) i32 {
     return get_byte(st(f));
 }
 
-/// The next byte of stdin, or EOF.
+/// Reads and returns the next unsigned byte from `stdin`, or `EOF`.
 @export("getchar")
 pub fn getchar() i32 {
     return get_byte(unsafe &mut STD_IN);
 }
 
-/// Write byte `c` to `f`; `c` as an unsigned char, or EOF.
+/// Writes byte `c` to stream `f`, returning the written byte or `EOF`.
 @export("fputc")
 pub fn fputc(c: i32, f: *mut FILE) i32 {
     let b = c as u8;
@@ -4797,13 +4539,13 @@ pub fn fputc(c: i32, f: *mut FILE) i32 {
     return b;
 }
 
-/// Write byte `c` to `f`.
+/// Writes byte `c` to stream `f`, returning the written byte or `EOF`.
 @export("putc")
 pub fn putc(c: i32, f: *mut FILE) i32 {
     return fputc(c, f);
 }
 
-/// Write byte `c` to stdout.
+/// Writes byte `c` to `stdout`, returning the written byte or `EOF`.
 @export("putchar")
 pub fn putchar(c: i32) i32 {
     let b = c as u8;
@@ -4813,7 +4555,7 @@ pub fn putchar(c: i32) i32 {
     return b;
 }
 
-/// Write NUL-terminated `s` to `f`; non-negative, or EOF.
+/// Writes NUL-terminated string `s` to stream `f` without appending a newline.
 @export("fputs")
 pub fn fputs(s: *const char, f: *mut FILE) i32 {
     let n = strlen(s);
@@ -4823,7 +4565,7 @@ pub fn fputs(s: *const char, f: *mut FILE) i32 {
     return 0;
 }
 
-/// Write `s` and a newline to stdout; non-negative, or EOF.
+/// Writes NUL-terminated string `s` followed by a newline to `stdout`.
 @export("puts")
 pub fn puts(s: *const char) i32 {
     let n = strlen(s);
@@ -4835,8 +4577,7 @@ pub fn puts(s: *const char) i32 {
     return 0;
 }
 
-/// Read a line of at most `size - 1` bytes into `buf` (the newline kept), NUL-terminated; null at end of
-/// file before any byte, or on an error.
+/// Reads at most `size - 1` bytes up to newline or EOF from `f` into `buf`.
 @export("fgets")
 pub fn fgets(buf: *mut char, size: i32, f: *mut FILE) *mut char {
     let s = st(f);
@@ -4864,31 +4605,31 @@ pub fn fgets(buf: *mut char, size: i32, f: *mut FILE) *mut char {
     return buf;
 }
 
-/// Whether a read of `f` hit end of file.
+/// Returns non-zero if the end-of-file indicator is set on stream `f`.
 @export("feof")
 pub const fn feof(f: *mut FILE) i32 {
     return ((st(f).flags & F_EOF) != 0) as i32;
 }
 
-/// Whether an operation on `f` failed.
+/// Returns non-zero if the error indicator is set on stream `f`.
 @export("ferror")
 pub const fn ferror(f: *mut FILE) i32 {
     return ((st(f).flags & F_ERR) != 0) as i32;
 }
 
-/// Clear the end-of-file and error flags of `f`.
+/// Clears the EOF and error indicators on stream `f`.
 @export("clearerr")
 pub const fn clearerr(f: *mut FILE) {
     st(f).flags &= ~(F_EOF | F_ERR);
 }
 
-/// The descriptor of `f`.
+/// Returns the underlying file descriptor of buffered stream `f`.
 @export("fileno")
 pub const fn fileno(f: *mut FILE) i32 {
     return st(f).fd;
 }
 
-/// Move the position of `f`; 0, or -1 with errno. Clears end of file.
+/// Repositions stream `f` by `offset` relative to `whence`, discarding buffered reads.
 @export("fseek")
 pub fn fseek(f: *mut FILE, offset: isize, whence: i32) i32 {
     let s = st(f);
@@ -4908,7 +4649,7 @@ pub fn fseek(f: *mut FILE, offset: isize, whence: i32) i32 {
     return 0;
 }
 
-/// The position of `f`, or -1 with errno.
+/// Returns the current logical byte offset of stream `f`, or `-1` on error.
 @export("ftell")
 pub fn ftell(f: *mut FILE) isize {
     let s = st(f);
@@ -4924,14 +4665,14 @@ pub fn ftell(f: *mut FILE) isize {
     return pos as isize;
 }
 
-/// Seek `f` to its start and clear its error flag.
+/// Resets stream `f` to byte offset `0` and clears its error indicator.
 @export("rewind")
 pub fn rewind(f: *mut FILE) {
     let _ = fseek(f, 0, 0);
     st(f).flags &= ~F_ERR;
 }
 
-/// `prefix: <message for errno>` and a newline on stderr (the prefix and colon only when nonempty).
+/// Writes `prefix` (if non-empty) and the `strerror(errno)` message to `stderr`.
 @export("perror")
 pub fn perror(prefix: *const char) {
     let e = unsafe ERRNO;
@@ -4945,12 +4686,6 @@ pub fn perror(prefix: *const char) {
     let nl: u8 = 10;
     let _ = put_bytes(err, &nl, 1);
 }
-
-// ---- locale --------------------------------------------------------------------------------------------
-//
-// musl's locales with no locale file: a category's locale is C, or a name kept for `setlocale` to answer.
-// Every named locale behaves as C, but under LC_CTYPE: there any name but "C" and "POSIX" makes characters
-// UTF-8 (`MB_CUR_MAX` 4), as musl's built-in "C.UTF-8".
 
 extern "C" "locale.h" {
     pub struct lconv {
@@ -4986,16 +4721,13 @@ const LC_ALL: i32 = 6;
 const LOCALE_NAME_MAX: usize = 23;
 const C_UTF8: str<'static> = "C.UTF-8";
 
-// A locale name `setlocale` met, in a list that only grows: a name it answered stays valid.
 struct LocName {
     pub name: [u8; 24],
     pub next: *mut LocName,
 }
 
 static mut LOC_NAMES: *mut LocName = null;
-// Each category's locale name, or null for C.
 static mut LOC_CAT: [*const u8; 6] = [null as *const u8; 6];
-// `setlocale(LC_ALL, ..)`'s answer when the categories differ: each name and a ';'.
 static mut LOC_ALL: [u8; 144] = [0u8; 144];
 static mut LCONV: lconv = lconv {
     decimal_point: null,
@@ -5024,12 +4756,11 @@ static mut LCONV: lconv = lconv {
     int_n_sign_posn: 0 as char,
 };
 
-// Whether characters are UTF-8: LC_CTYPE has a named locale.
 fn utf8_ctype() bool {
     return unsafe LOC_CAT[0] != null;
 }
 
-/// The most bytes a character takes: 4 under a UTF-8 LC_CTYPE, else 1 (`MB_CUR_MAX`).
+/// Returns maximum bytes per multibyte character (`1` in C locale, `4` in UTF-8).
 @export("__ctype_get_mb_cur_max")
 pub fn ctype_get_mb_cur_max() usize {
     return if utf8_ctype() {
@@ -5039,9 +4770,6 @@ pub fn ctype_get_mb_cur_max() usize {
     };
 }
 
-// musl's `__get_locale`: the locale of category `cat` that name `val` names, null for C. An empty name
-// reads LC_ALL, the category's variable and LANG, else "C.UTF-8"; a name longer than 23 bytes, with a '/'
-// or a leading '.' is "C.UTF-8".
 fn get_locale(cat: i32, val0: *const u8) *const u8 {
     let mut val = val0;
     if unsafe *val == 0 {
@@ -5105,9 +4833,7 @@ const fn loc_name(l: *const u8) *const u8 {
     };
 }
 
-/// Set (`name` not null) or query the locale of category `cat`; its name, or null for a category past
-/// LC_ALL. For LC_ALL, `name` may list each category's name with ';' between, and the answer is one name
-/// when every category has it, else that list.
+/// Queries or selects the C/UTF-8 locale for category `cat`.
 @export("setlocale")
 pub fn setlocale(cat: i32, name: *const char) *mut char {
     if cat as u32 > LC_ALL as u32 {
@@ -5127,7 +4853,6 @@ pub fn setlocale(cat: i32, name: *const char) *mut char {
         for i in 0..6usize {
             let z = chrnul(p, 59);
             let len = z as usize - p as usize;
-            // Match musl/wasi-libc: an overlong segment leaves `part` and `p` unchanged for the rest.
             if len <= LOCALE_NAME_MAX {
                 copy(&mut part[0], p, len);
                 part[len] = 0;
@@ -5163,8 +4888,7 @@ pub fn setlocale(cat: i32, name: *const char) *mut char {
     };
 }
 
-/// The C locale's numeric and monetary conventions: "." and empty strings, and `CHAR_MAX` (none) for the
-/// numbers.
+/// Returns a pointer to the static `lconv` numeric formatting conventions struct.
 @export("localeconv")
 pub fn localeconv() *mut lconv {
     let e = cast_mut("".ptr() as *const char);
@@ -5198,9 +4922,6 @@ pub fn localeconv() *mut lconv {
     return unsafe &mut LCONV;
 }
 
-// ---- errors --------------------------------------------------------------------------------------------
-
-// musl's messages under the WASI codes; a code past the table reads the first, as wasi-libc's does.
 const ERR_MSG: [str<'static>; 77] = [
     "Success",
     "Argument list too long",
@@ -5281,7 +5002,7 @@ const ERR_MSG: [str<'static>; 77] = [
     "Capabilities insufficient",
 ];
 
-/// The message of error code `code`.
+/// Returns a static descriptive string for `errno` value `code`.
 @export("strerror")
 pub const fn strerror(code: i32) *mut char {
     let i = if code < 0 || code >= 77 {
@@ -5292,10 +5013,6 @@ pub const fn strerror(code: i32) *mut char {
     return cast_mut(ERR_MSG[i].ptr() as *const char);
 }
 
-// ---- printf --------------------------------------------------------------------------------------------
-// musl's `printf_core`, over a stream or a buffer.
-
-// Where formatted output goes: stream `f`, or (`f` null) the first `cap` bytes of `buf`.
 struct Out {
     pub f: *mut Stream,
     pub buf: *mut u8,
@@ -5322,7 +5039,6 @@ fn out(o: &mut Out, s: *const u8, l: usize) {
     o.len += l;
 }
 
-// The modifier flags: bit (c - ' ') for each flag character c.
 const ALT_FORM: u32 = 1 << 3;
 const ZERO_PAD: u32 = 1 << 16;
 const LEFT_ADJ: u32 = 1 << 13;
@@ -5334,7 +5050,6 @@ const INT_MAX: i32 = 2147483647;
 const INT_MIN: i32 = -INT_MAX - 1;
 const NL_ARGMAX: usize = 9;
 
-// `w - l` copies of `c`, unless `fl` adjusts left or pads with zeros, or `l` fills `w`.
 fn pad(o: &mut Out, c: u8, w: i32, l: i32, fl: u32) {
     if (fl & (LEFT_ADJ | ZERO_PAD)) != 0 || l >= w {
         return;
@@ -5359,7 +5074,6 @@ fn pad(o: &mut Out, c: u8, w: i32, l: i32, fl: u32) {
 
 const XDIGITS: str<'static> = "0123456789ABCDEF";
 
-// The digits of `x` written backward ending at `s`; the first digit's address.
 const fn fmt_x(x0: u64, s0: *mut u8, lower: u8) *mut u8 {
     let mut s = s0;
     let mut x = x0;
@@ -5428,9 +5142,6 @@ union Bits64 {
     pub u: u64,
 }
 
-// The `*mut` pointer a C interface hands out from a `*const` one (`strchr`'s result), or that an address kept
-// as a number came from (`std::mem::ptr::cast_mut` and `from_addr_mut`, which this module cannot import): a
-// write through it while a shared borrow of that memory is live is undefined behavior.
 union MutPtr<T> {
     c: *const T,
     a: usize,
@@ -5447,16 +5158,9 @@ const fn addr_mut<T>(a: usize) *mut T {
     return u.m;
 }
 
-// The decimal digits of a double in base 10^9 words: `BIG` words, of which a double needs at most 128
-// (its 2^-1074 to 2^1024 range and the four words of its significand).
 const BIG: usize = 160;
-// The end of the room a nonnegative exponent leaves for the significand's words (musl: the mantissa
-// digits plus one).
 const BIG_TOP: usize = BIG - 54;
 
-// musl's `fmt_fp` for a double `y`: %e %f %g %a and their uppercase forms, width `w`, precision `p`
-// (negative: none), flags `fl`, conversion `t`. The significand is split with integer arithmetic, where
-// musl multiplies a long double: the digits, and so every rounding, are the same. The count written, or -1.
 fn fmt_fp(o: &mut Out, y0: f64, w: i32, p0: i32, fl: u32, t0: i32) i32 {
     let mut big = [0u32; BIG];
     let mut p = p0;
@@ -5467,9 +5171,7 @@ fn fmt_fp(o: &mut Out, y0: f64, w: i32, p0: i32, fl: u32, t0: i32) i32 {
     let bits = Bits64 { f: y0 };
     let ybits = bits.u;
     let neg = ybits >> 63 != 0;
-    if neg {
-        // "-0X"
-    } else if (fl & MARK_POS) != 0 {
+    if neg {} else if (fl & MARK_POS) != 0 {
         prefix = 3;
     } else if (fl & PAD_POS) != 0 {
         prefix = 6;
@@ -5499,7 +5201,6 @@ fn fmt_fp(o: &mut Out, y0: f64, w: i32, p0: i32, fl: u32, t0: i32) i32 {
         pad(o, 32, w, 3 + pl, fl ^ LEFT_ADJ);
         return imax(w, 3 + pl);
     }
-    // |y| = m * 2^(e2 - 52), `m` normalized to 53 bits: musl's `frexpl(y, &e2) * 2`, so y = m / 2^52 in [1, 2).
     let mut m: u64 = 0;
     let mut e2: i32 = 0;
     if ex != 0 {
@@ -5522,8 +5223,6 @@ fn fmt_fp(o: &mut Out, y0: f64, w: i32, p0: i32, fl: u32, t0: i32) i32 {
             prefix += 9;
         }
         pl += 2;
-        // Round to `p` hex digits after the point, to nearest, ties to even (musl adds and subtracts a
-        // power of two in long double; its 112-bit fraction holds the double's 52 exactly).
         if p >= 0 && p < 13 {
             let drop = (52 - 4 * p) as u64;
             let q = m >> drop;
@@ -5590,7 +5289,6 @@ fn fmt_fp(o: &mut Out, y0: f64, w: i32, p0: i32, fl: u32, t0: i32) i32 {
     if p < 0 {
         p = 6;
     }
-    // musl: y *= 2^28, e2 -= 28, then the integer part and the base-10^9 fraction digits of y = m / 2^24.
     let mut a: usize = 0;
     if m != 0 {
         e2 -= 28;
@@ -5605,7 +5303,6 @@ fn fmt_fp(o: &mut Out, y0: f64, w: i32, p0: i32, fl: u32, t0: i32) i32 {
     let mut rem = m & 0xFFFFFF;
     let mut den: u32 = 24;
     while rem != 0 {
-        // rem / 2^den times 10^9 = rem * 1953125 / 2^(den - 9).
         let v = rem * 1953125;
         if den <= 9 {
             big[z] = (v << 9 - den) as u32;
@@ -5640,7 +5337,6 @@ fn fmt_fp(o: &mut Out, y0: f64, w: i32, p0: i32, fl: u32, t0: i32) i32 {
     while e2 < 0 {
         let mut carry: u32 = 0;
         let sh = imin(9, 0 - e2) as u32;
-        // musl's count of words worth computing: the precision and long double's 113 / 3 guard digits.
         let need = 1 + (p as usize + 37 + 8) / 9;
         for d in a..z {
             let rm = big[d] & (1u32 << sh) - 1;
@@ -5673,10 +5369,8 @@ fn fmt_fp(o: &mut Out, y0: f64, w: i32, p0: i32, fl: u32, t0: i32) i32 {
             e += 1;
         }
     }
-    // Rounding: j is the precision after the radix point (possibly negative).
     let mut j = p - ((t | 32) != 102) as i32 * e - ((t | 32) == 103 && p != 0) as i32;
     if j as isize < 9 * (z as isize - r as isize - 1) {
-        // The word holding the last kept digit, with floor division for a negative j.
         let dq = (j + 9 * 16384) / 9 - 16384;
         let d = (r as isize + 1 + dq as isize) as usize;
         j += 9 * 16384;
@@ -5688,10 +5382,7 @@ fn fmt_fp(o: &mut Out, y0: f64, w: i32, p0: i32, fl: u32, t0: i32) i32 {
             j += 1;
         }
         let x = big[d] % i;
-        // Any significant digits past j?
         if x != 0 || d + 1 != z {
-            // musl decides by adding round + small in long double under the current rounding mode, which
-            // wasm fixes to nearest-even: up when past half, or at an exact half with an odd kept digit.
             let odd = (big[d] / i & 1) != 0 || i == 1000000000 && d > a && (big[d - 1] & 1) != 0;
             let up = if x < i / 2 {
                 false
@@ -5740,7 +5431,6 @@ fn fmt_fp(o: &mut Out, y0: f64, w: i32, p0: i32, fl: u32, t0: i32) i32 {
             p -= 1;
         }
         if (fl & ALT_FORM) == 0 {
-            // Count trailing zeros in the last word.
             let mut tz: i32 = 9;
             if z > a && big[z - 1] != 0 {
                 tz = 0;
@@ -5873,7 +5563,6 @@ fn fmt_fp(o: &mut Out, y0: f64, w: i32, p0: i32, fl: u32, t0: i32) i32 {
     return imax(w, pl + l);
 }
 
-// musl's conversion state machine: row `state`, column the specifier byte minus 'A'; 0 rejects.
 const PF_STATES: [u8; 464] = [
     25,
     0,
@@ -6341,8 +6030,6 @@ const PF_STATES: [u8; 464] = [
     0,
 ];
 
-// The states: 0-7 take more length modifiers (bare, l, ll, h, hh, L, z or t, j), the others name the
-// argument type to read.
 const S_BARE: u32 = 0;
 const S_LPRE: u32 = 1;
 const S_LLPRE: u32 = 2;
@@ -6371,13 +6058,11 @@ const S_DBL: u32 = 25;
 const S_LDBL: u32 = 26;
 const S_NOARG: u32 = 27;
 
-// One argument: an integer (as uintmax_t), a double or a pointer.
 struct Arg {
     pub i: u64,
     pub f: f64,
 }
 
-// Read the next argument of type `ty`. A long double cannot be read: Super-C has no type of its size.
 fn pop_arg(ty: u32, ap: &mut va_list) Arg {
     let mut a = Arg { i: 0, f: 0.0 };
     if ty == S_PTR || ty == S_UIPTR {
@@ -6408,14 +6093,11 @@ fn pop_arg(ty: u32, ap: &mut va_list) Arg {
     return a;
 }
 
-// The decimal number at `*s`, advancing it; -1 on an int overflow.
 const fn getint(s: &mut *const u8) i32 {
     let mut i: i32 = 0;
     while isdigit(unsafe (*s)[0]) != 0 {
         let d = (unsafe (*s)[0] - 48) as i32;
-        if i < 0 {
-            // Overflowed: stays -1.
-        } else if i > INT_MAX / 10 || d > INT_MAX - 10 * i {
+        if i < 0 {} else if i > INT_MAX / 10 || d > INT_MAX - 10 * i {
             i = -1;
         } else {
             i = 10 * i + d;
@@ -6425,8 +6107,6 @@ const fn getint(s: &mut *const u8) i32 {
     return i;
 }
 
-// musl's `wcrtomb`: character `wc` as bytes at `mb` (up to 4), their count, or -1 with EILSEQ. In the C
-// locale a character is an ASCII code or a byte-valued code unit; under a UTF-8 LC_CTYPE it is UTF-8.
 fn wc_byte(wc: i32, mb: *mut u8) i32 {
     let u = wc as u32;
     if u < 0x80 {
@@ -6458,9 +6138,6 @@ fn wc_byte(wc: i32, mb: *mut u8) i32 {
     return -1;
 }
 
-// musl's `printf_core`: format `fmt` with the arguments at `ap` to `o`; with `o` null, only scan for
-// positional arguments (`%n$`), reading them into `nl_arg` by their `nl_type`. The count of bytes, or -1
-// with errno EINVAL or EOVERFLOW.
 fn printf_core(o0: *mut Out, fmt: *const char, ap: &mut va_list, nl_arg: *mut Arg, nl_type: *mut u32) i32 {
     let mut s = fmt as *const u8;
     let mut l10n = false;
@@ -6469,7 +6146,6 @@ fn printf_core(o0: *mut Out, fmt: *const char, ap: &mut va_list, nl_arg: *mut Ar
     let mut buf = [0u8; 55];
     let bufp = (&mut buf[0]) as *mut u8;
     let prefixes = "-+   0X0x".ptr();
-    // Each pass consumes literal text or one conversion of the finite format.
     loop {
         if l > INT_MAX - cnt {
             set_errno(EOVERFLOW);
@@ -6479,7 +6155,6 @@ fn printf_core(o0: *mut Out, fmt: *const char, ap: &mut va_list, nl_arg: *mut Ar
         if unsafe s[0] == 0 {
             break;
         }
-        // Literal text and %% specifiers.
         let a0 = s;
         while unsafe s[0] != 0 && unsafe s[0] != 37 {
             s = unsafe (s + 1);
@@ -6510,13 +6185,11 @@ fn printf_core(o0: *mut Out, fmt: *const char, ap: &mut va_list, nl_arg: *mut Ar
             s = unsafe (s + 1);
             -1
         };
-        // Modifier flags.
         let mut fl: u32 = 0;
         while ((unsafe s[0]) as u32).wrapping_sub(32) < 32 && (FLAGMASK & 1u32 << (unsafe s[0]) as u32 - 32) != 0 {
             fl |= 1u32 << (unsafe s[0]) as u32 - 32;
             s = unsafe (s + 1);
         }
-        // Field width.
         let mut w: i32 = 0;
         if unsafe s[0] == 42 {
             if isdigit(unsafe s[1]) != 0 && unsafe s[2] == 36 {
@@ -6547,7 +6220,6 @@ fn printf_core(o0: *mut Out, fmt: *const char, ap: &mut va_list, nl_arg: *mut Ar
                 return -1;
             }
         }
-        // Precision.
         let mut p: i32 = -1;
         let mut xp = false;
         if unsafe s[0] == 46 && unsafe s[1] == 42 {
@@ -6573,7 +6245,6 @@ fn printf_core(o0: *mut Out, fmt: *const char, ap: &mut va_list, nl_arg: *mut Ar
             p = getint(&mut s);
             xp = true;
         }
-        // The specifier state machine: at most `hh`/`ll` and the conversion.
         let mut st: u32 = 0;
         let mut ps: u32 = 0;
         loop {
@@ -6621,7 +6292,6 @@ fn printf_core(o0: *mut Out, fmt: *const char, ap: &mut va_list, nl_arg: *mut Ar
         let mut prefix: usize = 0;
         let mut pl: i32 = 0;
         let mut t = (unsafe *(s - 1)) as i32;
-        // %ls and %lc are %S and %C.
         if ps != 0 && (t & 15) == 3 {
             t &= ~32;
         }
@@ -6650,7 +6320,6 @@ fn printf_core(o0: *mut Out, fmt: *const char, ap: &mut va_list, nl_arg: *mut Ar
             continue;
         } else if t == 112 || t == 120 || t == 88 {
             if t == 112 {
-                // musl's `MAX(p, 2*sizeof(void*))` compares unsigned: no precision (-1) stays none.
                 if p >= 0 {
                     p = imax(p, 8);
                 }
@@ -6755,7 +6424,6 @@ fn printf_core(o0: *mut Out, fmt: *const char, ap: &mut va_list, nl_arg: *mut Ar
             l = imax(w, p);
             continue;
         } else {
-            // e f g a and their uppercase forms.
             if xp && p < 0 {
                 set_errno(EOVERFLOW);
                 return -1;
@@ -6829,9 +6497,6 @@ fn printf_core(o0: *mut Out, fmt: *const char, ap: &mut va_list, nl_arg: *mut Ar
     return 1;
 }
 
-// Format into `o`: musl's `vfprintf` minus the stream locking (wasm has one thread). An unbuffered
-// stream gets an 80-byte buffer for the call, as musl gives it, so one call writes few pieces. The count,
-// or -1.
 fn vformat(o: &mut Out, fmt: *const char, ap: va_list) i32 {
     let mut nl_type = [0u32; 10];
     let mut nl_arg = [Arg { i: 0, f: 0.0 }; 10];
@@ -6867,14 +6532,14 @@ fn vformat(o: &mut Out, fmt: *const char, ap: va_list) i32 {
     return ret;
 }
 
-/// Format to stream `f`; the byte count, or negative.
+/// Formats `ap` according to `fmt` and writes the result to stream `f`.
 @export("vfprintf")
 pub fn vfprintf(f: *mut FILE, fmt: *const char, ap: va_list) i32 {
     let mut o = Out { f: f as *mut Stream, buf: null, cap: 0, len: 0 };
     return vformat(&mut o, fmt, ap);
 }
 
-/// Format to stream `f`.
+/// Formats variadic arguments according to `fmt` and writes the result to stream `f`.
 @export("fprintf")
 pub fn fprintf(f: *mut FILE, fmt: *const char, ...) i32 {
     let ap: va_list;
@@ -6884,13 +6549,13 @@ pub fn fprintf(f: *mut FILE, fmt: *const char, ...) i32 {
     return r;
 }
 
-/// Format to stdout.
+/// Formats `ap` according to `fmt` and writes the result to `stdout`.
 @export("vprintf")
 pub fn vprintf(fmt: *const char, ap: va_list) i32 {
     return vfprintf(stdio_stream(1), fmt, ap);
 }
 
-/// Format to stdout.
+/// Formats variadic arguments according to `fmt` and writes the result to `stdout`.
 @export("printf")
 pub fn printf(fmt: *const char, ...) i32 {
     let ap: va_list;
@@ -6900,7 +6565,7 @@ pub fn printf(fmt: *const char, ...) i32 {
     return r;
 }
 
-/// Format into `buf`: at most `n - 1` bytes and a NUL; the length the whole output has, or negative.
+/// Formats `ap` according to `fmt` into `buf[0..n]`, returning total characters needed.
 @export("vsnprintf")
 pub fn vsnprintf(buf: *mut char, n: usize, fmt: *const char, ap: va_list) i32 {
     let mut o = Out {
@@ -6925,7 +6590,7 @@ pub fn vsnprintf(buf: *mut char, n: usize, fmt: *const char, ap: va_list) i32 {
     return r;
 }
 
-/// Format into `buf`, bounded by `n`.
+/// Formats variadic arguments according to `fmt` into `buf[0..n]`, returning total length.
 @export("snprintf")
 pub fn snprintf(buf: *mut char, n: usize, fmt: *const char, ...) i32 {
     let ap: va_list;
@@ -6935,13 +6600,13 @@ pub fn snprintf(buf: *mut char, n: usize, fmt: *const char, ...) i32 {
     return r;
 }
 
-/// Format into `buf`, unbounded.
+/// Formats `ap` according to `fmt` into `buf` without length bounds.
 @export("vsprintf")
 pub fn vsprintf(buf: *mut char, fmt: *const char, ap: va_list) i32 {
     return vsnprintf(buf, 0x7FFFFFFF, fmt, ap);
 }
 
-/// Format into `buf`, unbounded.
+/// Formats variadic arguments according to `fmt` into `buf` without length bounds.
 @export("sprintf")
 pub fn sprintf(buf: *mut char, fmt: *const char, ...) i32 {
     let ap: va_list;
@@ -6951,10 +6616,6 @@ pub fn sprintf(buf: *mut char, fmt: *const char, ...) i32 {
     return r;
 }
 
-// ---- scanf ---------------------------------------------------------------------------------------------
-// musl's `vfscanf`, over a stream or a string. A long double conversion (`%Lf`) fails as a format error, as
-// `%Lf` does in printf: Super-C has no type of its size.
-
 const SIZE_HH: i32 = -2;
 const SIZE_H: i32 = -1;
 const SIZE_DEF: i32 = 0;
@@ -6962,7 +6623,6 @@ const SIZE_L: i32 = 1;
 const SIZE_LD: i32 = 2;
 const SIZE_LL: i32 = 3;
 
-// musl's `bittab`: the decoder state after the first byte of a UTF-8 sequence, by that byte less 0xc2.
 const BITTAB: [u32; 51] = [
     0xc0000002,
     0xc0000003,
@@ -7017,8 +6677,6 @@ const BITTAB: [u32; 51] = [
     0xdb0c0004,
 ];
 
-// musl's `mbrtowc` of the one byte `b` in state `*st` (0 between characters): 1 (0 for NUL) with the
-// character in `*wc`, -2 while a sequence goes on, or -1 with EILSEQ.
 fn mb_byte(st: &mut u32, b: u8, wc: &mut i32) i32 {
     let c = *st;
     if c == 0 {
@@ -7053,7 +6711,6 @@ fn mb_byte(st: &mut u32, b: u8, wc: &mut i32) i32 {
     return -2;
 }
 
-// Store `i` through `dest`, as the integer type of `size`.
 const fn store_int(dest: *mut void, size: i32, i: u64) {
     if dest == null {
         return;
@@ -7071,7 +6728,6 @@ const fn store_int(dest: *mut void, size: i32, i: u64) {
     }
 }
 
-// The `n`th pointer argument (`%n$`) after `ap`.
 fn arg_n(ap: va_list, n: u32) *mut void {
     let ap2 = ap;
     for _ in 1..n {
@@ -7080,13 +6736,10 @@ fn arg_n(ap: va_list, n: u32) *mut void {
     return unsafe va_arg(ap2, *mut void);
 }
 
-// The bytes `f` read since its `limit`.
 const fn scnt(f: &Scan) u64 {
     return f.used() as u64;
 }
 
-// musl's `vfscanf`: read `f` by format `fmt`, storing through the pointers at `ap`; the count of
-// conversions stored, or -1 when the input ends or fails before the first.
 fn vscan(f: &mut Scan, fmt: *const char, ap0: va_list) i32 {
     let ap = ap0;
     let mut matches: i32 = 0;
@@ -7095,7 +6748,6 @@ fn vscan(f: &mut Scan, fmt: *const char, ap0: va_list) i32 {
     let mut alloc = false;
     let mut s: *mut u8 = null;
     let mut wcs: *mut i32 = null;
-    // 1 for an input, format or allocation failure, 2 for a matching failure.
     let mut failed: i32 = 0;
     let mut p = fmt as *const u8;
     while unsafe p[0] != 0 {
@@ -7188,12 +6840,10 @@ fn vscan(f: &mut Scan, fmt: *const char, ap0: va_list) i32 {
             break;
         }
         let mut t = (unsafe p[0]) as i32;
-        // A format ending in a length modifier: musl reads past its end.
         if t == 0 {
             failed = 1;
             break;
         }
-        // C and S: lc and ls.
         if (t & 0x2f) == 3 {
             t |= 32;
             size = SIZE_L;
@@ -7378,7 +7028,6 @@ fn vscan(f: &mut Scan, fmt: *const char, ap0: va_list) i32 {
                 failed = 1;
                 break;
             }
-            // musl's `__floatscan` reads nothing for another size (`%hf`).
             if size != SIZE_DEF && size != SIZE_L {
                 failed = 2;
                 break;
@@ -7435,7 +7084,6 @@ fn vscan(f: &mut Scan, fmt: *const char, ap0: va_list) i32 {
     return matches;
 }
 
-// `vscan` over stream `f`: -1 at once when it cannot be read, as musl's `__toread` answers.
 fn vscan_stream(f: *mut FILE, fmt: *const char, ap: va_list) i32 {
     let s = st(f);
     if (s.flags & F_READ) == 0 {
@@ -7446,7 +7094,7 @@ fn vscan_stream(f: *mut FILE, fmt: *const char, ap: va_list) i32 {
     return vscan(&mut c, fmt, ap);
 }
 
-/// Read string `s` by format `fmt`; the count of conversions stored, or -1 when `s` ends before the first.
+/// Parses formatted input from string `s` according to `fmt` into pointer arguments.
 @export("sscanf")
 pub fn sscanf(s: *const char, fmt: *const char, ...) i32 {
     let ap: va_list;
@@ -7457,8 +7105,7 @@ pub fn sscanf(s: *const char, fmt: *const char, ...) i32 {
     return r;
 }
 
-/// Read stream `f` by format `fmt`; the count of conversions stored, or -1 when the input ends or fails
-/// before the first.
+/// Parses formatted input from stream `f` according to `fmt` into pointer arguments.
 @export("fscanf")
 pub fn fscanf(f: *mut FILE, fmt: *const char, ...) i32 {
     let ap: va_list;
@@ -7468,7 +7115,7 @@ pub fn fscanf(f: *mut FILE, fmt: *const char, ...) i32 {
     return r;
 }
 
-/// Read stdin by format `fmt`, as `fscanf`.
+/// Parses formatted input from `stdin` according to `fmt` into pointer arguments.
 @export("scanf")
 pub fn scanf(fmt: *const char, ...) i32 {
     let ap: va_list;
@@ -7477,11 +7124,6 @@ pub fn scanf(fmt: *const char, ...) i32 {
     va_end(ap);
     return r;
 }
-
-// ---- float conversions ---------------------------------------------------------------------------------
-// musl's `__floatscan` with long double as double (LDBL_MANT_DIG 53, as on its 64-bit-long-double-free
-// targets): the result rounds correctly to `bits` bits once, as wasi-libc's does through its 113-bit
-// long double.
 
 extern "C" "math.h" {
     fn scalbn(x: f64, n: i32) f64;
@@ -7496,7 +7138,6 @@ const LDBL_MANT_DIG: i32 = 53;
 const DBL_MAX: f64 = 1.7976931348623157e308;
 const DBL_MIN: f64 = 2.2250738585072014e-308;
 const INF: f64 = nan_of(0x7ff0000000000000);
-// C's NAN: the positive quiet NaN.
 const NAN: f64 = nan_of(0x7ff8000000000000);
 
 const fn nan_of(b: u64) f64 {
@@ -7504,7 +7145,6 @@ const fn nan_of(b: u64) f64 {
     return u.f;
 }
 
-// musl's `scanexp`: the exponent after 'e' or 'p', or i64::MIN when none follows.
 fn scanexp(f: &mut Scan, pok: bool) i64 {
     let mut neg = false;
     let mut c = f.get();
@@ -7541,7 +7181,6 @@ fn scanexp(f: &mut Scan, pok: bool) i64 {
 }
 
 const P10S: [u32; 8] = [10, 100, 1000, 10000, 100000, 1000000, 10000000, 100000000];
-// LD_B1B_MAX: 2^53 - 1 in base-10^9 words.
 const TH: [u32; 2] = [9007199, 254740991];
 
 fn decfloat(f: &mut Scan, c0: i32, bits0: i32, emin: i32, sign: i32, pok: bool) f64 {
@@ -7561,7 +7200,6 @@ fn decfloat(f: &mut Scan, c0: i32, bits0: i32, emin: i32, sign: i32, pok: bool) 
     let mut frac: f64 = 0.0;
     let mut bias: f64 = 0.0;
     let sg = sign as f64;
-    // Leading zeros take no buffer space.
     while c == 48 {
         gotdig = true;
         c = f.get();
@@ -7631,11 +7269,9 @@ fn decfloat(f: &mut Scan, c0: i32, bits0: i32, emin: i32, sign: i32, pok: bool) 
         f.bad = true;
         return 0.0;
     }
-    // Zero, handled apart from the special cases below.
     if x[0] == 0 {
         return sg * 0.0;
     }
-    // Small integers without an exponent, and overflow and underflow.
     if lrp == dc && dc < 10 && (bits > 30 || x[0] >> bits as u32 == 0) {
         return sg * x[0] as f64;
     }
@@ -7647,7 +7283,6 @@ fn decfloat(f: &mut Scan, c0: i32, bits0: i32, emin: i32, sign: i32, pok: bool) 
         set_errno(ERANGE);
         return sg * DBL_MIN * DBL_MIN;
     }
-    // Align an incomplete last word.
     if j != 0 {
         while j < 9 {
             x[k] *= 10;
@@ -7659,7 +7294,6 @@ fn decfloat(f: &mut Scan, c0: i32, bits0: i32, emin: i32, sign: i32, pok: bool) 
     let mut a: usize = 0;
     let mut z = k;
     let mut rp = lrp as i32;
-    // Small to mid-size integers, even in exponent notation.
     if lnz < 9 && lnz <= rp as i64 && rp < 18 {
         if rp == 9 {
             return sg * x[0] as f64;
@@ -7672,11 +7306,9 @@ fn decfloat(f: &mut Scan, c0: i32, bits0: i32, emin: i32, sign: i32, pok: bool) 
             return sg * x[0] as f64 * P10S[(rp - 10) as usize] as f64;
         }
     }
-    // Drop trailing zeros.
     while x[z - 1] == 0 {
         z -= 1;
     }
-    // Align the radix point to a word boundary.
     if rp % 9 != 0 {
         let rpm9 = if rp >= 0 {
             rp % 9
@@ -7702,7 +7334,6 @@ fn decfloat(f: &mut Scan, c0: i32, bits0: i32, emin: i32, sign: i32, pok: bool) 
         }
         rp += 9 - rpm9;
     }
-    // Upscale until the wanted bits are left of the radix point.
     while rp < 18 || rp == 18 && x[a] < TH[0] {
         let mut carry: u32 = 0;
         e2 -= 29;
@@ -7734,7 +7365,6 @@ fn decfloat(f: &mut Scan, c0: i32, bits0: i32, emin: i32, sign: i32, pok: bool) 
             x[a] = carry;
         }
     }
-    // Downscale until exactly the wanted bits are left of the radix point.
     let mut i: usize = 0;
     loop {
         let mut carry: u32 = 0;
@@ -7779,7 +7409,6 @@ fn decfloat(f: &mut Scan, c0: i32, bits0: i32, emin: i32, sign: i32, pok: bool) 
             }
         }
     }
-    // Assemble the wanted bits into a double.
     let mut y: f64 = 0.0;
     i = 0;
     while i < 2 {
@@ -7791,7 +7420,6 @@ fn decfloat(f: &mut Scan, c0: i32, bits0: i32, emin: i32, sign: i32, pok: bool) 
         i += 1;
     }
     y *= sg;
-    // Fewer bits for a subnormal result.
     if bits > LDBL_MANT_DIG + e2 - emin {
         bits = LDBL_MANT_DIG + e2 - emin;
         if bits < 0 {
@@ -7799,14 +7427,12 @@ fn decfloat(f: &mut Scan, c0: i32, bits0: i32, emin: i32, sign: i32, pok: bool) 
         }
         denormal = true;
     }
-    // A bias that forces the rounding at `bits`; the bits below go to `frac`.
     if bits < LDBL_MANT_DIG {
         bias = unsafe copysign(scalbn(1.0, 2 * LDBL_MANT_DIG - bits - 1), y);
         frac = unsafe fmod(y, scalbn(1.0, LDBL_MANT_DIG - bits));
         y -= frac;
         y += bias;
     }
-    // The rest of the decimal input decides the rounding.
     if (a + i & KMASK) != z {
         let t = x[a + i & KMASK];
         if t < 500000000 && (t != 0 || (a + i + 1 & KMASK) != z) {
@@ -7855,7 +7481,6 @@ fn hexfloat(f: &mut Scan, bits0: i32, emin: i32, sign: i32, pok: bool) f64 {
     let mut e2: i64 = 0;
     let sg = sign as f64;
     let mut c = f.get();
-    // Leading zeros.
     while c == 48 {
         gotdig = true;
         c = f.get();
@@ -7863,7 +7488,6 @@ fn hexfloat(f: &mut Scan, bits0: i32, emin: i32, sign: i32, pok: bool) f64 {
     if c == 46 {
         gotrad = true;
         c = f.get();
-        // Zeros after the radix point before the significand.
         rp = 0;
         while c == 48 {
             gotdig = true;
@@ -7974,7 +7598,6 @@ fn hexfloat(f: &mut Scan, bits0: i32, emin: i32, sign: i32, pok: bool) f64 {
     return unsafe scalbn(y, e2 as i32);
 }
 
-// musl's `__floatscan`: `prec` 0 for float (24 bits), 1 for double (53).
 fn floatscan(f: &mut Scan, prec: i32, pok: bool) f64 {
     let bits = if prec == 0 {
         24
@@ -8032,7 +7655,6 @@ fn floatscan(f: &mut Scan, prec: i32, pok: bool) f64 {
             return NAN;
         }
         i = 1;
-        // The characters of an n-char-sequence, up to its ')'.
         loop {
             c = f.get();
             if (c as u32).wrapping_sub(48) < 10 || (c as u32).wrapping_sub(65) < 26 || (c as u32).wrapping_sub(97) < 26 || c == 95 {
@@ -8072,7 +7694,7 @@ fn floatscan(f: &mut Scan, prec: i32, pok: bool) f64 {
     return decfloat(f, c, bits, emin, sign, pok);
 }
 
-/// `s` as a double; `*end` past the number, or `s` when none.
+/// Parses an `f64` floating-point number from `s`, storing the stop pointer in `*end`.
 @export("strtod")
 pub fn strtod(s: *const char, end: *mut *mut char) f64 {
     let mut f = scan_of(0, s as *const u8, null);
@@ -8083,7 +7705,7 @@ pub fn strtod(s: *const char, end: *mut *mut char) f64 {
     return y;
 }
 
-/// `s` as a float.
+/// Parses an `f32` floating-point number from `s`, storing the stop pointer in `*end`.
 @export("strtof")
 pub fn strtof(s: *const char, end: *mut *mut char) f32 {
     let mut f = scan_of(0, s as *const u8, null);
@@ -8094,16 +7716,12 @@ pub fn strtof(s: *const char, end: *mut *mut char) f32 {
     return y as f32;
 }
 
-/// `s` as a double.
+/// Parses an `f64` floating-point number from string `s`.
 @export("atof")
 pub fn atof(s: *const char) f64 {
     return strtod(s, null);
 }
 
-// ---- sorting -------------------------------------------------------------------------------------------
-// musl's `qsort`: smoothsort, O(n log n) and close to O(n) on sorted input.
-
-// wasm's `i32.ctz`: 32 for zero, as musl's `__builtin_ctz` compiles there.
 const fn ctz32(x: usize) u32 {
     return if x == 0 {
         32u32
@@ -8112,7 +7730,6 @@ const fn ctz32(x: usize) u32 {
     };
 }
 
-// musl's `pntz` over the two-word bit string `p`, as it runs on wasm.
 const fn pntz(p: &[usize; 2]) u32 {
     let r = ctz32(p[0].wrapping_sub(1));
     if r != 0 {
@@ -8125,7 +7742,6 @@ const fn pntz(p: &[usize; 2]) u32 {
     return 0;
 }
 
-// musl's `shl` and `shr` of the two-word bit string `p`, with wasm's shift counts (modulo 32).
 const fn shl2(p: &mut [usize; 2], n0: u32) {
     let mut n = n0;
     if n >= 32 {
@@ -8148,8 +7764,6 @@ const fn shr2(p: &mut [usize; 2], n0: u32) {
     p[1] = p[1].wrapping_shr(n);
 }
 
-// musl's `cycle`: the `width`-byte elements at `ar[0..n]` move one place toward the front of the list,
-// and the first goes to the last place.
 const fn cycle(width: usize, ar: &mut [*mut u8; 57], n: usize) {
     if n < 2 {
         return;
@@ -8242,14 +7856,13 @@ fn trinkle(
     }
 }
 
-/// Sort `n` elements of `width` bytes at `base` by `cmp`.
+/// Sorts `n` elements of `width` bytes at `base` in place using comparator `cmp`.
 @export("qsort")
 pub fn qsort(base: *mut void, n: usize, width: usize, cmp: fn(*const void, *const void) i32) {
     let size = width * n;
     if size == 0 {
         return;
     }
-    // The Leonardo numbers times `width`: 48 of them pass any 32-bit size.
     let mut lp = [0usize; 48];
     let mut p = [1usize, 0usize];
     let mut pshift: i32 = 1;
@@ -8307,7 +7920,7 @@ pub fn qsort(base: *mut void, n: usize, width: usize, cmp: fn(*const void, *cons
     }
 }
 
-/// The element of the sorted `n` elements at `base` equal to `key` by `cmp`, or null.
+/// Binary-searches sorted array `base[0..n]` of `width`-byte elements for `key` via `cmp`.
 @export("bsearch")
 pub fn bsearch(key: *const void, base: *const void, n: usize, width: usize, cmp: fn(*const void, *const void) i32) *mut void {
     let mut b = base as *const u8;

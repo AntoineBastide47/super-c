@@ -1,15 +1,7 @@
-// SmallMap<K, V, const N: usize = 8, A = Global, S = DefaultHash>: a small-size-optimized hash map.
-//
-// Up to `N` entries live inline inside the struct on the stack with zero heap allocations, scanned linearly
-// with a 7-bit hash tag filter. Once `len` would exceed `N`, the entries spill into a single combined heap
-// slab `[used (cap + 16) | pad | keys | pad | vals]` probed in 16-byte SIMD control groups with a mirrored
-// 16-byte tail, tiered load factor (`3/4` below 64 slots, `7/8` from 64 slots up), and tombstone-free
-// backward-shift deletion.
-//
-// Import with `import std::collections::small_map as *;`.
-//
-// Thread safety: no internal synchronization; `Send` / `Sync` when `K`, `V`, `A`, and `S` are.
-
+// Small-size-optimized hash map (`SmallMap<K, V, N = 8, A = Global, S = DefaultHash>`).
+// Stores up to `N` entries inline on the stack (linear scan with 7-bit hash tags, zero heap
+// allocation) and spills on overflow into a single combined heap slab probed in 16-byte SIMD
+// control groups with tombstone-free backward-shift deletion. `Send`/`Sync` match `K`, `V`, `A`, `S`.
 extern "C" {
     fn memset(dst: *mut void, value: i32, n: usize) *mut void;
 }
@@ -62,7 +54,6 @@ const fn slab_align<K, V>() usize
     return a;
 }
 
-// Compute `(ok, keys_off, vals_off, total_bytes)` for a single combined heap slab of `cap` slots.
 const fn slab_layout<K, V>(cap: usize) (bool, usize, usize, usize)
     ensures |r| r.0 ==> cap >= SMALL_GROUP && (cap & cap - 1) == 0 && cap <= ~(0 as usize) / 8 && cap <= isize::MAX as usize - SMALL_GROUP && r.3 <= isize::MAX as usize && cap + SMALL_GROUP <= r.3
 {
@@ -107,7 +98,6 @@ const fn slab_layout<K, V>(cap: usize) (bool, usize, usize, usize)
     return true, keys_off, vals_off, vals_off + vbytes;
 }
 
-// A single combined heap slab holding `[used (cap + 16) | keys | vals]`.
 @derive(Copy)
 struct SlabPtrs<K, V> {
     used: *mut u8,
@@ -179,17 +169,30 @@ const fn slab_set_used(used: *mut u8, cap: usize, i: usize, b: u8) {
     }
 }
 
-/// Small-size-optimized hash map from `K` to `V`: stores up to `N` entries inline with zero heap
-/// allocations, spilling to a single combined heap slab with 16-byte SIMD probing past `N`.
+/// Hash map storing up to `N` entries inline before spilling to a single SIMD-probed heap slab.
+///
+/// Complexity: O(N) inline scan while `len <= N`; expected O(1) lookup, insert, and remove after spill.
+///
+/// ```superc
+/// # import std::collections::small_map as *;
+/// # fn main() i32 {
+/// let mut m = SmallMap::<i32, i32, 4>::new();
+/// m.insert(1, 10);
+/// m.insert(2, 20);
+/// assert(m.is_inline());
+/// assert(*m.get(&2).unwrap() == 20);
+/// # return 0;
+/// # }
+/// ```
 pub struct SmallMap<K: Hash + Eq, V, const N: usize = 8, A: Allocator = Global, S: BuildHasher = DefaultHash>
     invariant self.cap == 0 && self.slab == null || self.cap >= SMALL_GROUP && (self.cap & self.cap - 1) == 0 && slab_layout::<
         K,
         V
     >(self.cap).0 && A::owns(self.slab, slab_layout::<K, V>(self.cap).3, slab_align::<K, V>())
 {
-    slab: *mut u8, // null when inline (`cap == 0`), else single combined heap slab
+    slab: *mut u8,
     len: usize,
-    cap: usize, // 0 when inline, else power-of-two >= 16
+    cap: usize,
     alloc: A,
     hasher: S,
     inline_tags: [u8; N],
@@ -197,6 +200,7 @@ pub struct SmallMap<K: Hash + Eq, V, const N: usize = 8, A: Allocator = Global, 
     inline_vals: Uninit<[V; N]>,
 }
 
+// Safety: `SmallMap` owns its keys, values, allocator, and hasher exclusively.
 unsafe extend<K: Hash + Eq + Send, V: Send, const N: usize, A: Allocator + Send, S: BuildHasher + Send> SmallMap<
     K,
     V,
@@ -205,6 +209,7 @@ unsafe extend<K: Hash + Eq + Send, V: Send, const N: usize, A: Allocator + Send,
     S
 > as Send {}
 
+// Safety: shared references never mutate the inline buffers or heap slab.
 unsafe extend<K: Hash + Eq + Sync, V: Sync, const N: usize, A: Allocator + Sync, S: BuildHasher + Sync> SmallMap<
     K,
     V,
@@ -214,7 +219,9 @@ unsafe extend<K: Hash + Eq + Sync, V: Sync, const N: usize, A: Allocator + Sync,
 > as Sync {}
 
 extend<K: Hash + Eq, V, const N: usize, A: Allocator, S: BuildHasher> SmallMap<K, V, N, A, S> {
-    /// Empty map backed by an explicit allocator and hash builder; zero heap allocations until `len > N`.
+    /// Create an empty inline map backed by allocator `alloc` and hasher builder `hasher`.
+    ///
+    /// Note: requires `N > 0` at compile time.
     pub const fn with_hasher_in(alloc: A, hasher: S) SmallMap<K, V, N, A, S> {
         static_assert(N > 0, "SmallMap: inline capacity N must be at least 1");
         return SmallMap::<K, V, N, A, S> {
@@ -229,25 +236,25 @@ extend<K: Hash + Eq, V, const N: usize, A: Allocator, S: BuildHasher> SmallMap<K
         };
     }
 
-    /// Number of stored entries.
+    /// Return the number of stored key-value entries.
     @always_inline
     pub const fn len(self: &SmallMap<K, V, N, A, S>) usize {
         return self.len;
     }
 
-    /// True when the map holds no entries.
+    /// Return `true` when the map contains no entries.
     @always_inline
     pub const fn is_empty(self: &SmallMap<K, V, N, A, S>) bool {
         return self.len == 0;
     }
 
-    /// True while entries are stored inline on the stack (no heap slab allocated).
+    /// Return `true` while entries still live inline without a heap slab allocation.
     @always_inline
     pub const fn is_inline(self: &SmallMap<K, V, N, A, S>) bool {
         return self.cap == 0;
     }
 
-    /// Entries the current storage can hold without spilling or growing.
+    /// Return the maximum entries the map can hold before spilling or rehashing.
     @always_inline
     pub const fn capacity(self: &SmallMap<K, V, N, A, S>) usize {
         if self.cap == 0 {
@@ -326,7 +333,6 @@ extend<K: Hash + Eq, V, const N: usize, A: Allocator, S: BuildHasher> SmallMap<K
         }
     }
 
-    // Spill inline entries into a single heap slab of `new_cap` slots.
     fn spill(self: &mut SmallMap<K, V, N, A, S>, new_cap: usize) {
         let np = alloc_slab::<K, V, A>(&mut self.alloc, new_cap);
         let n = self.len;
@@ -344,7 +350,6 @@ extend<K: Hash + Eq, V, const N: usize, A: Allocator, S: BuildHasher> SmallMap<K
         self.cap = new_cap;
     }
 
-    // Rehash the heap slab into a fresh single slab of `new_cap` slots.
     fn grow_slab(self: &mut SmallMap<K, V, N, A, S>, new_cap: usize) {
         let old_cap = self.cap;
         let op = slab_ptrs::<K, V>(self.slab, old_cap);
@@ -366,7 +371,9 @@ extend<K: Hash + Eq, V, const N: usize, A: Allocator, S: BuildHasher> SmallMap<K
         unsafe self.alloc.dealloc(op.used, op.total, slab_align::<K, V>());
     }
 
-    /// Reserve capacity for at least `additional` more entries without further growth.
+    /// Ensure room for at least `additional` more entries without further spilling or rehashing.
+    ///
+    /// Panics: requested capacity overflows `usize` or slab layout limits.
     pub fn reserve(self: &mut SmallMap<K, V, N, A, S>, additional: usize) {
         if additional > usize::MAX - self.len {
             panic("SmallMap: capacity overflow");
@@ -385,8 +392,9 @@ extend<K: Hash + Eq, V, const N: usize, A: Allocator, S: BuildHasher> SmallMap<K
         self.grow_slab(small_reserve_cap(want));
     }
 
-    /// Insert or overwrite `key -> value`. On overwrite, the existing key is kept and the duplicate
-    /// key and replaced value are freed.
+    /// Insert `(key, value)`, replacing and dropping any existing value for an equal key.
+    ///
+    /// Panics: slab capacity overflows when spilling or growing.
     @always_inline
     pub fn insert(self: &mut SmallMap<K, V, N, A, S>, key: K, value: V) {
         let hash = self.hasher.hash_one(&key);
@@ -425,7 +433,7 @@ extend<K: Hash + Eq, V, const N: usize, A: Allocator, S: BuildHasher> SmallMap<K
         self.len = self.len + 1;
     }
 
-    /// Borrow the value associated with `key`, or `None`.
+    /// Return a reference to the value stored for `key`, or `None` if absent.
     @always_inline
     pub fn get(self: &SmallMap<K, V, N, A, S>, key: &K) Option<&V> {
         let hash = self.hasher.hash_one(key);
@@ -446,7 +454,7 @@ extend<K: Hash + Eq, V, const N: usize, A: Allocator, S: BuildHasher> SmallMap<K
         return None;
     }
 
-    /// Borrow the stored key and value associated with `key`, or `None`.
+    /// Return references to the stored `(key, value)` pair matching `key`, or `None` if absent.
     @always_inline
     pub fn get_key_value(self: &SmallMap<K, V, N, A, S>, key: &K) Option<(&K, &V)> {
         let hash = self.hasher.hash_one(key);
@@ -467,7 +475,7 @@ extend<K: Hash + Eq, V, const N: usize, A: Allocator, S: BuildHasher> SmallMap<K
         return None;
     }
 
-    /// Mutably borrow the value associated with `key`, or `None`.
+    /// Return a mutable reference to the value stored for `key`, or `None` if absent.
     @always_inline
     pub fn get_mut(self: &mut SmallMap<K, V, N, A, S>, key: &K) Option<&mut V> {
         let hash = self.hasher.hash_one(key);
@@ -488,13 +496,13 @@ extend<K: Hash + Eq, V, const N: usize, A: Allocator, S: BuildHasher> SmallMap<K
         return None;
     }
 
-    /// True when `key` is present.
+    /// Return `true` if `key` is present in the map.
     @always_inline
     pub fn contains_key(self: &SmallMap<K, V, N, A, S>, key: &K) bool {
         return self.get(key).is_some();
     }
 
-    /// Borrow the value associated with borrowed key `key` (`Q: Hash + Equivalent<K>`), or `None`.
+    /// Look up a value using a borrowed key `Q` equivalent to `K` with matching hash.
     @always_inline
     pub fn get_by<Q: Hash + Equivalent<K>>(self: &SmallMap<K, V, N, A, S>, key: &Q) Option<&V> {
         let hash = self.hasher.hash_one(key);
@@ -515,7 +523,7 @@ extend<K: Hash + Eq, V, const N: usize, A: Allocator, S: BuildHasher> SmallMap<K
         return None;
     }
 
-    /// Borrow the stored key and value matching borrowed key `key` (`Q: Hash + Equivalent<K>`).
+    /// Look up a `(key, value)` pair using a borrowed key `Q` equivalent to `K`.
     @always_inline
     pub fn get_key_value_by<Q: Hash + Equivalent<K>>(self: &SmallMap<K, V, N, A, S>, key: &Q) Option<(&K, &V)> {
         let hash = self.hasher.hash_one(key);
@@ -536,7 +544,7 @@ extend<K: Hash + Eq, V, const N: usize, A: Allocator, S: BuildHasher> SmallMap<K
         return None;
     }
 
-    /// Mutably borrow the value matching borrowed key `key` (`Q: Hash + Equivalent<K>`), or `None`.
+    /// Look up a mutable value reference using a borrowed key `Q` equivalent to `K`.
     @always_inline
     pub fn get_mut_by<Q: Hash + Equivalent<K>>(self: &mut SmallMap<K, V, N, A, S>, key: &Q) Option<&mut V> {
         let hash = self.hasher.hash_one(key);
@@ -557,13 +565,12 @@ extend<K: Hash + Eq, V, const N: usize, A: Allocator, S: BuildHasher> SmallMap<K
         return None;
     }
 
-    /// True when a key matching borrowed key `key` (`Q: Hash + Equivalent<K>`) is present.
+    /// Return `true` if any key equivalent to `key` is present.
     @always_inline
     pub fn contains_key_by<Q: Hash + Equivalent<K>>(self: &SmallMap<K, V, N, A, S>, key: &Q) bool {
         return self.get_by(key).is_some();
     }
 
-    // Remove inline entry at `i` by swapping the last entry into slot `i`.
     const fn remove_inline_at(self: &mut SmallMap<K, V, N, A, S>, i: usize) (K, V) {
         let k = unsafe *uninit_ptr(&self.inline_keys, i);
         let v = unsafe *uninit_ptr(&self.inline_vals, i);
@@ -577,7 +584,6 @@ extend<K: Hash + Eq, V, const N: usize, A: Allocator, S: BuildHasher> SmallMap<K
         return k, v;
     }
 
-    // Tombstone-free backward-shift removal of occupied heap slot `i`.
     fn remove_slab_at(self: &mut SmallMap<K, V, N, A, S>, p: SlabPtrs<K, V>, i: usize) (K, V) {
         let c = self.cap;
         let mask = c - 1;
@@ -604,7 +610,7 @@ extend<K: Hash + Eq, V, const N: usize, A: Allocator, S: BuildHasher> SmallMap<K
         return k, v;
     }
 
-    /// Remove `key`, returning its stored `(K, V)` pair, or `None`.
+    /// Remove `key` and return its `(key, value)` pair, or `None` if absent.
     pub fn remove_entry(self: &mut SmallMap<K, V, N, A, S>, key: &K) Option<(K, V)> {
         let hash = self.hasher.hash_one(key);
         let tag = small_tag(hash);
@@ -624,7 +630,7 @@ extend<K: Hash + Eq, V, const N: usize, A: Allocator, S: BuildHasher> SmallMap<K
         return Some(self.remove_slab_at(p, idx));
     }
 
-    /// Remove `key`, returning its value (`None` if absent); the stored key is freed.
+    /// Remove `key` and return its stored value, or `None` if absent.
     pub fn remove(self: &mut SmallMap<K, V, N, A, S>, key: &K) Option<V> {
         return switch self.remove_entry(key) {
             Some((_, v)) => Some(v),
@@ -632,7 +638,7 @@ extend<K: Hash + Eq, V, const N: usize, A: Allocator, S: BuildHasher> SmallMap<K
         };
     }
 
-    /// Remove the entry matching borrowed key `key` (`Q: Hash + Equivalent<K>`), returning `(K, V)`.
+    /// Remove an entry matching borrowed key `Q` and return `(key, value)`, or `None` if absent.
     pub fn remove_entry_by<Q: Hash + Equivalent<K>>(self: &mut SmallMap<K, V, N, A, S>, key: &Q) Option<(K, V)> {
         let hash = self.hasher.hash_one(key);
         let tag = small_tag(hash);
@@ -652,7 +658,7 @@ extend<K: Hash + Eq, V, const N: usize, A: Allocator, S: BuildHasher> SmallMap<K
         return Some(self.remove_slab_at(p, idx));
     }
 
-    /// Remove the entry matching borrowed key `key` (`Q: Hash + Equivalent<K>`), returning its value.
+    /// Remove an entry matching borrowed key `Q` and return its value, or `None` if absent.
     pub fn remove_by<Q: Hash + Equivalent<K>>(self: &mut SmallMap<K, V, N, A, S>, key: &Q) Option<V> {
         return switch self.remove_entry_by(key) {
             Some((_, v)) => Some(v),
@@ -660,7 +666,6 @@ extend<K: Hash + Eq, V, const N: usize, A: Allocator, S: BuildHasher> SmallMap<K
         };
     }
 
-    // Drop every live entry without deallocating any heap slab.
     fn drop_entries(self: &mut SmallMap<K, V, N, A, S>) {
         if self.cap == 0 {
             let n = self.len;
@@ -686,7 +691,7 @@ extend<K: Hash + Eq, V, const N: usize, A: Allocator, S: BuildHasher> SmallMap<K
         }
     }
 
-    /// Remove every entry while keeping the current storage (inline or heap slab).
+    /// Drop all entries without freeing an already-allocated heap slab.
     pub fn clear(self: &mut SmallMap<K, V, N, A, S>) {
         self.drop_entries();
         if self.cap > 0 {
@@ -694,28 +699,28 @@ extend<K: Hash + Eq, V, const N: usize, A: Allocator, S: BuildHasher> SmallMap<K
         }
     }
 
-    /// Iterator over `(&K, &V)` pairs.
+    /// Return an iterator visiting all `(&K, &V)` entries in arbitrary order.
     pub const fn iter<'a>(self: &'a SmallMap<K, V, N, A, S>) SmallMapIter<'a, K, V, N, A, S> {
         return SmallMapIter::<'a, K, V, N, A, S> { map: self, idx: 0, left: self.len };
     }
 }
 
 extend<K: Hash + Eq, V, const N: usize, A: Allocator, S: BuildHasher + Default> SmallMap<K, V, N, A, S> {
-    /// Empty map backed by an explicit allocator and default hash builder.
+    /// Create an empty inline map backed by allocator `alloc` and the default hasher.
     pub fn new_in(alloc: A) SmallMap<K, V, N, A, S> {
         return SmallMap::<K, V, N, A, S>::with_hasher_in(alloc, S::default());
     }
 }
 
 extend<K: Hash + Eq, V, const N: usize, A: Allocator + Default, S: BuildHasher> SmallMap<K, V, N, A, S> {
-    /// Empty map using the default allocator and an explicit hash builder.
+    /// Create an empty inline map backed by the default allocator and hasher builder `hasher`.
     pub fn with_hasher(hasher: S) SmallMap<K, V, N, A, S> {
         return SmallMap::<K, V, N, A, S>::with_hasher_in(A::default(), hasher);
     }
 }
 
 extend<K: Hash + Eq, V, const N: usize, A: Allocator + Default, S: BuildHasher + Default> SmallMap<K, V, N, A, S> {
-    /// Empty map: zero heap allocations until `len > N`.
+    /// Create an empty inline map using the default allocator and hasher.
     pub fn new() SmallMap<K, V, N, A, S> {
         return SmallMap::<K, V, N, A, S>::with_hasher_in(A::default(), S::default());
     }
@@ -739,7 +744,7 @@ extend<K: Hash + Eq, V, const N: usize, A: Allocator + Default, S: BuildHasher +
     }
 }
 
-/// Shared iterator over `(&'a K, &'a V)` pairs of a `SmallMap`.
+/// Borrowing iterator over `(&K, &V)` entries of a [`SmallMap`] in arbitrary order.
 pub struct SmallMapIter<'a, K: Hash + Eq, V, const N: usize = 8, A: Allocator = Global, S: BuildHasher = DefaultHash> {
     map: &'a SmallMap<K, V, N, A, S>,
     idx: usize,

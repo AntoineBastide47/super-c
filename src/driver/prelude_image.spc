@@ -1,17 +1,7 @@
-// The checked prelude image: the package state the prelude stage leaves (`driver::emit::prelude_stage`)
-// as bytes, and its cache in the object cache. A build writes the image, then reads it back into
-// its own package before its second stage, so a build that loads the image from the cache and one that
-// checks the prelude itself continue from the same state.
-//
-// A cached image is a file in `<cache base>/.prelude` (`objcache::prelude_dir`), named by the hash of
-// what the prelude stage reads besides the std files (the std directory as given and the build settings)
-// and by the compiler that wrote it. It records the std files it was checked from (content hashes, and
-// their modification times with the time before the load read them), the directories their imports were
-// looked up in (listings) and the path of the compiler; a reader compares the files and directories and
-// checks the prelude again on any difference. A file whose modification time is unchanged and was more
-// than SAME_SECOND before the load keeps its hash unread, as the emit stamp's inputs do: an edit after
-// the load gives the file a later time. A read touches it, the cache sweep deletes the stale images and
-// the idle ones beyond the most recent (`sweep`), and SC_NO_CACHE turns the cache off.
+// Checked std prelude serialization and `<cache>/.prelude` image cache.
+// Serializes post-prelude `Package` and `Interp` state so cached and freshly checked builds
+// continue stage 2 identically. Images key on `(settings hash, compiler_id)` and validate
+// against recorded std file hashes/mtimes and directory listings; `sweep` prunes stale entries.
 import module::loader as loader;
 import std::platform::fs;
 import ir::interp as iri;
@@ -21,15 +11,13 @@ import build_system::manifest as bman;
 import driver::util as *;
 import utils::persist as *;
 
-/// The image format; a change to any saved type's layout bumps it.
+// Format version; bump whenever any persisted struct layout changes.
 const IMAGE_VER: u64 = 14;
 
-/// How long before the load a std file's modification time must lie for that time to vouch for its
-/// content: a file system with a coarse clock (two seconds on FAT) gives an edit made just after the load
-/// the time the file had at the load.
+// Minimum mtime age (2 s, covering FAT timestamp granularity) before load to trust mtime without rehashing.
 const SAME_SECOND: i64 = 2000000000;
 
-/// The cache name of the prelude image for `p`'s settings and the type-table hash mode.
+/// Compute the cache key for `p`'s prelude-affecting settings and type-table hash mode.
 pub(package) fn key(p: &loader::Package, std_dir: str, target: i32) u64 {
     let mut h = skey_mix(FNV_BASIS, IMAGE_VER);
     h = mix_str(h, std_dir);
@@ -49,17 +37,15 @@ pub(package) fn key(p: &loader::Package, std_dir: str, target: i32) u64 {
     for i in 0..p.profiles.len() {
         h = mix_str(h, p.profiles.at(i).as_str());
     }
-    // The type tables' hash index differs under SC_TYPE_COLLIDE.
+    // Type-table hash buckets depend on `TS_COLLIDE`.
     return skey_mix(h, (unsafe TS_COLLIDE) as u64);
 }
 
-// `s` mixed into `h` with its length, so two strings cannot run together.
 const fn mix_str(h: u64, s: str) u64 {
     return skey_mix(fnv_cont(h, s), s.len() as u64);
 }
 
-/// The compiler identity (`compiler_id`) the image cache keys on; 0 when the prelude cache is off (`dir`
-/// is empty), so a build without it does not hash the compiler.
+/// Return `compiler_id()` for cache keying, or 0 when `dir` is empty (caching disabled).
 pub(package) fn cache_id(dir: str) u64 {
     if dir.len() == 0 {
         return 0;
@@ -67,12 +53,10 @@ pub(package) fn cache_id(dir: str) u64 {
     return compiler_id();
 }
 
-// The file of the image for `key` written by compiler `cid` in prelude cache directory `dir`.
 fn image_path(dir: str, key: u64, cid: u64) String {
     return loader::join2(dir, image_name(key, cid).as_str());
 }
 
-// The file name of the image for `key` written by compiler `cid`.
 fn image_name(key: u64, cid: u64) String {
     let mut name = String::new();
     ocache::hex64(key, &mut name);
@@ -81,15 +65,12 @@ fn image_name(key: u64, cid: u64) String {
     return name;
 }
 
-/// The identity of directory `dir`'s listing (`loader::dir_listing`): its names in order, and whether it
-/// listed.
 pub(package) fn dir_id(dir: str) u64 {
     let mut names = Vector::<String>::new();
     let st = loader::dir_listing(dir, &mut names);
     return listing_id(st, &names);
 }
 
-// The identity of a listing: its `loader::dir_listing` state and its sorted names.
 const fn listing_id(st: u8, names: &Vector<String>) u64 {
     let mut h = skey_mix(FNV_BASIS, st);
     for i in 0..names.len() {
@@ -98,10 +79,6 @@ const fn listing_id(st: u8, names: &Vector<String>) u64 {
     return h;
 }
 
-/// What a checked prelude was read from: every module file with its content hash and its modification
-/// time (0 when it did not stat), every directory the loader listed (the std directory and the import
-/// lookups) with its listing's identity, the real path of the compiler that checked it, and the wall
-/// clock before the load (`taken`, nanoseconds).
 @derive(Persist)
 struct Deps {
     pub(package) exe: String,
@@ -113,14 +90,12 @@ struct Deps {
     pub(package) dir_ids: Vector<u64>,
 }
 
-// What `q` was checked from, as its load read it: a file edited or a directory changed during the check
-// then fails `deps_current`. `std_id` is `dir_id(std_dir)` and `taken` the wall clock, both from before
-// the load.
 fn deps_of(q: &loader::Package, std_dir: str, std_id: u64, taken: i64) Deps {
     let mut d = Deps { exe: loader::real_path_of(exe_path().as_str()), taken: taken };
     for m in 0..q.modules.len() {
+        // Synthesized build-constants module has no backing file; its content is hashed in `key`.
         if q.build_module == m as i32 {
-            continue; // the build-constant module has no file: its text is the settings
+            continue;
         }
         let f = &q.modules.at(m).file;
         d.files.push(f.clone());
@@ -137,7 +112,6 @@ fn deps_of(q: &loader::Package, std_dir: str, std_id: u64, taken: i64) Deps {
     return d;
 }
 
-// The modification time of the file at `path` in nanoseconds; 0 when it does not stat.
 fn modified_ns(path: str) i64 {
     if let Ok(m) = fs::stat(path) {
         return m.modified_ns;
@@ -145,8 +119,6 @@ fn modified_ns(path: str) i64 {
     return 0;
 }
 
-/// The identities of files (`file_id`), executables (`exe_id`) and directory listings (`dir_id`), each
-/// computed once: the images a sweep checks share their std files and compilers.
 struct Ids {
     files: Map<String, u64>,
     exes: Map<String, u64>,
@@ -184,8 +156,6 @@ extend Ids {
     }
 }
 
-// Whether the files and directories `d` records are still as recorded: a file whose modification time
-// is the recorded one, SAME_SECOND or more before the load, without reading it.
 fn deps_current(d: &Deps, ids: &mut Ids) bool {
     for i in 0..d.files.len() {
         let mt = d.file_mts[i];
@@ -204,11 +174,8 @@ fn deps_current(d: &Deps, ids: &mut Ids) bool {
     return true;
 }
 
-/// The state of `q` after its prelude stage (`driver::emit::check_prelude`) and the deferred checks of
-/// its engine `e`. The fields not saved are the settings the reader sets itself, caches, and the state
-/// later stages compute.
+/// Serialize `q`'s post-prelude state and `e`'s deferred checks into one contiguous byte buffer.
 pub(package) fn save(q: &loader::Package, e: &iri::Interp) String {
-    // A sizing pass first: the image is then written into one allocation of its size.
     let mut m = Writer::sizing();
     save_into(q, e, &mut m);
     let mut w = Writer::new();
@@ -217,7 +184,6 @@ pub(package) fn save(q: &loader::Package, e: &iri::Interp) String {
     return replace(&mut w.buf, String::new());
 }
 
-// What `save` writes, into `w`.
 fn save_into(q: &loader::Package, e: &iri::Interp, w: &mut Writer) {
     q.modules.save(w);
     q.mod_index.save(w);
@@ -239,9 +205,6 @@ fn save_into(q: &loader::Package, e: &iri::Interp, w: &mut Writer) {
     q.idx().save(w);
     q.lint_warnings.save(w);
     q.carry.save(w);
-    // The prelude check's evaluations, by site (`Package.ce_reads`) and by function (`Package.ce_breads`),
-    // and the constant values they computed (`Package.ce_vals`): a build that loads the image keys its modules on them as the build that checked
-    // the prelude does.
     q.ce_reads.get_ref().save(w);
     q.ce_vals.get_ref().save(w);
     q.ce_breads.get_ref().save(w);
@@ -251,9 +214,8 @@ fn save_into(q: &loader::Package, e: &iri::Interp, w: &mut Writer) {
     e.inst_asserts.save(w);
 }
 
-/// Load image `img` (from `save`) into `p`, which holds no module yet, and its engine `e`; false when the
-/// image is cut short (`p` then holds a partial state the caller drops). The modules join `p`'s type
-/// table.
+/// Deserialize `img` (from `save`) into an empty package `p` and engine `e`.
+/// Returns `false` on truncation or trailing bytes, leaving partial state in `p` for the caller to drop.
 pub(package) fn load(p: &mut loader::Package, e: &mut iri::Interp, img: str) bool {
     let mut r = Reader::new(img.ptr(), img.len());
     p.modules.load(&mut r);
@@ -291,7 +253,6 @@ pub(package) fn load(p: &mut loader::Package, e: &mut iri::Interp, img: str) boo
     return true;
 }
 
-// The file header: the format, the key, the compiler and the payload's length, then the dependencies.
 fn header(key: u64, cid: u64, payload: &String) Writer {
     let mut w = Writer::new();
     w.u64(IMAGE_VER);
@@ -301,9 +262,7 @@ fn header(key: u64, cid: u64, payload: &String) Writer {
     return w;
 }
 
-/// Store `img` in prelude cache directory `dir` under `key` for compiler `cid` (`compiler_id`) with the
-/// dependencies of `q`, the package that checked it from `std_dir`, whose listing had identity `std_id`
-/// (`dir_id`) before the load. A failed write only makes the next build check the prelude again.
+/// Atomically store `img` and its dependency header in `dir`; write failures are silently ignored.
 pub(package) fn write(
     dir: str,
     key: u64,
@@ -322,9 +281,8 @@ pub(package) fn write(
     let _ = write_file_atomic_parts(&path, &w.buf, img.as_str());
 }
 
-/// The image file in prelude cache directory `dir` for `key` that compiler `cid` wrote and whose std
-/// files are current, and the offset of its payload (16-byte aligned, as `load` reads it); None when
-/// there is none.
+/// Load a validated cached image from `dir`, writing its 16-byte-aligned payload offset to `*at`.
+/// Touches the file mtime on hit for `sweep` LRU retention; returns `None` on miss or stale deps.
 pub(package) fn read(dir: str, key: u64, cid: u64, at: &mut usize) Option<String> {
     let path = image_path(dir, key, cid);
     let body = loader::read_file(&path);
@@ -337,14 +295,10 @@ pub(package) fn read(dir: str, key: u64, cid: u64, at: &mut usize) Option<String
     if !parse(&b, b.len(), key, cid, &mut d, at) || !deps_current(&d, &mut ids) {
         return None;
     }
-    // A use: the sweep deletes an image idle for its period.
     let _ = fs::set_times(&path, fs::FileTime::Now, fs::FileTime::Now);
     return Some(b);
 }
 
-// The dependencies that the head `h` of an image file of `size` bytes records into `d`, and its payload's
-// offset into `at`; false when the format, key `key`, compiler `cid` or payload length does not check or
-// `h` ends before the payload.
 fn parse(h: str, size: usize, key: u64, cid: u64, d: &mut Deps, at: &mut usize) bool {
     let mut r = Reader::new(h.ptr(), h.len());
     let ver = r.u64();
@@ -357,15 +311,11 @@ fn parse(h: str, size: usize, key: u64, cid: u64, d: &mut Deps, at: &mut usize) 
     return r.ok && ver == IMAGE_VER && k == key && c == cid && size - *at == n;
 }
 
-/// The bytes the sweep reads first of an image: its header and dependencies, about 2 KiB on std.
 const HEAD_READ: usize = 64 << 10;
 
-/// The images the sweep keeps whatever their idle time: the most recently used live ones.
 const IMAGE_KEEP: usize = 5;
-/// An image unused for this many seconds goes, beyond the IMAGE_KEEP most recently used.
 const IMAGE_IDLE: i64 = 86400;
 
-// A live image: its file name and its last use.
 struct Kept {
     pub(package) name: String,
     pub(package) mt: i64,
@@ -381,11 +331,8 @@ const fn kept_newer(a: &Kept, b: &Kept) i32 {
     return 0;
 }
 
-/// Delete the images in prelude cache directory `dir` that no build reads again: those of another format
-/// or name, those whose compiler no longer is at the path it recorded, and those whose std files changed
-/// (a reader checks the prelude again); then those unused for IMAGE_IDLE before `now` beyond the
-/// IMAGE_KEEP most recently used, and temp files left for ocache::TMP_IDLE. It reads the head of each
-/// image (`HEAD_READ`), not its payload. A copy of a compiler that moved checks the prelude once more.
+/// Evict stale prelude images (mismatched version/name, changed compiler or std deps),
+/// stale `.tmp` files, and images idle >= `IMAGE_IDLE` beyond the `IMAGE_KEEP` most recent.
 pub(package) fn sweep(dir: str, now: i64) {
     let names = list_dir(dir, false).unwrap_or(Vector::<String>::new());
     let mut ids = Ids::new();
@@ -413,8 +360,6 @@ pub(package) fn sweep(dir: str, now: i64) {
     }
 }
 
-// Whether image file `path` named `name` checks, its compiler is still at the path it records, and its
-// std files are current; its last use into `mt`.
 fn live(path: str, name: str, ids: &mut Ids, mt: &mut i64) bool {
     let opened = fs::open(path, fs::OpenOptions { read: true });
     if opened.is_err() {
@@ -433,6 +378,7 @@ fn live(path: str, name: str, ids: &mut Ids, mt: &mut i64) bool {
     let size = m.size as i64;
     let want = (size as usize).min(HEAD_READ);
     let mut h = String::with_capacity(want);
+    // Safety: `spare_mut(want)` yields `want` writable bytes; `advance_len(want)` runs only after reading all `want` bytes.
     let got = f.read_full(unsafe SliceMut::<u8> { ptr: h.spare_mut(want), len: want });
     if got.is_err() || got.unwrap() != want || f.close().is_err() {
         return false;
@@ -451,7 +397,6 @@ fn live(path: str, name: str, ids: &mut Ids, mt: &mut i64) bool {
         if want == size as usize {
             return false;
         }
-        // A head longer than HEAD_READ: read the whole file.
         let b = loader::read_file(path).unwrap_or(String::new());
         d = Deps {};
         if !parse(&b, b.len(), key, cid, &mut d, &mut at) {

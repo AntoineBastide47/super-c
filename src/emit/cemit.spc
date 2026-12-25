@@ -1,9 +1,8 @@
-// Streaming C emitter for verified Core IR bodies: one function at a time into one reusable
-// buffer, as strict portable C11 (explicit temporaries, no GNU statement expressions, no
-// `__auto_type`). Control flow structures through emit::cflow, with goto over `bb_N` labels as
-// the fallback; emission is a pure function of the Core body, so serial runs are byte-identical.
-// Types and symbols come from the frozen mangler (emit::mangle): the emitter reads only Core IR
-// and pools, never resolving, inferring, or interning. Unsupported bodies refuse with a reason.
+// Streaming C11 and LIR function emitter for verified Core IR bodies: emits one function at a time
+// into a reusable buffer as portable C11 (no GNU statement expressions or `__auto_type`) and
+// optionally lowers to LIR (`BK_LIR`). Structures control flow via `emit::cflow` with `goto`
+// fallback and spells all types/symbols through `emit::mangle`; pure over Core IR so serial runs
+// are byte-identical. Unsupported bodies refuse with an explicit diagnostic reason.
 import ast::ast as *;
 import std::platform::process;
 import emit::mangle as mbe;
@@ -32,54 +31,33 @@ import typechecker::render as rnd;
 import build_system::manifest as bman;
 import build_system::ext as ext;
 
-/// Nesting bound for the recursive renderers (operands through inlined temporaries, structured
-/// control flow through regions): clang's default bracket depth, past which the C would not
-/// compile either. Exceeding it fails the body with a diagnostic instead of exhausting the stack.
-/// The panic of a `zeroed` instance whose value holds a Box (it has no all-zero form).
 pub(package) const ZEROED_BOX_MSG: str = "zeroed: a value that holds a Box has no all-zero form";
 const RENDER_NEST_MAX: u32 = 256;
 
-// No context operation (`Emitter::ctx_prim_of`).
 const NONE16: u16 = 0xFFFF;
 
-/// Case labels on one line of a goto-layout `switch` (a range pattern lists every value).
 const SWITCH_LINE_CASES: u32 = 16;
 
-/// Deepest chain of nested generic instantiations a body is emitted under. Realistic code nests a
-/// few dozen levels; a generic function that reaches itself with a growing type argument (`f::<W<T>>`
-/// inside `f<T>`) never stops, and every level deepens each type the mangler spells.
 const INST_DEPTH_MAX: u32 = 256;
 
-/// The refusal reason of a body past INST_DEPTH_MAX: a user error, reported as written.
 pub(package) const fn inst_depth_why() str<'static> {
     return "generic instantiation nests deeper than 256 levels: a generic function or type reaches itself with a growing type argument";
 }
 
-/// Statements `compute_inline` steps over between a candidate's definition and its read.
 const INLINE_LOOKAHEAD: u32 = 256;
 
-/// A reader that holds a definition folded into a call argument, an intrinsic operand or an index
-/// (`compute_inline`).
 const RD_NEW: u32 = 0x80000000;
 
-/// Definitions `fold_reads` walks for one candidate before it calls its read set incomplete.
 const FOLD_READS_MAX: u32 = 64;
 
-/// Longest chain of folded temporaries one read spells (see `compute_inline`); well under
-/// RENDER_NEST_MAX so a chain nests inside other renderer levels.
 const INLINE_CHAIN_MAX: u32 = 64;
 
-/// Mixed into a symbol hash in `extern_seen`: the extern function is one `super_rt.h` defines, so it takes no
-/// prototype.
 const RT_DEFINED_KEY: u64 = 0x5bd1e9955bd1e995;
 
-// The key of an interface and a type that conforms to it (`CEmit::conf_ix`).
 const fn conf_key(im: ModuleId, inode: NodeId, tm: ModuleId, tnode: NodeId) u64 {
     return (im as u64 << 32 | inode as u64).wrapping_mul(0x9E3779B97F4A7C15u64) ^ (tm as u64 << 32 | tnode as u64);
 }
 
-/// A body the backend refused to emit: its module, a source span inside it (the function's or
-/// closure's own span when it has a return slot or parameter) and the first reason.
 pub(package) struct Refusal {
     pub(package) m: ModuleId,
     pub(package) start: u32,
@@ -87,8 +65,6 @@ pub(package) struct Refusal {
     pub(package) why: str<'static>,
 }
 
-// A dyn table `dyn_pair` demanded while a body's LIR lowering held the lowering: `dyn_pair_tabs`'s
-// arguments.
 struct DynDue {
     pub(package) pm: ModuleId,
     pub(package) dt: TypeId,
@@ -104,22 +80,15 @@ struct DynDue {
     pub(package) own9: ModuleId,
 }
 
-/// A module's backend bits: the C renderer emits its C; LIR lowers its bodies; LIR lowers its
-/// constant-time bodies, whose C is their declarations alone (`--emit-c`: the native backend compiles them
-/// after the constant-time check, into `__sc_ct.o`).
-pub(package) const BK_C: u8 = 1;
-pub(package) const BK_LIR: u8 = 2;
-pub(package) const BK_CT: u8 = 4;
+/// Per-module backend enablement bitmask returned by `backends_of`.
+pub(package) const BK_C: u8 = 1; // emit C11 text
+pub(package) const BK_LIR: u8 = 2; // lower to LIR for native backend or IR inspection
+pub(package) const BK_CT: u8 = 4; // compile-time LIR evaluation active
 
-/// What the processor features `fs` (closed) give `pk`'s native backend (`lir::ir::Cpu`): the build's set
-/// makes the package's facts, a function's wider set its bodies' own.
 pub(package) const fn cpu_facts(pk: &loader::Package, fs: cf::CpuFeatureSet) lir_ir::Cpu {
     return lcfg::cpu_facts_for(pk.arch, fs);
 }
 
-/// Whether the start-up of `pk`'s program stores in the byte `__sc_sve` whether the processor has SVE
-/// (`lir::ir::SYS_SVE`): a native build with run-time copies (`simd_dispatch` not `off`) for a target whose
-/// kernel reports it (`Target.sve_hwcap`), whose features lack it.
 pub(package) const fn sve_byte(pk: &loader::Package) bool {
     let hw = switch tgt::target_of(pk.build_target, pk.arch) {
         Some(r) => r.sve_hwcap,
@@ -132,10 +101,6 @@ pub(package) const fn sve_byte(pk: &loader::Package) bool {
     );
 }
 
-/// The backends of each module of `pk`: LIR for every module of a native build (`native_on`) and for the
-/// modules `SC_LIR` names (`in_list`), which the LIR check covers (`Lower::check_all`); the C renderer
-/// for every module of a build that is not native, and LIR for its constant-time bodies when it loads
-/// `std::crypto::secret` (`lir::ct`). A native build's declarations still render.
 pub(package) fn backends_of(pk: &loader::Package) Vector<u8> {
     let n = pk.modules.len();
     let mut out = Vector::<u8>::with_capacity(n);
@@ -149,15 +114,11 @@ pub(package) fn backends_of(pk: &loader::Package) Vector<u8> {
     return out;
 }
 
-/// The single-line signature prefix of an emitted function body (up to its ` {`, or the `;` of a
-/// declaration the body's file-scope assembly defines), as a prototype.
+/// Extract a C prototype ending in `;\n` from a rendered function definition `body`, stripping
+/// leading `inline` and `__attribute__((...))` prefixes.
 pub(package) fn proto_of(body: str, out: &mut String) {
     let bs = body;
     let n = bs.len();
-    // A shared declaration must not carry optimization-only specifiers: an `inline` prototype whose
-    // TU has no definition is flagged (`-Werror` inline-never-defined), and `__attribute__((always_
-    // inline, ...))` needs the `inline` keyword it would then lose. The definition keeps them; the
-    // `_Noreturn` specifier and return type follow this prefix and stay.
     let mut start: usize = 0;
     loop {
         if start + 7 <= n && bs.slice(start, start + 7) == "inline " {
@@ -198,14 +159,10 @@ pub(package) fn proto_of(body: str, out: &mut String) {
     out.push_str(";\n");
 }
 
-/// Whether the build lowers bodies to LIR for the LIR check or for a client of it (`SC_LIR`,
-/// `Package.lir_out`, hooks that read it: `build_system::ext::reads_ir`).
 pub(package) fn lir_requested(pk: &loader::Package) bool {
     return pk.lir_out != null || ext::reads_ir() || stdlib::getenv("SC_LIR") != null;
 }
 
-/// Whether module `path` is in `sel`: `1` names every module, else a comma-separated list of module paths
-/// (`lir::lower,std::string`).
 pub(package) const fn in_list(sel: str, path: str) bool {
     if sel == "1" {
         return true;
@@ -232,9 +189,6 @@ pub(package) const fn in_list(sel: str, path: str) bool {
     return false;
 }
 
-// The LIR of the dyn table `CEmit::dyn_pair_tabs` builds for unit `unit`: `ok` while its unit lowers to
-// LIR and every slot so far has LIR; its slots' symbols in table order, each a function or (`data`) a
-// table.
 struct DynLir {
     pub(package) unit: ModuleId,
     pub(package) ok: bool,
@@ -248,308 +202,147 @@ extend DynLir {
     }
 }
 
-/// The body emitter: per-TU output buffers, the mangler, the dedup gates every demand kind goes
-/// through, and the per-body scratch (local names, coalescing, inlining decisions).
+/// Per-worker streaming C11 / LIR body emitter, demand collector, and reusable scratch pool.
+/// Ownership: `pkg` and `base` (when shared via `prepare_shared`) must outlive `CEmit`.
 pub(package) struct CEmit {
     pub(package) pkg: *const loader::Package,
-    /// The LIR lowering of the bodies of the modules whose backend holds BK_LIR; none when no module's
-    /// does. It reads what the rendering bound and writes no C.
     pub(package) lir: Option<Box<lw::Lower>>,
-    /// Each module's backends (`backends_of`): BK_C, plus BK_LIR where LIR lowers its bodies too.
     pub(package) backends: Vector<u8>,
-    snap_out: *mut Vector<mbe::MSub>, // `callee_binds`: where `callee_sym` puts a generic callee's bindings
-    // Whether `callee_sym` put them (`snap_out`) and the destination type did not name the receiver
-    // instance: the bindings a call without it (`callee_binds`) takes.
+    snap_out: *mut Vector<mbe::MSub>,
     snap_took: bool,
-    pub(package) out: String, // the reusable output buffer (caller-owned lifecycle, cleared per TU)
-    pub(package) err: str<'static>, // first unsupported-construct reason ("" = ok)
-    pub(package) refused: Vector<Refusal>, // every body `emit_fn`/`emit_closure` refused, for the driver's report
+    pub(package) out: String,
+    pub(package) err: str<'static>,
+    pub(package) refused: Vector<Refusal>,
     pub(package) mg: mbe::Mangler,
-    /// Demand-driven monomorphization: when collecting, every per-instance callee this emitter
-    /// spells is queued with its SYMBOL and the substitution chain that spelled it, so a driver
-    /// can drain the queue to the closed instance set.
     pub(package) collect_demand: bool,
     pub(package) demand: Vector<Demand>,
     pub(package) glue_envs: Vector<GlueEnv>,
-    // The current body returns a fixed array by value (in its carrier, `mret`).
     arr_ret: bool,
-    // The current body carries `@tail_call` (`SC_MUSTTAIL` on matching forwarded tail calls).
     cur_tail_call: bool,
-    /// Set by the caller before `emit_fn` for a `@noreturn` item: the signature (and so its
-    /// prototype) gets the `_Noreturn` specifier; without it -Werror flags the paths behind a
-    /// panic as reading uninitialized locals. Cleared on every emission.
     pub(package) noret: bool,
-    // Closure env bridge: Core IR closure bodies take captures as TRAILING arg locals, but the C
-    // ABI passes one env pointer: locals >= cap_base spell `__env-><name>` while `cap_on` is
-    // set (a void zero-param closure's captures start at local 0, so 0 is not a valid sentinel).
     cap_base: u32,
     cap_on: bool,
-    // Bit k set: capture k is mutated (an implicit `&mut`) or borrowed (an implicit `&`) by the
-    // body, so the env holds a pointer to the captured binding and the body spells it
-    // `(*__env-><name>)`.
     cap_mut: u64,
-    // Capture `k`'s C name is `cap_pool[cap_off[k] .. cap_off[k] + cap_len[k]]`.
     cap_pool: String,
     cap_off: Vector<u32>,
     cap_len: Vector<u32>,
-    /// Out-of-line declarations a body needs BEFORE itself (its `_ret` typedef); caller-cleared.
     pub(package) aux: String,
-    /// Closure-env forward typedefs: spliced into the shared header's FORWARD section.
     pub(package) env_fwd: String,
-    /// Env structs the DECLARATION pass already defined (embedded in aggregates): skip ours.
     pub(package) env_skip: Map<u64, u64>,
-    /// Env structs THIS emitter defined (the late aggregate replay must skip them).
     pub(package) env_hashes: Vector<u64>,
-    /// `extern <decl>;` stubs for every static/const item bodies reference (fusion-TU gate).
     pub(package) stat_decls: String,
     pub(package) fn_attrs: String,
-    /// The backend table has an entry the build's features hold, and SC_SIMD_SCALAR is not 1:
-    /// vector statements go through the planner (`simd_plan`). `simd_trace` (SC_SIMD_TRACE=1) reports
-    /// each operation without a native entry.
     pub(package) simd_on: bool,
-    /// The bodies this emitter writes keep the struct ABI for `[]mut T` parameters (`split_abi`):
-    /// vector-backend entries, whose callers spell their signatures, and every body of a native build,
-    /// whose objects define that ABI only.
     pub(package) no_split: bool,
-    /// Every body renders, whatever its module's backends: C text no native object replaces (a vector
-    /// backend entry's header).
     pub(package) render_all: bool,
-    /// The run-time copies of the body being emitted without C (`dispatch_prologue`), the highest level
-    /// first, and each one's level (1-based, `simd_levels`, bit 8 set when a higher level does not
-    /// contain this one so LIR checks `==` instead of `>=`): its LIR opens with the choice among them.
     pub(package) disp: Vector<String>,
     pub(package) disp_k: Vector<u32>,
-    /// Forwarded call texts spelled so far: a call argument whose spelling grew it repeats a call
-    /// when spelled twice.
     fwd_spelled: u64,
     simd_trace: bool,
-    /// The effective features of the function being emitted (`Package::fn_set`): the planner's.
     pub(package) fs: cf::CpuFeatureSet,
-    /// Per local of the body being emitted: the statement of the one `choose` that reads it, when it
-    /// is a comparison result nothing else reads (`lane_only`); IR_NONE otherwise. Empty until a
-    /// comparison asks. `ml_chunks`: per such local the comparison rendered as lane-mask temps, their
-    /// chunk count (0: bits in the local).
     ml_ch: Vector<u32>,
     ml_chunks: Vector<u32>,
-    /// Per local: the comparison result it copies when that copy is the one read of both (`let m =
-    /// a.lt(b); m.choose(..)`): the `choose` reads the comparison's temps. IR_NONE otherwise.
     ml_alias: Vector<u32>,
-    /// Per local: its reads, its one definition (IR_NONE - 1 for several), the statement of its one
-    /// read (`mask_red`).
     ml_cnt: Vector<u32>,
     ml_def: Vector<u32>,
     ml_use: Vector<u32>,
-    /// Per local: its lane-mask form beyond `lane_only` (`lf_scan`), empty without one.
     ml_lf: Vector<LfMask>,
-    /// The program names a vector or mask type (`Package::names_vectors`): `lf_scan` has work.
     vec_prog: bool,
-    /// The control flow of the body being emitted (`emit_body_core_o`), for `lane_only`.
     ml_cf: *const cfl::CFlow,
     pub(package) blk_defs: String,
     pub(package) blk_seen: Set<u64>,
-    /// The wrappers spelled while a lowering held the LIR (`lir_put` lowers them).
     blk_due: Vector<DefId>,
-    dyn_due: Vector<DynDue>, // the dyn tables a body's LIR lowering demanded, emitted when it ends
+    dyn_due: Vector<DynDue>,
     dyn_flushing: bool,
-    /// Block-wrapper prototypes, one per `sh_blk_k` row (ends in `sh_blk_e2`).
     pub(package) blk_protos: String,
     pub(package) uses_tasks: u8,
     pub(package) stat_seen: Set<u64>,
-    /// The referenced items themselves (the definition pass folds each into `<T> <sym> = <v>;`).
     pub(package) stat_items: Vector<StatRef>,
-    /// Derived destructor worklist: every `__free__d` symbol bodies referenced, with the resolved
-    /// type it destroys (the glue pass emits their definitions, recursing into fields).
     pub(package) glue: Vector<StatRef>,
     pub(package) glue_seen: Set<u64>,
-    /// Prototypes for every called EXTERN function (their headers may not be included).
     pub(package) extern_protos: String,
     pub(package) extern_seen: Set<u64>,
-    mret: String, // the carrier a body with several stored results or a fixed-array result returns
-    /// `SC_DYN_<stem>` typedef blocks (vtable + fat value + inline free) for every dyn stem any
-    /// spelling touched; assembled between forward typedefs and aggregate definitions.
+    mret: String,
     pub(package) dyn_defs: String,
     pub(package) dyn_def_seen: Set<u64>,
-    /// Per-coercion thunks (static) + vtable definitions (extern const): exactly one TU owns them.
     pub(package) dyn_tabs: String,
     pub(package) dyn_tab_seen: Set<u64>,
-    /// `extern const <stem>__vt <pair>__vtbl;` for every referenced vtable (every TU sees these).
     pub(package) dyn_decls: String,
-    /// `type_info::<T>()` sites: each names an exported descriptor group the driver evaluates
-    /// through the CTFE static graph and defines once (`__sc_ti__<mangle>`).
     pub(package) ti_reqs: Vector<StatRef>,
     pub(package) ti_seen: Set<u64>,
-    /// Custom attribute query (`Reflect::attr` / `attrs` / binder) export requests (`__sc_ca__...`).
     pub(package) ca_reqs: Vector<CustomAttrReq>,
     pub(package) ca_seen: Set<u64>,
-    /// Extern fns and statics whose `extern "C" "<header>"` block ships real declarations: the include
-    /// supplies them, so a call-site proto would conflict. Keyed (module << 32 | node), driver-filled.
     pub(package) ext_backed: Set<u64>,
-    /// Aligned ZST sentinels: one program-level byte per alignment an address-observable ZST
-    /// needs (`__sc_zst_<A>`). Every ZST reference of that alignment shares it; the language
-    /// permits equal addresses. Definitions land in the instance TU, externs in the protos header.
     pub(package) sent_decls: String,
     pub(package) sent_defs: String,
     pub(package) sent_seen: Set<u64>,
-    /// Reusable per-function scratch for structured emission: blocks already spelled, and blocks a
-    /// forward goto targets (their label prints when the block is reached). Cleared per body.
     sx_emitted: Vector<bool>,
     sx_lbl: Vector<bool>,
-    /// Set by emit_region when it returned by reaching its follow (control can continue past the
-    /// region), cleared when it returned by a terminator/transfer. A switch case reads it to decide
-    /// whether a trailing `break;` is reachable.
     sx_fell: bool,
-    sx_nest: u32, // live depth of the recursive renderers, bounded by RENDER_NEST_MAX
-    /// Set during the label-planning pass when the structure would need a `goto` (a cross edge or a
-    /// secondary merge the region tree cannot place). Its presence makes the whole body fall back to
-    /// the goto layout, so structured output never emits an unplaceable jump.
+    sx_nest: u32,
     sx_goto: bool,
-    /// The loop break the arms of the native `switch` being emitted spell as a forward `goto` (a C
-    /// `break` there would leave the switch); NONE outside such arms.
     sx_sw_brk: u32,
-    /// Per-body local spelling, rebuilt by setup_locals. `sx_coal[l]` is the local `l` coalesces
-    /// into (itself when it does not): a transparent `_dst = move _src` where the source is used
-    /// nowhere else shares one C variable. `sx_name[l]` is the C identifier for local `l`: the
-    /// preserved user name (keyword/collision-disambiguated) or `_N` for temps and return slots.
     sx_coal: Vector<u32>,
-    // `sx_nm_pool[sx_nm_off[l] .. +sx_nm_len[l]]`; a zero length spells `_<id>`.
     sx_nm_pool: String,
     sx_nm_off: Vector<u32>,
     sx_nm_len: Vector<u32>,
-    /// `sx_used[l]` is false when local `l` is referenced nowhere in the body; its declaration is
-    /// then dropped (a dead temporary the plan requires we not emit).
     sx_used: Vector<bool>,
-    /// `sx_addr[l]`: the body takes the address of local `l` or of a part of it (`&`, a raw address).
     sx_addr: Vector<bool>,
-    /// `sx_rw[l]`: a block `CFlow` reaches writes, views or drops coalesce root `l`
-    /// (`mark_reached_writes`).
     sx_rw: Vector<bool>,
-    /// `sx_drop[bi]`: block `bi` ends in a drop that emits code (not `drop_emits_nothing`). Set by
-    /// `count_all`.
     sx_drop: Vector<bool>,
-    /// `sx_uses[l]`, `sx_bare[l]`, `sx_deref[l]`: the operands that read local `l`: all of them, those
-    /// that read it whole, and those that read `*l` alone. Set by `count_all`.
     sx_uses: Vector<u32>,
     sx_bare: Vector<u32>,
     sx_deref: Vector<u32>,
-    /// `sx_rtrap[r]`: whether rvalue `r`'s own operation can panic (`rv_traps`): 0 not yet asked, 1
-    /// no, 2 yes. Sized by `compute_inline`.
     sx_rtrap: Vector<u8>,
-    /// `sx_gload[r]`: for the gather of rvalue `r`, the slice load (an rvalue) that defined its index
-    /// vector earlier in its block with nothing between that writes memory (`gather_loads`): its lane
-    /// loop reads the indexes from that slice. IR_NONE otherwise.
     sx_gload: Vector<u32>,
-    /// `sx_inline[l]` is the rvalue that defines a single-use pure temporary whose sole read is
-    /// adjacent to its definition (nothing runs between them): the definition statement is skipped
-    /// and the rvalue is spelled directly at the read, so `_t = a + b; x = _t;` reads `x = a + b;`.
-    /// IR_NONE when local `l` is not inlined. Set by setup_locals; consumed by emit_operand.
     sx_inline: Vector<u32>,
-    /// `sx_fuse[l]` is true when local `l` declares at its initializing write instead of up front:
-    /// its first write is a plain whole-local store that dominates every access, so `int32_t t; t = 0;`
-    /// becomes `int32_t t = 0;`. Set per body from the CFG; `sx_declared[l]` records that the fused
-    /// declaration has been emitted (later writes to `l` then spell a plain assignment).
     sx_fuse: Vector<bool>,
     sx_declared: Vector<bool>,
-    /// A single-return call whose result is used exactly once, in the continuation block with nothing
-    /// effectful before the use, forwards into that use: `_r = f(..); return _r;` reads `return f(..);`.
-    /// `sx_call_fwd[l]` marks such a destination; the call terminator writes its `f(..)` spelling into
-    /// `sx_call_str[l]` (emitting nothing itself), which the single read then spells in place.
     sx_call_fwd: Vector<bool>,
-    // `sx_cs_pool[sx_cs_off[l] .. +sx_cs_len[l]]` is local `l`'s forwarded call text.
     sx_cs_pool: String,
     sx_cs_off: Vector<u32>,
     sx_cs_len: Vector<u32>,
     assert_helpers: u8,
-    /// String constants past STR_LIT_MAX bytes the current body spells: `lit_decls` declares each as
-    /// a body-scope static array `__sc_lit<constant id>` (constant ids in `lit_ids`), placed ahead of
-    /// the body's statements. `lit_on` is set only while a body renders.
     lit_on: bool,
     lit_ids: Vector<u32>,
     lit_decls: String,
-    /// One induction update moved into the active C `for` clause.
     sx_skip_place: u32,
     sx_skip_rvalue: u32,
-    // Newline offsets of every module source (CSR: per-module ranges into one pool), built on the
-    // first assert line lookup: line numbers must not rescan the source per assert site.
     line_pool: Vector<u32>,
     line_off: Vector<u64>,
-    // Plain concrete-call symbols per (fm, fnode), valid for one mark_ctx (cleared on change so
-    // cross-TU spelling edges still record once per spelling TU). Every body re-spells the same
-    // callees; the mangle walk must not repeat per call site.
-    // The memo maps the callee key to a slot: `sym_pool[sym_off[slot] .. +sym_len[slot]]` is the
-    // symbol, `sym_hash[slot]` its reserved-identifier hash (setup_locals reserves it without a
-    // second spelling). Bit 63 of a generic call's slot marks a spelling whose demand is pending
-    // (see callee_sym_i).
     sym_memo: Map<u64, u64>,
     sym_memo_ctx: i64,
-    /// The extends that make a type conform to an interface (`conf_for_args`), by `conf_key` of the
-    /// interface and the target, each `module << 32 | extend` in module and item order; built for
-    /// `conf_mods` modules.
     conf_ix: Map<u64, Vector<u64>>,
     conf_mods: usize,
-    // The emission's master (`new_like` of a prepared one, `prepare_shared`), whose `conf_ix` this
-    // emitter reads: complete before the shards start and written no more. Null: its own.
     base: *const CEmit,
-    shared: bool, // `prepare_shared` built this emitter's package tables
-    /// The build's features with what they imply (`cf::close`).
+    shared: bool,
     build_fs: cf::CpuFeatureSet,
     sym_pool: String,
     sym_off: Vector<u32>,
     sym_len: Vector<u32>,
     sym_hash: Vector<u64>,
-    // Reusable spelling buffers: the statement/place emitters build every C fragment in a
-    // temporary String, so the pool keeps their capacity across the whole emission.
     scratch: Vector<String>,
-    // Reusable per-function CFG analyses (a CFlow rebuilds in place without allocating).
     cf_pool: Vector<cfl::CFlow>,
-    // Per-body u32/bool scratch arrays for the local-analysis passes (setup_locals, fusion,
-    // call forwarding): reallocating them for every body dominated the emitter's allocator traffic.
     u32_pool: Vector<Vector<u32>>,
     bool_pool: Vector<Vector<bool>>,
-    // Per-(spelling context, module, TypeId) declaration-render memo: `decl_txt[i]` is ty_c's spelling
-    // with an empty name, `decl_mode[i]` how the name joins (0 = space, 1 = direct, 2 = not
-    // prefix-form: call ty_c). Validated per type by comparing against a real ty_c render, so hits
-    // are byte-exact. The first render in each context (`mg.mark_ctx`: a TU) records the type's
-    // edge there; setup_locals reserves the spelling's identifiers.
     decl_memo: Map<u64, u64>,
     decl_txt: Vector<String>,
-    // `is_destructible` verdicts (1 = needs a free call) of substitution-free types, keyed by the
-    // mixed (module, TypeId).
     destr_memo: Map<u64, u64>,
-    // The current body's write index (`wx_build`), built on first demand; `setup_locals` drops it.
-    // Per local: ST_ASSIGN writes by base in statement order (`wx_wst[wx_woff[l]..wx_woff[l + 1]]`,
-    // statement indexes) and one-destination calls into it in block order
-    // (`wx_cblk[wx_coff[l]..wx_coff[l + 1]]`, block indexes); per statement its block (`wx_sblk`,
-    // ir::IR_NONE when no block holds it).
     wx_on: bool,
     wx_woff: Vector<u32>,
     wx_wst: Vector<u32>,
     wx_coff: Vector<u32>,
     wx_cblk: Vector<u32>,
     wx_sblk: Vector<u32>,
-    // The current body's result packs with no C value (`pack_void`), built on first demand;
-    // `setup_locals` drops it.
     pv_on: bool,
     pv_void: Vector<bool>,
     decl_mode: Vector<u8>,
-    /// Caller-provided CFG for the next `emit_fn` (null = build internally). The drain loop
-    /// re-emits one lowered body per instantiation; its CFlow is substitution-independent, so the
-    /// driver builds it once per body and lends it here.
     pub(package) cf_ext: *const cfl::CFlow,
-    // setup_locals' reserved/assigned identifier sets and distinct local types, cleared per body
-    // (capacity retained).
     sx_reserved: Map<u64, u64>,
     sx_assigned: Map<u64, u64>,
     sx_seen_ty: Map<u64, u64>,
-    // Fingerprints of demands already queued: many call sites raise the identical
-    // (sym, chain, sfx) demand, and a duplicate can never emit anything the first did not.
     pub(package) demand_seen: Set<u64>,
-    // Per (module, TypeId): the reserved-set ident hashes of the type's C spelling (CSR pool;
-    // empty-env spellings only).
-    // setup_locals spells every local's type per body; this makes revisits two pool scans.
     ti_memo2: Map<u64, u64>,
-    /// Frontier shard capture: when `sh_on`, every first-claimant emission records (key, buffer
-    /// end[s]) so the driver can merge shards into the master CEmit in module order, reproducing
-    /// the serial claim history byte-for-byte. Value-vector pairs record post-push lengths.
     pub(package) sh_on: bool,
     pub(package) sh_env_k: Vector<u64>,
     pub(package) sh_env_e: Vector<u32>,
@@ -576,48 +369,30 @@ pub(package) struct CEmit {
     pub(package) sh_ca_v: Vector<u32>,
     pub(package) sh_aux_k: Vector<u64>,
     pub(package) sh_aux_e: Vector<u32>,
-    /// Owner module of every `aux` entry (0xFFFF = shared helper, forward header), parallel to
-    /// `sh_aux_k`; and of every `stat_decls` entry (the constant's declaring module), with the
-    /// entry's end offset. Both are kept on every emitter, not only shards.
     pub(package) aux_own: Vector<ModuleId>,
     pub(package) stat_end: Vector<u32>,
-    /// Owner module of every dyn table (`sh_dyt_k` row): the receiver type's module, else the
-    /// interface's. Block wrappers are keyed by their callee's DefId (`sh_blk_k >> 32`).
     pub(package) dyt_own: Vector<ModuleId>,
-    /// The table symbol of every dyn table (`sh_dyt_k` row).
     pub(package) dyt_sym: Vector<String>,
-    // The LIR of the dyn table `dyn_pair_tabs` builds.
     dyl: DynLir,
-    /// Header dependencies bodies added: a `_ret` typedef in module `hdr_k`'s prototype header
-    /// names the result carrier whose C name has FNV `hdr_h` (see `Mangler::ret_pack`).
     pub(package) hdr_k: Vector<ModuleId>,
     pub(package) hdr_h: Vector<u64>,
     tid_start: Vector<u32>,
     tid_pool: Vector<u64>,
-    /// Emission counters (SC_CEMIT_STATS): declaration planning, rendering, symbol construction.
     pub(package) pr: prb::Probe,
 }
 
-/// The substitution env a glue entry was RECORDED under (its type may still name generics).
 pub(package) struct GlueEnv {
     pub(package) subs: Vector<mbe::MSub>,
 }
 
-/// One static/const definition demanded by an emitted body, keyed for the instance TU.
 pub(package) struct StatRef {
     pub(package) em: ModuleId,
     pub(package) def: DefId,
     pub(package) sym: String,
-    /// The reference site's local type (pool `em`): what the stub declared, so the definition
-    /// must spell the same C type (decl-side types may be unrecorded).
     pub(package) ty: TypeId,
-    /// A generic extend constant's instance: each target parameter (`pm`, `pnode`) bound to its
-    /// concrete argument (`am`, `at`). Empty for any other item.
     pub(package) args: Vector<mbe::MSub>,
 }
 
-/// One demanded custom-attribute static export (`mode`: 0 = `Option<A>`, 1 = `Slice<'static, A>`,
-/// 2 = `Slice<'static, AnnotatedItem<A>>`, 3 = `Slice<'static, AnnotatedFn<A, F>>`).
 pub(package) struct CustomAttrReq {
     pub(package) em: ModuleId,
     pub(package) def: DefId,
@@ -627,10 +402,6 @@ pub(package) struct CustomAttrReq {
     pub(package) sym: String,
 }
 
-/// One demanded per-instance emission: the generic declaration, its C symbol, and the full
-/// substitution chain (parent chain + this instance's own bindings, innermost last).
-/// A call's generic arguments (`n` types of pool `m` at `at`) passed on to the method an interface
-/// method call dispatches to.
 pub(package) struct IfTargs<'a> {
     pub(package) m: ModuleId,
     pub(package) at: Slice<'a, TypeId>,
@@ -639,65 +410,55 @@ pub(package) struct IfTargs<'a> {
 pub(package) struct Demand {
     pub(package) def: DefId,
     pub(package) sym: String,
-    /// The record-time dedupe key when this demand came through the gated method path (0 =
-    /// ungated); the frontier merge re-applies cross-module suppression with it.
     pub(package) dk: u64,
     pub(package) subs: Vector<mbe::MSub>,
-    /// The instantiation's closure suffix (receiver-args for methods, targs for fn specs);
-    /// hoisted closures of the instance body append it to their symbols.
     pub(package) sfx: String,
-    /// A feature clone's set (`clone_set`): the body emits under it instead of its own; empty for
-    /// every other demand.
     pub(package) fs: cf::CpuFeatureSet,
 }
 
 extend CEmit {
-    /// An emitter over `pkg` (which must outlive it) with empty buffers and gates.
+    /// Ownership: `pkg` must remain valid and immutable for the lifetime of the returned emitter.
     pub(package) fn new(pkg: *const loader::Package) CEmit {
+        // Safety: caller guarantees `pkg` is a valid immutable `Package` outliving `CEmit`.
         let pk = unsafe &*pkg;
         return CEmit::make(pkg, mbe::Mangler::new(pkg), backends_of(pk), pk.names_vectors());
     }
 
-    /// An emitter as `new` makes for `proto`'s package (a shard of `proto`'s emission), the package's
-    /// constants taken from `proto`.
+    /// Create a worker emitter sharing `proto`'s immutable conformance and mangler lookup tables.
     pub(package) fn new_like(proto: &CEmit) CEmit {
         let mut c = CEmit::make(proto.pkg, mbe::Mangler::new_like(&proto.mg), proto.backends.clone(), proto.vec_prog);
         c.base = pick::<*const CEmit>(proto.shared, proto, proto.base);
         return c;
     }
 
-    /// A lightweight unused shard placeholder that skips allocating `Lower` and cloning `backends`.
+    /// Create a minimal worker emitter sharing `proto`'s tables with no active LIR backend.
     pub(package) fn new_empty(proto: &CEmit) CEmit {
         let mut c = CEmit::make(proto.pkg, mbe::Mangler::new_like(&proto.mg), Vector::<u8>::new(), proto.vec_prog);
         c.base = pick::<*const CEmit>(proto.shared, proto, proto.base);
         return c;
     }
 
-    /// Whether the C header of an extern block declares item key `k` (`ext_backed`: the master's, for a
-    /// shard that reads its tables).
     const fn ext_backs(self: &Self, k: &u64) bool {
         if self.base != null {
+            // Safety: `self.base` points to a frozen `prepare_shared` prototype outliving `self`.
             return unsafe (*self.base).ext_backed.contains(k);
         }
         return self.ext_backed.contains(k);
     }
 
-    /// Whether closure environment hash `eh` is already defined (`env_skip`: checks the master's
-    /// frozen table as well as any local additions on a shard).
     const fn env_skipped(self: &Self, eh: &u64) bool {
+        // Safety: `self.base` (when non-null) points to a frozen `prepare_shared` prototype outliving `self`.
         if self.base != null && unsafe (*self.base).env_skip.contains_key(eh) {
             return true;
         }
         return self.env_skip.contains_key(eh);
     }
 
-    /// Whether this emitter reads its master's package tables (`base`).
     pub(package) const fn shares(self: &Self) bool {
         return self.base != null;
     }
 
-    /// Build the package tables whole (`conf_ix`, `ext_backed` as it stands, the mangler's), for the emitters
-    /// `new_like` makes of this one to read instead of each building its own (`Mangler::prepare_shared`).
+    /// Freeze conformance and mangler lookup tables so parallel workers (`new_like`) can read them safely.
     pub(package) fn prepare_shared(self: &mut Self) {
         if self.conf_mods != self.p().modules.len() {
             self.index_confs();
@@ -708,8 +469,8 @@ extend CEmit {
 
     fn make(pkg: *const loader::Package, mg0: mbe::Mangler, backends: Vector<u8>, vec_prog: bool) CEmit {
         let mut mg = mg0;
-        // The emitted text's type uses decide each unit's definition headers.
         mg.tn_on = true;
+        // Safety: caller guarantees `pkg` is a valid immutable `Package` outliving `CEmit`.
         let pk = unsafe &*pkg;
         let simd_on = mg.vec_regs;
         let mut any = false;
@@ -734,7 +495,6 @@ extend CEmit {
             l.rt_counts_mod = pk.rt_counts;
             l.rt_branch_hints_mod = pk.rt_branch_hints;
             l.rt_sampler_mod = pk.rt_sampler;
-            // A training run's counts guide the build (`lir::ir::profile_parse`).
             if let Some(path) = stdlib::get_env("SC_PROFILE_USE") {
                 switch loader::read_file(&path) {
                     Some(text) => {
@@ -749,14 +509,12 @@ extend CEmit {
                 l.pkg.copy_flags.push(cpu_facts(pk, pk.simd_levels[k]).flags() & lir_ir::CPU_SCALAR);
             }
             l.pkg.sve_byte = sve_byte(pk);
-            // The widest registers a body may get: a function's own features, a run-time copy's level.
             l.pkg.vec_max = l.pkg.vec_max.max(cpu_facts(pk, cf::close(cf::join(pk.features, pk.fn_union))).vector);
             for i in 0..pk.simd_levels.len() {
                 l.pkg.vec_max = l.pkg.vec_max.max(
                     cpu_facts(pk, cf::close(cf::join(pk.features, pk.simd_levels[i]))).vector,
                 );
             }
-            // Debug information as the profile asks, relative to this process's directory.
             l.pkg.debug = pk.debug_info;
             if l.pkg.debug {
                 l.pkg.comp_dir = process::current_dir().unwrap_or(String::new());
@@ -854,9 +612,6 @@ extend CEmit {
         self.bool_pool.push(v9);
     }
 
-    // Feed local type `(m, t)`'s C-spelling identifiers into the reserved set, through the
-    // per-type cache when the substitution env is empty. The spelling records no edge: a local
-    // the output declares records its own (a zero-sized one is never declared).
     fn reserve_local_ty(self: &mut Self, m: ModuleId, t: TypeId) {
         let cacheable = self.mg.subs.len() == 0;
         let mut key: u64 = 0;
@@ -886,7 +641,6 @@ extend CEmit {
                 self.sx_reserved.insert(*self.tid_pool.at(k), 1);
             }
             if !cacheable {
-                // The tail of the per-type pool serves as scratch: this env's spelling is not cached.
                 self.tid_pool.truncate(h0);
             }
         }
@@ -897,12 +651,8 @@ extend CEmit {
         }
     }
 
-    // 1-based line of byte offset `pos` in module `m`'s source (line ends strictly before `pos`: `\n`,
-    // `\r\n` at its `\n`, or a lone `\r`, as the diagnostics count them).
     fn src_line(self: &mut Self, m: ModuleId, pos: u64) u64 {
         if self.line_off.len() == 0 {
-            // Slots for every module; a module's newline table fills on its first lookup (most
-            // modules never ask, and scanning every source per emitter was measurable).
             for _mi in 0..self.p().modules.len() {
                 self.line_off.push(0xFFFFFFFFFFFFFFFFu64);
                 self.line_off.push(0);
@@ -935,10 +685,10 @@ extend CEmit {
     }
 
     const fn p<'a>(self: &Self) &'a loader::Package {
+        // Safety: `CEmit::new` requires `self.pkg` to outlive `self` as a valid immutable `Package`.
         return unsafe &*self.pkg;
     }
 
-    // The build's instruction set.
     const fn isa(self: &Self) tgt::Isa {
         return tgt::isa(self.p().arch);
     }
@@ -950,7 +700,6 @@ extend CEmit {
         return false;
     }
 
-    // `(pm, t)` as a C declarator around `decl`; TYPE_NONE (unit) spells `void`.
     fn ty_c(self: &mut Self, m: ModuleId, t: TypeId, decl: str, out: &mut String) bool {
         if t == TYPE_NONE {
             out.push_str("void");
@@ -966,7 +715,6 @@ extend CEmit {
         return true;
     }
 
-    // `ty_c` of a function's result (`Mangler::ret_ctype`); TYPE_NONE spells `void`.
     fn ret_c(self: &mut Self, m: ModuleId, t: TypeId, decl: str, out: &mut String) bool {
         if t == TYPE_NONE {
             return self.ty_c(m, t, decl, out);
@@ -977,7 +725,6 @@ extend CEmit {
         return true;
     }
 
-    // `ty_c` of a parameter (`Mangler::param_ctype`).
     fn param_c(self: &mut Self, m: ModuleId, t: TypeId, decl: str, out: &mut String) bool {
         if !self.mg.param_ctype(m, t, decl, out) {
             return self.fail("ctype");
@@ -985,11 +732,6 @@ extend CEmit {
         return true;
     }
 
-    // Push a demand binding unless it is the identity (a receiver spelled with its own param:
-    // `self.method()` inside the generic body): the outer chain already binds it, and an
-    // identity entry would make resolution loop.
-    // `lim` is the snapshot length where the bind GROUP starts: every payload references the env
-    // below the group, never a sibling frame (extend + struct params alias the same spellings).
     fn push_bind(
         self: &Self,
         snap: &mut Vector<mbe::MSub>,
@@ -1006,10 +748,6 @@ extend CEmit {
         snap.push(mbe::MSub { pm: pm, pnode: pnode, am: am, at: at, lim: lim });
     }
 
-    // Bind the parameters of the conformance of receiver `(rm, rt)` to interface `iface` into `snap`:
-    // the extend's from the receiver, then the interface's to the arguments the conformance writes,
-    // which name the extend's. `conf` is the conformance extend when the caller chose one among
-    // several (`conf_for_args`); node NODE_NONE takes the first (`conform_ext`).
     fn bind_conformance(
         self: &mut Self,
         snap: &mut Vector<mbe::MSub>,
@@ -1057,10 +795,6 @@ extend CEmit {
         }
     }
 
-    // Among several extends conforming resolved receiver `(rm, rt)` to the interface of instance
-    // `iit` (arguments in pool `pm`), the one whose interface arguments, under the extend's
-    // parameters bound to the receiver, equal `iit`'s: the one the checker admitted the coercion
-    // through. Node NODE_NONE when at most one conformance applies (the by-name lookup finds it).
     fn conf_for_args(self: &mut Self, rm: ModuleId, rt: TypeId, pm: ModuleId, iit: &TyInstance) DefId {
         let none = DefId { module: 0, node: NODE_NONE };
         let y = *self.p().module_ast_const(rm).type_at(rt);
@@ -1085,6 +819,7 @@ extend CEmit {
             self as *const CEmit
         };
         let key = conf_key(iit.module, iit.decl, rit.module, rit.decl);
+        // Safety: `cx` is either `self` or the frozen `prepare_shared` prototype outliving `self`.
         let nx = switch unsafe (*cx).conf_ix.get(&key) {
             Some(v) => v.len(),
             None => 0,
@@ -1115,8 +850,6 @@ extend CEmit {
             for k in base..snap.len() {
                 self.mg.push_msub(snap[k]);
             }
-            // The conformance's whole argument list, defaults included, as the checker recorded it
-            // on the interface path (`dyn I<args>`).
             let dt = da.type_of(ed.interface_type);
             let mut same = dt != TYPE_NONE;
             if same {
@@ -1143,7 +876,6 @@ extend CEmit {
         return pick(napply > 1, hit, none);
     }
 
-    // `conf_ix`: every extend of the package that names an interface by path, by `conf_key`.
     fn index_confs(self: &mut Self) {
         self.conf_ix.clear();
         self.conf_mods = self.p().modules.len();
@@ -1170,10 +902,6 @@ extend CEmit {
         }
     }
 
-    // Bind the receiver instance `it` (args in module `am`) to the generics of extend `ext` (declared
-    // in module `em`) AND to the struct declaration's own generics: body types reference either decl.
-    // An extend whose target is not its parameters in order binds each through the argument that
-    // solves it (`xarg_of`): a form's parameter takes the value that inverts it, interned in `am`.
     fn bind_recv(self: &Self, snap: &mut Vector<mbe::MSub>, em: ModuleId, ext: NodeId, am: ModuleId, it: &TyInstance) {
         let g0 = snap.len() as u32;
         let ea = self.p().module_ast_const(em);
@@ -1209,6 +937,7 @@ extend CEmit {
                         ptr32,
                         &mut q,
                     ) {
+                        // Safety: `module_ast_ptr(am)` is valid for serial const-argument materialization.
                         let ct = unsafe (*self.p().module_ast_ptr(am)).const_value(cval_bits(q), gbt);
                         self.push_bind(snap, em, gid, am, ct, g0);
                     }
@@ -1225,20 +954,16 @@ extend CEmit {
         }
     }
 
-    // Is declaration (m, decl) the prelude's type `name`? A user type of that name is not.
     const fn is_prelude(self: &Self, m: ModuleId, decl: NodeId, name: str) bool {
         return self.p().is_prelude_item(DefId { module: m, node: decl }, name);
     }
 
-    // The prelude `str` view type.
     const fn is_str_ty(self: &Self, rm: ModuleId, rt: TypeId) bool {
         let a = self.p().module_ast_const(rm);
         let y = *a.type_at(rt);
         return y.kind == TypeKind::TYPE_STRUCT && self.is_prelude(y.module, y.as_data.decl, "str");
     }
 
-    // The cast that prefixes each operand of comparison `t` over operand type `rt`: an ordered raw-pointer
-    // comparison compares addresses as `uintptr_t`, because C defines `<` only within one object.
     const fn ptr_order_cast(self: &Self, rm: ModuleId, rt: TypeId, t: tt::TokenType) str<'static> {
         if rt == TYPE_NONE || t != tt::TokenType::LessThan && t != tt::TokenType::LessThanEqual && t != tt::TokenType::GreaterThan && t != tt::TokenType::GreaterThanEqual {
             return "";
@@ -1246,8 +971,6 @@ extend CEmit {
         return mbe::if_s(self.p().module_ast_const(rm).type_at(rt).kind == TypeKind::TYPE_POINTER, "(uintptr_t)", "");
     }
 
-    // The C-visible fixed-array length of the value a place denotes, or -1: the recorded types may
-    // say "slice" (a checker coercion), but a FIELD's declared type says what C emitted.
     fn place_c_arr_len(self: &mut Self, b: &ir::CoreBody, plid: ir::PlaceId) i64 {
         let pl = b.place(plid);
         if pl.proj_len == 0 {
@@ -1272,7 +995,6 @@ extend CEmit {
         self.peel_refs(&mut rm, &mut rt);
         let dm = self.agg_module_res(rm, rt);
         let da = self.p().module_ast_const(dm);
-        // Named field: `sub` is the NODE_FIELD. Tuple member: `sub` is NODE_NONE and `data` is the index.
         let ftn = if pj.sub != NODE_NONE {
             if da.at_const(pj.sub).kind != NodeKind::NODE_FIELD {
                 return 0 - 1;
@@ -1297,7 +1019,6 @@ extend CEmit {
         if yF.kind != TypeKind::TYPE_ARRAY {
             return 0 - 1;
         }
-        // A symbolic field length folds under the aggregate instance's arguments.
         let ay = *self.p().module_ast_const(rm).type_at(rt);
         let mut nb: usize = 0;
         if yF.arr_sym() && ay.kind == TypeKind::TYPE_INSTANCE {
@@ -1312,17 +1033,12 @@ extend CEmit {
         return 0 - 1;
     }
 
-    // Does argument `i` lose its C slot? Only a BY-VALUE zero-sized argument does: when the
-    // callee's declared param is a reference or pointer (a receiver auto-ref), the slot is a real
-    // pointer even though the OPERAND is recorded with the value type. Mirrors emit_call_arg's
-    // param inspection so caller and callee always agree.
     fn arg_slot_erased(self: &mut Self, b: &ir::CoreBody, callee0: DefId, i: u32, opid: ir::OperandId) bool {
         let aty = b.operand(opid).ty;
         if aty == TYPE_NONE || !self.erased(b, aty) {
             return false;
         }
         if callee0.node == NODE_NONE {
-            // Fn-value call: reference params carry reference-typed operands.
             return true;
         }
         let mut callee = callee0;
@@ -1332,8 +1048,6 @@ extend CEmit {
         return self.param_by_value(callee, i, true);
     }
 
-    // The declared type of parameter `i` of function `d`, in the module of `d`; TYPE_NONE when `d` is
-    // no function, has no such parameter or leaves it untyped.
     fn param_decl_ty(self: &Self, d: DefId, i: u32) TypeId {
         let fa = self.p().module_ast_const(d.module);
         let fnn = fa.at_const(d.node);
@@ -1347,8 +1061,6 @@ extend CEmit {
         return fa.type_of(pn.as_data.parameter.ty);
     }
 
-    // Does parameter `i` of `callee` take its argument by value, not as a reference or pointer (a
-    // generic one by its bound type)? `missing` answers for a parameter `param_decl_ty` does not find.
     fn param_by_value(self: &mut Self, callee: DefId, i: u32, missing: bool) bool {
         let pty = self.param_decl_ty(callee, i);
         if pty == TYPE_NONE {
@@ -1365,12 +1077,7 @@ extend CEmit {
         return pk != TypeKind::TYPE_REFERENCE && pk != TypeKind::TYPE_POINTER;
     }
 
-    // Render one call argument with the implicit adjustments the language applies at calls:
-    // autoref (`&` when the param is a reference and the arg a value) and Box auto-deref
-    // (`b.ptr` bridges Box<T> receivers to T* params).
     fn emit_call_arg(self: &mut Self, b: &ir::CoreBody, callee0: DefId, i: u32, opid: ir::OperandId, dst: &mut String) bool {
-        // A nested array passes to a parameter `T const (*)[M]`: ISO C before C23 accepts the
-        // `T (*)[M]` of a non-const array only through a cast (`-Wpedantic`).
         let mut rm = b.module;
         let mut rt = b.operand(opid).ty;
         if rt != TYPE_NONE && (callee0.node == NODE_NONE || self.param_decl_kind(callee0, i) == TypeKind::TYPE_ARRAY) {
@@ -1387,7 +1094,6 @@ extend CEmit {
         return self.emit_call_arg_i(b, callee0, i, opid, dst);
     }
 
-    // The type of operand `opid`: a copy or move without one has its place's.
     const fn operand_ty(self: &Self, b: &ir::CoreBody, opid: ir::OperandId) TypeId {
         let op = b.operand(opid);
         if op.ty == TYPE_NONE && (op.kind == ir::OP_COPY || op.kind == ir::OP_MOVE) {
@@ -1396,7 +1102,6 @@ extend CEmit {
         return op.ty;
     }
 
-    // The kind of the declared type of parameter `i` of `d`; `TYPE_NEVER` when it has none.
     fn param_decl_kind(self: &Self, d: DefId, i: u32) TypeKind {
         let pty = self.param_decl_ty(d, i);
         if pty == TYPE_NONE {
@@ -1406,8 +1111,6 @@ extend CEmit {
     }
 
     fn emit_call_arg_i(self: &mut Self, b: &ir::CoreBody, callee0: DefId, i: u32, opid: ir::OperandId, dst: &mut String) bool {
-        // A 128-bit integer by value, which every C signature takes as C's `__int128`
-        // (`Mangler::param_ctype`): its limbs converted.
         let k = self.c128_arg(b, callee0, i, opid);
         if k != 0 {
             dst.push_str(mbe::if_s(k == 1, "SC_C128_IN_S(", "SC_C128_IN_U("));
@@ -1419,7 +1122,6 @@ extend CEmit {
         return ok;
     }
 
-    // The 128-bit integer kind (`Mangler::c128_kind`) of type `t` of body `b`, 0 for another.
     fn c128_of(self: &Self, b: &ir::CoreBody, t: TypeId) u8 {
         if t == TYPE_NONE {
             return 0;
@@ -1430,9 +1132,6 @@ extend CEmit {
         return self.mg.c128_kind(rm, rt);
     }
 
-    // The 128-bit integer kind (`c128_of`) of argument operand `opid` of body `b` to parameter `i` of `callee`
-    // (none: a function value's), which C takes by value; 0 for another, or a parameter that takes a reference
-    // (a reference operand to a parameter by value is the value's).
     fn c128_arg(self: &mut Self, b: &ir::CoreBody, callee: DefId, i: u32, opid: ir::OperandId) u8 {
         let mut rm = b.module;
         let mut rt = self.operand_ty(b, opid);
@@ -1444,7 +1143,6 @@ extend CEmit {
         if !by_val {
             return 0;
         }
-        // A reference the call reads the value through (`want_val`).
         for _ in 0..4 {
             let y = *self.p().module_ast_const(rm).type_at(rt);
             if y.kind != TypeKind::TYPE_REFERENCE {
@@ -1467,8 +1165,6 @@ extend CEmit {
         if callee0.node == NODE_NONE {
             return self.emit_operand(b, opid, dst);
         }
-        // A bound-dispatched interface member resolved to a concrete impl: the IMPL's params
-        // decide the arg shapes (its `&mut Box<..>` self must not take the auto-deref hop).
         let mut callee = callee0;
         if self.mg.in_interface(callee0.module, callee0.node) != NODE_NONE && self.mg.last_method_def.node != NODE_NONE {
             callee = self.mg.last_method_def;
@@ -1479,23 +1175,20 @@ extend CEmit {
             return self.emit_vararg(b, opid, dst);
         }
         if self.extern_fn(callee) && self.wrap_ptr(b, b.operand(opid).ty) {
-            // C declares the parameter a pointer to the array itself: convert the value.
             dst.push_str("(void *)(");
             let okx = self.emit_operand(b, opid, dst);
             dst.push_str(")");
             return okx;
         }
         if self.extern_fn(callee) && self.void_ptr_param(callee, i) && self.typed_ptr(b, b.operand(opid).ty) {
-            // The pointer converts to the declared `void *`, which the C call must spell: the
-            // header may declare another pointee (Winsock's `char *` option values).
             dst.push_str("(void *)(");
             let okv = self.emit_operand(b, opid, dst);
             dst.push_str(")");
             return okv;
         }
         let mut want_ref = false;
-        let mut want_val = false; // the param takes the VALUE: reference args deref
-        let mut param_box = false; // the param's own pointee IS a Box or a generic: no deref hop
+        let mut want_val = false;
+        let mut param_box = false;
         if fnn.kind == NodeKind::NODE_FUNCTION {
             let ps = fa.ext(callee.node).function.params;
             if i < ps.len {
@@ -1503,10 +1196,6 @@ extend CEmit {
                 if pn.kind == NodeKind::NODE_PARAMETER && pn.as_data.parameter.ty != NODE_NONE {
                     let mut pty = fa.type_of(pn.as_data.parameter.ty);
                     let mut fap = fa;
-                    // A GENERIC param decides shapes by its BOUND type under the active
-                    // substitution (T = &i64 is a reference param, not a by-value one); an
-                    // UNRESOLVED generic decides nothing, so the lowered operand's shape stands.
-                    // An associated type (`T::Output`) is known per instance only, like a parameter.
                     if pty != TYPE_NONE && (fap.type_at(pty).kind == TypeKind::TYPE_GENERIC || fap.type_at(pty).kind == TypeKind::TYPE_ASSOC) {
                         let mut xm = callee.module;
                         let mut xt = pty;
@@ -1521,13 +1210,7 @@ extend CEmit {
                     }
                     if pty != TYPE_NONE && fap.type_at(pty).kind != TypeKind::TYPE_REFERENCE && fap.type_at(pty).kind != TypeKind::TYPE_POINTER {
                         want_val = true;
-                        // A wide-literal arg into a SCALAR param (a `from` widening shim) fits
-                        // one limb by construction.
                         if fap.type_at(pty).kind == TypeKind::TYPE_BUILTIN {
-                            // Every unit includes <tgmath.h>, whose math names are type-generic: an
-                            // `f32` argument to an `f64` parameter of a function with such a C name (a
-                            // binding, or an `@export` of wasm's libm) would call the `float` function,
-                            // so the widening is spelled.
                             if fap.type_at(pty).builtin() == BuiltinType::BT_F64 && self.is_f32(
                                 b,
                                 self.operand_ty(b, opid),
@@ -1546,10 +1229,6 @@ extend CEmit {
                                 abt,
                                 false,
                             ) != 0 && bt_int_width(pbt, false) != 0 {
-                                // An integer value the checker widens to a C function's parameter type
-                                // converts explicitly: C would check the call against the value's own type
-                                // (`abs` of a `uint8_t` is a -Wabsolute-value warning). A constant is spelled
-                                // as a literal of a suitable type already.
                                 dst.push_str("(");
                                 dst.push_str(mbe::bt_c_decl(pbt));
                                 dst.push_str(")(");
@@ -1575,8 +1254,6 @@ extend CEmit {
                         want_ref = true;
                         let pe = fap.type_at(pty).as_data.elem;
                         if pe != TYPE_NONE && fap.type_at(pe).kind == TypeKind::TYPE_GENERIC {
-                            // A generic pointee binds to the argument's own type (a Deref coercion
-                            // the checker chose is already in the operand): no hop either.
                             param_box = true;
                         } else if pe != TYPE_NONE && fap.type_at(pe).kind == TypeKind::TYPE_INSTANCE {
                             let pit = *fap.instance(fap.type_at(pe).as_data.inst);
@@ -1608,7 +1285,6 @@ extend CEmit {
         let mut ay = *self.p().module_ast_const(rm).type_at(rt);
         let mut through_ref = false;
         if ay.kind == TypeKind::TYPE_REFERENCE || ay.kind == TypeKind::TYPE_POINTER {
-            // A reference arg may still need the Box hop: peel one level and check.
             let mut em2 = rm;
             let mut et2 = ay.as_data.elem;
             if self.mg.resolve(rm, ay.as_data.elem, &mut em2, &mut et2) {
@@ -1625,12 +1301,10 @@ extend CEmit {
                 return self.emit_operand(b, opid, dst);
             }
         }
-        // Box<T> receivers deref through their owning pointer.
         if ay.kind == TypeKind::TYPE_INSTANCE {
             let a2 = self.p().module_ast_const(rm);
             let it = *a2.instance(ay.as_data.inst);
             if !param_box && self.is_prelude(it.module, it.decl, "Box") {
-                // A folded definition (`&b`) binds looser than the member access.
                 let op9 = b.operand(opid);
                 let folded = op9.kind != ir::OP_CONST && b.place(op9.data).proj_len == 0 && *self.sx_inline.at(
                     b.place(op9.data).base as usize,
@@ -1643,43 +1317,32 @@ extend CEmit {
             }
         }
         if through_ref {
-            // An ordinary reference arg passes through.
             return self.emit_operand(b, opid, dst);
         }
         if !self.is_unit(b, aty) && self.erased(b, aty) {
-            // A zero-sized receiver/argument taken by reference: no storage exists, so its
-            // auto-ref binds to the aligned sentinel.
             return self.zst_sentinel_ref(rm, rt, dst);
         }
         dst.push_str("&");
         return self.emit_operand(b, opid, dst);
     }
 
-    // Unit-typed data carries no C: TYPE_NONE or the void builtin (what generic unit
-    // instantiations resolve to).
     fn is_unit(self: &Self, b: &ir::CoreBody, t: TypeId) bool {
         if t == TYPE_NONE {
             return true;
         }
         let y = self.rty_y(b, t);
         if y.kind == TypeKind::TYPE_NEVER {
-            // Never-typed temps hold no value (their writers do not return).
             return true;
         }
         return y.kind == TypeKind::TYPE_BUILTIN && y.builtin() == BuiltinType::BT_VOID;
     }
 
-    // A body value with no C storage: unit-like (no value exists) or zero-sized (the value exists
-    // but its storage is elided). Both suppress locals, loads, stores, and data movement; a ZST
-    // additionally keeps its effects and drops, and its references bind to the aligned sentinel.
-    // Raw-kind fast paths keep the (memoized) resolve+layout off scalar and pointer values.
     fn erased(self: &mut Self, b: &ir::CoreBody, t: TypeId) bool {
         if t == TYPE_NONE {
             return true;
         }
         let y = *self.p().module_ast_const(b.module).type_at(t);
         if y.kind == TypeKind::TYPE_BUILTIN {
-            // `int` and `nat` exist in ghost code only: a skipped contract's temporaries.
             let bt = y.builtin();
             return bt == BuiltinType::BT_VOID || bt == BuiltinType::BT_INT || bt == BuiltinType::BT_NAT;
         }
@@ -1695,8 +1358,6 @@ extend CEmit {
         return (self.mg.zclass(b.module, t) & 6) != 0;
     }
 
-    /// Demand the sentinel byte for `align` and spell its name. One byte per alignment program-
-    /// wide; every ZST reference of that alignment shares its address.
     pub(package) fn sentinel(self: &mut Self, align: u64, dst: &mut String) {
         let fresh = !self.sent_seen.contains(&align);
         if self.mg.rec_on && self.mg.rec_dup_once(align ^ 18) {
@@ -1727,9 +1388,6 @@ extend CEmit {
         dst.push_u64(align);
     }
 
-    /// A reference to a zero-sized value of resolved type `(rm, rt)`: the aligned sentinel as
-    /// `void *` (C converts it implicitly to any object-pointer type, so no per-type cast spelling
-    /// is needed; ZST loads and stores never dereference it).
     pub(package) fn zst_sentinel_ref(self: &mut Self, rm: ModuleId, rt: TypeId, dst: &mut String) bool {
         let lo = self.mg.layout_sub(rm, rt);
         let mut a9: u64 = 1;
@@ -1742,7 +1400,6 @@ extend CEmit {
         return true;
     }
 
-    // Resolve `(b.module, t)` through the substitution env (identity when unbound).
     fn rty(self: &Self, b: &ir::CoreBody, t: TypeId, rm: &mut ModuleId, rt: &mut TypeId) {
         if !self.mg.resolve(b.module, t, rm, rt) {
             *rm = b.module;
@@ -1750,7 +1407,6 @@ extend CEmit {
         }
     }
 
-    // The resolved type of pool type `(b.module, t)`, copied.
     fn rty_y(self: &Self, b: &ir::CoreBody, t: TypeId) Ty {
         let mut rm = b.module;
         let mut rt = t;
@@ -1758,8 +1414,6 @@ extend CEmit {
         return *self.p().module_ast_const(rm).type_at(rt);
     }
 
-    // The element count of `(b.module, t)` when it resolves to an array (a symbolic length folded
-    // under the active substitutions); -1 for any other type or a length that does not fold.
     fn arr_n(self: &Self, b: &ir::CoreBody, t: TypeId) i64 {
         let mut rm = b.module;
         let mut rt = t;
@@ -1771,7 +1425,6 @@ extend CEmit {
         return self.mg.arr_len(rm, &y);
     }
 
-    // Open a drop statement: guarded (`if (_N) { `) when the rewrite's move flag rides args_start.
     fn open_drop_guard(o: &mut String, t: &ir::Terminator) {
         o.push_str("  ");
         if t.args_len == 1 {
@@ -1781,7 +1434,6 @@ extend CEmit {
         }
     }
 
-    // The number of return slots with a C carrier (zero-sized results have none).
     fn stored_returns(self: &mut Self, b: &ir::CoreBody) u32 {
         let mut n: u32 = 0;
         for r in 0..b.returns {
@@ -1792,12 +1444,6 @@ extend CEmit {
         return n;
     }
 
-    // Does drop terminator `t` emit no code? A generic body is elaborated once, so a value of a type
-    // parameter (or of an aggregate over one) gets its drop scheduled for every instance; the instance
-    // whose concrete type owns nothing (a scalar, a reference, a plain struct) drops as pure control
-    // flow. A drop of a concrete type was scheduled because that type owns, and frees something
-    // unless every owning member is a zero-length array (it moves, but holds no element). An explicit
-    // `.free()` through a pointer frees the pointee: never a no-op.
     fn drop_emits_nothing(self: &mut Self, b: &ir::CoreBody, t: &ir::Terminator) bool {
         let pl = b.place(t.a);
         let a = self.p().module_ast_const(b.module);
@@ -1838,8 +1484,6 @@ extend CEmit {
         return NODE_NONE;
     }
 
-    // The module whose ast declares the aggregate behind pool type `(b.module, t)` (instances
-    // answer their owner), which spells member and variant names.
     fn agg_module(self: &Self, b: &ir::CoreBody, t: TypeId) ModuleId {
         let mut rm = b.module;
         let mut rt = t;
@@ -1847,7 +1491,6 @@ extend CEmit {
         return self.agg_module_res(rm, rt);
     }
 
-    // The aggregate DECL node behind pool type `(b.module, t)` (instances answer the generic decl).
     fn agg_decl(self: &Self, b: &ir::CoreBody, t: TypeId) NodeId {
         let mut rm = b.module;
         let mut rt = t;
@@ -1855,8 +1498,8 @@ extend CEmit {
         return self.agg_decl_res(rm, rt);
     }
 
-    /// Emit `b` as one C function named `name` into the shared buffer. False (with `err`) when the
-    /// body leaves the portable subset; the buffer then holds no partial function.
+    /// Emit function body `b` under C symbol `name` into `self.out` (and LIR if enabled).
+    /// Return false and record `self.err` when `b` uses a construct outside the supported subset.
     pub(package) fn emit_fn(self: &mut Self, b: &ir::CoreBody, name: str) bool {
         self.err = "";
         if self.inst_depth() > INST_DEPTH_MAX {
@@ -1866,7 +1509,6 @@ extend CEmit {
             return false;
         }
         if !self.spells(b.module) {
-            // No C: the LIR alone, which chooses among the feature copies at run time (`disp`).
             self.disp.clear();
             self.disp_k.clear();
             self.dispatch_prologue(b, name, false, false, "", false);
@@ -1899,23 +1541,18 @@ extend CEmit {
         return self.close_body(b, mark, ok);
     }
 
-    /// Whether module `m`'s bodies render to C (`backends_of`).
     pub(package) const fn renders(self: &Self, m: ModuleId) bool {
         return (self.backends[m as usize] & BK_C) != 0;
     }
 
-    /// Whether this emitter writes C text for module `m`: its bodies render, or every body does
-    /// (`render_all`).
     pub(package) const fn spells(self: &Self, m: ModuleId) bool {
         return self.render_all || self.renders(m);
     }
 
-    // Whether LIR lowers what module `m` emits (a `@emit_macro` template is C text only).
     const fn lir_on(self: &Self, m: ModuleId) bool {
         return self.lir.is_some() && !self.mg.macro_on && (self.backends[m as usize] & BK_LIR) != 0;
     }
 
-    // The function the output holds from `mark` on, as its prototype alone (`ct_only`).
     fn declare_only(self: &mut Self, mark: usize) {
         let mut d = String::new();
         proto_of(self.out.as_str().slice(mark, self.out.len()), &mut d);
@@ -1923,14 +1560,10 @@ extend CEmit {
         self.out.push_string(&d);
     }
 
-    // Whether body `b` is constant-time (its function's `@constant_time`, a closure's too) and its module
-    // lowers only those (BK_CT): LIR lowers it, and its C is its declaration alone.
     fn ct_only(self: &Self, b: &ir::CoreBody) bool {
         return self.ct_def(b.module, b.owner);
     }
 
-    // Whether function `d`, emitted in module `m`, is constant-time and the module lowers only those
-    // (`ct_only`): its object entry has the declaration's ABI alone, with no `__r` split (`split_abi`).
     fn ct_def(self: &Self, m: ModuleId, d: DefId) bool {
         if self.lir.is_none() || self.mg.macro_on || (self.backends[m as usize] & (BK_CT | BK_LIR)) != BK_CT || d.node == NODE_NONE {
             return false;
@@ -1938,16 +1571,12 @@ extend CEmit {
         return self.p().module_ast_const(d.module).attr_of(d.node, AttrKind::ATTR_CONSTANT_TIME) != null;
     }
 
-    // Lower body `b` (symbol `name`; a closure's when `cnode` names it) to LIR with the bindings the
-    // rendering used.
     fn lir_body(self: &mut Self, b: &ir::CoreBody, name: str, cm: ModuleId, cnode: NodeId, noret: bool) {
         let mut l = replace(&mut self.lir, Option::<Box<lw::Lower>>::None).unwrap();
         let _ = l.deref_mut().body(self, b, name, cm, cnode, noret);
         self.lir_put(l);
     }
 
-    /// The LIR of a user `free`'s wrapper `sym` for the type `ty` of module `m`: it calls the user body `fb`,
-    /// then frees the members `fields` that body leaves.
     pub(package) fn lir_free_wrapper(self: &mut Self, m: ModuleId, ty: TypeId, sym: str, fb: str, fields: []NodeId) {
         if !self.lir_on(m) {
             return;
@@ -1957,7 +1586,6 @@ extend CEmit {
         self.lir_put(l);
     }
 
-    /// The LIR of a test's wrapper (`emit_test_wrapper`).
     pub(package) fn lir_test_wrapper(
         self: &mut Self,
         tm: ModuleId,
@@ -1974,7 +1602,6 @@ extend CEmit {
         self.lir_put(l);
     }
 
-    /// The LIR of the global test env hooks (`emit_test_genv`).
     pub(package) fn lir_test_genv(self: &mut Self, gm: ModuleId, ginit: NodeId, gfree: NodeId) {
         if !self.lir_on(gm) {
             return;
@@ -1984,7 +1611,6 @@ extend CEmit {
         self.lir_put(l);
     }
 
-    /// The LIR of the C entry `main` of main module `m`.
     pub(package) fn lir_main_wrapper(self: &mut Self, m: ModuleId, argv: bool) {
         if !self.lir_on(m) {
             return;
@@ -1994,15 +1620,12 @@ extend CEmit {
         self.lir_put(l);
     }
 
-    /// The chunk `what` just rendered landed in a TU of module `unit`: the bodies LIR lowered for it are
-    /// its, `own` when the chunk is of the module's own items (its TU, not its instance TU).
     pub(package) fn lir_claim(self: &mut Self, unit: u32, what: str, own: bool) {
         if let Some(l) = &mut self.lir {
             l.claim(unit, what, own);
         }
     }
 
-    /// Whether a body lowered since the last claim needs what no object defines (`Lower::take_pend_c`).
     pub(package) const fn lir_take_pend_c(self: &mut Self) bool {
         if let Some(l) = &mut self.lir {
             return l.take_pend_c();
@@ -2010,7 +1633,6 @@ extend CEmit {
         return false;
     }
 
-    /// Exchange this emitter's lowering caches with set `cc` (`lw::LCaches`); none without a lowering.
     pub(package) fn swap_caches(self: &mut Self, cc: &mut lw::LCaches) {
         if self.lir.is_none() {
             return;
@@ -2020,7 +1642,6 @@ extend CEmit {
         self.lir = Some(l);
     }
 
-    /// The bodies of this emitter's LIR (0 without a lowering).
     pub(package) const fn lir_bodies(self: &Self) usize {
         if let Some(l) = &self.lir {
             return l.pkg.bodies.len();
@@ -2028,15 +1649,12 @@ extend CEmit {
         return 0;
     }
 
-    /// Room in this emitter's LIR for at least `n` more bodies, the `lir_bodies` of the shards it absorbs:
-    /// geometric growth (`reserve`) avoids reallocating the whole body vector on every drain wave.
     pub(package) fn lir_reserve(self: &mut Self, n: usize) {
         if let Some(l) = &mut self.lir {
             l.pkg.bodies.reserve(n);
         }
     }
 
-    /// Move `other`'s LIR into this emitter's.
     pub(package) fn lir_absorb(self: &mut Self, other: &mut CEmit) {
         if self.lir.is_none() || other.lir.is_none() {
             return;
@@ -2048,7 +1666,6 @@ extend CEmit {
         other.lir = Some(o);
     }
 
-    // Keep a rendered body (counted) or drop its partial output and report the refusal.
     fn close_body(self: &mut Self, b: &ir::CoreBody, mark: usize, ok: bool) bool {
         if !ok {
             self.out.truncate(mark);
@@ -2060,8 +1677,6 @@ extend CEmit {
         return true;
     }
 
-    // The number of nested instantiations the active substitution chain holds: the binds of one
-    // level share one `lim`, the chain length before that level.
     const fn inst_depth(self: &Self) u32 {
         let mut n: u32 = 0;
         for i in 0..self.mg.subs.len() {
@@ -2080,8 +1695,6 @@ extend CEmit {
             b.block(b.entry).term.span
         };
         if self.err == inst_depth_why() && self.is_std(m) {
-            // A growing chain refused inside std is the user's error: report it at the outermost
-            // generic parameter the user's code declares in the chain.
             for i in 0..self.mg.subs.len() {
                 let sb = *self.mg.subs.at(i);
                 if !self.is_std(sb.pm) {
@@ -2094,16 +1707,11 @@ extend CEmit {
         self.refused.push(Refusal { m: m, start: sp.start, end: sp.end, why: self.err });
     }
 
-    // Whether module `m` belongs to the standard library.
     const fn is_std(self: &Self, m: ModuleId) bool {
         let md = self.p().modules.at(m as usize);
         return md.prelude || md.path.as_str().starts_with("std::");
     }
 
-    /// Finish a function declarator in `o`: the result type `(m, t)` spelled `o[mark..decl]` (then one
-    /// space) precedes the declarator `o[decl..]`, unless C spells that type around the name (a
-    /// pointer to an array or to a function: `T (*f(void))[N]`); it is then spelled again, around
-    /// the declarator.
     fn fn_decl(self: &mut Self, m: ModuleId, t: TypeId, mark: usize, decl: usize, o: &mut String) bool {
         let rs = o.as_str().slice(mark, decl - 1);
         if !rs.ends_with(")") && !rs.ends_with("]") {
@@ -2117,8 +1725,6 @@ extend CEmit {
         return ok;
     }
 
-    // Close the `<name>_ret` typedef in `aux` (owned by module `m`) and open the signature
-    // `<name>_ret <fname>(`.
     fn emit_ret_pack_typedef(self: &mut Self, m: ModuleId, tys: &Vector<TypeId>, name: str, fname: str) bool {
         let mut pk = self.sget();
         if !self.mg.ret_pack(m, tys, &mut pk) {
@@ -2153,19 +1759,14 @@ extend CEmit {
             b.owner.node,
             AttrKind::ATTR_TAIL_CALL,
         ) != null;
-        // A plain function has no captured locals.
         self.cap_on = false;
         let dm = self.pr.start();
         self.setup_locals(b);
         self.pr.stop(prb::P_DECL, dm);
         let mut ok0 = true;
-        // The single result's spelling spans `hmark..hdecl` of `out`; `fn_decl` wraps it around the
-        // finished declarator when C needs that.
         let mut hmark: usize = 0;
         let mut hdecl: usize = 0;
         let mut hty = TYPE_NONE;
-        // A `[]mut T` parameter passes as a `restrict` pointer and a length to `<name>__r`; `<name>`
-        // keeps the struct ABI for every caller that does not split (see `split_abi`).
         let split = self.split_abi(b);
         let mut fname = String::new();
         if split {
@@ -2181,9 +1782,6 @@ extend CEmit {
         }
         let hhead = self.out.len();
         if b.returns > 1 {
-            // multi-return: `typedef struct { <t> _0; ... } <name>_ret;` + struct-returning sig.
-            // Zero-sized results take no member (their semantic `_N` names survive on the stored
-            // ones); a pack with NO stored member returns C void.
             let rmat = self.stored_returns(b);
             if rmat == 0 {
                 ret_void = true;
@@ -2191,9 +1789,6 @@ extend CEmit {
                 self.out.push_str(&fname);
                 self.out.push_str("(");
             } else {
-                // `<name>_ret` names the result pack every function and function pointer with
-                // these results returns (`Mangler::ret_pack`); the prototype header includes its
-                // definition, which callers need complete.
                 let mut tys = Vector::<TypeId>::new();
                 for r in 0..b.returns {
                     tys.push(b.local(r).ty);
@@ -2207,8 +1802,6 @@ extend CEmit {
             if b.returns == 1 {
                 rty = b.local(0).ty;
             }
-            // A fixed array returned by value returns in its carrier (C cannot return arrays),
-            // named `<name>_ret` here (`Mangler::ret_pack`).
             if rty != TYPE_NONE {
                 self.arr_ret = self.arr_n(b, rty) > 0;
             }
@@ -2223,7 +1816,6 @@ extend CEmit {
                     self.out.push_str("_Noreturn ");
                 }
                 if rty != TYPE_NONE && self.erased(b, rty) {
-                    // Zero-sized results have no C carrier.
                     rty = TYPE_NONE;
                 }
                 ret_void = rty == TYPE_NONE;
@@ -2244,11 +1836,7 @@ extend CEmit {
         let mut arrcp = Vector::<u32>::new();
         let mut views = Vector::<u32>::new();
         let mut np9: u32 = 0;
-        // The C parameter names, for the dispatch prologue's forwarding call.
         let mut pnames = String::new();
-        // A body that copies an array parameter on entry reads the caller's array through a plain
-        // pointer: a `restrict` pointer of the same call that writes those bytes would make the
-        // copy undefined (C11 6.7.3.1), so such a function declares none.
         let mut has_arr = false;
         for i in 0..b.args {
             let t = b.local(b.returns + i).ty;
@@ -2257,7 +1845,6 @@ extend CEmit {
         for i in 0..b.args {
             let l = (b.returns + i) as usize;
             if self.erased(b, b.local(l as u32).ty) {
-                // Zero-sized by-value params take no C parameter.
                 continue;
             }
             if np9 != 0 {
@@ -2281,11 +1868,6 @@ extend CEmit {
                 nm.push_str("restrict ");
             }
             self.lspell(l as u32, &mut nm);
-            // A fixed-array VALUE param: C hands a pointer to the caller's array, so the body
-            // works on an entry copy. A write by the body must not reach the caller, and a write
-            // to the caller's array during the call (through `&mut self` of the same value, a
-            // static) must not reach the body. A 128-bit integer arrives as C's `__int128`: the body
-            // reads its limbs.
             if self.arr_n(b, b.local(l as u32).ty) > 0 || self.c128_of(b, b.local(l as u32).ty) != 0 {
                 nm.clear();
                 ap_name(l as u32, &mut nm);
@@ -2304,7 +1886,6 @@ extend CEmit {
             self.out.push_str("void");
         }
         {
-            // A DEFINED variadic keeps its `...` tail (va_start in a fixed-args fn is a C error).
             let on9 = self.p().module_ast_const(b.owner.module).at_const(b.owner.node);
             if on9.kind == NodeKind::NODE_FUNCTION && self.p().module_ast_const(b.owner.module).ext(b.owner.node).function.is_variadic() && np9 != 0 {
                 self.out.push_str(", ...");
@@ -2328,7 +1909,6 @@ extend CEmit {
         }
         self.dispatch_prologue(b, name, split, ret_void, &pnames, true);
         for k in 0..views.len() {
-            // The body reads the view through its usual local.
             let l = views[k];
             let mut nm3 = self.sget();
             self.lspell(l, &mut nm3);
@@ -2352,9 +1932,6 @@ extend CEmit {
         return self.emit_body_core(b);
     }
 
-    // The entry copies of the fixed-array value params `arrcp`: each `__sc_ap<local>` C parameter (a
-    // pointer to the caller's array) is copied into the local the body reads; a 128-bit integer's (C's
-    // `__int128`) is converted into its limbs.
     fn arr_param_copies(self: &mut Self, b: &ir::CoreBody, arrcp: &Vector<u32>) bool {
         for k in 0..arrcp.len() {
             let l = arrcp[k];
@@ -2391,8 +1968,6 @@ extend CEmit {
         return true;
     }
 
-    // The context operation (`lir::ir::SYS_CTXSWAP`, `SYS_CTXENTRY`) naked function `b` calls, or NONE16
-    // (`tc_check_naked`): read from its Core IR, as its syntax is released.
     fn ctx_prim_of(self: &Self, b: &ir::CoreBody) u16 {
         for bi in 0..b.blocks_len() {
             let t = b.block(bi as u32).term;
@@ -2419,15 +1994,10 @@ extend CEmit {
         return NONE16;
     }
 
-    // The body of naked function `b`: its `asm` statements alone, as basic assembly (`tc_check_naked`),
-    // then a guard that stops a C compiler without naked functions, which would add a prologue.
     fn emit_naked_body(self: &mut Self, b: &ir::CoreBody, fname: str, hstart: usize, hhead: usize) bool {
         let src = self.p().modules.at(b.owner.module as usize).source.as_str();
         let op = self.ctx_prim_of(b);
         if op != NONE16 {
-            // A context primitive: no C definition, but the declaration (the signature at `hhead`, without
-            // the attributes at `hstart` and the ` {` that opened the body), then file-scope assembly of
-            // `fname` per object format (`target::ctxswitch`), what the native backend assembles.
             let head = String::from_str(self.out.as_str().slice(hhead, self.out.len() - 3));
             self.out.truncate(hstart);
             self.out.push_string(&head);
@@ -2476,7 +2046,6 @@ extend CEmit {
         return true;
     }
 
-    // Whether `(b.module, t)` resolves to the prelude `[]mut T` view (`SliceMut<T>`).
     fn is_view_mut(self: &Self, b: &ir::CoreBody, t: TypeId) bool {
         if t == TYPE_NONE {
             return false;
@@ -2492,11 +2061,6 @@ extend CEmit {
         return self.is_prelude(it.module, it.decl, "SliceMut");
     }
 
-    // Does body `b` take a `[]mut T` by value? Its definition `<name>__r` then receives each one as a
-    // `restrict` element pointer and a length: the view is exclusive for the call, as a `&mut T` is,
-    // and C may keep its elements in registers across stores through other pointers. Not for an
-    // extern or variadic definition, a vector-backend entry or a macro template, whose C signatures
-    // other code spells.
     fn split_abi(self: &mut Self, b: &ir::CoreBody) bool {
         if self.no_split || self.mg.macro_on || self.ct_only(b) {
             return false;
@@ -2516,9 +2080,6 @@ extend CEmit {
         return false;
     }
 
-    // Does a direct call of `callee` reach a definition `split_abi` splits once it passes a view? A
-    // function with a body, not extern, variadic, `@blocking` (its wrapper keeps the struct ABI) or a
-    // vector-backend entry. Otherwise the call keeps the struct ABI, which every definition provides.
     fn split_callee(self: &mut Self, callee: DefId) bool {
         if self.no_split || self.mg.macro_on || callee.node == NODE_NONE || self.blocking_callee(callee) {
             return false;
@@ -2537,9 +2098,6 @@ extend CEmit {
         return ca.attr_of(c.node, AttrKind::ATTR_SIMD_IMPL) == null;
     }
 
-    // Does argument `i` (operand `opid`) of a direct call of `callee0` pass a `[]mut T` by value, the
-    // parameter `split_abi` splits? Mirrors `emit_call_arg`: a reference or pointer parameter takes
-    // the argument's address instead.
     fn split_arg(self: &mut Self, b: &ir::CoreBody, callee0: DefId, i: u32, opid: ir::OperandId) bool {
         if !self.is_view_mut(b, b.operand(opid).ty) {
             return false;
@@ -2551,12 +2109,6 @@ extend CEmit {
         return self.param_by_value(callee, i, false);
     }
 
-    // Whether parameter local `l` is a `&mut T` (non-ZST `T`) the body does not write, which C spells
-    // `restrict` unless the function has a fixed-array value parameter (`emit_fn_inner`): a `&mut T` is
-    // exclusive for the whole call, so C may keep its referent's fields in registers across stores through
-    // other pointers. A parameter the body writes (a `mut` one, or one a tail call to itself stores into)
-    // is not: C leaves a store of one `restrict` parameter's value into another undefined. Zero-sized
-    // referents are excluded: two ZST fields or sentinels share one address, violating C's `restrict`.
     fn restrict_param(self: &mut Self, b: &ir::CoreBody, l: u32) bool {
         if l < b.returns || l >= b.returns + b.args {
             return false;
@@ -2571,10 +2123,6 @@ extend CEmit {
         );
     }
 
-    // Spell `[]mut T` parameter local `l` of type `(b.module, t)` as the two C parameters it passes
-    // in: `<T> *restrict __sc_sp<l>, size_t __sc_sn<l>` (the `ptr` field's type under the instance). A
-    // function with a fixed-array value parameter passes `restrict_ok` false: no `restrict` (`has_arr`
-    // in `emit_fn_inner`).
     fn split_view_param(self: &mut Self, b: &ir::CoreBody, t: TypeId, l: u32, restrict_ok: bool, o: &mut String) bool {
         let mut rm = b.module;
         let mut rt = t;
@@ -2598,12 +2146,6 @@ extend CEmit {
         return ok;
     }
 
-    // Ahead of the split definition whose finished declarator is `out[hhead..]` (its attributes start
-    // at `hstart`), write the prototype of `fname` and the struct-ABI entry `name`, which every other
-    // caller reaches (function values, vtables, `@export`, unsplit calls): `<decl of name>(<the
-    // struct parameters>) { return fname(a.ptr, a.len, ..); }`, both on the chunk's first line, which
-    // `proto_of` turns into the chunk's prototype line. The entry takes no attributes: a prototype
-    // must not carry them.
     fn split_entry(
         self: &mut Self,
         b: &ir::CoreBody,
@@ -2617,9 +2159,7 @@ extend CEmit {
         hdr.push_str(self.out.as_str().slice(hhead, self.out.len()));
         let mut pre = self.sget();
         pre.push_string(&hdr);
-        // One line: the driver pairs a chunk with its first line's prototypes.
         pre.push_str("; ");
-        // The declarator `fname(..)` in the header: its parameter list closes at the matching paren.
         let mut fk = String::from_str(fname);
         fk.push_str("(");
         let mut i0 = 0 as usize;
@@ -2696,9 +2236,6 @@ extend CEmit {
         return true;
     }
 
-    // The declarator name of body `b`'s C symbol `name` into `o`. An `@export` symbol is parenthesized:
-    // it may be a function-like macro of an included header, which must not expand in the definition or
-    // its prototype.
     fn decl_name(self: &Self, b: &ir::CoreBody, name: str, o: &mut String) {
         let pinned = self.p().module_ast_const(b.owner.module).attr_of(b.owner.node, AttrKind::ATTR_EXPORT) != null;
         if pinned {
@@ -2710,9 +2247,6 @@ extend CEmit {
         }
     }
 
-    // A name the generated C owns: one with `__` (item, glue, vtable, environment and runtime symbols
-    // join their parts with it), `_` and an uppercase letter (C reserves it, as for `_WIN32`), or a
-    // type name the body spells without a local of that type (`str`, `size_t`, `uint8_t`, ..).
     const fn generated_spelling(s: str) bool {
         if s.len() > 1 && s.byte_at(0) == 95 && (s.byte_at(1) == 95 || s.byte_at(1) >= 65 && s.byte_at(1) <= 90) {
             return true;
@@ -2723,7 +2257,6 @@ extend CEmit {
         return s == "str" || s.ends_with("_t") && (s.starts_with("int") || s.starts_with("uint") || s == "size_t" || s == "ptrdiff_t");
     }
 
-    // A name that would collide with the `_N` temp spelling: `_` followed by only digits.
     const fn templike(s: str) bool {
         if s.len() < 2 || s.byte_at(0) != 95 {
             return false;
@@ -2737,8 +2270,6 @@ extend CEmit {
         return true;
     }
 
-    // Count one reference to place `pid`'s base into refs (and a definition into defs when it is a
-    // whole-local assignment target).
     const fn count_place(
         self: &Self,
         b: &ir::CoreBody,
@@ -2754,17 +2285,10 @@ extend CEmit {
         }
     }
 
-    // A rvalue with no side effect: its store can be dropped when the destination is never read.
     const fn pure_rvalue(k: u8) bool {
         return k == ir::RV_USE || k == ir::RV_UNARY || k == ir::RV_BINARY || k == ir::RV_REF || k == ir::RV_ADDR || k == ir::RV_LEN || k == ir::RV_DISCRIMINANT || k == ir::RV_REPEAT || k == ir::RV_AGGREGATE;
     }
 
-    // One pass over the body for every per-local counter: reference/definition counts (never
-    // under-counting a use, so a coalesce guarded by `refs[src] == 1` is safe), the operand counts
-    // (`sx_uses`, `sx_bare`, `sx_deref`), read counts (a taken address counts; over-counting only
-    // keeps more locals live), the hard-write flag (a whole-local write whose value must land: a call
-    // destination or a side-effecting rvalue), and the drops that emit code (`sx_drop`). A local with
-    // no reads and no hard write is dead.
     fn count_all(
         self: &mut Self,
         b: &ir::CoreBody,
@@ -2822,12 +2346,9 @@ extend CEmit {
                 self.count_place(b, t.a, false, refs, defs);
                 reads.set(b.place(t.a).base as usize, *reads.at(b.place(t.a).base as usize) + 1);
                 if t.args_len == 1 {
-                    // A guarded drop reads its move flag (a local carried on args_start, not a place).
                     reads.set(t.args_start as usize, *reads.at(t.args_start as usize) + 1);
                 }
             } else if t.kind == ir::TM_GOTO && t.a != ir::IR_NONE && b.operand(t.a).kind != ir::OP_CONST {
-                // A bounds check `bce` folded keeps its condition operand for re-proof; no C reads
-                // it, so the condition's store is dead unless something else reads it.
                 let pl = b.place(b.operand(t.a).data);
                 let base = pl.base as usize;
                 refs.set(base, refs[base] - 1);
@@ -2852,8 +2373,6 @@ extend CEmit {
         }
     }
 
-    // Reserve the source name of item `node` (a referenced function/const/type/variant): a local
-    // reusing it would hide the global.
     fn reserve_item(self: &mut Self, m: ModuleId, node: NodeId) {
         if node == NODE_NONE {
             return;
@@ -2925,14 +2444,10 @@ extend CEmit {
         return self.same_type_as(b, a, c, false);
     }
 
-    // Whether types `a` and `c` spell one C type: the same type, or pointers or references to one type
-    // with one mutability (`&mut T` and `*mut T` are both `T *`, `&T` and `*const T` both `const T *`).
     fn same_c_type(self: &Self, b: &ir::CoreBody, a: TypeId, c: TypeId) bool {
         return self.same_type_as(b, a, c, true);
     }
 
-    // Whether `rv` is a cast that changes nothing in C (`same_c_type`): it spells as its operand and
-    // copies it.
     fn same_c_cast(self: &Self, b: &ir::CoreBody, rv: &ir::Rvalue) bool {
         return rv.kind == ir::RV_CAST && rv.b == ir::CAST_NUMERIC && b.operand(rv.a).kind != ir::OP_CONST && self.same_c_type(
             b,
@@ -2962,8 +2477,6 @@ extend CEmit {
         return self.same_resolved_elem(dm, dy.as_data.elem, sm, sy.as_data.elem);
     }
 
-    // The source is defined immediately before this copy, apart from storage markers. `start` is
-    // the first statement of the copy's block (ir::IR_NONE when no block holds it).
     const fn adjacent_copy_source(self: &Self, b: &ir::CoreBody, copy: usize, start: u32, source: u32) bool {
         if start == ir::IR_NONE {
             return false;
@@ -2984,11 +2497,6 @@ extend CEmit {
         return false;
     }
 
-    // Rebuild the per-body local spelling: transparent-move coalescing, then preserved user names.
-    // `_dst = move _src` where the source is used nowhere else and the destination is defined only
-    // there shares one C variable (`_dst` never declares, its assignment never emits). Named user
-    // parameters and locals keep their source spelling, C keywords and collisions disambiguated;
-    // temporaries and return slots stay `_N`.
     fn setup_locals(self: &mut Self, b: &ir::CoreBody) {
         let n = b.locals_len();
         self.ml_ch.clear();
@@ -3018,7 +2526,6 @@ extend CEmit {
         reads.resize_default(n);
         hardw.resize_default(n);
         self.count_all(b, &mut refs, &mut defs, &mut reads, &mut hardw);
-        // First statement of each statement's block, built on the first mutable binding copy.
         let mut stmt_block = Vector::<u32>::new();
         for si in 0..b.stmts_len() {
             let s = b.stmt(si as u32);
@@ -3030,7 +2537,6 @@ extend CEmit {
                 continue;
             }
             let dstore = b.local(pl.base).storage;
-            // A spliced callee's parameter or binding (LS_INL) merges like a temporary.
             if dstore != ir::LS_USER && dstore != ir::LS_TEMP && dstore != ir::LS_INL {
                 continue;
             }
@@ -3069,13 +2575,9 @@ extend CEmit {
             let inline_pattern_dest = dstore == ir::LS_USER && b.local(pl.base).dkind == ir::LK_PATTERN && *defs.at(
                 pl.base as usize,
             ) == 1 && *self.sx_uses.at(pl.base as usize) == 1;
-            // A closure capture is an argument too, but it spells `__env->name`, not a plain local;
-            // aliasing a local onto it would lose that env indirection.
             if self.cap_on && ss == ir::LS_ARG && sp.base >= self.cap_base {
                 continue;
             }
-            // A vector result that the next statement copies into a local assigned again (a loop's
-            // accumulator) writes that local itself: no temporary, no copy.
             if tempish && dstore == ir::LS_USER && *defs.at(sp.base as usize) == 1 && *self.sx_uses.at(sp.base as usize) == 1 && self.vec_forward(
                 b,
                 si,
@@ -3092,7 +2594,6 @@ extend CEmit {
             if ss == ir::LS_ARG && *refs.at(sp.base as usize) != 1 {
                 continue;
             }
-            // A temporary is counted once at its definition and once at this sole read.
             if tempish && (*defs.at(sp.base as usize) != 1 || *self.sx_uses.at(sp.base as usize) != 1) {
                 continue;
             }
@@ -3128,8 +2629,6 @@ extend CEmit {
                 continue;
             }
             if rv.kind != ir::RV_USE && tempish && dstore == ir::LS_TEMP && *self.sx_uses.at(pl.base as usize) == 1 {
-                // A retyped temporary read once (a reference made a raw pointer for an argument): both
-                // fold into the read (`compute_inline`), which a merged destination could not.
                 continue;
             }
             if binding_source {
@@ -3156,16 +2655,12 @@ extend CEmit {
         }
         self.name_locals(b);
 
-        // Liveness for declaration + dead-store removal: a local needs a declaration when it is read
-        // (a taken address counts) or written by something that must land in it (a call result or a
-        // side-effecting rvalue). Neither -> dead: no declaration, and its pure stores are dropped.
         self.sx_used.clear();
         for l in 0..n {
             self.sx_used.push(*reads.at(l) != 0 || *hardw.at(l));
         }
         self.sx_addr.clear();
         self.sx_addr.resize_default(n);
-        // The statements of the blocks: a skipped contract's stay in the pool, in no block (`ir::skip_site`).
         for bi in 0..b.blocks_len() {
             let blk = b.block(bi as u32);
             for i in blk.stmt_start..blk.stmt_start + blk.stmt_len {
@@ -3187,18 +2682,10 @@ extend CEmit {
         self.bput(hardw);
     }
 
-    // The C names of `b`'s locals after coalescing (`lspell`).
     fn name_locals(self: &mut Self, b: &ir::CoreBody) {
         let n = b.locals_len();
-        // Every C ordinary-namespace identifier the body references is reserved: a local that reused
-        // one would hide it and silently change what a later use means. Collected: the typedef names
-        // of every local type, every enum-variant constant the body constructs, and the source names
-        // of every function/const/static/type item it names. Over-approximation is safe (it only
-        // suffixes more names); the set is a hash set, so collection and lookup are near-linear.
         self.sx_reserved.clear();
         {
-            // Bodies repeat a handful of local types; one replay per distinct type is enough
-            // (reserve_local_ty only inserts into sx_reserved, which is idempotent).
             self.sx_seen_ty.clear();
             for l in 0..n {
                 let ty = b.local(l as u32).ty;
@@ -3231,14 +2718,10 @@ extend CEmit {
                 self.reserve_item(c.item.module, c.item.node);
             }
         }
-        // A body that renders no C names its locals for its signature alone, where a parameter that
-        // shares a callee's name hides nothing.
         let calls = self.render_all || self.renders(b.module);
         for bi in 0..b.blocks_len() {
             let t = b.block(bi as u32).term;
             if calls && t.kind == ir::TM_CALL && t.callee.node != NODE_NONE {
-                // Reserve the EXACT emitted call symbol: the mangled name a generic/method/interface
-                // /cross-module call spells (e.g. `id__i32`), which a source name alone misses.
                 let mh = if t.targs_len == 0 {
                     self.sym_memo_hash(t.callee)
                 } else {
@@ -3250,8 +2733,6 @@ extend CEmit {
                 }
                 let mut sym = self.sget();
                 let saved = self.collect_demand;
-                // A probe: a call with no symbol (a dyn dispatch) reserves nothing, and the call
-                // site reports its own failures.
                 let err0 = self.err;
                 self.collect_demand = false;
                 let ok = self.term_callee_sym(b, &t, true, &mut sym);
@@ -3263,9 +2744,6 @@ extend CEmit {
                 self.sput(sym);
             }
         }
-        // Names: preserve user identifiers, disambiguating keywords, type names, and collisions; the
-        // `_<id>` fallback is always free because only local `id` itself ever spells `_<id>`. Already-
-        // assigned names live in a hash set, so the whole pass is near-linear.
         self.sx_assigned.clear();
         for l in 0..n {
             let start = self.sx_nm_pool.len();
@@ -3279,7 +2757,6 @@ extend CEmit {
                             self.mg.ident(b.module, sp, &mut self.sx_nm_pool);
                             let nm0 = self.sx_nm_pool.as_str().slice(start, self.sx_nm_pool.len());
                             if CEmit::generated_spelling(nm0) {
-                                // A spelling the compiler or C owns: a binding never takes it.
                                 self.sx_nm_pool.truncate(start);
                                 self.sx_nm_pool.push_str("_");
                                 self.sx_nm_pool.push_u64(l as u64);
@@ -3288,8 +2765,6 @@ extend CEmit {
                             ) {
                                 self.sx_nm_pool.push_str("_");
                                 self.sx_nm_pool.push_u64(l as u64);
-                                // The suffixed name must clear BOTH sets: `<name>_<id>` can itself be
-                                // a reserved symbol or an earlier local's name.
                                 let nm1 = self.sx_nm_pool.as_str().slice(start, self.sx_nm_pool.len());
                                 if ident_in(nm1, &self.sx_reserved) || self.sx_assigned.contains_key(&fnv(nm1)) {
                                     self.sx_nm_pool.truncate(start);
@@ -3308,9 +2783,6 @@ extend CEmit {
         }
     }
 
-    /// Append the C spelling of local `l` for the body most recently emitted through `emit_fn`: its
-    /// coalesce target's preserved name, or `_<id>`. A driver synthesizing a wrapper reads the
-    /// receiver name here instead of parsing emitted text.
     pub(package) fn lspell(self: &Self, l: u32, dst: &mut String) {
         let c = (*self.sx_coal.at(l as usize)) as usize;
         let ln = self.sx_nm_len[c] as usize;
@@ -3323,8 +2795,6 @@ extend CEmit {
         }
     }
 
-    // Whether this assignment became a no-op self-copy after coalescing (its declaration and store
-    // are both elided).
     const fn is_coalesced_store(self: &Self, b: &ir::CoreBody, s: &ir::Statement) bool {
         if s.kind != ir::ST_ASSIGN {
             return false;
@@ -3348,9 +2818,6 @@ extend CEmit {
         return rv.kind == ir::RV_USE || self.same_c_cast(b, &rv);
     }
 
-    // A store to a dead local (never read, no declaration): its pure rvalue has no side effect, so
-    // the whole statement is dropped. Whole-local writes only; the local's liveness (sx_used) already
-    // accounts for reads and hard writes, so `!sx_used` here guarantees the rvalue is pure.
     const fn is_dead_store(self: &Self, b: &ir::CoreBody, s: &ir::Statement) bool {
         if s.kind != ir::ST_ASSIGN {
             return false;
@@ -3364,15 +2831,11 @@ extend CEmit {
             return false;
         }
         if *self.sx_coal.at(pl.base as usize) != pl.base {
-            // Coalesced: handled by is_coalesced_store.
             return false;
         }
         return !*self.sx_used.at(pl.base as usize);
     }
 
-    // Two places name the same storage: identical base and identical projection sequence. A dynamic
-    // index compares by its operand id (a conservative match: distinct ids that happen to hold the
-    // same value read as different, which only forgoes a rewrite).
     const fn places_equal(self: &Self, b: &ir::CoreBody, a: u32, c: u32) bool {
         let pa = b.place(a);
         let pc = b.place(c);
@@ -3389,8 +2852,6 @@ extend CEmit {
         return true;
     }
 
-    // The C compound-assignment spelling for a binary operator token, or "" when the operator has no
-    // `op=` form (comparisons, logical, equality).
     const fn compound_op(t: tt::TokenType) str<'static> {
         return switch t {
             Plus => "+=",
@@ -3407,8 +2868,6 @@ extend CEmit {
         };
     }
 
-    // The C operator for a binary token: a compound token spells its base operator, and `&&`/`||`
-    // spell `&`/`|` (both operands are already evaluated). "" for any other token.
     const fn c_binop(t: tt::TokenType) str<'static> {
         return switch t {
             Plus | PlusEqual => "+",
@@ -3431,16 +2890,11 @@ extend CEmit {
         };
     }
 
-    // `x = x op y` reads better as `x op= y`, and evaluates the destination once. Applies only to the
-    // scalar C-operator path (aggregates dispatch through a method) when the binary's left operand is
-    // the destination place itself. Returns whether it emitted the statement.
     fn try_compound_assign(self: &mut Self, o: &mut String, b: &ir::CoreBody, s: &ir::Statement) bool {
         if s.kind != ir::ST_ASSIGN {
             return false;
         }
         let pl = b.place(s.place);
-        // See through a store of an inlined temporary (`x = _t` where `_t = x op y`): the binary
-        // reaches the store directly, so the compound form still applies.
         let mut rvid = s.rvalue;
         let rv0 = b.rvalue(rvid);
         if rv0.kind == ir::RV_USE {
@@ -3468,8 +2922,6 @@ extend CEmit {
         if !self.places_equal(b, s.place, la.data) {
             return false;
         }
-        // C scales `p += n` by the complete element type, which a zero-sized element has none of: the
-        // general path spells `p +- n` as `p`.
         let mut am = b.module;
         let mut at = TYPE_NONE;
         let _ = self.bin_op_ty(b, rv.a, &mut am, &mut at);
@@ -3488,8 +2940,6 @@ extend CEmit {
                 }
             }
         }
-        // Committed: a later failure sets self.err rather than returning false, so the caller does not
-        // re-run the general path and double emit_place's collection side effects.
         let mut bm = b.module;
         let mut bt = TYPE_NONE;
         let bref = self.bin_op_ty(b, rv.b, &mut bm, &mut bt);
@@ -3504,8 +2954,6 @@ extend CEmit {
         return true;
     }
 
-    // The whole-local definition of an inlined temporary: its statement is skipped, the rvalue
-    // reappears at the single read (emit_operand). Whole-local writes only.
     const fn is_inlined_store(self: &Self, b: &ir::CoreBody, s: &ir::Statement) bool {
         if s.kind != ir::ST_ASSIGN {
             return false;
@@ -3514,10 +2962,6 @@ extend CEmit {
         return pl.proj_len == 0 && *self.sx_inline.at(pl.base as usize) != ir::IR_NONE;
     }
 
-    // A scalar type: builtin (int/bool/float), pointer, or reference. Only scalar temporaries
-    // inline: an aggregate operand is taken by address in the equality/ordering/overload dispatch
-    // paths, and C forbids the address of a materialized rvalue. Scalars are never address-taken in
-    // a statement right-hand side or switch discriminant, so folding them is always spellable.
     fn is_scalar(self: &Self, b: &ir::CoreBody, t: TypeId) bool {
         if t == TYPE_NONE {
             return false;
@@ -3529,32 +2973,22 @@ extend CEmit {
         return y.kind == TypeKind::TYPE_BUILTIN && y.builtin() != BuiltinType::BT_VOID;
     }
 
-    // Pure, scalar rvalue kinds whose result is a self-contained C expression (parenthesized or
-    // atomic), so folding one into its single use never reorders evaluation or breaks precedence.
     const fn inlinable_def_kind(k: u8) bool {
         return k == ir::RV_USE || k == ir::RV_UNARY || k == ir::RV_BINARY || k == ir::RV_CAST || k == ir::RV_REF || k == ir::RV_ADDR || k == ir::RV_LEN || k == ir::RV_DISCRIMINANT;
     }
 
-    // `IN_LIKELY(x)` and `IN_UNLIKELY(x)`: pure, one operand, spelled as one call expression. They must
-    // fold into the branch that tests them: clang drops a `__builtin_expect` whose result passes
-    // through a variable.
     const fn is_likely(rv: &ir::Rvalue) bool {
         return rv.kind == ir::RV_INTRINSIC && (rv.c == ir::IN_LIKELY || rv.c == ir::IN_UNLIKELY);
     }
 
-    // A pointer local whose one definition is the address of a place that stays where it is, and
-    // whose every use dereferences it (`*p`, `p->f`): each use spells that place itself
-    // (`emit_place_lim`), and the local is neither declared nor stored (`sx_inline`). The place stays
-    // where it is when its path indexes by no operand and dereferences at most its base, a local never
-    // written whole. One pass over the statements, the operands and the terminators.
     fn fold_addresses(self: &mut Self, b: &ir::CoreBody) {
         let n = b.locals_len();
-        let mut writes = self.uget(); // whole-local writes, per coalesced root
-        let mut defrv = self.uget(); // the root's last whole definition (its one when writes == 1)
-        let mut defl = self.uget(); // the local that definition names (the root or one merged into it)
-        let mut bad = self.bget(); // a projected use that is no leading dereference
-        let mut bare = self.uget(); // whole-local reads
-        let mut merged = self.uget(); // of those, the reads of the copies merged away (they emit nothing)
+        let mut writes = self.uget();
+        let mut defrv = self.uget();
+        let mut defl = self.uget();
+        let mut bad = self.bget();
+        let mut bare = self.uget();
+        let mut merged = self.uget();
         writes.resize_default(n);
         bad.resize_default(n);
         bare.resize_default(n);
@@ -3575,7 +3009,6 @@ extend CEmit {
                 continue;
             }
             if self.is_coalesced_store(b, &st) {
-                // Its whole-local read is no read: the copy emits nothing.
                 let src = b.operand(b.rvalue(st.rvalue).a).data;
                 let r = (*self.sx_coal.at(b.place(src).base as usize)) as usize;
                 merged.set(r, merged[r] + 1);
@@ -3613,7 +3046,7 @@ extend CEmit {
                     let dp = b.dest_arg((t.dests_start + d) as usize);
                     let r = (*self.sx_coal.at(b.place(dp).base as usize)) as usize;
                     if b.place(dp).proj_len == 0 {
-                        writes.set(r, writes[r] + 2); // a call's result: no address definition
+                        writes.set(r, writes[r] + 2);
                     } else {
                         self.addr_use(b, dp, &mut bad);
                     }
@@ -3635,8 +3068,6 @@ extend CEmit {
             if rv.kind != ir::RV_REF && rv.kind != ir::RV_ADDR {
                 continue;
             }
-            // An address that needs a cast (a mutable one of a `const` path, another pointee type, an
-            // array's wrapper) changes how its dereference reads: it stays.
             if self.ref_cast_needed(b, rv.target, rv.a) {
                 continue;
             }
@@ -3646,8 +3077,6 @@ extend CEmit {
             let mut prev = b.local(ap.base).ty;
             for i in 0..ap.proj_len {
                 let pj = b.proj(ap.proj_start + i);
-                // An operand index stays only into an array held in place (an index through a pointer
-                // reads the pointer again where the use spells it).
                 if pj.kind == ir::PJ_INDEX_OP && (prev == TYPE_NONE || self.rty_y(b, prev).kind != TypeKind::TYPE_ARRAY || !self.fixed_index(
                     b,
                     pj.data,
@@ -3671,8 +3100,6 @@ extend CEmit {
         self.bput(bad);
     }
 
-    // `fold_addresses`: does index operand `opid` keep its value wherever the folded place is spelled?
-    // A constant, a temporary written once or an argument never written, whose address is never taken.
     const fn fixed_index(self: &Self, b: &ir::CoreBody, opid: u32, writes: &Vector<u32>, bad: &Vector<bool>) bool {
         let op = b.operand(opid);
         if op.kind == ir::OP_CONST {
@@ -3688,7 +3115,6 @@ extend CEmit {
         return (st == ir::LS_TEMP || st == ir::LS_INL || st == ir::LS_ARG) && writes[r] <= most && !bad[r];
     }
 
-    // `fold_addresses`: a use of place `p` disqualifies its root unless it dereferences it first.
     const fn addr_use(self: &Self, b: &ir::CoreBody, p: u32, bad: &mut Vector<bool>) {
         let pl = b.place(p);
         if pl.proj_len == 0 || b.proj(pl.proj_start).kind != ir::PJ_DEREF {
@@ -3696,7 +3122,6 @@ extend CEmit {
         }
     }
 
-    // The place whose address local `base` folds (`fold_addresses`), or IR_NONE.
     const fn folded_address(self: &Self, b: &ir::CoreBody, base: u32) ir::PlaceId {
         let r = *self.sx_coal.at(base as usize);
         let d = *self.sx_inline.at(r as usize);
@@ -3710,12 +3135,10 @@ extend CEmit {
         return rv.a;
     }
 
-    // `sizeof(T)` or `_Alignof(T)`: a constant expression with no operand and no effect.
     const fn is_size_query(rv: &ir::Rvalue) bool {
         return rv.kind == ir::RV_INTRINSIC && (rv.c == ir::IN_SIZEOF || rv.c == ir::IN_ALIGNOF);
     }
 
-    // Whether operand `opid` reads local `l` through no projection (a whole-local copy/move).
     const fn op_is_bare_local(self: &Self, b: &ir::CoreBody, opid: u32, l: u32) bool {
         if opid == ir::IR_NONE || opid as usize >= b.operands_len() {
             return false;
@@ -3728,8 +3151,6 @@ extend CEmit {
         return pl.proj_len == 0 && pl.base == l;
     }
 
-    // A call returning a pointer/reference can also fold through one direct dereference: `_p = f();
-    // x = *_p` becomes `x = *f()`. No field/index chain is accepted here.
     const fn op_is_deref_local(self: &Self, b: &ir::CoreBody, opid: u32, l: u32) bool {
         if opid == ir::IR_NONE || opid as usize >= b.operands_len() {
             return false;
@@ -3746,8 +3167,6 @@ extend CEmit {
         return self.op_is_bare_local(b, opid, l) || self.op_is_deref_local(b, opid, l);
     }
 
-    // Whether rvalue `rid` reads local `l` as a bare operand: the adjacency probe for the one
-    // statement that immediately follows an inline candidate's definition.
     const fn rvalue_reads_local_bare(self: &Self, b: &ir::CoreBody, rid: u32, l: u32) bool {
         let rv = b.rvalue(rid);
         if rv.kind == ir::RV_USE || rv.kind == ir::RV_UNARY || rv.kind == ir::RV_CAST || rv.kind == ir::RV_REPEAT || rv.kind == ir::RV_DYN {
@@ -3760,8 +3179,6 @@ extend CEmit {
             return self.op_is_bare_local(b, b.oper_arg(rv.a as usize), l);
         }
         if rv.kind == ir::RV_AGGREGATE || rv.kind == ir::RV_CLOSURE || rv.kind == ir::RV_SIMD {
-            // B is a genuine operand count here (RV_INTRINSIC overloads b as a TypeId, so it is
-            // excluded; a temp used only inside an intrinsic stays declared, which is safe).
             for i in 0..rv.b {
                 if self.op_is_bare_local(b, b.oper_arg((rv.a + i) as usize), l) {
                     return true;
@@ -3783,8 +3200,6 @@ extend CEmit {
         return false;
     }
 
-    // Whether an operand reads through a projection (dereference, field, or index), so it reads
-    // memory rather than a whole local value.
     const fn op_is_projected(self: &Self, b: &ir::CoreBody, opid: u32) bool {
         if opid == ir::IR_NONE || opid as usize >= b.operands_len() {
             return false;
@@ -3796,8 +3211,6 @@ extend CEmit {
         return b.place(op.data).proj_len > 0;
     }
 
-    // Whether an inlinable-kind rvalue reads memory (any projected operand or projected place-read).
-    // A memory-reading definition cannot be folded across a store that might alias that memory.
     const fn rvalue_reads_mem(self: &Self, b: &ir::CoreBody, rid: u32) bool {
         let rv = b.rvalue(rid);
         if rv.kind == ir::RV_USE || rv.kind == ir::RV_UNARY || rv.kind == ir::RV_CAST {
@@ -3823,8 +3236,6 @@ extend CEmit {
         return false;
     }
 
-    // Whether operand `opid` is a bare whole-local read of a mem-tainted local. An untainted local
-    // after the reader `l` gets `fwd[x] = pass` (`rvalue_reads_tainted`).
     const fn op_taints(
         self: &Self,
         b: &ir::CoreBody,
@@ -3854,10 +3265,6 @@ extend CEmit {
         return false;
     }
 
-    // Whether an inlinable-kind rvalue (the definition of local `l`) reads a mem-tainted local through
-    // a bare operand (the one link shape whose fold relays the operand's spelled expression). Each
-    // untainted operand local after `l` gets `fwd[x] = pass`: when this pass taints it later, the next
-    // pass checks `l` again.
     const fn rvalue_reads_tainted(
         self: &Self,
         b: &ir::CoreBody,
@@ -3887,12 +3294,6 @@ extend CEmit {
         return false;
     }
 
-    // Whether statement `s`, sitting between a single-use temp's definition (which reads memory iff
-    // `reads_mem`, and the locals `rset[x] == stamp` marks, or any local when `rall`: `fold_reads`)
-    // and its read, leaves that definition's value unchanged, so the definition may fold past it.
-    // Safe when: a marker, or a pure whole/projected store that neither writes an input the
-    // definition reads nor writes memory the definition depends on. Any effecting statement (asm,
-    // allocation) blocks it.
     fn inline_safe_between(
         self: &mut Self,
         b: &ir::CoreBody,
@@ -3911,29 +3312,18 @@ extend CEmit {
         }
         let srv = b.rvalue(s.rvalue);
         if srv.kind == ir::RV_INTRINSIC && !CEmit::is_size_query(&srv) || srv.kind == ir::RV_SIMD {
-            // Asm/new/safepoint and a vector store carry an effect, a vector load reads memory.
             return false;
         }
         let pl = b.place(s.place);
         if rall || rset[pl.base as usize] == stamp {
-            // Writes a local the definition reads, or one a definition folded into it reads.
             return false;
         }
         if pl.proj_len != 0 && reads_mem {
-            // A projected store may alias the definition's memory.
             return false;
         }
-        // Two operations that can panic keep their order: the first one in source order reports.
         return !traps || !self.rv_traps(b, s.rvalue);
     }
 
-    // Mark (`rset[x] = stamp`) every local the spelling of rvalue `rid` (candidate `cand`'s
-    // definition) may read once the definitions it reads fold into it: the bases of its places and
-    // operands, their index operands, and through each whole-local operand that folds, that
-    // operand's definition. An operand before `cand` folds when `sx_inline` says so; a later one may
-    // still be chosen, so it counts when it has one foldable definition (`ndef`, `blocked`, `def_rvs`
-    // as `compute_inline` builds them). False when the walk passes FOLD_READS_MAX definitions: the
-    // set is then incomplete.
     fn ensure_fold_reads(
         self: &mut Self,
         b: &ir::CoreBody,
@@ -3977,7 +3367,6 @@ extend CEmit {
                 ok = false;
                 break;
             }
-            // The rvalue's operands and places, then each one's reads.
             ops.truncate(0);
             let rv = b.rvalue(r);
             *traps = *traps || self.rv_traps(b, r);
@@ -4022,16 +3411,8 @@ extend CEmit {
         return ok;
     }
 
-    // C evaluates the operands of an operation, the members of a literal and the slots of a
-    // multi-return carrier in no fixed order, so two folded definitions that can panic (`rv_traps`,
-    // through their own folded operands) never meet in one: the reader keeps only its last such
-    // operand folded, and each earlier one panics at its definition, in source order. A definition
-    // precedes its reads in its block, so one pass in statement order sees each operand first. Only a
-    // statement two definitions fold into can change: `rd` counts the folds into each (see
-    // `compute_inline`), and `all` checks every statement, as a vector fold is not counted there.
     fn one_panic_per_reader(self: &mut Self, b: &ir::CoreBody, def_idx: &Vector<u32>, rd: &Vector<u32>, all: bool) {
         let n = b.locals_len();
-        // Per local: whether its folded spelling can panic, 0 not yet asked, 1 no, 2 yes.
         let mut tr = self.uget();
         tr.resize_default(n);
         let mut locs = self.uget();
@@ -4057,7 +3438,6 @@ extend CEmit {
         self.uput(tr);
     }
 
-    // The locals rvalue `rid` reads that a fold may spell in place (`fold_locs`).
     fn rvalue_fold_locs(b: &ir::CoreBody, rid: u32, locs: &mut Vector<u32>) {
         let rv = b.rvalue(rid);
         if rv.kind == ir::RV_USE || rv.kind == ir::RV_UNARY || rv.kind == ir::RV_CAST || rv.kind == ir::RV_DYN {
@@ -4074,8 +3454,6 @@ extend CEmit {
         }
     }
 
-    // Whether the folded spelling of local `x` can panic: its definition's operation, or a folded
-    // operand of it (`tr` memoizes). Past INLINE_CHAIN_MAX links the answer is yes.
     fn fold_traps(self: &mut Self, b: &ir::CoreBody, x: u32, tr: &mut Vector<u32>, depth: u32) bool {
         let d = *self.sx_inline.at(x as usize);
         if d == ir::IR_NONE {
@@ -4102,8 +3480,6 @@ extend CEmit {
         return t;
     }
 
-    // Unfold every local of `locs` that folds and can panic (`fold_traps`) but the one defined last
-    // (`def_idx`, within the reader's block).
     fn keep_last_panic(
         self: &mut Self,
         b: &ir::CoreBody,
@@ -4135,8 +3511,6 @@ extend CEmit {
         }
     }
 
-    // The locals operand `opid` reads that a fold may spell in place: a whole local, a place's
-    // index operands.
     fn fold_locs(b: &ir::CoreBody, opid: u32, locs: &mut Vector<u32>) {
         if opid == ir::IR_NONE || b.operand(opid).kind == ir::OP_CONST {
             return;
@@ -4159,8 +3533,6 @@ extend CEmit {
         }
     }
 
-    // Whether rvalue `rid`'s own operation can panic: an integer helper that checks (`arith_fn`), or
-    // a signed negation. Its folded operands are not considered.
     fn rv_traps(self: &mut Self, b: &ir::CoreBody, rid: u32) bool {
         let k = self.sx_rtrap[rid as usize];
         if k != 0 {
@@ -4179,7 +3551,6 @@ extend CEmit {
         return t;
     }
 
-    // `fold_reads` of place `p`: its base, and its index operands into `ops`.
     fn read_place(b: &ir::CoreBody, p: u32, rset: &mut Vector<u32>, stamp: u32, ops: &mut Vector<u32>) {
         let pl = b.place(p);
         rset.set(pl.base as usize, stamp);
@@ -4191,7 +3562,6 @@ extend CEmit {
         }
     }
 
-    // Whether place `p` indexes by a bare read of local `l`.
     const fn place_indexes_by(self: &Self, b: &ir::CoreBody, p: u32, l: u32) bool {
         let pl = b.place(p);
         for i in 0..pl.proj_len {
@@ -4211,8 +3581,6 @@ extend CEmit {
         );
     }
 
-    // Whether intrinsic `c` spells its operand `i` exactly once: a check's operands, where a proven
-    // check spells only the value it returns, and a chunk's end.
     const fn spells_operand(c: u8, i: u32) bool {
         if c == ir::IN_BOUNDS {
             return i < 2;
@@ -4226,10 +3594,6 @@ extend CEmit {
         return (c == ir::IN_RANGE_BOUNDS_PROVEN || c == ir::IN_CHUNK) && i == 1;
     }
 
-    // Whether statement `s` reads local `l` once where a folded definition spells as written: an
-    // operand an intrinsic spells once (`spells_operand`), or the index of a place its rvalue reads.
-    // A store's own place is no such position: C evaluates it unordered with its value, which may
-    // be a forwarded call.
     const fn stmt_new_read(self: &Self, b: &ir::CoreBody, s: &ir::Statement, l: u32) bool {
         let rv = b.rvalue(s.rvalue);
         if rv.kind == ir::RV_INTRINSIC && ir::has_op_range(&rv) {
@@ -4259,11 +3623,6 @@ extend CEmit {
         return false;
     }
 
-    // Whether call `t` reads local `l` once where a folded definition spells as written: an argument
-    // that is no receiver (a receiver may take an implicit `&` or spell twice through a `dyn`
-    // table), or the index of such an argument's place. Only a direct call of a function whose first
-    // parameter is not `self` has no receiver. A destination is no such position: C evaluates it
-    // unordered with the call.
     fn call_new_read(self: &Self, b: &ir::CoreBody, t: &ir::Terminator, l: u32) bool {
         let first: u32 = if t.callee.node != NODE_NONE && self.p().module_ast_const(t.callee.module).at_const(
             t.callee.node,
@@ -4281,12 +3640,6 @@ extend CEmit {
         return false;
     }
 
-    // Select single-use pure temporaries whose one read is adjacent to their definition (nothing
-    // executes between them) so the definition can be dropped and its rvalue spelled at the read.
-    // Conservative by construction: any projected use, taken address, extra write, non-pure producer,
-    // or non-adjacent read leaves the local as an ordinary declared temporary. Near-linear: one
-    // operand pass, one statement/terminator pass, then a per-candidate look-ahead of at most
-    // INLINE_LOOKAHEAD statements (a read farther away leaves the temporary declared).
     fn compute_inline(self: &mut Self, b: &ir::CoreBody, coal_root: &Vector<bool>) {
         let n = b.locals_len();
         self.sx_rtrap.clear();
@@ -4302,12 +3655,9 @@ extend CEmit {
         def_idx.resize_default(n);
         def_rv.assign_fill(n, ir::IR_NONE);
         def_blk.assign_fill(n, ir::IR_NONE);
-        // A local read in part never folds.
         for l in 0..n {
             blocked.set(l, self.sx_uses[l] != self.sx_bare[l]);
         }
-        // Whether a statement stores a vector rvalue or a vector-array cast: else `vec_literals` and
-        // `vec_fusion` find nothing.
         let mut vecs = false;
         for bi in 0..b.blocks_len() {
             let blk = b.block(bi as u32);
@@ -4316,12 +3666,9 @@ extend CEmit {
                 if s.kind == ir::ST_ASSIGN {
                     let pl = b.place(s.place);
                     let rv = b.rvalue(s.rvalue);
-                    // A vector-array cast is a `memcpy` statement (`emit_vec_cast_store`), no expression.
                     let vcast = rv.kind == ir::RV_CAST && rv.b == ir::CAST_SIMD_ARRAY;
                     vecs = vecs || vcast;
                     if pl.proj_len == 0 {
-                        // A non-array struct/tuple/variant literal folds too (spelled as one compound
-                        // literal at its read); array-bearing aggregates keep their element-wise store.
                         let agg_ok = rv.kind == ir::RV_AGGREGATE && (rv.c == ir::AGG_STRUCT || rv.c == ir::AGG_TUPLE || rv.c == ir::AGG_VARIANT) && !self.agg_has_array_field(
                             b,
                             &rv,
@@ -4361,12 +3708,6 @@ extend CEmit {
                 }
             }
         }
-        // Transitive memory-read taint. Folding is recursive at the SPELL site: a folded local's
-        // use spells its definition, which spells ITS folded operands, so a leaf memory read can
-        // relocate to the final use across every span only the intermediate links were checked
-        // against. Taint every single-def foldable local whose spelled expression may contain a
-        // memory read once substitution bottoms out, and use that as the local's reads_mem below.
-        // Over-approximates (assumes every eligible link folds): only blocks a fold, never admits.
         let mut mem_taint = self.bget();
         let mut any = false;
         for l in 0..n {
@@ -4376,8 +3717,6 @@ extend CEmit {
             mem_taint.push(t);
         }
         {
-            // A pass taints more only when the one before tainted a local that an untainted local
-            // before it reads (`fwd`); without one, the fixpoint holds and the pass is skipped.
             let mut fwd = self.uget();
             fwd.resize_default(n);
             let mut pass: u32 = 0;
@@ -4400,7 +3739,6 @@ extend CEmit {
             }
             self.uput(fwd);
             if changed {
-                // Deeper chains than the pass bound: give up precision, keep soundness.
                 for l in 0..n {
                     if !*blocked.at(l) && *ndef.at(l) == 1 && *def_rv.at(l) != ir::IR_NONE {
                         mem_taint.set(l, true);
@@ -4408,21 +3746,14 @@ extend CEmit {
                 }
             }
         }
-        // Per reader (a statement, then a block's terminator): the definitions folded into it, and
-        // RD_NEW once one of them sits in a call argument, an intrinsic operand or an index. C leaves
-        // the order of a call's arguments and of an operator's operands unspecified, so such a
-        // reader takes one fold only: two folded expressions that may trap never race.
         let mut rd = self.uget();
         rd.resize_default(b.stmts_len() + b.blocks_len());
-        // Whether two definitions fold into one statement (`one_panic_per_reader`).
         let mut multi = false;
-        // Per local: the candidate whose folded spelling reads it (`fold_reads`, stamp = candidate + 1).
         let mut rset = self.uget();
         rset.resize_default(n);
         for l in 0..n {
             let ls = b.local(l as u32).storage;
             let pattern = b.local(l as u32).dkind == ir::LK_PATTERN;
-            // A spliced callee's parameter or binding (LS_INL) folds like a temporary.
             if ls != ir::LS_TEMP && ls != ir::LS_INL && !(ls == ir::LS_USER && (!b.local(l as u32).is_mutable || pattern)) {
                 continue;
             }
@@ -4435,30 +3766,18 @@ extend CEmit {
             if *blocked.at(l) || *ndef.at(l) != 1 || self.sx_bare[l] != 1 {
                 continue;
             }
-            // a closure capture spells `__env->name`, never a plain local; never fold it. Captures
-            // are the trailing arguments [cap_base, returns+args); temporaries come after and DO fold.
             if self.cap_on && l as u32 >= self.cap_base && l as u32 < b.returns + b.args {
                 continue;
             }
-            // An aggregate operand is taken by address in the equality/ordering/overload dispatch and
-            // by-reference call paths, and C forbids the address of a materialized rvalue, so an
-            // aggregate temporary folds only into a whole-value copy (`x = _agg`, including a return
-            // slot store), never into a comparison, a discriminant test, or a call argument. Scalars
-            // are never address-taken in those spots and fold anywhere.
             let scalar = self.is_scalar(b, b.local(l as u32).ty);
             let bd = *def_blk.at(l);
             let di = *def_idx.at(l);
             let blk = b.block(bd);
             let drv = *def_rv.at(l);
             let reads_mem = *mem_taint.at(l);
-            // The read set (`fold_reads`), built when the first statement between needs it.
             let mut traps = false;
             let mut rall = false;
             let mut rs_on = false;
-            // Fold the definition forward to its single read, stepping over statements that provably
-            // leave the definition's value intact (they neither write an input nor alias its memory).
-            // The read is a later statement's operand or the block's switch discriminant; any statement
-            // that could change the definition halts the search and the temp stays declared.
             let mut ok = true;
             let mut inlined = false;
             let mut sk = di + 1;
@@ -4470,13 +3789,11 @@ extend CEmit {
                 let rs = (blk.stmt_start + sk) as usize;
                 let s2 = b.stmt(rs as u32);
                 if s2.kind == ir::ST_ASSIGN && self.rvalue_reads_local_bare(b, s2.rvalue, l as u32) {
-                    // An array copy is a `memcpy` from the temp's storage: it needs the temp itself.
                     if (scalar || b.rvalue(s2.rvalue).kind == ir::RV_USE && self.arr_n(b, b.local(l as u32).ty) < 0) && (rd[rs] & RD_NEW) == 0 {
                         self.sx_inline.set(l, drv);
                         multi = multi || rd[rs] != 0;
                         rd.set(rs, rd[rs] + 1);
                     }
-                    // The sole read; stop whether or not it was a foldable position.
                     inlined = true;
                     break;
                 }
@@ -4517,8 +3834,6 @@ extend CEmit {
             }
             let rt = b.stmts_len() + bd as usize;
             if !inlined && ok && scalar && blk.term.kind == ir::TM_CALL && self.call_new_read(b, &blk.term, l as u32) {
-                // A folded argument that cannot panic is safe in any argument order: only the ones
-                // that can are limited to one per call. The chain is walked for a second fold only.
                 if !rs_on && rd[rt] != 0 {
                     self.ensure_fold_reads(
                         b,
@@ -4543,14 +3858,8 @@ extend CEmit {
                 }
             }
         }
-        // Multi-return slots (locals 0..returns) are read only by the synthesized carrier
-        // `(name_ret){ ._0 = _0, .. }`, never as an operand, so the loop above skips them. A slot with
-        // one pure definition and no operand reads folds into that carrier field, provided its
-        // definition reaches the return with nothing overwriting its inputs. Single-return `_0` is
-        // left alone (return-slot forwarding owns it).
         if b.returns > 1 {
             for l in 0..b.returns as usize {
-                // An array slot is copied into its carrier member, never spelled as an initializer.
                 if *blocked.at(l) || *ndef.at(l) != 1 || self.sx_bare[l] != 0 || self.arr_n(b, b.local(l as u32).ty) >= 0 {
                     continue;
                 }
@@ -4594,7 +3903,6 @@ extend CEmit {
             }
         }
         self.uput(rset);
-        // A repeat spells its element at every lane or element: an element that computes binds once.
         for i in 0..b.rvalues_len() {
             let rv = b.rvalue(i as u32);
             if rv.kind != ir::RV_REPEAT || b.operand(rv.a).kind == ir::OP_CONST {
@@ -4607,22 +3915,13 @@ extend CEmit {
             }
         }
         if vecs {
-            // A vector made from an array literal or repeat that only the next statement's cast reads:
-            // the cast spells the vector's compound literal (`emit_vec_cast_store`), no array.
             self.vec_literals(b);
-            // A load or lane-wise operation that only the next lane loop reads: that loop computes its
-            // lanes.
             self.vec_fusion(b);
         }
         if multi || vecs || b.returns > 1 {
             self.one_panic_per_reader(b, &def_idx, &rd, vecs);
         }
         self.uput(rd);
-        // A fold chain spells nested inside its final read: one renderer level and one C bracket
-        // level per link. Every link past INLINE_CHAIN_MAX stays a declared temporary and starts a
-        // new chain, so an expression of any length renders within RENDER_NEST_MAX. A definition
-        // precedes its read in the same block, so one pass in statement order sees each operand's
-        // chain length before its reader.
         let mut chain = self.uget();
         chain.resize_default(n);
         for bi in 0..b.blocks_len() {
@@ -4642,7 +3941,6 @@ extend CEmit {
             }
         }
         self.uput(chain);
-        // `fold_addresses` only where an address definition's local is read through a projection.
         let mut addr_cand = false;
         for l in 0..n {
             let d = *def_rv.at(l);
@@ -4662,10 +3960,6 @@ extend CEmit {
         self.bput(mem_taint);
     }
 
-    // Without backend entries, mark (`sx_inline`) each temporary vector that a slice load or a lane-wise
-    // operation that cannot trap defines and only a later lane loop of its block reads, when no
-    // statement between them writes memory, a local whose address is taken, or a local the definition
-    // reads: the reader's loop computes its lanes (`fused_lanes`), in a chain to the last reader.
     fn vec_fusion(self: &mut Self, b: &ir::CoreBody) {
         if self.simd_on {
             return;
@@ -4689,7 +3983,6 @@ extend CEmit {
                 }
             }
         }
-        // Per merged local: the statement whose loop computes its lanes.
         let mut at = self.uget();
         at.resize_default(n);
         for bi in 0..b.blocks_len() {
@@ -4705,7 +3998,6 @@ extend CEmit {
                 let p0 = b.place(s.place).base;
                 let rv = b.rvalue(s.rvalue);
                 let cmp = rv.kind == ir::RV_SIMD && rv.c >= ir::SIMD_CMP_EQ && rv.c <= ir::SIMD_CMP_GE;
-                // A result coalesced into the local it is copied to (`let m = a < b;`): that local.
                 let p = *self.sx_coal.at(p0 as usize);
                 let st = b.local(p).storage;
                 if self.sx_uses[p as usize] != 1 || defs[p as usize] != 1 || p != p0 && (self.sx_uses[p0 as usize] != 1 || defs[p0 as usize] != 1) || st != ir::LS_TEMP && st != ir::LS_USER || *self.sx_addr.at(
@@ -4713,7 +4005,6 @@ extend CEmit {
                 ) || *self.sx_inline.at(p as usize) != ir::IR_NONE || !cmp && !self.lane_value(b, &rv, true) {
                     continue;
                 }
-                // The reader, later in the block (thirty-two statements at most).
                 let mut r = end;
                 for j in k + 1..end {
                     if j > k + 32 {
@@ -4732,30 +4023,23 @@ extend CEmit {
                     continue;
                 }
                 let rr = b.rvalue(b.stmt(r as u32).rvalue);
-                // A slice store merges the vector it stores.
                 let store = rr.kind == ir::RV_SIMD && rr.c == ir::SIMD_STORE && b.operand(
                     b.oper_arg((rr.a + 2) as usize),
                 ).kind != ir::OP_CONST && b.place(b.operand(b.oper_arg((rr.a + 2) as usize)).data).base == p;
                 if !store && !self.lane_value(b, &rr, false) {
                     continue;
                 }
-                // A comparison merges into the `choose` it gives the lanes of (its mask operand).
                 if cmp && !(rr.kind == ir::RV_SIMD && rr.c == ir::SIMD_CHOOSE && b.operand(b.oper_arg(rr.a as usize)).kind != ir::OP_CONST && b.place(
                     b.operand(b.oper_arg(rr.a as usize)).data,
                 ).base == p) {
                     continue;
                 }
-                // The loop that computes the lanes: the reader's, or its own reader's when it merges too.
                 let q = b.place(b.stmt(r as u32).place).base;
                 let e = pick(
                     b.place(b.stmt(r as u32).place).proj_len == 0 && at[q as usize] != 0,
                     at[q as usize],
                     r as u32,
                 );
-                // A load from the slice a loop stores to stays out of it: a lane would read memory an
-                // earlier lane wrote, where the vector reads every lane first. A load from another
-                // slice (borrowed apart, so not overlapping) merges only on wasm: elsewhere the C
-                // compiler, unable to tell the two apart, keeps the merged loop scalar.
                 let ev = b.rvalue(b.stmt(e).rvalue);
                 if rv.kind == ir::RV_SIMD && rv.c == ir::SIMD_LOAD && ev.kind == ir::RV_SIMD && ev.c == ir::SIMD_STORE && (!self.isa().merge_apart || CEmit::rv_reads(
                     b,
@@ -4797,20 +4081,12 @@ extend CEmit {
         );
     }
 
-    // For each gather (`simd.gather`, `simd.gather_unchecked`), the slice load that defined its index vector, through
-    // whole copies, at most 32 statements before it on its straight path: its block, then each block whose goto,
-    // constant switch or assertion alone reaches the one before (an inlined body's blocks; a call may write memory and
-    // ends the path). When no statement between writes memory, a projection, an address-taken local or a local the load
-    // reads, and no address-taken local's storage ends, the slice still holds the indexes, and the lane loop reads
-    // `s.ptr[start + i]`: a C compiler that keeps the loaded vector in registers otherwise extracts each lane and
-    // widens it (Clang 18 on aarch64: 1.6 to 1.9 times a scalar index read). A scatter writes in its loop, so its
-    // indexes stay in the vector.
     fn gather_loads(self: &mut Self, b: &ir::CoreBody, cf: &cfl::CFlow) {
         self.sx_gload.clear();
         for _ in 0..b.rvalues_len() {
             self.sx_gload.push(ir::IR_NONE);
         }
-        let mut path = self.uget(); // the statements walked, latest first
+        let mut path = self.uget();
         for bi in 0..b.blocks_len() {
             if !*cf.reach.at(bi) {
                 continue;
@@ -4833,11 +4109,10 @@ extend CEmit {
                 let mut load = ir::IR_NONE;
                 let mut stop = false;
                 path.truncate(0);
-                let mut cb = bi as u32; // the block walked
-                let mut j = k; // statements of `cb` before `j` remain
+                let mut cb = bi as u32;
+                let mut j = k;
                 while !stop && load == ir::IR_NONE && path.len() < 32 {
                     if j == 0 {
-                        // The one reachable predecessor, when it ends in a goto to this block.
                         if *cf.preds.at(cb as usize) != 1 {
                             break;
                         }
@@ -4880,7 +4155,6 @@ extend CEmit {
                 let mut quiet = true;
                 for q in 0..path.len() {
                     let sm = b.stmt(path[q]);
-                    // Only an address-taken local can hold the elements a slice views.
                     if sm.kind == ir::ST_STORAGE_DEAD && *self.sx_addr.at(sm.a as usize) || self.assign_clobbers_rv(
                         b,
                         sm,
@@ -4897,9 +4171,6 @@ extend CEmit {
         self.uput(path);
     }
 
-    // The index of lane `__sc_i` of gather `r` read from the slice its load named (`gather_loads`):
-    // `s.ptr[start + __sc_i]`, or empty (the index vector's lane) when there is none or an operand of the
-    // load spells more than a name or an integer literal, which the loop would evaluate once per lane.
     fn gather_index_lane(self: &mut Self, b: &ir::CoreBody, r: u32) String {
         let mut out = String::new();
         let load = *self.sx_gload.at(r as usize);
@@ -4919,9 +4190,6 @@ extend CEmit {
         return out;
     }
 
-    // Whether `rv` computes a vector lane by lane in a lane loop: a lane-wise operator, conversion or
-    // operation (as the reader: also a comparison); as a merged definition (`def`): also a slice
-    // load, and no operation that can trap or gives a mask.
     fn lane_value(self: &Self, b: &ir::CoreBody, rv: &ir::Rvalue, def: bool) bool {
         if !self.vec_rv(b, rv) {
             return false;
@@ -4956,12 +4224,11 @@ extend CEmit {
         return t.len() != 0 && !(def && t.contains("__sc_f"));
     }
 
-    // Whether rvalue `rv` reads local `l` whole or in part.
     const fn rv_reads(b: &ir::CoreBody, rv: &ir::Rvalue, l: u32) bool {
         let (st, len) = if ir::has_op_range(rv) {
             (rv.a, rv.b)
         } else if rv.kind == ir::RV_INTRINSIC {
-            return false; // a type or nothing, not operands
+            return false;
         } else if rv.kind == ir::RV_BINARY {
             (0u32, 2u32)
         } else if rv.kind == ir::RV_USE || rv.kind == ir::RV_UNARY || rv.kind == ir::RV_CAST || rv.kind == ir::RV_REPEAT {
@@ -4987,7 +4254,6 @@ extend CEmit {
         return false;
     }
 
-    // The merged vector local (`vec_fusion`) operand `opid` reads, or IR_NONE.
     fn fused_local(self: &Self, b: &ir::CoreBody, opid: u32) u32 {
         let x = b.operand(opid);
         if self.simd_on || x.kind == ir::OP_CONST || b.place(x.data).proj_len != 0 {
@@ -5002,8 +4268,6 @@ extend CEmit {
         );
     }
 
-    // Append to `pre` the lane `__sc_v<p>` of merged vector local `p` inside a lane loop, after those of
-    // the merged locals it reads: its load or its operation's template over their lanes.
     fn fused_lanes(self: &mut Self, b: &ir::CoreBody, p: u32, pre: &mut String) bool {
         let rv = b.rvalue(*self.sx_inline.at(p as usize));
         let nops = if rv.kind == ir::RV_SIMD {
@@ -5047,7 +4311,6 @@ extend CEmit {
             return ok;
         }
         if rv.kind == ir::RV_SIMD && rv.c >= ir::SIMD_CMP_EQ && rv.c <= ir::SIMD_CMP_GE {
-            // The lane's truth, not its bit: `__sc_m |= (uint64_t)(X) << __sc_i;` gives `X`.
             let t = vec_simd_tpl(rv.c, bt, bt);
             pre.format_into("bool __sc_v{} = ", p);
             self.tpl_expand(pre, t.slice(20, t.len() - 11), "", &a, bt, bt);
@@ -5059,7 +4322,7 @@ extend CEmit {
             let _ = self.vec_ty(b, b.operand(b.oper_arg((rv.a + 1) as usize)).ty, &mut cn, &mut bt);
         }
         let t = if rv.kind == ir::RV_SIMD && rv.c == ir::SIMD_CHOOSE && self.fused_local(b, b.oper_arg(rv.a as usize)) != ir::IR_NONE {
-            "$d = $a ? $b : $c;" // a merged comparison gives the lane's truth, not its bit
+            "$d = $a ? $b : $c;"
         } else if rv.kind == ir::RV_SIMD {
             vec_simd_tpl(rv.c, bt, rbt)
         } else if rv.kind == ir::RV_CAST {
@@ -5067,7 +4330,6 @@ extend CEmit {
         } else {
             vec_op_tpl(rv.kind == ir::RV_UNARY, pick(rv.kind == ir::RV_UNARY, rv.b as u8, rv.c), bt)
         };
-        // A template that only assigns `$d` declares the lane at its value.
         let one = t.starts_with("$d = ") && t.find(";") == t.len() as isize - 1;
         let dx = format("__sc_v{}", p);
         pre.format_into("{} ", lane_c(rbt));
@@ -5081,8 +4343,6 @@ extend CEmit {
         return ok;
     }
 
-    // Mark (`sx_inline`) each temporary array that a repeat or array literal defines and that only
-    // the next statement in its block reads, a cast to a vector of its lanes.
     fn vec_literals(self: &mut Self, b: &ir::CoreBody) {
         for bi in 0..b.blocks_len() {
             let blk = b.block(bi as u32);
@@ -5109,8 +4369,6 @@ extend CEmit {
         }
     }
 
-    // The longest fold chain among rvalue `rid`'s whole-local operands (`chain` is 0 for a local
-    // that does not fold).
     const fn rvalue_chain(self: &Self, b: &ir::CoreBody, rid: u32, chain: &Vector<u32>) u32 {
         let rv = b.rvalue(rid);
         if rv.kind == ir::RV_USE || rv.kind == ir::RV_UNARY || rv.kind == ir::RV_CAST {
@@ -5152,7 +4410,6 @@ extend CEmit {
         return chain[pl.base as usize];
     }
 
-    // The longest fold chain among place `p`'s index operands.
     const fn place_chain(b: &ir::CoreBody, p: u32, chain: &Vector<u32>) u32 {
         let pl = b.place(p);
         let mut d: u32 = 0;
@@ -5168,8 +4425,6 @@ extend CEmit {
         return d;
     }
 
-    // Build the current body's write index (see `wx_on`) unless it is built: a counting pass and a
-    // fill pass over the statements and blocks.
     fn wx_build(self: &mut Self, b: &ir::CoreBody) {
         if self.wx_on {
             return;
@@ -5185,7 +4440,6 @@ extend CEmit {
         self.wx_coff.resize_default(n);
         self.wx_woff.push(0);
         self.wx_coff.push(0);
-        // Counts at [base + 1], then prefix sums: [l] is local l's first slot.
         for si in 0..b.stmts_len() {
             let s = b.stmt(si as u32);
             self.wx_sblk.push(ir::IR_NONE);
@@ -5237,8 +4491,6 @@ extend CEmit {
         self.uput(cur);
     }
 
-    // Inline a single-use slice/array length into a loop comparison when its source is not written
-    // in that loop. Re-evaluating `value.len` is then equivalent and removes the bound temporary.
     fn compute_loop_inline(self: &mut Self, b: &ir::CoreBody, cf: &cfl::CFlow) {
         for h in 0..b.blocks_len() {
             if !*cf.is_header.at(h) {
@@ -5273,7 +4525,6 @@ extend CEmit {
                 continue;
             }
             self.wx_build(b);
-            // The bound's one whole write held by a block must be a length.
             let mut def = ir::IR_NONE;
             let mut def_block = cfl::NONE;
             let mut source = ir::IR_NONE;
@@ -5308,9 +4559,6 @@ extend CEmit {
         }
     }
 
-    // A type with an ordinary single-declarator C spelling, so `T name = init;` is well-formed:
-    // excludes arrays (special extent syntax, and C forbids array assignment), the unit/void and
-    // never placeholders, and untyped temps (their type recovers at declaration).
     fn simple_decl_type(self: &Self, b: &ir::CoreBody, t: TypeId) bool {
         if t == TYPE_NONE {
             return false;
@@ -5322,9 +4570,6 @@ extend CEmit {
         return !(y.kind == TypeKind::TYPE_BUILTIN && y.builtin() == BuiltinType::BT_VOID);
     }
 
-    // Whether statement `si` (`dst = src`, both vectors) runs right after the one definition of
-    // `src`, and that definition may write `dst` itself: it computes each lane from the same lane of
-    // its operands (a lane-wise operation, a choice, a conversion), or it reads no `dst`.
     fn vec_forward(self: &Self, b: &ir::CoreBody, si: usize, src: u32, dst: u32) bool {
         let mut n: i64 = 0;
         let mut bt = BuiltinType::BT_VOID;
@@ -5341,8 +4586,6 @@ extend CEmit {
         if blk == ir::IR_NONE {
             return false;
         }
-        // Back to the definition: past storage markers, and into a block's one predecessor when that one
-        // jumps to it (sixteen steps at most).
         let mut k = si - b.block(blk).stmt_start as usize;
         let mut rv = b.rvalue(b.stmt(si as u32).rvalue);
         let mut found = false;
@@ -5368,7 +4611,6 @@ extend CEmit {
             break;
         }
         if found && rv.kind == ir::RV_USE {
-            // A copy of another vector writes `dst` as well.
             let o = b.operand(rv.a);
             return o.kind == ir::OP_CONST || b.place(o.data).base != dst;
         }
@@ -5376,7 +4618,7 @@ extend CEmit {
             return false;
         }
         if rv.kind != ir::RV_SIMD {
-            return true; // `+`, `-`, a conversion, an array's lanes
+            return true;
         }
         let r = ir::simd_op(rv.c).rule;
         if r == ir::SR_VEC || r == ir::SR_LANES || r == ir::SR_CHOOSE {
@@ -5391,8 +4633,6 @@ extend CEmit {
         return true;
     }
 
-    // The one predecessor of block `cur` when it reaches `cur` by a jump and nothing else does;
-    // IR_NONE otherwise.
     const fn sole_goto_pred(b: &ir::CoreBody, cur: u32) u32 {
         let mut pred = ir::IR_NONE;
         let mut ins: u32 = 0;
@@ -5411,9 +4651,6 @@ extend CEmit {
         return pick(ins == 1, pred, ir::IR_NONE);
     }
 
-    // An rvalue whose store emits through the general `lhs = rhs;` path as a single C initializer, so
-    // its declaration can fuse. Excludes array literals, repeats, array-bearing aggregates, `new`,
-    // dynamic-env construction, and other multi-statement stores.
     fn fusable_init_rvalue(self: &Self, b: &ir::CoreBody, rv: &ir::Rvalue) bool {
         let k = rv.kind;
         if k == ir::RV_CAST && rv.b == ir::CAST_SIMD_ARRAY || self.vec_rv(b, rv) {
@@ -5428,8 +4665,6 @@ extend CEmit {
         if k == ir::RV_AGGREGATE && rv.c == ir::AGG_ARRAY {
             return !self.agg_has_array_field(b, rv);
         }
-        // Explicit safe-access checks emit as a single call (or the bare operand when PROVEN):
-        // fusing the declaration keeps one C statement without reordering anything.
         if k == ir::RV_INTRINSIC && (ir::is_check(rv.c) || rv.c == ir::IN_SIZEOF || rv.c == ir::IN_ALIGNOF) {
             return true;
         }
@@ -5439,9 +4674,6 @@ extend CEmit {
         return false;
     }
 
-    // Domination probe over one written place: if local `p.base` is a fusion candidate whose init
-    // block does not dominate the writing block `bi`, the fused declaration would not dominate that
-    // write, so the candidate is withdrawn.
     const fn dom_check_place(
         self: &Self,
         b: &ir::CoreBody,
@@ -5457,18 +4689,6 @@ extend CEmit {
         }
     }
 
-    // Choose locals that declare at their initializing write. A candidate's first write must be a
-    // whole-local store with a single-initializer rvalue, and that write's block must dominate every
-    // WRITE to the local, which, with the checker's definite-init guarantee, also dominates every
-    // read (a read the init did not dominate would need a write the init did not dominate). So the
-    // fused declaration is in scope and has run before any use on every path. A borrow of the local
-    // is read where the local is not: the block must also dominate the local's storage ends, so
-    // the declaration's C scope holds every point where the borrow may be read. Two near-linear
-    // passes: first write and borrows per local, then a write-domination sweep.
-    // Whether a block spelled after an enclosing loop may read the range-loop index that block `init`
-    // initializes: the follow of an enclosing loop is spelled after that loop, out of the scope of a
-    // declaration inside it, and a follow only the range loop reaches is an exit from its body that may
-    // read the index (`loop { for i in 0..n { if f(i) { return i; } } }`).
     const fn index_read_past_outer_loop(b: &ir::CoreBody, cf: &cfl::CFlow, init: u32) bool {
         let t = b.block(init).term;
         let mut h = init;
@@ -5477,7 +4697,6 @@ extend CEmit {
             h = *cf.thread.at(t.t0 as usize);
             outer = *cf.loop_parent.at(h as usize);
         }
-        // Bounded: each step moves to an enclosing loop.
         for _ in 0..cf.n {
             if outer == cfl::NONE {
                 return false;
@@ -5511,7 +4730,6 @@ extend CEmit {
         for _l in 0..n {
             init_blk.push(cfl::NONE);
         }
-        // Pass 1: first write per local, in emission (reverse-postorder) order.
         for oi in 0..cf.order.len() {
             let bi = *cf.order.at(oi);
             let blk = b.block(bi);
@@ -5530,7 +4748,7 @@ extend CEmit {
                     if rv0.kind == ir::RV_REF || rv0.kind == ir::RV_ADDR || rv0.kind == ir::RV_SLICE {
                         src = rv0.a;
                     } else if rv0.kind == ir::RV_USE && rv0.b != 0 && b.operand(rv0.a).kind != ir::OP_CONST {
-                        src = b.operand(rv0.a).data; // an array's slice view
+                        src = b.operand(rv0.a).data;
                     }
                     if src != ir::IR_NONE && !b.place_has_deref(src) {
                         borrowed.set((*self.sx_coal.at(b.place(src).base as usize)) as usize, true);
@@ -5574,10 +4792,6 @@ extend CEmit {
                 }
             }
         }
-        // Pass 2: every WRITE must be dominated by its local's init block (definite-init then extends
-        // this to reads); tally reads. Writes are whole/projected assigns, discriminant/deinit stores,
-        // and call destinations. A drop is checked too: a flag-guarded drop of a temporary made on
-        // one side of a branch (`a && f(T::new())`) runs where the init does not dominate.
         for oi in 0..cf.order.len() {
             let bi = *cf.order.at(oi);
             let blk = b.block(bi);
@@ -5605,7 +4819,6 @@ extend CEmit {
             let rb = (*self.sx_coal.at(l)) as usize;
             nread.set(rb, nread[rb] + self.sx_uses[l]);
         }
-        // A guarded drop reads its move flag, a local carried on args_start, not an operand.
         for bi in 0..b.blocks_len() {
             let t = b.block(bi as u32).term;
             if t.kind == ir::TM_DROP && t.args_len == 1 {
@@ -5624,9 +4837,6 @@ extend CEmit {
             if *self.sx_inline.at(l) != ir::IR_NONE || *bad.at(l) || *init_blk.at(l) == cfl::NONE {
                 continue;
             }
-            // A general initializer must sit outside every loop because C dominance does not imply
-            // lexical scope across a loop exit. A range-loop index is scoped to that loop and may
-            // declare at its initializer even when the loop is nested.
             if *cf.loop_of.at((*init_blk.at(l)) as usize) != cfl::NONE {
                 if b.local(l as u32).dkind != ir::LK_FOR || CEmit::index_read_past_outer_loop(b, cf, *init_blk.at(l)) {
                     continue;
@@ -5638,7 +4848,6 @@ extend CEmit {
                 decl_ok = self.untyped_ret_struct(b, l as u32, &mut rs);
                 self.sput(rs);
             }
-            // A borrowed local is read through its borrows (`&mut a.data[i]` of an indexing).
             if *nread.at(l) == 0 && !*borrowed.at(l) || !decl_ok {
                 continue;
             }
@@ -5660,7 +4869,6 @@ extend CEmit {
         self.bput(borrowed);
     }
 
-    // Whether a statement produces C output (so it "runs" between a forwarded call and its use).
     fn stmt_emits(self: &mut Self, b: &ir::CoreBody, s: &ir::Statement) bool {
         if s.kind == ir::ST_STORAGE_LIVE || s.kind == ir::ST_STORAGE_DEAD {
             return false;
@@ -5677,11 +4885,6 @@ extend CEmit {
         return true;
     }
 
-    // Forward a single-return call result into its one use. `_r = f(..)` (a call terminator) followed
-    // by a use of `_r` in the continuation block, with nothing emitted between them, folds to spelling
-    // `f(..)` at the use: `return _r;` becomes `return f(..);`, `x = _r;` becomes `x = f(..);`, and a
-    // condition `_r != 5` becomes `f(..) != 5`. The call still executes at the same point (nothing runs
-    // between), and the continuation's sole predecessor is this call, so no path skips it.
     fn compute_call_fwd(self: &mut Self, b: &ir::CoreBody, cf: &cfl::CFlow) {
         let n = b.locals_len();
         self.sx_call_fwd.clear();
@@ -5693,12 +4896,10 @@ extend CEmit {
         self.sx_cs_len.resize_default(n);
         let mut bad = self.bget();
         let mut ncall = self.uget();
-        // Locals a pointer may reach: a borrow, a slice, a call argument or a drop takes their storage.
         let mut esc = self.bget();
         bad.resize_default(n);
         ncall.resize_default(n);
         esc.resize_default(n);
-        // A local read in part other than `*l` (`sx_bare`, `sx_deref`).
         for l in 0..n {
             bad.set(l, self.sx_uses[l] != self.sx_bare[l] + self.sx_deref[l]);
         }
@@ -5706,7 +4907,6 @@ extend CEmit {
             let s = b.stmt(si as u32);
             if s.kind == ir::ST_ASSIGN {
                 if !self.is_coalesced_store(b, &s) {
-                    // Any other store defeats the single-def call dest.
                     bad.set(b.place(s.place).base as usize, true);
                 }
                 let rv = b.rvalue(s.rvalue);
@@ -5720,7 +4920,6 @@ extend CEmit {
                 } else if rv.kind == ir::RV_USE && rv.b != 0 && b.operand(rv.a).kind != ir::OP_CONST {
                     esc.set(b.place(b.operand(rv.a).data).base as usize, true);
                 } else if ir::has_op_range(&rv) && rv.kind != ir::RV_AGGREGATE && rv.kind != ir::RV_SIMD {
-                    // A closure takes its by-reference captures, inline assembly its outputs.
                     for i in 0..rv.b {
                         let op = b.operand(b.oper_arg((rv.a + i) as usize));
                         if op.kind != ir::OP_CONST {
@@ -5782,28 +4981,21 @@ extend CEmit {
             if self.erased(b, b.local(root).ty) {
                 continue;
             }
-            // A fixed-array result stores through a `_ret` carrier + memcpy, not a plain expression.
             {
                 if self.arr_n(b, b.local(root).ty) > 0 {
                     continue;
                 }
             }
-            // An aggregate result is taken by address in the equality/ordering/overload dispatch, and
-            // C forbids the address of a call rvalue; fold it only into a whole-value copy or return.
             let scalar = self.is_scalar(b, b.local(root).ty);
-            // The use must sit in the continuation with nothing emitted before it.
             let mut before = false;
             let mut used = false;
             for si in 0..cblk.stmt_len {
                 let s = b.stmt(cblk.stmt_start + si);
                 if s.kind == ir::ST_ASSIGN && self.rvalue_reads_call_use(b, s.rvalue, root) {
-                    // A repeat spells its element at every element: the call keeps its temp and runs once.
                     if b.rvalue(s.rvalue).kind == ir::RV_REPEAT {
                         before = true;
                         break;
                     }
-                    // A use that emits no statement cannot receive the forwarded call. Keep the call
-                    // as its own statement so its side effect remains, then elide the unused copy.
                     if !self.stmt_emits(b, &s) {
                         if assert_use && scalar && self.is_inlined_store(b, &s) {
                             used = true;
@@ -5813,7 +5005,6 @@ extend CEmit {
                         break;
                     }
                     used = (scalar || b.rvalue(s.rvalue).kind == ir::RV_USE) && self.fwd_keeps(b, &s, root, &esc);
-                    // The sole read, but not a foldable position -> keep the temp.
                     before = !used;
                     break;
                 }
@@ -5839,12 +5030,6 @@ extend CEmit {
         self.bput(esc);
     }
 
-    // Forward the results of a run of calls into the aggregate store they fill. Calls `_a = f(..)`,
-    // `_b = g(..)` in a chain of blocks that emit nothing else, followed by `x = [_a, _b]`, spell
-    // `x[0] = f(..); x[1] = g(..);`: each call moves to its element's store, past only the calls
-    // after it, so a forwarded set is a suffix of the chain in element order. A store the emitter
-    // writes as one initializer (a compound literal, a fused array declaration) evaluates its
-    // members unordered: one call forwards, and only when it cannot change the other members.
     fn agg_call_fwd(
         self: &mut Self,
         b: &ir::CoreBody,
@@ -5861,8 +5046,6 @@ extend CEmit {
             if *done.at(head as usize) || b.block(head).term.kind != ir::TM_CALL {
                 continue;
             }
-            // The chain: call blocks, each the only content of its block after the first, ending in
-            // the block whose first emitted statement is the use.
             chain.clear();
             let mut c = head;
             loop {
@@ -5910,8 +5093,6 @@ extend CEmit {
             let elementwise = rv.c == ir::AGG_ARRAY && pl.proj_len == 0 && self.rty_y(b, b.local(sroot).ty).kind == TypeKind::TYPE_ARRAY && !*self.sx_fuse.at(
                 sroot as usize,
             );
-            // Walk the chain from its end: each forwarded call fills an earlier element than the
-            // one after it.
             let mut next_elem = rv.b;
             let mut first = chain.len();
             let mut k = chain.len();
@@ -5928,7 +5109,6 @@ extend CEmit {
                 continue;
             }
             if !elementwise {
-                // One call in an initializer: every other member must be a value it cannot change.
                 let mut kept = true;
                 for i in 0..rv.b {
                     let opid = b.oper_arg((rv.a + i) as usize);
@@ -5951,9 +5131,6 @@ extend CEmit {
         self.uput(chain);
     }
 
-    // The element of aggregate `rv` that the result of call block `bi` fills, when that result can
-    // be spelled there: its only use, a single-return call into a whole fresh local that holds no
-    // fixed array and no erased type. `rv.b` (no element) otherwise.
     fn agg_call_elem(
         self: &mut Self,
         b: &ir::CoreBody,
@@ -5985,11 +5162,6 @@ extend CEmit {
         return rv.b;
     }
 
-    // Whether statement `s`, which reads the result `root` of the call before it, may spell that
-    // call: C evaluates a call unordered with the other operand of an operator and with the address
-    // of the store's place, so neither may read what the call can change. A constant, and a local no
-    // pointer reaches (`esc`) read whole, are safe; so is a store's place whose address only such
-    // locals give (one leading dereference, indexes by them).
     fn fwd_keeps(self: &Self, b: &ir::CoreBody, s: &ir::Statement, root: u32, esc: &Vector<bool>) bool {
         let rv = b.rvalue(s.rvalue);
         if rv.kind == ir::RV_BINARY {
@@ -6015,8 +5187,6 @@ extend CEmit {
         return true;
     }
 
-    // An operand a call cannot change: a constant, or a whole local `fwd_local_kept` admits that
-    // spells as itself.
     fn fwd_value_kept(self: &Self, b: &ir::CoreBody, opid: u32, esc: &Vector<bool>) bool {
         let op = b.operand(opid);
         if op.kind == ir::OP_CONST {
@@ -6028,9 +5198,6 @@ extend CEmit {
         ) && self.fwd_local_kept(b, pl.base, esc);
     }
 
-    // A local a call cannot change: no pointer reaches it (`esc`), and it is no item that can change
-    // (a constant's value is fixed), no array argument (a pointer in C) and no closure capture
-    // (environment storage).
     fn fwd_local_kept(self: &Self, b: &ir::CoreBody, l: u32, esc: &Vector<bool>) bool {
         let d = b.local(l);
         if d.storage == ir::LS_STATIC_REF {
@@ -6072,13 +5239,12 @@ extend CEmit {
         return false;
     }
 
-    // Locals, labels, blocks and the closing brace, shared by plain functions and closures.
     fn emit_body_core(self: &mut Self, b: &ir::CoreBody) bool {
         if !self.render_all && !self.renders(b.module) {
-            // The module's native object needs no C body.
             return true;
         }
         if self.cf_ext != null {
+            // Safety: caller sets `self.cf_ext` to a live prebuilt `CFlow` only for the duration of `emit_fn`.
             return self.emit_body_core_cf(b, unsafe &*self.cf_ext);
         }
         let mut cf = self.cfget();
@@ -6091,8 +5257,6 @@ extend CEmit {
     }
 
     fn emit_body_core_cf(self: &mut Self, b: &ir::CoreBody, cf: &cfl::CFlow) bool {
-        // The body renders into the TU buffer taken out of `self`, so every renderer writes to it
-        // while `self` stays borrowed; nothing else may touch `self.out` meanwhile.
         let mut o = replace(&mut self.out, String::new());
         self.lit_on = true;
         self.lit_ids.clear();
@@ -6104,7 +5268,6 @@ extend CEmit {
         return ok;
     }
 
-    // A local declaration's class: 3 erased (no C), 4 never, 2 spelled by ty_c.
     fn decl_class(self: &mut Self, b: &ir::CoreBody, t: TypeId) u8 {
         let y = self.rty_y(b, t);
         if self.erased(b, t) {
@@ -6124,12 +5287,9 @@ extend CEmit {
         self.compute_fusion(b, cf);
         self.compute_call_fwd(b, cf);
         self.lf_scan(b, cf);
-        // A gather whose indexes a slice load gave on its straight path: its lanes read the slice.
         self.gather_loads(b, cf);
         let ret_dead = !self.ret_slot_live(b, cf);
         let dead_only = self.mark_reached_writes(b, cf);
-        // The instances of inlined calls whose per-instantiation static_asserts still run: their
-        // symbols demand them, as the calls did.
         for i in 0..b.demands.len() {
             let mut s9 = self.sget();
             let t9 = *b.demands.at(i);
@@ -6137,16 +5297,11 @@ extend CEmit {
             self.sput(s9);
         }
         self.pr.stop(prb::P_DECL, dm);
-        // Preemption tick, function-local so the C compiler can keep it in a register: the TLS
-        // countdown cost a load+store on every loop back-edge. A loop reaching 2048 back-edges
-        // still hits the hook; the cross-call accumulation the TLS tick had was incidental.
         if b.has_safepoint() && self.ticks_on(b) {
             o.push_str("  int32_t __sc_spc = 2048;\n");
         }
-        // Every non-argument local declares up front, explicitly typed; unit locals carry no C.
         for l in 0..b.locals_len() {
             if self.ml_lf.len() != 0 && self.ml_lf[l].state != LF_NONE && self.ml_alias[l] == ir::IR_NONE {
-                // A lane-mask local's temps (`lf_scan`), whatever its own value's spelling.
                 let f = self.ml_lf[l];
                 for k in 0..f.pl.chunks {
                     o.push_str("  ");
@@ -6161,23 +5316,18 @@ extend CEmit {
                 continue;
             }
             if *self.sx_coal.at(l) != l as u32 {
-                // Coalesced into another local; shares its declaration.
                 continue;
             }
             if dead_only && l >= b.returns as usize && st != ir::LS_STATIC_REF && !self.sx_rw[l] && !self.sx_addr[l] {
-                // Only blocks the C never reaches write it: no reached code reads it either.
                 continue;
             }
             if l >= b.returns as usize && !*self.sx_used.at(l) {
-                // Referenced nowhere: a dead temporary, not declared.
                 continue;
             }
             if *self.sx_inline.at(l) != ir::IR_NONE {
-                // Single-use pure temp: inlined at its read, no declaration.
                 continue;
             }
             if self.ml_lf.len() != 0 && self.ml_lf[l].state != LF_NONE {
-                // A lane-mask local (`lf_scan`): a value only when it keeps its bits.
                 if self.ml_lf[l].state == LF_LANES {
                     continue;
                 }
@@ -6190,27 +5340,20 @@ extend CEmit {
                 };
                 let mut to = BuiltinType::BT_VOID;
                 if ml != ir::IR_NONE && self.ml_lanes(b, ml, &mut to) {
-                    // A comparison in lane-mask temporaries, or the copy its `choose` reads: no value.
                     continue;
                 }
             }
             if *self.sx_fuse.at(l) {
-                // Declares at its initializing write instead of up front.
                 continue;
             }
             if *self.sx_call_fwd.at(l) {
-                // A forwarded call result: its call spells `f(..)` at the read, no storage.
                 continue;
             }
             if l == 0 && ret_dead {
-                // Return-slot forwarding made `_0` dead; drop its declaration.
                 continue;
             }
             if b.local(l as u32).ty == TYPE_NONE {
-                // Untyped temps recover their type from whatever writes them (rvalue target or a
-                // call destination); scalars fall back to int64_t.
                 if self.pack_void(b, l as u32) {
-                    // The results of a call that returns C `void`: no storage.
                     continue;
                 }
                 let mut retsym = self.sget();
@@ -6245,9 +5388,6 @@ extend CEmit {
                 o.push_str(";\n");
                 continue;
             }
-            // Substituted bodies re-resolve generic-dependent types per instantiation, memo-free.
-            // Substitution-free: one classification per (module, TypeId) covers the open-array,
-            // never, and unit checks too; the per-local resolve chain runs once, not per body.
             let mut slot: u64 = 0;
             let mut md: u8 = 2;
             if self.mg.subs.len() != 0 {
@@ -6291,15 +5431,12 @@ extend CEmit {
                 continue;
             }
             if md == 4 {
-                // Never-typed temps only appear on dead paths; a scalar placeholder keeps
-                // their (unreachable) reads compilable.
                 o.push_str("  int64_t _");
                 o.push_u64(l as u64);
                 o.push_str(";\n");
                 continue;
             }
             if st == ir::LS_STATIC_REF {
-                // Reads spell the item's own symbol; the local never declares.
                 continue;
             }
             let mut nm = self.sget();
@@ -6339,7 +5476,6 @@ extend CEmit {
             return false;
         }
         if self.lit_decls.len() != 0 {
-            // The long string constants the statements spell, declared ahead of them.
             o.insert_str(lit_at, &self.lit_decls);
         }
         if b.returns == 1 && self.erased(b, b.local(0).ty) && o.as_str().ends_with("  return;\n") {
@@ -6349,10 +5485,6 @@ extend CEmit {
         return self.err.len() == 0;
     }
 
-    // Emit reachable blocks in reverse-postorder: a label only where a goto lands, fall-through
-    // when the sole successor is the next block, one goto otherwise. Unreachable blocks, the dead
-    // fall-off sentinels, and jump-to-next chains never appear. Structured `if`/`switch`/loops are
-    // layered on this by emit_body_core's structural pass; this is the goto-correct fallback.
     fn emit_layout(self: &mut Self, o: &mut String, b: &ir::CoreBody, cf: &cfl::CFlow) bool {
         let m = cf.order.len();
         let mut need = self.bget();
@@ -6367,8 +5499,6 @@ extend CEmit {
             chain_default.push(cfl::NONE);
             chain_target.push(cfl::NONE);
         }
-        // Pattern OR arms lower as a chain of one-case switches. Merge a chain only when every
-        // continuation has one predecessor and emits no statement.
         for i in 0..m {
             let x = *cf.order.at(i);
             if *skip.at(x as usize) {
@@ -6396,7 +5526,6 @@ extend CEmit {
                 chain_kind.set(x as usize, 1);
             }
         }
-        // Inclusive ranges lower as two true-edge comparisons with the same false edge.
         for i in 0..m {
             let x = *cf.order.at(i);
             if *skip.at(x as usize) {
@@ -6539,9 +5668,6 @@ extend CEmit {
         return ok;
     }
 
-    // Whether block `x` emits no C: every statement is a marker or is elided (dead, coalesced,
-    // inlined, or unit). Such a loop header is pure condition evaluation, so it reconstructs as a
-    // native `while (cond)` instead of `while (1) { if (cond) .. else break; }`.
     fn block_output_empty(self: &mut Self, b: &ir::CoreBody, x: u32) bool {
         let blk = b.block(x);
         for i in 0..blk.stmt_len {
@@ -6553,9 +5679,6 @@ extend CEmit {
         return true;
     }
 
-    // One `if (..) goto bb_target;` over a switch chain from `x`: an OR chain follows each test's
-    // fall-through edge until `end`; an AND pair (`and`) joins `x`'s test with its match edge's test,
-    // and holds only when that second test falls through to `end`.
     fn emit_switch_chain(
         self: &mut Self,
         o: &mut String,
@@ -6602,7 +5725,6 @@ extend CEmit {
         return !and || cf.succ(b, cur, 1) == end;
     }
 
-    // The live successor of a switch on a literal (succ follows only that edge); false otherwise.
     const fn const_switch_succ(self: &Self, b: &ir::CoreBody, cf: &cfl::CFlow, x: u32, out: &mut u32) bool {
         if ir::const_switch_edge(b, x) == ir::IR_NONE {
             return false;
@@ -6611,11 +5733,6 @@ extend CEmit {
         return true;
     }
 
-    // A switch terminator's jumps, with `next` the block laid out after `x`: a C `switch` whose cases
-    // jump to their targets, each target's labels together (`case_labels`), so the C compiler builds
-    // a jump table; a one-case or boolean switch as `if ((disc) == value) goto
-    // bb_target;` lines. The otherwise edge is the switch's `default` (an enum discriminant needs one
-    // for -Wswitch), else a `goto` after the tests; neither when it is `next`.
     fn emit_switch_gotos(self: &mut Self, o: &mut String, b: &ir::CoreBody, cf: &cfl::CFlow, x: u32, next: u32) bool {
         let t = b.block(x).term;
         let mut d = self.sget();
@@ -6671,10 +5788,6 @@ extend CEmit {
         return true;
     }
 
-    // The case labels of target `cf.succ(b, x, k)` of switch `x` when case `k` is its first and the
-    // target is not the otherwise one (`default` takes those): every case of the target, a range
-    // value by value as ISO C has no case range, SWITCH_LINE_CASES labels to a line. False when case
-    // `k` starts no labels.
     fn case_labels(self: &mut Self, o: &mut String, dry: bool, b: &ir::CoreBody, cf: &cfl::CFlow, x: u32, k: u32) bool {
         let t = b.block(x).term;
         let target = cf.succ(b, x, k);
@@ -6705,9 +5818,6 @@ extend CEmit {
         return true;
     }
 
-    // The block-relative index of a `_0 = <operand>` statement that can forward straight to
-    // `return <operand>`: the last real statement of a single-value return block, skipping trailing
-    // storage/nop markers. IR_NONE when the block is not that exact shape.
     fn ret_fwd_idx(self: &mut Self, b: &ir::CoreBody, blk: &ir::BasicBlock) u32 {
         if blk.term.kind != ir::TM_RETURN || blk.term.args_len == ir::RET_CANCEL || b.returns != 1 || self.arr_ret {
             return ir::IR_NONE;
@@ -6747,7 +5857,6 @@ extend CEmit {
             let op = b.operand(rv.a);
             if op.kind == ir::OP_COPY || op.kind == ir::OP_MOVE {
                 if b.place(op.data).base == 0 {
-                    // The slot reads itself; leave the copy in place.
                     return ir::IR_NONE;
                 }
             }
@@ -6755,11 +5864,6 @@ extend CEmit {
         return idx;
     }
 
-    // Mark in `sx_rw` the coalesce roots the blocks `cf` reaches write (an assignment, a call's
-    // destination), view (a slice of an array) or drop (a drop of a maybe-initialized local reads its
-    // flag first), when some block it does not reach holds statements (the arms of a switch on a
-    // constant), or no block holds some statement (a skipped contract's, `ir::skip_site`): true then. A
-    // body with inline assembly answers false: its outputs write operands.
     fn mark_reached_writes(self: &mut Self, b: &ir::CoreBody, cf: &cfl::CFlow) bool {
         let mut dead = false;
         let mut held: usize = 0;
@@ -6805,10 +5909,6 @@ extend CEmit {
         return true;
     }
 
-    // Whether the single return slot `_0` is still referenced after return-slot forwarding. When
-    // every return forwards its value directly, the slot's declaration is dead and must be dropped
-    // (it would otherwise trip -Werror=unused-variable). Conservative: any read, any non-forwarded
-    // write, or any `return _0` keeps it live.
     fn ret_slot_live(self: &mut Self, b: &ir::CoreBody, cf: &cfl::CFlow) bool {
         if b.returns != 1 || self.arr_ret || self.erased(b, b.local(0).ty) {
             return true;
@@ -6823,13 +5923,11 @@ extend CEmit {
         }
         for bi in 0..b.blocks_len() {
             if !*cf.reach.at(bi) {
-                // Unreachable blocks (the fall-off return sentinel) never emit.
                 continue;
             }
             let blk = b.block(bi as u32);
             let skip = self.ret_fwd_idx(b, &blk);
             if blk.term.kind == ir::TM_RETURN && blk.term.args_len != ir::RET_CANCEL && skip == ir::IR_NONE {
-                // A cancellation return spells a zero literal, never the slot.
                 return true;
             }
             for si in 0..blk.stmt_len {
@@ -6845,8 +5943,6 @@ extend CEmit {
         return false;
     }
 
-    // Emit a block's statements and terminator effect, applying return-slot forwarding. Shared by the
-    // structured driver and the goto layout so both spell the same body.
     fn emit_block_content(self: &mut Self, o: &mut String, b: &ir::CoreBody, bi: u32) bool {
         let blk = b.block(bi);
         let skip = self.ret_fwd_idx(b, &blk);
@@ -6895,8 +5991,6 @@ extend CEmit {
         return ok;
     }
 
-    // Whether forwarded return rvalue `rvid` in a `@tail_call` body is a direct or indirect call whose
-    // parameter and return types match `b` (Clang's `__attribute__((musttail))` contract).
     fn can_c_musttail(self: &mut Self, b: &ir::CoreBody, rvid: ir::RvalueId) bool {
         if !self.cur_tail_call || b.returns != 1 || self.arr_ret || self.cap_on || self.split_abi(b) || self.erased(
             b,
@@ -7029,16 +6123,6 @@ extend CEmit {
         return ok;
     }
 
-    // Reconstruct structured C over a reducible, simple-loop CFG: straight-line runs, `if`/`else`,
-    // native `switch`, and `while` loops with `break`/`continue`. Any control the structure cannot
-    // express directly (a header that is a multi-way switch, a cross exit) becomes a forward `goto`
-    // whose label prints when its block is reached. The goto layout is the fallback for CFGs that
-    // are not simple; both are behavior-equivalent.
-    // Label-planning pass: walk the region tree with no output or statement side effects. Returns
-    // true when the body structures with no goto (so the real pass is safe), leaving self.sx_lbl
-    // marking any block that still needs a label. A false result sends the body to the goto layout,
-    // which also takes a body the dry walk fails on, such as regions nesting past RENDER_NEST_MAX (a
-    // long `else if` chain whose tests need statements nests one region per arm).
     fn plan_structured(self: &mut Self, o: &mut String, b: &ir::CoreBody, cf: &cfl::CFlow) bool {
         self.sx_emitted.clear();
         self.sx_lbl.clear();
@@ -7061,7 +6145,6 @@ extend CEmit {
         return true;
     }
 
-    // The structured pass proper; runs only after plan_structured returned true (no goto needed).
     fn emit_structured(self: &mut Self, o: &mut String, b: &ir::CoreBody, cf: &cfl::CFlow) bool {
         for i in 0..b.blocks_len() {
             self.sx_emitted.set(i, false);
@@ -7087,8 +6170,6 @@ extend CEmit {
         }
     }
 
-    // A boolean-valued type: its switch discriminant carries only 0/1, so a one-case test reads as
-    // the value itself (`cond`) or its negation (`!(cond)`) rather than `(cond) == 1`.
     fn is_bool(self: &Self, b: &ir::CoreBody, t: TypeId) bool {
         if t == TYPE_NONE {
             return false;
@@ -7097,10 +6178,6 @@ extend CEmit {
         return y.kind == TypeKind::TYPE_BUILTIN && y.builtin() == BuiltinType::BT_BOOL;
     }
 
-    // The condition text without one redundant enclosing paren pair. An inlined comparison already
-    // wraps itself in `(...)`; the surrounding `if (...)`/`while (...)` would then spell `((x == y))`,
-    // which -Wparentheses-equality rejects. Returns the inner text when `s` is exactly one balanced
-    // `( .. )` group (and contains no string literal, whose bytes could unbalance the scan), else `s`.
     fn unwrap_parens(s: &String, out: &mut String) {
         let ss = s.as_str();
         let n = ss.len();
@@ -7131,8 +6208,6 @@ extend CEmit {
         }
     }
 
-    // The value of case `k` of switch terminator `t`: the pool's 32 bits, sign-extended for a signed
-    // discriminant (an enum with a negative tag, a negative integer pattern).
     fn case_val(self: &Self, b: &ir::CoreBody, t: &ir::Terminator, k: u32) i64 {
         let v = (b.switch_pair((t.sw_start + k) as usize) >> 32) as i64;
         let ty = b.operand(t.a).ty;
@@ -7146,9 +6221,6 @@ extend CEmit {
         return v;
     }
 
-    // Append one switch-case test on the already-spelled discriminant `d`: a boolean discriminant
-    // reads as `d` (value 1) or `!d` (value 0); any other discriminant as `(d) == value`. `d` for a
-    // true case drops one redundant paren layer so an inlined comparison does not double up.
     fn push_case_test(self: &mut Self, o: &mut String, dry: bool, is_bool: bool, d: &String, value: i64) {
         if is_bool && value == 1 {
             if !dry {
@@ -7167,8 +6239,6 @@ extend CEmit {
         }
     }
 
-    // A labeled break may leave nested loops for the follow of an enclosing loop. This is a safe
-    // forward goto; no other cross-region transfer is accepted by the structured plan.
     const fn outer_break_target(self: &Self, cf: &cfl::CFlow, current: u32, target: u32) bool {
         if current == cfl::NONE || target == cfl::NONE || *cf.rpo.at(target as usize) <= *cf.rpo.at(current as usize) {
             return false;
@@ -7186,10 +6256,6 @@ extend CEmit {
         return false;
     }
 
-    // Emit the region entered at `entry`, falling through when it reaches `stop`; `brk`/`cont` are
-    // the enclosing loop's break/continue block targets (NONE outside a loop). Sets self.sx_fell to
-    // whether control left by fall-through (vs a terminator or transfer). In `dry` mode it makes the
-    // identical control decisions but writes no C and runs no statement side effects.
     fn emit_region(
         self: &mut Self,
         o: &mut String,
@@ -7294,8 +6360,6 @@ extend CEmit {
                     return false;
                 }
                 if tail != cfl::NONE {
-                    // The otherwise region is the rest of this region: continue it here as its own
-                    // region (entered at `tail`) instead of one more nested level.
                     entry = tail;
                     node = tail;
                     continue;
@@ -7310,11 +6374,6 @@ extend CEmit {
         }
     }
 
-    // A switch terminator as an `if`/`else` (or `else if` chain), or a native C `switch` when it has >= 2 cases on a
-    // non-boolean discriminant (`emit_native_switch`; inside a loop an arm's loop break spells a forward `goto`, as a C
-    // `break` would only leave the switch). Arms stop at the branch join `f`, or at the region stop when the arms do
-    // not rejoin. When no arm falls through and the arms do not rejoin, the otherwise region follows the `if` unwrapped
-    // as the rest of the caller's region: `tail` receives its entry and the caller continues there.
     fn emit_branch(
         self: &mut Self,
         o: &mut String,
@@ -7355,7 +6414,6 @@ extend CEmit {
         }
         let isb = self.is_bool(b, b.operand(t.a).ty);
         if t.sw_len >= 2 && !isb {
-            // An arm that leaves the enclosing loop jumps past the switch (`sx_sw_brk`).
             let brk0 = self.sx_sw_brk;
             self.sx_sw_brk = brk;
             let ok = self.emit_native_switch(o, b, cf, x, arm_stop, brk, cont, dry, d);
@@ -7364,7 +6422,6 @@ extend CEmit {
         }
         let mut ot = cf.succ(b, x, t.sw_len);
         let mut fell = false;
-        // Set when the otherwise region may follow the arms unwrapped once no arm falls through.
         let mut unwrap = false;
         if !dry && t.sw_len == 1 {
             let mark = o.len();
@@ -7414,7 +6471,6 @@ extend CEmit {
                 self.w(o, dry, "  }");
             }
         }
-        // Each link marks one more block emitted, so the chain ends within the body's block count.
         loop {
             if ot == arm_stop {
                 self.w(o, dry, "\n");
@@ -7448,8 +6504,6 @@ extend CEmit {
                 }
                 break;
             }
-            // The link as a flat `else if`: the decisions its own region would make (block emitted,
-            // test, true arm, the join counted as a fall-through) without one more level.
             self.sx_emitted.set(ot as usize, true);
             let lt = b.block(ot).term;
             d.clear();
@@ -7473,9 +6527,6 @@ extend CEmit {
         return true;
     }
 
-    // Switch terminator `x` (discriminant spelled in `d`) as a native C `switch`: each target's case
-    // labels (`case_labels`) before its region, emitted once. Arms stop at `arm_stop`; one that falls
-    // through ends in `break;`, and sx_fell tells whether any did.
     fn emit_native_switch(
         self: &mut Self,
         o: &mut String,
@@ -7521,11 +6572,6 @@ extend CEmit {
         return true;
     }
 
-    // Whether the otherwise region entered at `ot` continues the chain as one more `else if`: a
-    // two-way test reached only from the branch before it, with every statement elided (nothing
-    // spells before the test), rejoining at the chain's stop or not at all. The inputs are the ones
-    // the planning pass sees too, so both passes decide alike, and a long `else if` chain renders
-    // flat instead of one nested region per arm.
     fn else_if_link(self: &mut Self, b: &ir::CoreBody, cf: &cfl::CFlow, ot: u32, stop: u32, brk: u32, cont: u32) bool {
         let t = b.block(ot).term;
         if t.kind != ir::TM_SWITCH || t.sw_len != 1 || *cf.preds.at(ot as usize) != 1 || ot == brk || ot == cont {
@@ -7565,7 +6611,6 @@ extend CEmit {
         return true;
     }
 
-    // Find a unique `i = i +/- 1` back-edge update for a Boolean comparison header.
     fn counted_loop_step(
         self: &mut Self,
         b: &ir::CoreBody,
@@ -7602,7 +6647,6 @@ extend CEmit {
             return false;
         }
         let index = lp.base;
-        // A static's place spells its item symbol, which `lspell` cannot: its step stays in the body.
         if b.local(index).storage == ir::LS_STATIC_REF {
             return false;
         }
@@ -7647,7 +6691,6 @@ extend CEmit {
                 if c.kind != ir::CK_INT || c.val != 1 {
                     break;
                 }
-                // An integer step overflow traps: `++`/`--` only where the header test bounds it.
                 let ib = self.int_builtin(b, b.local(index).ty);
                 if (int_signed(ib) || bt_is_unsigned(ib)) && !self.step_bounded(b, cf, h, &crv, ot, bb.stmt_start + si) {
                     break;
@@ -7667,9 +6710,6 @@ extend CEmit {
         return found;
     }
 
-    // Whether integer step `i = i +/- 1` (statement `step`) of loop `h`, whose header tests `crv`
-    // (`i < e` or `i > e`, `i` the left operand), stays in range: `i < e` bounds `i + 1` by `e` and
-    // `i > e` bounds `i - 1` by `e` when `e` has `i`'s type and nothing else in the loop writes `i`.
     fn step_bounded(
         self: &mut Self,
         b: &ir::CoreBody,
@@ -7705,7 +6745,6 @@ extend CEmit {
         return true;
     }
 
-    // Whether block `x` (ir::IR_NONE: none) lies in loop `h` or a loop nested in it.
     const fn in_loop(cf: &cfl::CFlow, x: u32, h: u32) bool {
         if x == ir::IR_NONE {
             return false;
@@ -7773,8 +6812,6 @@ extend CEmit {
         return self.place_uses_coal(b, rv.a, root);
     }
 
-    // Whether `index` (or any local coalesced with it) is read or written outside loop `h`,
-    // ignoring the single zero-initializer statement `init_si`.
     const fn local_used_outside_loop(self: &Self, b: &ir::CoreBody, cf: &cfl::CFlow, h: u32, index: u32, init_si: u32) bool {
         let root = *self.sx_coal.at(index as usize);
         for oi in 0..cf.order.len() {
@@ -7842,7 +6879,6 @@ extend CEmit {
         return false;
     }
 
-    // Move an immediately preceding fused zero-initializer into a counted `for` header.
     fn take_loop_init(
         self: &mut Self,
         o: &mut String,
@@ -7893,7 +6929,6 @@ extend CEmit {
         if !self.emit_rvalue(b, rid, init) {
             return false;
         }
-        // The declaration line already spelled is `  <init>;\n`, the tail of the body so far.
         let n = init.len() + 4;
         if o.len() < n {
             return false;
@@ -7936,10 +6971,6 @@ extend CEmit {
         return found != cfl::NONE;
     }
 
-    // A loop header as `while (cond) { body }` when it only tests a condition, otherwise
-    // `while (1) { <header>; if (cond) { body } else break; }`: the body's stop is the header, so a
-    // natural back-edge falls through to the closing brace (re-iterates) and only a real
-    // `break`/`continue` spells one. An unconditional header is an infinite `while (1)`.
     fn emit_loop(self: &mut Self, o: &mut String, b: &ir::CoreBody, cf: &cfl::CFlow, h: u32, dry: bool) bool {
         self.sx_emitted.set(h as usize, true);
         if *self.sx_lbl.at(h as usize) {
@@ -7983,9 +7014,6 @@ extend CEmit {
             self.w(o, dry, ");\n");
             return true;
         }
-        // A single-test header whose false edge leaves the loop and whose body carries no code before
-        // the test reads as a direct `while (cond)`. The condition arm (succ 0) is the body; the
-        // otherwise arm is the loop exit.
         if t.kind == ir::TM_SWITCH && t.sw_len == 1 && self.block_output_empty(b, h) {
             let body = cf.succ(b, h, 0);
             let exit_tgt = cf.succ(b, h, 1);
@@ -8046,7 +7074,6 @@ extend CEmit {
             }
         }
         self.w(o, dry, "  while (1) {\n");
-        // A loop header never ends in a return, so the block content has no return to forward.
         if !dry && !self.emit_block_content(o, b, h) {
             return false;
         }
@@ -8092,9 +7119,6 @@ extend CEmit {
         return true;
     }
 
-    /// Emit a closure body: `<ret> <sym>(<sym>_env *const __env, <params...>)` with
-    /// captures read through the env; `env_out` receives the env struct typedef (empty when the
-    /// closure captures nothing; it is then a plain function taking only its params).
     pub(package) fn emit_closure(
         self: &mut Self,
         b: &ir::CoreBody,
@@ -8104,11 +7128,9 @@ extend CEmit {
         env_out: &mut String,
     ) bool {
         self.fn_attrs.truncate(0);
-        // A closure runs with the build's features, whatever its function's.
         self.fs = self.p().features;
         self.err = "";
         if !self.spells(b.module) {
-            // No C: the LIR alone.
             if self.lir_on(b.module) {
                 self.lir_body(b, sym, cm, cnode, false);
             }
@@ -8143,9 +7165,6 @@ extend CEmit {
         return self.close_body(b, mark, ok);
     }
 
-    // Whether closure body `b` (captures from `cap_base`, `ncaps` of them) writes its env: it assigns,
-    // borrows mutably or receives a call result into a capture the env holds by value, or a part of
-    // one reached through no dereference. A capture held by pointer (`cap_mut`) is written behind it.
     fn env_written(self: &mut Self, b: &ir::CoreBody, ncaps: u32) bool {
         for si in 0..b.stmts_len() {
             let st = b.stmt(si as u32);
@@ -8183,7 +7202,6 @@ extend CEmit {
                     return true;
                 }
             }
-            // A place argument of a `&mut` parameter is borrowed at the call (an autoref receiver).
             for j in 0..pick(tm.callee.node != NODE_NONE, tm.args_len, 0) {
                 let op = b.operand(b.oper_arg((tm.args_start + j) as usize));
                 if op.kind != ir::OP_COPY && op.kind != ir::OP_MOVE || !self.env_place(b, op.data, ncaps) {
@@ -8202,8 +7220,6 @@ extend CEmit {
         return false;
     }
 
-    // Whether place `pl` of closure body `b` is storage of its env: a capture held by value with
-    // storage, or a part of one reached through no dereference.
     fn env_place(self: &mut Self, b: &ir::CoreBody, pl: ir::PlaceId, ncaps: u32) bool {
         let p = b.place(pl);
         if p.base < self.cap_base || p.base >= self.cap_base + ncaps || (self.cap_mut >> (p.base - self.cap_base) as u64 & 1u64) != 0 {
@@ -8249,23 +7265,20 @@ extend CEmit {
             self.cap_off.push(off as u32);
             self.cap_len.push((self.cap_pool.len() - off) as u32);
         }
-        let mut env_pre = false; // the declaration pass defined this env (aggregate-embedded)
-        let mut eh0: u64 = 0; // the env hash, hoisted for the shard capture below
+        let mut env_pre = false;
+        let mut eh0: u64 = 0;
         if ncaps != 0 {
             let mut enm = String::from_str(sym);
             enm.push_str("_env");
             let eh = fnv(&enm);
             env_pre = self.env_skipped(&eh);
             if !env_pre {
-                // A closure can emit more than once (seed + drained instances): one env only.
                 self.env_skip.insert(eh, 1);
                 self.env_hashes.push(eh);
             }
             eh0 = eh;
         }
         if ncaps != 0 && !env_pre {
-            // named struct + a fwd typedef in the header's FORWARD section: aggregates and protos
-            // may name the env before its body appears.
             self.env_fwd.push_str("typedef struct ");
             self.env_fwd.push_str(sym);
             self.env_fwd.push_str("_env ");
@@ -8278,7 +7291,6 @@ extend CEmit {
             for k in 0..ncaps {
                 let l = (self.cap_base + k) as usize;
                 if self.erased(b, b.local(l as u32).ty) {
-                    // Zero-sized captures take no env storage (reads are erased).
                     continue;
                 }
                 cmat9 += 1;
@@ -8290,7 +7302,6 @@ extend CEmit {
                 env_out.push_str("; ");
             }
             if cmat9 == 0 {
-                // C forbids an empty struct (see tu.spc).
                 env_out.push_str("unsigned char _sc_zenv; ");
             }
             env_out.push_str("};\n");
@@ -8310,7 +7321,6 @@ extend CEmit {
         let mut out = replace(&mut self.out, String::new());
         self.arr_ret = rty != TYPE_NONE && self.arr_n(b, rty) > 0;
         let ok0 = if b.returns > 1 || self.arr_ret {
-            // Several results, or a fixed array, return in their carrier (`Mangler::ret_pack`).
             let mut tys = Vector::<TypeId>::new();
             for r in 0..b.returns {
                 tys.push(b.local(r).ty);
@@ -8325,22 +7335,15 @@ extend CEmit {
         self.out = out;
         let hdecl = self.out.len() + 1;
         if ok0 {
-            // extern: dyn-fn thunks in the instance TU call hoisted closures by name, and each
-            // closure emits exactly once (its symbol carries module + node + instance suffix).
             self.out.push_str(" ");
             self.out.push_str(sym);
             self.out.push_str("(");
             if ncaps != 0 {
-                // The body reads its captures through the env: it needs the definition.
                 self.mg.need_name(eh0, true);
-                // A closure that writes no capture its env holds by value takes the env as a pointer
-                // to const, so a call through a shared reference to the closure passes it as it is.
-                // A closure that writes its env is never called through one (the checker rejects it).
                 if !self.env_written(b, ncaps) {
                     self.out.push_str("const ");
                 }
                 self.out.push_str(sym);
-                // A following param supplies its own comma.
                 self.out.push_str("_env *const __env");
             }
         }
@@ -8353,7 +7356,6 @@ extend CEmit {
         for i in 0..np {
             let l = (b.returns + i) as usize;
             if self.erased(b, b.local(l as u32).ty) {
-                // Zero-sized by-value params take no C parameter.
                 continue;
             }
             if np9 != 0 || ncaps != 0 {
@@ -8392,17 +7394,10 @@ extend CEmit {
         return self.emit_body_core(b);
     }
 
-    // When untyped local `l` receives a MULTI-return call, its C type into `sym`: the callee's
-    // `<sym>_ret`, or the result pack of a function value's type (field names `_N` match tuple
-    // reads).
     fn untyped_ret_struct(self: &mut Self, b: &ir::CoreBody, l: u32, sym: &mut String) bool {
         return !self.pack_void(b, l) && self.untyped_ret_struct_d(b, l, sym, 0);
     }
 
-    // Whether untyped local `l` holds the results of a multi-value call with no C value: every read
-    // of them is a zero-sized result. A callee whose results are all zero-sized at its instance
-    // returns C `void` (`stored_returns`), so the call is a statement and the results, with every
-    // untyped local a whole copy joins to them, have no storage.
     fn pack_void(self: &mut Self, b: &ir::CoreBody, l: u32) bool {
         if b.local(l).ty != TYPE_NONE {
             return false;
@@ -8419,7 +7414,6 @@ extend CEmit {
         let n = b.locals_len();
         self.pv_void.clear();
         self.pv_void.resize_default(n);
-        // The packs: untyped locals joined by whole copies, each group named by its root.
         let mut root = self.uget();
         for l in 0..n {
             root.push(l as u32);
@@ -8443,7 +7437,6 @@ extend CEmit {
                 root.set(d as usize, c);
             }
         }
-        // A pack a multi-value call writes is void unless a result it gives or a read of it is stored.
         let mut cand = self.bget();
         let mut stored = self.bget();
         cand.resize_default(n);
@@ -8464,7 +7457,6 @@ extend CEmit {
             if tm.callee.node == NODE_NONE {
                 continue;
             }
-            // A concrete result with storage decides without the scan of the reads.
             let ca = self.p().module_ast_const(tm.callee.module);
             let fd = ca.at_const(tm.callee.node);
             if fd.kind != NodeKind::NODE_FUNCTION || ca.ext(tm.callee.node).function.returns.len < 2 {
@@ -8504,7 +7496,6 @@ extend CEmit {
         if depth > 4 {
             return false;
         }
-        // An untyped COPY of an untyped local chases the source's writer.
         self.wx_build(b);
         for k in self.wx_woff[l as usize]..self.wx_woff[l as usize + 1] {
             let st = b.stmt(self.wx_wst[k as usize]);
@@ -8541,8 +7532,6 @@ extend CEmit {
             if fd.kind != NodeKind::NODE_FUNCTION || ca.ext(tm.callee.node).function.returns.len < 2 {
                 continue;
             }
-            // Through a vtable the results arrive in the slot's carrier: the interface's result list
-            // under the dyn type's arguments (`dyn_ret`).
             let mut dm0 = b.module;
             let mut dt0 = TYPE_NONE;
             let mut st0: u32 = 0;
@@ -8575,8 +7564,6 @@ extend CEmit {
         return false;
     }
 
-    // The recorded type of whatever writes untyped local `l` (an rvalue's target, an operand's
-    // type, or a call destination's declared return); TYPE_NONE when nothing carries one.
     fn untyped_local_ty(self: &Self, b: &ir::CoreBody, l: u32) TypeId {
         for si in 0..b.stmts_len() {
             let s = b.stmt(si as u32);
@@ -8610,7 +7597,6 @@ extend CEmit {
         for bi in 0..b.blocks_len() {
             let t = b.block(bi as u32).term;
             if t.kind != ir::TM_CALL || t.dests_len != 1 || t.callee.node == NODE_NONE || t.callee.module != b.module {
-                // Foreign return types live in a foreign pool: unusable here.
                 continue;
             }
             let dp = b.place(b.dest_arg(t.dests_start as usize));
@@ -8628,8 +7614,6 @@ extend CEmit {
         return TYPE_NONE;
     }
 
-    // The element count an open-array local is filled with (its RV_REPEAT count or array-literal
-    // arity); 0 = no filler found.
     const fn filled_len(self: &Self, b: &ir::CoreBody, l: u32) u64 {
         for si in 0..b.stmts_len() {
             let s = b.stmt(si as u32);
@@ -8657,8 +7641,6 @@ extend CEmit {
         return 0;
     }
 
-    // Does this struct literal fill any fixed-array member from a place (C cannot initialize an
-    // array member from a variable)?
     fn agg_has_array_field(self: &Self, b: &ir::CoreBody, rv: &ir::Rvalue) bool {
         for i in 0..rv.b {
             let opid = b.oper_arg((rv.a + i) as usize);
@@ -8671,14 +7653,12 @@ extend CEmit {
             }
             let y = self.rty_y(b, op.ty);
             if y.kind == TypeKind::TYPE_ARRAY {
-                // Len 0 = a generic [T; N] interned unsized: still a C array field.
                 return true;
             }
         }
         return false;
     }
 
-    // `lhs = (T){ ..., .arr = {0}, ... }; memcpy(&lhs.arr, src, sizeof(T[n])); ...`.
     fn emit_struct_store_arrays(self: &mut Self, o: &mut String, b: &ir::CoreBody, s: &ir::Statement, rv: &ir::Rvalue) bool {
         let sdecl = self.agg_decl(b, rv.target);
         if sdecl == NODE_NONE {
@@ -8715,7 +7695,6 @@ extend CEmit {
                 {
                     let aty9 = b.operand(opid).ty;
                     if aty9 != TYPE_NONE && self.erased(b, aty9) {
-                        // Zero-sized field: no C member to store.
                         continue;
                     }
                 }
@@ -8731,9 +7710,6 @@ extend CEmit {
                 let y = self.rty_y(b, op.ty);
                 let is_arr = (op.kind == ir::OP_COPY || op.kind == ir::OP_MOVE) && y.kind == TypeKind::TYPE_ARRAY;
                 if is_arr {
-                    // Left out of the compound literal on purpose: C zero-inits any non-designated
-                    // field, and the memcpy below fills it. Emitting `.arr = {0}` for an array of
-                    // aggregates would trip -Werror=missing-braces on stricter cc lanes.
                     let mut dstA = self.sget();
                     dstA.push_string(&lhs);
                     dstA.push_str(".");
@@ -8763,8 +7739,6 @@ extend CEmit {
         return ok;
     }
 
-    // `lhs = (E){ .tag = T };` then one store per payload member: C cannot initialize an array
-    // payload member from a variable (see `emit_member_store`).
     fn emit_variant_store_arrays(self: &mut Self, o: &mut String, b: &ir::CoreBody, s: &ir::Statement, rv: &ir::Rvalue) bool {
         let edecl = self.agg_decl(b, rv.target);
         if edecl == NODE_NONE {
@@ -8796,7 +7770,6 @@ extend CEmit {
             let opid = b.oper_arg((rv.a + i) as usize);
             let aty = b.operand(opid).ty;
             if aty != TYPE_NONE && self.erased(b, aty) {
-                // Zero-sized payload member: no C storage.
                 continue;
             }
             mem.clear();
@@ -8818,8 +7791,6 @@ extend CEmit {
         return ok;
     }
 
-    // A fixed-array literal whose temporary was coalesced with its final local can initialize that
-    // local directly. C array assignment is illegal, so this must run at the declaration point.
     fn emit_array_init(self: &mut Self, o: &mut String, b: &ir::CoreBody, s: &ir::Statement, rv: &ir::Rvalue) bool {
         let pl = b.place(s.place);
         if pl.proj_len != 0 {
@@ -8846,22 +7817,18 @@ extend CEmit {
 
     fn emit_stmt(self: &mut Self, o: &mut String, b: &ir::CoreBody, s: &ir::Statement) bool {
         if s.kind == ir::ST_STORAGE_LIVE || s.kind == ir::ST_STORAGE_DEAD {
-            // Markers carry no C.
             return true;
         }
         if s.kind == ir::ST_ASSIGN && s.place == self.sx_skip_place && s.rvalue == self.sx_skip_rvalue {
             return true;
         }
         if self.is_dead_store(b, s) {
-            // Store to a never-read local: the pure rvalue has no side effect.
             return true;
         }
         if self.is_coalesced_store(b, s) {
-            // `_dst = move _src` collapsed: both spell the same C variable.
             return true;
         }
         if self.is_inlined_store(b, s) {
-            // Single-use pure temp: its rvalue reappears at the read.
             return true;
         }
         if s.kind != ir::ST_ASSIGN {
@@ -8998,7 +7965,6 @@ extend CEmit {
             if rv0.kind == ir::RV_USE && lf != LF_BITS && self.ml_chunks.len() != 0 && b.place(s.place).proj_len == 0 && self.ml_alias[sb] != ir::IR_NONE && self.ml_src(
                 sb as u32,
             ) != ir::IR_NONE {
-                // The copy of a comparison's result its `choose` reads as the comparison's lane temps.
                 return true;
             }
             if rv0.kind == ir::RV_INTRINSIC && rv0.c as u32 == ir::IN_SAFEPOINT as u32 {
@@ -9008,8 +7974,6 @@ extend CEmit {
                 return true;
             }
             if rv0.kind == ir::RV_INTRINSIC && rv0.c as u32 == ir::IN_SAFEPOINT_C as u32 {
-                // Combined form: identical hot tick; the cold half also asks the runtime's cancel
-                // hook, and the switch on the result enters the frame's cancellation ladder.
                 let mut cp = self.sget();
                 let okc = self.emit_place(b, s.place, &mut cp);
                 if okc {
@@ -9026,7 +7990,6 @@ extend CEmit {
                 return okc;
             }
             if rv0.kind == ir::RV_INTRINSIC && (rv0.c as u32 == ir::IN_VA_START as u32 || rv0.c as u32 == ir::IN_VA_END as u32) {
-                // The assignment's place IS the va_list lvalue the macro mutates.
                 let mut mac = String::from_str(
                     mbe::if_s(rv0.c as u32 == ir::IN_VA_START as u32, "  va_start(", "  va_end("),
                 );
@@ -9044,17 +8007,12 @@ extend CEmit {
                 return true;
             }
         }
-        // Rvalues are effect-free (calls are terminators), so a VOID-typed store carries no C
-        // (untyped places are real data whose type recovers at declaration).
         if b.place(s.place).ty != TYPE_NONE && self.erased(b, b.place(s.place).ty) {
             return true;
         }
         if b.place(s.place).proj_len == 0 && self.pack_void(b, b.place(s.place).base) {
-            // A copy of results with no C value.
             return true;
         }
-        // A stored CK_UNIT is the lowerer's "no meaningful value" marker (expression-statement
-        // results); the established emitter never materializes it.
         {
             let rv0 = b.rvalue(s.rvalue);
             if rv0.kind == ir::RV_USE {
@@ -9075,8 +8033,6 @@ extend CEmit {
                 ) {
                     return self.emit_array_init(o, b, s, &rv0);
                 }
-                // An array literal COERCED to a slice view: `(Slice__T){ (T[N]){..}, N }`; the
-                // compound literal lives to the end of the enclosing block.
                 let mut rmS = b.module;
                 let mut rtS = b.place(s.place).ty;
                 self.rty(b, b.place(s.place).ty, &mut rmS, &mut rtS);
@@ -9152,10 +8108,7 @@ extend CEmit {
         return self.emit_stmt_tail(o, b, s);
     }
 
-    // The store forms after the intrinsic ones: erased dyn envs, dead never-typed copies, whole
-    // array copies, compound assignment, then the plain `place = rvalue`.
     fn emit_stmt_tail(self: &mut Self, o: &mut String, b: &ir::CoreBody, s: &ir::Statement) bool {
-        // a capturing closure erased to `dyn fn` boxes its env first: statement-level emission.
         {
             let rv0 = b.rvalue(s.rvalue);
             if rv0.kind == ir::RV_DYN {
@@ -9167,7 +8120,6 @@ extend CEmit {
                 }
             }
         }
-        // A store whose source is a NEVER-typed temp sits on a dead path: emit nothing.
         {
             let rv0 = b.rvalue(s.rvalue);
             if rv0.kind == ir::RV_USE {
@@ -9179,7 +8131,6 @@ extend CEmit {
                 }
             }
         }
-        // Fixed C arrays cannot assign: whole-array stores copy bytes.
         {
             let an = self.arr_n(b, b.place(s.place).ty);
             if an > 0 {
@@ -9193,11 +8144,9 @@ extend CEmit {
                     zero = c0.kind == ir::CK_INT && c0.val == 0;
                 }
                 if zero {
-                    // Zeroing a whole array is a byte fill.
                     let mut zl = self.sget();
                     let okz = self.emit_place(b, s.place, &mut zl);
                     if okz && rv0.kind == ir::RV_INTRINSIC && self.mg.holds_box(b.module, b.place(s.place).ty, 0) {
-                        // An array of values that hold a Box has no all-zero form.
                         o.push_str("  __sc_panic_str((const uint8_t *)\"");
                         o.push_str(ZEROED_BOX_MSG);
                         o.push_str("\", ");
@@ -9222,8 +8171,6 @@ extend CEmit {
                 let mut rhs2 = self.sget();
                 let ok2 = self.emit_place(b, s.place, &mut lhs2) && self.emit_place(b, op0.data, &mut rhs2);
                 if ok2 {
-                    // A designated literal may carry FEWER elements than the destination (its
-                    // recorded type keeps the spelled count): zero-fill, then copy what exists.
                     let mut short_src = false;
                     {
                         let sn = self.arr_n(b, b.place(op0.data).ty);
@@ -9238,7 +8185,6 @@ extend CEmit {
                         o.push_string(&lhs2);
                         o.push_str("));\n");
                     }
-                    // The source is spelled without `&`: an array parameter is a pointer in C.
                     o.push_str("  memcpy(&");
                     o.push_string(&lhs2);
                     o.push_str(", ");
@@ -9263,8 +8209,6 @@ extend CEmit {
         let root0 = *self.sx_coal.at(pl0.base as usize);
         let fuse_decl = pl0.proj_len == 0 && *self.sx_fuse.at(root0 as usize) && !*self.sx_declared.at(root0 as usize);
         if !fuse_decl {
-            // The pieces appear in output order, so they spell straight into the output buffer
-            // (a failed statement leaves partial text; every failure path discards the body).
             o.push_str("  ");
             let mut ok = self.emit_place(b, s.place, o);
             if ok {
@@ -9297,8 +8241,6 @@ extend CEmit {
         return ok;
     }
 
-    // A capturing closure erased to `dyn fn`: box the env on the Global heap, then build the fat
-    // value. The pair's `__free` only deallocates the env, so owning captures refuse.
     fn emit_dyn_env_store(
         self: &mut Self,
         o: &mut String,
@@ -9327,8 +8269,6 @@ extend CEmit {
             ok = self.dyn_pair(dm, dt, om, ot, true, 0, TYPE_NONE, &mut pair);
         }
         if ok {
-            // The env of a closure without captures is its function pointer: a declarator, so
-            // the allocation converts through `void *`.
             o.push_str("  { ");
             o.push_string(&dpd);
             o.push_str(" = (void *)Global__alloc(");
@@ -9350,9 +8290,6 @@ extend CEmit {
         return ok;
     }
 
-    // `__asm__ volatile ("tpl" : "=r"(out).. : "r"(in).. : "clobber"..);`, strings verbatim from
-    // the body's asm record the rvalue's item indexes; outputs render the place a copy operand
-    // carries.
     fn emit_asm_stmt(self: &mut Self, o: &mut String, b: &ir::CoreBody, rv: &ir::Rvalue) bool {
         let src = self.p().modules.at(rv.item.module as usize).source.as_str();
         let d = *b.asms.at(rv.item.node as usize);
@@ -9417,7 +8354,6 @@ extend CEmit {
         return ok;
     }
 
-    // True when array literal `rv` leaves a slot unwritten (an IR_NONE operand).
     const fn lit_has_holes(b: &ir::CoreBody, rv: &ir::Rvalue) bool {
         for i in 0..rv.b {
             if b.oper_arg((rv.a + i) as usize) == ir::IR_NONE {
@@ -9427,8 +8363,6 @@ extend CEmit {
         return false;
     }
 
-    // Array literal `rv`'s C initializer elements: with holes each written slot is designated
-    // (`[i] = v`); an empty list spells `0`.
     fn emit_lit_elems(self: &mut Self, o: &mut String, b: &ir::CoreBody, rv: &ir::Rvalue) bool {
         let sparse = CEmit::lit_has_holes(b, rv);
         let mut emitted: u32 = 0;
@@ -9456,12 +8390,10 @@ extend CEmit {
         return true;
     }
 
-    // C forbids array assignment: an array literal stores element-wise into the place.
     fn emit_array_stores(self: &mut Self, o: &mut String, b: &ir::CoreBody, s: &ir::Statement, rv: &ir::Rvalue) bool {
         let mut base = self.sget();
         let mut ok = self.emit_place(b, s.place, &mut base);
         {
-            // Designated-init holes zero-fill: blank the storage before the written slots land.
             if ok && CEmit::lit_has_holes(b, rv) {
                 o.push_str("  memset(&");
                 o.push_string(&base);
@@ -9490,8 +8422,6 @@ extend CEmit {
         return ok;
     }
 
-    // `dst = op;`, or an array copy when `op` reads a fixed-array place: C cannot assign or
-    // initialize an array from a variable.
     fn emit_member_store(self: &mut Self, o: &mut String, b: &ir::CoreBody, dst: &String, opid: u32) bool {
         let op = b.operand(opid);
         if (op.kind == ir::OP_COPY || op.kind == ir::OP_MOVE) && self.rty_y(b, op.ty).kind == TypeKind::TYPE_ARRAY {
@@ -9505,8 +8435,6 @@ extend CEmit {
         return ok;
     }
 
-    // A vector or mask type resolved: its lane count and, for a vector, its lane builtin. False for any
-    // other type.
     fn vec_ty(self: &Self, b: &ir::CoreBody, t: TypeId, n: &mut i64, bt: &mut BuiltinType) bool {
         let mut rm = b.module;
         let mut rt = t;
@@ -9525,8 +8453,6 @@ extend CEmit {
         return *n > 0;
     }
 
-    // An rvalue the emitter writes as vector statements (`emit_vec_store`): an RV_SIMD, or an
-    // operator or numeric cast over vector types.
     fn vec_rv(self: &Self, b: &ir::CoreBody, rv: &ir::Rvalue) bool {
         let k = rv.kind;
         let unary = k == ir::RV_UNARY && (rv.b == tt::TokenType::Minus as u32 || rv.b == tt::TokenType::Tilde as u32);
@@ -9536,10 +8462,6 @@ extend CEmit {
         ).kind == TypeKind::TYPE_SIMD;
     }
 
-    // Vector rvalue `rv` stored to `s.place`: a lane loop over the storage arrays with a constant trip
-    // count, or `memcpy` for the operations that move bytes. A trapping lane operation collects a
-    // failure bit per lane and traps once, at the lowest failing lane (`__sc_panic_lane`); a mask
-    // result collects its lane bits.
     fn emit_vec_store(self: &mut Self, o: &mut String, b: &ir::CoreBody, s: &ir::Statement, rv: &ir::Rvalue) bool {
         if rv.kind == ir::RV_SIMD && ir::simd_op(rv.c).rule >= ir::SR_INDEX {
             return self.emit_vec_ops(o, b, s, rv);
@@ -9578,7 +8500,6 @@ extend CEmit {
                 n = on;
                 bt = obt;
             }
-            // A merged operand: its lanes are computed in this statement's loop.
             let q = self.fused_local(b, opid);
             if q != ir::IR_NONE {
                 ok = ok && self.fused_lanes(b, q, &mut pre);
@@ -9588,7 +8509,6 @@ extend CEmit {
                 ok = ok && self.emit_operand(b, opid, &mut sp[i as usize]);
             }
         }
-        // The result's lanes: of the cast result for the changed-lane mask.
         let rt = if c == ir::SIMD_CAST_CHANGED {
             b.operand(ops[1]).ty
         } else {
@@ -9603,7 +8523,6 @@ extend CEmit {
             self.sput(d);
             return false;
         }
-        // A contiguous load or store through its entry, at the checked start.
         if self.simd_on && (c == ir::SIMD_LOAD || c == ir::SIMD_LOAD_RAW || store) {
             let mut vp = vplan_none();
             let ld = !store;
@@ -9639,8 +8558,6 @@ extend CEmit {
                 return pok;
             }
         }
-        // The operations that move lanes: a lane loop. A bitcast reads the bytes as other lanes, and a
-        // raw pointer may address the destination: `memmove`.
         let lp = "  for (uint32_t __sc_i = 0; __sc_i < ";
         if c == ir::SIMD_BITCAST || c == ir::SIMD_LOAD_RAW || c == ir::SIMD_STORE_RAW {
             if c == ir::SIMD_STORE_RAW {
@@ -9664,7 +8581,6 @@ extend CEmit {
                 sp[1].as_str(),
             );
         } else if c == ir::SIMD_STORE {
-            // A merged vector's lanes are computed in the loop (`vec_fusion`).
             o.format_into(
                 "{}{}; __sc_i++) {{ {}{}.ptr[{} + __sc_i] = {}{}; }}\n",
                 lp,
@@ -9679,8 +8595,6 @@ extend CEmit {
             rn as u64 * lane_bytes(rbt),
             fz[0],
         ) {
-            // Whole 16-byte chunks: GCC builds a half that a lane loop copies out of the chunks'
-            // union one lane at a time.
             let hc = rn as u64 * lane_bytes(rbt) / 16;
             let at = pick(c == ir::SIMD_HIGH_HALF, hc, 0);
             if hc == 1 {
@@ -9727,10 +8641,6 @@ extend CEmit {
         return ok;
     }
 
-    // RV_SIMD codes SIMD_SWIZZLE and up (`ir::SR_INDEX` and up), stored to `s.place`: a rearrangement
-    // into a scratch result (an operand may be the destination), a reduction as one loop in the order
-    // its definition fixes, and a masked or gather memory form as a loop that collects the failing
-    // active lanes, one trap at the lowest, then one element access per active lane in lane order.
     fn emit_vec_ops(self: &mut Self, o: &mut String, b: &ir::CoreBody, s: &ir::Statement, rv: &ir::Rvalue) bool {
         let c = rv.c;
         let op = ir::simd_op(c);
@@ -9772,9 +8682,6 @@ extend CEmit {
             return true;
         }
         o.push_str("  {\n");
-        // A start, a mask, a pointer or a slice reads once, before any lane: a forwarded operand
-        // expression (its own checks included) must run exactly once whatever the lanes do. A name or
-        // a literal is read where it is used.
         for i in 0..rv.b {
             let ot = b.operand(b.oper_arg((rv.a + i) as usize)).ty;
             let k = self.rty_y(b, ot).kind;
@@ -9809,7 +8716,6 @@ extend CEmit {
                     return self.fail("vector index list");
                 }
                 if rn <= 16 {
-                    // One assignment per lane, in index order.
                     for i in 0..rn as u64 {
                         let k = ir::aux_lane(b, rv.item.node, i) as i64;
                         o.format_into("  __sc_r.l[{}] = {}.l[{}];\n", i, pick(k < n, a, x), pick(k < n, k, k - n));
@@ -9879,8 +8785,6 @@ extend CEmit {
                 }
             },
             ir::SR_MASKED => {
-                // compress: the active lanes from position 0 over `fill`; expand: each active lane takes
-                // the next packed lane.
                 let f = sp[2].as_str();
                 o.push_str("  uint32_t __sc_k = 0;\n");
                 if c == ir::SIMD_COMPRESS {
@@ -10004,8 +8908,6 @@ extend CEmit {
                 return ok;
             },
             _ => {
-                // A gather's or scatter's index check through the comparison entries, then its entry
-                // (an indexed load or store of the active lanes) after it.
                 let mut checked = false;
                 if self.simd_on && (c == ir::SIMD_GATHER || c == ir::SIMD_SCATTER || c == ir::SIMD_GATHER_UNCHECKED) {
                     let mut xn: i64 = 0;
@@ -10039,8 +8941,6 @@ extend CEmit {
                         return ok;
                     }
                 }
-                // 2: the AVX-512 form wrote the whole store; 1: the chunk form opened the lane loop's
-                // `else`.
                 let mut cs: u8 = 0;
                 if c == ir::SIMD_COMPRESS_STORE && self.simd_on {
                     cs = self.compress_store_planned(o, &sp, n, bt, &mut ok);
@@ -10059,9 +8959,6 @@ extend CEmit {
         return ok;
     }
 
-    // The reductions and `dot` of `emit_vec_ops` over the `n` lanes of `bt` of `sp[0]` (and `sp[1]`),
-    // the result (of builtin `rbt`) stored to `d`: the left-to-right fold, the halving tree, the lowest
-    // extreme lane, or the exact-result test, each the interpreter's sequence (`Interp::vec_reduce`).
     fn emit_vec_reduce(
         self: &mut Self,
         o: &mut String,
@@ -10080,7 +8977,6 @@ extend CEmit {
         let p = mbe::if_s(w <= 32, "uint32_t", "uint64_t");
         let lp = "  for (uint32_t __sc_i = ";
         if c == ir::SIMD_REDUCE_ADD_OVF {
-            // The exact sum in 128 bits, `__sc_hi`:`__sc_lo`, against the lane type's range.
             o.format_into(
                 "  uint64_t __sc_lo = 0; int64_t __sc_hi = 0;\n{}0; __sc_i < {}; __sc_i++) {{ {} __sc_y = {}.l[__sc_i]; uint64_t __sc_s = __sc_lo + (uint64_t)__sc_y; __sc_hi += ",
                 lp,
@@ -10103,8 +8999,6 @@ extend CEmit {
             return true;
         }
         if c == ir::SIMD_REDUCE_MUL_OVF {
-            // A zero lane makes the product zero; otherwise its magnitude only grows, so one past 64
-            // bits never fits.
             o.format_into(
                 "  uint64_t __sc_p = 1; int __sc_ng = 0, __sc_ov = 0, __sc_z = 0;\n{}0; __sc_i < {}; __sc_i++) {{ {} __sc_y = {}.l[__sc_i]; ",
                 lp,
@@ -10128,7 +9022,6 @@ extend CEmit {
             return true;
         }
         if c >= ir::SIMD_ARG_MIN && c <= ir::SIMD_ARG_MAX_NUM {
-            // The lowest lane that beats every lane before it; a NaN lane never does, -0.0 is below +0.0.
             let min = c == ir::SIMD_ARG_MIN || c == ir::SIMD_ARG_MIN_NUM;
             o.format_into(
                 "  size_t __sc_b = {};\n{}0; __sc_i < {}; __sc_i++) {{ {} __sc_y = {}.l[__sc_i]; ",
@@ -10153,7 +9046,6 @@ extend CEmit {
             return true;
         }
         if c == ir::SIMD_REDUCE_ADD_TREE || c == ir::SIMD_REDUCE_MUL_TREE || c == ir::SIMD_APPROX_REDUCE_ADD || c == ir::SIMD_APPROX_REDUCE_MUL {
-            // Halves: lane i of the lower half with lane i of the upper, until one lane.
             let opc = mbe::if_s(c == ir::SIMD_REDUCE_ADD_TREE || c == ir::SIMD_APPROX_REDUCE_ADD, "+", "*");
             o.format_into(
                 "  {} __sc_t[{}];\n{}0; __sc_i < {}; __sc_i++) __sc_t[__sc_i] = {}.l[__sc_i];\n",
@@ -10191,7 +9083,6 @@ extend CEmit {
             return true;
         }
         if c == ir::SIMD_DOT {
-            // Each product in the accumulator's type (wrapped, or rounded), then the sum in lane order.
             let at = lane_c(rbt);
             let u = v;
             let y = sp[1].as_str();
@@ -10239,7 +9130,6 @@ extend CEmit {
                 v,
             );
         } else if fl {
-            // The lane rule on (accumulator, lane): the kept operand itself.
             let lc = if c == ir::SIMD_REDUCE_MIN_NUM {
                 ir::SIMD_MIN
             } else if c == ir::SIMD_REDUCE_MAX_NUM {
@@ -10305,10 +9195,6 @@ extend CEmit {
         return true;
     }
 
-    // The index check of a gather or scatter of slice `s` by index vector `x` (`n` lanes of `ib`) with
-    // active lanes `m`: whether any index exceeds `len - 1` (at most the lane type's largest value),
-    // through the comparison, `|` and `any` entries; only then the bits of the active failing lanes
-    // and the trap (`index_bits`). False when the planner has no entry (nothing written).
     fn index_check_planned(self: &mut Self, o: &mut String, s: str, x: str, m: str, n: i64, ib: BuiltinType) bool {
         let mut vp = vplan_none();
         vp.pl = self.vplan(ir::OP_CMP_LANES + (ir::SIMD_CMP_GT - ir::SIMD_CMP_EQ) as u32, ib, ib, n);
@@ -10332,26 +9218,14 @@ extend CEmit {
         );
         let xsp: [String; 3] = [String::from_str(x), String::from_str("__sc_lim"), String::new()];
         let ok = self.emit_planned(o, &vp, &xsp, 2, "__sc_a");
-        // Some lane, active or not, is past the end (or the slice is empty): the active ones' bits.
         o.format_into("  if (__sc_a || {}.len == 0) {{\n", s);
         index_bits(o, n, m, x, s);
         o.push_str("  }\n");
         return ok;
     }
 
-    // `compress_store(s, st, m, v)` over `n` lanes of `bt` in chunks of 16 or 8 bytes of at most 8 lanes,
-    // through the `SwizzleOrZero` entry and the `u8` `Load` and `Store` entries of their bytes: after
-    // the range check, when the slice holds a chunk past the written elements, each chunk's active
-    // lanes are moved to its front by a table of byte indexes (one row per mask) and the whole chunk
-    // is stored at the next free element; a chunk's tail is overwritten by the next chunk, and the
-    // last one's is restored from the elements read first (`s` is borrowed alone): writes the opening
-    // of the `else` that `emit_vec_mem`'s lane loop closes, and gives 1. With `Compress` and
-    // `StoreMasked` entries (AVX-512), the active lanes compressed into a register and its first
-    // `count` lanes stored, the whole operation: 2. With neither, nothing: 0. A failed entry type
-    // clears `ok`.
     fn compress_store_planned(self: &mut Self, o: &mut String, sp: &[String; 4], n: i64, bt: BuiltinType, ok: &mut bool) u8 {
         let (s, st, m, v) = (sp[0].as_str(), sp[1].as_str(), sp[2].as_str(), sp[3].as_str());
-        // It writes exactly the elements it moves.
         let ce = self.ventry_whole(ir::OP_SIMD + ir::SIMD_COMPRESS as u32, bt, bt, n as u64);
         let me = self.ventry_whole(ir::OP_SIMD + ir::SIMD_STORE_MASKED as u32, bt, BuiltinType::BT_VOID, n as u64);
         if ce >= 0 && me >= 0 {
@@ -10379,7 +9253,6 @@ extend CEmit {
             e = self.ventry(ir::OP_SIMD + ir::SIMD_SWIZZLE_ZERO as u32, BuiltinType::BT_U8, BuiltinType::BT_U8, cb);
         }
         let cl = cb / lb;
-        // The bytes move through the `u8` load and store entries.
         let ld = self.ventry(ir::OP_SIMD + ir::SIMD_LOAD as u32, BuiltinType::BT_U8, BuiltinType::BT_U8, cb);
         let sv = self.ventry(ir::OP_SIMD + ir::SIMD_STORE as u32, BuiltinType::BT_U8, BuiltinType::BT_VOID, cb);
         if e < 0 || ld < 0 || sv < 0 || cl > 8 || cl < 2 || n as u64 % cl != 0 {
@@ -10391,7 +9264,6 @@ extend CEmit {
             st,
             s,
         );
-        // Row `r`: the bytes of the lanes of mask `r` in order, then the others (overwritten later).
         o.format_into("  static const uint8_t __sc_ct[{}][{}] = {{", 1u64 << cl, cb);
         for r in 0..1u64 << cl {
             o.push_str(pick(r == 0, "{", ", {"));
@@ -10408,7 +9280,6 @@ extend CEmit {
             }
             o.push_str("}");
         }
-        // Each mask's lane count (one load, not a population count's four instructions).
         o.format_into("}};\n  static const uint8_t __sc_cn[{}] = {{", 1u64 << cl);
         for r in 0..1u64 << cl {
             o.format_into("{}{}", pick(r == 0, "", ", "), r.count_ones());
@@ -10444,12 +9315,6 @@ extend CEmit {
         return 1;
     }
 
-    // A contiguous masked load or store of `emit_vec_ops` (`load_or`, `load_masked`, `store_masked` and
-    // their pointer forms; operands `sp`, bound once) over `n` lanes of `bt` through the `LoadMasked` or
-    // `StoreMasked` entry: the range checks of the active lanes first, as the lane loop does them,
-    // then the entry with the elements' address, the active lanes and the fallback or the stored
-    // vector; the result in `d`. `load_or`'s active lanes are those inside the slice. False when the
-    // planner chose the loop (nothing written).
     fn emit_vec_mem_planned(
         self: &mut Self,
         o: &mut String,
@@ -10487,7 +9352,6 @@ extend CEmit {
         }
         let s = sp[0].as_str();
         let st = sp[1].as_str();
-        // The start only where the slice holds it: no lane is active past the end.
         psp[0].format_into("{}.ptr + ({} <= {}.len ? {} : 0)", s, st, s, st);
         if c != ir::SIMD_LOAD_OR {
             let m = sp[2].as_str();
@@ -10498,8 +9362,6 @@ extend CEmit {
         }
         psp[1].push_str("__sc_mk");
         psp[2].push_string(&sp[2]);
-        // `load_or` with every lane inside the slice, the usual case, is a plain load (`len >= n` is
-        // loop-invariant); else the lanes inside the slice are the active ones.
         let mut lp = vplan_none();
         lp.pl = self.vplan(ir::OP_SIMD + ir::SIMD_LOAD as u32, bt, bt, n);
         lp.kinds[0] = VK_PTR;
@@ -10528,11 +9390,6 @@ extend CEmit {
         return ok;
     }
 
-    // The masked and gather memory forms of `emit_vec_ops` (`ir::SR_MLOAD`, `ir::SR_MSTORE`) over `n`
-    // lanes: operand spellings `sp` (the slice, pointer or pointer array first), the result in
-    // `__sc_r` for a load. `checked`: a planned form wrote a gather's or scatter's index check
-    // (`index_check_planned`), or a `compress_store`'s range check and the `else` this lane loop
-    // closes (`compress_store_planned`).
     fn emit_vec_mem(self: &mut Self, o: &mut String, c: u8, sp: &[String; 4], n: i64, checked: bool, xl: str) {
         let op = ir::simd_op(c);
         let s = sp[0].as_str();
@@ -10565,7 +9422,6 @@ extend CEmit {
             }
             return;
         }
-        // The element of lane i.
         let mut e = String::new();
         if c == ir::SIMD_GATHER_PTR || c == ir::SIMD_SCATTER_PTR {
             e.format_into("*{}[__sc_i]", s);
@@ -10593,7 +9449,6 @@ extend CEmit {
             return;
         }
         if c < ir::SIMD_GATHER_PTR && !checked && c != ir::SIMD_GATHER_UNCHECKED {
-            // Every active lane's check before any access; one trap, at the lowest failing lane.
             if gat {
                 index_bits(o, n, m, st, s);
             } else {
@@ -10614,11 +9469,6 @@ extend CEmit {
         }
     }
 
-    // The lane loop of `emit_vec_store`: operand spellings `sp` (`lanes`: a vector, read per lane),
-    // `n` lanes of builtin `bt` (operand 0's, or the result's for `iota`), result lanes `rbt`, result
-    // type `rt`. A trapping operation writes a scratch result and ORs each lane's failure into a flag,
-    // a form the C compiler vectorizes; only when a flag is set does a second loop collect the failing
-    // lanes' bits, from the unchanged operands, for `__sc_panic_lane`.
     fn emit_vec_lanes(
         self: &mut Self,
         o: &mut String,
@@ -10647,13 +9497,10 @@ extend CEmit {
         if t.len() == 0 {
             return self.fail("vector operation");
         }
-        // The trap: up to two failure kinds (`/` and `%`: a zero divisor, then MIN / -1).
         let tok = pick(rv.kind == ir::RV_UNARY, rv.b as u8, rv.c);
         let traps = t.contains("__sc_f0");
         let two = t.contains("__sc_f1");
         let mask = c != 255u8 && (ir::simd_op(c).rule == ir::SR_MASK || ir::simd_op(c).rule == ir::SR_CHANGED);
-        // Through the planner: a lane-mask comparison writes temps named for its local, and a
-        // `choose` of such a local reads them.
         let mut vp = vplan_none();
         let planned = self.simd_on && self.vec_plan_of(b, place, rv, c, ops, lanes, n, bt, rbt, &mut vp);
         let mut psp: [String; 3] = [sp[0].clone(), sp[1].clone(), sp[2].clone()];
@@ -10684,7 +9531,6 @@ extend CEmit {
         if mask {
             o.push_str("  uint64_t __sc_m = 0;\n");
         }
-        // A comparison that only `count` reads sums its lanes instead of packing their bits.
         let sum = mask && rv.kind == ir::RV_SIMD && c >= ir::SIMD_CMP_EQ && c <= ir::SIMD_CMP_GE && b.place(place).proj_len == 0 && self.count_kind(
             b,
             b.place(place).base,
@@ -10710,7 +9556,6 @@ extend CEmit {
         );
         let fast = String::from_str(t).replace("|= (uint64_t)", "|= ").replace(" << __sc_i", "");
         self.vec_loop(o, &fast, "__sc_r", sp, lanes, n, bt, rbt, c, mask, pre, fz);
-        // `+ - *`, negation and `abs` trap where the build checks overflow (`__sc_lane_ovf`).
         let simd = rv.kind == ir::RV_SIMD;
         let ovf = simd && c == ir::SIMD_ABS || !simd && (tok == tt::TokenType::Plus as u8 || tok == tt::TokenType::Minus as u8 || tok == tt::TokenType::Star as u8);
         o.push_str(
@@ -10733,7 +9578,6 @@ extend CEmit {
             o.push_str("0);\n  }\n");
         }
         if planned {
-            // The checks passed: the entry of the wrapping twin computes the lanes.
             let pok = self.emit_planned(o, &vp, &psp, na, &pd);
             o.push_str("  }\n");
             return ok && pok;
@@ -10742,10 +9586,6 @@ extend CEmit {
         return ok;
     }
 
-    // ---- the lowering planner (`simd_plan`) ---------------------------------------------------------
-
-    // How `op` over `n` lanes of `t`, with result lane or scalar type `r`, lowers under the build's
-    // features; SC_SIMD_TRACE reports it when no single entry covers the lanes.
     fn vplan(self: &Self, op: u32, t: BuiltinType, r: BuiltinType, n: i64) sp::Plan {
         let pk = self.p();
         let pl = sp::plan(&pk.simd_table, self.fs, op, t, r, n as u64, pk.simd_width);
@@ -10762,19 +9602,15 @@ extend CEmit {
         return pl;
     }
 
-    // `vplan` without the trace: a probe for a preferred form.
     const fn vplan_quiet(self: &Self, op: u32, t: BuiltinType, r: BuiltinType, n: i64) sp::Plan {
         let pk = self.p();
         return sp::plan(&pk.simd_table, self.fs, op, t, r, n as u64, pk.simd_width);
     }
 
-    // The table index of the entry for `op` over `n` lanes of `t` with result `r`, or -1.
     const fn ventry(self: &Self, op: u32, t: BuiltinType, r: BuiltinType, n: u64) i64 {
         return sp::find(&self.p().simd_table, self.fs, op, t, r, n, sp::max_bits(self.fs, self.p().simd_width));
     }
 
-    // `ventry`, else past the preferred width: an operation that cannot split (a gather,
-    // `compress_store`) takes the wider entry rather than the lane loop, as `simd_plan::plan` does.
     const fn ventry_whole(self: &Self, op: u32, t: BuiltinType, r: BuiltinType, n: u64) i64 {
         let e = self.ventry(op, t, r, n);
         return if e >= 0 {
@@ -10784,8 +9620,6 @@ extend CEmit {
         };
     }
 
-    // The C name of table entry `e`, `__sc_si_<symbol>`, recorded as a need of the current context:
-    // the entry's definition header defines it (`static inline`, always inlined).
     fn entry_name(self: &mut Self, e: u32, out: &mut String) {
         let en = *self.p().simd_table.at(e as usize);
         let st = out.len();
@@ -10795,12 +9629,6 @@ extend CEmit {
         self.mg.need_name(fnv(out.as_str().slice(st, out.len())), true);
     }
 
-    /// The symbol of the `@simd_impl` entry that computes lane-wise or reducing vector operation `rv` of
-    /// `b` under the current features, into `out`, and in `chunks` the calls it takes: 1 for an entry of
-    /// all the lanes (`simd_plan`'s PF_NATIVE), the plan's chunk count for a lane-wise operation the
-    /// widest entry computes in chunks (PF_SPLIT). The native lowering calls it in place of its lane
-    /// loop, as the C path does. False for an operation that traps (the lane loop checks its lanes
-    /// first), a mask result, operands of other shapes, a split reduction, or the lane loop's plan.
     pub(package) fn lir_simd_entry(
         self: &mut Self,
         b: &ir::CoreBody,
@@ -10912,8 +9740,6 @@ extend CEmit {
         return self.lir_entry_sym(pl.entry, out);
     }
 
-    /// The processor facts of the body the native lowering makes now (`lir::ir::Body.cpu`): its own when
-    /// the current features hold one the build's do not.
     pub(package) const fn body_cpu(self: &Self) lir_ir::Cpu {
         if cf::contains(self.p().features, self.fs) {
             return lir_ir::Cpu::none();
@@ -10923,21 +9749,16 @@ extend CEmit {
         return k;
     }
 
-    /// Whether the current features compute a float minimumNumber in one instruction (x86-64 AVX10.2
-    /// `vminmaxps`): the native lowering calls the backend entry.
     pub(package) const fn minmax_exact(self: &Self) bool {
         let k = cf::find("avx10.2", self.p().arch);
         return k >= 0 && cf::has(self.fs, k as usize);
     }
 
-    /// The symbol of the `@simd_impl` entry that computes vector operation `c` over `n` lanes of `t` whole,
-    /// result lanes `r`, under the current features (`ventry`), into `out`; false when none does.
     pub(package) fn lir_entry(self: &mut Self, c: u8, t: BuiltinType, r: BuiltinType, n: u64, out: &mut String) bool {
         let e = self.ventry(ir::simd_op_code(c), t, r, n);
         return self.simd_on && e >= 0 && self.lir_entry_sym(e as u32, out);
     }
 
-    // The native symbol of table entry `e`, into `out`.
     fn lir_entry_sym(self: &mut Self, e: u32, out: &mut String) bool {
         let en = *self.p().simd_table.at(e as usize);
         out.push_str("__sc_si_");
@@ -10945,15 +9766,10 @@ extend CEmit {
         return self.mg.fn_sym(en.module, en.node, tg, out);
     }
 
-    // Whether a vector of `2 * hb` bytes and its halves of `hb` bytes are whole 16-byte chunks: the
-    // vector names its chunks (`Mangler::vec_chunked`), and a half is one chunk or names its own. A
-    // merged operand (`fused`) is a lane value, not a vector.
     const fn chunk_halves(self: &Self, hb: u64, fused: bool) bool {
         return !fused && self.mg.vec_chunked(2 * hb, 16) && (hb == 16 || self.mg.vec_chunked(hb, 16));
     }
 
-    // Whether vector statement `rv` writing `place` names a vector whose address the body takes: a raw
-    // pointer of the statement may then address it (`VPlan::raw`).
     const fn vec_addr_taken(self: &Self, b: &ir::CoreBody, place: ir::PlaceId, rv: &ir::Rvalue) bool {
         if self.addressable(b, place) {
             return true;
@@ -10968,14 +9784,11 @@ extend CEmit {
         return false;
     }
 
-    // Whether a pointer may address place `p`: a local whose address the body takes, a static, or a
-    // place behind a projection (a field, an element, a dereference).
     const fn addressable(self: &Self, b: &ir::CoreBody, p: ir::PlaceId) bool {
         let pl = b.place(p);
         return pl.proj_len != 0 || *self.sx_addr.at(pl.base as usize) || b.local(pl.base).storage == ir::LS_STATIC_REF;
     }
 
-    // The bytes of parameter `i` of table entry `e` (its result for VP_RET).
     fn entry_bytes(self: &mut Self, e: u32, i: u32) u64 {
         let en = *self.p().simd_table.at(e as usize);
         let a = self.p().module_ast_const(en.module);
@@ -10989,7 +9802,6 @@ extend CEmit {
         return pick(lo.ok, lo.size, 0);
     }
 
-    // The C declaration of `name` at parameter `i` of table entry `e` (its result for VP_RET).
     fn entry_ty(self: &mut Self, e: u32, i: u32, name: str, o: &mut String) bool {
         let en = *self.p().simd_table.at(e as usize);
         let a = self.p().module_ast_const(en.module);
@@ -11002,12 +9814,6 @@ extend CEmit {
         return self.ty_c(en.module, a.type_of(tn), name, o);
     }
 
-    // The checks of a trapping `+ - *` or shift `rv` over `n` lanes of `bt` without its lane loop, then
-    // its wrapping twin's plan `vp` (operand spellings `sp`) into `d`: `+ - *` through the
-    // `OverflowAdd`/`Sub`/`Mul` entry of the same chunks, whose bits name the failing lanes; a shift
-    // by a scalar count by testing the count once (every lane fails alike, lane 0 first), by a vector
-    // count by the bits of the lanes whose count is out of range. False when there is no such entry
-    // (nothing written).
     fn vec_checks_planned(
         self: &mut Self,
         o: &mut String,
@@ -11030,7 +9836,6 @@ extend CEmit {
             return self.emit_planned(o, vp, sp, 2, d);
         }
         if k == ir::OP_SHL || k == ir::OP_SHR {
-            // A count per lane: the bits of the lanes whose count is below 0 or of the width or more.
             o.format_into(
                 "  {{\n  uint64_t __sc_f0 = 0;\n  for (size_t __sc_i = 0; __sc_i < {}; __sc_i++) __sc_f0 |= (uint64_t)((uint64_t){}.l[__sc_i] >= {}u) << __sc_i;\n",
                 n,
@@ -11059,13 +9864,6 @@ extend CEmit {
         return ok && ok2;
     }
 
-    // `d = <entry>(args)` for plan `vp`: one call over all the lanes, or one per chunk in lane order.
-    // A vector that names its 16-byte chunks is read and written in place (`v.c[k]`,
-    // `Mangler::vec_chunked`); another,
-    // or any operand of a raw form, is copied out before the first call and the result back after the
-    // last (the entry's own parameter and result types spell the chunks: no type is made). `sp`
-    // spells the arguments (`vp.kinds`); `vp.wres`, when set, applies to each call's result and
-    // `vp.warg` to argument 0.
     fn emit_planned(self: &mut Self, o: &mut String, vp: &VPlan, sp: &[String; 3], na: u32, d: str) bool {
         let pl = vp.pl;
         let split = pl.form == sp::PF_SPLIT;
@@ -11075,7 +9873,6 @@ extend CEmit {
             pl.entry
         };
         let mut ok = true;
-        // In place: a vector operand or result that names its 16-byte chunks, outside a raw form.
         let chunked = split && !vp.raw && self.mg.vec_chunked(pl.chunks * 16, 16);
         let mut inp: [bool; 3] = [false; 3];
         for i in 0..na {
@@ -11083,8 +9880,6 @@ extend CEmit {
         }
         let rin = chunked && vp.res == VR_VEC && vp.nsteps == 0 && self.entry_bytes(re, VP_RET) == 16;
         if vp.res == VR_LANES && !vp.top {
-            // The comparison's lane masks outlive this statement: its `choose` follows (`straight`);
-            // narrowed, they are the last cast's chunks.
             let ne = pick(vp.nsteps > 0, vp.narrow[(vp.nsteps - pick(vp.nsteps > 0, 1u32, 0u32)) as usize], re);
             for k in 0..pl.chunks >> vp.npairs.count_ones() as u64 {
                 o.push_str("  ");
@@ -11093,12 +9888,8 @@ extend CEmit {
             }
         }
         o.push_str("  {\n");
-        // A narrowing's comparison calls, in chunk order (`emit_narrow`).
         let mut calls = Vector::<String>::new();
         if split {
-            // A vector operand not read in place is copied out before any chunk is written: a raw
-            // form's pointer may address it or the result. Pointers, masks and scalars are spelled at
-            // each call.
             for i in 0..na {
                 if vp.kinds[i as usize] == VK_VEC && !inp[i as usize] {
                     o.push_str("  ");
@@ -11146,7 +9937,6 @@ extend CEmit {
                 } else if kd == VK_VEC {
                     call.format_into("__sc_k{}[{}]", i, k);
                 } else if kd == VK_MASK {
-                    // The chunk's lane bits, as its mask type.
                     call.push_byte(b'(');
                     ok = ok && self.entry_ty(pick(w0, vp.warg as u32, pl.entry), pick(w0, 0, i), "", &mut call);
                     call.format_into(")((uint64_t)({}) >> {} & {}u)", s, lo, (1u64 << pl.chunk_lanes) - 1);
@@ -11180,7 +9970,6 @@ extend CEmit {
             } else if vp.res == VR_ALL && !split {
                 o.format_into("  {} = {} ? {}u : 0;\n", d, call.as_str(), vp.ones);
             } else if vp.res >= VR_ANY && split {
-                // The chunks' tests in lane order: the first that decides ends the chain.
                 o.format_into("  __sc_m = __sc_m {} {};\n", mbe::if_s(vp.res == VR_ALL, "&&", "||"), call.as_str());
             } else if !split {
                 o.format_into("  {} = {};\n", d, call.as_str());
@@ -11200,7 +9989,6 @@ extend CEmit {
             self.entry_name(vp.cred as u32, o);
             o.push_str("(__sc_s);\n");
         } else if vp.res == VR_FOLD {
-            // Each active lane is all ones (-1): the sum's negation, in the lane type, is the count.
             o.format_into("  {} = (0 - (uint64_t)", d);
             self.entry_name(vp.cred as u32, o);
             o.format_into("(__sc_s)) & {}u;\n", vp.ones);
@@ -11215,9 +10003,6 @@ extend CEmit {
         return ok;
     }
 
-    // The narrowing steps (`narrow_plan`) of the comparison calls `calls` into the temps `<d>_<k>`, one
-    // expression each: a pair of chunks is the cast's wider operand, a compound literal of its chunks
-    // (`c`), or of their lanes when it is one C vector (`Mangler::vec_chunked`).
     fn emit_narrow(self: &mut Self, o: &mut String, vp: &VPlan, d: str, calls: &mut Vector<String>) bool {
         let mut ok = true;
         for s in 0..vp.nsteps {
@@ -11231,7 +10016,6 @@ extend CEmit {
                 self.entry_name(e, &mut x);
                 x.push_byte(b'(');
                 if pair && chunked {
-                    // The two chunks as the cast's wider operand.
                     x.push_byte(b'(');
                     ok = ok && self.entry_ty(e, 0, "", &mut x);
                     x.format_into("){{ .c = {{ {}, {} }} }}", calls.at(2 * j).as_str(), calls.at(2 * j + 1).as_str());
@@ -11261,12 +10045,6 @@ extend CEmit {
         return ok;
     }
 
-    // The plan of lane-wise vector statement `rv` (`emit_vec_lanes`) writing `place`, operands `ops`
-    // (`lanes`: a vector), `n` lanes of `bt` and result lanes `rbt`: the entry of the operation, or of
-    // its wrapping twin when the operation traps (the lane loop computes the failures first). A
-    // comparison is a lane-mask comparison, then its conversion to bits, or lane-mask temps when the one
-    // `choose` that reads it can take them (`lane_only`); `choose` reads such temps, else converts its
-    // mask to lanes. False for the lane loop.
     fn vec_plan_of(
         self: &mut Self,
         b: &ir::CoreBody,
@@ -11317,7 +10095,6 @@ extend CEmit {
             op = ir::OP_CAST;
             r = rbt;
         } else if c >= ir::SIMD_CMP_EQ && c <= ir::SIMD_CMP_GE {
-            // An entry that gives the mask itself (AVX-512's mask registers) needs no lane masks.
             vp.pl = self.vplan_quiet(ir::OP_SIMD + c as u32, bt, BuiltinType::BT_BOOL, n);
             if vp.pl.form != sp::PF_SCALAR {
                 vp.res = VR_MASK;
@@ -11342,13 +10119,11 @@ extend CEmit {
                 vp.top = self.ml_lf.len() != 0 && self.ml_lf[l as usize].state != LF_NONE;
                 return true;
             }
-            // The one read is `count`: the chunks' lane masks summed, then reduced (`count_kind`).
             if b.place(place).proj_len == 0 && self.count_kind(b, l) == CK_FOLD {
                 let _ = self.count_plan(b, l, vp);
                 vp.res = VR_FOLD;
                 return true;
             }
-            // The one test of the result by `any`, `none`, `all` or `!all`: a lane-mask reduction.
             let mut all = false;
             if b.place(place).proj_len == 0 && self.mask_red(b, l, n, &mut all) {
                 vp.wres = self.ventry(
@@ -11374,7 +10149,6 @@ extend CEmit {
                 return true;
             }
             vp.kinds[0] = VK_MASK;
-            // A stored mask: the entry that blends by the mask itself, else its lanes unpacked.
             let bp = self.vplan_quiet(ir::OP_SIMD + c as u32, bt, bt, n);
             if bp.form == sp::PF_SCALAR && vp.pl.form != sp::PF_SCALAR {
                 let u = lane_mask_bt(bt);
@@ -11392,7 +10166,6 @@ extend CEmit {
                 r = BT_BOOL;
                 vp.res = VR_MASK;
                 if rule == ir::SR_CHANGED {
-                    // The key names the cast result's lanes (`tc_simd_shape`).
                     let mut cn: i64 = 0;
                     let _ = self.vec_ty(b, b.operand(ops[1]).ty, &mut cn, &mut r);
                 }
@@ -11404,7 +10177,6 @@ extend CEmit {
         }
         if op == ir::OP_COUNT {
             if self.simd_trace {
-                // No entry form: integer `/` and `%`, a trapping shift by a vector count.
                 let k = if rv.kind == ir::RV_SIMD {
                     ir::OP_SIMD + c as u32
                 } else {
@@ -11423,11 +10195,6 @@ extend CEmit {
         return vp.pl.form != sp::PF_SCALAR;
     }
 
-    // An index, run-time index or reduction operation of `emit_vec_ops` under the planner. A constant
-    // index list is the C compiler's shuffle of the lanes, which it lowers to the target's shuffle
-    // instructions (`i8x16.shuffle`): the indexes stay constants. A run-time index or a reduction
-    // calls its entry, a reduction split into chunks first combining them by halves in its
-    // definition's order. False when the planner chose the loop (nothing written).
     fn emit_vec_ops_planned(
         self: &mut Self,
         o: &mut String,
@@ -11462,13 +10229,10 @@ extend CEmit {
             o.format_into(");\n  memcpy(&{}, &__sc_gr, sizeof(__sc_gr));\n  }}\n", d);
             return true;
         }
-        // A dot product has no combining operation, and compress and expand move lanes across the whole
-        // vector: one call over all the lanes, as a run-time index.
         let whole = rule == ir::SR_RT_INDEX || rule == ir::SR_DOT || rule == ir::SR_MASKED || rule == ir::SR_WIDEN_HALF || rule == ir::SR_DOT4;
         if !whole && rule != ir::SR_REDUCE || rule == ir::SR_RT_INDEX && rn != n {
             return false;
         }
-        // A run-time index's key names the index lanes' type; dot4_add names operand 2's lane type.
         let mut r = pick(rule == ir::SR_RT_INDEX, bt, rbt);
         if rule == ir::SR_RT_INDEX {
             let mut xn: i64 = 0;
@@ -11486,7 +10250,6 @@ extend CEmit {
         self.entry_name(pl.entry, &mut call);
         call.push_byte(b'(');
         if rule == ir::SR_MASKED {
-            // The mask's bits as the entry's mask type.
             call.push_byte(b'(');
             if !self.entry_ty(pl.entry, 0, "", &mut call) {
                 return false;
@@ -11501,8 +10264,6 @@ extend CEmit {
         } else if pl.form == sp::PF_NATIVE {
             call.format_into("{})", sp[0].as_str());
         } else if self.entry_bytes(pl.entry, 0) == 16 && self.mg.vec_chunked(pl.chunks * 16, 16) {
-            // The chunks in place, the upper half of them onto the lower half until one is left: one
-            // expression.
             let mut cn = String::new();
             self.entry_name(pl.combine, &mut cn);
             let mut levels: u64 = 0;
@@ -11512,7 +10273,6 @@ extend CEmit {
             reduce_tree(&mut call, &cn, &sp[0], pl.chunks, levels, 0);
             call.push_byte(b')');
         } else {
-            // The chunks, then the upper half of them onto the lower half until one is left.
             o.push_str("  {\n");
             for k in 0..pl.chunks {
                 o.push_str("  ");
@@ -11543,8 +10303,6 @@ extend CEmit {
         return true;
     }
 
-    // The local whose lane-mask temps local `l` reads (itself, or the comparison result it copies),
-    // or IR_NONE when it reads none.
     const fn ml_src(self: &Self, l: u32) u32 {
         if self.ml_chunks.len() == 0 {
             return ir::IR_NONE;
@@ -11553,7 +10311,6 @@ extend CEmit {
         return pick(self.ml_chunks[x as usize] != 0, x, ir::IR_NONE);
     }
 
-    // The comparison result a chain of whole copies ends at from local `l` (`ml_alias`), or `l` itself.
     const fn ml_root(self: &Self, l: u32) u32 {
         let mut x = l;
         for _ in 0..self.ml_alias.len() {
@@ -11566,7 +10323,6 @@ extend CEmit {
         return x;
     }
 
-    // Tally one reachable operand read (and any dynamic index operand in its projections) in `ml_cnt`.
     fn ml_note_op(self: &mut Self, b: &ir::CoreBody, opid: u32) {
         if opid == ir::IR_NONE {
             return;
@@ -11579,7 +10335,6 @@ extend CEmit {
         }
     }
 
-    // Tally any dynamic index operands inside place `pid`'s projections in `ml_cnt`.
     fn ml_note_place_ops(self: &mut Self, b: &ir::CoreBody, pid: u32) {
         if pid == ir::IR_NONE {
             return;
@@ -11593,17 +10348,14 @@ extend CEmit {
         }
     }
 
-    // The statement of the one `choose` that reads mask local `l` as its mask, after the comparison
-    // that writes `l` in the same block, when nothing else names `l`; IR_NONE otherwise. The body's
-    // uses are counted on the first ask.
     fn lane_only(self: &mut Self, b: &ir::CoreBody, l: u32) u32 {
         if self.ml_ch.len() == 0 {
             let nl = b.locals_len();
             self.ml_cnt.resize_default(nl);
             self.ml_def.resize_default(nl);
-            let mut cp = self.uget(); // per local: the statement that copies it whole
+            let mut cp = self.uget();
             cp.resize_default(nl);
-            let mut sb = self.uget(); // per statement: its block
+            let mut sb = self.uget();
             sb.resize_default(b.stmts_len());
             self.ml_ch.resize_default(nl);
             self.ml_chunks.resize_default(nl);
@@ -11616,8 +10368,7 @@ extend CEmit {
                 self.ml_def.set(i, ir::IR_NONE);
                 cp.set(i, ir::IR_NONE);
             }
-            // Walk only reachable blocks so dead arms and skipped contract chains (`ir::skip_site`)
-            // do not inflate `ml_cnt` or clobber `ml_def`/`ml_use`.
+            // Safety: `self.ml_cf` is set to the active body's `CFlow` during lane-mask planning.
             let cf = unsafe &*self.ml_cf;
             for oi in 0..cf.order.len() {
                 let bi = *cf.order.at(oi);
@@ -11721,9 +10472,6 @@ extend CEmit {
                     self.ml_ch.set(i, ir::IR_NONE);
                 }
             }
-            // A local whose one read is a whole copy into such a local: the copy's `choose` reads it. A
-            // chain of copies (an inlined function's result, then its binding) grows one copy a round,
-            // each alias naming the next local back (`ml_root`).
             for _ in 0..nl {
                 let mut grew = false;
                 for i in 0..nl {
@@ -11757,23 +10505,17 @@ extend CEmit {
         return self.ml_ch[l as usize];
     }
 
-    // Whether local `l` is a mask.
     fn lf_mask(self: &Self, b: &ir::CoreBody, l: u32) bool {
         let t = b.local(l).ty;
         return t != TYPE_NONE && self.rty_y(b, t).kind == TypeKind::TYPE_MASK;
     }
 
-    // Whether `rv` is a mask operator: `&`, `|`, `^` or `!` with a mask result.
     fn lf_op(self: &Self, b: &ir::CoreBody, rv: &ir::Rvalue) bool {
         let t = (pick(rv.kind == ir::RV_UNARY, rv.b, rv.c) as u8) as tt::TokenType;
         let op = rv.kind == ir::RV_BINARY && (t == tt::TokenType::Ampersand || t == tt::TokenType::Pipe || t == tt::TokenType::Caret) || rv.kind == ir::RV_UNARY && t == tt::TokenType::Tilde;
         return op && rv.target != TYPE_NONE && self.rty_y(b, rv.target).kind == TypeKind::TYPE_MASK;
     }
 
-    // The lane-mask form of mask local `l` by its one definition (`lf_scan`): a comparison with a
-    // lane-mask plan and no mask-register entry, a mask operator whose operands have one form and
-    // whose entry splits as they do, or a whole copy; LF_NONE without one (or before its operands
-    // have theirs).
     fn lf_def(self: &mut Self, b: &ir::CoreBody, l: u32) LfMask {
         let none = lf_none();
         let mut f = none;
@@ -11820,7 +10562,6 @@ extend CEmit {
         return f;
     }
 
-    // Whether `choose` `rv` takes the lane masks of form `f` chunk for chunk.
     fn lf_takes(self: &Self, b: &ir::CoreBody, rv: &ir::Rvalue, f: &LfMask) bool {
         let mut cn: i64 = 0;
         let mut cbt = BuiltinType::BT_VOID;
@@ -11829,8 +10570,6 @@ extend CEmit {
         return lane_mask_bt(cbt) == f.u && cn == f.n && cp.form == f.pl.form && cp.chunk_lanes == f.pl.chunk_lanes;
     }
 
-    // Whether `choose` `rv` reads mask local `x`'s lane masks: `x` (or the root of its copies) is not
-    // a `lf_scan` local, or one whose form the `choose` takes.
     fn lf_choose(self: &Self, b: &ir::CoreBody, rv: &ir::Rvalue, x: u32) bool {
         let r = self.ml_root(x);
         if self.ml_lf.len() == 0 || self.ml_lf[r as usize].state == LF_NONE {
@@ -11840,9 +10579,6 @@ extend CEmit {
         return self.lf_takes(b, rv, &f);
     }
 
-    // Read `x` (an operand of statement `k` of block `bi`, or of its terminator at `k` = its statement
-    // count) for `lf_scan`: counted in `seen`, and `bad` for its local unless the local's one
-    // definition (`dblk`, `dk`) dominates it.
     const fn lf_read(
         b: &ir::CoreBody,
         cf: &cfl::CFlow,
@@ -11869,11 +10605,6 @@ extend CEmit {
         }
     }
 
-    // The mask locals held as lane masks beyond `lane_only`'s one `choose` (`ml_lf`): defined once by
-    // a lane-mask comparison, a mask operator over such locals or a whole copy of one, every read
-    // reachable and dominated by that definition, and at least one read a `choose`, operator or copy
-    // that takes the lanes. Their temps declare up front, so a read need not be the next one in the
-    // text; a local read otherwise too keeps its bits, from its lanes after its definition (LF_BITS).
     fn lf_scan(self: &mut Self, b: &ir::CoreBody, cf: &cfl::CFlow) {
         self.ml_lf.clear();
         if !self.simd_on || !self.vec_prog {
@@ -11891,9 +10622,6 @@ extend CEmit {
         for _ in 0..nl {
             self.ml_lf.push(lf_none());
         }
-        // Per local: its operand reads (`cnt`), those met below (`seen`; a read only `cnt` counts
-        // disqualifies it), its definition's block and index (`dblk`, `dk`), and `bad`: a read the
-        // definition does not dominate or behind a projection, a reference, a call's destination.
         let mut cnt = self.uget();
         let mut seen = self.uget();
         let mut bad = self.uget();
@@ -11974,7 +10702,6 @@ extend CEmit {
                 CEmit::lf_read(b, cf, b.oper_arg((t.args_start + j) as usize), bu, k, &mut seen, &mut bad, &dblk, &dk);
             }
         }
-        // The candidates by definition: a round settles one more link of an operator or copy chain.
         let ret = b.returns as usize;
         for _ in 0..64 {
             let mut grew = false;
@@ -11986,7 +10713,6 @@ extend CEmit {
                 ) {
                     continue;
                 }
-                // A comparison one `choose` reads is `lane_only`'s.
                 if self.ml_ch[l] != ir::IR_NONE && b.rvalue(b.stmt(d).rvalue).kind == ir::RV_SIMD {
                     continue;
                 }
@@ -12000,8 +10726,6 @@ extend CEmit {
                 break;
             }
         }
-        // Then keep those a `choose`, operator or copy reads as lanes, and whose operands stay lanes:
-        // a round drops at least one local, at most 64 rounds, else none stays.
         let mut settled = false;
         for _ in 0..64 {
             for l in 0..nl {
@@ -12027,7 +10751,6 @@ extend CEmit {
                 if p.proj_len != 0 || self.ml_lf[p.base as usize].state == LF_NONE || self.ml_def[p.base as usize] != i as u32 {
                     continue;
                 }
-                // An operator's or copy's operands (a comparison's are vectors).
                 for j in 0..pick(rv.kind == ir::RV_SIMD, 0u32, pick(rv.kind == ir::RV_BINARY, 2u32, 1u32)) {
                     let x = lf_local(b, pick(j == 0, rv.a, rv.b));
                     if x != ir::IR_NONE {
@@ -12063,8 +10786,6 @@ extend CEmit {
                 self.lf_keep_bits(l);
             }
         }
-        // A local sharing such a local's C variable (`sx_coal`) reads its bits; so does a copy keeping
-        // bits (it emits as a copy), up its chain of copies.
         for l in 0..nl {
             let c = (*self.sx_coal.at(l)) as usize;
             if c != l && self.ml_lf[l].state == LF_NONE && self.ml_lf[c].state == LF_LANES {
@@ -12098,7 +10819,6 @@ extend CEmit {
             } else {
                 self.ml_chunks.set(l, self.ml_lf[l].pl.chunks as u32);
             }
-            // Its definition writes lanes: a value it keeps declares up front.
             self.sx_inline.set(l, ir::IR_NONE);
             self.sx_fuse.set(l, false);
         }
@@ -12110,14 +10830,11 @@ extend CEmit {
         self.uput(lane);
     }
 
-    // Lane-mask local `l` keeps its bits too (LF_BITS).
     const fn lf_keep_bits(self: &mut Self, l: usize) {
         let f = self.ml_lf[l];
         self.ml_lf.set(l, LfMask { state: LF_BITS, u: f.u, n: f.n, pl: f.pl });
     }
 
-    // Mask operator `rv` into lane-mask local `s.place` (`ml_lf`): its entry over its operands' lane
-    // masks, then its bits when it keeps them.
     fn emit_lf_op(self: &mut Self, o: &mut String, b: &ir::CoreBody, s: &ir::Statement, rv: &ir::Rvalue) bool {
         let l = b.place(s.place).base;
         let f = self.ml_lf[l as usize];
@@ -12136,8 +10853,6 @@ extend CEmit {
         return ok && self.lf_bits(o, b, s.place);
     }
 
-    // The bits of lane-mask local `p` (whole) after its definition, when it keeps them (LF_BITS):
-    // each chunk's lane bits shifted into place.
     fn lf_bits(self: &mut Self, o: &mut String, b: &ir::CoreBody, p: ir::PlaceId) bool {
         let l = b.place(p).base;
         if self.ml_lf.len() == 0 || b.place(p).proj_len != 0 || self.ml_lf[l as usize].state != LF_BITS {
@@ -12158,9 +10873,6 @@ extend CEmit {
         return ok;
     }
 
-    // Whether comparison result `l` lives in lane-mask temporaries (`__sc_ml<l>_<k>`): its one read
-    // is a `choose` (`lane_only`) whose plan takes them chunk for chunk. Its variable then holds
-    // nothing, so it is not declared, nor the copy the `choose` reads it through.
     fn ml_lanes(self: &mut Self, b: &ir::CoreBody, l: u32, to: &mut BuiltinType) bool {
         if !self.simd_on {
             return false;
@@ -12181,7 +10893,6 @@ extend CEmit {
         let mut n: i64 = 0;
         let mut bt = BuiltinType::BT_VOID;
         let _ = self.vec_ty(b, b.operand(b.oper_arg(rv.a as usize)).ty, &mut n, &mut bt);
-        // A comparison into mask bits (AVX-512) writes the mask itself, as `vec_plan_of` plans it.
         if self.vplan_quiet(ir::OP_SIMD + rv.c as u32, bt, BuiltinType::BT_BOOL, n).form != sp::PF_SCALAR {
             return false;
         }
@@ -12208,16 +10919,12 @@ extend CEmit {
         if *to == u {
             return cp.form == pl.form && cp.chunk_lanes == pl.chunk_lanes;
         }
-        // A `choose` of narrower lanes takes the lane masks narrowed to its chunks.
         let mut vp = vplan_none();
         let mut cl: u64 = 0;
         let mut ch: u64 = 0;
         return lane_bytes(*to) < lane_bytes(u) && self.narrow_plan(u, *to, &pl, &mut vp, &mut cl, &mut ch) && cl == cp.chunk_lanes && ch == cp.chunks;
     }
 
-    // The steps that narrow lane masks of `from` over the chunks of plan `pl` to lanes of `to` (into
-    // `vp`), each the truncating cast entry over a pair of chunks into one, else over one chunk; the
-    // final chunk lanes in `cl` and chunk count in `ch`. False when a step has no entry.
     const fn narrow_plan(
         self: &Self,
         from: BuiltinType,
@@ -12232,13 +10939,11 @@ extend CEmit {
         vp.nsteps = 0;
         vp.npairs = 0;
         let mut t = from;
-        // Each step halves the lane width: three at most (8 bytes to 1).
         for s in 0..3u32 {
             if lane_bytes(t) == lane_bytes(to) {
                 break;
             }
             let h = mask_bt_of(lane_bytes(t) / 2);
-            // A pair step's operand is two 16-byte chunks (`Mangler::vec_def`'s `c`).
             let pe = pick(*ch % 2 == 0 && *cl * lane_bytes(t) == 16, self.ventry(ir::OP_CAST, t, h, *cl * 2), -1);
             let e = pick(pe >= 0, pe, self.ventry(ir::OP_CAST, t, h, *cl));
             if e < 0 {
@@ -12256,9 +10961,6 @@ extend CEmit {
         return lane_bytes(t) == lane_bytes(to);
     }
 
-    // Whether comparison result `l` (`n` lanes) reaches only one test, `x != 0` or `x == 0` (`any`,
-    // Follow whole copies and at most one cast to u64 from mask local `l` (`stop_pop` stops at
-    // `ML_POP`, else stops at `RV_BINARY`). Returns `(local, use_stmt, saw_cast)`, or `IR_NONE`.
     fn mask_walk(self: &mut Self, b: &ir::CoreBody, l: u32, stop_pop: bool) (u32, u32, bool) {
         let _ = self.lane_only(b, l);
         let mut x = l;
@@ -12287,9 +10989,6 @@ extend CEmit {
         return (ir::IR_NONE, ir::IR_NONE, false);
     }
 
-    // `none`) or, with `all`, `x == ` or `x != ` the `n` low bits (`all`, `!all`), of its cast to u64,
-    // through whole copies: each local of the chain defined once and read once. The comparison may
-    // then write any value the test reads the same: 1 or 0 for `any`, the `n` bits or 0 for `all`.
     fn mask_red(self: &mut Self, b: &ir::CoreBody, l: u32, n: i64, all: &mut bool) bool {
         let (x, u, cast) = self.mask_walk(b, l, false);
         if x == ir::IR_NONE || !cast {
@@ -12307,15 +11006,10 @@ extend CEmit {
         return v == 0 || v == ~0u64 >> (64 - n) as u64;
     }
 
-    // The argument local of the one `sc_popcount64` call (`count`) that comparison result `l` reaches,
-    // through whole copies and one cast to u64, each local of the chain defined once and read once;
-    // IR_NONE otherwise. The comparison may then write its lane count, and the call pass it through.
     fn mask_count(self: &mut Self, b: &ir::CoreBody, l: u32) u32 {
         return self.mask_walk(b, l, true).0;
     }
 
-    // The count plan of comparison result `l` (`mask_count`): its lane-mask plan, the wrapping `+`
-    // entry over its chunks (when several) and the `reduce_add` entry. False when one is missing.
     fn count_plan(self: &mut Self, b: &ir::CoreBody, l: u32, vp: &mut VPlan) bool {
         let d = self.ml_def[l as usize];
         let rv = b.rvalue(b.stmt(d).rvalue);
@@ -12334,11 +11028,6 @@ extend CEmit {
         return vp.pl.form != sp::PF_SCALAR && vp.cred >= 0 && (vp.pl.chunks == 1 || vp.cadd >= 0);
     }
 
-    // How comparison result `l` gives `count` its lane count: its bits for the population count
-    // (CK_BITS); the entries' lane masks summed (CK_FOLD, `count_plan`) on aarch64, whose Neon has no
-    // lane-bits instruction, or over several chunks (one chunk's bits, as wasm's `bitmask`, are
-    // shorter); without a plan, the lane loop's sum (CK_SUM). Not CK_BITS only when `count` alone
-    // reads it (`mask_count`).
     fn count_kind(self: &mut Self, b: &ir::CoreBody, l: u32) u8 {
         if self.mask_count(b, l) == ir::IR_NONE {
             return CK_BITS;
@@ -12351,8 +11040,6 @@ extend CEmit {
         return pick(fold && (self.isa().mask_fold || vp.pl.chunks > 1), CK_FOLD, CK_BITS);
     }
 
-    // Whether call `t` is the `sc_popcount64` of a comparison's `count` that the comparison already
-    // counted (`mask_count`, `count_plan`): the call then only converts its argument.
     fn counted_call(self: &mut Self, b: &ir::CoreBody, t: &ir::Terminator) bool {
         if !self.popcount_call(t) {
             return false;
@@ -12364,7 +11051,6 @@ extend CEmit {
         let a = b.place(x.data).base;
         let _ = self.lane_only(b, a);
         let mut y = a;
-        // Back through the copies and the cast to the comparison: ten steps at most, as `mask_count`.
         for _ in 0..10 {
             let d = self.ml_def[y as usize];
             if d >= ir::IR_NONE - 1 {
@@ -12383,7 +11069,6 @@ extend CEmit {
         return false;
     }
 
-    // Whether `t` calls core's `sc_popcount64` with one argument.
     const fn popcount_call(self: &Self, t: &ir::Terminator) bool {
         if t.kind != ir::TM_CALL || t.args_len != 1 || t.callee.node == NODE_NONE || t.callee.module != self.p().core_module {
             return false;
@@ -12397,8 +11082,6 @@ extend CEmit {
         return self.p().modules.at(t.callee.module as usize).source.as_str().slice(sp.start as usize, sp.end as usize) == "sc_popcount64";
     }
 
-    // The value of operand `opid`: an integer constant, or a single-use temporary (`sx_inline`) of
-    // an unsigned type computing one with `~`, `+`, `-`, `<<`, `>>` or a cast, in its type's width.
     fn const_u64(self: &Self, b: &ir::CoreBody, opid: ir::OperandId, out: &mut u64, depth: u32) bool {
         let op = b.operand(opid);
         if op.kind == ir::OP_CONST {
@@ -12443,9 +11126,6 @@ extend CEmit {
         return true;
     }
 
-    // One lane loop of `emit_vec_lanes` over template `t`, its result lanes in `d`. `pre` computes
-    // the lanes of merged operands first (`vec_fusion`); operand `j` with `fz[j]` reads the lane
-    // `sp[j]` names, another vector operand its storage lane.
     fn vec_loop(
         self: &Self,
         o: &mut String,
@@ -12461,10 +11141,6 @@ extend CEmit {
         pre: str,
         fz: &[bool; 3],
     ) {
-        // A loop of 8 lanes or more that updates an operand in place (an accumulator) with more than an
-        // operator on its lanes unrolls by eight at most (`__SC_LANES`): the accumulators stay in
-        // memory, not in a register per lane (a JIT such as wasmtime's spills them). Another unrolls
-        // whole, so one that packs or reads mask bits has constant shifts.
         let bits = mask || c == ir::SIMD_CHOOSE && !fz[0];
         let acc = lanes[0] && !fz[0] && sp[0].as_str() == d || lanes[1] && !fz[1] && sp[1].as_str() == d;
         let work = fz[0] || fz[1] || fz[2] || t.len() > 40;
@@ -12474,13 +11150,11 @@ extend CEmit {
             n,
             pre,
         );
-        // Each vector operand's lane in a local: one read, and no self-comparison when two operands
-        // are one variable.
         let mut a: [String; 3] = [String::new(), String::new(), String::new()];
         let lnames: [str; 3] = ["a", "b", "c"];
         for j in 0..3usize {
             if lanes[j] && fz[j] {
-                a[j].push_string(&sp[j]); // a merged operand's lane, already in a local
+                a[j].push_string(&sp[j]);
             } else if lanes[j] {
                 let ty = lane_c(pick(j == 1 && c == ir::SIMD_CAST_CHANGED, rbt, bt));
                 o.format_into("{} __sc_{} = {}.l[__sc_i]; ", ty, lnames[j], sp[j].as_str());
@@ -12490,17 +11164,13 @@ extend CEmit {
             }
         }
         let dx = format("{}{}", d, pick(mask, "", ".l[__sc_i]"));
-        // A `choose` of a merged comparison reads the lane's truth, not its bit.
         let ct = pick(c == ir::SIMD_CHOOSE && fz[0], "$d = $a ? $b : $c;", t);
         self.tpl_expand(o, ct, &dx, &a, bt, rbt);
         o.push_str(" }\n");
     }
 
-    // Template `t` of a lane operation over lanes of `bt` (result lanes `rbt`) with `$d` spelled `dx`
-    // and operands `$a`, `$b`, `$c` spelled `a`.
     fn tpl_expand(self: &Self, o: &mut String, t: str, dx: str, a: &[String; 3], bt: BuiltinType, rbt: BuiltinType) {
         let w = self.int_bits(bt);
-        // The integer side of a conversion between a float and an integer: its exact float range.
         let ib = pick(bt == BuiltinType::BT_F32 || bt == BuiltinType::BT_F64, rbt, bt);
         let iw = self.int_bits(ib) - pick(int_signed(ib), 1i64, 0i64);
         let mut i: usize = 0;
@@ -12552,8 +11222,6 @@ extend CEmit {
         }
     }
 
-    // `[T; N]` to `Simd<T, N>` or back (`CAST_SIMD_ARRAY`): the vector's compound literal for an
-    // array literal or repeat (`vec_literals`), else a lane loop, as C assigns no array.
     fn emit_vec_cast_store(self: &mut Self, o: &mut String, b: &ir::CoreBody, s: &ir::Statement, rv: &ir::Rvalue) bool {
         let to_vec = self.rty_y(b, rv.target).kind == TypeKind::TYPE_SIMD;
         let x = b.operand(rv.a);
@@ -12605,10 +11273,6 @@ extend CEmit {
         return ok;
     }
 
-    // `memcpy(&dst, src, sizeof(T[n]));` for fixed-array place `src`. The source is spelled without
-    // `&` and sized by its type, not by `sizeof(src)`: an array parameter is a pointer in C. The
-    // type is the source's: a designated literal's temp holds only the spelled elements, and the
-    // caller zero-fills the rest of `dst`.
     fn emit_array_copy(self: &mut Self, o: &mut String, b: &ir::CoreBody, dst: &String, src: ir::PlaceId) bool {
         o.push_str("  memcpy(&");
         o.push_string(dst);
@@ -12624,8 +11288,6 @@ extend CEmit {
         return ok;
     }
 
-    // `[v; N]` with a small constant count unrolls to element stores (the count operand id rides
-    // rv.b); larger repeats stay unfrozen.
     fn emit_repeat_stores(self: &mut Self, o: &mut String, b: &ir::CoreBody, s: &ir::Statement, rv: &ir::Rvalue) bool {
         let cnt = b.operand(rv.b);
         let mut cv: i64 = 0 - 1;
@@ -12636,8 +11298,6 @@ extend CEmit {
             }
         }
         if cv < 0 {
-            // A symbolic count (a named const or const-generic): the DESTINATION's array length
-            // IS the count by typing.
             let nR = self.arr_n(b, b.place(s.place).ty);
             if nR > 0 {
                 cv = nR;
@@ -12649,7 +11309,6 @@ extend CEmit {
         let mut base = self.sget();
         let mut el = self.sget();
         let mut ok = self.emit_place(b, s.place, &mut base);
-        // C cannot assign an array: an array element (`[[v; M]; N]`) is copied into each slot.
         let eop = b.operand(rv.a);
         if (eop.kind == ir::OP_COPY || eop.kind == ir::OP_MOVE) && self.arr_n(b, b.place(eop.data).ty) > 0 {
             let lim = if cv <= 16 {
@@ -12706,7 +11365,6 @@ extend CEmit {
         return ok;
     }
 
-    // Step `(rm, rt)` through up to 4 pointer/reference levels while the pointee resolves; returns the
     fn peel_refs_in(self: &Self, rm: &mut ModuleId, rt: &mut TypeId, fallback: bool) u32 {
         let mut levels: u32 = 0;
         while levels < 4 {
@@ -12729,15 +11387,10 @@ extend CEmit {
         return levels;
     }
 
-    // levels peeled.
     fn peel_refs(self: &Self, rm: &mut ModuleId, rt: &mut TypeId) u32 {
         return self.peel_refs_in(rm, rt, false);
     }
 
-    // Peel pointer/reference indirection of the resolved type `(rm, rt)` ahead of a member access,
-    // leaving it at the aggregate. Returns true when at least one level was peeled, so the caller
-    // spells the final access with `->` (which folds in that last dereference); the outer levels
-    // wrap as `(*..)`. False -> a direct value member spelled with `.`.
     fn place_field_arrow(self: &Self, rm: &mut ModuleId, rt: &mut TypeId, dst: &mut String, mk: usize) bool {
         let levels = self.peel_refs_in(rm, rt, true);
         if levels == 0 {
@@ -12750,8 +11403,6 @@ extend CEmit {
         return true;
     }
 
-    // True when local `l` spells as its own declared C local (not a forwarded call, a static, or
-    // a captured-environment member).
     const fn plain_local(self: &Self, b: &ir::CoreBody, l: u32) bool {
         return !*self.sx_call_fwd.at(l as usize) && b.local(l).storage != ir::LS_STATIC_REF && !(self.cap_on && l >= self.cap_base && l as usize < self.cap_base as usize + self.cap_off.len());
     }
@@ -12760,15 +11411,12 @@ extend CEmit {
         return self.emit_place_lim(b, pid, b.place(pid).proj_len, dst);
     }
 
-    // Local `l`'s forwarded call text (see sx_call_fwd).
     fn call_str_spell(self: &Self, l: u32, dst: &mut String) {
         let off = self.sx_cs_off[l as usize] as usize;
         let ln = self.sx_cs_len[l as usize] as usize;
         dst.push_str(self.sx_cs_pool.as_str().slice(off, off + ln));
     }
 
-    // The base spelling of local `base` straight into `dst`: forwarded-call parens, static/const
-    // symbols (with the demand-time stub record), captured-env members, or the local's C name.
     fn emit_place_base(self: &mut Self, b: &ir::CoreBody, base: u32, dst: &mut String) bool {
         let d0 = dst.len();
         if *self.sx_call_fwd.at(base as usize) {
@@ -12778,14 +11426,11 @@ extend CEmit {
             dst.push_str(")");
         } else if b.local(base).storage == ir::LS_STATIC_REF {
             let item = b.local(base).item;
-            // Its `extern` declaration names an incomplete type; a value use needs the definition.
             self.mg.need_ty(b.module, b.local(base).ty);
-            // A CONST-GENERIC parameter bound by the active instantiation is a literal, not a symbol.
             let mut cv8: i64 = 0;
             let mut bt8 = BuiltinType::BT_COUNT;
             let folded = self.mg.fold_param(item.module, item.node, &mut cv8, &mut bt8);
             if folded {
-                // i64::MIN has no C literal, and a u64 argument above i64::MAX is stored negative.
                 if bt_is_unsigned(bt8) && cv8 < 0 {
                     dst.push_u64(cv8 as u64);
                     dst.push_str("ULL");
@@ -12800,10 +11445,7 @@ extend CEmit {
             }
             if self.collect_demand && !folded {
                 let h = self.stat_key(fnv(dst.as_str().slice(d0, dst.len())), item);
-                if self.mg.is_zst(b.module, b.local(base).ty) {
-                    // Zero-sized const/static: no stub and no definition entry queue (value reads
-                    // are erased; an address binds to the sentinel before this spelling is reached).
-                } else {
+                if self.mg.is_zst(b.module, b.local(base).ty) {} else {
                     let fresh = !self.stat_seen.contains(&h);
                     if self.mg.rec_on && self.mg.rec_dup_once(h ^ 8) {
                         let mut ev = mbe::RecEv::blank(mbe::RK_STAT);
@@ -12828,7 +11470,6 @@ extend CEmit {
                 }
             }
             if !folded && self.is_tls(item) {
-                // A thread-local is reached through its accessor (`tls_accessor`).
                 dst.insert_str(d0, "(*");
                 dst.push_str("__tls())");
             }
@@ -12845,26 +11486,18 @@ extend CEmit {
         return true;
     }
 
-    // Emit a place applying only its first `lim` projections. `&*p` collapses to `p` by emitting the
-    // dereferenced place with its trailing deref dropped (lim = proj_len - 1), which the address-of
-    // rvalue then spells without the `&`.
     fn emit_place_lim(self: &mut Self, b: &ir::CoreBody, pid: ir::PlaceId, lim: u32, dst: &mut String) bool {
         let pl = b.place(pid);
-        // A folded address local (`fold_addresses`): its dereference is the place it addresses.
         let fa = self.folded_address(b, pl.base);
         if lim == 0 {
             if fa != ir::IR_NONE {
-                // The address itself (`&*p`'s `p`).
                 dst.push_str("(");
                 let oka = self.emit_rvalue(b, *self.sx_inline.at((*self.sx_coal.at(pl.base as usize)) as usize), dst);
                 dst.push_str(")");
                 return oka;
             }
-            // No projections, no wraps: the base spells straight into the destination.
             return self.emit_place_base(b, pl.base, dst);
         }
-        // Wraps (`(*..)`, `(&..)`) insert their opener at `mk`: the place text so far is the tail
-        // of the destination, short enough to shift.
         let mk = dst.len();
         let mut i0: u32 = 0;
         let mut pre = b.local(pl.base).ty;
@@ -12878,15 +11511,13 @@ extend CEmit {
             return false;
         }
         let mut ok = true;
-        let mut pend_arrow = false; // a deferred deref whose member access folds it into `->`
+        let mut pend_arrow = false;
         for i in i0..lim {
             if !ok {
                 break;
             }
             let pj = b.proj(pl.proj_start + i);
             if pj.kind == ir::PJ_DEREF {
-                // `(*p).f` reads worse than `p->f`: when this deref feeds directly into a member
-                // access, defer it so the field/downcast spells the arrow instead of wrapping `(*..)`.
                 let nxt = if i + 1 < lim {
                     b.proj(pl.proj_start + i + 1).kind
                 } else {
@@ -12899,7 +11530,6 @@ extend CEmit {
                     dst.insert_str(mk, "(*");
                     dst.push_str(")");
                     if self.mg.ptr_wraps(b.module, pj.ty) {
-                        // The pointer names the array's wrapper struct (`Mangler::ptr_wraps`).
                         dst.push_str(".e");
                     }
                 }
@@ -12912,8 +11542,6 @@ extend CEmit {
                 if !arrow {
                     arrow = self.place_field_arrow(&mut fm, &mut ft, dst, mk);
                 }
-                // A member access needs the complete aggregate: a declared local's declaration
-                // and an enclosing member's definition already give it, everything else records it.
                 if arrow || i == 0 && !self.plain_local(b, pl.base) {
                     self.mg.need_ty(fm, ft);
                 }
@@ -12922,7 +11550,6 @@ extend CEmit {
                     dst.push_str("payload.");
                 }
                 if pj.sub == NODE_NONE {
-                    // Positional payload/tuple member: the emitted C names it `_<index>`.
                     dst.push_str("_");
                     dst.push_u64(pj.data);
                 } else {
@@ -12936,8 +11563,6 @@ extend CEmit {
                     }
                 }
             } else if pj.kind == ir::PJ_INDEX_CONST || pj.kind == ir::PJ_INDEX_OP {
-                // Container instances index through their storage member: Array wraps a C array
-                // in `data`, Vector/Slice/SliceMut hold a `ptr`; indexing auto-derefs references.
                 let mut rm2 = b.module;
                 let mut rt2 = pre;
                 self.rty(b, pre, &mut rm2, &mut rt2);
@@ -12945,7 +11570,6 @@ extend CEmit {
                 while g2 < 4 {
                     let py2 = *self.p().module_ast_const(rm2).type_at(rt2);
                     if py2.kind == TypeKind::TYPE_POINTER {
-                        // Raw pointers ARE element storage: C subscripts them directly.
                         break;
                     }
                     if py2.kind != TypeKind::TYPE_REFERENCE {
@@ -12973,7 +11597,6 @@ extend CEmit {
                         );
                     }
                     if !hop {
-                        // Raw pointer arithmetic subscripts the pointer itself.
                         break;
                     }
                     dst.insert_str(mk, "(*");
@@ -12982,11 +11605,8 @@ extend CEmit {
                     rt2 = nt2;
                     g2 += 1;
                 }
-                // Subscripting scales by the complete element type.
                 self.mg.need_ty(b.module, pj.ty);
                 if self.mg.is_zst(rm2, rt2) && !self.mg.is_zst(b.module, pj.ty) {
-                    // A zero-length array has no storage: the subscript (never executed, the bounds
-                    // check fails first) addresses its element type at the sentinel.
                     dst.truncate(mk);
                     dst.push_str("((");
                     ok = self.ty_c(b.module, pj.ty, "*", dst);
@@ -13002,9 +11622,7 @@ extend CEmit {
                     pre = pj.ty;
                     continue;
                 }
-                // Checks are explicit Core IR operations (IN_BOUNDS); the emitter only addresses.
                 let a2 = self.p().module_ast_const(rm2);
-                // Pointer storage (a raw pointer, `.ptr`) of arrays names their wrapper struct.
                 let mut wrapped = a2.type_at(rt2).kind == TypeKind::TYPE_POINTER;
                 if a2.type_at(rt2).kind == TypeKind::TYPE_INSTANCE {
                     let it2 = *a2.instance(a2.type_at(rt2).as_data.inst);
@@ -13014,7 +11632,6 @@ extend CEmit {
                 } else if self.is_str_ty(rm2, rt2) {
                     dst.push_str(".ptr");
                 } else if a2.type_at(rt2).kind == TypeKind::TYPE_SIMD {
-                    // `((T *)&v)[i]`: a lane of a register-sized vector has no address of its own.
                     let mut pre = String::from_str("((");
                     ok = self.ty_c(b.module, pj.ty, "*", &mut pre);
                     pre.push_str(")&");
@@ -13069,8 +11686,6 @@ extend CEmit {
         return self.emit_const(b, op.data, dst);
     }
 
-    // Resolve a binary operand's VALUE type, peeling one reference (operator position auto-derefs;
-    // the C operand is then a pointer). True = a reference was peeled.
     fn bin_op_ty(self: &mut Self, b: &ir::CoreBody, opid: ir::OperandId, rm: &mut ModuleId, rt: &mut TypeId) bool {
         let op = b.operand(opid);
         *rm = b.module;
@@ -13100,15 +11715,6 @@ extend CEmit {
         return self.emit_operand(b, opid, dst);
     }
 
-    // The function that computes scalar binary `rv` where the C operator lacks the language's meaning,
-    // or "". A float `%` is `fmod`/`fmodf` (the sign of the dividend, as the language defines it). An
-    // integer operation returns its super_rt.h helper `__sc_<op>_<bt>` and sets `bt`: `+ - *` (overflow
-    // traps or wraps by build), signed `<<` (C leaves shifting into the sign undefined), narrow
-    // unsigned `<<` (C computes it in int, the helper truncates), and `/ % >>` and wide unsigned `<<`
-    // unless a constant right operand rules their trap out (a nonzero divisor other than a signed -1, a
-    // count below the width).
-    // The total-order key function of comparison `rv` of a type parameter's values (`ir::generic_cmp`)
-    // that are floats (`rm`, `rt`: their type in the instance), else "".
     fn total_key_fn(self: &Self, rv: &ir::Rvalue, rm: ModuleId, rt: TypeId) str<'static> {
         if !ir::generic_cmp(rv) {
             return "";
@@ -13138,8 +11744,6 @@ extend CEmit {
         }
         *bt = y.builtin();
         if t != tt::TokenType::LeftShift && t != tt::TokenType::RightShift && t != tt::TokenType::LeftShiftEqual && t != tt::TokenType::RightShiftEqual {
-            // An operand the checker widened (`i32 * i64`) computes at the result's width: a shift
-            // keeps its left operand's type, every other scalar operator has the result's.
             let ty = self.rty_y(b, rv.target);
             if ty.kind == TypeKind::TYPE_BUILTIN {
                 *bt = ty.builtin();
@@ -13168,8 +11772,6 @@ extend CEmit {
         }
         let ro = b.operand(rv.b);
         if ro.kind == ir::OP_CONST {
-            // The exact value (`val` holds only a plain decimal spelling): a hex `0x40` shift count
-            // must reach the checked helper.
             let c = b.constant(ro.data);
             let mut v: i64 = 0;
             if c.kind == ir::CK_INT && c.int_value(self.const_src(b, &c), &mut v) {
@@ -13185,7 +11787,6 @@ extend CEmit {
         return op;
     }
 
-    // The width in bits of integer builtin `bt` on the target.
     const fn int_bits(self: &Self, bt: BuiltinType) i64 {
         return switch bt {
             BT_I8 | BT_U8 => 8,
@@ -13196,8 +11797,6 @@ extend CEmit {
         };
     }
 
-    // Set `s` to every value of integer builtin `bt` and its C type after integer promotion (a type
-    // narrower than `int` promotes to `int`); false when `bt` is no integer. `char` is unsigned.
     const fn cmp_side_ty(self: &Self, bt: BuiltinType, s: &mut CmpSide) bool {
         let uns = bt_is_unsigned(bt) || bt == BuiltinType::BT_CHAR;
         if !uns && !int_signed(bt) {
@@ -13218,8 +11817,6 @@ extend CEmit {
                 (1i64 << w) - 1
             };
         } else if w == 64 {
-            // Spelled without i64::MIN/MAX: the released compiler that bootstraps this source has no
-            // builtin limits.
             s.hi = 0x7FFFFFFFFFFFFFFF;
             s.lo = 0 - s.hi - 1;
         } else {
@@ -13235,10 +11832,6 @@ extend CEmit {
         return true;
     }
 
-    // Integer comparison operand `opid` as C reads it (CmpSide); false when it is no integer. A
-    // constant spelling (a literal, a bound const-generic parameter, an inlined copy of either) has
-    // one value in the C type of its spelling. Any other operand ranges over its type, seen through
-    // inlined copies and value-preserving numeric casts, as the C compiler sees through them.
     fn cmp_side(self: &mut Self, b: &ir::CoreBody, opid: ir::OperandId, s: &mut CmpSide) bool {
         let op = b.operand(opid);
         if op.kind == ir::OP_CONST {
@@ -13246,8 +11839,6 @@ extend CEmit {
             if c.kind != ir::CK_INT || c.ty != TYPE_NONE && self.rty_y(b, c.ty).kind != TypeKind::TYPE_BUILTIN {
                 return false;
             }
-            // The spelling of emit_int: `(char)` below int, a parenthesized long long MIN, or the
-            // suffix of int_suffix.
             let bt = self.int_builtin(b, c.ty);
             let uns = bt_is_unsigned(bt) || bt == BuiltinType::BT_CHAR;
             if bt != BuiltinType::BT_VOID && !uns && !int_signed(bt) {
@@ -13275,8 +11866,6 @@ extend CEmit {
                     return self.cmp_side(b, rv.a, s);
                 }
                 if rv.kind == ir::RV_UNARY && (rv.b as u8) as tt::TokenType == tt::TokenType::Tilde {
-                    // `~c` at a type C computes it at (`~0usize` is `~0ULL`); a narrow unsigned `~`
-                    // spells a helper call.
                     let ub = self.int_builtin(b, b.operand(rv.a).ty);
                     let spelled = int_signed(ub) || bt_is_unsigned(ub) && self.int_bits(ub) >= 32;
                     if spelled && self.cmp_side(b, rv.a, s) && s.konst {
@@ -13306,8 +11895,6 @@ extend CEmit {
                         return true;
                     }
                     if src.konst {
-                        // C converts a constant to the target type: its value modulo 2^width, read
-                        // in the target's signedness.
                         let w = if tb == BuiltinType::BT_CHAR {
                             8
                         } else {
@@ -13322,9 +11909,6 @@ extend CEmit {
                     return true;
                 }
                 if rv.kind == ir::RV_BINARY {
-                    // A C operator over two constants (`~0ULL >> 1`) is a constant too. arith_fn
-                    // spells `+`, `-`, `*` and every division or shift C could leave undefined as a
-                    // helper call instead.
                     let mut ab = BuiltinType::BT_VOID;
                     let mut l = *s;
                     let mut r = *s;
@@ -13353,10 +11937,6 @@ extend CEmit {
         return y.kind == TypeKind::TYPE_BUILTIN && self.cmp_side_ty(y.builtin(), s);
     }
 
-    // The result of integer comparison `rv` when the range of one operand's C type decides it
-    // against the other, a constant (`u < 0` is false, `i8 >= -128` is true): 1 or 0, else -1. `x`
-    // receives the other operand. Folds only where C compares exact values (no negative value
-    // converts to an unsigned common type), so the result is the one C computes.
     fn cmp_fold(self: &mut Self, b: &ir::CoreBody, rv: &ir::Rvalue, x: &mut ir::OperandId) i32 {
         let mut t = rv.c as tt::TokenType;
         if t != tt::TokenType::LessThan && t != tt::TokenType::LessThanEqual && t != tt::TokenType::GreaterThan && t != tt::TokenType::GreaterThanEqual && t != tt::TokenType::EqualEqual && t != tt::TokenType::BangEqual {
@@ -13369,8 +11949,6 @@ extend CEmit {
         }
         *x = rv.a;
         if !xs.konst && !cs.konst {
-            // One integer read on both sides (an inlined call that passes one value for two parameters):
-            // C would compare the variable with itself.
             let ra = self.read_root(b, rv.a);
             if ra == ir::IR_NONE || ra != self.read_root(b, rv.b) {
                 return -1;
@@ -13384,7 +11962,6 @@ extend CEmit {
             return -1;
         }
         if xs.konst {
-            // `c op x` is `x op' c` with the operands swapped.
             let tmp = xs;
             xs = cs;
             cs = tmp;
@@ -13419,11 +11996,8 @@ extend CEmit {
         };
     }
 
-    // The local whose whole value operand `opid` reads, seen through inlined copies; IR_NONE for any other
-    // operand.
     const fn read_root(self: &Self, b: &ir::CoreBody, opid: ir::OperandId) u32 {
         let mut o = opid;
-        // Each step follows one inlined copy to an earlier definition; the locals bound the chain.
         for _ in 0..b.locals_len() + 1 {
             let op = b.operand(o);
             if op.kind != ir::OP_COPY && op.kind != ir::OP_MOVE {
@@ -13442,8 +12016,6 @@ extend CEmit {
         return ir::IR_NONE;
     }
 
-    // Spell comparison result `r` for operand `x`, still evaluated (it names the reads C would
-    // otherwise report unused): `((void)(x), true)`.
     fn emit_cmp_const(self: &mut Self, b: &ir::CoreBody, x: ir::OperandId, r: bool, dst: &mut String) bool {
         dst.push_str("((void)(");
         let ok = self.emit_operand(b, x, dst);
@@ -13451,8 +12023,6 @@ extend CEmit {
         return ok;
     }
 
-    // The source a constant's span indexes: an inlined constant's (item marks it) foreign module, else
-    // the body's module.
     const fn const_src<'a>(self: &Self, b: &ir::CoreBody, c: &ir::Constant) str<'a> {
         let m = if c.item.node != NODE_NONE {
             c.item.module
@@ -13468,9 +12038,7 @@ extend CEmit {
             if c.kind == ir::CK_INT && c.ty != TYPE_NONE {
                 let kz = self.rty_y(b, c.ty).kind;
                 if kz == TypeKind::TYPE_STRUCT || kz == TypeKind::TYPE_INSTANCE {
-                    // An integer constant carrying an aggregate type is the zeroed value.
                     if self.erased(b, c.ty) {
-                        // Erased destinations suppress the store.
                         return self.fail("zst-zero");
                     }
                     dst.push_str("(");
@@ -13484,7 +12052,6 @@ extend CEmit {
             return self.emit_int(b, &c, dst);
         }
         if c.kind == ir::CK_FLOAT {
-            // An inlined constant spans a FOREIGN module's source (item marks it, the CK_STR convention).
             let srcf = self.const_src(b, &c);
             push_c_float_lit(srcf.slice(c.raw.start as usize, c.raw.end as usize), self.is_f32(b, c.ty), dst);
             return true;
@@ -13504,7 +12071,6 @@ extend CEmit {
                 return self.assoc_const_ref(b, &c, dst);
             }
             if self.collect_demand {
-                // An extern function named as a value needs its declaration as a call does.
                 self.collect_extern_proto(c.item);
             }
             return self.callee_sym(
@@ -13520,12 +12086,8 @@ extend CEmit {
             );
         }
         if c.kind == ir::CK_WIDE {
-            // the frozen wide-int shape: `((T){ .bits = { .limbs = { 0x..ULL, ... } } })`.
             let a0 = self.p().module_ast_const(b.module);
             let w = *a0.wide_lits.at(c.val as usize);
-            // The CONTEXTUAL type wins (`let mx: i128 = <lit>` spells Int__128, not the default),
-            // but only when it resolves to a big-int instance (operand-position literals type
-            // as the SCALAR the checker later widens).
             let mut ct = w.ty;
             if c.ty != TYPE_NONE {
                 if self.rty_y(b, c.ty).kind == TypeKind::TYPE_INSTANCE {
@@ -13557,19 +12119,14 @@ extend CEmit {
         return self.fail("constant");
     }
 
-    // A string constant spelled for its typed context. `lit` (pooled scratch: it spells twice, as
-    // the data and inside `sizeof`) holds the C string literal of its bytes, or past STR_LIT_MAX
-    // bytes the name of the body-scope static array holding them (long_lit).
     fn emit_str_const(self: &mut Self, b: &ir::CoreBody, cid: u32, lit: &mut String, dst: &mut String) bool {
         let c = b.constant(cid);
         let mut bytes = self.sget();
         if c.kind == ir::CK_BYTES {
-            // A folded `const fn` call's: the body holds them.
             for k in 0..c.val & 0xFFFFFFFF {
                 bytes.push_byte(b.bytes[((c.val >> 32) + k) as usize]);
             }
         } else {
-            // Reflection `name` constants span a FOREIGN module's source (item marks it).
             let src = self.const_src(b, &c);
             let mut tmp = self.sget();
             str_const_bytes(src.slice(c.raw.start as usize, c.raw.end as usize), c.val, &mut tmp, &mut bytes);
@@ -13592,7 +12149,6 @@ extend CEmit {
             let mut rtS = c.ty;
             self.rty(b, c.ty, &mut rmS, &mut rtS);
             if self.p().module_ast_const(rmS).type_at(rtS).kind == TypeKind::TYPE_POINTER {
-                // A C-string context: the bare data, cast to the target pointer type.
                 dst.push_str("(");
                 if !self.ty_c(b.module, c.ty, "", dst) {
                     return false;
@@ -13605,7 +12161,6 @@ extend CEmit {
         let is_slice = c.ty != TYPE_NONE && self.p().module_ast_const(b.module).type_at(c.ty).kind == TypeKind::TYPE_INSTANCE;
         dst.push_str("(");
         if c.ty == TYPE_NONE {
-            // Untyped string tests (switch patterns) are `str` views.
             self.mg.need_name(fnv("str"), true);
             dst.push_str("str");
         } else if !self.ty_c(b.module, c.ty, "", dst) {
@@ -13624,9 +12179,6 @@ extend CEmit {
         return true;
     }
 
-    // Spell `__sc_lit<cid>`, the body-scope static array holding string constant `cid`'s bytes
-    // (`bytes`, past STR_LIT_MAX) and a terminating 0, declared once per body; static storage keeps
-    // a view of it valid after the body returns. Only a body declares one (lit_on).
     fn long_lit(self: &mut Self, cid: u32, bytes: str, dst: &mut String) bool {
         if !self.lit_on {
             return self.fail("long-string");
@@ -13648,13 +12200,9 @@ extend CEmit {
     }
 
     fn emit_int(self: &mut Self, b: &ir::CoreBody, c: &ir::Constant, dst: &mut String) bool {
-        // Integer spellings re-render from the span when present (hex etc. stay exact); the decimal
-        // fast path covers synthesized constants. A bool renders from `val`: its span is never
-        // read, so an inlined bool (whose span indexes the callee's source) cannot pick up digits.
         let sp = c.raw;
         let mut spelled = false;
         if c.kind == ir::CK_INT {
-            // An inlined constant spans a FOREIGN module's source (item marks it).
             let s0 = self.const_src(b, c);
             if sp.end > sp.start && sp.end as usize <= s0.len() {
                 let txt = s0.slice(sp.start as usize, sp.end as usize);
@@ -13678,18 +12226,15 @@ extend CEmit {
             return true;
         }
         let bt = self.int_builtin(b, c.ty);
-        // A char literal above 127 ('\xe9', 'é') is a byte value; the cast states the narrowing C
-        // otherwise warns about.
         if bt == BuiltinType::BT_CHAR && c.val > 127 {
             dst.push_str("(char)");
         }
         if c.val as u64 == 0x8000000000000000u64 && !bt_is_unsigned(bt) {
-            // `-9223372036854775808LL` negates a literal too wide for `long long`: it is unsigned.
             dst.push_str("(-9223372036854775807LL - 1)");
             return true;
         }
         if c.val < 0 && bt_is_unsigned(bt) && self.int_suffix(bt) == "ULL" {
-            dst.push_u64(c.val as u64); // a 64-bit value past i64::MAX, not a negated literal
+            dst.push_u64(c.val as u64);
         } else {
             dst.push_i64(c.val);
         }
@@ -13697,11 +12242,6 @@ extend CEmit {
         return true;
     }
 
-    // The suffix of an integer literal of builtin `bt`. An unsigned literal has its type's width,
-    // since the literal's type decides the width C computes at and unsigned arithmetic wraps at
-    // the type's width: `x - 1` on a `u32` is `x - 1U` (a type narrower than `unsigned` has no
-    // literal and takes `unsigned`; `usize` follows the target's pointer width). A signed literal
-    // is `long long`, which holds every value, so an intermediate never overflows `int`.
     const fn int_suffix(self: &Self, bt: BuiltinType) str<'static> {
         if bt == BuiltinType::BT_U8 || bt == BuiltinType::BT_U16 || bt == BuiltinType::BT_U32 || bt == BuiltinType::BT_USIZE && lay::target_for(
             self.p().arch,
@@ -13711,10 +12251,6 @@ extend CEmit {
         return mbe::if_s(bt_is_unsigned(bt), "ULL", "LL");
     }
 
-    // Spell integer constant `opid`, the argument of a C function parameter of builtin type `bt`, as an
-    // `int` literal, the parameter's C type, when `bt` is `i8`, `i16` or `i32`: the `long long` literal
-    // `emit_const` spells would be a wider argument (`abs(-3LL)`, which clang's -Wabsolute-value
-    // reports). False for any other operand or parameter.
     fn emit_int_arg(self: &mut Self, b: &ir::CoreBody, opid: ir::OperandId, bt: BuiltinType, dst: &mut String) bool {
         let op = b.operand(opid);
         if op.kind != ir::OP_CONST || bt != BuiltinType::BT_I8 && bt != BuiltinType::BT_I16 && bt != BuiltinType::BT_I32 {
@@ -13725,16 +12261,13 @@ extend CEmit {
             return false;
         }
         if c.val == -2147483648 {
-            dst.push_str("(-2147483647 - 1)"); // `-2147483648` negates a literal too wide for `int`
+            dst.push_str("(-2147483647 - 1)");
         } else {
             dst.push_i64(c.val);
         }
         return true;
     }
 
-    // An argument past a variadic callee's parameters. C reads it as its promoted C type, so an
-    // integer constant is cast to its declared type (an `i32` literal is `long long`, `int64_t` is
-    // `long` on LP64 Linux); only a `u32` literal (`unsigned`) already has it.
     fn emit_vararg(self: &mut Self, b: &ir::CoreBody, opid: ir::OperandId, dst: &mut String) bool {
         let op = b.operand(opid);
         if op.kind == ir::OP_CONST {
@@ -13751,10 +12284,6 @@ extend CEmit {
         return self.emit_operand(b, opid, dst);
     }
 
-    // Close unsuffixed float literal operand `opid` (just spelled) as a C `float` when its peer
-    // operand `(pm, pt)` is `f32`: a `double` literal computes the operation at double precision,
-    // which rounds differently from the `f32` operation. A literal recorded `f32` has its suffix
-    // already (push_c_float_lit).
     fn f32_lit_sfx(self: &Self, b: &ir::CoreBody, opid: ir::OperandId, pm: ModuleId, pt: TypeId, dst: &mut String) {
         let op = b.operand(opid);
         if op.kind != ir::OP_CONST || pt == TYPE_NONE {
@@ -13762,7 +12291,7 @@ extend CEmit {
         }
         let c = b.constant(op.data);
         if c.kind != ir::CK_FLOAT || self.is_f32(b, c.ty) {
-            return; // an f32 literal is spelled with its suffix already
+            return;
         }
         let py = *self.p().module_ast_const(pm).type_at(pt);
         if py.kind != TypeKind::TYPE_BUILTIN || py.builtin() != BuiltinType::BT_F32 {
@@ -13783,7 +12312,6 @@ extend CEmit {
         return self.int_builtin(b, t) == BuiltinType::BT_F32;
     }
 
-    // The builtin behind integer type `t`; BT_VOID when `t` is absent or not a builtin.
     fn int_builtin(self: &Self, b: &ir::CoreBody, t: TypeId) BuiltinType {
         if t == TYPE_NONE {
             return BT_VOID;
@@ -13795,8 +12323,6 @@ extend CEmit {
         return y.builtin();
     }
 
-    // Peel references/pointers off `t` and answer the receiver instance when it instantiates the
-    // generic decl `tgt`; TYPE_NONE-style miss = `it.decl == NODE_NONE`.
     fn recv_inst(self: &Self, b: &ir::CoreBody, t: TypeId, tgt: DefId, rpm: &mut ModuleId) TyInstance {
         let mut cm = b.module;
         let mut cur = t;
@@ -13826,9 +12352,6 @@ extend CEmit {
         return TyInstance { decl: NODE_NONE };
     }
 
-    // Journal one demand attempt (see mangle::RecEv). `gate`/`dom` name the dedup gate the live
-    // site ran (dom 0 = ungated, 1 = demand_seen, 2 = glue_seen); gated dups journal once per
-    // module so a vanished first claimant is still replayable.
     fn rec_demand(self: &mut Self, d9: &Demand, gate: u64, dom: u8) {
         if !self.mg.rec_on {
             return;
@@ -13853,9 +12376,7 @@ extend CEmit {
         self.mg.rec.push(ev);
     }
 
-    /// Journal replay for the emitter-owned event kinds: each runs the SAME dedup gate its live
-    /// site runs, so replayed and re-emitted modules compose into the exact clean-build queues.
-    /// The caller keeps rec_on off for the whole replay.
+    /// Replay a recorded module side-effect event from an incremental cache hit into `self`.
     pub(package) fn tuc_replay(self: &mut Self, ev: &mbe::RecEv) {
         if ev.kind == mbe::RK_DEMAND {
             if ev.a == 1 {
@@ -14017,15 +12538,11 @@ extend CEmit {
         }
     }
 
-    /// Queue the definition of const or static `item` (symbol `sym`, type `ty` of module `em`) that a LIR
-    /// body addresses, as a C reference does (`stat_demand`): C may fold the reads it makes. A zero-sized
-    /// item has no storage.
     pub(package) fn lir_stat_need(self: &mut Self, em: ModuleId, item: DefId, ty: TypeId, sym: str) bool {
         if !self.p().native || self.mg.is_zst(em, ty) {
             return true;
         }
         let h = self.stat_key(fnv(sym), item);
-        // Journaled as the renderer's reference is: a replayed module's statics are its lowering's too.
         if self.mg.rec_on && self.mg.rec_dup_once(h ^ 8) {
             let mut ev = mbe::RecEv::blank(mbe::RK_STAT);
             ev.h = h;
@@ -14040,8 +12557,6 @@ extend CEmit {
         return self.stat_demand(h, em, item, ty, sym, &none);
     }
 
-    /// Append the symbol of the type descriptor of `(rm, rt)` to `dst`, and queue its definition once:
-    /// a body's reference, rendered or lowered. False when the type has no spelling.
     pub(package) fn ti_need(self: &mut Self, rm: ModuleId, rt: TypeId, dst: &mut String) bool {
         let mut sym = self.sget();
         sym.push_str("__sc_ti__");
@@ -14049,7 +12564,6 @@ extend CEmit {
             self.sput(sym);
             return false;
         }
-        // The descriptor is declared by the type's owner module (`core` for builtins).
         let od9 = self.mg.owner_dep(rm, rt);
         self.mg.mark_used(
             if od9 >= 0 {
@@ -14060,8 +12574,6 @@ extend CEmit {
         );
         let h = fnv(&sym);
         let fresh = !self.ti_seen.contains(&h);
-        // The type the symbol names: the stack's parameters substituted, as the descriptor's evaluation
-        // and a replay read no stack.
         let mut gt = rt;
         if !self.mg.ground(rm, rt, rm, &mut gt) {
             gt = rt;
@@ -14093,8 +12605,6 @@ extend CEmit {
         return true;
     }
 
-    /// Append the symbol of a custom-attribute query static (`Option<A>` or `Slice<'static, A>`)
-    /// for `(target, attr_ty)` and queue its definition once.
     pub(package) fn ca_need(
         self: &mut Self,
         em: ModuleId,
@@ -14176,9 +12686,6 @@ extend CEmit {
         return true;
     }
 
-    // Queue the definition and the `extern` declaration of const or static `item` (symbol `sym`, its
-    // hash `h`, type `ty` of module `em`, generic extend instance `args`) once; an extern-block
-    // static's backing header declares it. False when its type has no C spelling.
     fn stat_demand(self: &mut Self, h: u64, em: ModuleId, item: DefId, ty: TypeId, sym: str, args: &Vector<mbe::MSub>) bool {
         if self.stat_seen.contains(&h) {
             return true;
@@ -14186,8 +12693,6 @@ extend CEmit {
         self.stat_seen.insert(h);
         let hdr_owned = self.header_owned(item);
         if hdr_owned && self.is_tls(item) {
-            // Its accessor is the item's one declaration: the header declares the object, and the
-            // definition pass skips a header-owned item.
             let mut sd = String::new();
             if !self.tls_accessor(em, ty, sym, &mut sd) {
                 return false;
@@ -14214,7 +12719,6 @@ extend CEmit {
                 StatRef { em: em, def: item, sym: String::from_str(sym), ty: ty, args: mbe::subs_copy(args) },
             );
         }
-        // A seed shard's demand reaches the master through its capture (`cemit_seed_merge_range`).
         if self.sh_on {
             self.sh_stat_k.push(h);
             self.sh_stat_v.push(self.stat_items.len() as u32);
@@ -14222,8 +12726,6 @@ extend CEmit {
         return true;
     }
 
-    /// Whether the C header of static `item`'s extern block declares it (`ext_backed`). A static of a
-    /// header-less block takes a declaration like any static.
     fn header_owned(self: &Self, item: DefId) bool {
         let idn = self.p().module_ast_const(item.module).at_const(item.node);
         return idn.kind == NodeKind::NODE_CONST && idn.as_const_def().is_extern && self.ext_backs(
@@ -14231,9 +12733,6 @@ extend CEmit {
         );
     }
 
-    /// The demand key of const or static `item`, `h` the hash of its C symbol. A binding and a definition can
-    /// name one C object (wasm's `errno`: ffi binds it, `std::rt::libc` defines it; `environ`, which a
-    /// program binds with no header), so a binding takes its own key: it never hides the definition.
     fn stat_key(self: &Self, h: u64, item: DefId) u64 {
         let idn = self.p().module_ast_const(item.module).at_const(item.node);
         if idn.kind == NodeKind::NODE_CONST && idn.as_const_def().is_extern {
@@ -14242,7 +12741,6 @@ extend CEmit {
         return h;
     }
 
-    /// Whether static `item` is `@thread_local`.
     pub(package) fn is_tls(self: &Self, item: DefId) bool {
         return item.node != NODE_NONE && self.p().module_ast_const(item.module).attr_of(
             item.node,
@@ -14250,11 +12748,6 @@ extend CEmit {
         ) != null;
     }
 
-    // The accessor of thread-local `sym` (type `ty` of pool `em`) into `out`: every use spells
-    // `(*sym__tls())`. A coroutine resumes on any worker thread, and a C compiler may keep a
-    // thread-local's address across a call, so each access computes the address again in a call
-    // that is not inlined; the empty `asm` keeps the call from being folded with an earlier one. Each
-    // unit defines its own copy, under a guard for a unity build that holds several units.
     fn tls_accessor(self: &mut Self, em: ModuleId, ty: TypeId, sym: str, out: &mut String) bool {
         out.format_into("#ifndef {}__tls_d\n#define {}__tls_d\nstatic __attribute__((noinline, unused)) ", sym, sym);
         let mut d = String::from_str("(*");
@@ -14267,10 +12760,6 @@ extend CEmit {
         return true;
     }
 
-    /// The declaration specifiers of static `item` (its C object of type `ty`, pool `em`) before its
-    /// type into `out`: `_Thread_local ` for `@thread_local`, then `_Alignas(N) ` for `@align(N)` above
-    /// the type's own alignment (C rejects a weaker specifier), then `const ` for a read-only constant
-    /// (`stat_ro`). The definition and every declaration spell the same specifiers.
     pub(package) fn stat_specs(self: &mut Self, item: DefId, em: ModuleId, ty: TypeId, out: &mut String) {
         let a = self.p().module_ast_const(item.module);
         if a.attr_of(item.node, AttrKind::ATTR_THREAD_LOCAL) != null {
@@ -14294,10 +12783,6 @@ extend CEmit {
         }
     }
 
-    // Whether static `item` of type `(em, ty)` is a read-only C object: a `const` (not a `static mut`,
-    // not an extern block's) of a scalar, a payload-free enum, `str`, or an array of them. Such a type
-    // holds no `UnsafeCell` and takes a leading `const`; any other constant stays writable C data (a
-    // struct may hold an `UnsafeCell`, a pointer would spell a const pointee).
     pub(package) fn stat_ro(self: &Self, item: DefId, em: ModuleId, ty: TypeId) bool {
         let cd = self.p().module_ast_const(item.module).at_const(item.node);
         if cd.kind != NodeKind::NODE_CONST || cd.as_const_def().is_static_mut || cd.as_const_def().is_extern {
@@ -14305,7 +12790,6 @@ extend CEmit {
         }
         let ea = self.p().module_ast_const(em);
         let mut t = ty;
-        // Each step enters one array level of a finite type.
         while ea.type_at(t).kind == TypeKind::TYPE_ARRAY {
             t = ea.type_at(t).as_data.arr.elem;
         }
@@ -14319,9 +12803,6 @@ extend CEmit {
         return self.is_str_ty(em, t);
     }
 
-    // A generic extend's constant `c` spells `<module prefix><InstName>__<NAME>`, a generic function's
-    // local constant `<its symbol>__<Args>` (`tc_local_const_env`): static data per instance, which
-    // the declaring module defines by evaluating the initializer for that instance.
     pub(package) fn assoc_const_ref(self: &mut Self, b: &ir::CoreBody, c: &ir::Constant, dst: &mut String) bool {
         let tgt = self.mg.method_target(c.item.module, c.item.node);
         let n = c.targ_len();
@@ -14340,8 +12821,6 @@ extend CEmit {
             let t0 = b.targ_pool[(c.targ_start() + k) as usize];
             let y0 = *self.p().module_ast_const(b.module).type_at(t0);
             let mut at = TYPE_NONE;
-            // A local constant's arguments are the parameters themselves; an extend constant's bind
-            // the target's parameters in order.
             let local_ok = tgt.node == NODE_NONE && y0.kind == TypeKind::TYPE_GENERIC;
             if !local_ok && k >= tg.len || !self.mg.ground(b.module, t0, b.module, &mut at) {
                 return self.fail("assoc-const-targ");
@@ -14399,8 +12878,6 @@ extend CEmit {
         return ok || self.fail("static-sym");
     }
 
-    /// Queue item `item`, whose storage a constant's static data addresses, as a referenced const
-    /// or static is: false when it has no storage of its own (zero-sized, or an associated const).
     pub(package) fn stat_item(self: &mut Self, item: DefId) bool {
         let ty = self.p().module_ast_const(item.module).type_of(item.node);
         if ty == TYPE_NONE || self.mg.method_target(item.module, item.node).node != NODE_NONE || self.mg.is_zst(
@@ -14415,9 +12892,6 @@ extend CEmit {
         return self.stat_demand(self.stat_key(fnv(&sym), item), item.module, item, ty, &sym, &none);
     }
 
-    // Demand the generic-extend impl method `method_by_name` resolved last (its `last_method_def`).
-    // These resolve by receiver spelling alone (interface dispatch, switch `eq`, drop `free`),
-    // so an unplanned instance receiver reaches them with no demanding call edge.
     fn demand_impl_in(self: &mut Self, rm6: ModuleId, rt6: TypeId, sym: &String, has_tg: bool, tg: IfTargs) {
         let idef = self.mg.last_method_def;
         if !self.collect_demand || idef.node == NODE_NONE || !has_tg && !self.mg.in_generic_extend(
@@ -14473,14 +12947,10 @@ extend CEmit {
         self.demand_impl_in(rm6, rt6, sym, false, IfTargs { m: 0, at: empty_t });
     }
 
-    // `demand_impl` for a generic implementation method called through its interface with the
-    // call's arguments `tg`: its body under the receiver instance (a generic extend's) and its own
-    // parameters bound to `tg` by position, named `sym`.
     fn demand_impl_targs(self: &mut Self, rm6: ModuleId, rt6: TypeId, sym: &String, tg: IfTargs) {
         self.demand_impl_in(rm6, rt6, sym, true, tg);
     }
 
-    // `callee` (spelled with its open paren) applied to the `n` operands at `b.oper_arg(a..)`.
     fn emit_intrinsic_call(self: &mut Self, b: &ir::CoreBody, callee: str, a: u32, n: u32, dst: &mut String) bool {
         dst.push_str(callee);
         for i in 0..n {
@@ -14495,8 +12965,6 @@ extend CEmit {
         return true;
     }
 
-    // Spell aggregate `(rm, rt)`'s operator method `mn` into `dst`: its own impl (demanded when
-    // generic) or the interface default. False when neither exists.
     pub(package) fn agg_op_sym(self: &mut Self, rm: ModuleId, rt: TypeId, mn: str, dst: &mut String) bool {
         let mut s = self.sget();
         let ok = if self.mg.method_by_name(rm, rt, mn, &mut s) {
@@ -14512,7 +12980,6 @@ extend CEmit {
         return ok;
     }
 
-    // `(&a, &b)`: an operator method's arguments, each operand by address.
     fn emit_ref_args(self: &mut Self, b: &ir::CoreBody, rv: &ir::Rvalue, aref: bool, bref: bool, dst: &mut String) bool {
         dst.push_str(
             if aref {
@@ -14536,8 +13003,6 @@ extend CEmit {
         return ok;
     }
 
-    // Aggregate operands that dispatch operators through methods: structs, instances, and
-    // payload-carrying enums (their C value is a struct; bare enums compare as integers).
     pub(package) fn op_dispatch_agg(self: &mut Self, rm: ModuleId, rt: TypeId) bool {
         let y = *self.p().module_ast_const(rm).type_at(rt);
         if y.kind == TypeKind::TYPE_STRUCT || y.kind == TypeKind::TYPE_INSTANCE {
@@ -14549,9 +13014,6 @@ extend CEmit {
         return false;
     }
 
-    // The interface-DEFAULT instance for `mname` on resolved receiver `(rm, rt)`: scan the decl's
-    // conformances for an interface declaring `mname` with a default body, render + demand its
-    // per-conformance symbol. False = no conformance supplies it.
     fn conf_default_sym(self: &mut Self, rm: ModuleId, rt: TypeId, mname: str, dst: &mut String) bool {
         let a = self.p().module_ast_const(rm);
         let y = *a.type_at(rt);
@@ -14616,20 +13078,6 @@ extend CEmit {
         return false;
     }
 
-    // The symbol an interface-member call on RESOLVED receiver `(rm6, rt6)` dispatches to: a
-    // CUSTOM impl when one exists (bound dispatch resolves per instantiation), else the
-    // per-target default-method instantiation, whose body is demanded under `Self -> receiver`.
-    // `conf`: the conformance extend the caller chose among several (`conf_for_args`), node
-    // NODE_NONE for the method found by name; `csfx` then names that conformance (`<I>___<args>`),
-    // and its default bodies spell `<Target>__<method>__<csfx>`: each conformance instantiates
-    // them under its own interface arguments.
-    // `want` (pool `wm`, null when unknown) is the interface instance the call goes through: it
-    // solves a keyed conformance's parameters its target does not name.
-    /// The method call `t` of `b`, of an interface method through a type parameter, dispatches to
-    /// under the active env when the receiver's conformance by target defines it (of a generic
-    /// interface, the conformance with the bound's arguments, `conf_for_args`), its receiver grounded
-    /// into `b`'s pool in `recv`; node NONE for any other call, a keyed or blanket conformance's, or a
-    /// default body. The bound variant of an instance calls it directly (`ir::inline::run` splices it).
     pub(package) fn bound_target(self: &mut Self, b: &ir::CoreBody, t: &ir::Terminator, recv: &mut TypeId) DefId {
         let none = DefId { module: 0, node: NODE_NONE };
         if t.kind != ir::TM_CALL || t.callee.node == NODE_NONE {
@@ -14711,10 +13159,6 @@ extend CEmit {
         return ok;
     }
 
-    // The binding of generic parameter `(pm, pnode)` in `snap` from `from` on (the latest), or -1.
-    // Whether the bounds of keyed conformance `ext`'s (module `em`) parameters hold for the values
-    // `snap` binds from `from` on (`Package::ext_bounds_concrete`, in pool `wm`): of conformances whose
-    // interface arguments fit, the call takes the one whose bounds hold, as the checker does.
     fn keyed_bounds_hold(self: &mut Self, snap: &Vector<mbe::MSub>, from: u32, em: ModuleId, ext: NodeId, wm: ModuleId) bool {
         let ea = self.p().module_ast_const(em);
         let gens = ea.ext(ext).extend_def.generics;
@@ -14748,10 +13192,6 @@ extend CEmit {
         return -1;
     }
 
-    // Bind the parameters of keyed conformance `ext` (module `em`, `ext_keyed`) for receiver
-    // `(rm, rt)` into `snap`: a generic extend's target parameter to the receiver, a target's own
-    // through its instance (`bind_recv`), and the ones only the interface's arguments name by unifying
-    // those with interface instance `want` (pool `wm`; null: none). False when one stays unbound.
     fn bind_keyed(
         self: &mut Self,
         snap: &mut Vector<mbe::MSub>,
@@ -14776,6 +13216,7 @@ extend CEmit {
         }
         let dt = ea.type_of(ed.interface_type);
         if want != null && dt != TYPE_NONE && ea.type_at(dt).kind == TypeKind::TYPE_DYN {
+            // Safety: non-null `want` points to the caller's live `TyInstance` for this conformance check.
             let wv = *unsafe &*want;
             let di = *ea.instance(ea.type_at(dt).as_data.inst);
             let mut bp = Vector::<NodeId>::new();
@@ -14811,10 +13252,10 @@ extend CEmit {
         if want == null || dt == TYPE_NONE || ea.type_at(dt).kind != TypeKind::TYPE_DYN {
             return true;
         }
-        // The conformance's arguments, grounded under the bindings, are the interface instance's.
         for k in l0 as usize..snap.len() {
             self.mg.push_msub(snap[k]);
         }
+        // Safety: non-null `want` remains valid across the conformance check above.
         let wv2 = *unsafe &*want;
         let di = *ea.instance(ea.type_at(dt).as_data.inst);
         let mut same = di.n == wv2.n;
@@ -14834,9 +13275,6 @@ extend CEmit {
         return same;
     }
 
-    // The symbol of method `md` of keyed extend `ext` (module `md.module`) whose parameters `snap`
-    // binds from `from` on, then the call's own arguments `tg`, into `sym` (`keyed_sym`, then each
-    // argument); its instance is demanded under `snap`.
     fn keyed_call_sym(
         self: &mut Self,
         md: DefId,
@@ -14886,8 +13324,6 @@ extend CEmit {
         return true;
     }
 
-    // `__<arg>` for each of the call's generic arguments `tg`, spelled under the active env; false
-    // when one does not spell.
     fn push_targs(self: &mut Self, tg: IfTargs, sym: &mut String) bool {
         for k in 0..tg.at.len() {
             sym.push_str("__");
@@ -14898,11 +13334,6 @@ extend CEmit {
         return true;
     }
 
-    // Bind generic parameters `gens` (module `fm`) to the call's arguments `tg` into `snap`, by
-    // position: an implementation's parameters stand where the interface method's do. The arguments
-    // name the caller's parameters: they resolve in the first `lim` bindings (the caller's env), never
-    // in the callee's extend bindings pushed after it, which can bind the same parameters (a method of
-    // `P<A, B>` calling another instance of `P`).
     fn bind_targs(self: &Self, snap: &mut Vector<mbe::MSub>, fm: ModuleId, gens: NodeList, tg: IfTargs, lim: u32) {
         let fa = self.p().module_ast_const(fm);
         let mut k: usize = 0;
@@ -14930,9 +13361,6 @@ extend CEmit {
             let msp8 = ca8.at_const(ca8.ext_name(callee.node)).as_data.name.text;
             let msrc8 = self.p().modules.at(callee.module as usize).source.as_str();
             let mname8 = msrc8.slice(msp8.start as usize, msp8.end as usize);
-            // `sym` doubles as the impl spelling here; the default-body symbol below starts fresh. The
-            // conformance's own method, never a same-named method another extend of the type defines:
-            // without its own, the conformance runs the default.
             let mut cm8: ModuleId = 0;
             let mut ce8 = conf.node;
             let ifd8 = DefId { module: callee.module, node: self.mg.in_interface(callee.module, callee.node) };
@@ -14941,14 +13369,10 @@ extend CEmit {
             } else {
                 ce8 = self.mg.conform_ext(rm6, rt6, ifd8, &mut cm8);
             }
-            // A keyed conformance (`ext_keyed`): the one by target, else the generic conformance whose
-            // parameters bind for this receiver and interface instance; its method spells every
-            // argument of the extend.
             let mut ksnap = mbe::subs_copy(&self.mg.subs);
             let k0 = ksnap.len() as u32;
             let mut keyed8 = ce8 != NODE_NONE && ext_keyed(self.p().module_ast_const(cm8), ce8);
             if ce8 != NODE_NONE && !keyed8 && conf.node == NODE_NONE && want != null {
-                // The conformance by target serves another interface instance: a generic one below.
                 let mut chk = mbe::subs_copy(&self.mg.subs);
                 if !self.bind_keyed(&mut chk, cm8, ce8, rm6, rt6, wm, want) {
                     ce8 = NODE_NONE;
@@ -14961,8 +13385,6 @@ extend CEmit {
                 ce8,
                 wm,
             )) {
-                // Another keyed conformance of the receiver, its parameters bound by the interface
-                // instance the call goes through.
                 let mut kc = Vector::<DefId>::new();
                 self.mg.keyed_confs(rm6, rt6, ifd8, &mut kc);
                 ce8 = NODE_NONE;
@@ -14981,7 +13403,6 @@ extend CEmit {
                     }
                 }
                 if ce8 == NODE_NONE {
-                    // None by target: a generic conformance below.
                     keyed8 = false;
                     ksnap.truncate(k0 as usize);
                 }
@@ -15070,7 +13491,6 @@ extend CEmit {
             }
         } else {
             self.mg.modpfx(callee.module, sym);
-            // The type's module keeps the copies for `a::T` and `b::T` apart.
             if y7.module != callee.module {
                 self.mg.modpfx(y7.module, sym);
             }
@@ -15087,10 +13507,7 @@ extend CEmit {
         if !self.push_targs(tg, sym) {
             return false;
         }
-        // The default body's prototype lives in the interface's module.
         self.mg.mark_used(callee.module);
-        // Demand the default BODY under `Self -> receiver` (the interface DECL NODE is Self's
-        // binding key: the extend-frame convention).
         if self.collect_demand {
             let fd7 = ca7.at_const(callee.node);
             if fd7.kind == NodeKind::NODE_FUNCTION && !ca7.ext(callee.node).function.is_extern() && ca7.ext(callee.node).function.body != NODE_NONE {
@@ -15109,11 +13526,6 @@ extend CEmit {
         return true;
     }
 
-    // One vtable member declarator: `<ret> (*<name>)(void *self[, <param types>])`: parameter
-    // types `ps` and results `rs` of pool `dm`, from `slot_types`.
-    // The C return type of a dyn slot returning `rs` (pool `dm`) into `ret` and `rt`: `void` and
-    // TYPE_NONE for no result or a zero-sized one (no C carrier), the result pack for several
-    // (`Mangler::ret_pack`). False for an unspellable type.
     fn dyn_ret(self: &mut Self, dm: ModuleId, rs: &Vector<TypeId>, ret: &mut String, rt: &mut TypeId) bool {
         if rs.len() > 1 || rs.len() == 1 && self.mg.arr_result(dm, rs[0]) {
             return self.mg.ret_pack(dm, rs, ret);
@@ -15126,8 +13538,6 @@ extend CEmit {
         return true;
     }
 
-    // The parameter types of a vtable slot from `start` (interfaces skip the receiver) and its
-    // results, read from signature lists `ps`/`rs` of module `dm`.
     fn slot_types(
         self: &mut Self,
         dm: ModuleId,
@@ -15149,7 +13559,6 @@ extend CEmit {
         return true;
     }
 
-    // `slot_types` of function-pointer type `sig` (pool `pm`), the signature of a `dyn fn`.
     fn sig_slot_types(self: &mut Self, pm: ModuleId, sig: TypeId, tys: &mut Vector<TypeId>, rtys: &mut Vector<TypeId>) bool {
         let a = self.p().module_ast_const(pm);
         let y = *a.type_at(sig);
@@ -15179,7 +13588,6 @@ extend CEmit {
                     break;
                 }
                 if self.mg.is_zst(dm, ps[i]) {
-                    // Zero-sized by-value params take no slot.
                     continue;
                 }
                 o.push_str(", ");
@@ -15194,9 +13602,6 @@ extend CEmit {
         return true;
     }
 
-    /// Ensure the `SC_DYN_<stem>` typedef block (vtable struct + fat value + inline free) is in
-    /// `dyn_defs`. Interface vtables carry `__free`/`tid` then every self-taking member in decl
-    /// order (defaults included); structural `dyn fn` vtables carry `__free` then `call`.
     pub(package) fn dyn_request(self: &mut Self, pm: ModuleId, t: TypeId) bool {
         let y = *self.p().module_ast_const(pm).type_at(t);
         if y.kind != TypeKind::TYPE_DYN {
@@ -15219,9 +13624,6 @@ extend CEmit {
             return true;
         }
         self.dyn_def_seen.insert(h);
-        // The block goes to the forward header, which takes its includes from its own text: what it
-        // spells is no use of the unit that requests it first (which one that is varies with the
-        // workers).
         let ne = replace(&mut self.mg.no_edges, true);
         let a = self.p().module_ast_const(pm);
         let it = *a.instance(y.as_data.inst);
@@ -15250,8 +13652,6 @@ extend CEmit {
         } else {
             o.push_str("    const char *tid;\n");
             ok = self.vt_fields(pm, &it, &mut tys, &mut rtys, &mut o);
-            // Each superinterface's methods follow under the arguments the hierarchy gives it, then
-            // one table pointer per superinterface for an upcast.
             let mut sup = Vector::<TypeId>::new();
             ok = ok && self.dyn_supers(pm, t, &mut sup);
             for si in 1..sup.len() {
@@ -15289,8 +13689,6 @@ extend CEmit {
         o.push_string(&stem);
         o.push_str("__dyn *const d) { d->vt->__free(d->data); }\n#endif\n");
         self.sput(stem);
-        // A dyn type the vtable's signatures name must be declared first: its block goes before
-        // this one (the stem gate above ends the recursion).
         let mut ri = r0;
         while ok && ri < self.mg.dyn_reqs.len() {
             let rq = *self.mg.dyn_reqs.at(ri);
@@ -15308,8 +13706,6 @@ extend CEmit {
         return ok;
     }
 
-    // The vtable fields of interface instance `it` (pool `pm`): one function pointer per method that
-    // takes a receiver, its signature read under the instance's arguments.
     fn vt_fields(
         self: &mut Self,
         pm: ModuleId,
@@ -15329,7 +13725,6 @@ extend CEmit {
             let mid = da.list(ms)[i as usize];
             let mn = da.at_const(mid);
             if mn.kind != NodeKind::NODE_FUNCTION || da.ext(mid).function.params.len == 0 {
-                // Receiver-less members never dyn-dispatch.
                 continue;
             }
             o.push_str("    ");
@@ -15348,10 +13743,6 @@ extend CEmit {
         return ok;
     }
 
-    // The superinterface closure of dyn type `(pm, t)` into `out`: `t` first, then breadth first and
-    // each interface once, the dyn type of the arguments its bound gives it (the checker records it
-    // on the bound) grounded into pool `pm`. The checker's dyn-compatibility check bounds the
-    // closure at 8 interfaces.
     fn dyn_supers(self: &mut Self, pm: ModuleId, t: TypeId, out: &mut Vector<TypeId>) bool {
         out.push(t);
         let a = self.p().module_ast_const(pm);
@@ -15392,8 +13783,6 @@ extend CEmit {
         return true;
     }
 
-    // Walk method slots of `sup` starting at 2; if `callee.node != NODE_NONE` returns `(slot, true)` on
-    // match, else returns `(total_slots, false)`.
     fn vt_scan_slots(self: &Self, pm: ModuleId, sup: &Vector<TypeId>, callee: DefId, iface: NodeId) (u32, bool) {
         let a = self.p().module_ast_const(pm);
         let mut k: u32 = 2;
@@ -15415,9 +13804,6 @@ extend CEmit {
         return (k, false);
     }
 
-    /// The vtable slot (in pointers) of interface method `callee` in the table of dyn type `(pm, t)`:
-    /// `__free`, `tid`, then each interface's methods that take a receiver in the hierarchy's order.
-    /// NONE when it has none; `Free::free` is slot 0.
     pub(package) fn vt_slot(self: &mut Self, pm: ModuleId, t: TypeId, callee: DefId) u32 {
         let ca = self.p().module_ast_const(callee.module);
         let mn = ca.at_const(ca.ext_name(callee.node)).as_data.name.text;
@@ -15433,8 +13819,6 @@ extend CEmit {
         return pick(found, k, 0xFFFFFFFF);
     }
 
-    /// The vtable slot (in pointers) of the table pointer of superinterface dyn type `(dm, dt)` in the
-    /// table of dyn type `(pm, t)`: after every method slot. NONE when it is no superinterface.
     pub(package) fn super_slot(self: &mut Self, pm: ModuleId, t: TypeId, dm: ModuleId, dt: TypeId) u32 {
         let mut sup = Vector::<TypeId>::new();
         if !self.dyn_supers(pm, t, &mut sup) {
@@ -15454,8 +13838,6 @@ extend CEmit {
         return 0xFFFFFFFF;
     }
 
-    // The instance of the interface that declares `callee` in the hierarchy of dyn type `(pm, t)`:
-    // the dyn type's own, or a superinterface's under the arguments the hierarchy gives it.
     fn dyn_iface_inst(self: &mut Self, pm: ModuleId, t: TypeId, callee: DefId, out: &mut TyInstance) bool {
         let iface = self.mg.in_interface(callee.module, callee.node);
         let mut sup = Vector::<TypeId>::new();
@@ -15473,9 +13855,6 @@ extend CEmit {
         return self.fail("dyn-iface");
     }
 
-    // The thunks and vtable slots of interface instance `it` (pool `pm`) for source type
-    // `(srm, srt)`: each method dispatches to the conformance with the instance's arguments, a
-    // default under the suffix `csfx`.
     fn vt_slots(
         self: &mut Self,
         pm: ModuleId,
@@ -15491,7 +13870,6 @@ extend CEmit {
         slots: &mut String,
     ) bool {
         let da = self.p().module_ast_const(it.module);
-        // With several conformances to a generic interface, the one with the dyn type's arguments.
         let conf = if it.n != 0 {
             self.conf_for_args(srm, srt, pm, it)
         } else {
@@ -15529,7 +13907,6 @@ extend CEmit {
                 tabs,
             );
             if ok {
-                // The thunk body dispatches like a direct call would (custom impl or default).
                 slots.push_str(", ");
                 slots.push_string(pair);
                 slots.push_str("__");
@@ -15540,13 +13917,6 @@ extend CEmit {
         return ok;
     }
 
-    // In a native build, the one type that conforms to the interface of dyn type `(pm, dt)`, a conformance
-    // of no parameters to an interface of none: `(em, st)`. An erasure in this build needs a conformance
-    // the interface's extends write (a superinterface's own block included), so this build's values of the
-    // dyn type hold that type's table: a dyn call checks for it and then calls that type's thunk
-    // (`sole_slot`, `lir::lower::Lower::guarded_call`); a value code built apart hands over goes through
-    // its table. Logs the interface (`mbe::conf_key`): a conformance added, removed or changed anywhere
-    // changes what the section read.
     fn sole_conformer(self: &mut Self, pm: ModuleId, dt: TypeId, em: &mut ModuleId, st: &mut TypeId) bool {
         let a = self.p().module_ast_const(pm);
         let y = *a.type_at(dt);
@@ -15572,9 +13942,6 @@ extend CEmit {
         return ed.generics.len == 0 && *st != TYPE_NONE;
     }
 
-    /// When the interface of dyn type `(pm, dt)` has one conformance (`sole_conformer`): that type's table
-    /// `<pair>__vtbl` into `tab` (`dyn_pair`) and the thunk it holds for interface method `callee` (a
-    /// method slot of `vt_slot`, past `__free` and `tid`), `<pair>__<method>`, into `out`.
     pub(package) fn sole_slot(
         self: &mut Self,
         pm: ModuleId,
@@ -15601,9 +13968,6 @@ extend CEmit {
         return true;
     }
 
-    // Thunks + the vtable definition for one coercion pair (source type -> dyn stem); `own` makes
-    // the vtable's `__free` destroy and deallocate the heap payload, through the allocator `(am, at)`
-    // (TYPE_NONE: Global) its `Default` rebuilds. Appends `<pair>` to `pair`.
     pub(package) fn dyn_pair(
         self: &mut Self,
         pm: ModuleId,
@@ -15647,20 +14011,15 @@ extend CEmit {
             pair.push_str("__");
             pair.push_string(&stem);
             if own {
-                // An owned erasure's table frees the payload, a borrowed one's cannot: two tables,
-                // or whichever erasure came first would decide the `__free` slot for both.
                 pair.push_str("__box");
             }
             if at != TYPE_NONE {
-                // One table per allocator: its `__free` deallocates through that allocator.
                 pair.push_str("__");
                 ok9 = self.mg.type_m(am, at, pair);
             }
             let h = fnv(pair.as_str());
             if !self.dyn_tab_seen.contains(&h) {
                 self.dyn_tab_seen.insert(h);
-                // The table lands in the receiver type's instance shard (the interface's when the
-                // receiver has no owner module): spell its thunks under that context.
                 let od9 = self.mg.owner_dep(srm, srt);
                 let own9 = if od9 >= 0 {
                     od9 as ModuleId
@@ -15668,7 +14027,6 @@ extend CEmit {
                     self.p().module_ast_const(pm).instance(y.as_data.inst).module
                 };
                 if self.lir.is_none() && !self.mg.macro_on && (self.backends[own9 as usize] & BK_LIR) != 0 {
-                    // A body's LIR lowering demands it: its LIR waits for the lowering (`lir_put`).
                     self.dyn_due.push(
                         DynDue {
                             pm: pm,
@@ -15747,7 +14105,6 @@ extend CEmit {
         let mut tys = Vector::<TypeId>::new();
         let mut rtys = Vector::<TypeId>::new();
         if ok && it.decl == NODE_NONE {
-            // One `call` thunk into the hoisted closure body (env passed as the erased data).
             if !is_clos {
                 ok = self.fail("dyn-fnval");
             }
@@ -15778,8 +14135,6 @@ extend CEmit {
             slots.push_string(src);
             slots.push_str("\"");
             ok = self.vt_slots(pm, &it, srm, srt, pair, &srcc, stem, &mut tys, &mut rtys, &mut tabs, &mut slots);
-            // Each superinterface's slots under its own conformance, then its table for an upcast
-            // (owned like this one).
             let mut sup = Vector::<TypeId>::new();
             ok = ok && self.dyn_supers(pm, dt, &mut sup);
             for si in 1..sup.len() {
@@ -15837,7 +14192,6 @@ extend CEmit {
                 }
             }
             if self.mg.is_zst(srm, srt) {
-                // A zero-sized value occupies no bytes: its box holds the sentinel, which was never allocated.
                 tabs.push_str("    (void)__self;\n}\n");
             } else {
                 tabs.push_str("    ");
@@ -15845,8 +14199,6 @@ extend CEmit {
                     tabs.push_str("Global__dealloc(");
                     self.push_global_arg(&mut tabs);
                 } else if ok {
-                    // The allocator the box was made with, rebuilt by its `Default` (the fat value
-                    // carries no allocator state; the checker requires `Default`).
                     let mut ds = String::new();
                     ok = self.mg.method_by_name(am, at, "default", &mut ds) && self.mg.method_by_name(
                         am,
@@ -15927,7 +14279,6 @@ extend CEmit {
         return ok;
     }
 
-    // The declared single return type of `fnid` (pool `m`), or TYPE_NONE.
     pub(package) const fn fn_ret_ty(self: &Self, m: ModuleId, fnid: NodeId) TypeId {
         let a = self.p().module_ast_const(m);
         let rs = a.ext(fnid).function.returns;
@@ -15939,9 +14290,6 @@ extend CEmit {
         return a.type_of(tn);
     }
 
-    /// One `--test` wrapper: `void __sc_test_w_<m>_<node>(void *__genv)` constructing the fixture
-    /// when the case wants one, calling the case, then tearing the fixture down (user teardown
-    /// first, then the type's own free).
     pub(package) fn emit_test_wrapper(
         self: &mut Self,
         tm: ModuleId,
@@ -15965,8 +14313,6 @@ extend CEmit {
         self.out.push_str("(void *__genv) {\n  (void)__genv;\n");
         let mut ok = true;
         let mut fxt = TYPE_NONE;
-        // The fixture's address: a zero-sized fixture has no storage (its init returns void), so it is the
-        // ZST sentinel.
         let mut fxref = String::from_str("&__fx");
         if (wants & 1) != 0 {
             fxt = self.fn_ret_ty(tm, fx_init);
@@ -16045,8 +14391,6 @@ extend CEmit {
         return ok;
     }
 
-    /// The global-env hooks: `__sc_test_genv_init` keeps the env in a static cell; `_free` runs the
-    /// user teardown then the type's own free.
     pub(package) fn emit_test_genv(self: &mut Self, gm: ModuleId, ginit: NodeId, gfree: NodeId) bool {
         self.err = "";
         let gt = self.fn_ret_ty(gm, ginit);
@@ -16062,7 +14406,6 @@ extend CEmit {
             self.mg.method_target(gm, ginit),
             &mut isym,
         );
-        // A zero-sized env has no storage (its init returns void): its address is the ZST sentinel.
         let zst = ok && self.mg.is_zst(gm, gt);
         let mut gref = String::new();
         if zst {
@@ -16116,9 +14459,6 @@ extend CEmit {
         return ok;
     }
 
-    // One dispatch thunk: `static <ret> <pair>__<name>(void *__self, ...) { [return] <impl>((<srcc> *)__self, ...); }`.
-    // Interface thunks number args by source param index (`_a1`...); `dyn fn` thunks from `_a0`.
-    // `start` numbers the arguments: the receiver an interface slot takes is argument 0.
     fn dyn_thunk(
         self: &mut Self,
         dm: ModuleId,
@@ -16157,7 +14497,6 @@ extend CEmit {
                     break;
                 }
                 if self.mg.is_zst(dm, ps[i]) {
-                    // Zero-sized by-value params take no slot (forwarding skips them too).
                     continue;
                 }
                 head.push_str(", ");
@@ -16181,7 +14520,6 @@ extend CEmit {
             let mut t1 = t0;
             let sa = self.p().module_ast_const(sy.module);
             if sy.kind == TypeKind::TYPE_FUNCTION && sa.closure_fact_ref(sy.as_data.decl).is_none() {
-                // A function item: its value names this one function, so no env is read.
                 ok = self.mg.fn_sym(
                     sy.module,
                     sy.as_data.decl,
@@ -16199,10 +14537,8 @@ extend CEmit {
                 head.push_string(&cs);
                 t1 = head.len();
                 head.push_str("(");
-                // A closure without captures has no env: its value names this one function.
                 env = self.p().module_ast_const(sy.module).closure_fact_ref(sy.as_data.decl).unwrap().ncaps != 0;
                 if env {
-                    // The closure's env param is NON-const (the body frees its captures on call).
                     head.push_str("(");
                     head.push_str(srcc);
                     head.push_str(" *)__self");
@@ -16225,7 +14561,6 @@ extend CEmit {
                 head.push_str("((");
                 head.push_str(srcc);
                 head.push_str(" *)__self");
-                // The method takes `self` by reference: the table's data pointer.
                 let ma = self.p().module_ast_const(dm);
                 let fp = ma.ext(mid).function.params;
                 let k0 = ma.type_at(ma.type_of(ma.list(fp)[0])).kind;
@@ -16261,9 +14596,6 @@ extend CEmit {
         return ok;
     }
 
-    // Structural bind: match declared type `(dm, dt)` against concrete `(am, at)`, binding any
-    // generic PARAM OF `gens` it names (refs/pointers peel in lockstep; instances match decls and
-    // recurse arguments). Bindings append as (param node, pool, type).
     fn unify_bind(
         self: &mut Self,
         dm: ModuleId,
@@ -16298,7 +14630,6 @@ extend CEmit {
             return;
         }
         if dy.kind == TypeKind::TYPE_REFERENCE || dy.kind == TypeKind::TYPE_POINTER {
-            // One-sided peel: a by-ref param matches a VALUE argument (the call spelling adds `&`).
             let mut at2 = at;
             if ay.kind == TypeKind::TYPE_REFERENCE || ay.kind == TypeKind::TYPE_POINTER {
                 at2 = ay.as_data.elem;
@@ -16307,8 +14638,6 @@ extend CEmit {
             return;
         }
         if dy.kind == ay.kind && dy.arr_like() {
-            // A vector, mask or array: its lane or element type, and its length (an array's when
-            // both are symbolic).
             if dy.kind != TypeKind::TYPE_MASK {
                 self.unify_bind(
                     dm,
@@ -16337,11 +14666,10 @@ extend CEmit {
                     depth + 1,
                 );
             } else if dy.arr_sym() {
-                // A concrete array holds its length as a count: a length parameter takes it as a
-                // constant of the parameter's type.
                 let ly = *self.p().module_ast_const(dm).type_at(dy.as_data.arr.len);
                 if ly.kind == TypeKind::TYPE_GENERIC && ly.module == gm {
                     let bt = self.p().const_param_bt(gm, ly.as_data.decl);
+                    // Safety: `module_ast_ptr(am)` is valid for serial const-argument materialization.
                     let ct = unsafe (*self.p().module_ast_ptr(am)).const_value(ay.as_data.arr.len, bt);
                     self.unify_bind(dm, dy.as_data.arr.len, am, ct, gm, gens, out_p, out_m, out_t, depth + 1);
                 }
@@ -16372,9 +14700,6 @@ extend CEmit {
         }
     }
 
-    // A conversion method WITH its own generics: the receiver instance is the coercion TARGET;
-    // the method's params bind by unifying its first declared parameter against the argument.
-    // Symbol: `<InstName>__<method>__<bound mangles...>` (the spec rule), demanded accordingly.
     pub(package) fn conv_sym(
         self: &mut Self,
         b: &ir::CoreBody,
@@ -16390,7 +14715,6 @@ extend CEmit {
         if rit.decl == NODE_NONE {
             return self.fail("conv-recv");
         }
-        // Bind the method's own generics from the first declared param vs the argument.
         let gens = ca.ext(callee.node).function.generics;
         let ps = ca.ext(callee.node).function.params;
         let mut bp = Vector::<NodeId>::new();
@@ -16404,7 +14728,6 @@ extend CEmit {
             self.unify_bind(callee.module, ca.type_of(p0), arm, art, callee.module, gens, &mut bp, &mut bm, &mut bt, 0);
         }
         if bp.len() as u32 < gens.len {
-            // Generics the argument does not name bind from the RESULT (`from<const M>() UInt<M>`).
             let rt0 = self.fn_ret_ty(callee.module, callee.node);
             if rt0 != TYPE_NONE {
                 let mut tm0 = b.module;
@@ -16420,7 +14743,6 @@ extend CEmit {
         if !self.mg.inst_name(rpm, &rit, &mut sym) {
             return self.fail("conv-inst");
         }
-        // The instance body's prototype lives in the method's declaring module.
         self.mg.mark_used(callee.module);
         sym.push_str("__");
         self.mg.ident(callee.module, ca.at_const(ca.ext_name(callee.node)).as_data.name.text, &mut sym);
@@ -16464,7 +14786,6 @@ extend CEmit {
                 *out = c.val;
                 return true;
             }
-            // A literal's value is its spelling's (`int_value`).
             return c.kind == ir::CK_INT && c.int_value(self.const_src(b, &c), out);
         }
         if op.kind != ir::OP_COPY && op.kind != ir::OP_MOVE {
@@ -16529,7 +14850,6 @@ extend CEmit {
         return t.kind == ir::TM_ASSERT && self.const_operand_i64(b, t.a, &mut v, 0) && v != 0;
     }
 
-    // The assert helper for the operand's type: 4 bool, 3 float, 2 unsigned, 1 signed, 0 none.
     fn assert_helper_kind(self: &Self, b: &ir::CoreBody, opid: ir::OperandId) u8 {
         return switch self.int_builtin(b, b.operand(opid).ty) {
             BT_BOOL => 4,
@@ -16540,7 +14860,6 @@ extend CEmit {
         };
     }
 
-    /// Claim assert-helper `bit` for this emitter: true when it was not yet claimed.
     const fn assert_helpers_claim(self: &mut Self, bit: u8) bool {
         if (self.assert_helpers & bit) != 0u8 {
             return false;
@@ -16574,8 +14893,6 @@ extend CEmit {
         self.aux_mark(1u64 | bit as u64 << 1, 0xFFFF);
     }
 
-    // `(Global *)&<sentinel>`, the allocator argument of a fixed-text `Global__alloc` /
-    // `Global__dealloc` call: the context needs Global's prototypes.
     fn push_global_arg(self: &mut Self, o: &mut String) {
         let g = self.p().prelude_lookup("Global", true);
         self.mg.mark_used(g.mid);
@@ -16584,22 +14901,17 @@ extend CEmit {
         self.sentinel(1, o);
     }
 
-    // Close one `aux` entry: its shard key, end offset and owner (0xFFFF = shared helper).
     fn aux_mark(self: &mut Self, key: u64, own: ModuleId) {
         self.sh_aux_k.push(key);
         self.sh_aux_e.push(self.aux.len() as u32);
         self.aux_own.push(own);
     }
 
-    /// Record that module `own`'s prototype header needs the definition of C type `name` (see
-    /// `hdr_k`): a result carrier its `_ret` typedef names.
     fn hdr_dep(self: &mut Self, own: ModuleId, name: str) {
         self.hdr_k.push(own);
         self.hdr_h.push(fnv(name));
     }
 
-    /// Replay one cached `aux` entry (see `aux_mark`): a `_ret` typedef lands as is, a shared
-    /// assert helper only when this emitter has not defined it yet.
     pub(package) fn aux_replay(self: &mut Self, key: u64, own: ModuleId, text: str) {
         if key != 0 && !self.assert_helpers_claim((key >> 1) as u8) {
             return;
@@ -16682,10 +14994,6 @@ extend CEmit {
         return true;
     }
 
-    // Emit the negation of a boolean operand into `dst`. When the operand is an inlined comparison,
-    // its operator folds (`!(a == b)` reads as `a != b`), so a failing-assert test spells the
-    // relation directly. Equality flips for any type; ordering flips only for non-float operands
-    // (a NaN makes `!(x < y)` and `x >= y` differ). Anything else falls back to `!(operand)`.
     fn emit_cond_negated(self: &mut Self, b: &ir::CoreBody, opid: ir::OperandId, dst: &mut String) bool {
         let op = b.operand(opid);
         if op.kind == ir::OP_COPY || op.kind == ir::OP_MOVE {
@@ -16722,8 +15030,6 @@ extend CEmit {
                             }
                         }
                         if fop.len() != 0 {
-                            // no enclosing parentheses: the caller wraps this in `if (..)`, and a
-                            // second pair around an equality would trip -Wparentheses-equality.
                             let mut bm = b.module;
                             let mut bt = TYPE_NONE;
                             let bref = self.bin_op_ty(b, rv.b, &mut bm, &mut bt);
@@ -16749,8 +15055,6 @@ extend CEmit {
         return ok;
     }
 
-    // `  left:  <value>` diagnostics for a failed assert_eq/ne, formatted per operand type;
-    // unprintable types skip the line rather than fail the emission.
     fn assert_value_line(self: &mut Self, o: &mut String, b: &ir::CoreBody, label: str, opid: ir::OperandId) bool {
         let mut ev = self.sget();
         let ok = self.emit_operand(b, opid, &mut ev);
@@ -16800,9 +15104,6 @@ extend CEmit {
         }
     }
 
-    // Preemption safepoints print only when the package uses the coroutine runtime, and never inside the
-    // runtime itself (`loader::runtime_path`: its loops hold locks across iterations, and its signal
-    // handlers must not reach the scheduler).
     fn safepoints_on(self: &mut Self, m: ModuleId) bool {
         if self.uses_tasks == 0 {
             self.uses_tasks = 1;
@@ -16819,10 +15120,6 @@ extend CEmit {
         return true;
     }
 
-    // Does body `b`, under the current substitutions, print its preemption ticks? A std body whose
-    // user code runs only through bound dispatch (`Package::co_inst_on`) prints them only when a
-    // binding names a type whose methods can be user code; with std types alone its loops are bounded
-    // by their inputs.
     pub(package) fn ticks_on(self: &mut Self, b: &ir::CoreBody) bool {
         if !self.safepoints_on(b.module) {
             return false;
@@ -16831,8 +15128,6 @@ extend CEmit {
             return true;
         }
         let ow = b.owner;
-        // The body's own parameters are declared in its module; other frames belong to the
-        // instances it is emitted within.
         for i in 0..self.mg.subs.len() {
             let sb = *self.mg.subs.at(i);
             if sb.pm != ow.module {
@@ -16853,8 +15148,6 @@ extend CEmit {
         return false;
     }
 
-    // Can a method of type `(m, t)` be user code: does it name, at any depth, a type declared
-    // outside std, a function or closure, a `dyn` value, or an unbound parameter?
     fn user_type(self: &Self, m: ModuleId, t: TypeId, depth: u32) bool {
         if depth > 16 || t == TYPE_NONE {
             return true;
@@ -16894,7 +15187,6 @@ extend CEmit {
         return pth.starts_with("std::") || pth.starts_with("__std::");
     }
 
-    // A `@blocking` extern function (non-variadic): calls route through a pool wrapper.
     fn blocking_callee(self: &Self, d: DefId) bool {
         let a = self.p().module_ast_const(d.module);
         if a.at_const(d.node).kind != NodeKind::NODE_FUNCTION || a.ext(d.node).function.is_variadic() {
@@ -16903,8 +15195,6 @@ extend CEmit {
         return a.attr_of(d.node, AttrKind::ATTR_BLOCKING) != null;
     }
 
-    // env typedef + pool trampoline + wrapper for one `@blocking` callee (emitted once, into the
-    // shared instance TU; call sites everywhere link against the wrapper).
     fn blk_wrapper(self: &mut Self, d: DefId) bool {
         if self.mg.rec_on {
             let mut ev = mbe::RecEv::blank(mbe::RK_BLK);
@@ -16918,7 +15208,6 @@ extend CEmit {
             return true;
         }
         self.blk_seen.insert(key);
-        // The wrapper lands in the callee module's instance shard: spell it under that context.
         let ctx0 = self.mg.mark_ctx;
         self.mg.mark_ctx = mbe::CTX_INST | d.module as i64;
         let ok = self.blk_wrapper_defs(d, key);
@@ -16926,7 +15215,6 @@ extend CEmit {
         return ok;
     }
 
-    // The LIR of extern fn `d`'s wrapper; the module's C instance unit defines one LIR cannot.
     fn blk_lir(self: &mut Self, d: DefId) {
         let ctx0 = self.mg.mark_ctx;
         self.mg.mark_ctx = mbe::CTX_INST | d.module as i64;
@@ -16944,7 +15232,6 @@ extend CEmit {
         self.lir = Some(l);
     }
 
-    /// The LIR, taken for good (`driver::emit::lir_stage`): nothing the lowering demanded is left to lower.
     pub(package) fn lir_done(self: &mut Self) Option<Box<lw::Lower>> {
         assert(
             self.blk_due.len() == 0 && self.dyn_due.len() == 0,
@@ -16953,11 +15240,9 @@ extend CEmit {
         return replace(&mut self.lir, Option::<Box<lw::Lower>>::None);
     }
 
-    // Give the LIR back after a lowering, then lower the wrappers that lowering spelled (`blk_due`).
     pub(package) fn lir_put(self: &mut Self, l: Box<lw::Lower>) {
         self.lir = Some(l);
         let mut i: usize = 0;
-        // A wrapper's lowering may spell another wrapper: each is spelled once (`blk_seen`).
         while i < self.blk_due.len() {
             let d = self.blk_due[i];
             i += 1;
@@ -16967,8 +15252,6 @@ extend CEmit {
         if self.dyn_flushing {
             return;
         }
-        // The dyn tables the lowering demanded; a table's thunks may demand more, each once
-        // (`dyn_tab_seen`).
         self.dyn_flushing = true;
         let mut k: usize = 0;
         while k < self.dyn_due.len() {
@@ -16987,14 +15270,11 @@ extend CEmit {
         self.dyn_flushing = false;
     }
 
-    // The name of the `@blocking` wrapper of extern fn `d`: `__sc_blk_` and `blk_stem`.
     fn blk_name(self: &mut Self, d: DefId, out: &mut String) {
         out.push_str("__sc_blk_");
         self.blk_stem(d, out);
     }
 
-    // The declaring module's path (`::` as `__`), `__` and the fn's C name: two modules that bind one C
-    // function get a wrapper each.
     fn blk_stem(self: &mut Self, d: DefId, out: &mut String) {
         let path = self.p().modules.at(d.module as usize).path.as_str();
         for i in 0..path.len() {
@@ -17015,10 +15295,9 @@ extend CEmit {
     fn blk_wrapper_defs(self: &mut Self, d: DefId, key: u64) bool {
         let a = self.p().module_ast_const(d.module);
         let f = a.ext(d.node).function;
-        // The C symbol the wrapper calls: the `@import` pin, a scoped header's alias.
         let mut nm = String::new();
         let _ = self.mg.fn_sym(d.module, d.node, DefId { module: 0, node: NODE_NONE }, &mut nm);
-        let mut wn = String::new(); // the wrapper's name after `__sc_blk_`
+        let mut wn = String::new();
         self.blk_stem(d, &mut wn);
         let mut rt = TYPE_NONE;
         if f.returns.len == 1 {
@@ -17030,8 +15309,6 @@ extend CEmit {
             let y = *a.type_at(rt);
             is_void = y.kind == TypeKind::TYPE_BUILTIN && y.builtin() == BuiltinType::BT_VOID;
         }
-        // The env holds the values as the signatures pass them (a 128-bit integer as C's `__int128`:
-        // `Mangler::ret_ctype`).
         if is_void {
             rty.push_str("void");
         } else if !self.mg.ret_ctype(d.module, rt, "", &mut rty) {
@@ -17077,8 +15354,6 @@ extend CEmit {
             self.blk_defs.push_str("_env *__v = (__sc_blk_");
             self.blk_defs.push_string(&wn);
             self.blk_defs.push_str("_env *)__e; ");
-            // C declares the extern's pointers to arrays of aggregates as pointers to the arrays, the
-            // wrapper's as wrapper pointers (`Mangler::ptr_wraps`): those values convert.
             if !is_void {
                 self.blk_defs.push_str("__v->r = ");
                 if self.wrap_ptr_in(d.module, rt) {
@@ -17099,7 +15374,6 @@ extend CEmit {
                 let pid = a.list(f.params)[k as usize];
                 let pt = a.type_of(a.at_const(pid).as_data.parameter.ty);
                 if a.type_at(pt).kind == TypeKind::TYPE_ARRAY {
-                    // C cannot assign an array: the env field takes a copy of the caller's.
                     self.blk_defs.push_str("memcpy(__v.a");
                     self.blk_defs.push_u64(k);
                     self.blk_defs.push_str(", a");
@@ -17128,10 +15402,8 @@ extend CEmit {
         if self.lir_on(d.module) {
             self.blk_lir(d);
         } else if !self.mg.macro_on && (self.backends[d.module as usize] & BK_LIR) != 0 {
-            // A call a lowering spells: the LIR is out until that lowering ends.
             self.blk_due.push(d);
         }
-        // Cross-TU call sites see the wrapper through the shared protos.
         if !self.emit_blk_decl(d, &wn, &rty, &wrap_params, rt, true) {
             return false;
         }
@@ -17172,9 +15444,6 @@ extend CEmit {
         return ok;
     }
 
-    // For a parameter of type `pt` of extern fn `d` that the emitted prototype spells `T const (*)[M]`
-    // (a nested array of a header-less extern: ISO C before C23 takes the non-const array only through
-    // a cast, `-Wpedantic`), write the cast to `o`. A header declares its own parameter type.
     fn ext_nested_cast(self: &mut Self, d: DefId, pt: TypeId, o: &mut String) bool {
         let a = self.p().module_ast_const(d.module);
         let y = *a.type_at(pt);
@@ -17189,9 +15458,6 @@ extend CEmit {
         return ok;
     }
 
-    // The wrapper of extern fn `d` (`extern_arr_callee`) that is no `@blocking` one: `<wrapper
-    // name>(<params>)` copies each array argument into a local and calls the C function `nm` with the
-    // copies. The wrapper's frame holds the copies for the call only.
     fn copy_thunk_def(
         self: &mut Self,
         d: DefId,
@@ -17266,8 +15532,6 @@ extend CEmit {
         return true;
     }
 
-    // The memo keys carry the emission context (the cross-TU edge is per context), so entries
-    // of every instance-shard context coexist through the drain; a module context starts empty.
     fn sym_memo_ctx_check(self: &mut Self) {
         if self.sym_memo_ctx != self.mg.mark_ctx {
             if self.sym_memo_ctx < mbe::CTX_INST || self.mg.mark_ctx < mbe::CTX_INST {
@@ -17281,13 +15545,10 @@ extend CEmit {
         }
     }
 
-    // The memo key of `k` under the current context.
     const fn sym_mk(self: &Self, k: u64) u64 {
         return k ^ ((self.mg.mark_ctx + 2) as u64).wrapping_mul(0x9E3779B97F4A7C15u64);
     }
 
-    // The reserved-identifier hash of a plain concrete call's memoized symbol, or 0 when the memo
-    // holds none for `callee` (a spelling is then needed).
     fn sym_memo_hash(self: &mut Self, callee: DefId) u64 {
         self.sym_memo_ctx_check();
         let mk = self.sym_mk(skey_mix(0, callee.module as u64 << 32 | callee.node as u64));
@@ -17297,8 +15558,6 @@ extend CEmit {
         };
     }
 
-    // FNV-1a fold of the active substitution env into `h`, then of receiver instance `rit` (pool
-    // `rpm`) when `is_minst`: the part every demand fingerprint shares.
     const fn env_fp(self: &Self, h0: u64, rpm: ModuleId, rit: &TyInstance, is_minst: bool) u64 {
         let mut h = h0;
         for k in 0..self.mg.subs.len() {
@@ -17317,7 +15576,6 @@ extend CEmit {
         return h;
     }
 
-    // A generic call's fingerprint: `env_fp` plus the call's bound targs (pool `b.module`).
     const fn call_fp(
         self: &Self,
         h0: u64,
@@ -17340,9 +15598,6 @@ extend CEmit {
         return h;
     }
 
-    // The callee's C symbol: the frozen fn symbol plus `__<targ>` per bound generic argument
-    // (free-fn specializations and generic methods share that composition). `iface`: a bound
-    // call's conformance (`Terminator.iface`), TYPE_NONE otherwise.
     pub(package) fn callee_sym(
         self: &mut Self,
         b: &ir::CoreBody,
@@ -17363,17 +15618,10 @@ extend CEmit {
         return r;
     }
 
-    // The set a call of `callee` from the body being emitted runs it under: that body's set when it
-    // holds a backend entry the build's features do not and `callee` is a function with a vector body
-    // that states no features itself (`inl::InlineStore::vec_body`); else empty, the callee's own
-    // symbol. The clone is the same body compiled with the caller's features (the planner's entries,
-    // the C target attribute): every `Simd` operation gives the same bits in either.
-    // Whether two SIMD plans select different lowering forms or backend table entries.
     const fn plan_diff(a: sp::Plan, b: sp::Plan) bool {
         return a.form != b.form || a.entry != b.entry || a.combine != b.combine || a.chunk_lanes != b.chunk_lanes || a.chunks != b.chunks;
     }
 
-    // Whether `op` over `n` lanes of `bt` with result `rbt` plans differently between `fs_lo` and `fs_hi`.
     const fn op_tier_diff(
         self: &Self,
         fs_lo: cf::CpuFeatureSet,
@@ -17400,9 +15648,6 @@ extend CEmit {
         );
     }
 
-    // Concrete SIMD lane count and element builtin type of local type `t` in module `m`, without generic
-    // substitution. Returns false when `t` is not a vector/mask; sets `*generic = true` when a vector
-    // has unresolved generic lanes or element type.
     const fn body_vec_ty(
         self: &Self,
         m: ModuleId,
@@ -17442,9 +15687,6 @@ extend CEmit {
         return true;
     }
 
-    // Bitmask of `simd_levels` indices `k` where `d`'s vector body (or its transitive `vec_body` callees)
-    // actually plans a SIMD operation differently from the previous nested tier (or widens vectors past
-    // 16 bytes). Generic bodies conservatively return all active tiers (`all_mask`).
     fn body_tier_mask(self: &Self, d: DefId, depth: u32) u32 {
         let p = self.p();
         let n = p.simd_levels.len();
@@ -17460,6 +15702,7 @@ extend CEmit {
         if all_mask == 0 {
             return 0u32;
         }
+        // Safety: caller guarantees `p.inl_store` is a valid read-only `InlineStore` when non-null.
         let vb = switch unsafe (*(p.inl_store as *const inl::InlineStore)).vec_body_ref(d) {
             Some(x) => x,
             None => {
@@ -17471,7 +15714,6 @@ extend CEmit {
         }
         let m = vb.module;
         let a = p.module_ast_const(m);
-        // Generic SIMD functions (e.g. `Simd<T, N>`) keep all tiers so monomorphized instances never lose one.
         for i in 0..vb.locals_len() {
             let mut ln: u64 = 0;
             let mut lbt = BuiltinType::BT_VOID;
@@ -17668,6 +15910,7 @@ extend CEmit {
                 }
             }
             let term = &bk.term;
+            // Safety: `p.inl_store` is verified non-null on entry and read-only during emission.
             if term.kind == ir::TM_CALL && term.callee.node != NODE_NONE && unsafe (*(p.inl_store as *const inl::InlineStore)).vec_body(
                 term.callee,
             ) != null {
@@ -17683,7 +15926,6 @@ extend CEmit {
         return mask;
     }
 
-    // Whether set `fs` holds a backend entry the build's features do not.
     const fn plans_beyond_build(self: &Self, fs: cf::CpuFeatureSet) bool {
         let p = self.p();
         for i in 0..p.simd_table.len() {
@@ -17701,6 +15943,7 @@ extend CEmit {
         if callee.node == NODE_NONE || p.inl_store == null || cf::contains(self.build_fs, self.fs) {
             return none;
         }
+        // Safety: `p.inl_store` is checked non-null above and read-only during emission.
         if !cf::is_empty(p.fn_features(callee.module, callee.node)) || unsafe (*(p.inl_store as *const inl::InlineStore)).vec_body(
             callee,
         ) == null {
@@ -17729,12 +15972,6 @@ extend CEmit {
         return ast::pick(self.plans_beyond_build(self.fs), self.fs, none);
     }
 
-    // The run-time choice of body `b` (symbol `name`, `__r` when `split`): a function with vector code
-    // and no features of its own, emitted with the build's, opens with one forwarding call per level
-    // of `simd_levels` the CPU has, the highest first, to its copy compiled with that level's
-    // features (`<name>__fs<hex>`, demanded here). `__sc_simd_lvl()` (the forward header) reads the
-    // detector once. A copy calls copies (`clone_set`): the check runs where code without the
-    // features enters vector code. Without `text`, the copies' demands, and their symbols into `disp`.
     fn dispatch_prologue(
         self: &mut Self,
         b: &ir::CoreBody,
@@ -17756,6 +15993,7 @@ extend CEmit {
         ).ext(d.node).function.is_variadic() {
             return;
         }
+        // Safety: `p.inl_store` is checked non-null above and read-only during emission.
         if !cf::is_empty(p.fn_features(d.module, d.node)) || unsafe (*(p.inl_store as *const inl::InlineStore)).vec_body(
             d,
         ) == null && !inl::has_native_lanes(b) {
@@ -17770,7 +16008,6 @@ extend CEmit {
         while k > 0 {
             k -= 1;
             let fs = p.simd_levels[k];
-            // A level that plans no vector operation differently for this body copies no vector code.
             if (tmask & 1u32 << k as u32) == 0 || !self.plans_beyond_build(fs) {
                 continue;
             }
@@ -17830,14 +16067,10 @@ extend CEmit {
         }
     }
 
-    // A feature clone's symbol and closure suffix: `__fs` and the hex words of the features beyond the
-    // build's.
     fn clone_sfx(self: &Self, dst: &mut String) {
         clone_sfx_of(self.fs, cf::close(self.p().features), dst);
     }
 
-    // callee_sym for call terminator `t`: the receiver type is the first argument's, the destination
-    // type the single destination's (when `with_dest`).
     pub(package) fn term_callee_sym(
         self: &mut Self,
         b: &ir::CoreBody,
@@ -17856,8 +16089,6 @@ extend CEmit {
         return self.callee_sym(b, t.callee, t.targs_start, t.targs_len, recv_ty, dest_ty, t.iface, t.recv, dst);
     }
 
-    // Whether `d` is an `extern "C"` function: C declares its pointers to arrays of aggregates as
-    // pointers to the arrays, where the emitted C holds wrapper pointers (`Mangler::ptr_wraps`).
     const fn extern_fn(self: &Self, d: DefId) bool {
         if d.node == NODE_NONE {
             return false;
@@ -17866,7 +16097,6 @@ extend CEmit {
         return fnn.kind == NodeKind::NODE_FUNCTION && self.p().module_ast_const(d.module).ext(d.node).function.is_extern();
     }
 
-    // Whether `(b.module, t)` is a pointer or reference to an array its C spelling wraps.
     fn wrap_ptr(self: &mut Self, b: &ir::CoreBody, t: TypeId) bool {
         let mut rm = b.module;
         let mut rt = t;
@@ -17874,10 +16104,6 @@ extend CEmit {
         return self.wrap_ptr_in(rm, rt);
     }
 
-    // Whether extern function `d` takes a fixed array by value. C passes the array's address and the C
-    // callee may write through it, so every call and every use as a value goes through a wrapper
-    // (`blk_wrapper`) that hands C a copy: a `const` array (a field read through `&T`) then passes and
-    // the caller's array stays as it was.
     fn extern_arr_callee(self: &Self, d: DefId) bool {
         if !self.extern_fn(d) {
             return false;
@@ -17892,7 +16118,6 @@ extend CEmit {
         return false;
     }
 
-    // Whether parameter `i` of function `d` is declared a pointer to `void`.
     fn void_ptr_param(self: &Self, d: DefId, i: u32) bool {
         let pty = self.param_decl_ty(d, i);
         if pty == TYPE_NONE {
@@ -17907,7 +16132,6 @@ extend CEmit {
         return e.kind == TypeKind::TYPE_BUILTIN && e.builtin() == BuiltinType::BT_VOID;
     }
 
-    // Whether `(b.module, t)` is a pointer or reference to something other than `void`.
     fn typed_ptr(self: &Self, b: &ir::CoreBody, t: TypeId) bool {
         if t == TYPE_NONE {
             return false;
@@ -17929,7 +16153,6 @@ extend CEmit {
         return !(e.kind == TypeKind::TYPE_BUILTIN && e.builtin() == BuiltinType::BT_VOID);
     }
 
-    // `wrap_ptr` of resolved `(m, t)`.
     fn wrap_ptr_in(self: &mut Self, m: ModuleId, t: TypeId) bool {
         if t == TYPE_NONE {
             return false;
@@ -17941,8 +16164,6 @@ extend CEmit {
         );
     }
 
-    // Intern `sym` under `mk` for the current mark_ctx (see sym_memo_ctx_check), its demand pending
-    // when `pend`.
     fn sym_memo_put(self: &mut Self, mk: u64, sym: &String, pend: bool) {
         self.sym_memo.insert(mk, self.sym_off.len() as u64 | pend as u64 << 63);
         self.sym_off.push(self.sym_pool.len() as u32);
@@ -17951,8 +16172,6 @@ extend CEmit {
         self.sym_pool.push_string(sym);
     }
 
-    // The memoized spelling under `mk`, appended to `dst`: 0 when none is interned, 1 when it is,
-    // 2 when its demand is pending.
     fn sym_memo_get(self: &Self, mk: u64, dst: &mut String) u8 {
         return switch self.sym_memo.get(&mk) {
             Some(s) => {
@@ -17966,8 +16185,6 @@ extend CEmit {
         };
     }
 
-    // Whether interface member `f`'s first parameter has type `Self`, behind references or pointers.
-    // Whether function `f`'s first parameter is `self` (a method, not an associated function).
     const fn self_first(self: &Self, f: DefId) bool {
         let ca0 = self.p().module_ast_const(f.module);
         let ps0 = ca0.ext(f.node).function.params;
@@ -17994,11 +16211,7 @@ extend CEmit {
         dst: &mut String,
     ) bool {
         let mut ok = true;
-        // freshness: `last_method_def` must reflect THIS call's resolution (arg emission reads it).
         self.mg.last_method_def = DefId { module: 0, node: NODE_NONE };
-        // `@blocking`: the call goes to the generated wrapper, which hands the work to the
-        // blocking pool and parks this coroutine rather than holding a worker thread. An extern with
-        // an array parameter goes to its wrapper as well, which copies the array (`extern_arr_callee`).
         if callee.node != NODE_NONE && (self.blocking_callee(callee) || self.extern_arr_callee(callee)) {
             if !self.blk_wrapper(callee) {
                 return self.fail("blocking-wrap");
@@ -18006,22 +16219,15 @@ extend CEmit {
             self.blk_name(callee, dst);
             return true;
         }
-        // An interface member with a DEFAULT body emits once per conforming type:
-        // `<ifacepfx><Target>__<method>` for concrete receivers, `<InstName>__<method>` for instances.
         if self.mg.in_interface(callee.module, callee.node) != NODE_NONE {
             let mut rm6 = b.module;
             let mut rt6 = recv_ty;
             let mut got = false;
-            // An associated function called through a type parameter names its implementor by the
-            // parameter (`Terminator.recv`).
             if impl_ty != TYPE_NONE {
                 self.rty(b, impl_ty, &mut rm6, &mut rt6);
                 let k6 = self.p().module_ast_const(rm6).type_at(rt6).kind;
                 got = k6 == TypeKind::TYPE_STRUCT || k6 == TypeKind::TYPE_ENUM || k6 == TypeKind::TYPE_INSTANCE || k6 == TypeKind::TYPE_BUILTIN || k6 == TypeKind::TYPE_SIMD || k6 == TypeKind::TYPE_MASK;
             }
-            // The first argument names the implementor only when its parameter is `Self` (behind
-            // references or pointers): an associated function's other first argument
-            // (`T::from(x)`) is an unrelated value, and its `Self` result names the implementor.
             if !got && recv_ty != TYPE_NONE && self.p().self_typed_param0(callee) {
                 self.rty(b, recv_ty, &mut rm6, &mut rt6);
                 self.peel_refs(&mut rm6, &mut rt6);
@@ -18036,8 +16242,6 @@ extend CEmit {
             if !got {
                 return self.fail("iface-default-recv");
             }
-            // A generic interface method's own arguments (the trailing ones of the call's) bind the
-            // method the call dispatches to by position.
             let own = self.p().module_ast_const(callee.module).ext(callee.node).function.generics.len;
             let tn = pick(own < targs_len, own, targs_len);
             let tat: []TypeId = if tn != 0 {
@@ -18060,8 +16264,6 @@ extend CEmit {
                     dst,
                 );
             }
-            // A bound call on a generic interface: the conformance with the bound's arguments,
-            // resolved under this instance (`conf_for_args`), and its default bodies' suffix.
             let dy = *self.p().module_ast_const(b.module).type_at(iface);
             let iit = *self.p().module_ast_const(b.module).instance(dy.as_data.inst);
             let conf = self.conf_for_args(rm6, rt6, b.module, &iit);
@@ -18075,8 +16277,6 @@ extend CEmit {
             self.sput(csfx);
             return ok6;
         }
-        // A call inside a monomorphized generic function targeting a generative struct's template
-        // extend method redirects to the concrete synthesized method for the grounded receiver.
         if self.p().has_gen_syntax {
             let cext = self.p().module_ast_const(callee.module).container_of(callee.node);
             if cext != NODE_NONE && self.p().is_gen_tmpl_ext(callee.module, cext) {
@@ -18130,6 +16330,7 @@ extend CEmit {
                             }
                             if ok_g {
                                 let da = self.p().module_ast_ptr(b.module);
+                                // Safety: `da` is `b.module`'s valid AST pool during serial generative-type resolution.
                                 let raw_t = unsafe (*da).intern_instance(td.module, td.node, ga[0..ng as usize]);
                                 let gm = self.p().gen_ty_of(raw_t);
                                 gty = pick(gm != TYPE_NONE, gm, raw_t);
@@ -18158,28 +16359,19 @@ extend CEmit {
                 }
             }
         }
-        // A keyed extend's method (`ext_keyed`): the call's arguments are the extend's, then the
-        // method's own, and spell the instance as a generic function's do.
         let keyed = self.mg.in_keyed_extend(callee.module, callee.node);
         let is_minst = self.mg.in_generic_extend(callee.module, callee.node) && !keyed;
         let mut rit = TyInstance { decl: NODE_NONE };
-        let mut rpm = b.module; // the pool the receiver instance (and its args) live in
-        let mut recv_targs = false; // the call's bound args NAME the receiver (turbofish assoc fn)
-        let mut dest_inst = false; // the destination type names the receiver instance
+        let mut rpm = b.module;
+        let mut recv_targs = false;
+        let mut dest_inst = false;
         if is_minst {
-            // A generic extend's method emits per receiver instance: `<InstName>__<method>`.
             let tgt = self.mg.method_target(callee.module, callee.node);
-            // arg0 spells the receiver only for methods: a static assoc fn's first argument is an
-            // unrelated value (`convert(&narrow)` targets the WIDE instance, named by the dest).
             if self.self_first(callee) {
                 rit = self.recv_inst(b, recv_ty, tgt, &mut rpm);
             }
             if rit.decl == NODE_NONE && impl_ty != TYPE_NONE {
-                // `Type::<Args>::f::<U>()`: the qualifying instance (`Terminator.recv`) names the
-                // receiver, and the call's bound args are the function's own.
                 rit = self.recv_inst(b, impl_ty, tgt, &mut rpm);
-                // A qualifier without the arguments the extend's target fixes (`V::new` of `extend<T>
-                // V<T, 3>`) names no instance of its own: the destination's type does.
                 let ta = self.p().module_ast_const(tgt.module);
                 let tk = ta.at_const(tgt.node).kind;
                 if rit.decl != NODE_NONE && (tk == NodeKind::NODE_STRUCT || tk == NodeKind::NODE_ENUM) && rit.n as u32 < ta.ext(
@@ -18199,8 +16391,6 @@ extend CEmit {
                 dest_inst = rit.decl != NODE_NONE;
             }
             if rit.decl == NODE_NONE && targs_len != 0 && tgt.node != NODE_NONE {
-                // `Type::<Args>::assoc()`: no receiver value or typed dest; the checker's bound
-                // args ARE the target's generic arguments (inst_name resolves each through the env).
                 let tda = self.p().module_ast_const(tgt.module);
                 let tk9 = tda.at_const(tgt.node).kind;
                 if (tk9 == NodeKind::NODE_STRUCT || tk9 == NodeKind::NODE_ENUM) && tda.ext(tgt.node).aggregate.generics.len == targs_len && targs_len <= 8 {
@@ -18215,9 +16405,6 @@ extend CEmit {
                 }
             }
             if rit.decl == NODE_NONE && tgt.node != NODE_NONE {
-                // Inside a generic-extend instance, `Type::<OwnParams>::assoc()` names the
-                // CURRENT receiver: every target generic is bound in the active env (the demand
-                // snapshot keys struct params by (target module, param node)).
                 let tda = self.p().module_ast_const(tgt.module);
                 let tk9 = tda.at_const(tgt.node).kind;
                 if tk9 == NodeKind::NODE_STRUCT || tk9 == NodeKind::NODE_ENUM {
@@ -18264,7 +16451,6 @@ extend CEmit {
                 return self.fail("method-inst");
             }
         } else if targs_len == 0 && !cf::is_empty(self.clone_set(callee)) {
-            // A feature clone of a concrete function: its symbol and a demand for its body.
             let tgt0 = self.mg.method_target(callee.module, callee.node);
             if !self.mg.fn_sym(callee.module, callee.node, tgt0, sym) {
                 return self.fail("callee-sym");
@@ -18296,8 +16482,6 @@ extend CEmit {
             dst.push_string(sym);
             return true;
         } else if targs_len == 0 {
-            // Plain concrete call: no targ suffix, no demand record; the symbol depends
-            // only on the declaration (and mark_ctx, for the cross-TU edge), so memoize.
             self.sym_memo_ctx_check();
             let mk = self.sym_mk(skey_mix(0, callee.module as u64 << 32 | callee.node as u64));
             if self.sym_memo_get(mk, dst) != 0 {
@@ -18312,7 +16496,6 @@ extend CEmit {
             return true;
         }
         if self.snap_out != null {
-            // The bindings the callee's instance reads (`callee_binds`).
             self.snap_took = !dest_inst;
             let dst_snap = self.snap_out;
             self.callee_snap_into(
@@ -18325,19 +16508,13 @@ extend CEmit {
                 recv_targs,
                 targs_start,
                 targs_len,
+                // Safety: non-null `dst_snap` points to the caller's live substitution snapshot vector.
                 unsafe &mut *dst_snap,
             );
         }
-        // A generic call's symbol is a pure function of the callee, the receiver instance, the
-        // bound targs and the active env: the same fingerprint the demand dedup keys on, minus
-        // the spelling itself, interns it (a first spelling records its demand and cross-TU
-        // edges; the journal mode replays every attempt, so it spells each time). A spelling
-        // without demand collection (the setup_locals probe) interns it pending: the first
-        // collecting call reuses the text and records the demand.
         let mut mk1: u64 = 0;
         let memo9 = !self.mg.rec_on;
         let mut pend = false;
-        // A feature clone of the instance (`clone_set`): its own symbol, set and closure suffix.
         let cfs = self.clone_set(callee);
         let mut csfx9 = String::new();
         if !cf::is_empty(cfs) {
@@ -18368,7 +16545,6 @@ extend CEmit {
                 if !self.mg.inst_name(rpm, &rit, sym) {
                     ok = self.fail("callee-inst");
                 }
-                // The instance body's prototype lives in the method's declaring module.
                 self.mg.mark_used(callee.module);
                 if ok && !self.mg.inst_method(callee, sym) {
                     ok = self.fail("callee-inst");
@@ -18399,7 +16575,6 @@ extend CEmit {
                 self.sym_memo_put(mk1, sym, !self.collect_demand);
             }
         } else {
-            // The probe's spelling: its slot no longer pends.
             let e = *self.sym_memo.get(&mk1).unwrap();
             self.sym_memo.insert(mk1, e & 0x7FFFFFFFFFFFFFFFu64);
         }
@@ -18407,8 +16582,6 @@ extend CEmit {
             let ca = self.p().module_ast_const(callee.module);
             let fd = ca.at_const(callee.node);
             if fd.kind == NodeKind::NODE_FUNCTION && !ca.ext(callee.node).function.is_extern() && ca.ext(callee.node).function.body != NODE_NONE {
-                // fingerprint of what the snapshot + suffix WOULD hold (env, receiver, targs):
-                // duplicates skip the clone/snapshot entirely.
                 let dk9 = self.call_fp(fnv(sym.as_str()), b, rpm, &rit, is_minst, targs_start, targs_len, recv_targs);
                 let fresh9 = !self.demand_seen.contains(&dk9);
                 if !fresh9 && !self.mg.rec_on {
@@ -18450,8 +16623,6 @@ extend CEmit {
         return ok;
     }
 
-    // The bindings of a generic call's callee instance: the active env, then the receiver instance's
-    // arguments for a generic extend's method, a keyed extend's arguments, and the callee's own.
     fn callee_snap_into(
         self: &mut Self,
         b: &ir::CoreBody,
@@ -18523,8 +16694,6 @@ extend CEmit {
         return snap;
     }
 
-    /// The bindings call `t` of body `b` binds its callee's generic parameters with (none for a
-    /// concrete callee) into `out`, after the active env's: what its parameter and result types read.
     pub(package) fn callee_binds(self: &mut Self, b: &ir::CoreBody, t: &ir::Terminator, out: &mut Vector<mbe::MSub>) {
         out.clear();
         let mut s = self.sget();
@@ -18534,9 +16703,6 @@ extend CEmit {
         self.sput(s);
     }
 
-    /// `term_callee_sym` of call `t` of body `b` with its destination type, putting the callee's bindings
-    /// into `out` as `callee_binds` does (`out` cleared first). Whether they are `callee_binds`' (into
-    /// `took`): not when the destination type named the receiver instance, or when no binding was made.
     pub(package) fn term_callee_sym_binds(
         self: &mut Self,
         b: &ir::CoreBody,
@@ -18554,8 +16720,6 @@ extend CEmit {
         return ok;
     }
 
-    // `*(T const volatile *)(p)`: the object of type `t` pointer operand `p` addresses, as a volatile
-    // lvalue (`ro`: read only). C performs each access of it exactly once and in order.
     fn volatile_lvalue(self: &mut Self, b: &ir::CoreBody, p: ir::OperandId, t: TypeId, ro: bool, dst: &mut String) bool {
         dst.push_str("(*(");
         let ok = self.ty_c(b.module, t, mbe::if_s(ro, "const volatile *", "volatile *"), dst);
@@ -18565,7 +16729,6 @@ extend CEmit {
         return ok && okp;
     }
 
-    // IN_VOLATILE_STORE(p, v): `*(T volatile *)(p) = v;`. A zero-sized value has no bytes to write.
     fn emit_volatile_store(self: &mut Self, o: &mut String, b: &ir::CoreBody, rv: &ir::Rvalue) bool {
         let v = b.oper_arg((rv.a + 1) as usize);
         let vt = self.operand_ty(b, v);
@@ -18580,7 +16743,6 @@ extend CEmit {
         return ok;
     }
 
-    // A fixed array flowing into a slice-typed destination wraps `{ arr, N }` (the C array decays).
     fn arr_slice_wrap(self: &mut Self, b: &ir::CoreBody, opid: ir::OperandId, want: TypeId, dst: &mut String) bool {
         let opP = b.operand(opid);
         if opP.kind != ir::OP_COPY && opP.kind != ir::OP_MOVE {
@@ -18613,12 +16775,8 @@ extend CEmit {
             return false;
         }
         dst.push_str("){ .ptr = ");
-        // A zero-length array has no element to point at: the view points at the aligned sentinel,
-        // like a reference to a zero-sized value. A view of arrays of aggregates holds a pointer
-        // to their wrapper struct (`Mangler::ptr_wraps`): the decayed array pointer converts.
         let mut ok = true;
         if alen == 0 || self.mg.is_zst(rm, it.args[0]) {
-            // An array of zero-sized elements has no storage either.
             let mut am = b.module;
             let mut at = opP.ty;
             self.rty(b, opP.ty, &mut am, &mut at);
@@ -18635,8 +16793,6 @@ extend CEmit {
         return ok;
     }
 
-    // Whether place `place` is a C lvalue no `const` qualifies: a local's own storage (no static), or
-    // its one leading dereference of a `&mut T` or `*mut T` local. Any other path is not known here.
     fn place_writable_c(self: &Self, b: &ir::CoreBody, place: ir::PlaceId) bool {
         let pl = b.place(place);
         let d = b.local(pl.base);
@@ -18670,17 +16826,12 @@ extend CEmit {
         if ty.kind != TypeKind::TYPE_REFERENCE && ty.kind != TypeKind::TYPE_POINTER {
             return true;
         }
-        // A mutable address of a place C may spell `const` (one reached through `&T`, an interior
-        // `UnsafeCell` borrow) is cast.
         if ty.qualifier == TypeQualifier::TYPE_QUAL_MUT as u8 && !self.place_writable_c(b, place) {
             return true;
         }
         let mut em = tm;
         let mut et = ty.as_data.elem;
         let _ = self.mg.resolve(tm, ty.as_data.elem, &mut em, &mut et);
-        // A pointer to a fixed array spells its element unqualified (`Mangler`), while the address of
-        // an array reached through a `const` path is `const T (*)[N]`: C11 converts neither into the
-        // other, so the address is cast.
         let ek = self.p().module_ast_const(em).type_at(et).kind;
         if ek == TypeKind::TYPE_ARRAY && !self.mg.ptr_wraps(em, et) {
             return true;
@@ -18688,7 +16839,6 @@ extend CEmit {
         let mut pm = b.module;
         let mut pt = b.place(place).ty;
         self.rty(b, pt, &mut pm, &mut pt);
-        // A pointer to an array of aggregates names the array's wrapper struct (`Mangler::ptr_wraps`).
         return em != pm || et != pt || self.mg.ptr_wraps(em, et);
     }
 
@@ -18699,7 +16849,6 @@ extend CEmit {
                 return true;
             }
             if rv.b == 1 && self.rty_y(b, b.operand(rv.a).ty).kind == TypeKind::TYPE_INSTANCE {
-                // `[]mut T` as `[]T`: the same pointer and length in the shared view's struct.
                 let mut sv = self.sget();
                 let mut ok = self.emit_operand(b, rv.a, &mut sv);
                 dst.push_str("(");
@@ -18711,7 +16860,6 @@ extend CEmit {
             return self.emit_operand(b, rv.a, dst);
         }
         if (rv.kind == ir::RV_BINARY || rv.kind == ir::RV_UNARY) && self.rty_y(b, rv.target).kind == TypeKind::TYPE_MASK {
-            // A mask operator over the lane bits; `!` keeps the bits above the N lanes 0.
             let mut n: i64 = 0;
             let mut bt = BuiltinType::BT_VOID;
             let _ = self.vec_ty(b, rv.target, &mut n, &mut bt);
@@ -18731,10 +16879,6 @@ extend CEmit {
             return ok;
         }
         if rv.kind == ir::RV_REF || rv.kind == ir::RV_ADDR {
-            // A reference to a zero-sized value binds to the aligned sentinel, EXCEPT `&*p`,
-            // which stays the pointer itself (cheaper, and keeps whatever provenance p carried). A
-            // void-typed place (a generic member instantiated at `void`) has no C member or variable
-            // at all, so its address is the sentinel too.
             {
                 let pty9 = b.place(rv.a).ty;
                 let rpl9 = b.place(rv.a);
@@ -18745,9 +16889,6 @@ extend CEmit {
                     self.rty(b, pty9, &mut rm9, &mut rt9);
                     let y9 = *self.p().module_ast_const(rm9).type_at(rt9);
                     let void9 = y9.kind == TypeKind::TYPE_BUILTIN && y9.builtin() == BuiltinType::BT_VOID;
-                    // A zero-sized FIELD of a sized struct (a flexible array member) sits at its
-                    // offset inside that struct: the address is the struct's plus the offset. A
-                    // `void` field has no place in it.
                     let lastj = rpl9.proj_start as usize + rpl9.proj_len as usize;
                     if !void9 && rpl9.proj_len != 0 && b.proj((lastj - 1) as u32).kind == ir::PJ_FIELD {
                         let ownt = if rpl9.proj_len > 1 {
@@ -18758,7 +16899,6 @@ extend CEmit {
                         let mut om = b.module;
                         let mut ot = ownt;
                         self.rty(b, ownt, &mut om, &mut ot);
-                        // Only a struct field: a tuple element and an enum payload keep the sentinel.
                         let oa = self.p().module_ast_const(om);
                         let oy = *oa.type_at(ot);
                         let mut ostruct = oy.kind == TypeKind::TYPE_STRUCT;
@@ -18767,8 +16907,6 @@ extend CEmit {
                             ostruct = self.p().module_ast_const(oi.module).at_const(oi.decl).kind == NodeKind::NODE_STRUCT;
                         }
                         if ostruct && !self.erased(b, ownt) {
-                            // The layout reads concrete types only: an instance over the body's
-                            // parameters (`Holder<A>`) grounds through the substitutions first.
                             let mut gt = ot;
                             if !oa.type_concrete(ot) && !self.mg.ground(om, ot, om, &mut gt) {
                                 return self.fail("zst-field-offset");
@@ -18786,13 +16924,8 @@ extend CEmit {
                     return self.zst_sentinel_ref(rm9, rt9, dst);
                 }
             }
-            // Cast to the recorded result type: u8 buffers reborrowed as char pointers (and
-            // const-ness adjustments) are checker-approved.
             let rpl = b.place(rv.a);
             let cancels = rpl.proj_len != 0 && b.proj(rpl.proj_start + rpl.proj_len - 1).kind == ir::PJ_DEREF;
-            // An array's address becomes a pointer to its wrapper struct (`Mangler::ptr_wraps`) as a
-            // value converted through `__sc_wrap` (`void *`): the elements are only ever accessed
-            // as elements, through the member `e`, and no cast applies to the address itself.
             let wrap = !cancels && self.mg.ptr_wraps(b.module, rpl.ty);
             if self.ref_cast_needed(b, rv.target, rv.a) {
                 dst.push_str("(");
@@ -18801,12 +16934,9 @@ extend CEmit {
                 }
                 dst.push_str(")");
             }
-            // `&*p` is `p`: a place ending in a dereference cancels the address-of, so emit the place
-            // with its trailing deref dropped and no `&`.
             if cancels {
                 return self.emit_place_lim(b, rv.a, rpl.proj_len - 1, dst);
             }
-            // An array parameter is a pointer in C: its value is the array's address.
             let arr_arg = rpl.proj_len == 0 && b.local(rpl.base).storage == ir::LS_ARG && self.rty_y(b, rpl.ty).kind == TypeKind::TYPE_ARRAY;
             dst.push_str(mbe::if_s(wrap, "__sc_wrap(", ""));
             if !arr_arg {
@@ -18820,13 +16950,9 @@ extend CEmit {
         }
         if rv.kind == ir::RV_CAST {
             if rv.b == ir::CAST_COERCE_FROM {
-                // The checker's selected conversion method, called as a plain C expression. A
-                // conv with its OWN generics (widen<M>) binds them from the argument, and its
-                // receiver is always the coercion TARGET.
                 let cvr = b.operand(rv.a).ty;
                 let cga = self.p().module_ast_const(rv.item.module);
                 let has_own = cga.at_const(rv.item.node).kind == NodeKind::NODE_FUNCTION && cga.ext(rv.item.node).function.generics.len != 0;
-                // A 128-bit integer result: C's `__int128` (`Mangler::ret_ctype`), into its limbs.
                 let k = self.c128_of(b, rv.target);
                 let mut ok = true;
                 if k != 0 {
@@ -18850,15 +16976,11 @@ extend CEmit {
                 return ok;
             }
             if rv.b != ir::CAST_NUMERIC && rv.b != ir::CAST_MASK_BITS && rv.b != ir::CAST_UNCHECKED {
-                // A vector and its array convert by `memcpy` at their store (`emit_vec_cast_store`).
                 return self.fail("cast");
             }
             if self.same_c_cast(b, &rv) {
                 return self.emit_operand(b, rv.a, dst);
             }
-            // A float converts to an integer saturating (`__sc_f2i_*`); C leaves an out-of-range value
-            // undefined, which `to_int_unchecked` (CAST_UNCHECKED, a plain C cast) requires its caller to
-            // exclude.
             let fb = self.int_builtin(b, b.operand(rv.a).ty);
             let tb = self.int_builtin(b, rv.target);
             if rv.b != ir::CAST_UNCHECKED && (fb == BuiltinType::BT_F32 || fb == BuiltinType::BT_F64) && (int_signed(tb) || bt_is_unsigned(
@@ -18882,8 +17004,6 @@ extend CEmit {
         if rv.kind == ir::RV_UNARY {
             let t = (rv.b as u8) as tt::TokenType;
             let ub = self.int_builtin(b, b.operand(rv.a).ty);
-            // Signed negation overflows at MIN (the checker rejects unsigned negation); a narrow unsigned
-            // `~` truncates to its width.
             let hop = if t == tt::TokenType::Minus && int_signed(ub) {
                 "neg"
             } else if t == tt::TokenType::Tilde && (ub == BuiltinType::BT_U8 || ub == BuiltinType::BT_U16) {
@@ -18902,7 +17022,6 @@ extend CEmit {
                 return okh;
             }
             if t == tt::TokenType::Minus {
-                // A negative constant operand parenthesizes: `--5.0` is a decrement.
                 let mut ev = self.sget();
                 let okm = self.emit_operand(b, rv.a, &mut ev);
                 let paren = ev.len() != 0 && ev.as_str().byte_at(0) == b'-';
@@ -18932,9 +17051,6 @@ extend CEmit {
             let mut bt4 = TYPE_NONE;
             let bref = self.bin_op_ty(b, rv.b, &mut bm4, &mut bt4);
             if (t == tt::TokenType::Plus || t == tt::TokenType::Minus) && rt4 != TYPE_NONE {
-                // C pointer arithmetic scales by the COMPLETE element type; a zero-sized element
-                // has none. `p +- n` is `p` (bytes cannot advance); `p - q` cannot yield a count
-                // and traps with its own diagnostic (rule: bytes cannot encode ZST elements).
                 let ya4 = *self.p().module_ast_const(rm4).type_at(rt4);
                 if ya4.kind == TypeKind::TYPE_POINTER {
                     let mut em4 = rm4;
@@ -18962,7 +17078,6 @@ extend CEmit {
                 }
             }
             if t == tt::TokenType::EqualEqual || t == tt::TokenType::BangEqual {
-                // Pattern tests compare `str` VALUES; C has no struct `==`.
                 if self.is_str_ty(rm4, rt4) {
                     if t == tt::TokenType::BangEqual {
                         dst.push_str("!");
@@ -18978,7 +17093,6 @@ extend CEmit {
                     return ok4;
                 }
                 if self.op_dispatch_agg(rm4, rt4) {
-                    // Aggregate equality dispatches through the type's `eq` (checker-approved).
                     if t == tt::TokenType::BangEqual {
                         dst.push_str("!");
                     }
@@ -18990,7 +17104,6 @@ extend CEmit {
             }
             if t == tt::TokenType::LessThan || t == tt::TokenType::LessThanEqual || t == tt::TokenType::GreaterThan || t == tt::TokenType::GreaterThanEqual {
                 if self.op_dispatch_agg(rm4, rt4) {
-                    // Aggregate ordering dispatches through the type's `cmp` (checker-approved).
                     dst.push_str("(");
                     if !self.agg_op_sym(rm4, rt4, "cmp", dst) {
                         return self.fail("struct-cmp");
@@ -19003,9 +17116,6 @@ extend CEmit {
                 }
             }
             {
-                // Arithmetic/bitwise on an AGGREGATE dispatches through the overload method the
-                // checker approved (compound assigns carry no op_method record; the old emitter
-                // re-derived the callee by name at emission, and so does this one).
                 let mn = t.op_method();
                 if mn.len() != 0 {
                     if self.op_dispatch_agg(rm4, rt4) {
@@ -19050,8 +17160,6 @@ extend CEmit {
                 dst.push_str(")");
                 return okf;
             }
-            // A comparison of a type parameter's values that are floats: their `Eq` and `Ord`, the total
-            // order of the encodings (`__sc_tkey_*`).
             let tk = self.total_key_fn(&rv, rm4, rt4);
             if tk.len() != 0 {
                 dst.push_str("(");
@@ -19111,8 +17219,6 @@ extend CEmit {
                 return true;
             }
             if y.kind == TypeKind::TYPE_INSTANCE {
-                // The views measure by their `len` field, std's `Array` by its storage; nothing else
-                // takes RV_LEN.
                 let dai = self.p().module_ast_const(rm);
                 let it = *dai.instance(y.as_data.inst);
                 if self.is_prelude(it.module, it.decl, "Slice") || self.is_prelude(it.module, it.decl, "SliceMut") {
@@ -19153,8 +17259,6 @@ extend CEmit {
             }
             self.mg.need_ty(rm0, rt0);
             let am = self.agg_module_res(rm0, rt0);
-            // a payload enum's tag reads through `->` on the last dereference: `self->tag`, not
-            // `(*self).tag`. A bare enum has no member, so its value stays a plain dereference.
             let payload = self.p().module_ast_const(am).enum_has_payload(decl);
             if payload {
                 let mut ndm: ModuleId = 0;
@@ -19163,7 +17267,6 @@ extend CEmit {
                 let mut nn = NODE_NONE;
                 let nk = self.mg.niche_ty(rm0, rt0, &mut ndm, &mut ndn, &mut ns, &mut nn);
                 if nk.kind != lay::NK_NONE {
-                    // The discriminant is a test of the payload's niche word.
                     let mut v = self.sget();
                     for _d in 0..derefs {
                         v.push_str("(*");
@@ -19180,7 +17283,6 @@ extend CEmit {
                 }
             }
             if payload && derefs == 0 && pl.proj_len != 0 && b.proj(pl.proj_start + pl.proj_len - 1).kind == ir::PJ_DEREF {
-                // a trailing dereference folds into the arrow: `e->tag`, not `(*e).tag`
                 let ok = self.emit_place_lim(b, rv.a, pl.proj_len - 1, dst);
                 if ok {
                     dst.push_str("->tag");
@@ -19211,12 +17313,10 @@ extend CEmit {
             let k = rv.c as u32;
             if k == ir::IN_SIZEOF as u32 || k == ir::IN_ALIGNOF as u32 {
                 {
-                    // An ARRAY type spells `sizeof(T[N])` (the bare ctype decays to `T *`).
                     let mut rmZ = b.module;
                     let mut rtZ = rv.b;
                     self.rty(b, rv.b, &mut rmZ, &mut rtZ);
                     if self.mg.is_zst(rmZ, rtZ) {
-                        // Zero-sized types have no complete C type: sizeof/alignof are semantic.
                         if k == ir::IN_SIZEOF as u32 {
                             dst.push_str("0");
                         } else {
@@ -19245,11 +17345,9 @@ extend CEmit {
                 return ok;
             }
             if k == ir::IN_TYPE_NAME as u32 {
-                // The instance's spelling, as a `str` literal.
                 if rv.b == TYPE_NONE {
                     return self.fail("type-name");
                 }
-                // Grounded through the instance's bindings: `Self` of `W<T>` spells `W<u32>`.
                 let mut rm = b.module;
                 let mut rt = rv.b;
                 if !self.mg.ground(b.module, rv.b, b.module, &mut rt) {
@@ -19337,10 +17435,8 @@ extend CEmit {
             }
             if k == ir::IN_ZEROED as u32 {
                 if rv.target != TYPE_NONE && self.erased(b, rv.target) {
-                    // Erased destinations suppress the whole store.
                     return self.fail("zst-zeroed");
                 }
-                // A value that holds a Box has no all-zero form: the instance panics instead.
                 let boxed = self.mg.holds_box(b.module, rv.target, 0);
                 if boxed {
                     dst.push_str("(__sc_panic_str((const uint8_t *)\"");
@@ -19365,8 +17461,6 @@ extend CEmit {
                     self.sput(ts);
                     return self.fail("va-arg");
                 }
-                // A variadic argument arrives with C's default promotions: a `float` as a `double`,
-                // a narrower integer as an `int`. Read the promoted type, then convert.
                 let mut rmA = b.module;
                 let mut rtA = rv.target;
                 self.rty(b, rv.target, &mut rmA, &mut rtA);
@@ -19380,7 +17474,6 @@ extend CEmit {
                         promoted = "int";
                     }
                 }
-                // A 128-bit integer arrives as C's `__int128`, as every call passes it (`c128_arg`).
                 let ck = self.mg.c128_kind(rmA, rtA);
                 if ck != 0 {
                     promoted = mbe::if_s(ck == 1, "SC_C128_S", "SC_C128_U");
@@ -19405,8 +17498,6 @@ extend CEmit {
                 return ok;
             }
             if k == ir::IN_DYN_TID as u32 {
-                // Vtable identity test: the tid slot holds the concrete source type's mangled
-                // spelling (dyn_pair), so equality with the queried type's spelling decides.
                 let mut rmT = b.module;
                 let mut rtT = rv.target;
                 self.rty(b, rv.target, &mut rmT, &mut rtT);
@@ -19452,11 +17543,9 @@ extend CEmit {
                 );
             }
             if k == ir::IN_BOUNDS_PROVEN as u32 {
-                // The proof made the panic edge unreachable: only the index value remains.
                 return self.emit_operand(b, b.oper_arg(rv.a as usize), dst);
             }
             if k == ir::IN_BOUNDS_GROUP as u32 {
-                // A vector access's check names its start, lanes and length.
                 if rv.item.node == ir::CHECK_VEC {
                     self.mg.lane_check_use();
                 }
@@ -19478,11 +17567,9 @@ extend CEmit {
                 return self.emit_intrinsic_call(b, "__sc_range(", rv.a, 3, dst);
             }
             if k == ir::IN_RANGE_BOUNDS_PROVEN as u32 {
-                // Only the validated exclusive end remains.
                 return self.emit_operand(b, b.oper_arg((rv.a + 1) as usize), dst);
             }
             if k == ir::IN_RETURN_ADDRESS as u32 {
-                // wasm has no frame walk.
                 dst.push_str(
                     mbe::if_s(
                         self.isa().return_address,
@@ -19505,8 +17592,6 @@ extend CEmit {
                 return ok;
             }
             if k == ir::IN_CHUNK as u32 {
-                // A strip-mined loop's chunk end, through the tick budget; the loop's own end where
-                // the body prints no tick. The helper counts in 64-bit two's complement.
                 let eop = b.oper_arg((rv.a + 1) as usize);
                 if !self.ticks_on(b) {
                     return self.emit_operand(b, eop, dst);
@@ -19531,8 +17616,6 @@ extend CEmit {
             return self.emit_closure_env(b, &rv, &none, dst, &mut post);
         }
         if rv.kind == ir::RV_DYN {
-            // Borrowed erasure: the operand is already a pointer. Owned erasures (Box payloads,
-            // boxed closure envs) are statement-level (emit_stmt intercepts them).
             let oty = b.operand(rv.a).ty;
             let mut om = b.module;
             let mut ot = oty;
@@ -19545,8 +17628,6 @@ extend CEmit {
             let mut pair = self.sget();
             let mut ok = self.ty_c(b.module, rv.target, "", &mut tc);
             if ok && oy.kind == TypeKind::TYPE_DYN {
-                // An upcast: the data pointer stays, and the table is the superinterface's that the
-                // source table points at.
                 let dty = *self.p().module_ast_const(dm).type_at(dt);
                 ok = self.dyn_request(om, ot) && self.dyn_request(dm, dt) && self.mg.dyn_stem(dm, &dty, &mut pair);
                 if ok {
@@ -19567,8 +17648,6 @@ extend CEmit {
                     ok = self.fail("dyn-src");
                 }
                 if ok && self.p().module_ast_const(em).type_at(et).kind == TypeKind::TYPE_DYN {
-                    // A borrow of an owned dyn value of the same interface (`&Box<dyn I>` as `&dyn I`): its
-                    // data and table, which every dyn type of the interface spells alike.
                     dst.push_str("(*(");
                     ok = self.emit_operand(b, rv.a, dst);
                     dst.push_str("))");
@@ -19589,7 +17668,6 @@ extend CEmit {
                     dst.push_str("__vtbl })");
                 }
             } else if ok {
-                // Owned Box source: the payload pointer moves into the fat value.
                 let mut boxed = false;
                 if oy.kind == TypeKind::TYPE_INSTANCE {
                     let a9 = self.p().module_ast_const(om);
@@ -19600,7 +17678,6 @@ extend CEmit {
                         if !self.mg.resolve(om, it9.args[0], &mut em, &mut et) {
                             ok = self.fail("dyn-src");
                         }
-                        // The allocator the checker recorded (TYPE_NONE: Global).
                         let mut alm = b.module;
                         let mut alt = rv.b;
                         if alt != TYPE_NONE {
@@ -19635,8 +17712,6 @@ extend CEmit {
         return self.fail("rvalue");
     }
 
-    // `(View){ .ptr = <base storage> + lo, .len = (<hi>|<container len>) [+1] - lo }`: str,
-    // Slice-family instances (ptr/len members) and fixed arrays slice structurally.
     fn emit_slice(self: &mut Self, b: &ir::CoreBody, rv: &ir::Rvalue, dst: &mut String) bool {
         let bpl = b.place(rv.a);
         let mut rm = b.module;
@@ -19661,7 +17736,6 @@ extend CEmit {
         if ok {
             ok = self.ty_c(b.module, rv.target, "", &mut cast);
         }
-        // An `Array<T, N>` value stores in `data` (a fixed C array), not `ptr`.
         let mut is_arri = false;
         if !is_arr && by.kind == TypeKind::TYPE_INSTANCE {
             let itA = *self.p().module_ast_const(rm).instance(by.as_data.inst);
@@ -19671,16 +17745,12 @@ extend CEmit {
             dst.push_str("(");
             dst.push_string(&cast);
             dst.push_str("){ .ptr = ");
-            // A C array of arrays decays to an array pointer; the view of arrays of aggregates
-            // holds a pointer to their wrapper struct (`Mangler::ptr_wraps`): convert the value.
             let ty9 = *self.p().module_ast_const(b.module).type_at(rv.target);
             let elem9 = if ty9.kind == TypeKind::TYPE_INSTANCE {
                 self.p().module_ast_const(b.module).instance(ty9.as_data.inst).args[0]
             } else {
                 TYPE_NONE
             };
-            // Zero-sized elements take no bytes: the view starts where its base does, and an array
-            // of them has no storage, so the view points at the aligned sentinel.
             let zst9 = elem9 != TYPE_NONE && self.mg.is_zst(b.module, elem9);
             let wr = (is_arr || is_arri) && elem9 != TYPE_NONE && self.mg.ptr_wraps(b.module, elem9);
             if wr {
@@ -19689,8 +17759,6 @@ extend CEmit {
             if zst9 && (is_arr || is_arri) {
                 ok = self.zst_sentinel_ref(b.module, elem9, dst);
             } else if (is_arr || is_arri) && elem9 != TYPE_NONE && self.mg.is_zst(rm, rt) {
-                // A zero-length array has no storage either: the view (of no element) points at the
-                // sentinel, as its subscript does.
                 dst.push_str("((");
                 ok = ok && self.ty_c(b.module, elem9, "*", dst);
                 dst.push_str(")");
@@ -19707,7 +17775,6 @@ extend CEmit {
             if sv.len() != 0 && !zst9 {
                 dst.push_str(" + ");
                 dst.push_string(&sv);
-                // Pointer arithmetic needs the element's definition, not its forward declaration.
                 if elem9 != TYPE_NONE {
                     self.mg.need_ty(b.module, elem9);
                 }
@@ -19717,7 +17784,6 @@ extend CEmit {
             }
             dst.push_str(", .len = ");
             if ev.len() != 0 {
-                // The end operand is a VALIDATED exclusive end (IN_RANGE_BOUNDS ran first).
                 dst.push_str("(");
                 dst.push_string(&ev);
                 dst.push_str(")");
@@ -19748,11 +17814,6 @@ extend CEmit {
         return ok;
     }
 
-    // Env literal `(closure_N_env){ .cap = op, ... }`; a capture-less closure value is the bare
-    // hoisted function; a mutated capture stores the binding's address. With a non-empty `lhs`
-    // (the store's place), a fixed-array capture copied by value is left out of the literal and
-    // copied into `lhs.cap` by a statement appended to `post`: C cannot initialize an array member
-    // from a variable.
     fn emit_closure_env(
         self: &mut Self,
         b: &ir::CoreBody,
@@ -19787,7 +17848,6 @@ extend CEmit {
             let opid9 = b.oper_arg((rv.a + i) as usize);
             let aty9 = b.operand(opid9).ty;
             if aty9 != TYPE_NONE && self.erased(b, aty9) {
-                // Zero-sized captures have no env member (see the env struct).
                 continue;
             }
             let csp = caps[i as usize].name;
@@ -19818,8 +17878,6 @@ extend CEmit {
                     ok = self.fail("closure-mut-cap");
                     break;
                 }
-                // A `restrict` parameter's address is a pointer to a `restrict`-qualified object, which
-                // the member's type is not: C converts it through `void *` without the qualifier.
                 let pl = b.place(op.data);
                 if pl.proj_len == 0 && self.restrict_param(b, pl.base) {
                     dst.push_str("(void *)");
@@ -19831,14 +17889,12 @@ extend CEmit {
             }
         }
         if ne9 == 0 {
-            // All captures zero-sized: initialize the carrier byte.
             dst.push_str("0");
         }
         dst.push_str(" }");
         return ok;
     }
 
-    // Does closure rvalue `rv` copy a fixed-array capture by value (see `emit_closure_env`)?
     fn closure_has_array_cap(self: &Self, b: &ir::CoreBody, rv: &ir::Rvalue) bool {
         if rv.b == 0 {
             return false;
@@ -19854,7 +17910,6 @@ extend CEmit {
         return false;
     }
 
-    // `lhs = (closure_N_env){ .. };` then one copy per fixed-array capture.
     fn emit_closure_store_arrays(self: &mut Self, o: &mut String, b: &ir::CoreBody, s: &ir::Statement, rv: &ir::Rvalue) bool {
         let mut lhs = self.sget();
         let mut post = self.sget();
@@ -19892,8 +17947,6 @@ extend CEmit {
             let mut nn = NODE_NONE;
             let nk = self.mg.niche_ty(nrm, nrt, &mut ndm, &mut ndn, &mut ns, &mut nn);
             if nk.kind != lay::NK_NONE {
-                // No tag: `none` is the value whose niche word is its `none` value (all-zero for a
-                // pointer), `some` its payload alone.
                 dst.push_str("(");
                 let mut ok = self.ty_c(b.module, rv.target, "", dst);
                 if !ok {
@@ -19953,7 +18006,6 @@ extend CEmit {
             }
             dst.push_str(")");
             if rv.b == 0 {
-                // A stored member always exists (ZST targets are suppressed upstream).
                 dst.push_str("{0}");
                 return true;
             }
@@ -19975,8 +18027,6 @@ extend CEmit {
         return self.fail("agg-kind");
     }
 
-    // Emit `{ .field = op, ... }` for tuple (`mode == 0`), struct (`mode == 1`, `field_ident`), or
-    // struct-variant payload (`mode == 2`, `ident`).
     fn emit_agg_fields(
         self: &mut Self,
         b: &ir::CoreBody,
@@ -20032,12 +18082,6 @@ extend CEmit {
         return ok;
     }
 
-    // The prototype of an extern function of a block without a header (a runtime primitive, or a C
-    // function whose header the build cannot include), typed from its declaration: an extern
-    // function is never generic, so
-    // its parameter and result annotations carry their types in the callee's module. A call-site
-    // operand can hold a value before its conversion to the parameter type. Variadic tails past the
-    // declared params are cut at `...`.
     fn collect_extern_proto(self: &mut Self, callee: DefId) {
         if callee.node == NODE_NONE {
             return;
@@ -20051,18 +18095,12 @@ extend CEmit {
             return;
         }
         if self.ext_backs(&skey_mix(0, callee.module as u64 << 32 | callee.node as u64)) {
-            // The extern block's header ships the real prototype.
             return;
         }
         let mut sym = String::new();
         if !self.mg.fn_sym(callee.module, callee.node, DefId { module: 0, node: NODE_NONE }, &mut sym) || self.mg.c_lib_declared(
             &sym,
         ) && !sym.as_str().ends_with("_np") || sym.as_str().starts_with("__sc_") {
-            // A header the emitted C includes declares it: a C library name, or an entry point of the
-            // runtime (`__sc_panic_str`), which `super_rt.h` or the runtime module's prototypes declare.
-            // Another reserved name (glibc's `__libc_malloc`) has no header and takes the prototype, and
-            // so do a BSD or GNU addition (`arc4random_buf`) and a non-portable `_np` call, which the
-            // build's strict POSIX level hides.
             return;
         }
         let h = fnv(&sym);
@@ -20071,7 +18109,6 @@ extend CEmit {
         }
         let fresh = !self.extern_seen.contains(&h);
         if fresh && sym.as_str().starts_with("sc_") && rth::rt_defines(&sym) {
-            // `super_rt.h` defines it inline: a second declaration would make each unit's copy external.
             self.extern_seen.insert(h ^ RT_DEFINED_KEY);
             return;
         }
@@ -20138,8 +18175,6 @@ extend CEmit {
         }
     }
 
-    // Record a destructor use: derived `__free__d` symbols join the glue worklist; user `free`
-    // methods on instances join the demand queue (their bodies emit like any method instance).
     pub(package) fn note_free(self: &mut Self, rm: ModuleId, rt: TypeId, sym: str) {
         let h = fnv(sym);
         let fresh = !self.glue_seen.contains(&h);
@@ -20151,7 +18186,6 @@ extend CEmit {
         }
         let n = sym.len();
         if n > 9 && sym.slice(n - 9, n) == "__free__d" {
-            // The recorded type may still name generics: keep the ACTIVE env for emission.
             let ge = GlueEnv { subs: mbe::subs_copy(&self.mg.subs) };
             if self.mg.rec_on && self.mg.rec_dup_once(h ^ 7) {
                 let mut ev = mbe::RecEv::blank(mbe::RK_GLUE);
@@ -20180,11 +18214,9 @@ extend CEmit {
             }
             return;
         }
-        // A user free method: demand its instance body when the receiver is generic.
         let a = self.p().module_ast_const(rm);
         let y = *a.type_at(rt);
         if y.kind != TypeKind::TYPE_INSTANCE {
-            // Concrete frees are seeds already.
             return;
         }
         let it = *a.instance(y.as_data.inst);
@@ -20197,7 +18229,6 @@ extend CEmit {
         let mut snap = mbe::subs_copy(&self.mg.subs);
         self.bind_recv(&mut snap, it.module, ext, rm, &it);
         let mut sfx = String::new();
-        // `sym` spelled the context's edges; the key spells every argument (a trailing Global too).
         let ok = self.mg.args_m(rm, &it, it.n, &mut sfx);
         if ok {
             let d9 = Demand {
@@ -20213,9 +18244,6 @@ extend CEmit {
         }
     }
 
-    // Does the user `free` of resolved type `(rm, rt)` apply to it? An instance whose `free`
-    // extend bounds a parameter with `Free` is covered only when that argument owns memory;
-    // an uncovered instance drops through the derived glue, which frees its owning members.
     pub(package) fn user_free_covers(self: &mut Self, rm: ModuleId, rt: TypeId) bool {
         let y = *self.p().module_ast_const(rm).type_at(rt);
         if y.kind != TypeKind::TYPE_INSTANCE {
@@ -20239,7 +18267,6 @@ extend CEmit {
         return true;
     }
 
-    // Does generic parameter `gp` of module `m` carry a `Free` bound?
     fn param_has_free_bound(self: &Self, m: ModuleId, gp: NodeId) bool {
         let a = self.p().module_ast_const(m);
         let bs = a.ext(gp).generic_param.bounds;
@@ -20255,8 +18282,6 @@ extend CEmit {
         return false;
     }
 
-    // Does generic parameter `gp` of module `m` carry any interface bound beyond zero-method
-    // marker interfaces (`Copy`, `Send`, `Sync`), either on `gp` or in a `where` clause?
     fn param_has_method_bound(self: &Self, m: ModuleId, gp: NodeId) bool {
         if gp == NODE_NONE {
             return true;
@@ -20293,11 +18318,6 @@ extend CEmit {
         return false;
     }
 
-    /// True when resolved type `(rm, rt)` needs a free call when dropped. The walk follows
-    /// by-value members only, and a type that embeds itself by value is rejected before emission,
-    /// so it terminates with no depth bound. A verdict that reads no substitution (a concrete type
-    /// that is not a closure and not a generic declaration named bare) is memoized per
-    /// (module, type), so a member type shared by many fields is judged once.
     pub(package) fn is_destructible(self: &mut Self, rm: ModuleId, rt: TypeId) bool {
         let a = self.p().module_ast_const(rm);
         let y = *a.type_at(rt);
@@ -20334,12 +18354,9 @@ extend CEmit {
             return y.dyn_owns();
         }
         if y.kind == TypeKind::TYPE_ARRAY {
-            // A zero-length array holds no element to free (an unfolded length may hold some).
             return self.mg.arr_len(rm, y) != 0 && self.is_destructible(rm, y.as_data.arr.elem);
         }
         if y.kind == TypeKind::TYPE_FUNCTION {
-            // A closure is destructible when any non-mut capture owns memory (mirrors the borrowck
-            // owner's rule); a plain function pointer never is.
             let fa = self.p().module_ast_const(y.module);
             let cf = switch fa.closure_fact_ref(y.as_data.decl) {
                 Some(cf) => *cf,
@@ -20388,7 +18405,6 @@ extend CEmit {
         let am = self.agg_module_res(rm, rt);
         let da = self.p().module_ast_const(am);
         let ms2 = da.ext(decl).aggregate.members;
-        // Bind the decl's generics for field resolution when this is an instance.
         let mut nb: usize = 0;
         if y.kind == TypeKind::TYPE_INSTANCE {
             let it = *a.instance(y.as_data.inst);
@@ -20433,8 +18449,6 @@ extend CEmit {
         return res;
     }
 
-    // Whether member type `(m, t)` owns memory, read through the substitution stack: a param's
-    // payload is walked under the env its binding was pushed in (Mangler::hide_from).
     fn bound_destructible(self: &mut Self, m: ModuleId, t: TypeId) bool {
         let mut rm = m;
         let mut rt = t;
@@ -20448,8 +18462,6 @@ extend CEmit {
         return r;
     }
 
-    /// Append a statement that frees `lv`, an lvalue of resolved type `(rm, rt)`. C has no array
-    /// destructor, so an array frees element by element (a nested array nests the loop).
     fn free_stmt(self: &mut Self, rm: ModuleId, rt: TypeId, lv: &String, depth: u32, out: &mut String) bool {
         if self.p().module_ast_const(rm).type_at(rt).kind == TypeKind::TYPE_ARRAY {
             return self.array_free(rm, rt, lv, depth, out);
@@ -20458,7 +18470,6 @@ extend CEmit {
             return false;
         }
         if self.mg.is_zst(rm, rt) {
-            // No C storage exists: the destructor runs on the sentinel.
             out.push_str("(");
             let _ = self.zst_sentinel_ref(rm, rt, out);
             out.push_str(");");
@@ -20470,8 +18481,6 @@ extend CEmit {
         return true;
     }
 
-    /// `for (size_t __sc_iN = 0; __sc_iN < len; __sc_iN++) { <free lv[__sc_iN]> }` for array `lv`
-    /// of resolved type `(rm, rt)`; `depth` names the index so nested loops do not shadow it.
     fn array_free(self: &mut Self, rm: ModuleId, rt: TypeId, lv: &String, depth: u32, out: &mut String) bool {
         let y = *self.p().module_ast_const(rm).type_at(rt);
         let mut em = rm;
@@ -20505,13 +18514,10 @@ extend CEmit {
         return true;
     }
 
-    /// Append the C expression that frees resolved type `(rm, rt)` (a callable symbol) and record
-    /// the demand/glue the call needs; false when the type is not destructible.
     pub(package) fn free_expr(self: &mut Self, rm: ModuleId, rt: TypeId, out: &mut String) bool {
-        let mk = out.len(); // `out` may already hold text: only the symbol appended here is noted
+        let mk = out.len();
         let yd = *self.p().module_ast_const(rm).type_at(rt);
         if yd.kind == TypeKind::TYPE_DYN {
-            // Owned dyn destroys through the stem's guarded inline helper.
             if !self.dyn_request(rm, rt) {
                 return false;
             }
@@ -20529,11 +18535,7 @@ extend CEmit {
         return true;
     }
 
-    /// Emit derived destructor `idx` from the glue worklist into the shared buffer:
-    /// `static void <sym>(<T> *const self) { <memberwise frees> }`. Nested destructible fields
-    /// enqueue their own glue/demand entries.
     pub(package) fn emit_glue(self: &mut Self, idx: usize) bool {
-        // Re-establish the env the entry was recorded under (its type may name generics).
         let gn0 = self.glue_envs.at(idx).subs.len();
         for gi in 0..gn0 {
             let sb0 = *self.glue_envs.at(idx).subs.at(gi);
@@ -20559,7 +18561,6 @@ extend CEmit {
         let mut head = String::new();
         let ok0 = self.ty_c(rm, rt, "", &mut head);
         if ok0 {
-            // Extern: drop sites in every TU spell this symbol; the instance TU defines it once.
             self.out.push_str("void ");
             self.out.push_string(&sym);
             self.out.push_str("(");
@@ -20634,7 +18635,6 @@ extend CEmit {
                         let mut lv = String::from_str("self->payload.");
                         self.mg.ident(am, da.at_const(vn.as_data.variant.name).as_data.name.text, &mut lv);
                         if da.at_const(pid).kind == NodeKind::NODE_FIELD {
-                            // a struct variant's member carries its field name
                             lv.push_str(".");
                             self.mg.ident(
                                 am,
@@ -20668,7 +18668,6 @@ extend CEmit {
                     break;
                 }
                 let fid = da.list(ms)[i as usize];
-                // Tuple members are bare type nodes named `_i`; named members are NODE_FIELD.
                 if !is_tuple && da.at_const(fid).kind != NodeKind::NODE_FIELD {
                     continue;
                 }
@@ -20706,9 +18705,6 @@ extend CEmit {
         return ok;
     }
 
-    // The derived destructor body for a closure env dropped without ever being called: one free per
-    // owning non-mut capture, in declaration order (the same fields, names and erasure rules as the
-    // env struct emission). The caller already opened `void <sym>(<env> *const self) {`.
     fn emit_closure_glue(self: &mut Self, rm: ModuleId, y: &Ty) bool {
         let fa = self.p().module_ast_const(y.module);
         let cf = switch fa.closure_fact_ref(y.as_data.decl) {
@@ -20759,11 +18755,6 @@ extend CEmit {
         return ok;
     }
 
-    // The erased dyn receiver, deref-wrapped through its reference stars.
-    // The receiver operand of interface-member call `t` when it is a dyn value, which the call then
-    // dispatches through the vtable: the pair's type into `(om, ot)` and the references it sits
-    // behind into `stars` (a generic `&T` with T = Box<dyn I> stays a reference in the body).
-    // IR_NONE for any other call.
     pub(package) fn dyn_recv_of(
         self: &mut Self,
         b: &ir::CoreBody,
@@ -20817,17 +18808,12 @@ extend CEmit {
         return ok;
     }
 
-    // The side effect of a terminator (a drop's free, a call's statement, an assert's check, a
-    // return's value, an unreachable abort) with NO control transfer: the structured driver owns
-    // every goto, break, continue, and fall-through. GOTO and SWITCH carry no effect here.
     fn emit_term_effect(self: &mut Self, o: &mut String, b: &ir::CoreBody, bi: u32) bool {
         let t = &b.block(bi).term;
         if t.kind == ir::TM_GOTO {
             return true;
         }
         if t.kind == ir::TM_DROP {
-            // Scalar drops are pure control flow; a dyn value frees through its vtable; other
-            // destructible values need the declaration plan's free glue and stay unfrozen.
             if !*self.sx_drop.at(bi as usize) {
                 return true;
             }
@@ -20852,13 +18838,10 @@ extend CEmit {
                 return ok;
             }
             if y.kind == TypeKind::TYPE_POINTER || y.kind == TypeKind::TYPE_REFERENCE {
-                // An explicit `.free()` THROUGH a pointer (Box's payload drop): the pointee frees
-                // by the pointer VALUE; scheduled drops never produce pointer places (borrows).
                 let mut em9 = rm;
                 let mut et9 = y.as_data.elem;
                 if self.mg.resolve(rm, y.as_data.elem, &mut em9, &mut et9) && self.is_destructible(em9, et9) {
                     if self.p().module_ast_const(em9).type_at(et9).kind == TypeKind::TYPE_ARRAY {
-                        // A pointed-to array has no free symbol: its elements free in a loop.
                         let mut pv = self.sget();
                         let mut ok = self.emit_place(b, t.a, &mut pv);
                         if ok {
@@ -20866,7 +18849,7 @@ extend CEmit {
                             lv.push_string(&pv);
                             lv.push_str(")");
                             if self.mg.ptr_wraps(em9, et9) {
-                                lv.push_str(".e"); // the pointer names the array's wrapper struct
+                                lv.push_str(".e");
                             }
                             CEmit::open_drop_guard(o, t);
                             ok = self.array_free(em9, et9, &lv, 0, o);
@@ -20889,9 +18872,6 @@ extend CEmit {
                 }
             }
             if y.kind == TypeKind::TYPE_FUNCTION && !self.is_destructible(rm, rt) {
-                // A called closure freed its captures in its own body (the call is a move, so no
-                // drop survives it); a plain fn pointer owns nothing. Only a closure dropped
-                // UNCALLED with owning captures falls through to the env-glue free below.
                 return true;
             }
             if y.kind == TypeKind::TYPE_ARRAY {
@@ -20919,7 +18899,6 @@ extend CEmit {
                 let mut pv = self.sget();
                 let zdrop = self.mg.is_zst(rm, rt);
                 let ok = if zdrop {
-                    // No storage exists for the dropped value: its destructor runs on the sentinel.
                     self.zst_sentinel_ref(rm, rt, &mut pv)
                 } else {
                     self.emit_place(b, t.a, &mut pv)
@@ -20941,11 +18920,7 @@ extend CEmit {
         }
         if t.kind == ir::TM_RETURN {
             if t.args_len == ir::RET_CANCEL {
-                // A cancellation return: this frame's defers and drops already ran, and every caller
-                // on the path is itself unwinding, so the value is never read: spell a zero of the
-                // return type rather than the (never-assigned) return slot.
                 if self.noret {
-                    // A noreturn frame has nothing to unwind to.
                     o.push_str("  abort();\n");
                 } else if b.returns == 1 && self.arr_ret {
                     o.push_str("  return (");
@@ -20985,11 +18960,9 @@ extend CEmit {
                 o.push_string(&self.mret);
                 o.push_str(" __ar; memcpy(__ar._a, _0, sizeof(__ar._a)); return __ar; }\n");
             } else if b.returns == 1 {
-                // A declared `void` return counts as one UNIT slot: no value to spell.
                 if self.erased(b, b.local(0).ty) {
                     o.push_str("  return;\n");
                 } else {
-                    // A 128-bit integer returns as C's `__int128` (`Mangler::ret_ctype`).
                     let k = self.c128_of(b, b.local(0).ty);
                     o.push_str(
                         mbe::if_s(
@@ -21000,7 +18973,6 @@ extend CEmit {
                     );
                 }
             } else if b.returns > 1 {
-                // Zero-sized results have no carrier member (an all-erased pack returned void).
                 let rmat9 = self.stored_returns(b);
                 if rmat9 == 0 {
                     o.push_str("  return;\n");
@@ -21011,8 +18983,6 @@ extend CEmit {
                     has_arr = has_arr || !self.erased(b, b.local(r).ty) && self.arr_n(b, b.local(r).ty) >= 0;
                 }
                 if has_arr {
-                    // C initializes no array member from an array: the carrier is filled member by
-                    // member, an array member by copy.
                     o.push_str("  { ");
                     o.push_string(&self.mret);
                     o.push_str(" __ar;");
@@ -21072,7 +19042,6 @@ extend CEmit {
                 }
                 o.push_str(" };\n");
             } else if self.noret {
-                // A noreturn fn's fall-off edge must not return.
                 o.push_str("  abort();\n");
             } else {
                 o.push_str("  return;\n");
@@ -21104,7 +19073,6 @@ extend CEmit {
             }
             o.push_str(") { ");
             if t.args_len == 4 {
-                // The assert_eq/ne expression spellings ride as CK_STR constants [2] and [3].
                 let lsp = b.constant(b.operand(b.oper_arg((t.args_start + 2) as usize)).data);
                 let rsp = b.constant(b.operand(b.oper_arg((t.args_start + 3) as usize)).data);
                 o.push_str("fprintf(stderr, \"assertion failed: `");
@@ -21137,7 +19105,6 @@ extend CEmit {
                     return false;
                 }
             } else {
-                // One call of the runtime's cold failure path: the caller keeps no printing code.
                 let msg = t.args_len == 1;
                 if msg {
                     self.mg.need_name(fnv("str"), true);
@@ -21147,7 +19114,6 @@ extend CEmit {
                     }
                     o.push_str("; ");
                 }
-                // `__sc_assert_fail(head, message bytes, length, tail)`: the message sits between the two.
                 o.push_str("__sc_assert_fail(\"assertion failed: `");
                 push_assert_src(src.slice(t.span.start as usize, t.span.end as usize), ESC_TEXT, o);
                 o.push_str(mbe::if_s(msg, "`: \", __scm.ptr, __scm.len, \"", "`\", 0, 0, \""));
@@ -21169,10 +19135,6 @@ extend CEmit {
             return true;
         }
         if t.kind == ir::TM_CALL {
-            // An interface-member call whose receiver is a dyn value dispatches through the
-            // vtable: no symbol, no call-site prototype. A receiver operand may carry the pair
-            // behind references (a generic `&T` with T = Box<dyn I> stays a reference in the
-            // body): peel to the pair and spell one `*` per level at the dispatch site.
             let mut dyn_stars: u32 = 0;
             let mut om0 = b.module;
             let mut ot0 = TYPE_NONE;
@@ -21192,22 +19154,17 @@ extend CEmit {
             if self.collect_demand && dyn_recv == ir::IR_NONE {
                 self.collect_extern_proto(t.callee);
             }
-            // a forwarded destination: this call spells `f(..)` at its single read instead of storing
-            // to a temporary, so it emits nothing here and builds the expression into sx_call_str.
             let mut fwd_r = ir::IR_NONE;
             if t.dests_len == 1 && b.place(b.dest_arg(t.dests_start as usize)).proj_len == 0 {
                 let rb = b.place(b.dest_arg(t.dests_start as usize)).base;
                 if *self.sx_call_fwd.at(rb as usize) {
                     fwd_r = rb;
-                    // The result is used in place: C needs its complete type at the call.
                     self.mg.need_ty(b.module, b.local(rb).ty);
                 }
             }
-            // Destination analysis up front (no text): the common call then spells straight into
-            // the output buffer, and only stashed/sliced/decl-fused forms build a side line.
             let mut want = false;
-            let mut arrdst = false; // fixed-array dest: `{ <carrier> __ar = f(..); memcpy(dst, __ar._a, ..); }`
-            let mut arrty = self.sget(); // that carrier (`Mangler::ret_pack`)
+            let mut arrdst = false;
+            let mut arrty = self.sget();
             let mut fuse_sub = false;
             let mut droot: u32 = 0;
             if t.dests_len == 1 && fwd_r == ir::IR_NONE {
@@ -21215,8 +19172,6 @@ extend CEmit {
                 let dty = b.place(dp).ty;
                 want = !self.erased(b, dty);
                 if dty == TYPE_NONE && t.callee.node != NODE_NONE {
-                    // Untyped dest: the callee's declared return count decides, and results that
-                    // are all zero-sized have no storage.
                     let ca9 = self.p().module_ast_const(t.callee.module);
                     let fd9 = ca9.at_const(t.callee.node);
                     want = fd9.kind == NodeKind::NODE_FUNCTION && ca9.ext(t.callee.node).function.returns.len != 0 && !self.pack_void(
@@ -21224,7 +19179,6 @@ extend CEmit {
                         b.place(dp).base,
                     );
                 } else if dty == TYPE_NONE && t.a != ir::IR_NONE {
-                    // A function value's several results: its result pack.
                     let mut pk9 = self.sget();
                     want = self.mg.fn_ret_pack(b.module, b.operand(t.a).ty, &mut pk9) && !self.pack_void(
                         b,
@@ -21291,18 +19245,11 @@ extend CEmit {
                         sink.push_str(" = ");
                     }
                 }
-                // a capturing closure value calls its hoisted function with the env first; a dyn fn
-                // value dispatches through its vtable's `call` slot.
                 let mut env_first = false;
                 let mut dyn_val = false;
-                // A direct call of a split definition: the end of the callee's symbol, and the bounds
-                // of each `[]mut T` argument's spelling in `sink` (see `split_abi`).
                 let mut split = false;
                 let mut sym_end: usize = 0;
                 let mut views = Vector::<usize>::new();
-                // A 128-bit integer result, which every C signature gives as C's `__int128`
-                // (`Mangler::ret_ctype`): its limbs; the call closes its own parenthesis, and the
-                // statement's closes the conversion's.
                 let mut c128: u8 = 0;
                 if ok && t.dests_len == 1 {
                     let dty = b.place(b.dest_arg(t.dests_start as usize)).ty;
@@ -21353,19 +19300,17 @@ extend CEmit {
                         mname.start as usize,
                         mname.end as usize,
                     ) == "free" {
-                        // `Free::free` through a dyn value is its drop glue: the `__free` slot.
                         sink.push_str("__free");
                     } else {
                         self.mg.ident(t.callee.module, mname, sink);
                     }
                 } else if ok && self.counted_call(b, t) {
-                    sink.push_str("(uint32_t)"); // the comparison wrote the count
+                    sink.push_str("(uint32_t)");
                 } else if ok {
                     if t.dests_len == 1 && self.extern_fn(t.callee) && self.wrap_ptr(
                         b,
                         b.place(b.dest_arg(t.dests_start as usize)).ty,
                     ) {
-                        // C declares the result a pointer to the array itself: convert the value.
                         sink.push_str("(void *)");
                     }
                     ok = self.term_callee_sym(b, t, true, sink);
@@ -21374,7 +19319,7 @@ extend CEmit {
                 }
                 if ok {
                     sink.push_str("(");
-                    let mut na9: u32 = 0; // arguments spelled (zero-sized ones take no slot)
+                    let mut na9: u32 = 0;
                     if env_first {
                         sink.push_str("&");
                         ok = self.emit_operand(b, t.a, sink);
@@ -21390,7 +19335,6 @@ extend CEmit {
                             break;
                         }
                         if dyn_recv != ir::IR_NONE && i == 0 {
-                            // The erased receiver: its data pointer takes the self slot.
                             ok = self.emit_dyn_recv(b, dyn_recv, dyn_stars, sink);
                             sink.push_str(".data");
                             na9 += 1;
@@ -21398,7 +19342,6 @@ extend CEmit {
                         }
                         let opid2 = b.oper_arg((t.args_start + i) as usize);
                         if self.arg_slot_erased(b, t.callee, i, opid2) {
-                            // Zero-sized by-value argument: no C slot (operands are pure).
                             continue;
                         }
                         if na9 != 0 {
@@ -21410,7 +19353,6 @@ extend CEmit {
                         let f0 = self.fwd_spelled;
                         ok = self.emit_call_arg(b, t.callee, i, opid2, sink);
                         if view {
-                            // A forwarded call spelled twice would run twice: call the struct entry.
                             split = self.fwd_spelled == f0;
                             views.push(a0);
                             views.push(sink.len());
@@ -21426,8 +19368,6 @@ extend CEmit {
                 }
             }
             if ok && fwd_r != ir::IR_NONE {
-                // `line` is `f(args` (no destination, no closing paren): close it and stash it for the
-                // single read to spell. The call itself emits nothing here.
                 line.push_str(")");
                 let off = self.sx_cs_pool.len() as u32;
                 self.sx_cs_pool.push_string(&line);
@@ -21461,9 +19401,6 @@ extend CEmit {
         return self.fail("terminator");
     }
 
-    // Emit a prover-verified std container bounds/range/slice/set `TM_CALL` directly as unchecked C
-    // pointer arithmetic / slice construction (zero bounds-check branch). Returns 0 to fall back to
-    // the normal call, 1 when emitted, 2 on error.
     fn emit_proved_bounds_call(self: &mut Self, b: &ir::CoreBody, t: &ir::Terminator, o: &mut String) u8 {
         let sbk = inl::std_bounds_kind(self.p(), t.callee, t.args_len);
         if sbk == ir::SBK_NONE {
@@ -21484,7 +19421,6 @@ extend CEmit {
             }
         }
         if sbk == ir::SBK_ARR_ELEM_PTR || sbk == ir::SBK_ARR_RANGE_SLICE || sbk == ir::SBK_ARR_SET {
-            // Erased zero-sized array has no `.data` field in C: fall back.
             let mut rm0 = b.module;
             let mut rt0 = TYPE_NONE;
             if aty0 != TYPE_NONE && self.mg.resolve(b.module, aty0, &mut rm0, &mut rt0) {
@@ -21757,16 +19693,11 @@ extend CEmit {
     }
 }
 
-// The C name of the parameter that carries fixed-array value parameter local `l`: a pointer to the
-// caller's array, which the body copies into the local named as the parameter (`arr_param_copies`).
 fn ap_name(l: u32, o: &mut String) {
     o.push_str("__sc_ap");
     o.push_u64(l);
 }
 
-// Rewrite each `[]mut T` argument spelled at `views[2k]..views[2k + 1]` of `s` as the element pointer
-// and the length a split definition takes: `x` becomes `x.ptr, x.len`, and a spelling that is not
-// a plain name or member path is parenthesized. Last first, so earlier bounds stay valid.
 fn split_views(s: &mut String, views: &Vector<usize>) {
     let mut k = views.len();
     while k != 0 {
@@ -21800,13 +19731,10 @@ fn split_views(s: &mut String, views: &Vector<usize>) {
     }
 }
 
-// FNV-1a hash of an identifier: the key of the reserved-name set (dedup + O(1) lookup).
 const fn ident_in(nm: str, v: &Map<u64, u64>) bool {
     return v.contains_key(&fnv(nm));
 }
 
-// Append the hash of every maximal C-identifier run in `s` (the typedef names inside a spelled
-// type) to `out`.
 fn collect_ident_hashes(s: str, out: &mut Vector<u64>) {
     let mut i = 0 as usize;
     while i < s.len() {
@@ -21828,14 +19756,8 @@ fn collect_ident_hashes(s: str, out: &mut Vector<u64>) {
     }
 }
 
-/// A numeric literal's C spelling: its prefix, digits, point and exponent exactly, minus the
-/// digit separators and the width suffix C cannot parse (`0x1Fu8` -> `0x1F`, `1_000` -> `1000`).
-/// The longest string literal C11 guarantees (5.2.4.1): 4095 bytes. A longer string constant
-/// spells as an array of its bytes.
 pub(package) const STR_LIT_MAX: usize = 4095;
 
-/// `{ (const uint8_t *)<lit>, sizeof(<lit>) - 1 }`: a `str` view initializer over C string data
-/// `lit`, a string literal or the name of an array holding the bytes and a terminating 0.
 pub(package) fn push_c_str_view(lit: str, dst: &mut String) {
     dst.push_str("{ (const uint8_t *)");
     dst.push_str(lit);
@@ -21844,9 +19766,6 @@ pub(package) fn push_c_str_view(lit: str, dst: &mut String) {
     dst.push_str(") - 1 }");
 }
 
-/// A file-scope `str` view initializer over string bytes `bytes`: over a C string literal, or past
-/// STR_LIT_MAX bytes over a compound literal array of the bytes and a terminating 0 (outside a
-/// function a compound literal has static storage).
 pub(package) fn push_c_str_data(bytes: str, dst: &mut String) {
     if bytes.len() > STR_LIT_MAX {
         dst.push_str("{ (const uint8_t[]){");
@@ -21862,8 +19781,6 @@ pub(package) fn push_c_str_data(bytes: str, dst: &mut String) {
     push_c_str_view(&lit, dst);
 }
 
-/// `bytes` and a terminating 0 as a C initializer list: 32 decimal values per line, each line on a
-/// new line indented four spaces, then a newline.
 fn push_c_byte_list(bytes: str, dst: &mut String) {
     for i in 0..bytes.len() + 1 {
         dst.push_str(mbe::if_s(i % 32 == 0, "\n    ", " "));
@@ -21876,20 +19793,10 @@ fn push_c_byte_list(bytes: str, dst: &mut String) {
     }
 }
 
-/// The bytes of string constant text `raw` (the constant's source span) in literal form `form`: the
-/// token kind in the low byte, bit 8 set for a FORMAT SEGMENT, whose `{{`/`}}` collapse to one
-/// brace. A span keeps its quotes, byte-string prefix or matchertext frame, or has none. Quoted and
-/// byte-string bodies decode their escapes; matchertext and raw bodies are the bytes themselves.
-/// `tmp` is scratch.
 pub(package) fn str_const_bytes(raw: str, form: i64, tmp: &mut String, out: &mut String) {
     tok::str_const_bytes(raw, form, tmp, out);
 }
 
-/// Float literal text `txt` as a C literal: the exact spelling without `_` separators, the language
-/// width suffix mapped to C's. An unsuffixed literal typed f32 (`single`) gets C's `f`, so the C
-/// compiler rounds it once from the text, as compile-time evaluation does.
-/// The C spelling of float bits `v` (an `f32`'s in the low 32 when `single`): an exact hexadecimal
-/// literal, or the builtins of an infinity and a NaN (its payload kept).
 pub(package) fn push_c_float_bits(v: u64, single: bool, dst: &mut String) {
     let mb: u32 = if single {
         23
@@ -21916,13 +19823,11 @@ pub(package) fn push_c_float_bits(v: u64, single: bool, dst: &mut String) {
         if m == 0 {
             dst.format_into("__builtin_inf{}()", sfx);
         } else {
-            // The quiet bit clear: a signaling NaN.
             dst.format_into("__builtin_nan{}{}(\"0x", pick((m >> mb - 1 & 1) == 0, "s", ""), sfx);
             dst.push_hex(m & (1u64 << mb - 1) - 1, false);
             dst.push_str("\")");
         }
     } else {
-        // 0x<lead>.<fraction>p<exponent>: the fraction is the mantissa bits padded to whole digits.
         let digits = (mb + 3) / 4;
         dst.push_str(
             if ef == 0 {
@@ -21980,8 +19885,6 @@ pub(package) fn push_c_float_lit(txt: str, single: bool, dst: &mut String) {
 
 pub(package) fn push_c_number(txt: str, dst: &mut String) {
     let n = txt.len();
-    // C11 has no `0o` or `0b` prefix: an octal or binary integer is spelled in hex, same value (the
-    // checker guarantees it fits u64).
     if n > 2 && txt.byte_at(0) == 48 && (txt.byte_at(1) == 111 || txt.byte_at(1) == 98) {
         let shift: u64 = pick(txt.byte_at(1) == 111, 3u64, 1u64);
         let mut v: u64 = 0;
@@ -22015,12 +19918,8 @@ pub(package) fn push_c_number(txt: str, dst: &mut String) {
     }
 }
 
-/// The most bytes of an expression's source an assertion message spells: two of them and the
-/// message text stay under STR_LIT_MAX.
 pub(package) const ASSERT_SRC_MAX: usize = 1000;
 
-/// Expression source `txt` in an assertion message, escaped for an fprintf format (`fmt`) or a
-/// plain C string: past ASSERT_SRC_MAX bytes, cut at a character boundary and ended with `...`.
 fn push_assert_src(txt: str, mode: u8, dst: &mut String) {
     let mut n = txt.len();
     if n > ASSERT_SRC_MAX {
@@ -22039,15 +19938,10 @@ fn push_assert_src(txt: str, mode: u8, dst: &mut String) {
     }
 }
 
-// How `push_assert_src` writes source text into a C string literal: C escapes (`push_c_escaped`), an
-// fprintf format (`push_fmt_escaped` with `%` doubled), or text printed as it is (the same without).
 const ESC_C: u8 = 0;
 const ESC_FMT: u8 = 1;
 const ESC_TEXT: u8 = 2;
 
-/// Escape source text into a C string literal that prints it: C-escape quotes/backslashes/newlines, a
-/// space for any other control byte, and with `pct` (an fprintf FORMAT string) `%` doubled so spelled
-/// operators never read as conversions.
 fn push_fmt_escaped(txt: str, pct: bool, dst: &mut String) {
     for i in 0..txt.len() {
         let b = txt.byte_at(i);
@@ -22067,10 +19961,6 @@ fn push_fmt_escaped(txt: str, pct: bool, dst: &mut String) {
     }
 }
 
-/// Raw bytes into a C string literal: printable ASCII stays, specials get named escapes, the rest
-/// three-digit octal (fixed width, so a following digit can never extend the escape).
-/// String literal `raw` of an `asm` template, constraint or clobber (its source text: a quoted literal
-/// or a matchertext literal) as a C string literal.
 pub(package) fn push_c_asm_str(raw: str, dst: &mut String) {
     let tk = if raw.len() != 0 && raw.byte_at(0) == b'M' {
         tt::TokenType::MatchertextLiteral
@@ -22085,7 +19975,6 @@ pub(package) fn push_c_asm_str(raw: str, dst: &mut String) {
     dst.push_str("\"");
 }
 
-/// The bytes of asm template literal `raw` (a string or a matchertext literal), appended to `dst`.
 pub(package) fn asm_bytes(raw: str, dst: &mut String) {
     let tk = if raw.len() != 0 && raw.byte_at(0) == b'M' {
         tt::TokenType::MatchertextLiteral
@@ -22102,7 +19991,6 @@ pub(package) fn push_c_escaped(txt: str, dst: &mut String) {
     }
 }
 
-/// One raw byte of `push_c_escaped`.
 fn push_c_escaped_byte(b: u8, dst: &mut String) {
     if b == 34 {
         dst.push_str("\\\"");
@@ -22124,8 +20012,6 @@ fn push_c_escaped_byte(b: u8, dst: &mut String) {
     }
 }
 
-// Does float literal text `t` carry a fraction, an exponent or a binary exponent (so a C `f` suffix
-// may follow it)?
 const fn float_marked(t: str) bool {
     for i in 0..t.len() {
         let ch = t.byte_at(i);
@@ -22136,9 +20022,6 @@ const fn float_marked(t: str) bool {
     return false;
 }
 
-// The FNV-1a step over definition `d`: the seed of a demand fingerprint.
-// A feature clone's suffix for set `fs` over build set `build`: `__fs` and the 32 hex digits of the
-// features beyond the build's.
 fn clone_sfx_of(fs: cf::CpuFeatureSet, build: cf::CpuFeatureSet, dst: &mut String) {
     dst.push_str("__fs");
     let ws: [u64; 2] = [fs.w[0] & ~build.w[0], fs.w[1] & ~build.w[1]];
@@ -22153,7 +20036,6 @@ const fn def_fp(d: DefId) u64 {
     return (0xcbf29ce484222325u64 ^ (d.module as u64 << 32 | d.node as u64)).wrapping_mul(1099511628211u64);
 }
 
-// The C type of a lane builtin.
 const fn lane_c(bt: BuiltinType) str<'static> {
     return switch bt {
         BT_I8 => "int8_t",
@@ -22169,7 +20051,6 @@ const fn lane_c(bt: BuiltinType) str<'static> {
     };
 }
 
-// The `<stdint.h>` limit of an integer lane builtin: its maximum (`max`) or minimum.
 const fn lane_limit(bt: BuiltinType, max: bool) str<'static> {
     return switch bt {
         BT_I8 => mbe::if_s(max, "INT8_MAX", "INT8_MIN"),
@@ -22183,10 +20064,6 @@ const fn lane_limit(bt: BuiltinType, max: bool) str<'static> {
     };
 }
 
-// The C statement of lane `__sc_i` of a vector operator (`unary`: RV_UNARY) on lanes of `bt`, with
-// the placeholders of `emit_vec_lanes`; "" when the operator has none. A trap sets bit `__sc_i` of
-// `__sc_f0`, or of `__sc_f1` for the second failure kind of `/` and `%`, by a predicate on the lane
-// values (no `__builtin_*_overflow` below 64-bit products: the C compiler vectorizes the predicates).
 const fn vec_op_tpl(unary: bool, op: u8, bt: BuiltinType) str<'static> {
     let fl = bt == BuiltinType::BT_F32 || bt == BuiltinType::BT_F64;
     let sg = int_signed(bt);
@@ -22252,16 +20129,12 @@ const fn vec_op_tpl(unary: bool, op: u8, bt: BuiltinType) str<'static> {
     };
 }
 
-// The C statement of lane `__sc_i` of a lane-wise `as` from lanes of `bt` to lanes of `rbt`
-// (operations.md: a float to an integer saturates through `__sc_f2i_*`).
 const fn vec_cast_tpl(bt: BuiltinType, rbt: BuiltinType) str<'static> {
     let ff = bt == BuiltinType::BT_F32 || bt == BuiltinType::BT_F64;
     let tf = rbt == BuiltinType::BT_F32 || rbt == BuiltinType::BT_F64;
     return mbe::if_s(ff && !tf, "$d = __sc_f2i_$N($a);", "$d = ($R)$a;");
 }
 
-// The mask bit of lane `__sc_i` of SIMD_CAST_CHANGED: `$a` the source lane of `bt`, `$b` its cast to
-// `rbt`; set when the value changed or the source is a NaN.
 const fn vec_changed_tpl(bt: BuiltinType, rbt: BuiltinType) str<'static> {
     let ff = bt == BuiltinType::BT_F32 || bt == BuiltinType::BT_F64;
     let tf = rbt == BuiltinType::BT_F32 || rbt == BuiltinType::BT_F64;
@@ -22283,8 +20156,6 @@ const fn vec_changed_tpl(bt: BuiltinType, rbt: BuiltinType) str<'static> {
     return "__sc_m |= (uint64_t)(($T)$b != $a) << __sc_i;";
 }
 
-// The C statement of lane `__sc_i` of RV_SIMD code `c` over lanes of `bt` with result lanes `rbt`
-// (the placeholders of `emit_vec_lanes`); "" for a code without a lane loop.
 const fn vec_simd_tpl(c: u8, bt: BuiltinType, rbt: BuiltinType) str<'static> {
     let fl = bt == BuiltinType::BT_F32 || bt == BuiltinType::BT_F64;
     let sg = int_signed(bt);
@@ -22328,8 +20199,6 @@ const fn vec_simd_tpl(c: u8, bt: BuiltinType, rbt: BuiltinType) str<'static> {
     }
     if fl {
         return switch c {
-            // `a` when `b` is NaN (quieted when both are), when it is less, or for zeros of both signs
-            // `-0.0`; else `b` (also when only `a` is NaN).
             ir::SIMD_MIN => "$d = $b != $b ? ($a != $a ? __sc_qnan($a) : $a) : $a < $b || ($a == $b && signbit($a)) ? $a : $b;",
             ir::SIMD_MAX => "$d = $b != $b ? ($a != $a ? __sc_qnan($a) : $a) : $a > $b || ($a == $b && !signbit($a)) ? $a : $b;",
             ir::SIMD_MINIMUM => "$d = $a != $a ? $a : $b != $b ? $b : $a < $b ? $a : $b < $a ? $b : signbit($a) ? $a : $b;",
@@ -22401,9 +20270,6 @@ const fn int_signed(bt: BuiltinType) bool {
     return bt == BuiltinType::BT_I8 || bt == BuiltinType::BT_I16 || bt == BuiltinType::BT_I32 || bt == BuiltinType::BT_I64 || bt == BuiltinType::BT_ISIZE;
 }
 
-// The inputs of CEmit::cmp_fold for one comparison operand: every value it can take, `lo..=hi` as
-// 64-bit patterns read unsigned when `uns` is set (one value when `konst`), and the signedness and
-// width in bits of its C type after integer promotion.
 struct CmpSide {
     pub(package) lo: i64,
     pub(package) hi: i64,
@@ -22413,8 +20279,6 @@ struct CmpSide {
     pub(package) c_w: u32,
 }
 
-// The order of two exact integers, each a 64-bit pattern read unsigned when its flag is set: -1, 0
-// or 1.
 const fn exact_cmp(a: i64, au: bool, b: i64, bu: bool) i32 {
     let an = !au && a < 0;
     let bn = !bu && b < 0;
@@ -22428,7 +20292,6 @@ const fn exact_cmp(a: i64, au: bool, b: i64, bu: bool) i32 {
     if a == b {
         return 0;
     }
-    // Both negative compare signed, both non-negative compare as unsigned patterns.
     let less = if an {
         a < b
     } else {
@@ -22441,7 +20304,6 @@ const fn exact_cmp(a: i64, au: bool, b: i64, bu: bool) i32 {
     };
 }
 
-// A comparison result: 1 when `yes`, 0 when `no`, -1 when neither decides it.
 const fn fold_result(yes: bool, no: bool) i32 {
     if yes {
         return 1;
@@ -22452,11 +20314,6 @@ const fn fold_result(yes: bool, no: bool) i32 {
     return -1;
 }
 
-// `l op r` over constants, as C computes it, into `s`: a shift in the promoted type of `l`, any other
-// operator in the usual arithmetic conversion of both. False for an operator this does not model
-// or a result C leaves undefined.
-// The root of local `l`'s pack group in `root` (`CEmit::pv_build`): a root links to itself and a
-// union links one root to another, so the links form trees and the walk ends within the locals.
 const fn pv_find(root: &Vector<u32>, l: u32) u32 {
     let mut x = l;
     for _ in 0..root.len() {
@@ -22478,7 +20335,6 @@ const fn c_const_op(t: tt::TokenType, l: &CmpSide, r: &CmpSide, s: &mut CmpSide)
         r.c_w >= l.c_w
     };
     let w = pick(shift || l.c_w >= r.c_w, l.c_w, r.c_w);
-    // Each operand's value in the operation type: a bit pattern of width `w` when it is unsigned.
     let a = wrap_to(l.lo, w, uns);
     let bv = wrap_to(r.lo, w, uns);
     let mut v: i64 = 0;
@@ -22495,7 +20351,6 @@ const fn c_const_op(t: tt::TokenType, l: &CmpSide, r: &CmpSide, s: &mut CmpSide)
         } else if uns {
             v = (a as u64 << r.lo as u64) as i64;
         } else {
-            // A signed left shift can overflow; the emitter spells it as a helper.
             return false;
         }
     } else if t == tt::TokenType::Ampersand {
@@ -22531,7 +20386,6 @@ const fn c_const_op(t: tt::TokenType, l: &CmpSide, r: &CmpSide, s: &mut CmpSide)
     return true;
 }
 
-// Integer `v` (a 64-bit pattern) reduced to `w` bits: zero-extended when `uns`, else sign-extended.
 const fn wrap_to(v: i64, w: i64, uns: bool) i64 {
     if w >= 64 {
         return v;
@@ -22544,16 +20398,12 @@ const fn wrap_to(v: i64, w: i64, uns: bool) i64 {
 }
 
 extend CmpSide {
-    // One value `v`, read in the signedness `uns` already holds, in the C type already set.
     const fn set_val(self: &mut Self, v: i64) {
         self.konst = true;
         self.lo = v;
         self.hi = v;
     }
 
-    // One value, `v` read unsigned when `uns`, spelled as emit_place_base and emit_rvalue spell a
-    // folded count or parameter: `ULL` past i64::MAX, a parenthesized long long MIN, or a bare
-    // decimal, an `int` when it fits one (`long` or `long long` otherwise).
     const fn set_dec(self: &mut Self, v: i64, uns: bool) {
         self.konst = true;
         self.lo = v;
@@ -22564,75 +20414,55 @@ extend CmpSide {
     }
 }
 
-// A planned vector statement (`CEmit::emit_planned`): the plan, what each argument is (a vector, a
-// mask, a scalar, or lane-mask temps), what the result is, and the table indexes of the entries
-// applied to each call's result and to its argument 0 (-1: none).
 struct VPlan {
     pub(package) pl: sp::Plan,
     pub(package) kinds: [u8; 3],
     pub(package) res: u8,
     pub(package) wres: i64,
     pub(package) warg: i64,
-    /// VR_ALL: the value of a true result, every lane's bit; VR_FOLD: the lane mask type's bits, the
-    /// count's width (0: no count).
     pub(package) ones: u64,
-    /// VR_FOLD: the entry that folds the chunks' lane masks, and the entry that reduces the fold.
     pub(package) cadd: i64,
     pub(package) cred: i64,
-    /// VR_LANES for a `choose` of narrower lanes: the truncating cast entry of each of `nsteps`
-    /// steps that halve the lane masks' width, step `s` over chunk pairs when bit `s` of `npairs`.
     pub(package) narrow: [i64; 3],
     pub(package) nsteps: u32,
     pub(package) npairs: u32,
-    /// A pointer operand of a raw form (`load_raw`, `store_raw`, the masked pointer forms) may address
-    /// a vector operand or the result whose address the body takes (`vec_addr_taken`): every operand
-    /// is copied before any chunk is written.
     pub(package) raw: bool,
-    /// VR_LANES: the temps declare up front (`lf_scan`), not before the call.
     pub(package) top: bool,
 }
 
-// One local's lane-mask form beyond `lane_only` (`CEmit::lf_scan`).
 struct LfMask {
-    pub(package) state: u8, // LF_NONE, LF_LANES or LF_BITS
-    pub(package) u: BuiltinType, // the lane masks' unsigned lane type
+    pub(package) state: u8,
+    pub(package) u: BuiltinType,
     pub(package) n: i64,
-    // The defining comparison's lane-mask plan: its chunks, and the entry whose result spells a temp.
     pub(package) pl: sp::Plan,
 }
 
-// No lane-mask form.
 const fn lf_none() LfMask {
     return LfMask { state: LF_NONE, u: BT_VOID, n: 0, pl: sp::Plan { form: sp::PF_SCALAR } };
 }
 
 const LF_NONE: u8 = 0;
-const LF_LANES: u8 = 1; // lane-mask temps `__sc_ml<l>_<k>` (an alias's: its root's)
-const LF_BITS: u8 = 2; // and its bits, from the lanes after its definition
+const LF_LANES: u8 = 1;
+const LF_BITS: u8 = 2;
 
 const VK_VEC: u8 = 0;
 const VK_MASK: u8 = 1;
 const VK_SCALAR: u8 = 2;
 const VK_LANES: u8 = 3;
-const VK_PTR: u8 = 4; // the elements' address: chunk `k` starts at element `k * chunk_lanes`
+const VK_PTR: u8 = 4;
 const VR_VEC: u8 = 0;
 const VR_MASK: u8 = 1;
 const VR_LANES: u8 = 2;
 const VR_UNIT: u8 = 3;
-const VR_ANY: u8 = 4; // a comparison tested once by `any`: 1 or 0 (`mask_red`)
-const VR_ALL: u8 = 5; // .. by `all`: `ones` or 0
-// A comparison's chunks of lane masks folded by entry `cadd`, then reduced by `cred`: with `ones`, the
-// active lane count of a comparison read once by `count` (`mask_count`); else `cred`'s result.
+const VR_ANY: u8 = 4;
+const VR_ALL: u8 = 5;
 const VR_FOLD: u8 = 6;
-// How a comparison gives `count` its lane count (`CEmit::count_kind`).
 const CK_BITS: u8 = 0;
 const CK_FOLD: u8 = 1;
 const CK_SUM: u8 = 2;
-// `ml_use` of a local whose one read is the argument of `sc_popcount64` (`count` of a mask).
 const ML_POP: u32 = ir::IR_NONE - 2;
 const VP_RET: u32 = 0xFFFFFFFF;
 
-// A fresh plan: the lane loop, nothing applied.
 const fn vplan_none() VPlan {
     return VPlan {
         pl: sp::Plan { form: sp::PF_SCALAR },
@@ -22645,7 +20475,6 @@ const fn vplan_none() VPlan {
     };
 }
 
-// The operation (`ir::OP_ADD` to `ir::OP_SHR`) of binary operator token `t`; OP_COUNT for another.
 const fn tok_op(t: tt::TokenType) u32 {
     return switch t {
         Plus => ir::OP_ADD,
@@ -22662,11 +20491,6 @@ const fn tok_op(t: tt::TokenType) u32 {
     };
 }
 
-// Whether statement `di` of block `bd` runs before statement `ui` of block `bu` on every path to `bu`,
-// with nothing in between but calls and gotos: the same block in order, or a chain of blocks from `bd`
-// each ending in a call or goto whose successor (past empty gotos) has one reachable predecessor
-// (`cf`; an inlined body leaves dead blocks whose edges are no real paths). A lane-mask temporary
-// written at `di` then holds its value at `ui` (the calls are `inf()`, `splat(..)`, ..).
 const fn straight(b: &ir::CoreBody, cf: &cfl::CFlow, bd: u32, bu: u32, di: u32, ui: u32) bool {
     if bd == bu {
         return di < ui;
@@ -22685,7 +20509,6 @@ const fn straight(b: &ir::CoreBody, cf: &cfl::CFlow, bd: u32, bu: u32, di: u32, 
     return false;
 }
 
-// The whole local operand `x` names, or IR_NONE (a constant, a projection).
 const fn lf_local(b: &ir::CoreBody, x: u32) u32 {
     let o = b.operand(x);
     if o.kind != ir::OP_COPY && o.kind != ir::OP_MOVE || b.place(o.data).proj_len != 0 {
@@ -22694,7 +20517,6 @@ const fn lf_local(b: &ir::CoreBody, x: u32) u32 {
     return b.place(o.data).base;
 }
 
-// The lane type of a lane mask of lanes `bt`: the unsigned integer of its width.
 const fn lane_mask_bt(bt: BuiltinType) BuiltinType {
     return switch bt {
         BT_I8 | BT_U8 => BT_U8,
@@ -22704,10 +20526,7 @@ const fn lane_mask_bt(bt: BuiltinType) BuiltinType {
     };
 }
 
-// The range check of a masked access at `st` of slice `s` over `n` lanes with active lanes `m`: the bits
-// of the active lanes past the end (every one when `st` is), then the trap at the lowest.
 fn range_bits(o: &mut String, m: str, st: str, s: str, n: i64) {
-    // `len >= n` is loop-invariant: an access inside the slice costs one comparison.
     o.format_into(
         "  uint64_t __sc_f = {}.len >= {}u && {} <= {}.len - {}u ? 0 : {} > {}.len ? (uint64_t)({}) : (uint64_t)({}) & ~0ULL << ({}.len - {});\n",
         s,
@@ -22725,8 +20544,6 @@ fn range_bits(o: &mut String, m: str, st: str, s: str, n: i64) {
     o.format_into("  if (__sc_f) __sc_mem_oob(__sc_f, {}, {}.len, 1);\n", st, s);
 }
 
-// The index check of a gather or scatter of slice `s` by index vector `x` over `n` lanes with active
-// lanes `m`: the bits of the active lanes whose index is past the end, then the trap at the lowest.
 fn index_bits(o: &mut String, n: i64, m: str, x: str, s: str) {
     o.format_into(
         "  uint64_t __sc_f = 0;\n  for (uint32_t __sc_i = 0; __sc_i < {}; __sc_i++) __sc_f |= (uint64_t)((({} >> __sc_i) & 1) && (uint64_t){}.l[__sc_i] >= {}.len) << __sc_i;\n",
@@ -22738,8 +20555,6 @@ fn index_bits(o: &mut String, n: i64, m: str, x: str, s: str) {
     o.format_into("  if (__sc_f) __sc_mem_oob(__sc_f, (uint64_t){}.l[__builtin_ctzll(__sc_f)], {}.len, 0);\n", x, s);
 }
 
-// The halves order of a split reduction of `x`'s `chunks` 16-byte chunks: level `l` of the tree at
-// chunk `i` combines (`cn`) level `l - 1` at `i` and at `i + chunks >> l`; level 0 is chunk `i`.
 fn reduce_tree(o: &mut String, cn: str, x: str, chunks: u64, l: u64, i: u64) {
     if l == 0 {
         o.format_into("{}.c[{}]", x, i);
@@ -22752,10 +20567,6 @@ fn reduce_tree(o: &mut String, cn: str, x: str, chunks: u64, l: u64, i: u64) {
     o.push_byte(b')');
 }
 
-// Whether C spelling `s` is a name or a member of one: reading it twice reads one value and runs
-// nothing. (A literal stays bound: compared with an unsigned length, GCC's `-Wtype-limits` rejects
-// `0 <= len`.)
-// Whether `s` is an integer literal (`0ULL`, `16`): digits, then letters of a suffix.
 const fn int_literal(s: str) bool {
     if s.len() == 0 || s.byte_at(0) < b'0' || s.byte_at(0) > b'9' {
         return false;
@@ -22782,7 +20593,6 @@ const fn plain_spelling(s: str) bool {
     return true;
 }
 
-// The unsigned lane type of `w` bytes.
 const fn mask_bt_of(w: u64) BuiltinType {
     return switch w {
         1 => BT_U8,
@@ -22792,7 +20602,6 @@ const fn mask_bt_of(w: u64) BuiltinType {
     };
 }
 
-// The bytes of lane type `bt`.
 const fn lane_bytes(bt: BuiltinType) u64 {
     return switch bt {
         BT_I8 | BT_U8 => 1,

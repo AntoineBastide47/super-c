@@ -55,4 +55,9 @@ Trade-offs, costs, and follow-on constraints imposed on the codebase.
 
 | ID | Title | Status | Scope |
 |---|---|---|---|
-| — | *(No ADRs recorded yet. Add a row when creating `0001-*.md`.)* | — | — |
+| [0001](0001-ast-freeze-and-bootstrap-layout.md) | AST Freeze and Bootstrap Layout Contracts | Accepted | Frontend, Core IR, Bootstrap |
+| [0002](0002-deterministic-parallel-pipeline-caching.md) | Deterministic Parallel Pipeline and Caching | Accepted | Driver, Caches, Linker |
+| [0003](0003-prover-tcb-and-ownership-checks.md) | Prover TCB and Ownership Verification Boundaries | Accepted | Prover, Borrowck, Drops |
+| [0004](0004-internal-abi-and-native-backends.md) | Internal Calling Conventions and Native Backends | Accepted | Target Backends, ABI, IPRA |
+| [0005](0005-concurrency-runtime-and-secret-barriers.md) | Concurrency Runtime and Constant-Time Secret Boundaries | Accepted | `std/parallel`, LIR `ct`, `std/crypto` |
+| [0006](0006-std-allocators-simd-total-order.md) | Standard Library Allocators, Total Float Order, and SIMD Tiers | Accepted | `std/alloc`, `std/float`, `std/simd`, `std/collections` |

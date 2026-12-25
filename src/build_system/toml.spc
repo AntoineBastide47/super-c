@@ -1,12 +1,9 @@
-// TOML-subset parser for build.toml. Deliberately small: `key = value` pairs, `[section]` /
-// `[section.name]` headers, `#` comments. Values: "strings" (\" \\ \n \t \r escapes), integers,
-// booleans, [arrays of strings] (multiline ok, trailing comma ok), and { inline = "tables" } of
-// string values. No floats, dates, multiline strings, nested arrays, or arrays of tables: the
-// manifest schema needs none of them and full TOML is not a goal.
+// Minimal TOML parser for `build.toml`: `[section]` headers, `#` comments, strings, integers,
+// booleans, string arrays, and single-line string inline tables.
+// Floats, dates, multiline strings, nested arrays, and array-of-tables are intentionally omitted.
 import utils::errors as diag;
 import utils::diag_codes as dc;
 
-/// Value kinds (TomlVal.kind).
 pub(package) const TV_STR: u8 = 0;
 pub(package) const TV_INT: u8 = 1;
 pub(package) const TV_BOOL: u8 = 2;
@@ -15,14 +12,11 @@ pub(package) const TV_TBL: u8 = 4;
 
 const I64_MAX: i64 = 0x7FFFFFFFFFFFFFFF;
 
-/// One `key = "value"` entry of an inline table.
 pub(package) struct TomlPair {
     pub(package) k: String,
     pub(package) v: String,
 }
 
-/// A parsed value tagged by `kind` (TV_*): only the matching payload field is meaningful, the rest
-/// keep their empty defaults.
 pub(package) struct TomlVal {
     pub(package) kind: u8,
     pub(package) s: String,
@@ -32,8 +26,7 @@ pub(package) struct TomlVal {
     pub(package) tbl: Vector<TomlPair>,
 }
 
-// Bootstrap constraint: the release compiler dispatches a generic `Free` call to a named `free`
-// symbol, and a synthesized destructor has none.
+// Bootstrap constraint: the release compiler dispatches generic `Free` to a named `free` symbol.
 extend TomlVal as Free {
     pub fn free(self: &mut Self) {
         self.s.free();
@@ -55,7 +48,6 @@ extend TomlVal {
     }
 }
 
-/// One `key = value` under its (possibly empty) section; `at` is the key's byte offset for diagnostics.
 pub(package) struct TomlItem {
     pub(package) section: String,
     pub(package) key: String,
@@ -87,7 +79,6 @@ extend Parser {
         return self.src[self.i];
     }
 
-    // Skip spaces, tabs and comments; newlines too when `nl` is set.
     const fn skip_ws(self: &mut Self, nl: bool) {
         while !self.at_end() {
             let b = self.peek();
@@ -107,7 +98,6 @@ extend Parser {
 
     fn err(self: &mut Self, at: usize, msg: String) {
         self.errors.emit(dc::MANIFEST_SYNTAX_ERROR, at as u32, 1, msg);
-        // Resync to the next line so one typo yields one diagnostic.
         while !self.at_end() && self.peek() != b'\n' {
             self.i = self.i + 1;
         }
@@ -129,7 +119,6 @@ extend Parser {
 
     fn parse_string(self: &mut Self) Option<String> {
         let q = self.i;
-        // Opening quote.
         self.i = self.i + 1;
         let mut out = String::new();
         while !self.at_end() {
@@ -299,8 +288,7 @@ extend Parser {
             }
             self.i = self.i + 1;
             self.section = name;
-            // A bare header is still a fact (an empty [lib] means "this project has a library"):
-            // record it as a keyless item so the schema can see section PRESENCE.
+            // Record bare section headers as keyless items so schema validation sees empty `[lib]`.
             self.items.push(
                 TomlItem {
                     section: self.section.clone(),
@@ -328,7 +316,6 @@ extend Parser {
             return;
         }
         self.items.push(TomlItem { section: self.section.clone(), key: key, at: at as u32, val: val.unwrap() });
-        // Nothing else may follow the value on the line.
         self.skip_ws(false);
         if !self.at_end() && self.peek() != b'\n' {
             self.err(self.i, format("unexpected trailing characters"));
@@ -336,11 +323,8 @@ extend Parser {
     }
 }
 
-/// Parse `src` into items in file order, collecting diagnostics into `errs` instead of reporting them:
-/// the caller decides what to do with them (the build logs them, the language server turns them into
-/// editor squiggles). Spans stay raw: `finalize` is the step that rewrites messages into rendered
-/// blocks, and an editor wants them unrendered. None on any error (one per offending line: the parser
-/// resyncs at newlines).
+/// Parse `src` into file-order items, appending unfinalized diagnostics into `errs`.
+/// Returns `None` on any error (resyncing per line); callers decide whether to render or inspect spans.
 pub(package) fn parse_into(src: str, errs: &mut diag::Errors) Option<Vector<TomlItem>> {
     let mut p = Parser {
         src: src,

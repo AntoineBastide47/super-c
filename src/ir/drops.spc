@@ -1,12 +1,7 @@
-// Drop elaboration: destruction becomes a Core IR property. The storage markers the
-// lowerer already places at every scope exit (including early returns, break, and continue) ARE the
-// lexical drop points; this pass classifies each one against the move/init dataflow -- unconditional,
-// flag-guarded, per-field after a partial move, or omitted -- and rewrites the body so each
-// elaborated drop is an explicit `Drop(place)` terminator. The borrow pass runs it on every body it
-// keeps, over the move facts and dataflow it already built (`flow_ir::bc_elaborate`), so the kept
-// body is the elaborated one; emission elaborates only the bodies it lowers itself (per-instance
-// re-lowerings and wrappers) and never a body twice (`CoreBody.elaborated`). `verify_drops` is the
-// validation build's independent check of an elaborated body.
+// Core IR drop elaboration and independent drop-schedule verification.
+// Classifies lexical `ST_STORAGE_DEAD` markers and owning overwrites against borrowck move/init
+// dataflow (`DK_*`) and rewrites each live drop into an explicit `TM_DROP` terminator with minimal
+// runtime guard flags. Runs at most once per body (`CoreBody.elaborated`).
 import ast::ast as *;
 import lexer::token as tok;
 import ir::core as ir;
@@ -15,22 +10,20 @@ import borrowck::facts as bf;
 import borrowck::dataflow as df;
 import utils::bits as bits;
 
-/// Drop classifications.
-pub(package) const DK_UNCOND: u8 = 0;
-pub(package) const DK_COND: u8 = 1; // reachable with differing init states: one flag guards the free
-pub(package) const DK_FIELD: u8 = 2; // partial move upstream: this entry drops one still-owned sub-place
-pub(package) const DK_OVER: u8 = 3; // assignment overwrites an initialized value: free it first (path = PlaceId)
-pub(package) const DK_OVERC: u8 = 4; // overwrite of a maybe-moved value: the local's flag guards the free
-pub(package) const DK_FIELD_COND: u8 = 5; // partial move upstream: this entry drops a maybe-held sub-place guarded by a per-path flag
+/// Drop classifications scheduled by `elaborate_into` and materialized by `insert_drops`.
+pub(package) const DK_UNCOND: u8 = 0; /// unconditionally drop whole local at storage death
+pub(package) const DK_COND: u8 = 1; /// flag-guarded drop of whole local at storage death
+pub(package) const DK_FIELD: u8 = 2; /// unconditional drop of one still-owned sub-place after partial move
+pub(package) const DK_OVER: u8 = 3; /// unconditional overwrite drop before assignment (`path` is `PlaceId`)
+pub(package) const DK_OVERC: u8 = 4; /// flag-guarded overwrite drop before assignment
+pub(package) const DK_FIELD_COND: u8 = 5; /// per-path flag-guarded drop of a maybe-held sub-place
 
 pub(package) struct DropAt {
     pub(package) local: u32,
-    pub(package) path: u32, // move path (root for whole-value drops)
+    pub(package) path: u32,
     pub(package) kind: u8,
-    pub(package) stmt: u32, // the storage marker's statement index (body order)
+    pub(package) stmt: u32,
     pub(package) block: u32,
-    // DK_FIELD of a member no place names (`path` is the root): its projection's `data` and `sub`
-    // (a named field's decl, or the positional index) and its declared type.
     pub(package) fdata: u32,
     pub(package) fsub: NodeId,
     pub(package) fty: TypeId,
@@ -49,7 +42,7 @@ const fn drop_at(local: u32, path: u32, kind: u8, stmt: u32, block: u32) DropAt 
     };
 }
 
-/// A MOVE event of a root local's path (stmt 0xFFFFFFFF = at the block's terminator).
+/// Move event for a root local's path (`stmt == 0xFFFFFFFF` denotes a terminator move).
 pub(package) struct MoveAt {
     pub(package) local: u32,
     pub(package) path: u32,
@@ -73,14 +66,11 @@ const fn path_overlaps(forest: &mp::MoveForest, a: u32, b: u32) bool {
 
 pub(package) struct Schedule {
     pub(package) drops: Vector<DropAt>,
-    /// The MOVE events: the rewrite turns them into flag clears so guarded drops test real state.
     pub(package) moves: Vector<MoveAt>,
 }
 
-// Overwrite classification of an assignment target: 2 = fully tracked (dataflow decides),
-// 1 = the chain's only cuts are REFERENCE derefs (the checker guarantees an initialized
-// referent: overwrite frees unconditionally), 0 = raw-pointer or index storage (never
-// auto-free: fresh allocations and array literals write through these before values exist).
+// Overwrite-drop storage class: 2 = fully tracked local, 1 = through reference/element cut
+// (initialized unless a reachable unsafe `EV_MOVE_CUT` moved it out), 0 = raw pointer (never auto-free).
 fn place_over_class(a: &Ast, b: &ir::CoreBody, pl: &ir::Place) u8 {
     let mut cur = b.local(pl.base).ty;
     let mut cls: u8 = 2;
@@ -88,14 +78,14 @@ fn place_over_class(a: &Ast, b: &ir::CoreBody, pl: &ir::Place) u8 {
         let pr = b.proj(pl.proj_start + i);
         if pr.kind == ir::PJ_DEREF {
             if cur == TYPE_NONE || a.type_at(cur).kind != TypeKind::TYPE_REFERENCE {
-                return 0; // raw-pointer storage: unsafe writes never auto-free
+                return 0;
             }
             cls = 1;
         } else if pr.kind == ir::PJ_INDEX_CONST || pr.kind == ir::PJ_INDEX_OP {
             if cur == TYPE_NONE || a.type_at(cur).kind == TypeKind::TYPE_POINTER {
                 return 0;
             }
-            cls = 1; // container/array element: the tracked ancestor's init bit decides
+            cls = 1;
         } else if pr.kind == ir::PJ_DOWNCAST {
             return 0;
         }
@@ -140,18 +130,16 @@ fn push_body_succs(b: &ir::CoreBody, bi: usize, out: &mut Vector<u32>) {
     }
 }
 
-// 2-bit flat lattice for exact runtime drop-flag constant propagation (join is bitwise `|`).
+// 2-bit flat lattice for exact drop-flag propagation (join is bitwise `|`).
 const FL_BOT: u8 = 0; // unreachable
-const FL_FALSE: u8 = 1; // definitely false on every reaching path
-const FL_TRUE: u8 = 2; // definitely true on every reaching path
-const FL_TOP: u8 = 3; // may be false or true (runtime flag required)
+const FL_FALSE: u8 = 1; // definitely false
+const FL_TRUE: u8 = 2; // definitely true
+const FL_TOP: u8 = 3; // runtime flag required
 
-// Effective per-block flag write codes for `insert_drops` coalescing and dead-store elimination.
 const FW_NONE: u8 = 0;
 const FW_FALSE: u8 = 1;
 const FW_TRUE: u8 = 2;
 
-// A tuple member's fdecl is a bare type node (not NODE_FIELD); its move path is keyed positionally.
 fn tuple_member_child(ow: &bf::Owner, forest: &mp::MoveForest, root: u32, m: ModuleId, fdecl: NodeId, idx: u32) u32 {
     if fdecl != NODE_NONE && ow.p().module_ast_const(m).at_const(fdecl).kind != NodeKind::NODE_FIELD {
         return forest.tuple_child(root, idx);
@@ -159,8 +147,7 @@ fn tuple_member_child(ow: &bf::Owner, forest: &mp::MoveForest, root: u32, m: Mod
     return forest.field_child(root, fdecl);
 }
 
-/// The elaboration's schedule plus every per-body temporary, pooled by the driver: one instance
-/// rebuilds in place per body, so elaboration allocates nothing on the steady state.
+/// Reusable per-body elaboration schedule and scratch buffers pooled by the driver across bodies.
 pub(package) struct ElabCtx {
     pub(package) sched: Schedule,
     pub(package) mi: Vector<u64>,
@@ -168,7 +155,6 @@ pub(package) struct ElabCtx {
     pub(package) mm: Vector<u64>,
     pub(package) scratch: Vector<u32>,
     pub(package) sub: Vector<u32>,
-    // insert_drops scratch (see there).
     pub(package) ins_cond_l: Vector<u32>,
     pub(package) ins_cond_f: Vector<u32>,
     pub(package) ins_clr_at: Vector<u32>,
@@ -177,10 +163,8 @@ pub(package) struct ElabCtx {
     pub(package) ins_off: Vector<u32>,
     pub(package) ins_idx: Vector<u32>,
     pub(package) ins_fill: Vector<u32>,
-    // The aggregate field lists a partial move's per-field drops enumerate.
     pub(package) fdecls: Vector<NodeId>,
     pub(package) ftys: Vector<TypeId>,
-    // Reachable cut-move locals, cut-store re-arms, and drop-flag optimization scratch.
     pub(package) cut_locals: Vector<u64>,
     pub(package) cut_sets: Vector<MoveAt>,
     pub(package) fl_in: Vector<u8>,
@@ -206,17 +190,12 @@ extend ElabCtx {
         return ElabCtx {};
     }
 
-    /// Heap bytes the context keeps across bodies (capacity, not length).
     pub(package) const fn scratch_bytes(self: &Self) u64 {
         return (self.sched.drops.capacity() * sizeof(DropAt) + (self.sched.moves.capacity() + self.cut_sets.capacity()) * sizeof(MoveAt) + (self.mi.capacity() + self.di.capacity() + self.mm.capacity() + self.cut_locals.capacity() + self.fl_use.capacity() + self.fl_def.capacity() + self.fl_live_in.capacity() + self.fl_live_out.capacity()) * 8 + (self.scratch.capacity() + self.sub.capacity() + self.ins_cond_l.capacity() + self.ins_cond_f.capacity() + self.ins_clr_at.capacity() + self.ins_clr_fl.capacity() + self.ins_flag.capacity() + self.ins_off.capacity() + self.ins_idx.capacity() + self.ins_fill.capacity() + self.fdecls.capacity() + self.ftys.capacity() + self.fl_work.capacity() + self.fl_succ.capacity() + self.fl_pred_off.capacity() + self.fl_pred.capacity() + self.blk_tail.capacity() + self.mv_off.capacity() + self.cs_off.capacity()) * 4 + self.fl_in.capacity() + self.fl_cur.capacity() + self.fl_val.capacity() + self.fl_queued.capacity() + self.fl_sp.capacity() * sizeof(tok::Span)) as u64;
     }
 }
 
-/// Can a store of `b` schedule an overwrite drop: a destination that owns, reached through storage
-/// that auto-frees (`place_over_class` 1 or 2; raw-pointer and pointer-element stores never do)?
-/// The caller has already answered for the locals' own types, so a whole-local store spelled with
-/// the local's type is skipped; the storage class is tested before the ownership oracle, whose
-/// answer for a generic type is not memoized.
+/// Return true if any assignment destination in `b` may require an overwrite drop (skipping raw-pointer stores).
 pub(package) fn assign_may_schedule(ow: &mut bf::Owner, b: &ir::CoreBody) bool {
     let a = ow.p().module_ast_const(b.module);
     for si in 0..b.stmts_len() {
@@ -234,9 +213,7 @@ pub(package) fn assign_may_schedule(ow: &mut bf::Owner, b: &ir::CoreBody) bool {
     return false;
 }
 
-/// Can elaboration schedule any drop for `b`? Every drop frees either a declared owning local at
-/// its storage death or the old value of a store whose destination place owns (through a reference
-/// too), so a body with neither needs no move facts and no elaboration at all.
+/// Fast pre-check: return true if `b` has any owning local or owning overwrite destination that could need drops.
 pub(package) fn may_schedule(ow: &mut bf::Owner, b: &ir::CoreBody) bool {
     for l in 0..b.locals_len() {
         let ty = b.local(l as u32).ty;
@@ -247,7 +224,8 @@ pub(package) fn may_schedule(ow: &mut bf::Owner, b: &ir::CoreBody) bool {
     return assign_may_schedule(ow, b);
 }
 
-/// Classify every storage-death point of `b` against the move/init solution.
+/// Classify all lexical storage deaths and owning overwrites of `b` into `cx.sched` against borrowck dataflow,
+/// then refine guarded drops via forward 2-bit flag propagation.
 pub(package) fn elaborate_into(
     ow: &mut bf::Owner,
     b: &ir::CoreBody,
@@ -259,7 +237,6 @@ pub(package) fn elaborate_into(
     cx.sched.drops.truncate(0);
     cx.sched.moves.truncate(0);
     cx.cut_sets.truncate(0);
-    // Precompute locals targeted by a reachable `EV_MOVE_CUT` once (O(E) instead of O(E) per assign).
     let nl = b.locals_len();
     cx.cut_locals.truncate(0);
     cx.cut_locals.resize_default((nl + 63) / 64);
@@ -284,7 +261,6 @@ pub(package) fn elaborate_into(
     let fdecls = &mut cx.fdecls;
     let ftys = &mut cx.ftys;
     for bi in 0..b.blocks_len() {
-        // Unreachable blocks never execute on any path from entry: emit no drops, moves, or flags.
         if !fl.reached(bi as u32) {
             continue;
         }
@@ -296,12 +272,9 @@ pub(package) fn elaborate_into(
             let sx = (blk.stmt_start + si) as usize;
             let s = b.stmt(sx as u32);
             let exit = facts.block_base[bi] + si * 2 + 1;
-            // Entry-point events (reads, moves) land before this statement's own effect.
             while ev < ev_end && facts.events.at(ev as usize).point < exit {
                 let e = *facts.events.at(ev as usize);
                 if e.kind() == bf::EV_MOVE || e.kind() == bf::EV_MOVE_CUT {
-                    // FIELD moves clear the root local's guard flag too: an overwrite drop of a
-                    // conditionally-moved FIELD must not free what the branch moved out
                     sched.moves.push(
                         MoveAt {
                             local: forest.paths.at(e.path() as usize).base,
@@ -315,27 +288,17 @@ pub(package) fn elaborate_into(
                 ev += 1;
             }
             if s.kind == ir::ST_ASSIGN {
-                // overwriting an initialized destructible value frees it first (language rule);
-                // stores through raw pointers are unsafe storage and never auto-free
                 let pl0 = b.place(s.place);
                 if pl0.ty != TYPE_NONE && ow.owns(b.owner, b.module, pl0.ty) {
                     let a0 = ow.p().module_ast_const(b.module);
                     let cls0 = place_over_class(a0, b, &pl0);
                     if cls0 != 0 {
-                        // fully tracked places answer from their own path; cut chains (through a
-                        // reference or a container element) answer from the nearest tracked
-                        // ancestor -- fresh storage (array literals filling a new local) shows
-                        // uninitialized there and schedules nothing
                         let mut dp0 = forest.place_path[s.place as usize];
                         if cls0 == 1 || dp0 == mp::MP_NONE {
                             dp0 = forest.place_cut[s.place as usize];
                         }
                         if dp0 != mp::MP_NONE {
                             if cls0 == 1 {
-                                // A place reached through a REFERENCE deref or container element (cls == 1):
-                                // the referent holds an initialized value unless a reachable `unsafe` move
-                                // cut it out (`EV_MOVE_CUT`), in which case `refine_guarded_drops` resolves
-                                // the exact flag state (eliminating dead drops and promoting proven-true ones).
                                 if bits::bit_get(&cx.cut_locals, pl0.base) {
                                     sched.drops.push(drop_at(pl0.base, s.place, DK_OVERC, sx as u32, bi as u32));
                                     cx.cut_sets.push(
@@ -403,13 +366,6 @@ pub(package) fn elaborate_into(
                         ftys,
                         &mut fom,
                     ) {
-                        // Partially moved struct or tuple (never wholly): every still-owned member
-                        // drops. A member some place names has a move path of concrete type. A
-                        // member no place names is owned by construction and drops through its
-                        // declared type, which must be concrete: a destructuring names every
-                        // member (the lowering's `mention_members`), since a declared type
-                        // parameter says nothing about the instance. A member only partly held
-                        // releases its own held parts (`part_drops`).
                         for fi in 0..fdecls.len() {
                             let child = tuple_member_child(ow, forest, root, fom, fdecls[fi], fi as u32);
                             if child != mp::MP_NONE {
@@ -456,18 +412,13 @@ pub(package) fn elaborate_into(
                         &mut sched.drops,
                         scratch,
                         sub,
-                    ) {
-                        // A partially moved enum: the members of the variant it holds drop.
-                    } else if !sub_moved && !bits::bit_get(di, root) && bits::bit_get(mi, root) && ow.agg_fields(
+                    ) {} else if !sub_moved && !bits::bit_get(di, root) && bits::bit_get(mi, root) && ow.agg_fields(
                         b.module,
                         lty,
                         fdecls,
                         ftys,
                         &mut fom,
                     ) {
-                        // Struct or tuple initialized field-by-field without a whole-local store:
-                        // resolve statically to unconditional per-field drops (zero drop flag) when
-                        // every member is tracked and resolved by `part_drops`.
                         let mark = sched.drops.len();
                         let mut ok = true;
                         for fi in 0..fdecls.len() {
@@ -497,10 +448,8 @@ pub(package) fn elaborate_into(
                             sched.drops.push(drop_at(l, root, DK_COND, sx as u32, bi as u32));
                         }
                     } else if bits::bit_get(di, root) || bits::bit_get(mi, root) {
-                        // The whole value may or may not still be here: one flag guards it.
                         sched.drops.push(drop_at(l, root, DK_COND, sx as u32, bi as u32));
                     } else if any_mi && member_count(ow, b.module, lty) >= 0 {
-                        // A wholly moved struct or tuple with members stored again: those drop.
                         for i in 0..sub.len() {
                             if forest.parent[sub[i] as usize] == root && bits::bit_get(di, sub[i]) && ow.owns(
                                 b.owner,
@@ -516,8 +465,6 @@ pub(package) fn elaborate_into(
             while ev < ev_end && facts.events.at(ev as usize).point <= exit {
                 let e = *facts.events.at(ev as usize);
                 if e.kind() == bf::EV_MOVE || e.kind() == bf::EV_MOVE_CUT {
-                    // FIELD moves clear the root local's guard flag too: an overwrite drop of a
-                    // conditionally-moved FIELD must not free what the branch moved out
                     sched.moves.push(
                         MoveAt {
                             local: forest.paths.at(e.path() as usize).base,
@@ -531,7 +478,6 @@ pub(package) fn elaborate_into(
                 ev += 1;
             }
         }
-        // terminator-point moves (call arguments): the consume lands after the block's statements
         while ev < ev_end {
             let e = *facts.events.at(ev as usize);
             if e.kind() == bf::EV_MOVE || e.kind() == bf::EV_MOVE_CUT {
@@ -550,10 +496,8 @@ pub(package) fn elaborate_into(
     refine_guarded_drops(b, cx);
 }
 
-// Forward 2-bit constant-flag propagation over the Core IR CFG (`FL_BOT/FL_FALSE/FL_TRUE/FL_TOP`,
-// join = bitwise `|`): eliminates provably dead `DK_OVERC` drops (`FL_FALSE`/`FL_BOT`) and
-// promotes provably always-true `DK_OVERC` drops (`FL_TRUE`) to unconditional `DK_OVER`, removing
-// every static drop flag before `insert_drops` allocates bool locals.
+// Forward 2-bit flag propagation over the CFG: eliminates provably dead guarded drops (`FL_FALSE`/`FL_BOT`)
+// and promotes provably live guarded drops (`FL_TRUE`) to unconditional before allocating bool flag locals.
 fn refine_guarded_drops(b: &ir::CoreBody, cx: &mut ElabCtx) {
     let nd = cx.sched.drops.len();
     if nd == 0 {
@@ -581,7 +525,6 @@ fn refine_guarded_drops(b: &ir::CoreBody, cx: &mut ElabCtx) {
     if nf == 0 || nb == 0 {
         return;
     }
-    // Build per-block slice offsets for `sched.moves` and `cut_sets` (both already in block order).
     cx.mv_off.truncate(0);
     cx.mv_off.resize_default(nb + 1);
     for i in 0..cx.sched.moves.len() {
@@ -600,7 +543,6 @@ fn refine_guarded_drops(b: &ir::CoreBody, cx: &mut ElabCtx) {
     for bi in 0..nb {
         cx.cs_off.set(bi + 1, cx.cs_off[bi] + cx.cs_off[bi + 1]);
     }
-    // Initialize entry-state lattice rows (`FL_BOT` everywhere except `b.entry`).
     cx.fl_in.truncate(0);
     cx.fl_in.resize_default(nb * nf);
     cx.fl_cur.truncate(0);
@@ -699,7 +641,6 @@ fn refine_guarded_drops(b: &ir::CoreBody, cx: &mut ElabCtx) {
         }
     }
     cx.fl_succ = succs;
-    // Replay each block that has guarded drops and refine `DK_OVERC` / `DK_COND` against exact `fl_cur`.
     let mut di: usize = 0;
     let mut removed = false;
     while di < nd {
@@ -794,8 +735,6 @@ fn refine_guarded_drops(b: &ir::CoreBody, cx: &mut ElabCtx) {
     }
 }
 
-// The member count of struct or tuple type `ty` (as `Owner::agg_fields` lists them), or -1 for
-// every other shape.
 fn member_count(ow: &bf::Owner, mid: ModuleId, ty: TypeId) i64 {
     let y = *ow.ast_of(mid).type_at(ty);
     let mut om: ModuleId = 0;
@@ -827,8 +766,6 @@ fn member_count(ow: &bf::Owner, mid: ModuleId, ty: TypeId) i64 {
     return n;
 }
 
-// The payload member count of the variant downcast path `d` names (its key's `sub` is the variant
-// declaration, in the module of the enum type's declaration), or -1.
 const fn payload_count(ow: &bf::Owner, mid: ModuleId, forest: &mp::MoveForest, d: u32) i64 {
     let y = *ow.ast_of(mid).type_at(forest.paths.at(d as usize).ty);
     let mut om: ModuleId = 0;
@@ -856,13 +793,8 @@ const fn child_count(forest: &mp::MoveForest, p: u32) i64 {
     return n;
 }
 
-// Schedule a DK_FIELD drop, at the storage death (`stmt`, `block`) of local `l`, for every part of
-// its path `p` still held. A path held whole drops whole; a struct or tuple releases member by
-// member; an enum releases the members of the variant that a definite move below it proves: a
-// payload member moves only after its tag test passed, and only a whole store changes the tag,
-// which initializes every path below again. Every member of an aggregate released by parts has a
-// path (the lowering's `mention_parts`). False, with nothing scheduled for
-// `p`, when a part is only maybe held: no flag guards a part.
+// Schedule `DK_FIELD` drops for still-held sub-paths of `p`; returns false without scheduling if any
+// sub-part is only maybe-held. An enum's definite move below one variant proves that variant is active.
 fn part_drops(
     ow: &mut bf::Owner,
     b: &ir::CoreBody,
@@ -901,7 +833,7 @@ fn part_drops(
         return true;
     }
     if !any_mi {
-        return true; // moved out whole
+        return true;
     }
     if !bits::bit_get(di, p) {
         if !allow_cond {
@@ -951,9 +883,6 @@ fn part_drops(
     return true;
 }
 
-// A fresh place of local `l` naming move path `path` (not a root): the path's projection chain,
-// rebuilt from the keys (bits 56.. the kind, 32..55 the `data` with 0xFFFFFF for a named field's
-// IR_NONE, the low 32 the `sub`).
 fn path_place(b: &mut ir::CoreTables, forest: &mp::MoveForest, l: u32, path: u32) ir::Place {
     let mut n: u32 = 0;
     let mut p = path;
@@ -988,7 +917,6 @@ fn path_place(b: &mut ir::CoreTables, forest: &mp::MoveForest, l: u32, path: u32
 
 const NO_FLAG: u32 = 0xFFFFFFFF;
 
-// One `flag = <v>` statement appended to the pool (fresh constant/operand/rvalue/place entries).
 fn flag_stmt(b: &mut ir::CoreTables, fl: u32, v: i64, sp: tok::Span) {
     let bt = Ast::builtin(BuiltinType::BT_BOOL);
     b.constants.push(
@@ -998,15 +926,13 @@ fn flag_stmt(b: &mut ir::CoreTables, fl: u32, v: i64, sp: tok::Span) {
     b.assign_local_use(fl, b.operands.len() as u32 - 1, sp);
 }
 
-/// Rewrite `b` so every scheduled whole-value drop is an explicit `Drop(place)` terminator: the
-/// marker's block splits there, the drop chains to the remainder, and `args_len` carries the
-/// conditional flag. Statement storage is shared -- split parts reference subranges.
+/// Rewrite `b` to materialize every scheduled drop as a `TM_DROP` terminator (splitting blocks around
+/// drops; guarded drops store the bool flag local in `args_start` with `args_len == 1`) and emit minimal
+/// live, non-redundant flag updates.
 pub(package) fn insert_drops(b: &mut ir::CoreBody, cx: &mut ElabCtx, forest: &mp::MoveForest) {
     let mut bt = b.unseal();
     let nb = bt.blocks.len();
     let nl_orig = bt.locals.len() as u32;
-    // Scratch rides in the context (capacity survives across bodies); every vector is taken here
-    // and handed back at the end, the one exit.
     let mut cond_l = replace(&mut cx.ins_cond_l, Vector::<u32>::new());
     let mut cond_f = replace(&mut cx.ins_cond_f, Vector::<u32>::new());
     let mut clr_at = replace(&mut cx.ins_clr_at, Vector::<u32>::new());
@@ -1018,15 +944,8 @@ pub(package) fn insert_drops(b: &mut ir::CoreBody, cx: &mut ElabCtx, forest: &mp
     cond_f.truncate(0);
     clr_at.truncate(0);
     clr_fl.truncate(0);
-    // The guard flag slot index (into `cond_l`/`cond_f`) of each original local, NO_FLAG when none.
     flag.assign_fill(bt.locals.len(), NO_FLAG);
     let sched = &cx.sched;
-    // Conditional drops test a REAL hold flag: one bool temp per guarded local, true while the local
-    // holds a value: at entry for an argument, after a whole-local store, a cut-store re-arm, or a
-    // call that writes the local; false at entry for any other local, at every storage-live and
-    // after every move. The guarded Drop carries the flag local in `args_start` (args_len 1).
-    // Per-path guard for `DK_FIELD_COND`: `cond_p[fi]` is `MP_NONE` for whole-local flags and the
-    // guarded move path for field flags.
     let mut cond_p = Vector::<u32>::new();
     let mut has_field_cond = false;
     for d in 0..sched.drops.len() {
@@ -1071,8 +990,6 @@ pub(package) fn insert_drops(b: &mut ir::CoreBody, cx: &mut ElabCtx, forest: &mp
         }
     }
     let nst = bt.statements.len() as u32;
-    // The scheduled whole-value drops per block in schedule order (statement order within a block),
-    // as one bucketed index list: `ins_idx[ins_off[bi] .. ins_off[bi + 1]]`.
     ins_off.clear();
     ins_off.resize_default(nb + 1);
     for d in 0..sched.drops.len() {
@@ -1098,7 +1015,6 @@ pub(package) fn insert_drops(b: &mut ir::CoreBody, cx: &mut ElabCtx, forest: &mp
         }
         cx.ins_fill = fill;
     }
-    // Map each original block `bi` to its post-split tail block carrying original `blk.term`.
     let mut blk_tail = replace(&mut cx.blk_tail, Vector::<u32>::new());
     blk_tail.truncate(0);
     for bi in 0..nb {
@@ -1118,8 +1034,6 @@ pub(package) fn insert_drops(b: &mut ir::CoreBody, cx: &mut ElabCtx, forest: &mp
             let cut = da.stmt;
             let kind = da.kind;
             let over = kind == DK_OVER || kind == DK_OVERC;
-            // The current part keeps [run_start, cut] (the marker stays; the drop follows it);
-            // an OVERWRITE drop splits BEFORE its assignment instead.
             let keep = if over {
                 cut - run_start
             } else {
@@ -1127,8 +1041,6 @@ pub(package) fn insert_drops(b: &mut ir::CoreBody, cx: &mut ElabCtx, forest: &mp
             };
             let l = da.local;
             if kind == DK_FIELD || kind == DK_FIELD_COND {
-                // the still-owned part: a member no place names (the path is the root) from its
-                // decl, index and type; else the path's projection chain from the root
                 let mp0 = *forest.paths.at(da.path as usize);
                 if mp0.parent == mp::MP_NONE {
                     bt.projections.push(ir::Projection { kind: ir::PJ_FIELD, data: da.fdata, sub: da.fsub, ty: da.fty });
@@ -1174,9 +1086,6 @@ pub(package) fn insert_drops(b: &mut ir::CoreBody, cx: &mut ElabCtx, forest: &mp
             };
             cur = next;
         }
-        // The final part carries the original run tail and terminator, and so the sites that name the
-        // block by its terminator: a contract's check and the block that enters its chain, a quantifier's
-        // check.
         bt.blocks[cur as usize].stmt_start = run_start;
         bt.blocks[cur as usize].stmt_len = blk.stmt_start + blk.stmt_len - run_start;
         bt.blocks[cur as usize].term = blk.term;
@@ -1198,16 +1107,11 @@ pub(package) fn insert_drops(b: &mut ir::CoreBody, cx: &mut ElabCtx, forest: &mp
             }
         }
     }
-    // Materialize ONLY the minimal live, non-redundant flag statements:
-    // 1. Intra-block coalescing: every post-split block keeps at most its final write per flag
-    //    (statements never read drop flags; only `TM_DROP` terminators do).
-    // 2. Backward flag liveness: drop writes that can never reach a guarding `TM_DROP`.
-    // 3. Forward same-value elimination: drop writes whose value the flag already provably holds.
     let nf = cond_l.len();
     if nf != 0 {
+        // Minimize guard-flag writes in three passes: intra-block coalescing, backward liveness DSE,
+        // and forward 2-bit same-value elimination (seeding `b.entry` with `FL_TOP`).
         let nb2 = bt.blocks.len();
-        // Bucket statement moves (`0..nst`), cut-store re-arms (`nst..2*nst`), and terminator
-        // moves attached to each original block's post-split tail (`2*nst..2*nst+nb2`).
         for mvi in 0..sched.moves.len() {
             let mv = *sched.moves.at(mvi);
             let at_key = if mv.stmt != 0xFFFFFFFFu32 {
@@ -1273,7 +1177,6 @@ pub(package) fn insert_drops(b: &mut ir::CoreBody, cx: &mut ElabCtx, forest: &mp
             }
             cx.ins_fill = fill;
         }
-        // Step 1: Intra-block coalescing of flag writes across all `nb2` post-split blocks.
         let mut fl_val = replace(&mut cx.fl_val, Vector::<u8>::new());
         let mut fl_sp = replace(&mut cx.fl_sp, Vector::<tok::Span>::new());
         fl_val.truncate(0);
@@ -1300,7 +1203,6 @@ pub(package) fn insert_drops(b: &mut ir::CoreBody, cx: &mut ElabCtx, forest: &mp
             for si in 0..blk.stmt_len {
                 let sx = blk.stmt_start + si;
                 let st = *bt.statements.at(sx as usize);
-                // Entry-point moves at `sx` run before `st`'s own store effect.
                 for c in ins_off[sx as usize]..ins_off[sx as usize + 1] {
                     let fi = clr_fl[ins_idx[c as usize] as usize] as usize;
                     fl_val.set(row + fi, FW_FALSE);
@@ -1358,7 +1260,6 @@ pub(package) fn insert_drops(b: &mut ir::CoreBody, cx: &mut ElabCtx, forest: &mp
                     fl_sp.set(row + fi, st.span);
                 }
             }
-            // Terminator moves attached to this post-split tail block run before `TM_CALL` dests.
             for c in ins_off[2 * nst as usize + bi]..ins_off[2 * nst as usize + bi + 1] {
                 let fi = clr_fl[ins_idx[c as usize] as usize] as usize;
                 fl_val.set(row + fi, FW_FALSE);
@@ -1400,7 +1301,6 @@ pub(package) fn insert_drops(b: &mut ir::CoreBody, cx: &mut ElabCtx, forest: &mp
                 }
             }
         }
-        // Step 2: Backward flag liveness over the `nb2`-block CFG to eliminate dead flag writes.
         let fw = (nf + 63) / 64;
         let mut fl_use = replace(&mut cx.fl_use, Vector::<u64>::new());
         let mut fl_def = replace(&mut cx.fl_def, Vector::<u64>::new());
@@ -1501,7 +1401,6 @@ pub(package) fn insert_drops(b: &mut ir::CoreBody, cx: &mut ElabCtx, forest: &mp
                 }
             }
         }
-        // Eliminate every flag write that is neither read at `bi`'s terminator nor live-out of `bi`.
         for bi in 0..nb2 {
             for fi in 0..nf {
                 if fl_val[bi * nf + fi] == FW_NONE {
@@ -1514,10 +1413,6 @@ pub(package) fn insert_drops(b: &mut ir::CoreBody, cx: &mut ElabCtx, forest: &mp
                 }
             }
         }
-        // Step 3: Forward 2-bit flag propagation over `nb2` blocks to eliminate redundant same-value
-        // writes (`fl = v` when `fl` already provably holds `v` on every path into `bi`).
-        // Seed `b.entry` with `FL_TOP` (unwritten until its first live write) so `FL_BOT` means
-        // strictly unreachable and a first write after a DSE'd entry init is never treated as redundant.
         let mut fl_in = replace(&mut cx.fl_in, Vector::<u8>::new());
         fl_in.truncate(0);
         fl_in.resize_default(nb2 * nf);
@@ -1572,13 +1467,11 @@ pub(package) fn insert_drops(b: &mut ir::CoreBody, cx: &mut ElabCtx, forest: &mp
                 }
             }
         }
-        // Step 4: Materialize each block's statements plus only its surviving flag writes.
-        // Keep a trailing `ST_STORAGE_DEAD` immediately before its `TM_DROP` terminator so
-        // `verify_drops` sees the marker at `si + 1 == blk.stmt_len`.
         let old = bt.statements.len();
         for bi in 0..nb2 {
             let blk = *bt.blocks.at(bi);
             let ns = bt.statements.len() as u32;
+            // Keep trailing `ST_STORAGE_DEAD` directly before its `TM_DROP` so `verify_drops` finds it at `stmt_len - 1`.
             let keep_tail_dead = blk.term.kind == ir::TM_DROP && blk.stmt_len != 0 && bt.statements.at(
                 (blk.stmt_start + blk.stmt_len - 1) as usize,
             ).kind == ir::ST_STORAGE_DEAD;
@@ -1636,15 +1529,6 @@ pub(package) fn insert_drops(b: &mut ir::CoreBody, cx: &mut ElabCtx, forest: &mp
     b.seal(bt);
 }
 
-// The elaborated-body verifier (validation builds). It recomputes the move/init state of every
-// move path from the elaborated body's own events (`df::apply_event`, the one transfer function)
-// with its own fixpoint, then judges every drop terminator and storage marker against that state:
-// no unguarded drop of a value that is not definitely held, no guarded whole-value drop of a
-// partially moved value, no storage death or return that leaves a maybe-held value without a drop.
-// A marker's drops follow it in a chain of cut blocks, so the chain is judged against the state
-// before the marker, releasing path by path.
-
-// True when `row` holds a path of `sub` that `owned` marks (see `dv_owned_paths`).
 const fn dv_any_owned(row: &Vector<u64>, owned: &Vector<u64>, sub: &Vector<u32>) bool {
     for i in 0..sub.len() {
         if bits::bit_get(row, sub[i]) && bits::bit_get(owned, sub[i]) {
@@ -1663,7 +1547,6 @@ const fn dv_all(row: &Vector<u64>, sub: &Vector<u32>) bool {
     return true;
 }
 
-// Release the paths of `sub` in the rows (what a drop does to the state).
 const fn dv_release(mi: &mut Vector<u64>, di: &mut Vector<u64>, mm: &mut Vector<u64>, sub: &Vector<u32>) {
     for i in 0..sub.len() {
         bits::bit_clear(mi, sub[i]);
@@ -1672,8 +1555,6 @@ const fn dv_release(mi: &mut Vector<u64>, di: &mut Vector<u64>, mm: &mut Vector<
     }
 }
 
-// Judge the drop terminator `t` against the rows, then apply its release to them. The first
-// violated rule, or "".
 fn dv_check_drop(
     b: &ir::CoreBody,
     forest: &mp::MoveForest,
@@ -1689,7 +1570,7 @@ fn dv_check_drop(
         let root = forest.local_root[pl.base as usize];
         forest.subtree(root, scratch, sub);
         if t.args_len == 0 && !dv_all(di, sub) {
-            return "drop-of-unowned"; // a second release, or a value not definitely initialized
+            return "drop-of-unowned";
         }
         if t.args_len == 1 {
             if !bits::bit_get(mi, root) && !bits::bit_get(di, root) {
@@ -1698,7 +1579,7 @@ fn dv_check_drop(
             if !bits::bit_get(mm, root) {
                 for i in 0..sub.len() {
                     if sub[i] != root && bits::bit_get(mm, sub[i]) && !bits::bit_get(di, sub[i]) {
-                        return "guarded-drop-of-partial"; // the flag would free a moved-out field
+                        return "guarded-drop-of-partial";
                     }
                 }
             }
@@ -1708,7 +1589,7 @@ fn dv_check_drop(
     }
     let path = forest.place_path[t.a as usize];
     if path == mp::MP_NONE {
-        return ""; // a store through a reference or an element: not this body's tracked storage
+        return "";
     }
     forest.subtree(path, scratch, sub);
     if t.args_len == 0 && !bits::bit_get(di, path) {
@@ -1721,10 +1602,6 @@ fn dv_check_drop(
     return "";
 }
 
-// A definite move below one variant of an enum path proves the value holds that variant (see
-// `part_drops`): the enum and its variant paths then hold nothing beyond that variant's members,
-// which are judged as paths of their own. Clears those paths' bits in `mi` for every enum path of
-// `sub` with exactly one proven variant.
 fn dv_prove_variants(
     forest: &mp::MoveForest,
     sub: &Vector<u32>,
@@ -1770,7 +1647,6 @@ fn dv_prove_variants(
     }
 }
 
-// Copy row `bi` of the three tables into the working rows.
 fn dv_load(
     w: usize,
     bi: usize,
@@ -1791,23 +1667,11 @@ fn dv_load(
     }
 }
 
-// The failing block and local, with the local's init/move events, for the validation build's report.
 fn dv_where(ow: &mut bf::Owner, b: &ir::CoreBody, bi: usize, l: u32) {
     eprintln("verify_drops: block bb{} local _{}", bi, l);
     dump_events(ow, b, l);
 }
 
-/// Independent check of an elaborated body (validation builds): with the move/init state of
-/// every move path recomputed from the body's events, every drop terminator releases a value the
-/// path definitely holds (or may hold, through a flag guard), never a partially moved whole, and
-/// every storage death and return leaves nothing a declared owning local may still hold. Returns
-/// "" or the first violated rule; a violation also prints its block and local, and the local's
-/// events, to stderr.
-// The paths whose holding needs a release: the type owns memory, and the path is a leaf or a
-// value some member of which has no path of its own. A held member that owns nothing (an integer
-// beside a moved-out string) needs none, and a struct or tuple whose every member has a path (a
-// destructuring names them all, see the lowering's `mention_members`) is released member by
-// member.
 fn dv_owned_paths(ow: &mut bf::Owner, b: &ir::CoreBody, forest: &mp::MoveForest) Vector<u64> {
     let mut owned = Vector::<u64>::new();
     owned.resize_default((forest.paths.len() + 63) / 64);
@@ -1835,10 +1699,13 @@ fn dv_owned_paths(ow: &mut bf::Owner, b: &ir::CoreBody, forest: &mp::MoveForest)
     return owned;
 }
 
+/// Independently recompute move/init dataflow on elaborated body `b` and verify every drop terminator
+/// and storage death (no unowned drop, no guarded drop of partial aggregate, no unreleased owning value).
+/// Returns `""` on success or the first violated rule name (also printing the failing block/local to stderr).
 pub(package) fn verify_drops(ow: &mut bf::Owner, b: &ir::CoreBody) str<'static> {
+    // Closure captures belong to the closure env across calls, and ghost locals hold non-runtime snapshots;
+    // neither is destroyed by the body itself.
     let nl = b.locals_len();
-    // A closure's captures are argument locals the body never destroys: the env owns them across
-    // every call (see `Lowerer::lower_closure_body`).
     let mut cap_lo: u32 = 0xFFFFFFFFu32;
     let mut cap_hi: u32 = 0;
     let oa = ow.p().module_ast_const(b.owner.module);
@@ -1849,7 +1716,6 @@ pub(package) fn verify_drops(ow: &mut bf::Owner, b: &ir::CoreBody) str<'static> 
     let mut tracked = Vector::<bool>::new();
     for l in 0..nl {
         let ld = b.local(l as u32);
-        // A ghost variable holds a snapshot nothing destroys: no code reads it at run time.
         let declared = (ld.decl != NODE_NONE || ld.storage == ir::LS_INL) && ld.dkind != ir::LK_GHOST;
         let cap = l as u32 >= cap_lo && l as u32 < cap_hi;
         tracked.push(
@@ -1907,8 +1773,6 @@ pub(package) fn verify_drops(ow: &mut bf::Owner, b: &ir::CoreBody) str<'static> 
     let mut mi = Vector::<u64>::new();
     let mut di = Vector::<u64>::new();
     let mut mm = Vector::<u64>::new();
-    // The fixpoint over the plain event semantics: maybe rows only grow, the definite row only
-    // shrinks, so every block re-queues at most once per bit.
     while queue.len() != 0 {
         let bi = queue[queue.len() - 1] as usize;
         let _ = queue.pop();
@@ -1946,8 +1810,6 @@ pub(package) fn verify_drops(ow: &mut bf::Owner, b: &ir::CoreBody) str<'static> 
             }
         }
     }
-    // The judging pass. A marker's drop chain is judged from the marker's block; the chain's own
-    // blocks (cut after it, with empty runs) are then skipped as terminators.
     let mut chain = Vector::<bool>::new();
     for _i in 0..nb {
         chain.push(false);
@@ -2015,7 +1877,7 @@ pub(package) fn verify_drops(ow: &mut bf::Owner, b: &ir::CoreBody) str<'static> 
                     dv_prove_variants(&forest, &sub, &mut smi, &mut scratch, &mut csub);
                     if dv_any_owned(&smi, &owned, &sub) {
                         dv_where(ow, b, bi, s.a);
-                        return "dead-with-unreleased-value"; // a maybe-held path the chain never drops
+                        return "dead-with-unreleased-value";
                     }
                 } else {
                     forest.subtree(root, &mut scratch, &mut sub);
@@ -2044,7 +1906,6 @@ pub(package) fn verify_drops(ow: &mut bf::Owner, b: &ir::CoreBody) str<'static> 
             }
         }
         if t.kind == ir::TM_DROP && !chain[bi] && tracked[b.place(t.a).base as usize] {
-            // An overwrite drop or a user-written destruction: judged where it stands.
             let r = dv_check_drop(b, &forest, &t, &mut mi, &mut di, &mut mm, &mut scratch, &mut sub);
             if r.len() != 0 {
                 dv_where(ow, b, bi, b.place(t.a).base);
@@ -2071,7 +1932,6 @@ pub(package) fn verify_drops(ow: &mut bf::Owner, b: &ir::CoreBody) str<'static> 
     return "";
 }
 
-// The init/move events of local `l` in `b`, one line each, for a validation report.
 fn dump_events(ow: &mut bf::Owner, b: &ir::CoreBody, l: u32) {
     let mut forest = mp::MoveForest::empty();
     forest.build_into(b);
@@ -2098,23 +1958,18 @@ fn dump_events(ow: &mut bf::Owner, b: &ir::CoreBody, l: u32) {
     }
 }
 
-// ---- RAII init/move/drop state machine and drop-flag elimination proofs ----------------------------------
-
-/// Concrete runtime state of one owning slot and its drop-guard flag.
 struct SlotState {
-    held: bool, // true iff the slot currently owns a live resource
-    flag: bool, // runtime value of the slot's drop-guard boolean
-    frees: u64, // number of valid frees performed
-    leaks: u64, // number of live resources abandoned without freeing
-    double_frees: u64, // number of frees executed on an unheld slot
+    held: bool,
+    flag: bool,
+    frees: u64,
+    leaks: u64,
+    double_frees: u64,
 }
 
-/// Entry state: by-value arguments arrive held (`flag == true`); locals arrive unheld (`flag == false`).
 spec fn slot_entry(is_arg: bool) SlotState {
     return SlotState { held: is_arg, flag: is_arg, frees: 0, leaks: 0, double_frees: 0 };
 }
 
-/// Execute an unconditional drop (`DK_UNCOND` / `DK_OVER`).
 spec fn slot_drop_uncond(s: SlotState) SlotState
     requires s.frees < 0xFFFFFFFFFFFFFFFFu64 && s.double_frees < 0xFFFFFFFFFFFFFFFFu64
 {
@@ -2125,7 +1980,6 @@ spec fn slot_drop_uncond(s: SlotState) SlotState
     };
 }
 
-/// Execute a flag-guarded drop (`DK_COND` / `DK_OVERC`): frees iff `s.flag` is true.
 spec fn slot_drop_guarded(s: SlotState) SlotState
     requires s.frees < 0xFFFFFFFFFFFFFFFFu64 && s.double_frees < 0xFFFFFFFFFFFFFFFFu64
 {
@@ -2136,12 +1990,10 @@ spec fn slot_drop_guarded(s: SlotState) SlotState
     };
 }
 
-/// Move out of the slot (`EV_MOVE` / `EV_MOVE_CUT`): transfers ownership away and clears the flag.
 spec fn slot_move(s: SlotState) SlotState {
     return SlotState { held: false, flag: false, frees: s.frees, leaks: s.leaks, double_frees: s.double_frees };
 }
 
-/// Storage-live marker (`ST_STORAGE_LIVE`): slot starts empty and clears the flag.
 spec fn slot_storage_live(s: SlotState) SlotState
     requires s.leaks < 0xFFFFFFFFFFFFFFFFu64
 {
@@ -2158,8 +2010,6 @@ spec fn slot_storage_live(s: SlotState) SlotState
     };
 }
 
-/// Whole-local store or call destination (`ST_ASSIGN` / `TM_CALL` / `cut_sets`): stores a fresh
-/// resource and sets the flag; overwriting an already-held slot without dropping first leaks it.
 spec fn slot_assign(s: SlotState) SlotState
     requires s.leaks < 0xFFFFFFFFFFFFFFFFu64
 {
@@ -2176,7 +2026,6 @@ spec fn slot_assign(s: SlotState) SlotState
     };
 }
 
-/// Scope exit, normal return, or unwind exit: any still-held resource leaks.
 spec fn slot_exit(s: SlotState) SlotState
     requires s.leaks < 0xFFFFFFFFFFFFFFFFu64
 {
@@ -2193,18 +2042,14 @@ spec fn slot_exit(s: SlotState) SlotState
     };
 }
 
-/// Abstract dataflow soundness relation between concrete `held` and `(mi, di)`.
 spec fn abs_sound(held: bool, mi: bool, di: bool) bool {
     return (!di || held) && (!held || mi) && (!di || mi);
 }
 
-/// Containment of a concrete runtime flag boolean in the 2-bit flat lattice `FL_*`.
 spec fn fl_contains(st: u8, b: bool) bool {
     return st == FL_FALSE && !b || st == FL_TRUE && b || st == FL_TOP;
 }
 
-/// Drop-flag bit consistency (`flag == held`) holds at entry and is preserved by every init, move,
-/// storage-live, and overwrite-then-assign transition, with zero leaks and zero double-frees.
 lemma drop_flag_consistency(s: SlotState, is_arg: bool)
     requires s.flag == s.held && s.frees < 0xFFFFFFFFFFFFFFFEu64 && s.leaks == 0 && s.double_frees == 0
     ensures slot_entry(is_arg).flag == slot_entry(is_arg).held
@@ -2214,8 +2059,6 @@ lemma drop_flag_consistency(s: SlotState, is_arg: bool)
     ensures slot_assign(slot_drop_guarded(s)).leaks == 0 && slot_assign(slot_drop_guarded(s)).double_frees == 0
 {}
 
-/// Guarded drop (`DK_COND`/`DK_OVERC`) followed by scope exit or unwind causes zero double-frees,
-/// zero leaks, and frees the resource iff `s.held` was true.
 lemma drop_guarded_no_leak_no_double_free(s: SlotState)
     requires s.flag == s.held && s.frees < 0xFFFFFFFFFFFFFFFEu64 && s.leaks == 0 && s.double_frees == 0
     ensures slot_drop_guarded(s).held == false
@@ -2228,8 +2071,6 @@ lemma drop_guarded_no_leak_no_double_free(s: SlotState)
     ensures slot_exit(slot_drop_guarded(s)).leaks == 0 && slot_exit(slot_drop_guarded(s)).double_frees == 0
 {}
 
-/// Unconditional drop (`DK_UNCOND`/`DK_OVER`) on a definitely-held slot frees exactly once with
-/// zero double-frees and zero leaks on exit or overwrite; a second drop after release is forbidden.
 lemma drop_uncond_no_leak_no_double_free(s: SlotState)
     requires s.held && s.frees < 0xFFFFFFFFFFFFFFFEu64 && s.leaks == 0 && s.double_frees == 0
     ensures slot_drop_uncond(s).held == false
@@ -2240,7 +2081,6 @@ lemma drop_uncond_no_leak_no_double_free(s: SlotState)
     ensures slot_drop_uncond(slot_drop_uncond(s)).double_frees == 1
 {}
 
-/// Abstract `(mi, di)` soundness is preserved by entry, assign, move, storage-dead, and CFG join.
 lemma drop_abs_soundness_preserved(held: bool, mi1: bool, di1: bool, mi2: bool, di2: bool, is_arg: bool)
     ensures abs_sound(is_arg, is_arg, is_arg)
     ensures abs_sound(true, true, true)
@@ -2249,10 +2089,6 @@ lemma drop_abs_soundness_preserved(held: bool, mi1: bool, di1: bool, mi2: bool, 
     ensures abs_sound(held, mi1, di1) && (!di2 || mi2) ==> abs_sound(held, mi1 || mi2, di1 && di2)
 {}
 
-/// Classification soundness (`elaborate_into`): under `abs_sound(s.held, mi, di)` and `s.flag == s.held`:
-/// - `di` -> unconditional drop (`DK_UNCOND`/`DK_OVER`): 0 double-free, 0 leak.
-/// - `!mi` -> omitted drop: `s.held == false`, 0 leak on exit or assign, 0 double-free.
-/// - `mi && !di` -> guarded drop (`DK_COND`/`DK_OVERC`): 0 double-free, 0 leak.
 lemma drop_classification_sound(s: SlotState, mi: bool, di: bool)
     requires s.flag == s.held && s.frees < 0xFFFFFFFFFFFFFFFEu64 && s.leaks == 0 && s.double_frees == 0
     requires abs_sound(s.held, mi, di)
@@ -2261,8 +2097,6 @@ lemma drop_classification_sound(s: SlotState, mi: bool, di: bool)
     ensures mi && !di ==> slot_exit(slot_drop_guarded(s)).leaks == 0 && slot_drop_guarded(s).double_frees == 0
 {}
 
-/// Partial move of a two-field aggregate `(h1, h2)`: dropping only the still-held field (`DK_FIELD`)
-/// frees every live field once and never drops the moved-out field.
 lemma drop_partial_aggregate_sound(s1: SlotState, s2: SlotState)
     requires !s1.held && s2.held && s2.frees < 0xFFFFFFFFFFFFFFFEu64 && s1.leaks == 0 && s1.double_frees == 0 && s2.leaks == 0 && s2.double_frees == 0
     ensures slot_exit(s1).leaks == 0 && s1.double_frees == 0
@@ -2270,8 +2104,6 @@ lemma drop_partial_aggregate_sound(s1: SlotState, s2: SlotState)
     ensures slot_drop_uncond(s2).frees == s2.frees + 1
 {}
 
-/// The 2-bit flag lattice (`FL_BOT=0, FL_FALSE=1, FL_TRUE=2, FL_TOP=3`) under bitwise `|` is a
-/// bounded join-semilattice with bottom `FL_BOT`, top `FL_TOP`, and containment preserved by join.
 lemma drop_flag_lattice_laws(a: u8, b: u8, c: u8, v: bool)
     requires a <= FL_TOP && b <= FL_TOP && c <= FL_TOP
     ensures (a | b) == (b | a)
@@ -2283,11 +2115,6 @@ lemma drop_flag_lattice_laws(a: u8, b: u8, c: u8, v: bool)
     ensures fl_contains(b, v) ==> fl_contains(a | b, v)
 {}
 
-/// Soundness of `refine_guarded_drops`:
-/// - `FL_FALSE` proves `s.flag == false` (and thus `!s.held`), so eliminating the guarded drop is
-///   semantics-preserving with 0 leaks and 0 double-frees.
-/// - `FL_TRUE` proves `s.flag == true` (and thus `s.held`), so promoting the guarded drop to
-///   unconditional (`DK_OVER`/`DK_UNCOND`) is semantics-preserving with 0 double-frees and 0 runtime flag.
 lemma drop_flag_refinement_sound(s: SlotState)
     requires s.flag == s.held && s.frees < 0xFFFFFFFFFFFFFFFEu64 && s.leaks == 0 && s.double_frees == 0
     ensures fl_contains(FL_FALSE, s.flag) ==> slot_drop_guarded(s) == s && !s.held && slot_assign(s).leaks == 0
@@ -2296,12 +2123,10 @@ lemma drop_flag_refinement_sound(s: SlotState)
     ).leaks == 0
 {}
 
-/// Write `v` to a slot's runtime drop flag without changing `held` or counters.
 spec fn slot_set_flag(s: SlotState, v: bool) SlotState {
     return SlotState { held: s.held, flag: v, frees: s.frees, leaks: s.leaks, double_frees: s.double_frees };
 }
 
-/// Forward lattice out-state of a block with entry state `in_st` and effective write `wv` (`FW_*`).
 spec fn block_flag_out(in_st: u8, wv: u8) u8 {
     return if wv == FW_FALSE {
         FL_FALSE
@@ -2312,12 +2137,6 @@ spec fn block_flag_out(in_st: u8, wv: u8) u8 {
     };
 }
 
-/// Soundness of `insert_drops` intra-block coalescing, backward dead-flag-store elimination, and
-/// forward redundant-same-value-write elimination:
-/// - Consecutive flag writes with no intervening read observe only the final write (`v2`).
-/// - Writing `v` when the flag already provably holds `v` is the identity on concrete state AND
-///   preserves `block_flag_out` so simultaneous elimination leaves the fixpoint unchanged.
-/// - Backward liveness transfer `live_in = (use | live_out) & ~def` is monotone.
 lemma drop_flag_dse_and_redundancy_sound(s: SlotState, v1: bool, v2: bool, use_w: u64, def_w: u64, o1: u64, o2: u64)
     requires (o1 & ~o2) == 0u64
     ensures slot_set_flag(slot_set_flag(s, v1), v2) == slot_set_flag(s, v2)
@@ -2329,8 +2148,6 @@ lemma drop_flag_dse_and_redundancy_sound(s: SlotState, v1: bool, v2: bool, use_w
     ensures ((use_w | o1) & ~def_w & ~((use_w | o2) & ~def_w)) == 0u64
 {}
 
-/// `dv_release` clears both `mi` and `di` on mask `m` and sets `mm`: after one drop releases `m`,
-/// neither an unguarded nor a guarded drop on `m` can pass `dv_check_drop` (no double-drop).
 lemma drop_release_prevents_double_drop(mi: u64, di: u64, mm: u64, m: u64, bit: u64)
     requires bit < 64 && (m >> bit & 1u64) != 0u64
     ensures ((mi & ~m) >> bit & 1u64) == 0u64
@@ -2338,7 +2155,6 @@ lemma drop_release_prevents_double_drop(mi: u64, di: u64, mm: u64, m: u64, bit: 
     ensures ((mm | m) >> bit & 1u64) == 1u64
 {}
 
-/// Height of a 2-bit flag lattice element (`0 -> 0`, `{1,2} -> 1`, `3 -> 2`).
 spec fn fl_rank(s: u8) u8 {
     return if s == FL_BOT {
         0u8
@@ -2349,9 +2165,6 @@ spec fn fl_rank(s: u8) u8 {
     };
 }
 
-/// Fixpoint termination measure for the 2-bit flag propagation pass: every lattice state has rank
-/// in `0..=2`, joining never decreases rank, and every strict update `(a | b) != a` increases rank
-/// by at least 1, so each `(block, flag)` cell can change at most 2 times (`0 -> {1,2} -> 3`).
 @prove_exhaustive
 lemma drop_flag_fixpoint_bound(a: u8, b: u8)
     requires a <= FL_TOP && b <= FL_TOP

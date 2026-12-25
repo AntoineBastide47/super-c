@@ -1,7 +1,7 @@
-// Volatile memory access, software prefetching, non-temporal streaming operations, and zeroization.
-// Each volatile access reaches memory exactly once and in program order relative to every other
-// volatile access; at compile time it is an ordinary load or store.
-
+// Volatile memory access, cache prefetching, non-temporal streaming loads/stores, and dead-store-safe
+// memory zeroization.
+// Volatile operations reach memory once in program order relative to other volatile operations;
+// non-temporal stores require [`sfence`] before publishing written memory to other threads.
 import std::mem::ptr as mptr;
 
 @intrinsic("mem.volatile_load")
@@ -25,21 +25,18 @@ unsafe const fn intrin_nt_store<T>(p: *mut T, v: T);
 @intrinsic("mem.sfence")
 unsafe const fn intrin_sfence();
 
-/// Temporal locality hint for `prefetch_read` and `prefetch_write`.
+/// Temporal locality hint for [`prefetch_read`] and [`prefetch_write`].
 @derive(Copy, Eq)
 pub enum Locality {
-    /// Non-temporal access: minimize cache pollution (`prefetchnta` / `prfm *l1strm`).
-    Nta = 0,
-    /// Low temporal locality: fetch into L3 / LLC (`prefetcht2` / `prfm *l3keep`).
-    T2 = 1,
-    /// Moderate temporal locality: fetch into L2 (`prefetcht1` / `prfm *l2keep`).
-    T1 = 2,
-    /// High temporal locality: fetch into all cache levels including L1 (`prefetcht0`/`prefetchw` / `prfm *l1keep`).
-    T0 = 3,
+    Nta = 0, /// non-temporal access minimizing cache pollution
+    T2 = 1, /// low temporal locality (L3 / LLC)
+    T1 = 2, /// moderate temporal locality (L2)
+    T0 = 3, /// high temporal locality (all cache levels including L1)
 }
 
-/// Hint to the processor to prefetch the cache line holding `p` for reading with the given `locality`.
-/// Pure performance hint: never faults even if `p` is unmapped.
+/// Hint the processor to prefetch the cache line containing `p` for reading at `locality`.
+///
+/// Note: pure performance hint; never faults even for unmapped addresses.
 @always_inline
 pub const fn prefetch_read<T>(p: *const T, locality: Locality)
     panics if false
@@ -52,8 +49,9 @@ pub const fn prefetch_read<T>(p: *const T, locality: Locality)
     }
 }
 
-/// Hint to the processor to prefetch the cache line holding `p` for writing with the given `locality`.
-/// Pure performance hint: never faults even if `p` is unmapped.
+/// Hint the processor to prefetch the cache line containing `p` for writing at `locality`.
+///
+/// Note: pure performance hint; never faults even for unmapped addresses.
 @always_inline
 pub const fn prefetch_write<T>(p: *mut T, locality: Locality)
     panics if false
@@ -66,17 +64,19 @@ pub const fn prefetch_write<T>(p: *mut T, locality: Locality)
     }
 }
 
-/// Read `*p` with a non-temporal (streaming) cache hint (`movntdqa`/`ldnp` where supported).
-/// Safety: `p` is non-null, aligned for `T`, and points to an initialized `T`.
+/// Load `*p` with a non-temporal streaming cache hint.
+///
+/// Safety: `p` must be non-null, aligned for `T`, and point to an initialized `T`.
 pub unsafe const fn read_nontemporal<T: Copy>(p: *const T) T
     panics if false
 {
     return intrin_nt_load(p);
 }
 
-/// Store `v` at `*p` with a non-temporal (streaming) cache hint (`movnti`/`movntdq`/`stnp` where supported).
-/// Call `sfence()` before publishing written memory to other threads on x86-64.
-/// Safety: `p` is non-null, aligned for `T`, and valid for writes of a `T`.
+/// Store `v` to `*p` with a non-temporal streaming cache hint.
+///
+/// Safety: `p` must be non-null, aligned for `T`, and valid for writes of `T`.
+/// Note: call [`sfence`] before publishing written bytes to other threads on x86-64.
 pub unsafe const fn write_nontemporal<T: Copy>(p: *mut T, v: T)
     panics if false
 {
@@ -90,10 +90,10 @@ pub const fn sfence()
     unsafe intrin_sfence();
 }
 
-/// Stream `len` bytes from `src` to `dst` using 64-byte unrolled paired non-temporal stores
-/// (`stnp` on arm64, `movnti` on x86-64) followed by `sfence()`, avoiding cache pollution for outputs
-/// larger than LLC.
-/// Safety: `dst` and `src` are valid for `len` bytes and do not overlap.
+/// Stream `len` bytes from `src` to `dst` using unrolled non-temporal stores followed by [`sfence`].
+///
+/// Safety: `src` must be valid for `len` reads, `dst` valid for `len` writes, and the regions must not overlap.
+/// Complexity: O(len).
 pub unsafe const fn copy_non_temporal(dst: *mut u8, src: *const u8, len: usize) {
     if len == 0 {
         return;
@@ -151,10 +151,10 @@ pub unsafe const fn copy_non_temporal(dst: *mut u8, src: *const u8, len: usize) 
     sfence();
 }
 
-/// Stream `len` bytes of `val` into `dst` using 64-byte unrolled paired non-temporal stores
-/// (`stnp` on arm64, `movnti` on x86-64) followed by `sfence()`, avoiding cache pollution for outputs
-/// larger than LLC.
-/// Safety: `dst` is valid for writes of `len` bytes.
+/// Stream `len` bytes of `val` into `dst` using unrolled non-temporal stores followed by [`sfence`].
+///
+/// Safety: `dst` must be valid for `len` writes.
+/// Complexity: O(len).
 pub unsafe const fn fill_non_temporal(dst: *mut u8, val: u8, len: usize) {
     if len == 0 {
         return;
@@ -203,47 +203,51 @@ pub unsafe const fn fill_non_temporal(dst: *mut u8, val: u8, len: usize) {
     sfence();
 }
 
-/// Non-temporal streaming copy of `src` into `dst`. Panics if `dst.len() != src.len()`.
+/// Copy `src` into `dst` using non-temporal streaming stores followed by [`sfence`].
+///
+/// Panics: `dst.len() != src.len()`.
 pub fn copy_non_temporal_slice(dst: []mut u8, src: []u8) {
     assert(dst.len() == src.len(), "copy_non_temporal_slice: length mismatch");
     unsafe copy_non_temporal(dst.ptr, src.ptr, src.len());
 }
 
-/// Non-temporal streaming fill of `dst` with `val`.
+/// Fill `dst` with `val` using non-temporal streaming stores followed by [`sfence`].
 pub const fn fill_non_temporal_slice(dst: []mut u8, val: u8) {
     unsafe fill_non_temporal(dst.ptr, val, dst.len());
 }
 
-/// The value at `p`, read with one volatile access: no compiler pass removes the read, merges it with
-/// another access, or moves it across another volatile access.
-/// Safety: `p` is non-null, aligned for `T`, and points to an initialized `T`.
+/// Load `*p` with a single volatile memory access that the optimizer cannot elide, merge, or reorder
+/// across other volatile accesses.
+///
+/// Safety: `p` must be non-null, aligned for `T`, and point to an initialized `T`.
 pub unsafe const fn read_volatile<T: Copy>(p: *const T) T
     panics if false
 {
     return volatile_load(p);
 }
 
-/// Store `v` at `p` with one volatile access, with the guarantees of `read_volatile`.
-/// Safety: `p` is non-null, aligned for `T`, and valid for writes of a `T`.
+/// Store `v` at `*p` with a single volatile memory access.
+///
+/// Safety: `p` must be non-null, aligned for `T`, and valid for writes of `T`.
 pub unsafe const fn write_volatile<T: Copy>(p: *mut T, v: T)
     panics if false
 {
     volatile_store(p, v);
 }
 
-/// Overwrite every byte of `buf` with zero, also when nothing reads `buf` afterwards (a key or a
-/// password that goes out of scope): the stores are volatile and a compiler memory fence follows them.
-/// Covers the bytes of `buf` only: a copy made earlier (a move of the value, a register spilled to the
-/// stack) keeps its contents.
+/// Overwrite every byte of `buf` with zero using volatile stores and a compiler memory barrier so
+/// dead-store elimination cannot remove the wipe.
+///
+/// Note: only wipes `buf` in place; prior copies in registers or other stack slots are unaffected.
 pub fn zeroize(buf: []mut u8)
     panics if false
 {
     unsafe zeroize_raw(buf.ptr, buf.len);
 }
 
-/// `zeroize` over the `n` bytes at `p`: volatile byte stores up to the first word boundary, volatile
-/// word stores, then byte stores for the tail, and a compiler memory fence.
-/// Safety: `p` is valid for writes of `n` bytes; any pointer when `n` is 0.
+/// Overwrite `n` bytes at `p` with zero using word-aligned volatile stores and a compiler memory barrier.
+///
+/// Safety: `p` must be valid for `n` writes (any pointer is allowed when `n == 0`).
 pub unsafe fn zeroize_raw(p: *mut u8, n: usize)
     panics if false
 {
@@ -275,7 +279,6 @@ pub unsafe fn zeroize_raw(p: *mut u8, n: usize)
     }
 }
 
-// A compiler memory barrier (`lir::ir::SYS_BARRIER`).
 extern "C" {
     @trusted
     fn sc_sys_barrier()

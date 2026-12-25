@@ -1,6 +1,6 @@
 // Lexer-based comment inventory and comment stripper for Super-C source files.
 // Scans via `lexer::lexer::Lexer` with `keep_trivia = true` so comment-like sequences inside
-// string, char, and matchertext literals are never misclassified or corrupted.
+// string, char, and matchertext literals are never misclassified or modified.
 import doc::extract as dex;
 import driver::util as dutil;
 import lexer::lexer as lex;
@@ -9,23 +9,15 @@ import lexer::token_type as ltt;
 import module::loader as loader;
 import stdio;
 
-/// Plain `//` line comment.
 pub(package) const COMMENT_LINE: u8 = 0;
-/// Plain `/* ... */` block comment.
 pub(package) const COMMENT_BLOCK: u8 = 1;
-/// Doc `///` line comment.
 pub(package) const COMMENT_DOC_LINE: u8 = 2;
-/// Doc `/** ... */` block comment.
 pub(package) const COMMENT_DOC_BLOCK: u8 = 3;
 
-/// Leading comment block at the top of the file.
 pub(package) const PLACE_MODULE_HEADER: u8 = 0;
-/// Comment directly above a declaration or trailing on a declaration line.
 pub(package) const PLACE_DECL: u8 = 1;
-/// Comment inside a body or standalone inline note.
 pub(package) const PLACE_INLINE: u8 = 2;
 
-/// One comment token discovered in a source file.
 pub(package) struct CommentRecord {
     pub(package) file: String,
     pub(package) line: u32,
@@ -104,7 +96,6 @@ const fn contains_ascii_ci(hay: str, needle: str) bool {
     return false;
 }
 
-// Heuristic excuse/workaround markers used for Wave 2 comment triage.
 const fn is_maybe_excuse(text: str) bool {
     let markers: [str<'static>; 13] = [
         "hack",
@@ -149,13 +140,11 @@ fn lex_with_trivia(src: str, file: str) Vector<tok::Token> {
     return lx.take_tokens();
 }
 
-// Compute the end byte offset of the leading module header block.
 fn module_header_end(src: str, toks: &Vector<tok::Token>) u32 {
     let hdr = dex::extract_module_header(src);
     if hdr.kind != dex::DOC_NONE {
         return hdr.end;
     }
-    // Also recognize a leading block comment at top of file before any code token.
     if toks.len() > 0 {
         let t = *toks.at(0);
         let k = t.kind();
@@ -176,7 +165,6 @@ fn module_header_end(src: str, toks: &Vector<tok::Token>) u32 {
     return 0;
 }
 
-// Count newlines in `src[from..to]` and return (lines_added, last_line_start).
 const fn advance_pos(src: str, from: usize, to: usize, cur_line: u32, cur_ls: usize) (u32, usize) {
     let mut line = cur_line;
     let mut ls = cur_ls;
@@ -196,7 +184,6 @@ const fn advance_pos(src: str, from: usize, to: usize, cur_line: u32, cur_ls: us
     return line, ls;
 }
 
-// True when `[a, b)` contains a blank line (at least two line feeds).
 const fn has_blank_line_between(src: str, a: usize, b: usize) bool {
     let end = if b > src.len() {
         src.len()
@@ -217,7 +204,6 @@ const fn has_blank_line_between(src: str, a: usize, b: usize) bool {
     return false;
 }
 
-// True when `[a, b)` contains no newline byte.
 const fn same_line_between(src: str, a: usize, b: usize) bool {
     let end = if b > src.len() {
         src.len()
@@ -234,7 +220,6 @@ const fn same_line_between(src: str, a: usize, b: usize) bool {
     return true;
 }
 
-// Skip contiguous `@attr(...)` tokens starting at `idx`, returning the index after the attributes.
 const fn skip_attrs(toks: &Vector<tok::Token>, idx: usize) usize {
     let mut j = idx;
     while j < toks.len() && toks.at(j).kind() == ltt::TokenType::At {
@@ -261,7 +246,6 @@ const fn skip_attrs(toks: &Vector<tok::Token>, idx: usize) usize {
     return j;
 }
 
-// Classify whether comment token `idx` sits directly above a declaration (or member) or trails one.
 const fn classify_placement(
     src: str,
     toks: &Vector<tok::Token>,
@@ -275,7 +259,6 @@ const fn classify_placement(
     if hdr_end > 0 && t.end() <= hdr_end {
         return PLACE_MODULE_HEADER;
     }
-    // Trailing comment on the same line as preceding code.
     if prev_code_end > 0 && same_line_between(src, prev_code_end, t.start() as usize) {
         if in_decl_scope && prev_line_starts_decl {
             return PLACE_DECL;
@@ -285,7 +268,6 @@ const fn classify_placement(
     if !in_decl_scope {
         return PLACE_INLINE;
     }
-    // Own-line comment in a declaration scope: scan forward across contiguous comments and `@attr`s.
     let mut cur_end = t.end() as usize;
     let mut j = idx + 1;
     while j < toks.len() {
@@ -314,7 +296,6 @@ const fn classify_placement(
         if is_decl_start_tok(nk, ntext) {
             return PLACE_DECL;
         }
-        // Struct field or enum variant inside an aggregate declaration scope.
         if nk == ltt::TokenType::Identifier {
             if j + 1 < toks.len() {
                 let k2 = toks.at(j + 1).kind();
@@ -328,14 +309,12 @@ const fn classify_placement(
     return PLACE_INLINE;
 }
 
-/// Inventory every comment token in `src` (associated with `file`), recording exact source spans,
-/// comment kind, placement, and heuristic excuse flags.
+/// Inventory every comment token in `src` with exact spans, kind, placement, and excuse flag.
 pub(package) fn inventory_source(file: str, src: str) Vector<CommentRecord> {
     let mut out = Vector::<CommentRecord>::new();
     let toks = lex_with_trivia(src, file);
     let hdr_end = module_header_end(src, &toks);
 
-    // Track brace nesting: 0 = top-level (decl scope), 1 = item container body, 2 = function/expr body.
     let mut brace_stack = Vector::<u8>::new();
     let mut pending_container = false;
     let mut pending_fn_body = false;
@@ -461,7 +440,6 @@ fn push_json_escaped(out: &mut String, s: str) {
     out.push_byte(b'"');
 }
 
-/// Format comment records as deterministic newline-delimited JSON (JSONL).
 pub(package) fn format_inventory_jsonl(records: &Vector<CommentRecord>) String {
     let mut out = String::new();
     for i in 0..records.len() {
@@ -491,8 +469,6 @@ const fn is_non_fusing_delim(b: u8) bool {
     return b == b'(' || b == b')' || b == b'[' || b == b']' || b == b'{' || b == b'}' || b == b';' || b == b',' || b == b'.';
 }
 
-// Count blank lines strictly between `prev_end`'s line and `next_start`'s line, ignoring lines
-// that belong to any stripped comment token in `toks[strip_from..strip_to)`.
 const fn has_genuine_blank_line(
     src: str,
     toks: &Vector<tok::Token>,
@@ -501,7 +477,6 @@ const fn has_genuine_blank_line(
     prev_end: usize,
     next_start: usize,
 ) bool {
-    // Advance past the end of `prev_end`'s line.
     let mut p = prev_end;
     while p < next_start && src[p] != b'\n' {
         p += 1;
@@ -509,7 +484,6 @@ const fn has_genuine_blank_line(
     if p < next_start {
         p += 1;
     }
-    // Find the start of `next_start`'s line.
     let mut next_ls = next_start;
     while next_ls > p && src[next_ls - 1] != b'\n' {
         next_ls -= 1;
@@ -526,7 +500,6 @@ const fn has_genuine_blank_line(
         } else {
             le
         };
-        // Check whether any stripped comment overlaps [ls, le].
         while si < strip_to && toks.at(si).end() as usize <= ls {
             si += 1;
         }
@@ -549,7 +522,6 @@ const fn has_genuine_blank_line(
     return false;
 }
 
-// Leading horizontal indentation on `next_start`'s line before any stripped comment or token.
 const fn next_line_indent(src: str, next_start: usize, first_strip_on_line: usize) str {
     let mut ls = next_start;
     while ls > 0 && src[ls - 1] != b'\n' {
@@ -567,7 +539,6 @@ const fn next_line_indent(src: str, next_start: usize, first_strip_on_line: usiz
     return src.slice(ls, i);
 }
 
-// Emit the gap [prev_end, next_start) when it contains stripped comments in toks[strip_from..strip_to).
 fn emit_stripped_gap(
     out: &mut String,
     src: str,
@@ -584,7 +555,6 @@ fn emit_stripped_gap(
         if !has_prev || !has_next {
             return;
         }
-        // Inline comment(s) between two kept tokens on the same line.
         let first_s = toks.at(strip_from).start() as usize;
         let last_e = toks.at(strip_to - 1).end() as usize;
         let had_ws = first_s > prev_end || last_e < next_start;
@@ -596,7 +566,6 @@ fn emit_stripped_gap(
         return;
     }
 
-    // Gap spans at least one line break.
     if has_prev {
         out.push_byte(b'\n');
     }
@@ -620,8 +589,7 @@ fn emit_stripped_gap(
     }
 }
 
-/// Remove targeted comments from `src` while preserving all code tokens, strings, char literals,
-/// matchertext literals, and formatting structure.
+/// Strip targeted comments from `src` while preserving all code tokens and literal contents.
 pub(package) fn strip_source(src: str, keep_triple: bool, keep_module_header: bool) String {
     let toks = lex_with_trivia(src, "<strip>");
     let hdr_end = module_header_end(src, &toks);
@@ -665,7 +633,6 @@ pub(package) fn strip_source(src: str, keep_triple: bool, keep_module_header: bo
         has_prev = true;
     }
 
-    // Trailing gap after the last kept token to EOF.
     if strip_count == 0 {
         out.push_str(src.slice(prev_end, src.len()));
     } else {
@@ -690,8 +657,8 @@ fn write_stdout(s: str) {
     }
 }
 
-/// CLI entrypoint for comment inventory (`mode_strip = false`) and comment stripping (`mode_strip = true`).
-/// Returns 0 on success and 1 on any I/O failure.
+/// CLI entrypoint for comment inventory (`mode_strip = false`) and stripping (`mode_strip = true`).
+/// Errors: returns 1 on I/O failure, 0 on success.
 pub(package) fn run_comment_tool(
     files: &Vector<String>,
     mode_strip: bool,

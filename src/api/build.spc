@@ -1,18 +1,6 @@
-// Builds through the compiler's own build engine, as `super-c build` runs them, for the project in the
-// current working directory. `plan` reads the manifest, the profile, the target, the steps and the package
-// graph: it writes nothing and starts no process (the engine's process gate denies every start). `build`
-// builds every target and reports each object of its link, the link argv, the steps it ran, the files it made
-// and the processes it started; a build that changes nothing starts none.
-//
-// Hooks: code a tool compiler runs inside its builds (`[tools] hooks` in build.toml, or `install` in a tool of
-// its own). A hook runs at four stages: before the analysis, before the emission (with the package graph),
-// after the emission (with the program's verified LIR, every body), and after the link (with the files made).
-// It adds diagnostics and artifacts (`HookOutput`); an error fails the build. It cannot change what an earlier
-// stage made. Artifacts land in `<out-dir>/<profile>/hooks/<hook id>/`, rewritten only when their bytes
-// change. A hook's id, version and configuration enter the per-TU cache key and the emit stamp, so output made
-// under other hooks never replays; a build with a hook that
-// reads the LIR lowers every body and replays no module. A build whose emit stamp proves its tree current runs
-// no analysis: only the stages before the analysis and after the link run then.
+// Public build planning, execution, and lifecycle hook API (`api::build`).
+// Exposes dry-run build plans (`plan`), build execution with structured telemetry (`build`),
+// and process-scoped `Hook` registration (`install`) across analysis, emission, IR, and artifact stages.
 import api::errors as *;
 import api::lir as alir;
 import api::backend as be;
@@ -25,12 +13,12 @@ import lir::ir as lir;
 import target::table as tgt;
 import ir::cpu_features as cf;
 
-/// Diagnostic severities, as `api::session` numbers them.
+/// Hook diagnostic severity: fatal error (fails the build stage).
 pub const SEV_ERROR: u8 = 1;
+/// Hook diagnostic severity: non-fatal warning.
 pub const SEV_WARNING: u8 = 2;
 
-/// The build a hook stage belongs to: its profile, its operating system and instruction set (`target::table`
-/// names), and its directory (`<out-dir>/<profile>`, or the target's own directory).
+/// Target and output-directory metadata passed to every build `Hook` callback.
 pub struct BuildInfo {
     pub profile: String,
     pub os: String,
@@ -38,8 +26,7 @@ pub struct BuildInfo {
     pub dir: String,
 }
 
-/// One module of the package graph: its path (`app::util`), its file, whether it is part of std's prelude,
-/// and the modules it imports (indexes into the same list), in declaration order.
+/// Module graph entry describing a loaded module and its direct import indices.
 pub struct ModuleInfo {
     pub path: String,
     pub file: String,
@@ -47,8 +34,7 @@ pub struct ModuleInfo {
     pub imports: Vector<u32>,
 }
 
-/// A diagnostic a hook reported: the hook, the severity, the file it concerns (empty: the build) and the
-/// message.
+/// Diagnostic emitted by a build `Hook` during a build stage.
 pub struct HookDiagnostic {
     pub hook: String,
     pub severity: u8,
@@ -56,7 +42,7 @@ pub struct HookDiagnostic {
     pub message: String,
 }
 
-/// What a hook adds at a stage.
+/// Collector passed to `Hook` callbacks for emitting diagnostics and generated artifacts.
 pub struct HookOutput {
     hook: String,
     diags: Vector<HookDiagnostic>,
@@ -64,17 +50,17 @@ pub struct HookOutput {
 }
 
 extend HookOutput {
-    /// An error about the build: the build fails after this stage.
+    /// Record an unlocated fatal error diagnostic for the active hook.
     pub fn error(self: &mut Self, message: str) {
         self.report(SEV_ERROR, "", message);
     }
 
-    /// A warning about the build.
+    /// Record an unlocated warning diagnostic for the active hook.
     pub fn warning(self: &mut Self, message: str) {
         self.report(SEV_WARNING, "", message);
     }
 
-    /// A diagnostic of severity `severity` (`SEV_ERROR`, `SEV_WARNING`) about `file` (empty: the build).
+    /// Record a diagnostic with severity (`SEV_ERROR` or `SEV_WARNING`) and optional `file`.
     pub fn report(self: &mut Self, severity: u8, file: str, message: str) {
         self.diags.push(
             HookDiagnostic {
@@ -86,38 +72,31 @@ extend HookOutput {
         );
     }
 
-    /// The artifact `name` (a file name without directories, unique per hook) with `bytes`.
+    /// Queue a named output artifact to be written under `<build-dir>/hooks/<hook-id>/<name>`.
     pub fn artifact(self: &mut Self, name: str, bytes: Vector<u8>) {
         self.arts.push(be::Artifact { name: String::from_str(name), bytes: bytes });
     }
 }
 
-/// Code a build runs at its stages. Every stage method does nothing by default; an `Err` is reported as an
-/// error of the hook.
+/// Build lifecycle extension invoked at analysis, emission, LIR, and artifact stages.
+/// `id` must be unique and composed of `[A-Za-z0-9._-]`; override `reads_ir` to opt into `after_ir`.
 pub interface Hook {
-    /// Its stable name, reverse-domain style (`org.example.sizes`): letters, digits, `.`, `-` and `_`.
     fn id(self: &Self) str;
 
-    /// Its version: a new one makes every cached output of builds under the old one stale.
     fn version(self: &Self) u32;
 
-    /// Its configuration, part of its identity as the version is.
     fn config(self: &Self) str {
         return "";
     }
 
-    /// Whether it runs `after_ir`: the builds then lower every body to LIR and replay no module from the
-    /// per-TU cache.
     fn reads_ir(self: &Self) bool {
         return false;
     }
 
-    /// Before the analysis.
     fn before_analysis(self: &mut Self, b: &BuildInfo, out: &mut HookOutput) Result<Unit, ApiError> {
         return Ok(Unit {});
     }
 
-    /// After the analysis, before the emission: the package graph.
     fn before_emission(self: &mut Self, b: &BuildInfo, modules: Slice<ModuleInfo>, out: &mut HookOutput) Result<
         Unit,
         ApiError
@@ -125,13 +104,10 @@ pub interface Hook {
         return Ok(Unit {});
     }
 
-    /// After the emission: the program's LIR, verified, every concrete function (generic instances
-    /// included) and data definition the build emits. Runs only when `reads_ir`.
     fn after_ir(self: &mut Self, b: &BuildInfo, prog: &alir::Program, out: &mut HookOutput) Result<Unit, ApiError> {
         return Ok(Unit {});
     }
 
-    /// After the link: the files the build made.
     fn after_artifacts(self: &mut Self, b: &BuildInfo, artifacts: Slice<String>, out: &mut HookOutput) Result<
         Unit,
         ApiError
@@ -140,40 +116,42 @@ pub interface Hook {
     }
 }
 
-/// A custom backend as a hook: after the emission it runs the backend over the program's LIR
-/// (`api::backend::run`) and adds its artifacts.
+/// `Hook` adapter running an `api::backend::Backend` during the `after_ir` stage.
 pub struct BackendHook {
     id: String,
     b: Box<dyn be::Backend>,
 }
 
 extend BackendHook {
-    /// The hook `id` that runs backend `b`.
+    /// Wrap backend `b` as a build hook identified by `id`.
     pub fn new(id: str, b: Box<dyn be::Backend>) BackendHook {
         return BackendHook { id: String::from_str(id), b: b };
     }
 }
 
 extend BackendHook as Hook {
+    /// Return this hook's identifier.
     pub fn id(self: &Self) str {
         return self.id.as_str();
     }
 
+    /// Return the wrapped backend's `api_version`.
     pub fn version(self: &Self) u32 {
         return self.b.api_version();
     }
 
+    /// Opt into `after_ir` LIR capture.
     pub fn reads_ir(self: &Self) bool {
         return true;
     }
 
+    /// Run the wrapped backend on `prog` and publish its sorted artifacts to `out`.
     pub fn after_ir(self: &mut Self, b: &BuildInfo, prog: &alir::Program, out: &mut HookOutput) Result<Unit, ApiError> {
         out.arts = be::run(&mut self.b, prog, &b.os, &b.isa)?;
         return Ok(Unit {});
     }
 }
 
-// The installed hooks, sorted by id, and what their stages reported.
 struct Hooks {
     pub list: Vector<Box<dyn Hook>>,
     pub set: ext::HookSet,
@@ -181,19 +159,19 @@ struct Hooks {
     pub written: Vector<String>,
 }
 
-/// Hooks installed for the builds of this process (`install`) until this value drops.
+/// Guard keeping hooks installed via `install` active until dropped.
 pub struct Installed {
     h: Box<Hooks>,
 }
 
 extend Installed as Free {
+    /// Uninstall process hooks and release hook state.
     pub fn free(self: &mut Self) {
         ext::install(null);
         self.h.free();
     }
 }
 
-// Whether `id` is a hook id: letters, digits, `.`, `-` and `_`, not empty and not `.` or `..`.
 const fn valid_id(id: str) bool {
     if id.len() == 0 || id == "." || id == ".." {
         return false;
@@ -207,8 +185,8 @@ const fn valid_id(id: str) bool {
     return true;
 }
 
-/// Install `hooks` for every build this process runs while the result lives. `InvalidArgument` for an id
-/// that is not valid or repeats, or when hooks are installed already.
+/// Install `hooks` (sorted by ID) for subsequent builds in this process until the returned guard drops.
+/// Errors: `InvalidArgument` if hooks are already installed or any hook ID is invalid or duplicated.
 pub fn install(hooks: Vector<Box<dyn Hook>>) Result<Installed, ApiError> {
     if ext::hooks() != null {
         return Err(ApiError::new(Code::InvalidArgument, "hooks are installed already"));
@@ -246,7 +224,6 @@ pub fn install(hooks: Vector<Box<dyn Hook>>) Result<Installed, ApiError> {
     return Ok(Installed { h: h });
 }
 
-// The package graph of `p`.
 fn modules_of(p: &loader::Package) Vector<ModuleInfo> {
     let n = p.modules.len();
     let mut out = Vector::<ModuleInfo>::with_capacity(n);
@@ -269,8 +246,6 @@ fn modules_of(p: &loader::Package) Vector<ModuleInfo> {
     return out;
 }
 
-// The engine's stage `d` over every installed hook (`ext::HookSet.run`): their diagnostics printed and kept,
-// their artifacts written. False when one reported an error.
 fn run_stage(ctx: *mut void, d: &ext::StageData) bool {
     let hs = unsafe &mut *(ctx as *mut Hooks);
     let b = BuildInfo {
@@ -343,13 +318,11 @@ fn run_stage(ctx: *mut void, d: &ext::StageData) bool {
         }
     }
     if let Some(pg) = &mut prog {
-        // The empty package the stage left in its place drops here.
         let _ = replace(unsafe &mut *d.prog, pg.take_package());
     }
     return ok;
 }
 
-// Write `bytes` to `path` in directory `dir` unless the file holds them already; false when it cannot.
 fn publish(dir: str, path: str, bytes: &Vector<u8>) bool {
     let text = unsafe str::from_raw(bytes.as_ptr(), bytes.len());
     if let Some(old) = loader::read_file(path) {
@@ -361,16 +334,14 @@ fn publish(dir: str, path: str, bytes: &Vector<u8>) bool {
     return dutil::write_file_atomic(path, text);
 }
 
-/// What a build request names: the profile (empty: the manifest's default), the std tree, and the worker
-/// count (0: the manifest's `jobs`, else one per core). The build is for the host.
+/// Parameters controlling `plan` and `build` against `build.toml` in the current directory.
 pub struct Request {
     pub profile: String,
     pub std_dir: String,
     pub jobs: u32,
 }
 
-/// A profile as the build resolves it: its name, its `opt-level` (-1: the build's default), its linker flags,
-/// its linker arguments, whether it strips, and whether integer overflow traps.
+/// Resolved profile settings included in a `Plan`.
 pub struct ProfileInfo {
     pub name: String,
     pub opt_level: i32,
@@ -380,7 +351,7 @@ pub struct ProfileInfo {
     pub overflow_checks: bool,
 }
 
-/// A step (`[step.NAME]`) and whether its record shows it current: a build would not run it.
+/// Custom `[step.*]` manifest task description and up-to-date status included in a `Plan`.
 pub struct StepInfo {
     pub name: String,
     pub argv: Vector<String>,
@@ -391,26 +362,25 @@ pub struct StepInfo {
     pub current: bool,
 }
 
-/// What a build of the project would do, read without writing or running anything.
+/// Dry-run build plan computed without spawning child processes (`plan`).
 pub struct Plan {
     pub profile: ProfileInfo,
     pub os: String,
     pub isa: String,
-    pub features: Vector<String>, // the CPU features beyond the baseline (`--target-feature` names)
-    pub artifacts: Vector<String>, // in build order: library files, the primary binary, each [bin.NAME]
+    pub features: Vector<String>,
+    pub artifacts: Vector<String>,
     pub steps: Vector<StepInfo>,
-    pub modules: Vector<ModuleInfo>, // the package graph of the primary root
-    pub hooks: Vector<String>, // the installed hooks' ids
+    pub modules: Vector<ModuleInfo>,
+    pub hooks: Vector<String>,
 }
 
-/// One object of the link, and whether this build wrote it (false: the emission kept it).
+/// One object compilation unit recorded in a `TargetBuild`.
 pub struct CompileUnit {
     pub object: String,
     pub compiled: bool,
 }
 
-/// One target's build: the file it makes, whether the emission ran (false: the emit stamp proved the tree
-/// current), its units, its link argv (empty: nothing linked), the steps it ran, and its stage times.
+/// Per-target execution summary recorded in `Report`.
 pub struct TargetBuild {
     pub artifact: String,
     pub emitted: bool,
@@ -422,8 +392,7 @@ pub struct TargetBuild {
     pub link_ms: i64,
 }
 
-/// A build's result: whether it succeeded (the compiler printed the diagnostics of a failure), each target
-/// built, the processes it started, the hooks' diagnostics, and the hooks' artifacts.
+/// Complete outcome and telemetry returned by `build`.
 pub struct Report {
     pub ok: bool,
     pub targets: Vector<TargetBuild>,
@@ -432,8 +401,6 @@ pub struct Report {
     pub hook_artifacts: Vector<String>,
 }
 
-// The manifest of the current directory for the host; `InvalidArgument` when it does not load (its
-// diagnostics are printed).
 fn manifest<'a>() Result<mf::Manifest<'a>, ApiError> {
     return switch mf::load("build.toml", false) {
         Some(m) => Ok(m),
@@ -441,7 +408,6 @@ fn manifest<'a>() Result<mf::Manifest<'a>, ApiError> {
     };
 }
 
-// The engine context of request `req` over manifest `m`.
 const fn context<'a>(m: &mf::Manifest, req: &'a Request) bsys::BuildCtx<'a> {
     return bsys::BuildCtx {
         jobs: req.jobs,
@@ -462,8 +428,8 @@ const fn context<'a>(m: &mf::Manifest, req: &'a Request) bsys::BuildCtx<'a> {
     };
 }
 
-/// What a build of the project in the current directory would do. Reads the manifest, the steps' records
-/// and the sources; writes nothing and starts no process.
+/// Compute the resolved build plan for `build.toml` in the current directory without spawning processes.
+/// Errors: `InvalidArgument` if `build.toml` is missing/invalid or `req.profile` is unknown.
 pub fn plan(req: &Request) Result<Plan, ApiError> {
     let m = manifest()?;
     let prof = bsys::resolve_profile(&m, &req.profile);
@@ -529,9 +495,8 @@ pub fn plan(req: &Request) Result<Plan, ApiError> {
     return Ok(out);
 }
 
-/// Build every target of the project in the current directory, as `super-c build` does, with the installed
-/// hooks. Writes the build trees and runs the steps, the compiles and the link. `InvalidArgument` when the
-/// manifest does not load or a CPU feature is not valid; a failed build is a `Report` with `ok` false.
+/// Execute the manifest build for `req` and return per-target timings, outputs, and hook diagnostics.
+/// Errors: `InvalidArgument` if `build.toml` is unusable or names an unsupported target CPU feature.
 pub fn build(req: &Request) Result<Report, ApiError> {
     let m = manifest()?;
     if !bsys::check_features(&m, "") {

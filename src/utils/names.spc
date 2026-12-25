@@ -1,8 +1,6 @@
-// Spellings interned once: a name is a dense id, in first-intern order, into one byte arena, found by
-// open addressing over FNV-1a hashes. A lookup costs one hash and, at the table's load of at most one
-// half, about two probes; the arena grows geometrically and never moves a spelling's offset.
-
-/// An interning table of byte strings.
+// Byte-string interning table assigning dense u32 IDs in first-intern order.
+// Spellings live in one append-only byte arena indexed by open-addressed FNV-1a slots at <= 0.5
+// load; offsets never move on growth.
 pub(package) struct Names
     invariant self.offsets.view().len() >= 1
     invariant forall i in 0..self.offsets.view().len() - 1 {
@@ -11,15 +9,15 @@ pub(package) struct Names
     invariant self.offsets.view()[self.offsets.view().len() - 1] as int <= self.strs.view().len()
 {
     strs: String,
-    offsets: Vector<u32>, // id `i` spells `strs[offsets[i] .. offsets[i + 1]]`
-    table: Vector<u32>, // id + 1 per slot, 0 = empty; a power of two at least twice the count
+    offsets: Vector<u32>, // id `i` spans `strs[offsets[i]..offsets[i + 1]]`
+    table: Vector<u32>, // `id + 1` per slot, `0` = empty; power of two >= 2 * count
 }
 
-/// The FNV-1a hash of the `n` bytes at `p`.
 pub(package) const fn hash_bytes(p: *const u8, n: usize) u64 {
     let mut h: u64 = 0xcbf29ce484222325u64;
     let mut i: usize = 0;
     while i < n {
+        // Safety: caller guarantees `p` is valid for `n` readable bytes.
         let b = unsafe p[i];
         h = (h ^ b as u64).wrapping_mul(0x100000001b3u64);
         i += 1;
@@ -28,7 +26,6 @@ pub(package) const fn hash_bytes(p: *const u8, n: usize) u64 {
 }
 
 extend Names {
-    /// An empty table with room for `bytes` bytes of spellings and `ids` names before it grows.
     pub(package) fn with_capacity(bytes: usize, ids: usize) Names {
         let mut slots: usize = 16;
         let need = (ids + 1) * 2;
@@ -42,12 +39,10 @@ extend Names {
         return Names { strs: String::with_capacity(bytes), offsets: offs, table: tab };
     }
 
-    /// The number of interned names.
     pub(package) const fn count(self: &Names) usize {
         return self.offsets.len() - 1;
     }
 
-    /// Remove all interned names, keeping allocated buffers for reuse.
     pub(package) fn clear(self: &mut Names) {
         self.strs.clear();
         self.offsets.truncate(1);
@@ -57,17 +52,14 @@ extend Names {
         }
     }
 
-    /// The concatenated spelling bytes (`offsets` slices into it).
     pub(package) const fn raw_bytes(self: &Names) str {
         return self.strs.as_str();
     }
 
-    /// The `count() + 1` byte offsets into `raw_bytes()`.
     pub(package) const fn raw_offsets(self: &Names) &Vector<u32> {
         return &self.offsets;
     }
 
-    /// The spelling of name `id` (below `count`).
     pub(package) const fn spell(self: &Names, id: u32) str {
         let i = id as usize;
         if i >= self.offsets.len() - 1 {
@@ -78,11 +70,11 @@ extend Names {
         return self.strs.as_str().slice(a, b);
     }
 
-    /// The id of `s`, or -1 when it was never interned.
+    /// Return the interned ID of `s`, or `-1` if not present.
     pub(package) const fn find(self: &Names, s: str) i64 {
         let mask = self.table.len() - 1;
         let mut i = hash_bytes(s.ptr(), s.len()) as usize & mask;
-        // The table is at most half full, so a probe sequence meets an empty slot.
+        // Load is at most 0.5, so every probe sequence hits an empty slot.
         loop {
             let e = self.table[i];
             if e == 0 {
@@ -95,7 +87,6 @@ extend Names {
         }
     }
 
-    /// The id of `s`, interned first when new.
     pub(package) fn intern(self: &mut Names, s: str) u32 {
         let h = hash_bytes(s.ptr(), s.len());
         let mask = self.table.len() - 1;

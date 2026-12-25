@@ -1,14 +1,12 @@
-// Runtime branch-hint accuracy verifier for `-fbranch-hint-check` (`build_system::manifest::CG_BRANCH_HINTS`):
-// every `likely()` / `unlikely()` call increments its `[hit, miss]` pair in `__sc_bhr.counts` via a relaxed
-// atomic add, and `main` registers `__sc_bh_dump` with `atexit`. At exit, executed hint sites are sorted by
-// descending miss count and emitted as JSONL to `$SC_BRANCH_HINTS` (or `stderr` when unset or `"-"`;
-// `"0"` suppresses output). Loaded only in `-fbranch-hint-check` builds (`Package::rt_branch_hints`).
+// Runtime branch-hint accuracy verifier linked only in `-fbranch-hint-check` builds.
+// Tracks relaxed atomic `[hit, miss]` pairs per `likely()`/`unlikely()` site in `__sc_bhr.counts`
+// and writes executed sites sorted by descending misses as JSONL at process exit via `__sc_bh_dump`.
+
 import stdio;
 import stdlib;
 @platform(macos | ios | linux | android)
 import unistd;
 
-// One registered `likely`/`unlikely` site emitted by `Lower::branch_hint_registry`.
 @ordered
 struct Entry {
     file: *const u8,
@@ -117,9 +115,7 @@ fn sort_rows(rs: &mut Vector<Row>, tmp: &mut Vector<Row>, lo: usize, hi: usize, 
     }
 }
 
-/// Write JSONL branch-hint accuracy report for all executed `likely()`/`unlikely()` sites.
-/// Output goes to `$SC_BRANCH_HINTS` (`%p` expanded to PID), or `stderr` when unset or `"-"`;
-/// `"0"` suppresses output.
+/// Dumps recorded branch-hint hit/miss counts as JSONL to `$SC_BRANCH_HINTS` (or `stderr`; `"0"` disables).
 @export("__sc_bh_dump")
 pub fn dump() {
     let env = stdlib::getenv("SC_BRANCH_HINTS");

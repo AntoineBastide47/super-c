@@ -1,3 +1,7 @@
+// Super-C CLI entry point and subcommand dispatcher.
+// Parses global and subcommand flags, locates `std/` and nearest `build.toml`, manages the
+// process-tree jobserver, and dispatches builds, tests, lint/--fix, fmt, hotspot profiling,
+// docs, audit, api diff, bindgen, LIR tools, LSP, and tool-server sessions.
 import stdio;
 import stdlib;
 import lexer::lexer as lex;
@@ -43,7 +47,6 @@ import driver::script as script;
 import ir::cpu_features as cf;
 import typechecker::render as rnd;
 
-// Parse the one-based K/N used by --test-shard. Both numbers must consume the full argument.
 const fn parse_test_shard(s: str, topts: &mut TestOpts) bool {
     let slash = s.find("/");
     if slash < 0 {
@@ -103,8 +106,6 @@ const fn parse_test_flag(arg: str, topts: &mut TestOpts, bad: &mut bool) bool {
     return true;
 }
 
-// The std/ directory next to the running binary ("<exe dir>/std"), so the prelude is found regardless of cwd;
-// `SC_STD_DIR` names it instead (`super-c test` sets it for the compiler under test, see build.spc).
 fn exe_std_dir(argv0: *const char) String {
     let ov = stdlib::get_env("SC_STD_DIR").unwrap_or(String::new());
     if ov.len() != 0 {
@@ -116,7 +117,6 @@ fn exe_std_dir(argv0: *const char) String {
     } else {
         unsafe str::from_cstr(argv0)
     };
-    // Last path separator, '/' or '\\' (Windows), whichever occurs later.
     let mut slash = path.len();
     while slash > 0 && path.byte_at(slash - 1) != b'/' && path.byte_at(slash - 1) != b'\\' {
         slash -= 1;
@@ -127,8 +127,6 @@ fn exe_std_dir(argv0: *const char) String {
     } else {
         base.push_str(".");
     }
-    // Std lives beside the compiler, but not always DIRECTLY beside it: a profile build sits two levels
-    // down in <out-dir>/<profile>/, so try the parents before giving up. First 'std' directory wins.
     let mut cut = base.len();
     for _up in 0..3 {
         let mut probe = String::with_capacity(cut + 4);
@@ -146,7 +144,6 @@ fn exe_std_dir(argv0: *const char) String {
         }
         cut = k - 1;
     }
-    // Nothing found: answer with the one next to the binary, so a failure names the obvious place.
     base.push_str("/std");
     return base;
 }
@@ -169,8 +166,6 @@ fn read_stdin() String {
     return s;
 }
 
-// The entries of `dir` in name order, without the dot-entries (".", "..", hidden); None when the
-// directory cannot be read.
 fn dir_entries(dir: str) Option<Vector<String>> {
     let lo = list_dir(dir, false);
     if lo.is_none() {
@@ -181,8 +176,6 @@ fn dir_entries(dir: str) Option<Vector<String>> {
     return Some(names);
 }
 
-// `fmt`/`lint` with no path: every top-level entry of the project, minus the build output (it holds the
-// generated .spc roots of `test`/`bench`, which are not project source) and `vendor/`.
 fn project_paths() Vector<String> {
     let mut out = Vector::<String>::new();
     let eo = dir_entries(".");
@@ -206,7 +199,6 @@ fn project_paths() Vector<String> {
     let mut probe = String::new();
     for i in 0..names.len() {
         let n = names.at(i).as_str();
-        // `vendor/` holds the packages `super-c vendor` copied in: dependencies, not project source.
         if n == skip.as_str() || n == "vendor" {
             continue;
         }
@@ -219,8 +211,6 @@ fn project_paths() Vector<String> {
     return out;
 }
 
-// `lint` of `paths` from the working directory: build.toml's target settings, then the command line's.
-// `whole`: the paths are the whole project (`project_paths`), so every caller of an item is loaded.
 fn lint_project(
     paths: &Vector<String>,
     whole: bool,
@@ -232,8 +222,6 @@ fn lint_project(
     sc: bool,
     jobs: u32,
 ) i32 {
-    // The instruction set's gates and the features' rules apply as in a build: build.toml's, when
-    // there is one, then the command line's.
     let mut lf = cpu_set;
     let mut lerr = String::new();
     let lm = if has_manifest(".") {
@@ -262,12 +250,8 @@ fn lint_project(
     }
     loader::set_load_target(co.arch, cf::close(lf));
     let mut rc = 0;
-    // A directory with its own build.toml, listed or found below a listed one, is another project:
-    // it lints below, from its own directory.
     let mut nested = Vector::<String>::new();
     if lint_alt().len() != 0 {
-        // Manifest layout: every path resolves against the project root, so ALL listed paths share
-        // one closure: collect them into a single package and run the pipeline once.
         let mut files = Vector::<String>::new();
         for k in 0..paths.len() {
             let pa = paths.at(k).as_str();
@@ -281,13 +265,8 @@ fn lint_project(
                 files.push(String::from_str(pa));
             }
         }
-        // Whole-workspace lint of a lib-less manifest: unreachable pub functions are findings. Listed
-        // files load without the modules that import them, so their pub items stay roots there.
         let mut lpub = false;
-        // The project's analyzer and hook modules (`[tools]`): the tool compiler calls their `pub` entries, so
-        // they lint as a batch of their own without the binary-project pub lint.
         let mut tool_files = Vector::<String>::new();
-        // A `src/` alone (no build.toml) has no manifest to read.
         let mo = if has_manifest(".") {
             bman::load("build.toml", false)
         } else {
@@ -300,15 +279,10 @@ fn lint_project(
             for k in 0..man.hooks.len() {
                 tool_files.push(man.hooks[k].clone());
             }
-            // `lint-exclude`: directories the whole-project lint skips, nested projects in them included.
             let ex = &man.lint_exclude;
             files.retain(|f: &String| !under_any(f.as_str(), ex));
             nested.retain(|d: &String| !under_any(d.as_str(), ex));
         }
-        // A file whose imports a load rooted at the project does not find is a standalone program
-        // (`tools/x/main.spc` importing its sibling `util`): its imports resolve beside it, as
-        // `super-c build <file>` resolves them, so its directory, the siblings it imports included,
-        // lints as its own batch.
         let mut alone_dirs = Vector::<String>::new();
         let mut alone_ix = Map::<String, usize>::new();
         let resolved = loader::imports_resolve_batch(&files, ".", lint_alt(), std_dir, jobs);
@@ -391,8 +365,6 @@ fn lint_project(
             }
         }
     } else {
-        // No `src/`: each listed path lints alone, a directory as one batch rooted at itself, a file
-        // with its imports beside it.
         for k in 0..paths.len() {
             let pa = paths.at(k).as_str();
             if is_dir(pa) && pa != "." && has_manifest(pa) {
@@ -410,7 +382,6 @@ fn lint_project(
             }
         }
     }
-    // A nested project lints as from its own directory: its manifest, its imports.
     let home = canon_cwd();
     for k in 0..nested.len() {
         let nd = nested.at(k).clone();
@@ -434,7 +405,7 @@ struct FmtFileResult {
     pub(package) print_path: bool,
     pub(package) read_err: bool,
     pub(package) needs_write: bool,
-    pub(package) out: String, // populated only when `write && !same`
+    pub(package) out: String,
     pub(package) errs: diag::Errors,
 }
 
@@ -447,10 +418,10 @@ struct FmtWork {
     pub(package) check: bool,
 }
 
-// Workers claim disjoint indices through `next` and write only to `results[idx]`; the caller keeps
-// `files`, `results`, and `next` alive until `wg.wait_masked()` returns.
 unsafe extend FmtWork as Send {}
 
+// Workers claim disjoint indices via `next` and write only to `results[idx]`; caller keeps
+// `files`, `results`, and `next` alive until `wg.wait_masked()` returns.
 fn fmt_worker(w: FmtWork) {
     let next = unsafe &*w.next;
     loop {
@@ -486,8 +457,6 @@ fn fmt_worker(w: FmtWork) {
     }
 }
 
-// Format `files` across up to `jobs` workers (serial when `jobs <= 1` or at most one file), replaying
-// stdout, stderr, and file writes in `files` order so `--jobs=1` and `--jobs=N` match byte for byte.
 fn fmt_files(files: &Vector<String>, write: bool, check: bool, jobs: u32) i32 {
     let n = files.len();
     if n == 0 {
@@ -581,9 +550,6 @@ const fn lint_fix_cmp(a: &diag::LintFix, b: &diag::LintFix) i32 {
     return 0;
 }
 
-// Apply machine fixes ascending: kind 0 deletes [start, end), kind 1 inserts '_' before start,
-// kind 2 inserts 'const ' before start, kind 4 replaces [start, end) with fix_texts[text]. An overlapping fix is skipped: the next `--fix` re-lint pass
-// records it against the patched source.
 fn apply_lint_fixes(src: str, fixes: &mut Vector<diag::LintFix>, texts: &Vector<String>) String {
     fixes.sort_by(lint_fix_cmp);
     let mut out = String::new();
@@ -614,10 +580,6 @@ fn apply_lint_fixes(src: str, fixes: &mut Vector<diag::LintFix>, texts: &Vector<
     return out;
 }
 
-// Convention fallback for rooted loads: when a src/ directory exists (manifest layout), it serves
-// as the secondary import root so tests/ and bench/ files linted from the project root resolve
-// their compiler-module imports.
-// The directory `super-c test` discovers the suite in: build.toml's `test-dir`, else `tests`.
 fn lint_test_dir() String {
     if has_manifest(".") {
         let mo = bman::load("build.toml", false);
@@ -628,7 +590,6 @@ fn lint_test_dir() String {
     return String::from_str("tests");
 }
 
-// Whether path `f` lies under directory `d` (both relative to the working directory, `./` aside).
 const fn in_dir(f: str, d: str) bool {
     let fp = pick(f.starts_with("./"), f.slice(2, f.len()), f);
     let dp = pick(d.starts_with("./"), d.slice(2, d.len()), d);
@@ -642,8 +603,6 @@ fn lint_alt() str<'static> {
     return "";
 }
 
-// The settings of a lint run on `p`: `--proofs`, the profiles a PROFILE comparison may name (the
-// manifest's, else the built-ins), `std_internals` and `prove-steps`.
 fn lint_settings(p: &mut loader::Package) {
     p.lint_proofs = unsafe LINT_PROOFS;
     p.lint_docs = unsafe LINT_DOCS;
@@ -683,10 +642,6 @@ fn lint_settings(p: &mut loader::Package) {
     p.profiles = bsys::profile_names(&bi);
 }
 
-// One lint pass over the loaded package `p`, reporting as lint_package with `lint_mod`. Without
-// `fix`: the exit code. With `fix` (quiet): 1 on an error or a failed write; else, when `apply`, the
-// machine fixes are written (each fixed file reformatted: canonicalization can unlock paren-guarded
-// fixes) and the result is 2 if any was written; else 0.
 fn lint_pass(
     p: &mut loader::Package,
     target: i32,
@@ -714,7 +669,7 @@ fn lint_pass_with_cir(
 ) i32 {
     p.jobs = jobs;
     if p.jobs == 1 {
-        prt::shutdown(); // parallel loading may have started the pool
+        prt::shutdown();
     }
     lint_settings(p);
     p.cir = cirv;
@@ -754,7 +709,7 @@ fn lint_pass_with_cir(
             werr = true;
         }
     }
-    p.cir = null; // `cirv` ends here
+    p.cir = null;
     if werr {
         return 1;
     }
@@ -764,8 +719,6 @@ fn lint_pass_with_cir(
     return rc;
 }
 
-// Whether a lint batch can reuse the cached checked std prelude image: true when std is present
-// and none of the linted files live under std/ or ffi/ (those must load and lint in full).
 fn lint_can_use_prelude(files: &Vector<String>, std_dir: str) bool {
     if std_dir.len() == 0 || files.len() == 0 {
         return false;
@@ -799,14 +752,6 @@ fn lint_one(path: str, root: str, std_dir: str, ce_steps: u32, ce_mem: u64, targ
             jobs,
         );
     }
-    // A std/ffi file must keep its prelude identity (module path, builtin seeding, load order):
-    // loading it as a root would invent errors. Load an empty root (the prelude comes along as
-    // always) and if the requested file IS one of those modules, lint it in place; another file of
-    // the std tree in use loads beside them as the std module it is (`loader::std_tree_file`).
-    // `--fix`: quiet fixpoint loop (re-lint after each write, capped) that REJECTS (writes nothing)
-    // if the package has any error a machine fix cannot repair (when EVERY error carries a fix, e.g.
-    // the generated-Free leak fix, applying is the way out); a final plain pass prints what remains
-    // and sets the exit code.
     if fix && unsafe LINT_PROOFS {
         let mut one = Vector::<String>::new();
         one.push(String::from_str(path));
@@ -854,9 +799,10 @@ fn lint_one(path: str, root: str, std_dir: str, ce_steps: u32, ce_mem: u64, targ
             }
             loader::set_load_jobs(1);
         } else {
+            // Std/ffi files must retain prelude identity and builtin seeding via `package_from_source`.
             loader::set_load_jobs(jobs);
             p = loader::package_from_source("", std_dir, target);
-            lint_mod = p.modules.len(); // the appended empty root; replaced below
+            lint_mod = p.modules.len();
             let mut found = false;
             for m in 0..p.modules.len() {
                 if p.modules[m].has_ast && same_file(path, &p.modules[m].file) {
@@ -910,16 +856,12 @@ fn lint_one(path: str, root: str, std_dir: str, ce_steps: u32, ce_mem: u64, targ
     return lint_one(path, root, std_dir, ce_steps, ce_mem, target, false, sc, jobs);
 }
 
-// Collect every .spc under `dir` recursively, in dir_entries order (dot-entries skipped). Returns 1
-// when a directory cannot be read (reported as a `cmd` error), else 0.
-// Directory `dir` holds a build.toml: it is a project of its own.
 fn has_manifest(dir: str) bool {
     let mut man = String::from_str(dir);
     man.push_str("/build.toml");
     return fs::stat(&man).map(|m: fs::Metadata| m.kind != fs::FileKind::Dir).unwrap_or(false);
 }
 
-// Whether `path` (project-relative, `./` allowed) is directory `dirs[k]` or lies under it, for some `k`.
 const fn under_any(path: str, dirs: &Vector<String>) bool {
     let mut p = path;
     while p.starts_with("./") {
@@ -937,8 +879,6 @@ const fn under_any(path: str, dirs: &Vector<String>) bool {
     return false;
 }
 
-// `spc_collect`; with `nested`, a subdirectory holding its own build.toml is another project: its path
-// goes to `nested` and its files are not collected (its imports resolve against itself).
 fn spc_collect_in(dir: str, cmd: str, files: &mut Vector<String>, nested: *mut Vector<String>) i32 {
     let eo = dir_entries(dir);
     if eo.is_none() {
@@ -964,8 +904,6 @@ fn spc_collect_in(dir: str, cmd: str, files: &mut Vector<String>, nested: *mut V
     return rc;
 }
 
-// One-package load for the batch: prelude first (so std/ffi files keep their prelude identity), then
-// each listed file joins the closure once, marked in lint_set.
 fn lint_load_batch(files: &Vector<String>, root: str, alt: str, std_dir: str, target: i32, test_build: bool, jobs: u32) loader::Package {
     return lint_load_over(
         files,
@@ -980,7 +918,6 @@ fn lint_load_batch(files: &Vector<String>, root: str, alt: str, std_dir: str, ta
     );
 }
 
-// `lint_load_batch` with the source overlays `overlay_files` and `overlay_texts` (`Package.overlay_files`).
 fn lint_load_over(
     files: &Vector<String>,
     root: str,
@@ -1009,11 +946,6 @@ fn lint_load_over(
     return p;
 }
 
-// Batch lint: ONE package shared by every listed file, and the pipeline runs once with the listed
-// modules masked in lint_set. Replaces the per-file full-closure reload, which was quadratic in project
-// size. `--fix` runs the same quiet fixpoint as lint_one (one package per round, every module's fixes
-// applied together, LintFix.module groups them) with the same reject rule: nothing is written while
-// the package has an error a machine fix cannot repair.
 fn lint_batch(
     files: &Vector<String>,
     root: str,
@@ -1027,7 +959,6 @@ fn lint_batch(
     lint_pub: bool,
     jobs: u32,
 ) i32 {
-    // A batch with a file of the test suite lints as `super-c test` builds it: with TEST set.
     let mut test_build = false;
     let td = lint_test_dir();
     let cwd = canon_cwd();
@@ -1098,33 +1029,18 @@ fn lint_batch(
         }
         pass = pass + 1;
     }
-    // A final plain pass prints what remains and sets the exit code.
     return lint_batch(files, root, alt, std_dir, ce_steps, ce_mem, target, false, sc, lint_pub, jobs);
 }
 
-/// `fmt -s` (`--simplify`): the lint batches remove the turbofish lists and `let` annotations their
-/// bodies do not need instead of linting (`simplify_batch`).
 static mut FMT_SIMPLIFY: bool = false;
 
-/// `lint --proofs`: each lint pass proves its modules' contracts (`Package.lint_proofs`).
 static mut LINT_PROOFS: bool = false;
-/// `lint --docs`: enforce Tier-1 module headers, `///` placement, and intra-doc links (`Package.lint_docs`).
 static mut LINT_DOCS: bool = false;
 static mut LINT_NTC: *const Vector<String> = null;
 static mut LINT_FCAP: *const Vector<String> = null;
 
-/// `lint --proofs --fix` tries the ghost statements of a file whose proofs take this many solver steps or
-/// more (`proof_fix`).
 const PROOF_FIX_MIN: u64 = 20000;
 
-// `lint --proofs --fix`: in each of `files` whose proofs take PROOF_FIX_MIN solver steps or more, remove the
-// proof steps its proofs do not need (a lemma's call; an `assert .. by { .. };` in a lemma or in another
-// assert's block): one at a time, from the last, each removal kept only when every proof of the file
-// still holds and their steps stay at most the file's first (a removal renumbers the terms, which moves
-// the steps of the others a little). An `assert` of a function's body is a claim of its own: one the
-// proofs do not need is reported, not removed. A probe lints
-// the file alone with its imports (`proof_probe`), the change an overlay of its source. 1 when a file
-// cannot be written, else 0.
 fn proof_fix(
     files: &Vector<String>,
     root: str,
@@ -1204,8 +1120,6 @@ fn proof_fix(
         let mut best = base.unwrap();
         let mut text = text0.clone();
         let mut removed: u32 = 0;
-        // From the last: a removal moves only the text after its start, and the end of a statement that
-        // holds it.
         cands.sort();
         let mut i = cands.len();
         while i > 0 {
@@ -1262,16 +1176,8 @@ fn proof_fix(
     return rc;
 }
 
-/// `lint --proofs` shows a rewrite whose function and lemmas then prove in at most this share of the
-/// solver steps, in percent (`proof_hints`): a smaller gain is not worth a lemma.
 const PROOF_GAIN_PCT: u64 = 90;
 
-// `lint --proofs`: each rewrite of `p`'s proofs (`ProofLint.hints`) applied to its file, on top of the
-// rewrites before it that were kept: the warning with the rewrite printed, and the rewrite kept, when its
-// function and the lemmas of its kept rewrites then prove in PROOF_GAIN_PCT percent of the solver steps
-// before or fewer (the first time, of the function's in the lint); nothing for another. A rewrite changes
-// no contract, so a probe proves only these bodies (`Package.proof_only`), and stops past that share.
-// 1 when one prints, else 0.
 fn proof_hints(
     p: &loader::Package,
     root: str,
@@ -1300,8 +1206,6 @@ fn proof_hints(
         let mut none2 = Vector::<u64>::new();
         let mut errs = diag::Errors::new();
         let mut last = u32::MAX;
-        // The text with the rewrites kept, each kept edit (`hint_text`) to move the offsets of the later
-        // ones, and of the function under change: its item, steps, and the starts of its lemmas.
         let mut cur = String::from_str(src);
         let mut edits = Vector::<u64>::new();
         let mut item = u32::MAX;
@@ -1328,7 +1232,6 @@ fn proof_hints(
             if t2.len() == 0 {
                 continue;
             }
-            // The call's offset in `t2`, and the lemmas': the kept ones move by the new one's edit.
             let mut try_only = Vector::<u32>::new();
             try_only.push((at[0] as u64 + (ed[1] & 0xFFFFFFFFu64)) as u32);
             for q in 1..only.len() {
@@ -1385,7 +1288,6 @@ fn proof_hints(
     return rc;
 }
 
-// Offset `v` of a text after the edits `ed` (triples of `hint_text`), in their order.
 const fn moved(ed: []u64, v: u32) u32 {
     let mut x = v as u64;
     for q in 0..ed.len() / 3 {
@@ -1395,11 +1297,6 @@ const fn moved(ed: []u64, v: u32) u32 {
     return x as u32;
 }
 
-// The text of `src` with rewrite `h`, its offsets `start`, `end` and `item` in `src`: its lemma before the
-// item that holds the function (and the item's doc comments and attributes), its call in place of the
-// statement through its `;`. Empty when no `;` ends the statement. `ed`: where the edit moves an offset
-// of `src` (one at the lemma's place or after it moves by `ed[1]`'s low half, one at the statement's end
-// or after it also by its high half, the call's length less the statement's).
 fn hint_text(src: str, h: &loader::ProofHint, start: u32, end: u32, item: u32, ed: &mut [u64; 3]) String {
     let mut e = end as usize;
     while e < src.len() && (src.byte_at(e) == b' ' || src.byte_at(e) == b'\t' || src.byte_at(e) == b'\n') {
@@ -1409,7 +1306,6 @@ fn hint_text(src: str, h: &loader::ProofHint, start: u32, end: u32, item: u32, e
         return String::new();
     }
     e += 1;
-    // The item's first line: the line of the function, or of the item that holds it (`extend`).
     let mut ls = (item as usize).min(src.len());
     while ls > 0 && src.byte_at(ls - 1) != b'\n' {
         ls -= 1;
@@ -1420,7 +1316,6 @@ fn hint_text(src: str, h: &loader::ProofHint, start: u32, end: u32, item: u32, e
             ls -= 1;
         }
     }
-    // Back over its doc comments and attributes.
     while ls > 0 {
         let mut p = ls - 1;
         while p > 0 && src.byte_at(p - 1) != b'\n' {
@@ -1443,7 +1338,6 @@ fn hint_text(src: str, h: &loader::ProofHint, start: u32, end: u32, item: u32, e
     return t;
 }
 
-// The 1-based line of offset `at` of `text`.
 const fn line_of(text: str, at: usize) usize {
     let mut n: usize = 1;
     for i in 0..at.min(text.len()) {
@@ -1452,11 +1346,6 @@ const fn line_of(text: str, at: usize) usize {
     return n;
 }
 
-// One `lint --proofs` of `files` (`text`, when not empty, the first one's source; `only`, when not empty,
-// the bodies to prove, `Package.proof_only`; `cap`, when not 0, the steps past which it stops,
-// `Package.proof_cap`), silent: the solver steps of its proofs, None when one fails or the files do not
-// check. The ghost statements of the listed
-// files into `cands` and `claims` (`proof_cands`).
 fn proof_probe(
     files: &Vector<String>,
     root: str,
@@ -1476,7 +1365,6 @@ fn proof_probe(
     let mut ovf = Vector::<String>::new();
     let mut ovt = Vector::<String>::new();
     if text.len() != 0 {
-        // The loader matches an overlay by its canonical path (`Package.overlay_files`).
         let real = loader::real_path_of(files.at(0).as_str());
         ovf.push(
             if real.len() != 0 {
@@ -1514,14 +1402,9 @@ fn proof_probe(
     return Some(q.proof_lint.spent);
 }
 
-// The ghost statements of module `m` of `q`, each `start << 32 | end` of its text, from its line's start
-// (where only blanks come before it) to past its `;` and the line's end: into `out` the proof steps (a
-// lemma's call statement; an `assert .. by { .. };` in a lemma or in another assert's block), into `claims`
-// the other asserts.
 fn proof_cands(q: &loader::Package, m: usize, out: &mut Vector<u64>, claims: &mut Vector<u64>) {
     let a = q.module_ast_const(m as ModuleId);
     let src = q.modules[m].source.as_str();
-    // The spans of the lemmas and of the asserts: an assert inside one is a proof step.
     let mut steps_in = Vector::<u64>::new();
     for k in 1..a.nnodes() {
         let id = a.nth_id(k);
@@ -1573,8 +1456,6 @@ fn proof_cands(q: &loader::Package, m: usize, out: &mut Vector<u64>, claims: &mu
         if start == u32::MAX {
             continue;
         }
-        // Past the statement's `;` (an expression statement's span holds it), then the rest of its line
-        // when only blanks follow.
         let mut e = n.span.end as usize;
         if e == 0 || src.byte_at(e - 1) != b';' {
             while e < src.len() && (src.byte_at(e) == b' ' || src.byte_at(e) == b'\t') {
@@ -1612,7 +1493,6 @@ const fn simp_cand_cmp(a: &SimpCand, b: &SimpCand) i32 {
     return pick(a.start < b.start, -1, pick(a.start > b.start, 1, 0));
 }
 
-// The end of the turbofish list `::<..>` at offset `at` of `src`, or 0 when none starts there.
 const fn simp_targs_end(src: str, at: u32) u32 {
     let mut i = at as usize;
     if !src.slice(i, src.len()).starts_with("::<") {
@@ -1637,7 +1517,6 @@ const fn simp_targs_end(src: str, at: u32) u32 {
     return 0;
 }
 
-// The offset of the `=` that ends the annotation starting at `at` of `src`, or 0.
 const fn simp_ann_end(src: str, at: u32) u32 {
     let mut i = at as usize;
     while i < src.len() {
@@ -1653,8 +1532,6 @@ const fn simp_ann_end(src: str, at: u32) u32 {
     return 0;
 }
 
-// Whether the annotation `ty` of a `let` whose initializer is `v` gives an unsuffixed number literal a
-// type other than its default (`let x: u8 = 3;`): without it the literal is an `i32` or `f64`.
 fn simp_lit_typed(a: &Ast, src: str, ty: NodeId, v: NodeId) bool {
     let n = a.at_const(v);
     if n.kind != NODE_LITERAL {
@@ -1671,9 +1548,6 @@ fn simp_lit_typed(a: &Ast, src: str, ty: NodeId, v: NodeId) bool {
     return tk == IntegerLiteral && t != "i32" || tk == FloatLiteral && t != "f64";
 }
 
-// The candidates of module `a` (source `src`) for `fmt -s`, sorted and disjoint: every annotation of a
-// `let` with an initializer and every turbofish list of a path's object, a callee or a member. The
-// checker tries the ones in function bodies.
 fn simp_cands(a: &Ast, src: str) Vector<SimpCand> {
     let nb = a.nodes.len();
     let mut all = Vector::<SimpCand>::new();
@@ -1720,7 +1594,6 @@ fn simp_cands(a: &Ast, src: str) Vector<SimpCand> {
     return out;
 }
 
-// `src` without the candidates of `cs` the checker found unneeded.
 fn simp_apply(src: str, cs: &Vector<SimpCand>) String {
     let mut out = String::with_capacity(src.len());
     let mut pos: usize = 0;
@@ -1734,8 +1607,6 @@ fn simp_apply(src: str, cs: &Vector<SimpCand>) String {
     return out;
 }
 
-/// `fmt -s`: a typed node of a function body: its function's start (`f`), its start in the original
-/// source and its kind (`key`), and the hash of its type's text (`ty`).
 @derive(Copy)
 struct SimpRec {
     f: u32,
@@ -1743,9 +1614,6 @@ struct SimpRec {
     ty: u64,
 }
 
-/// `fmt -s`: a module of the batch with removals: its file, original source, candidates and each
-/// one's function start (`cfn`), the starts of the functions with removals, and the probes' types of
-/// those functions' nodes.
 struct SimpMod {
     file: String,
     src: String,
@@ -1765,7 +1633,6 @@ const fn simp_rec_cmp(a: &SimpRec, b: &SimpRec) i32 {
     return pick(a.ty < b.ty, -1, pick(a.ty > b.ty, 1, 0));
 }
 
-// The spans (`start << 32 | end`) of `a`'s functions with a body, sorted.
 fn simp_fn_spans(a: &Ast) Vector<u64> {
     let mut out = Vector::<u64>::new();
     let nb = a.nodes.len();
@@ -1780,7 +1647,6 @@ fn simp_fn_spans(a: &Ast) Vector<u64> {
     return out;
 }
 
-// The start of the function of `spans` that holds offset `at`, or 0xFFFFFFFF.
 const fn simp_fn_at(spans: &Vector<u64>, at: u32) u32 {
     let mut lo: usize = 0;
     let mut hi = spans.len();
@@ -1798,7 +1664,6 @@ const fn simp_fn_at(spans: &Vector<u64>, at: u32) u32 {
     return (spans[lo - 1] >> 32) as u32;
 }
 
-// Offset `q` of the source with `cs`'s removals made, in the original source (`edited`), else `q`.
 const fn simp_orig(cs: &Vector<SimpCand>, q: u32, edited: bool) u32 {
     if !edited {
         return q;
@@ -1816,7 +1681,6 @@ const fn simp_orig(cs: &Vector<SimpCand>, q: u32, edited: bool) u32 {
     return q + shift;
 }
 
-// Whether original offset `at` lies inside a removed candidate of `cs`.
 const fn simp_in_removed(cs: &Vector<SimpCand>, at: u32) bool {
     let mut lo: usize = 0;
     let mut hi = cs.len();
@@ -1831,10 +1695,6 @@ const fn simp_in_removed(cs: &Vector<SimpCand>, at: u32) bool {
     return lo != 0 && cs[lo - 1].ok && at < cs[lo - 1].end;
 }
 
-// The typed nodes of module `m` of `p` in the functions `fns` (original starts), sorted: the source is
-// the original one with `cs`'s removals made when `edited`. A turbofish, a hole, an identifier naming a
-// type (`Vector` of `Vector::new()`, typed by its path's inference) and a node of removed text do not
-// count.
 fn simp_records(
     p: &loader::Package,
     m: usize,
@@ -1879,7 +1739,6 @@ fn simp_records(
     out.sort_by(simp_rec_cmp);
 }
 
-// Whether node `id` of `a` is an identifier that names a type.
 fn simp_type_name(p: &loader::Package, a: &Ast, id: NodeId) bool {
     if a.at_const(id).kind != NODE_IDENTIFIER {
         return false;
@@ -1892,7 +1751,6 @@ fn simp_type_name(p: &loader::Package, a: &Ast, id: NodeId) bool {
     return k == NODE_STRUCT || k == NODE_ENUM || k == NODE_INTERFACE || k == NODE_TYPE_ALIAS;
 }
 
-// Whether `now` holds exactly the records of `want` for function `f` (both sorted).
 const fn simp_same(want: &Vector<SimpRec>, now: &Vector<SimpRec>, f: u32) bool {
     let mut i: usize = 0;
     let mut j: usize = 0;
@@ -1912,7 +1770,6 @@ const fn simp_same(want: &Vector<SimpRec>, now: &Vector<SimpRec>, f: u32) bool {
     return j == now.len() || now[j].f != f;
 }
 
-// Resolve and type-check `p` as a lint pass does, nothing after: whether it found no error.
 fn simp_check(p: &mut loader::Package, target: i32, ce_steps: u32, ce_mem: u64, jobs: u32) bool {
     p.jobs = jobs;
     if p.jobs == 1 {
@@ -1926,10 +1783,6 @@ fn simp_check(p: &mut loader::Package, target: i32, ce_steps: u32, ce_mem: u64, 
     return ok;
 }
 
-// The probes of `fmt -s` over one lint batch: one check in which each body of a listed file is
-// checked again without the candidates it may not need (`tc::SIMPLIFY`). Per module with removals:
-// its candidates, functions and those functions' types after the probes. 1 when the batch does not
-// load or reports an error.
 fn simp_probe(
     files: &Vector<String>,
     root: str,
@@ -1999,10 +1852,6 @@ fn simp_probe(
     return 0;
 }
 
-// `fmt -s` over one lint batch. The probes (`simp_probe`) find the candidates each body checks
-// without; a check of the edited batch from its text confirms them: a function that reports an error
-// or types a node otherwise gets its candidates back, and the batch is checked again. Writes the files
-// without the confirmed candidates (unformatted: `fmt` formats them after).
 fn simplify_batch(
     files: &Vector<String>,
     root: str,
@@ -2022,7 +1871,6 @@ fn simplify_batch(
     for i in 0..mods.len() {
         left += mods[i].fns.len();
     }
-    // Each round that fails gives at least one function its candidates back.
     for _round in 0..left + 1 {
         let mut ovf = Vector::<String>::new();
         let mut ovt = Vector::<String>::new();
@@ -2041,7 +1889,6 @@ fn simplify_batch(
         let ok = q.ok && simp_check(&mut q, target, ce_steps, ce_mem, jobs);
         unsafe tc::SIMP_CONFIRM = false;
         unsafe diag::SILENT = false;
-        // A batch that fails outside every function gives every candidate back.
         let mut nerr: usize = 0;
         for m in 0..q.modules.len() {
             if q.modules[m].has_ast {
@@ -2095,10 +1942,6 @@ fn simplify_batch(
     return rc;
 }
 
-// `super-c fmt [<path>...]`: canonical formatting. Rewrites files in place by default (only when they
-// changed); --check writes nothing, prints the path, and exits 1 when a file is not already formatted.
-// `-` reads stdin and formats to stdout. A directory recurses over its .spc files. A file the compiler
-// cannot lex or parse is never rewritten: diagnostics are printed and the exit code is 1.
 fn run_fmt_paths(paths: &Vector<String>, check: bool, jobs: u32) i32 {
     let mut files = Vector::<String>::new();
     let mut rc = 0;
@@ -2126,8 +1969,6 @@ fn run_fmt_paths(paths: &Vector<String>, check: bool, jobs: u32) i32 {
     return rc;
 }
 
-// Replace a source file through a temp file and a rename, so a failed write leaves it intact. The link
-// target is replaced when `path` is a symlink, never the link itself.
 fn write_source(path: str, body: str) bool {
     if let Ok(abs) = fs::realpath(path) {
         return write_file_atomic(&abs, body);
@@ -2171,7 +2012,6 @@ fn fmt_one(path: str, is_stdin: bool, write: bool, check: bool) i32 {
     return rc;
 }
 
-// Audit the project (or listed paths) and print every trusted-code site in deterministic order.
 fn audit_run(
     paths: &Vector<String>,
     whole: bool,
@@ -2438,8 +2278,6 @@ fn hotspot_run(
     let simd_w = co.simd_width;
     let simd_disp = co.simd_dispatch.clone();
 
-    // Default to `release` (-O3) so hotspot reflects optimized code and avoids debug-build code
-    // bloat; honor explicit `--profile=P` or `-O0..-O3` overrides.
     let eff_profile: str = if bo.profile.len() != 0 {
         bo.profile
     } else if co.opt != bman::OPT_NONE {
@@ -2523,9 +2361,6 @@ fn hotspot_run(
 
     let closed_feats = cf::close(lf);
 
-    // Phase 1: Runtime profiling (native statistical sampling by default, or exact `-fblock-counts`
-    // when `--block-counts` is passed). Runs before static analysis so `fork`/`exec` happens with
-    // no worker pool threads active and compile errors fail fast once.
     let mut prof_text = String::new();
     let mut bin_syms = hotspot::BinSymTable::empty();
     let mut has_rt = false;
@@ -2546,10 +2381,6 @@ fn hotspot_run(
         } else {
             let pid = process::pid().unwrap_or(0);
             let tdir = fs::temp_dir().unwrap_or(String::from_str("/tmp"));
-            // In manifest mode, place the profiled binary inside `<out_dir>/hotspot` (two levels
-            // under the project root, like `build/release/`) so executables that discover sibling
-            // assets relative to their binary (such as `super-c` finding `std/`) work without extra
-            // env vars; always unlink on exit.
             let hs_out_dir = if is_manifest {
                 if bo.out_dir.len() != 0 {
                     String::from_str(bo.out_dir)
@@ -2559,6 +2390,9 @@ fn hotspot_run(
             } else {
                 String::new()
             };
+            // Place manifest hotspot binary two levels under project root (`<out_dir>/hotspot`)
+            // so sibling asset lookup (`std/`) matches `build/release/`; profile before static
+            // analysis so `fork`/`exec` runs with no worker pool threads active.
             let tmp_base = if is_manifest {
                 mkdir_p(&hs_out_dir);
                 format("{}/sc_hotspot_{}.bin", hs_out_dir.as_str(), pid)
@@ -2671,7 +2505,6 @@ fn hotspot_run(
                 return build_rc;
             }
 
-            // Execute profiled binary with either SC_SAMPLE_PROFILE or SC_BLOCK_PROFILE.
             let prev_prof = stdlib::get_env(
                 if use_sampling {
                     "SC_SAMPLE_PROFILE"
@@ -2750,7 +2583,6 @@ fn hotspot_run(
         }
     }
 
-    // Phase 2: Frontend, borrowck, prover, and post-optimization LIR analysis at `eff_profile`.
     loader::set_load_target(co.arch, closed_feats);
     loader::set_load_jobs(jobs);
     let root_dir = loader::dirname_of(&root_file);
@@ -2801,7 +2633,6 @@ fn hotspot_run(
         return 1;
     }
 
-    // Phase 3: Render report.
     let hopts = hotspot::HotspotOpts {
         static_only: static_only,
         include_std: include_std,
@@ -3015,7 +2846,6 @@ fn api_run(
     return 1;
 }
 
-// `super-c lir <file.lir>`: parse, verify, optionally check axioms, optimize, and emit LIR text or object.
 fn run_lir(
     file: str,
     out_path: str,
@@ -3131,59 +2961,56 @@ fn run_lir(
     return 0;
 }
 
-// CLI mode: `super-c <subcommand> <flags|args...>`; the subcommand is always the first argument;
-// a non-keyword first argument means MODE_DEFAULT (the transpile form).
-// Declaration order is bman::subcommand_index order, shifted by one for MODE_DEFAULT.
+// Declaration order MUST match `bman::subcommand_index` shifted by +1 for `MODE_DEFAULT`.
 enum Mode {
-    MODE_DEFAULT, // `super-c <root> --emit-sub=SUB ...`: the transpile form a build engine's `--transpiler` runs
-    MODE_BUILD, // `super-c build [<root.spc>] [-o out]`: emit + link a program (or build.toml)
-    MODE_RELEASE, // `super-c release [<root.spc>] [-o out]`: emit + link a release profile program (or build.toml)
-    MODE_FMT, // `super-c fmt [--check] [<path>...| -]` (no path: the whole project)
-    MODE_LINT, // `super-c lint [--fix] [--const] [--proofs] [<path>...]` (no path: the whole project)
-    MODE_COMMAND, // `super-c command <name>`: run a build.toml [command.NAME]
-    MODE_RUN, // `super-c run [--profile=P]`: build the project, then execute its binary (cargo run)
-    MODE_CLEAN, // `super-c clean [--full]`: sweep the global cache and build.toml outputs, or remove build/
-    MODE_TEST, // `super-c test`: tests/ by convention
-    MODE_BENCH, // `super-c bench`: a generated runner over bench/'s `pub @bench` fns
-    MODE_LSP, // `super-c lsp`: language server over stdio
-    MODE_NEW, // `super-c new <name>`: scaffold a project directory (cargo new)
-    MODE_INIT, // `super-c init`: scaffold a project in the current directory (cargo init)
-    MODE_VENDOR, // `super-c vendor <git-url|dir> [name]`: copy a dependency into vendor/
-    MODE_BINDGEN, // `super-c bindgen <header.h>`: C header -> an `extern "C"` module
-    MODE_TOOL_SERVER, // `super-c tool-server --stdio|--socket=P`: the compiler API's process protocol
-    MODE_UPDATE, // `super-c update`: download the latest release for this host and replace the binary
-    MODE_AUDIT, // `super-c audit [--std] [--json] [<path>...]`: TCB audit report
-    MODE_API, // `super-c api dump|diff ...`: public API snapshot and contract-aware semver diff
-    MODE_HOTSPOT, // `super-c hotspot [<file>] [--static] [--profile-file=P] [--top=N] [--std] [--json] [-- <args>...]`
-    MODE_LIR, // `super-c lir <input.lir> [options]`: verify, optimize, check axioms, and compile LIR
-    MODE_DOC, // `super-c doc [<path>...] [options]`: generate docs site, run doc-tests, or audit/strip comments
+    MODE_DEFAULT,
+    MODE_BUILD,
+    MODE_RELEASE,
+    MODE_FMT,
+    MODE_LINT,
+    MODE_COMMAND,
+    MODE_RUN,
+    MODE_CLEAN,
+    MODE_TEST,
+    MODE_BENCH,
+    MODE_LSP,
+    MODE_NEW,
+    MODE_INIT,
+    MODE_VENDOR,
+    MODE_BINDGEN,
+    MODE_TOOL_SERVER,
+    MODE_UPDATE,
+    MODE_AUDIT,
+    MODE_API,
+    MODE_HOTSPOT,
+    MODE_LIR,
+    MODE_DOC,
 }
 
 const fn subcommand(arg: str) Mode {
     return (bman::subcommand_index(arg) + 1) as Mode;
 }
 
-// Flags accepted by every compiling mode.
 struct CommonOpts {
-    pub(package) ce_steps: u32, // --const-eval-steps=N
-    pub(package) ce_mem: u64, // --const-eval-memory=BYTES[K|M|G]
-    pub(package) target: i32, // --target=windows|macos|linux|ios|android|wasm: @platform gate (default: host)
-    pub(package) arch: i32, // --arch=x86_64|aarch64|wasm32: @arch gate (default: the host's instruction set)
-    pub(package) bootstrap_tags: bool, // --bootstrap-tags: accept unknown @attributes and std intrinsics (build across a new tag)
-    pub(package) lint: bool, // on by default; --no-lint disables (unused vars/params/items, casts, unsafe)
-    pub(package) bad: bool, // malformed argument list: print usage and exit 1
-    pub(package) rejected: String, // the first argument the command does not take, named before the usage
-    pub(package) target_features: String, // --target-feature=+a,-b (repeated flags join in order)
-    pub(package) target_cpu: String, // --target-cpu=L: an x86-64 level before every feature list (the last flag wins)
-    pub(package) simd_width: u32, // --simd-width=256|512 (0: the manifest's)
-    pub(package) simd_dispatch: String, // --simd-dispatch=off|<x86-64 levels> (empty: the manifest's)
-    pub(package) opt: i32, // -O0..-O3, -Os, -Oz over the profile's opt-level (OPT_NONE: the profile's)
-    pub(package) cg_on: u64, // -f<flag>: the code-generation flags (bman::CG_*) set over the profile's
-    pub(package) cg_off: u64, // -fno-<flag>: the ones cleared
-    pub(package) no_trusted_code: Vector<String>, // --no-trusted-code=<pkg> (repeatable)
-    pub(package) forbid_capabilities: Vector<String>, // --forbid-capabilities=<pkg>=cap1,cap2 (repeatable)
-    pub(package) diag_json: bool, // --diagnostics-json[=PATH]
-    pub(package) diag_json_path: String, // empty = stderr, else file path
+    pub(package) ce_steps: u32,
+    pub(package) ce_mem: u64,
+    pub(package) target: i32,
+    pub(package) arch: i32,
+    pub(package) bootstrap_tags: bool,
+    pub(package) lint: bool,
+    pub(package) bad: bool,
+    pub(package) rejected: String,
+    pub(package) target_features: String,
+    pub(package) target_cpu: String,
+    pub(package) simd_width: u32,
+    pub(package) simd_dispatch: String,
+    pub(package) opt: i32,
+    pub(package) cg_on: u64,
+    pub(package) cg_off: u64,
+    pub(package) no_trusted_code: Vector<String>,
+    pub(package) forbid_capabilities: Vector<String>,
+    pub(package) diag_json: bool,
+    pub(package) diag_json_path: String,
 }
 
 extend CommonOpts {
@@ -3213,8 +3040,6 @@ extend CommonOpts {
                 self.bad = true;
             } else {
                 self.target = t;
-                // A system with one usual instruction set picks it; another one keeps the host's, or takes
-                // its first one where the host's is not one of its (a wasm-hosted compiler for Windows).
                 let d = tgt::os(t).isa_default;
                 if d >= 0 {
                     self.arch = d;
@@ -3293,14 +3118,13 @@ extend CommonOpts {
     }
 }
 
-// build.toml engine flags, shared by build/run/test/bench (`clean` takes only --out-dir and --full).
 struct BuildOpts<'a> {
-    pub(package) profile: str<'a>, // --profile=NAME (default: manifest default-profile)
-    pub(package) out_dir: str<'a>, // --out-dir=PATH: override the manifest's out-dir
-    pub(package) sysroot: str<'a>, // --sysroot=DIR: the target's C library tree (default: discovered)
-    pub(package) jobs: u32, // --jobs=N (0 = manifest / core count)
-    pub(package) bin_sel: str<'a>, // --bin=NAME: build/run only that binary target
-    pub(package) lib_sel: bool, // --lib: build only the [lib] target
+    pub(package) profile: str<'a>,
+    pub(package) out_dir: str<'a>,
+    pub(package) sysroot: str<'a>,
+    pub(package) jobs: u32,
+    pub(package) bin_sel: str<'a>,
+    pub(package) lib_sel: bool,
 }
 
 extend<'a> BuildOpts<'a> {
@@ -3333,15 +3157,12 @@ fn canon_cwd() String {
     return fs::realpath(".").unwrap_or(String::from_str("."));
 }
 
-// Cargo-style manifest discovery: when the cwd has no build.toml, walk toward the filesystem root and
-// chdir to the nearest directory that has one. A miss changes nothing: the caller reports it.
 fn chdir_to_manifest() {
     if let Some(dir) = nearest_manifest() {
         let _ = process::set_current_dir(&dir);
     }
 }
 
-// The nearest directory at or above the cwd that holds a build.toml ("." for the cwd), or None.
 fn nearest_manifest() Option<String> {
     let probe = stdio::fopen("build.toml", "rb");
     if probe != null {
@@ -3357,7 +3178,6 @@ fn nearest_manifest() Option<String> {
         if end <= 1 {
             break;
         }
-        // Drop the trailing '/'.
         end = end - 1;
         let dir = String::from_str(cwd.as_str().slice(0, end));
         let mut man = dir.clone();
@@ -3371,7 +3191,6 @@ fn nearest_manifest() Option<String> {
     return None;
 }
 
-// The command-line usage, written to `out`.
 fn print_usage(out: *mut stdio::FILE) {
     unsafe stdio::fputs(
         M"(super-c — a systems language that compiles to native code and to readable C
@@ -3487,9 +3306,8 @@ OPTIONS:
     );
 }
 
-/// What a compiler built with a project's analyzers (`[tools]` in build.toml) runs after `super-c lint` of the
-/// whole project: the analyzers over the project in the working directory, given the std directory; the
-/// exit status (0: no finding).
+/// Hook invoked by project tool-compilers (`[tools]` in `build.toml`) after whole-project lint.
+/// Receives `std_dir` and returns 0 when all custom analyzers report no findings.
 pub(package) type LintTools = fn(str) i32;
 
 fn main(argv: Vector<str>) i32 {
@@ -3511,58 +3329,57 @@ fn main(argv: Vector<str>) i32 {
     return rc;
 }
 
-/// The compiler's command line `argv`, with the analyzers `tools` a project's tool compiler adds.
+/// Execute the Super-C CLI for `argv` with optional `[tools]` analyzer callback; returns exit code.
 pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
     unsafe shim::sc_trace_install();
     let argc = argv.len();
     if argc > 0 {
-        // Each element views its NUL-terminated argv string, which lives as long as the process.
         unsafe shim::sc_set_argv0(argv[0].ptr() as *const char);
     }
     let mut file = "";
-    let mut out_bin = ""; // set by the `build` subcommand (via -o, or defaulted)
-    let mut proj_dir = ""; // `build <dir>`, `release <dir>`: the project of that directory
-    let mut out_abs = String::new(); // a relative -o of `build <dir>`, from the caller's directory
-    let mut opt_report = ""; // build/release: --opt-report[=PATH] (`"-"`: stderr)
+    let mut out_bin = "";
+    let mut proj_dir = "";
+    let mut out_abs = String::new();
+    let mut opt_report = "";
     let mut opt_report_abs = String::new();
     let opt_report_env = stdlib::get_env("SC_OPT_REPORT").unwrap_or(String::new());
-    let mut layout_report = ""; // build/release: --layout-report[=PATH] (`"-"`: stderr)
+    let mut layout_report = "";
     let mut layout_report_abs = String::new();
     let layout_report_env = stdlib::get_env("SC_LAYOUT_REPORT").unwrap_or(String::new());
-    let mut emit_dts = ""; // build/release: --emit-dts[=PATH] (`"*"`: beside artifact, `"-"`: stdout)
+    let mut emit_dts = "";
     let mut emit_dts_abs = String::new();
-    let mut bg_link = ""; // bindgen: --link=NAME, the library the bindings need on the link line
-    let mut bg_header = ""; // bindgen: --header=SPELLING, how the emitted module #includes it
-    let mut bg_incs = Vector::<String>::new(); // bindgen: -I search paths
-    let mut bg_from = Vector::<String>::new(); // bindgen: --from=, extra origin headers to accept
-    let mut bg_cflags = Vector::<String>::new(); // bindgen: --cflag=, applied to the target's C environment
-    let mut bg_sysroot = ""; // bindgen: --sysroot=DIR, the target's C library tree (empty: discover it)
-    let mut ts = pr::Launch { grantable: pr::CAP_ALL, max_frame: 64 << 20, max_workspaces: 8 }; // tool-server: what the launcher allows
-    let mut ts_socket = ""; // tool-server: --socket=PATH, else --stdio
-    let mut ts_stdio = false; // tool-server: --stdio
-    let mut vendor_name = ""; // vendor: optional name override for vendor/<name>
-    let mut vendor_dir = "."; // vendor: --dir=, the project root vendored into
-    let mut vendor_ref = ""; // vendor: --ref=, the branch, tag or commit pinned for a git source
-    let mut vendor_force = false; // vendor: --force, replace an existing vendor/<name>
-    let mut update_check = false; // update: --check, check latest release tag without replacing binary
-    let mut clean_full = false; // clean: --full, remove the out-dir and emitted trees instead of sweeping
-    let mut transpiler = ""; // build/release: --transpiler=CMD, the command that runs the transpile step
-    let mut emit_c = false; // build/release: --emit-c, write the program's C and nothing more
-    let mut emit_sub = ""; // transpile form: --emit-sub=SUB, the tree an engine's --transpiler writes
-    let mut manifest_dir = ""; // transpile form: --manifest-dir=DIR, the project directory
-    let mut emit_id: u64 = 0; // transpile form: --emit-id=N, the identity its emit stamp records
+    let mut bg_link = "";
+    let mut bg_header = "";
+    let mut bg_incs = Vector::<String>::new();
+    let mut bg_from = Vector::<String>::new();
+    let mut bg_cflags = Vector::<String>::new();
+    let mut bg_sysroot = "";
+    let mut ts = pr::Launch { grantable: pr::CAP_ALL, max_frame: 64 << 20, max_workspaces: 8 };
+    let mut ts_socket = "";
+    let mut ts_stdio = false;
+    let mut vendor_name = "";
+    let mut vendor_dir = ".";
+    let mut vendor_ref = "";
+    let mut vendor_force = false;
+    let mut update_check = false;
+    let mut clean_full = false;
+    let mut transpiler = "";
+    let mut emit_c = false;
+    let mut emit_sub = "";
+    let mut manifest_dir = "";
+    let mut emit_id: u64 = 0;
 
     let mode = if argc > 1 {
         subcommand(argv[1])
     } else {
         Mode::MODE_DEFAULT
     };
-    let mut fmt_check = false; // fmt --check: report unformatted files, write nothing
-    let mut fmt_simplify = false; // fmt -s: remove the turbofish lists and annotations bodies do not need
-    let mut lint_fix = false; // lint --fix: apply machine fixes, re-lint to fixpoint
-    let mut lint_sc = false; // lint --const: warn on functions the deep CTFE scan proves always evaluable
-    let mut lint_proofs = false; // lint --proofs: prove the contracts and warn on the costly proofs
-    let mut lint_docs = false; // lint --docs: enforce doc comments, module headers, and intra-doc links
+    let mut fmt_check = false;
+    let mut fmt_simplify = false;
+    let mut lint_fix = false;
+    let mut lint_sc = false;
+    let mut lint_proofs = false;
+    let mut lint_docs = false;
     let mut doc_out: str = "";
     let mut doc_name: str = "";
     let mut doc_std = false;
@@ -3577,38 +3394,38 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
     let mut doc_write = false;
     let mut doc_keep_triple = false;
     let mut doc_keep_header = false;
-    let mut audit_std = false; // audit --std: include std and ffi entries in listing
-    let mut audit_json = false; // audit --json: structured JSON output
-    let mut api_sub: str = ""; // api dump | diff
+    let mut audit_std = false;
+    let mut audit_json = false;
+    let mut api_sub: str = "";
     let mut api_arg1: str = "";
     let mut api_arg2: str = "";
     let mut api_out: str = "";
     let mut api_json = false;
     let mut api_fail_breaking = false;
-    let mut hotspot_static = false; // hotspot --static: static analysis only (no live run)
-    let mut hotspot_block_counts = false; // hotspot --block-counts: exact Core IR block counters
-    let mut hotspot_sample_flag = false; // hotspot --sample[=HZ]: explicit statistical CPU sampling
+    let mut hotspot_static = false;
+    let mut hotspot_block_counts = false;
+    let mut hotspot_sample_flag = false;
     let mut hotspot_sample_hz: u64 = 999;
-    let mut hotspot_std = false; // hotspot --std: include std/ffi functions in report
-    let mut hotspot_cold = false; // hotspot --cold: include 0-sample/cold suggestions in live mode
-    let mut hotspot_json = false; // hotspot --json: structured JSON output
-    let mut hotspot_suggest = false; // hotspot --suggest: print only complexity-lowering rewrite suggestions
-    let mut hotspot_verbose = false; // hotspot --verbose: print full polynomials and all call edges
-    let mut hotspot_sort: u8 = hotspot::SORT_SELF; // hotspot --sort=self|incl|calls
-    let mut hotspot_top: usize = 25; // hotspot --top=N (0 = all)
+    let mut hotspot_std = false;
+    let mut hotspot_cold = false;
+    let mut hotspot_json = false;
+    let mut hotspot_suggest = false;
+    let mut hotspot_verbose = false;
+    let mut hotspot_sort: u8 = hotspot::SORT_SELF;
+    let mut hotspot_top: usize = 25;
     let mut hotspot_top_explicit = false;
-    let mut hotspot_out: str = ""; // hotspot -o <path>: write report to file
-    let mut hotspot_prof: str = ""; // hotspot --profile-file=PATH: read existing SC_BLOCK_PROFILE
-    let mut hotspot_args = Vector::<String>::new(); // hotspot -- <args>... forwarded to binary
-    let mut lir_emit_lir = false; // lir --emit-lir: write LIR text instead of compiling to an object
-    let mut lir_verify_only = false; // lir --verify-only: parse and verify only
-    let mut lir_check_axioms = false; // lir --check-axioms: lower axioms to runtime traps
-    let mut lir_whole_program = false; // lir --whole-program: internalize, prune, and merge functions
-    let mut lir_pic = false; // lir --pic: emit position-independent code
-    let mut bench_norun = false; // bench --no-run: build the bench binary only
-    let mut bench_filter: str = ""; // bench --filter=S: build and run only benchmarks whose name contains S
-    let mut bench_against: str = ""; // bench --against=FILE: compare results against a baseline JSON/JSONL file
-    let mut extra = Vector::<usize>::new(); // argv indices of extra `fmt`/`lint` paths
+    let mut hotspot_out: str = "";
+    let mut hotspot_prof: str = "";
+    let mut hotspot_args = Vector::<String>::new();
+    let mut lir_emit_lir = false;
+    let mut lir_verify_only = false;
+    let mut lir_check_axioms = false;
+    let mut lir_whole_program = false;
+    let mut lir_pic = false;
+    let mut bench_norun = false;
+    let mut bench_filter: str = "";
+    let mut bench_against: str = "";
+    let mut extra = Vector::<usize>::new();
     let mut topts = TestOpts {
         enabled: false,
         jobs: 0,
@@ -3666,7 +3483,6 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
                 }
                 i = i + 1;
             }
-            // The transpile form's own flags are meaningless without it.
             if emit_sub.len() == 0 && (manifest_dir.len() != 0 || emit_id != 0 || bo.profile.len() != 0 || bo.out_dir.len() != 0 || emit_c) {
                 co.bad = true;
             }
@@ -3705,8 +3521,6 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
                 }
                 i = i + 1;
             }
-            // The transpiler replaces the manifest engine's frontend: a bare build has no engine. The C tree
-            // links nothing.
             if transpiler.len() != 0 && file.len() != 0 || emit_c && (out_bin.len() != 0 || bo.lib_sel || bo.bin_sel.len() != 0) {
                 co.bad = true;
             }
@@ -3740,7 +3554,6 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
                 } else if file.len() == 0 {
                     file = arg;
                 } else {
-                    // Any number of paths.
                     extra.push(i);
                 }
                 i = i + 1;
@@ -3764,7 +3577,6 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
                 } else if file.len() == 0 {
                     file = arg;
                 } else {
-                    // Any number of paths.
                     extra.push(i);
                 }
                 i = i + 1;
@@ -3775,7 +3587,6 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
                 let arg = argv[i];
                 let common = co.common_flag(arg);
                 if common || bo.build_flag(&mut co, arg) {} else if file.len() == 0 && !arg.starts_with("--") {
-                    // The build.toml command name.
                     file = arg;
                 } else {
                     co.reject(arg);
@@ -3783,7 +3594,6 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
                 i = i + 1;
             }
             if file.len() == 0 {
-                // `command` needs a command name.
                 co.bad = true;
             }
         },
@@ -3792,7 +3602,6 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
                 let arg = argv[i];
                 let common = co.common_flag(arg);
                 if common || bo.build_flag(&mut co, arg) {} else {
-                    // `run` takes only build flags; the binary is the manifest's `bin`.
                     co.reject(arg);
                 }
                 i = i + 1;
@@ -3817,7 +3626,6 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
                 if !parse_test_flag(arg, &mut topts, &mut co.bad) {
                     let common = co.common_flag(arg);
                     if common || bo.build_flag(&mut co, arg) {} else if !arg.starts_with("-") && file.len() == 0 {
-                        // A file's own @test functions instead of the project's suite.
                         file = arg;
                     } else {
                         co.reject(arg);
@@ -3849,9 +3657,7 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
         },
         MODE_LSP => {
             while i < argc {
-                if argv[i] == "--capabilities" || argv[i] == "--version" {
-                    // Handled at dispatch: print the capability/version JSON and exit.
-                } else if !co.common_flag(argv[i]) {
+                if argv[i] == "--capabilities" || argv[i] == "--version" {} else if !co.common_flag(argv[i]) {
                     co.reject(argv[i]);
                 }
                 i = i + 1;
@@ -3860,7 +3666,6 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
         MODE_NEW => {
             while i < argc {
                 if !argv[i].starts_with("--") && file.len() == 0 {
-                    // The project name.
                     file = argv[i];
                 } else {
                     co.reject(argv[i]);
@@ -3868,13 +3673,11 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
                 i = i + 1;
             }
             if file.len() == 0 {
-                // `new` needs a project name.
                 co.bad = true;
             }
         },
         MODE_INIT => {
             if i < argc {
-                // `init` scaffolds the current directory, no arguments.
                 co.reject(argv[i]);
             }
         },
@@ -3899,7 +3702,6 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
                 } else if arg == "--force" {
                     vendor_force = true;
                 } else if !arg.starts_with("--") && file.len() == 0 {
-                    // The source: a git url or a local directory.
                     file = arg;
                 } else if !arg.starts_with("--") && vendor_name.len() == 0 {
                     vendor_name = arg;
@@ -3909,7 +3711,6 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
                 i = i + 1;
             }
             if file.len() == 0 {
-                // `vendor` needs a source.
                 co.bad = true;
             }
         },
@@ -3950,7 +3751,6 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
                 }
                 i = i + 1;
             }
-            // Exactly one transport.
             co.bad = co.bad || ts_stdio == (ts_socket.len() != 0);
         },
         MODE_BINDGEN => {
@@ -3979,7 +3779,6 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
                 } else if arg.starts_with("--target=") || arg.starts_with("--arch=") {
                     let _ = co.common_flag(arg);
                 } else if !arg.starts_with("-") {
-                    // Like fmt/lint: the first path lands in `file`, the rest in `extra`.
                     if file.len() == 0 {
                         file = arg;
                     } else {
@@ -3991,7 +3790,6 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
                 i = i + 1;
             }
             if file.len() == 0 {
-                // `bindgen` needs a header or a directory.
                 co.bad = true;
             }
         },
@@ -4213,7 +4011,6 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
     if !topts.enabled && (topts.jobs != 0 || topts.no_fork || topts.filter != null || topts.shards != 0 || topts.durations != null || topts.record) {
         co.bad = true;
     }
-    // `--help` or `-h`, before `--`: the usage on stdout, and success.
     for k in 1..argc {
         if argv[k] == "--" {
             break;
@@ -4223,7 +4020,6 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
             return 0;
         }
     }
-    // `super-c test` records into its suite's `durations.tsv`; a script has no suite directory to hold one.
     if mode == Mode::MODE_TEST && file.len() != 0 && topts.record && topts.record_to == null && topts.durations == null {
         eprintln(
             "error: a script's --test-record-durations needs a file: --test-record-durations=F or --test-durations=F",
@@ -4263,8 +4059,6 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
         }
         diag::enable_json(&co.diag_json_path);
     }
-    // `build <dir>` and `release <dir>`: the project of that directory, as from inside it; a relative -o
-    // still names a path from here.
     if proj_dir.len() != 0 {
         if out_bin.len() != 0 && !path::is_absolute(out_bin) {
             out_abs = canon_cwd();
@@ -4277,14 +4071,10 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
             return 1;
         }
     }
-    // `build` with a .spc root is the direct emit+link mode; without one it reads build.toml.
     let manifest_mode = (mode == Mode::MODE_BUILD || mode == Mode::MODE_RELEASE) && file.len() == 0 || mode == Mode::MODE_COMMAND || mode == Mode::MODE_RUN || mode == Mode::MODE_CLEAN || mode == Mode::MODE_TEST && file.len() == 0 || mode == Mode::MODE_BENCH;
-    // Cargo-style manifest discovery: a manifest command run from a subdirectory walks up to the
-    // nearest build.toml and works from there.
     if manifest_mode {
         chdir_to_manifest();
     }
-    // Only a root without a command is not the transpile form.
     if mode == Mode::MODE_DEFAULT && emit_sub.len() == 0 && file.len() != 0 && !co.bad {
         eprintln(
             "error: '{}' needs a command: `super-c build {}` builds it (`--emit-c`: its C tree), `super-c test {}` runs its @test functions",
@@ -4294,8 +4084,6 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
         );
         return 1;
     }
-    // Only the transpile form needs a path of its own: every other mode either reads build.toml, takes an
-    // optional file, needs no input at all (lsp), or discovers the project itself (fmt/lint).
     if co.bad || file.len() == 0 && mode == Mode::MODE_DEFAULT {
         if co.rejected.len() != 0 {
             eprintln("error: unexpected argument '{}'", co.rejected);
@@ -4303,23 +4091,19 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
         print_usage(stdio::stderr());
         return 1;
     }
-    // resolve "0 = core count" HERE: the p.jobs != 1 frontier gates need a real number, and a
-    // single-threaded host (wasm) must resolve to the serial path.
+    // Resolve `jobs == 0` here before parallel frontier gates; WASI has no processes or threads
+    // and runs serially without a jobserver.
     let jobs_wanted = if bo.jobs != 0 {
         bo.jobs
     } else {
         bsys::cpu_count()
     };
-    // Waiting test parents transfer their slots to nested compilers. One process-tree slot per core keeps
-    // independent tests parallel while nested compilers run serially instead of competing for the same cores.
-    // WASI has no processes or OS threads, so no jobserver and always run serially.
     let jobs = if PLATFORM == Platform::Wasm {
         1u32
     } else {
         unsafe shim::sc_jobserver_init(jobs_wanted as i32);
         (unsafe shim::sc_jobserver_claim(jobs_wanted as i32)) as u32
     };
-    // Fmt/lint take any number of paths; with none, the project discovers itself.
     let mut paths = Vector::<String>::new();
     if mode == Mode::MODE_FMT || mode == Mode::MODE_LINT || mode == Mode::MODE_AUDIT || mode == Mode::MODE_DOC {
         if file.len() == 0 {
@@ -4336,7 +4120,6 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
             eprintln("new: '{}' already exists", file);
             return 1;
         }
-        // The project is named after the directory's last component: `new apps/demo` builds `demo`.
         let mut e = file.len();
         while e > 0 && file[e - 1] == b'/' {
             e = e - 1;
@@ -4383,7 +4166,6 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
         "super-c".ptr() as *const char
     };
     let std_dir = exe_std_dir(arg0);
-    // `--target-cpu` names a level of the build's instruction set.
     let mut cerr = String::new();
     let mut cpu_set = tgt::baseline(co.target, co.arch);
     if !cf::level(&co.target_cpu, co.arch, true, &mut cpu_set, &mut cerr) {
@@ -4411,7 +4193,6 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
     if mode == Mode::MODE_LINT {
         let whole = file.len() == 0;
         if whole && tools.is_none() && has_manifest(".") && stdlib::getenv("SC_TOOLS_RUN") == null {
-            // A project with analyzers lints through its tool compiler, which runs them after.
             let tmo = bman::load("build.toml", co.bootstrap_tags);
             if tmo.is_none() {
                 return 1;
@@ -4534,7 +4315,6 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
         );
     }
     if emit_sub.len() != 0 {
-        // The transpile form works from the project directory, as the engine that runs it does.
         if manifest_dir.len() != 0 {
             if process::set_current_dir(manifest_dir).is_err() {
                 eprintln("error: cannot enter '{}'", manifest_dir);
@@ -4593,8 +4373,6 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
         return tsrv::run_socket(ts, ts_socket);
     }
     if mode == Mode::MODE_LSP {
-        // `super-c lsp --capabilities`: print the advertised capability JSON and exit (machine-
-        // readable; editors and tests read it without a protocol session).
         for i in 2..argv.len() {
             if argv[i] == "--capabilities" {
                 let caps = lsp_srv::capabilities_with(true, true, true);
@@ -4614,7 +4392,6 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
         let mut rc = 1;
         if !mo.is_none() {
             let mut man = mo.unwrap();
-            // --arch= (else the host) is the axis `@arch` gates on.
             man.arch = co.arch;
             man.target = co.target;
             man.override_profiles(co.opt, co.cg_on, co.cg_off);
@@ -4633,7 +4410,6 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
             let cx = bsys::BuildCtx {
                 jobs: jobs,
                 std_dir: std_dir.as_str(),
-                // CLI --const-eval-* wins; else the manifest's value; else (0) the engine default.
                 ce_steps: if co.ce_steps != 0 {
                     co.ce_steps
                 } else {
@@ -4661,7 +4437,6 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
             }
             let hooked = mode == Mode::MODE_BUILD || mode == Mode::MODE_RELEASE || mode == Mode::MODE_RUN;
             if hooked && man.hooks.len() != 0 && stdlib::getenv("SC_TOOLS_RUN") == null {
-                // A project with hooks builds through its tool compiler, which runs them.
                 rc = bsys::manifest_tools(&man, &argv, &cx);
             } else if mode == Mode::MODE_CLEAN {
                 rc = bsys::manifest_clean(&man, clean_full);
@@ -4673,7 +4448,6 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
             } else if mode == Mode::MODE_COMMAND {
                 rc = bsys::manifest_run(&man, file, bo.profile, &cx);
             } else if mode == Mode::MODE_RUN {
-                // Cargo run: build the manifest binary and exec it.
                 rc = bsys::manifest_run_bin(&man, bo.profile, out_bin, bo.bin_sel, &cx);
             } else if emit_c {
                 rc = bsys::manifest_emit_c(&man, bo.profile, &cx);
@@ -4688,16 +4462,12 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
         }
         return rc;
     }
-    // No manifest here, so the profile the CLI asked for has to be resolved from the built-ins: without
-    // this a `super-c release foo.spc` linked with no -O at all while reporting success.
-    // A script build has no manifest: the baseline of the instruction set and the command line's list.
     let mut feats = cpu_set;
     let mut ferr = String::new();
     if !cf::apply(&co.target_features, co.target, co.arch, true, &mut feats, &mut ferr) {
         eprintln("error: {}", ferr.as_str());
         return 1;
     }
-    // The target selectors and the engine's own steps act on build.toml's targets; a file has none.
     if bo.bin_sel.len() != 0 || bo.lib_sel || transpiler.len() != 0 {
         eprintln("error: --bin, --lib and --transpiler need build.toml; '{}' builds alone", file);
         return 1;

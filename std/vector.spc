@@ -1,24 +1,21 @@
-// Vector<T, A = Global>: a growable, heap-backed contiguous array, monomorphized per (element type,
-// allocator). The backing store is sized in bytes with `sizeof(T)`, aligned with `alignof(T)`, and obtained
-// through allocator `A` (stored in the vector; zero bytes when it is the zero-sized `Global`). Peek accessors
-// borrow the element (`at` -> `&T`, bounds-checked `get`/`first`/`last`/`find` -> `Option<&T>`); `set`
-// panics out of range and frees the replaced element. Auto-`Free` (deep-frees every element and the buffer
-// at scope exit). `new()`/`with_capacity()` use a default-constructed allocator; pass a stateful arena/pool with
-// `new_in`/`with_capacity_in`, or pick a non-default zero-sized allocator with a turbofish:
-// `Vector::<T, MyAlloc>::new()`.
-//
-// Complexity: push is amortized O(1) (the capacity doubles, so n pushes move O(n) elements); pop, at, get,
-// set, swap and swap_remove are O(1); insert and remove are O(n - index); truncate, clear and retain are
-// O(n). The sequence algorithms run on `as_mut_slice()` (std/slice.spc states their bounds). Invalidation:
-// any growth (push, insert, reserve) may move the buffer, so it ends every element borrow, view and
-// iterator, which the borrow checker enforces; raw pointers from `as_ptr` are not tracked. Iteration is in
-// index order, double-ended, with an exact size. Thread safety: no internal synchronization; a Vector is
-// Send / Sync when its elements and allocator are.
-
+// Growable heap-allocated contiguous array `Vector<T, A = Global>` and its iterator `VecIter`.
+// Geometric doubling gives amortized O(1) `push`; elements and backing storage deep-free on drop
+// via `Free`. Reallocating mutations invalidate borrowed views and raw pointers (`as_ptr`).
+// Zero-sized `T` elements use an aligned dangling sentinel and perform no heap allocations.
 import std::spec::seq as *;
 
-/// A growable heap array of T through allocator A; capacity grows geometrically, elements are freed
-/// with the vector.
+/// Growable contiguous heap array of `T` backed by allocator `A`.
+///
+/// ```superc
+/// let mut v = Vector::<i32>::new();
+/// v.push(3);
+/// v.push(1);
+/// v.push(2);
+/// v.sort();
+/// assert_eq(v.len(), 3);
+/// assert_eq(v[0], 1);
+/// assert_eq(v.pop().unwrap(), 3);
+/// ```
 pub struct Vector<T, A: Allocator = Global>
     invariant self.len <= self.cap && block(self.ptr).len() == self.cap as int && self.cap as int <= Vector::<T, A>::max_len() && (sizeof(T) != 0 || self.cap == 0 || self.cap == usize::MAX)
     invariant self.cap == 0 && self.ptr == null || self.cap != 0 && (sizeof(T) == 0 || A::owns(
@@ -28,22 +25,20 @@ pub struct Vector<T, A: Allocator = Global>
     ))
 {
     @owned
-    ptr: *mut T, // owned storage; null while cap == 0 (private)
-    len: usize, // elements in use (private)
-    cap: usize, // elements allocated (private)
-    alloc: A, // the allocator the buffer was obtained through (private; zero-sized for Global)
+    ptr: *mut T,
+    len: usize,
+    cap: usize,
+    alloc: A,
 }
 
-// A Vector owns its elements, so it is Send / Sync when its elements and allocator are (the owned buffer
-// pointer would otherwise make it structurally neither).
+// Safety: all-zero `Vector` is empty (`ptr == null, len == 0, cap == 0`), and `Vector` uniquely owns its elements and allocator.
 unsafe extend<T, A: Allocator> Vector<T, A> as Zeroable {}
 unsafe extend<T: Send, A: Allocator + Send> Vector<T, A> as Send {}
 
 unsafe extend<T: Sync, A: Allocator + Sync> Vector<T, A> as Sync {}
 
 extend<T, A: Allocator> Vector<T, A> {
-    /// The most elements a vector holds: as many as keep its block's byte size at most `isize::MAX`,
-    /// `usize::MAX` zero-sized ones.
+    /// Prover constant giving the maximum element count representable in one allocation (`isize::MAX / sizeof(T)`, or `usize::MAX` for ZSTs).
     pub spec fn max_len() int {
         return if sizeof(T) == 0 {
             usize::MAX as int
@@ -52,7 +47,6 @@ extend<T, A: Allocator> Vector<T, A> {
         };
     }
 
-    // The byte size of `n` elements, for `n` at most `max_len`: the size each allocator call states.
     const fn bytes(n: usize) usize
         requires n as int <= Vector::<T, A>::max_len()
         ensures |r| r as int == n as int * sizeof(T) as int && r as int <= isize::MAX as int
@@ -62,27 +56,28 @@ extend<T, A: Allocator> Vector<T, A> {
 }
 
 extend<T, A: Allocator> Vector<T, A> {
-    /// Its elements in order: `v[i]` is `v.view()[i]`, `v.len()` its length.
+    /// Prover model of the vector's live elements as a mathematical sequence.
     pub spec fn view(self: &Vector<T, A>) Seq<T> {
         return block(self.ptr).take(self.len as int);
     }
 
-    /// Empty vector backed by an explicit allocator value (a stateful arena/pool handle, or a zero-sized tag).
+    /// Create an empty vector using explicit allocator `alloc` without allocating.
     pub const fn new_in(alloc: A) Vector<T, A>
         ensures |r| r.view() == Seq::<T>::empty()
     {
         return Vector::<T, A> { ptr: null, len: 0, cap: 0, alloc: alloc };
     }
 
-    /// Pre-allocates room for `cap` elements through an explicit allocator (no allocation when cap == 0).
+    /// Create an empty vector with pre-allocated capacity for `cap` elements using `alloc`.
+    ///
+    /// Panics: `cap` overflows maximum byte capacity or allocation fails.
     pub const fn with_capacity_in(alloc: A, cap: usize) Vector<T, A>
         panics if cap as int > Vector::<T, A>::max_len()
         ensures |r| r.view() == Seq::<T>::empty()
     {
         let mut v = Vector::<T, A> { ptr: null, len: 0, cap: 0, alloc: alloc };
         if sizeof(T) == 0 {
-            // Zero-sized elements occupy no bytes: an aligned sentinel and unbounded logical
-            // capacity, with no allocator call (the branch folds away per instantiation).
+            // Zero-sized elements need no allocation; use an aligned sentinel and maximum logical capacity.
             v.ptr = dangling::<T>();
             v.cap = ~(0 as usize);
             return v;
@@ -97,21 +92,23 @@ extend<T, A: Allocator> Vector<T, A> {
         return v;
     }
 
-    /// Elements the current allocation can hold without growing.
+    /// Return the number of elements the vector can hold without reallocating.
     pub const fn capacity(self: &Vector<T, A>) usize
         ensures |r| r as int >= self.view().len()
     {
         return self.cap;
     }
 
-    /// True when no element is stored.
+    /// Return true if the vector contains no elements.
     pub const fn is_empty(self: &Vector<T, A>) bool
         ensures |r| r == (self.view().len() == 0)
     {
         return self.len == 0;
     }
 
-    /// Guarantees room for `additional` more elements, growing by doubling (amortised O(1) append).
+    /// Reserve capacity for at least `additional` more elements, growing geometrically.
+    ///
+    /// Panics: new capacity exceeds `isize::MAX` bytes or allocation fails.
     pub const fn reserve(self: &mut Vector<T, A>, additional: usize)
         panics if self.view().len() + additional as int > Vector::<T, A>::max_len()
         ensures self.view() == old(self.view())
@@ -125,21 +122,17 @@ extend<T, A: Allocator> Vector<T, A> {
             }
             return;
         }
-        // `cap - len` cannot wrap, where `len + additional` could. The growth stays out of line where the
-        // capacity is unknown (a rare block takes no copy bigger than its call).
         if unlikely(additional > self.cap - self.len) {
             self.grow_for(additional);
         }
     }
 
-    // The growth path of `reserve`.
     const fn grow_for(self: &mut Vector<T, A>, additional: usize)
         requires sizeof(T) != 0 && additional as int > self.cap as int - self.len as int
         panics if self.len as int + additional as int > Vector::<T, A>::max_len()
         ensures self.view() == old(self.view())
         ensures self.len == old(self.len) && self.cap as int >= self.len as int + additional as int
     {
-        // The most elements whose byte size fits an isize.
         let max_cap = isize::MAX as usize / sizeof(T);
         if additional > max_cap - self.len {
             panic("Vector: capacity overflow");
@@ -162,7 +155,9 @@ extend<T, A: Allocator> Vector<T, A> {
         self.grow_to(new_cap);
     }
 
-    /// Like `reserve`, but grow to exactly `len + additional` elements (no doubling slack).
+    /// Reserve capacity for exactly `additional` more elements without doubling slack.
+    ///
+    /// Panics: new capacity exceeds `isize::MAX` bytes or allocation fails.
     pub const fn reserve_exact(self: &mut Vector<T, A>, additional: usize)
         panics if self.view().len() + additional as int > Vector::<T, A>::max_len()
         ensures self.view() == old(self.view())
@@ -177,7 +172,6 @@ extend<T, A: Allocator> Vector<T, A> {
         self.grow_to(self.len + additional);
     }
 
-    // Reallocate to `new_cap` elements, at least the length (nonzero-sized `T`).
     const fn grow_to(self: &mut Vector<T, A>, new_cap: usize)
         requires sizeof(T) != 0 && new_cap > self.cap && new_cap as int <= Vector::<T, A>::max_len()
         ensures self.view() == old(self.view())
@@ -193,7 +187,7 @@ extend<T, A: Allocator> Vector<T, A> {
         self.cap = new_cap;
     }
 
-    /// Free unused capacity in place via `realloc` (or `dealloc` when empty).
+    /// Shrink allocated capacity to match the current length (deallocating completely if empty).
     pub const fn shrink_to_fit(self: &mut Vector<T, A>)
         ensures self.view() == old(self.view())
     {
@@ -218,13 +212,14 @@ extend<T, A: Allocator> Vector<T, A> {
         self.cap = self.len;
     }
 
-    /// Appends `value`, taking ownership of it; amortised O(1).
+    /// Append `value` to the end of the vector, growing capacity if necessary.
+    ///
+    /// Panics: capacity overflows or allocation fails.
+    /// Complexity: amortized O(1).
     pub const fn push(self: &mut Vector<T, A>, value: T)
         panics if self.view().len() + 1 > Vector::<T, A>::max_len()
         ensures self.view() == old(self.view()).push(value)
     {
-        // Only a full vector grows (a zero-sized `T`'s first push sets the capacity to the maximum, so
-        // `reserve` then sees only the length overflow). The growth keeps the length: read once.
         let n = self.len;
         if unlikely(n == self.cap) {
             self.reserve(1);
@@ -236,7 +231,7 @@ extend<T, A: Allocator> Vector<T, A> {
         push_view(v0, b1, n as int, self.len as int, value);
     }
 
-    /// Removes and returns the last element, moving ownership to the caller (`None` when empty).
+    /// Remove and return the last element, or [`None`] if empty.
     @inline
     pub const fn pop(self: &mut Vector<T, A>) Option<T>
         ensures |r| old(self.view()).len() == 0 ==> r == Option::<T>::None
@@ -252,7 +247,9 @@ extend<T, A: Allocator> Vector<T, A> {
         return Some(unsafe self.ptr[self.len]);
     }
 
-    /// Bounds-checked element access: panics when `index >= len`. Borrows the element in place.
+    /// Borrow the element at `index`.
+    ///
+    /// Panics: `index >= len`.
     pub const fn at(self: &Vector<T, A>, index: usize) &T
         panics if index as int >= self.view().len()
     {
@@ -262,13 +259,14 @@ extend<T, A: Allocator> Vector<T, A> {
         return &unsafe self.ptr[index];
     }
 
-    /// Unchecked element access: the caller PROVES `index < len` (hot loops with an established
-    /// bound). Out of range is undefined behavior, hence `unsafe`.
+    /// Borrow the element at `index` without bounds checking.
+    ///
+    /// Safety: caller must ensure `index < len`.
     pub unsafe const fn get_unsafe(self: &Vector<T, A>, index: usize) &T {
         return &self.ptr[index];
     }
 
-    /// Bounds-checked element access: borrows the element (`&T`) so the Vector keeps sole ownership.
+    /// Borrow the element at `index`, or return [`None`] if out of bounds.
     pub const fn get(self: &Vector<T, A>, index: usize) Option<&T>
         ensures |r| r.is_some() == index as int < self.view().len()
     {
@@ -278,7 +276,9 @@ extend<T, A: Allocator> Vector<T, A> {
         return Some(&unsafe self.ptr[index]);
     }
 
-    /// Panics when `index >= len`. Takes ownership of `value`, then frees the replaced element.
+    /// Replace the element at `index` with `value`, freeing the replaced element.
+    ///
+    /// Panics: `index >= len`.
     pub const fn set(self: &mut Vector<T, A>, index: usize, value: T)
         panics if index as int >= self.view().len()
         ensures self.view() == old(self.view()).update(index as int, value)
@@ -286,19 +286,19 @@ extend<T, A: Allocator> Vector<T, A> {
         if index >= self.len {
             panic("Vector::set: index out of bounds");
         }
-        // The vector owns `value` before the old element's `free` runs, which may panic.
+        // Store `value` before `_replaced` drops so a panicking drop cannot leave an uninitialized slot.
         let _replaced = unsafe self.ptr[index];
         unsafe self.ptr[index] = value;
     }
 
-    /// The first element, None when empty.
+    /// Borrow the first element, or return [`None`] if empty.
     pub const fn first(self: &Vector<T, A>) Option<&T>
         ensures |r| r.is_some() == self.view().len() > 0
     {
         return self.get(0);
     }
 
-    /// The last element, None when empty.
+    /// Borrow the last element, or return [`None`] if empty.
     pub const fn last(self: &Vector<T, A>) Option<&T>
         ensures |r| r.is_some() == self.view().len() > 0
     {
@@ -308,12 +308,11 @@ extend<T, A: Allocator> Vector<T, A> {
         return Some(&unsafe self.ptr[self.len - 1]);
     }
 
-    /// Frees every element; keeps the buffer for reuse (capacity unchanged).
+    /// Free all elements while keeping allocated capacity unchanged.
     pub const fn clear(self: &mut Vector<T, A>)
         ensures self.view() == Seq::<T>::empty()
     {
-        // The vector stops owning the elements before their `free` runs: one that panics leaks the
-        // rest instead of leaving freed elements in the vector.
+        // Zero `len` before dropping elements so a panicking drop cannot cause double-free.
         let n = self.len;
         self.len = 0;
         for i in 0..n
@@ -323,13 +322,11 @@ extend<T, A: Allocator> Vector<T, A> {
         }
     }
 
-    /// Shortens to `new_len` elements, freeing the dropped tail (no-op when already shorter).
+    /// Shorten the vector to `new_len` elements, freeing dropped tail elements (no-op if `new_len >= len`).
     pub const fn truncate(self: &mut Vector<T, A>, new_len: usize)
         ensures new_len as int >= old(self.view()).len() ==> self.view() == old(self.view())
         ensures new_len as int < old(self.view()).len() ==> self.view() == old(self.view()).take(new_len as int)
     {
-        // One store, no branch around it, before any `free` runs: the vector stops owning the tail first
-        // (`clear`), and keeps its length when already shorter.
         let n = self.len;
         ghost let b0 = block(self.ptr);
         self.len = new_len.min(n);
@@ -348,18 +345,24 @@ extend<T, A: Allocator> Vector<T, A> {
         }
     }
 
-    /// Raw pointer to the buffer; invalidated by any reallocating mutation (push/reserve/insert).
+    /// Return a raw read-only pointer to the backing buffer (may be null when empty).
+    ///
+    /// Ownership: invalidated by any reallocating mutation or freeing `self`.
     pub const fn as_ptr(self: &Vector<T, A>) *const T {
         return self.ptr;
     }
 
-    /// Raw mutable pointer to the buffer, from the exclusive borrow (`as_ptr`'s never writes); invalidated
-    /// as `as_ptr`'s.
+    /// Return a raw mutable pointer to the backing buffer (may be null when empty).
+    ///
+    /// Ownership: invalidated by any reallocating mutation or freeing `self`.
     pub const fn as_mut_ptr(self: &mut Vector<T, A>) *mut T {
         return self.ptr;
     }
 
-    /// Insert `value` at `index`, shifting later elements right. Panics when `index > len`.
+    /// Insert `value` at `index`, shifting elements at `index..len` right by one.
+    ///
+    /// Panics: `index > len`, capacity overflows, or allocation fails.
+    /// Complexity: O(len - index).
     pub const fn insert(self: &mut Vector<T, A>, index: usize, value: T)
         panics if index as int > self.view().len() || self.view().len() + 1 > Vector::<T, A>::max_len()
         ensures self.view() == old(self.view()).take(index as int).push(value).concat(
@@ -376,7 +379,6 @@ extend<T, A: Allocator> Vector<T, A> {
         ghost let bf = block(self.ptr);
         unsafe self.ptr[index] = value;
         self.len = n + 1;
-        // The view: the first `index`, `value`, then the rest, as before the loop.
         take_split(block(self.ptr), index as int, n as int);
         upd_take_out(bf, index as int, index as int, value);
         take_take(b0, n as int, index as int);
@@ -384,8 +386,6 @@ extend<T, A: Allocator> Vector<T, A> {
         take_sub(b0, n as int, index as int, n as int);
     }
 
-    // Move the elements from `index` on one place right, into the room `reserve` made: the first `index`
-    // stay, and the old element `j` is element `j + 1` from `index` to the length.
     const fn shift_right(self: &mut Vector<T, A>, index: usize)
         requires index <= self.len && self.len < self.cap
         ensures self.len == old(self.len) && self.cap == old(self.cap) && block(self.ptr).len() == old(block(self.ptr)).len()
@@ -406,7 +406,6 @@ extend<T, A: Allocator> Vector<T, A> {
         {
             ghost let bi = block(self.ptr);
             unsafe self.ptr[i] = unsafe self.ptr[i - 1];
-            // The first `i - 1` stay; element `i` is element `i - 1` of `b0`.
             upd_take_out(bi, i as int - 1, i as int, bi[i as int - 1]);
             take_take(bi, i as int, i as int - 1);
             take_take(b0, i as int, i as int - 1);
@@ -419,7 +418,9 @@ extend<T, A: Allocator> Vector<T, A> {
         }
     }
 
-    /// Remove and return the element at `index`, shifting later elements left (`None` if out of range).
+    /// Remove and return the element at `index`, shifting later elements left, or [`None`] if out of bounds.
+    ///
+    /// Complexity: O(len - index).
     pub const fn remove(self: &mut Vector<T, A>, index: usize) Option<T>
         ensures |r| index as int >= old(self.view()).len() ==> r == Option::<T>::None
         ensures |r| index as int < old(self.view()).len() ==> r == Some(old(self.view())[index as int])
@@ -436,7 +437,6 @@ extend<T, A: Allocator> Vector<T, A> {
         let removed = unsafe self.ptr[index];
         take_at(b0, n as int, index as int);
         self.shift_left(index);
-        // The first `index`, then the old ones after `index`.
         take_cat(block(self.ptr), index as int, n as int - 1);
         take_take(b0, n as int, index as int);
         take_sub(b0, n as int, index as int + 1, n as int);
@@ -444,8 +444,6 @@ extend<T, A: Allocator> Vector<T, A> {
         return Some(removed);
     }
 
-    // Move the elements after `index` one place left: the first `index` stay, and the old element `j + 1`
-    // is element `j` from `index` to the length less one.
     const fn shift_left(self: &mut Vector<T, A>, index: usize)
         requires index < self.len
         ensures self.len == old(self.len) && self.cap == old(self.cap) && block(self.ptr).len() == old(block(self.ptr)).len()
@@ -466,7 +464,6 @@ extend<T, A: Allocator> Vector<T, A> {
         {
             ghost let bi = block(self.ptr);
             unsafe self.ptr[i] = unsafe self.ptr[i + 1];
-            // Element `i` is element `i + 1` of `b0`; the others stay.
             sub_eq_head(bi, b0, i as int + 1, n as int);
             upd_take_out(bi, index as int, i as int, bi[i as int + 1]);
             upd_sub_out(bi, i as int, index as int, i as int, bi[i as int + 1]);
@@ -477,7 +474,9 @@ extend<T, A: Allocator> Vector<T, A> {
         }
     }
 
-    /// Exchange the elements at `i` and `j`. Panics when either is `>= len`.
+    /// Swap the elements at indices `i` and `j`.
+    ///
+    /// Panics: `i >= len` or `j >= len`.
     pub const fn swap(self: &mut Vector<T, A>, i: usize, j: usize)
         panics if i as int >= self.view().len() || j as int >= self.view().len()
         ensures self.view() == old(self.view()).update(i as int, old(self.view())[j as int]).update(
@@ -499,7 +498,9 @@ extend<T, A: Allocator> Vector<T, A> {
         upd_take(b1, self.len as int, j as int, b0[i as int]);
     }
 
-    /// Remove the element at `index` by swapping in the last one (O(1), reorders; `None` if out of range).
+    /// Remove and return the element at `index` by swapping in the last element, or [`None`] if out of bounds.
+    ///
+    /// Complexity: O(1); does not preserve element order.
     pub const fn swap_remove(self: &mut Vector<T, A>, index: usize) Option<T>
         ensures |r| index as int >= old(self.view()).len() ==> r == Option::<T>::None
         ensures |r| index as int < old(self.view()).len() ==> r == Some(old(self.view())[index as int])
@@ -530,9 +531,9 @@ extend<T, A: Allocator> Vector<T, A> {
         self.as_mut_slice().reverse();
     }
 
-    /// A new vector (same allocator) with `f` applied to every element. `f` BORROWS each element (`&T`): this
-    /// map reads `self` and leaves it owning its elements, so it must not consume them (passing a Free element
-    /// by value would free the Vector's still-owned copy).
+    /// Allocate a new [`Vector`] in the same allocator by applying `f` to a borrow of each element.
+    ///
+    /// Panics: capacity overflows or allocation fails.
     pub const fn map<U, F: fn(&T) U>(self: &Vector<T, A>, f: F) Vector<U, A>
         panics if self.view().len() > Vector::<U, A>::max_len()
         ensures |r| r.view().len() == self.view().len()
@@ -546,7 +547,7 @@ extend<T, A: Allocator> Vector<T, A> {
         return out;
     }
 
-    /// A borrow of the first element matching `pred`, or `None`. `pred` borrows (`&T`); it must not consume.
+    /// Borrow the first element satisfying `pred`, or return [`None`].
     pub const fn find<F: fn(&T) bool>(self: &Vector<T, A>, pred: F) Option<&T> {
         for i in 0..self.len {
             let e = self.at(i);
@@ -557,13 +558,11 @@ extend<T, A: Allocator> Vector<T, A> {
         return None;
     }
 
-    /// Keep only the elements matching `pred` (in place, preserving order). `pred` borrows (`&T`); rejected
-    /// elements are freed (no-op when T isn't Free) so nothing leaks.
+    /// Retain only elements satisfying `pred` in order, freeing rejected elements.
     pub const fn retain<F: fn(&T) bool>(self: &mut Vector<T, A>, pred: F)
         ensures self.view().len() <= old(self.view()).len()
     {
-        // The vector owns no element while `pred` and `free` run (`clear`): one that panics leaks the
-        // elements instead of leaving moved or freed ones in the vector.
+        // Zero `len` before running `pred`/`free` so an abort mid-loop never leaves moved slots live.
         let n = self.len;
         self.len = 0;
         let mut w: usize = 0;
@@ -583,15 +582,16 @@ extend<T, A: Allocator> Vector<T, A> {
     }
 }
 
-// Convenience constructors for a default-constructible allocator (`Global`, or any zero-sized tag).
 extend<T, A: Allocator + Default> Vector<T, A> {
-    /// An empty vector using the default allocator; no allocation until the first push.
+    /// Create an empty vector using the default allocator without allocating.
     pub const fn new() Vector<T, A>
         ensures |r| r.view() == Seq::<T>::empty()
     {
         return Vector::<T, A>::new_in(A::default());
     }
-    /// An empty vector whose allocation already holds `cap` elements.
+    /// Create an empty vector pre-allocated for `cap` elements using the default allocator.
+    ///
+    /// Panics: `cap` overflows maximum byte capacity or allocation fails.
     pub const fn with_capacity(cap: usize) Vector<T, A>
         panics if cap as int > Vector::<T, A>::max_len()
         ensures |r| r.view() == Seq::<T>::empty()
@@ -600,15 +600,10 @@ extend<T, A: Allocator + Default> Vector<T, A> {
     }
 }
 
-// Free the buffer (through `A`) AND deep-free every element. Auto-`Free`: the Vector is released at scope
-// exit. Sound because the peek accessors (`at`/`get`/`first`/`last`/`find`/`iter`) borrow (`&T`) rather than
-// hand out sharing copies, and the removers (`pop`/`remove`/`swap_remove`) move the element out, so the
-// buffer is the only owner of each live element. Each element `.free()` is a no-op when `T` isn't a Free type.
-// Resizing needs a value for the slots it adds, and a `Free` element cannot be copied into them (filling
-// ten slots from one `String` would hand ten owners the same buffer), so it is available exactly for the
-// element types that can produce a fresh value on demand.
 extend<T: Default, A: Allocator> Vector<T, A> {
-    /// Resize to exactly `n` elements: the tail beyond `n` is freed, and any new slot is `T::default()`.
+    /// Resize to length `n`, freeing truncated tail elements or filling new slots with `T::default()`.
+    ///
+    /// Panics: `n` overflows maximum byte capacity or allocation fails.
     pub fn resize_default(self: &mut Vector<T, A>, n: usize)
         panics if n as int > Vector::<T, A>::max_len()
         ensures self.view().len() == n as int
@@ -618,8 +613,6 @@ extend<T: Default, A: Allocator> Vector<T, A> {
             return;
         }
         self.reserve(n - self.len);
-        // Straight stores into the reserved tail, the length set once: a zero default becomes one
-        // memset instead of a length and capacity check per element.
         let m = self.len;
         ghost let b0 = block(self.ptr);
         let mut i = m;
@@ -634,14 +627,14 @@ extend<T: Default, A: Allocator> Vector<T, A> {
 }
 
 extend<T: Copy, A: Allocator> Vector<T, A> {
-    /// Drop every element in O(1); `T: Copy` has no `free` to run (capacity unchanged).
+    /// Set length to 0 in O(1) without per-element drops (requires `T: Copy`).
     pub const fn clear_copy(self: &mut Vector<T, A>)
         ensures self.view() == Seq::<T>::empty()
     {
         self.len = 0;
     }
 
-    /// Shorten to `new_len` elements in O(1); `T: Copy` has no `free` to run.
+    /// Shorten to `new_len` in O(1) without per-element drops (requires `T: Copy`).
     pub const fn truncate_copy(self: &mut Vector<T, A>, new_len: usize)
         ensures new_len as int >= old(self.view()).len() ==> self.view() == old(self.view())
         ensures new_len as int < old(self.view()).len() ==> self.view() == old(self.view()).take(new_len as int)
@@ -654,7 +647,9 @@ extend<T: Copy, A: Allocator> Vector<T, A> {
         }
     }
 
-    /// Overwrite with `n` copies of `x`, reusing the buffer in one write pass.
+    /// Overwrite contents with `n` copies of `x`, reusing existing capacity.
+    ///
+    /// Panics: `n` overflows maximum byte capacity or allocation fails.
     pub fn assign_fill(self: &mut Vector<T, A>, n: usize, x: T)
         panics if n as int > Vector::<T, A>::max_len()
         ensures self.view().len() == n as int
@@ -674,7 +669,9 @@ extend<T: Copy, A: Allocator> Vector<T, A> {
         self.len = n;
     }
 
-    /// Append a copy of every element of `src` with one byte copy.
+    /// Append copies of all elements from `src` in a single capacity reservation.
+    ///
+    /// Panics: combined length overflows capacity or allocation fails.
     pub fn extend_copy(self: &mut Vector<T, A>, src: &Vector<T, A>)
         panics if self.view().len() + src.view().len() > Vector::<T, A>::max_len()
         ensures self.view().len() == old(self.view()).len() + src.view().len()
@@ -684,9 +681,10 @@ extend<T: Copy, A: Allocator> Vector<T, A> {
         self.extend_from_slice(src.as_slice());
     }
 
-    /// Append a copy of every element of `src` with one byte copy: one capacity check, no per-element
-    /// work (the copy loop is one `memcpy` once optimized). `src` must not view this vector's own buffer
-    /// (a growth would move it).
+    /// Append copies of all elements from `src` in a single capacity reservation.
+    ///
+    /// Panics: combined length overflows capacity or allocation fails.
+    /// Ownership: `src` must not alias `self`'s backing buffer.
     pub fn extend_from_slice(self: &mut Vector<T, A>, src: []T)
         panics if self.view().len() + src.view().len() > Vector::<T, A>::max_len()
         ensures self.view().len() == old(self.view()).len() + src.view().len()
@@ -718,7 +716,6 @@ extend<T, A: Allocator> Vector<T, A> as Free {
         if sizeof(T) == 0 {
             self.ptr = null;
             self.cap = 0;
-            // The sentinel was never allocated.
             return;
         }
         unsafe self.alloc.dealloc(self.ptr, Vector::<T, A>::bytes(self.cap), alignof(T));
@@ -727,16 +724,12 @@ extend<T, A: Allocator> Vector<T, A> as Free {
     }
 }
 
-// Standard-interface conformances.
 extend<T, A: Allocator + Default> Vector<T, A> as Default {
     pub const fn default() Vector<T, A> {
         return Vector::<T, A>::new();
     }
 }
 
-// Build from a list of elements: `let v: Vector<i32> = [1, 2, 3].into();` (an array coerces to the
-// slice). The slice BORROWS, so each element is cloned in: the source keeps its own copies and stays
-// responsible for them. Hence `T: Clone`, which every scalar satisfies.
 extend<T: Clone, A: Allocator + Default> Vector<T, A> as From<[]T> {
     pub fn from(value: []T) Vector<T, A>
         ensures |r| r.view().len() == value.view().len()
@@ -751,9 +744,10 @@ extend<T: Clone, A: Allocator + Default> Vector<T, A> as From<[]T> {
     }
 }
 
-// Equality-based algorithms (available when the element type is `Eq`).
 extend<T: Eq, A: Allocator> Vector<T, A> {
-    /// True if any element equals `x` (per `Eq`); O(n) linear scan.
+    /// Return true if any element equals `x`.
+    ///
+    /// Complexity: O(len) linear scan.
     pub const fn contains(self: &Vector<T, A>, x: &T) bool {
         for i in 0..self.len {
             if unsafe self.ptr[i] == *x {
@@ -763,7 +757,7 @@ extend<T: Eq, A: Allocator> Vector<T, A> {
         return false;
     }
 
-    /// Index of the first element equal to `x`, or `None`.
+    /// Return the index of the first element equal to `x`, or [`None`].
     pub const fn position(self: &Vector<T, A>, x: &T) Option<usize> {
         for i in 0..self.len {
             if unsafe self.ptr[i] == *x {
@@ -773,8 +767,9 @@ extend<T: Eq, A: Allocator> Vector<T, A> {
         return None;
     }
 
-    /// Remove consecutive runs of equal elements, keeping the first of each run. The dropped duplicates
-    /// are freed (no-op when T isn't Free). O(n); only adjacent equals are removed (sort first for global).
+    /// Remove consecutive equal elements in place, freeing dropped duplicates.
+    ///
+    /// Complexity: O(len); sort first for global deduplication.
     pub const fn dedup(self: &mut Vector<T, A>)
         ensures self.view().len() <= old(self.view()).len()
     {
@@ -783,22 +778,22 @@ extend<T: Eq, A: Allocator> Vector<T, A> {
     }
 }
 
-// Order-based algorithms: the shared slice algorithms (std/slice.spc) over the elements.
 extend<T: Ord, A: Allocator> Vector<T, A> {
-    /// True if the elements are in non-decreasing order (per `Ord`).
+    /// Return true if elements are in non-decreasing order.
     pub const fn is_sorted(self: &Vector<T, A>) bool {
         return self.as_slice().is_sorted();
     }
 
-    /// Binary search of a sorted vector: `Ok(i)` where an equal element lives (any one of several), or
-    /// `Err(i)`, the index a missing element would be inserted at to keep order. O(log n); unspecified
-    /// result if not sorted.
+    /// Binary search a sorted vector for `x`, returning `Ok(index)` or `Err(insert_index)`.
+    ///
+    /// Complexity: O(log len); result is unspecified if unsorted.
     pub const fn binary_search(self: &Vector<T, A>, x: &T) Result<usize, usize> {
         return self.as_slice().binary_search(x);
     }
 
-    /// Sort in place into non-decreasing order, unstable (pattern-defeating quicksort: O(n log n) worst
-    /// case, no allocation).
+    /// Sort elements in place in non-decreasing order (unstable, non-allocating pdqsort).
+    ///
+    /// Complexity: O(len log len) worst case, O(1) space.
     pub const fn sort(self: &mut Vector<T, A>)
         ensures self.view().len() == old(self.view()).len()
         ensures seq_perm(self.view(), old(self.view()))
@@ -808,8 +803,9 @@ extend<T: Ord, A: Allocator> Vector<T, A> {
         self.as_mut_slice().sort();
     }
 
-    /// Sort in place into non-decreasing order, stable, with no allocation: O(n log n) comparisons and
-    /// O(n log^2 n) moves (`SliceMut::sort_stable_in_place`).
+    /// Sort elements stably in place with no allocation.
+    ///
+    /// Complexity: O(len log len) comparisons, O(len log^2 len) moves, O(1) space.
     pub fn sort_stable_in_place(self: &mut Vector<T, A>)
         ensures self.view().len() == old(self.view()).len()
         ensures seq_perm(self.view(), old(self.view()))
@@ -820,8 +816,10 @@ extend<T: Ord, A: Allocator> Vector<T, A> {
         self.as_mut_slice().sort_stable_in_place();
     }
 
-    /// Sort in place into non-decreasing order, stable, with scratch for `len` elements from the
-    /// vector's allocator.
+    /// Sort elements stably using temporary scratch memory from the vector's allocator.
+    ///
+    /// Panics: scratch allocation fails.
+    /// Complexity: O(len log len) time, O(len) scratch space.
     pub fn sort_stable(self: &mut Vector<T, A>)
         ensures self.view().len() == old(self.view()).len()
         ensures seq_perm(self.view(), old(self.view()))
@@ -834,9 +832,10 @@ extend<T: Ord, A: Allocator> Vector<T, A> {
     }
 }
 
-// Comparator-driven sorting (no `Ord` required: the closure decides the order).
 extend<T, A: Allocator> Vector<T, A> {
-    /// Sort in place by a comparator returning negative / zero / positive, unstable. O(n log n).
+    /// Sort elements in place using comparator `cmp` (negative, zero, positive), unstable.
+    ///
+    /// Complexity: O(len log len) worst case, O(1) space.
     pub const fn sort_by<F: fn(&T, &T) i32>(self: &mut Vector<T, A>, cmp: F)
         ensures self.view().len() == old(self.view()).len()
         ensures cell_free::<T>() ==> seq_perm(self.view(), old(self.view()))
@@ -845,7 +844,7 @@ extend<T, A: Allocator> Vector<T, A> {
         self.as_mut_slice().sort_by(cmp);
     }
 
-    /// Stable `sort_by` with no allocation (`SliceMut::sort_stable_in_place_by`).
+    /// Sort elements stably in place using comparator `cmp` with no allocation.
     pub fn sort_stable_in_place_by<F: fn(&T, &T) i32>(self: &mut Vector<T, A>, cmp: F)
         ensures self.view().len() == old(self.view()).len()
         ensures cell_free::<T>() ==> seq_perm(self.view(), old(self.view()))
@@ -854,8 +853,7 @@ extend<T, A: Allocator> Vector<T, A> {
         self.as_mut_slice().sort_stable_in_place_by(cmp);
     }
 
-    /// Sort in place by a derived `Ord` key (`v.sort_by_key(|p: &P| p.age)`), unstable. O(n log n); the
-    /// key is computed twice per comparison.
+    /// Sort elements in place by derived [`Ord`] key `key` (unstable; `key` runs twice per comparison).
     pub const fn sort_by_key<K: Ord, F: fn(&T) K>(self: &mut Vector<T, A>, key: F)
         ensures self.view().len() == old(self.view()).len()
         ensures cell_free::<T>() ==> seq_perm(self.view(), old(self.view()))
@@ -864,7 +862,9 @@ extend<T, A: Allocator> Vector<T, A> {
         self.as_mut_slice().sort_by_key::<K, F>(key);
     }
 
-    /// Stable `sort_by`, with scratch from the vector's allocator.
+    /// Sort elements stably using comparator `cmp` and scratch memory from the vector's allocator.
+    ///
+    /// Panics: scratch allocation fails.
     pub fn sort_stable_by<F: fn(&T, &T) i32>(self: &mut Vector<T, A>, cmp: F)
         ensures self.view().len() == old(self.view()).len()
         ensures cell_free::<T>() ==> seq_perm(self.view(), old(self.view()))
@@ -874,7 +874,9 @@ extend<T, A: Allocator> Vector<T, A> {
         self.as_mut_slice().sort_stable_by_in(a, cmp);
     }
 
-    /// Stable `sort_by_key`, with scratch from the vector's allocator.
+    /// Sort elements stably by derived [`Ord`] key `key` using scratch memory from the vector's allocator.
+    ///
+    /// Panics: scratch allocation fails.
     pub fn sort_stable_by_key<K: Ord, F: fn(&T) K>(self: &mut Vector<T, A>, key: F)
         ensures self.view().len() == old(self.view()).len()
         ensures cell_free::<T>() ==> seq_perm(self.view(), old(self.view()))
@@ -884,8 +886,9 @@ extend<T, A: Allocator> Vector<T, A> {
         self.as_mut_slice().sort_stable_by_key_in::<A, K, F>(a, key);
     }
 
-    /// Remove consecutive elements that `same(earlier, later)` joins to the element kept before them,
-    /// freeing them (no-op when T isn't Free). O(n).
+    /// Remove consecutive elements for which `same(kept, next)` returns true, freeing dropped elements.
+    ///
+    /// Complexity: O(len).
     pub fn dedup_by<F: fn(&T, &T) bool>(self: &mut Vector<T, A>, same: F)
         ensures self.view().len() <= old(self.view()).len()
         panics if true
@@ -894,7 +897,9 @@ extend<T, A: Allocator> Vector<T, A> {
         self.truncate(k);
     }
 
-    /// Remove consecutive elements with equal keys, keeping the first of each run. O(n).
+    /// Remove consecutive elements with equal [`Eq`] keys, freeing dropped duplicates.
+    ///
+    /// Complexity: O(len).
     pub fn dedup_by_key<K: Eq, F: fn(&T) K>(self: &mut Vector<T, A>, key: F)
         ensures self.view().len() <= old(self.view()).len()
         panics if true
@@ -904,15 +909,15 @@ extend<T, A: Allocator> Vector<T, A> {
     }
 }
 
-/// A borrowing cursor over a Vector's elements. `for x in v.iter()` yields a borrow `&T` of each element.
+/// Exact-size, double-ended borrowing iterator over contiguous `T` elements (returned by [`Vector::iter`], [`Array::iter`], and `StaticVector::iter`).
 pub struct VecIter<'a, T> {
-    pub data: *const T,
-    pub idx: usize,
-    pub stop: usize,
+    pub data: *const T, /// base pointer to the backing buffer
+    pub idx: usize, /// next front element index
+    pub stop: usize, /// exclusive back element index
 }
 
 extend<T, A: Allocator> Vector<T, A> {
-    /// A by-reference iterator over the elements in order.
+    /// Return a borrowing iterator over the vector's elements in index order.
     pub const fn iter(self: &Vector<T, A>) VecIter<T>
         ensures |r| r.idx == 0 && r.stop == self.len() && r.data == self.ptr
     {
@@ -962,12 +967,7 @@ extend<'a, T> VecIter<'a, T> as DoubleEndedIterator<&'a T> {
     }
 }
 
-// Index conformances: `v[i]` borrows the element in place (bounds-checked like `at`: it panics when
-// `i >= len`), and `v[lo..hi]`: any range form, `..=` including the end, an open end meaning the
-// vector's `len()`: is a borrowed `[]T` view of the elements. Views alias the buffer, so they are
-// invalidated by any reallocating mutation (push/reserve).
 extend<T, A: Allocator> Vector<T, A> as Len {
-    /// Number of elements.
     pub const fn len(self: &Vector<T, A>) usize
         ensures |r| r as int == self.view().len()
     {
@@ -998,9 +998,6 @@ extend<T, A: Allocator> Vector<T, A> as Index<T, []T> {
     }
 }
 
-// The writable counterpart: `v[i] = x` stores through the returned element pointer (a plain `=` over a
-// Free element frees the replaced value first, compiler-inserted: same semantics as `set`);
-// `index_range_mut` is an in-place writable view.
 extend<T, A: Allocator> Vector<T, A> as IndexMut<T, []mut T> {
     pub const fn index_mut(self: &mut Vector<T, A>, i: usize) &mut T {
         if i >= self.len {
@@ -1024,10 +1021,7 @@ extend<T, A: Allocator> Vector<T, A> as IndexMut<T, []mut T> {
     }
 }
 
-// Conditional conformances: a Vector is Clone/Eq/Hash exactly when its element is. Each dispatches to the
-// element's bound method (`e.clone()`, `a.eq(&b)`, `e.hash_into(h)`), monomorphized per element type.
 extend<T: Clone, A: Allocator> Vector<T, A> as Clone {
-    /// A deep copy: a fresh backing store (same allocator) whose elements are independent clones.
     pub const fn clone(self: &Vector<T, A>) Vector<T, A>
         ensures |r| r.view().len() == self.view().len()
         ensures |r| forall k in 0..self.view().len() { clone_keeps(&self.view()[k], &r.view()[k]) }
@@ -1045,7 +1039,6 @@ extend<T: Clone, A: Allocator> Vector<T, A> as Clone {
 }
 
 extend<T: Eq, A: Allocator> Vector<T, A> as Eq {
-    /// The same length, and equivalent elements in order.
     spec fn equiv(self: &Vector<T, A>, other: &Vector<T, A>) bool {
         return seq_equiv(self.view(), other.view());
     }
@@ -1086,7 +1079,6 @@ extend<T: Hash, A: Allocator> Vector<T, A> as Hash {
         chunks_of_equiv(Seq::<Seq<u8>>::empty().push(le_u64(a.len() as u64)), a.view(), b.view(), a.len() as int);
     }
 
-    /// The length, then every element through its own `hash_into`: equal sequences feed equal streams.
     pub fn hash_into<H: Hasher>(self: &Vector<T, A>, h: &mut H) {
         ghost let h0 = &old(*h);
         after_one(h0, le_u64(self.len() as u64));
@@ -1115,7 +1107,6 @@ extend<T: Hash + Eq, A: Allocator> Slice<T> as Equivalent<Vector<T, A>> {
 }
 
 extend<T: Format, A: Allocator> Vector<T, A> as Format {
-    /// `[e0, e1, ...]` with each element rendered through its own `fmt`.
     pub fn fmt(self: &Vector<T, A>) String {
         let mut s = String::from_str("[");
         for i in 0..self.len() {
@@ -1132,15 +1123,12 @@ extend<T: Format, A: Allocator> Vector<T, A> as Format {
 }
 
 extend<T, A: Allocator> Vector<T, A> as AsSlice<T> {
-    /// A view of the elements; invalidated by any reallocating mutation.
     pub const fn as_slice(self: &Vector<T, A>) []T {
         return unsafe Slice::<T> { ptr: self.ptr, len: self.len };
     }
 }
 
 extend<T, A: Allocator> Vector<T, A> as AsSliceMut<T> {
-    /// A writable view of the elements: the shared slice algorithms (`select_nth_unstable`,
-    /// `rotate_left`, heap operations, ...) run on it.
     pub const fn as_mut_slice(self: &mut Vector<T, A>) []mut T {
         return unsafe SliceMut::<T> { ptr: self.ptr, len: self.len };
     }

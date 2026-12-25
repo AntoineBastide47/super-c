@@ -1,10 +1,10 @@
-// Content hashes of the LIR: a symbol, a body or a data definition by the spellings of what it names, so
-// a hash means the same in any build. The keys of the native objects (`driver::emit::nat_piece_key`) and of
-// the optimizer's results (`lir::ocache`) hash with them.
+// Content hashes of LIR symbols, bodies, and data definitions by spelling, independent of
+// package table indices. Consumes `Package` records and feeds `Hash128` keys for native object
+// caching (`driver::emit`) and optimizer caching (`lir::ocache`). Every record field must be
+// hashed; the `static_assert` size guards reject silent layout drift.
 import lir::ir as *;
 import std::spec::seq as *;
 
-// A 64-bit finalizer (SplitMix64's).
 pub(package) const fn splitmix(x: u64) u64 {
     let mut z = x.wrapping_add(0x9E3779B97F4A7C15u64);
     z = (z ^ z >> 30).wrapping_mul(0xBF58476D1CE4E5B9u64);
@@ -12,19 +12,17 @@ pub(package) const fn splitmix(x: u64) u64 {
     return z ^ z >> 31;
 }
 
-/// A 128-bit content hash in two independent lanes: a collision would link stale code.
+/// Two-lane 128-bit content hash; both lanes mix independently to prevent stale-code collisions.
 pub(package) struct Hash128 {
     pub(package) a: u64,
     pub(package) b: u64,
 }
 
-// The state `Hash128::w(v)` leaves from `h`.
 spec fn mixed(h: Hash128, v: u64) Hash128 {
     let x = (h.a ^ v).wrapping_mul(0x9E3779B97F4A7C15u64);
     return Hash128 { a: x ^ x >> 29, b: (h.b.rotate_left(23) ^ v).wrapping_mul(0xFF51AFD7ED558CCDu64).wrapping_add(v) };
 }
 
-// The state the bytes `b[i..]` leave from `h`: 8 bytes a word, then the rest, maybe none, as one last word.
 spec fn hashed(h: Hash128, b: Seq<u8>, i: int) Hash128
     requires 0 <= i && i <= b.len()
     decreases b.len() - i
@@ -45,8 +43,10 @@ extend Hash128 {
         self.b = (self.b.rotate_left(23) ^ v).wrapping_mul(0xFF51AFD7ED558CCDu64).wrapping_add(v);
     }
 
-    // `n` bytes at `p`, after their count (`Hasher::write`).
+    /// Hash `n` raw bytes at `p` prefixed by `n`.
+    /// Safety: `p` must be valid for `n` reads when `n > 0`.
     pub(package) const fn bytes(self: &mut Self, p: *const u8, n: usize) {
+        // Safety: caller guarantees `p` is valid for `n` byte reads.
         self.write(unsafe Slice::<u8> { ptr: p, len: n });
     }
 
@@ -54,16 +54,19 @@ extend Hash128 {
         self.bytes(t.ptr(), t.len());
     }
 
-    // `n` 32-bit words at `p`, after their count.
+    /// Hash `n` raw `u32` words at `p` prefixed by `n`.
+    /// Safety: `p` must be valid for `n` `u32` reads when `n > 0`.
     pub(package) const fn u32s(self: &mut Self, p: *const u32, n: usize) {
         let mut h = *self;
         h.w(n as u64);
         let mut i: usize = 0;
         while i + 1 < n {
+            // Safety: `i + 1 < n` and caller guarantees `p` is valid for `n` `u32` reads.
             h.w((unsafe p[i]) as u64 | (unsafe p[i + 1]) as u64 << 32);
             i += 2;
         }
         if i < n {
+            // Safety: `i < n` and caller guarantees `p` is valid for `n` `u32` reads.
             h.w(unsafe p[i]);
         }
         *self = h;
@@ -85,13 +88,11 @@ extend Hash128 {
     }
 }
 
-// The derived hashes of the records hashed whole (`Cpu`).
 extend Hash128 as Hasher {
     spec fn after(self: &Hash128, bytes: Seq<u8>) Hash128 {
         return hashed(mixed(*self, bytes.len() as u64), bytes, 0);
     }
 
-    // The bytes after their count.
     fn write(self: &mut Self, bytes: []u8) {
         let n = bytes.len;
         self.w(n as u64);
@@ -109,6 +110,7 @@ extend Hash128 as Hasher {
             for k in 0..8usize
                 invariant v == le_word(bytes.view(), i as int, k as int)
             {
+                // Safety: `i + 8 <= n == bytes.len`, so `i + k` is in bounds.
                 v = v | (unsafe bytes.ptr[i + k]) as u64 << (8 * k) as u64;
             }
             self.w(v);
@@ -118,6 +120,7 @@ extend Hash128 as Hasher {
         for k in i..n
             invariant v == le_word(bytes.view(), i as int, (k - i) as int)
         {
+            // Safety: `k < n == bytes.len`.
             v = v | (unsafe bytes.ptr[k]) as u64 << (8 * (k - i)) as u64;
         }
         self.w(v);
@@ -128,8 +131,8 @@ extend Hash128 as Hasher {
     }
 }
 
-// The hashes below take every field of these records: a field added to one is added there. A body's size
-// is a 64-bit host's (its tables hold pointers).
+// Size guards ensure every new field on LIR records is wired into the hashes below.
+// `Body` size is checked on 64-bit hosts only because its vectors hold pointer-sized headers.
 static_assert(sizeof(Sym) == 64, "sym_hash hashes every field of a symbol");
 static_assert(sizeof(usize) != 8 || sizeof(Body) == 544, "body_hash hashes every field of a body");
 static_assert(sizeof(DataDef) == 24, "data_hash hashes every field of a data definition");
@@ -140,11 +143,8 @@ static_assert(sizeof(Scope) == 12, "body_hash hashes every field of a scope");
 static_assert(sizeof(Inst) == 16, "body_hash hashes an instruction as four words");
 static_assert(sizeof(Block) == 16, "body_hash hashes a block as four words");
 
-// Symbol `s` of `pk` as a reference shows it to the code generators: its spelling, kind, linkage, C-library
-// mark, a function's kept mark where it decides the call's convention (not an extern binding's: `win64`) and
-// section; whether the program defines it (`Package::defines`, the same in a build that replays its unit):
-// for a function only where its spelling may name a C function (`intrin`, an `__sc_x_` alias: a C-library
-// or kept one), for data always.
+/// Hash symbol `s` as seen by referencing codegen: spelling, linkage, ABI flags, section, and
+/// whether the program defines it (for C-named functions or any data symbol).
 pub(package) const fn sym_ref(h: &mut Hash128, pk: &Package, s: u32) {
     let y = pk.syms[s as usize];
     let nm = pk.spell(y.name);
@@ -164,9 +164,8 @@ pub(package) const fn sym_ref(h: &mut Hash128, pk: &Package, s: u32) {
     }
 }
 
-// Symbol `s` of `pk` whole, as the object that defines it or copies it reads it: its spelling and every
-// fact, its section by spelling and its parameters' byte ranges (`Sym.span`); its definition and
-// signature only as present or not.
+/// Hash every field of symbol `s` (including section spelling, parameter spans, and external
+/// summary) as read by its defining object and optimizer cache.
 pub(package) const fn sym_hash(h: &mut Hash128, pk: &Package, s: u32) {
     let y = pk.syms[s as usize];
     h.s(pk.spell(y.name));
@@ -200,10 +199,9 @@ pub(package) const fn sym_hash(h: &mut Hash128, pk: &Package, s: u32) {
     }
 }
 
-// Body `b` of `pk`, every table, with the symbols it names (into `refs` too: `sym_ref`, or only their
-// spellings without `facts`), its messages and, with `lines`, its line rows (their files by spelling).
-// Without `lines` only the rows' count: the code generators read a row's values only for debug
-// information, and no pass compares them (`Loc` has no equality), so a line move changes no code.
+/// Hash every table of body `b`, appending referenced package symbols to `refs`.
+/// When `lines` is false, hashes only `b.lines.len()`: codegen reads row values for debug info
+/// only, so source line shifts do not invalidate non-debug cache entries.
 pub(package) fn body_hash(h: &mut Hash128, pk: &Package, b: &Body, facts: bool, lines: bool, refs: &mut Vector<u32>) {
     h.u32s(b.insts.as_ptr() as *const u32, 4 * b.insts.len());
     h.u32s(b.locs.as_ptr(), b.locs.len());
@@ -228,7 +226,7 @@ pub(package) fn body_hash(h: &mut Hash128, pk: &Package, b: &Body, facts: bool, 
     for k in 0..b.msgs.len() {
         h.s(pk.spell(pk.msgs[b.msgs[k] as usize]));
     }
-    // Entry 0 is "no location": no line row names it (`place::row`), and its file is any.
+    // Entry 0 is the "no location" sentinel whose file field is arbitrary.
     h.w(b.lines.len() as u64);
     let rows = if lines {
         b.lines.len()
@@ -270,10 +268,10 @@ pub(package) fn body_hash(h: &mut Hash128, pk: &Package, b: &Body, facts: bool, 
     b.cpu.hash_into(h);
 }
 
-// Data definition `d` of `pk`: its facts, bytes and relocations (their targets into `refs` too).
 pub(package) fn data_hash(h: &mut Hash128, pk: &Package, d: u32, refs: &mut Vector<u32>) {
     let dd = pk.data[d as usize];
     h.w(dd.size as u64 | dd.align_log2 as u64 << 32 | dd.readonly as u64 << 40);
+    // Safety: `dd.bytes..dd.bytes + dd.nbytes` lies within `pk.bytes` by `Package::add_data`.
     h.bytes(unsafe (pk.bytes.as_ptr() + dd.bytes as usize), dd.nbytes as usize);
     h.w(dd.nrelocs);
     for r in dd.relocs..dd.relocs + dd.nrelocs {

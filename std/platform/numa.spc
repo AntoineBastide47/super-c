@@ -1,10 +1,6 @@
-// NUMA topology discovery, page placement policies, current CPU/node queries, and thread affinity substrate.
-//
-// Linux: direct syscalls (`mbind`, `get_mempolicy`, `getcpu`, `sched_setaffinity`) and
-// `/sys/devices/system/node` sysfs files — zero dependency on `libnuma`.
-// macOS/iOS: `pthread_cpu_number_np` for current CPU; honest single-node (UMA) placement.
-// Windows: `GetCurrentProcessorNumber` / `SetThreadAffinityMask`; honest single-node placement.
-// Android/WASI: honest single-node fallback.
+// NUMA topology discovery, page placement policies, current CPU/node queries, and thread affinity.
+// Linux uses direct syscalls (`mbind`, `get_mempolicy`, `getcpu`, `sched_setaffinity`) and sysfs
+// with zero `libnuma` dependency; macOS, Windows, Android, and WASI report single-node UMA.
 
 @platform(linux)
 import atomic;
@@ -13,16 +9,16 @@ import stdlib;
 import std::platform::env as penv;
 import std::platform::fs as pfs;
 
-/// NUMA page placement policy (`MPOL_DEFAULT`, `MPOL_PREFERRED`, `MPOL_BIND`, `MPOL_INTERLEAVE`).
+/// NUMA virtual-memory page placement policy (`MPOL_*` on Linux).
 @derive(Copy, Eq)
 pub enum MemPolicy {
-    /// Operating system default policy (local-node first-touch allocation).
+    /// OS default local-node first-touch allocation (`MPOL_DEFAULT`).
     Default,
-    /// Prefer allocating pages on `node`, falling back to other nodes under memory pressure (`MPOL_PREFERRED`).
+    /// Prefer allocating pages on `node`, falling back under pressure (`MPOL_PREFERRED`).
     Preferred(usize),
     /// Strictly bind pages to `node` (`MPOL_BIND`).
     Bind(usize),
-    /// Round-robin interleave pages across the node bitmask (`MPOL_INTERLEAVE`; `0` interleaves across all online nodes).
+    /// Round-robin interleave across the node bitmask (`0` = all online nodes, `MPOL_INTERLEAVE`).
     Interleave(u64),
 }
 
@@ -147,8 +143,8 @@ const MPOL_F_NODE: usize = 1;
 @platform(linux)
 const MPOL_F_ADDR: usize = 2;
 
-/// Parse a Linux sysfs integer range list (e.g. `"0"`, `"0-1"`, `"0,2-3,8-11"`),
-/// returning `max_id + 1` (or 0 if empty/unparseable).
+/// Parses a Linux sysfs integer range list (e.g., `"0,2-3,8-11"`) into bitmask `bits`,
+/// returning `max_id + 1` or `0` if empty or invalid.
 pub const fn parse_sysfs_list(text: str, bits: []mut u64) usize {
     let mut max_plus_one: usize = 0;
     let mut i: usize = 0;
@@ -256,6 +252,7 @@ static mut G_NODE_MASK_STATE: [i32; 16] = [0; 16];
 @platform(linux)
 static mut G_NODE_MASKS: [u64; 256] = [0; 256];
 
+/// Returns the number of online NUMA nodes (at least `1`).
 @platform(linux)
 pub fn node_count() usize {
     let cached = unsafe atomic::load_usize(&mut G_NODE_COUNT, 1);
@@ -278,6 +275,7 @@ pub fn node_count() usize {
     return n;
 }
 
+/// Returns `1` on single-node (UMA) platforms.
 @platform(!linux)
 pub fn node_count() usize {
     return 1;
@@ -341,8 +339,7 @@ fn node_cpumask(node: usize, out: &mut [u64; 16]) bool {
     return parse_sysfs_list(&txt, &mut out[0..16]) > 0;
 }
 
-/// Preload cached NUMA topology and per-node CPU masks synchronously so worker threads never open sysfs
-/// files concurrently with caller descriptor reuse.
+/// Preloads cached NUMA topology and per-node CPU masks synchronously before workers start.
 @platform(linux)
 pub fn warm_topology() {
     let n = node_count();
@@ -360,9 +357,11 @@ pub fn warm_topology() {
     }
 }
 
+/// No-op on single-node (UMA) platforms.
 @platform(!linux)
 pub fn warm_topology() {}
 
+/// Returns the NUMA node backing virtual address `ptr`, or `-1` on query failure.
 @platform(linux)
 pub fn node_of(ptr: *const void) i32 {
     if ptr == null {
@@ -386,6 +385,7 @@ pub fn node_of(ptr: *const void) i32 {
     return -1;
 }
 
+/// Returns `0` for any non-null `ptr` (or `-1` for `null`) on UMA platforms.
 @platform(!linux)
 pub fn node_of(ptr: *const void) i32 {
     if ptr == null {
@@ -394,7 +394,7 @@ pub fn node_of(ptr: *const void) i32 {
     return 0;
 }
 
-/// Logical CPU index currently executing the calling thread (advisory: thread may migrate immediately after).
+/// Returns the advisory logical CPU index currently running this thread via `getcpu`.
 @platform(linux)
 pub fn current_cpu() i32 {
     let mut cpu: u32 = 0;
@@ -406,6 +406,7 @@ pub fn current_cpu() i32 {
     return 0;
 }
 
+/// Returns the advisory logical CPU index currently running this thread via `pthread_cpu_number_np`.
 @platform(macos | ios)
 pub fn current_cpu() i32 {
     let mut cpu: usize = 0;
@@ -415,17 +416,19 @@ pub fn current_cpu() i32 {
     return 0;
 }
 
+/// Returns the advisory logical CPU index currently running this thread via `GetCurrentProcessorNumber`.
 @platform(windows)
 pub fn current_cpu() i32 {
     return (unsafe GetCurrentProcessorNumber()) as i32;
 }
 
+/// Returns `0` on targets without a current-CPU query.
 @platform(android | wasm)
 pub fn current_cpu() i32 {
     return 0;
 }
 
-/// NUMA node index currently executing the calling thread (`0` on UMA platforms).
+/// Returns the NUMA node currently running this thread.
 @platform(linux)
 pub fn current_node() usize {
     let mut cpu: u32 = 0;
@@ -443,11 +446,13 @@ pub fn current_node() usize {
     return 0;
 }
 
+/// Returns `0` on UMA platforms.
 @platform(!linux)
 pub fn current_node() usize {
     return 0;
 }
 
+/// Pins the calling OS thread to all CPUs belonging to NUMA `node`, returning `true` on success.
 @platform(linux)
 pub fn pin_thread_to_node(node: usize) bool {
     if affinity_disabled() {
@@ -464,6 +469,7 @@ pub fn pin_thread_to_node(node: usize) bool {
     return rc == 0;
 }
 
+/// Returns `true` for node `0` (no-op) and `false` otherwise on UMA platforms.
 @platform(!linux)
 pub fn pin_thread_to_node(node: usize) bool {
     if affinity_disabled() {
@@ -472,8 +478,7 @@ pub fn pin_thread_to_node(node: usize) bool {
     return node == 0;
 }
 
-/// Pin the calling OS thread to a single logical `cpu`.
-/// Returns `false` if `SC_NUMA_NO_AFFINITY=1`, `cpu` is out of range, or the OS does not support hard pinning.
+/// Pins the calling OS thread to logical CPU `cpu` (disabled when `SC_NUMA_NO_AFFINITY=1`).
 @platform(linux)
 pub fn pin_thread_to_cpu(cpu: usize) bool {
     if affinity_disabled() || cpu >= 1024 || cpu >= sc_runtime::sc_rt_ncpu() {
@@ -484,6 +489,7 @@ pub fn pin_thread_to_cpu(cpu: usize) bool {
     return unsafe syscall(SYS_SCHED_SETAFFINITY, 0i32, 128usize, (&mask[0]) as *const u64) == 0;
 }
 
+/// Pins the calling OS thread to logical CPU `cpu` via `SetThreadAffinityMask`.
 @platform(windows)
 pub fn pin_thread_to_cpu(cpu: usize) bool {
     if affinity_disabled() || cpu >= 64 || cpu >= sc_runtime::sc_rt_ncpu() {
@@ -492,13 +498,13 @@ pub fn pin_thread_to_cpu(cpu: usize) bool {
     return unsafe SetThreadAffinityMask(GetCurrentThread(), 1usize << cpu) != 0;
 }
 
+/// Returns `false` because hard CPU pinning is unsupported on this target.
 @platform(macos | ios | android | wasm)
 pub fn pin_thread_to_cpu(_cpu: usize) bool {
     return false;
 }
 
-/// Pin the calling OS thread to the set of logical CPUs specified by bitmask `mask` (bit `c % 64` of `mask[c / 64]`).
-/// Returns `false` if `SC_NUMA_NO_AFFINITY=1`, `mask` is empty/zero, or the OS does not support hard pinning.
+/// Pins the calling OS thread to the CPU set in bitmask `mask` (`mask[c / 64] & (1 << (c % 64))`).
 @platform(linux)
 pub fn pin_thread_to_cpus(mask: []u64) bool {
     if affinity_disabled() || mask.len() == 0 {
@@ -523,6 +529,7 @@ pub fn pin_thread_to_cpus(mask: []u64) bool {
     return unsafe syscall(SYS_SCHED_SETAFFINITY, 0i32, 128usize, (&buf[0]) as *const u64) == 0;
 }
 
+/// Pins the calling OS thread to the CPU set in bitmask `mask` via `SetThreadAffinityMask`.
 @platform(windows)
 pub fn pin_thread_to_cpus(mask: []u64) bool {
     if affinity_disabled() || mask.len() == 0 || mask[0] == 0 {
@@ -531,12 +538,15 @@ pub fn pin_thread_to_cpus(mask: []u64) bool {
     return unsafe SetThreadAffinityMask(GetCurrentThread(), mask[0] as usize) != 0;
 }
 
+/// Returns `false` because CPU affinity masks are unsupported on this target.
 @platform(macos | ios | android | wasm)
 pub fn pin_thread_to_cpus(_mask: []u64) bool {
     return false;
 }
 
-/// Apply NUMA `policy` to the mapped range `[ptr, ptr + len)` (`mbind` on Linux).
+/// Applies NUMA placement `policy` to mapped pages `[ptr, ptr + len)` via Linux `mbind`.
+///
+/// Safety: `[ptr, ptr + len)` must be a valid mapped address range.
 @platform(linux)
 pub unsafe fn set_memory_policy(ptr: *mut void, len: usize, policy: MemPolicy) bool {
     if ptr == null || len == 0 {
@@ -578,6 +588,9 @@ pub unsafe fn set_memory_policy(ptr: *mut void, len: usize, policy: MemPolicy) b
     }
 }
 
+/// Validates `ptr`/`len` and returns `true` for node 0 / `Default` on UMA platforms.
+///
+/// Safety: Matches the cross-platform `set_memory_policy` contract.
 @platform(!linux)
 pub unsafe fn set_memory_policy(ptr: *mut void, len: usize, policy: MemPolicy) bool {
     if ptr == null || len == 0 {
@@ -602,7 +615,9 @@ fn round_up_page(bytes: usize) usize {
     return bytes + p - 1 & ~(p - 1);
 }
 
-/// Allocate `bytes` aligned to `align` using NUMA placement `policy` (release with `free_with_policy`).
+/// Allocates `bytes` aligned to `align` under NUMA `policy`; release with [`free_with_policy`].
+///
+/// Safety: `align` must be a power of two; returned pointer must be freed with identical arguments.
 @platform(linux)
 pub unsafe fn alloc_with_policy(policy: MemPolicy, bytes: usize, align: usize) *mut u8 {
     if bytes == 0 {
@@ -631,6 +646,9 @@ pub unsafe fn alloc_with_policy(policy: MemPolicy, bytes: usize, align: usize) *
     return host_alloc_aligned(bytes, eff_align);
 }
 
+/// Releases memory allocated by [`alloc_with_policy`].
+///
+/// Safety: `ptr`, `bytes`, and `align` must match a live [`alloc_with_policy`] allocation.
 @platform(linux)
 pub unsafe fn free_with_policy(ptr: *mut u8, bytes: usize, align: usize) {
     if ptr == null || bytes == 0 {
@@ -657,6 +675,9 @@ pub unsafe fn free_with_policy(ptr: *mut u8, bytes: usize, align: usize) {
     host_free_aligned(ptr);
 }
 
+/// Allocates `bytes` aligned to `align` on UMA platforms; release with [`free_with_policy`].
+///
+/// Safety: `align` must be a power of two; returned pointer must be freed with identical arguments.
 @platform(!linux)
 pub unsafe fn alloc_with_policy(_policy: MemPolicy, bytes: usize, align: usize) *mut u8 {
     if bytes == 0 {
@@ -670,6 +691,9 @@ pub unsafe fn alloc_with_policy(_policy: MemPolicy, bytes: usize, align: usize) 
     return host_alloc_aligned(bytes, eff_align);
 }
 
+/// Releases memory allocated by [`alloc_with_policy`].
+///
+/// Safety: `ptr` and `bytes` must match a live [`alloc_with_policy`] allocation.
 @platform(!linux)
 pub unsafe fn free_with_policy(ptr: *mut u8, bytes: usize, _align: usize) {
     if ptr == null || bytes == 0 {
@@ -678,10 +702,16 @@ pub unsafe fn free_with_policy(ptr: *mut u8, bytes: usize, _align: usize) {
     host_free_aligned(ptr);
 }
 
+/// Allocates `bytes` aligned to `align` preferring NUMA `node`; release with [`free_on_node`].
+///
+/// Safety: `align` must be a power of two; returned pointer must be freed with identical arguments.
 pub unsafe fn alloc_on_node(node: usize, bytes: usize, align: usize) *mut u8 {
     return alloc_with_policy(MemPolicy::Bind(node), bytes, align);
 }
 
+/// Releases memory allocated by [`alloc_on_node`].
+///
+/// Safety: `ptr`, `bytes`, and `align` must match a live [`alloc_on_node`] allocation.
 pub unsafe fn free_on_node(ptr: *mut u8, bytes: usize, align: usize) {
     free_with_policy(ptr, bytes, align);
 }

@@ -1,7 +1,8 @@
-// The terms of the contract prover: a hash-consed table of exact integer values, formulas and
-// values of memory and aggregates (`Terms`), their bounds, and the linear form of an integer term.
-// The walk (`prove.spc`) builds them, the solvers (`solver.spc`) decide formulas over them, and the
-// certificate checker (`kernel.spc`) reads them: their meaning here is trusted by all three.
+// Trusted term table for the contract prover: hash-consed exact integers, booleans, floats,
+// memory/aggregate values, bounds, and cached linear forms (`Terms`).
+// Shared by the prover walk, untrusted solvers, and TCB certificate checker (`kernel.spc`);
+// term semantics, canonicalization, and bounds here are part of the trusted computing base.
+
 import ast::ast as *;
 import atomic;
 import sc_runtime;
@@ -9,10 +10,9 @@ import std::mem::ptr;
 import stdlib;
 import std::simd;
 
-// The prover's numbers: exact 576-bit integers (`BigInt = Int<576>`), reading integer types of up to
-// `INT_LIMIT = 512` bits. Values in `[-2^62, 2^62 - 1]` are stored inline in 8 bytes (`raw = (v as u64) << 1`);
-// values outside that range are interned in a per-thread `BigPool` (`bit 0 = 1`, `bit 63 = sign`,
-// `bits 1..33 = pool index`), so `a == b` is `a.raw == b.raw` and 99.9%+ of numbers take 8 bytes and zero pool lookups.
+/// Exact 576-bit prover numbers supporting integer types up to `INT_LIMIT = 512` bits.
+/// Values in `[-2^62, 2^62 - 1]` live inline (`raw = (v as u64) << 1`); larger values intern in
+/// `G_BIG_SHARDS` (`bit 0 = 1`, `bit 63 = sign`, `bits 1..33 = pool index`) so equality is `raw == raw`.
 pub(package) const NUM_NARROW: usize = 256;
 pub(package) const NUM_WIDE: usize = 576;
 pub(package) const NUM_BITS: usize = 576;
@@ -20,7 +20,6 @@ pub(package) const NUM_LIMBS: usize = 9;
 pub(package) const INT_LIMIT: i64 = 512;
 pub(package) type BigInt = Int<576>;
 
-// The widest `UInt<N>` and `Int<N>` a prover of `B`-bit numbers reads as integers.
 pub(package) const fn int_limit(b: usize) i64 {
     return b as i64 - 64;
 }
@@ -29,12 +28,9 @@ const INLINE_MIN: i64 = -(1i64 << 62);
 const INLINE_MAX: i64 = (1i64 << 62) - 1;
 const SIGN_BIT: u64 = 1u64 << 63;
 
-// Shared 64-shard lock-free-read chunked interning pool for 576-bit values outside `[INLINE_MIN, INLINE_MAX]`.
-// Each shard is 128-byte aligned/padded to avoid cache-line false sharing on Apple Silicon / x86_64.
-// Fixed-size 1024-element chunks never move once allocated, so `big_get(idx)` is wait-free and safe
-// across threads and coroutine migrations. A 1024-entry epoch-tagged lock-free direct-mapped cache
-// (`(epoch << 32) | id`, acquire/release) absorbs repeat lookups without locks or static TLS; misses
-// lock only their hash shard (`h & 63`).
+// 64-shard wait-free-read chunked interning pool for 576-bit values outside `[INLINE_MIN, INLINE_MAX]`.
+// Fixed 1024-element chunks never move once allocated so `big_ptr` is safe across threads and migrations;
+// epoch-tagged lock-free caches absorb repeat lookups without static TLS.
 import std::mem::cache as mem_cache;
 
 const BIG_SHARDS: usize = 64;
@@ -75,10 +71,7 @@ static mut G_BIG_DIRTY: AlignedU64 = AlignedU64 { val: 0 };
 static mut G_BIG_SHARDS: [BigShard; 64] = [big_shard_zero(); 64];
 static mut G_BIG_CHUNKS: [usize; 1024] = [0usize; 1024];
 static mut G_BIG_CACHE: [u64; 16384] = [0u64; 16384];
-// Epoch-tagged lock-free cache for standard 64/128-bit range endpoints (`(epoch << 32) | pool_idx`):
-// 0: i64::MIN, 1: i64::MAX, 2: u64::MAX, 3: i128::MIN, 4: i128::MAX, 5: u128::MAX.
 static mut G_RANGE_IDS: [u64; 6] = [0u64; 6];
-// Epoch-tagged lock-free caches for powers of two (`1 << k`, `k in 62..=128`) and sequence tags (`(1 << 72) + op`, `op < 32`).
 static mut G_POW2_IDS: [u64; 67] = [0u64; 67];
 static mut G_SQK_IDS: [u64; 32] = [0u64; 32];
 
@@ -798,7 +791,6 @@ extend Num {
         return Num::from_big(self.to_big().abs());
     }
 
-    // Whether `self + other == 0` without allocating or interning a `BigInt`.
     @always_inline
     pub(package) fn is_opposite(self: &Self, other: &Self) bool {
         if likely(((self.raw | other.raw) & 1) == 0) {
@@ -812,7 +804,6 @@ extend Num {
         if self.raw == 0 || other.raw == 0 || self.is_negative() == other.is_negative() {
             return false;
         }
-        // Check exact two's-complement sum == 0 across all 9 limbs without interning.
         if (self.raw & 1) != 0 && (other.raw & 1) != 0 {
             let pa = big_ptr(self.pool_idx()) as *const u64;
             let pb = big_ptr(other.pool_idx()) as *const u64;
@@ -990,7 +981,6 @@ extend Num {
         return (b.limb(2) | b.limb(3) | b.limb(4) | b.limb(5) | b.limb(6) | b.limb(7) | b.limb(8)) == 0;
     }
 
-    // Whether `self == (1 << 72) + op` for some `0 <= op < 2^64` (sequence function tag).
     @inline
     pub(package) fn is_seq_tag(self: &Self) bool {
         if (self.raw & 1) == 0 || (self.raw & SIGN_BIT) != 0 {
@@ -1171,14 +1161,12 @@ extend Num as Format {
 
 pub(package) const NONE: u32 = 0xFFFFFFFF;
 
-// Clear `v` and release physical tail pages past `keep_bytes` back to the OS without freeing its VA
-// buffer (dropping it only above `va_cap_bytes`), eliminating free+regrow heap churn while keeping RSS small.
+/// Clears `v` and decommits physical tail pages past `keep_bytes` while retaining VA up to `va_cap_bytes`.
 pub(package) fn vec_decommit_keep<T: Copy>(v: &mut Vector<T>, keep_bytes: usize, va_cap_bytes: usize) {
     let used_bytes = v.len() * sizeof(T);
     vec_decommit_used(v, used_bytes, keep_bytes, va_cap_bytes);
 }
 
-// Like `vec_decommit_keep`, using an explicit dirty byte bound `used_bytes` for raw-capacity buffers (`len == 0`).
 pub(package) fn vec_decommit_used<T: Copy>(v: &mut Vector<T>, used_bytes: usize, keep_bytes: usize, va_cap_bytes: usize) {
     v.clear_copy();
     let cap_bytes = v.capacity() * sizeof(T);
@@ -1192,7 +1180,6 @@ pub(package) fn vec_decommit_used<T: Copy>(v: &mut Vector<T>, used_bytes: usize,
     }
 }
 
-// Like `vec_decommit_keep`, retaining the first `keep_len` initialized elements.
 pub(package) fn vec_decommit_trunc<T: Copy>(v: &mut Vector<T>, keep_len: usize, keep_bytes: usize, va_cap_bytes: usize) {
     let used_bytes = v.len() * sizeof(T);
     let cap_bytes = v.capacity() * sizeof(T);
@@ -1216,24 +1203,20 @@ pub(package) fn vec_decommit_trunc<T: Copy>(v: &mut Vector<T>, keep_len: usize, 
         Global::decommit_tail(v.as_mut_ptr(), min_keep, dirty_end);
     }
 }
-// The steps of one term walk (linear forms) and the gcd loop (a Euclid over NUM_WIDE bits ends in under
-// 830).
 pub(package) const LIN_MAX: u32 = 4096;
-// The most atoms of a linear form a term keeps (`Terms.lf_at`): a longer one's is walked (`lin_form`).
 const FORM_MAX: usize = 64;
-// The most products of atoms a product of sums expands into (`Terms::product`).
 const MUL_TERMS_MAX: usize = 32;
 const GCD_MAX: u32 = 900;
 
-// Term operations. Integers are exact (mathematical) values of their type; booleans are formulas.
-pub(package) const T_INT: u8 = 0; // k = the value
-pub(package) const T_BOOL: u8 = 1; // k = 0 or 1
-pub(package) const T_VAR: u8 = 2; // a = the variable's number: an unknown value of its type
+/// Term operation tags. Integers denote exact mathematical values; `T_DIV`..`T_CALL` are solver atoms
+/// constrained only by type bounds; `T_FADD`..`T_FMID` interpret unsigned bit encodings as IEEE-754 floats.
+pub(package) const T_INT: u8 = 0;
+pub(package) const T_BOOL: u8 = 1;
+pub(package) const T_VAR: u8 = 2;
 pub(package) const T_ADD: u8 = 3;
 pub(package) const T_SUB: u8 = 4;
 pub(package) const T_MUL: u8 = 5;
 pub(package) const T_NEG: u8 = 6;
-// Atoms to the solver: their value is exact, the solver knows only their type's range (`bounds`).
 pub(package) const T_DIV: u8 = 7;
 pub(package) const T_REM: u8 = 8;
 pub(package) const T_BAND: u8 = 9;
@@ -1242,10 +1225,9 @@ pub(package) const T_BXOR: u8 = 11;
 pub(package) const T_SHL: u8 = 12;
 pub(package) const T_SHR: u8 = 13;
 pub(package) const T_BNOT: u8 = 14;
-pub(package) const T_CAST: u8 = 15; // a narrowing or sign-changing cast of `a`
-pub(package) const T_CALL: u8 = 16; // a `const fn` call: k = the callee's key, arguments [a, a + b) in `Terms.args`
-pub(package) const T_REF: u8 = 17; // a shared reference to the value `a`
-// Formulas.
+pub(package) const T_CAST: u8 = 15;
+pub(package) const T_CALL: u8 = 16;
+pub(package) const T_REF: u8 = 17;
 pub(package) const T_LT: u8 = 18;
 pub(package) const T_LE: u8 = 19;
 pub(package) const T_EQ: u8 = 20;
@@ -1253,54 +1235,33 @@ pub(package) const T_NE: u8 = 21;
 pub(package) const T_NOT: u8 = 22;
 pub(package) const T_AND: u8 = 23;
 pub(package) const T_OR: u8 = 24;
-// Values of memory and aggregates.
-pub(package) const T_AGG: u8 = 25; // a struct, tuple or array: its members [a, a + b) in `Terms.args`
-pub(package) const T_UPD: u8 = 26; // `args[a]` with member `args[a + 1]` (a key) replaced by `args[a + 2]`
-pub(package) const T_SEL: u8 = 27; // member `b` (a key) of `a`
-pub(package) const T_LOAD: u8 = 28; // the value pointer `a` points to in memory epoch `b`, k = its type's layout key
-pub(package) const T_MREF: u8 = 29; // a mutable reference to local `a` of the body (or the caller of a frame)
-pub(package) const T_VIEW: u8 = 30; // a view of array `a` of length k
-pub(package) const T_DOWN: u8 = 31; // `a` as its variant k
-pub(package) const T_ORD: u8 = 32; // the order of integers `a` and `b`: -1, 0 or 1 (a wide integer's `cmp`)
-pub(package) const T_TAG: u8 = 33; // the discriminant of enum value `a`, an integer
-// A reference to a member of a local or a slot of the body under proof: entry `a` of the prover's
-// table (`Prover::pref_tg`), which holds the local and the members' keys. No operand.
+pub(package) const T_AGG: u8 = 25;
+pub(package) const T_UPD: u8 = 26;
+pub(package) const T_SEL: u8 = 27;
+pub(package) const T_LOAD: u8 = 28;
+pub(package) const T_MREF: u8 = 29;
+pub(package) const T_VIEW: u8 = 30;
+pub(package) const T_DOWN: u8 = 31;
+pub(package) const T_ORD: u8 = 32;
+pub(package) const T_TAG: u8 = 33;
 pub(package) const T_PREF: u8 = 34;
-// Floats. A float value is the integer of its encoding, unsigned, of its width w: one sign bit, E exponent
-// bits and F fraction bits (w = 1 + E + F). Its format is a code `fd` in the term's `k`: F, and FD_FINITE
-// for the family without infinities (an all-ones exponent holds ordinary values but for the one NaN, an
-// all-ones fraction; overflow saturates at the largest finite value; x / 0 is NaN). The arithmetic reads a
-// float as that integer, and only these operations read it as a float. Each rounds to nearest, ties to
-// even; a NaN result is any NaN (its sign and payload are not specified). The bits define them
-// (`Blaster::float_value`); to the arithmetic they are atoms. `k` holds `fd`, and above bit 32 the
-// operation's other code (a mode, a source format).
-pub(package) const T_FADD: u8 = 35; // `a + b` (`a - b` is `a + -b`)
+/// Float operation tags; `k` encodes fraction width `F` plus `FD_FINITE` (no infinities; saturating
+/// overflow, `x / 0` = NaN) and optional mode/source format in bits 32..63. NaN payload is unspecified.
+pub(package) const T_FADD: u8 = 35;
 pub(package) const T_FMUL: u8 = 36;
 pub(package) const T_FDIV: u8 = 37;
-pub(package) const T_FSQRT: u8 = 38; // the square root of `a`
-pub(package) const T_FFMA: u8 = 39; // `x * y + z` rounded once: x, y, z in [a, a + 3) of `Terms.args`
-pub(package) const T_ITOF: u8 = 40; // the integer `a` rounded to a float
-// `a` (a float of format `k`) as integer type (w, sg): `as`, which truncates and saturates, NaN 0.
+pub(package) const T_FSQRT: u8 = 38;
+pub(package) const T_FFMA: u8 = 39;
+pub(package) const T_ITOF: u8 = 40;
 pub(package) const T_FTOI: u8 = 41;
-pub(package) const T_FCVT: u8 = 42; // `a` (a float of format `k >> 32`) rounded to format `k`
-// Float comparisons, formulas over two floats of format `k`: IEEE, so no NaN is ordered or equal, and -0
-// equals +0.
+pub(package) const T_FCVT: u8 = 42;
 pub(package) const T_FLT: u8 = 43;
 pub(package) const T_FLE: u8 = 44;
 pub(package) const T_FEQ: u8 = 45;
-// `a` rounded to an integral value, by mode `k >> 32`: FR_ROUND (halves away from zero), FR_FLOOR,
-// FR_CEIL, FR_TRUNC, FR_EVEN (halves to even).
 pub(package) const T_FRINT: u8 = 46;
-// C's `fmod`: `a - n * b` for `n` the quotient truncated, exact; it has the sign of `a`.
 pub(package) const T_FREM: u8 = 47;
-// The total order key of float `a`, an unsigned integer of its width: a positive encoding with its sign
-// bit set, a negative one complemented; the keys' order is std's `Float` order (`Ord`), NaNs at the ends.
 pub(package) const T_FKEY: u8 = 48;
-// `b` plus the greatest (`k >> 32` is 1) or least real that rounds to float `a`, rounded once; where that
-// bound does not round to `a` (an odd `a`'s), a tie rounds toward `a` (`Terms::fmid`).
 pub(package) const T_FMID: u8 = 49;
-// Bit-position count of unsigned integer `a` of width `aw`: `k == 0` leading zeros, `k == 1` bit length,
-// `k == 2` trailing zeros. Value in `0..=aw`.
 pub(package) const T_CLZ: u8 = 50;
 pub(package) const FR_ROUND: u16 = 0;
 pub(package) const FR_FLOOR: u16 = 1;
@@ -1308,28 +1269,23 @@ pub(package) const FR_CEIL: u16 = 2;
 pub(package) const FR_TRUNC: u16 = 3;
 pub(package) const FR_EVEN: u16 = 4;
 pub(package) const FD_FINITE: u64 = 0x10000;
-// The format codes of `f32` and `f64`.
 pub(package) const FD32: u64 = 23;
 pub(package) const FD64: u64 = 52;
 
-// Whether operation `op` is a float operation or comparison.
 pub(package) const fn float_op(op: u8) bool {
     return op >= T_FADD && op <= T_FMID;
 }
 
 const UNARY_MASK: u64 = 1u64 << T_NEG as u64 | 1u64 << T_BNOT as u64 | 1u64 << T_CAST as u64 | 1u64 << T_REF as u64 | 1u64 << T_NOT as u64 | 1u64 << T_VIEW as u64 | 1u64 << T_DOWN as u64 | 1u64 << T_TAG as u64 | 1u64 << T_FSQRT as u64 | 1u64 << T_ITOF as u64 | 1u64 << T_FTOI as u64 | 1u64 << T_FCVT as u64 | 1u64 << T_FRINT as u64 | 1u64 << T_FKEY as u64 | 1u64 << T_CLZ as u64;
 
-// Whether operation `op` takes one operand.
 pub(package) const fn unary_op(op: u8) bool {
     return (UNARY_MASK >> op as u64 & 1u64) != 0;
 }
 
-// The sign bit of a float of width `w`.
 pub(package) const fn fsign(w: u16) u64 {
     return 1u64 << (w - 1) as u64;
 }
 
-// The host's type of format `fd` of width `w`: 32 for `f32`, 64 for `f64`, else 0.
 pub(package) const fn host_fw(w: u16, fd: u64) u16 {
     return if w == 32 && fd == FD32 {
         32
@@ -1340,10 +1296,6 @@ pub(package) const fn host_fw(w: u16, fd: u64) u16 {
     };
 }
 
-// Float operation `op` of format `k` (T_FTOI: into the integer type (`w`, `sg`)) over encodings `a` and `b`,
-// the source of a conversion of width `sw`, by the host's IEEE 754 arithmetic: its encoding, or its value
-// for T_FTOI; None for a format the host has not, for a NaN result (any NaN, which no constant stands for)
-// and for the operations a library computes (square root, fused multiply-add, rounding).
 pub(package) fn fold_float(op: u8, w: u16, sg: bool, k: u64, sw: u16, a: Num, b: Num) Option<Num> {
     let fd = k & 0xFFFFFFFF;
     let xa = a.limb(0);
@@ -1414,8 +1366,6 @@ pub(package) fn fold_float(op: u8, w: u16, sg: bool, k: u64, sw: u16, a: Num, b:
     return pick(r.is_nan(), Option::<Num>::None, Some(u64_val(r.to_bits())));
 }
 
-// The IEEE comparison `op` (T_FLT, T_FLE, T_FEQ) of encodings `a` and `b` of width `w` and format `fd`;
-// None for a format the host has not.
 pub(package) const fn fold_fcmp(op: u8, w: u16, fd: u64, a: u64, b: u64) Option<bool> {
     let hw = host_fw(w, fd);
     if hw == 0 {
@@ -1437,28 +1387,18 @@ pub(package) const fn fold_fcmp(op: u8, w: u16, fd: u64, a: u64, b: u64) Option<
     );
 }
 
-// Whether an operand of operation `op` takes a product apart (`Terms::product`): a sum, a difference,
-// a negation or a product.
 const fn compound(op: u8) bool {
     return op >= T_ADD && op <= T_NEG;
 }
 
-// Whether terms `x` and `y` are one operation (their operands aside): the same operation of the same
-// type, or the same constant, sum, difference, product, negation, quotient or remainder, whose exact
-// value no type changes (a quotient truncates toward zero and a remainder takes the dividend's sign at
-// every type).
 pub(package) const fn same_op(tm: &Terms, x: &Term, y: &Term) bool {
     return x.op == y.op && (x.k_ix == y.k_ix || *tm.num_ref(x) == *tm.num_ref(y)) && (exact_op(x.op) || x.op == T_INT || x.w == y.w && x.sg == y.sg);
 }
 
-// Whether operation `op` has one exact value at every type: a sum, difference, product, negation,
-// quotient or remainder.
 pub(package) const fn exact_op(op: u8) bool {
     return op >= T_ADD && op <= T_REM;
 }
 
-// Whether term `t` is a sum, a difference, a negation or a product by a constant: a linear form of its
-// operands (`lin_form`).
 pub(package) const fn is_sum(tm: &Terms, t: u32) bool {
     let x = tm.ref_at(t);
     return x.op == T_ADD || x.op == T_SUB || x.op == T_NEG || x.op == T_MUL && (tm.ref_at(x.a).op == T_INT || tm.ref_at(
@@ -1469,29 +1409,22 @@ pub(package) const fn is_sum(tm: &Terms, t: u32) bool {
 const COMMUTES_MASK: u64 = 1u64 << T_ADD as u64 | 1u64 << T_MUL as u64 | 1u64 << T_BAND as u64 | 1u64 << T_BOR as u64 | 1u64 << T_BXOR as u64 | 1u64 << T_EQ as u64 | 1u64 << T_NE as u64 | 1u64 << T_AND as u64 | 1u64 << T_OR as u64;
 const POOLED_MASK: u64 = 1u64 << T_CALL as u64 | 1u64 << T_AGG as u64 | 1u64 << T_UPD as u64 | 1u64 << T_FFMA as u64;
 
-// Whether binary operation `op` gives the same value with its operands swapped: congruence then
-// pairs them either way (the index order of the operands of `x * y` and `y * x` is the order of
-// their own terms, which an equality between operands does not keep).
 pub(package) const fn commutes(op: u8) bool {
     return (COMMUTES_MASK >> (op & 63) as u64 & 1u64) != 0;
 }
 
-// Whether operation `op` keeps its operands in `Terms.args`.
 @always_inline
 pub(package) const fn pooled(op: u8) bool {
     return (POOLED_MASK >> (op & 63) as u64 & 1u64) != 0;
 }
 
-// `Term.w`: an integer's bit width; W_BOOL for a boolean; W_OTHER for any other value.
+/// `Term.w` sentinels: `W_OTHER` (non-scalar), `W_BOOL` (formula), and exact unbounded `W_NAT`/`W_INT`.
+/// `W_NAT`/`W_INT` have no fixed bit-vector encoding unless `Blaster::nat_of` bounds their expression.
 pub(package) const W_OTHER: u16 = 0;
 pub(package) const W_BOOL: u16 = 1;
-// The widths of the exact integers of specifications: `nat` (at least 0) and `int`, without bounds.
-// No bits hold them (`Blaster::run`).
 pub(package) const W_NAT: u16 = 0xFFFE;
 pub(package) const W_INT: u16 = 0xFFFF;
 
-// Whether width `w` is `nat`'s or `int`'s.
-// The mask of the low `w` bits (`w` 1 to 64).
 pub(package) const fn width_mask(w: u16) u64 {
     return if w >= 64 {
         0xFFFFFFFFFFFFFFFFu64
@@ -1500,7 +1433,6 @@ pub(package) const fn width_mask(w: u16) u64 {
     };
 }
 
-// `x`'s low `w` bits as an unsigned pattern.
 pub(package) fn bits_of(x: Num, w: u16) u64 {
     let b = x.limb(0);
     return if w >= 64 {
@@ -1510,7 +1442,6 @@ pub(package) fn bits_of(x: Num, w: u16) u64 {
     };
 }
 
-// The value of the `w`-bit pattern `b` in a type of signedness `sg`.
 pub(package) fn val_of(b: u64, w: u16, sg: bool) Num {
     if sg && w > 0 && w <= 64 && (b >> (w - 1) as u64 & 1) != 0 {
         if w < 64 {
@@ -1522,13 +1453,10 @@ pub(package) fn val_of(b: u64, w: u16, sg: bool) Num {
     return u64_val(b);
 }
 
-// The key of the count of an integer's leading zeros (`kind` 1), trailing zeros (2) or one bits (3), a
-// function of its operand's bits: past every callee's key, below the sequences' functions.
 pub(package) fn count_key(kind: i64) Num {
     return Num::one().shl(71) + wide(kind);
 }
 
-// Whether `x` is a bit count (`count_key`).
 pub(package) fn is_count(tm: &Terms, x: &Term) bool {
     let k = tm.num(x);
     return x.op == T_CALL && x.b == 1 && count_key(0).lt(k) && k.le(count_key(3));
@@ -1538,7 +1466,6 @@ pub(package) const fn exact_w(w: u16) bool {
     return w >= W_NAT;
 }
 
-// Whether an integer term is guaranteed to lie in `Terms::range(x.w, x.sg)` without overflow.
 pub(package) const fn bounded_atom(x: &Term) bool {
     if x.w <= W_BOOL || exact_w(x.w) {
         return false;
@@ -1546,7 +1473,6 @@ pub(package) const fn bounded_atom(x: &Term) bool {
     return x.op == T_VAR || x.op == T_LOAD || x.op == T_SEL || x.op == T_CALL || x.op == T_BAND || x.op == T_BOR || x.op == T_BXOR || x.op == T_BNOT || x.op == T_CAST || x.op == T_DIV || x.op == T_SHL || x.op == T_SHR && !x.sg;
 }
 
-// Whether every value of fixed-width integer type `(aw, asg)` fits in fixed-width type `(w, sg)`.
 const fn fits_in_type(aw: u16, asg: bool, w: u16, sg: bool) bool {
     if aw <= W_BOOL || exact_w(aw) || w <= W_BOOL || exact_w(w) {
         return false;
@@ -1557,11 +1483,10 @@ const fn fits_in_type(aw: u16, asg: bool, w: u16, sg: bool) bool {
     return !asg && sg && aw < w;
 }
 
-// The most terms a wrapping sum's equality compares (`Terms::sum_terms`).
 const SUM_TERMS: usize = 64;
 
-// 16-byte compact term node (8 terms per 128 B cache line). Numeric payloads live out-of-line in
-// `Terms.nums`, with `k_ix == 0` always `0` and `k_ix == 1` always `1`.
+/// 16-byte hash-consed term node (8 per 128 B cache line).
+/// Numeric payloads live out-of-line in `Terms.nums`, where `k_ix == 0` is `0` and `k_ix == 1` is `1`.
 pub(package) struct Term {
     pub(package) a: u32,
     pub(package) b: u32,
@@ -1574,7 +1499,6 @@ pub(package) struct Term {
 const HAS_K_MASK: u64 = 1u64 << T_INT as u64 | 1u64 << T_BOOL as u64 | 1u64 << T_SHL as u64 | 1u64 << T_SHR as u64 | 1u64 << T_CALL as u64 | 1u64 << T_AGG as u64 | 1u64 << T_LOAD as u64 | 1u64 << T_VIEW as u64 | 1u64 << T_DOWN as u64 | ~0u64 << T_FADD as u64;
 const HAS_K_OR_POOLED_MASK: u64 = HAS_K_MASK | POOLED_MASK;
 
-// Whether operation `op` can carry a non-zero `k` payload in `Term`.
 @always_inline
 pub(package) const fn has_k(op: u8) bool {
     return (HAS_K_MASK >> (op & 63) as u64 & 1u64) != 0;
@@ -1591,13 +1515,13 @@ const UNDER_BITTY_MASK: u64 = 1u64 << T_ADD as u64 | 1u64 << T_SUB as u64 | 1u64
 const HEAVY_PROP_UN_MASK: u64 = 1u64 << T_NEG as u64 | 1u64 << T_NOT as u64 | 1u64 << T_BNOT as u64 | 1u64 << T_CAST as u64 | 1u64 << T_CLZ as u64;
 const HEAVY_PROP_BIN_MASK: u64 = 1u64 << T_ADD as u64 | 1u64 << T_SUB as u64 | 1u64 << T_MUL as u64 | 1u64 << T_BAND as u64 | 1u64 << T_BOR as u64 | 1u64 << T_BXOR as u64 | 1u64 << T_SHL as u64 | 1u64 << T_SHR as u64 | 1u64 << T_ORD as u64 | 1u64 << T_LT as u64 | 1u64 << T_LE as u64 | 1u64 << T_EQ as u64 | 1u64 << T_NE as u64 | 1u64 << T_AND as u64 | 1u64 << T_OR as u64;
 
-// The hash-consed term table: a term built twice is one term, so equal values compare by index.
+/// Hash-consed term table with SwissTable SIMD lookup (`ix_ctrl`/`ix_vals`), per-term `bitty` flags
+/// (bit 0 = bit/nonlinear/float; bit 1 = float, routed directly to heavy bit-blasting), and cached
+/// linear forms (`lf` packing `at | (n << 32)`; low 32 bits `NONE` when uncached or past `FORM_MAX`).
 pub(package) struct Terms {
     big_guard: BigPoolGuard,
     pub(package) ts: Vector<Term>,
-    // Out-of-line numeric payloads indexed by `Term.k_ix`: `[0] = 0`, `[1] = 1`.
     pub(package) nums: Vector<Num>,
-    // SwissTable-style 1-byte SIMD control tags (CTRL_EMPTY = 0x80, occupied = 7-bit h2) and term ids.
     ix_ctrl: Vector<u8>,
     ix_vals: Vector<u32>,
     ix_len: usize,
@@ -1611,22 +1535,11 @@ pub(package) struct Terms {
     pub(package) seq_viewa_kix: u32,
     pub(package) args: Vector<u32>,
     pub(package) nvars: u32,
-    // Per term bitflags: bit 0 = bitty (bit/shift/cast/div/rem/ord/float/nonlinear mul),
-    // bit 1 = float (eagerly blasted without CEGAR abstraction; routed to the heavy BitsPool tier up front).
     pub(package) bitty: Vector<u8>,
-    // Whether a constant of at least 2^120 in magnitude or a >=128-bit variable was created since `clear`:
-    // selects 576-bit simplex rationals immediately instead of capping at 256 bits.
     pub(package) big_seen: bool,
     pub(package) gen: u64,
-    // Each integer `choose` made, by its term: its condition and its two values.
     choices: Map<u32, (u32, u32, u32)>,
-    // Each value a float rewrite's model made of an IEEE operation, by its term: that operation's term.
     shapes: HashU32U32,
-    // Per term, its linear form when it is a sum, a difference, a negation or a product by a constant
-    // (`lin_form`'s rules), made with the term (`store_form`): packed `at as u64 | (n as u64) << 32`
-    // indexing [at, at + n) of `forms`, its constant first (atom NONE), then its atoms by index, each
-    // once with a coefficient other than 0. Low 32 bits NONE for any other term, and for one whose form
-    // has more than FORM_MAX atoms or a number past NUM_BITS bits: `lin_form` walks its operands.
     lf: Vector<u64>,
     forms: Vector<LinTerm>,
     fa: Vector<LinTerm>,
@@ -1643,7 +1556,6 @@ pub(package) const fn hmix(h: u64, v: u64) u64 {
     return (h ^ v).wrapping_mul(0x100000001B3u64) ^ h >> 29;
 }
 
-// The value of an unsigned 64-bit pattern.
 @inline
 pub(package) fn u64_val(v: u64) Num {
     return Num::from_u64(v);
@@ -1739,8 +1651,6 @@ extend Terms {
                 fill_u8(&mut self.ix_ctrl, CTRL_EMPTY);
             }
         } else if self.ix_ctrl.len() > 4096 {
-            // Reset logical active table back to L1D-hot 4096 slots (4 KiB ctrl) while retaining backing
-            // capacity so medium bodies avoid repeated rehashes without overflowing L1D.
             self.ix_ctrl.truncate_copy(4096);
             fill_u8(&mut self.ix_ctrl, CTRL_EMPTY);
         } else if self.ix_ctrl.len() != 0 {
@@ -1788,8 +1698,6 @@ extend Terms {
         self.big_guard.clear_if_sole();
     }
 
-    // O(touched) reset for small pure mathematical bodies: clears only occupied SwissTable slots
-    // and resets compact vectors without decommit or full-table memset.
     pub(package) fn reset_fast(self: &mut Self) {
         if self.ix_dirty_full || self.big_seen || self.choices.len() != 0 || self.shapes.len() != 0 || self.ts.len() > 512 || self.ix_ctrl.len() > 65536 {
             self.clear();
@@ -2165,7 +2073,6 @@ extend Terms {
         return n;
     }
 
-    // Non-pooled probe for `make_k`: compares `Term` fields without touching `self.args`.
     @always_inline
     const fn probe_ix_k_flat(self: &Self, op: u8, a: u32, b: u32, w: u16, sg: bool, k: &Num, h: u64) (u32, usize) {
         let cap = self.ix_ctrl.len();
@@ -2210,7 +2117,6 @@ extend Terms {
         return NONE, 0;
     }
 
-    // Non-pooled probe for `make_kix`: 16-byte word compare on exact match, cold fallback for distinct `k_ix`.
     @always_inline
     const fn probe_ix_kix_flat(self: &Self, op: u8, a: u32, b: u32, w: u16, sg: bool, k_ix: u32, h: u64) (u32, usize) {
         let cap = self.ix_ctrl.len();
@@ -2329,7 +2235,6 @@ extend Terms {
         return self.insert_new(Term { a: a, b: b, k_ix: k_ix, w: w, op: op, sg: sg }, h, slot);
     }
 
-    // The index of term with existing payload index `k_ix` (0 for zero, 1 for one).
     pub(package) fn make_kix(self: &mut Self, op: u8, a: u32, b: u32, w: u16, sg: bool, k_ix: u32) u32 {
         if unlikely((HAS_K_OR_POOLED_MASK >> (op & 63) as u64 & 1u64) != 0) {
             return self.make_kix_slow(op, a, b, w, sg, k_ix);
@@ -2383,13 +2288,11 @@ extend Terms {
         return self.insert_new(Term { a: a, b: b, k_ix: k_ix, w: w, op: op, sg: sg }, h, 0);
     }
 
-    // Fast path for terms without a numeric payload (`k_ix = 0`).
     @always_inline
     pub(package) fn make0(self: &mut Self, op: u8, a: u32, b: u32, w: u16, sg: bool) u32 {
         return self.make_kix(op, a, b, w, sg, 0);
     }
 
-    // Read-only `make0` probe: returns an existing term id or `NONE` without inserting.
     pub(package) const fn find0(self: &Self, op: u8, a: u32, b: u32, w: u16, sg: bool) u32 {
         let cap = self.ix_ctrl.len();
         if cap == 0 {
@@ -2435,7 +2338,6 @@ extend Terms {
         return NONE;
     }
 
-    // The index of term with numeric payload `k`: allocates a `nums` slot only on hash-cons miss.
     pub(package) fn make_k(self: &mut Self, op: u8, a: u32, b: u32, w: u16, sg: bool, k: Num) u32 {
         if k.is_zero() {
             return self.make_kix(op, a, b, w, sg, 0);
@@ -2456,13 +2358,11 @@ extend Terms {
         return self.insert_new(Term { a: a, b: b, k_ix: k_ix, w: w, op: op, sg: sg }, h, slot);
     }
 
-    // The index of term `t`: the earlier one when it was built before.
     @always_inline
     pub(package) fn make(self: &mut Self, t: Term) u32 {
         return self.make_kix(t.op, t.a, t.b, t.w, t.sg, t.k_ix);
     }
 
-    // The linear form of new term `n` from its operands' (`lf`): two sorted lists merged.
     fn store_form(self: &mut Self, n: u32) {
         let xr = self.ref_at(n);
         let (op, a, b) = (xr.op, xr.a, xr.b);
@@ -2532,9 +2432,6 @@ extend Terms {
         self.fb = fb;
     }
 
-    // Add `c * t` to the form in `k` and `out` (sorted by atom when `out` is empty): `t`'s constant, its
-    // stored form (`lf`) or `t` as an atom. False for a sum, difference, negation or product by a
-    // constant without a stored form, and for a number past B bits.
     fn scaled(self: &Self, t: u32, c: Num, k: &mut Num, out: &mut Vector<LinTerm>) bool {
         let y = self.ref_at(t);
         if y.op == T_INT {
@@ -2592,8 +2489,6 @@ extend Terms {
         return true;
     }
 
-    /// Whether integer terms `a` and `b` have one linear form (`(x + y) - 1` and `x + (y - 1)`), from their
-    /// stored forms; None when one has none (`lf`). `sa` and `sb` are scratch.
     pub(package) fn same_lin(self: &Self, a: u32, b: u32, sa: &mut Vector<LinTerm>, sb: &mut Vector<LinTerm>) Option<
         bool
     > {
@@ -2637,7 +2532,6 @@ extend Terms {
         if !self.big_seen && is_big_120(&k) {
             self.big_seen = true;
         }
-        // The least number has no negation: no term holds it (`ck`), an unknown value stands for it.
         if ck(Some(k)).is_none() {
             return self.var(w, sg);
         }
@@ -2690,14 +2584,11 @@ extend Terms {
         return self.ref_at(t).w == W_BOOL;
     }
 
-    // An arithmetic or bit operation of type (`w`, `sg`); two constants fold when the exact result fits
-    // B bits (an arithmetic one only: the atoms keep their node).
+    /// Builds and canonicalizes arithmetic/bit ops. Soundness constraints: shift-count casts strip only
+    /// when widening/preserving `[0, w)` (narrowing casts stay); `-x / y` and `x / -y` rewrites apply
+    /// only to `W_INT` (never fixed-width `MIN / -1` or `W_NAT`).
     pub(package) fn arith(self: &mut Self, op: u8, a: u32, b0: u32, w: u16, sg: bool) u32 {
         let x = self.ts[a as usize];
-        // A shift's count has one term whatever its type: `x << 24u32` is `x << 24usize`, `x >> (n as i32)`
-        // of an `u32` is `x >> n`. Every path that shifts has a count from 0 to below the width (the check
-        // before the shift), which a cast of the count's own width or wider keeps: a negative or wrapped
-        // count fails that check. A narrowing cast changes the count (`257 as u8` is 1) and stays.
         let mut b = b0;
         if op == T_SHL || op == T_SHR {
             for _k in 0..4 {
@@ -2717,14 +2608,10 @@ extend Terms {
             }
         }
         let y = self.ts[b as usize];
-        // An `int`'s quotient by a negation (truncated toward zero) is the negated quotient, its remainder the
-        // remainder: `x / -y == -(x / y)`, `x % -y == x % y`. Not at a fixed width, where `-y` of the least
-        // value is that value, nor at `nat`, whose inner quotient may be below 0.
         if (op == T_DIV || op == T_REM) && w == W_INT && y.op == T_NEG && exact_w(y.w) {
             let q = self.arith(op, a, y.a, w, sg);
             return pick(op == T_DIV, self.neg(q, w, sg), q);
         }
-        // So is a negation's: `-x / y == -(x / y)`, `-x % y == -(x % y)`.
         if (op == T_DIV || op == T_REM) && w == W_INT && x.op == T_NEG && exact_w(x.w) {
             let q = self.arith(op, x.a, b, w, sg);
             return self.neg(q, w, sg);
@@ -2739,7 +2626,6 @@ extend Terms {
             } else if op == T_MUL {
                 ck(xk.checked_mul(&yk))
             } else if (op == T_DIV || op == T_REM) && y.k_ix != 0 {
-                // Truncated toward zero; the remainder takes the dividend's sign.
                 let z = Num::zero();
                 let ya = yk.abs();
                 let q0 = xk.abs().div_euclid(&ya);
@@ -2753,7 +2639,6 @@ extend Terms {
                     Some(xk - yk * q)
                 }
             } else if (op == T_BAND || op == T_BOR || op == T_BXOR) && w > W_BOOL && w <= 64 {
-                // The bits of a fixed width, as `Eval::apply` reads them.
                 let p = bits_of(xk, w);
                 let q = bits_of(yk, w);
                 let r = if op == T_BAND {
@@ -2765,7 +2650,6 @@ extend Terms {
                 };
                 Some(val_of(r, w, sg))
             } else if (op == T_SHL || op == T_SHR) && w > W_BOOL && w <= 64 && !yk.is_negative() && yk < wide(w) {
-                // A count below the width; a signed `>>` of a negative value is the floor of its quotient.
                 let c = yk.to_i64() as u64;
                 if op == T_SHL {
                     Some(val_of(bits_of(u64_val(bits_of(xk, w) << c), w), w, sg))
@@ -2785,8 +2669,6 @@ extend Terms {
         if (op == T_ADD || op == T_SUB || op == T_SHL || op == T_SHR) && y.op == T_INT && y.k_ix == 0 {
             return a;
         }
-        // A sum or difference with constant parts is its base plus one constant, as `u + c` or `u - c` (`c`
-        // above 0): one term for one value (`t + 16 - 2` and `14 + (t + 2)` are `t + 16`).
         if (op == T_ADD || op == T_SUB) && (x.op == T_INT || y.op == T_INT) && !(x.op == T_INT && y.op == T_INT) {
             let (bx, cx) = self.off_split(a, w, sg);
             let (by, cy) = self.off_split(b, w, sg);
@@ -2817,8 +2699,6 @@ extend Terms {
         if (op == T_BOR || op == T_BXOR) && y.op == T_INT && y.k_ix == 0 {
             return a;
         }
-        // An `and` with every bit of the width is its other operand, with no bit 0; an `or` with every bit
-        // is every bit: `v & 0xFFFFFFFFFFFFFFFF` and `v` are one term.
         if (op == T_BAND || op == T_BOR) && w > W_BOOL && w <= 64 && (x.op == T_INT || y.op == T_INT) {
             let (c, o) = pick(y.op == T_INT, (y, a), (x, b));
             let bits = bits_of(self.num(&c), w);
@@ -2835,15 +2715,12 @@ extend Terms {
                 return r;
             }
         }
-        // A commutative operation keeps its operands in index order, so `x + y` and `y + x` are one term.
         if a > b && (op == T_ADD || op == T_MUL || op == T_BAND || op == T_BOR || op == T_BXOR) {
             return self.make0(op, b, a, w, sg);
         }
         return self.make0(op, a, b, w, sg);
     }
 
-    // Term `t` of type (`w`, `sg`) as a base and a constant offset: `u + c` and `c + u` are (`u`, `c`), `u - c`
-    // is (`u`, `-c`), a constant `c` is (NONE, `c`), another term is (`t`, 0).
     pub(package) const fn off_split(self: &Self, t: u32, w: u16, sg: bool) (u32, Num) {
         let x = self.ts[t as usize];
         if x.op == T_INT {
@@ -2863,9 +2740,6 @@ extend Terms {
         return t, Num::zero();
     }
 
-    // `a * b` as a sum of products of atoms with constant coefficients, each product's factors in
-    // index order: `(x - 1) * y` is `x * y - y`, `x * (y * z)` is `(x * y) * z`. NONE past
-    // MUL_TERMS_MAX products or B-bit coefficients: the caller keeps the plain product.
     fn product(self: &mut Self, a: u32, b: u32, w: u16, sg: bool) u32 {
         let mut la = replace(&mut self.pa, Vector::<LinTerm>::new());
         let mut lb = replace(&mut self.pb, Vector::<LinTerm>::new());
@@ -2968,8 +2842,6 @@ extend Terms {
         return res;
     }
 
-    // The product of atoms `x` and `y` (each an atom or such a product): their factors in index order,
-    // nested from the left.
     fn monomial(self: &mut Self, x: u32, y: u32, w: u16, sg: bool) u32 {
         let mut fs = replace(&mut self.mfs, Vector::<u32>::new());
         let mut st = replace(&mut self.mst, Vector::<u32>::new());
@@ -3017,8 +2889,6 @@ extend Terms {
 
     pub(package) fn unary(self: &mut Self, op: u8, a: u32, w: u16, sg: bool) u32 {
         let x = self.ts[a as usize];
-        // An integer constant converted: its value in the new type (the low bits for a fixed width; an
-        // exact integer keeps it, a `nat` one at least 0).
         if op == T_CAST && x.op == T_INT && w > W_BOOL && (!exact_w(w) || w == W_INT || !self.num_ref(&x).is_negative()) {
             let xk = self.num(&x);
             let v = if exact_w(w) {
@@ -3028,11 +2898,9 @@ extend Terms {
             };
             return self.int(v, w, sg);
         }
-        // A boolean constant converted: 0 or 1.
         if op == T_CAST && x.op == T_BOOL && w > W_BOOL {
             return self.int(self.num(&x), w, sg);
         }
-        // `~k` of a constant of a fixed width: `-k - 1` signed, `max - k` unsigned.
         if op == T_BNOT && x.op == T_INT && w > W_BOOL && w <= 64 {
             let xk = self.num(&x);
             let r = if sg {
@@ -3046,8 +2914,6 @@ extend Terms {
         return self.make0(op, a, 0, w, sg);
     }
 
-    // Float operation `op` (T_FADD, T_FMUL, T_FDIV, T_FREM) of width `w` and format `fd` over floats `a` and
-    // `b`; constants fold.
     pub(package) fn farith(self: &mut Self, op: u8, a: u32, b: u32, w: u16, fd: u64) u32 {
         let x = self.ts[a as usize];
         let y = self.ts[b as usize];
@@ -3056,8 +2922,6 @@ extend Terms {
                 return self.int(v, w, false);
             }
         }
-        // A division by a power of two whose reciprocal is normal is the product by the reciprocal: both
-        // round the same exact value once (IEEE 754), in every rounding mode.
         if op == T_FDIV && y.op == T_INT && (fd == FD32 && w == 32 || fd == FD64 && w == 64) {
             let c = self.k0(&y);
             let (frac, ex, one) = pick(
@@ -3082,13 +2946,11 @@ extend Terms {
         return self.make_k(op, a, b, w, false, u64_val(fd));
     }
 
-    // The sign bit of a float of width `w`, and the mask of the bits below it.
     pub(package) const fn fsign_num(w: u16) (Num, Num) {
         let s = Num::one() << (w - 1) as usize;
         return s, s - Num::one();
     }
 
-    // `-a` of float `a` of width `w`: its sign bit flipped (a NaN's too).
     pub(package) fn fneg(self: &mut Self, a: u32, w: u16) u32 {
         let x = self.ts[a as usize];
         let (sb, _mg) = Terms::fsign_num(w);
@@ -3099,7 +2961,6 @@ extend Terms {
         return self.arith(T_BXOR, a, m, w, false);
     }
 
-    // `|a|` of float `a` of width `w`: its sign bit cleared.
     pub(package) fn fabs(self: &mut Self, a: u32, w: u16) u32 {
         let x = self.ts[a as usize];
         let (_sb, mg) = Terms::fsign_num(w);
@@ -3110,7 +2971,6 @@ extend Terms {
         return self.arith(T_BAND, a, m, w, false);
     }
 
-    // `a` with the sign of `b`, floats of width `w`.
     pub(package) fn fcopysign(self: &mut Self, a: u32, b: u32, w: u16) u32 {
         let x = self.ts[a as usize];
         let y = self.ts[b as usize];
@@ -3124,9 +2984,6 @@ extend Terms {
         return self.arith(T_BOR, ma, bs, w, false);
     }
 
-    // A float conversion `op` (T_ITOF, T_FTOI, T_FCVT, T_FSQRT) of `a` into type (`w`, `sg`), its `k` the
-    // formats (T_FSQRT, T_ITOF: the result's; T_FTOI: the source's; T_FCVT: the result's, the source's above
-    // bit 32); a constant folds (not a square root).
     pub(package) fn fconv(self: &mut Self, op: u8, a: u32, w: u16, sg: bool, k: u64) u32 {
         let x = self.ts[a as usize];
         if x.op == T_INT && (op != T_ITOF || x.w <= 64) {
@@ -3140,18 +2997,14 @@ extend Terms {
         return self.make_k(op, a, 0, w, sg, u64_val(k));
     }
 
-    // Float `a` of width `w` and format `fd` rounded to an integral value by mode `md` (FR_ROUND ..).
     pub(package) fn frint(self: &mut Self, a: u32, md: u16, w: u16, fd: u64) u32 {
         return self.make_k(T_FRINT, a, 0, w, false, u64_val(fd | md as u64 << 32));
     }
 
-    // `b` plus the greatest (`up`) or least real that rounds to float `a` of width `w` and format `fd`,
-    // rounded once (T_FMID): the bounds of `p + b` for every real `p` that rounds to `a`.
     pub(package) fn fmid(self: &mut Self, a: u32, b: u32, up: bool, w: u16, fd: u64) u32 {
         return self.make_k(T_FMID, a, b, w, false, u64_val(fd | up as u64 << 32));
     }
 
-    // The total order key (T_FKEY) of float `a` of width `w` and format `fd`.
     pub(package) fn fkey(self: &mut Self, a: u32, w: u16, fd: u64) u32 {
         let x = self.ts[a as usize];
         if x.op == T_INT {
@@ -3160,7 +3013,6 @@ extend Terms {
         return self.make_k(T_FKEY, a, 0, w, false, u64_val(fd));
     }
 
-    // The total order key of encoding `v` of width `w`.
     pub(package) const fn key_of(v: Num, w: u16) Num {
         let (sb, mg) = Terms::fsign_num(w);
         return if (v & sb).is_zero() {
@@ -3170,17 +3022,13 @@ extend Terms {
         };
     }
 
-    // `x * y + z` of floats of width `w` and format `fd`, rounded once.
     pub(package) fn ffma(self: &mut Self, xs: &Vector<u32>, w: u16, fd: u64) u32 {
         let a = self.args.len() as u32;
         self.args.extend_copy(xs);
         return self.make_k(T_FFMA, a, xs.len() as u32, w, false, u64_val(fd));
     }
 
-    // The IEEE comparison `op` (T_FLT, T_FLE, T_FEQ) of floats `a` and `b` of format `fd`.
     pub(package) fn fcmp(self: &mut Self, op: u8, a: u32, b: u32, fd: u64) u32 {
-        // A comparison of a choice is the choice of the comparisons of its values: the facts of each
-        // operation (`Blaster::box_lemmas`) meet the constants it is compared with.
         for side in 0..2 {
             let t = pick(side == 0, a, b);
             if let Some(ch) = self.choices.get(&t) {
@@ -3209,7 +3057,6 @@ extend Terms {
         return self.make_k(op, a, b, W_BOOL, false, u64_val(fd));
     }
 
-    // `a` where boolean `c` holds, else `b`, for integers of width `w`: `c` widened to a mask of ones.
     pub(package) fn choose(self: &mut Self, c: u32, a: u32, b: u32, w: u16) u32 {
         if self.is_true(c) || a == b {
             return a;
@@ -3227,14 +3074,12 @@ extend Terms {
         return r;
     }
 
-    // Record `r` as the value of IEEE operation `e` that a float rewrite's model made (`shape`).
     pub(package) fn set_shape(self: &mut Self, r: u32, e: u32) {
         if r != e {
             self.shapes.insert(r, e);
         }
     }
 
-    // The IEEE operation whose model made `t` (`set_shape`), else `t`.
     pub(package) const fn shape(self: &Self, t: u32) u32 {
         return switch self.shapes.get(&t) {
             Some(e) => *e,
@@ -3242,12 +3087,10 @@ extend Terms {
         };
     }
 
-    // Whether `t` is a `choose` result.
     pub(package) fn is_choice(self: &Self, t: u32) bool {
         return self.choices.contains_key(&t);
     }
 
-    // The condition and the two values of `choose` result `t`, if it is one.
     pub(package) fn choice_of(self: &Self, t: u32) Option<(u32, u32, u32)> {
         return switch self.choices.get(&t) {
             Some(c) => Some(*c),
@@ -3255,10 +3098,6 @@ extend Terms {
         };
     }
 
-    // A comparison of two integers, or (`T_EQ`, `T_NE`) of two booleans or two other values.
-    // The terms of wrapping sum `a` (a sum converted to width `w` and signedness `sg`) into `out`, an inner
-    // sum's conversion to the same type dropped (it keeps the residue the outer one takes), and the sum of
-    // its constants in that type; None for another term, or past SUM_TERMS terms.
     fn sum_terms(self: &Self, a: u32, w: u16, sg: bool, out: &mut Vector<u32>) Option<Num> {
         let x = self.ts[a as usize];
         if x.op != T_CAST || self.ts[x.a as usize].op != T_ADD {
@@ -3286,11 +3125,8 @@ extend Terms {
         return Some(Terms::wrap(c, w, sg));
     }
 
-    /// Whether goal `g` holds by the terms of wrapping sums alone: an equality of two sums of one type with
-    /// the same terms, each as often, and the same constant, in any order and grouping
-    /// (`a.wrapping_add(b).wrapping_add(c) == a.wrapping_add(b.wrapping_add(c))`), or a conjunction of such
-    /// goals. The solver decides an equality's bits; two adders that group the terms differently are past
-    /// its budget at 64 bits. As a fact, the equality stays an atom that links the two sums.
+    /// Decides whether `g` is an equality (or conjunction of equalities) of same-type wrapping sums with
+    /// identical term multisets and constants, bypassing exponential 64-bit adder equivalence in SAT.
     pub(package) fn sums_equal(self: &Self, g: u32) bool {
         let t = self.ts[g as usize];
         if t.op == T_AND {
@@ -3336,8 +3172,6 @@ extend Terms {
         if a == b {
             return self.boolean(op == T_LE || op == T_EQ);
         }
-        // A constant against a value of another integer type is the constant of the value's type where it
-        // fits, so that `n as int == 4` and `n == 4` are one atom.
         if x.op == T_INT != (y.op == T_INT) {
             let (c, v) = pick(x.op == T_INT, (x, y), (y, x));
             if v.w > W_BOOL && (c.w != v.w || c.sg != v.sg) {
@@ -3373,10 +3207,6 @@ extend Terms {
                 }
             }
         }
-        // Two aggregates of one shape are equal where each two members at one place are; an aggregate and
-        // another value of its type, where each member is that value's member at its place.
-        // Two variant literals (`T_AGG` marked with the variant, `Prover::rvalue`) of different variants differ;
-        // a variant literal and another value are an atom (their variants may differ).
         if (op == T_EQ || op == T_NE) && x.op == T_AGG && y.op == T_AGG && x.k_ix != y.k_ix && *self.num_ref(&x) != *self.num_ref(
             &y,
         ) && x.w == W_OTHER && y.w == W_OTHER {
@@ -3407,7 +3237,6 @@ extend Terms {
                 self.not(r)
             };
         }
-        // An order against a constant is a comparison of its operands.
         if x.op == T_ORD && y.op == T_INT {
             return self.ord_vs(op, x, self.num(&y), false);
         }
@@ -3420,11 +3249,9 @@ extend Terms {
         return self.make0(op, a, b, W_BOOL, false);
     }
 
-    // `s op c` for the order `s` of `o.a` and `o.b` (-1, 0 or 1) and constant `c`; `flip`: `c op s`.
     fn ord_vs(self: &mut Self, op: u8, o: Term, c: Num, flip: bool) u32 {
         let m1 = wide(-1);
         let one = Num::one();
-        // s < c and s <= c by c; c < s is not s <= c, c <= s is not s < c.
         if flip && (op == T_LT || op == T_LE) {
             let r = self.ord_vs(pick(op == T_LT, T_LE, T_LT), o, c, false);
             return self.not(r);
@@ -3446,7 +3273,6 @@ extend Terms {
             }
             return self.boolean(false);
         }
-        // s < c is s <= c - 1.
         let d = if lt {
             c - one
         } else {
@@ -3464,7 +3290,6 @@ extend Terms {
         return self.boolean(true);
     }
 
-    // The order of integers `a` and `b` (-1, 0 or 1), of type (`w`, `sg`).
     pub(package) fn ord(self: &mut Self, a: u32, b: u32, w: u16, sg: bool) u32 {
         return self.make0(T_ORD, a, b, w, sg);
     }
@@ -3492,7 +3317,6 @@ extend Terms {
         return self.make0(T_NOT, a, 0, W_BOOL, false);
     }
 
-    // Read-only `not`: returns the negated term's id if it already exists, else `NONE`.
     pub(package) const fn find_not(self: &Self, a: u32) u32 {
         let x = self.ts[a as usize];
         if x.op == T_BOOL {
@@ -3542,7 +3366,6 @@ extend Terms {
         return self.make0(T_OR, pick(a < b, a, b), pick(a < b, b, a), W_BOOL, false);
     }
 
-    // A `const fn` call of the callee keyed `key` over the arguments `xs`, of type (`w`, `sg`).
     pub(package) fn call(self: &mut Self, key: u64, xs: &Vector<u32>, w: u16, sg: bool) u32 {
         return self.call_s(key, xs.as_slice(), w, sg);
     }
@@ -3555,7 +3378,6 @@ extend Terms {
         return self.make_k(T_CALL, a, xs.len as u32, w, sg, u64_val(key));
     }
 
-    // A function term of key `k` (a key no callee's `u64` key reaches: the prover's own functions).
     pub(package) fn call_k(self: &mut Self, k: Num, xs: &Vector<u32>, w: u16, sg: bool) u32 {
         return self.call_ks(k, xs.as_slice(), w, sg);
     }
@@ -3580,7 +3402,6 @@ extend Terms {
         return self.make_k(op, a, xs.len as u32, W_OTHER, false, k);
     }
 
-    // `v` with member `key` replaced by `x`.
     pub(package) fn upd(self: &mut Self, v0: u32, key: u32, x: u32) u32 {
         let xt = self.ref_at(x);
         if xt.op == T_SEL && xt.a == v0 && xt.b == key {
@@ -3598,7 +3419,6 @@ extend Terms {
         return self.make0(T_UPD, a, 3, W_OTHER, false);
     }
 
-    // Member read `sel(v, key)` of width `w` and sign `sg` where the table indexes it, else NONE.
     pub(package) const fn find_sel(self: &Self, v: u32, key: u32, w: u16, sg: bool) u32 {
         if unlikely(self.ix_ctrl.len() == 0) {
             return NONE;
@@ -3608,8 +3428,6 @@ extend Terms {
         return hit;
     }
 
-    // Member `key` of `v`, of type (`w`, `sg`): an aggregate's member, through its updates where the
-    // keys are the same term or two constants (one key where their values are equal, of any widths).
     pub(package) fn sel(self: &mut Self, v0: u32, key: u32, w: u16, sg: bool) u32 {
         let mut v = v0;
         let tp = self.ts.as_ptr();
@@ -3647,7 +3465,6 @@ extend Terms {
         return self.make0(T_SEL, v, key, w, sg);
     }
 
-    // The range of type (`w`, `sg`) as (lo, hi).
     pub(package) fn range(w: u16, sg: bool) (Num, Num) {
         if sg {
             if w <= 63 {
@@ -3678,7 +3495,6 @@ extend Terms {
         return Num::zero(), Num::from_big(BigInt::one().shl(w as usize) - BigInt::one());
     }
 
-    // The value of the low `w` bits of non-negative `v` in a type of signedness `sg`.
     pub(package) fn wrap(v: Num, w: u16, sg: bool) Num {
         if w == 0 {
             return Num::zero();
@@ -3689,8 +3505,6 @@ extend Terms {
         return Num::from_big(wrap_w::<NUM_BITS>(v.to_big(), w, sg));
     }
 
-    // Whether integer `t` is in its type's range, as a formula.
-    // Whether the value of integer `t` is one of type (`w`, `sg`).
     pub(package) fn in_type(self: &mut Self, t: u32, w: u16, sg: bool) u32 {
         if w == W_INT {
             return self.boolean(true);
@@ -3712,13 +3526,6 @@ extend Terms {
         return self.in_type(t, x.w, x.sg);
     }
 
-    // The bounds of atom `t`, None where it has none: its type's range, narrowed for a remainder by a
-    // positive constant and a mask of an unsigned value. A product of two unknowns is an exact value,
-    // which may lie outside its type (an overflow obligation asks whether it does), an `int` or `nat`
-    // one too: its bounds are the products of its operands' ranges, None when one leaves B bits or an
-    // operand is such a product or an `int` or `nat`.
-    // Bit-position count of integer `a` (`mode`: 0 leading_zeros, 1 bit_length, 2 trailing_zeros) in
-    // type (`w`, `sg`), constant-folded when `a` is a constant.
     pub(package) fn clz(self: &mut Self, a: u32, mode: i64, w: u16, sg: bool) u32 {
         let x = self.ts[a as usize];
         let aw = x.w as usize;
@@ -3808,8 +3615,6 @@ extend Terms {
         return Some((lo, hi));
     }
 
-    // The least value of atom `t`: its bounds' (`bounds`), 0 for a `nat` whose value is one (`nat_valued`),
-    // None where it has none.
     pub(package) fn low(self: &Self, t: u32) Option<Num> {
         if self.ref_at(t).w == W_NAT && self.nat_valued(t, 0) {
             return Some(Num::zero());
@@ -3820,10 +3625,9 @@ extend Terms {
         };
     }
 
-    // Whether `nat` term `t` is at least 0 by what it is: a variable, a call, a member or a load (each checked
-    // at least 0 where it is made), a constant at least 0, or a product, quotient or remainder of such
-    // values. An operation typed `nat` over an `int` is not: `x as nat` keeps the term `x`, its fact `x >= 0`
-    // only on the path, so `(i as nat) / 3` of a spec function's other branch may be below 0.
+    /// Reports whether `nat` term `t` is unconditionally `>= 0` by construction (not path-dependent).
+    /// An operation typed `nat` over `int` is excluded because `x as nat` retains `x`, whose `x >= 0`
+    /// proof may hold only on another branch.
     pub(package) fn nat_valued(self: &Self, t: u32, depth: u32) bool {
         let x = self.ref_at(t);
         if x.op == T_INT {
@@ -3846,7 +3650,6 @@ extend Terms {
         return true;
     }
 
-    // Both bounds of atom `t` in one `bounds` call (plus `W_NAT` `nat_valued` low bound).
     pub(package) fn atom_bounds(self: &Self, t: u32) (Option<Num>, Option<Num>) {
         let lo_nat = self.ref_at(t).w == W_NAT && self.nat_valued(t, 0);
         if let Some((l, h)) = self.bounds(t) {
@@ -3866,7 +3669,6 @@ extend Terms {
         return lo, None;
     }
 
-    // The greatest value of atom `t` (`bounds`), None where it has none.
     pub(package) fn high(self: &Self, t: u32) Option<Num> {
         return switch self.bounds(t) {
             Some((_l, h)) => Some(h),
@@ -3874,7 +3676,6 @@ extend Terms {
         };
     }
 
-    // The operands of term `t` that are terms, in order, into `out` (cleared first).
     pub(package) fn operands(self: &Self, t: u32, out: &mut Vector<u32>) {
         out.clear();
         self.push_ops(t, out);
@@ -3915,7 +3716,6 @@ extend Terms {
     }
 }
 
-// Portable 128-bit SIMD bulk memory fill and copy helpers used across the prover modules.
 @always_inline
 pub(package) const fn simd_fill_u32(p: []mut u32, val: u32) {
     let n = p.len();
@@ -4002,7 +3802,6 @@ pub(package) const fn simd_copy_u64(dst: []mut u64, src: []u64) {
     }
 }
 
-// Grow `v` to length `n`, zeroing only the newly added tail `old..n` via `resize_default` (`memset`).
 @cold
 @noinline
 pub(package) fn vec_grow_zero_u16(v: &mut Vector<u16>, n: usize) {
@@ -4011,7 +3810,6 @@ pub(package) fn vec_grow_zero_u16(v: &mut Vector<u16>, n: usize) {
     }
 }
 
-// Grow `v` to length `n`, zeroing only the newly added tail `old..n` via `resize_default` (`memset`).
 @cold
 @noinline
 pub(package) fn vec_grow_zero_u32(v: &mut Vector<u32>, n: usize) {
@@ -4020,7 +3818,6 @@ pub(package) fn vec_grow_zero_u32(v: &mut Vector<u32>, n: usize) {
     }
 }
 
-// Ensure `v` has length `n` without copying dead elements on growth or zeroing already-live slots.
 @inline
 pub(package) fn vec_prep_u32(v: &mut Vector<u32>, n: usize) {
     if v.len() < n {
@@ -4107,8 +3904,6 @@ extend HashU32Slot as Default {
     }
 }
 
-// O(1) generation-stamped open-addressing u32 -> u32 hash table: avoids O(max_term_id) allocations
-// on sparse per-query/per-lemma tables while keeping O(1) stamp clear and cache-local probing.
 pub(package) struct HashU32U32 {
     slots: Vector<HashU32Slot>,
     len: usize,
@@ -4302,8 +4097,6 @@ extend FastU32Slot as Default {
 
 const HYBRID_FAST_CAP: usize = 32768;
 
-/// Generation-stamped `u32 -> u32` map with a bounded O(1) direct-indexed fast array
-/// (`k < HYBRID_FAST_CAP`, <= 256 KiB) and a sparse `HashU32U32` overflow for large keys.
 pub(package) struct HybridU32Map {
     fast: Vector<FastU32Slot>,
     ovf: HashU32U32,
@@ -4513,7 +4306,6 @@ extend HashU32SetSlot as Default {
     }
 }
 
-// O(1) generation-stamped open-addressing u32 set for sparse term-id working sets.
 pub(package) struct HashU32Set {
     slots: Vector<HashU32SetSlot>,
     len: usize,
@@ -4661,8 +4453,6 @@ extend HashU64Slot as Default {
     }
 }
 
-// O(1) generation-stamped open-addressing u64 -> u32 hash table: 16-byte packed slots (single cache line
-// per probe), single-mul hash, O(1) clear, zero SipHash or drop_entries scans on reset.
 pub(package) struct HashU64U32 {
     pub(package) slots: Vector<HashU64Slot>,
     pub(package) len: usize,
@@ -4887,7 +4677,6 @@ extend HashU64U32 {
     }
 }
 
-// 64-bit binary Stein GCD (ctz-based, zero division).
 @inline
 pub(package) const fn gcd_u64(a0: u64, b0: u64) u64 {
     if a0 == 0 {
@@ -4935,7 +4724,6 @@ pub(package) fn zero_vec<T: Copy + Default>(v: &mut Vector<T>) {
     }
 }
 
-// If `b > 0` is a power of two (`2^k`), returns `k as i32`; else `-1`.
 @inline
 pub(package) const fn big_pow2_exp(b: &BigInt) i32 {
     if b.is_negative() || b.is_zero() {
@@ -4959,7 +4747,6 @@ pub(package) const fn big_pow2_exp(b: &BigInt) i32 {
     return tz as i32;
 }
 
-// Exact Euclidean remainder `a.rem_euclid(2^k)` (`k < NUM_BITS`) via bit masking of two's-complement limbs.
 @inline
 pub(package) const fn big_mod_pow2(a: &BigInt, k: usize) BigInt {
     let mut r = BigInt::zero();
@@ -4974,7 +4761,6 @@ pub(package) const fn big_mod_pow2(a: &BigInt, k: usize) BigInt {
     return r;
 }
 
-// Whether non-negative `x` fits in 128 bits (`limbs[2..9] == 0`).
 @inline
 pub(package) const fn fits_u128_w(x: &BigInt) bool {
     return (x.limb(2) | x.limb(3) | x.limb(4) | x.limb(5) | x.limb(6) | x.limb(7) | x.limb(8)) == 0;
@@ -4988,7 +4774,6 @@ pub(package) const fn u128_to_big(lo: u64, hi: u64) BigInt {
     return r;
 }
 
-// Fast 128-bit GCD with 1-step Euclidean reduction when widths differ sharply.
 pub(package) fn gcd_u128(mut a0: u64, mut a1: u64, mut b0: u64, mut b1: u64) (u64, u64) {
     for _ in 0..256u32 {
         if a1 == 0 && b1 == 0 {
@@ -5062,7 +4847,6 @@ pub(package) fn gcd_u128(mut a0: u64, mut a1: u64, mut b0: u64, mut b1: u64) (u6
     return (1, 0);
 }
 
-// Fast Euclidean division of `BigInt` with power-of-two and 128-bit (`u128`) fast paths.
 pub(package) fn big_div_euclid(a: &BigInt, b: &BigInt) BigInt {
     let pk = big_pow2_exp(b);
     if pk >= 0 {
@@ -5102,7 +4886,6 @@ pub(package) fn big_div_euclid(a: &BigInt, b: &BigInt) BigInt {
     return a.div_euclid(b);
 }
 
-// Fast Euclidean remainder of `BigInt` with power-of-two and 128-bit (`u128`) fast paths.
 pub(package) fn big_rem_euclid(a: &BigInt, b: &BigInt) BigInt {
     let pk = big_pow2_exp(b);
     if pk >= 0 {
@@ -5142,8 +4925,6 @@ pub(package) fn big_rem_euclid(a: &BigInt, b: &BigInt) BigInt {
     return a.rem_euclid(b);
 }
 
-// The greatest common divisor of two non-negative values: Euclid in BigInt on the stack,
-// stripping powers of two first and falling to binary Stein once both fit 64 or 128 bits.
 pub(package) fn gcd(a0: Num, b0: Num) Num {
     if b0.is_zero() {
         return a0;
@@ -5229,7 +5010,6 @@ pub(package) fn gcd(a0: Num, b0: Num) Num {
     return Num::one();
 }
 
-// Whether non-negative `x` fits 64 bits: every limb past the first is 0.
 @inline
 fn fits_u64(x: &Num) bool {
     if x.is_inline() {
@@ -5242,13 +5022,11 @@ fn fits_u64(x: &Num) bool {
     return fits_u64_w(&b);
 }
 
-// Whether signed `x` fits in an `i64`: bit 63 matches its sign and every upper limb is sign-extended.
 @inline
 pub(package) fn fits_i64(x: &Num) bool {
     return x.in_i64();
 }
 
-// |x|, None for the one value whose magnitude leaves B bits.
 pub(package) fn mag(x: Num) Option<Num> {
     if x.is_negative() {
         return ck(Num::zero().checked_sub(&x));
@@ -5256,7 +5034,6 @@ pub(package) fn mag(x: Num) Option<Num> {
     return Some(x);
 }
 
-// The gcd of the coefficients [s, e) of `v` (0 for none), None when one has no B-bit magnitude.
 pub(package) fn coef_gcd(v: &Vector<LinTerm>, s: usize, e: usize) Option<Num> {
     let mut g = Num::zero();
     let one = Num::one();
@@ -5280,7 +5057,6 @@ pub(package) fn coef_gcd(v: &Vector<LinTerm>, s: usize, e: usize) Option<Num> {
     return Some(g);
 }
 
-// `c * v`, None past B bits; without a product for the factors 1 and -1, the scales of most forms.
 const fn scale(c: Num, v: Num) Option<Num> {
     if c == Num::one() {
         return Some(v);
@@ -5291,7 +5067,6 @@ const fn scale(c: Num, v: Num) Option<Num> {
     return ck(c.checked_mul(&v));
 }
 
-// `k + c * v`, into `k`; false past B bits.
 pub(package) fn add_product(k: &mut Num, c: Num, v: Num) bool {
     if v.raw == 0 || c.raw == 0 {
         return true;
@@ -5324,8 +5099,7 @@ pub(package) struct LinTerm {
     pub(package) atom: u32,
 }
 
-// `r` unless it is the least number of NUM_BITS bits, which has no negation: no number of the prover is,
-// so each negation fits. A checked operation's result goes through it.
+/// Rejects `-2^(NUM_BITS - 1)` from all checked arithmetic so every surviving `Num` has an exact negation.
 @inline
 pub(package) fn ck(r: Option<Num>) Option<Num> {
     if let Some(v) = r {
@@ -5344,8 +5118,6 @@ pub(package) fn ck(r: Option<Num>) Option<Num> {
     return r;
 }
 
-// Sort the terms [s, e) of `v` by atom and merge equal atoms, dropping zero coefficients; the new end,
-// none when a merged coefficient leaves B bits.
 pub(package) fn merge_terms(v: &mut Vector<LinTerm>, s: usize, e: usize) Option<usize> {
     let n = e - s;
     if n == 0 {
@@ -5426,7 +5198,6 @@ fn merge_terms_many(vp: []mut LinTerm, s: usize) Option<usize> {
             }
         }
         if !sorted {
-            // In-place heapsort by `atom` (zero heap allocations).
             let mut start = n / 2;
             while start > 0 {
                 start -= 1;
@@ -5501,16 +5272,12 @@ fn merge_terms_many(vp: []mut LinTerm, s: usize) Option<usize> {
     return Some(s + o);
 }
 
-// `sum(c * atom) + k <= 0`, its terms [start, start + len) of a pool, sorted by atom.
 pub(package) struct Row {
     pub(package) k: Num,
     pub(package) start: u32,
     pub(package) len: u32,
 }
 
-// Add `c * t` to the linear form in `out` (its constant in `k`): sums, differences, negations and
-// products by a constant are taken apart, every other term is an atom. False when a coefficient
-// leaves B bits or the walk passes LIN_MAX steps. `stack` is scratch.
 pub(package) fn lin_form(
     tm: &Terms,
     t: u32,
@@ -5598,7 +5365,6 @@ const fn cswap_u64_slice(p: []mut u64, i: usize, j: usize) {
     p[j] = pick(lt, a, b);
 }
 
-// Branchless 4-element sorting network on `p[0..4]`.
 @always_inline
 const fn sort4_u64(p: []mut u64) {
     let mut a = p[0];
@@ -5626,8 +5392,6 @@ const fn sort4_u64(p: []mut u64) {
     p[3] = d;
 }
 
-// Branchless small sort for `n <= 48`: sorting networks up to 4, branchless bubble-down up to 8,
-// insertion sort for 9..=48.
 const fn sort_u64_small(p: []mut u64) {
     let n = p.len();
     if n <= 1 {
@@ -5684,7 +5448,6 @@ const fn sort_u64_small(p: []mut u64) {
     }
 }
 
-// 4-unrolled scalar exclusive prefix sum over a 256-entry radix histogram.
 @inline
 const fn prefix_sum_256_u32(p: &mut [u32; 256]) {
     let mut sum: u32 = 0;
@@ -5747,8 +5510,6 @@ const fn radix_pass_u64(src: []u64, dst: []mut u64, sh: u64, c: &mut [u32; 256])
     }
 }
 
-// 8-bit LSD radix sort using caller-owned persistent `buf` (zero stack `memset` for `buf`),
-// L1-resident `cnt[256]`, and scalar exclusive prefix sums.
 @noinline
 const fn radix_sort_u64_into(p: []mut u64, diff: u64, buf: []mut u64) {
     let n = p.len();
@@ -5776,15 +5537,12 @@ const fn radix_sort_u64_into(p: []mut u64, diff: u64, buf: []mut u64) {
     }
 }
 
-// 8-bit LSD radix sort using a stack scratch buffer of `CAP` elements (`n <= CAP`), skipping every
-// byte position where `diff` has no varying bits.
 @noinline
 const fn radix_sort_u64_buf<const CAP: usize>(p: []mut u64, diff: u64) {
     let mut buf: [u64; CAP] = [0; CAP];
     radix_sort_u64_into(p, diff, &mut buf[0..CAP]);
 }
 
-// Fast 4-wide unrolled scan returning `(diff, out_of_order)` over `p[0..n]` (`n >= 2`).
 @inline
 const fn scan_diff_ooo_u64(p: []u64) (u64, bool) {
     let n = p.len();
@@ -5813,8 +5571,6 @@ const fn scan_diff_ooo_u64(p: []u64) (u64, bool) {
     return diff, ooo != 0;
 }
 
-// In-place iterative introsort for medium arrays (`48 < n <= 192`): avoids 256-bucket radix
-// overhead and stack buffer zeroing.
 @noinline
 const fn sort_u64_mid(p: []mut u64) {
     let n = p.len();
@@ -5909,7 +5665,6 @@ const fn sort_u64_mid(p: []mut u64) {
     }
 }
 
-// Fast sort: insertion for `<= 48`, in-place introsort for `<= 192`, persistent-scratch radix above.
 pub(package) fn sort_u64_scratch(p: []mut u64, buf: &mut Vector<u64>) {
     let n = p.len();
     if n <= 48 {
@@ -5935,8 +5690,6 @@ pub(package) fn sort_u64_scratch(p: []mut u64, buf: &mut Vector<u64>) {
     radix_sort_u64_into(p, diff, buf.as_mut_slice());
 }
 
-// Like `sort_u64_scratch`, but for arrays whose low 32 bits are either already in ascending order
-// (so stable radix sort on bits 32..63 preserves them) or uniquely determined by bits 32..63.
 pub(package) fn sort_u64_hi32_scratch(p: []mut u64, buf: &mut Vector<u64>) {
     let n = p.len();
     if n <= 48 {
@@ -5963,7 +5716,6 @@ pub(package) fn sort_u64_hi32_scratch(p: []mut u64, buf: &mut Vector<u64>) {
     radix_sort_u64_into(p, hi_diff, buf.as_mut_slice());
 }
 
-// Heapsort fallback for worst-case depth on huge (`n > 4096`) arrays.
 @noinline
 const fn heapsort_u64(p: []mut u64) {
     let n = p.len();
@@ -6033,7 +5785,6 @@ const fn heapsort_u64(p: []mut u64) {
     }
 }
 
-// Dispatch `p[0..n]` (`n <= 4096`) to small sort, in-place introsort, or stack-buffered radix sort.
 const fn sort_u64_upto_4096(p: []mut u64) {
     let n = p.len();
     if n <= 48 {
@@ -6053,8 +5804,6 @@ const fn sort_u64_upto_4096(p: []mut u64) {
     }
 }
 
-// Branchless BlockQuicksort partition for `p[lo..hi]` (`hi - lo > 4096`), returning `split` in
-// `(lo, hi)` with `p[lo..split] <= pivot <= p[split..hi]`.
 const fn block_partition_u64(p: []mut u64, lo: usize, hi: usize) usize {
     let len = hi - lo;
     let mid = lo + (len >> 1);
@@ -6162,8 +5911,6 @@ const fn block_partition_u64(p: []mut u64, lo: usize, hi: usize) usize {
     return pick(i >= hi, hi - 1, pick(i <= lo, lo + 1, i));
 }
 
-// Iterative branchless BlockQuicksort for `n > 4096`, delegating every subrange `<= 4096` to
-// 8-bit LSD radix sort and falling back to heapsort on pathological depth.
 @noinline
 const fn sort_u64_large(p: []mut u64) {
     let n = p.len();
@@ -6218,9 +5965,6 @@ const fn sort_u64_large(p: []mut u64) {
     }
 }
 
-// Direct ascending sort of `u64` slices without generic `Ord`/`OrdLess` dispatch: branchless small
-// sort (`n <= 48`), stack-buffered 8-bit LSD radix sort skipping uniform bytes (`n <= 4096`), and
-// iterative branchless BlockQuicksort with heapsort fallback (`n > 4096`).
 pub(package) const fn sort_u64_slice(p: []mut u64) {
     let n = p.len();
     if n <= 48 {
@@ -6238,9 +5982,6 @@ pub(package) const fn sort_u64(v: &mut Vector<u64>) {
     sort_u64_slice(v.as_mut_slice());
 }
 
-// ---- TCB soundness proofs ----------------------------------------------------------------------
-
-// Pure `const fn` counterparts over `Int<B>` for the TCB soundness lemmas below and `Terms::wrap` / `gcd`.
 pub(package) const fn u64_val_w<const B: usize>(v: u64) Int<B> {
     let mut x = Int::<B>::zero();
     x.set_limb(0, v);

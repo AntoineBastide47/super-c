@@ -1,130 +1,105 @@
-// Name resolution over one module's Ast: binds every identifier/type reference to its declaring node and
-// records it in the Ast's resolution table (same-module NodeId or cross-module DefId) for the typechecker
-// and codegen to consume. Scopes are a flat symbol stack (not per-scope maps) with a hash index plus
-// per-symbol chain links, so scope exit is a truncate + relink. Also collects closure captures onto the
-// closure node and, in lint mode, runs the unused-binding / dead-store / unused-label passes.
+// Single-module name resolution, closure capture collection, and resolution-phase lints.
+// Mutates `Ast` in place using a flat chained symbol stack so scope exit is a truncate and relink.
+// Binds every identifier and type reference to a local `NodeId` or cross-module `DefId`;
+// in lint mode, reports unused bindings, adjacent dead stores, and unused loop labels.
+
 import lexer::token as tok;
 import ast::ast as *;
 import module::loader as loader;
 import utils::errors as diag;
 import utils::diag_codes as dc;
 
-/// Most type parameters one generic item may declare. Monomorphization stores an instance's type arguments
-/// inline in fixed 8-wide arrays, so this must not exceed that width.
+/// Maximum generic parameters per declaration; bounded by fixed 8-wide monomorphization argument arrays.
 pub(package) const MAX_TYPE_PARAMS: u32 = 8;
 
-/// Value vs type namespace. Stored on each Symbol so a scope-exit can recompute its index key.
 pub(package) enum Namespace {
     NS_VALUE,
     NS_TYPE,
 }
 
-/// One live binding on the scope stack. 16 bytes (a power-of-2 stride for the hot linear scope scan): the
-/// namespace rides in the top bit of `decl` (NodeIds are far below 2^31) so no separate `ns` byte is
-/// needed. Mask `decl & 0x7FFFFFFF` for the real NodeId; `decl >> 31` recovers the Namespace.
+/// Live binding on the flat scope stack (16 bytes). The `Namespace` rides in bit 31 of `decl`
+/// (`decl & 0x7FFFFFFF` is the `NodeId`; `decl >> 31` is the `Namespace`).
 pub(package) struct Symbol {
     pub(package) hash: u32,
     pub(package) decl: NodeId,
     pub(package) name: tok::Span,
 }
 
-/// An open closure being resolved: a value ref binding below `floor` is a CAPTURE (copied into its env by
-/// codegen), collected here (deduped, discovery order) and committed to the node's `captures` at exit.
 pub(package) struct ClosureScope {
     pub(package) floor: u32,
     pub(package) caps: Vector<NodeId>,
     pub(package) node: NodeId,
 }
 
-/// Single-module resolver. Mutates the module's Ast IN PLACE through a borrowed reference: the Ast
-/// never leaves its `Package.modules` slot, so package-level lookups that land back on this module
-/// read the live tree with no override indirection.
+/// Single-module resolver mutating `ast` in place so package-level lookups landing back on this
+/// module observe the live tree without indirection.
 pub(package) struct Resolver<'a> {
     pub(package) ast: &'a mut Ast,
     pub(package) source: str<'a>,
-    pub(package) symbols: Vector<Symbol>, // flat stack of live symbols across all open scopes
-    pub(package) symbol_previous: Vector<u32>, // chain links parallel to symbols, encoded as index + 1
-    pub(package) scope_starts: Vector<u32>, // stack of symbols.len at each scope entry
-    pub(package) symbol_index: Map<u64, u32>, // (namespace, name hash) -> newest matching symbol index + 1
-    pub(package) current_self: DefId, // decl 'Self' refers to inside the current interface/extension
-    pub(package) cur_fn: NodeId, // the function whose body is being resolved (NODE_NONE: none)
-    // The depth of ghost code around the name under resolution: a spec function or a lemma, a contract
-    // clause, an `assert .. by` block, a `ghost` statement. Only ghost code names `int` and `nat`, and
-    // reads or writes a ghost variable.
+    pub(package) symbols: Vector<Symbol>,
+    pub(package) symbol_previous: Vector<u32>,
+    pub(package) scope_starts: Vector<u32>,
+    pub(package) symbol_index: Map<u64, u32>,
+    pub(package) current_self: DefId,
+    pub(package) cur_fn: NodeId,
+    // Ghost nesting depth (`spec fn`, `lemma`, contracts, `assert .. by`, `ghost`); gates `int`/`nat` and ghost vars.
     ghost: u32,
-    // The bindings of `ghost let` statements (their decl nodes).
     ghost_decls: Set<NodeId>,
-    // The calls whose arguments are under resolution and whose callee only the type check names (a
-    // method, a path): a lemma's arguments are ghost code (`Ast::ghost_refs`), innermost last.
+    // Calls whose callees resolve during typecheck (methods/paths); deferred for lemma ghost-arg checks.
     later_calls: Vector<NodeId>,
-    // The type aliases of the open interface/extend blocks, innermost from `self_aliases_start`, for the
-    // `Self::Assoc` projection.
     pub(package) self_aliases: Vector<NodeId>,
     pub(package) self_aliases_start: u32,
-    pub(package) closures: Vector<ClosureScope>, // open closures, innermost last
-    pub(package) cap_seen: Set<u64>, // closure depth << 32 | decl, for every capture an open closure recorded
-    pub(package) package: *const loader::Package, // for resolving `import`ed module-qualified names (null = none)
-    pub(package) mod_names: Vector<ModEntry>, // leading-segment module names (alias / single-segment path), import order
-    pub(package) mod_index: Map<u32, u32>, // name hash -> newest `mod_names` index + 1 with that hash
-    // The glob search order: each `import P as *;` module, then its transitive imports, in import order.
-    // A module sits at its first position only: a later copy would repeat that probe's miss.
+    pub(package) closures: Vector<ClosureScope>,
+    pub(package) cap_seen: Set<u64>,
+    pub(package) package: *const loader::Package,
+    pub(package) mod_names: Vector<ModEntry>,
+    pub(package) mod_index: Map<u32, u32>,
+    // Deduplicated glob-import search order (direct glob modules, then transitive imports).
     pub(package) glob_mids: Vector<ModuleId>,
     pub(package) errors: diag::Errors,
     pub(package) lint: bool,
-    pub(package) lint_decls: Vector<NodeId>, // lets/params declared during resolution (lint only): the unused
-    // Pass walks only these, so @platform-dropped items (parsed but never resolved) can't false-positive.
-    pub(package) bin_spine: Vector<NodeId>, // `resolve_expr`'s stack of left-nested binary nodes (shared by nested walks)
-    pub(package) lt_owners: Vector<NodeId>, // open decls (and `for<..>` bounds) whose lifetime params are in scope
-    pub(package) closure_param: bool, // resolving a closure parameter's type: the lifetimes it names are the call's
-    pub(package) build_names: bool, // the module is the build-constant module: it may declare the reserved names
-    pub(package) target_names: bool, // the module is std's `target`: it declares the build-constant enums
+    // Declarations actually resolved; limits unused-binding lint so `@platform`-dropped items never warn.
+    pub(package) lint_decls: Vector<NodeId>,
+    // Reusable stack for iterative left-spine descent in `resolve_expr`.
+    pub(package) bin_spine: Vector<NodeId>,
+    pub(package) lt_owners: Vector<NodeId>,
+    pub(package) closure_param: bool,
+    pub(package) build_names: bool,
+    pub(package) target_names: bool,
 }
 
-/// A symbol-stack lookup result: the declaring node and its 1-based stack position (0 = not found).
 pub(package) struct SymLookup {
     pub(package) decl: NodeId,
     pub(package) idx: u32,
 }
-/// A module-qualified type split: module id (-1 = not qualified), the type-name node and its segment
-/// index (0 when not qualified).
 pub(package) struct ModQual {
     pub(package) mid: i32,
     pub(package) type_node: NodeId,
     pub(package) head: u32,
 }
-/// A leading-segment-as-module test result.
 pub(package) struct ModName {
     pub(package) found: bool,
     pub(package) mid: ModuleId,
 }
-/// One import usable as a leading path segment (its `as` alias, or a single-segment path), resolved once
-/// by scan_imports so per-reference probes never rescan the item list.
 pub(package) struct ModEntry {
     pub(package) name: tok::Span,
     pub(package) mid: ModuleId,
-    pub(package) previous: u32, // the entry before it with the same name hash, as index + 1 (0 = none)
-    pub(package) weak: bool, // a glob import's implicit last segment: a type in scope of that name wins
+    pub(package) previous: u32,
+    pub(package) weak: bool,
 }
-/// A labeled `break`, `continue` or loop: its label and its own span.
 pub(package) struct LabelFlow {
     pub(package) label: tok::Span,
     pub(package) span: tok::Span,
 }
-// Per-node lint facts (`Resolver::lint_module`), one byte per node: a resolution points at the decl, the
-// resolver declared it, it is address-taken or closure-captured (exempt from the dead-store lint).
-// The kind a path's qualifier reports when it names nothing (`x::y`: a type or a module).
 const QUALIFIER: str<'static> = "type or module";
 
 const L_USED: u8 = 1;
 const L_SEEN: u8 = 2;
 const L_EXEMPT: u8 = 4;
-// A dead-store finding before the exemption test: the first of two adjacent stores to `decl`.
 struct DeadStore {
     pub(package) first: NodeId,
     pub(package) decl: NodeId,
 }
-
-// Span-based helpers (no resolver state).
 
 const fn name_hash(src: str, s: tok::Span) u32 {
     let mut h: u32 = 2166136261u32;
@@ -153,7 +128,6 @@ const fn span_is(src: str, s: tok::Span, lit: str) bool {
     return src.slice(s.start as usize, s.end as usize) == lit;
 }
 
-// Order a (label, start) key against a labeled flow: by label text, then by span start.
 const fn label_flow_cmp(src: str, label: tok::Span, start: u32, f: &LabelFlow) i32 {
     let other = diag::span_str(src, f.label.start, f.label.end);
     let c = diag::span_str(src, label.start, label.end).cmp(&other);
@@ -178,7 +152,6 @@ const fn symbol_key(hash: u32, ns: u8) u64 {
 }
 
 extend Resolver {
-    /// A resolver over `ast` (mutated in place) with `package` (may be null) supplying imports.
     pub(package) const fn new<'a>(ast: &'a mut Ast, source: str<'a>, package: *const loader::Package) Resolver<'a> {
         return Resolver {
             ast: ast,
@@ -195,8 +168,6 @@ extend Resolver {
         return unsafe &*self.package;
     }
 
-    // The i-th element of `list`: refetched each call so a closure-capture commit that grows ast.children
-    // never leaves a dangling base pointer mid-iteration.
     const fn child(self: &Self, list: NodeList, i: u32) NodeId {
         return self.ast.list(list)[i as usize];
     }
@@ -204,8 +175,6 @@ extend Resolver {
     const fn name_span(self: &Self, name_node: NodeId) tok::Span {
         return self.ast.at_const(name_node).as_data.name.text;
     }
-
-    // scope stack ---------------------------------------------------------------------------------------.
 
     fn scope_enter(self: &mut Self) {
         self.scope_starts.push(self.symbols.len() as u32);
@@ -231,7 +200,6 @@ extend Resolver {
         self.symbol_previous.truncate(start as usize);
     }
 
-    // Whether `decl` is a pattern name without subpatterns (a binding or a unit variant).
     fn bare_pattern_name(self: &Self, decl: NodeId) bool {
         let n = self.ast.at_const(decl);
         return n.kind == NodeKind::NODE_PATTERN_NAME && n.as_data.pattern.children.len == 0;
@@ -286,9 +254,6 @@ extend Resolver {
             if span_eq(self.source, sname, name) {
                 let first = self.symbols[i].decl & 0x7FFFFFFFu32;
                 if self.bare_pattern_name(decl) && self.bare_pattern_name(first) {
-                    // A bare name in a pattern may be a unit variant (`(None, None)`), which only the
-                    // scrutinee's type tells: the checker reports the name bound twice
-                    // (`check_pattern_inner`), and uses resolve to the first.
                     self.ast.set_resolution(name_node, first);
                     return;
                 }
@@ -309,8 +274,6 @@ extend Resolver {
         }
     }
 
-    // Symbol-stack lookup. `idx` is the matched symbol's 1-based stack position (0 = not found), which
-    // tell whether a reference inside a closure binds to a variable declared OUTSIDE it (a capture).
     @always_inline
     fn sym_lookup(self: &Self, name: tok::Span, ns: Namespace) SymLookup {
         let hash = name_hash(self.source, name);
@@ -334,9 +297,6 @@ extend Resolver {
         return SymLookup { decl: NODE_NONE, idx: 0 };
     }
 
-    // module-qualified resolution -----------------------------------------------------------------------.
-
-    // Heap-join `count` name-span segments with "::". Caller frees.
     fn join_segs(self: &Self, seg_ids: []NodeId, count: u32) String {
         let mut total: usize = 0;
         let mut i: u32 = 0;
@@ -361,7 +321,6 @@ extend Resolver {
         return out;
     }
 
-    // The module id named by an import's path parts (its loaded "::"-joined path), or -1.
     fn import_target(self: &Self, parts: NodeList) i32 {
         if self.package == null {
             return -1;
@@ -372,14 +331,11 @@ extend Resolver {
         return pkg.find_in(self.ast.module, &buf);
     }
 
-    // Resolve every import ONCE, up front, which names denote modules as a single leading segment (the
-    // `as` alias, or a single-segment path) and which module ids are glob-imported. name_is_module and
-    // glob_lookup then probe these tables instead of rescanning the item list per reference.
     fn scan_imports(self: &mut Self) {
         if self.package == null {
             return;
         }
-        let mut glob_seen = Vector::<bool>::new(); // by module id: in glob_mids
+        let mut glob_seen = Vector::<bool>::new();
         let items = self.ast.at_const(self.ast.root).as_data.program.items;
         for i in 0..items.len {
             let id = self.child(items, i);
@@ -396,7 +352,6 @@ extend Resolver {
             if glob {
                 let clo = unsafe &*self.pkg().module_closure(m as ModuleId);
                 if glob_seen.len() == 0 {
-                    // Every module at most once: one allocation each.
                     let nm = self.pkg().modules.len();
                     glob_seen.resize_default(nm);
                     self.glob_mids.reserve(nm);
@@ -413,10 +368,6 @@ extend Resolver {
             if alias != NODE_NONE {
                 nm = alias;
             } else {
-                // The LAST segment is the default qualifier, for one segment or many: `import std::parallel
-                // ::sync;` binds `sync::`, which is what an alias was otherwise needed for. An explicit
-                // alias still wins, and a name already bound by an earlier import keeps it: two modules
-                // whose last segment matches need an alias to tell apart, exactly as before.
                 nm = self.child(parts, parts.len - 1);
             }
             if nm != NODE_NONE {
@@ -436,7 +387,6 @@ extend Resolver {
         }
     }
 
-    // True if `name` names an imported module usable as a single leading segment (via scan_imports' table).
     fn name_is_module(self: &Self, name: tok::Span) ModName {
         let mut e = switch self.mod_index.get(&name_hash(self.source, name)) {
             Some(h) => *h,
@@ -455,24 +405,20 @@ extend Resolver {
         return ModName { found: false, mid: 0 };
     }
 
-    // If a type path is module-qualified (`std::string::String`, or `alias::Type`), return its module id
-    // and the final segment node; otherwise mid = -1.
     fn module_qualified_type(self: &Self, parts: NodeList) ModQual {
         if self.package == null || parts.len < 2 {
             return ModQual { mid: -1, type_node: NODE_NONE, head: 0 };
         }
         let pkg = self.pkg();
         let ids = self.ast.list(parts);
-        // `alias::Type`; this module's own binding wins over a package-wide path of the same one word.
         if parts.len == 2 {
             let nm = self.name_is_module(self.name_span(ids[0]));
             if nm.found {
                 return ModQual { mid: nm.mid, type_node: ids[1], head: 1 };
             }
         }
-        // A type in scope wins over a one-segment module path not imported under its name.
         let head_in_scope = parts.len <= 3 && self.type_in_scope(self.name_span(ids[0]));
-        let buf = self.join_segs(ids, parts.len - 1); // module = every segment but the last
+        let buf = self.join_segs(ids, parts.len - 1);
         let m = if parts.len == 2 && head_in_scope {
             -1
         } else {
@@ -481,7 +427,6 @@ extend Resolver {
         if m >= 0 {
             return ModQual { mid: m, type_node: ids[(parts.len - 1) as usize], head: parts.len - 1 };
         }
-        // `module::Enum::Variant`: the type is the segment before the last.
         if parts.len >= 3 {
             let at = ids[(parts.len - 2) as usize];
             if parts.len == 3 {
@@ -503,13 +448,10 @@ extend Resolver {
         return ModQual { mid: -1, type_node: NODE_NONE, head: 0 };
     }
 
-    // Whether `name` names a type declared or imported in scope, or one a glob import brings.
     fn type_in_scope(self: &Self, name: tok::Span) bool {
         return self.sym_lookup(name, Namespace::NS_TYPE).decl != NODE_NONE || self.glob_lookup(name, true).node != NODE_NONE;
     }
 
-    // Look up `name` among the modules this module glob-imports (via scan_imports' table): one symbol
-    // probe, then one name-map probe per module. The first hit wins.
     fn glob_lookup(self: &Self, name: tok::Span, want_type: bool) loader::LookupHit {
         let miss = loader::LookupHit { node: NODE_NONE, mid: 0 };
         if self.glob_mids.len() == 0 {
@@ -531,7 +473,6 @@ extend Resolver {
         return miss;
     }
 
-    // The directory this module glob-imports without an index whose files declare `name` twice, or -1.
     fn glob_ambiguous(self: &Self, name: tok::Span, want_type: bool) i32 {
         let pkg = self.pkg();
         let sym = pkg.idx().syms.find(self.source.slice(name.start as usize, name.end as usize));
@@ -548,7 +489,6 @@ extend Resolver {
         return -1;
     }
 
-    // A prelude hit, or a miss when this module does not see it (`pub(package)` std items).
     fn prelude_seen(self: &Self, hit: loader::LookupHit) loader::LookupHit {
         let pkg = self.pkg();
         if hit.node == NODE_NONE || pkg.vis_ok(self.ast.module, hit.mid, pkg.decl_vis(hit.mid, hit.node)) {
@@ -557,7 +497,6 @@ extend Resolver {
         return loader::LookupHit { node: NODE_NONE, mid: 0 };
     }
 
-    // `mid::name` as this module sees it (`Package::qual_lookup`).
     fn qual_hit(self: &Self, mid: ModuleId, name: tok::Span, want_type: bool, amb: &mut bool) loader::LookupHit {
         let pkg = self.pkg();
         pkg.ensure_index();
@@ -568,7 +507,6 @@ extend Resolver {
         return pkg.qual_lookup(self.ast.module, mid, sym, want_type, amb);
     }
 
-    // Report `name`, which two files of directory module `mid` (or of one this module glob-imports) declare.
     fn ambiguous(self: &mut Self, mid: ModuleId, name: tok::Span) {
         let pkg = self.pkg();
         self.errors.emit_span(
@@ -583,7 +521,6 @@ extend Resolver {
         self.errors.note(format("import the file that declares the one you mean"));
     }
 
-    // The note of a qualified miss: the item exists but this module does not see it, or it is missing.
     fn qual_miss_note(self: &mut Self, mid: ModuleId, name: tok::Span) {
         let pkg = self.pkg();
         let sym = pkg.idx().syms.find(self.source.slice(name.start as usize, name.end as usize));
@@ -614,7 +551,6 @@ extend Resolver {
         }
     }
 
-    // Resolve a top-level decl `name` of module `mid` this module sees and record it (cross-module) on `ref`.
     fn resolve_module_decl(self: &mut Self, refn: NodeId, mid: ModuleId, name: tok::Span, want_type: bool, kind: str) {
         let mut amb = false;
         let hit = self.qual_hit(mid, name, want_type, &mut amb);
@@ -636,13 +572,11 @@ extend Resolver {
         }
     }
 
-    // Resolve a path-member expression `id` as `<module>::<decl>` (module may be many segments). Returns
-    // true if a module prefix matched (it has then handled or errored on the node).
     fn resolve_qualified_member(self: &mut Self, id: NodeId) bool {
         if self.package == null {
             return false;
         }
-        let mut chain: [NodeId; 32] = [[0] = NODE_NONE]; // `::` member nodes, outermost..innermost
+        let mut chain: [NodeId; 32] = [[0] = NODE_NONE];
         let mut cc: u32 = 0;
         let mut base = NODE_NONE;
         let mut curid = id;
@@ -672,7 +606,7 @@ extend Resolver {
         if bail {
             return false;
         }
-        let nn = cc + 1; // segment count: base + one per chain link
+        let nn = cc + 1;
         let mut seg: [NodeId; 33] = [[0] = NODE_NONE];
         seg[0] = base;
         let mut i: u32 = 1;
@@ -682,9 +616,6 @@ extend Resolver {
             seg[i as usize] = mem;
             i = i + 1;
         }
-        // Join the LONGEST candidate module prefix once; every shorter prefix is a byte prefix of it, so
-        // the probe loop shrinks the viewed length instead of re-joining (and re-allocating) per try. A
-        // one-segment prefix is its own source span and needs no join.
         let src = self.source;
         let buf = if nn > 2 {
             self.join_segs(seg[0..(nn - 1) as usize], nn - 1)
@@ -711,12 +642,11 @@ extend Resolver {
         }
         let mut handled = false;
         let mut done = false;
-        let mut m = nn - 1; // longest module prefix leaving >=1 trailing segment
+        let mut m = nn - 1;
         while m >= 1 && !done {
-            // A ONE-segment prefix is this module's own import binding before it is a package path. The
-            // other order lets any module anywhere hijack a local alias merely by importing a module whose
-            // path is that one word: `import time;` (ffi) in one file made every `time::` elsewhere resolve
-            // to it, including inside std, where the import plainly says std::time.
+            // Single-segment prefixes check this module's import bindings before package-wide paths
+            // so another file's single-segment import cannot hijack a local alias; an in-scope type
+            // beats an unimported one-segment module path.
             let mut found: i32 = -1;
             let mut aliased = false;
             if m == 1 {
@@ -726,15 +656,12 @@ extend Resolver {
                     aliased = true;
                 }
             }
-            // A type in scope (declared, imported or glob-imported) wins over a module path not
-            // imported under its name: `quat::identity()` with a glob-imported alias `quat`.
             if !aliased && (m != 1 || !self.type_in_scope(self.name_span(seg[0]))) {
                 found = self.pkg().find_in(self.ast.module, full_prefix.slice(0, plen));
             }
             if found >= 0 {
                 let mid = found as ModuleId;
                 if nn - m == 1 {
-                    // module::decl; a function (preferred) or type.
                     let dn = self.name_span(seg[m as usize]);
                     let mut amb = false;
                     let mut hit = self.qual_hit(mid, dn, false, &mut amb);
@@ -759,13 +686,11 @@ extend Resolver {
                     }
                     handled = true;
                 } else if nn - m == 2 {
-                    // module::Type::method; record the Type.
                     let chain1 = chain[1];
                     let tspan = self.name_span(seg[m as usize]);
                     self.resolve_module_decl(chain1, mid, tspan, true, "type");
                     handled = true;
                 }
-                // Deeper than module::Type::method is not supported here.
                 done = true;
             }
             if !done {
@@ -778,13 +703,7 @@ extend Resolver {
         return handled;
     }
 
-    // references ----------------------------------------------------------------------------------------.
-
-    // Commit a scope-stack hit: record captures and the resolution. `idx` is the matched symbol's 1-based
-    // stack position from sym_lookup.
     fn resolve_ref_hit(self: &mut Self, refn: NodeId, decl: NodeId, idx: u32, ns: Namespace) {
-        // A value binding declared outside an enclosing closure is a CAPTURE. Record it on every nested
-        // closure whose floor it sits below. Module-level items (functions/consts) never capture.
         if ns == Namespace::NS_VALUE && self.closures.len() != 0 && idx != 0 && idx - 1 < self.closures[self.closures.len() - 1].floor {
             let dk = self.ast.at_const(decl).kind;
             if dk == NodeKind::NODE_LET || dk == NodeKind::NODE_PARAMETER || dk == NodeKind::NODE_FOR || dk == NodeKind::NODE_INLINE_FOR || dk == NodeKind::NODE_IDENTIFIER || dk == NodeKind::NODE_PATTERN_NAME {
@@ -818,7 +737,6 @@ extend Resolver {
         self.ast.set_resolution(refn, decl);
     }
 
-    // Whether resolved callee `c` names a lemma, also with type arguments (`l::<T>`).
     fn is_lemma(self: &Self, c0: NodeId) bool {
         let c = if self.ast.at_const(c0).kind == NodeKind::NODE_GENERIC_SPECIALIZATION {
             self.ast.at_const(c0).as_data.specialization.expression
@@ -839,7 +757,6 @@ extend Resolver {
         return a.at_const(d.node).kind == NodeKind::NODE_FUNCTION && a.ext(d.node).function.is_lemma();
     }
 
-    // A name that missed the scope stack: builtin types, then the prelude/glob fallback, else an error.
     fn resolve_ref_miss(self: &mut Self, refn: NodeId, name: tok::Span, ns: Namespace, kind: str) {
         if ns == Namespace::NS_TYPE && is_builtin_type(self.source, name) {
             let spec_ty = self.ghost == 0 && (span_is(self.source, name, "int") || span_is(self.source, name, "nat"));
@@ -860,8 +777,6 @@ extend Resolver {
             }
             return;
         }
-        // Unqualified fallback: this module's glob imports, then the std prelude (an imported name
-        // shadows a prelude one, as a declaration does).
         if self.package != null {
             let pkg = self.pkg();
             let want_type = ns == Namespace::NS_TYPE;
@@ -886,18 +801,13 @@ extend Resolver {
             }
         }
         let nt = diag::span_str(self.source, name.start, name.end);
-        // `_` as a type leaves it to inference: the type checker allows it in a local's annotation and
-        // a call's type arguments only.
         if ns == Namespace::NS_TYPE && nt == "_" {
             return;
         }
-        // A compiler intrinsic has no declaration, and a bare value name that a variant spells may be
-        // the variant the expected type gives (`Some(x)`, `Circle(r)`): the type checker resolves both.
         if intrinsic_value_name(nt) || kind == "bare value" && self.variant_name(nt) {
             return;
         }
         if kind == QUALIFIER && self.package != null && self.prelude_module(nt) {
-            // `iter::count`: the prelude's items are in scope by name; its modules are not.
             self.errors.emit_span(dc::CANNOT_FIND_MODULE, name, format("cannot find module '{}'", nt));
             self.errors.note(format("'{}' is a std module: add 'import std::{};'", nt, nt));
             return;
@@ -910,7 +820,6 @@ extend Resolver {
         self.errors.note(format("check spelling, imports, and whether the item is declared before this use"));
     }
 
-    // Whether an enum of the package names a variant `name` (`PkgIndex::variant_names`).
     fn variant_name(self: &Self, name: str) bool {
         if self.package == null {
             return true;
@@ -920,7 +829,6 @@ extend Resolver {
         return s != loader::SYM_NONE && idx.variant_names.contains(&s);
     }
 
-    // Whether the std prelude holds a module named `name` (`std/<name>.spc`, loaded as `__std::<name>`).
     fn prelude_module(self: &Self, name: str) bool {
         let pkg = self.pkg();
         let mut path = String::from_str("__std::");
@@ -929,9 +837,6 @@ extend Resolver {
         return m >= 0 && pkg.modules[m as usize].prelude;
     }
 
-    // Does this name resolve in `ns`, without committing to it or reporting if it does not? The one caller
-    // is the generic-argument list, where `Foo<Bar>` is structurally ambiguous: `Bar` may name a type or a
-    // const, so both readings have to be tried before either is blamed.
     fn name_resolves(self: &Self, name: tok::Span, ns: Namespace) bool {
         if self.sym_lookup(name, ns).decl != NODE_NONE {
             return true;
@@ -953,15 +858,10 @@ extend Resolver {
         return false;
     }
 
-    // One generic argument, which the grammar cannot tell apart from a type. `parse_type_args` only takes a
-    // bare integer literal as a const value; every other argument is parsed as a type, so `Array<i64, N>`
-    // arrives here as a one-part type path whether `N` names a type or a const. Prefer the type reading, and
-    // take the value reading only when the name is not a type but IS a value, which is what lets a named
-    // const stand where a literal is otherwise required. A name that is neither falls through to
-    // `resolve_type`, so the diagnostic still blames a missing type.
+    // Resolves a syntactically ambiguous generic argument (`Foo<Bar>`): prefers the type namespace
+    // and falls back to a const value only when the name is not a type but is a value, keeping
+    // unresolved diagnostics anchored to missing types.
     fn resolve_generic_arg(self: &mut Self, a: NodeId) {
-        // A braced argument (`Foo<{N * 2}>`, `Foo<{E::A}>`) is an expression, and its names (the
-        // enclosing generic's own parameters, an enum variant's enum) resolve as in any expression.
         if self.ast.is_const_expr_arg(a) {
             self.resolve_expr(a);
             return;
@@ -976,7 +876,6 @@ extend Resolver {
                     return;
                 }
             }
-            // `m::B`: a module's public constant reads like the unqualified name.
             let mq = self.module_qualified_type(tp.parts);
             if tp.args.len == 0 && mq.mid >= 0 && mq.head == tp.parts.len - 1 {
                 let ns = self.name_span(mq.type_node);
@@ -995,8 +894,6 @@ extend Resolver {
         if name_node == NODE_NONE {
             return;
         }
-        // A seeded resolution (a desugar's synthesized callee or local use, re-applied by
-        // init_resolutions) stands: its text is not a name.
         if self.ast.resolution_def(refn).node != NODE_NONE {
             return;
         }
@@ -1009,19 +906,15 @@ extend Resolver {
         self.resolve_ref_miss(refn, name, ns, kind);
     }
 
-    // types ---------------------------------------------------------------------------------------------.
-
     fn resolve_bounds(self: &mut Self, bounds: NodeList) {
         for i in 0..bounds.len {
             let cid = self.child(bounds, i);
-            // A `for<'a>` bound binds its lifetimes over the bound itself.
             let lt_mark = self.lt_open(cid);
             self.resolve_type(cid);
             self.lt_owners.truncate(lt_mark as usize);
         }
     }
 
-    /// Bring `owner`'s lifetime params into scope; returns the mark `lt_owners` truncates back to.
     fn lt_open(self: &mut Self, owner: NodeId) u32 {
         let mark = self.lt_owners.len() as u32;
         if self.ast.lifetimes_of(owner).len != 0 {
@@ -1030,7 +923,6 @@ extend Resolver {
         return mark;
     }
 
-    /// Report lifetime `lt` unless it is `'static`, `'_` or a lifetime param in scope.
     fn resolve_lifetime(self: &mut Self, lt: NodeId) {
         if lt == NODE_NONE {
             return;
@@ -1048,7 +940,6 @@ extend Resolver {
                 let pn = self.ast.ext_name(self.child(lts, k));
                 if span_eq(self.source, self.ast.at_const(pn).as_data.name.text, name) {
                     found = true;
-                    // Every enclosing closure names it: its value holds that region.
                     if !self.closure_param {
                         for c in 0..self.closures.len() {
                             self.ast.closure_lts.push(self.closures[c].node as u64 << 32 | self.child(lts, k) as u64);
@@ -1070,7 +961,6 @@ extend Resolver {
         }
     }
 
-    /// Declare `owner`'s lifetime params, and check their outlives bounds; returns the `lt_owners` mark.
     fn declare_lifetimes(self: &mut Self, owner: NodeId) u32 {
         let mark = self.lt_open(owner);
         let lts = self.ast.lifetimes_of(owner);
@@ -1081,9 +971,6 @@ extend Resolver {
     }
 
     fn declare_generics(self: &mut Self, generics: NodeList) {
-        // Monomorphization carries an instance's type arguments in fixed-size arrays (`CgInst.args` /
-        // `TyArgs8` in codegen), so the arity has a hard ceiling. Rejecting it here: the one place every
-        // generic item declares its parameters: is what keeps those arrays from being written past.
         if generics.len > MAX_TYPE_PARAMS {
             let over = self.child(generics, MAX_TYPE_PARAMS);
             let sp = self.ast.at_const(over).span;
@@ -1098,21 +985,17 @@ extend Resolver {
             let gid = self.child(generics, i);
             let gp = self.ast.ext_gparam(gid);
             self.declare(gp.name, gid, Namespace::NS_TYPE);
-            // A const-generic param is also a value, so it resolves in value position (e.g. `[T; N]`).
             if gp.is_const {
                 self.declare(gp.name, gid, Namespace::NS_VALUE);
             }
             i = i + 1;
         }
-        // Bounds and defaults after every parameter is in scope, so they may refer to each other.
         i = 0;
         while i < generics.len {
             let gid = self.child(generics, i);
             let gp = self.ast.ext_gparam(gid);
             self.resolve_bounds(gp.bounds);
             if gp.default_type != NODE_NONE {
-                // A CONST parameter's default is a VALUE: a named constant spelled as a bare path, or
-                // a braced expression, so it resolves in the value namespace, not the type one.
                 let dk = self.ast.at_const(gp.default_type).kind;
                 if gp.is_const && dk == NodeKind::NODE_TYPE_PATH && self.ast.at_const(gp.default_type).as_data.type_path.parts.len == 1 {
                     let first = self.child(self.ast.at_const(gp.default_type).as_data.type_path.parts, 0);
@@ -1171,9 +1054,6 @@ extend Resolver {
                             format("'Self' is only valid inside an interface or extension"),
                         );
                     } else if tp.parts.len >= 2 {
-                        // `Self::Assoc` projection: resolve to the associated type alias in scope. In a
-                        // concrete extension this alias has a definition (`type Item = i32`), so the type
-                        // resolves through it; in the interface it is the abstract associated type.
                         let assoc = self.name_span(self.child(tp.parts, 1));
                         let mut found = NODE_NONE;
                         let mut ai = self.self_aliases.len();
@@ -1196,8 +1076,6 @@ extend Resolver {
                         } else if tp.parts.len == 2 && cs.module == self.ast.module && self.ast.at_const(cs.node).kind == NodeKind::NODE_INTERFACE && self.ast.ext(
                             cs.node,
                         ).interface_def.bounds.len != 0 {
-                            // A superinterface's associated type: the checker finds it through the
-                            // interface's bounds (`Self` of the interface, as a bounded parameter).
                             self.ast.at(id).as_data.type_path.head = 0;
                             self.ast.set_resolution_def(id, cs);
                         } else {
@@ -1252,7 +1130,6 @@ extend Resolver {
             return;
         }
         if kind == NodeKind::NODE_PATTERN_TYPE {
-            // A range's bounds are values; a variant's name resolves through the base type, in the checker.
             let pt = self.ast.at_const(id).as_data.pattern_type;
             self.resolve_type(pt.base);
             if pt.pattern != NODE_NONE && self.ast.at_const(pt.pattern).kind == NodeKind::NODE_PATTERN_RANGE {
@@ -1267,7 +1144,6 @@ extend Resolver {
             return;
         }
         if kind == NodeKind::NODE_FUNCTION_TYPE {
-            // A `for<'a>` function type binds its lifetimes over itself.
             let lt_mark = self.lt_open(id);
             let ft = self.ast.at_const(id).as_fn_type();
             let mut i: u32 = 0;
@@ -1287,7 +1163,6 @@ extend Resolver {
         }
     }
 
-    // A struct-initializer / new target may be a bare identifier or a full type path.
     fn resolve_type_name(self: &mut Self, id: NodeId) {
         if id == NODE_NONE {
             return;
@@ -1301,8 +1176,6 @@ extend Resolver {
         }
     }
 
-    // A `Self` in an expression (`Self::f()`, `Self { .. }`) names the implementing type as a `Self`
-    // type does.
     fn resolve_self_name(self: &mut Self, id: NodeId) {
         if self.current_self.node == NODE_NONE {
             self.errors.emit_span(
@@ -1315,8 +1188,6 @@ extend Resolver {
         let cs = self.current_self;
         self.ast.set_resolution_def(id, cs);
     }
-
-    // items ---------------------------------------------------------------------------------------------.
 
     fn resolve_function(self: &mut Self, id: NodeId) {
         let fd = self.ast.ext(id).function;
@@ -1459,11 +1330,9 @@ extend Resolver {
             } else if mk == NodeKind::NODE_FIELD_IF {
                 self.resolve_field_if_members(mid);
             } else {
-                // NODE_VARIANT.
                 self.resolve_custom_attrs(mid);
                 let vr = self.ast.at_const(mid).as_variant();
                 self.declare(vr.name, mid, Namespace::NS_VALUE);
-                // Explicit discriminant (NODE_NONE when absent).
                 self.resolve_expr(vr.value);
                 for j in 0..vr.payload.len {
                     let pid = self.child(vr.payload, j);
@@ -1480,7 +1349,6 @@ extend Resolver {
         }
     }
 
-    // Open `items`' type aliases as the innermost `Self::Assoc` frame; returns the enclosing frame's start.
     fn self_aliases_open(self: &mut Self, items: NodeList) u32 {
         let old = self.self_aliases_start;
         self.self_aliases_start = self.self_aliases.len() as u32;
@@ -1557,8 +1425,6 @@ extend Resolver {
         }
     }
 
-    // The constant-expression arguments of `owner`'s attributes, in the caller's scope; with
-    // `params`, the ones resolved among a function's parameters (`attr_in_params`), in its scope.
     fn resolve_attr_exprs(self: &mut Self, owner: NodeId, params: bool) {
         if !params {
             self.resolve_custom_attrs(owner);
@@ -1589,14 +1455,12 @@ extend Resolver {
                 let lt_mark = self.declare_lifetimes(id);
                 self.declare_generics(ag.generics);
                 if ag.is_tuple {
-                    // Tuple struct: members ARE type nodes.
                     for i in 0..ag.members.len {
                         let mid = self.child(ag.members, i);
                         self.resolve_type(mid);
                     }
                 } else {
                     self.resolve_members(ag.members);
-                    // A ghost field's type is ghost code: it may name `int` and `nat`.
                     self.ghost += 1;
                     self.resolve_members(self.ast.ghosts_of(id));
                     self.ghost -= 1;
@@ -1608,8 +1472,6 @@ extend Resolver {
                 let it = self.ast.ext(id).interface_def;
                 self.scope_enter();
                 let old_self = self.current_self;
-                // Self is in scope for the interface's OWN generics, not only its items: an operator
-                // interface names it in a parameter default (`Mul<Rhs = Self>`).
                 self.current_self = DefId { module: self.ast.module, node: id };
                 let old_aliases = self.self_aliases_open(it.items);
                 let lt_mark = self.declare_lifetimes(id);
@@ -1628,8 +1490,6 @@ extend Resolver {
                 self.declare_generics(ex.generics);
                 self.resolve_type(ex.target_type);
                 self.resolve_type(ex.interface_type);
-                // `extend i32 { .. }`: a builtin target is not a name binding. Point it at the builtin's synthetic
-                // core decl so this extend matches `i32` receivers like any extension.
                 if ex.target_type != NODE_NONE && self.package != null && self.ast.resolution(ex.target_type) == NODE_NONE {
                     let tk = self.ast.at_const(ex.target_type).kind;
                     if tk == NodeKind::NODE_TYPE_PATH {
@@ -1648,7 +1508,6 @@ extend Resolver {
                         }
                     }
                 }
-                // `Self` here resolves to the extend target (alias-anchored) if it resolved, else the extend node.
                 let old_self = self.current_self;
                 let mut resolved = DefId { module: self.ast.module, node: NODE_NONE };
                 if ex.target_type != NODE_NONE {
@@ -1675,7 +1534,6 @@ extend Resolver {
                 self.resolve_expr(cd.value);
             },
             NODE_EXTERN_BLOCK => {
-                // Extern items resolve as top-level ones do: a struct's fields name types too.
                 let inner = self.ast.at_const(id).as_data.extern_block.items;
                 for i in 0..inner.len {
                     self.resolve_item(self.child(inner, i));
@@ -1689,13 +1547,10 @@ extend Resolver {
         }
     }
 
-    // statements ----------------------------------------------------------------------------------------.
-
     fn resolve_if(self: &mut Self, id: NodeId) {
         let ifd = self.ast.at_const(id).as_data.if_stmt;
         self.resolve_expr(ifd.condition);
         self.resolve_stmt(ifd.then_branch);
-        // A value `if`'s `else if let` is the match the parser makes of it, an expression.
         if ifd.else_branch != NODE_NONE && self.ast.at_const(ifd.else_branch).kind == NodeKind::NODE_MATCH {
             self.resolve_expr(ifd.else_branch);
         } else {
@@ -1709,17 +1564,13 @@ extend Resolver {
         self.scope_exit();
     }
 
-    // A function/closure BODY shares its parameters' scope (C semantics): a top-level `let` that
-    // reuses a parameter name is a duplicate definition, not a shadow: the emitted C would be a
-    // same-scope redefinition otherwise.
-    // The contract clauses of `owner` (a function or a loop), in the current scope; an `ensures`
-    // binder is in scope in its own clause only.
+    // Function/closure bodies share their parameter scope (C semantics) so top-level `let`
+    // redeclaration of a parameter is rejected instead of emitting a duplicate C variable.
     fn resolve_contracts(self: &mut Self, owner: NodeId) {
         let (cs, ce) = self.ast.contracts_of(owner);
         self.ghost += 1;
         for i in cs..ce {
             let c = *self.ast.contracts.at(i as usize);
-            // An `old` node's record: the node resolves where it stands.
             if c.kind == CT_OLD || c.kind == CT_OLD_RUN {
                 continue;
             }
@@ -1750,7 +1601,6 @@ extend Resolver {
         let kind = self.ast.at_const(id).kind;
         switch kind {
             NODE_BLOCK => {
-                // `assert P by { .. }` or `calc { .. }`: a ghost block.
                 let (cs, ce) = self.ast.contracts_of(id);
                 if ce > cs {
                     let c = *self.ast.contracts.at(cs as usize);
@@ -1779,7 +1629,6 @@ extend Resolver {
             },
             NODE_LET => {
                 let ld = self.ast.at_const(id).as_let();
-                // `ghost let`: ghost code, and its bindings are ghost variables.
                 let (gs, ge) = self.ast.contracts_of(id);
                 let g = (ge > gs) as u32;
                 self.ghost += g;
@@ -1788,19 +1637,16 @@ extend Resolver {
                 self.ghost -= g;
                 let nmkind = self.ast.at_const(ld.name).kind;
                 if nmkind == NodeKind::NODE_PATTERN_TUPLE {
-                    // `let (a, b) = ..`: each element declares itself.
                     let children = self.ast.at_const(ld.name).as_data.pattern.children;
                     for i in 0..children.len {
                         let cid = self.child(children, i);
                         self.declare(cid, cid, Namespace::NS_VALUE);
-                        // Back-point to the let so mutability is recoverable.
                         self.ast.set_resolution(cid, id);
                         if g != 0 {
                             self.ghost_decls.insert(cid);
                         }
                     }
                 } else {
-                    // Bound only after its initializer.
                     self.declare(ld.name, id, Namespace::NS_VALUE);
                     if g != 0 {
                         self.ghost_decls.insert(id);
@@ -1825,7 +1671,6 @@ extend Resolver {
                 self.resolve_expr(v);
             },
             NODE_ASM => {
-                // Template and clobbers are literals; only the operand expressions name bindings.
                 let d = self.ast.ext(id).asm_stmt;
                 self.resolve_expr(d.template);
                 self.resolve_asm_operands(d.outputs);
@@ -1835,8 +1680,6 @@ extend Resolver {
                 }
             },
             NODE_LAUNCH => {
-                // Sugar marker wrapping a call: resolve the call's operand(s). The placeholder callee is
-                // seeded by the HIR lowering, so it is deliberately not resolved here.
                 let inner = self.ast.at_const(id).as_data.single.value;
                 let args = self.ast.at_const(inner).as_data.call.args;
                 for i in 0..args.len {
@@ -1844,10 +1687,6 @@ extend Resolver {
                 }
             },
             NODE_SELECT => {
-                // Sugar marker. Each arm's operation is already taken apart (a channel, a duration, or
-                // nothing), so there is nothing here but ordinary expressions: plus the value-less `let`
-                // the parser built for a binding arm, declared in a scope of its own so the body can use
-                // the name and the next arm cannot.
                 let arms = self.ast.at_const(id).as_data.block.statements;
                 for i in 0..arms.len {
                     let a = self.child(arms, i);
@@ -1871,7 +1710,6 @@ extend Resolver {
             },
             NODE_FOR | NODE_INLINE_FOR => {
                 let fr = self.ast.ext_for(id);
-                // Evaluated before the binding is in scope.
                 self.resolve_expr(fr.iterable);
                 self.scope_enter();
                 if self.ast.at_const(fr.binding).kind == NodeKind::NODE_IDENTIFIER {
@@ -1884,16 +1722,12 @@ extend Resolver {
                 self.scope_exit();
             },
             NODE_PARALLEL_FOR => {
-                // Sugar marker; `body` is the closure the parser built over the binding, so resolving
-                // it AS a closure is what fills its captures: desugar (which runs after this pass)
-                // could not. The binding is the closure's parameter, not a loop binding.
                 let fr = self.ast.ext_for(id);
                 self.resolve_expr(fr.iterable);
                 self.resolve_expr(fr.body);
             },
             NODE_EXPRESSION_STATEMENT => {
                 let v = self.ast.at_const(id).as_data.single.value;
-                // `ghost x = e;`: ghost code.
                 let (gs, ge) = self.ast.contracts_of(id);
                 let g = (ge > gs) as u32;
                 self.ghost += g;
@@ -1914,11 +1748,9 @@ extend Resolver {
                 let v = self.ast.at_const(id).as_data.flow.value;
                 self.resolve_expr(v);
             },
-            _ => {}, // NODE_CONTINUE and leaves: nothing to resolve
+            _ => {},
         }
     }
-
-    // expressions ---------------------------------------------------------------------------------------.
 
     fn resolve_expr(self: &mut Self, id: NodeId) {
         if id == NODE_NONE {
@@ -1927,7 +1759,6 @@ extend Resolver {
         let kind = self.ast.at_const(id).kind;
         switch kind {
             NODE_IDENTIFIER => {
-                // Also covers 'self'.
                 self.resolve_ref(id, id, Namespace::NS_VALUE, "bare value");
             },
             NODE_UNARY => {
@@ -1935,8 +1766,6 @@ extend Resolver {
                 self.resolve_expr(op);
             },
             NODE_INTERP => {
-                // Interpolating matchertext literal: hole expressions resolve like any expression;
-                // the interleaved segment literals resolve to nothing.
                 let kids = self.ast.at_const(id).as_data.block.statements;
                 for i in 0..kids.len {
                     self.resolve_expr(self.child(kids, i));
@@ -1948,7 +1777,6 @@ extend Resolver {
                 self.resolve_expr(bd.right);
             },
             NODE_FORALL | NODE_EXISTS => {
-                // The range is evaluated before the binding is in scope; the binding is its own decl.
                 let fr = self.ast.ext_for(id);
                 self.resolve_expr(fr.iterable);
                 self.scope_enter();
@@ -1960,9 +1788,7 @@ extend Resolver {
                 self.resolve_expr(self.ast.at_const(id).as_data.single.value);
             },
             NODE_BINARY => {
-                // A left-associative chain (`x + x + ... + x`) nests on its left operand: descend that
-                // spine with a loop, then resolve the right operands innermost first (source order),
-                // so the stack depth does not grow with the chain.
+                // Descend left-associative chains iteratively in `bin_spine` so deep chains cannot overflow the stack.
                 let base = self.bin_spine.len();
                 let mut n = id;
                 while self.ast.at_const(n).kind == NodeKind::NODE_BINARY {
@@ -1977,8 +1803,6 @@ extend Resolver {
             },
             NODE_CALL => {
                 let cd = self.ast.at_const(id).as_data.call;
-                // `Pair(1, 2)`: a callee identifier that is not a value may name a TYPE (tuple-struct
-                // construction). One lookup per namespace; the hit commits directly (no re-lookup).
                 let callee_kind = self.ast.at_const(cd.callee).kind;
                 let mut later = false;
                 if callee_kind == NodeKind::NODE_IDENTIFIER && self.ast.resolution_def(cd.callee).node == NODE_NONE {
@@ -1995,8 +1819,6 @@ extend Resolver {
                         }
                     }
                 } else {
-                    // A method or a path the type check names may be a lemma: its receiver and arguments
-                    // are then ghost code.
                     let ck = self.ast.at_const(cd.callee).kind;
                     later = self.ghost == 0 && (ck == NodeKind::NODE_MEMBER || ck == NodeKind::NODE_GENERIC_SPECIALIZATION && self.ast.at_const(
                         self.ast.at_const(cd.callee).as_data.specialization.expression,
@@ -2006,7 +1828,6 @@ extend Resolver {
                     }
                     self.resolve_expr(cd.callee);
                 }
-                // A lemma's arguments are ghost code.
                 let g = self.is_lemma(cd.callee) as u32;
                 self.ghost += g;
                 for i in 0..cd.args.len {
@@ -2052,8 +1873,6 @@ extend Resolver {
                     if v.decl != NODE_NONE {
                         self.resolve_ref_hit(sp.expression, v.decl, v.idx, Namespace::NS_VALUE);
                     } else if self.name_resolves(iname, Namespace::NS_VALUE) && !span_is(self.source, iname, "dangling") {
-                        // A prelude or glob-imported generic function: `iota::<i32, 4>()`. `dangling`
-                        // stays unresolved: the compiler intrinsic its std declaration documents.
                         self.resolve_ref(sp.expression, sp.expression, Namespace::NS_VALUE, "value");
                     } else {
                         self.resolve_ref(sp.expression, sp.expression, Namespace::NS_TYPE, "type");
@@ -2061,7 +1880,6 @@ extend Resolver {
                 } else {
                     self.resolve_expr(sp.expression);
                 }
-                // A lemma's type arguments are ghost code (`l::<int>(x)`).
                 let g = self.is_lemma(sp.expression) as u32;
                 self.ghost += g;
                 for i in 0..sp.types.len {
@@ -2091,7 +1909,6 @@ extend Resolver {
                 self.scope_exit();
             },
             NODE_WHILE => {
-                // `loop { .. }` as an expression.
                 let body = self.ast.at_const(id).as_data.while_stmt.body;
                 self.resolve_contracts(id);
                 self.resolve_block(body);
@@ -2102,7 +1919,6 @@ extend Resolver {
                     let eid = self.child(elements, i);
                     let ek = self.ast.at_const(eid).kind;
                     if ek == NodeKind::NODE_FIELD_INITIALIZER {
-                        // designated `[index] = value`.
                         let fi = self.ast.at_const(eid).as_data.field_initializer;
                         self.resolve_expr(fi.name);
                         self.resolve_expr(fi.value);
@@ -2133,7 +1949,7 @@ extend Resolver {
                 self.resolve_expr(pr.start);
                 self.resolve_expr(pr.end);
             },
-            _ => {}, // NODE_LITERAL and other leaves: nothing to resolve
+            _ => {},
         }
     }
 
@@ -2155,7 +1971,6 @@ extend Resolver {
         ) {
             self.ast.bare_taken.insert(id);
         }
-        // A full module-PATH qualifier is resolved against the loaded modules.
         if mb.path && self.resolve_qualified_member(id) {
             return;
         }
@@ -2163,10 +1978,8 @@ extend Resolver {
         if mb.path && obj_kind == NodeKind::NODE_IDENTIFIER && span_is(self.source, self.name_span(mb.object), "Self") {
             self.resolve_self_name(mb.object);
         } else if mb.path && obj_kind == NodeKind::NODE_IDENTIFIER {
-            // resolve_qualified_member already tried the identifier as an imported module name.
             self.resolve_ref(mb.object, mb.object, Namespace::NS_TYPE, QUALIFIER);
         } else {
-            // Member name needs a type; deferred to the type checker.
             self.resolve_expr(mb.object);
         }
         for i in 0..mb.targs.len {
@@ -2175,7 +1988,6 @@ extend Resolver {
     }
 
     fn resolve_sizeof(self: &mut Self, id: NodeId) {
-        // `sizeof(T)`/`sizeof(x)`: a LONE identifier prefers the type namespace, then a value binding.
         let v = self.ast.at_const(id).as_data.single.value;
         let vk = self.ast.at_const(v).kind;
         if vk == NodeKind::NODE_TYPE_PATH {
@@ -2189,12 +2001,10 @@ extend Resolver {
                 }
                 let look = self.sym_lookup(name, Namespace::NS_TYPE);
                 if look.decl != NODE_NONE {
-                    // A scope-stack type: commit it directly (no re-lookup).
                     self.resolve_ref_hit(v, look.decl, look.idx, Namespace::NS_TYPE);
                     return;
                 }
                 if self.package != null {
-                    // A prelude/glob type: commit the hit found while probing.
                     let pkg = self.pkg();
                     let mut hit = self.glob_lookup(name, true);
                     if hit.node == NODE_NONE {
@@ -2214,7 +2024,6 @@ extend Resolver {
         self.resolve_type(v);
     }
 
-    // Flat constraint/expression pairs: only the expressions resolve.
     fn resolve_asm_operands(self: &mut Self, ops: NodeList) {
         let mut i: u32 = 0;
         while i < ops.len {
@@ -2247,10 +2056,6 @@ extend Resolver {
             self.resolve_type(param.ty);
             self.closure_param = false;
         }
-        // The DECLARED return type needs resolving too. Unresolved, it lowers to no type at all for
-        // anything that is not a builtin, and a builtin needs no resolution, which is exactly why this
-        // went unnoticed: `fn() u8` worked and `fn() SomeStruct` silently had no return type, so every
-        // signature check against it (a `F: fn() T` bound, say) compared against nothing.
         for i in 0..cl.returns.len {
             self.resolve_type(self.ast.slot_type_node(self.child(cl.returns, i)));
         }
@@ -2259,7 +2064,6 @@ extend Resolver {
         } else {
             self.resolve_block_stmts(cl.body);
         }
-        // Commit the collected captures onto the closure node (discovery order, deduped).
         let top = self.closures.len() - 1;
         let ncaps = self.closures[top].caps.len();
         let mark = self.ast.mark();
@@ -2270,12 +2074,9 @@ extend Resolver {
         }
         let list = self.ast.commit(mark);
         self.ast.ext_mut(id).closure.captures = list;
-        // Frees the popped ClosureScope's caps (Vector::truncate drops removed elems).
         self.closures.truncate(top);
         self.scope_exit();
     }
-
-    // patterns ------------------------------------------------------------------------------------------.
 
     fn resolve_pattern(self: &mut Self, id: NodeId) {
         if id == NODE_NONE {
@@ -2284,7 +2085,6 @@ extend Resolver {
         let kind = self.ast.at_const(id).kind;
         switch kind {
             NODE_IDENTIFIER => {
-                // Shorthand struct-pattern field binding.
                 self.declare(id, id, Namespace::NS_VALUE);
             },
             NODE_PATTERN_NAME => {
@@ -2312,8 +2112,6 @@ extend Resolver {
                 }
             },
             NODE_PATTERN_OR => {
-                // Alternatives bind the same names; declare the first's, and resolve every
-                // alternative's constants.
                 let children = self.ast.at_const(id).as_data.pattern.children;
                 if children.len != 0 {
                     let c0 = self.child(children, 0);
@@ -2327,12 +2125,10 @@ extend Resolver {
             NODE_PATTERN_LITERAL | NODE_PATTERN_RANGE => {
                 self.resolve_pattern_consts(id);
             },
-            _ => {}, // NODE_PATTERN_WILDCARD: nothing to bind
+            _ => {},
         }
     }
 
-    // Resolve the constants in pattern `id` (a named or qualified constant resolves as in an
-    // expression) and declare nothing.
     fn resolve_pattern_consts(self: &mut Self, id: NodeId) {
         if id == NODE_NONE {
             return;
@@ -2358,9 +2154,6 @@ extend Resolver {
         }
     }
 
-    // driver --------------------------------------------------------------------------------------------.
-
-    // Top-level items are visible regardless of order, so declare them all before resolving bodies.
     fn collect_items(self: &mut Self, items: NodeList) {
         for i in 0..items.len {
             let id = self.child(items, i);
@@ -2386,11 +2179,9 @@ extend Resolver {
                     self.declare(nm, id, Namespace::NS_TYPE);
                 },
                 NODE_EXTERN_BLOCK => {
-                    // Extern items name functions, consts and types as top-level ones do; only their
-                    // definitions come from C.
                     self.collect_items(self.ast.at_const(id).as_data.extern_block.items);
                 },
-                _ => {}, // NODE_EXTEND has no module-scope name
+                _ => {},
             }
         }
     }
@@ -2407,8 +2198,6 @@ extend Resolver {
         return "";
     }
 
-    /// Resolve the whole module: imports scanned once, top-level names pre-declared (visible regardless of
-    /// order), then every item; lint passes run when `lint`. Diagnostics finalize against the module's file.
     pub(package) fn resolve(self: &mut Self) {
         let items = self.ast.at_const(self.ast.root).as_data.program.items;
         self.ast.init_resolutions();
@@ -2433,7 +2222,6 @@ extend Resolver {
             };
             self.resolve_item(cid);
             if t0 != 0 {
-                // Item-schedule measurement: the resolve cost of this item.
                 let ic = unsafe &mut *self.pkg().icost_rs.get();
                 ic.push(self.ast.module as u64 << 32 | cid as u64);
                 ic.push(std::parallel::platform::now_ns() - t0);
@@ -2456,9 +2244,6 @@ extend Resolver {
         self.errors.finalize(self.source, fstr);
     }
 
-    // An item visible beyond its file names in its signature, field types, alias target and bounds no type
-    // less visible than itself (`Package::vis_covers`). A method is at most as visible as its type; a
-    // conformance's members have no visibility of their own.
     fn check_leaks(self: &mut Self, items: NodeList) {
         for i in 0..items.len {
             let id = self.child(items, i);
@@ -2553,7 +2338,6 @@ extend Resolver {
         }
     }
 
-    // Report every type `t` names that an item of visibility `v` of this module may not name.
     fn leak_type(self: &mut Self, t: NodeId, v: u8) {
         if t == NODE_NONE || v < VIS_MODULE {
             return;
@@ -2567,7 +2351,6 @@ extend Resolver {
                     let da = pkg.module_ast_const(d.module);
                     let k = da.at_const(d.node).kind;
                     let tv = pkg.decl_vis(d.module, d.node);
-                    // An associated type has its interface's or its conformance's visibility.
                     let named = (k == NodeKind::NODE_STRUCT || k == NodeKind::NODE_ENUM || k == NodeKind::NODE_TYPE_ALIAS || k == NodeKind::NODE_INTERFACE) && da.container_of(
                         d.node,
                     ) == NODE_NONE;
@@ -2614,11 +2397,9 @@ extend Resolver {
         }
     }
 
-    /// True once any resolution error is recorded.
     pub(package) const fn has_errors(self: &Self) bool {
         return self.errors.has_errors();
     }
-    /// Print the accumulated diagnostics to stderr.
     pub(package) fn log_errors(self: &Self) {
         self.errors.log();
     }
@@ -2631,7 +2412,6 @@ extend Resolver {
         if self.source[sp.start as usize] == b'_' {
             return;
         }
-        // Code the platform filter removed may hold the only use.
         if span_is(self.source, sp, "self") || self.ast.bc_removed_name(
             self.source.slice(sp.start as usize, sp.end as usize),
         ) {
@@ -2644,17 +2424,14 @@ extend Resolver {
         );
         self.errors.fix(sp.start, sp.start, 1);
     }
-    // The three lints over one node walk: unused bindings, reported during the walk, then dead stores
-    // and unused labels over what the walk collects. A decl is used when a node's resolution points at
-    // it. Only lets and parameters of functions with written bodies are checked; `self` and
-    // `_`-prefixed names opt out.
+    // Runs unused-binding, adjacent dead-store, and unused-label lints in one pass.
+    // Walks only `lint_decls` so `@platform`-dropped AST nodes are excluded; interface/conformance
+    // parameters, `self`, `_`-prefixed names, and naked-function parameters are exempt.
     fn lint_module(self: &mut Self) {
         let n = self.ast.nnodes();
         let me = self.ast.module;
         let mut fl = Vector::<u8>::new();
         fl.resize_default(n);
-        // L_USED first, as plain stores: no other bit is set yet. Each arena's resolution table is one
-        // flat array: init_resolutions unfroze it.
         for arena in 0..2 {
             let sv = if arena == 1 {
                 &self.ast.b.resolutions
@@ -2678,8 +2455,6 @@ extend Resolver {
                 }
             }
         }
-        // Params of interface methods (signatures, default bodies) and of `extend X as Iface`
-        // conformance impls are contract-fixed: exempt them all.
         let items = self.ast.at_const(self.ast.root).as_data.program.items;
         for k in 0..items.len {
             let iid = self.ast.list(items)[k as usize];
@@ -2707,8 +2482,6 @@ extend Resolver {
                 }
             }
         }
-        // Only decls the resolver declared: @platform-dropped items stay in the node pool but
-        // are never resolved, and must not be reported as blanket-unused.
         for i in 0..self.lint_decls.len() {
             let d = self.lint_decls[i];
             if self.ast.valid(d) {
@@ -2752,7 +2525,6 @@ extend Resolver {
             } else if nd.kind == NodeKind::NODE_FUNCTION && self.ast.ext(i).function.body != NODE_NONE && !self.ast.ext(
                 i,
             ).function.is_intrinsic() && (self.ast.unsafe_claims(i) & UNSAFE_NAKED) == 0 || nd.kind == NodeKind::NODE_CLOSURE {
-                // Not for a naked function: its assembly reads the parameters where the calling convention puts them.
                 let params = if nd.kind == NodeKind::NODE_CLOSURE {
                     self.ast.ext(i).closure.params
                 } else {
@@ -2773,9 +2545,8 @@ extend Resolver {
         self.lint_unused_labels(&mut flows, &loops);
     }
 
-    // Scope is deliberately tight (zero false positives): the two stores must be ADJACENT statements
-    // of one block, both plain `=` to the same bare local, the second RHS must not read it, and
-    // bindings that are address-taken or closure-captured anywhere are exempt (aliased reads).
+    // Tight dead-store scope (zero false positives): adjacent plain `=` stores to the same bare local
+    // in one block where the second RHS does not read it; address-taken and captured locals are exempt.
     const fn ds_root_decl(self: &Self, id: NodeId) NodeId {
         if self.ast.at_const(id).kind != NodeKind::NODE_IDENTIFIER {
             return NODE_NONE;
@@ -2791,7 +2562,6 @@ extend Resolver {
         return NODE_NONE;
     }
 
-    // `sid` peeled to a plain `place = value` assignment (through statement-position move/unsafe).
     fn ds_assign_of(self: &Self, sid: NodeId) NodeId {
         if self.ast.at_const(sid).kind != NodeKind::NODE_EXPRESSION_STATEMENT {
             return NODE_NONE;
@@ -2819,7 +2589,6 @@ extend Resolver {
         return self.name_span(dn.as_data.pattern.name);
     }
 
-    // The borrowed place `operand`'s root binding can be read through the alias from anywhere.
     fn ds_exempt_borrow(self: &Self, fl: &mut Vector<u8>, operand: NodeId) {
         let mut o = operand;
         loop {
@@ -2856,11 +2625,9 @@ extend Resolver {
         }
     }
 
-    // Collect `block`'s adjacent store pairs that the dead-store lint reports unless the binding is exempt.
     fn ds_block(self: &Self, block: NodeId, stores: &mut Vector<DeadStore>) {
         let stmts = self.ast.at_const(block).as_data.block.statements;
-        // A block a desugar built after parsing lists statements younger than itself: generated
-        // code, not the user's stores.
+        // Post-parse desugared blocks hold statements with ids newer than the block itself; skip them.
         if stmts.len != 0 && self.ast.list(stmts)[0] > block {
             return;
         }
@@ -2875,16 +2642,12 @@ extend Resolver {
             if decl == NODE_NONE {
                 continue;
             }
-            // first store: `let <decl> = v;` or `<decl> = v;`.
             if self.ast.at_const(s1).kind != NodeKind::NODE_LET || s1 != decl || self.ast.at_const(s1).as_data.let_stmt.value == NODE_NONE {
                 let a1 = self.ds_assign_of(s1);
                 if a1 == NODE_NONE || self.ds_root_decl(self.ast.at_const(a1).as_data.binary.left) != decl {
                     continue;
                 }
             }
-            // the second RHS must not read the binding (`x = f(x)` is a read). Nodes are in
-            // post-order, so the RHS subtree is the run after the place and up to the RHS root,
-            // bounded by the statement (a desugar may have re-rooted the RHS past it).
             let bl = self.ast.at_const(a2).as_data.binary.left;
             let mut hi = self.ast.at_const(a2).as_data.binary.right;
             if hi > s2 {
@@ -2906,7 +2669,6 @@ extend Resolver {
         }
     }
 
-    // `fl`: the per-node lint facts, L_EXEMPT complete.
     fn lint_dead_stores(self: &mut Self, fl: &Vector<u8>, stores: &Vector<DeadStore>) {
         for c in 0..stores.len() {
             let st = stores[c];
@@ -2930,10 +2692,7 @@ extend Resolver {
         }
     }
 
-    // `flows`: the labeled `break`s and `continue`s; `loops`: the labeled loops, in node order. The flows
-    // are sorted by (label, start), with the least span end from each entry to the end of its label's
-    // run: a loop's label is used iff the first entry at or past (label, loop start) carries it and that
-    // least end lies within the loop. O((F + L) log F).
+    // Sorts flows by `(label, start)` and tracks suffix-minimum span ends to match labeled loops in O((F + L) log F).
     fn lint_unused_labels(self: &mut Self, flows: &mut Vector<LabelFlow>, loops: &Vector<LabelFlow>) {
         let src = self.source;
         flows.sort_by(|a: &LabelFlow, b: &LabelFlow| label_flow_cmp(src, a.label, a.span.start, b));

@@ -1,9 +1,9 @@
-// The instance and reachability graph: discovers every concrete generic instantiation by walking
-// lowered Core IR bodies from concrete roots, expanding generic bodies under substitution frames.
-// Keys are package-stable: a declaration DefId plus the final package id of every concrete
-// argument (the substituted type, interned into the package table), so records from different
-// modules compare by integer. Every walk also records what its unit references (`edge`), and `reach`
-// closes those references from the program's roots: the concrete functions a program uses.
+// Concrete generic instantiation and reachability graph over lowered Core IR bodies.
+// Walks concrete roots under substitution frames to discover every concrete aggregate, function, and
+// method instance using package-stable final `TypeId` keys, then closes reachability in `reach`.
+// Runs serially so package `TypePool` appends and discovery order remain deterministic; keeps one
+// lowered body per declaration in pointer-stable `kept`/`kept_box` storage for parallel emission.
+
 import ast::ast as *;
 import module::loader as loader;
 import ir::core as ir;
@@ -16,22 +16,17 @@ import ir::inline as inl;
 import std::simd;
 import atomic;
 
-pub(package) const IG_AGG: u8 = 0; // generic struct/enum instantiation
-/// Instance record kinds (InstRec.kind).
-pub(package) const IG_FN: u8 = 1; // generic function instantiation
-pub(package) const IG_METHOD: u8 = 2; // method demanded on a generic-aggregate instance
+/// Instance record kinds stored in `InstRec.kind`.
+pub(package) const IG_AGG: u8 = 0;
+pub(package) const IG_FN: u8 = 1;
+pub(package) const IG_METHOD: u8 = 2;
 
-/// The absent record index.
+/// Sentinel absent instance record index.
 pub(package) const IG_NONE: u32 = 0xFFFFFFFF;
 
-// Deepest argument nesting (element types and instance arguments) a record is expanded with. A
-// generic that reaches itself with a growing type argument discovers ever deeper records; past the
-// bound a record stays unexpanded, and the emitter reports the instantiation that needs it.
+// Maximum nesting depth for recursive generic instantiation; deeper records stay unexpanded.
 const ARG_NEST_MAX: u32 = 256;
 
-/// One instance argument: the final id of its (substituted) type plus, for const-generic values,
-/// the folded integer, its two's complement bits and integer type (what lets compound const-exprs
-/// like `{BITS*2}` evaluate under a frame).
 pub(package) struct ArgKey {
     pub(package) val: i64,
     pub(package) ty: TypeId,
@@ -39,22 +34,19 @@ pub(package) struct ArgKey {
     pub(package) bt: BuiltinType,
 }
 
-/// One discovered instance: the declaration plus its argument keys (flat pool range). Packed to
-/// 32 bytes (two records per cache line): expansion and pairing iterate `recs` by value.
+/// Concrete instantiation record packed to 32 bytes (two per cache line).
+/// `aty` (`TYPE_NONE` if derived via substitution only) anchors the first concrete pool spelling.
 pub(package) struct InstRec {
     pub(package) hash: u64,
     pub(package) def: DefId,
     pub(package) args_start: u32,
     pub(package) args_len: u32,
-    /// Pool anchor: the module + TypeId where this instance was first seen as a real pool type
-    /// (TYPE_NONE = derived through substitution/cross product only).
     pub(package) aty: TypeId,
     pub(package) amod: ModuleId,
     pub(package) kind: u8,
     pub(package) expanded: bool,
 }
 
-// One extend targeting a declaration (built once; aggregate expansion walks its methods).
 struct ExtRow {
     pub(package) dmod: ModuleId,
     pub(package) ddecl: NodeId,
@@ -62,30 +54,24 @@ struct ExtRow {
     pub(package) enode: NodeId,
 }
 
-// What an extend's target syntax says about the instances it applies to, read once per `exts` row:
-// `ext_applies` and `bind_ext_keys` ask per record and per call site. Packed to 24 bytes.
 struct ExtShape {
-    pub(package) np: u32, // `ext_arity`: the leading target arguments the extend constrains
-    pub(package) pn: u32, // the target's argument count
-    pub(package) xs: u32, // its first `XSlot` in `xslots` (`np` of them)
-    pub(package) ss: u32, // its first `ESig` in `esigs`
-    pub(package) sn: u32, // its `ESig` count
-    pub(package) ident: bool, // `ext_is_identity`: applies to every instance, binding its parameters in order
-    pub(package) inst: bool, // the target is an instance type
-    pub(package) wide: bool, // more generic parameters than an application check tracks
-    pub(package) keyed: bool, // `ext_keyed`: a use names every parameter, in order; no target instance binds them
+    pub(package) np: u32,
+    pub(package) pn: u32,
+    pub(package) xs: u32,
+    pub(package) ss: u32,
+    pub(package) sn: u32,
+    pub(package) ident: bool,
+    pub(package) inst: bool,
+    pub(package) wide: bool,
+    pub(package) keyed: bool,
 }
 
-// A non-generic method of an extend with a recorded signature (`Package::item_sig`): the types a
-// target instance's signature propagation notes, `n` of them from `start` in the signature pool.
 struct ESig {
     pub(package) iid: NodeId,
     pub(package) start: u32,
     pub(package) n: u32,
 }
 
-// One constrained target argument of an extend: its classification, the argument type as written,
-// and for a parameter or a form, the parameter's declaration and value type.
 struct XSlot {
     pub(package) x: XArg,
     pub(package) ty: TypeId,
@@ -93,177 +79,113 @@ struct XSlot {
     pub(package) bt: BuiltinType,
 }
 
-// One substitution frame entry: generic-param decl -> the argument's key (value included for
-// const params, so dependent const-exprs can fold).
 struct Subst {
     pub(package) pmod: ModuleId,
     pub(package) pdecl: NodeId,
     pub(package) key: ArgKey,
 }
 
-// Per kept body: the walk-relevant items, extracted once. A body's locals and rvalues repeat the
-// same interned TypeIds heavily, and generic bodies re-walk once per instantiation frame: the
-// framed walks iterate this ~10x smaller list instead of the whole body. The lists lie one after
-// the other in `InstGraph.wpool`: each field is the start of its list, which ends where the next
-// field's list starts.
+// Compact per-body walk slices laid consecutively in `InstGraph.wpool` (`field..next_field`),
+// avoiding repeated full-body scans when one generic body is walked under many frames.
+// `calls` packs `block_id << 2 | 2 (iface member) | 1 (recv_binds)`.
 struct WalkCache {
     pub(package) built: bool,
-    pub(package) tys: u32, // unique local/rvalue types, first-occurrence order
-    pub(package) consts: u32, // CK_ITEM constant ids
-    pub(package) meas: u32, // statement ids assigning a `sizeof`/`alignof`
-    pub(package) calls: u32, // per resolved TM_CALL: block id << 2, | 2 for an interface member, | 1 when `recv_binds`
-    pub(package) dyns: u32, // rvalue ids of `dyn` erasures (`RV_DYN`)
-    pub(package) casts: u32, // statement ids of `as` casts whose type names a generic parameter
-    pub(package) bins: u32, // rvalue ids of binary operators an aggregate operand may dispatch (`note_binop`)
-    pub(package) stats: u32, // local ids naming a constant or static (`LS_STATIC_REF`)
+    pub(package) tys: u32,
+    pub(package) consts: u32,
+    pub(package) meas: u32,
+    pub(package) calls: u32,
+    pub(package) dyns: u32,
+    pub(package) casts: u32,
+    pub(package) bins: u32,
+    pub(package) stats: u32,
     pub(package) end: u32,
 }
 
-/// An array length an instance folds outside 0..=4294967295: a compile error the driver reports,
-/// never an emitted type.
 pub(package) struct LenFault {
-    pub(package) module: ModuleId, // the module `span` indexes
-    pub(package) span: tok::Span, // the binding, field or expression whose type holds the length
+    pub(package) module: ModuleId,
+    pub(package) span: tok::Span,
     pub(package) msg: String,
-    /// The instantiated declaration (node NODE_NONE = a concrete type, no instance) and the site
-    /// that demanded it (`site.end == 0`: not known).
     pub(package) inst: DefId,
     pub(package) site_module: ModuleId,
     pub(package) site: tok::Span,
 }
 
-/// The package's closed set of generic instantiations, reached by walking every live body's
-/// demands to a fixpoint; records are deduplicated by (kind, def, argument keys).
-/// Hot interning, edge-recording, and walk fields are packed contiguously at the start; the two
-/// large embedded `Lowerer` scratch states and cold fault/output buffers sit at the end.
+/// Closed package instantiation graph deduplicated by `(kind, def, argument keys)`.
+/// Hot interning and walk fields are packed first; embedded scratch `Lowerer`s and cold fault buffers sit last.
 pub(package) struct InstGraph {
     pub(package) pkg: *const loader::Package,
     pub(package) recs: Vector<InstRec>,
-    pub(package) keys: Vector<ArgKey>, // flat argument-key pool
-    index: Vector<u32>, // open addressing over recs (linear SIMD tag probe, exact compare)
-    index_ctrl: Vector<u8>, // 1-byte hash tags (0 = empty, tag | 0x80 = occupied) + 16 mirrored tail bytes
-    // The argument keys of the record being interned: every add() reads this buffer, so the hot
-    // walk never allocates a per-record key vector.
+    pub(package) keys: Vector<ArgKey>,
+    index: Vector<u32>,
+    index_ctrl: Vector<u8>,
     argbuf: Vector<ArgKey>,
-    // Per record: RF_* bits. A speculative record comes from signature propagation or the demand
-    // cross product (or from expanding such a record) and may never be emitted, so its length
-    // faults are not errors. A demand from a root or a demanded record promotes it, and a promoted
-    // record that was already walked walks again, demanded.
+    // Per-record `RF_*` flags: speculative (`RF_SPEC`) records suppress length faults and method pairing
+    // until a real demand promotes them into `redo`; `RF_DEAD` marks unemittable speculative layouts.
     flags: Vector<u8>,
-    // Per record: what created it, to locate its demand site: ORG_BODY | a kept body index, ORG_MEMBER
-    // | (module << 32 | member type node), or 0.
     origin: Vector<u64>,
-    cur_org: u64, // the origin of records added now
-    cur_rec: u32, // the record being expanded (IG_NONE = a root)
+    cur_org: u64,
+    cur_rec: u32,
     cur_unit: u32,
-    in_spec: bool, // records added now are speculative
-    pub(package) overflow: bool, // budget exhausted; the report marks itself partial
+    in_spec: bool,
+    pub(package) overflow: bool,
     fault_hit: bool,
     step_fault: bool,
     budget: u32,
-    cursor: usize, // worklist: recs[cursor..] await expansion
-    // Reachability: unit keys by dense id (`UNIT_DEAD`, then `UNIT_ROOT`), the index of the keys, the
-    // references between units (`esrc[i]` references `edst[i]`), the unit the walk runs in, and a
-    // filter of the references just recorded (most repeat within a walk).
+    cursor: usize,
     unit_key: Vector<u64>,
     unit_ix: Map<u64, u32>,
     erecent: Vector<u64>,
     esrc: Vector<u32>,
     edst: Vector<u32>,
-    // Final ids already fully walked by note_type under an EMPTY frame by a demanded walk: bodies
-    // name the same interned types over and over, and a completed depth-0 walk covers every revisit.
-    // A speculative walk sets no entry: a later demanded walk must still promote what it reaches.
+    // Final `TypeId`s fully walked under an empty frame by a demanded walk (never set speculatively).
     noted: Vector<bool>,
-    exts: Vector<ExtRow>, // every extend in the package with a resolved target declaration
-    // Indexes over `exts`: expansion asks per call site and per aggregate record, so owner and
-    // target lookups must not rescan the extend list.
-    ext_of: Map<u64, u64>, // (module << 32 | fnode) -> the `exts` row of its owning extend
-    ext_head: Map<u64, u32>, // (target module << 32 | decl) -> its first `exts` row
-    blanks: Vector<u32>, // the `exts` rows of generic extends (`ext_blanket`): no target declaration chains them
-    ext_next: Vector<u32>, // per `exts` row: the next row with the same target (IG_NONE = last)
-    shapes: Vector<ExtShape>, // per `exts` row
+    exts: Vector<ExtRow>,
+    ext_of: Map<u64, u64>,
+    ext_head: Map<u64, u32>,
+    blanks: Vector<u32>,
+    ext_next: Vector<u32>,
+    shapes: Vector<ExtShape>,
     xslots: Vector<XSlot>,
     esigs: Vector<ESig>,
-    iface_of: Map<u64, u64>, // (module << 32 | member fnode) -> its interface node
-    // The const-generic steps per declaring item, so a record's check reads its own steps alone:
-    // (module << 32 | owner) -> the first step's global index, `step_next` chaining the rest in
-    // `Ast::csteps` order. A step's global index is its module's `step_base` plus its index there.
+    iface_of: Map<u64, u64>,
     step_head: Map<u64, u32>,
     step_next: Vector<u32>,
     step_base: Vector<u32>,
-    // Demand cross product cursors: per demanded method declaration, how many records of its
-    // target's instance group it has paired.
-    // Groups only grow in record order, so a round pairs each declaration with the new records
-    // alone and the insertion order equals a full re-pairing's (the earlier pairs exist).
     pair_cur: Map<u64, u64>,
-    // The (interface default, conforming extend, instance) walks done (`walk_defaults`).
     dwalked: Set<u64>,
-    nest: Map<u64, u64>, // nest_depth's memo, keyed like the type tables (module << 32 | type)
-    /// One lowering per declaration, shared by every frame that walks it (lowering ignores the
-    /// frame; only walking applies it). The emitter takes these bodies instead of re-lowering.
-    /// `kept_ix` maps (module << 32 | node) to a slot (`kept_mut`); 0xFFFFFFFFFFFFFFFF = lowering failed.
+    nest: Map<u64, u64>,
+    /// Shared per-declaration lowered bodies (`(module << 32 | node) -> slot`; `u64::MAX` = failed).
     pub(package) kept_ix: Map<u64, u64>,
-    // Per-slot atomic claim flags (0 = unclaimed, 1 = taken), initialized after `collect()` so
-    // parallel lower workers claim disjoint `kept` slots locklessly while `kept_ix` stays read-only.
+    // Per-slot atomic claim flags initialized after `collect()` so parallel workers take disjoint slots locklessly.
     kept_taken: UnsafeCell<Vector<u32>>,
-    // The bodies of the slots: `kept` holds the first ones and never grows past its reserve, then
-    // `kept_box` the rest, so no body moves: a walk reads its body while the nested seeds it starts
-    // add bodies.
+    // `kept` never grows past its initial reserve (overflow spills to `kept_box`) so body pointers stay stable
+    // while nested walks append new bodies.
     kept: Vector<irl::KeptBody>,
     kept_box: Vector<Box<irl::KeptBody>>,
-    wcache: Vector<WalkCache>, // per slot
-    wpool: Vector<u32>, // the lists of every `wcache` entry
-    // The cache being built stamps every type it lists with its slot + 1: final ids in `wt_stamp`
-    // (by id), provisional ones in `wt_seen`.
+    wcache: Vector<WalkCache>,
+    wpool: Vector<u32>,
     wt_stamp: Vector<u32>,
     wt_seen: Map<u64, u64>,
-    wt_dyns: Vector<u32>, // scratch: the cache's `dyns` list, found by the pass over the rvalues
-    wt_casts: Vector<u32>, // scratch: its `casts` list, found by the pass over the statements
-    wt_bins: Vector<u32>, // scratch: its `bins` list, found by the pass over the rvalues
-    /// Borrowck's finished lowerings (null = none): `body_idx` moves an entry into `kept` on first
-    /// demand instead of lowering the body a second time.
+    wt_dyns: Vector<u32>,
+    wt_casts: Vector<u32>,
+    wt_bins: Vector<u32>,
     keep: *mut irl::Keep,
-    /// Per-module emission liveness (null = every module emits). A prelude module marked dead emits no
-    /// TU, so nothing seeds from its bodies: the instances they alone reach would land in the shared
-    /// type header with no code naming them.
     live: *const bool,
-    redo: Vector<u32>, // promoted records to walk again
-    // Cleared frames for reuse (`take_frame`): every record expansion builds a frame, and a fresh
-    // one per record would be an allocation per record.
+    redo: Vector<u32>,
     spool: Vector<Vector<Subst>>,
-    pub(package) bodies: u64, // walked body count (roots + expansions)
-    pub(package) rounds: u64, // worklist drains until the demand cross product added nothing
-    // Cold diagnostics, static-demand, reachability output, and large scratch Lowerers.
+    pub(package) bodies: u64,
+    pub(package) rounds: u64,
     pub(package) faults: Vector<LenFault>,
-    // The message of a length fault a type walk found and its caller has not located yet.
     fault_msg: String,
-    // `check_ty`'s finding: the aggregate member holding the length (decl node NODE_NONE = the
-    // checked type itself holds it).
     chk_decl: DefId,
     chk_span: tok::Span,
-    // The demanded method declarations no record names, which no round changes (`cross_demand`):
-    // the methods `method_used` marks and every bodied method of a conforming extend or named
-    // `free`, in that order, deduplicated, each a method of a generic extend without generics of
-    // its own.
     dm_static: Vector<DefId>,
-    /// The concrete functions `reach` found, as `module << 32 | node`.
     pub(package) reached: Set<u64>,
-    /// The shared scratch Lowerer: every body lowers through its (capacity-retaining) pools, and
-    /// only an exact-size compact copy lands in `kept`: no growth chains, no retained slack.
     low: irl::Lowerer,
-    // The scratch Lowerer of the constant initializers `collect` walks: a walk can lower a body
-    // through `low`, never another constant.
     clow: irl::Lowerer,
 }
 
-// Reachability unit keys, the kind in the top bits: a record (its id), a concrete function, a concrete
-// aggregate's or a builtin's declaration (what using a value of it needs: its conformances, its
-// `free`), a type walked under `noted` (its id), the default body a concrete conformance inherits
-// (`exts` row << 32 | interface method node), the roots' own unit, and a direct call of a concrete
-// function (`reach`).
 const U_REC: u64 = 0;
-/// The kinds of reachability unit keys (`units`, the top 3 bits): a record (the low bits its id), a
-/// concrete function, an aggregate's declaration, a spliced call (the low bits `module << 32 | node`).
 pub(package) const UK_REC: u64 = 0;
 pub(package) const UK_FN: u64 = 1;
 pub(package) const UK_TY: u64 = 2;
@@ -275,7 +197,7 @@ const U_DEF: u64 = 4u64 << 61;
 const U_ROOT: u64 = 5u64 << 61;
 const U_CALL: u64 = UK_CALL << 61;
 const U_KIND: u64 = 7u64 << 61;
-const UNIT_DEAD: u32 = 0; // records no reference
+const UNIT_DEAD: u32 = 0;
 const UNIT_ROOT: u32 = 1;
 const EDGE_RECENT: usize = 4096;
 
@@ -283,16 +205,10 @@ const ORG_BODY: u64 = 1u64 << 63;
 const ORG_MEMBER: u64 = 1u64 << 62;
 const RF_SPEC: u8 = 1;
 const RF_WALKED: u8 = 2;
-// A speculative aggregate whose layout holds an out-of-range array: it can never be emitted. Like every
-// speculative aggregate, its method signatures are not expanded and it pairs with no method. A demand
-// clears the bit, and the record walks again and reports its fault.
 const RF_DEAD: u8 = 4;
-// The most cleared frames the graph keeps for reuse.
 const POOL_MAX: usize = 64;
 
 extend InstGraph {
-    /// An empty graph over `pkg`; `keep` (null = lower on demand) supplies kept lowerings and `live`
-    /// (per module) selects the roots. Both must outlive the graph.
     const fn p<'a>(self: &Self) &'a loader::Package {
         return unsafe &*self.pkg;
     }
@@ -312,7 +228,6 @@ extend InstGraph {
         };
     }
 
-    // The dense id of unit `key`, interned on first use.
     fn unit(self: &mut Self, key: u64) u32 {
         if unlikely(self.unit_key.len() == 0) {
             self.unit_key.push(0xFFFFFFFFFFFFFFFFu64);
@@ -330,14 +245,12 @@ extend InstGraph {
         };
     }
 
-    // Run the walks that follow in unit `key`; returns the unit to restore.
     fn enter(self: &mut Self, key: u64) u32 {
         let prev = self.cur_unit;
         self.cur_unit = self.unit(key);
         return prev;
     }
 
-    // Record that the current unit references unit `key`.
     fn edge(self: &mut Self, key: u64) {
         if self.cur_unit == UNIT_DEAD {
             return;
@@ -356,14 +269,10 @@ extend InstGraph {
         self.edst.push(d);
     }
 
-    // Record that the current unit references function `d` (a concrete function's body is emitted
-    // only when a reached unit references it; a generic or bodyless one makes the reference inert).
     fn edge_fn(self: &mut Self, d: DefId) {
         self.edge(U_FN | d.module as u64 << 32 | d.node as u64);
     }
 
-    // Mark every top-level item discovered by `Reflect::annotated::<A>()` or
-    // `Reflect::annotated_fns::<A, F>()` as reachable from the querying unit.
     fn note_annotated_roots(self: &mut Self, a: &Ast, attr_ty: TypeId, fns_only: bool, frame: &Vector<Subst>) {
         if attr_ty == TYPE_NONE || !self.concrete_subst(a, attr_ty, frame, 0) {
             return;
@@ -404,12 +313,10 @@ extend InstGraph {
         }
     }
 
-    // An empty frame, reusing a returned one's allocation.
     fn take_frame(self: &mut Self) Vector<Subst> {
         return self.spool.pop().unwrap_or(Vector::<Subst>::new());
     }
 
-    // Return frame `f` for reuse; the pool keeps at most POOL_MAX (the walk's nesting depth).
     fn give_frame(self: &mut Self, f: Vector<Subst>) {
         if self.spool.len() < POOL_MAX {
             let mut v = f;
@@ -418,7 +325,6 @@ extend InstGraph {
         }
     }
 
-    /// Bytes the argument keys, records and index hold (SC_TYPE_STATS).
     pub(package) const fn retained_bytes(self: &Self) u64 {
         return (self.keys.len() * sizeof(ArgKey) + self.recs.len() * sizeof(InstRec) + self.index.len() * 4 + self.index_ctrl.len()) as u64;
     }
@@ -469,9 +375,6 @@ extend InstGraph {
         return true;
     }
 
-    /// Intern the record whose argument keys sit in `argbuf`; returns its id and whether it was
-    /// new. Hash + equality use the argument ids only (the value is derived data riding along for
-    /// frame evaluation).
     pub(package) fn add(self: &mut Self, kind: u8, def: DefId, fresh: &mut bool) u32 {
         let ts = unsafe TS_ON;
         let mut t0: u64 = 0;
@@ -523,8 +426,6 @@ extend InstGraph {
                             if (fl & RF_WALKED) != 0 {
                                 self.redo.push(cur);
                             }
-                            // The pairings skipped it: pair every group again from its start (`add` keeps the
-                            // pairs already made).
                             self.pair_cur.clear();
                         }
                         *fresh = false;
@@ -589,8 +490,6 @@ extend InstGraph {
         return 0;
     }
 
-    // The nesting depth of `t` through element types and instance arguments, capped at
-    // ARG_NEST_MAX + 1 and memoized per type, so a type DAG costs one visit per distinct type.
     fn nest_depth(self: &mut Self, a: &Ast, t: TypeId) u32 {
         if t == TYPE_NONE {
             return 0;
@@ -621,11 +520,8 @@ extend InstGraph {
         return d;
     }
 
-    // The final id of `t` under `frame`: a generic parameter reads its bound argument, a const
-    // expression its folded value, and every compound is rebuilt with substituted children and
-    // interned into the package table (the graph runs serially, so the ids it appends are
-    // deterministic). A shared reference's CONST qualifier (written `&'a T`) normalizes to NONE,
-    // the checker-inserted form, so the two spellings of one borrow cannot split a record.
+    // Substitutes `t` under `frame` and interns into the package pool (deterministic because this stage is serial).
+    // Normalizes shared-reference `CONST` qualifiers to `NONE` so `&'a T` and checker-inserted borrows share keys.
     fn subst_intern(self: &Self, a: &Ast, t: TypeId, frame: &Vector<Subst>, depth: i32) TypeId {
         if t == TYPE_NONE || depth > 8 {
             return TYPE_NONE;
@@ -637,8 +533,6 @@ extend InstGraph {
         if (t & TYPE_PROV) == 0 && a.type_concrete(t) {
             return t;
         }
-        // A pattern type: its base and its pattern's bounds (`usize is 0..N`), an exclusive bound made
-        // constant inclusive, as the checker's substitution leaves it.
         let mut by = y;
         by.qualifier = by.qualifier & ~TQ_PAT;
         by.as_data.pat.slot = TYPE_NONE;
@@ -661,8 +555,6 @@ extend InstGraph {
         return g.intern_g(ry);
     }
 
-    // `subst_intern` of type `y`, the record at `t` (TYPE_NONE for a record no id names: a pattern
-    // type's base).
     fn subst_ty(self: &Self, a: &Ast, t: TypeId, y: Ty, frame: &Vector<Subst>, depth: i32) TypeId {
         let g = self.g();
         if y.kind == TypeKind::TYPE_GENERIC {
@@ -782,10 +674,6 @@ extend InstGraph {
         return (d, false);
     }
 
-    // The type associated type record `ai` (an interface's `type Name;`, arguments final ids with the
-    // projected type concrete) names: the `type Name = ..` of the conformance whose interface
-    // arguments are `ai`'s, under the parameters its target solves, a final id (`Mangler::assoc_norm`
-    // is emission's). TYPE_NONE when no conformance applies.
     fn assoc_norm_g(self: &Self, ai: &TyInstance, depth: i32) TypeId {
         let p = self.p();
         let ia = p.module_ast_const(ai.module);
@@ -827,7 +715,6 @@ extend InstGraph {
             has_val: rcv,
             bt: pick(rcv, ry.cbt(), BuiltinType::BT_COUNT),
         };
-        // The conformances by target, then the generic ones.
         let mut r = pick(d.node == NODE_NONE, IG_NONE, self.ext_first(d));
         let mut bk: usize = 0;
         loop {
@@ -874,9 +761,6 @@ extend InstGraph {
         return TYPE_NONE;
     }
 
-    // The value const type `t` (a TYPE_CONST, a const parameter or a const expression) folds to under
-    // `frame`, into `k` (bits and type); false when a parameter it names is unbound or a form's value
-    // leaves its types.
     fn cval_key(self: &Self, a: &Ast, t: TypeId, frame: &Vector<Subst>, k: &mut ArgKey) bool {
         let y = *a.type_at(t);
         if y.kind == TypeKind::TYPE_CONST {
@@ -907,8 +791,6 @@ extend InstGraph {
         return false;
     }
 
-    // The exact value length type `lt` folds to under `frame` (`cval_key`). A length form's value
-    // is not held to the form's type here: a negative or too large length has its own error.
     fn len_value(self: &Self, a: &Ast, lt: TypeId, frame: &Vector<Subst>, v: &mut i128) bool {
         let ly = *a.type_at(lt);
         if ly.kind == TypeKind::TYPE_CONST_EXPR {
@@ -928,8 +810,6 @@ extend InstGraph {
         return true;
     }
 
-    // The error for vector or mask type `y` (of `a`) under `frame` (`vec_err`): empty when it is valid
-    // or still symbolic there.
     fn vec_fault(self: &Self, a: &Ast, y: &Ty, frame: &Vector<Subst>) String {
         let mut v = i128::zero();
         if !self.concrete_subst(a, y.as_data.arr.elem, frame, 0) || !self.len_value(a, y.as_data.arr.len, frame, &mut v) {
@@ -949,8 +829,6 @@ extend InstGraph {
         return vec_err(y.kind == TypeKind::TYPE_MASK, bt, tn, cval_bits(v) as u64);
     }
 
-    // Does `t` hold an array whose length folds outside 0..=4294967295 under `frame`, or a const
-    // expression (a length or an argument) whose value leaves its types there?
     fn ty_bad(self: &Self, a: &Ast, t: TypeId, frame: &Vector<Subst>, depth: i32) bool {
         if t == TYPE_NONE || depth > 8 {
             return false;
@@ -990,8 +868,6 @@ extend InstGraph {
         };
     }
 
-    // The error for length type `lt` folding to `v` under `frame`: the length as written (its
-    // canonical form) and the bindings it folded with, when it names parameters.
     fn len_msg(self: &Self, a: &Ast, lt: TypeId, v: &i128, frame: &Vector<Subst>) String {
         let mut form = String::new();
         let mut binds = String::new();
@@ -1013,9 +889,6 @@ extend InstGraph {
         );
     }
 
-    // Spell const type `lt` (a parameter or a const expression) in its canonical form into `form`
-    // and the `frame` values of the parameters it names into `binds` (` for N = 3, M = 4`); the
-    // number of parameter terms.
     fn lin_text(self: &Self, a: &Ast, lt: TypeId, frame: &Vector<Subst>, form: &mut String, binds: &mut String) i32 {
         let ly = *a.type_at(lt);
         let mut l = ConstLin::new(BuiltinType::BT_COUNT);
@@ -1029,7 +902,6 @@ extend InstGraph {
         return self.lin_text_of(&l, frame, form, binds);
     }
 
-    // `lin_text` of form value `l`.
     fn lin_text_of(self: &Self, l: &ConstLin, frame: &Vector<Subst>, form: &mut String, binds: &mut String) i32 {
         let p = self.p();
         let mut terms = 0;
@@ -1082,9 +954,6 @@ extend InstGraph {
         return terms;
     }
 
-    // Does const-expression argument `t` have a value for every parameter it names under `frame`,
-    // but one outside its types (`{N * 2}` for an i64 N = 5000000000000000000)? The error lands in
-    // `fault_msg`.
     fn cexpr_overflows(self: &mut Self, a: &Ast, t: TypeId, frame: &Vector<Subst>) bool {
         if !self.cexpr_ovf(a, t, frame) {
             return false;
@@ -1092,7 +961,6 @@ extend InstGraph {
         let mut form = String::new();
         let mut binds = String::new();
         let _ = self.lin_text(a, t, frame, &mut form, &mut binds);
-        // The type the value leaves: the one it computes in, else the one it stands for.
         let l = a.const_lin_at(a.type_at(t).as_data.inst);
         let mut sum = i128::zero();
         let ptr32 = self.ptr32();
@@ -1101,10 +969,6 @@ extend InstGraph {
         return true;
     }
 
-    // Check the const-generic steps of the item declared at `owner` in module `m` (`Ast::csteps`)
-    // under `frame`: every step whose parameters the frame binds must hold. A whole expression is
-    // left to the type walks, which check the type that holds it. A failing step is a fault at its
-    // written span.
     fn check_steps(self: &mut Self, m: ModuleId, owner: NodeId, frame: &Vector<Subst>) {
         let mut g = switch self.step_head.get(&skey_mix(0, m as u64 << 32 | owner as u64)) {
             Some(v) => *v,
@@ -1128,7 +992,6 @@ extend InstGraph {
         }
     }
 
-    // The error for step `s` failing with its constant and terms summing to `sum` under `frame`.
     fn step_msg(self: &Self, s: &ConstStep, sum: i128, frame: &Vector<Subst>) String {
         let mut form = String::new();
         let mut binds = String::new();
@@ -1158,8 +1021,6 @@ extend InstGraph {
         );
     }
 
-    // Report the type walks' pending finding at `span` of module `m`, unless a step of the record
-    // already failed.
     fn take_type_fault(self: &mut Self, m: ModuleId, span: tok::Span) {
         if self.step_fault {
             self.fault_hit = false;
@@ -1169,7 +1030,6 @@ extend InstGraph {
         self.take_fault(m, span);
     }
 
-    // `cexpr_overflows` without the message.
     fn cexpr_ovf(self: &Self, a: &Ast, t: TypeId, frame: &Vector<Subst>) bool {
         let y = *a.type_at(t);
         if y.kind != TypeKind::TYPE_CONST_EXPR {
@@ -1190,8 +1050,6 @@ extend InstGraph {
         return !self.lin_fold(l, frame, &mut v);
     }
 
-    // The first binding past the return slots, then the first statement, of body `b` whose type
-    // holds the pending length fault under `frame`; the owner declaration when neither does.
     fn fault_span(self: &Self, b: &ir::CoreBody, a: &Ast, frame: &Vector<Subst>) tok::Span {
         for i in b.returns as usize..b.locals_len() {
             let l = b.local(i as u32);
@@ -1212,8 +1070,6 @@ extend InstGraph {
         return a.at_const(b.owner.node).span;
     }
 
-    // Record the pending length fault at `span` of module `m`, naming the record being expanded
-    // and the site that demanded it.
     fn take_fault(self: &mut Self, m: ModuleId, span: tok::Span) {
         let mut f = LenFault {
             module: m,
@@ -1225,10 +1081,8 @@ extend InstGraph {
         };
         self.fault_hit = false;
         if self.in_spec {
-            return; // a speculative record may never be emitted
+            return;
         }
-        // Two walks of one instance (a method and a default body of one conformance) find its
-        // failing steps twice.
         for i in 0..self.faults.len() {
             let o = self.faults.at(i);
             if o.module == m && o.span.start == span.start && o.span.end == span.end && o.msg.as_str() == f.msg.as_str() {
@@ -1252,10 +1106,6 @@ extend InstGraph {
         self.faults.push(f);
     }
 
-    // Does `t` under `frame` hold an out-of-range array length, also inside the members of the
-    // generic aggregates it instantiates? Records nothing: the types a walk does not note (a
-    // measured type, a concrete aggregate's members) are checked here. The finding lands in
-    // `fault_msg` and `chk_*`.
     fn check_ty(self: &mut Self, a: &Ast, t: TypeId, frame: &Vector<Subst>, depth: i32) bool {
         if t == TYPE_NONE || depth > 8 {
             return false;
@@ -1278,7 +1128,6 @@ extend InstGraph {
             return self.check_ty(a, y.as_data.arr.elem, frame, depth + 1);
         }
         if y.is_vec() {
-            // A lane count whose expression overflows is that fault; any other invalid one is the vector's.
             self.chk_decl = DefId { module: 0, node: NODE_NONE };
             if self.cexpr_overflows(a, y.as_data.arr.len, frame) {
                 return true;
@@ -1300,7 +1149,6 @@ extend InstGraph {
         if dn.kind != NodeKind::NODE_STRUCT && dn.kind != NodeKind::NODE_ENUM {
             return false;
         }
-        // Bind the declaration's parameters to the argument VALUES (all a length reads).
         let mut inner = self.take_frame();
         let gs = da.ext(it.decl).aggregate.generics;
         let mut ai: u32 = 0;
@@ -1323,8 +1171,6 @@ extend InstGraph {
         return hit;
     }
 
-    // `check_ty` over the member types (fields and variant payloads) of aggregate `decl` in `a`;
-    // `span` receives the member that holds the length.
     fn check_decl(self: &mut Self, a: &Ast, decl: NodeId, frame: &Vector<Subst>, depth: i32, span: &mut tok::Span) bool {
         let is_tuple = a.ext_agg(decl).is_tuple;
         let ms = a.ext(decl).aggregate.members;
@@ -1361,7 +1207,6 @@ extend InstGraph {
         return false;
     }
 
-    // Locate a `check_ty` finding at member `span` of aggregate `decl` unless a deeper member holds it.
     const fn chk_at(self: &mut Self, m: ModuleId, decl: NodeId, span: tok::Span) {
         if self.chk_decl.node == NODE_NONE {
             self.chk_decl = DefId { module: m, node: decl };
@@ -1369,8 +1214,6 @@ extend InstGraph {
         }
     }
 
-    // Record `check_ty`'s finding for a type written at `span` of module `m`: at `span` itself, or
-    // at the aggregate member that holds the length with `span` as its demand site.
     fn take_check(self: &mut Self, m: ModuleId, span: tok::Span) {
         if self.chk_decl.node == NODE_NONE {
             self.fault_hit = true;
@@ -1392,7 +1235,6 @@ extend InstGraph {
         );
     }
 
-    // Check the type statement `si` of body `b` measures with `sizeof`/`alignof`, if any.
     fn check_measured(self: &mut Self, b: &ir::CoreBody, si: u32, a: &Ast, frame: &Vector<Subst>) {
         let st = b.stmt(si);
         if st.kind != ir::ST_ASSIGN {
@@ -1405,8 +1247,6 @@ extend InstGraph {
         }
     }
 
-    // Check the cast statement `si` of body `b` under `frame`: a generic body's `as` gets its types per
-    // instance, where they must form a cast the checker accepts between concrete types (`cast_ok`).
     fn check_cast(self: &mut Self, b: &ir::CoreBody, si: u32, a: &Ast, frame: &Vector<Subst>) {
         let st = b.stmt(si);
         let rv = b.rvalue(st.rvalue);
@@ -1428,9 +1268,6 @@ extend InstGraph {
         self.take_fault(a.module, st.span);
     }
 
-    // Whether type `t` of `a` is a type parameter that `FnPtr` bounds, in body `owner` (a `where`
-    // predicate of an enclosing extend holds inside its functions): an address casts to it under the
-    // checker's `unsafe` rule.
     fn fn_ptr_param(self: &Self, a: &Ast, t: TypeId, owner: NodeId) bool {
         let y = a.type_at(t);
         if y.kind != TypeKind::TYPE_GENERIC {
@@ -1461,7 +1298,6 @@ extend InstGraph {
         return false;
     }
 
-    // Check the member types of concrete aggregate `decl`: the instances they hold are emitted with it.
     fn check_members(self: &mut Self, a: &Ast, decl: NodeId) {
         let empty = Vector::<Subst>::new();
         let mut sp = tok::Span { start: 0, end: 0 };
@@ -1470,12 +1306,9 @@ extend InstGraph {
         }
     }
 
-    // Where body `b` demands record `r`: the call of a function record, the first binding (then
-    // statement) whose type names an aggregate record; an empty span when none does.
     fn demand_site(self: &Self, b: &ir::CoreBody, r: &InstRec) tok::Span {
         let a = self.p().module_ast_const(b.module);
         if r.kind != IG_AGG {
-            // The call with the record's arguments, else the first call of its declaration.
             let mut first = tok::Span { start: 0, end: 0 };
             for i in 0..b.blocks_len() {
                 let t = b.block(i as u32).term;
@@ -1520,8 +1353,6 @@ extend InstGraph {
         return tok::Span { start: 0, end: 0 };
     }
 
-    // The site in body `b` that demands conformance method `r` through its interface: the first
-    // interface call of the method's name, else the first `dyn` erasure. None when there is neither.
     fn iface_demand_site(self: &Self, b: &ir::CoreBody, r: &InstRec) tok::Span {
         let p = self.p();
         let ra = p.module_ast_const(r.def.module);
@@ -1553,20 +1384,14 @@ extend InstGraph {
         return tok::Span { start: 0, end: 0 };
     }
 
-    // The package type table (the graph is the serial stage that may append to it).
     const fn g(self: &Self) &mut TypePool {
         return unsafe &mut *self.p().tt.deref().get();
     }
 
-    // Whether usize and isize are 32-bit on the target.
     const fn ptr32(self: &Self) bool {
         return lay::target_for(self.p().arch).ptr == 4;
     }
 
-    // The key a const-expr resolves to under `frame`: identity forms (`{N}` in N's own type) inherit
-    // the bound key verbatim; every other form (`{BITS*2}`, `{(BITS+7)/8}`, `{N}` as a wider type)
-    // EVALUATES when every param has a bound value, keying exactly as the emitter's folded TYPE_CONST
-    // does. ty TYPE_NONE = unbound, or a value outside the form's types.
     fn const_expr_bound(self: &Self, a: &Ast, y: &Ty, frame: &Vector<Subst>) ArgKey {
         let none = ArgKey { ty: TYPE_NONE, val: 0, has_val: false, bt: BT_COUNT };
         let l = a.const_lin_at(y.as_data.inst);
@@ -1588,8 +1413,6 @@ extend InstGraph {
         return ArgKey { ty: self.g().const_value_g(bits, l.to), val: bits, has_val: true, bt: l.to };
     }
 
-    // The constant plus every term of form `l` at its bound VALUE, into `sum`; false when a parameter
-    // is unbound or a step leaves i128.
     fn lin_sum(self: &Self, l: &ConstLin, frame: &Vector<Subst>, sum: &mut i128) bool {
         let mut v = l.k;
         for i in 0..l.n {
@@ -1616,15 +1439,11 @@ extend InstGraph {
         return true;
     }
 
-    // The value of compound form `l` under `frame`, floored as `ConstLin::value` floors; false when
-    // a parameter is unbound or the value leaves the form's types.
     fn lin_fold(self: &Self, l: &ConstLin, frame: &Vector<Subst>, out: &mut i128) bool {
         let mut sum = i128::zero();
         return self.lin_sum(l, frame, &mut sum) && l.finish(sum, self.ptr32(), out);
     }
 
-    // The full ArgKey of `t` under `frame`: the substituted type's final id plus the folded value
-    // when the argument is a const (TYPE_CONST directly, or a const-expr the frame can evaluate).
     fn argkey_subst(self: &Self, a: &Ast, t: TypeId, frame: &Vector<Subst>) ArgKey {
         let y = *a.type_at(t);
         if y.kind == TypeKind::TYPE_CONST {
@@ -1646,7 +1465,6 @@ extend InstGraph {
         return ArgKey { ty: self.subst_intern(a, t, frame, 0), val: 0, has_val: false, bt: BT_COUNT };
     }
 
-    // Is `t` concrete once the frame applies? (Every symbolic leaf must be bound.)
     fn concrete_subst(self: &Self, a: &Ast, t: TypeId, frame: &Vector<Subst>, depth: i32) bool {
         if t == TYPE_NONE || depth > 8 {
             return false;
@@ -1687,15 +1505,13 @@ extend InstGraph {
         };
     }
 
-    // Register every concrete aggregate instantiation inside `t` (nested arguments included).
-    // A completed empty-frame depth-0 walk of `t` covers every later occurrence (a nested revisit
-    // truncates no deeper than the depth-0 walk did), so revisits skip in O(1).
+    // Registers concrete aggregate instantiations inside `t`. Only final ids (`TYPE_PROV == 0`) memoize in
+    // `noted` under an empty demanded frame; speculative walks skip computed const args (`{N + 1}`) to avoid
+    // unbounded signature-propagation chains.
     fn note_type(self: &mut Self, a: &Ast, t: TypeId, frame: &Vector<Subst>, depth: i32) {
         if t == TYPE_NONE || depth > 8 {
             return;
         }
-        // Only final ids memoize: a provisional id belongs to one module's transient pool. A memoized
-        // type is its own unit: every walker references it, and its first walk records what it reaches.
         let memo = frame.len() == 0 && (t & TYPE_PROV) == 0;
         if memo {
             self.edge(U_TN | t as u64);
@@ -1725,8 +1541,6 @@ extend InstGraph {
         let y = *a.type_at(t);
         if y.kind == TypeKind::TYPE_SLICE {
             self.note_type(a, y.as_data.elem, frame, depth + 1);
-            // `[]T` is the surface spelling of prelude Slice<T> (SliceMut for `[]mut T`); the old
-            // propagation records that instance, so the graph must too.
             let p2 = self.p();
             let hit = if y.qualifier == TypeQualifier::TYPE_QUAL_MUT as u8 {
                 p2.prelude_lookup("SliceMut", true)
@@ -1776,7 +1590,6 @@ extend InstGraph {
             return;
         }
         if y.kind == TypeKind::TYPE_ASSOC {
-            // `T::Output`: whatever the conformance's type holds.
             let nt = self.subst_intern(a, t, frame, 0);
             if nt != TYPE_NONE && a.type_at(nt).kind != TypeKind::TYPE_ASSOC {
                 let empty = Vector::<Subst>::new();
@@ -1785,7 +1598,6 @@ extend InstGraph {
             return;
         }
         if y.kind == TypeKind::TYPE_STRUCT || y.kind == TypeKind::TYPE_ENUM {
-            // A value of a concrete aggregate needs what `ty_targets` lists.
             self.edge(U_TY | y.module as u64 << 32 | y.as_data.decl as u64);
             return;
         }
@@ -1793,7 +1605,6 @@ extend InstGraph {
             return;
         }
         let it = *a.instance(y.as_data.inst);
-        // The declaration must be a real aggregate (a `dyn fn` carries its signature only).
         let da = self.p().module_ast_const(it.module);
         let dk = da.at_const(it.decl).kind;
         for i in 0..it.n {
@@ -1805,9 +1616,6 @@ extend InstGraph {
         if dk != NodeKind::NODE_STRUCT && dk != NodeKind::NODE_ENUM {
             return;
         }
-        // A speculative walk creates no record through a computed const argument: the record would
-        // propagate its own signatures and fold the next width (`Vec<T, {N + 1}>` from `append`), a
-        // chain only the walk budget ends. A demanded body that names the width still creates it.
         for i in 0..it.n {
             if self.in_spec && folds_const(a, it.args[i], 0) {
                 return;
@@ -1824,15 +1632,11 @@ extend InstGraph {
         let mut fresh = false;
         let id = self.add(IG_AGG, DefId { module: it.module, node: it.decl }, &mut fresh);
         if self.recs.at(id as usize).aty == TYPE_NONE && a.type_concrete(t) {
-            // A pool-concrete spelling anchors the record (frames leave symbolic types unanchored).
             self.recs[id as usize].amod = a.module;
             self.recs[id as usize].aty = t;
         }
     }
 
-    // Walk one lowered constant initializer under `frame`: every type it stores, every resolved call,
-    // every item constant. Fresh generic-fn instances queue their own expansion. Its calls run at
-    // compile time, so only its function values are references (`edge_fn`): what its value can hold.
     fn walk_body(self: &mut Self, b: &ir::CoreBody, a: &Ast, frame: &Vector<Subst>) {
         self.bodies += 1;
         for i in 0..b.locals_len() {
@@ -1865,7 +1669,6 @@ extend InstGraph {
             if t.kind != ir::TM_CALL || t.callee.node == NODE_NONE {
                 continue;
             }
-            // Calls targeting a generative struct's template extend redirect to the concrete synthesized method.
             if self.note_gen_call(a, t, b, frame) {
                 continue;
             }
@@ -1886,9 +1689,6 @@ extend InstGraph {
         }
     }
 
-    // A `dyn` erasure `rv` (`RV_DYN`) of a source made concrete by `frame`: the methods of the
-    // source's keyed conformance to the erased interface (`ext_keyed`), which no target instance
-    // pairs (`cross_demand`), walk under the conformance's arguments, as its vtable calls them.
     fn note_dyn(self: &mut Self, a: &Ast, rv: &ir::Rvalue, b: &ir::CoreBody, frame: &Vector<Subst>) {
         let p = self.p();
         let mut st = b.operand(rv.a).ty;
@@ -1902,7 +1702,6 @@ extend InstGraph {
             if dy.kind == TypeKind::TYPE_REFERENCE || dy.kind == TypeKind::TYPE_POINTER {
                 dt = dy.as_data.elem;
             } else if dy.kind == TypeKind::TYPE_INSTANCE && a.instance(dy.as_data.inst).n != 0 {
-                // An owning box of the dyn value.
                 dt = a.instance(dy.as_data.inst).args[0];
             }
         }
@@ -1933,7 +1732,6 @@ extend InstGraph {
                 continue;
             }
             if !self.shapes.at(ri as usize).keyed {
-                // A concrete conformance's vtable holds its methods and the defaults it inherits.
                 if ea.ext(row.enode).extend_def.generics.len == 0 {
                     self.edge_vtable(ri, ir);
                 }
@@ -1990,21 +1788,12 @@ extend InstGraph {
         return d;
     }
 
-    // Demand a generic-extend method from an explicit call site: the receiver operand's (peeled)
-    // instance binds the extend's params; the method body walks under that frame. No extend search:
-    // the checker already selected the method.
-    // Whether call `t` is of a member of a generic extend whose receiver binds the extend: its type
-    // arguments are the member's own (`note_method`), not the extend's ones first, as a keyed extend's
-    // call names them (`note_call`).
     fn recv_binds(self: &Self, t: &ir::Terminator) bool {
         let x = self.enclosing_row(t.callee);
         return (t.args_len != 0 || t.recv != TYPE_NONE) && x != IG_NONE && !self.shapes.at(x as usize).keyed;
     }
 
-    // `note_method` for a call `t` with a receiver of a generic extend's method.
     fn note_method_of(self: &mut Self, a: &Ast, t: &ir::Terminator, b: &ir::CoreBody, frame: &Vector<Subst>) {
-        // Peel the receiver to its instance: an associated function's is the qualifying instance
-        // (`Terminator.recv`), a method's its first argument.
         let mut rt = t.recv;
         if rt == TYPE_NONE || self.p().self_first(t.callee) {
             if t.args_len == 0 {
@@ -2026,7 +1815,6 @@ extend InstGraph {
         if !a.targs_of(rt, &mut it) {
             return;
         }
-        // Method key: receiver-instance args, then the method's own bound args (bail on symbolic).
         self.argbuf.truncate(0);
         for i in 0..it.n {
             if !self.concrete_subst(a, it.args[i], frame, 0) {
@@ -2047,11 +1835,6 @@ extend InstGraph {
         let _ = self.add(IG_METHOD, t.callee, &mut fresh);
     }
 
-    // A call of generic interface method `t.callee` (module AST `a`, under `frame`) dispatches per
-    // instance to the method of the receiver's conformance, with the call's arguments bound to that
-    // method's parameters by position, or runs the interface's default body under the conformance:
-    // that method's record, or the default body's (`bind_default`), once the receiver and the
-    // arguments are concrete. False when the callee is no interface method.
     fn note_iface_call(self: &mut Self, a: &Ast, t: &ir::Terminator, b: &ir::CoreBody, frame: &Vector<Subst>) bool {
         let p = self.p();
         let ca = p.module_ast_const(t.callee.module);
@@ -2081,9 +1864,8 @@ extend InstGraph {
             rt = y.as_data.elem;
         }
         if rt == TYPE_NONE || !self.concrete_subst(a, rt, frame, 0) {
-            return true; // still symbolic: the enclosing instantiation walks it bound
+            return true;
         }
-        // The method's own arguments are the call's trailing ones.
         let mut tk = Vector::<ArgKey>::new();
         for i in t.targs_len - fg.len..t.targs_len {
             let ta = b.targ_pool[(t.targs_start + i) as usize];
@@ -2121,9 +1903,6 @@ extend InstGraph {
                 continue;
             }
             if fg.len == 0 && !self.shapes.at(ri as usize).keyed {
-                // A method without parameters of its own pairs through its declaration's demand
-                // (`cross_demand`); only a keyed extend, which no target instance binds, records here.
-                // A concrete conformance's method, or the default body it inherits, is referenced.
                 if ed.generics.len == 0 {
                     self.edge_conf(ri, mname, t.callee.node);
                 }
@@ -2140,8 +1919,6 @@ extend InstGraph {
                 if esrc.slice(hs.start as usize, hs.end as usize) != mname {
                     continue;
                 }
-                // The conformance's own method: the receiver's arguments (a generic extend's
-                // method; every argument of a keyed extend's, in order), then the call's.
                 self.argbuf.truncate(0);
                 let generic = ed.generics.len != 0;
                 if self.shapes.at(ri as usize).keyed {
@@ -2168,8 +1945,6 @@ extend InstGraph {
             if ca.ext(t.callee.node).function.body == NODE_NONE {
                 return true;
             }
-            // The inherited default body: the interface method's record, keyed by `Self`, the
-            // conformance's interface arguments and the call's (`bind_default`).
             let base = ef.len();
             ef.push(Subst { pmod: t.callee.module, pdecl: inode, key: rk });
             if dt != TYPE_NONE {
@@ -2200,7 +1975,6 @@ extend InstGraph {
         return true;
     }
 
-    // A resolved call/value use of a generic function with bound arguments.
     fn note_call(
         self: &mut Self,
         a: &Ast,
@@ -2219,16 +1993,12 @@ extend InstGraph {
                 return;
             }
             if !self.concrete_subst(a, t, frame, 0) {
-                // Still symbolic here; the enclosing instantiation walks it bound.
                 return;
             }
             let k0 = self.argkey_subst(a, t, frame);
             self.argbuf.push(k0);
         }
         if self.p().module_ast_const(callee.module).at_const(callee.node).kind == NodeKind::NODE_CONST {
-            // A generic extend's constant is static data evaluated at compile time: no body emits,
-            // but its written const-generic expressions compute under the instance its arguments
-            // (the target's, in order) name.
             let x = self.enclosing_row(callee);
             if x != IG_NONE {
                 let mut cf = Vector::<Subst>::new();
@@ -2242,10 +2012,8 @@ extend InstGraph {
         let _ = self.add(IG_FN, callee, &mut fresh);
     }
 
-    /// Expand queued records to a fixed point, alternating the worklist with the demand cross
-    /// product: method demand is PER DECLARATION (one call to `.at` on any Vector<X> emits `at` for
-    /// every reachable Vector instance: the established method_used semantics), so each demanded
-    /// non-generic method pairs with every instance of its extend's target.
+    /// Drains queued instances to a fixpoint, alternating body expansion with per-declaration method
+    /// demand pairing (`cross_demand`).
     pub(package) fn run(self: &mut Self) {
         self.static_demand();
         loop {
@@ -2261,13 +2029,10 @@ extend InstGraph {
         }
     }
 
-    // Pair every demanded method DECL with every instance of its extend's target (bounds filtering
-    // stays with the emitter: the graph is a superset, which is the diff direction that matters).
-    // Three demand sources need no call site: `free` (RAII inserts the calls after lowering),
-    // interface DEFAULT bodies (one walk per conforming instance, unconditionally: `cross_defaults`),
-    // and dyn-vtable methods (every interface method of a dyn-erased source type).
+    // Pairs every demanded non-generic method declaration with every non-speculative target instance
+    // (bounds filtering stays in the emitter). `free`, interface defaults, and `dyn` vtable methods
+    // are demanded without explicit call sites.
     fn cross_demand(self: &mut Self) {
-        // Demanded method decls, deduped: the records' first, then `dm_static`.
         let mut dm = Vector::<DefId>::new();
         let mut dseen = Set::<u64>::new();
         for r in 0..self.recs.len() {
@@ -2287,8 +2052,6 @@ extend InstGraph {
                 dm.push(d);
             }
         }
-        // AGG rec ids grouped per declaration (ascending), so each pairing walks only its
-        // target's group; METHOD adds below never change AGG membership.
         let mut gk = Map::<u64, u64>::new();
         let mut groups = Vector::<Vector<u32>>::new();
         for r in 0..self.recs.len() {
@@ -2315,7 +2078,6 @@ extend InstGraph {
                 continue;
             }
             let a = self.p().module_ast_const(md.module);
-            // A demanded method with own generics pairs only through explicit (instance, targs).
             if a.ext(md.node).function.generics.len != 0 {
                 continue;
             }
@@ -2325,10 +2087,6 @@ extend InstGraph {
         }
     }
 
-    // Fill `dm_static`. The checker's own demand record is the authority: method_used marks every
-    // method a body referenced (the typed fact the emitter gates on), and every extend method named
-    // `free` is glue demand (RAII inserts those calls after lowering; drop elaboration later refines
-    // this with move analysis). A declaration `cross_demand` would skip is left out.
     fn static_demand(self: &mut Self) {
         let mut dseen = Set::<u64>::new();
         let mut dm = Vector::<DefId>::new();
@@ -2350,9 +2108,6 @@ extend InstGraph {
             let a = p.module_ast_const(row.emod);
             let src = p.modules.at(row.emod as usize).source.as_str();
             let ed = a.ext_extend(row.enode);
-            // An interface-conforming extend emits EVERY bodied method per instance (so a demanded
-            // interface method's override is always demanded); the method_used gate applies only
-            // to plain extends.
             let conforming = ed.interface_type != NODE_NONE;
             for j in 0..ed.items.len {
                 let iid = a.list(ed.items)[j as usize];
@@ -2378,8 +2133,6 @@ extend InstGraph {
         }
     }
 
-    // Pair decl `def` with every instance of aggregate `target` that cross-product cursor `ck` has
-    // not paired yet and that the extend of `exts` row `x` applies to.
     fn pair_group(
         self: &mut Self,
         gk: &Map<u64, u64>,
@@ -2407,8 +2160,6 @@ extend InstGraph {
         let glen = groups[gi as usize].len();
         for k9 in start..glen {
             let id = groups[gi as usize][k9];
-            // A speculative instance pairs with no method until a demand promotes it; the promotion
-            // resets the cursors.
             if (self.flags[id as usize] & (RF_DEAD | RF_SPEC)) != 0 {
                 continue;
             }
@@ -2421,9 +2172,6 @@ extend InstGraph {
                 let k0 = *self.keys.at((rec.args_start + k) as usize);
                 self.argbuf.push(k0);
             }
-            // A pairing is the planner's superset, not a reference: the record's walk counts only
-            // when a call names it. `free` is the exception: drop elaboration inserts its calls
-            // without a call site (matching `ty_targets` for non-generic aggregates).
             let mut fresh = false;
             let u0 = if is_free {
                 self.enter(U_REC | id as u64)
@@ -2438,9 +2186,6 @@ extend InstGraph {
         self.pair_cur.insert(ck, glen as u64);
     }
 
-    // Interface default bodies: every extend that conforms `Target as Iface` emits one copy of each
-    // default-bodied interface method per Target instance, walked by `walk_defaults`. A call with
-    // the method's own arguments records its instance (`note_iface_call`).
     fn cross_defaults(self: &mut Self, gk: &Map<u64, u64>, groups: &Vector<Vector<u32>>) {
         for x in 0..self.exts.len() {
             let row = *self.exts.at(x);
@@ -2454,7 +2199,6 @@ extend InstGraph {
             if ia.at_const(iface.node).kind != NodeKind::NODE_INTERFACE {
                 continue;
             }
-            // Default-bodied interface methods the extend does NOT override.
             let src = self.p().modules.at(row.emod as usize).source.as_str();
             let isrc = self.p().modules.at(iface.module as usize).source.as_str();
             let ims = ia.ext(iface.node).interface_def.items;
@@ -2487,9 +2231,6 @@ extend InstGraph {
         }
     }
 
-    // Walk default body `imid` of interface `iface` once for every demanded instance of extend
-    // `row`'s target that the extend applies to (the target itself when it is not generic):
-    // its steps are checked and the instances it names recorded under that conformance's frame.
     fn walk_defaults(
         self: &mut Self,
         gk: &Map<u64, u64>,
@@ -2532,7 +2273,6 @@ extend InstGraph {
                 continue;
             }
             self.dwalked.insert(wk);
-            // A walk for the checks: a call of the default records its own instance.
             let u0 = self.cur_unit;
             self.cur_unit = UNIT_DEAD;
             self.walk_default(x, iface, imid, rec.args_start, rec.args_len, id);
@@ -2540,10 +2280,6 @@ extend InstGraph {
         }
     }
 
-    // Walk default body `imid` of interface `iface` for the instance of extend `row`'s target whose
-    // arguments are the `n` keys from `start` (record `rec`, IG_NONE for a non-generic target): the
-    // frame binds the extend's parameters, `Self` and the interface's parameters to the arguments
-    // the conformance writes.
     fn walk_default(self: &mut Self, x: u32, iface: DefId, imid: NodeId, start: u32, n: u32, rec: u32) {
         let mut frame = self.take_frame();
         let mut iargs = self.take_frame();
@@ -2552,7 +2288,6 @@ extend InstGraph {
         self.give_frame(frame);
     }
 
-    // `walk_default` through cleared frames: `frame`, and `iargs` for the interface's arguments.
     fn walk_default_in(
         self: &mut Self,
         x: u32,
@@ -2571,7 +2306,6 @@ extend InstGraph {
         let _ = self.bind_ext_keys(x, &self.keys, start, n, frame);
         let mut pat = a.type_of(ed.target_type);
         if pat == TYPE_NONE && rec == IG_NONE {
-            // A plain path is typed on its declaration.
             pat = self.p().module_ast_const(row.dmod).type_of(row.ddecl);
         }
         if pat == TYPE_NONE || !self.concrete_subst(a, pat, frame, 0) {
@@ -2588,7 +2322,6 @@ extend InstGraph {
                     continue;
                 }
                 if t != TYPE_NONE && self.cexpr_overflows(a, t, frame) {
-                    // The conformance's own argument fails for this instance.
                     let cur0 = self.cur_rec;
                     let spec0 = self.in_spec;
                     self.cur_rec = rec;
@@ -2623,8 +2356,6 @@ extend InstGraph {
         self.in_spec = spec0;
     }
 
-    // Expand queued records: lower each generic body once and walk it under the record's frame.
-    // Recursive instantiation terminates through the interning table.
     fn drain(self: &mut Self) {
         let mut ri: usize = 0;
         while self.cursor < self.recs.len() || ri < self.redo.len() {
@@ -2635,7 +2366,6 @@ extend InstGraph {
                     continue;
                 }
             } else {
-                // A promoted record walks again (once: promotion is one-way).
                 id = self.redo[ri];
                 ri += 1;
             }
@@ -2653,7 +2383,6 @@ extend InstGraph {
         self.in_spec = false;
     }
 
-    // Expand record `id`: an aggregate's fields and method signatures, a function's or method's body.
     fn expand(self: &mut Self, id: u32) {
         let r = *self.recs.at(id as usize);
         self.cur_rec = id;
@@ -2661,9 +2390,6 @@ extend InstGraph {
         self.step_fault = false;
         if r.kind == IG_AGG {
             self.expand_fields(&r);
-            // A speculative aggregate's method signatures are expanded when a demand promotes it
-            // (`add` queues its walk again): expanding them now would chase `X<&T>` from `X<T>`
-            // through every speculative depth.
             if (self.flags[id as usize] & (RF_DEAD | RF_SPEC)) == 0 {
                 self.expand_signatures(&r);
             }
@@ -2678,8 +2404,6 @@ extend InstGraph {
             self.give_frame(frame);
             return;
         }
-        // An extend member reached as a plain call (assoc fns, turbofish method values) still
-        // binds the extend's params through its leading argument keys.
         if r.kind == IG_METHOD || r.kind == IG_FN && self.enclosing_row(r.def) != IG_NONE {
             self.expand_method(&r);
             return;
@@ -2698,7 +2422,6 @@ extend InstGraph {
         self.give_frame(frame);
     }
 
-    // The declaration an extend targets (the path node's resolution, else its last part's).
     const fn ext_target(self: &Self, a: &Ast, ext: NodeId) DefId {
         let tt = a.ext(ext).extend_def.target_type;
         if tt == NODE_NONE {
@@ -2707,9 +2430,6 @@ extend InstGraph {
         return a.path_def(tt);
     }
 
-    // A fresh aggregate instantiation reaches its FIELD types: `Vector<String>` demands String and
-    // the nested `RawParts<String>` the old propagation records through reintern_nested_type. Field
-    // types are written over the declaration's params, so the record's keys bind them positionally.
     fn expand_fields(self: &mut Self, r: &InstRec) {
         let a = self.p().module_ast_const(r.def.module);
         let mut frame = self.take_frame();
@@ -2754,8 +2474,6 @@ extend InstGraph {
         self.give_frame(frame);
     }
 
-    // Mark the speculative record being expanded dead when its member type `t` under `frame` holds an
-    // out-of-range array: directly (the walk's pending fault) or inside an aggregate it instantiates.
     fn mark_dead(self: &mut Self, a: &Ast, t: TypeId, frame: &Vector<Subst>) {
         if !self.in_spec || (self.flags[self.cur_rec as usize] & RF_DEAD) != 0 {
             return;
@@ -2768,7 +2486,6 @@ extend InstGraph {
         }
     }
 
-    // The interface an extend conforms to, resolved (module-qualified); node NODE_NONE when plain.
     const fn ext_interface(self: &Self, a: &Ast, ext: NodeId) DefId {
         let it = a.ext(ext).extend_def.interface_type;
         if it == NODE_NONE {
@@ -2777,9 +2494,6 @@ extend InstGraph {
         return a.path_def(it);
     }
 
-    // Signature-level propagation (established reintern_method_signature_deps semantics): every
-    // method SIGNATURE of every extend targeting a reachable instance contributes its substituted
-    // types (Option<&T> from `first`, iterators from `iter`) regardless of demand.
     fn expand_signatures(self: &mut Self, r: &InstRec) {
         let spec0 = self.in_spec;
         self.in_spec = true;
@@ -2809,7 +2523,6 @@ extend InstGraph {
         self.in_spec = spec0;
     }
 
-    // Read extend `ext` of `a` (the row `exts` just took) into its `ExtShape` and `XSlot`s.
     fn push_shape(self: &mut Self, a: &Ast, ext: NodeId) {
         let pat = a.type_of(a.ext(ext).extend_def.target_type);
         let gens = a.ext(ext).extend_def.generics;
@@ -2825,9 +2538,6 @@ extend InstGraph {
             sn: 0,
             keyed: ext_keyed(a, ext),
         };
-        // Signatures come from the package item metadata (params then returns, owner-pool TypeIds),
-        // not from re-walking the item's syntax; non-function items record none, and generic methods
-        // substitute per explicit (instance, targs) pair.
         let items = a.ext(ext).extend_def.items;
         for j in 0..items.len {
             let iid = a.list(items)[j as usize];
@@ -2860,15 +2570,9 @@ extend InstGraph {
         self.shapes.push(sh);
     }
 
-    // Bind the generic params of the extend of `exts` row `x` through its target's arguments to the
-    // `n` keys of `keys` from `start` on (an instance of its target), into `frame`: each argument the
-    // target constrains binds by its kind (`xarg_of`), a bare parameter to its key and a form's
-    // parameter to the value that inverts it. Returns the target's argument count (where a method's
-    // own keys start).
     fn bind_ext_keys(self: &Self, x: u32, keys: &Vector<ArgKey>, start: u32, n: u32, frame: &mut Vector<Subst>) u32 {
         let sh = *self.shapes.at(x as usize);
         if sh.keyed {
-            // The keys are the extend's arguments, in order, then the member's own.
             let row = *self.exts.at(x as usize);
             let ea = self.p().module_ast_const(row.emod);
             let gens = ea.ext(row.enode).extend_def.generics;
@@ -2884,9 +2588,6 @@ extend InstGraph {
         return self.bind_target_keys(x, keys, start, n, frame);
     }
 
-    // Bind the generic params of a conformance row `x` through its target's arguments to the `n` keys
-    // of `keys` from `start` on (an instance of its target), as a non-keyed extend's `bind_ext_keys`
-    // does; the target's argument count.
     fn bind_target_keys(self: &Self, x: u32, keys: &Vector<ArgKey>, start: u32, n: u32, frame: &mut Vector<Subst>) u32 {
         let sh = *self.shapes.at(x as usize);
         if !sh.inst {
@@ -2918,11 +2619,6 @@ extend InstGraph {
         return sh.pn;
     }
 
-    // Bind conformance row `x` for a receiver of key `rk` (its instance's keys `keys`) whose call or
-    // associated type goes through interface instance `want` (a final `dyn I<..>` id; TYPE_NONE when
-    // unknown) into `frame`: a generic extend's target parameter to the receiver, a target's other
-    // parameters through its instance, and the ones only the interface's arguments name by unifying
-    // those with `want` (`gunify`). False when the row does not apply or a parameter stays unbound.
     fn conf_bind(self: &Self, x: u32, rk: ArgKey, keys: &Vector<ArgKey>, want: TypeId, frame: &mut Vector<Subst>) bool {
         let sh = *self.shapes.at(x as usize);
         let row = *self.exts.at(x as usize);
@@ -2958,9 +2654,6 @@ extend InstGraph {
         return self.frame_bounds_hold(x, frame);
     }
 
-    // Whether the bounds of `exts` row `x`'s parameters hold for their values in `frame`
-    // (`Package::ext_bounds_concrete`): of conformances whose arguments fit, the one whose bounds hold
-    // is the instance's, as the checker and the emitter decide.
     fn frame_bounds_hold(self: &Self, x: u32, frame: &Vector<Subst>) bool {
         let row = *self.exts.at(x as usize);
         let ea = self.p().module_ast_const(row.emod);
@@ -2982,11 +2675,6 @@ extend InstGraph {
         return self.p().ext_bounds_concrete(row.emod, row.enode, &lp, &la, gens.len, row.emod, 0);
     }
 
-    // Bind the parameters `gens` (module `em`) that pattern type `pt` (of `ea`) names so that it is
-    // final type `wt`, into `frame`: a parameter takes the type (or must already be it); an instance,
-    // `dyn`, vector, mask, array, slice, reference or pointer matches part by part (a concrete array's
-    // count is a constant of the length parameter's type); any other type substitutes to `wt`. False
-    // when they cannot match.
     fn gunify(
         self: &Self,
         ea: &Ast,
@@ -3079,13 +2767,9 @@ extend InstGraph {
         return false;
     }
 
-    // Whether the extend of `exts` row `x` applies to the instance of its target whose arguments are
-    // the `n` keys of `keys` from `start` on: every argument the target constrains matches
-    // (`xarg_of`), a form exactly and in its parameter's type, a parameter bound twice to one key.
     fn ext_applies(self: &Self, x: u32, keys: &Vector<ArgKey>, start: u32, n: u32) bool {
         let sh = *self.shapes.at(x as usize);
         if sh.keyed {
-            // No target instance's keys bind a keyed extend (`ext_keyed`): only its uses do.
             return false;
         }
         if sh.ident {
@@ -3123,8 +2807,6 @@ extend InstGraph {
         return true;
     }
 
-    // Bind the non-lifetime generic params `gs` of record `r`'s declaration (in AST `a`) to the
-    // record's keys from position `pos` on, into `frame`.
     fn bind_generics(self: &Self, a: &Ast, gs: NodeList, r: &InstRec, pos: u32, frame: &mut Vector<Subst>) {
         let mut ai = pos;
         for g in 0..gs.len {
@@ -3139,7 +2821,6 @@ extend InstGraph {
         }
     }
 
-    // The interface whose default method record `r` instantiates (`note_iface_call`), else NODE_NONE.
     fn default_iface(self: &Self, r: &InstRec) NodeId {
         if r.kind != IG_METHOD {
             return NODE_NONE;
@@ -3150,8 +2831,6 @@ extend InstGraph {
         };
     }
 
-    // Bind default method record `r` of interface `inode` into `frame`: its keys are `Self`, the
-    // conformance's interface arguments, then the method's own parameters.
     fn bind_default(self: &Self, r: &InstRec, inode: NodeId, frame: &mut Vector<Subst>) {
         let a = self.p().module_ast_const(r.def.module);
         let fg = a.ext(r.def.node).function.generics;
@@ -3179,8 +2858,6 @@ extend InstGraph {
         }
     }
 
-    // The first `exts` row whose extend targets `d` (IG_NONE = none); `ext_next` chains the rest
-    // in `exts` order.
     fn ext_first(self: &Self, d: DefId) u32 {
         return switch self.ext_head.get(&skey_mix(0, d.module as u64 << 32 | d.node as u64)) {
             Some(v) => *v,
@@ -3188,7 +2865,6 @@ extend InstGraph {
         };
     }
 
-    // The `exts` row of the generic extend a method decl belongs to, or IG_NONE.
     fn enclosing_row(self: &Self, d: DefId) u32 {
         let x = switch self.ext_of.get(&skey_mix(0, d.module as u64 << 32 | d.node as u64)) {
             Some(v) => (*v) as u32,
@@ -3204,8 +2880,6 @@ extend InstGraph {
         return x;
     }
 
-    // Walk a demanded method's body: the receiver-instance keys bind the extend's params (through
-    // the target's argument positions), the trailing keys bind the method's own params.
     fn expand_method(self: &mut Self, r: &InstRec) {
         let a = self.p().module_ast_const(r.def.module);
         let x = self.enclosing_row(r.def);
@@ -3225,7 +2899,6 @@ extend InstGraph {
         self.give_frame(frame);
     }
 
-    // The `kept` index of `(m, node)`'s lowering, lowering it on first demand; -1 = cannot lower.
     fn body_idx(self: &mut Self, m: ModuleId, node: NodeId, closure: bool) i64 {
         let key = skey_mix(0, m as u64 << 32 | node as u64);
         return switch self.kept_ix.entry(key) {
@@ -3270,7 +2943,6 @@ extend InstGraph {
         };
     }
 
-    /// Atomically claim slot `ki` for exclusive destructive take. Returns true at most once per slot.
     pub(package) fn try_claim_kept(self: &Self, ki: usize) bool {
         let v = unsafe &mut *self.kept_taken.get();
         if ki >= v.len() {
@@ -3280,7 +2952,6 @@ extend InstGraph {
         return unsafe atomic::cas_u32(ptr, 0, 1, false, 1, 0);
     }
 
-    /// The body of slot `ki` (a `kept_ix` value).
     pub(package) const fn kept_mut(self: &mut Self, ki: usize) &mut irl::KeptBody {
         if ki < self.kept.len() {
             return self.kept.index_mut(ki);
@@ -3288,7 +2959,6 @@ extend InstGraph {
         return self.kept_box.index_mut(ki - self.kept.len()).deref_mut();
     }
 
-    // The body of slot `ki`, which stays in place while bodies are added.
     const fn kept_at(self: &Self, ki: i64) *const irl::KeptBody {
         if ki as usize < self.kept.len() {
             return self.kept.at(ki as usize);
@@ -3296,7 +2966,6 @@ extend InstGraph {
         return self.kept_box.at(ki as usize - self.kept.len()).get();
     }
 
-    // List type `t` in the walk cache being built for slot `stamp - 1`, unless it is listed already.
     fn list_type(self: &mut Self, t: TypeId, stamp: u32) {
         if t == TYPE_NONE {
             return;
@@ -3325,7 +2994,6 @@ extend InstGraph {
         }
     }
 
-    // Walk kept body `ki` under `frame` through its walk cache (built on first use).
     fn walk_kept(self: &mut Self, ki: i64, a: &Ast, frame: &Vector<Subst>) {
         let bp = self.kept_at(ki);
         if !self.wcache.at(ki as usize).built {
@@ -3402,7 +3070,6 @@ extend InstGraph {
         }
         self.bodies += 1;
         let b = unsafe &(*bp).body;
-        // A copy: the walk below may build other bodies' caches, which grows `wcache` and `wpool`.
         let w = *self.wcache.at(ki as usize);
         let org0 = self.cur_org;
         self.cur_org = ORG_BODY | ki as u64;
@@ -3427,7 +3094,6 @@ extend InstGraph {
             self.note_binop(a, rv, b, frame);
         }
         for i in w.stats..w.end {
-            // A constant's or static's data can hold function values (`walk_body`).
             self.edge_fn(b.local(self.wpool[i as usize]).item);
         }
         for i in w.consts..w.meas {
@@ -3465,7 +3131,6 @@ extend InstGraph {
         self.cur_org = org0;
     }
 
-    // Redirect calls targeting a generative struct's template extend to the concrete synthesized method.
     fn note_gen_call(self: &mut Self, a: &Ast, t: &ir::Terminator, b: &ir::CoreBody, frame: &Vector<Subst>) bool {
         if !self.p().has_gen_syntax || t.callee.node == NODE_NONE {
             return false;
@@ -3516,14 +3181,8 @@ extend InstGraph {
         return true;
     }
 
-    // Walk the closures kept body `bi` holds under `frame`.
     fn expand_closures(self: &mut Self, bi: i64, m: ModuleId, frame: &Vector<Subst>) {
         let a = self.p().module_ast_const(m);
-        // A worklist to any depth: every closure a kept body holds is walked, and the closures IT
-        // holds join the list, so a closure nested three deep is demanded here like its parents
-        // (the emitter lowers what the graph never demanded from scratch, after the body arena is
-        // gone). Bounded by the closure nodes of the body. Raw borrow: walk_body never touches
-        // `kept`, but body_idx can grow it, so the nested ids are copied out first.
         let mut work = Vector::<NodeId>::new();
         let bp0 = self.kept_at(bi);
         for c in 0..(unsafe &*bp0).closures.len() {
@@ -3544,8 +3203,6 @@ extend InstGraph {
         }
     }
 
-    /// Whether record `id` is a demanded instance of a generic function or method whose body holds a
-    /// static_assert (`Ast.assert_fns`); `prm` and `tys` then receive its parameter bindings.
     pub(package) fn assert_binds(self: &mut Self, id: u32, prm: &mut Vector<NodeId>, tys: &mut Vector<TypeId>) bool {
         let r = *self.recs.at(id as usize);
         if r.kind != IG_FN && r.kind != IG_METHOD || (self.flags[id as usize] & RF_SPEC) != 0 {
@@ -3575,8 +3232,6 @@ extend InstGraph {
         return true;
     }
 
-    // Reference every method of the concrete conformance of `exts` row `x` to interface `iface`: its
-    // own functions and the default bodies it inherits, the entries of its vtable.
     fn edge_vtable(self: &mut Self, x: u32, iface: DefId) {
         let p = self.p();
         let ia = p.module_ast_const(iface.module);
@@ -3596,9 +3251,6 @@ extend InstGraph {
         }
     }
 
-    // Reference the method an operator on a value of concrete aggregate `d` dispatches to (`==` and
-    // `!=` through `eq`, the ordering through `cmp`, the others through their operator method): the
-    // first non-generic extend's function of that name, else the default body a conformance inherits.
     fn edge_named(self: &mut Self, d: DefId, name: str) {
         let p = self.p();
         let md = self.method_named(d, name);
@@ -3640,8 +3292,6 @@ extend InstGraph {
         }
     }
 
-    // A binary operator `rv` of a body under `frame` whose operand is a concrete aggregate dispatches
-    // to that aggregate's operator method (`edge_named`).
     fn note_binop(self: &mut Self, a: &Ast, rv: &ir::Rvalue, b: &ir::CoreBody, frame: &Vector<Subst>) {
         let t = rv.c as tt::TokenType;
         let name = if t == tt::TokenType::EqualEqual || t == tt::TokenType::BangEqual {
@@ -3675,8 +3325,6 @@ extend InstGraph {
         }
     }
 
-    // Reference method `mname` of the concrete conformance of `exts` row `x`: its own function, or the
-    // default body of interface method `imid` that it inherits.
     fn edge_conf(self: &mut Self, x: u32, mname: str, imid: NodeId) {
         let row = *self.exts.at(x as usize);
         let p = self.p();
@@ -3698,16 +3346,12 @@ extend InstGraph {
         self.edge(U_DEF | x as u64 << 32 | imid as u64);
     }
 
-    // What destroying a value of concrete aggregate `d` runs, appended to `out` as unit keys: its
-    // `free`, and the destruction of its members (`member_ty`). The members' instances join through the
-    // records the walks create; a function only the emitter names is its own late demand.
     fn ty_targets(self: &Self, d: DefId, out: &mut Vector<u64>) {
         let p = self.p();
         let fr = self.method_named(d, "free");
         if fr.node != NODE_NONE {
             out.push(U_FN | fr.module as u64 << 32 | fr.node as u64);
         }
-        // The members a destruction frees: concrete aggregates by value, through arrays.
         let da = p.module_ast_const(d.module);
         let dn = da.at_const(d.node);
         if dn.kind != NodeKind::NODE_STRUCT && dn.kind != NodeKind::NODE_ENUM {
@@ -3738,15 +3382,10 @@ extend InstGraph {
         }
     }
 
-    /// Per reachability unit (`unit_key` order), a hash of what it reaches: its own `content` (by unit,
-    /// the caller's: a function's text, say) with the hashes of the units it references (`edge`, a
-    /// type's destruction and conformance targets, `ty_targets`, a spliced call's callee), over strongly
-    /// connected components, so units that reach the same contents through the same references hash
-    /// alike in any build (`units` gives the keys).
+    /// Computes SCC-collapsed content hashes per reachability unit (`unit_key` order) so units
+    /// reaching identical content through identical edges hash alike across builds.
     pub(package) fn reach_hashes(self: &Self, content: &Vector<u64>) Vector<u64> {
         let n = self.unit_key.len();
-        // The references by unit (a counting sort), and the implicit ones (kept separately to avoid
-        // cloning `self.esrc`/`self.edst`).
         let mut xsrc = Vector::<u32>::new();
         let mut xdst = Vector::<u32>::new();
         let mut tmp = Vector::<u64>::new();
@@ -3791,7 +3430,6 @@ extend InstGraph {
             adj.set(fill[s] as usize, xdst[i]);
             fill.set(s, fill[s] + 1);
         }
-        // Tarjan's components, iteratively: each finishes after the ones it reaches.
         let none = 0xFFFFFFFFu32;
         let mut index = Vector::<u32>::new();
         index.assign_fill(n, none);
@@ -3802,7 +3440,7 @@ extend InstGraph {
         let mut on = Vector::<bool>::new();
         on.resize_default(n);
         let mut stack = Vector::<u32>::new();
-        let mut call = Vector::<u64>::new(); // unit << 32 | next edge
+        let mut call = Vector::<u64>::new();
         let mut next: u32 = 0;
         let mut nc: u32 = 0;
         let mut chash = Vector::<u64>::new();
@@ -3818,7 +3456,6 @@ extend InstGraph {
             next += 1;
             stack.push(r as u32);
             on.set(r, true);
-            // Each step enters a unit, takes one edge or leaves a unit: bounded by the units and the edges.
             for _ in 0..2 * (n + adj.len()) + 1 {
                 let top = switch call.last() {
                     Some(t) => *t,
@@ -3852,7 +3489,6 @@ extend InstGraph {
                 if low[v] != index[v] {
                     continue;
                 }
-                // A component: its members' contents and the components they reach, each sorted.
                 members.truncate(0);
                 let c = nc;
                 nc += 1;
@@ -3900,22 +3536,16 @@ extend InstGraph {
         return out;
     }
 
-    /// The reachability units' keys (`reach_hashes` order), the kind in the top 3 bits (`UK_*`, and a
-    /// walked type, an inherited default and the roots).
     pub(package) const fn units(self: &Self) &Vector<u64> {
         return &self.unit_key;
     }
 
-    /// Close the references the walks recorded from the program's roots: the functions and constants
-    /// `roots` names and every unit the walks recorded outside a unit of their own. Fills `reached` with
-    /// the concrete functions found. A direct call of an inline candidate of `inls` (null: the inliner
-    /// is off) reaches what the callee references, not the callee: the call splices its body. A call
-    /// the inliner keeps (its budget, depth or features) spells the callee, which the emitter then
-    /// renders late (`Mangler::fn_ref`).
+    /// Closes recorded unit references from `roots` into `reached`.
+    /// Direct calls to inline candidates in `inls` reach the callee's dependencies rather than the callee
+    /// itself because the call splices the body (kept calls render late via `Mangler::fn_ref`).
     pub(package) fn reach(self: &mut Self, roots: &Vector<DefId>, inls: *const inl::InlineStore) {
         let _ = self.unit(U_ROOT);
         let n = self.unit_key.len();
-        // The references by source unit (a counting sort).
         let mut off = Vector::<u32>::new();
         off.resize_default(n + 1);
         for i in 0..self.esrc.len() {
@@ -3932,7 +3562,6 @@ extend InstGraph {
             adj.set(fill[s] as usize, self.edst[i]);
             fill.set(s, fill[s] + 1);
         }
-        // A unit no walk ran in has no recorded references (a declaration, an unwalked function).
         let mut seen = Set::<u64>::new();
         let mut stack = Vector::<u64>::new();
         stack.push(U_ROOT);
@@ -3977,7 +3606,6 @@ extend InstGraph {
         }
     }
 
-    /// The method named `name` that a non-generic extend of declaration `d` defines, or NODE_NONE.
     pub(package) fn method_named(self: &Self, d: DefId, name: str) DefId {
         let p = self.p();
         let mut r = self.ext_first(d);
@@ -4009,8 +3637,6 @@ extend InstGraph {
         let p = self.p();
         let empty = Vector::<Subst>::new();
         if self.keep != null {
-            // Every kept body moves in here: size the vectors once instead of doubling them
-            // through a chain of multi-megabyte reallocations (`kept` never grows past it).
             let nk = (unsafe &*self.keep).kept.len();
             self.kept.reserve(nk);
             self.wcache.reserve(nk);
@@ -4028,7 +3654,6 @@ extend InstGraph {
                     for j in 0..ms.len {
                         let mid = a.list(ms)[j as usize];
                         let key = skey_mix(0, m as u64 << 32 | mid as u64);
-                        // The first interface listing a member owns it, as `iface_of_member` finds.
                         self.iface_of.entry(key).or_insert(nid);
                     }
                     continue;
@@ -4049,7 +3674,6 @@ extend InstGraph {
                 }
             }
         }
-        // Chain each item's steps back to front, so each chain lists its steps in `csteps` order.
         let mut nsteps: usize = 0;
         for m in 0..p.modules.len() {
             self.step_base.push(nsteps as u32);
@@ -4084,7 +3708,6 @@ extend InstGraph {
                 }
             }
         }
-        // Chain the rows per target back to front, so each chain lists its rows in `exts` order.
         self.ext_next.resize_default(self.exts.len());
         let mut x = self.exts.len();
         while x > 0 {
@@ -4121,7 +3744,6 @@ extend InstGraph {
                     }
                 } else if n.kind == NodeKind::NODE_EXTEND {
                     if a.ext(nid).extend_def.generics.len != 0 || p.is_gen_tmpl_ext(m as ModuleId, nid) {
-                        // Generic-extend methods run under their instances' frames.
                         continue;
                     }
                     let inner = a.ext(nid).extend_def.items;
@@ -4139,15 +3761,11 @@ extend InstGraph {
                 } else if (n.kind == NodeKind::NODE_STRUCT || n.kind == NodeKind::NODE_ENUM) && a.ext(nid).aggregate.generics.len == 0 && !unsafe a.ext(
                     nid,
                 ).aggregate.is_generative {
-                    // A concrete aggregate is emitted whether or not a body names it, and with it
-                    // the instances its members hold.
                     self.check_members(a, nid);
                 } else if n.kind == NodeKind::NODE_CONST {
                     if !n.as_const_def().is_extern && n.as_data.const_def.value != NODE_NONE {
                         self.clow.retarget(m as ModuleId);
                         if self.clow.relower_const(nid) {
-                            // Raw borrow: the walk never lowers through `clow`. The constant is its own
-                            // unit: a body that names it references it.
                             let cb = (&self.clow.body) as *const ir::CoreBody;
                             let u0 = self.enter(U_FN | m as u64 << 32 | nid as u64);
                             self.walk_body(unsafe &*cb, a, &empty);
@@ -4155,8 +3773,6 @@ extend InstGraph {
                         }
                     }
                 } else if n.kind == NodeKind::NODE_TYPE_ALIAS {
-                    // an exported alias of a concrete instantiation (`pub type u128 = UInt<128>`)
-                    // is API surface: the instance is reachable without any body naming it.
                     if vis_exported(n.as_data.type_alias.vis) && n.as_data.type_alias.ty != NODE_NONE {
                         self.note_type(a, a.type_of(n.as_data.type_alias.ty), &empty, 0);
                         self.note_type(a, a.type_of(nid), &empty, 0);
@@ -4177,9 +3793,6 @@ extend InstGraph {
         }
     }
 
-    // Whether the collection seeds function `node` of module `m`: every one but those of a lazy module
-    // (`Package::bc_lazy`) the borrow pass did not keep, which no kept body calls. A reference the walks
-    // record reaches one, and its body lowers then (`body_idx`).
     const fn seeds(self: &Self, m: usize, node: NodeId) bool {
         if self.keep == null || !self.p().bc_lazy(m) {
             return true;
@@ -4187,7 +3800,6 @@ extend InstGraph {
         return (unsafe &*self.keep).ix.contains_key(&skey_mix(0, m as u64 << 32 | node as u64));
     }
 
-    // True for a prelude module the emitter skips (see `live`).
     const fn module_elided(self: &Self, m: usize) bool {
         if self.live == null {
             return false;
@@ -4196,7 +3808,6 @@ extend InstGraph {
         return p.modules.at(m).prelude && !unsafe self.live[m];
     }
 
-    // Walk function `fnode`'s body (lowered on first demand) and its closures under `frame`.
     fn seed_body(self: &mut Self, m: ModuleId, fnode: NodeId, a: &Ast, frame: &Vector<Subst>) {
         let bi = self.body_idx(m, fnode, false);
         if bi >= 0 {
@@ -4206,8 +3817,6 @@ extend InstGraph {
     }
 }
 
-// Whether binary operator `rv` of body `b` (tree `a`) may dispatch to an operator method: its left
-// operand is not a builtin scalar, pointer to one or `str` (an aggregate, or a type a frame binds).
 fn binop_dispatches(a: &Ast, b: &ir::CoreBody, rv: &ir::Rvalue) bool {
     if rv.a as usize >= b.operands_len() {
         return false;
@@ -4227,8 +3836,6 @@ fn binop_dispatches(a: &Ast, b: &ir::CoreBody, rv: &ir::Rvalue) bool {
     return k == TypeKind::TYPE_STRUCT || k == TypeKind::TYPE_ENUM || k == TypeKind::TYPE_INSTANCE || k == TypeKind::TYPE_GENERIC || k == TypeKind::TYPE_ASSOC;
 }
 
-// The unit of member type `t` of an aggregate in `a` that the aggregate's destruction reaches: a
-// concrete aggregate held by value, also as an array element.
 fn member_ty(a: &Ast, t: TypeId, out: &mut Vector<u64>) {
     let mut u = t;
     for _ in 0..8 {
@@ -4247,7 +3854,6 @@ fn member_ty(a: &Ast, t: TypeId, out: &mut Vector<u64>) {
     }
 }
 
-// Does `t` name an instance of aggregate `d` (through elements and instance arguments)?
 fn ty_names(a: &Ast, t: TypeId, d: DefId, depth: i32) bool {
     if t == TYPE_NONE || depth > 8 {
         return false;
@@ -4268,8 +3874,6 @@ fn ty_names(a: &Ast, t: TypeId, d: DefId, depth: i32) bool {
     };
 }
 
-// The parameter index of identity form `l` (one coefficient-1 parameter, no constant, no divisor,
-// no retyping), else -1.
 const fn lin_identity(l: &ConstLin) i64 {
     let mut nact: u32 = 0;
     let mut hit: i64 = -1;
@@ -4285,7 +3889,6 @@ const fn lin_identity(l: &ConstLin) i64 {
     return -1;
 }
 
-// Whether `t` spells a computed const argument (`{N + 1}`, `{BITS * 2}`) anywhere.
 fn folds_const(a: &Ast, t: TypeId, depth: i32) bool {
     if t == TYPE_NONE || depth > 8 {
         return false;
@@ -4314,7 +3917,6 @@ fn folds_const(a: &Ast, t: TypeId, depth: i32) bool {
     };
 }
 
-// The type `sizeof`/`alignof` rvalue `rv` measures (TYPE_NONE for any other rvalue).
 const fn measured(rv: &ir::Rvalue) TypeId {
     if rv.kind == ir::RV_INTRINSIC && (rv.c == ir::IN_SIZEOF || rv.c == ir::IN_ALIGNOF) {
         return rv.b;
@@ -4322,10 +3924,6 @@ const fn measured(rv: &ir::Rvalue) TypeId {
     return TYPE_NONE;
 }
 
-// Whether `as` from concrete `s` to `d` (types of `a`) is a cast the checker accepts: between numbers,
-// `bool`s, plain enums and pointers, vectors lane by lane, and between a function pointer and `usize`
-// (to a function pointer
-// only when `to_fn`: the target is a `F: FnPtr` parameter, whose `unsafe` the checker required).
 fn cast_ok(p: &loader::Package, a: &Ast, s: TypeId, d: TypeId, to_fn: bool) bool {
     if s == d {
         return true;
@@ -4333,10 +3931,8 @@ fn cast_ok(p: &loader::Package, a: &Ast, s: TypeId, d: TypeId, to_fn: bool) bool
     let sy = *a.type_at(s);
     let dy = *a.type_at(d);
     if sy.is_vec() || dy.is_vec() {
-        return true; // lane by lane (`Simd::cast`), checked by the vector operation's own rules
+        return true;
     }
-    // A reference comes from a reference only: from an address or a raw pointer it would need the
-    // `unsafe` a generic body's cast cannot have shown.
     if dy.kind == TypeKind::TYPE_REFERENCE && sy.kind != TypeKind::TYPE_REFERENCE {
         return false;
     }
@@ -4352,14 +3948,11 @@ fn cast_ok(p: &loader::Package, a: &Ast, s: TypeId, d: TypeId, to_fn: bool) bool
             return false;
         }
     }
-    // A complex number casts only to a complex number.
     return !(sy.kind == TypeKind::TYPE_BUILTIN && tc::bt_is_complex(sy.builtin()) && !(dy.kind == TypeKind::TYPE_BUILTIN && tc::bt_is_complex(
         dy.builtin(),
     )));
 }
 
-// Whether bound list `bs` of `a` names `FnPtr` (`h`), directly or through an interface's own bounds (its
-// superinterfaces), at most 8 levels deep.
 fn fn_ptr_bound(p: &loader::Package, a: &Ast, bs: NodeList, h: loader::LookupHit, depth: u32) bool {
     if depth > 8 {
         return false;

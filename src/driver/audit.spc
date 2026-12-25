@@ -1,6 +1,6 @@
-// Trusted-code-base (TCB) audit (`super-c audit`) and per-package trusted-code bans
-// (`no-trusted-code` in build.toml / `--no-trusted-code=<pkg>`). Both walk the same active,
-// platform-filtered AST so the audit report and the compiler gate agree on every site.
+// Trusted-code-base audit (`super-c audit`) and package security policy gates
+// (`no-trusted-code` and `forbid-capabilities` from `build.toml` or CLI flags). Walks the
+// active platform-filtered AST so the audit listing and enforcement gates agree on every site.
 import ast::ast as ast;
 import lexer::token as tok;
 import lexer::token_type as tt;
@@ -16,7 +16,6 @@ pub(package) const PKG_KIND_VENDOR: u8 = 1;
 pub(package) const PKG_KIND_STD: u8 = 2;
 pub(package) const PKG_KIND_FFI: u8 = 3;
 
-/// One trusted-code site recorded from a module's active AST.
 pub(package) struct AuditEntry {
     pub(package) file: String,
     pub(package) line: u32,
@@ -422,7 +421,7 @@ extend AuditWalker<'_> {
     }
 }
 
-/// Collect all trusted-code sites in module `mi` of package `p`.
+/// Collect all trusted-code sites from module `mi` of package `p` into `out`.
 pub(package) fn collect_module(p: &loader::Package, mi: usize, out: &mut Vector<AuditEntry>) {
     let m = &p.modules[mi];
     if !m.has_ast || m.file.len() == 0 {
@@ -486,7 +485,7 @@ fn audit_worker(ctx: *const AuditParCtx) {
     }
 }
 
-/// Collect and deterministically sort every trusted-code site across all loaded modules of `p`.
+/// Collect and deterministically sort every trusted-code site across all loaded modules in `p`.
 pub(package) fn collect_package(p: &loader::Package) Vector<AuditEntry> {
     let n = p.modules.len();
     let mut out = Vector::<AuditEntry>::new();
@@ -584,7 +583,6 @@ fn push_json_escaped(out: &mut String, s: str) {
     out.push_byte(b'"');
 }
 
-/// Print the sorted audit report to stdout as text or JSON.
 pub(package) fn print_report(entries: &Vector<AuditEntry>, include_std: bool, json: bool) {
     let mut n_proj: usize = 0;
     let mut n_vend: usize = 0;
@@ -682,8 +680,8 @@ const fn list_has(v: &Vector<String>, s: str) bool {
     return false;
 }
 
-/// Enforce `no-trusted-code` package bans (`build.toml` + `--no-trusted-code=<pkg>`).
-/// Returns true if no banned package contains trusted code; else emits diagnostics and marks `p.ok = false`.
+/// Enforce `no-trusted-code` package bans; `"*"` bans all vendor packages without blocking `"project"`.
+/// Returns `true` when clean; otherwise logs diagnostics and sets `p.ok = false`.
 pub(package) fn check_no_trusted_code(p: &mut loader::Package) bool {
     if p.no_trusted_code.len() == 0 {
         return true;
@@ -825,7 +823,6 @@ const fn cap_name(bit: u32) str<'static> {
     return "unknown";
 }
 
-// Parse comma-separated capabilities from `list` into a `CAP_*` bitmask.
 const fn parse_cap_list(list: str) u32 {
     let mut mask: u32 = 0;
     let mut start: usize = 0;
@@ -848,8 +845,6 @@ const fn parse_cap_list(list: str) u32 {
     return mask;
 }
 
-// Compute the forbidden capability mask for a module whose package label is `pkg_label` (`is_vendor`
-// distinguishes vendor packages so `*` applies to all vendor packages without blocking the root project).
 const fn forbid_mask_for(rules: &Vector<String>, pkg_label: str, is_vendor: bool) u32 {
     let mut mask: u32 = 0;
     for i in 0..rules.len() {
@@ -890,7 +885,6 @@ fn import_path_string(a: &ast::Ast, src: str, id: ast::NodeId) String {
     return out;
 }
 
-// Classify an import path into the capability bits it exercises.
 const fn import_caps(p: &loader::Package, imp_path: str) u32 {
     let mut bits: u32 = 0;
     if imp_path == "std::fs" || imp_path.starts_with("std::fs::") || imp_path == "std::platform::fs" || imp_path == "std::platform::dircap" {
@@ -920,7 +914,6 @@ const fn import_caps(p: &loader::Package, imp_path: str) u32 {
     if imp_path == "std::platform" || imp_path.starts_with("std::platform::") {
         bits |= CAP_PLATFORM;
     }
-    // Check if the imported module lives in `PKG_FFI`.
     for mi in 0..p.modules.len() {
         if p.modules[mi].pkg == loader::PKG_FFI && p.modules[mi].path.as_str() == imp_path {
             bits |= CAP_FFI;
@@ -930,8 +923,8 @@ const fn import_caps(p: &loader::Package, imp_path: str) u32 {
     return bits;
 }
 
-/// Enforce `forbid-capabilities` package rules (`build.toml` + `--forbid-capabilities=<pkg>=cap1,cap2`).
-/// Returns true if no package imports or declares a forbidden capability; else emits diagnostics and marks `p.ok = false`.
+/// Enforce `forbid-capabilities` package rules (`<pkg>=cap1,cap2`); `"*"` applies to vendor packages.
+/// Returns `true` when clean; otherwise logs diagnostics and sets `p.ok = false`.
 pub(package) fn check_forbid_capabilities(p: &mut loader::Package) bool {
     if p.forbid_capabilities.len() == 0 {
         return true;
@@ -970,7 +963,6 @@ pub(package) fn check_forbid_capabilities(p: &mut loader::Package) bool {
                 let ip = import_path_string(a, src, id);
                 let hit = import_caps(p, &ip) & mask;
                 if hit != 0 {
-                    // Pick the most specific forbidden capability bit for the diagnostic message.
                     let mut chosen: u32 = 0;
                     for bi in 0..10u32 {
                         let b = 1u32 << bi;

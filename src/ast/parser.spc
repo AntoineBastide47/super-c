@@ -1,12 +1,9 @@
-// Context-free LL(1) recursive-descent parser: token stream -> one Ast per module. Every fork is
-// decided on a single peeked token, no backtracking; the `_after` seams re-enter with an
-// already-parsed prefix instead of peeking further (left-factoring, not lookahead). Paren-free
-// if/while/switch conditions use a cover grammar -- the ExpressionGrammar argument selects the
-// EXPR_CONDITION family, where `Ident {` is a body block not a struct literal -- threaded purely
-// structurally (reset to EXPR_FULL inside every delimiter), so it expands to a context-free grammar
-// and consults no semantic state. Errors emit and recover locally (skip to a sync token, yield
-// NODE_NONE), so parsing always completes and build_ast always produces a NODE_PROGRAM root.
-// PARSE_MAX_DEPTH bounds recursion on types, statements, and expressions.
+// Context-free LL(1) recursive-descent parser mapping one module's token stream to an `Ast`.
+// Every branch decides on a single peeked token (no backtracking; `_after` entry points are left-factoring);
+// paren-free `if`/`while`/`switch` conditions use a structural cover grammar (`EXPR_CONDITION`).
+// Errors recover locally to sync tokens and emit `NODE_NONE`, so `build_ast` always yields a `NODE_PROGRAM`.
+// Recursion on types, statements, and expressions is bounded by `PARSE_MAX_DEPTH`.
+
 import lexer::token as *;
 import lexer::token_type as *;
 import ast::ast as *;
@@ -16,7 +13,6 @@ import ir::cpu_features as cf;
 import utils::diag_codes as dc;
 
 pub(package) const PARSE_MAX_DEPTH: u32 = 256;
-// The contract clauses of one function or loop.
 pub(package) const PARSE_MAX_CONTRACTS: usize = 256;
 
 pub(package) enum RangeContext {
@@ -25,15 +21,15 @@ pub(package) enum RangeContext {
     RANGE_EXPR,
 }
 
-// EXPR_CONDITION is the paren-free if/while/switch grammar: there `Ident {` is NOT a struct
-// initializer -- the '{' belongs to the body block. Delimited subexpressions re-select EXPR_FULL.
+// `EXPR_CONDITION` disables struct initializers on `Ident {` so `{` starts the body block;
+// delimited subexpressions reset to `EXPR_FULL`.
 enum ExpressionGrammar {
     EXPR_FULL,
     EXPR_CONDITION,
 }
 
-// Attribute arguments are captured as a raw token RANGE (arg_start..arg_end), never parsed here:
-// each attribute interprets its own slice, so new attr forms need no grammar changes.
+// Attribute arguments are captured as a raw token slice (`arg_start..arg_end`) and parsed per attribute,
+// keeping attribute forms decoupled from the main grammar.
 struct AttrSyntax {
     pub(package) namespace: Token,
     pub(package) name: Token,
@@ -41,7 +37,7 @@ struct AttrSyntax {
     pub(package) has_args: bool,
     pub(package) arg_start: usize,
     pub(package) arg_end: usize,
-    pub(package) expr: NodeId, // the constant-expression arguments (`attr_expr_args`), NODE_NONE otherwise
+    pub(package) expr: NodeId,
 }
 
 pub(package) struct Parser<'a> {
@@ -52,67 +48,38 @@ pub(package) struct Parser<'a> {
     pub(package) ast: Ast,
     pub(package) file: str<'a>,
     pub(package) errors: diag::Errors,
-    pub(package) bootstrap_tags: bool, // accept unknown @attributes without error (bootstrap across a new tag)
-    // Named-return context of the function body being parsed (the signature's NODE_PARAMETER return
-    // entries): a bare `return;` inside it desugars to returning these bindings. Cleared for closure
-    // bodies (closures have their own return list and no named-return support).
+    pub(package) bootstrap_tags: bool,
     pub(package) nrets: Vector<NodeId>,
-    // `@derive(I, ..)` pending on the next item: the interface type nodes parsed from the attribute's
-    // token range, expanded into empty `extend T as I {}` siblings when the struct/enum arrives.
-    // `expand_derive` is off for the FORMATTER only -- it prints the attribute text verbatim and must
-    // not see the synthesized extends.
     pub(package) derive_ifaces: Vector<NodeId>,
     pub(package) derive_start: u32,
     pub(package) derive_end: u32,
     pub(package) expand_derive: bool,
-    // `@reflect(key = value, ..)` entries pending on the next declaration; flushed with the owner
-    // by add_attrs_to (struct/enum/field/variant/function only -- anything else is an error).
     pub(package) pending_metas: Vector<MetaAttr>,
-    // Typed custom attributes (`@Validate(...)`) pending on the next declaration; flushed by add_attrs_to.
     pub(package) pending_custom_attrs: Vector<CustomAttr>,
-    // Parsing items inside an `extend` block (methods get `ATTR_OK_METHOD` instead of `ATTR_OK_FN`).
     pub(package) in_extend: bool,
-    /// Bodies parsed while set stay in the module arena: interface members and the members of a
-    /// generic `extend` (see `Ast.b`).
+    /// Bodies parsed while set stay in the module arena (interface and generic `extend` members).
     pub(package) pin_scope: bool,
-    // Associated type bindings (`Output = T`) read by `parse_type_args` and not yet taken by the type
-    // path they belong to (`take_bindings`).
     pub(package) bind_buf: Vector<NodeId>,
-    // The attributes just parsed hold `@intrinsic`: the next function takes no body.
     pub(package) intrinsic_next: bool,
-    // `lemma` was just read: the next function has no `fn`.
     pub(package) lemma_next: bool,
-    // The next function is a spec function or a lemma: `;` may stand for its body (`@trusted`).
     pub(package) ghost_next: bool,
-    // The depth of specifications around the expression under parse (a contract clause, a spec
-    // function's or a lemma's body, an `assert .. by`, a `ghost` statement): `old(..)` is a word there.
     pub(package) spec: u32,
-    // The `old(..)` nodes parsed in the open functions, innermost last (`parse_function` takes its own).
     pub(package) olds: Vector<NodeId>,
-    // Parsing the items of an `extern` block.
     pub(package) in_extern: bool,
-    // The first `self` of the invariants of the struct just parsed (`parse_struct`), empty without one.
     pub(package) inv_self: Span,
-    // The ghost fields of the struct whose fields `parse_fields` reads (`ghost_ok`), else none allowed.
     ghost_ok: bool,
     ghosts: Vector<NodeId>,
-    // The first tokens of the type and the value of the static just parsed (`parse_static`), which its
-    // invariant's expansion parses again (`expand_static_invariants`).
     pub(package) static_ty: usize,
     pub(package) static_val: usize,
-    // Per parenthesized expression node: its text with parentheses (`start << 32 | end`). Sparse
-    // map instead of a dense per-node vector avoids ~30-50 MiB of zero-filled arena churn.
+    // Sparse `(start << 32 | end)` map for parenthesized expressions instead of a dense per-node array.
     pub(package) parens: Map<NodeId, u64>,
-    // While the items parse (`build_ast`): a pinned body (`parse_function`) is skipped and parses after the
-    // last item (`parse_deferred`), so the module arena's declarations keep their ids when such a body
-    // changes. `defers` holds the skipped bodies in source order, `dcons` their functions' clauses.
+    // During `build_ast`, pinned bodies are skipped into `defers` and parsed after the last item
+    // (`parse_deferred`) so module declarations keep stable `NodeId`s across pinned-body edits.
     defer_on: bool,
     defers: Vector<Deferred>,
     dcons: Vector<Contract>,
 }
 
-// A pinned body `parse_function` skipped: its function, the token of its `{`, the pin scope it parsed in,
-// and its function's clauses (`dcons[clo..chi]`).
 struct Deferred {
     func: NodeId,
     tok: u32,
@@ -121,7 +88,7 @@ struct Deferred {
     chi: u32,
 }
 
-// The body field of a function whose pinned body parses after the items (`parse_deferred`).
+// Placeholder body id for a function whose pinned body parses in `parse_deferred`.
 const BODY_DEFERRED: NodeId = NODE_BODY_MASK;
 
 extend Parser {
@@ -195,7 +162,6 @@ extend Parser {
         return true;
     }
 
-    // A visibility modifier: none, `pub`, `pub(module)` or `pub(package)`.
     pub(package) const fn parse_vis(self: &mut Self) u8 {
         if !self.match(TokenType::Pub) {
             return VIS_PRIVATE;
@@ -226,25 +192,21 @@ extend Parser {
         return 0;
     }
 
-    /// Add a node with the given kind, span and payload.
     @always_inline
     fn mk(self: &mut Self, kind: NodeKind, span: Span, data: NodeAs) NodeId {
         return self.ast.add(Node { kind: kind, span: span, as_data: data });
     }
 
-    /// Add a node whose span runs from `start` to the end of the previous token.
     @always_inline
     fn fin(self: &mut Self, kind: NodeKind, start: u32, data: NodeAs) NodeId {
         return self.mk(kind, Span::new(start, self.previous_end()), data);
     }
 
-    /// `mk` for a kind that keeps its payload outside the node (`NodeExt`).
     @always_inline
     fn mk_ext(self: &mut Self, kind: NodeKind, span: Span, data: NodeExt) NodeId {
         return self.ast.add_ext(kind, span, data);
     }
 
-    /// `fin` for a kind that keeps its payload outside the node (`NodeExt`).
     @always_inline
     fn fin_ext(self: &mut Self, kind: NodeKind, start: u32, data: NodeExt) NodeId {
         return self.mk_ext(kind, Span::new(start, self.previous_end()), data);
@@ -257,7 +219,6 @@ extend Parser {
         return self.ast.at_const(id).span;
     }
 
-    // The text of operand `id` with the parentheses around it: a node built around an operand covers them.
     const fn outer(self: &Self, id: NodeId) Span {
         if self.parens.len() != 0 {
             switch self.parens.get(&id) {
@@ -270,7 +231,6 @@ extend Parser {
         return self.node_span(id);
     }
 
-    // Report `message` at the current token, skip that token, and return NODE_NONE.
     @cold
     fn error_skip(self: &mut Self, message: str) NodeId {
         self.error_here(message);
@@ -317,10 +277,6 @@ extend Parser {
         return self.make_name(token.span());
     }
 
-    // A lifetime name (`'a`). The lexer already emits `'name` as a `Label` (loop labels share the
-    // surface syntax and `label_ahead` already separates `'a` from the char literal `'a'`), so a
-    // `Label` appearing in a type / generic-param / generic-arg / bound slot IS a lifetime -- a
-    // `Label` can begin none of those otherwise, which keeps every use site single-token LL(1).
     pub(package) fn parse_lifetime(self: &mut Self) NodeId {
         if !self.check(TokenType::Label) {
             self.error_here("expected a lifetime");
@@ -330,9 +286,6 @@ extend Parser {
         return self.mk(NodeKind::NODE_LIFETIME, token.span(), NodeAs { name: NameData { text: token.span() } });
     }
 
-    // The outlives bounds of a LIFETIME param: `'a: 'b + 'c`. These can only ever be lifetimes, so
-    // after a `+` we parse one unconditionally -- no lookahead past the `+` is needed (a type
-    // param's mixed `T: 'a + Iface` list goes through parse_bounds/parse_bound instead).
     pub(package) fn parse_lifetime_bounds(self: &mut Self) NodeList {
         let mark = self.ast.mark();
         self.ast.push(self.parse_lifetime());
@@ -348,8 +301,8 @@ extend Parser {
 
     fn parse_field_type(self: &mut Self, start: u32) NodeId {
         let b = self.identifier();
-        self.advance(); // '.'
-        let tend = self.advance().end(); // 'type'
+        self.advance();
+        let tend = self.advance().end();
         return self.mk(NodeKind::NODE_FIELD_TYPE, Span::new(start, tend), NodeAs { single: SingleData { value: b } });
     }
 
@@ -358,8 +311,8 @@ extend Parser {
             self.tokens[self.current + 1],
             "name",
         ) {
-            self.advance(); // '.'
-            let nend = self.advance().end(); // 'name'
+            self.advance();
+            let nend = self.advance().end();
             return self.mk(
                 NodeKind::NODE_FIELD_NAME,
                 Span::new(self.node_span(name).start, nend),
@@ -378,8 +331,6 @@ extend Parser {
         );
     }
 
-    // A non-empty verbatim segment of an interpolating matchertext literal, as a seg literal (the
-    // raw span IS the content; nothing to strip at decode time).
     fn push_mt_seg(self: &mut Self, from: u32, to: u32) {
         if to <= from {
             return;
@@ -392,13 +343,9 @@ extend Parser {
         self.ast.push(n);
     }
 
-    // `M{}"(a {hole} b)"`: a MatchertextBegin token, hole expressions lexed as ordinary tokens,
-    // MatchertextMid segments between holes, a MatchertextEnd closing. Children alternate verbatim
-    // segment literals and hole expressions (empty segments are dropped).
     fn parse_matchertext_interp(self: &mut Self) NodeId {
         let begin = self.advance();
         let start = begin.start();
-        // the delimiter chain sits between the `M` and the `"`, openers then closers
         let mut q = start + 1;
         while self.source[q as usize] != b'"' {
             q = q + 1;
@@ -456,12 +403,6 @@ extend Parser {
         self.expect(TokenType::LessThan, "'<'");
         let mark = self.ast.mark();
         while !self.check(TokenType::GreaterThan) && !self.at_end() {
-            // A leading lifetime is a lifetime ARGUMENT (`Foo<'a, T>`); a bare integer literal is a
-            // const-generic value (e.g. `Buff<i32, 4>`). Both are single-token decisions. This is the
-            // shared reader for type paths AND expression turbofish, so one arm covers `Foo::<'a, T>`.
-            // A braced argument is a const-generic EXPRESSION (`UInt<{BITS * 2}>`). Braces because a bare
-            // expression is not decidable from one token here -- `A<B * 2>` cannot be told from a type
-            // until well past the `<` -- and the grammar stays LL(1) by asking for them.
             let arg = if self.check(TokenType::Label) {
                 self.parse_lifetime()
             } else if self.check(TokenType::IntegerLiteral) {
@@ -479,8 +420,6 @@ extend Parser {
             } else {
                 self.parse_type()
             };
-            // `Name = Type` after the arguments: an associated type binding (`Add<i32, Output = T>`),
-            // decided at the `=` a type never continues with.
             let an = *self.ast.at_const(arg);
             if an.kind == NodeKind::NODE_TYPE_PATH && self.ast.at_const(arg).as_data.type_path.parts.len == 1 && self.ast.at_const(
                 arg,
@@ -506,7 +445,6 @@ extend Parser {
         return args;
     }
 
-    // The associated type bindings `parse_type_args` read since `bind_buf` held `b0` of them.
     fn take_bindings(self: &mut Self, b0: usize) NodeList {
         let mark = self.ast.mark();
         for i in b0..self.bind_buf.len() {
@@ -525,9 +463,6 @@ extend Parser {
         return self.type_path_tail(mark, start);
     }
 
-    // A type argument that starts with a name: a type path, or a qualified constant of a written
-    // instance (`W::<u8>::K`), which the `<` after a `::` tells apart. The constant is the member
-    // path the braced `{W::<u8>::K}` spells.
     fn parse_type_arg_path(self: &mut Self) NodeId {
         let start = self.raw_peek().start();
         let mark = self.ast.mark();
@@ -541,7 +476,6 @@ extend Parser {
         return self.type_path_tail(mark, start);
     }
 
-    // The rest of `W::<u8>::K` at the turbofish, the parts before it on the scratch list from `mark`.
     fn const_path_arg(self: &mut Self, mark: u32, start: u32) NodeId {
         let mut expr = self.ast.scratch[mark as usize];
         for i in mark as usize + 1..self.ast.scratch.len() {
@@ -584,8 +518,6 @@ extend Parser {
         return expr;
     }
 
-    // A type path's generic arguments and bindings after its parts, which are on the scratch list
-    // from `mark`.
     fn type_path_tail(self: &mut Self, mark: u32, start: u32) NodeId {
         let parts = self.ast.commit(mark);
         let b0 = self.bind_buf.len();
@@ -612,7 +544,6 @@ extend Parser {
         return self.parse_type_path_after(head, start);
     }
 
-    // Cast targets take no generic args: '<' after 'x as T' must remain the comparison operator.
     pub(package) fn parse_cast_type(self: &mut Self) NodeId {
         if !Parser::is_identifier_token(self.peek_type()) && !self.check(TokenType::SelfUpper) {
             return self.parse_type();
@@ -640,9 +571,8 @@ extend Parser {
         return TYPE_QUAL_NONE;
     }
 
-    // The type after `dyn`. A `dyn fn` signature node is the identity of its type (every equal
-    // signature shares the first one's node) and emission reads it after the body syntax is
-    // released: module syntax, whatever body holds it.
+    // `dyn fn` signature nodes are type identities shared across equal signatures and read during emission
+    // after body syntax is released, so they must allocate in the module arena.
     fn parse_dyn_target(self: &mut Self) NodeId {
         let outer_sink = self.ast.sink_body;
         self.ast.sink_body = false;
@@ -662,7 +592,6 @@ extend Parser {
         return t;
     }
 
-    // Type `t` from `start`, or the pattern type `t is P` when `is` follows.
     fn pattern_type_after(self: &mut Self, t: NodeId, start: u32) NodeId {
         if !self.at_word("is") || t == NODE_NONE {
             return t;
@@ -676,10 +605,6 @@ extend Parser {
         );
     }
 
-    // The pattern of a pattern type after `is`: a range whose bounds are integer literals, negated
-    // literals or paths, or one variant whose payload is only wildcards (`Some(_)`, `Circle(..)`,
-    // `Rect { .. }`, `None`). A bound takes no payload, and the braces of a struct variant hold only
-    // `..`: a body's `{` after the type stays the body's.
     fn parse_type_pattern(self: &mut Self) NodeId {
         let start = self.raw_peek().start();
         let mut lo = NODE_NONE;
@@ -727,7 +652,6 @@ extend Parser {
         return self.finish_range(NodeKind::NODE_PATTERN_RANGE, lo, op_start, inclusive, hi);
     }
 
-    // A literal or negated literal pattern, or NODE_NONE if neither starts here.
     fn parse_pattern_literal_opt(self: &mut Self) NodeId {
         let start = self.raw_peek().start();
         if self.match(TokenType::Minus) {
@@ -757,8 +681,6 @@ extend Parser {
         return NODE_NONE;
     }
 
-    // A range bound of a pattern type: an integer literal, a negated one, or a path to a constant or a
-    // const generic parameter.
     fn type_pattern_bound(self: &mut Self) NodeId {
         let lit = self.parse_pattern_literal_opt();
         if lit != NODE_NONE {
@@ -776,8 +698,6 @@ extend Parser {
         );
     }
 
-    // The variant pattern of a pattern type at `start`: path `path` (`name` when it has one segment),
-    // then `(..)` or `(_, ..)`, `{ .. }`, or nothing.
     fn type_pattern_variant(self: &mut Self, start: u32, name: NodeId, path: NodeId) NodeId {
         let qual = pick(path != name, path, NODE_NONE);
         let last = if path != name {
@@ -827,10 +747,7 @@ extend Parser {
         return self.fin(NodeKind::NODE_PATTERN_NAME, start, NodeAs { pattern: PatternData { name: name } });
     }
 
-    // The rest of a pointer or reference type after its `*` / `&` opener at `start`.
     fn parse_indirect_type(self: &mut Self, opener: TokenType, start: u32) NodeId {
-        // `&'a T` / `&'a mut T`: the lifetime binds immediately after `&`, before `mut`/`dyn`.
-        // Single-token peek; pointers never carry one.
         let mut life = NODE_NONE;
         if opener == TokenType::Ampersand && self.check(TokenType::Label) {
             life = self.parse_lifetime();
@@ -880,7 +797,6 @@ extend Parser {
     pub(package) fn parse_type_inner(self: &mut Self) NodeId {
         let start = self.raw_peek().start();
         if self.match(TokenType::AmpersandAmpersand) {
-            // `&&T` lexes as one token: it is `&(&T)`, and the inner `&` takes any lifetime/`mut`.
             let inner = self.parse_indirect_type(TokenType::Ampersand, start + 1);
             return self.mk(
                 NodeKind::NODE_REFERENCE_TYPE,
@@ -893,7 +809,6 @@ extend Parser {
         }
         if self.match(TokenType::LeftBracket) {
             if self.match(TokenType::RightBracket) {
-                // `[]'a T` / `[]'a mut T`: the lifetime binds right after `[]`, as after `&`.
                 let mut life = NODE_NONE;
                 if self.check(TokenType::Label) {
                     life = self.parse_lifetime();
@@ -920,7 +835,6 @@ extend Parser {
                 NodeAs { array_type: ArrayTypeData { element: element, length: length } },
             );
         }
-        // `for<'a> fn(&'a T) &'a T`: lifetimes the function type binds itself.
         let hr = self.parse_hrtb();
         if hr.len != 0 && !self.check(TokenType::Fn) {
             return self.error_skip("expected 'fn' after 'for<..>' in a type");
@@ -962,10 +876,6 @@ extend Parser {
         return self.error_skip("expected type");
     }
 
-    // `for<'a, 'b>` -- the HIGHER-RANKED prefix of a bound. These lifetimes are bound by the BOUND
-    // rather than the enclosing item: the value must satisfy it for EVERY choice of them, which is what
-    // lets a closure bound accept a reference of any lifetime instead of one fixed at instantiation.
-    // LL(1): `for` cannot otherwise begin a bound or a type, so a single-token peek decides.
     pub(package) fn parse_hrtb(self: &mut Self) NodeList {
         if !self.match(TokenType::For) {
             return NodeList { start: 0, len: 0 };
@@ -973,9 +883,8 @@ extend Parser {
         self.expect(TokenType::LessThan, "'<'");
         let mark = self.ast.mark();
         while self.check(TokenType::Label) && !self.at_end() {
-            // Wrapped as NODE_GENERIC_PARAM, exactly as parse_generics_split produces for a declared
-            // `<'a>`, so every consumer of a lifetime list (the side table, tc_lt_name, the formatter)
-            // sees one shape. A bare NODE_LIFETIME here is read through the wrong union member.
+            // Wrapped as `NODE_GENERIC_PARAM` to match `parse_generics_split` so all lifetime-list consumers
+            // read one node layout (a bare `NODE_LIFETIME` would read the wrong union member).
             let lstart = self.raw_peek().start();
             let lt = self.parse_lifetime();
             self.ast.push(
@@ -998,7 +907,6 @@ extend Parser {
         self.expect(TokenType::LeftParen, "'('");
         let params = self.parse_comma_types(TokenType::RightParen);
         self.expect(TokenType::RightParen, "')'");
-        // The result names of a function type or a closure bind nothing.
         let mut _names = NodeList { start: 0, len: 0 };
         let returns = self.parse_function_returns(&mut _names);
         let fnty = self.fin(
@@ -1013,7 +921,6 @@ extend Parser {
     }
 
     pub(package) fn parse_bound(self: &mut Self) NodeId {
-        // `T: 'a` -- a lifetime bound among a type param's mixed bounds. Single-token peek.
         if self.check(TokenType::Label) {
             return self.parse_lifetime();
         }
@@ -1039,15 +946,12 @@ extend Parser {
         return self.ast.commit(mark);
     }
 
-    // Parses `<'a, 'b: 'a, T, const N: usize>`. LIFETIME params must come FIRST (as in Rust) and are
-    // returned SEPARATELY through `out_lifetimes`: keeping them out of the `generics` list is what
-    // makes lifetime erasure structural -- every consumer that pairs `generics` with instance args
-    // stays correct by construction instead of having to remember to skip lifetimes.
+    /// Parses `<'a, 'b: 'a, T, const N: usize>`, splitting leading lifetimes into `out_lifetimes`
+    /// so lifetime erasure is structural for consumers that pair `generics` with instance arguments.
     pub(package) fn parse_generics_split(self: &mut Self, out_lifetimes: &mut NodeList) NodeList {
         if !self.match(TokenType::LessThan) {
             return NodeList { start: 0, len: 0 };
         }
-        // leading run of lifetime params -> its own contiguous list
         let lmark = self.ast.mark();
         while self.check(TokenType::Label) && !self.at_end() {
             let start = self.raw_peek().start();
@@ -1086,8 +990,6 @@ extend Parser {
             } else if self.match(TokenType::Colon) {
                 bounds = self.parse_bounds();
             }
-            // A const parameter's default is a value in the forms of a const argument (`parse_type_args`):
-            // an integer literal, a braced expression, or a named constant, which parses as a type.
             let default_type = if !self.match(TokenType::Equal) {
                 NODE_NONE
             } else if is_const && self.check(TokenType::IntegerLiteral) {
@@ -1123,14 +1025,10 @@ extend Parser {
         return self.ast.commit(mark);
     }
 
-    // Whether the next token is the identifier `w`: a contract keyword (`requires`, `ensures`,
-    // `decreases`, `invariant`) is a keyword only in its position.
     const fn at_word(self: &Self, w: str) bool {
         return self.check(TokenType::Identifier) && self.text_is(self.raw_peek(), w);
     }
 
-    // Whether the next tokens start a spec function (`spec fn`) or a lemma (`lemma` and its name): the
-    // words are keywords only there.
     const fn at_ghost_fn(self: &Self) bool {
         let i = self.current;
         if !self.check(TokenType::Identifier) || i + 1 >= self.tokens.len() {
@@ -1140,7 +1038,6 @@ extend Parser {
         return self.text_is(self.raw_peek(), "spec") && nk == TokenType::Fn || self.text_is(self.raw_peek(), "lemma") && nk == TokenType::Identifier;
     }
 
-    // Whether the next tokens start a quantifier: the word `forall` or `exists`, a name, `in`.
     const fn at_quantifier(self: &Self) bool {
         let i = self.current;
         if i + 2 >= self.tokens.len() || self.tokens[i + 1].kind() != TokenType::Identifier || self.tokens[i + 2].kind() != TokenType::In {
@@ -1149,7 +1046,6 @@ extend Parser {
         return self.text_is(self.raw_peek(), "forall") || self.text_is(self.raw_peek(), "exists");
     }
 
-    // `forall i in a..b { E }` or `exists i in a..b { E }` (`at_quantifier`).
     fn parse_quantifier(self: &mut Self) NodeId {
         let start = self.raw_peek().start();
         let kind = pick(self.text_is(self.raw_peek(), "forall"), NodeKind::NODE_FORALL, NodeKind::NODE_EXISTS);
@@ -1165,7 +1061,6 @@ extend Parser {
         );
     }
 
-    // A spec function or a lemma (`at_ghost_fn`).
     fn parse_ghost_fn(self: &mut Self, is_decl: bool, in_iface: bool) NodeId {
         let start = self.raw_peek().start();
         let lemma = self.text_is(self.raw_peek(), "lemma");
@@ -1180,8 +1075,6 @@ extend Parser {
         return f;
     }
 
-    // Whether the next tokens start `assert P by { .. };`: the word `by` after `assert` at bracket
-    // depth 0, before the statement's end, and followed by a block.
     const fn at_assert_by(self: &Self) bool {
         if !self.at_word("assert") {
             return false;
@@ -1206,7 +1099,6 @@ extend Parser {
         return false;
     }
 
-    // `assert P by { B };`: block B, the owner of a CT_ASSERT clause of condition P.
     fn parse_assert_by(self: &mut Self) NodeId {
         let at = self.raw_peek().start();
         self.advance();
@@ -1226,7 +1118,6 @@ extend Parser {
         return blk;
     }
 
-    // Whether the next tokens start `calc { .. }`: the contextual word `calc` followed by `{`.
     const fn at_calc_stmt(self: &Self) bool {
         return self.at_word("calc") && self.current + 1 < self.tokens.len() && self.tokens[self.current + 1].kind() == TokenType::LeftBrace;
     }
@@ -1242,12 +1133,9 @@ extend Parser {
         };
     }
 
-    // `calc { e0 op1 e1 [by unfold(f) | by rewrite(c, ...) | by { ... }]; ... }`:
-    // outer `NODE_BLOCK` owns `CT_CALC` (`expr = e0`); each statement is a per-step `NODE_BLOCK`
-    // owning `ct_calc_step(op, hint)` (`expr = e_i`, `binder = unfold target or NODE_NONE`).
     fn parse_calc_stmt(self: &mut Self) NodeId {
         let calc_at = self.raw_peek().start();
-        self.advance(); // `calc`
+        self.advance();
         self.expect(TokenType::LeftBrace, "'{'");
         self.spec += 1;
         let e0 = self.parse_binary_level_mode(10, ExpressionGrammar::EXPR_CONDITION);
@@ -1273,8 +1161,8 @@ extend Parser {
                 self.advance();
                 if self.at_word("unfold") && self.current + 1 < self.tokens.len() && self.tokens[self.current + 1].kind() == TokenType::LeftParen {
                     hint = CALC_HINT_UNFOLD;
-                    self.advance(); // `unfold`
-                    self.advance(); // `(`
+                    self.advance();
+                    self.advance();
                     binder = self.parse_binary_level_mode(10, ExpressionGrammar::EXPR_CONDITION);
                     self.expect(TokenType::RightParen, "')'");
                     let sm = self.ast.mark();
@@ -1282,8 +1170,8 @@ extend Parser {
                     step_blk = self.fin(NodeKind::NODE_BLOCK, step_at, NodeAs { block: BlockData { statements: sl } });
                 } else if self.at_word("rewrite") && self.current + 1 < self.tokens.len() && self.tokens[self.current + 1].kind() == TokenType::LeftParen {
                     hint = CALC_HINT_REWRITE;
-                    self.advance(); // `rewrite`
-                    self.advance(); // `(`
+                    self.advance();
+                    self.advance();
                     let sm = self.ast.mark();
                     if !self.check(TokenType::RightParen) {
                         for _rw in 0..64 {
@@ -1350,9 +1238,6 @@ extend Parser {
         return blk;
     }
 
-    // Whether the next tokens start a ghost statement: the word `ghost` before `let`, before the name an
-    // assignment writes (two names in a row start no other statement), before `unsafe` (a ghost
-    // field written through a raw pointer: `ghost unsafe (*n).g = e;`), or before `(*` (`ghost (*p).g = e;`).
     const fn at_ghost_stmt(self: &Self) bool {
         if !self.at_word("ghost") || self.current + 1 >= self.tokens.len() {
             return false;
@@ -1364,8 +1249,6 @@ extend Parser {
         return nk == TokenType::Let || nk == TokenType::Identifier || nk == TokenType::Unsafe || nk == TokenType::SelfLower;
     }
 
-    // `ghost let ..;` or `ghost x = e;`: the statement, the owner of a CT_GHOST record, its span from
-    // the word `ghost`.
     fn parse_ghost_stmt(self: &mut Self) NodeId {
         let at = self.raw_peek().start();
         self.advance();
@@ -1393,16 +1276,12 @@ extend Parser {
         return s;
     }
 
-    // Whether the next token starts a function's contract clause.
     const fn at_fn_contract(self: &Self) bool {
         return self.at_word("requires") || self.at_word("ensures") || self.at_word("decreases") || self.at_word(
             "panics",
         );
     }
 
-    // One clause's conditions after its keyword: `E, E` (a comma continues only `requires` and
-    // `invariant`), each pushed as a `Contract` of `kind`; `ensures` may bind the result first (`|r| E`).
-    // `panics` takes `if` before its condition.
     fn parse_contract_clause(self: &mut Self, kind: u32, out: &mut Vector<Contract>) {
         let at = self.raw_peek().start();
         self.advance();
@@ -1436,7 +1315,6 @@ extend Parser {
         }
     }
 
-    // A function's contract clauses, after its `where` clause, in any order.
     fn parse_fn_contracts(self: &mut Self, out: &mut Vector<Contract>) {
         while self.at_fn_contract() && out.len() < PARSE_MAX_CONTRACTS {
             let kind = if self.at_word("requires") {
@@ -1452,7 +1330,6 @@ extend Parser {
         }
     }
 
-    // A loop's `invariant` and `decreases` clauses, after its header.
     fn parse_loop_invariants(self: &mut Self, out: &mut Vector<Contract>) {
         while (self.at_word("invariant") || self.at_word("decreases")) && out.len() < PARSE_MAX_CONTRACTS {
             let kind = pick(self.at_word("invariant"), CT_INVARIANT, CT_DECREASES);
@@ -1467,7 +1344,6 @@ extend Parser {
         let mark = self.ast.mark();
         loop {
             let start = self.raw_peek().start();
-            // `where 'a: 'b` -- a lifetime on the LHS; bounds are then lifetimes only.
             let lhs_is_lifetime = self.check(TokenType::Label);
             let ty = if lhs_is_lifetime {
                 self.parse_lifetime()
@@ -1502,7 +1378,6 @@ extend Parser {
         return self.binder_name();
     }
 
-    // A binding name with an optional `mut`: the name node carries the mutability.
     fn binder_name(self: &mut Self) NodeId {
         let is_mut = self.match(TokenType::Mut);
         let id = self.identifier();
@@ -1515,8 +1390,6 @@ extend Parser {
     pub(package) fn parse_parameters(self: &mut Self, out_variadic: &mut bool) NodeList {
         self.expect(TokenType::LeftParen, "'('");
         let params_mark = self.ast.mark();
-        // A `{` where a parameter or a comma belongs is the body after a list missing its `)`: the list
-        // ends there, so recovery does not take the body and the items after it as parameters.
         while !self.check(TokenType::RightParen) && !self.check(TokenType::LeftBrace) && !self.at_end() {
             if self.match(TokenType::Ellipsis) {
                 *out_variadic = true;
@@ -1554,9 +1427,6 @@ extend Parser {
         return self.ast.commit(params_mark);
     }
 
-    // The result of a function or a function type: none, one type, or a parenthesized list. A list of
-    // two or more is one result, their tuple (`(A, B)` is the tuple type `(A, B)`). Named results
-    // (`(a: A, b: B)`, all or none) also go to `named`, and the result is their types' (tuple) type.
     pub(package) fn parse_function_returns(self: &mut Self, named: &mut NodeList) NodeList {
         if !self.check(TokenType::LeftParen) && !Parser::is_type_start(self.peek_type()) || self.at_fn_contract() {
             return NodeList { start: 0, len: 0 };
@@ -1624,8 +1494,8 @@ extend Parser {
         return self.ast.commit(om);
     }
 
-    /// `pinned`: the body must stay in the module arena (`const fn`); a generic function, an
-    /// interface member and a generic extend's member are pinned here as well.
+    /// Parses a function; `pinned` keeps the body in the module arena (generic functions, `const fn`,
+    /// interface members, and generic `extend` members are also pinned).
     pub(package) fn parse_function(self: &mut Self, require_body: bool, pinned: bool) NodeId {
         let start = self.raw_peek().start();
         let omark = self.olds.len();
@@ -1647,9 +1517,6 @@ extend Parser {
             self.error_here("a lemma has no return type");
         }
         let where_clause = self.parse_where_clause();
-        // Go-style named returns: `(ret: bool)` binds `ret` in the body as an implicitly declared
-        // `let mut ret: bool;` (definite assignment enforced by the usual uninitialized tracking),
-        // and a bare `return;` returns the named bindings.
         let outer_nrets = replace(&mut self.nrets, Vector::<NodeId>::new());
         for i in 0..named.len {
             self.nrets.push(self.ast.list(named)[i as usize]);
@@ -1658,16 +1525,11 @@ extend Parser {
         let mut defer_tok = u32::MAX;
         let outer_sink = self.ast.sink_body;
         self.ast.sink_body = !(pinned || self.pin_scope || generics.len != 0);
-        // The clauses are body syntax: checked and lowered with the body, in its parameter scope.
         let mut contracts = Vector::<Contract>::new();
         self.parse_fn_contracts(&mut contracts);
         let intrinsic = replace(&mut self.intrinsic_next, false) && require_body;
         let ghost = replace(&mut self.ghost_next, false);
-        if ghost && self.match(TokenType::Semicolon) {
-            // A spec function or a lemma without a body: its contracts are axioms (`@trusted`).
-        } else if intrinsic {
-            // No written body: an empty block the lowering fills with the operation, so a bound call
-            // or a function value has a body to call.
+        if ghost && self.match(TokenType::Semicolon) {} else if intrinsic {
             let bstart = self.raw_peek().start();
             self.expect(TokenType::Semicolon, "';' (an '@intrinsic' function has no body)");
             body = self.fin(
@@ -1693,15 +1555,12 @@ extend Parser {
         } else if require_body {
             self.error_here("expected function body");
         }
-        // An interface's method and an extern function (`@trusted`) may state contracts without a body;
-        // an intrinsic cannot.
         if contracts.len() != 0 && intrinsic {
             self.error_here("an intrinsic function cannot have a contract");
         }
         if self.nrets.len() != 0 && body != NODE_NONE && body != BODY_DEFERRED {
             self.bind_named_returns(body);
         }
-        // Each `old(e)` of the function, in its clauses or its body, is a CT_OLD record of it.
         for i in omark..self.olds.len() {
             let o = self.olds[i];
             contracts.push(
@@ -1752,22 +1611,19 @@ extend Parser {
         return __decl;
     }
 
-    // A fresh identifier with the name and span of the named return `r`.
     fn nret_name(self: &mut Self, r: NodeId) NodeId {
         let name = *self.ast.at_const(self.ast.at_const(r).as_data.parameter.name);
         return self.mk(NodeKind::NODE_IDENTIFIER, name.span, NodeAs { name: NameData { text: name.as_data.name.text } });
     }
 
-    // Prepend one synthetic `let mut <name>: <ty>;` per named return to `body`'s statements. The
-    // let/name spans are the SIGNATURE spans (before the block starts): downstream stages treat them
-    // as ordinary uninitialized bindings, and the formatter skips pre-block statements when printing.
+    // Prepends synthetic `let mut <name>: <ty>;` statements with signature spans (before the block start);
+    // downstream passes treat them as uninitialized locals and the formatter skips pre-block statements.
     fn bind_named_returns(self: &mut Self, body: NodeId) {
         let mut lets = Vector::<NodeId>::new();
         self.named_lets(&mut lets);
         self.prepend_stmts(body, &lets);
     }
 
-    // Into `out`, one `let mut <name>: <ty>;` per named return.
     fn named_lets(self: &mut Self, out: &mut Vector<NodeId>) {
         for i in 0..self.nrets.len() {
             let r = *self.nrets.at(i);
@@ -1780,7 +1636,6 @@ extend Parser {
         }
     }
 
-    // Put statements `lets` before block `body`'s.
     fn prepend_stmts(self: &mut Self, body: NodeId, lets: &Vector<NodeId>) {
         let stmts = self.ast.at_const(body).as_data.block.statements;
         let mark = self.ast.mark();
@@ -1797,11 +1652,8 @@ extend Parser {
     fn parse_field_i(self: &mut Self, is_ghost: &mut bool) NodeId {
         let mut fattrs = self.parse_attributes(4);
         self.reject_derive_here();
-        // span starts AFTER the attributes: the formatter prints them as leading trivia from the
-        // inter-field gap, so the field's own span must not swallow them
         let start = self.raw_peek().start();
         let vis = self.parse_vis();
-        // `[pub] ghost name: T`: a field only ghost code reads, which a struct holds (`ghosts`).
         if self.at_word("ghost") && self.current + 2 < self.tokens.len() && self.tokens[self.current + 1].kind() == TokenType::Identifier && self.tokens[self.current + 2].kind() == TokenType::Colon {
             let at = self.raw_peek().start();
             self.advance();
@@ -1822,9 +1674,6 @@ extend Parser {
             Span::new(start, self.node_span(ty).end),
             NodeAs { field: FieldData { name: name, ty: ty, vis: vis } },
         );
-        // `@import("select")` on a header type's field names its C member, which a Super-C keyword
-        // cannot spell. `@ordered` keeps the field among the struct's first ones (`layout::Svc::ordered_prefix`);
-        // `@owned` marks a raw pointer field's buffer as the struct's own.
         let pin = self.in_extern && fattrs.len() == 1 && fattrs[0].kind == AttrKind::ATTR_IMPORT as u8;
         let mut known = true;
         for i in 0..fattrs.len() {
@@ -1866,8 +1715,6 @@ extend Parser {
         return self.ast.commit(mark);
     }
 
-    // Parse `{ ... }` items inside a struct body or struct-body `NODE_FIELD_FOR`/`NODE_FIELD_IF`:
-    // regular fields, `inline for` field generators, and (when `in_for`) `if`/`else` guards.
     fn parse_struct_field_items(self: &mut Self, in_for: bool, is_gen: &mut bool) NodeList {
         let mark = self.ast.mark();
         while !self.check(TokenType::RightBrace) && !self.at_end() {
@@ -1920,12 +1767,10 @@ extend Parser {
         return self.fin(NodeKind::NODE_BLOCK, bstart, NodeAs { block: BlockData { statements: items } });
     }
 
-    // Parse `inline for <ident> in <iterable> { <items> }` in a struct body (`mode == 0`),
-    // a struct initializer (`mode == 1`), or an `extend` block (`mode == 2`).
     fn parse_field_for(self: &mut Self, mode: u8, is_gen: &mut bool) NodeId {
         self.ast.has_gen_syntax = true;
         let start = self.raw_peek().start();
-        self.advance(); // InlineFor
+        self.advance();
         self.expect(TokenType::For, "'for'");
         let binding = self.identifier();
         self.expect(TokenType::In, "'in'");
@@ -1938,10 +1783,9 @@ extend Parser {
         );
     }
 
-    // Parse `if <cond> { <items> } [else if ... | else { <items> }]` inside a `NODE_FIELD_FOR`.
     fn parse_field_if(self: &mut Self, mode: u8, is_gen: &mut bool) NodeId {
         let start = self.raw_peek().start();
-        self.advance(); // If
+        self.advance();
         let cond = self.parse_condition_expression();
         let then_br = self.parse_field_block(mode, is_gen, false);
         let mut else_br = NODE_NONE;
@@ -1964,7 +1808,6 @@ extend Parser {
         );
     }
 
-    // A struct's fields between its braces, its ghost fields apart (`ghosts`).
     fn parse_struct_fields(self: &mut Self, ghosts: &mut Vector<NodeId>, is_gen: &mut bool) NodeList {
         let ok = replace(&mut self.ghost_ok, true);
         let held = replace(&mut self.ghosts, Vector::<NodeId>::new());
@@ -1981,7 +1824,6 @@ extend Parser {
         let name = self.identifier();
         let mut lifetimes = NodeList { start: 0, len: 0 };
         let generics = self.parse_generics_split(&mut lifetimes);
-        // The invariants, before the fields' braces, and the first `self` they read.
         let mut invariants = Vector::<Contract>::new();
         let tstart = self.current;
         while self.at_word("invariant") && invariants.len() < PARSE_MAX_CONTRACTS {
@@ -2120,12 +1962,6 @@ extend Parser {
         let start = self.raw_peek().start();
         self.expect(TokenType::Type, "'type'");
         let name = self.identifier();
-        // A type alias -- including an ASSOCIATED type in an interface -- may be parameterised by a
-        // lifetime (`type Item<'a>;`). That is what a lending iterator needs: each item borrows the
-        // iterator for a lifetime the impl chooses per call rather than one fixed by the interface.
-        // Parsed on BOTH paths: an interface's associated type takes the `opaque` route (no `= type`),
-        // and that is exactly where a GAT is declared. With no `<` this reads nothing, so an opaque FFI
-        // type is unaffected.
         let mut lifetimes = NodeList { start: 0, len: 0 };
         let generics = self.parse_generics_split(&mut lifetimes);
         let mut ty = NODE_NONE;
@@ -2154,11 +1990,6 @@ extend Parser {
         return self.parse_const_after(start);
     }
 
-    // `unsafe` peeked at item scope: `unsafe fn`, `unsafe const fn`, or `unsafe extend`. A function's calls
-    // then require an unsafe context (the same contract as extern "C" fns); an extend's CONFORMANCE is the
-    // unsafe part -- it asserts a property the compiler cannot derive, so the author carries the proof.
-    // LL(1): each step decides on one token (`fn` | `const` | `extend`, then `fn`). `const unsafe fn` parses
-    // too, via parse_const_or_fn; the formatter prints the canonical `unsafe const` order.
     pub(package) fn parse_unsafe_fn(self: &mut Self) NodeId {
         let start = self.raw_peek().start();
         self.advance();
@@ -2178,7 +2009,6 @@ extend Parser {
         return self.parse_qualified_fn(start, is_const, true);
     }
 
-    // A function after its `const`/`unsafe` qualifiers, which start at `start`.
     fn parse_qualified_fn(self: &mut Self, start: u32, is_const: bool, is_unsafe: bool) NodeId {
         let f = self.parse_function(true, is_const);
         self.ast.ext_mut(f).function.set(FN_CONST, is_const);
@@ -2187,8 +2017,6 @@ extend Parser {
         return f;
     }
 
-    // `const` already consumed: a single-token branch decides const fn / const unsafe fn / const
-    // declaration (LL(1): `fn` | `unsafe` | identifier, then `unsafe` commits to `fn`).
     pub(package) fn parse_const_or_fn(self: &mut Self) NodeId {
         let start = self.raw_peek().start();
         self.advance();
@@ -2205,7 +2033,6 @@ extend Parser {
         return self.parse_const_after(start);
     }
 
-    // A closure's block body: the enclosing function's named returns do not apply inside it.
     fn parse_closure_block(self: &mut Self) NodeId {
         let outer_nrets = replace(&mut self.nrets, Vector::<NodeId>::new());
         let body = self.parse_block();
@@ -2227,7 +2054,6 @@ extend Parser {
         );
     }
 
-    // `static mut NAME: T = VALUE`, then its `invariant` clauses, which read the static.
     pub(package) fn parse_static(self: &mut Self) NodeId {
         let start = self.raw_peek().start();
         self.advance();
@@ -2316,10 +2142,6 @@ extend Parser {
                 }
                 self.ast.push(f);
             } else if self.check(TokenType::Unsafe) {
-                // `unsafe fn` / `unsafe const fn` in an interface: the REQUIREMENT is unsafe, so every implementation
-                // must be too (`check_method_qualifiers`), and so is every call through the bound. An interface whose contract the
-                // compiler cannot check (a raw pointer that must stay valid, a lock the caller must already
-                // hold) has nowhere else to say so. LL(1): one token after `unsafe`, then one after `const`.
                 let ustart = self.raw_peek().start();
                 self.advance();
                 let uconst = self.match(TokenType::Const);
@@ -2355,8 +2177,6 @@ extend Parser {
                 let ta = self.parse_type_alias(true);
                 self.ast.push(ta);
             } else if self.at_ghost_fn() {
-                // A spec function the interface's clauses state facts with (`Allocator::owns`), or a lemma, a
-                // law of them (`Eq::equiv_trans`): each conformance defines it, or takes its default body.
                 let f = self.parse_ghost_fn(false, true);
                 self.ast.push(f);
             } else {
@@ -2466,7 +2286,6 @@ extend Parser {
         self.pin_scope = outer_pin;
         self.in_extend = outer_ext;
         self.expect(TokenType::RightBrace, "'}'");
-        // parse_unsafe_fn sets is_unsafe when an `unsafe` preceded this.
         let __decl = self.fin_ext(
             NodeKind::NODE_EXTEND,
             start,
@@ -2485,8 +2304,6 @@ extend Parser {
         return __decl;
     }
 
-    // Header type `decl` (`what`: "a struct", "a union", "an enum") of an extern block whose header is
-    // `header`: only a header can define the C type, since Super-C cannot see which header does.
     fn need_header(self: &mut Self, header: NodeId, decl: NodeId, what: str) {
         if header != NODE_NONE && self.node_span(header).end - self.node_span(header).start > 2 {
             return;
@@ -2532,8 +2349,6 @@ extend Parser {
             let vis = self.parse_vis();
             if self.check(TokenType::Fn) {
                 let f = self.parse_function(false, true);
-                // The body of an `@unsafe(const)` function is its compile-time model; any other
-                // extern function is only a declaration.
                 let mut modeled = false;
                 for i in 0..attrs.len() {
                     modeled = modeled || attrs[i].kind == AttrKind::ATTR_UNSAFE as u8 && (attrs[i].arg & UNSAFE_CONST) != 0;
@@ -2565,8 +2380,6 @@ extend Parser {
                 }
                 self.ast.push(f);
             } else if self.check(TokenType::Enum) {
-                // Same contract as an extern struct: C declares the enum (`enum color`, or the
-                // `@import` pin), this only names its constants.
                 let ed = self.parse_enum();
                 if ed != NODE_NONE {
                     self.ast.ext_mut(ed).aggregate.vis = vis;
@@ -2576,11 +2389,8 @@ extend Parser {
                     self.ast.push(ed);
                 }
             } else if self.check(TokenType::Struct) || self.check(TokenType::Union) {
-                // The HEADER defines this type and owns its layout; the members name some of its fields.
-                // Codegen emits no definition and spells it the way C does (`struct tm`, or the
-                // `@import` pin), which makes the binding's type the type the bound functions take.
                 let is_union = self.check(TokenType::Union);
-                let sd = self.parse_struct(); // one shape; `union` only sets the flag below
+                let sd = self.parse_struct();
                 if sd != NODE_NONE {
                     self.ast.ext_mut(sd).aggregate.is_union = is_union;
                     if self.ast.ext(sd).aggregate.generics.len != 0 {
@@ -2600,16 +2410,12 @@ extend Parser {
             } else if self.check(TokenType::Type) {
                 let ta = self.parse_type_alias(true);
                 self.ast.at(ta).as_data.type_alias.vis = vis;
-                // Attached, not dropped: `@import` on an opaque handle is what pins its C spelling.
                 self.add_attrs_to(&mut attrs, ta);
                 if self.ast.attr_of(ta, AttrKind::ATTR_LAYOUT) != null {
                     self.need_header(header, ta, "an opaque type with a '@layout'");
                 }
                 self.ast.push(ta);
             } else if self.check(TokenType::Const) || self.check(TokenType::Static) {
-                // `static mut` is a writable C global: it DECLARES what the header defines, so it
-                // takes no initializer and codegen emits no definition -- only the accesses, which
-                // carry `static mut`'s unsafe rules across the FFI unchanged.
                 let cstart = self.raw_peek().start();
                 let is_static = self.advance().kind() == TokenType::Static;
                 if !is_static && self.check(TokenType::Fn) {
@@ -2621,8 +2427,6 @@ extend Parser {
                 let cname = self.identifier();
                 self.expect(TokenType::Colon, "':'");
                 let ctype = self.parse_type();
-                // A constant with a value is a Super-C constant the build checks against the header's
-                // name (`c_macro`, `native_header_facts`); without one it takes the header's value.
                 let mut cvalue = NODE_NONE;
                 if self.match(TokenType::Equal) {
                     if is_static {
@@ -2678,14 +2482,10 @@ extend Parser {
         if self.check(TokenType::StaticAssert) {
             self.reject_derive_here();
             let id = self.parse_static_assert();
-            // Attached, not dropped: a `static_assert` about a LAYOUT is exactly the item that has to be
-            // gated per target, and silently discarding `@platform`/`@arch` here fired the assert on the
-            // targets it was written to exclude.
             self.add_attrs_to(&mut attrs, id);
             return id;
         }
         if self.check(TokenType::Asm) {
-            // A module-level `asm` is basic assembly: its template alone, emitted at file scope.
             self.reject_derive_here();
             let id = self.parse_asm();
             let d = self.ast.ext(id).asm_stmt;
@@ -2712,9 +2512,6 @@ extend Parser {
             }
             return sid;
         }
-        // The item's own `@reflect` entries and `@derive` list survive the nested attribute scans
-        // inside its braces (fields and variants run parse_attributes too, whose stray guards would
-        // eat them).
         let saved_metas = replace(&mut self.pending_metas, Vector::<MetaAttr>::new());
         let saved_customs = replace(&mut self.pending_custom_attrs, Vector::<CustomAttr>::new());
         let saved_derives = replace(&mut self.derive_ifaces, Vector::<NodeId>::new());
@@ -2822,11 +2619,8 @@ extend Parser {
         return id;
     }
 
-    // The invariants of static `decl` (`static mut G: T = V invariant E1, E2;`): `spec fn I(G: T) bool {
-    // return E1 && E2; }` and `lemma L() ensures I(V) {}`, the type and the value parsed again from their
-    // tokens. The proofs read `I` of the static's value at each read and write (the first record's
-    // `binder`), and prove `L`: the first value holds it. The names are the texts from the static's name
-    // to its last clause's end (`I`) and from `static` to it (`L`), which no identifier spells.
+    // Expands static invariants into a spec predicate `I` and initial-value lemma `L` with synthetic
+    // spans no written identifier spells, re-parsing type and initializer from `static_ty`/`static_val`.
     fn expand_static_invariants(self: &mut Self, decl: NodeId, attrs: &Vector<Attr>) {
         let (cs, ce) = self.ast.contracts_of(decl);
         if cs == ce || !self.expand_derive || self.errors.has_errors() {
@@ -2846,7 +2640,6 @@ extend Parser {
         let v2 = self.parse_expression();
         self.current = save;
         let f = self.make_inv_spec(nsp, pty, isp, Span::new(at, at + 9), Span::new(at, end), cs, ce, cd.vis);
-        // The lemma: no parameter, no result, an empty body, `ensures I(V)`.
         let sp = Span::new(at, end);
         let call = self.mk(
             NodeKind::NODE_CALL,
@@ -2869,9 +2662,6 @@ extend Parser {
         self.ast.push(l);
     }
 
-    // A ghost function `name(params) returns { return value; }` (an empty body where `value` is none),
-    // of `flags` (FN_SPEC, FN_LEMMA), spanning `sp`. Proofs read it where no code calls it: no unused-item
-    // lint.
     fn ghost_item(
         self: &mut Self,
         name: Span,
@@ -2909,8 +2699,6 @@ extend Parser {
         return f;
     }
 
-    // Copy an aggregate's lifetime and generic parameter nodes and name spans out of the arena before
-    // building synthesized `extend` blocks.
     fn copy_agg_params(
         self: &Self,
         decl: NodeId,
@@ -2933,7 +2721,6 @@ extend Parser {
         }
     }
 
-    // Build a fresh `T<'a.., G..>` type path from copied name spans.
     fn make_agg_target(self: &mut Self, nsp: Span, lsp: &Vector<Span>, gsp: &Vector<Span>) NodeId {
         let pmark = self.ast.mark();
         self.ast.push(self.make_name(nsp));
@@ -2949,7 +2736,6 @@ extend Parser {
         return self.mk(NodeKind::NODE_TYPE_PATH, nsp, NodeAs { type_path: TypePathData { parts: parts, args: targs } });
     }
 
-    // Build and push a synthesized `extend` for an aggregate, forwarding its `@platform`/`@arch`/`@when` gates.
     fn push_agg_extend(
         self: &mut Self,
         sp: Span,
@@ -2986,11 +2772,8 @@ extend Parser {
         self.ast.push(ext);
     }
 
-    // The invariants of struct `decl`: `extend<'a.., G..> T<'a.., G..> { spec fn invariant(self: &T<'a.., G..>)
-    // bool { return E1 && E2 ..; } }`, pushed as `expand_derives` pushes its extends (the same generic
-    // nodes, the same gates). The function's name is the first clause's keyword, its parameter the first
-    // `self` the clauses read; ghost code calls it as a method (`v.invariant()`), and the proofs read it
-    // as the invariant of each value of the type. A union has none: its active member is unknown.
+    // Expands struct invariants into `extend<..> T<..> { spec fn invariant(self: &T<..>) bool { .. } }`.
+    // Unions are excluded because their active variant is unknown.
     fn expand_invariants(self: &mut Self, decl: NodeId, attrs: &Vector<Attr>) {
         let (cs, ce) = self.ast.contracts_of(decl);
         if cs == ce {
@@ -3012,7 +2795,6 @@ extend Parser {
         let mut lid_copy = Vector::<NodeId>::new();
         let mut lsp_copy = Vector::<Span>::new();
         self.copy_agg_params(decl, agg, &mut lid_copy, &mut lsp_copy, &mut gid_copy, &mut gsp_copy);
-        // The extend's target, then the parameter's: each its own name references.
         let t0 = self.make_agg_target(nsp, &lsp_copy, &gsp_copy);
         let t1 = self.make_agg_target(nsp, &lsp_copy, &gsp_copy);
         let last = self.ast.contracts.at((ce - 1) as usize).expr;
@@ -3027,7 +2809,6 @@ extend Parser {
         self.push_agg_extend(sp, t0, NODE_NONE, items, &lid_copy, &gid_copy, attrs);
     }
 
-    // Build a one-parameter `bool` spec function conjoining contracts `cs..ce` and bind it to `cs`.
     fn make_inv_spec(
         self: &mut Self,
         pspan: Span,
@@ -3075,7 +2856,6 @@ extend Parser {
         );
     }
 
-    // A pending `@derive` reached a position that cannot take it: report and drop it.
     fn reject_derive_here(self: &mut Self) {
         if self.derive_ifaces.len() > 0 {
             self.errors.emit(
@@ -3092,8 +2872,6 @@ extend Parser {
         return self.mk(NodeKind::NODE_IDENTIFIER, sp, NodeAs { name: NameData { text: sp } });
     }
 
-    // A bare `Name` type path whose text is `sp` -- the synthesized reference resolves by name like
-    // written source.
     fn make_simple_type(self: &mut Self, sp: Span) NodeId {
         let mark = self.ast.mark();
         self.ast.push(self.make_name(sp));
@@ -3101,12 +2879,9 @@ extend Parser {
         return self.mk(NodeKind::NODE_TYPE_PATH, sp, NodeAs { type_path: TypePathData { parts: parts } });
     }
 
-    // `@derive(I, ..)` on the just-parsed aggregate: one empty `extend<'a.., G..> T<'a.., G..> as I {}`
-    // sibling per interface, pushed onto the open top-level item list ahead of the declaration. The extend
-    // REUSES the declaration's lifetime and generic-param nodes (same names, same bounds -> a conditional
-    // conformance when the params are bounded); the target's arguments are fresh name references so
-    // each scope resolves its own. The declaration's `@platform`/`@arch` gates are copied onto the
-    // extends so a gated type never leaves an unfiltered conformance behind.
+    // Expands `@derive(I, ..)` into empty `extend<..> T<..> as I {}` siblings reusing the aggregate's
+    // generic/lifetime param nodes and forwarding its `@platform`/`@arch`/`@when` gates.
+    // Disabled when `expand_derive` is false (formatter prints `@derive` verbatim).
     fn expand_derives(self: &mut Self, decl: NodeId, attrs: &Vector<Attr>) {
         if decl == NODE_NONE || self.ast.at_const(decl).kind != NodeKind::NODE_STRUCT && self.ast.at_const(decl).kind != NodeKind::NODE_ENUM {
             self.reject_derive_here();
@@ -3114,7 +2889,6 @@ extend Parser {
         }
         let agg = self.ast.ext_agg(decl);
         let nsp = self.ast.at_const(agg.name).as_data.name.text;
-        // Copied out first: node building below grows the arenas a `list` pointer indexes into.
         let mut gid_copy = Vector::<NodeId>::new();
         let mut gsp_copy = Vector::<Span>::new();
         let mut lid_copy = Vector::<NodeId>::new();
@@ -3252,7 +3026,6 @@ extend Parser {
         return id;
     }
 
-    // The build constant (`BC_*`) the identifier `id` names, -1 for any other node.
     fn bc_const(self: &Self, id: NodeId) i32 {
         let n = self.ast.at_const(id);
         if n.kind != NodeKind::NODE_IDENTIFIER {
@@ -3262,10 +3035,6 @@ extend Parser {
         return bc_index(self.source.slice(sp.start as usize, sp.end as usize));
     }
 
-    // Whether condition `id` is decided by the build constants alone: `TEST`, `!c`, `c && c`,
-    // `c || c`, and `==` or `!=` between PLATFORM, ARCH or ENDIAN and a path `Platform::X`,
-    // `Arch::X` or `Endian::X`, TEST and `true` or `false`, or POINTER_WIDTH and a decimal integer.
-    // `report` records every unknown variant such a comparison names.
     fn bc_cond(self: &mut Self, id: NodeId, report: bool) bool {
         let n = *self.ast.at_const(id);
         if n.kind == NodeKind::NODE_IDENTIFIER {
@@ -3287,7 +3056,6 @@ extend Parser {
         return self.bc_cmp(b.left, b.right, report) || self.bc_cmp(b.right, b.left, report);
     }
 
-    // Whether `c == v` compares build constant `c` with a value the early prune can read.
     fn bc_cmp(self: &mut Self, c: NodeId, v: NodeId, report: bool) bool {
         let k = self.bc_const(c);
         let vn = *self.ast.at_const(v);
@@ -3318,9 +3086,6 @@ extend Parser {
         return true;
     }
 
-    // Whether every arm of a `switch` over enum build constant `k` is decided by the value alone:
-    // no guard, and a pattern of variant names, `_` and `|` only. `report` records every
-    // capitalized name that is no variant (a lower-case name is a binding: not decided).
     fn bc_arms(self: &mut Self, k: i32, arms: NodeList, report: bool) bool {
         for i in 0..arms.len {
             let arm = self.ast.at_const(self.ast.list(arms)[i as usize]).as_data.match_arm;
@@ -3360,9 +3125,6 @@ extend Parser {
         return true;
     }
 
-    // Record an error when identifier `name` is no variant of the enum build constant `k` holds. An
-    // unknown platform or instruction set is no error: it names no target of this compiler, so it equals
-    // no setting, and a new target's name needs no release first.
     fn bc_check_variant(self: &mut Self, k: i32, name: NodeId) {
         let sp = self.ast.at_const(name).as_data.name.text;
         let text = self.source.slice(sp.start as usize, sp.end as usize);
@@ -3395,8 +3157,6 @@ extend Parser {
             return lit;
         }
         if self.match(TokenType::LeftParen) {
-            // One element is a parenthesized pattern; two or more are a tuple pattern. Both are a
-            // nameless NODE_PATTERN_TUPLE, told apart by the child count.
             let mark = self.ast.mark();
             self.ast.push(self.parse_pattern());
             while self.match(TokenType::Comma) && !self.check(TokenType::RightParen) {
@@ -3473,13 +3233,9 @@ extend Parser {
         return self.error_skip("expected pattern");
     }
 
-    // The rest of a pattern that starts with name `name` at `start`: a tuple-variant or struct
-    // pattern, an `@` binding, or the plain binding.
     fn pattern_after_name(self: &mut Self, start: u32, mut name: NodeId) NodeId {
         let mut qual = NODE_NONE;
         if self.check(TokenType::PathSeparator) {
-            // A qualified path without a payload is a constant (`i64::MAX`, `Foo::K`) or a variant
-            // (`Shape::Unit`), the member path an expression spells; with one it names a variant.
             let path = self.pattern_path(name);
             if path == NODE_NONE {
                 return NODE_NONE;
@@ -3570,12 +3326,9 @@ extend Parser {
                 NodeAs { pattern: PatternData { name: name, children: self.ast.commit(submark) } },
             );
         }
-        // The span starts at `start`, not at the identifier: a `mut` binding is part of the
-        // pattern's text, and the formatter prints patterns from their span.
         return self.fin(NodeKind::NODE_PATTERN_NAME, start, NodeAs { pattern: PatternData { name: name } });
     }
 
-    // The qualified path `name::..` at a pattern name, as the member path an expression spells.
     fn pattern_path(self: &mut Self, name: NodeId) NodeId {
         let start = self.node_span(name).start;
         let mut path = name;
@@ -3593,8 +3346,6 @@ extend Parser {
         return path;
     }
 
-    // Qualified path `path` before `@` (`E::A @ p`): a binding takes a bare name, so this reports the
-    // qualifier and returns the last segment, which the pattern continues with.
     @cold
     fn pattern_path_tail(self: &mut Self, path: NodeId) NodeId {
         let start = self.node_span(path).start;
@@ -3613,8 +3364,6 @@ extend Parser {
         return last;
     }
 
-    // A `for` loop's binding: a plain name (the loop node declares it), else an irrefutable
-    // pattern (`(a, b)`, `_`, `mut x`, `Point { x, y }`) that declares its own names.
     fn parse_for_binding(self: &mut Self) NodeId {
         if Parser::is_identifier_token(self.peek_type()) {
             let start = self.raw_peek().start();
@@ -3673,8 +3422,6 @@ extend Parser {
         let mut repeat = false;
         while !self.check(TokenType::RightBracket) && !self.at_end() {
             self.ast.push(self.parse_array_element());
-            // `[v; N]` -- N copies of one value. LL(1): the `;` is what distinguishes it, and it can only
-            // appear after the first element.
             if self.ast.mark() == mark + 1 && self.match(TokenType::Semicolon) {
                 self.ast.push(self.parse_expression());
                 repeat = true;
@@ -3693,8 +3440,6 @@ extend Parser {
         );
     }
 
-    // Expression and ConditionExpression share their implementation; delimited children always
-    // select the full Expression grammar.
     fn parse_primary_mode(self: &mut Self, grammar: ExpressionGrammar) NodeId {
         let start = self.raw_peek().start();
         let kind = self.peek_type();
@@ -3767,7 +3512,6 @@ extend Parser {
             self.olds.push(o);
             return o;
         }
-        // `Self` names the implementing type in a path (`Self::f()`, `Self::K`), as a type name does.
         if Parser::is_identifier_token(kind) || kind == TokenType::SelfUpper {
             let value = self.identifier();
             if grammar == ExpressionGrammar::EXPR_FULL && self.check(TokenType::LeftBrace) {
@@ -3837,7 +3581,6 @@ extend Parser {
             if variadic {
                 self.error_here("anonymous functions cannot be variadic");
             }
-            // The result names of a function type or a closure bind nothing.
             let mut _names = NodeList { start: 0, len: 0 };
             let returns = self.parse_function_returns(&mut _names);
             let body = self.parse_closure_block();
@@ -3888,7 +3631,6 @@ extend Parser {
             );
         }
         if grammar == ExpressionGrammar::EXPR_FULL && self.check(TokenType::LeftBrace) {
-            // A value block: its last expression is its value.
             return self.parse_block();
         }
         return self.error_skip("expected expression");
@@ -3902,7 +3644,6 @@ extend Parser {
             let mb = self.ast.at_const(cur).as_member();
             self.ast.push(mb.member);
             let mut obj = mb.object;
-            // `Q::<i16>::V { .. }`: the type arguments of an inner segment become the path's.
             if self.ast.at_const(obj).kind == NodeKind::NODE_GENERIC_SPECIALIZATION {
                 let spec = self.ast.at_const(obj).as_data.specialization;
                 if args.len != 0 {
@@ -3921,7 +3662,6 @@ extend Parser {
             }
             cur = obj;
         }
-        // The walk visits the rightmost segment first; reverse the run so the path reads left to right.
         let mut i = mark as usize;
         let mut j = self.ast.scratch.len() - 1;
         while i < j {
@@ -3966,11 +3706,11 @@ extend Parser {
                     self.tokens[self.current + 3],
                     "name",
                 ) && self.tokens[self.current + 4].kind() == TokenType::RightParen {
-                    let lp = self.advance().start(); // '('
+                    let lp = self.advance().start();
                     let b = self.identifier();
-                    self.advance(); // '.'
-                    self.advance(); // 'name'
-                    let rp = self.advance().end(); // ')'
+                    self.advance();
+                    self.advance();
+                    let rp = self.advance().end();
                     self.mk(NodeKind::NODE_FIELD_NAME, Span::new(lp, rp), NodeAs { single: SingleData { value: b } })
                 } else {
                     self.identifier()
@@ -3994,8 +3734,6 @@ extend Parser {
                         self.bind_buf.truncate(b0);
                     }
                     let inner = expr;
-                    // A method's turbofish (`x.m::<T>`) stays on its member, so the call keeps the
-                    // member callee a method call has.
                     let im = *self.ast.at_const(inner);
                     if im.kind == NodeKind::NODE_MEMBER && !im.as_member().path && im.as_data.member.targs.len == 0 {
                         self.ast.at(inner).as_data.member.targs = types;
@@ -4062,7 +3800,6 @@ extend Parser {
         }
         self.depth = self.depth + 1;
         let result = if self.check(TokenType::AmpersandAmpersand) {
-            // `&&x` lexes as one token: it is `&(&x)`, and the inner `&` takes any `mut`.
             let op = self.advance();
             let qualifier = pick(
                 self.match(TokenType::Mut),
@@ -4117,9 +3854,6 @@ extend Parser {
         );
     }
 
-    // `as` binds looser than every prefix operator (`*x as T` is `(*x) as T`) and tighter than
-    // any binary operator; left-associative chains (`x as A as B`) stay flat here.
-    // `x as? T` takes a pattern type, generic arguments included (`Option<u32> is Some(_)`).
     fn parse_cast_after(self: &mut Self, mut expr: NodeId) NodeId {
         while self.match(TokenType::As) {
             let checked = self.match(TokenType::Question);
@@ -4144,9 +3878,8 @@ extend Parser {
         return self.parse_cast_after(self.parse_unary_mode(grammar));
     }
 
-    // The binary operator at the cursor. The lexer emits only single '>' tokens (so nested generics
-    // can close); adjacent ones glue back into '>>', '>=' and '>>='. RightShiftEqual (precedence 0)
-    // ends every binary chain, so the expression level reads it as an assignment.
+    // Glues adjacent single `>` tokens (emitted separately for nested generics) back into `>>`, `>=`,
+    // and `>>=`. `RightShiftEqual` has precedence 0 so the expression level handles it as assignment.
     const fn binary_op(self: &Self) TokenType {
         let k = self.peek_type();
         if k != TokenType::GreaterThan || !self.glued(1) {
@@ -4165,7 +3898,6 @@ extend Parser {
         return RightShift;
     }
 
-    // The number of tokens `binary_op` glued into `op`.
     const fn op_tokens(op: TokenType) usize {
         return switch op {
             RightShiftEqual => 3,
@@ -4174,13 +3906,10 @@ extend Parser {
         };
     }
 
-    // Whether token `current + k` starts where token `current + k - 1` ends.
     const fn glued(self: &Self, k: usize) bool {
         return self.tokens[self.current + k - 1].end() == self.tokens[self.current + k].start();
     }
 
-    // Precedence climbing: one call per operand. Every binary operator but `==>` is left-associative;
-    // the call returns at the first operator that binds looser than `level` (at least 1).
     fn parse_binary_level_from_mode(self: &mut Self, left: NodeId, level: i32, grammar: ExpressionGrammar) NodeId {
         let mut expression = left;
         let mut chain: u32 = 0;
@@ -4197,7 +3926,6 @@ extend Parser {
             }
             self.current = self.current + Parser::op_tokens(op);
             let mut right = self.parse_cast_mode(grammar);
-            // `a ==> b ==> c` is `a ==> (b ==> c)`.
             let rassoc = op == TokenType::Implies;
             if Parser::precedence(self.binary_op()) > prec || rassoc && self.binary_op() == TokenType::Implies {
                 right = self.parse_binary_level_from_mode(right, pick(rassoc, prec, prec + 1), grammar);
@@ -4292,8 +4020,6 @@ extend Parser {
         return self.finish_range(NodeKind::NODE_PATTERN_RANGE, start_node, op_start, inclusive, end);
     }
 
-    // Range pattern bound `b` is a value: a plain name there names a constant, and turns into the
-    // constant pattern of that name; any other pattern is an error.
     fn pattern_bound(self: &mut Self, b: NodeId) {
         if b == NODE_NONE {
             return;
@@ -4311,7 +4037,6 @@ extend Parser {
         self.errors.emit_span(dc::RANGE_BOUND_MUST_CONSTANT, n.span, format("a range bound must be a constant"));
     }
 
-    // The range node from its parts; `op_start` is where the `..` or `..=` starts.
     fn finish_range(self: &mut Self, kind: NodeKind, start_node: NodeId, op_start: u32, inclusive: bool, end: NodeId) NodeId {
         if start_node == NODE_NONE && end == NODE_NONE {
             self.error_here("a range needs a start and/or an end");
@@ -4486,7 +4211,6 @@ extend Parser {
         switch self.peek_type() {
             While => {
                 self.advance();
-                // while-let desugars to: loop { match value { pattern => body, _ => break } }
                 if self.check(TokenType::Let) {
                     self.advance();
                     let pattern = self.parse_pattern_alts(start);
@@ -4536,8 +4260,6 @@ extend Parser {
                 }
                 self.advance();
                 if kind != NodeKind::NODE_FOR {
-                    // The modifier token spans only `inline`/`parallel`; the `for` itself follows.
-                    // (A label cannot reach here: the Label arm admits only while/do/for/loop.)
                     self.expect(TokenType::For, "'for'");
                 }
                 let binding = if kind == NodeKind::NODE_FOR {
@@ -4552,8 +4274,6 @@ extend Parser {
                 }
                 let mut body = self.parse_block();
                 if kind == NodeKind::NODE_PARALLEL_FOR {
-                    // The body IS a closure over the binding: built here so resolve treats it as one
-                    // and fills its captures; desugar then only wraps it in the std range() call.
                     let pmark = self.ast.mark();
                     self.ast.push(
                         self.mk(
@@ -4623,8 +4343,6 @@ extend Parser {
                 result = self.parse_let();
             },
             Const => {
-                // A local constant is an item with an initializer: module syntax, whatever body
-                // holds it (its value may enter a type, and the emitter materializes it).
                 let outer_sink = self.ast.sink_body;
                 self.ast.sink_body = false;
                 result = self.parse_const();
@@ -4644,15 +4362,12 @@ extend Parser {
                         }
                     }
                 } else if self.nrets.len() != 0 {
-                    // bare `return;` in a named-return fn: return the named bindings (the synthetic
-                    // identifiers keep the signature spans, so the formatter prints `return;` back)
                     for i in 0..self.nrets.len() {
                         self.ast.push(self.nret_name(*self.nrets.at(i)));
                     }
                 }
                 let mut values = self.ast.commit(mark);
                 if values.len > 1 {
-                    // `return a, b;` and a bare `return;` of named results return the tuple `(a, b)`.
                     let tuple = self.mk(
                         NodeKind::NODE_TUPLE,
                         Span::new(
@@ -4723,10 +4438,6 @@ extend Parser {
                 result = self.parse_asm();
             },
             Launch => {
-                // Sugar keyword: `launch <closure>;`. Built as an expression-statement marker wrapping a call
-                // to a placeholder callee (its name is never read). The HIR lowering seeds the callee's
-                // resolution to the runtime shim and flips NODE_LAUNCH to NODE_EXPRESSION_STATEMENT before
-                // typecheck, so downstream it is an ordinary `submit(<closure>);` statement.
                 let kwspan = self.raw_peek().span();
                 self.advance();
                 let operand = self.parse_expression();
@@ -4745,7 +4456,6 @@ extend Parser {
                 result = self.parse_select();
             },
             Switch => {
-                // A statement `switch` ends at its `}`, as `if` and `loop` do.
                 let s = self.parse_switch();
                 if self.check(TokenType::Semicolon) {
                     self.error_here("a 'switch' statement ends at its '}': remove the ';'");
@@ -4759,10 +4469,6 @@ extend Parser {
             },
             If => {
                 let f = self.parse_if();
-                // if-let desugars to a match EXPRESSION; wrap it so it statement-positions, also as
-                // the last `else` of an `if` chain (`} else if let ..`), which is a statement there too.
-                // An if-let's `else if` chain is the match's other arm: a statement in a block there, so its
-                // last `if` needs no `else`.
                 let mut c = f;
                 while c != NODE_NONE {
                     let k = self.ast.at_const(c).kind;
@@ -4820,8 +4526,6 @@ extend Parser {
                 );
                 let cast = self.parse_cast_after(unary);
                 let expression = self.parse_expression_from_mode(cast, ExpressionGrammar::EXPR_FULL);
-                // a bare 'unsafe { ... }' statement needs no ';'; if the block turned out to be only
-                // the prefix of a larger expression, the statement does, unless it ends its block
                 let semi = (!is_block || expression != unary) && !self.check(TokenType::RightBrace);
                 if semi {
                     self.expect(TokenType::Semicolon, "';'");
@@ -4834,7 +4538,6 @@ extend Parser {
             },
             _ => {
                 let expression = self.parse_expression();
-                // The last expression of a block may omit its `;`: then it is the block's value.
                 let semi = !self.check(TokenType::RightBrace);
                 if semi {
                     self.expect(TokenType::Semicolon, "';'");
@@ -4849,11 +4552,6 @@ extend Parser {
         return result;
     }
 
-    // `select { <arm>* }` -- wait on several channel operations at once. Each arm is
-    //     [<name> '='] <operation> '=>' <block>
-    // with <operation> one of `ch.recv()`, `ch.send(v)`, `timeout(d)` or `default`. Single-token LL(1): the
-    // arm's expression is parsed by the ordinary expression grammar (which already folds `name = ..` into an
-    // assignment), and the binding falls out of that node rather than out of lookahead.
     fn parse_select(self: &mut Self) NodeId {
         let kw = self.raw_peek().span();
         self.advance();
@@ -4877,7 +4575,7 @@ extend Parser {
                 self.ast.push(arm);
             }
             if self.current == before {
-                self.advance(); // progress guarantee: a failed arm that consumed nothing must not loop
+                self.advance();
             }
         }
         let arms = self.ast.commit(mark);
@@ -4897,7 +4595,6 @@ extend Parser {
             );
         }
         if timeouts != 0 && defaults != 0 {
-            // `default` means "never wait", which makes any deadline unreachable.
             self.errors.emit_span(
                 dc::SELECT_CANNOT_HAVE_BOTH_TIMEOUT_DEFAULT,
                 kw,
@@ -4908,8 +4605,8 @@ extend Parser {
         return self.fin(NodeKind::NODE_SELECT, kw.start, NodeAs { block: BlockData { statements: arms } });
     }
 
-    // One `select` arm. The operation call is taken APART here -- `ch.recv()` keeps only `ch` -- so the
-    // resolver never meets the `recv`/`send`/`timeout` names, which are syntax, not values.
+    // Takes apart `ch.recv()`, `ch.send(v)`, and `timeout(d)` at parse time so the resolver never sees
+    // those syntactic keywords as values; the lowered channel expression must be a repeatable place.
     fn parse_select_arm(self: &mut Self) NodeId {
         let start = self.raw_peek().start();
         let mut expr = self.parse_expression();
@@ -4921,8 +4618,6 @@ extend Parser {
                 self.error_here("a 'select' arm binds a plain name");
                 bad = true;
             } else {
-                // A value-less `let`: the resolver declares it (so the body can use the name) and the
-                // desugar fills in the operation as its initializer.
                 binding = self.mk(NodeKind::NODE_LET, self.node_span(name), NodeAs { let_stmt: LetData { name: name } });
             }
             expr = self.ast.at_const(expr).as_data.binary.right;
@@ -4979,15 +4674,12 @@ extend Parser {
             self.error_here("a 'timeout' or 'default' arm binds nothing");
             bad = true;
         }
-        // The channel is named twice by the lowering (arm it, then take from it), so it has to be a place
-        // whose evaluation means the same both times. Anything else: bind it to a local first.
         if !bad && (kind == SelectArmKind::SELECT_RECV || kind == SelectArmKind::SELECT_SEND) && !self.is_select_place(
             op,
         ) {
             self.error_here("a 'select' arm's channel must be a name or a field path");
             bad = true;
         }
-        // Consume the rest of the arm even after an error, so the next arm still parses.
         self.expect(TokenType::FatArrow, "'=>'");
         let body = self.parse_block();
         if bad {
@@ -5023,7 +4715,7 @@ extend Parser {
             let before = self.current;
             self.ast.push(self.parse_statement());
             if self.current == before {
-                self.advance(); // progress guarantee: a failed statement that consumed nothing must not loop
+                self.advance();
             }
         }
         let statements = self.ast.commit(mark);
@@ -5117,17 +4809,11 @@ extend Parser {
         };
     }
 
-    // The arguments of an attribute that takes constant expressions, parsed into the module arena
-    // (they are checked with their owner): one expression, or a NODE_TUPLE of several spanning the
-    // text between the parentheses; for `@align` (`lit`) NODE_NONE for a lone integer literal (the
-    // literal form, read from its token). Stops before the closing ')'.
     fn parse_attr_expr(self: &mut Self, lit: bool) NodeId {
         let outer_sink = self.ast.sink_body;
         self.ast.sink_body = false;
         let mut expr = NODE_NONE;
         if !lit {
-            // Several arguments: a tuple whose span starts at the attribute's `(`, unlike a
-            // parenthesized tuple argument (`expr_args`). A trailing comma adds none.
             let start = self.tokens[self.current - 1].start();
             expr = self.parse_expression();
             if self.check(TokenType::Comma) {
@@ -5178,9 +4864,6 @@ extend Parser {
         return syntax.arg_end - syntax.arg_start;
     }
 
-    // An integer-literal attribute argument, decoded with the lexer's rules: a 0x/0o/0b prefix selects the
-    // base (a leading 0 alone does not), `_` separates digits, and a type suffix is ignored. A value that
-    // does not fit in u32 is diagnosed.
     fn parse_attr_int(self: &mut Self, lit: Token) u32 {
         let mut end = lit.end();
         ast_numeric_suffix(self.source, lit.start(), lit.end(), &mut end);
@@ -5223,9 +4906,6 @@ extend Parser {
         return v as u32;
     }
 
-    // The `@test(...)` list: `should_panic` and `timeout = N` (seconds, at least 1), each at most once, in
-    // any order, separated by commas. Encoded in `out.arg`: TEST_SHOULD_PANIC, and the timeout shifted by
-    // TEST_TIMEOUT_SHIFT (0: the run's global timeout).
     fn parse_test_args(self: &mut Self, syntax: &AttrSyntax, ns: Token, out: &mut Attr) {
         let argc = Parser::attr_arg_count(syntax);
         let mut panic_seen = false;
@@ -5267,8 +4947,6 @@ extend Parser {
         out.arg = pick(panic_seen, TEST_SHOULD_PANIC, 0u32) | timeout << TEST_TIMEOUT_SHIFT;
     }
 
-    // `@platform(...)` (is_arch false) or `@arch(...)`, its sibling on the instruction-set axis: the list
-    // grammar is identical, only the axis's names differ.
     fn parse_axis_attr(self: &mut Self, syntax: &AttrSyntax, out: &mut Attr, is_arch: bool) {
         if !syntax.has_args {
             self.errors.emit_span(
@@ -5298,8 +4976,6 @@ extend Parser {
                 valid = false;
                 break;
             }
-            // An unknown name is no target of this compiler: it adds no bit, so an item it alone admits is
-            // never compiled, and a new target's name needs no release first.
             let p = self.attr_arg(syntax, i);
             let mut bit: u32 = 0;
             for k in 0..names.len() {
@@ -5307,7 +4983,6 @@ extend Parser {
                     bit = 1u32 << k as u32;
                 }
             }
-            // `!x` is every OTHER platform: the complement over the whole set, which grows with it.
             let all = (1u32 << names.len() as u32) - 1;
             mask = mask | pick(neg, bit ^ all, bit);
             i = i + 1;
@@ -5335,9 +5010,8 @@ extend Parser {
         out.arg = mask;
     }
 
-    // `@when(c)`: `c` over the boolean build constants (`bc_is_bool`) with `!`, `&&`, `||` and
-    // parentheses, kept as its truth table in `out.arg`: bit `k` is the value of `c` when bit
-    // `when_var(K)` of `k` is the value of constant `K`. The build filter reads the bit of its settings.
+    // Encodes `@when(c)` over boolean build constants as a truth table in `out.arg`, where bit `k` is the
+    // predicate value when bit `when_var(K)` of `k` holds constant `K`'s value.
     fn parse_when_attr(self: &mut Self, syntax: &AttrSyntax, out: &mut Attr) {
         let count = Parser::attr_arg_count(syntax);
         let mut i: usize = 0;
@@ -5360,8 +5034,6 @@ extend Parser {
         );
     }
 
-    // `a || b || ..` of `@when` arguments from token `*i`: its truth table into `*t`; false on a
-    // syntax error, with `*i` at the token.
     fn when_or(self: &Self, syntax: &AttrSyntax, i: &mut usize, t: &mut u32, depth: u32) bool {
         if !self.when_and(syntax, i, t, depth) {
             return false;
@@ -5377,7 +5049,6 @@ extend Parser {
         return true;
     }
 
-    // `a && b && ..` of `@when` arguments, as `when_or`.
     fn when_and(self: &Self, syntax: &AttrSyntax, i: &mut usize, t: &mut u32, depth: u32) bool {
         if !self.when_unary(syntax, i, t, depth) {
             return false;
@@ -5393,7 +5064,6 @@ extend Parser {
         return true;
     }
 
-    // A constant, `!x` or `(c)` of `@when` arguments, as `when_or`. Nesting stops at 32 levels.
     fn when_unary(self: &Self, syntax: &AttrSyntax, i: &mut usize, t: &mut u32, depth: u32) bool {
         if *i >= Parser::attr_arg_count(syntax) || depth >= 32 {
             return false;
@@ -5425,7 +5095,6 @@ extend Parser {
         if !bc_is_bool(k) {
             return false;
         }
-        // The constant is true at the indices whose bit `when_var(k)` is set.
         let j = when_var(k);
         *t = 0;
         for x in 0..32u32 {
@@ -5437,12 +5106,9 @@ extend Parser {
         return true;
     }
 
-    // `asm("template" : outs : ins : clobbers);` -- GCC extended assembly, passed through verbatim.
-    // Every section is optional from the left, exactly as in C. Operands are `"constraint"(expr)` and are
-    // stored as flat constraint/expression pairs; clobbers are bare string literals.
     fn parse_asm(self: &mut Self) NodeId {
         let start = self.raw_peek().start();
-        self.advance(); // `asm`
+        self.advance();
         self.expect(TokenType::LeftParen, "'('");
         let template = self.parse_asm_string("an asm template");
         let mut outs = NodeList { start: 0, len: 0 };
@@ -5469,8 +5135,6 @@ extend Parser {
     fn parse_asm_operands(self: &mut Self) NodeList {
         let mark = self.ast.mark();
         while !self.check(TokenType::Colon) && !self.check(TokenType::RightParen) && !self.at_end() {
-            // The constraint is a bare string literal, NOT an expression: `"=r"(out)` would otherwise
-            // parse as a call of the string.
             let c = self.parse_asm_string("an asm constraint");
             self.expect(TokenType::LeftParen, "'('");
             let e = self.parse_expression();
@@ -5495,8 +5159,6 @@ extend Parser {
         return self.ast.commit(mark);
     }
 
-    // A string literal in operand position. Parsed directly so a following '(' stays the operand's,
-    // not a call's.
     fn parse_asm_string(self: &mut Self, what: str) NodeId {
         if self.check(TokenType::StringLiteral) || self.check(TokenType::MatchertextLiteral) {
             return self.literal();
@@ -5507,16 +5169,12 @@ extend Parser {
         return NODE_NONE;
     }
 
-    // Classify one attribute into `out`; true when it keeps an Attr record. `out.kind` names every
-    // recognized attribute, record or not (`@derive`/`@reflect` take the ATTR_SEEN_* pseudo-kinds), for
-    // the duplicate check in parse_attributes; it stays ATTR_SEEN_NONE otherwise.
     fn parse_attribute(self: &mut Self, syntax: AttrSyntax, out: &mut Attr) bool {
         if syntax.parts == 0 {
             return false;
         }
         let ns = syntax.namespace;
         let argc = Parser::attr_arg_count(&syntax);
-        // The flag attributes: no arguments.
         let mut flag: i32 = -1;
         if syntax.parts == 1 {
             for i in 0..FLAG_ATTR_COUNT {
@@ -5567,8 +5225,6 @@ extend Parser {
             return true;
         }
         if syntax.parts == 1 && ns.kind() == TokenType::Unsafe {
-            // `@unsafe(safe, const, naked, link_section = "s")`: claims that the compiler cannot
-            // verify, so they are spelled as unsafe. Any order; each claim once.
             let mut claims: u32 = 0;
             let mut section = Span::empty();
             let mut ok = syntax.has_args && argc != 0;
@@ -5591,7 +5247,6 @@ extend Parser {
                     break;
                 }
                 if bit == UNSAFE_LINK_SECTION {
-                    // `link_section = "name"`: the string is the section, without its quotes.
                     if i + 2 >= argc || self.attr_arg(&syntax, i + 1).kind() != TokenType::Equal || self.attr_arg(
                         &syntax,
                         i + 2,
@@ -5633,12 +5288,9 @@ extend Parser {
                     ),
                 );
             }
-            // The valid claims stay: the declaration's other checks then report no follow-on errors.
             return claims != 0;
         }
         if syntax.parts == 1 && self.text_is(ns, "bench") {
-            // `arg` is 1 when the benchmark reports for itself: `@bench(log_results = false)` suppresses the
-            // line the runner would otherwise print, for a benchmark whose output IS its own table.
             *out = Attr { kind: AttrKind::ATTR_BENCH as u8, str_span: Span::empty() };
             if syntax.has_args {
                 let mut ok = false;
@@ -5694,9 +5346,6 @@ extend Parser {
         }
         if syntax.parts == 1 && self.text_is(ns, "derive") {
             out.kind = ATTR_SEEN_DERIVE;
-            // Sugar, fully expanded at parse: each listed interface becomes an empty
-            // `extend T as I {}` sibling of the next struct/union/enum, which then INHERITS the
-            // interface's default bodies. No Attr record survives -- the extends are the record.
             if !syntax.has_args || Parser::attr_arg_count(&syntax) == 0 {
                 self.errors.emit_span(
                     dc::ATTRIBUTE_DERIVE_REQUIRES_INTERFACE_LIST_E,
@@ -5710,8 +5359,6 @@ extend Parser {
             self.derive_start = ns.start();
             self.derive_end = self.previous_end();
             if self.expand_derive {
-                // Re-parse the captured token range as types: `current` rewinds into the argument
-                // slice and is restored, so `@derive(Conv<i32>)` gets a real generic type node.
                 let save = self.current;
                 self.current = syntax.arg_start;
                 while self.current < syntax.arg_end {
@@ -5735,9 +5382,6 @@ extend Parser {
         }
         if syntax.parts == 1 && self.text_is(ns, "reflect") {
             out.kind = ATTR_SEEN_REFLECT;
-            // User metadata for the reflection descriptor: `@reflect(hidden)`,
-            // `@reflect(label = "Speed", max = 100)`. Keys with no value read as `true`. Stored in
-            // the metas side table; no Attr record survives.
             if !syntax.has_args || Parser::attr_arg_count(&syntax) == 0 {
                 self.errors.emit_span(
                     dc::ATTRIBUTE_REFLECT_REQUIRES_ENTRIES_E_G,
@@ -5893,7 +5537,6 @@ extend Parser {
         if syntax.expr != NODE_NONE {
             out.expr = true;
             out.arg = syntax.expr;
-            // The text between the parentheses: the formatter replaces it whole.
             out.str_span = Span::new(self.tokens[syntax.arg_start - 1].end(), self.tokens[syntax.arg_end].start());
         } else if wants_str || wants_int {
             if !syntax.has_args {
@@ -5951,8 +5594,6 @@ extend Parser {
         return true;
     }
 
-    // The constant-expression arguments of attribute `out` (`attr_expr_args`): their count must match.
-    // The text between the parentheses is `str_span`: the formatter replaces it whole.
     fn expr_args(self: &mut Self, syntax: &AttrSyntax, out: &mut Attr) bool {
         let want = attr_arity(attr_expr_args(out.kind));
         let e = syntax.expr;
@@ -6001,7 +5642,6 @@ extend Parser {
         return bit;
     }
 
-    // Parse `@attribute` options: `targets = [Struct, Field, ...]` (or single target) and `repeatable [= bool]`.
     fn parse_attribute_schema(self: &mut Self, syntax: &AttrSyntax, out: &mut Attr) {
         if !syntax.has_args {
             return;
@@ -6188,8 +5828,6 @@ extend Parser {
         return 0;
     }
 
-    // Whether the current `@` begins a typed custom attribute (`@Validate(...)` or `@pkg::Attr(...)`):
-    // any `::`-qualified path or any PascalCase identifier not followed by `.`.
     const fn is_custom_attr_start(self: &Self) bool {
         if self.current + 1 >= self.tokens.len() {
             return false;
@@ -6214,19 +5852,17 @@ extend Parser {
         return b0 >= b'A' && b0 <= b'Z';
     }
 
-    // Parse `@Path`, `@Path(...)`, `@Path::<T>(...)`, or `@mod::Path<T>(...)` into a module-arena
-    // `NODE_STRUCT_INITIALIZER` and queue it on `pending_custom_attrs`.
     fn parse_custom_attribute(self: &mut Self) {
         let outer_sink = self.ast.sink_body;
         self.ast.sink_body = false;
-        let at_tok = self.advance(); // '@'
+        let at_tok = self.advance();
         let start = at_tok.start();
         let path_start = self.raw_peek().start();
         let mark = self.ast.mark();
         self.ast.push(self.identifier());
         while self.check(TokenType::PathSeparator) {
             if self.current + 1 < self.tokens.len() && self.tokens[self.current + 1].kind() == TokenType::LessThan {
-                self.advance(); // consume '::' before '<' for turbofish `@Input::<Post>`
+                self.advance();
                 break;
             }
             self.advance();
@@ -6281,10 +5917,7 @@ extend Parser {
         );
     }
 
-    // `expected` only sizes the first allocation; every parsed attribute is kept.
     pub(package) fn parse_attributes(self: &mut Self, expected: usize) Vector<Attr> {
-        // A stray pending `@reflect` or custom attribute (its position never reached add_attrs_to)
-        // is an error, not a silent transfer to whatever declaration comes next.
         if self.pending_metas.len() > 0 {
             self.flush_metas_to(NODE_NONE);
         }
@@ -6297,9 +5930,7 @@ extend Parser {
             return attrs;
         }
         attrs.reserve(expected);
-        // One declaration's attributes arrive together here, so a kind bitmask catches every repeat.
         let mut seen: u64 = 0;
-        // Unknown attributes (accepted under --bootstrap-tags) have no kind: their names, compared as text.
         let mut unknown = Vector::<Span>::new();
         while self.check(TokenType::At) {
             if self.is_custom_attr_start() {
@@ -6324,7 +5955,6 @@ extend Parser {
                     );
                     if attr.kind == AttrKind::ATTR_UNSAFE as u8 {
                         self.errors.note(format("list every claim in one '@unsafe(...)', e.g. '@unsafe(safe, const)'"));
-                        // Merged into the first, so no claim goes missing from the later checks.
                         for k in 0..attrs.len() {
                             if attrs[k].kind == attr.kind {
                                 attrs.index_mut(k).arg = attrs[k].arg | attr.arg;
@@ -6529,10 +6159,6 @@ extend Parser {
         self.flush_custom_attrs_to(owner);
     }
 
-    // The features a function's `@target_feature` or `@simd_impl` list names as `cpu::Feature`
-    // variants, against its `@arch` gate and its extend's (`ext`, all ones for none): checked at
-    // the parse, so a gated item the build removes reports as one it keeps does. A function without
-    // a gate, or a list that is not variant paths, the type checker checks.
     fn check_feature_gate(self: &mut Self, f: NodeId, ext: u32) {
         let g = self.ast.attr_ref(f, AttrKind::ATTR_ARCH);
         if g.is_none() && ext == ~0u32 {
@@ -6585,7 +6211,6 @@ extend Parser {
         }
     }
 
-    // Attach pending `@reflect` entries to their declaration -- or reject the position.
     fn flush_metas_to(self: &mut Self, owner: NodeId) {
         if self.pending_metas.len() == 0 {
             return;
@@ -6611,7 +6236,6 @@ extend Parser {
         self.pending_metas.clear();
     }
 
-    // Attach pending typed custom attributes to their declaration -- or reject unsupported positions.
     fn flush_custom_attrs_to(self: &mut Self, owner: NodeId) {
         if self.pending_custom_attrs.len() == 0 {
             return;
@@ -6663,7 +6287,6 @@ extend Parser {
         self.pending_custom_attrs.clear();
     }
 
-    // The generated benchmark runner calls a `@bench` function by its module path, which a method has not.
     fn reject_method_bench(self: &mut Self, attrs: &Vector<Attr>, f: NodeId) {
         for i in 0..attrs.len() {
             if attrs.at(i).kind == AttrKind::ATTR_BENCH as u8 {
@@ -6697,7 +6320,6 @@ extend Parser {
                     format("'@bench' may only be applied to a non-generic function"),
                 );
             } else if attr.kind == AttrKind::ATTR_BENCH as u8 && self.ast.ext(owner).function.is_unsafe() {
-                // The generated runner names it as a value, which an `unsafe fn` cannot be without `unsafe`.
                 self.errors.emit_span(
                     dc::BENCH_MAY_NOT_APPLIED_UNSAFE_FN,
                     sp,
@@ -6801,8 +6423,6 @@ extend Parser {
         self.defer_on = true;
         self.build_items();
         if self.defers.len() != 0 && (self.errors.has_errors() || self.errors.has_warnings() || self.errors.fixes.len() != 0) {
-            // A diagnostic: the module parses again in source order, so the diagnostics keep their order
-            // and their recovery.
             self.current = 0;
             self.depth = 0;
             self.ast = Ast::new(self.tokens.len());
@@ -6828,8 +6448,6 @@ extend Parser {
         }
     }
 
-    // The token past the `}` that closes the block whose `{` is the current token, 0 when the module ends
-    // first (the block parses in place).
     const fn block_end(self: &Self) usize {
         let mut depth = 0u32;
         for i in self.current..self.tokens.len() {
@@ -6848,9 +6466,8 @@ extend Parser {
         return 0;
     }
 
-    // The bodies `parse_function` skipped, in source order, into the module arena past the root
-    // (`Ast.decl_end`), with their named returns and their `old` clauses. A body's block is the last
-    // node of its run (its named returns' bindings parse first): `ItemSched.pin_hi` finds the owner.
+    // Parses deferred pinned bodies after `Ast.decl_end` in source order. Each body's block is the last
+    // node of its run (after prepended named-return bindings) so `ItemSched.pin_hi` locates its owner.
     fn parse_deferred(self: &mut Self) {
         self.ast.decl_end = self.ast.nodes.len() as u32;
         self.defer_on = false;
@@ -6900,7 +6517,6 @@ extend Parser {
             if item != NODE_NONE {
                 self.ast.push(item);
             }
-            // progress guarantee: a failed item that consumed nothing must not loop forever
             if self.current == before && !self.at_end() {
                 self.advance();
             }
@@ -6923,10 +6539,8 @@ extend Parser {
     }
 }
 
-/// Every attribute spelling this parser classifies, exactly as written after `@` (namespace-qualified
-/// where required). The inventory mirrors `attr_kind_of` and `parse_attribute` above -- update all
-/// three together when an attribute is added; LSP completion serves this list, and LSP hover
-/// documents each entry (`ATTR_DOCS` in src/lsp/features.spc).
+/// Appends every attribute spelling classified by this parser (exact text after `@`).
+/// Keep synchronized with `attr_kind_of`, `parse_attribute`, and `ATTR_DOCS` in `src/lsp/features.spc`.
 pub(package) fn known_attributes(out: &mut Vector<String>) {
     let names: []str = ATTR_NAMES;
     for i in 0..names.len() {
@@ -6938,7 +6552,6 @@ pub(package) fn known_attributes(out: &mut Vector<String>) {
     }
 }
 
-// The spelling of attribute `kind` after '@', for the expression-argument and placement kinds.
 fn known_attr_name(kind: u8, out: &mut String) {
     let n: [](str<'static>, AttrKind) = NAMED_ATTRS;
     let c: [](str<'static>, AttrKind) = C_ATTRS;
@@ -6980,7 +6593,6 @@ const NAMED_ATTRS: [(str<'static>, AttrKind); 20] = [
     ("refines", AttrKind::ATTR_REFINES),
 ];
 
-// The attributes that are not C-facing, as `known_attributes` gives them.
 const ATTR_NAMES: [str<'static>; 35] = [
     "emit_macro",
     "bench",
@@ -7019,9 +6631,6 @@ const ATTR_NAMES: [str<'static>; 35] = [
     "refines",
 ];
 
-// The C-facing attributes (`@inline`) and their kinds. The first eight take no argument,
-// `align` takes an integer or a constant expression, `export` to `link` take a string, `value`,
-// `reads` and `writes` take constant expressions (`attr_expr_args`), and `lane_access` none.
 const C_ATTRS: [(str<'static>, AttrKind); 16] = [
     ("inline", AttrKind::ATTR_INLINE),
     ("always_inline", AttrKind::ATTR_ALWAYS_INLINE),
@@ -7043,8 +6652,6 @@ const C_ATTRS: [(str<'static>, AttrKind); 16] = [
 const C_ATTR_ALIGN: usize = 8;
 const C_ATTR_STR_END: usize = 12;
 
-// Duplicate-check kinds beyond AttrKind (every kind stays below 64, the width of the seen mask):
-// `@derive` and `@reflect` keep no Attr record, and an unrecognized attribute has no kind.
 const ATTR_SEEN_DERIVE: u8 = 62;
 const ATTR_SEEN_REFLECT: u8 = 63;
 const ATTR_SEEN_NONE: u8 = 255;

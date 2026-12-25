@@ -1,18 +1,7 @@
-// The compiler-rt routines the native backends call (`loader::Package::rt_builtins`): 128-bit division
-// and remainder, 128-bit integer and float conversions, and on wasm 128-bit multiplication and the 64-bit
-// multiply with overflow. glibc, the Windows C runtime and wasm export none of them (only the C
-// toolchains' libgcc and compiler-rt archives hold them); macOS's libSystem does, so Apple's targets do
-// not load this module.
-//
-// The cores compute on 64-bit halves, so no C compiler turns their arithmetic into a call of themselves,
-// and give compiler-rt's results, out-of-range conversions included. Each target's entry points take
-// compiler-rt's calling convention for a 128-bit value: two registers (System V, AAPCS64), two i64 and
-// a result through a pointer first (wasm). Windows passes it through a pointer and returns it in xmm0,
-// which no Super-C function can: the x86-64 backend calls `__sc_<name>` there, with the result through
-// a pointer first, and the routines that return a float keep compiler-rt's names and convention.
+// Compiler-rt builtin arithmetic routines for Linux, Android, Windows, and Wasm native backends:
+// 128-bit division/remainder, 128-bit integer/float conversions, Wasm 128-bit multiplication and
+// 64-bit checked multiplication, plus Windows UCRT stack-protector and stdio/printf bridge symbols.
 
-/// A 128-bit value as its halves; the System V and AAPCS64 conventions return it as they return
-/// `__int128`.
 @platform(linux | android | windows | wasm)
 struct Pair {
     pub lo: u64,
@@ -58,9 +47,6 @@ const fn flt(i: u32) f32 {
     return u.f;
 }
 
-// ---- the cores ----------------------------------------------------------------------------------------
-
-// (lo, hi) shifted left by `s` (below 128).
 @platform(linux | android | windows | wasm)
 const fn shl(lo: u64, hi: u64, s: u32) Pair {
     if s == 0 {
@@ -72,7 +58,6 @@ const fn shl(lo: u64, hi: u64, s: u32) Pair {
     return Pair { lo: lo << s as u64, hi: hi << s as u64 | lo >> (64 - s) as u64 };
 }
 
-// (lo, hi) shifted right by `s` (below 128).
 @platform(linux | android | windows | wasm)
 const fn shr(lo: u64, hi: u64, s: u32) Pair {
     if s == 0 {
@@ -84,14 +69,11 @@ const fn shr(lo: u64, hi: u64, s: u32) Pair {
     return Pair { lo: lo >> s as u64 | hi << (64 - s) as u64, hi: hi >> s as u64 };
 }
 
-// The negation of `x`, modulo 2^128.
 @platform(linux | android | windows | wasm)
 const fn neg(x: Pair) Pair {
     return Pair { lo: x.lo.wrapping_neg(), hi: (~x.hi).wrapping_add((x.lo == 0) as u64) };
 }
 
-// The 128-bit product of `a` and `b`, from 32-bit pieces. No product or sum here overflows, and none is
-// checked: wasm's check of a 64-bit product calls `__multi3`, this routine's caller.
 @platform(linux | android | windows | wasm)
 const fn mul64(a: u64, b: u64) Pair {
     let a0 = a & 0xFFFFFFFF;
@@ -109,8 +91,6 @@ const fn mul64(a: u64, b: u64) Pair {
     };
 }
 
-// Unsigned 128-by-64 division `(hi * 2^64 + lo) / d` (requires `hi < d`, `d != 0`), returning `(q, rem)`:
-// normalized 2-by-1 base-2^32 Knuth step (bounded to at most 3 corrections per 32-bit digit).
 @platform(linux | android | windows | wasm)
 const fn div128_by_64(hi: u64, lo: u64, d: u64) (u64, u64) {
     let s = d.leading_zeros() as u32;
@@ -156,8 +136,6 @@ const fn div128_by_64(hi: u64, lo: u64, d: u64) (u64, u64) {
     return (q1 << 32 | q0, rem);
 }
 
-// The quotient (`rem` false) or remainder of a / b, unsigned (b nonzero): 64-bit fast path, normalized
-// Knuth 128-by-64 division when `b.hi == 0`, and normalized single-estimate 128-by-128 division else.
 @platform(linux | android | windows | wasm)
 fn udivmod(a: Pair, b: Pair, rem: bool) Pair {
     if a.hi == 0 && b.hi == 0 {
@@ -229,7 +207,6 @@ fn udivmod(a: Pair, b: Pair, rem: bool) Pair {
     return Pair { lo: q, hi: 0 };
 }
 
-// The magnitude of signed `x`, and whether it is negative.
 @platform(linux | android | windows | wasm)
 fn magnitude(x: Pair) (Pair, bool) {
     if x.hi >> 63 == 0 {
@@ -246,7 +223,6 @@ fn signed(u: Pair, negative: bool) Pair {
     return u;
 }
 
-// Signed division and remainder: C's, truncating, the remainder taking the dividend's sign.
 @platform(linux | android | windows | wasm)
 fn sdivmod(a: Pair, b: Pair, rem: bool) Pair {
     let (ua, na) = magnitude(a);
@@ -268,7 +244,6 @@ fn mul(a: Pair, b: Pair) Pair {
     return Pair { lo: p.lo, hi: p.hi.wrapping_add(a.lo.wrapping_mul(b.hi)).wrapping_add(a.hi.wrapping_mul(b.lo)) };
 }
 
-// The low `s` bits (1 to 64) set.
 @platform(linux | android | windows | wasm)
 const fn low_mask(s: u32) u64 {
     if s >= 64 {
@@ -277,8 +252,6 @@ const fn low_mask(s: u32) u64 {
     return (1u64 << s as u64) - 1;
 }
 
-// An unsigned 128-bit value as a float, rounded to nearest even: one conversion of its top 64 bits, the
-// bits below folded into the lowest one (they only break ties), then an exact scaling.
 @platform(linux | android | windows | wasm)
 fn u_to_f64(x: Pair) f64 {
     if x.hi == 0 {
@@ -321,8 +294,6 @@ fn s_to_f32(x: Pair) f32 {
     return r;
 }
 
-// The integer part of a float of significand `m` (its implicit bit set), unbiased exponent `e` (0 to
-// 127) and `frac` fraction bits.
 @platform(linux | android | windows | wasm)
 fn int_part(m: u64, e: u32, frac: u32) Pair {
     if e < frac {
@@ -338,8 +309,6 @@ const MIN: Pair = Pair { lo: 0, hi: 0x8000000000000000 };
 @platform(linux | android | windows | wasm)
 const MAX: Pair = Pair { lo: 0xFFFFFFFFFFFFFFFF, hi: 0x7FFFFFFFFFFFFFFF };
 
-// A float of bits `b` (`fbits` fraction and `ebits` exponent bits) to an integer, signed or not:
-// truncated, saturated past the range (NaN by its sign), as compiler-rt's.
 @platform(linux | android | windows | wasm)
 fn to_int(b: u64, fbits: u32, ebits: u32, sgn: bool) Pair {
     let bias = (1i64 << (ebits - 1) as i64) - 1;
@@ -361,8 +330,6 @@ fn to_int(b: u64, fbits: u32, ebits: u32, sgn: bool) Pair {
     let m = b & (1u64 << fbits as u64) - 1 | 1u64 << fbits as u64;
     return signed(int_part(m, e as u32, fbits), negative);
 }
-
-// ---- System V and AAPCS64: a 128-bit value in two registers -------------------------------------------
 
 @platform(linux | android)
 @export("__udivti3")
@@ -435,8 +402,6 @@ fn fixdfti(a: f64) Pair {
 fn fixsfti(a: f32) Pair {
     return to_int(bitsf(a), 23, 8, true);
 }
-
-// ---- wasm: a 128-bit argument as two i64, a 128-bit result through a pointer first --------------------
 
 @platform(wasm)
 @export("__udivti3")
@@ -516,7 +481,6 @@ fn wasm_fixsfti(out: *mut Pair, a: f32) {
     unsafe *out = to_int(bitsf(a), 23, 8, true);
 }
 
-// a * b with `*overflow` set when the product does not fit, as compiler-rt computes it.
 @platform(wasm)
 @export("__mulodi4")
 fn mulodi4(a: i64, b: i64, overflow: *mut i32) i64 {
@@ -552,8 +516,6 @@ fn mulodi4(a: i64, b: i64, overflow: *mut i32) i64 {
     }
     return result;
 }
-
-// ---- Windows x64: a 128-bit argument through a pointer ------------------------------------------------
 
 @platform(windows)
 @export("__sc_udivti3")
@@ -627,10 +589,7 @@ fn win_fixsfti(out: *mut Pair, a: f32) {
     unsafe *out = to_int(bitsf(a), 23, 8, true);
 }
 
-// ---- the Windows C library's static part --------------------------------------------------------------
-
-/// The stack canaries' value (`-fstack-protector`), as mingw-w64's static library defines it: a
-/// constructor the driver adds fills it at start (`native_registry`).
+/// Stack-protector canary value initialized by the Windows CRT startup constructor.
 @platform(windows)
 @export("__sc_ucrt___stack_chk_guard")
 pub static mut STACK_CHK_GUARD: u64 = 0;
@@ -640,17 +599,13 @@ extern "C" {
     fn abort() void;
 }
 
-/// A function's canary changed before it returned: its stack memory overflowed.
+/// Aborts the process when a function's stack-protector canary is corrupted on Windows.
 @platform(windows)
 @export("__sc_ucrt___stack_chk_fail")
 pub fn stack_chk_fail() {
     unsafe abort();
 }
 
-// The C runtime DLL (ucrtbase.dll) exports none of these: its headers define them inline over the
-// `__stdio_common_*` exports, and mingw-w64's import library carries them as code. The own linker binds
-// each undefined `<name>` to `__sc_ucrt_<name>` (`link::pe`); the options are UCRT's defaults, as
-// mingw-w64's definitions pass them.
 @platform(windows)
 extern "C" "stdio.h" {
     type FILE;
@@ -668,7 +623,6 @@ extern "C" "stdio.h" {
     fn __acrt_iob_func(i: u32) *mut FILE;
 }
 
-// `snprintf`'s C99 behavior: the length the whole output has, the buffer always terminated.
 @platform(windows)
 const STANDARD_SNPRINTF: u64 = 2;
 
@@ -748,7 +702,6 @@ extern "C" "math.h" {
     fn frexp(x: f64, e: *mut i32) f64;
 }
 
-// The float forms through the double ones, as the UCRT headers define them: exact, then one rounding.
 @platform(windows)
 @export("__sc_ucrt_ldexpf")
 fn ucrt_ldexpf(x: f32, e: i32) f32 {

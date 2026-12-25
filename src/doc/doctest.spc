@@ -1,7 +1,6 @@
-// Executable documentation test runner for fenced Super-C blocks in `.spc` doc comments and `.md`
-// files. Reuses `doc::extract` for markdown/fence parsing and `# ` hidden setup line handling,
-// wraps bare snippets into runnable `fn main() i32` harnesses, and executes builds in an isolated
-// temporary directory.
+// Executable doc-test runner for fenced Super-C blocks in `.spc` doc comments and `.md` files.
+// Uses `doc::extract` for fence and `# ` hidden-line parsing, wraps bare snippets in `fn main() i32`,
+// and compiles and runs each case in an isolated temporary directory.
 import atomic;
 import doc::extract as dex;
 import driver::util as dutil;
@@ -15,7 +14,6 @@ import std::platform::process;
 
 static mut DT_SEQ: u64 = 0;
 
-/// One extracted executable documentation test case.
 pub(package) struct DoctestCase {
     pub(package) file: String,
     pub(package) line: u32,
@@ -23,7 +21,6 @@ pub(package) struct DoctestCase {
     pub(package) code: String,
 }
 
-/// Aggregate pass/fail/ignore counts returned by `run_doctests`.
 pub(package) struct DoctestSummary {
     pub(package) passed: u32,
     pub(package) failed: u32,
@@ -105,7 +102,6 @@ fn flush_doc_block(out: &mut Vector<DoctestCase>, file: str, block_text: &mut St
     block_text.clear();
 }
 
-/// Extract all Super-C fenced doc-tests from `src` (either a `.md` document or a `.spc` source file).
 pub(package) fn extract_doctests(file: str, src: str) Vector<DoctestCase> {
     let mut out = Vector::<DoctestCase>::new();
     if is_markdown_file(file) {
@@ -114,7 +110,6 @@ pub(package) fn extract_doctests(file: str, src: str) Vector<DoctestCase> {
         return out;
     }
 
-    // Module header (covers both `//` and `///` leading module docs).
     let mut hdr = dex::extract_module_header(src);
     let hdr_end = if hdr.kind != dex::DOC_NONE {
         push_fences(&mut out, file, &mut hdr.fences, 1);
@@ -123,7 +118,6 @@ pub(package) fn extract_doctests(file: str, src: str) Vector<DoctestCase> {
         0u32
     };
 
-    // Lex with trivia so `///` inside strings or matchertexts is never misparsed as a doc comment.
     let mut buf = String::from_str(src);
     let mut toks = Vector::<tok::Token>::new();
     {
@@ -184,7 +178,6 @@ pub(package) fn extract_doctests(file: str, src: str) Vector<DoctestCase> {
     return out;
 }
 
-// Lex `code` to detect whether it already defines a `fn main(...)` entry point.
 fn has_fn_main(code: str) bool {
     let mut buf = String::from_str(code);
     let mut lx = lex::Lexer::new(&mut buf, "<doctest>");
@@ -230,7 +223,6 @@ fn append_auto_import(out: &mut String, code: str, auto_import_mod: str) {
     out.push_byte(b'\n');
 }
 
-// True when the last non-empty, non-comment line at top brace depth is a `return` statement.
 fn ends_with_top_return(body: str) bool {
     let mut depth: i32 = 0;
     let mut last_line = "";
@@ -254,10 +246,9 @@ fn ends_with_top_return(body: str) bool {
     return last_depth == 0 && (last_line == "return 0;" || last_line.starts_with("return "));
 }
 
-/// Wrap a doc-test snippet into a self-contained Super-C program.
-/// Snippets that already define `fn main` are kept as-is (with optional `auto_import_mod` prepended
-/// when non-empty and not already imported). Otherwise leading `import ...;` lines are hoisted above
-/// a generated `fn main() i32` wrapper.
+/// Wrap `code` into a runnable Super-C program.
+/// Snippets defining `fn main` stay unwrapped (with optional `auto_import_mod` prepended);
+/// otherwise leading `import ...;` lines are hoisted above a generated `fn main() i32`.
 pub(package) fn wrap_doctest_source(code: str, auto_import_mod: str) String {
     let mut out = String::new();
     append_auto_import(&mut out, code, auto_import_mod);
@@ -309,8 +300,6 @@ pub(package) fn wrap_doctest_source(code: str, auto_import_mod: str) String {
     return out;
 }
 
-// Run a child process with optional `SC_STD_DIR` override and working directory, capturing combined
-// stdout/stderr into `log_path`. Returns exit code (or -1 if spawning failed).
 fn run_child(program: str, argv: []str, cwd: str, std_dir: str, log_path: str) i32 {
     let mut env_buf = Vector::<String>::new();
     let mut env_views = Vector::<str>::new();
@@ -365,6 +354,7 @@ fn run_child(program: str, argv: []str, cwd: str, std_dir: str, log_path: str) i
 fn make_temp_dir() Result<String, String> {
     let base = fs::temp_dir().unwrap_or(String::from_str("/tmp"));
     let pid = process::pid().unwrap_or(1);
+    // Safety: atomic fetch-add on process-wide sequence counter produces unique temp dir names.
     let seq = unsafe atomic::add_u64(&mut DT_SEQ, 1, 0);
     let dir = format("{}/sc_doctest_{}_{}", base.as_str(), pid, seq);
     if fs::mkdir_all(&dir).is_err() {
@@ -380,9 +370,8 @@ fn bin_ext() str<'static> {
     return "";
 }
 
-/// Extract and execute all fenced Super-C doc-tests across `files` using `compiler_bin`.
-/// Passes `SC_STD_DIR=std_dir` when `std_dir` is non-empty. Returns `(exit_code, summary)` where
-/// `exit_code` is 0 when no test failed and 1 otherwise.
+/// Extract and run all fenced Super-C doc-tests across `files` with `compiler_bin`.
+/// Sets `SC_STD_DIR=std_dir` when non-empty; returns `(0, summary)` if all pass, else `(1, summary)`.
 pub(package) fn run_doctests(compiler_bin: str, files: &Vector<String>, std_dir: str) (i32, DoctestSummary) {
     let mut summary = DoctestSummary { passed: 0, failed: 0, ignored: 0 };
     let mut cases = Vector::<DoctestCase>::new();
@@ -485,7 +474,6 @@ pub(package) fn run_doctests(compiler_bin: str, files: &Vector<String>, std_dir:
             continue;
         }
 
-        // FENCE_RUN: execute compiled binary and require exit code 0.
         let run_argv: [str; 1] = [bin_path.as_str()];
         let run_rc = run_child(&bin_path, run_argv, &tmp_dir, &std_abs, &run_log);
         if run_rc == 0 {

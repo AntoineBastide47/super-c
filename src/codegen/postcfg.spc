@@ -1,18 +1,11 @@
-// Shared post-emission CFG layout, branch threading, and tail-merging solvers (`codegen::postcfg`).
-// Both ARM64 (`target::a64gen`) and x86-64 (`target::x64gen`) build thin ISA adapters over these
-// target-independent algorithms:
-//   1. `resolve_fwd`: bounded forwarding-jump threading with cycle guard.
-//   2. `plan_order`: zone-by-zone greedy hot-edge trace chaining (prefers `in_deg == 0` heads and
-//      chains `jmp T` / `jcc T1; jmp T2` into fallthroughs so unconditional jumps elide and
-//      conditional branches invert cleanly).
-//   3. `TailPool`: deterministic bucket + canonical-candidate grouping for within-function tail
-//      merging (prefers fallthrough predecessors as canonical targets, zero hash-order leakage).
+// Target-independent post-emission CFG layout, jump-forwarding, and tail-merging helpers shared by
+// ARM64 (`target::a64gen`) and x86-64 (`target::x64gen`). Operates on dense block/chunk indices
+// with caller-owned scratch vectors; all tie-breaks are index-ordered so emission is deterministic.
 
 pub(package) const NONE: u32 = 0xFFFFFFFF;
 pub(package) const TAIL_END: u32 = 0x3FFFFFFF;
 
-/// Follow an empty-jump forwarding table `fwd` (`fwd[x] != NONE` means position/block `x` is a sole
-/// unconditional jump to `fwd[x]`) for up to 16 hops with cycle protection.
+/// Follow empty-jump forwarding chain `fwd` (`NONE` terminates) for at most 16 hops with cycle guard.
 pub(package) const fn resolve_fwd(fwd: []u32, start: u32) u32 {
     let mut cur = start;
     let n = fwd.len() as u32;
@@ -29,15 +22,14 @@ pub(package) const fn resolve_fwd(fwd: []u32, start: u32) u32 {
     return cur;
 }
 
-/// Deterministic hash-mix of a tail-merge bucket key `(tkey, op_word, rel_sym)`.
 pub(package) const fn tail_bkey(tkey: u64, op_word: u64, rel_sym: u64) u64 {
     return tkey.wrapping_mul(0x9E3779B97F4A7C15u64) ^ op_word.wrapping_mul(0xBF58476D1CE4E5B9u64) ^ rel_sym.wrapping_mul(
         0x94D049BB133111EBu64,
     );
 }
 
-/// Append one tail-merge candidate to pooled bucket lists (`c_info`, `c_tkey`, `buckets`).
-/// `c_info` packs `(end << 32) | (is_fall << 31) | next_idx (30b; TAIL_END = none)`.
+/// Push a tail-merge candidate onto bucket `bkey`, packing `c_info` as
+/// `(end << 32) | (is_fall << 31) | next_idx` (30-bit chain, `TAIL_END` = end). Drops entries past `TAIL_END`.
 pub(package) fn tail_push(
     c_info: &mut Vector<u64>,
     c_tkey: &mut Vector<u64>,
@@ -65,12 +57,9 @@ pub(package) fn tail_push(
     buckets.insert(bkey, id);
 }
 
-/// Zone-by-zone greedy trace-chaining block orderer (`0..nc` split across up to 3 zones `0, 1, 2`).
-/// Keeps entry chain `0` first in its zone, `pin_first_z1` first in zone 1 (when != NONE), and
-/// `pin_last` last overall (when `< nc`). Extends each trace along `succ1` (unconditional jump
-/// target) then `succ2` (conditional-branch target after inversion) within `max_jump` units,
-/// starting new traces from `in_deg == 0 && !has_pred2` heads first.
-/// Writes the permutation into `order` and returns `true` iff `order` differs from `0..nc`.
+/// Greedy zone-by-zone (zones 0..3) trace-chaining orderer over `0..nc` within `max_jump` reach.
+/// Pins chunk 0 first in zone 0, `pin_first_z1` first in zone 1 (if `!= NONE`), and `pin_last` last
+/// overall (if `< nc`). Writes the permutation to `order` and returns true iff it differs from `0..nc`.
 pub(package) fn plan_order(
     nc: usize,
     c_lo: []u32,

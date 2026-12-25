@@ -1,8 +1,7 @@
-// Virtual memory of std::platform: the page size, address ranges reserved without memory behind them,
-// committed, protected, advised, prefaulted, huge-page-backed, and released page by page
-// (`mmap`/`mprotect`/`madvise`/`munmap` on POSIX; `VirtualAlloc`/`VirtualProtect`/`VirtualFree` on
-// Windows). WASI has one linear memory and no such calls: there every reservation or advice returns
-// `Unsupported`. Unstable, internal to std and the compiler.
+// Virtual memory reservation, page commitment, protection, paging advice, prefaulting, explicit
+// huge pages, and read-only file mapping (`mmap`/`mprotect`/`madvise` on POSIX, `VirtualAlloc` on
+// Windows). WASI has a single linear memory and returns `Unsupported` for reservations and advice.
+
 import sc_runtime;
 import std::platform::error;
 import std::platform::fs;
@@ -21,14 +20,11 @@ extern "C" "sys/mman.h" {
     const MAP_ANON: i32 = 0x20;
 }
 
-// `madvise` is hidden under strict `_POSIX_C_SOURCE` in `<sys/mman.h>` on Darwin and Linux, so
-// declare the libc symbol directly.
 @platform(macos | ios | linux | android)
 extern "C" {
     fn madvise(addr: *mut void, len: usize, advice: i32) i32;
 }
 
-// <sys/mman.h> defines MAP_ANON on Darwin only above the build's strict POSIX level.
 @platform(macos | ios)
 const MAP_ANON: i32 = 0x1000;
 @platform(macos | ios)
@@ -61,7 +57,6 @@ const DEFAULT_HUGE_PAGE_SIZE: usize = 2 * 1024 * 1024;
 extern "C" "windows.h" {
     fn VirtualAlloc(addr: *mut void, size: usize, kind: u32, protect: u32) *mut void;
     fn VirtualFree(addr: *mut void, size: usize, kind: u32) i32;
-    // The old protection goes to a DWORD: a `*mut void`, converted through `void *`.
     fn VirtualProtect(addr: *mut void, size: usize, protect: u32, old: *mut void) i32;
     fn GetLargePageMinimum() usize;
     const MEM_COMMIT: u32 = 0x1000;
@@ -74,26 +69,29 @@ extern "C" "windows.h" {
     const PAGE_READWRITE: u32 = 4;
 }
 
-/// The access a range of pages allows.
+/// Page access permissions applied by [`Mapping::protect`].
 @derive(Eq, Format)
 pub enum Protection {
+    /// No read or write access (`PROT_NONE` / `PAGE_NOACCESS`).
     None,
+    /// Read-only access (`PROT_READ` / `PAGE_READONLY`).
     Read,
+    /// Read-write access (`PROT_READ | PROT_WRITE` / `PAGE_READWRITE`).
     ReadWrite,
 }
 
-/// Virtual memory access pattern or transparent huge-page hint for `advise` and `Mapping::advise`.
+/// Virtual memory access pattern or Transparent Huge Page hint for [`advise`] and [`Mapping::advise`].
 @derive(Copy, Eq, Format)
 pub enum Advice {
     /// Default kernel paging behavior (`MADV_NORMAL`).
     Normal,
-    /// Expect sequential access; increase kernel readahead (`MADV_SEQUENTIAL`).
+    /// Expect sequential reads; increase kernel readahead (`MADV_SEQUENTIAL`).
     Sequential,
-    /// Expect random access; disable kernel readahead (`MADV_RANDOM`).
+    /// Expect random access; suppress kernel readahead (`MADV_RANDOM`).
     Random,
-    /// Prefault pages into resident memory ahead of access (`MADV_WILLNEED`).
+    /// Prefault pages into RAM ahead of access (`MADV_WILLNEED`).
     WillNeed,
-    /// Pages are no longer needed and may be reclaimed (`MADV_DONTNEED` / `MEM_RESET`).
+    /// Allow the kernel to discard or reclaim pages (`MADV_DONTNEED` / `MEM_RESET`).
     DontNeed,
     /// Enable Transparent Huge Pages for this range (`MADV_HUGEPAGE` on Linux; `Unsupported` elsewhere).
     HugePage,
@@ -101,34 +99,36 @@ pub enum Advice {
     NoHugePage,
 }
 
-/// Reservation options for `reserve_with`.
+/// Configuration options for [`reserve_with`].
 @derive(Copy, Eq)
 pub struct ReserveOptions {
-    /// Immediately commit and prefault pages (`MAP_POPULATE` / `MADV_WILLNEED`) to avoid minor fault storms.
+    /// Immediately commit and prefault pages (`MAP_POPULATE` / `MADV_WILLNEED`).
     pub prefault: bool,
-    /// Request explicit OS huge pages (`MAP_HUGETLB` on Linux, `VM_FLAGS_SUPERPAGE_SIZE_2MB` on macOS, `MEM_LARGE_PAGES` on Windows).
+    /// Request explicit OS huge pages (`MAP_HUGETLB` / `VM_FLAGS_SUPERPAGE_SIZE_2MB` / `MEM_LARGE_PAGES`).
     pub huge_pages: bool,
 }
 
-/// A reserved address range, a whole number of pages, that no other mapping overlaps. Released when it is
-/// dropped; pointers into it are then dangling.
+/// Owned virtual address range (whole pages for anonymous reservations, file length for file maps).
+///
+/// Ownership: Unmaps and releases the virtual address range when dropped.
 @no_const
 pub struct Mapping {
     ptr: *mut u8,
     len: usize,
 }
 
-/// The size of a page, in bytes: the unit of every range of this module (65536 on WASI).
+/// Returns the host virtual memory page size in bytes (`65536` on WASI).
 pub fn page_size() Result<usize, IoError> {
     return Ok(sc_runtime::sc_rt_page_size());
 }
 
-/// The OS explicit huge-page size in bytes (2 MiB on macOS/Linux, `GetLargePageMinimum()` on Windows, 0 on WASI).
+/// Returns the explicit OS huge-page size in bytes (`2 MiB` on POSIX).
 @platform(macos | ios | linux | android)
 pub fn huge_page_size() usize {
     return DEFAULT_HUGE_PAGE_SIZE;
 }
 
+/// Returns the explicit OS large-page minimum size via `GetLargePageMinimum()`.
 @platform(windows)
 pub fn huge_page_size() usize {
     let h = unsafe GetLargePageMinimum();
@@ -139,13 +139,17 @@ pub fn huge_page_size() usize {
     };
 }
 
+/// Returns `0` on WASI because explicit huge pages are unsupported.
 @platform(wasm)
 pub fn huge_page_size() usize {
     return 0;
 }
 
-/// Apply kernel paging `advice` to `[ptr, ptr + len)`.
-/// Returns `InvalidInput` if `ptr == null` or `len == 0`, or `Unsupported` when the target lacks that advice.
+/// Applies kernel paging `advice` to `[ptr, ptr + len)`.
+///
+/// Errors: Returns `InvalidInput` if `ptr == null` or `len == 0`, or `Unsupported` on targets
+/// lacking the requested advice.
+///
 /// Safety: `[ptr, ptr + len)` must refer to a valid mapped address range.
 pub unsafe fn advise(ptr: *mut u8, len: usize, advice: Advice) Result<Unit, IoError> {
     if ptr == null || len == 0 {
@@ -213,8 +217,9 @@ unsafe fn os_advise(_ptr: *mut u8, _len: usize, _advice: Advice) Result<Unit, Io
     return Err(error::unsupported(IoOp::Advise));
 }
 
-/// Reserve `len` bytes of address space (rounded up to whole pages) with no access and no memory
-/// committed behind them. InvalidInput for a zero length.
+/// Reserves `len` bytes (rounded up to whole pages) with `Protection::None` and no backing RAM.
+///
+/// Errors: Returns `InvalidInput` for `len == 0` or OS error on reservation failure.
 pub fn reserve(len: usize) Result<Mapping, IoError> {
     let page = sc_runtime::sc_rt_page_size();
     if len == 0 || len > usize::MAX - page {
@@ -228,8 +233,11 @@ pub fn reserve(len: usize) Result<Mapping, IoError> {
     return Ok(Mapping::adopt(p as *mut u8, size));
 }
 
-/// Reserve `len` bytes with optional prefaulting (`opts.prefault`) and/or explicit huge pages (`opts.huge_pages`).
-/// When `opts.prefault` or `opts.huge_pages` is set, the mapping is immediately committed read-write.
+/// Reserves `len` bytes with optional prefaulting or explicit huge pages via `opts`.
+///
+/// Immediately commits pages read-write when `opts.prefault` or `opts.huge_pages` is true.
+///
+/// Errors: Returns `InvalidInput` for `len == 0` or OS error on allocation failure.
 pub fn reserve_with(len: usize, opts: ReserveOptions) Result<Mapping, IoError> {
     if !opts.prefault && !opts.huge_pages {
         return reserve(len);
@@ -254,14 +262,16 @@ pub fn reserve_with(len: usize, opts: ReserveOptions) Result<Mapping, IoError> {
     return Ok(Mapping::adopt(p as *mut u8, size));
 }
 
-/// Reserve and commit `len` bytes backed by explicit OS huge pages (rounded up to `huge_page_size()`).
-/// Returns an OS error if huge pages are unavailable or lack process privileges.
+/// Reserves and commits `len` bytes backed by explicit OS huge pages.
+///
+/// Errors: Returns [`IoError`] if huge pages are unavailable or lack process privileges.
 pub fn reserve_huge(len: usize) Result<Mapping, IoError> {
     return reserve_with(len, ReserveOptions { prefault: false, huge_pages: true });
 }
 
-/// Map an existing regular file at `path` read-only into the process address space (`MAP_PRIVATE`).
-/// Returns `InvalidInput` for empty or non-regular files, and `Unsupported` on targets without file `mmap`.
+/// Maps regular file `path` read-only into the process address space (`MAP_PRIVATE`).
+///
+/// Errors: Returns `InvalidInput` for empty or non-regular files, or OS error on failure.
 @platform(macos | ios | linux | android)
 pub fn map_file_readonly(path: str) Result<Mapping, IoError> {
     let f = fs::open(path, fs::OpenOptions { read: true })?;
@@ -277,7 +287,7 @@ pub fn map_file_readonly(path: str) Result<Mapping, IoError> {
     return Ok(Mapping::adopt(p as *mut u8, len));
 }
 
-/// Map an existing regular file at `path` read-only into the process address space (`Unsupported` on this target).
+/// Always returns `Unsupported` on targets without read-only file `mmap`.
 @platform(windows | wasm)
 pub fn map_file_readonly(_path: str) Result<Mapping, IoError> {
     return Err(error::unsupported(IoOp::Reserve));
@@ -383,24 +393,28 @@ extend Mapping {
     fn adopt(ptr: *mut u8, len: usize) Mapping {
         return Mapping { ptr: ptr, len: len };
     }
-    /// The first byte of the range.
+    /// Returns the base pointer of the mapped address range.
     pub fn as_ptr(self: &Mapping) *mut u8 {
         return self.ptr;
     }
-    /// The size of the range in bytes (a multiple of the page size for anonymous mappings, or the file
-    /// length for read-only file mappings).
+    /// Returns the length of the mapping in bytes.
     pub fn len(self: &Mapping) usize {
         return self.len;
     }
-    /// Back the pages `[offset, offset + len)` with zero-filled memory that can be read and written.
-    /// Panics: the bounds are not page-aligned or leave the range.
+    /// Commits `[offset, offset + len)` with zero-filled read-write backing pages.
+    ///
+    /// Panics: If `offset` or `len` is not page-aligned or exceeds `self.len()`.
+    ///
+    /// Errors: Returns [`IoError`] if the OS cannot commit the range.
     pub fn commit(self: &mut Mapping, offset: usize, len: usize) Result<Unit, IoError> {
         self.check(offset, len);
         return self.os_commit(offset, len);
     }
-    /// Commit `[offset, offset + len)` and prefault every page into RAM (`MADV_WILLNEED` + page touch)
-    /// to eliminate minor page-fault storms during latency-sensitive execution.
-    /// Panics: the bounds are not page-aligned or leave the range.
+    /// Commits `[offset, offset + len)` and prefaults every page into RAM to avoid minor faults.
+    ///
+    /// Panics: If `offset` or `len` is not page-aligned or exceeds `self.len()`.
+    ///
+    /// Errors: Returns [`IoError`] if commitment fails.
     pub fn commit_prefault(self: &mut Mapping, offset: usize, len: usize) Result<Unit, IoError> {
         self.check(offset, len);
         let r = self.os_commit(offset, len);
@@ -414,14 +428,20 @@ extend Mapping {
         }
         return Ok(Unit {});
     }
-    /// Set the access of the committed pages `[offset, offset + len)`.
-    /// Panics: the bounds are not page-aligned or leave the range.
+    /// Changes access permissions on committed pages `[offset, offset + len)` to `prot`.
+    ///
+    /// Panics: If `offset` or `len` is not page-aligned or exceeds `self.len()`.
+    ///
+    /// Errors: Returns [`IoError`] if `mprotect`/`VirtualProtect` fails.
     pub fn protect(self: &mut Mapping, offset: usize, len: usize, prot: Protection) Result<Unit, IoError> {
         self.check(offset, len);
         return self.os_protect(offset, len, prot);
     }
-    /// Apply paging `advice` to `[offset, offset + len)` within this mapping.
-    /// Panics: the bounds are not page-aligned or leave the range.
+    /// Applies kernel paging `advice` to `[offset, offset + len)` within this mapping.
+    ///
+    /// Panics: If `offset` or `len` is not page-aligned or exceeds `self.len()`.
+    ///
+    /// Errors: Returns [`IoError`] if the advice fails or is unsupported.
     pub fn advise(self: &mut Mapping, offset: usize, len: usize, advice: Advice) Result<Unit, IoError> {
         self.check(offset, len);
         if len == 0 {
@@ -429,8 +449,9 @@ extend Mapping {
         }
         return unsafe os_advise(self.ptr + offset, len, advice);
     }
-    /// Apply paging `advice` to the entire mapping (works for both page-aligned anonymous mappings and
-    /// arbitrary-length read-only file mappings).
+    /// Applies kernel paging `advice` to the entire mapping (works on unaligned file mappings).
+    ///
+    /// Errors: Returns [`IoError`] if the advice fails or is unsupported.
     pub fn advise_all(self: &mut Mapping, advice: Advice) Result<Unit, IoError> {
         if self.len == 0 {
             return Ok(Unit {});
@@ -493,7 +514,6 @@ extend Mapping {
 }
 
 extend Mapping as Free {
-    // A failed release leaves the range mapped: a reservation that cannot be returned is corrupt state.
     @platform(macos | ios | linux | android)
     pub fn free(self: &mut Mapping) {
         if unsafe munmap(self.ptr, self.len) != 0 {

@@ -1,4 +1,5 @@
-// SHA-256 (FIPS 180-4), for the page hashes of a Mach-O code signature.
+// FIPS 180-4 SHA-256 digest used to hash code-signature pages in Mach-O images (`link::macho`).
+// Operates in constant stack space with a 16-word circular message schedule and zero allocations.
 
 import ast::ast as ast;
 
@@ -82,7 +83,6 @@ const fn sha_round(a: u32, bb: u32, c: u32, d: &mut u32, e: u32, f: u32, g: u32,
     *hh = t1.wrapping_add(s0.wrapping_add(maj));
 }
 
-// One 64-byte block at `at` of `b` into state `h` (16-word circular schedule + unrolled-8 rounds).
 const fn block(h: &mut [u32; 8], b: []u8, at: usize) {
     let k: []u32 = K;
     let p = b[at..at + 64];
@@ -99,7 +99,6 @@ const fn block(h: &mut [u32; 8], b: []u8, at: usize) {
     let mut f = h[5];
     let mut g = h[6];
     let mut hh = h[7];
-    // Rounds 0..16: schedule words already loaded in `w[0..16]`.
     for g0 in 0..2usize {
         let t = g0 * 8;
         sha_round(a, bb, c, &mut d, e, f, g, &mut hh, k[t].wrapping_add(w[t]));
@@ -111,7 +110,6 @@ const fn block(h: &mut [u32; 8], b: []u8, at: usize) {
         sha_round(c, d, e, &mut f, g, hh, a, &mut bb, k[t + 6].wrapping_add(w[t + 6]));
         sha_round(bb, c, d, &mut e, f, g, hh, &mut a, k[t + 7].wrapping_add(w[t + 7]));
     }
-    // Rounds 16..64: update 16-word circular schedule in place, unrolled by 8.
     let mut t: usize = 16;
     while t < 64 {
         for r in 0..8usize {
@@ -143,7 +141,7 @@ const fn block(h: &mut [u32; 8], b: []u8, at: usize) {
     h[7] = h[7].wrapping_add(hh);
 }
 
-/// The SHA-256 digest of `data` into `out`.
+/// Compute the 32-byte SHA-256 digest of `data` into `out`.
 pub(package) const fn digest(data: []u8, out: &mut [u8; 32]) {
     let mut h = H0;
     let n = data.len();
@@ -151,8 +149,6 @@ pub(package) const fn digest(data: []u8, out: &mut [u8; 32]) {
     for q in 0..full {
         block(&mut h, data, 64 * q);
     }
-    // The tail, the 0x80 marker and the bit length, in one or two blocks: every index below is under
-    // 128, the buffer's size.
     let mut tail = [0u8; 128];
     let rest = n - 64 * full;
     for i in 0..rest {

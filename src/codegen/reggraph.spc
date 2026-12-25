@@ -1,9 +1,8 @@
-// Top-down interprocedural call-register graph (`reggraph::compute`):
-// Computes lightweight per-function register pressure across calls in parallel, then propagates
-// caller pressure top-down across reverse piece/module SCC order to produce a per-callee soft
-// `avoid_mask: u64` (`Package.ipra_avoid`). Leaf and low-pressure callees pick caller-saved
-// registers outside `avoid_mask` first, keeping hot callers' values live across calls via
-// bottom-up IPRA without forcing extra spills or callee-saved registers.
+// Top-down interprocedural call-register pressure pass: scans per-function across-call register
+// demand in parallel and propagates caller pressure across reverse SCC order into `Package.ipra_avoid`.
+// Leaf and low-pressure internal callees avoid those caller-saved registers first so hot callers
+// keep values live across calls via bottom-up IPRA. Shared cross-project `std` pieces are excluded.
+
 import lir::ir as *;
 import lir::verify as lver;
 import codegen::place as pl;
@@ -27,10 +26,11 @@ struct ScanCtx {
     nchunks: usize,
 }
 
+// Safety: `ScanCtx` exposes read-only `pk` and per-symbol output arrays where each `scan_chunk`
+// worker exclusively mutates indices in its disjoint `[lo, hi)` slice.
 unsafe extend ScanCtx as Send {}
 unsafe extend ScanCtx as Sync {}
 
-// Take the lowest `k` set bits of `mask`.
 pub(package) const fn low_bits(mut mask: u64, k: u32) u64 {
     let mut out: u64 = 0;
     for _ in 0..k {
@@ -44,7 +44,6 @@ pub(package) const fn low_bits(mut mask: u64, k: u32) u64 {
     return out;
 }
 
-// Lightweight O(ni) pressure and call-edge scan for one function body `b`.
 fn scan_body(
     b: &Body,
     out_edges: &mut Vector<CallEdge>,
@@ -189,7 +188,6 @@ fn scan_body(
                 }
             }
         }
-        // Edge arguments on terminators keep values live at the block's end.
         if i + 1 == (b.blocks[k].start + b.blocks[k].len) as usize {
             let ne = edge_count(t);
             for e in 0..ne {
@@ -214,7 +212,6 @@ fn scan_body(
             }
         }
     }
-    // Count non-rematerializable values that span across at least one call.
     let mut cross_gp: u32 = 0;
     let mut cross_fp: u32 = 0;
     for x in 0..nv {
@@ -236,7 +233,6 @@ fn scan_body(
         if ty == T_NONE || pl::in_mem(ty) {
             continue;
         }
-        // Check whether a call lies strictly between `di` and `li` (fast block check).
         let db = blk_of[di as usize] as usize;
         let lb = blk_of[li as usize] as usize;
         let mut crosses = false;
@@ -279,6 +275,8 @@ fn scan_body(
 }
 
 fn scan_chunk(raw: *mut void, cid: usize) {
+    // Safety: `par::chunks` passes a valid `&mut ScanCtx` pointer that outlives all workers, and
+    // partitions `[0, ns)` into disjoint `[lo, hi)` ranges across chunk IDs `0..nchunks`.
     let ctx = unsafe &*(raw as *const ScanCtx);
     let pk = unsafe &*ctx.pk;
     let ns = pk.syms.len();
@@ -318,11 +316,10 @@ fn scan_chunk(raw: *mut void, cid: usize) {
     }
 }
 
-/// Compute per-symbol soft register avoidance masks (`pk.ipra_avoid`) by scanning function
-/// pressure in parallel and propagating hot caller demand top-down across reverse SCC order.
-/// `gp_pool` and `fp_pool`: caller-saved register pools eligible for top-down avoidance.
-/// `min_free_gp`: minimum registers of `gp_pool` left un-avoided so callees keep a free scratch tier.
-/// `share_piece`: per-piece flag; shared cross-project `std` pieces never receive caller-dependent masks.
+/// Populate `pk.ipra_avoid` with per-callee soft caller-saved avoidance masks by scanning pressure
+/// in parallel and propagating demand top-down in reverse SCC order. Leaves at least `min_free_gp`
+/// GP registers un-avoided for scratch use, and skips pieces marked `share_piece` so cached `std`
+/// objects stay independent of caller packages.
 pub(package) fn compute(
     pk: &mut Package,
     gp_pool: u64,
@@ -364,7 +361,6 @@ pub(package) fn compute(
     };
     par::chunks(nchunks, jobs, scan_chunk, (&mut ctx) as *mut ScanCtx);
 
-    // Order all defined functions in descending `(scc, sym_id)` order (top-down: callers before callees).
     let nmods = pk.ipra_scc[pk.ipra_scc.len() - 1] as usize;
     let mut ord = Vector::<u64>::new();
     for s in 0..ns {
@@ -380,7 +376,7 @@ pub(package) fn compute(
         } else {
             0u32
         };
-        // Sort ascending by `(~sc << 32) | s` => descending SCC, ascending SymId (deterministic).
+        // Sort ascending by `(~scc << 32) | sym` for deterministic top-down (callers before callees) order.
         ord.push((~sc) as u64 << 32 | s as u64);
     }
     ord.sort();
@@ -415,7 +411,6 @@ pub(package) fn compute(
             if ow == NONE || ow as usize >= share_piece.len() || share_piece[ow as usize] {
                 continue;
             }
-            // Hot loop call sites propagate full demand; non-loop warm sites propagate half.
             let pg = if e.w >= 8 {
                 eff_gp
             } else {
@@ -462,7 +457,6 @@ pub(package) fn compute(
         }
         let mut mask: u64 = 0;
         if wg != 0 && gp_cap != 0 {
-            // Focus on leaf and compact callees where avoiding registers leaves them genuinely untouched.
             let og = own_gp[s] as u32;
             if !has_calls[s] || og <= gp_total * 2 {
                 let kg = wg.min(gp_cap);

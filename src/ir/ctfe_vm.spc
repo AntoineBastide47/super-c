@@ -1,18 +1,7 @@
-// Register-based threaded bytecode VM for Core IR compile-time evaluation.
-//
-// Each bytecode instruction is one fixed-width 64-bit word:
-//   bits  0.. 5: opcode (0..63, indexes OpTab.ops directly without bounds checks)
-//   bits  6.. 7: sub-opcode / signedness / width selector
-//   bits  8..15: dst register (0..255)
-//   bits 16..23: src1 register (0..255)
-//   bits 24..31: src2 register (0..255)
-//   bits 32..63: imm32 (signed jump offset, inline constant, const-pool index, or metadata)
-//
-// Every opcode handler takes 5 register-passed arguments `(vm, ip, regs, tab, ins)` where `ins`
-// is the pre-fetched instruction word at `*ip`, and tail-calls the next handler through
-// `tab.ops[(nins & 63) as usize]`. In optimized native builds (`opt >= 2`), sibling tail calls
-// keep the dispatch loop in one frame; `OP_TICK` yields every `VM_SLICE` steps so debug (`-O0`)
-// and wasm32 builds stay strictly bounded in stack depth as well.
+// Register-based threaded bytecode VM for Core IR compile-time evaluation (`ir::interp`).
+// Executes fixed-width 64-bit instructions `(op:6 | sub:2 | dst:8 | s1:8 | s2:8 | imm32:32)`
+// via 5-argument tail-call dispatch `(vm, ip, regs, tab, ins)` through `OpTab.ops[op]`.
+// `OP_TICK` yields every `VM_SLICE` steps so `-O0` and wasm32 builds keep stack depth strictly bounded.
 import ast::ast as *;
 import math;
 
@@ -21,14 +10,13 @@ pub(package) const VM_MAX_FLAT: usize = 4;
 pub(package) const VM_SLICE: i32 = 256;
 pub(package) const VM_BLOCK_CHUNK: u32 = 64;
 
-// Register classification for a `CoreBody` local.
-pub(package) const RK_BOXED: u8 = 0; // authoritative value lives in `env.slots[r]`
-pub(package) const RK_INT: u8 = 1; // canonical i64 payload in `regs[r]`
-pub(package) const RK_BOOL: u8 = 2; // 0 or 1 in `regs[r]`
-pub(package) const RK_F64: u8 = 3; // f64 IEEE-754 bits in `regs[r]`
-pub(package) const RK_F32: u8 = 4; // raw f32 IEEE-754 bits in low 32 bits of `regs[r]` (preserves sNaN)
+/// Register representation classes for `CoreBody` locals in `RegMeta.kind`.
+pub(package) const RK_BOXED: u8 = 0; /// authoritative value lives in `env.slots[r]`
+pub(package) const RK_INT: u8 = 1; /// canonical i64 bits in `regs[r]`
+pub(package) const RK_BOOL: u8 = 2; /// 0 or 1 in `regs[r]`
+pub(package) const RK_F64: u8 = 3; /// IEEE-754 f64 bits in `regs[r]`
+pub(package) const RK_F32: u8 = 4; /// raw IEEE-754 f32 bits in low 32 bits of `regs[r]` (preserves sNaN)
 
-// Return status codes from threaded dispatch handlers.
 pub(package) const VM_RET: u32 = 0;
 pub(package) const VM_YIELD: u32 = 1;
 pub(package) const VM_TRAP_OVF: u32 = 2;
@@ -39,7 +27,6 @@ pub(package) const VM_FAIL: u32 = 6;
 pub(package) const VM_TRAP_OOB: u32 = 7;
 pub(package) const VM_TRAP_IDX_OOB: u32 = 8;
 
-// Opcodes (0..63).
 pub(package) const OP_RET_SCALAR: u8 = 0;
 pub(package) const OP_RET_FULL: u8 = 1;
 pub(package) const OP_TICK: u8 = 2;
@@ -105,7 +92,6 @@ pub(package) const OP_FALLBACK_STMT: u8 = 61;
 pub(package) const OP_FALLBACK_TERM: u8 = 62;
 pub(package) const OP_CALL_DIRECT: u8 = 63;
 
-// Sub-codes for `OP_BITOP` (`imm` bits 0..7).
 pub(package) const BO_WADD: u8 = 1;
 pub(package) const BO_WSUB: u8 = 2;
 pub(package) const BO_WMUL: u8 = 3;
@@ -119,55 +105,54 @@ pub(package) const BO_CTZ: u8 = 10;
 pub(package) const BO_CLZ: u8 = 11;
 pub(package) const BO_POPCNT: u8 = 12;
 
-/// Pack one 64-bit bytecode instruction.
+/// Pack one 64-bit bytecode instruction word `(op:6 | sub:2 | dst:8 | s1:8 | s2:8 | imm32:32)`.
 pub(package) const fn enc(op: u8, sub: u8, dst: u8, s1: u8, s2: u8, imm: u32) u64 {
     return (op & 63) as u64 | (sub & 3) as u64 << 6 | dst as u64 << 8 | s1 as u64 << 16 | s2 as u64 << 24 | imm as u64 << 32;
 }
 
-/// Per-local metadata for syncing between unboxed `u64` registers and `env.slots`.
 pub(package) struct RegMeta {
-    pub(package) kind: u8, // RK_*
+    pub(package) kind: u8,
     pub(package) bt: BuiltinType,
     pub(package) ty: TypeId,
 }
 
-/// One direct `const fn` call site inside a compiled bytecode program.
+/// Cached direct `const fn` call site; `bidx` is `-1` unresolved or `-2` permanently fallback.
 pub(package) struct BcCallSite {
-    pub(package) blk: u32, // CoreBody block holding the TM_CALL terminator
+    pub(package) blk: u32,
     pub(package) fm: ModuleId,
     pub(package) fnode: NodeId,
-    pub(package) dst_reg: u8, // destination scalar register
-    pub(package) dst_kind: u8, // RK_* of destination (RK_BOXED when no dest)
-    pub(package) argc: u8, // 0..4 scalar arguments
+    pub(package) dst_reg: u8,
+    pub(package) dst_kind: u8,
+    pub(package) argc: u8,
     pub(package) has_dst: bool,
     pub(package) is_constfn: bool,
-    pub(package) args: [u8; 4], // source scalar registers
-    pub(package) arg_kinds: [u8; 4], // RK_* per argument
-    pub(package) arg_tys: [TypeId; 4], // TypeId in caller module per argument
-    pub(package) dst_ty: TypeId, // destination TypeId in caller module
-    pub(package) bidx: i64, // cached Interp body slot (-1: unresolved, -2: permanently fallback)
+    pub(package) args: [u8; 4],
+    pub(package) arg_kinds: [u8; 4],
+    pub(package) arg_tys: [TypeId; 4],
+    pub(package) dst_ty: TypeId,
+    pub(package) bidx: i64,
 }
 
-/// One compiled register-bytecode program for a `CoreBody`.
+/// Compiled bytecode program for one `CoreBody`, with preloaded constants and flat-array metadata.
 pub(package) struct BcProg {
     pub(package) code: Vector<u64>,
     pub(package) consts: Vector<u64>,
-    pub(package) init_consts: Vector<u64>, // constants preloaded into `regs[n_regs..]`
-    pub(package) blk_pc: Vector<u32>, // CoreBody block index -> bytecode pc
-    pub(package) meta: Vector<RegMeta>, // per-register (0..n_regs: locals then SROA fields)
+    pub(package) init_consts: Vector<u64>,
+    pub(package) blk_pc: Vector<u32>,
+    pub(package) meta: Vector<RegMeta>,
     pub(package) calls: Vector<BcCallSite>,
-    pub(package) inline_refs: Vector<DefId>, // std::core fast-ops inlined into bytecode (for note_read/note_body_edge)
-    pub(package) flat_lens: Vector<u32>, // per flat-array slot (0..VM_MAX_FLAT): fixed element count
-    pub(package) flat_total: u32, // sum of flat_lens
+    pub(package) inline_refs: Vector<DefId>,
+    pub(package) flat_lens: Vector<u32>,
+    pub(package) flat_total: u32,
     pub(package) n_locals: u32,
-    pub(package) n_regs: u32, // n_locals + SROA field registers
+    pub(package) n_regs: u32,
     pub(package) n_returns: u32,
     pub(package) n_args: u32,
     pub(package) needs_env: bool,
     pub(package) has_float: bool,
     pub(package) has_loop: bool,
-    pub(package) is_leaf: bool, // contains no calls at all (neither OP_CALL_DIRECT nor fallback TM_CALL)
-    pub(package) pure_scalar: bool, // eligible for zero-allocation `OP_CALL_DIRECT`
+    pub(package) is_leaf: bool,
+    pub(package) pure_scalar: bool,
 }
 
 extend BcProg {
@@ -195,36 +180,38 @@ extend BcProg {
     }
 }
 
-/// Unboxed flat backing for a non-escaping local fixed-size scalar array.
 pub(package) struct FlatArr {
     pub(package) ptr: *mut u64,
     pub(package) len: u64,
 }
 
+/// Runtime dispatch state passed to every threaded opcode handler.
+/// `env_slots` must be refreshed after any allocating fallback; `ref_mask` bit `k + 1` records
+/// execution of inlined `std::core` fast-op `inline_refs[k]`.
 pub(package) struct VmState {
-    pub(package) ctx: *mut void, // *mut Interp
-    pub(package) body: *const void, // *const ir::CoreBody
+    pub(package) ctx: *mut void,
+    pub(package) body: *const void,
     pub(package) env: u32,
-    pub(package) env_slots: *mut void, // *mut IVal (refreshed after any allocating fallback)
+    pub(package) env_slots: *mut void,
     pub(package) consts: *const u64,
     pub(package) ip_base: *const u64,
     pub(package) ip_out: *const u64,
     pub(package) steps_left: i32,
     pub(package) aux_u32: u32,
-    pub(package) ref_mask: u64, // bit (k+1) set when inlined std::core fast-op `inline_refs[k]` executes
+    pub(package) ref_mask: u64,
     pub(package) prog: *mut BcProg,
     pub(package) fm_refused: bool,
-    pub(package) flat_arrs: [FlatArr; 4], // active flat array buffers (`len == 0` until initialized)
-    pub(package) flat_base: [*mut u64; 4], // pre-allocated slab pointers owned by `bc_run`
+    pub(package) flat_arrs: [FlatArr; 4],
+    pub(package) flat_base: [*mut u64; 4],
 }
 
+/// Threaded opcode handler signature; `ins` holds the pre-fetched instruction word at `*ip`.
 pub(package) type OpFn = fn(*mut VmState, *const u64, *mut u64, *const OpTab, u64) u32;
 
 pub(package) struct OpTab {
     pub(package) ops: [OpFn; 64],
 }
 
-// Wrap signed/unsigned 64-bit bits to a `bits`-wide canonical representation (matching `Interp::wrap_to`).
 const fn wrap_bits(v: i64, bits: u32, signed: bool) u64 {
     if bits >= 64 {
         return v as u64;
@@ -263,8 +250,9 @@ const fn quiet_nan_bits(a: f64, b: f64) f64 {
     return f64::from_bits(0x7FF8000000000000u64);
 }
 
-// ---- Threaded opcode handlers -------------------------------------------------------------------
-
+// Safety invariant shared by all threaded opcode handlers below: bytecode compilation in `ir::interp`
+// guarantees `ip` stays within `BcProg.code` (terminated by return/fallback), every register index
+// is in `0..VM_MAX_REGS`, `vm` and `tab` are valid for the call, and flat-array indices are bounds-checked.
 const fn op_ret_scalar(_vm: *mut VmState, _ip: *const u64, _regs: *mut u64, _tab: *const OpTab, _ins: u64) u32 {
     return VM_RET;
 }
@@ -1516,7 +1504,6 @@ fn op_fcmp(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab, 
     return f(vm, nip, regs, tab, nins);
 }
 
-/// Build the 64-entry dispatch table combining pure register handlers with `Interp`-aware handlers.
 pub(package) const fn make_tab(
     h_ret_full: OpFn,
     h_sync_out: OpFn,
@@ -1599,7 +1586,9 @@ pub(package) const fn make_tab(
     };
 }
 
-/// Enter the threaded dispatch loop at `ip`.
+/// Enter the threaded bytecode dispatch loop at `ip`.
+/// Safety: `vm`, `ip`, `regs` (`VM_MAX_REGS` slots), and `tab` (64 handlers) must be valid, and
+/// bytecode reachable from `ip` must satisfy the compiler-verified register and jump bounds.
 pub(package) fn enter(vm: *mut VmState, ip: *const u64, regs: *mut u64, tab: *const OpTab) u32 {
     let ins = unsafe *ip;
     let f = unsafe (*tab).ops[(ins & 63) as usize];

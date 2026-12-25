@@ -1,7 +1,8 @@
-// Instruction-granular Greedy Register Allocator (`codegen::greedy_ra`).
-// Shared target-parameterized RA operating on a flat pre-RA MIR with exact instruction-index
-// live intervals, copy coalescing, active eviction, mid-block/loop live-range splitting,
-// rematerialization, spill-to-memory folding, local scratch scavenging, and spill-slot coloring.
+// Target-parameterized instruction-granular Greedy Register Allocator (`codegen::greedy_ra`).
+// Consumes flat pre-RA MIR (`RaFunc`) and physical register pools (`RaConfig`), running backward
+// CFG liveness, copy/two-address coalescing, priority-queue allocation with eviction/splitting/
+// rematerialization, memory-operand folding, and spill-slot coloring. Outputs operand assignments
+// and sorted edits (`RaResult`) verified by `verify_code`.
 
 pub(package) const NO_REG: u32 = 0xFFFFFFFF;
 pub(package) const VREG_BASE: u32 = 64; // 0..63 physical regs (x86-64: 0..15 GP, 16..47 FP; ARM64: 0..31 GP, 32..63 FP), >= 64 virtual regs
@@ -9,40 +10,38 @@ pub(package) const PHYS_MASK: u64 = 0xFFFFFFFFFFFFFFFFu64;
 pub(package) const PHYS_FOLDED: u8 = 0xFE; // operand folded directly to `[rsp + slot]`
 pub(package) const PHYS_NONE: u8 = 0xFF;
 
-// Per-instruction flags (`RaInst.fl`).
 pub(package) const RAF_CALL: u16 = 1;
 pub(package) const RAF_BRANCH: u16 = 2;
 pub(package) const RAF_VOLATILE: u16 = 4;
 pub(package) const RAF_FP: u16 = 8;
 pub(package) const RAF_DEAD: u16 = 16;
-pub(package) const RAF_TIED: u16 = 32; // two-address: wr[0] tied to rd[0]
-pub(package) const RAF_COPY: u16 = 64; // pure mov wr[0], rd[0] (coalescable)
-pub(package) const RAF_REMAT: u16 = 128; // pure rematerializable def (mov imm / lea / symaddr)
+pub(package) const RAF_TIED: u16 = 32; /// two-address: `wr[0]` tied to `rd[0]`
+pub(package) const RAF_COPY: u16 = 64; /// coalescable pure copy `wr[0] <- rd[0]`
+pub(package) const RAF_REMAT: u16 = 128; /// pure rematerializable def (`mov imm`, `lea`, `symaddr`)
 pub(package) const RAF_WFLAGS: u16 = 256;
 pub(package) const RAF_RFLAGS: u16 = 512;
-pub(package) const RAF_NO_COALESCE: u16 = 1024; // pure copy that must not coalesce across a shrink-wrap boundary
-pub(package) const RAF_EARLY_CLOB: u16 = 2048; // all reads interfere with wr[0] and clob (early-clobber)
+pub(package) const RAF_NO_COALESCE: u16 = 1024; /// copy that must not coalesce across a shrink-wrap boundary
+pub(package) const RAF_EARLY_CLOB: u16 = 2048; /// all reads interfere with `wr[0]` and `clob`
 
-// Post-RA edit kinds (`RaEdit.kind`).
 pub(package) const EDIT_NONE: u8 = 0;
-pub(package) const EDIT_RELOAD: u8 = 1; // before inst: load `slot` into `phys`
-pub(package) const EDIT_STORE: u8 = 2; // after inst: store `phys` into `slot`
-pub(package) const EDIT_REMAT: u8 = 3; // before inst: rematerialize `vreg` into `phys`
-pub(package) const EDIT_COPY: u8 = 4; // before inst: copy `phys2` -> `phys`
-pub(package) const EDIT_FOLD_MEM: u8 = 5; // at inst: rewrite `rd[op_idx]` to `[rsp + slot]`
-pub(package) const EDIT_DEL_COPY: u8 = 6; // delete coalesced copy `inst`
-pub(package) const EDIT_STORE_BEFORE: u8 = 7; // before inst (before RELOAD/REMAT/COPY): store `phys` into `slot`
+pub(package) const EDIT_RELOAD: u8 = 1; /// before inst: load `slot` into `phys`
+pub(package) const EDIT_STORE: u8 = 2; /// after inst: store `phys` into `slot`
+pub(package) const EDIT_REMAT: u8 = 3; /// before inst: rematerialize `vreg` into `phys`
+pub(package) const EDIT_COPY: u8 = 4; /// before inst: copy `phys2` -> `phys`
+pub(package) const EDIT_FOLD_MEM: u8 = 5; /// at inst: rewrite `rd[op_idx]` to `[rsp + slot]`
+pub(package) const EDIT_DEL_COPY: u8 = 6; /// delete coalesced copy or rematerialized def at `inst`
+pub(package) const EDIT_STORE_BEFORE: u8 = 7; /// before inst (prior to reload/remat/copy): store `phys` to `slot`
 
 pub(package) struct RaInst {
     pub(package) rd: [u32; 4],
     pub(package) wr: [u32; 2],
     pub(package) nrd: u8,
     pub(package) nwr: u8,
-    pub(package) fold_idx: i8, // -1 none, else 0..3 index into `rd` eligible for `[rsp+slot]` fold
+    pub(package) fold_idx: i8, /// `-1` none, else `0..3` index in `rd` eligible for `[rsp + slot]` fold
     pub(package) fl: u16,
-    pub(package) clob: u64, // physical register clobber mask (bit 0..15 GP, 16..31 FP)
-    pub(package) fix_rd: u64, // additional fixed physical register reads (bits 0..31, e.g. ABI call args / ret)
-    pub(package) fix_wr: u64, // additional fixed physical register writes (bits 0..31, e.g. ABI call rets)
+    pub(package) clob: u64, /// physical clobber mask (bits 0..15 GP, 16..47 FP)
+    pub(package) fix_rd: u64, /// additional fixed physical reads (e.g. ABI call args / return)
+    pub(package) fix_wr: u64, /// additional fixed physical writes (e.g. ABI call results)
 }
 
 extend RaInst as Copy {}
@@ -68,10 +67,10 @@ pub(package) struct RaFunc {
     pub(package) nvregs: u32,
     pub(package) vreg_fp: Vector<bool>,
     pub(package) vreg_remat: Vector<bool>,
-    pub(package) vreg_def: Vector<u32>, // defining inst index (NO_REG if multi-def / entry)
-    pub(package) vreg_no_csr: Vector<bool>, // optional (len == 0 or nv): forbid callee-saved regs (shrink-wrap warm region)
-    pub(package) vreg_no_upper: Vector<bool>, // optional (len == 0 or nv): forbid upper AVX-512 xmm16..31 (non-EVEX ops)
-    pub(package) vreg_size: Vector<u8>, // optional (len == 0 or nv): spill byte width per vreg (8/16/32/64)
+    pub(package) vreg_def: Vector<u32>, /// defining inst index, or `NO_REG` for multi-def/entry
+    pub(package) vreg_no_csr: Vector<bool>, /// optional (len 0 or `nvregs`): forbid CSRs (shrink-wrap warm region)
+    pub(package) vreg_no_upper: Vector<bool>, /// optional (len 0 or `nvregs`): forbid upper AVX-512 `xmm16..31`
+    pub(package) vreg_size: Vector<u8>, /// optional (len 0 or `nvregs`): spill byte width (8/16/32/64)
 }
 
 extend RaFunc {
@@ -203,7 +202,6 @@ extend RaResult {
     }
 }
 
-// Internal sentinel for a tied spill that reloads before `inst` and stores after `inst`.
 const LOCAL_RELOAD_AND_STORE: u8 = 7;
 
 struct Segment {
@@ -454,7 +452,6 @@ const fn sort_edits(edits: &mut Vector<RaEdit>) {
         }
         return;
     }
-    // Deterministic heapsort.
     let mut start = n / 2;
     while start > 0 {
         start -= 1;
@@ -700,8 +697,6 @@ const fn heapsort_segments(sl: []mut Segment) {
 @inline
 const fn sort_and_coalesce_slice(sl: []mut Segment) u32 {
     let n = sl.len();
-    // Segments arrive nearly reverse-sorted from the backward liveness pass: reverse in-place
-    // when descending so the linear sorted check succeeds in O(n) with zero sort work.
     if sl[0].start > sl[n - 1].start {
         let mut lo: usize = 0;
         let mut hi: usize = n - 1;
@@ -741,7 +736,6 @@ const fn sort_and_coalesce_slice(sl: []mut Segment) u32 {
             heapsort_segments(sl);
         }
     }
-    // Coalesce overlapping or adjacent segments in-place.
     let mut out_len: usize = 0;
     for i in 0..n {
         let s = sl[i];
@@ -926,8 +920,6 @@ const fn uf_find(parent: &mut Vector<u32>, mut x: u32) u32 {
     return x;
 }
 
-// Compute exact backward CFG liveness and sorted/coalesced live intervals for all 0..32+nvregs.
-// Skips instructions with `RAF_DEAD` or `skip_inst[i] == true`.
 fn build_intervals(
     f: &RaFunc,
     blocks: &Vector<RaBlock>,
@@ -960,7 +952,6 @@ fn build_intervals(
     let blks_s = blocks.as_slice();
     let has_ex_tbl = f.extra_succ_len.len() == nb;
 
-    // 1. Compute per-block upward-exposed uses and defs.
     for b in 0..nb {
         let blk = blks_s[b];
         let lo = blk.lo as usize;
@@ -1010,7 +1001,6 @@ fn build_intervals(
         li_s.copy_from_slice(bu_s);
     }
 
-    // 2. Exact backward CFG liveness fixpoint (single flat dense u64 buffer).
     let max_iters = nb * 64 + 64;
     for _iter in 0..max_iters {
         let mut changed = false;
@@ -1096,7 +1086,6 @@ fn build_intervals(
         }
     }
 
-    // 3. Emit raw segments per block using O(live_in_block) touched tracking.
     let mut raw_segs = Vector::<RawSeg>::new();
     raw_segs.reserve(ni * 2 + 32);
     let mut cur_end = Vector::<u32>::new();
@@ -1124,7 +1113,6 @@ fn build_intervals(
         let base = b * nwords;
         let lo_b = &lo_s[base..base + nwords];
 
-        // Seed live-out registers at block exit.
         for w in 0..nwords {
             let mut m = lo_b[w];
             while m != 0 {
@@ -1138,7 +1126,6 @@ fn build_intervals(
             }
         }
 
-        // Walk block instructions backward.
         let mut has_call = false;
         let mut i = hi;
         while i > lo {
@@ -1153,7 +1140,6 @@ fn build_intervals(
             let def_pos: u32 = i as u32 * 2 + 1;
             let after_pos: u32 = def_pos + 1;
 
-            // Defs first: split/close live range at `def_pos`, or emit dead def `[2*i+1, 2*i+2)`.
             for k in 0..inst.nwr as usize {
                 let r = inst.wr[k];
                 if r >= nregs {
@@ -1171,7 +1157,6 @@ fn build_intervals(
                 ce_s[r as usize] = 0;
             }
 
-            // Physical clobbers and `fix_wr` kill/def at `[2*i+1, 2*i+2)`.
             let mut cm = (inst.clob | inst.fix_wr) & PHYS_MASK;
             while cm != 0 {
                 let p = cm.trailing_zeros() as u32;
@@ -1185,10 +1170,8 @@ fn build_intervals(
                 cm &= cm - 1;
             }
 
-            // Uses: extend upward to `def_pos` (`2*i + 1`, covering slot `2*i`, disjoint from `2*i + 1`).
-            // For `RAF_TIED` non-tied reads (`k >= 1`, `r != rd[0]`), extend to `after_pos` (`2*i + 2`)
-            // so `wr[0]` (starting at `2*i + 1`) never collides with a dying `rd[k]` and avoids Stage 4
-            // scavenge copies / full-pressure fallback.
+            // Extend `RAF_EARLY_CLOB` and non-tied `RAF_TIED` reads (`k >= 1`) to `after_pos` (`2*i + 2`)
+            // so `wr[0]` at `2*i + 1` never collides with a dying read operand.
             let is_tied = (inst.fl & RAF_TIED) != 0 && inst.nwr >= 1 && inst.nrd >= 1;
             let is_ec = (inst.fl & RAF_EARLY_CLOB) != 0;
             for k in 0..inst.nrd as usize {
@@ -1219,7 +1202,6 @@ fn build_intervals(
             }
         }
 
-        // Close live-in ranges at block entry `2*lo`.
         for t in 0..touched.len() {
             let r = touched[t];
             let ce = ce_s[r as usize];
@@ -1230,9 +1212,8 @@ fn build_intervals(
         }
         touched.truncate(0);
 
-        // Protect physical registers explicitly written before a call/ret whose `clob` consumes them
-        // (e.g. >4 ABI call args or return values before `MI_RET`). Skip entirely when no physical
-        // register is defined in this block or neither a call nor a block exit exists.
+        // Keep physical registers live across explicit pre-call/pre-return setup defs up to their
+        // consuming call clobber or block exit (e.g. >4 ABI call args or return values before `ret`).
         let is_exit_blk = blk.succ0 == NO_REG && blk.succ1 == NO_REG && (!has_ex_tbl || f.extra_succ_len[b] == 0);
         if (has_call || is_exit_blk) && (bd_s[base] & PHYS_MASK) != 0 {
             for p in 0..64 {
@@ -1270,8 +1251,6 @@ fn build_intervals(
         }
     }
 
-    // 4. Bucket-scatter backward into flat `seg_pool` with on-the-fly coalescing, then finish any
-    // remaining unsorted multi-segment slices.
     let raw_s = raw_segs.as_slice();
     let nraw = raw_s.len();
     let counts = cur_end.as_mut_slice();
@@ -1345,7 +1324,6 @@ const fn add_hint(v: &mut DynVreg, phys: u8, w: u32) {
             return;
         }
     }
-    // Replace smallest hint if incoming weight is higher.
     let mut min_i: usize = 0;
     for i in 1usize..4usize {
         if v.hint_w[i] < v.hint_w[min_i] {
@@ -1408,7 +1386,6 @@ fn heap_pop(heap: &mut Vector<HeapItem>) u32 {
     return top;
 }
 
-// Binary search for first `PhysSeg` in sorted `segs` with `end > pos`.
 const fn phys_lower_bound(segs: &Vector<PhysSeg>, pos: u32) usize {
     let mut lo: usize = 0;
     let mut hi: usize = segs.len();
@@ -1542,7 +1519,6 @@ fn phys_assign(
     if r.len == 0 {
         return;
     }
-    // Fast path: append when all new segments start at or after the existing tail.
     let old_n = dst.len();
     let first_start = pool[r.off as usize].start;
     if old_n == 0 || dst[old_n - 1].end <= first_start {
@@ -1578,7 +1554,6 @@ fn phys_assign(
         dst[lo] = PhysSeg { start: s.start, end: s.end, vreg: vid };
         return;
     }
-    // In-place backward merge for multi-segment ranges (zero temporary heap allocations).
     let add = r.len as usize;
     let new_n = old_n + add;
     dst.reserve(new_n);
@@ -1616,10 +1591,9 @@ fn phys_remove(phys_segs: &mut Vector<Vector<PhysSeg>>, p: u8, vid: u32) {
 const WEIGHT_LOCAL: u64 = 0xFFFFFFFFFFFFFFFFu64;
 const WEIGHT_MAX: u64 = 0xFFFFFFFFFFFFFFFEu64;
 
+// Logarithmic length damping prevents heavily-used function-wide values from being evicted by
+// short two-use values while still prioritizing tight hot loops over long sparse spans.
 const fn compute_weight(raw_cost: u64, total_len: u32) u64 {
-    // Logarithmic length damping prevents function-wide heavily-used values (e.g. `self`, `b`,
-    // switch parameters) from being starved/evicted by short 2-use temps while still preferring
-    // tight hot loops over long low-use spans.
     let lg: u64 = if total_len <= 1 {
         0u64
     } else {
@@ -1702,8 +1676,6 @@ const fn range_has_free_reg(
     return false;
 }
 
-// Check if `r` has at least one candidate reg in `allowed` that is free of fixed conflicts
-// and either immediately free or evictable by `v_weight`.
 fn range_can_allocate(
     pool: &Vector<Segment>,
     fixed_ranges: &Vector<Range>,
@@ -1745,8 +1717,6 @@ fn range_can_allocate(
     return false;
 }
 
-// Try Step B active eviction for `vid` across candidate mask `evict_mask`.
-// Returns chosen physical register (0..31) or `PHYS_NONE`.
 fn try_evict(
     pool: &Vector<Segment>,
     fixed_ranges: &Vector<Range>,
@@ -1774,7 +1744,6 @@ fn try_evict(
         }
         phys_collect_conflicts(pool, &phys_segs[p as usize], v.range, v.min_pos, v.max_pos, confs);
         if confs.len() == 0 {
-            // Free register (should have been caught in Step A, handle cleanly).
             return p;
         }
         let mut ok = true;
@@ -1823,7 +1792,6 @@ fn try_evict(
         return PHYS_NONE;
     }
 
-    // Evict all conflicting vregs on `best_p` and push them back onto the priority queue.
     for k in 0..best_confs.len() {
         let cid = best_confs[k];
         phys_remove(phys_segs, best_p, cid);
@@ -1837,7 +1805,6 @@ fn try_evict(
     return best_p;
 }
 
-// Lazily build CSR predecessor lists & jump-table flags on the first Step C.2 loop split.
 @noinline
 fn build_split_cfg(
     f: &RaFunc,
@@ -1911,7 +1878,6 @@ fn build_split_cfg(
     }
 }
 
-// Stage 4b (post-allocation spill-to-register promotion) + Stage 5 (spill-slot coloring & layout).
 @noinline
 fn promote_and_color_spills(
     f: &RaFunc,
@@ -2086,7 +2052,6 @@ fn promote_and_color_spills(
         }
     }
 
-    // Stage 5: Spill-Slot Coloring & Layout (16B FP slots packed first, then 8B GP slots).
     vspill_color.resize_default(n_vspills);
     let mut fp_order = Vector::<SpillOrder>::new();
     let mut gp_order = Vector::<SpillOrder>::new();
@@ -2161,7 +2126,6 @@ fn promote_and_color_spills(
     out.spill_bytes = cur_off;
 }
 
-// Stage 4: Two-Address Tied Operand Enforcement (`RAF_TIED`).
 @noinline
 fn enforce_tied_ops(
     f: &RaFunc,
@@ -2349,9 +2313,6 @@ fn new_prefix_scratch() PrefixScratch {
     };
 }
 
-// Step C.2b (outlined so `solve` stays compact and I-cache-hot): dominated multi-block prefix
-// split for a single-def vreg defined outside loops (`blocks[def_blk].loop_depth == 0`).
-// Returns `(did_prefix_split, all_covered)`.
 @noinline
 fn try_prefix_split(
     f: &RaFunc,
@@ -2663,6 +2624,9 @@ fn try_prefix_split(
     return (true, false);
 }
 
+/// Allocate physical registers and spill slots for `f` under `cfg`, writing operand mappings and
+/// phase-ordered edits (`EDIT_STORE_BEFORE` < `RELOAD`/`REMAT`/`COPY` < `STORE`) into `out`.
+/// Rewrites `f`'s coalesced operands in place; returns true on success.
 pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
     out.clear();
     let ni = f.insts.len();
@@ -2674,7 +2638,6 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
         return false;
     }
 
-    // Build effective block list (fallback to single block if caller left `blocks` empty).
     let mut blocks = Vector::<RaBlock>::new();
     if f.blocks.len() > 0 {
         blocks.reserve(f.blocks.len());
@@ -2701,8 +2664,6 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
         }
     }
 
-    // Flat CSR predecessor lists & jump-table target flags for loop-region live-range splitting
-    // (built lazily on the first Step C.2 loop split so non-splitting functions pay zero cost).
     let mut pred_at = Vector::<u32>::new();
     let mut preds = Vector::<u32>::new();
     let mut has_jtbl_pred = Vector::<bool>::new();
@@ -2730,13 +2691,11 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
     let mut best_loop_segs = Vector::<Segment>::new();
     let mut pref_sc = new_prefix_scratch();
 
-    // Stage 1: Exact instruction-index backward CFG liveness & live intervals.
     let mut seg_pool = Vector::<Segment>::new();
     let mut reg_ranges = Vector::<Range>::new();
     let empty_skip = Vector::<bool>::new();
     build_intervals(f, &blocks, &empty_skip, &mut seg_pool, &mut reg_ranges);
 
-    // Count defs and identify single defining instruction per original vreg.
     let mut def_count = Vector::<u32>::new();
     let mut single_def = Vector::<u32>::new();
     def_count.resize_default(nv);
@@ -2783,7 +2742,6 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
         }
     }
 
-    // Stage 2: Two-address & copy coalescing + physical-register hinting.
     let has_no_csr = f.vreg_no_csr.len() == nv;
     let fp_base = cfg_fp_base(cfg);
     let has_no_upper = fp_base == 16 && f.vreg_no_upper.len() == nv && (cfg.fp_alloc & 0xFFFF00000000u64) != 0;
@@ -2845,7 +2803,6 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
         },
     );
 
-    // 2a. Vreg-to-Vreg coalescing for `RAF_COPY` and `RAF_TIED` in descending frequency/depth order.
     for ci in 0..cands.len() {
         let cand = cands[ci];
         let i = cand.inst as usize;
@@ -2880,7 +2837,6 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
         if has_vsize && f.vreg_size[vd as usize] != f.vreg_size[vs as usize] {
             continue;
         }
-        // Preserve `vreg_remat` invariant.
         let rd_remat = vreg_remat_cur[vd as usize];
         let rs_remat = vreg_remat_cur[vs as usize];
         if rd_remat {
@@ -2894,7 +2850,6 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
         if ranges_overlap(&seg_pool, vreg_range[vd as usize], vreg_range[vs as usize]) {
             continue;
         }
-        // Merge intervals and union-find sets deterministically.
         let root = if rs_remat {
             vs
         } else if vd < vs {
@@ -2930,7 +2885,6 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
         out.coalesced += 1;
     }
 
-    // Build dynamic vreg table (`0..nv` correspond to original vreg ids; only canonical roots are active).
     let mut vregs = Vector::<DynVreg>::new();
     vregs.reserve(nv + 32);
     for v in 0..nv {
@@ -2948,7 +2902,6 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
         vregs.push(dv);
     }
 
-    // Record operand occurrences and accumulate raw spill cost & physreg hints onto canonical vregs.
     let entry_freq0: u32 = if blocks.len() > 0 && blocks[0].freq > 0 {
         blocks[0].freq
     } else {
@@ -3001,14 +2954,12 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
                 let idx = occs.len() as u32;
                 occs.push(Occ { inst: i as u32, is_wr: true, op_idx: k as u8, next: vregs[c].occ_head });
                 vregs[c].occ_head = idx;
-                // Rematerializing deletes the original def, so only real values pay spill-store cost on write.
                 if !vregs[c].is_remat {
                     vregs[c].raw_cost = vregs[c].raw_cost.saturating_add(ref_cost);
                 }
             }
         }
 
-        // 2b. Vreg-to-Physreg hinting from `RAF_COPY` and `RAF_TIED`.
         if (inst.fl & (RAF_COPY | RAF_TIED)) != 0 && inst.nwr >= 1 && inst.nrd >= 1 {
             let dst = inst.wr[0];
             let src = inst.rd[0];
@@ -3033,7 +2984,6 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
         }
     }
 
-    // Compute fixed-point integer spill weights and populate deterministic max-heap.
     let mut heap = Vector::<HeapItem>::new();
     heap.reserve(nv);
     let mut hinted_mask: u64 = 0;
@@ -3061,7 +3011,6 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
         heap_push(&mut heap, &vregs, v as u32);
     }
 
-    // Stage 3: Priority-Queue RAGreedy Allocation.
     let mut phys_segs = Vector::<Vector<PhysSeg>>::new();
     phys_segs.reserve(64);
     for _p in 0..64 {
@@ -3087,7 +3036,6 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
     };
     let remat_csr_thresh: u64 = (entry_freq as u64 * 8u64).max(cfg.csr_cost);
 
-    // Bound iterations generously to guard against any unexpected cycle.
     let max_ra_steps: usize = (nv + ni + 64) * 32;
     let mut ra_steps: usize = 0;
 
@@ -3111,10 +3059,8 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
             v.raw_cost > cfg.csr_cost as u64
         };
 
-        // --- Step A: Direct Assignment ---
         let mut chosen: u8 = PHYS_NONE;
 
-        // A.1: Preferred hints ordered by descending weight, tie-break lowest physreg.
         let mut h_order: [usize; 4] = [0, 1, 2, 3];
         for a in 0..4 {
             for b in a + 1..4 {
@@ -3155,9 +3101,6 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
             }
         }
 
-        // A.2: Free caller-saved register: prefer unhinted regs first so short-lived loop temps
-        // do not steal incoming argument / return registers hinted by longer-lived vregs, rotating
-        // within equal-encoding-cost tiers to preserve ILP / pairing.
         if chosen == PHYS_NONE {
             let rr = if v.is_fp {
                 rr_fp
@@ -3214,7 +3157,6 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
             }
         }
 
-        // A.3: Free already-used CSR.
         if chosen == PHYS_NONE {
             let mut m = callee & used_csr;
             while m != 0 {
@@ -3227,7 +3169,6 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
             }
         }
 
-        // A.4: Unused CSR (only if `raw_cost > cfg.csr_cost` for normal vregs).
         if chosen == PHYS_NONE && !v.is_split_local && csr_allowed {
             let mut m = callee & ~used_csr;
             while m != 0 {
@@ -3248,7 +3189,6 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
             continue;
         }
 
-        // --- Step B: Active Eviction ---
         let primary_evict_mask = if v.is_split_local {
             caller | callee & used_csr
         } else if csr_allowed {
@@ -3269,7 +3209,6 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
             &mut out.evictions,
         );
 
-        // Fallback for `is_split_local`: open a free unused CSR or evict in full `pool` before failing.
         if chosen == PHYS_NONE && v.is_split_local {
             let mut m = callee & ~used_csr;
             while m != 0 {
@@ -3304,11 +3243,9 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
             continue;
         }
 
-        // Step B.2 (CSR relocation before spill): if `v` was only blocked from unused CSRs because
-        // `!csr_allowed` AND spilling `v` would force an unused CSR open anyway (every reg in
-        // `caller | (callee & used_csr)` is busy at `v`'s def), relocate a single conflicting
-        // high-cost caller-saved vreg (`cv.raw_cost > cfg.csr_cost`) into a free unused CSR `c`
-        // and assign `v` to `p`. Zero extra CSRs, zero spill.
+        // CSR relocation before spill: if `v` is blocked only by `!csr_allowed` and every non-CSR
+        // register is busy at `v`'s def, move one conflicting high-cost caller-saved vreg to a free
+        // unused CSR so `v` takes its slot with zero spill and no extra CSR beyond spilling.
         if chosen == PHYS_NONE && !v.is_split_local && !v.is_remat && !csr_allowed && (callee & ~used_csr) != 0 && v.def_inst != NO_REG {
             let def_slot = v.def_inst * 2 + 1;
             let mut def_blocked = true;
@@ -3374,7 +3311,6 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
             }
         }
 
-        // Tiny local vregs cannot split, remat, or spill further.
         if v.is_split_local {
             return false;
         }
@@ -3612,7 +3548,6 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
         if cfg.allow_split && v.split_count < 3 && !v.is_remat && (!v.has_coalesced || !v.is_fp) && v.def_inst != NO_REG {
             let def_i = v.def_inst;
             let def_blk = inst_blk[def_i as usize];
-            // Collect all occurrences of `vid`.
             tmp_occ_ids.truncate(0);
             let mut cur_o = v.occ_head;
             while cur_o != NO_REG {
@@ -3637,7 +3572,6 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
 
             let mut did_split = false;
 
-            // C.1: Intra-block split around a call/clobber boundary strictly inside `(def_i, max_use_i]`.
             if v.split_count == 0 && all_in_def_blk && n_uses >= 1 && max_use_i > def_i {
                 let mut split_call: u32 = NO_REG;
                 for ci in def_i + 1..max_use_i {
@@ -3777,19 +3711,12 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
                 }
             }
 
-            // C.1b: Loop-region / cold-call split: keep a loop-invariant vreg that is blocked from caller-saved
-            // registers by a clobbering call in a caller-saved register across a single-entry natural loop `L`
-            // (with 0..2 cold clobbering calls inside `L`), reloading once at each outside entry edge into `H`
-            // and once after each clobbering call in `L`.
             if !did_split && !all_in_def_blk && n_uses >= 1 && has_any_loop {
-                // Caller-saved registers that a tick thunk (`R10|R11` only on GP) does NOT clobber.
                 let call_clob_check = if v.is_fp {
                     caller
                 } else {
                     caller & ~(1u64 << 10 | 1u64 << 11)
                 };
-                // Only loop-split if `v` actually crosses a clobbering call (otherwise all caller-saved
-                // registers were already tried for `v` and splitting would only trigger an eviction cascade).
                 let mut crosses_clob_call = false;
                 if call_clob_check != 0 {
                     for s_i in 0..v.range.len as usize {
@@ -3827,10 +3754,6 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
                 best_loop_reloads.truncate(0);
                 best_loop_segs.truncate(0);
 
-                // Candidate headers: loop blocks `h > 0` with `h != def_blk` and `!has_jtbl_pred[h]`
-                // that have at least one outside pred (lower depth) and one backedge pred (same/deeper depth).
-                // When `!crosses_clob_call`, only accept loops that have an immediately free register
-                // (`range_has_free_reg`) so we hoist spill loads out of secondary loops without evictions.
                 if check_pool != 0 && !split_cfg_built {
                     build_split_cfg(f, &blocks, &mut pred_at, &mut preds, &mut has_jtbl_pred, &mut loop_in);
                     split_cfg_built = true;
@@ -3863,7 +3786,6 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
                     if !has_in || !has_out {
                         continue;
                     }
-                    // Build natural loop `L` via backward BFS from inside preds of `h`, staying at depth >= hd.
                     loop_blks.truncate(0);
                     loop_q.truncate(0);
                     loop_in[h] = true;
@@ -3906,8 +3828,6 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
                         }
                     }
                     if !bad_loop && loop_blks.len() <= 64 {
-                        // Collect unique outside predecessors of `h` and verify clean reload points + liveness.
-                        // `loop_out_preds` stores the exact reload instruction index `term` for each outside pred.
                         loop_out_preds.truncate(0);
                         if !range_contains_slot(&seg_pool, v.range, blocks[h].lo * 2) {
                             bad_loop = true;
@@ -3958,7 +3878,6 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
                             loop_out_preds.push(term);
                         }
                         if !bad_loop && loop_out_preds.len() >= 1 && loop_out_preds.len() <= 4 {
-                            // Count read occurrences inside `L` and verify no clobbering call reads `v`.
                             let mut l_uses: u32 = 0;
                             let mut l_rc: u64 = 0;
                             let mut l_score: u64 = 0;
@@ -3985,7 +3904,6 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
                                 }
                             }
                             if l_uses >= 1 && l_score > best_lscore {
-                                // Build candidate segments (punching holes at clobbering calls inside `L`) and reload points.
                                 loop_reloads.truncate(0);
                                 let seg_save = seg_pool.len();
                                 for pi in 0..loop_out_preds.len() {
@@ -4025,7 +3943,6 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
                                             bad_loop = true;
                                             break;
                                         }
-                                        // Reject if the clobbering call itself reads `v`.
                                         for oi in 0..tmp_occ_ids.len() {
                                             if occs[tmp_occ_ids[oi] as usize].inst == ci {
                                                 bad_loop = true;
@@ -4035,9 +3952,6 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
                                         if bad_loop {
                                             break;
                                         }
-                                        // Punch hole starting after the last pre-call arg copy reading `v` (or before all
-                                        // contiguous pre-call fixed-phys arg setup writes) so `v_hot` never interferes
-                                        // with `%rcx/%rdx/%r8/%r9/%rsi/%rdi` call args.
                                         let mut call_start_pos = ci * 2;
                                         let mut scan = ci;
                                         let mut last_read_end: u32 = 0;
@@ -4076,7 +3990,6 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
                                         } else {
                                             pending_reload = NO_REG;
                                         }
-                                        // Advance `ri` past any adjacent clobbering calls or fixed-phys return-value copies.
                                         let mut ri = ci + 1;
                                         while ri < blk.hi {
                                             let rinst = f.insts[ri as usize];
@@ -4102,7 +4015,6 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
                                                 ri += 1;
                                                 continue;
                                             }
-                                            // Stop immediately if `ri` reads `v`.
                                             let mut reads_v = false;
                                             for oi in 0..tmp_occ_ids.len() {
                                                 if occs[tmp_occ_ids[oi] as usize].inst == ri {
@@ -4144,7 +4056,6 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
                                         seg_pool.push(Segment { start: seg_s, end: blk.hi * 2 });
                                     }
                                 }
-                                // Profitable if call-free loop OR hot uses beat cold call reload cost.
                                 let profitable = !bad_loop && (n_clob_calls == 0 || max_use_freq > max_call_freq || l_uses >= 2);
                                 if profitable && seg_pool.len() > seg_save {
                                     let raw_r = Range { off: seg_save as u32, len: (seg_pool.len() - seg_save) as u32 };
@@ -4289,7 +4200,6 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
                 }
             }
 
-            // C.2: Multi-block hot-block split (isolate hottest call-free block with >= 2 uses).
             if !did_split && !all_in_def_blk && n_uses >= 2 {
                 let mut best_blk: u32 = NO_REG;
                 let mut best_score: u64 = 0;
@@ -4301,7 +4211,6 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
                     caller | callee & used_csr
                 };
 
-                // Collect unique candidate blocks from read occurrences.
                 tmp_insts.truncate(0);
                 for oi in 0..tmp_occ_ids.len() {
                     let o = occs[tmp_occ_ids[oi] as usize];
@@ -4471,7 +4380,6 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
                 }
             }
 
-            // C.2b: Outlined dominated multi-block prefix split.
             let mut did_prefix_split = false;
             if !did_split && !all_in_def_blk && n_uses >= 1 && blocks[def_blk as usize].loop_depth == 0 {
                 if !split_cfg_built {
@@ -4511,10 +4419,6 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
                 }
             }
 
-            // C.3: Def-block call-free prefix split right before spilling: keep `v` in a free
-            // caller-saved or already-used CSR from `def_i` through its last call-free read in
-            // `def_blk`, storing once to `vspill` right after `def_i`, and spill only the
-            // remaining post-call / other-block reads in Step E.
             if !did_split && !did_prefix_split && !all_in_def_blk && n_uses >= 1 {
                 let dblk = blocks[def_blk as usize];
                 let mut first_call: u32 = dblk.hi;
@@ -4635,7 +4539,6 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
         // --- Step D: Rematerialization (never allocate a spill slot) ---
         if cfg.allow_remat && v.is_remat {
             vregs[vid as usize].rematted = true;
-            // Delete the original pure defining instruction if safe.
             if v.def_inst != NO_REG {
                 let di = v.def_inst as usize;
                 let dinst = f.insts[di];
@@ -4643,7 +4546,6 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
                     is_deleted_copy[di] = true;
                 }
             }
-            // Collect unique read instructions in ascending order.
             tmp_insts.truncate(0);
             tmp_occ_ids.truncate(0);
             let mut cur_o = v.occ_head;
@@ -4710,7 +4612,6 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
             continue;
         }
 
-        // --- Step E: Spill with Memory-Operand Folding + Tiny Local Reload/Store Vregs ---
         vregs[vid as usize].spilled = true;
         let vspill = if v.vspill_id != NO_REG {
             v.vspill_id
@@ -4759,7 +4660,6 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
                 }
             }
 
-            // Fold eligible read operand into `[rsp + slot]`.
             let mut folded_k: i8 = -1;
             if cfg.allow_fold && inst.fold_idx >= 0 {
                 let fk = inst.fold_idx as u8;
@@ -4890,7 +4790,6 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
                     } else {
                         0
                     };
-                    // Hint tied or copy spilled def toward `rd[0]`'s register to avoid unnecessary copies/collisions.
                     if (inst.fl & (RAF_TIED | RAF_COPY)) != 0 && (wr_mask & 1u8) != 0 && inst.nrd >= 1 {
                         let r0 = inst.rd[0];
                         if r0 < VREG_BASE {
@@ -4911,7 +4810,6 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
         }
     }
 
-    // Stage 4b + Stage 5: Post-allocation spill promotion & spill-slot coloring (only when spills exist).
     let mut vspill_color = Vector::<u32>::new();
     if vspill_range.len() > 0 {
         promote_and_color_spills(
@@ -4934,7 +4832,6 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
         );
     }
 
-    // Populate `out.inst_rd` and `out.inst_wr` and materialize edits.
     out.inst_rd.reserve(ni);
     out.inst_wr.reserve(ni);
     for i in 0..ni {
@@ -5148,7 +5045,6 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
         }
     }
 
-    // Delete physical-register-hinted `RAF_COPY` instructions whose src and dst landed in the same reg.
     for i in 0..ni {
         let inst = f.insts[i];
         if (inst.fl & RAF_DEAD) != 0 || is_deleted_copy[i] || inst_has_edit[i] {
@@ -5181,12 +5077,10 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
         }
     }
 
-    // Stage 4: Two-Address Tied Operand Enforcement (`RAF_TIED`).
     if !enforce_tied_ops(f, cfg, out, &is_deleted_copy, &seg_pool, &reg_ranges, &phys_segs, &mut used_csr) {
         return false;
     }
 
-    // Compute exact `used_regs` and `used_csr`.
     let mut all_used: u64 = 0;
     let mut written_regs: u64 = 0;
     for i in 0..ni {
@@ -5223,7 +5117,6 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
     out.used_regs = all_used;
     out.used_csr = written_regs & (cfg.gp_callee | cfg.fp_callee);
 
-    // Stage 6: Deterministic edit sorting & canonical operand rewrite on `f`.
     sort_edits(&mut out.edits);
 
     for i in 0..ni {
@@ -5249,7 +5142,6 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
     return true;
 }
 
-// Abstract value tag for forward CFG semantic verification.
 const VAL_UNVISITED: u32 = 0xFFFFFFFD;
 const VAL_EMPTY: u32 = 0xFFFFFFFE;
 const VAL_CONFLICT: u32 = 0xFFFFFFFF;
@@ -5271,6 +5163,8 @@ pub(package) fn verify(f: &RaFunc, res: &RaResult, cfg: &RaConfig) bool {
     return verify_code(f, res, cfg) == 0;
 }
 
+/// Verify spill-slot alignment/non-overlap, edit ordering, operand register validity, and forward
+/// CFG value-tracking soundness of `res` against `f` and `cfg`. Returns `0` on pass or an error code.
 pub(package) fn verify_code(f: &RaFunc, res: &RaResult, cfg: &RaConfig) u32 {
     let ni = f.insts.len();
     if ni == 0 {
@@ -5288,7 +5182,6 @@ pub(package) fn verify_code(f: &RaFunc, res: &RaResult, cfg: &RaConfig) u32 {
         return 3;
     }
 
-    // 1. Verify spill slot layout & non-overlap.
     let nslots = res.num_slots as usize;
     if res.slot_size.len() != nslots || res.slot_off.len() != nslots {
         return 4;
@@ -5314,7 +5207,6 @@ pub(package) fn verify_code(f: &RaFunc, res: &RaResult, cfg: &RaConfig) u32 {
         }
     }
 
-    // 2. Verify edit ordering, bounds, and index edits by instruction.
     let mut is_del = Vector::<bool>::new();
     is_del.resize_default(ni);
     let mut fold_slot = Vector::<[u32; 4]>::new();
@@ -5449,7 +5341,6 @@ pub(package) fn verify_code(f: &RaFunc, res: &RaResult, cfg: &RaConfig) u32 {
                         return 42;
                     }
                 } else {
-                    // Fixed physical read must match `orig` unless rewritten by a tied `EDIT_COPY` on `k == 0`.
                     if p != orig as u8 && !((inst.fl & RAF_TIED) != 0 && k == 0) {
                         return 25;
                     }
@@ -5528,7 +5419,6 @@ pub(package) fn verify_code(f: &RaFunc, res: &RaResult, cfg: &RaConfig) u32 {
                 }
             }
         }
-        // Distinct operands read or written simultaneously must occupy distinct registers.
         for k1 in 0..inst.nwr as usize {
             for k2 in k1 + 1..inst.nwr as usize {
                 if inst.wr[k1] != NO_REG && inst.wr[k2] != NO_REG && inst.wr[k1] != inst.wr[k2] {
@@ -5551,7 +5441,6 @@ pub(package) fn verify_code(f: &RaFunc, res: &RaResult, cfg: &RaConfig) u32 {
         }
     }
 
-    // 4. Build effective CFG blocks and run forward lattice-height-2 value-tracking verification.
     let mut blocks = Vector::<RaBlock>::new();
     if f.blocks.len() > 0 {
         blocks.reserve(f.blocks.len());
@@ -5609,7 +5498,6 @@ pub(package) fn verify_code(f: &RaFunc, res: &RaResult, cfg: &RaConfig) u32 {
                 let elo = edit_lo[i] as usize;
                 let ehi = edit_hi[i] as usize;
 
-                // Apply phase-0/1 edits before instruction `i` (`EDIT_STORE_BEFORE` strictly before `RELOAD/REMAT/COPY`).
                 for ei in elo..ehi {
                     let e = res.edits[ei];
                     if edit_phase(e.kind) > 1 {
@@ -5627,7 +5515,6 @@ pub(package) fn verify_code(f: &RaFunc, res: &RaResult, cfg: &RaConfig) u32 {
                 }
 
                 if is_del[i] {
-                    // Deleted physreg-hinted copy transfers value identity in-place.
                     if (inst.fl & RAF_COPY) != 0 && inst.nwr >= 1 && inst.nrd >= 1 {
                         let wp = res.inst_wr[i][0];
                         if wp < VREG_BASE as u8 && inst.wr[0] != inst.rd[0] {
@@ -5637,7 +5524,6 @@ pub(package) fn verify_code(f: &RaFunc, res: &RaResult, cfg: &RaConfig) u32 {
                     continue;
                 }
 
-                // Apply `clob` and `wr` (checking reads happens in the final pass once fixpoint stabilizes).
                 let mut cm = inst.clob & PHYS_MASK;
                 while cm != 0 {
                     let p = cm.trailing_zeros();
@@ -5657,7 +5543,6 @@ pub(package) fn verify_code(f: &RaFunc, res: &RaResult, cfg: &RaConfig) u32 {
                     fwm &= fwm - 1;
                 }
 
-                // Apply phase-2 edits (`EDIT_STORE`) after instruction `i`.
                 for ei in elo..ehi {
                     let e = res.edits[ei];
                     if e.kind == EDIT_STORE {
@@ -5666,7 +5551,6 @@ pub(package) fn verify_code(f: &RaFunc, res: &RaResult, cfg: &RaConfig) u32 {
                 }
             }
 
-            // Propagate to successors (including any jump-table `extra_succs`).
             let succs: [u32; 2] = [blk.succ0, blk.succ1];
             for si in 0..2 {
                 let s = succs[si] as usize;
@@ -5714,7 +5598,6 @@ pub(package) fn verify_code(f: &RaFunc, res: &RaResult, cfg: &RaConfig) u32 {
         }
     }
 
-    // Final verification pass at fixpoint: check every read operand and every deleted physreg copy.
     for b in 0..nb {
         if !blk_visited[b] {
             continue;
@@ -5782,7 +5665,6 @@ pub(package) fn verify_code(f: &RaFunc, res: &RaResult, cfg: &RaConfig) u32 {
                 continue;
             }
 
-            // Verify every read operand holds the exact expected value!
             for k in 0..inst.nrd as usize {
                 let orig = inst.rd[k];
                 if orig == NO_REG {

@@ -1,17 +1,13 @@
-// The AAPCS64 calling convention over LIR signatures, with Apple's variant (`apple`): stack arguments
-// packed at their natural alignment (an aggregate's size still rounds up to 8 bytes, a homogeneous float
-// aggregate's does not), an i128 or 16-byte-aligned aggregate starting at an odd x register, every
-// variadic argument on the stack in 8-byte slots, the caller extending arguments narrower than 32 bits.
-// A vector is an 8- or 16-byte vector register's value when the C side passes vectors in registers, else
-// the array of its lanes C declares (`Package.vec_regs`). A location says where each part of a value
-// travels; the code generator moves the bytes.
+// AAPCS64 calling-convention classifier over LIR signatures, with Apple Darwin (`apple`) and
+// Super-C wide-aggregate (`sc_ret`) variants. Writes register parts, stack slots, or by-ref
+// locations into `CallLayout`; code generators perform the byte moves. Under `apple`, variadic
+// arguments pass on the stack in 8-byte slots, scalars pack at natural alignment, and 16-byte
+// aligned aggregates may start at an odd `x` register.
 import lir::ir as *;
 import codegen::abi as *;
 import ast::ast as ast;
 
-/// The layout of signature `sig` of body `b` (`ptr`-byte pointers) under the Apple variant when `apple`;
-/// `vregs` is the package's `vec_regs`. When `sc_ret` is true, Super-C's own convention passes and returns
-/// 17 to 32 byte non-HFA aggregates in up to 4 GP registers (`x0..x7` for args, `x0..x3` for results).
+/// Classify `sig` of `b` into `out`; `vregs` is `Package.vec_regs`. When `sc_ret` is true on non-variadic calls, 17–32 byte non-HFA aggregates pass in `x0..x7` and return in `x0..x3`.
 pub(package) fn classify(b: &Body, sig: u32, ptr: u32, apple: bool, vregs: u32, sc_ret: bool, out: &mut CallLayout) {
     out.locs.truncate(0);
     out.parts.truncate(0);
@@ -37,8 +33,7 @@ pub(package) fn classify(b: &Body, sig: u32, ptr: u32, apple: bool, vregs: u32, 
         let mut loc = none();
         loc.p0 = out.parts.len() as u32;
         if variadic && apple {
-            // Every variadic argument on the stack in 8-byte slots; non-HFA/HVA values above 16 bytes
-            // (both aggregates and >16B SIMD vectors) pass by reference.
+            // Apple AAPCS64 places every variadic arg on the stack in 8-byte slots; non-HFA/HVA values over 16 bytes pass by reference.
             let (size, al) = size_align(b, pt, ptr);
             let hom = if (pt & AGG) != 0 {
                 homogeneous(b, pt & ~AGG, ptr)
@@ -69,7 +64,6 @@ pub(package) fn classify(b: &Body, sig: u32, ptr: u32, apple: bool, vregs: u32, 
         out.named_vr = nsrn as u8;
     }
     out.stack_bytes = align_up(nsaa, 16);
-    // The result.
     let rt = b.pool[sig as usize + 2];
     let mut r = none();
     r.p0 = out.parts.len() as u32;
@@ -79,10 +73,10 @@ pub(package) fn classify(b: &Body, sig: u32, ptr: u32, apple: bool, vregs: u32, 
         let mut a: u32 = 0;
         place(b, rt, ptr, apple, vregs, wide, &mut g, &mut s, &mut a, &mut r, &mut out.parts);
         if r.kind != L_REG {
+            // Caller passes indirect return address in `x8`.
             out.parts.truncate(r.p0 as usize);
             r = none();
             r.p0 = out.parts.len() as u32;
-            // Too large for registers: the caller passes the memory in x8.
             r.kind = L_SRET;
         }
         r.ext = 0;
@@ -90,8 +84,7 @@ pub(package) fn classify(b: &Body, sig: u32, ptr: u32, apple: bool, vregs: u32, 
     out.ret = r;
 }
 
-/// Whether signature `sig` of body `b` returns an aggregate in registers under Super-C's own convention
-/// (`sc_ret`) where standard AAPCS64 returns it through memory (`x8`).
+/// Return true when `sc_ret` returns `sig`'s aggregate in registers where standard AAPCS64 uses `x8` sret.
 pub(package) const fn sc_ret_differs(b: &Body, sig: u32, ptr: u32) bool {
     if (b.pool[sig as usize + 1] & SIG_VARIADIC) != 0 {
         return false;
@@ -104,8 +97,7 @@ pub(package) const fn sc_ret_differs(b: &Body, sig: u32, ptr: u32) bool {
     return size > 16 && size <= 32 && homogeneous(b, rt & ~AGG, ptr) == T_NONE;
 }
 
-/// Whether signature `sig` of body `b` passes any 17 to 32 byte non-HFA aggregate argument in GP registers
-/// under Super-C's own convention where standard AAPCS64 passes it by reference.
+/// Return the homogeneous float/vector element type for `pt`, or `T_NONE` if not an HFA/HVA.
 pub(package) const fn hom_elem(b: &Body, pt: u32, ptr: u32, size: u32, lanes_c: bool) u8 {
     let t = pt as u8;
     if (pt & AGG) != 0 {
@@ -166,15 +158,12 @@ const fn sc_arg_differs(b: &Body, sig: u32, ptr: u32, apple: bool, vregs: u32) b
     return false;
 }
 
-/// Whether signature `sig` of body `b` differs from standard AAPCS64 under Super-C's own convention (in
-/// either result or arguments).
+/// Return true when Super-C's wide-aggregate convention differs from standard AAPCS64 in any parameter or return of `sig`.
 pub(package) const fn sc_differs(b: &Body, sig: u32, ptr: u32, apple: bool, vregs: u32) bool {
     return sc_ret_differs(b, sig, ptr) || sc_arg_differs(b, sig, ptr, apple, vregs);
 }
 
-/// How a variadic argument of machine type `t` passes under the standard convention, which places it
-/// as a fixed one: in vector registers (`vr`) or integer ones, `n` registers holding `es` bytes of the
-/// value each, or a pointer to a copy in one integer register (`byref`).
+/// Classify a standard-AAPCS64 variadic argument of type `t` into `(is_vec, nregs, elem_bytes, by_ref)`.
 pub(package) fn va_place(b: &Body, t: u8, ptr: u32, vregs: u32) (bool, u32, u32, bool) {
     let mut g: u32 = 0;
     let mut s: u32 = 0;
@@ -190,7 +179,6 @@ pub(package) fn va_place(b: &Body, t: u8, ptr: u32, vregs: u32) (bool, u32, u32,
     return (p.v, loc.n, es, false);
 }
 
-// Place one fixed argument (or the result) of signature type `pt`.
 fn place(
     b: &Body,
     pt: u32,
@@ -206,10 +194,8 @@ fn place(
 ) {
     let (size, al) = size_align(b, pt, ptr);
     let t = pt as u8;
-    // A vector C holds as an array of its lanes passes as that aggregate.
     let lanes_c = (pt & AGG) == 0 && is_vec(t) && vregs == 0;
     let agg = (pt & AGG) != 0 || lanes_c;
-    // A homogeneous aggregate: one float or vector register per element.
     let hom = hom_elem(b, pt, ptr, size, lanes_c);
     if hom != T_NONE {
         let es = type_bytes(hom, ptr);
@@ -224,7 +210,6 @@ fn place(
             return;
         }
         *nsrn = 8;
-        // On the stack at the element's alignment; Apple packs it, AAPCS64 rounds it to 8 bytes.
         let a = if apple {
             type_align(hom, ptr)
         } else if al > 8 {
@@ -244,7 +229,6 @@ fn place(
         return;
     }
     if sc_wide && (pt & AGG) != 0 && size > 16 && size <= 32 {
-        // Super-C's own convention passes and returns 17..32-byte non-HFA aggregates in up to 4 GP regs.
         let n = (size + 7) / 8;
         let g0 = *ngrn + (al == 16 && !apple && (*ngrn & 1) != 0) as u32;
         if g0 + n <= 8 {
@@ -263,7 +247,6 @@ fn place(
         }
     }
     if size > 16 {
-        // By reference: a pointer to a copy, as an integer argument.
         if *ngrn < 8 {
             loc.kind = L_REF_REG;
             loc.n = 1;
@@ -277,7 +260,6 @@ fn place(
         }
         return;
     }
-    // Integers and small aggregates in x registers, 8 bytes each.
     let n = (size + 7) / 8;
     if al == 16 && !apple && (*ngrn & 1) != 0 {
         *ngrn += 1;
@@ -300,7 +282,6 @@ fn place(
         return;
     }
     *ngrn = 8;
-    // A scalar packs at its own size under Apple; an aggregate rounds up to 8 bytes.
     let a = ast::pick((agg || !apple) && al < 8, 8, al);
     *nsaa = align_up(*nsaa, a);
     loc.kind = L_STACK;

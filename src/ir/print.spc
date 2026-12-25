@@ -1,8 +1,8 @@
-// Deterministic Core IR debug printer: a stable text form for the IR expected-output tests.
+// Deterministic Core IR text printer for expected-output tests and diagnostics.
+// Consumes a `CoreBody` and produces a stable text representation using raw `TypeId`s and dense IDs.
 import ast::ast as *;
 import ir::core as ir;
 
-// The printed name of check intrinsic `c`.
 const fn check_name(c: u8) str<'static> {
     if c == ir::IN_BOUNDS {
         return "bounds";
@@ -50,7 +50,8 @@ fn p_place(out: &mut String, b: &ir::CoreBody, pl: ir::PlaceId) {
 
 fn p_operand(out: &mut String, b: &ir::CoreBody, op: ir::OperandId) {
     if op == ir::IR_NONE {
-        out.push_str("_"); // an aggregate member a designated literal leaves zero
+        // Omitted aggregate member left zero-initialized by a designated literal.
+        out.push_str("_");
         return;
     }
     let o = b.operand(op);
@@ -140,7 +141,6 @@ fn p_rvalue(out: &mut String, b: &ir::CoreBody, rid: ir::RvalueId) {
         }
         out.push_str("]");
         if r.kind == ir::RV_SIMD && ir::simd_op(r.c).rule == ir::SR_INDEX && r.item.node != ir::IR_NONE {
-            // The index list.
             out.push_str("[");
             for i in 0..b.simd_aux[r.item.node as usize] {
                 if i != 0 {
@@ -196,7 +196,7 @@ fn p_rvalue(out: &mut String, b: &ir::CoreBody, rid: ir::RvalueId) {
     }
 }
 
-/// Render `b` into a stable text block (types as raw TypeIds; ids are dense and deterministic).
+/// Format `b` as a deterministic debug dump using raw `TypeId`s and dense local/block IDs.
 pub(package) fn print_body(b: &ir::CoreBody) String {
     let mut out = String::new();
     out.push_str("body m");

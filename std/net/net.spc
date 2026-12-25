@@ -1,65 +1,47 @@
-// Task-aware TCP and UDP. Import with `import std::net;`.
-//
-//     let l = net::TcpListener::bind("127.0.0.1", 0).unwrap();
-//     let port = l.port();
-//     launch fn() {
-//         switch l.accept() {
-//             Ok(s) => { let n = s.read(buf); },     // parks; the worker serves other tasks
-//             Err(e) => { report(e.kind()); },
-//         };
-//     };
-//
-// Every operation that would block parks the calling coroutine on the reactor instead: `accept` waits for
-// the listener to be readable, `read`/`write` for the connection. From a plain thread the same calls block
-// that thread, so the API reads the same either way.
-//
-// Sockets are non-blocking underneath and reach the operating system through `std::platform::socket`, so
-// nothing here encodes a platform layout. Addresses resolve to IPv4 or IPv6, whichever the name gives.
-//
-// Anything that can fail returns `Result<T, IoError>`, so `?` propagates it and the caller can say WHICH
-// failure it was rather than only that there was one.
-//
-// Every platform, like the reactor: on Windows over its select() backend.
-
+// Task-aware non-blocking TCP and UDP sockets (`TcpListener`, `TcpStream`, `UdpSocket`).
+// Blocking operations park the calling coroutine on the runtime reactor and block normally
+// on plain OS threads. Resolves IPv4 or IPv6 hosts through `std::platform::socket` and closes
+// descriptors automatically on drop.
 import std::platform::socket;
 import std::parallel::io as io;
 
-// A wait that ended without readiness: its deadline passed, it was cancelled, the reactor is stopping, or the
-// descriptor cannot be watched. None of these is an error number, so the code is 0.
+// Reactor wait failure without an OS errno (deadline, cancellation, or shutdown).
 const fn wait_failed(op: IoOp) IoError {
     return IoError::new(IoErrorKind::Other, op);
 }
 
-/// A listening socket. Dropping it closes the descriptor.
+/// Listening TCP socket that closes its descriptor on drop.
 @no_const
 pub struct TcpListener {
-    pub fd: i32,
+    pub fd: i32, /// underlying OS socket descriptor (`-1` after close)
 }
 
-/// One connection. Dropping it closes the descriptor.
+/// Connected TCP stream that closes its descriptor on drop.
 @no_const
 pub struct TcpStream {
-    pub fd: i32,
+    pub fd: i32, /// underlying OS socket descriptor (`-1` after close)
 }
 
-// Both are a bare descriptor, so they move between tasks freely.
+// Safety: each handle exclusively owns its bare OS socket descriptor.
 unsafe extend TcpListener as Send {}
 
 unsafe extend TcpStream as Send {}
 
 extend TcpListener {
-    /// Bind and listen on `host:port`; `port` 0 lets the OS choose one (ask `port()` which it picked).
-    /// An error if the address cannot be bound.
+    /// Bind and listen on `host:port` (`port == 0` requests an ephemeral OS port).
+    ///
+    /// Errors: returns `IoError` if address resolution, binding, or listening fails.
     pub fn bind(host: str, port: i32) Result<TcpListener, IoError> {
         let fd = socket::tcp_listen(host, port, 128)?;
         return Ok(TcpListener { fd: fd });
     }
-    /// The port bound: the one to connect to after binding port 0.
+    /// Return the bound local port, or `-1` if the query fails.
     pub fn port(self: &TcpListener) i32 {
         return socket::local_port(self.fd).unwrap_or(-1);
     }
-    /// Accept one connection, parking until there is one. An error when the accept fails or the wait ends
-    /// without a connection (the task was cancelled, or the reactor is stopping).
+    /// Accept one incoming connection, parking until a peer connects.
+    ///
+    /// Errors: returns `IoError` on OS accept failure, task cancellation, or reactor shutdown.
     pub fn accept(self: &TcpListener) Result<TcpStream, IoError> {
         let fd = io::accept(self.fd, 0);
         if fd >= 0 {
@@ -67,8 +49,9 @@ extend TcpListener {
         }
         return Err(wait_failed(IoOp::Accept));
     }
-    /// Accept one connection, giving up after `deadline` (a `time::deadline_in` value). An error on
-    /// timeout or failure; a timeout carries code 0.
+    /// Accept one incoming connection before monotonic `deadline` (from `std::time::deadline_in`).
+    ///
+    /// Errors: returns `IoError` on timeout (code `0`), OS failure, cancellation, or shutdown.
     pub fn accept_until(self: &TcpListener, deadline: u64) Result<TcpStream, IoError> {
         let fd = io::accept(self.fd, deadline);
         if fd >= 0 {
@@ -88,12 +71,12 @@ extend TcpListener as Free {
 }
 
 extend TcpStream {
-    /// Connect to `host:port`, parking until the connection resolves. An error if it fails.
+    /// Connect to `host:port`, parking until the non-blocking handshake completes.
+    ///
+    /// Errors: returns `IoError` if connection setup, reactor wait, or `SO_ERROR` fails.
     pub fn connect(host: str, port: i32) Result<TcpStream, IoError> {
         let fd = socket::tcp_connect(host, port)?;
-        // A non-blocking connect finishes asynchronously: the socket becomes writable, and only then does
-        // it say whether it connected, and the failure is in SO_ERROR, not errno. A wait that ends without
-        // writability leaves the connect unresolved, so it is a failure, never a connection.
+        // Non-blocking connect reports completion via writability and status via SO_ERROR.
         if !io::wait_writable(fd) {
             let _ = io::close(fd);
             return Err(wait_failed(IoOp::Connect));
@@ -104,22 +87,26 @@ extend TcpStream {
         }
         return Ok(TcpStream { fd: fd });
     }
-    /// Read into `buf`, parking until there is something to read. `0` means the peer closed; negative is a
-    /// real error.
+    /// Read bytes into `buf`, parking until data arrives.
+    ///
+    /// Errors: returns `0` on peer EOF and a negative value on read error.
     pub fn read(self: &TcpStream, buf: []mut u8) isize {
         return io::read(self.fd, buf);
     }
-    /// Write all of `buf`, parking whenever the socket is full. Returns the bytes written, negative on a
-    /// real error.
+    /// Write all bytes of `buf`, parking while the send buffer is full.
+    ///
+    /// Errors: returns total bytes written, or a negative value on write error.
     pub fn write(self: &TcpStream, buf: []u8) isize {
         return io::write(self.fd, buf);
     }
-    /// Zero-copy send of all of `buf` (`IORING_OP_SEND_ZC` on Linux 6.0+ `io_uring`, falling back to
-    /// `write` elsewhere). Parks until the kernel finishes referencing `buf`.
+    /// Send all bytes of `buf` via zero-copy I/O (`IORING_OP_SEND_ZC` on Linux 6.0+, else `write`).
+    ///
+    /// Note: parks until the kernel releases its references to `buf`.
+    /// Errors: returns total bytes sent, or a negative value on error.
     pub fn send_zc(self: &TcpStream, buf: []u8) isize {
         return io::send_zc(self.fd, buf);
     }
-    /// Close the connection early. Dropping the stream does the same.
+    /// Close the connection descriptor immediately (idempotent; also run on drop).
     pub fn close(self: &mut TcpStream) {
         if self.fd >= 0 {
             let _ = io::close(self.fd);
@@ -134,26 +121,31 @@ extend TcpStream as Free {
     }
 }
 
-/// A UDP socket. Datagrams, so there is no connection to accept or close, only a bound port that sends
-/// and receives. Dropping it closes the descriptor.
+/// Bound UDP datagram socket that closes its descriptor on drop.
 @no_const
 pub struct UdpSocket {
-    pub fd: i32,
+    pub fd: i32, /// underlying OS socket descriptor (`-1` after close)
 }
 
+// Safety: exclusively owns its bare OS socket descriptor.
 unsafe extend UdpSocket as Send {}
 
 extend UdpSocket {
-    /// Bind to `host:port`; port 0 lets the OS choose (ask `port()` which).
+    /// Bind a UDP socket to `host:port` (`port == 0` requests an ephemeral OS port).
+    ///
+    /// Errors: returns `IoError` if address resolution or binding fails.
     pub fn bind(host: str, port: i32) Result<UdpSocket, IoError> {
         let fd = socket::udp_bind(host, port)?;
         return Ok(UdpSocket { fd: fd });
     }
-    /// The port bound.
+    /// Return the bound local port, or `-1` if the query fails.
     pub fn port(self: &UdpSocket) i32 {
         return socket::local_port(self.fd).unwrap_or(-1);
     }
-    /// Send one datagram, parking if the send buffer is full. The destination is resolved per call.
+    /// Send one datagram to `host:port`, parking if the socket send buffer is full.
+    ///
+    /// Note: resolves `host` on every call.
+    /// Errors: returns `IoError` on send failure, cancellation, or reactor shutdown.
     pub fn send_to(self: &UdpSocket, buf: []u8, host: str, port: i32) Result<usize, IoError> {
         loop {
             let r = socket::udp_send_to(self.fd, buf, host, port);
@@ -169,8 +161,9 @@ extend UdpSocket {
             }
         }
     }
-    /// Receive one datagram into `buf`, parking until one arrives. Returns how many bytes it held; anything
-    /// past `buf` is dropped, as datagrams are.
+    /// Receive one datagram into `buf`, parking until one arrives; excess bytes are truncated.
+    ///
+    /// Errors: returns `IoError` on receive failure, cancellation, or reactor shutdown.
     pub fn recv(self: &UdpSocket, buf: []mut u8) Result<usize, IoError> {
         loop {
             let r = socket::udp_recv(self.fd, buf);

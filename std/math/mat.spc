@@ -1,215 +1,408 @@
-// `Mat<T, C, R>`: C columns of R components, column-major with the layout of `[[T; R]; C]` (what a
-// graphics API takes as is). The operators and the matrix functions (`transpose`, `determinant`,
-// `inverse`, `outer_product`, `matrix_comp_mult`, `diagonal2x2` .. `diagonal4x4` and `adjugate`) use a
-// fixed operation order, documented where it changes the bits of the result. The aliases (`mat4`,
-// `dmat3x2`, `imat2`, `u8mat4x3`, ..) name the instances.
+// Column-major fixed-size matrices (`Mat<T, C, R>`) stored as `C` columns of `R` scalars (`[[T; R]; C]`).
+// Layout matches standard graphics API column-major buffers directly.
+// Operations (`transpose`, `determinant`, `inverse`, `outer_product`, `adjugate`) use deterministic
+// evaluation order; GLSL-style aliases (`mat4`, `dmat3x2`, `imat2`) name common instantiations.
 import std::math::scalar as *;
 import std::math::vec as *;
 
-/// C columns of R components; `c[i]` is column i.
+/// Column-major matrix of `C` columns by `R` rows (`c[i]` is column `i`).
+///
+/// ```superc
+/// # import std::math::all as *;
+/// # fn main() i32 {
+/// let m = mat2::new(1.0, 2.0, 3.0, 4.0);
+/// assert(determinant(m) == -2.0);
+/// let inv = inverse(m);
+/// let id = m * inv;
+/// assert(abs(id[0].x() - 1.0) < 1e-5 && abs(id[1].y() - 1.0) < 1e-5);
+/// # return 0;
+/// # }
+/// ```
 pub struct Mat<T: Scalar, const C: usize, const R: usize> {
+    /// Column vectors in column-major order (`c[col][row]`).
     pub c: [Vec<T, R>; C],
 }
 
+/// Column-major `2x2` matrix of `f32` (`Mat<f32, 2, 2>`).
 pub type mat2 = Mat<f32, 2, 2>;
+/// Column-major `3x3` matrix of `f32` (`Mat<f32, 3, 3>`).
 pub type mat3 = Mat<f32, 3, 3>;
+/// Column-major `4x4` matrix of `f32` (`Mat<f32, 4, 4>`).
 pub type mat4 = Mat<f32, 4, 4>;
+/// Column-major `2x2` matrix of `f32` (`Mat<f32, 2, 2>`).
 pub type mat2x2 = Mat<f32, 2, 2>;
+/// Column-major `2x3` matrix of `f32` (`Mat<f32, 2, 3>`).
 pub type mat2x3 = Mat<f32, 2, 3>;
+/// Column-major `2x4` matrix of `f32` (`Mat<f32, 2, 4>`).
 pub type mat2x4 = Mat<f32, 2, 4>;
+/// Column-major `3x2` matrix of `f32` (`Mat<f32, 3, 2>`).
 pub type mat3x2 = Mat<f32, 3, 2>;
+/// Column-major `3x3` matrix of `f32` (`Mat<f32, 3, 3>`).
 pub type mat3x3 = Mat<f32, 3, 3>;
+/// Column-major `3x4` matrix of `f32` (`Mat<f32, 3, 4>`).
 pub type mat3x4 = Mat<f32, 3, 4>;
+/// Column-major `4x2` matrix of `f32` (`Mat<f32, 4, 2>`).
 pub type mat4x2 = Mat<f32, 4, 2>;
+/// Column-major `4x3` matrix of `f32` (`Mat<f32, 4, 3>`).
 pub type mat4x3 = Mat<f32, 4, 3>;
+/// Column-major `4x4` matrix of `f32` (`Mat<f32, 4, 4>`).
 pub type mat4x4 = Mat<f32, 4, 4>;
+/// Column-major `2x2` matrix of `f32` (`Mat<f32, 2, 2>`).
 pub type fmat2 = Mat<f32, 2, 2>;
+/// Column-major `3x3` matrix of `f32` (`Mat<f32, 3, 3>`).
 pub type fmat3 = Mat<f32, 3, 3>;
+/// Column-major `4x4` matrix of `f32` (`Mat<f32, 4, 4>`).
 pub type fmat4 = Mat<f32, 4, 4>;
+/// Column-major `2x2` matrix of `f32` (`Mat<f32, 2, 2>`).
 pub type fmat2x2 = Mat<f32, 2, 2>;
+/// Column-major `2x3` matrix of `f32` (`Mat<f32, 2, 3>`).
 pub type fmat2x3 = Mat<f32, 2, 3>;
+/// Column-major `2x4` matrix of `f32` (`Mat<f32, 2, 4>`).
 pub type fmat2x4 = Mat<f32, 2, 4>;
+/// Column-major `3x2` matrix of `f32` (`Mat<f32, 3, 2>`).
 pub type fmat3x2 = Mat<f32, 3, 2>;
+/// Column-major `3x3` matrix of `f32` (`Mat<f32, 3, 3>`).
 pub type fmat3x3 = Mat<f32, 3, 3>;
+/// Column-major `3x4` matrix of `f32` (`Mat<f32, 3, 4>`).
 pub type fmat3x4 = Mat<f32, 3, 4>;
+/// Column-major `4x2` matrix of `f32` (`Mat<f32, 4, 2>`).
 pub type fmat4x2 = Mat<f32, 4, 2>;
+/// Column-major `4x3` matrix of `f32` (`Mat<f32, 4, 3>`).
 pub type fmat4x3 = Mat<f32, 4, 3>;
+/// Column-major `4x4` matrix of `f32` (`Mat<f32, 4, 4>`).
 pub type fmat4x4 = Mat<f32, 4, 4>;
+/// Column-major `2x2` matrix of `f32` (`Mat<f32, 2, 2>`).
 pub type f32mat2 = Mat<f32, 2, 2>;
+/// Column-major `3x3` matrix of `f32` (`Mat<f32, 3, 3>`).
 pub type f32mat3 = Mat<f32, 3, 3>;
+/// Column-major `4x4` matrix of `f32` (`Mat<f32, 4, 4>`).
 pub type f32mat4 = Mat<f32, 4, 4>;
+/// Column-major `2x2` matrix of `f32` (`Mat<f32, 2, 2>`).
 pub type f32mat2x2 = Mat<f32, 2, 2>;
+/// Column-major `2x3` matrix of `f32` (`Mat<f32, 2, 3>`).
 pub type f32mat2x3 = Mat<f32, 2, 3>;
+/// Column-major `2x4` matrix of `f32` (`Mat<f32, 2, 4>`).
 pub type f32mat2x4 = Mat<f32, 2, 4>;
+/// Column-major `3x2` matrix of `f32` (`Mat<f32, 3, 2>`).
 pub type f32mat3x2 = Mat<f32, 3, 2>;
+/// Column-major `3x3` matrix of `f32` (`Mat<f32, 3, 3>`).
 pub type f32mat3x3 = Mat<f32, 3, 3>;
+/// Column-major `3x4` matrix of `f32` (`Mat<f32, 3, 4>`).
 pub type f32mat3x4 = Mat<f32, 3, 4>;
+/// Column-major `4x2` matrix of `f32` (`Mat<f32, 4, 2>`).
 pub type f32mat4x2 = Mat<f32, 4, 2>;
+/// Column-major `4x3` matrix of `f32` (`Mat<f32, 4, 3>`).
 pub type f32mat4x3 = Mat<f32, 4, 3>;
+/// Column-major `4x4` matrix of `f32` (`Mat<f32, 4, 4>`).
 pub type f32mat4x4 = Mat<f32, 4, 4>;
+/// Column-major `2x2` matrix of `f64` (`Mat<f64, 2, 2>`).
 pub type dmat2 = Mat<f64, 2, 2>;
+/// Column-major `3x3` matrix of `f64` (`Mat<f64, 3, 3>`).
 pub type dmat3 = Mat<f64, 3, 3>;
+/// Column-major `4x4` matrix of `f64` (`Mat<f64, 4, 4>`).
 pub type dmat4 = Mat<f64, 4, 4>;
+/// Column-major `2x2` matrix of `f64` (`Mat<f64, 2, 2>`).
 pub type dmat2x2 = Mat<f64, 2, 2>;
+/// Column-major `2x3` matrix of `f64` (`Mat<f64, 2, 3>`).
 pub type dmat2x3 = Mat<f64, 2, 3>;
+/// Column-major `2x4` matrix of `f64` (`Mat<f64, 2, 4>`).
 pub type dmat2x4 = Mat<f64, 2, 4>;
+/// Column-major `3x2` matrix of `f64` (`Mat<f64, 3, 2>`).
 pub type dmat3x2 = Mat<f64, 3, 2>;
+/// Column-major `3x3` matrix of `f64` (`Mat<f64, 3, 3>`).
 pub type dmat3x3 = Mat<f64, 3, 3>;
+/// Column-major `3x4` matrix of `f64` (`Mat<f64, 3, 4>`).
 pub type dmat3x4 = Mat<f64, 3, 4>;
+/// Column-major `4x2` matrix of `f64` (`Mat<f64, 4, 2>`).
 pub type dmat4x2 = Mat<f64, 4, 2>;
+/// Column-major `4x3` matrix of `f64` (`Mat<f64, 4, 3>`).
 pub type dmat4x3 = Mat<f64, 4, 3>;
+/// Column-major `4x4` matrix of `f64` (`Mat<f64, 4, 4>`).
 pub type dmat4x4 = Mat<f64, 4, 4>;
+/// Column-major `2x2` matrix of `f64` (`Mat<f64, 2, 2>`).
 pub type f64mat2 = Mat<f64, 2, 2>;
+/// Column-major `3x3` matrix of `f64` (`Mat<f64, 3, 3>`).
 pub type f64mat3 = Mat<f64, 3, 3>;
+/// Column-major `4x4` matrix of `f64` (`Mat<f64, 4, 4>`).
 pub type f64mat4 = Mat<f64, 4, 4>;
+/// Column-major `2x2` matrix of `f64` (`Mat<f64, 2, 2>`).
 pub type f64mat2x2 = Mat<f64, 2, 2>;
+/// Column-major `2x3` matrix of `f64` (`Mat<f64, 2, 3>`).
 pub type f64mat2x3 = Mat<f64, 2, 3>;
+/// Column-major `2x4` matrix of `f64` (`Mat<f64, 2, 4>`).
 pub type f64mat2x4 = Mat<f64, 2, 4>;
+/// Column-major `3x2` matrix of `f64` (`Mat<f64, 3, 2>`).
 pub type f64mat3x2 = Mat<f64, 3, 2>;
+/// Column-major `3x3` matrix of `f64` (`Mat<f64, 3, 3>`).
 pub type f64mat3x3 = Mat<f64, 3, 3>;
+/// Column-major `3x4` matrix of `f64` (`Mat<f64, 3, 4>`).
 pub type f64mat3x4 = Mat<f64, 3, 4>;
+/// Column-major `4x2` matrix of `f64` (`Mat<f64, 4, 2>`).
 pub type f64mat4x2 = Mat<f64, 4, 2>;
+/// Column-major `4x3` matrix of `f64` (`Mat<f64, 4, 3>`).
 pub type f64mat4x3 = Mat<f64, 4, 3>;
+/// Column-major `4x4` matrix of `f64` (`Mat<f64, 4, 4>`).
 pub type f64mat4x4 = Mat<f64, 4, 4>;
+/// Column-major `2x2` matrix of `i32` (`Mat<i32, 2, 2>`).
 pub type imat2 = Mat<i32, 2, 2>;
+/// Column-major `3x3` matrix of `i32` (`Mat<i32, 3, 3>`).
 pub type imat3 = Mat<i32, 3, 3>;
+/// Column-major `4x4` matrix of `i32` (`Mat<i32, 4, 4>`).
 pub type imat4 = Mat<i32, 4, 4>;
+/// Column-major `2x2` matrix of `i32` (`Mat<i32, 2, 2>`).
 pub type imat2x2 = Mat<i32, 2, 2>;
+/// Column-major `2x3` matrix of `i32` (`Mat<i32, 2, 3>`).
 pub type imat2x3 = Mat<i32, 2, 3>;
+/// Column-major `2x4` matrix of `i32` (`Mat<i32, 2, 4>`).
 pub type imat2x4 = Mat<i32, 2, 4>;
+/// Column-major `3x2` matrix of `i32` (`Mat<i32, 3, 2>`).
 pub type imat3x2 = Mat<i32, 3, 2>;
+/// Column-major `3x3` matrix of `i32` (`Mat<i32, 3, 3>`).
 pub type imat3x3 = Mat<i32, 3, 3>;
+/// Column-major `3x4` matrix of `i32` (`Mat<i32, 3, 4>`).
 pub type imat3x4 = Mat<i32, 3, 4>;
+/// Column-major `4x2` matrix of `i32` (`Mat<i32, 4, 2>`).
 pub type imat4x2 = Mat<i32, 4, 2>;
+/// Column-major `4x3` matrix of `i32` (`Mat<i32, 4, 3>`).
 pub type imat4x3 = Mat<i32, 4, 3>;
+/// Column-major `4x4` matrix of `i32` (`Mat<i32, 4, 4>`).
 pub type imat4x4 = Mat<i32, 4, 4>;
+/// Column-major `2x2` matrix of `i8` (`Mat<i8, 2, 2>`).
 pub type i8mat2 = Mat<i8, 2, 2>;
+/// Column-major `3x3` matrix of `i8` (`Mat<i8, 3, 3>`).
 pub type i8mat3 = Mat<i8, 3, 3>;
+/// Column-major `4x4` matrix of `i8` (`Mat<i8, 4, 4>`).
 pub type i8mat4 = Mat<i8, 4, 4>;
+/// Column-major `2x2` matrix of `i8` (`Mat<i8, 2, 2>`).
 pub type i8mat2x2 = Mat<i8, 2, 2>;
+/// Column-major `2x3` matrix of `i8` (`Mat<i8, 2, 3>`).
 pub type i8mat2x3 = Mat<i8, 2, 3>;
+/// Column-major `2x4` matrix of `i8` (`Mat<i8, 2, 4>`).
 pub type i8mat2x4 = Mat<i8, 2, 4>;
+/// Column-major `3x2` matrix of `i8` (`Mat<i8, 3, 2>`).
 pub type i8mat3x2 = Mat<i8, 3, 2>;
+/// Column-major `3x3` matrix of `i8` (`Mat<i8, 3, 3>`).
 pub type i8mat3x3 = Mat<i8, 3, 3>;
+/// Column-major `3x4` matrix of `i8` (`Mat<i8, 3, 4>`).
 pub type i8mat3x4 = Mat<i8, 3, 4>;
+/// Column-major `4x2` matrix of `i8` (`Mat<i8, 4, 2>`).
 pub type i8mat4x2 = Mat<i8, 4, 2>;
+/// Column-major `4x3` matrix of `i8` (`Mat<i8, 4, 3>`).
 pub type i8mat4x3 = Mat<i8, 4, 3>;
+/// Column-major `4x4` matrix of `i8` (`Mat<i8, 4, 4>`).
 pub type i8mat4x4 = Mat<i8, 4, 4>;
+/// Column-major `2x2` matrix of `i16` (`Mat<i16, 2, 2>`).
 pub type i16mat2 = Mat<i16, 2, 2>;
+/// Column-major `3x3` matrix of `i16` (`Mat<i16, 3, 3>`).
 pub type i16mat3 = Mat<i16, 3, 3>;
+/// Column-major `4x4` matrix of `i16` (`Mat<i16, 4, 4>`).
 pub type i16mat4 = Mat<i16, 4, 4>;
+/// Column-major `2x2` matrix of `i16` (`Mat<i16, 2, 2>`).
 pub type i16mat2x2 = Mat<i16, 2, 2>;
+/// Column-major `2x3` matrix of `i16` (`Mat<i16, 2, 3>`).
 pub type i16mat2x3 = Mat<i16, 2, 3>;
+/// Column-major `2x4` matrix of `i16` (`Mat<i16, 2, 4>`).
 pub type i16mat2x4 = Mat<i16, 2, 4>;
+/// Column-major `3x2` matrix of `i16` (`Mat<i16, 3, 2>`).
 pub type i16mat3x2 = Mat<i16, 3, 2>;
+/// Column-major `3x3` matrix of `i16` (`Mat<i16, 3, 3>`).
 pub type i16mat3x3 = Mat<i16, 3, 3>;
+/// Column-major `3x4` matrix of `i16` (`Mat<i16, 3, 4>`).
 pub type i16mat3x4 = Mat<i16, 3, 4>;
+/// Column-major `4x2` matrix of `i16` (`Mat<i16, 4, 2>`).
 pub type i16mat4x2 = Mat<i16, 4, 2>;
+/// Column-major `4x3` matrix of `i16` (`Mat<i16, 4, 3>`).
 pub type i16mat4x3 = Mat<i16, 4, 3>;
+/// Column-major `4x4` matrix of `i16` (`Mat<i16, 4, 4>`).
 pub type i16mat4x4 = Mat<i16, 4, 4>;
+/// Column-major `2x2` matrix of `i32` (`Mat<i32, 2, 2>`).
 pub type i32mat2 = Mat<i32, 2, 2>;
+/// Column-major `3x3` matrix of `i32` (`Mat<i32, 3, 3>`).
 pub type i32mat3 = Mat<i32, 3, 3>;
+/// Column-major `4x4` matrix of `i32` (`Mat<i32, 4, 4>`).
 pub type i32mat4 = Mat<i32, 4, 4>;
+/// Column-major `2x2` matrix of `i32` (`Mat<i32, 2, 2>`).
 pub type i32mat2x2 = Mat<i32, 2, 2>;
+/// Column-major `2x3` matrix of `i32` (`Mat<i32, 2, 3>`).
 pub type i32mat2x3 = Mat<i32, 2, 3>;
+/// Column-major `2x4` matrix of `i32` (`Mat<i32, 2, 4>`).
 pub type i32mat2x4 = Mat<i32, 2, 4>;
+/// Column-major `3x2` matrix of `i32` (`Mat<i32, 3, 2>`).
 pub type i32mat3x2 = Mat<i32, 3, 2>;
+/// Column-major `3x3` matrix of `i32` (`Mat<i32, 3, 3>`).
 pub type i32mat3x3 = Mat<i32, 3, 3>;
+/// Column-major `3x4` matrix of `i32` (`Mat<i32, 3, 4>`).
 pub type i32mat3x4 = Mat<i32, 3, 4>;
+/// Column-major `4x2` matrix of `i32` (`Mat<i32, 4, 2>`).
 pub type i32mat4x2 = Mat<i32, 4, 2>;
+/// Column-major `4x3` matrix of `i32` (`Mat<i32, 4, 3>`).
 pub type i32mat4x3 = Mat<i32, 4, 3>;
+/// Column-major `4x4` matrix of `i32` (`Mat<i32, 4, 4>`).
 pub type i32mat4x4 = Mat<i32, 4, 4>;
+/// Column-major `2x2` matrix of `i64` (`Mat<i64, 2, 2>`).
 pub type i64mat2 = Mat<i64, 2, 2>;
+/// Column-major `3x3` matrix of `i64` (`Mat<i64, 3, 3>`).
 pub type i64mat3 = Mat<i64, 3, 3>;
+/// Column-major `4x4` matrix of `i64` (`Mat<i64, 4, 4>`).
 pub type i64mat4 = Mat<i64, 4, 4>;
+/// Column-major `2x2` matrix of `i64` (`Mat<i64, 2, 2>`).
 pub type i64mat2x2 = Mat<i64, 2, 2>;
+/// Column-major `2x3` matrix of `i64` (`Mat<i64, 2, 3>`).
 pub type i64mat2x3 = Mat<i64, 2, 3>;
+/// Column-major `2x4` matrix of `i64` (`Mat<i64, 2, 4>`).
 pub type i64mat2x4 = Mat<i64, 2, 4>;
+/// Column-major `3x2` matrix of `i64` (`Mat<i64, 3, 2>`).
 pub type i64mat3x2 = Mat<i64, 3, 2>;
+/// Column-major `3x3` matrix of `i64` (`Mat<i64, 3, 3>`).
 pub type i64mat3x3 = Mat<i64, 3, 3>;
+/// Column-major `3x4` matrix of `i64` (`Mat<i64, 3, 4>`).
 pub type i64mat3x4 = Mat<i64, 3, 4>;
+/// Column-major `4x2` matrix of `i64` (`Mat<i64, 4, 2>`).
 pub type i64mat4x2 = Mat<i64, 4, 2>;
+/// Column-major `4x3` matrix of `i64` (`Mat<i64, 4, 3>`).
 pub type i64mat4x3 = Mat<i64, 4, 3>;
+/// Column-major `4x4` matrix of `i64` (`Mat<i64, 4, 4>`).
 pub type i64mat4x4 = Mat<i64, 4, 4>;
+/// Column-major `2x2` matrix of `u32` (`Mat<u32, 2, 2>`).
 pub type umat2 = Mat<u32, 2, 2>;
+/// Column-major `3x3` matrix of `u32` (`Mat<u32, 3, 3>`).
 pub type umat3 = Mat<u32, 3, 3>;
+/// Column-major `4x4` matrix of `u32` (`Mat<u32, 4, 4>`).
 pub type umat4 = Mat<u32, 4, 4>;
+/// Column-major `2x2` matrix of `u32` (`Mat<u32, 2, 2>`).
 pub type umat2x2 = Mat<u32, 2, 2>;
+/// Column-major `2x3` matrix of `u32` (`Mat<u32, 2, 3>`).
 pub type umat2x3 = Mat<u32, 2, 3>;
+/// Column-major `2x4` matrix of `u32` (`Mat<u32, 2, 4>`).
 pub type umat2x4 = Mat<u32, 2, 4>;
+/// Column-major `3x2` matrix of `u32` (`Mat<u32, 3, 2>`).
 pub type umat3x2 = Mat<u32, 3, 2>;
+/// Column-major `3x3` matrix of `u32` (`Mat<u32, 3, 3>`).
 pub type umat3x3 = Mat<u32, 3, 3>;
+/// Column-major `3x4` matrix of `u32` (`Mat<u32, 3, 4>`).
 pub type umat3x4 = Mat<u32, 3, 4>;
+/// Column-major `4x2` matrix of `u32` (`Mat<u32, 4, 2>`).
 pub type umat4x2 = Mat<u32, 4, 2>;
+/// Column-major `4x3` matrix of `u32` (`Mat<u32, 4, 3>`).
 pub type umat4x3 = Mat<u32, 4, 3>;
+/// Column-major `4x4` matrix of `u32` (`Mat<u32, 4, 4>`).
 pub type umat4x4 = Mat<u32, 4, 4>;
+/// Column-major `2x2` matrix of `u8` (`Mat<u8, 2, 2>`).
 pub type u8mat2 = Mat<u8, 2, 2>;
+/// Column-major `3x3` matrix of `u8` (`Mat<u8, 3, 3>`).
 pub type u8mat3 = Mat<u8, 3, 3>;
+/// Column-major `4x4` matrix of `u8` (`Mat<u8, 4, 4>`).
 pub type u8mat4 = Mat<u8, 4, 4>;
+/// Column-major `2x2` matrix of `u8` (`Mat<u8, 2, 2>`).
 pub type u8mat2x2 = Mat<u8, 2, 2>;
+/// Column-major `2x3` matrix of `u8` (`Mat<u8, 2, 3>`).
 pub type u8mat2x3 = Mat<u8, 2, 3>;
+/// Column-major `2x4` matrix of `u8` (`Mat<u8, 2, 4>`).
 pub type u8mat2x4 = Mat<u8, 2, 4>;
+/// Column-major `3x2` matrix of `u8` (`Mat<u8, 3, 2>`).
 pub type u8mat3x2 = Mat<u8, 3, 2>;
+/// Column-major `3x3` matrix of `u8` (`Mat<u8, 3, 3>`).
 pub type u8mat3x3 = Mat<u8, 3, 3>;
+/// Column-major `3x4` matrix of `u8` (`Mat<u8, 3, 4>`).
 pub type u8mat3x4 = Mat<u8, 3, 4>;
+/// Column-major `4x2` matrix of `u8` (`Mat<u8, 4, 2>`).
 pub type u8mat4x2 = Mat<u8, 4, 2>;
+/// Column-major `4x3` matrix of `u8` (`Mat<u8, 4, 3>`).
 pub type u8mat4x3 = Mat<u8, 4, 3>;
+/// Column-major `4x4` matrix of `u8` (`Mat<u8, 4, 4>`).
 pub type u8mat4x4 = Mat<u8, 4, 4>;
+/// Column-major `2x2` matrix of `u16` (`Mat<u16, 2, 2>`).
 pub type u16mat2 = Mat<u16, 2, 2>;
+/// Column-major `3x3` matrix of `u16` (`Mat<u16, 3, 3>`).
 pub type u16mat3 = Mat<u16, 3, 3>;
+/// Column-major `4x4` matrix of `u16` (`Mat<u16, 4, 4>`).
 pub type u16mat4 = Mat<u16, 4, 4>;
+/// Column-major `2x2` matrix of `u16` (`Mat<u16, 2, 2>`).
 pub type u16mat2x2 = Mat<u16, 2, 2>;
+/// Column-major `2x3` matrix of `u16` (`Mat<u16, 2, 3>`).
 pub type u16mat2x3 = Mat<u16, 2, 3>;
+/// Column-major `2x4` matrix of `u16` (`Mat<u16, 2, 4>`).
 pub type u16mat2x4 = Mat<u16, 2, 4>;
+/// Column-major `3x2` matrix of `u16` (`Mat<u16, 3, 2>`).
 pub type u16mat3x2 = Mat<u16, 3, 2>;
+/// Column-major `3x3` matrix of `u16` (`Mat<u16, 3, 3>`).
 pub type u16mat3x3 = Mat<u16, 3, 3>;
+/// Column-major `3x4` matrix of `u16` (`Mat<u16, 3, 4>`).
 pub type u16mat3x4 = Mat<u16, 3, 4>;
+/// Column-major `4x2` matrix of `u16` (`Mat<u16, 4, 2>`).
 pub type u16mat4x2 = Mat<u16, 4, 2>;
+/// Column-major `4x3` matrix of `u16` (`Mat<u16, 4, 3>`).
 pub type u16mat4x3 = Mat<u16, 4, 3>;
+/// Column-major `4x4` matrix of `u16` (`Mat<u16, 4, 4>`).
 pub type u16mat4x4 = Mat<u16, 4, 4>;
+/// Column-major `2x2` matrix of `u32` (`Mat<u32, 2, 2>`).
 pub type u32mat2 = Mat<u32, 2, 2>;
+/// Column-major `3x3` matrix of `u32` (`Mat<u32, 3, 3>`).
 pub type u32mat3 = Mat<u32, 3, 3>;
+/// Column-major `4x4` matrix of `u32` (`Mat<u32, 4, 4>`).
 pub type u32mat4 = Mat<u32, 4, 4>;
+/// Column-major `2x2` matrix of `u32` (`Mat<u32, 2, 2>`).
 pub type u32mat2x2 = Mat<u32, 2, 2>;
+/// Column-major `2x3` matrix of `u32` (`Mat<u32, 2, 3>`).
 pub type u32mat2x3 = Mat<u32, 2, 3>;
+/// Column-major `2x4` matrix of `u32` (`Mat<u32, 2, 4>`).
 pub type u32mat2x4 = Mat<u32, 2, 4>;
+/// Column-major `3x2` matrix of `u32` (`Mat<u32, 3, 2>`).
 pub type u32mat3x2 = Mat<u32, 3, 2>;
+/// Column-major `3x3` matrix of `u32` (`Mat<u32, 3, 3>`).
 pub type u32mat3x3 = Mat<u32, 3, 3>;
+/// Column-major `3x4` matrix of `u32` (`Mat<u32, 3, 4>`).
 pub type u32mat3x4 = Mat<u32, 3, 4>;
+/// Column-major `4x2` matrix of `u32` (`Mat<u32, 4, 2>`).
 pub type u32mat4x2 = Mat<u32, 4, 2>;
+/// Column-major `4x3` matrix of `u32` (`Mat<u32, 4, 3>`).
 pub type u32mat4x3 = Mat<u32, 4, 3>;
+/// Column-major `4x4` matrix of `u32` (`Mat<u32, 4, 4>`).
 pub type u32mat4x4 = Mat<u32, 4, 4>;
+/// Column-major `2x2` matrix of `u64` (`Mat<u64, 2, 2>`).
 pub type u64mat2 = Mat<u64, 2, 2>;
+/// Column-major `3x3` matrix of `u64` (`Mat<u64, 3, 3>`).
 pub type u64mat3 = Mat<u64, 3, 3>;
+/// Column-major `4x4` matrix of `u64` (`Mat<u64, 4, 4>`).
 pub type u64mat4 = Mat<u64, 4, 4>;
+/// Column-major `2x2` matrix of `u64` (`Mat<u64, 2, 2>`).
 pub type u64mat2x2 = Mat<u64, 2, 2>;
+/// Column-major `2x3` matrix of `u64` (`Mat<u64, 2, 3>`).
 pub type u64mat2x3 = Mat<u64, 2, 3>;
+/// Column-major `2x4` matrix of `u64` (`Mat<u64, 2, 4>`).
 pub type u64mat2x4 = Mat<u64, 2, 4>;
+/// Column-major `3x2` matrix of `u64` (`Mat<u64, 3, 2>`).
 pub type u64mat3x2 = Mat<u64, 3, 2>;
+/// Column-major `3x3` matrix of `u64` (`Mat<u64, 3, 3>`).
 pub type u64mat3x3 = Mat<u64, 3, 3>;
+/// Column-major `3x4` matrix of `u64` (`Mat<u64, 3, 4>`).
 pub type u64mat3x4 = Mat<u64, 3, 4>;
+/// Column-major `4x2` matrix of `u64` (`Mat<u64, 4, 2>`).
 pub type u64mat4x2 = Mat<u64, 4, 2>;
+/// Column-major `4x3` matrix of `u64` (`Mat<u64, 4, 3>`).
 pub type u64mat4x3 = Mat<u64, 4, 3>;
+/// Column-major `4x4` matrix of `u64` (`Mat<u64, 4, 4>`).
 pub type u64mat4x4 = Mat<u64, 4, 4>;
 
 extend<T: Scalar, const C: usize, const R: usize> Mat<T, C, R> {
-    /// The number of columns.
+    /// Number of columns (`C`).
     pub const LEN: usize = C;
 
+    /// Constructs a matrix from column array `c`.
     pub const fn from_cols(c: [Vec<T, R>; C]) Mat<T, C, R>
         ensures |r| forall i in 0..C { forall j in 0..R { r.c[i].e[j] == c[i].e[j] } }
         panics if false
     {
         return Mat::<T, C, R> { c: c };
     }
-    /// Every element zero.
+    /// Returns the zero matrix.
     pub const fn zero() Mat<T, C, R>
         ensures |r| forall i in 0..C { forall j in 0..R { r.c[i].e[j] == T::zero() } }
         panics if false
     {
         return Mat::<T, C, R> { c: [Vec::<T, R>::zero(); C] };
     }
-    /// `s` on the main diagonal, zero elsewhere.
+    /// Returns a matrix with `s` on the main diagonal and `0` elsewhere.
     pub const fn diagonal(s: T) Mat<T, C, R>
         ensures |r| forall i in 0..C {
             forall j in 0..R {
@@ -241,7 +434,7 @@ extend<T: Scalar, const C: usize, const R: usize> Mat<T, C, R> {
         }
         return m;
     }
-    /// One on the main diagonal, zero elsewhere.
+    /// Returns the identity matrix (`1` on the main diagonal, `0` elsewhere).
     pub const fn identity() Mat<T, C, R>
         ensures |r| forall i in 0..C {
             forall j in 0..R {
@@ -256,8 +449,9 @@ extend<T: Scalar, const C: usize, const R: usize> Mat<T, C, R> {
     {
         return Mat::<T, C, R>::diagonal(T::one());
     }
-    /// The elements both shapes have from `m`, the others from the identity. Exception: a 4x4 from a
-    /// 4x2 takes only the first two columns of `m`; columns 2 and 3 stay those of the identity.
+    /// Copies overlapping entries from `m` and fills remaining entries from the identity matrix.
+    ///
+    /// Note: converting a 4x2 matrix into a 4x4 copies only the first two columns of `m`.
     pub const fn from_mat<const C2: usize, const R2: usize>(m: Mat<T, C2, R2>) Mat<T, C, R>
         panics if false
     {
@@ -276,7 +470,7 @@ extend<T: Scalar, const C: usize, const R: usize> Mat<T, C, R> {
         }
         return r;
     }
-    /// Each element converted to `U` with `as`, once from the exact value.
+    /// Casts every element to scalar type `U` via `Scalar::cast`.
     pub fn cast<U: Scalar>(self: Mat<T, C, R>) Mat<U, C, R> {
         let mut r = Mat::<U, C, R>::zero();
         for i in 0..C {
@@ -287,46 +481,49 @@ extend<T: Scalar, const C: usize, const R: usize> Mat<T, C, R> {
 }
 
 extend<T: Scalar, const R: usize> Mat<T, 2, R> {
+    /// Constructs a 2-column matrix from columns `c0` and `c1`.
     pub const fn cols(c0: Vec<T, R>, c1: Vec<T, R>) Mat<T, 2, R> {
         return Mat::<T, 2, R> { c: [c0, c1] };
     }
 }
 
 extend<T: Scalar, const R: usize> Mat<T, 3, R> {
+    /// Constructs a 3-column matrix from columns `c0`, `c1`, and `c2`.
     pub const fn cols(c0: Vec<T, R>, c1: Vec<T, R>, c2: Vec<T, R>) Mat<T, 3, R> {
         return Mat::<T, 3, R> { c: [c0, c1, c2] };
     }
 }
 
 extend<T: Scalar, const R: usize> Mat<T, 4, R> {
+    /// Constructs a 4-column matrix from columns `c0`, `c1`, `c2`, and `c3`.
     pub const fn cols(c0: Vec<T, R>, c1: Vec<T, R>, c2: Vec<T, R>, c3: Vec<T, R>) Mat<T, 4, R> {
         return Mat::<T, 4, R> { c: [c0, c1, c2, c3] };
     }
 }
 
 extend<T: Scalar> Mat<T, 2, 2> {
-    /// Column by column: `x0, y0` is column 0.
+    /// Constructs a 2x2 matrix in column-major order (`x0, y0` is column 0).
     pub const fn new(x0: T, y0: T, x1: T, y1: T) Mat<T, 2, 2> {
         return Mat::<T, 2, 2> { c: [Vec::<T, 2> { e: [x0, y0] }, Vec::<T, 2> { e: [x1, y1] }] };
     }
 }
 
 extend<T: Scalar> Mat<T, 2, 3> {
-    /// Column by column.
+    /// Constructs a 2x3 matrix in column-major order.
     pub const fn new(x0: T, y0: T, z0: T, x1: T, y1: T, z1: T) Mat<T, 2, 3> {
         return Mat::<T, 2, 3> { c: [Vec::<T, 3> { e: [x0, y0, z0] }, Vec::<T, 3> { e: [x1, y1, z1] }] };
     }
 }
 
 extend<T: Scalar> Mat<T, 2, 4> {
-    /// Column by column.
+    /// Constructs a 2x4 matrix in column-major order.
     pub const fn new(x0: T, y0: T, z0: T, w0: T, x1: T, y1: T, z1: T, w1: T) Mat<T, 2, 4> {
         return Mat::<T, 2, 4> { c: [Vec::<T, 4> { e: [x0, y0, z0, w0] }, Vec::<T, 4> { e: [x1, y1, z1, w1] }] };
     }
 }
 
 extend<T: Scalar> Mat<T, 3, 2> {
-    /// Column by column.
+    /// Constructs a 3x2 matrix in column-major order.
     pub const fn new(x0: T, y0: T, x1: T, y1: T, x2: T, y2: T) Mat<T, 3, 2> {
         return Mat::<T, 3, 2> {
             c: [Vec::<T, 2> { e: [x0, y0] }, Vec::<T, 2> { e: [x1, y1] }, Vec::<T, 2> { e: [x2, y2] }],
@@ -335,7 +532,7 @@ extend<T: Scalar> Mat<T, 3, 2> {
 }
 
 extend<T: Scalar> Mat<T, 3, 3> {
-    /// Column by column.
+    /// Constructs a 3x3 matrix in column-major order.
     pub const fn new(x0: T, y0: T, z0: T, x1: T, y1: T, z1: T, x2: T, y2: T, z2: T) Mat<T, 3, 3> {
         return Mat::<T, 3, 3> {
             c: [Vec::<T, 3> { e: [x0, y0, z0] }, Vec::<T, 3> { e: [x1, y1, z1] }, Vec::<T, 3> { e: [x2, y2, z2] }],
@@ -344,7 +541,7 @@ extend<T: Scalar> Mat<T, 3, 3> {
 }
 
 extend<T: Scalar> Mat<T, 3, 4> {
-    /// Column by column.
+    /// Constructs a 3x4 matrix in column-major order.
     pub const fn new(x0: T, y0: T, z0: T, w0: T, x1: T, y1: T, z1: T, w1: T, x2: T, y2: T, z2: T, w2: T) Mat<T, 3, 4> {
         return Mat::<T, 3, 4> {
             c: [
@@ -357,7 +554,7 @@ extend<T: Scalar> Mat<T, 3, 4> {
 }
 
 extend<T: Scalar> Mat<T, 4, 2> {
-    /// Column by column.
+    /// Constructs a 4x2 matrix in column-major order.
     pub const fn new(x0: T, y0: T, x1: T, y1: T, x2: T, y2: T, x3: T, y3: T) Mat<T, 4, 2> {
         return Mat::<T, 4, 2> {
             c: [
@@ -371,7 +568,7 @@ extend<T: Scalar> Mat<T, 4, 2> {
 }
 
 extend<T: Scalar> Mat<T, 4, 3> {
-    /// Column by column.
+    /// Constructs a 4x3 matrix in column-major order.
     pub const fn new(x0: T, y0: T, z0: T, x1: T, y1: T, z1: T, x2: T, y2: T, z2: T, x3: T, y3: T, z3: T) Mat<T, 4, 3> {
         return Mat::<T, 4, 3> {
             c: [
@@ -385,7 +582,7 @@ extend<T: Scalar> Mat<T, 4, 3> {
 }
 
 extend<T: Scalar> Mat<T, 4, 4> {
-    /// Column by column.
+    /// Constructs a 4x4 matrix in column-major order.
     pub const fn new(
         x0: T,
         y0: T,
@@ -415,9 +612,7 @@ extend<T: Scalar> Mat<T, 4, 4> {
     }
 }
 
-// `m[i]` is column `i`; an index of C or more traps.
 extend<T: Scalar, const C: usize, const R: usize> Mat<T, C, R> as Len {
-    /// The number of columns, C; an open-ended range (`m[1..]`) ends there.
     pub const fn len(self: &Mat<T, C, R>) usize
         ensures |r| r == C
         panics if false
@@ -452,7 +647,6 @@ extend<T: Scalar, const C: usize, const R: usize> Mat<T, C, R> as IndexMut<Vec<T
     }
 }
 
-// The half-open bounds of `r` within `[0, n)` of a value of type `name`; a range outside traps.
 const fn col_range(r: Range<usize>, n: usize, name: str) (usize, usize) {
     let hi = if r.inclusive {
         r.end + 1
@@ -465,14 +659,12 @@ const fn col_range(r: Range<usize>, n: usize, name: str) (usize, usize) {
     return (r.start, hi);
 }
 
-// `==`: every column equal (`Vec`'s `==`).
 extend<T: Scalar, const C: usize, const R: usize> Mat<T, C, R> as Eq {
     spec fn equiv(self: &Mat<T, C, R>, other: &Mat<T, C, R>) bool {
         return forall k in 0..C { Vec::<T, R>::equiv(&self.c[k], &other.c[k]) };
     }
 
     pub fn eq(self: &Mat<T, C, R>, other: &Mat<T, C, R>) bool {
-        // Component by component, with no call: the components are read in one memory state.
         let mut i: usize = 0;
         while i < C
             invariant i <= C && forall k in 0..i { Vec::<T, R>::equiv(&self.c[k], &other.c[k]) }
@@ -626,9 +818,6 @@ extend<T: Scalar, const C: usize, const R: usize> T as Div<Mat<T, C, R>> {
     }
 }
 
-// `a * b`: element (k, r) is a[0][r] * b[k][0] + a[1][r] * b[k][1] + .., summed left to right. Always
-// inlined: a caller that keeps the product out of line passes both matrices through memory, stored element
-// by element and loaded by column, which stalls (`interpolate` and `recompose` took 2.5 times longer).
 extend<T: Scalar, const C: usize, const R: usize, const K: usize> Mat<T, C, R> as Mul<Mat<T, K, C>> {
     type Output = Mat<T, K, R>;
     @always_inline
@@ -647,8 +836,6 @@ extend<T: Scalar, const C: usize, const R: usize, const K: usize> Mat<T, C, R> a
     }
 }
 
-// `m * v`: the column products summed left to right, except mat4 * vec4, which adds them in pairs:
-// (m0 v0 + m1 v1) + (m2 v2 + m3 v3).
 extend<T: Scalar, const C: usize, const R: usize> Mat<T, C, R> as Mul<Vec<T, C>> {
     type Output = Vec<T, R>;
     pub fn mul(self: &Mat<T, C, R>, v: &Vec<T, C>) Vec<T, R> {
@@ -674,8 +861,6 @@ extend<T: Scalar, const C: usize, const R: usize> Mat<T, C, R> as Mul<Vec<T, C>>
     }
 }
 
-// `v * m`: component k is v.x m[k][0] + v.y m[k][1] + .., summed left to right, except vec4 * mat4,
-// which adds in pairs: (v0 m[k][0] + v1 m[k][1]) + (v2 m[k][2] + v3 m[k][3]).
 extend<T: Scalar, const C: usize, const R: usize> Vec<T, R> as Mul<Mat<T, C, R>> {
     type Output = Vec<T, C>;
     pub fn mul(self: &Vec<T, R>, m: &Mat<T, C, R>) Vec<T, C> {
@@ -699,7 +884,6 @@ extend<T: Scalar, const C: usize, const R: usize> Vec<T, R> as Mul<Mat<T, C, R>>
     }
 }
 
-// `m1 / m2`: m1 * inverse(m2).
 extend<T: Float> Mat<T, 2, 2> as Div {
     type Output = Mat<T, 2, 2>;
     pub fn div(self: &Mat<T, 2, 2>, other: &Mat<T, 2, 2>) Mat<T, 2, 2> {
@@ -707,7 +891,6 @@ extend<T: Float> Mat<T, 2, 2> as Div {
     }
 }
 
-// `m / v`: inverse(m) * v.
 extend<T: Float> Mat<T, 2, 2> as Div<Vec<T, 2>> {
     type Output = Vec<T, 2>;
     pub fn div(self: &Mat<T, 2, 2>, v: &Vec<T, 2>) Vec<T, 2> {
@@ -715,7 +898,6 @@ extend<T: Float> Mat<T, 2, 2> as Div<Vec<T, 2>> {
     }
 }
 
-// `v / m`: v * inverse(m).
 extend<T: Float> Vec<T, 2> as Div<Mat<T, 2, 2>> {
     type Output = Vec<T, 2>;
     pub fn div(self: &Vec<T, 2>, m: &Mat<T, 2, 2>) Vec<T, 2> {
@@ -723,7 +905,6 @@ extend<T: Float> Vec<T, 2> as Div<Mat<T, 2, 2>> {
     }
 }
 
-// `m1 / m2`: m1 * inverse(m2).
 extend<T: Float> Mat<T, 3, 3> as Div {
     type Output = Mat<T, 3, 3>;
     pub fn div(self: &Mat<T, 3, 3>, other: &Mat<T, 3, 3>) Mat<T, 3, 3> {
@@ -731,7 +912,6 @@ extend<T: Float> Mat<T, 3, 3> as Div {
     }
 }
 
-// `m / v`: inverse(m) * v.
 extend<T: Float> Mat<T, 3, 3> as Div<Vec<T, 3>> {
     type Output = Vec<T, 3>;
     pub fn div(self: &Mat<T, 3, 3>, v: &Vec<T, 3>) Vec<T, 3> {
@@ -739,7 +919,6 @@ extend<T: Float> Mat<T, 3, 3> as Div<Vec<T, 3>> {
     }
 }
 
-// `v / m`: v * inverse(m).
 extend<T: Float> Vec<T, 3> as Div<Mat<T, 3, 3>> {
     type Output = Vec<T, 3>;
     pub fn div(self: &Vec<T, 3>, m: &Mat<T, 3, 3>) Vec<T, 3> {
@@ -747,7 +926,6 @@ extend<T: Float> Vec<T, 3> as Div<Mat<T, 3, 3>> {
     }
 }
 
-// `m1 / m2`: m1 * inverse(m2).
 extend<T: Float> Mat<T, 4, 4> as Div {
     type Output = Mat<T, 4, 4>;
     pub fn div(self: &Mat<T, 4, 4>, other: &Mat<T, 4, 4>) Mat<T, 4, 4> {
@@ -755,7 +933,6 @@ extend<T: Float> Mat<T, 4, 4> as Div {
     }
 }
 
-// `m / v`: inverse(m) * v.
 extend<T: Float> Mat<T, 4, 4> as Div<Vec<T, 4>> {
     type Output = Vec<T, 4>;
     pub fn div(self: &Mat<T, 4, 4>, v: &Vec<T, 4>) Vec<T, 4> {
@@ -763,7 +940,6 @@ extend<T: Float> Mat<T, 4, 4> as Div<Vec<T, 4>> {
     }
 }
 
-// `v / m`: v * inverse(m).
 extend<T: Float> Vec<T, 4> as Div<Mat<T, 4, 4>> {
     type Output = Vec<T, 4>;
     pub fn div(self: &Vec<T, 4>, m: &Mat<T, 4, 4>) Vec<T, 4> {
@@ -771,7 +947,7 @@ extend<T: Float> Vec<T, 4> as Div<Mat<T, 4, 4>> {
     }
 }
 
-/// The transposed matrix.
+/// Returns the transpose of `m` (`R` columns by `C` rows).
 pub const fn transpose<T: Scalar, const C: usize, const R: usize>(m: Mat<T, C, R>) Mat<T, R, C>
     ensures |r| forall j in 0..R { forall i in 0..C { r.c[j].e[i] == m.c[i].e[j] } }
     panics if false
@@ -790,7 +966,7 @@ pub const fn transpose<T: Scalar, const C: usize, const R: usize>(m: Mat<T, C, R
     return t;
 }
 
-/// The element-wise product.
+/// Computes the element-wise (Hadamard) product of `x` and `y`.
 pub const fn matrix_comp_mult<T: Scalar, const C: usize, const R: usize>(x: Mat<T, C, R>, y: Mat<T, C, R>) Mat<T, C, R> {
     let mut m = x;
     for i in 0..C {
@@ -799,7 +975,7 @@ pub const fn matrix_comp_mult<T: Scalar, const C: usize, const R: usize>(x: Mat<
     return m;
 }
 
-/// The column vector `c` times the row vector `r`: column i is `c * r[i]`.
+/// Computes the outer product `c * transpose(r)` (column `i` is `c * r[i]`).
 pub fn outer_product<T: Scalar, const R: usize, const C: usize>(c: Vec<T, R>, r: Vec<T, C>) Mat<T, C, R> {
     let mut m = Mat::<T, C, R>::zero();
     for i in 0..C {
@@ -816,8 +992,9 @@ const fn mc_set<T: Scalar, const C: usize, const R: usize>(m: &mut Mat<T, C, R>,
     m.c[col].e[row] = v;
 }
 
-/// The determinant of a 2x2, 3x3 or 4x4 matrix (another size is a compile error), by cofactor
-/// expansion.
+/// Computes the determinant of a 2x2, 3x3, or 4x4 matrix by cofactor expansion.
+///
+/// Note: `N` must be `2`, `3`, or `4` (enforced by `static_assert`).
 pub const fn determinant<T: Scalar, const N: usize>(m: Mat<T, N, N>) T {
     static_assert(N >= 2 && N <= 4, "determinant of a 2x2, 3x3 or 4x4 matrix");
     if N == 2 {
@@ -843,13 +1020,15 @@ pub const fn determinant<T: Scalar, const N: usize>(m: Mat<T, N, N>) T {
     return mc(&m, 0, 0) * d0 + mc(&m, 0, 1) * d1 + mc(&m, 0, 2) * d2 + mc(&m, 0, 3) * d3;
 }
 
-/// A value `inverse` takes: a 2x2, 3x3 or 4x4 matrix of floats, or a quaternion.
+/// Dispatch interface for [`inverse`] (implemented by 2x2, 3x3, and 4x4 float matrices and `Quat`).
 pub interface Invertible: Copy {
+    /// Returns the multiplicative inverse of `self`.
     fn inverse(self: Self) Self;
 }
 
-/// The inverse of a matrix by cofactors (a singular matrix gives infinities or NaNs), or of a
-/// quaternion.
+/// Computes the inverse of a 2x2, 3x3, or 4x4 float matrix (by cofactors) or a quaternion.
+///
+/// Note: a singular matrix produces infinities or NaNs.
 pub fn inverse<G: Invertible>(x: G) G {
     return x.inverse();
 }
@@ -872,7 +1051,6 @@ extend<T: Float> Mat<T, 4, 4> as Invertible {
     }
 }
 
-// The matrix inverse for N = 2, 3 or 4: each adjugate element times 1 / determinant.
 fn mat_inverse<T: Float, const N: usize>(m: Mat<T, N, N>) Mat<T, N, N> {
     static_assert(N >= 2 && N <= 4, "inverse of a 2x2, 3x3 or 4x4 matrix");
     let mut r = m;
@@ -969,7 +1147,6 @@ extend<T: Scalar, const C: usize, const R: usize> Mat<T, C, R> as ValuePtr<T> {
     }
 }
 
-// The C columns of R components at `ptr`, column by column.
 unsafe fn mat_from_ptr<T: Scalar, const C: usize, const R: usize>(ptr: *const T) Mat<T, C, R> {
     let mut m = Mat::<T, C, R>::zero();
     for i in 0..C {
@@ -980,68 +1157,93 @@ unsafe fn mat_from_ptr<T: Scalar, const C: usize, const R: usize>(ptr: *const T)
     return m;
 }
 
-/// The 4 `T`s at `ptr`, column by column. Safety: `ptr` addresses 4 valid `T`s; the other `make_mat`
-/// functions take C * R.
+/// Reads a 2x2 column-major matrix from 4 contiguous `T` values at `ptr`.
+///
+/// Safety: `ptr` must be valid for reading 4 contiguous `T` values.
 pub unsafe fn make_mat2x2<T: Scalar>(ptr: *const T) Mat<T, 2, 2> {
     return mat_from_ptr::<T, 2, 2>(ptr);
 }
 
-/// 2 columns of 3 at `ptr`.
+/// Reads a 2x3 column-major matrix from 6 contiguous `T` values at `ptr`.
+///
+/// Safety: `ptr` must be valid for reading 6 contiguous `T` values.
 pub unsafe fn make_mat2x3<T: Scalar>(ptr: *const T) Mat<T, 2, 3> {
     return mat_from_ptr::<T, 2, 3>(ptr);
 }
 
-/// 2 columns of 4 at `ptr`.
+/// Reads a 2x4 column-major matrix from 8 contiguous `T` values at `ptr`.
+///
+/// Safety: `ptr` must be valid for reading 8 contiguous `T` values.
 pub unsafe fn make_mat2x4<T: Scalar>(ptr: *const T) Mat<T, 2, 4> {
     return mat_from_ptr::<T, 2, 4>(ptr);
 }
 
-/// 3 columns of 2 at `ptr`.
+/// Reads a 3x2 column-major matrix from 6 contiguous `T` values at `ptr`.
+///
+/// Safety: `ptr` must be valid for reading 6 contiguous `T` values.
 pub unsafe fn make_mat3x2<T: Scalar>(ptr: *const T) Mat<T, 3, 2> {
     return mat_from_ptr::<T, 3, 2>(ptr);
 }
 
-/// 3 columns of 3 at `ptr`.
+/// Reads a 3x3 column-major matrix from 9 contiguous `T` values at `ptr`.
+///
+/// Safety: `ptr` must be valid for reading 9 contiguous `T` values.
 pub unsafe fn make_mat3x3<T: Scalar>(ptr: *const T) Mat<T, 3, 3> {
     return mat_from_ptr::<T, 3, 3>(ptr);
 }
 
-/// 3 columns of 4 at `ptr`.
+/// Reads a 3x4 column-major matrix from 12 contiguous `T` values at `ptr`.
+///
+/// Safety: `ptr` must be valid for reading 12 contiguous `T` values.
 pub unsafe fn make_mat3x4<T: Scalar>(ptr: *const T) Mat<T, 3, 4> {
     return mat_from_ptr::<T, 3, 4>(ptr);
 }
 
-/// 4 columns of 2 at `ptr`.
+/// Reads a 4x2 column-major matrix from 8 contiguous `T` values at `ptr`.
+///
+/// Safety: `ptr` must be valid for reading 8 contiguous `T` values.
 pub unsafe fn make_mat4x2<T: Scalar>(ptr: *const T) Mat<T, 4, 2> {
     return mat_from_ptr::<T, 4, 2>(ptr);
 }
 
-/// 4 columns of 3 at `ptr`.
+/// Reads a 4x3 column-major matrix from 12 contiguous `T` values at `ptr`.
+///
+/// Safety: `ptr` must be valid for reading 12 contiguous `T` values.
 pub unsafe fn make_mat4x3<T: Scalar>(ptr: *const T) Mat<T, 4, 3> {
     return mat_from_ptr::<T, 4, 3>(ptr);
 }
 
-/// 4 columns of 4 at `ptr`.
+/// Reads a 4x4 column-major matrix from 16 contiguous `T` values at `ptr`.
+///
+/// Safety: `ptr` must be valid for reading 16 contiguous `T` values.
 pub unsafe fn make_mat4x4<T: Scalar>(ptr: *const T) Mat<T, 4, 4> {
     return mat_from_ptr::<T, 4, 4>(ptr);
 }
 
-/// The same as `make_mat2x2`.
+/// Reads a 2x2 column-major matrix from `ptr` (alias for [`make_mat2x2`]).
+///
+/// Safety: `ptr` must be valid for reading 4 contiguous `T` values.
 pub unsafe fn make_mat2<T: Scalar>(ptr: *const T) Mat<T, 2, 2> {
     return mat_from_ptr::<T, 2, 2>(ptr);
 }
 
-/// The same as `make_mat3x3`.
+/// Reads a 3x3 column-major matrix from `ptr` (alias for [`make_mat3x3`]).
+///
+/// Safety: `ptr` must be valid for reading 9 contiguous `T` values.
 pub unsafe fn make_mat3<T: Scalar>(ptr: *const T) Mat<T, 3, 3> {
     return mat_from_ptr::<T, 3, 3>(ptr);
 }
 
-/// The same as `make_mat4x4`.
+/// Reads a 4x4 column-major matrix from `ptr` (alias for [`make_mat4x4`]).
+///
+/// Safety: `ptr` must be valid for reading 16 contiguous `T` values.
 pub unsafe fn make_mat4<T: Scalar>(ptr: *const T) Mat<T, 4, 4> {
     return mat_from_ptr::<T, 4, 4>(ptr);
 }
 
-/// Row `index` of `m`, one component per column. Panics: `index >= R`.
+/// Returns row `index` of `m` as a `Vec<T, C>`.
+///
+/// Panics: if `index >= R`.
 pub fn row<T: Scalar, const C: usize, const R: usize>(m: Mat<T, C, R>, index: usize) Vec<T, C> {
     assert(index < R, "row: index out of bounds");
     let mut r = Vec::<T, C>::zero();
@@ -1051,7 +1253,9 @@ pub fn row<T: Scalar, const C: usize, const R: usize>(m: Mat<T, C, R>, index: us
     return r;
 }
 
-/// `m` with row `index` replaced by `x`. Panics: `index >= R`.
+/// Returns a copy of `m` with row `index` replaced by `x`.
+///
+/// Panics: if `index >= R`.
 pub fn set_row<T: Scalar, const C: usize, const R: usize>(m: Mat<T, C, R>, index: usize, x: Vec<T, C>) Mat<T, C, R> {
     assert(index < R, "set_row: index out of bounds");
     let mut r = m;
@@ -1061,12 +1265,16 @@ pub fn set_row<T: Scalar, const C: usize, const R: usize>(m: Mat<T, C, R>, index
     return r;
 }
 
-/// Column `index` of `m`. Panics: `index >= C`.
+/// Returns column `index` of `m`.
+///
+/// Panics: if `index >= C`.
 pub const fn column<T: Scalar, const C: usize, const R: usize>(m: Mat<T, C, R>, index: usize) Vec<T, R> {
     return m[index];
 }
 
-/// `m` with column `index` replaced by `x`. Panics: `index >= C`.
+/// Returns a copy of `m` with column `index` replaced by `x`.
+///
+/// Panics: if `index >= C`.
 pub const fn set_column<T: Scalar, const C: usize, const R: usize>(m: Mat<T, C, R>, index: usize, x: Vec<T, R>) Mat<
     T,
     C,
@@ -1077,13 +1285,13 @@ pub const fn set_column<T: Scalar, const C: usize, const R: usize>(m: Mat<T, C, 
     return r;
 }
 
-/// A matrix `affine_inverse` takes: a 3x3 or 4x4 matrix of floats.
+/// Dispatch interface for [`affine_inverse`] (implemented by 3x3 and 4x4 float matrices).
 pub interface AffineInverse: Copy {
+    /// Computes the inverse assuming `self` is an affine transform (last row `0, .., 0, 1`).
     fn affine_inverse(self: Self) Self;
 }
 
-/// The inverse of an affine transform `m` (last row 0, .., 0, 1), from the inverse of its linear part:
-/// faster than `inverse`, and rounded differently.
+/// Inverts an affine 3x3 or 4x4 matrix by inverting its linear block (faster than [`inverse`]).
 pub fn affine_inverse<G: AffineInverse>(m: G) G {
     return m.affine_inverse();
 }
@@ -1109,8 +1317,10 @@ extend<T: Float> Mat<T, 4, 4> as AffineInverse {
     }
 }
 
-/// The transposed inverse of a 2x2, 3x3 or 4x4 matrix (another size is a compile error), by
-/// cofactors. Exception: the 2x2 result is the inverse, not transposed.
+/// Computes the transposed inverse of a 2x2, 3x3, or 4x4 float matrix by cofactors.
+///
+/// Note: `N` must be `2`, `3`, or `4` (enforced by `static_assert`); the 2x2 case returns the
+/// untransposed inverse for GLM compatibility.
 pub const fn inverse_transpose<T: Float, const N: usize>(m: Mat<T, N, N>) Mat<T, N, N> {
     static_assert(N >= 2 && N <= 4, "inverse_transpose of a 2x2, 3x3 or 4x4 matrix");
     let mut r = m;
@@ -1199,52 +1409,51 @@ pub const fn inverse_transpose<T: Float, const N: usize>(m: Mat<T, N, N>) Mat<T,
     return r;
 }
 
-/// The identity with `v` on the main diagonal.
+/// Builds a 2x2 matrix with `v` on the main diagonal and `0` elsewhere.
 pub fn diagonal2x2<T: Scalar>(v: Vec<T, 2>) Mat<T, 2, 2> {
     return diagonal_of(v);
 }
 
-/// The 2x3 identity with `v` on the main diagonal.
+/// Builds a 2x3 matrix with `v` on the main diagonal and `0` elsewhere.
 pub fn diagonal2x3<T: Scalar>(v: Vec<T, 2>) Mat<T, 2, 3> {
     return diagonal_of(v);
 }
 
-/// The 2x4 identity with `v` on the main diagonal.
+/// Builds a 2x4 matrix with `v` on the main diagonal and `0` elsewhere.
 pub fn diagonal2x4<T: Scalar>(v: Vec<T, 2>) Mat<T, 2, 4> {
     return diagonal_of(v);
 }
 
-/// The 3x2 identity with `v` on the main diagonal.
+/// Builds a 3x2 matrix with `v` on the main diagonal and `0` elsewhere.
 pub fn diagonal3x2<T: Scalar>(v: Vec<T, 2>) Mat<T, 3, 2> {
     return diagonal_of(v);
 }
 
-/// The identity with `v` on the main diagonal.
+/// Builds a 3x3 matrix with `v` on the main diagonal and `0` elsewhere.
 pub fn diagonal3x3<T: Scalar>(v: Vec<T, 3>) Mat<T, 3, 3> {
     return diagonal_of(v);
 }
 
-/// The 3x4 identity with `v` on the main diagonal.
+/// Builds a 3x4 matrix with `v` on the main diagonal and `0` elsewhere.
 pub fn diagonal3x4<T: Scalar>(v: Vec<T, 3>) Mat<T, 3, 4> {
     return diagonal_of(v);
 }
 
-/// The 4x2 identity with `v` on the main diagonal.
+/// Builds a 4x2 matrix with `v` on the main diagonal and `0` elsewhere.
 pub fn diagonal4x2<T: Scalar>(v: Vec<T, 2>) Mat<T, 4, 2> {
     return diagonal_of(v);
 }
 
-/// The 4x3 identity with `v` on the main diagonal.
+/// Builds a 4x3 matrix with `v` on the main diagonal and `0` elsewhere.
 pub fn diagonal4x3<T: Scalar>(v: Vec<T, 3>) Mat<T, 4, 3> {
     return diagonal_of(v);
 }
 
-/// The identity with `v` on the main diagonal.
+/// Builds a 4x4 matrix with `v` on the main diagonal and `0` elsewhere.
 pub fn diagonal4x4<T: Scalar>(v: Vec<T, 4>) Mat<T, 4, 4> {
     return diagonal_of(v);
 }
 
-// The C x R identity with the N <= min(C, R) components of `v` on the main diagonal.
 fn diagonal_of<T: Scalar, const C: usize, const R: usize, const N: usize>(v: Vec<T, N>) Mat<T, C, R> {
     static_assert(N <= C && N <= R, "diagonal longer than the matrix");
     let mut r = Mat::<T, C, R>::identity();
@@ -1254,14 +1463,13 @@ fn diagonal_of<T: Scalar, const C: usize, const R: usize, const N: usize>(v: Vec
     return r;
 }
 
-/// A matrix `adjugate` takes: a 2x2, 3x3 or 4x4 matrix.
+/// Dispatch interface for [`adjugate`] (implemented by 2x2, 3x3, and 4x4 matrices).
 pub interface Adjugate: Copy {
+    /// Returns the transposed cofactor matrix of `self`.
     fn adjugate(self: Self) Self;
 }
 
-/// The transposed cofactor matrix, each cofactor the `determinant` of the minor (so
-/// `adjugate(m) = determinant(m) * inverse(m)` up to rounding). Integers negate and multiply as in the
-/// other matrix operations.
+/// Computes the adjugate (transposed cofactor matrix) of a 2x2, 3x3, or 4x4 matrix.
 pub fn adjugate<G: Adjugate>(m: G) G {
     return m.adjugate();
 }

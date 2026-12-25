@@ -1,30 +1,21 @@
-// The LIR inliner of an optimizing build: a direct call of a small function body becomes a copy of that
-// body. The call's block ends with a jump to the copy's entry block, which takes the call's arguments as
-// its parameters (an aggregate argument is a pointer to a copy the callee owns, an aggregate result a
-// pointer the caller passes: both stay pointers), and each `ret` of the copy jumps to a new block that
-// holds the rest of the caller's block, the result as its parameter. The optimizer then forwards the
-// parameters of the blocks with one predecessor and merges the blocks a jump alone enters.
-//
-// `lir::run::optimize` inlines callees first: a body splices the bodies of its callees as they are after
-// their own inlining and optimization.
+// Bottom-up LIR inliner: splices eligible lower-level callees into callers, splitting each
+// call's block into a jump to the callee copy and a continuation receiving its result. Preserves
+// alias scopes, entry/site `O_ASSUME` facts, float-math/CT/CPU-feature compatibility, and
+// sealed-unit boundaries. `lir::run` optimizes callees first and reads callee bodies via `oc::Reads`.
 import lir::ir as *;
 import lir::eval as le;
 import lir::verify as lv;
 import lir::ocache as oc;
 import ast::ast as ast;
 
-/// A caller takes no more callees past CALLER_MAX instructions, but the ones no bigger than their call.
+/// Maximum caller instruction count for normal inlining; shrink/cheap/small always-inline
+/// callees still inline past this cap.
 pub(package) const CALLER_MAX: u32 = 10000;
-/// Bounded self-inlining (recursive peeling) limits: only tiny slot-free self-recursive bodies up to
-/// `SELF_PEEL_INIT` instructions peel into their own warm self-calls, capped at `SELF_PEEL_CAP`.
 pub(package) const SELF_PEEL_INIT: u32 = 48;
 pub(package) const SELF_PEEL_CAP: u32 = 160;
 
-/// The inline budgets: a callee inlines when it holds at most `warm` instructions outside rare blocks
-/// (`BLOCK_RARE`) and `all` in all; a `@cold` one, within SHRINK; an `@always_inline` one (`Sym.always`)
-/// whatever its size, up to CALLER_MAX. `optimize`'s levels: none, the callees
-/// no bigger than their calls (`SHRINK`), and past them by optimization level (scaled as LLVM's and GCC's
-/// thresholds: for size a fifth of the speed one, at the highest level half again).
+/// Inlining thresholds: a callee fits when it has at most `warm` instructions outside `BLOCK_RARE`
+/// blocks and `all` instructions total.
 pub(package) struct Budget {
     pub(package) warm: u32,
     pub(package) all: u32,
@@ -42,12 +33,12 @@ pub(package) const FAST: Budget = Budget { warm: 60, all: 240 };
 
 pub(package) struct InlEvent {
     pub(package) loc: Loc,
-    pub(package) callee: u32, // package symbol index
+    pub(package) callee: u32,
     pub(package) inlined: bool,
     pub(package) reason: str<'static>,
 }
 
-/// Whether `b`'s blocks appear contiguously in order in `b.insts` (as `Inliner::build` requires).
+/// Return true if `b`'s blocks lay out contiguously in `b.insts`, as `Inliner::build` requires.
 pub(package) const fn blocks_contiguous(b: &Body) bool {
     let mut at: u32 = 0;
     for k in 0..b.blocks.len() {
@@ -59,10 +50,9 @@ pub(package) const fn blocks_contiguous(b: &Body) bool {
     return true;
 }
 
-/// Whether body `b` of function symbol `s` of `pk` may be copied into a caller: not `@noinline`, naked,
-/// variadic or a routine whose calls must stay out of line (`le::keep_call`); no inline assembly,
-/// variadic access, return address or call of itself. Block contiguity (`blocks_contiguous`) is checked
-/// after optimization when publishing `IL_OK` so `.cp*` specialized bodies pass `shape_ok`.
+/// Pre-optimization structural eligibility for inlining symbol `s`'s body `b` (excludes
+/// `@noinline`, naked, variadic, self-recursive, `O_ASM`, `keep_call`, and return-address bodies).
+/// Block contiguity is checked post-opt when publishing `IL_OK`.
 pub(package) const fn shape_ok(pk: &Package, s: u32, b: &Body) bool {
     let sy = pk.syms[s as usize];
     if sy.noinline || b.naked || b.tail_call || b.sig == NONE || (b.pool[b.sig as usize + 1] & SIG_VARIADIC) != 0 || le::keep_call(
@@ -79,7 +69,6 @@ pub(package) const fn shape_ok(pk: &Package, s: u32, b: &Body) bool {
     return true;
 }
 
-// Machine-readable reason why a callee body `b` of symbol `s` did not pass `shape_ok` / `IL_OK`.
 pub(package) const fn not_ok_reason(pk: &Package, s: u32, b: &Body) str<'static> {
     let sy = pk.syms[s as usize];
     if sy.noinline {
@@ -115,10 +104,6 @@ pub(package) const fn not_ok_reason(pk: &Package, s: u32, b: &Body) str<'static>
     return "callee_too_large";
 }
 
-/// Whether body `b` only forwards its parameters to one call: one block of loads of its parameters'
-/// bytes, constants and the call, then `ret` or `unreachable` (`panic_parts`, which passes the parts of
-/// two strings on). Inlined, its loads read what the caller stored, so it is no bigger than its call, on
-/// a failure path too.
 pub(package) const fn forwarder(b: &Body) bool {
     if b.blocks.len() != 1 {
         return false;
@@ -136,19 +121,14 @@ pub(package) const fn forwarder(b: &Body) bool {
     return calls == 1;
 }
 
-/// Whether body `b` may fit budget `bu` at a call: at most `bu.all` instructions (`small`, or `folds_small`
-/// for the call's constant arguments).
 pub(package) const fn bounded(b: &Body, bu: Budget) bool {
     return b.insts.len() as u32 <= bu.all;
 }
 
-/// Whether body `b` may fit an expanded PGO hot-site budget (`2x`, capped at 384 instructions).
 pub(package) const fn bounded_pgo(b: &Body, bu: Budget) bool {
     return bu.all >= X64_SPEED.all && b.insts.len() as u32 <= (bu.all * 2).min(384u32);
 }
 
-// Quick O(arity) check before `folds_small`: folding requires at least one integer constant or slot-derived
-// address argument at call `t` of caller `c`.
 const fn has_fold_arg(c: &Body, t: Inst) bool {
     let n = t.aux.min(64) as u32;
     for q in 0..n {
@@ -163,11 +143,6 @@ const fn has_fold_arg(c: &Body, t: Inst) bool {
     return false;
 }
 
-/// Whether the blocks of body `e` that call `t` of `c` reaches fit budget `bu` (`small`): a branch or a
-/// switch on an entry parameter whose argument is a constant, or on its comparison with a constant, takes
-/// its one edge (`scale(x, 1)` reaches one arm of `switch mode`); a load or store through a parameter whose
-/// argument is a slot's address (`slot_params`) counts for none, as the copy's promotion removes it.
-/// `seen`, `work`, `der` and `us` are scratch.
 fn folds_small(
     e: &Body,
     c: &Body,
@@ -186,7 +161,6 @@ fn folds_small(
     seen[0] = true;
     let mut warm: u32 = 0;
     let mut all: u32 = 0;
-    // Each block enters the walk once.
     while work.len() != 0 {
         let k = work.pop().unwrap();
         let bk = e.blocks[k as usize];
@@ -233,11 +207,6 @@ fn folds_small(
     return warm <= bu.warm && all <= bu.all;
 }
 
-// The entry parameters of callee `e` (a bit each, the first 64) whose argument at call `t` of `c` is the
-// address of a slot of `c` and whose every use in `e` is an access's address, a copy's or a fill's, or a
-// constant offset from it with such uses (LLVM's SROA arguments, `InlineCost.cpp`): once inlined, those
-// accesses address the caller's slot at constant offsets. Into `der`, per instruction of `e`, the
-// parameter its value is a constant offset from (NONE: none).
 fn slot_params(e: &Body, c: &Body, t: Inst, der: &mut Vector<u32>, us: &mut Vector<Value>) u64 {
     let np = (e.blocks[0].param_len as u32).min(t.aux).min(64);
     let mut m: u64 = 0;
@@ -251,7 +220,6 @@ fn slot_params(e: &Body, c: &Body, t: Inst, der: &mut Vector<u32>, us: &mut Vect
     }
     let ni = e.insts.len();
     fill(der, ni, NONE);
-    // Each pass takes at least one more offset or ends: at most `ni + 1`.
     for _ in 0..ni + 1 {
         let mut changed = false;
         for i in 0..ni {
@@ -286,7 +254,6 @@ fn slot_params(e: &Body, c: &Body, t: Inst, der: &mut Vector<u32>, us: &mut Vect
     return m;
 }
 
-// The entry parameter of `e` value `v` is, or is a constant offset from (`der`), NONE for any other.
 const fn param_from(e: &Body, der: &Vector<u32>, v: Value) u32 {
     if (v & VFLAG) != 0 || v == VNONE {
         return NONE;
@@ -298,8 +265,6 @@ const fn param_from(e: &Body, der: &Vector<u32>, v: Value) u32 {
     return der[v as usize];
 }
 
-// Whether instruction `x` (`i`) of `e` is a load, a store or an offset through a parameter of `free`
-// (`slot_params`): a copy or a fill of the caller's slot stays one.
 const fn slot_access(e: &Body, der: &Vector<u32>, free: u64, x: Inst, i: u32) bool {
     return if x.op == O_PTRADD {
         in_mask(free, der[i as usize])
@@ -310,13 +275,10 @@ const fn slot_access(e: &Body, der: &Vector<u32>, free: u64, x: Inst, i: u32) bo
     };
 }
 
-// Whether parameter `q` (NONE: none) is one of `m`'s bits.
 const fn in_mask(m: u64, q: u32) bool {
     return q < 64 && (m >> q as u64 & 1) != 0;
 }
 
-// The constant value `v` of callee `e` has at call `t` of `c`: an integer constant, or an entry parameter
-// whose argument is one.
 const fn known(e: &Body, c: &Body, t: Inst, v: Value) Option<u64> {
     let w = if (v & VPARAM) != 0 && (v & ~VPARAM) < e.blocks[0].param_len as u32 {
         c.pool[(t.c + (v & ~VPARAM)) as usize]
@@ -333,10 +295,7 @@ const fn known(e: &Body, c: &Body, t: Inst, v: Value) Option<u64> {
     return Some(k.b as u64 << 32 | k.a as u64);
 }
 
-/// The facts of an inlinable body that each call of it reads (`Run.ok`, set once the body is final):
-/// callers may inline it, it is `small` within SHRINK, `small` within the run's budget, a `forwarder`, it
-/// computes with floats (`floats`), its warm path within SHRINK but for constants (`cheap`), its one call
-/// is the package's only reference to it (`Run.sole`: any size).
+/// Bitmask of post-optimization callee facts (`IL_*`) published in `Run.ok` once a body finishes.
 pub(package) const IL_OK: u8 = 1;
 pub(package) const IL_SHRINK: u8 = 2;
 pub(package) const IL_SMALL: u8 = 4;
@@ -345,15 +304,12 @@ pub(package) const IL_FLOAT: u8 = 16;
 pub(package) const IL_CHEAP: u8 = 32;
 pub(package) const IL_SOLE: u8 = 64;
 
-/// The `IL_*` facts of inlinable body `b` under budget `bu`.
 pub(package) const fn facts(b: &Body, bu: Budget) u8 {
     return IL_OK | small(b, SHRINK) as u8 * IL_SHRINK | small(b, bu) as u8 * IL_SMALL | forwarder(b) as u8 * IL_FWD | floats(
         b,
     ) as u8 * IL_FLOAT | cheap(b) as u8 * IL_CHEAP;
 }
 
-/// Whether body `b` has an instruction a float rewrite (`Body.fmath`) may change: a float result, scalar or
-/// in lanes, or a float comparison.
 const fn floats(b: &Body) bool {
     for i in 0..b.insts.len() {
         let t = b.insts[i];
@@ -369,7 +325,6 @@ const fn floats(b: &Body) bool {
     return false;
 }
 
-/// Whether body `b` fits budget `bu`.
 pub(package) const fn small(b: &Body, bu: Budget) bool {
     let ni = b.insts.len() as u32;
     if ni > bu.all {
@@ -390,9 +345,6 @@ pub(package) const fn small(b: &Body, bu: Budget) bool {
     return warm <= bu.warm;
 }
 
-// Warm non-constant, non-`ret` operation count of a compact leaf body `b`: constants (`O_ICONST`,
-// `O_FCONST`, `O_SYMADDR`, `O_SLOTADDR`) fold into immediates or cold messages and `O_RET` becomes
-// a branch to the continuation once inlined.
 const fn warm_ops(b: &Body) u32 {
     let mut ops: u32 = 0;
     for k in 0..b.blocks.len() {
@@ -408,7 +360,6 @@ const fn warm_ops(b: &Body) u32 {
     return ops;
 }
 
-// Whether `b` contains any backward CFG edge (a loop in RPO/body block order).
 const fn has_backedge(b: &Body) bool {
     for k in 0..b.blocks.len() {
         let bk = b.blocks[k];
@@ -435,10 +386,6 @@ const fn has_backedge(b: &Body) bool {
     return false;
 }
 
-// Whether `b` makes no non-trap call (`O_CALL`, `O_CALLIND`) in any non-`BLOCK_RARE` block:
-// inlining a warm-leaf callee into a loop removes a call boundary and its caller-saved register
-// clobbers. Trap/bounds-check hooks (`le::is_trap`) never return and are ignored even if their
-// block has not been marked `BLOCK_RARE` yet.
 const fn warm_leaf(pk: &Package, b: &Body) bool {
     let nb = b.blocks.len();
     if nb == 0 || (b.blocks[0].flags & BLOCK_RARE) != 0 {
@@ -462,9 +409,6 @@ const fn warm_leaf(pk: &Package, b: &Body) bool {
     return true;
 }
 
-// Whether callee `e` calls a heap allocator (`le::is_alloc`) outside `BLOCK_COLD` blocks or calls
-// a `@cold` symbol outside `BLOCK_RARE` blocks: a slow-path routine that must not be pulled into a
-// small fast-path wrapper on a bypassable conditional branch.
 const fn calls_alloc_or_cold(pk: &Package, e: &Body) bool {
     for k in 0..e.blocks.len() {
         let bk = e.blocks[k];
@@ -485,8 +429,6 @@ const fn calls_alloc_or_cold(pk: &Package, e: &Body) bool {
     return false;
 }
 
-// Whether block 0 of `c` can reach a returning block (`O_RET`) without visiting `target`: when
-// true, `target` lies on a conditional path that the caller's fast path can bypass.
 fn bypassable(c: &Body, target: u32, seen: &mut Vector<bool>, work: &mut Vector<u32>, es: &mut Vector<u32>) bool {
     let nb = c.blocks.len();
     if nb == 0 || target == 0 || target as usize >= nb {
@@ -497,7 +439,6 @@ fn bypassable(c: &Body, target: u32, seen: &mut Vector<bool>, work: &mut Vector<
     seen[0] = true;
     seen[target as usize] = true;
     work.push(0);
-    // Each block enters `work` at most once.
     for _ in 0..nb {
         if work.len() == 0 {
             break;
@@ -520,9 +461,6 @@ fn bypassable(c: &Body, target: u32, seen: &mut Vector<bool>, work: &mut Vector<
     return false;
 }
 
-// Warm instruction count of `b`, ignoring blocks only reachable through `BLOCK_RARE` blocks (a body
-// snapshotted before the final `estimate` pass can leave blocks dominated by an unlikely branch unmarked).
-// Skips the walk when the plain count already fits `limit` or when `b` has no `BLOCK_RARE` block.
 const fn warm_count(b: &Body, limit: u32) u32 {
     let nb = b.blocks.len();
     let mut has_rare = false;
@@ -586,8 +524,6 @@ const fn warm_count(b: &Body, limit: u32) u32 {
     return warm;
 }
 
-/// Whether body `b`'s warm path is within SHRINK's but for its constants and addresses (a rare path's
-/// message): a copy adds the caller no more than its call does there (`IL_CHEAP`).
 pub(package) const fn cheap(b: &Body) bool {
     let mut warm: u32 = 0;
     let mut has_rare = false;
@@ -610,11 +546,9 @@ pub(package) const fn cheap(b: &Body) bool {
     return warm <= lim && b.insts.len() as u32 <= SHRINK.all;
 }
 
-// A call to inline: its instruction, the callee's body and the bases of the copy's blocks, values and
-// parameters, and the continuation block and its parameter (NONE: a call without a result).
 struct Site {
     pub(package) inst: u32,
-    pub(package) cold: u16, // the call's block's rare marks (`BLOCK_RARE`): the copy's blocks take them
+    pub(package) cold: u16,
     pub(package) callee: u32,
     pub(package) bbase: u32,
     pub(package) vbase: u32,
@@ -625,11 +559,9 @@ struct Site {
 
 extend Site as Copy {}
 
-/// The run-time copies that body `b` of `p` chooses before its own code (`lir::lower`'s CPU-level check:
-/// the level byte `__sc_simd_lv` read in the entry block, then per copy, the highest first, `level >= k`
-/// to a block that only calls the copy and returns its result; with `exact`, a call of the body's own
-/// signature that passes the entry's parameters in order, which a stub can jump to): per copy, `k << 32 |
-/// its body symbol` into `out`; the level byte's body symbol. `out` empty: no such check.
+/// Detect runtime CPU-level dispatch checks (`__sc_simd_lv`) at the start of `b`, appending
+/// `level << 32 | body_sym` to `out` and returning the level-byte symbol. When `exact` is true,
+/// requires each target call to forward entry parameters in order so a jump stub can replace it.
 pub(package) fn dispatch_of(p: &Package, b: &Body, exact: bool, out: &mut Vector<u64>) u32 {
     out.truncate(0);
     let k0 = ast::pick(exact, 0u32, check_block(b));
@@ -651,7 +583,6 @@ pub(package) fn dispatch_of(p: &Package, b: &Body, exact: bool, out: &mut Vector
     }
     let np = b0.param_len as u32;
     let mut k = k0;
-    // One check per step.
     for _ in 0..b.blocks.len() {
         let bk = b.blocks[k as usize];
         let tm = b.insts[(bk.start + bk.len - 1) as usize];
@@ -670,7 +601,6 @@ pub(package) fn dispatch_of(p: &Package, b: &Body, exact: bool, out: &mut Vector
         if tb.len < 2 || exact && tb.len != 2 {
             break;
         }
-        // Constants alone before the call (the arguments of a copy for constant arguments, `exact` aside).
         let ci = tb.start + tb.len - 2;
         let mut consts = true;
         for i in tb.start..ci {
@@ -682,7 +612,6 @@ pub(package) fn dispatch_of(p: &Package, b: &Body, exact: bool, out: &mut Vector
         if !consts || call.op != O_CALL || r.op != O_RET || !(r.a == ci && call.ty != T_NONE || r.a == VNONE && call.ty == T_NONE) {
             break;
         }
-        // The body's own signature and parameters, in order (the result's address with them).
         if exact {
             let mut same = b.pool[call.b as usize] == b.pool[b.sig as usize];
             if same {
@@ -707,9 +636,6 @@ pub(package) fn dispatch_of(p: &Package, b: &Body, exact: bool, out: &mut Vector
     return sym;
 }
 
-/// The block a CPU-level check of body `b` starts in (`dispatch_of` without `exact`): the entry, or the
-/// block the entry jumps to when it holds constants alone (a copy for constant arguments enters through
-/// them, `lir::opt` `drop_params`).
 pub(package) const fn check_block(b: &Body) u32 {
     let e = b.blocks[0];
     let tj = b.insts[(e.start + e.len - 1) as usize];
@@ -725,10 +651,8 @@ pub(package) const fn check_block(b: &Body) u32 {
     return b.edge_target(tj.a);
 }
 
-/// Body `b` without the first `n` steps of a CPU-level check (`dispatch_of`) that starts in block `k`:
-/// each one's branch jumps to its other side, the level byte's read and the comparisons dead constants.
-/// The block the last step leaves to. The check of the body itself (the native backend compiles it as a
-/// stub before the body), or of a callee's copy in a caller that passed its own (`Inliner::run`).
+/// Remove the first `n` CPU-level dispatch checks starting at block `k0`, turning each branch into
+/// its fallthrough jump and returning the block reached after the last stripped check.
 pub(package) const fn strip_checks(b: &mut Body, k0: u32, n: usize) u32 {
     let mut k = k0;
     for _ in 0..n {
@@ -749,23 +673,22 @@ pub(package) const fn strip_checks(b: &mut Body, k0: u32, n: usize) u32 {
     return k;
 }
 
-/// The inliner's scratch, reused from body to body.
 pub(package) struct Inliner {
     sites: Vector<Site>,
-    disp: Vector<u64>, // `dispatch_of`'s copies
-    cmap: Vector<u32>, // per caller instruction, its value in the new body
-    cbmap: Vector<u32>, // per caller block, the new block that starts it
-    done: Vector<bool>, // per pool word of the new body, whether it is rewritten
-    smap: Map<u32, u32>, // package symbol -> the new body's symbol number
-    mmap: Map<u32, u32>, // package message -> the new body's message number
-    csym: Vector<u32>, // per callee symbol number, the new body's
-    cmsg: Vector<u32>, // per callee message number, the new body's
+    disp: Vector<u64>,
+    cmap: Vector<u32>,
+    cbmap: Vector<u32>,
+    done: Vector<bool>,
+    smap: Map<u32, u32>,
+    mmap: Map<u32, u32>,
+    csym: Vector<u32>,
+    cmsg: Vector<u32>,
     edges: Vector<u32>,
-    seen: Vector<bool>, // `folds_small`'s scratch
+    seen: Vector<bool>,
     work: Vector<u32>,
     der: Vector<u32>,
     us: Vector<Value>,
-    in_loop: Vector<bool>, // per caller block, whether it lies inside a warm loop (`mark_loops`)
+    in_loop: Vector<bool>,
     scc_idx: Vector<u32>,
     scc_low: Vector<u32>,
     scc_on: Vector<bool>,
@@ -774,22 +697,18 @@ pub(package) struct Inliner {
     dfs_ei: Vector<u32>,
     succ_at: Vector<u32>,
     succ_to: Vector<u32>,
-    /// Per caller instruction, whether `run` may inline its call; empty: every call.
     pub(package) only: Vector<bool>,
-    /// When true (`--opt-report`), `plan` records each call site's decision in `events`.
     pub(package) trace: bool,
-    pub(package) pgo_hot: u64, // global PGO hot-site block count threshold (0: default 64)
+    pub(package) pgo_hot: u64,
     pub(package) shape_why: *const Vector<str<'static>>,
     pub(package) events: Vector<InlEvent>,
-    pub(package) spare: Body, // the body `run` builds into (`build`)
-    args: Vector<Value>, // an edge's arguments, before `Body::edge` copies them
-    // The new body's instruction, block and parameter counts (`plan`).
+    pub(package) spare: Body,
+    args: Vector<Value>,
     ni: u32,
     nb: u32,
     np: u32,
 }
 
-// The bases of one callee copy's tables in the new body.
 struct Bases {
     pub(package) pool: u32,
     pub(package) words: u32,
@@ -804,11 +723,9 @@ extend Inliner {
         return Inliner { spare: Body::empty() };
     }
 
-    /// Inline into `c`, body `ci`, the calls of the bodies of a lower `level` whose inliner facts allow it
-    /// (`IL_*` facts, `facts` under `bu`; read for those only: a body of another level may be in the works),
-    /// a body with a `unit`
-    /// (per body: its unit when the unit keeps its bodies, else NONE) into a body of that unit only. The
-    /// other bodies and their facts come from `rd`, which notes each read (`oc::Reads`). Whether any inlined.
+    /// Inline eligible lower-level callees into caller `c` (body index `ci`) under budget `bu`,
+    /// honoring `unit` sealing and optional `self.only` site mask. Reads all callee bodies and
+    /// facts through `rd` (`oc::Reads`); returns true if any call was inlined.
     pub(package) fn run(
         self: &mut Self,
         pk: &Package,
@@ -828,12 +745,8 @@ extend Inliner {
         for q in 0..self.sites.len() {
             rd.copied(self.sites[q].callee);
         }
-        // Into the spare body, which then holds the caller's old tables for the next call: their buffers
-        // are reused, not freed and grown again.
         let mut o = replace(&mut self.spare, Body::empty());
         self.build(rd, c, &mut o);
-        // A caller that chooses its run-time copies before its own code runs that code for the build's
-        // features: so does the copy of a callee with such a choice, without it.
         let _ = dispatch_of(pk, c, false, &mut self.disp);
         for q in 0..ast::pick(self.disp.len() != 0, self.sites.len(), 0) {
             let s = self.sites[q];
@@ -845,9 +758,8 @@ extend Inliner {
         return true;
     }
 
-    /// Peel one level of warm direct self-calls in a small, slot-free, scalar-signature self-recursive
-    /// body `c` (body index `ci`) under speed inline budget `bu`, capped at `SELF_PEEL_CAP` instructions.
-    /// Returns whether any self-call was inlined.
+    /// Peel one level of warm direct self-calls in a small, slot-free, scalar-signature
+    /// self-recursive body `c` up to `SELF_PEEL_CAP` instructions; returns true if any peeled.
     pub(package) fn peel_self(self: &mut Self, pk: &Package, ci: u32, bu: Budget, c: &mut Body) bool {
         if bu.all < X64_SPEED.all || c.naked || c.sig == NONE || c.slots.len() != 0 || c.blocks.len() == 0 {
             return false;
@@ -865,7 +777,6 @@ extend Inliner {
         if orig_size == 0 || orig_size > SELF_PEEL_CAP {
             return false;
         }
-        // Verify compact block layout and no disallowed instructions; count warm self-calls and base returns.
         let mut at: u32 = 0;
         let mut nsites: u32 = 0;
         let mut base_ret = false;
@@ -903,7 +814,6 @@ extend Inliner {
         if nsites == 0 || !base_ret || orig_size + nsites * orig_size > SELF_PEEL_CAP {
             return false;
         }
-        // Plan sites and new numbering (caller `c` and callee `c` share the same immutable snapshot).
         self.sites.truncate(0);
         let mut nb: u32 = 0;
         let mut ni: u32 = 0;
@@ -1052,8 +962,6 @@ extend Inliner {
         return true;
     }
 
-    // Mark every warm block of `c` reachable from block 0 that lies on a warm cycle (a self-loop or an
-    // SCC of size >= 2 in the subgraph of non-`BLOCK_RARE` blocks), in O(V + E) via iterative Tarjan.
     fn mark_loops(self: &mut Self, c: &Body) {
         let nb = c.blocks.len();
         fill(&mut self.in_loop, nb, false);
@@ -1151,8 +1059,6 @@ extend Inliner {
         }
     }
 
-    // The sites, and the numbering of the new body: per caller block its first part, a call's part ending
-    // in a jump to the copy, the copy's blocks, then the continuation that holds the rest.
     fn plan(
         self: &mut Self,
         pk: &Package,
@@ -1171,8 +1077,6 @@ extend Inliner {
         let c_multi_always = c_always && !ci_sole;
         let c_small = small(c, bu) || c_multi_always;
         let c_fwd = !c_multi_always && c_small && forwarder(c);
-        // Compute warm loop membership lazily: skipped completely when `Opt::cfg` already proved the
-        // body acyclic, or when no eligible `IL_OK` call site exists in `c`.
         let mut loops_done = false;
         let mut nb: u32 = 0;
         let mut ni: u32 = 0;
@@ -1183,7 +1087,6 @@ extend Inliner {
             let bk = c.blocks[k];
             self.cbmap[k] = nb;
             nb += 1;
-            // A failure path (a cold block, or one that ends the program) keeps its calls but forwarders.
             let end = c.insts[(bk.start + bk.len - 1) as usize].op;
             let warm = (bk.flags & BLOCK_COLD) == 0 && end != O_UNREACHABLE && end != O_PANIC;
             for i in bk.start..bk.start + bk.len {
@@ -1202,6 +1105,7 @@ extend Inliner {
                 ) & IL_OK) == 0 || unit[callee as usize] != NONE && unit[callee as usize] != unit[ci as usize] {
                     if self.trace && callee != NONE && (self.only.len() == 0 || self.only[i as usize]) {
                         let csym = c.syms[t.a as usize];
+                        // Safety: `self.shape_why` is either null or points to `Run.shape_why`, which is immutable during jobs.
                         let sw = if self.shape_why != null && callee as usize < unsafe (*self.shape_why).len() {
                             unsafe (*self.shape_why)[callee as usize]
                         } else {
@@ -1261,12 +1165,6 @@ extend Inliner {
                     pk,
                     e,
                 ) || (f & IL_SOLE) != 0 && sole_n <= 180 && low_frame && !c_multi_always && site_of(c, i, false) == 0));
-                // The only reference to a callee internal to its unit or package (`IL_SOLE`): only at the original
-                // call site (`site_of == 0`, not a copy duplicated by inlining its wrapper); either it reads
-                // or writes an aggregate through a slot of the caller (`slot_params`: capped to avoid merging
-                // multi-thousand-instruction pipeline stages into giant quadratic callers), or at `-O2`/`-O3`
-                // on any warm non-slow call site (net neutral on code size because the callee disappears),
-                // or on a warm loop call site with a higher ceiling.
                 let loop_bloat = e_has_loop && (self.in_loop[k] && (sole_n > 4000 || sole_n > 1500 && size + sole_n > 6500 || size + sole_n > 15000) || !self.in_loop[k] && (sole_n > 2800 && size + sole_n > 9500 || sole_n > 1000 && size + sole_n > 15000) || sole_n > 1000 && !warm_leaf(
                     pk,
                     e,
@@ -1295,16 +1193,7 @@ extend Inliner {
                     0u64
                 };
                 let pgo_cold = pgo_have && pgo_cnt == 0;
-                // A `@cold` callee stays a call unless it is no bigger than one: its callers' code stays small.
                 let cold = pk.syms[c.syms[t.a as usize] as usize].cold && (f & IL_SHRINK) == 0 && !always;
-                // A call in a rare block (`BLOCK_RARE`) takes the callees no bigger than it: a copy there grows the
-                // code for a path that seldom runs (a caller's second round takes it once that path is the
-                // caller's warm one, `Run::warm_copies`). On non-entry, non-loop blocks of larger callers
-                // (`size > 200`), step a `-O3` (`FAST`) site down to `SPEED` so large dispatch switches do not bloat
-                // with medium callees. Inside warm loops, give a bounded bonus to compact warm-leaf helpers, and
-                // at `-O3` allow compact warm-leaf helpers whose non-constant/non-ret ops fit `bu.warm`.
-                // Under PGO, hot call sites (`pgo_cnt >= hot_thresh`) get a 2.5x-3x budget boost while
-                // never-executed sites (`pgo_cold`) allow only tiny `<= 6`-inst `SHRINK` callees.
                 let hot_thresh = if self.pgo_hot != 0 {
                     self.pgo_hot
                 } else {
@@ -1325,9 +1214,6 @@ extend Inliner {
                     e,
                     hot_warm,
                 ) <= hot_warm;
-                // Protect small fast-path wrappers (e.g. `Vector::push`) from absorbing allocating or
-                // non-leaf slow-path callees (`Vector::reserve`) on a bypassable conditional branch,
-                // even when `BLOCK_RARE` is absent: keeping the wrapper small lets callers inline it.
                 let slow_site = c_small && !c_fwd && k != 0 && !self.in_loop[k] && (bk.flags & BLOCK_RARE) == 0 && !always && !pgo_hot && (f & IL_SHRINK) == 0 && (calls_alloc_or_cold(
                     pk,
                     e,
@@ -1399,10 +1285,6 @@ extend Inliner {
                 } else {
                     (f & cf) != 0 || cf == IL_SHRINK && (f & IL_CHEAP) != 0 && warm_leaf(pk, e)
                 };
-                // A float rewrite the caller allows and the callee does not would apply to the copy (of a
-                // callee that computes with floats). A constant-time callee's copy runs unchecked in a caller
-                // that is not. A callee compiled for processor features the caller's lack keeps its own
-                // registers and instructions.
                 if (c.fmath & ~e.fmath) != 0 && (f & IL_FLOAT) != 0 || e.ct && !c.ct || !pk.cpu_of(e).within(
                     pk.cpu_of(c),
                 ) || !warm && (f & IL_FWD) == 0 && !always || cold || size + e.insts.len() as u32 > ast::pick(
@@ -1468,7 +1350,7 @@ extend Inliner {
                 }
                 let extra = Inliner::site_assumes(c, e, k, i, t, [], Option::<&mut Body>::None);
                 size += e.insts.len() as u32 + extra;
-                ni += extra + 1; // emitted entry-contract assumes + the jump to the copy
+                ni += extra + 1;
                 let s = Site {
                     inst: i,
                     cold: bk.flags & BLOCK_RARE,
@@ -1533,7 +1415,6 @@ extend Inliner {
         }
     }
 
-    // The new body into `o`, in the numbering `plan` chose.
     fn build(self: &mut Self, rd: &oc::Reads, c: &Body, o: &mut Body) {
         o.clear();
         self.reserve(rd, c, o);
@@ -1576,7 +1457,6 @@ extend Inliner {
                     si += 1;
                     let t = c.insts[i as usize];
                     let e = rd.body(s.callee);
-                    // The part before the call jumps to the copy's entry with the call's arguments.
                     self.args.truncate(0);
                     for q in 0..t.aux as u32 {
                         let a = self.cval(c.pool[(t.c + q) as usize]);
@@ -1604,13 +1484,10 @@ extend Inliner {
                     let cur_site = site_of(c, i, false);
                     let mut site = site_of(c, i, true);
                     if (cur_site == 0 || !Inliner::site_has_scope(c, cur_site)) && site != 0 && Inliner::exclusive(e) {
-                        // A site of its own: the copy's instructions alone hold it (`Scope`).
                         o.lines.push(c.lines[site as usize]);
                         site = o.lines.len() as u32 - 1;
                         Inliner::scopes(e, &s, site, o);
                     }
-                    // When an inlined call executes unconditionally in the caller's entry block (no earlier
-                    // instruction in block 0 may trap or diverge), its parameter bool/range facts transfer.
                     if k == 0 && (e.bools != 0 || e.ranges.len() != 0 || e.rels.len() != 0 || e.field_ranges.len() != 0 || e.field_rels.len() != 0) {
                         let c0 = c.blocks[0];
                         let mut any_ep = false;
@@ -1629,7 +1506,6 @@ extend Inliner {
                         }
                     }
                     self.copy(e, &s, c.locs[i as usize], site, have_counts, ck, o);
-                    // The continuation: the call's result as its parameter.
                     start = o.insts.len() as u32;
                     if s.kparam == NONE {
                         ps = 0;
@@ -1661,11 +1537,6 @@ extend Inliner {
         }
     }
 
-    // Each table of the new body `o` at its size (the instructions, blocks and parameters `plan` numbered,
-    // the copies' tables), or at a bound (the jumps' and returns' edges, the symbols and messages, the
-    // sites' own `lines` entries), so that no copy grows a table by doubling. The instruction, block,
-    // parameter and pool tables take a quarter more: the first walk adds constants and hoisted copies, the
-    // loop passes preheaders, and a full table would double for those few.
     @noinline
     fn reserve(self: &Self, rd: &oc::Reads, c: &Body, o: &mut Body) {
         let mut pool = c.pool.len();
@@ -1677,11 +1548,10 @@ extend Inliner {
         for x in 0..self.sites.len() {
             let s = self.sites[x];
             let e = rd.body(s.callee);
-            // The jump's edge passes the call's arguments; a `ret`, a block's terminator, passes one value.
             pool += e.pool.len() + 2 + c.insts[s.inst as usize].aux as usize + 3 * e.blocks.len();
             words += e.words.len();
             slots += e.slots.len();
-            lines += e.lines.len(); // entry 0 is the caller's own; one for the site's scopes
+            lines += e.lines.len();
             syms += e.syms.len();
             msgs += e.msgs.len();
         }
@@ -1702,7 +1572,6 @@ extend Inliner {
         o.msgs.reserve(msgs);
     }
 
-    // The new value of caller value `v`.
     const fn cval(self: &Self, v: Value) Value {
         if v == VNONE || (v & VPARAM) != 0 {
             return v;
@@ -1721,7 +1590,6 @@ extend Inliner {
         }
     }
 
-    // Caller instruction `t` with its values, blocks and pool lists in the new numbering.
     @always_inline
     const fn caller_inst(self: &mut Self, c: &Body, t0: Inst, o: &mut Body) Inst {
         let mut t = t0;
@@ -1775,8 +1643,6 @@ extend Inliner {
         }
     }
 
-    // Whether instruction `i` in entry block 0 of `c` is reached unconditionally on every call:
-    // no earlier instruction in block 0 may trap, call, or diverge.
     const fn entry_reaches(c: &Body, i: u32) bool {
         let b0 = c.blocks[0];
         for j in b0.start..i {
@@ -1788,7 +1654,6 @@ extend Inliner {
         return true;
     }
 
-    // Whether raw caller value `v` in `c` is an entry parameter of `c`.
     const fn is_entry_param(c: &Body, v: Value) bool {
         if (v & VPARAM) == 0 || (v & VFLAG) != 0 || c.blocks.len() == 0 {
             return false;
@@ -1798,9 +1663,6 @@ extend Inliner {
         return p >= c0.param_start && p < c0.param_start + c0.param_len as u32;
     }
 
-    // Count (when `emit == false`) or emit (when `emit == true`) zero-cost `O_ASSUME` instructions
-    // right before an inlined call's jump so proved callee `ranges`/`rels` survive inlining at
-    // non-entry sites and on non-entry-param arguments (slice lengths, struct fields, captures).
     fn site_assumes(c: &Body, e: &Body, k: usize, i: u32, t: Inst, args: []Value, o: Option<&mut Body>) u32 {
         if c.ct || e.ct || e.ranges.len() == 0 && e.rels.len() == 0 || e.blocks.len() == 0 {
             return 0;
@@ -1947,8 +1809,6 @@ extend Inliner {
         let _ = Inliner::site_assumes(c, e, k, i, t, args.as_slice(), Some(o));
     }
 
-    // Transfer callee `e`'s `bools` and `ranges` for parameters passed directly from caller `c`'s entry
-    // parameters at an unconditional entry-block call site.
     @noinline
     fn merge_facts(c: &Body, e: &Body, args: &Vector<Value>, o: &mut Body) {
         if e.bools == 0 && e.ranges.len() == 0 && e.rels.len() == 0 && e.field_ranges.len() == 0 && e.field_rels.len() == 0 {
@@ -2134,7 +1994,6 @@ extend Inliner {
         }
     }
 
-    // Whether caller `c` already attaches any `Scope` to inlined site `site`.
     const fn site_has_scope(c: &Body, site: u32) bool {
         for x in 0..c.scopes.len() {
             if c.scopes[x].site == site {
@@ -2144,8 +2003,6 @@ extend Inliner {
         return false;
     }
 
-    // Whether callee `e` has an exclusive reference or view parameter (`REF_NOALIAS`; plain by-value
-    // aggregate copies already arrive in private caller slots and need no inline scope).
     const fn exclusive(e: &Body) bool {
         let np = e.pool[e.sig as usize];
         for k in 0..e.refs.len() {
@@ -2157,11 +2014,6 @@ extend Inliner {
         return false;
     }
 
-    // The scopes of callee `e`'s exclusive parameters and their `@owned` pointer fields in its copy for
-    // site `s` at `lines` entry `site`: a reference's root is the copy's parameter; a view's (`REF_INNER`)
-    // are the copies of the loads of its element pointer, when the callee reads the parameter only as
-    // loads' address; an `@owned` field's are its pointer loads when the parameter does not escape and
-    // the field is not overwritten in `e`.
     @noinline
     fn scopes(e: &Body, s: &Site, site: u32, o: &mut Body) {
         if e.refs.len() == 0 && e.owned.len() == 0 {
@@ -2200,8 +2052,6 @@ extend Inliner {
     @noinline
     fn scopes_owned(e: &Body, s: &Site, site: u32, o: &mut Body) {
         let e0 = e.blocks[0];
-        // Preserve `@owned` fields of exclusive non-view parameters when `e` uses the parameter only for
-        // loads/stores/ptradd/icmp (no escape) and never overwrites the `@owned` field.
         let mut loads = Vector::<u32>::new();
         let insts = e.insts.as_slice();
         let pool = e.pool.as_slice();
@@ -2254,7 +2104,6 @@ extend Inliner {
                         }
                         continue;
                     }
-                    // No `O_LOAD`, `O_STORE`, or `O_ICMP` has `U_POOL` or `U_EDGE`, so any hit escapes `p`.
                     if (m & lv::U_A) != 0 && t.a == p || (m & lv::U_B) != 0 && t.b == p || (m & lv::U_C) != 0 && t.c == p {
                         safe = false;
                         break;
@@ -2309,7 +2158,6 @@ extend Inliner {
         }
     }
 
-    // Whether body `e` uses value `p` only as a load's address.
     fn loads_only(e: &Body, p: Value) bool {
         let mut uses = Vector::<Value>::new();
         for x in 0..e.insts.len() {
@@ -2331,9 +2179,6 @@ extend Inliner {
         return true;
     }
 
-    // Copy callee `e` into `o` for site `s` (the call at location `loc`, inlined from the caller's statement
-    // at `site`): its tables appended, its blocks and values at the site's bases, each `ret` a jump to
-    // the continuation.
     @noinline
     fn copy(self: &mut Self, e: &Body, s: &Site, loc: u32, site: u32, have_counts: bool, ck: u64, o: &mut Body) {
         let bs = Bases {
@@ -2345,7 +2190,6 @@ extend Inliner {
         o.pool.extend_copy(&e.pool);
         o.words.extend_copy(&e.words);
         o.slots.extend_copy(&e.slots);
-        // Entry 0, "no location", is the caller's own.
         if e.lines.len() > 1 {
             o.lines.extend_from_slice(e.lines[1..e.lines.len()]);
         }
@@ -2421,7 +2265,6 @@ extend Inliner {
         }
     }
 
-    // The body number in `syms` of package entry `x` (a symbol or a message), added when new.
     fn ref_in(m: &mut Map<u32, u32>, syms: &mut Vector<u32>, x: u32) u32 {
         let found = switch m.get(&x) {
             Some(k) => *k,
@@ -2446,12 +2289,10 @@ extend Inliner {
         }
     }
 
-    // Callee instruction `t0`, copied for site `s` with table bases `bs` into `o`.
     @always_inline
     fn callee_inst(self: &mut Self, t0: Inst, s: &Site, bs: &Bases, o: &mut Body) Inst {
         let mut t = t0;
         if unlikely(t.op == O_RET) {
-            // A jump to the continuation, with the result.
             self.args.truncate(0);
             if s.kparam != NONE {
                 self.args.push(ev(*s, t.a));
@@ -2535,7 +2376,6 @@ extend Inliner {
         }
     }
 
-    // A signature record at `sig` of the copy: its aggregate layouts moved by `base`.
     const fn sig_fix(self: &mut Self, o: &mut Body, sig: u32, base: u32) {
         if self.done[sig as usize] {
             return;
@@ -2550,14 +2390,11 @@ extend Inliner {
     }
 }
 
-// The body index of the function direct call `t` of `c` calls (NONE: none defined).
 const fn callee_of(pk: &Package, c: &Body, t: Inst) u32 {
     let sy = pk.syms[c.syms[t.a as usize] as usize];
     return ast::pick(sy.kind == SK_FUNC && sy.def != NONE, sy.def, NONE);
 }
 
-// The inline site of caller instruction `i` of `c`: the call it came from, 0 for the caller's own; with
-// `copy`, that of an instruction inlined from it: its own location when it is the caller's.
 const fn site_of(c: &Body, i: u32, copy: bool) u32 {
     let s = if c.inl.len() != 0 {
         c.inl[i as usize]
@@ -2571,7 +2408,6 @@ const fn site_of(c: &Body, i: u32, copy: bool) u32 {
     };
 }
 
-// Total bytes of the stack slots of body `b`.
 const fn slot_bytes(b: &Body) u64 {
     let mut sum: u64 = 0;
     for s in 0..b.slots.len() {
@@ -2580,7 +2416,6 @@ const fn slot_bytes(b: &Body) u64 {
     return sum;
 }
 
-// The new value of callee value `v` at site `s`.
 const fn ev(s: Site, v: Value) Value {
     if v == VNONE {
         return v;

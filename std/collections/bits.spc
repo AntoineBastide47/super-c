@@ -1,101 +1,101 @@
-// Bit containers over 64-bit words: `BitSet<N>`, a fixed set of N bits stored inline (C++ `std::bitset`);
-// `BitVec<A>`, a growable bit array whose words come from allocator A; and `BitField<LO, WIDTH>`, a
-// zero-sized descriptor of a bit range inside an unsigned integer word (hardware registers, wire formats).
-// Bit i lives in word i / 64 at bit i % 64. Invariant: the bits of the last word past the length are zero;
-// every operation keeps it, so counts, comparisons and hashes read whole words.
-//
-// Complexity: bit access (`get`, `set`, `insert`, `remove`, `toggle`) and `pop` are O(1); `push` is
-// amortized O(1) (geometric growth); whole-container operations (`count_ones`, `any`, `all`, `set_all`,
-// `clear_all`, `toggle_all`, the set operations, the subset tests, shifts, `==`, `hash_into`, `clone`) are
-// O(N / 64) word operations, branch-free so that the C compiler vectorizes them; `first_one`, `last_one`
-// and `next_one` are O(words scanned); a full `ones()` iteration is O(words + set bits); `to_string` and
-// `parse` are O(N). `resize` is O(added bits / 64 + 1); `truncate` and `clear` are O(1).
-// Set operations by value are the operators: union `a | b`, intersection `a & b`, difference `a & ~b`,
-// symmetric difference `a ^ b` (BitSet only); in place they are the `*_with` methods. `s[i]` reads bit i and
-// `s[a..b]` packs at most 64 bits into a u64, bit a at bit 0.
-// Invalidation: a BitSet is a value and never invalidates. A BitVec operation that grows (`push`, `reserve`,
-// `resize`) may move the words: it invalidates every pointer taken from `words()` or `words_mut()`; the
-// borrow rules already keep views and `Ones` iterators from living across a mutation.
-// Allocation: BitSet never allocates. BitVec holds one block of `capacity() / 64` words from its allocator,
-// frees it on drop, and `clone` allocates through a copy of the allocator handle.
-// Thread safety: no internal synchronization. BitSet is `Send` and `Sync`; BitVec is when its allocator is.
-// Shared reads may run concurrently; a mutation needs exclusive access, as the borrow rules require.
-
+// Bit containers over 64-bit words: inline `BitSet<N>`, growable `BitVec<A = Global>`, and
+// zero-sized word bit-range descriptor `BitField<LO, WIDTH>`. Bit `i` lives in word `i / 64` at
+// bit `i % 64`; unused high bits in the final word are always zero so wordwise counts, hashes, and
+// comparisons stay branch-free. Single-bit operations are O(1); whole-container ops are O(N / 64).
 import std::spec::seq as *;
 
-// The most words of a BitVec: its capacity in bits is a `usize` (and the bytes fit a block).
 const BITVEC_WORDS_MAX: usize = usize::MAX / 64;
 
 static_assert(BITVEC_WORDS_MAX <= isize::MAX as usize / sizeof(u64), "the words of a BitVec fit a block");
 
-// The referents of `index`: a bit is not addressable, so `s[i]` borrows one of these.
+// Static referents returned by `Index<bool>` since individual bits are not addressable.
 const BOOLS: [bool; 2] = [false, true];
 
-/// N bits stored inline in `(N + 63) / 64` words; a plain `Copy` value with no allocation. The default
-/// value has every bit clear.
+/// Fixed-size set of `N` bits stored inline in `(N + 63) / 64` 64-bit words with zero allocation.
+///
+/// Complexity: single-bit access is O(1); set operations, shifts, and `count_ones` are O(N / 64).
+///
+/// ```superc
+/// # import std::collections::bits as *;
+/// # fn main() i32 {
+/// let mut s = BitSet::<128>::new();
+/// s.insert(3);
+/// s.insert(70);
+/// assert(s.get(70) && s.count_ones() == 2);
+/// assert(s.first_one() == Some(3));
+/// # return 0;
+/// # }
+/// ```
 pub struct BitSet<const N: usize> {
-    words: [u64; (N + 63) / 64], // bits past N in the last word stay zero
+    words: [u64; (N + 63) / 64],
 }
 
-/// A growable array of bits in words from allocator A. The default value is empty and allocates nothing.
+/// Growable bit array backed by a geometrically resized 64-bit word buffer from allocator `A`.
+///
+/// Complexity: `get`, `set`, `toggle`, and `pop` are O(1); `push` is amortized O(1);
+/// whole-vector operations are O(len / 64).
+///
+/// ```superc
+/// # import std::collections::bits as *;
+/// # fn main() i32 {
+/// let mut bv = BitVec::<Global>::new();
+/// bv.push(true);
+/// bv.push(false);
+/// bv.push(true);
+/// assert(bv.len() == 3 && bv.count_ones() == 2);
+/// # return 0;
+/// # }
+/// ```
 pub struct BitVec<A: Allocator = Global>
     invariant words_for(self.len) <= self.cap && block(self.words).len() == self.cap as int && self.cap <= BITVEC_WORDS_MAX
     invariant owns_array::<u64, A>(self.words, self.cap)
 {
     @owned
-    words: *mut u64, // owned block of `cap` words; null while cap == 0
-    len: usize, // bits in use; the bits past len in word (len - 1) / 64 stay zero
-    cap: usize, // words allocated
+    words: *mut u64,
+    len: usize,
+    cap: usize,
     alloc: A,
 }
 
-// A BitVec owns its words, so it may cross threads when its allocator may.
+// Safety: `BitVec` owns its word buffer and allocator exclusively.
 unsafe extend<A: Allocator + Send> BitVec<A> as Send {}
 
+// Safety: shared references never mutate the word buffer.
 unsafe extend<A: Allocator + Sync> BitVec<A> as Sync {}
 
-/// The indices of the set bits of a `BitSet` or `BitVec`, in increasing order from `next` and in
-/// decreasing order from `next_back`. A clear word costs one test; a set bit costs one count-zeros.
+/// Double-ended iterator yielding the ascending or descending indices of set bits (`1`).
 pub struct Ones<'a>
     invariant self.front <= self.back && self.back <= usize::MAX / 64 && (self.front == self.back ==> self.back_bits == 0)
     invariant self.words.len == 0 ==> self.back == 0 && self.front_bits == 0 && self.back_bits == 0
     invariant self.words.len > 0 ==> self.back < self.words.len
 {
     words: []'a u64,
-    front: usize, // the word `front_bits` comes from
-    back: usize, // the word `back_bits` comes from; equal to `front` once the two ends meet
-    front_bits: u64, // set bits of word `front` not yet returned
-    back_bits: u64, // set bits of word `back` not yet returned; zero once the ends meet
+    front: usize,
+    back: usize,
+    front_bits: u64,
+    back_bits: u64,
 }
 
-/// Why `BitSet::parse` rejected its text.
+/// Error returned by [`BitSet::parse`] on invalid binary text.
 @derive(Eq, Format)
 pub enum ParseBitsError {
-    /// The byte at this offset is not '0' or '1'.
-    InvalidDigit(usize),
-    /// The text holds more than N digits.
-    TooLong,
+    InvalidDigit(usize), /// byte offset of the first non-`'0'`/`'1'` byte
+    TooLong, /// input string exceeds the target bit width `N`
 }
 
-/// An unsigned integer type that holds a `BitField`: u8, u16, u32, u64 or usize. Only this module
-/// implements it.
+/// Unsigned integer word usable as the carrier type of a [`BitField`].
 pub interface BitWord: Copy {
-    /// The width of the type in bits.
+    /// Return the bit width of this word type.
     fn word_bits() u32;
-    /// The value, zero-extended.
+    /// Widen this word value zero-extended to `u64`.
     fn word_to_u64(self: Self) u64;
-    /// The low `word_bits()` bits of `v`.
+    /// Narrow a `u64` value back into this word type.
     fn word_from_u64(v: u64) Self;
 }
 
-/// The bits LO .. LO + WIDTH of an unsigned word, as a zero-sized descriptor: `type Mode = BitField<4, 3>;`
-/// then `Mode::get(reg)` and `Mode::set(reg, 5)`. WIDTH 0, a field past bit 63, and a word type narrower
-/// than LO + WIDTH fail the build.
+/// Zero-sized descriptor of a contiguous `WIDTH`-bit field starting at bit `LO` inside a [`BitWord`].
 @derive(Copy)
 pub struct BitField<const LO: u32, const WIDTH: u32> {}
-
-// Word kernels shared by BitSet and BitVec. Every slice pair has one length. The loops do not branch on the
-// data, and a `[]mut u64` parameter is `restrict` in C, so the C compiler vectorizes them.
 
 const fn words_count(w: []u64) usize {
     let mut c: usize = 0;
@@ -113,7 +113,6 @@ const fn words_any(w: []u64) bool {
     return acc != 0;
 }
 
-// Every bit set: each word but the last is all ones and the last equals `last`, the mask of its used bits.
 const fn words_all(w: []u64, last: u64) bool {
     if w.len == 0 {
         return true;
@@ -193,12 +192,10 @@ const fn words_fill(d: []mut u64, v: u64) {
     }
 }
 
-// The mask of the used bits of the last word of `nbits` bits: all ones when nbits is a multiple of 64.
 const fn last_mask(nbits: usize) u64 {
     return u64::MAX >> ((64 - nbits % 64) % 64) as u64;
 }
 
-// Clears the bits past `nbits` in the last word of `d`.
 const fn words_trim(d: []mut u64, nbits: usize)
     panics if false
 {
@@ -207,8 +204,6 @@ const fn words_trim(d: []mut u64, nbits: usize)
     }
 }
 
-// The largest value of a field of `width` bits at bit `lo`. Evaluated in a constant initializer, so a field
-// that is empty or passes bit 63 fails the build.
 const fn field_max(lo: u32, width: u32) u64 {
     if width == 0 || width > 64 || lo > 64 - width {
         panic("a BitField needs 1 to 64 bits that end at or below bit 64");
@@ -216,7 +211,6 @@ const fn field_max(lo: u32, width: u32) u64 {
     return u64::MAX >> (64 - width) as u64;
 }
 
-// The words that hold `nbits` bits, without the overflow of `(nbits + 63) / 64`.
 const fn words_for(nbits: usize) usize
     ensures |r| r as int == (nbits as int + 63) / 64
     ensures |r| nbits as int <= r as int * 64
@@ -224,7 +218,6 @@ const fn words_for(nbits: usize) usize
     return nbits / 64 + (nbits % 64 + 63) / 64;
 }
 
-// `d` = `s` moved toward higher indices by k bits, low words zero. The caller trims the last word.
 const fn words_shl(d: []mut u64, s: []u64, k: usize) {
     let n = d.len;
     let ws = k / 64;
@@ -248,7 +241,6 @@ const fn words_shl(d: []mut u64, s: []u64, k: usize) {
     }
 }
 
-// `d` = `s` moved toward lower indices by k bits, high words zero.
 const fn words_shr(d: []mut u64, s: []u64, k: usize) {
     let n = d.len;
     let ws = k / 64;
@@ -291,26 +283,23 @@ const fn words_set(d: []mut u64, i: usize, value: bool)
     d[i / 64] = d[i / 64] & ~(1u64 << b) | value as u64 << b;
 }
 
-// Whether bit `i` of word sequence `ws` is 1.
+/// Ghost predicate returning whether bit `i` in packed 64-bit word sequence `ws` is set.
 pub spec fn bit_at(ws: Seq<u64>, i: usize) bool
     requires (i / 64) as int < ws.len()
 {
     return (ws[(i / 64) as int] >> (i % 64) as u64 & 1) != 0;
 }
 
-// Setting bit `b` of a 64-bit word leaves every other bit `c` unchanged.
 lemma word_set_other(w: u64, b: u64, c: u64, v: bool)
     requires b < 64 && c < 64 && b != c
     ensures ((w & ~(1u64 << b) | v as u64 << b) >> c & 1) == (w >> c & 1)
 {}
 
-// Setting bit `b` of a 64-bit word sets bit `b` to `v`.
 lemma word_set_self(w: u64, b: u64, v: bool)
     requires b < 64
     ensures ((w & ~(1u64 << b) | v as u64 << b) >> b & 1) != 0 == v
 {}
 
-// Toggling bit `b` of a 64-bit word inverts bit `b` and leaves every other bit `c` unchanged.
 lemma word_toggle_self(w: u64, b: u64)
     requires b < 64
     ensures ((w ^ 1u64 << b) >> b & 1) != 0 == !((w >> b & 1) != 0)
@@ -321,13 +310,11 @@ lemma word_toggle_other(w: u64, b: u64, c: u64)
     ensures ((w ^ 1u64 << b) >> c & 1) == (w >> c & 1)
 {}
 
-// Clearing bit `b` of a 64-bit word leaves every other bit `c` unchanged.
 lemma word_clear_other(w: u64, b: u64, c: u64)
     requires b < 64 && c < 64 && b != c
     ensures ((w & ~(1u64 << b)) >> c & 1) == (w >> c & 1)
 {}
 
-// Pushing a bit at `n0` leaves any single earlier bit `j < n0` unchanged.
 lemma words_push_bit(
     b0: Seq<u64>,
     b1: Seq<u64>,
@@ -362,7 +349,6 @@ lemma words_push_bit(
     }
 }
 
-// Pushing a bit at `n0` sets `bit_at` at `n0` to `value` and preserves all bits below `n0`.
 lemma words_push_frame(b0: Seq<u64>, b1: Seq<u64>, b2: Seq<u64>, c0: usize, n0: usize, prev: u64, nw: u64, value: bool)
     requires (n0 as int + 64) / 64 <= BITVEC_WORDS_MAX as int
     requires words_for(n0) <= c0 && c0 as int == b0.len()
@@ -423,7 +409,6 @@ const fn words_last_one(w: []u64) Option<usize> {
     return None;
 }
 
-// Bits r of a container of `nbits` bits, bit r.start at bit 0. Panics outside 0..nbits or above 64 bits.
 const fn words_range(w: []u64, nbits: usize, r: Range<usize>) u64 {
     if r.inclusive && r.end >= nbits {
         panic("bits[a..b]: range out of bounds");
@@ -449,7 +434,6 @@ const fn words_range(w: []u64, nbits: usize, r: Range<usize>) u64 {
     return v & u64::MAX >> (64 - width) as u64;
 }
 
-// The chunks `words_hash_into` writes: the bit count, then words `0..n` of `w`.
 spec fn words_chunks(w: Seq<u64>, nbits: usize, n: int) Seq<Seq<u8>>
     requires 0 <= n && n <= w.len()
     decreases n
@@ -461,7 +445,6 @@ spec fn words_chunks(w: Seq<u64>, nbits: usize, n: int) Seq<Seq<u8>>
     };
 }
 
-// Word sequences equal below `n` write equal chunks there.
 lemma words_chunks_eq(a: Seq<u64>, b: Seq<u64>, nbits: usize, n: int)
     requires 0 <= n && n <= a.len() && n <= b.len() && forall k in 0..n { a[k] == b[k] }
     ensures words_chunks(a, nbits, n) == words_chunks(b, nbits, n)
@@ -472,7 +455,6 @@ lemma words_chunks_eq(a: Seq<u64>, b: Seq<u64>, nbits: usize, n: int)
     }
 }
 
-// The words below `nbits` of two equivalent bit vectors write equal chunks.
 lemma bitvec_chunks_eq(wa: Seq<u64>, wb: Seq<u64>, nbits: usize)
     requires words_for(nbits) as int <= wa.len() && words_for(nbits) as int <= wb.len()
     requires forall k in 0..words_for(nbits) { wa[k as int] == wb[k as int] }
@@ -506,7 +488,6 @@ fn words_hash_into<H: Hasher>(w: []u64, nbits: usize, h: &mut H)
     }
 }
 
-// `{i, j, ..}`: the set bits in increasing order.
 fn words_fmt(w: []u64) String
     requires w.len <= usize::MAX / 64 + 1
     panics if true
@@ -526,20 +507,21 @@ fn words_fmt(w: []u64) String
 }
 
 extend<const N: usize> BitSet<N> {
-    /// Every bit clear.
+    /// Create a bit set with all `N` bits cleared to `false`.
     pub const fn new() BitSet<N> {
         return BitSet::<N> { words: [0; (N + 63) / 64] };
     }
 
-    /// Every bit set.
+    /// Create a bit set with all `N` bits set to `true`.
     pub const fn full() BitSet<N> {
         let mut s = BitSet::<N>::new();
         s.set_all();
         return s;
     }
 
-    /// The set whose bit i is bit i of `v`; `None` when `v` has a bit at or above N. Fails the build for
-    /// N above 64.
+    /// Construct a [`BitSet`] from the low `N` bits of `v`, returning `None` if any bit at `>= N` is set.
+    ///
+    /// Note: requires `N <= 64` at compile time.
     pub const fn from_u64(v: u64) Option<BitSet<N>>
         ensures |r| r.is_some() == (N >= 64 || v >> N as u64 == 0)
         ensures |r| switch r {
@@ -559,7 +541,9 @@ extend<const N: usize> BitSet<N> {
         return Some(s);
     }
 
-    /// The bits as an integer, bit i at bit i; never loses a bit. Fails the build for N above 64.
+    /// Pack the bits of `self` into the low `N` bits of a `u64` (0 for `N == 0`).
+    ///
+    /// Note: requires `N <= 64` at compile time.
     pub const fn to_u64(self: &BitSet<N>) u64
         ensures |r| N == 0 && r == 0 || N > 0 && r == self.words[0]
     {
@@ -571,14 +555,16 @@ extend<const N: usize> BitSet<N> {
         return self.words[z];
     }
 
-    /// Whether bit `i` of the set is 1: bit `i % 64` of word `i / 64`.
+    /// Ghost predicate returning whether bit `i` (`i < N`) is set.
     pub spec fn has(self: &BitSet<N>, i: usize) bool
         requires i < N
     {
         return (self.words[i / 64] >> (i % 64) as u64 & 1) != 0;
     }
 
-    /// Whether bit i is set. Panics when i >= N.
+    /// Return whether bit `i` is set.
+    ///
+    /// Panics: `i >= N`.
     pub const fn get(self: &BitSet<N>, i: usize) bool
         panics if i >= N
         ensures |r| r == self.has(i)
@@ -589,7 +575,9 @@ extend<const N: usize> BitSet<N> {
         return words_get(self.words, i);
     }
 
-    /// Writes `value` to bit i without a branch. Panics when i >= N.
+    /// Set bit `i` to `value`.
+    ///
+    /// Panics: `i >= N`.
     pub const fn set(self: &mut BitSet<N>, i: usize, value: bool)
         panics if i >= N
         ensures self.has(i) == value
@@ -611,7 +599,9 @@ extend<const N: usize> BitSet<N> {
         };
     }
 
-    /// Sets bit i. Panics when i >= N.
+    /// Set bit `i` to `true`.
+    ///
+    /// Panics: `i >= N`.
     pub const fn insert(self: &mut BitSet<N>, i: usize)
         panics if i >= N
         ensures self.has(i) == true
@@ -620,7 +610,9 @@ extend<const N: usize> BitSet<N> {
         self.set(i, true);
     }
 
-    /// Clears bit i. Panics when i >= N.
+    /// Clear bit `i` to `false`.
+    ///
+    /// Panics: `i >= N`.
     pub const fn remove(self: &mut BitSet<N>, i: usize)
         panics if i >= N
         ensures self.has(i) == false
@@ -629,7 +621,9 @@ extend<const N: usize> BitSet<N> {
         self.set(i, false);
     }
 
-    /// Inverts bit i. Panics when i >= N.
+    /// Invert bit `i`.
+    ///
+    /// Panics: `i >= N`.
     pub const fn toggle(self: &mut BitSet<N>, i: usize)
         panics if i >= N
         ensures self.has(i) == !old(*self).has(i)
@@ -652,94 +646,94 @@ extend<const N: usize> BitSet<N> {
         };
     }
 
-    /// Sets every bit.
+    /// Set all `N` bits to `true`.
     pub const fn set_all(self: &mut BitSet<N>) {
         words_fill(self.words, u64::MAX);
         words_trim(self.words, N);
     }
 
-    /// Clears every bit.
+    /// Clear all `N` bits to `false`.
     pub const fn clear_all(self: &mut BitSet<N>) {
         words_fill(self.words, 0);
     }
 
-    /// Inverts every bit (`~s` by value).
+    /// Invert all `N` bits.
     pub const fn toggle_all(self: &mut BitSet<N>) {
         words_not(self.words);
         words_trim(self.words, N);
     }
 
-    /// The number of set bits.
+    /// Return the number of bits set to `true`.
     pub const fn count_ones(self: &BitSet<N>) usize {
         return words_count(self.words);
     }
 
-    /// Whether some bit is set.
+    /// Return `true` if at least one bit is set.
     pub const fn any(self: &BitSet<N>) bool {
         return words_any(self.words);
     }
 
-    /// Whether every bit is set; true for N = 0.
+    /// Return `true` if every bit in `0..N` is set.
     pub const fn all(self: &BitSet<N>) bool {
         return words_all(self.words, last_mask(N));
     }
 
-    /// The lowest set bit.
+    /// Return the lowest index of a set bit, or `None` if all bits are clear.
     pub const fn first_one(self: &BitSet<N>) Option<usize> {
         return words_next_one(self.words, 0);
     }
 
-    /// The highest set bit.
+    /// Return the highest index of a set bit, or `None` if all bits are clear.
     pub const fn last_one(self: &BitSet<N>) Option<usize> {
         return words_last_one(self.words);
     }
 
-    /// The lowest set bit at or after `from`; `None` when there is none or `from >= N`.
+    /// Return the lowest index `>= from` of a set bit, or `None` if none exists.
     pub const fn next_one(self: &BitSet<N>, from: usize) Option<usize> {
         return words_next_one(self.words, from);
     }
 
-    /// The set bits in increasing order (decreasing from `next_back`).
+    /// Return a double-ended iterator over all set bit indices.
     pub const fn ones(self: &BitSet<N>) Ones {
         return Ones::of(self.words);
     }
 
-    /// Adds the bits of `other` (`s |= other`).
+    /// Compute `self |= other` in place.
     pub const fn union_with(self: &mut BitSet<N>, other: &BitSet<N>) {
         words_or(self.words, other.words);
     }
 
-    /// Keeps the bits also in `other` (`s &= other`).
+    /// Compute `self &= other` in place.
     pub const fn intersect_with(self: &mut BitSet<N>, other: &BitSet<N>) {
         words_and(self.words, other.words);
     }
 
-    /// Clears the bits set in `other` (`s &= ~other`).
+    /// Compute `self &= ~other` in place.
     pub const fn difference_with(self: &mut BitSet<N>, other: &BitSet<N>) {
         words_and_not(self.words, other.words);
     }
 
-    /// Inverts the bits set in `other` (`s ^= other`).
+    /// Compute `self ^= other` in place.
     pub const fn symmetric_difference_with(self: &mut BitSet<N>, other: &BitSet<N>) {
         words_xor(self.words, other.words);
     }
 
-    /// Whether every bit of `self` is set in `other`.
+    /// Return `true` if every bit set in `self` is also set in `other`.
     pub const fn is_subset(self: &BitSet<N>, other: &BitSet<N>) bool {
         return words_is_subset(self.words, other.words);
     }
 
-    /// Whether every bit of `other` is set in `self`.
+    /// Return `true` if every bit set in `other` is also set in `self`.
     pub const fn is_superset(self: &BitSet<N>, other: &BitSet<N>) bool {
         return words_is_subset(other.words, self.words);
     }
 
-    /// Whether no bit is set in both.
+    /// Return `true` if `self` and `other` share no set bits.
     pub const fn is_disjoint(self: &BitSet<N>, other: &BitSet<N>) bool {
         return words_is_disjoint(self.words, other.words);
     }
 
-    /// N characters '0' and '1', bit N - 1 first (C++ `to_string`).
+    /// Render the `N` bits as an MSB-first binary string of `'0'` and `'1'`.
     pub fn to_string(self: &BitSet<N>) String {
         let mut s = String::with_capacity(N);
         for k in 0..N {
@@ -748,8 +742,9 @@ extend<const N: usize> BitSet<N> {
         return s;
     }
 
-    /// The set that `to_string` renders as `text`: at most N digits '0' or '1', the last one bit 0; the
-    /// bits past the text's length are clear (C++ `bitset(string)`).
+    /// Parse an MSB-first binary string (`'0'`/`'1'`, at most `N` digits) into a [`BitSet`].
+    ///
+    /// Errors: returns [`ParseBitsError::TooLong`] if `text.len() > N`, or [`ParseBitsError::InvalidDigit`] on any other byte.
     pub const fn parse(text: str) Result<BitSet<N>, ParseBitsError> {
         let n = text.len();
         if n > N {
@@ -768,19 +763,19 @@ extend<const N: usize> BitSet<N> {
 }
 
 extend<A: Allocator> BitVec<A> {
-    /// The used words of the bit vector (`words_for(len)` words).
+    /// Ghost view of the active 64-bit word prefix backing `self`.
     pub spec fn words_view(self: &BitVec<A>) Seq<u64> {
         return block(self.words).take(words_for(self.len) as int);
     }
 
-    /// Whether bit `i` is 1: bit `i % 64` of word `i / 64`.
+    /// Ghost predicate returning whether bit `i` (`i < self.len()`) is set.
     pub spec fn has(self: &BitVec<A>, i: usize) bool
         requires i < self.len
     {
         return bit_at(self.words_view(), i);
     }
 
-    /// Empty, with no allocation, through allocator `alloc`.
+    /// Create an empty [`BitVec`] backed by allocator `alloc` without allocating.
     pub const fn new_in(alloc: A) BitVec<A>
         ensures |r| r.len() == 0 && r.capacity() == 0
         panics if false
@@ -788,8 +783,9 @@ extend<A: Allocator> BitVec<A> {
         return BitVec::<A> { words: null, len: 0, cap: 0, alloc: alloc };
     }
 
-    /// `n` bits of `value`, in one allocation through `alloc` (none when n is 0). Panics when the words
-    /// of n bits overflow the address space.
+    /// Create a [`BitVec`] of `n` bits initialized to `value` in allocator `alloc`.
+    ///
+    /// Panics: `n` exceeds maximum bit capacity (`(usize::MAX / 64) * 64`).
     pub fn with_len_in(alloc: A, n: usize, value: bool) BitVec<A>
         panics if (n as int + 63) / 64 > BITVEC_WORDS_MAX as int
         ensures |r| r.len() == n
@@ -799,7 +795,7 @@ extend<A: Allocator> BitVec<A> {
         return v;
     }
 
-    /// Whether the length is 0.
+    /// Return `true` when the bit vector has length 0.
     pub const fn is_empty(self: &BitVec<A>) bool
         ensures |r| r == (self.len == 0)
         panics if false
@@ -807,7 +803,7 @@ extend<A: Allocator> BitVec<A> {
         return self.len == 0;
     }
 
-    /// The bits the allocation holds without growing: a multiple of 64.
+    /// Return the allocated bit capacity (`word_cap * 64`) without reallocating.
     pub const fn capacity(self: &BitVec<A>) usize
         ensures |r| r as int == self.cap as int * 64 && r >= self.len
         panics if false
@@ -815,7 +811,9 @@ extend<A: Allocator> BitVec<A> {
         return self.cap * 64;
     }
 
-    /// Room for `additional` more bits, growing the words geometrically. Panics on size overflow.
+    /// Reserve room for at least `additional` more bits, growing geometrically.
+    ///
+    /// Panics: `self.len() + additional` exceeds maximum bit capacity.
     pub fn reserve(self: &mut BitVec<A>, additional: usize)
         panics if (self.len as int + additional as int + 63) / 64 > BITVEC_WORDS_MAX as int
         ensures self.len == old(self.len) && (self.len as int + additional as int + 63) / 64 <= self.cap as int
@@ -830,7 +828,6 @@ extend<A: Allocator> BitVec<A> {
         }
     }
 
-    // Grows to at least `need` words, doubling up to BITVEC_WORDS_MAX.
     @noinline
     fn grow(self: &mut BitVec<A>, need: usize)
         requires need > self.cap && need <= BITVEC_WORDS_MAX
@@ -848,14 +845,16 @@ extend<A: Allocator> BitVec<A> {
         self.cap = cap;
     }
 
-    /// The used words, bit i in word i / 64; the bits past `len()` in the last word are zero.
+    /// Return an immutable slice of the active 64-bit backing words.
     pub const fn words(self: &BitVec<A>) []u64
         ensures |r| r.len() == words_for(self.len) && r.view() == block(self.words).take(words_for(self.len) as int)
     {
         return unsafe Slice::<u64> { ptr: self.words, len: words_for(self.len) };
     }
 
-    /// The used words, writable. The caller keeps the bits past `len()` in the last word zero.
+    /// Return a mutable slice of the active 64-bit backing words.
+    ///
+    /// Note: callers mutating the final word directly must keep bits at `>= self.len()` zeroed.
     pub const fn words_mut(self: &mut BitVec<A>) []mut u64
         ensures |r| r.len() == words_for(self.len)
         ensures self.len == old(self.len)
@@ -863,7 +862,10 @@ extend<A: Allocator> BitVec<A> {
         return unsafe SliceMut::<u64> { ptr: self.words, len: words_for(self.len) };
     }
 
-    /// Appends `value`; amortized O(1).
+    /// Append bit `value` to the end of the vector.
+    ///
+    /// Panics: length exceeds maximum bit capacity.
+    /// Complexity: amortized O(1).
     pub fn push(self: &mut BitVec<A>, value: bool)
         panics if (self.len as int + 64) / 64 > BITVEC_WORDS_MAX as int
         ensures self.len == old(self.len) + 1
@@ -877,7 +879,6 @@ extend<A: Allocator> BitVec<A> {
         ghost let b1 = block(self.words);
         let i = self.len / 64;
         let b = (self.len % 64) as u64;
-        // A word becomes used at its bit 0, so its old contents do not count.
         let prev = if b == 0 {
             0u64
         } else {
@@ -889,7 +890,7 @@ extend<A: Allocator> BitVec<A> {
         words_push_frame(b0, b1, block(self.words), c0, n0, prev, nw, value);
     }
 
-    /// Removes and returns the last bit; `None` when empty.
+    /// Remove and return the last bit, or `None` if empty.
     pub const fn pop(self: &mut BitVec<A>) Option<bool>
         panics if false
         ensures |r| old(self.len) == 0 ==> r.is_none() && self.len == 0
@@ -924,7 +925,9 @@ extend<A: Allocator> BitVec<A> {
         return Some((w >> b & 1) != 0);
     }
 
-    /// Whether bit i is set. Panics when i >= len.
+    /// Return whether bit `i` is set.
+    ///
+    /// Panics: `i >= self.len()`.
     pub const fn get(self: &BitVec<A>, i: usize) bool
         panics if i >= self.len
         ensures |r| r == self.has(i)
@@ -935,7 +938,9 @@ extend<A: Allocator> BitVec<A> {
         return words_get(self.words(), i);
     }
 
-    /// Writes `value` to bit i without a branch. Panics when i >= len.
+    /// Set bit `i` to `value`.
+    ///
+    /// Panics: `i >= self.len()`.
     pub const fn set(self: &mut BitVec<A>, i: usize, value: bool)
         panics if i >= self.len
         ensures self.len == old(self.len)
@@ -968,7 +973,9 @@ extend<A: Allocator> BitVec<A> {
         };
     }
 
-    /// Inverts bit i. Panics when i >= len.
+    /// Invert bit `i`.
+    ///
+    /// Panics: `i >= self.len()`.
     pub const fn toggle(self: &mut BitVec<A>, i: usize)
         panics if i >= self.len
         ensures self.len == old(self.len)
@@ -1001,7 +1008,9 @@ extend<A: Allocator> BitVec<A> {
         };
     }
 
-    /// Makes the length `n`: drops the bits past n, or appends bits of `value`. Panics on size overflow.
+    /// Resize the bit vector to `n` bits, filling any new bits with `value`.
+    ///
+    /// Panics: `n` exceeds maximum bit capacity.
     pub fn resize(self: &mut BitVec<A>, n: usize, value: bool)
         panics if n > self.len && (n as int + 63) / 64 > BITVEC_WORDS_MAX as int
         ensures self.len == n
@@ -1035,7 +1044,7 @@ extend<A: Allocator> BitVec<A> {
         }
     }
 
-    /// Drops the bits past `n`; no effect when n >= len. Keeps the allocation.
+    /// Shorten the bit vector to `n` bits and zero unused high bits; no-op when `n >= self.len()`.
     pub const fn truncate(self: &mut BitVec<A>, n: usize)
         ensures self.len == if n < old(self.len) {
             n
@@ -1056,7 +1065,7 @@ extend<A: Allocator> BitVec<A> {
         }
     }
 
-    /// Drops every bit. Keeps the allocation.
+    /// Set the bit length to 0 while keeping allocated capacity.
     pub const fn clear(self: &mut BitVec<A>)
         ensures self.len == 0 && self.cap == old(self.cap)
         panics if false
@@ -1064,104 +1073,117 @@ extend<A: Allocator> BitVec<A> {
         self.len = 0;
     }
 
-    /// Sets every bit.
+    /// Set every bit in `0..self.len()` to `true`.
     pub const fn set_all(self: &mut BitVec<A>) {
         words_fill(self.words_mut(), u64::MAX);
         let n = self.len;
         words_trim(self.words_mut(), n);
     }
 
-    /// Clears every bit.
+    /// Clear every bit in `0..self.len()` to `false`.
     pub const fn clear_all(self: &mut BitVec<A>) {
         words_fill(self.words_mut(), 0);
     }
 
-    /// Inverts every bit.
+    /// Invert every bit in `0..self.len()`.
     pub const fn toggle_all(self: &mut BitVec<A>) {
         words_not(self.words_mut());
         let n = self.len;
         words_trim(self.words_mut(), n);
     }
 
-    /// The number of set bits.
+    /// Return the number of bits set to `true`.
     pub const fn count_ones(self: &BitVec<A>) usize {
         return words_count(self.words());
     }
 
-    /// Whether some bit is set.
+    /// Return `true` if at least one bit is set.
     pub const fn any(self: &BitVec<A>) bool {
         return words_any(self.words());
     }
 
-    /// Whether every bit is set; true when empty.
+    /// Return `true` if every bit in `0..self.len()` is set.
     pub const fn all(self: &BitVec<A>) bool {
         return words_all(self.words(), last_mask(self.len));
     }
 
-    /// The lowest set bit.
+    /// Return the lowest index of a set bit, or `None` if all bits are clear.
     pub const fn first_one(self: &BitVec<A>) Option<usize> {
         return words_next_one(self.words(), 0);
     }
 
-    /// The highest set bit.
+    /// Return the highest index of a set bit, or `None` if all bits are clear.
     pub const fn last_one(self: &BitVec<A>) Option<usize> {
         return words_last_one(self.words());
     }
 
-    /// The lowest set bit at or after `from`; `None` when there is none or `from >= len`.
+    /// Return the lowest index `>= from` of a set bit, or `None` if none exists.
     pub const fn next_one(self: &BitVec<A>, from: usize) Option<usize> {
         return words_next_one(self.words(), from);
     }
 
-    /// The set bits in increasing order (decreasing from `next_back`).
+    /// Return a double-ended iterator over all set bit indices.
     pub const fn ones(self: &BitVec<A>) Ones {
         return Ones::of(self.words());
     }
 
-    // Panics unless both have one length: the set operations pair bits by index.
     const fn check_len(self: &BitVec<A>, other: &BitVec<A>) {
         if self.len != other.len {
             panic("BitVec: length mismatch");
         }
     }
 
-    /// Adds the bits of `other`. Panics when the lengths differ.
+    /// Compute `self |= other` in place.
+    ///
+    /// Panics: `self.len() != other.len()`.
     pub const fn union_with(self: &mut BitVec<A>, other: &BitVec<A>) {
         self.check_len(other);
         words_or(self.words_mut(), other.words());
     }
 
-    /// Keeps the bits also in `other`. Panics when the lengths differ.
+    /// Compute `self &= other` in place.
+    ///
+    /// Panics: `self.len() != other.len()`.
     pub const fn intersect_with(self: &mut BitVec<A>, other: &BitVec<A>) {
         self.check_len(other);
         words_and(self.words_mut(), other.words());
     }
 
-    /// Clears the bits set in `other`. Panics when the lengths differ.
+    /// Compute `self &= ~other` in place.
+    ///
+    /// Panics: `self.len() != other.len()`.
     pub const fn difference_with(self: &mut BitVec<A>, other: &BitVec<A>) {
         self.check_len(other);
         words_and_not(self.words_mut(), other.words());
     }
 
-    /// Inverts the bits set in `other`. Panics when the lengths differ.
+    /// Compute `self ^= other` in place.
+    ///
+    /// Panics: `self.len() != other.len()`.
     pub const fn symmetric_difference_with(self: &mut BitVec<A>, other: &BitVec<A>) {
         self.check_len(other);
         words_xor(self.words_mut(), other.words());
     }
 
-    /// Whether every bit of `self` is set in `other`. Panics when the lengths differ.
+    /// Return `true` if every bit set in `self` is also set in `other`.
+    ///
+    /// Panics: `self.len() != other.len()`.
     pub const fn is_subset(self: &BitVec<A>, other: &BitVec<A>) bool {
         self.check_len(other);
         return words_is_subset(self.words(), other.words());
     }
 
-    /// Whether every bit of `other` is set in `self`. Panics when the lengths differ.
+    /// Return `true` if every bit set in `other` is also set in `self`.
+    ///
+    /// Panics: `self.len() != other.len()`.
     pub const fn is_superset(self: &BitVec<A>, other: &BitVec<A>) bool {
         self.check_len(other);
         return words_is_subset(other.words(), self.words());
     }
 
-    /// Whether no bit is set in both. Panics when the lengths differ.
+    /// Return `true` if `self` and `other` share no set bits.
+    ///
+    /// Panics: `self.len() != other.len()`.
     pub const fn is_disjoint(self: &BitVec<A>, other: &BitVec<A>) bool {
         self.check_len(other);
         return words_is_disjoint(self.words(), other.words());
@@ -1169,7 +1191,7 @@ extend<A: Allocator> BitVec<A> {
 }
 
 extend<A: Allocator + Default> BitVec<A> {
-    /// Empty, with no allocation, through the default allocator.
+    /// Create an empty [`BitVec`] using the default allocator.
     pub const fn new() BitVec<A>
         ensures |r| r.len() == 0 && r.capacity() == 0
         panics if false
@@ -1177,7 +1199,9 @@ extend<A: Allocator + Default> BitVec<A> {
         return BitVec::<A>::new_in(A::default());
     }
 
-    /// `n` bits of `value` through the default allocator. Panics on size overflow.
+    /// Create a [`BitVec`] of `n` bits initialized to `value` using the default allocator.
+    ///
+    /// Panics: `n` exceeds maximum bit capacity.
     pub fn with_len(n: usize, value: bool) BitVec<A>
         panics if (n as int + 63) / 64 > BITVEC_WORDS_MAX as int
         ensures |r| r.len() == n
@@ -1189,17 +1213,20 @@ extend<A: Allocator + Default> BitVec<A> {
 extend<const LO: u32, const WIDTH: u32> BitField<LO, WIDTH> {
     const VALUE_MAX: u64 = field_max(LO, WIDTH);
 
-    /// The field's bits in place: ones at LO .. LO + WIDTH.
+    /// Positioned bitmask covering bits `LO .. LO + WIDTH`.
     pub const MASK: u64 = BitField::<LO, WIDTH>::VALUE_MAX << LO as u64;
 
-    /// The field of `word`, shifted down to bit 0.
+    /// Extract the `WIDTH`-bit field starting at bit `LO` of `word`, shifted down to bit 0.
+    ///
+    /// Note: requires `LO + WIDTH <= T::word_bits()` at compile time.
     pub fn get<T: BitWord>(word: T) T {
         static_assert(LO + WIDTH <= T::word_bits(), "the BitField does not fit the word type");
         return T::word_from_u64(word.word_to_u64() >> LO as u64 & BitField::<LO, WIDTH>::VALUE_MAX);
     }
 
-    /// `word` with the field replaced by `value`; the other bits are unchanged. Panics when `value` does
-    /// not fit WIDTH bits.
+    /// Replace bits `LO .. LO + WIDTH` of `word` with `value` and return the updated word.
+    ///
+    /// Panics: `value` does not fit in `WIDTH` bits.
     pub fn set<T: BitWord>(word: T, value: T) T {
         static_assert(LO + WIDTH <= T::word_bits(), "the BitField does not fit the word type");
         let v = value.word_to_u64();
@@ -1232,7 +1259,6 @@ extend Ones as Iterator<usize> {
         ensures |r| self.front >= old(self.front) && self.back == old(self.back)
         ensures |r| r.is_none() ==> self.front == self.back && self.front_bits == 0 && self.back_bits == 0
     {
-        // Each pass moves `front` one word toward `back`.
         while self.front_bits == 0
             invariant self.front <= self.back && self.back <= usize::MAX / 64 && self.front >= old(self.front) && self.back == old(self.back)
             invariant self.front == self.back ==> self.back_bits == 0
@@ -1254,7 +1280,6 @@ extend Ones as Iterator<usize> {
         return Some(self.front * 64 + t);
     }
 
-    /// Exact for the words already loaded; each word between the ends adds up to 64 to the upper bound.
     pub fn size_hint(self: &Ones) (usize, Option<usize>)
         ensures |r| r.1.is_none() || r.0 <= r.1.unwrap()
     {
@@ -1276,7 +1301,6 @@ extend Ones as DoubleEndedIterator<usize> {
         ensures |r| self.back <= old(self.back) && self.front == old(self.front)
         ensures |r| r.is_none() ==> self.front == self.back && self.front_bits == 0 && self.back_bits == 0
     {
-        // Each pass moves `back` one word toward `front`; once they meet, `front_bits` holds the word.
         while self.front != self.back
             invariant self.front <= self.back && self.back <= old(self.back) && self.front == old(self.front) && self.back <= usize::MAX / 64
         {
@@ -1307,7 +1331,6 @@ extend Ones as DoubleEndedIterator<usize> {
 
 extend<const N: usize> BitSet<N> as BitAnd {
     type Output = BitSet<N>;
-    /// Intersection.
     pub fn bit_and(self: &BitSet<N>, other: &BitSet<N>) BitSet<N> {
         let mut r = *self;
         words_and(r.words, other.words);
@@ -1317,7 +1340,6 @@ extend<const N: usize> BitSet<N> as BitAnd {
 
 extend<const N: usize> BitSet<N> as BitOr {
     type Output = BitSet<N>;
-    /// Union.
     pub fn bit_or(self: &BitSet<N>, other: &BitSet<N>) BitSet<N> {
         let mut r = *self;
         words_or(r.words, other.words);
@@ -1327,7 +1349,6 @@ extend<const N: usize> BitSet<N> as BitOr {
 
 extend<const N: usize> BitSet<N> as BitXor {
     type Output = BitSet<N>;
-    /// Symmetric difference.
     pub fn bit_xor(self: &BitSet<N>, other: &BitSet<N>) BitSet<N> {
         let mut r = *self;
         words_xor(r.words, other.words);
@@ -1337,7 +1358,6 @@ extend<const N: usize> BitSet<N> as BitXor {
 
 extend<const N: usize> BitSet<N> as BitNot {
     type Output = BitSet<N>;
-    /// Complement within the N bits.
     pub fn bit_not(self: &BitSet<N>) BitSet<N> {
         let mut r = *self;
         r.toggle_all();
@@ -1347,7 +1367,6 @@ extend<const N: usize> BitSet<N> as BitNot {
 
 extend<const N: usize> BitSet<N> as Shl {
     type Output = BitSet<N>;
-    /// Bit i moves to i + k; bits that pass N - 1 are lost; k >= N gives the empty set.
     pub fn shl(self: &BitSet<N>, k: usize) BitSet<N> {
         let mut r = BitSet::<N>::new();
         words_shl(r.words, self.words, k);
@@ -1358,7 +1377,6 @@ extend<const N: usize> BitSet<N> as Shl {
 
 extend<const N: usize> BitSet<N> as Shr {
     type Output = BitSet<N>;
-    /// Bit i moves to i - k; bits below k are lost; k >= N gives the empty set.
     pub fn shr(self: &BitSet<N>, k: usize) BitSet<N> {
         let mut r = BitSet::<N>::new();
         words_shr(r.words, self.words, k);
@@ -1372,7 +1390,6 @@ extend<const N: usize> BitSet<N> as Clone {
     }
 }
 
-// `==`: the same words.
 extend<const N: usize> BitSet<N> as Eq {
     spec fn equiv(self: &BitSet<N>, other: &BitSet<N>) bool {
         return forall k in 0..words_for(N) { self.words[k] == other.words[k] };
@@ -1411,14 +1428,12 @@ extend<const N: usize> BitSet<N> as Hash {
         words_chunks_eq(wa.view(), wb.view(), N, n);
     }
 
-    /// N as a u64, then each word as a u64: a BitVec with the same bits feeds the same stream.
     pub fn hash_into<H: Hasher>(self: &BitSet<N>, h: &mut H) {
         words_hash_into(self.words, N, h);
     }
 }
 
 extend<const N: usize> BitSet<N> as Format {
-    /// The set bits in increasing order: `{1, 5, 9}`.
     pub fn fmt(self: &BitSet<N>) String {
         return words_fmt(self.words);
     }
@@ -1431,14 +1446,11 @@ extend<const N: usize> BitSet<N> as Default {
 }
 
 extend<const N: usize> BitSet<N> as Len {
-    /// Number of bits (`N`).
     pub const fn len(self: &BitSet<N>) usize {
         return N;
     }
 }
 
-// `s[i]` reads bit i (panics when i >= N); `s[a..b]` packs bits a .. b into an integer, bit a at bit 0
-// (panics outside 0..N or above 64 bits).
 extend<const N: usize> BitSet<N> as Index<bool, u64> {
     pub fn index(self: &BitSet<N>, i: usize) &bool {
         return &BOOLS[self.get(i) as usize];
@@ -1461,7 +1473,6 @@ extend<A: Allocator> BitVec<A> as Free {
 }
 
 extend<A: Allocator> BitVec<A> as Clone {
-    /// A copy of the used words in one exact allocation through a copy of the allocator handle.
     pub fn clone(self: &BitVec<A>) BitVec<A> {
         let mut out = BitVec::<A>::new_in(self.alloc);
         let n = words_for(self.len);
@@ -1478,7 +1489,6 @@ extern "C" {
     fn memcpy(dst: *mut void, src: *const void, n: usize) *mut void;
 }
 
-// `==`: the same length and the same used words.
 extend<A: Allocator> BitVec<A> as Eq {
     spec fn equiv(self: &BitVec<A>, other: &BitVec<A>) bool {
         return self.len == other.len && forall k in 0..words_for(self.len) {
@@ -1516,7 +1526,6 @@ extend<A: Allocator> BitVec<A> as Hash {
         bitvec_chunks_eq(block(a.words), block(b.words), a.len);
     }
 
-    /// The length as a u64, then each word as a u64: a BitSet with the same bits feeds the same stream.
     pub fn hash_into<H: Hasher>(self: &BitVec<A>, h: &mut H) {
         let w = self.words();
         words_chunks_eq(w.view(), block(self.words), self.len, words_for(self.len) as int);
@@ -1525,7 +1534,6 @@ extend<A: Allocator> BitVec<A> as Hash {
 }
 
 extend<A: Allocator> BitVec<A> as Format {
-    /// The set bits in increasing order: `{1, 5, 9}`. The length is not shown.
     pub fn fmt(self: &BitVec<A>) String {
         return words_fmt(self.words());
     }
@@ -1537,10 +1545,7 @@ extend<A: Allocator + Default> BitVec<A> as Default {
     }
 }
 
-// `v[i]` reads bit i (panics when i >= len); `v[a..b]` packs bits a .. b into an integer, bit a at bit 0
-// (panics outside 0..len or above 64 bits).
 extend<A: Allocator> BitVec<A> as Len {
-    /// The number of bits.
     pub const fn len(self: &BitVec<A>) usize
         ensures |r| r == self.len
         panics if false
@@ -1559,7 +1564,6 @@ extend<A: Allocator> BitVec<A> as Index<bool, u64> {
     }
 }
 
-// One allocation of the exact words: `let v: BitVec = [true, false].into();`.
 extend<A: Allocator + Default> BitVec<A> as From<[]bool> {
     pub fn from(value: []bool) BitVec<A> {
         let mut v = BitVec::<A>::new();

@@ -1,23 +1,8 @@
-// A multi-producer / multi-consumer channel: a lock-free Vyukov bounded MPMC ring for bounded channels
-// (with a mutex + dual-mode condvar slow path only when waiting or selecting) and a mutex-guarded growable
-// ring for unbounded / zero-sized channels. Import with `import std::parallel::channel;`.
-//
-// A `Channel<T>` vends cloneable `Sender<T>` and `Receiver<T>` handles; move them into tasks (`launch`) or
-// threads. A `bounded(n)` channel makes `send` wait while the buffer is full: that backpressure is the
-// point: while an `unbounded()` one grows instead and never makes a sender wait. `recv` waits while the
-// buffer is empty. The channel closes: `recv` then drains the buffer and returns `None`, and further
-// `send`s hand the value back: when its last `Sender` is dropped, when its last `Receiver` is dropped, or
-// on an explicit `close()`. `T` must be `Send`.
-//
-// Every wait is task-aware, because it goes through `sync::Condvar`: a coroutine parks and its worker moves
-// on to another task, so a program may have far more blocked senders and receivers than worker threads.
-//
-// A channel is ONE allocation: the handle count, the lock-free Vyukov head/tail lines, the slow-path lock,
-// state, both wait queues and, for a bounded channel, the slot ring itself share a block that lives until
-// the last handle drops, so construction costs one `malloc`. An unbounded channel starts on an inline ring
-// and moves to a heap ring when it outgrows it. A zero-sized payload has no ring at all. Every wait node
-// lives in the waiting task's frame, so an operation allocates nothing.
-
+// Multi-producer, multi-consumer channels (`Channel<T>`, `Sender<T>`, `Receiver<T>`).
+// Bounded non-ZST channels use a single-allocation lock-free Vyukov MPMC ring with 2-step turn
+// numbers and cache-line-strided slot rotation, falling back to cache-line-padded wait queues only
+// when full or empty; unbounded and ZST channels use a mutex-guarded growable ring.
+// All blocking sends and receives are task-aware, honor cancellation and deadlines, and support `select`.
 import atomic;
 import sc_runtime;
 import std::parallel::sync as sync;
@@ -27,33 +12,29 @@ import std::mem::cache as mem_cache;
 import std::parallel::runtime as runtime;
 import std::spec::arith;
 
-/// The outcome of a `send`: `Sent`, or `Rejected(value)` when the channel is closed or has no receivers;
-/// the value is handed back so ownership is never dropped on the floor (and is auto-freed if discarded).
+/// Outcome of a channel send operation.
 pub enum SendResult<T> {
-    Sent,
-    Rejected(T),
+    Sent, /// value was delivered into the channel buffer
+    Rejected(T), /// send failed (closed, no receivers, full on `try_send`, cancelled, or timed out), returning the value
 }
 
-// Outcome of one lock-free bounded push attempt: sent, ring full (payload returned), or closed/no receivers.
 enum LfPush<T> {
     Pushed,
     Full(T),
     Closed(T),
 }
 
-// One slot in a bounded lock-free Vyukov MPMC ring. `seq` uses 2-step turn numbers (even = empty,
-// odd = full) so even `cap == 1` never aliases `full` with the next lap's `empty`:
-// empty at `pos` when `seq == 2*pos`, filled when `seq == 2*pos + 1`, recycled to `2*(pos + cap)` on pop.
+/// Slot in a bounded lock-free Vyukov MPMC ring; internal linkage struct.
+///
+/// Uses 2-step turn numbers (`2*pos` empty, `2*pos + 1` full) so `cap == 1` never aliases laps.
 @no_const
 pub struct ChanSlot<T> {
-    pub seq: usize,
-    pub val: T,
+    pub seq: usize, /// atomic 2-step Vyukov turn sequence number
+    pub val: T, /// initialized while `seq` is odd
 }
 
-// The slot count an unbounded channel starts with, on its inline ring.
 const UNBOUNDED_START: usize = 8;
 
-// Overflow-free ring index `(head + off) % cap` without integer division.
 const fn ring_idx(head: usize, off: usize, cap: usize) usize
     requires cap > 0 && head < cap && off <= cap
     ensures |r| r < cap && r as int == (head as int + off as int) % cap as int
@@ -65,7 +46,7 @@ const fn ring_idx(head: usize, off: usize, cap: usize) usize
     return off - rem;
 }
 
-// The mutex-guarded state for unbounded/ZST channels and deadlock-detection metadata.
+/// Mutex-guarded ring state for unbounded/ZST channels and deadlock metadata; internal linkage struct.
 @no_const
 pub struct ChannelState<T>
     invariant self.cap > 0 && self.head < self.cap && self.count <= self.cap
@@ -77,18 +58,16 @@ pub struct ChannelState<T>
 {
     slots: *mut T,
     cap: usize,
-    head: usize, // index of the oldest buffered item
-    count: usize, // number of buffered items
-    pub sole_sender: u64, // 0 = unknown, tid = single task using Sender, u64::MAX = multiple tasks
-    pub sole_receiver: u64, // 0 = unknown, tid = single task using Receiver, u64::MAX = multiple tasks
-    pub unbounded: bool, // grow the ring instead of making a sender wait
-    heap_ring: bool, // `slots` is its own heap block (an unbounded channel that outgrew the inline ring)
+    head: usize,
+    count: usize,
+    pub sole_sender: u64, /// `0` unknown, task id if single sender observed, `u64::MAX` if shared
+    pub sole_receiver: u64, /// `0` unknown, task id if single receiver observed, `u64::MAX` if shared
+    pub unbounded: bool, /// `true` if the ring grows rather than applying backpressure
+    heap_ring: bool,
 }
 
 extend<T> ChannelState<T> {
-    /// Double the ring and rewind it to index 0. Only for an unbounded channel, only when full, and only
-    /// under the state lock. `pub` for linkage (the generic methods that call it are monomorphized in the
-    /// caller's module).
+    /// Double the unbounded ring capacity under the state lock; internal linkage helper.
     pub fn grow(self: &mut ChannelState<T>)
         panics if true
         ensures self.cap == old(self.cap) * 2 && self.head == 0 && self.count == old(self.count)
@@ -100,14 +79,12 @@ extend<T> ChannelState<T> {
         let ncap = self.cap * 2;
         if sizeof(T) == 0 {
             self.head = 0;
-            // Zero-sized items buffer by count alone.
             self.cap = ncap;
             return;
         }
         self.resize(ncap);
     }
-    /// Move the buffered items to a fresh heap ring of `ncap` slots, rewound to index 0. Under the state
-    /// lock, with `count <= ncap`. `pub` for linkage, like `grow`.
+    /// Reallocate the ring to `ncap` slots and rewind `head` to `0` under the state lock; internal linkage helper.
     pub fn resize(self: &mut ChannelState<T>, ncap: usize)
         requires ncap > 0 && self.count <= ncap
         panics if true
@@ -131,25 +108,21 @@ extend<T> ChannelState<T> {
         self.cap = ncap;
         self.heap_ring = true;
     }
-    /// Append `value` under the lock; the caller checked there is room (or that the ring may grow). `pub`
-    /// for linkage, like `grow`.
+    /// Append `value` to the mutex-guarded ring under the state lock; internal linkage helper.
     pub fn push(self: &mut ChannelState<T>, value: T)
         requires self.count < self.cap || self.unbounded
         panics if true
         ensures self.count == old(self.count) + 1
     {
         if self.count == self.cap {
-            // Unbounded only: a bounded channel waited for room instead.
             self.grow();
         }
         let idx = ring_idx(self.head, self.count, self.cap);
         unsafe self.slots[idx] = value;
         self.count = self.count + 1;
     }
-    /// Take the oldest item under the lock; the caller checked there is one. A heap ring that a burst grew
-    /// is halved once three quarters of it are free, as the timer heap is: the hysteresis keeps a push and
-    /// a pop at the boundary from resizing every time, and the copy is amortized over the pops that emptied
-    /// it. The smallest heap ring is twice the inline one. `pub` for linkage.
+    /// Remove and return the oldest item from the mutex-guarded ring under the state lock, shrinking
+    /// over-allocated heap rings with 4x hysteresis; internal linkage helper.
     pub fn pop(self: &mut ChannelState<T>) T
         requires self.count > 0
         panics if true
@@ -171,8 +144,6 @@ extend<T> ChannelState<T> as Free {
     pub fn free(self: &mut ChannelState<T>)
         ensures self.count == 0 && !self.heap_ring
     {
-        // Deep-free any items still buffered (no-op if T isn't Free), then release a heap ring. The inline
-        // ring goes with the block. For lock-free bounded channels `count == 0` and `release` frees slots.
         for i in 0..self.count
             invariant 0 <= i && i <= self.count && self.count <= self.cap && self.head < self.cap
         {
@@ -190,18 +161,16 @@ extend<T> ChannelState<T> as Free {
     }
 }
 
-// Wait-queue lock + condvar pair placed on its own cache line via `CachePadded<ChanWait>`.
+/// Wait-queue mutex and condvar pair isolated on its own cache line; internal linkage struct.
 @no_const
 pub struct ChanWait {
-    pub lock: sync::RawMutex,
-    pub cv: sync::Condvar,
+    pub lock: sync::RawMutex, /// raw mutex serializing wait-queue registration
+    pub cv: sync::Condvar, /// task-aware condvar for blocked senders or receivers
 }
 
 const LF_LINE: usize = mem_cache::DESTRUCTIVE_INTERFERENCE_SIZE;
 const USIZE_SHIFT_MASK: u8 = (sizeof(usize) * 8 - 1) as u8;
 
-// Bijective bit-rotation permutation for power-of-two Vyukov rings: maps consecutive sequence numbers
-// onto distinct cache lines (stride `1 << sh` slots) with zero extra memory. `sh == 0` is identity.
 @inline
 const fn lf_pow2_idx(pos: usize, mask: usize, sh: u8, inv_sh: u8) usize
     ensures true
@@ -215,9 +184,6 @@ const fn lf_pow2_idx(pos: usize, mask: usize, sh: u8, inv_sh: u8) usize
     return raw << s & mask | raw >> is_;
 }
 
-// Compute `(sh, inv_sh)` for a power-of-two ring of `cap` `ChanSlot<T>`s so consecutive positions
-// jump by one cache line (`LF_LINE`) when `sizeof(ChanSlot<T>) < LF_LINE` and `cap >= 256`
-// (>= 32 cache lines even for 16 B slots on 128 B Apple Silicon, avoiding wrap-back line bouncing on small rings).
 @inline
 const fn lf_stride_shifts<T>(cap: usize, pow2: bool) (u8, u8)
     ensures true
@@ -246,18 +212,13 @@ const fn lf_stride_shifts<T>(cap: usize, pow2: bool) (u8, u8)
 }
 
 @arch(x86_64)
-fn select_ready_fence() {
-    // Caller already acquired `select_lock` via `lock cmpxchg` (full store-load barrier on x86_64).
-}
+fn select_ready_fence() {}
 
 @arch(!x86_64)
 fn select_ready_fence() {
     atomic::fence(4);
 }
 
-// On AArch64, a SeqCst slot-turn store (`stlr`) followed by a SeqCst wait-lock load (`ldar`) is hardware
-// RCsc and satisfies C11 Dekker ordering against slow-path `raw_mutex_lock` + `atomic::fence(4)` without
-// an explicit `dmb ish` per send/recv. Other architectures keep Release slot stores plus a SeqCst fence.
 @arch(aarch64)
 const LF_PUB_ORDER: i32 = 4;
 
@@ -282,36 +243,49 @@ unsafe fn lf_lock_is_locked(m: *mut sync::RawMutex) bool {
     return sync::raw_mutex_is_locked(m);
 }
 
-// The shared block: read-mostly control/wait metadata (128 bytes), then cache-line-isolated send/recv wait
-// groups and Vyukov producer (`lf_tail`) / consumer (`lf_head`) cursors, then the inline ring right behind
-// it. Freed by the handle that drops `strong` to zero.
+/// Shared reference-counted channel control block with inline slot storage; internal linkage struct.
 @no_const
 @ordered
 pub struct ChannelInner<T> {
     @counter("chan_guard")
-    pub strong: usize, // atomic: live handles, the `Channel` value included, one unit each
-    pub bytes: usize, // the whole block, for its release
-    pub lf_slots: *mut ChanSlot<T>, // inline Vyukov ring when `lf` is true
-    pub lf_cap: usize, // logical capacity (always >= 1 when `lf`)
-    pub lf_mask: usize, // `lf_cap - 1` when `lf_pow2`
-    pub a_senders: i64, // atomic: live Sender handles
-    pub a_receivers: i64, // atomic: live Receiver handles
-    pub a_closed: i32, // atomic: 0 open, 1 closed
-    pub lf: bool, // true: bounded channel with sizeof(T) > 0 uses lock-free Vyukov ring
-    pub lf_pow2: bool, // true: `lf_cap` is a power of two (bitmask instead of modulo)
-    pub lf_sh: u8, // cache-line-strided rotation shift (`0` = identity)
-    pub lf_inv_sh: u8, // `log2(lf_cap) - lf_sh`
-    pub state: sync::Mutex<ChannelState<T>>,
-    // Separate cache lines for send waiters, recv waiters, and Vyukov producer/consumer cursors.
-    pub send_wait: mem_cache::CachePadded<ChanWait>,
-    pub recv_wait: mem_cache::CachePadded<ChanWait>,
-    pub lf_tail: mem_cache::CachePadded<usize>, // atomic: next producer sequence position
-    pub lf_head: mem_cache::CachePadded<usize>, // atomic: next consumer sequence position
+    pub strong: usize, /// atomic live handle count across `Channel`, `Sender`, and `Receiver`
+    pub bytes: usize, /// total allocation size in bytes for deallocation
+    pub lf_slots: *mut ChanSlot<T>, /// inline Vyukov ring pointer when `lf` is true
+    pub lf_cap: usize, /// logical capacity of the lock-free ring
+    pub lf_mask: usize, /// `lf_cap - 1` when `lf_pow2` is true
+    pub a_senders: i64, /// atomic count of live `Sender` handles
+    pub a_receivers: i64, /// atomic count of live `Receiver` handles
+    pub a_closed: i32, /// atomic close flag (`0` open, `1` closed)
+    pub lf: bool, /// `true` when using the lock-free Vyukov bounded ring
+    pub lf_pow2: bool, /// `true` when `lf_cap` is a power of two
+    pub lf_sh: u8, /// cache-line-strided index rotation shift
+    pub lf_inv_sh: u8, /// inverse rotation shift (`log2(lf_cap) - lf_sh`)
+    pub state: sync::Mutex<ChannelState<T>>, /// mutex-guarded fallback ring and metadata
+    pub send_wait: mem_cache::CachePadded<ChanWait>, /// send wait queue on its own cache line
+    pub recv_wait: mem_cache::CachePadded<ChanWait>, /// receive wait queue on its own cache line
+    pub lf_tail: mem_cache::CachePadded<usize>, /// atomic producer sequence cursor
+    pub lf_head: mem_cache::CachePadded<usize>, /// atomic consumer sequence cursor
 }
 
-/// A bounded or unbounded MPMC channel. Create it with `Channel::<T>::bounded(n)` or `unbounded()`, then
-/// hand out `sender()` / `receiver()` handles. The `Channel` value is only a factory: dropping it does not
-/// close the channel (its handles do).
+/// Factory handle for a bounded or unbounded MPMC channel.
+///
+/// Call [`Channel::sender`] and [`Channel::receiver`] to mint cloneable endpoints; dropping
+/// `Channel` itself does not close the channel.
+///
+/// ```superc
+/// # import std::parallel::channel;
+/// # fn main() i32 {
+/// let ch = channel::Channel::<i32>::bounded(4);
+/// let tx = ch.sender();
+/// let rx = ch.receiver();
+/// switch tx.send(99) {
+///     Sent => {},
+///     Rejected(_) => assert(false),
+/// }
+/// assert(rx.recv() == Some(99));
+/// # return 0;
+/// # }
+/// ```
 @no_const
 pub struct Channel<T>
     invariant rc_share(self.inner, 0, 1)
@@ -319,8 +293,7 @@ pub struct Channel<T>
     inner: *mut ChannelInner<T>,
 }
 
-/// A sending endpoint. Cloneable (each clone is another producer); the channel closes for receiving once the
-/// last one is dropped.
+/// Cloneable sending endpoint of a [`Channel`]; dropping the last `Sender` closes the channel for receivers.
 @no_const
 pub struct Sender<T>
     invariant rc_share(self.inner, 0, 1)
@@ -328,8 +301,7 @@ pub struct Sender<T>
     inner: *mut ChannelInner<T>,
 }
 
-/// A receiving endpoint. Cloneable (each clone is another consumer); the channel closes for sending once the
-/// last one is dropped.
+/// Cloneable receiving endpoint of a [`Channel`]; dropping the last `Receiver` closes the channel for senders.
 @no_const
 pub struct Receiver<T>
     invariant rc_share(self.inner, 0, 1)
@@ -337,7 +309,7 @@ pub struct Receiver<T>
     inner: *mut ChannelInner<T>,
 }
 
-// The endpoints move a `Send` payload between threads, so they are Send + Sync when `T` is Send.
+// Safety: endpoints synchronize element transfers atomically or under locks and require `T: Send`.
 unsafe extend<T: Send> Channel<T> as Send {}
 
 unsafe extend<T: Send> Channel<T> as Sync {}
@@ -350,7 +322,6 @@ unsafe extend<T: Send> Receiver<T> as Send {}
 
 unsafe extend<T: Send> Receiver<T> as Sync {}
 
-// `ChannelInner<T>` size rounded up to `alignof(S)`.
 const fn slot_ring_offset<T, S>() usize
     ensures |r| r >= sizeof(ChannelInner<T>) && r as int % alignof(S) as int == 0
 {
@@ -382,21 +353,18 @@ const fn slot_ring_offset<T, S>() usize
     return r;
 }
 
-// Where the inline ring starts for an unbounded channel (`T` slots): the header rounded up to the payload's alignment.
 const fn ring_offset<T>() usize
     ensures |r| r >= sizeof(ChannelInner<T>) && r as int % alignof(T) as int == 0
 {
     return slot_ring_offset::<T, T>();
 }
 
-// Where the inline Vyukov ring starts for a bounded channel (`ChanSlot<T>` slots).
 const fn lf_ring_offset<T>() usize
     ensures |r| r >= sizeof(ChannelInner<T>) && r as int % alignof(ChanSlot<T>) as int == 0
 {
     return slot_ring_offset::<T, ChanSlot<T>>();
 }
 
-// The block's alignment: the largest of header, payload, and Vyukov slot alignments.
 const fn block_align<T>() usize
     ensures |r| r == alignof(T) || r == alignof(ChannelInner<T>) || r == alignof(ChanSlot<T>)
 {
@@ -410,7 +378,6 @@ const fn block_align<T>() usize
     return a;
 }
 
-// What the live count of block `p` holds: the block, of the size its `bytes` field records.
 spec fn chan_guard<T>(p: *mut ChannelInner<T>) bool {
     return Global::owns(p, unsafe (*p).bytes, block_align::<T>());
 }
@@ -448,7 +415,6 @@ unsafe fn init_lf_slots<T>(lf_slots: *mut ChanSlot<T>, cap: usize, mask: usize, 
     }
     let s = (sh & USIZE_SHIFT_MASK) as usize;
     let is_ = (inv_sh & USIZE_SHIFT_MASK) as usize;
-    // Sequential writes over physical indices using the exact inverse of `lf_pow2_idx`.
     for idx in 0..cap {
         let i = idx >> s | idx << is_ & mask;
         (*(lf_slots + idx)).seq = i << 1;
@@ -475,7 +441,6 @@ fn block_layout<T>(cap: usize, unbounded: bool) (usize, usize)
         } else {
             sizeof(ChanSlot<T>)
         };
-        // Past `isize::MAX` bytes the block cannot exist; a build that wraps would allocate a smaller one.
         if ro > isize::MAX as usize || cap > (isize::MAX as usize - ro) / stride {
             if ro <= isize::MAX as usize {
                 arith::div_mod((isize::MAX as usize - ro) as int, stride as int);
@@ -490,7 +455,7 @@ fn block_layout<T>(cap: usize, unbounded: bool) (usize, usize)
     return (ro, bytes);
 }
 
-/// Allocate and initialise a block with a `cap`-slot inline ring and a count of one. `pub` for linkage.
+/// Allocate and initialize a [`ChannelInner`] block with inline ring storage and refcount 1; internal linkage helper.
 pub fn new_block<T>(cap: usize, unbounded: bool) *mut ChannelInner<T>
     requires cap >= 1
     panics if sizeof(T) != 0 && (unbounded && ring_offset::<T>() as int + cap as int * sizeof(T) as int > isize::MAX as int || !unbounded && lf_ring_offset::<
@@ -551,8 +516,10 @@ pub fn new_block<T>(cap: usize, unbounded: bool) *mut ChannelInner<T>
     return p;
 }
 
-/// Another handle to the block: one relaxed increment, as for an `Arc`. Panics where the count would
-/// wrap. `pub` for linkage.
+/// Atomically increment the handle count of `p`; internal linkage helper.
+///
+/// Safety: `p` must be a live [`ChannelInner`] block with positive `strong` count.
+/// Panics: reference count exceeds `isize::MAX`.
 pub unsafe fn retain<T>(p: *mut ChannelInner<T>) *mut ChannelInner<T>
     requires rc_units(p, 0) >= 1
     ensures |r| r == p && rc_share(p, 0, 1)
@@ -565,7 +532,6 @@ pub unsafe fn retain<T>(p: *mut ChannelInner<T>) *mut ChannelInner<T>
     return p;
 }
 
-// Deep-free any items still buffered in a bounded lock-free ring on last handle drop.
 unsafe fn lf_drop_buffered<T>(p: *mut ChannelInner<T>)
     ensures true
 {
@@ -598,9 +564,9 @@ unsafe fn lf_drop_buffered<T>(p: *mut ChannelInner<T>)
     }
 }
 
-/// Drop one handle; the one that observes the count fall to zero frees any buffered payloads, the state,
-/// and the block. AcqRel, as for an `Arc`: the decrement chain orders every handle's last touch before
-/// the free. `pub` for linkage.
+/// Atomically decrement the handle count of `p`, dropping buffered items and freeing the block on zero; internal linkage helper.
+///
+/// Safety: caller must own one strong reference count unit on `p`.
 pub unsafe fn release<T>(p: *mut ChannelInner<T>)
     requires rc_share(p, 0, 1)
 {
@@ -616,14 +582,8 @@ pub unsafe fn release<T>(p: *mut ChannelInner<T>)
     g.dealloc(p, bytes, block_align::<T>());
 }
 
-// --- lock-free Vyukov bounded MPMC helpers -------------------------------------------------------------
-
-// Short spin before locking the slow-path wait mutex and parking a coroutine when the ring is
-// transiently full/empty and no waiters are queued yet (matches `RawMutex`'s spin-before-park so active
-// batch/ping-pong peers hand off in user space instead of paying a full coroutine park/unpark per batch).
 const LF_WAIT_SPINS: i32 = 32;
 
-// Attempt one lock-free push into a bounded Vyukov ring (`(*p).lf == true`).
 fn lf_try_push<T>(p: *mut ChannelInner<T>, value: T) LfPush<T> {
     if unlikely(
         unsafe atomic::load_i32(&mut (*p).a_closed, 1) != 0 || unsafe atomic::load_i64(&mut (*p).a_receivers, 1) == 0,
@@ -667,7 +627,6 @@ fn lf_try_push<T>(p: *mut ChannelInner<T>, value: T) LfPush<T> {
     }
 }
 
-// Attempt one lock-free pop from a bounded Vyukov ring (`(*p).lf == true`).
 fn lf_try_pop<T>(p: *mut ChannelInner<T>) Option<T> {
     let slots = unsafe (*p).lf_slots;
     let cap = unsafe (*p).lf_cap;
@@ -725,9 +684,6 @@ fn lf_commit_push_batch<T>(
     ensures items.len() as int + fit as int == old(items.len()) as int
 {
     ghost let want = items.len();
-    // Write all payloads in FIFO order first, then publish `seq` in reverse (fit-1 down to 0) so
-    // slot 0 becomes visible LAST: a racing consumer sees the full batch ready at once instead of
-    // draining fragmented partial slices while the producer is still filling.
     if likely(pow2) {
         for k in 0..fit
             invariant 0 <= k && k <= fit && fit <= want && items.len() as int + k as int == want as int
@@ -772,8 +728,6 @@ fn lf_commit_push_batch<T>(
     unsafe atomic::store_usize(&mut (*sl0).seq, pos << 1 | 1, LF_PUB_ORDER);
 }
 
-// Lock-free batch push: claim up to `items.len()` ready slots in ONE `lf_tail` CAS.
-// Returns `>= 0` (number pushed; 0 means full), or `-1` if closed / no receivers.
 fn lf_try_push_batch<T>(p: *mut ChannelInner<T>, items: &mut Vector<T>) isize
     panics if true
     ensures |r| r <= 0 ==> items.len() == old(items.len())
@@ -814,7 +768,6 @@ fn lf_try_push_batch<T>(p: *mut ChannelInner<T>, items: &mut Vector<T>) isize
             pos % cap
         };
         let sl0 = unsafe (slots + idx0);
-        // Relaxed loads in the probe loop paired with ONE Acquire fence after winning `lf_tail` CAS.
         let seq0 = unsafe atomic::load_usize(&mut (*sl0).seq, 0);
         let dif0 = seq0 as isize - (pos << 1) as isize;
         if dif0 < 0 {
@@ -869,7 +822,6 @@ fn lf_try_push_batch<T>(p: *mut ChannelInner<T>, items: &mut Vector<T>) isize
     }
 }
 
-// Lock-free batch pop: claim up to `max` ready slots in ONE `lf_head` CAS and append to `out`.
 fn lf_try_pop_batch<T>(p: *mut ChannelInner<T>, out: &mut Vector<T>, max: usize) usize
     panics if true
     ensures |r| r <= max && out.len() as int == old(out.len()) as int + r as int
@@ -897,7 +849,6 @@ fn lf_try_pop_batch<T>(p: *mut ChannelInner<T>, out: &mut Vector<T>, max: usize)
             pos % cap
         };
         let sl0 = unsafe (slots + idx0);
-        // Relaxed loads in the probe loop paired with ONE Acquire fence after winning `lf_head` CAS.
         let seq0 = unsafe atomic::load_usize(&mut (*sl0).seq, 0);
         let dif0 = seq0 as isize - (pos << 1 | 1) as isize;
         if dif0 < 0 {
@@ -941,8 +892,6 @@ fn lf_try_pop_batch<T>(p: *mut ChannelInner<T>, out: &mut Vector<T>, max: usize)
             atomic::fence(1);
             out.reserve(fit);
             ghost let out0 = out.len();
-            // Read all payloads in FIFO order first, then recycle `seq` in reverse (fit-1 down to 0) so
-            // slot 0 becomes free LAST and a racing batch producer sees all freed slots together.
             if likely(pow2) {
                 for k in 0..fit
                     invariant 0 <= k && k <= fit && out.len() as int == out0 as int + k as int
@@ -993,10 +942,6 @@ fn lf_try_pop_batch<T>(p: *mut ChannelInner<T>, out: &mut Vector<T>, max: usize)
     }
 }
 
-// Wake waiting receiver(s) after a lock-free push.
-// Dekker ordering (`lf_wake_fence` + `lf_lock_is_locked` before `not_empty.has_waiters()`) pairs with
-// slow-path receivers and `select` (which lock `recv_lock`, SeqCst fence, check ring, register on
-// `not_empty`, unlock).
 fn lf_wake_recv<T>(p: *mut ChannelInner<T>, n: usize) {
     lf_wake_fence();
     let inner = &unsafe p[0];
@@ -1011,8 +956,6 @@ fn lf_wake_recv<T>(p: *mut ChannelInner<T>, n: usize) {
     }
 }
 
-// Wake waiting sender(s) after a lock-free pop. Symmetric to `lf_wake_recv`, using `send_lock` + `not_full`
-// so sender contention never interferes with receiver fast-path wakes.
 fn lf_wake_send<T>(p: *mut ChannelInner<T>, n: usize) {
     lf_wake_fence();
     let inner = &unsafe p[0];
@@ -1028,7 +971,7 @@ fn lf_wake_send<T>(p: *mut ChannelInner<T>, n: usize) {
 }
 
 extend<T> Channel<T> {
-    /// A new channel buffering up to `capacity` items (at least one). A `send` into a full buffer waits.
+    /// Create a bounded MPMC channel buffering up to `capacity` items (clamped to at least 1).
     pub fn bounded(capacity: usize) Channel<T>
         panics if true
     {
@@ -1039,24 +982,22 @@ extend<T> Channel<T> {
         };
         return Channel::<T> { inner: new_block::<T>(cap, false) };
     }
-    /// A new channel with no capacity limit: the ring grows as needed, so `send` never waits. Use it only
-    /// when the producers are known to outpace the consumers by a bounded amount: `bounded` is what keeps
-    /// a runaway producer from exhausting memory.
+    /// Create an unbounded MPMC channel whose ring grows dynamically so `send` never blocks.
     pub fn unbounded() Channel<T>
         panics if true
     {
         return Channel::<T> { inner: new_block::<T>(UNBOUNDED_START, true) };
     }
-    /// The shared block. `pub` for linkage; not user-facing.
+    /// Borrow the underlying [`ChannelInner`] block; internal linkage helper.
     pub fn get(self: &Channel<T>) &ChannelInner<T> {
         return &unsafe self.inner[0];
     }
-    /// A new sending handle.
+    /// Mint a new [`Sender`] endpoint for this channel.
     pub fn sender(self: &Channel<T>) Sender<T> {
         let _ = unsafe atomic::add_i64(&mut (*self.inner).a_senders, 1, 0);
         return Sender::<T> { inner: unsafe retain(self.inner) };
     }
-    /// A new receiving handle.
+    /// Mint a new [`Receiver`] endpoint for this channel.
     pub fn receiver(self: &Channel<T>) Receiver<T> {
         let _ = unsafe atomic::add_i64(&mut (*self.inner).a_receivers, 1, 0);
         return Receiver::<T> { inner: unsafe retain(self.inner) };
@@ -1070,27 +1011,25 @@ extend<T> Channel<T> as Free {
 }
 
 extend<T> Sender<T> {
-    /// The shared block. `pub` for linkage; not user-facing.
+    /// Borrow the underlying [`ChannelInner`] block; internal linkage helper.
     pub fn get(self: &Sender<T>) &ChannelInner<T> {
         return &unsafe self.inner[0];
     }
-    /// Another producer handle for the same channel.
+    /// Clone this sending endpoint, incrementing the live sender count.
     pub fn clone(self: &Sender<T>) Sender<T> {
         let _ = unsafe atomic::add_i64(&mut (*self.inner).a_senders, 1, 0);
         return Sender::<T> { inner: unsafe retain(self.inner) };
     }
-    /// Wait until there is room, then send `value`. Returns `Rejected(value)` if the channel is closed or has
-    /// no receivers left (the value is handed back so the caller keeps ownership).
+    /// Send `value`, waiting for buffer space on bounded channels; returns [`SendResult::Rejected`]
+    /// if closed, cancelled, expired, or no receivers remain.
     pub fn send(self: &Sender<T>, value: T) SendResult<T> {
         return self.send_deadline(value, 0);
     }
-    /// `send`, giving up after `d`. A timeout also returns `Rejected(value)`, so the value is never lost.
+    /// Send `value`, waiting up to `d` if full; returns [`SendResult::Rejected`] on timeout or closure.
     pub fn send_timeout(self: &Sender<T>, value: T, d: time::Duration) SendResult<T> {
         return self.send_deadline(value, time::deadline_in(d));
     }
-    /// `send` with an explicit monotonic `deadline` (a `time::deadline_in` value; `0` waits forever). The
-    /// body of `send`/`send_timeout`; also `pub` because a deadline computed once and reused across several
-    /// operations is the honest way to bound a whole sequence.
+    /// Send `value`, waiting until monotonic `deadline` (`0` waits indefinitely) if full.
     pub fn send_deadline(self: &Sender<T>, value: T, deadline: u64) SendResult<T> {
         let inner = self.get();
         if likely(inner.lf) {
@@ -1134,7 +1073,6 @@ extend<T> Sender<T> {
                         spins = spins + 1;
                     }
                 }
-                // Slow path: ring was full; lock `send_lock`, fence, re-check, and wait on `not_full`.
                 let mut holder: u64 = 0;
                 if unlikely(runtime::deadlock_detect_on()) {
                     let g = inner.state.lock();
@@ -1238,7 +1176,7 @@ extend<T> Sender<T> {
             }
         }
     }
-    /// Send without waiting. Returns `Rejected(value)` if the buffer is full or the channel is closed.
+    /// Attempt to send `value` without blocking, returning [`SendResult::Rejected`] if full or closed.
     pub fn try_send(self: &Sender<T>, value: T) SendResult<T> {
         let inner = self.get();
         if likely(inner.lf) {
@@ -1335,7 +1273,6 @@ extend<T> Sender<T> {
                 open = false;
                 break;
             }
-            // Ring full: lock `send_lock`, fence, retry, and wait on `not_full`.
             let mut holder: u64 = 0;
             if unlikely(runtime::deadlock_detect_on()) {
                 let g = inner.state.lock();
@@ -1387,17 +1324,14 @@ extend<T> Sender<T> {
         return sent;
     }
 
-    /// Send every item in `items`, in order, amortizing synchronization per batch of free slots instead of
-    /// once per item; returns how many were sent. `items` is left EMPTY when they all went; when the channel
-    /// closes or loses its last receiver part-way, the ones not sent stay in it, in order, so ownership is
-    /// never lost. A cancelled wait for room likewise leaves the remainder in `items`.
+    /// Send items from `items` in order, amortizing synchronization per batch, and return the count sent.
+    ///
+    /// Ownership: unsent items remain in `items` in order if the channel closes, loses all receivers,
+    /// or the wait is cancelled.
     pub fn send_batch(self: &Sender<T>, items: &mut Vector<T>) usize
         panics if true
         ensures |r| r <= old(items.len()) && items.len() as int + r as int == old(items.len()) as int
     {
-        // Reversed, so the next item to send is a `pop` (O(1)) rather than a front removal that shifts
-        // everything after it. Reversed back before returning, so a caller left holding a partial batch finds
-        // its remainder in the order it passed in.
         items.reverse();
         let inner = self.get();
         if likely(inner.lf) {
@@ -1478,7 +1412,7 @@ extend<T> Sender<T> {
         items.reverse();
         return sent;
     }
-    /// Close the channel: no further sends succeed; buffered items stay readable until drained.
+    /// Explicitly close the channel: future sends reject while receivers drain remaining buffered items.
     pub fn close(self: &Sender<T>) {
         let inner = self.get();
         if inner.lf {
@@ -1503,7 +1437,6 @@ extend<T> Sender<T> as Free {
     pub fn free(self: &mut Sender<T>) {
         let p = self.inner;
         if unsafe atomic::sub_i64(&mut (*p).a_senders, 1, 3) == 1 {
-            // No producers left: wake blocked receivers under the lock so they cannot miss the transition.
             if unsafe (*p).lf {
                 atomic::fence(4);
                 unsafe sync::raw_mutex_lock(&mut (*p).recv_wait.get_mut().lock);
@@ -1520,26 +1453,25 @@ extend<T> Sender<T> as Free {
 }
 
 extend<T> Receiver<T> {
-    /// The shared block. `pub` for linkage; not user-facing.
+    /// Borrow the underlying [`ChannelInner`] block; internal linkage helper.
     pub fn get(self: &Receiver<T>) &ChannelInner<T> {
         return &unsafe self.inner[0];
     }
-    /// Another consumer handle for the same channel.
+    /// Clone this receiving endpoint, incrementing the live receiver count.
     pub fn clone(self: &Receiver<T>) Receiver<T> {
         let _ = unsafe atomic::add_i64(&mut (*self.inner).a_receivers, 1, 0);
         return Receiver::<T> { inner: unsafe retain(self.inner) };
     }
-    /// Wait for an item and take it, or return `None` once the channel is closed (or has no senders left)
-    /// and the buffer is drained.
+    /// Wait for and remove the next item, returning `None` when closed (or all senders dropped) and
+    /// drained, cancelled, or expired.
     pub fn recv(self: &Receiver<T>) Option<T> {
         return self.recv_deadline(0);
     }
-    /// `recv`, giving up after `d`. `None` means "timed out", "closed and drained", or both.
+    /// Wait up to `d` for the next item, returning `None` on timeout, closure, or cancellation.
     pub fn recv_timeout(self: &Receiver<T>, d: time::Duration) Option<T> {
         return self.recv_deadline(time::deadline_in(d));
     }
-    /// `recv` with an explicit monotonic `deadline` (a `time::deadline_in` value; `0` waits forever). The
-    /// body of `recv`/`recv_timeout`; also `pub` so one deadline can bound a whole sequence of operations.
+    /// Wait until monotonic `deadline` (`0` waits indefinitely) for the next item.
     pub fn recv_deadline(self: &Receiver<T>, deadline: u64) Option<T> {
         let inner = self.get();
         if likely(inner.lf) {
@@ -1580,7 +1512,6 @@ extend<T> Receiver<T> {
                         spins = spins + 1;
                     }
                 }
-                // Slow path: ring was empty; lock `recv_lock`, fence, re-check, and wait on `not_empty`.
                 let mut holder: u64 = 0;
                 if unlikely(runtime::deadlock_detect_on()) {
                     let g = inner.state.lock();
@@ -1601,7 +1532,6 @@ extend<T> Receiver<T> {
                 let snd = unsafe atomic::load_i64(&mut (*self.inner).a_senders, 1);
                 if closed || snd == 0 {
                     unsafe sync::raw_mutex_unlock(&mut (*self.inner).recv_wait.get_mut().lock);
-                    // Drain any in-flight sender that claimed a slot before close() before reporting empty.
                     if unsafe atomic::load_usize((*self.inner).lf_head.as_mut_ptr(), 1) != unsafe atomic::load_usize(
                         (*self.inner).lf_tail.as_mut_ptr(),
                         1,
@@ -1691,7 +1621,7 @@ extend<T> Receiver<T> {
             }
         }
     }
-    /// Take an item without blocking, or `None` if the buffer is empty (also `None` if closed and empty).
+    /// Remove and return the next item without blocking, or `None` if empty.
     pub fn try_recv(self: &Receiver<T>) Option<T> {
         let inner = self.get();
         if likely(inner.lf) {
@@ -1818,9 +1748,8 @@ extend<T> Receiver<T> {
         }
     }
 
-    /// Take up to `max` buffered items in one batch, appending them to `out` in order; returns how many
-    /// were taken. Waits like `recv` until at least one is there, and returns 0 once the channel is closed
-    /// and drained. `max` of 0 takes nothing and never waits. A cancelled wait takes nothing and reports 0.
+    /// Receive up to `max` buffered items into `out` in order, blocking until at least one arrives;
+    /// returns `0` if `max == 0`, cancelled, or closed and drained.
     pub fn recv_batch(self: &Receiver<T>, out: &mut Vector<T>, max: usize) usize
         panics if true
         ensures |r| r <= max && out.len() as int == old(out.len()) as int + r as int
@@ -1897,7 +1826,6 @@ extend<T> Receiver<T> {
             out.push(sm.pop());
             pulled = pulled + 1;
         }
-        // Each slot freed can admit one sender.
         inner.send_wait.get().cv.notify_some(pulled);
         return pulled;
     }
@@ -1907,7 +1835,6 @@ extend<T> Receiver<T> as Free {
     pub fn free(self: &mut Receiver<T>) {
         let p = self.inner;
         if unsafe atomic::sub_i64(&mut (*p).a_receivers, 1, 3) == 1 {
-            // No consumers left: wake blocked senders under the lock so they cannot miss the transition.
             if unsafe (*p).lf {
                 atomic::fence(4);
                 unsafe sync::raw_mutex_lock(&mut (*p).send_wait.get_mut().lock);
@@ -1923,25 +1850,17 @@ extend<T> Receiver<T> as Free {
     }
 }
 
-// A channel endpoint is selectable: `select` waits on it through this and nothing else. Lock-free bounded
-// channels pair `not_full` with `send_lock` and `not_empty` with `recv_lock`; unbounded/ZST channels share
-// `state`.
 extend<T> Sender<T> as sync::Selectable {
-    /// The channel's send-wait lock (`send_lock` for lock-free bounded, `state` otherwise).
     pub unsafe fn select_lock(self: &Sender<T>) *mut sync::RawMutex {
         if self.get().lf {
             return &mut (*self.inner).send_wait.get_mut().lock;
         }
         return self.get().state.raw_handle();
     }
-    /// The queue a blocked `send` waits on.
     pub unsafe fn select_queue(self: &Sender<T>) *const sync::Condvar {
         return &self.get().send_wait.get().cv;
     }
-    /// Would `try_send` do something other than wait? A closed or receiver-less channel counts as ready:
-    /// `try_send` hands the value straight back rather than blocking.
     pub unsafe fn select_ready(self: &Sender<T>) bool {
-        // Store-load barrier after `select` acquired `select_lock` pairs with lock-free `lf_wake_send`.
         select_ready_fence();
         if atomic::load_i32(&mut (*self.inner).a_closed, 1) != 0 || atomic::load_i64(&mut (*self.inner).a_receivers, 1) == 0 {
             return true;
@@ -1979,21 +1898,16 @@ extend<T> Sender<T> as sync::Selectable {
 }
 
 extend<T> Receiver<T> as sync::Selectable {
-    /// The channel's recv-wait lock (`recv_lock` for lock-free bounded, `state` otherwise).
     pub unsafe fn select_lock(self: &Receiver<T>) *mut sync::RawMutex {
         if self.get().lf {
             return &mut (*self.inner).recv_wait.get_mut().lock;
         }
         return self.get().state.raw_handle();
     }
-    /// The queue a blocked `recv` waits on.
     pub unsafe fn select_queue(self: &Receiver<T>) *const sync::Condvar {
         return &self.get().recv_wait.get().cv;
     }
-    /// Would `try_recv` do something other than wait? A drained channel with no senders left counts as
-    /// ready: `recv` returns `None` at once rather than blocking.
     pub unsafe fn select_ready(self: &Receiver<T>) bool {
-        // Store-load barrier after `select` acquired `select_lock` pairs with lock-free `lf_wake_recv`.
         select_ready_fence();
         if atomic::load_i32(&mut (*self.inner).a_closed, 1) != 0 || atomic::load_i64(&mut (*self.inner).a_senders, 1) == 0 {
             return true;

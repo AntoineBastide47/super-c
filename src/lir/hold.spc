@@ -1,12 +1,7 @@
-// Held records: what a unit's own object gives the optimization of the other units, kept in the per-TU
-// cache (`driver::tuc`), so a build that replays the object optimizes the rest as a build that renders it
-// does (`lir::run::Run`). Per function of the object: the walk facts (the shape test, the direct calls
-// before optimization) and, when its callers may inline it, its optimized body with the kind, C-library
-// mark and recorded signature of every symbol the body names. Per data definition of the object: the
-// definition, which the optimizer folds loads from. The data no unit claims that an inlinable body names
-// (a string literal: each object that names one has its copy), with the data their relocations reach, stay
-// defined for the emission, as the lowering of the body defines them. A record names symbols, messages
-// and files by their spellings, so it loads into any package.
+// Per-TU held records for incremental builds: captures what a replayed unit's object contributes
+// to optimizing other units (walk facts, post-opt ABI references, inlinable bodies, and constant
+// data definitions). Serializes spellings instead of package indices so records load into any
+// `Package` and preserve byte-identical output between clean and replayed builds.
 import lir::ir as *;
 import lir::run as lrun;
 import lir::ocache as oc;
@@ -14,8 +9,6 @@ import utils::persist as *;
 import ast::ast as ast;
 import std::parallel::sync as psync;
 
-// A symbol an inlinable body names: its spelling (`Rec.names`), kind, C-library mark (`Sym.ext`) and
-// recorded signature (`Rec.decls`, NONE for none).
 @derive(Copy)
 pub(package) struct HRef {
     pub(package) name: u32,
@@ -26,13 +19,6 @@ pub(package) struct HRef {
 
 extend HRef as Persist {}
 
-// A function of the object: its spelling, walk facts (`HELD_*`), section (`Sym.sect`, a spelling; NONE for
-// its kind's), effects (`Sym.fx`), the parameters
-// whose memory it may write and those it may let escape (`Sym.esc`), its parameters' byte ranges
-// (`Sym.span`'s entries), direct calls (spellings, in instruction order) and, with HELD_OK, its optimized
-// body, whose symbols are `refs`, whose messages and line files are spellings; without, its signature
-// and reference facts alone (`Body::signature_only`), which a caller's call through its address
-// (`lv::call_fits`) and a caller's `const_slots` read; the key of the optimizer's entry for its body (`Run::entry_of`, both lanes 0: none).
 pub(package) struct HFunc {
     pub(package) name: u32,
     pub(package) flags: u16,
@@ -59,7 +45,6 @@ pub(package) struct HFunc {
 
 extend HFunc as Persist {}
 
-// A relocation of a data definition: the target's spelling and kind.
 @derive(Copy)
 pub(package) struct HReloc {
     pub(package) offset: u32,
@@ -82,22 +67,19 @@ pub(package) struct HData {
 
 extend HData as Persist {}
 
-/// A unit's held record (`record`, `read`). `Held::save` writes it field by field, as its conformance does:
-/// a field added here is added there.
+/// Per-TU held record serialized by [`Held::write`] and decoded by [`read`].
+/// `Held::write` serializes fields explicitly; any field added here must be updated there too.
 pub(package) struct Rec {
     pub(package) names: Vector<String>,
     pub(package) funcs: Vector<HFunc>,
     pub(package) data: Vector<HData>,
     pub(package) free: Vector<HData>,
     pub(package) decls: Vector<Body>,
-    /// What the unit's own bodies add to `Package::dyn_used`, each once.
     pub(package) dyns: Vector<u64>,
 }
 
 extend Rec as Persist {}
 
-// A body of the package a record holds while it is written (`Held`): the record's function `func`, body
-// `body`, with the package's symbols, messages and line files.
 struct Lent {
     func: u32,
     body: u32,
@@ -106,16 +88,13 @@ struct Lent {
     files: Vector<u32>,
 }
 
-// A record under construction: spellings get indices in first-use order. Its names are the package's name
-// ids (`names`), spelled when it is saved (`Held::save`); `rec.names` stays empty.
 struct Saver {
     pub(package) rec: Rec,
     pub(package) names: Vector<u32>,
-    pub(package) ids: Map<u32, u32>, // package name id -> index into `names`
+    pub(package) ids: Map<u32, u32>,
 }
 
 extend Saver {
-    // Data definition `d` of symbol `s` as a record entry.
     fn data(self: &mut Self, pk: &Package, s: u32) HData {
         let sy = pk.syms[s as usize];
         let d = pk.data[sy.def as usize];
@@ -148,21 +127,19 @@ extend Saver {
     }
 }
 
-/// What the records of the units `want` marks hold (`units`): per unit, its own function symbols and
-/// data definition symbols (`Sym.own`), in symbol order; per body, its function symbol.
 pub(package) struct Units {
     bsym: Vector<u32>,
     fs: Vector<Vector<u32>>,
     ds: Vector<Vector<u32>>,
 }
 
-/// A unit's record while it is written: it holds the package's bodies it lent until `restore`.
+/// In-flight held record that temporarily borrows bodies out of `Package`; call [`Held::restore`]
+/// after [`Held::write`] to return them.
 pub(package) struct Held {
     sv: Saver,
     lent: Vector<Lent>,
 }
 
-/// The `Units` of `pk` for the units `want` marks.
 pub(package) fn units(pk: &Package, want: &Vector<bool>) Units {
     let n = want.len();
     let nb = pk.bodies.len();
@@ -194,8 +171,6 @@ pub(package) fn units(pk: &Package, want: &Vector<bool>) Units {
     return Units { bsym: bsym, fs: fs, ds: ds };
 }
 
-/// The record of unit `u` of `us`, from `pk` after `r` optimized its bodies and gave them back. It takes
-/// the inlined forms `r` kept (`Run::take_inlined`) and holds `pk`'s bodies until `restore`.
 pub(package) fn record(pk: &mut Package, r: &mut lrun::Run, us: &Units, u: usize) Held {
     let mut sv = Saver {
         rec: Rec {
@@ -209,12 +184,9 @@ pub(package) fn record(pk: &mut Package, r: &mut lrun::Run, us: &Units, u: usize
         names: Vector::<u32>::new(),
         ids: Map::<u32, u32>::new(),
     };
-    // The free data the inlinable bodies name, then the free data their relocations reach.
     let mut free = Vector::<u32>::new();
     let mut seen = Set::<u32>::new();
-    // Per package signature, its index in `decls`: each one recorded once.
     let mut sigs = Map::<u32, u32>::new();
-    // The package's bodies the record holds, with their own symbols, messages and line files.
     let mut lent = Vector::<Lent>::new();
     let mut sig_map = Vector::<u64>::new();
     let mut seen_emit = Set::<u32>::new();
@@ -265,7 +237,6 @@ pub(package) fn record(pk: &mut Package, r: &mut lrun::Run, us: &Units, u: usize
             calls: Vector::<u32>::new(),
             pm_calls: Vector::<u32>::new(),
             emit_refs: Vector::<u32>::new(),
-            // An inlinable function's is its body (`take_inlined`).
             body: Body::empty(),
             refs: Vector::<HRef>::new(),
             ka: (key >> 64) as u64,
@@ -284,9 +255,8 @@ pub(package) fn record(pk: &mut Package, r: &mut lrun::Run, us: &Units, u: usize
             let cy = pk.syms[us.bsym[cs[c] as usize] as usize];
             f.calls.push(sv.name(cy.name));
         }
-        // Record the exact post-optimization function references emitted in this body's object file:
-        // `pm_calls` for `preserve_most` calls (`Sym.rare_callee`), `emit_refs` for normal calls,
-        // `O_SYMADDR`, and `O_ASM` symbols, so incremental replay matches a clean build byte-for-byte.
+        // Record exact post-opt function references emitted by this body's object so
+        // incremental replay preserves `preserve_most` ABI decisions and liveness byte-for-byte.
         seen_emit.clear();
         seen_pm.clear();
         let pb = &pk.bodies[k as usize];
@@ -373,8 +343,8 @@ pub(package) fn record(pk: &mut Package, r: &mut lrun::Run, us: &Units, u: usize
                 }
                 f.refs.push(HRef { name: sv.name(ry.name), kind: ry.kind, ext: ry.ext, sig: sig });
             }
+            // `.opt_cache/pack` already stores this exact `main` body under `(f.ka, f.kb)`.
             if r.main_unchanged(pk, k, &b) {
-                // `.opt_cache/pack` already holds this exact `main` body under `(f.ka, f.kb)`: reference it.
                 f.flags |= HELD_OC_BODY;
                 if of_pk {
                     pk.bodies.set(k as usize, b);
@@ -410,7 +380,6 @@ pub(package) fn record(pk: &mut Package, r: &mut lrun::Run, us: &Units, u: usize
         let hd = sv.data(pk, us.ds.at(u)[q]);
         sv.rec.data.push(hd);
     }
-    // Each free definition once: the list grows as the relocations reach new ones.
     let mut q: usize = 0;
     while q < free.len() {
         let d = pk.data[pk.syms[free[q] as usize].def as usize];
@@ -435,8 +404,6 @@ pub(package) fn record(pk: &mut Package, r: &mut lrun::Run, us: &Units, u: usize
 }
 
 extend Held {
-    // The record as `Rec`'s conformance saves it, field by field, its names spelled from `pk`
-    // (`Saver::names`): what `read` loads.
     pub(package) fn write(self: &Self, pk: &Package, w: &mut Writer) {
         w.u64(self.sv.names.len() as u64);
         for i in 0..self.sv.names.len() {
@@ -451,7 +418,6 @@ extend Held {
         self.sv.rec.dyns.save(w);
     }
 
-    /// Give `pk` the bodies the record holds back, as they were.
     pub(package) fn restore(self: &mut Self, pk: &mut Package) {
         for x in 0..self.lent.len() {
             let l = self.lent.index_mut(x);
@@ -467,7 +433,6 @@ extend Held {
     }
 }
 
-// One unit's record for `records`: the package and the run of every task, the unit, its bytes' slot.
 struct RecTask {
     pk: *mut Package,
     r: *mut lrun::Run,
@@ -476,23 +441,22 @@ struct RecTask {
     out: *mut String,
 }
 
-// A task lends and gives back its own unit's bodies and the run's slots of them, which no other task
-// of the batch touches; everything else it reads.
+// Safety: each task in `records` mutates only its own unit's disjoint bodies, run slots, and
+// output slot; all other package fields are read-only during the batch.
 unsafe extend RecTask as Send {}
 
 fn rec_task(t: RecTask) {
+    // Safety: `t.pk`, `t.r`, `t.us`, and `t.out` outlive the WaitGroup and target disjoint slots per unit.
     let pk = unsafe &mut *t.pk;
     let mut h = record(pk, unsafe &mut *t.r, unsafe &*t.us, t.u);
-    // A record starts at a multiple of 16 bytes in the image, so its own padding is the image's.
     let mut w = Writer::new();
     h.write(pk, &mut w);
     h.restore(pk);
     unsafe *t.out = replace(&mut w.buf, String::new());
 }
 
-/// Into `outs[i]`, the bytes `Held::write` gives for unit `units[i]` of `us` (`record`), the bodies
-/// given back (`restore`): on worker threads unless `jobs` is 1. The units' own bodies are disjoint, so
-/// the bytes do not depend on the schedule.
+/// Serialize held records for `units` into `outs` (in parallel when `jobs > 1`), restoring all
+/// borrowed bodies to `pk`. Units' bodies are disjoint, so output bytes are schedule-independent.
 pub(package) fn records(
     pk: &mut Package,
     r: &mut lrun::Run,
@@ -523,9 +487,9 @@ pub(package) fn records(
     wg.wait_masked();
 }
 
-/// Record `img` (from `Held::write`, 16-byte aligned) for a package of `ptr_bytes`-byte pointers,
-/// resolving `HELD_OC_BODY` entries from `oc` (`.opt_cache` read-only view); None when it does not read,
-/// names past its tables, or lacks a referenced `.opt_cache` entry.
+/// Decode a 16-byte-aligned held record `img`, resolving `HELD_OC_BODY` entries from `oc`.
+/// Returns `None` if malformed, out of bounds, or missing a referenced `.opt_cache` entry.
+/// Safety: if non-null, `oc` must point to a valid `oc::View` for the duration of the call.
 pub(package) fn read(img: str, ptr_bytes: u32, oc: *const oc::View) Option<Rec> {
     let mut r = Reader::new(img.ptr(), img.len());
     let mut rec = load_new::<Rec>(&mut r);
@@ -540,6 +504,7 @@ pub(package) fn read(img: str, ptr_bytes: u32, oc: *const oc::View) Option<Rec> 
         if oc == null {
             return None;
         }
+        // Safety: `oc` was checked non-null above and caller guarantees it points to a valid `oc::View`.
         let ocv = unsafe &*oc;
         let key = rec.funcs.at(q).ka as u128 << 64 | rec.funcs.at(q).kb;
         let mut b = switch ocv.lookup_main(key) {
@@ -564,7 +529,6 @@ pub(package) fn read(img: str, ptr_bytes: u32, oc: *const oc::View) Option<Rec> 
     return Some(rec);
 }
 
-// Intern `.opt_cache` string id `sid` into `names` once per `Rec`.
 fn oc_name(ocv: &oc::View, sid: u32, names: &mut Vector<String>, map: &mut Map<u32, u32>) u32 {
     if let Some(k) = map.get(&sid) {
         return *k;
@@ -575,7 +539,6 @@ fn oc_name(ocv: &oc::View, sid: u32, names: &mut Vector<String>, map: &mut Map<u
     return k;
 }
 
-// Whether every index of `rec` is in its table and every data definition holds its bytes and relocations.
 const fn valid(rec: &Rec, ptr_bytes: u32) bool {
     let nn = rec.names.len() as u32;
     for q in 0..rec.funcs.len() {
@@ -601,7 +564,6 @@ const fn valid(rec: &Rec, ptr_bytes: u32) bool {
     return valid_data(&rec.data, nn, ptr_bytes) && valid_data(&rec.free, nn, ptr_bytes);
 }
 
-// Whether every data definition of `ds` holds its bytes and relocations, with its spellings below `nn`.
 const fn valid_data(ds: &Vector<HData>, nn: u32, ptr_bytes: u32) bool {
     for q in 0..ds.len() {
         let d = ds.at(q);
@@ -617,16 +579,14 @@ const fn valid_data(ds: &Vector<HData>, nn: u32, ptr_bytes: u32) bool {
     return true;
 }
 
-/// Define in `pk` the free data of record `rec` (`read`) that it does not define yet. Before any `add`:
-/// these stay defined.
+/// Define free data from `rec` (literals not owned by any unit) in `pk` if not yet defined.
+/// Call before [`add`] so free definitions stay emitted rather than dropped as held data.
 pub(package) fn add_free(pk: &mut Package, rec: &Rec) {
     for q in 0..rec.free.len() {
         let _ = define(pk, rec, rec.free.at(q));
     }
 }
 
-// Define data `d` of record `rec` in `pk` unless its symbol is defined or of another kind; its symbol, or
-// NONE when it does not define it.
 fn define(pk: &mut Package, rec: &Rec, d: &HData) u32 {
     let s = pk.symbol(rec.names.at(d.name as usize).as_str(), d.kind);
     if pk.syms[s as usize].kind != d.kind || pk.syms[s as usize].def != NONE {
@@ -644,9 +604,8 @@ fn define(pk: &mut Package, rec: &Rec, d: &HData) u32 {
     return s;
 }
 
-/// Add record `rec` (`read`) of unit `unit` to `pk` as held bodies and data definitions (`Package.held`),
-/// after every body and data definition the package has; a function or data object the package defines
-/// already keeps its definition.
+/// Append `rec`'s bodies and data definitions to `pk` as held items (`Package.held`) after `pk`'s
+/// own definitions; symbols already defined in `pk` keep their existing definition.
 pub(package) fn add(pk: &mut Package, unit: u32, rec: &Rec) {
     if pk.held.body == NONE {
         pk.held.body = pk.bodies.len() as u32;
@@ -752,11 +711,8 @@ pub(package) fn add(pk: &mut Package, unit: u32, rec: &Rec) {
     pk.held.relocs_end = pk.relocs.len() as u32;
 }
 
-/// Per unit `u` that `want` marks, into `outs[u]`, the record a build without the LIR optimizer keeps of
-/// the unit (`add_defs`): the symbols it defines with the facts the other units' code reads of them
-/// (`chash::sym_ref`, `Package::defines`): its count, then per symbol its kind, linkage, flags (bit 0
-/// `Sym.used`, bit 1 `Sym.ext`, bit 3 `Sym.pkg_internal`, bit 4 `Sym.cold`, bit 5 `Sym.no_retain`),
-/// spelling and section spelling (length all ones for its kind's).
+/// Serialize minimal symbol-fact records for unoptimized builds (consumed by [`add_defs`]) so
+/// other units observe the same `chash::sym_ref` and `Package::defines` facts on TU replay.
 pub(package) fn defs(pk: &Package, want: &Vector<bool>, outs: &mut Vector<String>) {
     outs.truncate(0);
     outs.resize_default(want.len());
@@ -791,15 +747,10 @@ pub(package) fn defs(pk: &Package, want: &Vector<bool>, outs: &mut Vector<String
     }
 }
 
-/// Whether record `img` (`defs`) reads.
 pub(package) fn defs_ok(img: str) bool {
     return def_walk(img, |_k: u8, _l: u8, _f: u8, _n: str, _s: str| {});
 }
 
-/// Give the symbols record `img` (`defs`, which `defs_ok` read) names unit `unit` and its facts, as the
-/// build that lowered the unit gave them: a build that replays the unit's object without the optimizer,
-/// which reads no held record (`add`), so the other units' code reads of them what it read then. A symbol
-/// no other unit names stays absent.
 pub(package) fn add_defs(pk: &mut Package, unit: u32, img: str) {
     let ok = def_walk(
         img,
@@ -824,8 +775,6 @@ pub(package) fn add_defs(pk: &mut Package, unit: u32, img: str) {
     assert(ok, "lir: a definitions record `defs_ok` read does not read");
 }
 
-// Each symbol of record `img` (`defs`) to `f`: its kind, linkage, flags (bit 2: it has a section), spelling
-// and section spelling; false when the record does not read.
 fn def_walk<F: fn(u8, u8, u8, str, str)>(img: str, f: F) bool {
     let mut at: usize = 0;
     let n = def_r32(img, &mut at);
@@ -860,20 +809,17 @@ fn def_walk<F: fn(u8, u8, u8, str, str)>(img: str, f: F) bool {
     return at == img.len();
 }
 
-// `v` into `o`, little-endian.
 fn def_u32(o: &mut String, v: u32) {
     for k in 0..4u32 {
         o.push_byte((v >> 8 * k) as u8);
     }
 }
 
-// `s` into `o`, after its length.
 fn def_str(o: &mut String, s: str) {
     def_u32(o, s.len() as u32);
     o.push_str(s);
 }
 
-// The little-endian word of `img` at `*at`, past it; NONE when `img` ends first.
 const fn def_r32(img: str, at: &mut usize) u32 {
     if *at + 4 > img.len() {
         *at = img.len() + 1;

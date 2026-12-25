@@ -1,103 +1,137 @@
-// Opt-in approximate and raw-hardware SIMD operations.
-//
-// Every function in this module is safe, trap-free, and free of undefined behavior (including under
-// `--emit-c`), but its results on edge cases (NaNs, signed zeros, out-of-range conversions,
-// out-of-bounds swizzles, FMA contraction, reciprocal estimates, or horizontal association order)
-// depend on the target ISA and CPU features. None are `const fn` and none run in compile-time
-// evaluation.
+// Opt-in approximate and raw-hardware SIMD operations over portable `Simd` vectors.
+// Every function is safe, trap-free, and UB-free, including under `--emit-c`.
+// Edge-case bits (NaNs, signed zeros, out-of-range conversions, out-of-bounds swizzles,
+// FMA contraction, reciprocal estimates, horizontal association) depend on the target ISA
+// and CPU features; none run in compile-time evaluation.
 
-/// Lane-wise hardware minimum. Matches exact minimum on finite non-zero inputs; NaN and +/-0.0
-/// tie-breaking follow the target instruction (`fmin`, `minps`/`minpd`, `pmin`/`relaxed_min`).
+/// Compute per-lane minimum using raw hardware instructions.
+///
+/// Note: NaN and signed-zero selection is target-dependent.
+///
+/// ```superc
+/// # import std::simd::approx;
+/// # fn main() i32 {
+/// let a = f32x4::splat(2.0);
+/// let b = f32x4::splat(4.0);
+/// let m = approx::min(a, b);
+/// assert(m[0] == 2.0);
+/// # return 0;
+/// # }
+/// ```
 @intrinsic("simd.approx_min")
 pub fn min<T: SimdFloat, const N: usize>(a: Simd<T, N>, b: Simd<T, N>) Simd<T, N>;
 
-/// Lane-wise hardware maximum. Matches exact maximum on finite non-zero inputs; NaN and +/-0.0
-/// tie-breaking follow the target instruction (`fmax`, `maxps`/`maxpd`, `pmax`/`relaxed_max`).
+/// Compute per-lane maximum using raw hardware instructions.
+///
+/// Note: NaN and signed-zero selection is target-dependent.
 @intrinsic("simd.approx_max")
 pub fn max<T: SimdFloat, const N: usize>(a: Simd<T, N>, b: Simd<T, N>) Simd<T, N>;
 
-/// Lane-wise clamp via `max(min(x, hi), lo)` with no `lo <= hi` check.
+/// Clamp each lane of `x` to `[lo, hi]` via [`min`] and [`max`].
+///
+/// Note: NaN and signed-zero behavior is target-dependent.
 pub fn clamp<T: SimdFloat, const N: usize>(x: Simd<T, N>, lo: Simd<T, N>, hi: Simd<T, N>) Simd<T, N>
     panics if false
 {
     return max(min(x, hi), lo);
 }
 
-/// Fused or unfused `a * b + c` depending on target FMA support (`vfmaq`, `vfmadd213`,
-/// `relaxed_madd`, or separate multiply and add).
+/// Compute `a * b + c` per lane, using hardware FMA when available or separate multiply-add.
+///
+/// Note: contraction and rounding depend on the target ISA and CPU features.
 @intrinsic("simd.approx_mul_add")
 pub fn mul_add<T: SimdFloat, const N: usize>(a: Simd<T, N>, b: Simd<T, N>, c: Simd<T, N>) Simd<T, N>;
 
-/// Fused or unfused `a * b - c` depending on target FMA support (`vfmaq`, `vfmsub213`,
-/// `relaxed_madd`, or separate multiply and subtract).
+/// Compute `a * b - c` per lane, using hardware FMS when available or separate multiply-subtract.
+///
+/// Note: contraction and rounding depend on the target ISA and CPU features.
 @intrinsic("simd.approx_mul_sub")
 pub fn mul_sub<T: SimdFloat, const N: usize>(a: Simd<T, N>, b: Simd<T, N>, c: Simd<T, N>) Simd<T, N>;
 
-/// Fast reciprocal estimate (~1 / a). Precision is ISA-defined (~8-14 bits on hardware estimate
-/// instructions, exact division where no estimate instruction exists).
+/// Estimate `1.0 / a` per lane with raw hardware reciprocal precision (typically 8–14 bits).
+///
+/// Note: exact bits and special-value outputs depend on the target ISA.
 @intrinsic("simd.approx_rcp")
 pub fn rcp<T: SimdFloat, const N: usize>(a: Simd<T, N>) Simd<T, N>;
 
-/// Reciprocal estimate refined by one Newton-Raphson step (~16-23 bits for `f32`, ~16-28 bits for
-/// `f64`, exact division where no estimate instruction exists).
+/// Estimate `1.0 / a` per lane refined with one Newton-Raphson step (~22–23 bits on `f32`).
+///
+/// Note: non-finite or zero inputs produce target-defined results without trapping.
 @intrinsic("simd.approx_rcp_nr")
 pub fn rcp_nr<T: SimdFloat, const N: usize>(a: Simd<T, N>) Simd<T, N>;
 
-/// Fast reciprocal square root estimate (~1 / sqrt(a)). Precision is ISA-defined (~8-14 bits on
-/// hardware estimate instructions, exact `1 / sqrt(a)` where no estimate instruction exists).
+/// Estimate `1.0 / sqrt(a)` per lane with raw hardware precision (typically 8–14 bits).
+///
+/// Note: exact bits and negative/zero outputs depend on the target ISA.
 @intrinsic("simd.approx_rsqrt")
 pub fn rsqrt<T: SimdFloat, const N: usize>(a: Simd<T, N>) Simd<T, N>;
 
-/// Reciprocal square root estimate refined by one Newton-Raphson step.
+/// Estimate `1.0 / sqrt(a)` per lane refined with one Newton-Raphson step (~22–23 bits on `f32`).
+///
+/// Note: non-positive or non-finite inputs produce target-defined results without trapping.
 @intrinsic("simd.approx_rsqrt_nr")
 pub fn rsqrt_nr<T: SimdFloat, const N: usize>(a: Simd<T, N>) Simd<T, N>;
 
-/// Fast division computed as `a * rcp_nr(b)`.
+/// Approximate per-lane division `a / b` as `a * rcp_nr(b)`.
+///
+/// Note: inherits the precision and special-value behavior of [`rcp_nr`].
 pub fn div<T: SimdFloat, const N: usize>(a: Simd<T, N>, b: Simd<T, N>) Simd<T, N>
     panics if false
 {
     return a * rcp_nr(b);
 }
 
-/// Trap-free float-to-`i32` truncation toward zero. Exact when the lane fits in `i32`; NaN and
-/// out-of-range lanes produce a target-defined `i32` value without trapping or UB.
+/// Truncate each floating-point lane toward zero to `i32`.
+///
+/// Note: NaN and out-of-range lanes produce target-defined values without trapping or UB.
 @intrinsic("simd.approx_trunc")
 pub fn trunc_to_i32<T: SimdFloat, const N: usize>(a: Simd<T, N>) Simd<i32, N>;
 
-/// Trap-free float-to-`u32` truncation toward zero. Exact when the lane fits in `u32`; NaN and
-/// out-of-range lanes produce a target-defined `u32` value without trapping or UB.
+/// Truncate each floating-point lane toward zero to `u32`.
+///
+/// Note: NaN and out-of-range lanes produce target-defined values without trapping or UB.
 @intrinsic("simd.approx_trunc")
 pub fn trunc_to_u32<T: SimdFloat, const N: usize>(a: Simd<T, N>) Simd<u32, N>;
 
-/// Trap-free float-to-`i64` truncation toward zero. Exact when the lane fits in `i64`; NaN and
-/// out-of-range lanes produce a target-defined `i64` value without trapping or UB.
+/// Truncate each floating-point lane toward zero to `i64`.
+///
+/// Note: NaN and out-of-range lanes produce target-defined values without trapping or UB.
 @intrinsic("simd.approx_trunc")
 pub fn trunc_to_i64<T: SimdFloat, const N: usize>(a: Simd<T, N>) Simd<i64, N>;
 
-/// Trap-free float-to-`u64` truncation toward zero. Exact when the lane fits in `u64`; NaN and
-/// out-of-range lanes produce a target-defined `u64` value without trapping or UB.
+/// Truncate each floating-point lane toward zero to `u64`.
+///
+/// Note: NaN and out-of-range lanes produce target-defined values without trapping or UB.
 @intrinsic("simd.approx_trunc")
 pub fn trunc_to_u64<T: SimdFloat, const N: usize>(a: Simd<T, N>) Simd<u64, N>;
 
-/// Fast horizontal float minimum across lanes. NaN and +/-0.0 handling follow the target (`fminv`,
-/// pairwise `minps`/`minpd`, or tree compare).
+/// Reduce all lanes to their minimum using raw hardware pairwise instructions.
+///
+/// Note: NaN and signed-zero propagation is target-dependent.
 @intrinsic("simd.approx_reduce_min")
 pub fn reduce_min<T: SimdFloat, const N: usize>(a: Simd<T, N>) T;
 
-/// Fast horizontal float maximum across lanes. NaN and +/-0.0 handling follow the target (`fmaxv`,
-/// pairwise `maxps`/`maxpd`, or tree compare).
+/// Reduce all lanes to their maximum using raw hardware pairwise instructions.
+///
+/// Note: NaN and signed-zero propagation is target-dependent.
 @intrinsic("simd.approx_reduce_max")
 pub fn reduce_max<T: SimdFloat, const N: usize>(a: Simd<T, N>) T;
 
-/// Unordered horizontal float sum across lanes (association order is target-defined).
+/// Sum all lanes in target-defined tree-association order.
+///
+/// Note: floating-point rounding differs from left-to-right summation across ISAs.
 @intrinsic("simd.approx_reduce_add")
 pub fn reduce_add<T: SimdFloat, const N: usize>(a: Simd<T, N>) T;
 
-/// Unordered horizontal float product across lanes (association order is target-defined).
+/// Multiply all lanes in target-defined tree-association order.
+///
+/// Note: floating-point rounding differs from left-to-right multiplication across ISAs.
 @intrinsic("simd.approx_reduce_mul")
 pub fn reduce_mul<T: SimdFloat, const N: usize>(a: Simd<T, N>) T;
 
-/// Unchecked wrapping integer lane narrowing (truncates high bits without overflow checks).
+/// Truncate each integer lane to narrower integer type `U` by keeping its low bits.
+///
+/// Note: requires `sizeof(U) < sizeof(T)` at compile time.
 @no_const
 pub fn narrow<T: SimdInt, U: SimdInt, const N: usize>(a: Simd<T, N>) Simd<U, N>
     panics if false
@@ -109,8 +143,9 @@ pub fn narrow<T: SimdInt, U: SimdInt, const N: usize>(a: Simd<T, N>) Simd<U, N>
 @intrinsic("simd.approx_swizzle")
 fn swizzle_raw<T: SimdElement, U: SimdInt, const N: usize, const M: usize>(v: Simd<T, N>, idx: Simd<U, M>) Simd<T, M>;
 
-/// Raw hardware dynamic lane lookup (`tbl`, `pshufb`, `i8x16.relaxed_swizzle`). Exact when
-/// `idx[k] < N`; out-of-bounds lanes produce a target-defined value without clamping or trapping.
+/// Permute lanes of `v` by unsigned lane indices `idx` using raw hardware shuffle.
+///
+/// Note: lanes where `idx[i] >= N` yield target-defined values (zero or wrapped) without trapping.
 pub fn swizzle<T: SimdElement, U: SimdInt, const N: usize, const M: usize>(v: Simd<T, N>, idx: Simd<U, M>) Simd<T, M>
     panics if false
 {

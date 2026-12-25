@@ -1,17 +1,8 @@
-// The PE linker for x86-64 Windows: COFF objects plus the system's DLLs (read for their exported names)
-// into a console executable or a DLL that links the universal C runtime (ucrtbase.dll). A call of a
-// DLL's function goes through a thunk that jumps through its import address table slot, a `__imp_`
-// reference reads the slot itself. The executable starts at its own entry, which configures the C
-// runtime as mingw-w64's start code does, runs the `.CRT$XC*` initializers and calls `main`; a DLL's
-// entry runs the initializers on attach and its `atexit` handlers on detach, from a table of its own,
-// and its export directory names every global its objects define. Thread-locals use the image's TLS
-// directory, which `_tls_used` names, its callbacks the `.CRT$XL*` pointers (as mingw-w64's `tlssup`
-// lists them: winpthreads' thread-exit callback). The image carries base relocations (it loads at any address), the exception
-// table, and the debug sections unless stripped.
-//
-// mingw-w64's import libraries also carry a few C functions the C runtime DLLs do not export: the ones
-// that are its exports under another name (`RENAMES`), and the ones the static part of its C library
-// implements, which the Super-C runtime defines as `__sc_ucrt_<name>` (`std::rt::builtins`).
+// PE/COFF x86-64 Windows linker: links COFF objects, static/import archives, and system DLLs
+// (`ucrtbase.dll` + `-l` libs) into a relocatable console executable or DLL with IAT thunks,
+// synthesized CRT/DLL entry points, `.pdata` unwind table, TLS directory (`.CRT$XL*`), base
+// relocations, and optional GC, safe ICF, Ext-TSP code ordering, and DWARF/CodeView debug sections.
+
 import link::ar;
 import link::util as lu;
 import target::native as nat;
@@ -21,9 +12,6 @@ import ast::ast as ast;
 import codegen::obj as ob;
 import target::coff as *;
 
-/// A link: the objects, the libraries (`-l` names, each a DLL found in `dirs` or the system directory),
-/// the output (a DLL when `shared`), whether to leave out the debug sections (`strip`), and the main
-/// thread's stack reserve (0: mingw-w64's 2 MiB).
 pub(package) struct Opts {
     pub(package) out: String,
     pub(package) shared: bool,
@@ -31,13 +19,12 @@ pub(package) struct Opts {
     pub(package) libs: Vector<String>,
     pub(package) dirs: Vector<String>,
     pub(package) strip: bool,
-    pub(package) stack: u64,
-    pub(package) gc: bool, // drop the COMDAT sections nothing reaches (`--gc-sections`, `collect`)
-    pub(package) fold: bool, // one copy of identical functions whose address nothing takes (`--icf=safe`, with `gc`)
-    /// A shared library's exports: None, every default-visibility global; else the globals named.
-    pub(package) exports: Option<Set<String>>,
-    pub(package) mem: *mut lu::Mem, // the objects held in memory (`lu::take_held`)
-    pub(package) jobs: u32, // 1: the sections relocate in this thread, else on the task pool
+    pub(package) stack: u64, /// main-thread stack reserve bytes (0 = 2 MiB mingw-w64 default)
+    pub(package) gc: bool, /// drop unreferenced COMDAT sections (`--gc-sections`)
+    pub(package) fold: bool, /// fold identical non-address-taken functions (`--icf=safe`)
+    pub(package) exports: Option<Set<String>>, /// DLL export filter (`None` exports all defined globals)
+    pub(package) mem: *mut lu::Mem,
+    pub(package) jobs: u32,
 }
 
 const SCN_IDATA: u32 = 0x40;
@@ -52,18 +39,16 @@ const REL_SECTION: u32 = 10;
 
 const CLASS_EXTERNAL: u8 = 2;
 const CLASS_STATIC: u8 = 3;
-const CLASS_WEAK: u8 = 105; // a weak external: its auxiliary record names the default
-const SEL_NODUPLICATES: u8 = 1; // a COMDAT section a second definition of its symbol is an error for
-const SEL_ASSOCIATIVE: u8 = 5; // a COMDAT section kept or dropped with another
-const CLASS_AUX: u8 = 0xFF; // an auxiliary record's slot
+const CLASS_WEAK: u8 = 105;
+const SEL_NODUPLICATES: u8 = 1;
+const SEL_ASSOCIATIVE: u8 = 5;
+const CLASS_AUX: u8 = 0xFF;
 
-// lld's preferred addresses of an executable and of a DLL.
 const EXE_BASE: u64 = 0x140000000;
 const DLL_BASE: u64 = 0x180000000;
 const SECT_ALIGN: u64 = 0x1000;
 const FILE_ALIGN: u64 = 0x200;
 
-// The C runtime DLL and the functions the entry calls.
 const CRT_DLL: str = "ucrtbase.dll";
 const ENTRY_IMPORTS: []str = [
     "_set_invalid_parameter_handler",
@@ -75,13 +60,9 @@ const ENTRY_IMPORTS: []str = [
     "exit",
 ];
 
-// The functions a DLL's entry and its `atexit` call: its own exit-handler table, which its unload runs, as
-// mingw-w64's DLL start code keeps it.
 const DLL_IMPORTS: []str = ["_initialize_onexit_table", "_register_onexit_function", "_execute_onexit_table"];
 
-// The C functions the C runtime DLL exports under another name: (name, export).
-// mingw-w64's x64 headers name `stat` and `fstat` `stat64i32` and `fstat64i32` (`__MINGW_ASM_CALL`), aliases
-// only its import libraries define: UCRT's `_stat64i32` and `_fstat64i32`.
+// UCRT exports that mingw-w64 headers alias via `__MINGW_ASM_CALL` (`stat`/`fstat` -> `_*64i32`).
 const RENAMES: [](str, str) = [
     ("atexit", "_crt_atexit"),
     ("time", "_time64"),
@@ -90,13 +71,10 @@ const RENAMES: [](str, str) = [
     ("fstat", "_fstat64i32"),
 ];
 
-// The DLLs every link searches after the `-l` ones: the system's core and the C runtime first, then the
-// ones mingw-w64's toolchain also links by default, read only while a symbol is still undefined.
 const DEFAULT_DLLS: []str = ["kernel32.dll", CRT_DLL];
 const LATE_DLLS: []str = ["user32.dll", "advapi32.dll", "shell32.dll"];
 
-// An API set: a DLL name the loader maps to the DLL that implements it, which the system directory need
-// not hold; its exports are the API set's contract (mingw-w64's `api-ms-win-core-synch-l1-2-0.def`).
+// Windows API set contract (`api-ms-win-core-synch-l1-2-0.def`): loader maps it without a file on disk.
 const SYNCH_DLL: str = "api-ms-win-core-synch-l1-2-0.dll";
 const SYNCH_EXPORTS: []str = ["WaitOnAddress", "WakeByAddressAll", "WakeByAddressSingle"];
 
@@ -109,9 +87,6 @@ struct IFile {
     pub(package) nsym: u32,
 }
 
-// An input section: its name, the output section it joins, flags, alignment, size, bytes (in the blob;
-// none for zero-filled data), relocations, and where it lands in its output section. A section identical
-// code folding removed (`fold_code`) lands where section `fold` does.
 struct ISec {
     pub(package) file: u32,
     pub(package) name: u32,
@@ -123,12 +98,11 @@ struct ISec {
     pub(package) nreloc: u32,
     pub(package) out: u32,
     pub(package) at: u64,
-    pub(package) assoc: u32, // an associative COMDAT section's section, else NONE
-    pub(package) sel: u8, // a COMDAT section's selection, else 0
+    pub(package) assoc: u32,
+    pub(package) sel: u8,
     pub(package) fold: u32,
 }
 
-// An input symbol (an auxiliary record keeps its slot, so symbol table indices stay direct).
 struct ISym {
     pub(package) name: u32,
     pub(package) value: u32,
@@ -146,12 +120,12 @@ struct GSym {
     pub(package) size: u64,
     pub(package) align: u64,
     pub(package) at: u64,
-    pub(package) alias: u32, // the global it stands for (`__imp_X`: X; a renamed or runtime-supplied function), else NONE
-    pub(package) iat: bool, // `__imp_X`: the import address table slot of `alias`
-    pub(package) strong: bool, // an object references it undefined
-    pub(package) need: bool, // an import the image imports
-    pub(package) slot: u32, // an import's index in `imports`
-    pub(package) wdef: u32, // a weak external's default (an input symbol) while no object defines it, else NONE
+    pub(package) alias: u32,
+    pub(package) iat: bool,
+    pub(package) strong: bool,
+    pub(package) need: bool,
+    pub(package) slot: u32,
+    pub(package) wdef: u32,
 }
 
 extend GSym as lu::LinkGlobal {
@@ -175,18 +149,16 @@ extend GSym as lu::LinkGlobal {
     }
 }
 
-// An output section.
 struct OSec {
-    pub(package) name: u32, // `sn` id
+    pub(package) name: u32,
     pub(package) flags: u32,
     pub(package) align: u64,
     pub(package) size: u64,
     pub(package) rva: u64,
     pub(package) off: u64,
-    pub(package) raw: u64, // its bytes in the file (0: zero-filled)
+    pub(package) raw: u64,
 }
 
-// A DLL: its name, and whether an import binds to it.
 struct Lib {
     pub(package) dll: String,
     pub(package) used: bool,
@@ -207,8 +179,8 @@ struct L {
     pub(package) sn: nm::Names,
     pub(package) libs: Vector<Lib>,
     pub(package) osecs: Vector<OSec>,
-    pub(package) imports: Vector<u32>, // the imported globals, by library
-    pub(package) relocs: Vector<u32>, // the relative addresses base relocations fix up
+    pub(package) imports: Vector<u32>,
+    pub(package) relocs: Vector<u32>,
     pub(package) o_text: u32,
     pub(package) o_rdata: u32,
     pub(package) o_data: u32,
@@ -216,30 +188,31 @@ struct L {
     pub(package) o_idata: u32,
     pub(package) o_tls: u32,
     pub(package) o_pdata: u32,
-    pub(package) entry_at: u64, // in `.text`
-    pub(package) thunks_at: u64, // in `.text`
-    pub(package) xdata_at: u64, // the entry's unwind information, in `.rdata`
-    pub(package) tlsdir_at: u64, // in `.rdata`
-    pub(package) tls_index_at: u64, // in `.data`
-    pub(package) xc_lo: u64, // the `.CRT$XC*` initializers' range in `.rdata`
+    pub(package) entry_at: u64,
+    pub(package) thunks_at: u64,
+    pub(package) xdata_at: u64,
+    pub(package) tlsdir_at: u64,
+    pub(package) tls_index_at: u64,
+    pub(package) xc_lo: u64,
     pub(package) xc_hi: u64,
-    pub(package) xl_lo: u64, // the `.CRT$XL*` TLS callbacks' range in `.rdata`, a null pointer after it
+    pub(package) xl_lo: u64,
     pub(package) xl_hi: u64,
-    pub(package) tls_used: bool, // an object names `_tls_used`
-    pub(package) tlsdir: bool, // the image has a TLS directory
-    pub(package) entry_pdata_at: u64, // in `.pdata`
-    pub(package) shared: bool, // a DLL
-    pub(package) base: u64, // the preferred image address
-    pub(package) onexit_at: u64, // a DLL's exit-handler table, in `.data`
-    pub(package) exports: Vector<u32>, // a DLL's exported globals, by name
-    pub(package) edata_at: u64, // a DLL's export directory, in `.rdata`
-    pub(package) edata_size: u64, // with its tables and names
+    pub(package) tls_used: bool,
+    pub(package) tlsdir: bool,
+    pub(package) entry_pdata_at: u64,
+    pub(package) shared: bool,
+    pub(package) base: u64,
+    pub(package) onexit_at: u64,
+    pub(package) exports: Vector<u32>,
+    pub(package) edata_at: u64,
+    pub(package) edata_size: u64,
     pub(package) err: String,
 }
 
 const ENTRY_SIZE: u64 = 128;
 
-/// Link `o`. False with the reason in `err` when it fails.
+/// Link COFF inputs and DLLs configured in `o` into a PE32+ executable or DLL.
+/// Returns false with the failure reason in `err`.
 pub(package) fn link(o: &Opts, err: &mut String) bool {
     let mut l = L {
         st: lu::SymTab::<GSym>::new(),
@@ -324,9 +297,6 @@ extend L as ar::Members {
     }
 }
 
-// ---- input ----------------------------------------------------------------------------------------------
-
-// Enter the object at `at` of `blob` (named `path` in messages).
 fn parse_object(l: &mut L, path: str, at: usize, blob: &Vector<u8>) bool {
     let b = blob.as_slice();
     if b.len() - at < 20 || lu::r16(b, at) != 0x8664 || lu::r16(b, at + 16) != 0 {
@@ -427,7 +397,6 @@ fn parse_object(l: &mut L, path: str, at: usize, blob: &Vector<u8>) bool {
     return true;
 }
 
-// The global an input symbol names (NONE: a local one).
 const fn gof(l: &L, k: u32) u32 {
     let y = l.syms[k as usize];
     if y.class != CLASS_EXTERNAL && y.class != CLASS_WEAK {
@@ -436,7 +405,6 @@ const fn gof(l: &L, k: u32) u32 {
     return l.st.of(y.name);
 }
 
-// Enter the external symbols of the objects from file `from` on.
 fn resolve_objects(l: &mut L, from: usize) bool {
     for f in from..l.files.len() {
         let fl = l.files[f];
@@ -500,7 +468,7 @@ fn resolve_objects(l: &mut L, from: usize) bool {
     return true;
 }
 
-// GCC's destructor tables (`.dtors`), which the entry does not run: an error, not a destructor left out.
+// Reject GCC `.dtors` tables explicitly because the synthesized entry only runs `.CRT$XC*` hooks.
 fn no_dtors(l: &mut L) bool {
     for s in 0..l.secs.len() {
         let sc = l.secs[s];
@@ -515,7 +483,6 @@ fn no_dtors(l: &mut L) bool {
     return true;
 }
 
-// The COMDAT selection of the section that defines symbol `k` (0: none).
 const fn def_sel(l: &L, k: u32) u8 {
     let y = l.syms[k as usize];
     if y.sec <= 0 {
@@ -524,7 +491,6 @@ const fn def_sel(l: &L, k: u32) u8 {
     return l.secs[(l.files[y.file as usize].sec0 + (y.sec - 1) as u32) as usize].sel;
 }
 
-// Drop input section `s` and the associative sections that follow it.
 fn drop_section(l: &mut L, s: u32) {
     l.secs.index_mut(s as usize).flags |= SCN_LNK_REMOVE;
     let f = l.secs[s as usize].file;
@@ -538,8 +504,6 @@ fn drop_section(l: &mut L, s: u32) {
     }
 }
 
-// A weak external no object defines: alias it to its external fallback target (which may live in
-// another object, an archive, or an import library), or bind directly to a static fallback symbol.
 fn bind_weak(l: &mut L) {
     for g in 0..l.st.gs.len() {
         let gy = l.st.gs[g];
@@ -561,8 +525,6 @@ fn bind_weak(l: &mut L) {
         }
     }
 }
-
-// ---- garbage collection ---------------------------------------------------------------------------------
 
 fn mark_sec(l: &L, s: u32, gc: &mut lu::Gc) {
     if s != lu::NONE && (l.secs[s as usize].flags & SCN_LNK_REMOVE) == 0 {
@@ -629,7 +591,6 @@ fn collect(l: &mut L, b: []u8, main: u32, exports: &Option<Set<String>>, fold: b
     }
 }
 
-// The section that defines the target of symbol `k` (global `g`, NONE: a local), NONE when none does.
 const fn def_sec(l: &L, k: u32, g: u32) u32 {
     let mut kk = k;
     if g != lu::NONE {
@@ -646,8 +607,6 @@ const fn def_sec(l: &L, k: u32, g: u32) u32 {
     return l.files[y.file as usize].sec0 + (y.sec - 1) as u32;
 }
 
-// Whether the relocation of type `ty` at offset `at` of section `sc` is a call's or a jump's target, which
-// takes no address: x86-64 code's `call` (E8), `jmp` (E9) or conditional jump (0F 8x) before a REL32 field.
 const fn call_at(b: []u8, sc: ISec, at: usize, ty: u32) bool {
     if ty != REL_REL32 || (sc.flags & SCN_CODE) == 0 || at == 0 {
         return false;
@@ -655,8 +614,6 @@ const fn call_at(b: []u8, sc: ISec, at: usize, ty: u32) bool {
     let op = b[sc.off + at - 1];
     return op == 0xE8 || op == 0xE9 || at >= 2 && b[sc.off + at - 2] == 0x0F && (op & 0xF0) == 0x80;
 }
-
-// ---- identical code folding -----------------------------------------------------------------------------
 
 extend L as lu::FoldHost {
     fn fold_rels(self: &mut Self, b: []u8, s: u32, ci: &Vector<u32>, rs: &mut Vector<lu::FoldRel>) {
@@ -743,11 +700,6 @@ fn fold_code(l: &mut L, b: []u8, taken: &Vector<u8>, jobs: u32) {
     }
 }
 
-// ---- DLLs -----------------------------------------------------------------------------------------------
-
-// The DLL `-l<name>` of link `o` names: none for a static library (`static_lib`) or `m` (the C runtime
-// DLL holds the math functions), the API set behind mingw-w64's `synchronization` library, else
-// `<name>.dll`.
 fn dll_of(o: &Opts, name: str, out: &mut String) bool {
     let mut path = String::new();
     if name == "m" || static_lib(o, name, &mut path) {
@@ -761,7 +713,6 @@ fn dll_of(o: &Opts, name: str, out: &mut String) bool {
     return true;
 }
 
-// The system directory: `%SystemRoot%\System32` on a Windows host, none elsewhere.
 fn system_dir(out: &mut String) bool {
     let root = stdlib::get_env("SystemRoot");
     if root.is_none() {
@@ -771,9 +722,8 @@ fn system_dir(out: &mut String) bool {
     return true;
 }
 
-/// Whether link `o` finds DLL `dll` (`-L` directories, then the system directory, then a COFF import
-/// library `lib<stem>.a` / `lib<stem>.dll.a` / `<stem>.lib` in `-L` for cross-linking) or knows its
-/// exports (an API set); its path into `path`, empty for an API set.
+/// Locate `dll` across `-L` directories, `%SystemRoot%\System32`, known API sets (leaving `path`
+/// empty), or COFF import libraries (`lib<stem>.a`/`.dll.a`/`<stem>.lib`) for cross-linking.
 pub(package) fn find_dll(o: &Opts, dll: str, path: &mut String) bool {
     for i in 0..o.dirs.len() {
         let p = format("{}/{}", o.dirs[i].as_str(), dll);
@@ -811,8 +761,7 @@ pub(package) fn find_dll(o: &Opts, dll: str, path: &mut String) bool {
     return false;
 }
 
-/// Whether link `o` finds every DLL it needs: the C runtime's, the system's core, and the `-l` ones;
-/// else the first one missing into `why`.
+/// Verify every required DLL (defaults plus `-l` libraries) is discoverable; writes the first missing name into `why`.
 pub(package) fn has_dlls(o: &Opts, why: &mut String) bool {
     let mut want = Vector::<String>::new();
     for i in 0..o.libs.len() {
@@ -834,9 +783,7 @@ pub(package) fn has_dlls(o: &Opts, why: &mut String) bool {
     return true;
 }
 
-/// Whether `-l<name>` of link `o` is a static library: `lib<name>.a`, `<name>.lib` or `lib<name>.lib` in a
-/// `-L` directory (GNU ld's order, import libraries `lib<name>.dll.a` left out) that holds an object and no
-/// import (`ar::read`); its path into `path`. An import library stands for its DLL.
+/// Locate a pure static archive (containing COFF objects and no import stubs) for `-l<name>` in `o.dirs`.
 pub(package) fn static_lib(o: &Opts, name: str, path: &mut String) bool {
     const FORMS: [](str, str) = [("lib", ".a"), ("", ".lib"), ("lib", ".lib")];
     for i in 0..o.dirs.len() {
@@ -853,7 +800,6 @@ pub(package) fn static_lib(o: &Opts, name: str, path: &mut String) bool {
             let mut ms = Vector::<ar::Member>::new();
             let mut syms = Vector::<(str, u32)>::new();
             let mut why = String::new();
-            // mingw-w64's import libraries (`libws2_32.a`) hold objects beside their imports.
             let mut imports = false;
             if ar::read(nat::OBJ_COFF, &data, &mut ms, &mut syms, &mut imports, &mut why) && ms.len() != 0 && !imports {
                 path.push_string(&p);
@@ -864,8 +810,6 @@ pub(package) fn static_lib(o: &Opts, name: str, path: &mut String) bool {
     return false;
 }
 
-// The import-only globals: each undefined `__imp_X` stands for X's slot; the targets of `RENAMES`, the
-// old names' `_X` and the entry's imports are looked up too.
 fn prepare_imports(l: &mut L) {
     let n = l.st.gs.len();
     for g in 0..n {
@@ -894,12 +838,10 @@ fn prepare_imports(l: &mut L) {
     }
 }
 
-// The C runtime functions the entry calls.
 const fn entry_imports(shared: bool) Slice<'static, str<'static>> {
     return ast::pick(shared, DLL_IMPORTS, ENTRY_IMPORTS);
 }
 
-// Whether a global still needs a definition: undefined, and not an alias.
 const fn open(l: &L) bool {
     for g in 0..l.st.gs.len() {
         let gy = l.st.gs[g];
@@ -910,8 +852,6 @@ const fn open(l: &L) bool {
     return false;
 }
 
-// Bind each undefined global a DLL exports: the `-l` DLLs in order, then the defaults, then (while a
-// symbol is still undefined) the late defaults; then the C functions those DLLs lack.
 fn resolve_imports(l: &mut L, o: &Opts) bool {
     prepare_imports(l);
     let mut dlls = Vector::<String>::new();
@@ -934,8 +874,6 @@ fn resolve_imports(l: &mut L, o: &Opts) bool {
             let _ = load_dll(l, o, LATE_DLLS[i], false);
         }
     }
-    // A C function the DLLs lack: a renamed export, else its old POSIX name's `_X` export (mingw-w64's
-    // `getcwd` is `_getcwd`), else the runtime's own.
     for g in 0..l.st.gs.len() {
         let gy = l.st.gs[g];
         if gy.kind != lu::G_UNDEF || gy.alias != lu::NONE {
@@ -970,8 +908,6 @@ fn resolve_imports(l: &mut L, o: &Opts) bool {
     return true;
 }
 
-// Read the exported names of DLL `dll` and bind each undefined global one names. False, with the reason,
-// when a `required` DLL cannot be read.
 fn load_dll(l: &mut L, o: &Opts, dll: str, required: bool) bool {
     let lib = l.libs.len() as u32;
     l.libs.push(Lib { dll: String::from_str(dll), used: false });
@@ -983,7 +919,6 @@ fn load_dll(l: &mut L, o: &Opts, dll: str, required: bool) bool {
         return !required;
     }
     if path.len() == 0 {
-        // An API set: its contract's names.
         for i in 0..SYNCH_EXPORTS.len() {
             bind_export(l, lib, SYNCH_EXPORTS[i], i as u32);
         }
@@ -1028,7 +963,6 @@ fn load_dll(l: &mut L, o: &Opts, dll: str, required: bool) bool {
     return true;
 }
 
-// The file offset of relative address `rva` of a PE file with `nsec` section headers at `sh`.
 const fn rva_off(b: []u8, sh: usize, nsec: usize, rva: u32) usize {
     for k in 0..nsec {
         let h = sh + 40 * k;
@@ -1054,7 +988,6 @@ fn bind_export(l: &mut L, lib: u32, name: str, hint: u32) {
     }
 }
 
-// The global `g` stands for.
 const fn res(l: &L, mut g: u32) u32 {
     for _ in 0..16u32 {
         let a = l.st.gs[g as usize].alias;
@@ -1066,8 +999,6 @@ const fn res(l: &L, mut g: u32) u32 {
     return g;
 }
 
-// The linker's own symbols, then every strong reference must be defined; mark the imports the image
-// takes.
 fn finish_symbols(l: &mut L, main: u32) bool {
     for g in 0..l.st.gs.len() {
         let gy = l.st.gs[g];
@@ -1109,9 +1040,6 @@ fn finish_symbols(l: &mut L, main: u32) bool {
     return miss.report(&mut l.err);
 }
 
-// ---- layout ---------------------------------------------------------------------------------------------
-
-// The output section named `name` (added when new).
 fn out_section(l: &mut L, name: str, flags: u32) u32 {
     let id = l.sn.intern(name);
     for i in 0..l.osecs.len() {
@@ -1123,14 +1051,10 @@ fn out_section(l: &mut L, name: str, flags: u32) u32 {
     return (l.osecs.len() - 1) as u32;
 }
 
-// Whether `name` is a DWARF or CodeView debug section.
 const fn is_debug_sec(name: str) bool {
     return name.starts_with(".debug_") || name == ".debug" || name.starts_with(".debug$");
 }
 
-// The output section an input section of name `n` and flags `f` joins: grouped sections (`X$Y`) join
-// X's; code joins `.text`, read-only data `.rdata`, writable data `.data`, zero-filled data `.bss`. A
-// section of another name keeps it, as GNU ld and link.exe keep one (`@unsafe(link_section)`).
 const fn out_name<'a>(n: str<'a>, f: u32) str<'a> {
     let mut base = n;
     let d = n.find("$");
@@ -1140,7 +1064,6 @@ const fn out_name<'a>(n: str<'a>, f: u32) str<'a> {
     if base == ".tls" || base == ".pdata" || is_debug_sec(base) || !std_section(base) {
         return base;
     }
-    // The initializer and terminator tables are read-only once relocated.
     if base == ".CRT" {
         return ".rdata";
     }
@@ -1156,8 +1079,6 @@ const fn out_name<'a>(n: str<'a>, f: u32) str<'a> {
     return ".rdata";
 }
 
-// Whether `base` names a section the standard ones take: code, data, read-only data, zero-filled data,
-// unwind data, the initializer tables and GCC's exception tables.
 const fn std_section(base: str) bool {
     let dotted: [str; 4] = [".text", ".data", ".rodata", ".bss"];
     for x in dotted {
@@ -1184,7 +1105,6 @@ const fn out_flags(name: str) u32 {
     return SCN_IDATA | SCN_READ;
 }
 
-// Place `size` bytes aligned to `align` at the end of output section `o`; their offset in it.
 fn grow(l: &mut L, o: u32, size: u64, align: u64) u64 {
     let os = l.osecs.index_mut(o as usize);
     os.align = os.align.max(align);
@@ -1195,8 +1115,6 @@ fn grow(l: &mut L, o: u32, size: u64, align: u64) u64 {
 }
 
 fn layout(l: &mut L, o: &Opts, b: []u8) {
-    // The fixed order: code, read-only data, data, zero-filled data, imports, thread-local templates, the
-    // exception table; then the rest, the base relocations and the debug sections.
     l.o_text = out_section(l, ".text", out_flags(".text"));
     l.o_rdata = out_section(l, ".rdata", out_flags(".rdata"));
     l.o_data = out_section(l, ".data", out_flags(".data"));
@@ -1205,8 +1123,6 @@ fn layout(l: &mut L, o: &Opts, b: []u8) {
     l.o_tls = out_section(l, ".tls", out_flags(".tls"));
     l.o_pdata = out_section(l, ".pdata", out_flags(".pdata"));
     l.entry_at = grow(l, l.o_text, ENTRY_SIZE, 16);
-    // The inputs, each output section's in name order (grouped sections by their suffix), then the code in
-    // the order of the calls between the functions (`code_rank`), else stably.
     let rank = code_rank(l, b);
     let mut keyed = Vector::<(String, u64, u32)>::new();
     for s in 0..l.secs.len() {
@@ -1223,7 +1139,6 @@ fn layout(l: &mut L, o: &Opts, b: []u8) {
     keyed.sort();
     let mut xc_first = true;
     let mut xl_first = true;
-    // The last input's output section: the next input of the same output name joins it.
     let mut prev_o = lu::NONE;
     let mut prev = "";
     for i in 0..keyed.len() {
@@ -1231,7 +1146,6 @@ fn layout(l: &mut L, o: &Opts, b: []u8) {
         let sc = l.secs[s as usize];
         let n = keyed[i].0.as_str();
         let on = out_name(n, sc.flags);
-        // The callbacks' null terminator after the last of them.
         if !xl_first && l.xl_hi == l.osecs[l.o_rdata as usize].size && !n.starts_with(".CRT$XL") {
             let _ = grow(l, l.o_rdata, 8, 8);
         }
@@ -1269,7 +1183,6 @@ fn layout(l: &mut L, o: &Opts, b: []u8) {
     if !xl_first && l.xl_hi == l.osecs[l.o_rdata as usize].size {
         let _ = grow(l, l.o_rdata, 8, 8);
     }
-    // Tentative definitions in `.bss`.
     for g in 0..l.st.gs.len() {
         let gy = l.st.gs[g];
         if gy.kind == lu::G_COMMON {
@@ -1277,8 +1190,6 @@ fn layout(l: &mut L, o: &Opts, b: []u8) {
             l.st.gs.index_mut(g).at = at;
         }
     }
-    // The import thunks, the entry's unwind information and its exception table entry, the TLS directory
-    // and its empty callback list, `_tls_index`.
     let mut nimp: u64 = 0;
     for li in 0..l.libs.len() {
         for g in 0..l.st.gs.len() {
@@ -1301,8 +1212,6 @@ fn layout(l: &mut L, o: &Opts, b: []u8) {
     l.tls_index_at = grow(l, l.o_data, 4, 4);
     if l.shared {
         l.onexit_at = grow(l, l.o_data, 24, 8);
-        // The exports: every global an object defines, or the ones the export list names, by name (the
-        // loader searches the names).
         let mut keyed = Vector::<(String, u32)>::new();
         for g in 0..l.st.gs.len() {
             let gy = l.st.gs[g];
@@ -1322,7 +1231,6 @@ fn layout(l: &mut L, o: &Opts, b: []u8) {
         l.edata_at = grow(l, l.o_rdata, size, 4);
         l.edata_size = size;
     }
-    // The import tables: the directory, then per DLL its lookup table, its address table, then the names.
     let mut nlib: u64 = 0;
     let mut names: u64 = 0;
     for li in 0..l.libs.len() {
@@ -1335,7 +1243,6 @@ fn layout(l: &mut L, o: &Opts, b: []u8) {
         names += lu::align_up(2 + l.st.spell(l.st.gs[l.imports[i] as usize].name).len() as u64 + 1, 2);
     }
     let _ = grow(l, l.o_idata, 20 * (nlib + 1) + 16 * (nimp + nlib) + names, 8);
-    // Drop the empty sections.
     let mut keep = Vector::<u32>::new();
     let mut kept = Vector::<OSec>::new();
     for i in 0..l.osecs.len() {
@@ -1359,8 +1266,6 @@ fn layout(l: &mut L, o: &Opts, b: []u8) {
     l.o_idata = keep[l.o_idata as usize];
     l.o_tls = lu::remap(l.o_tls, &keep);
     l.o_pdata = keep[l.o_pdata as usize];
-    // The base relocation section is sized once the relocations are known (`finish`), after the others.
-    // Addresses: after the headers, each section on its own page, its bytes on the file's alignment.
     let mut rva = lu::align_up(headers_size(l.osecs.len() + 1), SECT_ALIGN);
     let mut off = lu::align_up(headers_size(l.osecs.len() + 1), FILE_ALIGN);
     for i in 0..l.osecs.len() {
@@ -1373,7 +1278,6 @@ fn layout(l: &mut L, o: &Opts, b: []u8) {
             off += os.raw;
         }
     }
-    // A folded section lands where its copy does (`fold_code`).
     for s in 0..l.secs.len() {
         let d = l.secs[s].fold;
         if d != lu::NONE {
@@ -1385,7 +1289,6 @@ fn layout(l: &mut L, o: &Opts, b: []u8) {
     }
 }
 
-// The code bucket of input section name `n`: 0 `.text$h` (hot), 2 `.text$u` (cold), 1 other code.
 const fn text_bucket(n: str) u8 {
     if n == ".text$h" {
         return 0;
@@ -1393,7 +1296,6 @@ const fn text_bucket(n: str) u8 {
     return ast::pick(n == ".text$u", 2u8, 1u8);
 }
 
-// Follow identical-code-folding redirects (`fold_code`) to the canonical surviving input section.
 const fn canon_sec(l: &L, mut sec: u32) u32 {
     for _ in 0..4u32 {
         if sec == lu::NONE || l.secs[sec as usize].fold == lu::NONE {
@@ -1404,10 +1306,6 @@ const fn canon_sec(l: &L, mut sec: u32) u32 {
     return sec;
 }
 
-// Per input section, its place among the sections of its name (`layout`): each code bucket (`.text$h`,
-// `.text`, `.text$u`) ordered independently by intra-bucket calls (`lu::CallBuckets`, from `ob::CALLS_COFF`
-// records or static `call_at` relocation fallback for objects without call records), resolving ICF-folded
-// endpoints to their canonical surviving section.
 fn code_rank(l: &L, b: []u8) Vector<u64> {
     let ns = l.secs.len();
     let mut text = Vector::<bool>::with_capacity(ns);
@@ -1482,8 +1380,6 @@ fn code_rank(l: &L, b: []u8) Vector<u64> {
             );
         }
     }
-    // Fallback for objects without `ob::CALLS_COFF`: derive unit-weight edges from direct call/jump
-    // relocations (`call_at`), following ICF folds.
     for s in 0..ns {
         if !text[s] {
             continue;
@@ -1507,8 +1403,6 @@ fn code_rank(l: &L, b: []u8) Vector<u64> {
     return cb.rank();
 }
 
-// The layout key of input section `n`: its name, with `.text$h` (hot) sorted before `.text` (warm) before
-// `.text$u` (cold), and GCC's constructor tables joined into `.CRT$XC*` in priority order.
 fn init_key(n: str) String {
     if n == ".text$h" {
         return String::from_str(".text$0h");
@@ -1535,13 +1429,10 @@ fn init_key(n: str) String {
     return String::from_str(n);
 }
 
-// The size of the headers for `nsec` sections: the DOS header, the signature, the COFF and the optional
-// headers, the section headers.
 const fn headers_size(nsec: usize) u64 {
     return 64 + 4 + 20 + 240 + 40 * nsec as u64;
 }
 
-// The end of the sections' bytes in the file.
 const fn file_end(l: &L) u64 {
     let mut e = lu::align_up(headers_size(l.osecs.len() + 1), FILE_ALIGN);
     for i in 0..l.osecs.len() {
@@ -1549,8 +1440,6 @@ const fn file_end(l: &L) u64 {
     }
     return e;
 }
-
-// ---- addresses ------------------------------------------------------------------------------------------
 
 const fn sec_rva(l: &L, s: u32) u64 {
     let sc = l.secs[s as usize];
@@ -1570,8 +1459,6 @@ const fn thunk_rva(l: &L, g: u32) u64 {
     return l.osecs[l.o_text as usize].rva + l.thunks_at + 8 * l.st.gs[g as usize].slot as u64;
 }
 
-// The import address table slot of import `g`: the address tables follow the directory and the lookup
-// tables, one per DLL in `imports` order, each ending with a zero entry.
 const fn iat_rva(l: &L, g: u32) u64 {
     let (_lookup, iat) = import_tables(l);
     let gy = l.st.gs[g as usize];
@@ -1590,14 +1477,12 @@ const fn used_libs(l: &L) u64 {
     return n;
 }
 
-// The relative addresses of the lookup tables and of the address tables.
 const fn import_tables(l: &L) (u64, u64) {
     let nlib = used_libs(l);
     let base = l.osecs[l.o_idata as usize].rva + 20 * (nlib + 1);
     return (base, base + 8 * (l.imports.len() as u64 + nlib));
 }
 
-// The relative address of global `g` (`__imp_X`: X's slot; an import: its thunk).
 const fn g_rva(l: &L, g0: u32) u64 {
     let g = res(l, g0);
     let gy = l.st.gs[g as usize];
@@ -1634,7 +1519,6 @@ const fn target_rva(l: &L, k: u32) u64 {
     return g_rva(l, g);
 }
 
-// The output section that holds the target of symbol `k` (lu::NONE: none).
 const fn target_osec(l: &L, k: u32) u32 {
     let s = def_sec(l, k, gof(l, k));
     if s == lu::NONE {
@@ -1643,14 +1527,10 @@ const fn target_osec(l: &L, k: u32) u32 {
     return l.secs[s as usize].out;
 }
 
-// Whether symbol `k`'s target is defined in a section (of an object).
 const fn in_section(l: &L, k: u32) bool {
     return def_sec(l, k, gof(l, k)) != lu::NONE;
 }
 
-// ---- section bytes and relocations ----------------------------------------------------------------------
-
-// Code sections: `int3` between the inputs, so that the processor decodes no memory access past a `ret`.
 const fn fill_code(l: &L, img: &mut Vector<u8>) {
     for k in 0..l.osecs.len() {
         let os = l.osecs[k];
@@ -1664,9 +1544,6 @@ const fn reloc_weight(l: &L, s: usize) u64 {
     return l.secs[s].nreloc as u64 + 1;
 }
 
-// Copy each input section into the image and apply its relocations: the sections by chunks on worker
-// threads unless `jobs` is 1 (each writes its own bytes), then the base relocations they add in section
-// order. The first error in section order fails the link.
 fn apply(l: &mut L, b: []u8, img: &mut Vector<u8>, jobs: u32) bool {
     fill_code(l, img);
     let mut rels = Vector::<u32>::new();
@@ -1679,8 +1556,6 @@ fn apply(l: &mut L, b: []u8, img: &mut Vector<u8>, jobs: u32) bool {
     return ok;
 }
 
-// Input section `s` into image `img`, its relocations applied: the base relocations it adds into `rels`, in
-// order. False, with the reason in `err`, when a relocation cannot be applied.
 fn relocate(l: &L, b: []u8, img: lu::Img, s: usize, rels: &mut Vector<u32>, err: &mut String) bool {
     let sc = l.secs[s];
     if sc.out == lu::NONE || sc.fold != lu::NONE {
@@ -1763,10 +1638,8 @@ fn relocate(l: &L, b: []u8, img: lu::Img, s: usize, rels: &mut Vector<u32>, err:
     return true;
 }
 
-// ---- synthetic sections ---------------------------------------------------------------------------------
-
-// The entry: configures the C runtime as mingw-w64 does, runs `.CRT$XC*` initializers, calls
-// `exit(main(argc, argv))`. Unwind info: 40-byte frame. Trailing `ret` at offset 113 is the invalid-param handler.
+// Synthesized x86-64 EXE entry (40-byte unwind frame; trailing `ret` at byte 113 serves as the
+// UCRT invalid-parameter handler) configuring UCRT, running `.CRT$XC*`, and calling `exit(main)`.
 const ENTRY: []u8 = [
     0x48,
     0x83,
@@ -1884,11 +1757,8 @@ const ENTRY: []u8 = [
     0xC3,
 ];
 
-// The rel32 fields of `ENTRY` that call through the import slots, in `ENTRY_IMPORTS` order.
 const ENTRY_CALLS: []u64 = [13, 24, 35, 41, 82, 90, 108];
 
-// A DLL's entry: on attach (reason 1) initializes onexit table and runs `.CRT$XC*`; on detach (0) runs
-// exit handlers; returns TRUE. Unwind info: two pushes + 40-byte frame.
 const DLL_ENTRY: []u8 = [
     0x56,
     0x57,
@@ -1982,16 +1852,13 @@ const DLL_ENTRY: []u8 = [
     0xC3,
 ];
 
-// The DLL's `atexit`, after its entry: mov rdx, rcx; lea rcx, [table]; jmp [_register_onexit_function].
 const DLL_ATEXIT: u64 = 96;
 const DLL_ATEXIT_CODE: []u8 = [0x48, 0x89, 0xCA, 0x48, 0x8D, 0x0D, 0, 0, 0, 0, 0xFF, 0x25, 0, 0, 0, 0];
 
-// The import slot of entry function `name`.
 const fn entry_slot(l: &L, name: str) u64 {
     return iat_rva(l, res(l, l.st.find(name)));
 }
 
-// Entry unwind info (`xd` into `.rdata`) and exception table entry (`er .. er + len` into `.pdata`).
 const fn write_entry_unwind(l: &L, img: &mut Vector<u8>, er: u64, len: u64, xd: []u8) {
     let rd = l.osecs[l.o_rdata as usize];
     let x = (rd.off + l.xdata_at) as usize;
@@ -2023,8 +1890,6 @@ fn write_dll_entry(l: &mut L, img: &mut Vector<u8>) {
     write_entry_unwind(l, img, er, 90, [0x01u8, 0x06, 0x03, 0x00, 0x06, 0x42, 0x02, 0x70, 0x01, 0x60, 0x00, 0x00]);
 }
 
-// A DLL's export directory: its name, then the addresses, the names and their ordinals, all exports
-// named and ordered by name.
 const fn write_exports(l: &L, o: &Opts, img: &mut Vector<u8>) {
     let rd = l.osecs[l.o_rdata as usize];
     let d = (rd.off + l.edata_at) as usize;
@@ -2077,15 +1942,12 @@ fn write_entry(l: &mut L, main: u32, img: &mut Vector<u8>) {
     rel(img, 48, rd.rva + l.xc_lo);
     rel(img, 55, rd.rva + l.xc_hi);
     rel(img, 100, g_rva(l, main));
-    // Its unwind information: version 1, a 4-byte prologue, one code: a small allocation of 40 bytes.
     write_entry_unwind(l, img, er, 114, [0x01u8, 0x04, 0x01, 0x00, 0x04, 0x42, 0x00, 0x00]);
 }
 
-// The import thunks, the TLS directory, the import tables and the sorted exception table.
 fn write_tables(l: &mut L, img: &mut Vector<u8>) {
     let text = l.osecs[l.o_text as usize];
     let rd = l.osecs[l.o_rdata as usize];
-    // The thunks: jmp [slot].
     for i in 0..l.imports.len() {
         let g = l.imports[i];
         let t = (text.off + l.thunks_at + 8 * i as u64) as usize;
@@ -2096,9 +1958,6 @@ fn write_tables(l: &mut L, img: &mut Vector<u8>) {
         img[t + 6] = 0xCC;
         img[t + 7] = 0xCC;
     }
-    // The TLS directory: the template's start and end (empty without one), the index's address, the
-    // callbacks (the `.CRT$XL*` pointers and the null after them, else the empty list in the directory's
-    // last 8 bytes), no zero fill, the template's alignment.
     if l.tlsdir {
         let d = (rd.off + l.tlsdir_at) as usize;
         let dr = rd.rva + l.tlsdir_at;
@@ -2124,7 +1983,6 @@ fn write_tables(l: &mut L, img: &mut Vector<u8>) {
         }
     }
     write_imports(l, img);
-    // The exception table, sorted by function start.
     let pd2 = l.osecs[l.o_pdata as usize];
     let n = (pd2.size / 12) as usize;
     let mut keyed = Vector::<u64>::with_capacity(n);
@@ -2140,8 +1998,6 @@ fn write_tables(l: &mut L, img: &mut Vector<u8>) {
     img[pd2.off as usize..pd2.off as usize + sorted.len()].copy_from_slice(&sorted);
 }
 
-// The import directory: per DLL its lookup table and its address table (the same hint/name entries
-// until the loader binds them), then the hint/name entries and the DLL names.
 const fn write_imports(l: &L, img: &mut Vector<u8>) {
     let id = l.osecs[l.o_idata as usize];
     let (lookup, iat) = import_tables(l);
@@ -2168,7 +2024,7 @@ const fn write_imports(l: &L, img: &mut Vector<u8>) {
             lu::p64(img, (id.off + iat + 8 * slot - id.rva) as usize, hn);
             slot += 1;
         }
-        slot += 1; // the zero entry
+        slot += 1;
         let dn = names;
         let dll = l.libs[li].dll.as_str();
         lu::put_str_at(img, (id.off + dn - id.rva) as usize, dll);
@@ -2180,16 +2036,10 @@ const fn write_imports(l: &L, img: &mut Vector<u8>) {
     }
 }
 
-// ---- headers --------------------------------------------------------------------------------------------
-
-// The base relocations, the section headers' names (a long one in the string table), the headers.
 fn finish(l: &mut L, o: &Opts, img: &mut Vector<u8>) {
-    // `.reloc`: per 4 KiB page its address, its size and a 16-bit entry per address (type DIR64), padded
-    // to 4 bytes.
     l.relocs.sort();
     let mut rb = Vector::<u8>::new();
     let mut i: usize = 0;
-    // Each step writes one page's block.
     while i < l.relocs.len() {
         let page = l.relocs[i] & ~0xFFFu32;
         let start = rb.len();
@@ -2205,7 +2055,6 @@ fn finish(l: &mut L, o: &Opts, img: &mut Vector<u8>) {
         let sz = (rb.len() - start) as u32;
         lu::p32(&mut rb, start + 4, sz);
     }
-    // It goes last.
     let mut rel_rva = lu::align_up(headers_size(l.osecs.len() + 1), SECT_ALIGN);
     for k in 0..l.osecs.len() {
         rel_rva = rel_rva.max(lu::align_up(l.osecs[k].rva + l.osecs[k].size, SECT_ALIGN));
@@ -2216,8 +2065,6 @@ fn finish(l: &mut L, o: &Opts, img: &mut Vector<u8>) {
     let nrel_sec = (rb.len() != 0) as usize;
     img.extend_from_slice(&rb);
     img.resize_default((rel_off + rel_raw) as usize);
-    // The string table for the long section and symbol names; unless stripped, the COFF symbol table GNU
-    // ld keeps: each named symbol of a loaded section, by its output section and offset in it.
     let mut strs = Vector::<u8>::new();
     ob::w32(&mut strs, 0);
     let mut hdr_names = Vector::<String>::new();
@@ -2265,7 +2112,6 @@ fn finish(l: &mut L, o: &Opts, img: &mut Vector<u8>) {
         lu::p32(&mut strs, 0, n);
         img.extend_from_slice(&strs);
     }
-    // The headers.
     let nsec = l.osecs.len() + nrel_sec;
     let mut h = Vector::<u8>::new();
     ob::w16(&mut h, 0x5A4D);
@@ -2273,9 +2119,7 @@ fn finish(l: &mut L, o: &Opts, img: &mut Vector<u8>) {
     lu::w32s(&mut h, [64, 0x00004550]);
     lu::w16s(&mut h, [0x8664, nsec as u32]);
     lu::w32s(&mut h, [0, sym_off as u32, nsyms]);
-    // An executable image, large-address aware; a DLL.
     lu::w16s(&mut h, [240, ast::pick(l.shared, 0x2022u32, 0x0022u32)]);
-    // The optional header.
     let mut code: u64 = 0;
     let mut idata: u64 = 0;
     let mut udata: u64 = 0;
@@ -2300,12 +2144,9 @@ fn finish(l: &mut L, o: &Opts, img: &mut Vector<u8>) {
     lu::w32s(&mut h, [SECT_ALIGN as u32, FILE_ALIGN as u32]);
     lu::w16s(&mut h, [6, 0, 0, 0, 6, 0]);
     lu::w32s(&mut h, [0, image_end as u32, lu::align_up(headers_size(nsec), FILE_ALIGN) as u32, 0]);
-    // Console subsystem; high-entropy addresses, movable image, no-execute data, terminal-server aware.
     lu::w16s(&mut h, [3, 0x8160]);
-    // The stack (mingw-w64's 2 MiB reserved unless the link names its size) and mingw-w64's heap defaults.
     lu::w64s(&mut h, [ast::pick(o.stack != 0, o.stack, 0x200000u64), 0x1000, 0x100000, 0x1000]);
     lu::w32s(&mut h, [0, 16]);
-    // The data directories: import, exception, base relocation, TLS, import address table.
     let (_lookup, iat) = import_tables(l);
     let nlib = used_libs(l);
     let idt = l.osecs[l.o_idata as usize].rva;
@@ -2328,7 +2169,6 @@ fn finish(l: &mut L, o: &Opts, img: &mut Vector<u8>) {
         };
         lu::w32s(&mut h, [rva as u32, size as u32]);
     }
-    // The section headers, `.reloc` last.
     for k in 0..l.osecs.len() {
         let os = &l.osecs[k];
         section_header(&mut h, &hdr_names[k], os.size, os.rva, os.raw, os.off, os.flags);
@@ -2345,10 +2185,6 @@ fn section_header(h: &mut Vector<u8>, name: str, vsize: u64, rva: u64, raw: u64,
     lu::w32s(h, [vsize as u32, rva as u32, raw as u32, ast::pick(raw == 0, 0u32, off as u32), 0, 0, 0, flags]);
 }
 
-// ---- PE/COFF relocation and base-relocation block proofs ----
-
-// `REL_REL32..REL_REL32_5`: for `k = ty - REL_REL32` in `0..=5`, when `t + addend - (pr + 4 + k)` fits in
-// signed 32 bits, adding the patched displacement back to `pr + 4 + k` reaches `t + addend`.
 lemma pe_rel32_family_holds(t: u64, pr: u64, ty: u16, stored: u32)
     requires ty >= REL_REL32 && ty <= REL_REL32_5 && pr <= 0xFFFFFFFFFFFFFFF0
     requires lu::fits(
@@ -2365,16 +2201,12 @@ lemma pe_rel32_family_holds(t: u64, pr: u64, ty: u16, stored: u32)
     assert ((d as u32) as i32) as i64 == d by {};
 }
 
-// `.reloc` `IMAGE_REL_BASED_DIR64` entry (`0xA000 | (rva & 0xFFF)`): top 4 bits are type 10 (DIR64), low
-// 12 bits are the offset inside the 4 KiB page, and `page + offset == rva`.
 lemma pe_base_reloc_entry_holds(rva: u32)
     ensures (0xA000u32 | rva & 0xFFF) >> 12 == 10
     ensures ((0xA000u32 | rva & 0xFFF) & 0xFFF) == (rva & 0xFFF)
     ensures (rva & ~0xFFFu32) + ((0xA000u32 | rva & 0xFFF) & 0xFFF) == rva
 {}
 
-// `REL_SECREL`: section-relative offset `t - base` plus stored addend preserves the offset inside the
-// section when `t >= base` and fits in `u32`.
 lemma pe_secrel_holds(t: u64, base: u64, stored: u32)
     requires t >= base && t - base <= 0xFFFFFFFF && stored as u64 <= 0xFFFFFFFF - (t - base)
     ensures stored.wrapping_add(t.wrapping_sub(base) as u32) as u64 == t - base + stored as u64

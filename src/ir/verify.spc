@@ -1,14 +1,13 @@
-// Core IR structural verifier: rejects a body when a structural invariant fails. The checks are
-// pure reads; the IR tests and the SC_CORE_IR re-verification of inlined bodies run them. A
-// symbolic or error type is always permitted in a generic body.
+// Pure structural and bounds-check def-chain verifier for `CoreBody` and unsealed `CoreTables`.
+// Returns the first violated rule name or `""` when valid; symbolic and error types are permitted
+// in generic bodies, and a null `pkg` runs structural-only checks without def-chain validation.
 import ast::ast as *;
 import ir::core as ir;
 import lexer::token_type as tt;
 import module::loader as loader;
 
-// The six prelude length-carrying views whose safe access must address through an explicit
-// check result. Looked up once per verified body; a null package skips the def-chain rules
-// (structural-only verification, used by unit fixtures).
+// The six prelude length-carrying views whose safe indexing and slicing must address through
+// an explicit check result.
 struct SafeViews {
     pub(package) s_str: DefId,
     pub(package) s_slice: DefId,
@@ -39,7 +38,6 @@ const fn same_def(a: DefId, node: NodeId, m: ModuleId) bool
     return a.node != NODE_NONE && a.node == node && a.module == m;
 }
 
-// Peel reference wrappers: safe indexing and slicing operate through autoref.
 fn peel_refs(da: &Ast, ty0: TypeId) TypeId {
     let mut ty = ty0;
     let mut guard = 0;
@@ -54,9 +52,6 @@ fn peel_refs(da: &Ast, ty0: TypeId) TypeId {
     return ty;
 }
 
-// Is `ty` (after peeling references) one of the checked views (str/Slice/SliceMut/Vector/String)?
-// Mirrors the lowering's checked_view gate; symbolic and unresolved types answer false, so the
-// rule fires only where the lowering provably inserted a check.
 fn is_checked_view(da: &Ast, sv: &SafeViews, ty0: TypeId) bool {
     let ty = peel_refs(da, ty0);
     if ty == TYPE_NONE {
@@ -77,8 +72,6 @@ fn is_checked_view(da: &Ast, sv: &SafeViews, ty0: TypeId) bool {
     ) || same_def(sv.s_string, it.decl, it.module);
 }
 
-// Is `ty` (after peeling references) a range-validated slicing base: a checked view, a raw
-// array, or the prelude Array instance?
 fn is_sliceable(da: &Ast, sv: &SafeViews, ty0: TypeId) bool {
     let ty = peel_refs(da, ty0);
     if ty == TYPE_NONE {
@@ -98,8 +91,6 @@ fn is_sliceable(da: &Ast, sv: &SafeViews, ty0: TypeId) bool {
     return same_def(sv.s_array, it.decl, it.module);
 }
 
-// Pure mark classifier for an operand with kind `kind`, projection length `proj_len`, and base
-// local's mark `local_mark`: returns `local_mark` only for a whole-local copy or move, else 3 (poisoned).
 const fn op_mark_of(kind: u8, proj_len: u32, local_mark: u8) u8
     ensures |r| r == if (kind == ir::OP_COPY || kind == ir::OP_MOVE) && proj_len == 0 {
         local_mark
@@ -116,7 +107,7 @@ const fn op_mark_of(kind: u8, proj_len: u32, local_mark: u8) u8
     return local_mark;
 }
 
-// The def-chain mark of operand `opid` when it copies a whole local; 3 (poisoned) otherwise.
+// Whole-local copy/move returns the local's mark; constants and projected places return 3 (poisoned).
 const fn op_mark(b: &ir::CoreBody, marks: &Vector<u8>, opid: u32) u8 {
     let o = b.operand(opid);
     if o.kind != ir::OP_COPY && o.kind != ir::OP_MOVE {
@@ -126,8 +117,6 @@ const fn op_mark(b: &ir::CoreBody, marks: &Vector<u8>, opid: u32) u8 {
     return op_mark_of(o.kind, p.proj_len, marks[p.base as usize]);
 }
 
-// Def-chain mark soundness: constants and projected places are always poisoned (mark 3) and can
-// never satisfy a checked element (1), range (2), or vector-group (4) bounds-check requirement.
 lemma def_chain_mark_sound(kind: u8, proj_len: u32, local_mark: u8)
     ensures !(kind != ir::OP_COPY && kind != ir::OP_MOVE) || op_mark_of(kind, proj_len, local_mark) == 3
     ensures !(proj_len != 0) || op_mark_of(kind, proj_len, local_mark) == 3
@@ -142,7 +131,6 @@ lemma def_chain_mark_sound(kind: u8, proj_len: u32, local_mark: u8)
     )
 {}
 
-// The width in bits of a vector type's lanes, 0 when symbolic.
 const fn lane_bits(da: &Ast, y: &Ty) u64 {
     let e = *da.type_at(y.as_data.arr.elem);
     if e.kind == TypeKind::TYPE_BUILTIN {
@@ -151,7 +139,6 @@ const fn lane_bits(da: &Ast, y: &Ty) u64 {
     return 0;
 }
 
-// The lane class of a vector type's lanes: 1 signed integer, 2 unsigned integer, 3 float, 0 symbolic.
 const fn lane_class(da: &Ast, y: &Ty) u8 {
     let e = *da.type_at(y.as_data.arr.elem);
     if e.kind != TypeKind::TYPE_BUILTIN {
@@ -168,9 +155,6 @@ const fn lane_class(da: &Ast, y: &Ty) u8 {
     );
 }
 
-// The operand and result types of vector rvalue `r` (RV_SIMD by its code's row, and RV_BINARY,
-// RV_UNARY and a numeric RV_CAST over vectors by the scalar operator rules per lane): the violated
-// rule, or "". A symbolic lane type passes the lane-class rules (a generic body).
 fn vec_types(da: &Ast, b: &ir::CoreBody, r: &ir::Rvalue) str<'static> {
     let res = *da.type_at(r.target);
     if r.kind == ir::RV_BINARY || r.kind == ir::RV_UNARY || r.kind == ir::RV_CAST && r.b == ir::CAST_NUMERIC {
@@ -209,8 +193,6 @@ fn vec_types(da: &Ast, b: &ir::CoreBody, r: &ir::Rvalue) str<'static> {
     for k in 0..r.b {
         tys[k as usize] = b.operand(b.oper_arg((r.a + k) as usize)).ty;
     }
-    // The vector operand: the stored one, the last of the masked forms, the choice's first, else
-    // operand 0 (the result for `iota` and the loads).
     let vt = if op.rule == ir::SR_ANY || op.rule == ir::SR_LOAD {
         r.target
     } else if op.rule == ir::SR_STORE || op.rule == ir::SR_MASKED || op.rule == ir::SR_MLOAD || op.rule == ir::SR_MSTORE {
@@ -233,7 +215,6 @@ fn vec_types(da: &Ast, b: &ir::CoreBody, r: &ir::Rvalue) str<'static> {
     let same = r.b < 2 || tys[1] == vt || op.rule == ir::SR_CHOOSE || op.rule == ir::SR_CHANGED || op.rule == ir::SR_LOAD || op.rule == ir::SR_STORE;
     let mask = res.kind == TypeKind::TYPE_MASK && res.as_data.arr.len == v.as_data.arr.len;
     let lanes = res.kind == TypeKind::TYPE_SIMD && res.as_data.arr.len == v.as_data.arr.len;
-    // Lane counts and widths, 0 when symbolic (a generic body): a size rule holds unless both are known.
     let rv = res.kind == TypeKind::TYPE_SIMD;
     let vn = da.lanes(&v);
     let rn: u64 = if rv {
@@ -265,8 +246,6 @@ fn vec_types(da: &Ast, b: &ir::CoreBody, r: &ir::Rvalue) str<'static> {
             pick(op.rule == ir::SR_HALF, rn * 2 == vn, rn == vn * 2),
         )),
         ir::SR_LOAD | ir::SR_STORE => {
-            // Operand 0 is a slice (`load`, `store`, then a `usize` start) or a pointer (the raw forms,
-            // or a reference passed to their pointer parameter) of the lanes.
             let p = *da.type_at(tys[0]);
             let raw = r.c == ir::SIMD_LOAD_RAW || r.c == ir::SIMD_STORE_RAW;
             let mut pe = TYPE_NONE;
@@ -288,13 +267,10 @@ fn vec_types(da: &Ast, b: &ir::CoreBody, r: &ir::Rvalue) str<'static> {
     return "";
 }
 
-// Whether `t` is the mask of vector type `v`'s lanes.
 const fn mask_of(da: &Ast, t: TypeId, v: &Ty) bool {
     return da.type_at(t).kind == TypeKind::TYPE_MASK && da.type_at(t).as_data.arr.len == v.as_data.arr.len;
 }
 
-// The operand rules of the rearranging, reducing and masked memory codes (`SR_INDEX` and up): `v`
-// is the vector operand (`vec_types`), `res` the result. A symbolic lane count or width passes.
 fn lane_rules(da: &Ast, b: &ir::CoreBody, r: &ir::Rvalue, tys: &[TypeId; 4], v: &Ty, res: &Ty) bool {
     let op = ir::simd_op(r.c);
     let vt = tys[(op.arity - 1) as usize];
@@ -304,8 +280,6 @@ fn lane_rules(da: &Ast, b: &ir::CoreBody, r: &ir::Rvalue, tys: &[TypeId; 4], v: 
     let scalar = res.kind == TypeKind::TYPE_BUILTIN;
     switch op.rule {
         ir::SR_INDEX => {
-            // Lane i of the index list, below the operands' lanes; IR_NONE only in a shared generic
-            // lowering that re-lowers per instance.
             let rn = pick(res.kind == TypeKind::TYPE_SIMD, da.lanes(res), 0u64);
             if res.kind != TypeKind::TYPE_SIMD || res.as_data.arr.elem != v.as_data.arr.elem || r.b == 2 && tys[1] != tys[0] {
                 return false;
@@ -371,7 +345,6 @@ fn lane_rules(da: &Ast, b: &ir::CoreBody, r: &ir::Rvalue, tys: &[TypeId; 4], v: 
             ) == vn && lane_class(da, &t2) != 3);
         },
         ir::SR_DOT => {
-            // A scalar of the lanes' kind, at least as wide.
             let k = lane_class(da, v);
             let fl = scalar && (res.builtin() == BuiltinType::BT_F32 || res.builtin() == BuiltinType::BT_F64);
             return tys[1] == vt && (!scalar && k == 0 || scalar && (k == 0 || k == 3 == fl && bt_lane_bits(
@@ -379,8 +352,6 @@ fn lane_rules(da: &Ast, b: &ir::CoreBody, r: &ir::Rvalue, tys: &[TypeId; 4], v: 
             ) as u64 >= lane_bits(da, v)));
         },
         _ => {
-            // The masked memory forms: the elements' place (a slice, a pointer or an array of pointers),
-            // a start or index vector, the mask, then the vector.
             let p = *da.type_at(tys[0]);
             let raw = r.c >= ir::SIMD_GATHER_PTR;
             let gat = r.c == ir::SIMD_GATHER || r.c == ir::SIMD_SCATTER || r.c == ir::SIMD_GATHER_UNCHECKED;
@@ -390,7 +361,6 @@ fn lane_rules(da: &Ast, b: &ir::CoreBody, r: &ir::Rvalue, tys: &[TypeId; 4], v: 
                     pe = da.type_at(p.as_data.arr.elem).as_data.elem;
                 }
             } else if raw && (p.kind == TypeKind::TYPE_POINTER || p.kind == TypeKind::TYPE_REFERENCE) {
-                // A reference passed to the pointer parameter: the same address.
                 pe = p.as_data.elem;
             } else if !raw && p.kind == TypeKind::TYPE_INSTANCE {
                 let mut it = TyInstance {};
@@ -415,8 +385,7 @@ fn lane_rules(da: &Ast, b: &ir::CoreBody, r: &ir::Rvalue, tys: &[TypeId; 4], v: 
     }
 }
 
-/// First violated rule as a static string, or "" when the body verifies.
-/// Check index ranges on unsealed `CoreTables` (enforced by `CoreArena::seal` for `CoreBody`).
+/// Validate index bounds across unsealed `CoreTables`; returns the first violated rule or `""`.
 pub(package) const fn verify_tables(t: &ir::CoreTables) str<'static> {
     for i in 0..t.places.len() {
         let p = t.places[i];
@@ -565,6 +534,9 @@ pub(package) const fn verify_tables(t: &ir::CoreTables) str<'static> {
     return "";
 }
 
+/// Verify structural invariants and (when `pkg != null`) bounds-check def-chains on `b`.
+/// Returns the first violated rule name, or `""` on success.
+/// Safety: if non-null, `pkg` must point to a valid `Package` owning `b.module`.
 pub(package) fn verify(b: &ir::CoreBody, type_bound: usize, pkg: *const loader::Package) str<'static> {
     if b.blocks_len() == 0 {
         return "no-blocks";
@@ -645,7 +617,6 @@ pub(package) fn verify(b: &ir::CoreBody, type_bound: usize, pkg: *const loader::
                 }
             }
         } else if r.kind == ir::RV_INTRINSIC && ir::type_payload(r.c) {
-            // `b` carries the measured/described TypeId, not an operand count
             if r.b as usize >= type_bound {
                 return "intrinsic-type-out-of-range";
             }
@@ -704,7 +675,6 @@ pub(package) fn verify(b: &ir::CoreBody, type_bound: usize, pkg: *const loader::
             }
         }
     }
-    // Blocks: sealed, statement runs in range, successors exist, calls resolved.
     for i in 0..b.blocks_len() {
         let blk = b.block(i as u32);
         if !blk.sealed {
@@ -772,7 +742,6 @@ pub(package) fn verify(b: &ir::CoreBody, type_bound: usize, pkg: *const loader::
                     return "call-dest-place";
                 }
             }
-            // A verified intrinsic names a resolved extern with the kind's arity.
             if t.intr != ir::CI_NONE && t.callee.node == NODE_NONE {
                 return "intrinsic-unresolved";
             }
@@ -783,24 +752,20 @@ pub(package) fn verify(b: &ir::CoreBody, type_bound: usize, pkg: *const loader::
             return "terminator-kind";
         }
     }
-    // Return-slot layout: locals [0, returns) are LS_RET.
     for i in 0..b.returns {
         if i as usize >= b.locals_len() || b.local(i).storage != ir::LS_RET {
             return "return-slot-layout";
         }
     }
-    // Def-chain rules: a safe indexed projection addresses through an element-check
-    // result, and a safe RV_SLICE takes its exclusive end from a range-check result. Marks: 0 =
-    // untouched, 1 = element-check temp, 2 = range-check temp, 3 = anything else (poisoned), 4 = a vector
-    // access's group-check temp.
     if pkg != null {
+        // Safety: caller guarantees non-null `pkg` points to a valid `Package` owning `b.module`.
         let pk = unsafe &*pkg;
         let da = pk.module_ast_const(b.module);
         let sv = safe_views(pk);
+        // Def-chain marks per local: 0 untouched, 1 element-check, 2 range-check, 3 poisoned, 4 vector group-check.
         let mut marks = Vector::<u8>::new();
         marks.resize_default(b.locals_len());
-        // Only the blocks' live runs are the body: a rewrite that re-copies runs (drop
-        // elaboration's flag materialization) leaves dead entries behind in the pool.
+        // Walk only live block statement runs; rewrites like drop elaboration leave dead pool entries behind.
         for bi in 0..b.blocks_len() {
             let blk = b.block(bi as u32);
             for si in 0..blk.stmt_len {
@@ -854,7 +819,6 @@ pub(package) fn verify(b: &ir::CoreBody, type_bound: usize, pkg: *const loader::
         for i in 0..b.rvalues_len() {
             let r = b.rvalue(i as u32);
             if r.kind == ir::RV_CAST && (r.b == ir::CAST_SIMD_ARRAY || r.b == ir::CAST_MASK_BITS) {
-                // A vector and its array, a mask and `u64`: either way round.
                 let s0 = *da.type_at(b.operand(r.a).ty);
                 let t0 = *da.type_at(r.target);
                 let v = pick(s0.is_vec(), s0, t0);

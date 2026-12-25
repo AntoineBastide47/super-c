@@ -1,4 +1,8 @@
-// Shared linker core: file I/O, binary helpers, symbol table, GC worklist, ICF, parallel relocs.
+// Shared linker infrastructure for ELF, Mach-O, PE/COFF, and Wasm linkers: file/in-memory object
+// I/O, binary patching (`Img`), interned symbol tables (`SymTab`), reachability GC (`Gc`),
+// partition-refinement safe ICF (`fold`/`run_fold`), Ext-TSP call-graph function ordering (`order`),
+// arm64 page/line padding (`keep_pad`), and deterministic chunk-parallel relocation dispatch.
+
 import std::platform::fs;
 import codegen::obj as ob;
 import utils::par as par;
@@ -19,7 +23,6 @@ pub(package) const DEF_SKIP: u8 = 0;
 pub(package) const DEF_TAKE: u8 = 1;
 pub(package) const DEF_DUP: u8 = 2;
 
-/// The bytes of file `path`, None when it cannot be read in full.
 pub(package) fn read(path: str) Option<Vector<u8>> {
     let mut b = Vector::<u8>::new();
     if !read_append(path, &mut b) {
@@ -28,7 +31,6 @@ pub(package) fn read(path: str) Option<Vector<u8>> {
     return Some(b);
 }
 
-/// The bytes of file `path`, None with `"cannot read '...'"` in `err` on failure.
 pub(package) fn read_err(path: str, err: &mut String) Option<Vector<u8>> {
     let mut b = Vector::<u8>::new();
     if !read_input(path, &mut b, err) {
@@ -37,7 +39,6 @@ pub(package) fn read_err(path: str, err: &mut String) Option<Vector<u8>> {
     return Some(b);
 }
 
-/// `read_append` of input `path`, its failure the reason in `err`.
 pub(package) fn read_input(path: str, out: &mut Vector<u8>, err: &mut String) bool {
     if read_append(path, out) {
         return true;
@@ -46,7 +47,6 @@ pub(package) fn read_input(path: str, out: &mut Vector<u8>, err: &mut String) bo
     return false;
 }
 
-/// Append the bytes of file `path` to `out`; false when it cannot be read.
 pub(package) fn read_append(path: str, out: &mut Vector<u8>) bool {
     let opened = fs::open(path, fs::OpenOptions { read: true });
     if opened.is_err() {
@@ -61,7 +61,6 @@ pub(package) fn read_append(path: str, out: &mut Vector<u8>) bool {
     let n = md.unwrap().size as usize;
     out.resize_default(at0 + n);
     let mut at: usize = 0;
-    // Bounded by the file's size: each step reads at least one byte or stops.
     while at < n {
         let r = f.read(out.as_mut_slice()[at0 + at..at0 + n]);
         if r.is_err() || r.unwrap() == 0 {
@@ -73,8 +72,6 @@ pub(package) fn read_append(path: str, out: &mut Vector<u8>) bool {
     return true;
 }
 
-/// The objects a link takes from memory in place of their files, by path: the ones the build that links
-/// them just wrote.
 pub(package) struct Mem {
     pub(package) objs: Map<String, Vector<u8>>,
 }
@@ -85,12 +82,13 @@ extend Mem {
     }
 }
 
-/// Append the bytes of object `path` that `mem` holds (null: none) to `blob`, and let them go; false when
-/// it holds none.
+/// Consume in-memory object bytes for `path` from `mem` (when non-null) into `blob` and remove
+/// the entry from `mem`. Returns false if `mem` is null or does not hold `path`.
 pub(package) fn take_held(mem: *mut Mem, path: str, blob: &mut Vector<u8>) bool {
     if mem == null {
         return false;
     }
+    // Safety: caller guarantees non-null `mem` is exclusively borrowed during sequential input loading.
     let m = unsafe &mut *mem;
     if m.objs.len() == 0 {
         return false;
@@ -107,7 +105,6 @@ pub(package) fn take_held(mem: *mut Mem, path: str, blob: &mut Vector<u8>) bool 
     }
 }
 
-/// Write `bytes` to `path` with mode 0o755, formatting `"cannot write '...'"` into `err` on failure.
 pub(package) fn write_out(path: str, bytes: []u8, err: &mut String) bool {
     if !write(path, bytes, 0o755) {
         err.format_into("cannot write '{}'", path);
@@ -116,8 +113,8 @@ pub(package) fn write_out(path: str, bytes: []u8, err: &mut String) bool {
     return true;
 }
 
-/// Write `bytes` to a new file `path` with permission bits `mode`: any file there is removed first, so a
-/// running or code-signed copy keeps its own bytes. False when a step fails.
+/// Write `bytes` to a fresh file at `path` with permissions `mode`. Unlinks any existing file first
+/// so running or macOS code-signed binaries keep their mapped pages intact.
 pub(package) fn write(path: str, bytes: []u8, mode: u32) bool {
     let _ = fs::unlink(path);
     let opened = fs::open(path, fs::OpenOptions { write: true, create: true, truncate: true, mode: mode });
@@ -128,12 +125,10 @@ pub(package) fn write(path: str, bytes: []u8, mode: u32) bool {
     return f.write_all(bytes).is_ok() && f.close().is_ok() && keep_mode(path, mode);
 }
 
-// Give `path` permission bits `mode` past the umask.
 @platform(!wasm)
 fn keep_mode(path: str, mode: u32) bool {
     return fs::set_permissions(path, mode).is_ok();
 }
-// WASI files have no permission bits.
 @platform(wasm)
 const fn keep_mode(_path: str, _mode: u32) bool {
     return true;
@@ -271,7 +266,6 @@ pub(package) const fn parse_dec(s: str) Option<u64> {
     return Some(v);
 }
 
-/// Locate the arm64 slice of a Mach-O universal binary (`0xCAFEBABE`), or `(true, 0, b.len())` if not fat.
 pub(package) const fn fat_arm64(b: []u8) (bool, usize, usize) {
     if b.len() < 8 || be32(b, 0) != 0xCAFEBABE {
         return (true, 0, b.len());
@@ -291,7 +285,6 @@ pub(package) const fn fat_arm64(b: []u8) (bool, usize, usize) {
     return (false, 0, 0);
 }
 
-/// Reorder `items` in place by ascending `keys` (low 32 bits = old index), returning `old -> new`.
 pub(package) fn sort_reorder<T: Copy>(items: &mut Vector<T>, keys: &mut Vector<u64>) Vector<u32> {
     keys.sort();
     let n = items.len();
@@ -307,7 +300,6 @@ pub(package) fn sort_reorder<T: Copy>(items: &mut Vector<T>, keys: &mut Vector<u
     return newix;
 }
 
-/// First index in `lo..hi` where `pred(i)` is false.
 pub(package) const fn bsearch<F: fn(usize) bool>(mut lo: usize, mut hi: usize, pred: F) usize {
     while lo < hi {
         let mid = (lo + hi) / 2;
@@ -327,7 +319,6 @@ pub(package) const fn remap(o: u32, ix: &Vector<u32>) u32 {
     return ix[o as usize];
 }
 
-/// Advance arm64 code section placement with `keep_pad`, updating `moved` and returning the new offset.
 pub(package) const fn keep_pad_step(
     b: []u8,
     off: usize,
@@ -347,8 +338,8 @@ pub(package) const fn keep_pad_step(
     return at;
 }
 
-/// An output image by its address and size: the tasks that copy and relocate input sections write
-/// through it, each into its own sections' bytes, and nothing resizes the image meanwhile.
+/// Non-owning view into a fixed-size output image buffer for parallel section copy/relocation.
+/// Callers must keep the backing `Vector<u8>` pinned for the stage and assign disjoint byte ranges per worker.
 pub(package) struct Img {
     ptr: *mut u8,
     len: usize,
@@ -356,7 +347,8 @@ pub(package) struct Img {
 
 extend Img as Copy {}
 
-// The image outlives the tasks of the stage that writes it; their byte ranges are disjoint.
+// Safety: `run_relocs` ensures the backing image outlives all workers and each worker mutates
+// only the disjoint output byte ranges belonging to its assigned input sections.
 unsafe extend Img as Send {}
 
 extend Img {
@@ -366,19 +358,23 @@ extend Img {
 
     fn at(self: Img, at: usize, n: usize) *mut u8 {
         assert(at + n <= self.len, "an access past the image");
+        // Safety: `at + n <= self.len` guarantees the returned pointer stays within the pinned image.
         return unsafe (self.ptr + at);
     }
 
     pub(package) fn r8(self: Img, at: usize) u8 {
+        // Safety: `self.at(at, 1)` bounds-checked 1 byte within the pinned image.
         return unsafe self.at(at, 1)[0];
     }
 
     pub(package) fn p8(self: Img, at: usize, v: u8) {
+        // Safety: `self.at(at, 1)` bounds-checked 1 byte within the caller's disjoint section slice.
         unsafe self.at(at, 1)[0] = v;
     }
 
     pub(package) fn r16(self: Img, at: usize) u32 {
         let p = self.at(at, 2);
+        // Safety: `self.at(at, 2)` bounds-checked 2 bytes within the pinned image.
         return (unsafe p[0]) as u32 | (unsafe p[1]) as u32 << 8;
     }
 
@@ -392,6 +388,7 @@ extend Img {
 
     pub(package) fn p16(self: Img, at: usize, v: u32) {
         let p = self.at(at, 2);
+        // Safety: `self.at(at, 2)` bounds-checked 2 bytes within the caller's disjoint section slice.
         unsafe p[0] = (v & 0xFF) as u8;
         unsafe p[1] = (v >> 8 & 0xFF) as u8;
     }
@@ -406,18 +403,16 @@ extend Img {
         self.p32(at + 4, (v >> 32) as u32);
     }
 
-    /// `b` at `at`.
     pub(package) fn put(self: Img, at: usize, b: []u8) {
         let p = self.at(at, b.len());
+        // Safety: `self.at(at, b.len())` bounds-checked `b.len()` bytes; source `b` is separate input memory.
         unsafe SliceMut::<u8> { ptr: p, len: b.len() }.copy_from_slice(b);
     }
 }
 
-/// The chunks of a linker's input sections: a fixed count, so a chunk's work does not depend on the workers.
+/// Fixed relocation chunk count so parallel work partitioning and output order are independent of `jobs`.
 pub(package) const SEC_CHUNKS: u64 = 64;
 
-/// Into `out`, the end of each chunk of `w.len()` items of about equal total weight `w` (SEC_CHUNKS of them,
-/// fewer when the items are few).
 pub(package) fn chunk_ends(w: &Vector<u64>, out: &mut Vector<u32>) {
     out.truncate(0);
     let mut tot: u64 = 0;
@@ -433,7 +428,6 @@ pub(package) fn chunk_ends(w: &Vector<u64>, out: &mut Vector<u32>) {
     }
 }
 
-/// The size of `v` as unsigned LEB128.
 pub(package) const fn uleb_len(v: u64) usize {
     let mut n: usize = 1;
     let mut x = v >> 7;
@@ -444,7 +438,6 @@ pub(package) const fn uleb_len(v: u64) usize {
     return n;
 }
 
-/// The unsigned LEB128 at `*at` of `b`, `*at` moved past it; `b.len()` ends a truncated one.
 pub(package) const fn read_uleb(b: []u8, at: &mut usize) u64 {
     let mut v: u64 = 0;
     let mut sh: u64 = 0;
@@ -460,22 +453,21 @@ pub(package) const fn read_uleb(b: []u8, at: &mut usize) u64 {
     return v;
 }
 
-/// The NUL-terminated string at `at` of `b` (to the end when unterminated).
+/// Return the NUL-terminated string starting at `at` in `b` (or through `b.len()` if unterminated).
 pub(package) const fn cstr<'a>(b: Slice<'a, u8>, at: usize) str<'a> {
     let mut e = at;
     while e < b.len() && b[e] != 0 {
         e += 1;
     }
+    // Safety: `at <= e <= b.len()`, so `[at, e)` is a valid subslice of `b` with lifetime `'a`.
     return unsafe str::from_raw(b.as_ptr() + at, e - at);
 }
 
-/// Whether `p` names a regular file.
 pub(package) fn is_file(p: str) bool {
     let m = fs::stat(p);
     return m.is_ok() && m.unwrap().kind == fs::FileKind::File;
 }
 
-/// The last component of POSIX path `p`.
 pub(package) const fn basename(p: str) str {
     let mut i = p.len();
     while i > 0 && p.byte_at(i - 1) != b'/' {
@@ -484,18 +476,14 @@ pub(package) const fn basename(p: str) str {
     return p.slice(i, p.len());
 }
 
-/// The big-endian 32-bit word at `at` of `b`.
 pub(package) const fn be32(b: []u8, at: usize) u32 {
     return b[at] as u32 << 24 | b[at + 1] as u32 << 16 | b[at + 2] as u32 << 8 | b[at + 3] as u32;
 }
 
-/// `v` rounded up to a multiple of `a` (a power of two).
 pub(package) const fn align_up(v: u64, a: u64) u64 {
     return v + a - 1 & ~(a - 1);
 }
 
-// `align_up` of a power of two: the least multiple of it at or above `v`. Clearing the low bits of `v + a -
-// 1` leaves the multiple of `a` below it.
 pub(package) lemma align_up_holds(v: u64, k: u32)
     requires k < 64 && v <= 0xFFFFFFFFFFFFFFFF - (1u64 << k)
     ensures align_up(v, 1u64 << k) % (1u64 << k) == 0
@@ -511,8 +499,6 @@ pub(package) lemma align_up_holds(v: u64, k: u32)
     arith::mod_unique(r as int, (r >> k) as int, 0, a as int);
 }
 
-/// The version an Apple SDK's `SDKSettings.json` (`b`) names, as a Mach-O version word (major << 16 |
-/// minor << 8 | patch): the string of its first `"Version"` key; 0 when it has none.
 pub(package) const fn sdk_settings_version(b: []u8) u32 {
     let key = "\"Version\"";
     let n = b.len();
@@ -524,7 +510,6 @@ pub(package) const fn sdk_settings_version(b: []u8) u32 {
         if b[at..at + k] != ast::str_bytes(key) {
             continue;
         }
-        // The colon and the string's quote.
         let mut i = at + k;
         while i < n && (b[i] == b' ' || b[i] == b':') {
             i += 1;
@@ -534,7 +519,6 @@ pub(package) const fn sdk_settings_version(b: []u8) u32 {
         }
         i += 1;
         let mut v: u32 = 0;
-        // Up to three numbers between dots.
         for part in 0..3u32 {
             let mut x: u32 = 0;
             while i < n && b[i] >= b'0' && b[i] <= b'9' && x < 6553 {
@@ -552,27 +536,17 @@ pub(package) const fn sdk_settings_version(b: []u8) u32 {
     return 0;
 }
 
-/// arm64 code stays off a boundary of this many bytes (`keep_pad`): a processor runs code that holds one
-/// a cycle late each time it passes it (Apple M-series: a function of 5 instructions or a loop of 7 that
-/// holds one takes 4 cycles in place of 3; boundaries of 64 to 2048 bytes cost nothing).
+// Avoid 4 KiB page boundaries inside short arm64 functions and hot loops (<= 128 B): Apple
+// M-series frontends incur a 1-cycle fetch stall per crossing; `KEEP_LINE` (64 B) also keeps
+// single-line functions from straddling a cache line on Neoverse N2.
 const KEEP_PAGE: u64 = 4096;
-// A function or a loop of at most this many bytes stays off the boundary: longer code passes it once in
-// more cycles, and each move costs up to this many bytes of padding.
 const KEEP_MAX: u64 = 128;
-// `keep_pad` moves its code at most this many times.
 const KEEP_TRIES: u32 = 8;
 
-/// A function that fits one line of this many bytes stays inside one where the link's processors show
-/// the cost of the boundary between two (`keep_pad`; a Neoverse N2 runs a function of 5 instructions
-/// that holds one 6% slower and a loop no slower; Apple M-series: nothing).
 pub(package) const KEEP_LINE: u64 = 64;
 
-/// The bytes to leave before arm64 code `code` (a function, or an object's whole code) that would start
-/// at address `addr`, a multiple of `align` (a power of two, 4 at least): first, with lines of `line`
-/// bytes (0: the link keeps no lines), the move to the next line of code that fits one line and would
-/// hold a boundary between two; then the fewest more, the place in the line kept, after which no
-/// KEEP_PAGE boundary falls inside the code when it has at most KEEP_MAX bytes, nor inside a loop of at
-/// most KEEP_MAX bytes of it. The first move alone when KEEP_TRIES moves find no such place.
+/// Compute padding bytes before arm64 `code` placed at aligned `addr` so short functions and loops
+/// (`<= KEEP_MAX` bytes) avoid crossing `KEEP_PAGE` (and `line`-byte cache-line boundaries when `line != 0`).
 pub(package) const fn keep_pad(code: []u8, addr: u64, align: u64, line: u64) u64 {
     let n = code.len() as u64;
     let first = if line != 0 && n <= line && addr % line + n > line {
@@ -585,7 +559,6 @@ pub(package) const fn keep_pad(code: []u8, addr: u64, align: u64, line: u64) u64
         let start = addr + pad;
         let mut bd = align_up(start + 1, KEEP_PAGE);
         let mut d: u64 = 0;
-        // One step per boundary inside the code.
         for _ in 0..n / KEEP_PAGE + 1 {
             if d != 0 || bd >= start + n {
                 break;
@@ -601,10 +574,6 @@ pub(package) const fn keep_pad(code: []u8, addr: u64, align: u64, line: u64) u64
     return first;
 }
 
-// The least offset in arm64 code `code` of what must not hold a boundary at offset `o` inside (`keep_pad`):
-// 0 for code of at most KEEP_MAX bytes, else the head of the widest loop of at most KEEP_MAX bytes (the
-// target of a backward branch, up to the branch) that begins before `o` and ends at it or after; `o`
-// when none does.
 const fn kept_start(code: []u8, o: u64) u64 {
     let n = code.len() as u64;
     if n <= KEEP_MAX {
@@ -612,7 +581,6 @@ const fn kept_start(code: []u8, o: u64) u64 {
     }
     let mut h = o;
     let mut x = o & ~3u64;
-    // The branch of such a loop is less than KEEP_MAX bytes after `o`.
     for _ in 0..KEEP_MAX / 4 {
         if x + 4 > n {
             break;
@@ -626,8 +594,6 @@ const fn kept_start(code: []u8, o: u64) u64 {
     return h;
 }
 
-// The bytes arm64 instruction `w` branches back by: a conditional branch, a compare or test and branch, or
-// a jump, to a lower address; 0 for any other word.
 const fn a64_back(w: u32) u64 {
     let (bits, at) = if (w & 0xFF000010) == 0x54000000 || (w & 0x7E000000) == 0x34000000 {
         (19u32, 5u32)
@@ -645,7 +611,6 @@ const fn a64_back(w: u32) u64 {
     return ((1u32 << bits) - f) as u64 * 4;
 }
 
-/// Whether export list `exports` (None: every global) names `name`.
 pub(package) fn listed(exports: &Option<Set<String>>, name: str) bool {
     return switch exports {
         Some(s) => {
@@ -656,7 +621,6 @@ pub(package) fn listed(exports: &Option<Set<String>>, name: str) bool {
     };
 }
 
-/// The undefined symbols of a link: their count and the names of the first 20.
 pub(package) struct Missing {
     n: usize,
     names: String,
@@ -674,7 +638,6 @@ extend Missing {
         }
     }
 
-    /// Whether no symbol is missing; else the report in `err`.
     pub(package) fn report(self: &Self, err: &mut String) bool {
         if self.n == 0 {
             return true;
@@ -687,11 +650,6 @@ extend Missing {
     }
 }
 
-// ---- identical code folding ------------------------------------------------------------------------------
-
-/// A function a link may fold into an identical one (`fold`): its bytes `at .. at + len` of the input, what
-/// else must be the same (`key`: the format's alignment, flags and unwind rules), the hash of both
-/// (`fold_hashes`), and its relocations `rels[r0 .. r0 + rn]`, in place order.
 pub(package) struct FoldPart {
     pub(package) at: usize,
     pub(package) len: usize,
@@ -701,9 +659,6 @@ pub(package) struct FoldPart {
     pub(package) rn: u32,
 }
 
-/// A relocation of a `FoldPart`: its place in the part, its kind (the format's fields but the target and the
-/// addend), and its target: part `part`, or (`part` NONE) any other target `tgt` (the format's exact name of a
-/// symbol or section, `FOLD_GLOBAL`, `FOLD_ABS`, `FOLD_SECTION`), at `val` (offset and addend).
 pub(package) struct FoldRel {
     pub(package) off: u32,
     pub(package) kind: u32,
@@ -716,31 +671,26 @@ extend FoldPart as Copy {}
 extend FoldRel as Copy {}
 
 pub(package) const FOLD_NONE: u32 = 0xFFFFFFFF;
-/// The tags of a `FoldRel`'s other target: a global symbol (its id below), an absolute value (`val`), an input
-/// section (its index below).
 pub(package) const FOLD_GLOBAL: u64 = 1u64 << 32;
 pub(package) const FOLD_ABS: u64 = 2u64 << 32;
 pub(package) const FOLD_SECTION: u64 = 3u64 << 32;
 
-/// Each part's `hash` of its key and bytes, on `jobs` workers. Only parts of one hash may fold: a caller
-/// lists the relocations of those alone, and takes the others as the targets they are.
 pub(package) fn fold_hashes(ps: &mut Vector<FoldPart>, b: []u8, jobs: u32) {
     let mut fc = FoldCtx { ps: ps.as_mut_ptr(), n: ps.len(), b: b.ptr };
     par::chunks((ps.len() + FOLD_CHUNK - 1) / FOLD_CHUNK, jobs, fold_chunk, (&mut fc) as *mut FoldCtx);
 }
 
-// The parts a job of `fold_hashes` takes.
 const FOLD_CHUNK: usize = 256;
 
-// What `fold_chunk` reads and writes: the parts and the bytes.
 struct FoldCtx {
     ps: *mut FoldPart,
     n: usize,
     b: *const u8,
 }
 
-// The hashes of chunk `c` of the parts, each part's into its own `hash`.
 const fn fold_chunk(ctx: *mut void, c: usize) {
+    // Safety: `fold_hashes` keeps `fc` alive across all workers; each chunk `c` exclusively writes
+    // `fc.ps[lo..hi]` and reads valid `fc.b[p.at..p.at + p.len]` slices.
     let fc = unsafe &*(ctx as *const FoldCtx);
     let lo = c * FOLD_CHUNK;
     let hi = (lo + FOLD_CHUNK).min(fc.n);
@@ -762,16 +712,14 @@ const fn fold_chunk(ctx: *mut void, c: usize) {
     }
 }
 
-/// Per part of `ps`, the part it folds into: the first of its class, NONE for that one and for a part alone. A
-/// class holds parts of the same key, bytes and relocations, a relocation's target part counting by its
-/// class: the classes split until every part's targets' classes agree (partition refinement, as LLD's
-/// identical code folding), so two parts of a class run the same code on the same data.
+/// Partition-refinement identical code folding over `ps` and `rs` (LLD `--icf=safe` semantics).
+/// Returns per-part canonical target index (the lowest index in its equivalence class), or `FOLD_NONE`
+/// for canonical representatives and singletons.
 pub(package) fn fold(ps: &Vector<FoldPart>, rs: &Vector<FoldRel>, b: []u8) Vector<u32> {
     let n = ps.len();
     let mut cls = Vector::<u32>::new();
     cls.resize_default(n);
     let mut keys = Vector::<u128>::with_capacity(n);
-    // The parts with a relocation against a part: the others never split after the first classes.
     let mut dep = Vector::<u32>::new();
     for i in 0..n {
         let p = ps[i];
@@ -789,12 +737,10 @@ pub(package) fn fold(ps: &Vector<FoldPart>, rs: &Vector<FoldRel>, b: []u8) Vecto
         }
     }
     keys.sort();
-    // The first classes: the same constant parts (`fold_same`).
     let empty_cls: []u32 = [];
     let mut nc = fold_group(&keys, empty_cls, &mut cls, 0, false, |x: usize, y: usize| fold_same(&ps[x], &ps[y], rs, b));
     let mut next = Vector::<u32>::new();
     next.resize_default(n);
-    // Each round splits a class or ends: at most one round per part.
     for _ in 0..n + 1 {
         keys.truncate(0);
         for k in 0..dep.len() {
@@ -809,7 +755,6 @@ pub(package) fn fold(ps: &Vector<FoldPart>, rs: &Vector<FoldRel>, b: []u8) Vecto
             keys.push(cls[i] as u128 << 96 | h as u128 << 32 | i as u64);
         }
         keys.sort();
-        // A class keeps its id when no part of it moves; a split gives the moved parts new ones.
         next[0..n].copy_from_slice(&cls);
         let m = fold_group(
             &keys,
@@ -827,7 +772,6 @@ pub(package) fn fold(ps: &Vector<FoldPart>, rs: &Vector<FoldRel>, b: []u8) Vecto
             break;
         }
     }
-    // The first part of each class, by index.
     let mut first = Vector::<u32>::new();
     for _ in 0..nc {
         first.push(FOLD_NONE);
@@ -845,8 +789,6 @@ pub(package) fn fold(ps: &Vector<FoldPart>, rs: &Vector<FoldRel>, b: []u8) Vecto
     return out;
 }
 
-// Group sorted `keys` (`[old << 96 |] hash << 32 | part`) into classes in `out` (`refine`: keep first
-// group's old class from `cls`, else allocate fresh ids from `nc0`). Returns the class count.
 fn fold_group<F: fn(usize, usize) bool>(
     keys: &Vector<u128>,
     cls: []u32,
@@ -887,7 +829,6 @@ fn fold_group<F: fn(usize, usize) bool>(
     }
     return nc;
 }
-// Whether parts `p` and `q` have the same constant parts: key, bytes, relocations but their target parts.
 const fn fold_same(p: &FoldPart, q: &FoldPart, rs: &Vector<FoldRel>, b: []u8) bool {
     if p.key != q.key || p.len != q.len || p.rn != q.rn || b[p.at..p.at + p.len] != b[q.at..q.at + q.len] {
         return false;
@@ -902,7 +843,6 @@ const fn fold_same(p: &FoldPart, q: &FoldPart, rs: &Vector<FoldRel>, b: []u8) bo
     return true;
 }
 
-// Whether the target parts of `p`'s and `q`'s relocations (the same constant parts) are of one class each.
 const fn fold_targets(p: &FoldPart, q: &FoldPart, rs: &Vector<FoldRel>, cls: &Vector<u32>) bool {
     for k in 0..p.rn {
         let x = rs[(p.r0 + k) as usize];
@@ -914,8 +854,6 @@ const fn fold_targets(p: &FoldPart, q: &FoldPart, rs: &Vector<FoldRel>, cls: &Ve
     return true;
 }
 
-/// A call between two code sections a link orders (`order`): from section `from` to section `to`, weight
-/// `w` (`ob::OCall`: `ob::CALL_UNIT` per run of the caller).
 pub(package) struct OrderCall {
     pub(package) from: u32,
     pub(package) to: u32,
@@ -924,17 +862,14 @@ pub(package) struct OrderCall {
 
 extend OrderCall as Copy {}
 
-/// The calls between code sections a link reads from the objects' records (`ob::OCall`), the sections
-/// they name numbered in the order they come (`order`'s sections).
 pub(package) struct CallGraph {
-    node: Vector<u32>, // per input section, its number (NONE32: none)
-    of: Vector<u32>, // per number, its input section
+    node: Vector<u32>,
+    of: Vector<u32>,
     size: Vector<u64>,
     cs: Vector<OrderCall>,
 }
 
 extend CallGraph {
-    /// No calls yet, of a link of `ns` input sections.
     pub(package) fn new(ns: usize) CallGraph {
         let mut node = Vector::<u32>::with_capacity(ns);
         for _ in 0..ns {
@@ -948,7 +883,6 @@ extend CallGraph {
         };
     }
 
-    /// A call record of section `from` (of `fs` bytes) to section `to` (`ts` bytes), weight `w`.
     pub(package) fn call(self: &mut Self, from: u32, fs: u64, to: u32, ts: u64, w: u32) {
         for (x, z) in [(from, fs), (to, ts)] {
             if self.node[x as usize] == ob::NONE32 {
@@ -961,12 +895,10 @@ extend CallGraph {
         self.cs.push(OrderCall { from: self.node[from as usize], to: self.node[to as usize], w: w });
     }
 
-    /// Whether a record names input section `s`.
     pub(package) const fn named(self: &Self, s: usize) bool {
         return self.node[s] != ob::NONE32;
     }
 
-    /// The input sections the records name, in the order of the calls between them (`order`).
     pub(package) fn sections(self: &Self) Vector<u32> {
         let ord = order(&self.size, &self.cs);
         let mut out = Vector::<u32>::with_capacity(ord.len());
@@ -977,12 +909,12 @@ extend CallGraph {
     }
 }
 
-/// Bucketed inter-function call-graph layout shared by ELF, Mach-O, and PE linkers.
-/// Orders each code bucket (e.g. hot / normal / cold) independently via `CallGraph` + Ext-TSP
-/// (`order`) so distances inside hot or warm code are never distorted by cold sections.
+/// Bucketed inter-function call-graph layout shared by ELF, Mach-O, and PE linkers: orders each
+/// code bucket (hot/normal/cold) independently with Ext-TSP (`order`) so cold sections never
+/// distort distances inside hot code.
 pub(package) struct CallBuckets {
     gs: Vector<CallGraph>,
-    bucket: Vector<u32>, // per input section: dense bucket index 0..gs.len(), or NONE if not live code
+    bucket: Vector<u32>,
 }
 
 extend CallBuckets {
@@ -994,7 +926,6 @@ extend CallBuckets {
         return CallBuckets { gs: gs, bucket: bucket };
     }
 
-    /// Record one intra-bucket call edge `from -> to` of weight `w` between live code sections.
     pub(package) fn edge(self: &mut Self, from: u32, fs: u64, to: u32, ts: u64, w: u32) {
         if from == NONE || to == NONE || from == to || w == 0 {
             return;
@@ -1005,8 +936,6 @@ extend CallBuckets {
         }
     }
 
-    /// Decode 12-byte `OCall` records at `b[off..off+size]` (symbol base `sym0`), resolving each
-    /// symbol to its canonical surviving `(section, size)` with `resolve` (`NONE` for none).
     pub(package) fn read_records<F: fn(u32) (u32, u64)>(
         self: &mut Self,
         b: []u8,
@@ -1023,8 +952,6 @@ extend CallBuckets {
         }
     }
 
-    /// Build the full input-section layout sequence (`L.seq`), ordering each bucket independently
-    /// and keeping unnamed code sections of each bucket in input order.
     pub(package) fn seq(self: &Self, text: &Vector<bool>) Vector<u32> {
         let ns = text.len();
         let nb = self.gs.len();
@@ -1041,8 +968,6 @@ extend CallBuckets {
         return place_seq(text, &placed);
     }
 
-    /// Build per-section layout ranks (used by PE COFF), assigning dense ranks `(bi << 32) | i` per
-    /// bucket and stable input-order ranks after the ordered sections of each bucket.
     pub(package) fn rank(self: &Self) Vector<u64> {
         let ns = self.bucket.len();
         let nb = self.gs.len();
@@ -1067,8 +992,6 @@ extend CallBuckets {
     }
 }
 
-/// The input sections `0 .. text.len()` in their order, but those of `text` in the order of `placed` (each
-/// of them once).
 pub(package) fn place_seq(text: &Vector<bool>, placed: &Vector<u32>) Vector<u32> {
     let mut seq = Vector::<u32>::with_capacity(text.len());
     let mut k: usize = 0;
@@ -1083,27 +1006,20 @@ pub(package) fn place_seq(text: &Vector<bool>, placed: &Vector<u32>) Vector<u32>
     return seq;
 }
 
-// The most bytes a cluster of `order` grows to, and how many times its density (runs per byte) may fall
-// when a section joins it (LLD's call graph sort's).
 const ORDER_CLUSTER: u64 = 1 << 20;
 const ORDER_DENSITY: u64 = 8;
-// The runs `order` counts a section at most (4096x CALL_UNIT prevents exponential static blowup across deep call graphs).
 const ORDER_RUNS_MAX: u64 = 1 << 16;
 
-// Ext-TSP distance thresholds (bytes): 4 KiB L1i hot window, 16 KiB iTLB page, 64 KiB L2i, 256 KiB cluster cutoff.
 const ETSP_NEAR: u64 = 4096;
 const ETSP_MID: u64 = 16384;
 const ETSP_FAR: u64 = 65536;
 const ETSP_MAX: u64 = 262144;
-// Maximum neighboring chains re-evaluated per merge, and maximum nodes scanned per chain endpoint.
 const ETSP_NBR_CAP: usize = 64;
 const ETSP_EVAL_CAP: usize = 256;
-// Maximum chain sizes eligible for interior chain splitting (`A[0..s] + B + A[s..]`).
 const ETSP_SPLIT_BIG: u32 = 16;
 const ETSP_SPLIT_SMALL: u32 = 8;
 const ETSP_SPLIT_BYTES: u64 = 4096;
 
-// Candidate chain merge in `order`'s max-heap (`sa`, `sb` are the roots' generation stamps).
 struct MergeCand {
     gain: u128,
     first: u32,
@@ -1114,9 +1030,6 @@ struct MergeCand {
 
 extend MergeCand as Copy {}
 
-// Tiered continuous ext-TSP score for a call edge of weight `w` across byte distance `dist`:
-// strong locality within 4 KiB (L1i), decaying smoothly through 16 KiB, 64 KiB, and 256 KiB;
-// backward calls are discounted by 1/2 (Newell & Pupyrev).
 const fn ext_tsp_edge(w: u128, dist: u64, forward: bool) u128 {
     if dist >= ETSP_MAX || w == 0 {
         return 0;
@@ -1222,8 +1135,6 @@ const fn chains_compatible(wa: u64, ba: u64, wb: u64, bb: u64) bool {
     return ba >= 16384 && w1 >= w2 && bb <= 16384;
 }
 
-// Evaluate all cross-chain edges between roots `ca` and `cb_id` across exact byte offsets in both
-// orientations (`ca + cb_id` vs `cb_id + ca`), returning the winning merge candidate (gain == 0 if none).
 const fn eval_chain_pair(
     ca: u32,
     cb_id: u32,
@@ -1268,12 +1179,10 @@ const fn eval_chain_pair(
         let pu = pos[u as usize];
         let su = sz[u as usize];
         let mid_u = pu + su / 2;
-        // Skip interior nodes strictly further than ETSP_MAX from both ends of `sm`.
         if pu >= ETSP_MAX && cb[sm as usize] > pu + su + ETSP_MAX {
             u = next[u as usize];
             continue;
         }
-        // Outgoing edges `u -> v` into `lg`.
         for oe in odeg[u as usize] as usize..odeg[u as usize + 1] as usize {
             let v = out_to[oe];
             if order_root(up, v) != lg {
@@ -1282,16 +1191,13 @@ const fn eval_chain_pair(
             let pv = pos[v as usize];
             let w = out_w[oe];
             if sm == ca {
-                // `u` in `ca`, `v` in `cb_id`: forward in `ca + cb_id`, backward in `cb_id + ca`.
                 g_ab += ext_tsp_edge(w, ba + pv - mid_u, true);
                 g_ba += ext_tsp_edge(w, bb + mid_u - pv, false);
             } else {
-                // `u` in `cb_id`, `v` in `ca`: backward in `ca + cb_id`, forward in `cb_id + ca`.
                 g_ab += ext_tsp_edge(w, ba + mid_u - pv, false);
                 g_ba += ext_tsp_edge(w, bb + pv - mid_u, true);
             }
         }
-        // Incoming edges `v -> u` from `lg`.
         for ie in deg[u as usize] as usize..deg[u as usize + 1] as usize {
             let v = eo[ie];
             if order_root(up, v) != lg {
@@ -1301,11 +1207,9 @@ const fn eval_chain_pair(
             let mid_v = pv + sz[v as usize] / 2;
             let w = ew[ie];
             if sm == ca {
-                // `v` in `cb_id`, `u` in `ca`: backward in `ca + cb_id`, forward in `cb_id + ca`.
                 g_ab += ext_tsp_edge(w, ba + mid_v - pu, false);
                 g_ba += ext_tsp_edge(w, bb + pu - mid_v, true);
             } else {
-                // `v` in `ca`, `u` in `cb_id`: forward in `ca + cb_id`, backward in `cb_id + ca`.
                 g_ab += ext_tsp_edge(w, ba + pu - mid_v, true);
                 g_ba += ext_tsp_edge(w, bb + mid_v - pu, false);
             }
@@ -1321,7 +1225,6 @@ const fn eval_chain_pair(
     if g_ba > g_ab {
         return MergeCand { gain: g_ba, first: cb_id, second: ca, sa: stamp[cb_id as usize], sb: stamp[ca as usize] };
     }
-    // Symmetric tie (e.g. equal mutual callers): put higher root first to preserve C3 tie-breaking.
     let f = if ca > cb_id {
         ca
     } else {
@@ -1335,7 +1238,6 @@ const fn eval_chain_pair(
     return MergeCand { gain: g_ab, first: f, second: s, sa: stamp[f as usize], sb: stamp[s as usize] };
 }
 
-// Total ext-TSP score of all edges with both endpoints inside ordered node list `seq`.
 const fn seq_ext_tsp_score(
     seq: &Vector<u32>,
     sz: &Vector<u64>,
@@ -1373,12 +1275,8 @@ const fn seq_ext_tsp_score(
     return score;
 }
 
-/// The order of the code sections of sizes `size` by the calls `cs` between them, using Newell & Pupyrev's
-/// ext-TSP chain clustering and splitting: execution runs are estimated first (`runs`), then a max-heap
-/// greedily merges chains by exact ext-TSP score gain across all cross-chain edges (tiered 4 KiB / 16 KiB /
-/// 64 KiB windows, backward calls discounted by 1/2), evaluating both orientations (`A + B` vs `B + A`) and
-/// interior chain splitting (`A[0..s] + B + A[s..]`) within `ORDER_CLUSTER` bytes and `ORDER_DENSITY` density
-/// ratio. Finally, clusters are ordered densest first with deterministic tie-breaking.
+/// Order code sections by call graph `cs` using Newell & Pupyrev's Ext-TSP chain clustering and
+/// interior splitting (tiered 4/16/64/256 KiB windows, 1/2 backward discount, deterministic ties).
 pub(package) fn order(size: &Vector<u64>, cs: &Vector<OrderCall>) Vector<u32> {
     let n = size.len();
     if n == 0 {
@@ -1396,7 +1294,6 @@ pub(package) fn order(size: &Vector<u64>, cs: &Vector<OrderCall>) Vector<u32> {
             scc_r[cid] = r[v];
         }
     }
-    // Incoming (`eo`, `ew`) and outgoing (`out_to`, `out_w`) CSR call graphs with edge weight `runs[from] * w`.
     let mut deg = Vector::<u32>::new();
     deg.resize_default(n + 1);
     let mut odeg = Vector::<u32>::new();
@@ -1447,8 +1344,6 @@ pub(package) fn order(size: &Vector<u64>, cs: &Vector<OrderCall>) Vector<u32> {
         out_to[p2] = c.to;
         out_w[p2] = w;
     }
-    // Chains: union-find forest (`up`), ordered list (`head`, `tail`, `next`), node count (`clen`),
-    // byte offset inside chain (`pos`), runs (`cw`), bytes (`cb`), and merge generation (`stamp`).
     let mut up = Vector::<u32>::with_capacity(n);
     let mut head = Vector::<u32>::with_capacity(n);
     let mut tail = Vector::<u32>::with_capacity(n);
@@ -1472,7 +1367,6 @@ pub(package) fn order(size: &Vector<u64>, cs: &Vector<OrderCall>) Vector<u32> {
         cw.push(r[v]);
         cb.push(bsz);
     }
-    // Seed max-heap with every unique adjacent pair `(u, v)` (`u < v`).
     let mut heap = Vector::<MergeCand>::with_capacity(m.min(n * 8) + 1);
     let mut seen = Vector::<u32>::new();
     seen.resize_default(n);
@@ -1539,7 +1433,6 @@ pub(package) fn order(size: &Vector<u64>, cs: &Vector<OrderCall>) Vector<u32> {
             }
         }
     }
-    // Scratch buffers for chain splitting and neighbor collection.
     let mut tmp_pos = Vector::<u64>::new();
     tmp_pos.resize_default(n);
     let mut tmp_mark = Vector::<u32>::new();
@@ -1549,7 +1442,6 @@ pub(package) fn order(size: &Vector<u64>, cs: &Vector<OrderCall>) Vector<u32> {
     let mut b_nodes = Vector::<u32>::new();
     let mut trial = Vector::<u32>::new();
     let mut nbrs = Vector::<u32>::new();
-    // Each pop either discards a stale candidate or merges two chains (`<= n - 1` merges total).
     let pop_limit = heap.len() + n * ETSP_NBR_CAP + 1;
     for _ in 0..pop_limit {
         if heap.len() == 0 {
@@ -1564,7 +1456,6 @@ pub(package) fn order(size: &Vector<u64>, cs: &Vector<OrderCall>) Vector<u32> {
         if !chains_compatible(cw[f as usize], cb[f as usize], cw[s as usize], cb[s as usize]) {
             continue;
         }
-        // Check whether interior chain splitting (`A[0..cut] + B + A[cut..]`) strictly improves total ext-TSP score.
         let mut did_split = false;
         let (big, sml) = if clen[f as usize] >= 2 && clen[f as usize] <= ETSP_SPLIT_BIG && clen[s as usize] <= ETSP_SPLIT_SMALL && cb[s as usize] <= ETSP_SPLIT_BYTES {
             (f, s)
@@ -1586,7 +1477,6 @@ pub(package) fn order(size: &Vector<u64>, cs: &Vector<OrderCall>) Vector<u32> {
                 b_nodes.push(y);
                 y = next[y as usize];
             }
-            // Baseline score of concatenation `f + s`.
             trial.truncate(0);
             if f == big {
                 trial.extend_copy(&a_nodes);
@@ -1624,7 +1514,6 @@ pub(package) fn order(size: &Vector<u64>, cs: &Vector<OrderCall>) Vector<u32> {
                 }
             }
             if best_cut != 0 {
-                // Splice `sml` into `big` after `a_nodes[best_cut - 1]`, keeping `f` as the union-find root.
                 let prev = a_nodes[best_cut - 1];
                 let after = a_nodes[best_cut];
                 next[prev as usize] = head[sml as usize];
@@ -1652,7 +1541,6 @@ pub(package) fn order(size: &Vector<u64>, cs: &Vector<OrderCall>) Vector<u32> {
         cb[f as usize] += cb[s as usize];
         clen[f as usize] += clen[s as usize];
         stamp[f as usize] += 1;
-        // Recompute exact byte offsets inside merged chain `f`.
         let mut off: u64 = 0;
         let mut x = head[f as usize];
         let mut steps: usize = 0;
@@ -1662,7 +1550,6 @@ pub(package) fn order(size: &Vector<u64>, cs: &Vector<OrderCall>) Vector<u32> {
             off += sz[x as usize];
             x = next[x as usize];
         }
-        // Collect unique active neighbor chains of `f` (bounded to ETSP_NBR_CAP) and re-score.
         seen_tok += 1;
         seen[f as usize] = seen_tok;
         nbrs.truncate(0);
@@ -1732,7 +1619,6 @@ pub(package) fn order(size: &Vector<u64>, cs: &Vector<OrderCall>) Vector<u32> {
     }
     roots.as_mut_slice().sort_stable_by(
         |x: &u32, y: &u32| {
-            // Density by cross products: runs below 2^62, bytes below 2^32 a cluster's past ORDER_CLUSTER.
             let dx = cw[(*x) as usize] as u128 * cb[(*y) as usize];
             let dy = cw[(*y) as usize] as u128 * cb[(*x) as usize];
             if dx > dy {
@@ -1748,7 +1634,6 @@ pub(package) fn order(size: &Vector<u64>, cs: &Vector<OrderCall>) Vector<u32> {
     let mut out = Vector::<u32>::with_capacity(n);
     for i in 0..roots.len() {
         let mut v = head[roots[i] as usize];
-        // Each step passes one section of the cluster: at most n steps in all.
         while v != ob::NONE32 {
             out.push(v);
             v = next[v as usize];
@@ -1757,10 +1642,8 @@ pub(package) fn order(size: &Vector<u64>, cs: &Vector<OrderCall>) Vector<u32> {
     return out;
 }
 
-// The root of section `v`'s cluster in `order`'s forest `up`, the path to it shortened.
 const fn order_root(up: &mut Vector<u32>, v: u32) u32 {
     let mut r = v;
-    // Each step climbs one level: at most the forest's height.
     while up[r as usize] != r {
         r = up[r as usize];
     }
@@ -1773,12 +1656,7 @@ const fn order_root(up: &mut Vector<u32>, v: u32) u32 {
     return r;
 }
 
-// How often each of the `n` sections runs, in `ob::CALL_UNIT`s, from the calls `cs`: once, plus for each
-// call into it the caller's runs by the call's weight, the callers first. The sections that call each other
-// in a cycle (a strongly connected component, Tarjan's) are counted together: the calls between them bring
-// nothing. At most ORDER_RUNS_MAX.
 fn runs(n: usize, cs: &Vector<OrderCall>, comp_out: &mut Vector<u32>) Vector<u64> {
-    // The calls by caller and by callee.
     let mut of = Vector::<u32>::new();
     of.resize_default(n + 1);
     let mut inf = Vector::<u32>::new();
@@ -1804,8 +1682,6 @@ fn runs(n: usize, cs: &Vector<OrderCall>, comp_out: &mut Vector<u32>) Vector<u64
         ins[fi[c.to as usize] as usize] = k as u32;
         fi[c.to as usize] += 1;
     }
-    // Tarjan's components without recursion: `comp` per section, `done` the sections as their components
-    // complete (callees' first).
     let mut index = Vector::<u32>::with_capacity(n);
     let mut comp = Vector::<u32>::with_capacity(n);
     for _ in 0..n {
@@ -1831,7 +1707,6 @@ fn runs(n: usize, cs: &Vector<OrderCall>, comp_out: &mut Vector<u32>) Vector<u64
         stk.push(s as u32);
         on[s] = true;
         frames.push((s as u32, of[s]));
-        // Each step passes one call or completes one section: at most n + cs.len() steps per root.
         while frames.len() != 0 {
             let top = frames.len() - 1;
             let (v, e) = frames[top];
@@ -1852,7 +1727,6 @@ fn runs(n: usize, cs: &Vector<OrderCall>, comp_out: &mut Vector<u32>) Vector<u64
             }
             let _ = frames.pop();
             if low[v as usize] == index[v as usize] {
-                // Each step pops one section of the component.
                 loop {
                     let x = stk.pop().unwrap();
                     on[x as usize] = false;
@@ -1870,13 +1744,11 @@ fn runs(n: usize, cs: &Vector<OrderCall>, comp_out: &mut Vector<u32>) Vector<u64
             }
         }
     }
-    // The components in reverse: every caller outside a section's component is counted before it.
     let mut r = Vector::<u64>::with_capacity(n);
     for _ in 0..n {
         r.push(ob::CALL_UNIT);
     }
     let mut i = done.len();
-    // Each step counts one section.
     while i != 0 {
         i -= 1;
         let v = done[i] as usize;
@@ -1915,6 +1787,8 @@ struct RelCtx<L, R> {
 }
 
 fn rel_chunk_run<L, R>(ctx: *mut void, c: usize) {
+    // Safety: `run_relocs` keeps `RelCtx`, `l`, `b`, and `chunks` alive across all workers; each
+    // chunk `c` exclusively owns `chunks[c]` and writes disjoint output byte ranges in `x.img`.
     let x = unsafe &*(ctx as *const RelCtx<L, R>);
     let ch = unsafe &mut *(x.chunks + c);
     let b = unsafe Slice::<u8> { ptr: x.b, len: x.blen };
@@ -1926,8 +1800,8 @@ fn rel_chunk_run<L, R>(ctx: *mut void, c: usize) {
     }
 }
 
-/// Apply per-section relocation callback `f` across `0..n` in parallel chunks weighted by `weight`,
-/// merging per-chunk outputs into `out` in section order. Fails on the first chunk error in section order.
+/// Copy and relocate sections `0..n` in parallel across `SEC_CHUNKS` weight-balanced chunks,
+/// merging per-chunk outputs into `out` in deterministic section order and failing on the first error.
 pub(package) fn run_relocs<L, R: Copy>(
     l: &L,
     b: []u8,
@@ -1974,15 +1848,13 @@ pub(package) fn run_relocs<L, R: Copy>(
     return true;
 }
 
-/// Format-specific hooks for identical code folding (`run_fold`).
 pub(package) interface FoldHost {
-    /// Emit relocations of shared candidate `s` into `rs`, using 1-based candidate index `ci`.
     fn fold_rels(self: &mut Self, b: []u8, s: u32, ci: &Vector<u32>, rs: &mut Vector<FoldRel>);
-    /// Fold item `from` into canonical item `into`.
     fn fold_apply(self: &mut Self, from: u32, into: u32);
 }
 
-/// Run safe identical code folding over candidate `all` (each `r0` its item index in `0..n`).
+/// Run two-stage safe ICF over candidates `all` (each `r0` carries its item index in `0..n`):
+/// parallel byte hashing filters to hash-colliding candidates before extracting relocations and refining.
 pub(package) fn run_fold<H: FoldHost>(h: &mut H, all: &mut Vector<FoldPart>, b: []u8, n: usize, jobs: u32) {
     if all.len() < 2 {
         return;
@@ -2031,14 +1903,10 @@ pub(package) fn run_fold<H: FoldHost>(h: &mut H, all: &mut Vector<FoldPart>, b: 
     }
 }
 
-// ---- shared global symbol table -------------------------------------------------------------------------
-
-/// A linker's global symbol entry, default-initialized for a name id.
 pub(package) interface LinkGlobal: Copy {
     fn blank(id: u32) Self;
 }
 
-/// Shared interned global symbol table: name pool, name-id -> 1-based global map, and global entries.
 pub(package) struct SymTab<G: LinkGlobal> {
     pub(package) names: nm::Names,
     pub(package) glob: Vector<u32>,
@@ -2054,7 +1922,6 @@ extend<G: LinkGlobal> SymTab<G> {
         };
     }
 
-    /// Global index for interned name `id`, creating an undefined entry when new.
     pub(package) fn get(self: &mut Self, id: u32) u32 {
         if self.glob.len() <= id as usize {
             self.glob.resize_default(id as usize + 1);
@@ -2066,13 +1933,11 @@ extend<G: LinkGlobal> SymTab<G> {
         return self.glob[id as usize] - 1;
     }
 
-    /// Intern `s` and return its global index.
     pub(package) fn intern(self: &mut Self, s: str) u32 {
         let id = self.names.intern(s);
         return self.get(id);
     }
 
-    /// Global index of `s` when already present, else NONE.
     pub(package) const fn find(self: &Self, s: str) u32 {
         let id = self.names.find(s);
         if id < 0 || id as usize >= self.glob.len() || self.glob[id as usize] == 0 {
@@ -2090,7 +1955,6 @@ extend<G: LinkGlobal> SymTab<G> {
     }
 }
 
-/// Resolution outcome for an incoming definition against an existing global of `kind`.
 pub(package) const fn check_def(kind: u8, inc_weak: bool, prev_weak: bool) u8 {
     if kind != G_DEF {
         return DEF_TAKE;
@@ -2101,15 +1965,11 @@ pub(package) const fn check_def(kind: u8, inc_weak: bool, prev_weak: bool) u8 {
     return ast::pick(prev_weak, DEF_TAKE, DEF_DUP);
 }
 
-/// Record a duplicate symbol diagnostic in `err` and return false.
 pub(package) fn dup_err(err: &mut String, name: str, prev: str, cur: str) bool {
     err.format_into("duplicate symbol '{}' in '{}' and '{}'", name, prev, cur);
     return false;
 }
 
-// ---- shared section garbage collection ------------------------------------------------------------------
-
-/// Reachability worklist and safe-ICF address-taken flags shared by all linkers.
 pub(package) struct Gc {
     pub(package) live: Vector<bool>,
     pub(package) work: Vector<u32>,
@@ -2146,15 +2006,11 @@ extend Gc {
     }
 }
 
-/// Format-specific hooks for reachability garbage collection (`run_gc`).
 pub(package) interface GcHost {
-    /// Scan live item `s`, marking targets live and non-call targets taken.
     fn gc_visit(self: &mut Self, b: []u8, s: u32, gc: &mut Gc);
-    /// Format-specific side edges (`SHF_LINK_ORDER`, `.eh_frame`, COMDAT assoc); false if none.
     fn gc_extra(self: &mut Self, b: []u8, gc: &mut Gc) bool;
 }
 
-/// Drain `gc.work` to a fixed point via `h`.
 pub(package) fn run_gc<H: GcHost>(h: &mut H, b: []u8, gc: &mut Gc) {
     loop {
         while let Some(s) = gc.work.pop() {
@@ -2166,10 +2022,6 @@ pub(package) fn run_gc<H: GcHost>(h: &mut H, b: []u8, gc: &mut Gc) {
     }
 }
 
-// ---- Relocation bit-packing, range, and alignment proofs ----
-
-// `fits(v, bits)`: for every linker relocation width (16, 21, 28, 32), `v` fits in a signed `bits`-bit
-// two's-complement field iff truncating and sign-extending from `bits` bits recovers `v`.
 lemma fits_sext_holds(v: i64, bits: u32)
     requires bits == 16 || bits == 21 || bits == 28 || bits == 32
     ensures fits(v, bits) == (v << (64 - bits) as i64 >> (64 - bits) as i64 == v)
@@ -2177,24 +2029,18 @@ lemma fits_sext_holds(v: i64, bits: u32)
     if bits == 16 {} else if bits == 21 {} else if bits == 28 {} else {}
 }
 
-// `a64_branch26`: preserves opcode bits [31:26] and encodes a 4-byte aligned displacement in ±128 MiB
-// (`fits(delta, 28)`) so the processor's sign-extended 26-bit word offset * 4 recovers `delta`.
 lemma a64_branch26_holds(insn: u32, delta: i64)
     requires fits(delta, 28) && (delta & 3) == 0
     ensures (a64_branch26(insn, delta) & 0xFC000000) == (insn & 0xFC000000)
     ensures (a64_branch26(insn, delta) & 0x3FFFFFF) as i64 << 38 >> 38 << 2 == delta
 {}
 
-// `a64_adrp`: preserves opcode and Rd (`0x9F00001F`), splits a 21-bit signed delta into `immlo` [30:29] and
-// `immhi` [23:5], and sign-extension of `immhi:immlo` recovers `delta`.
 lemma a64_adrp_holds(insn: u32, delta: i64)
     requires fits(delta, 21)
     ensures (a64_adrp(insn, delta) & 0x9F00001F) == (insn & 0x9F00001F)
     ensures ((a64_adrp(insn, delta) >> 5 & 0x7FFFF) << 2 | a64_adrp(insn, delta) >> 29 & 3) as i64 << 43 >> 43 == delta
 {}
 
-// `a64_lo12`: preserves opcode and registers (`0xFFC003FF`), packs `(target & 0xFFF) >> sh` into [21:10]
-// without overflow, and when `target` is aligned to `1 << sh`, shifting back recovers `target & 0xFFF`.
 lemma a64_lo12_holds(insn: u32, target: u64, sh: u32)
     requires sh <= 4
     ensures (a64_lo12(insn, target, sh) & 0xFFC003FF) == (insn & 0xFFC003FF)
@@ -2203,9 +2049,6 @@ lemma a64_lo12_holds(insn: u32, target: u64, sh: u32)
     if sh == 0 {} else if sh == 1 {} else if sh == 2 {} else if sh == 3 {} else {}
 }
 
-// `a64_page_delta` + `a64_adrp` + `a64_lo12`: the ADRP page base plus the scaled LO12 offset reconstructs
-// the exact target address `target` whenever the page delta fits in 21 signed bits and `target` is aligned
-// to `1 << sh`.
 lemma a64_adrp_lo12_reconstructs(insn_hi: u32, insn_lo: u32, target: u64, pc: u64, sh: u32)
     requires sh <= 4 && ((target & 0xFFF) as u32 & (1u32 << sh) - 1) == 0
     requires fits(a64_page_delta(target, pc), 21)
@@ -2222,13 +2065,11 @@ lemma a64_adrp_lo12_reconstructs(insn_hi: u32, insn_lo: u32, target: u64, pc: u6
     assert (pc & ~0xFFFu64).wrapping_add((d << 12) as u64) == (target & ~0xFFFu64) by {};
 }
 
-// `align_up` is idempotent on multiples of `2^k`.
 lemma align_up_idempotent(v: u64, k: u32)
     requires k < 64 && v <= 0xFFFFFFFFFFFFFFFF - (1u64 << k) && (v & (1u64 << k) - 1) == 0
     ensures align_up(v, 1u64 << k) == v
 {}
 
-// `uleb_len`: exact byte-length bounds for 1-byte (`< 128`) and 2-byte (`128..16383`) unsigned LEB128.
 lemma uleb_len_holds(v: u64)
     ensures v >= 128 || v >> 7 == 0
     ensures v < 128 || v >= 16384 || v >> 7 != 0 && v >> 14 == 0

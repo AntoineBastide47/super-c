@@ -1,36 +1,36 @@
-// A binary max-heap priority queue over a Vector, and `Reverse`, which turns it into a min-heap. Import
-// with `import std::collections::heap;`.
-//
-// `BinaryHeap<T: Ord, A = Global>` keeps its elements in one contiguous buffer through allocator `A` in
-// heap order (every element not less than its children), with the shared heap operations of std/slice.spc.
-// The largest element is the top. Another order is a wrapper type with its own `Ord` (`Reverse<T>` for
-// the smallest first), as C++ `priority_queue` takes a comparator.
-//
-// Complexity (C++ [priority.queue] and the heap algorithms of [alg.heap.operations]): push is O(log n)
-// comparisons (amortized O(1) element moves for the buffer growth), pop and a `peek_mut` change are
-// O(log n), peek is O(1), `from` a Vector or slice is O(n) (Floyd's heap construction), and
-// `into_sorted_vector` is O(n log n). Iteration (`iter`, `drain`) is in buffer order, not priority order.
-//
-// Invalidation: push, pop, append, retain and clear end every borrow of the heap (the borrow checker
-// enforces it); `peek_mut` holds the heap mutably until its guard drops, then restores the order.
-// Allocation: one buffer, grown geometrically, none per element. Thread safety: no internal
-// synchronization; a heap is Send / Sync when its elements and allocator are.
-
+// Binary max-heap priority queue (`BinaryHeap<T, A = Global>`) and ordering inverter (`Reverse<T>`).
+// Backed by a contiguous `Vector<T, A>` maintained in max-heap order via `std/slice.spc` heap
+// operations. `peek` is O(1); `push`, `pop`, and `PeekMut` updates are O(log n); `from_vector` is
+// O(n) Floyd heapification; `iter` yields elements in arbitrary buffer order.
 import std::spec::seq as *;
 
-/// A max-heap of T through allocator A.
+/// Priority queue implemented as a binary max-heap over a contiguous [`Vector`].
+///
+/// Complexity: `peek` is O(1); `push` and `pop` are O(log n); `from_vector` is O(n).
+///
+/// ```superc
+/// # import std::collections::heap as *;
+/// # fn main() i32 {
+/// let mut h = BinaryHeap::<i32>::new();
+/// h.push(3);
+/// h.push(10);
+/// h.push(5);
+/// assert(h.pop() == Some(10));
+/// assert(h.pop() == Some(5));
+/// # return 0;
+/// # }
+/// ```
 pub struct BinaryHeap<T, A: Allocator = Global> {
     data: Vector<T, A>,
 }
 
-/// `T` in the reverse order: a `BinaryHeap<Reverse<T>>` pops the smallest element first.
+/// Wrapper that reverses [`Ord`] ordering, turning [`BinaryHeap`] into a min-heap.
 @derive(Clone, Format, Default)
 pub struct Reverse<T> {
-    pub v: T,
+    pub v: T, /// wrapped value compared in reverse order
 }
 
 extend<T: Hash> Reverse<T> as Hash {
-    /// The value's.
     spec fn hash_chunks(self: &Reverse<T>) Seq<Seq<u8>> {
         return self.v.hash_chunks();
     }
@@ -45,7 +45,6 @@ extend<T: Hash> Reverse<T> as Hash {
 }
 
 extend<T: Eq> Reverse<T> as Eq {
-    /// Equivalent values.
     spec fn equiv(self: &Reverse<T>, other: &Reverse<T>) bool {
         return T::equiv(&self.v, &other.v);
     }
@@ -68,7 +67,6 @@ extend<T: Eq> Reverse<T> as Eq {
 }
 
 extend<T: Ord> Reverse<T> as Ord {
-    /// The values' order reversed.
     spec fn less(self: &Reverse<T>, other: &Reverse<T>) bool {
         return T::less(&other.v, &self.v);
     }
@@ -102,7 +100,7 @@ extend<T: Ord> Reverse<T> as Ord {
     }
 }
 
-/// A writable borrow of a heap's top (`BinaryHeap::peek_mut`); dropping it restores the heap order.
+/// Mutable guard to the top element of a [`BinaryHeap`]; restores heap order on drop.
 pub struct PeekMut<'a, T, A: Allocator> {
     heap: &'a mut BinaryHeap<T, A>,
 }
@@ -146,19 +144,21 @@ lemma seq_heap_clone<T: Ord>(a: Seq<T>, b: Seq<T>)
 }
 
 extend<T: Ord, A: Allocator> BinaryHeap<T, A> {
-    /// The elements in heap order.
+    /// Ghost sequence view of the underlying heap buffer.
     pub spec fn view(self: &BinaryHeap<T, A>) Seq<T> {
         return self.data.view();
     }
 
-    /// An empty heap through `alloc`; no allocation until the first push.
+    /// Create an empty heap backed by allocator `alloc`.
     pub const fn new_in(alloc: A) BinaryHeap<T, A>
         ensures |r| r.view().len() == 0 && seq_heap(r.view())
     {
         return BinaryHeap::<T, A> { data: Vector::<T, A>::new_in(alloc) };
     }
 
-    /// An empty heap with room for `cap` elements through `alloc`.
+    /// Create an empty heap with space for at least `cap` elements in allocator `alloc`.
+    ///
+    /// Panics: `cap` exceeds the maximum [`Vector`] length or allocation fails.
     pub fn with_capacity_in(alloc: A, cap: usize) BinaryHeap<T, A>
         panics if cap as int > Vector::<T, A>::max_len()
         ensures |r| r.view().len() == 0 && seq_heap(r.view())
@@ -166,7 +166,9 @@ extend<T: Ord, A: Allocator> BinaryHeap<T, A> {
         return BinaryHeap::<T, A> { data: Vector::<T, A>::with_capacity_in(alloc, cap) };
     }
 
-    /// The elements of `v` in heap order, built in place in O(n).
+    /// Build a max-heap in place from `v` using Floyd's linear-time heapification.
+    ///
+    /// Complexity: O(n).
     pub fn from_vector(v: Vector<T, A>) BinaryHeap<T, A>
         ensures |r| r.view().len() == old(v.view()).len() && seq_perm(r.view(), old(v.view())) && seq_heap(r.view())
         panics if true
@@ -176,26 +178,28 @@ extend<T: Ord, A: Allocator> BinaryHeap<T, A> {
         return BinaryHeap::<T, A> { data: data };
     }
 
-    /// Number of elements.
+    /// Return the number of elements in the heap.
     pub const fn len(self: &BinaryHeap<T, A>) usize
         ensures |r| r as int == self.view().len()
     {
         return self.data.len();
     }
 
-    /// True when the heap holds no element.
+    /// Return `true` when the heap contains no elements.
     pub const fn is_empty(self: &BinaryHeap<T, A>) bool
         ensures |r| r == (self.view().len() == 0)
     {
         return self.data.is_empty();
     }
 
-    /// Elements the buffer holds without growing.
+    /// Return the allocated element capacity without reallocating.
     pub const fn capacity(self: &BinaryHeap<T, A>) usize {
         return self.data.capacity();
     }
 
-    /// Room for `additional` more elements.
+    /// Reserve capacity for at least `additional` more elements.
+    ///
+    /// Panics: new capacity exceeds the maximum [`Vector`] length.
     pub fn reserve(self: &mut BinaryHeap<T, A>, additional: usize)
         panics if self.view().len() + additional as int > Vector::<T, A>::max_len()
         ensures self.view() == old(self.view())
@@ -203,7 +207,9 @@ extend<T: Ord, A: Allocator> BinaryHeap<T, A> {
         self.data.reserve(additional);
     }
 
-    /// Add `value`. O(log n).
+    /// Push `value` onto the heap and sift it up to restore max-heap order.
+    ///
+    /// Complexity: O(log n) comparisons; amortized O(1) buffer growth.
     pub fn push(self: &mut BinaryHeap<T, A>, value: T)
         panics if true
         ensures self.view().len() == old(self.view()).len() + 1
@@ -215,7 +221,9 @@ extend<T: Ord, A: Allocator> BinaryHeap<T, A> {
         self.data.as_mut_slice().push_heap();
     }
 
-    /// Remove and return the largest element, or `None` when empty. O(log n).
+    /// Remove and return the greatest element, or `None` if empty.
+    ///
+    /// Complexity: O(log n).
     pub fn pop(self: &mut BinaryHeap<T, A>) Option<T>
         panics if true
         ensures |r| r.is_some() == old(self.view()).len() > 0
@@ -239,7 +247,9 @@ extend<T: Ord, A: Allocator> BinaryHeap<T, A> {
         return res;
     }
 
-    /// The largest element, or `None` when empty. O(1).
+    /// Return a reference to the greatest element without removing it, or `None` if empty.
+    ///
+    /// Complexity: O(1).
     pub const fn peek(self: &BinaryHeap<T, A>) Option<&T>
         ensures |r| r.is_some() == self.view().len() > 0
         ensures |r| switch r {
@@ -253,8 +263,9 @@ extend<T: Ord, A: Allocator> BinaryHeap<T, A> {
         return Some(self.data.at(0));
     }
 
-    /// A writable borrow of the largest element, or `None` when empty; the order is restored when the
-    /// guard drops (O(log n)).
+    /// Return a [`PeekMut`] guard to mutate the greatest element; heap order restores on drop.
+    ///
+    /// Complexity: O(1) to acquire, O(log n) on drop.
     pub const fn peek_mut(self: &mut BinaryHeap<T, A>) Option<PeekMut<T, A>> {
         if self.data.is_empty() {
             return None;
@@ -262,7 +273,9 @@ extend<T: Ord, A: Allocator> BinaryHeap<T, A> {
         return Some(PeekMut::<T, A> { heap: self });
     }
 
-    /// Move every element of `other` in, leaving it empty. O(m log(n + m)).
+    /// Move all elements from `other` into `self`, leaving `other` empty.
+    ///
+    /// Complexity: O(other.len() * log(self.len() + other.len())).
     pub fn append(self: &mut BinaryHeap<T, A>, other: &mut BinaryHeap<T, A>)
         panics if true
         ensures other.view().len() == 0
@@ -279,7 +292,9 @@ extend<T: Ord, A: Allocator> BinaryHeap<T, A> {
         }
     }
 
-    /// Keep only the elements for which `keep` holds; the others are freed. O(n).
+    /// Keep only elements satisfying `keep`, then re-heapify in place.
+    ///
+    /// Complexity: O(n).
     pub fn retain<F: fn(&T) bool>(self: &mut BinaryHeap<T, A>, keep: F)
         panics if true
         ensures seq_heap(self.view())
@@ -288,28 +303,28 @@ extend<T: Ord, A: Allocator> BinaryHeap<T, A> {
         self.data.as_mut_slice().heapify();
     }
 
-    /// Free every element; the buffer is kept.
+    /// Drop all elements, retaining allocated capacity.
     pub fn clear(self: &mut BinaryHeap<T, A>)
         ensures self.view().len() == 0 && seq_heap(self.view())
     {
         self.data.clear();
     }
 
-    /// A borrowing iterator over the elements in buffer order.
+    /// Return an iterator over elements in arbitrary internal buffer order (not sorted order).
     pub const fn iter(self: &BinaryHeap<T, A>) VecIter<T>
         ensures |r| r.idx == 0 && r.stop == self.len()
     {
         return self.data.iter();
     }
 
-    /// The elements as a slice, in heap order.
+    /// View the underlying heap-ordered buffer as an immutable slice.
     pub const fn as_slice(self: &BinaryHeap<T, A>) []T
         ensures |r| r.view() == self.view()
     {
         return self.data.as_slice();
     }
 
-    /// The buffer, in heap order.
+    /// Consume the heap and return its underlying [`Vector`] in arbitrary heap order.
     pub fn into_vector(self: BinaryHeap<T, A>) Vector<T, A>
         ensures |r| r.view() == old(self.view())
     {
@@ -318,7 +333,9 @@ extend<T: Ord, A: Allocator> BinaryHeap<T, A> {
         };
     }
 
-    /// The elements in ascending order, sorted in place in O(n log n).
+    /// Consume the heap and return a [`Vector`] sorted in ascending order.
+    ///
+    /// Complexity: O(n log n).
     pub fn into_sorted_vector(self: BinaryHeap<T, A>) Vector<T, A>
         panics if true
         ensures |r| r.view().len() == old(self.view()).len() && seq_perm(r.view(), old(self.view())) && (seq_heap(
@@ -332,14 +349,16 @@ extend<T: Ord, A: Allocator> BinaryHeap<T, A> {
 }
 
 extend<T: Ord, A: Allocator + Default> BinaryHeap<T, A> {
-    /// An empty heap; no allocation until the first push.
+    /// Create an empty heap using the default allocator.
     pub const fn new() BinaryHeap<T, A>
         ensures |r| r.view().len() == 0 && seq_heap(r.view())
     {
         return BinaryHeap::<T, A> { data: Vector::<T, A>::new() };
     }
 
-    /// An empty heap with room for `cap` elements.
+    /// Create an empty heap with space for at least `cap` elements.
+    ///
+    /// Panics: `cap` exceeds the maximum [`Vector`] length.
     pub fn with_capacity(cap: usize) BinaryHeap<T, A>
         panics if cap as int > Vector::<T, A>::max_len()
         ensures |r| r.view().len() == 0 && seq_heap(r.view())
@@ -349,8 +368,7 @@ extend<T: Ord, A: Allocator + Default> BinaryHeap<T, A> {
 }
 
 extend<'a, T: Ord, A: Allocator> PeekMut<'a, T, A> {
-    /// Remove the top through the guard, returning it. The guard holds only a borrow, so forgetting it
-    /// leaks nothing; it skips the order restore, which `pop` already did.
+    /// Remove and return the guarded top element without running the drop sift-down twice.
     pub fn pop(self: PeekMut<'a, T, A>) T {
         let top = self.heap.pop().unwrap();
         forget(self);
@@ -391,7 +409,6 @@ extend<T: Ord + Clone, A: Allocator> BinaryHeap<T, A> as Clone {
 }
 
 extend<T: Ord + Format, A: Allocator> BinaryHeap<T, A> as Format {
-    /// `[e0, e1, ...]` in buffer order.
     pub fn fmt(self: &BinaryHeap<T, A>) String {
         return self.data.fmt();
     }
@@ -403,7 +420,6 @@ extend<T: Ord, A: Allocator + Default> BinaryHeap<T, A> as Default {
     }
 }
 
-// Build from a list of elements (cloned in, then heapified in O(n)).
 extend<T: Ord + Clone, A: Allocator + Default> BinaryHeap<T, A> as From<[]T> {
     pub fn from(value: []T) BinaryHeap<T, A> {
         let mut v = Vector::<T, A>::with_capacity(value.len);

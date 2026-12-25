@@ -1,8 +1,7 @@
-// Structured documentation IR (`DocSite`) built from a loaded `loader::Package` AST.
-// Walks active modules and declarations in deterministic sorted order, attaches `extend`
-// methods and interface conformances to their owning types, extracts contracts and `///`
-// docs via `doc::extract`, and builds an O(1) symbol index for intra-doc link resolution.
-
+// Documentation IR (`DocSite`) built from a loaded `loader::Package` AST.
+// Walks active modules and declarations in sorted order, attaches `extend` methods and interface
+// conformances to owning types, parses `///` docs via `doc::extract`, and indexes symbols for O(1)
+// intra-doc link resolution.
 import ast::ast as ast;
 import doc::extract as ext;
 import module::loader as loader;
@@ -17,7 +16,6 @@ pub(package) const ITEM_TYPE: u8 = 6;
 pub(package) const ITEM_CONST: u8 = 7;
 pub(package) const ITEM_STATIC: u8 = 8;
 
-/// Display name of an item kind (`"struct"`, `"fn"`, ...).
 pub(package) const fn item_kind_name(kind: u8) str<'static> {
     return if kind == ITEM_STRUCT {
         "struct"
@@ -42,7 +40,6 @@ pub(package) const fn item_kind_name(kind: u8) str<'static> {
     };
 }
 
-/// One documented field on a struct or union.
 pub(package) struct DocField {
     pub(package) name: String,
     pub(package) vis: String,
@@ -52,7 +49,6 @@ pub(package) struct DocField {
     pub(package) line: u32,
 }
 
-/// One documented variant on an enum.
 pub(package) struct DocVariant {
     pub(package) name: String,
     pub(package) payload: String,
@@ -62,7 +58,6 @@ pub(package) struct DocVariant {
     pub(package) line: u32,
 }
 
-/// One documented method (inherent `extend`, interface requirement/default, or conformance impl).
 pub(package) struct DocMethod {
     pub(package) name: String,
     pub(package) owner: String,
@@ -84,7 +79,6 @@ pub(package) struct DocMethod {
     pub(package) anchor: String,
 }
 
-/// One `extend Target as Interface` conformance attached to its owning type.
 pub(package) struct DocConformance {
     pub(package) target: String,
     pub(package) interface_name: String,
@@ -95,7 +89,6 @@ pub(package) struct DocConformance {
     pub(package) line: u32,
 }
 
-/// One documented top-level declaration in a module.
 pub(package) struct DocItem {
     pub(package) kind: u8,
     pub(package) name: String,
@@ -126,7 +119,6 @@ pub(package) struct DocItem {
     pub(package) anchor: String,
 }
 
-/// One documented module in the site.
 pub(package) struct DocModule {
     pub(package) path: String,
     pub(package) file: String,
@@ -137,7 +129,6 @@ pub(package) struct DocModule {
     pub(package) items: Vector<DocItem>,
 }
 
-/// One indexed symbol entry powering intra-doc link resolution and client-side search.
 pub(package) struct DocSymbolEntry {
     pub(package) qual_name: String,
     pub(package) short_name: String,
@@ -149,7 +140,6 @@ pub(package) struct DocSymbolEntry {
     pub(package) summary: String,
 }
 
-/// Complete documentation site IR ready for HTML, Markdown, and `llms.txt` rendering.
 pub(package) struct DocSite {
     pub(package) name: String,
     pub(package) modules: Vector<DocModule>,
@@ -168,7 +158,6 @@ struct PendingExtend {
     methods: Vector<DocMethod>,
 }
 
-/// Empty site shell used on load errors or empty inputs.
 pub(package) fn empty_site(site_name: str) DocSite {
     let nm = if site_name.len() != 0 {
         site_name
@@ -185,8 +174,6 @@ pub(package) fn empty_site(site_name: str) DocSite {
     };
 }
 
-/// Deterministic filename slug for a module path (`foo::bar` -> `foo-bar`).
-/// Hyphens cannot appear in Super-C identifiers, so `::` -> `-` is collision-free.
 pub(package) fn mod_slug(mod_path: str) String {
     if mod_path.len() == 0 {
         return String::from_str("root");
@@ -212,7 +199,6 @@ pub(package) fn mod_slug(mod_path: str) String {
     return out;
 }
 
-/// Relative HTML path for a module (`mod/<slug>.html`).
 pub(package) fn mod_page_path(mod_path: str) String {
     let sl = mod_slug(mod_path);
     let mut out = String::from_str("mod/");
@@ -565,7 +551,6 @@ fn extract_method(
     };
 }
 
-/// Extract the bare type name from a target type expression (`mod::Foo<T>` -> `Foo`).
 fn base_type_name(ty_text: str) String {
     let mut end = ty_text.len();
     for i in 0..ty_text.len() {
@@ -589,7 +574,6 @@ fn base_type_name(ty_text: str) String {
     return String::from_str(head.slice(start, head.len()));
 }
 
-/// Extract the optional module prefix from a target type (`a::b::Foo<T>` -> `a::b`, else `""`).
 fn type_mod_prefix(ty_text: str) String {
     let mut end = ty_text.len();
     for i in 0..ty_text.len() {
@@ -1162,7 +1146,6 @@ fn extract_one_module(m: &loader::Module, include_private: bool, pending: &mut V
                                 if !vis_visible(fd.vis, include_private) || fd.is_ghost() && !include_private {
                                     continue;
                                 }
-                                // Skip parser-synthesized `spec fn invariant` generated from struct `invariant` clauses.
                                 if fd.is_spec() && src.slice(in2.span.start as usize, src.len()).starts_with(
                                     "invariant",
                                 ) {
@@ -1199,8 +1182,6 @@ fn extract_one_module(m: &loader::Module, include_private: bool, pending: &mut V
         }
     }
 
-    // Avoid duplicating a top-of-file `///` item doc comment as the module header when no blank
-    // line or import separates them.
     if mod_doc.kind == ext::DOC_TRIPLE && first_item_doc_start == 0 && mod_doc.end <= first_item_doc_end {
         mod_doc = empty_doc();
     }
@@ -1262,7 +1243,6 @@ fn find_owner_item(site: &DocSite, ext_mod: str, target_raw: str, target_base: s
 }
 
 fn attach_extends(site: &mut DocSite, pending: &mut Vector<PendingExtend>) {
-    // Drain in reverse after reversing or iterate by index with replacement? Walk forward cleanly.
     let mut i: usize = 0;
     while i < pending.len() {
         let ext_mod = pending.at(i).mod_path.clone();
@@ -1291,7 +1271,6 @@ fn attach_extends(site: &mut DocSite, pending: &mut Vector<PendingExtend>) {
                 }
             }
         } else if !is_conf {
-            // Standalone methods on external or builtin types stay documented inside the extending module.
             let key = String::from_str(&ext_mod);
             if let Some(mi) = site.mod_index.get(&key) {
                 let target_mi = *mi;
@@ -1463,7 +1442,7 @@ fn build_symbol_index(site: &mut DocSite) {
     }
 }
 
-/// Build a deterministic `DocSite` from loaded package `p`.
+/// Build a deterministic `DocSite` from loaded package `p` (skipping synthetic `__*` modules).
 pub(package) fn build_site(p: &loader::Package, site_name: str, include_std: bool, include_private: bool) DocSite {
     let mut site = empty_site(site_name);
     let mut pending = Vector::<PendingExtend>::new();
@@ -1477,7 +1456,6 @@ pub(package) fn build_site(p: &loader::Package, site_name: str, include_std: boo
         if !wanted {
             continue;
         }
-        // Skip internal compiler build-constant synthetic module when documenting std.
         if m.path.as_str().starts_with("__") {
             continue;
         }
@@ -1540,8 +1518,8 @@ fn format_resolved_href(sym: &DocSymbolEntry, cur_mod: str) String {
     return out;
 }
 
-/// Resolve an intra-doc link target (`Name`, `Type::method`, `mod::Item`, `mod::Type::method`, or
-/// module name) relative to `cur_mod` (`""` for root `index.html`). Returns empty when unresolved.
+/// Resolve an intra-doc link target relative to `cur_mod` (`""` for root `index.html`).
+/// Returns empty when unresolved.
 pub(package) fn resolve_link(site: &DocSite, cur_mod: str, target: str) String {
     let mut t = target.trim();
     if t.ends_with("()") && t.len() > 2 {
@@ -1550,7 +1528,6 @@ pub(package) fn resolve_link(site: &DocSite, cur_mod: str, target: str) String {
     if t.len() == 0 {
         return String::new();
     }
-    // Strip optional `self::` or `package::` prefix.
     if t.starts_with("self::") {
         t = t.slice(6, t.len());
     } else if t.starts_with("package::") {

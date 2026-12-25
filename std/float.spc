@@ -1,57 +1,46 @@
-// Arbitrary-format IEEE-like binary floating point: `Float<E, F>` is one sign bit, `E` exponent bits and
-// `F` stored fraction bits, packed into a `UInt<{1 + E + F}>`. `E` and `F` describe the BIT ALLOCATION;
-// the semantics are fixed here to IEEE's: an all-zero exponent encodes zero and subnormals, an all-one
-// exponent encodes infinity and NaN, rounding is to nearest, ties to even. The aliases `f16`, `f128` and
-// `f256` name the standard formats the built-in `f32`/`f64` do not cover; `Float<8, 23>` and
-// `Float<11, 52>` are those two built-ins bit for bit, which is what the tests hold this file to.
-//
-// Arithmetic decodes to (sign, exponent, significand), operates with three extra low bits: guard,
-// round, and a STICKY bit that any shifted-out bit jams into, and re-encodes through one rounding in
-// `round_pack`. Three guard bits with jamming are sufficient for correctly rounded add, subtract,
-// multiply and divide; the differential tests against the hardware formats are the evidence.
-//
-// The third generic argument is the FAMILY: the meaning of the top exponent field. It defaults to
-// `IEEE`, so `Float<E, F>` reads as before; `Float<4, 3, FINITE_ONLY>` is the e4m3fn-style format with
-// no infinities, whose overflow saturates to max_finite and whose only special value is one NaN
-// encoding. The family is part of the type: two formats sharing E and F but not semantics never mix.
+// Software arbitrary-format binary floating point (`Float<E, F, FAMILY>`).
+// Packs 1 sign bit, `E` exponent bits (`2 <= E <= 30`), and `F` fraction bits into
+// `UInt<{1 + E + F}>` with round-to-nearest-even arithmetic. Supports standard `IEEE`
+// formats (`f16`, `bf16`, `f128`, `f256`, `f8e5m2`) and `FINITE_ONLY` (`f8e4m3fn`).
 
 import std::spec::seq as *;
 
-/// The semantic FAMILY of a format: what the top exponent field means. A single structured value rather
-/// than loose booleans, so invalid combinations cannot be spelled; `IEEE` and `FINITE_ONLY` are the
-/// canonical descriptors and the third generic argument takes one by NAME.
+/// Semantic family defining how the all-ones exponent field is interpreted.
 pub enum FloatFamily {
-    /// The IEEE meaning: an all-one exponent is infinity (zero fraction) or NaN (any other fraction).
+    /// Standard IEEE 754 semantics: all-ones exponent encodes infinity (zero fraction) or NaN.
     FF_IEEE,
-    /// No infinities (e4m3fn-style): the top exponent field holds ordinary values, except the single
-    /// all-ones-fraction encoding, which is NaN. Overflow saturates to max_finite; x/0 gives NaN.
+    /// Finite-only semantics (e.g. e4m3fn): no infinities, overflow saturates to `max_finite`, all-ones encoding is NaN.
     FF_FINITE_ONLY,
 }
 
-/// The FloatFamily with infinities and NaNs (IEEE 754 encoding).
+/// Standard IEEE 754 family descriptor with infinities and NaNs.
 pub const IEEE: FloatFamily = FF_IEEE;
-/// The FloatFamily whose all-ones exponent still encodes finite values (no inf/NaN; e.g. e4m3fn).
+/// Finite-only family descriptor without infinities (e.g. `f8e4m3fn`).
 pub const FINITE_ONLY: FloatFamily = FF_FINITE_ONLY;
 
-/// How a value classifies, from its encoding alone.
+/// Classification of a floating-point encoding.
 pub enum FpClass {
+    /// Positive or negative zero.
     FP_ZERO,
+    /// Non-zero value with all-zero exponent field.
     FP_SUBNORMAL,
+    /// Finite value with implicit leading significand bit.
     FP_NORMAL,
+    /// Positive or negative infinity.
     FP_INFINITE,
+    /// Not a number.
     FP_NAN,
 }
 
-/// A software float with E exponent bits, F fraction bits, and an implicit sign bit; arithmetic rounds
-/// to nearest even.
+/// Software binary floating-point value with `E` exponent bits and `F` fraction bits.
+///
+/// Arithmetic rounds to nearest even. `Eq`, `Ord`, and `Hash` use total-order encoding
+/// equality (for `Map`/`Set` keys); use [`Float::ieee_eq`] and [`Float::ieee_lt`] for IEEE comparisons.
 pub struct Float<const E: usize, const F: usize, const FAMILY: FloatFamily = IEEE> {
     bits: UInt<{1 + E + F}>,
 }
 
-// The native binary128 fast path. Whether the C compiler building the emitted code has an IEEE
-// binary128 type is knowable only there: `sc_has_f128()` (a primitive of the C backend's runtime) folds
-// to a constant, so a `native()` branch keeps exactly one side. Compile time runs the limb code (the
-// interpreter answers 0): correctly rounded both ways, the same bits.
+// Native binary128 fast path; `sc_has_f128()` folds to 0 in CTFE so limb code runs at compile time.
 extern "C" {
     fn sc_has_f128() i32;
     fn sc_f128_add(al: u64, ah: u64, bl: u64, bh: u64, rl: *mut u64, rh: *mut u64) void;
@@ -59,24 +48,19 @@ extern "C" {
     fn sc_f128_div(al: u64, ah: u64, bl: u64, bh: u64, rl: *mut u64, rh: *mut u64) void;
 }
 
-// The processor's binary16 conversions. Whether it has them is knowable only where the code is
-// generated: `sc_has_f16()` folds to a constant there (1 on arm64, and on x86-64 with F16C), so a `half()`
-// branch keeps exactly one side. Compile time takes the other (the interpreter answers 0): both convert
-// exactly or round to nearest even, the same bits.
+// Hardware binary16 conversions; `sc_has_f16()` folds to 0 in CTFE so limb code runs at compile time.
 extern "C" {
     fn sc_has_f16() i32;
     fn sc_f16_to_f32(h: u16) f32;
     fn sc_f32_to_f16(v: f32) u16;
 }
 
-// Exact 64-bit square of a 32-bit unsigned integer (never overflows `u64`).
 const fn sq32(x: u32) u64
     ensures |r| r == x as u64 * x as u64
 {
     return x as u64 * x as u64;
 }
 
-// Fast hardware-assisted initial estimate for `isqrt_u64`, clamped into `0..=u32::MAX`.
 const fn isqrt_u64_guess(head: u64) u32 {
     let mut s = (head as f64).sqrt() as u64;
     if s > 0xFFFFFFFF {
@@ -105,9 +89,6 @@ const fn isqrt_u64_guess(head: u64) u32 {
     return s as u32;
 }
 
-// Exact floor integer square root and remainder of a `u64`: `s^2 + *rem == head < (s + 1)^2`.
-// `isqrt_u64_guess` already lands on the exact root for every `u64`; the unreachable binary search
-// fallback discharges the exact-root postcondition without relying on 64-bit `f64.sqrt` bits.
 const fn isqrt_u64(head: u64, rem: &mut u64) u32
     ensures |s| sq32(s) <= head && *rem == head - sq32(s) && (s == u32::MAX || sq32(s + 1) > head)
 {
@@ -138,14 +119,7 @@ const fn isqrt_u64(head: u64, rem: &mut u64) u32
     return s;
 }
 
-// Integer square roots, for `sqrt`.
 extend<const W: usize> UInt<W> {
-    // The floor of the square root of `self`, its remainder self - r^2 stored through `rem`: the Karatsuba square
-    // root (Brent and Zimmermann, Modern Computer Arithmetic, Algorithm 1.12) in binary digits. The root and
-    // remainder of a come from those of a >> 2t, t = (bits of a - 1) / 4, by one division of a number twice
-    // t bits wide by twice that root: a quotient of t bits, where a Newton step would divide a by its root.
-    // a >> 2t has at most half a's bits and 2 more, so every level below the last runs in a type half as
-    // wide (`isqrt_levels`), and the value whole in 128 bits when it fits.
     fn isqrt_rem(self: &UInt<W>, rem: &mut UInt<W>) UInt<W> {
         if W <= 64 {
             let mut r: u64 = 0;
@@ -173,10 +147,6 @@ extend<const W: usize> UInt<W> {
         return x;
     }
 
-    // `isqrt_rem`'s levels in one width: ks[j] is the shift of level j + 1, the whole value being level 0,
-    // and each level halves the bits, so 64 levels cover any width. They end at 64 bits, whose root comes
-    // from `isqrt_u64`; the ones whose value fits 128 bits run in `UInt<128>`, the C compiler's native type
-    // where it has one.
     fn isqrt_levels(self: &UInt<W>, rem: &mut UInt<W>) UInt<W> {
         let mut ks: [usize; 64] = [0; 64];
         let mut levels: usize = 0;
@@ -231,10 +201,6 @@ extend<const W: usize> UInt<W> {
         return x;
     }
 
-    // One level of `isqrt_rem`: from root s (`self`) and remainder r of b >> 2t, those of b, whose bits
-    // below 2t are read from `low` (its higher bits are ignored). With b = a' 2^2t + a1 2^t + a0 and
-    // a' = s^2 + r: (q, u) = divmod(r 2^t + a1, 2s), and b - (s 2^t + q)^2 = u 2^t + a0 - q^2. Below zero,
-    // the root is one less: Theorem 1.6, for t below a quarter of b's bits, which keeps a' at least 2^2t.
     fn sqrt_step(self: &mut UInt<W>, r: &mut UInt<W>, low: &UInt<W>, t: usize) {
         let one = UInt::<W>::one();
         let mask = one.shl(t).wrapping_sub(&one);
@@ -248,7 +214,6 @@ extend<const W: usize> UInt<W> {
         let mut pos = u.shl(t).bit_or(&a0);
         let qq = q.wrapping_mul(&q);
         if pos < qq {
-            // r + 2s - 1 at the root found, s - 1: 2 (s - 1) + 1 at the root kept.
             ns = ns.wrapping_sub(&one);
             pos = pos.wrapping_add(&ns).wrapping_add(&ns).wrapping_add(&one);
             assert(!(pos < qq), "isqrt_rem: one correction settles the root");
@@ -259,13 +224,12 @@ extend<const W: usize> UInt<W> {
 }
 
 extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FAMILY> {
-    /// Format constants. `bias` fits an i64 because E is capped well below it: 2 <= E <= 30 keeps every
-    /// exponent computation in comfortable i64 range at any F.
+    /// Returns the total encoded bit width (`1 + E + F`).
     pub const fn bits() usize {
         return 1 + E + F;
     }
 
-    /// Significand bits including the implicit leading one: F + 1.
+    /// Returns the significand precision including the implicit leading bit (`F + 1`).
     pub const fn precision() usize {
         return F + 1;
     }
@@ -279,7 +243,6 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
 
     const fn emax() i64 {
         if FAMILY == FloatFamily::FF_FINITE_ONLY {
-            // The top field is an ordinary exponent here.
             return Float::<E, F, FAMILY>::bias() + 1;
         }
         return Float::<E, F, FAMILY>::bias();
@@ -293,37 +256,28 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
         return (1u64 << E as u64) - 1;
     }
 
-    /// The encoding bits.
+    /// Returns the raw packed bit encoding as `UInt<{1 + E + F}>`.
     pub const fn to_raw(self: &Float<E, F, FAMILY>) UInt<{1 + E + F}> {
         return self.bits;
     }
 
-    /// A float from its encoding bits.
+    /// Constructs a `Float` directly from its raw bit encoding.
     pub const fn from_raw(b: UInt<{1 + E + F}>) Float<E, F, FAMILY> {
         return Float::<E, F, FAMILY> { bits: b };
     }
 
-    // Whether this format is IEEE binary128 and the C compiler has that type: add, multiply and divide
-    // then run natively.
     fn native() bool {
         return E == 15 && F == 112 && FAMILY == FloatFamily::FF_IEEE && unsafe sc_has_f128() != 0;
     }
 
-    // Whether this format's sum, difference, product, quotient and square root compute in f32, rounded
-    // once more to it: an IEEE format whose values and exact results lie inside f32's normal range or past
-    // its largest value (an exponent field of at most 7 bits), and whose F + 1 significand bits are at most
-    // half of f32's 24 less 2, so the second rounding gives the correctly rounded result (Figueroa 1995):
-    // f16 and the 8-bit IEEE formats.
     const fn by_f32() bool {
         return FAMILY == FloatFamily::FF_IEEE && E <= 7 && 2 * F + 4 <= 24;
     }
 
-    // Whether this format is IEEE binary16 and the processor converts it (`sc_has_f16`).
     const fn half() bool {
         return E == 5 && F == 10 && FAMILY == FloatFamily::FF_IEEE && unsafe sc_has_f16() != 0;
     }
 
-    // This value in f32, exactly (a `by_f32` format): the processor's conversion where it has one.
     fn in_f32(self: &Float<E, F, FAMILY>) f32 {
         if Float::<E, F, FAMILY>::half() {
             return unsafe sc_f16_to_f32(self.bits.to_u64() as u16);
@@ -331,9 +285,6 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
         return f32_from_bits(self.widen_f32_bits());
     }
 
-    // `v` rounded to this format (a `by_f32` one); a NaN as `nan()`, the limb code's NaN. For binary16 the
-    // NaN test reads the rounded encoding, so `v` feeds the conversion alone and an arm64 processor with
-    // FEAT_FP16 computes the operation in binary16 (`target::a64gen`'s `half_forms`).
     fn of_f32(v: f32) Float<E, F, FAMILY> {
         if Float::<E, F, FAMILY>::half() {
             let h = unsafe sc_f32_to_f16(v);
@@ -350,8 +301,6 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
         return Float::<E, F, FAMILY>::from_f32(v);
     }
 
-    // Operation `op` (0 add, 1 multiply, 2 divide) on two binary128 values by the native type; a NaN
-    // result as `nan()`, the limb code's NaN.
     fn native_op(self: &Float<E, F, FAMILY>, other: &Float<E, F, FAMILY>, op: u32) Float<E, F, FAMILY> {
         let al = self.bits.limb(0);
         let ah = self.bits.limb(1);
@@ -380,13 +329,10 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
         return self.bits.bit(E + F);
     }
 
-    // The biased exponent field. E <= 30, so it always fits a u64: extracted by shifting the field's
-    // bottom to bit 0, where to_u64 reads it whatever the total width is.
     const fn exp_field(self: &Float<E, F, FAMILY>) u64 {
         return self.bits.shr(F).to_u64() & Float::<E, F, FAMILY>::exp_field_max();
     }
 
-    // The stored fraction: the low F bits.
     const fn frac_field(self: &Float<E, F, FAMILY>) UInt<{1 + E + F}> {
         let m = UInt::<{1 + E + F}>::max().shr(1 + E);
         return self.bits.bit_and(&m);
@@ -401,24 +347,26 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
         return Float::<E, F, FAMILY> { bits: b };
     }
 
-    /// +0.0.
+    /// Returns positive zero (`+0.0`).
     pub const fn zero() Float<E, F, FAMILY> {
         return Float::<E, F, FAMILY> { bits: UInt::<{1 + E + F}>::zero() };
     }
 
-    /// -0.0.
+    /// Returns negative zero (`-0.0`).
     pub const fn neg_zero() Float<E, F, FAMILY> {
         let z = UInt::<{1 + E + F}>::zero();
         return Float::<E, F, FAMILY>::pack(true, 0, &z);
     }
 
-    /// 1.0.
+    /// Returns `1.0`.
     pub const fn one() Float<E, F, FAMILY> {
         let z = UInt::<{1 + E + F}>::zero();
         return Float::<E, F, FAMILY>::pack(false, Float::<E, F, FAMILY>::bias() as u64, &z);
     }
 
-    /// +inf, or -inf when `negative`. Panics: FINITE_ONLY family, which has no infinity.
+    /// Returns `+inf` (or `-inf` when `negative` is `true`).
+    ///
+    /// Panics: for `FINITE_ONLY` formats, which have no infinity encoding.
     pub const fn infinity(negative: bool) Float<E, F, FAMILY> {
         if FAMILY == FloatFamily::FF_FINITE_ONLY {
             panic("a FINITE_ONLY float format has no infinity");
@@ -427,8 +375,7 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
         return Float::<E, F, FAMILY>::pack(negative, Float::<E, F, FAMILY>::exp_field_max(), &z);
     }
 
-    /// The canonical quiet NaN. IEEE: exponent all ones, fraction MSB set. Finite-only: the single
-    /// all-ones encoding. Operations produce this one; payloads of incoming NaNs are not propagated.
+    /// Returns the canonical quiet NaN (all-ones encoding for `FINITE_ONLY`).
     pub const fn nan() Float<E, F, FAMILY> {
         if FAMILY == FloatFamily::FF_FINITE_ONLY {
             let fr = UInt::<{1 + E + F}>::max().shr(1 + E);
@@ -438,8 +385,7 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
         return Float::<E, F, FAMILY>::pack(false, Float::<E, F, FAMILY>::exp_field_max(), &q);
     }
 
-    /// The largest finite value. IEEE: top ordinary exponent, fraction all ones. Finite-only: the top
-    /// exponent with the fraction one below the NaN encoding.
+    /// Returns the largest finite value with the requested sign.
     pub fn max_finite(negative: bool) Float<E, F, FAMILY> {
         if FAMILY == FloatFamily::FF_FINITE_ONLY {
             let one = UInt::<{1 + E + F}>::one();
@@ -450,7 +396,6 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
         return Float::<E, F, FAMILY>::pack(negative, Float::<E, F, FAMILY>::exp_field_max() - 1, &fr);
     }
 
-    // What overflow produces: the family's answer; infinity, or saturation at the largest finite.
     fn overflow_result(negative: bool) Float<E, F, FAMILY> {
         if FAMILY == FloatFamily::FF_FINITE_ONLY {
             return Float::<E, F, FAMILY>::max_finite(negative);
@@ -458,13 +403,13 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
         return Float::<E, F, FAMILY>::infinity(negative);
     }
 
-    /// The smallest positive value: the least subnormal.
+    /// Returns the smallest positive non-zero value (least positive subnormal).
     pub const fn min_positive() Float<E, F, FAMILY> {
         let fr = UInt::<{1 + E + F}>::one();
         return Float::<E, F, FAMILY>::pack(false, 0, &fr);
     }
 
-    /// The IEEE class: zero, subnormal, normal, infinite, or NaN.
+    /// Classifies `self` into its [`FpClass`] from its bit encoding.
     pub const fn classify(self: &Float<E, F, FAMILY>) FpClass {
         let eb = self.exp_field();
         let fz = self.frac_field().is_zero();
@@ -489,55 +434,49 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
         return FP_NORMAL;
     }
 
-    /// True for any NaN; for FINITE_ONLY, the family's single NaN encoding.
+    /// Returns `true` if `self` encodes NaN.
     pub const fn is_nan(self: &Float<E, F, FAMILY>) bool {
         if FAMILY == FloatFamily::FF_FINITE_ONLY {
-            // The single NaN encoding: top exponent AND all-ones fraction.
             let fm = UInt::<{1 + E + F}>::max().shr(1 + E);
             return self.exp_field() == Float::<E, F, FAMILY>::exp_field_max() && self.frac_field() == fm;
         }
         return self.exp_field() == Float::<E, F, FAMILY>::exp_field_max() && !self.frac_field().is_zero();
     }
 
-    /// True for +inf or -inf (never for FINITE_ONLY).
+    /// Returns `true` if `self` encodes `+inf` or `-inf` (always `false` for `FINITE_ONLY`).
     pub const fn is_infinite(self: &Float<E, F, FAMILY>) bool {
         if FAMILY == FloatFamily::FF_FINITE_ONLY {
-            // The family has no infinities.
             return false;
         }
         return self.exp_field() == Float::<E, F, FAMILY>::exp_field_max() && self.frac_field().is_zero();
     }
 
-    /// True for +0.0 or -0.0.
+    /// Returns `true` if `self` is `+0.0` or `-0.0`.
     pub const fn is_zero(self: &Float<E, F, FAMILY>) bool {
         return self.exp_field() == 0 && self.frac_field().is_zero();
     }
 
-    /// True when neither NaN nor infinite.
+    /// Returns `true` if `self` is neither NaN nor infinite.
     pub const fn is_finite(self: &Float<E, F, FAMILY>) bool {
         return !self.is_nan() && !self.is_infinite();
     }
 
-    /// True when the sign bit is set.
+    /// Returns `true` if the sign bit is set (including `-0.0` and negative NaN).
     pub const fn is_negative(self: &Float<E, F, FAMILY>) bool {
         return self.sign();
     }
 
-    /// The value with its sign flipped.
+    /// Returns `self` with its sign bit flipped.
     pub const fn neg(self: &Float<E, F, FAMILY>) Float<E, F, FAMILY> {
         let s = UInt::<{1 + E + F}>::one().shl(E + F);
         return Float::<E, F, FAMILY> { bits: self.bits.bit_xor(&s) };
     }
 
-    /// The value with its sign cleared.
+    /// Returns `self` with its sign bit cleared.
     pub const fn abs(self: &Float<E, F, FAMILY>) Float<E, F, FAMILY> {
         let m = UInt::<{1 + E + F}>::max().shr(1);
         return Float::<E, F, FAMILY> { bits: self.bits.bit_and(&m) };
     }
-
-    // A finite nonzero value becomes (exp, sig3): sig3 holds the F+1 significand bits at position 3;
-    // guard, round and sticky below them, all zero here: with the MSB at bit F+3, subnormals
-    // normalized into the same shape. The value is sig3 * 2^(exp - F - 3).
 
     const fn decode_sig3(self: &Float<E, F, FAMILY>, exp_out: &mut i64) UInt<{F + 8}> {
         let eb = self.exp_field();
@@ -549,7 +488,6 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
             i = i + 1;
         }
         if unlikely(eb == 0) {
-            // Subnormal: value = frac * 2^(emin - F). Normalize so the MSB sits at F, adjusting exp.
             let mut e = Float::<E, F, FAMILY>::emin();
             let sh = F + 1 - sig.bit_length();
             sig = sig.shl(sh);
@@ -563,10 +501,6 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
         return sig.shl(3);
     }
 
-    // The single rounding step. `sig3` carries the significand with three extra low bits (guard, round,
-    // sticky) and its MSB at F+3: except on the subnormal path, where the right shift below may push
-    // it lower. `exp` is the exponent of bit F+3. Ties go to even; overflow to infinity.
-
     fn round_pack(negative: bool, exp0: i64, sig0: UInt<{F + 8}>) Float<E, F, FAMILY> {
         let mut exp = exp0;
         let mut sig3 = sig0;
@@ -577,8 +511,6 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
             return Float::<E, F, FAMILY>::zero();
         }
         if unlikely(exp < Float::<E, F, FAMILY>::emin()) {
-            // Below the normal range: shift right until the exponent reaches emin, jamming what falls
-            // off into the sticky bit, then round at the subnormal precision.
             let mut sh = (Float::<E, F, FAMILY>::emin() - exp) as usize;
             if sh > F + 5 {
                 sh = F + 5;
@@ -608,7 +540,6 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
             return Float::<E, F, FAMILY>::overflow_result(negative);
         }
         if FAMILY == FloatFamily::FF_FINITE_ONLY && exp == Float::<E, F, FAMILY>::emax() {
-            // Rounding may land exactly on the NaN slot: the all-ones encoding one past max_finite.
             let one8 = UInt::<{F + 8}>::one();
             let full = one8.shl(F + 1).wrapping_sub(&one8);
             if keep == full {
@@ -619,7 +550,6 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
         if keep.bit(F) {
             ebits = (exp + Float::<E, F, FAMILY>::bias()) as u64;
         }
-        // The fraction is `keep` without its implicit bit; the pack width copy goes limb by limb.
         let one8 = UInt::<{F + 8}>::one();
         let fm = one8.shl(F).wrapping_sub(&one8);
         let fr8 = keep.bit_and(&fm);
@@ -632,8 +562,6 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
         return Float::<E, F, FAMILY>::pack(negative, ebits, &fr);
     }
 
-    // Shift right with the classic jam: any bit that falls off keeps the result odd, so one later
-    // rounding sees that something was there.
     const fn shr_jam(v: &UInt<{F + 8}>, sh: usize) UInt<{F + 8}> {
         if sh == 0 {
             return *v;
@@ -653,8 +581,7 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
         return kept.bit_or(&one);
     }
 
-    /// Any format into this one, with one rounding. Widening a fraction is exact; narrowing jams what
-    /// falls off into the sticky bit; the exponent clamp (overflow, subnormals) is round_pack's.
+    /// Converts `v` from another `Float` format into this format with a single nearest-even rounding.
     pub fn convert<const E2: usize, const F2: usize, const FAM2: FloatFamily>(v: &Float<E2, F2, FAM2>) Float<
         E,
         F,
@@ -693,8 +620,7 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
         return Float::<E, F, FAMILY>::round_pack(v.is_negative(), e, sig);
     }
 
-    /// Correctly rounded: the significand's integer square root with a remainder-driven sticky bit is
-    /// exact by construction, and round_pack does the one rounding.
+    /// Returns the correctly rounded square root of `self`.
     pub fn sqrt(self: &Float<E, F, FAMILY>) Float<E, F, FAMILY> {
         if Float::<E, F, FAMILY>::by_f32() {
             return Float::<E, F, FAMILY>::of_f32(self.in_f32().sqrt());
@@ -703,7 +629,6 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
             return Float::<E, F, FAMILY>::nan();
         }
         if self.is_zero() {
-            // Both zeros: sqrt(-0) = -0.
             return *self;
         }
         if self.is_negative() {
@@ -714,8 +639,7 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
         }
         let mut e: i64 = 0;
         let s3 = self.decode_sig3(&mut e);
-        let sig1 = s3.shr(3); // F+1 bits, MSB at F
-        // A = sig1 << k with (e - F - k) even: r = isqrt(A) then has exactly F+3 bits.
+        let sig1 = s3.shr(3);
         let mut k: usize = F + 4;
         if (e - F as i64 - k as i64) % 2 != 0 {
             k = k + 1;
@@ -727,7 +651,6 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
             i = i + 1;
         }
         a = a.shl(k);
-        // The integer square root: r^2 <= a < (r+1)^2, the remainder's exactness for the sticky.
         let mut sig = UInt::<{F + 8}>::zero();
         if 2 * F + 16 <= 64 {
             let mut r64: u64 = 0;
@@ -740,7 +663,6 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
         } else {
             let mut num = UInt::<{2 * F + 16}>::zero();
             let res = a.isqrt_rem(&mut num);
-            // sig3 = r with a cleared sticky slot below, jammed by the remainder.
             i = 0;
             while i * 64 < F + 8 {
                 sig.set_limb(i, res.limb(i));
@@ -756,8 +678,7 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
         return Float::<E, F, FAMILY>::round_pack(false, q + F as i64 + 2, sig);
     }
 
-    /// self * b + c with ONE rounding: the product is exact, the addend aligns on a shared grid wide
-    /// enough to hold both, and round_pack rounds the exact sum once.
+    /// Computes `self * b + c` with a single nearest-even rounding.
     pub fn fma(self: &Float<E, F, FAMILY>, b: &Float<E, F, FAMILY>, c: &Float<E, F, FAMILY>) Float<E, F, FAMILY> {
         if unlikely(self.is_nan() || b.is_nan() || c.is_nan()) {
             return Float::<E, F, FAMILY>::nan();
@@ -765,11 +686,9 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
         let ps = self.sign() != b.sign();
         if unlikely(self.is_infinite() || b.is_infinite()) {
             if self.is_zero() || b.is_zero() {
-                // 0 * inf.
                 return Float::<E, F, FAMILY>::nan();
             }
             if c.is_infinite() && c.sign() != ps {
-                // Inf - inf.
                 return Float::<E, F, FAMILY>::nan();
             }
             return Float::<E, F, FAMILY>::infinity(ps);
@@ -778,7 +697,6 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
             return *c;
         }
         if unlikely(self.is_zero() || b.is_zero()) {
-            // An exactly zero product: the sum is c, except zero + zero, which follows the sign rule.
             if c.is_zero() {
                 if ps && c.sign() {
                     return Float::<E, F, FAMILY>::neg_zero();
@@ -799,7 +717,6 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
             wb.set_limb(i, sb.limb(i));
             i = i + 1;
         }
-        // The product, placed F+8 bits up the grid so the addend has room below; its scale exponent.
         let prod = wa.wrapping_mul(&wb).shl(F + 8);
         let ep = ea + eb - 2 * F as i64 - (F as i64 + 8);
         if unlikely(c.is_zero()) {
@@ -810,10 +727,6 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
         let mut ec: i64 = 0;
         let sc = c.decode_sig3(&mut ec).shr(3);
         let cs = c.sign();
-        // d: how far c's grid position sits above the product's scale. A left shift past the width
-        // would lose c's TOP, but at that distance the whole product is provably below c's sticky
-        // slot, so c with a jam is the exact reduction. A right shift of any size jams what falls off,
-        // zero survivors included, so no downward clamp exists at all.
         let d = ec - F as i64 - ep;
         if d > 3 * F as i64 + 39 {
             let mut s3c = c.decode_sig3(&mut ec);
@@ -844,8 +757,6 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
         if ps == cs {
             sum = prod.wrapping_add(&wc);
         } else if !(prod < wc) {
-            // A jammed addend lost a part below the grid: the difference lies strictly between this one
-            // less a unit and this one, which the jam below then stands for.
             sum = prod.wrapping_sub(&wc);
             if jam {
                 let one = UInt::<{4 * F + 40}>::one();
@@ -870,7 +781,6 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
         return Float::<E, F, FAMILY>::round_pack(neg, ep + bl as i64 - 1, red);
     }
 
-    // A grid value reduced to the F+4-bit sig3 shape round_pack takes, jamming what falls off.
     const fn grid_to_sig3(w: &UInt<{4 * F + 40}>, bl: usize) UInt<{F + 8}> {
         let mut sig = UInt::<{F + 8}>::zero();
         if bl <= F + 4 {
@@ -896,13 +806,7 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
         return sig;
     }
 
-    // Both directions run in a WIDER instance of this same type: two more exponent bits, 96 more
-    // fraction bits: whose correctly-rounded arithmetic carries the digit work. 96 guard bits put the
-    // accumulated scaling error far below the target's half-ulp, so the one final rounding lands right;
-    // an input contrived to sit within 2^-90 of an exact tie is the one place the last digit could go
-    // the other way. Round-tripping to_string -> from_str is exact: the digit count is chosen for it.
-
-    /// Decimal digits that round-trip this format: ceil(precision * log10(2)) + 1.
+    /// Returns the decimal digit count required to round-trip this format (`ceil(precision * log10(2)) + 1`).
     pub const fn decimal_digits() usize {
         return (F + 1) * 30103 / 100000 + 2;
     }
@@ -927,7 +831,6 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
         let mut w = Float::<EW, {F + 96}, IEEE>::convert(&a);
         let ten = Float::<EW, {F + 96}, IEEE>::from_f64(10.0);
         let one = Float::<EW, {F + 96}, IEEE>::one();
-        // Estimate the decimal exponent from the binary one, then correct: the estimate is within one.
         let mut eb: i64 = 0;
         let _ = w.decode_sig3(&mut eb);
         let mut d10 = eb * 30103 / 100000;
@@ -950,10 +853,6 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
             w = w * ten;
             d10 = d10 - 1;
         }
-        // The printed digits and one past them, for the final round, at once: floor(w 10^p) as an integer.
-        // 10^p is exact (5^p fits the wide significand), so that is one rounding, where a digit at a time
-        // would round at every digit. It reaches 10^(p+1) only when w rounds up to ten: 1.0 at the next
-        // exponent, whose first p + 1 digits the same text holds.
         let p = Float::<E, F, FAMILY>::decimal_digits();
         let mut whole = UInt::<{F + 96}>::zero();
         let scaled = w * Float::<EW, {F + 96}, IEEE>::pow10_wide(p as u64);
@@ -973,7 +872,6 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
             let mut j = p;
             loop {
                 if j == 0 {
-                    // Carried past the first digit: the value became 10.0...e -> 1.0...e+1.
                     digits.set(0, 1);
                     d10 = d10 + 1;
                     break;
@@ -987,7 +885,7 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
                 }
             }
         }
-        let mut last = p; // one past the printed digits; trim zeros back to the leading digit
+        let mut last = p;
         while last > 1 && digits[last - 1] == 0 {
             last = last - 1;
         }
@@ -1011,10 +909,9 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
         return out;
     }
 
-    /// Scientific notation, `-d.dddde+dd`, with trailing zeros trimmed. NaN prints `nan`, infinities
-    /// `inf`/`-inf`, zeros `0`/`-0`. Deliberately NOT a `Format` conformance: a conformance emits for
-    /// every instance, this body instantiates the wider format, and that pairing would demand ever wider
-    /// floats without end. As a plain method it exists only where a call asks for it.
+    /// Formats `self` in scientific notation (`-d.dddde+dd`, `nan`, `inf`, `-inf`, `0`, `-0`).
+    ///
+    /// Note: intentionally an inherent method rather than a `Format` conformance to avoid recursive format-width instantiation.
     pub fn to_string(self: &Float<E, F, FAMILY>) String {
         static_assert(E <= 28, "decimal text runs in a format at least two exponent bits wider; cap E at 28");
         if E < 18 {
@@ -1023,8 +920,9 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
         return self.to_string_wide::<{E + 2}>();
     }
 
-    /// Parse `[-]ddd[.ddd][e[+-]ddd]`, plus `nan`, `inf` and `-inf`. None on anything malformed. A FINITE_ONLY
-    /// format has no infinity, so `inf` saturates to max_finite, as an overflowing literal does.
+    /// Parses `[-]ddd[.ddd][e[+-]ddd]`, `nan`, `inf`, or `-inf`, returning `None` on malformed input.
+    ///
+    /// For `FINITE_ONLY` formats, `inf` and overflow saturate to `max_finite`.
     pub fn from_str(s: str) Option<Float<E, F, FAMILY>> {
         static_assert(E <= 28, "decimal text runs in a format at least two exponent bits wider; cap E at 28");
         if E < 18 {
@@ -1049,9 +947,6 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
                 return Some(Float::<E, F, FAMILY>::overflow_result(negv));
             }
         }
-        // The tracked digits gather as an integer: up to 19 in a u64 (`chunk`, `scale` 10 to their count),
-        // folded into `digs` when full. At most maxd significant digits, about F + 41 bits, so it is exact,
-        // and so is its conversion to the wide format below.
         let mut digs = UInt::<{F + 96}>::zero();
         let mut chunk: u64 = 0;
         let mut scale: u64 = 1;
@@ -1082,7 +977,6 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
                     chunk = 0;
                     scale = 1;
                 }
-                // Leading zeros are not significant.
                 if nsig > 0 || ch != b'0' {
                     nsig = nsig + 1;
                 }
@@ -1090,7 +984,6 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
                     exp_adj = exp_adj - 1;
                 }
             } else if !seen_dot {
-                // Beyond the tracked precision: only the magnitude moves.
                 exp_adj = exp_adj + 1;
             }
             i = i + 1;
@@ -1128,7 +1021,6 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
             return None;
         }
         if digs.is_zero() {
-            // Zero at any scale; scaling could meet an infinite power of ten, and 0 * inf is NaN.
             if negv {
                 return Some(Float::<E, F, FAMILY>::neg_zero());
             }
@@ -1154,14 +1046,12 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
         return Some(r);
     }
 
-    // digs * scale + chunk: `from_str` folding a u64 of digits into the wide integer.
     fn fold_digits(digs: &UInt<{F + 96}>, scale: u64, chunk: u64) UInt<{F + 96}> {
         let m = UInt::<{F + 96}>::from_u64(scale);
         let c = UInt::<{F + 96}>::from_u64(chunk);
         return digs.wrapping_mul(&m).wrapping_add(&c);
     }
 
-    // 10^k by binary exponentiation: log2(k) roundings of error, absorbed by the 96 guard bits.
     fn pow10_wide(k: u64) Float<E, F, FAMILY> {
         let mut base = Float::<E, F, FAMILY>::from_f64(10.0);
         let mut r = Float::<E, F, FAMILY>::one();
@@ -1178,10 +1068,7 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
         return r;
     }
 
-    // IEEE equality and ordering: NaN compares equal to nothing (itself included), the two zeros are
-    // one value, and everything else follows the encoding, which is monotonic within a sign.
-
-    /// IEEE equality: NaN equals nothing, -0.0 == +0.0.
+    /// IEEE 754 equality (`NaN != NaN`, `-0.0 == +0.0`).
     pub const fn ieee_eq(self: &Float<E, F, FAMILY>, other: &Float<E, F, FAMILY>) bool {
         if self.is_nan() || other.is_nan() {
             return false;
@@ -1192,7 +1079,7 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
         return self.bits == other.bits;
     }
 
-    /// IEEE less-than: false whenever either side is NaN.
+    /// IEEE 754 less-than (returns `false` if either operand is NaN).
     pub const fn ieee_lt(self: &Float<E, F, FAMILY>, other: &Float<E, F, FAMILY>) bool {
         if self.is_nan() || other.is_nan() {
             return false;
@@ -1211,15 +1098,12 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
         return self.bits < other.bits;
     }
 
-    /// IEEE less-or-equal: false whenever either side is NaN.
+    /// IEEE 754 less-than-or-equal (returns `false` if either operand is NaN).
     pub const fn ieee_le(self: &Float<E, F, FAMILY>, other: &Float<E, F, FAMILY>) bool {
         return self.ieee_lt(other) || self.ieee_eq(other);
     }
 
-    // The bridge decodes the BUILT-IN value with plain u64 arithmetic: its significand always fits one
-    // limb, and rounds into this format, so any (E, F) converts through one shared path.
-
-    /// Convert an f64 (rounded to this format).
+    /// Converts a hardware `f64` to this format, rounding to nearest even.
     pub fn from_f64(v: f64) Float<E, F, FAMILY> {
         let vb = f64_bits(v);
         return Float::<E, F, FAMILY>::from_scalar_parts(
@@ -1231,19 +1115,17 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
         );
     }
 
-    /// Convert an f32 (rounded to this format).
+    /// Converts a hardware `f32` to this format, rounding to nearest even.
     pub fn from_f32(v: f32) Float<E, F, FAMILY> {
         let vb = f32_bits(v) as u64;
         return Float::<E, F, FAMILY>::from_scalar_parts(vb >> 31 != 0, (vb >> 23 & 0xFF) as i64, vb & 0x7FFFFF, 8, 23);
     }
 
-    // Decode a built-in format's fields (fraction in one u64) and round into THIS format.
     fn from_scalar_parts(negative: bool, ebits: i64, frac: u64, se: usize, sf: usize) Float<E, F, FAMILY> {
         let emax_src = (1i64 << se as i64) - 1;
         let bias_src = (1i64 << (se - 1) as i64) - 1;
         if ebits == emax_src {
             if frac == 0 {
-                // Finite-only: saturate.
                 return Float::<E, F, FAMILY>::overflow_result(negative);
             }
             return Float::<E, F, FAMILY>::nan();
@@ -1254,7 +1136,6 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
             }
             return Float::<E, F, FAMILY>::zero();
         }
-        // The value is sig * 2^(e - sf) with sig's MSB at position `top`.
         let mut sig64 = frac;
         let mut e: i64 = 0;
         if ebits == 0 {
@@ -1264,9 +1145,7 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
             e = ebits - bias_src;
         }
         let top = 63 - sig64.leading_zeros() as i64;
-        // Exponent of the MSB: e - sf + (top - sf adjustment folded below).
         let ebit = e + (top - sf as i64);
-        // Place the MSB at F+3 in the working width, jamming when the source has more bits.
         let mut sig = UInt::<{F + 8}>::zero();
         if top as usize <= F + 3 {
             sig = UInt::<{F + 8}>::from_u64(sig64).shl(F + 3 - top as usize);
@@ -1283,7 +1162,7 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
         return Float::<E, F, FAMILY>::round_pack(negative, ebit, sig);
     }
 
-    /// The nearest f64.
+    /// Converts `self` to the nearest `f64`.
     pub const fn to_f64(self: &Float<E, F, FAMILY>) f64 {
         if Float::<E, F, FAMILY>::widens(11, 52) {
             return f64_from_bits(self.widen_f64_bits());
@@ -1291,7 +1170,7 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
         return f64_from_bits(self.to_scalar_bits(11, 52));
     }
 
-    /// The nearest f32.
+    /// Converts `self` to the nearest `f32`.
     pub const fn to_f32(self: &Float<E, F, FAMILY>) f32 {
         if Float::<E, F, FAMILY>::widens(8, 23) {
             return f32_from_bits(self.widen_f32_bits());
@@ -1299,17 +1178,10 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
         return f32_from_bits(self.to_scalar_bits(8, 23) as u32);
     }
 
-    // Whether every value is exact in the built-in format with `de` exponent and `df` fraction bits:
-    // an IEEE format no wider in either field (f16, bf16 and the f8 formats into f32).
     const fn widens(de: usize, df: usize) bool {
         return FAMILY == FloatFamily::FF_IEEE && E <= de && F <= df;
     }
 
-    // The encoding in f64 (f32 below) when `widens(11, 52)` (`widens(8, 23)`); NaNs become the
-    // canonical quiet NaN as in `to_scalar_bits`. Branch-free in the target's own width, so a converting
-    // loop vectorizes: the magnitude fields placed in the target's position read as the value times
-    // 2^(bias - target bias), and the power-of-two scale back is exact for normals and subnormals
-    // alike. Exact only without flush-to-zero, which Super-C never turns on.
     const fn widen_f64_bits(self: &Float<E, F, FAMILY>) u64 {
         let r = self.bits.to_u64();
         let mag = r & (1u64 << (E + F) as u64) - 1;
@@ -1334,8 +1206,6 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
         return r >> (E + F) as u32 << 31 | v;
     }
 
-    // Round THIS value into a built-in format's fields, packed as its raw bits in a u64. The target
-    // significand always fits one limb, so the rounding runs in plain u64 arithmetic.
     const fn to_scalar_bits(self: &Float<E, F, FAMILY>, de: usize, df: usize) u64 {
         let sbit = if self.sign() {
             1u64 << (de + df) as u64
@@ -1354,8 +1224,7 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
         }
         let mut e: i64 = 0;
         let sig3 = self.decode_sig3(&mut e);
-        // Reduce to df+4 bits in a u64: MSB at df+3, jamming everything below.
-        let bl = F + 4; // decode_sig3 normalizes the MSB to F+3
+        let bl = F + 4;
         let mut kept: u64 = 0;
         let mut jam = false;
         if bl <= df + 4 {
@@ -1372,7 +1241,6 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
         if jam {
             kept = kept | 1;
         }
-        // Round to nearest even at df precision, then encode with the destination's bias and range.
         let bias_dst = (1i64 << (de - 1) as i64) - 1;
         let emin_dst = 1 - bias_dst;
         if e < emin_dst {
@@ -1397,7 +1265,6 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
             e = e + 1;
         }
         if e > bias_dst {
-            // Overflow: infinity.
             return sbit | emax_dst << df as u64;
         }
         let mut ebits: u64 = 0;
@@ -1409,10 +1276,7 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
 }
 
 extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FAMILY> {
-    // Bit surgery on the encoding, so every result is EXACT: clearing fraction bits truncates, and
-    // the one-step corrections go through add/sub, which are exact on integers this small.
-
-    /// The integer part: rounds toward zero.
+    /// Rounds `self` toward zero to an integral value.
     pub const fn trunc(self: &Float<E, F, FAMILY>) Float<E, F, FAMILY> {
         if self.is_nan() || self.is_infinite() {
             return *self;
@@ -1432,7 +1296,7 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
         return Float::<E, F, FAMILY>::from_raw(self.to_raw().shr(drop).shl(drop));
     }
 
-    /// The largest integer at or below the value.
+    /// Rounds `self` downward toward negative infinity to an integral value.
     pub fn floor(self: &Float<E, F, FAMILY>) Float<E, F, FAMILY> {
         let t = self.trunc();
         if self.sign() && !(t.to_raw() == self.to_raw()) {
@@ -1442,7 +1306,7 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
         return t;
     }
 
-    /// The smallest integer at or above the value.
+    /// Rounds `self` upward toward positive infinity to an integral value.
     pub fn ceil(self: &Float<E, F, FAMILY>) Float<E, F, FAMILY> {
         let t = self.trunc();
         if !self.sign() && !(t.to_raw() == self.to_raw()) {
@@ -1452,9 +1316,6 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
         return t;
     }
 
-    // The half bit and what lies below it, for the two round flavors. Works from the NORMALIZED
-    // significand (decode_sig3 renormalizes subnormals), so a family whose subnormals reach past 0.5
-    // is read correctly too.
     const fn round_parts(self: &Float<E, F, FAMILY>, half: &mut bool, rest: &mut bool, odd: &mut bool) i64 {
         let mut e: i64 = 0;
         let sig = self.decode_sig3(&mut e).shr(3);
@@ -1465,10 +1326,8 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
             return e;
         }
         if e == 0 - 1 {
-            // The MSB is the half digit (decode_sig3 normalizes it to bit F).
             *half = true;
             let msb_only = UInt::<{F + 8}>::one().shl(F);
-            // Any bit below the MSB.
             *rest = !(sig == msb_only);
             return e;
         }
@@ -1482,7 +1341,7 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
         return e;
     }
 
-    /// Rounds to the nearest integer, halves AWAY from zero: what C's round does.
+    /// Rounds `self` to the nearest integer, ties away from zero.
     pub fn round(self: &Float<E, F, FAMILY>) Float<E, F, FAMILY> {
         if self.is_nan() || self.is_infinite() || self.is_zero() {
             return *self;
@@ -1505,7 +1364,7 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
         return t.add(&one);
     }
 
-    /// Rounds to the nearest integer, halves to the EVEN neighbour: the default IEEE rounding.
+    /// Rounds `self` to the nearest integer, ties to even.
     pub fn round_ties_even(self: &Float<E, F, FAMILY>) Float<E, F, FAMILY> {
         if self.is_nan() || self.is_infinite() || self.is_zero() {
             return *self;
@@ -1528,14 +1387,13 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
         return t.add(&one);
     }
 
-    /// The fractional part: self - trunc(self), exact, keeping the value's sign; NaN for infinities.
+    /// Returns the exact fractional part `self - self.trunc()` preserving sign (`NaN` for infinities).
     pub fn fract(self: &Float<E, F, FAMILY>) Float<E, F, FAMILY> {
         let t = self.trunc();
         return self.sub(&t);
     }
 
-    /// The smaller value, IGNORING a NaN operand (both NaN gives NaN); the negative zero counts as
-    /// smaller than the positive one, so the answer is deterministic everywhere.
+    /// Returns the smaller value, ignoring NaN unless both are NaN (`-0.0 < +0.0`).
     pub const fn min(self: &Float<E, F, FAMILY>, other: &Float<E, F, FAMILY>) Float<E, F, FAMILY>
         ensures |r| (self.is_nan() ==> r == *other) && (!self.is_nan() && other.is_nan() ==> r == *self) && (!self.is_nan() && !other.is_nan() ==> r == *self || r == *other)
     {
@@ -1552,13 +1410,12 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
             return *other;
         }
         if self.is_negative() {
-            // Equal incl the zeros: the negative-signed one is the minimum.
             return *self;
         }
         return *other;
     }
 
-    /// The larger value, ignoring a NaN argument.
+    /// Returns the larger value, ignoring NaN unless both are NaN (`+0.0 > -0.0`).
     pub const fn max(self: &Float<E, F, FAMILY>, other: &Float<E, F, FAMILY>) Float<E, F, FAMILY>
         ensures |r| (self.is_nan() ==> r == *other) && (!self.is_nan() && other.is_nan() ==> r == *self) && (!self.is_nan() && !other.is_nan() ==> r == *self || r == *other)
     {
@@ -1580,8 +1437,9 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
         return *self;
     }
 
-    /// Clamps into [lo, hi]. Panics when lo > hi or a bound is NaN: the RANGE is the caller's
-    /// constant, so a broken one is a bug, not an input. A NaN VALUE passes through as NaN.
+    /// Clamps `self` into `[lo, hi]`, passing NaN values through unchanged.
+    ///
+    /// Panics: if `lo > hi` or either bound is NaN.
     pub const fn clamp(self: &Float<E, F, FAMILY>, lo: &Float<E, F, FAMILY>, hi: &Float<E, F, FAMILY>) Float<
         E,
         F,
@@ -1607,7 +1465,7 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
         return *self;
     }
 
-    /// The value with `from`'s sign: including onto NaN and zero, which negation alone cannot reach.
+    /// Returns a value with the magnitude of `self` and the sign bit of `from`.
     pub const fn copysign(self: &Float<E, F, FAMILY>, from: &Float<E, F, FAMILY>) Float<E, F, FAMILY> {
         if self.sign() == from.sign() {
             return *self;
@@ -1615,7 +1473,7 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
         return self.neg();
     }
 
-    /// +-1 by the sign, so signum(-0) is -1 and signum(+0) is +1 (copysign's reading); NaN stays NaN.
+    /// Returns `+1.0` or `-1.0` matching the sign bit (`-0.0` yields `-1.0`), or NaN for NaN.
     pub const fn signum(self: &Float<E, F, FAMILY>) Float<E, F, FAMILY>
         ensures |r| (self.is_nan() ==> r == *self) && (!self.is_nan() ==> r == Float::<E, F, FAMILY>::one().copysign(
             self,
@@ -1628,10 +1486,7 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
         return one.copysign(self);
     }
 
-    /// The next representable value toward +infinity. On the encoding this is one raw step: magnitude
-    /// up for a positive value, down for a negative one, and -0 steps to the smallest positive
-    /// subnormal. In the FINITE_ONLY family one past max_finite is the NaN slot, and NaN is what
-    /// comes back: there IS nothing else past the top there.
+    /// Returns the smallest representable value greater than `self` (returns NaN past `max_finite` in `FINITE_ONLY`).
     pub fn next_up(self: &Float<E, F, FAMILY>) Float<E, F, FAMILY> {
         if self.is_nan() {
             return *self;
@@ -1646,7 +1501,6 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
         let r = self.to_raw();
         if self.sign() {
             if self.is_zero() {
-                // -0 -> the smallest positive.
                 return Float::<E, F, FAMILY>::from_raw(one);
             }
             return Float::<E, F, FAMILY>::from_raw(r.wrapping_sub(&one));
@@ -1654,13 +1508,12 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
         return Float::<E, F, FAMILY>::from_raw(r.wrapping_add(&one));
     }
 
-    /// The largest representable value below `self`.
+    /// Returns the largest representable value less than `self`.
     pub fn next_down(self: &Float<E, F, FAMILY>) Float<E, F, FAMILY> {
         return self.neg().next_up().neg();
     }
 
-    /// The distance to the next representable magnitude: 2^(max(e, emin) - F). The smallest positive
-    /// subnormal for zero, infinity for infinity, NaN for NaN.
+    /// Returns the unit in the last place (`2^(max(e, emin) - F)`), least subnormal for zero, infinity for infinity, NaN for NaN.
     pub const fn ulp(self: &Float<E, F, FAMILY>) Float<E, F, FAMILY> {
         if self.is_nan() {
             return *self;
@@ -1682,18 +1535,15 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
             let z = UInt::<{1 + E + F}>::zero();
             return Float::<E, F, FAMILY>::pack(false, (t + Float::<E, F, FAMILY>::bias()) as u64, &z);
         }
-        // Below the normal range the spacing is one subnormal bit.
         let pos = (t - (Float::<E, F, FAMILY>::emin() - F as i64)) as usize;
         return Float::<E, F, FAMILY>::from_raw(one.shl(pos));
     }
 
-    /// Self * 2^n, correctly rounded (one round_pack): exponent arithmetic, no multiplication.
+    /// Returns `self * 2^n`, correctly rounded in one step.
     pub fn scalbn(self: &Float<E, F, FAMILY>, n: i64) Float<E, F, FAMILY> {
         if self.is_nan() || self.is_infinite() || self.is_zero() {
             return *self;
         }
-        // Past the whole exponent span (normal range plus the subnormal bits) every larger |n| gives the
-        // same overflow or zero; clamping there keeps e + n in range.
         let span = Float::<E, F, FAMILY>::emax() - Float::<E, F, FAMILY>::emin() + F as i64 + 3;
         let mut nn = n;
         if nn > span {
@@ -1707,22 +1557,17 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
         return Float::<E, F, FAMILY>::round_pack(self.sign(), e + nn, sig);
     }
 
-    /// Sign, biased exponent field, and stored fraction: the raw fields, not the mathematical
-    /// significand (the implicit bit is not included).
+    /// Splits the encoding into `(negative, biased_exponent, stored_fraction)` without the implicit leading bit.
     pub const fn to_parts(self: &Float<E, F, FAMILY>) (bool, u64, UInt<{1 + E + F}>) {
         return (self.sign(), self.exp_field(), self.frac_field());
     }
 
-    /// The inverse of to_parts; the exponent and fraction are masked to their fields.
+    /// Packs `(negative, biased_exponent, stored_fraction)` into a `Float`, masking fields to width.
     pub const fn from_parts(negative: bool, ebits: u64, frac: &UInt<{1 + E + F}>) Float<E, F, FAMILY> {
         let m = UInt::<{1 + E + F}>::max().shr(1 + E);
         let f = frac.bit_and(&m);
         return Float::<E, F, FAMILY>::pack(negative, ebits & Float::<E, F, FAMILY>::exp_field_max(), &f);
     }
-
-    // The wide integers convert WITHOUT an f64 stopover: the top F+4 bits ride into round_pack with a
-    // sticky bit, so the single rounding is the correct one at any width: u128 -> f128 is exact
-    // where f64 in the middle would have rounded twice.
 
     fn from_mag<const M: usize>(negative: bool, v: &UInt<M>) Float<E, F, FAMILY> {
         if v.is_zero() {
@@ -1748,38 +1593,33 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
             }
             if !(back == *v) {
                 let one = UInt::<{F + 8}>::one();
-                // Sticky: the dropped bits still steer the rounding.
                 sig = sig.bit_or(&one);
             }
         }
         return Float::<E, F, FAMILY>::round_pack(negative, (n - 1) as i64, sig);
     }
 
-    /// The nearest float to an unsigned integer.
+    /// Converts an arbitrary-width unsigned integer to the nearest `Float`.
     pub fn from_uint<const M: usize>(v: &UInt<M>) Float<E, F, FAMILY> {
         return Float::<E, F, FAMILY>::from_mag(false, v);
     }
 
-    /// The nearest float to a signed integer.
+    /// Converts an arbitrary-width signed integer to the nearest `Float`.
     pub fn from_int<const M: usize>(v: &Int<M>) Float<E, F, FAMILY> {
         if v.is_negative() {
-            let mag = v.wrapping_neg().to_unsigned(); // MIN wraps to itself: its unsigned reading IS the magnitude
+            let mag = v.wrapping_neg().to_unsigned();
             return Float::<E, F, FAMILY>::from_mag(true, &mag);
         }
         let mag = v.to_unsigned();
         return Float::<E, F, FAMILY>::from_mag(false, &mag);
     }
 
-    /// The integer part, SATURATING like the built-in casts: NaN and everything below zero give
-    /// zero, values at or past 2^M give max(). An OUT parameter names the width: `x.to_uint(&mut
-    /// r)`: because a generic return position binds nothing at a call site.
+    /// Truncates `self` into `out`, saturating negatives and NaN to `0` and overflow to `UInt::max()`.
     pub const fn to_uint<const M: usize>(self: &Float<E, F, FAMILY>, out: &mut UInt<M>) {
         *out = UInt::<M>::zero();
         Float::<E, F, FAMILY>::mag_into(self, out);
     }
 
-    // The shared magnitude conversion. An OUT parameter rather than a generic return, because the
-    // width is inferred from an argument: a return position binds nothing.
     const fn mag_into<const M: usize>(v: &Float<E, F, FAMILY>, out: &mut UInt<M>) {
         if v.is_nan() || v.is_zero() || v.sign() {
             return;
@@ -1798,7 +1638,6 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
             return;
         }
         if e < F as i64 {
-            // Truncate in the wide significand FIRST: UInt<M> may be narrower than the significand.
             let t = sig.shr((F as i64 - e) as usize);
             let mut i: usize = 0;
             while i * 64 < e as usize + 1 {
@@ -1816,7 +1655,7 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
         *out = r.shl((e - F as i64) as usize);
     }
 
-    /// The integer part, saturating at min()/max(); NaN gives zero.
+    /// Truncates `self` into `out`, saturating NaN to `0` and out-of-range values to `Int::min()`/`Int::max()`.
     pub fn to_int<const M: usize>(self: &Float<E, F, FAMILY>, out: &mut Int<M>) {
         if self.is_nan() {
             *out = Int::<M>::zero();
@@ -1842,11 +1681,6 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
     }
 }
 
-// The operator conformances. `Eq`, `Ord` and `Hash` follow ONE total order over the encodings, the same
-// one the built-in f32/f64 conformances use (std/core.spc): `==` is encoding equality (a NaN equals the
-// same NaN encoding, and -0.0 != +0.0), and `<` orders -NaN < -inf < .. < -0.0 < +0.0 < .. < +inf < +NaN.
-// That keeps map keys, sorting and dedup well defined. For IEEE comparisons, where any NaN makes every
-// comparison false and the two zeros are equal, use ieee_eq/ieee_lt/ieee_le.
 extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FAMILY> as Add {
     type Output = Float<E, F, FAMILY>;
 
@@ -1862,7 +1696,6 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
         }
         if unlikely(self.is_infinite()) {
             if other.is_infinite() && self.sign() != other.sign() {
-                // Inf + -inf has no value.
                 return Float::<E, F, FAMILY>::nan();
             }
             return *self;
@@ -1871,7 +1704,6 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
             return *other;
         }
         if unlikely(self.is_zero() && other.is_zero()) {
-            // +0 unless both are -0: the IEEE sign rule for exact zero sums under round-to-nearest.
             if self.sign() && other.sign() {
                 return Float::<E, F, FAMILY>::neg_zero();
             }
@@ -1889,7 +1721,6 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
         let mut sb = other.decode_sig3(&mut eb);
         let mut na = self.sign();
         let nb = other.sign();
-        // Order by exponent, then magnitude, so `a` is the larger operand and the result's sign is its.
         if eb > ea || eb == ea && sb > sa {
             let te = ea;
             ea = eb;
@@ -1911,12 +1742,8 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
         }
         let diff = sa.wrapping_sub(&sb);
         if unlikely(diff.is_zero()) {
-            // Exact cancellation: +0 under round-to-nearest.
             return Float::<E, F, FAMILY>::zero();
         }
-        // Renormalize: the MSB may have fallen well below F+3 after cancellation. Shifting left past
-        // the sticky bit is only reached when the subtraction was exact (d <= 1), so no set sticky is
-        // ever stretched.
         let mut z = diff;
         let mut e = ea;
         let bl = z.bit_length();
@@ -1954,7 +1781,6 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
         }
         if unlikely(self.is_infinite() || other.is_infinite()) {
             if self.is_zero() || other.is_zero() {
-                // 0 * inf has no value.
                 return Float::<E, F, FAMILY>::nan();
             }
             return Float::<E, F, FAMILY>::infinity(neg);
@@ -1969,7 +1795,6 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
         let mut eb: i64 = 0;
         let sa = self.decode_sig3(&mut ea);
         let sb = other.decode_sig3(&mut eb);
-        // The F+1-bit significands (the >>3 undoes the GRS positioning) multiply into 2F+2 bits.
         let mut wa = UInt::<{2 * F + 8}>::zero();
         let mut wb = UInt::<{2 * F + 8}>::zero();
         let a1 = sa.shr(3);
@@ -1980,8 +1805,7 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
             wb.set_limb(i, b1.limb(i));
             i = i + 1;
         }
-        let p = wa.wrapping_mul(&wb); // exact: 2F+2 bits fit the width
-        // MSB at 2F+1 or 2F; bring it to F+3 with a jamming shift (or left shift when F < 3), then round once.
+        let p = wa.wrapping_mul(&wb);
         let bl = p.bit_length();
         let mut sig = UInt::<{F + 8}>::zero();
         if bl <= F + 4 {
@@ -2005,7 +1829,6 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
                 sig = sig.bit_or(&one);
             }
         }
-        // exponents: each significand is sig1 * 2^(e - F); the product's MSB landed at bl-1.
         let e = ea + eb + (bl as i64 - 1) - 2 * F as i64;
         return Float::<E, F, FAMILY>::round_pack(neg, e, sig);
     }
@@ -2027,7 +1850,6 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
         }
         if self.is_infinite() {
             if other.is_infinite() {
-                // Inf / inf has no value.
                 return Float::<E, F, FAMILY>::nan();
             }
             return Float::<E, F, FAMILY>::infinity(neg);
@@ -2040,14 +1862,11 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
         }
         if other.is_zero() {
             if self.is_zero() {
-                // 0 / 0 has no value.
                 return Float::<E, F, FAMILY>::nan();
             }
             if FAMILY == FloatFamily::FF_FINITE_ONLY {
-                // No infinity to give.
                 return Float::<E, F, FAMILY>::nan();
             }
-            // Finite / 0: the IEEE divideByZero result.
             return Float::<E, F, FAMILY>::infinity(neg);
         }
         if self.is_zero() {
@@ -2060,7 +1879,6 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
         let mut eb: i64 = 0;
         let sa = self.decode_sig3(&mut ea);
         let sb = other.decode_sig3(&mut eb);
-        // (a << F+4) / b gives a quotient with F+5 or F+4 significant bits; the remainder jams.
         let a1 = sa.shr(3);
         let b1 = sb.shr(3);
         let mut num = UInt::<{2 * F + 16}>::zero();
@@ -2074,7 +1892,7 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
         num = num.shl(F + 4);
         let mut rem = UInt::<{2 * F + 16}>::zero();
         let q = num.divmod(&den, &mut rem);
-        let bl = q.bit_length(); // F+5 when a1 >= b1, else F+4
+        let bl = q.bit_length();
         let sh = bl - (F + 4);
         let kept = q.shr(sh);
         let back = kept.shl(sh);
@@ -2096,9 +1914,6 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
 extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FAMILY> as Rem {
     type Output = Float<E, F, FAMILY>;
 
-    /// C's fmod: the remainder of truncating division, with the DIVIDEND's sign, and EXACT, because
-    /// the remainder of two representable values always is; it runs on the integer significands. NaN
-    /// for a NaN operand, x % 0, and inf % y; x % inf is x.
     pub fn rem(self: &Float<E, F, FAMILY>, other: &Float<E, F, FAMILY>) Float<E, F, FAMILY> {
         if self.is_nan() || other.is_nan() || self.is_infinite() || other.is_zero() {
             return Float::<E, F, FAMILY>::nan();
@@ -2111,11 +1926,8 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
         let mut ux = self.decode_sig3(&mut ex).shr(3);
         let uy = other.decode_sig3(&mut ey).shr(3);
         if ex < ey {
-            // |x| < |y|: x is its own remainder.
             return *self;
         }
-        // ux * 2^d mod uy for d = ex - ey, with 2^d mod uy by square and multiply over d's bits: about E
-        // steps of one product and one division, where a step per unit of d would be up to 2^E.
         let d = (ex - ey) as u64;
         let mut x = UInt::<{2 * F + 16}>::zero();
         let mut y = UInt::<{2 * F + 16}>::zero();
@@ -2125,7 +1937,6 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
             y.set_limb(i, uy.limb(i));
             i = i + 1;
         }
-        // Both below 2^(F+1), so every product of two residues fits the width; uy is at least 2^F.
         let mut p = UInt::<{2 * F + 16}>::one();
         let mut bit = 64 - d.leading_zeros();
         while bit > 0 {
@@ -2150,9 +1961,6 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
             }
             return Float::<E, F, FAMILY>::zero();
         }
-        // Normalize the MSB back to F, but no lower than emin, where the result is subnormal. A
-        // subnormal DIVISOR sits below emin already: then nothing may shift, and round_pack's own
-        // subnormal path finishes the (exact) encoding.
         let mut sh = F + 1 - ux.bit_length();
         let mut cap = ey - Float::<E, F, FAMILY>::emin();
         if cap < 0 {
@@ -2167,15 +1975,12 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
 }
 
 extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FAMILY> as Eq {
-    /// One total-order key (`total_key`): the same encoding, so `-0.0` and `0.0` differ and a NaN equals
-    /// itself.
     spec fn equiv(self: &Float<E, F, FAMILY>, other: &Float<E, F, FAMILY>) bool {
         let ka = Float::<E, F, FAMILY>::total_key(self);
         let kb = Float::<E, F, FAMILY>::total_key(other);
         return UInt::<{1 + E + F}>::equiv(&ka, &kb);
     }
 
-    /// Encoding equality: exactly the values `cmp` puts at 0 (see the conformance note above).
     pub fn eq(self: &Float<E, F, FAMILY>, other: &Float<E, F, FAMILY>) bool {
         return self.bits == other.bits;
     }
@@ -2200,7 +2005,6 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
 }
 
 extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FAMILY> as Ord {
-    /// The total-order keys' order (`total_key`).
     spec fn less(self: &Float<E, F, FAMILY>, other: &Float<E, F, FAMILY>) bool {
         let ka = Float::<E, F, FAMILY>::total_key(self);
         let kb = Float::<E, F, FAMILY>::total_key(other);
@@ -2208,7 +2012,6 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
     }
 
     pub fn cmp(self: &Float<E, F, FAMILY>, other: &Float<E, F, FAMILY>) i32 {
-        // Total order over the encoding: flip the sign bit for positives, complement for negatives.
         let ka = Float::<E, F, FAMILY>::total_key(self);
         let kb = Float::<E, F, FAMILY>::total_key(other);
         if ka < kb {
@@ -2251,7 +2054,6 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
         return UInt::<{1 + E + F}>::hash_chunks(&self.bits);
     }
 
-    /// The encoding, which `Eq` compares through its one total-order key, so equal values hash alike.
     pub fn hash_into<H: Hasher>(self: &Float<E, F, FAMILY>, h: &mut H) {
         UInt::<{1 + E + F}>::hash_into(&self.bits, h);
     }
@@ -2269,23 +2071,18 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
     }
 }
 
-/// The standard formats the built-ins do not cover. `Float<8, 23>` and `Float<11, 52>` ARE the built-in
-/// `f32`/`f64` formats and exist for generic code and tests; the aliases keep their built-in names.
+/// IEEE 754 binary16 half-precision float (`Float<5, 10>`).
 pub type f16 = Float<5, 10>;
-/// bfloat16: the exponent range of `f32` with 7 fraction bits (`f32`'s top 16 bits).
+/// Brain floating-point 16-bit format (`Float<8, 7>`).
 pub type bf16 = Float<8, 7>;
-/// IEEE binary128.
+/// IEEE 754 binary128 quadruple-precision float (`Float<15, 112>`).
 pub type f128 = Float<15, 112>;
-/// IEEE binary256.
+/// IEEE 754 binary256 octuple-precision float (`Float<19, 236>`).
 pub type f256 = Float<19, 236>;
-/// The 8-bit e5m2 format.
+/// IEEE-style 8-bit floating-point format with 5 exponent and 2 fraction bits (`Float<5, 2>`).
 pub type f8e5m2 = Float<5, 2>;
-/// The 8-bit e4m3 finite-only format.
+/// Finite-only 8-bit floating-point format with 4 exponent and 3 fraction bits (`Float<4, 3, FINITE_ONLY>`).
 pub type f8e4m3fn = Float<4, 3, FINITE_ONLY>;
-
-// A reinterpretation, not a conversion. Through a UNION rather than a pointer cast: reading the other
-// member of a union is the type pun both gcc and clang document as defined, where the cast form is a
-// strict-aliasing violation an optimizer is entitled to break.
 
 union Pun64 {
     pub f: f64,
@@ -2297,25 +2094,25 @@ union Pun32 {
     pub u: u32,
 }
 
-/// The IEEE encoding of an f64.
+/// Reinterprets an `f64` as its IEEE 754 `u64` bit pattern.
 pub const fn f64_bits(v: f64) u64 {
     let p = Pun64 { f: v };
     return p.u;
 }
 
-/// The f64 with encoding `b`.
+/// Reinterprets a `u64` bit pattern as an IEEE 754 `f64`.
 pub const fn f64_from_bits(b: u64) f64 {
     let p = Pun64 { u: b };
     return p.f;
 }
 
-/// The IEEE encoding of an f32.
+/// Reinterprets an `f32` as its IEEE 754 `u32` bit pattern.
 pub const fn f32_bits(v: f32) u32 {
     let p = Pun32 { f: v };
     return p.u;
 }
 
-/// The f32 with encoding `b`.
+/// Reinterprets a `u32` bit pattern as an IEEE 754 `f32`.
 pub const fn f32_from_bits(b: u32) f32 {
     let p = Pun32 { u: b };
     return p.f;

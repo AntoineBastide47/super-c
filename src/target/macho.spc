@@ -1,7 +1,7 @@
-// The Mach-O object writer for arm64: one MH_OBJECT with one unnamed segment, a section per non-empty
-// object section kind, the symbol table (locals, defined globals, then undefined ones) and the
-// ARM64_RELOC_* relocations. A thread-local variable becomes its descriptor in __thread_vars (the
-// variable's own symbol) and its initial value under `<name>$tlv$init`. C names take the `_` prefix.
+// Mach-O 64-bit relocatable object writer (`MH_OBJECT`) for macOS arm64 and x86-64. Emits one
+// unnamed `LC_SEGMENT_64`, compact unwind (`__LD,__compact_unwind`) or DWARF `__TEXT,__eh_frame`,
+// TLV descriptors in `__DATA,__thread_vars` with `<name>$tlv$init` initializers, relocations, and
+// `_`-prefixed symbol tables (locals, defined globals, undefined).
 import codegen::obj as ob;
 import target::a64 as a;
 import target::x64 as x64;
@@ -18,7 +18,7 @@ pub(package) const LC_SYMTAB: u32 = 0x2;
 pub(package) const LC_DYSYMTAB: u32 = 0xB;
 pub(package) const LC_BUILD_VERSION: u32 = 0x32;
 const PLATFORM_MACOS: u32 = 1;
-const MACOS_MIN: u32 = 0x000B0000; // 11.0: the first macOS on arm64
+const MACOS_MIN: u32 = 0x000B0000; // macOS 11.0 minimum deployment target
 
 pub(package) const S_REGULAR: u32 = 0;
 pub(package) const S_ZEROFILL: u32 = 1;
@@ -26,7 +26,7 @@ const S_CSTRING_LITERALS: u32 = 2;
 pub(package) const S_THREAD_LOCAL_REGULAR: u32 = 0x11;
 pub(package) const S_THREAD_LOCAL_ZEROFILL: u32 = 0x12;
 pub(package) const S_THREAD_LOCAL_VARIABLES: u32 = 0x13;
-const S_ATTR_CODE: u32 = 0x80000400; // pure and some instructions
+const S_ATTR_CODE: u32 = 0x80000400;
 pub(package) const S_ATTR_SOME_INSTRUCTIONS: u32 = 0x400;
 pub(package) const S_ATTR_PURE_INSTRUCTIONS: u32 = 0x80000000;
 
@@ -38,8 +38,6 @@ const N_NO_DEAD_STRIP: u32 = 0x20;
 const N_WEAK_DEF: u32 = 0x80;
 const N_ALT_ENTRY: u32 = 0x200;
 
-// The section types and attributes a `segment,section,type,attributes` name spells, as the assembler
-// reads them.
 const TYPES: [str; 12] = [
     "regular",
     "zerofill",
@@ -84,20 +82,17 @@ const X64_RT_SIGNED_1: u32 = 6;
 const X64_RT_SIGNED_2: u32 = 7;
 const X64_RT_SIGNED_4: u32 = 8;
 
-// Private object relocation kind emitted by `write_arch` for `__TEXT,__eh_frame` PC-relative pairs.
+// Private relocation kind emitted internally for `__TEXT,__eh_frame` 64-bit subtractor pairs.
 const R_MACHO_SUB64: u8 = 250;
 const UNWIND_ARM64_MODE_DWARF: u32 = 0x03000000;
 
-// Mach-O `.eh_frame` CIEs: version 1, "zR" (0x7A 0x52), 8-byte PC-relative FDE pointers (0x10).
+// Mach-O `.eh_frame` CIEs: version 1, "zR" augmentation, 8-byte PC-relative FDE pointers (0x10).
 const CIE_A64: [u8; 24] = [20, 0, 0, 0, 0, 0, 0, 0, 1, 0x7A, 0x52, 0, 4, 0x78, 30, 1, 0x10, 0x0C, 31, 0, 0, 0, 0, 0];
 const CIE_X64: [u8; 24] = [20, 0, 0, 0, 0, 0, 0, 0, 1, 0x7A, 0x52, 0, 1, 0x78, 16, 1, 0x10, 0x0C, 7, 8, 0x90, 1, 0, 0];
 
-// A Mach-O section: its object kind (or TV, the descriptors), names and flags.
 const TV: u8 = 254;
 
-/// The section and segment names and the flags of named section `spec` (`segment,section[,type[,attr+
-/// ...]]`), holding `code` when a function is there; NONE32 for a type or attribute this writer does not
-/// know. A code section without attributes holds pure instructions, as the C compiler marks it.
+/// Parse a `segment,section[,type[,attr+...]]` Mach-O section spec into `seg`, `sect`, and section flags, or return `NONE32` on an unknown type or attribute.
 pub(package) fn named_flags<'a>(spec: str<'a>, code: bool, sect: &mut str<'a>, seg: &mut str<'a>) u32 {
     let mut parts = Vector::<str<'a>>::new();
     let mut at: usize = 0;
@@ -155,7 +150,6 @@ pub(package) fn named_flags<'a>(spec: str<'a>, code: bool, sect: &mut str<'a>, s
     return fl;
 }
 
-// The section and segment names and flags of object section `k` of `o`.
 fn sec_names<'a>(o: &'a ob::Obj, k: u8, sect: &mut str<'a>, seg: &mut str<'a>) u32 {
     if k >= ob::S_COUNT && k != TV {
         let s = &o.secs[k as usize];
@@ -215,7 +209,7 @@ fn sec_names<'a>(o: &'a ob::Obj, k: u8, sect: &mut str<'a>, seg: &mut str<'a>) u
     return S_THREAD_LOCAL_VARIABLES;
 }
 
-/// Reusable scratch buffers for `write_with`, avoiding 18 per-object vector allocations.
+/// Reusable scratch buffers for `write_with` and `write_x64_with`.
 pub(package) struct MachoScratch {
     e: Vector<u8>,
     z: Vector<u8>,
@@ -245,21 +239,17 @@ extend MachoScratch {
     }
 }
 
-/// Write object `o` as a Mach-O arm64 object into `out`, reusing `sc`'s buffers across objects.
+/// Serialize `o` as a Mach-O arm64 object into `out` (appends unwind/debug sections onto `o`), reusing `sc`.
 pub(package) fn write_with(o: &mut ob::Obj, out: &mut Vector<u8>, sc: &mut MachoScratch) {
     write_arch(o, out, sc, false);
 }
 
-/// Write object `o` (SysV x86-64 code and data, non-TLS) as a Mach-O x86-64 object into `out`.
+/// Serialize non-TLS SysV x86-64 object `o` as a Mach-O x86-64 object into `out`, reusing `sc`.
 pub(package) fn write_x64_with(o: &mut ob::Obj, out: &mut Vector<u8>, sc: &mut MachoScratch) {
     write_arch(o, out, sc, true);
 }
 
 fn write_arch(o: &mut ob::Obj, out: &mut Vector<u8>, sc: &mut MachoScratch, is_x64: bool) {
-    // The functions' compact unwind entries, which the linker turns into `__unwind_info`: each one's
-    // address, size and encoding, no personality and no language data. Frames without a compact encoding
-    // (such as module-level `asm` `.cfi_*` procedures) receive `UNWIND_ARM64_MODE_DWARF` and an FDE in
-    // `__TEXT,__eh_frame`.
     let mut need_eh = false;
     for f in 0..o.frames.len() {
         if is_x64 || o.frames[f].compact == 0 {
@@ -321,8 +311,6 @@ fn write_arch(o: &mut ob::Obj, out: &mut Vector<u8>, sc: &mut MachoScratch, is_x
             o.reloc(eh, abs64, pc_off, fr.sym, fr.off as i64 - pc_off as i64);
         }
     }
-    // The calls between functions (`ob::OCall`), which no image keeps (a debug section): their symbols'
-    // numbers once known.
     let mut cg = ob::NOSEC;
     if o.calls.len() != 0 {
         cg = o.own_section(format("__DWARF,{},regular,debug", ob::CALLS_MACHO).as_str());
@@ -330,8 +318,6 @@ fn write_arch(o: &mut ob::Obj, out: &mut Vector<u8>, sc: &mut MachoScratch, is_x
         sc.z.assign_fill(12 * o.calls.len(), 0);
         o.put(cg, &sc.z);
     }
-    // Thread-local variables: the descriptors section, the variable symbols moved onto it, their values
-    // under new local symbols.
     let tv = &mut sc.tv;
     tv.clear_copy();
     let tv_rel = &mut sc.tv_rel;
@@ -363,8 +349,6 @@ fn write_arch(o: &mut ob::Obj, out: &mut Vector<u8>, sc: &mut MachoScratch, is_x
         vy.off = at;
         vy.size = 24;
     }
-    // The sections present, in kind order; the descriptors after the initialized ones, the zero-filled
-    // ones (from `nfile` on) last.
     let ns = o.secs.len();
     let zf = &mut sc.zf;
     zf.clear_copy();
@@ -389,18 +373,14 @@ fn write_arch(o: &mut ob::Obj, out: &mut Vector<u8>, sc: &mut MachoScratch, is_x
         }
     }
     let nsect = kinds.len() as u32;
-    // Section number (1-based) of each kind.
     let secno = &mut sc.secno;
     secno.assign_fill(256, 0);
     for i in 0..kinds.len() {
         secno[kinds[i] as usize] = (i + 1) as u8;
     }
-    // Addresses and file offsets.
     let hdr: u32 = 32;
     let seg_sz: u32 = 72 + 80 * nsect;
     let cmds: u32 = seg_sz + 24 + 24 + 80;
-    // A section's file offset is the segment's plus its address, so the segment starts at the largest
-    // alignment of a section with bytes.
     let addr = &mut sc.addr;
     addr.clear_copy();
     let foff = &mut sc.foff;
@@ -419,9 +399,6 @@ fn write_arch(o: &mut ob::Obj, out: &mut Vector<u8>, sc: &mut MachoScratch, is_x
         }
     }
     let data_start = (hdr + cmds) as u64 + fal - 1 & ~(fal - 1);
-    // An absolute pointer's addend is the bytes it relocates. An address in a debug section holds the
-    // object's own address of its target and relocates against the target's section, as `dsymutil` maps
-    // it. One pass also lists each section's relocations in order (`rat`, `rix`).
     let dbg = &mut sc.dbg;
     dbg.assign_fill(ns, false);
     for k in ob::S_COUNT as usize..ns {
@@ -486,14 +463,12 @@ fn write_arch(o: &mut ob::Obj, out: &mut Vector<u8>, sc: &mut MachoScratch, is_x
             filesz = addr[i] + size;
         }
     }
-    // Relocations per section, then the symbol table and the strings.
     let rel_off = &mut sc.rel_off;
     rel_off.clear_copy();
     let rel_n = &mut sc.rel_n;
     rel_n.clear_copy();
     let relbytes = &mut sc.relbytes;
     relbytes.clear_copy();
-    // Symbol order: locals, defined globals, undefined; each group in symbol order.
     let order = &mut sc.order;
     order.clear_copy();
     order.reserve(o.syms.len());
@@ -547,7 +522,6 @@ fn write_arch(o: &mut ob::Obj, out: &mut Vector<u8>, sc: &mut MachoScratch, is_x
             for q in rat[k as usize]..rat[k as usize + 1] {
                 let x = o.rels[rix[q as usize] as usize];
                 if dbg[k as usize] {
-                    // Against the section: its number, not extern.
                     ob::w32(relbytes, x.off);
                     ob::w32(
                         relbytes,
@@ -563,7 +537,6 @@ fn write_arch(o: &mut ob::Obj, out: &mut Vector<u8>, sc: &mut MachoScratch, is_x
         rel_n.push(((relbytes.len() - n0) / 8) as u32);
     }
     let symoff = reloc_start + relbytes.len() as u64;
-    // A name is its bytes after `_`, then a 0; the table starts with " \0" and ends padded to 8 bytes.
     let mut nstr: usize = 2 + 7;
     for i in 0..order.len() {
         nstr += o.name_of(order[i]).len() + 2;
@@ -620,7 +593,6 @@ fn write_arch(o: &mut ob::Obj, out: &mut Vector<u8>, sc: &mut MachoScratch, is_x
         strs.push(0);
     }
     let stroff = symoff + nl.len() as u64;
-    // The header and load commands.
     out.truncate(0);
     out.reserve_exact((stroff + strs.len() as u64) as usize);
     ob::w32(out, MH_MAGIC_64);
@@ -691,7 +663,6 @@ fn write_arch(o: &mut ob::Obj, out: &mut Vector<u8>, sc: &mut MachoScratch, is_x
     for _ in 0..12 {
         ob::w32(out, 0);
     }
-    // Section bytes.
     for i in 0..kinds.len() {
         let k = kinds[i];
         if i >= nfile {
@@ -711,7 +682,6 @@ fn write_arch(o: &mut ob::Obj, out: &mut Vector<u8>, sc: &mut MachoScratch, is_x
     out.extend_from_slice(strs.as_slice());
 }
 
-// Whether section `k` of `o` is zero-filled: no bytes in the file.
 fn zerofill(o: &ob::Obj, k: u8) bool {
     if k >= ob::S_COUNT && k != TV {
         let mut sect: str = "";
@@ -722,7 +692,6 @@ fn zerofill(o: &ob::Obj, k: u8) bool {
     return k == ob::S_BSS || k == ob::S_TBSS;
 }
 
-// The size and alignment of section kind `k` (`tv` the descriptors).
 const fn sec_size(o: &ob::Obj, tv: &Vector<u8>, k: u8) (u64, u8) {
     if k == TV {
         return (tv.len() as u64, 3);
@@ -731,7 +700,6 @@ const fn sec_size(o: &ob::Obj, tv: &Vector<u8>, k: u8) (u64, u8) {
     return (s.size, s.align_log2);
 }
 
-// One relocation entry (two for an addend) of `r`, its symbol numbered by `symix`.
 fn put_rel(out: &mut Vector<u8>, r: ob::ORel, symix: &Vector<u32>) {
     let mut ty = RT_UNSIGNED;
     let mut pcrel: u32 = 0;
@@ -769,7 +737,6 @@ fn put_rel(out: &mut Vector<u8>, r: ob::ORel, symix: &Vector<u32>) {
     ob::w32(out, symix[r.sym as usize] | pcrel << 24 | len << 25 | 1u32 << 27 | ty << 28);
 }
 
-// One Mach-O x86-64 relocation entry of `r`, its symbol numbered by `symix`.
 fn put_rel_x64(out: &mut Vector<u8>, r: ob::ORel, symix: &Vector<u32>) {
     let mut ty = X64_RT_UNSIGNED;
     let mut pcrel: u32 = 0;
@@ -801,7 +768,6 @@ fn put_rel_x64(out: &mut Vector<u8>, r: ob::ORel, symix: &Vector<u32>) {
     ob::w32(out, symix[r.sym as usize] | pcrel << 24 | len << 25 | 1u32 << 27 | ty << 28);
 }
 
-// Bytes after the 4-byte length field of an 8-byte-pointer Mach-O FDE, padded to an 8-byte boundary.
 const fn fde_len64(cfi: u32) u32 {
     let n = 4 + 8 + 8 + 1 + cfi;
     return (n + 4 + 7 & ~7u32) - 4;

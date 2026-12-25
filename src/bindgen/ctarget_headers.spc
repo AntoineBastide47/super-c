@@ -1,18 +1,14 @@
-// The compiler's built-in headers (a resource directory's files), found under BUILTIN_DIR before the C
-// library's. Each reads the target's predefined macros; one a C library may supply defers to it with
-// `#include_next`. Derived from clang's headers (Apache-2.0 WITH LLVM-exception; each carries the notice):
-// ptrauth.h, stdatomic.h, stddef.h, limits.h, stdint.h, and the SIMD headers' types and prototypes (the
-// intrinsic bodies are compiler built-ins no C library declaration uses). The rest follow the C standard.
+// Compiler built-in C headers served under `BUILTIN_DIR` ahead of system C library headers.
+// Headers a C library may also provide defer via `#include_next`; SIMD headers expose types and
+// prototypes derived from clang (Apache-2.0 WITH LLVM-exception, notice carried in each header).
 
-/// One built-in header: its name, the instruction sets that have it (bit 0 x86_64, bit 1 aarch64,
-/// bit 2 wasm32) and its text.
+/// Built-in header entry; `arch` bitmask enables bit 0 = x86_64, bit 1 = aarch64, bit 2 = wasm32.
 pub(package) struct Header {
     pub(package) name: str<'static>,
     pub(package) arch: u8,
     pub(package) text: str<'static>,
 }
 
-/// Every built-in header, in name order.
 pub(package) const HEADERS: [Header; 37] = [
     Header {
         name: "amxintrin.h",

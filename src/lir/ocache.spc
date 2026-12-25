@@ -1,15 +1,7 @@
-// The optimizer's results per body, kept between builds (`lir::opt::Run::job`). A job reads its body and
-// the facts the run holds of it (its key), the symbols its body names and those of the copies it inlines
-// with the read-only data their relocations reach (each one whole: `sym_hash`), the callees the inliner
-// looks at, by level and unit against the body's (`Run::call_read`), and the other jobs' results, which it
-// reaches only through `Reads` (`Run::result_read`). An entry holds the key, the ids of what the job read
-// into the pack's shared string pool (`index`) and the digest of it, and the result: the form callers
-// inline, the final form when it differs and the inliner facts. A build takes the entry of a key when what
-// its ids name now has the entry's digest: the passes would read the same and make the same result
-// (`SC_OPT_CACHE_VERIFY=1` checks it). The directory holds the entries of the bodies of the last
-// optimizing build, its replayed units' held bodies included (`keep_key`): `pack`, and `index`, which
-// places them by key and holds the shared string pool.
-// The LIR records' `Persist` conformances, which the held records (`lir::hold`) use too, are here.
+// Cross-build optimizer cache (`.opt_cache/pack` and `.opt_cache/index`) plus `Persist`
+// codecs shared with `lir::hold`. Stores per-body optimized results keyed by input hash and
+// validates hits against a digest of every symbol, call, and callee result accessed via `Reads`.
+// Caller holds the build tree lock (`bsys::tree_lock`) across `open`, parallel `put`, and `commit`.
 import lir::ir as *;
 import lir::chash as ch;
 import utils::persist as *;
@@ -26,7 +18,7 @@ extend Inst as PlainPersist {}
 extend Block as PlainPersist {}
 extend Loc as PlainPersist {}
 
-// A slot has padding after its alignment: field by field.
+// `Slot` has tail padding after `align_log2`; serialize field-by-field.
 extend Slot as Persist {}
 
 extend Cpu as Persist {}
@@ -34,7 +26,6 @@ extend Cpu as Persist {}
 extend Scope as PlainPersist {}
 extend BodySum as Persist {}
 
-// Compact unaligned plain vector wire format (`u32` count, no alignment padding).
 fn save_pvec<T: PlainPersist>(v: &Vector<T>, w: &mut Writer) {
     let n = v.len() as u32;
     n.save(w);
@@ -58,14 +49,15 @@ fn load_pvec<T: PlainPersist>(v: &mut Vector<T>, r: &mut Reader) {
         return;
     }
     *v = Vector::<T>::with_capacity(n);
+    // Compact unaligned plain-vector wire format (`u32` count, no alignment padding).
     for i in 0..n {
+        // Safety: `r.view` verified `n * sizeof(T)` readable bytes at `p`, and `T: PlainPersist` is POD.
         let mut e = unsafe zeroed::<T>();
         unsafe cstring::memcpy(((&mut e) as *mut T) as *mut u8, p + i * sizeof(T), sizeof(T));
         v.push(e);
     }
 }
 
-// Presence bits for `Body::save` / `Body::load`: omitted vectors/defaults take zero bytes on disk.
 const BM_INSTS: u32 = 1 << 0;
 const BM_LOCS: u32 = 1 << 1;
 const BM_BLOCKS: u32 = 1 << 2;
@@ -404,12 +396,11 @@ extend Body as Persist {
     }
 }
 
-const MAGIC: u64 = 0x31454843414F4353u64; // "SCOACHE1"
+const MAGIC: u64 = 0x31454843414F4353u64;
 const VER: u64 = 11;
 
-/// An entry (see the module comment): the symbols read (`syms`), the calls looked at (`calls`), the
-/// functions whose results the job read (`reads`), and the bodies' symbols, messages and line files all
-/// index the pack's shared string pool stored in `index`.
+/// Cached per-body optimizer result whose symbol, message, and file IDs index the pack's shared
+/// string pool stored in `index`.
 pub(package) struct Ent {
     pub(package) ka: u64,
     pub(package) kb: u64,
@@ -470,10 +461,9 @@ extend Ent as Persist {
     }
 }
 
-/// What a job reads of the other jobs' results (`Run::job`): their bodies and inliner facts, only through
-/// `body` and `facts`, which note each body read (`read`), so the job's entry holds every result it read; the
-/// package symbol of each call whose callee the inliner looked at (`call`) and each body it copied
-/// (`copied`). The fields are this file's: no other code reaches the bodies past these.
+/// Dependency-tracking accessor for parallel optimizer jobs (`Run::job`): every cross-body
+/// read of a lower-level callee's body, facts, or summary must pass through this handle so cache
+/// entries record complete invalidation dependencies.
 pub(package) struct Reads {
     base: *const Body,
     ok: *const u8,
@@ -485,7 +475,8 @@ pub(package) struct Reads {
 }
 
 extend Reads {
-    /// The reads of the results at `base` (bodies), `ok` (inliner facts) and `sums` (post-opt summaries), per body.
+    /// Create a job-local dependency tracker over `Run`'s body, fact, and summary arrays.
+    /// Safety: `base`, `ok`, and `sums` must stay valid for all queried lower-level callee indices.
     pub(package) fn new(base: *const Body, ok: *const u8, sums: *const BodySum, on: bool) Reads {
         return Reads {
             base: base,
@@ -498,39 +489,39 @@ extend Reads {
         };
     }
 
-    /// Body `c`'s post-optimization summary (`BodySum`).
     pub(package) fn summary(self: &Self, c: u32) BodySum {
+        // Safety: `Reads` is job-local (single-threaded); `c` is a finished lower-level body index.
         if self.on {
             unsafe (*self.read.get()).push(c);
         }
         return unsafe *(self.sums + c as usize);
     }
 
-    /// Body `c`'s result: the form callers inline.
     pub(package) fn body(self: &Self, c: u32) &Body {
+        // Safety: `Reads` is job-local; `base[c]` is immutable once lower-level job `c` finishes.
         if self.on {
             unsafe (*self.read.get()).push(c);
         }
         return unsafe &*(self.base + c as usize);
     }
 
-    /// Body `c`'s inliner facts (`il::facts`).
     pub(package) fn facts(self: &Self, c: u32) u8 {
+        // Safety: `Reads` is job-local; `ok[c]` is immutable once lower-level job `c` finishes.
         if self.on {
             unsafe (*self.read.get()).push(c);
         }
         return unsafe *(self.ok + c as usize);
     }
 
-    /// The inliner looked at the callee of a call of package symbol `s`.
     pub(package) fn call(self: &Self, s: u32) {
+        // Safety: `Reads` is job-local (never shared across threads).
         if self.on {
             unsafe (*self.calls.get()).push(s);
         }
     }
 
-    /// The inliner copied body `c`.
     pub(package) fn copied(self: &Self, c: u32) {
+        // Safety: `Reads` is job-local (never shared across threads).
         if self.on {
             unsafe (*self.took.get()).push(c);
         }
@@ -549,28 +540,22 @@ extend Reads {
     }
 }
 
-/// The cache of a run, in directory `dir`: the entries in file `pack`, which file `index` places by key
-/// (`at`: the earlier build's) and accompanies with the pack's shared string pool (`strs`). A job reads
-/// only its own entry; a new one takes the next place at the end of the pack at once (`next`) and waits in
-/// its buffer until `FLUSH` bytes go to the file with one write (`out`), so few entries wait in memory and
-/// the jobs do not wait for each other's writes; an entry a job takes stays where it is: a build writes its
-/// new entries and the index, and the pack compacts once dead bytes exceed 25% of live bytes plus 4 MiB
-/// (`commit`). Per body, the hash of its result as its callers read it (`out`) and the place of the entry
-/// it keeps (`place`), each written by the body's job alone. The build holds its tree's lock
-/// (`bsys::tree_lock`), so it writes the files alone.
+/// Concurrent read/append handle to `.opt_cache` for one optimizer run.
+/// Jobs read prior entries via [`lookup`] and append new ones via [`put`]; call [`commit`] after
+/// all jobs finish to publish the updated `index` and compact `pack` when dead slack grows large.
 pub(package) struct Cache {
     pub(package) on: bool,
     pub(package) cfg: u128,
     dir: String,
-    sh: Vector<u128>, // per symbol, `sym_hash`
+    sh: Vector<u128>,
     out: UnsafeCell<Vector<u128>>,
-    at: Map<u64, Place>, // an entry's key's first lane -> its place in the pack
-    strs: nm::Names, // shared string pool stored in `index`
-    pk_to_pool: Vector<u32>, // `pk.names` id -> `strs` id
-    pool_to_sym: Vector<u32>, // `strs` id -> `pk.syms` id (NONE: absent)
-    pool_to_msg: Vector<u32>, // `strs` id -> `pk.msgs` id (NONE: absent)
-    pool_to_file: Vector<u32>, // `strs` id -> `pk.files` id (NONE: absent)
-    nonce: u64, // the pack's, which its index holds
+    at: Map<u64, Place>,
+    strs: nm::Names,
+    pk_to_pool: Vector<u32>,
+    pool_to_sym: Vector<u32>,
+    pool_to_msg: Vector<u32>,
+    pool_to_file: Vector<u32>,
+    nonce: u64,
     old: UnsafeCell<Option<fs::File>>,
     next: UnsafeCell<Pack>,
     file: UnsafeCell<Out>,
@@ -580,12 +565,9 @@ pub(package) struct Cache {
     place: UnsafeCell<Vector<Place>>,
 }
 
-// The bytes the pack's buffer holds before they go to the file (`Cache::append`).
 const FLUSH: usize = 1 << 20;
-// Minimum dead slack before compacting `pack` so small edits do not rewrite the pack on every build.
 const COMPACT_FLOOR: u64 = 4 << 20;
 
-/// An entry's place in the pack: its key, offset and length (0: none).
 @derive(Copy)
 pub(package) struct Place {
     ka: u64,
@@ -594,24 +576,19 @@ pub(package) struct Place {
     len: u64,
 }
 
-// The end of the pack a build appends to: its length with the buffered entries, and the entries not
-// written yet.
 struct Pack {
     len: u64,
     buf: Vector<u8>,
     spare: Vector<u8>,
 }
 
-// The pack's file (None when it does not open) and whether a write failed.
 struct Out {
     f: Option<fs::File>,
     failed: bool,
 }
 
-// A pack's and an index's header: the magic, the version, the settings and the nonce that pairs them.
 const HEAD: usize = 40;
 
-// Save `strs` (count, total bytes, offsets, raw bytes) into `w`.
 fn save_strings(strs: &nm::Names, w: &mut Writer) {
     let n = strs.count() as u32;
     let raw = strs.raw_bytes();
@@ -625,7 +602,6 @@ fn save_strings(strs: &nm::Names, w: &mut Writer) {
     }
 }
 
-// Load raw string pool (`offsets`, `bytes`) from `r`; false when truncated or malformed.
 fn load_raw_strings(r: &mut Reader, offsets: &mut Vector<u32>, bytes: &mut String) bool {
     let n = load_new::<u32>(r) as usize;
     let nb = load_new::<u32>(r) as usize;
@@ -640,6 +616,7 @@ fn load_raw_strings(r: &mut Reader, offsets: &mut Vector<u32>, bytes: &mut Strin
     let mut prev: u32 = 0;
     for i in 0..n + 1 {
         let mut v: u32 = 0;
+        // Safety: `r.view` checked `(n + 1) * 4` readable bytes at `op`.
         unsafe cstring::memcpy(((&mut v) as *mut u32) as *mut u8, op + i * 4, 4);
         if i == 0 && v != 0 || v < prev || v as usize > nb {
             return false;
@@ -654,6 +631,7 @@ fn load_raw_strings(r: &mut Reader, offsets: &mut Vector<u32>, bytes: &mut Strin
     if bp == null && nb != 0 {
         return false;
     }
+    // Safety: `r.view` checked `nb` readable bytes at `bp`; copied immediately into an owned `String`.
     *bytes = if nb != 0 {
         String::from_str(unsafe str::from_raw(bp, nb))
     } else {
@@ -662,8 +640,8 @@ fn load_raw_strings(r: &mut Reader, offsets: &mut Vector<u32>, bytes: &mut Strin
     return r.ok;
 }
 
-/// Read-only view of an earlier build's `.opt_cache` (`nat_trust` / `lir::hold::read`): fetches
-/// inlinable `main` bodies stored in `pack` so `.tu_cache` does not duplicate them.
+/// Read-only view of a prior build's `.opt_cache`, used by `lir::hold::read` to resolve
+/// `HELD_OC_BODY` references without duplicating inlinable bodies in `.tu_cache`.
 pub(package) struct View {
     at: Map<u64, Place>,
     offsets: Vector<u32>,
@@ -674,7 +652,6 @@ pub(package) struct View {
 }
 
 extend View {
-    /// Open `.opt_cache` in directory `dir` for read-only lookups; None when missing, stale, or corrupt.
     pub(package) fn open_read(dir: str) Option<View> {
         let raw = switch lku::read(format("{}/index", dir).as_str()) {
             Some(x) => x,
@@ -761,7 +738,6 @@ extend View {
         return self.bytes.as_str().slice(a, b);
     }
 
-    /// The `main` body of the entry under `key`, its symbol/message/file ids indexing `self.spell`.
     pub(package) fn lookup_main(self: &Self, key: u128) Option<Body> {
         let ka = (key >> 64) as u64;
         let kb = key as u64;
@@ -780,6 +756,7 @@ extend View {
                 if pl.off > mlen || pl.len > mlen - pl.off {
                     return None;
                 }
+                // Safety: bounds check above ensures `pl.off..pl.off + pl.len` lies within `m`.
                 let mut r = Reader::new(unsafe (m.as_ptr() + pl.off as usize), pl.len as usize);
                 let mut e = load_new::<Ent>(&mut r);
                 if !r.ok || r.left() != 0 || e.ka != ka || e.kb != kb || !valid(&e, self.str_count()) {
@@ -791,6 +768,7 @@ extend View {
         }
         let mut raw = Vector::<u8>::new();
         raw.resize_default(pl.len as usize);
+        // Safety: `self.lock` serializes concurrent seeks/reads on `self.file`.
         unsafe sc_runtime::sc_rt_spin_lock(self.lock.get());
         let read = switch unsafe &mut *self.file.get() {
             Some(f) => f.seek(fs::SeekFrom::Start(pl.off)).is_ok() && read_all(f, &mut raw),
@@ -809,7 +787,6 @@ extend View {
     }
 }
 
-// Reusable per-worker scratch for `Cache::put`, avoiding per-body vector and `Writer` allocations.
 pub(package) struct PutScratch {
     ss: Vector<u32>,
     cs: Vector<u32>,
@@ -907,14 +884,11 @@ extend Cache {
         };
     }
 
-    /// The cache of a run of `n` bodies of `pk` under settings `cfg`, its files in directory `dir`: the
-    /// earlier build's pack when its index holds `cfg` and the pack's nonce, else a new one.
     pub(package) fn open(dir: str, cfg: u128, pk: &Package, n: usize) Cache {
         let mut c = Cache::off();
         c.on = true;
         c.cfg = cfg;
         c.dir = String::from_str(dir);
-        // A directory an earlier layout left as a file goes, and so do the files a build that stopped left.
         if !fs::mkdir_all(dir).is_ok() {
             let _ = fs::unlink(dir);
             let _ = fs::mkdir_all(dir);
@@ -943,7 +917,6 @@ extend Cache {
                 *c.old.get_mut() = Some(f);
             }
         }
-        // Intern every name of `pk` into the shared string pool once before parallel jobs start.
         let nc = pk.names.count();
         c.pk_to_pool.reserve_exact(nc);
         for i in 0..nc {
@@ -985,7 +958,6 @@ extend Cache {
         return c;
     }
 
-    // `pack` and `index` of the directory, a new pack's file before it is renamed.
     fn file(self: &Self, name: str) String {
         return format("{}/{}", self.dir.as_str(), name);
     }
@@ -994,7 +966,6 @@ extend Cache {
         return format("{}/{}.{}.tmp", self.dir.as_str(), name, process::pid().unwrap_or(0));
     }
 
-    // Into `w`, a header of nonce `nonce` (`HEAD` bytes).
     fn head(self: &Self, w: &mut Writer, nonce: u64) {
         w.u64(MAGIC);
         w.u64(VER);
@@ -1003,8 +974,6 @@ extend Cache {
         w.u64(nonce);
     }
 
-    // The earlier build's index and shared string pool, when it and its pack hold this build's settings
-    // and the same nonce; whether they do.
     fn read_index(self: &mut Self) bool {
         let raw = switch lku::read(self.file("index").as_str()) {
             Some(x) => x,
@@ -1061,12 +1030,10 @@ extend Cache {
         return true;
     }
 
-    /// Symbol `s`'s hash (`sh`).
     pub(package) const fn sym(self: &Self, s: u32) u128 {
         return self.sh[s as usize];
     }
 
-    /// The package symbol for shared string pool id `sid`, or NONE.
     pub(package) const fn sym_of(self: &Self, sid: u32) u32 {
         if sid as usize >= self.pool_to_sym.len() {
             return NONE;
@@ -1074,18 +1041,17 @@ extend Cache {
         return self.pool_to_sym[sid as usize];
     }
 
-    /// The hash of body `j`'s result as its callers read it (`set_out`).
     pub(package) const fn out_of(self: &Self, j: u32) u128 {
         return self.out.get_ref()[j as usize];
     }
 
-    /// Set `out_of(j)`: by the job of body `j` alone, before its callers start.
+    /// Record the post-opt caller-visible hash of body `j`; called only by body `j`'s own job
+    /// before any caller of `j` starts.
     pub(package) const fn set_out(self: &Self, j: u32, h: u128) {
+        // Safety: each body index `j < n` is written once by job `j` alone before callers read it.
         unsafe *((*self.out.get()).as_mut_ptr() + j as usize) = h;
     }
 
-    /// The earlier build's entry under `key` with its ids in the shared string pool, and its place in the
-    /// pack; None when there is none.
     pub(package) fn lookup(self: &Self, key: u128) Option<(Ent, Place)> {
         let pl = switch self.at.get(&((key >> 64) as u64)) {
             Some(x) => *x,
@@ -1095,6 +1061,7 @@ extend Cache {
         };
         let mut raw = Vector::<u8>::new();
         raw.resize_default(pl.len as usize);
+        // Safety: `self.oldl` serializes concurrent seeks/reads on `self.old`.
         unsafe sc_runtime::sc_rt_spin_lock(self.oldl.get());
         let read = switch unsafe &mut *self.old.get() {
             Some(f) => f.seek(fs::SeekFrom::Start(pl.off)).is_ok() && read_all(f, &mut raw),
@@ -1115,8 +1082,8 @@ extend Cache {
         return Some((e, pl));
     }
 
-    /// Body `b` of an entry with the package's symbols, messages and files for its shared string pool ids;
-    /// false when `pk` has none of one.
+    /// Remap `b`'s symbol, message, and line-file IDs from the shared string pool to `pk`'s tables.
+    /// Returns false if any referenced name is absent from `pk`.
     pub(package) const fn take(self: &Self, b: &mut Body) bool {
         for i in 0..b.syms.len() {
             let s = self.pool_to_sym[b.syms[i] as usize];
@@ -1142,13 +1109,11 @@ extend Cache {
         return true;
     }
 
-    /// Keep for body `j` the earlier build's entry at `pl` (`lookup`), where it is.
     pub(package) const fn keep(self: &Self, j: u32, pl: Place) {
+        // Safety: each body index `j < n` is written once by job `j` alone before `commit`.
         unsafe *((*self.place.get()).as_mut_ptr() + j as usize) = pl;
     }
 
-    /// Keep for body `j` the earlier build's entry under `key` when there is one (`key` 0: none): a held
-    /// body's, whose unit's record names it (`lir::ir::Held.keys`).
     pub(package) fn keep_key(self: &Self, j: u32, key: u128) {
         if key == 0 {
             return;
@@ -1160,7 +1125,6 @@ extend Cache {
         }
     }
 
-    /// The key of the entry body `j` keeps (`keep`, `put`), 0 when none.
     pub(package) const fn key_at(self: &Self, j: u32) u128 {
         let pl = self.place.get_ref()[j as usize];
         if pl.len == 0 {
@@ -1169,11 +1133,10 @@ extend Cache {
         return pl.ka as u128 << 64 | pl.kb;
     }
 
-    // Entry `p[0..n]` under `key` for body `j` at the end of the pack: into the buffer, which goes to the file
-    // once it holds `FLUSH` bytes. The full buffer takes the file's lock before the next one can fill, so the
-    // buffers reach the file in the order of their places.
     fn append(self: &Self, j: u32, key: u128, bytes: []u8) {
         let n = bytes.len();
+        // Acquire `outl` while holding `nextl` on flush so buffers hit `pack` strictly in offset order.
+        // Safety: `nextl` protects `self.next`, `outl` protects `self.file`, and `place[j]` is job `j`'s slot.
         unsafe sc_runtime::sc_rt_spin_lock(self.nextl.get());
         let pk = unsafe &mut *self.next.get();
         let off = pk.len;
@@ -1212,8 +1175,8 @@ extend Cache {
         }
     }
 
-    // Bytes `b` at the end of the pack's file, under `outl` or alone; a failed write marks the file.
     fn write_out(self: &Self, b: &Vector<u8>) {
+        // Safety: caller holds `self.outl` (or runs single-threaded inside `commit`).
         let o = unsafe &mut *self.file.get();
         let ok = !o.failed && (switch &mut o.f {
             Some(f) => f.write_all(b.as_slice()).is_ok(),
@@ -1222,8 +1185,6 @@ extend Cache {
         o.failed = !ok;
     }
 
-    /// Write into the next build's file, for body `j`, the entry of its job: key `key`, digest `dig` of what it read (symbols `syms`,
-    /// calls `calls` and the results of the functions `reads` of `pk`), result `main`, `fin` and inliner facts `ok`, whose callers read `out`.
     pub(package) fn put(
         self: &Self,
         pk: &Package,
@@ -1287,9 +1248,8 @@ extend Cache {
         }
     }
 
-    /// The index of the entries the bodies keep, each key once, with the shared string pool, in place of
-    /// the earlier build's, after the jobs; the pack compacts once dead bytes exceed 25% of live bytes plus
-    /// `COMPACT_FLOOR` (or when no entry stays live). Nothing changes when a write failed.
+    /// Publish the updated `index` and string pool after all jobs finish, compacting `pack` when
+    /// dead bytes exceed 25% of live bytes plus `COMPACT_FLOOR`. No-op if any prior write failed.
     pub(package) fn commit(self: &mut Self) {
         let rest = replace(&mut self.next.get_mut().buf, Vector::<u8>::new());
         self.write_out(&rest);
@@ -1338,8 +1298,6 @@ extend Cache {
         }
     }
 
-    // A pack of entries `list` alone with a garbage-collected string pool, under a new nonce, in place of
-    // the pack, each entry's offset and length in it into `list`; false when it is not written.
     fn compact(self: &mut Self, list: &mut Vector<Place>) bool {
         let ptmp = self.tmp("pack");
         let mut out = switch fs::open(&ptmp, fs::OpenOptions { write: true, create: true, truncate: true, mode: 0o644 }) {
@@ -1386,7 +1344,7 @@ extend Cache {
             at += nlen;
         }
         ok = out.close().is_ok() && ok;
-        // Windows replaces no file a handle holds open.
+        // Close the read handle before renaming: Windows refuses to replace an open file.
         *self.old.get_mut() = None;
         if !ok || !fs::rename(&ptmp, self.file("pack").as_str()).is_ok() {
             let _ = fs::unlink(&ptmp);
@@ -1436,16 +1394,13 @@ fn remap_ent(e: &mut Ent, old: &nm::Names, dst: &mut nm::Names, remap: &mut Vect
     }
 }
 
-// A pack's nonce: another build's pack has another.
 fn new_nonce() u64 {
     return process::pid().unwrap_or(0) as u64 ^ pclock::monotonic_ns().wrapping_mul(0x9E3779B97F4A7C15u64) | 1;
 }
 
-// All of `buf` from file `f`'s position; false when it ends first.
 fn read_all(f: &mut fs::File, buf: &mut Vector<u8>) bool {
     let mut at: usize = 0;
     let n = buf.len();
-    // Bounded by the buffer: each step reads at least one byte or stops.
     while at < n {
         let got = switch f.read(buf.as_mut_slice()[at..n]) {
             Ok(k) => k,
@@ -1459,13 +1414,11 @@ fn read_all(f: &mut fs::File, buf: &mut Vector<u8>) bool {
     return true;
 }
 
-/// Remove the cache directory `dir` with its files.
 pub(package) fn remove(dir: str) {
     remove_files(dir, "");
     let _ = fs::rmdir(dir);
 }
 
-// The files of directory `dir` whose names end in `suffix`.
 fn remove_files(dir: str, suffix: str) {
     let mut d = switch fs::read_dir(dir) {
         Ok(x) => x,
@@ -1474,7 +1427,6 @@ fn remove_files(dir: str, suffix: str) {
         },
     };
     let mut names = Vector::<String>::new();
-    // Bounded by the entries of the directory; a read error ends the walk, as the end does.
     while let Some(Ok(e)) = d.next() {
         if e.name.ends_with(suffix) {
             names.push(format("{}/{}", dir, e.name));
@@ -1485,8 +1437,6 @@ fn remove_files(dir: str, suffix: str) {
     }
 }
 
-// Symbol `s` of `pk` whole (`ch::sym_hash`: every field, a field added to a symbol fails its size check
-// there) and a data symbol's definition (`ch::data_hash`).
 fn sym_hash(pk: &Package, s: u32) u128 {
     let mut h = ch::Hash128 { a: 0x632BE59BD9B4E019u64, b: 0x8CB92BA72F3D8DD7u64 };
     ch::sym_hash(&mut h, pk, s);
@@ -1498,7 +1448,6 @@ fn sym_hash(pk: &Package, s: u32) u128 {
     return h.key();
 }
 
-// Whether every index of entry `e` is in the shared string pool (`0..nn`).
 const fn valid(e: &Ent, nn: u32) bool {
     let mut ok = e.fin.len() <= 1;
     for q in 0..e.syms.len() {

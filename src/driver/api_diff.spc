@@ -1,8 +1,7 @@
-// Contract-aware public API snapshot extraction (`super-c api dump`) and semantic version
-// diffing (`super-c api diff`). Tracks functions, methods, structs (including `pub(read)` and
-// private-field constructibility), enums, interfaces (including `sealed`), type aliases,
-// constants, conformances, and `requires` / `ensures` / `invariant` contract clauses.
-
+// Contract-aware public API snapshot extractor (`super-c api dump`) and semantic version
+// differ (`super-c api diff`). Captures functions, methods, structs (`pub(read)` and
+// external literal constructibility), enums, interfaces (`sealed`), aliases, constants,
+// conformances, and `requires`/`ensures`/`invariant` clauses in sorted deterministic order.
 import ast::ast as ast;
 import module::loader as loader;
 import std::parallel::atomics as atm;
@@ -16,7 +15,7 @@ pub(package) const BUMP_MINOR: u8 = 2;
 pub(package) const BUMP_MAJOR: u8 = 3;
 
 pub(package) struct ApiFn {
-    pub(package) key: String, // "mod::name" or "mod::Target::method"
+    pub(package) key: String,
     pub(package) is_unsafe: bool,
     pub(package) is_const: bool,
     pub(package) is_variadic: bool,
@@ -29,7 +28,7 @@ pub(package) struct ApiFn {
 
 pub(package) struct ApiField {
     pub(package) name: String,
-    pub(package) vis: String, // "pub", "pub(read)", "private"
+    pub(package) vis: String,
     pub(package) ty: String,
 }
 
@@ -37,7 +36,7 @@ pub(package) struct ApiStruct {
     pub(package) key: String,
     pub(package) is_union: bool,
     pub(package) generics: String,
-    pub(package) has_non_pub_fields: bool, // true if any private/module/package/pub(read) field prevents external literal construction
+    pub(package) has_non_pub_fields: bool, // true if any field blocks external literal construction
     pub(package) fields: Vector<ApiField>,
     pub(package) invariants: Vector<String>,
     pub(package) is_attribute: bool,
@@ -86,7 +85,7 @@ pub(package) struct ApiSnapshot {
 }
 
 pub(package) struct ApiChange {
-    pub(package) severity: u8, // BUMP_MINOR or BUMP_MAJOR
+    pub(package) severity: u8,
     pub(package) category: String,
     pub(package) item: String,
     pub(package) detail: String,
@@ -478,7 +477,7 @@ fn merge_snapshot(dst: &mut ApiSnapshot, src: &mut ApiSnapshot) {
     }
 }
 
-/// Extract a deterministic public API snapshot from all project modules in `p`.
+/// Extract a deterministic sorted public API snapshot across all project modules in `p`.
 pub(package) fn extract_package(p: &loader::Package) ApiSnapshot {
     let mut snap = empty_snapshot();
     let mut pmods = Vector::<usize>::new();
@@ -549,8 +548,6 @@ pub(package) fn extract_package(p: &loader::Package) ApiSnapshot {
     return snap;
 }
 
-// --- JSON serialization ---
-
 fn push_jstr(out: &mut String, s: str) {
     out.push_byte(b'"');
     for i in 0..s.len() {
@@ -583,6 +580,7 @@ fn push_str_vec(out: &mut String, v: &Vector<String>) {
     out.push_byte(b']');
 }
 
+/// Serialize `snap` to a canonical JSON snapshot document.
 pub(package) fn snapshot_to_json(snap: &ApiSnapshot) String {
     let mut out = String::new();
     out.push_str("{\"schema_version\":1,\"fns\":[");
@@ -774,8 +772,6 @@ fn push_simple_vec(out: &mut String, items: &Vector<ApiSimple>) {
     }
 }
 
-// --- Minimal JSON parser for snapshot files ---
-
 struct JParser<'a> {
     s: str<'a>,
     pos: usize,
@@ -928,6 +924,7 @@ extend<'a> JParser<'a> {
     }
 }
 
+/// Parse a JSON API snapshot produced by `snapshot_to_json`; returns `None` on malformed input.
 pub(package) fn snapshot_from_json(text: str) Option<ApiSnapshot> {
     let mut jp = JParser { s: text, pos: 0, err: false };
     let mut snap = ApiSnapshot {
@@ -1205,8 +1202,6 @@ pub(package) fn snapshot_from_json(text: str) Option<ApiSnapshot> {
     return Some(snap);
 }
 
-// --- Contract-aware semver diff ---
-
 fn add_change(rep: &mut ApiDiffReport, sev: u8, cat: str, item: str, detail: String) {
     if sev > rep.bump {
         rep.bump = sev;
@@ -1230,10 +1225,11 @@ const fn str_vec_contains(v: &Vector<String>, needle: str) bool {
     return false;
 }
 
+/// Diff `old` against `new` and compute the required semver bump (`BUMP_NONE`..`BUMP_MAJOR`).
+/// Adding `requires` or removing `ensures` is `BUMP_MAJOR`; weakening `requires` or adding `ensures` is `BUMP_MINOR`.
 pub(package) fn diff_snapshots(old: &ApiSnapshot, new: &ApiSnapshot) ApiDiffReport {
     let mut rep = ApiDiffReport { bump: BUMP_NONE, major_count: 0, minor_count: 0, changes: Vector::<ApiChange>::new() };
 
-    // 1. Functions & methods (including requires / ensures contracts).
     for i in 0..old.fns.len() {
         let of = old.fns.at(i);
         let mut found: i64 = -1;
@@ -1273,7 +1269,6 @@ pub(package) fn diff_snapshots(old: &ApiSnapshot, new: &ApiSnapshot) ApiDiffRepo
         } else if !of.is_const && nf.is_const {
             add_change(&mut rep, BUMP_MINOR, "fn", &of.key, String::from_str("function became const"));
         }
-        // Preconditions (`requires`): adding a new requires clause is MAJOR; removing one is MINOR.
         for r in 0..nf.requires.len() {
             let clause = nf.requires.at(r).as_str();
             if !str_vec_contains(&of.requires, clause) {
@@ -1298,7 +1293,6 @@ pub(package) fn diff_snapshots(old: &ApiSnapshot, new: &ApiSnapshot) ApiDiffRepo
                 );
             }
         }
-        // Postconditions (`ensures`): removing an ensures clause is MAJOR; adding one is MINOR.
         for e in 0..of.ensures.len() {
             let clause = of.ensures.at(e).as_str();
             if !str_vec_contains(&nf.ensures, clause) {
@@ -1332,7 +1326,6 @@ pub(package) fn diff_snapshots(old: &ApiSnapshot, new: &ApiSnapshot) ApiDiffRepo
         }
     }
 
-    // 2. Structs & unions (including `pub(read)` and constructibility).
     for i in 0..old.structs.len() {
         let os = old.structs.at(i);
         let mut found: i64 = -1;
@@ -1479,7 +1472,6 @@ pub(package) fn diff_snapshots(old: &ApiSnapshot, new: &ApiSnapshot) ApiDiffRepo
         }
     }
 
-    // 3. Enums.
     for i in 0..old.enums.len() {
         let oe = old.enums.at(i);
         let mut found: i64 = -1;
@@ -1546,7 +1538,6 @@ pub(package) fn diff_snapshots(old: &ApiSnapshot, new: &ApiSnapshot) ApiDiffRepo
         }
     }
 
-    // 4. Interfaces (including `sealed`).
     for i in 0..old.ifaces.len() {
         let oi = old.ifaces.at(i);
         let mut found: i64 = -1;
@@ -1641,7 +1632,6 @@ pub(package) fn diff_snapshots(old: &ApiSnapshot, new: &ApiSnapshot) ApiDiffRepo
         }
     }
 
-    // 5. Type aliases, constants, and conformances.
     diff_simple_list(&mut rep, &old.aliases, &new.aliases, "type");
     diff_simple_list(&mut rep, &old.consts, &new.consts, "const");
     diff_simple_list(&mut rep, &old.conformances, &new.conformances, "conformance");

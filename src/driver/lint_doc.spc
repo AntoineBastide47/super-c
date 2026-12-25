@@ -1,9 +1,8 @@
-// Documentation comment lint pass run over parsed modules (`lint --docs`):
-// 1. Flags `///` doc comments placed on private items (`dc::DOC_PRIVATE_ITEM`).
-// 2. Validates intra-doc symbol links `` [`Symbol`] `` (`dc::DOC_BROKEN_LINK`).
-// 3. When `require_pub_docs` is set, requires `///` on `pub` items (`dc::DOC_MISSING_PUB`) and a
-//    leading module header comment at top of file (`dc::DOC_MISSING_MODULE_HEADER`).
-// Reuses `doc::extract` for all comment, module-header, and link parsing.
+// Documentation comment lint pass over parsed modules (`super-c lint --docs`).
+// Unconditionally flags `///` on private items (`DOC_PRIVATE_ITEM`) and unresolved
+// intra-doc links (`DOC_BROKEN_LINK`); when `require_pub_docs` is set, also requires `///`
+// on `pub` items (`DOC_MISSING_PUB`) and a leading `//` module header (`DOC_MISSING_MODULE_HEADER`).
+// Delegates all comment, header, and link parsing to `doc::extract`.
 import ast::ast as ast;
 import doc::extract as dex;
 import driver::lint_conc as lconc;
@@ -13,7 +12,6 @@ import utils::errors as diag;
 
 fn seed_builtin_symbols(known: &mut Set<String>) {
     let builtins: [str<'static>; 99] = [
-        // Primitives and core keywords.
         "bool",
         "char",
         "str",
@@ -34,7 +32,6 @@ fn seed_builtin_symbols(known: &mut Set<String>) {
         "self",
         "Unit",
         "Never",
-        // SIMD types and common lane aliases.
         "Simd",
         "Mask",
         "f32x4",
@@ -48,7 +45,6 @@ fn seed_builtin_symbols(known: &mut Set<String>) {
         "u32x4",
         "u64x2",
         "u64x4",
-        // Common std prelude types, variants, interfaces, and helpers.
         "String",
         "Vector",
         "Map",
@@ -173,7 +169,6 @@ fn insert_with_prefix(known: &mut Set<String>, prefix: str, name: str, also_unqu
     }
 }
 
-// Collect all declared item, member, variant, and method names from module `mi`.
 fn collect_module_symbols(
     p: &loader::Package,
     mi: usize,
@@ -340,7 +335,6 @@ fn build_known_symbols(p: &loader::Package, m: usize) Set<String> {
     let mut known = Set::<String>::new();
     seed_builtin_symbols(&mut known);
 
-    // Every loaded module path and its leaf name is a valid module link target.
     for k in 0..p.modules.len() {
         let mp = p.modules[k].path.as_str();
         if mp.len() != 0 {
@@ -364,10 +358,8 @@ fn build_known_symbols(p: &loader::Package, m: usize) Set<String> {
         }
     }
 
-    // Current module's own symbols (both public and private).
     collect_module_symbols(p, m, "", true, false, &mut known);
 
-    // Imported modules and their aliases.
     let a = p.module_ast_const(m as ast::ModuleId);
     let src = p.modules[m].orig_source();
     let items = a.at_const(a.root).as_data.program.items;
@@ -413,7 +405,6 @@ fn build_known_symbols(p: &loader::Package, m: usize) Set<String> {
     return known;
 }
 
-// Check whether module `mi` declares top-level item or Type::method `sym`.
 fn module_has_symbol(p: &loader::Package, mi: usize, sym: str) bool {
     let mut local = Set::<String>::new();
     collect_module_symbols(p, mi, "", true, false, &mut local);
@@ -456,7 +447,6 @@ fn link_resolves(
             return true;
         }
     }
-    // `Self::method` or `self.field` inside an `extend` or `interface` block.
     if self_type.len() != 0 {
         if target.starts_with("Self::") {
             let qual = format("{}::{}", self_type, target.slice(6, target.len()));
@@ -475,7 +465,6 @@ fn link_resolves(
             }
         }
     }
-    // Qualified path: try splitting `mod_path::Item` or `mod_path::Type::member` against loaded modules.
     let sep = find_last_sep(target);
     if sep > 0 {
         let lhs = target.slice(0, sep as usize);
@@ -497,7 +486,6 @@ fn link_resolves(
     return false;
 }
 
-// Map a `DocLink` back to its byte span inside `src[doc.start..doc.end]` for accurate carets.
 fn link_source_span(src: str, doc: &dex::DocComment, link: &dex::DocLink) (u32, u32) {
     let mut s = doc.start as usize;
     let mut e = doc.end as usize;
@@ -566,9 +554,8 @@ fn collect_generic_names(src: str, a: &ast::Ast, list: ast::NodeList, out: &mut 
     }
 }
 
-// Compute the `(decl_start, decl_end)` span for `extract_decl_doc`: keep `node.span.end` on
-// single-line declarations (so trailing comments after `;` are found), and use `name_end` on
-// multi-line declarations (so the closing `}` line is not inspected as a trailing comment).
+// Keep `node_end` on single-line declarations so trailing docs after `;` are inspected;
+// use `name_end` on multi-line declarations so comments on the closing `}` line are ignored.
 const fn decl_doc_bounds(src: str, node_start: u32, node_end: u32, name_end: u32) (u32, u32) {
     let s = node_start as usize;
     let e = if node_end as usize > src.len() {
@@ -661,9 +648,9 @@ fn check_decl_doc(
     }
 }
 
-/// Run documentation comment lints on module `m`, recording warnings into `errs`.
-/// Checks private items carrying `///` and broken intra-doc links unconditionally; enforces
-/// missing `///` on `pub` items and missing module headers when `require_pub_docs` is true.
+/// Run documentation lints on parsed module `m`, appending warnings into `errs`.
+/// Enforces private-item `///` and intra-doc links unconditionally; enforces missing `///` on
+/// `pub` items and missing module headers when `require_pub_docs` is true.
 pub(package) fn check_module(p: &loader::Package, m: usize, errs: &mut diag::Errors, require_pub_docs: bool) {
     if m >= p.modules.len() || !p.modules[m].has_ast {
         return;
@@ -677,7 +664,6 @@ pub(package) fn check_module(p: &loader::Package, m: usize, errs: &mut diag::Err
     let known = build_known_symbols(p, m);
     let empty_generics = Vector::<String>::new();
 
-    // Module header check and intra-doc link validation on `///` headers.
     let hdr = dex::extract_module_header(src);
     if require_pub_docs && hdr.kind == dex::DOC_NONE {
         let len = if src.len() > 0 {
@@ -774,7 +760,6 @@ pub(package) fn check_module(p: &loader::Package, m: usize, errs: &mut diag::Err
                     &gens,
                     errs,
                 );
-                // Validate intra-doc links on documented fields.
                 for j in 0..ag.members.len {
                     let fid = a.list(ag.members)[j as usize];
                     if !lconc::id_valid(a, fid) || a.at_const(fid).kind != ast::NodeKind::NODE_FIELD {
@@ -812,7 +797,6 @@ pub(package) fn check_module(p: &loader::Package, m: usize, errs: &mut diag::Err
                     &gens,
                     errs,
                 );
-                // Validate intra-doc links on documented variants.
                 for j in 0..ag.members.len {
                     let vid = a.list(ag.members)[j as usize];
                     if !lconc::id_valid(a, vid) || a.at_const(vid).kind != ast::NodeKind::NODE_VARIANT {
@@ -850,7 +834,6 @@ pub(package) fn check_module(p: &loader::Package, m: usize, errs: &mut diag::Err
                     &gens,
                     errs,
                 );
-                // Interface members inherit the interface's visibility.
                 for j in 0..idata.items.len {
                     let mid = a.list(idata.items)[j as usize];
                     if !lconc::id_valid(a, mid) || a.at_const(mid).kind != ast::NodeKind::NODE_FUNCTION {
@@ -858,6 +841,9 @@ pub(package) fn check_module(p: &loader::Package, m: usize, errs: &mut diag::Err
                     }
                     let mn = *a.at_const(mid);
                     let mfd = a.ext(mid).function;
+                    if mfd.is_spec() && src.slice(mn.span.start as usize, src.len()).starts_with("invariant") {
+                        continue;
+                    }
                     let mname = lconc::ident_name(src, a, mfd.name);
                     let mnsp = if lconc::id_valid(a, mfd.name) {
                         a.at_const(mfd.name).span
@@ -957,6 +943,9 @@ pub(package) fn check_module(p: &loader::Package, m: usize, errs: &mut diag::Err
                     }
                     let mn = *a.at_const(mid);
                     let mfd = a.ext(mid).function;
+                    if mfd.is_spec() && src.slice(mn.span.start as usize, src.len()).starts_with("invariant") {
+                        continue;
+                    }
                     let mname = lconc::ident_name(src, a, mfd.name);
                     let mnsp = if lconc::id_valid(a, mfd.name) {
                         a.at_const(mfd.name).span
@@ -968,6 +957,11 @@ pub(package) fn check_module(p: &loader::Package, m: usize, errs: &mut diag::Err
                     collect_generic_names(src, a, ed.generics, &mut mgens);
                     collect_generic_names(src, a, mfd.generics, &mut mgens);
                     let req = require_pub_docs && !is_trait_impl;
+                    let mvis = if is_trait_impl {
+                        ast::VIS_PUB
+                    } else {
+                        mfd.vis
+                    };
                     check_decl_doc(
                         p,
                         m,
@@ -978,7 +972,7 @@ pub(package) fn check_module(p: &loader::Package, m: usize, errs: &mut diag::Err
                         span_at_len(src, mnsp.start, mnsp.end),
                         "method",
                         mname,
-                        mfd.vis,
+                        mvis,
                         req,
                         tname,
                         &mgens,

@@ -1,49 +1,37 @@
-// The SAT solver of the contract prover: conflict-driven clause learning over a CNF (`blast::Cnf`),
-// with two watched literals (each watch caching the clause's other watched literal and binary
-// clauses stored inline without `pool` allocation), inline clause headers in `pool`, packed
-// per-variable state, first-UIP learning with minimization, LBD-based clause reduction, gated
-// root-level failed-literal probing, activity-ordered decisions, saved phases and Luby restarts. It
-// is not trusted: a refutation writes an LRAT proof (`proof`) that the kernel checks (`Lrat::check`).
-// Each learned clause names its hints, the clauses that unit propagation over the negated clause
-// uses, in order: the unit clauses of the level-0 literals it reads, the reasons of the resolved
-// and dropped literals by trail position, then the conflict.
-//
-// A literal is `var << 1 | negated`. Clause ids: the CNF's clauses are 1 to m in order; each step of
-// the proof adds the next one.
+// Untrusted CDCL SAT solver and LRAT proof producer over `blast::Cnf`.
+// Uses inline binary watches, inline long-clause headers in `pool`, 1-UIP learning with minimization,
+// LBD clause reduction with pool compaction, gated root failed-literal probing, and 4-ary VSIDS heap.
+// Every refutation writes an LRAT proof verified by `kernel::Lrat` (literal `var << 1 | neg`;
+// original CNF clauses take ids `1..=m` and derived steps take subsequent ids).
+
 import prove::terms as *;
 import prove::blast as *;
 import prove::kernel as *;
 import std::simd;
 
-// The answers of `solve`.
+/// Solver return codes for `solve*`.
 pub(package) const SAT_MODEL: u8 = 0;
 pub(package) const SAT_REFUTED: u8 = 1;
 pub(package) const SAT_ABORT: u8 = 2;
 
-// The conflicts between restarts, times the Luby sequence.
 const RESTART_UNIT: u32 = 64;
-// Initial conflict threshold and growth step for learned-clause database reduction.
 const REDUCE_INIT: u32 = 2000;
 const REDUCE_STEP: u32 = 500;
-// Keep core (LBD <= 2) and mid-tier (LBD <= 6) learned clauses; only evict high-LBD clauses.
 const REDUCE_KEEP_LBD: u16 = 6;
-// Root-level failed-literal probing gates, caps, and continue status.
 const PROBE_CONT: u8 = 0;
 const PROBE_MIN_CLAUSES: usize = 200;
 const PROBE_MAX_DRY: u32 = 8;
 const PROBE_DRY_STEPS: u32 = 256;
 const PROBE_MAX_STEPS: u32 = 4096;
-// Clause status flags stored in the upper 16 bits of each clause's inline `HDR_META` word.
 const CF_LIVE: u8 = 0;
 const CF_DELETED: u8 = 1;
 const CF_LOCKED: u8 = 2;
-// Inline header word offsets before each long clause's literals in `Sat.pool`.
-// `HDR_LEN` sits adjacent to `lit[0]` so propagation touches only `HDR_LEN` and the literals.
+// Inline long-clause header before literals in `Sat.pool` (`[cid, cflag<<16|lbd, len, lit0, ...]`);
+// `HDR_LEN` sits adjacent to `lit0` so propagation touches only `HDR_LEN` and literals.
 const HDR_CID: usize = 0;
-const HDR_META: usize = 1; // cflag << 16 | lbd
+const HDR_META: usize = 1;
 const HDR_LEN: usize = 2;
 const HDR_WORDS: usize = 3;
-// The proof's u32 words, the buffered-to-online spill threshold (512 KiB), and activity rescale limit.
 const PROOF_MAX: usize = 1 << 22;
 const PROOF_SPILL: usize = 131072;
 const ACT_MAX: u64 = 1 << 42;
@@ -58,14 +46,12 @@ const fn next_pow2_sat(n: usize) usize {
     return p;
 }
 
-// A literal's value (`Sat.val`, by literal).
 const V_UNSET: u8 = 0;
 const V_TRUE: u8 = 1;
 const V_FALSE: u8 = 2;
 
-// Intrusive singly-linked watch entry stored in flat `Sat.wlink`:
-// - Binary clause: `blk = BIN_WATCH_BIT | other_lit`, `cref_of[c] = proof cid`.
-// - Long clause:   `blk = exact other watched literal`, `cref_of[c] = pool cref`.
+// Watch entry bit contract: bit 31 set encodes an inline binary clause (`other_lit` in low 31 bits,
+// proof id in `cref_of`); bit 31 clear stores a cached other watched literal with pool `cref` in `cref_of`.
 const BIN_WATCH_BIT: u32 = 0x80000000u32;
 
 @derive(Copy, Default)
@@ -74,36 +60,34 @@ struct WLink {
     blk: u32,
 }
 
-// Reason/conflict encoding in `VarData.reason` and `propagate` return values:
-// - `NONE` (`0xFFFFFFFF`): decision or level-0 unit.
-// - `BIN_CONFLICT` (`0xFFFFFFFE`): binary clause conflict returned by `propagate` (stored in `conflict_*`).
-// - `BIN_REASON_BIT | other_lit`: binary clause reason (`other_lit` in low 31 bits, proof id in `VarData.aux`).
-// - `< BIN_REASON_BIT`: long clause word offset (`cref`) in `Sat.pool`.
+// Reason/conflict encoding (`VarData.reason` and `propagate`): `NONE` = decision/root unit,
+// `BIN_CONFLICT` = binary conflict in `conflict_*`, bit 31 set = binary reason (proof id in `VarData.aux`),
+// otherwise long-clause word offset (`cref`) in `Sat.pool`.
 const BIN_REASON_BIT: u32 = 0x80000000u32;
 const BIN_CONFLICT: u32 = 0xFFFFFFFEu32;
 const LIT_MASK: u32 = 0x7FFFFFFFu32;
 
-// Packing of `VarData.tpos_seen`: trail position in low 24 bits, `seen` mark (0/1/2) in high 8 bits.
+// `VarData.tpos_seen` packs trail position in bits 0..23 and `SEEN_1`/`SEEN_2` marks in bits 24..31.
 const TPOS_MASK: u32 = 0x00FFFFFFu32;
 const SEEN_1: u32 = 1u32 << 24;
 const SEEN_2: u32 = 2u32 << 24;
 
-// Per-variable hot fields read together in `analyze`, `redundant`, and `assign` (16 bytes).
+// Hot per-variable propagation/analysis state (16 bytes); `aux` holds root unit proof id or binary reason cid.
 @derive(Copy, Default)
 struct VarData {
     level: u32,
     reason: u32,
     tpos_seen: u32,
-    aux: u32, // level-0 unit proof id when `level == 0`; binary clause proof cid when `level > 0`
+    aux: u32,
 }
 
-// Per-variable decision and unwind fields read together in `unwind_trail`, `bump`, and heap ops (16 bytes).
+// Per-variable decision/unwind state (16 bytes), split from `VarData` to keep propagation cache-dense.
 @derive(Copy)
 struct DecVar {
     act: u64,
     hpos: u32,
     phase_epoch: u16,
-    phase: u8, // saved literal sign (`l & 1`), valid when `phase_epoch == Sat.phase_epoch`
+    phase: u8,
     _pad: u8,
 }
 
@@ -114,26 +98,20 @@ extend DecVar as Default {
 }
 
 pub(package) struct Sat {
-    // Long clauses (len >= 3) stored inline in `pool` as `[cid, meta, len, lit0, lit1, ...]`.
-    // Binary clauses live directly in `watches` and never allocate in `pool`.
     nclauses: usize,
     orig_pool_end: u32,
     pool: Vector<u32>,
     pool_len: usize,
     pool_hi: usize,
     pool_cap: usize,
-    // Pool offsets (`cref`) of live learned long clauses eligible for `reduce_db` (`lbd > REDUCE_KEEP_LBD`).
     learnt_crefs: Vector<u32>,
-    // Packed `(l0 << 32) | l1` pairs for original binary clauses, scanned sequentially by `probe`.
     orig_bins: Vector<u64>,
-    // Two watched literals per clause (`2 * c` and `2 * c + 1`), linked by literal from `whead`.
     whead: Vector<u32>,
     wlink: Vector<WLink>,
     cref_of: Vector<u32>,
     cl_cap: usize,
     cl_hi: usize,
     free_clauses: Vector<u32>,
-    // Binary conflict descriptor populated when `propagate` returns `BIN_CONFLICT`.
     conflict_l0: u32,
     conflict_l1: u32,
     conflict_cid: u32,
@@ -148,14 +126,10 @@ pub(package) struct Sat {
     bumped_len: usize,
     bumped_cap: usize,
     inc: u64,
-    // The decision order: variables of activity above 0 in a 4-ary max-heap of packed `u64` keys
-    // `(act << 20) | (HVAR_MASK ^ v)` (`DecVar.hpos`: a variable's place, NONE outside), the others
-    // by index from `cursor` on; every unassigned variable is in one.
     hact: Vector<u64>,
     heap_len: usize,
     heap_cap: usize,
     cursor: u32,
-    // Literal `l` is in the clause `load` reads when `lmark[l] == lstamp`.
     lmark: Vector<u16>,
     lstamp: u16,
     trail: Vector<u32>,
@@ -167,7 +141,7 @@ pub(package) struct Sat {
     learnt: Vector<u32>,
     learnt_len: usize,
     learnt_cap: usize,
-    hints: Vector<u64>, // trail position << 32 | clause id
+    hints: Vector<u64>,
     hints_len: usize,
     hints_cap: usize,
     units: Vector<u32>,
@@ -176,7 +150,6 @@ pub(package) struct Sat {
     touched: Vector<u32>,
     touched_len: usize,
     touched_cap: usize,
-    // Bitset of trail positions marked `SEEN_1` at the current conflict level (`analyze` backward scan).
     trail_seen: Vector<u64>,
     trail_seen_cap: usize,
     mstack: Vector<u32>,
@@ -199,7 +172,6 @@ pub(package) struct Sat {
     proof_words: usize,
     lr: *mut Lrat,
     lr_spill: *mut Lrat,
-    // Incremental assumption-based SAT session state (`solve_inc`).
     inc_active: bool,
     inc_gen: u32,
     inc_nv: u32,
@@ -214,22 +186,18 @@ extend Sat {
         return Sat { inc: 1, next_id: 1, phase_epoch: 1, next_reduce: REDUCE_INIT, reduce_inc: REDUCE_INIT };
     }
 
-    // Estimated retained VA footprint of this SAT solver, used by `BitsPool::take` to prefer warm slots.
     pub(package) const fn footprint(self: &Self) usize {
         return self.pool.capacity() + self.proof.capacity() + self.wlink.capacity() * 2 + self.cref_of.capacity();
     }
 
-    // Whether any buffer dirtied enough physical pages to warrant tail decommit on pool return.
     pub(package) const fn needs_shrink(self: &Self) bool {
         return self.pool_len.max(self.pool_hi) > 524288 || self.proof_len > 524288 || self.nclauses.max(self.cl_hi) > 262144;
     }
 
-    // Tighter threshold for light-tier pool slots so wide light pools stay low-RSS between blasts.
     pub(package) const fn needs_shrink_light(self: &Self) bool {
         return self.pool_len.max(self.pool_hi) > 262144 || self.proof_len > 262144 || self.nclauses.max(self.cl_hi) > 131072;
     }
 
-    // Decommit physical tail pages of oversized working buffers between bodies while retaining VA for reuse.
     pub(package) fn shrink(self: &mut Self, tight: bool) {
         let keep: usize = pick(tight, 32768, 65536);
         let va_pool: usize = 64 * 1024 * 1024;
@@ -459,7 +427,6 @@ extend Sat {
         }
     }
 
-    // Allocate decision/heap buffers once on entry to the search loop (skipped by root-only calls).
     @cold
     fn ensure_search_bufs(self: &mut Self, nv: usize) {
         let need = (nv + 1).max(64);
@@ -469,8 +436,6 @@ extend Sat {
         self.ensure_heap_bumped(need);
     }
 
-    // Allocate small initial conflict-analysis buffers on the first conflict; they grow on demand
-    // instead of reserving `nv + 1` elements for every large CNF.
     @cold
     fn ensure_analyze_bufs(self: &mut Self, nv: usize) {
         let need = (nv + 1).max(64);
@@ -591,7 +556,6 @@ extend Sat {
         return c;
     }
 
-    // Whether variable `v` is true in the model `solve` found.
     @always_inline
     pub(package) const fn holds(self: &Self, v: u32) bool {
         let vp = self.val.as_slice();
@@ -599,7 +563,6 @@ extend Sat {
         return likely(idx < vp.len()) && vp[idx] == V_TRUE;
     }
 
-    // The decision level at which `solve` assigned variable `v`.
     @always_inline
     pub(package) const fn level_of(self: &Self, v: u32) u32 {
         let vd = self.vdata.as_slice();
@@ -610,7 +573,6 @@ extend Sat {
         return 0;
     }
 
-    // Whether variable `v` was forced at decision level 0.
     @always_inline
     pub(package) const fn root_fixed(self: &Self, v: u32) bool {
         let vp = self.val.as_slice();
@@ -620,7 +582,6 @@ extend Sat {
         return likely(li < vp.len() && vi < vd.len()) && vp[li] != V_UNSET && vd[vi].level == 0;
     }
 
-    // Current VSIDS activity of variable `v`.
     @always_inline
     pub(package) const fn activity(self: &Self, v: u32) u64 {
         let dp = self.dec.as_slice();
@@ -639,18 +600,15 @@ extend Sat {
         self.lr = self.lr_spill;
     }
 
-    // Decide `cnf` within `budget` steps, writing an LRAT proof into `self.proof`.
     pub(package) fn solve(self: &mut Self, cnf: &Cnf, budget: u32) u8 {
         return self.solve_in(cnf, budget, true);
     }
 
-    // Decide `cnf` within `budget` steps with root-level failed-literal probing controlled by `do_probe`.
     pub(package) fn solve_in(self: &mut Self, cnf: &Cnf, budget: u32, do_probe: bool) u8 {
         let empty = Vector::<u32>::new();
         return self.solve_prior(cnf, budget, do_probe, &empty);
     }
 
-    // Decide `cnf` within `budget` steps, seeding initial VSIDS activity on `prior` variables in order.
     pub(package) fn solve_prior(self: &mut Self, cnf: &Cnf, budget: u32, do_probe: bool, prior: &Vector<u32>) u8 {
         self.lr = null;
         self.lr_spill = null;
@@ -658,14 +616,13 @@ extend Sat {
         return self.solve_core(cnf, budget, do_probe, prior);
     }
 
-    // Decide the CNF bound to `lr` within `budget` steps: buffers up to `PROOF_SPILL` (512 KiB) so
-    // `SAT_MODEL`/`SAT_ABORT` calls pay zero LRAT work, and spills online into `lr` for larger proofs.
+    /// Solves the CNF bound to `lr`: buffers proofs up to `PROOF_SPILL` (512 KiB) so `SAT_MODEL`/`SAT_ABORT`
+    /// pays zero LRAT cost, and spills into online `lr` verification for larger proofs.
     pub(package) fn solve_checked(self: &mut Self, lr: &mut Lrat, budget: u32, do_probe: bool) u8 {
         let empty = Vector::<u32>::new();
         return self.solve_prior_checked(lr, budget, do_probe, &empty);
     }
 
-    // Decide the CNF bound to `lr` with initial VSIDS seeding on `prior` and hybrid buffered-to-online LRAT.
     pub(package) fn solve_prior_checked(
         self: &mut Self,
         lr: &mut Lrat,
@@ -805,7 +762,6 @@ extend Sat {
                 continue;
             }
             if unlikely(left == 0) {
-                // Luby: (u, v) -> (u & -u == v) ? (u + 1, 1) : (u, 2v).
                 if (luby_u & luby_u.wrapping_neg()) == luby_v {
                     luby_u += 1;
                     luby_v = 1;
@@ -838,7 +794,6 @@ extend Sat {
         return SAT_ABORT;
     }
 
-    // Empty state for `nv` variables: buffers stay allocated, with sparse reset of activity/heap/phase.
     fn reset(self: &mut Self, nv: u32) {
         self.cl_hi = self.cl_hi.max(self.nclauses);
         self.nclauses = 0;
@@ -920,7 +875,6 @@ extend Sat {
         self.phase_dirty = false;
     }
 
-    // Drop any live incremental SAT session.
     pub(package) const fn inc_reset(self: &mut Self) {
         self.inc_active = false;
         self.inc_nv = 0;
@@ -930,12 +884,10 @@ extend Sat {
         self.inc_proof_over_flag = false;
     }
 
-    // Decision level of forced root/assumption assignments in the last `SAT_MODEL` result.
     pub(package) const fn root_level(self: &Self) u32 {
         return self.inc_assump_lv;
     }
 
-    // Slice of the current proof buffer (used by `Kernel::covered_inc`).
     pub(package) const fn proof_slice(self: &Self) []u32 {
         return self.proof[0..self.proof_len];
     }
@@ -944,7 +896,6 @@ extend Sat {
         return self.inc_proof_over_flag;
     }
 
-    // Emit a 3-word origin clause record `(cid, LRAT_ORIG_TAG, cnf_idx)` into `self.proof`.
     fn emit_orig(self: &mut Self, cid: u32, cnf_idx: u32) {
         let need = self.proof_len + 3;
         if unlikely(need > self.proof_cap) {
@@ -959,8 +910,6 @@ extend Sat {
         self.proof_words = self.proof_len;
     }
 
-    // Grow per-variable/per-literal incremental tables from `self.inc_nv` to `new_nv`,
-    // preserving all assignments, watches, activities, and learned clauses on `[0..old_nv)`.
     fn grow_vars_inc(self: &mut Self, new_nv: u32) {
         let old_nv = self.inc_nv as usize;
         let old_nl = 2 * old_nv;
@@ -1045,8 +994,6 @@ extend Sat {
         }
     }
 
-    // Load one delta clause `[s, e)` with proof id `id` at level 0 in incremental mode, preserving
-    // the 2-watched-literal invariant when some literals are already assigned at level 0.
     fn inc_load_clause(self: &mut Self, clits: []u32, s: u32, e: u32, id: u32) bool {
         let raw = e - s;
         if raw == 0 {
@@ -1253,7 +1200,6 @@ extend Sat {
             self.vdata[(u0 >> 1) as usize].aux = uid;
             return true;
         }
-        // Place two `V_UNSET` literals at watched positions 0 and 1 (`u0_pos < u1_pos` always).
         if u0_pos != 0 {
             let tmp = self.pool[lbase];
             self.pool[lbase] = self.pool[lbase + u0_pos];
@@ -1273,9 +1219,8 @@ extend Sat {
         return true;
     }
 
-    // Incrementally sync delta variables/clauses from `cnf` (session generation `gen`) and solve
-    // under optional single assumption literal `assump` (or `NONE`), preserving learned clauses,
-    // watches, VSIDS activities, and level-0 units across calls.
+    /// Incrementally syncs delta variables and clauses from `cnf` and solves under optional `assump`,
+    /// preserving learned clauses, watches, VSIDS activities, and level-0 units across calls.
     pub(package) fn solve_inc(self: &mut Self, cnf: &Cnf, gen: u32, assump: u32, budget: u32) u8 {
         self.lr = null;
         self.lr_spill = null;
@@ -1477,9 +1422,6 @@ extend Sat {
         return true;
     }
 
-    // Clause [s, e) of `clits` with proof id `id`: dropped when it holds both a literal and its negation,
-    // assigned at level 0 when it is a unit. False when it refutes the clauses loaded before (the
-    // proof then ends with the empty clause).
     fn load(self: &mut Self, clits: []u32, s: u32, e: u32, id: u32, want_bins: bool) bool {
         let su = s as usize;
         let eu = e as usize;
@@ -1575,7 +1517,6 @@ extend Sat {
         return true;
     }
 
-    // The proof step that derives the empty clause from the hint `id`, itself empty.
     fn step0(self: &mut Self, id: u32) {
         if unlikely(self.units_cap < 1) {
             self.grow_units(1);
@@ -1585,7 +1526,6 @@ extend Sat {
         self.empty_step();
     }
 
-    // The empty clause, from the hints in `units`.
     fn empty_step(self: &mut Self) {
         let nu = self.units_len;
         let need = self.proof_len + 3 + nu;
@@ -1658,7 +1598,7 @@ extend Sat {
             return start;
         }
         pp[base + HDR_CID] = id;
-        pp[base + HDR_META] = clause_lbd; // CF_LIVE == 0 in upper 16 bits
+        pp[base + HDR_META] = clause_lbd;
         pp[base + HDR_LEN] = n;
         let l0 = pp[base + HDR_WORDS];
         let l1 = pp[base + HDR_WORDS + 1];
@@ -1740,8 +1680,6 @@ extend Sat {
         }
     }
 
-    // The unit clause of `l`, propagated at level 0 by long clause `r`: its hints are the units of `r`'s
-    // other literals, then `r`.
     @cold
     @noinline
     fn unit_step(self: &mut Self, l: u32, r: u32) {
@@ -1798,7 +1736,6 @@ extend Sat {
         self.vdata[vi].reason = NONE;
     }
 
-    // The unit clause of `l`, propagated at level 0 by binary clause `(l, other)` of proof id `cid`.
     @cold
     @noinline
     fn unit_step_bin(self: &mut Self, l: u32, other: u32, cid: u32) {
@@ -1837,7 +1774,6 @@ extend Sat {
         self.vdata[vi].reason = NONE;
     }
 
-    // Scan `pool[start..end]` for a non-false literal (kept out-of-line + preserve_most so `propagate` keeps hot state in registers).
     @cold
     @noinline
     const fn scan_clause_rest(vp: []u8, cl: []u32, mask: u32) usize
@@ -1870,7 +1806,6 @@ extend Sat {
         return 0;
     }
 
-    // Level-0 propagation (emits LRAT unit steps for forced assignments).
     @noinline
     fn propagate_root(self: &mut Self) u32 {
         let mut steps = self.steps;
@@ -1984,7 +1919,6 @@ extend Sat {
         return NONE;
     }
 
-    // Propagate the trail from `qhead`: the conflicting long `cref`, `BIN_CONFLICT`, or `NONE`.
     fn propagate(self: &mut Self) u32 {
         if self.lims_len == 0 {
             return self.propagate_root();
@@ -2160,7 +2094,6 @@ extend Sat {
         return NONE;
     }
 
-    // The empty clause from conflict `c` at level 0: the units of its literals, then `c`.
     fn refute_at_root(self: &mut Self, c: u32) {
         if c == BIN_CONFLICT {
             if unlikely(self.units_cap < 3) {
@@ -2191,8 +2124,6 @@ extend Sat {
         self.empty_step();
     }
 
-    // First-UIP learning from conflict `c0`: the learned clause, its proof step, the backjump and the
-    // assignment it asserts. Returns the learned clause's LBD.
     fn analyze(self: &mut Self, c0: u32) u16 {
         let nv = self.nl >> 1;
         let need_ts = (nv + 63 >> 6) + 2;
@@ -2276,7 +2207,6 @@ extend Sat {
             self.pool[c0 as usize + HDR_CID]
         };
         for _r in 0..self.trail_len + 1 {
-            // Find the highest seen trail position `< idx`.
             let mut wi = idx - 1 >> 6;
             let rem = idx - 1 & 63;
             let tsp = self.trail_seen.as_slice();
@@ -2374,8 +2304,6 @@ extend Sat {
         self.touched_len = touched_len;
         self.bump_touched_simd(touched_len);
         let n_uip = hints_len;
-        // Drop each literal whose reason's other literals are in the clause, at level 0, or dropped the
-        // same way: their reasons join the hints.
         let mut o: usize = 1;
         let ll_lim = self.learnt_len.min(self.learnt.len());
         for j in 1..ll_lim {
@@ -2393,8 +2321,6 @@ extend Sat {
         let clause_lbd = self.learnt_lbd();
         let total = self.hints_len;
         let tail = total - n_uip;
-        // `hints[0..n_uip]` is strictly descending in trail position; sort only `hints[n_uip..total]`
-        // and stream-merge the two runs directly into `self.proof`.
         if tail > 1 {
             if tail <= 48 {
                 let hp = self.hints.as_mut_slice();
@@ -2438,7 +2364,6 @@ extend Sat {
         if unlikely(self.inc > ACT_MAX) {
             self.rescale();
         }
-        // The step: the units, the reasons by trail position, the conflict.
         return self.emit_proof_and_learn(n_uip, total, tail, c0_cid, clause_lbd);
     }
 
@@ -2562,7 +2487,6 @@ extend Sat {
             self.proof_len = need;
             self.proof_words = need;
         }
-        // Backjump to the highest level among the other literals, which goes second (watched).
         let mut back: u32 = 0;
         if ll > 1 && likely(ll <= self.learnt.len()) {
             let lp = self.learnt.index_range_mut(0..ll);
@@ -2618,7 +2542,6 @@ extend Sat {
         return clause_lbd;
     }
 
-    // Distinct decision levels among literals of `self.learnt` (called before backjumping).
     fn learnt_lbd(self: &mut Self) u16 {
         let mut count: u32 = 1;
         let ll = self.learnt_len;
@@ -2647,9 +2570,8 @@ extend Sat {
         return pick(count > 0xFFFF, 0xFFFFu16, count as u16);
     }
 
-    // Drop the worst half of non-binary, non-glue learned clauses and sweep them from watch lists.
-    // Proof entries stay in `self.proof` so earlier LRAT ids remain valid; deleted clauses are never
-    // referenced again because they are unlinked from watches and not locked as trail reasons.
+    // Evicts the worst half of high-LBD unlocked learned clauses and sweeps their watches.
+    // Historical proof steps stay intact so earlier LRAT clause ids remain valid; unlinked clauses are never re-read.
     fn reduce_db(self: &mut Self) {
         self.next_reduce = self.conflicts.saturating_add(self.reduce_inc);
         self.reduce_inc = self.reduce_inc.saturating_add(REDUCE_STEP);
@@ -2726,8 +2648,8 @@ extend Sat {
         }
     }
 
-    // Compact live clauses in `pool[orig_pool_end..pool_len]` in place and remap `wlink` crefs, `learnt_crefs`,
-    // and trail reasons so deleted learned clauses reclaim pool memory instead of growing `pool` unboundedly.
+    // Compacts live clauses in `pool[orig_pool_end..pool_len]` in place and remaps `wlink`, `learnt_crefs`,
+    // and trail reasons so deleted learned clauses reclaim pool memory.
     fn compact_pool(self: &mut Self) {
         let orig_end = self.orig_pool_end as usize;
         let plen = self.pool_len;
@@ -2824,7 +2746,6 @@ extend Sat {
         }
     }
 
-    // Unlink all watch entries belonging to `CF_DELETED` learned long clauses and recycle clause slots.
     fn sweep_deleted_watches(self: &mut Self) {
         let orig_end = self.orig_pool_end;
         let nl = self.nl;
@@ -2861,7 +2782,6 @@ extend Sat {
             }
             l += 1;
         }
-        // Mark freed clause slots `NONE` after both watch nodes are unlinked so `compact_pool` skips them.
         let fn_len = self.free_clauses.len();
         let fnp = self.free_clauses.as_slice();
         let cop = self.cref_of.as_mut_slice();
@@ -2873,7 +2793,6 @@ extend Sat {
         }
     }
 
-    // Advance the generation stamp used by root-level probing to skip already-covered literals.
     const fn next_probe_stamp(self: &mut Self) u16 {
         self.probe_stamp = self.probe_stamp.wrapping_add(1);
         if unlikely(self.probe_stamp == 0) {
@@ -2883,9 +2802,7 @@ extend Sat {
         return self.probe_stamp;
     }
 
-    // Gated root-level failed-literal probing: assume top binary-implication candidates at level 1,
-    // derive level-0 units via 1-UIP `analyze` on conflict, and propagate at level 0.
-    // Returns PROBE_CONT to continue CDCL, SAT_REFUTED on root refutation, or SAT_ABORT on budget exhaustion.
+    // Gated root-level failed-literal probing over binary-implication candidates to derive level-0 units via 1-UIP.
     fn probe(self: &mut Self, budget: u32) u8 {
         let pb = budget / 64;
         let probe_budget = pick(pb > PROBE_MAX_STEPS, PROBE_MAX_STEPS, pb);
@@ -2926,7 +2843,6 @@ extend Sat {
             if !has_bin {
                 return PROBE_CONT;
             }
-            // Pack 1-hop binary out-degree in the low 16 bits and 2-hop chain score in the high 16 bits.
             for j in 0..nb {
                 let pair = obp[j];
                 let l0 = (pair >> 32) as usize;
@@ -3018,16 +2934,12 @@ extend Sat {
         return PROBE_CONT;
     }
 
-    // Whether variable `v` of the learned clause follows from the others: every literal of its reason
-    // is in the clause, at level 0, or follows the same way. Uses MiniSat's `abstractLevel` bitmask and
-    // per-conflict failed-variable marking (`seen == 2`) to prune unreachable levels in O(1).
     @noinline
     fn redundant(self: &mut Self, v0: u32, abs_lv: u64) bool {
         let top = self.touched_len;
         let mut touched_len = top;
         let mut hints_len = self.hints_len;
         let mut units_len = self.units_len;
-        // Fast depth-1 check for `v0`'s own reason before initializing `mstack`.
         let v0d = &self.vdata[v0 as usize];
         let r0 = v0d.reason;
         let v0_cid = v0d.aux;
@@ -3302,10 +3214,6 @@ extend Sat {
         self.unwind_trail(keep, lv as usize, true);
     }
 
-    // ---- decisions: a 4-ary max-heap of the variables by activity (SIMD 4-child selection) -------
-
-    // Every activity and the increment halved 18 times: each stays below 2 * ACT_MAX. Built in place
-    // with 4-ary Floyd O(n) heapify (zero allocation).
     @cold
     const fn rescale(self: &mut Self) {
         let mut o: usize = 0;
@@ -3342,8 +3250,6 @@ extend Sat {
         }
     }
 
-    // Batch-bump all `n` distinct variables in `touched[0..n]`. Preserves exact sequential
-    // `bump` semantics (including `rescale` point and `heap_up` order).
     @noinline
     const fn bump_touched_simd(self: &mut Self, n: usize) {
         let inc = self.inc;
@@ -3413,11 +3319,10 @@ extend Sat {
         }
     }
 
-    // The unassigned variable of highest activity, the lower index first, NONE when every variable has a
-    // value: the heap's first unassigned one, or the first unassigned one of activity 0 from `cursor`.
+    // Selects the highest-activity unassigned variable from the 4-ary max-heap `(act << 20) | (HVAR_MASK ^ v)`,
+    // falling back to zero-activity variables by index from `cursor`.
     const fn pick_var(self: &mut Self) u32 {
         let nv = (self.nl >> 1) as u32;
-        // Fast path: when heap top has positive activity it strictly beats any zero-activity `cursor` var.
         for _k in 0..nv + 1 {
             let hl = self.heap_len;
             if hl == 0 || unlikely(hl > self.hact.len()) {
@@ -3501,7 +3406,6 @@ extend Sat {
         self.heap_up_key(p, kv);
     }
 
-    // Whether variable `a` goes before `b`: higher activity, then lower index.
     @always_inline
     const fn before(self: &Self, a: u32, b: u32) bool {
         let x = self.dec[a as usize].act;

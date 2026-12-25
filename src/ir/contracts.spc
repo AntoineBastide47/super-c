@@ -1,17 +1,16 @@
-// Core IR contract-site skipping and entry/return/invariant fact extraction.
-// Kept outside `ir::core` so `CoreArena` remains sealed and opaque across these passes.
+// Core IR contract-site skipping and entry, return, and struct-invariant fact extraction.
+// Operates on `CoreBody` outside `ir::core` so `CoreArena` remains sealed and opaque; skipped
+// contract chains become unreachable empty blocks so downstream passes (inlining, emission) ignore them.
 import ast::ast as *;
 import lexer::token_type as tt;
 import ir::core as *;
 
-/// Skip each contract check of `b` the build does not run: every one, or with `keep_checks` only the
-/// `decreases` measures and the ghost code (`assert .. by`, lemma calls), which have no run-time
-/// check. A conversion into a pattern type (`CT_PATTERN`) runs with `keep_pats`: the build did not
-/// prove it, or runs the contract checks. A skipped chain's blocks become empty `unreachable` ones, so
-/// no later pass reads the check (the inliner's vet rejects an assertion).
-/// `req`, the body's module syntax when every call of the body's function is proved (the build
-/// proves, and C calls no `@export`), else null: a skipped `requires` then holds at the entry, and its
-/// range of a parameter is noted (`entry_ranges`; usize 32-bit under `ptr32`).
+/// Skip contract sites in `b` that the current build does not execute (`!keep_checks`, `CT_DECREASES`,
+/// `CT_PANICS`, ghost sites, and `CT_PATTERN` when `!keep_pats`), leaving pure proved `CT_INVARIANT`
+/// sites as `TM_ASSERT(CP_ASSUME)` for LIR range narrowing.
+/// When `req` is non-null (all calls proved and not `@export`), extracts parameter/return facts from
+/// skipped `requires`/`ensures` into `b.entry_*` (using 32-bit `usize` bounds under `ptr32`).
+/// Safety: if non-null, `req` must point to the `Ast` of `b.module`.
 pub(package) fn skip_contracts(b: &mut CoreBody, keep_checks: bool, keep_pats: bool, req: *const Ast, ptr32: bool) {
     for i in 0..b.contracts.len() {
         let k = b.contracts[i].kind;
@@ -19,12 +18,11 @@ pub(package) fn skip_contracts(b: &mut CoreBody, keep_checks: bool, keep_pats: b
             k,
         )) {
             if k == CT_REQUIRES && req != null {
+                // Safety: caller guarantees non-null `req` points to `b.module`'s `Ast`.
                 note_contract(b, i, unsafe &*req, ptr32, false);
             } else if k == CT_ENSURES && req != null && b.returns == 1 {
                 note_contract(b, i, unsafe &*req, ptr32, true);
             } else if k == CT_INVARIANT && req != null && is_pure_assumed_site(b, i, unsafe &*req) {
-                // Keep pure proved loop invariants as `TM_ASSERT(CP_ASSUME)` so LIR lowers them to
-                // zero-cost `O_ASSUME(AK_COND)` facts for range narrowing and bounds elimination.
                 continue;
             }
             skip_site(b, i);
@@ -32,7 +30,6 @@ pub(package) fn skip_contracts(b: &mut CoreBody, keep_checks: bool, keep_pats: b
     }
 }
 
-// Whether type `ty` is a primitive non-`int` integer or bool scalar lowerable directly to LIR.
 const fn is_lowerable_int_or_bool(a: &Ast, ty: TypeId) bool {
     if ty == TYPE_NONE {
         return false;
@@ -45,8 +42,6 @@ const fn is_lowerable_int_or_bool(a: &Ast, ty: TypeId) bool {
     return bt == BuiltinType::BT_BOOL || bt_int_width(bt, false) != 0;
 }
 
-// Whether a proved `CT_INVARIANT` site `i` consists solely of pure primitive scalar comparisons
-// terminating in `TM_ASSERT(CP_ASSUME)` (no calls, no drops, no `int` math type, no side effects).
 fn is_pure_assumed_site(b: &CoreBody, i: usize, a: &Ast) bool {
     let s = b.contracts[i];
     if s.check as usize >= b.blocks_len() {
@@ -123,8 +118,6 @@ fn is_pure_assumed_site(b: &CoreBody, i: usize, a: &Ast) bool {
     return nblks > 0;
 }
 
-// Whether block `blk` reaches `target` when `cl == false` solely through gotos and `&&` false-edges
-// (`TM_SWITCH` on `cl` taking default `t0`) without overwriting `cl`.
 const fn reaches_check_false(b: &CoreBody, blk: BlockId, target: BlockId, cl: u32) bool {
     let mut cur = blk;
     for _ in 0..16 {
@@ -156,7 +149,6 @@ const fn reaches_check_false(b: &CoreBody, blk: BlockId, target: BlockId, cl: u3
     return false;
 }
 
-// Find the `RV_BINARY` assigned to local `cl` in block `blk` (directly or via one `RV_USE` temp).
 fn note_block_compare(b: &mut CoreBody, blk: BlockId, cl: u32, a: &Ast, ptr32: bool, for_ret: bool) {
     let bk = b.block(blk);
     let mut src = u32::MAX;
@@ -193,7 +185,6 @@ fn note_block_compare(b: &mut CoreBody, blk: BlockId, cl: u32, a: &Ast, ptr32: b
     }
 }
 
-// Collect every block in the `&&` chain feeding `cl` that must hold for the contract assertion to pass.
 fn collect_and_chain(
     b: &CoreBody,
     bits: &Vector<u64>,
@@ -233,8 +224,6 @@ fn collect_and_chain(
     }
 }
 
-/// The range and pairwise parameter relations (`!for_ret`) or return-value range (`for_ret`)
-/// that contract site `i` of `b` states (`entry_ranges`, `entry_rels`).
 fn note_contract(b: &mut CoreBody, i: usize, a: &Ast, ptr32: bool, for_ret: bool)
     panics if true
 {
@@ -258,7 +247,6 @@ fn note_contract(b: &mut CoreBody, i: usize, a: &Ast, ptr32: bool, for_ret: bool
     }
 }
 
-// Whether type `ty` is an infinite-precision specification integer (`int` or `nat`).
 const fn is_math_int(a: &Ast, ty: TypeId) bool {
     let t = *a.type_at(ty);
     if t.kind != TypeKind::TYPE_BUILTIN {
@@ -268,8 +256,6 @@ const fn is_math_int(a: &Ast, ty: TypeId) bool {
     return bt == BuiltinType::BT_INT || bt == BuiltinType::BT_NAT;
 }
 
-// Resolve an operand in `blk` to an integer/null constant: `(ok, val, is_signed)`.
-// Peels at most one local `RV_USE` or lossless `RV_CAST` (to `int`/`nat` or zero pointer cast).
 const fn resolve_const_int(b: &CoreBody, blk: BlockId, x: OperandId, a: &Ast) (bool, u64, bool) {
     let o = b.operand(x);
     if o.kind == OP_CONST && b.constant(o.data).kind == CK_INT {
@@ -315,7 +301,6 @@ const fn resolve_const_int(b: &CoreBody, blk: BlockId, x: OperandId, a: &Ast) (b
     return found, val, csg;
 }
 
-// Resolve operand `x` in `blk` to a PlaceId directly or via one local `RV_USE` / lossless `as int` `RV_CAST`.
 const fn resolve_place(b: &CoreBody, blk: BlockId, x: OperandId, a: &Ast) PlaceId {
     let o = b.operand(x);
     if o.kind != OP_COPY && o.kind != OP_MOVE {
@@ -349,7 +334,6 @@ const fn resolve_place(b: &CoreBody, blk: BlockId, x: OperandId, a: &Ast) PlaceI
     return found;
 }
 
-// Whether two places name the same base local and exact same projection chain.
 const fn same_place(b: &CoreBody, p1: PlaceId, p2: PlaceId) bool {
     if p1 == p2 {
         return true;
@@ -369,8 +353,6 @@ const fn same_place(b: &CoreBody, p1: PlaceId, p2: PlaceId) bool {
     return true;
 }
 
-// Whether `pid` is a parameter field path: optional single `PJ_DEREF` of a reference parameter,
-// followed by 1+ `PJ_FIELD` projections. Under `for_ret`, the field must be immutable across the call.
 const fn is_param_field(b: &CoreBody, pid: PlaceId, a: &Ast, for_ret: bool) bool {
     if pid == IR_NONE || pid as usize >= b.places_len() {
         return false;
@@ -403,7 +385,6 @@ const fn is_param_field(b: &CoreBody, pid: PlaceId, a: &Ast, for_ret: bool) bool
     return true;
 }
 
-// Map comparison token `op` to `(swap, REL_*)`, or `(false, u64::MAX)`.
 const fn rel_of_op(op: u8) (bool, u64) {
     if op == tt::TokenType::EqualEqual as u8 {
         return false, REL_EQ;
@@ -426,7 +407,6 @@ const fn rel_of_op(op: u8) (bool, u64) {
     return false, u64::MAX;
 }
 
-// Compute tight `[lo, hi]` from `val <o> c` for an integer of width `w` and signedness `sg`.
 const fn range_of_cmp(o: u8, c: u64, w: u32, sg: bool) (bool, u64, u64) {
     let m = if w >= 64 {
         ~0u64
@@ -487,8 +467,6 @@ const fn flip_cmp(op: u8) u8 {
     return op;
 }
 
-// Classify a resolved place for `note_compare`:
-// kind 0 = none, kind 1 = scalar param/ret local (id = LocalId or REL_RET_LOCAL), kind 2 = param field (id = PlaceId).
 const fn classify_place(b: &CoreBody, pid: PlaceId, a: &Ast, for_ret: bool) (u8, u32, TypeId) {
     if pid == IR_NONE {
         return 0, u32::MAX, TYPE_NONE;
@@ -511,7 +489,6 @@ const fn classify_place(b: &CoreBody, pid: PlaceId, a: &Ast, for_ret: bool) (u8,
     return 0, u32::MAX, TYPE_NONE;
 }
 
-// `entry_ranges` / `entry_rels` / `entry_nonnull` / `entry_field_ranges` / `entry_field_rels` of `x op y`.
 fn note_compare(b: &mut CoreBody, blk: BlockId, x: OperandId, y: OperandId, op: u8, a: &Ast, ptr32: bool, for_ret: bool) {
     let rx = resolve_place(b, blk, x, a);
     let ry = resolve_place(b, blk, y, a);
@@ -519,7 +496,6 @@ fn note_compare(b: &mut CoreBody, blk: BlockId, x: OperandId, y: OperandId, op: 
     let (cky, cvy, csgy) = resolve_const_int(b, blk, y, a);
     let (kx, idx, tx) = classify_place(b, rx, a, for_ret);
     let (ky, idy, ty) = classify_place(b, ry, a, for_ret);
-    // 1. Pointer non-null: `p != null` (requires) or `r != null` (ensures).
     if op == tt::TokenType::BangEqual as u8 {
         if kx == 1 && cky && cvy == 0 && a.type_at(tx).kind == TypeKind::TYPE_POINTER {
             if for_ret && idx == REL_RET_LOCAL {
@@ -542,9 +518,7 @@ fn note_compare(b: &mut CoreBody, blk: BlockId, x: OperandId, y: OperandId, op: 
             }
         }
     }
-    // 2. Pairwise relation: param-param, ret-param, param-field, ret-field, or field-field.
     if kx != 0 && ky != 0 {
-        // Under `ensures`, at least one side must be `ret` (`REL_RET_LOCAL`), and not both.
         if for_ret && !((kx == 1 && idx == REL_RET_LOCAL) != (ky == 1 && idy == REL_RET_LOCAL)) {
             return;
         }
@@ -604,7 +578,6 @@ fn note_compare(b: &mut CoreBody, blk: BlockId, x: OperandId, y: OperandId, op: 
         }
         return;
     }
-    // 3. Value-to-constant range: param/ret range (`entry_ranges`) or entry field range (`entry_field_ranges`).
     let (ek, eid, ety, cv, csg, o) = if kx != 0 && cky {
         (kx, idx, tx, cvy, csgy, op)
     } else if ky != 0 && ckx {
@@ -612,7 +585,6 @@ fn note_compare(b: &mut CoreBody, blk: BlockId, x: OperandId, y: OperandId, op: 
     } else {
         return;
     };
-    // Under `ensures`, only `ret <op> CONST` is a return range (not post-call param/field ranges).
     if for_ret && !(ek == 1 && eid == REL_RET_LOCAL) {
         return;
     }
@@ -626,7 +598,6 @@ fn note_compare(b: &mut CoreBody, blk: BlockId, x: OperandId, y: OperandId, op: 
         return;
     }
     let sg = !bt_is_unsigned(bt);
-    // Reject constants (e.g. from `as int`) that lie outside the target type's representable range.
     let mask = if w >= 64 {
         ~0u64
     } else {
@@ -672,7 +643,6 @@ fn note_compare(b: &mut CoreBody, blk: BlockId, x: OperandId, y: OperandId, op: 
         b.entry_ranges.push(hi);
         return;
     }
-    // `ek == 2`: entry field range (`requires s.len > 0`, `self.repr.small.len >= 0x80`, ...).
     for e in 0..b.entry_field_ranges.len() / 3 {
         let ep = (b.entry_field_ranges[3 * e] >> 1) as PlaceId;
         if same_place(b, ep, eid) && (b.entry_field_ranges[3 * e] & 1) == sg as u64 {
@@ -687,10 +657,8 @@ fn note_compare(b: &mut CoreBody, blk: BlockId, x: OperandId, y: OperandId, op: 
     b.entry_field_ranges.push(hi);
 }
 
-/// The blocks of `b` that no build runs, as bits: all of them for the body of a spec function or a lemma
-/// (`whole`); else those of the contract sites, every site but a pattern type's without `checks_run`, else
-/// the ghost code and the measures (as `skip_contracts`). A read in them moves nothing and uses no value:
-/// the borrow check skips it.
+/// Return a block bitset of non-executed blocks in `b` (all blocks if `whole`, else skipped contract
+/// sites) so borrowck ignores ghost reads and moves inside them.
 pub(package) fn ghost_blocks(b: &CoreBody, checks_run: bool, whole: bool) Vector<u64> {
     let mut out = Vector::<u64>::new();
     if whole {
@@ -713,10 +681,8 @@ pub(package) fn ghost_blocks(b: &CoreBody, checks_run: bool, whole: bool) Vector
     return out;
 }
 
-/// The block a jump of `b` to `blk` reaches: past a site that starts there, which the evaluator does not
-/// run (a body it runs before the proofs still holds the site): a ghost site, a `panics if` (where the
-/// function may panic, no check), and with `all` a contract check too (no `-fcontract-checks`, no proof
-/// run: a clause may call a spec function).
+/// Advance past any contract site starting at `blk` that CTFE does not execute (ghost, `panics if`,
+/// `decreases`, and all contract checks when `all` is set).
 pub(package) const fn past_site(b: &CoreBody, blk: BlockId, all: bool) BlockId {
     for i in 0..b.contracts.len() {
         let s = b.contracts[i];
@@ -727,7 +693,8 @@ pub(package) const fn past_site(b: &CoreBody, blk: BlockId, all: bool) BlockId {
     return blk;
 }
 
-/// Skip contract check `i` of `b` (`skip_contracts`).
+/// Redirect all edges targeting contract site `i`'s chain to its continuation and mark chain blocks unreachable.
+/// Panics: `i >= b.contracts.len()`.
 pub(package) fn skip_site(b: &mut CoreBody, i: usize)
     panics if true
 {
@@ -735,8 +702,6 @@ pub(package) fn skip_site(b: &mut CoreBody, i: usize)
     let mut bits = Vector::<u64>::new();
     bits.resize_default((b.blocks_len() + 63) / 64);
     site_mark(b, s, &mut bits);
-    // Every edge into the check goes to its continuation: the site's predecessor's, and the edges of
-    // the blocks the drop elaboration put before it (a local dropped before an `ensures`).
     for blk in 0..b.blocks_len() {
         if in_blocks(&bits, blk as u32) {
             continue;
@@ -803,9 +768,8 @@ fn collect_tail_ensures(b: &CoreBody, jumps: &Vector<BlockId>, out: &mut Vector<
     }
 }
 
-/// Skip the `ensures` checks on the path from each call of `b`'s function to itself that the
-/// tail-call pass converted in `conv` (a copy of `b` whose `ensures` checks were skipped, then
-/// converted): the jump replaces those checks, which the proof covers.
+/// Skip `ensures` checks lying on the post-call return path of self tail calls converted in `conv`.
+/// Panics: an internal block or site index is out of bounds.
 pub(package) fn skip_tail_ensures(b: &mut CoreBody, conv: &CoreBody)
     panics if true
 {
@@ -816,8 +780,7 @@ pub(package) fn skip_tail_ensures(b: &mut CoreBody, conv: &CoreBody)
     }
 }
 
-// Encode a `PJ_FIELD` projection: positional index in low 31 bits, or field decl `NodeId` with bit 31 set
-// when `data == IR_NONE` (named struct fields in Core IR carry their `NodeId` in `sub`).
+// Encode a `PJ_FIELD` projection: positional index in low 31 bits, or field `NodeId | (1 << 31)` when `data == IR_NONE`.
 const fn inv_field_key(p: Projection) u32 {
     if p.data != IR_NONE {
         return p.data;
@@ -828,8 +791,6 @@ const fn inv_field_key(p: Projection) u32 {
     return IR_NONE;
 }
 
-// Resolve operand `x` in invariant body `ib` (at block `blk`) to a 1- or 2-level field path of `self`
-// (param local `ib.returns`), returning `(true, f1, sub1)` where `sub1 == IR_NONE` for a direct field.
 const fn inv_self_field(ib: &CoreBody, blk: BlockId, x: OperandId, ia: &Ast) (bool, u32, u32) {
     let pid = resolve_place(ib, blk, x, ia);
     if pid == IR_NONE {
@@ -866,7 +827,6 @@ const fn inv_self_field(ib: &CoreBody, blk: BlockId, x: OperandId, ia: &Ast) (bo
     return false, 0, IR_NONE;
 }
 
-// Recognize `self.f % k` or `self.f & (k - 1)` (power-of-two `k > 1`) assigned to operand `x` in `blk`.
 const fn inv_self_rem(ib: &CoreBody, blk: BlockId, x: OperandId, ia: &Ast) (bool, u32, u32, u64) {
     let o = ib.operand(x);
     if o.kind != OP_COPY && o.kind != OP_MOVE {
@@ -909,9 +869,6 @@ const fn inv_self_rem(ib: &CoreBody, blk: BlockId, x: OperandId, ia: &Ast) (bool
     return false, 0, IR_NONE, 0;
 }
 
-// Whether block `blk` unconditionally returns constant `false` when `sw_loc` (the local just tested
-// by a `TM_SWITCH` whose default arm enters `blk`, or `IR_NONE`) is `false` (`0`), following at most
-// 16 `TM_GOTO` / `TM_DROP` hops and nested short-circuit `&&` switches.
 const fn returns_bool_false(ib: &CoreBody, blk: BlockId, sw_loc: u32) bool {
     let mut cur = blk;
     let mut set_false = sw_loc == 0;
@@ -969,7 +926,6 @@ const fn returns_bool_false(ib: &CoreBody, blk: BlockId, sw_loc: u32) bool {
     return false;
 }
 
-// Record one pure field fact from invariant comparison `x op y` (in block `blk` of `ib`) onto `out`.
 fn note_inv_cmp(out: &mut Vector<FieldFact>, ib: &CoreBody, blk: BlockId, x: OperandId, y: OperandId, op: u8, ia: &Ast) {
     if out.len() >= 16 {
         return;
@@ -1100,10 +1056,9 @@ fn note_inv_cmp(out: &mut Vector<FieldFact>, ib: &CoreBody, blk: BlockId, x: Ope
     }
 }
 
-/// Recognize a 0-arg `spec fn` body of the form `if sizeof(G) == 0 { ... } else { C / sizeof(G) }`
-/// (with optional `as int`/`as nat` cast), returning `(true, C, gp_decl)` where `gp_decl` is the
-/// `TYPE_GENERIC` parameter node of `G`. `stat_consts` supplies `(local_idx, val)` pairs for
-/// `LS_STATIC_REF` immutable `const` locals (such as `isize::MAX`).
+/// Recognize a 0-arg `spec fn` returning `if sizeof(G) == 0 { ... } else { C / sizeof(G) }`,
+/// returning `(true, C, gp_decl)` where `gp_decl` is `G`'s `TYPE_GENERIC` node; `stat_consts` supplies
+/// `(local_idx, val)` bindings for `LS_STATIC_REF` constants such as `isize::MAX`.
 pub(package) fn spec_fn_const_div_sizeof(cb: &CoreBody, ca: &Ast, stat_consts: Slice<(u32, u64)>) (bool, u64, NodeId) {
     if cb.args != 0 || cb.returns != 1 || cb.blocks_len() < 3 {
         return false, 0, NODE_NONE;
@@ -1112,8 +1067,6 @@ pub(package) fn spec_fn_const_div_sizeof(cb: &CoreBody, ca: &Ast, stat_consts: S
     if nl == 0 || nl > 128 {
         return false, 0, NODE_NONE;
     }
-    // Per-local symbolic tag across the linear entry -> switch -> non-zero-branch path.
-    // 0 = none, 1 = sizeof(gp), 2 = const(val), 3 = sizeof(gp) == 0, 4 = sizeof(gp) != 0, 5 = const / sizeof(gp)
     let mut lk = [0u8; 128];
     let mut lv = [0u64; 128];
     let mut lgp = [NODE_NONE; 128];
@@ -1299,9 +1252,8 @@ pub(package) fn spec_fn_const_div_sizeof(cb: &CoreBody, ca: &Ast, stat_consts: S
     return false, 0, NODE_NONE;
 }
 
-/// Extract pure field facts from a proved struct `invariant` body `ib` into `out` (with `param == 0`).
-/// `div_fns` carries `(callee_node, num, callee_gidx)` entries for 0-arg `spec fn` helpers proved by
-/// `spec_fn_const_div_sizeof` in the same module.
+/// Extract pure field facts from proved struct `invariant` body `ib` into `out` (`param == 0`),
+/// resolving 0-arg `spec fn` upper bounds listed in `div_fns` as `(callee_node, num, callee_gidx)`.
 pub(package) fn extract_struct_inv(
     out: &mut Vector<FieldFact>,
     ib: &CoreBody,
@@ -1347,7 +1299,6 @@ pub(package) fn extract_struct_inv(
         }
     }
 
-    // Walk top-level entry comparison(s) in `ib` (`return f1 <op> f2`, or `&&` chain across pure calls).
     let mut cur = ib.entry;
     for _step in 0..64 {
         if cur as usize >= ib.blocks_len() {
@@ -1365,9 +1316,6 @@ pub(package) fn extract_struct_inv(
             IR_NONE
         };
         let is_and_sw = sw_loc != IR_NONE && returns_bool_false(ib, bk.term.t0, sw_loc);
-        // Resolve the local whose `RV_BINARY` comparison feeds `TM_RETURN` (local 0), `is_and_sw`
-        // (`sw_loc`), or a `TM_GOTO`/`TM_DROP` into a join block where `dst == false` unconditionally
-        // returns `false` (RHS of a nested `(a && b) && c` conjunct).
         let mut cmp_loc: u32 = if bk.term.kind == TM_RETURN {
             0
         } else if is_and_sw {
@@ -1447,8 +1395,6 @@ pub(package) fn extract_struct_inv(
                 let before = out.len();
                 note_inv_cmp(out, ib, cur, r.a, r.b, op, ia);
                 if out.len() == before && out.len() < 16 {
-                    // Also match cross-block `self.f <= Self::max_len()` (where `self.f as int` was
-                    // computed in a predecessor block before the `TM_CALL`).
                     let (mut fx, mut f1, mut sub1) = inv_self_field(ib, cur, r.a, ia);
                     if !fx {
                         let oa = ib.operand(r.a);

@@ -1,48 +1,44 @@
-// Experimental custom backends (`backend.artifacts.experimental.v1`): a backend consumes the frozen LIR of a
-// program and returns named artifacts. The program is complete and verified before a backend sees it, and
-// a backend gets it shared: it cannot change the program, resolution or type checking. A backend must
-// implement exactly this compiler's interface version. The native code generators are a backend of the same
-// interface (`NativeBackend`). An in-process backend shares the compiler's address space.
+// Pluggable LIR code-generation backend interface and native backend adapter (`api::backend`).
+// Verifies backend interface version, target support, and LIR validity before emission, then sorts
+// and validates emitted artifact names for deterministic builds.
 import api::errors as *;
 import api::lir as lir;
 import target::native as native;
 import target::table as tgt;
 
-/// The backend interface version this compiler runs; a backend that implements another is rejected.
+/// Expected return value of `Backend::api_version` for this compiler release.
 pub const BACKEND_API: u32 = 1;
 
-/// One output of a backend: a file name, relative to the output directory and without directories, and its
-/// bytes.
+/// Single named binary output produced by a backend (for example, an object file).
 pub struct Artifact {
     pub name: String,
     pub bytes: Vector<u8>,
 }
 
-/// A code generator over LIR.
+/// Code-generation backend consuming verified LIR (`api::lir::Program`) and emitting `Artifact`s.
 pub interface Backend {
-    /// The interface version it implements: `BACKEND_API` of the compiler it was written for.
     fn api_version(self: &Self) u32;
-    /// Whether it generates code for operating system `os` and instruction set `isa` (`target::table`
-    /// names: `macos`, `linux`, `windows`, ...; `aarch64`, `x86_64`, ...).
     fn supports(self: &Self, os: str, isa: str) bool;
-    /// Push the artifacts of `prog` for `os` and `isa` into `out`.
     fn emit(self: &mut Self, prog: &lir::Program, os: str, isa: str, out: &mut Vector<Artifact>) Result<Unit, ApiError>;
 }
 
-/// The compiler's native code generators: one object file `program.o`, Mach-O, ELF or COFF.
+/// Built-in backend delegating to the compiler's native object emitter (`target::native`).
 pub struct NativeBackend {}
 
 extend NativeBackend as Backend {
+    /// Return `BACKEND_API`.
     pub fn api_version(self: &Self) u32 {
         return BACKEND_API;
     }
 
+    /// Return true if the built-in native codegen supports `(os, isa)`.
     pub fn supports(self: &Self, os: str, isa: str) bool {
         let o = tgt::axis_index(os, false);
         let i = tgt::axis_index(isa, true);
         return o >= 0 && i >= 0 && native::supported(o, i);
     }
 
+    /// Emit a single native object artifact named `"program.o"` for `(os, isa)`.
     pub fn emit(self: &mut Self, prog: &lir::Program, os: str, isa: str, out: &mut Vector<Artifact>) Result<
         Unit,
         ApiError
@@ -53,10 +49,8 @@ extend NativeBackend as Backend {
     }
 }
 
-/// The artifacts backend `b` makes of `prog` for `os` and `isa`, sorted by name. `VersionMismatch` for a
-/// backend of another interface version; `UnsupportedCapability` for a target it does not support;
-/// `VerificationFailed` when `prog` does not verify, or for an artifact name that is empty, holds a
-/// directory, or repeats.
+/// Verify `b` and `prog`, emit artifacts for `(os, isa)`, and return them sorted by name.
+/// Errors: `VersionMismatch`, `UnsupportedCapability`, or `VerificationFailed`.
 pub fn run(b: &mut dyn Backend, prog: &lir::Program, os: str, isa: str) Result<Vector<Artifact>, ApiError> {
     if b.api_version() != BACKEND_API {
         return Err(
@@ -81,7 +75,8 @@ pub fn run(b: &mut dyn Backend, prog: &lir::Program, os: str, isa: str) Result<V
     return Ok(out);
 }
 
-/// Sort `out` by name; `VerificationFailed` for a name that is empty, holds a directory, or repeats.
+/// Sort `out` by ascending artifact name and reject empty, path-separator, traversal, or duplicate names.
+/// Errors: `VerificationFailed` if any artifact name is invalid or duplicated.
 pub fn sort_artifacts(out: &mut Vector<Artifact>) Result<Unit, ApiError> {
     out.sort_by(
         |x: &Artifact, y: &Artifact| {

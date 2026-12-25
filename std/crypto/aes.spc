@@ -1,15 +1,14 @@
-// AES-128, AES-256 (FIPS 197) and AES-GCM (NIST SP 800-38D), proved: every entry point meets the
-// standard's specification and runs in constant time on keys, blocks, plaintexts, ciphertexts, AAD and
-// tags. Hardware AES-NI / PCLMULQDQ (x86-64 `x86-64-v2+` and above) and FEAT_AES / FEAT_PMULL (arm64)
-// are used automatically when the CPU supports them; `_portable` runs the proved software path.
-// Import with `import std::crypto::aes;`.
-
+// Formally verified constant-time AES-128, AES-256 (FIPS 197), and AES-GCM (NIST SP 800-38D).
+// Dispatches automatically to AES-NI/PCLMULQDQ (x86-64) or FEAT_AES/FEAT_PMULL (aarch64) when
+// supported, with proved constant-time software fallbacks (`*_portable`). Every entry point runs
+// in `@constant_time` on keys, blocks, plaintexts, ciphertexts, AAD, and tags; never reuse a
+// 96-bit nonce under the same AES-GCM key.
 import std::cpu;
 import std::cpu::detect;
 import std::crypto::secret as *;
 import std::spec::seq as *;
 
-/// The values of a 32-byte secret key.
+/// Extract the ghost byte values of a 32-byte secret key.
 pub spec fn bytes32(x: [Secret<u8>; 32]) [u8; 32] {
     return [
         x[0].value(),
@@ -47,9 +46,7 @@ pub spec fn bytes32(x: [Secret<u8>; 32]) [u8; 32] {
     ];
 }
 
-// ---- FIPS 197 Key Expansion specifications ----
-
-// Next 16-byte round key for AES-128 from the previous round key and round constant `rc`.
+/// Compute the next 16-byte AES-128 round key from previous round key `p` and round constant `rc`.
 @opaque
 pub spec fn key_step_128(p: [u8; 16], rc: u8) [u8; 16] {
     let w0 = p[0] ^ aes_sbox(p[13]) ^ rc;
@@ -71,7 +68,7 @@ pub spec fn key_step_128(p: [u8; 16], rc: u8) [u8; 16] {
     return [w0, w1, w2, w3, w4, w5, w6, w7, w8, w9, w10, w11, w12, w13, w14, w15];
 }
 
-/// FIPS 197 AES-128 key schedule: 11 round keys from a 16-byte key.
+/// Expand a 16-byte key into 11 FIPS 197 AES-128 round keys.
 @opaque
 pub spec fn key_expand_128(key: [u8; 16]) [[u8; 16]; 11] {
     let k0 = key;
@@ -88,7 +85,7 @@ pub spec fn key_expand_128(key: [u8; 16]) [[u8; 16]; 11] {
     return [k0, k1, k2, k3, k4, k5, k6, k7, k8, k9, k10];
 }
 
-// Even round key for AES-256 (`i mod 8 == 0`): `SubWord(RotWord(prev1[12..16])) ^ rc` XOR `prev2`.
+/// Compute an even AES-256 round key (`i mod 8 == 0`) from `prev2`, `prev1`, and `rc`.
 @opaque
 pub spec fn key_step_256_even(prev2: [u8; 16], prev1: [u8; 16], rc: u8) [u8; 16] {
     let w0 = prev2[0] ^ aes_sbox(prev1[13]) ^ rc;
@@ -110,7 +107,7 @@ pub spec fn key_step_256_even(prev2: [u8; 16], prev1: [u8; 16], rc: u8) [u8; 16]
     return [w0, w1, w2, w3, w4, w5, w6, w7, w8, w9, w10, w11, w12, w13, w14, w15];
 }
 
-// Odd round key for AES-256 (`i mod 8 == 4`): `SubWord(prev1[12..16])` XOR `prev2`.
+/// Compute an odd AES-256 round key (`i mod 8 == 4`) from `prev2` and `prev1`.
 @opaque
 pub spec fn key_step_256_odd(prev2: [u8; 16], prev1: [u8; 16]) [u8; 16] {
     let w0 = prev2[0] ^ aes_sbox(prev1[12]);
@@ -132,7 +129,7 @@ pub spec fn key_step_256_odd(prev2: [u8; 16], prev1: [u8; 16]) [u8; 16] {
     return [w0, w1, w2, w3, w4, w5, w6, w7, w8, w9, w10, w11, w12, w13, w14, w15];
 }
 
-/// FIPS 197 AES-256 key schedule: 15 round keys from a 32-byte key.
+/// Expand a 32-byte key into 15 FIPS 197 AES-256 round keys.
 @opaque
 pub spec fn key_expand_256(key: [u8; 32]) [[u8; 16]; 15] {
     let k0: [u8; 16] = [
@@ -187,21 +184,19 @@ pub spec fn key_expand_256(key: [u8; 32]) [[u8; 16]; 15] {
     return [k0, k1, k2, k3, k4, k5, k6, k7, k8, k9, k10, k11, k12, k13, k14];
 }
 
-// ---- FIPS 197 Cipher & Inverse Cipher specifications ----
-
-// Standard FIPS 197 Section 5.3 inverse round (`InvShiftRows`, `InvSubBytes`, `AddRoundKey`, `InvMixColumns`).
+/// Apply one FIPS 197 Section 5.3 standard inverse AES round (`InvShiftRows`, `InvSubBytes`, `AddRoundKey`, `InvMixColumns`).
 @opaque
 pub spec fn aes_inv_round_std(s: [u8; 16], rk: [u8; 16]) [u8; 16] {
     return aes_inv_mix_columns(aes_add_round_key(aes_inv_sub_bytes(aes_inv_shift_rows(s)), rk));
 }
 
-// Standard FIPS 197 Section 5.3 final inverse round (`InvShiftRows`, `InvSubBytes`, `AddRoundKey`).
+/// Apply the final FIPS 197 Section 5.3 inverse AES round (`InvShiftRows`, `InvSubBytes`, `AddRoundKey`).
 @opaque
 pub spec fn aes_inv_last_std(s: [u8; 16], rk: [u8; 16]) [u8; 16] {
     return aes_add_round_key(aes_inv_sub_bytes(aes_inv_shift_rows(s)), rk);
 }
 
-// State after `r` rounds (`0..=9`) of AES-128 encryption.
+/// Return the AES-128 cipher state after `r` (`0..=9`) encryption rounds under round keys `rk`.
 pub spec fn enc_rounds_128(rk: [[u8; 16]; 11], block: [u8; 16], r: u32) [u8; 16]
     requires r <= 9
     decreases r
@@ -213,20 +208,20 @@ pub spec fn enc_rounds_128(rk: [[u8; 16]; 11], block: [u8; 16], r: u32) [u8; 16]
     };
 }
 
-/// FIPS 197 AES-128 block encryption with expanded round keys `rk`.
+/// Encrypt `block` with pre-expanded FIPS 197 AES-128 round keys `rk`.
 @opaque
 pub spec fn encrypt_128_rk(rk: [[u8; 16]; 11], block: [u8; 16]) [u8; 16] {
     return aes_enc_last(enc_rounds_128(rk, block, 9), rk[10]);
 }
 
-/// FIPS 197 AES-128 block encryption.
+/// Encrypt `block` under FIPS 197 AES-128 with 16-byte `key`.
 @opaque
 pub spec fn encrypt_128(key: [u8; 16], block: [u8; 16]) [u8; 16] {
     let rk = key_expand_128(key);
     return aes_enc_last(enc_rounds_128(rk, block, 9), rk[10]);
 }
 
-// State after `r` rounds (`0..=9`) of AES-128 standard decryption.
+/// Return the AES-128 inverse cipher state after `r` (`0..=9`) decryption rounds under `rk`.
 pub spec fn dec_rounds_128(rk: [[u8; 16]; 11], block: [u8; 16], r: u32) [u8; 16]
     requires r <= 9
     decreases r
@@ -238,19 +233,19 @@ pub spec fn dec_rounds_128(rk: [[u8; 16]; 11], block: [u8; 16], r: u32) [u8; 16]
     };
 }
 
-/// FIPS 197 AES-128 block decryption (standard Inverse Cipher, Section 5.3) with expanded round keys `rk`.
+/// Decrypt `block` using FIPS 197 Section 5.3 Inverse Cipher with AES-128 round keys `rk`.
 @opaque
 pub spec fn decrypt_128_rk(rk: [[u8; 16]; 11], block: [u8; 16]) [u8; 16] {
     return aes_inv_last_std(dec_rounds_128(rk, block, 9), rk[0]);
 }
 
-/// FIPS 197 AES-128 block decryption.
+/// Decrypt `block` under FIPS 197 AES-128 with 16-byte `key`.
 @opaque
 pub spec fn decrypt_128(key: [u8; 16], block: [u8; 16]) [u8; 16] {
     return decrypt_128_rk(key_expand_128(key), block);
 }
 
-// State after `r` rounds (`0..=13`) of AES-256 encryption.
+/// Return the AES-256 cipher state after `r` (`0..=13`) encryption rounds under round keys `rk`.
 pub spec fn enc_rounds_256(rk: [[u8; 16]; 15], block: [u8; 16], r: u32) [u8; 16]
     requires r <= 13
     decreases r
@@ -262,20 +257,20 @@ pub spec fn enc_rounds_256(rk: [[u8; 16]; 15], block: [u8; 16], r: u32) [u8; 16]
     };
 }
 
-/// FIPS 197 AES-256 block encryption with expanded round keys `rk`.
+/// Encrypt `block` with pre-expanded FIPS 197 AES-256 round keys `rk`.
 @opaque
 pub spec fn encrypt_256_rk(rk: [[u8; 16]; 15], block: [u8; 16]) [u8; 16] {
     return aes_enc_last(enc_rounds_256(rk, block, 13), rk[14]);
 }
 
-/// FIPS 197 AES-256 block encryption.
+/// Encrypt `block` under FIPS 197 AES-256 with 32-byte `key`.
 @opaque
 pub spec fn encrypt_256(key: [u8; 32], block: [u8; 16]) [u8; 16] {
     let rk = key_expand_256(key);
     return aes_enc_last(enc_rounds_256(rk, block, 13), rk[14]);
 }
 
-// State after `r` rounds (`0..=13`) of AES-256 standard decryption.
+/// Return the AES-256 inverse cipher state after `r` (`0..=13`) decryption rounds under `rk`.
 pub spec fn dec_rounds_256(rk: [[u8; 16]; 15], block: [u8; 16], r: u32) [u8; 16]
     requires r <= 13
     decreases r
@@ -287,21 +282,19 @@ pub spec fn dec_rounds_256(rk: [[u8; 16]; 15], block: [u8; 16], r: u32) [u8; 16]
     };
 }
 
-/// FIPS 197 AES-256 block decryption (standard Inverse Cipher, Section 5.3) with expanded round keys `rk`.
+/// Decrypt `block` using FIPS 197 Section 5.3 Inverse Cipher with AES-256 round keys `rk`.
 @opaque
 pub spec fn decrypt_256_rk(rk: [[u8; 16]; 15], block: [u8; 16]) [u8; 16] {
     return aes_inv_last_std(dec_rounds_256(rk, block, 13), rk[0]);
 }
 
-/// FIPS 197 AES-256 block decryption.
+/// Decrypt `block` under FIPS 197 AES-256 with 32-byte `key`.
 @opaque
 pub spec fn decrypt_256(key: [u8; 32], block: [u8; 16]) [u8; 16] {
     return decrypt_256_rk(key_expand_256(key), block);
 }
 
-// ---- NIST SP 800-38D AES-GCM specifications ----
-
-/// Counter block `nonce || be32(ctr)` (SP 800-38D, 7.1).
+/// Build the 16-byte GCM counter block `nonce || be32(ctr)` (SP 800-38D Section 7.1).
 @opaque
 pub spec fn gcm_ctr_block(nonce: [u8; 12], ctr: u32) [u8; 16] {
     return [
@@ -324,7 +317,7 @@ pub spec fn gcm_ctr_block(nonce: [u8; 12], ctr: u32) [u8; 16] {
     ];
 }
 
-/// Byte `pos` of the AES-128-GCM keystream (`GCTR(K, inc32(J0), ...)`).
+/// Return byte `pos` of the AES-128-GCM keystream `GCTR(K, inc32(J0), ...)`.
 @opaque
 pub spec fn gctr_stream_128(key: [u8; 16], nonce: [u8; 12], pos: int) u8
     requires pos >= 0
@@ -333,7 +326,7 @@ pub spec fn gctr_stream_128(key: [u8; 16], nonce: [u8; 12], pos: int) u8
     return encrypt_128(key, gcm_ctr_block(nonce, ctr))[(pos % 16) as usize];
 }
 
-/// Byte `pos` of the AES-256-GCM keystream (`GCTR(K, inc32(J0), ...)`).
+/// Return byte `pos` of the AES-256-GCM keystream `GCTR(K, inc32(J0), ...)`.
 @opaque
 pub spec fn gctr_stream_256(key: [u8; 32], nonce: [u8; 12], pos: int) u8
     requires pos >= 0
@@ -342,7 +335,6 @@ pub spec fn gctr_stream_256(key: [u8; 32], nonce: [u8; 12], pos: int) u8
     return encrypt_256(key, gcm_ctr_block(nonce, ctr))[(pos % 16) as usize];
 }
 
-// Byte `i` of `data` if in range, else 0 (right zero-padding for GHASH).
 spec fn ghash_byte(data: Seq<Secret<u8>>, i: int) u8 {
     return if i >= 0 && i < data.len() as int {
         data[i].value()
@@ -351,7 +343,7 @@ spec fn ghash_byte(data: Seq<Secret<u8>>, i: int) u8 {
     };
 }
 
-/// Zero-padded 16-byte block `b` of `data`.
+/// Return the zero-padded 16-byte GHASH block `b` of `data`.
 pub spec fn ghash_block(data: Seq<Secret<u8>>, b: int) [u8; 16] {
     let p = b * 16;
     return [
@@ -374,7 +366,7 @@ pub spec fn ghash_block(data: Seq<Secret<u8>>, b: int) [u8; 16] {
     ];
 }
 
-/// GHASH accumulation of blocks `0..nb` of `data` with hash subkey `h` starting from `init`.
+/// Accumulate blocks `0..nb` of `data` into `init` under GHASH subkey `h`.
 pub spec fn ghash_acc(h: [u8; 16], data: Seq<Secret<u8>>, nb: int, init: [u8; 16]) [u8; 16]
     decreases nb
 {
@@ -385,7 +377,7 @@ pub spec fn ghash_acc(h: [u8; 16], data: Seq<Secret<u8>>, nb: int, init: [u8; 16
     };
 }
 
-/// The final 16-byte GHASH length block `[len(aad)*8]_64 || [len(ct)*8]_64`.
+/// Build the final 16-byte GHASH bit-length block `be64(aad_len * 8) || be64(ct_len * 8)`.
 pub spec fn ghash_len_block(aad_len: nat, ct_len: nat) [u8; 16] {
     let ab = (aad_len as u64).wrapping_mul(8);
     let cb = (ct_len as u64).wrapping_mul(8);
@@ -409,7 +401,7 @@ pub spec fn ghash_len_block(aad_len: nat, ct_len: nat) [u8; 16] {
     ];
 }
 
-/// Full GHASH output for `aad` and `ct` under hash subkey `h` (SP 800-38D, Algorithm 2).
+/// Compute NIST SP 800-38D Algorithm 2 GHASH over `aad` and `ct` under subkey `h`.
 @opaque
 pub spec fn ghash_full(h: [u8; 16], aad: Seq<Secret<u8>>, ct: Seq<Secret<u8>>) [u8; 16] {
     let zero: [u8; 16] = [0; 16];
@@ -418,7 +410,7 @@ pub spec fn ghash_full(h: [u8; 16], aad: Seq<Secret<u8>>, ct: Seq<Secret<u8>>) [
     return ghash_mul_spec(aes_add_round_key(y2, ghash_len_block(aad.len(), ct.len())), h);
 }
 
-/// NIST SP 800-38D 128-bit authentication tag for AES-128-GCM.
+/// Compute the 16-byte NIST SP 800-38D AES-128-GCM authentication tag.
 pub spec fn gcm_tag_128(key: [u8; 16], nonce: [u8; 12], aad: Seq<Secret<u8>>, ct: Seq<Secret<u8>>) [u8; 16] {
     let zero: [u8; 16] = [0; 16];
     let h = encrypt_128(key, zero);
@@ -426,15 +418,13 @@ pub spec fn gcm_tag_128(key: [u8; 16], nonce: [u8; 12], aad: Seq<Secret<u8>>, ct
     return aes_add_round_key(ghash_full(h, aad, ct), j0);
 }
 
-/// NIST SP 800-38D 128-bit authentication tag for AES-256-GCM.
+/// Compute the 16-byte NIST SP 800-38D AES-256-GCM authentication tag.
 pub spec fn gcm_tag_256(key: [u8; 32], nonce: [u8; 12], aad: Seq<Secret<u8>>, ct: Seq<Secret<u8>>) [u8; 16] {
     let zero: [u8; 16] = [0; 16];
     let h = encrypt_256(key, zero);
     let j0 = encrypt_256(key, gcm_ctr_block(nonce, 1));
     return aes_add_round_key(ghash_full(h, aad, ct), j0);
 }
-
-// ---- Proved algebraic lemmas & reveal lemmas for `@opaque` specs ----
 
 lemma reveal_aes_xtime(a: u8)
     ensures aes_xtime(a) == (a << 1 ^ if (a & 0x80) != 0 {
@@ -539,7 +529,6 @@ lemma reveal_aes_gf_mul(
     ensures (p0 ^ p1 ^ p2 ^ p3 ^ p4 ^ p5 ^ p6 ^ p7) == aes_gf_mul(a, b)
 {}
 
-// Non-opaque alias so `reveal_aes_gf_inv` reveals `aes_gf_inv` without also expanding `aes_gf_mul`.
 spec fn gf_mul_op(a: u8, b: u8) u8 {
     return aes_gf_mul(a, b);
 }
@@ -931,7 +920,6 @@ lemma inv_mix_columns_xor(a: [u8; 16], b: [u8; 16])
     inv_mix_col_xor(a[12], a[13], a[14], a[15], b[12], b[13], b[14], b[15]);
 }
 
-// Standard Inverse Cipher round equals Equivalent Inverse Cipher round with `InvMixColumns(rk)`.
 lemma dec_std_eq_equiv(s: [u8; 16], rk: [u8; 16])
     ensures aes_inv_round_std(s, rk) == aes_dec_round(s, aes_inv_mix_columns(rk))
 {
@@ -939,7 +927,6 @@ lemma dec_std_eq_equiv(s: [u8; 16], rk: [u8; 16])
     inv_mix_columns_xor(aes_inv_shift_rows(aes_inv_sub_bytes(s)), rk);
 }
 
-// Arm `AESMC(AESE(s, rk))` followed by `AddRoundKey(..., rk_next)` equals `aes_enc_round(s ^ rk, rk_next)`.
 lemma arm_enc_step(s: [u8; 16], rk: [u8; 16], rk_next: [u8; 16])
     ensures aes_add_round_key(aes_mix_columns(arm_aese(s, rk)), rk_next) == aes_enc_round(
         aes_add_round_key(s, rk),
@@ -949,14 +936,12 @@ lemma arm_enc_step(s: [u8; 16], rk: [u8; 16], rk_next: [u8; 16])
     sub_shift_commute(aes_add_round_key(s, rk));
 }
 
-// Arm final `AESE(s, rk)` followed by `AddRoundKey(..., rk_last)` equals `aes_enc_last(s ^ rk, rk_last)`.
 lemma arm_enc_final(s: [u8; 16], rk: [u8; 16], rk_last: [u8; 16])
     ensures aes_add_round_key(arm_aese(s, rk), rk_last) == aes_enc_last(aes_add_round_key(s, rk), rk_last)
 {
     sub_shift_commute(aes_add_round_key(s, rk));
 }
 
-// Arm `AESIMC(AESD(s, rk))` followed by `AddRoundKey(..., drk_next)` equals `aes_inv_round_std(s ^ rk, rk_next)`.
 lemma arm_dec_step(s: [u8; 16], rk: [u8; 16], rk_next: [u8; 16])
     ensures aes_add_round_key(aes_inv_mix_columns(arm_aesd(s, rk)), aes_inv_mix_columns(rk_next)) == aes_inv_round_std(
         aes_add_round_key(s, rk),
@@ -965,8 +950,6 @@ lemma arm_dec_step(s: [u8; 16], rk: [u8; 16], rk_next: [u8; 16])
 {
     inv_mix_columns_xor(arm_aesd(s, rk), rk_next);
 }
-
-// ---- Constant-time software AES primitives ----
 
 @always_inline
 @constant_time
@@ -1275,8 +1258,6 @@ fn inv_round_std_ct(s: [Secret<u8>; 16], rk: [Secret<u8>; 16]) [Secret<u8>; 16]
     return inv_mix_columns_ct(xor16_ct(inv_sub_bytes_ct(inv_shift_rows_ct(s)), rk));
 }
 
-// ---- Constant-time key expansion ----
-
 spec fn rk11_values(rk: [[Secret<u8>; 16]; 11]) [[u8; 16]; 11] {
     return [
         bytes16(rk[0]),
@@ -1466,8 +1447,6 @@ fn expand_256_ct(key: [Secret<u8>; 32]) [[Secret<u8>; 16]; 15]
     return rk;
 }
 
-// ---- Software AES-128 / AES-256 block ciphers ----
-
 @constant_time
 fn inv_last_std_ct(s: [Secret<u8>; 16], rk: [Secret<u8>; 16]) [Secret<u8>; 16]
     ensures |r| bytes16(r) == aes_inv_last_std(bytes16(s), bytes16(rk))
@@ -1561,8 +1540,6 @@ fn decrypt_256_sw(rk: [[Secret<u8>; 16]; 15], block: [Secret<u8>; 16]) [Secret<u
     assert r == 13 by {};
     return inv_last_std_ct(s, rk[0]);
 }
-
-// ---- Hardware AES-NI (x86-64) block ciphers ----
 
 @constant_time
 @arch(x86_64)
@@ -1661,8 +1638,6 @@ fn decrypt_256_x64(rk: [[Secret<u8>; 16]; 15], block: [Secret<u8>; 16]) [Secret<
     assert r == 13 by {};
     return aesdeclast(s, rk[0]);
 }
-
-// ---- Hardware FEAT_AES (aarch64) block ciphers ----
 
 @constant_time
 @arch(aarch64)
@@ -1782,8 +1757,6 @@ fn decrypt_256_a64(rk: [[Secret<u8>; 16]; 15], block: [Secret<u8>; 16]) [Secret<
     return xor16_ct(aesd(s, k), rk[0]);
 }
 
-// ---- Constant-time software & hardware GHASH multiply ----
-
 @constant_time
 fn load_be64_hi(b: [Secret<u8>; 16]) Secret<u64>
     ensures |r| r.value() == be_u64_at(bytes16(b), 0)
@@ -1902,8 +1875,6 @@ fn ghash_mul_sw(x: [Secret<u8>; 16], y: [Secret<u8>; 16]) [Secret<u8>; 16]
         zlo.cast::<u8>(),
     ];
 }
-
-// ---- Architecture dispatch ----
 
 @always_inline
 @arch(aarch64)
@@ -2100,8 +2071,6 @@ fn ghash_mul_on(x: [Secret<u8>; 16], y: [Secret<u8>; 16], _hw: bool) [Secret<u8>
 {
     return ghash_mul_sw(x, y);
 }
-
-// ---- GCM helpers ----
 
 @constant_time
 const fn ctr_block_ct(nonce: [u8; 12], ctr: u32) [Secret<u8>; 16]
@@ -2494,9 +2463,7 @@ fn gcm_open_256_with(
     return ok;
 }
 
-// ---- Public API ----
-
-/// Encrypts one 16-byte block with AES-128 (FIPS 197), using AES-NI or FEAT_AES when available.
+/// Encrypt one 16-byte block under FIPS 197 AES-128, using AES-NI or FEAT_AES when available.
 @constant_time
 pub fn aes128_encrypt_block(key: [Secret<u8>; 16], block: [Secret<u8>; 16]) [Secret<u8>; 16]
     ensures |r| bytes16(r) == encrypt_128(bytes16(key), bytes16(block))
@@ -2505,7 +2472,7 @@ pub fn aes128_encrypt_block(key: [Secret<u8>; 16], block: [Secret<u8>; 16]) [Sec
     return encrypt_128_on(expand_128_ct(key), block, hw_aes_ok());
 }
 
-/// Encrypts one 16-byte block with AES-128 in constant-time software (no hardware AES instructions).
+/// Encrypt one 16-byte block under FIPS 197 AES-128 using constant-time portable software.
 @constant_time
 pub fn aes128_encrypt_block_portable(key: [Secret<u8>; 16], block: [Secret<u8>; 16]) [Secret<u8>; 16]
     ensures |r| bytes16(r) == encrypt_128(bytes16(key), bytes16(block))
@@ -2514,7 +2481,7 @@ pub fn aes128_encrypt_block_portable(key: [Secret<u8>; 16], block: [Secret<u8>; 
     return encrypt_128_sw(expand_128_ct(key), block);
 }
 
-/// Decrypts one 16-byte block with AES-128 (FIPS 197), using AES-NI or FEAT_AES when available.
+/// Decrypt one 16-byte block under FIPS 197 AES-128, using AES-NI or FEAT_AES when available.
 @constant_time
 pub fn aes128_decrypt_block(key: [Secret<u8>; 16], block: [Secret<u8>; 16]) [Secret<u8>; 16]
     ensures |r| bytes16(r) == decrypt_128(bytes16(key), bytes16(block))
@@ -2523,7 +2490,7 @@ pub fn aes128_decrypt_block(key: [Secret<u8>; 16], block: [Secret<u8>; 16]) [Sec
     return decrypt_128_on(expand_128_ct(key), block, hw_aes_ok());
 }
 
-/// Decrypts one 16-byte block with AES-128 in constant-time software (no hardware AES instructions).
+/// Decrypt one 16-byte block under FIPS 197 AES-128 using constant-time portable software.
 @constant_time
 pub fn aes128_decrypt_block_portable(key: [Secret<u8>; 16], block: [Secret<u8>; 16]) [Secret<u8>; 16]
     ensures |r| bytes16(r) == decrypt_128(bytes16(key), bytes16(block))
@@ -2532,7 +2499,7 @@ pub fn aes128_decrypt_block_portable(key: [Secret<u8>; 16], block: [Secret<u8>; 
     return decrypt_128_sw(expand_128_ct(key), block);
 }
 
-/// Encrypts one 16-byte block with AES-256 (FIPS 197), using AES-NI or FEAT_AES when available.
+/// Encrypt one 16-byte block under FIPS 197 AES-256, using AES-NI or FEAT_AES when available.
 @constant_time
 pub fn aes256_encrypt_block(key: [Secret<u8>; 32], block: [Secret<u8>; 16]) [Secret<u8>; 16]
     ensures |r| bytes16(r) == encrypt_256(bytes32(key), bytes16(block))
@@ -2541,7 +2508,7 @@ pub fn aes256_encrypt_block(key: [Secret<u8>; 32], block: [Secret<u8>; 16]) [Sec
     return encrypt_256_on(expand_256_ct(key), block, hw_aes_ok());
 }
 
-/// Encrypts one 16-byte block with AES-256 in constant-time software (no hardware AES instructions).
+/// Encrypt one 16-byte block under FIPS 197 AES-256 using constant-time portable software.
 @constant_time
 pub fn aes256_encrypt_block_portable(key: [Secret<u8>; 32], block: [Secret<u8>; 16]) [Secret<u8>; 16]
     ensures |r| bytes16(r) == encrypt_256(bytes32(key), bytes16(block))
@@ -2550,7 +2517,7 @@ pub fn aes256_encrypt_block_portable(key: [Secret<u8>; 32], block: [Secret<u8>; 
     return encrypt_256_sw(expand_256_ct(key), block);
 }
 
-/// Decrypts one 16-byte block with AES-256 (FIPS 197), using AES-NI or FEAT_AES when available.
+/// Decrypt one 16-byte block under FIPS 197 AES-256, using AES-NI or FEAT_AES when available.
 @constant_time
 pub fn aes256_decrypt_block(key: [Secret<u8>; 32], block: [Secret<u8>; 16]) [Secret<u8>; 16]
     ensures |r| bytes16(r) == decrypt_256(bytes32(key), bytes16(block))
@@ -2559,7 +2526,7 @@ pub fn aes256_decrypt_block(key: [Secret<u8>; 32], block: [Secret<u8>; 16]) [Sec
     return decrypt_256_on(expand_256_ct(key), block, hw_aes_ok());
 }
 
-/// Decrypts one 16-byte block with AES-256 in constant-time software (no hardware AES instructions).
+/// Decrypt one 16-byte block under FIPS 197 AES-256 using constant-time portable software.
 @constant_time
 pub fn aes256_decrypt_block_portable(key: [Secret<u8>; 32], block: [Secret<u8>; 16]) [Secret<u8>; 16]
     ensures |r| bytes16(r) == decrypt_256(bytes32(key), bytes16(block))
@@ -2568,8 +2535,9 @@ pub fn aes256_decrypt_block_portable(key: [Secret<u8>; 32], block: [Secret<u8>; 
     return decrypt_256_sw(expand_256_ct(key), block);
 }
 
-/// Encrypts `plaintext` into `ciphertext` under AES-128-GCM (NIST SP 800-38D) and returns the 16-byte
-/// authentication tag, using AES-NI/PCLMULQDQ or FEAT_AES/FEAT_PMULL when available.
+/// Encrypt `plaintext` into `ciphertext` under AES-128-GCM (SP 800-38D) and return the 16-byte tag.
+///
+/// Note: dispatches to AES-NI/PCLMULQDQ or FEAT_AES/FEAT_PMULL when available. Never reuse a `(key, nonce)` pair.
 @constant_time
 pub fn aes128_gcm_seal(
     key: [Secret<u8>; 16],
@@ -2589,7 +2557,7 @@ pub fn aes128_gcm_seal(
     return gcm_seal_128_with(key, nonce, aad, plaintext, ciphertext, hw_aes, hw_clmul);
 }
 
-/// Encrypts `plaintext` into `ciphertext` under AES-128-GCM in constant-time software.
+/// Encrypt `plaintext` into `ciphertext` under AES-128-GCM using portable software and return the 16-byte tag.
 @constant_time
 pub fn aes128_gcm_seal_portable(
     key: [Secret<u8>; 16],
@@ -2608,8 +2576,9 @@ pub fn aes128_gcm_seal_portable(
     return gcm_seal_128_with(key, nonce, aad, plaintext, ciphertext, false, false);
 }
 
-/// Checks `expected` against the AES-128-GCM tag and, if equal, decrypts `ciphertext` into `plaintext`;
-/// if unequal, leaves `plaintext` unchanged and returns `false`.
+/// Verify `expected` in constant time under AES-128-GCM and decrypt `ciphertext` into `plaintext` on match.
+///
+/// Note: returns `false` and leaves `plaintext` unchanged if authentication fails.
 @constant_time
 pub fn aes128_gcm_open(
     key: [Secret<u8>; 16],
@@ -2631,7 +2600,7 @@ pub fn aes128_gcm_open(
     return gcm_open_128_with(key, nonce, aad, ciphertext, expected, plaintext, hw_aes, hw_clmul);
 }
 
-/// Checks `expected` and decrypts under AES-128-GCM in constant-time software.
+/// Verify `expected` and decrypt under AES-128-GCM using portable constant-time software.
 @constant_time
 pub fn aes128_gcm_open_portable(
     key: [Secret<u8>; 16],
@@ -2652,8 +2621,9 @@ pub fn aes128_gcm_open_portable(
     return gcm_open_128_with(key, nonce, aad, ciphertext, expected, plaintext, false, false);
 }
 
-/// Encrypts `plaintext` into `ciphertext` under AES-256-GCM (NIST SP 800-38D) and returns the 16-byte
-/// authentication tag, using AES-NI/PCLMULQDQ or FEAT_AES/FEAT_PMULL when available.
+/// Encrypt `plaintext` into `ciphertext` under AES-256-GCM (SP 800-38D) and return the 16-byte tag.
+///
+/// Note: dispatches to AES-NI/PCLMULQDQ or FEAT_AES/FEAT_PMULL when available. Never reuse a `(key, nonce)` pair.
 @constant_time
 pub fn aes256_gcm_seal(
     key: [Secret<u8>; 32],
@@ -2673,7 +2643,7 @@ pub fn aes256_gcm_seal(
     return gcm_seal_256_with(key, nonce, aad, plaintext, ciphertext, hw_aes, hw_clmul);
 }
 
-/// Encrypts `plaintext` into `ciphertext` under AES-256-GCM in constant-time software.
+/// Encrypt `plaintext` into `ciphertext` under AES-256-GCM using portable software and return the 16-byte tag.
 @constant_time
 pub fn aes256_gcm_seal_portable(
     key: [Secret<u8>; 32],
@@ -2692,8 +2662,9 @@ pub fn aes256_gcm_seal_portable(
     return gcm_seal_256_with(key, nonce, aad, plaintext, ciphertext, false, false);
 }
 
-/// Checks `expected` against the AES-256-GCM tag and, if equal, decrypts `ciphertext` into `plaintext`;
-/// if unequal, leaves `plaintext` unchanged and returns `false`.
+/// Verify `expected` in constant time under AES-256-GCM and decrypt `ciphertext` into `plaintext` on match.
+///
+/// Note: returns `false` and leaves `plaintext` unchanged if authentication fails.
 @constant_time
 pub fn aes256_gcm_open(
     key: [Secret<u8>; 32],
@@ -2715,7 +2686,7 @@ pub fn aes256_gcm_open(
     return gcm_open_256_with(key, nonce, aad, ciphertext, expected, plaintext, hw_aes, hw_clmul);
 }
 
-/// Checks `expected` and decrypts under AES-256-GCM in constant-time software.
+/// Verify `expected` and decrypt under AES-256-GCM using portable constant-time software.
 @constant_time
 pub fn aes256_gcm_open_portable(
     key: [Secret<u8>; 32],

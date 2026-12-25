@@ -1,11 +1,9 @@
-// The Advanced SIMD intrinsics (`arm_neon.h`, `arm_acle.h`) and the C library's exact rounding, absolute
-// value, minimum and maximum (`floor`, `fmin`: one instruction each) the arm64 backend expands in place of
-// a call: per intrinsic, its instructions over the registers the standard calling convention gives the call's
-// arguments and result (v0, v1, .. for vectors and floats, x0, x1, .. for integers and pointers, in
-// order), `@k` the constant argument `k` and `@(k*a+b)` its multiple. Derived from clang's code for a
-// one-call wrapper of each; `tests/codegen/asm_test.spc` checks each assembles to clang's bytes.
+// ARM64 NEON, ACLE, and single-instruction libm intrinsic templates for inline expansion.
+// Each entry maps an intrinsic name to AArch64 assembly over AAPCS64 argument/result registers
+// (`v0..` for vectors/floats, `x0..` for integers/pointers), with `@k` and `@(k*a+b)` for
+// constant arguments. Rows stay sorted by name for binary search in `target::intrin`.
 
-/// The rows, by name: the intrinsic and its instructions.
+/// Sorted ascending by intrinsic name for binary search.
 pub(package) const ROWS: [(str<'static>, str<'static>); 520] = [
     ("__crc32b", "crc32b w0, w0, w1"),
     ("__crc32cb", "crc32cb w0, w0, w1"),

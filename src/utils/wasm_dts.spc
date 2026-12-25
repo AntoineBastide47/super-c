@@ -1,19 +1,19 @@
-// AST-driven TypeScript declaration emitter (`--emit-dts[=PATH]`) for Wasm exports.
-// Reads typechecked user modules and `ir::layout::Svc` to emit exact wasm32 Basic C ABI TypeScript
-// signatures (`number`, `bigint`, `void`, `sret: number`, plus JSDoc Super-C source signatures),
-// sorted deterministically by export name. Never mutates IR, LIR, or emitted bytes.
+// TypeScript `.d.ts` declaration emitter (`--emit-dts[=PATH]`) for Wasm exports.
+// Reads typechecked user modules and `ir::layout::Svc` to emit wasm32 Basic C ABI signatures
+// (`number`, `bigint`, `void`, `sret: number`, plus JSDoc Super-C signatures), sorted by export
+// name. Read-only with respect to IR, LIR, and emitted bytes.
 import ast::ast as *;
 import ir::layout as lay;
 import module::loader as loader;
 import std::platform::fs as fs;
 
-// How one Super-C type crosses the wasm32 Basic C ABI boundary.
+// Wasm32 Basic C ABI passing classes (matching `target::wasmabi`).
 const PASS_SKIP: u8 = 0; // void or zero-sized aggregate
-const PASS_NUMBER: u8 = 1; // i32, f32, f64, pointers, small integers/bool/char/C-enums
+const PASS_NUMBER: u8 = 1; // i32, f32, f64, pointers, small integers, bool, char, C-enums
 const PASS_BIGINT: u8 = 2; // i64, u64, 64-bit enums
-const PASS_I128: u8 = 3; // i128/u128: two i64 params (`lo: bigint, hi: bigint`), sret return
-const PASS_REF: u8 = 4; // aggregate passed by pointer (param) or prepended sret pointer (return)
-const PASS_NEVER: u8 = 5; // `!` (never) return
+const PASS_I128: u8 = 3; // i128/u128: two bigint params (`lo`, `hi`), sret return
+const PASS_REF: u8 = 4; // aggregate passed by pointer or prepended `sret: number` return
+const PASS_NEVER: u8 = 5; // `!` return
 
 struct DtsParam {
     name: String,
@@ -28,7 +28,6 @@ struct DtsFn {
     variadic: bool,
 }
 
-/// Default `.d.ts` output path beside binary/module `bin` (replacing `.wasm` when present).
 pub(package) fn default_path(bin: str) String {
     if bin.len() == 0 {
         return String::from_str("a.out.d.ts");
@@ -43,7 +42,6 @@ pub(package) fn default_path(bin: str) String {
     return out;
 }
 
-// Normalize source slice `src[start..end]` by collapsing runs of whitespace to single spaces.
 fn norm_span(src: str, start: u32, end: u32) String {
     let mut out = String::new();
     let s = start as usize;
@@ -85,7 +83,6 @@ fn node_text(a: &Ast, src: str, id: NodeId) String {
     return norm_span(src, sp.start, sp.end);
 }
 
-// Escape TypeScript reserved parameter identifiers by appending `_`.
 fn ts_ident(raw: str, idx: usize) String {
     if raw.len() == 0 || raw == "_" {
         return format("arg{}", idx);
@@ -147,7 +144,6 @@ fn ts_ident(raw: str, idx: usize) String {
     return out;
 }
 
-// Whether `name` is a valid JS/TS identifier that needs no quotes as a property name.
 const fn is_js_ident(s: str) bool {
     if s.len() == 0 {
         return false;
@@ -163,7 +159,6 @@ const fn is_js_ident(s: str) bool {
     return true;
 }
 
-// Classify checked type `tid` in module `m` according to `target::wasmabi` Basic C ABI.
 fn classify_ty(p: &loader::Package, lsvc: &mut lay::Svc, m: ModuleId, tid: TypeId, depth: i32) u8 {
     if tid == TYPE_NONE || tid == TYPE_ERROR || depth > 16 {
         return PASS_REF;
@@ -251,8 +246,8 @@ fn push_escaped_jsdoc(out: &mut String, s: str) {
     }
 }
 
-/// Emit TypeScript `.d.ts` declarations for the Wasm exports of package `p` to `path` (`"-"` writes to
-/// stdout). Returns false on write error.
+/// Emit TypeScript `.d.ts` declarations for Wasm exports in `p` to `path` (`"-"` writes to stdout).
+/// Errors: returns false if writing fails.
 pub(package) fn write(p: &loader::Package, path: str) bool {
     let mut lsvc = lay::Svc::new(p);
     let mut fns = Vector::<DtsFn>::new();
@@ -426,6 +421,7 @@ pub(package) fn write(p: &loader::Package, path: str) bool {
         print("{}", out.as_str());
         return true;
     }
+    // Safety: `out` stays live for the duration of `write_all`.
     let bytes = unsafe Slice::<u8> { ptr: out.as_str().ptr(), len: out.len() };
     let ok = switch fs::open(path, fs::OpenOptions { write: true, create: true, truncate: true, mode: 0o644 }) {
         Ok(mut f) => f.write_all(bytes).is_ok() && f.close().is_ok(),

@@ -1,5 +1,7 @@
-// LIR -> pre-RA virtual-register x86-64 MIR instruction selection (`target::x64mir_isel`),
-// plus pre-RA pressure-bounded MachineLICM, local register-pressure scheduling, and RaFunc extraction.
+// LIR-to-MIR instruction selection (`lower`), pre-RA virtual-register optimizations (`pre_ra_opt`),
+// and `greedy_ra::RaFunc` extraction (`build_ra_func`) for x86-64. Emits virtual registers
+// (`>= VREG_BASE`) while pinning physical registers only at ABI calls/returns, shift-by-`cl`,
+// `mul`/`div`, and inline-asm boundaries.
 import lir::ir as *;
 import lir::ir as ir;
 import lir::switches as sws;
@@ -18,15 +20,11 @@ import target::win64 as w64;
 import ast::ast as ast;
 import ir::core as core;
 
-// Caller-saved physical register masks in bits 0..15 (GP) and 16..31 (XMM).
-const ABI_CLOB_SYSV: u64 = 0xFFFFFFFF0FC7u64; // rax, rcx, rdx, rsi, rdi, r8..r11, xmm0..xmm31
-const ABI_CLOB_WIN: u64 = 0xFFFF003F0F07u64; // rax, rcx, rdx, r8..r11, xmm0..xmm5, xmm16..xmm31
+const ABI_CLOB_SYSV: u64 = 0xFFFFFFFF0FC7u64;
+const ABI_CLOB_WIN: u64 = 0xFFFF003F0F07u64;
 
-// Pressure budget for MachineLICM GP hoisting.
 const LICM_MAX_GP_LIVE: u32 = 12;
-// Window cap for local list scheduling (keeps O(W^2) strictly linear in function size).
 const SCHED_WIN_CAP: usize = 64;
-// Load-op folding lookahead window (instructions within the same block).
 const LDOP_WIN: u32 = 32;
 
 const fn bit(r: u32) u64 {
@@ -189,9 +187,6 @@ struct BtLeaf {
     word_skip: bool,
 }
 
-// Structurally unpack a `T_I8` bit-test leaf `v` into `(tr, and1, sh)` where `sh` is a 32/64-bit
-// `O_LSHR`/`O_ASHR`. When `allow_unmasked` is true (the operand is masked with a 0/1 `O_ICMP` via
-// `O_AND`), bare `O_TRUNC(T_I8, sh)` is accepted; otherwise an explicit `& 1` is required.
 const fn unpack_bt_nodes(b: &Body, v: Value, allow_unmasked: bool) (Value, Value, Value) {
     if v == VNONE || (v & (VPARAM | VFLAG)) != 0 {
         return (VNONE, VNONE, VNONE);
@@ -317,7 +312,6 @@ const fn match_bt_leaf(
             return res;
         }
     } else {
-        // Walk past any shift-count masks/extensions already skipped by Pass 2b.5.
         let mut cur = st.b;
         for _step in 0..4 {
             if cur == VNONE || (cur & (VPARAM | VFLAG)) != 0 || !skip_inst[cur as usize] {
@@ -345,8 +339,6 @@ const fn match_bt_leaf(
         ) < 8 {
             return res;
         }
-        // Optionally skip an unskipped single-use `& (bits - 1)` mask and/or `O_ZEXT` on the bit index
-        // so `movzbl` is elided on the common out-of-range path (`bt` masks `src1` mod 32/64 in hardware).
         let mask_k = (bits - 1) as u64;
         if bt_node_ok(b, def_blk, use_cnt, skip_inst, fold_cmp, k, t, cur) && b.insts[cur as usize].op == O_AND {
             let at = b.insts[cur as usize];
@@ -555,6 +547,7 @@ const fn alloc_slot(cr: &mut place::Core, mf: &mut m::MirFn, size: u32, al0: u32
     return at;
 }
 
+/// Return true when call instruction `t` (`O_CALL`/`O_CALLIND`) in `b` qualifies for sibling tail-call lowering under `(win, sc_self, sc_wide_self)`.
 pub(package) const fn is_tail_shape(
     b: &Body,
     cr: &place::Core,
@@ -629,7 +622,6 @@ pub(package) const fn is_tail_shape(
             }
         }
     }
-    // Disallow tail calls whose args require local stack copies or pass local frame addresses.
     for k in 0..na {
         let loc = lay.locs[k as usize];
         if loc.kind == ab::L_STACK || loc.kind == ab::L_REF_STACK {
@@ -650,7 +642,6 @@ pub(package) const fn is_tail_shape(
                 return false;
             }
         }
-        // Reject forwarding an aggregate entry parameter by address when it lives in a local spill copy.
         if !by_val_reg_agg && (v & VPARAM) != 0 && (v & ~VPARAM) >= b.blocks[0].param_start {
             let p_idx = (v & ~VPARAM) - b.blocks[0].param_start;
             if p_idx < self_np && (b.pool[(b.sig + 3 + p_idx) as usize] & AGG) != 0 && cr.self_lay.locs[p_idx as usize].kind == ab::L_REG {
@@ -661,8 +652,6 @@ pub(package) const fn is_tail_shape(
     return true;
 }
 
-// ---- Staging Builder for Structured Block Ordering ----
-
 struct StageBlk {
     insts_lo: u32,
     insts_hi: u32,
@@ -672,8 +661,8 @@ struct StageBlk {
     freq: u32,
     loop_depth: u16,
     flags: u16,
-    parent_ord: u32, // layout index of owning LIR block (for linear placement)
-    seq: u32, // creation sequence within parent_ord
+    parent_ord: u32,
+    seq: u32,
 }
 
 extend StageBlk as Copy {}
@@ -705,7 +694,6 @@ struct SwitchCase {
 extend SwitchCase as Copy {}
 
 struct Isel {
-    // Per LIR instruction / flag / block param vreg maps (`*_hi` holds the high 64-bit word for T_I128).
     inst_vreg: Vector<u32>,
     inst_vreg_hi: Vector<u32>,
     inst_vec_slot: Vector<u32>,
@@ -715,82 +703,73 @@ struct Isel {
     param_vec_slot: Vector<u32>,
     sret_vec_vreg: u32,
     lir_to_sb: Vector<u32>,
-    // Reusable lazily allocated 16-byte stack slots for Win64 T_I128 XMM0 return / __sc_*ti3 calls.
     i128_tmp_off: u32,
     i128_div_offs: [u32; 3],
-    // Slot offsets (guaranteed allocated for every LIR slot).
     slot_off: Vector<u32>,
-    // Entry aggregate param / return stack offsets (NONE if not MEM_RSP/MEM_FB based).
     param_mem_base: Vector<u32>,
     param_mem_disp: Vector<i32>,
-    ret_agg_buf_off: u32, // local buffer offset for L_REG aggregate return (NONE if none)
-    ret_part_vregs: [u32; 4], // per-block direct vregs for elided L_REG aggregate return
-    ret_part_hi: [u32; 4], // optional high 64-bit GP vreg for 16B FP return part (Win64 i128)
-    ret_part_zero: u8, // bitmask of `ret_part_vregs` currently holding constant 0
-    ret_direct: bool, // true when every use of hidden ret ptr is a return-block part/sub-part store
-    half_xmm_vreg: Vector<u32>, // per relayed HALF_LO/HALF_HI load: source 16B XMM vreg when passed straight to ret_direct
-    // Exact pre-ISel use counts and folding tables.
+    ret_agg_buf_off: u32,
+    ret_part_vregs: [u32; 4],
+    ret_part_hi: [u32; 4],
+    ret_part_zero: u8,
+    ret_direct: bool,
+    half_xmm_vreg: Vector<u32>,
     use_cnt: Vector<u32>,
-    last_use: Vector<u32>, // last LIR inst index using inst `i` in same block (NONE if cross-block or edge)
-    param_last_use: Vector<u32>, // last LIR inst index using VPARAM `p` in its own block (NONE if cross-block or edge)
+    last_use: Vector<u32>,
+    param_last_use: Vector<u32>,
     flag_uses: Vector<u32>,
-    fold_load: Vector<u32>, // per O_LOAD `l`: consumer inst `u` in same block (NONE if not folded)
-    fold_cmp: Vector<u32>, // per O_ICMP/O_FCMP `c`: consumer O_BR/O_SELECT `u` (NONE if not folded)
-    fold_cmp_multi: Vector<bool>, // per O_ICMP `c`: all uses are flag-preserving O_SELECT/O_BR in same block
-    fold_ovf: Vector<u32>, // per O_ADDO/O_SUBO/O_MULO `i`: consumer `i+1` (NONE if not folded)
-    rmw_alu: Vector<u32>, // per O_STORE `s`: fused ALU inst `a` of `store(op(load))` (NONE if none)
-    twin_mul: Vector<u32>, // per 64-bit O_MUL/O_MULHU/O_MULHS `i`: paired twin inst `j` (NONE if none)
-    twin_second: Vector<bool>, // second inst of a paired 64-bit mul/mulh twin (already computed by first)
-    bsr_src: Vector<Value>, // per O_XOR `i`: source of `xor(clz.nz(x), bits-1)` -> `BIT_BSR`
-    bit_hi8_src: Vector<Value>, // per O_AND `i`: source of `(x >> 8) & 255` -> `BIT_HI8`
-    add_lea_shl: Vector<u32>, // per O_ADD `i`: fused single-use `O_SHL(y, 1|2|3)` -> `MI_LEA([other + y*scale])`
-    ptradd_sh_base: Vector<u32>, // per O_PTRADD `i` with `sc > 8`: base reg/MEM_RSP/MEM_FB for direct SIB folding
-    ptradd_sh_idx: Vector<u32>, // per O_PTRADD `i` with `sc > 8`: pre-scaled index vreg (NO_REG if none)
-    ptradd_sh_scale: Vector<u8>, // per O_PTRADD `i` with `sc > 8`: SIB scale log2 (0..3)
-    ptradd_sh_disp: Vector<i32>, // per O_PTRADD `i` with `sc > 8`: base displacement
-    ptradd_sh_ord: Vector<u32>, // per O_PTRADD `i` with `sc > 8`: defining block RPO order
-    sel_cinc_add: Vector<u32>, // per O_SELECT `i`: fused `a + 1` inst of `select(x !=/== 0, a+1, a)` -> `cmp 1; sbb/adc`
-    ptest_src: Vector<Value>, // per O_ICMP `i`: vector operand of `icmp.{eq,ne}(vop.reduce_or(v), 0)` -> `MS_PTEST`
-    addsub_fsub: Vector<u32>, // per O_VSEL `i`: fused `fsub(x, y)` of SSE3/AVX `addsubps`/`addsubpd`
-    vsel_kcmp: Vector<u32>, // per 64B O_VSEL `i`: folded `O_VCMP` for AVX-512 `vpblendm* {k1}`
-    k1_pred: Vector<bool>, // per AVX-512 `O_VOP` mask cmp `i`: consumed solely by same-block masked mem ops
-    bcst_load: Vector<u32>, // per 64B O_FADD/FSUB/FMUL/FDIV `i`: folded `O_LOAD` of single-use `O_SPLAT` (`{1to16}`/`{1to8}`)
-    bcst_splat: Vector<u32>, // per 64B O_FADD/FSUB/FMUL/FDIV `i`: skipped `O_SPLAT` inst for `bcst_load`
-    mask_narrow_a: Vector<Value>, // per AVX2 `trunc.v16i8(vunzip.v16i16(a, b))` `i`: first `v8i32` mask operand
-    mask_narrow_b: Vector<Value>, // per AVX2 `trunc.v16i8(vunzip.v16i16(a, b))` `i`: second `v8i32` mask operand
-    skip_inst: Vector<bool>, // instructions folded into a rotation or consumer
-    res_relay_n: Vector<u32>, // per agg-returning call `i`: count of immediately-following relayed loads
-    res_relayed_load: Vector<bool>, // per load `i`: satisfied directly from call return reg or entry agg param reg
-    res_sroa_call: Vector<u32>, // per slot `s`: single L_REG agg call owning `s` for cross-block SROA (NONE if not)
-    res_sroa_used: Vector<u8>, // per slot `s`: bitmask of return parts read by cross-block SROA loads
-    res_sroa_vregs: Vector<[u32; 4]>, // per slot `s`: virtual registers holding return parts from `res_sroa_call[s]`
-    res_sroa_load_slot: Vector<u32>, // per load `i`: elided slot `s` (NONE if normal load)
-    res_sroa_load_pq: Vector<u8>, // per load `i`: return part index `0..3`
-    res_sroa_load_sh: Vector<u8>, // per load `i`: bit shift inside GP return part
-    res_sroa_load_fp: Vector<bool>, // per load `i`: whether return part is FP
-    param_taken: Vector<bool>, // per entry param `k`: L_REG aggregate whose loads read incoming regs directly
-    taken_loads: Vector<(u32, u32, u32)>, // (param_k, part_idx, load_inst_i)
-    live_cmp: u32, // currently live multi-use O_ICMP instruction (NONE if none)
-    live_cmp_cc: u32, // CC_* of `live_cmp`
-    // Staging blocks and instruction buffer.
+    fold_load: Vector<u32>,
+    fold_cmp: Vector<u32>,
+    fold_cmp_multi: Vector<bool>,
+    fold_ovf: Vector<u32>,
+    rmw_alu: Vector<u32>,
+    twin_mul: Vector<u32>,
+    twin_second: Vector<bool>,
+    bsr_src: Vector<Value>,
+    bit_hi8_src: Vector<Value>,
+    add_lea_shl: Vector<u32>,
+    ptradd_sh_base: Vector<u32>,
+    ptradd_sh_idx: Vector<u32>,
+    ptradd_sh_scale: Vector<u8>,
+    ptradd_sh_disp: Vector<i32>,
+    ptradd_sh_ord: Vector<u32>,
+    sel_cinc_add: Vector<u32>,
+    ptest_src: Vector<Value>,
+    addsub_fsub: Vector<u32>,
+    vsel_kcmp: Vector<u32>,
+    k1_pred: Vector<bool>,
+    bcst_load: Vector<u32>,
+    bcst_splat: Vector<u32>,
+    mask_narrow_a: Vector<Value>,
+    mask_narrow_b: Vector<Value>,
+    skip_inst: Vector<bool>,
+    res_relay_n: Vector<u32>,
+    res_relayed_load: Vector<bool>,
+    res_sroa_call: Vector<u32>,
+    res_sroa_used: Vector<u8>,
+    res_sroa_vregs: Vector<[u32; 4]>,
+    res_sroa_load_slot: Vector<u32>,
+    res_sroa_load_pq: Vector<u8>,
+    res_sroa_load_sh: Vector<u8>,
+    res_sroa_load_fp: Vector<bool>,
+    param_taken: Vector<bool>,
+    taken_loads: Vector<(u32, u32, u32)>,
+    live_cmp: u32,
+    live_cmp_cc: u32,
     sblks: Vector<StageBlk>,
     sinsts: Vector<m::MInst>,
     cur_sb: u32,
     cur_ord: u32,
     next_seq: u32,
-    // Pending fused overflow condition from immediately preceding instruction.
     pend_ovf_inst: u32,
     pend_ovf_cc: u32,
-    // Immediately preceding `O_SUB(a, b)` whose EFLAGS are still live for `emit_icmp` reuse.
     last_sub_a: Value,
     last_sub_b: Value,
     last_sub_ty: u16,
-    // Cached AVX-512 `k1` predicate `(cc, a, b, ty)` in the current basic block.
     k1_cc: u16,
     k1_a: Value,
     k1_b: Value,
     k1_ty: u8,
-    // Reusable scratch vectors.
     tmp_uses: Vector<Value>,
     par_moves: Vector<ParMove>,
     call_lay: ab::CallLayout,
@@ -1465,7 +1444,6 @@ extend Isel {
         let p = cr.p();
         let mut cur = v;
         let mut off = extra;
-        // Peel constant-offset O_PTRADD chains (bounded to 8 steps).
         for _ in 0..8 {
             if cur == VNONE || (cur & (VPARAM | VFLAG)) != 0 {
                 break;
@@ -1481,7 +1459,6 @@ extend Isel {
             off = sum;
             cur = it.a;
         }
-        // Check entry aggregate param with direct stack/frame offset.
         if (cur & VPARAM) != 0 {
             let pk = (cur & ~VPARAM) as usize;
             let mb = self.param_mem_base[pk];
@@ -1512,7 +1489,6 @@ extend Isel {
                     }
                 }
             }
-            // Fold pre-scaled `O_PTRADD` (`sc > 8`: `shl`/`lea`/`imul` + SIB) directly into `[base + sv*scale + disp]`.
             if cur as usize < self.ptradd_sh_idx.len() && self.ptradd_sh_idx[cur as usize] != m::NO_REG {
                 let ci = cur as usize;
                 let pb = self.ptradd_sh_base[ci];
@@ -1528,14 +1504,12 @@ extend Isel {
                     }
                 }
             }
-            // Fold indexed O_PTRADD(base, idx, scale, c) into [base + idx*scale + disp].
             if it.op == O_PTRADD && it.b != VNONE {
                 let sc = scale_of(it);
                 let idx_ty = b.type_of(it.b);
                 let mut sum = (it.c as i32) as i64 + off;
                 if (sc == 1 || sc == 2 || sc == 4 || sc == 8) && type_bytes(idx_ty, 8) == 8 && sum >= -2147483648 && sum <= 2147483647 {
                     let base_v = it.a;
-                    // Also check O_SHL(inner, 0..3) when sc == 1.
                     let mut idx_reg = self.use_vreg(it.b);
                     let mut shift_sc = sc.trailing_zeros() as u8;
                     if sc == 1 && (it.b & (VPARAM | VFLAG)) == 0 && b.insts[it.b as usize].op == O_SHL {
@@ -1546,7 +1520,6 @@ extend Isel {
                             shift_sc = k as u8;
                         }
                     }
-                    // Fold base if it is an O_SLOTADDR or constant-offset O_PTRADD.
                     let mut base_reg = m::NO_REG;
                     if (base_v & (VPARAM | VFLAG)) == 0 && b.insts[base_v as usize].op == O_SLOTADDR {
                         let s2 = self.slot_off[b.insts[base_v as usize].a as usize] as i64 + sum;
@@ -1566,7 +1539,6 @@ extend Isel {
         if off >= -2147483648 && off <= 2147483647 {
             return MemOp { base: base_r, idx: m::NO_REG, scale: 0, disp: off as i32 };
         }
-        // Large 64-bit displacement: materialize into a temp vreg.
         let k_v = mf.new_vreg(false);
         self.emit_movi(mf, k_v, off, 8, true);
         let sum_v = mf.new_vreg(false);
@@ -1580,7 +1552,6 @@ extend Isel {
         return MemOp { base: sum_v, idx: m::NO_REG, scale: 0, disp: 0 };
     }
 
-    // Store `n` bytes (1..8) from GP reg `src` into `[base + disp]`.
     fn store_part_gp(self: &mut Self, mf: &mut m::MirFn, src: u32, base: u32, disp: i32, n: u32) {
         if n == 1 || n == 2 || n == 4 || n == 8 {
             let mut st = m::minit(m::MI_STORE, n as u8);
@@ -1590,7 +1561,6 @@ extend Isel {
             self.emit(st);
             return;
         }
-        // Odd byte size (3, 5, 6, 7): copy into a scratch vreg so `src` is never mutated.
         let mut cur = mf.new_vreg(false);
         self.emit_copy(cur, src, 8, false);
         let mut at: u32 = 0;
@@ -1627,7 +1597,6 @@ extend Isel {
         }
     }
 
-    // Load `n` bytes (1..8) from `[base + disp]` into GP reg `dst`.
     fn load_part_gp(self: &mut Self, mf: &mut m::MirFn, dst: u32, base: u32, disp: i32, n: u32) {
         if n == 1 || n == 2 || n == 4 || n == 8 {
             let mut ld = m::minit(m::MI_LOAD, n as u8);
@@ -1688,7 +1657,6 @@ extend Isel {
         self.emit_copy(dst, acc, 8, false);
     }
 
-    // Inline copy of `n` bytes (`dst_mem` <- `src_mem`) via 8/4/2/1-byte GP loads/stores.
     fn copy_mem_inline(self: &mut Self, mf: &mut m::MirFn, mut dst: MemOp, mut src: MemOp, n: u32, overlap: bool) {
         if n == 0 {
             return;
@@ -1756,7 +1724,6 @@ extend Isel {
             }
             return;
         }
-        // Overlapping copy (`memmove` <= 64 B): load all chunks (16B XMM then scalar) before first store.
         let mut tmps = Vector::<u32>::new();
         let mut steps = Vector::<u8>::new();
         let mut at: u32 = 0;
@@ -1823,7 +1790,6 @@ extend Isel {
         }
     }
 
-    // Check if an edge carries any non-identity block-parameter copies.
     const fn edge_has_copies(self: &Self, cfg: &m::MirCfg, b: &Body, edge: u32) bool {
         let nargs = b.edge_nargs(edge);
         if nargs == 0 {
@@ -1853,7 +1819,6 @@ extend Isel {
         return false;
     }
 
-    // Emit parallel block-parameter copies for `edge` with cycle breaking via fresh temp vregs.
     fn emit_edge_copies(self: &mut Self, cr: &mut place::Core, cfg: &m::MirCfg, b: &Body, mf: &mut m::MirFn, edge: u32) {
         let nargs = b.edge_nargs(edge);
         if nargs == 0 {
@@ -1920,7 +1885,6 @@ extend Isel {
             }
             self.par_moves.push(ParMove { dst: dst, src: src, sz: sz, is_fp: is_fp, done: false });
         }
-        // Handle parallel copies of `vec_in_mem` block params via temp slots when any src aliases a dst.
         if mem_dsts.len() > 0 {
             let mut tmp_slots = Vector::<u32>::new();
             for q in 0..mem_dsts.len() {
@@ -1989,7 +1953,6 @@ extend Isel {
                 progress = true;
             }
             if !progress {
-                // Break cycle by copying one source into a fresh temp vreg and redirecting all reads of it.
                 for i in 0..n {
                     if !self.par_moves[i].done {
                         let pm = self.par_moves[i];
@@ -2007,7 +1970,6 @@ extend Isel {
             }
         }
         assert(left == 0, "x64mir_isel: parallel copy resolution failed");
-        // Emit constant edge initializations after parallel register moves (no source reg hazard).
         for ci in 0..const_dsts.len() {
             let mut ins = m::minit(m::MI_MOVI, const_szs[ci]);
             ins.dst = const_dsts[ci];
@@ -2016,7 +1978,6 @@ extend Isel {
         }
     }
 
-    // Create a trampoline StageBlk for `edge` if it carries copies, else return target's StageBlk.
     fn edge_target_or_tramp(
         self: &mut Self,
         cr: &mut place::Core,
@@ -2033,7 +1994,6 @@ extend Isel {
         }
         let saved_sb = self.cur_sb;
         let tramp = self.alloc_sb(m::NONE_BLK, freq, depth, 0, self.cur_ord);
-        // Save current block's hi? No: caller calls this AFTER finishing current block OR we build trampolines after end_sb!
         self.begin_sb(tramp);
         self.emit_edge_copies(cr, cfg, b, mf, edge);
         self.emit_jmp(real_tgt);
@@ -2042,7 +2002,6 @@ extend Isel {
         return tramp;
     }
 
-    // Pre-scan exact uses, load-op folding, cmp fusion, overflow fusion, and rotation skipping.
     fn analyze(self: &mut Self, cr: &place::Core, cfg: &m::MirCfg) {
         let b = cr.b();
         let ni = b.insts.len();
@@ -2055,7 +2014,6 @@ extend Isel {
                 def_blk[i as usize] = k;
             }
         }
-        // Pass 1: count exact uses (instructions + edges) and track same-block last_use.
         let has_carry = cr.lv.carry.len() == ni;
         if has_carry {
             for i in 0..ni {
@@ -2137,7 +2095,6 @@ extend Isel {
                 }
             }
         }
-        // Pass 2: detect rotation idioms (`lv::rotate_of`) so dead inner shifts are skipped.
         for q in 0..cr.lv.order.len() {
             let k = cr.lv.order[q];
             let bk = b.blocks[k as usize];
@@ -2150,7 +2107,6 @@ extend Isel {
                 if rot.x == VNONE || rot.y != rot.x {
                     continue;
                 }
-                // Only fold if both shift operands are single-use in the same block.
                 if (t.a & (VPARAM | VFLAG)) == 0 && (t.b & (VPARAM | VFLAG)) == 0 && def_blk[t.a as usize] == k && def_blk[t.b as usize] == k && self.use_cnt[t.a as usize] == 1 && self.use_cnt[t.b as usize] == 1 {
                     self.skip_inst[t.a as usize] = true;
                     self.skip_inst[t.b as usize] = true;
@@ -2160,7 +2116,6 @@ extend Isel {
                 }
             }
         }
-        // Pass 2b: fold single-use `O_AND` into `O_ICMP` eq/ne against 0 -> `MI_TEST_RI`/`MI_TEST_RR`.
         for q in 0..cr.lv.order.len() {
             let k = cr.lv.order[q];
             let bk = b.blocks[k as usize];
@@ -2180,7 +2135,6 @@ extend Isel {
                 }
                 if and_v != VNONE && (and_v & (VPARAM | VFLAG)) == 0 && def_blk[and_v as usize] == k && self.use_cnt[and_v as usize] == 1 && !self.skip_inst[and_v as usize] {
                     let at = b.insts[and_v as usize];
-                    // SSE4.1 / AVX: `icmp.{eq,ne}(vop.reduce_or(vec), 0)` -> `ptest`/`vptest` setting ZF.
                     if cfg.cpu.sse41 && at.op == O_VOP && (at.aux & VOP_CODE) as u32 == core::OP_SIMD + core::SIMD_REDUCE_OR as u32 && at.b == 1 {
                         let vx = b.pool[at.a as usize];
                         let vty = b.type_of(vx);
@@ -2195,7 +2149,6 @@ extend Isel {
                     }
                     if at.op == O_AND && at.ty == ty {
                         self.skip_inst[and_v as usize] = true;
-                        // Sub-fold `(word >> bit) & 1` and `word & (1 << bit)` into `MI_BT_RR`/`MI_BT_RI`.
                         if bits == 32 || bits == 64 {
                             let mut sv = VNONE;
                             let mut is_shl = false;
@@ -2265,9 +2218,6 @@ extend Isel {
                 }
             }
         }
-        // Pass 2b.5: elide redundant `& (bits - 1)` shift-count masks (x86-64 `shl/shr/sar` and
-        // BMI2 `shlx/shrx/sarx` mask the count by 31/63 in hardware). Runs before BMI1 `ANDN`
-        // so `O_AND(O_NOT(s), 63)` elides the mask rather than skipping `O_NOT` into `ANDN`.
         for q in 0..cr.lv.order.len() {
             let k = cr.lv.order[q];
             let bk = b.blocks[k as usize];
@@ -2314,8 +2264,6 @@ extend Isel {
                                 if cast_i != NONE {
                                     self.skip_inst[cast_i as usize] = true;
                                 }
-                                // Also skip an inner single-use `O_ZEXT` from a narrow integer (e.g. `i8/i16/i32`)
-                                // because x86-64 shift-by-`cl` reads only the low 5/6 bits of `rcx`.
                                 if (base_v & (VPARAM | VFLAG)) == 0 && def_blk[base_v as usize] == k && self.use_cnt[base_v as usize] == 1 && !self.skip_inst[base_v as usize] && b.insts[base_v as usize].op == O_ZEXT {
                                     let inner = b.insts[base_v as usize].a;
                                     let inner_live = inner != VNONE && (inner & VFLAG) == 0 && ((inner & VPARAM) != 0 || !self.skip_inst[inner as usize]);
@@ -2329,7 +2277,6 @@ extend Isel {
                 }
             }
         }
-        // Pass 2c: BMI1 `bls_parts` (`x & (x - 1)`, `x ^ (x - 1)`, `x & -x`) and `ANDN` (`!a & b`).
         if cfg.cpu.bmi1 {
             for q in 0..cr.lv.order.len() {
                 let k = cr.lv.order[q];
@@ -2358,8 +2305,6 @@ extend Isel {
                 }
             }
         }
-        // Pass 3: single-use O_ICMP / single-CC O_FCMP fusion into O_BR / O_SELECT,
-        // and immediate O_ADDO/O_SUBO/O_MULO flag fusion into i+1.
         for q in 0..cr.lv.order.len() {
             let k = cr.lv.order[q];
             let bk = b.blocks[k as usize];
@@ -2374,7 +2319,6 @@ extend Isel {
                 }
                 if (cond & VFLAG) != 0 {
                     let ov = cond & ~VFLAG;
-                    // Fuse overflow flag iff `ov == i - 1` (immediately adjacent), single-use, and not read by edge/select sides.
                     if ov + 1 == i && def_blk[ov as usize] == k && self.flag_uses[ov as usize] == 1 {
                         let ok = if t.op == O_BR {
                             !edge_uses_val(b, t, cond)
@@ -2398,15 +2342,10 @@ extend Isel {
                 }
                 let ct = b.insts[cond as usize];
                 if def_blk[cond as usize] != k {
-                    // Cross-block O_ICMP sinking (like LLVM CodeGenPrepare::sinkCmpExpression):
-                    // fold hoisted comparisons directly into their O_BR/O_SELECT use to restore
-                    // `cmp+jcc` fusion and prevent spilling dozens of hoisted boolean slots.
                     if ct.op == O_ICMP && b.type_of(ct.a) != T_I128 {
                         let bits = type_bits(b.type_of(ct.a), 8);
                         let mut imm: i32 = 0;
                         let has_imm = imm32_of(b, ct.b, bits, &mut imm) || imm32_of(b, ct.a, bits, &mut imm);
-                        // If Pass 2b fused an `O_AND` into `ct`, only sink cross-block when `O_AND`
-                        // itself has an immediate mask (single live operand) and no sub-folded shift.
                         let and_ok = self.cross_cmp_and_ok(b, ct, bits);
                         let reg_ok = has_imm || (ct.a & VPARAM) != 0 || (ct.b & VPARAM) != 0 || (ct.a & VFLAG) == 0 && ct.a != VNONE && self.use_cnt[ct.a as usize] >= 2 || (ct.b & VFLAG) == 0 && ct.b != VNONE && self.use_cnt[ct.b as usize] >= 2;
                         if and_ok && reg_ok {
@@ -2420,7 +2359,6 @@ extend Isel {
                 } else if ct.op == O_FCMP && ct.aux != C_OEQ && ct.aux != C_UNE {
                     self.fold_cmp[cond as usize] = i;
                 } else if t.op == O_BR && (ct.op == O_OR || ct.op == O_AND) {
-                    // Recursively collect up to 4 leaf `O_ICMP`s from a same-op `O_AND`/`O_OR` chain in block `k`.
                     let op_k = ct.op;
                     let mut cmps: [Value; 4] = [VNONE; 4];
                     let mut n_cmps: usize = 0;
@@ -2446,7 +2384,6 @@ extend Isel {
                         if st.op == op_k && n_nodes < 4 && sp + 2 <= 8 {
                             nodes[n_nodes] = cur;
                             n_nodes += 1;
-                            // Push `b` first so `a` is popped and evaluated first (left-to-right).
                             stk[sp] = st.b;
                             sp += 1;
                             stk[sp] = st.a;
@@ -2478,8 +2415,6 @@ extend Isel {
                             self.fold_cmp[cmps[ci_k] as usize] = i;
                         }
                     } else if ct.op == O_AND && ct.ty == T_I8 && !self.skip_inst[cond as usize] {
-                        // Ranged bitset switch `O_BR(O_AND(O_ICMP, trunc(lshr(mask, bit))))`:
-                        // short-circuit the range compare first, then emit `MI_BT_RR`/`MI_BT_RI`.
                         let mut matched_bt = false;
                         for side in 0..2u32 {
                             let c_v = ast::pick(side == 0, ct.a, ct.b);
@@ -2513,7 +2448,6 @@ extend Isel {
                             break;
                         }
                         if !matched_bt {
-                            // Unranged bitset switch `O_BR(O_AND(trunc(lshr(mask, bit)), 1))`.
                             let bl = match_bt_leaf(
                                 b,
                                 &def_blk,
@@ -2532,8 +2466,6 @@ extend Isel {
                         }
                     }
                 } else if (t.op == O_BR || t.op == O_SELECT) && (ct.op == O_AND || ct.op == O_TRUNC) && ct.ty == T_I8 && !self.skip_inst[cond as usize] {
-                    // Unranged bitset branch/select `O_BR/O_SELECT(O_TRUNC(O_AND(lshr(mask, bit), 1)))`
-                    // or `O_SELECT(O_AND(trunc(lshr(mask, bit)), 1), ...)`.
                     let bl = match_bt_leaf(
                         b,
                         &def_blk,
@@ -2552,8 +2484,6 @@ extend Isel {
                 }
             }
         }
-        // Pass 3e: fold same-address read-modify-write `store(op(load(p+off), rhs), p+off)` -> `MI_RMW_M{R,I}`.
-        // Must run before Pass 3b (`fold_cmp_multi`) because `MI_RMW_M*` clobbers EFLAGS across `O_STORE`.
         let ret_v_rmw = if self.ret_direct {
             VPARAM | b.blocks[0].param_start + b.pool[b.sig as usize]
         } else {
@@ -2632,8 +2562,6 @@ extend Isel {
                 self.skip_inst[av as usize] = true;
             }
         }
-        // Pass 3b: multi-use O_ICMP fusion when all uses are same-block flag-preserving O_SELECT/O_BR
-        // (e.g. `str` SSO `cmpb $-0x80; cmovaeq; cmovaeq` — eliminates setcc + movzbl + 2x testb!).
         for q in 0..cr.lv.order.len() {
             let k = cr.lv.order[q];
             let bk = b.blocks[k as usize];
@@ -2673,7 +2601,6 @@ extend Isel {
                         ok = false;
                         break;
                     }
-                    // Verify intervening instruction does not clobber EFLAGS.
                     let is_ret_store = self.ret_direct && uop == O_STORE && ut.a == (VPARAM | b.blocks[0].param_start + b.pool[b.sig as usize]);
                     let is_sroa_shift = uop == O_LOAD && self.res_sroa_load_slot[u as usize] != NONE && self.res_sroa_load_sh[u as usize] > 0;
                     let safe_flags = !is_ret_store && !is_sroa_shift && self.rmw_alu[u as usize] == NONE && (uop == O_ICONST || uop == O_FCONST || uop == O_SLOTADDR || uop == O_SYMADDR || uop == O_LOAD || uop == O_STORE || uop == O_TRUNC || uop == O_ZEXT || uop == O_SEXT && ut.ty != T_I128 || uop == O_PTRTOINT || uop == O_INTTOPTR || uop == O_ASSUME || uop == O_PTRADD && (ut.b == VNONE || {
@@ -2690,8 +2617,6 @@ extend Isel {
                 }
             }
         }
-        // Pass 3b2: cross-block multi-use O_ICMP sinking when every use (2..=4) is an O_BR/O_SELECT
-        // condition and one operand is an immediate (replaces spilled boolean slots with `cmp $imm`).
         for q in 0..cr.lv.order.len() {
             let k = cr.lv.order[q];
             let bk = b.blocks[k as usize];
@@ -2723,7 +2648,6 @@ extend Isel {
                 }
             }
         }
-        // Pass 3c: fold single-use `O_AND` of `T_I8` into `O_SELECT` condition -> `MI_TEST_RR(sz=1)`.
         for q in 0..cr.lv.order.len() {
             let k = cr.lv.order[q];
             let bk = b.blocks[k as usize];
@@ -2741,7 +2665,6 @@ extend Isel {
                 }
             }
         }
-        // Pass 3f: fuse same-block 64-bit `O_MUL` + `O_MULHU`/`O_MULHS` on the same operands into one `mul`/`imul`.
         for q in 0..cr.lv.order.len() {
             let bk = b.blocks[cr.lv.order[q] as usize];
             for i in bk.start..bk.start + bk.len {
@@ -2779,7 +2702,6 @@ extend Isel {
                 }
             }
         }
-        // Pass 3g: `xor(clz.nz(x), bits-1)` -> `BIT_BSR` and `(x >> 8) & 255` -> `BIT_HI8`.
         for q in 0..cr.lv.order.len() {
             let k = cr.lv.order[q];
             let bk = b.blocks[k as usize];
@@ -2829,8 +2751,6 @@ extend Isel {
                         }
                     }
                 } else if t.op == O_ASHR && (t.ty == T_I32 || t.ty == T_I64) && t.a != VNONE && (t.a & (VPARAM | VFLAG)) == 0 && def_blk[t.a as usize] == k && self.use_cnt[t.a as usize] == 1 && !self.skip_inst[t.a as usize] {
-                    // Fold `ashr(shl(x, k1), k2)` where `bits - k2` is 8/16 (or 32 for i64) and `k1 <= k2`
-                    // into `[shr(x, k2 - k1)] + movsx`.
                     let st = b.insts[t.a as usize];
                     let bits = type_bits(t.ty, 8);
                     let mut k1: u64 = 0;
@@ -2848,8 +2768,6 @@ extend Isel {
                         }
                     }
                 } else if t.op == O_ADD && (t.ty == T_I32 || t.ty == T_I64) {
-                    // Fold `add(x, shl(y, 1|2|3))`, `add(x, mul(y, 2|4|8))`, `add(x, add(y, imm32))`,
-                    // and `add(add(x, y), imm32)` -> one 1-cycle `lea` instruction.
                     let abits = type_bits(t.ty, 8);
                     let pair: [Value; 2] = [t.b, t.a];
                     for side in 0..2usize {
@@ -2906,7 +2824,6 @@ extend Isel {
                     t.ty,
                     8,
                 ) == 16 || type_bytes(t.ty, 8) == 32) && xsimd::in_reg_of(cfg.cpu, t.ty) {
-                    // SSE3 / AVX `addsubps`/`addsubpd`: `vsel(even_mask, fsub(x, y), fadd(x, y))`.
                     let mv = t.a;
                     let bv = t.b;
                     let cv = t.c;
@@ -2948,7 +2865,6 @@ extend Isel {
                         }
                     }
                 } else if t.op == O_VSEL && cfg.cpu.vector == 64 && type_bytes(t.ty, 8) == 64 {
-                    // AVX-512: fold single-use `O_VCMP` into `O_VSEL` -> `vpcmp* k1` + `vpblendm* {k1}`.
                     let mv = t.a;
                     if mv != VNONE && (mv & (VPARAM | VFLAG)) == 0 && def_blk[mv as usize] == k && self.use_cnt[mv as usize] == 1 && !self.skip_inst[mv as usize] && b.insts[mv as usize].op == O_VCMP && b.type_of(
                         b.insts[mv as usize].a,
@@ -2960,7 +2876,6 @@ extend Isel {
                     T_I16,
                     16,
                 ) {
-                    // AVX2 3-shuffle mask narrow: `trunc.v16i8(vunzip.v16i16(bitcast(v8i32_mask), bitcast(v8i32_mask)))`.
                     let uv = t.a;
                     if uv != VNONE && (uv & (VPARAM | VFLAG)) == 0 && def_blk[uv as usize] == k && self.use_cnt[uv as usize] == 1 && !self.skip_inst[uv as usize] {
                         let ut = b.insts[uv as usize];
@@ -2987,7 +2902,6 @@ extend Isel {
                         }
                     }
                 } else if t.op == O_VOP && cfg.cpu.vector == 64 && t.b == 2 && (t.aux & VOP_CODE) as u32 >= core::OP_SIMD + core::SIMD_CMP_EQ as u32 && (t.aux & VOP_CODE) as u32 <= core::OP_SIMD + core::SIMD_CMP_GE as u32 && self.use_cnt[i as usize] > 0 {
-                    // AVX-512 `k1` predicate fusion: `vop.cmp` used solely by same-block `load_masked_ptr`/`store_masked_ptr`.
                     let vt0 = b.type_of(b.pool[t.a as usize]);
                     if is_vec(vt0) && (type_bytes(vt0, 8) == 64 || type_bytes(vt0, 8) == 32) {
                         let mut m_uses: u32 = 0;
@@ -3011,7 +2925,6 @@ extend Isel {
                 }
             }
         }
-        // Pass 4: single-use non-volatile scalar & vector O_LOAD folding into same-block consumers.
         for q in 0..cr.lv.order.len() {
             let bk = b.blocks[cr.lv.order[q] as usize];
             for l in bk.start..bk.start + bk.len {
@@ -3022,7 +2935,6 @@ extend Isel {
                 let ucnt = self.use_cnt[l as usize];
                 if is_vec(lt.ty) {
                     let vnb = type_bytes(lt.ty, 8);
-                    // Legacy SSE2/SSE4.1 memory-operand vector ALU/CMP requires 16-byte alignment (`#GP` on unaligned).
                     if ucnt != 1 || vnb < 16 || !xsimd::in_reg_of(cfg.cpu, lt.ty) || !cfg.avx && (lt.aux & 15) < 4 {
                         continue;
                     }
@@ -3082,7 +2994,6 @@ extend Isel {
                 let mut found: u32 = NONE;
                 for u in l + 1..lim {
                     let ut = b.insts[u as usize];
-                    // Twin 64-bit `mul` + `mulhu`/`mulhs` (or single-use `mulhu`/`mulhs`) memory operand (`mul qword ptr [mem]`).
                     if !lfp && lsz == 8 && (ut.op == O_MUL || ut.op == O_MULHU || ut.op == O_MULHS) && ut.ty == T_I64 && !self.skip_inst[u as usize] && !self.twin_second[u as usize] && (ut.a == l && ut.b != l || ut.b == l && ut.a != l) {
                         let is_twin = self.twin_mul[u as usize] != NONE;
                         if ucnt == 2 && is_twin || ucnt == 1 && !is_twin && (ut.op == O_MULHU || ut.op == O_MULHS) {
@@ -3103,7 +3014,6 @@ extend Isel {
                         }
                         continue;
                     }
-                    // Fold load into a `CARRY_PART` sum `h` of a `CARRY_ADC`/`CARRY_ADCS` chain link (`adc/sbb r, [mem]`).
                     if !lfp && has_carry && cr.lv.carry[u as usize] == lv::CARRY_PART && (ut.op == O_ADD || ut.op == O_ADDO || ut.op == O_SUB || ut.op == O_SUBO) && inst_can_fold_load(
                         b,
                         ut,
@@ -3137,7 +3047,6 @@ extend Isel {
                         }
                         break;
                     }
-                    // Fold 4B/8B scalar load directly into `vinsert.0(wconst 0, load)` -> single `movss`/`movq xmm, [mem]`.
                     if (lsz == 4 || lsz == 8) && !self.skip_inst[u as usize] && ut.op == O_VINSERT && ut.aux == 0 && ut.b == l && type_bytes(
                         ut.ty,
                         8,
@@ -3145,8 +3054,6 @@ extend Isel {
                         found = u;
                         break;
                     }
-                    // Fold 4B/8B float load directly into `splat.v8f32`/`v4f64`/`v16f32`/`v8f64` -> `vbroadcastss/sd [mem]`
-                    // or AVX-512 `{1to16}`/`{1to8}` broadcast-folded float binary op.
                     if lfp && (lsz == 4 || lsz == 8) && !self.skip_inst[u as usize] && ut.op == O_SPLAT && ut.a == l && xsimd::in_reg_of(
                         cfg.cpu,
                         ut.ty,
@@ -3199,7 +3106,6 @@ extend Isel {
                         lfp,
                         &self.fold_load,
                     ) && !(ut.op == O_BR && edge_uses_val(b, ut, l)) {
-                        // If `u` is a fused cmp, also verify it is same-block AND no memory write between `u` and its consumer!
                         let eff_u = if self.fold_cmp[u as usize] != NONE {
                             self.fold_cmp[u as usize]
                         } else {
@@ -3228,7 +3134,6 @@ extend Isel {
                 }
             }
         }
-        // Pass 4b: conditional increment on zero test: `select(icmp.{ne,eq}(x, 0), a + 1, a)` -> `cmp x, 1; sbb/adc a, -1/0`.
         for q in 0..cr.lv.order.len() {
             let k = cr.lv.order[q];
             let bk = b.blocks[k as usize];
@@ -3263,7 +3168,6 @@ extend Isel {
                 if (xv & (VPARAM | VFLAG)) == 0 && xv != VNONE && self.skip_inst[xv as usize] {
                     continue;
                 }
-                // Check if `t.b == O_ADD(t.c, 1)` or `t.c == O_ADD(t.b, 1)` (single-use same-block, no folded load).
                 let mut add_i = NONE;
                 for side in 0..2usize {
                     let cand = if side == 0 {
@@ -3298,7 +3202,6 @@ extend Isel {
         }
     }
 
-    // Emit comparison for O_ICMP `ci` and return x64 condition code `CC_*`.
     fn emit_icmp(self: &mut Self, cr: &place::Core, mf: &mut m::MirFn, ci: u32) u32 {
         let b = cr.b();
         let t = b.insts[ci as usize];
@@ -3441,7 +3344,6 @@ extend Isel {
         }
         let bits = type_bits(b.type_of(t.a), 8);
         let sz = (bits / 8) as u8;
-        // Reuse immediately preceding `O_SUB(a, b)` flags when operands and type match (`absd`, `satsub`).
         if self.last_sub_a != VNONE && b.type_of(t.a) == self.last_sub_ty && ((t.b & (VPARAM | VFLAG)) != 0 || t.b == VNONE || self.fold_load[t.b as usize] != ci) && ((t.a & (VPARAM | VFLAG)) != 0 || t.a == VNONE || self.fold_load[t.a as usize] != ci) {
             if t.a == self.last_sub_a && t.b == self.last_sub_b {
                 return icond(t.aux);
@@ -3450,7 +3352,6 @@ extend Isel {
                 return icond(mirror(t.aux));
             }
         }
-        // Folded load operand?
         if (t.b & (VPARAM | VFLAG)) == 0 && t.b != VNONE && self.fold_load[t.b as usize] == ci {
             let lt = b.insts[t.b as usize];
             let mem = self.resolve_addr(cr, mf, lt.a, lt.c as i32);
@@ -3503,7 +3404,6 @@ extend Isel {
             self.emit(cmp);
             return icond(mirror(t.aux));
         }
-        // Immediate operand on RHS (or LHS mirrored).
         let mut imm: i32 = 0;
         let ib = imm32_of(b, t.b, bits, &mut imm);
         let ia = !ib && imm32_of(b, t.a, bits, &mut imm);
@@ -3520,7 +3420,6 @@ extend Isel {
             };
             if imm == 0 && (cond == C_EQ || cond == C_NE) && (reg_v & (VPARAM | VFLAG)) == 0 && reg_v != VNONE && self.skip_inst[reg_v as usize] && b.insts[reg_v as usize].op == O_AND {
                 let at = b.insts[reg_v as usize];
-                // Sub-folded bit test: `(word >> bit) & 1` or `word & (1 << bit)` -> `MI_BT_RR`/`MI_BT_RI`.
                 if bits == 32 || bits == 64 {
                     let mut bt_word = VNONE;
                     let mut bt_sv = VNONE;
@@ -3641,7 +3540,6 @@ extend Isel {
         return icond(t.aux);
     }
 
-    // Emit comparison for O_FCMP `ci`; returns `(cc1, cc2, and2)` where `cc2 == NONE` for single-CC.
     fn emit_fcmp(self: &mut Self, cr: &place::Core, mf: &mut m::MirFn, ci: u32) (u32, u32, bool) {
         let b = cr.b();
         let t = b.insts[ci as usize];
@@ -3682,9 +3580,6 @@ extend Isel {
         };
     }
 
-    // Emit bit test (`MI_BT_RR`/`MI_BT_RI`/`MI_TEST_RI`) for a folded `trunc(lshr(word, bit))` leaf.
-    // When `cmp_v != VNONE`, narrows 64-bit `btq` to 32-bit `btl` if `word` fits in `u32` and `cmp_v`
-    // bounds the bit index below 32. Returns `x::CC_B` (`CF == 1`).
     fn emit_bt_leaf(self: &mut Self, cr: &place::Core, mf: &mut m::MirFn, leaf_v: Value, cmp_v: Value) u32 {
         let b = cr.b();
         let (_, _, sh_v) = unpack_bt_nodes(b, leaf_v, cmp_v != VNONE);
@@ -3693,7 +3588,6 @@ extend Isel {
         let mut sz: u8 = ast::pick(bits == 64, 8u8, 4u8);
         let mut word_c: u64 = 0;
         let word_is_const = lv::const_of(b, st.a, &mut word_c);
-        // Unwrap skipped shift-count masks and extensions to reach the live bit-index operand.
         let mut bit_v = st.b;
         for _step in 0..4 {
             if bit_v == VNONE || (bit_v & (VPARAM | VFLAG)) != 0 || !self.skip_inst[bit_v as usize] {
@@ -3715,7 +3609,6 @@ extend Isel {
                 break;
             }
         }
-        // Narrow 64-bit `btq` to 32-bit `btl` when mask fits in 32 bits and `cmp_v` proves `bit < 32`.
         if sz == 8 && word_is_const && word_c >> 32 == 0 && cmp_v != VNONE {
             let ct = b.insts[cmp_v as usize];
             if ct.op == O_ICMP && (ct.aux == C_ULE || ct.aux == C_ULT) {
@@ -3727,7 +3620,6 @@ extend Isel {
                         kc <= 32
                     };
                     if lim_ok {
-                        // Match `ct.a` against `bit_v` or the un-extended source of `bit_v`.
                         let mut same_x = ct.a == bit_v;
                         if !same_x && bit_v != VNONE && (bit_v & (VPARAM | VFLAG)) == 0 && b.insts[bit_v as usize].op == O_ZEXT {
                             same_x = ct.a == b.insts[bit_v as usize].a;
@@ -3774,7 +3666,6 @@ extend Isel {
         return x::CC_B;
     }
 
-    // Emit condition test for O_BR / O_SELECT consumer `u` on condition value `cond`; returns `CC_*`.
     fn emit_cond(self: &mut Self, cr: &place::Core, mf: &mut m::MirFn, u: u32, cond: Value) u32 {
         if (cond & VFLAG) != 0 {
             let ov = cond & ~VFLAG;
@@ -3854,7 +3745,6 @@ extend Isel {
         return x::CC_NE;
     }
 
-    // Lower entry parameters in block 0 (all phys-reg reads before any stack/FB loads).
     fn lower_entry(self: &mut Self, cr: &mut place::Core, cfg: &m::MirCfg, mf: &mut m::MirFn) {
         let b = cr.b();
         if cr.canary >= 0 {
@@ -3895,7 +3785,6 @@ extend Isel {
         let np = b.pool[b.sig as usize];
         let rt = b.pool[b.sig as usize + 2];
         let e0 = b.blocks[0].param_start;
-        // 1. SRET pointer (saved directly into a virtual register — zero forced stack slot!).
         if cr.self_lay.ret.kind == ab::L_SRET {
             if (rt & AGG) != 0 {
                 let sret_v = self.param_vreg[(e0 + np) as usize];
@@ -3906,7 +3795,6 @@ extend Isel {
                 self.emit_copy(sret_v, arg_gp(cfg.win, 0), 8, false);
             }
         }
-        // 2. Copy all incoming physical register parameters out first while all phys regs are intact.
         let mut agg_reg_offs = Vector::<u32>::new();
         let mut i128_ref_ptrs = Vector::<u32>::new();
         fill(&mut agg_reg_offs, np as usize, NONE);
@@ -4039,7 +3927,6 @@ extend Isel {
                 }
             }
         }
-        // 3. Emit LEA for register-passed aggregate params, and loads/LEAs for stack params.
         for k in 0..np {
             let p_idx = (e0 + k) as usize;
             let dst = self.param_vreg[p_idx];
@@ -4206,7 +4093,6 @@ extend Isel {
                 }
             }
         }
-        // 4. Local buffer (or direct part vregs) for aggregate returned in registers (`L_REG` with `(rt & AGG) != 0`).
         if (rt & AGG) != 0 && cr.self_lay.ret.kind == ab::L_REG && !self.ret_direct {
             let (size, al) = ab::size_align(b, rt, 8);
             let off = alloc_slot(cr, mf, ab::align_up(size.max(8), 8), al.max(16));
@@ -4219,7 +4105,6 @@ extend Isel {
         }
     }
 
-    // Lower overflow-checked op (`O_ADDO`, `O_SUBO`, `O_MULO`).
     fn lower_ovf(self: &mut Self, cr: &place::Core, mf: &mut m::MirFn, i: u32, t: Inst) {
         let b = cr.b();
         let op = t.op;
@@ -4375,8 +4260,6 @@ extend Isel {
             let kb = lv::const_of(b, t.b, &mut ck);
             let ka = !kb && lv::const_of(b, t.a, &mut ck);
             if !kb && !ka {
-                // Non-constant u64 `O_MULO`: `mul r64` puts low 64 bits in RAX, high 64 bits in RDX,
-                // and sets CF=OF=(RDX != 0).
                 let ra = self.use_vreg(t.a);
                 let rb = self.use_vreg(t.b);
                 self.emit_copy(x::RAX, ra, 8, false);
@@ -4483,7 +4366,6 @@ extend Isel {
                 }
             }
         } else if op == O_MULO {
-            // Signed 32/64-bit O_MULO -> IMUL sets OF (`CC_O`).
             let mut imm: i32 = 0;
             let ib = imm32_of(b, t.b, bits, &mut imm);
             let ia = !ib && imm32_of(b, t.a, bits, &mut imm);
@@ -4515,7 +4397,6 @@ extend Isel {
             }
             cc = x::CC_O;
         } else {
-            // 32/64-bit O_ADDO / O_SUBO -> ADD/SUB sets OF (signed) or CF (unsigned).
             let aop = alu_of(op);
             let lb = (t.b & (VPARAM | VFLAG)) == 0 && t.b != VNONE && self.fold_load[t.b as usize] == i;
             let la = !lb && op == O_ADDO && (t.a & (VPARAM | VFLAG)) == 0 && t.a != VNONE && self.fold_load[t.a as usize] == i;
@@ -4542,7 +4423,6 @@ extend Isel {
                 }
                 self.emit(alu);
             } else if op == O_SUBO && !signed && lv::const_of(b, t.a, &mut z0) && z0 == 0 {
-                // `0 - x` unsigned: `neg x` computes `0 - x` and sets `CF = (x != 0)`.
                 let mut ng = m::minit(m::MI_UNARY, sz);
                 ng.sub = x::NEG as u8;
                 ng.dst = dst;
@@ -4590,7 +4470,6 @@ extend Isel {
             }
             cc = ast::pick(signed, x::CC_O, x::CC_B);
         }
-        // Fuse overflow flag directly into `i + 1`, leave in CF for `CARRY_LO`, or materialize via `MI_SETCC`.
         if cr.lv.carry.len() == b.insts.len() && cr.lv.carry[i as usize] == lv::CARRY_LO {
             return;
         }
@@ -4607,7 +4486,6 @@ extend Isel {
         }
     }
 
-    // Lower `O_CALL` / `O_CALLIND`. Returns `true` if lowered as sibling tail call (skipping trailing `O_RET`).
     fn lower_call(self: &mut Self, cr: &mut place::Core, cfg: &m::MirCfg, mf: &mut m::MirFn, bk: Block, i: u32, t: Inst) bool {
         let b = cr.b();
         let p = cr.p();
@@ -4682,7 +4560,6 @@ extend Isel {
             mf.called = true;
             return false;
         }
-        // Step 1: Stack arguments (`L_STACK`, `L_REF_STACK`) and Win64 `L_REF_REG` local copies.
         let mut ref_offs = Vector::<u32>::new();
         fill(&mut ref_offs, np as usize, NONE);
         for k in 0..np {
@@ -4860,9 +4737,7 @@ extend Isel {
                 }
             }
         }
-        // Step 2: Pre-load aggregate L_REG parts into vregs before populating fixed physical arg regs,
-        // so address computations or multi-chunk shifts never interfere with already-populated phys arg regs.
-        let mut reg_arg_vals = Vector::<(u32, u32, u8, bool, u8)>::new(); // (phys, src_vreg, sz, is_fp, ext)
+        let mut reg_arg_vals = Vector::<(u32, u32, u8, bool, u8)>::new();
         let mut arg_mask: u64 = 0;
         for k in 0..np {
             let loc = self.call_lay.locs[k as usize];
@@ -4942,7 +4817,6 @@ extend Isel {
                     continue;
                 }
                 let src_m = self.resolve_addr(cr, mf, v, 0);
-                // If src_m has an index or RIP-relative symbol index, materialize base pointer once.
                 let (b_reg, b_disp) = if src_m.idx == m::NO_REG && src_m.base != m::MEM_RIP {
                     (src_m.base, src_m.disp)
                 } else {
@@ -5035,7 +4909,6 @@ extend Isel {
                             pa.reg as u32
                         };
                         if is_float(vty) && !pa.v {
-                            // Win64 variadic float duplicate in GP register.
                             let gv = mf.new_vreg(false);
                             let mut cvt = m::minit(m::MI_FP_CVT, vsz);
                             cvt.sub = m::CVT_XMM_GP;
@@ -5077,7 +4950,6 @@ extend Isel {
             reg_arg_vals.push((sret_phys, sret_ptr, 8, false, 0));
             arg_mask |= bit(sret_phys);
         }
-        // Step 3: Emit fixed physical arg copies right before MI_CALL / MI_TAILCALL.
         for q in 0..reg_arg_vals.len() {
             let (phys, sv, sz, is_fp, ext) = reg_arg_vals[q];
             if ext == 1 {
@@ -5091,14 +4963,12 @@ extend Isel {
         let has_al = variadic && !cfg.win;
         let al_count = ast::pick(has_al, self.call_lay.vr_used, 0u8);
         let tail_ind_reg = if is_ind && is_tail {
-            // Copy indirect tail-call target into caller-saved R11 so epilogue never clobbers it.
             self.emit_copy(x::R11, self.use_vreg(t.a), 8, false);
             arg_mask |= bit(x::R11);
             x::R11 as u32
         } else {
             m::NO_REG
         };
-        // Step 4: Compute ret_mask, clob_mask (including preserve_most + IPRA), and emit call.
         let mut ret_mask: u64 = 0;
         if self.call_lay.ret.kind == ab::L_REG {
             for q in 0..self.call_lay.ret.n as u32 {
@@ -5125,7 +4995,6 @@ extend Isel {
                 let pm_m = bit(x::RAX) | bit(x::RDX) | abi_clob & ~0xFFFFu64 | arg_mask | ret_mask;
                 clob_mask &= pm_m;
             }
-            // Apply bottom-up IPRA mask from `cr.lv.clob_*` when populated.
             if cr.lv.clob_at.len() == cr.lv.order.len() + 1 {
                 let a = cr.lv.clob_at[self.cur_ord as usize] as usize;
                 let z = cr.lv.clob_at[self.cur_ord as usize + 1] as usize;
@@ -5204,10 +5073,8 @@ extend Isel {
             self.vec_from_slot(cfg, mf, i, t.ty, vec_sret_off);
             return false;
         }
-        // Step 5: Copy physical return registers into virtual registers (or aggregate return buffer).
         if self.call_lay.ret.kind == ab::L_REG {
             if (rt & AGG) != 0 {
-                // Copy all return phys regs into vregs first, then store into aggregate destination.
                 let mut ret_tmps = Vector::<(u32, ab::Part)>::new();
                 for q in 0..self.call_lay.ret.n as u32 {
                     let pa = self.call_lay.parts[(self.call_lay.ret.p0 + q) as usize];
@@ -5249,8 +5116,6 @@ extend Isel {
                         }
                     }
                 } else if rn != 0 {
-                    // Check if a 16B FP return part's HALF_LO and HALF_HI loads are consumed solely by
-                    // `ret_direct` storing them into a 16B FP return part — if so, forward the XMM vreg directly.
                     let mut pass_lo = NONE;
                     let mut pass_hi = NONE;
                     if self.ret_direct && rn == 2 && cr.self_lay.ret.kind == ab::L_REG && cr.self_lay.ret.n == 1 && cr.self_lay.parts[cr.self_lay.ret.p0 as usize].v && cr.self_lay.parts[cr.self_lay.ret.p0 as usize].size == 16 {
@@ -5357,7 +5222,6 @@ extend Isel {
                     self.emit_copy(self.inst_vreg[i as usize], pa0.reg, 8, false);
                     self.emit_copy(self.inst_vreg_hi[i as usize], pa1.reg, 8, false);
                 } else {
-                    // Win64 C ABI returns T_I128 in XMM0 (16 bytes): spill to reusable 16B slot and load lo/hi.
                     let pa = self.call_lay.parts[self.call_lay.ret.p0 as usize];
                     let tv = mf.new_vreg(true);
                     self.emit_copy(tv, m::FP_BASE + pa.reg as u32, 16, true);
@@ -5446,7 +5310,6 @@ extend Isel {
         return false;
     }
 
-    // Emit a switch case comparison against `val_v` (`bits`, `sz`) and return `MI_CMP` emitted.
     fn emit_switch_cmp(self: &mut Self, mf: &mut m::MirFn, val_v: u32, bits: u32, sz: u8, cval: u64) {
         let sv = sign_extend(cval, bits);
         if bits < 64 || sv >= -2147483648 && sv <= 2147483647 {
@@ -5467,8 +5330,6 @@ extend Isel {
         }
     }
 
-    // Recursively build binary search decision tree for sorted switch cases `cases[lo..hi)` in `sb`.
-    // Every decision block has <= 2 successors (`succ0`, `succ1`) so `RaBlock` sees exact CFG liveness.
     fn emit_switch_tree(
         self: &mut Self,
         mf: &mut m::MirFn,
@@ -5491,7 +5352,6 @@ extend Isel {
             return;
         }
         if count <= 3 {
-            // Short linear chain inside `sb` + tiny continuation blocks.
             let mut cur = sb;
             for idx in lo..hi {
                 let tgt = case_tgts[idx];
@@ -5511,7 +5371,6 @@ extend Isel {
             }
             return;
         }
-        // Dense sub-cluster jump table (handles sparse switches that have dense 6+ opcode clusters).
         let min_v = cases[lo].val;
         let max_v = cases[hi - 1].val;
         let diff = max_v - min_v;
@@ -5546,7 +5405,6 @@ extend Isel {
                 return;
             }
         }
-        // Single-compare 2-way binary split at `mid`: `< cases[mid]` -> `[lo..mid)`, `>= cases[mid]` -> `[mid..hi)`.
         let mid = lo + count / 2;
         let left_sb = self.alloc_sb(m::NONE_BLK, freq, depth, 0, self.cur_ord);
         let right_sb = self.alloc_sb(m::NONE_BLK, freq, depth, 0, self.cur_ord);
@@ -5560,8 +5418,6 @@ extend Isel {
         self.emit_switch_tree(mf, right_sb, val_v, bits, sz, cases, case_tgts, mid, hi, def_tgt, freq, depth);
     }
 
-    // Lower a constant-value `O_SWITCH` (`sws::switch_lookup`) into a branchless rodata table load
-    // (`cmpl $(span-1), idx; ja dflt; [btq holes, idx; jb dflt;] leaq __sc_tab(%rip), tbl; movz/mov (tbl, idx, scale)`).
     fn try_lower_switch_lookup(
         self: &mut Self,
         cr: &mut place::Core,
@@ -5584,7 +5440,6 @@ extend Isel {
         if tb.param_len == 0 {
             return false;
         }
-        // Only handle scalar GP/FP parameters (1/2/4/8 B, non-vec, non-i128).
         for q in 0..tb.param_len as u32 {
             let pty = b.params[(tb.param_start + q) as usize];
             if is_vec(pty) || pty == T_I128 || is_float(pty) && pty != T_F32 && pty != T_F64 {
@@ -5602,7 +5457,6 @@ extend Isel {
         let d_unreach = sws::default_unreachable(b, t);
         let to_sb = self.lir_to_sb[to as usize];
 
-        // Compute 64-bit zero-extended index `idx_v = val_v - lk.min`.
         let cmp_sz: u8 = if bits == 64 {
             8u8
         } else {
@@ -5816,7 +5670,6 @@ extend Isel {
         return true;
     }
 
-    // Lower `O_SWITCH` into a binary-search decision tree (with deduplicated edge trampolines).
     fn lower_switch(
         self: &mut Self,
         cr: &mut place::Core,
@@ -5836,7 +5689,6 @@ extend Isel {
         if cr.o != null && self.try_lower_switch_lookup(cr, cfg, mf, t, val_v, bits, sz, freq, depth) {
             return;
         }
-        // Collect non-default cases and sort by unsigned masked value.
         let mut cases = Vector::<SwitchCase>::new();
         for k in 0..n {
             let e = b.switch_edge(t, k);
@@ -5845,7 +5697,6 @@ extend Isel {
             }
             cases.push(SwitchCase { val: trunc_bits(b.words[(t.b + k) as usize], bits), edge: e });
         }
-        // Insertion sort (small n) / simple comb-sort for deterministic unsigned order.
         for a in 1..cases.len() {
             let key = cases[a];
             let mut j = a;
@@ -5855,7 +5706,6 @@ extend Isel {
             }
             cases[j] = key;
         }
-        // Finish current block header instructions.
         if cases.len() == 0 {
             self.emit_edge_copies(cr, cfg, b, mf, def_e);
             let dt = self.lir_to_sb[b.edge_target(def_e) as usize];
@@ -5863,11 +5713,9 @@ extend Isel {
             self.end_sb(dt, m::NONE_BLK);
             return;
         }
-        // First jump from `cur_sb` into a dispatch block so edge trampolines can be created cleanly after `end_sb`.
         let disp_sb = self.alloc_sb(m::NONE_BLK, freq, depth, 0, self.cur_ord);
         self.emit_jmp(disp_sb);
         self.end_sb(disp_sb, m::NONE_BLK);
-        // Create deduplicated trampoline targets for default + each unique edge.
         let mut uniq_edges = Vector::<u32>::new();
         let mut uniq_tgts = Vector::<u32>::new();
         let def_tgt = self.edge_target_or_tramp(cr, cfg, b, mf, def_e, freq, depth);
@@ -5891,8 +5739,6 @@ extend Isel {
             case_tgts.push(found);
         }
         self.begin_sb(disp_sb);
-        // Dense switches: use `gc::jump_table_plan` (same heuristic as `x64gen`) to emit `MI_JTBL`
-        // (with compact 1-byte `__sc_tab.` rodata tables for span 16..=256).
         let mut jt_es = Vector::<u32>::new();
         let (jt_ok, min_v, span, cover) = gc::jump_table_plan(b, t, bits, &mut jt_es);
         if jt_ok && span <= 1024 {
@@ -5942,7 +5788,6 @@ extend Isel {
         let e0 = b.blocks[0].param_start;
         if rl.kind == ab::L_SRET {
             if (rt & AGG) != 0 {
-                // Return the sret pointer in RAX.
                 let sret_v = self.param_vreg[(e0 + np) as usize];
                 self.emit_copy(x::RAX, sret_v, 8, false);
                 mf.ret_mask |= bit(x::RAX);
@@ -6043,7 +5888,6 @@ extend Isel {
                         mf.ret_mask |= bit(phys);
                     }
                 } else {
-                    // Load each aggregate return part from the return buffer into its physical return reg.
                     self.load_ret_parts(cr, mf, rl, self.ret_agg_buf_off as i32);
                 }
             } else if t.a != VNONE && b.type_of(t.a) == T_I128 {
@@ -6054,7 +5898,6 @@ extend Isel {
                     self.emit_copy(pa1.reg, self.use_vreg_hi(t.a), 8, false);
                     mf.ret_mask |= bit(pa0.reg) | bit(pa1.reg);
                 } else {
-                    // Win64 C ABI returns T_I128 in XMM0 (16 bytes).
                     let pa = cr.self_lay.parts[rl.p0 as usize];
                     let phys = m::FP_BASE + pa.reg as u32;
                     let off = self.ensure_i128_tmp(cr);
@@ -6127,7 +5970,6 @@ extend Isel {
         self.emit(ret);
     }
 
-    // Emit all blocks into `mf` in final linear layout order, remapping block IDs and rebuilding `vreg_def`.
     fn finalize(self: &mut Self, cr: &place::Core, mf: &mut m::MirFn) {
         let nsb = self.sblks.len();
         let mut first_after_ord: u32 = 0xFFFFFFFF;
@@ -6140,9 +5982,6 @@ extend Isel {
                 }
             }
             if first_after_ord != 0xFFFFFFFF {
-                // Move warm->after edge trampolines (`lir_blk == NONE`, single successor in `after`,
-                // ends in `MI_JMP`) into `after` so loop-entry phi initializations run after the
-                // shrink-wrapped prologue and can hold callee-saved registers without spilling.
                 for k in 0..nsb {
                     let sb = self.sblks[k];
                     if sb.lir_blk == m::NONE_BLK && sb.parent_ord < first_after_ord && sb.succ0 != m::NONE_BLK && sb.succ1 == m::NONE_BLK && sb.insts_hi > sb.insts_lo && self.sinsts[(sb.insts_hi - 1) as usize].op == m::MI_JMP {
@@ -6154,12 +5993,10 @@ extend Isel {
                 }
             }
         }
-        // Order staging blocks by `(parent_ord, seq)` so split/trampoline blocks stay right after their owner!
         let mut order = Vector::<u32>::with_capacity(nsb);
         for k in 0..nsb {
             order.push(k as u32);
         }
-        // Insertion sort (nearly sorted already: O(n)).
         for a in 1..nsb {
             let key = order[a];
             let k_ord = self.sblks[key as usize].parent_ord;
@@ -6180,7 +6017,6 @@ extend Isel {
         for pos in 0..nsb {
             old_to_new[order[pos] as usize] = pos as u32;
         }
-        // Copy instructions block-by-block and remap branch targets.
         for pos in 0..nsb {
             let sb = self.sblks[order[pos] as usize];
             let lo = mf.insts.len() as u32;
@@ -6220,7 +6056,6 @@ extend Isel {
                 },
             );
         }
-        // Remap jump table targets if any exist.
         for k in 0..mf.jt_targets.len() {
             let old = mf.jt_targets[k];
             if old != m::NONE_BLK {
@@ -6543,8 +6378,6 @@ extend Isel {
         let mut lay = ab::CallLayout::new();
         ab::intrinsic_layout(b, t.b, cr.ptr, gp[0..8], ret[0..2], &mut lay);
         let np = b.pool[t.b as usize];
-        // Virtual-register 2-arg XMM intrinsic (`xmm0, xmm1 -> xmm0`, renamed post-RA via `intrin::vrename`):
-        // avoids forced `xmm0`/`xmm1` copies and allows Win64 CSR allocation (`xmm6..xmm15`) without spills.
         if np == 2 && self.inst_vreg[i as usize] != m::NO_REG && lay.ret.kind == ab::L_REG && lay.ret.n == 1 && lay.locs[0].kind == ab::L_REG && lay.locs[0].n == 1 && lay.locs[1].kind == ab::L_REG && lay.locs[1].n == 1 {
             let p0 = lay.parts[lay.locs[0].p0 as usize];
             let p1 = lay.parts[lay.locs[1].p0 as usize];
@@ -6714,8 +6547,6 @@ extend Isel {
         }
         return true;
     }
-
-    // ---- Complete Hardware SIMD + Lane-by-Lane Vector Lowering ----
 
     fn load_scalar_lane(self: &mut Self, mf: &mut m::MirFn, off: i32, k: u32, lt: u8, sg: bool, raw: bool) u32 {
         let eb = type_bytes(lt, 8);
@@ -6899,7 +6730,6 @@ extend Isel {
             NONE
         };
 
-        // AVX-512 EVEX `{1to16}`/`{1to8}` broadcast-folded scalar load + splat.
         if self.bcst_load[i as usize] != NONE {
             let ld_v = self.bcst_load[i as usize];
             let sp_v = self.bcst_splat[i as usize];
@@ -6926,7 +6756,6 @@ extend Isel {
             return;
         }
 
-        // Folded vector load or single-use RIP-relative `wconst` operand (`vaddps [mem]`, `pxor [rip+k]`, `pmulld [rip+k]`).
         if xsimd::in_reg_of(cfg.cpu, ty) && nb >= 16 && t.b != VNONE && (op == O_ADD || op == O_SUB || op == O_AND || op == O_OR || op == O_XOR || op == O_FADD || op == O_FSUB || op == O_FMUL || op == O_FDIV || op == O_MUL && (eb == 2 || eb == 4 && (cfg.avx || cfg.cpu.sse41))) && xsimd::vec_bin_reg_of(
             cfg.cpu,
             b,
@@ -7013,7 +6842,6 @@ extend Isel {
             }
         }
 
-        // Fast 16B SSE2 integer ops via native MI_FP_ALU_RR (keeps full MIR simulator compatibility).
         if nb == 16 && !cfg.avx && !is_float(lt) && xsimd::in_reg_of(cfg.cpu, ty) {
             if op == O_ADD || op == O_SUB || op == O_AND || op == O_OR || op == O_XOR {
                 let vsub = if op == O_AND {
@@ -7089,7 +6917,6 @@ extend Isel {
             }
         }
 
-        // Hardware single-register vector op (8B/16B/32B YMM/64B ZMM).
         if xsimd::in_reg_of(cfg.cpu, ty) && xsimd::vec_bin_reg_of(cfg.cpu, b, t) {
             let comm = op == O_ADD || op == O_MUL || op == O_AND || op == O_OR || op == O_XOR || op == O_FADD || op == O_FMUL;
             let b_is_splat = t.b != VNONE && (t.b & (VPARAM | VFLAG)) == 0 && b.insts[t.b as usize].op == O_SPLAT;
@@ -7115,7 +6942,6 @@ extend Isel {
             return;
         }
 
-        // 32B SSE2 pair: two 16B hardware ops if 16B form exists.
         if vec_is_pair(cfg.cpu, ty) {
             let hty = vec_type(lt, n / 2);
             let mut ht = t;
@@ -7157,7 +6983,6 @@ extend Isel {
             }
         }
 
-        // General scalar lane-by-lane MIR fallback (handles i64 mul, div/rem, non-AVX2 var shift, 64B/128B mem vecs).
         let is_un = op == O_NEG || op == O_NOT || op == O_FNEG || op == O_FSQRT;
         let oa = self.vec_to_slot(cr, cfg, mf, t.a, ty);
         let ob = if !is_un && t.b != VNONE {
@@ -7897,7 +7722,6 @@ extend Isel {
             self.vec_from_slot(cfg, mf, i, ty, od);
             return;
         }
-        // O_VEXTRACT
         let vt = b.type_of(t.a);
         let lt = t.ty;
         let eb = type_bytes(lt, 8);
@@ -7974,8 +7798,6 @@ extend Isel {
         let nb = type_bytes(ty, 8);
         let n = lanes(ty);
         if t.op == O_VUNZIP && xsimd::in_reg_of(cfg.cpu, ty) && nb >= 16 {
-            // SSE `eb < 4` unzip (`packssdw`/`packsswb`) always uses `SV0` (`xmm3`) as scratch,
-            // so only `eb >= 4` (`shufps`/`punpck*qdq`) is `SV0`-free under `!cfg.avx && nb <= 16`.
             let sse_tied = !cfg.avx && nb <= 16 && type_bytes(lt, 8) >= 4;
             let ms = m::MirSimd {
                 kind: m::MS_VUNZIP,
@@ -8281,7 +8103,6 @@ extend Isel {
             self.vec_from_slot(cfg, mf, i, ty, od);
             return;
         }
-        // O_VDOT
         let nt = b.type_of(t.b);
         let sg = (t.aux & DOT_SIGNED) != 0;
         let zero = zero_vec(b, t.a);
@@ -9484,7 +9305,6 @@ const fn inst_can_fold_load(b: &Body, ut: Inst, l: u32, lsz: u32, lfp: bool, fol
             if !rhs_ok && !lhs_ok {
                 return false;
             }
-            // Do not fold two loads into one op.
             let other = if ut.b == l {
                 ut.a
             } else {
@@ -9511,7 +9331,6 @@ const fn inst_can_fold_load(b: &Body, ut: Inst, l: u32, lsz: u32, lfp: bool, fol
         }
         return false;
     }
-    // GP load folding.
     if op == O_SEXT || op == O_ZEXT {
         return ut.a == l && ut.ty != T_I128 && (lsz == 1 || lsz == 2 || lsz == 4);
     }
@@ -9575,7 +9394,6 @@ const fn inst_can_fold_load(b: &Body, ut: Inst, l: u32, lsz: u32, lfp: bool, fol
     return false;
 }
 
-/// Rebuild exact `mf.vreg_def` and `mf.vreg_remat` across all instructions in `mf`.
 fn rebuild_vreg_defs(mf: &mut m::MirFn) {
     let nv = mf.nvregs as usize;
     let mut def_cnt = Vector::<u32>::new();
@@ -9979,7 +9797,7 @@ fn clone_warm_exit_blk(mf: &mut m::MirFn, ret_clone: &mut Vector<u32>, w: usize)
     return cidx;
 }
 
-/// Lower `cr.b()` to virtual-register `MirFn`. Returns `false` if any op is outside the MIR subset.
+/// Lower `cr.b()` into virtual-register `mf` under `cfg`; return false if any LIR operation is unsupported.
 pub(package) fn lower(cr: &mut place::Core, cfg: &m::MirCfg, mf: &mut m::MirFn) bool {
     let b = cr.b();
     let p = cr.p();
@@ -10004,8 +9822,6 @@ pub(package) fn lower(cr: &mut place::Core, cfg: &m::MirCfg, mf: &mut m::MirFn) 
             }
         }
     }
-    // 1. Pre-scan `res_relays` (`place::result_loads`) and entry `parts_taken` (`place::parts_taken`),
-    // so relayed argument/result/entry-param aggregate slots are completely elided.
     let nslots = b.slots.len();
     let mut res_elided = Vector::<bool>::new();
     fill(&mut res_elided, nslots, false);
@@ -10054,8 +9870,6 @@ pub(package) fn lower(cr: &mut place::Core, cfg: &m::MirCfg, mf: &mut m::MirFn) 
                 }
             }
         }
-        // 1b. Cross-block SROA for `L_REG` aggregate call-result slots (e.g. `Option<T>` / `Result<T, E>`
-        // where tag is loaded in the call block and payload is loaded in a dominated `Some` branch).
         let mut s_bad = Vector::<bool>::new();
         let mut s_call = Vector::<u32>::new();
         let mut s_cblk = Vector::<u32>::new();
@@ -10130,7 +9944,6 @@ pub(package) fn lower(cr: &mut place::Core, cfg: &m::MirCfg, mf: &mut m::MirFn) 
                 }
             }
         }
-        // Check dominance and return-part coverage for every candidate slot.
         let mut s_ok = Vector::<bool>::new();
         let mut s_has_load = Vector::<bool>::new();
         fill(&mut s_ok, nslots, false);
@@ -10211,7 +10024,6 @@ pub(package) fn lower(cr: &mut place::Core, cfg: &m::MirCfg, mf: &mut m::MirFn) 
             }
         }
     }
-    // Entry L_REG aggregate parameters consumed solely by entry-block loads of whole parts.
     {
         let np = b.pool[b.sig as usize];
         let e0 = b.blocks[0].param_start;
@@ -10265,10 +10077,6 @@ pub(package) fn lower(cr: &mut place::Core, cfg: &m::MirCfg, mf: &mut m::MirFn) 
             }
         }
     }
-    // Direct register-return SROA for L_REG aggregate return values (`Option<T>`, `Result`, `str`,
-    // slices, tuples, <=32B structs): if every use of the hidden return pointer is a non-overlapping
-    // part or sub-part store inside an `O_RET` block, assemble parts directly in registers (zero stack
-    // buffer, zero stack ops, zero partial store-to-load forwarding stalls!).
     {
         let rt = b.pool[b.sig as usize + 2];
         let rl = cr.self_lay.ret;
@@ -10379,7 +10187,6 @@ pub(package) fn lower(cr: &mut place::Core, cfg: &m::MirCfg, mf: &mut m::MirFn) 
             }
         }
     }
-    // Allocate stack offsets for non-elided LIR slots (relayed arg/res slots need zero stack space).
     fill(&mut cx.slot_off, nslots, NONE);
     for s in 0..nslots {
         if res_elided[s] || cr.lv.relays_slot(b, s as u32) {
@@ -10394,9 +10201,7 @@ pub(package) fn lower(cr: &mut place::Core, cfg: &m::MirCfg, mf: &mut m::MirFn) 
             cx.slot_off[s] = alloc_slot(cr, mf, sl.size.max(1), al);
         }
     }
-    // 2. Analyze exact uses, load folding, comparison fusion, overflow fusion, and rotations.
     cx.analyze(cr, cfg);
-    // 3. Allocate staging blocks for all reachable LIR blocks in `cr.lv.order`, and vregs for block params.
     let n_ord = cr.lv.order.len();
     for q in 0..n_ord {
         let k = cr.lv.order[q];
@@ -10406,8 +10211,6 @@ pub(package) fn lower(cr: &mut place::Core, cfg: &m::MirCfg, mf: &mut m::MirFn) 
         } else {
             1u64
         };
-        // Scale `cr.lv.freq` (`FREQ_ENTRY = 1 << 20`, `FREQ_MAX = 1 << 40`) by `>> 10` so `FREQ_ENTRY = 1024`,
-        // preserving 10 fractional bits for cold blocks while keeping loop depths up to 7 well within `u32`.
         let freq = (f64_w >> 10).min(0xFFFFFFFFu64).max(1) as u32;
         let depth = loop_depth_of(&cr.lv, k, b.blocks.len());
         cx.next_seq = 0;
@@ -10431,7 +10234,6 @@ pub(package) fn lower(cr: &mut place::Core, cfg: &m::MirCfg, mf: &mut m::MirFn) 
             }
         }
     }
-    // Pre-allocate virtual registers for value-producing instructions and used overflow flags.
     for q in 0..n_ord {
         let bk = b.blocks[cr.lv.order[q] as usize];
         for i in bk.start..bk.start + bk.len {
@@ -10457,7 +10259,6 @@ pub(package) fn lower(cr: &mut place::Core, cfg: &m::MirCfg, mf: &mut m::MirFn) 
             }
         }
     }
-    // 4. Walk LIR blocks in Ext-TSP layout order (`cr.lv.order`).
     for q in 0..n_ord {
         let k = cr.lv.order[q];
         let bk = b.blocks[k as usize];
@@ -10691,7 +10492,6 @@ pub(package) fn lower(cr: &mut place::Core, cfg: &m::MirCfg, mf: &mut m::MirFn) 
                     cx.emit(ins2);
                     continue;
                 }
-                // `vec_in_mem`: materialize words directly into `inst_vec_slot[i]`.
                 let doff = cx.inst_vec_slot[i as usize] as i32;
                 let mut at: u32 = 0;
                 for wi in 0..nw {
@@ -10808,7 +10608,6 @@ pub(package) fn lower(cr: &mut place::Core, cfg: &m::MirCfg, mf: &mut m::MirFn) 
                     cx.emit_copy(cx.inst_vreg_hi[i as usize], cx.inst_vreg[i as usize], 16, true);
                     continue;
                 }
-                // `vec_in_mem`: store scalar lane into every lane of `inst_vec_slot[i]`.
                 let doff = cx.inst_vec_slot[i as usize] as i32;
                 let sv = cx.use_vreg(t.a);
                 let n = lanes(t.ty);
@@ -11009,7 +10808,6 @@ pub(package) fn lower(cr: &mut place::Core, cfg: &m::MirCfg, mf: &mut m::MirFn) 
                 }
                 continue;
             }
-            // Rotation idiom on O_OR / O_ADD / O_XOR.
             if (op == O_OR || op == O_ADD || op == O_XOR) && (t.a & (VPARAM | VFLAG)) == 0 && cx.skip_inst[t.a as usize] {
                 let rot = lv::rotate_of(b, i);
                 if rot.x != VNONE && rot.y == rot.x {
@@ -11116,7 +10914,6 @@ pub(package) fn lower(cr: &mut place::Core, cfg: &m::MirCfg, mf: &mut m::MirFn) 
                     cx.emit(bi);
                     continue;
                 }
-                // BMI1: `x & (x - 1)` BLSR, `x ^ (x - 1)` BLSMSK, `x & -x` BLSI, and `!a & b` ANDN.
                 if cfg.cpu.bmi1 && bits >= 32 && (op == O_AND || op == O_XOR) {
                     let (bkind, bs, bxv) = lv::bls_parts(b, t);
                     if bkind != 0 && (bs & (VPARAM | VFLAG)) == 0 && cx.skip_inst[bs as usize] {
@@ -11222,7 +11019,6 @@ pub(package) fn lower(cr: &mut place::Core, cfg: &m::MirCfg, mf: &mut m::MirFn) 
                     cx.emit(ins);
                     continue;
                 }
-                // Top-bit flip (`add/sub/xor x, 1<<63`) or single high-bit `xor x, 1<<k` (`k >= 31`) -> `btc r64, k`.
                 if bits == 64 && (op == O_ADD || op == O_SUB || op == O_XOR) {
                     let mut kv: u64 = 0;
                     let kb = lv::const_of(b, t.b, &mut kv);
@@ -11455,7 +11251,7 @@ pub(package) fn lower(cr: &mut place::Core, cfg: &m::MirCfg, mf: &mut m::MirFn) 
                     ins.src0 = cx.use_vreg(reg_v);
                     ins.imm_idx = mf.push_imm(imm);
                     ins.disp = imm;
-                    ins.fl |= m::MIF_WFLAGS; // 3-address! NOT tied!
+                    ins.fl |= m::MIF_WFLAGS;
                     cx.emit(ins);
                     continue;
                 }
@@ -11802,7 +11598,6 @@ pub(package) fn lower(cr: &mut place::Core, cfg: &m::MirCfg, mf: &mut m::MirFn) 
                         }
                         continue;
                     }
-                    // Variable 128-bit shift by `cnt & 127`.
                     let cnt = cx.use_vreg(t.b);
                     let cinv = mf.new_vreg(false);
                     let mut xk = m::minit(m::MI_ALU_RI, 4);
@@ -12015,7 +11810,6 @@ pub(package) fn lower(cr: &mut place::Core, cfg: &m::MirCfg, mf: &mut m::MirFn) 
                         cx.emit(sh);
                     }
                 } else {
-                    // Unwrap any skipped `& (bits - 1)` shift-count mask (and outer cast) from Pass 3d.
                     let mut cnt_v = t.b;
                     if (bits == 32 || bits == 64) && cnt_v != VNONE && (cnt_v & (VPARAM | VFLAG)) == 0 && cx.skip_inst[cnt_v as usize] {
                         let ct = b.insts[cnt_v as usize];
@@ -12186,7 +11980,6 @@ pub(package) fn lower(cr: &mut place::Core, cfg: &m::MirCfg, mf: &mut m::MirFn) 
                     }
                     cx.emit(bi);
                 } else {
-                    // O_BSWAP
                     if bits == 16 {
                         let tmp = mf.new_vreg(false);
                         let mut bi = m::minit(m::MI_BIT, 4);
@@ -12256,9 +12049,6 @@ pub(package) fn lower(cr: &mut place::Core, cfg: &m::MirCfg, mf: &mut m::MirFn) 
                 } else if op == O_SEXT {
                     cx.emit_movsx(dst, cx.use_vreg(t.a), from_sz, to_sz);
                 } else {
-                    // `MI_SETCC` (O_ICMP/O_FCMP), narrow/32-bit `MI_LOAD`/`MI_ALOAD` (non-relayed),
-                    // and 8-bit `and`/`or`/`xor` with a non-negative 7-bit immediate on a clean byte
-                    // always execute a zero-extending 32-bit instruction directly into their destination.
                     let already_zext = (t.a & (VPARAM | VFLAG)) == 0 && t.a != VNONE && {
                         let st = b.insts[t.a as usize];
                         let sop = st.op;
@@ -12339,9 +12129,6 @@ pub(package) fn lower(cr: &mut place::Core, cfg: &m::MirCfg, mf: &mut m::MirFn) 
                 let sz = if fp {
                     type_bytes(t.ty, 8) as u8
                 } else if op == O_TRUNC && (t.ty == T_I8 || t.ty == T_I16 || t.ty == T_I32) {
-                    // Narrow/32-bit truncations only constrain low 8/16/32 bits (every i8/i16/i32 consumer
-                    // reads low bits or emits movzx/movl): emit as an 8-byte alias so `pre_ra_copy_prop`
-                    // eliminates the copy and lets 32-bit loop steps update in-place.
                     8u8
                 } else {
                     wsz(type_bits(t.ty, 8))
@@ -12794,7 +12581,6 @@ pub(package) fn lower(cr: &mut place::Core, cfg: &m::MirCfg, mf: &mut m::MirFn) 
                     ins.fl |= m::MIF_FP | m::MIF_TIED;
                     cx.emit(ins);
                 } else {
-                    // Fold `O_FCONST` operand directly into `[rip + const]` (`mulsd xmm, [rip + k]`).
                     let fb_c = (t.b & (VPARAM | VFLAG)) == 0 && t.b != VNONE && b.insts[t.b as usize].op == O_FCONST;
                     let fa_c = !fb_c && (op == O_FADD || op == O_FMUL) && (t.a & (VPARAM | VFLAG)) == 0 && t.a != VNONE && b.insts[t.a as usize].op == O_FCONST;
                     if fb_c || fa_c {
@@ -13737,7 +13523,6 @@ pub(package) fn lower(cr: &mut place::Core, cfg: &m::MirCfg, mf: &mut m::MirFn) 
                     rmw.fl |= m::MIF_TIED | m::MIF_VOLATILE | ast::pick(r == RMW_XCHG, 0u16, m::MIF_WFLAGS);
                     cx.emit(rmw);
                 } else {
-                    // RMW_AND / RMW_OR / RMW_XOR with used old value: explicit MIR CAS loop.
                     let rv = cx.use_vreg(t.b);
                     let cur_v = mf.new_vreg(false);
                     let mut ld = m::minit(m::MI_LOAD, sz);
@@ -13904,7 +13689,6 @@ pub(package) fn lower(cr: &mut place::Core, cfg: &m::MirCfg, mf: &mut m::MirFn) 
                     cx.end_sb(join_sb, m::NONE_BLK);
                     cx.begin_sb(join_sb);
                 } else if is_xmm_ty(t.ty) {
-                    // Lower FP/vector select via a clean CFG triangle split so every MBlock stays single-exit.
                     let is_pair = vec_is_pair(cfg.cpu, t.ty);
                     let sz: u8 = if is_pair {
                         16
@@ -14003,7 +13787,6 @@ pub(package) fn lower(cr: &mut place::Core, cfg: &m::MirCfg, mf: &mut m::MirFn) 
                             cx.emit(sc);
                             continue;
                         }
-                        // Scaled sum `select(bool_reg, k1, k0)` -> `movzx + lea [scale*b + k0]` when `k1 - k0 in {1,2,3,4,5,8,9}`.
                         let is_reg_bool = (t.a & VFLAG) == 0 && t.a != VNONE && ((t.a & VPARAM) != 0 || cx.fold_cmp[t.a as usize] == NONE && !cx.fold_cmp_multi[t.a as usize] && cx.fold_load[t.a as usize] != i && !cx.skip_inst[t.a as usize]) && b.type_of(
                             t.a,
                         ) == T_I8;
@@ -14178,7 +13961,6 @@ pub(package) fn lower(cr: &mut place::Core, cfg: &m::MirCfg, mf: &mut m::MirFn) 
                 }
                 continue;
             }
-            // ---- Terminators ----
             if op == O_JMP {
                 cx.emit_edge_copies(cr, cfg, b, mf, t.a);
                 let tgt = cx.lir_to_sb[b.edge_target(t.a) as usize];
@@ -14199,8 +13981,6 @@ pub(package) fn lower(cr: &mut place::Core, cfg: &m::MirCfg, mf: &mut m::MirFn) 
                 if is_brconj {
                     let root_t = b.insts[t.a as usize];
                     let op_k = root_t.op;
-                    // Ranged bitset switch `O_BR(O_AND(cmp, bt_leaf))`: evaluate `cmp` first to
-                    // short-circuit out-of-range values, then `MI_BT_RR`/`MI_BT_RI` in the fallthrough.
                     let mut bt_cmp = VNONE;
                     let mut bt_leaf = VNONE;
                     if op_k == O_AND {
@@ -14272,8 +14052,6 @@ pub(package) fn lower(cr: &mut place::Core, cfg: &m::MirCfg, mf: &mut m::MirFn) 
                             n_cmps += 1;
                         }
                     }
-                    // Allocate continuation blocks BEFORE edge-copy trampolines so each short-circuit
-                    // step falls straight through into the next comparison with zero jump!
                     let mut mids: [u32; 3] = [m::NONE_BLK; 3];
                     for m_i in 0..n_cmps - 1 {
                         mids[m_i] = cx.alloc_sb(m::NONE_BLK, freq, depth, 0, cx.cur_ord);
@@ -14380,8 +14158,8 @@ pub(package) fn lower(cr: &mut place::Core, cfg: &m::MirCfg, mf: &mut m::MirFn) 
                 let call_idx = mf.calls.len() as u32;
                 mf.calls.push(
                     m::MirCall {
-                        sym: t.a, // LIR body message index (`b.msgs[t.a]`)
-                        ext_kind: ek, // 4=__sc_panic, 17=__sc_lane_panic
+                        sym: t.a,
+                        ext_kind: ek,
                         is_indirect: false,
                         is_tail: false,
                         is_noret: true,
@@ -14408,21 +14186,15 @@ pub(package) fn lower(cr: &mut place::Core, cfg: &m::MirCfg, mf: &mut m::MirFn) 
             return cr.refuse("an instruction the x86-64 generator does not compile");
         }
     }
-    // Any ISel-allocated stack slots beyond spill_base may require 16-byte stack parity alignment.
     if cr.spill_top > 0 && mf.max_slot_align < 16 {
         mf.max_slot_align = 16;
     }
-    // Align any ISel-allocated local stack slots before RA spill area begins.
     let aligned_top = ab::align_up(cr.spill_top, 16);
     cr.spill_top = aligned_top;
     mf.spill_base = cr.spill_base + cr.spill_top;
     cx.finalize(cr, mf);
     return true;
 }
-
-// ============================================================================
-// Pre-RA Optimizations: Pressure-Bounded MachineLICM + Local List Scheduling
-// ============================================================================
 
 const fn is_licm_candidate(mf: &m::MirFn, idx: u32, ins: m::MInst) bool {
     if (ins.fl & (m::MIF_DEAD | m::MIF_WFLAGS | m::MIF_RFLAGS)) != 0 {
@@ -14454,7 +14226,6 @@ fn pre_ra_licm(mf: &mut m::MirFn) {
     if nb < 2 || mf.nvregs == 0 {
         return;
     }
-    // Helper: collect all unique CFG successors of block `b` (including `MI_JTBL` targets).
     let mut succ_off = Vector::<u32>::with_capacity(nb + 1);
     let mut succs = Vector::<u32>::with_capacity(nb * 2);
     let mut pred_cnt = Vector::<u32>::new();
@@ -14501,7 +14272,6 @@ fn pre_ra_licm(mf: &mut m::MirFn) {
         }
     }
     succ_off.push(succs.len() as u32);
-    // Build complete predecessor lists for all blocks (including `MI_JTBL` edges).
     let mut pred_off = Vector::<u32>::with_capacity(nb + 1);
     let mut tot: u32 = 0;
     for b in 0..nb {
@@ -14523,7 +14293,6 @@ fn pre_ra_licm(mf: &mut m::MirFn) {
             cur[s] += 1;
         }
     }
-    // Forward BFS from entry block 0 so unreachable cycles are never treated as valid loops.
     let mut reach = Vector::<bool>::new();
     fill(&mut reach, nb, false);
     let mut work = Vector::<u32>::new();
@@ -14543,7 +14312,6 @@ fn pre_ra_licm(mf: &mut m::MirFn) {
             }
         }
     }
-    // Collect candidate natural loop headers (must be reachable, loop_depth > 0, with a back-edge `succ <= b`).
     let mut is_hdr = Vector::<bool>::new();
     fill(&mut is_hdr, nb, false);
     for b in 0..nb {
@@ -14563,7 +14331,6 @@ fn pre_ra_licm(mf: &mut m::MirFn) {
     let mut seen_gp = Vector::<u32>::new();
     fill(&mut seen_gp, mf.nvregs as usize, 0);
     let mut gen: u32 = 0;
-    // Hoisted instructions queued per preheader block.
     let mut hoist_blk = Vector::<u32>::new();
     let mut hoist_inst = Vector::<m::MInst>::new();
     let mut moved = Vector::<bool>::new();
@@ -14575,7 +14342,6 @@ fn pre_ra_licm(mf: &mut m::MirFn) {
         fill(&mut in_loop, nb, false);
         work.truncate(0);
         in_loop[h] = true;
-        // Seed backward BFS with all reachable latches having a back-edge to `h`.
         for b in h..nb {
             if !reach[b] {
                 continue;
@@ -14604,11 +14370,9 @@ fn pre_ra_licm(mf: &mut m::MirFn) {
                 }
             }
         }
-        // If entry block 0 is reached without passing through `h`, `h` does not dominate the loop; skip.
         if in_loop[0] {
             continue;
         }
-        // Require single-entry loop and a single reachable outside preheader ending unconditionally in `MI_JMP h`.
         let mut pre = m::NONE_BLK;
         let mut bad_entry = false;
         let hlo = pred_off[h] as usize;
@@ -14636,7 +14400,6 @@ fn pre_ra_licm(mf: &mut m::MirFn) {
                 continue;
             }
         }
-        // Estimate GP register pressure across the loop (distinct GP vregs read/written in loop).
         gen += 1;
         let mut live_gp: u32 = 0;
         for b in 0..nb {
@@ -14662,9 +14425,6 @@ fn pre_ra_licm(mf: &mut m::MirFn) {
                 }
             }
         }
-        // Hoist pure loop-invariant definitions while staying within pressure budget (`<= 12`), and
-        // always allow up to 4 rematerializable `MI_SYMADDR` (RIP-relative table bases) per loop:
-        // `greedy_ra` automatically rematerializes them at zero spill cost if GP pressure exceeds 14.
         let mut sym_hoisted: u32 = 0;
         for b in 0..nb {
             if !in_loop[b] || live_gp >= LICM_MAX_GP_LIVE && sym_hoisted >= 4 {
@@ -14699,7 +14459,6 @@ fn pre_ra_licm(mf: &mut m::MirFn) {
     if hoist_blk.len() == 0 {
         return;
     }
-    // Rebuild `mf.insts` and `mf.blocks` with hoisted instructions inserted before each preheader's MI_JMP.
     let mut new_insts = Vector::<m::MInst>::with_capacity(mf.insts.len());
     for b in 0..nb {
         let bk = mf.blocks[b];
@@ -14734,7 +14493,6 @@ const fn inst_is_sched_pure(ins: m::MInst) bool {
     if (ins.fl & (m::MIF_DEAD | m::MIF_VOLATILE | m::MIF_RFLAGS)) != 0 {
         return false;
     }
-    // Keep any physical-register instruction anchored as a barrier.
     if is_phys(ins.dst) || is_phys(ins.src0) || is_phys(ins.src1) || is_phys(ins.base) || is_phys(ins.idx) {
         return false;
     }
@@ -14754,8 +14512,6 @@ fn pre_ra_schedule(mf: &mut m::MirFn) {
     if nb == 0 || nv <= 12 {
         return;
     }
-    // Cheap zero-allocation pre-scan: skip allocating vectors & 3 KiB stack tables when no
-    // block contains a pure scheduling window of at least 2 instructions.
     let mut has_win = false;
     for b in 0..nb {
         let bk = mf.blocks[b];
@@ -14785,7 +14541,6 @@ fn pre_ra_schedule(mf: &mut m::MirFn) {
 fn pre_ra_schedule_body(mf: &mut m::MirFn) {
     let nb = mf.blocks.len();
     let nv = mf.nvregs as usize;
-    // Determine which vregs are purely single-block and their last read index within that block.
     let mut v_blk = Vector::<u32>::new();
     let mut v_last = Vector::<u32>::new();
     fill(&mut v_blk, nv, m::NONE_BLK);
@@ -14807,7 +14562,7 @@ fn pre_ra_schedule_body(mf: &mut m::MirFn) {
                 if v_blk[vi] == m::NONE_BLK {
                     v_blk[vi] = b as u32;
                 } else if v_blk[vi] != b as u32 {
-                    v_blk[vi] = NONE - 1; // multi-block sentinel
+                    v_blk[vi] = NONE - 1;
                 }
                 if oi != 0 {
                     v_last[vi] = idx;
@@ -14816,7 +14571,7 @@ fn pre_ra_schedule_body(mf: &mut m::MirFn) {
         }
     }
     let mut changed = false;
-    let mut deps: [u64; 64] = [0; 64]; // bit j set in deps[i] means j must precede i
+    let mut deps: [u64; 64] = [0; 64];
     let mut in_deg: [u8; 64] = [0; 64];
     let mut done: [bool; 64] = [false; 64];
     let mut win_buf: [m::MInst; 64] = [m::minit(m::MI_NOP, 0); 64];
@@ -14836,8 +14591,6 @@ fn pre_ra_schedule_body(mf: &mut m::MirFn) {
             while w_hi < bk.hi && (w_hi - w_lo) as usize < SCHED_WIN_CAP && inst_is_sched_pure(mf.insts[w_hi as usize]) {
                 w_hi += 1;
             }
-            // If EFLAGS is live out of `[w_lo..w_hi)` (read before any flag-writing barrier, or live
-            // out of the block), keep the last flag-writing inst glued after the scheduled prefix.
             let mut eff_hi = w_hi;
             let mut flags_live = false;
             let mut fq = w_hi;
@@ -14871,7 +14624,6 @@ fn pre_ra_schedule_body(mf: &mut m::MirFn) {
             }
             let wn = (eff_hi - w_lo) as usize;
             if wn > 1 {
-                // Build exact RAW / WAR / WAW DAG inside `[w_lo .. eff_hi)`.
                 for i in 0..wn {
                     deps[i] = 0;
                     in_deg[i] = 0;
@@ -14891,7 +14643,6 @@ fn pre_ra_schedule_body(mf: &mut m::MirFn) {
                         }
                     }
                 }
-                // Count intra-window uses of vregs that die within this window.
                 touched.truncate(0);
                 for i in 0..wn {
                     let ins = win_buf[i];
@@ -14926,7 +14677,6 @@ fn pre_ra_schedule_body(mf: &mut m::MirFn) {
                             if !is_vreg(r) {
                                 continue;
                             }
-                            // Deduplicate identical operand reads within `ins`.
                             let mut dup = false;
                             for prev in 0..ri {
                                 if rds[prev] == r {
@@ -14995,7 +14745,6 @@ fn pre_ra_schedule_body(mf: &mut m::MirFn) {
     }
 }
 
-// Check whether flags written at `idx` are never read before being overwritten in `idx+1..hi`.
 const fn pre_ra_flags_dead(mf: &m::MirFn, idx: usize, hi: usize) bool {
     for j in idx + 1..hi {
         let u = mf.insts[j];
@@ -15012,9 +14761,6 @@ const fn pre_ra_flags_dead(mf: &m::MirFn, idx: usize, hi: usize) bool {
     return true;
 }
 
-// Intra-block CSE for `MI_SYMADDR` and pure SSA single-def ops (`MI_LEA`, `MI_MOVZX`, `MI_MOVSX`,
-// `MI_SHIFT_RI`, `MI_ALU_RI`): replaces duplicates with `MI_COPY` so `pre_ra_copy_prop` folds them
-// away before register allocation.
 fn pre_ra_cse(mf: &mut m::MirFn) bool {
     let nv = mf.nvregs as usize;
     let mut def_cnt = Vector::<u32>::new();
@@ -15162,9 +14908,6 @@ fn pre_ra_cse(mf: &mut m::MirFn) bool {
     return changed;
 }
 
-// Pre-RA virtual-register dead-code elimination: remove unused folded constants (`MI_MOVI`,
-// `MI_FP_MOVI`), unused `MI_SYMADDR` / `MI_LEA` / `MI_COPY`, and pure vreg-only defs whose
-// result vreg has zero uses (preserving any instruction whose flags are read).
 fn pre_ra_dce(mf: &mut m::MirFn) {
     let nv = mf.nvregs as usize;
     if nv == 0 {
@@ -15235,10 +14978,6 @@ fn pre_ra_dce(mf: &mut m::MirFn) {
     }
 }
 
-// Materialize explicit `MI_COPY dst, src0` before non-commutative multi-read two-address ops
-// (`MI_SHIFT_CL`, `SUB`, `MI_ALU_RM`, `MI_CMOV_*`, `MI_IMUL_RM`, `FP_SUB`/`FP_DIV`, `MI_FP_ALU_RM`)
-// so `dst` interferes with `RCX`/`src1`/`base`/`idx` at the read point (preventing pre-copy clobber)
-// while still coalescing with `src0` for free whenever `src0` dies.
 fn pre_ra_two_addr(mf: &mut m::MirFn) {
     let mut need = false;
     for i in 0..mf.insts.len() {
@@ -15288,9 +15027,6 @@ fn pre_ra_two_addr(mf: &mut m::MirFn) {
     rebuild_vreg_defs(mf);
 }
 
-// Sink pure rematerializable defs (`MI_MOVI`, `MI_FP_MOVI`, `MI_SYMADDR`, `MI_LEA` of `MEM_RSP/FB/RIP`)
-// out of `b0` / dominating blocks to their actual use block(s) when not entering a deeper loop,
-// eliminating speculative entry-block constant materializations and cross-branch register pressure.
 @noinline
 fn pre_ra_sink_remat(mf: &mut m::MirFn) {
     let nv = mf.nvregs as usize;
@@ -15371,8 +15107,6 @@ fn pre_ra_sink_remat(mf: &mut m::MirFn) {
                 any = true;
             }
         } else if ins.op == m::MI_LEA && ins.idx == m::NO_REG && is_vreg(ins.base) {
-            // Sink or clone `lea off(base), dst` (e.g. `&mut self.vec` field address) into its
-            // actual use block(s) when `base` is an already-live non-sunk single-def vreg.
             let bv = (ins.base - m::VREG_BASE) as usize;
             if bv < nv && def_cnt[bv] == 1 && !mf.vreg_remat[bv] && mf.insts[def_inst[bv] as usize].op != m::MI_LEA {
                 if use_blk[v] < nb as u32 && use_blk[v] != def_blk[v] && mf.blocks[use_blk[v] as usize].loop_depth <= mf.blocks[db].loop_depth && use_cnt[bv] >= 2 {
@@ -15384,8 +15118,6 @@ fn pre_ra_sink_remat(mf: &mut m::MirFn) {
                 }
             }
         } else if (ins.op == m::MI_MOVZX || ins.op == m::MI_MOVSX) && is_vreg(ins.src0) {
-            // Sink pure zero/sign extensions (`movzbl`, `movzwl`, `movl`) into their single use block
-            // when the source vreg is already live across blocks (eliminating speculative spills).
             let sv = (ins.src0 - m::VREG_BASE) as usize;
             if sv < nv && def_cnt[sv] == 1 && !mf.vreg_remat[sv] && use_cnt[sv] >= 2 {
                 let sdef = mf.insts[def_inst[sv] as usize];
@@ -15397,8 +15129,6 @@ fn pre_ra_sink_remat(mf: &mut m::MirFn) {
                 }
             }
         } else if ins.op == m::MI_SHIFT_RI && is_vreg(ins.src0) && use_blk[v] < nb as u32 && use_blk[v] != def_blk[v] && mf.blocks[use_blk[v] as usize].loop_depth <= mf.blocks[db].loop_depth {
-            // Sink single-block bitfield extraction shifts (`t.hi >> 32`, `t.hi >> 56`, `t.lo >> 32`)
-            // to the top of their use block when their source is already live and their flags are dead.
             let sv = (ins.src0 - m::VREG_BASE) as usize;
             if sv < nv && def_cnt[sv] == 1 && !mf.vreg_remat[sv] && use_cnt[sv] >= 2 {
                 let sdef = mf.insts[def_inst[sv] as usize];
@@ -15430,8 +15160,6 @@ fn pre_ra_sink_remat(mf: &mut m::MirFn) {
         return;
     }
 
-    // Collect `sink_kind == 3` (`MI_SHIFT_RI`) vregs per destination block so they are emitted at the
-    // very top of their destination block (where EFLAGS are guaranteed dead).
     let mut top_head = Vector::<u32>::new();
     let mut top_next = Vector::<u32>::new();
     let mut has_top = false;
@@ -15490,7 +15218,6 @@ fn pre_ra_sink_remat(mf: &mut m::MirFn) {
                     continue;
                 }
             }
-            // Check read operands (src0, src1, base, idx) for sunk/cloned remat defs.
             for slot in 0..4 {
                 let r = switch slot {
                     0 => ins.src0,
@@ -15571,8 +15298,6 @@ fn pre_ra_shrink_split(mf: &mut m::MirFn, cfg: &m::MirCfg) {
     if first_after == 0 || first_after >= nb {
         return;
     }
-    // Clone small warm exit blocks targeted from `after` into `after` so shared return/exit
-    // blocks (`return 0`, `return load + x`, etc.) never block shrink-wrapping.
     let mut ret_clone = Vector::<u32>::new();
     fill(&mut ret_clone, first_after, m::NONE_BLK);
     let orig_nb = nb;
@@ -15616,7 +15341,6 @@ fn pre_ra_shrink_split(mf: &mut m::MirFn, cfg: &m::MirCfg) {
         if clone_abort {
             break;
         }
-        // Also clone any warm pure-exit target referenced by an `after` jump table.
         let blo = mf.blocks[b].lo as usize;
         let bhi = mf.blocks[b].hi as usize;
         let mut bi_j = bhi;
@@ -15667,10 +15391,6 @@ fn pre_ra_shrink_split(mf: &mut m::MirFn, cfg: &m::MirCfg) {
     if clone_abort {
         return;
     }
-    // Verify monotonic partition (`0..first_after` warm, `first_after..nb` after) and no
-    // `after -> warm` backedges (cold-exit-only shrink-wrap so `f.leave` cannot clobber
-    // CSR-held values live across `after -> warm -> after`). Record warm->after entry targets
-    // and whether each `after` block has any `after` predecessor.
     let mut is_entry = Vector::<bool>::new();
     let mut has_after_pred = Vector::<bool>::new();
     fill(&mut is_entry, nb, false);
@@ -15707,8 +15427,6 @@ fn pre_ra_shrink_split(mf: &mut m::MirFn, cfg: &m::MirCfg) {
             is_entry[s1 as usize] = true;
         }
     }
-    // Map each jump table `q` to the block containing its `MI_JTBL` instruction (NOT `jt.def_blk`,
-    // which is the switch's default target block!), and map each block `b` to its `MI_JTBL` index.
     let mut jtbl_blk = Vector::<u32>::new();
     let mut blk_jtbl = Vector::<u32>::new();
     fill(&mut jtbl_blk, mf.jtbls.len(), m::NONE_BLK);
@@ -15761,7 +15479,6 @@ fn pre_ra_shrink_split(mf: &mut m::MirFn, cfg: &m::MirCfg) {
             }
         }
     }
-    // Collect warm-defined vregs used inside `after` (including loop phis also redefined in `after`).
     let mut def_warm = Vector::<bool>::new();
     let mut def_warm_non0 = Vector::<bool>::new();
     let mut def_after = Vector::<bool>::new();
@@ -15855,8 +15572,6 @@ fn pre_ra_shrink_split(mf: &mut m::MirFn, cfg: &m::MirCfg) {
     if n_gp > gp_cap || n_fp > fp_cap {
         return;
     }
-    // Check peak simultaneous live non-remat vregs across `0..first_after` so forbidding CSRs
-    // in the warm region (`vreg_no_csr`) never forces warm-region stack spills.
     let warm_end = mf.blocks[first_after - 1].hi as usize;
     let mut w_lo = Vector::<u32>::new();
     let mut w_hi = Vector::<u32>::new();
@@ -15965,8 +15680,6 @@ fn pre_ra_shrink_split(mf: &mut m::MirFn, cfg: &m::MirCfg) {
         mf.shrink_split = true;
         return;
     }
-    // Compute exact per-block live-in bitmask of split vregs across `after` blocks so each
-    // `warm -> after` entry copies ONLY the split vregs genuinely live-in at that entry.
     let mut use_m = Vector::<u32>::new();
     let mut def_all = Vector::<u32>::new();
     let mut def_pre_jcc = Vector::<u32>::new();
@@ -16087,8 +15800,6 @@ fn pre_ra_shrink_split(mf: &mut m::MirFn, cfg: &m::MirCfg) {
     let mut wb_jmp = Vector::<u32>::new();
     fill(&mut wb_jmp, first_after, m::NONE_BLK);
     if need_pre {
-        // Insert an `after` preheader block for any warm-entered `after` block that also has
-        // an `after` predecessor (e.g. a loop header) so boundary copies run only on entry.
         for b in first_after..nb {
             if is_entry[b] && in_mask[b] != 0 && has_after_pred[b] {
                 let p_lo = mf.insts.len() as u32;
@@ -16186,8 +15897,6 @@ fn pre_ra_shrink_split(mf: &mut m::MirFn, cfg: &m::MirCfg) {
         split_map[v] = vc;
         splits.push((m::VREG_BASE + v as u32, vc));
     }
-    // Rebuild `mf.insts` inserting non-coalescable boundary copies at every `place_mask` entry
-    // and rewriting all `after` uses and defs to the cold clones so `warm` stays CSR-free.
     let mut new_insts = Vector::<m::MInst>::with_capacity(mf.insts.len() + splits.len() * n_place);
     for b in 0..nb {
         let bk = mf.blocks[b];
@@ -16261,9 +15970,6 @@ fn pre_ra_shrink_split(mf: &mut m::MirFn, cfg: &m::MirCfg) {
     rebuild_vreg_defs(mf);
 }
 
-// Propagate single-definition full-width SSA `MI_COPY` aliases (`dst = copy.64 src`, not
-// `MIF_NO_COALESCE`) across the function before CSE/LICM/RA so no-op `O_ZEXT` (`already_zext`),
-// `O_TRUNC` (`i8`/`i16`), `O_PTRTOINT`, and `O_INTTOPTR` never burn duplicate vregs or `mov`s.
 fn pre_ra_copy_prop(mf: &mut m::MirFn) {
     let nv = mf.nvregs as usize;
     let ni = mf.insts.len();
@@ -16336,8 +16042,6 @@ fn pre_ra_copy_prop(mf: &mut m::MirFn) {
                 continue;
             }
             if def_cnt[vs] == 1 {
-                // Only propagate full-width GP copies (`sz == 8`), FP copies, or `sz == 4` GP copies
-                // whose source was already zero-extended to 64 bits by a 32-bit GP defining instruction.
                 if !mf.vreg_fp[vd] && ins.sz != 8 {
                     if ins.sz != 4 || def_idx[vs] == m::NO_REG {
                         continue;
@@ -16349,9 +16053,6 @@ fn pre_ra_copy_prop(mf: &mut m::MirFn) {
                     }
                 }
             } else if def_cnt[vs] > 1 {
-                // Multi-def (PHI) source: safe to alias within the same block when every read of `vd`
-                // stays in block `b` after `i`, `vd` is not copied further (no cross-block chain), and
-                // `vs` is never overwritten before `last_use[vd]`.
                 if copy_used[vd] || !mf.vreg_fp[vd] && ins.sz != 8 {
                     continue;
                 }
@@ -16380,7 +16081,6 @@ fn pre_ra_copy_prop(mf: &mut m::MirFn) {
     if !any {
         return;
     }
-    // Flatten alias chains (bounded to prevent any degenerate cycle).
     for v in 0..nv {
         if alias[v] == m::NO_REG {
             continue;
@@ -16427,9 +16127,6 @@ fn pre_ra_copy_prop(mf: &mut m::MirFn) {
     rebuild_vreg_defs(mf);
 }
 
-// For commutative two-address ops (`ADD`/`AND`/`OR`/`XOR`/`IMUL`/commutative FP), if `src0`
-// stays live past `i` while `src1` is a single-block value whose last use is `i`, swap `src0`
-// and `src1` so `greedy_ra` coalesces `dst` with the dying operand instead of emitting a copy.
 fn pre_ra_commute_swap(mf: &mut m::MirFn) {
     let nv = mf.nvregs as usize;
     let nb = mf.blocks.len();
@@ -16471,7 +16168,6 @@ fn pre_ra_commute_swap(mf: &mut m::MirFn) {
             }
         }
     }
-    // Also mark any vreg defined in a block that differs from its use block as `multi_blk`.
     let mut def_blk = Vector::<u32>::new();
     let mut def_cnt = Vector::<u8>::new();
     fill(&mut def_blk, nv, m::NONE_BLK);
@@ -16524,10 +16220,6 @@ fn pre_ra_commute_swap(mf: &mut m::MirFn) {
     }
 }
 
-/// When single-def `v2 = MI_MOVZX(sub, v1)` dominates every remaining use of single-def `v1`
-/// (in entry block 0 or in the same block after `v2`) and every remaining use of `v1` reads only
-/// the low `<= sub` bytes, redirect all remaining uses of `v1` to `v2`. This kills `v1` right at
-/// `v2` (strictly reducing live-range overlap without ever extending live count).
 @noinline
 fn pre_ra_kill_narrow_alias(mf: &mut m::MirFn) {
     let nv = mf.nvregs as usize;
@@ -16538,10 +16230,10 @@ fn pre_ra_kill_narrow_alias(mf: &mut m::MirFn) {
     let mut def_cnt = Vector::<u32>::new();
     let mut def_blk = Vector::<u32>::new();
     let mut def_idx = Vector::<u32>::new();
-    let mut alias_v = Vector::<u32>::new(); // v1 -> v2 (vreg id, NONE if none)
-    let mut alias_i = Vector::<u32>::new(); // v1 -> inst idx of MI_MOVZX
-    let mut alias_b = Vector::<u32>::new(); // v1 -> block idx of MI_MOVZX
-    let mut alias_sub = Vector::<u8>::new(); // v1 -> sub (1/2/4)
+    let mut alias_v = Vector::<u32>::new();
+    let mut alias_i = Vector::<u32>::new();
+    let mut alias_b = Vector::<u32>::new();
+    let mut alias_sub = Vector::<u8>::new();
     fill(&mut def_cnt, nv, 0u32);
     fill(&mut def_blk, nv, NONE);
     fill(&mut def_idx, nv, NONE);
@@ -16584,11 +16276,6 @@ fn pre_ra_kill_narrow_alias(mf: &mut m::MirFn) {
     if !any_cand {
         return;
     }
-    // Validate each candidate `v1 -> v2`: both single-def, every other use of `v1` is dominated
-    // by `alias_i[v1]` (`alias_b == 0`, same block `> alias_i`, or `def_blk[v1] == alias_b[v1]`
-    // with no intervening branch so `alias_i` dominates every use outside `alias_b`), and reads
-    // only low `<= sub` bytes (including `OR`/`AND`/`XOR`/`ADD`/`SUB` whose single-def result is
-    // only read at `<= sub` bytes within the same block).
     let mut ok = Vector::<bool>::new();
     let mut dom_out = Vector::<bool>::new();
     let mut need_hoist = Vector::<bool>::new();
@@ -16631,9 +16318,6 @@ fn pre_ra_kill_narrow_alias(mf: &mut m::MirFn) {
             }
         }
     }
-    // Precompute whether each `MI_ALU_RI`/`MI_ALU_RR` instruction has any flag consumer before the
-    // next flag writer in its block, plus whether EFLAGS are live immediately before each inst
-    // (used when cloning a single wide `MI_SHIFT_RI` right before its lone wide use).
     let ni = mf.insts.len();
     let mut alu_flags_used = Vector::<bool>::new();
     let mut fl_live_before = Vector::<bool>::new();
@@ -16664,8 +16348,6 @@ fn pre_ra_kill_narrow_alias(mf: &mut m::MirFn) {
             fl_live_before[i] = fl_live;
         }
     }
-    // Bounded backward fixed-point for max observed read byte width per vreg (propagating through
-    // `MI_COPY` — including multi-def phi copies — and flag-dead `OR/AND/XOR/ADD/SUB`).
     let mut max_rd_sz = Vector::<u8>::new();
     fill(&mut max_rd_sz, nv, 0u8);
     let mut converged = false;
@@ -16774,7 +16456,6 @@ fn pre_ra_kill_narrow_alias(mf: &mut m::MirFn) {
     if !converged {
         return;
     }
-    // Count dominated narrow uses vs wide/non-dominated uses of each candidate `v1`.
     let mut wide_uses = Vector::<u32>::new();
     let mut wide_inst = Vector::<u32>::new();
     let mut wide_blk = Vector::<u32>::new();
@@ -16872,9 +16553,6 @@ fn pre_ra_kill_narrow_alias(mf: &mut m::MirFn) {
                 any_hoist = true;
             }
         } else if ok[s] && wide_uses[s] == 1 && wide_oi[s] < 2 && other_uses[s] >= 4 && wide_inst[s] != NONE && wide_inst[s] != alias_i[s] && !fl_live_before[wide_inst[s] as usize] {
-            // If `v1` is a pure right-shift of a dominating single-def vreg (e.g. `t0.hi >> 48`)
-            // and has only 1 rare wide use (e.g. `movw` storing `{op, ty}`), clone the shift right
-            // before that single wide use so `v1` dies completely at `v2 = movzbl %v1b`.
             let def_ins = mf.insts[def_idx[s] as usize];
             if def_ins.op == m::MI_SHIFT_RI && (def_ins.sub == x::SHR as u8 || def_ins.sub == x::SAR as u8) && is_vreg(
                 def_ins.src0,
@@ -17004,7 +16682,7 @@ fn pre_ra_kill_narrow_alias(mf: &mut m::MirFn) {
     }
 }
 
-/// Run pre-RA virtual-register optimizations (DCE, copy-prop, CSE, remat sinking, pressure-bounded MachineLICM, scheduling, commute-swap, two-addr, shrink split).
+/// Run pre-RA virtual-register passes on `mf` (DCE, copy propagation, CSE, remat sinking, pressure-bounded LICM, local scheduling, commute swap, two-address copies, and shrink-wrap split).
 pub(package) fn pre_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
     if mf.uses_ymm {
         if cfg.win {
@@ -17052,10 +16730,6 @@ pub(package) fn pre_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
     }
 }
 
-// ============================================================================
-// Exact RaFunc Extraction for Greedy Register Allocation (`build_ra_func`)
-// ============================================================================
-
 const fn push_rd(ri: &mut gra::RaInst, r: u32) {
     if is_reg_op(r) && ri.nrd < 4 {
         ri.rd[ri.nrd as usize] = r;
@@ -17070,7 +16744,7 @@ const fn push_wr(ri: &mut gra::RaInst, r: u32) {
     }
 }
 
-/// Populate `ra` (`gra::RaFunc`) from `mf` so `greedy_ra::solve` can allocate all 14-15 GP + 16 XMM regs.
+/// Extract `gra::RaFunc` constraints and CFG edges (including jump-table `extra_succs`) from `mf` for `greedy_ra::solve`.
 pub(package) fn build_ra_func(mf: &m::MirFn, ra: &mut gra::RaFunc) {
     ra.clear();
     ra.nvregs = mf.nvregs;
@@ -17512,7 +17186,7 @@ pub(package) fn build_ra_func(mf: &m::MirFn, ra: &mut gra::RaFunc) {
             },
             _ => {},
         }
-        // Invariant: NEVER fold operand 0 when two-address tied!
+        // Two-address tied operand 0 must never spill-fold because `dst` writes back to it.
         if (ri.fl & gra::RAF_TIED) != 0 && ri.fold_idx == 0 {
             ri.fold_idx = -1;
         }

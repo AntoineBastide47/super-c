@@ -1,34 +1,21 @@
-// Value-range integer narrowing (`lir::narrow`):
-// 1. Whole-body forward signed+unsigned interval analysis over LIR SSA values (T_I8..T_I128), seeded
-//    from constants, `Body.ranges`, `Body.field_ranges`, `BodySum` return ranges, dominating
-//    `O_ASSUME(AK_COND)` guards, branch-edge comparisons, loop-header monotonic IV bounds, and
-//    counted-loop accumulator bounds.
-// 2. Non-escaping private stack-slot element narrowing: shrinks uniform-stride integer slots
-//    (e.g., `[u32; N]` -> `[u16; N]`, `i128` -> `i64`/`i32`) when every stored value fits a
-//    narrower type, rescaling derived `O_PTRADD` strides and load/store types.
-// 3. Target-aware SSA value-web narrowing: rewrites proved-in-range integer webs (`T_I128 -> <=T_I64`,
-//    `T_I64 -> T_I32`, and `T_I32/T_I64 -> T_I16/T_I8` inside vectorizable loops, divisions, or
-//    narrow-sink/source webs) while skipping ABI boundaries, `O_SECRET`-tainted values, and
-//    unprofitable scalar sub-32-bit shrinks.
+// Value-range integer narrowing pass: runs forward signed/unsigned interval analysis over
+// `T_I8..T_I128` SSA values, shrinks uniform-stride private stack slots, and narrows proved-in-range
+// integer webs when profitable for the target (128-bit -> <=64-bit, 64 -> 32, or sub-32-bit in
+// vectorizable/div webs). Skips ABI boundaries, `O_SECRET`-tainted values, and unprofitable shrinks.
 import lir::ir as *;
 import lir::rebuild as rb;
 import lir::verify as lv;
 import ast::ast as ast;
 
-// Fixed-point iteration caps: fast O(N) bounded convergence.
 const FIXPOINT_ITERS: u32 = 8;
 const WIDEN_AFTER: u32 = 3;
-// Maximum branch-condition conjunction depth inspected for `O_ASSUME` / `O_BR` refinement.
 const COND_DEPTH: u32 = 4;
-// Maximum slots tracked in private-slot narrowing per body.
 const MAX_SLOTS: usize = 256;
-// Maximum trip-count bound used in accumulator range inference (avoids u64 product overflow).
 const MAX_TRIP_BOUND: u64 = 1u64 << 48;
 
-// Signedness modes for narrowed representations.
 const MODE_NONE: u8 = 0;
-const MODE_U: u8 = 1; // unsigned [0, 2^w - 1], extends via O_ZEXT
-const MODE_S: u8 = 2; // signed [-2^(w-1), 2^(w-1) - 1], extends via O_SEXT
+const MODE_U: u8 = 1;
+const MODE_S: u8 = 2;
 
 struct NarrowCtx<'a> {
     order: []'a u32,
@@ -41,9 +28,6 @@ struct NarrowCtx<'a> {
     csums: []'a BodySum,
 }
 
-/// Signed + unsigned 64-bit-bounded interval for an integer SSA value (T_I8..T_I128).
-/// For T_I128, `u_ok` means the value fits in `u64` (`[ulo, uhi]`); `s_ok` means it fits in `i64`
-/// (`[slo, shi]`). Values exceeding 64 bits leave `u_ok`/`s_ok` false so they stay T_I128.
 @derive(Copy, Eq)
 struct Range {
     known: bool,
@@ -131,7 +115,6 @@ const fn r_const_i128(lo: u64, hi: u64) Range {
     return r_top(T_I128);
 }
 
-// Synchronize signed and unsigned views of `r` for integer type `ty`.
 const fn r_tighten(ty: u8, mut r: Range) Range {
     if !r.known {
         return r;
@@ -207,7 +190,6 @@ const fn r_tighten(ty: u8, mut r: Range) Range {
             return r_top(ty);
         }
     }
-    // Cross-tighten non-negative and strictly-negative subranges.
     if r.uhi < half {
         r.slo = r.slo.max(r.ulo as i64);
         r.shi = r.shi.min(r.uhi as i64);
@@ -280,7 +262,6 @@ const fn r_meet(ty: u8, a: Range, b: Range) Range {
     return r_tighten(ty, out);
 }
 
-// Which representation modes (`MODE_U`, `MODE_S`, `MODE_BOTH`, `MODE_NONE`) hold `r` in type `ty`.
 const fn r_fit_modes(r: Range, ty: u8) u8 {
     if !r.known {
         return MODE_NONE;
@@ -303,7 +284,6 @@ const fn fits_mode(r: Range, ty: u8, mode: u8) bool {
     return (r_fit_modes(r, ty) & mode) != 0;
 }
 
-// Smallest power-of-two minus one covering `x` (`0` -> `0`, `5` -> `7`).
 const fn bit_cover(x: u64) u64 {
     if x == 0 {
         return 0;
@@ -315,8 +295,6 @@ const fn bit_cover(x: u64) u64 {
     return ~0u64 >> lz;
 }
 
-// Reduced-product `Tnum` extraction from an unsigned interval `[ulo, uhi]` masked to `m`:
-// every bit above the highest differing bit of `ulo ^ uhi` is exact across `[ulo, uhi]`.
 const fn tnum_from_urange(ulo: u64, uhi: u64, m: u64) (u64, u64) {
     let diff = bit_cover(ulo ^ uhi);
     let known = m & ~diff;
@@ -481,7 +459,6 @@ const fn eval_mul(ty: u8, a: Range, b: Range) Range {
     return r_tighten(ty, out);
 }
 
-// Refine `rx` (type `ty`) given that `x <cc> y` holds, where `y` has range `ry`.
 const fn refine_cmp(ty: u8, cc: u16, rx: Range, ry: Range) Range {
     if !rx.known || !ry.known {
         return rx;
@@ -704,7 +681,6 @@ const fn const_raw_lo(b: &Body, v: Value) u64 {
     return b.words[t.a as usize];
 }
 
-// Match `field_ranges` entry for an entry-parameter pointer load (same format as `lir::opt`).
 const fn load_field_range(b: &Body, t: Inst) Option<Range> {
     if b.field_ranges.len() == 0 || t.op != O_LOAD || !is_narrow_int(t.ty) || t.ty == T_I128 {
         return None;
@@ -752,7 +728,6 @@ const fn load_field_range(b: &Body, t: Inst) Option<Range> {
     return None;
 }
 
-// Match `Body.refs` (`REF_INNER | REF_BYTES`) slice length load at offset `sizeof(usize)`.
 const fn load_view_len_range(b: &Body, t: Inst) Option<Range> {
     if b.refs.len() == 0 || t.op != O_LOAD || (t.aux & MEM_VOLATILE) != 0 {
         return None;
@@ -780,8 +755,6 @@ const fn load_view_len_range(b: &Body, t: Inst) Option<Range> {
     return Some(r_tighten(t.ty, r));
 }
 
-// Per-block refinement record (`val` tightened to `rng` from instruction `at_inst` onward in `blk`,
-// and in all blocks strictly dominated by `blk`). `at_inst == 0` for block-entry branch refinements.
 @derive(Copy)
 struct RefFact {
     at_inst: u32,
@@ -789,7 +762,6 @@ struct RefFact {
     rng: Range,
 }
 
-// Private-slot analysis summary for one stack slot.
 @derive(Copy)
 struct SlotInfo {
     ok: bool,
@@ -800,35 +772,25 @@ struct SlotInfo {
     range: Range,
 }
 
-/// Reusable scratch state for `lir::narrow` (held on `Opt`, zero heap churn across bodies).
+/// Reusable scratch state for `lir::narrow`, owned by `Opt` to avoid per-body heap allocations.
 pub(package) struct Narrow {
     ni: usize,
     npar: usize,
     ranges: Vector<Range>,
-    // Per block `k`: slice `ref_start[k]..ref_end[k]` in `refs` of dominating `O_ASSUME` / single-pred branch facts.
     ref_start: Vector<u32>,
     ref_end: Vector<u32>,
     refs: Vector<RefFact>,
     ref_gen: Vector<u32>,
     cur_ref_gen: u32,
-    // Per value: block index where it is defined.
     def_blk: Vector<u32>,
-    // Per block: whether it sits in a vectorizable innermost loop.
     vec_loop: Vector<bool>,
-    // Per loop header `h`: proved upper bound on trip count (`0` = unknown).
     trip_max: Vector<u64>,
-    // Secret-tainted SSA values (never narrowed).
     secret: Vector<bool>,
-    // Loop exit-controlling induction variables (never narrowed below native width unless T_I128).
     is_iv: Vector<bool>,
-    // Final chosen target type (`T_NONE` or `orig_ty` = unchanged) and mode (`MODE_U` / `MODE_S`).
     want_ty: Vector<u8>,
     want_mode: Vector<u8>,
-    // Whether value feeds an `O_PTRADD` index (avoid narrowing below 32-bit / pointer width).
     ptr_idx: Vector<bool>,
-    // Narrow-boundary markers per value.
     narrow_touch: Vector<bool>,
-    // Connected-component union-find for profitability grouping.
     uf: Vector<u32>,
     comp_real: Vector<u32>,
     comp_div: Vector<bool>,
@@ -837,12 +799,9 @@ pub(package) struct Narrow {
     comp_ext: Vector<u32>,
     comp_loop_ext: Vector<u32>,
     comp_i128: Vector<bool>,
-    // Slot narrowing scratch.
-    slot_of: Vector<u32>, // per inst: slot index + 1 if derived from a stack slot, 0 otherwise
+    slot_of: Vector<u32>,
     slots: Vector<SlotInfo>,
-    // Rebuild value maps (new value at `want_ty[x]`).
     val_n: Vector<Value>,
-    // Temporary buffers.
     hdr_old: Vector<Range>,
     edge_args: Vector<Value>,
     types_tmp: Vector<u8>,
@@ -938,8 +897,6 @@ extend Narrow {
         return r;
     }
 
-    // Read the refined range of `v` valid at instruction `at_inst` inside block `k`
-    // (use `NONE` when querying at block terminator / outgoing edges).
     @always_inline
     const fn range_at(self: &Self, b: &Body, k: u32, at_inst: u32, v: Value, idom: []u32) Range {
         if v == VNONE {
@@ -959,7 +916,6 @@ extend Narrow {
         return self.range_at_refs(ty, k, at_inst, v, idom, ix);
     }
 
-    // Apply `cond == holds` (recursing into `O_AND` / `O_OR` / `O_XOR 1`) to refine values into `self.refs`.
     fn push_cond_refs(
         self: &mut Self,
         b: &Body,
@@ -1015,7 +971,6 @@ extend Narrow {
         }
     }
 
-    // Refine one value `v` along conditional edge `(pb -> ed)` (without mutating `self.refs`).
     const fn refine_on_edge(self: &Self, b: &Body, pb: u32, ed: u32, v: Value, r: Range, idom: []u32) Range {
         let pbk = b.blocks[pb as usize];
         if pbk.len == 0 || !r.known {
@@ -1077,7 +1032,6 @@ extend Narrow {
         return r;
     }
 
-    // Evaluate transfer function of instruction `i` in block `k`.
     fn eval_inst(self: &Self, b: &Body, k: u32, i: u32, ctx: &NarrowCtx) Range {
         let t = b.insts[i as usize];
         if !is_narrow_int(t.ty) {
@@ -1466,7 +1420,6 @@ extend Narrow {
         if t.op == O_SELECT {
             let mut rb_ = self.range_at(b, k, i, t.b, idom);
             let mut rc = self.range_at(b, k, i, t.c, idom);
-            // Refine each arm under the select condition (`select(x <u k, x, k)` -> `min(x, k)`).
             rb_ = self.refine_val_by_cond(b, k, i, t.a, true, t.b, rb_, COND_DEPTH, idom);
             rc = self.refine_val_by_cond(b, k, i, t.a, false, t.c, rc, COND_DEPTH, idom);
             return r_join(ty, rb_, rc);
@@ -1474,8 +1427,6 @@ extend Narrow {
         return r_top(ty);
     }
 
-    // Whether value `v` is `p + k` or `p - k` (returning `(ok, signed_step, strict)`), where `strict`
-    // is true only when every control path through `v` strictly steps by `signed_step != 0`.
     const fn step_delta(b: &Body, v: Value, p: Value) (bool, i64, bool) {
         if v == p {
             return (true, 0, false);
@@ -1515,8 +1466,6 @@ extend Narrow {
         return (false, 0, false);
     }
 
-    // Check whether `v` is `p + delta` (or `select(c, p, p + delta)`), returning `(ok, delta_range)`.
-    // Requires `delta` not to depend on `p` inside loop `h` (bounded recursive cone check).
     fn acc_step_range(self: &Self, b: &Body, h: u32, k: u32, v: Value, p: Value, ty: u8, idom: []u32, depth: u32) (
         bool,
         Range
@@ -1587,7 +1536,6 @@ extend Narrow {
         return false;
     }
 
-    // Try to bound a loop-header parameter `p` (slot `q` of header `h`) and record `trip_max[h]`.
     fn bound_loop_header(self: &mut Self, b: &Body, h: u32, ctx: &NarrowCtx) {
         let pred_at = ctx.pred_at;
         let preds = ctx.preds;
@@ -1611,7 +1559,6 @@ extend Narrow {
             }
         }
 
-        // Pass 1: find monotonic IVs and deduce `trip_max[h]`.
         for q in 0..hb.param_len as u32 {
             let p = VPARAM | hb.param_start + q;
             let ty = b.params[(hb.param_start + q) as usize];
@@ -1671,7 +1618,6 @@ extend Narrow {
                                 }
                             }
                         }
-                        // Check if back-edge itself guards `arg` (rotated loop: `if i' < N goto h`).
                         let mut br = r_top(ty);
                         br = self.refine_on_edge(b, pb, ed, arg, br, idom);
                         if br != r_top(ty) {
@@ -1704,12 +1650,9 @@ extend Narrow {
                 smin_of(type_bits(ty, 8))
             };
 
-            // Case A: header-guarded upward IV (`p <u lim`, `p <=u lim`, `p <s lim`, `p <=s lim`, `p != lim`).
             if step_val > 0 && h_has_guard {
                 let k = step_val as u64;
                 let guard_r = self.refine_val_by_cond(b, h, NONE, th.a, h_in_holds, p, r_top(ty), COND_DEPTH, idom);
-                // Unsigned upward bound: `guard_r.uhi` holds when entering body, so after `+ k` at latch
-                // `p` at header can reach at most `max(init.uhi, guard_r.uhi + k)`.
                 if init.u_ok && guard_r.u_ok && k <= um && guard_r.uhi <= um - k {
                     let max_p = init.uhi.max(guard_r.uhi + k);
                     let mut bounded = r_top(ty);
@@ -1726,7 +1669,6 @@ extend Narrow {
                         }
                     }
                 }
-                // Signed upward bound: `p` stays in `[init.slo, max(init.shi, guard_r.shi + k)]`.
                 if init.s_ok && guard_r.s_ok && step_val <= smx && guard_r.shi <= smx - step_val {
                     let max_s = init.shi.max(guard_r.shi + step_val);
                     let mut bounded = r_top(ty);
@@ -1746,7 +1688,6 @@ extend Narrow {
                         }
                     }
                 }
-                // `p != lim` with step `+1` and `init.uhi <= lim.ulo`: `p` stays in `[init.ulo, lim.uhi]`.
                 if k == 1 && init.u_ok && (th.a & (VPARAM | VFLAG)) == 0 && th.a != VNONE {
                     let ci = b.insts[th.a as usize];
                     let is_ne = ci.op == O_ICMP && (h_in_holds && ci.aux == C_NE || !h_in_holds && ci.aux == C_EQ);
@@ -1769,7 +1710,6 @@ extend Narrow {
                 }
             }
 
-            // Case B: latch-guarded rotated loop (`if p' < N goto h`): `p` stays in `init U back_guarded_hi`.
             if all_back_guarded {
                 if let Some(bg) = back_guarded_hi {
                     let mut comb = r_join(ty, init, bg);
@@ -1805,7 +1745,6 @@ extend Narrow {
                 }
             }
 
-            // Case C: header-guarded downward IV (`p >u lo`, `p != 0`, stepping by `-k`).
             if step_val < 0 && h_has_guard {
                 let k = (-step_val) as u64;
                 let guard_r = self.refine_val_by_cond(b, h, NONE, th.a, h_in_holds, p, r_top(ty), COND_DEPTH, idom);
@@ -1831,7 +1770,6 @@ extend Narrow {
             }
         }
 
-        // Pass 2: if loop `h` has a proved `trip_max[h]`, bound monotonic accumulators (`acc += delta`).
         let trips = self.trip_max[h as usize];
         if trips == 0 {
             return;
@@ -1902,7 +1840,6 @@ extend Narrow {
             } else {
                 smin_of(type_bits(ty, 8))
             };
-            // Unsigned non-decreasing accumulator: `acc in [init.ulo, init.uhi + trips * delta.uhi]`.
             if init.u_ok && delta.u_ok {
                 let (ovm, span) = mul_u64_ov(trips, delta.uhi);
                 if !ovm {
@@ -1917,7 +1854,6 @@ extend Narrow {
                     }
                 }
             }
-            // Signed accumulator: `acc in [init.slo + trips * min(0, delta.slo), init.shi + trips * max(0, delta.shi)]`.
             if init.s_ok && delta.s_ok {
                 let dlo = delta.slo.min(0);
                 let dhi = delta.shi.max(0);
@@ -1939,7 +1875,6 @@ extend Narrow {
         }
     }
 
-    // Forward whole-body interval analysis. Returns `true` when the fixed point converged.
     @noinline
     fn analyze(self: &mut Self, b: &Body, ctx: &NarrowCtx) bool {
         let ni = b.insts.len();
@@ -1964,7 +1899,6 @@ extend Narrow {
             }
         }
 
-        // Seed entry parameters (`top`, then tighten from `b.ranges`).
         if nb > 0 {
             let e0 = b.blocks[0];
             for q in 0..e0.param_len as u32 {
@@ -2002,7 +1936,6 @@ extend Narrow {
             }
         }
 
-        // Fixed-point RPO sweeps.
         let mut converged = false;
         for iter in 0..FIXPOINT_ITERS {
             let mut changed = false;
@@ -2014,7 +1947,6 @@ extend Narrow {
                 fill(&mut self.ref_gen, self.ref_gen.len(), 0u32);
                 self.cur_ref_gen = 1;
             }
-            // Build per-block refinements and update block params + instructions in RPO.
             for oi in 0..ctx.order.len() {
                 let k = ctx.order[oi];
                 let bk = b.blocks[k as usize];
@@ -2022,8 +1954,6 @@ extend Narrow {
                 self.ref_start[k as usize] = rstart;
                 self.ref_end[k as usize] = rstart;
 
-                // If `k` has exactly one predecessor block and one incoming edge from a conditional `O_BR`,
-                // record the branch condition as dominating `k`.
                 let ps = ctx.pred_at[k as usize];
                 let pe = ctx.pred_at[k as usize + 1];
                 if k != 0 && pe > ps {
@@ -2067,7 +1997,6 @@ extend Narrow {
                     }
                 }
 
-                // Join incoming edge arguments for non-entry block parameters.
                 if k != 0 && bk.param_len != 0 {
                     let is_hdr = ctx.inner[k as usize] == k;
                     let bound_hdr = is_hdr && iter >= 1;
@@ -2119,7 +2048,6 @@ extend Narrow {
                             }
                         }
                     }
-                    // Apply loop-header IV & counted accumulator bounds on headers (once every block ran).
                     if bound_hdr {
                         self.bound_loop_header(b, k, ctx);
                         for q in 0..bk.param_len as u32 {
@@ -2130,7 +2058,6 @@ extend Narrow {
                     }
                 }
 
-                // Sweep instructions in block `k`.
                 for i in bk.start..bk.start + bk.len {
                     let t = b.insts[i as usize];
                     if t.op == O_ASSUME && t.aux == AK_COND {
@@ -2159,7 +2086,6 @@ extend Narrow {
         return converged;
     }
 
-    // Mark `O_SECRET`-tainted SSA values (stopped at `O_PUBLIC`) so constant-time values are never narrowed.
     @noinline
     fn mark_secrets(self: &mut Self, b: &Body, order: []u32) {
         let ni = self.ni;
@@ -2206,7 +2132,6 @@ extend Narrow {
                         self.secret[i as usize] = true;
                         ch = true;
                     }
-                    // Propagate across edges into block parameters.
                     let ne = edge_count(t);
                     for ei in 0..ne {
                         let ed = edge_of(b, t, ei);
@@ -2232,7 +2157,6 @@ extend Narrow {
         }
     }
 
-    // Identify blocks inside innermost loops suitable for SIMD vectorization.
     @noinline
     fn mark_vec_loops(self: &mut Self, b: &Body, order: []u32, inner: []u32, lparent: []u32) {
         let nb = b.blocks.len();
@@ -2247,7 +2171,6 @@ extend Narrow {
         if !has_hdr {
             return;
         }
-        // A header `h` is an innermost loop if no other header has `lparent[x] == h`.
         fill(&mut self.inner_hdr, nb, false);
         for k in 0..nb {
             if inner[k] == k as u32 {
@@ -2259,7 +2182,6 @@ extend Narrow {
                 self.inner_hdr[lparent[k] as usize] = false;
             }
         }
-        // Reject loops containing calls, atomics, inline asm, or syscalls.
         for oi in 0..order.len() {
             let k = order[oi];
             let h = inner[k as usize];
@@ -2283,7 +2205,6 @@ extend Narrow {
         }
     }
 
-    // Analyze private stack slots for uniform-stride integer element narrowing.
     @noinline
     fn analyze_slots(self: &mut Self, b: &Body, order: []u32, idom: []u32) bool {
         self.slot_of.truncate(0);
@@ -2306,7 +2227,6 @@ extend Narrow {
                 },
             );
         }
-        // Tag every `O_SLOTADDR` and derived `O_PTRADD` in RPO.
         for oi in 0..order.len() {
             let k = order[oi];
             let bk = b.blocks[k as usize];
@@ -2322,7 +2242,6 @@ extend Narrow {
                 }
             }
         }
-        // Inspect every instruction that touches any slot-derived pointer.
         for oi in 0..order.len() {
             let k = order[oi];
             let bk = b.blocks[k as usize];
@@ -2350,7 +2269,6 @@ extend Narrow {
                     let s1 = self.slot_of[t.a as usize];
                     if s1 != 0 {
                         let s = (s1 - 1) as usize;
-                        // Storing the pointer itself as value escapes it.
                         if (t.b & (VPARAM | VFLAG)) == 0 && t.b != VNONE && self.slot_of[t.b as usize] != 0 {
                             self.slots.index_mut((self.slot_of[t.b as usize] - 1) as usize).ok = false;
                         }
@@ -2386,7 +2304,6 @@ extend Narrow {
                     }
                     continue;
                 }
-                // Any other use of a slot-derived pointer escapes that slot.
                 if lv::operand_a(f) && (t.a & (VPARAM | VFLAG)) == 0 && t.a != VNONE && self.slot_of[t.a as usize] != 0 {
                     self.slots.index_mut((self.slot_of[t.a as usize] - 1) as usize).ok = false;
                 }
@@ -2423,7 +2340,6 @@ extend Narrow {
                 }
             }
         }
-        // Verify stride/offset alignment on every derived `O_PTRADD`, `O_LOAD`, `O_STORE`.
         for oi in 0..order.len() {
             let k = order[oi];
             let bk = b.blocks[k as usize];
@@ -2452,7 +2368,6 @@ extend Narrow {
                 }
             }
         }
-        // Choose narrowest element type per qualifying slot.
         let mut any = false;
         for s in 0..ns {
             let si = self.slots[s];
@@ -2461,11 +2376,9 @@ extend Narrow {
             }
             let eb = type_bytes(si.orig_ty, 8);
             let sl = b.slots[s];
-            // Only shrink multi-element arrays or 128-bit slots (single scalar slots get promoted by SROA).
             if sl.size % eb != 0 || sl.size < 2 * eb && si.orig_ty != T_I128 {
                 continue;
             }
-            // Include 0 in the stored range (uninitialized elements read 0 cleanly in both unsigned and signed).
             let rng = r_join(si.orig_ty, si.range, r_const_u64(si.orig_ty, 0));
             let cands = [T_I8, T_I16, T_I32, T_I64];
             for ci in 0..4 {
@@ -2486,7 +2399,6 @@ extend Narrow {
         return any;
     }
 
-    // Check whether instruction `i` can legally execute at `(tw, mode)`.
     const fn inst_legal_at(self: &Self, b: &Body, k: u32, i: u32, tw: u8, mode: u8, idom: []u32) bool {
         let t = b.insts[i as usize];
         let orig = t.ty;
@@ -2579,7 +2491,6 @@ extend Narrow {
             let ra = self.range_at(b, k, i, t.a, idom);
             let rb_ = self.range_at(b, k, i, t.b, idom);
             if mode == MODE_U {
-                // Cross-sign rewrite: both operands non-negative in original type and fit unsigned `tw`.
                 return ra.s_ok && rb_.s_ok && ra.slo >= 0 && rb_.slo >= 0 && fits_mode(ra, tw, MODE_U) && fits_mode(
                     rb_,
                     tw,
@@ -2644,7 +2555,6 @@ extend Narrow {
         }
     }
 
-    // Whether instruction `cond` (or an `and`/`or`/`xor` tree of it) compares `v` directly.
     const fn cond_mentions(b: &Body, cond: Value, v: Value, depth: u32) bool {
         if depth == 0 || cond == VNONE || (cond & (VPARAM | VFLAG)) != 0 {
             return false;
@@ -2659,9 +2569,6 @@ extend Narrow {
         return false;
     }
 
-    // Mark loop exit-controlling / pointer-indexing induction variables (`is_iv`) so scalar loop
-    // counters stay at native register width (`>= T_I32`, or `T_I64` for 64-bit counters) while
-    // `T_I128` counters still narrow to `T_I64` and data accumulators narrow freely.
     fn mark_ivs(self: &mut Self, b: &Body, order: []u32, pred_at: []u32, preds: []u32, inner: []u32, lparent: []u32) {
         let ni = self.ni;
         let nv = ni + self.npar;
@@ -2685,7 +2592,6 @@ extend Narrow {
                 let mut step_val: i64 = 0;
                 let mut step_inst = VNONE;
                 let mut exit_guard = false;
-                // Check header exit branch.
                 if hb.len > 0 {
                     let th = b.insts[(hb.start + hb.len - 1) as usize];
                     if th.op == O_BR && Narrow::in_loop(h, b.edge_target(th.b), inner, lparent) != Narrow::in_loop(
@@ -2751,7 +2657,6 @@ extend Narrow {
         }
     }
 
-    // Plan which SSA values should be narrowed based on legality + target-aware profitability.
     @noinline
     fn plan_ssa(
         self: &mut Self,
@@ -2772,7 +2677,6 @@ extend Narrow {
         fill(&mut self.ptr_idx, nv, false);
         fill(&mut self.narrow_touch, nv, false);
 
-        // Scan pointer-index markers and existing narrow source/sink touches.
         for oi in 0..order.len() {
             let k = order[oi];
             let bk = b.blocks[k as usize];
@@ -2800,8 +2704,6 @@ extend Narrow {
                 }
             }
         }
-        // Propagate `ptr_idx` back through `O_ZEXT`/`O_SEXT`/`O_ADD`/`O_SUB` so address-indexing
-        // counters keep native width.
         for _ in 0..2 {
             for oi in 0..order.len() {
                 let k = order[oi];
@@ -2824,7 +2726,6 @@ extend Narrow {
         }
         self.mark_ivs(b, order, pred_at, preds, inner, lparent);
 
-        // Step 1: pick narrowest legal `(want_ty, want_mode)` for every candidate instruction & non-entry param.
         let cands = [T_I8, T_I16, T_I32, T_I64];
         let mut any_cand = false;
         for oi in 0..order.len() {
@@ -2859,7 +2760,6 @@ extend Narrow {
                         if fm == MODE_NONE {
                             continue;
                         }
-                        // Check all incoming edge arguments fit at least one shared mode in `fm`.
                         let mut shared = fm;
                         for pi in ps..pe {
                             let pb = preds[pi as usize];
@@ -2899,7 +2799,6 @@ extend Narrow {
             for i in bk.start..bk.start + bk.len {
                 let t = b.insts[i as usize];
                 let orig = t.ty;
-                // Constants are narrowed on-demand by consumers, not as standalone candidates.
                 if !is_narrow_int(orig) || orig == T_I8 || t.op == O_ICONST || t.op == O_WCONST || self.is_secret(
                     i as usize,
                 ) {
@@ -2935,9 +2834,7 @@ extend Narrow {
             return false;
         }
 
-        // Prevent mixed-width reductions in vectorizable loops: if an innermost vectorizable loop
-        // has any non-IV integer header param (`<= T_I64`) that stays un-narrowed, do not narrow
-        // sibling non-IV `<= T_I64` reductions in that same header (mixed lane widths block vectorization).
+        // Keep sibling reductions in an innermost vectorizable loop at uniform width; mixed lane widths block vectorization.
         if allow_vec_narrow {
             for oi in 0..order.len() {
                 let h = order[oi];
@@ -2968,7 +2865,6 @@ extend Narrow {
             }
         }
 
-        // Step 2: group connected narrowable SSA values into webs and apply profitability filter.
         self.uf.truncate(0);
         for x in 0..nv {
             self.uf.push(x as u32);
@@ -3048,7 +2944,6 @@ extend Narrow {
                 }
             }
         }
-        // Count wide boundary exits per component (both overall and loop-interior).
         for oi in 0..order.len() {
             let k = order[oi];
             let bk = b.blocks[k as usize];
@@ -3056,7 +2951,6 @@ extend Narrow {
                 let t = b.insts[i as usize];
                 let f = op_form(t.op);
                 if self.want_ty[i as usize] == T_NONE && t.op != O_TRUNC && t.op != O_ICMP && t.op != O_ASSUME {
-                    // Narrowed-slot store consumes narrow width directly (not a wide exit).
                     let is_narrow_store = t.op == O_STORE && (t.a & (VPARAM | VFLAG)) == 0 && t.a != VNONE && t.a as usize < self.slot_of.len() && self.slot_of[t.a as usize] != 0 && self.slots[(self.slot_of[t.a as usize] - 1) as usize].new_ty != T_NONE;
                     if lv::operand_a(f) {
                         self.note_wide_exit(t.a, k, inner, lparent);
@@ -3068,7 +2962,6 @@ extend Narrow {
                         self.note_wide_exit(t.c, k, inner, lparent);
                     }
                 }
-                // Check edges feeding non-narrowed block parameters (e.g. a narrowed step feeding a wide loop header).
                 let ne = edge_count(t);
                 for ei in 0..ne {
                     let ed = edge_of(b, t, ei);
@@ -3084,7 +2977,6 @@ extend Narrow {
             }
         }
 
-        // Step 3: apply target-aware profitability policy per value.
         let mut kept_any = false;
         for x in 0..nv {
             let tw = self.want_ty[x];
@@ -3097,8 +2989,6 @@ extend Narrow {
             } else {
                 b.params[x - ni]
             };
-            // Reject components with zero real computation (pure `zext`/`sext`/`trunc` chains)
-            // or non-div/non-128 components that re-extend inside the same loop (protects `vdot`/`vabd`/flag-counts).
             if !self.comp_i128[r] && (self.comp_real[r] == 0 || !self.comp_div[r] && self.comp_loop_ext[r] > 0) {
                 self.want_ty[x] = T_NONE;
                 continue;
@@ -3107,7 +2997,6 @@ extend Narrow {
             let mut final_ty = tw;
 
             if orig == T_I128 {
-                // Always narrow 128-bit -> <= 64-bit; keep >= 64-bit for IVs and >= 32-bit for pure scalars unless sub32_ok.
                 if (self.is_iv[x] || self.ptr_idx[x]) && type_bytes(final_ty, 8) < 8 {
                     final_ty = T_I64;
                 } else if type_bytes(final_ty, 8) < 4 && !sub32_ok {
@@ -3117,7 +3006,6 @@ extend Narrow {
                 if type_bytes(final_ty, 8) < 4 && !sub32_ok {
                     final_ty = T_I32;
                 }
-                // On 64-bit targets, 64 -> 32 pays off for div/rem, SIMD vectorization, or zero-exit narrow webs.
                 if final_ty == T_I32 {
                     let prof32 = self.comp_div[r] || self.comp_vec[r] || self.comp_narrow[r] && self.comp_ext[r] == 0;
                     if !prof32 {
@@ -3125,7 +3013,6 @@ extend Narrow {
                     }
                 }
             } else {
-                // T_I32 / T_I16 -> sub-32-bit: only when SIMD vectorization, div/rem, or zero-exit narrow webs benefit.
                 if !sub32_ok {
                     final_ty = T_NONE;
                 }
@@ -3144,7 +3031,6 @@ extend Narrow {
         return kept_any;
     }
 
-    // Read old value `v` in `out` at its original type `b.type_of(v)`.
     fn read_orig(self: &Self, b: &Body, out: &mut Body, i: u32, v: Value) Value {
         if v == VNONE {
             return VNONE;
@@ -3167,8 +3053,6 @@ extend Narrow {
         return rb::un(b, out, i, ext, orig, nv);
     }
 
-    // Read old value `v` in `out` at target width `tw`, using `fallback_mode` when `v` was not itself
-    // narrowed (`want_ty == T_NONE`) and needs widening from a smaller original type.
     fn read_as(self: &Self, b: &Body, out: &mut Body, i: u32, v: Value, tw: u8, fallback_mode: u8) Value {
         if v == VNONE {
             return VNONE;
@@ -3233,7 +3117,6 @@ extend Narrow {
         return out.pool_list(&self.edge_args);
     }
 
-    // Rewrite narrowed private slots + narrowed SSA webs into `out` in RPO.
     @noinline
     fn rewrite(self: &mut Self, b: &Body, order: []u32, rpo: []u32, idom: []u32, slots_changed: bool, out: &mut Body) {
         let ni = self.ni;
@@ -3241,7 +3124,6 @@ extend Narrow {
         fill(&mut self.val_n, ni + npar, VNONE);
         b.copy_meta_into(out);
 
-        // Apply narrowed stack-slot sizes and alignments in `out.slots`.
         if slots_changed {
             for s in 0..self.slots.len() {
                 let si = self.slots[s];
@@ -3259,7 +3141,6 @@ extend Narrow {
             }
         }
 
-        // Create blocks with narrowed non-entry parameter types.
         for k in 0..b.blocks.len() {
             let bk = b.blocks[k];
             self.types_tmp.truncate(0);
@@ -3291,7 +3172,6 @@ extend Narrow {
             }
         }
 
-        // Emit instructions in RPO.
         for oi in 0..order.len() {
             let k = order[oi];
             let bk = b.blocks[k as usize];
@@ -3299,7 +3179,6 @@ extend Narrow {
             for i in bk.start..bk.start + bk.len {
                 let t = b.insts[i as usize];
 
-                // 1. Narrowed private-slot `O_PTRADD`, `O_LOAD`, `O_STORE`.
                 if slots_changed && t.op == O_PTRADD && i as usize < self.slot_of.len() && self.slot_of[i as usize] != 0 {
                     let s = (self.slot_of[i as usize] - 1) as usize;
                     let si = self.slots[s];
@@ -3386,7 +3265,6 @@ extend Narrow {
                     }
                 }
 
-                // 2. Narrowed `O_ICMP`: compare at narrow width when either operand is narrowed and both fit.
                 if t.op == O_ICMP && !is_vec(b.type_of(t.a)) && is_narrow_int(b.type_of(t.a)) {
                     let orig = b.type_of(t.a);
                     let wta = if (t.a & VFLAG) == 0 {
@@ -3449,7 +3327,6 @@ extend Narrow {
                     }
                 }
 
-                // 3. Narrowed instruction definition (`want_ty[i] != T_NONE`).
                 let tw = self.want_ty[i as usize];
                 if tw != T_NONE {
                     let mode = self.want_mode[i as usize];
@@ -3482,7 +3359,6 @@ extend Narrow {
                         );
                         continue;
                     }
-                    // Binary arithmetic / bitwise / shift / div / rem.
                     let mut nop = t.op;
                     let mut naux: u16 = 0;
                     if mode == MODE_U {
@@ -3505,7 +3381,6 @@ extend Narrow {
                     continue;
                 }
 
-                // 4. `O_TRUNC` reading a narrowed value: fold directly via `read_as`.
                 if t.op == O_TRUNC && is_narrow_int(t.ty) && (t.a & VFLAG) == 0 && t.a != VNONE && self.want_ty[self.vix(
                     t.a,
                 )] != T_NONE {
@@ -3514,7 +3389,6 @@ extend Narrow {
                     continue;
                 }
 
-                // 5. Generic passthrough instruction (remapping operands, pool lists, edges).
                 let f = op_form(t.op);
                 let mut u = t;
                 if lv::operand_a(f) {
@@ -3548,8 +3422,8 @@ extend Narrow {
         rb::remap_scopes(b, out, ni, &self.val_n);
     }
 
-    /// Run value-range integer narrowing on body `b`. Writes the rewritten body to `out` and returns
-    /// `true` when any SSA web or private stack slot was narrowed.
+    /// Run interval analysis, private-slot element narrowing, and SSA web narrowing on `b`.
+    /// Writes the rewritten body to `out` and returns true if any slot or SSA web was narrowed.
     pub(package) fn run(
         self: &mut Self,
         b: &Body,
@@ -3568,7 +3442,6 @@ extend Narrow {
         if b.naked || b.blocks.len() == 0 || b.insts.len() == 0 {
             return false;
         }
-        // Quick scan: skip bodies with no narrowable integer ops or slots.
         let mut has_int = false;
         for i in 0..b.insts.len() {
             let ty = b.insts[i].ty;

@@ -1,8 +1,8 @@
-// Global-phase pipeline driver over a loaded Package: platform-filters items, runs resolve/typecheck/
-// borrowck per module (each stage mutates the module's Ast in place through a raw pointer into its
-// Package slot), flushes deferred const-eval errors, then prunes dead modules from
-// the emit set and codegens each live module into <gen_root> in dependency order. Entry points:
-// run_package (build/run/test) and lint_package (report-only lints + `--fix` fix collection).
+// Whole-package compiler pipeline driver (`run_package`, `lint_package`, `check_package`,
+// `analyze_package_hotspot`, `prelude_stage`). Orchestrates platform filtering, policy audits,
+// parallel resolve/typecheck/borrowck, contract proving, always-panics checks, demand-driven
+// C/LIR emission, per-TU and proof caching, native codegen, and output publication with
+// deterministic `--jobs=1` == `--jobs=N` output.
 import link::util as lku;
 import atomic;
 import stdio;
@@ -101,11 +101,8 @@ extern "C" {
     fn memchr(s: *const void, c: i32, n: usize) *mut void;
 }
 
-// The instance drain's bound on demand-queue entries: a program over it is a runaway instantiation.
 const DEMAND_CAP: usize = 200000;
 
-// Dead-module pruning of the emit set: a live module reaches its own decls + everything it references.
-// `row` is one module's edge bit row.
 const fn mark_live(row: []mut u64, n: usize, m: ModuleId) {
     if m as usize < n {
         row[m as usize / 64] |= 1u64 << (m as u64 & 63);
@@ -160,13 +157,10 @@ fn mark_type_modules(p: &loader::Package, am: ModuleId, t: TypeId, row: []mut u6
     }
 }
 
-// The modules each final type id keeps live, for every module that names it: `mark_type_modules`, and
-// with `core` set the core module too when the type mentions a builtin (`mono_live_arg`). One row of
-// `w` words per id, filled before the rows read it.
 struct TypeMarks {
     pub(package) w: usize,
     pub(package) rows: Vector<u64>,
-    pub(package) state: Vector<u8>, // per id: TM_UNSET, TM_SET, or TM_CORE (the type mentions a builtin)
+    pub(package) state: Vector<u8>,
 }
 
 const TM_UNSET: u8 = 0;
@@ -174,7 +168,6 @@ const TM_SET: u8 = 1;
 const TM_CORE: u8 = 2;
 
 extend TypeMarks {
-    // Fill the row of type `t` named in module `am`, once; a provisional id (a module's own) has none.
     fn fill(self: &mut Self, p: &loader::Package, am: ModuleId, t: TypeId) {
         if t == TYPE_NONE || (t & TYPE_PROV) != 0 || self.state[t as usize] != TM_UNSET {
             return;
@@ -184,7 +177,6 @@ extend TypeMarks {
         self.state.set(t as usize, pick(ast_type_mentions_builtin(p, am, t), TM_CORE, TM_SET));
     }
 
-    // Mark what type `t` of module `am` keeps live in `row`.
     fn mark(self: &Self, p: &loader::Package, am: ModuleId, t: TypeId, core: bool, row: []mut u64) {
         if t == TYPE_NONE {
             return;
@@ -207,7 +199,6 @@ extend TypeMarks {
     }
 }
 
-// Fill the rows of every type module `m` names (`TypeMarks`).
 fn type_marks_fill(p: &loader::Package, m: usize, tm: &mut TypeMarks) {
     let a = p.module_ast_const(m as ModuleId);
     for ti in 0..a.ntypes() {
@@ -230,15 +221,9 @@ fn type_marks_fill(p: &loader::Package, m: usize, tm: &mut TypeMarks) {
     }
 }
 
-// One module's outgoing liveness edges, written as a bit row. Pure reads of frozen pools and of the
-// filled type rows, so the rows compute in parallel; the closure walk over them is order-insensitive
-// (a set union).
 fn emit_live_row(p: &loader::Package, tm: &TypeMarks, m: usize, row: []mut u64) {
     let n = p.modules.len();
     let a = p.module_ast_const(m as ModuleId);
-    // The module arena's resolutions (declarations, signatures, constants, pinned bodies, import
-    // paths), then the item index's dependency edges for the releasable bodies, whose syntax is
-    // freed after the borrow pass.
     let nr = a.nodes.len();
     for r in 0..nr {
         let d = a.resolution_def(r as NodeId);
@@ -257,8 +242,6 @@ fn emit_live_row(p: &loader::Package, tm: &TypeMarks, m: usize, row: []mut u64) 
             }
         }
     }
-    // The runtime names no prelude item (`std/rt/base.spc`): the one prelude type it touches is `str`, of
-    // its literals, which lower to C strings. Its type marks would emit the prelude into every program.
     let nt = pick(m as i32 == p.rt_module, 0, a.ntypes());
     for ti in 0..nt {
         tm.mark(p, m as ModuleId, a.used_type(ti), false, row);
@@ -279,13 +262,11 @@ fn emit_live_row(p: &loader::Package, tm: &TypeMarks, m: usize, row: []mut u64) 
             tm.mark(p, m as ModuleId, mu.args[k as usize], true, row);
         }
     }
-    // The body-arena entries freed with the bodies leave their distinct type arguments.
     for k in 0..a.mono_live.len() {
         tm.mark(p, m as ModuleId, a.mono_live[k], true, row);
     }
 }
 
-// The modules type argument `t` of a recorded instantiation in module `m` keeps live.
 fn mono_live_arg(p: &loader::Package, m: usize, t: TypeId, row: []mut u64) {
     mark_type_modules(p, m as ModuleId, t, row);
     if p.core_seeded && ast_type_mentions_builtin(p, m as ModuleId, t) {
@@ -312,7 +293,6 @@ fn live_job(raw: *mut void, j: u32) {
     );
 }
 
-/// Whether module `m` holds a module-level `asm` the platform filter kept.
 fn module_has_asm(p: &loader::Package, m: usize) bool {
     if !p.modules[m].has_ast || p.modules[m].backend {
         return false;
@@ -327,8 +307,6 @@ fn module_has_asm(p: &loader::Package, m: usize) bool {
     return false;
 }
 
-// The text of module `m`'s module-level assembly the platform filter kept, its statements in source
-// order (one unit, as the C path's).
 fn module_asm(p: &loader::Package, m: usize) String {
     let mut out = String::new();
     if !p.modules[m].has_ast || p.modules[m].backend {
@@ -357,8 +335,6 @@ fn compute_emit_live(p: &loader::Package) Vector<bool> {
     };
     let mut live = Vector::<bool>::new();
     live.resize_default(sz);
-    // The backend file emits no unit (`module_emits`): what it alone imports or names stays dead
-    // until live code names it. `by`: 1 imported by the backend file, 2 by another module.
     let mut by = Vector::<u8>::new();
     by.resize_default(sz);
     for x in 0..n {
@@ -413,7 +389,6 @@ fn compute_emit_live(p: &loader::Package) Vector<bool> {
             }
         }
     }
-    // The closure: a module enters the stack once, when it turns live.
     let mut stack = Vector::<usize>::with_capacity(n);
     for m in 0..n {
         if live[m] {
@@ -439,8 +414,6 @@ fn compute_emit_live(p: &loader::Package) Vector<bool> {
     return live;
 }
 
-// The module whose files hold module `m`'s definitions: the core module for the backend file, which
-// emits no unit of its own.
 const fn emit_owner(p: &loader::Package, m: ModuleId) ModuleId {
     return pick(p.modules[m as usize].backend, p.core_module, m);
 }
@@ -449,9 +422,6 @@ const fn module_emits(p: &loader::Package, live: *const bool, m: usize) bool {
     return p.modules[m].has_ast && !(live != null && (p.modules[m].prelude || p.prelude_dep(m)) && !unsafe live[m]) && !p.modules[m].backend;
 }
 
-// Pipeline stages over one module (move the Ast out of its slot, run, and restore it).
-// `fixes != null` = `lint --fix`: machine-applicable fixes are drained into it and warning output is
-// suppressed (the fix loop re-lints and the final plain pass prints what remains).
 fn resolve_module(p: &mut loader::Package, i: usize, lint: bool, fixes: *mut Vector<diag::LintFix>) bool {
     let pkg = p as *const loader::Package;
     let m = &mut p.modules[i];
@@ -474,12 +444,7 @@ fn resolve_module(p: &mut loader::Package, i: usize, lint: bool, fixes: *mut Vec
     return !had;
 }
 
-// Cross-module reflection-bound obligations: discharged once every module is typechecked, so a
-// callee's obligations exist regardless of check order (module order follows imports, not calls).
 fn discharge_obligations(p: &mut loader::Package, n: usize, dup_done: bool, dup_idx: &Map<tc::ConfKey, u64>) {
-    // Package-wide duplicate conformances first: a per-module concern, but only decidable once
-    // every module is typechecked, like the obligations below. The parallel checking path already
-    // ran this as its own level (dup_done); only the serial path sweeps here.
     let dup_n = pick(dup_done, 0usize, n);
     for i in 0..dup_n {
         let pkg = p as *mut loader::Package;
@@ -493,10 +458,6 @@ fn discharge_obligations(p: &mut loader::Package, n: usize, dup_done: bool, dup_
             p.ok = false;
         }
     }
-    // Pass k proves what pass k-1's re-deferrals made provable; the per-module cursors keep any
-    // obligation from being run against a caller module twice. A pass that adds no obligation ends
-    // the loop: every other pass adds at least one, a module never holds the same one twice, and a
-    // module past tc::PROJ_OBS_MAX of them is an error, so the loop ends.
     let mut starts = Vector::<u32>::new();
     starts.resize_default(n);
     loop {
@@ -535,7 +496,6 @@ fn discharge_obligations(p: &mut loader::Package, n: usize, dup_done: bool, dup_
             break;
         }
     }
-    // Every obligation list is complete: run the default-method instances the calls demand.
     for i in 0..pick(p.ok, n, 0) {
         let pkg = p as *mut loader::Package;
         let m = &mut p.modules[i];
@@ -556,7 +516,7 @@ struct RsOut {
     pub(package) ok: bool,
     pub(package) warns: u32,
     pub(package) errors: diag::Errors,
-    pub(package) edges: Vector<u64>, // the module's item dependency edges (graph::items)
+    pub(package) edges: Vector<u64>,
 }
 
 struct RsCtx {
@@ -564,8 +524,8 @@ struct RsCtx {
     pub(package) outs: *mut RsOut,
     pub(package) from: usize,
     pub(package) lint: bool,
-    pub(package) lint_mask: *const bool, // non-null for LSP: per-module lint gate
-    pub(package) spans: *const Vector<gitems::Spans>, // every module's declaration spans, read-only
+    pub(package) lint_mask: *const bool,
+    pub(package) spans: *const Vector<gitems::Spans>,
 }
 
 fn rs_job(raw: *mut void, j: u32) {
@@ -597,18 +557,11 @@ fn rs_job(raw: *mut void, j: u32) {
     gitems::builtin_edges(unsafe &*t.p, i, unsafe &*t.spans, &mut (&mut *out).edges);
 }
 
-// Resolution has no cross-module ordering: a module reads only parse-level foreign state through
-// the package index. Build the index and every import closure up front (the shared lazy caches),
-// pin the syntax arrays (prelude scans read foreign nodes while their owners append), run LPT-sorted
-// jobs on a fixed worker pool, then replay diagnostics and counters in module order.
-// Run resolution + HIR lowering across `p.root_module..n`, optionally using a serial fast path.
 fn run_resolve_stage(p: &mut loader::Package, lint: bool, lint_mask: *const bool, allow_serial: bool) Vector<RsOut> {
     let n = p.modules.len();
     let from = p.root_module as usize;
     p.ensure_index();
     for i in 0..n {
-        // module_closure, not import_closure: only the former fills the clo_lists cache that
-        // glob_lookup consults from the tasks.
         let _ = p.module_closure(i as ModuleId);
     }
     let mut outs = Vector::<RsOut>::with_capacity(n);
@@ -623,7 +576,7 @@ fn run_resolve_stage(p: &mut loader::Package, lint: bool, lint_mask: *const bool
             for i in 0..n {
                 p.modules[i].ast.get_mut().freeze_nodes();
             }
-            prt::set_stack_size(8usize << 20); // the resolver's expression recursion outgrows the default task stack
+            prt::set_stack_size(8usize << 20);
         }
         let mut ctx = RsCtx {
             p: p,
@@ -641,7 +594,7 @@ fn run_resolve_stage(p: &mut loader::Package, lint: bool, lint_mask: *const bool
             g.sort_cost = true;
             sch::run_jobs(&mut g, p.jobs, rs_job, &mut ctx, null);
             for i in 0..n {
-                p.modules[i].ast.get_mut().thaw_nodes(); // all four arrays: a body arena a lowering spilled into included
+                p.modules[i].ast.get_mut().thaw_nodes();
             }
         } else {
             let ctxp = (&mut ctx) as *mut RsCtx;
@@ -681,15 +634,13 @@ fn resolve_all_par(p: &mut loader::Package, lint: bool) {
     finish_resolve_cli(p, &mut outs, true, true);
 }
 
-// Parallel resolution + HIR lowering + item-schedule build for `lint_package` / `check_package`
-// across modules `p.root_module..n`, gated per module by `want`.
 fn resolve_lint_par(p: &mut loader::Package, want: &Vector<bool>) {
     let mut outs = run_resolve_stage(p, false, want.as_ptr(), false);
     finish_resolve_cli(p, &mut outs, false, false);
 }
 
-/// LSP resolution + HIR lowering + item-schedule build for modules `p.root_module..n` (parallel
-/// when `p.jobs != 1`), collecting per-module diagnostics into `out_errs` instead of logging them.
+/// Run LSP resolution, HIR lowering, and item-schedule construction across `p.root_module..n`,
+/// storing per-module diagnostics in `out_errs` instead of logging to stderr.
 pub(package) fn lsp_resolve_stage(
     p: &mut loader::Package,
     lint: &Vector<bool>,
@@ -718,25 +669,12 @@ pub(package) fn lsp_resolve_stage(
     mark_c_shaped(p, from);
 }
 
-// ---- The type check stage -------------------------------------------------------------------
-// One job per component of the item schedule graph (`ItemSched.comp`), started by the
-// completion of its last dependency (`driver::sched`); every prelude component completes
-// before any non-prelude one starts (prelude items are visible to every item). A job checks
-// its component's top-level items in index order under the module's lease: one checker per
-// module, so the module's side tables have one writer at a time, and the same checker serves
-// every item of the module until its last one closes it. Diagnostics and method marks come out
-// per item and publish in item order, so no worker order enters the output.
-
-/// Per-item outputs: the item's diagnostics in emission order, and its range in the module's
-/// method-mark log (`TcStage.logs`: one log per module, its entries in check order).
 struct TcOut {
     pub(package) errors: Option<Box<diag::Errors>>,
     pub(package) log_lo: u32,
     pub(package) log_hi: u32,
 }
 
-// One item's diagnostics as its result slot: the checker's buffer moves out only when it holds
-// something, so the many silent items keep no buffer of their own.
 fn take_errs(e: &mut diag::Errors) Option<Box<diag::Errors>> {
     if e.errors.len() == 0 && e.warns.len() == 0 && e.fixes.len() == 0 {
         return None;
@@ -744,7 +682,6 @@ fn take_errs(e: &mut diag::Errors) Option<Box<diag::Errors>> {
     return Some(Box::new(replace(e, diag::Errors::new())));
 }
 
-// Move a result slot's diagnostics, if any, into `dst`.
 fn append_errs(dst: &mut diag::Errors, slot: &mut Option<Box<diag::Errors>>) {
     switch slot.take() {
         Some(b) => {
@@ -757,29 +694,26 @@ fn append_errs(dst: &mut diag::Errors, slot: &mut Option<Box<diag::Errors>>) {
 
 struct TcStage {
     pub(package) p: *mut loader::Package,
-    pub(package) outs: *mut TcOut, // per item
-    pub(package) logs: *mut tc::TcMarkLog, // per module
-    pub(package) tail: *mut diag::Errors, // per module: the close step's diagnostics (the whole-module lints)
-    pub(package) orphans: *mut Vector<diag::Errors>, // per module: the non-item nodes' diagnostics, declaration order
-    pub(package) chk: *mut Vector<Box<tc::TypeChecker>>, // per module: its checker while it has items left (one at most)
-    pub(package) lease: *mut psync::Mutex<u8>, // per module: only needed for modules in a multi-module SCC
-    pub(package) has_multi: *const bool, // per module: true iff module participates in a multi-module SCC
+    pub(package) outs: *mut TcOut,
+    pub(package) logs: *mut tc::TcMarkLog,
+    pub(package) tail: *mut diag::Errors,
+    pub(package) orphans: *mut Vector<diag::Errors>,
+    pub(package) chk: *mut Vector<Box<tc::TypeChecker>>,
+    pub(package) lease: *mut psync::Mutex<u8>,
+    pub(package) has_multi: *const bool,
     pub(package) par: bool,
-    pub(package) left: *mut u32, // per module: top-level items not yet checked (atomic)
-    pub(package) edges: *mut Vector<u64>, // per module: the post-typecheck item edges, written at its close
+    pub(package) left: *mut u32,
+    pub(package) edges: *mut Vector<u64>,
     pub(package) spans: *const Vector<gitems::Spans>,
-    pub(package) lint: *const bool, // per module
+    pub(package) lint: *const bool,
 }
 
-// One component: its top-level items in index order (members go with their extend).
 fn tc_job(ctx: *mut void, j: u32, wid: usize) {
     let st = unsafe &*(ctx as *const TcStage);
     let p = unsafe &mut *st.p;
+    // Prelude gate job: runs alone after every prelude component closes and before any non-prelude
+    // item starts, publishing prelude types to final package IDs with no concurrent readers/writers.
     if j as usize >= p.sched.ncomp as usize {
-        // The prelude gate: every prelude item and every item they depend on is typed and no other
-        // item has started, so the prelude's types publish here (no reader, no writer: the gate's
-        // job alone runs). Every later checker then takes a prelude declaration's type from the owner's record (a final
-        // id, the same in every module) instead of lowering its syntax again.
         let tg0 = ticks_ms();
         publish_checkpoint(p, null);
         presize_used_bits(p);
@@ -835,7 +769,6 @@ fn tc_job(ctx: *mut void, j: u32, wid: usize) {
             p.wl_set_slot(wid, -1);
             unsafe (*a).wl_leave();
         } else {
-            // Single-module-only module: Mode C grouped DAG (`grp_busy`) guarantees exclusive ownership.
             unsafe (*a).wl_enter();
             p.wl_set_slot(wid, m as i64);
             for r in k..end {
@@ -879,9 +812,6 @@ fn tc_item(st: &TcStage, it: loader::ItemId, meta: loader::ItemMeta) {
     if unsafe atomic::sub_u32(st.left + m, 1, 3) != 1 {
         return;
     }
-    // The module's last item: close it (the whole-module lints), record the result-attributability
-    // verdicts and the post-typecheck item edges (the lint and the emission liveness read them)
-    // while its body syntax is live, and free its checker.
     tck.check_orphans();
     tck.check_close();
     tck.share_last_use();
@@ -892,11 +822,6 @@ fn tc_item(st: &TcStage, it: loader::ItemId, meta: loader::ItemMeta) {
     chk.clear();
 }
 
-// The serial order of the components, module-major: the modules by import level (the modules
-// `pre_mod` places before the prelude gate first, a module after the modules it imports, ties by
-// id), each module's components in item order with their unfinished dependencies before them (a
-// depth-first walk, every component once). A module's checker then lives from its first item to
-// its last with as few other modules open as the dependencies allow.
 fn tc_order(p: &loader::Package, pre_mod: &Vector<bool>, order: &mut Vector<u32>) {
     let s = &p.sched;
     let nc = s.ncomp as usize;
@@ -910,7 +835,7 @@ fn tc_order(p: &loader::Package, pre_mod: &Vector<bool>, order: &mut Vector<u32>
     mods.sort();
     let mut done = Vector::<bool>::new();
     done.resize_default(nc);
-    let mut stack = Vector::<u32>::new(); // (component, next dependency) pairs
+    let mut stack = Vector::<u32>::new();
     for pass in 0..2 {
         for mi in 0..nm {
             let m = (mods[mi] & 0xFFFFFFFFu64) as usize;
@@ -947,12 +872,11 @@ fn tc_order(p: &loader::Package, pre_mod: &Vector<bool>, order: &mut Vector<u32>
             }
         }
         if pass == 0 {
-            order.push(nc as u32); // the prelude gate
+            order.push(nc as u32);
         }
     }
 }
 
-// Mark the components of module `m`'s items in `pre`, each one new to it pushed on `stack`.
 fn tc_push_module(p: &loader::Package, m: usize, pre: &mut Vector<bool>, stack: &mut Vector<u32>) {
     for it in p.idx().mod_items[m] as usize..p.idx().mod_items[m + 1] as usize {
         let c = p.sched.comp[it] as usize;
@@ -963,16 +887,10 @@ fn tc_push_module(p: &loader::Package, m: usize, pre: &mut Vector<bool>, stack: 
     }
 }
 
-// The job graph over the components: their dependency graph plus the prelude gate (a virtual
-// job after every prelude component and before every other one).
 fn tc_jobs(p: &loader::Package, has_multi: &mut Vector<bool>) sch::Jobs {
     let s = &p.sched;
     let nc = s.ncomp as usize;
     let gate = nc as u64;
-    // The components the gate waits for: the prelude's, every component they depend on (a module a
-    // prelude file imports), and every other component of a module one of those belongs to, as
-    // `tc_order` places them before the gate. So every module checker open at the gate has closed:
-    // its memos hold provisional ids, which the gate's publication renumbers.
     let nm = p.modules.len();
     let mut pre = Vector::<bool>::new();
     pre.resize_default(nc);
@@ -985,7 +903,6 @@ fn tc_jobs(p: &loader::Package, has_multi: &mut Vector<bool>) sch::Jobs {
             tc_push_module(p, m, &mut pre, &mut stack);
         }
     }
-    // Each component enters the stack once, and each module's components once.
     for _ in 0..nc {
         if stack.len() == 0 {
             break;
@@ -1020,8 +937,6 @@ fn tc_jobs(p: &loader::Package, has_multi: &mut Vector<bool>) sch::Jobs {
     let mut order = Vector::<u32>::with_capacity(nc + 1);
     tc_order(p, &pre_mod, &mut order);
     if p.icost_on {
-        // The measurement: how many module checkers the serial order keeps open at once (a
-        // module's checker lives from its first component to its last).
         let mut first = Vector::<u32>::new();
         first.resize_default(nm);
         let mut last = Vector::<u32>::new();
@@ -1059,8 +974,6 @@ fn tc_jobs(p: &loader::Package, has_multi: &mut Vector<bool>) sch::Jobs {
         eprint("item-stats typecheck serial order: {} module checkers open at once at the peak\n", peak);
     }
     let mut g = sch::Jobs::from_edges(nc + 1, &edges, order);
-    // Assign each single-module component its module's rank (0 = largest module) so the grouped
-    // lockless scheduler runs the heaviest modules first and never stalls workers on `lease[m]`.
     let mut mod_ord = Vector::<u64>::with_capacity(nm);
     for m in 0..nm {
         mod_ord.push(0xFFFFFFFFu64 - (p.modules.at(m).source.len() as u64).min(0xFFFFFFFFu64) << 32 | m as u64);
@@ -1073,8 +986,6 @@ fn tc_jobs(p: &loader::Package, has_multi: &mut Vector<bool>) sch::Jobs {
     }
     g.group.reserve(nc + 1);
     has_multi.assign_fill(nm, false);
-    // The memory gate's estimate and the work's: the component's module-arena nodes, its pinned bodies'
-    // past the declarations included.
     for c in 0..nc {
         let mut nodes: u64 = 0;
         let mut cm: u32 = sch::NO_GROUP;
@@ -1109,16 +1020,11 @@ fn tc_jobs(p: &loader::Package, has_multi: &mut Vector<bool>) sch::Jobs {
             },
         );
     }
-    g.group.push(sch::NO_GROUP); // prelude gate
+    g.group.push(sch::NO_GROUP);
     g.sort_cost = true;
     return g;
 }
 
-/// Type-check every module as item jobs (`tc_job`), then publish in module and item order:
-/// diagnostics (logged unless `fixes` collects them), the lint counters, the package-global
-/// method marks (replayed through the real visibility checks), and the post-typecheck item
-/// edges as the final ranges. `lint[m]` selects the modules that lint. False when any module
-/// reported an error.
 fn typecheck_stage(
     p: &mut loader::Package,
     lint: &Vector<bool>,
@@ -1128,8 +1034,8 @@ fn typecheck_stage(
     return typecheck_stage_into(p, lint, fixes, ftexts, null);
 }
 
-/// LSP entry point to `typecheck_stage`: runs item-parallel typechecking over `p.root_module..n`,
-/// storing finalized per-module diagnostics into `out_errs` instead of logging them to stderr.
+/// Run item-parallel typechecking for LSP across `p.root_module..n`, collecting finalized
+/// per-module diagnostics in `out_errs`. Returns `false` if any module reported an error.
 pub(package) fn lsp_typecheck_stage(p: &mut loader::Package, lint: &Vector<bool>, out_errs: &mut Vector<diag::Errors>) bool {
     out_errs.clear();
     for _ in 0..p.modules.len() {
@@ -1152,8 +1058,6 @@ fn typecheck_stage_into(
         set_stage_locks(p, true);
         p.wl_init(p.jobs as usize);
         for i in 0..n {
-            // Pin the syntax arrays: a checker synthesizes nodes while other tasks read
-            // pre-existing ones.
             p.modules[i].ast.get_mut().freeze_nodes();
             p.modules[i].ast.get_mut().freeze_resolutions();
         }
@@ -1224,8 +1128,6 @@ fn typecheck_stage_into(
         p.wl_on = false;
         set_stage_locks(p, false);
     }
-    // A module without items has no job: its top-level nodes (a `static_assert`) check now, once
-    // every item is typed.
     let from = p.root_module as usize;
     for m in from..n {
         if p.modules[m].has_ast && p.idx().mod_items[m] == p.idx().mod_items[m + 1] {
@@ -1240,12 +1142,9 @@ fn typecheck_stage_into(
             orphans.set(m, replace(&mut t.orphan_errs, Vector::<diag::Errors>::new()));
         }
     }
-    // Publication, in module then item order.
     let mut ok = true;
-    let mut tedges = replace(&mut p.carry.tc_edges, Vector::<u64>::new()); // the prelude stage's
+    let mut tedges = replace(&mut p.carry.tc_edges, Vector::<u64>::new());
     for m in 0..n {
-        // The module's top-level nodes in declaration order: an item's output, or the next
-        // non-item node's.
         let mut errs = diag::Errors::new();
         if p.modules[m].has_ast {
             let a = p.module_ast_const(m as ModuleId);
@@ -1278,7 +1177,6 @@ fn typecheck_stage_into(
                 errs.log();
             }
             if fixes != null && lint[m] {
-                // Replace fixes index into the caller's shared fix_texts pool: rebase and copy the payloads.
                 let base = if ftexts != null {
                     (unsafe (*ftexts).len()) as u32
                 } else {
@@ -1327,8 +1225,6 @@ fn typecheck_stage_into(
         eprint("typecheck-stage publish: {} ms\n", ticks_ms() - tj0);
     }
     if ok {
-        // `fmt -s` drops the diagnostics of the bodies it checks again without candidates, whose
-        // superseded records may hold TYPE_ERROR.
         if !unsafe tc::SIMPLIFY {
             assert_no_error_type(p);
         }
@@ -1339,8 +1235,6 @@ fn typecheck_stage_into(
     return ok;
 }
 
-// Every TYPE_ERROR is produced after its diagnostic, so a package the checker accepted holds none:
-// one left is a checker defect whose silent acceptance would reach the later passes.
 fn assert_no_error_type(p: &loader::Package) {
     for i in p.root_module as usize..p.modules.len() {
         let a = p.modules[i].ast.get_ref();
@@ -1375,9 +1269,6 @@ fn error_type_abort(p: &loader::Package, m: usize, n: NodeId) {
     panic("a checked module holds TYPE_ERROR without a diagnostic");
 }
 
-// One module's cross-module duplicate-conformance sweep, run as a parallel level after every
-// module is typechecked (the check reads other modules' frozen syntax, so it is decidable only
-// then, and it writes nothing shared: errors buffer per module and log in module order).
 struct DupPoolCtx {
     pub(package) p: *mut loader::Package,
     pub(package) outs: *mut diag::Errors,
@@ -1400,8 +1291,6 @@ fn dup_job(raw: *mut void, j: u32) {
     }
 }
 
-// The checks only decidable once every module is typechecked: duplicate conformances across modules,
-// then the cross-module obligations. A build and a lint both run them, so both report the same errors.
 fn check_package_wide(p: &mut loader::Package, n: usize) {
     let dup_par = p.jobs != 1 && n > 1;
     let dup_idx = tc::dup_conformance_index(p);
@@ -1416,10 +1305,8 @@ fn check_package_wide(p: &mut loader::Package, n: usize) {
     }
 }
 
-/// The backend table (`Package::simd_table`) from every checked `@simd_impl` entry, ordered by key
-/// and then by feature count, the largest first. Two entries with one key and the same feature count
-/// are an error naming both: either is the same entry twice, or the planner could not choose. Returns
-/// the first error as rendered (empty when none); every error is logged.
+/// Populate `p.simd_table` from checked `@simd_impl` entries ordered by key then descending
+/// feature count. Returns the first rendered duplicate-entry error, or `""` when valid.
 pub(package) fn build_simd_table(p: &mut loader::Package, n: usize) String {
     let mut first = String::new();
     p.simd_table.clear();
@@ -1473,11 +1360,6 @@ pub(package) fn build_simd_table(p: &mut loader::Package, n: usize) String {
     return first;
 }
 
-// Each call or value use of a function that needs CPU features (`@target_feature`, `@simd_impl`) is
-// valid where the caller's effective features (`Package::fn_set`) hold them, else only inside `unsafe`
-// (`feature_use`); a function the program's environment calls (`main`, `@test`, `@bench`) needs them in
-// the build, and a `@export` function cannot need any. Read after every module is typed, when every
-// attribute holds its value.
 pub(package) fn check_feature_calls(p: &mut loader::Package, n: usize) {
     p.fn_union = p.features;
     for k in 0..p.simd_levels.len() {
@@ -1487,8 +1369,6 @@ pub(package) fn check_feature_calls(p: &mut loader::Package, n: usize) {
         let a = p.modules[i].ast.get_ref();
         for k in 0..a.attrs.len() {
             let at = *a.attrs.at(k);
-            // The entries a function of the program may call render; a binding's features say what
-            // its caller needs, not what any caller has.
             if at.kind == AttrKind::ATTR_TARGET_FEATURE as u8 && !a.ext(at.owner).function.is_extern() {
                 p.fn_union = cf::join(p.fn_union, p.fn_set(i as ModuleId, at.owner));
             }
@@ -1503,8 +1383,6 @@ pub(package) fn check_feature_calls(p: &mut loader::Package, n: usize) {
     }
 }
 
-/// The errors of module `i`'s functions that need CPU features (`check_feature_calls`) into `errs`: the
-/// uses beyond their callers' features, and the functions called from outside the program.
 pub(package) fn feature_errors(p: &loader::Package, i: usize, errs: &mut diag::Errors) {
     let a = p.modules[i].ast.get_ref();
     for k in 0..a.attrs.len() {
@@ -1521,7 +1399,6 @@ pub(package) fn feature_errors(p: &loader::Package, i: usize, errs: &mut diag::E
             AttrKind::ATTR_BENCH,
         ];
         let nsp = a.at_const(a.ext_name(f)).as_data.name.text;
-        // The program entry `main` is called from outside the program.
         let mut outer = p.is_entry(i as ModuleId, f);
         for kd in ks {
             outer = outer || a.attr_of(f, kd) != null;
@@ -1547,13 +1424,6 @@ pub(package) fn feature_errors(p: &loader::Package, i: usize, errs: &mut diag::E
     }
 }
 
-// How use `fc` of module `m` stands: 0 its caller's effective features hold the callee's; 1 it needs
-// `unsafe` (the program checks the features at run time); 2 it is an error even there: features are
-// per build on wasm32, and an extern binding or an `@always_inline` function inlines into its C
-// caller, which then lacks them.
-// Whether call `fc` of module `m` needs `unsafe` on another platform of the build's instruction set: it
-// needs a feature this platform's baseline gives and another's lacks, which neither the build's own
-// features nor its caller's add. A module that platform's builds share keeps the marker.
 fn needed_elsewhere(p: &loader::Package, m: usize, fc: &FeatureCall) bool {
     let base = tgt::baseline(p.build_target, p.arch);
     let mut own = p.features;
@@ -1570,8 +1440,6 @@ fn needed_elsewhere(p: &loader::Package, m: usize, fc: &FeatureCall) bool {
 }
 
 fn feature_use(p: &loader::Package, m: usize, fc: &FeatureCall) u8 {
-    // On wasm32 too a function's own features cover its calls: it is emitted only where the build
-    // has them.
     let have = cf::close(cf::join(p.features, p.fn_features(m as ModuleId, fc.caller)));
     if cf::contains(have, p.fn_features(fc.callee.module, fc.callee.node)) {
         return 0;
@@ -1581,7 +1449,6 @@ fn feature_use(p: &loader::Package, m: usize, fc: &FeatureCall) u8 {
     return pick(!tgt::isa(p.arch).fn_features || inl, 2u8, 1u8);
 }
 
-// Each reported module's `feature_lints`, as lints.
 fn lint_feature_unsafe(p: &mut loader::Package, only_mod: i32, fixes: *mut Vector<diag::LintFix>) {
     for m in 0..p.modules.len() {
         if !p.modules[m].has_ast || !lint_reported(p, m, only_mod) {
@@ -1593,14 +1460,8 @@ fn lint_feature_unsafe(p: &mut loader::Package, only_mod: i32, fixes: *mut Vecto
     }
 }
 
-/// The lints of module `m`'s uses of functions that need CPU features, into `errs`: a dispatch row
-/// whose feature does not imply its function's, and an `unsafe` marker whose only reason is such a call
-/// where no such call needs it, on this platform or another of its instruction set (`feature_use`,
-/// `needed_elsewhere`: "unnecessary 'unsafe'", with the prefix form's removal).
 pub(package) fn feature_lints(p: &loader::Package, m: usize, errs: &mut diag::Errors) {
     let a = p.modules[m].ast.get_ref();
-    // A dispatch row runs its function where the machine has the row's feature: that feature, with the
-    // build's and what they imply, must hold the function's.
     for k in 0..a.feature_rows.len() {
         let fr = *a.feature_rows.at(k);
         let need = p.fn_features(fr.callee.module, fr.callee.node);
@@ -1663,8 +1524,6 @@ pub(package) fn feature_lints(p: &loader::Package, m: usize, errs: &mut diag::Er
     }
 }
 
-// The error of use `sp` of function `m`/`f`, whose features `need` the caller's `have` lacks: `u` from
-// `feature_use`, then `why`.
 fn feature_err(
     p: &loader::Package,
     errs: &mut diag::Errors,
@@ -1721,7 +1580,6 @@ fn feature_err(
     }
 }
 
-// Turn the evaluator lock and every module's interner lock on or off around a parallel stage.
 fn presize_used_bits(p: &mut loader::Package) {
     let nw_bits = (p.tt.deref().get_ref().len() + 63) / 64;
     for i in 0..p.modules.len() {
@@ -1745,9 +1603,6 @@ fn set_stage_locks(p: &mut loader::Package, on: bool) {
     }
 }
 
-// The duplicate-conformance level of a parallel build: independent per module, under the same
-// freeze and lock discipline as the checking jobs. The serial path sweeps in
-// discharge_obligations instead.
 fn dup_conformances_par(p: &mut loader::Package, idx: &Map<tc::ConfKey, u64>) bool {
     let n = p.modules.len();
     set_stage_locks(p, true);
@@ -1784,10 +1639,8 @@ fn dup_conformances_par(p: &mut loader::Package, idx: &Map<tc::ConfKey, u64>) bo
     return ok;
 }
 
-// Dev gate (SC_FACTS_CHECK=1): snapshot every module's semantic-table watermarks right after
-// type checking, then assert (after borrow checking AND after codegen) that no later stage
-// changed a semantic decision table (intern pools excepted) and that the tables freed at their last
-// reader were freed there (see ast::facts). Off without the env var.
+// Dev gate (`SC_FACTS_CHECK=1`): snapshot semantic-table watermarks after typecheck so later
+// stages assert no table mutated (intern-pool growth excepted; see `ast::facts`).
 fn facts_snapshot(p: &loader::Package, out: &mut Vector<facts::FactsWatermark>) {
     if stdlib::getenv("SC_FACTS_CHECK") == null {
         return;
@@ -1797,9 +1650,6 @@ fn facts_snapshot(p: &loader::Package, out: &mut Vector<facts::FactsWatermark>) 
     }
 }
 
-// Compare the snapshot against the live tables; returns the number of changed tables (0 when the
-// snapshot is empty, i.e. the gate is off, or the tables are gone: `syntax_done` checked them there). One
-// strict set at every stage; see ast::facts.
 fn facts_verify(p: &loader::Package, wms: &Vector<facts::FactsWatermark>, stage: str) u32 {
     if wms.len() == 0 || p.syntax_released {
         return 0;
@@ -1818,19 +1668,14 @@ fn facts_verify(p: &loader::Package, wms: &Vector<facts::FactsWatermark>, stage:
     return d;
 }
 
-// Bodies the Core IR gate (SC_CORE_IR) re-verified, over every emission worker of the build.
 static mut CORE_IR_BODIES: u64 = 0;
 
-// The Core IR gate's count of re-verified bodies, so a clean run shows that the gate ran.
 fn core_ir_report() {
     if stdlib::getenv("SC_CORE_IR") != null {
         eprint("core-ir check: {} bodies re-verified\n", unsafe atomic::load_u64(&CORE_IR_BODIES, 0));
     }
 }
 
-// Validation mode (SC_LAYOUT=1): every concrete pool type must satisfy the C layout invariants:
-// power-of-two alignment dividing the size, fields aligned, apart in layout order and inside the
-// parent, and the enum view agreeing with the plain one.
 fn layout_pass(p: &mut loader::Package) {
     if stdlib::getenv("SC_LAYOUT") == null {
         return;
@@ -1854,12 +1699,10 @@ fn layout_pass(p: &mut loader::Package) {
             typed += 1;
             let l = svc.layout(m as ModuleId, ty);
             if !l.ok {
-                // Opaque/zero-length/unlayoutable shapes are legitimate refusals.
                 continue;
             }
             laid += 1;
             let mut ok = l.align != 0 && (l.align & l.align - 1) == 0 && l.size % l.align == 0;
-            // Struct fields: aligned, monotone, inside the parent.
             let y = *a.type_at(ty);
             let mut dm: ModuleId = 0;
             let mut dn = NODE_NONE;
@@ -1874,8 +1717,6 @@ fn layout_pass(p: &mut loader::Package) {
             if dn != NODE_NONE {
                 let da = p.module_ast_const(dm);
                 if da.at_const(dn).kind == NodeKind::NODE_STRUCT && !da.ext_agg(dn).is_union {
-                    // In layout order, which need not be the declared one. Zero-size members share
-                    // offsets and may sit at the very end.
                     let mut ms = Vector::<lay::MemberAt>::new();
                     if svc.struct_members(m as ModuleId, ty, &mut ms) {
                         let mut end: u64 = 0;
@@ -1913,19 +1754,16 @@ fn layout_pass(p: &mut loader::Package) {
     );
 }
 
-/// Rendered bodies, one buffer per translation unit (slot `n` is the shared instance TU), plus the
-/// chunk table in emission order: `chunk_mod[i]` is chunk i's TU (65534 = the instance TU) and
-/// `chunk_off[i] .. chunk_end[i]` its bytes inside that TU's buffer. A TU's chunks are contiguous
-/// and in table order, so its parts are offset ranges of its own buffer: nothing is copied between
-/// rendering and the file write. A seed shard holds module `lo`'s buffer alone (`one`).
+/// Per-TU rendered body buffers (slot `n` = shared instance TU; `chunk_mod == 65534` targets
+/// the instance TU). A seed shard holds only module `lo` via `TuBufs::one`.
 pub(package) struct TuBufs {
     pub(package) bufs: Vector<String>,
     pub(package) chunk_mod: Vector<u64>,
-    pub(package) chunk_own: Vector<ModuleId>, // the chunk's owner module (its prototype header and shard)
+    pub(package) chunk_own: Vector<ModuleId>,
     pub(package) chunk_off: Vector<u64>,
     pub(package) chunk_end: Vector<u64>,
     pub(package) n: usize,
-    pub(package) lo: usize, // the module of bufs[0]
+    pub(package) lo: usize,
 }
 
 extend TuBufs {
@@ -1935,7 +1773,6 @@ extend TuBufs {
         return t;
     }
 
-    /// Module `m`'s TU buffer `buf` alone: a seed shard renders into no other TU.
     pub(package) fn one(m: usize, buf: String) TuBufs {
         let mut t = TuBufs::new(0);
         t.lo = m;
@@ -1950,7 +1787,6 @@ extend TuBufs {
         return m as usize - self.lo;
     }
 
-    /// Append one chunk owned by module `own` to TU `m`'s buffer and record it.
     pub(package) fn add(self: &mut Self, m: u64, own: ModuleId, text: &String) {
         let sl = self.slot(m);
         let off = self.bufs.at(sl).len() as u64;
@@ -1970,9 +1806,6 @@ extend TuBufs {
     }
 }
 
-/// What one emission pass accumulates: TU buffers and chunk table, prototype lines (line k pairs
-/// with chunk k), closure environment structs, the C `main` choice and the counters. The master
-/// holds one; each parallel shard holds its own, merged into the master in module order.
 struct SeedAcc {
     pub(package) ch: TuBufs,
     pub(package) protos: String,
@@ -1997,7 +1830,6 @@ extend SeedAcc {
         return SeedAcc { ch: ch };
     }
 
-    /// Move environment structs `a..b` of `o` to the end of this pass's.
     fn take_envs(self: &mut Self, o: &mut SeedAcc, a: usize, b: usize) {
         for k in a..b {
             self.env_names.push(o.env_names[k]);
@@ -2006,8 +1838,6 @@ extend SeedAcc {
         }
     }
 
-    /// Append chunk `text` of TU `key` owned by `own`, with its prototype line; `rec` journals it
-    /// in `evs` for the per-TU cache.
     fn chunk(self: &mut Self, key: u64, own: ModuleId, text: &String, rec: bool, evs: &mut Vector<mbe::RecEv>) {
         cbe::proto_of(text.as_str(), &mut self.protos);
         self.ch.add(key, own, text);
@@ -2019,9 +1849,6 @@ extend SeedAcc {
         }
     }
 
-    /// Take seed shard `o`'s output for module `m`: its buffer becomes TU m's (its offsets are
-    /// already module-relative; a module is either replayed or shard-emitted, never both), and its
-    /// chunks, prototypes, environments, `main` and counters join this pass's.
     fn absorb_seed(self: &mut Self, o: &mut SeedAcc, m: usize) {
         assert(self.ch.bufs.at(m).len() == 0);
         for k in 0..o.ch.chunk_mod.len() {
@@ -2045,88 +1872,55 @@ extend SeedAcc {
     }
 }
 
-/// One assembled new-backend emission. TU texts carry NO include lines; the writer prepends the
-/// layout-relative include of the forward header. `skips` MUST be zero for the output to be
-/// complete (every count is an emission the backend refused).
+/// Assembled emission output for C and native builds; `skips` must be zero for a complete build.
 pub(package) struct CemitOut {
-    /// The forward header (runtime and extern-block includes, declarations shared by every TU).
     pub(package) fwd_h: String,
-    /// The definition headers (text, file stem under `__sc_t/`, owner module) and, per module,
-    /// its prototype header (empty when it has none).
     pub(package) defs_h: Vector<String>,
     pub(package) defs_stem: Vector<String>,
     pub(package) defs_own: Vector<ModuleId>,
     pub(package) protos_h: Vector<String>,
-    /// Per module: the TU's include prefix, body buffer, chunk indexes, one head per shard
-    /// (static closure prototypes; shard 0 also carries the asserts), and the tail of shard 0
-    /// (the C `main` wrapper). A module with no shards emits no TU.
     pub(package) tu_incs: Vector<String>,
     pub(package) tus: Vector<String>,
     pub(package) tu_chunks: Vector<Vector<u32>>,
     pub(package) tu_heads: Vector<Vector<String>>,
     pub(package) tu_tail: Vector<String>,
-    /// Per module: U_TU when its unit holds anything, U_INST when its instance unit does.
     pub(package) unit: Vector<u8>,
-    /// The chunk table: bounds in the owning buffer and the shard each chunk landed in.
     pub(package) ck_off: Vector<u32>,
     pub(package) ck_end: Vector<u32>,
     pub(package) ck_shard: Vector<u8>,
-    /// The instance buffer and, per owner module, its instance shards shaped like a TU (head 0
-    /// carries the owner's data definitions).
     pub(package) inst_c: String,
     pub(package) inst_incs: Vector<String>,
-    /// Per module: its TU, or its instance unit, includes a scoped extern header, directly or through
-    /// a definition header (`cemit_extern_includes`), or belongs to wasm's C library
-    /// (`loader::Package::is_libc`): the unit compiles alone (`pack_plan`).
     pub(package) tu_x: Vector<bool>,
     pub(package) inst_x: Vector<bool>,
-    /// The registry TU includes a scoped extern header: it compiles alone too (`pack_plan`).
     pub(package) reg_x: bool,
     pub(package) inst_chunks: Vector<Vector<u32>>,
     pub(package) inst_heads: Vector<Vector<String>>,
-    /// The registry TU (ZST sentinels, reflection registry) and its sorted root symbols.
     pub(package) registry_c: String,
     pub(package) reg_inputs: String,
-    /// The alignments of the ZST sentinels the registry defines, ascending.
     pub(package) zst: Vector<u64>,
     pub(package) have_main: bool,
     pub(package) main_mod: u64,
     pub(package) main_argv: bool,
     pub(package) skips: u64,
-    /// An instance folded an array length out of range: the located errors are reported, and the
-    /// refusals of the bodies that hold the length are their consequence.
     pub(package) len_faults: bool,
-    /// The refused bodies behind `skips` that carry a source location.
     pub(package) refused: Vector<cbe::Refusal>,
-    pub(package) edges: Vector<u64>, // (spelling TU << 32 | owner module): cross-TU symbol references
-    /// Next per-TU cache image + its path ("" = caching off): run_package persists it only after a
-    /// fully successful emission, so a failed build never publishes sections it did not finish.
-    pub(package) tuc_ok: bool, // whether the image's temporary file holds it in full (`tuc::image_begin`)
+    pub(package) edges: Vector<u64>,
+    pub(package) tuc_ok: bool,
     pub(package) tuc_path: String,
-    /// The emission cache's module keys and hits (empty when it is off), for the native objects' reuse.
     pub(package) tuc_keys: Vector<u64>,
     pub(package) tuc_hit: Vector<bool>,
-    /// The record of the objects an earlier build left (`nat_record`; empty unless `nat_trust` read it).
     pub(package) nat_rec: Map<String, u64>,
-    /// Merged emission counters (SC_CEMIT_STATS); the write stage adds publication and reports.
     pub(package) pr: prb::Probe,
-    /// The LIR of every body of a native build (`cbe::native_on`), for the write stage's objects.
     pub(package) lir: Option<Box<lw::Lower>>,
-    /// From the lowering to `lir_stage`: the per-TU cache state and the held records `nat_trust` read.
     pub(package) tuc: Option<tuc::Tuc>,
     pub(package) held: Vector<Option<lhold::Rec>>,
-    /// Per module, whether it holds module-level assembly and the text the platform filter kept
-    /// (`module_has_asm`, `module_asm`), for the stages after the syntax goes (`syntax_done`).
     pub(package) asm_has: Vector<bool>,
     pub(package) asm_text: Vector<String>,
-    /// `--emit-c`: the object of the checked constant-time bodies (`ct_object`), empty for none.
     pub(package) ct_obj: Vector<u8>,
-    /// Whether any module declares a `@constant_time` function (captured before `release_syntax`).
     pub(package) has_ct: bool,
 }
 
 extend CemitOut {
-    /// Empty output buffers for a package of `n` modules.
     pub(package) fn new(n: usize) CemitOut {
         let mut o = CemitOut { pr: prb::Probe::new(false, false), lir: None, tuc: None };
         o.protos_h.resize_default(n);
@@ -2145,10 +1939,6 @@ extend CemitOut {
     }
 }
 
-// Whether `b`'s emitted C can reference a `static` C helper (`__tls`, `__sc_si_*`, `__sc_lane`,
-// `__sc_bounds_vec`, `__sc_mem_oob`, `__sc_panic_lane`, `__sc_qnan_*`, `__sc_str_eq`,
-// `__sc_assert_*`, `__dyn_free`, `__sc_blk_*`): C11 6.7.4p3 forbids an external-linkage `inline`
-// definition from referencing an identifier with internal linkage (`-Wstatic-in-inline`).
 fn body_uses_static_c(p: &loader::Package, b: &irc::CoreBody) bool {
     let ma = p.module_ast_const(b.module);
     for i in 0..b.locals_len() {
@@ -2202,9 +1992,6 @@ fn body_uses_static_c(p: &loader::Package, b: &irc::CoreBody) bool {
     return false;
 }
 
-// The C attribute prefix of fn `nid` (`inline __attribute__((always_inline)) ` etc.), mirroring
-// the established emitter: naked (+noinline), inline/always_inline/noinline, cold (+noinline unless
-// spelled), used/unused, section("name").
 fn cemit_fn_attrs(
     p: &loader::Package,
     m: ModuleId,
@@ -2240,16 +2027,10 @@ fn cemit_fn_attrs(
         } else if kd == AttrKind::ATTR_UNUSED as u8 {
             unused = true;
         } else if kd == AttrKind::ATTR_UNSAFE as u8 && (a.attrs.at(k).arg & UNSAFE_LINK_SECTION) != 0 {
-            // Kept: link-time optimization would otherwise inline or drop it, and its section with it.
             sec = a.attrs.at(k).str_span;
             used = true;
         }
     }
-    // C11 6.7.4p3 forbids an external-linkage `inline` definition from referencing a `static`
-    // identifier (such as a thread-local's `static __tls()`, SIMD `static inline __sc_si_*`,
-    // `__sc_str_eq`, `__sc_assert_*`, `__dyn_free`, or `__sc_blk_*`); GCC also rejects
-    // `always_inline` without `inline`. Drop both in C when the body can reference one (LIR still
-    // honors them).
     if (inl || always) && body_uses_static_c(p, b) {
         inl = false;
         always = false;
@@ -2274,7 +2055,6 @@ fn cemit_fn_attrs(
         if g.len() != 0 {
             g.push_str(", ");
         }
-        // Kept out of line unless it says how: `always_inline` with `noinline` is an error in gcc.
         if noinl || always {
             g.push_str("cold");
         } else {
@@ -2301,7 +2081,6 @@ fn cemit_fn_attrs(
         g.push_str(p.modules.at(m as usize).source.as_str().slice(sec.start as usize, sec.end as usize));
         g.push_str("\")");
     }
-    // The features the function states beyond the build's: the C compiler's `target` attribute.
     let mut ta = String::new();
     cf::push_target_attr(fs, p.features, p.build_target, &mut ta);
     if ta.len() != 0 {
@@ -2317,8 +2096,6 @@ fn cemit_fn_attrs(
     }
 }
 
-// A short display name for the instantiation note: decl names for aggregates (an instance's with
-// its arguments), the mangled spelling for builtins, "?" when unrenderable.
 fn cemit_ty_disp(p: &loader::Package, m: ModuleId, t: TypeId, out: &mut String) {
     let a = p.module_ast_const(m);
     let y = *a.type_at(t);
@@ -2349,7 +2126,6 @@ fn cemit_ty_disp(p: &loader::Package, m: ModuleId, t: TypeId, out: &mut String) 
     };
     let ns = da.at_const(nm).as_data.name.text;
     out.push_str(p.modules[dm as usize].source.as_str().slice(ns.start as usize, ns.end as usize));
-    // The arguments are types of `a`; a type nests a finite depth.
     for i in 0..it.n {
         out.push_str(pick(i == 0, "<", ", "));
         cemit_ty_disp(p, m, it.args[i as usize], out);
@@ -2359,9 +2135,6 @@ fn cemit_ty_disp(p: &loader::Package, m: ModuleId, t: TypeId, out: &mut String) 
     }
 }
 
-// The note naming an instance's bindings, `in the instantiation where T = f32, N = 4`: the `np`
-// parameters `prm` of module `pmod` bound to `(ams, ats)`. A method also binds its type's parameters
-// under the extend's names: each name prints once.
 fn inst_where(
     p: &loader::Package,
     pmod: ModuleId,
@@ -2376,7 +2149,6 @@ fn inst_where(
     let mut names = Array::<u64, 8> {};
     let mut nn: usize = 0;
     for k in 0..np {
-        // An interface node stands for the interface's `Self`.
         let pn = pa.at_const(prm[k as usize]);
         let gn = if pn.kind == NodeKind::NODE_GENERIC_PARAM {
             let gs = pa.at_const(pa.ext_name(prm[k as usize])).as_data.name.text;
@@ -2403,9 +2175,6 @@ fn inst_where(
     return tn;
 }
 
-// The program error the per-instance re-lowering `lw` of `d` under `subs` found (`Lowerer::user_err`:
-// an index list that does not evaluate or names a lane past its operands for these arguments),
-// reported at its node with the instance's bindings.
 fn cemit_inst_error(p: &mut loader::Package, d: DefId, subs: &Vector<mbe::MSub>, lw: &irl::Lowerer) {
     if lw.user_err == NODE_NONE {
         return;
@@ -2432,10 +2201,6 @@ fn cemit_inst_error(p: &mut loader::Package, d: DefId, subs: &Vector<mbe::MSub>,
     p.ok = false;
 }
 
-// Per-instantiation static_asserts inside a demanded generic body: evaluate each under the
-// demand's substitution; false fails the build, naming every binding. `mg` (null when `subs` is
-// flat and concrete) grounds an emission demand's chain. `seen`: the caller's keys `dk` of the
-// instances checked; the interpreter's `sa_done` keeps them across callers by the evaluation's inputs.
 fn cemit_inst_asserts(
     p: &mut loader::Package,
     mg: *mut mbe::Mangler,
@@ -2453,8 +2218,6 @@ fn cemit_inst_asserts(
         return;
     }
     let cev = unsafe &mut *(p.cir as *mut iri::Interp);
-    // One static_assert scan per module, not per demand: generic bodies are demanded thousands of
-    // times and the node array is large, while asserts are rare.
     let ia = &mut cev.sa_list;
     let ia_built = &mut cev.sa_built;
     if ia_built.len() == 0 {
@@ -2486,9 +2249,6 @@ fn cemit_inst_asserts(
         seen.insert(dk, 1);
         return;
     }
-    // The instance's own bindings: the innermost entry of each of its parameters. A demand from a
-    // generic body lists the caller's frames first, and its entries may name them: `mg` grounds
-    // each through the frames below its group (`MSub.lim`).
     let pmod = d_def.module;
     let mut prm = Array::<NodeId, 8> {};
     let mut ams = Array::<ModuleId, 8> {};
@@ -2528,7 +2288,6 @@ fn cemit_inst_asserts(
             mgr.push_msub(*saved.at(k));
         }
     }
-    // The evaluation's inputs: an instance another caller checked with the same ones is done.
     let mut ek = skey_mix(0, d_def.module as u64 << 32 | d_def.node as u64);
     for k in 0..np as usize {
         ek = skey_mix(skey_mix(ek, prm[k]), ams[k] as u64 << 32 | ats[k] as u64);
@@ -2581,9 +2340,6 @@ fn cemit_inst_asserts(
     }
 }
 
-// The static_asserts of the generic-function instances the checker's concrete calls queued
-// (`Interp::inst_asserts`), evaluated while the kept bodies are readable: a false one fails the
-// build, naming the instance. Instances only emission discovers are checked there.
 fn flush_inst_asserts(p: &mut loader::Package) {
     if p.cir == null {
         return;
@@ -2608,11 +2364,6 @@ fn flush_inst_asserts(p: &mut loader::Package) {
     }
 }
 
-// The static_asserts of every demanded instance of a generic function or method the instance graph
-// found, evaluated while the body syntax is live: the checker queues only its concrete calls
-// (`flush_inst_asserts`), not the instances other generic bodies reach. A failure stops the
-// emission-time check (`cemit_inst_asserts`) from reporting it again.
-// Returns the number of instances checked.
 fn graph_inst_asserts(p: &mut loader::Package, g: &mut ig::InstGraph) u64 {
     let cev = p.cir as *mut iri::Interp;
     if cev == null {
@@ -2646,8 +2397,6 @@ fn graph_inst_asserts(p: &mut loader::Package, g: &mut ig::InstGraph) u64 {
     return n;
 }
 
-// The FNV of every `struct <name> {` spelling in `text`: layout asserts probe once per aggregate
-// per module, so definition membership must be a set lookup, not a header-wide substring scan.
 fn struct_def_names(text: str, out: &mut Set<u64>) {
     let n = text.len();
     let mut i: usize = 0;
@@ -2677,12 +2426,9 @@ const fn struct_def_hit(defined: &Set<u64>, nm: str) bool {
     return defined.contains(&fnv(nm));
 }
 
-// Every module's instance records by the module that declares the generic: a module checks the
-// layout of its instances whichever module's code named them (`cemit_layout_asserts`). A record a
-// module holds under a provisional id names that module's pool: only the module itself reads it.
 struct InstRecs {
-    pub(package) off: Vector<u32>, // per declaring module + 1: its range of `rec`
-    pub(package) rec: Vector<u64>, // recording module << 32 | record index
+    pub(package) off: Vector<u32>,
+    pub(package) rec: Vector<u64>,
 }
 
 fn inst_recs(p: &loader::Package) InstRecs {
@@ -2718,11 +2464,6 @@ fn inst_recs(p: &loader::Package) InstRecs {
     return r;
 }
 
-// Layout-model verification asserts for module `m`: sizeof/_Alignof of every concrete aggregate
-// checked against the layout service, so the C compiler proves the model on every target. An
-// emitted aggregate's check goes to its definition header (`lay`, indexed like `ds`), so a unit
-// checks what it includes and a new type changes no unit; an extern enum's goes to `out`, the
-// module's first shard. `header_type_checks` checks a header struct or union with its fields.
 fn cemit_layout_asserts(
     p: &mut loader::Package,
     cem: &mut cbe::CEmit,
@@ -2760,7 +2501,6 @@ fn cemit_layout_asserts(
                 continue;
             }
             if nk == NodeKind::NODE_ENUM && !a.enum_has_payload(nid) {
-                // Tagless enums have no modelled layout claim.
                 continue;
             }
             decls.push(nid);
@@ -2790,7 +2530,6 @@ fn cemit_layout_asserts(
             }
         }
         if !is_ext {
-            // Demand-driven emission: only aggregates the plan DEFINED can be sized.
             if !struct_def_hit(defined, &nm) {
                 continue;
             }
@@ -2803,8 +2542,6 @@ fn cemit_layout_asserts(
         }
     }
     {
-        // The module's instances in type-id order (the package identity), not in the order checks
-        // first touched them: that order follows the item schedule.
         let r0 = recs.off[m as usize] as usize;
         let r1 = recs.off[m as usize + 1] as usize;
         let mut tids = Vector::<TypeId>::with_capacity(r1 - r0);
@@ -2840,7 +2577,6 @@ fn cemit_layout_asserts(
     svc.free();
 }
 
-// One layout-model check: C type `nm` must have the modelled size and alignment.
 fn push_layout_assert(out: &mut String, nm: str, size: u64, align: u64) {
     out.push_str("_Static_assert(sizeof(");
     out.push_str(nm);
@@ -2855,13 +2591,10 @@ fn push_layout_assert(out: &mut String, nm: str, size: u64, align: u64) {
     out.push_str("\");\n");
 }
 
-// Whether template `b` re-lowers per instance (an unexpanded reflection binder, or a vector index list
-// over a parameter) or per zero-size signature: no instance emits its shared lowering.
 const fn relowered(b: &irc::CoreBody) bool {
     return b.has_reflect || b.has_lists || b.has_zst_cond;
 }
 
-// Tally a template: a generic body whose shared lowering must re-lower (`relowered`).
 fn count_template(b: &irc::CoreBody, pr: &mut prb::Probe) {
     if b.has_reflect || b.has_lists {
         pr.count(prb::C_TPL_REFLECT, 1);
@@ -2870,12 +2603,6 @@ fn count_template(b: &irc::CoreBody, pr: &mut prb::Probe) {
     }
 }
 
-// The re-lowering census (SC_CEMIT_STATS), after the instance drain: per marked template, the
-// distinct instances emitted from it, the re-lowerings `lws` retains, how many of those repeat an
-// earlier re-lowering's printed IR, and the bytes they hold. A base slot is the one `lw_cache`
-// names under the declaration; every other slot with the same owner is a re-lowering of it. One
-// worker retains every re-lowering; the parallel frontier drops a slice's reflection
-// re-lowerings with the slice, so those are absent from a many-worker census.
 fn cemit_relower_census(
     p: &loader::Package,
     cem: &cbe::CEmit,
@@ -2885,9 +2612,9 @@ fn cemit_relower_census(
     pr: &mut prb::Probe,
 ) {
     let n = lws.len();
-    let mut base = Vector::<u64>::new(); // per slot: its template's base slot
-    let mut hashes = Vector::<u64>::new(); // per re-lowered slot: the printed body's hash
-    let mut nrel = Vector::<u64>::new(); // per base slot: re-lowerings, identical ones, bytes, instances
+    let mut base = Vector::<u64>::new();
+    let mut hashes = Vector::<u64>::new();
+    let mut nrel = Vector::<u64>::new();
     let mut nsame = Vector::<u64>::new();
     let mut nbytes = Vector::<u64>::new();
     let mut ninst = Vector::<u64>::new();
@@ -2926,7 +2653,6 @@ fn cemit_relower_census(
         }
         nbytes.set(b as usize, nbytes[b as usize] + lws.at(i).retained_bytes());
     }
-    // Instances: the distinct symbols that emitted from each template.
     let mut seen = Set::<u64>::new();
     for di in 0..cem.demand.len() {
         let ds = cem.demand.at(di).sym.as_str();
@@ -2998,17 +2724,11 @@ fn cemit_relower_census(
     }
 }
 
-// `__sc_simd_lvl()`, which the dispatch prologues read (`CEmit::dispatch_prologue`): the highest level
-// k (1-based) of `simd_levels` whose features the CPU detector reports (`sc_cpu_words`, which
-// `SC_CPU_OFF` masks), else 0, read once per TU. Only for a program with vector code and a level that
-// plans it differently: the loader links the detector for it.
 fn simd_level_fn(p: &loader::Package, out: &mut String) {
     if p.simd_levels.len() == 0 || !p.names_vectors() || !p.levels_plan_vectors() {
         return;
     }
     out.push_str("void sc_cpu_words(uint64_t __out[2]);\n");
-    // `SC_SIMD_LEVEL=<k>` (a test switch) sets the level: a host whose detector hides features it
-    // runs (an emulator) runs the copies, and any host the bodies without them.
     out.format_into(
         "static __attribute__((noinline, cold, unused)) unsigned __sc_simd_lvl_init(void) {{\n  const char *__e = getenv(\"SC_SIMD_LEVEL\");\n  if (__e != 0 && *__e >= '0' && *__e <= '9') {{\n    unsigned __k = (unsigned)(*__e - '0');\n    return __k < {} ? __k : {};\n  }}\n  uint64_t __w[2];\n  sc_cpu_words(__w);\n",
         p.simd_levels.len(),
@@ -3033,7 +2753,6 @@ fn simd_level_fn(p: &loader::Package, out: &mut String) {
     );
 }
 
-// The features demand `d`'s body emits under: a feature clone's set, else its function's.
 fn demand_set(p: &loader::Package, d: &cbe::Demand) cf::CpuFeatureSet {
     if !cf::is_empty(d.fs) {
         return d.fs;
@@ -3041,10 +2760,6 @@ fn demand_set(p: &loader::Package, d: &cbe::Demand) cf::CpuFeatureSet {
     return p.fn_set(d.def.module, d.def.node);
 }
 
-// Take the graph's cached lowering of `(m, nid)` into `lw_out` (the graph lowered every body it
-// walked exactly once), lowering in place only when the cache has no live entry. A taken slot is
-// removed, so a second taker (a generic body the seed loop lowered and skipped) re-lowers.
-// `closure` selects a closure body (`nid` is the closure node) over a function body.
 fn cemit_take_body(
     g: &mut ig::InstGraph,
     p: *const loader::Package,
@@ -3066,7 +2781,6 @@ fn cemit_take_body(
         pr.stop(prb::P_ACQUIRE, am);
         return true;
     }
-    // A feature clone's body, its kept lowering taken by its own emission: the inline store's copy.
     if !closure {
         let pk = unsafe &*p;
         if pk.inl_store != null {
@@ -3090,15 +2804,6 @@ fn cemit_take_body(
     return ok;
 }
 
-// The roots of the functions a program uses (`InstGraph::reach`): into `fns`, every concrete function
-// called from outside the emitted C: the program entry, the runtime (the C runtime calls it), a test
-// build's test items, a library build's exported functions, every function of the project's package
-// when the build has no entry and no tests (a translation without a program: its functions are its
-// interface), and each function C code, the linker or a
-// section walk finds by its symbol or its section (`@export`, `@used`, a link section), and the methods
-// the emitter's fixed text calls: `Global`'s `alloc` and `dealloc` (closure environments, boxed `dyn`
-// values) and `str::from_cstr` (the C `main` wrapper); and every constant or static the emitter defines
-// whatever names it.
 fn reach_roots(p: &loader::Package, g: &ig::InstGraph, live: *const bool, testing: bool, fns: &mut Vector<DefId>) {
     let mut entry = testing || p.lib_build;
     for m in 0..p.modules.len() {
@@ -3128,7 +2833,6 @@ fn reach_roots(p: &loader::Package, g: &ig::InstGraph, live: *const bool, testin
                     fns.push(DefId { module: m as ModuleId, node: nid });
                 }
             } else if n.kind == NodeKind::NODE_CONST {
-                // A constant or static the emitter defines whatever names it (`stat_item`'s roots).
                 if !n.as_const_def().is_extern && reach_root(p, a, m as ModuleId, nid, false, false) {
                     fns.push(DefId { module: m as ModuleId, node: nid });
                 }
@@ -3166,10 +2870,7 @@ fn reach_roots(p: &loader::Package, g: &ig::InstGraph, live: *const bool, testin
     }
 }
 
-// Whether function or constant `nid` of module `m` (tree `a`) is a reachability root (`reach_roots`);
-// `api`: it is a library build's exported function.
 fn reach_root(p: &loader::Package, a: &Ast, m: ModuleId, nid: NodeId, testing: bool, api: bool) bool {
-    // Ghost code (a spec function, a lemma) is never emitted.
     if a.at_const(nid).kind == NodeKind::NODE_FUNCTION && a.ext(nid).function.is_ghost() {
         return false;
     }
@@ -3182,8 +2883,6 @@ fn reach_root(p: &loader::Package, a: &Ast, m: ModuleId, nid: NodeId, testing: b
     ) {
         return true;
     }
-    // A `@constant_time` function is lowered and checked though nothing calls it (`lir::ct`); a generic one
-    // is checked at each instance.
     if a.at_const(nid).kind == NodeKind::NODE_FUNCTION && a.ext(nid).function.generics.len == 0 && a.attr_of(
         nid,
         AttrKind::ATTR_CONSTANT_TIME,
@@ -3195,15 +2894,11 @@ fn reach_root(p: &loader::Package, a: &Ast, m: ModuleId, nid: NodeId, testing: b
     ) & UNSAFE_LINK_SECTION) != 0;
 }
 
-// Replay one cached module: pool interns first (verified id by id), then the journaled events
-// through the emitter's live dedup gates. 0 = replayed, 1 = clean reject (nothing landed; emit
-// live and re-record), 2 = dirty reject (side effects landed; void the section, skip recording).
 fn cemit_tuc_replay(p: &mut loader::Package, cem: &mut cbe::CEmit, m: usize, t: &tuc::Tuc, acc: &mut SeedAcc) i32 {
     let mut rd = t.open(m);
     let mut tab = Vector::<tuc::TtEnt>::new();
     let mut dn = Vector::<NodeId>::new();
     if !rd.read_table(p, t, &mut tab, &mut dn) {
-        // Nothing mutated yet: emit live and re-record.
         return 1;
     }
     let mut idc = Map::<u64, u64>::new();
@@ -3253,9 +2948,6 @@ fn cemit_tuc_replay(p: &mut loader::Package, cem: &mut cbe::CEmit, m: usize, t: 
     return 0;
 }
 
-// One module's seed emission: candidates, bodies, free-glue wrappers, and the transitive closure
-// worklist, shared by the serial loop (tuc journaling hooks stay live through mg.rec_on) and
-// the parallel frontier (per-task CEmit shards; rec_on stays false there).
 fn cemit_seed_module(
     p: &mut loader::Package,
     cem: &mut cbe::CEmit,
@@ -3288,8 +2980,6 @@ fn cemit_seed_module(
     }
     for i in 0..cands.len() {
         let nid = cands[i];
-        // The seed pass emits the functions the reachability walk predicts (`fn_pred`); a function
-        // only the emitted text names comes later (`fn_ref`, the demand drain).
         if cem.mg.fn_pred != null && !unsafe (*cem.mg.fn_pred).contains(&(m as u64 << 32 | nid as u64)) {
             continue;
         }
@@ -3297,11 +2987,6 @@ fn cemit_seed_module(
     }
 }
 
-// Whether `cemit_seed_fn` lowers function `nid` of module `m` (and emits it unless the body is
-// generic). Not an extern or bodyless function; not a vector-backend entry (its definition is its definition header,
-// `cemit_simd_entries`) nor, on wasm32, a function needing features the build lacks (no call reaches
-// it, and its body may name them); not a test item outside --test; not a generic extend's member
-// (its instances are demand-emitted).
 fn seed_emits(p: &loader::Package, cem: &mut cbe::CEmit, m: ModuleId, nid: NodeId, testing: bool) bool {
     let a = p.module_ast_const(m);
     let n = a.at_const(nid);
@@ -3319,9 +3004,6 @@ fn seed_emits(p: &loader::Package, cem: &mut cbe::CEmit, m: ModuleId, nid: NodeI
     return (testing || !is_test_item(a, nid)) && !cem.mg.in_generic_extend(m, nid);
 }
 
-// Emit concrete function `nid` of module `m` (a top-level function or a method of a non-generic
-// extend) as chunks of `m`'s TU, with its closures; a function the build does not emit (extern,
-// bodyless, a vector-backend entry, a test item outside --test, a generic extend's member) adds nothing.
 fn cemit_seed_fn(
     p: &mut loader::Package,
     cem: &mut cbe::CEmit,
@@ -3343,15 +3025,12 @@ fn cemit_seed_fn(
     if !cemit_take_body(g, p, m as ModuleId, nid, false, &mut lw, &mut dow.pr) {
         return;
     }
-    // A function of the seed set (`fn_pred`) is of its module's own items, which a cached emission holds
-    // (the set keys it); one only an emitted text names is added by this build's demand.
     let own = cem.mg.fn_pred == null || unsafe (*cem.mg.fn_pred).contains(&(m as u64 << 32 | nid as u64));
     if lw.body.is_generic {
         return;
     }
     dow.apply_drops(&mut lw);
     if !dow.inl.off && inl::holds_vector(&lw.body, p) {
-        // A call a splice brought through an interface binds and inlines too.
         let mut sites = Vector::<BoundSite>::new();
         bind_calls(cem, dow, &mut lw, &mut sites, false);
     }
@@ -3364,14 +3043,12 @@ fn cemit_seed_fn(
         return;
     }
     if sym.as_str() == "assert" || sym.as_str() == "assert_eq" || sym.as_str() == "assert_ne" || sym.as_str() == "assert_no_alloc" || sym.as_str() == "assert_allocs" {
-        // Desugared builtins; the C names collide with <assert.h>'s macro.
         return;
     }
     cem.out.clear();
     let is_main = sym.as_str() == "main";
     if is_main {
         sym.truncate(0);
-        // The argv wrapper below owns the C `main`.
         sym.push_str("__sc_user_main");
     }
     let mut gfs = Vector::<String>::new();
@@ -3402,10 +3079,8 @@ fn cemit_seed_fn(
         acc.chunk(m as u64, m as ModuleId, &cem.out, cem.mg.rec_on, &mut cem.mg.rec);
         cem.lir_claim(m as u32, "a function", own);
         if is_glue {
-            // The public wrapper: its C where C renders, then its LIR.
             let mut wok = true;
             if cem.spells(m as ModuleId) {
-                // The sig is the __fb sig without the suffix.
                 let mut wr = String::new();
                 let bs9 = cem.out.as_str();
                 let mut le = 0 as usize;
@@ -3419,8 +3094,6 @@ fn cemit_seed_fn(
                 }
                 wr.push_str(sig.slice(0, cut));
                 wr.push_str(sig.slice(cut + 4, sig.len()));
-                // The receiver is the first argument (locals are return-slots then args): ask the
-                // emitter for its C spelling; it may preserve the source name (`self`) over `_N`.
                 let mut selfp = String::new();
                 cem.lspell(lw.body.returns, &mut selfp);
                 wr.push_str("\n  ");
@@ -3441,7 +3114,6 @@ fn cemit_seed_fn(
                         wr.push_str("  ");
                         wr.push_string(&fe9);
                         if cem.mg.is_zst(frm9, frt9) {
-                            // The field has no C member: its destructor runs on the sentinel.
                             wr.push_str("(");
                             let mut zr9 = String::new();
                             let _ = cem.zst_sentinel_ref(frm9, frt9, &mut zr9);
@@ -3493,10 +3165,6 @@ fn cemit_seed_fn(
     }
 }
 
-// Emit the closures `roots` of one emitted body, then the closures nested in them, in queue order.
-// Each closure is lowered once (`cl_cache` maps it to its slot in `clws`), lands in `ch` under chunk
-// key `key`, and puts its environment struct, if any, in the env vectors. `rec` journals both
-// for the per-TU cache; `own` claims their LIR as the module's own items (`Lower::claim`).
 fn cemit_closure_queue(
     p: &mut loader::Package,
     cem: &mut cbe::CEmit,
@@ -3560,8 +3228,6 @@ fn cemit_closure_queue(
     }
 }
 
-// One queued closure: spell its symbol into `csym`, queue the closures nested in its lowering `clp`
-// (null: it did not lower), and emit it into `cem.out`, its environment struct into `envs`.
 fn cemit_queued_closure(
     cem: &mut cbe::CEmit,
     m: ModuleId,
@@ -3585,25 +3251,19 @@ fn cemit_queued_closure(
 
 struct SeedShard {
     pub(package) cem: cbe::CEmit,
-    // Seed shards: module m's chunks in m's own buffer. Drain shards: this slice's instance-TU
-    // chunks, in the one buffer of a TuBufs::new(0).
     pub(package) acc: SeedAcc,
     pub(package) used: bool,
-    // Drain-slice state: one shard per SLICE of a wave in the parallel instance frontier;
-    // per-demand capture marks let the merge replay each demand's claims at its exact queue slot.
     pub(package) dmarks: Vector<CapMark>,
-    pub(package) douts: Vector<u8>, // per demand: 0 = emitted, 1 = lowering-path skip, 2 = emit failure, 3 = emitted with a program error the merge reports
+    pub(package) douts: Vector<u8>,
     pub(package) derrs: Vector<str<'static>>,
-    pub(package) dvix: Vector<u64>, // per demand: index into dvars (0xFF.. = none)
-    pub(package) dvkeys: Vector<u64>, // per dvars entry: the zst-signature cache key
+    pub(package) dvix: Vector<u64>,
+    pub(package) dvkeys: Vector<u64>,
     pub(package) dvars: Vector<irl::Lowerer>,
-    pub(package) dclo_keys: Vector<u64>, // closure lowerings this slice produced on a shared-cache miss
+    pub(package) dclo_keys: Vector<u64>,
     pub(package) dclo: Vector<irl::Lowerer>,
-    pub(package) deps: Vector<u64>, // seed shards: the functions its bodies call (`DropCtx.deps`)
+    pub(package) deps: Vector<u64>,
 }
 
-// Counts of a drain shard's capture rows and sink sizes at one demand boundary; every row carries
-// its absolute text end, so counts alone define a replayable range.
 struct CapMark {
     pub(package) env: u32,
     pub(package) stat: u32,
@@ -3635,8 +3295,6 @@ const fn cap_zero() CapMark {
 }
 
 extend SeedShard {
-    /// A shard of `proto`'s emission rendering into `ch`. A `used` one collects demands, skips the environments and
-    /// extern-backed keys the master already has, and marks symbol uses as context `ctx`.
     fn new(
         proto: &cbe::CEmit,
         ch: TuBufs,
@@ -3656,7 +3314,6 @@ extend SeedShard {
         if used {
             sh.cem.collect_demand = true;
             sh.cem.mg.agg_on = true;
-            // A shard of a prepared master reads its frozen `env_skip` and `ext_backed` directly.
             if !sh.cem.shares() {
                 sh.cem.env_skip.reserve(env_defined.len());
                 for ei in 0..env_defined.len() {
@@ -3751,9 +3408,6 @@ fn cemit_seed_job_w(raw: *mut void, j: u32, wid: usize) {
     prt::preempt_mask_exit();
 }
 
-// Lower `lw`'s definition `node` again under the instantiation `subs` (a reflection binder or a
-// ZST-conditional body lowers per instance), drops applied on success; timed as probe phase `ph`
-// and counted as `ct` in `dow.pr`.
 fn relower(lw: &mut irl::Lowerer, node: NodeId, subs: &Vector<mbe::MSub>, dow: &mut DropCtx, ph: usize, ct: usize) bool {
     for i in 0..subs.len() {
         let sb = *subs.at(i);
@@ -3769,12 +3423,6 @@ fn relower(lw: &mut irl::Lowerer, node: NodeId, subs: &Vector<mbe::MSub>, dow: &
     return ok;
 }
 
-// The bound variant of instance body `base` under `subs`: when a call of an interface method through a
-// type parameter dispatches, for this instance, to a conformance method the inliner keeps
-// (`CEmit::bound_target`), the body grounded for the instance (`inl::ground_body`) calls that method
-// directly and inlines it, for up to `inl::MAX_DEPTH` rounds of the calls the splices bring (`bind_calls`;
-// in scalar code only the methods whose result the instance fixes, `G::len()` of `Vec<T, 3>`: a
-// constant of the instance). None when no call qualifies or the body does not ground.
 fn bound_variant(cem: &mut cbe::CEmit, dow: &mut DropCtx, base: &irl::Lowerer, subs: &Vector<mbe::MSub>) Option<
     irl::Lowerer
 > {
@@ -3801,7 +3449,6 @@ fn bound_variant_in(cem: &mut cbe::CEmit, dow: &mut DropCtx, base: &irl::Lowerer
         return None;
     }
     let m = base.body.module;
-    // Innermost first: the first binding of a parameter wins.
     let mut binds = Vector::<inl::GBind>::new();
     let mut i = subs.len();
     while i > 0 {
@@ -3823,13 +3470,6 @@ fn bound_variant_in(cem: &mut cbe::CEmit, dow: &mut DropCtx, base: &irl::Lowerer
     return Some(out);
 }
 
-// The calls of concrete body `lw` that dispatch through an interface to a method the inliner keeps
-// (`bound_calls`, scratch `sites`) call it directly and inline, for up to `inl::MAX_DEPTH` rounds of
-// the calls the splices bring: a round inlines to `inl::MAX_DEPTH` levels, the next goes on from
-// where its depth stopped. Nothing changes when no call binds at first. In a body without vectors
-// only the methods whose result the instance fixes bind and inline (`inl::InlineCtx::fixed_result`):
-// the C compiler inlines the rest after the link, where splicing them earlier made some loops slower.
-// `fixed`: `lw` holds no vector (`inl::holds_vector`).
 fn bind_calls(
     cem: &mut cbe::CEmit,
     dow: &mut DropCtx,
@@ -3864,8 +3504,6 @@ fn bind_rounds(cem: &mut cbe::CEmit, dow: &mut DropCtx, lw: &mut irl::Lowerer, s
     }
 }
 
-// The hash of demand `di`'s symbol, the key of the demands done, computed once (`dsk`: per demand,
-// 0 until then).
 fn demand_key(cem: &cbe::CEmit, dsk: &mut Vector<u64>, di: usize) u64 {
     if dsk.len() <= di {
         dsk.resize_default(cem.demand.len());
@@ -3876,8 +3514,6 @@ fn demand_key(cem: &cbe::CEmit, dsk: &mut Vector<u64>, di: usize) u64 {
     return dsk[di];
 }
 
-// A call `bound_calls` found: its block, the method it dispatches to, the receiver, and the method's
-// own type-argument count.
 struct BoundSite {
     pub(package) blk: u32,
     pub(package) md: DefId,
@@ -3885,9 +3521,6 @@ struct BoundSite {
     pub(package) own: u32,
 }
 
-// The calls of `b` whose interface method dispatches to a method the inliner keeps
-// (`bound_variant`), into `sites`: each becomes a direct call of that method, with the receiver
-// and the method's own type arguments (the call's trailing ones).
 fn bound_calls(
     cem: &mut cbe::CEmit,
     dow: &DropCtx,
@@ -3913,10 +3546,6 @@ fn bound_calls(
     }
 }
 
-// The re-lowering cache key of definition `d` under `subs`: one bit per type argument (ZST or not),
-// the only part of an instantiation a ZST-conditional body's lowering depends on. Each argument is
-// resolved through the chain: `T := K` and `T := V` from one generic caller differ when only `V` is
-// zero-sized.
 fn zst_key(mg: &mut mbe::Mangler, d: DefId, subs: &Vector<mbe::MSub>) u64 {
     return skey_mix(skey_mix(0, d.module as u64 << 32 | d.node as u64), mg.chain_zst_bits(subs));
 }
@@ -3943,8 +3572,6 @@ fn cemit_drain_demand(
 ) {
     let d_def = cem.demand.at(di).def;
     let dk = demand_key(cem, dsk, di);
-    // Dedup on SUCCESS only: two demands for one symbol can carry different substitution
-    // chains, and the first may be the incomplete one; a later, fuller chain must retry.
     let seen = done.contains_key(&dk);
     if seen {
         return;
@@ -3977,16 +3604,8 @@ fn cemit_drain_demand(
         return;
     }
     let d_sfx = cem.demand.at(di).sfx.clone();
-    // Per-instantiation static_asserts: under this demand's substitution the condition is
-    // this instance's compile-time fact; false is a COMPILE error naming the type argument.
     cemit_inst_asserts(p, &mut cem.mg, d_def, &d_subs, dk, sa_seen);
-    // A body with an UNEXPANDED reflection binder re-lowers per instance: the demand env
-    // makes the binder's owner concrete, so the copies expand for real. A body whose only
-    // env-dependence is `sizeof(T) <op> 0` branches re-lowers once per ZST-BIT SIGNATURE of
-    // its args; every material instantiation folds identically and shares one body.
     let mut li2 = li;
-    // The reflection re-lowering serves this demand only; its slots, from `own_at` on, are dropped at
-    // the end.
     let mut own_slot = false;
     let mut own_at: u64 = 0;
     if lws.at(li as usize).body.has_reflect || lws.at(li as usize).body.has_lists {
@@ -4031,7 +3650,6 @@ fn cemit_drain_demand(
         }
         li2 = zi;
     }
-    // The bound variant serves this demand only, as the reflection re-lowering does.
     switch bound_variant(cem, dow, lws.at(li2 as usize), &d_subs) {
         Some(bv) => {
             if !own_slot {
@@ -4054,13 +3672,10 @@ fn cemit_drain_demand(
         cem.mg.clos_ids.push(lws.at(li2 as usize).closures[c2]);
     }
     {
-        // Every lws slot gets a cached CFlow: shared zst-signature bodies and reflect
-        // re-lowers alike (a per-slot build amortizes across their instantiations).
         while cfs.len() <= li2 as usize {
             cfs.push(cfl::CFlow::new_empty());
             cf_ok.push(false);
         }
-        // Only the C renderer reads it: a native build renders no body.
         if !cf_ok[li2 as usize] && !p.native {
             let cfp = &mut cfs[li2 as usize];
             cfp.build_into(&lws.at(li2 as usize).body);
@@ -4074,7 +3689,6 @@ fn cemit_drain_demand(
     if cem.spells(d_def.module) {
         cemit_fn_attrs(p, d_def.module, d_def.node, &lws.at(li2 as usize).body, cem.fs, &mut cem.fn_attrs);
     }
-    // The instance lands in its generic's module instance shard: spell under that context.
     cem.mg.mark_ctx = mbe::CTX_INST | d_def.module as i64;
     let em_ok9 = cem.emit_fn(&lws.at(li2 as usize).body, &d_sym);
     cem.cf_ext = null;
@@ -4125,21 +3739,20 @@ fn cemit_drain_demand(
     }
 }
 
-// Shared context for parallel instance-frontier drain slices; each worker uses its own DropCtx.
 struct DrainPoolCtx {
     pub(package) p: *mut loader::Package,
     pub(package) g: *mut ig::InstGraph,
     pub(package) dsh: *mut SeedShard,
     pub(package) sbounds: *const u64,
     pub(package) dslots: *mut Vector<Option<DropCtx>>,
-    pub(package) dem: *const Vector<cbe::Demand>, // frozen during the wave, like the five below
+    pub(package) dem: *const Vector<cbe::Demand>,
     pub(package) lws: *const Vector<irl::Lowerer>,
     pub(package) cfs: *const Vector<cfl::CFlow>,
-    pub(package) lwc: *const Map<u64, u64>, // lw_cache
-    pub(package) clc: *const Map<u64, u64>, // cl_cache
-    pub(package) clw: *const Vector<irl::Lowerer>, // clws
-    pub(package) widx: *const u64, // tasked demand indices, ascending
-    pub(package) wli: *const u64, // their base lowering slots
+    pub(package) lwc: *const Map<u64, u64>,
+    pub(package) clc: *const Map<u64, u64>,
+    pub(package) clw: *const Vector<irl::Lowerer>,
+    pub(package) widx: *const u64,
+    pub(package) wli: *const u64,
     pub(package) verbose: bool,
 }
 
@@ -4194,7 +3807,6 @@ fn cemit_drain_slice_one(
     verbose: bool,
     dow2: &mut DropCtx,
 ) {
-    // The demand vector is frozen during the wave: read the demand in place.
     let d_def = dem.at(di).def;
     let d_sym = dem.at(di).sym.as_str();
     let d_subs = &dem.at(di).subs;
@@ -4210,7 +3822,6 @@ fn cemit_drain_slice_one(
         let mut lw2 = irl::Lowerer::new(p, d_def.module, d_def.node);
         let okr9 = relower(&mut lw2, d_def.node, d_subs, dow2, prb::P_RELOWER_REFLECT, prb::C_RELOWER_REFLECT);
         if okr9 {
-            // A program error is reported in demand order by the merge (`cemit_inst_error`).
             user_err = lw2.user_err != NODE_NONE;
             var_on = true;
             var_lw = lw2;
@@ -4239,7 +3850,6 @@ fn cemit_drain_slice_one(
         if zi != 0xFFFFFFFFFFFFFFFEu64 {
             li2 = zi;
         } else {
-            // A slice-local earlier demand may have lowered this signature already.
             let mut own9 = 0xFFFFFFFFFFFFFFFFu64;
             for k2 in 0..o.dvkeys.len() {
                 if o.dvkeys[k2] == zkey {
@@ -4271,11 +3881,9 @@ fn cemit_drain_slice_one(
             }
         }
     }
-    // Register the variant (if fresh) so the body reference below and later demands can find it.
     let mut vix = 0xFFFFFFFFFFFFFFFFu64;
     if var_on {
         if li2 == 0xFFFFFFFFFFFFFFFFu64 {
-            // Slice-local zst reuse: dvix already pushed above.
             for k2 in 0..o.dvkeys.len() {
                 if o.dvkeys[k2] == var_zkey {
                     vix = k2 as u64;
@@ -4288,7 +3896,6 @@ fn cemit_drain_slice_one(
             o.dvars.push(var_lw);
         }
     }
-    // The bound variant serves this demand only: it stays out of the slice's variants.
     let base = if var_on {
         o.dvars.at(vix as usize)
     } else {
@@ -4357,7 +3964,6 @@ fn cemit_drain_slice_one(
         let cn = clsq[cqi];
         cqi += 1;
         let ckey = skey_mix(0, d_def.module as u64 << 32 | cn as u64);
-        // Shared cache first (frozen), then this slice's own lowerings, then a fresh take.
         let mut shared_ci = switch clc.get(&ckey) {
             Some(v) => *v,
             None => 0xFFFFFFFFFFFFFFFEu64,
@@ -4382,7 +3988,6 @@ fn cemit_drain_slice_one(
                     o.dclo_keys.push(ckey);
                     o.dclo.push(cl);
                 } else {
-                    // Remembered as failed: an empty-body placeholder maps to -1 at merge.
                     o.dclo_keys.push(ckey);
                     o.dclo.push(irl::Lowerer::new(p, d_def.module, cn));
                 }
@@ -4417,13 +4022,12 @@ fn cemit_drain_slice_one(
     sh.mg.clos_ids.truncate(0);
 }
 
-// Parallel wave base-definition lowerings; results land in disjoint slots per item.
 struct LowPoolCtx {
     pub(package) p: *mut loader::Package,
     pub(package) g: *mut ig::InstGraph,
-    pub(package) defs: *const u64, // packed module << 32 | node
-    pub(package) res: *mut irl::Lowerer, // slot base (disjoint writes per index)
-    pub(package) cfr: *mut cfl::CFlow, // slot base
+    pub(package) defs: *const u64,
+    pub(package) res: *mut irl::Lowerer,
+    pub(package) cfr: *mut cfl::CFlow,
     pub(package) oks: *mut bool,
     pub(package) dslots: *mut Vector<Option<DropCtx>>,
 }
@@ -4456,8 +4060,6 @@ fn cemit_low_job_w(raw: *mut void, j: u32, wid: usize) {
     prt::preempt_mask_exit();
 }
 
-// The raw casts these launchers take live only for the call: the checker retains a laundered
-// borrow for the enclosing function, so the casts must not share a body with the merge's writers.
 fn cemit_low_launch(
     p: &mut loader::Package,
     g: &mut ig::InstGraph,
@@ -4496,7 +4098,7 @@ fn cemit_drain_launch(
     cl_cache: &Map<u64, u64>,
     clws: &Vector<irl::Lowerer>,
     dsh: &mut Vector<SeedShard>,
-    sbounds: &Vector<u64>, // per slice: exclusive end index into widx
+    sbounds: &Vector<u64>,
     widx: &Vector<u64>,
     wli: &Vector<u64>,
     verbose: bool,
@@ -4547,9 +4149,6 @@ fn cemit_seed_merge(cem: &mut cbe::CEmit, o: &mut SeedShard, m: u64) {
     cem.mg.sh_merge_inst(&o.cem.mg);
 }
 
-// Emit module `m` on the master at this module-order position: replay its cached section on a
-// cache hit, else (or on a rejected replay) lower and emit it live, journaling a new section while
-// the cache is on and no replay dirtied the old one.
 fn cemit_seed_master(
     p: &mut loader::Package,
     cem: &mut cbe::CEmit,
@@ -4563,7 +4162,6 @@ fn cemit_seed_master(
     tuc: &mut tuc::Tuc,
     acc: &mut SeedAcc,
 ) {
-    // Symbols the module spells about ITSELF are not cross-TU uses.
     cem.mg.mark_ctx = m as i64;
     let mut rec = tuc.on;
     if tuc.on && tuc.hit[m] {
@@ -4572,8 +4170,6 @@ fn cemit_seed_master(
             tuc.sec_keep(m);
             return;
         }
-        // Clean rejects are ordinary churn (another module's typecheck moved this pool);
-        // a DIRTY reject means interns landed before diverging: warn and void the section.
         if rr == 2 {
             eprint("tu-cache: dirty replay reject for `{}`; emitting live\n", p.modules[m].path.as_str());
             tuc.sec_void(m);
@@ -4609,20 +4205,16 @@ fn cemit_seed_master(
     }
 }
 
-// The journal and accumulator lengths a module's TU-cache section starts at.
 struct RecMark {
-    pub(package) seg: usize, // journal events
+    pub(package) seg: usize,
     pub(package) aux: usize,
     pub(package) efwd: usize,
-    pub(package) eh: usize, // environment hashes
-    pub(package) hedge: usize, // header edges
-    pub(package) tn: usize, // type-need log entries
-    pub(package) mn: usize, // method names looked up (`Mangler.mlog`)
+    pub(package) eh: usize,
+    pub(package) hedge: usize,
+    pub(package) tn: usize,
+    pub(package) mn: usize,
 }
 
-// Close module `m`'s section: journal the trailing deltas past `mk` (their accumulators are consumed
-// whole at assembly, so only their internal order matters), then serialize the events from
-// `mk.seg` on, with chunk texts from `text`, as the module's section.
 fn rec_close(
     p: &loader::Package,
     cem: &mut cbe::CEmit,
@@ -4649,8 +4241,6 @@ fn rec_close(
     tuc.sec_rec(p, m, &cem.mg.rec, mk.seg, text, deps, &cem.mg.mlog, mk.mn);
 }
 
-// Journal the `aux` entries from row `a0` on (one event each: owner, key, text) and the header
-// edges from `h0` on, which the section replays through `aux_replay` and `hdr_k`/`hdr_h`.
 fn rec_aux(cem: &mut cbe::CEmit, a0: usize, h0: usize) {
     let mut pe = cap_pe(&cem.sh_aux_e, a0 as u32);
     for i in a0..cem.sh_aux_k.len() {
@@ -4670,9 +4260,6 @@ fn rec_aux(cem: &mut cbe::CEmit, a0: usize, h0: usize) {
     }
 }
 
-// Journal module `m`'s cross-TU row: each owner it spelled a type name of (bit 15) or another
-// symbol of, replayed through `mark_used`; then its type needs recorded from log entry `tn0` on,
-// replayed through `need_name`.
 fn rec_edges(cem: &mut cbe::CEmit, m: usize, nmods: usize, tn0: usize) {
     let mut ev9 = mbe::RecEv::blank(mbe::RK_EDGE);
     for k in 0..cem.mg.um_w() {
@@ -4714,7 +4301,6 @@ fn rec_edges(cem: &mut cbe::CEmit, m: usize, nmods: usize, tn0: usize) {
     }
 }
 
-// Emit every derived destructor queued from `*gi` on into the instance TU; each may queue more.
 fn cemit_drain_glue(cem: &mut cbe::CEmit, gi: &mut usize, acc: &mut SeedAcc, verbose: bool) {
     while *gi < cem.glue.len() {
         let go = glue_owner(cem, *gi);
@@ -4734,8 +4320,6 @@ fn cemit_drain_glue(cem: &mut cbe::CEmit, gi: &mut usize, acc: &mut SeedAcc, ver
     }
 }
 
-// The module whose instance shard defines glue entry `gi`: the destroyed type's owner, else the
-// module that demanded it.
 fn glue_owner(cem: &mut cbe::CEmit, gi: usize) ModuleId {
     let em = cem.glue.at(gi).em;
     let od = cem.mg.owner_dep(em, cem.glue.at(gi).ty);
@@ -4745,7 +4329,6 @@ fn glue_owner(cem: &mut cbe::CEmit, gi: usize) ModuleId {
     return em;
 }
 
-// The end offset of row range [0..a) in a single-kind text buffer.
 const fn cap_pe(rows: &Vector<u32>, a: u32) u32 {
     if a == 0 {
         return 0;
@@ -4784,8 +4367,6 @@ fn merge_str_seg(
 
 fn cemit_seed_merge_range(cem: &mut cbe::CEmit, o: &mut SeedShard, a: &CapMark, b: &CapMark) {
     let sc = &mut o.cem;
-    // The functions the range's text named outside the seed set, at the master's slot: the late
-    // queue's order is the serial loop's.
     for i in a.fndem as usize..b.fndem as usize {
         cem.mg.fn_take(*sc.mg.fn_dem.at(i));
     }
@@ -4950,10 +4531,9 @@ fn cemit_seed_merge_range(cem: &mut cbe::CEmit, o: &mut SeedShard, a: &CapMark, 
     }
 }
 
-/// Emit the whole package through the streaming backend into `o`: the instance graph, every TU's
-/// declarations and bodies, the shared instance TU, the test runner when `testing`, and the
-/// per-module TU-cache sections. `live` (per module) and `target` select what is emitted;
-/// `irkeep` (null = discard) supplies the borrow checker's kept lowerings.
+/// Emit the whole package into `o`: builds the instance graph, lowers/replays module seeds and
+/// demanded generic instances, generates test wrappers when `testing`, and records `.tu_cache`
+/// sections. `irkeep` (nullable) supplies borrowck's kept Core IR bodies.
 pub(package) fn cemit_package(
     p: &mut loader::Package,
     testing: bool,
@@ -4967,22 +4547,15 @@ pub(package) fn cemit_package(
     let mut tt0 = ticks_ms();
     let mut prd = prb::Probe::new(verbose, stdlib::getenv("SC_BUILD_MEM") != null);
     publish_checkpoint(p, irkeep);
-    // The evaluator's view of the keep (opened by the borrow frontier) closes before the graph
-    // takes the bodies: the driver closes it after its constant pre-pass, any other pipeline here.
     if p.cir != null {
         unsafe (*(p.cir as *mut iri::Interp)).keep_view_clear();
     }
-    // The planner's signature-level propagation reads the package metadata.
     let ts9 = ticks_ms();
     p.ensure_sigs();
     let gm9 = prd.start();
-    // The inliner and the emitter read which extern items have a scoped header.
     p.scope_extern_items();
-    // The inline candidates come from the kept lowerings, before the graph takes them.
     let mut inls = inl::InlineStore::new();
     let ti9 = ticks_ms();
-    // The parameters a call may let outlive it come from the same lowerings (`ir::facts` reads them).
-    // Reuse the capture summary built before `prove_cached` when present.
     let mut caps = cap::CaptureStore::new();
     let own_caps = p.cap_store == null;
     if irkeep != null {
@@ -5013,8 +4586,6 @@ pub(package) fn cemit_package(
     }
     let mut g = ig::InstGraph::new(p, irkeep, live);
     g.collect();
-    // Only the collection takes bodies from the keep: every body a root reaches has moved into the
-    // graph, and the rest (bodies no root reaches, the emptied slots, the index) has no reader.
     if irkeep != null {
         *unsafe &mut *irkeep = irl::Keep::new();
     }
@@ -5060,7 +4631,6 @@ pub(package) fn cemit_package(
         eprint("cemit-stage inst-asserts: {} ms, {} instances\n", t9 - tt0, ian);
         tt0 = t9;
     }
-    // SC_LIR_EVAL compares each test's CTFE run with the evaluator's: CTFE reads the syntax.
     let mut ctfe = Vector::<lw::CtfeRes>::new();
     if testing && stdlib::getenv("SC_LIR") != null && stdlib::getenv("SC_LIR_EVAL") != null {
         let mut ts = Vector::<u64>::new();
@@ -5074,14 +4644,10 @@ pub(package) fn cemit_package(
         }
         ctfe = lw::probe_tests(p, &ts, &sp);
     }
-    // The concrete functions the seed pass emits: what the walks reach from the roots. A function only
-    // the emitted text names is emitted late, so the set predicts the seeds and never decides output.
     let mut pred = Set::<u64>::new();
     let mut rf = Vector::<DefId>::new();
     {
         reach_roots(p, &g, live, testing, &mut rf);
-        // A call of an inline candidate splices its body: with the inliner on, the call alone does
-        // not make the callee emitted (`InstGraph::reach`).
         let st = if stdlib::env_is("SC_INLINE", "0") || p.native && p.lir_opt && inls.vec_bodies.len() == 0 {
             null
         } else {
@@ -5091,16 +4657,12 @@ pub(package) fn cemit_package(
         pred = replace(&mut g.reached, Set::<u64>::new());
     }
     let predp = (&pred) as *const Set<u64>;
-    // The per-TU cache reads the bodies' blocks (`tuc::Shapes`); a test build keeps no cache.
-    // An `--opt-report` build skips replay so every module reports its BCE and optimizer decisions.
     let tuc_root = if testing || p.opt_rep != null {
         String::new()
     } else {
         p.gen_root.clone()
     };
     let shp = tuc::shapes(p, &tuc_root);
-    // Every body is lowered and kept, every constant and static_assert is evaluated, and the live
-    // set and the emit order have read their last reference: the body syntax has no reader left.
     p.release_bodies();
     Global::trim();
     syntax_stats_report(p, "release");
@@ -5138,10 +4700,6 @@ pub(package) fn cemit_package(
     bst::mark(bst::B_PLAN);
     ts_phase("graph");
     stage_ms(verbose, &mut tt0, "cemit-stage collect+aggs");
-    // Demand-driven monomorphization: emit every concrete standalone body with demand collection
-    // on, then drain the queue; each demanded instance re-emits the generic Core body under its
-    // recorded substitution chain. The drained symbol set is the closed instance set the old
-    // propagation computed, derived from Core IR alone.
     let mut cem = cbe::CEmit::new(p);
     if let Some(l) = &mut cem.lir {
         l.deref_mut().ctfe = ctfe;
@@ -5157,13 +4715,10 @@ pub(package) fn cemit_package(
             cem.env_skip.insert(h0, 1);
         }
     }
-    // Header-backed extern includes ship real prototypes: collect them (and the fns they declare,
-    // so call sites never synthesize conflicting protos).
     let mut ext_incs = String::new();
     let mut gated_incs = String::new();
     let mut xhdrs = Vector::<XHdr>::new();
     cemit_extern_includes(p, &mut ext_incs, &mut gated_incs, &mut cem.ext_backed, &mut xhdrs);
-    // Every emitter shard starts from the same header-backed fn set.
     let mut ext_keys = Vector::<u64>::new();
     for k in cem.ext_backed.iter() {
         ext_keys.push(*k);
@@ -5171,15 +4726,9 @@ pub(package) fn cemit_package(
     let mut dow = DropCtx::new(p);
     let mut lw_cache = Map::<u64, u64>::new();
     let mut lws = Vector::<irl::Lowerer>::new();
-    // Closure lowerings, drops applied, shared by the seed and instance loops (a demanded generic
-    // body re-emits its closures per instantiation; the lowering is instantiation-independent).
     let mut cl_cache = Map::<u64, u64>::new();
     let mut clws = Vector::<irl::Lowerer>::new();
     let mut acc = SeedAcc::new(TuBufs::new(p.modules.len()));
-    // Pre-size every buffer from the corpus: a module's C runs about 1.7 bytes per source byte (two
-    // leave most modules one allocation), the instance TU under a quarter of the whole, prototypes a
-    // byte per AST node. Growth past an estimate stays geometric. A native build renders no module's C
-    // into them: none.
     let mut src_total: usize = 0;
     {
         let mut est_nodes: usize = 0;
@@ -5199,11 +4748,6 @@ pub(package) fn cemit_package(
         }
         acc.protos.reserve(est_nodes);
     }
-    // Chunk provenance: proto_of precedes every chunk append, so prototype line k pairs with chunk k.
-    // Per-TU cache: fingerprint every module up front; a hit replays the module's journaled side
-    // effects instead of lowering it, a miss emits live under journaling. Test builds opt out (the
-    // wrapper set would join the fingerprint for little gain).
-    // A cached section replays the seeds of the prediction it recorded: each module's prediction keys it.
     let mut salt = Vector::<u64>::new();
     salt.resize_default(p.modules.len());
     for k in pred.iter() {
@@ -5218,10 +4762,7 @@ pub(package) fn cemit_package(
         live,
         &salt,
         target,
-        // The wrapper set would join the fingerprint for little gain.
         &tuc_root,
-        // A C section carries its module's C text, as large as the module's TU buffer; a native one carries
-        // the module's replay events alone, under a quarter of its source.
         if p.native {
             src_total / 4
         } else {
@@ -5238,26 +4779,17 @@ pub(package) fn cemit_package(
     } else {
         1
     };
-    // Worker-pinned DropCtx slots reused locklessly across seed, low, and drain waves.
     let dslots = UnsafeCell::<Vector<Option<DropCtx>>>::new(Vector::<Option<DropCtx>>::with_capacity(nworkers9));
     for _ in 0..nworkers9 {
         unsafe (*dslots.get()).push(Option::<DropCtx>::None);
     }
     if par9 {
-        // Parallel seed frontier: one task per module with a private emitter shard; gated
-        // first-claimant emissions replay into the master in module order afterwards, so the
-        // shared headers and worklists come out byte-identical to the serial loop's. Cache-hit
-        // modules skip their shard entirely and replay their journaled section at merge time;
-        // missed shards journal under rec_on and their sections serialize at merge (the type
-        // table makes sections pool-position-independent, so parallel intern order is harmless).
         set_stage_locks(p, true);
-        // The shards read the master's package tables instead of each building its own.
         cem.prepare_shared();
         let mut shards = Vector::<SeedShard>::with_capacity(p.modules.len());
         let mut active_mods = Vector::<usize>::new();
         for m in 0..p.modules.len() {
             let used = module_emits(p, live, m) && !(tuc.on && tuc.hit[m]);
-            // A shard renders into the buffer reserved for its module above; a hit module keeps it.
             let buf = if used {
                 replace(acc.ch.bufs.index_mut(m), String::new())
             } else {
@@ -5310,9 +4842,6 @@ pub(package) fn cemit_package(
                 continue;
             }
             if tuc.on && tuc.hit[m] {
-                // hit: no shard ran; replay the journaled section through the master's gates at
-                // exactly this module-order position (a reject emits live there: the merge point
-                // is serial-state-equivalent).
                 cemit_seed_master(
                     p,
                     &mut cem,
@@ -5333,8 +4862,6 @@ pub(package) fn cemit_package(
                 continue;
             }
             if tuc.on {
-                // The shard's journal becomes the module's section: trailing deltas are the whole
-                // shard-local accumulators, chunk texts materialize from the shard's bodies buffer.
                 let zero = RecMark { seg: 0, aux: 0, efwd: 0, eh: 0, hedge: 0, tn: 0 };
                 rec_close(p, &mut o.cem, &zero, m, o.acc.ch.bufs.at(0).as_str(), &mut o.deps, &mut tuc);
             }
@@ -5346,7 +4873,6 @@ pub(package) fn cemit_package(
     } else {
         for m in 0..p.modules.len() {
             if !module_emits(p, live, m) {
-                // No seeds (missing AST / unreachable prelude): an empty section keeps the image indexed.
                 if tuc.on {
                     tuc.sec_void(m);
                 }
@@ -5367,17 +4893,12 @@ pub(package) fn cemit_package(
             );
         }
     }
-    // Every replay and carried section has read the previous image: release it before the rest of
-    // the emission grows the heap.
     tuc.raw = String::new();
     stage_ms(verbose, &mut tt0, "cemit-stage seed");
-    // The aggregate pass's own spellings join the late queue.
     for i in 0..em.mg.fn_dem.len() {
         cem.mg.fn_take(*em.mg.fn_dem.at(i));
     }
     em.mg.fn_dem.truncate(0);
-    // @test wrappers: per-case runner entry points + the global-env hooks, emitted as ordinary
-    // chunks of their owning module's TU (their fixture frees join the glue/demand worklists).
     let mut tw_ok: u64 = 0;
     let mut tw_skip: u64 = 0;
     if testing && tplan.ok && tplan.cases.len() != 0 {
@@ -5422,7 +4943,6 @@ pub(package) fn cemit_package(
         }
     }
     let mut done = Map::<u64, u64>::new();
-    // Per-lowering CFGs, built once and lent to every instantiation's emission (see CEmit.cf_ext).
     let mut cfs = Vector::<cfl::CFlow>::new();
     let mut cf_ok = Vector::<bool>::new();
     let mut sa_seen = Map::<u64, u64>::new();
@@ -5430,7 +4950,6 @@ pub(package) fn cemit_package(
     let mut gi9: usize = 0;
     let mut reasons = Vector::<str<'static>>::new();
     let mut rcounts = Vector::<u64>::new();
-    // Instance-TU emission: every spelled module is link-reachable.
     cem.mg.mark_ctx = -1;
     if par9 {
         set_stage_locks(p, true);
@@ -5439,12 +4958,9 @@ pub(package) fn cemit_package(
     let mut dwaves: u64 = 0;
     let mut dtasks: u64 = 0;
     let mut dslices: u64 = 0;
-    // The functions only the emitted text names (`fn_ref`) render between full drains, so the serial
-    // loop and the waves queue them alike; each may demand instances, glue and more such functions.
     let mut fi: usize = 0;
     loop {
         while (qi < cem.demand.len() || gi9 < cem.glue.len()) && qi < DEMAND_CAP {
-            // Derived destructors drain alongside instances (each may enqueue the other).
             cemit_drain_glue(&mut cem, &mut gi9, &mut acc, verbose);
             if qi >= cem.demand.len() {
                 continue;
@@ -5476,13 +4992,13 @@ pub(package) fn cemit_package(
             }
             dwaves += 1;
             let len0 = cem.demand.len();
-            let mut widx = Vector::<u64>::new(); // tasked demand indices, ascending
-            let mut wli = Vector::<u64>::new(); // their base lowering slots (0xFF.. = pending phase L)
-            let mut wdef = Vector::<u64>::new(); // their packed defs
-            let mut wkey = Vector::<u64>::new(); // their symbol hashes
+            let mut widx = Vector::<u64>::new();
+            let mut wli = Vector::<u64>::new();
+            let mut wdef = Vector::<u64>::new();
+            let mut wkey = Vector::<u64>::new();
             let mut wave_seen = Map::<u64, u64>::new();
             let mut newdefs = Vector::<u64>::new();
-            let mut newsyms = Vector::<String>::new(); // first demanding symbol, for the failure print
+            let mut newsyms = Vector::<String>::new();
             let mut newdef_seen = Map::<u64, u64>::new();
             for j in qi..len0 {
                 let dkj = demand_key(&cem, &mut dsk, j);
@@ -5492,7 +5008,6 @@ pub(package) fn cemit_package(
                 }
                 let wavedup = wave_seen.contains_key(&dkj);
                 if wavedup {
-                    // A later chain retries on the master only if the first fails.
                     continue;
                 }
                 wave_seen.insert(dkj, 1);
@@ -5503,7 +5018,6 @@ pub(package) fn cemit_package(
                     None => 0xFFFFFFFFFFFFFFFEu64,
                 };
                 if base == 0xFFFFFFFFFFFFFFFFu64 {
-                    // Known-unlowerable: the merge fallback counts the skip.
                     continue;
                 }
                 if base == 0xFFFFFFFFFFFFFFFEu64 {
@@ -5519,7 +5033,6 @@ pub(package) fn cemit_package(
                 wdef.push(jkey);
                 wkey.push(dkj);
             }
-            // Phase L: lower this wave's missing base definitions in parallel slices.
             if newdefs.len() != 0 {
                 let nd = newdefs.len();
                 let mut res9 = Vector::<irl::Lowerer>::new();
@@ -5550,7 +5063,6 @@ pub(package) fn cemit_package(
                     }
                 }
             }
-            // Resolve pending base slots; drop entries whose base failed (merge fallback counts them).
             {
                 let mut w2 = Vector::<u64>::new();
                 let mut l2 = Vector::<u64>::new();
@@ -5574,8 +5086,6 @@ pub(package) fn cemit_package(
                 wli = l2;
                 wkey = k2;
             }
-            // Phase E: contiguous demand slices, each emitting into one private shard.
-            // Over-partition 4x workers so uneven generic bodies dynamically load-balance.
             let mut nsl9: usize = 1;
             if p.jobs >= 2 && widx.len() > 1 {
                 nsl9 = p.jobs as usize * 4;
@@ -5612,7 +5122,6 @@ pub(package) fn cemit_package(
                 &wli,
                 verbose,
             );
-            // Merge in exact queue order, glue interleaved exactly as the serial loop drains it.
             let mut wcur: usize = 0;
             let mut nb9: usize = 0;
             for k9 in 0..dsh.len() {
@@ -5668,8 +5177,6 @@ pub(package) fn cemit_package(
                     let mb = *o.dmarks.at(d_ord);
                     let out9 = o.douts[d_ord];
                     if out9 == 3 {
-                        // Emitted, with the program error its re-lowering found: reported here, in demand
-                        // order. A bare lowering finds the node again (no drops, no probe counts).
                         let mut lw9 = irl::Lowerer::new(p, cem.demand.at(j).def.module, cem.demand.at(j).def.node);
                         let js9 = mbe::subs_copy(&cem.demand.at(j).subs);
                         for k9 in 0..js9.len() {
@@ -5751,7 +5258,6 @@ pub(package) fn cemit_package(
                         }
                     }
                 }
-                // Slice exhausted: absorb its order-insensitive remainder once.
                 if scur < sbounds.len() && wcur == sbounds[scur] as usize {
                     let o = dsh.index_mut(scur);
                     acc.clos_ok += o.acc.clos_ok;
@@ -5791,15 +5297,12 @@ pub(package) fn cemit_package(
         cem.mg.mark_ctx = -1;
     }
     if qi < cem.demand.len() || gi9 < cem.glue.len() {
-        // The drain stopped at its bound: every demand and destructor left is code not emitted.
-        // Unemitted demands in `qi..cem.demand.len()` are counted below by the `done` check.
         eprint("error: more than {} generic instance demands; the rest are not emitted\n", DEMAND_CAP);
         acc.glue_skip += (cem.glue.len() - gi9) as u64;
     }
     if par9 {
         set_stage_locks(p, false);
     }
-    // True instance failures are demanded symbols that never emitted on ANY chain.
     {
         let mut fseen = Map::<u64, u64>::new();
         for di9 in 0..cem.demand.len() {
@@ -5813,7 +5316,6 @@ pub(package) fn cemit_package(
         }
     }
     stage_ms(verbose, &mut tt0, "cemit-stage drain");
-    // Every worker that used a DropCtx slot has joined: merge probe counts and free now, before assembly.
     {
         let dv = unsafe &mut *dslots.get();
         for i in 0..dv.len() {
@@ -5833,8 +5335,6 @@ pub(package) fn cemit_package(
     let mut si_defs = Vector::<String>::new();
     let mut si_packs = Vector::<mbe::WrapReq>::new();
     o.skips += cemit_simd_entries(p, &mut cem, &mut g, &mut dow, &ext_keys, &mut si_names, &mut si_defs, &mut si_packs);
-    // The backend entries are the instance graph's last reader: free its records and bodies before
-    // the constant, static and assembly steps grow the heap.
     g = ig::InstGraph::new(p, null, live);
     if verbose {
         if dwaves != 0 {
@@ -5866,12 +5366,8 @@ pub(package) fn cemit_package(
     o.skips += acc.seed_skip + acc.inst_skip + acc.clos_skip + acc.glue_skip + tw_skip;
     if acc.have_main && acc.main_argv && !testing {
         let mut sn9 = String::new();
-        // The argv wrapper's Global allocator receiver.
         cem.sentinel(1, &mut sn9);
     }
-    // `@emit_macro` C-reuse templates: `<STEM>_DECLARE/_DEFINE(<params>, NAME)`, the struct body
-    // plus every non-generic method of the type's plain generic extends, emitted through cemit
-    // under macro spelling (unresolved params as their names; symbols pasted onto NAME). C only.
     let mut macros_out = String::new();
     if !p.native {
         let mut mac_ok: u64 = 0;
@@ -5891,7 +5387,6 @@ pub(package) fn cemit_package(
                 if a9.attr_of(nid9, AttrKind::ATTR_EMIT_MACRO) == null {
                     continue;
                 }
-                // The raw (pre-rewrite) bodies of the two templates.
                 let mut mb_dec = String::new();
                 let mut mb_def = String::new();
                 cem.mg.macro_on = true;
@@ -5917,7 +5412,6 @@ pub(package) fn cemit_package(
                     mb_dec.push_str(";\n");
                 }
                 mb_dec.push_str("};\n");
-                // Every non-generic single-return method of the type's plain generic extends.
                 for j9 in 0..its9.len {
                     if !okm {
                         break;
@@ -5953,7 +5447,6 @@ pub(package) fn cemit_package(
                             okm = false;
                             break;
                         }
-                        // Macro-template bodies keep symbolic generics: never inline into them.
                         dow.apply_drops_of(&mut mlw, false);
                         let mut msym = String::from_str("NAME");
                         msym.push_byte(1);
@@ -5997,8 +5490,6 @@ pub(package) fn cemit_package(
         o.skips += mac_skip;
     }
     stage_ms(verbose, &mut tt0, "cemit-stage macros");
-    // Dyn typedef blocks: drain every dyn spelling site both manglers recorded (rendering can
-    // discover further stems; the index loop rides the growing vector to a fixed point).
     {
         for i in 0..em.mg.dyn_reqs.len() {
             let rq = *em.mg.dyn_reqs.at(i);
@@ -6012,29 +5503,21 @@ pub(package) fn cemit_package(
             di += 1;
         }
     }
-    // Const/static definitions: each referenced item folds through the Core IR interpreter; one
-    // interpreter serves the whole pass (its lowered-callee cache, constant memos, and captured
-    // static groups persist), and the descriptor sections below render from the same store.
     let mut cdit = iri::interp_new(p);
     cdit.parent = p.cir as *const iri::Interp;
     cdit.reads = p.ce_reads.get();
     cdit.vals = p.ce_vals.get();
     cdit.breads = p.ce_breads.get();
     if cdit.parent != null {
-        // the type check's budgets: a constant it accepted must evaluate here too
         let par = unsafe &*cdit.parent;
         cdit.build_steps = par.build_steps;
         cdit.build_mem = par.build_mem;
     }
-    // A native build reads the entries alone (`native_assemble`).
     let mut cdefs = Segs::keeping(!p.native);
     let mut cd_own9: ModuleId = 0;
     {
         let mut cd_ok: u64 = 0;
         let mut cd_skip: u64 = 0;
-        // A constant or `static mut` that is `@used`, `@export`ed or in a named section is defined
-        // also when no code names it: C code, the linker or a section walk finds it by its symbol or
-        // its section.
         for m in 0..p.modules.len() {
             if !p.modules[m].has_ast {
                 continue;
@@ -6051,7 +5534,6 @@ pub(package) fn cemit_package(
                 }
             }
         }
-        // A definition that addresses another item appends it (`stat_item`): each item once.
         let mut ci: usize = 0;
         while ci < cem.stat_items.len() {
             let si = ci;
@@ -6064,9 +5546,6 @@ pub(package) fn cemit_package(
             let csym = cem.stat_items.at(si).sym.clone();
             let cda = p.module_ast_const(cdef.module);
             let cdn = cda.at_const(cdef.node);
-            // The C attribute that starts its definition: `used` for `@used` or a section, which
-            // `@unsafe(link_section = "s")` names (as for a function), and for a section entry no
-            // sanitizer padding (`SC_SECTION_DATA`).
             let mut csec = String::new();
             let cua = cda.attr_ref(cdef.node, AttrKind::ATTR_UNSAFE);
             let sec = switch cua {
@@ -6089,10 +5568,8 @@ pub(package) fn cemit_package(
                 }
             }
             if cdn.kind == NodeKind::NODE_CONST && cdn.as_const_def().is_extern {
-                // The backing C header owns the definition; the extern stub suffices.
                 continue;
             }
-            // A constant this pass cannot define is reported at its name.
             let csp = if cdn.kind == NodeKind::NODE_CONST {
                 cda.at_const(cdn.as_data.const_def.name).as_data.name.text
             } else {
@@ -6110,13 +5587,9 @@ pub(package) fn cemit_package(
                 continue;
             }
             let cty = cem.stat_items.at(si).ty;
-            // `@align` of a static and `const` of a read-only one: the specifiers its declarations
-            // spell too.
             let mut al9 = String::new();
             cem.stat_specs(cdef, em2, cty, &mut al9);
-            // The definition's prefix: its section and `used` (`csec`), then those specifiers.
             csec.push_string(&al9);
-            // A generic extend's constant evaluates for the instance its reference named.
             let cargs = &cem.stat_items.at(si).args;
             let mut cpm: [ModuleId; 8] = [[0] = 0];
             let mut cpn: [NodeId; 8] = [[0] = NODE_NONE];
@@ -6134,8 +5607,6 @@ pub(package) fn cemit_package(
                 cdit.eval_const_inst(cdef.module, cdef.node, &cpm[0], &cpn[0], &cam[0], &cat[0], cargs.len())
             };
             if v.kind == iri::IV_NONE && cargs.len() != 0 {
-                // A per-instance constant first evaluates here, for the instance its reference named:
-                // its failure is the program's error, located at the constant.
                 let why = if cdit.trap_get().len() != 0 {
                     cdit.trap_detail()
                 } else {
@@ -6159,11 +5630,8 @@ pub(package) fn cemit_package(
                 continue;
             }
             if v.kind == iri::IV_PTR && v.i != 0 || v.kind == iri::IV_FN || cdit.c_zero(v) {
-                // A pointer, a function value or a zero C object serializes as the one slot of a cell
-                // of the constant's type.
                 v = cdit.cell_of(v, em2, cty);
             }
-            // The LIR check defines the item as data too: its read-only, thread-local and alignment.
             let mut lro = false;
             let mut ltls = false;
             let mut lal: u64 = 0;
@@ -6178,7 +5646,6 @@ pub(package) fn cemit_package(
                     };
                 }
             }
-            // Array-of-string consts render from their literal initializer directly.
             if v.kind == iri::IV_OBJ || v.kind == iri::IV_NONE {
                 let vn0 = cda.at_const(cdn.as_data.const_def.value);
                 if vn0.kind == NodeKind::NODE_STRUCT_INITIALIZER && vn0.as_data.struct_initializer.fields.len == 0 {
@@ -6192,12 +5659,10 @@ pub(package) fn cemit_package(
                         continue;
                     }
                 }
-                // A repeat `[v; N]` holds the value and the count, not the elements: the static graph spells it.
                 if vn0.kind == NodeKind::NODE_ARRAY_LITERAL && !vn0.as_array_literal().repeat {
                     let mut line2 = String::new();
                     let mut is_slice2 = false;
                     let mut ety2 = TYPE_NONE;
-                    // A vector's lanes are the array inside its struct.
                     let vec2 = p.module_ast_const(em2).type_at(cty).kind == TypeKind::TYPE_SIMD;
                     {
                         let ea2 = p.module_ast_const(em2);
@@ -6205,7 +5670,6 @@ pub(package) fn cemit_package(
                         if ty2.kind == TypeKind::TYPE_INSTANCE {
                             let it2 = *ea2.instance(ty2.as_data.inst);
                             if it2.n > 0 {
-                                // Slice-view consts: a hidden data array + the view.
                                 is_slice2 = true;
                                 ety2 = it2.args[0];
                             }
@@ -6214,9 +5678,6 @@ pub(package) fn cemit_package(
                     let mut ok2 = true;
                     let mut ecty = String::new();
                     if vn0.as_data.array_literal.elements.len == 0 {
-                        // `[]`: no data array (C has no empty initializer or zero-length object). A
-                        // view points at the aligned sentinel; a zero-length array spells as a
-                        // pointer nothing reads.
                         line2.push_string(&csec);
                         ok2 = cem.mg.ctype(em2, cty, &csym, &mut line2);
                         if ok2 && is_slice2 {
@@ -6291,14 +5752,9 @@ pub(package) fn cemit_package(
                         continue;
                     }
                 }
-                // Any other aggregate: the CTFE static graph, captured straight from the
-                // interpreter's live objects; a refusal falls back to the established
-                // evaluator's graph, converted into the same store.
                 let mut root3: i64 = 0 - 1;
                 if v.kind == iri::IV_OBJ {
                     let mut sri = cdit.capture(v, true);
-                    // The items the group addresses are defined and declared like referenced ones;
-                    // when one has no storage of its own, the group copies every item instead.
                     let mut stored = true;
                     if sri.ok {
                         for gi in sri.root..sri.root + cdit.static_at(sri.root).groupn {
@@ -6324,7 +5780,6 @@ pub(package) fn cemit_package(
                 }
             }
             let mut line = csec.clone();
-            // A NULL pointer constant is scalar data (`= 0`).
             let mut okc = v.kind == iri::IV_INT || v.kind == iri::IV_BOOL || v.kind == iri::IV_FLOAT || v.kind == iri::IV_STR || v.kind == iri::IV_PTR && v.i == 0;
             if okc {
                 okc = cem.mg.ctype(em2, cty, &csym, &mut line);
@@ -6347,7 +5802,6 @@ pub(package) fn cemit_package(
                 } else if v.kind == iri::IV_FLOAT {
                     push_c_float(&mut line, v.f);
                 } else {
-                    // The literal's span indexes its own module's source (`tm`); `f` carries its form.
                     let csrc = p.modules[v.tm as usize].source.as_str();
                     let a0 = (v.i >> 32) as usize;
                     let b0 = (v.i & 0xFFFFFFFF) as usize;
@@ -6381,9 +5835,6 @@ pub(package) fn cemit_package(
         }
     }
     stage_ms(verbose, &mut tt0, "cemit-stage consts");
-    // @reflect exports + `type_info` descriptor groups: the CTFE static graph rendered as file-
-    // scope const data (extern roots; `__ct%u` auxiliaries static per group).
-    // Descriptor roots the registry indexes carry hidden visibility where the target supports it.
     let vis9 = if tgt::obj_of(target).hidden {
         "__attribute__((visibility(\"hidden\"))) "
     } else {
@@ -6459,7 +5910,6 @@ pub(package) fn cemit_package(
                     ti_skip += 1;
                 }
             }
-            // `@reflect`-tagged concrete aggregates export a registered descriptor.
             for m9 in 0..p.modules.len() {
                 if !p.modules[m9].has_ast {
                     continue;
@@ -6468,7 +5918,6 @@ pub(package) fn cemit_package(
                 if a9.metas.len() == 0 {
                     continue;
                 }
-                // The items a meta attribute tags.
                 let mut tags9 = Set::<NodeId>::new();
                 for k9 in 0..a9.metas.len() {
                     tags9.insert(a9.metas.at(k9).owner);
@@ -6534,8 +5983,6 @@ pub(package) fn cemit_package(
         o.skips += ti_skip;
     }
     stage_ms(verbose, &mut tt0, "cemit-stage statics+ti");
-    // The graph freed its bodies after the drain: a function the text named since is a reference the
-    // reachability walk missed, which no later step can emit.
     for i in 0..em.mg.fn_dem.len() {
         cem.mg.fn_take(*em.mg.fn_dem.at(i));
     }
@@ -6580,12 +6027,9 @@ pub(package) fn cemit_package(
     prd.stop(prb::P_ASSEMBLE, asm9);
     stage_ms(verbose, &mut tt0, "cemit-stage assembly");
     {
-        // Cross-TU edges for pruning: module rows as themselves, every always-written context
-        // (package-level text and the instance shards) as 65534.
         let nm9 = p.modules.len();
         let w9 = cem.mg.um_w();
         for src in 0..nm9 + 1 {
-            // Past the modules: 65534, the union of the package-level row and every instance shard's.
             let s9 = if src < nm9 {
                 src as u64
             } else {
@@ -6616,8 +6060,6 @@ pub(package) fn cemit_package(
     prd.merge(&dow.pr);
     prd.merge(&cem.pr);
     bst::mark_sub(bst::S_LOWERED);
-    // The rest of the render reads the LIR, the refusals, the cache state and the held records alone
-    // (`lir_stage`): the emission's state goes with this frame.
     o.lir = cem.lir_done();
     o.refused = replace(&mut cem.refused, Vector::<cbe::Refusal>::new());
     o.tuc = Some(tuc);
@@ -6630,15 +6072,7 @@ pub(package) fn cemit_package(
     o.pr = prd;
 }
 
-// The front end's data after the lowering, its last reader: the line tables go, and the modules' syntax and
-// source text, the item schedule (`Package::release_syntax`) and the build's evaluator (`p.cir`) go unless a
-// later stage reads them: the located reports of a failed emission, the library exports
-// (`build::write_exports`), the test runner, the build hooks, the LIR check (`cbe::lir_requested`), the
-// type and item dumps, or a package kept for reuse (`carry.keep`). The module-level assembly the later
-// stages read stays in `o` (`asm_has`, `asm_text`).
 fn syntax_done(p: &mut loader::Package, testing: bool, wms: &Vector<facts::FactsWatermark>, o: &mut CemitOut) {
-    // The LIR lowering was the last reader of the line tables (`lir_lines`), but for the constant-time
-    // check, which reports at the sources after the optimizer (`lct::loaded`).
     let ct = lct::loaded(p);
     if !ct {
         p.lines = Vector::<Vector<u32>>::new();
@@ -6657,25 +6091,17 @@ fn syntax_done(p: &mut loader::Package, testing: bool, wms: &Vector<facts::Facts
     if cbe::lir_requested(p) || dumps || p.carry.keep {
         return;
     }
-    // The facts gate's last look (SC_FACTS_CHECK): the backend after this reads none of the tables.
     let _ = facts_verify(p, wms, "codegen");
     p.release_syntax();
-    // The build's evaluator answered its last constant in the lowering: its bodies, objects and caches go.
     if p.cir != null {
         let _ = replace(unsafe &mut *(p.cir as *mut iri::Interp), iri::interp_new(p));
     }
-    // What this freed goes back to the system: the optimizer's workers would not take it.
     Global::trim();
 }
 
-/// The object `--emit-c` writes into the C tree (`CT_OBJ`), which `__units` names.
+// Constant-time object written alongside `--emit-c` trees so no C compiler alters `@constant_time` code.
 const CT_OBJ: str<'static> = "__sc_ct.o";
 
-// `--emit-c`: the constant-time bodies of `pk` (`cemit::BK_CT`), checked (`lir::ct`), compiled by the native
-// backend into `out`, so that no C compiler changes their code. The C units define every other symbol, the
-// module data included; the object defines the literals its code reads (`obj::copy_flags`). Each function
-// takes C's convention: the C units call them and define their callees. False, with the error reported,
-// for a target the native backend does not compile.
 fn ct_object(p: &loader::Package, pk: &mut lir_ir::Package, out: &mut Vector<u8>) bool {
     let mut funcs = Vector::<u32>::new();
     for s in 0..pk.syms.len() {
@@ -6711,16 +6137,9 @@ fn ct_object(p: &loader::Package, pk: &mut lir_ir::Package, out: &mut Vector<u8>
     return false;
 }
 
-/// The render after the lowering (`cemit_package`): the optimization of the finished LIR, each module's
-// Mark every defined Super-C function in a whole-package executable build that is not externally
-// visible (`@export`/`@used`, named section, `extern`, `main`, `_start`, test runner hooks, or in a
-// module with module-level assembly) as `Sym.pkg_internal`.
-/// held record into the next per-TU cache image, the LIR check and dumps, then the render boundary.
 fn lir_stage(p: &mut loader::Package, o: &mut CemitOut) {
     let mut tuc = replace(&mut o.tuc, Option::<tuc::Tuc>::None).unwrap();
     let held = replace(&mut o.held, Vector::<Option<lhold::Rec>>::new());
-    // Per module, the native key its held record goes under (`lir::hold`). Whether the next image's
-    // temporary file holds it in full (`tuc::image_begin`), and whether this build wrote it yet.
     let mut nks = Vector::<u64>::new();
     let mut img_ok = false;
     let mut img_done = false;
@@ -6734,8 +6153,6 @@ fn lir_stage(p: &mut loader::Package, o: &mut CemitOut) {
         Some(r) => r.obj == tgt::OBJ_WASM,
         None => false,
     };
-    // A `-fblock-counts` build's registry of its counters, once every body is lowered. Its writer runs
-    // in the native code alone (not wasm32).
     if (p.cg & bman::CG_BLOCK_COUNTS) != 0 && p.ok {
         if !p.native || is_wasm || p.rt_counts < 0 || o.lir.is_none() {
             eprintln("error: -fblock-counts needs a native build with std's `rt/counts.spc`");
@@ -6747,7 +6164,6 @@ fn lir_stage(p: &mut loader::Package, o: &mut CemitOut) {
             o.lir = Some(l);
         }
     }
-    // A `-fbranch-hint-check` build's registry of its `likely`/`unlikely` sites, once every body is lowered.
     if (p.cg & bman::CG_BRANCH_HINTS) != 0 && p.ok {
         if !p.native || is_wasm || p.rt_branch_hints < 0 || o.lir.is_none() {
             eprintln("error: -fbranch-hint-check needs a native build with std's `rt/branch_hints.spc`");
@@ -6765,18 +6181,13 @@ fn lir_stage(p: &mut loader::Package, o: &mut CemitOut) {
             p.ok = false;
         }
     }
-    // An optimizing build optimizes the finished LIR: every constant's data is defined by now.
     if p.lir_opt && p.ok && o.lir.is_some() {
         let mut l = replace(&mut o.lir, Option::<Box<lw::Lower>>::None).unwrap();
-        // `SC_LIR_EVAL=both` verifies and checks the unoptimized LIR against CTFE before optimizing,
-        // so both unoptimized and optimized LIR are checked in one build.
         if stdlib::env_is("SC_LIR_EVAL", "both") && o.refused.len() == 0 && cbe::lir_requested(p) {
             if !l.deref_mut().check_all(p) {
                 p.ok = false;
             }
         }
-        // A module's own assembly may give its symbols what a reference elsewhere cannot carry (a wasm
-        // import module): its bodies stay in its object.
         let mut sealed = Vector::<bool>::with_capacity(p.modules.len());
         for m in 0..p.modules.len() {
             sealed.push(o.asm_has[m]);
@@ -6790,7 +6201,6 @@ fn lir_stage(p: &mut loader::Package, o: &mut CemitOut) {
         }
         let prof = replace(&mut l.deref_mut().prof, Map::<u64, Vector<u64>>::new());
         let pkg = &mut l.deref_mut().pkg;
-        // A replayed unit's bodies the others may inline, its call graph and its data come from its record.
         for m in 0..held.len() {
             if let Some(h) = held.at(m) {
                 lhold::add_free(pkg, h);
@@ -6806,8 +6216,6 @@ fn lir_stage(p: &mut loader::Package, o: &mut CemitOut) {
         if whole_exe {
             lcfg::mark_pkg_internal(pkg, &sealed);
         }
-        // The training runs' counts (`SC_PROFILE_USE`, `-fblock-counts`): the functions they never ran
-        // are cold, the others hot.
         if prof.len() != 0 {
             let _ = lrun::profile_use(pkg, &prof);
         }
@@ -6823,12 +6231,9 @@ fn lir_stage(p: &mut loader::Package, o: &mut CemitOut) {
         if p.opt_rep != null {
             r.set_opt_report(p.opt_rep);
         }
-        // The earlier build's results of the jobs that read the same (`lir::ocache`).
         if tuc.on {
             r.use_cache(&tuc.opt, ch::splitmix(nat_base(p) ^ compiler_id()));
         }
-        // Each body starts once the callees it may inline are done; level-bucketed LPT scheduling
-        // guarantees lower levels drain first so worker-pinned `await_*` never deadlocks.
         let mut g = sch::Jobs::from_edges(r.order.len(), &r.edges, replace(&mut r.order, Vector::<u32>::new()));
         g.level.reserve(g.n);
         for j in 0..g.n {
@@ -6842,8 +6247,6 @@ fn lir_stage(p: &mut loader::Package, o: &mut CemitOut) {
             let (nj, nr) = r.reuse();
             eprint("optimizer: {} bodies, {} of them reused\n", nj, nr);
         }
-        // Each module this build emitted writes its own record, two per worker at a time (`lhold::records`),
-        // then into the image in module order: no more records wait in memory for the publication.
         if tuc.on {
             img_done = true;
             if let Some(mut w) = tuc::image_begin(&mut tuc) {
@@ -6862,7 +6265,6 @@ fn lir_stage(p: &mut loader::Package, o: &mut CemitOut) {
                 let mut recs = Vector::<String>::new();
                 let mut m0: usize = 0;
                 while m0 < n {
-                    // The next window: up to `win` modules this build emitted, with the replayed ones among them.
                     batch.truncate(0);
                     let mut m1 = m0;
                     while m1 < n && batch.len() < win {
@@ -6888,8 +6290,6 @@ fn lir_stage(p: &mut loader::Package, o: &mut CemitOut) {
                 img_ok = w.finish();
             }
         }
-        // Record exact post-optimization function references emitted by replayed units' objects and
-        // held data before `drop_held` removes them, matching a clean build byte-for-byte.
         let mut held_ref = Vector::<bool>::new();
         if whole_exe {
             held_ref.resize_default(pkg.syms.len());
@@ -6909,9 +6309,6 @@ fn lir_stage(p: &mut loader::Package, o: &mut CemitOut) {
             }
         }
         pkg.drop_held();
-        // The dyn tables' methods no dyn call of the program reads, unless code built apart may read them:
-        // a library's callers, module-level assembly, or a `dyn` value that crosses a C boundary or loses
-        // its type (`Package::trim_tables`).
         let mut has_asm = false;
         for m in 0..sealed.len() {
             has_asm = has_asm || sealed[m];
@@ -6927,8 +6324,6 @@ fn lir_stage(p: &mut loader::Package, o: &mut CemitOut) {
         if whole_exe {
             lopt::internalize_and_prune(pkg, &held_ref, cbe::lir_requested(p));
         }
-        // Each body's cold regions to functions of their own, in the cold text (`outline_cold`),
-        // followed by cold-argument outlining and post-opt exact + 1-const-diff function merging.
         lopt::outline_cold_jobs(pkg, p.jobs);
         lopt::outline_cold_args(pkg);
         if whole_exe {
@@ -6936,7 +6331,6 @@ fn lir_stage(p: &mut loader::Package, o: &mut CemitOut) {
         }
         o.lir = Some(l);
     } else if o.lir.is_some() {
-        // Strip `O_ASSUME` markers in unoptimized (`-O0`) builds so codegen emits 0 instructions.
         let mut l = replace(&mut o.lir, Option::<Box<lw::Lower>>::None).unwrap();
         let pkg = &mut l.deref_mut().pkg;
         for k in 0..pkg.bodies.len() {
@@ -6944,12 +6338,9 @@ fn lir_stage(p: &mut loader::Package, o: &mut CemitOut) {
         }
         o.lir = Some(l);
     }
-    // Without the optimizer, each module this build emitted keeps the symbols it defines (`lhold::defs`),
-    // and those of each replayed one go to the code generators as its lowering gave them.
     if tuc.on && !img_done {
         let n = p.modules.len();
         let mut recs = Vector::<String>::new();
-        // An optimizing build that stopped before its optimization keeps the previous image's records.
         if !p.lir_opt && o.lir.is_some() {
             let mut l = replace(&mut o.lir, Option::<Box<lw::Lower>>::None).unwrap();
             let pkg = &mut l.deref_mut().pkg;
@@ -6989,8 +6380,6 @@ fn lir_stage(p: &mut loader::Package, o: &mut CemitOut) {
         lcfg::mark_pkg_internal(&mut l.deref_mut().pkg, &o.asm_has);
         o.lir = Some(l);
     }
-    // The constant-time check of the `@constant_time` bodies on the LIR the generators receive, which then
-    // holds no secret mark (`lir::ct`).
     if o.lir.is_some() && p.ok {
         let mut l = replace(&mut o.lir, Option::<Box<lw::Lower>>::None).unwrap();
         if !l.deref_mut().ct_check(p) {
@@ -6998,9 +6387,6 @@ fn lir_stage(p: &mut loader::Package, o: &mut CemitOut) {
         }
         o.lir = Some(l);
     }
-    // The LIR check of the bodies this build rendered (a refused one fails the build already). A module
-    // the per-TU cache replayed passed it in the build that recorded it: SC_LIR is part of the key. A
-    // build that asks for the LIR text (`lir_out`) runs without that cache, so every body is rendered.
     if o.lir.is_some() && p.ok && o.refused.len() == 0 && cbe::lir_requested(p) {
         let mut l = replace(&mut o.lir, Option::<Box<lw::Lower>>::None).unwrap();
         if !l.deref_mut().check_all(p) {
@@ -7017,7 +6403,6 @@ fn lir_stage(p: &mut loader::Package, o: &mut CemitOut) {
                 unsafe *p.lir_out = text;
             }
         }
-        // The hooks that read the LIR (`build_system::ext::reads_ir`): this build rendered every body.
         if p.ok && ext::reads_ir() && !ext::run_stage(ext::STAGE_AFTER_IR, p, &mut l.deref_mut().pkg) {
             p.ok = false;
         }
@@ -7050,13 +6435,10 @@ fn lir_stage(p: &mut loader::Package, o: &mut CemitOut) {
     ts_phase("render");
 }
 
-/// A type publication checkpoint: the whole-package typecheck frontier (before borrow checking)
-/// and the borrow-check frontier (before emission) each end with every provisional type
-/// published under a final package id and every retained store remapped: the module tables, the
-/// constant engine, and the kept lowerings.
+/// Publish all provisional types to final package IDs and remap module tables, `p.cir`, and `keep`.
 pub(package) fn publish_checkpoint(p: &mut loader::Package, keep: *mut irl::Keep) {
     if p.tt.deref().get_ref().len() == 0 {
-        return; // module-local identity (no bind_types): nothing to publish
+        return;
     }
     p.publish_types();
     if p.cir != null {
@@ -7082,9 +6464,6 @@ pub(package) fn publish_checkpoint(p: &mut loader::Package, keep: *mut irl::Keep
     }
 }
 
-/// One line of syntax accounting for the package at phase `label` (SC_SYNTAX_STATS): node and
-/// child counts with the share inside bodies, the retained bytes of every syntax and side-table
-/// container, the source text, and the module that retains the most.
 fn syntax_stats_report(p: &loader::Package, label: str) {
     if stdlib::getenv("SC_SYNTAX_STATS") == null {
         return;
@@ -7135,8 +6514,6 @@ fn syntax_stats_report(p: &loader::Package, label: str) {
     );
 }
 
-/// The SC_TYPE_STATS report: the identity-path counters, the bytes the per-module type pools and
-/// their indexes retain, and the structural census (how many pool entries stand for one type).
 fn ty_stats_report(p: &loader::Package) {
     let mut types: u64 = 0;
     let mut insts: u64 = 0;
@@ -7226,9 +6603,6 @@ fn ty_stats_report(p: &loader::Package) {
     );
 }
 
-// A literal const-initializer element as C: string literals become str views, integers copy
-// their digits, `null` is 0, struct literals recurse with designated members (a zero-sized
-// field has none). Anything else refuses.
 fn render_const_elem(p: &loader::Package, mg: &mut mbe::Mangler, a: &Ast, src: str, eid: NodeId, out: &mut String) bool {
     let n = a.at_const(eid);
     if n.kind == NodeKind::NODE_LITERAL {
@@ -7252,7 +6626,6 @@ fn render_const_elem(p: &loader::Package, mg: &mut mbe::Mangler, a: &Ast, src: s
             );
         } else if txt.len() != 0 && txt.byte_at(0) >= 48 && txt.byte_at(0) <= 57 {
             cbe::push_c_number(txt, out);
-            // An unsigned constant past `INT64_MAX` is no implicitly unsigned C literal.
             let y = *a.type_at(a.type_of(eid));
             if y.kind == TypeKind::TYPE_BUILTIN && bt_is_unsigned(y.builtin()) {
                 out.push_str("ULL");
@@ -7260,7 +6633,6 @@ fn render_const_elem(p: &loader::Package, mg: &mut mbe::Mangler, a: &Ast, src: s
         } else if n.as_literal().token_type == TokenType::Null {
             out.push_str("0");
         } else if tk == TokenType::CharacterLiteral || tk == TokenType::ByteCharacterLiteral {
-            // The decoded value: C spells no byte literal, and a char above 127 narrows with a cast.
             let v = tok::char_literal_value(src, rsp).unwrap_or(0);
             if tk == TokenType::CharacterLiteral && v > 127 {
                 out.push_str("(char)");
@@ -7305,8 +6677,6 @@ fn render_const_elem(p: &loader::Package, mg: &mut mbe::Mangler, a: &Ast, src: s
     return false;
 }
 
-// Define every aggregate a descriptor group embeds by value: descriptor data names `FieldInfo`,
-// `MetaInfo`, ... whether or not a live body ever spells them.
 fn st_group_types(em: &mut tbe::TuEmit, cev: &iri::Interp, root: u32) {
     let groupn = cev.static_at(root).groupn;
     for gi in root..root + groupn {
@@ -7323,8 +6693,6 @@ fn st_group_types(em: &mut tbe::TuEmit, cev: &iri::Interp, root: u32) {
     }
 }
 
-// The C declarator of statics entry `gi` around `decl`: heap/array groups spell as element arrays,
-// aggregates by their (instance) names, cells by their value type.
 fn st_ctype(p: &loader::Package, mg: &mut mbe::Mangler, cev: &iri::Interp, gi: u32, decl: str, out: &mut String) bool {
     let g = cev.static_at(gi);
     let shape = g.shape;
@@ -7346,13 +6714,10 @@ fn st_ctype(p: &loader::Package, mg: &mut mbe::Mangler, cev: &iri::Interp, gi: u
     if shape == iri::SS_CELL {
         return mg.ctype(g.etm, g.ety, decl, out);
     }
-    // SS_STRUCT / SS_ENUM: the aggregate's (instance) C name, a type spelling.
     let dm = g.dm;
     let dn = g.dn;
     let da = p.module_ast_const(dm);
     if da.ext_agg(dn).is_extern {
-        // C's own type, spelled as `Mangler::ctype` spells it (a scoped header's by alias); no
-        // definition header.
         extern_c_name(p, dm, dn, out);
         if decl.len() != 0 {
             out.push_str(" ");
@@ -7389,8 +6754,6 @@ fn st_ctype(p: &loader::Package, mg: &mut mbe::Mangler, cev: &iri::Interp, gi: u
     return true;
 }
 
-// Is struct slot `idx` a zero-sized field (no C member exists for it)? Resolved under the
-// StaticObj's recorded instance args, mirroring st_field's field-ordinal indexing.
 fn st_field_zst(p: &loader::Package, mg: &mut mbe::Mangler, g: &iri::StaticObj, idx: u32) bool {
     let dm = g.dm;
     let dn = g.dn;
@@ -7413,8 +6776,6 @@ fn st_field_zst(p: &loader::Package, mg: &mut mbe::Mangler, g: &iri::StaticObj, 
     return st_zst(p, mg, g, fty);
 }
 
-// Is member type `fty` of the aggregate of statics entry `g` zero-sized under its recorded
-// instance args?
 fn st_zst(p: &loader::Package, mg: &mut mbe::Mangler, g: &iri::StaticObj, fty: TypeId) bool {
     if fty == TYPE_NONE {
         return false;
@@ -7425,8 +6786,6 @@ fn st_zst(p: &loader::Package, mg: &mut mbe::Mangler, g: &iri::StaticObj, fty: T
     return z;
 }
 
-// Bind the generic parameters of static object `g`'s aggregate to its recorded arguments; the count
-// is what `pop_subs` takes.
 fn st_push_args(p: &loader::Package, mg: &mut mbe::Mangler, g: &iri::StaticObj) usize {
     let dm = g.dm;
     let a = p.module_ast_const(dm);
@@ -7442,7 +6801,6 @@ fn st_push_args(p: &loader::Package, mg: &mut mbe::Mangler, g: &iri::StaticObj) 
     return nb;
 }
 
-// `.field` designator for member index `idx` of aggregate `(dm, dn)` (`._N` for tuples).
 fn st_field(p: &loader::Package, mg: &mut mbe::Mangler, dm: ModuleId, dn: NodeId, idx: u32, out: &mut String) {
     let a = p.module_ast_const(dm);
     if a.ext_agg(dn).is_tuple {
@@ -7468,7 +6826,6 @@ fn st_field(p: &loader::Package, mg: &mut mbe::Mangler, dm: ModuleId, dn: NodeId
     out.push_u64(idx);
 }
 
-// The C lvalue path of statics entry `gi`, rooted at its owner's name.
 fn st_path(p: &loader::Package, mg: &mut mbe::Mangler, cev: &iri::Interp, name: str, gi: u32, out: &mut String) {
     let g = cev.static_at(gi);
     if g.inode != NODE_NONE {
@@ -7490,7 +6847,6 @@ fn st_path(p: &loader::Package, mg: &mut mbe::Mangler, cev: &iri::Interp, name: 
     let pshape = pg.shape;
     let pslot = g.pslot;
     if (pshape == iri::SS_ARRAY || pshape == iri::SS_HEAP) && pg.vt != TYPE_NONE {
-        // A vector's lane through a pointer to its lane type: a register-sized vector's has no address.
         let v = String::from_str(out.as_str().slice(s0, out.len()));
         out.truncate(s0);
         out.format_into("((__typeof__({}.l[0]) *)&{})[{}]", v.as_str(), v.as_str(), pslot);
@@ -7519,20 +6875,17 @@ fn st_path(p: &loader::Package, mg: &mut mbe::Mangler, cev: &iri::Interp, name: 
     }
 }
 
-// Is statics entry `gi` zero-sized: no C object, its references spell a sentinel?
 fn st_zobj(mg: &mut mbe::Mangler, cev: &iri::Interp, gi: u32) bool {
     let g = cev.static_at(gi);
     return g.ety != TYPE_NONE && mg.is_zst(g.etm, g.ety);
 }
 
-// One relocation: a function's address or a (possibly interior) pointer into a sibling static.
 fn st_rel(p: &loader::Package, cem: &mut cbe::CEmit, cev: &iri::Interp, name: str, r: &iri::SRel, out: &mut String) bool {
     if r.kind == iri::SREL_FN {
         let tgt = cem.mg.method_target(r.fm, r.fnode);
         return cem.mg.fn_sym(r.fm, r.fnode, tgt, out);
     }
     if st_zobj(&mut cem.mg, cev, r.target) {
-        // A zero-sized object has no C storage: its address is the aligned sentinel.
         let t = cev.static_at(r.target);
         let lo = cem.mg.layout_sub(t.etm, t.ety);
         out.push_str("(void *)&");
@@ -7564,9 +6917,6 @@ fn st_rel(p: &loader::Package, cem: &mut cbe::CEmit, cev: &iri::Interp, name: st
     return true;
 }
 
-// A float constant as a C literal that converts back to the same double: 17 significant digits, a
-// `.0` when the digits alone would spell an integer constant, and compiler builtins for infinity and
-// NaN, which have no literal spelling. An f32 destination rounds this exact double as C does.
 fn push_c_float(out: &mut String, v: f64) {
     if v.is_nan() {
         out.push_str("__builtin_nan(\"\")");
@@ -7594,7 +6944,6 @@ fn push_c_float(out: &mut String, v: f64) {
     out.push_str(".0");
 }
 
-// One slot's initializer expression.
 fn st_slot(p: &loader::Package, cem: &mut cbe::CEmit, cev: &iri::Interp, name: str, gi: u32, k: u32, out: &mut String) bool {
     let g = cev.static_at(gi);
     let sl = *g.slots.at(k as usize);
@@ -7632,7 +6981,6 @@ fn st_slot(p: &loader::Package, cem: &mut cbe::CEmit, cev: &iri::Interp, name: s
         push_c_float(out, sl.f());
         return true;
     }
-    // SK_INT: unsigned pool types print unsigned (with the 64-bit suffix when the sign bit is set).
     let mut usig = false;
     if sl.ty != TYPE_NONE {
         let y = *p.module_ast_const(sl.tm).type_at(sl.ty);
@@ -7645,8 +6993,6 @@ fn st_slot(p: &loader::Package, cem: &mut cbe::CEmit, cev: &iri::Interp, name: s
     return true;
 }
 
-// `v` as a C integer literal: a negative value of an unsigned type (`usig`) prints its unsigned
-// bits with the 64-bit suffix, and i64::MIN (no C literal) prints as an expression.
 fn push_c_i64(out: &mut String, v: i64, usig: bool) {
     if usig && v < 0 {
         out.push_u64(v as u64);
@@ -7658,8 +7004,6 @@ fn push_c_i64(out: &mut String, v: i64, usig: bool) {
     }
 }
 
-// Whether statics entry `gi` is all zero bits: every slot a zero scalar (+0.0 for a float), a null
-// pointer or an all-zero aggregate. An enum is never: its tag constant need not be 0.
 fn st_all_zero(cev: &iri::Interp, gi: u32) bool {
     let g = cev.static_at(gi);
     if g.shape == iri::SS_ENUM {
@@ -7681,15 +7025,11 @@ fn st_all_zero(cev: &iri::Interp, gi: u32) bool {
     return true;
 }
 
-// Whether slot `k` of statics entry `gi` is all zero bits: an initializer leaves it out, as C zero-fills
-// a member or element it does not name. A nested `{0}` for an aggregate whose first member is an
-// aggregate (glibc's `pthread_mutex_t`) is an error under gcc's -Wmissing-braces.
 fn st_slot_zero(cev: &iri::Interp, gi: u32, k: u32) bool {
     let sl = *cev.static_at(gi).slots.at(k as usize);
     return sl.kind == iri::SK_ZERO || sl.kind == iri::SK_AGG && st_all_zero(cev, sl.child());
 }
 
-// The braced initializer of statics entry `gi`.
 fn st_init(p: &loader::Package, cem: &mut cbe::CEmit, cev: &iri::Interp, name: str, gi: u32, out: &mut String) bool {
     let g = cev.static_at(gi);
     let shape = g.shape;
@@ -7704,10 +7044,8 @@ fn st_init(p: &loader::Package, cem: &mut cbe::CEmit, cev: &iri::Interp, name: s
         }
         let ek = p.module_ast_const(g.etm).type_at(g.ety).kind;
         let escalar = ek == TypeKind::TYPE_BUILTIN || ek == TypeKind::TYPE_POINTER || ek == TypeKind::TYPE_REFERENCE || ek == TypeKind::TYPE_FUNCTION;
-        // A vector's lanes are the array inside its struct.
         let vec = g.vt != TYPE_NONE;
         out.push_str(mbe::if_s(vec, "{ { ", "{ "));
-        // An all-zero aggregate element is left out; the next element names its index.
         let mut ne: u32 = 0;
         let mut gap = false;
         for k in 0..nslots {
@@ -7749,7 +7087,6 @@ fn st_init(p: &loader::Package, cem: &mut cbe::CEmit, cev: &iri::Interp, name: s
         let mut nn = NODE_NONE;
         let nk = cem.mg.niche(dm, dn, &mut ns, &mut nn);
         cem.mg.pop_subs(nb);
-        // A zero-sized payload member has no C storage: it takes no initializer.
         let mut pay = Vector::<u32>::new();
         for k in 1..nslots {
             if !st_slot_zero(cev, gi, k) && !st_zst(
@@ -7762,8 +7099,6 @@ fn st_init(p: &loader::Package, cem: &mut cbe::CEmit, cev: &iri::Interp, name: s
             }
         }
         if nk.kind != lay::NK_NONE && pay.len() == 0 {
-            // A niche enum has no tag: `some` of a zero payload is the all-zero value, `none` the value
-            // whose niche word is its `none` value.
             if vid == ns || nk.none == 0 {
                 out.push_str("{0}");
             } else {
@@ -7808,9 +7143,7 @@ fn st_init(p: &loader::Package, cem: &mut cbe::CEmit, cev: &iri::Interp, name: s
         out.push_str(" }");
         return true;
     }
-    // SS_STRUCT.
     if nslots == 0 {
-        // Strict C11: an empty initializer list is not C.
         out.push_str("{0}");
         return true;
     }
@@ -7833,7 +7166,6 @@ fn st_init(p: &loader::Package, cem: &mut cbe::CEmit, cev: &iri::Interp, name: s
     let mut ne9: u32 = 0;
     for k in 0..nslots {
         if st_field_zst(p, &mut cem.mg, g, k) || st_slot_zero(cev, gi, k) {
-            // A zero-sized field has no C member to initialize; an all-zero one is C's default.
             continue;
         }
         if ne9 != 0 {
@@ -7847,16 +7179,12 @@ fn st_init(p: &loader::Package, cem: &mut cbe::CEmit, cev: &iri::Interp, name: s
         }
     }
     if ne9 == 0 {
-        // Every field erased or all zero.
         out.push_str("0");
     }
     out.push_str(" }");
     return true;
 }
 
-// A whole group at file scope: tentative forward declarations for every standalone auxiliary
-// (back-references and cycles resolve against them), then their definitions. The ROOT is the
-// caller's to define (its linkage differs per use).
 fn st_group(p: &loader::Package, cem: &mut cbe::CEmit, cev: &iri::Interp, name: str, root: u32, out: &mut String) bool {
     let groupn = cev.static_at(root).groupn;
     let mut gis = Vector::<u32>::new();
@@ -7876,7 +7204,6 @@ fn st_group(p: &loader::Package, cem: &mut cbe::CEmit, cev: &iri::Interp, name: 
         if !st_ctype(p, &mut cem.mg, cev, gi, &nm2, &mut dl) {
             return false;
         }
-        // A declarator that spells a const pointee already (`const T *p`) takes no second `const`.
         if !dl.as_str().starts_with("const ") {
             dl.insert_str(0, "const ");
         }
@@ -7899,9 +7226,6 @@ fn st_group(p: &loader::Package, cem: &mut cbe::CEmit, cev: &iri::Interp, name: 
     return true;
 }
 
-// Define static object `root` as `name` into `out`: its group (st_group), then
-// `<prefix><declarator> = <initializer>;`. `rootd` receives the root's declarator. False when a part
-// cannot be rendered.
 fn st_define(
     p: &loader::Package,
     cem: &mut cbe::CEmit,
@@ -7929,17 +7253,12 @@ fn st_define(
     return true;
 }
 
-// The LIR check's data for an emitted constant or static: its CTFE value `v`, its zero bytes, or its
-// captured group `root` (`Lower::static_value`, `static_zero`, `static_group`).
-// Static `name` defined in a TU of module `unit`: its LIR data is that unit's, or the unit does not
-// compile when the lowering could not define it.
 fn lir_own(cem: &mut cbe::CEmit, name: str, unit: u32) {
     if let Some(l) = &mut cem.lir {
         l.claim_data(name, unit);
     }
 }
 
-// `lir_own` of constant or static item `d`, with its `@used` and section.
 fn lir_own_item(cem: &mut cbe::CEmit, name: str, unit: u32, d: DefId) {
     lir_own(cem, name, unit);
     if cem.lir.is_some() {
@@ -8006,8 +7325,6 @@ fn lir_group(cem: &mut cbe::CEmit, cev: &iri::Interp, name: str, root: u32, ro: 
     cem.lir_put(l);
 }
 
-// `@emit_macro` template rewriting: trim trailing newlines, escape the rest as line
-// continuations, expand the paste marker (byte 1) to `##`.
 fn macro_finish(body: str, out: &mut String) {
     let mut endp = body.len();
     while endp > 0 && body.byte_at(endp - 1) == 10 {
@@ -8026,7 +7343,6 @@ fn macro_finish(body: str, out: &mut String) {
     out.push_str("\n");
 }
 
-// `<QUALIFIED>` uppercased with every non-alphanumeric flattened to `_`: the template family stem.
 fn macro_stem(mg: &mut mbe::Mangler, m: ModuleId, name: tok::Span, out: &mut String) {
     let mut q = String::new();
     mg.modpfx(m, &mut q);
@@ -8044,7 +7360,6 @@ fn macro_stem(mg: &mut mbe::Mangler, m: ModuleId, name: tok::Span, out: &mut Str
     }
 }
 
-// The `(T, _SCM_T, ..., NAME) ` macro parameter list from the declaration's generics.
 fn macro_params(p: &loader::Package, mg: &mut mbe::Mangler, m: ModuleId, gens: NodeList, out: &mut String) {
     let a = p.module_ast_const(m);
     for i in 0..gens.len {
@@ -8059,10 +7374,6 @@ fn macro_params(p: &loader::Package, mg: &mut mbe::Mangler, m: ModuleId, gens: N
     out.push_str("NAME) ");
 }
 
-// The definition of every `@simd_impl` entry the build's features hold, in table order: its body as
-// a `static inline` always-inlined C function named `__sc_si_<symbol>` (`CEmit::entry_name`),
-// rendered by a scratch emitter, so no spelling it does lands in a unit's records. The assembly gives
-// each its definition header, written only when a unit calls it.
 fn cemit_simd_entries(
     p: &mut loader::Package,
     cem: &mut cbe::CEmit,
@@ -8074,17 +7385,13 @@ fn cemit_simd_entries(
     packs: &mut Vector<mbe::WrapReq>,
 ) u64 {
     if !cem.simd_on {
-        return 0; // no unit calls an entry
+        return 0;
     }
     let mut skips: u64 = 0;
     let mut sc = cbe::CEmit::new(p);
-    // An entry is a `static inline` C function of a header, which a native build does not write.
     sc.render_all = !p.native;
-    // An entry's own vector operations keep their lane loops: no entry calls another.
     sc.simd_on = false;
-    // The planner spells an entry's call with the struct ABI.
     sc.no_split = true;
-    // A constant an entry addresses queues its definition (merged into `cem` below).
     sc.collect_demand = true;
     sc.mg.agg_on = true;
     sc.mg.share_short(&mut cem.mg);
@@ -8096,8 +7403,6 @@ fn cemit_simd_entries(
         if !cf::contains(cf::join(p.features, p.fn_union), en.fs) {
             continue;
         }
-        // A unit (a replayed one too) may call any usable entry: one that does not render is a build
-        // error.
         let mut lw = irl::Lowerer::new(p, en.module, en.node);
         let mut nm = String::from_str("__sc_si_");
         let tg = sc.mg.method_target(en.module, en.node);
@@ -8117,8 +7422,6 @@ fn cemit_simd_entries(
             &mut nm,
         );
         if ok {
-            // The backend file emits no unit: its helpers (`reg`, `vec`) splice into the entry
-            // whatever the inlining switch says, and a call left would name no definition.
             let off = dow.inl.off;
             let li = dow.lir_inlines;
             dow.inl.off = false;
@@ -8132,7 +7435,6 @@ fn cemit_simd_entries(
             }
         }
         let r0 = sc.refused.len();
-        // A native build has no object for a function only a C compile defines.
         let mut why = "the vector entry does not lower, or calls a function of its file that does not inline";
         if ok && sc.emit_fn(&lw.body, &nm) {
             if !sc.lir_take_pend_c() {
@@ -8152,9 +7454,8 @@ fn cemit_simd_entries(
     for i in 0..sc.refused.len() {
         cem.refused.push(sc.refused[i]);
     }
-    // The constants the entries address (a shuffle's index table): defined with every other one.
     for j in 0..sc.stat_items.len() {
-        let k = fnv(&sc.stat_items.at(j).sym); // before the move below
+        let k = fnv(&sc.stat_items.at(j).sym);
         if cem.stat_seen.contains(&k) {
             continue;
         }
@@ -8169,15 +7470,10 @@ fn cemit_simd_entries(
         );
         cem.stat_end.push(cem.stat_decls.len() as u32);
     }
-    // The vector structs the definitions spell: each written when a written entry needs it.
     *packs = replace(&mut sc.mg.pack_reqs, Vector::<mbe::WrapReq>::new());
     return skips;
 }
 
-// Whether every function of an extern block (`items` of module `m`) needs CPU features (`lacking`:
-// features the build lacks): its header is included where its functions are
-// (`cemit_extern_includes`), and with `lacking` it may not compile (`<wasm_simd128.h>` without
-// `-msimd128`) while no call can name its functions.
 fn extern_block_gated(p: &loader::Package, m: ModuleId, items: NodeList, lacking: bool) bool {
     let a = p.modules[m as usize].ast.get_ref();
     let mut fns = false;
@@ -8194,7 +7490,6 @@ fn extern_block_gated(p: &loader::Package, m: ModuleId, items: NodeList, lacking
     return fns;
 }
 
-// Whether a module other than the backend file imports module `m`.
 const fn imported_beyond_backends(p: &loader::Package, m: ModuleId) bool {
     let ix = p.idx();
     for x in 0..p.modules.len() {
@@ -8212,9 +7507,6 @@ const fn imported_beyond_backends(p: &loader::Package, m: ModuleId) bool {
     return false;
 }
 
-// One scoped header of `extern "C" "<header>"` blocks (`cemit_extern_includes`): its include line
-// seen from `__sc_t/`, the alias definitions of its blocks' items (`mbe::x_alias`), their tokens, the
-// checks of its blocks' types and constants, and the headers it needs before it (`pre`).
 struct XHdr {
     pub(package) line: String,
     pub(package) defs: String,
@@ -8223,20 +7515,6 @@ struct XHdr {
     pub(package) pre: Vector<u32>,
 }
 
-// `extern "C" "<header>"` blocks across the package: each unique header (module-relative realpath
-// when it resolves, else the local/system spelling heuristic) into `hdrs`, and every fn the header
-// prototypes, and every static it declares, into `backed` (call-site protos would conflict with the real
-// declarations). A scoped
-// header (`Package::extern_header_scoped`) reaches only the files that use one of its items
-// (`cemit_assemble`), which the emitter spells by alias (`mbe::x_alias`): its macros would rename any
-// other file's identifiers (`near` and `far` of <windows.h>). A header may need the headers of its
-// module's earlier blocks (`<psapi.h>` after `<windows.h>`): it includes those that come before it
-// in `hdrs`, which keeps every module's block order where the modules agree (a file includes
-// `<ws2tcpip.h>` before the `<windows.h>` another module declares first, as Winsock requires).
-// A header `super_rt.h` includes reaches every file already: it and its checks join `out`.
-// A block whose functions all need CPU features joins `gated` instead (the entries' definition
-// headers include it), and `out` only when a module beyond the backend files imports it: a program
-// that uses no vector operation keeps its forward header.
 fn cemit_extern_includes(
     p: &loader::Package,
     out: &mut String,
@@ -8245,15 +7523,12 @@ fn cemit_extern_includes(
     hdrs: &mut Vector<XHdr>,
 ) {
     let mut seen = Vector::<String>::new();
-    // The checks of the headers in `out`, after every include: a field may name a type another
-    // header defines.
     let mut checks = String::new();
-    // The forward header sits at the tree's root, the definition headers in `__sc_t/`.
     let gen_real = loader::real_path_of(&p.gen_root);
     let mut t_real = gen_real.clone();
     t_real.push_str("/__sc_t");
-    let mut toks = Set::<u64>::new(); // the alias tokens defined so far: the first header owns one
-    let mut mod_x = Vector::<u32>::new(); // the scoped headers of the module's blocks so far
+    let mut toks = Set::<u64>::new();
+    let mut mod_x = Vector::<u32>::new();
     for m in 0..p.modules.len() {
         if !p.modules[m].has_ast {
             continue;
@@ -8271,7 +7546,6 @@ fn cemit_extern_includes(
             if eb.header == NODE_NONE {
                 continue;
             }
-            // The header declares its statics: `stat_demand` declares only a header-less block's.
             for j in 0..eb.items.len {
                 let sid = a.list(eb.items)[j as usize];
                 if a.at_const(sid).kind == NodeKind::NODE_CONST && a.at_const(sid).as_const_def().is_extern {
@@ -8299,11 +7573,9 @@ fn cemit_extern_includes(
             }
             let htxt = src.slice(s0, e0);
             let mut line = String::new();
-            let mut gline = String::new(); // the same, from `__sc_t/`
+            let mut gline = String::new();
             let mut done = false;
             if p.modules[m].file.len() != 0 {
-                // Resolve next to the declaring module's file; realpath makes the tree
-                // compile from any location.
                 let fs2 = p.modules[m].file.as_str();
                 let mut dend = fs2.len();
                 while dend > 0 && fs2.byte_at(dend - 1) != b'/' {
@@ -8330,9 +7602,6 @@ fn cemit_extern_includes(
                 line.push_str(mbe::if_s(local, "\"\n", ">\n"));
                 gline.push_string(&line);
             }
-            // Each register type's layout (`@value`) is the header's: the C compiler checks it. The
-            // alignment is a lower bound: GCC aligns `__m256` to 16 bytes without AVX, to 32 with it.
-            // A C value's layout (`@layout`) is exact.
             for j in 0..eb.items.len {
                 let tid = a.list(eb.items)[j as usize];
                 if a.attr_of(tid, AttrKind::ATTR_LAYOUT) != null {
@@ -8397,7 +7666,6 @@ fn cemit_extern_includes(
                     hdrs.push(XHdr { line: gline });
                 }
                 let h = hdrs.index_mut(x);
-                // First-seen indices; the order below keeps the earlier ones.
                 for k in 0..mod_x.len() {
                     if mod_x[k] as usize != x && !h.pre.contains(&mod_x[k]) {
                         h.pre.push(mod_x[k]);
@@ -8432,11 +7700,9 @@ fn cemit_extern_includes(
         }
     }
     out.push_string(&checks);
-    // Each step places the first seen header whose `pre` are all placed, or on a cycle (two
-    // modules order two headers apart) the first seen header left.
     let nh = hdrs.len();
-    let mut rank = Vector::<u32>::new(); // first-seen index -> place, `nh` while unplaced
-    let mut at = Vector::<u32>::new(); // place -> first-seen index
+    let mut rank = Vector::<u32>::new();
+    let mut at = Vector::<u32>::new();
     for _i in 0..nh {
         rank.push(nh as u32);
     }
@@ -8461,8 +7727,6 @@ fn cemit_extern_includes(
         rank.set(c, at.len() as u32);
         at.push(c as u32);
     }
-    // Move each header to its place (`slot`: first-seen index -> current position, `cur` the
-    // inverse), then keep the `pre` placed before it, as places.
     let mut slot = Vector::<u32>::new();
     let mut cur = Vector::<u32>::new();
     for i in 0..nh {
@@ -8493,10 +7757,6 @@ fn cemit_extern_includes(
     }
 }
 
-// The alias tokens (`mbe::x_token`) of the items of extern block `items` of module `m` that C spells
-// by name into `names`, and their definitions (`#define <token> <C name>`) into `defs`: its
-// functions, statics and types as the emitter spells them, and its enumerators. A token another
-// header defines already (`toks`) stays that header's.
 fn extern_block_aliases(
     p: &loader::Package,
     m: ModuleId,
@@ -8515,7 +7775,6 @@ fn extern_block_aliases(
         if k == NodeKind::NODE_FUNCTION || k == NodeKind::NODE_CONST && a.at_const(id).as_const_def().is_extern && !a.at_const(
             id,
         ).as_const_def().c_macro {
-            // `Mangler::fn_sym` and `Mangler::const_sym`: the pin, else the name.
             let mut pin = a.attr_ref(id, AttrKind::ATTR_IMPORT);
             if pin.is_none() {
                 pin = a.attr_ref(id, AttrKind::ATTR_EXPORT);
@@ -8545,7 +7804,6 @@ fn extern_block_aliases(
         }
         x_define(&c, toks, names, defs);
         if k == NodeKind::NODE_ENUM {
-            // `Mangler::enum_tag`: the variant's own name.
             let ms = a.ext(id).aggregate.members;
             for v in 0..ms.len {
                 let vid = a.list(ms)[v as usize];
@@ -8556,7 +7814,6 @@ fn extern_block_aliases(
     }
 }
 
-// Define the alias of C name `c` (`extern_block_aliases`) unless a header defines it already.
 fn x_define(c: str, toks: &mut Set<u64>, names: &mut Vector<String>, defs: &mut String) {
     let mut t = String::new();
     mbe::x_token(c, &mut t);
@@ -8568,16 +7825,12 @@ fn x_define(c: str, toks: &mut Set<u64>, names: &mut Vector<String>, defs: &mut 
     }
 }
 
-// The C spelling of extern type `decl` of module `m`, as `Mangler::ctype` writes it: the alias of a
-// scoped header's type (`mbe::x_alias`), else `extern_c_raw`.
 fn extern_c_name(p: &loader::Package, m: ModuleId, decl: NodeId, out: &mut String) {
     let st = out.len();
     extern_c_raw(p, m, decl, out);
     mbe::x_alias(p, DefId { module: m, node: decl }, out, st);
 }
 
-// The C name of extern type `decl` of module `m`: the `@import` pin, else the name, after `struct `,
-// `union ` or `enum ` for a header type.
 fn extern_c_raw(p: &loader::Package, m: ModuleId, decl: NodeId, out: &mut String) {
     let a = p.modules[m as usize].ast.get_ref();
     let src = p.modules[m as usize].source.as_str();
@@ -8607,11 +7860,6 @@ fn extern_c_raw(p: &loader::Package, m: ModuleId, decl: NodeId, out: &mut String
     }
 }
 
-// The C condition (`cond`) that member expression `e0` has the type `t0` (pool of module `m`) a
-// header type declares for it, and its description for the message (`desc`): an integer by
-// signedness (`_Generic` over the standard integer types) and size, `_Bool`, `float`, `double`, a
-// complex type, a pointer (no arithmetic type, the size of a pointer), an extern type by exact type,
-// an array by its length at each level and then its element.
 fn header_field_check(p: &loader::Package, m: ModuleId, t0: TypeId, e0: str, cond: &mut String, desc: &mut String) {
     let a = p.modules[m as usize].ast.get_ref();
     let mut t = t0;
@@ -8620,8 +7868,6 @@ fn header_field_check(p: &loader::Package, m: ModuleId, t0: TypeId, e0: str, con
         let y = *a.type_at(t);
         if y.kind == TypeKind::TYPE_ARRAY && !y.arr_sym() {
             let n = y.as_data.arr.len as u64;
-            // A length of 0 declares C's flexible array member (`char d_name[];`), whose type is
-            // incomplete: `sizeof` rejects it, so only its element is checked.
             if n == 0 {
                 desc.push_str("a flexible array, each element ");
             } else {
@@ -8642,8 +7888,6 @@ fn header_field_check(p: &loader::Package, m: ModuleId, t0: TypeId, e0: str, con
             return;
         }
         if y.kind == TypeKind::TYPE_OPAQUE || y.kind == TypeKind::TYPE_STRUCT || y.kind == TypeKind::TYPE_ENUM {
-            // The condition names another header's type by alias, so the file includes that header;
-            // the message by its C name.
             let mut nm = String::new();
             extern_c_name(p, y.module, y.as_data.decl, &mut nm);
             cond.format_into("_Generic({}, {}: 1, default: 0)", e.as_str(), nm.as_str());
@@ -8721,8 +7965,6 @@ fn header_field_check(p: &loader::Package, m: ModuleId, t0: TypeId, e0: str, con
     assert(false, "a header type's field nests arrays at most 64 levels deep");
 }
 
-// The check of constant `cid` of an extern block of module `m` (`c_macro`): its C name, the `@import`
-// pin or its own, has the constant's value in C.
 fn header_const_check(p: &loader::Package, m: ModuleId, cid: NodeId, out: &mut String) {
     let a = p.modules[m as usize].ast.get_ref();
     let src = p.modules[m as usize].source.as_str();
@@ -8738,7 +7980,6 @@ fn header_const_check(p: &loader::Package, m: ModuleId, cid: NodeId, out: &mut S
     if v.kind == iri::IV_BOOL {
         lit.push_i64(v.i);
     } else if v.i < 0 && !bt_is_unsigned(p.module_ast_const(v.tm).type_at(v.ty).builtin()) {
-        // `-9223372036854775808LL` negates a literal too wide for `long long`.
         if v.i as u64 == 0x8000000000000000u64 {
             lit.push_str("(-9223372036854775807LL - 1)");
         } else {
@@ -8762,13 +8003,6 @@ fn header_const_check(p: &loader::Package, m: ModuleId, cid: NodeId, out: &mut S
     );
 }
 
-// The layout checks of the header types (`struct`, `union`, `enum`) of extern block `items` of module
-// `m`. The type is complete: a wrong spelling (a typedef'd type declared without its `@import`)
-// stops here, at its first use in the unit. The declaration lists every member, so the layout
-// Super-C computes from it is the header's: the size, the alignment and each field's offset must
-// match, and each declared field matches its C member (`header_field_check`), spelled as every
-// access spells it. A wrong declaration fails the C compile with a message that names it, in every
-// unit, once: the checks go into the forward header.
 fn header_type_checks(p: &loader::Package, m: ModuleId, items: NodeList, out: &mut String) {
     let a = p.modules[m as usize].ast.get_ref();
     let src = p.modules[m as usize].source.as_str();
@@ -8794,7 +8028,6 @@ fn header_type_checks(p: &loader::Package, m: ModuleId, items: NodeList, out: &m
             sname,
         );
         if sk == NodeKind::NODE_ENUM {
-            // Its constants are the header's own names, of the values Super-C gives them.
             let it = p.cir as *mut iri::Interp;
             let mut cur: i64 = -1;
             for k in 0..agg.members.len {
@@ -8835,7 +8068,6 @@ fn header_type_checks(p: &loader::Package, m: ModuleId, items: NodeList, out: &m
             }
             let fs = a.at_const(a.at_const(fid).as_data.field.name).as_data.name.text;
             let fname = src.slice(fs.start as usize, fs.end as usize);
-            // The member as every access spells it (`Mangler::field_ident`).
             let mut cf = String::new();
             switch a.attr_ref(fid, AttrKind::ATTR_IMPORT) {
                 Some(pin) => {
@@ -8874,21 +8106,9 @@ fn header_type_checks(p: &loader::Package, m: ModuleId, items: NodeList, out: &m
     }
 }
 
-// Per-body emission preparation for a lane body: drop elaboration for the bodies emission lowers
-// itself (the borrow pass elaborated every kept body already), the inliner, then bounds-check
-// elimination. The elaboration analyses, pooled: one instance rebuilds in place per body (capacity
-// kept), mirroring flow_ir's BorrowCtx; fresh builds per body dominated the allocator cost.
-// Emission-phase pool of DropCtx instances: a task checks one out and returns it, so the
-// inliner's type-translation caches warm once per pooled slot (about the worker count) instead of
-// once per task. Valid within one emission phase: every cached decision is a pure function of the
-// frozen package and its inline store. `cemit_package` resets it.
-/// A program whose module, instance and registry units hold at most this many bytes of C compiles them
-/// as one unit (`__sc_unity.c`).
 const UNITY_MAX: usize = 2 << 20;
 
-/// `CemitOut.unit`: the module's unit holds anything.
 const U_TU: u8 = 1;
-/// `CemitOut.unit`: the module's instance unit holds anything.
 const U_INST: u8 = 2;
 
 fn dctx_worker(slots: *mut Vector<Option<DropCtx>>, p: *const loader::Package, wid: usize) *mut DropCtx {
@@ -8910,29 +8130,19 @@ struct DropCtx {
     pub(package) mv: bdf::MoveFlow,
     pub(package) el: ird::ElabCtx,
     pub(package) inl: inl::InlineCtx,
-    // A native build whose LIR optimizer runs: that optimizer inlines the callees (`lir::inline`), so the
-    // Core IR's inliner runs where an emission needs its splices alone (a backend file's entry).
     pub(package) lir_inlines: bool,
     pub(package) bce: bce::Bce,
     pub(package) h2s: ir_h2s::H2s,
-    pub(package) core_ir: bool, // SC_CORE_IR development re-verification
-    pub(package) bce_stats: bool, // SC_BCE_STATS per-owner report lines
-    pub(package) validate: bool, // SC_BC_VALIDATE: every body elaborated here is verified like a kept one
-    pub(package) proved: bool, // the build proves the contracts (no `-fno-prove`)
-    /// Emission counters (SC_CEMIT_STATS): acquisition, re-lowering, inlining, drop preparation.
+    pub(package) core_ir: bool,
+    pub(package) bce_stats: bool,
+    pub(package) validate: bool,
+    pub(package) proved: bool,
     pub(package) pr: prb::Probe,
-    /// The lowering caches the task's shard uses while it runs (`cbe::CEmit::swap_caches`), kept for the
-    /// next task.
     pub(package) lc: lw::LCaches,
-    /// The same for the shard's identifier escape cache (`mbe::Mangler::swap_escapes`).
     pub(package) esc: Vector<u64>,
-    /// The same for the shard's type layout service (`mbe::Mangler::swap_layout`).
     pub(package) lay: lay::Svc,
-    /// Per-seed-module closure lowering cache, reused across modules handled by this context.
     pub(package) cl_cache: Map<u64, u64>,
     pub(package) clws: Vector<irl::Lowerer>,
-    /// While a module's section records (`deps_on`): the functions its bodies call, before and after the
-    /// inliner, as `module << 32 | node` (`tuc::dep_hash`).
     pub(package) deps: Vector<u64>,
 }
 
@@ -8964,15 +8174,12 @@ extend DropCtx {
         };
     }
 
-    // Collect the calls of the bodies this context prepares from now on when `on` (`deps`).
     fn deps_on(self: &mut Self, on: bool) {
         self.deps.truncate(0);
         self.inl.deps.truncate(0);
         self.inl.deps_on = on;
     }
 
-    // The calls collected since `deps_on`, the inliner's runs outside `apply_drops_i` included, which ends
-    // the collection.
     fn deps_off(self: &mut Self) Vector<u64> {
         self.inl.deps_on = false;
         self.deps.extend_copy(&self.inl.deps);
@@ -8980,12 +8187,10 @@ extend DropCtx {
         return replace(&mut self.deps, Vector::<u64>::new());
     }
 
-    // The calls inlined.
     fn apply_drops(self: &mut Self, lw: &mut irl::Lowerer) u32 {
         return self.apply_drops_of(lw, true);
     }
 
-    // The calls inlined.
     fn apply_drops_of(self: &mut Self, lw: &mut irl::Lowerer, allow_inline: bool) u32 {
         let dm = self.pr.start();
         let i0 = self.pr.ns[prb::P_INLINE];
@@ -8997,38 +8202,28 @@ extend DropCtx {
     }
 
     fn apply_drops_i(self: &mut Self, lw: &mut irl::Lowerer, allow_inline: bool) u32 {
-        // A body emission lowered itself (a per-instance re-lowering, a wrapper) elaborates its
-        // drops here, BEFORE the inliner: every callee splices in elaborated, so the merged body
-        // is never analyzed for ownership. A kept body arrives elaborated by the borrow pass.
+        // Elaborate drops before inlining so spliced callees never require re-analysis; BCE runs
+        // afterward on the final elaborated body.
         if !lw.body.elaborated {
             lw.body.elaborated = true;
-            // A body that can schedule no drop skips the move facts and the elaboration outright.
             if ird::may_schedule(&mut self.ow, &lw.body) {
                 self.forest.build_into(&lw.body);
-                // Drop elaboration reads the move facts only: no loan discovery here.
                 self.ow.generate_into(&lw.body, &self.forest, &mut self.facts, false);
                 self.cfg.build_into(&lw.body);
                 self.mv.build_into(&lw.body, &self.forest, &self.facts, &self.cfg);
                 ird::elaborate_into(&mut self.ow, &lw.body, &self.forest, &self.facts, &self.mv, &mut self.el);
                 ird::insert_drops(&mut lw.body, &mut self.el, &self.forest);
             }
-            // Its calls to itself become jumps, as the borrow pass converts a kept body's; the borrow
-            // pass reported the ones that cannot.
             let mut misses = Vector::<irt::TailMiss>::new();
             let _ = irt::convert(&mut lw.body, &mut self.ow, &mut misses);
             if self.validate {
                 bfi::bc_validate_elaborated(&mut self.ow, &lw.body);
             }
         }
-        // The contract checks the build does not run are skipped (a kept body's already, `skip_kept_contracts`);
-        // a call of the function to itself that an `ensures` check kept from the tail becomes a jump then
-        // (the borrow pass left such a body as it is).
         if lw.body.contracts.len() != 0 {
             let pk = lw.p();
             let checks = pk.contract_checks_run(lw.body.module);
             if checks && self.proved {
-                // A proved `ensures` check after a tail call of the function to itself leaves with
-                // the jump, so the checked build recurses in constant stack too.
                 let mut conv = irc::CoreBody::compact_from(&lw.body);
                 for i in 0..conv.contracts.len() {
                     if conv.contracts[i].kind == CT_ENSURES {
@@ -9082,12 +8277,9 @@ extend DropCtx {
                 self.pr.stop(prb::P_INLINE, im);
             }
         }
-        // Bounds-check elimination runs HERE, on the final elaborated body, so every emission
-        // path (seed, instance, closure, wrapper) proves against the exact statements it emits.
         let mut bst = bce::BceStats::new();
         let _ = bce::run(&mut lw.body, lw.p(), &mut self.bce, &mut bst, false);
         if self.core_ir {
-            // Development re-verification: every PROVEN operation must re-prove.
             let be = bce::run(&mut lw.body, lw.p(), &mut self.bce, &mut bst, true);
             if be.len() != 0 {
                 eprintln("SC_CORE_IR: {}", be);
@@ -9100,8 +8292,6 @@ extend DropCtx {
             eprint("{} owner {}:{}\n", line.as_str(), lw.body.module, lw.body.owner.node);
             line.free();
         }
-        // Post-inline Core IR heap-to-stack conversion for non-escaping fixed-size `Box<T, Global>`
-        // and proven upper-bounded `Vector<T, Global>` / `String<Global>`.
         if allow_inline && !self.inl.off {
             let h2s_n = ir_h2s::run(lw, &mut self.ow, &mut self.h2s);
             if h2s_n != 0 && self.core_ir {
@@ -9113,7 +8303,6 @@ extend DropCtx {
             }
         }
         if self.inl.deps_on {
-            // The callees the inliner looked at (spliced or not), then the calls the body keeps.
             self.deps.extend_copy(&self.inl.deps);
             self.inl.deps.truncate(0);
             for i in 0..lw.body.blocks_len() {
@@ -9127,10 +8316,6 @@ extend DropCtx {
     }
 }
 
-// The free-glue wrapper fields (frozen `__fb` convention): a CONCRETE struct's selected user
-// `free` whose body never touches some destructible owning fields gets renamed `<sym>__fb`, and
-// the public symbol wraps it, freeing each untouched field, covering every early return. `tgt`: the
-// method's target (`Mangler::method_target`).
 fn cemit_free_glue_fields(
     p: &loader::Package,
     cem: &mut cbe::CEmit,
@@ -9163,7 +8348,6 @@ fn cemit_free_glue_fields(
     for i in 0..ms.len {
         let fid = a.list(ms)[i as usize];
         let fnode = a.at_const(fid);
-        // Tuple members are bare type nodes; named members are NODE_FIELD.
         if !is_tuple && fnode.kind != NodeKind::NODE_FIELD {
             continue;
         }
@@ -9178,7 +8362,6 @@ fn cemit_free_glue_fields(
         }
         let fk = a.type_at(ft).kind;
         if fk == TypeKind::TYPE_POINTER || fk == TypeKind::TYPE_REFERENCE {
-            // Non-owning by rule: raw pointers are borrows.
             continue;
         }
         if !cem.is_destructible(m, ft) {
@@ -9200,9 +8383,6 @@ fn cemit_free_glue_fields(
     return out_f.len() != 0;
 }
 
-// The assembly of a native build, which writes no C (`cemit_assemble`): the units that hold anything
-// (`CemitOut.unit`), the owners of the dyn tables, the C `main`'s LIR, the ZST sentinels and the
-// reflection roots (`native_registry`).
 fn native_assemble(
     p: &loader::Package,
     cem: &mut cbe::CEmit,
@@ -9221,7 +8401,6 @@ fn native_assemble(
             o.unit[acc.ch.chunk_mod[i] as usize] |= U_TU;
         }
     }
-    // The instance data: block wrappers, constants, descriptor groups and dyn tables.
     let mut pe: u32 = 0;
     for i in 0..cem.sh_blk_k.len() {
         if cem.sh_blk_e[i] != pe {
@@ -9253,7 +8432,6 @@ fn native_assemble(
     if acc.have_main && !testing {
         let mm = acc.main_mod as usize;
         if acc.main_argv {
-            // The C `main` allocates a Vector<str> through Global.
             cem.mg.mark_ctx = mm as i64;
             let g9 = p.prelude_lookup("Global", true);
             let s9 = p.prelude_lookup("str", true);
@@ -9286,11 +8464,6 @@ fn native_assemble(
     }
 }
 
-// The two shared-header includes, spelled relative to a module's nested output location
-// (one `../` per `::` segment; quote includes resolve against the including file).
-// Assembly: the forward header, one type header per by-value SCC, one prototype header per
-// module, the chunk table with each chunk's shard, the shard heads and include lists of every
-// module TU and instance shard, and the registry TU (see references/output-layout.md).
 fn cemit_assemble(
     p: &mut loader::Package,
     cem: &mut cbe::CEmit,
@@ -9313,7 +8486,6 @@ fn cemit_assemble(
     o: &mut CemitOut,
 ) {
     let n = p.modules.len();
-    // The previous build's shard counts: the size policy keeps them while they fit.
     let mut prev_tus = Vector::<u32>::new();
     let mut prev_insts = Vector::<u32>::new();
     shard_meta_read(&p.gen_root, p, &mut prev_tus, &mut prev_insts);
@@ -9332,10 +8504,6 @@ fn cemit_assemble(
         }
         poff.push(c0 as u64);
     }
-    // Aggregates first named by demand-driven bodies or by other aggregates' FIELDS (chains
-    // the planner's closure never reached): replay each recorded spelling under its env; the
-    // name-keyed state map skips everything already defined. em's own list GROWS while
-    // replaying (a replayed body's field types record deeper instances); follow it.
     for src_em in [false, true] {
         let mut ri: usize = 0;
         while ri < if src_em {
@@ -9364,15 +8532,8 @@ fn cemit_assemble(
         }
     }
     o.skips += em.refused;
-    // Definition headers: one per aggregate, closure environment and payload-less enum, em's
-    // chunks in their global by-value order, then the environment structs the declaration pass
-    // did not define. A payload-less enum is also a declaration other headers copy (prototypes
-    // take it by value).
     let mut ds = DefSet::new();
     let mut fd = FwdDecls::new();
-    // The scoped extern headers (`cemit_extern_includes`) first: definition header `i` holds the
-    // headers it needs before it, header `i`'s include, its aliases and its checks, and a file
-    // includes it when its text spells one of the aliases.
     let nx = xhdrs.len() as u32;
     for i in 0..xhdrs.len() {
         let mut nm = String::from_str("__scx");
@@ -9390,10 +8551,6 @@ fn cemit_assemble(
             fd.add_header(&xhdrs[i].names[k], d);
         }
     }
-    // Array wrapper structs (`Mangler::ptr_wraps`): each is defined in the definition header of
-    // its innermost element, after the element, and its typedef line leads that header's body
-    // (the element's own members may point at it). Ordered by element, then name: the order the
-    // requests merged in never shows.
     let mut ws = Vector::<mbe::WrapReq>::new();
     {
         let mut seen = Set::<u64>::new();
@@ -9401,7 +8558,7 @@ fn cemit_assemble(
         wrap_collect(&mut cem.mg.wrap_reqs, &mut seen, &mut ws);
     }
     ws.sort_by(wrap_req_cmp);
-    let mut wfirst = Map::<u64, u32>::new(); // element name key -> its first wrapper in `ws`
+    let mut wfirst = Map::<u64, u32>::new();
     for j in 0..ws.len() {
         let k = nkey(fnv(&ws[j].elem));
         if !wfirst.contains_key(&k) {
@@ -9468,7 +8625,6 @@ fn cemit_assemble(
             let _ = ds.add(struct_def_name(body), body, acc.env_own[bi]);
         }
     }
-    // A wrapper whose element has no definition here is only ever named through pointers.
     for j in 0..ws.len() {
         if !wplaced[j] {
             let mut line = String::new();
@@ -9477,8 +8633,6 @@ fn cemit_assemble(
             fd.add(wn, &line, ANY_HOME);
         }
     }
-    // Result packs (`Mangler::ret_pack`): each in its own definition header, by name; any other
-    // file that spells one gets its typedef line.
     let mut lp0 = 0xFFFFFFFFFFFFFFFFu64 as usize;
     {
         let mut pks = Vector::<mbe::WrapReq>::new();
@@ -9486,7 +8640,6 @@ fn cemit_assemble(
         wrap_collect(&mut em.mg.pack_reqs, &mut seen, &mut pks);
         wrap_collect(&mut cem.mg.pack_reqs, &mut seen, &mut pks);
         pks.sort_by(wrap_req_cmp);
-        // The packs only the entries' definitions spell follow: written only when one is used.
         let np = pks.len();
         let mut spk = Vector::<mbe::WrapReq>::new();
         wrap_collect(si_packs, &mut seen, &mut spk);
@@ -9504,9 +8657,6 @@ fn cemit_assemble(
             fd.add(&pks[j].elem, &line, d);
         }
     }
-    // The `@simd_impl` entries' definitions (`cemit_simd_entries`), each after the headers of the
-    // feature-gated extern blocks: a unit that calls one includes its header, and the header of an
-    // entry no unit calls is not written.
     let si0 = ds.key.len();
     for i in 0..si_names.len() {
         let def = si_defs.at(i).as_str();
@@ -9517,7 +8667,6 @@ fn cemit_assemble(
         line.push_str(";\n");
         fd.add(si_names.at(i).as_str(), &line, d);
     }
-    // A backend constant (defined with the core module's) is declared in each header that names it.
     for j in 0..cem.stat_items.len() {
         if p.modules[cem.stat_items.at(j).def.module as usize].backend {
             let sl = cem.stat_decls.as_str().slice(cap_pe(&cem.stat_end, j as u32) as usize, cem.stat_end[j] as usize);
@@ -9528,10 +8677,7 @@ fn cemit_assemble(
     let mut def_used = Vector::<u8>::new();
     def_used.resize_default(nd);
     ds.stems();
-    // Typedef homes: the definition header of the aggregate; a typedef nothing defines (a
-    // zero-sized aggregate, a pointee no body needs) has no file and every header or unit that
-    // spells it gets a copy.
-    let mut tf = Vector::<u32>::with_capacity(nd); // per definition header: its typedef line (fd index + 1, 0 none)
+    let mut tf = Vector::<u32>::with_capacity(nd);
     tf.resize_default(nd);
     for pass in 0..2 {
         let src = if pass == 0 {
@@ -9557,10 +8703,8 @@ fn cemit_assemble(
             a = b + 1;
         }
     }
-    let mut incd = Vector::<u8>::new(); // per definition header: included by the file being built
+    let mut incd = Vector::<u8>::new();
     incd.resize_default(nd);
-    // Prototype headers include the carriers their `_ret` typedefs name and (`scan_def`) the
-    // element types of their array declarators: parameters and constants.
     let mut needp = Vector::<Vector<u32>>::with_capacity(n);
     needp.resize_default(n);
     for i in 0..cem.hdr_k.len() {
@@ -9571,8 +8715,6 @@ fn cemit_assemble(
             None => {},
         }
     }
-    // Prototype header bodies: `_ret` typedefs, cross-TU prototypes, constant and
-    // descriptor declarations, each by owner. Shared assert helpers go to the forward header.
     let mut ph = Vector::<String>::with_capacity(n);
     for _i in 0..n {
         ph.push(String::new());
@@ -9604,8 +8746,6 @@ fn cemit_assemble(
     for i in 0..tdecl.end.len() {
         ph.index_mut(tdecl.own[i] as usize).push_str(tdecl.at(i));
     }
-    // Every unit declares the cross-TU declarations its text spells (`XDecls`), and includes no
-    // prototype header.
     let mut xd = XDecls::new();
     for i in 0..xhdrs.len() {
         for k in 0..xhdrs[i].names.len() {
@@ -9616,16 +8756,11 @@ fn cemit_assemble(
         xd.add_all(&ph[m], &fd);
     }
     {
-        // The forward header: fixed runtime text, extern headers, then the copies its other
-        // declarations spell. The forward header includes no definition header: a prototype that
-        // needs one (an array declarator of an aggregate, which C needs complete, or the alias of a
-        // scoped extern header's type) is a declaration of the units that call it (`split_protos`).
         let mut protos = String::new();
         let mut xp = String::new();
         let mut deps = Vector::<u32>::new();
         split_protos(&cem.extern_protos, &mut fd, &mut incd, &mut deps, &mut protos, &mut xp);
         if cem.blk_protos.len() != 0 {
-            // The pool's C-callable entry point (std::parallel::blocking, symbol pinned @export).
             protos.push_str("void __sc_blocking_run(void (*__r)(void *), void *__e);\n");
         }
         split_protos(&cem.blk_protos, &mut fd, &mut incd, &mut deps, &mut protos, &mut xp);
@@ -9644,8 +8779,6 @@ fn cemit_assemble(
             "#ifndef SC_CEMIT_FWD_H\n#define SC_CEMIT_FWD_H\n#include \"super_rt.h\"\n#include <math.h>\n#include <pthread.h>\ntypedef struct { const uint8_t *ptr; size_t len; } SCslice;\ninline void *__sc_wrap(const void *p) { return (void *)p; }\n#pragma GCC diagnostic ignored \"-Wunused-but-set-variable\"\n#pragma GCC diagnostic ignored \"-Wunused-variable\"\n#pragma GCC diagnostic ignored \"-Wunused-function\"\n#pragma GCC diagnostic ignored \"-Wunused-parameter\"\n#pragma GCC diagnostic ignored \"-Wunused-label\"\n",
         );
         fh.push_string(ext_incs);
-        // A scoped extern header a declaration or a check here names (a dyn table of a header type):
-        // every file sees it.
         deps.clear();
         fd.scan_def(ext_incs.as_str(), NO_HOME, 0, &mut incd, &mut deps);
         fd.scan_def(&rest, NO_HOME, 0, &mut incd, &mut deps);
@@ -9662,7 +8795,6 @@ fn cemit_assemble(
         fh.push_str("#endif\n");
         o.fwd_h = fh;
     }
-    // Chunk table and per-TU / per-owner chunk lists.
     for i in 0..acc.ch.chunk_mod.len() {
         o.ck_off.push(acc.ch.chunk_off[i] as u32);
         o.ck_end.push(acc.ch.chunk_end[i] as u32);
@@ -9673,7 +8805,6 @@ fn cemit_assemble(
             o.tu_chunks.index_mut(acc.ch.chunk_mod[i] as usize).push(i as u32);
         }
     }
-    // Prototype headers (a module with a TU always gets one).
     for m in 0..n {
         let has_tu = o.tu_chunks[m].len() != 0 || acc.have_main && !testing && m as u64 == acc.main_mod;
         if ph[m].len() == 0 && !has_tu {
@@ -9707,8 +8838,6 @@ fn cemit_assemble(
     let mut sdefs9 = Set::<u64>::new();
     struct_def_names(&ds.body.txt, &mut sdefs9);
     let recs9 = inst_recs(p);
-    // Instance-shard data heads by owner: block wrappers, constant definitions, descriptor
-    // groups and dyn tables.
     let mut ih = Vector::<String>::with_capacity(n);
     for _i in 0..n {
         ih.push(String::new());
@@ -9738,12 +8867,7 @@ fn cemit_assemble(
             }
         }
     }
-    // Per-module TU shards and per-owner instance shards: chunk shards from the stable item hash
-    // (a static closure follows the body before it), shard heads (static prototypes; head 0 of a
-    // module TU also carries its asserts, of an instance shard its data definitions), then the
-    // include lists from the spelling rows (the heads spell types too).
     if acc.have_main && !testing && acc.main_argv {
-        // The C `main` wrapper (a fixed text) allocates a Vector<str> through Global.
         cem.mg.mark_ctx = acc.main_mod as i64;
         let g9 = p.prelude_lookup("Global", true);
         let s9 = p.prelude_lookup("str", true);
@@ -9760,14 +8884,10 @@ fn cemit_assemble(
     let tnr = TnRows::new(&cem.mg, 2 * n + 1);
     let mut pend = Vector::<u32>::new();
     let mut dv = Vector::<u32>::new();
-    // Per module: the definition headers its TU and its instance unit include (`tu_x`, `inst_x`).
     let mut tu_dv = Vector::<Vector<u32>>::new();
     tu_dv.resize_default(n);
     let mut inst_dv = Vector::<Vector<u32>>::new();
     inst_dv.resize_default(n);
-    // The declarations each module TU (row t) and instance unit (row n + t) spells: its chunks, the
-    // instance data heads and the C `main` wrapper. The other head text (static prototypes, the
-    // asserts) names no declaration but its own `_ret` typedefs, which the definitions name too.
     let mut tail9 = String::new();
     if acc.have_main && !testing {
         cemit_main_wrapper(&mut tail9, acc.main_argv);
@@ -9786,7 +8906,7 @@ fn cemit_assemble(
         p.jobs,
         &mut rsel,
     );
-    let mut lay = Vector::<String>::with_capacity(nd); // per definition header: its layout checks
+    let mut lay = Vector::<String>::with_capacity(nd);
     lay.resize_default(nd);
     for pass in 0..2 {
         for t in 0..n {
@@ -9809,8 +8929,6 @@ fn cemit_assemble(
             };
             let mut nsh = shard_rule(p, t, is_inst) as usize;
             if nsh == 0 {
-                // The module's rendered C: its chunks (bounds in the chunk table) plus the
-                // prototype lines walked below (the static ones become the shard heads).
                 let mut bytes: usize = 0;
                 for k in 0..cks.len() {
                     let i = cks[k] as usize;
@@ -9866,15 +8984,12 @@ fn cemit_assemble(
                 continue;
             }
             if p.modules[t].has_ast {
-                // Folded module-level static_asserts leave their record in the C (parity with
-                // the checker: a false one already failed the build).
                 let head0 = heads.index_mut(0);
                 let a9 = p.module_ast_const(t as ModuleId);
                 let its9 = a9.at_const(a9.root).as_data.program.items;
                 for i9 in 0..its9.len {
                     let nid9 = a9.list(its9)[i9 as usize];
                     if a9.at_const(nid9).kind == NodeKind::NODE_ASM {
-                        // A module-level `asm` is file-scope basic assembly in its module's unit.
                         let tsp9 = a9.at_const(a9.ext(nid9).asm_stmt.template).as_data.literal.raw;
                         head0.push_str("__asm__(");
                         cbe::push_c_asm_str(
@@ -9898,8 +9013,6 @@ fn cemit_assemble(
                     head0.push_str(");\n");
                 }
                 cem.mg.mark_ctx = t as i64;
-                // The checks of emitted types land in their headers: the unit spells only extern
-                // types, which need no edge.
                 cem.mg.no_edges = true;
                 cemit_layout_asserts(p, cem, t as ModuleId, &recs9, &sdefs9, &ds, &mut lay, head0);
                 cem.mg.no_edges = false;
@@ -9931,15 +9044,9 @@ fn cemit_assemble(
             o.unit[t] |= U_TU;
         }
     }
-    // Definition header texts: the forward header, the headers of the types the body embeds by
-    // value (the by-value graph is acyclic, so no header needs its own include), its typedef
-    // line, copies of the other declarations it spells, the body, its layout checks.
     let mut deps = Vector::<u32>::new();
-    // Per definition header: the definition headers it includes (`x_reach`).
     let mut ddeps = Vector::<Vector<u32>>::new();
     ddeps.resize_default(nd);
-    // The used entries' vector structs: lazy packs a used entry spells by value, then the 16-byte
-    // chunk pack a used wide one names (`Mangler::vec_def`), which names no pack.
     let ne = nd - si0;
     let lazy = if lp0 < si0 {
         si0 - lp0
@@ -9992,7 +9099,6 @@ fn cemit_assemble(
             t.push_string(&ds.stem[x]);
             t.push_str(".h\"\n");
         }
-        // A scoped header after the headers it needs.
         if d as u32 < nx {
             t.push_string(&xhdrs[d].line);
         }
@@ -10011,15 +9117,10 @@ fn cemit_assemble(
     }
     let xr = x_reach(nx, &ddeps);
     for t in 0..n {
-        // wasm's C library compiles with its own flags (`c_build_files`).
         let lc = p.is_libc(t as i32);
         o.tu_x.set(t, lc || x_any(&xr, &tu_dv[t]));
         o.inst_x.set(t, lc || x_any(&xr, &inst_dv[t]));
     }
-    // The registry TU includes every scoped extern header that has checks and that no unit includes, so
-    // they run once also where no unit uses the header's items (a constant that folds to its value). In a
-    // native build, whose modules' units may not compile, it includes every one, and it is the C unit that
-    // checks the extern blocks against their headers.
     let used = unit_reach(ddeps.len(), &ddeps, &tu_dv, &inst_dv);
     let mut xall = String::new();
     for d in 0..nx {
@@ -10033,9 +9134,6 @@ fn cemit_assemble(
         o.tus.set(t, replace(acc.ch.bufs.index_mut(t), String::new()));
     }
     o.inst_c = replace(acc.ch.bufs.index_mut(n), String::new());
-    // The registry TU, in every program: the external definitions of the inline helpers of
-    // `super_rt.h` and `__sc_fwd.h` (`SC_RT_EXTERNS`), ZST sentinels and the reflection registry (sorted
-    // roots, one pointer table, one registration entry point; lookups never depend on constructor order).
     {
         let mut rg = String::new();
         rg.push_string(&cem.sent_defs);
@@ -10100,23 +9198,13 @@ fn cemit_assemble(
     }
 }
 
-/// The key of C name FNV `h` in the declaration and definition tables: bit 0 is free for the
-/// definition flag of the spelling rows (see `Mangler::tn_key`).
 const fn nkey(h: u64) u64 {
     return h & 0xFFFFFFFFFFFFFFFE;
 }
 
-/// The home of a declaration the forward header holds.
 const NO_HOME: u32 = 0xFFFFFFFF;
-/// The home of a declaration no file holds: every header or unit that spells it gets a copy.
 const ANY_HOME: u32 = 0xFFFFFFFE;
 
-/// The forward declarations of the emitted C, each in at most one home: an aggregate typedef and
-/// a payload-less enum in the definition header of the type. Any other header gets a copy of each
-/// one its text spells (C11 allows a repeated typedef; an enum copy keeps its include guard), so
-/// no file depends on the declarations of types it does not spell.
-// Scan forward in `text` from `*i` for the next declared identifier key in `keys`,
-// updating paren nesting `*depth` when non-null; returns `0xFFFFFFFF` at end of text.
 fn c_next_key(filt: &Vector<u64>, keys: &Map<u64, u32>, text: str, i: &mut usize, track_depth: bool, depth: &mut u32) u32 {
     let n = text.len();
     while *i < n {
@@ -10157,12 +9245,12 @@ fn c_next_key(filt: &Vector<u64>, keys: &Map<u64, u32>, text: str, i: &mut usize
 }
 
 struct FwdDecls {
-    pub(package) seg: Segs, // declaration texts
-    pub(package) home: Vector<u32>, // per declaration: its definition header, NO_HOME or ANY_HOME
-    pub(package) always: Vector<bool>, // per declaration: an alias of a scoped extern header, whose file every use includes
-    keys: Map<u64, u32>, // name FNV -> declaration index
-    filt: Vector<u64>, // 65536-bit filter over the name FNVs: most identifiers stop here
-    stamp: Vector<u32>, // per declaration: the serial of the last header that took it
+    pub(package) seg: Segs,
+    pub(package) home: Vector<u32>,
+    pub(package) always: Vector<bool>,
+    keys: Map<u64, u32>,
+    filt: Vector<u64>,
+    stamp: Vector<u32>,
     hits: Vector<u32>,
     serial: u32,
 }
@@ -10194,27 +9282,19 @@ extend FwdDecls {
         return true;
     }
 
-    /// Record declaration `text` of `name` homed in `home`; false when `name` already has one.
     fn add(self: &mut Self, name: str, text: str, home: u32) bool {
         return self.add_in(name, text, home, false);
     }
 
-    /// Record alias token `name` of the scoped extern header of definition header `home`
-    /// (`mbe::x_alias`): a file that spells it includes that header (`scan`). False when `name`
-    /// already has a declaration.
     fn add_header(self: &mut Self, name: str, home: u32) bool {
         return self.add_in(name, "", home, true);
     }
 
-    // Whether a file whose included definition headers are marked in `inc` (and that is itself
-    // `own`) already sees declaration `k`.
     const fn seen(self: &Self, k: u32, own: u32, inc: &Vector<u8>) bool {
         let home = self.home[k as usize];
         return home == own || home == NO_HOME || home != ANY_HOME && inc[home as usize] != 0;
     }
 
-    /// Append to `out`, in declaration order, every declaration `text` spells that the file
-    /// (`own`, including the definition headers marked in `inc`) does not already see.
     fn copy(self: &mut Self, text: str, own: u32, inc: &Vector<u8>, out: &mut String) {
         self.serial += 1;
         self.hits.clear();
@@ -10236,19 +9316,11 @@ extend FwdDecls {
         self.flush(out);
     }
 
-    /// Queue every declaration header text `text` (of definition header `own`) spells, and append
-    /// to `deps` (once each, marked in `inc`) the definition headers of the types C needs complete
-    /// there: the element type of every array declarator (`T x[2]`, `T (*p)[2]`, also in a
-    /// function-pointer parameter) and a declared name followed by a declarator name rather than
-    /// `*` or `(` within `by_val` levels of parentheses: none, 1 for a definition body (outside
-    /// parentheses), 2 for a function definition (its parameters too); and the scoped extern header
-    /// of every alias (`add_header`). `flush_unseen` then writes the copies the file still needs.
     fn scan_def(self: &mut Self, text: str, own: u32, by_val: u32, inc: &mut Vector<u8>, deps: &mut Vector<u32>) {
         self.begin();
         self.scan(text, own, by_val, inc, deps);
     }
 
-    /// `scan_def` into the declarations already queued since `begin`.
     fn scan(self: &mut Self, text: str, own: u32, by_val: u32, inc: &mut Vector<u8>, deps: &mut Vector<u32>) {
         let n = text.len();
         let mut i: usize = 0;
@@ -10279,8 +9351,6 @@ extend FwdDecls {
         }
     }
 
-    /// Append to `out`, in declaration order, the queued declarations the file (see `seen`) does
-    /// not already see.
     fn flush_unseen(self: &mut Self, own: u32, inc: &Vector<u8>, out: &mut String) {
         self.hits.sort();
         for j in 0..self.hits.len() {
@@ -10290,7 +9360,6 @@ extend FwdDecls {
         }
     }
 
-    /// The declaration of name key `h` (`nkey`), 0xFFFFFFFF when none.
     fn find(self: &Self, h: u64) u32 {
         return switch self.keys.get(&h) {
             Some(v) => *v,
@@ -10298,7 +9367,6 @@ extend FwdDecls {
         };
     }
 
-    /// Queue declaration `k` for the next `flush` unless the file (see `seen`) already sees it.
     fn want(self: &mut Self, k: u32, own: u32, inc: &Vector<u8>) {
         if self.stamp[k as usize] != self.serial && !self.seen(k, own, inc) {
             self.stamp.set(k as usize, self.serial);
@@ -10306,13 +9374,11 @@ extend FwdDecls {
         }
     }
 
-    /// Start a new file for `want`.
     fn begin(self: &mut Self) {
         self.serial += 1;
         self.hits.clear();
     }
 
-    /// Append the queued declarations to `out` in declaration order.
     fn flush(self: &mut Self, out: &mut String) {
         self.hits.sort();
         for j in 0..self.hits.len() {
@@ -10321,16 +9387,14 @@ extend FwdDecls {
     }
 }
 
-/// The definition headers: per header its C name and body (`own` = the owner module), the FNV of
-/// its name, the index by FNV and the file stem.
 struct DefSet {
     pub(package) name: Segs,
     pub(package) body: Segs,
     pub(package) key: Vector<u64>,
-    pub(package) idx: Map<u64, u32>, // name key (`nkey`) -> header
+    pub(package) idx: Map<u64, u32>,
     pub(package) stem: Vector<String>,
-    rank: Vector<u32>, // per header: its position in stem order
-    order: Vector<u32>, // per position in stem order: the header
+    rank: Vector<u32>,
+    order: Vector<u32>,
 }
 
 extend DefSet {
@@ -10338,7 +9402,6 @@ extend DefSet {
         return DefSet { name: Segs::new(), body: Segs::new() };
     }
 
-    /// Add the definition `body` of C name `nm` owned by `own`; its index.
     fn add(self: &mut Self, nm: str, body: str, own: ModuleId) u32 {
         let d = self.key.len() as u32;
         let h = nkey(fnv(nm));
@@ -10354,9 +9417,6 @@ extend DefSet {
         return d;
     }
 
-    /// Name every header: its C name when that has at most STEM_MAX bytes, else the first
-    /// STEM_KEEP bytes and the 16 hex digits of the name's FNV. Names that fold to one stem
-    /// case-insensitively (macOS and Windows file systems) all take the hashed form.
     fn stems(self: &mut Self) {
         let nd = self.key.len();
         let mut fv = Vector::<u64>::with_capacity(nd);
@@ -10390,15 +9450,11 @@ extend DefSet {
                     stem_of(self.name.at(d), self.key[d], true, &mut st);
                     self.stem.set(d, st);
                 }
-                // Distinct 64-bit name hashes cannot fold together.
                 let f = fold_hash(&self.stem[d]);
                 assert(!again.contains(&f));
                 again.insert(f);
             }
         }
-        // Stem order by a merge sort over the indexes: the first eight bytes compare as one
-        // big-endian word, the rest only on a tie (`sort_by` spent its time in indirect
-        // byte-wise comparisons of the long shared prefixes).
         let mut pre = Vector::<u64>::with_capacity(nd);
         for d in 0..nd {
             let st = self.stem[d].as_str();
@@ -10446,7 +9502,6 @@ extend DefSet {
         }
     }
 
-    // Stem `a` sorts before or equal to stem `b` (`pre`: their first eight bytes, big-endian).
     const fn stem_le(self: &Self, pre: &Vector<u64>, a: u32, b: u32) bool {
         let pa = pre[a as usize];
         let pb = pre[b as usize];
@@ -10456,7 +9511,6 @@ extend DefSet {
         return str_cmp(&self.stem[a as usize], &self.stem[b as usize]) <= 0;
     }
 
-    /// Order distinct header indexes by stem (the include order of every file).
     fn sort_by_stem(self: &Self, v: &mut Vector<u32>) {
         for i in 0..v.len() {
             v.set(i, self.rank[v[i] as usize]);
@@ -10468,12 +9522,9 @@ extend DefSet {
     }
 }
 
-/// Longest C name used as a file stem as is.
 const STEM_MAX: usize = 40;
-/// Bytes of a longer name a hashed stem keeps.
 const STEM_KEEP: usize = 23;
 
-// The stem of definition header `nm` (name FNV `h`): see `DefSet::stems`.
 fn stem_of(nm: str, h: u64, hashed: bool, out: &mut String) {
     if !hashed && nm.len() <= STEM_MAX {
         out.push_str(nm);
@@ -10484,7 +9535,6 @@ fn stem_of(nm: str, h: u64, hashed: bool, out: &mut String) {
     out.push_hex(h, false);
 }
 
-// The FNV of `s` with ASCII letters folded to lower case.
 const fn fold_hash(s: str) u64 {
     let mut h: u64 = 0xcbf29ce484222325;
     for i in 0..s.len() {
@@ -10494,11 +9544,6 @@ const fn fold_hash(s: str) u64 {
     return h;
 }
 
-// The include prefix of a module's TU shards or instance shards (spelling context `src`, directory
-// depth `d`): the forward header, the definition headers of the types its text and the declarations
-// `sel` (of `xd`, the ones the text spells) need complete, copies of the type declarations it and
-// those declarations name only through pointers, then the declarations: no prototype header.
-// `pend` and `dv` are scratch.
 fn unit_incs(
     cem: &cbe::CEmit,
     ds: &DefSet,
@@ -10515,13 +9560,11 @@ fn unit_incs(
 ) String {
     let mut inc = String::new();
     inc_line(d, "__sc_fwd", ".h", &mut inc);
-    // The row holds repeats: `incd` and the declaration stamps drop them without a sort.
     pend.clear();
     dv.clear();
     {
         let r = cem.mg.um_row(src);
         for k in rows.off[r] as usize..rows.off[r + 1] as usize {
-            // One lookup per entry: a type's declaration is homed in its definition header.
             let key = rows.key[k];
             let dk = fd.find(nkey(key));
             if dk == 0xFFFFFFFF {
@@ -10537,14 +9580,11 @@ fn unit_incs(
             }
         }
     }
-    // The declarations: the `_ret` typedefs first (a prototype's result names one), which need their
-    // result carrier complete; the array declarators of the others need their element types.
     let mut tdefs = String::new();
     let mut decls = String::new();
     for k in 0..sel.len() {
         let xh = xd.hdr[sel[k] as usize];
         if xh != NO_HOME {
-            // An alias of a scoped extern header: the unit includes the header's definition header.
             if incd[xh as usize] == 0 {
                 incd.set(xh as usize, 1);
                 used.set(xh as usize, 1);
@@ -10581,17 +9621,12 @@ fn unit_incs(
     return inc;
 }
 
-/// The cross-TU declarations of the prototype headers, one per declared name: `_ret` typedefs,
-/// prototypes, constant and descriptor declarations. A unit declares the ones its text spells
-/// (`xd_rows`) in place of including the prototype headers: most units call few of the functions
-/// a header declares, and C parses every declaration it includes (on the compiler's build, about 10%
-/// of the clang compile and 4% of the gcc one).
 struct XDecls {
-    pub(package) seg: Segs, // declaration texts, in prototype-header order
-    pub(package) tdef: Vector<bool>, // per declaration: a `_ret` typedef
-    pub(package) hdr: Vector<u32>, // per declaration: the definition header of a scoped extern header's alias, else NO_HOME
-    keys: Map<u64, u32>, // name FNV -> declaration
-    filt: Vector<u64>, // 65536-bit filter over the name FNVs: most identifiers stop here
+    pub(package) seg: Segs,
+    pub(package) tdef: Vector<bool>,
+    pub(package) hdr: Vector<u32>,
+    keys: Map<u64, u32>,
+    filt: Vector<u64>,
 }
 
 extend XDecls {
@@ -10601,8 +9636,6 @@ extend XDecls {
         return XDecls { seg: Segs::new(), filt: filt };
     }
 
-    // Record alias token `name` of the scoped extern header of definition header `d`: a unit that
-    // spells it includes that header. A name recorded already keeps its entry.
     fn add_header(self: &mut Self, name: str, d: u32) {
         let h = nkey(fnv(name));
         if self.keys.contains_key(&h) {
@@ -10616,15 +9649,10 @@ extend XDecls {
         self.hdr.push(d);
     }
 
-    // Record each declaration of prototype header body `text` (one per line; a line that does not end
-    // a declaration continues it) under its declared name, unless `fd` declares that name (a backend
-    // constant every file that names it copies) or a declaration of it is recorded already.
     fn add_all(self: &mut Self, text: str, fd: &FwdDecls) {
         let mut a: usize = 0;
         let mut b: usize = 0;
         while b < text.len() {
-            // A guarded block (a thread-local's accessor, `CEmit::tls_accessor`) is one declaration
-            // through its `#endif` line, whatever its other lines end with.
             let blk = b == a && text.slice(a, text.len()).starts_with("#ifndef ");
             if blk {
                 let k = text.slice(a, text.len()).find("\n#endif\n");
@@ -10656,8 +9684,6 @@ extend XDecls {
         }
     }
 
-    // Append to `out` each declaration `text` names that `stamp` (per declaration) has not marked
-    // with `serial` yet, and mark it.
     fn spells(self: &Self, text: str, stamp: &mut Vector<u32>, serial: u32, out: &mut Vector<u32>) {
         let mut i: usize = 0;
         let mut dummy: u32 = 0;
@@ -10674,7 +9700,6 @@ extend XDecls {
     }
 }
 
-/// One worker's share of `xd_rows`: the rows `rows[lo..hi]` of `n` modules.
 struct XdTask {
     pub(package) xd: *const XDecls,
     pub(package) tu: *const Vector<Vector<u32>>,
@@ -10693,7 +9718,6 @@ struct XdTask {
     pub(package) hi: usize,
 }
 
-// Tasks only read the texts and the declarations, and write disjoint result rows.
 unsafe extend XdTask as Send {}
 
 fn xd_range(t: XdTask) {
@@ -10726,7 +9750,6 @@ fn xd_range(t: XdTask) {
         } else if m == t.main_mod {
             xd.spells(unsafe str::from_raw(t.tail, t.tail_len), &mut stamp, serial, out);
         }
-        // A prototype names the `_ret` typedef of its result, which the text may not.
         let nsel = out.len();
         for k in 0..nsel {
             if !xd.tdef[out[k] as usize] {
@@ -10737,11 +9760,6 @@ fn xd_range(t: XdTask) {
     }
 }
 
-// The declarations of `xd` each unit row spells, ascending, into `out`: row `t` the module TU of `t`
-// (chunks `tu[t]` of `bufs[t]`, and `tail` for module `main_mod`), row `n + t` its instance shards
-// (chunks `inst[t]` of `bufs[n]`, and the data heads `ih[t]`). Every row is independent: on up to
-// XD_WORKERS workers (one when `jobs` is 1), each taking the largest unassigned row while it has the
-// fewest bytes.
 fn xd_rows(
     xd: &XDecls,
     tu: &Vector<Vector<u32>>,
@@ -10758,8 +9776,6 @@ fn xd_rows(
     let n = tu.len();
     out.resize_default(2 * n);
     let nw = pick(jobs == 1, 1, jobs.max(1) as usize);
-    // Rows by bytes, largest first, dealt to the least loaded worker: `rows` holds each worker's
-    // rows in turn, from `at[w]`.
     let mut size = Vector::<u64>::with_capacity(2 * n);
     for r in 0..2 * n {
         let cks = if r < n {
@@ -10841,10 +9857,6 @@ fn xd_rows(
     wg.wait_masked();
 }
 
-// The name declaration `dl` (one C declaration of a prototype header) declares: a typedef's last
-// identifier; a function's, the first identifier a `(` follows but an attribute's, or a parenthesized
-// `(name)(` one; a pointer object's, the one after `(*`; another object's (`extern`), the last
-// identifier before `[`, `=` or `;` outside parentheses.
 const fn decl_name(dl: str) str {
     let n = dl.len();
     let mut i: usize = 0;
@@ -10859,7 +9871,6 @@ const fn decl_name(dl: str) str {
         }
         return dl.slice(s, e - 1);
     }
-    // An object declaration (`extern _Alignas(64) float A[16];`) is no function.
     let obj = dl.starts_with("extern ");
     let mut last = dl.slice(0, 0);
     while i < n {
@@ -10881,7 +9892,6 @@ const fn decl_name(dl: str) str {
             }
         }
         if c == b'(' && !obj {
-            // An `@export` function's parenthesized declarator name (`CEmit::decl_name`): `(name)(`.
             let mut j = i + 1;
             while j < n && c_ident_byte(dl.byte_at(j)) {
                 j += 1;
@@ -10901,7 +9911,6 @@ const fn decl_name(dl: str) str {
         let id = dl.slice(s, i);
         if i < n && dl.byte_at(i) == b'(' {
             if obj || id == "__attribute__" {
-                // Skip the parenthesized arguments of an attribute (or of an object's `_Alignas`).
                 let mut depth: i32 = 0;
                 while i < n {
                     let c2 = dl.byte_at(i);
@@ -10924,15 +9933,12 @@ const fn decl_name(dl: str) str {
     return last;
 }
 
-/// The type-need log (`Mangler::tn_key`) grouped by row: row `r`'s keys are
-/// `key[off[r]..off[r + 1]]`, in log order.
 struct TnRows {
     pub(package) off: Vector<u32>,
     pub(package) key: Vector<u64>,
 }
 
 extend TnRows {
-    // Group the log of `mg` into `nrows` rows (a counting sort: one pass to count, one to place).
     fn new(mg: &mbe::Mangler, nrows: usize) TnRows {
         let mut off = Vector::<u32>::new();
         off.resize_default(nrows + 1);
@@ -10955,9 +9961,6 @@ extend TnRows {
     }
 }
 
-// Append each prototype line of `text` to `unit` when it needs a definition header
-// (`FwdDecls::scan_def`: an array declarator's element, a scoped extern header's alias), else to
-// `fwd`. A unit that calls one declares it (`XDecls`) after the headers it needs (`unit_incs`).
 fn split_protos(
     text: str,
     fd: &mut FwdDecls,
@@ -10981,8 +9984,6 @@ fn split_protos(
         if deps.len() == 0 {
             fwd.push_str(line);
         } else {
-            // A unit declaration (`XDecls`) keys a function by its name: `decl_name` reads an
-            // `extern` line as an object's, and C needs no `extern` on a prototype.
             unit.push_str(
                 if line.starts_with("extern ") {
                     line.slice(7, line.len())
@@ -10995,7 +9996,6 @@ fn split_protos(
     }
 }
 
-// `#include "<../ x depth>__sc_t/<stem>.h"`: a definition header seen from depth `depth`.
 fn def_inc(depth: u32, stem: str, out: &mut String) {
     out.push_str("#include \"");
     for _d in 0..depth {
@@ -11006,7 +10006,6 @@ fn def_inc(depth: u32, stem: str, out: &mut String) {
     out.push_str(".h\"\n");
 }
 
-// The include guard of definition header `stem`.
 fn def_guard(stem: str, out: &mut String) {
     out.push_str("#ifndef SC_D_");
     out.push_str(stem);
@@ -11015,7 +10014,6 @@ fn def_guard(stem: str, out: &mut String) {
     out.push_str("\n");
 }
 
-// Move every request of `src` whose name is not in `seen` to `out`.
 fn wrap_collect(src: &mut Vector<mbe::WrapReq>, seen: &mut Set<u64>, out: &mut Vector<mbe::WrapReq>) {
     for i in 0..src.len() {
         if !seen.contains(&src[i].h) {
@@ -11025,7 +10023,6 @@ fn wrap_collect(src: &mut Vector<mbe::WrapReq>, seen: &mut Set<u64>, out: &mut V
     }
 }
 
-// Wrapper requests by element name, then by definition (which starts with the wrapper's name).
 const fn wrap_req_cmp(a: &mbe::WrapReq, b: &mbe::WrapReq) i32 {
     let c = str_cmp(&a.elem, &b.elem);
     if c != 0 {
@@ -11034,7 +10031,6 @@ const fn wrap_req_cmp(a: &mbe::WrapReq, b: &mbe::WrapReq) i32 {
     return str_cmp(&a.body, &b.body);
 }
 
-// The typedef line of struct `nm`.
 fn wrap_typedef(nm: str, out: &mut String) {
     out.push_str("typedef struct ");
     out.push_str(nm);
@@ -11051,9 +10047,6 @@ const fn struct_def_name(body: str) str {
     return body.slice(7, e);
 }
 
-// The class of each byte for the C text scans: C_IDENT for a byte of a C identifier (or of a number,
-// which never names a declaration), C_OPEN for a quote or a slash, which can start a literal or a
-// comment (`c_skip`), 0 for any other. One load per byte instead of a chain of compares.
 const C_IDENT: u8 = 1;
 const C_OPEN: u8 = 2;
 const C_CLASS: [u8; 256] = c_classes();
@@ -11062,7 +10055,6 @@ const fn c_classes() [u8; 256] {
     let mut t = [0u8; 256];
     for i in 0..256usize {
         let c = i as u8;
-        // `i` stays below the 256 entries.
         if c >= b'a' && c <= b'z' || c >= b'A' && c <= b'Z' || c >= b'0' && c <= b'9' || c == b'_' {
             t[i] = C_IDENT;
         } else if c == b'"' || c == b'\'' || c == b'/' {
@@ -11072,13 +10064,10 @@ const fn c_classes() [u8; 256] {
     return t;
 }
 
-// True for a byte of a C identifier (or of a number, which never names a declaration).
 const fn c_ident_byte(c: u8) bool {
     return C_CLASS[c as usize] == C_IDENT;
 }
 
-// The index past the byte at `i` of C text `text`, or past the string or character literal or the comment
-// that starts there: the declaration scans read the identifiers of code only (a word of a message is no use).
 const fn c_skip(text: str, i: usize) usize {
     let n = text.len();
     let c = text.byte_at(i);
@@ -11106,13 +10095,9 @@ const fn c_skip(text: str, i: usize) usize {
     return i + 1;
 }
 
-// Whether the declarator at `j` of `text` (right after a type name) declares an array of that type
-// (`x[2]`, `(*p)[2]`, `[2]`, `x[1][2]`, also after a `const`): C rejects an array declarator over an
-// incomplete type.
 const fn arr_declarator(text: str, j0: usize) bool {
     let n = text.len();
     let mut j = j0;
-    // A `const` after the type name qualifies the element (`S const x[2]`, an array parameter).
     while j + 6 <= n && text.slice(j, j + 5) == "const" && text.byte_at(j + 5) == b' ' {
         j += 6;
         while j < n && text.byte_at(j) == b' ' {
@@ -11144,7 +10129,6 @@ const fn arr_declarator(text: str, j0: usize) bool {
     return j < n && text.byte_at(j) == b'[';
 }
 
-// The name a `typedef struct|union NAME NAME;` line declares.
 const fn typedef_name(line: str) str {
     let e = line.len() - 2;
     let mut b = e;
@@ -11154,13 +10138,10 @@ const fn typedef_name(line: str) str {
     return line.slice(b, e);
 }
 
-/// Text entries with one owner module each: `end[i]` closes entry i (it starts at `end[i-1]`).
 struct Segs {
     pub(package) txt: String,
     pub(package) own: Vector<ModuleId>,
     pub(package) end: Vector<u32>,
-    // Without `keep`, `close` and `push_empty` drop the text and count its bytes in `base`: the entries'
-    // owners and ends stay, as a native build reads them alone.
     keep: bool,
     base: u32,
 }
@@ -11170,12 +10151,10 @@ extend Segs {
         return Segs::keeping(true);
     }
 
-    // `new`, the text kept when `keep`.
     const fn keeping(keep: bool) Segs {
         return Segs { keep: keep };
     }
 
-    // Close the text appended since the last entry as one entry owned by `own` (none when empty).
     fn close(self: &mut Self, own: ModuleId) {
         if self.base + self.txt.len() as u32 != cap_pe(&self.end, self.end.len() as u32) {
             self.own.push(own);
@@ -11184,7 +10163,6 @@ extend Segs {
         }
     }
 
-    // An empty segment, which `close` would not record.
     fn push_empty(self: &mut Self, own: ModuleId) {
         self.own.push(own);
         self.end.push(self.base + self.txt.len() as u32);
@@ -11203,7 +10181,6 @@ extend Segs {
     }
 }
 
-/// A module with its size and its position before sorting (the tie break).
 struct SizePos {
     pub(package) size: u64,
     pub(package) pos: u32,
@@ -11217,7 +10194,6 @@ const fn size_pos_cmp(a: &SizePos, b: &SizePos) i32 {
     return a.pos as i32 - b.pos as i32;
 }
 
-// Order modules `idx` by `size` descending, ties in their current order.
 fn sort_big_first(idx: &mut Vector<ModuleId>, size: &Vector<u64>) {
     let mut kv = Vector::<SizePos>::with_capacity(idx.len());
     for i in 0..idx.len() {
@@ -11229,7 +10205,6 @@ fn sort_big_first(idx: &mut Vector<ModuleId>, size: &Vector<u64>) {
     }
 }
 
-/// A sort key with the index it orders (module paths, registry roots).
 struct KeyIdx<'a> {
     pub(package) key: str<'a>,
     pub(package) idx: u32,
@@ -11239,7 +10214,6 @@ const fn key_idx_cmp(a: &KeyIdx, b: &KeyIdx) i32 {
     return str_cmp(a.key, b.key);
 }
 
-// Byte-wise order of two names (a stable key for headers, shards and registry roots).
 const fn str_cmp(a: str, b: str) i32 {
     let n = if a.len() < b.len() {
         a.len()
@@ -11254,7 +10228,6 @@ const fn str_cmp(a: str, b: str) i32 {
     return a.len() as i32 - b.len() as i32;
 }
 
-// The directory depth of module `mod_path` in the output tree (one level per `::`).
 const fn mod_depth(mod_path: str) u32 {
     let mut depth: u32 = 0;
     let mut i: usize = 0;
@@ -11269,7 +10242,6 @@ const fn mod_depth(mod_path: str) u32 {
     return depth;
 }
 
-// `#include "<../ x depth><module path as a directory path><suffix>"`.
 fn inc_line(depth: u32, mod_path: str, suffix: str, out: &mut String) {
     out.push_str("#include \"");
     for _d in 0..depth {
@@ -11290,7 +10262,6 @@ fn inc_line(depth: u32, mod_path: str, suffix: str, out: &mut String) {
     out.push_str("\"\n");
 }
 
-// The include guard of a generated header: `#ifndef <pfx><module path, `::` as `__`>`.
 fn hdr_open(pfx: str, mod_path: str, out: &mut String) {
     let mut g = String::from_str(pfx);
     for i in 0..mod_path.len() {
@@ -11305,7 +10276,6 @@ fn hdr_open(pfx: str, mod_path: str, out: &mut String) {
     out.push_str("\n");
 }
 
-// The stable item hash of a prototype line: FNV-1a of the identifier before its first `(`.
 const fn item_hash(pl: str) u64 {
     let mut e: usize = 0;
     while e < pl.len() && pl.byte_at(e) != b'(' {
@@ -11323,9 +10293,6 @@ const fn item_hash(pl: str) u64 {
     return fnv(pl.slice(s, e));
 }
 
-// Module `m`'s shard count under the policy: its TU shards, or its instance shards (`inst`).
-// The manifest's `[shards]` / `[instance-shards]` count for module `m`, or 0 when the manifest
-// names none: the compiler then decides from the rendered size (`shard_policy`).
 const fn shard_rule(p: &loader::Package, m: usize, inst: bool) u32 {
     for i in 0..p.shard_rules.len() {
         if p.shard_rules.at(i).module.as_str() == p.modules[m].path.as_str() {
@@ -11339,13 +10306,8 @@ const fn shard_rule(p: &loader::Package, m: usize, inst: bool) u32 {
     return 0;
 }
 
-/// Bytes of C per shard the policy aims at (the most shards one module may have is `SHARD_MAX`).
 const SHARD_TARGET: usize = 262144;
 
-/// The shard count for a module that rendered `bytes` of C: one shard per target size. A count
-/// is an output schema (changing it rewrites every shard of the module), so when the previous
-/// build's count `prev` is known (0 = unknown) it stays while it keeps every shard within half
-/// and one and a half times the target.
 const fn shard_policy(bytes: usize, prev: u32) u32 {
     if prev != 0 {
         let per = bytes / prev as usize;
@@ -11363,23 +10325,10 @@ const fn shard_policy(bytes: usize, prev: u32) u32 {
     return want;
 }
 
-/// A unit of less than this many bytes of C compiles in a pack (`pack_plan`).
 const PACK_UNIT: usize = SHARD_TARGET / 4;
 
-/// The fewest units of a tree that compile `__sc_fwd.h` through its precompiled header: the header's
-/// compile costs about three units' parse of it.
 const PCH_UNITS: usize = 4;
 
-// The packs of a program's units (`__sc_unity.c`, `__sc_pack<k>.c`, each including its member units):
-// per module, the pack of its TU and of its instance unit in `tu_pk` and `in_pk` (1 + the pack's index;
-// 0: the unit compiles alone), the registry's in `reg_pk`; returns the pack count. A small program
-// (`unity`) compiles every unit in one pack, `__sc_unity.c`. Else every unit of one shard and less than
-// PACK_UNIT bytes (`lm` its modules, `iq` its instance owners, `tsz` and `isz` their bytes) joins a pack
-// of about SHARD_TARGET bytes: a header those units share is parsed once per pack. The count is a
-// shard count of all such bytes (`shard_policy`, from `prev`, the previous build's), and a unit's pack
-// is the hash of its file stem modulo the count: an edit, or a unit that crosses the limit, changes
-// its own pack only. A unit that includes a scoped extern header (`tu_x`, `inst_x`, `reg_x`) compiles alone. Fewer than two
-// such units, or `alone` (SC_UNITY_MAX=0): every unit compiles alone.
 fn pack_plan(
     p: &loader::Package,
     co: &CemitOut,
@@ -11400,8 +10349,6 @@ fn pack_plan(
     if !unity && alone {
         return 0;
     }
-    // A registry that includes a scoped extern header compiles alone: the header's declarations would
-    // meet the names of the members before it (`typedef unsigned char byte` of <windows.h>).
     let small_reg = co.registry_c.len() != 0 && !co.reg_x && pack_small(unity, 1, co.registry_c.len() as u64);
     let mut bytes: u64 = pick(small_reg, co.registry_c.len() as u64, 0);
     let mut units: usize = small_reg as usize;
@@ -11443,9 +10390,6 @@ fn pack_plan(
     return np;
 }
 
-// Per definition header (`ddeps` its includes): whether it includes a scoped extern header (the
-// first `nx`), directly or through another. The includes are acyclic, so each pass settles at least
-// the headers one include deeper: at most one pass per header, and one more to see no change.
 fn x_reach(nx: u32, ddeps: &Vector<Vector<u32>>) Vector<bool> {
     let nd = ddeps.len();
     let mut r = Vector::<bool>::new();
@@ -11468,8 +10412,6 @@ fn x_reach(nx: u32, ddeps: &Vector<Vector<u32>>) Vector<bool> {
     panic("the definition headers include each other in a cycle");
 }
 
-// Per definition header: whether a unit (`tu_dv`, `inst_dv`: per module, the headers its TU and its
-// instance unit include) includes it, directly or through another.
 fn unit_reach(nd: usize, ddeps: &Vector<Vector<u32>>, tu_dv: &Vector<Vector<u32>>, inst_dv: &Vector<Vector<u32>>) Vector<
     bool
 > {
@@ -11487,7 +10429,6 @@ fn unit_reach(nd: usize, ddeps: &Vector<Vector<u32>>, tu_dv: &Vector<Vector<u32>
             }
         }
     }
-    // Each header enters the stack once: at most `nd` pops.
     while let Some(d) = stack.pop() {
         for k in 0..ddeps[d as usize].len() {
             let x = ddeps[d as usize][k];
@@ -11500,7 +10441,6 @@ fn unit_reach(nd: usize, ddeps: &Vector<Vector<u32>>, tu_dv: &Vector<Vector<u32>
     return seen;
 }
 
-// Whether one of definition headers `ds` reaches a scoped extern header (`x_reach`).
 const fn x_any(r: &Vector<bool>, ds: &Vector<u32>) bool {
     for k in 0..ds.len() {
         if r[ds[k] as usize] {
@@ -11510,12 +10450,10 @@ const fn x_any(r: &Vector<bool>, ds: &Vector<u32>) bool {
     return false;
 }
 
-// Whether a unit of `nsh` shards and `bytes` bytes of C joins a pack (`pack_plan`).
 const fn pack_small(unity: bool, nsh: usize, bytes: u64) bool {
     return unity || nsh == 1 && bytes < PACK_UNIT as u64;
 }
 
-// Unit `path` (below `root`) joins pack `pk` (`pack_plan`; 0: none).
 fn pack_join(packs: &mut Vector<String>, members: &mut Vector<String>, root: str, path: &String, pk: u32) {
     if pk != 0 {
         packs.index_mut(pk as usize - 1).format_into(
@@ -11526,8 +10464,6 @@ fn pack_join(packs: &mut Vector<String>, members: &mut Vector<String>, root: str
     }
 }
 
-/// The previous build's pack count from the `packs` line of `<root>/__sc_shards` (`pack_plan`); 0 when
-/// it names none.
 fn packs_read(root: str) u32 {
     let textv = loader::read_file(build_out_path(root, "__sc_shards", "").as_str());
     if textv.is_none() {
@@ -11542,9 +10478,6 @@ fn packs_read(root: str) u32 {
     return 0;
 }
 
-/// The previous build's shard counts from `<root>/__sc_shards` (one line per module that had
-/// more than one shard of either kind: `module<TAB>tus<TAB>insts`), by module index: 1 for a
-/// module the file omits, 0 everywhere when there is no file (a fresh tree).
 fn shard_meta_read(root: str, p: &loader::Package, tus: &mut Vector<u32>, insts: &mut Vector<u32>) {
     tus.resize_default(p.modules.len());
     insts.resize_default(p.modules.len());
@@ -11594,8 +10527,6 @@ fn shard_meta_read(root: str, p: &loader::Package, tus: &mut Vector<u32>, insts:
     }
 }
 
-/// The effective shard counts of this build as `__sc_shards` text (the manifest's `shards` lines
-/// carry the same counts): a module TU with `k` heads was written in `k` shards.
 fn shard_meta_text(p: &loader::Package, co: &CemitOut) String {
     let mut out = String::from_str("super-c-shards\t1\n");
     for m in 0..p.modules.len() {
@@ -11622,8 +10553,6 @@ fn shard_meta_text(p: &loader::Package, co: &CemitOut) String {
     return out;
 }
 
-// The module whose prototype header declares and whose instance shard defines the descriptor
-// of `(em, t)`: the type's owner, else `core` (builtins), so every requester agrees.
 fn ti_owner(cem: &mut cbe::CEmit, core: ModuleId, em: ModuleId, t: TypeId) ModuleId {
     let od = cem.mg.owner_dep(em, t);
     if od >= 0 {
@@ -11632,14 +10561,10 @@ fn ti_owner(cem: &mut cbe::CEmit, core: ModuleId, em: ModuleId, t: TypeId) Modul
     return core;
 }
 
-// The manifest's content hash of an output file's text.
 fn out_hash(text: str) u64 {
     return skey_mix(FNV_BASIS, str_id(text));
 }
 
-// The text of shard `x` of module `t`'s TU (or of owner `t`'s instance shards, `inst`) into `body`:
-// the include prefix, the shard head, its chunks (`sg.ord[sg.off[x]..sg.off[x + 1]]`, in emission
-// order), `tail`. A shard past the first with nothing in it has no file: false, `body` untouched.
 fn shard_text(co: &CemitOut, t: usize, x: u8, inst: bool, tail: str, sg: &ShardGroups, body: &mut String) bool {
     let head = if inst {
         co.inst_heads.at(t).at(x as usize).as_str()
@@ -11678,8 +10603,6 @@ fn shard_text(co: &CemitOut, t: usize, x: u8, inst: bool, tail: str, sg: &ShardG
     return true;
 }
 
-/// A module's chunks grouped by shard, each group in emission order: shard x's chunk indexes are
-/// `ord[off[x]..off[x + 1]]`.
 struct ShardGroups {
     pub(package) off: Vector<u32>,
     pub(package) ord: Vector<u32>,
@@ -11690,8 +10613,6 @@ extend ShardGroups {
         return ShardGroups { off: Vector::<u32>::new(), ord: Vector::<u32>::new() };
     }
 
-    // Group chunks `cks` over `nsh` shards (a counting sort: one pass to count, one to place;
-    // placing advances `off[x + 1]` from shard x's start to its end, which is shard x + 1's start).
     fn fill(self: &mut Self, ck_shard: &Vector<u8>, cks: &Vector<u32>, nsh: usize) {
         self.off.clear();
         self.off.resize_default(nsh + 2);
@@ -11712,8 +10633,6 @@ extend ShardGroups {
     }
 }
 
-// One manifest record: kind, root-relative path, content hash, owner module (0xFFFF = none),
-// shard index, the generated headers `text` includes (root-relative), then `extra`.
 fn man_line(man: &mut String, kind: str, root: str, path: str, h: u64, own: u32, shard: u32, text: str, extra: str) {
     man.push_str(kind);
     man.push_str("\t");
@@ -11761,27 +10680,13 @@ fn man_line(man: &mut String, kind: str, root: str, path: str, h: u64, own: u32,
     man.push_str("\n");
 }
 
-/// The math functions a C compiler would replace with its builtins: they compile as written, so the C
-/// program computes what the native one does.
 const LIBM_AS_WRITTEN: str<'static> = " -fno-builtin-sin -fno-builtin-cos -fno-builtin-tan -fno-builtin-asin -fno-builtin-acos -fno-builtin-atan -fno-builtin-atan2 -fno-builtin-sinh -fno-builtin-cosh -fno-builtin-tanh -fno-builtin-asinh -fno-builtin-acosh -fno-builtin-atanh -fno-builtin-exp -fno-builtin-exp2 -fno-builtin-expm1 -fno-builtin-log -fno-builtin-log2 -fno-builtin-log10 -fno-builtin-log1p -fno-builtin-pow -fno-builtin-cbrt -fno-builtin-hypot -fno-builtin-sinf -fno-builtin-cosf -fno-builtin-tanf -fno-builtin-asinf -fno-builtin-acosf -fno-builtin-atanf -fno-builtin-atan2f -fno-builtin-sinhf -fno-builtin-coshf -fno-builtin-tanhf -fno-builtin-asinhf -fno-builtin-acoshf -fno-builtin-atanhf -fno-builtin-expf -fno-builtin-exp2f -fno-builtin-expm1f -fno-builtin-logf -fno-builtin-log2f -fno-builtin-log10f -fno-builtin-log1pf -fno-builtin-powf -fno-builtin-cbrtf -fno-builtin-hypotf";
 
-/// What a C compiler needs to build the C tree at `root` (`--emit-c`): `__units`, the units to compile
-/// (one tree-relative path per line; the members of the packs `members` are not units) and the object
-/// of the constant-time functions (`CT_OBJ`), which the compile passes to the link, `__cflags`, the
-/// flags of every compile (the dialect and the target's defines, the target and its CPU features, the
-/// profile's optimization, debug information and overflow wrapping), and the target's link flags after
-/// the `@link` flags in `__ldflags`, one per line. The units of wasm's C library
-/// (`loader::Package::is_libc`) are a list of their own, `__units_nobuiltin`, which compiles with
-/// `-fno-builtin` after those flags: the C compiler must not turn a loop of a function into a call of
-/// the C function it defines (a fill loop in `memset`), nor a call into another's. The written paths
-/// join `keep`; false when a write fails.
 fn c_build_files(p: &loader::Package, root: str, members: &Vector<String>, keep: &mut Vector<String>, target: i32) bool {
     let mut ms = Set::<String>::new();
     for i in 0..members.len() {
         ms.insert(members.at(i).clone());
     }
-    // The paths of the C library's units begin with a module's, then `.c` or the `__` of an instance
-    // or shard unit.
     let mut stems = Vector::<String>::new();
     for m in [p.rt_libc, p.rt_libm] {
         if m >= 0 {
@@ -11792,7 +10697,6 @@ fn c_build_files(p: &loader::Package, root: str, members: &Vector<String>, keep:
     let mut lib = String::new();
     for i in 0..keep.len() {
         let f = keep.at(i).as_str();
-        // A unit is a C file that no pack holds, or the object of the constant-time functions (`ct_object`).
         if f.ends_with(".c") && !ms.contains(keep.at(i)) || f.ends_with(CT_OBJ) {
             let mut own = false;
             for k in 0..stems.len() {
@@ -11813,7 +10717,6 @@ fn c_build_files(p: &loader::Package, root: str, members: &Vector<String>, keep:
     }
     let mut fl = String::new();
     push_c_env(&mut fl, target);
-    // gcc 14 rejects incompatible pointer arguments; clang only warns. One rule on every compiler.
     fl.push_str(" -ffp-contract=off -Werror=incompatible-pointer-types");
     fl.push_str(LIBM_AS_WRITTEN);
     if p.pic {
@@ -11841,8 +10744,6 @@ fn c_build_files(p: &loader::Package, root: str, members: &Vector<String>, keep:
     for i in 0..lw.len() {
         ld.format_into("{}\n", lw.at(i).as_str());
     }
-    // wasm's C library is a unit of the tree (`std::rt::libc`), which defines the entry point and the C
-    // functions in place of the toolchain's.
     if p.rt_libc >= 0 {
         ld.push_str("-nostdlib\n");
     }
@@ -11910,7 +10811,6 @@ fn manifest_publish(root: str, man: &String, keep: &mut Vector<String>) {
     }
 }
 
-// Whether `w` is a word of space-separated list `list`.
 const fn word_in(list: str, w: str) bool {
     let mut rest = list;
     for _ in 0..list.len() + 1 {
@@ -11931,7 +10831,6 @@ const fn word_in(list: str, w: str) bool {
     return false;
 }
 
-// Every module's line starts (`Package.lines`), which the parallel LIR lowerings share.
 fn lir_lines(p: &mut loader::Package) {
     p.lines.truncate(0);
     for m in 0..p.modules.len() {
@@ -11939,7 +10838,6 @@ fn lir_lines(p: &mut loader::Package) {
         let mut ls = Vector::<u32>::with_capacity(src.len() / 32 + 1);
         ls.push(0);
         let mut at: usize = 0;
-        // Each step passes one newline: at most one step per byte.
         for _ in 0..src.len() {
             let f = (unsafe memchr(src.ptr() + at, b'\n', src.len() - at)) as *const u8;
             if f == null {
@@ -11952,22 +10850,8 @@ fn lir_lines(p: &mut loader::Package) {
     }
 }
 
-// The C facts of every extern block with a header a native build's objects need, the headers of each
-// module read once, in its C unit's order, under the target's C environment: the values of its integer
-// constants (`Package.extern_ints`), the `extern` objects its other constants name (`Package.extern_objs`),
-// and its functions that only a C compile defines (`Package.c_fns`): every one of an intrinsics header, else
-// the header's `static` ones. A constant the header defines as neither stays without one, and the modules
-// that read it do not compile. Each `@layout` type's size
-// and alignment must be the header's, each `@value` type's size too and its alignment at least the
-// header's (`check_type`); each constant with a value must have it in the header (`check_const`), each
-// header struct, union and enum the header's layout and values (`check_agg`), and each function the
-// header's prototype (`check_fn`): an error else. Without a C environment (no sysroot) a header has no
-// facts.
 fn native_header_facts(p: &mut loader::Package) {
     let intr = tgt::isa(p.arch).intrinsics;
-    // One scan per module's set of headers: the `#include` lines of every header its extern blocks name, in
-    // their order, as its C unit includes them (`psapi.h` reads `windows.h`'s types). Per group, the names
-    // the scan looks up, each with its item and the header its block names as the source spells it.
     let mut heads = Map::<String, u32>::new();
     let mut hincs = Vector::<String>::new();
     let mut intr_keys = Vector::<u64>::new();
@@ -11980,10 +10864,7 @@ fn native_header_facts(p: &mut loader::Package) {
     let mut tnames = Vector::<Vector<String>>::new();
     let mut tkeys = Vector::<Vector<u64>>::new();
     let mut tsp = Vector::<Vector<String>>::new();
-    // Per type of `tnames`: its `@layout` (`exact`) or `@value` size << 32 | alignment.
     let mut texp = Vector::<Vector<(bool, u64)>>::new();
-    // The header structs, unions and enums (their C names and members), and the C types their fields and
-    // the functions' parameters and results name.
     let mut anames = Vector::<Vector<String>>::new();
     let mut akeys = Vector::<Vector<u64>>::new();
     let mut asp = Vector::<Vector<String>>::new();
@@ -12040,8 +10921,6 @@ fn native_header_facts(p: &mut loader::Package) {
             }
             let spell = format("\"{}\"", htxt);
             let eb = a.at_const(nid).as_data.extern_block;
-            // An intrinsics header's functions are the C compiler's (`target::intrin` expands them); its
-            // register types are scanned as any header's.
             let intrinsics = word_in(intr, htxt);
             for j in 0..eb.items.len {
                 let sid = a.list(eb.items)[j as usize];
@@ -12052,7 +10931,6 @@ fn native_header_facts(p: &mut loader::Package) {
                     continue;
                 }
                 if sn.kind == NodeKind::NODE_FUNCTION {
-                    // The C name (the `@import` pin, else its own), and the C types its signature names.
                     let fd = a.ext(sid).function;
                     fnames.index_mut(hi).push(c_item_name(a, src, sid, fd.name));
                     fkeys.index_mut(hi).push(key);
@@ -12094,7 +10972,6 @@ fn native_header_facts(p: &mut loader::Package) {
                     continue;
                 }
                 if sn.kind == NodeKind::NODE_STRUCT || sn.kind == NodeKind::NODE_ENUM {
-                    // The C type, then `|<member>` per field (`bindgen::agg_facts`).
                     let mut q = String::new();
                     extern_c_raw(p, m as ModuleId, sid, &mut q);
                     let agg = a.ext_agg(sid);
@@ -12111,7 +10988,6 @@ fn native_header_facts(p: &mut loader::Package) {
                     asp.index_mut(hi).push(spell.clone());
                     continue;
                 }
-                // A constant whose value the header gives (`is_extern`), or one with a value it must have there.
                 if sn.kind != NodeKind::NODE_CONST {
                     continue;
                 }
@@ -12131,20 +11007,15 @@ fn native_header_facts(p: &mut loader::Package) {
     for ik in 0..intr_keys.len() {
         p.c_fns.insert(intr_keys[ik]);
     }
-    // The dialect and macro flags the headers are read under (`push_c_env`), which select what they define,
-    // and the sysroot whose headers they are.
     let mut flags = String::new();
     push_c_env(&mut flags, p.build_target);
     let sysroot = p.sysroot.clone();
-    // Each header's facts: the record of an earlier build's scan when every file it read is unchanged,
-    // else a scan, the headers in parallel.
     let cpath = if p.gen_root.len() != 0 {
         build_out_path(&p.gen_root, HF_RECORD, "")
     } else {
         String::new()
     };
     let read = loader::read_file(&cpath).unwrap_or(String::new());
-    // A record of another format has no entry for this one.
     let old = if read.as_str().starts_with(HF_FORMAT) {
         read.as_str().slice(HF_FORMAT.len(), read.len())
     } else {
@@ -12176,10 +11047,7 @@ fn native_header_facts(p: &mut loader::Package) {
     for q in 0..tasks.len() {
         miss += (!tasks[q].hit) as usize;
     }
-    // One C environment for every scan: each would build the same.
     let mut env = ct::CTarget::new();
-    // Without a sysroot, the built-in headers alone (`libc` false): a header that preprocesses then needs no C
-    // library (the SIMD types).
     let mut libc = true;
     if miss != 0 && !bg::header_env(p.build_target, p.arch, &sysroot, &flags, &mut env) {
         libc = false;
@@ -12215,7 +11083,6 @@ fn native_header_facts(p: &mut loader::Package) {
         }
     }
     let mut rec = String::from_str(HF_FORMAT);
-    // The hashes of the paths in `header_files`: a path joins it once.
     let mut hseen = Set::<u64>::new();
     for j in 0..p.header_files.len() {
         hseen.insert(fnv(&p.header_files[j]));
@@ -12224,11 +11091,8 @@ fn native_header_facts(p: &mut loader::Package) {
         let t = tasks.index_mut(q);
         let k = t.k as usize;
         if !t.hit && (t.env == null || !libc && !t.ok) {
-            // No C environment for the target, or a header that needs the C library without a sysroot: a C
-            // compile reads no header either, so the functions are the library's exports.
             continue;
         }
-        // Nothing is recorded without a sysroot: one may appear, and the headers then read the C library's.
         if libc || t.hit {
             hf_write(&mut rec, t);
         }
@@ -12241,7 +11105,6 @@ fn native_header_facts(p: &mut loader::Package) {
             p.header_files.push(t.read[j].clone());
         }
         if !t.ok {
-            // A header the preprocessor cannot read: its functions may be anything.
             for j in 0..fkeys.at(k).len() {
                 p.c_fns.insert(fkeys.at(k)[j]);
             }
@@ -12294,9 +11157,6 @@ fn native_header_facts(p: &mut loader::Package) {
     }
 }
 
-// The check of extern type `key` (module << 32 | node) against header `header` (as the source spells it),
-// which gives it `got` (size << 32 | alignment, 0: unknown): its `@layout` (`exact`) or `@value` `want`.
-// An error at the type when they differ.
 fn check_type(p: &mut loader::Package, key: u64, exact: bool, want: u64, got: u64, header: str) {
     let ok = if exact {
         got == want
@@ -12329,9 +11189,6 @@ fn check_type(p: &mut loader::Package, key: u64, exact: bool, want: u64, got: u6
     hf_err(p, m, sid, msg);
 }
 
-// The check of extern constant `key` (module << 32 | node) against header `header` (as the source spells
-// it), which defines it as an integer of value `v` when `ok`: a constant with a value must have it there. A
-// value bindgen does not evaluate (a cast to a pointer) is not checked.
 fn check_const(p: &mut loader::Package, key: u64, ok: bool, v: i64, header: str) {
     if !ok {
         return;
@@ -12341,7 +11198,6 @@ fn check_const(p: &mut loader::Package, key: u64, ok: bool, v: i64, header: str)
     let a = p.module_ast_const(m as ModuleId);
     let want = unsafe (*(p.cir as *mut iri::Interp)).eval_const_in(m as ModuleId, cid);
     assert(want.kind == iri::IV_INT || want.kind == iri::IV_BOOL, "the checker folds every constant of an extern block");
-    // The value's 64 bits, as `header_facts` gives them.
     if v == want.i {
         return;
     }
@@ -12366,10 +11222,6 @@ fn check_const(p: &mut loader::Package, key: u64, ok: bool, v: i64, header: str)
     hf_err(p, m, cid, msg);
 }
 
-// The check of constant `key` (module << 32 | node) whose expansion in header `header` (as the source
-// spells it) names a C object, `obj` (`<symbol> <shape>`, `bindgen::header_facts`), with the shapes `smap`
-// of the C types its type names: its type has the object's shape, and the object is its storage
-// (`Package.extern_objs`); an error else. A constant with a value (`c_macro`) is the value's.
 fn check_obj(p: &mut loader::Package, key: u64, obj: str, smap: &Map<String, String>, header: str) {
     let m = (key >> 32) as usize;
     let cid = (key & 0xFFFFFFFF) as NodeId;
@@ -12403,10 +11255,6 @@ fn check_obj(p: &mut loader::Package, key: u64, obj: str, smap: &Map<String, Str
     hf_err(p, m, cid, msg);
 }
 
-// The check of header struct, union or enum `key` (module << 32 | node) against its facts `facts` in
-// header `header` (as the source spells it; `bindgen::agg_facts`), with the shapes `smap` of the C types
-// its fields name: the type is the header's, of the size, alignment, member offsets and member types its
-// declaration gives it, or of its enumerators' values, as the emitted C checks them (`header_type_checks`).
 fn check_agg(p: &mut loader::Package, key: u64, facts: str, smap: &Map<String, String>, header: str) {
     let m = (key >> 32) as usize;
     let sid = (key & 0xFFFFFFFF) as NodeId;
@@ -12583,11 +11431,6 @@ fn check_agg(p: &mut loader::Package, key: u64, facts: str, smap: &Map<String, S
     }
 }
 
-// The check of extern function `key` (module << 32 | node) against its prototype `sig` in header `header`
-// (as the source spells it; `bindgen::header_facts`'s `sigs`), with the shapes `smap` of the C types its
-// signature names. A native call passes each argument as the declaration gives it, with no C conversion,
-// so each parameter and the result must pass as the C ones do (`abi_eq`), in the same number, and the
-// declaration is variadic exactly when the C one is. A function the headers do not declare is not checked.
 fn check_fn(p: &mut loader::Package, key: u64, sig: str, smap: &Map<String, String>, header: str) {
     if sig.len() == 0 {
         return;
@@ -12626,7 +11469,6 @@ fn check_fn(p: &mut loader::Package, key: u64, sig: str, smap: &Map<String, Stri
         }
         cps.push(hf_word(&mut rest));
     }
-    // `f(void)`: no parameter.
     if cps.len() == 1 && cps[0] == "-" {
         cps.truncate(0);
     }
@@ -12698,10 +11540,6 @@ fn check_fn(p: &mut loader::Package, key: u64, sig: str, smap: &Map<String, Stri
     }
 }
 
-// Whether an argument or a result of shape `want` (`sc_shape`) passes as one of C shape `got`
-// (`bindgen::c_shape`) does on a target of `ptr`-byte pointers: the same shape (`shape_eq`), an integer of
-// 4 or 8 bytes of the other signedness (no register needs an extension), or a pointer for an integer of
-// pointer size (WASI's `clockid_t` is a pointer); `?` on either side is not checked.
 const fn abi_eq(want: str, got: str, ptr: str) bool {
     if want.contains("?") || got.contains("?") || shape_eq(want, got) {
         return true;
@@ -12713,8 +11551,6 @@ const fn abi_eq(want: str, got: str, ptr: str) bool {
     return wi && gi && w == g && (w == "4" || w == "8") || want == "p" && gi && g == ptr || got == "p" && wi && w == ptr;
 }
 
-// The C name of header-type field `fid` of module `m` as every access spells it (`Mangler::field_ident`),
-// appended to `out`: its `@import` pin, else its own name.
 fn field_c_name(p: &loader::Package, m: ModuleId, fid: NodeId, out: &mut String) {
     let a = p.modules[m as usize].ast.get_ref();
     let src = p.modules[m as usize].source.as_str();
@@ -12733,7 +11569,6 @@ fn field_c_name(p: &loader::Package, m: ModuleId, fid: NodeId, out: &mut String)
     }
 }
 
-// The `<value>` of entry `<name>=<value>` of facts line `facts` (`check_agg`); empty when it has none.
 const fn hf_entry<'a>(facts: str<'a>, name: str) str<'a> {
     let mut rest = facts;
     let _ = hf_word(&mut rest);
@@ -12750,8 +11585,6 @@ const fn hf_entry<'a>(facts: str<'a>, name: str) str<'a> {
     return facts.slice(0, 0);
 }
 
-// The C names of the extern types type `t` (pool of module `m`) names through its arrays, each added to
-// `out` once: the shapes `check_agg` asks the header for.
 fn sc_shape_names(p: &loader::Package, m: ModuleId, t0: TypeId, out: &mut Vector<String>) {
     let a = p.modules[m as usize].ast.get_ref();
     let mut t = t0;
@@ -12775,8 +11608,6 @@ fn sc_shape_names(p: &loader::Package, m: ModuleId, t0: TypeId, out: &mut Vector
     }
 }
 
-// The shape of type `t` (pool of module `m`) as `bindgen::c_shape` gives a C type's, appended to `out`: an
-// extern type's from the header's shapes `smap` (`?` without one), `?` for a complex type.
 fn sc_shape(p: &loader::Package, m: ModuleId, t0: TypeId, smap: &Map<String, String>, out: &mut String) {
     let a = p.modules[m as usize].ast.get_ref();
     let pb = lay::target_for(p.arch).ptr;
@@ -12844,9 +11675,6 @@ fn sc_shape(p: &loader::Package, m: ModuleId, t0: TypeId, smap: &Map<String, Str
     out.push_str("?");
 }
 
-// Whether a field of shape `want` (`sc_shape`) has the C member type of shape `got` (`bindgen::c_shape`):
-// the same shape, or a `char` for a byte of either signedness and an unsigned byte for a `char` (the C
-// compile's `-funsigned-char`), as the emitted C's checks accept them.
 const fn shape_eq(want: str, got: str) bool {
     if want == got {
         return true;
@@ -12861,7 +11689,6 @@ const fn shape_eq(want: str, got: str) bool {
     return w == "c" && (g == "s1" || g == "u1") || w == "u1" && g == "c";
 }
 
-// Where the leaf of shape `s` starts: after its last array extent.
 const fn leaf_at(s: str) usize {
     let mut at: usize = 0;
     for i in 0..s.len() {
@@ -12872,7 +11699,6 @@ const fn leaf_at(s: str) usize {
     return at;
 }
 
-// The description of shape `s` (`sc_shape`) in a message, appended to `out`.
 fn shape_desc(s: str, out: &mut String) {
     let mut r = s;
     for _ in 0..s.len() {
@@ -12921,14 +11747,11 @@ fn hf_log(p: &loader::Package, m: usize, n: NodeId, msg: String) {
     errs.log();
 }
 
-// An error at node `n` of module `m` from the header checks (`native_header_facts`).
 fn hf_err(p: &mut loader::Package, m: usize, n: NodeId, msg: String) {
     hf_log(p, m, n, msg);
     p.ok = false;
 }
 
-// The header extern block `nid` of module source `src` names, without its quotes; empty for another item or
-// a block without one.
 fn block_header<'a>(a: &Ast, src: str<'a>, nid: NodeId) str<'a> {
     if a.at_const(nid).kind != NodeKind::NODE_EXTERN_BLOCK {
         return src.slice(0, 0);
@@ -12941,8 +11764,6 @@ fn block_header<'a>(a: &Ast, src: str<'a>, nid: NodeId) str<'a> {
     return src.slice((hs.start + 1) as usize, (hs.end - 1) as usize);
 }
 
-// The `#include` operand of header `htxt` of module `m`: the header beside the module's file when it is
-// there, as the C units include it, else the name on the search path.
 fn include_operand(p: &loader::Package, m: usize, htxt: str) String {
     let mf = p.modules[m].file.as_str();
     if mf.len() != 0 {
@@ -12966,7 +11787,6 @@ fn include_operand(p: &loader::Package, m: usize, htxt: str) String {
     return format("<{}>", htxt);
 }
 
-// The C name of extern item `sid` named `name` (module source `src`): its `@import` pin, else its own.
 fn c_item_name(a: &Ast, src: str, sid: NodeId, name: NodeId) String {
     switch a.attr_ref(sid, AttrKind::ATTR_IMPORT) {
         Some(pin) => {
@@ -12978,26 +11798,16 @@ fn c_item_name(a: &Ast, src: str, sid: NodeId, name: NodeId) String {
     return String::from_str(src.slice(ns.start as usize, ns.end as usize));
 }
 
-/// The record of a native build's header scan (`native_header_facts`): per scanned header, its key, the
-/// files the scan read with their sizes and modification times, and the facts.
 const HF_RECORD: str = "__sc_hfacts";
-// The first line of `HF_RECORD`: its format.
 const HF_FORMAT: str = "hfacts 5\n";
 
-// One header's scan (`bg::header_facts`) for `native_header_facts`: under the build's target and C
-// flags, header `header`'s constants `names`, functions `fnames`, opaque types `tnames`, structs, unions
-// and enums `anames` and the types `snames` their fields name (the `k`-th header, key `key`); the
-// constants' values `vals` where `oks`, the `static` functions `sts`, the types' scalar classes `cls`,
-// records' layouts `lays` and sizes `szs`, the aggregates' facts `afacts`, the shapes `shapes`, the files
-// the scan read, and whether the preprocessor read the header (`ok`); `hit` when an earlier build's record
-// gave them.
 struct HfTask {
     pub(package) target: i32,
     pub(package) arch: i32,
     pub(package) sysroot: *const String,
     pub(package) flags: *const String,
-    pub(package) env: *const ct::CTarget, // the C environment the scan runs under, null when none applies
-    pub(package) pre: *const String, // the `#include` lines of the headers (`native_header_facts`)
+    pub(package) env: *const ct::CTarget,
+    pub(package) pre: *const String,
     pub(package) names: *const Vector<String>,
     pub(package) fnames: *const Vector<String>,
     pub(package) tnames: *const Vector<String>,
@@ -13020,7 +11830,6 @@ struct HfTask {
     pub(package) hit: bool,
 }
 
-// One header scan for a task of its own; each task writes only its own.
 struct HfRef {
     pub(package) t: *mut HfTask,
 }
@@ -13079,8 +11888,6 @@ fn hf_run(t: &mut HfTask) {
     );
 }
 
-// The key of `t`'s scan: the compiler (`compiler_id`: another one may scan differently), the target, the
-// flags, the header and the names it asks for.
 fn hf_key(t: &HfTask) u64 {
     let mut h = (t.target as u64 << 32 ^ t.arch as u64 ^ compiler_id()).wrapping_mul(0x100000001B3);
     h = (h ^ fnv(unsafe (*t.sysroot).as_str())).wrapping_mul(0x100000001B3);
@@ -13113,11 +11920,6 @@ fn hf_key(t: &HfTask) u64 {
     return h;
 }
 
-// `t`'s record line (`HF_RECORD`): `<key> <ok> <files> <constants> <aggregates> <shapes>`, then per file
-// `<size> <mtime> <path>`, per constant `<0|1> <value> <object>`, the `static` flags as one line of `0` and `1`,
-// the types' classes as one line of their `bindgen::SC_*` bytes, their sizes, per type its layout
-// (`bindgen::SC_REC`'s, else empty), per aggregate its facts, per shape name its shape, and per function
-// its prototype (one per `static` flag).
 fn hf_write(out: &mut String, t: &HfTask) {
     out.format_into(
         "{} {} {} {} {} {}\n",
@@ -13171,7 +11973,6 @@ fn hf_write(out: &mut String, t: &HfTask) {
     }
 }
 
-// File `path`'s size and modification time in nanoseconds; zeros when it is gone.
 fn hf_stat(path: str) (u64, i64) {
     if let Ok(m) = fs::stat(path) {
         return (m.size, m.modified_ns);
@@ -13179,8 +11980,6 @@ fn hf_stat(path: str) (u64, i64) {
     return (0, 0);
 }
 
-// `t`'s facts from record `rec` (`hf_write`) when it holds `t`'s key and every file the scan read is
-// unchanged.
 fn hf_find(rec: str, t: &mut HfTask) bool {
     let mut rest = rec;
     let nf = unsafe (*t.fnames).len();
@@ -13196,9 +11995,6 @@ fn hf_find(rec: str, t: &mut HfTask) bool {
         let na = hf_word(&mut line).parse_u64().unwrap_or(0) as usize;
         let nsh = hf_word(&mut line).parse_u64().unwrap_or(0) as usize;
         if key != t.key {
-            // Another scan's entry: its files and constants, its `static` flags (one per function), its
-            // classes, the sizes, a layout per class, its aggregates' facts, its shapes, then a prototype per
-            // function.
             for _ in 0..nr + nv {
                 let _ = hf_line(&mut rest);
             }
@@ -13269,7 +12065,6 @@ fn hf_find(rec: str, t: &mut HfTask) bool {
 
 const U64_MAX9: u64 = 0xFFFFFFFFFFFFFFFF;
 
-// The next line of `rest`, without its newline, and `rest` past it; "" at the end.
 const fn hf_line<'a>(rest: &mut str<'a>) str<'a> {
     let r = *rest;
     let nl = r.find_byte(b'\n');
@@ -13281,7 +12076,6 @@ const fn hf_line<'a>(rest: &mut str<'a>) str<'a> {
     return r.slice(0, nl as usize);
 }
 
-// The next space-separated word of `line`, and `line` past it.
 const fn hf_word<'a>(line: &mut str<'a>) str<'a> {
     let r = *line;
     let sp = r.find_byte(b' ');
@@ -13293,26 +12087,20 @@ const fn hf_word<'a>(line: &mut str<'a>) str<'a> {
     return r.slice(0, sp as usize);
 }
 
-// One object of a native build: piece `piece` of its unit's own part (`own`: the module's own items) or of
-// the part the build adds (instances, glue, data, wrappers): its bytes, or the object the tree holds (`old`).
 struct NatObj {
     pub(package) m: ModuleId,
     pub(package) own: bool,
     pub(package) piece: u32,
     pub(package) bytes: Vector<u8>,
     pub(package) old: bool,
-    pub(package) key: u128, // its content key (`nat_piece_key`), 0 for none
-    pub(package) chash: u64, // the hash of its bytes (`nat_bytes_hash`) with a key
+    pub(package) key: u128,
+    pub(package) chash: u64,
 }
 
-// The instructions of one object of a part, about (`nat_pieces`): a larger part compiles as several
-// objects, each on its own worker. A fixed count, so the objects do not depend on the workers.
 const NAT_PIECE: u64 = 60000;
 
-// The most objects of one part: the native record holds the count of a module's own in 7 bits.
 const NAT_PIECES_MAX: u64 = 127;
 
-// The tree path of piece `k` of module path `mp`'s own part (`own`) or added part.
 fn nat_obj_path(root: str, mp: str, own: bool, k: u32) String {
     if k == 0 {
         return build_out_path(
@@ -13333,14 +12121,6 @@ fn nat_obj_path(root: str, mp: str, own: bool, k: u32) String {
     return build_out_path(root, mp, &ext);
 }
 
-// The content key of a native object (`nat::object_with` on `os`, `isa`): the build's settings (`base`)
-// and the compiler, the module-level assembly `text`, functions `fs` and data `ds` of `pk` with their
-// definitions, the definitions the object copies (a symbol no unit claims) and what those name in turn,
-// each symbol any of them names (`ch::sym_hash`) and a named data symbol's definition, which the code
-// generators read. On wasm also the package's files (the debug information lists them all) and each
-// named function's signature (`nat_sig_hash`); 0 (no key) when a named function has none there (the code
-// generator then reads any call of it). Nothing of a symbol another unit defines depends on whether the
-// build lowers or replays that unit.
 fn nat_piece_key(
     pk: &lir_ir::Package,
     os: i32,
@@ -13379,7 +12159,6 @@ fn nat_piece_key(
         seen.insert(s);
     }
     let mut refs = Vector::<u32>::new();
-    // Each symbol once.
     let mut k: usize = 0;
     for _ in 0..pk.syms.len() + 1 {
         if k >= full.len() {
@@ -13410,9 +12189,6 @@ fn nat_piece_key(
                 continue;
             }
             seen.insert(r);
-            // What the generators read of a symbol another unit defines, the same whether the build lowers
-            // or replays that unit: a data symbol's alignment (`Package::data_align`), a function's
-            // signature on wasm (`wasmabi::classify`).
             if ry.def != lir_ir::NONE && ry.unit == lir_ir::NONE {
                 full.push(r);
             } else if ry.kind != lir_ir::SK_FUNC {
@@ -13452,8 +12228,6 @@ fn nat_piece_key(
     return h.key();
 }
 
-// Static hotness tier of function symbol `s` for deterministic locality ordering (`nat_order_funcs`):
-// 0 = PGO hot, 1 = warm with loop, 2 = warm non-loop, 3 = destructor/drop glue, 4 = cold / cold_abi.
 fn nat_func_tier(pk: &lir_ir::Package, s: u32, edges: &mut Vector<u32>) u8 {
     let y = pk.syms[s as usize];
     let nm = pk.spell(y.name);
@@ -13487,10 +12261,6 @@ fn nat_func_tier(pk: &lir_ir::Package, s: u32, edges: &mut Vector<u32>) u8 {
     return 2;
 }
 
-// Deterministic locality order for one part's functions `v`: partition by static hotness tier
-// (`nat_func_tier`, with 64-bit FNV name hash tie-breaker), then cluster warm functions (`tier <= 2`)
-// by iterative DFS preorder over warm intra-part direct `O_CALL` edges so callers and callees share
-// pieces and 16 KB pages while destructors and cold functions stay at the tail.
 fn nat_order_funcs(pk: &lir_ir::Package, v: &mut Vector<u32>, key: &mut Vector<u128>, edges: &mut Vector<u32>) {
     let nf = v.len();
     if nf < 2 {
@@ -13602,9 +12372,6 @@ fn nat_order_funcs(pk: &lir_ir::Package, v: &mut Vector<u32>, key: &mut Vector<u
     }
 }
 
-// Into `pf` and `pd`, the pieces of a part with functions `fs` and data `ds` of package `pk`, each list in
-// the part's order: one piece, or past NAT_PIECE instructions about that many each. A symbol only its own
-// object sees (`SL_LOCAL`) goes into the piece of each symbol that names it, so those share a piece.
 fn nat_pieces(
     pk: &lir_ir::Package,
     fs: &Vector<u32>,
@@ -13624,8 +12391,6 @@ fn nat_pieces(
         pd.push(ds.clone());
         return;
     }
-    // The part's symbols: its functions, then its data; their groups by a union of each symbol with every
-    // local symbol of the part it names.
     let nf = fs.len();
     let n = nf + ds.len();
     let mut at = Map::<u32, u32>::new();
@@ -13654,7 +12419,6 @@ fn nat_pieces(
             }
         }
     }
-    // A group's piece: the one being filled when its first function comes, in the part's order.
     let mut piece = Vector::<u32>::with_capacity(n);
     for _ in 0..n {
         piece.push(lir_ir::NONE);
@@ -13685,7 +12449,6 @@ fn nat_pieces(
     }
 }
 
-// Join item `i` of a part with the item of symbol `t` when `t` is a local symbol of the part (`nat_pieces`).
 fn nat_join(pk: &lir_ir::Package, at: &Map<u32, u32>, up: &mut Vector<u32>, i: u32, t: u32) {
     if pk.syms[t as usize].linkage != lir_ir::SL_LOCAL {
         return;
@@ -13702,7 +12465,6 @@ fn nat_join(pk: &lir_ir::Package, at: &Map<u32, u32>, up: &mut Vector<u32>, i: u
     }
 }
 
-// The group of item `i` (`nat_pieces`), its path halved on the way.
 const fn nat_root(up: &mut Vector<u32>, i: u32) u32 {
     let mut x = i;
     for _ in 0..up.len() {
@@ -13716,8 +12478,6 @@ const fn nat_root(up: &mut Vector<u32>, i: u32) u32 {
     return x;
 }
 
-// One part of one unit to compile: its functions `fs` and data `ds` of LIR package `pk` for `(os, isa)`
-// into `bytes`, `ok` when it compiles, else the reason in `why`.
 struct NatTask {
     pub(package) pk: *const lir_ir::Package,
     pub(package) os: i32,
@@ -13728,10 +12488,6 @@ struct NatTask {
     pub(package) bytes: *mut Vector<u8>,
     pub(package) why: *mut String,
     pub(package) ok: *mut bool,
-    // The object's content key (`nat_piece_key`) and the key and content hash of the object an earlier
-    // build left at its path `path` (`want` 0: none): the same key, with that object's bytes still of that
-    // hash, reuses the object (`reuse`, its bytes into `bytes`) instead of compiling. `chash` takes the
-    // hash of the bytes either way.
     pub(package) base: u64,
     pub(package) key: *mut u128,
     pub(package) want: u128,
@@ -13748,10 +12504,8 @@ struct NatTask {
     pub(package) my_part: u32,
 }
 
-// Shared std native object cache magic (`"SCO1"`).
 const SHARED_OBJ_MAGIC: u32 = 0x53434F31u32;
 
-// Path of shared std native object `key` inside `dir` (`<dir>/<32-hex>.o`).
 fn nat_shared_obj_path(dir: str, key: u128) String {
     let mut name = String::with_capacity(34);
     ocache::hex64((key >> 64) as u64, &mut name);
@@ -13780,8 +12534,6 @@ fn wr_u64_le(out: &mut Vector<u8>, v: u64) {
     wr_u32_le(out, (v >> 32) as u32);
 }
 
-// Read and verify a shared std native object envelope from `path`, restoring IPRA clobber masks
-// when `ipra_ptr != null` and writing object bytes + hash into `out` / `chash`.
 fn nat_shared_obj_read(
     path: str,
     fs: &Vector<u32>,
@@ -13831,7 +12583,6 @@ fn nat_shared_obj_read(
     return true;
 }
 
-// Atomically write a shared std native object envelope to `path` (temp file unique per pid + worker).
 fn nat_shared_obj_write(
     path: str,
     wid: usize,
@@ -13870,8 +12621,6 @@ fn nat_shared_obj_write(
     let _ = settle(&tmp, path, write_file_bytes(&tmp, &buf, str_bytes("")));
 }
 
-// Codegen-only base hash for `nat_piece_key`: covers every compiler/target/package setting that
-// `nat::object_with_scratch` reads, independent of unrelated C headers or user cwd when `!pk.debug`.
 const fn nat_cg_base(p: &loader::Package, pk: &lir_ir::Package, use_ipra: bool) u64 {
     let mut h = p.build_cfg as u64 << 40 ^ p.features.w[0].wrapping_mul(0x9E3779B97F4A7C15) ^ p.features.w[1];
     h = h ^ p.build_target as u64 << 8 ^ p.arch as u64 ^ p.pic as u64 << 7 ^ p.lib_build as u64 << 6 ^ p.lib_exports_c as u64 << 57;
@@ -13888,11 +12637,8 @@ const fn nat_cg_base(p: &loader::Package, pk: &lir_ir::Package, use_ipra: bool) 
     return h;
 }
 
-// Tasks read the finished LIR and their part's symbol lists, and write their own slots.
 unsafe extend NatTask as Send {}
 
-// Per-worker pinned object scratch tables (`nat::object_with_scratch`), indexed by `worker_id`
-// with zero locks.
 struct NatSyms {
     pub(package) slots: UnsafeCell<Vector<Option<nat::ObjScratch>>>,
 }
@@ -13962,7 +12708,6 @@ fn nat_task(t: NatTask, syms: &NatSyms, wid: usize) {
     prt::preempt_mask_exit();
 }
 
-// The content hash of object bytes `b` (`NAT_KEYS`).
 const fn nat_bytes_hash(b: &Vector<u8>) u64 {
     let mut h = ch::Hash128 { a: 0x2545F4914F6CDD1Du64, b: b.len() as u64 };
     h.bytes(b.as_ptr(), b.len());
@@ -13970,16 +12715,8 @@ const fn nat_bytes_hash(b: &Vector<u8>) u64 {
     return (k >> 64) as u64 ^ k as u64;
 }
 
-// The native objects' record (`__sc_native` in the tree): per module, the key its own part was compiled
-// under (its emission cache key xor `nat_base`) but its low byte (`NAT_FLAGS`), its low bit `NAT_OBJ` when
-// that part has objects and the next 7 their count less one (`nat_pieces`) (`<key> <path>` lines). A cached
-// emission of a module counts only under its record's key.
 const NAT_RECORD: str = "__sc_native";
 
-// The content keys of the tree's native objects (`nat_piece_key`): `<key> <hash> <object path>` lines, the
-// key as 32 hex digits, the hash of the object's bytes as 16 (`nat_bytes_hash`), the path below the tree
-// root. A build removes it before it writes objects and writes it after; an object another writer (another
-// compiler) replaced since has other bytes.
 const NAT_KEYS: str = "__sc_native_keys";
 const NAT_IPRA: str = "__sc_native_ipra";
 
@@ -14072,8 +12809,6 @@ fn nat_job_w(ctx: *mut void, q: u32, wid: usize) {
     nat_task(unsafe c.tasks[q as usize], unsafe &*c.syms, wid);
 }
 
-// Signature `sig` of body `b` as `wasmabi::classify` reads it: its counts and each parameter's and the
-// result's type, an aggregate's by its layout record (size, alignment and leaves).
 const fn nat_sig_hash(h: &mut ch::Hash128, b: &lir_ir::Body, sig: u32) {
     let np = b.pool[sig as usize];
     h.w(np as u64 | b.pool[sig as usize + 1] as u64 << 32);
@@ -14097,15 +12832,10 @@ const fn nat_sig_hash(h: &mut ch::Hash128, b: &lir_ir::Body, sig: u32) {
     }
 }
 
-// The line of `NAT_KEYS` of the object at `rel` below the tree root, of content key `key` and bytes hash `h`.
 fn nat_key_line(key: u128, h: u64, rel: str) String {
     return format("{:016x}{:016x} {:016x} {}\n", (key >> 64) as u64, key as u64, h, rel);
 }
 
-// Write record `NAT_KEYS` at `path` of the tree at `root`: this build's `lines` (by object path), and the
-// entries of the earlier record `prev` whose objects the tree still holds (a unit the build engine did not
-// run again keeps them), in the byte order of their paths below the root. The record describes the tree,
-// whatever the builds before compiled and however many workers compiled it.
 fn write_nat_keys(path: str, root: str, prev: &Map<String, NatKey>, lines: &mut Map<String, String>) {
     let mut pk = prev.keys();
     loop {
@@ -14121,7 +12851,6 @@ fn write_nat_keys(path: str, root: str, prev: &Map<String, NatKey>, lines: &mut 
             },
         }
     }
-    // Every path starts with `root`: their byte order is the order of the paths below it.
     let mut paths = Vector::<String>::with_capacity(lines.len());
     let mut lk = lines.keys();
     loop {
@@ -14144,13 +12873,11 @@ fn write_nat_keys(path: str, root: str, prev: &Map<String, NatKey>, lines: &mut 
     }
 }
 
-// An object's entry in `NAT_KEYS`: its content key and the hash of its bytes.
 struct NatKey {
     pub(package) key: u128,
     pub(package) hash: u64,
 }
 
-// The entries of record `NAT_KEYS` at `path` of the tree at `root`, by object path.
 fn nat_keys(path: str, root: str) Map<String, NatKey> {
     let mut keys = Map::<String, NatKey>::new();
     let rt = loader::read_file(path).unwrap_or(String::new());
@@ -14173,7 +12900,6 @@ fn nat_keys(path: str, root: str) Map<String, NatKey> {
 const NAT_OBJ: u64 = 1;
 const NAT_FLAGS: u64 = 0xFF;
 
-// The native record at `path`: each module path's key and flags (`NAT_RECORD`); empty without one.
 fn nat_record(path: str) Map<String, u64> {
     let mut rec = Map::<String, u64>::new();
     let rt = loader::read_file(path).unwrap_or(String::new());
@@ -14191,10 +12917,6 @@ fn nat_record(path: str) Map<String, u64> {
     return rec;
 }
 
-// A native build replays a module's cached emission only when the record holds it under its key, with
-// its own object when it has one, and with its held record: when the LIR optimizer runs, the one `held`
-// gets (`lir::hold`: the other units then optimize as with the module rendered), else the symbols it
-// defines (`lhold::defs`). The rest emit again.
 fn nat_trust(p: &loader::Package, t: &mut tuc::Tuc, held: &mut Vector<Option<lhold::Rec>>, rec: &mut Map<String, u64>) {
     held.resize_default(p.modules.len());
     if !t.on || !p.native {
@@ -14241,7 +12963,6 @@ fn nat_trust(p: &loader::Package, t: &mut tuc::Tuc, held: &mut Vector<Option<lho
     }
 }
 
-// The tables `trust_one` reads, and per module its record and whether it replays, one slot each.
 struct TrustCtx {
     p: *const loader::Package,
     t: *const tuc::Tuc,
@@ -14252,8 +12973,6 @@ struct TrustCtx {
     ok: *mut bool,
 }
 
-// Module `m`'s held record (`nat_trust`), on a worker thread: with the optimizer the record it reads, else
-// the symbols it defines; whether it holds one.
 fn trust_one(ctx: *mut void, m: usize) {
     let x = unsafe &*(ctx as *const TrustCtx);
     let p = unsafe &*x.p;
@@ -14270,17 +12989,9 @@ fn trust_one(ctx: *mut void, m: usize) {
     }
 }
 
-// The inline budget of `opt-level` `opt` and code-generation flags `cg`. On 16-GP-register x86-64,
-// tighter caps (`X64_SPEED`/`X64_FAST`) prevent register-spill explosions and I-cache bloat in large callers.
-// The package part of a module's native key, which is its emission cache key (which covers the bodies
-// the LIR inliner can copy: its imports') xor this: what the native code reads beyond the C text: the
-// build configuration, the CPU features and run-time copy levels, the LIR optimizer's switches, the C
-// headers' constants, the functions only C defines, and with debug information the directory its file
-// names are relative to.
 fn nat_base(p: &loader::Package) u64 {
     let mut h = p.build_cfg as u64 << 40 ^ p.features.w[0].wrapping_mul(0x9E3779B97F4A7C15) ^ p.features.w[1];
     h = h ^ p.build_target as u64 << 8 ^ p.arch as u64 ^ p.pic as u64 << 7 ^ p.lib_build as u64 << 6 ^ p.lib_exports_c as u64 << 57;
-    // The run-time copy levels: the copies of a body the code generator adds (`lir::ir::Package.copy_flags`).
     for k in 0..p.simd_levels.len() {
         let l = p.simd_levels[k];
         h = h ^ (l.w[0] ^ l.w[1].rotate_left(29) ^ k as u64 + 1).wrapping_mul(0xD1B54A32D192ED03);
@@ -14288,7 +12999,6 @@ fn nat_base(p: &loader::Package) u64 {
     if p.debug_info {
         h = h ^ (fnv(process::current_dir().unwrap_or(String::new()).as_str()) | 1).wrapping_mul(0xC4CEB9FE1A85EC53);
     }
-    // The level and code-generation flags, and whether the LIR optimizer runs, inlines and promotes.
     h = h ^ (p.opt as u64 & 0xFF) << 48 ^ p.cg.wrapping_mul(0xFF51AFD7ED558CCD);
     h = h ^ p.lir_opt as u64 << 47 ^ fnv(stdlib::get_env("SC_LIR_INLINE").unwrap_or(String::from_str("1")).as_str()).wrapping_mul(
         0x94D049BB133111EB,
@@ -14307,7 +13017,6 @@ fn nat_base(p: &loader::Package) u64 {
             },
         }
     }
-    // Order-free sums over the opaque types' classes and layouts and the constants.
     let mut ot = p.opaque_cls.keys();
     loop {
         switch ot.next() {
@@ -14352,12 +13061,6 @@ fn nat_base(p: &loader::Package) u64 {
     return h;
 }
 
-// The objects of a native build: each module of `lm` and `iq` (those with units) compiles, its objects into
-// `objs`; `isnat` marks them. A module the emission cache replayed (`hit`) takes the object its record
-// `rec` holds (`nat_trust`); `asm_text` is each module's module-level assembly (`syntax_done`), which it takes.
-// A module the backend cannot compile (module-level assembly the target's
-// assembler does not take, a body the lowering or the backend refuses) is an error, which names the
-// module and why: false then. SC_NATIVE_STATS reports each module.
 fn native_plan(
     p: &loader::Package,
     l: &mut lw::Lower,
@@ -14384,7 +13087,6 @@ fn native_plan(
     for k in 0..iq.len() {
         unit.set(iq[k] as usize, true);
     }
-    // Per unit, 1 + the index in `l.conly_why` of the first reason it does not compile, 0 for none.
     let mut conly = Vector::<u32>::new();
     conly.resize_default(n);
     for k in 0..l.conly.len() {
@@ -14393,7 +13095,6 @@ fn native_plan(
             conly.set(u, k as u32 + 1);
         }
     }
-    // Each part's symbols, in symbol order: part 2m is unit m's own, 2m + 1 the rest.
     let mut funcs = Vector::<Vector<u32>>::new();
     let mut datas = Vector::<Vector<u32>>::new();
     funcs.resize_default(2 * n);
@@ -14410,8 +13111,6 @@ fn native_plan(
             datas.index_mut(part).push(i as u32);
         }
     }
-    // Functions in deterministic hotness + call-graph locality order (`nat_order_funcs`), data in name
-    // hash order: independent of emission order, which a cached emission changes.
     let mut key = Vector::<u128>::new();
     let mut ord_edges = Vector::<u32>::new();
     for q in 0..2 * n {
@@ -14430,16 +13129,12 @@ fn native_plan(
         }
     }
     let stats = stdlib::getenv("SC_NATIVE_STATS") != null;
-    // Each unit's reason it does not compile, else its parts' pieces (`nat_pieces`), compiled in parallel;
-    // a replayed unit's own part is its recorded objects.
-    let mut olds = Vector::<u32>::new(); // per module, the recorded objects of its own part (0: none)
+    let mut olds = Vector::<u32>::new();
     olds.resize_default(n);
     let mut whys = Vector::<String>::new();
     whys.resize_default(2 * n);
     let mut texts = Vector::<String>::new();
     texts.resize_default(2 * n);
-    // Per part, whether it is done without a piece (empty, or replayed); the pieces: their part, number and
-    // symbols.
     let mut done = Vector::<bool>::new();
     done.resize_default(2 * n);
     let mut ppart = Vector::<u32>::new();
@@ -14473,7 +13168,6 @@ fn native_plan(
         if !*unit.at(m) {
             continue;
         }
-        // Each statement ends in a newline: the text is empty exactly when the module holds none.
         let text = replace(asm_text.index_mut(m), String::new());
         if text.len() != 0 {
             texts.set(2 * m, text);
@@ -14484,7 +13178,6 @@ fn native_plan(
         }
         for part in 2 * m..2 * m + 2 {
             if part == 2 * m && hit.len() != 0 && hit[m] {
-                // The record holds the module under its key (`nat_trust`), with the count of its objects.
                 let r = *rec.get(&p.modules[m].path).unwrap();
                 if (r & NAT_OBJ) != 0 {
                     let no = (r >> 1 & NAT_PIECES_MAX) as u32 + 1;
@@ -14533,7 +13226,6 @@ fn native_plan(
     pkeys.resize_default(np);
     let mut reuse = Vector::<u8>::new();
     reuse.resize_default(np);
-    // Per piece, its path and the entry of the object there (`NAT_KEYS`).
     let mut want = Vector::<u128>::with_capacity(np);
     let mut want_h = Vector::<u64>::with_capacity(np);
     let mut paths = Vector::<String>::with_capacity(np);
@@ -14615,9 +13307,6 @@ fn native_plan(
                 want.set(q, 0);
             }
         }
-        // Piece-level SCC condensation within each part (`ppart[q]`: `mod.o`/`mod.1.o` or `mod__inst.o`)
-        // over direct `O_CALL` edges so sibling pieces of the same part get cross-piece IPRA when acyclic,
-        // while keeping TUC-replayed `mod.o` independent from compiled `mod__inst.o`.
         let mut padj_at = Vector::<u32>::with_capacity(np + 1);
         let mut padj = Vector::<u32>::new();
         let mut pseen = Set::<u64>::new();
@@ -14724,8 +13413,6 @@ fn native_plan(
                 }
             }
         }
-        // `ipra_scc` layout: `[0..n]` = module fallback `(mod_scc << 16 | 0xFFFF)` for TUC-replayed symbols,
-        // `[n..n + np]` = piece SCC `(mod_scc << 16 | (sub_scc + 1))`, `[n + np]` = `n` (`nmods`).
         l.pkg.ipra_scc.truncate(0);
         l.pkg.ipra_scc.reserve(n + np + 1);
         for mi in 0..n {
@@ -14736,8 +13423,6 @@ fn native_plan(
             l.pkg.ipra_scc.push(ms << 16 | sub_scc[q] + 1);
         }
         l.pkg.ipra_scc.push(n as u32);
-        // Populate saved IPRA masks (and owning module index for `ipra_get` / `nat_piece_key`) for
-        // TUC-replayed symbols not owned by any piece in `0..np`.
         if have_prev {
             let mut mod_by_path = Map::<String, u32>::new();
             for mi in 0..n {
@@ -14758,8 +13443,6 @@ fn native_plan(
                 }
             }
         }
-        // Top-down call-register graph: propagate hot caller cross-call pressure to package-local
-        // callees (`ipra_avoid`), keeping shared `std` pieces independent of application callers.
         let mut std_piece = Vector::<bool>::with_capacity(np);
         for q in 0..np {
             let mi = (ppart[q] / 2) as usize;
@@ -14781,8 +13464,6 @@ fn native_plan(
         nat_slots.push(Option::<nat::ObjScratch>::None);
     }
     let syms = NatSyms { slots: UnsafeCell::<Vector<Option<nat::ObjScratch>>>::new(nat_slots) };
-    // Weight each piece by total LIR instruction count (falls back to symbol count for data-only pieces)
-    // so heavy functions start first instead of tail-straggling at the end of codegen.
     let mut pcost = Vector::<u64>::with_capacity(np);
     for q in 0..np {
         let fs = pfs.at(q);
@@ -14832,7 +13513,6 @@ fn native_plan(
                 },
             );
         }
-        // Order pieces bottom-up by piece-level SCC (largest instruction count first within each SCC).
         let mut sk = Vector::<u128>::with_capacity(np);
         for q in 0..np {
             let sc = l.pkg.ipra_scc[n + q] as u128;
@@ -14844,8 +13524,6 @@ fn native_plan(
         for i in 0..np {
             order.push((sk[i] & 0xFFFFFFFF) as u32);
         }
-        // Cross-SCC piece dependencies: callee piece finishes before caller piece starts (for every referenced
-        // function symbol in `q`'s bodies and data so neither `nat_piece_key` nor `ipra_get` races).
         let mut edges = Vector::<u64>::new();
         let mut seen_e = Set::<u64>::new();
         for q in 0..np {
@@ -14914,7 +13592,6 @@ fn native_plan(
     } else if np != 0 {
         let mut tasks = Vector::<NatTask>::with_capacity(np);
         for q in 0..np {
-            // The module-level assembly goes into its part's first object.
             let text: *const String = if pnum[q] == 0 {
                 texts.at(ppart[q] as usize)
             } else {
@@ -14956,8 +13633,6 @@ fn native_plan(
         let mut ctx = NatJobCtx { tasks: tasks.as_ptr(), syms: &syms };
         sch::run_jobs_workers(&mut g, p.jobs, nat_job_w, &mut ctx, null);
     }
-    // Per part, its first piece (the pieces of a part are adjacent); a piece's reason it does not compile is
-    // its part's.
     let mut first = Vector::<u32>::with_capacity(2 * n);
     for _ in 0..2 * n {
         first.push(lir_ir::NONE);
@@ -14988,8 +13663,6 @@ fn native_plan(
         if good {
             isnat.set(m, true);
             nn += 1;
-            // A recorded object keeps its entry (`NAT_KEYS`): the record describes the whole tree, whatever
-            // the build before compiled.
             for k in 0..olds[m] {
                 let op = nat_obj_path(root, &p.modules[m].path, true, k);
                 let (key, ch) = switch keys.get(&op) {
@@ -15080,9 +13753,6 @@ fn native_plan(
     return ok;
 }
 
-// The C `main`: argv marshalled into a Vector<str> when the user main takes one. It always takes the
-// arguments: on wasm the C compiler names a `main(void)` `__main_void` and the two-argument form
-// `__main_argc_argv`, and the entry point of `std::rt::libc` calls the second.
 fn cemit_main_wrapper(out: &mut String, argv: bool) {
     if !argv {
         out.push_str("int main(int argc, char **argv) { (void)argc; (void)argv; return __sc_user_main(); }\n");
@@ -15093,27 +13763,12 @@ fn cemit_main_wrapper(out: &mut String, argv: bool) {
     );
 }
 
-// ---- The borrow check stage -----------------------------------------------------------------
-// One independent job per module over its function, method and aggregate items in source
-// order. A body split of a module was measured and refused: the bodies of one module intern
-// into one type pool under one lock, and concurrent jobs of a module spent forty times the
-// lowering CPU waiting on it (the phase took twice as long at fourteen workers). The pass
-// writes its diagnostics (per item), its lowered bodies (a private keep per job, absorbed into
-// the package keep under the engine lock) and each closure's own capture facts. A module
-// closes (Core IR ready) when its job ends; its body syntax stays until the instance graph.
-
-/// One job: the items at by_node positions `[lo, hi)` (source order) of module `m`.
 struct BcJob {
     pub(package) m: u32,
     pub(package) lo: u32,
     pub(package) hi: u32,
 }
 
-/// One analysis slot: an ownership oracle and a borrow pipeline. A job leases one from the pool
-/// for its whole run and returns it, so at most as many exist as jobs ever ran at once, and each
-/// keeps its memo tables and scratch capacity across the bodies it served (the serial path's
-/// single slot). Memo answers depend only on (module, type), so which slot serves a body never
-/// changes an outcome.
 struct BcSlot {
     pub(package) ow: bfx::Owner,
     pub(package) ctx: bfi::BorrowCtx,
@@ -15130,22 +13785,17 @@ struct BcSlot {
 
 unsafe extend BcSlot as Send {}
 
-/// The idle slots and the count of jobs that have not leased a slot yet. When that count is zero,
-/// a returned slot has no next lease and is freed at once, unless `reported`: the borrow probe and
-/// the item measurement read every slot after the stage. At most `cap` slots exist (`live`), one per
-/// worker: a job that waits on the evaluator's lock holds its slot, and the job its worker runs
-/// meanwhile waits for a returned one (`freed`) instead of filling a new one's memos and scratch.
 struct BcStage {
     pub(package) p: *mut loader::Package,
     pub(package) jobs: *const Vector<BcJob>,
-    pub(package) outs: *mut Option<Box<diag::Errors>>, // per item
-    pub(package) slots: *const UnsafeCell<Vector<Option<BcSlot>>>, // one pinned slot per worker, zero locks
-    pub(package) mod_left: *mut u32, // per module: remaining borrow chunks (atomic; last releases)
-    pub(package) master: *mut irl::Keep, // null = discard the lowerings
-    pub(package) nbodies: *const usize, // per module, its function and closure bodies (`module_bodies`)
+    pub(package) outs: *mut Option<Box<diag::Errors>>,
+    pub(package) slots: *const UnsafeCell<Vector<Option<BcSlot>>>,
+    pub(package) mod_left: *mut u32,
+    pub(package) master: *mut irl::Keep,
+    pub(package) nbodies: *const usize,
     pub(package) validate: bool,
-    pub(package) stream_release: bool, // release each module's body arena as soon as its borrow job finishes
-    pub(package) memos: *const bfx::SharedMemos, // the jobs' shared memos, null on the serial path
+    pub(package) stream_release: bool,
+    pub(package) memos: *const bfx::SharedMemos,
 }
 
 fn bc_slot_new(p: *const loader::Package) BcSlot {
@@ -15176,8 +13826,6 @@ fn bc_job_w(ctx: *mut void, j: u32, wid: usize) {
         tck.carries_memo = replace(&mut slot.carries_memo, Map::<u64, u8>::new());
         tck.variance_of = replace(&mut slot.variance_of, Map::<u64, u64>::new());
         tck.bc_e0507_used = replace(&mut slot.e0507_used, Vector::<u64>::new());
-        // The serial path lowers straight into the package keep; a parallel job reuses its slot's keep
-        // and publishes it under the evaluator's lock (its lookups read the index).
         if st.master != null {
             slot.ctx.keep = if p.jobs == 1 {
                 st.master
@@ -15190,7 +13838,6 @@ fn bc_job_w(ctx: *mut void, j: u32, wid: usize) {
         }
         slot.ctx.validate = st.validate;
         slot.ow.shared = st.memos;
-        // The lowered bodies of the function under analysis: reused from the pooled slot across jobs.
         let mut bodies = replace(&mut slot.bodies, Vector::<irl::Lowerer>::new());
         bodies.truncate(0);
         slot.ctx.st.pr.stop(bfi::BP_SETUP, ts);
@@ -15198,11 +13845,10 @@ fn bc_job_w(ctx: *mut void, j: u32, wid: usize) {
             let it = p.sched.by_node[k] as usize;
             let meta = *p.idx().items.at(it);
             if meta.owner != loader::ITEM_NONE && p.idx().items.at(meta.owner as usize).kind != loader::ItemKind::IK_EXTEND as u8 {
-                continue; // an interface's members have no body of their own to analyze
+                continue;
             }
             let kd = meta.kind;
             if kd == loader::ItemKind::IK_EXTEND as u8 {
-                // Its methods are items of their own; the extend checks only its declaration.
                 tck.bc_check_assoc_lifetimes(meta.node);
                 *unsafe &mut *(st.outs + it) = take_errs(&mut tck.errors);
                 continue;
@@ -15242,27 +13888,16 @@ fn bc_job_w(ctx: *mut void, j: u32, wid: usize) {
     slot.keep = keep;
     *slot_cell = Some(slot);
     prt::preempt_mask_exit();
-    // Only the last finishing chunk of module `m` marks IR ready and releases its syntax arena.
     if unsafe atomic::sub_u32(st.mod_left + m, 1, 3) != 1 {
         return;
     }
-    // The module's Core IR is ready. Its body syntax stays until the instance graph has evaluated
-    // the per-instance static_asserts (`graph_inst_asserts`).
     p.set_module_states(m, loader::IS_IR_READY);
-    // The shared last-use table served the type check and this pass.
     let _ = replace(&mut p.modules[m].ast.get_mut().last_use, Vector::<NodeId>::new());
-    // Stream-release non-`std` modules' body arenas once their Core IR is in `st.master` so `Ast.b`
-    // frees as `irkeep` grows rather than stacking both at peak RSS. `std` modules keep `Ast.b`
-    // until `release_bodies_early()` after `flush_asserts`/`flush_consts` so deferred `std`
-    // assertions/constants can still read `std` syntax.
     if st.stream_release && !p.in_std(m) && p.module_can_release_early(m) {
         p.modules[m].ast.get_mut().release_bodies();
     }
 }
 
-/// The borrow jobs: one per module with syntax, splitting large modules into ~64-item chunks when
-/// running in parallel so giant modules saturate all workers. A lazy module's bodies lower in
-/// `bc_std_closure` instead.
 const BC_CHUNK: u32 = 64;
 
 fn bc_jobs(p: &loader::Package, out: &mut Vector<BcJob>) {
@@ -15286,26 +13921,14 @@ fn bc_jobs(p: &loader::Package, out: &mut Vector<BcJob>) {
     }
 }
 
-/// The borrow pass over the lazy modules' bodies the build reaches (`Package::bc_lazy`): the functions
-/// and methods `reach_root` names, then every one a kept body calls or names as a value, through the
-/// bodies they lower, to a fixed point. A call through an interface member reaches every conformance
-/// method of that name: the inliner takes such a method once an instance names its receiver
-/// (`InlineStore::build`). Every kept body the inliner, the instance graph and the evaluator read is the
-/// one the full pass keeps. Serial, each round in item order, so the keep and the types its lowerings
-/// intern do not depend on the worker count. An item's errors go to `outs` as a job's do.
 fn bc_std_closure(p: &mut loader::Package, st: &BcStage, testing: bool) {
     let n = p.modules.len();
     let nitems = p.idx().items.len();
     let mut queued = Vector::<bool>::new();
     queued.resize_default(nitems);
     let mut round = Vector::<u32>::new();
-    // The lazy modules' conformance methods by the hash of their name (`fn_name_key`).
     let mut conf_ix = Map::<u64, u64>::new();
     let mut confs = Vector::<Vector<u32>>::new();
-    // Per-module lazy items queued once a kept body reaches that module or names one of its types
-    // (transitively through aggregate fields): `mod_frees` (Free::free conformances, once any body
-    // drops a value) and, when proofs run, `mod_specs` (type invariants and conformance spec
-    // functions); `iface_specs` queues a called interface's conformance spec functions.
     let prove_on = (p.cg & bman::CG_NO_PROVE) == 0;
     let free_key = fnv_cont(FNV_BASIS, "free");
     let mut mod_touched = Vector::<bool>::new();
@@ -15348,7 +13971,6 @@ fn bc_std_closure(p: &mut loader::Package, st: &BcStage, testing: bool) {
                         mod_frees.index_mut(tdef.module as usize).push(k);
                     }
                 }
-                // A conformance's spec function: the interface's clauses name it, which no body scanned calls.
                 if prove_on && a.at_const(it.node).kind == NodeKind::NODE_FUNCTION && a.ext(it.node).function.is_spec() {
                     mod_specs.index_mut(m).push(k);
                     let idef = a.resolution_def(a.ext(ext_node).extend_def.interface_type);
@@ -15363,8 +13985,6 @@ fn bc_std_closure(p: &mut loader::Package, st: &BcStage, testing: bool) {
                 }
             }
         }
-        // A struct's invariant method: no body calls it, and the proofs unfold it wherever a value of the
-        // type is (`prove::Prover::inv_of`).
         if prove_on {
             for c in 0..a.contracts.len() {
                 let r = *a.contracts.at(c);
@@ -15399,9 +14019,6 @@ fn bc_std_closure(p: &mut loader::Package, st: &BcStage, testing: bool) {
         round: round,
     };
     loop {
-        // The calls of the bodies kept since the last scan: a lazy module's function or method, or an
-        // interface's member (no item of its own), which reaches the conformance methods of its name. A
-        // drop reaches the `free` conformance methods of every touched module.
         for i in scanned..kp.kept.len() {
             let b = &kp.kept.at(i).body;
             if b.module as usize < n && p.bc_lazy(b.module as usize) {
@@ -15439,7 +14056,6 @@ fn bc_std_closure(p: &mut loader::Package, st: &BcStage, testing: bool) {
                         bc_queue(&mut bt.queued, &mut bt.round, it);
                     }
                 } else if p.module_ast_const(t.callee.module).at_const(t.callee.node).kind == NodeKind::NODE_FUNCTION {
-                    // An interface's member: its default body.
                     let ic = p.module_ast_const(t.callee.module).container_of(t.callee.node);
                     let ii = if ic == NODE_NONE {
                         loader::ITEM_NONE
@@ -15469,7 +14085,6 @@ fn bc_std_closure(p: &mut loader::Package, st: &BcStage, testing: bool) {
                     }
                 }
             }
-            // A function a body names as a value.
             for k in 0..b.consts_len() {
                 let c = b.constant(k as u32);
                 if c.kind != irc::CK_ITEM || c.item.node == NODE_NONE || c.item.module as usize >= n || !p.bc_lazy(
@@ -15487,7 +14102,6 @@ fn bc_std_closure(p: &mut loader::Package, st: &BcStage, testing: bool) {
         if bt.round.len() == 0 {
             break;
         }
-        // A module's items are contiguous in the index: the sort groups them, one checker each.
         bt.round.sort();
         let mut i: usize = 0;
         while i < bt.round.len() {
@@ -15528,14 +14142,12 @@ fn bc_std_closure(p: &mut loader::Package, st: &BcStage, testing: bool) {
     *slot_cell = Some(slot);
 }
 
-// The hash of the name function `node` of module `m` declares.
 fn fn_name_key(p: &loader::Package, m: ModuleId, node: NodeId) u64 {
     let a = p.module_ast_const(m);
     let s = a.at_const(a.ext_name(node)).as_data.name.text;
     return fnv_cont(FNV_BASIS, p.modules.at(m as usize).source.as_str().slice(s.start as usize, s.end as usize));
 }
 
-// Queue item `it` for the next round of `bc_std_closure`, once.
 fn bc_queue(queued: &mut Vector<bool>, round: &mut Vector<u32>, it: u32) {
     if !queued[it as usize] {
         queued.set(it as usize, true);
@@ -15543,8 +14155,6 @@ fn bc_queue(queued: &mut Vector<bool>, round: &mut Vector<u32>, it: u32) {
     }
 }
 
-// Shared state of `bc_std_closure`'s module and type reachability walk (`touch_mod`, `touch_ty`,
-// `touch_decl`): walks each `(module, type)` pair and aggregate declaration once.
 struct BcTouch {
     p: *const loader::Package,
     dropped: bool,
@@ -15558,8 +14168,6 @@ struct BcTouch {
 }
 
 extend BcTouch {
-    // Mark lazy module `m` touched, queueing its proof-only items and (when any drop was seen) its
-    // `free` conformances, once.
     fn touch_mod(self: &mut Self, m: usize) {
         if m < self.mod_touched.len() && !self.mod_touched[m] {
             self.mod_touched.set(m, true);
@@ -15576,8 +14184,6 @@ extend BcTouch {
         }
     }
 
-    // Touch every lazy module that owns a struct or enum named by type `(m, ty)`, walking each
-    // aggregate's fields once (`seen_decl`) so nested `Free` fields and invariants are reached too.
     fn touch_ty(self: &mut Self, m: ModuleId, ty: TypeId, depth: u32) {
         let p = unsafe &*self.p;
         if depth >= 16 || ty == TYPE_NONE || m as usize >= p.modules.len() || !p.modules.at(m as usize).has_ast {
@@ -15627,8 +14233,6 @@ extend BcTouch {
         }
     }
 
-    // Touch the owning module of aggregate declaration `(dm, dn)` and recurse into its field,
-    // payload and ghost-field types once.
     fn touch_decl(self: &mut Self, dm: ModuleId, dn: NodeId, depth: u32) {
         let p = unsafe &*self.p;
         if dm as usize >= p.modules.len() || !p.modules.at(dm as usize).has_ast {
@@ -15671,8 +14275,6 @@ extend BcTouch {
     }
 }
 
-// Whether item `it` has a body the borrow pass checks: a function or a method of an extend (an
-// interface's members have none of their own).
 pub(package) const fn bc_body_item(p: &loader::Package, it: &loader::ItemMeta) bool {
     if it.kind != loader::ItemKind::IK_FUNCTION as u8 && it.kind != loader::ItemKind::IK_METHOD as u8 {
         return false;
@@ -15680,8 +14282,6 @@ pub(package) const fn bc_body_item(p: &loader::Package, it: &loader::ItemMeta) b
     return it.owner == loader::ITEM_NONE || p.idx().items.at(it.owner as usize).kind == loader::ItemKind::IK_EXTEND as u8;
 }
 
-// Whether item `it` is an interface with a default body: the borrow pass lowers those bodies (`bc_item`),
-// which the proofs prove once and read at each conformance that takes the default.
 const fn bc_iface_item(p: &loader::Package, it: &loader::ItemMeta) bool {
     if it.kind != loader::ItemKind::IK_INTERFACE as u8 {
         return false;
@@ -15697,10 +14297,6 @@ const fn bc_iface_item(p: &loader::Package, it: &loader::ItemMeta) bool {
     return false;
 }
 
-/// The borrow stage's prologue: per module, its row of the reference table the borrow jobs query
-/// concurrently (`refs`, `w` words a row), its function and closure bodies (`bodies`), and its
-/// reachability scan (`scans`, null when the package's reachability is known). Each job writes
-/// only its module's entries.
 struct BcPre {
     pub(package) p: *const loader::Package,
     pub(package) cx: *const loader::ReachCtx,
@@ -15721,21 +14317,15 @@ fn bc_pre_job(ctx: *mut void, j: u32) {
     }
 }
 
-/// Borrow-check every module as a job (`bc_job`): one ownership oracle and one borrow pipeline
-/// per slot in flight (the serial path's single slot serves every body), outputs published in
-/// module and item order, so both paths print and lower identically. `keep` (null = discard)
-/// collects every lowered body for the backend. Under `Package::lazy_std` a lazy module's bodies lower
-/// where the build reaches them (`bc_std_closure`; `testing`: a test build, whose tests are roots).
-/// False when any module reported an error.
+/// Borrow-check every module (in parallel chunks when `p.jobs != 1`), publishing diagnostics
+/// and kept Core IR bodies in deterministic module/item order. Under `Package::lazy_std`, lazy
+/// std modules lower only reachable items. Returns `false` if any module reported an error.
 pub(package) fn borrowck_all(p: &mut loader::Package, keep: *mut irl::Keep, testing: bool, allow_early_release: bool) bool {
-    // The stage's own regions (the slots' probes hold the per-body ones).
     let mut st0 = bc_stats_new();
     let tp = st0.pr.start();
     publish_checkpoint(p, keep);
     st0.pr.stop(bfi::BP_PUBLISH, tp);
     let n = p.modules.len();
-    // The prologue (`bc_pre_job`), then the package-wide reachability the borrow jobs would
-    // otherwise race to build.
     let tr = st0.pr.start();
     let reach = p.co_state == 0 || p.cancel_state == 0;
     let cx = p.reach_ctx();
@@ -15777,9 +14367,6 @@ pub(package) fn borrowck_all(p: &mut loader::Package, keep: *mut irl::Keep, test
     }
     scans = Vector::<loader::ReachScan>::new();
     st0.pr.stop(bfi::BP_REACH, tr);
-    // The keep holds every body from here on, and the evaluator views it while the stage runs
-    // so a fold executes the kept bodies in place; the reserve keeps every slot in place under
-    // that view.
     let tk = st0.pr.start();
     if keep != null {
         let mut nb: usize = 0;
@@ -15811,7 +14398,6 @@ pub(package) fn borrowck_all(p: &mut loader::Package, keep: *mut irl::Keep, test
         bc_slots_vec.push(Option::<BcSlot>::None);
     }
     let slots = UnsafeCell::<Vector<Option<BcSlot>>>::new(bc_slots_vec);
-    // The memos the jobs share: built once the types the stage starts with are known.
     let memos = if par {
         Some(bfx::SharedMemos::new(p))
     } else {
@@ -15871,7 +14457,6 @@ pub(package) fn borrowck_all(p: &mut loader::Package, keep: *mut irl::Keep, test
     }
     g.sort_cost = true;
     let ctl = tctl::Ctl::new(tctl::budget_from_env());
-    // The serial path's slot records the measurement (SC_ITEM_STATS).
     if p.icost_on {
         let mut s0 = bc_slot_new(p);
         s0.ctx.st.all = true;
@@ -15886,8 +14471,6 @@ pub(package) fn borrowck_all(p: &mut loader::Package, keep: *mut irl::Keep, test
     if p.lazy_std && keep != null {
         bc_std_closure(p, &st, testing);
     }
-    // Modules without a job are ready too: one without syntax, and a lazy one once its closure is
-    // lowered (its last-use table served the type check and that pass, as a job's does).
     for m in 0..n {
         if !p.modules[m].has_ast {
             p.set_module_states(m, loader::IS_IR_READY);
@@ -15910,8 +14493,6 @@ pub(package) fn borrowck_all(p: &mut loader::Package, keep: *mut irl::Keep, test
     }
     st0.pr.stop(bfi::BP_SETUP, tf);
     {
-        // Every worker slot's probe folds into one report; the retained-capacity line reads the
-        // first populated slot (the serial path's only one).
         let all = unsafe &mut *slots.get();
         let mut st9 = st0;
         let mut first: usize = all.len();
@@ -15954,8 +14535,6 @@ fn bc_stats_print(st: &bfi::BcStats, ctx: &bfi::BorrowCtx) {
     }
 }
 
-/// The message of a deferred static_assert that failed once the whole package was typed (`msg`:
-/// the engine's detail, null for a condition that folded to false).
 pub(package) fn flush_assert_text(msg: *const char) String {
     if msg != null {
         return format("static assertion cannot be evaluated: {}", unsafe str::from_cstr(msg));
@@ -15963,23 +14542,18 @@ pub(package) fn flush_assert_text(msg: *const char) String {
     return format("static assertion failed");
 }
 
-/// The message of a deferred call-bearing const initializer that still cannot be evaluated once
-/// the package is typed.
 pub(package) fn flush_const_text(msg: *const char) String {
     return format("constant cannot be evaluated at compile time: {}", unsafe str::from_cstr(msg));
 }
 
-// A deferred static_assert that failed: render it against the owning module.
 fn flush_assert_err(ctx: *mut void, m: ModuleId, cond: NodeId, msg: *const char) {
     flush_err(ctx, dc::STATIC_ASSERTION_FAILED, m, cond, flush_assert_text(msg));
 }
 
-// A deferred const initializer that failed: render it against the owning module.
 fn flush_const_err(ctx: *mut void, m: ModuleId, decl: NodeId, msg: *const char) {
     flush_err(ctx, dc::CONST_EVAL_FAILED, m, decl, flush_const_text(msg));
 }
 
-// Log error `msg` of `code` at node `id` of module `m` of the package `ctx` points to, and fail the package.
 fn flush_err(ctx: *mut void, code: u16, m: ModuleId, id: NodeId, msg: String) {
     let p = ctx as *mut loader::Package;
     let mut errs = diag::Errors::new();
@@ -15989,10 +14563,9 @@ fn flush_err(ctx: *mut void, code: u16, m: ModuleId, id: NodeId, msg: String) {
     unsafe (*p).ok = false;
 }
 
-// (module, source position, record index) order of fold-failure references.
 struct FoldRef {
-    pub(package) key: u64, // module << 32 | span start
-    pub(package) i: u32, // index in the recorded sequence (the engine's fold_errs, the refusals)
+    pub(package) key: u64,
+    pub(package) i: u32,
 }
 
 const fn fold_ref_cmp(a: &FoldRef, b: &FoldRef) i32 {
@@ -16006,15 +14579,12 @@ const fn fold_ref_cmp(a: &FoldRef, b: &FoldRef) i32 {
     return a.i as i32 - b.i as i32;
 }
 
-// Promoted fold failures (proven UB, failed mandatory `const fn` folds) recorded by the evaluator:
-// errors against the owning module; only the outermost record of nested failures is reported.
 fn report_fold_errs(p: &mut loader::Package) {
     let cirp = p.cir as *mut iri::Interp;
     if cirp == null {
         return;
     }
     let fe = unsafe &(*cirp).fold_errs;
-    // A node can record more than once across passes: the first record of each node stays.
     let mut seen = Set::<u64>::new();
     let mut refs = Vector::<FoldRef>::new();
     for i in 0..fe.len() {
@@ -16025,16 +14595,10 @@ fn report_fold_errs(p: &mut loader::Package) {
             refs.push(FoldRef { key: e.m as u64 << 32 | e.span.start as u64, i: i as u32 });
         }
     }
-    // Canonical report order (module, then source position): recording order is scheduling order
-    // under the parallel stages, and diagnostics must not depend on it. The index breaks ties as
-    // the recording order did.
     refs.sort_by(fold_ref_cmp);
-    // A record whose span another record of its module strictly contains is inner. In (module,
-    // start) order the containing candidates are the module's records of an earlier start (their
-    // largest end reaches this end) and of the same start (their largest end passes this end).
     let mut inner = Vector::<bool>::new();
     inner.resize_default(refs.len());
-    let mut prev_end: i64 = -1; // the largest end of the module's earlier starts
+    let mut prev_end: i64 = -1;
     let mut g: usize = 0;
     while g < refs.len() {
         let key = refs[g].key;
@@ -16088,11 +14652,7 @@ fn report_fold_errs(p: &mut loader::Package) {
     }
 }
 
-// One located error per array length an instance folded out of range, or per invalid vector type,
-// noting the instantiation and the site that demanded it.
 fn report_len_faults(p: &mut loader::Package, fs: &Vector<ig::LenFault>) {
-    // A faulty type the user wrote passes into the std instances it reaches: a fault inside std
-    // whose text a fault in user code reports is that fault again.
     let mut user = Set::<u64>::new();
     for i in 0..fs.len() {
         if !p.modules[fs.at(i).module as usize].prelude {
@@ -16130,10 +14690,6 @@ fn report_len_faults(p: &mut loader::Package, fs: &Vector<ig::LenFault>) {
     }
 }
 
-// One located error per refused body of the kind `depth` selects, in (module, source position)
-// order: recording order is scheduling order under the parallel emission, and a body refused once
-// per instance reports once. A depth refusal (nesting past the instantiation depth bound) is a user
-// error; any other is internal. True when any was reported.
 fn report_refusals(p: &loader::Package, rs: &mut Vector<cbe::Refusal>, depth: bool) bool {
     sort_refusals(rs);
     let mut any = false;
@@ -16157,8 +14713,6 @@ fn report_refusals(p: &loader::Package, rs: &mut Vector<cbe::Refusal>, depth: bo
     return any;
 }
 
-// (module, source position) order: recording order is scheduling order under the parallel emission.
-// Records at one position keep their recording order.
 fn sort_refusals(rs: &mut Vector<cbe::Refusal>) {
     let mut refs = Vector::<FoldRef>::new();
     refs.reserve(rs.len());
@@ -16174,16 +14728,6 @@ fn sort_refusals(rs: &mut Vector<cbe::Refusal>) {
     *rs = out;
 }
 
-// Global-phase compilation of a loaded package into a `<root>/build/` tree.
-
-// --lint: unused non-pub items (functions/structs/unions/enums/interfaces/type aliases). Reachability v2:
-// entries are top-level items + extend members (disjoint spans) + extend headers, whose edges reach
-// interfaces only, so `extend Foo` alone is not a use of Foo. An item is live iff a root reaches it through the
-// resolution graph, so dead cycles and dead-only callers are caught. Roots = everything exempt from
-// reporting: `pub` (spc export layer), @export/@used/@emit_macro/extern (C export layer), @test*,
-// main, bodyless fns, `extend X as Iface` conformance members, and every module outside the reported set
-// (per-file `lint` invocations treat other modules as live; the full-build lint reports every module
-// outside the std and ffi trees, so cross-module dead cycles are caught there).
 struct LintEnt {
     pub(package) start: u32,
     pub(package) end: u32,
@@ -16191,8 +14735,8 @@ struct LintEnt {
     pub(package) root: bool,
 }
 
-const LINT_NONE: u32 = 0xFFFFFFFF; // an item outside the entries
-const LINT_IFACE: u32 = 0x80000000; // the item is an interface
+const LINT_NONE: u32 = 0xFFFFFFFF;
+const LINT_IFACE: u32 = 0x80000000;
 
 const fn lint_ent_cmp(a: &LintEnt, b: &LintEnt) i32 {
     if a.start < b.start {
@@ -16204,8 +14748,6 @@ const fn lint_ent_cmp(a: &LintEnt, b: &LintEnt) i32 {
     return 0;
 }
 
-// Publish module `m`'s lint findings: copy its fixes, tagged with `m`, into `fixes` when that is
-// set, count the warnings, and log them when there is no fix list.
 fn lint_flush(p: &mut loader::Package, m: usize, errs: &mut diag::Errors, fixes: *mut Vector<diag::LintFix>) {
     if fixes != null {
         for k in 0..errs.fixes.len() {
@@ -16223,13 +14765,10 @@ fn lint_flush(p: &mut loader::Package, m: usize, errs: &mut diag::Errors, fixes:
     }
 }
 
-// The bit of attribute kind `k` in an `attr_any` mask.
 const fn attr_bit(k: AttrKind) u64 {
     return 1u64 << k as u64;
 }
 
-// True when `owner` carries an attribute whose kind bit is in `mask`: one scan of the attribute
-// table for several kinds.
 const fn attr_any(a: &Ast, owner: NodeId, mask: u64) bool {
     for i in 0..a.attrs.len() {
         let at = a.attrs.at(i);
@@ -16240,7 +14779,6 @@ const fn attr_any(a: &Ast, owner: NodeId, mask: u64) bool {
     return false;
 }
 
-// Innermost entry containing byte `pos`, or -1 (extend headers, imports, inter-item trivia).
 const fn lint_owner(ents: &Vector<LintEnt>, pos: u32) i64 {
     let mut lo: usize = 0;
     let mut hi = ents.len();
@@ -16262,9 +14800,6 @@ const fn lint_owner(ents: &Vector<LintEnt>, pos: u32) i64 {
     return -1;
 }
 
-// Whether module `m` is in this lint run's reported set: the batch mask when present (multi-file
-// `lint` sharing one package), else `only_mod` (single-file lint), else every module outside the std
-// and ffi trees (check.sh lints those).
 const fn lint_reported(p: &loader::Package, m: usize, only_mod: i32) bool {
     if p.lint_set.len() != 0 {
         return p.lint_set[m];
@@ -16275,8 +14810,6 @@ const fn lint_reported(p: &loader::Package, m: usize, only_mod: i32) bool {
     return !p.modules[m].prelude && !in_std_tree(p, m);
 }
 
-// Whether module `m` is read from the std or ffi tree. Nested std modules and ffi modules do not carry
-// the prelude flag, so the file location is the reliable signal.
 const fn in_std_tree(p: &loader::Package, m: usize) bool {
     let f = p.modules[m].file.as_str();
     if f.starts_with("std/") || f.starts_with("ffi/") || f.starts_with("./std/") || f.starts_with("./ffi/") {
@@ -16292,7 +14825,6 @@ const fn in_std_tree(p: &loader::Package, m: usize) bool {
 
 fn lint_build_entries(p: &loader::Package, m: usize, only_mod: i32, ents: &mut Vector<LintEnt>) {
     let a = p.module_ast_const(m as ModuleId);
-    // Items of a module reported this run are candidates; everything else roots the graph.
     let reported = lint_reported(p, m, only_mod);
     let items = a.at_const(a.root).as_data.program.items;
     for i in 0..items.len {
@@ -16306,8 +14838,6 @@ fn lint_build_entries(p: &loader::Package, m: usize, only_mod: i32, ents: &mut V
         }
         if it.kind == NodeKind::NODE_EXTEND {
             let in_iface = a.ext(iid).extend_def.interface_type != NODE_NONE;
-            // The header (target, interface, parameter bounds): a conformance uses its interface and
-            // the interfaces of its bounds, never reported itself.
             ents.push(LintEnt { start: it.span.start, end: it.span.start + 1, node: iid, root: in_iface });
             let ms = a.ext(iid).extend_def.items;
             for j in 0..ms.len {
@@ -16325,8 +14855,6 @@ fn lint_build_entries(p: &loader::Package, m: usize, only_mod: i32, ents: &mut V
             continue;
         }
         let mut root = !(reported && lint_item_candidate(a, iid, false, lint_pub_applies(p, m)));
-        // The program entry `main` is never reported, always a root; so is a lemma, a statement the build
-        // proves, which uses the spec functions it names.
         if !root && it.kind == NodeKind::NODE_FUNCTION && (p.is_entry(m as ModuleId, iid) || a.ext(iid).function.is_lemma()) {
             root = true;
         }
@@ -16335,16 +14863,12 @@ fn lint_build_entries(p: &loader::Package, m: usize, only_mod: i32, ents: &mut V
     ents.sort_by(lint_ent_cmp);
 }
 
-// Whether the binary-project pub lint applies to module `m`: never to the std/ffi trees, which are
-// libraries whose `pub` is API for downstream programs, even when they sit inside the workspace.
 const fn lint_pub_applies(p: &loader::Package, m: usize) bool {
     return p.lint_pub && !p.modules[m].prelude && !in_std_tree(p, m);
 }
 
 fn lint_item_candidate(a: &Ast, iid: NodeId, in_iface_extend: bool, pub_too: bool) bool {
     let it = a.at_const(iid);
-    // Everything inside a conformance is required BY the conformance: a method implements one of its
-    // methods, a `type X = ..` binds one of its associated types. Neither is dead for want of a caller.
     if in_iface_extend {
         return false;
     }
@@ -16379,8 +14903,6 @@ fn lint_item_candidate(a: &Ast, iid: NodeId, in_iface_extend: bool, pub_too: boo
     return false;
 }
 
-// The name node of a candidate item of the unused-item lint (`lint_item_candidate`), NODE_NONE for
-// any other kind.
 const fn lint_item_name(a: &Ast, iid: NodeId) NodeId {
     let it = a.at_const(iid);
     if it.kind == NodeKind::NODE_FUNCTION || it.kind == NodeKind::NODE_STRUCT || it.kind == NodeKind::NODE_ENUM || it.kind == NodeKind::NODE_INTERFACE {
@@ -16392,7 +14914,6 @@ const fn lint_item_name(a: &Ast, iid: NodeId) NodeId {
     return NODE_NONE;
 }
 
-// The sorted distinct name hashes of every module's code the platform filter removed (`Ast.bc_names`).
 fn bc_removed_names(p: &loader::Package) Vector<u64> {
     let mut all = Vector::<u64>::new();
     for m in 0..p.modules.len() {
@@ -16406,8 +14927,6 @@ fn bc_removed_names(p: &loader::Package) Vector<u64> {
     return all;
 }
 
-// Whether an `@counter("name")` attribute of the module names the function whose name is at `nsp`: the
-// prover reads that guard.
 const fn counter_guard(a: &Ast, src: str, nsp: tok::Span) bool {
     let nm = src.slice(nsp.start as usize, nsp.end as usize);
     let ats = &a.attrs;
@@ -16422,8 +14941,6 @@ const fn counter_guard(a: &Ast, src: str, nsp: tok::Span) bool {
 
 fn lint_report_item(p: &loader::Package, errs: &mut diag::Errors, a: &Ast, m: ModuleId, iid: NodeId) {
     let it = a.at_const(iid);
-    // A `@reflect`-tagged declaration is REACHED at startup: its exported descriptor registers
-    // itself, and the metadata is the point even when no code names the type.
     if it.kind == NodeKind::NODE_STRUCT || it.kind == NodeKind::NODE_ENUM {
         let nmet = a.metas.len();
         for k in 0..nmet {
@@ -16465,8 +14982,6 @@ fn lint_report_item(p: &loader::Package, errs: &mut diag::Errors, a: &Ast, m: Mo
     errs.warn_span(dc::UNUSED, nsp, format("unused {} '{}'", what, diag::span_str(src, nsp.start, nsp.end)));
 }
 
-// The entry of item `iid`: entries may share a start (the extends one `@derive` writes), so the scan
-// from the first entry at the item's start checks the node.
 fn lint_entry(a: &Ast, ents: &Vector<LintEnt>, iid: NodeId) usize {
     let start = a.at_const(iid).span.start;
     let mut lo: usize = 0;
@@ -16485,12 +15000,10 @@ fn lint_entry(a: &Ast, ents: &Vector<LintEnt>, iid: NodeId) usize {
     return lo;
 }
 
-/// `sink` null: the findings log (and count) per module; else module `m`'s warnings go to
-/// `sink[m]`, unfinalized (the language server publishes them itself).
+/// Report unreachable non-exported items; writes warnings into `sink[m]` (unfinalized, for LSP)
+/// when `sink != null`, else logs directly per module.
 pub(package) fn lint_unused_items(p: &mut loader::Package, only_mod: i32, sink: *mut Vector<diag::Errors>) {
     let nm = p.modules.len();
-    // Prelude modules only participate when a linted module IS prelude (std lint invocation): the
-    // prelude never references user code, and std cross-references must count when linting std itself.
     let mut inc_prelude = false;
     if p.lint_set.len() != 0 {
         for m in 0..nm {
@@ -16501,10 +15014,7 @@ pub(package) fn lint_unused_items(p: &mut loader::Package, only_mod: i32, sink: 
     } else {
         inc_prelude = only_mod >= 0 && p.modules[only_mod as usize].prelude;
     }
-    // Code the platform filter removed may hold the only use of an item: an item its text names is used.
     let removed = bc_removed_names(p);
-    // Attribute types queried by `Reflect::annotated` / `Reflect::annotated_fns`: any top-level item
-    // carrying a queried attribute is discovered at compile time and therefore a root.
     let mut ann_qmods = Vector::<ModuleId>::new();
     let mut ann_qtys = Vector::<TypeId>::new();
     for qm in 0..nm {
@@ -16557,7 +15067,6 @@ pub(package) fn lint_unused_items(p: &mut loader::Package, only_mod: i32, sink: 
         }
         ents.push(e);
     }
-    // One reachable flag per entry: entry `k` of module `m` is `ebase[m] + k`.
     let mut ebase = Vector::<u32>::with_capacity(nm);
     let mut ne: u32 = 0;
     for m in 0..nm {
@@ -16567,7 +15076,6 @@ pub(package) fn lint_unused_items(p: &mut loader::Package, only_mod: i32, sink: 
     assert(ne < LINT_IFACE, "entry ids leave the interface bit free");
     let mut used = Vector::<bool>::new();
     used.resize_default(ne as usize);
-    // Each entry enters the queue once, when it is first reached.
     let mut queue = Vector::<u32>::with_capacity(ne as usize);
     for m in 0..nm {
         for k in 0..ents[m].len() {
@@ -16577,10 +15085,6 @@ pub(package) fn lint_unused_items(p: &mut loader::Package, only_mod: i32, sink: 
             }
         }
     }
-    // The item index's dependency edges stand in for the resolution scan: one edge per (owner item,
-    // target item), the owner the entry `lint_owner` attributes the item's node to, without the
-    // releasable body syntax. `iown`: each item's owner entry, LINT_NONE outside the entries, with
-    // LINT_IFACE when the item is an interface (the one target an extend header uses).
     assert(p.sched.final_edges, "the post-typecheck item edges precede the unused-item lint");
     let ni = p.idx().items.len();
     let mut iown = Vector::<u32>::with_capacity(ni);
@@ -16613,7 +15117,6 @@ pub(package) fn lint_unused_items(p: &mut loader::Package, only_mod: i32, sink: 
             let header = a.at_const(ents[m][(ss - ebase[m]) as usize].node).kind == NodeKind::NODE_EXTEND;
             for e in p.sched.fin_off[it] as usize..p.sched.fin_off[it + 1] as usize {
                 let d = iown[p.sched.fin_edges[e] as usize];
-                // An extend's target is not used by being extended.
                 if d == LINT_NONE || header && (d & LINT_IFACE) == 0 {
                     continue;
                 }
@@ -16623,8 +15126,6 @@ pub(package) fn lint_unused_items(p: &mut loader::Package, only_mod: i32, sink: 
                 }
             }
         }
-        // `a * b` resolves the method by NAME, so the resolution table holds no edge to it. The method
-        // references the type checker recorded do, and they carry the body each one sits in.
         let mrefs = a.method_refs_live();
         for i in 0..mrefs.len() {
             let r = *mrefs.at(i);
@@ -16655,7 +15156,6 @@ pub(package) fn lint_unused_items(p: &mut loader::Package, only_mod: i32, sink: 
             }
         }
     }
-    // The edges bucketed by source (a counting sort): entry `s` reaches `adj[off[s]..off[s + 1]]`.
     let mut off = Vector::<u32>::new();
     off.resize_default(ne as usize + 1);
     for i in 0..edges.len() {
@@ -16721,7 +15221,6 @@ pub(package) fn lint_unused_items(p: &mut loader::Package, only_mod: i32, sink: 
     }
 }
 
-// Is `fnode` a test-family item (@test/@test_init/@test_free)? Skipped entirely outside --test.
 const fn is_test_item(a: &Ast, fnode: NodeId) bool {
     return attr_any(
         a,
@@ -16752,12 +15251,7 @@ fn ap_check_fn(errs: &mut diag::Errors, a: &Ast, m: usize, fnode: NodeId, cev: &
     }
 }
 
-/// Always-panics check (the `unconditional_panic` analog, an ERROR like the raw-array provable-OOB
-/// gate: the same proof one tier up). A DRIVER phase, after every module has typechecked: the
-/// sweep interprets cross-module `const fn` bodies, whose types only exist once their module is
-/// typed; an inline per-module pass would silently fold nothing (module order). @test fns are
-/// exempt (panicking on purpose is a feature there), as are explicit `panic(..)` calls (only a
-/// panic reached THROUGH a `const fn` frame classifies; see Interp::lint_body).
+/// Check module `m` for statements provably panicking at runtime through `const fn` frames.
 pub(package) fn check_always_panics_module(p: &mut loader::Package, m: usize, errs: &mut diag::Errors) {
     if p.cir == null {
         return;
@@ -16787,12 +15281,6 @@ fn ap_check_module_on(p: &mut loader::Package, m: usize, errs: &mut diag::Errors
     }
 }
 
-// --lint: functions the deep (all-paths) CTFE scan proves always evaluable, which pass the def-site
-// check as `const fn`. The fix (insert `const ` before the `fn` keyword, which lands AFTER any
-// `pub`/`unsafe`, the canonical order) applies only under `--fix`.
-// Conformance members are skipped (the interface fixes the signature), as are @test fns, `main` and
-// `@no_const` fns: a panic the always-panics check proves through a `const fn` frame is an error, so a
-// function whose every call may panic (std's `panic`) takes the tag and is never suggested.
 fn cs_check_fn(p: &loader::Package, errs: &mut diag::Errors, a: &Ast, m: usize, fnode: NodeId, in_iface: bool) {
     if a.at_const(fnode).kind != NodeKind::NODE_FUNCTION || in_iface || is_test_item(a, fnode) || attr_any(
         a,
@@ -16802,9 +15290,6 @@ fn cs_check_fn(p: &loader::Package, errs: &mut diag::Errors, a: &Ast, m: usize, 
         return;
     }
     let f = a.ext(fnode).function;
-    // A build-constant site this build decided removed code another build runs, which may call what a
-    // constant cannot (an extern under LOCKDEP): such a function gets no suggestion. Nor does a gated
-    // function: another build compiles another variant of it.
     if f.is_const() || f.is_extern() || f.is_ghost() || f.body == NODE_NONE || a.build_gated(fnode) || a.bc_cut_at(
         fnode,
         a.at_const(fnode).span,
@@ -16823,7 +15308,6 @@ fn cs_check_fn(p: &loader::Package, errs: &mut diag::Errors, a: &Ast, m: usize, 
             nsp,
             format("function '{}' can be declared 'const fn'", diag::span_str(src, nsp.start, nsp.end)),
         );
-        // The `fn` keyword sits right before the name, across whitespace.
         let mut i = nsp.start as usize;
         while i > 0 && (src[i - 1] == b' ' || src[i - 1] == b'\t' || src[i - 1] == b'\n' || src[i - 1] == b'\r') {
             i = i - 1;
@@ -16864,15 +15348,6 @@ fn lint_const_suggest(p: &mut loader::Package, only_mod: i32, fixes: *mut Vector
     }
 }
 
-// --lint: unused imports. An import is removable when neither its target module nor anything in the
-// target's transitive closure defines a symbol this file resolves to (own-module hits are excluded:
-// legal import cycles would otherwise self-justify). Modules whose closure carries link-time side
-// effects (@link) or extends a foreign type (methods/conformances reachable without a
-// resolution edge) are exempt.
-// A module with @platform-, @arch- or @when-gated items is exempt from cross-item unused lints (imports,
-// members): the dropped items' uses are invisible under the current target, so a per-target verdict
-// would contradict another target's. Code the early prune removed exempts only the names its text
-// spells.
 const fn module_platform_gated(a: &Ast) bool {
     for i in 0..a.attrs.len() {
         let k = a.attrs.at(i).kind;
@@ -16885,7 +15360,6 @@ const fn module_platform_gated(a: &Ast) bool {
 
 fn import_side_effects(p: &loader::Package, mid: ModuleId) bool {
     if mid as usize >= p.modules.len() || !p.modules[mid as usize].has_ast {
-        // Unknowable: keep the import.
         return true;
     }
     let a = p.module_ast_const(mid);
@@ -16905,7 +15379,6 @@ fn import_side_effects(p: &loader::Package, mid: ModuleId) bool {
             let d = a.resolution_def(a.ext(iid).extend_def.target_type);
             let tt = a.type_of(a.ext(iid).extend_def.target_type);
             if d.node == NODE_NONE || d.module != mid || ext_blanket(a, tt, a, mid, iid) >= 0 {
-                // Extends a foreign (or unresolved) type, or every type a generic extend's bounds admit.
                 return true;
             }
         }
@@ -16913,9 +15386,6 @@ fn import_side_effects(p: &loader::Package, mid: ModuleId) bool {
     return false;
 }
 
-// Whether code the platform filter removed from module `a` (source `src`) may use import `iid` through
-// module `mid` (the import's target or a module of its closure): a glob import's names are unknown, a
-// named one's leading name (the alias, or the module's last path segment) is spelled.
 fn import_removed_use(p: &loader::Package, a: &Ast, src: str, iid: NodeId, mid: ModuleId) bool {
     if a.bc_names.len() == 0 {
         return false;
@@ -16974,10 +15444,8 @@ fn lint_unused_imports_mod(p: &loader::Package, m: usize, imported: &Vector<bool
     }
 }
 
-/// The import declarations of module `m` that it uses nothing of: no name it resolves comes from the imported
-/// module or its import closure, and the module has no side effects an import brings. Reads the module's
-/// resolutions, its bodies' included; a module gated out for the target, or a glob import of a module that
-/// another module imports (it re-exports), reports none.
+/// Append unused import `NodeId`s of module `m` into `out`; skips platform-gated modules and
+/// re-exporting glob imports.
 pub(package) fn unused_imports(p: &mut loader::Package, m: usize, out: &mut Vector<NodeId>) {
     let nm = p.modules.len();
     p.ensure_index();
@@ -17010,8 +15478,6 @@ fn unused_imports_with(p: &loader::Package, m: usize, imported: &Vector<bool>, o
         if a.at_const(iid).kind != NodeKind::NODE_IMPORT {
             continue;
         }
-        // A glob import re-exports its module's names (`m::x` reaches them): only a module nothing imports
-        // can hold an unused one.
         if a.at_const(iid).as_import().glob && imported[m] {
             continue;
         }
@@ -17049,9 +15515,6 @@ fn unused_imports_with(p: &loader::Package, m: usize, imported: &Vector<bool>, o
     }
 }
 
-// --lint: an expression statement calling a provably pure function (deep FX_YES, value-only params,
-// non-generic) whose results are dropped computes nothing observable: dead code. The trailing
-// statement of every block is exempt (it may be the block's value in expression position).
 fn dp_check_stmt(p: &loader::Package, errs: &mut diag::Errors, a: &Ast, m: usize, sid: NodeId) {
     if a.at_const(sid).kind != NodeKind::NODE_EXPRESSION_STATEMENT {
         return;
@@ -17096,7 +15559,6 @@ fn dp_check_stmt(p: &loader::Package, errs: &mut diag::Errors, a: &Ast, m: usize
         }
         let tk = fa.at_const(fa.at_const(pid).as_data.parameter.ty).kind;
         if tk == NodeKind::NODE_POINTER_TYPE || tk == NodeKind::NODE_REFERENCE_TYPE || tk == NodeKind::NODE_SLICE_TYPE || tk == NodeKind::NODE_DYN_TYPE || tk == NodeKind::NODE_FUNCTION_TYPE {
-            // A reference-carrying param could observe or mutate caller state.
             return;
         }
     }
@@ -17138,7 +15600,7 @@ fn lint_unsafe_patterns(p: &mut loader::Package, only_mod: i32) {
 
 fn lint_docs_pass(p: &mut loader::Package, only_mod: i32) {
     for m in 0..p.modules.len() {
-        if !p.modules[m].has_ast || p.modules[m].prelude || !lint_reported(p, m, only_mod) {
+        if !p.modules[m].has_ast || p.lint_set.len() == 0 && p.modules[m].prelude || !lint_reported(p, m, only_mod) {
             continue;
         }
         let mut errs = diag::Errors::new();
@@ -17227,7 +15689,6 @@ fn lint_unused_members_mod(
             } else {
                 (used.at(slot >> 6).load(atm::MemoryOrder::Relaxed) & bit) != 0
             };
-            // Code the platform filter removed may hold the only use.
             if nsp.end <= nsp.start || src[nsp.start as usize] == b'_' || hit || removed.binary_search(
                 &fnv(src.slice(nsp.start as usize, nsp.end as usize)),
             ).is_ok() {
@@ -17259,8 +15720,6 @@ fn lint_unused_members_scan_mod(
 ) {
     let nm = p.modules.len();
     let a = p.module_ast_const(m as ModuleId);
-    // Struct-literal initializer names resolve to the field decl but only WRITE it: exclude
-    // them from the read set (fields warn on never-READ, Rust semantics).
     let an = a.nnodes();
     let mut init_src = Vector::<bool>::new();
     init_src.resize_default(an);
@@ -17322,9 +15781,6 @@ struct LifCtx {
     nrm: usize,
 }
 
-// --lint: private struct fields and tagged-enum variants no resolution anywhere targets. Fields of
-// pub/attributed/union/tuple structs are exempt (FFI layout, positional access); plain enums are
-// exempt entirely (int casts materialize variants without naming them).
 fn lint_unused_members(p: &mut loader::Package, only_mod: i32) {
     let nm = p.modules.len();
     let removed = bc_removed_names(p);
@@ -17450,7 +15906,6 @@ fn lint_unused_members(p: &mut loader::Package, only_mod: i32) {
     }
 }
 
-// Parallel per-module concurrency + unsafe-pattern lints, flushing in exact pass then module order.
 fn lint_conc_and_unsafe_par(p: &mut loader::Package, only_mod: i32) {
     let mut rmods = Vector::<usize>::new();
     for m in 0..p.modules.len() {
@@ -17523,7 +15978,6 @@ fn lint_conc_and_unsafe_par(p: &mut loader::Package, only_mod: i32) {
     }
 }
 
-// Parallel per-module unused-imports + feature-unsafe lints, flushing in exact pass then module order.
 fn lint_imports_and_feature_par(p: &mut loader::Package, only_mod: i32, fixes: *mut Vector<diag::LintFix>) {
     let nm = p.modules.len();
     let mut rmods = Vector::<usize>::new();
@@ -17607,19 +16061,12 @@ fn lint_imports_and_feature_par(p: &mut loader::Package, only_mod: i32, fixes: *
     }
 }
 
-// ---- The always-panics stage ----------------------------------------------------------------
-// The borrow stage's jobs (one per linted module) over the function and method items, after
-// every item is IrReady: a scan is a query, so a parallel job runs a private engine (leased
-// from a pool, its memos kept across the jobs it serves; budgets copy from the master so traps
-// classify identically) and the serial path the master engine. Diagnostics publish per item in
-// item order.
-
 struct ApStage {
     pub(package) p: *mut loader::Package,
     pub(package) jobs: *const Vector<BcJob>,
-    pub(package) outs: *mut Option<Box<diag::Errors>>, // per item
-    pub(package) engines: *const UnsafeCell<Vector<Option<Box<iri::Interp>>>>, // one pinned engine per worker
-    pub(package) ran0: *const Set<u64>, // the master's `ran0` as the stage starts, which the master grows during it
+    pub(package) outs: *mut Option<Box<diag::Errors>>,
+    pub(package) engines: *const UnsafeCell<Vector<Option<Box<iri::Interp>>>>,
+    pub(package) ran0: *const Set<u64>,
 }
 
 fn ap_engine_new(st: &ApStage) Box<iri::Interp> {
@@ -17676,16 +16123,7 @@ fn ap_job_w(ctx: *mut void, j: u32, wid: usize) {
     }
 }
 
-// The proof record of a build tree: the key (`prove_keys`) of each module whose proofs all held, one
-// per line as two hex words; `p <key> <owner_node> <payload> <owner_file>` lines, the facts its proofs
-// gave; `@d <key> <node> <hash> <file>` lines, the functions of other modules whose bodies its proofs
-// read (`prv::check_kept`), with their text + body-eval hash (`read_hash`); terminated by `!end <hash>`.
-// A module's proofs replay when the record passes integrity verification, its key is present, and every
-// one of its `@d` lines still holds.
 const PROVE_RECORD: str<'static> = "__sc_prove";
-// Per-item (`DefId`) proof record prefix inside the build tree (`__sc_prove_items_<mh_id>`):
-// replays unchanged items inside modified modules when their 128-bit key and per-item dynamic `@id`
-// reads still hold.
 const PROVE_ITEMS_PREFIX: str<'static> = "__sc_prove_items_";
 
 struct ProveBcHashCtx {
@@ -17876,8 +16314,8 @@ fn prove_items_mod_path(gen_root: str, mh: u64) String {
     push_hex64(&mut name, mh);
     return build_out_path(gen_root, &name, "");
 }
-// Bump when proof-record format or proof-key hashing in `driver::emit` changes (`driver::emit` is
-// intentionally outside `is_prover_module` so driver edits do not wipe the proof cache).
+// Bump when proof-record format or proof-key hashing in `driver::emit` changes (`driver::emit`
+// is excluded from `is_prover_module` so unrelated driver edits do not invalidate proof caches).
 const PROVE_CACHE_VERSION: u64 = 3;
 
 struct ProveHashCtx {
@@ -17890,9 +16328,6 @@ struct ProveHashCtx {
     contract_h: *mut u64,
 }
 
-/// Flat `(module, node) -> kept index` lookup table backed by `SymTable`'s module layout, with a
-/// tiny overflow map for synthesized nodes past `decl_end`. Replaces `body_h_map`, `contract_h_map`,
-/// and `def_to_kept` with O(1) array loads.
 struct DefKept {
     mod_off: Vector<u32>,
     mod_len: Vector<u32>,
@@ -18154,10 +16589,6 @@ fn prove_hash_job_w(arg: *mut void, idx: u32, _wid: usize) {
     }
 }
 
-// Canonical module name for proof cache keys and records: strips `std_root` on std modules
-// (`Package::assert_file`), strips leading `./` segments, and for non-std modules strips a leading
-// `cwd/` or `rcwd/` so bare script invocations (`a.spc`, `./a.spc`, `/abs/cwd/a.spc`) and different
-// checkout paths map to one key.
 fn prove_mod_name(p: &loader::Package, m: usize, cwd: str, rcwd: str) String {
     let md = p.modules.at(m);
     if md.file.len() == 0 {
@@ -18205,9 +16636,6 @@ fn prove_mod_name(p: &loader::Package, m: usize, cwd: str, rcwd: str) String {
     return String::from_str(s);
 }
 
-// Which variable build constants of `__std::build` module `m` references: bit 0 = PROFILE, 1 = TEST,
-// 2 = LOCKDEP, 3 = OVERFLOW_CHECKS, 4 = TARGET_FEATURES. Scans `m`'s source outside comments and
-// strings plus `@when` attribute truth tables.
 fn bc_var_mask(p: &loader::Package, m: usize) u8 {
     let mut mask: u8 = 0;
     let md = p.modules.at(m);
@@ -18235,9 +16663,6 @@ fn bc_var_mask(p: &loader::Package, m: usize) u8 {
     let mut i: usize = 0;
     while i < len {
         let c = unsafe *(sp + i);
-        // Fast skip for whitespace, punctuation, digits, and lowercase words that cannot start any
-        // of the 5 uppercase build-constant names (identifiers starting lowercase still consume
-        // their full word so `foo_TEST` is not misread).
         if c >= b'a' && c <= b'z' || c == b'_' {
             i += 1;
             while i < len {
@@ -18251,7 +16676,6 @@ fn bc_var_mask(p: &loader::Package, m: usize) u8 {
             continue;
         }
         if c >= b'A' && c <= b'Z' {
-            // Raw multiline string `M"(...)"`.
             if c == b'M' && i + 2 < len && unsafe *(sp + i + 1) == b'"' && unsafe *(sp + i + 2) == b'(' {
                 i += 3;
                 while i + 1 < len && !(unsafe *(sp + i) == b')' && unsafe *(sp + i + 1) == b'"') {
@@ -18290,7 +16714,6 @@ fn bc_var_mask(p: &loader::Package, m: usize) u8 {
             }
             continue;
         }
-        // Line comment or block comment.
         if c == b'/' && i + 1 < len {
             let c1 = unsafe *(sp + i + 1);
             if c1 == b'/' {
@@ -18309,7 +16732,6 @@ fn bc_var_mask(p: &loader::Package, m: usize) u8 {
                 continue;
             }
         }
-        // Quoted string or char literal.
         if c == b'"' || c == b'\'' {
             let q = c;
             i += 1;
@@ -18331,7 +16753,6 @@ fn bc_var_mask(p: &loader::Package, m: usize) u8 {
     return mask;
 }
 
-// Mix the variable build-constant values that module `m` reads (`bc_var_mask`).
 fn bc_var_hash(p: &loader::Package, m: usize) u64 {
     let mask = bc_var_mask(p, m);
     if mask == 0 {
@@ -18356,7 +16777,6 @@ fn bc_var_hash(p: &loader::Package, m: usize) u64 {
     return h;
 }
 
-// Append a completion sentinel + 64-bit integrity hash over all preceding bytes.
 fn seal_record(out: &mut String) {
     let h = str_id(out.as_str());
     out.push_str("!end ");
@@ -18364,7 +16784,6 @@ fn seal_record(out: &mut String) {
     out.push_byte(b'\n');
 }
 
-// Verify a sealed proof record: returns the body before `!end <hex64>\n` when complete and intact.
 fn verify_record<'a>(text: str<'a>) Option<str<'a>> {
     let len = text.len();
     if len < 7 || text.byte_at(len - 1) != b'\n' {
@@ -18391,9 +16810,6 @@ fn verify_record<'a>(text: str<'a>) Option<str<'a>> {
     return Some(prefix);
 }
 
-// Whether type `ty` of module `m` mentions a hardware float (`f32`/`f64`), `std`'s `Float<E, F, FAMILY>`,
-// or a `std::math` type. Used by `prove_keys` to mix `CG_FAST_MATH` only into modules whose kept bodies
-// can consult `Prover::fmath()`.
 fn type_uses_float(p: &loader::Package, m: ModuleId, ty: TypeId, wflt: loader::LookupHit, depth: u32) bool {
     if ty == TYPE_NONE || !p.modules.at(m as usize).has_ast {
         return false;
@@ -18454,7 +16870,6 @@ fn type_uses_float(p: &loader::Package, m: ModuleId, ty: TypeId, wflt: loader::L
     }
 }
 
-// Whether lowered body `b` mentions a float type or float constant in its locals, places, or constants.
 fn body_uses_float(p: &loader::Package, b: &irc::CoreBody, wflt: loader::LookupHit) bool {
     for i in 0..b.locals_len() {
         if type_uses_float(p, b.module, b.local(i as irc::LocalId).ty, wflt, 0) {
@@ -18475,8 +16890,6 @@ fn body_uses_float(p: &loader::Package, b: &irc::CoreBody, wflt: loader::LookupH
     return false;
 }
 
-// Bundled read-only `std` proof record directory: `SC_STD_PROVE_DIR`, else `<std_root>/../prove`
-// when present. Empty when `SC_NO_CACHE` is set or no bundled directory exists.
 fn bundled_prove_dir(p: &loader::Package) String {
     let off = stdlib::getenv("SC_NO_CACHE");
     if off != null && unsafe *off != 0 as char {
@@ -18496,11 +16909,6 @@ fn bundled_prove_dir(p: &loader::Package) String {
     return String::new();
 }
 
-// Subset-independent full-module proof keys for `std` modules: depend only on the prover identity,
-// target/arch/bootstrap/fast-math, prelude full sources + `bc_var_hash`, and each `std` module's
-// own full source + `bc_var_hash` + transitive `std`/`ffi` import closure. Independent of user code,
-// `keep.kept` subsets (`bc_lazy`), recursion components, or host paths, so any program importing any
-// subset of a `std` module reuses the same full-module proof record.
 fn std_full_keys(p: &loader::Package, target: i32, mh_id: &Vector<u64>, mod_shell_h: &Vector<u64>, bc_h: &Vector<u64>) (
     Vector<u64>,
     Vector<bool>
@@ -18601,15 +17009,6 @@ fn std_full_keys(p: &loader::Package, target: i32, mh_id: &Vector<u64>, mod_shel
     return (fkeys, fok);
 }
 
-// The proof key of each module: what its proofs read, the module's own source, what the modules it
-// imports or names (`mod_refs`), transitively, show (their shapes, `tuc::Shapes`, when `sh` holds them,
-// else their sources: the bodies the proofs read count by their `@d` lines), the prelude's sources
-// (excluding `__std::build`, whose variable constants count per module via `bc_var_hash`), the `omi`
-// raw-reading invariant set (`omi`), the compiler, the target, the fast-math setting (outside std, and
-// in std modules whose kept bodies or module path can touch float proofs), and outside std the
-// contract-check setting and normalized proof budget (`prove_steps`; `prove_cached` adds the bodies
-// the build keeps and their recursion components). Two independent 64-bit lanes per module (`2 * m`,
-// `2 * m + 1`); the set of modules is summed, so the module numbering of a build does not matter.
 fn prove_keys(
     p: &loader::Package,
     keep: &irl::Keep,
@@ -18648,13 +17047,9 @@ fn prove_keys(
             }
         }
     }
-    // Each module's source, in both lanes, by its canonical name and content; and what an importer reads
-    // of it (decl-only CTFE + constant item values, excluding unread body folds).
     let ceh = tuc::ce_sites(p);
     let cmv = tuc::ce_mod_vals(p);
     cfg = ch::splitmix(cfg ^ ceh[n]);
-    // Per module, the raw-reading invariant / spec bodies that `omi_set_of` found (load-order-independent):
-    // mixed into both the module's own key (for `omi_on`) and its shape (for `omi_lend` in importers).
     let mut omi_mod = Vector::<u64>::with_capacity(n);
     omi_mod.resize_default(n);
     if omi.len() != 0 {
@@ -18726,8 +17121,6 @@ fn prove_keys(
         let own_id = own_ids[m];
         h1.push(ch::splitmix(f_own ^ own_id));
         h2.push(ch::splitmix(f_own.wrapping_add(own_id).rotate_left(29) ^ 0xD6E8FEB86659FD93u64));
-        // Per-item module base: excludes function bodies/contracts so editing one lemma in module `m`
-        // preserves the base hash of all unchanged items in `m`.
         let nfh = nonfn_hs[m];
         let f_ib = mh_id[m] ^ (ceh[n + 1 + m] ^ cmv[m]).rotate_left(7) ^ bch.rotate_left(13) ^ om.rotate_left(23) ^ shh.rotate_left(
             31,
@@ -18735,9 +17128,6 @@ fn prove_keys(
         ib1.push(ch::splitmix(f_ib ^ nfh ^ 0x4954454D5F3031u64));
         ib2.push(ch::splitmix(f_ib.wrapping_add(nfh).rotate_left(29) ^ 0x4954454D5F3032u64));
         if p.in_std(m) || in_std_tree(p, m) {
-            // Std/ffi modules are self-contained and bc_lazy: an importer's key depends on their
-            // canonical identity, full source bytes, build-constant flags, and interface contract
-            // shells (never `bc_lazy`), not on which lazy bodies another module happened to keep.
             let f_std = mh_id[m] ^ bch.rotate_left(13) ^ shh.rotate_left(31);
             s1.push(ch::splitmix(f_std ^ md.src_id ^ 0x5851F42D4C957F2Du64));
             s2.push(ch::splitmix(f_std.wrapping_add(md.src_id).rotate_left(17) ^ 0x14057B7EF767814Fu64));
@@ -18842,9 +17232,6 @@ fn prove_keys(
     return keys;
 }
 
-// Hash of function `key`'s (`module << 32 | node`) body text, its body CTFE evaluations (`beh`),
-// and its lowered Core IR hash (`irh` for kept bodies, `shh` for interface contract shells, `cloh`
-// for closure/module-wide reads).
 fn read_hash(
     p: &loader::Package,
     beh: &Map<u64, u64>,
@@ -18885,7 +17272,6 @@ fn read_hash(
     return h;
 }
 
-// Whether function `key` (`module << 32 | node`) still has text + body-eval + Core-IR hash `h`.
 fn read_holds(
     p: &loader::Package,
     beh: &Map<u64, u64>,
@@ -18922,8 +17308,6 @@ fn push_hex64(out: &mut String, mut v: u64) {
     }
 }
 
-// NodeId-shift-invariant read hash for per-item `@id` lines: uses `sym_map` + Core IR hash (`dk_idx`/`shh`)
-// + `beh` in O(1) without re-walking the AST; falls back to `canon_fn_hash` only for unkept functions.
 fn item_read_hash(
     p: &loader::Package,
     beh: &Map<u64, u64>,
@@ -19100,7 +17484,6 @@ fn transparent_spec_trans_hash(
     return out;
 }
 
-// Resolve canonical module name `file` via `by_file` and `mnames`, returning `usize::MAX` if absent.
 fn lookup_mod_file(by_file: &Map<u64, usize>, mnames: &Vector<String>, file: str) usize {
     if let Some(m) = by_file.get(&fnv_cont(FNV_BASIS, file)) {
         if mnames.at(*m).as_str() == file {
@@ -19110,12 +17493,6 @@ fn lookup_mod_file(by_file: &Map<u64, usize>, mnames: &Vector<String>, file: str
     return usize::MAX;
 }
 
-// The prover over the kept bodies (`prv::check_kept`), skipping each module whose key the build
-// tree's proof record holds with its reads (`PROVE_RECORD`); the record then holds the keys of the modules
-// whose proofs held. No record without a build tree; a failed obligation is never recorded.
-// The facts the proofs give the build (`facts`: kept index << 32 | rvalue of each bounds check the
-// prover proved, `prv::check_kept`) come from the walk, or for a module the record holds from its
-// `p` lines: `p <module key> <owner node> <payload> <owner file>`, so a cached build has the same.
 fn prove_cached(
     p: &mut loader::Package,
     keep: &irl::Keep,
@@ -19267,9 +17644,6 @@ fn prove_cached(
                 }
             }
         }
-        // Hash bodyless interface contract shells (lowered lazily by `prv::lower_shells`). Interface
-        // declarations are never `bc_lazy`, so every build sees the same shells per module.
-        // Reuse precomputed prelude shells from the prelude image when `pre_n > 0`.
         let mut shell_start: usize = 0;
         if pre_n > 0 && p.carry.prove_shell_h.len() == pre_n {
             for m in 0..pre_n {
@@ -19357,11 +17731,6 @@ fn prove_cached(
     } else {
         (Vector::<u64>::new(), Vector::<bool>::new())
     };
-    // A module's proofs are those of the bodies the build keeps of it, which for a std module depend on
-    // the program (`bc_lazy`), their canonical Core IR content (`body_h`), any called std/ffi contract
-    // surfaces (`std_contract_h`), and the recursion components they lie in (a `decreases` proof reads
-    // every member's calls): hashed by canonical module identity (not `ModuleId`), so import order
-    // never perturbs proof keys.
     if cache {
         let mut members = Map::<u32, u64>::new();
         for k in 0..keep.kept.len() {
@@ -19405,8 +17774,6 @@ fn prove_cached(
             keys.set(2 * m + 1, keys[2 * m + 1].wrapping_add(ch::splitmix(h ^ 0xC2B2AE3D27D4EB4Fu64)));
         }
     }
-    // The functions whose bodies each module's proofs read: this build's walk's, or a replayed module's
-    // record's.
     let mut reads = Vector::<Vector<u64>>::with_capacity(n);
     for _m in 0..n {
         reads.push(Vector::<u64>::new());
@@ -19420,7 +17787,6 @@ fn prove_cached(
         let old_raw = loader::read_file(&path).unwrap_or(String::new());
         if let Some(old) = verify_record(&old_raw) {
             let mut have = Map::<u64, u64>::new();
-            // Per key, whether its reads still hold, and the reads.
             let mut bad = Set::<u64>::new();
             let mut kreads = Map::<u64, Vector<u64>>::new();
             for line in old.split("\n") {
@@ -19428,7 +17794,6 @@ fn prove_cached(
                     continue;
                 }
                 if line.starts_with("@d ") {
-                    // Format: `@d <k1> <node> <hash> <file>`
                     let r0 = line.slice(3, line.len());
                     let s0 = r0.find(" ");
                     if s0 < 0 {
@@ -19495,7 +17860,6 @@ fn prove_cached(
                     }
                 }
             }
-            // The facts of each module the record lets the build skip.
             let mut key_mod = Map::<u64, usize>::new();
             for m in 0..n {
                 if skip[m] {
@@ -19506,7 +17870,6 @@ fn prove_cached(
                 if !line.starts_with("p ") {
                     continue;
                 }
-                // Format: `p <k1> <owner_node> <payload> <owner_file>`
                 let r0 = line.slice(2, line.len());
                 let s0 = r0.find(" ");
                 if s0 < 0 {
@@ -19547,7 +17910,6 @@ fn prove_cached(
             }
         }
     }
-    // A module the tree's record misses: the shared record of its key (`prove_dir`), from any build tree.
     let shared = shared_wr;
     if shared {
         let mut rec_ms = Vector::<usize>::new();
@@ -19615,8 +17977,6 @@ fn prove_cached(
             }
         }
     }
-    // Subset-independent full-module `std` proof records: writable `prove_dir` first, then the
-    // read-only bundled `prove/` directory beside `std/`. Facts filter through `keep.ix` on load.
     if cache {
         for pass in 0..2 {
             let dir = if pass == 0 {
@@ -19666,9 +18026,6 @@ fn prove_cached(
             }
         }
     }
-    // Per-item (`DefId`) proof caching for modules that missed the module-level record:
-    // hashes each kept body on `(item_base, sym_id, body_h, beh, scc_h, callee_contracts,
-    // transitive_transparent_specs)` and validates per-item `@id` dynamic reads.
     let nk = keep.kept.len();
     let mut any_unskipped = false;
     for m in 0..n {
@@ -19695,7 +18052,6 @@ fn prove_cached(
         for _k in 0..nk {
             item_reads.push(Vector::<u64>::new());
         }
-        // SCC hashes using `sym_map` (immune to `NodeId` shifts).
         let mut scc_members = Map::<u32, u64>::new();
         for k in 0..nk {
             if k < comp.len() && comp[k] != recur::NONE {
@@ -19790,8 +18146,6 @@ fn prove_cached(
                 }
             }
         }
-        // Single-pass streaming parse of each unskipped module's per-item record (`__sc_prove_items_<mh_id>`).
-        // Build `k1_to_k` and `sym_to_def` lazily only when an existing item cache file (or `@id s` line) is present.
         let mut k1_to_k = Map::<u64, usize>::new();
         let mut k1_built = false;
         let mut sym_to_def = Map::<u64, u64>::new();
@@ -19997,7 +18351,6 @@ fn prove_cached(
     );
     for m in 0..n {
         if !skip[m] && m < walked.len() {
-            // Its own bodies count by its source (the key); include replayed per-item reads too.
             let mut own = Vector::<u64>::new();
             for j in 0..walked[m].len() {
                 let r = walked[m][j];
@@ -20036,8 +18389,6 @@ fn prove_cached(
         }
     }
     if use_item_cache {
-        // Flat sorted `(k << 32) | pay` table replaces a per-item `Map<usize, Vector<u64>>` and
-        // lets parallel per-module writers look up each item's facts with zero extra allocations.
         let mut kf_all = Vector::<u64>::with_capacity(item_facts.len() + fresh.len());
         for j in 0..item_facts.len() + fresh.len() {
             let f = if j < item_facts.len() {
@@ -20120,7 +18471,6 @@ fn prove_cached(
             }
         }
         let mut out = String::with_capacity(est_out);
-        // Order modules by canonical name so `__sc_prove` does not depend on `ModuleId` numbering.
         let mut mord = Vector::<usize>::with_capacity(n);
         for m in 0..n {
             if held[m] {
@@ -20174,7 +18524,6 @@ fn prove_cached(
                 out.push_byte(b'\n');
             }
         }
-        // Sort facts deterministically by formatted line (independent of kept order and `ModuleId`).
         let mut plines = Vector::<String>::with_capacity(facts.len() + fresh.len());
         for j in 0..facts.len() + fresh.len() {
             let f = if j < facts.len() {
@@ -20204,8 +18553,6 @@ fn prove_cached(
         mkdir_p(&p.gen_root);
         let _ = write_file_atomic(&path, &out);
     }
-    // The shared record of each module this build proved: its reads and the evaluations' (each function by
-    // its canonical file), then its facts, each owner by its canonical file, sorted and sealed.
     if shared {
         let mut lines = Vector::<Vector<String>>::with_capacity(n);
         for _m in 0..n {
@@ -20322,8 +18669,6 @@ fn prove_cached(
     return ok;
 }
 
-// Whether every `@d` line (`@d <node> <hash> <file>`) of shared proof record `text` still holds in `p`,
-// its functions into `out`.
 fn shared_reads(
     p: &loader::Package,
     beh: &Map<u64, u64>,
@@ -20371,18 +18716,14 @@ fn shared_reads(
     return true;
 }
 
-// A proof record for `(k1, k2)` inside directory `dir`.
 fn record_in_dir(dir: str, k1: u64, k2: u64) String {
     return loader::join2(dir, format("{:x}-{:x}", k1, k2).as_str());
 }
 
-// The shared proof record of the module whose key is `k1`, `k2` (`prove_cached`).
 fn shared_record(p: &loader::Package, k1: u64, k2: u64) String {
     return record_in_dir(&p.prove_dir, k1, k2);
 }
 
-// Whether proof fact payload `v` names a valid rvalue, `TM_CALL` block, switch edge, float fact,
-// or body flag in `b`.
 const fn fact_valid(b: &irc::CoreBody, v: u64) bool {
     if v > 0xFFFFFFFFu64 {
         return false;
@@ -20426,8 +18767,6 @@ const fn fact_valid(b: &irc::CoreBody, v: u64) bool {
     return false;
 }
 
-// The facts of shared proof record `text` (`<owner node> <payload> <owner file>` lines, hex) into `facts`
-// (kept index << 32 | payload): an owner the build does not keep gives none.
 fn shared_facts(
     keep: &irl::Keep,
     by_file: &Map<u64, usize>,
@@ -20466,7 +18805,6 @@ fn shared_facts(
     }
 }
 
-// The value of hex digits `s`, None for another text or more than 16 digits.
 const fn parse_hex64(s: str) Option<u64> {
     if s.len() == 0 || s.len() > 16 {
         return None;
@@ -20486,8 +18824,6 @@ const fn parse_hex64(s: str) Option<u64> {
     return Some(v);
 }
 
-// Skip the contract checks of every kept body the build does not run (`irc::skip_contracts`), before
-// the inliner copies a callee or the evaluator runs one.
 pub(package) fn skip_kept_contracts(p: &loader::Package, keep: &mut irl::Keep, keep_pats: bool) {
     let ptr32 = lay::target_for(p.arch).ptr == 4;
     let mut inv_cache = Map::<usize, Vector<irc::FieldFact>>::new();
@@ -20501,12 +18837,10 @@ pub(package) fn skip_kept_contracts(p: &loader::Package, keep: &mut irl::Keep, k
             let keep_checks = p.contract_checks_run(keep.kept.at(k).body.module);
             ir_ct::skip_contracts(&mut keep.kept.index_mut(k).body, keep_checks, keep_pats, req, ptr32);
         }
-        // Extract pure field facts from parameter struct invariants when proofs ran.
         if req != null {
             extract_kept_struct_invs(p, keep, k, &mut inv_cache);
         }
     }
-    // Forward proved entry facts from `@refines(target)` when a variant inherits `target`'s `requires`.
     for k in 0..keep.kept.len() {
         let req = req_ast(p, &keep.kept.at(k).body);
         if req == null {
@@ -20597,7 +18931,6 @@ fn refines_target_of(p: &loader::Package, d: DefId) DefId {
     return DefId { module: (av.v >> 32) as ModuleId, node: (av.v & 0xFFFFFFFFu64) as NodeId };
 }
 
-// Peel local `RV_USE` / pointer `RV_CAST` temps in block `bi` to recover a direct parameter local.
 const fn peel_owns_param(b: &irc::CoreBody, bi: irc::BlockId, op: irc::OperandId) u32 {
     let mut cur = op;
     let bk = b.block(bi);
@@ -20637,10 +18970,6 @@ const fn peel_owns_param(b: &irc::CoreBody, bi: irc::BlockId, op: irc::OperandId
     return irc::IR_NONE;
 }
 
-// Mark raw-pointer parameters claimed by distinct `owns(p, ...)` / `owns_array(p, ...)` calls in proved
-// `requires` sites as non-aliasing (`CoreBody.noalias_params`), and mark pure 1-arg `const fn` length/cap
-// getters (`len`/`cap`/`is_empty`) in proved contract sites so `skip_contracts` can lower them to
-// zero-cost `O_ASSUME` facts (`dst.len() % k == 0`, `dst.len() >= N`, etc.).
 fn note_kept_owns_disjoint(p: &loader::Package, b: &mut irc::CoreBody) {
     let mut bits = Vector::<u64>::new();
     let mut owned_mask: u64 = 0;
@@ -20696,8 +19025,6 @@ fn note_kept_owns_disjoint(p: &loader::Package, b: &mut irc::CoreBody) {
     }
 }
 
-// Whether type `ty` of module `m` (peeling one `&` reference) is `std::int::Int<N>` (1) or
-// `std::int::UInt<N>` (2) with concrete width `N`, else `(0, 0)`.
 fn wide_type_kind(p: &loader::Package, m: ModuleId, ty: TypeId) (u8, u32) {
     if ty == TYPE_NONE || !p.modules.at(m as usize).has_ast {
         return (0, 0);
@@ -20742,7 +19069,6 @@ fn wide_type_kind(p: &loader::Package, m: ModuleId, ty: TypeId) (u8, u32) {
     return (0, 0);
 }
 
-// Decode a `CK_WIDE` or `CK_INT` constant of wide integer type `(wk, wbits)` to a 64-bit value.
 fn wide_const_val(p: &loader::Package, m: ModuleId, a: &Ast, c: &irc::Constant) (bool, u64, bool, u8) {
     let (wk, wbits) = wide_type_kind(p, m, c.ty);
     if wk == 0 {
@@ -20768,7 +19094,6 @@ fn wide_const_val(p: &loader::Package, m: ModuleId, a: &Ast, c: &irc::Constant) 
         }
         return (true, lo, false, wk);
     }
-    // Signed `Int<N>`: non-negative requires upper limbs == 0; negative requires all sign-extension bits == 1.
     if lo as i64 >= 0 {
         for j in 1..nlimbs {
             if w.limbs[j] != 0 {
@@ -20790,7 +19115,6 @@ fn wide_const_val(p: &loader::Package, m: ModuleId, a: &Ast, c: &irc::Constant) 
     return (true, lo, true, wk);
 }
 
-// Method name if `d` is a function in `std::int` / `__std::int`, else "".
 fn wide_callee_name(p: &loader::Package, d: DefId) str {
     if d.node == NODE_NONE || d.module as usize >= p.modules.len() || !p.modules.at(d.module as usize).has_ast {
         return "";
@@ -20811,8 +19135,6 @@ fn wide_callee_name(p: &loader::Package, d: DefId) str {
     return src.slice(sp.start as usize, sp.end as usize);
 }
 
-// Resolve a primitive integer constant operand inside contract site `bits` (direct `OP_CONST` or
-// single-assigned temp via `RV_USE` / `RV_CAST` / `RV_UNARY(Minus)`). Returns `(ok, val, is_signed)`.
 const fn site_prim_const(b: &irc::CoreBody, bits: &Vector<u64>, op: irc::OperandId, a: &Ast, depth: u32) (
     bool,
     u64,
@@ -20878,9 +19200,6 @@ const fn site_prim_const(b: &irc::CoreBody, bits: &Vector<u64>, op: irc::Operand
     return (false, 0, false);
 }
 
-// Resolve a `UInt<N>` / `Int<N>` operand (typically `&local` passed to `cmp` / `eq`) in contract site `bits`
-// to either a parameter/return local (`kind == 1`, `val == local_key`) or a 64-bit integer constant
-// (`kind == 2`, `val == bits`, `csg == is_signed`). Returns `(kind, val, csg, wk)`.
 fn site_wide_arg(p: &loader::Package, b: &irc::CoreBody, bits: &Vector<u64>, op: irc::OperandId, a: &Ast, for_ret: bool) (
     u8,
     u64,
@@ -20922,7 +19241,6 @@ fn site_wide_arg(p: &loader::Package, b: &irc::CoreBody, bits: &Vector<u64>, op:
         if loc < b.returns + b.args {
             return (0, 0, false, 0);
         }
-        // Look up the unique assignment or call defining temp `loc` inside `bits`.
         let mut n_def: u32 = 0;
         let mut def_rv = irc::IR_NONE;
         let mut def_call = irc::IR_NONE;
@@ -21000,7 +19318,6 @@ fn site_wide_arg(p: &loader::Package, b: &irc::CoreBody, bits: &Vector<u64>, op:
                     return (1, irc::RET_RANGE_LOCAL as u64, false, rwk);
                 }
             }
-            // Temp created for `&UInt::from_u64(k)` or spilled `&1000`: resolve that temp directly.
             loc = rp.base;
             let mut n_def2: u32 = 0;
             let mut def_rv2 = irc::IR_NONE;
@@ -21093,7 +19410,6 @@ fn site_wide_arg(p: &loader::Package, b: &irc::CoreBody, bits: &Vector<u64>, op:
     return (0, 0, false, 0);
 }
 
-// Per-local wide-integer range accumulator (`UInt<N>` / `Int<N>`) across all proved `requires` / `ensures`.
 @derive(Copy)
 struct WideBound {
     key: u64,
@@ -21105,7 +19421,6 @@ struct WideBound {
 }
 
 fn wide_bound_apply(bounds: &mut Vector<WideBound>, key: u64, sg: bool, op: u8, cv: u64, csg: bool) {
-    // Reject signed constants out of range for unsigned or unsigned constants > i64::MAX for signed.
     if !sg {
         if csg && cv as i64 < 0 {
             return;
@@ -21221,8 +19536,6 @@ const fn flip_wide_cmp(op: u8) u8 {
     return op;
 }
 
-// Extract 64-bit-bounded range facts on `UInt<N>` / `Int<N>` (`u128`, `i128`, `UInt<256>`, `Int<256>`, ...)
-// from proved `requires` / `ensures` sites into `CoreBody.entry_ranges`.
 fn note_kept_wide_ranges(p: &loader::Package, b: &mut irc::CoreBody) {
     if !p.modules.at(b.module as usize).has_ast {
         return;
@@ -21263,10 +19576,6 @@ fn note_kept_wide_ranges(p: &loader::Package, b: &mut irc::CoreBody) {
         bits.truncate(0);
         bits.resize_default((b.blocks_len() + 63) / 64);
         irc::site_mark(b, s, &mut bits);
-        // Walk linear / conjunction (`&&`) chain blocks from `s.chain` to `s.check`: a `TM_SWITCH`
-        // on local `sw_loc` is a sound `&&` step if `1` continues along the chain and the `default`
-        // (false) arm reaches `s.check` with `cl == 0` (forwarding `0` through `RV_USE` copies and
-        // nested short-circuit `&&` switches). This strictly rejects `||` disjunctions.
         must_blks.truncate(0);
         must_sw.truncate(0);
         must_true.truncate(0);
@@ -21363,8 +19672,6 @@ fn note_kept_wide_ranges(p: &loader::Package, b: &mut irc::CoreBody) {
         if !ok_chain || must_sw.len() != must_blks.len() {
             continue;
         }
-        // Walk `must_blks` backwards, activating each block's `must_sw` obligation on entry,
-        // peeling `dst = RV_USE(src)`, and extracting every mandatory `cmp` / `eq` bound.
         let mut mi_rev = must_blks.len();
         while mi_rev > 0 {
             mi_rev -= 1;
@@ -21373,7 +19680,6 @@ fn note_kept_wide_ranges(p: &loader::Package, b: &mut irc::CoreBody) {
             if must_sw[mi_rev] != irc::IR_NONE {
                 must_true.push(must_sw[mi_rev]);
             }
-            // Case 1: `TM_CALL dst = UInt::eq(&a0, &a1)` where `dst` is in `must_true`.
             let tm = bk.term;
             if tm.kind == irc::TM_CALL && tm.args_len == 2 && tm.dests_len == 1 {
                 let dp = b.place(b.dest_arg(tm.dests_start as usize));
@@ -21398,7 +19704,6 @@ fn note_kept_wide_ranges(p: &loader::Package, b: &mut irc::CoreBody) {
                     }
                 }
             }
-            // Reverse-walk statements of `bi`: peel `dst = RV_USE(src)` and match `dst = RV_BINARY(op, cmp_res, 0)`.
             let mut j_off = bk.stmt_len;
             while j_off > 0 {
                 j_off -= 1;
@@ -21427,7 +19732,6 @@ fn note_kept_wide_ranges(p: &loader::Package, b: &mut irc::CoreBody) {
                     }
                     continue;
                 }
-                // Any non-RV_USE write to `dst` consumes this `must_true` obligation.
                 must_true[mt_idx] = irc::IR_NONE;
                 if rv.kind != irc::RV_BINARY {
                     continue;
@@ -21446,7 +19750,6 @@ fn note_kept_wide_ranges(p: &loader::Package, b: &mut irc::CoreBody) {
                     continue;
                 }
                 let rloc = b.place(ro.data).base;
-                // Find the `cmp` call in `must_blks[0..mi_rev]` that wrote `rloc`.
                 for mj in 0..mi_rev {
                     let ctm = b.block(must_blks[mj]).term;
                     if ctm.kind == irc::TM_CALL && ctm.args_len == 2 && ctm.dests_len == 1 {
@@ -21468,7 +19771,6 @@ fn note_kept_wide_ranges(p: &loader::Package, b: &mut irc::CoreBody) {
             }
         }
     }
-    // Commit every complete 64-bit-representable wide bound into `b.entry_ranges`.
     for q in 0..bounds.len() {
         let wb = bounds[q];
         if !wb.has_lo || !wb.has_hi {
@@ -21505,8 +19807,6 @@ fn note_kept_wide_ranges(p: &loader::Package, b: &mut irc::CoreBody) {
     }
 }
 
-// Extract pure field facts from any struct parameter's `invariant` method (same-module, cross-module,
-// or generic instance) into `keep.kept[k].body.field_facts`, caching per invariant body index.
 fn extract_kept_struct_invs(
     p: &loader::Package,
     keep: &mut irl::Keep,
@@ -21641,9 +19941,6 @@ fn extract_kept_struct_invs(
     }
 }
 
-// The module syntax of body `b` when every call of its function is proved, so that its `requires`
-// hold at its entry (`irc::skip_contracts`): the build proves, and `b`'s function is no `@export`,
-// which C calls with any value, and no `main`, which the runtime calls with any arguments. Null else.
 fn req_ast(p: &loader::Package, b: &irc::CoreBody) *const Ast {
     if (p.cg & bman::CG_NO_PROVE) != 0 || b.owner.node == NODE_NONE || (b.owner.node & NODE_BODY) != 0 || !p.modules.at(
         b.owner.module as usize,
@@ -21660,13 +19957,11 @@ fn req_ast(p: &loader::Package, b: &irc::CoreBody) *const Ast {
     return p.module_ast_const(b.module);
 }
 
-// Unbounded recursion (`ir::recursion`) in the modules `lint_reported` selects; false when reported.
 fn check_recursion(p: &loader::Package, keep: &irl::Keep, only_mod: i32, comp: &mut Vector<u32>) bool {
     let mut reported = Vector::<bool>::with_capacity(p.modules.len());
     let mut graph = Vector::<bool>::with_capacity(p.modules.len());
     for m in 0..p.modules.len() {
         reported.push(lint_reported(p, m, only_mod));
-        // The prover's `decreases` reads the components of the modules that state a contract too.
         graph.push(
             reported[m] || only_mod < 0 && p.modules.at(m).has_ast && p.module_ast_const(m as ModuleId).contracts.len() != 0,
         );
@@ -21674,12 +19969,6 @@ fn check_recursion(p: &loader::Package, keep: &irl::Keep, only_mod: i32, comp: &
     return recur::check_kept(p, keep, &reported, &graph, comp);
 }
 
-/// Always-panics check (the `unconditional_panic` analog, an ERROR like the raw-array
-/// provable-OOB gate: the same proof one tier up). A driver stage after every item is IrReady:
-/// the scan interprets cross-module `const fn` bodies, whose bodies only exist once their
-/// items are analyzed. @test fns are exempt (panicking on purpose is a feature there), as are
-/// explicit `panic(..)` calls (only a panic reached THROUGH a `const fn` frame classifies; see
-/// Interp::lint_body). `only_mod` restricts the scan to one module (the lint of one file).
 fn check_always_panics(p: &mut loader::Package, only_mod: i32) {
     if p.cir == null {
         return;
@@ -21703,8 +19992,6 @@ fn check_always_panics(p: &mut loader::Package, only_mod: i32) {
     let par = p.jobs != 1 && n > 1;
     let cirp = p.cir as *mut iri::Interp;
     if par {
-        // Fold failures recorded through the master's lowering callbacks land behind its lock
-        // and dedup canonically in report_fold_errs.
         set_stage_locks(p, true);
     }
     let nw_ap = p.jobs.max(1) as usize;
@@ -21720,8 +20007,6 @@ fn check_always_panics(p: &mut loader::Package, only_mod: i32) {
         }
     }
     let mut st = ApStage { p: p, jobs: &jobs, outs: outs.index_mut(0), engines: &engines, ran0: &ran0 };
-    // A probe is speculative: the types it touches are no use by the program, which emission reads
-    // from the modules' `used` records.
     let mut marks = Vector::<u64>::with_capacity(n);
     for m in 0..n {
         marks.push(p.modules[m].ast.get_ref().used_mark());
@@ -21760,14 +20045,8 @@ fn check_always_panics(p: &mut loader::Package, only_mod: i32) {
     }
 }
 
-/// `super-c lint`: resolve + typecheck + borrowck the whole closure with lints enabled for module
-/// `lint_mod` only, or, when `p.lint_set` is non-empty, for every module in that mask (the batch
-/// driver loads all listed files into ONE package; each module still warns exactly once), then the
-/// report-only passes restricted to the same set. No code is emitted. Returns 0 only when clean; any
-/// error or remaining warning returns 1. `fixes != null` (`lint --fix`) collects machine fixes instead
-/// of printing.
-/// Name resolution and type checking of every module of `p`, nothing after (`fmt -s`): whether no error
-/// was found. The checked bodies stay with their types.
+/// Run resolve, typecheck, and generative-struct desugaring without borrowck or emission.
+/// Returns `true` when clean.
 pub(package) fn check_package(p: &mut loader::Package, target: i32) bool {
     defer {
         if p.jobs != 1 {
@@ -21808,7 +20087,6 @@ pub(package) fn check_package(p: &mut loader::Package, target: i32) bool {
     return p.ok;
 }
 
-// Run `prv::check_kept` under stage locks while rolling back AST usage marks afterward.
 fn run_prove_kept(
     p: &mut loader::Package,
     keep: &irl::Keep,
@@ -21859,8 +20137,6 @@ fn run_prove_kept(
     return ok;
 }
 
-// `lint --proofs`: the prover over the kept bodies of the reported modules, its failures errors and its
-// costly proofs warnings (`prv::check_kept`).
 fn lint_proofs(p: &mut loader::Package, keep: &irl::Keep, comp: &Vector<u32>, only_mod: i32) {
     if !prv::any_contracts(p) {
         return;
@@ -21899,6 +20175,9 @@ fn lint_proofs(p: &mut loader::Package, keep: &irl::Keep, comp: &Vector<u32>, on
     p.proof_lint = pl;
 }
 
+/// Run `super-c lint` over `p` (reporting `p.lint_set` or `lint_mod`) without codegen.
+/// When `fixes != null`, collects machine-applicable fixes silently instead of logging warnings.
+/// Returns 0 only when zero errors and zero warnings remain.
 pub(package) fn lint_package(
     p: &mut loader::Package,
     target: i32,
@@ -21909,7 +20188,7 @@ pub(package) fn lint_package(
 ) i32 {
     defer {
         if p.jobs != 1 {
-            prt::shutdown(); // early-error net, same as run_package
+            prt::shutdown();
         }
     }
     p.platform_filter(target);
@@ -21942,7 +20221,6 @@ pub(package) fn lint_package(
         }
         gitems::build_serial(p);
     }
-    // Fixes are collected only for the selected modules: the others lint nothing.
     p.ok = typecheck_stage(p, &want, fixes, ftexts) && p.ok;
     if p.ok {
         gs::materialize_caller_locations(p);
@@ -21958,7 +20236,6 @@ pub(package) fn lint_package(
     }
     let mut wms = Vector::<facts::FactsWatermark>::new();
     facts_snapshot(p, &mut wms);
-    // Kept so the report-only passes execute the checked bodies instead of lowering their own.
     let mut lkeep = irl::Keep::new();
     p.ok = borrowck_all(p, &mut lkeep, p.test_build, false) && p.ok;
     Global::trim();
@@ -21970,10 +20247,6 @@ pub(package) fn lint_package(
     }
     layout_pass(p);
     let cirk = p.cir as *mut iri::Interp;
-    // Report-only passes: skipped while `--fix` iterates (they yield no fixes and would print
-    // duplicates). The const suggestion is the exception: opt-in (`--const`, warning every
-    // eligible function at once would swamp default lints), and under `--fix` it contributes its
-    // `const `-insertion fixes instead of printing.
     if fixes == null {
         lint_unused_items(p, lint_mod as i32, null);
         let cirp0 = p.cir as *mut iri::Interp;
@@ -22006,8 +20279,6 @@ pub(package) fn lint_package(
     return 0;
 }
 
-// Apply proved facts across Channels 1-3 onto kept CoreBodies before inlining/emission.
-// Groups dead switch edges per `(kept_idx, block_idx)` so multi-edge folds run once cleanly.
 fn apply_proved_facts(irkeep: &mut irl::Keep, facts: &Vector<u64>) (u32, u32, u32, u32) {
     let (mut n_chk, mut n_bin, mut n_asrt, mut n_sw) = (0u32, 0u32, 0u32, 0u32);
     let mut sw_dead = Map::<u64, Vector<u32>>::new();
@@ -22025,7 +20296,6 @@ fn apply_proved_facts(irkeep: &mut irl::Keep, facts: &Vector<u64>) (u32, u32, u3
                 } else {
                     irc::CP_BOUNDS
                 };
-                // `CP_BOUNDS` takes precedence over `CP_NO_PANIC`.
                 if tm.proved != irc::CP_BOUNDS {
                     body.set_term_proved(bi, kind);
                 }
@@ -22192,10 +20462,8 @@ fn apply_proved_facts(irkeep: &mut irl::Keep, facts: &Vector<u64>) (u32, u32, u3
     return (n_chk, n_bin, n_asrt, n_sw);
 }
 
-/// Full frontend, borrowck, layout, prover, and (when `p.opt > 0` and native backend is supported)
-/// LIR lowering + LIR optimizer (`lir::opt`) pipeline for `super-c hotspot`. Runs without disk
-/// writes or codegen, cross-checking static complexity & rewrite suggestions against prover facts
-/// and post-optimization LIR.
+/// Run frontend, borrowck, prover, Core IR hotspot analysis, and in-memory LIR optimization
+/// (when `p.opt > 0` and native backend is supported) with zero disk writes.
 pub(package) fn analyze_package_hotspot(
     p: &mut loader::Package,
     target: i32,
@@ -22288,8 +20556,6 @@ pub(package) fn analyze_package_hotspot(
     defer {
         p.cap_store = null;
     }
-    // Run the prover (using shared/bundled proof caches) so prover-discharged bounds checks
-    // (`IN_BOUNDS_PROVEN` / `CP_BOUNDS`) and folded dead switches are reflected in Core IR.
     if (p.cg & bman::CG_NO_PROVE) == 0 {
         let mut facts = Vector::<u64>::new();
         let empty_root = String::new();
@@ -22302,7 +20568,6 @@ pub(package) fn analyze_package_hotspot(
     if cirf != null {
         unsafe (*cirf).release_pass(bm);
     }
-    // Drop ghost bodies (lemmas/spec functions) before static analysis and LIR lowering.
     for k in 0..irkeep.kept.len() {
         let o = irkeep.kept.at(k).body.owner;
         if p.ghost_fn(o) {
@@ -22313,12 +20578,8 @@ pub(package) fn analyze_package_hotspot(
         return false;
     }
 
-    // Core IR static analysis (with prover facts already applied) + runtime linking.
     let mut rep = hotspot::analyze(p, &irkeep, profile_text, has_runtime, include_std, bin_syms);
 
-    // When optimizing (`opt >= 1`, e.g. default `release`), lower to LIR (running BCE) and run
-    // the full LIR optimizer (`lir::opt`) in memory (empty `gen_root` = zero disk I/O), then
-    // filter rewrite suggestions against the post-opt LIR.
     if p.ok && p.native && p.lir_opt {
         p.gen_root = String::new();
         let live = compute_emit_live(p);
@@ -22367,17 +20628,11 @@ pub(package) fn analyze_package_hotspot(
     return p.ok;
 }
 
-/// Per-file completion callback for the streaming build: the engine starts compiling a finished TU
-/// while later ones are still being emitted. `kind` 0 = header (or a unit compiled only through a
-/// pack), 1 = C source, 2 = the shared `__sc_fwd.h` of a tree whose units compile through its
-/// precompiled header, 3 = a native object the link takes as it is. Paths are full paths under the package's gen_root, the one tree the
-/// C compiler reads. Notifications for one build arrive from a single thread.
+/// Streaming emission callback invoked from a single thread as each output file completes.
+/// `kind`: 0 = header or pack member, 1 = C unit, 2 = shared `__sc_fwd.h` for PCH, 3 = native object.
 pub(package) struct EmitSink {
     pub(package) ctx: *mut void,
-    /// (ctx, path, body, kind, changed): `body` is the file's text, or empty when the sink reads the
-    /// file; `changed` is set when this build rewrote the file (an unchanged one keeps its mtime).
     pub(package) notify: fn(*mut void, str, str, i32, bool) void,
-    /// The bytes of the objects this build wrote, which the link reads from there (null: from the files).
     pub(package) objs: *mut lku::Mem,
 }
 
@@ -22391,8 +20646,6 @@ fn sink_notify(sink: *mut EmitSink, pr: &mut prb::Probe, path: str, body: str, k
     }
 }
 
-// Publish `body` as output `path` (`publish_file`), then tell `sink` (`kind`, and whether the content
-// changed). False, after a message, when the file cannot be written; the sink then hears nothing.
 fn publish_out(sink: *mut EmitSink, pr: &mut prb::Probe, path: &mut String, body: str, kind: i32) bool {
     let rc = publish_file(path.as_str(), body);
     if rc < 0 {
@@ -22403,13 +20656,9 @@ fn publish_out(sink: *mut EmitSink, pr: &mut prb::Probe, path: &mut String, body
     return true;
 }
 
-/// The fewest headers the write stage publishes on worker threads, and the most workers it takes: file
-/// creation in one directory scales to about this many threads (2x over one on APFS).
 const PUB_PAR_MIN: usize = 64;
 const PUB_WORKERS: usize = 4;
 
-// One worker's share of a header batch: files `lo..hi`, each `publish_file` of path `path[i]` with the
-// `len[i]` bytes at `text[i]`, its result into `rc[i]`.
 struct PubTask {
     pub(package) path: *const String,
     pub(package) text: *const usize,
@@ -22419,7 +20668,6 @@ struct PubTask {
     pub(package) hi: u64,
 }
 
-// Tasks only read their files' texts and write disjoint result slots.
 unsafe extend PubTask as Send {}
 
 fn pub_range(t: PubTask) {
@@ -22429,11 +20677,6 @@ fn pub_range(t: PubTask) {
     }
 }
 
-// Publish `paths[i]` with the `lens[i]` bytes at `texts[i]` on up to PUB_WORKERS workers (one when
-// `jobs` is 1 or the batch is small), each result into `rc[i]` (`publish_file`). The files are
-// independent, so the order of the writes never shows in the tree; the caller reports them in order.
-// `release`: the pool is released after a parallel batch, before C sources stream into compiler
-// processes.
 fn publish_batch(
     paths: &Vector<String>,
     texts: &Vector<usize>,
@@ -22481,19 +20724,10 @@ fn publish_batch(
     }
     wg.wait_masked();
     if release {
-        // The pool is released before the sources stream into compiler processes, as after the emission.
         prt::shutdown();
     }
 }
 
-/// Compile a loaded package into the <gen_root> C tree: full per-module pipeline, instance propagation,
-/// then codegen of the live modules (headers first, then sources across `jobs` forked workers),
-/// pruning stale outputs afterwards. A non-empty `out_bin` also links the program there (`build`);
-/// `topts.enabled` synthesizes the test runner and, without a `sink`, links and runs it too
-/// (`native_link_and_run`). `sink` (may be null) hears about every finished output file; the build engine
-/// then owns the runner's link and launch. `jobs` 0 means the online core count. Returns the process exit
-/// code (0 = success).
-// Print the time since `*t0` as stage `label` when `on`, and restart the clock at now.
 fn stage_ms(on: bool, t0: &mut i64, label: str) {
     if on {
         let t = ticks_ms();
@@ -22502,8 +20736,6 @@ fn stage_ms(on: bool, t0: &mut i64, label: str) {
     }
 }
 
-/// Manifest builds point `p.gen_root` into their out-dir; a bare invocation defaults it next to the
-/// sources, one tree per profile (PROFILE makes the emitted C depend on it).
 pub(package) fn default_gen_root(p: &mut loader::Package) {
     if p.gen_root.len() == 0 {
         let mut g = String::from_str(&p.root_dir);
@@ -22514,9 +20746,6 @@ pub(package) fn default_gen_root(p: &mut loader::Package) {
     }
 }
 
-// Resolve the modules from `root_module` on (the prelude stage resolved the ones before it) and build
-// the item schedule over every module; then mark the structs and enums of those modules that C code reads
-// (`mark_c_shaped`), before any layout query.
 fn resolve_stage(p: &mut loader::Package, lint: bool) {
     let n = p.modules.len();
     if p.jobs != 1 && n > 1 {
@@ -22531,13 +20760,9 @@ fn resolve_stage(p: &mut loader::Package, lint: bool) {
     mark_c_shaped(p, p.root_module as usize);
 }
 
-// Mark in `Package.c_shaped` every struct and enum of modules `from..` that the signature of an extern
-// function or an `@export` function of those modules reaches by value or through a pointer, a reference,
-// a slice, an array, a function type or a generic argument: C code reads their fields, so they keep the
-// declared order. A prelude type stays as the prelude stage laid it out (its image holds its marks).
 fn mark_c_shaped(p: &mut loader::Package, from: usize) {
     let n = p.modules.len();
-    let mut work = Vector::<DefId>::new(); // type nodes to visit, as (module, node)
+    let mut work = Vector::<DefId>::new();
     for m in from..n {
         if !p.modules[m].has_ast {
             continue;
@@ -22560,11 +20785,6 @@ fn mark_c_shaped(p: &mut loader::Package, from: usize) {
     c_walk(p, from, &mut work, null);
 }
 
-// Walk the type nodes in `work` (from module `from` on) to the structs and enums they reach, by value or
-// through a pointer, a reference, a slice, an array, a function type, a tuple, an alias or a generic
-// argument, with the types of their fields and payloads: each joins `Package.c_shaped` (and `added`
-// unless null). Each step visits one type node; a declaration enters the set once, so the walk is
-// bounded by the type nodes of the marked declarations.
 fn c_walk(p: &mut loader::Package, from: usize, work: &mut Vector<DefId>, added: *mut Vector<u64>) {
     let n = p.modules.len();
     while let Some(d) = work.pop() {
@@ -22599,14 +20819,8 @@ fn c_walk(p: &mut loader::Package, from: usize, work: &mut Vector<DefId>, added:
     }
 }
 
-// Add to `Package.c_shaped` the declarations of modules `root_module..` that an `extern "C"` call's pointer
-// argument reaches (`Package.c_reads`), with the types of their fields and payloads: C may read
-// the value through that pointer. A declaration whose reordered layout a compile-time evaluation of the typecheck already
-// used (`layout::Svc::resized`, `offsets`) cannot take its declared order any more: an error asks for
-// `@ordered`. False after an error.
 fn mark_c_reads(p: &mut loader::Package) bool {
     let mut keys = replace(&mut p.c_reads, Vector::<u64>::new());
-    // Sorted: the errors come in one order whatever the schedule of the typecheck.
     keys.sort_stable_in_place();
     let from = p.root_module as usize;
     let mut work = Vector::<DefId>::new();
@@ -22630,8 +20844,6 @@ fn mark_c_reads(p: &mut loader::Package) bool {
         let m = (added[k] >> 32) as usize;
         let a = p.modules[m].ast.get_ref();
         let d = a.at_const((added[k] & 0xFFFFFFFFu64) as NodeId);
-        // What the typecheck read of the reordered layout: the size (the order changed it), an offset, or
-        // for an enum any of its payload layouts.
         let sv = unsafe &(*e).lsvc;
         let used = sv.resized.contains(&added[k]) || sv.moved.contains(&added[k]) && (sv.offsets.contains(&added[k]) || d.kind == NodeKind::NODE_ENUM);
         if !used {
@@ -22662,10 +20874,6 @@ fn mark_c_reads(p: &mut loader::Package) bool {
     return ok;
 }
 
-// Declaration `r` into `Package.c_shaped` (and `added` unless null) when it is a struct or enum of module
-// `from` on not there yet, and the type nodes of its fields and payloads into `work`. A payload-less enum
-// that only an untyped pointer reaches (`added`, `mark_c_reads`) keeps its integer (`layout::bare_int`):
-// the typecheck's evaluations lay it out before that pointer is known, and C sees it only as bytes.
 fn c_decl(p: &mut loader::Package, from: usize, r: DefId, work: &mut Vector<DefId>, added: *mut Vector<u64>) {
     let key = r.module as u64 << 32 | r.node as u64;
     let skip = {
@@ -22710,8 +20918,6 @@ fn c_decl(p: &mut loader::Package, from: usize, r: DefId, work: &mut Vector<DefI
     }
 }
 
-// The parameter and result type nodes of function `f` (module `m`) into `work` when C calls or is called
-// through it: a function of an extern block (`ext`) or an `@export` one.
 fn c_sig(a: &Ast, m: ModuleId, f: NodeId, ext: bool, work: &mut Vector<DefId>) {
     if a.at_const(f).kind != NodeKind::NODE_FUNCTION || !ext && a.attr_of(f, AttrKind::ATTR_EXPORT) == null {
         return;
@@ -22726,22 +20932,15 @@ fn c_sig(a: &Ast, m: ModuleId, f: NodeId, ext: bool, work: &mut Vector<DefId>) {
     c_types(m, a, fd.returns, work);
 }
 
-// The type nodes of `list` (module `m`) into `work`.
 fn c_types(m: ModuleId, a: &Ast, list: NodeList, work: &mut Vector<DefId>) {
     for i in 0..list.len {
         work.push(DefId { module: m, node: a.list(list)[i as usize] });
     }
 }
 
-/// The prelude stage of a build: the std prelude of `p`'s settings loaded from `std_dir` and analyzed up
-/// to the prelude gate in a package of its own, whose image `p` then loads (`driver::prelude_image`); or
-/// the stored image of an earlier build with these settings and std files. While the prelude checks,
-/// the closure of `root_file` (the module `load_user` loads next) reads and parses in tasks
-/// (`Package::spec_user`). `p` holds no module yet and `e` is its engine, which takes the prelude's
-/// deferred checks. The prelude checks under the engine's default evaluation budgets, not the
-/// build's: they bound the program's constants, not std's. `jobs` is the requested worker count,
-/// `cache` the prelude cache directory (`objcache::prelude_dir`; empty: no image is kept). False, with
-/// the errors logged, when the prelude does not check.
+/// Load and check the std prelude up to the prelude gate (or restore it from the prelude cache
+/// in `cache`), while speculatively parsing `root_file`'s closure in the background.
+/// Runs prelude checks under default evaluator budgets; returns `false` on error.
 pub(package) fn prelude_stage(
     p: &mut loader::Package,
     e: &mut iri::Interp,
@@ -22752,12 +20951,11 @@ pub(package) fn prelude_stage(
     cache: str,
 ) bool {
     let key = pimg::key(p, std_dir, target);
-    let cid = pimg::cache_id(cache); // 0: no object cache, or an unreadable compiler: no image is kept
+    let cid = pimg::cache_id(cache);
     if cid != 0 {
         let mut at: usize = 0;
         switch pimg::read(cache, key, cid, &mut at) {
             Some(b) => {
-                // A stored image a reader rejects leaves a partial state: load into a copy.
                 let mut t = p.settings_copy();
                 if pimg::load(&mut t, e, b.as_str().slice(at, b.len())) {
                     *p = t;
@@ -22776,11 +20974,8 @@ pub(package) fn prelude_stage(
     let mut spec = loader::UserSpec::new();
     {
         let mut q = p.settings_copy();
-        // The prelude's imports resolve under the std root alone: the image does not depend on the
-        // project.
         q.root_dir = q.std_root.clone();
         q.alt_root = String::new();
-        // The std listing and the clock the image records, taken before the load lists and reads.
         let std_id = if cid != 0 {
             pimg::dir_id(std_dir)
         } else {
@@ -22817,12 +21012,9 @@ pub(package) fn prelude_stage(
     return true;
 }
 
-// The prelude stage's analysis over `q`, which holds the prelude alone: resolution, then the type check
-// of every item, the prelude gate's publication among it (`typecheck_stage`). Its raw edges and its
-// items' schedule state go to `q.carry`.
 fn check_prelude(q: &mut loader::Package, target: i32) bool {
     if q.modules.len() == 0 {
-        return true; // no std tree: nothing to check
+        return true;
     }
     q.carry.keep = true;
     q.platform_filter(target);
@@ -22855,8 +21047,6 @@ fn check_prelude(q: &mut loader::Package, target: i32) bool {
             },
         }
     }
-    // Precompute prelude proof-key metadata once so every build loading the prelude image skips
-    // scanning prelude ASTs and re-lowering std bodyless interface shells.
     let nm = q.modules.len();
     let mut pmh = Vector::<u64>::with_capacity(nm);
     let mut pnonfn = Vector::<u64>::with_capacity(nm);
@@ -22917,18 +21107,13 @@ fn check_prelude(q: &mut loader::Package, target: i32) bool {
     return true;
 }
 
-// Whether module `path` belongs to the prover or its direct IR analyses (anything that can change
-// proof obligations, proof facts, or proof-key hashing for the same lowered Core IR). Frontend,
-// lowering, and driver modules stay out because every kept body and contract surface is hashed by
-// canonical Core IR content (`ir::chash`).
+// Modules whose source changes can alter proof obligations or proof-key hashing for identical Core IR.
 const fn is_prover_module(path: str) bool {
     return path.starts_with("prove::") || path == "ir::core" || path == "ir::chash" || path == "ir::contracts" || path == "ir::facts" || path == "ir::capture" || path == "ir::layout" || path == "ir::recursion" || path == "ir::interp" || path == "ir::inline" || path == "ir::tailcall" || path == "target::table";
 }
 
-// When compiling the compiler itself, replace `driver::util::PROVER_SOURCE_HASH`'s zero placeholder in
-// memory with the sorted content hash of all prover-affecting modules (`is_prover_module`). The
-// replacement keeps exact byte length so spans stay valid and leaves `Module.src_id` untouched so the
-// build stamp matches disk.
+// During self-compilation, patch `driver::util::PROVER_SOURCE_HASH`'s 16-hex-digit zero literal
+// in memory without changing byte length (preserving spans) or `Module.src_id` (matching disk).
 fn stamp_prover_hash(p: &mut loader::Package) {
     let um = p.find("driver::util");
     if um < 0 || p.find("prove::prove") < 0 || p.find("driver::emit") < 0 {
@@ -23002,6 +21187,9 @@ fn stamp_prover_hash(p: &mut loader::Package) {
     }
 }
 
+/// Compile `p` through the full pipeline into `<gen_root>`, pruning orphaned outputs.
+/// Links into `out_bin` when non-empty, or builds and runs `@test` cases when `topts.enabled`
+/// and `sink == null`. Returns the process exit code (0 on success).
 pub(package) fn run_package(
     p: &mut loader::Package,
     topts: *const TestOpts,
@@ -23010,8 +21198,6 @@ pub(package) fn run_package(
     lint: bool,
     sink: *mut EmitSink,
 ) i32 {
-    // Safety net for every early-error return: parallel loading may have started the pool, and
-    // the leak gate (and any later fork) needs it gone; shutdown is idempotent.
     defer {
         if p.jobs != 1 {
             prt::shutdown();
@@ -23019,8 +21205,6 @@ pub(package) fn run_package(
     }
     let tstat = stdlib::getenv("SC_CEMIT_STATS") != null;
     let mut tp0 = ticks_ms();
-    // Only a link takes the native objects (a build system's, a script's or the test runner's): an
-    // emission alone writes C. Every link is native: a target without a native backend has none.
     let links = sink != null || out_bin.len() != 0 || topts != null && unsafe (*topts).enabled;
     if links && !nat::supported(target, p.arch) {
         eprintln(
@@ -23044,13 +21228,9 @@ pub(package) fn run_package(
     if !audit::check_no_trusted_code(p) || !audit::check_forbid_capabilities(p) {
         return 1;
     }
-    // No module parses after the load: the token recycling buffer has no next user.
     p.tok_scratch = Vector::<tok::Token>::new();
-    // The prelude stage's index holds its modules: append the rest, as filtered.
     p.index_append();
     let n = p.modules.len();
-    // The per-item cost records are serial-only (the frontiers' tasks would race on them); the
-    // report and its final graph print for any worker count (the digest gate reads them).
     let istats = stdlib::getenv("SC_ITEM_STATS") != null;
     p.icost_on = istats && p.jobs == 1;
     resolve_stage(p, lint);
@@ -23098,10 +21278,7 @@ pub(package) fn run_package(
     let mut co = CemitOut::new(n);
     let mut wms = Vector::<facts::FactsWatermark>::new();
     facts_snapshot(p, &mut wms);
-    // The backend consumes borrowck's lowerings (irkeep), so the evaluator must reach its final
-    // state BEFORE the first body lowers: every module is typed here, and the folds lowering runs
-    // (build conditions, repeat counts, range bounds) must behave exactly as they would under the
-    // backend's own lowering.
+    // Set `all_typed` before borrowck so constant folds during lowering match backend evaluation.
     if p.cir != null {
         let cirp1 = unsafe &mut *(p.cir as *mut iri::Interp);
         cirp1.all_typed = true;
@@ -23109,8 +21286,6 @@ pub(package) fn run_package(
     }
     let mut irkeep = irl::Keep::new();
     let testing = topts != null && unsafe (*topts).enabled;
-    // The build reads only the std bodies it reaches: the instance graph seeds those the borrow pass
-    // kept, and lowers any other one it needs.
     p.init_full_std();
     p.ok = borrowck_all(p, &mut irkeep, testing, true) && p.ok;
     Global::trim();
@@ -23142,24 +21317,16 @@ pub(package) fn run_package(
         lint_feature_unsafe(p, -1, null);
         stage_ms(tstat, &mut tp0, "phase lint");
     }
-    // The unused-item lint was the last reader of `method_refs`, and no batch stage after the type
-    // check re-resolves (the reader of `seeds`).
     for m in 0..n {
         if p.modules[m].has_ast {
             p.modules[m].ast.get_mut().release_checked_tables();
         }
     }
-    // An ERROR on every build, over the user modules, like the always-panics check.
     let mut comp = Vector::<u32>::new();
     p.ok = check_recursion(p, &irkeep, -1, &mut comp) && p.ok;
     stage_ms(tstat, &mut tp0, "phase recursion");
-    // The static_asserts and constants undecidable in module order re-evaluate now that every module is
-    // fully typed, before the proofs: their evaluations complete the records the proof keys read
-    // (`tuc::ce_sites`), so a value counts there whether the parallel type check folded it or deferred it.
+    // Flush deferred asserts and constants before proving so `ce_sites` records are complete.
     let cirf = p.cir as *mut iri::Interp;
-    // The deferred flush and the always-panics probes are the last readers of the callees they lower and
-    // the objects they build: `release_pass` frees them after the probes, and the constant pass before
-    // emission lowers again the few it needs.
     let bm = if cirf != null {
         let c = unsafe &mut *cirf;
         let m = c.body_mark();
@@ -23175,14 +21342,10 @@ pub(package) fn run_package(
         flush_inst_asserts(p);
         unsafe (*cirf).flush_consts(flush_const_err, pv);
     }
-    // Every non-lazy module's releasable bodies are already lowered into `irkeep`, and deferred
-    // constants/asserts are flushed: drop non-lazy body arenas and body facts before `checks` so
-    // prover workers do not peak on top of ~200 MiB of dead body syntax.
     if irkeep.kept.len() != 0 && stdlib::getenv("SC_LIR_EVAL") == null {
         p.release_bodies_early();
     }
     Global::trim();
-    // Build the parameter capture summary once so both `prove_cached` and `emit_c_ir` share it.
     let mut shared_caps = cap::CaptureStore::new();
     if irkeep.kept.len() != 0 {
         shared_caps.build(p, &irkeep);
@@ -23191,13 +21354,11 @@ pub(package) fn run_package(
     defer {
         p.cap_store = null;
     }
-    // An ERROR on every build, over every module: a contract the prover cannot prove (`-fno-prove` skips it).
     if (p.cg & bman::CG_NO_PROVE) == 0 {
         let mut facts = Vector::<u64>::new();
         let groot = p.gen_root.clone();
         let shp = tuc::shapes_early(p, &groot);
         p.ok = prove_cached(p, &irkeep, &comp, target, tstat, &mut facts, &shp) && p.ok;
-        // Per function, the hash of its proved checks (`Package.prove_fd`): its code's and its copies' key.
         for j in 0..facts.len() {
             let o = irkeep.kept.at((facts[j] >> 32) as usize).body.owner;
             let key = o.module as u64 << 32 | o.node as u64;
@@ -23205,7 +21366,6 @@ pub(package) fn run_package(
             let s = p.prove_fd.get(&key).map(|x: &u64| *x).unwrap_or(0);
             p.prove_fd.insert(key, s.wrapping_add(h));
         }
-        // Apply all proved facts across Channels 1-3 onto kept CoreBodies before inlining/emission.
         let (n_chk, n_bin, n_asrt, n_sw) = apply_proved_facts(&mut irkeep, &facts);
         if tstat {
             eprint("prove facts: {} bounds, {} binop, {} assert, {} switch\n", n_chk, n_bin, n_asrt, n_sw);
@@ -23236,9 +21396,6 @@ pub(package) fn run_package(
         );
     }
     if cirf != null {
-        // An ERROR, not a lint: it runs on every build (user modules; std is gated by check.sh's
-        // explicit std lint invocations). Its runs reach no code: the functions they read are no
-        // dependency of the code (`Interp.reads`); a constant they compute keeps its own (`rdeps`).
         let rd = replace(unsafe &mut (*cirf).reads, null);
         check_always_panics(p, -1);
         let cir_r = unsafe &mut *cirf;
@@ -23257,9 +21414,6 @@ pub(package) fn run_package(
         }
         cir_r.release_pass(bm);
     }
-    // Ghost bodies (lemmas and spec functions) are never emitted or inlined: release their Core IR
-    // before `plan` so it does not stack on top of them at peak RSS. On surviving bodies, drop
-    // check-only pools (`user_moves`, `tail_jumps`, `quants`) that emission never reads.
     for k in 0..irkeep.kept.len() {
         let o = irkeep.kept.at(k).body.owner;
         if p.ghost_fn(o) {
@@ -23293,14 +21447,12 @@ pub(package) fn run_package(
     }
 
     default_gen_root(p);
-    // A tree that did not exist before this build holds no orphan to prune afterwards.
     let gr9 = String::from_str(&p.gen_root);
     let fresh_tree = !is_dir(&gr9);
     let root = gr9.as_str();
     let mut keep = Vector::<String>::new();
     let mut err = false;
     if p.native {
-        // The tree's directory, which the runtime header creates where C is written.
         mkdir_p(root);
     } else {
         let rt9 = write_super_rt(&gr9, (p.cg & bman::CG_RELAXED_ACQUIRE) != 0);
@@ -23310,7 +21462,6 @@ pub(package) fn run_package(
             sink_notify(sink, &mut co.pr, keep.at(0).as_str(), "", 0, rt9 != 0);
         }
     }
-    // `@link` flags feed `build/<profile>/raw/__ldflags` for the link line.
     ext_c_collect(p, &mut err, target);
     stage_ms(tstat, &mut tp0, "phase rt+ext");
     let live = compute_emit_live(p);
@@ -23318,16 +21469,8 @@ pub(package) fn run_package(
     let mut order = Vector::<ModuleId>::new();
     p.emit_order(&mut order);
     syntax_stats_report(p, "prepare");
-    // Emission materializes value constants through the evaluator, whose callees come from the
-    // kept bodies: evaluate every constant now, with the view still open and every kept hit
-    // copied into the evaluator's own boxes (`copy_kept`), then close the view before the
-    // emitter takes the kept bodies. The released body syntax cannot lower a callee again. A
-    // constant whose initializer evaluated whole before the view opened (`Interp.whole`) reaches
-    // only the evaluator's own boxes, and runs only at emission.
     if p.cir != null {
         let cirp = unsafe &mut *(p.cir as *mut iri::Interp);
-        // The memos would answer a scalar without running its callees; the emission engine
-        // starts without them and runs everything, so this pass must too.
         cirp.call_memo.clear();
         cirp.item_memo.clear();
         cirp.ememo.clear();
@@ -23352,30 +21495,22 @@ pub(package) fn run_package(
         cirp.keep_view_clear();
     }
     if istats {
-        gitems::finalize(p); // the measurement's final graph reads body syntax
+        gitems::finalize(p);
     }
     bst::mark(bst::B_PREPARE);
     ts_phase("prepare");
-    // The whole-package Core-IR emission runs BEFORE the live-module list: it seeds every module
-    // unconditionally, so any module with a non-empty TU must be written even when the reference
-    // scan finds no direct use (prelude bodies the instance TU calls into).
     {
         let cirg = p.cir as *mut iri::Interp;
         if cirg != null {
-            // The seed/instance lowering folds its constant contexts.
             unsafe (*cirg).record_folds = true;
         }
     }
     stage_ms(tstat, &mut tp0, "phase mid");
-    // The C tree's constant-time functions compile natively too (`ct_object`): their C types need the facts.
     if p.native || lct::loaded(p) {
         native_header_facts(p);
         stage_ms(tstat, &mut tp0, "phase native facts");
     }
-    // Every emitting build: the LIR's locations, and the per-TU cache's keys, which hash the lines of
-    // the functions a module's code copies (`tuc::dep_hash`).
     lir_lines(p);
-    // The installed hooks' stage before the emission (`build_system::ext`): an error leaves the tree as it is.
     if !ext::run_stage(ext::STAGE_BEFORE_EMISSION, p, null) {
         return 1;
     }
@@ -23406,7 +21541,6 @@ pub(package) fn run_package(
     if !p.ok {
         err = true;
     }
-    // A depth refusal leaves its instance unemitted: the located error explains the skip.
     let deep = report_refusals(p, &mut co.refused, true);
     if deep {
         err = true;
@@ -23416,7 +21550,6 @@ pub(package) fn run_package(
         if !deep {
             eprint("error: internal: the backend refused {} emissions\n", co.skips);
             if p.bootstrap {
-                // `bc_lower_err` lets such a body go unchecked; it cannot lower for the emission.
                 eprint(
                     "  = note: under --bootstrap-tags, a body that calls an intrinsic this compiler does not know cannot be emitted\n",
                 );
@@ -23424,23 +21557,12 @@ pub(package) fn run_package(
         }
         err = true;
     }
-    // The evaluator check (`SC_LIR_EVAL`) of a test build ran in the emission: nothing is written, compiled
-    // or run.
     if testing && stdlib::getenv("SC_LIR") != null && stdlib::getenv("SC_LIR_EVAL") != null {
         return pick(err, 1, 0);
     }
-    // A failed emission leaves instances out: the C compiler must not see the units that call them.
     let osink = pick(!err, sink, null);
-    // With a sink, the tree is the one a build compiles incrementally: a failed emission leaves its
-    // files as the last successful one wrote them, so no unchanged-looking file carries this build's
-    // mtime.
     let wtree = !err || sink == null;
-    // Transitive TU pruning: keep scan-live modules, then everything a KEPT TU (or the always-
-    // written instance TU) spells symbols from; dead prelude chains drop out entirely.
-    // The edges come grouped by source in ascending order (modules, then 65534 as row n): row s
-    // is `co.edges[eoff[s]..eoff[s + 1]]`. A module enters the stack once, when it is kept.
     let mut keep_mod = live;
-    // A module-level `asm` defines symbols that only C names: its unit stays whenever it loads.
     for m9 in 0..n {
         if co.asm_has[m9] {
             keep_mod.set(m9, true);
@@ -23483,8 +21605,6 @@ pub(package) fn run_package(
         }
         lm.push(mi);
     }
-    // Largest first: the streaming C compile starts each unit as its file lands, so the units
-    // that bound the critical path go out before the small ones (emit order breaks ties).
     let mut tsz = Vector::<u64>::with_capacity(n);
     let mut isz = Vector::<u64>::with_capacity(n);
     for q in 0..n {
@@ -23504,22 +21624,16 @@ pub(package) fn run_package(
         }
     }
     sort_big_first(&mut iq, &isz);
-    // A native build compiles its modules into objects.
     let mut nat_objs = Vector::<NatObj>::new();
-    let mut nat_mod = Vector::<bool>::new(); // per module, native
+    let mut nat_mod = Vector::<bool>::new();
     let mut nat_rec = Map::<String, u64>::new();
     let nat_rp = build_out_path(root, NAT_RECORD, "");
     let nat_kp = build_out_path(root, NAT_KEYS, "");
-    // The earlier record's entries (`NAT_KEYS`), read before this build replaces its objects, and this
-    // build's lines by object path, written once the tree is pruned (`write_nat_keys`).
     let mut nat_prev = Map::<String, NatKey>::new();
     let mut nat_lines = Map::<String, String>::new();
     let mut nat_write = false;
-    // Every module compiled natively: the registry is a native object too, and no C object links.
     let mut nat_all = false;
     if co.lir.is_some() && !err {
-        // The record of the objects an earlier build left, for the modules the emission cache replayed
-        // (`nat_trust` read it).
         nat_rec = replace(&mut co.nat_rec, Map::<String, u64>::new());
         if let Some(l) = &mut co.lir {
             let mut why = String::new();
@@ -23570,14 +21684,10 @@ pub(package) fn run_package(
     }
     let tw0 = ticks_ms();
     let pub9 = co.pr.start();
-    // A small program compiles as one unit (`__sc_unity.c` includes its module, instance and registry
-    // units): one compiler process, the shared headers parsed once. A larger one compiles its small
-    // units in packs (`pack_plan`). The members of a pack are no compile units of their own.
     let mut csize = co.registry_c.len() + co.inst_c.len();
     for k in 0..lm.len() {
         csize += co.tus.at(lm[k] as usize).len();
     }
-    // SC_UNITY_MAX overrides the limit (0: every unit alone).
     let mut umax = UNITY_MAX as u64;
     let ue = stdlib::get_env("SC_UNITY_MAX");
     if ue.is_some() {
@@ -23605,15 +21715,10 @@ pub(package) fn run_package(
         &mut in_pk,
         &mut reg_pk,
     );
-    // Every header lands before any source (the streaming C compile starts per source file),
-    // then module TU shards in emit order, instance shards by owner, the registry TU, the packs. Each
-    // file streams out piecewise and is hashed on the way for the manifest.
     let mut man = String::new();
     man.push_str("super-c-manifest\t1\nshard-policy\t1\n");
     let mut shard_meta = shard_meta_text(p, &co);
     {
-        // One `shards` line per module with more than one shard: the effective counts, whether the
-        // manifest named them or the size policy chose them.
         let sm = shard_meta.as_str();
         let mut i: usize = 0;
         while i < sm.len() {
@@ -23632,9 +21737,6 @@ pub(package) fn run_package(
     if !unity && npk != 0 {
         shard_meta.format_into("packs\t{}\n", npk);
     }
-    // The units that include `__sc_fwd.h` (each shard that compiles alone, each pack): from PCH_UNITS of
-    // them on, the build compiles the header once, precompiled, and every unit loads it. `__sc_shards`
-    // records it for a build that plans the tree without the emission (`pch`).
     let mut fwd_units = npk as usize + (co.registry_c.len() != 0 && reg_pk == 0) as usize;
     for k in 0..lm.len() {
         fwd_units += pick(tu_pk[lm[k] as usize] == 0, co.tu_heads.at(lm[k] as usize).len(), 0);
@@ -23647,9 +21749,8 @@ pub(package) fn run_package(
         shard_meta.push_str("pch\t1\n");
     }
     man.format_into("cfg\t{}\t{}\t{}\n", target, p.opt, p.debug_info as u32);
-    let mut members = Vector::<String>::new(); // the units the packs compile
+    let mut members = Vector::<String>::new();
     if wtree && !p.native {
-        // The headers in manifest order: path, text (pointer and length), owner module.
         let mut hps = Vector::<String>::new();
         let mut hts = Vector::<usize>::new();
         let mut hls = Vector::<usize>::new();
@@ -23660,7 +21761,7 @@ pub(package) fn run_package(
         hos.push(0xFFFF);
         for d in 0..co.defs_h.len() {
             if co.defs_h.at(d).len() == 0 {
-                continue; // an entry's definition no unit calls
+                continue;
             }
             let mut hp = String::from_str(root);
             hp.push_str("/__sc_t/");
@@ -23683,10 +21784,8 @@ pub(package) fn run_package(
         let mut hrc = Vector::<i32>::new();
         publish_batch(&hps, &hts, &hls, &mut hrc, p.jobs, true);
         for i in 0..hps.len() {
-            // The texts live in `co` until the write stage ends.
             let ht = unsafe str::from_raw(hts[i] as *const u8, hls[i]);
             let mut hp = replace(hps.index_mut(i), String::new());
-            // A failure again on this thread: the message gets its own error.
             let rc = if hrc[i] < 0 {
                 publish_file(&hp, ht)
             } else {
@@ -23698,14 +21797,12 @@ pub(package) fn run_package(
                 continue;
             }
             man_line(&mut man, "h", root, &hp, out_hash(ht), hos[i], 0, ht, "");
-            // The first header is `__sc_fwd.h`: a tree of separate units compiles it once, precompiled.
             sink_notify(osink, &mut co.pr, &hp, ht, pick(pch && i == 0, 2, 0), rc == 1);
             keep.push(hp);
         }
         let mut sg = ShardGroups::new();
-        // Every shard's text, one at a time: the buffer is reused, so it grows to the largest shard.
         let mut sbody = String::new();
-        let mut packs = Vector::<String>::new(); // per pack: its include lines
+        let mut packs = Vector::<String>::new();
         for _k in 0..npk {
             packs.push(String::new());
         }
@@ -23802,11 +21899,8 @@ pub(package) fn run_package(
             }
         }
     }
-    // The native objects, beside the C units they replace: per module its own items' and the rest; the
-    // record of the own objects, with their keys, when the emission cache is on.
     let mut nat_paths = Vector::<String>::new();
     let mut rec_txt = String::new();
-    // The new objects' bytes for the link: the sink's, else this build's own link's.
     let mut mem = lku::Mem::new();
     let memp: *mut lku::Mem = if sink != null {
         let o = unsafe (*sink).objs;
@@ -23819,8 +21913,6 @@ pub(package) fn run_package(
         &mut mem
     };
     if wtree {
-        // The new objects are written on worker threads, then reported in order; the tree's object of a
-        // replayed unit stands as it is.
         let mut ops = Vector::<String>::with_capacity(nat_objs.len());
         let mut ots = Vector::<usize>::new();
         let mut ols = Vector::<usize>::new();
@@ -23849,7 +21941,6 @@ pub(package) fn run_package(
             if ob.old {
                 sink_notify(osink, &mut co.pr, &op, "", 3, false);
                 nat_paths.push(op.clone());
-                // A reused object's bytes, read to check them, go to the link from memory.
                 if ob.bytes.len() != 0 {
                     unsafe (*memp).objs.insert(op.clone(), replace(&mut ob.bytes, Vector::<u8>::new()));
                 }
@@ -23857,7 +21948,6 @@ pub(package) fn run_package(
                 continue;
             }
             let body = unsafe str::from_raw(ob.bytes.as_ptr(), ob.bytes.len());
-            // A failure again on this thread: the message gets its own error.
             let rc = if orc[w] < 0 {
                 publish_file(&op, body)
             } else {
@@ -23891,7 +21981,6 @@ pub(package) fn run_package(
                 err = true;
             }
         }
-        // Every module, with the count of its own objects.
         if co.tuc_keys.len() != 0 && nat_mod.len() != 0 {
             let mut has = Vector::<u64>::new();
             has.resize_default(p.modules.len());
@@ -23917,7 +22006,6 @@ pub(package) fn run_package(
         } else {
             let _ = fs::unlink(&nat_rp);
         }
-        // The objects' keys and the hashes of their bytes, by path below the root.
         if !err && co.tuc_path.len() != 0 {
             nat_write = true;
             for k in 0..nat_objs.len() {
@@ -23937,9 +22025,7 @@ pub(package) fn run_package(
         co.pr.report(&mut rep9);
         rep9.eprint();
     }
-    // Publish the per-TU cache only after a fully successful emission; keep[] shields it from pruning.
-    // Atomic: the reader checks only bounds, so a torn image would replay sections of corrupt content.
-    // An image this build does not publish leaves no temporary file.
+    // Publish `.tu_cache` atomically only after a clean emission so torn or failed builds never persist.
     if co.tuc_path.len() != 0 {
         let tmp = tmp_of(&co.tuc_path);
         if settle(&tmp, &co.tuc_path, !err && co.skips == 0 && co.tuc_ok) {
@@ -23965,16 +22051,12 @@ pub(package) fn run_package(
     if !err && !p.native && root.len() != 0 && !c_build_files(p, root, &members, &mut keep, target) {
         err = true;
     }
-    // Drop outputs of an earlier build that this program does not emit, so the tree matches the current
-    // sources.
     if root.len() != 0 && !fresh_tree && wtree {
         prune_orphans(root, &keep);
     }
     if nat_write {
         write_nat_keys(&nat_kp, root, &nat_prev, &mut nat_lines);
     }
-    // Every file is on disk: the link and the run below read the tree. Of the output only its probe is
-    // read again (the test runner's notice).
     let mut opr = replace(&mut co.pr, prb::Probe::new(false, false));
     co = CemitOut::new(0);
     syntax_stats_report(p, "emit");
@@ -23988,7 +22070,6 @@ pub(package) fn run_package(
             unsafe stdio::fputs("super-c: no '@test' functions found\n".ptr() as *const char, stdio::stderr());
             rc = 1;
         } else {
-            // The runner's entry is an object too.
             let mut op = build_out_path(root, "__test_main", ".o");
             let mut bytes = Vector::<u8>::new();
             if native_test_main(p, &plan, &mut bytes) && publish_out(
@@ -24009,7 +22090,6 @@ pub(package) fn run_package(
             }
         }
     }
-    // `keep` names every file the tree holds: its `.c` and `.o` files are the emit stamp's unit count.
     p.unit_files = 0;
     for i in 0..keep.len() {
         p.unit_files += (keep.at(i).as_str().ends_with(".c") || keep.at(i).as_str().ends_with(".o")) as u64;
@@ -24017,22 +22097,17 @@ pub(package) fn run_package(
     if istats {
         gitems::report(p, ITEM_TASK_NS);
     }
-    // Report-only: emission must have read the semantic tables frozen (intern-pool growth is the one
-    // sanctioned mutation; see ast::facts).
     let _ = facts_verify(p, &wms, "codegen");
     core_ir_report();
     return rc;
 }
 
-// Compile LIR text `text` to a native object for `p`'s target into `out`; prints an error tagged
-// with `what` and returns false on failure.
 fn compile_lir_obj(p: &loader::Package, text: str, what: str, out: &mut Vector<u8>) bool {
     let mut err = String::new();
     let mut ok = false;
     switch lparse::parse(text, &mut err) {
         Some(pk0) => {
             let mut pk = pk0;
-            // The thunks `prepare` adds compile too.
             let ready = nat::prepare(&mut pk, p.build_target, p.arch, &mut err);
             let mut fs = Vector::<u32>::new();
             let mut ds = Vector::<u32>::new();
@@ -24055,18 +22130,15 @@ fn compile_lir_obj(p: &loader::Package, text: str, what: str, out: &mut Vector<u
     return ok;
 }
 
-// The object of the test runner's entry of `plan` (`test_main_lir`) for the build's target, into
-// `out`; false, after a message, when it does not compile.
 fn native_test_main(p: &loader::Package, plan: &TestPlan, out: &mut Vector<u8>) bool {
     let mut text = String::new();
     test_main_lir(p, plan, lay::target_for(p.arch).ptr as u32, &mut text);
     return compile_lir_obj(p, &text, "the test runner's entry", out);
 }
 
-/// The native registry object's name in the tree: a build that links it links no C registry object.
+/// Native registry object stem (`__sc_registry_n.o`); replaces the C registry in all-native builds.
 pub(package) const NAT_REGISTRY: str = "__sc_registry_n";
 
-// The section of the target's constructor pointers.
 const fn ctor_section(p: &loader::Package) str<'static> {
     let f = tgt::obj_of(p.build_target).name;
     return if f == "macho" {
@@ -24078,9 +22150,6 @@ const fn ctor_section(p: &loader::Package) str<'static> {
     };
 }
 
-// The registry of a build whose modules are all native, as an object of the target: the ZST sentinels
-// of alignments `zst`, and with reflection roots `roots` (space-separated, sorted) their table and the
-// constructor that registers it, as the C registry has them.
 fn native_registry(p: &loader::Package, zst: &Vector<u64>, roots: str, has_ct: bool, out: &mut Vector<u8>) bool {
     let ptr = lay::target_for(p.arch).ptr as u32;
     let int = pick(ptr == 4, "i32", "i64");
@@ -24120,10 +22189,6 @@ fn native_registry(p: &loader::Package, zst: &Vector<u64>, roots: str, has_ct: b
         }
         t.format_into("\ndata @__sc_reflect_ctor size {} align {} reloc 0 @__sc_reflect_init\n", ptr, al);
     }
-    // Windows has no C library start code that sets the stack canaries' value (`-fstack-protector`): a
-    // constructor of no canary of its own fills `__stack_chk_guard` (the runtime's, `std::rt::builtins`)
-    // from `rand_s`, its low byte 0 so a string copy cannot write it. The entry calls the constructors
-    // one by one, so no function that keeps a canary is running when the value changes.
     if tgt::obj_of(p.build_target).name == "coff" && (p.cg & (bman::CG_PROTECT | bman::CG_PROTECT_STRONG | bman::CG_PROTECT_ALL)) != 0 {
         t.push_str("sym @__stack_chk_guard data global ext\nsym @rand_s fn global ext\nsym @abort fn global ext\n");
         t.push_str("sym @__sc_ssp_init fn local\nsym @__sc_ssp_ctor data local used section \".CRT$XCU\"\n");
@@ -24150,14 +22215,11 @@ fn native_registry(p: &loader::Package, zst: &Vector<u64>, roots: str, has_ct: b
     if levels {
         simd_level_init(p, int, &mut t);
     }
-    // `getauxval`'s symbol, once.
     let mut auxv = levels && p.simd_hwcap.len() != 0 && p.find("sc_cpu") < 0;
     if dit_byte(p, has_ct) {
-        // The byte the constant-time bodies read (`Target.dit`): HWCAP_DIT of AT_HWCAP (16).
         emit_hwcap_byte(&mut t, ctor_section(p), &mut auxv, "__sc_dit", tgt::DIT_HWCAP_BIT as i64, ptr, al);
     }
     if cbe::sve_byte(p) {
-        // The byte the masked last iterations test (`lir::ir::SYS_SVE`): HWCAP_SVE of AT_HWCAP (16).
         emit_hwcap_byte(&mut t, ctor_section(p), &mut auxv, "__sc_sve", tgt::SVE_HWCAP_BIT as i64, ptr, al);
     }
     return compile_lir_obj(p, &t, "the registry", out);
@@ -24228,9 +22290,6 @@ fn has_ct_attr(p: &loader::Package) bool {
     return false;
 }
 
-// Whether the program's start-up sets `__sc_dit`, the byte its arm64 constant-time bodies read: on a
-// target whose kernel reports FEAT_DIT (`Target.dit`), for a program that imports `std::crypto::secret`
-// (`lct::loaded`) or defines any `@constant_time` function.
 fn dit_byte(p: &loader::Package, has_ct: bool) bool {
     let d = switch tgt::target_of(p.build_target, p.arch) {
         Some(r) => r.dit,
@@ -24239,14 +22298,6 @@ fn dit_byte(p: &loader::Package, has_ct: bool) bool {
     return d == tgt::DIT_HWCAP && (lct::loaded(p) || has_ct);
 }
 
-// The level the native copies of a program with run-time copies run at (`simd_levels`; the C tree's
-// `simd_level_fn`), as LIR into `t`: the byte `__sc_simd_lv` every dispatching function and copy stub
-// reads, 0 (the build's features) until the constructor `__sc_simd_init` sets it before `main` to the
-// highest level k (1-based) whose features the CPU has: by the CPU detector (`sc_cpu_words`) where the
-// program loads it (vector code), by the kernel's HWCAP and HWCAP2 bits for a target's run-time levels
-// (`Target.run_time_hwcap`, `getauxval`), else (x86-64 code without vectors, whose copies take scalar
-// instructions alone: `lir::ir::CPU_SCALAR`) by CPUID and XGETBV for the scalar features of each level.
-// `SC_SIMD_LEVEL=<k>` (a test switch) sets it, up to the highest. `int` is the pointer-sized integer type.
 fn simd_level_init(p: &loader::Package, int: str, t: &mut String) {
     let n = p.simd_levels.len();
     let sec = ctor_section(p);
@@ -24270,12 +22321,10 @@ fn simd_level_init(p: &loader::Package, int: str, t: &mut String) {
         int,
     );
     t.push_str("  v5 = icmp.ne v3, v4\n  br v5, b1, b3\n");
-    // A digit: its value, up to the highest level.
     t.push_str("b1:\n  v6 = load.i8 v2 align 0\n  v7 = zext.i32 v6\n  v8 = iconst.i32 48\n  v9 = sub.i32 v7, v8\n");
     t.push_str("  v10 = iconst.i32 10\n  v11 = icmp.ult v9, v10\n  br v11, b2, b3\n");
     t.format_into("b2:\n  v12 = iconst.i32 {}\n  v13 = icmp.ult v9, v12\n  v14 = select.i32 v13, v9, v12\n", n);
     t.push_str("  v15 = trunc.i8 v14\n  astore v15, v0 relaxed\n  ret\n");
-    // The two words each level is tested against, `wa` and `wb`, then the next value's number.
     let (wa, wb, mut v) = if det {
         t.push_str(
             "b3:\n  v16 = slotaddr s0\n  call @sc_cpu_words(v16) : (ptr) -> void\n  v17 = load.i64 v16 align 3\n",
@@ -24283,16 +22332,12 @@ fn simd_level_init(p: &loader::Package, int: str, t: &mut String) {
         t.push_str("  v18 = load.i64 v16+8 align 3\n  jmp b4\n");
         (17usize, 18usize, 19usize)
     } else if hwcap {
-        // AT_HWCAP is 16, AT_HWCAP2 26.
         t.push_str(
             "b3:\n  v16 = iconst.i64 16\n  v17 = call.i64 @getauxval(v16) : (i64) -> i64\n  v18 = iconst.i64 26\n",
         );
         t.push_str("  v19 = call.i64 @getauxval(v18) : (i64) -> i64\n  jmp b4\n");
         (17usize, 19usize, 20usize)
     } else {
-        // One word of the scalar features (`X_*` bits), each read where its CPUID leaf exists: leaf 1 ECX
-        // (POPCNT 23, MOVBE 22, FMA 12 with the OS's AVX state: OSXSAVE 27 and XCR0 bits 1 and 2), leaf 7
-        // EBX (BMI1 3, BMI2 8), leaf 0x80000001 ECX (LZCNT 5).
         t.push_str(
             "b3:\n  v16 = slotaddr s0\n  v17 = iconst.i32 0\n  sys.cpuid v16, v17, v17\n  v18 = load.i32 v16 align 2\n",
         );
@@ -24310,7 +22355,6 @@ fn simd_level_init(p: &loader::Package, int: str, t: &mut String) {
             "b4:\n  v34 = sys.xgetbv.i64 v17\n  v35 = trunc.i32 v34\n  v36 = iconst.i32 6\n  v37 = and.i32 v35, v36\n",
         );
         t.push_str("  v38 = icmp.eq v37, v36\n  v39 = zext.i32 v38\n  jmp b5(v39)\nb5(v40: i32):\n");
-        // The word: POPCNT 1, MOVBE 2, FMA 4, LZCNT 8, BMI1 16, BMI2 32.
         let bits: [(usize, u32, u32); 6] = [(20, 23, 1), (20, 22, 2), (20, 12, 4), (30, 5, 8), (24, 3, 16), (24, 8, 32)];
         let mut w: usize = 41;
         t.push_str("  v41 = iconst.i32 0\n");
@@ -24319,7 +22363,6 @@ fn simd_level_init(p: &loader::Package, int: str, t: &mut String) {
             t.format_into("  v{} = iconst.i32 {}\n  v{} = lshr.i32 v{}, v{}\n", w + 1, bit, w + 2, src, w + 1);
             t.format_into("  v{} = iconst.i32 1\n  v{} = and.i32 v{}, v{}\n", w + 3, w + 4, w + 2, w + 3);
             if out == 4 {
-                // FMA only with the OS's AVX state.
                 t.format_into("  v{} = and.i32 v{}, v40\n", w + 5, w + 4);
             } else {
                 t.format_into("  v{} = or.i32 v{}, v{}\n", w + 5, w + 4, w + 4);
@@ -24331,8 +22374,6 @@ fn simd_level_init(p: &loader::Package, int: str, t: &mut String) {
         t.format_into("  v{} = zext.i64 v{}\n  v{} = iconst.i64 0\n  jmp b6\n", w + 1, w, w + 2);
         (w + 1, w + 2, w + 3)
     };
-    // Each level's two words against the CPU's, the highest first: block b(first + 2i) tests level n - i,
-    // b(first + 2i + 1) sets it; past them the byte stays 0.
     let first: usize = ast::pick(det || hwcap, 4usize, 6usize);
     for i in 0..n {
         let k = n - 1 - i;
@@ -24379,8 +22420,6 @@ fn simd_level_init(p: &loader::Package, int: str, t: &mut String) {
     t.format_into("data @__sc_simd_ctor size {} align {} reloc 0 @__sc_simd_init\n", ptr, pick(ptr == 4, 2u32, 3u32));
 }
 
-// The word of feature set `s`'s x86-64 scalar features the CPUID path of `simd_level_init` tests: POPCNT 1,
-// MOVBE 2, FMA 4, LZCNT 8, BMI1 16, BMI2 32.
 const fn scalar_word(p: &loader::Package, s: cf::CpuFeatureSet) u64 {
     let names: [str; 6] = ["popcnt", "movbe", "fma", "lzcnt", "bmi1", "bmi2"];
     let mut w: u64 = 0;
@@ -24393,6 +22432,4 @@ const fn scalar_word(p: &loader::Package, s: cf::CpuFeatureSet) u64 {
     return w;
 }
 
-/// The measured cost of one runtime task (launch, run, join; 0.7 to 1.0 us over 20k empty tasks
-/// on the reference machine), charged per scheduled job by the item-schedule prediction.
 const ITEM_TASK_NS: u64 = 1000;

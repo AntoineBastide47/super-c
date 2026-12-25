@@ -1,7 +1,6 @@
-// Synchronous batched filesystem I/O backed by a reusable Linux `io_uring` ring (with automatic
-// fallback on non-Linux targets or when `io_uring` is unavailable / disabled). Intended for bulk
-// multi-file operations (compiler loaders, linkers, cache checks, and batch emitters) without
-// requiring coroutines. Import with `import std::platform::batch_fs;`.
+// Synchronous batched filesystem I/O backed by a reusable Linux `io_uring` ring, falling back
+// transparently when `io_uring` is unavailable. Targets bulk multi-file operations without
+// requiring coroutines.
 
 @platform(linux)
 import sc_uring;
@@ -34,7 +33,7 @@ const S_IFREG: u16 = 0x8000u16;
 struct BatchRing {
     pub ring: sc_uring::Uring,
     pub spin: i32,
-    pub ready: i32, // 0 = uninit, 1 = active, -1 = unavailable
+    pub ready: i32,
 }
 
 @platform(linux)
@@ -73,7 +72,6 @@ static mut G_BATCH: BatchRing = BatchRing {
     ready: 0,
 };
 
-// Pack `paths[base..base+k]` as NUL-terminated C strings inside `arena`, recording each byte offset in `poffs`.
 @platform(linux)
 fn pack_cpaths(paths: &Vector<String>, base: usize, k: usize, arena: &mut Vector<u8>, poffs: []mut usize) {
     arena.clear();
@@ -120,7 +118,6 @@ fn ensure_ring() *mut BatchRing {
     if !disabled {
         let caps = unsafe sc_uring::sc_uring_probe_caps();
         if (caps & sc_uring::CAP_OPENAT) != 0 && (caps & sc_uring::CAP_STATX) != 0 {
-            // Pass caps=0 (no SINGLE_ISSUER) so any thread holding `b.spin` can submit safely.
             if unsafe sc_uring::sc_uring_init(&mut b.ring, 128, 256, 0) == 0 {
                 ok = true;
             }
@@ -143,18 +140,18 @@ fn ensure_ring() *mut BatchRing {
     };
 }
 
-/// Whether batched `io_uring` filesystem operations are active on this host.
+/// Returns whether batched `io_uring` filesystem operations are active on this host.
 @platform(linux)
 pub fn active() bool {
     return ensure_ring() != null;
 }
 
+/// Returns whether batched `io_uring` filesystem operations are active (`false` on this target).
 @platform(!linux)
 pub fn active() bool {
     return false;
 }
 
-// Submit all queued SQEs on `r` and reap exactly `expected` CQEs, storing `cqe.res` into `res[user_data]`.
 @platform(linux)
 fn flush_and_reap(r: &mut sc_uring::Uring, expected: usize, res: []mut i32) {
     let mut got: usize = 0;
@@ -205,8 +202,9 @@ fn close_batch(r: &mut sc_uring::Uring, fds: []i32, count: usize) {
     }
 }
 
-/// Check existence of every path in `paths` via batched `IORING_OP_STATX`.
-/// Returns `true` if handled via `io_uring` (filling `out_ok[0..paths.len()]`), or `false` if unavailable.
+/// Checks existence of every path in `paths` via batched `IORING_OP_STATX`, writing `out_ok`.
+///
+/// Returns `true` if handled via `io_uring`, or `false` when callers must fall back.
 @platform(linux)
 pub fn stat_exists(paths: &Vector<String>, out_ok: &mut Vector<bool>) bool {
     let n = paths.len();
@@ -262,13 +260,15 @@ pub fn stat_exists(paths: &Vector<String>, out_ok: &mut Vector<bool>) bool {
     return true;
 }
 
+/// Returns `false` on non-Linux targets so callers fall back to sequential stat checks.
 @platform(!linux)
 pub fn stat_exists(_paths: &Vector<String>, _out_ok: &mut Vector<bool>) bool {
     return false;
 }
 
-/// Read every regular file in `paths` in batched `io_uring` waves (`OPENAT` -> `STATX` -> `READ` -> `CLOSE`).
-/// Returns `true` if handled via `io_uring`, setting `out_ok[i]` and `out_data[i]` for each path.
+/// Reads every regular file in `paths` in batched `io_uring` waves, filling `out_ok` and `out_data`.
+///
+/// Returns `true` if handled via `io_uring`, or `false` when callers must fall back.
 @platform(linux)
 pub fn read_files(paths: &Vector<String>, out_ok: &mut Vector<bool>, out_data: &mut Vector<Vector<u8>>) bool {
     let n = paths.len();
@@ -302,7 +302,6 @@ pub fn read_files(paths: &Vector<String>, out_ok: &mut Vector<bool>, out_data: &
         };
         pack_cpaths(paths, base, k, &mut arena, poffs);
         let abase = arena.as_ptr() as usize;
-        // Phase 1: OPENAT
         for i in 0..k {
             fds[i] = -1;
             let sqe = unsafe sc_uring::sc_uring_get_sqe(r);
@@ -318,7 +317,6 @@ pub fn read_files(paths: &Vector<String>, out_ok: &mut Vector<bool>, out_data: &
         }
         flush_and_reap(r, k, fds);
 
-        // Phase 2: STATX on opened fds
         let mut n_stat: usize = 0;
         for i in 0..k {
             res[i] = -1;
@@ -344,7 +342,6 @@ pub fn read_files(paths: &Vector<String>, out_ok: &mut Vector<bool>, out_data: &
             flush_and_reap(r, n_stat, res);
         }
 
-        // Allocate buffers and mark empty regular files done immediately.
         let mut active_reads: usize = 0;
         for i in 0..k {
             if fds[i] < 0 || res[i] != 0 {
@@ -365,7 +362,6 @@ pub fn read_files(paths: &Vector<String>, out_ok: &mut Vector<bool>, out_data: &
             active_reads = active_reads + 1;
         }
 
-        // Phase 3: READ (loops only on rare short reads)
         let mut rounds: usize = 0;
         while active_reads > 0 && rounds < 64 {
             let mut submitted: usize = 0;
@@ -410,7 +406,6 @@ pub fn read_files(paths: &Vector<String>, out_ok: &mut Vector<bool>, out_data: &
                         active_reads = active_reads + 1;
                     }
                 } else if res[i] == 0 {
-                    // Truncated concurrently: accept exact bytes read.
                     out_data.index_mut(base + i).truncate(offs[i]);
                     sizes[i] = offs[i];
                     out_ok.set(base + i, true);
@@ -422,7 +417,6 @@ pub fn read_files(paths: &Vector<String>, out_ok: &mut Vector<bool>, out_data: &
             rounds = rounds + 1;
         }
 
-        // Phase 4: CLOSE all opened fds in one enter
         close_batch(r, fds, k);
         base = base + k;
     }
@@ -430,6 +424,7 @@ pub fn read_files(paths: &Vector<String>, out_ok: &mut Vector<bool>, out_data: &
     return true;
 }
 
+/// Returns `false` on non-Linux targets so callers fall back to sequential reads.
 @platform(!linux)
 pub fn read_files(_paths: &Vector<String>, _out_ok: &mut Vector<bool>, _out_data: &mut Vector<Vector<u8>>) bool {
     return false;
@@ -447,8 +442,6 @@ fn parent_slice_len(path: str) usize {
     return 0;
 }
 
-// Batch-write `lens[i]` bytes from `ptrs[i]` into `open_paths[i]` (creating parent dirs on ENOENT).
-// Only indices with `mask[i] != 0` are written; sets `ok[i] = 1` on success, `-1` on error.
 @platform(linux)
 fn write_chunk(
     r: &mut sc_uring::Uring,
@@ -491,7 +484,6 @@ fn write_chunk(
     }
     flush_and_reap(r, n_open, fds);
 
-    // Retry any ENOENT after creating missing parent directories.
     let mut n_retry: usize = 0;
     for i in 0..k {
         if mask[i] == 0 || fds[i] != ENOENT_NEG {
@@ -587,9 +579,10 @@ fn write_chunk(
     close_batch(r, fds, k);
 }
 
-/// Publish `paths[i]` with `lens[i]` bytes at `ptrs[i]` via batched `io_uring`, preserving the
-/// exact semantics of `fs::publish`: `out_rc[i] == 0` when the existing file already holds identical
-/// bytes (mtime untouched), `1` when written, `-1` on error. Returns `false` if `io_uring` is inactive.
+/// Publishes `lens[i]` bytes at `ptrs[i]` to `paths[i]` via batched `io_uring`, skipping unchanged files.
+///
+/// Sets `out_rc[i]` to `0` when unchanged (mtime preserved), `1` when written, or `-1` on error.
+/// Returns `false` if `io_uring` is inactive.
 @platform(linux)
 pub fn publish_files(paths: &Vector<String>, ptrs: &Vector<usize>, lens: &Vector<usize>, out_rc: &mut Vector<i32>) bool {
     let n = paths.len();
@@ -622,7 +615,6 @@ pub fn publish_files(paths: &Vector<String>, ptrs: &Vector<usize>, lens: &Vector
         };
         pack_cpaths(paths, base, k, &mut arena, poffs);
         let abase = arena.as_ptr() as usize;
-        // Phase 1: STATX existing targets to skip opening/reading missing or different-sized files.
         for i in 0..k {
             res[i] = -1;
             need_write[i] = 1;
@@ -641,7 +633,6 @@ pub fn publish_files(paths: &Vector<String>, ptrs: &Vector<usize>, lens: &Vector
         }
         flush_and_reap(r, k, res);
 
-        // Phase 2: for same-size regular files, batch OPENAT + READ + CLOSE and compare bytes.
         let mut n_cmp: usize = 0;
         for i in 0..k {
             rfds[i] = -1;
@@ -718,7 +709,7 @@ pub fn publish_files(paths: &Vector<String>, ptrs: &Vector<usize>, lens: &Vector
                             active_r = active_r + 1;
                         }
                     } else {
-                        offs[i] = lens[base + i] + 1; // mark mismatch
+                        offs[i] = lens[base + i] + 1;
                     }
                 }
                 rounds = rounds + 1;
@@ -736,7 +727,6 @@ pub fn publish_files(paths: &Vector<String>, ptrs: &Vector<usize>, lens: &Vector
             }
         }
 
-        // Phase 3: write all changed/new files in one batch.
         write_chunk(r, paths, base, k, ptrs, lens, need_write, w_ok);
         for i in 0..k {
             if need_write[i] != 0 {
@@ -749,13 +739,16 @@ pub fn publish_files(paths: &Vector<String>, ptrs: &Vector<usize>, lens: &Vector
     return true;
 }
 
+/// Returns `false` on non-Linux targets so callers fall back to sequential publish.
 @platform(!linux)
 pub fn publish_files(_paths: &Vector<String>, _ptrs: &Vector<usize>, _lens: &Vector<usize>, _out_rc: &mut Vector<i32>) bool {
     return false;
 }
 
-/// Atomically write `lens[i]` bytes from `ptrs[i]` into `tmp_paths[i]` via batched `io_uring`,
-/// then atomically rename each `tmp_paths[i]` to `dst_paths[i]` (removing `tmp_paths[i]` on error).
+/// Writes `lens[i]` bytes from `ptrs[i]` into `tmp_paths[i]` via batched `io_uring` and atomically
+/// renames each to `dst_paths[i]`, unlinking `tmp_paths[i]` on error.
+///
+/// Returns `false` if `io_uring` is inactive.
 @platform(linux)
 pub fn write_files_atomic(
     tmp_paths: &Vector<String>,
@@ -807,6 +800,7 @@ pub fn write_files_atomic(
     return true;
 }
 
+/// Returns `false` on non-Linux targets so callers fall back to sequential atomic writes.
 @platform(!linux)
 pub fn write_files_atomic(
     _tmp_paths: &Vector<String>,

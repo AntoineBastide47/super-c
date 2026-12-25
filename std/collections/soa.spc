@@ -1,26 +1,14 @@
-// Structure-of-Arrays (SoA) and Array-of-Structures-of-Arrays (AoSoA) containers, built on
-// compile-time struct reflection (`Reflect::fields_of::<T>()`):
-//
-// - `SoAArray<T, const N: usize>`: inline fixed-size SoA (`[f.type; N]` per field, zero allocation).
-// - `SoASlice<'a, T>` / `SoASliceMut<'a, T>`: borrowed views over parallel columns + shared `len`.
-// - `SoA<T, A = Global>`: growable heap SoA backed by a single 64-byte-column-aligned slab.
-// - `AoSoATile<T, const W: usize>` / `AoSoA<T, const W: usize = 8, A = Global>`: cache-line-aligned
-//   tiled AoSoA with power-of-two lane width `W` for straight-line SIMD vectorization.
-//
-// Complexity: `push` is amortized O(1) (capacity doubles); `pop`, `swap_remove`, `swap`, `get`,
-// `set`, and slicing are O(1); `clear` and `truncate` are O(n) in live elements. `SoA` allocates
-// one contiguous slab per growth (all columns aligned to at least 64 bytes); zero-sized fields
-// occupy no bytes. `AoSoA` allocates one contiguous array of 64-byte-aligned tiles and drops only
-// live lanes (`0..len`). Thread safety: no internal synchronization; every container is `Send` and
-// `Sync` when its elements and allocator are. Import with `import std::collections::soa;`.
-
+// Structure-of-Arrays (`SoA`, `SoAArray`, `SoASlice`, `SoASliceMut`) and tiled AoSoA
+// (`AoSoA`, `AoSoATile`) containers generated via compile-time struct reflection (`Reflect::fields_of`).
+// `SoA` stores all non-ZST columns in one slab with >=64-byte column alignment; `AoSoA` packs
+// power-of-two lane tiles aligned to >=64 bytes for SIMD vectorization. `push` is amortized O(1);
+// `pop`, `swap_remove`, `swap`, `get`, `set`, and slicing are O(1); `Send`/`Sync` match `T` and `A`.
 import std::mem::ptr;
 
 const SOA_COL_ALIGN: usize = 64;
 const SOA_ISIZE_MAX: usize = isize::MAX as usize;
 
-/// Column pointers for mutable SoA storage; every column pointer is exclusively owned (`@owned`)
-/// so the optimizer treats distinct columns as disjoint without runtime alias checks.
+/// Mutable raw column pointer table generated per reflected field of `T`.
 pub struct SoAPtrs<T> {
     inline for f in Reflect::fields_of::<T>() {
         @owned
@@ -28,7 +16,7 @@ pub struct SoAPtrs<T> {
     }
 }
 
-/// Column pointers for read-only SoA views (`Copy`).
+/// Immutable raw column pointer table generated per reflected field of `T`.
 @derive(Copy)
 pub struct SoAConstPtrs<T> {
     inline for f in Reflect::fields_of::<T>() {
@@ -36,27 +24,26 @@ pub struct SoAConstPtrs<T> {
     }
 }
 
-/// Fixed-size inline Structure-of-Arrays storing `N` elements of `T` as parallel `[f.type; N]` arrays.
+/// Fixed-size inline Structure-of-Arrays storing `[field_type; N]` per field of `T` without heap allocation.
 pub struct SoAArray<T, const N: usize> {
     inline for f in Reflect::fields_of::<T>() {
         pub f.name: [f.type; N],
     }
 }
 
-/// Borrowed read-only view over parallel SoA columns of length `len`.
+/// Immutable borrowed view over parallel SoA columns of length `len`.
 @derive(Copy)
 pub struct SoASlice<'a, T> {
     cols: SoAConstPtrs<T>,
     len: usize,
 }
 
-/// Borrowed writable exclusive view over parallel SoA columns of length `len`.
+/// Mutable borrowed view over parallel SoA columns of length `len`.
 pub struct SoASliceMut<'a, T> {
     cols: SoAPtrs<T>,
     len: usize,
 }
 
-// Single-slab allocator owner for `SoA`: isolates allocator ownership invariant from column pointers.
 struct SoASlab<A: Allocator>
     invariant self.ptr == null && self.size == 0 || self.size as int <= isize::MAX as int && self.align != 0 && (self.align & self.align - 1) == 0 && A::owns(
         self.ptr,
@@ -124,7 +111,22 @@ extend<A: Allocator> SoASlab<A> {
     }
 }
 
-/// Growable heap-backed Structure-of-Arrays storing all columns in one 64-byte-aligned slab.
+/// Growable heap Structure-of-Arrays storing every field of `T` in a 64-byte-aligned column slab.
+///
+/// Complexity: `push` is amortized O(1); `pop`, `swap_remove`, `swap`, `get`, and `set` are O(1).
+///
+/// ```superc
+/// # import std::collections::soa as *;
+/// # @derive(Copy) struct Point { x: f32, y: f32 }
+/// # fn main() i32 {
+/// let mut pts = SoA::<Point>::new();
+/// pts.push(Point { x: 1.0, y: 2.0 });
+/// pts.push(Point { x: 3.0, y: 4.0 });
+/// assert(pts.len() == 2);
+/// assert(pts.get(1).x == 3.0);
+/// # return 0;
+/// # }
+/// ```
 pub struct SoA<T, A: Allocator = Global> {
     cols: SoAPtrs<T>,
     slab: SoASlab<A>,
@@ -132,14 +134,28 @@ pub struct SoA<T, A: Allocator = Global> {
     cap: usize,
 }
 
-/// One SIMD-friendly tile of `W` elements of `T`, storing each field as `[f.type; W]`.
+/// Single `W`-lane Structure-of-Arrays tile storing `[field_type; W]` per reflected field of `T`.
 pub struct AoSoATile<T, const W: usize> {
     inline for f in Reflect::fields_of::<T>() {
         pub f.name: [f.type; W],
     }
 }
 
-/// Growable tiled Array-of-Structures-of-Arrays (`W` must be a power of two, default 8).
+/// Growable Array-of-Structures-of-Arrays packing `T` into power-of-two `W`-lane tiles aligned to >=64 bytes.
+///
+/// Complexity: `push` is amortized O(1); `pop`, `swap_remove`, `get`, `set`, and tile borrows are O(1).
+///
+/// ```superc
+/// # import std::collections::soa as *;
+/// # @derive(Copy) struct Vec2 { x: f32, y: f32 }
+/// # fn main() i32 {
+/// let mut a = AoSoA::<Vec2, 4>::new();
+/// a.push(Vec2 { x: 5.0, y: 6.0 });
+/// assert(a.len() == 1 && a.tile_width() == 4);
+/// assert(a.get(0).y == 6.0);
+/// # return 0;
+/// # }
+/// ```
 pub struct AoSoA<T, const W: usize = 8, A: Allocator = Global> {
     @owned
     tiles: *mut AoSoATile<T, W>,
@@ -148,19 +164,21 @@ pub struct AoSoA<T, const W: usize = 8, A: Allocator = Global> {
     tile_cap: usize,
 }
 
+// Safety: `SoASlice` only exposes shared immutable references to `T`'s fields.
 unsafe extend<'a, T: Sync> SoASlice<'a, T> as Send {}
 unsafe extend<'a, T: Sync> SoASlice<'a, T> as Sync {}
 
+// Safety: `SoASliceMut` has unique access to its columns and transfers/shares `T` fields safely.
 unsafe extend<'a, T: Send> SoASliceMut<'a, T> as Send {}
 unsafe extend<'a, T: Sync> SoASliceMut<'a, T> as Sync {}
 
+// Safety: `SoA` owns its slab, all live column elements, and allocator exclusively.
 unsafe extend<T: Send, A: Allocator + Send> SoA<T, A> as Send {}
 unsafe extend<T: Sync, A: Allocator + Sync> SoA<T, A> as Sync {}
 
+// Safety: `AoSoA` owns its tile buffer, all live lanes, and allocator exclusively.
 unsafe extend<T: Send, const W: usize, A: Allocator + Send> AoSoA<T, W, A> as Send {}
 unsafe extend<T: Sync, const W: usize, A: Allocator + Sync> AoSoA<T, W, A> as Sync {}
-
-// --- Low-level column helpers (inlined away per monomorphized field type) ---
 
 @always_inline
 const fn soa_align_up_checked(x: usize, align: usize) usize {
@@ -374,57 +392,57 @@ unsafe const fn tile_free_range<T, const W: usize>(tiles: *mut AoSoATile<T, W>, 
     }
 }
 
-// --- Compiler-internal projection helpers (used by lowered `s.x` and bounds checks) ---
-
-/// Projects one read-only column slice from a mutable column pointer, tying the borrow to that field.
+/// Compiler projection hook: borrow an immutable column slice from a [`SoA`] column pointer.
 @always_inline
 pub const fn _soa_col_slice<'a, F>(col: &'a *mut F, len: usize) Slice<'a, F> {
     return unsafe Slice::<F> { ptr: *col, len: len };
 }
 
-/// Projects one mutable column slice from a mutable column pointer, tying the exclusive borrow to that field.
+/// Compiler projection hook: borrow a mutable column slice from a [`SoA`] column pointer.
 @always_inline
 pub const fn _soa_col_slice_mut<'a, F>(col: &'a mut *mut F, len: usize) SliceMut<'a, F> {
     return unsafe SliceMut::<F> { ptr: *col, len: len };
 }
 
-/// Projects one read-only column slice from a const column pointer, tying the borrow to that field.
+/// Compiler projection hook: borrow an immutable column slice from a const column pointer.
 @always_inline
 pub const fn _soa_const_col_slice<'a, F>(col: &'a *const F, len: usize) Slice<'a, F> {
     return unsafe Slice::<F> { ptr: *col, len: len };
 }
 
-/// Projects one read-only column slice from a by-value `SoASlice`, preserving its `'a` lifetime.
+/// Compiler projection hook: project an immutable field slice out of [`SoASlice`].
 @always_inline
 pub const fn _soa_slice_col<'a, T, F>(_s: SoASlice<'a, T>, p: *const F, len: usize) Slice<'a, F> {
     return unsafe Slice::<F> { ptr: p, len: len };
 }
 
-/// Projects one read-only column slice from a by-value `SoASliceMut`, preserving its `'a` lifetime.
+/// Compiler projection hook: project an immutable field slice out of [`SoASliceMut`].
 @always_inline
 pub const fn _soa_slice_mut_col<'a, T, F>(_s: SoASliceMut<'a, T>, p: *mut F, len: usize) Slice<'a, F> {
     return unsafe Slice::<F> { ptr: p, len: len };
 }
 
-/// Projects one mutable column slice from a by-value `SoASliceMut`, preserving its `'a` lifetime.
+/// Compiler projection hook: project a mutable field slice out of [`SoASliceMut`].
 @always_inline
 pub const fn _soa_slice_col_mut<'a, T, F>(_s: SoASliceMut<'a, T>, p: *mut F, len: usize) SliceMut<'a, F> {
     return unsafe SliceMut::<F> { ptr: p, len: len };
 }
 
-/// Borrows one tile from an `AoSoA` tile pointer array, tying the lifetime to `tiles`.
+/// Compiler projection hook: borrow tile `idx` immutably from an [`AoSoA`] tile buffer.
 @always_inline
 pub const fn _aosoa_tile_ref<'a, Tile>(tiles: &'a *mut Tile, idx: usize) &'a Tile {
     return unsafe &(*tiles)[idx];
 }
 
-/// Mutably borrows one tile from an `AoSoA` tile pointer array, tying the lifetime to `tiles`.
+/// Compiler projection hook: borrow tile `idx` mutably from an [`AoSoA`] tile buffer.
 @always_inline
 pub const fn _aosoa_tile_mut<'a, Tile>(tiles: &'a mut *mut Tile, idx: usize) &'a mut Tile {
     return unsafe &mut (*tiles)[idx];
 }
 
-/// Bounds check for lowered SoA indexing.
+/// Compiler bounds-check hook for [`SoA`] element indexing.
+///
+/// Panics: `index >= len`.
 @always_inline
 pub const fn _soa_check_bounds(index: usize, len: usize) {
     if unlikely(index >= len) {
@@ -432,7 +450,9 @@ pub const fn _soa_check_bounds(index: usize, len: usize) {
     }
 }
 
-/// Bounds check for lowered AoSoA indexing.
+/// Compiler bounds-check hook for [`AoSoA`] element indexing.
+///
+/// Panics: `index >= len`.
 @always_inline
 pub const fn _aosoa_check_bounds(index: usize, len: usize) {
     if unlikely(index >= len) {
@@ -440,20 +460,18 @@ pub const fn _aosoa_check_bounds(index: usize, len: usize) {
     }
 }
 
-// --- SoAArray<T, const N: usize> ---
-
 extend<T, const N: usize> SoAArray<T, N> {
-    /// Number of elements (`N`).
+    /// Return the fixed compile-time element count `N`.
     pub const fn len(self: &SoAArray<T, N>) usize {
         return N;
     }
 
-    /// True when `N == 0`.
+    /// Return `true` when `N == 0`.
     pub const fn is_empty(self: &SoAArray<T, N>) bool {
         return N == 0;
     }
 
-    /// Builds a `SoAArray` by transposing an AoS array `[T; N]` into parallel field arrays.
+    /// Transpose an array of structs `[T; N]` into an inline [`SoAArray`].
     pub const fn from_array(items: [T; N]) SoAArray<T, N> {
         let mut out = Uninit::<SoAArray<T, N>> { none: 0 };
         let src = Uninit::<[T; N]> { value: items };
@@ -470,7 +488,9 @@ extend<T, const N: usize> SoAArray<T, N> {
         return unsafe out.value;
     }
 
-    /// Swaps elements at indices `a` and `b`. Panics when either index is `>= N`.
+    /// Swap every field column between indices `a` and `b`.
+    ///
+    /// Panics: `a >= N` or `b >= N`.
     pub const fn swap(self: &mut SoAArray<T, N>, a: usize, b: usize) {
         if a >= N || b >= N {
             panic("SoAArray::swap: index out of bounds");
@@ -489,7 +509,9 @@ extend<T, const N: usize> SoAArray<T, N> {
         }
     }
 
-    /// Replaces element at `index` with `value`, freeing the old element. Panics when `index >= N`.
+    /// Replace the element at `index` with `value`, dropping the previous fields.
+    ///
+    /// Panics: `index >= N`.
     pub const fn set(self: &mut SoAArray<T, N>, index: usize, value: T) {
         if index >= N {
             panic("SoAArray::set: index out of bounds");
@@ -510,7 +532,7 @@ extend<T, const N: usize> SoAArray<T, N> {
         }
     }
 
-    /// Borrows all `N` elements as a read-only `SoASlice<T>`.
+    /// Borrow all columns as an immutable [`SoASlice`].
     pub const fn as_slice(self: &SoAArray<T, N>) SoASlice<T> {
         let mut cols = Uninit::<SoAConstPtrs<T>> { none: 0 };
         let cp = ((&mut cols.value) as *mut SoAConstPtrs<T>) as *mut *const u8;
@@ -520,7 +542,7 @@ extend<T, const N: usize> SoAArray<T, N> {
         return SoASlice::<T> { cols: unsafe cols.value, len: N };
     }
 
-    /// Borrows all `N` elements as a writable `SoASliceMut<T>`.
+    /// Borrow all columns as a mutable [`SoASliceMut`].
     pub const fn as_mut_slice(self: &mut SoAArray<T, N>) SoASliceMut<T> {
         let mut cols = Uninit::<SoAPtrs<T>> { none: 0 };
         let cp = ((&mut cols.value) as *mut SoAPtrs<T>) as *mut *mut u8;
@@ -530,12 +552,16 @@ extend<T, const N: usize> SoAArray<T, N> {
         return SoASliceMut::<T> { cols: unsafe cols.value, len: N };
     }
 
-    /// Read-only sub-view over `r`. Panics when `r.start > r.end` or `r.end > N`.
+    /// Borrow subrange `r` across all columns as an immutable [`SoASlice`].
+    ///
+    /// Panics: `r.start > r.end` or `r.end > N`.
     pub const fn index_range(self: &SoAArray<T, N>, r: Range<usize>) SoASlice<T> {
         return self.as_slice().index_range(r);
     }
 
-    /// Writable sub-view over `r`. Panics when `r.start > r.end` or `r.end > N`.
+    /// Borrow subrange `r` across all columns as a mutable [`SoASliceMut`].
+    ///
+    /// Panics: `r.start > r.end` or `r.end > N`.
     pub const fn index_range_mut(self: &mut SoAArray<T, N>, r: Range<usize>) SoASliceMut<T> {
         if r.start > r.end || r.end > N {
             panic("SoAArray: range out of bounds");
@@ -556,7 +582,9 @@ extend<T, const N: usize> SoAArray<T, N> {
 }
 
 extend<T: Copy, const N: usize> SoAArray<T, N> {
-    /// Gathers a copy of element `index`. Panics when `index >= N`.
+    /// Gather a copy of the struct at `index` from each column.
+    ///
+    /// Panics: `index >= N`.
     pub const fn get(self: &SoAArray<T, N>, index: usize) T {
         if index >= N {
             panic("SoAArray::get: index out of bounds");
@@ -592,20 +620,20 @@ extend<T: Default, const N: usize> SoAArray<T, N> as Default {
     }
 }
 
-// --- SoASlice<'a, T> ---
-
 extend<'a, T> SoASlice<'a, T> {
-    /// Number of elements in the view.
+    /// Return the number of elements in the slice.
     pub const fn len(self: &SoASlice<'a, T>) usize {
         return self.len;
     }
 
-    /// True when the view has no elements.
+    /// Return `true` when the slice has zero elements.
     pub const fn is_empty(self: &SoASlice<'a, T>) bool {
         return self.len == 0;
     }
 
-    /// Read-only sub-view over `r`. Panics when `r.start > r.end` or `r.end > len`.
+    /// Return an immutable sub-slice covering range `r`.
+    ///
+    /// Panics: `r.start > r.end` or `r.end > self.len()`.
     pub const fn index_range(self: &SoASlice<'a, T>, r: Range<usize>) SoASlice<'a, T> {
         if r.start > r.end || r.end > self.len {
             panic("SoASlice: range out of bounds");
@@ -622,7 +650,9 @@ extend<'a, T> SoASlice<'a, T> {
 }
 
 extend<'a, T: Copy> SoASlice<'a, T> {
-    /// Gathers a copy of element `index`. Panics when `index >= len`.
+    /// Gather a copy of the struct at `index` from each column.
+    ///
+    /// Panics: `index >= self.len()`.
     pub const fn get(self: &SoASlice<'a, T>, index: usize) T {
         if index >= self.len {
             panic("SoASlice::get: index out of bounds");
@@ -636,25 +666,25 @@ extend<'a, T: Copy> SoASlice<'a, T> {
     }
 }
 
-// --- SoASliceMut<'a, T> ---
-
 extend<'a, T> SoASliceMut<'a, T> {
-    /// Number of elements in the view.
+    /// Return the number of elements in the mutable slice.
     pub const fn len(self: &SoASliceMut<'a, T>) usize {
         return self.len;
     }
 
-    /// True when the view has no elements.
+    /// Return `true` when the mutable slice has zero elements.
     pub const fn is_empty(self: &SoASliceMut<'a, T>) bool {
         return self.len == 0;
     }
 
-    /// Borrows this writable view as a read-only `SoASlice<T>`.
+    /// Reborrow all columns as an immutable [`SoASlice`].
     pub const fn as_slice(self: &SoASliceMut<'a, T>) SoASlice<T> {
         return SoASlice::<T> { cols: unsafe copy_ptrs_to_const(&self.cols), len: self.len };
     }
 
-    /// Replaces element at `index` with `value`, freeing the old element. Panics when `index >= len`.
+    /// Replace the element at `index` with `value`, dropping the previous value.
+    ///
+    /// Panics: `index >= self.len()`.
     pub const fn set(self: &mut SoASliceMut<'a, T>, index: usize, value: T) {
         if index >= self.len {
             panic("SoASliceMut::set: index out of bounds");
@@ -671,7 +701,9 @@ extend<'a, T> SoASliceMut<'a, T> {
         }
     }
 
-    /// Swaps elements at indices `a` and `b`. Panics when either index is `>= len`.
+    /// Swap every column entry at indices `a` and `b`.
+    ///
+    /// Panics: `a >= self.len()` or `b >= self.len()`.
     pub const fn swap(self: &mut SoASliceMut<'a, T>, a: usize, b: usize) {
         if a >= self.len || b >= self.len {
             panic("SoASliceMut::swap: index out of bounds");
@@ -686,12 +718,16 @@ extend<'a, T> SoASliceMut<'a, T> {
         }
     }
 
-    /// Read-only sub-view over `r`. Panics when `r.start > r.end` or `r.end > len`.
+    /// Return an immutable sub-slice covering range `r`.
+    ///
+    /// Panics: `r.start > r.end` or `r.end > self.len()`.
     pub const fn index_range(self: &SoASliceMut<'a, T>, r: Range<usize>) SoASlice<T> {
         return self.as_slice().index_range(r);
     }
 
-    /// Writable sub-view over `r`. Panics when `r.start > r.end` or `r.end > len`.
+    /// Return a mutable sub-slice covering range `r`.
+    ///
+    /// Panics: `r.start > r.end` or `r.end > self.len()`.
     pub const fn index_range_mut(self: &mut SoASliceMut<'a, T>, r: Range<usize>) SoASliceMut<T> {
         if r.start > r.end || r.end > self.len {
             panic("SoASliceMut: range out of bounds");
@@ -701,16 +737,16 @@ extend<'a, T> SoASliceMut<'a, T> {
 }
 
 extend<'a, T: Copy> SoASliceMut<'a, T> {
-    /// Gathers a copy of element `index`. Panics when `index >= len`.
+    /// Gather a copy of the struct at `index` from each column.
+    ///
+    /// Panics: `index >= self.len()`.
     pub const fn get(self: &SoASliceMut<'a, T>, index: usize) T {
         return self.as_slice().get(index);
     }
 }
 
-// --- SoA<T, A: Allocator = Global> ---
-
 extend<T, A: Allocator> SoA<T, A> {
-    /// Empty SoA backed by an explicit allocator value (no allocation until elements are pushed).
+    /// Create an empty [`SoA`] backed by allocator `alloc` without allocating.
     pub const fn new_in(alloc: A) SoA<T, A> {
         let mut cols = Uninit::<SoAPtrs<T>> { none: 0 };
         let dst = ((&mut cols.value) as *mut SoAPtrs<T>) as *mut *mut u8;
@@ -730,7 +766,9 @@ extend<T, A: Allocator> SoA<T, A> {
         return SoA::<T, A> { cols: cols.value, slab: SoASlab::<A>::empty(alloc), len: 0, cap: init_cap };
     }
 
-    /// Pre-allocates one contiguous 64-byte-column-aligned slab for `cap` elements.
+    /// Create an empty [`SoA`] with a single column slab sized for `cap` elements.
+    ///
+    /// Panics: slab byte size overflows `isize::MAX`.
     pub const fn with_capacity_in(alloc: A, cap: usize) SoA<T, A> {
         let mut s = SoA::<T, A>::new_in(alloc);
         if cap > 0 && sizeof(T) != 0 {
@@ -739,22 +777,24 @@ extend<T, A: Allocator> SoA<T, A> {
         return s;
     }
 
-    /// Number of stored elements.
+    /// Return the number of live elements.
     pub const fn len(self: &SoA<T, A>) usize {
         return self.len;
     }
 
-    /// Elements the current slab can hold without reallocating.
+    /// Return the allocated element capacity without reallocating.
     pub const fn capacity(self: &SoA<T, A>) usize {
         return self.cap;
     }
 
-    /// True when no element is stored.
+    /// Return `true` when no elements are stored.
     pub const fn is_empty(self: &SoA<T, A>) bool {
         return self.len == 0;
     }
 
-    /// Ensures room for at least `additional` more elements, growing geometrically.
+    /// Reserve capacity for at least `additional` more elements, growing geometrically.
+    ///
+    /// Panics: new capacity overflows `usize` or slab byte limits.
     pub const fn reserve(self: &mut SoA<T, A>, additional: usize) {
         if sizeof(T) == 0 {
             if additional > ~(0 as usize) - self.len {
@@ -767,7 +807,9 @@ extend<T, A: Allocator> SoA<T, A> {
         }
     }
 
-    /// Ensures room for at least `additional` more elements without doubling slack.
+    /// Reserve exact capacity for `self.len() + additional` elements without over-allocating.
+    ///
+    /// Panics: new capacity overflows `isize::MAX` or slab byte limits.
     pub const fn reserve_exact(self: &mut SoA<T, A>, additional: usize) {
         if sizeof(T) == 0 || additional <= self.cap - self.len {
             self.reserve(additional);
@@ -798,8 +840,6 @@ extend<T, A: Allocator> SoA<T, A> {
         self.grow_to(new_cap);
     }
 
-    // Allocates one contiguous slab for `new_cap` elements with every non-ZST column aligned to
-    // `max(64, alignof(field))`, relocates live elements column-by-column, and frees the old slab.
     const fn grow_to(self: &mut SoA<T, A>, new_cap: usize) {
         let mut total: usize = 0;
         let mut slab_align: usize = SOA_COL_ALIGN;
@@ -829,7 +869,6 @@ extend<T, A: Allocator> SoA<T, A> {
         self.cap = new_cap;
     }
 
-    // Reads element `index` bitwise without modifying `len` (caller owns the resulting bits).
     @always_inline
     unsafe const fn read_unchecked(self: &SoA<T, A>, index: usize) T {
         let cols_raw = ((&self.cols) as *const SoAPtrs<T>) as *const *const u8;
@@ -840,7 +879,6 @@ extend<T, A: Allocator> SoA<T, A> {
         return out.value;
     }
 
-    // Writes `value` into `index` bitwise without freeing any previous value at `index`.
     @always_inline
     unsafe const fn write_unchecked(self: &mut SoA<T, A>, index: usize, value: T) {
         let cols_raw = ((&self.cols) as *const SoAPtrs<T>) as *const *mut u8;
@@ -850,7 +888,10 @@ extend<T, A: Allocator> SoA<T, A> {
         }
     }
 
-    /// Appends `value`, scattering each field into its column; amortized O(1).
+    /// Scatter `value`'s fields onto the back of each column.
+    ///
+    /// Panics: growth overflows slab byte limits.
+    /// Complexity: amortized O(1).
     pub const fn push(self: &mut SoA<T, A>, value: T) {
         let n = self.len;
         if unlikely(n == self.cap) {
@@ -860,7 +901,9 @@ extend<T, A: Allocator> SoA<T, A> {
         self.len = n + 1;
     }
 
-    /// Removes and returns the last element, or `None` when empty.
+    /// Remove and return the last element, or `None` if empty.
+    ///
+    /// Complexity: O(1).
     pub const fn pop(self: &mut SoA<T, A>) Option<T> {
         if self.len == 0 {
             return None;
@@ -869,7 +912,9 @@ extend<T, A: Allocator> SoA<T, A> {
         return Some(unsafe self.read_unchecked(self.len));
     }
 
-    /// Removes and returns element `index`, moving the last element into its slot; O(1).
+    /// Remove and return the element at `index`, moving the last element into its slot, or `None` if out of bounds.
+    ///
+    /// Complexity: O(1).
     pub const fn swap_remove(self: &mut SoA<T, A>, index: usize) Option<T> {
         if index >= self.len {
             return None;
@@ -887,7 +932,9 @@ extend<T, A: Allocator> SoA<T, A> {
         return Some(removed);
     }
 
-    /// Swaps elements at indices `a` and `b`. Panics when either index is `>= len`.
+    /// Swap every field column between indices `a` and `b`.
+    ///
+    /// Panics: `a >= self.len()` or `b >= self.len()`.
     pub const fn swap(self: &mut SoA<T, A>, a: usize, b: usize) {
         if a >= self.len || b >= self.len {
             panic("SoA::swap: index out of bounds");
@@ -902,7 +949,9 @@ extend<T, A: Allocator> SoA<T, A> {
         }
     }
 
-    /// Replaces element at `index` with `value`, freeing the old element. Panics when `index >= len`.
+    /// Replace the element at `index` with `value`, dropping the previous value.
+    ///
+    /// Panics: `index >= self.len()`.
     pub const fn set(self: &mut SoA<T, A>, index: usize, value: T) {
         if index >= self.len {
             panic("SoA::set: index out of bounds");
@@ -911,7 +960,7 @@ extend<T, A: Allocator> SoA<T, A> {
         unsafe self.write_unchecked(index, value);
     }
 
-    /// Frees every live element; keeps the allocated slab for reuse.
+    /// Drop all live elements across every column, retaining the allocated slab.
     pub const fn clear(self: &mut SoA<T, A>) {
         let n = self.len;
         self.len = 0;
@@ -925,7 +974,7 @@ extend<T, A: Allocator> SoA<T, A> {
         }
     }
 
-    /// Shortens to `new_len` elements, freeing the dropped tail.
+    /// Drop elements from `new_len` to the end; no-op when `new_len >= self.len()`.
     pub const fn truncate(self: &mut SoA<T, A>, new_len: usize) {
         let n = self.len;
         if new_len >= n {
@@ -939,22 +988,26 @@ extend<T, A: Allocator> SoA<T, A> {
         }
     }
 
-    /// Borrows all elements as a read-only `SoASlice<T>`.
+    /// Borrow all live elements as an immutable [`SoASlice`].
     pub const fn as_slice(self: &SoA<T, A>) SoASlice<T> {
         return SoASlice::<T> { cols: unsafe copy_ptrs_to_const(&self.cols), len: self.len };
     }
 
-    /// Borrows all elements as a writable `SoASliceMut<T>`.
+    /// Borrow all live elements as a mutable [`SoASliceMut`].
     pub const fn as_mut_slice(self: &mut SoA<T, A>) SoASliceMut<T> {
         return SoASliceMut::<T> { cols: unsafe copy_ptrs_to_mut(&self.cols), len: self.len };
     }
 
-    /// Read-only sub-view over `r`. Panics when `r.start > r.end` or `r.end > len`.
+    /// Borrow subrange `r` as an immutable [`SoASlice`].
+    ///
+    /// Panics: `r.start > r.end` or `r.end > self.len()`.
     pub const fn index_range(self: &SoA<T, A>, r: Range<usize>) SoASlice<T> {
         return self.as_slice().index_range(r);
     }
 
-    /// Writable sub-view over `r`. Panics when `r.start > r.end` or `r.end > len`.
+    /// Borrow subrange `r` as a mutable [`SoASliceMut`].
+    ///
+    /// Panics: `r.start > r.end` or `r.end > self.len()`.
     pub const fn index_range_mut(self: &mut SoA<T, A>, r: Range<usize>) SoASliceMut<T> {
         if r.start > r.end || r.end > self.len {
             panic("SoA: range out of bounds");
@@ -964,19 +1017,23 @@ extend<T, A: Allocator> SoA<T, A> {
 }
 
 extend<T, A: Allocator + Default> SoA<T, A> {
-    /// Empty SoA using a default-constructed allocator.
+    /// Create an empty [`SoA`] using the default allocator.
     pub const fn new() SoA<T, A> {
         return SoA::<T, A>::new_in(A::default());
     }
 
-    /// Pre-allocates room for `cap` elements using a default-constructed allocator.
+    /// Create an empty [`SoA`] with a slab sized for `cap` elements using the default allocator.
+    ///
+    /// Panics: slab byte size overflows `isize::MAX`.
     pub const fn with_capacity(cap: usize) SoA<T, A> {
         return SoA::<T, A>::with_capacity_in(A::default(), cap);
     }
 }
 
 extend<T: Copy, A: Allocator> SoA<T, A> {
-    /// Gathers a copy of element `index`. Panics when `index >= len`.
+    /// Gather a copy of the struct at `index` from each column.
+    ///
+    /// Panics: `index >= self.len()`.
     pub const fn get(self: &SoA<T, A>, index: usize) T {
         if index >= self.len {
             panic("SoA::get: index out of bounds");
@@ -1015,8 +1072,6 @@ extend<T: Clone, A: Allocator> SoA<T, A> as Clone {
     }
 }
 
-// --- AoSoA<T, const W: usize = 8, A: Allocator = Global> ---
-
 extend<T, const W: usize, A: Allocator> AoSoA<T, W, A> {
     @always_inline
     const fn tile_align() usize
@@ -1039,7 +1094,9 @@ extend<T, const W: usize, A: Allocator> AoSoA<T, W, A> {
         return sizeof(AoSoATile<T, W>);
     }
 
-    /// Empty AoSoA backed by an explicit allocator value (`W` must be a power of two).
+    /// Create an empty [`AoSoA`] backed by allocator `alloc` without allocating.
+    ///
+    /// Note: requires `W` to be a non-zero power of two at compile time.
     pub const fn new_in(alloc: A) AoSoA<T, W, A> {
         static_assert(W > 0 && (W & W - 1) == 0, "AoSoA: tile width W must be a power of two");
         if AoSoA::<T, W, A>::tile_stride() == 0 {
@@ -1053,7 +1110,9 @@ extend<T, const W: usize, A: Allocator> AoSoA<T, W, A> {
         return AoSoA::<T, W, A> { tiles: null, slab: SoASlab::<A>::empty(alloc), len: 0, tile_cap: 0 };
     }
 
-    /// Pre-allocates enough tiles to hold at least `cap` elements.
+    /// Create an empty [`AoSoA`] preallocated for at least `cap` elements in `alloc`.
+    ///
+    /// Panics: required tile count overflows `isize::MAX / sizeof(AoSoATile<T, W>)`.
     pub const fn with_capacity_in(alloc: A, cap: usize) AoSoA<T, W, A> {
         let mut a = AoSoA::<T, W, A>::new_in(alloc);
         if cap > 0 && AoSoA::<T, W, A>::tile_stride() != 0 {
@@ -1067,22 +1126,22 @@ extend<T, const W: usize, A: Allocator> AoSoA<T, W, A> {
         return a;
     }
 
-    /// Number of stored elements.
+    /// Return the number of live elements across all tiles.
     pub const fn len(self: &AoSoA<T, W, A>) usize {
         return self.len;
     }
 
-    /// Number of elements that fit in currently allocated tiles (`tile_cap * W`).
+    /// Return the total element capacity of allocated tiles (`tile_cap * W`).
     pub const fn capacity(self: &AoSoA<T, W, A>) usize {
         return self.tile_cap * W;
     }
 
-    /// Tile lane width (`W`).
+    /// Return the compile-time lane width `W` of each tile.
     pub const fn tile_width(self: &AoSoA<T, W, A>) usize {
         return W;
     }
 
-    /// Total tiles holding at least one live element (including any partial tail tile).
+    /// Return the number of tiles containing at least one live element (`ceil(len / W)`).
     pub const fn tile_count(self: &AoSoA<T, W, A>) usize {
         if self.len == 0 {
             return 0;
@@ -1090,17 +1149,19 @@ extend<T, const W: usize, A: Allocator> AoSoA<T, W, A> {
         return (self.len - 1) / W + 1;
     }
 
-    /// Number of completely full tiles (`len / W`).
+    /// Return the number of completely populated tiles (`len / W`).
     pub const fn full_tile_count(self: &AoSoA<T, W, A>) usize {
         return self.len / W;
     }
 
-    /// True when no element is stored.
+    /// Return `true` when no elements are stored.
     pub const fn is_empty(self: &AoSoA<T, W, A>) bool {
         return self.len == 0;
     }
 
-    /// Ensures room for at least `additional` more elements, growing tile storage geometrically.
+    /// Reserve tile capacity for at least `additional` more elements, growing geometrically.
+    ///
+    /// Panics: required element or tile count overflows capacity limits.
     pub const fn reserve(self: &mut AoSoA<T, W, A>, additional: usize) {
         if AoSoA::<T, W, A>::tile_stride() == 0 {
             if additional > ~(0 as usize) - self.len {
@@ -1167,7 +1228,10 @@ extend<T, const W: usize, A: Allocator> AoSoA<T, W, A> {
         tile_write_lane(self.tiles, t, lane, value);
     }
 
-    /// Appends `value` into the next lane of the active tile; amortized O(1).
+    /// Append `value` into the next lane of the trailing tile, allocating more tiles as needed.
+    ///
+    /// Panics: growth overflows tile byte limits.
+    /// Complexity: amortized O(1).
     pub const fn push(self: &mut AoSoA<T, W, A>, value: T) {
         let n = self.len;
         if unlikely(n == self.tile_cap * W) {
@@ -1177,7 +1241,7 @@ extend<T, const W: usize, A: Allocator> AoSoA<T, W, A> {
         self.len = n + 1;
     }
 
-    /// Removes and returns the last element, or `None` when empty.
+    /// Remove and return the last element, or `None` if empty.
     pub const fn pop(self: &mut AoSoA<T, W, A>) Option<T> {
         if self.len == 0 {
             return None;
@@ -1186,7 +1250,7 @@ extend<T, const W: usize, A: Allocator> AoSoA<T, W, A> {
         return Some(unsafe self.read_unchecked(self.len));
     }
 
-    /// Removes and returns element `index`, moving the last element into its lane; O(1).
+    /// Remove and return the element at `index`, moving the last element into its lane, or `None` if out of bounds.
     pub const fn swap_remove(self: &mut AoSoA<T, W, A>, index: usize) Option<T> {
         if index >= self.len {
             return None;
@@ -1201,7 +1265,9 @@ extend<T, const W: usize, A: Allocator> AoSoA<T, W, A> {
         return Some(removed);
     }
 
-    /// Swaps elements at indices `a` and `b`. Panics when either index is `>= len`.
+    /// Swap the elements at indices `a` and `b`.
+    ///
+    /// Panics: `a >= self.len()` or `b >= self.len()`.
     pub const fn swap(self: &mut AoSoA<T, W, A>, a: usize, b: usize) {
         if a >= self.len || b >= self.len {
             panic("AoSoA::swap: index out of bounds");
@@ -1215,7 +1281,9 @@ extend<T, const W: usize, A: Allocator> AoSoA<T, W, A> {
         unsafe self.write_unchecked(b, va);
     }
 
-    /// Replaces element at `index` with `value`, freeing the old element. Panics when `index >= len`.
+    /// Replace the element at `index` with `value`, dropping the previous value.
+    ///
+    /// Panics: `index >= self.len()`.
     pub const fn set(self: &mut AoSoA<T, W, A>, index: usize, value: T) {
         if index >= self.len {
             panic("AoSoA::set: index out of bounds");
@@ -1224,7 +1292,7 @@ extend<T, const W: usize, A: Allocator> AoSoA<T, W, A> {
         unsafe self.write_unchecked(index, value);
     }
 
-    /// Frees every live element (`0..len`), leaving uninitialized tail lanes untouched; keeps tile memory.
+    /// Drop all live lanes across populated tiles, retaining allocated tile capacity.
     pub const fn clear(self: &mut AoSoA<T, W, A>) {
         let n = self.len;
         self.len = 0;
@@ -1241,7 +1309,7 @@ extend<T, const W: usize, A: Allocator> AoSoA<T, W, A> {
         }
     }
 
-    /// Shortens to `new_len` elements, freeing only live lanes in `new_len..len`.
+    /// Drop live lanes from `new_len` to the end; no-op when `new_len >= self.len()`.
     pub const fn truncate(self: &mut AoSoA<T, W, A>, new_len: usize) {
         let n = self.len;
         if new_len >= n {
@@ -1262,7 +1330,9 @@ extend<T, const W: usize, A: Allocator> AoSoA<T, W, A> {
         }
     }
 
-    /// Borrows full tile `tile_idx`. Panics when `tile_idx >= full_tile_count()`.
+    /// Borrow full tile `tile_idx` immutably.
+    ///
+    /// Panics: `tile_idx >= self.full_tile_count()` (partial tail tiles contain uninitialized lanes).
     pub const fn tile(self: &AoSoA<T, W, A>, tile_idx: usize) &AoSoATile<T, W> {
         if tile_idx >= self.len / W {
             panic("AoSoA::tile: tile index out of bounds (only full tiles can be borrowed as AoSoATile)");
@@ -1271,7 +1341,9 @@ extend<T, const W: usize, A: Allocator> AoSoA<T, W, A> {
         return unsafe &p[tile_idx];
     }
 
-    /// Mutably borrows full tile `tile_idx`. Panics when `tile_idx >= full_tile_count()`.
+    /// Borrow full tile `tile_idx` mutably.
+    ///
+    /// Panics: `tile_idx >= self.full_tile_count()` (partial tail tiles contain uninitialized lanes).
     pub const fn tile_mut(self: &mut AoSoA<T, W, A>, tile_idx: usize) &mut AoSoATile<T, W> {
         if tile_idx >= self.len / W {
             panic("AoSoA::tile_mut: tile index out of bounds (only full tiles can be borrowed as AoSoATile)");
@@ -1280,31 +1352,35 @@ extend<T, const W: usize, A: Allocator> AoSoA<T, W, A> {
         return unsafe &mut p[tile_idx];
     }
 
-    /// Read-only slice of all completely full tiles (`0..len / W`).
+    /// Borrow all completely populated tiles (`0..full_tile_count()`) as an immutable slice.
     pub const fn full_tiles(self: &AoSoA<T, W, A>) []AoSoATile<T, W> {
         return unsafe Slice::<AoSoATile<T, W>> { ptr: self.tiles, len: self.len / W };
     }
 
-    /// Writable slice of all completely full tiles (`0..len / W`).
+    /// Borrow all completely populated tiles (`0..full_tile_count()`) as a mutable slice.
     pub const fn full_tiles_mut(self: &mut AoSoA<T, W, A>) []mut AoSoATile<T, W> {
         return unsafe SliceMut::<AoSoATile<T, W>> { ptr: self.tiles, len: self.len / W };
     }
 }
 
 extend<T, const W: usize, A: Allocator + Default> AoSoA<T, W, A> {
-    /// Empty AoSoA using a default-constructed allocator (`W` must be a power of two).
+    /// Create an empty [`AoSoA`] using the default allocator.
     pub const fn new() AoSoA<T, W, A> {
         return AoSoA::<T, W, A>::new_in(A::default());
     }
 
-    /// Pre-allocates tiles for at least `cap` elements using a default-constructed allocator.
+    /// Create an empty [`AoSoA`] preallocated for at least `cap` elements using the default allocator.
+    ///
+    /// Panics: required tile count overflows `isize::MAX / sizeof(AoSoATile<T, W>)`.
     pub const fn with_capacity(cap: usize) AoSoA<T, W, A> {
         return AoSoA::<T, W, A>::with_capacity_in(A::default(), cap);
     }
 }
 
 extend<T: Copy, const W: usize, A: Allocator> AoSoA<T, W, A> {
-    /// Gathers a copy of element `index`. Panics when `index >= len`.
+    /// Gather a copy of the struct at `index` from its tile and lane.
+    ///
+    /// Panics: `index >= self.len()`.
     pub const fn get(self: &AoSoA<T, W, A>, index: usize) T {
         if index >= self.len {
             panic("AoSoA::get: index out of bounds");

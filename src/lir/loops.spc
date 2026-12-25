@@ -1,83 +1,8 @@
-// The loop transforms of an optimizing build, on innermost loops, by copying a loop's blocks.
-//
-// Full unrolling: a loop whose trip count the body's constants fix is peeled that many times, when the
-// copies' instructions that do not fold (`LoopOpt::residual`) fit the budget. Each copy of the loop's
-// blocks runs one iteration and continues into the next copy, the last one into the loop itself: any peel
-// count keeps the body's meaning, and the exact one leaves the loop unreachable. The optimizer's next walk
-// forwards each copy's parameters, folds its exit test, and the rebuild drops the loop (GCC's complete
-// peeling, LLVM's full unrolling).
-//
-// A loop qualifies when it holds no other loop, has a preheader and one back edge, no value it defines is
-// used outside it (each one leaves through an edge's arguments), it holds no inline assembly (whose labels
-// a copy would repeat), and its header or latch ends in a branch on an integer comparison of a constant
-// with a header parameter, or that parameter plus or minus a constant, the parameter starting at a
-// constant and stepping by that addition. Its iterations then follow by the evaluator's own arithmetic.
-//
-// Final values (LLVM's IndVarSimplify exit values over SCEV's chains of recurrences, GCC's final value
-// replacement): a loop whose instructions have no effect and cannot trap, which leaves only by a branch on
-// a comparison of a counter (a header parameter stepping by a constant) plus an invariant with a bound it
-// does not define, goes when each value it leaves with is a polynomial of the iteration. The facts of
-// each value (`Poly`) follow its operations: a constant or invariant is of degree 0; a header parameter
-// that steps by itself plus a polynomial that does not read it (`lin`) is one degree above that polynomial,
-// resolved in rounds, so a chain of accumulators of any order resolves; sums, differences and products add
-// or take the larger degree; a conversion keeps the bits it keeps (an extension keeps the polynomial when
-// the interval of its integer values fits); an exact right shift divides it; a select whose condition the
-// intervals decide (the counter's run from its start to the bound) takes that side, one on an invariant
-// condition either. A header parameter that steps by an `xor` with an invariant alternates between two
-// values, and so does any value of such ones and invariants: it leaves with its value on the iteration
-// the trip count's parity gives. A loop that runs while a value is not 0, the value losing its lowest set
-// bit per iteration (`x &= x - 1`) or shifting right by 1, counts its iterations by `popcnt` or the bit
-// length (`clz`): LLVM's loop idiom recognition of bit counts. A block that replaces the loop computes the values the loop's instructions take on
-// iterations 0 to the degree (copies of them, so any combination of these operations works), takes their
-// differences (the polynomial's coefficients in the binomial basis), and sums each coefficient times the
-// binomial of the trip count, its factorial's twos shifted out (`lshr.exact`) in a type twice as wide and
-// its odd part multiplied out by its inverse: exact modulo the value's bits. The trip count, from the
-// start, the step and the bound, is 0 when the start is past the bound; a bound that would let the
-// counter wrap past it takes a guard that runs the loop instead. A loop around one that went is innermost
-// in the next round, and its own analysis reads the block's arithmetic: nested sums go too.
-//
-// Vectorization (LLVM's LoopVectorize, GCC's tree-vectorize, for the simplest of their loops): a loop of
-// a header that tests `i <u n` (or `i <s n` from a constant of at least 0) and one block that steps `i`
-// by 1, whose other values are loads and stores of `base[i]` (each `base` the loop does not define), loads
-// of one place the loop's stores keep apart from (their alias classes; the copy loads it once before
-// its iterations, which run only when the body would),
-// lane-wise arithmetic of them and of values defined before the loop, and reductions (a header parameter
-// the block only combines with one such value by an integer `add`, `and`, `or` or `xor`, or a float
-// `fadd` when the build allows reassociation) gets a copy that runs 16 bytes of lanes at a time,
-// `vector` copies of them interleaved (fewer when the reductions' lanes would take more than
-// `Package.vec_accs` registers), while at least that many iterations are left; the loop runs the rest. A
-// guard before the copy tests the count by a branch of its own, then checks, in a block that branch
-// alone enters, that each stored range overlaps no other range the loop reads or writes through
-// another base (same base, same element: an update in place). A loop of up
-// to ILV_SIZE instructions that does not vectorize (a 64-bit product, a lane of 8 bytes on a 16-byte
-// vector's terms) runs `vector` scalar copies of its body the same way (LLVM's interleaving at a vector
-// factor of 1): each instruction's copies together, so their loads and stores pair (`ldp`, `stp`). Its
-// counter may be narrower than a pointer or count down to 0 (`r *= b` while `e != 0`), each copy reads its
-// own counter value, and a reduction may combine a value from before the loop.
-//
-// Beyond that shape: a load through every 2nd or 4th element unzips its vectors (`vunzip`); a group of
-// stores that writes every element of such a step zips its vectors and stores them whole (`vziplo`,
-// `vziphi`: `store_groups`); a header parameter that a select of a lane value and itself on their
-// comparison updates is a min or max reduction (`minmax`); the counter truncated is a lane value (a splat
-// plus each lane's iteration); a body with one branch whose sides meet again runs both as selects
-// (`linearize`). Where the target converts vectors and shifts their lanes in registers (`Package.vops`),
-// a plan mixes lane widths up to a factor of two (narrower vectors fill half a register), converts and
-// shifts. `SC_VEC_REPORT=1` prints why each loop that stays scalar does (a debugging aid).
-//
-// Lane counts (`count_lanes`): a counted loop that adds the count of the set lanes of lane masks to an
-// integer (`c += mask.count()`, a `reduce_add` of the masks negated) adds the masks to lane accumulators
-// in an inner loop that runs at most as many iterations as a lane counts (255 for bytes); a block between
-// its runs adds the accumulators' lanes to the integer by a widening sum. The vectorizer keeps a scalar
-// loop's count of flags the same way (`c += (x == v) as T`, `if x == v { c += 1 }`: `count_bytes`,
-// `cond_count`): the accumulators are vectors of the flags' masks' lanes, the guard bounds the vector
-// iterations of one entry, and the vector loop's exit adds the lanes to the sum (`lanes_sum`) and enters
-// the guard again after a full run.
-//
-// Rotation (LLVM's LoopRotate, GCC's loop header copying): a loop whose header only tests whether to run
-// the body gets a copy of the header the latch enters instead, so each iteration ends in one conditional
-// branch back into the body rather than a jump to the test. The header stays as the test before the
-// first iteration. The values the header defines that the body uses enter the body as its parameters,
-// from the header and from the copy.
+// Innermost-loop transformation suite for LIR bodies: full/partial unrolling, loop rotation,
+// unswitching, multiversioning, fusion, 2D tiling, polynomial/bit-count final-value replacement,
+// auto-vectorization (with runtime alias checks, predication, and epilogue vectorization), and
+// induction-variable rewrites (`pointer_counts`, `pointer_ivs`, `down_counts`, `wide_ivs`).
+// Transforms mutate `Body` in place; callers rebuild/renumber dead instructions and CFG afterwards.
 import lir::ir as *;
 import lir::eval as le;
 import lir::verify as lv;
@@ -86,138 +11,80 @@ import ast::ast as ast;
 import stdlib;
 import std::spec::arith as arith;
 
-/// A loop peels at most MAX_PEEL times.
 pub(package) const MAX_PEEL: u32 = 32;
-// `LoopOpt::residual` follows a chain of RESIDUAL_PASSES instructions of the counter.
 const RESIDUAL_PASSES: u32 = 4;
-// At most MAX_OUT of a loop's values are used outside it (`LoopOpt::close`).
 const MAX_OUT: usize = 32;
-// A vectorized loop interleaves at most MOD_COPIES vectors to cover a modulo address's lanes (`vcopies`).
 const MOD_COPIES: u32 = 8;
-// An early exit's aligned-block loads (`vblk`) read at most BLOCK_BYTES per vector iteration: a block that
-// never crosses a page (MEM_BLOCK).
 const BLOCK_BYTES: u32 = 64;
-// A loop versions on at most MAX_CHECKS bounds checks; a vectorized loop checks at most MAX_CHECKS pairs
-// of ranges.
 const MAX_CHECKS: usize = 8;
-// The most edges of a switch `linearize_switch` takes.
 const SWITCH_SIDES: usize = 8;
-// `LoopOpt::inv_expr` reads sums of invariants at most INV_DEPTH deep.
 const INV_DEPTH: u32 = 3;
-// The fewest bytes of a vector the vectorizer makes; it makes the target's widest (`LoopOpt.vbytes`).
 const VBYTES: u32 = 16;
-// The blocks of a chain unroll and jam takes before or after the inner loop (`jam_chain`).
 const JAM_CHAIN: u32 = 4;
-// The fewest lanes an iteration of an interleaved vector loop covers (lanes times copies) for one vector at a
-// time to run what it leaves, as LLVM's vectorizer chooses: past fewer, at most a few scalar iterations are left
-// (but where one masked iteration runs the rest, `masked_tail`).
 const EPI_LANES: u32 = 16;
-// `zero_lanes` follows at most ZERO_DEPTH operations.
 const ZERO_DEPTH: u32 = 4;
-// `LoopOpt::flag_bytes` follows at most FLAG_DEPTH operations.
 const FLAG_DEPTH: u32 = 4;
-// The fewest lanes of a vector loop that runs what it leaves as one masked iteration (`masked_tail`): with
-// fewer, the at most 3 scalar iterations it replaces cost less than its lane comparison, predicated accesses
-// and selects.
 const TAIL_LANES: u32 = 8;
-// The most instructions of a loop's body the vectorizer interleaves as scalars.
 const ILV_SIZE: u32 = 12;
-// `LoopOpt::guard_le` reads at most GUARD_UP blocks before a preheader, GUARD_AND conditions of each.
 const GUARD_UP: u32 = 4;
 const GUARD_AND: u32 = 16;
-// `min_of_len` reads minimums of lengths GUARD_MIN deep.
 const GUARD_MIN: u32 = 8;
-// `cold` follows at most COLD_HOPS blocks.
 const COLD_HOPS: u32 = 3;
-// Final values: loops of at most CF_SIZE instructions, values of degree at most CF_DEG.
 const CF_SIZE: u32 = 256;
 const CF_DEG: u32 = 8;
-// General multi-branch DAG if-conversion (`linearize_dag`): bounded body blocks and edges.
 const DAG_MAX: usize = 16;
 const DAG_EDGES: usize = 64;
 
-// Per-symbol `Vector` helper classification (`LoopOpt.vec_sym`) for `prove_nofull`.
 pub(package) const VSYM_NONE: u8 = 0;
 pub(package) const VSYM_GROW_FOR: u8 = 1;
 pub(package) const VSYM_RESERVE: u8 = 2;
 pub(package) const VSYM_WITH_CAP: u8 = 3;
 
-// No condition (`LoopOpt::minmax`).
 const NONE16: u16 = 0xFFFF;
-// Sentinel `vdr` entries for widening sums emitted as `O_VDOT(acc, x, splat(1))` or blocked
-// split-16 half-lane sums (`VDR_HALF16`: `u32 -> u64` accumulated in two `u32` vectors).
 const VDR_SUM_U: u32 = 0x80000000;
 const VDR_SUM_S: u32 = 0x80000001;
 const VDR_HALF16: u32 = 0x80000002;
 
-// How the copies of a partially unrolled loop keep a header parameter (`LoopOpt.ured`).
-const RED_NONE: u8 = 0; // each copy takes the value the copy before passes back
-const RED_ID: u8 = 1; // a reduction: an accumulator per copy, the others from the operation's identity
-const RED_SAME: u8 = 2; // a reduction of an idempotent operation: the others from the parameter's own start
+const RED_NONE: u8 = 0;
+const RED_ID: u8 = 1;
+const RED_SAME: u8 = 2;
 
-// What a vectorized loop's instruction is (`LoopOpt.vk`).
-const VK_STEP: u8 = 1; // the counter's step
-const VK_ADDR: u8 = 2; // `base + i * size + offset`
-const VK_LANE: u8 = 3; // a lane value: a load or arithmetic
+const VK_STEP: u8 = 1;
+const VK_ADDR: u8 = 2;
+const VK_LANE: u8 = 3;
 const VK_STORE: u8 = 4;
-const VK_RED: u8 = 5; // a reduction's update
-const VK_INV: u8 = 6; // a load of an address the loop does not define, which no store of it touches
-const VK_MASK: u8 = 7; // a comparison of lane values, or `and`/`or` of two: a select's condition
-const VK_GADDR: u8 = 8; // `base + lane value * size + offset`: a gathered load's or a scattered store's address
-const VK_RCMP: u8 = 9; // the comparison of a min or max reduction's select (`minmax`)
-// A counter narrower than a pointer extended to a pointer's width without wrapping in the loop: an index
-// of the addresses it alone feeds (`VK_ADDR`)
+const VK_RED: u8 = 5;
+const VK_INV: u8 = 6;
+const VK_MASK: u8 = 7;
+const VK_GADDR: u8 = 8;
+const VK_RCMP: u8 = 9;
 const VK_XIV: u8 = 10;
-// A part of an idiom (`idioms`) or of a widening sum (`widening`) that only it reads: its root computes it.
 const VK_IDI: u8 = 11;
-// A truncation of an absolute difference to its narrow lanes (`abs_diff`): a lane value, the root's vector.
 const VK_TLANE: u8 = 12;
-// The counter subtracted from a pointer-wide value from before the loop (`n - 1 - i`): an index of the
-// addresses it alone feeds (`VK_RADDR`).
 const VK_RIDX: u8 = 13;
-// `base + (k - i) * size + offset`: a vector access of the elements below, its lanes reversed (`vreverse`).
 const VK_RADDR: u8 = 14;
-// The counter (or its extension, `VK_XIV`) modulo a constant `K` (`i % K`, `i & (K - 1)`): an index of the
-// addresses it alone feeds (`VK_MADDR`).
 const VK_MIDX: u8 = 15;
-// `base + (i % K) * size + offset`: a vector access of consecutive elements, which wraps in no vector when
-// the copies' lanes divide `K` and the counter's start (`vmodk`); each element again `K` iterations on, in
-// order (`l[i % K] += x`).
 const VK_MADDR: u8 = 16;
-// A `T_PTR` load of an invariant address used as a `VK_ADDR` base, hoisted after overlap checks.
 const VK_INVP: u8 = 17;
-// A last-match carried select (`if c { acc = x }`): tracks `(val, pos)` vectors and picks the max-pos hit at exit.
 const VK_LM: u8 = 18;
-// An `O_ASSUME` instruction or pure instruction inside a loop body whose only uses feed `O_ASSUME`.
 const VK_ASSUME: u8 = 19;
-// A prefix scan update (`prefix_scan`): Hillis-Steele intra-vector scan combined with carried state.
 const VK_PSCAN: u8 = 20;
-// A modular-step induction variable (`mod_iv`): `rem = (rem == u - 1) ? 0 : rem + 1`, vectorized as
-// `t = rem_v + step; rem_v = umin(t, t - u_v)` under guard `step <= u <= UMAX - step && rem0 < u`.
 const VK_MOD: u8 = 21;
 
-// The idioms a plan computes at the narrow lanes (`LoopOpt.vid`): a saturating sum, an absolute difference
-// of zero-extended or of sign-extended lanes.
 const ID_SAT: u8 = 1;
 const ID_ABSD: u8 = 2;
 const ID_ABSDS: u8 = 3;
-// A checked sum or difference saturated on its overflow flag (`sat_ovf`): unsigned difference, signed sum,
-// signed difference (ID_SAT the unsigned sum).
 const ID_SATU_SUB: u8 = 4;
 const ID_SATS_ADD: u8 = 5;
 const ID_SATS_SUB: u8 = 6;
-// A product of two zero-extended or two sign-extended values (`mul_wide`): their narrow lanes' widening
-// product (`O_VMULW`), extended further when the extensions are more than twice as wide.
 const ID_MULW: u8 = 7;
 const ID_MULWS: u8 = 8;
 
-// The kinds of a scan's header values (`aligned_scan`): none, a lane value, a lane mask.
 const SK_NONE: u8 = 0;
 const SK_LANE: u8 = 1;
 const SK_MASK: u8 = 2;
-const SK_ADDR: u8 = 3; // `compress_loop`: an element's address through the counter
+const SK_ADDR: u8 = 3;
 
-/// The peeling's scratch, reused from body to body.
 pub(package) struct VecEvent {
     pub(package) loc: Loc,
     pub(package) lanes: u32,
@@ -225,110 +92,82 @@ pub(package) struct VecEvent {
     pub(package) kind: str<'static>,
 }
 
+/// Reusable loop-optimization state owned by `Opt` across bodies; caches loop analysis scratch,
+/// target vectorization knobs, and per-loop vectorization refusals/events.
 pub(package) struct LoopOpt {
-    owner: Vector<u32>, // per instruction, its block
-    powner: Vector<u32>, // per block parameter, its block
-    inl: Vector<bool>, // per block, whether it is in the loop at hand
-    lblocks: Vector<u32>, // the loop's blocks, in body order
-    imap: Vector<u32>, // per instruction of the loop, its value in the copy at hand
-    pmap: Vector<u32>, // per block parameter of the loop, the copy's
-    bmap: Vector<u32>, // per block of the loop, the copy's
+    owner: Vector<u32>,
+    powner: Vector<u32>,
+    inl: Vector<bool>,
+    lblocks: Vector<u32>,
+    imap: Vector<u32>,
+    pmap: Vector<u32>,
+    bmap: Vector<u32>,
     uses: Vector<Value>,
     edges: Vector<u32>,
     args: Vector<Value>,
-    lout: Vector<Value>, // the loop's values the blocks outside it use (`close`)
-    tgts: Vector<u32>, // the loop's exit targets
-    tmask: Vector<u32>, // per exit target, bitmask of `lout` values read by blocks it dominates
-    lbase: Vector<u32>, // per exit target, its landing block's first parameter for its `tmask` values (NONE: none)
-    tgt_of: Vector<u32>, // per block, the exit target that dominates its uses of `lout` (NONE: no use)
-    tused: Vector<bool>, // per block, whether it is an exit target `tgt_of` names
-    tblk: Vector<u32>, // the blocks `tgt_of` names a target for, in order
-    bmask: Vector<u32>, // per block in `tblk`, bitmask of `lout` values it reads
-    lmask: u32, // active exit target's `tmask` during `land_edges` and `relanded`
-    inl_at: Vector<u32>, // the blocks `shape` marked in `inl`
-    cand_buf: Vector<u32>, // scratch candidate loop headers populated by `candidates`
-    // Per header of a candidate loop, the blocks before the transforms (`xnb` of them) outside the loop that
-    // read its values: `xs[xs_at[h]..xs_at[h + 1]]` (`close_index`). Per candidate done since that changed
-    // the body (`close_step`): its header, its blocks a transform may have changed (`xb[..]`) and the blocks
-    // it made; `xcur` the first block the candidate at hand made, `xscan` the blocks `close_plan` reads.
+    lout: Vector<Value>,
+    tgts: Vector<u32>,
+    tmask: Vector<u32>,
+    lbase: Vector<u32>,
+    tgt_of: Vector<u32>,
+    tused: Vector<bool>,
+    tblk: Vector<u32>,
+    bmask: Vector<u32>,
+    lmask: u32,
+    inl_at: Vector<u32>,
+    cand_buf: Vector<u32>,
     xs_at: Vector<u32>,
     xs: Vector<u32>,
-    ps_at: Vector<u32>, // per block before the transforms, the blocks then with an edge into it: `ps[..]`
+    ps_at: Vector<u32>,
     ps: Vector<u32>,
     xnb: u32,
     xdone: Vector<(u32, u32, u32, u32, u32)>,
     xb: Vector<u32>,
-    xof: Vector<u32>, // per block before the transforms, the `xdone` entry whose `xb` holds it (NONE: none)
-    xchain: Vector<u32>, // per `xdone` entry, the enclosing `xdone` entry it shadowed in `xof` (NONE: none)
-    xloose: Vector<u32>, // the `xdone` entries of the candidates no transform changed
-    xseen: Vector<u32>, // per `xdone` entry, the last `close_scan` that took it (`xstamp`)
+    xof: Vector<u32>,
+    xchain: Vector<u32>,
+    xloose: Vector<u32>,
+    xseen: Vector<u32>,
     xstamp: u32,
     xcur: u32,
     xscan: Vector<u32>,
-    xdom: Vector<bool>, // per block, whether `close_index` reads its uses
-    xord: Vector<u32>, // per preorder number of the dominator tree, its block (`close_index`)
-    // Per block, the block of the body before the first transform whose dominators it has: itself, a
-    // copy's original, a landing block's target, a guard block's preheader.
+    xdom: Vector<bool>,
+    xord: Vector<u32>,
     proxy: Vector<u32>,
-    latch: u32, // the loop's block whose edge goes back to its header (`shape`)
-    ctr: Value, // the counted loop's counter, a header parameter (`trip`)
-    fixed: Vector<bool>, // per instruction, whether a copy computes it from constants (`residual`)
-    fixed_at: Vector<u32>, // the instructions `fixed` holds true for
-    // Bounds-check versioning (`checks`): the blocks whose branches the fast copy drops, the side each one
-    // keeps (0: its taken edge, 1: the other), and the guard's comparisons (`n <= len` each; for a check of
-    // `q << gsh + goff`, or `q << gsh + gbase` with `gbase` not VNONE, `n <= bound(len)`; of `q - gsub`,
-    // `n <= len + gsub`; of `q - gsubv` with `gsubv` not VNONE, `n <= len + gsubv` after the start test
-    // `gsubv <= q0`; of `q * gmul + c` with `gmul` not VNONE (`c` `gbase`, or `goff` where that is VNONE),
-    // `(n - 1) * gmul + c <u len` without a wrap: `checks`).
+    latch: u32,
+    ctr: Value,
+    fixed: Vector<bool>,
+    fixed_at: Vector<u32>,
     fixes: Vector<u32>,
     fside: Vector<u8>,
     gx: Vector<Value>,
     gy: Vector<Value>,
     gsh: Vector<u8>,
     goff: Vector<u64>,
-    // Per comparison, what the guard (not `clip`, whose bound limits each value) takes off `goff`: a
-    // counter stepping by `k` reaches at most `n - k` (`step_of`).
     gred: Vector<u64>,
     gbase: Vector<Value>,
-    // `checks` of a condition the loop does not compute: the condition, and whether it holds on the edge
-    // that does not fail (the guard requires that value).
     ginv: Vector<Value>,
     ginh: Vector<bool>,
     gsub: Vector<u64>,
     gsubv: Vector<Value>,
     gmul: Vector<Value>,
     gcond: u16,
-    // `checks` of a rotated loop (`rotated_test`): the counter's header parameter index the guard tests
-    // below `gn` at the start, NONE for another loop.
     grot: u32,
-    // `checks`: the bounds checks the fixes drop, one against the least of two lengths (`bound_min`'s
-    // select) counting as two.
     gchecks: u32,
-    // `checks` of an index its form bounds (`capped`): per length `cap_len` the bound, a value from before
-    // the loop (`cap_v`; VNONE: the constant `cap_k`) the index is at most, or below where `cap_x`. The
-    // guard tests `cap <u len` (`cap <=u len` for `cap_x`).
     cap_len: Vector<Value>,
     cap_v: Vector<Value>,
     cap_k: Vector<u64>,
     cap_x: Vector<bool>,
-    // `checks`: the exit test's bound and comparison, whether its in-loop side is the taken edge, whether
-    // every check is of the counter plus a constant or a value from before the loop (`q + c <u len`);
-    // `clip_ok` of that loop and its latch.
     gn: Value,
     gcmp: u16,
     gin: bool,
     gplain: bool,
     gclip: bool,
     gu: u32,
-    // Persistent scratch for `collapse_outer` / `single_trip_outer` / `elide_countdown` (zero per-loop allocs).
     ot_has_inner: Vector<bool>,
     ot_reach: Vector<bool>,
     ot_pred_cnt: Vector<u32>,
     ot_pred_of: Vector<u32>,
     ot_q: Vector<u32>,
-    // Rotation: the header's values the body uses (`hvals`), and per header parameter, instruction and
-    // flag its index there (NONE: not used); the body's parameters' first new number and old range; the
-    // header copy's parameters and instructions.
     hvals: Vector<Value>,
     hp: Vector<u32>,
     hi: Vector<u32>,
@@ -339,277 +178,144 @@ pub(package) struct LoopOpt {
     cps: u32,
     cis: u32,
     ebody: u32,
-    // Vectorization (`vplan`): per instruction of the loop's body its kind (VK_*, 0: none); the counter
-    // parameter, the bound, whether the test is signed; the reductions' parameters, update
-    // instructions and operations; the accesses (instructions); the range pairs to check; the lane
-    // bytes and lanes. The copy's values (`vmap`, per interleaved copy and body instruction), the
-    // splats of the values the lanes read from outside the loop (`vinv`, `vspl`).
     vk: Vector<u8>,
     viv: Value,
     vn: Value,
     vsigned: bool,
     vred: Vector<Value>,
     vrup: Vector<u32>,
-    // Per reduction, 0 for an arithmetic one; for a min or max one the condition under which a lane value
-    // `x` replaces the accumulator `m` (`x < m` for a min, `x > m` for a max: signed, unsigned or ordered).
     vrel: Vector<u16>,
-    // Per reduction, whether it keeps its order (a float one the build does not reassociate): one scalar
-    // accumulator that the update takes each lane of each copy into in turn (`vextract`).
     vord: Vector<bool>,
-    // Per reduction, whether it is a float min or max with signed zeros: the lanes keep their own extreme,
-    // and a result of zero (whose sign the order of equal values decides) runs the loop again from its
-    // start, in order. Only for a loop that stores nothing.
     vzr: Vector<bool>,
-    // Per reduction, the operation (`lane_fn`: SIMD_MIN, SIMD_MAX) of the C `fmin` or `fmax` call that
-    // updates it, 0 for another: each lane keeps its own, and the exit takes the lanes into the start value
-    // through the call, which orders signed zeros and skips NaNs alike in any order.
     vfr: Vector<u8>,
-    // Per reduction, the update a select on a lane condition takes or skips (`cond_red`), VNONE for
-    // another: the lanes take the update's operation with its operand where the select takes the update,
-    // else with the operation's identity.
     vcw: Vector<u32>,
-    // Per reduction, for a flag that only grows or only shrinks (`bool_red`: `f = f || c`, `f = f && c`),
-    // its operation (O_OR, O_AND) with the comparison's mask lanes; 0 for another.
     vbo: Vector<u8>,
-    vnv: u32, // the vector copies a vector loop interleaves (`Budgets.vector`)
-    vne: bool, // the counted test is `i != n` (`counted_by`)
-    // The counter counts down by 1 while it is not 0 (`counted_by`): a vector iteration runs the counter's
-    // next `k` values, its lanes in the order of their elements (the reverse of the iterations').
+    vnv: u32,
+    vne: bool,
     vrev: bool,
-    // The body leaves the loop early too (`counted_by`): its branch's back edge `vback`, which runs while
-    // condition `vxc` is `vxs` (true or false). A vector iteration whose lanes would leave hands its
-    // iterations to the loop, which leaves at the right one.
     vexit: bool,
-    vqk: u32, // the counter's constant step (1..=16): each access steps by its scale times it
-    // The loop maps elements (no reduction, no early exit, no store through a base it loads through):
-    // its last vector iteration runs at `n - k` (the tail block past the new preheader), over iterations
-    // an earlier one ran too, and leaves the loop nothing.
+    vqk: u32,
     vtail: bool,
-    // The loop runs what its vectors leave as one masked iteration (`masked_tail`); `vtr`, while that
-    // iteration's body is made, the count of its lanes that run (else VNONE).
     vmt: bool,
     vtr: Value,
-    // `tail_lanes`' values in the masked iteration at hand: the bits, then the lane masks, by lanes of 1, 2,
-    // 4 and 8 bytes (VNONE: not made yet).
     vtl: [Value; 8],
     vback: u32,
     vxc: Value,
     vxs: bool,
-    // The vector loop's branch whose edge out enters the block that finds the first lane that leaves
-    // (`vexit_test`, `first_lane`); NONE: none.
     vxbr: u32,
-    gq: u32, // `checks` of a test `i != n`: the counter's index among the header's parameters, else NONE
-    // `narrow_head`: the narrow counter's index among the header's parameters (NONE: none), its type and
-    // greatest value, the pointer-wide bound: `version` guards on `wn <=u wtop` and tests `q <u trunc(wn)`.
+    gq: u32,
     wq: u32,
     wty: u8,
     wtop: u64,
     wn: Value,
-    /// A round of the body at hand made such a copy: from then on, after each round, a header's extension of
-    /// the counter that only the body reads moves to the body (`opt::Opt::sink_heads`).
     pub(package) narrowed: bool,
-    /// The last `run` applied a transform (unroll, peel, version, unswitch, jam, dead-loop or final-values)
-    /// that can expose newly scalarizable stack slots or threadable branches (`opt::Opt::loop_opts`).
     pub(package) exposed: bool,
-    /// The last `run` applied only non-duplicating canonicalizations (trap hoisting, slot promotion,
-    /// remainder strength reduction, carry-forwarding), so the loop-round budget need not count it as
-    /// code-doubling.
     pub(package) no_dup: bool,
-    grev: bool, // `checks` of a counter down by 1 while not 0 (`gq` its index): each check of `i - 1` needs `i0 <= len`
-    // `checks` of a test of the counter plus a constant (`offset_head`): the bounds `n` with `q + hoff <u n`
-    // in the loop for each; empty for a test of the counter alone.
+    grev: bool,
     hn: Vector<Value>,
     hoff: u64,
     vacc: Vector<u32>,
-    // Contiguous loads before an early exit through no slice the loop counts (`vplan_with`): the vector
-    // loop reads them as aligned blocks (MEM_BLOCK), its guard checks the alignment at the first iteration;
-    // `vblkt` the pointer's integer type.
     vblk: Vector<u32>,
     vblkt: u8,
-    // `apart_plan`: the loads' base and the stores' (each `base + q * scale`), their scales, and the least offset
-    // and the byte past the greatest access of each; `asink` while `version` copies the loop with its
-    // stores after its loads.
     abase: [Value; 2],
     ascale: [u32; 2],
     alo: [i64; 2],
     ahi: [i64; 2],
     asink: bool,
-    vdummy: u32, // the slot a side's load reads when no lane picks its side (`lcl`); NONE until made
+    vdummy: u32,
     vca: Vector<u32>,
     vcb: Vector<u32>,
     vsz: u32,
     vlanes: u32,
-    vone: bool, // the plan runs scalar copies (a lane per copy)
-    // `SC_VEC_REPORT=1` / `--opt-report`: why the last plan failed (`no`), and per loop `run` left
-    // scalar, its header's location (later transforms renumber the instructions) and that reason.
+    vone: bool,
     pub(package) report: bool,
     why: str<'static>,
     why_op: u8,
     pub(package) rejected: Vector<(Loc, String)>,
     pub(package) vectorized: Vector<VecEvent>,
     pub(package) bce_versioned: Vector<Loc>,
-    // Per refusal, whether its loop took a transform that makes copies of it (interleaving, unrolling,
-    // jamming): a later round's reason, about a copy, does not replace it.
     rkept: Vector<bool>,
-    /// A plan made vectors wider than a register (`plan_lanes`): `lir::opt` splits them (`lir::wide`).
     pub(package) wide: bool,
-    vbytes: u32, // the bytes of the vectors (`run`'s `vec`)
-    vstrided: bool, // a vector load reads every 2nd or 4th element: the loop runs the last iteration
-    vgroups: bool, // stores write every 2nd or 4th element, each group of them every element (`store_groups`)
-    vind: Vector<u32>, // the truncations of the counter the plan reads as lanes (`vclass`)
-    vctr: bool, // the plan reads the counter itself as lanes, an operand of a lane operation (`vclass`)
-    vptr: u32, // the plan's pointer bytes
-    vpre: u32, // the plan's preheader (`counted_slice`)
-    vctrv: Vector<Value>, // per copy, the counter's lanes (`vector_ctr`)
-    // The counter's next value when the body also reads it as a value (VNONE when not), and per copy its
-    // lanes: the counter's lanes stepped.
+    vbytes: u32,
+    vstrided: bool,
+    vgroups: bool,
+    vind: Vector<u32>,
+    vctr: bool,
+    vptr: u32,
+    vpre: u32,
+    vctrv: Vector<Value>,
     vstep: Value,
     vstepv: Vector<Value>,
-    // The header parameters that step by a constant (inductions), their steps, and per induction and copy
-    // their lanes: the start value plus the counter's iterations times the step (`ind_at`, `vector_ramp`).
     vivp: Vector<Value>,
-    // First-order recurrences (`first_order`): the header parameters that take a lane value `vfox` of the
-    // body each iteration, and per recurrence and copy (`vnc` copies) their lanes: the value's lanes one
-    // iteration back, the last of the copy before (or of the vector loop's parameter) then the copy's own
-    // but its last (`vslide`).
     vfop: Vector<Value>,
     vfox: Vector<Value>,
-    // Carried modulo accumulators (`carry`): per one, its body access's address and offset; the copies'
-    // values as the vector loop's body runs.
     vcar: Vector<(Value, u32, u16)>,
     vcur: Vector<Value>,
     vfov: Vector<Value>,
     vivk: Vector<u64>,
     vivv: Vector<Value>,
-    // Per induction, its step when a value from before the loop (VNONE: the constant `vivk`), and whether
-    // it steps down by it.
     vivs: Vector<Value>,
     vivn: Vector<bool>,
-    vnc: u32, // the copies the vector loop being built interleaves
-    vqc: Vector<Value>, // scalar copies: each copy's counter value
-    vic: Vector<u64>, // the order the copies' instructions go in: copy << 32 | body instruction
-    vlord: Vector<u32>, // the body's instructions in the vector loop's order (`ahead_load`)
-    vpow: Vector<Value>, // scalar copies: per reduction, the power its invariant factor takes (`vpowers`), VNONE
-    vmax: u32, // the bytes of the widest vector of the target (`run`); `vbytes` the plan's
-    vmin: u32, // the narrowest lane's bytes; `vsz` the widest's (at most twice as wide: `lane_size`)
-    /// How the target converts vectors and shifts their lanes (`Package.vops`): with VOPS_SOME or
-    /// VOPS_ALL a plan may mix lane widths and shift.
+    vnc: u32,
+    vqc: Vector<Value>,
+    vic: Vector<u64>,
+    vlord: Vector<u32>,
+    vpow: Vector<Value>,
+    vmax: u32,
+    vmin: u32,
     pub(package) vops: u8,
-    /// Whether the target joins two accesses of adjacent bytes (`Package.apairs`): the copies of each
-    /// access go together (`vectorize`).
     pub(package) apairs: bool,
-    /// Whether automatic software prefetch insertion is profitable on the target (`Package.sw_prefetch`).
     pub(package) sw_prefetch: bool,
-    /// The lane sizes whose vectors the target multiplies to their high halves (`Package.vec_mulh`): a plan
-    /// divides such lanes by a constant.
     pub(package) vmulh: u8,
-    /// The vector registers the reductions may hold over all the copies (`Package.vec_accs`, 0: no bound):
-    /// `vcopies`.
     pub(package) vaccs: u32,
-    /// The vector registers the generator gives the body's values that live past their block
-    /// (`Package.vec_homes`, or `Package.vec_homes_call` of a body that calls; 0: no bound) and those it
-    /// keeps beside for a block's own values (`Package.vec_temps`): `split_plan`.
     pub(package) vhomes: u32,
     pub(package) vtemps: u32,
-    /// How the target computes a minimumNumber of float vectors (`Package.vminnum`): `num_red`.
     pub(package) vminnum: u8,
-    /// Per symbol of the body, the vector operation a call of it computes per lane (`lane_fn`), 0 for none.
     pub(package) vfn: Vector<u8>,
-    /// Per symbol of the body, `VSYM_*` classification for `prove_nofull`.
     pub(package) vec_sym: Vector<u8>,
-    /// True iff `vec_sym` contains at least one `VSYM_GROW_FOR` symbol (`prove_nofull` fast path).
     pub(package) has_grow_sym: bool,
-    /// Body-local symbol index of `__sc_preempt_check`, or `NONE` when the body has no such symbol.
     pub(package) preempt_sym: u32,
-    /// Body-local symbol index of `__sc_cancel_tick`, or `NONE` when the body has no such symbol.
     pub(package) cancel_sym: u32,
-    /// Bitset of body-local `ALLOC_FRESH` / `ALLOC_FREE` symbols (`b.syms[0..64]`) for `fuse_adjacent`.
     pub(package) alloc_fresh_mask: u64,
     pub(package) alloc_free_mask: u64,
-    /// The target computes fused multiply-adds of float vectors in registers (`Package.vfloat` and
-    /// `Package.fma`): an `O_FMA` is a lane operation (SIMD_FMA).
     pub(package) vfma: bool,
-    /// The target computes C's `fmin` and `fmax` of float vectors in registers (`Package.vfloat`): a
-    /// reduction by `f32::maximum` or `minimum` keeps its lanes' SIMD_MAXIMUM or SIMD_MINIMUM (`ieee_red`).
     pub(package) vfloat: bool,
-    /// The target rounds float vectors halfway away from zero in one instruction (`Package.vround_away`).
     pub(package) vrnda: bool,
-    /// The lane sizes whose saturating sums the target computes in registers (`Package.vec_sat`), a bit per
-    /// size in bytes (1, 2, 4).
     pub(package) vsat: u8,
-    /// The lane sizes whose absolute differences the target computes in registers (`Package.vec_absd`).
     pub(package) vabsd: u8,
-    /// The lane sizes whose `clz`, `popcnt` and `bswap` the target computes in registers (`Package.vec_bits`).
     pub(package) vbits: u32,
-    /// The target, or a run-time copy level (`Package.copy_flags`), counts a scalar's set bits in one
-    /// instruction: a count of lanes past one byte the vector registers do not compute stays scalar
-    /// (`swar_count`).
     pub(package) vpopcnt: bool,
-    /// The target looks up bytes by a vector of indices in registers (`Package.vtbl`): a count of lanes the
-    /// vector registers do not compute is by a table of nibbles (`nibble_count`), where cheaper.
     pub(package) vtbl: bool,
-    /// The target governs vector loads and stores by a lane comparison's predicate (`Cpu.vpred`): a vector
-    /// loop of one copy runs what it leaves as one masked iteration (`masked_tail`).
     pub(package) vpred: bool,
-    /// The start-up tests whether the processor has SVE (`Package.sve_byte`) and the body lacks `vpred`: a
-    /// masked last iteration runs where it does (`SYS_SVE`), the scalar loop elsewhere.
     pub(package) vsve: bool,
-    /// The target makes the bits of a 16-byte lane mask of bytes in one instruction (`Package.mask_bits`):
-    /// an unbounded scan's lane masks become bits so (`scan_bits`).
     pub(package) vmsk: bool,
-    /// The cost of a permutation of three vectors' lanes in registers, 0 for none (`Package.vec_perm3`):
-    /// groups of every third element load and store through them.
     pub(package) vperm3: u8,
-    /// The widening sums the target computes in registers (`Package.vec_sumw`, `sumw_bit`).
     pub(package) vsumw: u16,
-    /// The cost of a group-of-3 load's field, 0 for `vperm3` after the loads (`Package.vec_ld3`).
     pub(package) vld3: u8,
-    /// The widening products the target computes in registers (`Package.vec_mulw`).
     pub(package) vmulw: u16,
-    /// The dot products the target computes in registers (`Package.vec_dot`).
     pub(package) vdot: u16,
-    /// Whether a single-instruction byte dot product beats `O_VSUMW` for summing unsigned bytes into 4-byte lanes (`Cpu.dot_sum`).
     pub(package) vdot_sum: bool,
-    // Per instruction of the body, the idiom it is the root of (ID_*, 0: none) and its narrow operands
-    // (`vida`, `vidb`; VNONE for the constant `vidk`).
     vid: Vector<u8>,
     vida: Vector<Value>,
     vidb: Vector<Value>,
     vidk: Vector<u64>,
-    vtried: bool, // the plan took an idiom or a widening sum
-    vnoid: bool, // the plan takes neither (`vplan`'s second try)
-    // Per reduction, for a widening sum, its accumulators' lane bytes (0: its own lanes), the narrow value it
-    // sums and that value's lane bytes; for a count of a flag (`count_red`), the flag and its mask's lane
-    // bytes as both.
+    vtried: bool,
+    vnoid: bool,
     vwa: Vector<u32>,
     vrn: Vector<Value>,
     vwn: Vector<u32>,
-    // Per reduction, for a dot product (a widening sum of a widening product, `O_VDOT`), its product's
-    // instruction index in the body plus 1 (`vid`, `vida`, `vidb`, `vidk`); 0: none. `vdot_at`: the last
-    // `widening` call's.
     vdr: Vector<u32>,
     vdot_at: u32,
-    vmodk: u32, // the greatest common divisor of the modulo addresses' `K` and the counter's start (`VK_MIDX`; 0: none)
-    // Per extreme with its index (`arg_pair`): the value's and the index's parameters, the relation
-    // `x REL value` that takes `x`, whether ties keep the last iteration (`<=`/`>=`); per pair at the exit,
-    // the two results (`arg_exit`).
+    vmodk: u32,
     vam: Vector<Value>,
     vak: Vector<Value>,
     vapr: Vector<u16>,
     vapl: Vector<bool>,
     vares: Vector<Value>,
-    // Per last-match carried select (`last_match`, `VK_LM`): header param, select inst, inverted polarity
-    // (`select(c, pv, x)`), and current `(val, pos)` vectors per copy in `vectorize`/`vbody`.
     vlmp: Vector<Value>,
     vlma: Vector<u32>,
     vlminv: Vector<bool>,
     vlm_cur: Vector<Value>,
-    // Per prefix scan (`prefix_scan`, `VK_PSCAN`): header param, update inst, flattened independent leaf
-    // operands (`vps_leaves[vps_lstart..+vps_llen]`), internal `VK_RCMP` count, binary op
-    // (`O_ADD`/`O_XOR`/`O_AND`/`O_OR`/`O_FADD`, 0 for min/max), min/max relation (`C_*`, 0 for binary op),
-    // affine step magnitude (0 for pure scan), whether the affine step subtracts, whether `pv` has
-    // exclusive-scan reads after `a`, current carried splatted vector per scan in `vbody`, and
-    // exclusive-scan vector per scan and copy (`p * nv + c`).
     vpsp: Vector<Value>,
     vpsa: Vector<u32>,
     vps_leaves: Vector<Value>,
@@ -625,9 +331,6 @@ pub(package) struct LoopOpt {
     vps_base: Vector<Value>,
     vps_agg: Vector<Value>,
     vpxv: Vector<Value>,
-    // Per modular-step IV (`mod_iv`, `VK_MOD`): header param, update `O_SELECT` inst, invariant modulus `u`,
-    // preheader splatted `u` and `step` vectors, current loop-header vector params (`m * nv + c`), and
-    // updated vectors in `vbody` (`m * nv + c`).
     vmdp: Vector<Value>,
     vmda: Vector<u32>,
     vmdu: Vector<Value>,
@@ -635,55 +338,29 @@ pub(package) struct LoopOpt {
     vmd_sv: Vector<Value>,
     vmd_cur: Vector<Value>,
     vmd_next: Vector<Value>,
-    // Per blocked split-16 `u32 -> u64` reduction (`VDR_HALF16`): index into trailing hi-accumulator
-    // block params (`NONE` for non-half16 reductions), plus current/updated hi-accumulator vectors.
     vhalf_idx: Vector<u32>,
     vhalf_cur: Vector<Value>,
     vhalf_next: Vector<Value>,
-    vgat: Vector<u32>, // the gathered loads and scattered stores (`vgather`)
+    vgat: Vector<u32>,
     vmap: Vector<Value>,
     vinv: Vector<Value>,
     vspl: Vector<Value>,
-    // If-conversion (`linearize`): the body's sizes before it (instructions, parameters, pool, blocks), the
-    // branch's block and the latch; the loop's blocks before, the header's edge into the branch's block,
-    // and per new instruction its original (`lorig`, for the alias classes).
     lsave: [u32; 6],
-    // `linearize_exit`: the instructions of the new block before the exit test's block ends (NONE: no
-    // such block), and whether the rest does what the scalar loop may not do past the exit (a store, a
-    // load of any element), so that the loop keeps its own body for the scalar iterations.
     lsplit: u32,
     lkeep: bool,
     lold: Vector<u32>,
     ledge: u32,
-    // `linearize`'s stores of a side: each store, the branch's condition, and whether it stores when the
-    // condition holds. The vector loop stores the lanes the condition picks alone (`store_masked_ptr`).
     lcs: Vector<u32>,
     lcc: Vector<Value>,
     lcw: Vector<bool>,
-    // A store of a side's own branch's side (a nested branch): that branch's condition and whether it stores
-    // when it holds, VNONE for the others.
     lcc2: Vector<Value>,
     lcw2: Vector<bool>,
-    // `linearize`'s loads of a side through no slice the loop counts: each load, the branch's condition and
-    // whether the side is the one where it holds. The vector loop reads the aligned block of a copy's
-    // elements when a lane picks the side, else a slot of its own (`vdummy`).
     lcl: Vector<u32>,
     lclc: Vector<Value>,
     lclw: Vector<bool>,
     lorig: Vector<u32>,
-    // Reused scratch for `close_index` (avoids per-body pair/pred heap allocations).
     ci_pairs: Vector<(u32, u32)>,
     ci_preds: Vector<(u32, u32)>,
-    // Final values (`final_values`): the header; its counted test (the tested value, the counter, the
-    // bound, the step's size and direction, whether the test lets the bound through, tests inequality,
-    // compares signed, the counter's bits, needs a guard that the bound is at most or at least `cf_limit`);
-    // the instruction whose location the new ones take; per header parameter its start and back edge
-    // values and facts (`cf_hp`); per instruction its facts (`cf_st`, `cf_fv`) and its linear form for the
-    // parameter at hand (`cf_lst`, `cf_lco`, `cf_lre`; from the loop's first instruction `cf_base` to its
-    // last, an instruction outside the loop has none); the instructions copied in order (`cf_order`, per
-    // instruction its place `cf_idx`), the header parameters they read (`cf_need`), and per iteration the
-    // copies' values (`cf_val`) and the parameters' (`cf_pv`); per value the loop leaves with, whether its
-    // closed form replaces it (`cf_poly`). `cf_bits` is a bit count's exit (CB_*), CB_NONE for a counter.
     cf_h: u32,
     cf_bits: u8,
     cf_x: Value,
@@ -711,13 +388,9 @@ pub(package) struct LoopOpt {
     cf_idx: Vector<u32>,
     cf_need: Vector<bool>,
     cf_poly: Vector<bool>,
-    cf_leave: Vector<Value>, // the values the loop leaves with: the exit edge's arguments, then its target's `lout` values
+    cf_leave: Vector<Value>,
     cf_val: Vector<Value>,
     cf_pv: Vector<Value>,
-    // Unroll and jam (`jam_factor`): the outer header, its preheader, the inner header and body; the inner
-    // counter; the chains of blocks before and after the inner loop (`jblk`, the first `jna` before); per
-    // copy the outer counter's value (`jq`) and the values of the chain before (`jcopy`); the inner
-    // loop's back edge arguments (`jargs`).
     jb: [u32; 4],
     jiv: Value,
     jblk: Vector<u32>,
@@ -725,20 +398,15 @@ pub(package) struct LoopOpt {
     jq: Vector<Value>,
     jcopy: Vector<Value>,
     jargs: Vector<Value>,
-    // Partial unrolling (`unroll`): per header parameter how the copies keep it (RED_*, `split_plan`); the
-    // unrolled loop's parameters as of the copy at hand.
     ured: Vector<u8>,
     ucur: Vector<Value>,
     uchain: Vector<u32>,
     vinvp: Vector<(Value, Value)>,
-    // Scratch predecessor counts reused across `fuse_adjacent` calls (avoids per-body heap allocs).
     fuse_pred: Vector<u32>,
 }
 
-/// The optimizer's alias classes (`lir::opt::Opt::classes`) for the loop transforms: per instruction its
-/// access's class (`acc`, CL_MANY for none) and object (`obj`, NONE for an unknown one), the scope classes
-/// it belongs to (`member`, empty when the body has no scope), the scope classes (`scoped`, bits), and
-/// per class its roots' block (`root`).
+/// Alias-class and object-ID tables supplied by `lir::opt` so loop versioning and vectorization
+/// can prove memory accesses disjoint without recomputing alias analysis.
 pub(package) struct Classes<'a> {
     pub(package) acc: Slice<'a, u8>,
     pub(package) obj: Slice<'a, u32>,
@@ -750,26 +418,15 @@ pub(package) struct Classes<'a> {
 
 extend Classes as Copy {}
 
-/// `Classes.obj`: a data symbol the package defines (its number), a slot (OBJ_SLOT | its number), a slot
-/// no pointer but its accesses' addresses reaches (OBJ_PRIVATE | its number, `lir::opt`'s `privates`), the
-/// block an allocation returns (OBJ_FRESH | the call's instruction). Two accesses of different objects
-/// touch different bytes when neither object is unknown, or one is a private slot: an address stays in
-/// its object (`PTR_INBOUNDS`, the language's pointer rule).
 pub(package) const OBJ_SLOT: u32 = 0x40000000;
 pub(package) const OBJ_PRIVATE: u32 = 0x80000000;
 pub(package) const OBJ_FRESH: u32 = 0x20000000;
 
-/// The instructions a loop transform's copies may take (0: none): full unrolling (all its copies),
-/// partial unrolling (the unrolled loop's copies of the body), versioning on bounds checks and unswitching
-/// (the loop itself), rotation (the header's copy), final values (the copies of the iterations they
-/// take); the vectors a vectorized loop interleaves (0: no vectorization), the copies of a scalar loop's
-/// reductions a loop of scalar lanes interleaves.
+/// Per-transform instruction and factor limits passed to [`LoopOpt::run`] (`0` disables a transform).
 pub(package) struct Budgets {
     pub(package) peel: u32,
     pub(package) partial: u32,
     pub(package) version: u32,
-    // The most bounds checks a loop drops when it versions (u32::MAX: no limit); one against the least of
-    // two lengths counts as two (`gchecks`).
     pub(package) version_checks: u32,
     pub(package) unswitch: u32,
     pub(package) rotate: u32,
@@ -826,17 +483,9 @@ extend LoopOpt {
         };
     }
 
-    /// Transform the innermost loops of `b` within budgets `bu` (`inner`: per block its innermost loop's
-    /// header, NONE outside loops; `lparent`: per header the header of the loop around it; `preh`: per
-    /// header its preheader, NONE without one; `lb_at` and `lbs`: per header its loop's blocks in block
-    /// order, `lbs[lb_at[h] >> 32..lb_at[h] as u32]`; `iblk` and `pblk`: per instruction and parameter its
-    /// block, every one in one; `dpre` and `dpost`: per block its preorder and postorder numbers in the
-    /// dominator tree); pointers are `ptr` bytes, the float rewrites `fmath` allows
-    /// (`FM_*`), and `vec` the bytes of the widest vector the target holds in a register (0: none). A loop
-    /// goes when its final values have a closed form, else peels when its trip count is known, else
-    /// counts mask lanes in lane accumulators (`count_lanes`), else vectorizes, else unrolls and jams the
-    /// loop around it, else unrolls partially, else versions on its bounds checks, else unswitches.
-    /// Whether any changed.
+    /// Run innermost-loop transforms (final values, fusion, tiling, unswitching, full/partial
+    /// unrolling, versioning, vectorization, prefetching) on `b` under `bu`. Returns true if any
+    /// loop changed; caller must rebuild/renumber `b`.
     pub(package) fn run(
         self: &mut Self,
         b: &mut Body,
@@ -856,7 +505,6 @@ extend LoopOpt {
         cl: Classes,
     ) bool {
         self.candidates(b, inner, lparent, preh, iblk, pblk, dpre, dpost, false);
-        // The transforms so far, and as of the last loop's.
         let mut nt: u32 = 0;
         let mut seen: u32 = 0;
         self.vbytes = vec;
@@ -878,9 +526,6 @@ extend LoopOpt {
             self.no_dup = true;
             return true;
         }
-        // Run non-duplicating loop-eliminating passes (`elide_countdown`, `dead_loop`, `final_values`) across
-        // all candidates first so fill/copy loops become `O_MEMSET`/`O_MEMCPY` and get cleaned up before any
-        // subsequent loop in the same function is vectorized or unrolled (regardless of block-number order).
         if bu.fin != 0 {
             for c in 0..self.cand_buf.len() {
                 if c != 0 {
@@ -924,8 +569,6 @@ extend LoopOpt {
                 self.no_dup = true;
                 return true;
             }
-            // Also elide dead countdown checks in bounded outer loops (e.g., 2-trip outer loops
-            // enclosing an inner hash-probe loop) so outer loops become eligible for unrolling.
             let nb_out = b.blocks.len();
             for h_i in 0..nb_out {
                 if inner[h_i] != h_i as u32 || preh[h_i] == NONE {
@@ -1007,9 +650,6 @@ extend LoopOpt {
             } else {
                 bu.partial
             };
-            // The two sides of a branch on a value from before the loop that differ in one constant: one
-            // side over the select of the constants (`merge_sides`), no branch; within the unswitching
-            // budget, the transform it replaces.
             let g = if bu.unswitch != 0 {
                 self.invariant_branch(b)
             } else {
@@ -1020,8 +660,6 @@ extend LoopOpt {
                 nt += 1;
                 continue;
             }
-            // Loop-carried store-to-load (`a[j - 1]` from prior `a[j]` store) and load-to-load (`a[j - 1]` from
-            // prior `a[j]` load) forwarding into header parameters.
             if (bu.partial != 0 || bu.vector != 0 || bu.fin != 0) && !pgo_cold_loop && self.carry_forward(
                 b,
                 ptr,
@@ -1038,7 +676,6 @@ extend LoopOpt {
                 nodup_nt += 1;
                 continue;
             }
-            // Scalar promotion of invariant-address non-escaping local stack slot load/stores across cold traps.
             if (bu.partial != 0 || bu.vector != 0 || bu.fin != 0) && !pgo_cold_loop && self.promote_local_slot(
                 b,
                 ptr,
@@ -1055,8 +692,6 @@ extend LoopOpt {
                 nodup_nt += 1;
                 continue;
             }
-            // Strength reduction of `j % u` (for +1 non-wrapping IV `j` and loop-invariant `u`) into an
-            // increment-and-wrap carried remainder `rem += 1; rem = rem == u ? 0 : rem`.
             if (bu.partial != 0 || bu.vector != 0 || bu.fin != 0) && !pgo_cold_loop && self.strength_reduce_urem(
                 b,
                 h,
@@ -1068,7 +703,6 @@ extend LoopOpt {
                 nodup_nt += 1;
                 continue;
             }
-            // Eliminate provably non-overflowing unsigned `O_ADDO` accumulations in constant-trip counted loops.
             if (bu.partial != 0 || bu.vector != 0 || bu.fin != 0) && !pgo_cold_loop && self.prove_bounded_addo(
                 b,
                 h,
@@ -1080,9 +714,6 @@ extend LoopOpt {
                 nodup_nt += 1;
                 continue;
             }
-            // Eliminate provably dead `len == cap` grow branches in counted `Vector::push` loops when
-            // `cap - len >= trips` holds at loop entry (e.g. `with_capacity` / `reserve`), removing the cold
-            // grow call so vectorization/unrolling can fire.
             if (bu.partial != 0 || bu.vector != 0 || bu.fin != 0) && !pgo_cold_loop && self.prove_nofull(
                 b,
                 ptr,
@@ -1097,8 +728,6 @@ extend LoopOpt {
                 nodup_nt += 1;
                 continue;
             }
-            // Hoist loop-invariant runtime unsigned divisors (`x / d`, `x % d` on i32/i64) into a preheader
-            // Granlund-Montgomery reciprocal (`mulhu` + shifts), guarded on `trips >= 8` (and `d != 0`).
             if (bu.partial != 0 || bu.vector != 0 || bu.fin != 0) && !pgo_cold_loop && !pgo_low_trip {
                 let hr = self.hoist_div_reciprocal(b, ptr, h, p, u, dpre, dpost);
                 if hr != 0 {
@@ -1110,9 +739,6 @@ extend LoopOpt {
                     continue;
                 }
             }
-            // Normalize converging two-pointer loops (`while i < j` with `i += 1`, `j -= 1`) into a counted
-            // loop `k in 0..(j0 - i0 + 1) / 2` with forward `k` and reverse `diff - k` (`VK_RIDX`/`VK_RADDR`)
-            // so `vplan`/`vectorize` vectorizes swaps and palindrome checks via `vreverse`.
             if (bu.vector != 0 || bu.partial != 0 || bu.fin != 0) && !pgo_cold_loop && self.normalize_converging(
                 b,
                 ptr,
@@ -1125,8 +751,6 @@ extend LoopOpt {
                 nodup_nt += 1;
                 continue;
             }
-            // Eliminate a preheader `memset(base, _, N * elem_bytes)` overwritten completely by a trap-free
-            // counted loop `0..N` storing `base[j]` with no intervening reads of `base`.
             if (bu.partial != 0 || bu.vector != 0 || bu.fin != 0) && !pgo_cold_loop && self.dead_memset_before_loop(
                 b,
                 ptr,
@@ -1140,12 +764,10 @@ extend LoopOpt {
                 nodup_nt += 1;
                 continue;
             }
-            // Fields a loop updates alike: one loop over them all, which a later round vectorizes.
             if bu.vector != 0 && !pgo_cold_loop && self.reroll(b, ptr, h, p, u) {
                 nt += 1;
                 continue;
             }
-            // Loop interchange (column-major -> unit-stride inner) and 2D cache blocking/tiling.
             if bu.vector != 0 && !pgo_cold_loop && !pgo_low_trip && vec >= VBYTES && lparent[h as usize] != NONE && self.lblocks.len() == 2 {
                 if self.nest_memory_opt(b, ptr, inner, lparent, preh, h, u, lb_at, lbs, cl) {
                     self.exposed = true;
@@ -1154,8 +776,6 @@ extend LoopOpt {
                 }
             }
             if !pgo_cold_loop && size <= peel_bu {
-                // The counted exit: a branch of the header or the latch. The last copy of a loop that
-                // exits from its header runs the header's test alone, which folds.
                 let mut n = self.trip(b, ptr, h, p, u, h);
                 let mut last: u32 = 1;
                 if n == 0 && u != h {
@@ -1163,8 +783,6 @@ extend LoopOpt {
                     last = 0;
                 }
                 if n != 0 && (n - last) * self.residual(b) + last <= peel_bu {
-                    // Iterations that fill two vectors or more vectorize first, as LLVM's vectorizer runs
-                    // before its full unrolling: a later round may peel the vector loop.
                     let vok = bu.vector != 0 && !pgo_low_trip && vec >= VBYTES && (b.blocks[h as usize].flags & (BLOCK_EPI | BLOCK_NOVEC)) == 0;
                     if vok && self.vplan(b, ptr, fmath, h, p, u, cl, false) && !self.vone && n >= 2 * self.vlanes {
                         let jam_res = self.try_jam_vord(
@@ -1204,8 +822,6 @@ extend LoopOpt {
                     continue;
                 }
             }
-            // A narrow counter against a pointer-wide bound: a copy that tests the counter itself, which the
-            // vectorizer reads, where the bound fits the counter.
             if bu.vector != 0 && !pgo_low_trip && vec >= VBYTES && size <= bu.version && self.narrow_head(b, h, u) {
                 if self.close(b, h, dpre, dpost) {
                     self.fixes.truncate(0);
@@ -1220,7 +836,6 @@ extend LoopOpt {
                 self.wq = NONE;
                 continue;
             }
-            // What an interleaved vector loop left: one vector at a time, then nothing more.
             if (b.blocks[h as usize].flags & BLOCK_EPI) != 0 {
                 if bu.vector != 0 && !pgo_low_trip && vec >= VBYTES && self.vplan(b, ptr, fmath, h, p, u, cl, false) {
                     self.vectorize(b, h, p, u, 1);
@@ -1230,8 +845,6 @@ extend LoopOpt {
                 }
                 continue;
             }
-            // Bounds checks versioning takes: first, so that a later round vectorizes the copy without
-            // them rather than a vector loop that tests them each step.
             if !pgo_low_trip && size <= bu.version && self.checks(b, ptr, h, p, u) && self.gchecks <= bu.version_checks {
                 if self.all_guards_assumed(b, p) {
                     for j in 0..self.fixes.len() {
@@ -1251,8 +864,6 @@ extend LoopOpt {
                 }
                 continue;
             }
-            // Guarded versioning of counted unsigned `O_ADDO` reductions (bounded summands -> trip-count
-            // guard; pure read-only `u32` sums -> widened `u64` fast loop + post-check fallback).
             if bu.vector != 0 && !pgo_low_trip && vec >= VBYTES && size <= bu.version && (b.blocks[h as usize].flags & BLOCK_NOVEC) == 0 {
                 if self.version_bounded_addo(b, h, p, u, dpre, dpost) || self.widen_checked_sum(b, h, p, u, dpre, dpost) {
                     self.exposed = true;
@@ -1290,16 +901,12 @@ extend LoopOpt {
                 continue;
             }
             if bu.vector != 0 && !pgo_low_trip && vec >= VBYTES && self.vplan(b, ptr, fmath, h, p, u, cl, false) {
-                // Strict-order FP reductions (`vord`) serialize every lane through `vextract` + scalar `fadd`;
-                // when an outer loop can jam (`jam_factor`), outer-loop vectorization is bit-exact and parallel.
                 let jam_res = self.try_jam_vord(b, ptr, fmath, inner, lparent, preh, lb_at, lbs, h, p, u, cl, part_bu);
                 if jam_res != 0 {
                     nt += (jam_res == 1) as u32;
                     continue;
                 }
                 let mut vcap = bu.vector;
-                // Tiny single-reduction dot-product loops (`udot`/`sdot`/`vpdpbusd`) saturate multiple SIMD
-                // pipes with 8 independent accumulators (128 B/iter on 16-byte vectors).
                 if self.vred.len() == 1 && self.vdr[0] != 0 && self.vaccs >= 8 && self.vacc.len() <= 2 && b.blocks[u as usize].len <= 12 {
                     vcap = vcap.max(8);
                 }
@@ -1307,8 +914,6 @@ extend LoopOpt {
                 nt += 1;
                 continue;
             }
-            // Loads of one pointer after stores through another: a copy with the stores after the loads,
-            // entered when the bytes the two reach over the loop do not overlap, which SLP then packs.
             if bu.vector != 0 && !pgo_low_trip && vec >= VBYTES && size <= bu.version && (b.blocks[h as usize].flags & BLOCK_NOVEC) == 0 && self.apart_plan(
                 b,
                 h,
@@ -1332,7 +937,6 @@ extend LoopOpt {
                 p,
                 u,
             )) {
-                // A body with a branch: vectorized as one block of selects, else as it was.
                 let nb = self.linearize(b, h, p, u);
                 if nb != NONE {
                     if self.vplan(b, ptr, fmath, h, p, nb, cl, false) {
@@ -1341,8 +945,6 @@ extend LoopOpt {
                             self.vectorize(b, h, p, nb, self.vcopies(b, self.const_cap(b, h, p, bu.vector)));
                             self.lsplit = NONE;
                         } else {
-                            // The vectors store a side's lanes alone; the loop keeps its branch for the
-                            // rest, the new block left unreached.
                             let e = self.lsave[4];
                             let ein = self.ledge;
                             self.lsave = [0, 0, 0, 0, 0, 0];
@@ -1373,7 +975,6 @@ extend LoopOpt {
                 if self.why_op != 0 {
                     s.format_into(" (`{}`)", op_info(self.why_op).name);
                 }
-                // The last round's reason, but for a loop a transform copied (`rkept`).
                 let l = b.lines[b.locs[b.blocks[h as usize].start as usize] as usize];
                 let k = self.refusal(l);
                 if k == NONE {
@@ -1393,8 +994,6 @@ extend LoopOpt {
                 cl,
                 true,
             ) {
-                // Copies whose every reduction is a product by a value from before the loop take one
-                // product by its power per iteration (`vpowers`): twice the copies halve the products.
                 let nv = if self.all_powers(b, u) {
                     2 * bu.interleave
                 } else {
@@ -1414,12 +1013,8 @@ extend LoopOpt {
                     nt += 1;
                     continue;
                 }
-                // The inner loop's tables again.
                 let _ = self.shape(b, lb_at, lbs, h);
             }
-            // Software prefetch insertion for scalar indirect gather/scatter loops (`a[idx[i]]`)
-            // that SIMD vectorization, interleaving, and unroll-and-jam did not claim, before
-            // scalar unrolling changes the induction step.
             if self.sw_prefetch && bu.vector != 0 && !pgo_cold_loop && !pgo_low_trip && size <= 48 && self.prefetch_indirect(
                 b,
                 h,
@@ -1485,9 +1080,6 @@ extend LoopOpt {
         return nt != 0;
     }
 
-    // Fully peel a small constant-trip outer loop (`2..=8` active iterations, within `peel_bu`) whose
-    // counter feeds an inner loop's initial parameter or comparison bound (e.g., triangular nests
-    // `for i in 0..N { for j in i+1..N }`), exposing constant-trip inner loops for the next round.
     fn peel_small_outer(
         self: &mut Self,
         b: &mut Body,
@@ -1605,9 +1197,9 @@ extend LoopOpt {
         return false;
     }
 
-    /// Rotate the single-entry loops of `b` (outer-to-inner, with or without preheaders, single or multiple
-    /// latches) whose header holds at most `max` instructions before its branch (capped at 8 without calls
-    /// for outer or multi-latch loops so code size stays compact). Whether any changed.
+    /// Rotate qualifying header-tested loops into bottom-tested form guarded by a preheader check
+    /// (up to `max` header instructions duplicated). Run after counted-loop transforms that inspect
+    /// header tests.
     pub(package) fn rotate(
         self: &mut Self,
         b: &mut Body,
@@ -1676,9 +1268,6 @@ extend LoopOpt {
         return nt != 0;
     }
 
-    // The tables `run` and `rotate` share set for `b` (`owner`, `powner`: `iblk`'s and `pblk`'s, which the
-    // transforms extend); when `all_loops` is false, the headers of its innermost loops with a preheader;
-    // when true, all reachable non-entry loop headers in outer-to-inner dominator preorder.
     fn candidates(
         self: &mut Self,
         b: &Body,
@@ -1715,7 +1304,6 @@ extend LoopOpt {
                 }
             }
         } else {
-            // A header with a loop inside it is not innermost.
             fill(&mut self.inl, nb, false);
             for k in 0..nb {
                 if lparent[k] != NONE {
@@ -1729,15 +1317,12 @@ extend LoopOpt {
             }
         }
         self.close_index(b, inner, lparent, &cand, dpre, dpost, all_loops);
-        // No block marked: `shape` clears only what it and the transforms mark.
         fill(&mut self.inl, nb, false);
         self.inl_at.truncate(0);
         self.lblocks.truncate(0);
         self.cand_buf = cand;
     }
 
-    // `xs_at` and `xs` for the candidate loops `cand` of `b` (`inner`: per block its innermost loop's
-    // header): one walk of the body, so `close_plan` reads only the blocks that read a loop's values.
     fn close_index(
         self: &mut Self,
         b: &Body,
@@ -1764,7 +1349,6 @@ extend LoopOpt {
         if cand.len() == 0 {
             return;
         }
-        // `inl` marks the candidates' headers here; `tgt_of` holds per header the block it read last.
         fill(&mut self.inl, nb, false);
         for c in 0..cand.len() {
             self.inl[cand[c] as usize] = true;
@@ -1773,10 +1357,6 @@ extend LoopOpt {
         fill(&mut self.tused, nb, false);
         self.tblk.truncate(0);
         self.bmask.truncate(0);
-        // A loop's values have their uses in the blocks its header dominates (`close_reads`): the uses of
-        // those of the candidates, and of the blocks without dominator numbers (none reaches them, or a
-        // preheader made since), in one pass over the dominator tree's preorder; `xs` holds the headers
-        // whose subtree holds the block at hand.
         fill(&mut self.xdom, nb, false);
         fill(&mut self.xord, nb, NONE);
         for k in 0..nb {
@@ -1786,7 +1366,6 @@ extend LoopOpt {
                 self.xdom[k] = true;
             }
         }
-        // Each block enters `xs` at most once and leaves it once.
         for n in 0..nb {
             let x = self.xord[n];
             if x == NONE {
@@ -1813,14 +1392,12 @@ extend LoopOpt {
                     if v == VNONE {
                         continue;
                     }
-                    // A flag is its instruction's (`defined_in`).
                     let o = if (v & VPARAM) != 0 {
                         self.powner[(v & ~VPARAM) as usize]
                     } else {
                         self.owner[(v & ~VFLAG) as usize]
                     };
                     let mut l = inner[o as usize];
-                    // Each step climbs to the enclosing natural loop (acyclic tree).
                     while l != NONE {
                         if self.inl[l as usize] {
                             let mut in_l = inner[k] == l;
@@ -1870,7 +1447,6 @@ extend LoopOpt {
             self.tgt_of[s as usize] += 1;
         }
         self.xs.resize_default(self.ci_pairs.len());
-        // Each header's blocks in order: `tgt_of` counts the ones placed.
         fill(&mut self.tgt_of, nb, 0);
         for q in 0..self.ci_pairs.len() {
             let (l, k) = self.ci_pairs[q];
@@ -1881,8 +1457,6 @@ extend LoopOpt {
         fill(&mut self.tused, nb, false);
     }
 
-    // The candidate with header `h` is done (`changed`: a transform changed it; `nb` blocks now): what it
-    // changed joins `xdone`, for `close_plan`.
     fn close_step(
         self: &mut Self,
         h: u32,
@@ -1901,7 +1475,6 @@ extend LoopOpt {
         let e = self.xdone.len() as u32;
         let mut parent = NONE;
         if changed {
-            // Its blocks (and its preheader when the transform may edit it).
             let r = lb_at[x];
             if !touch_preh {
                 parent = self.xof[x];
@@ -1923,12 +1496,6 @@ extend LoopOpt {
         self.xseen.push(0);
     }
 
-    // The blocks `close_plan` of loop `h` (`nb` blocks) reads, into `xscan` in order: the blocks before the
-    // transforms that read the loop's values (`close_index`); of a loop `h` dominates whose blocks or
-    // preheader are among them and a transform changed, those and the blocks it made; the blocks the
-    // candidates no transform changed made, and the loop at hand. A value of the loop is read only where `h`
-    // dominates, and a transform reads only what its loop and preheader read or it makes: a transform of
-    // another loop makes no other read of it. False when `h` came after the index.
     fn close_scan(self: &mut Self, h: u32, nb: usize, dpre: []u32, dpost: []u32) bool {
         if h >= self.xnb || h as usize >= dpre.len() {
             return false;
@@ -1936,10 +1503,7 @@ extend LoopOpt {
         self.xscan.truncate(0);
         self.xstamp += 1;
         let (hpre, hpost) = (dpre[h as usize], dpost[h as usize]);
-        // An enclosing loop that already rotated may have moved reads of `h`'s values onto exit edges inside
-        // itself (blocks absent from `xs[h]`), so scan its blocks and created blocks too.
         let mut enc = self.xof[h as usize];
-        // Each step moves to a strictly smaller `xdone` index (`xchain[enc] < enc`).
         while enc != NONE && self.xseen[enc as usize] != self.xstamp {
             self.xseen[enc as usize] = self.xstamp;
             self.close_took(enc);
@@ -1950,7 +1514,6 @@ extend LoopOpt {
             let k = self.xs[q as usize];
             self.xscan.push(k);
             let mut e = self.xof[k as usize];
-            // Each step moves to a strictly smaller `xdone` index (`xchain[e] < e`).
             while e != NONE && self.xseen[e as usize] != self.xstamp {
                 self.xseen[e as usize] = self.xstamp;
                 if self.close_under(e, hpre, hpost, dpre, dpost) {
@@ -1972,14 +1535,11 @@ extend LoopOpt {
         return true;
     }
 
-    // Whether `xdone` entry `e`'s loop lies where the header with dominator numbers `hpre`, `hpost`
-    // dominates, or might (no numbers).
     const fn close_under(self: &Self, e: u32, hpre: u32, hpost: u32, dpre: []u32, dpost: []u32) bool {
         let x = self.xdone[e as usize].0 as usize;
         return x >= dpre.len() || x != 0 && dpre[x] == 0 && dpost[x] == 0 || hpre <= dpre[x] && dpost[x] <= hpost;
     }
 
-    // `xdone` entry `e`'s blocks and the blocks it made, into `xscan`.
     fn close_took(self: &mut Self, e: u32) {
         let (_, b0, b1, n0, n1) = self.xdone[e as usize];
         for j in b0..b1 {
@@ -1990,19 +1550,6 @@ extend LoopOpt {
         }
     }
 
-    // ---- Final values ----
-
-    // A side-effect-free innermost loop with a guaranteed finite counted exit dominating its latch
-    // (`cf_test` without wrap guard, or checked-step / pointer-IV / shrinking-IV finite test), every exit
-    // targeting one block whose live edge arguments are identical loop-invariant values (dead/unused exit
-    // block parameters receive zero constants) and no loop-defined value used outside: jump from its
-    // preheader straight to that exit.
-    // Cross-loop producer-consumer array fusion: when counted loop `L1` computes `buf[i] = f(i)` into a
-    // local non-escaping stack slot or fresh allocation and flows directly into adjacent counted loop `L2`
-    // over the identical range `init..n` that consumes `buf[i]` (with no other readers of `buf` and no
-    // aliasing write in `L2` against any load in `L1`), inline `L1`'s pure computation before `L2`'s load
-    // and bypass `L1`, leaving `L1` and `buf` dead for `Opt::run` / `dead_allocs` and exposing the fused
-    // single loop to vectorization on the next round.
     fn fuse_adjacent(
         self: &mut Self,
         b: &mut Body,
@@ -2091,7 +1638,6 @@ extend LoopOpt {
                 pred_ready = true;
             }
             let exit1 = b.edge_target(out1_edge);
-            // Walk unconditional pure single-predecessor chain `exit1 -> ... -> p2 -> h2`.
             let mut cur = exit1;
             let mut p2 = NONE;
             let mut h2 = NONE;
@@ -2119,7 +1665,6 @@ extend LoopOpt {
                 }
                 let nxt = b.edge_target(tc.a);
                 if nxt != h1 && nxt as usize < nb && inner[nxt as usize] == nxt && preh[nxt as usize] == cur && lparent[nxt as usize] == lparent[h1 as usize] {
-                    // Confirm `nxt` is an innermost candidate loop.
                     let mut is_cand = false;
                     for c2 in 0..self.cand_buf.len() {
                         if self.cand_buf[c2] == nxt {
@@ -2141,7 +1686,6 @@ extend LoopOpt {
             if h2 == NONE || p2 == NONE {
                 continue;
             }
-            // Inspect `u1`: must have exactly one non-volatile scalar `O_STORE` to `buf[i1]`, plus pure/load ops.
             let u1b = b.blocks[u1 as usize];
             if u1b.param_len != 0 || u1b.len < 2 || u1b.len > 64 {
                 continue;
@@ -2211,7 +1755,6 @@ extend LoopOpt {
             }
             let scale1 = scale_of(sa);
             let st_off = (sa.c as i32) as i64 + (st.c as i32) as i64;
-            // Inspect `L2` (`h2`, `p2`): counted loop with matching `init`, `n`, `signed`, `ne`, sole exit `h2`.
             let r2 = lb_at[h2 as usize];
             let n_l2 = r2 as u32 - (r2 >> 32) as u32;
             if n_l2 < 2 || n_l2 > 8 {
@@ -2257,7 +1800,6 @@ extend LoopOpt {
             if !fuse_same_val(b, init1, init2) {
                 continue;
             }
-            // Verify `h2` is the sole exit of `L2`, every back-edge steps `iv2 + 1`, and check `L2` writes.
             let mut l2_ok = true;
             let mut l2_back = 0u32;
             let mut l2_stores = StaticVector::<u32, 16>::new();
@@ -2311,7 +1853,6 @@ extend LoopOpt {
             if u1_loads.len() > 0 && l2_unknown_write {
                 continue;
             }
-            // Check alias safety between `u1_loads` and `l2_stores` using `self.apart(cl, ...)`.
             if u1_loads.len() > 0 && l2_stores.len() > 0 {
                 if cl.acc.len() == 0 {
                     continue;
@@ -2347,7 +1888,6 @@ extend LoopOpt {
                     continue;
                 }
             }
-            // Locate all `buf[i2]` `ptradd`s and `load`s in `e2`.
             let e2b = b.blocks[e2 as usize];
             if e2b.len < 2 {
                 continue;
@@ -2380,12 +1920,6 @@ extend LoopOpt {
             if !e2_ok || first_ld == NONE || ld_addrs.len() == 0 {
                 continue;
             }
-            // Whole-function exclusivity scan:
-            // - no block outside `{h1, u1}` uses `iv1` or any inst in `h1`/`u1`,
-            // - `st_addr` is only used by `st_idx`,
-            // - every `ld_addr` is only used by `ld_insts`,
-            // - `buf` (and any `O_SLOTADDR slot_id`) is only used by `st_addr`, `ld_addrs`, pre-loop `O_MEMSET`,
-            //   or (for heap `ALLOC_FRESH`) `ALLOC_FREE` / null `O_ICMP`.
             let mut excl_ok = true;
             for k in 0..nb {
                 let bk = b.blocks[k];
@@ -2444,8 +1978,6 @@ extend LoopOpt {
             if !excl_ok {
                 continue;
             }
-            // Rewrite: build `e2_new` with `u1`'s pure body inlined before `first_ld`, replace `ld_insts` with
-            // the fused value, remap any other blocks in `L2`, redirect `h2 -> e2_new`, and bypass `L1`.
             let e2_new = b.blocks.len() as u32;
             let new_start = b.insts.len() as u32;
             let mut u1_map = Vector::<Value>::new();
@@ -2488,7 +2020,6 @@ extend LoopOpt {
                 },
             );
             push_count(b, e2);
-            // Redirect `h2`'s in-loop branch edge from `e2` to `e2_new`.
             let noargs: []Value = [];
             let new_in2 = b.edge(e2_new, noargs);
             let h2_ti = hb2.start + hb2.len - 1;
@@ -2497,7 +2028,6 @@ extend LoopOpt {
             } else {
                 b.insts[h2_ti as usize].c = new_in2;
             }
-            // Remap any remaining blocks in `L2` that reference instructions from `e2` (including `ld_insts`).
             for j in 0..l2_blks.len() {
                 let k = l2_blks[j];
                 if k == h2 || k == e2 {
@@ -2509,7 +2039,6 @@ extend LoopOpt {
                     b.insts[i as usize] = ni;
                 }
             }
-            // Bypass `L1`: `p1` jumps directly to `exit1`.
             let p1b = b.blocks[p1 as usize];
             let p1_ti = p1b.start + p1b.len - 1;
             let skip_edge = b.edge(exit1, noargs);
@@ -2525,10 +2054,6 @@ extend LoopOpt {
         return false;
     }
 
-    // Collapse single-trip outer strip-mine wrappers (e.g. a bounded `for i in 0..32` whose preemption
-    // chunk budget covers all remaining iterations on entry): when constant preheader arguments fold the
-    // entry chain into an inner loop and every reachable back-edge to the outer header is proven to exit
-    // it, redirect those back-edges to the outer exit and fold the entry chain branches.
     fn collapse_outer(
         self: &mut Self,
         b: &mut Body,
@@ -2617,7 +2142,6 @@ extend LoopOpt {
         }
         let h_k = raw_const(b, h_kv) & mask_of(type_bits(h_ty, ptr));
         let h_exits = ast::pick(in_b, opposite(h_cmp), h_cmp);
-        // Symbolically evaluate iteration 1 along the entry chain from `h` using constant preheader args.
         let mut env_k = StaticVector::<Value, 96>::new();
         let mut env_v = StaticVector::<u64, 96>::new();
         let mut any_const = false;
@@ -2696,8 +2220,6 @@ extend LoopOpt {
         if ih == NONE {
             return false;
         }
-        // BFS from `ih` within `h`'s loop (without crossing `h`) to collect all reachable back-edges and
-        // single-predecessor links inside the inner region.
         fill(&mut self.ot_reach, nb, false);
         fill(&mut self.ot_pred_cnt, nb, 0);
         fill(&mut self.ot_pred_of, nb, NONE);
@@ -2734,9 +2256,7 @@ extend LoopOpt {
                 }
             }
         }
-        // Also count the entry edge into `ih` so `ot_pred_cnt[ih]` reflects all live predecessors.
         self.ot_pred_cnt[ih as usize] += 1;
-        // Prove every reachable back-edge to `h` forces `h` to take `out_edge`.
         for j in 0..back_src.len() {
             let src = back_src[j];
             let ed = back_edge[j];
@@ -2778,7 +2298,6 @@ extend LoopOpt {
                 return false;
             }
         }
-        // Check exit redirection target (`out_edge`, or through a 0-param single-jump trampoline).
         let eb = b.edge_target(out_edge);
         let ebk = b.blocks[eb as usize];
         let mut exit_tgt = eb;
@@ -2799,8 +2318,6 @@ extend LoopOpt {
                 return false;
             }
         }
-        // Verify no block outside `h`'s loop (other than an exclusively-owned trampoline `skip_blk`) reads
-        // any parameter or instruction of `h`, and no other block enters `skip_blk`.
         for k in 0..nb {
             if skip_blk != NONE && k as u32 != h {
                 b.succ_edges(term(b, k as u32), &mut self.edges);
@@ -2829,7 +2346,6 @@ extend LoopOpt {
                 }
             }
         }
-        // Apply the collapse: fold entry chain branches and redirect reachable back-edges to `exit_tgt`.
         for j in 0..chain_blks.len() {
             if chain_is_br[j] {
                 let bk = b.blocks[chain_blks[j] as usize];
@@ -2872,11 +2388,6 @@ extend LoopOpt {
         return true;
     }
 
-    // Eliminate a countdown / preemption-tick check inside bounded innermost loop `h` (which may have
-    // early `break` exits): when a dominating header or latch comparison proves at most `M` iterations
-    // and header parameter `tk` starts at constant `C`, steps by `-S` on every reachable non-triggered
-    // back-edge, and can never satisfy the check within `M` steps, replace the check branch with a jump
-    // to its non-triggered edge.
     fn elide_countdown(self: &mut Self, b: &mut Body, ptr: u32, h: u32, p: u32, inner: []u32, dpre: []u32, dpost: []u32) bool {
         let tp = term(b, p);
         if tp.op != O_JMP || b.edge_target(tp.a) != h {
@@ -2901,7 +2412,6 @@ extend LoopOpt {
             return false;
         }
         let hb = b.blocks[h as usize];
-        // Find the tightest proven iteration upper bound from any dominating exit branch.
         let mut best_m = NONE;
         let mut best_eb = NONE;
         for qi in 0..hb.param_len as u32 {
@@ -2912,8 +2422,6 @@ extend LoopOpt {
             }
             let wbits = type_bits(ty, ptr);
             let wmask = mask_of(wbits);
-            // Bit-clearing induction (`iv_next = iv & (iv - 1)`): terminates in at most `wbits` iterations
-            // regardless of the initial value when a dominating exit branch leaves on `iv == 0` / `iv_next == 0`.
             let mut is_bitclr = true;
             let mut bc_next_same = VNONE;
             for bi in 0..back_edge.len() {
@@ -3130,7 +2638,6 @@ extend LoopOpt {
             return false;
         }
         let nb = b.blocks.len();
-        // Look for a countdown header parameter `tk` whose check branch can never trigger within `best_m`.
         for qi in 0..hb.param_len as u32 {
             let tk = VPARAM | hb.param_start + qi;
             let ty = b.params[(hb.param_start + qi) as usize];
@@ -3201,7 +2708,6 @@ extend LoopOpt {
                 if !countdown_safe(c_init, step, bits, n_max, kind) {
                     continue;
                 }
-                // Verify by induction that ignoring `dead_edge`, every reachable back-edge passes `tk_next`.
                 fill(&mut self.ot_reach, nb, false);
                 self.ot_q.truncate(0);
                 self.ot_reach[h as usize] = true;
@@ -3381,8 +2887,6 @@ extend LoopOpt {
         if !finite {
             return false;
         }
-        // Reject if any block outside the loop reads a value defined inside the loop, or any exit block
-        // parameter marked dead (`dead_arg`).
         let scanned = !any_dead_arg && self.close_scan(h, b.blocks.len(), dpre, dpost);
         let nscan = if scanned {
             self.xscan.len()
@@ -3461,8 +2965,6 @@ extend LoopOpt {
         return true;
     }
 
-    // Whether `v` is the result of a `__sc_cancel_tick` call in loop `h`, or a non-header loop-block
-    // parameter whose every in-loop incoming edge passes constant `0` or such a call.
     const fn is_cancel_val(self: &Self, b: &Body, h: u32, v: Value) bool {
         if self.cancel_sym == NONE || v == VNONE || (v & VFLAG) != 0 {
             return false;
@@ -3515,8 +3017,6 @@ extend LoopOpt {
         return saw_call;
     }
 
-    // When `t` is the cancellation branch of a combined loop safepoint (`__sc_cancel_tick() != 0`),
-    // return its out-of-loop cancel-ladder edge; else `NONE`.
     const fn cancel_exit_edge(self: &Self, b: &Body, h: u32, t: Inst) u32 {
         if self.cancel_sym == NONE || t.op != O_BR || (t.a & (VPARAM | VFLAG)) != 0 || t.a == VNONE {
             return NONE;
@@ -3555,9 +3055,6 @@ extend LoopOpt {
         return NONE;
     }
 
-    // Additional guaranteed-finiteness proofs for `dead_loop` beyond `cf_test` without wrap guard:
-    // pointer induction variables (`O_PTRADD` with `inbounds` or unit byte step), checked unit steps
-    // (`O_ADDO`/`O_SUBO`), and shrinking unsigned shifts/divisions (`O_LSHR` by `1..w`, `O_UDIV` by `>= 2`).
     fn dead_finite_extra(self: &mut Self, b: &Body, ptr: u32, h: u32, p: u32, eb: u32) bool {
         let hb = b.blocks[h as usize];
         let pe = term(b, p).a;
@@ -3712,14 +3209,6 @@ extend LoopOpt {
         return false;
     }
 
-    // Replace loop `h` (preheader `p`, blocks `lblocks`, `size` instructions) by the values it leaves with
-    // (the module comment), when no instruction of it has an effect or traps, it leaves only by a counted
-    // exit, each value it leaves with is a polynomial of the iteration, and the copies of the iterations
-    // take at most `budget` instructions. A loop with effects stays, its exit edge entering a block that
-    // computes the polynomial values it leaves with (the others pass through), when it leaves only by the
-    // counted exit (or never comes back: a return, a panic, a trap) and needs no guard. A loop of one block
-    // whose one effect fills or copies consecutive elements (`mem_run`) goes too, a `memset` or `memcpy` in
-    // its place (LLVM's loop idiom recognition). Whether it did.
     fn final_values(
         self: &mut Self,
         b: &mut Body,
@@ -3737,7 +3226,6 @@ extend LoopOpt {
         }
         let mut eb = NONE;
         let mut pure = true;
-        // The stores and loads of a fill or copy (`mem_run`, `mem_pairs`): the first of each, NONE for none.
         let mut sts = StaticVector::<u32, MR_PAIRS>::new();
         let mut lds = StaticVector::<u32, MR_PAIRS>::new();
         for j in 0..self.lblocks.len() {
@@ -3769,7 +3257,6 @@ extend LoopOpt {
                 if self.inl[x as usize] {
                     continue;
                 }
-                // A failure path (a bounds check's panic) never comes back.
                 let op = term(b, x).op;
                 if op == O_PANIC || op == O_UNREACHABLE {
                     pure = false;
@@ -3784,8 +3271,6 @@ extend LoopOpt {
         if eb != h && eb != self.latch || !self.cf_test(b, ptr, h, p, eb) {
             return false;
         }
-        // A store and its load are no effect when they fill or copy, else the loop stays; so are stores
-        // of the loads of the same bytes of an element, which copy it.
         let mut run = Option::<MemRun>::None;
         let st = if sts.len() == 1 {
             sts[0]
@@ -3797,7 +3282,6 @@ extend LoopOpt {
         } else {
             NONE
         };
-        // Not a loop the vectorizer left its rest to: those few iterations stay inline.
         let rest = (b.blocks[h as usize].flags & (BLOCK_NOVEC | BLOCK_EPI)) != 0;
         if st != NONE && lds.len() <= 1 && pure && !rest {
             run = self.mem_run(b, ptr, cl, h, eb, st, ld);
@@ -3816,13 +3300,11 @@ extend LoopOpt {
         if (sts.len() != 0 || lds.len() != 0) && run.is_none() {
             pure = false;
         }
-        // Every test before `close` changes the body: a failed one leaves it as it was.
         if !pure && self.cf_guard || !self.close_plan(b, h, dpre, dpost) {
             return false;
         }
         let t0 = term(b, eb);
         let out0 = ast::pick(self.inl[b.edge_target(t0.b) as usize], t0.c, t0.b);
-        // The exit edge's arguments once `close` lands it: its own, then the `lout` values its target lands.
         self.cf_leave.truncate(0);
         for q in 0..b.edge_nargs(out0) {
             self.cf_leave.push(b.edge_arg(out0, q));
@@ -3843,14 +3325,10 @@ extend LoopOpt {
             }
         }
         self.cf_resolve(b, ptr);
-        // The values that leave as polynomials in their types' bits, of degrees up to CF_DEG (`cf_poly`):
-        // all of them when the loop goes, at least one when it stays.
         let na = self.cf_leave.len() as u32;
         fill(&mut self.cf_poly, na as usize, false);
         let mut d: u32 = 0;
         let mut any = false;
-        // A loop that stays computes its counter for its test: the counter's values leave as they are,
-        // unless the start and the bound are constants (the values are).
         let qi = ((self.cf_q & ~VPARAM) - b.blocks[h as usize].param_start) as usize;
         let qn = self.cf_next[qi];
         let known = is_const(b, self.cf_init[qi]) && (self.cf_bound == VNONE || is_const(b, self.cf_bound));
@@ -3876,9 +3354,6 @@ extend LoopOpt {
         if !pure && !any {
             return false;
         }
-        // The instructions the values and the counter's test read, in an order each one's operands of
-        // the same iteration come first; the header parameters they read, and those parameters' back
-        // edge values.
         fill(&mut self.cf_idx, b.insts.len(), NONE);
         fill(&mut self.cf_need, self.cf_init.len(), false);
         self.cf_order.truncate(0);
@@ -3896,8 +3371,6 @@ extend LoopOpt {
         self.close_apply(b);
         let t = term(b, eb);
         let out = ast::pick(self.inl[b.edge_target(t.b) as usize], t.c, t.b);
-        // The block that computes the values (the iterations 0 to `d`, the trip count, the values), with a
-        // parameter per value that passes through.
         let xb = b.blocks.len() as u32;
         let start = b.insts.len() as u32;
         let ps = b.params.len() as u32;
@@ -4024,7 +3497,6 @@ extend LoopOpt {
             }
         }
         if !pure {
-            // The exit edge enters the block with the values that pass through.
             self.proxy.push(target);
             self.args.truncate(0);
             for q in 0..na {
@@ -4054,8 +3526,6 @@ extend LoopOpt {
         while self.owner.len() < b.insts.len() {
             self.owner.push(xb);
         }
-        // The preheader enters the block, or a guard that enters it when the bound lets the counter step
-        // without wrapping and the loop otherwise.
         let mut to = xb;
         if self.cf_guard {
             to = b.blocks.len() as u32;
@@ -4091,13 +3561,6 @@ extend LoopOpt {
         return true;
     }
 
-    // The fill or copy that store `st` (and load `ld` for a copy, else NONE) of loop `h` makes, when each
-    // iteration writes the element after the last one (`MemRun`): the store's address `base + r * n + off`
-    // (`r` a header parameter stepping by 1, `base` from before the loop, `n` the stored bytes), its value
-    // from before the loop of one byte (a fill), or the load of `src + r * n + off` that the store alone
-    // reads, its bytes apart from the store's (a copy). The loop is one block, or a header that exits (`eb`)
-    // and a latch: a store in the header runs once more than the back edge, one in the latch as often.
-    // None else.
     fn mem_run(self: &mut Self, b: &Body, ptr: u32, cl: Classes, h: u32, eb: u32, st: u32, ld: u32) Option<MemRun> {
         let none = Option::<MemRun>::None;
         if self.lblocks.len() > 2 {
@@ -4179,7 +3642,6 @@ extend LoopOpt {
                 m.byte = t.b;
                 return Some(m);
             }
-            // A constant of one byte repeated.
             if !is_const(b, t.b) {
                 return none;
             }
@@ -4209,8 +3671,6 @@ extend LoopOpt {
         return Some(m);
     }
 
-    // Whether instruction `by` of the loop alone reads value `v`: no other instruction's operand, no edge's
-    // argument.
     fn read_only_by(self: &mut Self, b: &Body, v: Value, by: u32) bool {
         for j in 0..self.lblocks.len() {
             let bk = b.blocks[self.lblocks[j] as usize];
@@ -4238,11 +3698,6 @@ extend LoopOpt {
         return true;
     }
 
-    // The copy that stores `sts` of the loads `lds` make (`mem_run`'s with more than one pair): each store's
-    // value the load of its own type of one of `lds`, which it alone reads, its bytes apart from every
-    // store's; the stores through `dst + r * e + off` and the loads through `src + r * e + off'`, `e` the
-    // scale of both addresses, at the same offsets from the lowest, the pairs covering `e` bytes once (each
-    // iteration copies element `r` whole), in one block. None else.
     fn mem_pairs(self: &mut Self, b: &Body, ptr: u32, cl: Classes, h: u32, eb: u32, sts: []u32, lds: []u32) Option<
         MemRun
     > {
@@ -4273,7 +3728,6 @@ extend LoopOpt {
             byte: VNONE,
             extra: extra,
         };
-        // Per pair, the stored bytes' offset from the destination's element and the loaded one's.
         let mut offs = StaticVector::<(i64, i64, u32), MR_PAIRS>::new();
         for x in 0..sts.len() {
             let t = b.insts[sts[x] as usize];
@@ -4304,14 +3758,12 @@ extend LoopOpt {
                 }
             }
         }
-        // The pairs by offset: one after another from the lowest, the source's alike, `e` bytes in all.
         let mut lo: i64 = 0x7FFFFFFF;
         for x in 0..offs.len() {
             lo = lo.min(offs[x].0);
         }
         let mut at = lo;
         let mut slo: i64 = 0;
-        // Each round takes the pair at `at`: at most one per pair.
         for _ in 0..offs.len() {
             let mut f = NONE;
             for x in 0..offs.len() {
@@ -4336,9 +3788,6 @@ extend LoopOpt {
         return Some(m);
     }
 
-    // Address `a` plus offset `c` of an access of `n` bytes in loop `h` as `base + r * n + off`: `base` from
-    // before the loop, `r` header parameter `idx` (its index among the header's) stepping by 1 (`cf_next`).
-    // (VNONE, 0, 0) when not.
     const fn run_addr(self: &Self, b: &Body, h: u32, a: Value, c: u32, n: u32, allow_base: Value) (Value, u32, u32) {
         let no = (VNONE, 0u32, 0u32);
         if (a & (VPARAM | VFLAG)) != 0 || a == VNONE || !self.defined_in(a) {
@@ -4364,8 +3813,6 @@ extend LoopOpt {
         return (x.a, j, x.c.wrapping_add(c));
     }
 
-    // The `memset` or `memcpy` of fill or copy `m` of a loop whose back edge runs `count` times (the store
-    // `count` + `extra` times), from its first index `cf_init`, in the block `final_values` builds.
     fn mem_put(self: &Self, b: &mut Body, ptr: u32, m: MemRun, count: Value) {
         let at = self.cf_at;
         let it = ast::pick(ptr == 8, T_I64, T_I32);
@@ -4400,10 +3847,6 @@ extend LoopOpt {
         let _ = b.push_at(Inst { op: O_MEMSET, ty: T_NONE, aux: 0, a: d, b: v, c: len }, at);
     }
 
-    // Whether block `eb`'s branch leaves loop `h` (preheader `p`) by a counted test: a comparison of a
-    // value the loop does not define (`cf_bound`) with header parameter `q` plus an invariant, `q` stepping
-    // by a constant, the loop running while the counter moves towards the bound (or differs from it, by
-    // steps of 1). Sets the `cf_*` fields of the test, `cf_init` and `cf_next`.
     fn cf_test(self: &mut Self, b: &Body, ptr: u32, h: u32, p: u32, eb: u32) bool {
         let hb = b.blocks[h as usize];
         let pe = term(b, p).a;
@@ -4442,7 +3885,6 @@ extend LoopOpt {
         if stay == C_NE && is_const(b, bound) && raw_const(b, bound) == 0 && self.bit_count(b, ptr, x) {
             return true;
         }
-        // The counter: `x` itself or `x` less an invariant.
         let mut q = x;
         if (x & VPARAM) == 0 {
             let xi = b.insts[x as usize];
@@ -4509,8 +3951,6 @@ extend LoopOpt {
         if ne {
             return true;
         }
-        // The counter steps past the last value the test lets through without wrapping when the bound is at
-        // most `limit` (counting up) or at least it (counting down).
         let ns1: u64 = ast::pick(ns, 1, 0);
         let lim = if up {
             type_max(w, signed).wrapping_sub(c as u64).wrapping_add(1).wrapping_sub(ns1)
@@ -4526,11 +3966,9 @@ extend LoopOpt {
         if is_const(b, bound) {
             return le::icmp(cond, ty, ptr, raw_const(b, bound), self.cf_limit);
         }
-        // Proved non-wrapping counter step (`ARITH_NSW`/`ARITH_NUW`) never wraps past the bound.
         if signed && (si.aux & ARITH_NSW) != 0 || !signed && (si.aux & ARITH_NUW) != 0 {
             return true;
         }
-        // A bound whose bits keep it at most the limit (`n & -4` for a step of 4, say).
         if up && top_of(b, bound, w, 4) <= self.cf_limit && (!signed || self.cf_limit <= type_max(w, true)) {
             return true;
         }
@@ -4542,9 +3980,6 @@ extend LoopOpt {
         return true;
     }
 
-    // Whether the loop runs while `x` is not 0, `x` a header parameter `q` (or its next value) that steps by
-    // `q & (q - 1)` (it runs popcount(x) more times: CB_POP) or `q >> 1` (bit length: CB_LEN), LLVM's loop
-    // idiom recognition of bit counts. Sets the test's `cf_*` fields.
     const fn bit_count(self: &mut Self, b: &Body, ptr: u32, x: Value) bool {
         let hb = b.blocks[self.cf_h as usize];
         let mut q = VNONE;
@@ -4598,14 +4033,10 @@ extend LoopOpt {
         return true;
     }
 
-    // Whether `v` is a parameter of the loop's header.
     const fn header_param(self: &Self, v: Value) bool {
         return v != VNONE && (v & VPARAM) != 0 && self.powner[(v & ~VPARAM) as usize] == self.cf_h;
     }
 
-    // The facts of the header parameters (`cf_hp`): each one that steps by itself plus a polynomial that
-    // does not read it is one degree above that polynomial; rounds until none resolves. The counter's
-    // values lie between its start and the bound.
     fn cf_resolve(self: &mut Self, b: &Body, ptr: u32) {
         let np = self.cf_init.len();
         self.cf_hp.truncate(0);
@@ -4621,8 +4052,6 @@ extend LoopOpt {
         }
         self.cf_base = lo;
         let n = (hi - lo) as usize;
-        // The facts and linear forms are read only where `cf_st` and `cf_lst` are set: they only grow, and
-        // `fact` and `lin` read the marks only at the loop's instructions, which `cf_clear` unsets.
         while self.cf_st.len() < n {
             self.cf_st.push(0);
         }
@@ -4636,7 +4065,6 @@ extend LoopOpt {
         grow_poly(&mut self.cf_lre, n);
         self.cf_clear(b, true);
         let hs = b.blocks[self.cf_h as usize].param_start;
-        // Each round resolves at least one parameter.
         for _ in 0..np + 1 {
             let mut any = false;
             for j in 0..np {
@@ -4646,7 +4074,6 @@ extend LoopOpt {
                 self.cf_clear(b, true);
                 let q = VPARAM | hs + j as u32;
                 let w = type_bits(b.params[(hs + j as u32) as usize], ptr);
-                // `q ^ k`, `k` the same on every iteration: it alternates.
                 let k = self.toggle_by(b, q, self.cf_next[j]);
                 if k != VNONE {
                     let fk = self.fact(b, ptr, k);
@@ -4695,7 +4122,6 @@ extend LoopOpt {
         self.cf_clear(b, false);
     }
 
-    // The other operand `k` when `v` is `q ^ k` (an instruction of the loop), else VNONE.
     const fn toggle_by(self: &Self, b: &Body, q: Value, v: Value) Value {
         if v == VNONE || (v & (VPARAM | VFLAG)) != 0 || !self.defined_in(v) || b.insts[v as usize].op != O_XOR {
             return VNONE;
@@ -4710,7 +4136,6 @@ extend LoopOpt {
         };
     }
 
-    // Forget the facts of the loop's instructions (`lin`'s too when `lin` holds).
     const fn cf_clear(self: &mut Self, b: &Body, lin: bool) {
         for j in 0..self.lblocks.len() {
             let bk = b.blocks[self.lblocks[j] as usize];
@@ -4723,8 +4148,6 @@ extend LoopOpt {
         }
     }
 
-    // The interval of the counter's values (`f`, `w` bits) while the loop runs: from its start to the
-    // last value the test lets through plus a step, the bounds its type's where they are not constants.
     const fn counter_range(self: &Self, b: &Body, f: &mut Poly, w: u32) {
         let x0 = self.cf_init[((self.cf_q & ~VPARAM) - b.blocks[self.cf_h as usize].param_start) as usize];
         if self.cf_ne || !self.cf_signed && w >= 64 {
@@ -4746,8 +4169,6 @@ extend LoopOpt {
         };
         let mut far = ast::pick(self.cf_up, tmax, tmin);
         if is_const(b, self.cf_bound) {
-            // The counted test keeps the step past the last value from wrapping (`cf_limit`), so the exit
-            // value fits; adding the bound last keeps the sum in range at the type's extremes.
             let bv = int_value(raw_const(b, self.cf_bound), w, self.cf_signed);
             let d = c - 1 + ns;
             far = if self.cf_up {
@@ -4770,7 +4191,6 @@ extend LoopOpt {
         f.m = w as u8;
     }
 
-    // What value `v` is as a function of the iteration (`Poly`), for the header parameters' facts at hand.
     fn fact(self: &mut Self, b: &Body, ptr: u32, v: Value) Poly {
         if v == VNONE || !self.defined_in(v) {
             return const_fact(b, ptr, v);
@@ -4818,7 +4238,6 @@ extend LoopOpt {
                 tog_of(tog_of(fa, fb, w), fc, w)
             };
         } else if t.op == O_SELECT && (fa.st != PS_YES || fa.deg != 0) {
-            // A condition the intervals decide picks its side.
             let d = self.decide(b, ptr, t.a);
             r = if d == 1 {
                 fb
@@ -4836,7 +4255,6 @@ extend LoopOpt {
             } else if fa.deg == 0 && fb.deg == 0 && fc.deg == 0 {
                 r = p_inv(w);
             } else if t.op == O_SELECT {
-                // A condition the same on every iteration picks one side for the whole loop.
                 r = either(fb, fc, w);
             } else {
                 r = op_fact(b, ptr, t, fa, fb, w);
@@ -4847,8 +4265,6 @@ extend LoopOpt {
         return r;
     }
 
-    // Whether condition `v` (an integer comparison) holds on every iteration (1), on none (0), or neither
-    // is known (2), by its operands' intervals.
     fn decide(self: &mut Self, b: &Body, ptr: u32, v: Value) u8 {
         if (v & (VPARAM | VFLAG)) != 0 || b.insts[v as usize].op != O_ICMP {
             return 2;
@@ -4882,8 +4298,6 @@ extend LoopOpt {
         };
     }
 
-    // Value `v` as `coef` times header parameter `q` plus a polynomial `rest` that does not read `q`
-    // (`rest.st` PS_NO when it is not one, PS_UNKNOWN when it reads a parameter not resolved yet).
     fn lin(self: &mut Self, b: &Body, ptr: u32, v: Value, q: Value) Lin {
         if v == q {
             return Lin { coef: 1, rest: p_zero(type_bits(b.type_of(v), ptr)) };
@@ -4930,8 +4344,6 @@ extend LoopOpt {
                 r = Lin { coef: c, rest: arith_fact(O_MUL, x.rest, p_const(w, m), w) };
             }
         } else if t.op == O_SEXT || t.op == O_ZEXT || t.op == O_TRUNC {
-            // An extension keeps the parameter's term modulo the bits it extends, a truncation modulo its
-            // own: the rest's bits bound both.
             let x = self.lin(b, ptr, t.a, q);
             if x.coef == 0 {
                 r = Lin { coef: 0, rest: self.fact(b, ptr, v) };
@@ -4950,7 +4362,6 @@ extend LoopOpt {
                 };
             }
         } else if t.op == O_SELECT && self.fact(b, ptr, t.a).st == PS_YES && self.fact(b, ptr, t.a).deg == 0 {
-            // Sides of one term on a condition the same on every iteration.
             let x = self.lin(b, ptr, t.b, q);
             let y = self.lin(b, ptr, t.c, q);
             if x.coef == y.coef {
@@ -4975,9 +4386,6 @@ extend LoopOpt {
         return r;
     }
 
-    // Add value `v`'s instructions to the order (`cf_order`, `cf_idx`) after those it reads, and the
-    // header parameters it reads to `cf_need` with their back edge values; false when it reads another
-    // block's parameter of the loop or an instruction with an effect.
     fn cf_visit(self: &mut Self, b: &Body, v: Value) bool {
         if v == VNONE || !self.defined_in(v) {
             return true;
@@ -5013,7 +4421,6 @@ extend LoopOpt {
         return true;
     }
 
-    // Value `v` at iteration `k` in the block that computes the values.
     const fn cf_of(self: &Self, b: &Body, v: Value, k: u32) Value {
         if v == VNONE || !self.defined_in(v) {
             return v;
@@ -5025,8 +4432,6 @@ extend LoopOpt {
         return self.cf_val[(k * self.cf_order.len() as u32 + self.cf_idx[v as usize]) as usize];
     }
 
-    // The trip count, in the counter's type: the iterations whose test keeps the loop running, the
-    // tested value starting at `x0` and stepping by `cf_c` towards the bound.
     fn cf_count(self: &Self, b: &mut Body, x0: Value) Value {
         let at = self.cf_at;
         let ty = b.type_of(x0);
@@ -5050,7 +4455,6 @@ extend LoopOpt {
             let one = b.push_at(iconst_of(ty, 1), at);
             far = b.push_at(bin(ast::pick(self.cf_up, O_ADD, O_SUB), ty, bound, one), at);
         }
-        // A start past the bound runs no iteration; at the bound the difference is 0.
         let past = if self.cf_up {
             ast::pick(self.cf_signed, ast::pick(self.cf_c == 1, C_SGT, C_SGE), ast::pick(self.cf_c == 1, C_UGT, C_UGE))
         } else {
@@ -5076,10 +4480,6 @@ extend LoopOpt {
         return b.push_at(Inst { op: O_SELECT, ty: ty, aux: 0, a: cond, b: zero, c: diff }, at);
     }
 
-    // Value `v` after `count` iterations: its values at iterations 0 to its degree give the coefficients of
-    // its polynomial in the binomial basis (their differences), and the value is the sum of each
-    // coefficient times the binomial of `count` (a pointer: its first value plus that sum of byte
-    // differences).
     fn cf_value(self: &mut Self, b: &mut Body, ptr: u32, v: Value, count: Value) Value {
         let at = self.cf_at;
         let f = self.fact(b, ptr, v);
@@ -5116,7 +4516,6 @@ extend LoopOpt {
                 },
             );
         }
-        // The differences: after round r, s[r] is the coefficient of binomial (count, r).
         for r in 1..d + 1 {
             let mut k = d;
             while k >= r {
@@ -5130,8 +4529,6 @@ extend LoopOpt {
         } else {
             s[0]
         };
-        // The binomials in a type of the value's or the count's bits and the shifts their factorials
-        // take out, at most 128.
         let shift = factorial_twos(d);
         let wide = ast::pick(w.max(cw) + shift <= 64, T_I64, T_I128);
         let kw = if d >= 2 {
@@ -5172,12 +4569,6 @@ extend LoopOpt {
         return total;
     }
 
-    // ---- Vectorization ----
-
-    // Whether header parameter `pv` (of type `ty`) of loop body `u`, whose back edge passes it body value `a`,
-    // is a first-order recurrence the vectors carry (`vfop`): lanes of its type, `a` of that type and made
-    // before every read of `pv`, which no instruction reads but through its operands (no call, no `vop`)
-    // and no edge passes on.
     const fn first_order(self: &mut Self, b: &Body, ptr: u32, u: u32, pv: Value, a: u32, ty: u8) bool {
         if !(is_int(ty) && ty != T_I128 && ty != T_PTR || is_float(ty)) || !self.lane_size(ty, ptr) || b.insts[a as usize].ty != ty {
             return false;
@@ -5200,10 +4591,6 @@ extend LoopOpt {
         return true;
     }
 
-    // Before copy `c` (of `nv`) of an instruction of body `ub`: each recurrence's lanes for the copy
-    // (`vfov`) once the copy's vector of its value and the one before are made, the first copy's from the
-    // vector loop's parameter (from `fp`, one per recurrence): the vectors in a row from the before one's
-    // last lane (a `shuffle` of indexes `lanes - 1`, `lanes`, ..).
     fn vslides(self: &mut Self, b: &mut Body, ub: Block, nv: u32, c: u32, fp: Value, l: u32) {
         for r in 0..self.vfop.len() as u32 {
             let at = (r * nv + c) as usize;
@@ -5234,7 +4621,6 @@ extend LoopOpt {
         }
     }
 
-    // Drop the refusal of the loop whose header is at `l` (`report`), which a later round vectorized.
     const fn unreject(self: &mut Self, l: Loc) {
         let k = self.refusal(l);
         if k != NONE {
@@ -5243,7 +4629,6 @@ extend LoopOpt {
         }
     }
 
-    // Keep the refusal of loop `h` (`rkept`), which a transform copies.
     const fn keep_refusal(self: &mut Self, b: &Body, h: u32) {
         let k = self.refusal(b.lines[b.locs[b.blocks[h as usize].start as usize] as usize]);
         if k != NONE {
@@ -5251,7 +4636,6 @@ extend LoopOpt {
         }
     }
 
-    /// Forget the refusals (`report`): a body's loop rounds start.
     pub(package) fn reset_refusals(self: &mut Self) {
         self.rejected.truncate(0);
         self.rkept.truncate(0);
@@ -5259,7 +4643,6 @@ extend LoopOpt {
         self.bce_versioned.truncate(0);
     }
 
-    // The index of the refusal of the loop whose header is at `l` in `rejected`, NONE when none.
     const fn refusal(self: &Self, l: Loc) u32 {
         for k in 0..self.rejected.len() {
             let r = self.rejected[k].0;
@@ -5270,16 +4653,12 @@ extend LoopOpt {
         return NONE;
     }
 
-    // The plan fails for reason `why` (`report`), about an instruction of opcode `op` (0: none).
     const fn no(self: &mut Self, why: str<'static>, op: u8) bool {
         self.why = why;
         self.why_op = op;
         return false;
     }
 
-    // Whether loop `h` (preheader `p`, latch `u`, its blocks `lblocks`) vectorizes (the module comment), with
-    // `one` as scalar copies: sets the plan (`vk` ..`vone`). A plan with idioms or widening sums that does
-    // not hold is tried again without them.
     fn vplan(self: &mut Self, b: &Body, ptr: u32, fmath: u8, h: u32, p: u32, u: u32, cl: Classes, one: bool) bool {
         self.vnoid = false;
         self.vtried = false;
@@ -5310,7 +4689,6 @@ extend LoopOpt {
         let ub = b.blocks[u as usize];
         let q = self.viv;
         let qt = b.params[(q & ~VPARAM) as usize];
-        // A narrower counter indexes through its extensions alone (`VK_XIV`).
         let narrow = type_bytes(qt, ptr) != ptr && !one;
         if self.vsigned && !self.vrev {
             let init = b.edge_arg(term(b, p).a, (q & ~VPARAM) - hb.param_start);
@@ -5320,7 +4698,6 @@ extend LoopOpt {
             }
         }
         let tu = term(b, u);
-        // The body's instructions: the step, the reductions, then the rest in order.
         fill(&mut self.vk, ub.len as usize, 0);
         self.vred.truncate(0);
         self.vrup.truncate(0);
@@ -5390,7 +4767,6 @@ extend LoopOpt {
             }
             let at = b.insts[a as usize];
             if pv == q {
-                // By 1, or forward by a small constant 1..=16 (including dead-flag `O_ADDO`).
                 let add_ok = at.op == O_ADD || at.op == O_ADDO && !self.flag_used(b, u, a);
                 let kq = if add_ok && at.a == q && is_const(b, at.b) {
                     raw_const(b, at.b)
@@ -5407,8 +4783,6 @@ extend LoopOpt {
                 continue;
             }
             let ty = b.params[(hb.param_start + k) as usize];
-            // A value stepping by a constant or a value from before the loop: its lanes from the counter's
-            // iterations (`ind_at`).
             let kv = if at.op == O_ADD && at.a == pv {
                 at.b
             } else if at.op == O_ADD && at.b == pv || at.op == O_SUB && at.a == pv {
@@ -5441,8 +4815,6 @@ extend LoopOpt {
                 pv,
                 a,
             )) {
-                // An extreme or its first index: lanes the condition picks, the pair's lanes combined at the
-                // exit (`arg_exit`); the value's like a min or max (`vbeat`).
                 let mut rel: u16 = 0;
                 for x in 0..self.vam.len() {
                     rel = ast::pick(self.vam[x] == pv, self.vapr[x], rel);
@@ -5464,7 +4836,6 @@ extend LoopOpt {
                 self.vdr.push(0);
                 continue;
             }
-            // A sum that a select steps by 1 on a flag: a count in the lanes of the flag's mask (`cond_count`).
             let cn = if at.op == O_SELECT && !one {
                 self.cond_count(b, u, pv, a)
             } else {
@@ -5487,8 +4858,6 @@ extend LoopOpt {
                 self.vdr.push(0);
                 continue;
             }
-            // std's `f32::maximum` or `minimum` (`ieee_red`), a minimumNumber or maximumNumber of its own
-            // (`num_red`).
             let fi = if at.op == O_SELECT && !one {
                 let f = self.ieee_red(b, ptr, u, pv, a);
                 if f != 0 {
@@ -5501,20 +4870,16 @@ extend LoopOpt {
             };
             if at.op == O_SELECT && !one && fi == 0 {
                 let rel = self.minmax(b, ptr, fmath, u, pv, a);
-                // A float one with signed zeros: its lanes' extremes, run again in order on a zero (`vzr`;
-                // ordered when the loop stores).
                 let rz = if rel == NONE16 && is_float(ty) {
                     self.minmax(b, ptr, fmath | FM_NSZ, u, pv, a)
                 } else {
                     NONE16
                 };
-                // An update the select takes or skips: the update of the lanes the condition picks.
                 let w = if rel == NONE16 && rz == NONE16 {
                     self.cond_red(b, ptr, fmath, u, pv, a)
                 } else {
                     VNONE
                 };
-                // A flag that a comparison's flag sets or clears for good: the lanes' masks or'ed or and'ed.
                 let bo = if rel == NONE16 && rz == NONE16 && w == VNONE {
                     self.bool_red(b, ptr, p, u, k, pv, a)
                 } else {
@@ -5617,9 +4982,6 @@ extend LoopOpt {
                 self.vdr.push(0);
                 continue;
             }
-            // An integer product of lanes below 8 bytes (a vector multiply), an integer difference from the
-            // accumulator (its lanes' sums of what it takes away, added, `red_op`), a float sum or product, an
-            // ordered float difference from the accumulator.
             let int_op = at.op == O_ADD || at.op == O_SUB && at.a == pv || at.op == O_AND || at.op == O_OR || at.op == O_XOR || at.op == O_MUL && (one || type_bytes(
                 ty,
                 ptr,
@@ -5627,22 +4989,17 @@ extend LoopOpt {
             let assoc = (fmath & FM_ASSOC) != 0;
             let f_op = at.op == O_FADD || at.op == O_FMUL || at.op == O_FSUB && at.a == pv && !assoc;
             let ok_op = is_int(ty) && ty != T_I128 && int_op || is_float(ty) && f_op;
-            // An early exit's arguments: the vector loop hands an iteration a lane leaves in to the loop
-            // (`vexit_test`), which takes that exit itself.
             let red_shape = ok_op && at.ty == ty && at.a == pv != (at.b == pv) && self.reads(b, u, pv) - self.exit_reads(
                 b,
                 u,
                 pv,
             ) == 1 && self.reads(b, u, a) - self.exit_reads(b, u, a) == 1;
-            // A sum of a narrower value zero-extended: its lanes summed into wider accumulators; a sum or
-            // difference of a flag: a count in its mask's lanes (`widening`).
             let (wa, wn, wb) = if red_shape && (at.op == O_ADD || at.op == O_SUB) && is_int(ty) && !one {
                 self.widening(b, u, at, pv, ty)
             } else {
                 (0u32, VNONE, 0u32)
             };
             if !red_shape || wa == 0 && !self.lane_size(ty, ptr) {
-                // The value of the iteration before: its lanes from the vectors of `a` (`vfov`).
                 if !one && !self.vrev && !self.vexit && self.first_order(b, ptr, u, pv, a, ty) {
                     self.vfop.push(pv);
                     self.vfox.push(a);
@@ -5667,7 +5024,6 @@ extend LoopOpt {
             self.vwn.push(wb);
             self.vdr.push(ast::pick(wa != 0, self.vdot_at, 0u32));
         }
-        // The rest: addresses, loads, arithmetic, stores.
         self.vacc.truncate(0);
         self.vgat.truncate(0);
         self.vblk.truncate(0);
@@ -5677,7 +5033,6 @@ extend LoopOpt {
             let x = (i - ub.start) as usize;
             let t = b.insts[i as usize];
             if self.vk[x] == VK_STEP {
-                // Read as a value too (`i -= 1; c[i] = i`): its lanes the counter's stepped (`vstepv`).
                 if self.reads(b, u, i) != 1 {
                     if one || t.op != O_ADD && t.op != O_SUB || !is_const(b, t.b) || self.vqk != 1 {
                         return self.no("its counter's next value has another use", 0);
@@ -5721,7 +5076,6 @@ extend LoopOpt {
                 continue;
             }
             if self.vk[x] == VK_RED && self.vak.contains(&self.vred[self.red_of(i) as usize]) {
-                // An index: the counter's lanes (`vctr`).
                 continue;
             }
             if self.vk[x] == VK_RED {
@@ -5751,7 +5105,6 @@ extend LoopOpt {
                 } else {
                     t.a
                 };
-                // A dot product's second narrow operand: a lane value, invariant, or a constant (`vidk`).
                 let dx = self.vdr[self.red_of(i) as usize];
                 if dx != 0 && dx < VDR_SUM_U {
                     let o2 = self.vidb[dx as usize - 1];
@@ -5761,8 +5114,6 @@ extend LoopOpt {
                         return self.no("a reduction takes no lane value", t.op);
                     }
                 }
-                // A count takes its flags' masks (no comparison of another reduction, `VK_RCMP`): each step
-                // takes a link of its chain.
                 let cnt = self.count_red(self.red_of(i));
                 let ko = self.kind(b, u, o);
                 let mut lane = cnt || ko == VK_LANE || ko == VK_INV || (one || cw != VNONE) && !self.defined_in(o);
@@ -5786,7 +5137,6 @@ extend LoopOpt {
             } else if !one && t.op == O_TRUNC && (t.a == q || t.a == self.vstep && t.a != VNONE || (t.a & (VPARAM | VFLAG)) == 0 && t.a != VNONE && t.a >= ub.start && t.a < ub.start + ub.len - 1 && self.vk[(t.a - ub.start) as usize] == VK_STEP) && is_int(
                 t.ty,
             ) && self.lane_size(t.ty, ptr) {
-                // The counter, its next value, or a counter + invariant offset truncated: the lanes count on from it (`vector_ind`).
                 self.vind.push(i);
                 VK_LANE
             } else if self.mod_index(b, ptr, u, i, t) {
@@ -5806,7 +5156,6 @@ extend LoopOpt {
                 }
             }
         }
-        // The counter only steps and indexes, but in scalar copies.
         for i in ub.start..ub.start + ub.len {
             let x = (i - ub.start) as usize;
             if i < ub.start + ub.len - 1 && (self.vk[x] == VK_ADDR || self.vk[x] == VK_RADDR || self.vk[x] == VK_RIDX || self.vk[x] == VK_STEP || self.vk[x] == VK_XIV || self.vk[x] == VK_MIDX || self.vk[x] == VK_MADDR || self.vk[x] == VK_ASSUME || self.vind.contains(
@@ -5818,18 +5167,15 @@ extend LoopOpt {
                 continue;
             }
             if self.vexit && i == ub.start + ub.len - 1 {
-                // The exit edge enters the code after the loop, which the loop runs.
                 if tu.a == q {
                     return self.no("its counter is a value besides an index", O_BR);
                 }
                 continue;
             }
-            // A lane operation reads the counter's lanes (`ctr_kind`).
             let ti = b.insts[i as usize];
             if self.vctr && (self.vk[x] == VK_LANE || self.vk[x] == VK_MASK) && (ti.a == q || ti.b == q) {
                 continue;
             }
-            // An index takes the counter's lanes (`arg_pair`, `last_match`).
             if self.vk[x] == VK_RED && (ti.b == q || ti.c == q) && self.vak.contains(
                 &self.vred[self.red_of(i) as usize],
             ) {
@@ -5845,7 +5191,6 @@ extend LoopOpt {
                 continue;
             }
             self.outside_uses(b, b.insts[i as usize]);
-            // Scalar copies read their own counter (`vqc`), but not in an address they gather through.
             if self.uses.contains(&q) && (!one || self.vgat.len() != 0) {
                 return self.no("its counter is a value besides an index", b.insts[i as usize].op);
             }
@@ -5853,8 +5198,6 @@ extend LoopOpt {
         if self.vsz == 0 {
             return self.no("it computes no lane value", 0);
         }
-        // A store of a branch's side: contiguous through `base + i * size`, its condition one comparison of
-        // lane values (`store_masked_ptr`).
         for x in 0..self.lcs.len() {
             let s = self.lcs[x];
             if s < ub.start || s >= ub.start + ub.len {
@@ -5871,8 +5214,6 @@ extend LoopOpt {
                 return self.no("a store of a branch's side has no lane condition", O_STORE);
             }
         }
-        // A load of a side through no counted slice (`lcl`): contiguous, counting up, its condition a
-        // mask of lane values.
         for x in 0..self.lcl.len() {
             let s = self.lcl[x];
             if s < ub.start || s >= ub.start + ub.len {
@@ -5888,17 +5229,11 @@ extend LoopOpt {
                 return self.no("a load of a branch's side may read where the loop does not", O_LOAD);
             }
         }
-        // An early exit: a lane condition; no store, as a vector iteration runs the lanes past the exit;
-        // each load of the slice whose length the loop counts to, element by element, so every byte up
-        // to it may be read; counting down, of the slice whose length it starts from, the element below the
-        // counter (`counted_down`).
         if self.vexit {
             let k = self.kind(b, u, self.vxc);
             if one || k != VK_LANE && k != VK_MASK || b.insts[self.vxc as usize].op != O_ICMP && b.insts[self.vxc as usize].op != O_FCMP && k != VK_MASK {
                 return self.no("its early exit is no lane condition", 0);
             }
-            // Before the test (`lsplit`): the lanes past the exit run it too. The rest runs when no lane
-            // leaves.
             let at = ub.start + ast::pick(self.lsplit == NONE, ub.len - 1, self.lsplit);
             if self.vstrided || self.vgroups {
                 return self.no("an early exit reads past its iteration", 0);
@@ -5919,7 +5254,6 @@ extend LoopOpt {
             }
             for x in 0..self.vacc.len() {
                 let t = b.insts[self.vacc[x] as usize];
-                // A modulo address's element of a slot that holds all `K` of them is no fault either.
                 let counted = if t.op == O_LOAD && self.kind(b, u, t.a) == VK_MADDR {
                     slot_holds(b, t)
                 } else if self.vrev {
@@ -5928,10 +5262,6 @@ extend LoopOpt {
                     self.counted_slice(b, t, ptr)
                 };
                 if self.vacc[x] < at && (t.op == O_STORE || !counted) {
-                    // A contiguous load counting up (forward or reversed): its lanes past the exit read the
-                    // aligned block of the iteration's element (`vblk`). Not with gathered loads: lane by
-                    // lane, with the exit's test, they run slower than the scalar loop (arm64:
-                    // `gather_sum_f32` 0.18 to 0.20 s).
                     let ka = self.kind(b, u, t.a);
                     if t.op == O_LOAD && self.vgat.len() == 0 && !self.vrev && (ka == VK_ADDR || ka == VK_RADDR) && scale_of(
                         b.insts[t.a as usize],
@@ -5949,7 +5279,6 @@ extend LoopOpt {
                 return self.no("its early exit is no lane condition", 0);
             }
         }
-        // A loop that stores keeps the order of a float min or max with signed zeros.
         let mut stores = false;
         for x in 0..self.vacc.len() {
             stores = stores || b.insts[self.vacc[x] as usize].op == O_STORE;
@@ -5961,7 +5290,6 @@ extend LoopOpt {
                 self.vord[r] = true;
             }
         }
-        // An ordered reduction runs its lanes one by one: worth it when the lanes compute more than a load.
         if !one && self.vord.contains(&true) {
             let mut work = false;
             for x in 0..ub.len as usize - 1 {
@@ -5972,8 +5300,6 @@ extend LoopOpt {
                 return self.no("an ordered reduction of loads alone gains nothing", 0);
             }
         }
-        // The next value read besides its truncations (`vector_ind`) and the latch: its lanes the counter's
-        // stepped (`vstepv`).
         if self.vstep != VNONE {
             let mut n = 1u32;
             for x in 0..self.vind.len() {
@@ -5990,10 +5316,6 @@ extend LoopOpt {
         if self.vgroups && !self.store_groups(b) {
             return self.no("a strided store's group does not write every element", 0);
         }
-        // Counting down, each vector holds its elements in order: no lane may stand for its iteration. A
-        // strided load reads whole groups from the lowest of the loads through its address on, which only
-        // a group's first element keeps within the elements the vectors run (the loop's first iteration
-        // runs the highest group).
         if self.vrev {
             if self.vgat.len() != 0 {
                 return self.no("a loop counting down reads a stride per lane", 0);
@@ -6011,7 +5333,6 @@ extend LoopOpt {
                 }
             }
         }
-        // The interleaving of a group's vectors, past 32 bytes, would move each lane; stride-3 uses 16B 3-vector shuffles.
         if self.vgroups && self.vbytes > 32 {
             self.vbytes = 32;
         }
@@ -6029,7 +5350,6 @@ extend LoopOpt {
                 }
             }
         }
-        // An overlapping last vector iteration runs each element's work again: a map's alone.
         self.vtail = !one && self.vred.len() == 0 && self.vlmp.len() == 0 && self.vfop.len() == 0 && self.vpsp.len() == 0 && self.vmdp.len() == 0 && !self.vexit && !self.vrev && self.vqk == 1 && !self.vstrided && !self.vgroups && self.vgat.len() == 0;
         for x in 0..self.vacc.len() {
             let s = b.insts[self.vacc[x] as usize];
@@ -6066,7 +5386,6 @@ extend LoopOpt {
                 }
             }
         }
-        // A modulo address's vector wraps in no iteration: its lanes divide each `K` and the counter's start.
         self.vmodk = 0;
         for x in 0..ub.len - 1 {
             if self.vk[x as usize] == VK_MIDX {
@@ -6083,8 +5402,6 @@ extend LoopOpt {
                 return self.no("a modulo address wraps inside a vector", O_UREM);
             }
         }
-        // A widening sum's narrow lanes fill a vector of the plan's bytes, a whole number of accumulator lanes
-        // (a count's accumulator is its mask's vector; a blocked split-16 sum needs at least 4 `u32` lanes).
         for r in 0..self.vwa.len() {
             let wa = self.vwa[r];
             if self.half16_red(r as u32) {
@@ -6095,7 +5412,6 @@ extend LoopOpt {
                 return self.no("a widening sum's lanes do not fill a vector", O_ADD);
             }
         }
-        // A direct stack slot smaller than one vector iteration can never enter the vector loop in bounds.
         for x in 0..self.vacc.len() {
             let t = b.insts[self.vacc[x] as usize];
             if (t.a & (VPARAM | VFLAG)) == 0 && t.a != VNONE {
@@ -6114,8 +5430,6 @@ extend LoopOpt {
         return self.vchecks(b, ptr, cl);
     }
 
-    // Clamp interleaved copies to `floor(trips / vlanes)` when the loop has a known constant trip count,
-    // preventing dead `copies * vlanes > trips` vector loops that would fall straight through to scalar.
     const fn const_cap(self: &Self, b: &Body, h: u32, p: u32, n: u32) u32 {
         if self.vrev || self.vlanes == 0 {
             return n;
@@ -6157,10 +5471,6 @@ extend LoopOpt {
         return n;
     }
 
-    // The vector copies of the plan to interleave, at most `n`: as many as hold the reductions' lanes in
-    // `vaccs` registers of `vmax` bytes (an ordered one keeps a scalar), at least one, a power of 2 (the
-    // vector iterations' count masks the trip count by the copies' lanes, `vectorize`), whose lanes divide
-    // `vmodk`; all `K` lanes of a modulo address when they take at most MOD_COPIES copies.
     const fn vcopies(self: &Self, b: &Body, n: u32) u32 {
         let mut regs: u32 = 0;
         for r in 0..self.vred.len() {
@@ -6174,8 +5484,6 @@ extend LoopOpt {
         if self.vaccs != 0 && regs != 0 {
             c = n.min(self.vaccs / regs).max(1);
         }
-        // Prefix scans carry a serial dependency between interleaved copies and double register pressure
-        // on wide-split vectors (`vlanes * vsz > vmax`), so cap copies to avoid spills and duplicate loops.
         if self.vpsp.len() != 0 {
             if self.vlanes * self.vsz > self.vmax {
                 c = 1;
@@ -6184,17 +5492,12 @@ extend LoopOpt {
             }
         }
         c = 1u32 << 31 - c.leading_zeros() as u32;
-        // A modulo address's copies wrap in no vector (`vmodk`); copies that cover all `K` lanes (at most
-        // MOD_COPIES) leave each one's address the same every iteration, its elements in a register.
-        // Aligned-block loads (`vblk`): the copies' elements of each in one block of at most BLOCK_BYTES.
         for x in 0..self.vblk.len() {
             let eb = type_bytes(b.insts[self.vblk[x] as usize].ty, 8);
             while c > 1 && self.vlanes * c * eb > BLOCK_BYTES {
                 c /= 2;
             }
         }
-        // Keep interleaved vector accesses inside any direct stack slot's bounds so the vectorizer
-        // does not emit dead out-of-bounds loads/stores against a small fixed stack slot.
         for x in 0..self.vacc.len() {
             let t = b.insts[self.vacc[x] as usize];
             if (t.a & (VPARAM | VFLAG)) == 0 && t.a != VNONE {
@@ -6210,8 +5513,6 @@ extend LoopOpt {
                 }
             }
         }
-        // Those copies need not be a power of 2 (`vectorize` then takes the trip count's remainder), but
-        // with an aligned-block load, whose blocks are.
         if self.vmodk != 0 && self.vmodk % self.vlanes == 0 && self.vmodk / self.vlanes <= MOD_COPIES {
             let mc = self.vmodk / self.vlanes;
             if self.vblk.len() == 0 || mc.is_power_of_two() && mc <= c {
@@ -6224,19 +5525,10 @@ extend LoopOpt {
         return c;
     }
 
-    // The lanes of the plan's vectors: a register of the widest lane, or past a width ratio of 2 those of
-    // 8 bytes of the narrowest (the widest then two registers wide).
     const fn plan_lanes(self: &Self) u32 {
         return (self.vbytes / self.vsz).max(ast::pick(self.vsz > 2 * self.vmin, 8 / self.vmin, 1u32));
     }
 
-    // The cost model: whether a vector iteration of body `ub` runs fewer instructions than its lanes'
-    // scalar iterations. An address or a hoisted load costs neither; a vector operation 1; a gathered
-    // load 2 per lane (a load and an insert); a load through every s-th element s - 1 (the unzips), and s
-    // for the first load through its address (the group's vectors, which the others share); a store
-    // through every s-th element 2s - 1 (the stores and the zips); a masked store 1 + 1 per lane; a conversion or shift the target does
-    // lane by lane (`Package.vops`) 3 per lane; an ordered reduction's update 2 per lane (an extract and
-    // the operation); an idiom's part (`idioms`) nothing; each loop 2 for its latch.
     const fn cheaper(self: &Self, b: &Body, ub: Block, ptr: u32) bool {
         let lanes = self.plan_lanes();
         let mut s: u32 = 2;
@@ -6274,46 +5566,34 @@ extend LoopOpt {
                     3 * lanes
                 };
             } else if t.op == O_LOAD && self.stride(b, t.a) != type_bytes(ty, ptr) {
-                // The group's vectors once for the loads through its address, then each load's unzips.
                 let n = self.stride(b, t.a) / type_bytes(ty, ptr);
                 let mut first = true;
                 for y in ub.start..i {
                     let o = b.insts[y as usize];
                     first = first && !(o.op == O_LOAD && o.a == t.a && o.ty == t.ty);
                 }
-                // Of a group of 3, one permutation of the three (`vperm3`), or a load of the group per field
-                // (`vld3`), the group's loads folded.
                 v += if n == 3 && self.vld3 != 0 {
                     self.vld3
                 } else {
                     ast::pick(first, n, 0) + ast::pick(n == 3, self.vperm3, n - 1)
                 };
             } else if t.op == O_STORE && self.stride(b, t.a) != type_bytes(ty, ptr) {
-                // A group of 3: per store one of the three permutations that interleave the parts.
                 let n = self.stride(b, t.a) / type_bytes(ty, ptr);
                 v += ast::pick(n == 3, 1 + self.vperm3, 2 * n - 1);
             } else if t.op == O_STORE && self.cond_store(i) != NONE {
                 v += 1 + lanes;
             } else if self.by_lane(b, t, ptr) {
-                // Scalarizing a vector op through stack memory incurs store/load + STLF stall overhead per lane.
                 v += 10 * lanes;
             } else if t.op == O_CLZ && (self.vbits & type_bytes(ty, ptr)) == 0 {
-                // A count of leading zeros by smearing (`smear_clz`): a shift and an `or` per halving of the
-                // width, the count of bits (of its widening steps past bytes), the difference.
                 let eb = type_bytes(ty, ptr);
                 v += 2 * (8 * eb).trailing_zeros() as u32 + 2 + eb.trailing_zeros() as u32;
             } else if t.op == O_POPCNT && (self.vbits >> 8 & type_bytes(ty, ptr)) == 0 {
-                // A count of lanes without the target's instruction: a table's lookups of the nibbles, or the
-                // bit-parallel sums, then the bytes of a lane added (`nibble_count`, `swar_count`).
                 v += self.count_cost(type_bytes(ty, ptr), lanes * type_bytes(ty, ptr));
-                // A scalar count without the instruction: its bit-parallel sums and a product, 12.
                 if !self.vpopcnt {
                     s += 11;
                 }
             } else if t.op == O_MUL && type_bytes(ty, ptr) == 8 && is_int(ty) && self.vid[x as usize] == 0 {
                 if is_const(b, t.b) {
-                    // By a constant (`vclass`): its shifts and sum (`mul_split`), or its partial products
-                    // (`mul_by_halves`), the high product 3 (arm64's `umull`, `umull2` and `uzp2`).
                     let k = raw_const(b, t.b);
                     let (_, sq, how) = mul_split(k);
                     v += if how == 1 {
@@ -6324,21 +5604,15 @@ extend LoopOpt {
                         6 + 2 * (k >> 32 != 0) as u32
                     };
                 } else if self.vpred && lanes * 8 == 64 {
-                    // Native 512-bit AVX-512DQ `vpmullq`.
                     v += 1;
                 } else {
-                    // Two variable 64-bit vectors via 32-bit partial products (`mul_var_by_halves`).
                     v += 10;
                 }
             } else if k == VK_LM {
-                // Tracks `(val, pos)` vectors: counter ramp, `pos + 1`, two vector selects, and mask widening
-                // when the counter is wider than the lane value.
                 let iw = type_bytes(b.type_of(self.viv), ptr);
                 let vw = type_bytes(ty, ptr);
                 v += 6 + ast::pick(iw > vw, 2u32, 0u32);
             } else if k == VK_PSCAN {
-                // Hillis-Steele: combine independent leaves, `log2(W)` stages of shift + combine (+ saturating
-                // add/sub for affine), carry combine, broadcast carry, and optional exclusive-scan slide.
                 let ps = self.pscan_of(i) as usize;
                 let stages = lanes.trailing_zeros() as u32;
                 let eb = type_bytes(ty, ptr);
@@ -6361,7 +5635,6 @@ extend LoopOpt {
                 let total = fold_cost + stages * (1 + op_cost + step_cost) + op_cost + step_cost + 1 + self.vpsexcl[ps] as u32;
                 v += ast::pick(total > already, total - already, 0u32);
             } else if k == VK_MOD {
-                // `t = rem_v + step; s = t - u_v; rem_v = umin(t, s)` (3 vector ops, replacing `add+cmp+select`).
                 v += 3;
             } else {
                 v += 1;
@@ -6375,9 +5648,6 @@ extend LoopOpt {
         return v < s * lanes;
     }
 
-    // Whether strided load `t` (elements `step` bytes apart) reads from the first byte of a group: the
-    // lowest offset of the loads of its type through its address, less than a step below its own (where
-    // `vectorize` loads the group from), is a multiple of the step from the address's base.
     const fn group_start(self: &Self, b: &Body, t: Inst, step: u32) bool {
         let eb = type_bytes(t.ty, 8);
         let mut lo = (t.c as i32) as i64;
@@ -6392,11 +5662,6 @@ extend LoopOpt {
         return (lo + (a.c as i32) as i64) % step as i64 == 0;
     }
 
-    // Whether each store through `base + i * step` with `step` 2 or 4 times its element's size (a strided
-    // store, `vgroups`) is one of a group: the stores through that address of its element's type, one at
-    // each element of the step (offsets `c`, `c + size`, ...). The group's vectors store at its last store
-    // (`store_group`): a load through the address reads no bytes a store before it writes, or comes after
-    // the last store.
     const fn store_groups(self: &Self, b: &Body) bool {
         for x in 0..self.vacc.len() {
             let s = b.insts[self.vacc[x] as usize];
@@ -6406,7 +5671,6 @@ extend LoopOpt {
             let ty = b.type_of(s.b);
             let eb = type_bytes(ty, 8);
             let n = self.stride(b, s.a) / eb;
-            // The group's offsets from the lowest: each element once.
             let mut lo = (s.c as i32) as i64;
             for y in 0..self.vacc.len() {
                 let o = b.insts[self.vacc[y] as usize];
@@ -6454,7 +5718,6 @@ extend LoopOpt {
         return true;
     }
 
-    // Whether `s` is a store of the plan through `base + i * step` with `step` past its element's size.
     const fn strided_store(self: &Self, b: &Body, s: Inst) bool {
         return s.op == O_STORE && !self.vone && b.insts[s.a as usize].op == O_PTRADD && self.stride(b, s.a) != type_bytes(
             b.type_of(s.b),
@@ -6462,16 +5725,10 @@ extend LoopOpt {
         );
     }
 
-    // Whether loop `h` (latch `u`, its blocks `lblocks`) is counted: a header of a test
-    // `q < n` alone (`q` its parameter, `n` defined outside the loop, the test's sides either way) that
-    // enters body `u`, which jumps back to it; sets the counter, the bound and the test's signedness
-    // (`viv`, `vn`, `vsigned`). The vectorizer and partial unrolling read this shape.
     fn counted(self: &mut Self, b: &Body, h: u32, u: u32) bool {
         return self.lblocks.len() == 2 && u != h && self.counted_by(b, h, u, u);
     }
 
-    // The tests of `counted_by` that read header `h` alone: not `novec`, a comparison and a branch on it
-    // (plus any proved `O_ASSUME` and its pure assume-only feeders inside `h`).
     fn header_counts(self: &mut Self, b: &Body, h: u32) bool {
         let hb = b.blocks[h as usize];
         let t = term(b, h);
@@ -6531,8 +5788,6 @@ extend LoopOpt {
         return true;
     }
 
-    // `counted` for loop `h` (its blocks `lblocks`) whose header enters block `e`, and whose block `u`
-    // jumps back.
     fn counted_by(self: &mut Self, b: &Body, h: u32, e: u32, u: u32) bool {
         let hb = b.blocks[h as usize];
         let t = term(b, h);
@@ -6547,7 +5802,6 @@ extend LoopOpt {
         if b.edge_nargs(ast::pick(in_taken, t.b, t.c)) != 0 {
             return false;
         }
-        // A counter down by 1 while `q != 0`, `q >u 0`, or `q >s 0`.
         let pa = (ci.a & VPARAM) != 0 && (ci.a & ~VPARAM) >= hb.param_start && (ci.a & ~VPARAM) < hb.param_start + hb.param_len as u32;
         let pb = (ci.b & VPARAM) != 0 && (ci.b & ~VPARAM) >= hb.param_start && (ci.b & ~VPARAM) < hb.param_start + hb.param_len as u32;
         let za = is_const(b, ci.a) && raw_const(b, ci.a) == 0;
@@ -6563,7 +5817,6 @@ extend LoopOpt {
             let q = ast::pick(nz_a || sg_a, ci.a, ci.b);
             let qt = b.params[(q & ~VPARAM) as usize];
             let tu = term(b, u);
-            // Back to the header, or (an early exit) a branch back or out of the loop.
             let mut back = NONE;
             if tu.op == O_JMP && b.edge_target(tu.a) == h {
                 back = tu.a;
@@ -6591,8 +5844,6 @@ extend LoopOpt {
                 }
             }
         }
-        // The test read as `q < n` on the in-loop side. `q != n` stepping by 1 reads as `q <u n`: a copy that
-        // runs while `q + k <= n` (unsigned) runs only iterations the loop runs, and leaves the rest to it.
         let ne = in_taken && ci.aux == C_NE || !in_taken && ci.aux == C_EQ;
         self.vne = ne;
         let (q, n, cond) = loop_lt_cmp(ci, in_taken, ne, pa);
@@ -6609,7 +5860,6 @@ extend LoopOpt {
         if !is_int(qt) || qt == T_I128 {
             return false;
         }
-        // A body that ends in a branch back or out of the loop: an early exit.
         self.vexit = false;
         if tu.op == O_BR && (tu.a & (VPARAM | VFLAG)) == 0 && tu.a != VNONE && e == u {
             let tb = b.edge_target(tu.b);
@@ -6630,12 +5880,8 @@ extend LoopOpt {
         return true;
     }
 
-    // The kind (VK_*) instruction `t` of body `u` takes, 0 when it does not vectorize; sets the lane size
-    // from a lane value's type.
     const fn vclass(self: &mut Self, b: &Body, ptr: u32, u: u32, idx: u32, t: Inst) u8 {
         let op = t.op;
-        // The counter extended to a pointer's width: lanes `ext(i) + k` while it does not wrap, which a test
-        // `i <u n` excludes for a zero extension, and `i <s n` from a start at 0 or above (`vplan`) for both.
         if (op == O_ZEXT || op == O_SEXT) && t.a == self.viv && !self.vone && !self.vrev && type_bytes(t.ty, ptr) == ptr && (op == O_ZEXT || self.vsigned) {
             return VK_XIV;
         }
@@ -6656,8 +5902,6 @@ extend LoopOpt {
             if !invp && self.kind(b, u, t.b) == VK_RIDX && scale_of(t) != 0 && self.vqk == 1 {
                 return VK_RADDR;
             }
-            // A narrower counter itself (the index sign-extended) only below its signed maximum: `i <s n`.
-            // Counting down (`while i > 0 { i -= 1; a[i] }`), `t.b == self.vstep` is `i - 1`.
             let iv = t.b == self.viv && (type_bytes(b.type_of(t.b), ptr) == ptr || self.vsigned);
             let step_down = self.vrev && t.b == self.vstep && self.vstep != VNONE && type_bytes(b.type_of(t.b), ptr) == ptr;
             return if (iv || step_down || self.kind(b, u, t.b) == VK_XIV) && scale_of(t) != 0 {
@@ -6674,8 +5918,6 @@ extend LoopOpt {
         ) {
             return self.lane_operands(b, u, t, true);
         }
-        // A comparison's flag, 0 or 1, extended: the mask at the lane width, negated (`n += (x > c) as T`),
-        // at any width (before the lane conversions, which take no mask).
         if !self.vone && (op == O_ZEXT || op == O_SEXT) && self.kind(b, u, t.a) == VK_MASK && is_int(t.ty) && t.ty != T_I128 && self.lane_size(
             t.ty,
             ptr,
@@ -6691,7 +5933,6 @@ extend LoopOpt {
         ) && self.lane_size(b.type_of(t.a), ptr) && self.lane_size(t.ty, ptr) {
             return self.lane_operands(b, u, t, true);
         }
-        // An integer's or a float's bits as the other of one size: the vector register's bits as they are.
         if op == O_BITCAST && (is_int(t.ty) && t.ty != T_I128 || is_float(t.ty)) && (is_int(b.type_of(t.a)) && b.type_of(
             t.a,
         ) != T_I128 || is_float(b.type_of(t.a))) && type_bytes(t.ty, ptr) == type_bytes(b.type_of(t.a), ptr) && self.lane_size(
@@ -6700,8 +5941,6 @@ extend LoopOpt {
         ) {
             return self.lane_operands(b, u, t, true);
         }
-        // An integer constant in the body (`cond_step`'s 0, `linearize_dag`'s boolean-NOT 1): a `1i8` read
-        // only by `xor.i8` (boolean mask inversion -> unary `O_NOT`) needs no vector lane width (`VK_IDI`).
         if op == O_ICONST && is_int(t.ty) && t.ty != T_I128 {
             if !self.vone && t.ty == T_I8 && (raw_const(b, idx) & 0xFF) == 1 && self.mask_not_const(b, u, idx) {
                 return VK_IDI;
@@ -6722,26 +5961,20 @@ extend LoopOpt {
             } else {
                 b.type_of(t.b)
             };
-            // Through `base + i * size`, or scalar copies through any step and a gathered address; a vector
-            // load through every 2nd or 4th element (`vunzip`).
             let ka = self.kind(b, u, t.a);
             let eb = type_bytes(ty, ptr);
             if (t.aux & MEM_VOLATILE) != 0 || is_vec(ty) || ty == T_PTR || !self.lane_size(ty, ptr) || ka != VK_ADDR && ka != VK_GADDR && ka != VK_RADDR && ka != VK_MADDR {
                 return 0;
             }
-            // Through a modulo address: of whole elements one after another.
             if ka == VK_MADDR && scale_of(b.insts[t.a as usize]) != eb {
                 return 0;
             }
-            // Reversed: of whole elements one after another.
             if ka == VK_RADDR && scale_of(b.insts[t.a as usize]) != eb {
                 return 0;
             }
             if ka == VK_ADDR {
                 let step = self.stride(b, t.a);
                 let s = step / eb;
-                // Strided: a store's group of 2 or 4 elements; a load's of up to 16 (`vunzip` levels); a group
-                // of 3 through permutations of three vectors where the target makes them (`vperm3`).
                 let three = s == 3 && self.vperm3 != 0 && !self.vrev;
                 if step != eb && !self.vone && !(step % eb == 0 && (s == 2 || s == 4 || three || op == O_LOAD && (s == 8 || s == 16))) {
                     return 0;
@@ -6755,7 +5988,6 @@ extend LoopOpt {
             if op == O_LOAD {
                 return VK_LANE;
             }
-            // A comparison's flag stored: its mask's lanes as bytes of 0 or 1.
             return ast::pick(
                 self.kind(b, u, t.b) == VK_LANE || self.kind(b, u, t.b) == VK_INV || !self.defined_in(t.b) || self.kind(
                     b,
@@ -6767,8 +5999,6 @@ extend LoopOpt {
             );
         }
         if op == O_ICMP || op == O_FCMP {
-            // A mask of the operands' lane width: a vector comparison, integers or floats of the plan's
-            // lane size.
             let ot = b.type_of(t.a);
             if !(is_int(ot) && ot != T_I128 || is_float(ot)) || op == O_FCMP && !vcmp_ok(t.aux, ot) || !self.lane_size(
                 ot,
@@ -6776,7 +6006,6 @@ extend LoopOpt {
             ) {
                 return 0;
             }
-            // The counter's lanes compared (`vector_ctr`).
             let k = self.lane_operands(b, u, t, false);
             if k != 0 && !self.vone && (t.a == self.viv || t.b == self.viv) {
                 self.vctr = true;
@@ -6794,7 +6023,6 @@ extend LoopOpt {
             return VK_MASK;
         }
         if op == O_SELECT {
-            // The condition a mask, or a value from outside the loop (one side for every lane).
             let kc = self.kind(b, u, t.a);
             if kc != VK_MASK && self.defined_in(t.a) || !(is_int(t.ty) && t.ty != T_I128 || is_float(t.ty)) || !self.lane_size(
                 t.ty,
@@ -6808,8 +6036,6 @@ extend LoopOpt {
             let ot = kt == VK_LANE || kt == VK_INV || !self.defined_in(t.c);
             return ast::pick((kc == VK_MASK || ks == VK_LANE || kt == VK_LANE) && os && ot, VK_LANE, 0);
         }
-        // A quotient or remainder by a constant: high products of lanes (`opt::divide`) where the target
-        // computes them for the lane size (`vmulh`).
         if op >= O_SDIV && op <= O_UREM {
             if !is_int(t.ty) || !by_constant(b, t) || !self.lane_size(t.ty, ptr) || !self.vone && (self.vmulh & type_bytes(
                 t.ty,
@@ -6819,13 +6045,10 @@ extend LoopOpt {
             }
             return self.lane_operands(b, u, t, false);
         }
-        // A shift's amounts are lanes too (each below the width, as the scalar shift's).
         let shift = (op == O_SHL || op == O_LSHR || op == O_ASHR) && self.vops != 0 && !self.vone;
-        // A constant-time mark (`lir::ct`) is a lane identity: the vector value is as secret as each lane.
         let mark = op == O_SECRET || op == O_PUBLIC;
         let dead_ovf = (op == O_ADDO || op == O_SUBO) && !self.vone && !self.flag_used(b, u, idx);
         let int_op = op == O_ADD || op == O_SUB || dead_ovf || op == O_AND || op == O_OR || op == O_XOR || op == O_NEG || op == O_NOT || op == O_MUL || shift || mark;
-        // A call of a C float function a vector operation computes per lane (`lane_fn`).
         if op == O_CALL && !self.vone && t.a as usize < self.vfn.len() && self.vfn[t.a as usize] != 0 && is_float(t.ty) && self.lane_size(
             t.ty,
             ptr,
@@ -6841,7 +6064,6 @@ extend LoopOpt {
             }
             return ast::pick(lane, VK_LANE, 0);
         }
-        // A fused multiply-add: its three operands lanes or invariants.
         if op == O_FMA && self.vfma && !self.vone && self.lane_size(t.ty, ptr) {
             let ops = [t.a, t.b, t.c];
             let mut lane = false;
@@ -6854,18 +6076,12 @@ extend LoopOpt {
             }
             return ast::pick(lane, VK_LANE, 0);
         }
-        // A bit count or byte swap the target computes in registers for the lane size (`vbits`); a count of
-        // bytes, or of any lanes where a scalar count is no one instruction, by shifts, masks and adds
-        // (`swar_count`).
         if (op == O_CLZ || op == O_POPCNT || op == O_BSWAP) && !self.vone {
             if !is_int(t.ty) || t.ty == T_I128 || !self.lane_size(t.ty, ptr) {
                 return 0;
             }
             let eb = type_bytes(t.ty, ptr);
             let native = (self.vbits >> bit_shift(op) & eb) != 0;
-            // A count of leading zeros of 1- or 2-byte lanes by the bits below the top one set, then their count
-            // (`smear_clz`), where the registers count bits (wasm32: 5 and 2 times faster than the scalar
-            // loop; 4-byte lanes 1.3 times slower).
             let smear = op == O_CLZ && eb <= 2 && self.vops != 0 && (self.vbits >> 8 & eb) != 0;
             if !native && !smear && (op != O_POPCNT || eb > 1 && self.vpopcnt && !self.vtbl) {
                 return 0;
@@ -6876,8 +6092,6 @@ extend LoopOpt {
         if !(is_int(t.ty) && t.ty != T_I128 && int_op || is_float(t.ty) && float_op) || !self.lane_size(t.ty, ptr) {
             return 0;
         }
-        // 64-bit lane multiply: native AVX-512DQ `vpmullq` on 64-byte vectors, shifts/add/sub by a
-        // constant (`mul_split`), or 32-bit lane partial products (`mul_by_halves` / `mul_var_by_halves`).
         if op == O_MUL && type_bytes(t.ty, ptr) == 8 && !self.vone && !(is_const(b, t.b) && (mul_split(
             raw_const(b, t.b),
         ).2 != 0 || (self.vmulh & 4) != 0) || !is_const(b, t.b) && ((self.vmulh & 4) != 0 || self.vpred && self.vmax == 64)) {
@@ -6890,9 +6104,6 @@ extend LoopOpt {
         return k;
     }
 
-    // The kind of lane operation `t` of body `u` (`unary`: one operand): a mask for a comparison, else a lane
-    // value, when an operand is a lane value or an invariant load and each is one of those or from outside
-    // the loop (an operation of invariant loads computes on their splats); else 0.
     const fn lane_operands(self: &Self, b: &Body, u: u32, t: Inst, unary: bool) u8 {
         let ka = self.ctr_kind(b, u, t, t.a);
         let kb = if unary {
@@ -6913,9 +6124,6 @@ extend LoopOpt {
         };
     }
 
-    // The kind of operand `v` of lane operation `t` of body `u` (`kind`): a lane value for the counter, of
-    // `t`'s type or compared (`vector_ctr` makes its lanes), in vectors; a pointer-wide one not in a sum or
-    // difference, which computes an index (it addresses and bounds elements as consecutive ones).
     const fn ctr_kind(self: &Self, b: &Body, u: u32, t: Inst, v: Value) u8 {
         let ty = ast::pick(t.op == O_ICMP, b.type_of(v), t.ty);
         if !self.vone && v == self.viv && v != VNONE && b.type_of(v) == ty && (type_bytes(ty, 8) < self.vptr || t.op != O_ADD && t.op != O_SUB) {
@@ -6924,9 +6132,6 @@ extend LoopOpt {
         return self.kind(b, u, v);
     }
 
-    // Whether scalar type `ty` has the plan's lane size, setting it when unset. Scalar copies mix lane
-    // sizes; vectors do when the target converts them in registers (`vops`), the widest lane at most twice
-    // the narrowest, or 8 times with registers of at most 32 bytes (`plan_lanes`).
     const fn lane_size(self: &mut Self, ty: u8, ptr: u32) bool {
         let n = type_bytes(ty, ptr);
         if n == 0 || n > 8 {
@@ -6949,9 +6154,6 @@ extend LoopOpt {
         return true;
     }
 
-    // The idioms of body `u` of loop `h` the plan computes at the narrow lanes, when the target computes
-    // them in registers (`vsat`, `vabsd`): per root its idiom and narrow operands (`vid`, `vida`, `vidb`,
-    // `vidk`), and the instructions only the idiom reads VK_IDI.
     fn idioms(self: &mut Self, b: &Body, h: u32, u: u32) {
         let ub = b.blocks[u as usize];
         for i in ub.start..ub.start + ub.len - 1 {
@@ -6963,7 +6165,6 @@ extend LoopOpt {
             if t.op != O_SELECT || !is_int(t.ty) || type_bytes(t.ty, 8) > 8 {
                 continue;
             }
-            // The condition an overflow flag of a checked operation of the body, or a value of the body.
             if (t.a & VFLAG) != 0 {
                 let _ = self.sat_ovf(b, u, i, t);
             } else if self.in_body(b, u, t.a) && !self.sat_sum(b, u, i, t) {
@@ -6972,12 +6173,6 @@ extend LoopOpt {
         }
     }
 
-    // Whether select `t` (instruction `i` of body `u`) is a checked sum or difference saturated on its flag:
-    // `select(ovf, k, r)` of `r, ovf = addo/subo a, b`, `k` the unsigned bound (all ones for a sum, 0 for a
-    // difference) or, signed, `select(b >s 0, MAX, MIN)` for a sum and `select(b >s 0, MIN, MAX)` for a
-    // difference (the comparison's sides or the select's swapped alike; `>=` the same, as `b` is not 0 on an
-    // overflow); the parts read by the idiom alone: `SIMD_SAT_ADD`, `SIMD_SAT_SUB` of the lanes. Sets the
-    // root's entries.
     fn sat_ovf(self: &mut Self, b: &Body, u: u32, i: u32, t: Inst) bool {
         let n = type_bytes(t.ty, 8);
         if (self.vsat & n as u8) == 0 || (t.a & VFLAG) == 0 || t.c != (t.a & ~VFLAG) || !self.in_body(b, u, t.c) {
@@ -6999,13 +6194,11 @@ extend LoopOpt {
                 return false;
             }
         } else {
-            // The bound by the sign of `b`: MAX where `b >s 0` for a sum, MIN for a difference.
             if (t.b & (VPARAM | VFLAG)) != 0 || !self.in_body(b, u, t.b) {
                 return false;
             }
             let m = b.insts[t.b as usize];
             let want = ast::pick(add, min - 1, min);
-            // Or `(b >>s w - 1) ^ MAX` for a sum, `^ MIN` for a difference: MAX or MIN by `b`'s sign.
             if m.op == O_XOR {
                 let (sh, k) = ast::pick(is_const(b, m.b), (m.a, m.b), (m.b, m.a));
                 if !is_const(b, k) || (raw_const(b, k) & top) != want || (sh & (VPARAM | VFLAG)) != 0 || !self.in_body(
@@ -7084,17 +6277,10 @@ extend LoopOpt {
         return true;
     }
 
-    // Whether `v` may be an idiom's lane operand: a value of the body or one from before the loop (a
-    // splat), not a constant (`vidiom` splats only a missing operand's `vidk`).
     const fn lane_operand(self: &Self, b: &Body, u: u32, v: Value) bool {
         return v != VNONE && (v & VFLAG) == 0 && (self.in_body(b, u, v) || !self.defined_in(v)) && !is_const(b, v);
     }
 
-    // Whether select `t` (instruction `i` of body `u`) is the saturating sum of `w`-bit `a` and `b`:
-    // `select(s >u 2^w - 1, -1, trunc(s))` (or `s >=u 2^w`; the sides swapped for the opposite test), `s` the
-    // sum of `a` and `b` zero-extended (`b` also a constant below `2^w`), the truncation also the `w`-bit sum
-    // of `a` and `b` (`lir::opt` narrows it); the sum, the test, the truncation and the extensions read by the
-    // idiom alone: `SIMD_SAT_ADD` of the lanes. Sets the root's entries.
     fn sat_sum(self: &mut Self, b: &Body, u: u32, i: u32, t: Inst) bool {
         let n = type_bytes(t.ty, 8);
         let top = mask_of(8 * n);
@@ -7145,7 +6331,6 @@ extend LoopOpt {
         }
         let x = (i - b.blocks[u as usize].start) as usize;
         self.vid[x] = ID_SAT;
-        // A constant operand second.
         self.vida[x] = ast::pick(xa == VNONE, xb, xa);
         self.vidb[x] = ast::pick(xa == VNONE, xa, xb);
         self.vidk[x] = ast::pick(xa == VNONE, ka, kb);
@@ -7154,8 +6339,6 @@ extend LoopOpt {
         return true;
     }
 
-    // `v`, an operand of a sum of `ty` lanes widened (`sat_sum`) read only there, as such a lane: (true, x,
-    // 0) for `zext(x)` of an `x` of `ty`, (true, VNONE, k) for a constant `k` at most `top`; else false.
     fn narrow_of(self: &mut Self, b: &Body, u: u32, v: Value, ty: u8, top: u64) (bool, Value, u64) {
         if is_const(b, v) {
             let k = raw_const(b, v) & mask_of(type_bits(b.type_of(v), 8));
@@ -7169,11 +6352,6 @@ extend LoopOpt {
         return (ok, t.a, 0u64);
     }
 
-    // Whether select `t` (instruction `i` of body `u` of loop `h`) is the absolute difference of `w`-bit `a`
-    // and `b`: `select(d <s 0, -d, d)` (or `d >s -1`, `d >=s 0` with the sides swapped), `-d` a negation or `0
-    // - d`, `d` the difference of `a` and `b` both zero- or both sign-extended, read by the idiom alone; its
-    // value, at most `2^w - 1`, read only by truncations to `w` bits and by sums of a header parameter that
-    // widen it (`widening`): `SIMD_ABS_DIFF` of the lanes. Sets the root's entries.
     fn abs_diff(self: &mut Self, b: &Body, h: u32, u: u32, i: u32, t: Inst) bool {
         let m = type_bytes(t.ty, 8);
         let neg1 = mask_of(8 * m);
@@ -7229,7 +6407,6 @@ extend LoopOpt {
         if self.reads(b, u, d) != want_d || self.reads(b, u, ng) != 1 || self.reads(b, u, t.a) != 1 {
             return false;
         }
-        // The readers: truncations to `w` bits, sums of a header parameter the target widens.
         let ub = b.blocks[u as usize];
         let hb = b.blocks[h as usize];
         for j in ub.start..ub.start + ub.len {
@@ -7253,7 +6430,6 @@ extend LoopOpt {
         self.vidb[x] = eb.a;
         let parts = [t.a, ng, d, dt.a, dt.b];
         self.idiom_parts(b, u, parts[0..5]);
-        // The truncations of the root are its narrow lanes.
         for j in ub.start..ub.start + ub.len - 1 {
             let r = b.insts[j as usize];
             if r.op == O_TRUNC && r.a == i {
@@ -7263,11 +6439,6 @@ extend LoopOpt {
         return true;
     }
 
-    // Whether product `t` (instruction `i` of body `u`) multiplies two zero-extended or two sign-extended
-    // values of one integer type at most half its width, or one such value and a constant whose narrow bits
-    // extend to it, where the target computes their lanes' widening product (`vmulw`): `O_VMULW` of the
-    // narrow lanes. A narrow value is one of the body but a header parameter, or one from before the loop;
-    // an extension in the body that only the product reads is the idiom's part. Sets the root's entries.
     fn mul_wide(self: &mut Self, b: &Body, u: u32, i: u32, t: Inst) bool {
         let m = type_bytes(t.ty, 8);
         let ops = [t.a, t.b];
@@ -7295,13 +6466,10 @@ extend LoopOpt {
             nar[k] = x;
         }
         let n = type_bytes(nt, 8);
-        // A product the target computes only as part of a dot product is one when a sum takes it (`widening`,
-        // `idiom_class`).
         let sh = ast::pick(op == O_SEXT, 8u32, 0u32);
         if op == 0 || !is_int(nt) || 2 * n > m || ((self.vmulw | self.vdot) >> sh & n as u16) == 0 {
             return false;
         }
-        // A constant operand second, its narrow bits: they extend to it.
         let mut kn: u64 = 0;
         if nar[0] == VNONE || nar[1] == VNONE {
             let c = ast::pick(nar[0] == VNONE, t.a, t.b);
@@ -7318,7 +6486,6 @@ extend LoopOpt {
         self.vida[x] = ast::pick(nar[0] == VNONE, nar[1], nar[0]);
         self.vidb[x] = ast::pick(nar[0] == VNONE, VNONE, nar[1]);
         self.vidk[x] = kn;
-        // The extensions only the product reads.
         let mut parts = Vector::<Value>::with_capacity(2);
         let uses = ast::pick(t.a == t.b, 2u32, 1u32);
         for k in 0..2usize {
@@ -7331,7 +6498,6 @@ extend LoopOpt {
         return true;
     }
 
-    // Each of `vs` that body `u` defines: VK_IDI (an idiom's part).
     const fn idiom_parts(self: &mut Self, b: &Body, u: u32, vs: []Value) {
         self.vtried = true;
         for k in 0..vs.len() {
@@ -7341,8 +6507,6 @@ extend LoopOpt {
         }
     }
 
-    // The kind of idiom root `x` of body `u` (`idioms`): a lane value of its narrow lanes when an operand is
-    // one and each is one, an invariant load, a constant or from outside the loop; else 0.
     const fn idiom_class(self: &mut Self, b: &Body, ptr: u32, u: u32, x: u32) u8 {
         let ops = [self.vida[x as usize], self.vidb[x as usize]];
         let mut lane = false;
@@ -7357,8 +6521,6 @@ extend LoopOpt {
         let nt = b.type_of(ops[0]);
         let id = self.vid[x as usize];
         if id == ID_MULW || id == ID_MULWS {
-            // The narrow lanes, their products' and the root's; a product the target computes only in a dot
-            // product, which a sum does not take, not at all.
             let rt = b.insts[(b.blocks[u as usize].start + x) as usize].ty;
             let pt = int_type(2 * type_bytes(nt, 8));
             let mulw = (self.vmulw >> ast::pick(id == ID_MULWS, 8u32, 0u32) & type_bytes(nt, 8) as u16) != 0;
@@ -7371,11 +6533,8 @@ extend LoopOpt {
         return ast::pick(lane && self.lane_size(nt, ptr), VK_LANE, 0u8);
     }
 
-    // The accumulator lane bytes, at least `m`, of a widening sum of lanes of `n` bytes the target computes
-    // in registers (`vsumw`, the narrowest); 0 for none.
     const fn wide_lanes(self: &Self, n: u32, m: u32) u32 {
         let mut a = m;
-        // Each step doubles the lanes' bytes, up to 8.
         while a <= 8 {
             if a > n && (self.vsumw & sumw_bit(n, a)) != 0 {
                 return a;
@@ -7385,11 +6544,6 @@ extend LoopOpt {
         return 0;
     }
 
-    // Reduction update `at` (an integer `add` of header parameter `pv` of type `ty`, body `u`) as a sum of a
-    // narrower value zero-extended (`zext(x)` that only it reads, or an absolute difference, `idioms`) the
-    // target widens in registers: (the accumulators' lane bytes, the narrow value, its lane bytes). An `add`
-    // of flags' 0 or 1 (`count_bytes`), or its difference from `pv`, is a count on every target
-    // (`count_red`): (the lane bytes of its mask, the value, those bytes). (0, VNONE, 0) when neither.
     fn widening(self: &mut Self, b: &Body, u: u32, at: Inst, pv: Value, ty: u8) (u32, Value, u32) {
         self.vdot_at = 0;
         let o = ast::pick(at.a == pv, at.b, at.a);
@@ -7400,7 +6554,6 @@ extend LoopOpt {
         let x = (o - ub.start) as usize;
         let n = self.count_bytes(b, u, o);
         let mut v = ast::pick(n != 0, o, VNONE);
-        // The count computes the links that are no flags. Each step takes a link of the chain.
         for _ in 0..FLAG_DEPTH {
             if v != VNONE {
                 let (f, next, _, _, _) = count_link(b, v);
@@ -7417,8 +6570,6 @@ extend LoopOpt {
             return (0u32, VNONE, 0u32);
         }
         let ot = b.insts[o as usize];
-        // A product of two extended narrow values only the sum reads, into 4-byte lanes: a dot product
-        // (`O_VDOT`) where the target sums the narrow lanes' products so.
         if (self.vid[x] == ID_MULW || self.vid[x] == ID_MULWS) && self.reads(b, u, o) == 1 && type_bytes(ty, 8) == 4 {
             let n = type_bytes(b.type_of(self.vida[x]), 8);
             if n < 4 && (self.vdot >> ast::pick(self.vid[x] == ID_MULWS, 8u32, 0u32) & n as u16) != 0 {
@@ -7428,8 +6579,6 @@ extend LoopOpt {
                 return (4u32, self.vida[x], n);
             }
         }
-        // A widening sum of signed narrow values (`sext`) into 4-byte lanes via `O_VDOT(s, acc, x, splat(1))`
-        // where the target computes signed byte or i16 dot products in registers.
         if ot.op == O_SEXT && self.vk[x] == 0 && self.reads(b, u, o) == 1 && type_bytes(ty, 8) == 4 {
             let nt = b.type_of(ot.a);
             if is_int(nt) {
@@ -7442,8 +6591,6 @@ extend LoopOpt {
                 }
             }
         }
-        // A widening sum of unsigned bytes (`zext`) into 4-byte lanes via single-instruction `O_VDOT(acc, x, splat(1))`
-        // where `udot` or `vpdpbusd` (`vdot_sum`) beats pairwise widening sums.
         if ot.op == O_ZEXT && self.vk[x] == 0 && self.reads(b, u, o) == 1 && type_bytes(ty, 8) == 4 && self.vdot_sum && (self.vdot & 1) != 0 {
             let nt = b.type_of(ot.a);
             if is_int(nt) && type_bytes(nt, 8) == 1 {
@@ -7473,8 +6620,6 @@ extend LoopOpt {
         }
         let wa = self.wide_lanes(type_bytes(nt, 8), type_bytes(ty, 8));
         if wa == 0 {
-            // Blocked split-16 widening for `u32 -> u64` on targets without native `O_VSUMW(4, 8)`:
-            // accumulate low and high 16-bit halves in two `u32` vectors for up to 65,535 vector steps.
             if ot.op == O_ZEXT && type_bytes(nt, 8) == 4 && type_bytes(ty, 8) == 8 && !self.vexit {
                 self.vk[x] = VK_IDI;
                 self.vtried = true;
@@ -7490,15 +6635,10 @@ extend LoopOpt {
         return (wa, y, type_bytes(nt, 8));
     }
 
-    // The lane bytes of the mask of `o` of body `u` as a count, a value of flags (`flag_bytes`) that is 0 or
-    // one unit, 1 or -1: its first flag's. `o` is a chain of at most FLAG_DEPTH links of one unit
-    // (`count_link`), each but a flag read by the link before it alone (the first by the sum) and no part
-    // of an idiom. 0 when `o` is no such value.
     fn count_bytes(self: &mut Self, b: &Body, u: u32, o: Value) u32 {
         let mut v = o;
         let mut n: u32 = 0;
         let mut unit: i32 = 0;
-        // Each step takes a link of the chain.
         for _ in 0..FLAG_DEPTH {
             if !self.in_body(b, u, v) {
                 return 0;
@@ -7522,8 +6662,6 @@ extend LoopOpt {
         return 0;
     }
 
-    // Copy `c` of the mask of count `o` of body `u` (`count_bytes`), of type `vt`, at location `l`: each
-    // link's flag's mask, negated where the link takes it so, combined with the mask of the links after it.
     fn count_mask(self: &mut Self, b: &mut Body, u: u32, c: u32, o: Value, vt: u8, l: u32) Value {
         let (f, next, inv, any, _) = count_link(b, o);
         let fv = self.vval(b, u, c, f);
@@ -7538,9 +6676,6 @@ extend LoopOpt {
         return self.vi(b, Inst { op: ast::pick(any, O_OR, O_AND), ty: vt, aux: 0, a: m, b: r, c: 0 }, l);
     }
 
-    // The lane bytes of the mask of the flag on which select `a`, the next value of integer header parameter
-    // `pv` of body `u`, takes `pv` plus or minus 1, else `pv`: a count (`count_red`, `count_how`), when the
-    // select alone reads that step and the two alone read `pv`. 0 when `a` is no such select.
     fn cond_count(self: &mut Self, b: &Body, u: u32, pv: Value, a: u32) u32 {
         let s = b.insts[a as usize];
         let w = ast::pick(s.b == pv, s.c, s.b);
@@ -7562,8 +6697,6 @@ extend LoopOpt {
         return self.flag_bytes(b, u, s.a, FLAG_DEPTH);
     }
 
-    // How count `r` reads its mask: (negated, when its select steps the sum where the flag is 0; taken from
-    // the sum, when its update subtracts the unit 1 or adds the unit -1, `count_link`).
     const fn count_how(self: &Self, b: &Body, r: u32) (bool, bool) {
         let up = b.insts[self.vrup[r as usize] as usize];
         let w = self.vcw[r as usize];
@@ -7574,7 +6707,6 @@ extend LoopOpt {
         }
         let mut v = self.vrn[r as usize];
         let mut unit: i32 = 0;
-        // Each step takes a link of the chain.
         for _ in 0..FLAG_DEPTH {
             if v != VNONE {
                 let (_, next, _, _, k) = count_link(b, v);
@@ -7586,9 +6718,6 @@ extend LoopOpt {
         return (false, up.op == O_SUB != down);
     }
 
-    // The lane bytes of the mask of flag `v` of body `u`: a comparison's operands' bytes; of an `and` or `or`
-    // of two flags the first's, whose mask type the vector operation takes (`vbody`). 0 when `v` is no flag
-    // `depth` operations deep.
     const fn flag_bytes(self: &Self, b: &Body, u: u32, v: Value, depth: u32) u32 {
         if !self.in_body(b, u, v) {
             return 0;
@@ -7614,19 +6743,14 @@ extend LoopOpt {
         return self.flag_bytes(b, u, t.a, depth - 1);
     }
 
-    // Whether reduction `r` is a blocked split-16 `u32 -> u64` widening sum (`VDR_HALF16`).
     const fn half16_red(self: &Self, r: u32) bool {
         return self.vdr[r as usize] == VDR_HALF16;
     }
 
-    // Whether reduction `r` is a count (`widening`): each of its accumulators the sum of its flag's masks, in
-    // each lane the count negated, which holds no more masks than the lane's greatest value (`lane_cap`).
     const fn count_red(self: &Self, r: u32) bool {
         return self.vdr[r as usize] == 0 && self.vwa[r as usize] != 0 && self.vwa[r as usize] == self.vwn[r as usize];
     }
 
-    // The type of reduction `r`'s accumulators: its lanes' vector (a scalar when ordered), or for a widening
-    // sum the narrow vector's bytes in lanes of `vwa` bytes.
     const fn acc_ty(self: &Self, b: &Body, r: u32) u8 {
         let rt = b.params[(self.vred[r as usize] & ~VPARAM) as usize];
         let wa = self.vwa[r as usize];
@@ -7636,8 +6760,6 @@ extend LoopOpt {
         return ast::pick(self.vord[r as usize], rt, self.lane_ty(rt));
     }
 
-    // Copy `c` of idiom root `x` of body `u` (`idioms`) at location `l`: the vector operation of its narrow
-    // operands' lanes.
     fn vidiom(self: &mut Self, b: &mut Body, u: u32, c: u32, x: u32, l: u32) Value {
         let id = self.vid[x as usize];
         let nt = b.type_of(self.vida[x as usize]);
@@ -7654,7 +6776,6 @@ extend LoopOpt {
             ops[k] = o;
         }
         if id == ID_MULW || id == ID_MULWS {
-            // The products at twice the narrow width, extended to the root's.
             let sg = id == ID_MULWS;
             let rt = vec_type(b.insts[(b.blocks[u as usize].start + x) as usize].ty, self.vlanes);
             let pt = vec_type(int_type(2 * type_bytes(nt, 8)), self.vlanes);
@@ -7688,8 +6809,6 @@ extend LoopOpt {
         return self.vi(b, Inst { op: O_VOP, ty: vt, aux: code, a: at, b: 2, c: VNONE }, l);
     }
 
-    // The plan's kind of value `v` defined in body `u` (0: none or outside it); a truncation of an absolute
-    // difference (VK_TLANE) a lane value.
     const fn kind(self: &Self, b: &Body, u: u32, v: Value) u8 {
         if self.vone && v == self.viv || self.vivp.contains(&v) || self.vfop.contains(&v) || self.vpsp.contains(&v) || self.vmdp.contains(
             &v,
@@ -7703,7 +6822,6 @@ extend LoopOpt {
         return ast::pick(k == VK_TLANE || k == VK_PSCAN || k == VK_MOD, VK_LANE, k);
     }
 
-    // Whether `v` is an instruction's value of block `u`.
     const fn in_body(self: &Self, b: &Body, u: u32, v: Value) bool {
         if v == VNONE || (v & (VPARAM | VFLAG)) != 0 {
             return false;
@@ -7712,8 +6830,6 @@ extend LoopOpt {
         return v >= ub.start && v < ub.start + ub.len;
     }
 
-    // Whether the counter of loop body `u` feeds nothing but its step and the exit test, and its stepped
-    // value nothing but the back edge (no lanes, `vstep`): the vector loop may then count its steps down to 0.
     fn counter_free(self: &mut Self, b: &Body, u: u32) bool {
         if self.vstep != VNONE {
             return false;
@@ -7735,7 +6851,6 @@ extend LoopOpt {
         return true;
     }
 
-    // The reads of value `v` in block `u`, its edges' arguments included.
     fn reads(self: &mut Self, b: &Body, u: u32, v: Value) u32 {
         let ub = b.blocks[u as usize];
         let mut n: u32 = 0;
@@ -7752,7 +6867,6 @@ extend LoopOpt {
         return n;
     }
 
-    // With an early exit (`vexit`), the arguments `v` is of the edge of body `u`'s branch that leaves.
     const fn exit_reads(self: &Self, b: &Body, u: u32, v: Value) u32 {
         let t = term(b, u);
         if !self.vexit || t.op != O_BR {
@@ -7766,17 +6880,10 @@ extend LoopOpt {
         return n;
     }
 
-    // The pairs of accesses whose ranges the guard checks apart (`vca`, `vcb`): each store and each other
-    // access through another base, but those of different alias classes (`cl`: an exclusive parameter's
-    // referent and other memory); an access through the same base must be the same element. False when
-    // that does not hold, the pairs are too many, or a store is not apart from a load of one place.
     fn vchecks(self: &mut Self, b: &Body, ptr: u32, cl: Classes) bool {
         self.vca.truncate(0);
         self.vcb.truncate(0);
         let ub = b.blocks[self.latch as usize];
-        // An invariant load, not a constant of the body (`cond_step`'s 0): the vector loop reads it once,
-        // when no store writes its place. Through an address from before the loop, that is a check before
-        // the loop (`vrange`).
         for x in 0..ub.len {
             let li = ub.start + x;
             if self.vk[x as usize] != VK_INV && self.vk[x as usize] != VK_INVP || b.insts[li as usize].op != O_LOAD {
@@ -7800,8 +6907,6 @@ extend LoopOpt {
                 self.vcb.push(li);
             }
         }
-        // A gathered load may read any element: apart from every store. A scattered store may write any
-        // element: apart from every other access.
         for x in 0..self.vgat.len() {
             let g = self.vgat[x];
             let sc = b.insts[g as usize].op == O_STORE;
@@ -7828,7 +6933,6 @@ extend LoopOpt {
                 }
                 let o = b.insts[self.vacc[y] as usize];
                 let oa = b.insts[o.a as usize];
-                // Stores of one group write different elements of each iteration's step.
                 if o.a == s.a && self.strided_store(b, s) && self.strided_store(b, o) {
                     continue;
                 }
@@ -7843,7 +6947,6 @@ extend LoopOpt {
                         continue;
                     }
                     if !rs && !ro {
-                        // A modulo address touches the elements of another only through the same index.
                         let modulo = self.kind(b, self.latch, s.a) == VK_MADDR || self.kind(b, self.latch, o.a) == VK_MADDR;
                         if modulo && oa.b != sa.b {
                             return self.no("a store and another access through its base touch different elements", 0);
@@ -7863,9 +6966,6 @@ extend LoopOpt {
                         }
                         continue;
                     }
-                    // Disjoint half-ranges on the same base: forward `base[k]` (`VK_ADDR`) vs reverse
-                    // `base[K - k]` (`VK_RADDR`) over `k in 0..N` when `2 * N <= K + 1` (e.g. converging
-                    // two-pointer loops `N = (K + 1) / 2` or `for k in 0..n/2` with `n - 1 - k`).
                     if rs != ro && !self.vrev && self.vqk == 1 && sa.op == O_PTRADD && oa.op == O_PTRADD && scale_of(sa) == scale_of(
                         oa,
                     ) && sa.c == 0 && oa.c == 0 && s.c == 0 && o.c == 0 && self.ctr_start(b) == Option::<u32>::Some(0) {
@@ -7904,7 +7004,6 @@ extend LoopOpt {
                 ) {
                     continue;
                 }
-                // Each pair once.
                 let mut seen = false;
                 for z in 0..self.vca.len() {
                     seen = seen || self.vca[z] == self.vacc[y] && self.vcb[z] == self.vacc[x] || self.vca[z] == self.vacc[x] && self.vcb[z] == self.vacc[y];
@@ -7922,8 +7021,6 @@ extend LoopOpt {
         return true;
     }
 
-    // Whether instruction `i` (`t`) of body `u` is the counter, or its extension (`VK_XIV`), of a pointer's
-    // width modulo a constant (`mod_k`) that only address sums read, as their index (`VK_MIDX`).
     fn mod_index(self: &mut Self, b: &Body, ptr: u32, u: u32, i: u32, t: Inst) bool {
         if t.op != O_UREM && t.op != O_AND || self.vone || self.vrev || type_bytes(t.ty, ptr) != ptr || mod_k(b, t) == 0 {
             return false;
@@ -7942,7 +7039,6 @@ extend LoopOpt {
         return true;
     }
 
-    // The counter's start, a constant from the preheader (at most 32 bits); None when it is not one.
     const fn ctr_start(self: &Self, b: &Body) Option<u32> {
         if self.vpre == NONE {
             return None;
@@ -7959,10 +7055,6 @@ extend LoopOpt {
         return Some(raw_const(b, init) as u32);
     }
 
-    // Whether invariant load `x` reads bytes below every byte store `y` writes: both through one base
-    // pointer, the load at a constant offset, the store at `base + i * size + offset` with the counter `i`
-    // counting up from a constant `i0` (below `n`, so the address only grows), and the store's first bytes,
-    // at `i0`, past the load's last (TSVC s113: `a[i] = a[0] + b[i]` from `i = 1`).
     const fn inv_below(self: &Self, b: &Body, x: u32, y: u32) bool {
         let l = b.insts[x as usize];
         let s = b.insts[y as usize];
@@ -7973,7 +7065,6 @@ extend LoopOpt {
         if sa.op != O_PTRADD || sa.b != self.viv || scale_of(sa) == 0 {
             return false;
         }
-        // The load's base and constant offset.
         let (base, lo) = if (l.a & VPARAM) == 0 && b.insts[l.a as usize].op == O_PTRADD && b.insts[l.a as usize].b == VNONE {
             let la = b.insts[l.a as usize];
             (la.a, (la.c as i32) as i64 + (l.c as i32) as i64)
@@ -7991,14 +7082,10 @@ extend LoopOpt {
         return first >= lo + type_bytes(l.ty, self.vptr) as i64;
     }
 
-    // Vector `v` of type `ty`, its lanes in reverse order (a `swizzle` of indexes `lanes - 1` down to 0).
     fn vreverse(self: &mut Self, b: &mut Body, v: Value, ty: u8, l: u32) Value {
         return self.vswap(b, v, ty, lanes(ty) - 1, l);
     }
 
-    // A shuffle of the lanes of the three vectors `parts` of type `vt` (`vperm3`): every third lane from lane
-    // `k` of the three in a row, or with `zip` vector `k` of their interleaving (lane `3 j + f` of it lane `j`
-    // of part `f`).
     fn vperm(self: &mut Self, b: &mut Body, vt: u8, parts: &Vector<Value>, k: u32, zip: bool, l: u32) Value {
         let n = lanes(vt);
         let ix = b.pool.len() as u32;
@@ -8012,8 +7099,6 @@ extend LoopOpt {
         return self.vi(b, Inst { op: O_VOP, ty: vt, aux: code, a: at, b: 3, c: ix }, l);
     }
 
-    // Vector `v` of type `ty` with lane `k` from lane `k ^ s` (a `swizzle`; `s` all ones below the lane
-    // count reverses them, a power of 2 swaps blocks of `s` lanes).
     fn vswap(self: &mut Self, b: &mut Body, v: Value, ty: u8, s: u32, l: u32) Value {
         let n = lanes(ty);
         let ix = b.pool.len() as u32;
@@ -8027,14 +7112,10 @@ extend LoopOpt {
         return self.vi(b, Inst { op: O_VOP, ty: ty, aux: code, a: at, b: 1, c: ix }, l);
     }
 
-    // The bytes access address `a` (`base + i * scale`) steps by per iteration: its scale times the counter's
-    // step.
     const fn stride(self: &Self, b: &Body, a: Value) u32 {
         return scale_of(b.insts[a as usize]) * self.vqk;
     }
 
-    // Whether the target converts or shifts as instruction `t` does lane by lane (`Package.vops`
-    // VOPS_SOME).
     const fn by_lane(self: &Self, b: &Body, t: Inst, ptr: u32) bool {
         if self.vops != VOPS_SOME {
             return false;
@@ -8042,38 +7123,28 @@ extend LoopOpt {
         let op = t.op;
         let eb = type_bytes(t.ty, ptr);
         if op == O_SHL || op == O_LSHR || op == O_ASHR {
-            // By a constant: SSE2's shifts by an immediate, lanes of 2 to 8 bytes (none arithmetic of 8).
             if is_const(b, t.b) {
                 return eb < 2 || op == O_ASHR && eb == 8;
             }
             return self.vbytes < 32 || eb < 4 || op == O_ASHR && eb == 8;
         }
-        // A narrower integer to a float extends, then converts as signed (`vconv`).
         let ft = b.type_of(t.a);
         let wider = is_int(ft) && type_bytes(ft, ptr) < eb;
         return (op == O_SITOFP || op == O_UITOFP) && t.ty == T_F64 || op == O_FPTOSI && t.ty == T_I64 || op == O_UITOFP && !wider || op == O_FPTOUI;
     }
 
-    // Whether load `t` reads element `i` of a slice at least as long as the bound the loop counts to:
-    // through `ptr + i * size` at offset 0, `ptr` and the bound `n` the loads of one slice's two words, `n`
-    // the least of the slice's length and another, or a length a branch into the loop keeps at least `n`
-    // (`guard_le`).
     fn counted_slice(self: &mut Self, b: &Body, t: Inst, ptr: u32) bool {
         return self.counted_at(b, b.insts[t.a as usize], t, ptr);
     }
 
-    // `counted_slice` of load `t` through address `a`.
     fn counted_at(self: &mut Self, b: &Body, a: Inst, t: Inst, ptr: u32) bool {
         if a.op != O_PTRADD || scale_of(a) != type_bytes(t.ty, ptr) || (a.a & (VPARAM | VFLAG)) != 0 || self.vn == VNONE || (self.vn & VFLAG) != 0 {
             return false;
         }
-        // Reversed index `k - iv` (`VK_RADDR`) accesses `[k - vn + 1, k]`, not `[0, vn)`: do not treat it
-        // as a forward `[0, vn)` slice/slot access.
         if a.b != VNONE && (a.b & (VPARAM | VFLAG)) == 0 && b.insts[a.b as usize].op == O_SUB && b.insts[a.b as usize].b == self.viv {
             return false;
         }
         let pl = b.insts[a.a as usize];
-        // A fixed-size stack slot whose size covers every iteration `0..vn` at offset `a.c + t.c`.
         if pl.op == O_SLOTADDR {
             let off = (a.c as i32) as i64 + (t.c as i32) as i64;
             let ntop = top_of(b, self.vn, type_bits(b.type_of(self.vn), ptr), ZERO_DEPTH);
@@ -8092,13 +7163,9 @@ extend LoopOpt {
         return min_of_len(b, self.vn, pl, ptr, GUARD_MIN) || self.guard_le(b, pl, ptr);
     }
 
-    // Whether a branch on the way into the plan's preheader (each block of one edge in, up to GUARD_UP of
-    // them) holds `n <=u len` for the bound `n` and the length `len` of the slice whose pointer load is
-    // `pl`: one of the conjuncts of a bounds-check versioning guard (`version`), or an assertion's test.
     fn guard_le(self: &mut Self, b: &Body, pl: Inst, ptr: u32) bool {
         let mut k = self.vpre;
         for _ in 0..GUARD_UP {
-            // The one edge into `k`: from block `from`, holding `c` as `holds` when a branch.
             let mut from = NONE;
             let mut c = VNONE;
             let mut holds = false;
@@ -8126,8 +7193,6 @@ extend LoopOpt {
         return false;
     }
 
-    // Whether condition `c`, `holds` true or false, gives `n <=u len` (`guard_le`), alone or as one of the
-    // conjuncts of the `and`s it is when true, at most GUARD_AND of them.
     fn holds_le(self: &Self, b: &Body, c: Value, holds: bool, pl: Inst, ptr: u32) bool {
         let mut work: [Value; 8] = [VNONE; 8];
         work[0] = c;
@@ -8150,8 +7215,6 @@ extend LoopOpt {
             if x.op != O_ICMP || is_vec(x.ty) {
                 continue;
             }
-            // `n <=u len`, `len >=u n`, `n <u len`, `len >u n` holding; their negations failing.
-            // Signed comparisons also prove `n <=u len` when `n` is non-negative (`top_of <= SMAX`).
             let bits = type_bits(b.type_of(self.vn), ptr);
             let nn = top_of(b, self.vn, bits, 4) <= type_max(bits, true);
             let (lo, hi) = if holds && (x.aux == C_ULE || x.aux == C_ULT || nn && (x.aux == C_SLE || x.aux == C_SLT)) || !holds && (x.aux == C_UGT || x.aux == C_UGE || nn && (x.aux == C_SGT || x.aux == C_SGE)) {
@@ -8168,15 +7231,6 @@ extend LoopOpt {
         return false;
     }
 
-    // A scan with no bound, that leaves at the first element a test fails (a NUL-terminated string's
-    // length): loop `h` (latch `u`) of a header of an element's load through `base + q * size` or through
-    // pointer `q` (at an offset; `base` from before the loop), lane operations of it and of values from
-    // before the loop, and a branch on a comparison of them that stays in the loop, its latch the step of
-    // `q` by one element alone. Each iteration that reaches an address aligned to the vector's bytes enters
-    // a vector loop of aligned loads (MEM_BLOCK), which runs while every lane stays and gives the loop its
-    // vector's counter where a lane would leave. An aligned load whose first byte the scan reads stays in
-    // that byte's page (every target's pages hold a multiple of the vector's bytes), so it faults only where
-    // the scan does. Whether it applied.
     fn aligned_scan(self: &mut Self, b: &mut Body, h: u32, p: u32, u: u32, ptr: u32, dpre: []u32, dpost: []u32) bool {
         let vb = self.vmax;
         let hb = b.blocks[h as usize];
@@ -8190,7 +7244,6 @@ extend LoopOpt {
         }
         let q = VPARAM | hb.param_start;
         let qt = b.params[hb.param_start as usize];
-        // The load, through `base + q * size` (`pa`) or `q`.
         let mut ld = NONE;
         let mut pa = NONE;
         for i in hb.start..hb.start + hb.len - 1 {
@@ -8213,7 +7266,6 @@ extend LoopOpt {
         ) != e || slot_root(b, via) != VNONE {
             return false;
         }
-        // The step: `q + 1` with an address, else `q` a pointer one element on.
         let st = b.insts[ub.start as usize];
         let steps = if pa != NONE {
             is_int(qt) && st.op == O_ADD && st.a == q && is_const(b, st.b) && raw_const(b, st.b) == 1
@@ -8223,9 +7275,6 @@ extend LoopOpt {
         if !steps {
             return false;
         }
-        // The rest of the header: lane operations of the element's type (SK_LANE), comparisons of them
-        // and `and`, `or` of those (SK_MASK, each lane all ones or 0 as a vector); a lane operation's or a
-        // comparison's operands lane values, values from before the loop or constants.
         let mut kind = Vector::<u8>::with_capacity(hb.len as usize);
         for i in hb.start..hb.start + hb.len - 1 {
             let t = b.insts[i as usize];
@@ -8259,7 +7308,6 @@ extend LoopOpt {
                 return false;
             }
         }
-        // The branch on a mask, one side the latch.
         let stay_b = b.edge_target(th.b) == u;
         let stay = ast::pick(stay_b, th.b, th.c);
         if !self.in_body(b, h, th.a) || kind[(th.a - hb.start) as usize] != SK_MASK || b.edge_target(stay) != u || b.edge_nargs(
@@ -8278,18 +7326,10 @@ extend LoopOpt {
             (b.insts[pa as usize].a, (b.insts[pa as usize].c as i32) as i64)
         };
         let off = (lt.c as i32) as i64 + poff;
-        // The preheader's jump gives the first counter; an index is as wide as an address (an aligned block
-        // may start below the base); each element at a multiple of its size, as the load's alignment says.
         let tp = term(b, p);
         if off < -0x80000000 || off > 0x7FFFFFFF || tp.op != O_JMP || b.edge_target(tp.a) != h || b.edge_nargs(tp.a) != 1 || pa != NONE && qt != it || (lt.aux & 15) as u32 < e.trailing_zeros() as u32 {
             return false;
         }
-        // The loop's values leave it through edges (`close`), and its first SCAN_FIRST elements run before it
-        // (`peel`): a short string's take no vector test. The last copy's latch then enters block `bm`: the
-        // aligned block of the next element, its lanes before that element made to stay; on to the vector
-        // loop `bv` when every lane stays, else to `bxm`, which enters the loop at the first lane that leaves
-        // (through `bj`, its one preheader). `bv`: each next aligned block, on while every lane stays, else to
-        // `bxv`, the same. The loop runs on from the element that leaves.
         if !self.close(b, h, dpre, dpost) {
             return false;
         }
@@ -8300,8 +7340,6 @@ extend LoopOpt {
         let pl = first + (SCAN_FIRST - 1) * nl + lu;
         let q0 = b.edge_arg(term(b, pl).a, 0);
         let fl = b.blocks[pl as usize].flags & ~(BLOCK_NOVEC | BLOCK_EPI);
-        // The loop's exit, its values the counter alone (or none): the vectors leave to it at once with the
-        // counter of the element that leaves, else through the loop, which tests that element again.
         let th2 = term(b, h);
         let ex = ast::pick(stay_b, th2.c, th2.b);
         let mut direct = true;
@@ -8321,7 +7359,6 @@ extend LoopOpt {
         let mis = self.vi(b, Inst { op: O_AND, ty: it, aux: 0, a: ai, b: km, c: 0 }, l);
         let sh = self.vconst(b, it, e.trailing_zeros() as u64, l);
         let ml = self.vi(b, Inst { op: O_LSHR, ty: it, aux: 0, a: mis, b: sh, c: 0 }, l);
-        // The counter of the block's first element.
         let j0 = if pa == NONE {
             let z0 = self.vconst(b, it, 0, l);
             let neg = self.vi(b, Inst { op: O_SUB, ty: it, aux: 0, a: z0, b: mis, c: 0 }, l);
@@ -8329,7 +7366,6 @@ extend LoopOpt {
         } else {
             self.vi(b, Inst { op: O_SUB, ty: qt, aux: 0, a: q0, b: ml, c: 0 }, l)
         };
-        // The lanes of each value from before the loop.
         let mut inv = Vector::<Value>::new();
         let mut spl = Vector::<Value>::new();
         for i in hb.start..hb.start + hb.len - 1 {
@@ -8377,8 +7413,6 @@ extend LoopOpt {
         let to_v = b.edge(bv, next0[0..1]);
         let to_xm = b.edge(bxm, none);
         if narrow {
-            // A bit (`scan_bits`) or a nibble (`nibbles`) a byte, shifted to the first element's: its lowest set
-            // bit the lane that leaves from that element on.
             let w0 = self.scan_bits(b, x0, l);
             let mw = if it == T_I64 {
                 mis
@@ -8402,7 +7436,6 @@ extend LoopOpt {
             self.scan_exit(b, &lane, x1, j0, l);
             self.vblock(b, bxm, sxm, b.params.len() as u32, 0, fl, pl);
         }
-        // The vector loop.
         let ps = b.params.len() as u32;
         b.params.push(qt);
         let j = VPARAM | ps;
@@ -8424,7 +7457,6 @@ extend LoopOpt {
             self.scan_exit(b, &lane, sv, j, l);
         }
         self.vblock(b, bxv, sxv, b.params.len() as u32, 0, fl, pl);
-        // `bj`, the loop's one preheader; the last copy's latch enters `bm`; the loop vectorizes no more.
         let pj = b.params.len() as u32;
         b.params.push(qt);
         let sj = b.insts.len() as u32;
@@ -8439,18 +7471,6 @@ extend LoopOpt {
         return true;
     }
 
-    // A filter: loop `h` (preheader `p`, latch `u`) of counter `i`, its header's test `i <u n`, and running
-    // index `k`, whose body branches on a comparison of lane values (loads through `base + i * size`, lane
-    // operations of them and of values from before the loop); one side checks `k <u len` (else a block that
-    // ends the program), stores a lane value at `out + k * size` and steps `k` by 1; the latch steps `i` by
-    // 1. Elements of 4 or 8 bytes. A vector loop before it takes 16 bytes of lanes a step: the comparison's
-    // mask bits pick a row of a table (in a slot its entry fills) whose byte shuffle moves the active lanes
-    // to the front (`swizzle_zero`); they replace the first of the 16 bytes at `out + k * size`, the other
-    // lanes written back as they were, and `k` steps by their count. The old lanes at `k` ride in a register
-    // from step to step: the next ones are its lanes past the count, then those of the 16 bytes after the
-    // store (two table shuffles by the count), so no load reads bytes a store just wrote. It runs while 16
-    // bytes of lanes remain to read and 32 to write, when `out` is no later than each loaded base or past its
-    // elements; the loop runs the rest, its check included. Whether it applied.
     fn compress_loop(self: &mut Self, b: &mut Body, h: u32, p: u32, u: u32, ptr: u32) bool {
         let hb = b.blocks[h as usize];
         let ub = b.blocks[u as usize];
@@ -8459,7 +7479,6 @@ extend LoopOpt {
         if self.lblocks.len() != 5 || u == h || hb.param_len != 2 || hb.len != 2 || th.op != O_BR || (hb.flags & BLOCK_NOVEC) != 0 || self.vmax < 16 {
             return false;
         }
-        // The header: `i <u n`, on into the body, else out with `k` alone.
         let c0 = b.insts[hb.start as usize];
         if th.a != hb.start || c0.op != O_ICMP || c0.aux != C_ULT || self.defined_in(c0.b) || !self.inl[b.edge_target(
             th.b,
@@ -8483,7 +7502,6 @@ extend LoopOpt {
                 return false;
             }
         }
-        // The latch: `i + 1` back into the header with its one parameter, `k`.
         let tu = term(b, u);
         let st = b.insts[ub.start as usize];
         let kk = VPARAM | ub.param_start;
@@ -8496,7 +7514,6 @@ extend LoopOpt {
         ) != kk {
             return false;
         }
-        // The body: lane values and a branch on their comparison, one side into the latch with `k`.
         let bb = b.edge_target(th.b);
         let bbk = b.blocks[bb as usize];
         let tb = term(b, bb);
@@ -8508,7 +7525,6 @@ extend LoopOpt {
         if b.edge_target(ek) != u || b.edge_nargs(ek) != 1 || b.edge_arg(ek, 0) != pk || b.edge_nargs(es) != 0 {
             return false;
         }
-        // The check: `k >=u len` into a block that ends the program, else on to the store.
         let tc = b.edge_target(es);
         let tcb = b.blocks[tc as usize];
         let tt = term(b, tc);
@@ -8526,7 +7542,6 @@ extend LoopOpt {
         if self.inl[pb as usize] || pend != O_UNREACHABLE && pend != O_PANIC {
             return false;
         }
-        // The store of a lane value at `out + k * size`, then `k + 1` into the latch.
         let sbk = b.blocks[sb as usize];
         let ts = term(b, sb);
         if sbk.param_len != 0 || sbk.len != 4 || ts.op != O_JMP || b.edge_target(ts.a) != u || b.edge_nargs(ts.a) != 1 || b.edge_arg(
@@ -8549,7 +7564,6 @@ extend LoopOpt {
         if is_vec(ty) || ty == T_PTR || ty == T_I128 || !is_int(ty) && !is_float(ty) || e != 4 && e != 8 || scale_of(ad) != e {
             return false;
         }
-        // The body's instructions: element addresses, their loads, lane operations, the one comparison.
         let mut kind = Vector::<u8>::with_capacity(bbk.len as usize);
         let mut bases = Vector::<Value>::new();
         for i in bbk.start..bbk.start + bbk.len - 1 {
@@ -8592,7 +7606,6 @@ extend LoopOpt {
         if kind[(tb.a - bbk.start) as usize] != SK_MASK || vk != SK_LANE && self.defined_in(so.b) || bases.len() > MAX_CHECKS {
             return false;
         }
-        // The body's values are read in the body alone, but the stored one.
         for k in 0..self.lblocks.len() {
             let lb = self.lblocks[k];
             if lb == bb {
@@ -8612,13 +7625,11 @@ extend LoopOpt {
                 }
             }
         }
-        // The comparison as mask bits (`SIMD_CMP_EQ` .. `SIMD_CMP_GE`, signed or not).
         let cm = b.insts[tb.a as usize];
         let code = cmp_code(cm);
         if code == NONE16 {
             return false;
         }
-        // The preheader's edge into the loop gives `i` and `k` their first values.
         let tp = tp_at(b, p);
         let pt = b.insts[tp as usize];
         let fp = op_form(pt.op);
@@ -8643,13 +7654,10 @@ extend LoopOpt {
         let l = b.locs[tb.a as usize];
         let fl = b.blocks[p as usize].flags & ~(BLOCK_NOVEC | BLOCK_EPI | BLOCK_RARE);
         let bc = b.blocks.len() as u32;
-        // The checks that `out` is apart from each base: a block of their own after `bc`'s branch on the
-        // counts, as `vectorize`'s guard.
         let checks = bases.len() != 0;
         let bt = bc + 1 + checks as u32;
         let bv = bt + 1;
         let none: []Value = [];
-        // `bc`: 16 bytes of lanes to read and to write; then `out` apart from each base.
         let sc = b.insts.len() as u32;
         let vl = self.vconst(b, it, nl, l);
         let vl2 = self.vconst(b, it, 2 * nl as u64, l);
@@ -8687,9 +7695,6 @@ extend LoopOpt {
         } else {
             self.vblock(b, bc, sc, b.params.len() as u32, 0, fl, p);
         }
-        // `bt`: the tables, rows of 16 bytes (0x80: a byte the shuffle makes 0). Per mask, the active lanes'
-        // bytes first; per count `c`, the lanes from `c` on (`ta`), and the lanes of the next 16 bytes after
-        // them (`tb`).
         let stt = b.insts.len() as u32;
         let slot = b.slots.len() as u32;
         let rows = 1u32 << nl;
@@ -8707,8 +7712,6 @@ extend LoopOpt {
                     }
                     at += e;
                 }
-                // Lane `j` of the next old lanes: lane `j + c` of these, else lane `j + c - nl` of the next 16
-                // bytes.
                 let c = if r >= tb_ {
                     r - tb_
                 } else if r >= ta {
@@ -8734,7 +7737,6 @@ extend LoopOpt {
             let rv = self.vi(b, Inst { op: O_WCONST, ty: bt8, aux: 0, a: w, b: 2, c: VNONE }, l);
             let _ = self.vi(b, Inst { op: O_STORE, ty: T_NONE, aux: 4, a: sa, b: rv, c: 16 * r }, l);
         }
-        // Each lane's index, and each value from before the loop in every lane.
         let w = b.words.len() as u32;
         let per = 8 / e;
         for q in 0..2u32 {
@@ -8777,8 +7779,6 @@ extend LoopOpt {
         let to_v = b.edge(bv, into[0..3]);
         let _ = self.vi(b, Inst { op: O_JMP, ty: T_NONE, aux: 0, a: to_v, b: 0, c: 0 }, l);
         self.vblock(b, bt, stt, b.params.len() as u32, 0, fl, p);
-        // `bv`, of `i` and `k`: the body's lanes, the comparison's bits and their count, the shuffled lanes
-        // over the old ones, the next step while 16 bytes of lanes remain.
         let vp = b.params.len() as u32;
         b.params.push(it);
         b.params.push(it);
@@ -8821,7 +7821,6 @@ extend LoopOpt {
         let pl = b.pool_list([ca, cb]);
         let bits0 = self.vi(b, Inst { op: O_VOP, ty: T_I8, aux: code, a: pl, b: 2, c: VNONE }, l);
         let pc = self.vi(b, Inst { op: O_POPCNT, ty: T_I8, aux: 0, a: bits0, b: VNONE, c: VNONE }, l);
-        // The store's side: the lanes whose comparison holds, or fails when the store is on the other side.
         let (bits, cnt8) = if skip_t {
             let full = self.vconst(b, T_I8, (1u32 << nl) - 1, l);
             let bx = self.vi(b, Inst { op: O_XOR, ty: T_I8, aux: 0, a: bits0, b: full, c: 0 }, l);
@@ -8855,7 +7854,6 @@ extend LoopOpt {
         let lm = self.vi(b, Inst { op: O_VCMP, ty: mt, aux: C_ULT, a: iota, b: cs, c: VNONE }, l);
         let res = self.vi(b, Inst { op: O_VSEL, ty: vt, aux: 0, a: lm, b: packed, c: old }, l);
         let _ = self.vi(b, Inst { op: O_STORE, ty: T_NONE, aux: so.aux, a: oa, b: res, c: 0 }, l);
-        // The next old lanes: these past the count, then those of the 16 bytes after the store.
         let nxt = self.vi(
             b,
             Inst { op: O_LOAD, ty: vt, aux: so.aux & ~(MEM_BOOL | MEM_RANGE), a: oa, b: VNONE, c: 16 },
@@ -8887,7 +7885,6 @@ extend LoopOpt {
         let out = b.edge(h, hx[0..2]);
         let _ = self.vi(b, Inst { op: O_BR, ty: T_NONE, aux: 0, a: more, b: again, c: out }, l);
         self.vblock(b, bv, sv, vp, 3, fl | BLOCK_NOVEC, p);
-        // The preheader enters `bc` with the loop's first values; the loop vectorizes no more.
         let ent = b.edge(bc, none);
         if fp == F_JMP {
             b.insts.index_mut(tp as usize).a = ent;
@@ -8900,7 +7897,6 @@ extend LoopOpt {
         return true;
     }
 
-    // Body value `v` of `compress_loop` (body block `bb`) as its vector: its copy (`vmap`), else its splat.
     const fn vmapped(
         self: &Self,
         b: &Body,
@@ -8921,9 +7917,6 @@ extend LoopOpt {
         return VNONE;
     }
 
-    // The end of scan `ls`'s first block past 16 bytes, of which lanes `x0` leave, `ml` lanes before the first
-    // element: those made to stay (each lane's index against theirs), then on along edge `to_v` when no lane
-    // leaves, else along `to_xm`. The mask of the lanes that leave.
     fn scan_first(self: &mut Self, b: &mut Body, ls: &ScanLane, x0: Value, ml: Value, to_v: u32, to_xm: u32, l: u32) Value {
         let vt = ls.vt;
         let ty = lane_type(vt);
@@ -8952,8 +7945,6 @@ extend LoopOpt {
         return s1;
     }
 
-    // The bits of lane mask `x` of 16 bytes as a 64-bit integer: a bit a byte where the target makes them in
-    // one instruction (`vmsk`: the bytes' signs, `vop.lt` with 0), else a nibble a byte (`nibbles`).
     fn scan_bits(self: &mut Self, b: &mut Body, x: Value, l: u32) Value {
         if !self.vmsk {
             return self.nibbles(b, x, l);
@@ -8972,10 +7963,6 @@ extend LoopOpt {
         return self.vi(b, Inst { op: O_ZEXT, ty: T_I64, aux: 0, a: m, b: VNONE, c: VNONE }, l);
     }
 
-    // The bits of lane mask `x` of 16 bytes as a 64-bit integer, a nibble a byte (byte `k` in bits `4 * k` on):
-    // its 2-byte lanes shifted right by 4 and truncated to bytes (arm64 USHR and XTN, x86-64 PSRLW and
-    // PACKUSWB, wasm32 `i16x8.shr_u` and `i8x16.narrow_i16x8_u`), which arm64 and wasm32 make with no lane
-    // mask instruction (x86-64's PMOVMSKB).
     fn nibbles(self: &mut Self, b: &mut Body, x: Value, l: u32) Value {
         let ht = vec_type(T_I16, 8);
         let h = self.vi(b, Inst { op: O_BITCAST, ty: ht, aux: 0, a: x, b: VNONE, c: VNONE }, l);
@@ -8986,14 +7973,11 @@ extend LoopOpt {
         return self.vi(b, Inst { op: O_BITCAST, ty: T_I64, aux: 0, a: nr, b: VNONE, c: VNONE }, l);
     }
 
-    // The end of scan `ls`'s block at counter `j` whose lanes that leave set bits of `w` (`bits` a byte, a
-    // power of two), one or more: the loop at the first one's element, `ctz(w) / bits` bytes on.
     fn scan_at(self: &mut Self, b: &mut Body, ls: &ScanLane, w: Value, bits: u32, j: Value, l: u32) {
         let tz = self.vi(b, Inst { op: O_CTZ, ty: T_I64, aux: CNT_NONZERO, a: w, b: VNONE, c: VNONE }, l);
         self.scan_go(b, ls, tz, bits.trailing_zeros() as u32, j, l);
     }
 
-    // The loop of scan `ls` at the element `bit >> s` bytes past the block at counter `j` (an index: elements).
     fn scan_go(self: &mut Self, b: &mut Body, ls: &ScanLane, bit: Value, s0: u32, j: Value, l: u32) {
         let s = s0 + ast::pick(ls.pa == NONE, 0u32, ls.e.trailing_zeros() as u32);
         let ks = self.vconst(b, T_I64, s, l);
@@ -9018,7 +8002,6 @@ extend LoopOpt {
         let _ = self.vi(b, Inst { op: O_JMP, ty: T_NONE, aux: 0, a: eh, b: 0, c: 0 }, l);
     }
 
-    // The address of the element at counter `j` of scan `ls`'s kind: `ba + j * e + off`, or `j + off`.
     fn scan_addr(self: &mut Self, b: &mut Body, j: Value, pa: u32, ba: Value, e: u32, off: i64, l: u32) Value {
         return self.vi(
             b,
@@ -9034,9 +8017,6 @@ extend LoopOpt {
         );
     }
 
-    // The aligned block of scan `ls` at counter `j` (`MEM_BLOCK`), each lane's test as the header's (`kind`;
-    // the values from before the loop `inv` as the vectors `spl`): the vector of the test the header branches
-    // on.
     fn scan_block(
         self: &mut Self,
         b: &mut Body,
@@ -9084,8 +8064,6 @@ extend LoopOpt {
         return self.vmap[(ls.test - hb.start) as usize];
     }
 
-    // The lanes of test `m` of scan `ls` that leave: those false for a stay on the true side (of a
-    // comparison, the opposite comparison), else the true.
     fn scan_leaves(self: &mut Self, b: &mut Body, ls: &ScanLane, m: Value, l: u32) Value {
         if !ls.stay_b {
             return m;
@@ -9098,8 +8076,6 @@ extend LoopOpt {
         return self.vi(b, Inst { op: O_XOR, ty: ls.mt, aux: 0, a: m, b: ones, c: 0 }, l);
     }
 
-    // Whether no lane of mask `x` of scan `ls` leaves (`scan_leaves`): the `or` of its lanes 0, which a
-    // target tests in the mask's register (`codegen::live::FOLD_ANY`).
     fn scan_stays(self: &mut Self, b: &mut Body, ls: &ScanLane, x: Value, l: u32) Value {
         let rl = lane_type(ls.mt);
         let rc = (core::OP_SIMD + core::SIMD_REDUCE_OR as u32) as u16;
@@ -9110,7 +8086,6 @@ extend LoopOpt {
         return self.vi(b, Inst { op: O_ICMP, ty: T_I8, aux: C_EQ, a: rv, b: z, c: 0 }, l);
     }
 
-    // The counter of scan `ls`'s next block after the one at `j`.
     fn scan_next(self: &mut Self, b: &mut Body, ls: &ScanLane, j: Value, l: u32) Value {
         let vb = type_bytes(ls.vt, 8);
         if ls.pa == NONE {
@@ -9121,9 +8096,6 @@ extend LoopOpt {
         return self.vi(b, Inst { op: O_ADD, ty: qt, aux: 0, a: j, b: k, c: 0 }, l);
     }
 
-    // The end of scan `ls`'s block at counter `j` of which lanes `leave` leave (`scan_leaves`), one or
-    // more: the loop at the first one's element. Its lane: the lowest set bit of the mask's 8-byte words
-    // (`ctz`), the last word's when no other has one, over 8 bits a byte.
     fn scan_exit(self: &mut Self, b: &mut Body, ls: &ScanLane, leave: Value, j: Value, l: u32) {
         let vb = type_bytes(ls.vt, 8);
         let wt = vec_type(T_I64, vb / 8);
@@ -9144,13 +8116,9 @@ extend LoopOpt {
                 self.vi(b, Inst { op: O_SELECT, ty: T_I64, aux: 0, a: nz, b: bit, c: r }, l)
             };
         }
-        // Bits to bytes (a pointer's step), or to elements (an index).
         self.scan_go(b, ls, r, 3, j, l);
     }
 
-    // Whether load `t` of a loop counting down from `start` (VNONE: unknown) reads the element below the
-    // counter of a slice `start` long: through `ptr + (i - 1) * size`, or `ptr + i * size` less the size,
-    // `ptr` and `start` the loads of one slice's two words. Every element below `start` may then be read.
     const fn counted_down(self: &Self, b: &Body, t: Inst, start: Value, ptr: u32) bool {
         let a = b.insts[t.a as usize];
         if start == VNONE || (start & VFLAG) != 0 || a.op != O_PTRADD || scale_of(a) != type_bytes(t.ty, ptr) || (a.a & (VPARAM | VFLAG)) != 0 || a.b == VNONE {
@@ -9173,11 +8141,6 @@ extend LoopOpt {
         return min_of_len(b, start, pl, ptr, GUARD_MIN);
     }
 
-    // Whether store `s` and access `o` through one base `d` bytes apart (both `base + i * step`) keep their
-    // order in the vector loop: `o` a load, its elements no wider than the step; ahead of the store (`d` > 0)
-    // and before it in the body, it reads each element before any iteration writes it; behind it by at least
-    // a vector loop's iterations, it reads what an earlier vector iteration wrote (the dependence distance);
-    // at another element of each step (a group's other field), it reads no byte any iteration writes.
     const fn distance_ok(self: &Self, b: &Body, s: u32, o: u32, d: i64) bool {
         let st = b.insts[s as usize];
         let ot = b.insts[o as usize];
@@ -9205,8 +8168,6 @@ extend LoopOpt {
         if ot.op != O_LOAD || step < type_bytes(ot.ty, 8) as i64 || step < sw {
             return false;
         }
-        // Never the same bytes: `d` modulo the step puts the load's element past the store's, and before the
-        // next step's store.
         let r = d.rem_euclid(step);
         if r >= sw && r <= step - type_bytes(ot.ty, 8) as i64 {
             return true;
@@ -9220,10 +8181,6 @@ extend LoopOpt {
         return -d >= (self.vlanes * self.vnv) as i64 * step;
     }
 
-    // For load `o` of the plan, through `base + i * step`: the first store through that base the body runs
-    // before it when the load reads an element ahead of each such store (it reads each element before any
-    // iteration writes it) and its address comes before that store, so the vector loop loads it before
-    // the store (`vlord`); `o` when no such store comes before it; NONE otherwise.
     const fn ahead_load(self: &Self, b: &Body, o: u32) u32 {
         let ot = b.insts[o as usize];
         let oa = b.insts[ot.a as usize];
@@ -9244,9 +8201,6 @@ extend LoopOpt {
         return ast::pick(first == o || !self.in_body(b, self.latch, ot.a) || ot.a < first, first, NONE);
     }
 
-    // Whether accesses `x` and `y` touch different bytes in every iteration of the loop at hand
-    // (`cl`): different classes, neither CL_MANY nor a scope's whose roots the loop holds, each in the
-    // other's scope.
     const fn apart(self: &Self, cl: Classes, x: u32, y: u32) bool {
         let ox = obj_at(cl, self.orig(x));
         let oy = obj_at(cl, self.orig(y));
@@ -9258,8 +8212,6 @@ extend LoopOpt {
         return cx != cy && self.scope_ok(cl, cx, y) && self.scope_ok(cl, cy, x);
     }
 
-    // Whether class `c` keeps apart, for the loop at hand, an access in it from instruction `i`'s: no
-    // CL_MANY, and a scope's when its roots are outside the loop and `i` is in its copy.
     const fn scope_ok(self: &Self, cl: Classes, c: u8, i: u32) bool {
         if c >= CL_MANY {
             return false;
@@ -9277,17 +8229,10 @@ extend LoopOpt {
         return r != NONE && !self.inl[r as usize] && (m >> c as u64 & 1) != 0;
     }
 
-    // Vectorize loop `h` (preheader `p`, body `u`) as planned, `nv` vectors interleaved. The preheader
-    // enters a guard that runs the vector loop or enters the loop through a new preheader: a block that
-    // branches on the count, then one of the range and alignment checks, when the plan has any. The vector
-    // loop's exit reduces its accumulators and enters the loop with the iterations left. With a count whose
-    // lanes are narrower than its sum (`count_red`), the guard takes at most the iterations the count's
-    // accumulators hold (`lane_cap`), and the exit enters the guard again after that many.
     fn vectorize(self: &mut Self, b: &mut Body, h: u32, p: u32, u: u32, nv: u32) {
         self.wide = self.wide || !self.vone && self.vlanes * self.vsz > self.vmax;
         self.vdummy = NONE;
         let hb = b.blocks[h as usize];
-        // A loop an earlier round refused (`report`) vectorizes now.
         if self.report && !self.vone {
             let vl = b.lines[b.locs[hb.start as usize] as usize];
             self.unreject(vl);
@@ -9295,7 +8240,6 @@ extend LoopOpt {
                 self.vectorized.push(VecEvent { loc: vl, lanes: self.vlanes, copies: nv, kind: "loop" });
             }
         }
-        // The flags the new blocks take: no `BLOCK_EPI`, which only `h` keeps.
         let hf = hb.flags & ~BLOCK_EPI;
         let ub = b.blocks[u as usize];
         let l0 = b.locs[hb.start as usize];
@@ -9304,10 +8248,6 @@ extend LoopOpt {
         let nred = self.vred.len() as u32;
         let nfo = self.vfop.len() as u32;
         let ks = self.vqk.trailing_zeros();
-        // The most iterations the vectors run per entry of the guard, 0 for no bound: as many vector
-        // iterations as each count's accumulators hold masks (`lane_cap`). No bound either where the
-        // counter's type holds no more iterations, or the loop runs no more: at most its bound's greatest
-        // value counting up (from 0 or above when signed, `vplan`), its start's counting down (`top_of`).
         let mut cap: u64 = 0;
         let mut nhalf: u32 = 0;
         self.vhalf_idx.truncate(0);
@@ -9350,8 +8290,6 @@ extend LoopOpt {
             self.vtail = false;
             self.vmt = false;
         }
-        // A constant count of iterations, from a constant start, that the vector iterations divide ends with
-        // them: no overlapping or masked last one, and the loop that runs the rest runs no iteration.
         if self.vtail || self.vmt {
             let init = b.edge_arg(term(b, p).a, (self.viv & ~VPARAM) - hb.param_start);
             let top = 1u64 << (type_bits(qt, 8) - 1) as u64;
@@ -9366,8 +8304,6 @@ extend LoopOpt {
                 }
             }
         }
-        // A constant count, from a constant start counting up by one, of one vector iteration's lanes and
-        // fewer than two: the vector loop runs once, its back edge never (the copies' loads then forward).
         let mut once = false;
         {
             let init = b.edge_arg(term(b, p).a, (self.viv & ~VPARAM) - hb.param_start);
@@ -9377,7 +8313,6 @@ extend LoopOpt {
                 once = i <= n && n - i >= step as u64 && n - i < 2 * step as u64;
             }
         }
-        // Whether the guard checks ranges or alignments: a block of their own, after the count's branch.
         let mut checks = self.vca.len() != 0 || self.vblk.len() != 0 || self.vmdp.len() != 0;
         for k in 0..self.lcl.len() {
             let s = self.lcl[k];
@@ -9385,9 +8320,6 @@ extend LoopOpt {
                 checks = true;
             }
         }
-        // Fuse an interleaved reduction's `nv = 1` vector tail into the same pass so the folded
-        // vector accumulator flows directly into the 1-vector tail and only one horizontal reduction
-        // runs after both loops.
         let mut fuse_epi = !exact_div && !checks && nv > 1 && self.vlanes > 1 && nv * self.vlanes >= EPI_LANES && (hb.flags & BLOCK_EPI) == 0 && !self.vone && !self.vtail && !self.vexit && !self.vrev && !self.vmt && most == 0 && self.vmodk == 0 && nred > 0 && nfo == 0 && self.vlmp.len() == 0 && self.vpsp.len() == 0 && self.vmdp.len() == 0 && !self.masked_tail(
             b,
             u,
@@ -9403,9 +8335,6 @@ extend LoopOpt {
                 }
             }
         }
-        // The block numbers: guard, (its checks,) vector preheader, vector loop, (with an early exit, the
-        // vector loop's latch,) vector exit, (with fused epilogue: 1-vector tail loop and single reduce
-        // exit,) the loop's new preheader.
         let g = b.blocks.len() as u32;
         let vp = g + 1 + checks as u32;
         let vl = vp + 1;
@@ -9414,7 +8343,6 @@ extend LoopOpt {
         let evl = vx + 1;
         let er = vx + 2;
         let sp = vx + 1 + ast::pick(fuse_epi, 2u32, 0u32);
-        // The guard: the header's parameters; the count of iterations the vectors run, and the checks.
         let gps = self.vblock_params(b, h);
         let gstart = b.insts.len() as u32;
         let i0 = VPARAM | gps + (self.viv & ~VPARAM) - hb.param_start;
@@ -9433,8 +8361,6 @@ extend LoopOpt {
             self.vi(b, Inst { op: O_SUB, ty: qt, aux: 0, a: self.vn, b: i0, c: 0 }, l0)
         };
         if self.vqk > 1 {
-            // The iterations from `i0` by `k` below `n`: ((n - i0 - 1) / k) + 1 (`i0 < n`);
-            // for non-power-of-two `k`, leave 1 iteration to the scalar tail so `i0 + cnt * k` never wraps.
             let one = self.vconst(b, qt, 1, l0);
             let d1 = self.vi(b, Inst { op: O_SUB, ty: qt, aux: 0, a: d, b: one, c: 0 }, l0);
             if self.vqk.is_power_of_two() {
@@ -9447,14 +8373,10 @@ extend LoopOpt {
             }
         }
         if self.vstrided && !self.vrev && (self.vqk == 1 || self.vqk.is_power_of_two()) {
-            // A strided load's last vector reads up to the next iteration's element: the loop runs the
-            // last iteration, whose element is past every byte the vectors read (counting down, the loads
-            // read whole groups: `group_start`).
             let one = self.vconst(b, qt, 1, l0);
             d = self.vi(b, Inst { op: O_SUB, ty: qt, aux: 0, a: d, b: one, c: 0 }, l0);
         }
         let z = self.vconst(b, qt, 0, l0);
-        // Counting down unsigned from `i0`, the loop runs `i0` iterations; signed (`i0 >s 0`), `max(i0, 0)`.
         let mut trips = if self.vrev && !self.vsigned || !self.vrev && self.vqk == 1 && !self.vstrided && min_trip >= 1 {
             d
         } else {
@@ -9463,8 +8385,6 @@ extend LoopOpt {
         if most != 0 {
             trips = self.at_most(b, trips, most, l0);
         }
-        // The trips the vector iterations take: a multiple of the step (a mask for a power of 2; else less
-        // the remainder: the copies of a modulo address, `vcopies`).
         let cnt = if exact_div {
             trips
         } else if step.is_power_of_two() {
@@ -9485,7 +8405,6 @@ extend LoopOpt {
             let rem1 = self.vi(b, Inst { op: O_UREM, ty: qt, aux: 0, a: trips, b: sv1, c: 0 }, l0);
             self.vi(b, Inst { op: O_SUB, ty: qt, aux: 0, a: trips, b: rem1, c: 0 }, l0)
         };
-        // Check whether a proved-exact vector loop can jump directly to `h`'s exit block (skipping `sp -> h`).
         let direct_exit = if exact_div && !checks {
             self.clean_exit_edge(b, h)
         } else {
@@ -9493,8 +8412,6 @@ extend LoopOpt {
         };
         let always_vec = !checks && !self.vmt && most == 0 && min_trip >= step as u64;
         let always_v1 = fuse_epi && min_trip >= self.vlanes as u64;
-        // With a masked last iteration, any iteration enters the vectors (under a run-time test of SVE,
-        // `vsve`, the test before it sends the rest to the scalar loop where the processor lacks it).
         let mut ok = self.vi(
             b,
             Inst {
@@ -9518,8 +8435,6 @@ extend LoopOpt {
             self.args.push(VPARAM | gps + q);
         }
         let none: []Value = [];
-        // The count's own branch ends the guard block; the checks follow in a block of their own, so they
-        // and the addresses they compare run only where the vectors have iterations.
         if checks {
             let to_sp = b.edge(sp, &self.args);
             let to_checks = b.edge(g + 1, none);
@@ -9545,8 +8460,6 @@ extend LoopOpt {
             let apart = self.vi(b, Inst { op: O_OR, ty: T_I8, aux: 0, a: c1, b: c2, c: 0 }, l0);
             ok = self.both(b, ok, apart, l0);
         }
-        // A side's load's first element aligned to a vector's bytes (`lcl`): each copy's block holds the
-        // elements its lanes read.
         for k in 0..self.lcl.len() {
             if self.lcl[k] < ub.start || self.lcl[k] >= ub.start + ub.len || self.lcl_masked(
                 type_bytes(b.insts[self.lcl[k] as usize].ty, 8),
@@ -9562,9 +8475,6 @@ extend LoopOpt {
             let al = self.vi(b, Inst { op: O_ICMP, ty: T_I8, aux: C_EQ, a: mis, b: z0, c: 0 }, l0);
             ok = self.both(b, ok, al, l0);
         }
-        // An aligned-block load's first element aligned to the bytes one vector iteration reads of it: each
-        // block then holds an element the loop reads. For a reversed load (`VK_RADDR`), the block ends at
-        // `hi` (one byte past iteration `i0`'s element), so `hi` must be aligned to `gb`.
         for k in 0..self.vblk.len() {
             let it = self.vblkt;
             let (lo, hi) = self.vrange(b, self.vblk[k], i0, l0);
@@ -9578,8 +8488,6 @@ extend LoopOpt {
             let al = self.vi(b, Inst { op: O_ICMP, ty: T_I8, aux: C_EQ, a: mis, b: z0, c: 0 }, l0);
             ok = self.both(b, ok, al, l0);
         }
-        // Modular-step IVs (`VK_MOD`): guard `step <= u <= UMAX - step` and `rem0 < u` so `t = rem_v + step`
-        // never wraps and `umin(t, t - u)` is bit-for-bit `(rem + step) % u`.
         for m in 0..self.vmdp.len() {
             let pv = self.vmdp[m];
             let rt = b.params[(pv & ~VPARAM) as usize];
@@ -9610,9 +8518,7 @@ extend LoopOpt {
         } else {
             self.vblock(b, g, gstart, gps, hb.param_len, hf, p);
         }
-        // The vector preheader: the end of the vector iterations, the splats, the accumulators' start.
         let pstart = b.insts.len() as u32;
-        // The counter's end: the iterations times its step.
         let cu = if self.vqk > 1 && self.vqk.is_power_of_two() {
             let sh = self.vconst(b, qt, ks as u64, l0);
             self.vi(b, Inst { op: O_SHL, ty: qt, aux: 0, a: cnt, b: sh, c: 0 }, l0)
@@ -9641,7 +8547,6 @@ extend LoopOpt {
             };
             self.vi(b, Inst { op: O_ADD, ty: qt, aux: 0, a: i0, b: cu1, c: 0 }, l0)
         };
-        // The counter after the most iterations (`most`): there the accumulators hold no mask more.
         let lim = if most != 0 {
             let mv = self.vconst(b, qt, most * self.vqk as u64, l0);
             self.vi(b, Inst { op: ast::pick(self.vrev, O_SUB, O_ADD), ty: qt, aux: 0, a: i0, b: mv, c: 0 }, l0)
@@ -9674,10 +8579,7 @@ extend LoopOpt {
         for i in ub.start..ub.start + ub.len - 1 {
             let x = (i - ub.start) as usize;
             let t = b.insts[i as usize];
-            // A reduction's update reads its parameter and a lane value: no splat; nor does a select's
-            // condition from outside the loop, which picks a side for every lane.
             if self.vid[x] != 0 {
-                // An idiom's narrow operands from outside the loop.
                 self.vsplat(b, u, self.vida[x], l0);
                 self.vsplat(b, u, self.vidb[x], l0);
                 continue;
@@ -9732,9 +8634,7 @@ extend LoopOpt {
                     b,
                     u,
                     t.b,
-                ) != VK_MASK) {
-                    // Boolean NOT of a mask (`m ^ 1`): unary bitwise `O_NOT`, no splat needed.
-                } else if t.op != O_LOAD {
+                ) != VK_MASK) {} else if t.op != O_LOAD {
                     if lv::operand_a(f) {
                         self.vsplat(b, u, t.a, l0);
                     }
@@ -9744,9 +8644,6 @@ extend LoopOpt {
                 }
             }
         }
-        // A counter that feeds only its step and the exit test (`counter_free`) counts the steps left down
-        // to 0 from their sum: the loop runs at least once, and its steps reach 0 exactly. A constant count
-        // counts up to its end, which a later round peels.
         let down = !self.vtail && !self.vmt && !self.vexit && !self.vctr && self.vivp.len() == 0 && !is_const(b, cnt) && self.counter_free(
             b,
             u,
@@ -9759,8 +8656,6 @@ extend LoopOpt {
         for r in 0..nred {
             let rt = b.params[(self.vred[r as usize] & ~VPARAM) as usize];
             let vt = self.acc_ty(b, r);
-            // An ordered one starts from the start value; a min or max starts each lane at it, which it may
-            // take again.
             let id = if self.vord[r as usize] {
                 VPARAM | gps + (self.vred[r as usize] & ~VPARAM) - hb.param_start
             } else if self.vrel[r as usize] != 0 || self.vfr[r as usize] != 0 || self.vak.contains(
@@ -9779,7 +8674,6 @@ extend LoopOpt {
                 self.args.push(id);
             }
         }
-        // A recurrence's vector starts with the start value in its last lane (every lane).
         for r in 0..nfo {
             let pv = self.vfop[r as usize];
             let rt = b.params[(pv & ~VPARAM) as usize];
@@ -9788,7 +8682,6 @@ extend LoopOpt {
                 self.vi(b, Inst { op: O_SPLAT, ty: self.lane_ty(rt), aux: 0, a: r0, b: VNONE, c: VNONE }, l0),
             );
         }
-        // A carried accumulator's copies start as the slot holds them.
         for g in 0..ncar {
             let (ma, off, aux) = self.vcar[g as usize];
             let (base, ty) = self.car_at(b, u, ma);
@@ -9810,7 +8703,6 @@ extend LoopOpt {
                 );
             }
         }
-        // Last-match carried selects (`VK_LM`): `(val = splat(r0), pos = splat(0))` per copy.
         let nlm = self.vlmp.len() as u32;
         for m in 0..nlm {
             let pv = self.vlmp[m as usize];
@@ -9823,7 +8715,6 @@ extend LoopOpt {
                 self.args.push(p0);
             }
         }
-        // Prefix scans (`VK_PSCAN`): one carried splat vector per scan, initialized to `splat(r0)`.
         let nps = self.vpsp.len() as u32;
         for ps in 0..nps {
             let pv = self.vpsp[ps as usize];
@@ -9833,7 +8724,6 @@ extend LoopOpt {
                 self.vi(b, Inst { op: O_SPLAT, ty: self.lane_ty(rt), aux: 0, a: r0, b: VNONE, c: VNONE }, l0),
             );
         }
-        // Modular-step IVs (`VK_MOD`): `nv` carried vectors initialized to `(rem0 + c * L + lane) % u`.
         let nmd = self.vmdp.len() as u32;
         self.vmd_uv.truncate(0);
         self.vmd_sv.truncate(0);
@@ -9863,7 +8753,6 @@ extend LoopOpt {
                 self.args.push(init_c);
             }
         }
-        // Blocked split-16 hi-half accumulators (`VDR_HALF16`): initialized to 0 per copy.
         for r in 0..nred {
             if self.half16_red(r) {
                 let vt = self.acc_ty(b, r);
@@ -9875,8 +8764,6 @@ extend LoopOpt {
         }
         let to_vl = b.edge(vl, &self.args);
         if self.vmt {
-            // Fewer iterations than one vector's lanes: the masked one alone (`sp + 2`), past the test of
-            // SVE (`sp + 1`) under a run-time one.
             let to_mt = b.edge(sp + ast::pick(self.vpred, 2u32, 1u32), &self.args);
             let any = self.vi(b, Inst { op: O_ICMP, ty: T_I8, aux: C_NE, a: cnt, b: z, c: 0 }, l0);
             let _ = self.vi(b, Inst { op: O_BR, ty: T_NONE, aux: 0, a: any, b: to_vl, c: to_mt }, l0);
@@ -9893,8 +8780,6 @@ extend LoopOpt {
             let _ = self.vi(b, Inst { op: O_JMP, ty: T_NONE, aux: 0, a: to_vl, b: 0, c: 0 }, l0);
         }
         self.vblock(b, vp, pstart, b.params.len() as u32, 0, hf, g);
-        // The vector loop: the counter, the accumulators; `nv` copies of the body's lanes, each instruction's
-        // copies together (the copies' loads and stores next to each other pair).
         let vps = b.params.len() as u32;
         b.params.push(qt);
         for r in 0..nred {
@@ -9950,7 +8835,6 @@ extend LoopOpt {
         }
         let lstart = b.insts.len() as u32;
         let vi = VPARAM | vps;
-        // Scalar copies: copy c's counter, `c` steps on from the loop's.
         self.vqc.truncate(0);
         for c in 0..ast::pick(self.vone, nv, 0u32) {
             self.vqc.push(
@@ -9962,17 +8846,12 @@ extend LoopOpt {
                 },
             );
         }
-        // The order: where the backend pairs accesses (`apairs`), each access's copies together (their loads
-        // and stores next to each other pair); every other run of instructions copy by copy (a copy's values
-        // die before the next copy's start), a run ending at the early exit's test.
         let end = ub.start + ub.len - 1;
         let split = if self.vexit && self.lsplit != NONE {
             ub.start + self.lsplit
         } else {
             NONE
         };
-        // The body's order: a load ahead of the stores through its base before it, before the first of them
-        // (`ahead_load`).
         self.vlord.truncate(0);
         for x in ub.start..end {
             self.vlord.push(x);
@@ -10004,7 +8883,6 @@ extend LoopOpt {
         self.vic.truncate(0);
         let nb = self.vlord.len();
         let mut ri: usize = 0;
-        // Each step takes at least one instruction of the body.
         while ri < nb {
             let mut j = ri + 1;
             if !self.apairs || !mem_op(b.insts[self.vlord[ri] as usize].op) {
@@ -10029,8 +8907,6 @@ extend LoopOpt {
             Inst { op: ast::pick(self.vrev || down, O_SUB, O_ADD), ty: qt, aux: 0, a: vi, b: sk, c: 0 },
             l0,
         );
-        // An overlapping last iteration: on while below `n - k`, then the tail block (`sp + 1`) runs the
-        // iteration at `n - k` once when elements are left; the counter's chain stays an add.
         let last = if self.vtail {
             self.vi(b, Inst { op: O_SUB, ty: qt, aux: 0, a: self.vn, b: sk, c: 0 }, l0)
         } else {
@@ -10055,7 +8931,6 @@ extend LoopOpt {
         for r in 0..nred {
             for c in 0..nv {
                 let x = self.vrup[r as usize] - ub.start;
-                // An ordered one's last copy holds its accumulator: in each parameter.
                 let cc = ast::pick(self.vord[r as usize], nv - 1, c);
                 self.args.push(self.vmap[(cc * ub.len + x) as usize]);
             }
@@ -10079,8 +8954,6 @@ extend LoopOpt {
             self.args.push(self.vhalf_next[q]);
         }
         let back = b.edge(vl, &self.args);
-        // Out of the loop the counter is the vectors' end; past the overlapping iteration's tail block, `n`;
-        // the masked iteration's test (`sp + 1`) takes the vectors' values.
         self.args[0] = ast::pick(self.vtail, vnext, iend);
         let out = b.edge(ast::pick(self.vtail || self.vmt, sp + 1, vx), &self.args);
         let _ = self.vi(b, Inst { op: O_BR, ty: T_NONE, aux: 0, a: more, b: back, c: out }, l0);
@@ -10097,8 +8970,6 @@ extend LoopOpt {
                 vp,
             );
         }
-        // The vector exit: the counter where the vectors stop; each reduction's accumulators combined and
-        // reduced into its start value.
         let xq = b.params.len() as u32;
         b.params.push(qt);
         let xps = b.params.len() as u32;
@@ -10149,8 +9020,6 @@ extend LoopOpt {
         }
         let xstart = b.insts.len() as u32;
         if fuse_epi {
-            // Combine `nv` interleaved vector accumulators into 1 vector per reduction, then branch to the
-            // 1-vector tail loop `evl` if `cnt != cnt1`, or directly to the single horizontal reduction `er`.
             self.args.truncate(0);
             self.args.push(VPARAM | xq);
             for r in 0..nred {
@@ -10161,8 +9030,6 @@ extend LoopOpt {
             let has_tail = self.vi(b, Inst { op: O_ICMP, ty: T_I8, aux: C_NE, a: cnt, b: cnt1, c: 0 }, l0);
             let _ = self.vi(b, Inst { op: O_BR, ty: T_NONE, aux: 0, a: has_tail, b: to_evl, c: to_er }, l0);
             self.vblock(b, vx, xstart, xq, (1 + nred * nv) as u16, hf, vl);
-            // Fused 1-vector tail loop `evl`: accumulates remaining `1..nv-1` full vectors into the same
-            // vector accumulators.
             let evps = b.params.len() as u32;
             b.params.push(qt);
             for r in 0..nred {
@@ -10188,7 +9055,6 @@ extend LoopOpt {
             let eout = b.edge(er, &self.args);
             let _ = self.vi(b, Inst { op: O_BR, ty: T_NONE, aux: 0, a: emore, b: eback, c: eout }, l0);
             self.vblock(b, evl, elstart, evps, (1 + nred) as u16, hf | BLOCK_NOVEC, vp);
-            // Single horizontal reduction exit `er`: reduces each accumulated vector once into `r0`.
             let erq = b.params.len() as u32;
             b.params.push(qt);
             let erps = b.params.len() as u32;
@@ -10220,7 +9086,6 @@ extend LoopOpt {
             let _ = self.vi(b, Inst { op: O_JMP, ty: T_NONE, aux: 0, a: to_sp_er, b: 0, c: 0 }, l0);
             self.vblock(b, er, erstart, erq, (1 + nred) as u16, hf, vp);
         } else {
-            // The carried accumulators' copies back into their slot, which the loop reads on.
             for g in 0..ncar {
                 let (ma, off, aux) = self.vcar[g as usize];
                 let (base, ty) = self.car_at(b, u, ma);
@@ -10249,7 +9114,6 @@ extend LoopOpt {
                     continue;
                 }
                 if self.vfop.contains(&pv) {
-                    // A recurrence: the last lane of the last vector the loop made.
                     let mut r: u32 = 0;
                     while self.vfop[r as usize] != pv {
                         r += 1;
@@ -10337,7 +9201,6 @@ extend LoopOpt {
                 self.args.push(self.vred_reduce(b, r, pv, gps, hb.param_start, acc, l0));
             }
             let to_sp2 = b.edge(sp, &self.args);
-            // A float min or max of zero: the loop again from the start (`vzr`).
             let mut again = VNONE;
             for q in 0..hb.param_len as u32 {
                 let pv = VPARAM | hb.param_start + q;
@@ -10370,12 +9233,8 @@ extend LoopOpt {
                 let from0 = b.edge(sp, &self.args);
                 let _ = self.vi(b, Inst { op: O_BR, ty: T_NONE, aux: 0, a: again, b: from0, c: to_sp2 }, l0);
             } else {
-                // Bounded vector iterations (`most`) that ran in full: the guard again, which runs what is left.
-                // The counter is at `lim` after no fewer (an early exit and the masked last iteration leave it
-                // elsewhere).
                 let mut full = self.vi(b, Inst { op: O_ICMP, ty: T_I8, aux: C_EQ, a: VPARAM | xq, b: lim, c: 0 }, l0);
                 if again != VNONE {
-                    // A float min or max of zero beside the counts: the loop from this entry's start.
                     let z8 = self.vconst(b, T_I8, 0, l0);
                     full = self.vi(b, Inst { op: O_SELECT, ty: T_I8, aux: 0, a: again, b: z8, c: full }, l0);
                     for q in 0..hb.param_len as usize {
@@ -10401,7 +9260,6 @@ extend LoopOpt {
                 vl,
             );
         }
-        // The loop's new preheader.
         let sps = self.vblock_params(b, h);
         let sstart = b.insts.len() as u32;
         self.args.truncate(0);
@@ -10426,7 +9284,6 @@ extend LoopOpt {
         let _ = self.vi(b, Inst { op: O_JMP, ty: T_NONE, aux: 0, a: to_h, b: 0, c: 0 }, l0);
         self.vblock(b, sp, sstart, sps, hb.param_len, hf, g);
         if self.vtail {
-            // The tail block: the vector loop once more at `n - k` while elements are left, else out.
             let tq = b.params.len() as u32;
             b.params.push(qt);
             let tstart = b.insts.len() as u32;
@@ -10444,8 +9301,6 @@ extend LoopOpt {
         if self.vxbr != NONE {
             self.first_lane(b, ub, nv, vi, vx, vl, hf, l0);
         }
-        // The preheader enters the guard; the loop runs what the vectors leave and vectorizes no more, but
-        // once without interleaving what interleaved vectors of EPI_LANES lanes or more leave (`BLOCK_EPI`).
         let pe = term(b, p).a;
         b.pool[pe as usize] = g;
         let epi = !fuse_epi && (!exact_div || self.vmdp.len() != 0) && nv > 1 && self.vlanes > 1 && (nv * self.vlanes >= EPI_LANES || self.vpsp.len() != 0 || self.vmdp.len() != 0 || self.masked_tail(
@@ -10456,7 +9311,6 @@ extend LoopOpt {
         b.blocks.index_mut(h as usize).flags = hf | ast::pick(epi, BLOCK_EPI, BLOCK_NOVEC);
     }
 
-    // Pairwise combine `nv` interleaved vector accumulators for reduction `r` into one vector.
     fn vred_combine(self: &mut Self, b: &mut Body, r: u32, xps: u32, nv: u32, l0: u32) Value {
         let op = self.red_op(b, r);
         let vt = self.acc_ty(b, r);
@@ -10494,7 +9348,6 @@ extend LoopOpt {
         return cur[0];
     }
 
-    // Horizontally reduce one vector accumulator `acc` for reduction `r` into start value `r0`.
     fn vred_reduce(self: &mut Self, b: &mut Body, r: u32, pv: Value, gps: u32, h_pstart: u32, mut acc: Value, l0: u32) Value {
         let rt = b.params[(pv & ~VPARAM) as usize];
         let op = self.red_op(b, r);
@@ -10563,11 +9416,6 @@ extend LoopOpt {
         return self.vi(b, Inst { op: op, ty: rt, aux: 0, a: r0, b: red, c: 0 }, l0);
     }
 
-    // The vector body of block `ub` (`vectorize`): `nv` copies of each instruction, in `vic`'s order, into
-    // `vmap`, from counter `vi` and the accumulators of the block whose parameters start at `vps` (`hb`, the
-    // header; `gps`, the guard's parameters; `i0`, the counter's start); with an early exit, its test at
-    // instruction `split` (`vexit_test`): the latch block's start, else 0. With a count left `vtr`, the masked
-    // last iteration's (`masked_tail`).
     fn vbody(
         self: &mut Self,
         b: &mut Body,
@@ -10591,7 +9439,6 @@ extend LoopOpt {
         let nred = self.vred.len() as u32;
         let nfo = self.vfop.len() as u32;
         let step = self.vlanes * nv;
-        // The counter's lanes per copy (`vctr`), before the body's.
         self.vctrv.truncate(0);
         for c in 0..nv * self.vctr as u32 {
             let v = self.vector_ctr(b, qt, vi, c, l0);
@@ -10610,7 +9457,6 @@ extend LoopOpt {
                 self.vstepv.push(v);
             }
         }
-        // Each induction's lanes per copy, from its value at the counter's iteration.
         self.vivv.truncate(0);
         self.vnc = nv;
         fill(&mut self.vfov, (nfo * nv) as usize, VNONE);
@@ -10633,7 +9479,6 @@ extend LoopOpt {
                 self.vivv.push(v);
             }
         }
-        // With an early exit, the latch block's start: past the exit test.
         let mut ls: u32 = 0;
         for q in 0..self.vic.len() {
             let i = self.vic[q] as u32;
@@ -10650,8 +9495,6 @@ extend LoopOpt {
                 let k = self.vk[x as usize];
                 let at = (c * ub.len + x) as usize;
                 if k == VK_RADDR {
-                    // One address per iteration, of the lowest element copy 0 reads: `k - (i + lanes - 1)`;
-                    // the copies' accesses subtract their offsets from it.
                     self.vmap[at] = if c == 0 {
                         let up = self.vconst(b, qt, self.vlanes - 1, l0);
                         let top = self.vi(b, Inst { op: O_ADD, ty: qt, aux: 0, a: vi, b: up, c: 0 }, l0);
@@ -10676,9 +9519,6 @@ extend LoopOpt {
                         self.vmap[x as usize]
                     };
                 } else if k == VK_MADDR {
-                    // One address per iteration, of the counter's value modulo `K`: the copies' accesses add
-                    // their offsets to it (`vmodk`: no copy wraps). When the copies cover `K` lanes from a
-                    // multiple of `K`, that value is 0 every iteration: the address is the base's.
                     let m = b.insts[t.b as usize];
                     let whole = mod_k(b, m) == self.vlanes * nv && self.vmodk == self.vlanes * nv;
                     self.vmap[at] = if c == 0 && whole {
@@ -10691,7 +9531,6 @@ extend LoopOpt {
                     } else if c == 0 {
                         let mut ix = vi;
                         if m.a != self.viv {
-                            // Through the counter's extension (`VK_XIV`).
                             let e = b.insts[m.a as usize];
                             ix = self.vi(b, Inst { op: e.op, ty: e.ty, aux: 0, a: ix, b: VNONE, c: VNONE }, l0);
                         }
@@ -10713,8 +9552,6 @@ extend LoopOpt {
                         self.vmap[x as usize]
                     };
                 } else if k == VK_ADDR {
-                    // One address per iteration: the copies' accesses add their offsets to it. Counting
-                    // down, the lowest element's: the counter's value `step - 1` on (or `step` on for `i - 1`).
                     self.vmap[at] = if c == 0 {
                         let down_step = self.vrev && t.b == self.vstep && self.vstep != VNONE;
                         let mut ix = if self.vrev {
@@ -10724,7 +9561,6 @@ extend LoopOpt {
                             vi
                         };
                         if t.b != self.viv && !down_step {
-                            // Through the counter's extension (`VK_XIV`).
                             let e = b.insts[t.b as usize];
                             ix = self.vi(b, Inst { op: e.op, ty: e.ty, aux: 0, a: ix, b: VNONE, c: VNONE }, l0);
                         }
@@ -10744,7 +9580,6 @@ extend LoopOpt {
                         self.vmap[x as usize]
                     };
                 } else if !self.vone && k == VK_GADDR {
-                    // A gathered address: each lane's at its access (`vgather`).
                     self.vmap[at] = VNONE;
                 } else if !self.vone && (t.op == O_LOAD || t.op == O_STORE) && self.kind(b, u, t.a) == VK_GADDR {
                     self.vmap[at] = self.vgather(b, u, c, t, b.locs[i as usize]);
@@ -10753,8 +9588,6 @@ extend LoopOpt {
                 } else if k == VK_TLANE {
                     self.vmap[at] = self.vval(b, u, c, t.a);
                 } else if k == VK_RED && self.half16_red(self.red_of(i)) {
-                    // Blocked split-16 widening sum (`u32 -> u64`): accumulate `x & 0xFFFF` and `x >> 16`
-                    // in two `u32` vector accumulators without widening each iteration.
                     let r = self.red_of(i);
                     let l = b.locs[i as usize];
                     let vt = self.acc_ty(b, r);
@@ -10785,7 +9618,6 @@ extend LoopOpt {
                         l,
                     );
                 } else if k == VK_RED && self.vdr[self.red_of(i) as usize] != 0 {
-                    // A dot product: the accumulator plus the narrow lanes' products, summed by runs.
                     let r = self.red_of(i);
                     let acc = VPARAM | vps + 1 + r * nv + c;
                     let d = self.vdr[r as usize];
@@ -10843,7 +9675,6 @@ extend LoopOpt {
                     let l = b.locs[i as usize];
                     let vt = self.acc_ty(b, r);
                     self.vmap[at] = if self.count_red(r) {
-                        // A mask's lanes are 0 or -1: added, the lanes hold the count negated.
                         let mut m = self.count_mask(b, u, c, self.vrn[r as usize], vt, l);
                         if self.count_how(b, r).0 {
                             m = self.vi(b, Inst { op: O_NOT, ty: vt, aux: 0, a: m, b: VNONE, c: VNONE }, l);
@@ -10886,8 +9717,6 @@ extend LoopOpt {
                         nt.b = VNONE;
                     }
                     if (t.op == O_LOAD || t.op == O_STORE) && self.kind(b, u, t.a) == VK_RADDR {
-                        // Copy c's elements lie `c * lanes` below copy 0's, in memory in the reverse of the
-                        // lanes' order.
                         let l = b.locs[i as usize];
                         let ty = if t.op == O_LOAD {
                             nt.ty
@@ -10953,8 +9782,6 @@ extend LoopOpt {
                             );
                             continue;
                         }
-                        // A side's load: the copy's aligned block when a lane picks the side, else the
-                        // slot's (whose lanes the select drops).
                         if self.vdummy == NONE {
                             self.vdummy = b.slots.len() as u32;
                             b.slots.push(Slot { size: 64, align_log2: 6, owned_mask: 0 });
@@ -10973,7 +9800,6 @@ extend LoopOpt {
                         continue;
                     }
                     if g != NONE {
-                        // A carried accumulator: the copy's value, which a store replaces.
                         if t.op == O_LOAD {
                             self.vmap[at] = self.vcur[(g * nv + c) as usize];
                         } else {
@@ -10982,13 +9808,10 @@ extend LoopOpt {
                         continue;
                     }
                     if strided && self.strided_store(b, t) {
-                        // A group's vectors interleaved, stored after its last store (`store_group`).
                         self.store_group(b, u, c, i);
                         continue;
                     }
                     if strided {
-                        // Copy c starts `c * lanes` iterations on; counting down, its elements are the
-                        // `nv - 1 - c`th lanes' from the lowest.
                         let step = self.stride(b, t.a);
                         let cc = ast::pick(self.vrev, nv - 1 - c, c);
                         nt.c = (((t.c as i32) as i64 + (cc * self.vlanes * step) as i64) as i32) as u32;
@@ -11000,16 +9823,9 @@ extend LoopOpt {
                             }
                         }
                         if self.vblk.contains(&i) {
-                            // An aligned block (the guard checked the first one's alignment).
                             nt.aux = nt.aux & ~15u16 | (self.vlanes * eb).trailing_zeros() as u16 | MEM_BLOCK;
                         }
                         if t.op == O_LOAD && step != eb && !self.vone {
-                            // The element `e` of its group of the step's bytes: past the lowest offset
-                            // another load of its type through the address reads, less than a step below.
-                            // The vectors from the group's first element on, each lane its own element's,
-                            // then the lanes of each pair of the parity of `e`'s next bit until one vector
-                            // is left: the group's loads read the same vectors, which the optimizer
-                            // merges.
                             let mut lo = (t.c as i32) as i64;
                             for y in 0..self.vacc.len() {
                                 let o = b.insts[self.vacc[y] as usize];
@@ -11028,7 +9844,6 @@ extend LoopOpt {
                                 parts.push(self.vi(b, lt, b.locs[i as usize]));
                             }
                             if parts.len() == 3 {
-                                // Every third lane of the three from lane `e` (`vperm3`).
                                 self.vmap[at] = self.vperm(b, nt.ty, &parts, e, false, b.locs[i as usize]);
                                 continue;
                             }
@@ -11064,18 +9879,14 @@ extend LoopOpt {
                         NONE
                     };
                     if cs != NONE {
-                        // The lanes the condition picks: a lane mask of the comparison, its complement for
-                        // the other side; the store's address at the copy's offset.
                         let l = b.locs[i as usize];
                         let mt = mask_int(self.vlanes);
                         let mut m = self.int_mask(b, u, c, self.lcc[cs as usize], self.lcw[cs as usize], l);
                         if self.lcc2[cs as usize] != VNONE {
-                            // A nested branch's side: the lanes both conditions pick.
                             let m2 = self.int_mask(b, u, c, self.lcc2[cs as usize], self.lcw2[cs as usize], l);
                             m = self.vi(b, Inst { op: O_AND, ty: mt, aux: 0, a: m, b: m2, c: 0 }, l);
                         }
                         if self.vtr != VNONE {
-                            // The masked last iteration's lanes too.
                             let tm = self.tail_lanes(b, 1, true, l);
                             m = self.vi(b, Inst { op: O_AND, ty: mt, aux: 0, a: m, b: tm, c: 0 }, l);
                         }
@@ -11133,8 +9944,6 @@ extend LoopOpt {
                             }
                             continue;
                         }
-                        // By a constant of one or two powers of 2 (`mul_split`): the shifted lanes, added or
-                        // subtracted; by another, of 32-bit lanes' products.
                         let (sp, sq, how) = mul_split(raw_const(b, t.b));
                         if how == 0 {
                             self.vmap[at] = self.mul_by_halves(b, nt.ty, x, raw_const(b, t.b), l);
@@ -11211,9 +10020,6 @@ extend LoopOpt {
                         nt.c = self.vval(b, u, c, t.c);
                     }
                     if !self.vone {
-                        // A mask's lanes are integers of its comparison's operands' width: a vector
-                        // comparison; `and` and `or` of masks, and a select on one, convert one of
-                        // another width (`vmask`).
                         let l = b.locs[i as usize];
                         if t.op == O_ICMP || t.op == O_FCMP {
                             nt.op = O_VCMP;
@@ -11228,7 +10034,6 @@ extend LoopOpt {
                             nt.op = O_VSEL;
                             nt.a = self.vmask(b, nt.a, mask_type(nt.ty), l);
                         } else if (t.op == O_ZEXT || t.op == O_SEXT) && self.kind(b, u, t.a) == VK_MASK {
-                            // The mask's lanes are 0 or -1: negated, the flag's 0 or 1.
                             let m = self.vmask(b, nt.a, mask_type(nt.ty), l);
                             self.vmap[at] = self.vi(
                                 b,
@@ -11240,7 +10045,6 @@ extend LoopOpt {
                             self.vmap[at] = self.vconv(b, nt, l);
                             continue;
                         } else if t.op == O_STORE && self.kind(b, u, t.b) == VK_MASK {
-                            // A flag stored: the mask's lanes (0 or -1) as bytes, negated to 0 or 1.
                             let vt = self.lane_ty(T_I8);
                             let m = self.vmask(b, nt.b, mask_type(vt), l);
                             nt.b = self.vi(b, Inst { op: O_NEG, ty: vt, aux: 0, a: m, b: VNONE, c: VNONE }, l);
@@ -11252,7 +10056,6 @@ extend LoopOpt {
                     }
                     self.vmap[at] = self.vi(b, nt, b.locs[i as usize]);
                 } else if k == VK_RED && self.vord[self.red_of(i) as usize] {
-                    // In order: copy c's lanes after copy c - 1's, each through the update.
                     let r = self.red_of(i);
                     let mut acc = if c == 0 {
                         VPARAM | vps + 1 + r * nv
@@ -11269,7 +10072,6 @@ extend LoopOpt {
                     let l = b.locs[i as usize];
                     let nl = ast::pick(self.vone, 1u32, self.vlanes);
                     for j0 in 0..nl {
-                        // Counting down, the highest lane is the first iteration.
                         let j = ast::pick(self.vrev, nl - 1 - j0, j0);
                         let e = if self.vone {
                             xv
@@ -11364,7 +10166,6 @@ extend LoopOpt {
                     self.vmd_next[slot] = nx;
                     self.vmap[at] = nx;
                 } else if k == VK_RED && self.vak.contains(&self.vred[self.red_of(i) as usize]) {
-                    // The counter's lanes where the value's step takes its lanes (`vbeat`'s mask).
                     let r = self.red_of(i);
                     let mut y: usize = 0;
                     while self.vak[y] != self.vred[r as usize] {
@@ -11399,8 +10200,6 @@ extend LoopOpt {
                     let mut xv = self.vval(b, u, c, self.call_other(b, i));
                     let code = self.red_code(b, r);
                     if t.op == O_SELECT && self.vminnum == VMIN_QUIET {
-                        // `num_red` by C's operations: the lane quieted (its own maximum), which they skip
-                        // when a NaN; the accumulators hold no NaN.
                         let q2 = [xv, xv];
                         let atq = b.pool_list(q2[0..2]);
                         let mx = (core::OP_SIMD + core::SIMD_MAX as u32) as u16 | VOP_NUM;
@@ -11418,7 +10217,6 @@ extend LoopOpt {
                         b.locs[i as usize],
                     );
                 } else if k == VK_RED && self.vbo[self.red_of(i) as usize] != 0 {
-                    // The comparison's mask at the flag's lane width, or'ed or and'ed into the lanes.
                     let r = self.red_of(i);
                     let l = b.locs[i as usize];
                     let vt = self.lane_ty(t.ty);
@@ -11430,8 +10228,6 @@ extend LoopOpt {
                         l,
                     );
                 } else if k == VK_RED && self.vcw[self.red_of(i) as usize] != VNONE {
-                    // The update's operand in the lanes the select takes the update in, the identity in the
-                    // others.
                     let r = self.red_of(i);
                     let w = self.vcw[r as usize];
                     let l = b.locs[i as usize];
@@ -11452,8 +10248,6 @@ extend LoopOpt {
                     nt.b = sel;
                     self.vmap[at] = self.vi(b, nt, l);
                 } else if k == VK_RED && self.vpow[self.red_of(i) as usize] != VNONE {
-                    // One product by the factor's power per iteration of the copies; the other
-                    // accumulators stay 1.
                     let r = self.red_of(i);
                     let acc = VPARAM | vps + 1 + r * nv + c;
                     self.vmap[at] = if c == 0 {
@@ -11480,12 +10274,6 @@ extend LoopOpt {
         return ls;
     }
 
-    // Whether the vector loop of `nv` copies of body `u` runs what its vectors leave as one masked iteration
-    // (`vpred`, `masked_last`): one copy (an interleaved loop's rest vectorizes once more, `BLOCK_EPI`) of at
-    // least TAIL_LANES lanes counting up by 1, each access of consecutive elements (no stride, group, gather,
-    // reversed, modulo or aligned-block access), no early exit, overlapping last iteration (`vtail`) or
-    // recurrence, and each reduction's accumulator a lane per iteration, unordered (a count's too; no dot
-    // product, widening sum, counter's lanes, `vak`, or float sum in order, `vord`).
     const fn masked_tail(self: &Self, b: &Body, u: u32, nv: u32) bool {
         if !(self.vpred || self.vsve) || nv != 1 || self.vone || self.vlanes < TAIL_LANES || self.vtail || self.vexit || self.vrev || self.vqk != 1 || self.vstrided || self.vgroups || self.vgat.len() != 0 || self.vblk.len() != 0 || self.vfop.len() != 0 || self.vak.len() != 0 || self.vam.len() != 0 || self.vlmp.len() != 0 || self.vpsp.len() != 0 || self.vmdp.len() != 0 {
             return false;
@@ -11516,13 +10304,6 @@ extend LoopOpt {
         return true;
     }
 
-    // The masked last iteration (`masked_tail`) of vector loop `vl` (its parameters from `vps`), blocks
-    // `sp + 1` and `sp + 2` past the new preheader, both of `vl`'s parameters: the first leaves to the vector
-    // exit `vx` when no element is left (or, under a run-time test, `vsve`, the processor lacks SVE; or the
-    // counter is `lim`, not VNONE, where the counts' accumulators hold no mask more: `vectorize`), else
-    // enters the second, which runs the elements left (`vtr`, fewer than a vector's lanes) as one vector
-    // iteration whose loads and stores take those lanes alone (`masked_access`) and whose reductions keep
-    // their other lanes, then leaves to `vx` with the counter at the bound.
     fn masked_last(
         self: &mut Self,
         b: &mut Body,
@@ -11557,8 +10338,6 @@ extend LoopOpt {
             left = self.vi(b, Inst { op: O_AND, ty: T_I8, aux: 0, a: left, b: room, c: 0 }, l0);
         }
         if !self.vpred {
-            // Without SVE the scalar loop runs the rest, past the vector exit: one conditional comparison
-            // more.
             let sv = self.vi(b, Inst { op: O_SYS, ty: T_I8, aux: SYS_SVE, a: VNONE, b: VNONE, c: VNONE }, l0);
             let z8 = self.vconst(b, T_I8, 0, l0);
             let has = self.vi(b, Inst { op: O_ICMP, ty: T_I8, aux: C_NE, a: sv, b: z8, c: 0 }, l0);
@@ -11586,8 +10365,6 @@ extend LoopOpt {
         for r in 0..self.vred.len() {
             let nw = self.vmap[(self.vrup[r] - ub.start) as usize];
             let acc = VPARAM | mps + 1 + r as u32;
-            // An integer sum, `or` or `xor` of lanes the masked loads made 0 past the count (`zero_lanes`)
-            // keeps the accumulator's lanes there.
             let t = b.insts[nw as usize];
             let id0 = is_int(lane_type(b.type_of(acc))) && (t.op == O_ADD || t.op == O_OR || t.op == O_XOR) && t.a == acc;
             if id0 && zero_lanes(b, t.b, ZERO_DEPTH) {
@@ -11604,9 +10381,6 @@ extend LoopOpt {
         self.vtr = VNONE;
     }
 
-    // The lanes the masked last iteration runs: those below the count left (`vtr`), compared at lanes of
-    // `eb` bytes; as the bits a masked load or store takes (`SIMD_CMP_LT`, which the target turns into its
-    // predicate, `Cpu.vpred`) when `bits`, else as a lane mask (`O_VCMP`).
     fn tail_lanes(self: &mut Self, b: &mut Body, eb: u32, bits: bool, l: u32) Value {
         let k = ast::pick(bits, 0usize, 4usize) + eb.trailing_zeros();
         if self.vtl[k] == VNONE {
@@ -11615,7 +10389,6 @@ extend LoopOpt {
         return self.vtl[k];
     }
 
-    // `tail_lanes`' value, made.
     fn tail_mask(self: &mut Self, b: &mut Body, eb: u32, bits: bool, l: u32) Value {
         let it = int_type(eb);
         let vt = vec_type(it, self.vlanes);
@@ -11638,8 +10411,6 @@ extend LoopOpt {
         return self.vi(b, Inst { op: O_VOP, ty: mask_int(self.vlanes), aux: code, a: at2, b: 2, c: VNONE }, l);
     }
 
-    // Load or store `nt` (a vector one) of the masked last iteration: through its address and offset, in the
-    // lanes below the count left (`tail_lanes`, at its lanes' width); a load's other lanes 0.
     fn masked_access(self: &mut Self, b: &mut Body, nt: Inst, l: u32) Value {
         let pa = if nt.c == 0 {
             nt.a
@@ -11665,10 +10436,6 @@ extend LoopOpt {
         return self.vi(b, Inst { op: O_VOP, ty: ast::pick(ld, vt, T_NONE), aux: code, a: at3, b: 3, c: VNONE }, l);
     }
 
-    // ---- Partial unrolling ----
-
-    // Whether block `blk` is a cold terminal trap outside the loop whose instructions read no value defined
-    // inside the loop (so unrolled copies can jump directly to `blk` without breaking SSA dominance).
     fn cold_trap_ok(self: &mut Self, b: &Body, blk: u32) bool {
         let bk = b.blocks[blk as usize];
         if self.inl[blk as usize] || (bk.flags & BLOCK_COLD) == 0 {
@@ -11689,9 +10456,6 @@ extend LoopOpt {
         return true;
     }
 
-    // Whether loop `h` (latch `u`, its blocks `lblocks`) is a counted loop whose body is a linear chain of
-    // blocks (`uchain`) whose only side exits go to `BLOCK_COLD` trap blocks outside the loop (e.g. checked
-    // arithmetic overflow or bounds traps). Sets `uchain`, `viv`, `vn`, `vsigned`, `vne`, `vrev`.
     fn trap_chain(self: &mut Self, b: &Body, h: u32, u: u32) bool {
         if u == h || self.lblocks.len() < 2 || self.lblocks.len() > 16 || !self.header_counts(b, h) {
             return false;
@@ -11786,7 +10550,6 @@ extend LoopOpt {
         return true;
     }
 
-    // Partial unroll factor (4 or 2, else 0) for a `trap_chain` loop within `budget` non-terminator ops.
     fn unroll_chain_factor(self: &mut Self, b: &Body, h: u32, u: u32, budget: u32) u32 {
         let mut n: u32 = 0;
         let hc = term(b, h).a;
@@ -11815,8 +10578,6 @@ extend LoopOpt {
         return k;
     }
 
-    // Unroll a `trap_chain` loop (`uchain`) by `k` copies; each copy's cold trap edges jump directly to the
-    // original cold trap blocks, and after copy `k - 1` the loop branches back to copy 0 or exits to `sp`.
     fn unroll_chain(self: &mut Self, b: &mut Body, h: u32, p: u32, u: u32, k: u32) {
         let hb = b.blocks[h as usize];
         let l0 = b.locs[hb.start as usize];
@@ -11914,11 +10675,6 @@ extend LoopOpt {
         self.unroll_exit(b, h, p, sp, g);
     }
 
-    // The copies of counted loop `h`'s body `u` (`counted`) an unrolled loop runs within `budget`
-    // instructions and the target's registers (`split_plan`, which sets `ured`): 4 or 2, 0 when the body
-    // does not unroll (it leaves the loop itself, `vexit`, where `unroll` takes its jump back; its counter
-    // does not step up by a constant, `up_step`; it calls, whose cost the saved tests do not change; holds
-    // inline assembly; or reads the header's test).
     fn unroll_factor(self: &mut Self, b: &Body, ptr: u32, fmath: u8, h: u32, u: u32, budget: u32) u32 {
         if self.vexit {
             return 0;
@@ -11944,27 +10700,11 @@ extend LoopOpt {
         return self.split_plan(b, ptr, fmath, h, u, k);
     }
 
-    // The constant counted loop `h` (latch `u`) adds to its counter (`viv`) per iteration, 0 when it adds
-    // another value or one with the sign bit set (a counter that steps down).
     const fn up_step(self: &mut Self, b: &Body, h: u32, u: u32) u64 {
         let c = self.step_of(b, h, u, self.viv, (self.viv & ~VPARAM) - b.blocks[h as usize].param_start);
         return ast::pick(c >> (type_bits(b.type_of(self.viv), 8) - 1) as u64 == 0, c, 0u64);
     }
 
-    // How copies of body `u` may each keep a value of their own for header parameter `pv`, whose back edge
-    // passes `a`: RED_NONE unless `a` is one operation of `pv` and one other value that gives the same bits
-    // in any order and grouping of the values, and the body reads `pv` and `a` nowhere else (past the loop,
-    // `pv` is what the header leaves with; no block but `u` reads `a`: `counted`). An integer `add` or
-    // `xor`, a float `fadd` or `fmul` where the function reassociates (FM_ASSOC, the vectorizer's test):
-    // RED_ID. An integer `and` or `or`, a minimum or maximum of integer lanes, a scalar one as a select
-    // (`minmax`, the vectorizer's reduction; a float one only with no signed zeros): RED_SAME. A minimum or
-    // maximum of float lanes (`SIMD_MIN`, `SIMD_MAX`) with `pv` its operand 0, which holds no NaN
-    // (VOP_NUMBER): RED_SAME, since each accumulator then starts as a number and stays one, the least or
-    // greatest number of the values it took with -0.0 below +0.0, whatever the order; C's (VOP_NUM) only
-    // where a number and any other operand give a number: on a target whose instruction gives the other
-    // operand for a NaN of either kind (VMIN_NUM, VMIN_EXACT), or, where a signaling NaN gives a NaN
-    // (VMIN_QUIET, arm64's `fminnm`), for another operand that is itself the result of C's minimum or
-    // maximum there, which is quiet. A vector accumulator fills at most a register (`vmax`).
     fn reduction(self: &mut Self, b: &Body, ptr: u32, fmath: u8, u: u32, pv: Value, a: Value) u8 {
         if !self.in_body(b, u, a) {
             return RED_NONE;
@@ -11975,7 +10715,6 @@ extend LoopOpt {
             return RED_NONE;
         }
         if t.op == O_SELECT {
-            // Each accumulator has a lane size of its own.
             self.vsz = 0;
             return ast::pick(self.minmax(b, ptr, fmath, u, pv, a) != NONE16, RED_SAME, RED_NONE);
         }
@@ -12012,23 +10751,10 @@ extend LoopOpt {
         return ast::pick(closed, RED_SAME, RED_NONE);
     }
 
-    // The copies, at most `k`, of body `u` that an unrolled loop of header `h` holds in registers, and how
-    // they keep each of the header's parameters (`ured`). Each copy has an accumulator of its own for every
-    // reduction (`reduction`), so no copy waits for the one before; any other parameter the copies chain.
-    // The float and vector values that live through the unrolled loop have a register each of those the
-    // generator gives such values (`vhomes`): the accumulators of all the copies, the chained parameters,
-    // and the values from before the loop the body reads (`body_regs`). A value that only passes the loop
-    // counts none: the generator's plan keeps it in memory around the loop. The values one copy makes and
-    // reads itself, and one in flight per chained parameter, take the registers the generator keeps for a
-    // block's own values (`vtemps`), then homes too. The integer accumulators are at most `vaccs` (0: no
-    // bound). With too many accumulators for 2 copies, the copies chain every parameter (`ured` all
-    // RED_NONE); 0 when the chained float and vector values alone are too many.
     fn split_plan(self: &mut Self, b: &Body, ptr: u32, fmath: u8, h: u32, u: u32, k: u32) u32 {
         let hb = b.blocks[h as usize];
         let te = term(b, u).a;
         fill(&mut self.ured, hb.param_len as usize, RED_NONE);
-        // The integer reductions; the registers of the float and vector ones, and of the other float and
-        // vector parameters.
         let mut ired: u32 = 0;
         let mut fred: u32 = 0;
         let mut chained: u32 = 0;
@@ -12044,7 +10770,6 @@ extend LoopOpt {
             fred += ast::pick(r != RED_NONE, w, 0u32);
             chained += ast::pick(r != RED_NONE, 0u32, w);
         }
-        // Without a float or vector value the loop carries, the copies need the registers one copy needs.
         let bound = self.vhomes != 0 && fred + chained != 0;
         let (read, made) = if bound {
             self.body_regs(b, ptr, u)
@@ -12067,8 +10792,6 @@ extend LoopOpt {
         return ast::pick(!bound || all + read + (made + all).saturating_sub(self.vtemps) <= self.vhomes, k, 0u32);
     }
 
-    // The vector registers a value of type `ty` takes: 1 for a float, a register per `vmax` bytes of a
-    // vector, 0 for an integer or a pointer.
     const fn vregs(self: &Self, ty: u8, ptr: u32) u32 {
         if !is_vec(ty) {
             return is_float(ty) as u32;
@@ -12076,16 +10799,9 @@ extend LoopOpt {
         return (type_bytes(ty, ptr) + self.vmax.max(1) - 1) / self.vmax.max(1);
     }
 
-    // The vector registers (`vregs`) one copy of loop body `u` needs besides the header's parameters: those
-    // of the values from before the loop it reads, each once, and the most its own values take at one
-    // time, but the values its back edge passes (the parameters' next values, in the parameters'
-    // registers). A value counts from its instruction to its last read, so an instruction counts its
-    // operands and its result apart, as the generator holds them.
     fn body_regs(self: &mut Self, b: &Body, ptr: u32, u: u32) (u32, u32) {
         let ub = b.blocks[u as usize];
         let n = ub.len as usize;
-        // Per instruction of the body the last one that reads it (itself for none), NONE for a value the
-        // back edge passes; `ucur`: the values from before the loop.
         fill(&mut self.edges, n, 0);
         self.ucur.truncate(0);
         let mut read: u32 = 0;
@@ -12118,8 +10834,6 @@ extend LoopOpt {
         return (read, made);
     }
 
-    // Reduction update `a` of header parameter `pv` (`reduction`) on two accumulators: its operation with
-    // `x` for `pv` and `y` for its other operand, at the end of the instructions.
     fn combine(self: &mut Self, b: &mut Body, a: u32, pv: Value, x: Value, y: Value) Value {
         let mut t = b.insts[a as usize];
         if t.op == O_SELECT {
@@ -12139,11 +10853,6 @@ extend LoopOpt {
         return b.push_at(t, a);
     }
 
-    // Unroll counted loop `h` (preheader `p`, body `u`) by `k`: the preheader enters a guard that runs the
-    // iterations a multiple of `k` covers in a loop of `k` copies of the body, then enters the loop with
-    // the rest, which unrolls and vectorizes no more. Each copy's header values are the previous one's back
-    // edge arguments, but a reduction's (`ured`, `split_plan`): each copy has its own accumulator, which
-    // the loop carries as a parameter after the header's, and a block on the loop's exit combines them.
     fn unroll(self: &mut Self, b: &mut Body, h: u32, p: u32, u: u32, k: u32) {
         let hb = b.blocks[h as usize];
         let ub = b.blocks[u as usize];
@@ -12151,16 +10860,11 @@ extend LoopOpt {
         let qx = (self.viv & ~VPARAM) - hb.param_start;
         let np = hb.param_len as u32;
         let split = self.ured.contains(&RED_ID) || self.ured.contains(&RED_SAME);
-        // The block numbers: guard, unrolled loop, (the block that combines the accumulators,) the loop's
-        // new preheader.
         let g = b.blocks.len() as u32;
         let ul = g + 1;
         let xc = g + 2;
         let sp = g + 2 + split as u32;
         let iend = self.unroll_guard(b, h, p, u, k, split, ul, sp);
-        // The unrolled loop: `ucur` holds its parameters' values as of the copy at hand (a reduction's
-        // accumulators for the copies after the first follow the header's parameters, from `xs` on), `vmap`
-        // the header's values for that copy, `imap` the body's.
         let lps = self.vblock_params(b, h);
         self.ucur.truncate(0);
         for q in 0..np {
@@ -12209,7 +10913,6 @@ extend LoopOpt {
         let _ = self.vi(b, Inst { op: O_BR, ty: T_NONE, aux: 0, a: more, b: back, c: out }, l0);
         self.vblock(b, ul, lstart, lps, self.ucur.len() as u16, hb.flags, g);
         if split {
-            // Each reduction's accumulators into one value, the header's parameter for the loop.
             let cstart = b.insts.len() as u32;
             self.args.truncate(0);
             let mut xs = np;
@@ -12231,11 +10934,6 @@ extend LoopOpt {
         self.unroll_exit(b, h, p, sp, g);
     }
 
-    // The guard of a loop `h` (preheader `p`, latch `u`, counter `viv` stepping up by a constant, bound
-    // `vn`) that unrolls by `k`, block `b.blocks.len()`, which `p` enters, of the header's parameters: it
-    // enters block `ul` with them when the loop runs `k` iterations or more, else `sp`; with `split`, `ul`
-    // also takes the start of each reduction's accumulators for the copies after the first (`ured`: the
-    // operation's identity, or the parameter itself). The end of the iterations a multiple of `k` covers.
     fn unroll_guard(self: &mut Self, b: &mut Body, h: u32, p: u32, u: u32, k: u32, split: bool, ul: u32, sp: u32) Value {
         let hb = b.blocks[h as usize];
         let l0 = b.locs[hb.start as usize];
@@ -12252,9 +10950,6 @@ extend LoopOpt {
             Inst { op: O_ICMP, ty: T_I8, aux: ast::pick(self.vsigned, C_SLT, C_ULT), a: i0, b: self.vn, c: 0 },
             l0,
         );
-        // The iterations before the test first fails, from `i0 < n`: `n - i0` by 1, else, by `c`,
-        // `(n - i0 - 1) / c + 1` (unsigned). The counter does not wrap in them: its values are
-        // `i0 + j * c <= n - 1`, so each one is an iteration the loop runs, whatever it does after them.
         let mut its = self.vi(b, Inst { op: O_SUB, ty: qt, aux: 0, a: self.vn, b: i0, c: 0 }, l0);
         let pow2 = c.is_power_of_two();
         let mut cv = VNONE;
@@ -12267,9 +10962,6 @@ extend LoopOpt {
         }
         let z = self.vconst(b, qt, 0, l0);
         let trips = self.vi(b, Inst { op: O_SELECT, ty: qt, aux: 0, a: lt, b: its, c: z }, l0);
-        // Those the unrolled loop runs, a multiple of `k`, and the counter's value after them, modulo its
-        // width: the unrolled loop leaves when its counter is that value, which it is after no fewer
-        // iterations, since their steps add up to less than the counter's range plus `c`.
         let mk = self.vconst(b, qt, ~((k - 1) as u64) & ~0u64 >> (64 - type_bits(qt, 8)) as u64, l0);
         let cnt = self.vi(b, Inst { op: O_AND, ty: qt, aux: 0, a: trips, b: mk, c: 0 }, l0);
         let ok = self.vi(b, Inst { op: O_ICMP, ty: T_I8, aux: C_NE, a: cnt, b: z, c: 0 }, l0);
@@ -12308,9 +11000,6 @@ extend LoopOpt {
         return iend;
     }
 
-    // Block `sp` (dominated as guard `g` is), loop `h`'s new preheader, which jumps to it with its
-    // parameters; preheader `p` enters the guard. The loop runs what the unrolled one leaves and
-    // vectorizes or unrolls no more.
     fn unroll_exit(self: &mut Self, b: &mut Body, h: u32, p: u32, sp: u32, g: u32) {
         let hb = b.blocks[h as usize];
         let l0 = b.locs[hb.start as usize];
@@ -12329,18 +11018,13 @@ extend LoopOpt {
         b.blocks.index_mut(h as usize).flags |= BLOCK_NOVEC;
     }
 
-    // A copy of instruction `i` of loop `h` for the copy at hand (`unrolled`), at the end of the
-    // instructions with `i`'s location: its value.
     fn copy_unrolled(self: &mut Self, b: &mut Body, i: u32, h: u32) Value {
         let t = self.unrolled(b, b.insts[i as usize], h);
         let v = b.push_at(t, i);
         return v;
     }
 
-    /// Partially unroll small single-block bottom-tested vector loops left by SLP (`slp` runs after
-    /// rotation and loop opts). When `pack_splat_loads` is true (targets with indexed lane-multiply),
-    /// consecutive scalar `f32`/`f64` loads feeding `O_SPLAT` inside a store-free loop pack into a
-    /// 16-byte vector load + `O_VEXTRACT` lanes so codegen folds them into `ldr q` + `fmul ...[k]`.
+    /// Partially unroll qualifying non-vectorized loops to expose straight-line SLP packs.
     pub(package) fn unroll_slp(
         self: &mut Self,
         b: &mut Body,
@@ -12472,7 +11156,6 @@ extend LoopOpt {
             if bad || !has_vec {
                 continue;
             }
-            // No block outside `h` may directly read a value defined in `h` (live-outs go through `exit`).
             for blk in 0..b.blocks.len() as u32 {
                 if blk == h {
                     continue;
@@ -12506,9 +11189,6 @@ extend LoopOpt {
             if k == 1 {
                 continue;
             }
-            // Optional ARM64 splat-load packing: in a store-free loop unrolled by `k`, a scalar `f32`/`f64`
-            // load indexed by `iv` whose only uses are `O_SPLAT` packs into a 16-byte vector load +
-            // `O_VEXTRACT` lanes so codegen folds them into `ldr q` + `fmul ...[lane]`.
             let mut pack_ld = NONE;
             let mut pack_vty: u8 = T_NONE;
             let mut pack_lanes: u32 = 0;
@@ -12565,7 +11245,6 @@ extend LoopOpt {
             let ul = g + 1;
             let ep = g + 2;
             let sp = g + 3;
-            // Guard block `g`: run `ul` for `cnt = trips & ~(k - 1)` iterations when `cnt != 0`, else `sp`.
             let gps = self.vblock_params(b, h);
             let gstart = b.insts.len() as u32;
             let i0 = VPARAM | gps + qx;
@@ -12589,7 +11268,6 @@ extend LoopOpt {
             let to_sp = b.edge(sp, &self.args);
             let _ = self.vi(b, Inst { op: O_BR, ty: T_NONE, aux: 0, a: ok, b: to_ul, c: to_sp }, l0);
             self.vblock(b, g, gstart, gps, hb.param_len, hb.flags, p);
-            // Unrolled 1-block loop `ul`.
             let lps = self.vblock_params(b, h);
             self.ucur.truncate(0);
             for q in 0..np {
@@ -12654,7 +11332,6 @@ extend LoopOpt {
             let to_ep = b.edge(ep, none);
             let _ = self.vi(b, Inst { op: O_BR, ty: T_NONE, aux: 0, a: more, b: ul_back, c: to_ep }, l0);
             self.vblock(b, ul, lstart, lps, hb.param_len, hb.flags | BLOCK_NOVEC, g);
-            // Epilogue check `ep`: enter `sp -> h` only when remainder iterations exist, else exit directly.
             let estart = b.insts.len() as u32;
             let rem = self.vi(
                 b,
@@ -12678,19 +11355,6 @@ extend LoopOpt {
         return nt != 0;
     }
 
-    // ---- Unroll and jam ----
-
-    // The copies of the loop around innermost loop `h` (latch `u`) that `jam` runs at once, so that the
-    // element each iteration stores (4 or 8 bytes, at the outer counter's index) and the values the inner
-    // loop computes for it pack into one 16-byte vector per iteration of the jammed inner loop
-    // (`lir::slp`); 0 when the loops are not of this shape: an outer header of a counted test that enters
-    // a chain of blocks to the inner header, which leaves for a chain of blocks back to the outer header
-    // (`jam_chain`); both loops counted and stepping by 1, the inner one's start and bound outside the
-    // outer loop (every copy runs it as often); the first chain and the inner loop read the outer
-    // header's counter alone of its parameters; the blocks compute without effects or traps but for
-    // loads and the second chain's stores, which touch no byte a load of the first chain or of the inner
-    // loop reads (`cl`); the copies take at most `budget` instructions. Sets `jb`, `jiv`, the chains
-    // (`jblk`, the first `jna` blocks the first one) and the tables to the outer loop.
     fn jam_factor(
         self: &mut Self,
         b: &Body,
@@ -12732,7 +11396,6 @@ extend LoopOpt {
         if !self.jam_chain(b, b.edge_target(ex), ho) {
             return 0;
         }
-        // The outer loop is its header, the chains and the inner loop.
         let nb = b.blocks.len();
         let mut others: u32 = 0;
         for k in 0..inner.len().min(nb) {
@@ -12777,7 +11440,6 @@ extend LoopOpt {
         ) || self.defined_in(n2) || self.defined_in(b.edge_arg(term(b, self.jblk[na - 1]).a, ivx)) {
             return 0;
         }
-        // The effects, and the outer header's values the first chain and the inner loop read.
         let mut size: u32 = 0;
         for x in 0..nj + 1 {
             let k = if x == nj {
@@ -12806,8 +11468,6 @@ extend LoopOpt {
                 }
             }
         }
-        // The second chain's stores, apart from the loads the copies run before them; the element stored at
-        // the outer counter's index.
         let mut sz: u32 = 0;
         for x in na..nj {
             let cb = b.blocks[self.jblk[x] as usize];
@@ -12876,9 +11536,6 @@ extend LoopOpt {
         return k;
     }
 
-    // Block `k0` and the blocks after it up to block `end` (not included), onto `jblk`: at most JAM_CHAIN,
-    // each entered from the one before alone (`k0` from outside the chain) and ending in a jump to the
-    // next. Whether they are such a chain.
     fn jam_chain(self: &mut Self, b: &Body, k0: u32, end: u32) bool {
         let mut k = k0;
         for _ in 0..JAM_CHAIN {
@@ -12895,7 +11552,6 @@ extend LoopOpt {
         return false;
     }
 
-    // The edges into block `k`.
     fn preds(self: &mut Self, b: &Body, k: u32) u32 {
         let mut n: u32 = 0;
         for j in 0..b.blocks.len() {
@@ -12907,12 +11563,6 @@ extend LoopOpt {
         return n;
     }
 
-    // Unroll the loop `jam_factor` took by `k` and jam the copies of its inner loop into one: a guard
-    // (`unroll_guard`) enters a block of the copies of the first chain, each with its counter's value,
-    // which enters one inner loop of the copies' parameters (the counter one, copy 0's) that tests copy
-    // 0's counter and runs the copies of its body, then leaves for a block of the copies of the second
-    // chain in order, each with the outer header's values the previous one passes back, which enters the
-    // first block again or the outer loop's new preheader with the iterations left (`unroll_exit`).
     fn jam(self: &mut Self, b: &mut Body, k: u32) {
         let ho = self.jb[0];
         let p = self.jb[1];
@@ -12931,8 +11581,6 @@ extend LoopOpt {
         let ivx = (self.jiv & ~VPARAM) - ib.param_start;
         let th = term(b, h);
         let ex = ast::pick(b.edge_target(th.b) == u, th.c, th.b);
-        // The block numbers: guard, first chain's copies, inner header, its body, second chain's copies,
-        // the outer loop's new preheader.
         let g = b.blocks.len() as u32;
         let ua = g + 1;
         let fh = g + 2;
@@ -12942,7 +11590,6 @@ extend LoopOpt {
         fill(&mut self.imap, b.insts.len(), NONE);
         fill(&mut self.pmap, b.params.len(), NONE);
         let iend = self.unroll_guard(b, ho, p, self.jblk[nj - 1], k, false, ua, sp);
-        // The first chain's copies, and the inner loop's start values.
         let lps = self.vblock_params(b, ho);
         let ustart = b.insts.len() as u32;
         self.vmap.truncate(0);
@@ -12971,7 +11618,6 @@ extend LoopOpt {
         let to_fh = b.edge(fh, &self.args);
         let _ = self.vi(b, Inst { op: O_JMP, ty: T_NONE, aux: 0, a: to_fh, b: 0, c: 0 }, l0);
         self.vblock(b, ua, ustart, lps, hb.param_len, hb.flags, g);
-        // The inner header: copy `j`'s parameter `x` is `fps + j * ni + x`; its test copy 0's.
         let fps = b.params.len() as u32;
         for _ in 0..k {
             for x in 0..ni {
@@ -12993,7 +11639,6 @@ extend LoopOpt {
         };
         let _ = self.vi(b, Inst { op: O_BR, ty: T_NONE, aux: 0, a: cv, b: eb, c: ec }, l0);
         self.vblock(b, fh, fstart, fps, (k * ni) as u16, ib.flags & ~BLOCK_EPI | BLOCK_NOVEC, g);
-        // The inner body: each copy with its counter, its copy of the first chain and its parameters.
         let bstart = b.insts.len() as u32;
         self.jargs.truncate(0);
         for j in 0..k {
@@ -13013,7 +11658,6 @@ extend LoopOpt {
         let back = b.edge(fh, &self.jargs);
         let _ = self.vi(b, Inst { op: O_JMP, ty: T_NONE, aux: 0, a: back, b: 0, c: 0 }, l0);
         self.vblock(b, fb, bstart, b.params.len() as u32, 0, ub.flags, g);
-        // The second chain's copies in order, the outer header's values passed from one to the next.
         let cstart = b.insts.len() as u32;
         for q in 0..np {
             self.vmap[q as usize] = VPARAM | lps + q;
@@ -13038,9 +11682,6 @@ extend LoopOpt {
         self.unroll_exit(b, ho, p, sp, g);
     }
 
-    // Copies of chain blocks `jblk[from .. to]` of the loop of header `ho` for the copy at hand, in order:
-    // each block's parameters the arguments of the edge into it (`e` for the first), its instructions
-    // copied (`copy_unrolled`); with `keep`, each parameter's and instruction's value onto `jcopy`.
     fn jam_blocks(self: &mut Self, b: &mut Body, ho: u32, from: usize, to: usize, e: u32, keep: bool) {
         let mut pe = e;
         for x in from..to {
@@ -13064,8 +11705,6 @@ extend LoopOpt {
         }
     }
 
-    // The maps for copy `j` of the `k` of `jam`: the inner header's parameters (`fps`, `ni` per copy; the
-    // counter `ivx` copy 0's) and the first chain's values (`jcopy`, as `jam_blocks` kept them).
     const fn jam_copy(self: &mut Self, b: &Body, j: u32, k: u32, h: u32, fps: u32, ni: u32, ivx: u32) {
         self.jam_params(b, h, fps, ni, ivx, j);
         let mut s = j as usize * self.jcopy.len() / k as usize;
@@ -13082,7 +11721,6 @@ extend LoopOpt {
         }
     }
 
-    // `pmap` of inner header `h`'s parameters for copy `j` of `jam`.
     const fn jam_params(self: &mut Self, b: &Body, h: u32, fps: u32, ni: u32, ivx: u32, j: u32) {
         let ps = b.blocks[h as usize].param_start;
         for x in 0..ni {
@@ -13094,9 +11732,6 @@ extend LoopOpt {
         }
     }
 
-    // Value `v` of loop `h` in the copy at hand (`unroll`, `linearize`): a header parameter's value
-    // (`vmap`), another parameter's (`pmap`, NONE: itself), a body instruction's copy (`imap`), any other
-    // as it is.
     const fn um(self: &Self, b: &Body, h: u32, v: Value) Value {
         let hb = b.blocks[h as usize];
         if v != VNONE && (v & VPARAM) != 0 {
@@ -13108,7 +11743,6 @@ extend LoopOpt {
         return self.lin_map(v);
     }
 
-    // Body instruction `t0` of loop `h` for the copy at hand (`um`): its values the copy's.
     fn unrolled(self: &Self, b: &mut Body, t0: Inst, h: u32) Inst {
         let mut t = t0;
         let f = op_form(t.op);
@@ -13132,16 +11766,6 @@ extend LoopOpt {
         return t;
     }
 
-    // ---- Lane counts ----
-
-    // The lane masks whose set lanes each iteration of loop body `u` counts into header parameter `pv` (an
-    // integer of at most 64 bits) through back edge argument `nx`, pushed to `ms`: `nx` is `pv` plus or
-    // minus a `reduce_add` of a sum of masks (each lane all ones or 0, `lane_mask`: the count negated, the
-    // form `lir::opt`'s `mask_count` gives a mask's count) through negations, sign extensions, truncations
-    // and zero extensions of a value that is not negative. The masks hold at most 127 lanes together, so
-    // the count and its negation are exact in every integer type. `pv` is read by the sum alone and each
-    // value of the sum once: the sum goes with the count. The masks are vectors of VBYTES to `vmax` bytes.
-    // (The masks' type, whether the count is taken from `pv`); type 0 when `nx` is no such sum.
     fn lane_count(self: &mut Self, b: &Body, u: u32, pv: Value, nx: Value, ms: &mut Vector<Value>) (u8, bool) {
         let ct = b.params[(pv & ~VPARAM) as usize];
         if !is_int(ct) || ct == T_I128 || !self.in_body(b, u, nx) {
@@ -13151,14 +11775,11 @@ extend LoopOpt {
         if (t.op != O_ADD || t.a != pv && t.b != pv) && (t.op != O_SUB || t.a != pv) {
             return (0u8, false);
         }
-        // The values from the sum's operand down to the `reduce_add`: at most 7.
         let mut chain: [Value; 7] = [VNONE; 7];
         let mut n: usize = 0;
         let mut v = ast::pick(t.a == pv, t.b, t.a);
-        // The negations so far, and whether a zero extension came after an even or an odd count of them.
         let mut negs: u32 = (t.op == O_SUB) as u32;
         let mut zext: [bool; 2] = [false, false];
-        // Each step takes one negation, extension or truncation: at most 6 (1 to 8 bytes and back).
         for _ in 0..6 {
             if !self.in_body(b, u, v) {
                 break;
@@ -13179,7 +11800,6 @@ extend LoopOpt {
             return (0u8, false);
         }
         let r = b.insts[v as usize];
-        // The `reduce_add` is the count negated: a zero extension reads it after an odd count of negations.
         if r.op != O_VOP || r.b != 1 || (r.aux & VOP_CODE) as u32 != core::OP_SIMD + core::SIMD_REDUCE_ADD as u32 || zext[(negs & 1) as usize] {
             return (0u8, false);
         }
@@ -13199,7 +11819,6 @@ extend LoopOpt {
         let at = ms.len();
         ms.push(top);
         let mut j = at;
-        // Each step takes a sum of two apart or passes a mask: at most 127 masks.
         while j < ms.len() {
             let m = ms[j];
             if (ms.len() - at) as u32 * lanes(vt) > 127 {
@@ -13217,10 +11836,6 @@ extend LoopOpt {
         return (vt, (negs & 1) == 0);
     }
 
-    // Vector `s` of 8-byte lanes plus the lanes of `v` (as many bytes, narrower lanes) zero-extended and
-    // summed in each 8 bytes, at location `l`: a widening sum (`O_VSUMW`) where the target computes it in
-    // registers (`vsumw`), else `v`'s low and high halves each interleaved with zeros (`vziplo`, `vziphi`),
-    // read as lanes twice as wide and added, until the lanes are 8 bytes.
     fn lanes_wide(self: &mut Self, b: &mut Body, s: Value, v: Value, l: u32) Value {
         let st = b.type_of(s);
         let mut t = b.type_of(v);
@@ -13228,7 +11843,6 @@ extend LoopOpt {
             return self.vi(b, Inst { op: O_VSUMW, ty: st, aux: 0, a: s, b: v, c: VNONE }, l);
         }
         let mut x = v;
-        // Each step doubles the lanes' width: at most 3.
         while t != st {
             let z = self.vsplat_const(b, t, 0, l);
             let lo = self.vi(b, Inst { op: O_VZIPLO, ty: t, aux: 0, a: x, b: z, c: VNONE }, l);
@@ -13241,11 +11855,6 @@ extend LoopOpt {
         return self.vi(b, Inst { op: O_ADD, ty: st, aux: 0, a: s, b: x, c: 0 }, l);
     }
 
-    // Sum `c` plus the count that the `n` accumulators from parameter `acc` hold, or less it (`minus`), at
-    // location `l`. Each lane holds its count negated. Lanes at least as wide as the sum wrap as it does:
-    // the accumulators add as they are and reduce to the count negated. Narrower lanes hold at most their
-    // greatest value (`lane_cap`): negated, they add as 8-byte lanes (`lanes_wide`) when the accumulator
-    // is a vector of VBYTES to `vmax` bytes, else as lanes zero-extended to the sum's width.
     fn lanes_sum(self: &mut Self, b: &mut Body, c: Value, acc: Value, n: u32, minus: bool, l: u32) Value {
         let ct = b.type_of(c);
         let vt = b.type_of(acc);
@@ -13292,8 +11901,6 @@ extend LoopOpt {
         return self.vi(b, Inst { op: ast::pick(wrap == minus, O_ADD, O_SUB), ty: ct, aux: 0, a: c, b: x, c: 0 }, l);
     }
 
-    // Sum `c` (`u64`) plus the `n` low-half and high-half `u32` vector accumulators of a blocked split-16
-    // widening reduction (`VDR_HALF16`, <= 65535 iterations per block so no `u32` lane overflows).
     fn lanes_sum_half16(self: &mut Self, b: &mut Body, c: Value, lo_acc: Value, hi_acc: Value, n: u32, l: u32) Value {
         let vt = b.type_of(lo_acc);
         let vb = type_bytes(vt, 8);
@@ -13317,7 +11924,6 @@ extend LoopOpt {
         return self.vi(b, Inst { op: O_ADD, ty: T_I64, aux: 0, a: c, b: tot, c: 0 }, l);
     }
 
-    // The lesser of unsigned integer `v` and constant `k`, at location `l`.
     fn at_most(self: &mut Self, b: &mut Body, v: Value, k: u64, l: u32) Value {
         let ty = b.type_of(v);
         let kv = self.vconst(b, ty, k, l);
@@ -13325,22 +11931,6 @@ extend LoopOpt {
         return self.vi(b, Inst { op: O_SELECT, ty: ty, aux: 0, a: less, b: v, c: kv }, l);
     }
 
-    // Counted loop `h` (preheader `p`, body `u`) whose parameters sum the counts of lane masks' set lanes
-    // (`lane_count`), with the counts in lane accumulators: a vector that adds each iteration's mask holds
-    // per lane the count negated, exact while it adds no more masks than the lane's greatest value. The
-    // preheader enters a guard of the header's parameters. While a step of the counter or more is left
-    // (`(n - i0) & -step` when `i0 < n`: iterations the loop runs, with no counter past the bound), the guard
-    // enters an inner counted loop of a copy of the body that runs them, an accumulator per mask from zero
-    // in place of each sum; a block then adds the accumulators' lanes to the sums and enters the guard
-    // again. Lanes narrower than their sum count at most their greatest value of iterations per entry (255
-    // for bytes), and their lanes negated add as 8-byte lanes; lanes as wide as their sum wrap as it does
-    // and add by one `reduce_add` (`lanes_sum`). Where every lane counts all the iterations the counter's
-    // type holds, or all that an unsigned bound's greatest value allows (`top_of`), that block enters the
-    // loop instead. The loop runs what the guard leaves (less than a step, and all that follows a counter
-    // that wraps) and takes no transform again (`BLOCK_NOVEC`); its header jumps to its exit where nothing
-    // is left: a `<` test, the counter's start and the bound multiples of the step. Not for a body that
-    // leaves the loop or reads the header's test, a counter down, a step that is no power of 2, or more
-    // masks than `vaccs` registers. Whether it did.
     fn count_lanes(self: &mut Self, b: &mut Body, ptr: u32, h: u32, p: u32, u: u32) bool {
         if !self.counted(b, h, u) || self.vexit || self.vrev {
             return false;
@@ -13349,8 +11939,6 @@ extend LoopOpt {
         let ub = b.blocks[u as usize];
         let np = hb.param_len as u32;
         let te = term(b, u).a;
-        // The masks, and per sum (its parameter's index, its first mask, its masks' type, whether it takes
-        // the count from the parameter).
         let mut ms = Vector::<Value>::new();
         let mut sums = Vector::<(u32, u32, u8, bool)>::new();
         for q in 0..np {
@@ -13376,9 +11964,6 @@ extend LoopOpt {
         if !step.is_power_of_two() || self.vaccs != 0 && ms.len() as u32 > self.vaccs || self.reads(b, u, term(b, h).a) != 0 {
             return false;
         }
-        // The most iterations per entry of the inner loop, 0 for no bound: as many as each sum's
-        // accumulators hold masks (`lane_cap`). No bound either where the counter's type holds no more
-        // steps than that, or an unsigned bound's greatest value (`top_of`).
         let mut cap: u64 = 0;
         for r in 0..sums.len() {
             let (q, _, vt, _) = sums[r];
@@ -13392,8 +11977,6 @@ extend LoopOpt {
         let whole = step == 1 || mult_of(b, init, step, MULT_DEPTH) && mult_of(b, self.vn, step, MULT_DEPTH);
         let l0 = b.locs[hb.start as usize];
         let cond = ast::pick(self.vsigned, C_SLT, C_ULT);
-        // The block numbers: guard, the inner loop's preheader, header and body, the sums' block, the
-        // loop's new preheader.
         let g = b.blocks.len() as u32;
         let ip = g + 1;
         let ih = g + 2;
@@ -13413,8 +11996,6 @@ extend LoopOpt {
         let mk = self.vconst(b, qt, ~(step - 1) & top, l0);
         let cnt = self.vi(b, Inst { op: O_AND, ty: qt, aux: 0, a: trips, b: mk, c: 0 }, l0);
         let iend = self.vi(b, Inst { op: O_ADD, ty: qt, aux: 0, a: i0, b: cnt, c: 0 }, l0);
-        // Whether `cnt` is not 0, as the inner header's test of its first iteration, which this branch
-        // then decides: `i0 + cnt` is at most the bound.
         let ok = self.vi(b, Inst { op: O_ICMP, ty: T_I8, aux: cond, a: i0, b: iend, c: 0 }, l0);
         self.args.truncate(0);
         for q in 0..np {
@@ -13425,8 +12006,6 @@ extend LoopOpt {
         let to_sp = b.edge(sp, &self.args);
         let _ = self.vi(b, Inst { op: O_BR, ty: T_NONE, aux: 0, a: ok, b: to_ip, c: to_sp }, l0);
         self.vblock(b, g, gstart, gps, hb.param_len, hb.flags, p);
-        // The inner header's parameters: the header's but the sums, then an accumulator per mask.
-        // `vmap`: per header parameter its value in the inner loop, a sum's the guard's.
         let pstart = b.insts.len() as u32;
         let ips = b.params.len() as u32;
         let mut nk: u32 = 0;
@@ -13466,7 +12045,6 @@ extend LoopOpt {
         let to_fl = b.edge(fl, none);
         let _ = self.vi(b, Inst { op: O_BR, ty: T_NONE, aux: 0, a: more, b: to_ib, c: to_fl }, l0);
         self.vblock(b, ih, istart, ips, (nk + ms.len() as u32) as u16, hb.flags, ip);
-        // The inner body: the body's copy, then each accumulator plus its mask.
         let bstart = b.insts.len() as u32;
         fill(&mut self.imap, b.insts.len(), NONE);
         self.pmap.truncate(0);
@@ -13488,7 +12066,6 @@ extend LoopOpt {
         let back = b.edge(ih, &self.args);
         let _ = self.vi(b, Inst { op: O_JMP, ty: T_NONE, aux: 0, a: back, b: 0, c: 0 }, l0);
         self.vblock(b, ib, bstart, b.params.len() as u32, 0, ub.flags, ih);
-        // The sums' block.
         let fstart = b.insts.len() as u32;
         self.args.truncate(0);
         si = 0;
@@ -13518,17 +12095,6 @@ extend LoopOpt {
         return true;
     }
 
-    // ---- If-conversion ----
-
-    // Loop `h` (latch `u`, its blocks `lblocks`) whose body branches on `c` at the end of its first block,
-    // the two sides joining at `u` (each through its edge, or a block without parameters that jumps there),
-    // `u` jumping back: a new block of the body's instructions in order (the first block's, each side's,
-    // a select on `c` for each parameter of `u` whose sides' values differ, then `u`'s) that jumps back to
-    // `h`, which enters it; the loop's blocks `h` and it (preheader `p`). A side runs only what may run in
-    // every iteration: pure instructions that cannot trap, loads of an element the loop reads or writes in
-    // every iteration, and loads of an element of a slice at least as long as the bound of the header's
-    // test (`side_counted`). The block, NONE when the loop is not of this shape; `unlinearize` takes it
-    // back, `commit_linear` keeps it.
     fn linearize(self: &mut Self, b: &mut Body, h: u32, p: u32, u: u32) u32 {
         self.lkeep = false;
         self.lsplit = NONE;
@@ -13556,8 +12122,6 @@ extend LoopOpt {
             let _ = self.no("its branches are not one test in its body", 0);
             return NONE;
         }
-        // A body of one block that stores through a select of two pointers (`split_store`): copied with
-        // each such store as two, each pointer's under its lanes of the select's condition.
         let one = e == u && b.edge_nargs(ein) == 0 && self.lblocks.len() == 2;
         if e != u && e != h && b.edge_nargs(ein) == 0 && te.op == O_SWITCH {
             let sw = self.linearize_switch(b, h, p, u, ein, e, te);
@@ -13584,7 +12148,6 @@ extend LoopOpt {
             self.lsplit = NONE;
             return self.linearize_dag(b, h, p, u, ein, e);
         }
-        // Each side: its edge into `u` and its block (NONE: none).
         let (mut ex, mut ax) = if one {
             (NONE, NONE)
         } else {
@@ -13595,8 +12158,6 @@ extend LoopOpt {
         } else {
             self.lin_side(b, te.c, e, u)
         };
-        // A side that ends in a branch of its own, one edge into `u` and the other into a block that jumps
-        // there (`lin_nest`; `u` without parameters): that block's stores take both conditions.
         let mut nw = NONE;
         let mut nc = VNONE;
         let mut npol = false;
@@ -13635,8 +12196,6 @@ extend LoopOpt {
             let _ = self.no("its body has more than one branch, or exits early", 0);
             return NONE;
         }
-        // The instructions: forms the vectorizer reads; on a side, what may run in every iteration. Kinds:
-        // 0 the branch's block, 1 and 2 the sides, 3 `u`, 4 the nested block (after its side).
         let (order, kinds) = if nw != NONE && ntrue {
             ([e, ax, nw, ay, u], [0u8, 1, 4, 2, 3])
         } else if nw != NONE {
@@ -13683,14 +12242,11 @@ extend LoopOpt {
                 }
             }
         }
-        // The tests of the header alone that `vplan` makes on the copy (`counted_by`), before the copy.
         if !self.header_counts(b, h) {
             return NONE;
         }
         self.lin_open(b, h, e, u, ein);
         let ub = b.blocks[u as usize];
-        // Each side's last access a store of one address (TSVC s124): the second stores the select of the
-        // two values, the first nothing (`last_store`).
         let (sx, sy) = if ax != NONE && ay != NONE && nw == NONE {
             (last_store(b, ax), last_store(b, ay))
         } else {
@@ -13707,7 +12263,6 @@ extend LoopOpt {
             }
             let kind = kinds[k];
             if kind == 3 && !one {
-                // `u`'s parameters: the sides' values, a select where they differ.
                 let c = self.um(b, h, te.a);
                 for q in 0..ub.param_len as u32 {
                     let x = self.um(b, h, b.edge_arg(ex, q));
@@ -13731,8 +12286,6 @@ extend LoopOpt {
                 if t0.op == O_ASSUME && (kind == 1 || kind == 2 || kind == 4) {
                     continue;
                 }
-                // A select of two pointers from before the loop that only addresses of loads read: each
-                // load from both pointers, a select of the two (`split_all`).
                 let sp = if t0.op == O_LOAD && (t0.a & (VPARAM | VFLAG)) == 0 && b.insts[t0.a as usize].op == O_PTRADD {
                     self.split_base(b, b.insts[t0.a as usize].a)
                 } else {
@@ -13767,7 +12320,6 @@ extend LoopOpt {
                     self.imap[i as usize] = v;
                     self.lorig.push(NONE);
                     if !self.side_counted(b, h, p, t0) {
-                        // Each side's lanes alone: the loop keeps its branch for the rest.
                         for z in 0usize..2 {
                             self.lcl.push(lv2[z]);
                             self.lclc.push(c);
@@ -13786,7 +12338,6 @@ extend LoopOpt {
                     VNONE
                 };
                 if ss != VNONE && self.split_all(b, h, p, ss, false) {
-                    // Each pointer's element, the lanes the select picks it in.
                     let st = b.insts[ss as usize];
                     let c = self.um(b, h, st.a);
                     for z in 0usize..2 {
@@ -13848,10 +12399,6 @@ extend LoopOpt {
         return self.lin_jump_back(b, h, u, start, e, ein);
     }
 
-    // `linearize` of a body whose branch (`te`, ending block `e`, which the header enters by `ein`) leaves
-    // the loop on one side and enters latch `u` on the other (through a block or not): one block of `e`'s
-    // instructions, the other side's and `u`'s (each one that may run in every iteration), then the
-    // branch, out as before or back to the header with `u`'s arguments.
     fn linearize_exit(self: &mut Self, b: &mut Body, h: u32, u: u32, ein: u32, e: u32, te: Inst) u32 {
         let out_b = !self.inl[b.edge_target(te.b) as usize];
         if out_b == !self.inl[b.edge_target(te.c) as usize] {
@@ -13890,7 +12437,6 @@ extend LoopOpt {
                     let _ = self.no("a conditional side does what it may not do in every iteration", t.op);
                     return NONE;
                 }
-                // Past the exit test: what the scalar loop may do only in an iteration that stays.
                 if k != 0 && !(t.op == O_LOAD && self.every_iteration(b, e, e, t) || t.op != O_LOAD && !st && cf_pure(
                     b,
                     t,
@@ -13924,7 +12470,6 @@ extend LoopOpt {
                 self.lorig.push(i);
             }
         }
-        // The exit edge's arguments, then the back edge's.
         self.args.truncate(0);
         for q in 0..b.edge_nargs(es) {
             self.args.push(self.um(b, h, b.edge_arg(es, q)));
@@ -13947,7 +12492,6 @@ extend LoopOpt {
         return self.lin_close(b, h, start, ub.flags, e, ein);
     }
 
-    // Whether value `v` in the linearized block (from `start`) is a boolean mask op (`VK_MASK` candidate).
     const fn dag_is_mask(b: &Body, start: u32, v: Value) bool {
         if v == VNONE || (v & (VPARAM | VFLAG)) != 0 || v < start {
             return false;
@@ -13956,8 +12500,6 @@ extend LoopOpt {
         return op == O_ICMP || op == O_FCMP || op == O_AND || op == O_OR || op == O_XOR;
     }
 
-    // Emit `if c { x } else { y }` of type `ty` at `l` in the linearized block (from `start`), folding
-    // boolean `T_I8` mask selects into `O_AND`/`O_OR`/`O_XOR` so short-circuit `&&`/`||` stay `VK_MASK`.
     fn dag_phi_select(self: &mut Self, b: &mut Body, start: u32, c: Value, x: Value, y: Value, ty: u8, l: u32) Value {
         if x == y {
             return x;
@@ -14026,19 +12568,11 @@ extend LoopOpt {
         return v;
     }
 
-    // General Karrenberg & Hack hierarchical predication for acyclic multi-branch / nested if-else /
-    // switch / multi-exit DAGs inside counted loop `h` (preheader `p`, entry `e`, latch `u`, up to
-    // `DAG_MAX` body blocks). Computes per-block execution masks in Kahn topological order, marks
-    // cut-vertex blocks unconditional, converts SSA block parameters to `O_SELECT` chains (folding
-    // short-circuit bool selects to `O_AND`/`O_OR`), coalesces full-coverage same-address stores at `u`,
-    // and splits early-exit DAGs into a check-first prefix (before `lsplit`) + scalar-replay fallback
-    // (`lkeep = true`).
     fn linearize_dag(self: &mut Self, b: &mut Body, h: u32, p: u32, u: u32, ein: u32, e: u32) u32 {
         let nb = self.lblocks.len() - 1;
         if nb < 2 || nb > DAG_MAX || e == u || e == h || b.edge_nargs(ein) != 0 {
             return NONE;
         }
-        // Collect body blocks `blks[0..nb]` (all loop blocks except header `h`).
         let mut blks: [u32; DAG_MAX] = [NONE; DAG_MAX];
         let mut e_idx: usize = DAG_MAX;
         let mut u_idx: usize = DAG_MAX;
@@ -14063,7 +12597,6 @@ extend LoopOpt {
         if bi != nb || e_idx >= nb || u_idx >= nb {
             return NONE;
         }
-        // Check latch `u` terminator: either `O_JMP -> h` or `O_BR` (one edge to `h`, one outside).
         let tu = term(b, u);
         let u_ex = tu.op == O_BR;
         let mut u_back = NONE;
@@ -14088,7 +12621,6 @@ extend LoopOpt {
         } else {
             return NONE;
         }
-        // Build adjacency & in-degree over `blks[0..nb]`, validating terminators and edge counts.
         let mut indeg: [u32; DAG_MAX] = [0; DAG_MAX];
         let mut succ_bits: [u32; DAG_MAX] = [0; DAG_MAX];
         let mut direct_exit: [bool; DAG_MAX] = [false; DAG_MAX];
@@ -14166,7 +12698,6 @@ extend LoopOpt {
         if indeg[e_idx] != 0 {
             return NONE;
         }
-        // Kahn topological sort over `0..nb`.
         let mut topo: [usize; DAG_MAX] = [0; DAG_MAX];
         let mut placed: [bool; DAG_MAX] = [false; DAG_MAX];
         let mut rem = indeg;
@@ -14197,7 +12728,6 @@ extend LoopOpt {
         if tlen != nb || topo[0] != e_idx || topo[nb - 1] != u_idx {
             return NONE;
         }
-        // Propagate `can_exit` backwards in topological order: Prefix = blocks that can reach an early exit.
         let mut can_exit: [bool; DAG_MAX] = direct_exit;
         let mut ri = nb;
         while ri > 0 {
@@ -14212,8 +12742,6 @@ extend LoopOpt {
             }
         }
         let has_exit = can_exit[e_idx];
-        // Cut-vertex test: block `k` is unconditional (executes on every non-exiting path from `e` to `u`)
-        // iff `u` is unreachable from `e` via in-body edges when `k` is skipped.
         let mut uncond: [bool; DAG_MAX] = [false; DAG_MAX];
         for k in 0..nb {
             if k == e_idx || k == u_idx {
@@ -14229,7 +12757,6 @@ extend LoopOpt {
             }
             uncond[k] = (reach & 1u32 << u_idx as u32) == 0;
         }
-        // Validate every instruction before modifying `b`.
         let ev_u = ast::pick(has_exit, e, u);
         for k in 0..nb {
             let blk = blks[k];
@@ -14270,9 +12797,6 @@ extend LoopOpt {
         if !self.header_counts(b, h) {
             return NONE;
         }
-        // Check full-coverage store coalescing at `u` when there are no early exits: every incoming edge
-        // to `u` comes from a distinct conditional predecessor ending in `O_JMP -> u` whose `last_store`
-        // writes the same address and type.
         let mut coal_st: [u32; DAG_MAX] = [NONE; DAG_MAX];
         let mut coal_ok = !has_exit;
         let mut coal_ref = NONE;
@@ -14305,7 +12829,6 @@ extend LoopOpt {
                 coal_ok = false;
             }
         }
-        // Emission order: Prefix (`can_exit`) in topo order, then Suffix (`!can_exit`) in topo order.
         let mut emit_ord: [usize; DAG_MAX] = [0; DAG_MAX];
         let mut n_pre: usize = 0;
         if has_exit {
@@ -14326,8 +12849,6 @@ extend LoopOpt {
         self.lin_open(b, h, e, u, ein);
         let start = b.insts.len() as u32;
         let mut bmask: [Value; DAG_MAX] = [VNONE; DAG_MAX];
-        // Recorded outgoing edges: `ed_src`, `ed_dst` (body index, or `DAG_MAX` for early exit),
-        // `ed_edge` (LIR edge pool index), `ed_mask` (mask value, or `VNONE` when unconditional).
         let mut ed_src: [usize; DAG_EDGES] = [0; DAG_EDGES];
         let mut ed_dst: [usize; DAG_EDGES] = [DAG_MAX; DAG_EDGES];
         let mut ed_edge: [u32; DAG_EDGES] = [NONE; DAG_EDGES];
@@ -14335,7 +12856,6 @@ extend LoopOpt {
         let mut n_ed: usize = 0;
         let mut exit_mask = VNONE;
         for oi in 0..n_ord {
-            // Right after emitting all Prefix blocks, combine all early-exit edge masks and set `lsplit`.
             if has_exit && oi == n_pre && n_pre != n_ord {
                 let l_ex = b.locs[(b.blocks[e as usize].start + b.blocks[e as usize].len - 1) as usize];
                 for ej in 0..n_ed {
@@ -14356,7 +12876,6 @@ extend LoopOpt {
             let blk = blks[k];
             let bk = b.blocks[blk as usize];
             let l_blk = b.locs[(bk.start + bk.len - 1) as usize];
-            // Compute block mask `bmask[k]` and convert block parameters `q` into `O_SELECT` chains.
             if k != e_idx {
                 let mut inc: [usize; DAG_EDGES] = [0; DAG_EDGES];
                 let mut n_inc: usize = 0;
@@ -14406,7 +12925,6 @@ extend LoopOpt {
                     }
                     self.pmap[(bk.param_start + q) as usize] = acc;
                 }
-                // Coalesced unconditional store at `u`.
                 if k == u_idx && coal_ok {
                     let ref_t = b.insts[coal_ref as usize];
                     let vty = b.type_of(ref_t.b);
@@ -14426,7 +12944,6 @@ extend LoopOpt {
                     self.lorig.push(coal_ref);
                 }
             }
-            // Emit instructions of block `blk`.
             for i in bk.start..bk.start + bk.len - 1 {
                 if coal_ok && coal_st[k] == i {
                     continue;
@@ -14454,7 +12971,6 @@ extend LoopOpt {
                     self.lkeep = true;
                 }
             }
-            // Record outgoing edge masks.
             if k == u_idx {
                 if u_ex {
                     let cm = self.um(b, h, tu.a);
@@ -14583,7 +13099,6 @@ extend LoopOpt {
         if !has_exit {
             return self.lin_jump_back(b, h, u, start, e, ein);
         }
-        // If `u` itself was in Prefix (`n_pre == n_ord`), combine exit masks right before terminator.
         let ub = b.blocks[u as usize];
         let l_u = b.locs[(ub.start + ub.len - 1) as usize];
         if n_pre == n_ord {
@@ -14617,11 +13132,7 @@ extend LoopOpt {
         return self.lin_close(b, h, start, ub.flags, e, ein);
     }
 
-    // The start of a block `linearize` makes of loop `h` (first body block `e`, which the header enters by
-    // `ein`; latch `u`): what `unlinearize` restores, no stores of a side, the old blocks, the maps of the
-    // copy's values.
     fn lin_open(self: &mut Self, b: &Body, h: u32, e: u32, u: u32, ein: u32) {
-        // Saved for `unlinearize`.
         self.lsave = [b.insts.len() as u32, b.params.len() as u32, b.pool.len() as u32, b.blocks.len() as u32, e, u];
         self.lcs.truncate(0);
         self.lcc.truncate(0);
@@ -14646,8 +13157,6 @@ extend LoopOpt {
         self.lorig.truncate(0);
     }
 
-    // The end of `lin_open`'s block, its instructions from `start` (flags `fl`, after block `e`): the header
-    // enters it by `ein`, and the loop is the header and it. The block.
     fn lin_close(self: &mut Self, b: &mut Body, h: u32, start: u32, fl: u16, e: u32, ein: u32) u32 {
         let nb = b.blocks.len() as u32;
         self.vblock(b, nb, start, b.params.len() as u32, 0, fl, e);
@@ -14664,20 +13173,12 @@ extend LoopOpt {
         return nb;
     }
 
-    // `linearize` of a body whose first block `e` (which the header enters by `ein`) ends in switch `te`,
-    // each of whose edges enters latch `u` through a block of its own (`lin_side`) whose last access is a
-    // store of one place in every block (TSVC s442): one block of `e`'s instructions, each block's but
-    // that store, then the stored value and each of `u`'s arguments as a chain of selects on the cases'
-    // comparisons in the switch's order (the first that holds picks; none, the default's), one store of
-    // the place, then `u`'s instructions. What the blocks do besides runs in every iteration
-    // (`linearize`'s sides).
     fn linearize_switch(self: &mut Self, b: &mut Body, h: u32, p: u32, u: u32, ein: u32, e: u32, te: Inst) u32 {
         let n = te.aux as usize + 1;
         if n > SWITCH_SIDES || self.lblocks.len() != 3 + n {
             let _ = self.no("its body has more than one branch, or exits early", 0);
             return NONE;
         }
-        // Each case's edge into `u`, block and store; the default's last.
         let mut ex: [u32; SWITCH_SIDES] = [NONE; SWITCH_SIDES];
         let mut ax: [u32; SWITCH_SIDES] = [NONE; SWITCH_SIDES];
         let mut sx: [u32; SWITCH_SIDES] = [NONE; SWITCH_SIDES];
@@ -14707,7 +13208,6 @@ extend LoopOpt {
             ax[k] = a;
             sx[k] = st;
         }
-        // The instructions: forms the vectorizer reads; in a case, what may run in every iteration.
         for k in 0..n + 2 {
             let blk = if k == 0 {
                 e
@@ -14764,7 +13264,6 @@ extend LoopOpt {
                 self.lorig.push(i);
             }
         }
-        // Each case's comparison, in order.
         let v = self.um(b, h, te.a);
         let vt = b.type_of(te.a);
         let mut eq: [Value; SWITCH_SIDES] = [VNONE; SWITCH_SIDES];
@@ -14774,7 +13273,6 @@ extend LoopOpt {
             eq[k] = self.vi(b, Inst { op: O_ICMP, ty: T_I8, aux: C_EQ, a: v, b: c, c: 0 }, l);
             self.lorig.push(NONE);
         }
-        // The stored value, then `u`'s arguments: the default's, under each case's from the last.
         for q in 0..ub.param_len as u32 + 1 {
             let ty = if q == 0 {
                 b.type_of(b.insts[sx[0] as usize].b)
@@ -14832,9 +13330,6 @@ extend LoopOpt {
         return self.lin_close(b, h, start, ub.flags, e, ein);
     }
 
-    // Branch edge `s` out of block `e` toward `u` (`linearize`) into a block `a` of no parameters that ends in
-    // a branch on `c` whose one edge enters `u` and whose other enters a block `w` of no parameters that
-    // jumps to `u` (no edge passes arguments): `(a, w, c, whether w runs when c holds)`, `a` NONE when not.
     const fn lin_nest(self: &Self, b: &Body, s: u32, e: u32, u: u32) (u32, u32, Value, bool) {
         let a = b.edge_target(s);
         let none = (NONE, NONE, VNONE, false);
@@ -14863,9 +13358,6 @@ extend LoopOpt {
         return none;
     }
 
-    // Branch edge `s` out of block `e` toward `u` (`linearize`): the edge into `u` and the block between
-    // (NONE: none), or (NONE, NONE) when neither the edge enters `u` nor a block of the loop without
-    // parameters that only jumps to `u`.
     const fn lin_side(self: &Self, b: &Body, s: u32, e: u32, u: u32) (u32, u32) {
         let a = b.edge_target(s);
         if a == u {
@@ -14880,8 +13372,6 @@ extend LoopOpt {
         return (t.a, a);
     }
 
-    // Whether `idx` (`iconst.i8 1` in body `u`) is read only as an operand of `O_XOR` on `T_I8` (boolean
-    // mask inversion `m ^ 1`, lowered to unary `O_NOT` without affecting lane width `vmin`).
     const fn mask_not_const(self: &Self, b: &Body, u: u32, idx: u32) bool {
         let _ = self;
         let ub = b.blocks[u as usize];
@@ -14943,7 +13433,6 @@ extend LoopOpt {
         return used;
     }
 
-    // Whether the overflow flag (`idx | VFLAG`) of instruction `idx` is read anywhere in block `u`.
     const fn flag_used(self: &Self, b: &Body, u: u32, idx: u32) bool {
         let fv = idx | VFLAG;
         let ub = b.blocks[u as usize];
@@ -14967,9 +13456,6 @@ extend LoopOpt {
         return false;
     }
 
-    // Whether load `t` reads element `q` of a slice at least as long as `n` (`counted_slice`), or an
-    // in-bounds element of a fixed-size stack slot, header `h`'s test keeping `0 <= q < n` in the loop:
-    // every iteration that runs the body may safely speculate it.
     fn side_counted(self: &mut Self, b: &Body, h: u32, p: u32, t: Inst) bool {
         let th = term(b, h);
         if th.op != O_BR || (th.a & (VPARAM | VFLAG)) != 0 || th.a == VNONE || (t.a & (VPARAM | VFLAG)) != 0 {
@@ -15014,7 +13500,6 @@ extend LoopOpt {
         if !idx_ok {
             return false;
         }
-        // Fixed-size stack slot `O_SLOTADDR` whose size bounds `(n_top - 1) * scale + off + eb`.
         if (a.a & (VPARAM | VFLAG)) == 0 && a.a != VNONE && b.insts[a.a as usize].op == O_SLOTADDR {
             let slot_sz = b.slots[b.insts[a.a as usize].a as usize].size as i64;
             let off = (a.c as i32) as i64 + (t.c as i32) as i64;
@@ -15030,7 +13515,6 @@ extend LoopOpt {
         if !self.defined_in(a.a) {
             return self.counted_slice(b, t, self.vptr);
         }
-        // Through a select of two pointers from before the loop: each (`split_base`).
         let sel = self.split_base(b, a.a);
         if sel == VNONE {
             return false;
@@ -15043,7 +13527,6 @@ extend LoopOpt {
         return self.counted_at(b, ax, t, self.vptr) && self.counted_at(b, ay, t, self.vptr);
     }
 
-    // The `split_base` select of address `a`, `select c, x, y` + i * size, VNONE when none.
     const fn split_addr(self: &Self, b: &Body, a: Value) Value {
         if a == VNONE || (a & (VPARAM | VFLAG)) != 0 || b.insts[a as usize].op != O_PTRADD {
             return VNONE;
@@ -15051,9 +13534,6 @@ extend LoopOpt {
         return self.split_base(b, b.insts[a as usize].a);
     }
 
-    // Whether the one block `u` of loop `h` (preheader `p`) stores or loads through a select of two pointers
-    // that `linearize` splits (`split_all`; `opt` makes one of a branch whose sides store or load each one's
-    // element).
     fn split_store(self: &mut Self, b: &Body, h: u32, p: u32, u: u32) bool {
         if self.lblocks.len() != 2 || u == h {
             return false;
@@ -15072,8 +13552,6 @@ extend LoopOpt {
         return false;
     }
 
-    // `v` when it is a select of the loop, `select c, x, y`, of two pointers from before the loop, else
-    // VNONE: a load through `v + i * size` reads `x + i * size` or `y + i * size`.
     const fn split_base(self: &Self, b: &Body, v: Value) Value {
         if v == VNONE || (v & (VPARAM | VFLAG)) != 0 || !self.defined_in(v) {
             return VNONE;
@@ -15082,11 +13560,6 @@ extend LoopOpt {
         return ast::pick(s.op == O_SELECT && s.ty == T_PTR && !self.defined_in(s.b) && !self.defined_in(s.c), v, VNONE);
     }
 
-    // Whether the loop `h` (preheader `p`) reads `split_base` select `v` (`addr`: an address of it, `v + i *
-    // size`) only in addresses of loads (in loads) and of stores (of other values): `linearize` copies
-    // neither the select nor its addresses, but loads from both pointers (each side's alone where it may
-    // not read the other's element, `side_counted`: `lcl`), and stores to each the lanes the select picks
-    // it in.
     fn split_all(self: &mut Self, b: &Body, h: u32, p: u32, v: Value, addr: bool) bool {
         for k in 0..self.lblocks.len() {
             let bk = b.blocks[self.lblocks[k] as usize];
@@ -15109,8 +13582,6 @@ extend LoopOpt {
         return true;
     }
 
-    // Whether the loop (body blocks `e` then `u`) reads or writes in every iteration the element load `t`
-    // reads: an access in `e` or `u` through the same address and offset, of the same size.
     const fn every_iteration(self: &Self, b: &Body, e: u32, u: u32, t: Inst) bool {
         let n = type_bytes(t.ty, 8);
         let blks: [u32; 2] = [e, u];
@@ -15135,7 +13606,6 @@ extend LoopOpt {
         return false;
     }
 
-    // Keep `linearize`'s block: the old latch `u` traps, so it no longer enters the header.
     fn commit_linear(self: &mut Self, b: &mut Body, u: u32) {
         let ub = b.blocks[u as usize];
         b.insts[(ub.start + ub.len - 1) as usize] = Inst {
@@ -15146,8 +13616,6 @@ extend LoopOpt {
             b: VNONE,
             c: VNONE,
         };
-        // A block outside the loop that reads a value of the old body (an early exit's target, which the
-        // exit's block dominated) reads its copy in the new block, which now dominates it.
         let nb = self.lsave[3];
         for k in 0..nb {
             if self.lold.contains(&k) {
@@ -15189,8 +13657,6 @@ extend LoopOpt {
         self.lsave = [0, 0, 0, 0, 0, 0];
     }
 
-    // Value `v` of the old body as `linearize` copied it into the new block (`imap`, `pmap`); any other
-    // value as it is.
     const fn lin_map(self: &Self, v: Value) Value {
         if v == VNONE {
             return v;
@@ -15210,7 +13676,6 @@ extend LoopOpt {
         return self.imap[x as usize] | v & VFLAG;
     }
 
-    // Take back `linearize`: the header enters the branch's body again, the new block and its values go.
     fn unlinearize(self: &mut Self, b: &mut Body) {
         let nb = self.lsave[3];
         b.pool[self.ledge as usize] = self.lsave[4];
@@ -15243,9 +13708,6 @@ extend LoopOpt {
         self.lsave = [0, 0, 0, 0, 0, 0];
     }
 
-    // An access of the loop's blocks before `linearize` (`lold`) through pointer `x` (its address `x`, or `x`
-    // plus an offset or index) inlined from where instruction `o` was (`Body.inl`, so in the scopes `o` is
-    // in): its alias class and object an access through `x` from `o` has. NONE when none.
     const fn base_access(self: &Self, b: &Body, x: Value, o: u32) u32 {
         let site = if b.inl.len() == 0 {
             0u32
@@ -15267,7 +13729,6 @@ extend LoopOpt {
         return NONE;
     }
 
-    // An instruction's original for the alias classes: itself, or for one `linearize` made its source.
     const fn orig(self: &Self, i: u32) u32 {
         let base = self.lsave[0];
         return if base != 0 && i >= base && (i - base) as usize < self.lorig.len() && self.lorig[(i - base) as usize] != NONE {
@@ -15277,7 +13738,6 @@ extend LoopOpt {
         };
     }
 
-    // New parameters of header `h`'s types; the first one's number.
     fn vblock_params(self: &mut Self, b: &mut Body, h: u32) u32 {
         let hb = b.blocks[h as usize];
         let ps = b.params.len() as u32;
@@ -15288,7 +13748,6 @@ extend LoopOpt {
         return ps;
     }
 
-    // Instruction `t` at the end of the instructions, location `l`: its value.
     fn vi(self: &mut Self, b: &mut Body, t: Inst, l: u32) Value {
         let v = b.insts.len() as u32;
         b.insts.push(t);
@@ -15299,11 +13758,6 @@ extend LoopOpt {
         return v;
     }
 
-    // The join of `x` (when `c`) and `y`, integers of type `ty`, at location `l` of a linearized copy whose
-    // instructions start at `start`: when one is a parameter `a` of header `h` and the other `a op d` (an
-    // `add`, `or`, `xor`, or `sub` of `d` from `a`) that no other instruction of the copy reads, the step
-    // `a op select(c, d, 0)` (arms swapped when `a` is `x`), a reduction the vectorizer widens (a
-    // conditional sum, as `lir::opt`'s `select_step` makes); `a op d` becomes the 0. Else VNONE.
     fn cond_step(self: &mut Self, b: &mut Body, h: u32, start: u32, c: Value, x: Value, y: Value, ty: u8, l: u32) Value {
         if !is_int(ty) || ty == T_I128 || ty == T_PTR {
             return VNONE;
@@ -15350,7 +13804,6 @@ extend LoopOpt {
         return VNONE;
     }
 
-    // Whether an instruction of `b` from `start` on reads value `v`.
     fn read_in(self: &Self, b: &Body, start: u32, v: Value) bool {
         let mut us = Vector::<Value>::new();
         for i in start..b.insts.len() as u32 {
@@ -15364,12 +13817,6 @@ extend LoopOpt {
         return false;
     }
 
-    // Loop `h` (preheader `p`, body `u`), `for q in 0..n` over elements of `S` bytes at `base + q * S`, whose
-    // body updates each of `k` fields alike: a load at `+ j * e`, the same operations with the same other
-    // operands (from outside the loop), a store back, the fields covering the element (`k * e == S`): one
-    // loop over `n * k` fields of `e` bytes, the field at 0's update kept, the others' gone (dead constants).
-    // The counter runs to `n * k`, made in a block the preheader enters (LLVM's loop rerolling). Whether it
-    // did.
     fn reroll(self: &mut Self, b: &mut Body, ptr: u32, h: u32, p: u32, u: u32) bool {
         let hb = b.blocks[h as usize];
         let ub = b.blocks[u as usize];
@@ -15389,7 +13836,6 @@ extend LoopOpt {
         ) || !is_const(b, b.edge_arg(tp.a, 0)) || raw_const(b, b.edge_arg(tp.a, 0)) != 0 {
             return false;
         }
-        // The address, first; the step and the jump, last.
         let pa = b.insts[ub.start as usize];
         let st = b.insts[(ub.start + ub.len - 2) as usize];
         let nx = b.edge_arg(tu.a, 0);
@@ -15400,7 +13846,6 @@ extend LoopOpt {
             return false;
         }
         let pv = ub.start;
-        // The groups: a load, operations each on the value before and an outside operand, a store.
         let first = ub.start + 1;
         let end = ub.start + ub.len - 2;
         let mut glen: u32 = 0;
@@ -15437,8 +13882,6 @@ extend LoopOpt {
                 zero = g0;
             }
             for j in 1..glen - 1 {
-                // The same binary operation as the first group's, on the value before and the same operand
-                // from outside the loop, on the same side.
                 let x = b.insts[(g0 + j) as usize];
                 let x0 = b.insts[(first + j) as usize];
                 let bin_op = x.op >= O_ADD && x.op <= O_ASHR || x.op >= O_FADD && x.op <= O_FDIV;
@@ -15452,7 +13895,6 @@ extend LoopOpt {
         if zero == NONE || k >= 64 {
             return false;
         }
-        // The other groups go: their values are constants nothing reads.
         for g in 0..k {
             let g0 = first + g * glen;
             if g0 == zero {
@@ -15463,7 +13905,6 @@ extend LoopOpt {
             }
         }
         b.insts[pv as usize].aux = e as u16;
-        // The block that makes `n * k` and enters the header.
         let nb = b.blocks.len() as u32;
         let start = b.insts.len() as u32;
         let pi = b.blocks[p as usize].start + b.blocks[p as usize].len - 1;
@@ -15482,12 +13923,10 @@ extend LoopOpt {
         return true;
     }
 
-    // The integer constant `v` of type `ty`.
     fn vconst(self: &mut Self, b: &mut Body, ty: u8, v: u64, l: u32) Value {
         return self.vi(b, Inst { op: O_ICONST, ty: ty, aux: 0, a: v as u32, b: (v >> 32) as u32, c: VNONE }, l);
     }
 
-    // Conditions `x` and `y` (i8, 0 or 1) both; `y` alone when `x` is VNONE.
     fn both(self: &mut Self, b: &mut Body, x: Value, y: Value, l: u32) Value {
         if x == VNONE {
             return y;
@@ -15495,8 +13934,6 @@ extend LoopOpt {
         return self.vi(b, Inst { op: O_AND, ty: T_I8, aux: 0, a: x, b: y, c: 0 }, l);
     }
 
-    // Block `k`: the instructions from `start` on, `np` parameters from `ps`, flags `fl`, dominated as
-    // `dom` is; the tables follow it.
     fn vblock(self: &mut Self, b: &mut Body, k: u32, start: u32, ps: u32, np: u16, fl: u16, dom: u32) {
         assert(b.blocks.len() as u32 == k, "loops: a vector block out of order");
         let n = b.insts.len() as u32 - start;
@@ -15521,12 +13958,9 @@ extend LoopOpt {
         self.proxy.push(self.proxy[dom as usize]);
     }
 
-    // The range of access `i` over the loop's iterations from `i0`: its first byte and the byte past its
-    // last, through the same base, index and offset as the access.
     fn vrange(self: &mut Self, b: &mut Body, i: u32, i0: Value, l: u32) (Value, Value) {
         let t = b.insts[i as usize];
         if t.op == O_LOAD && !self.defined_in(t.a) {
-            // An invariant load (`vchecks`): its bytes.
             let lo = self.vi(b, Inst { op: O_PTRADD, ty: T_PTR, aux: 0, a: t.a, b: VNONE, c: t.c }, l);
             let n = (((t.c as i32) as i64 + type_bytes(t.ty, self.vptr) as i64) as i32) as u32;
             let hi = self.vi(b, Inst { op: O_PTRADD, ty: T_PTR, aux: 0, a: t.a, b: VNONE, c: n }, l);
@@ -15536,8 +13970,6 @@ extend LoopOpt {
         let base = self.invp_base(a.a);
         let off = (((a.c as i32) as i64 + (t.c as i32) as i64) as i32) as u32;
         if self.kind(b, self.latch, t.a) == VK_RADDR {
-            // Reversed access `base + (k - i) * scale + off` over `i in [i0, vn)`:
-            // covers `[base + (k - (vn - 1)) * scale + off, base + (k - i0) * scale + off + scale)`.
             let k = b.insts[a.b as usize].a;
             let qt = b.type_of(k);
             let one = self.vconst(b, qt, 1, l);
@@ -15550,7 +13982,6 @@ extend LoopOpt {
             return (lo, hi);
         }
         if self.kind(b, self.latch, t.a) == VK_MADDR {
-            // Modulo access `base + (i % K) * scale + off`: covers `[base + off, base + K * scale + off)`.
             let k = mod_k(b, b.insts[a.b as usize]) as u64;
             let lo = self.vi(b, Inst { op: O_PTRADD, ty: T_PTR, aux: 0, a: base, b: VNONE, c: off }, l);
             let kv = self.vconst(b, b.type_of(a.b), k, l);
@@ -15568,7 +13999,6 @@ extend LoopOpt {
             i0
         };
         if self.vrev {
-            // The counter's values `i0` down to 1 (`a.b == vstep` reads `i - 1`: `0` up to `i0 - 1`).
             let o1 = if a.b == self.vstep && self.vstep != VNONE {
                 off
             } else {
@@ -15605,7 +14035,6 @@ extend LoopOpt {
         return (lo, hi);
     }
 
-    // Hoisted value of a `VK_INVP` pointer load, or `v` unchanged.
     const fn invp_base(self: &Self, v: Value) Value {
         for k in 0..self.vinvp.len() {
             if self.vinvp[k].0 == v {
@@ -15615,10 +14044,6 @@ extend LoopOpt {
         return v;
     }
 
-    // Copy `c` of strided store `i` of body `u` (`store_groups`): at the group's last store, its stores' lane
-    // vectors (`n`, by offset) interleaved into `n` vectors (zips of zips: for 4, the pairs 0 and 2, 1 and 3,
-    // then the pairs of those), stored one after the other from the group's lowest offset. The other stores
-    // of the group store nothing: the plan keeps every access of their place apart from the loop's others.
     fn store_group(self: &mut Self, b: &mut Body, u: u32, c: u32, i: u32) {
         let t = b.insts[i as usize];
         let ty = b.type_of(t.b);
@@ -15649,18 +14074,14 @@ extend LoopOpt {
         let l = b.locs[i as usize];
         let mut r: u32 = ast::pick(n == 3, 1u32, n);
         if n == 3 {
-            // The three parts interleaved: vector k holds lanes `k * lanes` on of the interleaving (`vperm3`).
             let src = parts.clone();
             for k in 0..3u32 {
                 parts[k as usize] = self.vperm(b, vt, &src, k, true, l);
             }
         }
-        // Pairs of one operation each of the even and the odd elements of two pairs of vectors: the
-        // operations of the vectors, their lanes alternating (`alternate`).
         if n == 2 && self.alternate(b, &mut parts, l) {
             r = 1;
         }
-        // Each round zips part k with part k + n/2 of the parts in order: twice for 4, once for 2.
         while r > 1 {
             let mut next = Vector::<Value>::with_capacity(n as usize);
             next.resize_default(n as usize);
@@ -15681,7 +14102,6 @@ extend LoopOpt {
             r /= 2;
         }
         let a = self.vval(b, u, c, t.a);
-        // Counting down, copy `c`'s elements are the `vnc - 1 - c`th lanes' from the lowest.
         let base = lo + (ast::pick(self.vrev, self.vnc - 1 - c, c) * self.vlanes * step) as i64;
         for k in 0..n {
             let off = ((base + (k * self.vlanes * eb) as i64) as i32) as u32;
@@ -15689,11 +14109,6 @@ extend LoopOpt {
         }
     }
 
-    // The vector loop's early exit test, ending block `vl` (from `lstart`; its parameters from `vps`, the
-    // counter `vi`): when a lane of any copy would leave, the exit block `vx` hands this iteration's lanes to
-    // the loop (the counter and the accumulators as this iteration found them); else latch block `lb`,
-    // which starts at the returned instruction. Before the instructions past the test (`lsplit`), which run
-    // only when no lane leaves.
     fn vexit_test(
         self: &mut Self,
         b: &mut Body,
@@ -15727,7 +14142,6 @@ extend LoopOpt {
                 l0,
             );
         }
-        // While the condition holds in every lane (`vxs`), or in none.
         let lt2 = lane_type(mt);
         let rc = (core::OP_SIMD + ast::pick(self.vxs, core::SIMD_REDUCE_AND, core::SIMD_REDUCE_OR) as u32) as u16;
         let one = [m];
@@ -15745,10 +14159,6 @@ extend LoopOpt {
         let leave = b.edge(vx, &self.args);
         let none2: []Value = [];
         let on = b.edge(lb, none2);
-        // With nothing carried but the counter and no effect in the body, the iterations before the first
-        // lane that leaves need not run again (`first_lane`), but for at most as many lanes as the lane
-        // type counts. A loop counting down runs its vectors' iterations again from the top: its lanes'
-        // order is not the iterations'.
         let quiet = nred == 0 && !self.vone && !self.vrev && nv * self.vlanes <= 1u32 << type_bits(lt2, 8).min(16) && !self.body_writes(
             b,
             ub,
@@ -15760,7 +14170,6 @@ extend LoopOpt {
         return ls;
     }
 
-    // Whether an instruction of body `ub` (but its terminator) may write memory.
     const fn body_writes(self: &Self, b: &Body, ub: Block) bool {
         let _ = self;
         for i in ub.start..ub.start + ub.len - 1 {
@@ -15771,10 +14180,6 @@ extend LoopOpt {
         return false;
     }
 
-    // The block the vector loop `vl`'s early exit enters (`vxbr`): the first lane of the `nv` copies of body
-    // `ub` whose condition leaves, the least lane index where it does, else all ones (each copy's indexes
-    // `vlanes` past the one before); the exit block `vx` takes counter `vi` plus that index, so the loop
-    // runs the iteration that leaves alone. Flags `fl`.
     fn first_lane(self: &mut Self, b: &mut Body, ub: Block, nv: u32, vi: Value, vx: u32, vl: u32, fl: u16, l0: u32) {
         let fx = b.blocks.len() as u32;
         let start = b.insts.len() as u32;
@@ -15829,13 +14234,10 @@ extend LoopOpt {
         self.vxbr = NONE;
     }
 
-    // Whether conditional load `lcl` of lane width `eb` uses hardware fault-suppressing `SIMD_LOAD_MASKED_PTR`.
     const fn lcl_masked(self: &Self, eb: u32) bool {
         return self.vpred || self.vmax >= 32 && (eb == 4 || eb == 8);
     }
 
-    // Copy `c` of gathered load or scattered store `t` of body `u`: emits hardware `SIMD_GATHER_UNCHECKED`
-    // (AVX2/AVX-512) or unchecked `SIMD_SCATTER` (AVX-512) when supported, else scalar lane-by-lane.
     fn vgather(self: &mut Self, b: &mut Body, u: u32, c: u32, t: Inst, l: u32) Value {
         let ga = b.insts[t.a as usize];
         let it = b.type_of(ga.b);
@@ -15919,13 +14321,6 @@ extend LoopOpt {
         return v;
     }
 
-    // Copy `c` of truncation `t` of the counter, in the vector loop whose counter is `vi`: the truncated
-    // counter in every lane plus the lane's iteration, `c * vlanes` up.
-    // Lanes `x` of 64-bit integers (type `vt`) times constant `k`, of 32-bit lanes' products: with `x`'s words
-    // `h:w` and `k`'s `kh:kw`, the low word of `w * kw` and above it the sum of its high word and the low
-    // words of `h * kw` and `w * kh`. As 32-bit lanes, a product and a high product by `kw` and a product by
-    // `kh`; the sum above the low words is a shift left by 32 of the 64-bit lanes, which drops each odd
-    // lane's word.
     fn mul_by_halves(self: &mut Self, b: &mut Body, vt: u8, x: Value, k: u64, l: u32) Value {
         let wt = vec_type(T_I32, 2 * lanes(vt));
         let xw = self.vi(b, Inst { op: O_BITCAST, ty: wt, aux: 0, a: x, b: VNONE, c: VNONE }, l);
@@ -15955,9 +14350,6 @@ extend LoopOpt {
         return self.vi(b, Inst { op: O_ADD, ty: vt, aux: 0, a: lo, b: up, c: 0 }, l);
     }
 
-    // Two variable 64-bit lane vectors `x` and `y` (type `vt`) multiplied via 32-bit partial products:
-    // for each lane `(xh:xl) * (yh:yl) = lo(xl*yl) | ((hi(xl*yl) + xl*yh + xh*yl) << 32)`. Uses only
-    // in-lane 32-bit products and 64-bit shifts so 128-, 256-, and 512-bit vectors share one lowering.
     fn mul_var_by_halves(self: &mut Self, b: &mut Body, vt: u8, x: Value, y: Value, l: u32) Value {
         let wt = vec_type(T_I32, 2 * lanes(vt));
         let sh = self.vsplat_const(b, vt, 32, l);
@@ -15981,9 +14373,6 @@ extend LoopOpt {
         return self.vi(b, Inst { op: O_OR, ty: vt, aux: 0, a: lo64, b: up, c: 0 }, l);
     }
 
-    // Whether instruction `i` in body `u` is `add/sub(q, inv)` (or `add/sub(inv, q)`) with loop-invariant
-    // `inv` whose only uses are narrow `O_TRUNC` instructions inside `u` (no outside use). Classifying it
-    // as `VK_STEP` lets `vector_ind` materialize its truncated lanes without widening the 64-bit counter.
     fn ctr_off_trunc(self: &mut Self, b: &Body, ptr: u32, u: u32, q: Value, i: u32) bool {
         let t = b.insts[i as usize];
         if i == self.vstep || t.op != O_ADD && t.op != O_SUB || !is_int(t.ty) {
@@ -16049,10 +14438,7 @@ extend LoopOpt {
         return self.vi(b, Inst { op: st.op, ty: vt, aux: 0, a: a, b: bv, c: VNONE }, l);
     }
 
-    // Copy `c` of counter `s` of type `ty` (the vector loop's, or its truncation): `s` in every lane plus
-    // the lane's iteration, `c * vlanes` up, times the counter's step.
     fn vector_ctr(self: &mut Self, b: &mut Body, ty: u8, s: Value, c: u32, l: u32) Value {
-        // Counting down, the lanes hold the elements in order: copy c's lowest is `vlanes * (c + 1) - 1` below.
         if self.vrev {
             let d = self.vconst(b, ty, self.vlanes * (c + 1) - 1, l);
             let lo = self.vi(b, Inst { op: O_SUB, ty: ty, aux: 0, a: s, b: d, c: 0 }, l);
@@ -16061,10 +14447,6 @@ extend LoopOpt {
         return self.vector_ramp(b, ty, s, c, self.vqk, l);
     }
 
-    // The value of an induction of type `ty` from `p0` by `k` per iteration at counter `q` of type `qt`
-    // (from `i0`, by the counter's step): `p0 + (q - i0) / step * k`, the iterations counted at the
-    // counter's width, which wraps as the induction's sum does. Induction `r`'s step: `k` its constant,
-    // or the value `vivs[r]` (`p0 - ..` when `vivn[r]`).
     fn ind_at(self: &mut Self, b: &mut Body, qt: u8, ty: u8, p0: Value, r: usize, q: Value, i0: Value, l: u32) Value {
         let k = self.vivk[r];
         let mut d = self.vi(b, Inst { op: O_SUB, ty: qt, aux: 0, a: q, b: i0, c: 0 }, l);
@@ -16095,10 +14477,6 @@ extend LoopOpt {
         return self.vi(b, Inst { op: op, ty: ty, aux: 0, a: p0, b: m, c: 0 }, l);
     }
 
-    // Copy `c` of induction `r` of type `ty`, `s` at the vector's first iteration, stepping by the value
-    // `vivs[r]` (down when `vivn[r]`): `s` plus copy `c`'s first iteration times the step in every lane,
-    // plus per bit `x` of the lane index the step shifted by `x` in the lanes with that bit (an `and` with a
-    // constant mask: no vector multiply).
     fn vector_ramp_by(self: &mut Self, b: &mut Body, ty: u8, s: Value, c: u32, r: usize, l: u32) Value {
         let vt = vec_type(ty, self.vlanes);
         let op = ast::pick(self.vivn[r], O_SUB, O_ADD);
@@ -16133,8 +14511,6 @@ extend LoopOpt {
         return acc;
     }
 
-    // Copy `c` of a value `s` of type `ty` that steps by `k` per iteration: `s` in every lane plus the lane's
-    // iteration, `c * vlanes` up, times `k`.
     fn vector_ramp(self: &mut Self, b: &mut Body, ty: u8, s: Value, c: u32, k: u64, l: u32) Value {
         let vt = vec_type(ty, self.vlanes);
         let sv = self.vi(b, Inst { op: O_SPLAT, ty: vt, aux: 0, a: s, b: VNONE, c: VNONE }, l);
@@ -16142,8 +14518,6 @@ extend LoopOpt {
         return self.vi(b, Inst { op: O_ADD, ty: vt, aux: 0, a: sv, b: ks, c: VNONE }, l);
     }
 
-    // The constant lanes of copy `c` of a ramp of `ty` by `k` (`vector_ramp`): lane `j` holds
-    // `(c * vlanes + j) * k`.
     fn ramp_const(self: &mut Self, b: &mut Body, ty: u8, c: u32, k: u64, l: u32) Value {
         let vt = vec_type(ty, self.vlanes);
         let lb = type_bits(ty, 8);
@@ -16157,9 +14531,6 @@ extend LoopOpt {
         return self.vi(b, Inst { op: O_WCONST, ty: vt, aux: 0, a: w, b: nw, c: VNONE }, l);
     }
 
-    // Vector conversion `t` as steps the targets have (`vconv_ok`): an integer to 4 or 8 times its width or
-    // a quarter or an eighth through twice or half its width at a time; a narrower integer to a float extended to the float's width (by its
-    // sign, or zeros for `uitofp`), then converted as signed, which the extended value fits.
     fn vconv(self: &mut Self, b: &mut Body, t: Inst, l: u32) Value {
         let ft = b.type_of(t.a);
         let fl = lane_type(ft);
@@ -16168,9 +14539,6 @@ extend LoopOpt {
         let tb = type_bytes(tl, 8);
         let n = lanes(t.ty);
         let mut v = t.a;
-        // A float to a narrower integer: to the integer of its width (saturating, NaN 0), clamped to the
-        // narrow one's range by lane minimum and maximum (`vbeat`), then cut; f32 to an 8-byte integer through
-        // f64, which holds it exactly.
         if (t.op == O_FPTOSI || t.op == O_FPTOUI) && tb < fb {
             let sg = t.op == O_FPTOSI;
             let it = vec_type(int_type(fb), n);
@@ -16202,7 +14570,6 @@ extend LoopOpt {
             v = self.vconv(b, e, l);
             return self.vi(b, Inst { op: O_SITOFP, ty: t.ty, aux: t.aux, a: v, b: VNONE, c: VNONE }, l);
         }
-        // Twice or half the width per step (at most two before the last).
         let mut w = fb;
         while (t.op == O_SEXT || t.op == O_ZEXT) && 2 * w < tb || t.op == O_TRUNC && w > 2 * tb {
             w = ast::pick(t.op == O_TRUNC, w / 2, w * 2);
@@ -16211,8 +14578,6 @@ extend LoopOpt {
         return self.vi(b, Inst { op: t.op, ty: t.ty, aux: t.aux, a: v, b: VNONE, c: VNONE }, l);
     }
 
-    // Mask `m` as one of type `want`: itself, or its lanes extended or truncated to the other width (every
-    // lane all ones or 0 either way), in the steps the targets have (`vconv`).
     fn vmask(self: &mut Self, b: &mut Body, m: Value, want: u8, l: u32) Value {
         let mt = b.type_of(m);
         if mt == want {
@@ -16222,15 +14587,12 @@ extend LoopOpt {
         return self.vconv(b, Inst { op: op, ty: want, aux: 0, a: m, b: VNONE, c: VNONE }, l);
     }
 
-    // The lanes of vector `x` where `x REL m` holds (`vrel`), else those of `m`: a min or max step.
     fn vbeat(self: &mut Self, b: &mut Body, rel: u16, x: Value, m: Value, l: u32) Value {
         let vt = b.type_of(x);
         let mk = self.vi(b, Inst { op: O_VCMP, ty: mask_type(vt), aux: rel, a: x, b: m, c: 0 }, l);
         return self.vi(b, Inst { op: O_VSEL, ty: vt, aux: 0, a: mk, b: x, c: m }, l);
     }
 
-    // The splat of value `v` of body `u` when the loop does not define it (a constant as a wide constant,
-    // else `splat`), recorded in `vinv`/`vspl` once.
     fn vsplat(self: &mut Self, b: &mut Body, u: u32, v: Value, l: u32) {
         if v == VNONE || self.in_body(b, u, v) || self.vinv.contains(&v) || self.vone && v == self.viv || self.vivp.contains(
             &v,
@@ -16255,7 +14617,6 @@ extend LoopOpt {
         self.vspl.push(sv);
     }
 
-    // The type of a copy of a value of scalar type `t`: its vector, or itself for scalar copies.
     const fn lane_ty(self: &Self, t: u8) u8 {
         return if self.vone {
             t
@@ -16264,11 +14625,7 @@ extend LoopOpt {
         };
     }
 
-    // C's `round` of float vector `x` of type `vt`, halfway away from zero (`ROUND_AWAY`): the truncation of
-    // `x` plus the largest float below 0.5 with `x`'s sign, which carries exactly the fractions of at least
-    // one half to the next integer.
     fn vround_away(self: &mut Self, b: &mut Body, vt: u8, x: Value, l: u32) Value {
-        // One instruction where the backend has it (`Package.vround_away`).
         if self.vrnda {
             let at = b.pool_list([x][0..1]);
             return self.vi(
@@ -16295,13 +14652,9 @@ extend LoopOpt {
         return self.vi(b, Inst { op: O_VOP, ty: vt, aux: lane_code(core::SIMD_TRUNC), a: at, b: 1, c: VNONE }, l);
     }
 
-    // The set bits of each lane of vector `x` (type `vt`) by shifts, masks and adds (the bit-parallel count):
-    // per byte in 64-bit lanes (no byte shifts), then each lane's bytes added by shifts of the lane. About 9
-    // instructions a vector, which beats a scalar count of each byte or of a target without one.
     fn swar_count(self: &mut Self, b: &mut Body, vt: u8, x: Value, l: u32) Value {
         let wt = vec_type(T_I64, type_bytes(vt, 8) / 8);
         let mut v = self.vi(b, Inst { op: O_BITCAST, ty: wt, aux: 0, a: x, b: VNONE, c: VNONE }, l);
-        // v - (v >> 1 & 0x55..); (v & 0x33..) + (v >> 2 & 0x33..); (v + (v >> 4)) & 0x0F..
         let steps: [(u64, u64); 3] = [(1, 0x5555555555555555), (2, 0x3333333333333333), (4, 0x0F0F0F0F0F0F0F0F)];
         for q in 0..3 {
             let (s, m) = steps[q];
@@ -16324,9 +14677,6 @@ extend LoopOpt {
         return self.byte_sums(b, vt, v, l);
     }
 
-    // The instructions of a vector count of `eb`-byte lanes the target does not compute (`vbits`), vectors of
-    // `nb` bytes: of the bytes (6 by the table, `nibble_count`; 9 bit-parallel, `swar_count`), then the bytes'
-    // sum (`byte_sums`).
     const fn count_cost(self: &Self, eb: u32, nb: u32) u32 {
         let tbl = self.by_table(nb);
         let bytes = ast::pick(tbl, 6u32, 9u32);
@@ -16339,17 +14689,10 @@ extend LoopOpt {
         return bytes + 2 * eb.trailing_zeros() as u32 + 1;
     }
 
-    // Whether a count of the set bits of vectors of `nb` bytes is by a table of the 16 nibbles' counts
-    // (`nibble_count`): where the target looks up bytes in registers (`vtbl`), of 16 bytes or more, which
-    // hold the table.
     const fn by_table(self: &Self, nb: u32) bool {
         return self.vtbl && nb >= 16;
     }
 
-    // The set bits of each lane of `x` (vector type `vt` of 16 bytes or more, `by_table`): each byte's two
-    // nibbles' counts looked up in a table of the 16 nibbles' (a byte shuffle, `vtbl`) and added, then the
-    // bytes of a lane summed (`byte_sums`). The high nibbles through 16-bit lanes shifted, as no target
-    // shifts bytes in one instruction; each index below 16.
     fn nibble_count(self: &mut Self, b: &mut Body, vt: u8, x: Value, l: u32) Value {
         let nb = type_bytes(vt, 8);
         let bt = vec_type(T_I8, nb);
@@ -16359,7 +14702,6 @@ extend LoopOpt {
         } else {
             self.vi(b, Inst { op: O_BITCAST, ty: bt, aux: 0, a: x, b: VNONE, c: VNONE }, l)
         };
-        // The counts of nibbles 0 to 15, one byte each, in every 16 bytes.
         let w = b.words.len() as u32;
         for k in 0..nb / 8 {
             b.words.push(ast::pick(k % 2 == 0, 0x0302020102010100u64, 0x0403030203020201u64));
@@ -16385,7 +14727,6 @@ extend LoopOpt {
         }
         let eb = type_bytes(lane_type(vt), 8);
         if (self.vsumw & sumw_bit(1, eb)) != 0 {
-            // A widening sum of the bytes into lanes of 0.
             let z = self.vsplat_const(b, vt, 0, l);
             return self.vi(b, Inst { op: O_VSUMW, ty: vt, aux: 0, a: z, b: cs, c: VNONE }, l);
         }
@@ -16398,12 +14739,6 @@ extend LoopOpt {
         return self.byte_sums(b, vt, v, l);
     }
 
-    // Whether the two parts of a store group of 2 (`parts`: its even and its odd elements) are `x0 op0 y0`
-    // and `x1 op1 y1`, `x0` and `x1` the even and the odd elements of one pair of vectors (`vunzip` of two
-    // loads, the same accesses in both), `y0` and `y1` of another: then the parts become the stored vectors,
-    // the operations of each pair's vectors, lane by lane: `op0` the even lanes', `op1` the odd lanes'
-    // (a choice of the two by a constant mask, `vsel`; one operation where they are the same). The
-    // operations: integer and float sums, differences, products and bitwise ones, which trap in no lane.
     fn alternate(self: &mut Self, b: &mut Body, parts: &mut Vector<Value>, l: u32) bool {
         let p0 = parts[0];
         let p1 = parts[1];
@@ -16415,7 +14750,6 @@ extend LoopOpt {
         if !lane_wise(t0.op) || !lane_wise(t1.op) || t0.ty != t1.ty || !is_vec(t0.ty) {
             return false;
         }
-        // The pairs of vectors whose even (odd) elements each operand holds.
         let (xa, xb) = unzipped(b, t0.a, 0);
         let (ya, yb) = unzipped(b, t0.b, 0);
         let (ua, ub) = unzipped(b, t1.a, 1);
@@ -16430,7 +14764,6 @@ extend LoopOpt {
         let mt = mask_type(t0.ty);
         let mb = type_bytes(mt, 8);
         let lb = type_bits(lane_type(mt), 8);
-        // Each word of the mask: all ones in the even lanes (of 8-byte lanes, every other word).
         let mut m = mask_of(lb);
         let mut w = 2 * lb;
         while w < 64 {
@@ -16463,8 +14796,6 @@ extend LoopOpt {
         return true;
     }
 
-    // The leading zeros of each lane of `x` (vector type `vt`): every bit below the top one set (`x | x >> 1`,
-    // then by 2, 4, .. half the width), whose count the width less is the count of zeros (the width for 0).
     fn smear_clz(self: &mut Self, b: &mut Body, vt: u8, x: Value, l: u32) Value {
         let bits = type_bits(lane_type(vt), 8);
         let mut v = x;
@@ -16483,8 +14814,6 @@ extend LoopOpt {
         return self.vi(b, Inst { op: O_SUB, ty: vt, aux: 0, a: w, b: n, c: 0 }, l);
     }
 
-    // The sum of the bytes of each lane of `v` (vector type `vt`, each byte at most 8): by 8, 16, 32 bits,
-    // the sum in the low byte.
     fn byte_sums(self: &mut Self, b: &mut Body, vt: u8, v0: Value, l: u32) Value {
         let eb = type_bytes(lane_type(vt), 8);
         let mut v = v0;
@@ -16502,8 +14831,6 @@ extend LoopOpt {
         return v;
     }
 
-    // Vector type `vt` with every lane the low bits of `x`, as a wide constant (scalar copies: `x` as a
-    // constant of the scalar type `vt`).
     fn vsplat_const(self: &mut Self, b: &mut Body, vt: u8, x: u64, l: u32) Value {
         if !is_vec(vt) {
             let op = ast::pick(is_float(vt), O_FCONST, O_ICONST);
@@ -16518,14 +14845,12 @@ extend LoopOpt {
         return self.vi(b, Inst { op: O_WCONST, ty: vt, aux: 0, a: w, b: nw, c: VNONE }, l);
     }
 
-    // The identity of reduction operation `op` on lanes of type `ty`: its bits.
     const fn identity(self: &Self, b: &Body, op: u8, ty: u8) u64 {
         let _ = b;
         if op == O_AND {
             return 0xFFFFFFFFFFFFFFFF;
         }
         if op == O_FADD {
-            // -0.0: x + -0.0 is x for every x, -0.0 included.
             return ast::pick(ty == T_F32, 0x80000000u64, 0x8000000000000000u64);
         }
         if op == O_MUL {
@@ -16537,8 +14862,6 @@ extend LoopOpt {
         return 0;
     }
 
-    // Value `v` of body `u` in interleaved copy `c` of the vector loop: a lane value's copy, else its
-    // splat.
     fn vval(self: &Self, b: &Body, u: u32, c: u32, v: Value) Value {
         if self.vone && v == self.viv {
             return self.vqc[c as usize];
@@ -16578,7 +14901,6 @@ extend LoopOpt {
                 return self.vspl[k];
             }
         }
-        // Scalar copies read a value from before the loop as it is.
         if self.vone && !self.defined_in(v) {
             return v;
         }
@@ -16586,8 +14908,6 @@ extend LoopOpt {
         return VNONE;
     }
 
-    // Whether the plan's scalar copies of body `u` have reductions, each an integer product by a value from
-    // before the loop (`vpowers`).
     const fn all_powers(self: &Self, b: &Body, u: u32) bool {
         if !self.vone || self.vred.len() == 0 {
             return false;
@@ -16602,10 +14922,6 @@ extend LoopOpt {
         return true;
     }
 
-    // Scalar copies (`nv` of body `u`): per reduction (`vpow`), when it is an integer product by a value
-    // from before the loop, that value to the power `nv`, computed here (squares for a power of 2), which
-    // one accumulator takes per iteration of the copies, as LLVM's reassociation of the unrolled product
-    // does; VNONE for the others. Exact: integer products wrap and commute.
     fn vpowers(self: &mut Self, b: &mut Body, u: u32, nv: u32, l: u32) {
         self.vpow.truncate(0);
         for r in 0..self.vred.len() {
@@ -16629,9 +14945,6 @@ extend LoopOpt {
         }
     }
 
-    // The index in `lcs` of store `i`, NONE when it stores in every iteration.
-    // Copy `c` of comparison `v` of lane values as an integer mask of the lanes (`mask_int`), a bit per
-    // lane where it holds (`when`), else where it does not.
     fn int_mask(self: &mut Self, b: &mut Body, u: u32, c: u32, v: Value, when: bool, l: u32) Value {
         let ci = b.insts[v as usize];
         let mt = mask_int(self.vlanes);
@@ -16655,9 +14968,6 @@ extend LoopOpt {
         return self.vi(b, Inst { op: O_XOR, ty: mt, aux: 0, a: m, b: full, c: 0 }, l);
     }
 
-    // The `O_VOP` code of float reduction `r`'s lanes (`vfr`): C's (`lane_code`), or a minimumNumber's
-    // (`num_red`, its update a select) as the target computes it (`vminnum`): SIMD_MIN or SIMD_MAX, or C's
-    // of lanes that hold no signaling NaN.
     const fn red_code(self: &Self, b: &Body, r: u32) u16 {
         let f = self.vfr[r as usize];
         if b.insts[self.vrup[r as usize] as usize].op == O_SELECT && (f == core::SIMD_MIN || f == core::SIMD_MAX) && self.vminnum == VMIN_EXACT {
@@ -16666,7 +14976,6 @@ extend LoopOpt {
         return lane_code(f);
     }
 
-    // The index in `lcl` of load `i`, NONE when it loads in every iteration.
     const fn side_load(self: &Self, i: u32) u32 {
         for x in 0..self.lcl.len() {
             if self.lcl[x] == i {
@@ -16685,7 +14994,6 @@ extend LoopOpt {
         return NONE;
     }
 
-    // The reduction whose update is instruction `i`.
     fn red_of(self: &Self, i: u32) u32 {
         for r in 0..self.vrup.len() {
             if self.vrup[r] == i {
@@ -16696,11 +15004,6 @@ extend LoopOpt {
         return 0;
     }
 
-    // For header parameter `pv` of body `u` whose back edge passes select `a`: a min or max reduction when the
-    // select takes a lane value `x` or `pv` on a comparison of the two that only it reads (an integer one,
-    // or an ordered float one that takes `x` when it holds, with no signed zeros in `fmath`: the lanes keep
-    // their own extreme, which reorders the comparisons of equal values). The condition under which `x`
-    // replaces `pv` (`vrel`), NONE16 when it is not one.
     fn minmax(self: &mut Self, b: &Body, ptr: u32, fmath: u8, u: u32, pv: Value, a: u32) u16 {
         let s = b.insts[a as usize];
         let ty = s.ty;
@@ -16719,17 +15022,13 @@ extend LoopOpt {
         if self.reads(b, u, pv) != 2 || self.reads(b, u, a) != 1 || self.reads(b, u, s.a) != 1 {
             return NONE16;
         }
-        // The condition as `x REL pv` when the select takes `x`.
         let mut rel = c.aux;
         if c.a == pv && c.op == O_FCMP && rel >= C_OLT && rel <= C_OGE {
-            // `<` and `>`, `<=` and `>=`.
             rel ^= 2;
         } else if c.a == pv {
             rel = mirror(rel);
         }
         if s.b == pv {
-            // The negation of an ordered comparison holds on a NaN, unless the build has none: then `<` and
-            // `>=`, `<=` and `>`.
             if c.op != O_FCMP {
                 rel = opposite(rel);
             } else if (fmath & FM_FINITE) != 0 && rel >= C_OLT && rel <= C_OGE {
@@ -16743,7 +15042,6 @@ extend LoopOpt {
         if !less && !more {
             return NONE16;
         }
-        // Strict: an equal value replaces nothing.
         return if rel == C_SLE {
             C_SLT
         } else if rel == C_ULE {
@@ -16761,9 +15059,6 @@ extend LoopOpt {
         };
     }
 
-    // For header parameter `pv` of body `u` whose back edge passes `a`: the lane operation (`vfn`: SIMD_MIN,
-    // SIMD_MAX) when `a` is a call of C `fmin` or `fmax` of `pv` and another value of its type, which only it
-    // reads, as `pv`; 0 when not.
     fn call_red(self: &mut Self, b: &Body, ptr: u32, u: u32, pv: Value, a: u32) u8 {
         let t = b.insts[a as usize];
         if t.op != O_CALL || t.a as usize >= self.vfn.len() || t.aux != 2 || !is_float(t.ty) || !self.lane_size(
@@ -16785,11 +15080,6 @@ extend LoopOpt {
         return f;
     }
 
-    // For header parameter `pv` of body `u` whose back edge passes select `a`: SIMD_MAXIMUM when `a` is
-    // std's `f32::maximum` (or f64) of `pv` and a value `x`, SIMD_MINIMUM when `minimum`, 0 otherwise:
-    // `r = y != y ? q : x != x ? q : x == y ? (and of the bits of x and y) : x > y ? x : y` with `q = x + y`
-    // (`or` and `<` for the minimum), the operands in either order. Each of its parts but the sum only the
-    // next one reads, the sum the two selects, `pv` only the parts, which become VK_RCMP.
     fn ieee_red(self: &mut Self, b: &Body, ptr: u32, u: u32, pv: Value, a: u32) u8 {
         let t = b.insts[a as usize];
         if !self.vfloat || !is_float(t.ty) || !self.lane_size(t.ty, ptr) || !self.in_body(b, u, t.a) || !self.in_body(
@@ -16839,8 +15129,6 @@ extend LoopOpt {
         if wa.op != O_BITCAST || wb.op != O_BITCAST || !(wa.a == x && wb.a == y || wa.a == y && wb.a == x) {
             return 0;
         }
-        // `x > y ? x : y` is the maximum, as `x < y ? y : x`; of equal values the maximum is the `and` of
-        // the bits (+0.0 above -0.0).
         let max = cg.aux == C_OGT == (m.b == cg.a);
         if max != (w.op == O_AND) {
             return 0;
@@ -16851,7 +15139,6 @@ extend LoopOpt {
                 return 0;
             }
         }
-        // `pv` in the sum, the comparisons (twice in its own), the select, the bit cast.
         if self.reads(b, u, pv) != 7 || self.reads(b, u, a) != 1 {
             return 0;
         }
@@ -16862,14 +15149,6 @@ extend LoopOpt {
         return ast::pick(max, core::SIMD_MAXIMUM, core::SIMD_MINIMUM);
     }
 
-    // For header parameter `pv` of body `u` whose back edge passes select `a`: SIMD_MIN when `a` is the
-    // minimumNumber of `pv` and a lane value `x` that a loop writes as `x < pv || x == pv && x is negative`
-    // (`x.is_sign_negative()`), SIMD_MAX for `x > pv || x == pv && x is not negative`; 0 otherwise. As
-    // `select(x < pv, x, select(x == pv, select(sign test, x or pv, pv or x), pv))`, the comparisons'
-    // operands in either order, the sign test any form `sign_test` reads. A NaN `x` takes nothing and an equal
-    // zero of the other sign the negative one (the positive one): the lanes' own extremes then combine in
-    // any order (SIMD_MIN of IEEE 754-2019 minimumNumber, -0 below +0). Each part only the next one reads
-    // (the sign test the other extreme's too); they become VK_RCMP.
     fn num_red(self: &mut Self, b: &Body, ptr: u32, u: u32, pv: Value, a: u32) u8 {
         let t = b.insts[a as usize];
         let x = t.b;
@@ -16889,7 +15168,6 @@ extend LoopOpt {
         ) {
             return 0;
         }
-        // `x < pv` or `x > pv`.
         let rel = ast::pick(
             c1.a == x,
             c1.aux,
@@ -16904,12 +15182,10 @@ extend LoopOpt {
         ) || !self.in_body(b, u, s3.a) {
             return 0;
         }
-        // The sign test: whether it holds when `x` is negative.
         let (sx, neg) = sign_test(b, s3.a);
         if sx != x {
             return 0;
         }
-        // The minimum takes `x` on a negative zero, the maximum on a positive one.
         let min = rel == C_OLT;
         if neg == min != (s3.b == x) {
             return 0;
@@ -16920,7 +15196,6 @@ extend LoopOpt {
                 return 0;
             }
         }
-        // `pv` in the two comparisons and the two selects.
         if self.reads(b, u, pv) != 4 || self.reads(b, u, a) != 1 {
             return 0;
         }
@@ -16928,19 +15203,12 @@ extend LoopOpt {
         for j in 0usize..4 {
             self.vk[(parts[j] - ub.start) as usize] = VK_RCMP;
         }
-        // The sign test the other extreme's chain may share stays a lane mask then.
         if self.reads(b, u, s3.a) == 1 {
             self.vk[(s3.a - ub.start) as usize] = VK_RCMP;
         }
         return ast::pick(min, core::SIMD_MIN, core::SIMD_MAX);
     }
 
-    // The modulo accumulators the vector loop of body `u`, `nv` copies, carries in its parameters (`vcar`):
-    // the accesses through a VK_MADDR address whose copies cover all `K` lanes from a multiple of `K` (each
-    // copy reads and writes the same elements every iteration), through a slot's address that only accesses
-    // and offsets read (`slot_private`: nothing else reaches its bytes), all of one type at one offset, and
-    // the slot accessed no other way in the body. None with an early exit, an overlapping last iteration,
-    // counting down or scalar copies.
     fn carry(self: &mut Self, b: &Body, u: u32, nv: u32) {
         self.vcar.truncate(0);
         if self.vone || self.vexit || self.vtail || self.vrev || self.vmodk != self.vlanes * nv {
@@ -16982,7 +15250,6 @@ extend LoopOpt {
         }
     }
 
-    // The carried accumulator (`vcar`) of address `a` at offset `off`, NONE when none.
     const fn car_of(self: &Self, a: Value, off: u32) u32 {
         for g in 0..self.vcar.len() {
             if self.vcar[g].0 == a && self.vcar[g].1 == off {
@@ -16992,7 +15259,6 @@ extend LoopOpt {
         return NONE;
     }
 
-    // The type of the first access of body `u` through address `a`.
     const fn car_ty(self: &Self, b: &Body, u: u32, a: Value) u8 {
         let ub = b.blocks[u as usize];
         for i in ub.start..ub.start + ub.len - 1 {
@@ -17007,20 +15273,16 @@ extend LoopOpt {
         return T_NONE;
     }
 
-    // A carried accumulator's slot address and element type, from its address `a` in body `u`.
     const fn car_at(self: &Self, b: &Body, u: u32, a: Value) (Value, u8) {
         return (b.insts[a as usize].a, self.car_ty(b, u, a));
     }
 
-    // The argument of call reduction update `i` (`call_red`, or the operand of the sum of `ieee_red`'s)
-    // that is not its accumulator.
     const fn call_other(self: &Self, b: &Body, i: u32) Value {
         let t = b.insts[i as usize];
         if t.op == O_SELECT && is_op(b, t.b, O_FADD) {
             let q = b.insts[t.b as usize];
             return ast::pick(self.vred.contains(&q.a), q.b, q.a);
         }
-        // `num_red`'s: the value its first select takes.
         if t.op == O_SELECT {
             return t.b;
         }
@@ -17032,10 +15294,6 @@ extend LoopOpt {
         };
     }
 
-    // For header parameter `pv` of body `u` whose back edge passes select `a`: the update the select takes on
-    // one side, `pv` on the other, when that update is an integer or reassociated float reduction's
-    // operation (`vplan`) of `pv` and another value that only the select reads, on a condition of the body;
-    // VNONE when not. `s = if c { s + x } else { s }` sums `x` where `c` holds: `s + select(c, x, 0)`.
     fn cond_red(self: &mut Self, b: &Body, ptr: u32, fmath: u8, u: u32, pv: Value, a: u32) Value {
         let s = b.insts[a as usize];
         let w = ast::pick(s.b == pv, s.c, s.b);
@@ -17059,9 +15317,6 @@ extend LoopOpt {
         return w;
     }
 
-    // For header parameter `pv` (the `k`th of loop body `u`'s header, preheader `p`) whose back edge passes
-    // select `a`: O_OR for `pv ? pv : x`, O_AND for `pv ? x : pv`, when `pv` is a flag that starts at 0 or 1
-    // and `x` a comparison of the body, which only the select reads besides; 0 when not.
     fn bool_red(self: &mut Self, b: &Body, ptr: u32, p: u32, u: u32, k: u32, pv: Value, a: u32) u8 {
         let s = b.insts[a as usize];
         let x = ast::pick(s.b == pv, s.c, s.b);
@@ -17083,9 +15338,6 @@ extend LoopOpt {
         return ast::pick(s.b == pv, O_OR, O_AND);
     }
 
-    // Whether header parameter `pv` of body `u` whose back edge passes select `a` is a last-match carried
-    // select (`if c { acc = x }`): unsigned counting-up loop without early exit, `pv` read by `a` alone,
-    // `a` selecting between `pv` and `x` on an in-body mask `c`. Recorded in `vlmp`/`vlma`/`vlminv`.
     fn last_match(self: &mut Self, b: &Body, ptr: u32, u: u32, pv: Value, a: u32) bool {
         let s = b.insts[a as usize];
         let ty = s.ty;
@@ -17107,7 +15359,6 @@ extend LoopOpt {
         return true;
     }
 
-    // The prefix scan index of update instruction `a` (`vpsa`).
     const fn pscan_of(self: &Self, a: u32) u32 {
         for ps in 0..self.vpsa.len() {
             if self.vpsa[ps] == a {
@@ -17117,7 +15368,6 @@ extend LoopOpt {
         return NONE;
     }
 
-    // The prefix scan index of header parameter `pv` (`vpsp`).
     const fn pscan_param(self: &Self, pv: Value) u32 {
         for ps in 0..self.vpsp.len() {
             if self.vpsp[ps] == pv {
@@ -17127,7 +15377,6 @@ extend LoopOpt {
         return NONE;
     }
 
-    // Whether `VK_RCMP` instruction `i` belongs to a reduction (`vred`) rather than a prefix scan.
     const fn is_red_rcmp(self: &Self, b: &Body, i: u32) bool {
         for r in 0..self.vred.len() {
             if self.vcw[r] == i {
@@ -17141,8 +15390,6 @@ extend LoopOpt {
         return false;
     }
 
-    // Match integer `select(cmp(x, y), x, y)` at `i` as a canonical `min`/`max`: returns `(rel, s.b, s.c, cmp)`
-    // where `rel` in `{C_SLT, C_ULT, C_SGT, C_UGT}` is the strict condition under which `s.b` wins over `s.c`.
     fn minmax_parts(self: &mut Self, b: &Body, u: u32, i: u32) (u16, Value, Value, u32) {
         let ub = b.blocks[u as usize];
         let s = b.insts[i as usize];
@@ -17179,14 +15426,6 @@ extend LoopOpt {
         return (rel, s.b, s.c, cmp);
     }
 
-    // Whether header parameter `pv` of body `u` whose back edge passes `a` is a Hillis-Steele prefix scan:
-    //   1. Pure associative binary tree: `a = op(... op(pv, u0) ..., uk)` (`O_ADD`/dead-flag `O_ADDO`,
-    //      `O_XOR`, `O_AND`, `O_OR` on integers; `O_FADD` under `FM_ASSOC`).
-    //   2. Pure integer `min`/`max` tree: `a = min(min(u0, pv), u1, ...)` (or `max`).
-    //   3. Constant-step affine integer `min`/`max` tree: `a = min(min(u0, pv +/- c), u1, ...)` where the
-    //      add/sub carries proved `ARITH_NUW` (unsigned) or `ARITH_NSW` (signed) and `c != 0`.
-    // `a` (inclusive scan) may feed any later lane consumers; `pv` (exclusive scan) may also feed later
-    // non-call/non-vop consumers strictly after `a` (guaranteeing independent leaves cannot depend on `pv`).
     fn prefix_scan(self: &mut Self, b: &Body, ptr: u32, fmath: u8, u: u32, pv: Value, a: u32) bool {
         if self.vone || self.vrev || self.vexit {
             return false;
@@ -17410,8 +15649,6 @@ extend LoopOpt {
         return true;
     }
 
-    // Shift `v` up by `d` lanes, filling lanes `0..d` from `id_vec`:
-    // `SIMD_SHUFFLE(id_vec, v, [n - d, n - d + 1, ..., 2 * n - d - 1])` (`PK_ROT` -> `EXT`/`PALIGNR`).
     fn vslide_up(self: &mut Self, b: &mut Body, vt: u8, id_vec: Value, v: Value, d: u32, l: u32) Value {
         let n = lanes(vt);
         let ix = b.pool.len() as u32;
@@ -17425,9 +15662,6 @@ extend LoopOpt {
         return self.vi(b, Inst { op: O_VOP, ty: vt, aux: code, a: ops, b: 2, c: ix }, l);
     }
 
-    // Saturating add (`!sub`) or saturating sub (`sub`) of vector `x` by positive constant `k <= type_max`.
-    // Uses `SIMD_SAT_ADD`/`SIMD_SAT_SUB` when the target computes it in registers (`vsat`), else
-    // `min(x, MAX - k) + k` or `max(x, MIN + k) - k` (exact for all `x` and `0 < k <= MAX`).
     fn vsat_const_shift(self: &mut Self, b: &mut Body, vt: u8, x: Value, k: u64, signed: bool, sub: bool, l: u32) Value {
         let ty = lane_type(vt);
         let eb = type_bytes(ty, 8);
@@ -17453,7 +15687,6 @@ extend LoopOpt {
         return self.vi(b, Inst { op: O_SUB, ty: vt, aux: 0, a: cl, b: kv, c: 0 }, l);
     }
 
-    // Saturating add (`!sub`) or saturating sub (`sub`) of vector `x` by lane-offset ramp `[(j + 1) * step]`.
     fn vsat_ramp_shift(self: &mut Self, b: &mut Body, vt: u8, x: Value, step: u64, signed: bool, sub: bool, l: u32) Value {
         let ty = lane_type(vt);
         let eb = type_bytes(ty, 8);
@@ -17495,7 +15728,6 @@ extend LoopOpt {
         return self.vi(b, Inst { op: O_SUB, ty: vt, aux: 0, a: cl, b: kv, c: 0 }, l);
     }
 
-    // Identity element bits for prefix scan `ps` on scalar lane type `ty`.
     const fn vpscan_id(self: &Self, b: &Body, ps: usize, ty: u8) u64 {
         let rel = self.vpsrel[ps];
         if rel != 0 {
@@ -17507,7 +15739,6 @@ extend LoopOpt {
         return self.identity(b, self.vpsop[ps], ty);
     }
 
-    // Combine two vectors under prefix scan `ps`'s associative operation.
     fn vpscan_combine(self: &mut Self, b: &mut Body, ps: usize, vt: u8, x: Value, y: Value, l: u32) Value {
         let rel = self.vpsrel[ps];
         if rel != 0 {
@@ -17516,11 +15747,6 @@ extend LoopOpt {
         return self.vi(b, Inst { op: self.vpsop[ps], ty: vt, aux: 0, a: x, b: y, c: 0 }, l);
     }
 
-    // Emit one Hillis-Steele vector prefix scan step for scan `ps`, copy `c`: returns `(inclusive_res, exclusive_res, next_carry)`.
-    // Computes `next_carry` by broadcasting the last lane of the carry-independent intra-vector scan `v`
-    // (`O_SPLAT(O_VEXTRACT(v, n - 1))`, which folds via `FOLD_LANE` to a single lane broadcast with no GPR
-    // round-trip) and combining it with the shifted carry. Across interleaved copies (`c > 0`), reassociates
-    // the carry update so the loop-carried critical path is a single step per vector iteration.
     fn vpscan_step(self: &mut Self, b: &mut Body, ps: usize, c: u32, u_vec: Value, carry_vec: Value, l: u32) (
         Value,
         Value,
@@ -17537,7 +15763,6 @@ extend LoopOpt {
         let mut v = u_vec;
         let mut d: u32 = 1;
         while d < n {
-            // Apply affine step BEFORE shifting in the identity so lanes `0..d` stay exact identity.
             let src = if step != 0 {
                 self.vsat_const_shift(b, vt, v, step * d as u64, signed, sub, l)
             } else {
@@ -17600,7 +15825,6 @@ extend LoopOpt {
         return (res, excl, next_carry);
     }
 
-    // The modular-step IV index of update instruction `a` (`vmda`).
     const fn mod_of(self: &Self, a: u32) u32 {
         for m in 0..self.vmda.len() {
             if self.vmda[m] == a {
@@ -17610,7 +15834,6 @@ extend LoopOpt {
         return NONE;
     }
 
-    // The modular-step IV index of header parameter `pv` (`vmdp`).
     const fn mod_param(self: &Self, pv: Value) u32 {
         for m in 0..self.vmdp.len() {
             if self.vmdp[m] == pv {
@@ -17620,9 +15843,6 @@ extend LoopOpt {
         return NONE;
     }
 
-    // Whether header parameter `pv` of body `u` whose back edge passes select `a` is a modular-step IV:
-    // `rem = (rem == u - 1) ? 0 : rem + 1` or `rem = (rem + 1 == u) ? 0 : rem + 1` with loop-invariant `u`
-    // and integer type `T_I32`/`T_I64`. Recorded in `vmdp`/`vmda`/`vmdu`.
     fn mod_iv(self: &mut Self, b: &Body, ptr: u32, u: u32, pv: Value, a: u32) bool {
         let s = b.insts[a as usize];
         let ty = s.ty;
@@ -17683,20 +15903,16 @@ extend LoopOpt {
         return true;
     }
 
-    // The comparison flag reduction update `i` (`bool_red`) takes.
     const fn bool_other(self: &Self, b: &Body, i: u32) Value {
         let t = b.insts[i as usize];
         return ast::pick(t.b == t.a, t.c, t.b);
     }
 
-    // The operand of conditional reduction update `i` (`cond_red`) that is not its accumulator.
     fn cond_other(self: &Self, b: &Body, i: u32) Value {
         let w = b.insts[self.vcw[self.red_of(i) as usize] as usize];
         return ast::pick(w.a == self.vred[self.red_of(i) as usize], w.b, w.a);
     }
 
-    // The operation of reduction `r`: its update's, or for a conditional one (`cond_red`) the update's the
-    // select takes; an integer difference's lanes, which hold the sums taken away less, add.
     const fn red_op(self: &Self, b: &Body, r: u32) u8 {
         if self.vbo[r as usize] != 0 {
             return self.vbo[r as usize];
@@ -17706,11 +15922,6 @@ extend LoopOpt {
         return ast::pick(op == O_SUB, O_ADD, op);
     }
 
-    // Whether header parameter `pv`, whose next value is select `a`, is one of a pair (`vam`, `vak`,
-    // `vapr`, recorded here): a value that takes `x` where `x REL value` (strict; of floats an ordered
-    // comparison, which a NaN fails) and an index that takes the counter (of its type) on the same
-    // condition, each read by its select alone (the value by the comparison too), the comparison by the two
-    // selects. Of a loop counting up through its header without an early exit.
     fn arg_pair(self: &mut Self, b: &Body, ptr: u32, p: u32, u: u32, hb: Block, e: u32, pv: Value, a: u32) bool {
         let s = b.insts[a as usize];
         if self.vrev || self.vexit || !self.in_body(b, u, s.a) {
@@ -17774,8 +15985,6 @@ extend LoopOpt {
         ) {
             return false;
         }
-        // Last-wins (`<=`/`>=`) ties keep the highest index; sound when `init_k <= init_i` so an untouched
-        // lane's initial index never outranks an updated lane.
         if non_strict {
             let tp = term(b, p);
             if tp.op != O_JMP {
@@ -17807,10 +16016,6 @@ extend LoopOpt {
         return true;
     }
 
-    // At the vector loop's exit (its parameters from `xps`, `nv` copies a reduction), the result for `pv`,
-    // one of a pair (`arg_pair`): of every lane of every copy, the value its relation prefers, of equal
-    // values the one with the lowest index, the first iteration's (each lane keeps its first). Both results
-    // once per pair (`vares`).
     fn arg_exit(self: &mut Self, b: &mut Body, pv: Value, xps: u32, nv: u32, l: u32) Value {
         let mut y: usize = 0;
         while self.vam[y] != pv && self.vak[y] != pv {
@@ -17909,12 +16114,6 @@ extend LoopOpt {
         return 0;
     }
 
-    // ---- Rotation ----
-
-    // The block loop `h` (its blocks in `lblocks`) runs its body from, and whether the header's edge is
-    // the only edge into that block, when the loop rotates: the header holds at most `max` duplicable
-    // instructions and ends in a branch whose one side enters that block and whose other side leaves the
-    // loop. (NONE, false) when not.
     fn rotatable(self: &mut Self, b: &Body, h: u32, max: u32, no_call: bool) (u32, bool) {
         let hb = b.blocks[h as usize];
         let t = term(b, h);
@@ -17936,8 +16135,6 @@ extend LoopOpt {
         if body == h {
             return (NONE, false);
         }
-        // Whether the header's edge is the only one into the body: of the blocks that may have one
-        // (`close_preds`), of every block for a body after the index.
         let mut n: u32 = 0;
         if body < self.xnb {
             self.close_preds(body, b.blocks.len());
@@ -17962,14 +16159,8 @@ extend LoopOpt {
         return (body, n == 1);
     }
 
-    // Rotate loop `h` (closed: its values leave through edges) whose body starts at block `body` (`single`:
-    // whether `h -> body` is the only edge into `body`): the body (or a 1-jump entry block before `body`
-    // when `!single` and the body uses header values) takes the header's values it uses as new parameters,
-    // the header passes them, and a copy of the header that passes its own copies of them takes every back
-    // edge of the loop.
     fn rotate_loop(self: &mut Self, b: &mut Body, h: u32, body: u32, single: bool) {
         let hb = b.blocks[h as usize];
-        // The header's values the other loop blocks use, in first-use order.
         self.hvals.truncate(0);
         fill(&mut self.hp, hb.param_len as usize, NONE);
         fill(&mut self.hi, hb.len as usize, NONE);
@@ -17995,7 +16186,6 @@ extend LoopOpt {
         if self.hvals.len() != 0 {
             let bb = b.blocks[body as usize];
             if single {
-                // The body's parameters: its own, then the header's values.
                 self.bold = bb.param_start;
                 self.blen = bb.param_len;
                 self.bnew = b.params.len() as u32;
@@ -18014,9 +16204,6 @@ extend LoopOpt {
                     self.powner.push(body);
                 }
             } else {
-                // `body` has other predecessors inside the loop (e.g. an inner loop header): insert a
-                // dominating entry block carrying `body`'s original arguments plus `hvals` and jumping
-                // to `body`.
                 let eb = b.blocks.len() as u32;
                 let eps = b.params.len() as u32;
                 for q in 0..bb.param_len as u32 {
@@ -18054,7 +16241,6 @@ extend LoopOpt {
                 self.bnew = eps + bb.param_len as u32;
                 self.ebody = eb;
             }
-            // The other loop blocks read them.
             for j in 0..self.lblocks.len() {
                 let k = self.lblocks[j];
                 if k == h {
@@ -18067,7 +16253,6 @@ extend LoopOpt {
                 }
             }
         }
-        // The header's copy: its parameters, instructions and branch, the copy's values.
         let copy = b.blocks.len() as u32;
         self.cps = b.params.len() as u32;
         self.cis = b.insts.len() as u32;
@@ -18098,13 +16283,10 @@ extend LoopOpt {
         }
         self.inl.push(false);
         self.proxy.push(self.proxy[h as usize]);
-        // The header passes its own values into the body.
         let ht = b.insts[(hb.start + hb.len - 1) as usize];
         let nt = self.header_copy(b, ht, h, body, false);
         b.insts[(hb.start + hb.len - 1) as usize] = nt;
-        // `body` becomes the rotated loop's header: carry header loop flags across rotation.
         b.blocks.index_mut(body as usize).flags |= hb.flags & (BLOCK_NOVEC | BLOCK_EPI | BLOCK_TILED);
-        // Every back edge of the loop enters the copy.
         for j in 0..self.lblocks.len() {
             let k = self.lblocks[j];
             if k == h {
@@ -18119,7 +16301,6 @@ extend LoopOpt {
         }
     }
 
-    // Whether `v` is a parameter, instruction or flag of header `h`.
     const fn of_header(self: &Self, b: &Body, h: u32, v: Value) bool {
         let hb = b.blocks[h as usize];
         if v == VNONE {
@@ -18133,7 +16314,6 @@ extend LoopOpt {
         return i >= hb.start && i < hb.start + hb.len;
     }
 
-    // The index of header `h`'s value `v` in `hvals` (NONE: none).
     const fn hix(self: &Self, b: &Body, h: u32, v: Value) u32 {
         let hb = b.blocks[h as usize];
         if (v & VPARAM) != 0 {
@@ -18156,8 +16336,6 @@ extend LoopOpt {
         }
     }
 
-    // `v` as the loop's blocks past header `h` read it after rotation: a body parameter's new number, a
-    // header value's body parameter.
     const fn rn(self: &Self, b: &Body, h: u32, v: Value) Value {
         if v == VNONE {
             return v;
@@ -18174,7 +16352,6 @@ extend LoopOpt {
         return v;
     }
 
-    // `v` of header `h` in the header's copy (`cps`, `cis`); any other as it is.
     const fn hc(self: &Self, b: &Body, h: u32, v: Value) Value {
         if !self.of_header(b, h, v) {
             return v;
@@ -18186,9 +16363,6 @@ extend LoopOpt {
         return self.cis + (v & ~VFLAG) - hb.start | v & VFLAG;
     }
 
-    // Rewrite instruction `t0`'s operands, value lists, and edges under `mode`:
-    // 0: `rn(b, p0, v)`, 1: `landed(v, p0)`, 2: `cv(v)` (unroll/peel `p0 -> p1`),
-    // 3: land edges (`p0 -> p1`) only, 4: header copy (`hc` + `header_edge` copy), 5: header edges only.
     const fn rw_val(self: &Self, b: &Body, mode: u8, p0: u32, v: Value) Value {
         if mode == 0 {
             return self.rn(b, p0, v);
@@ -18293,14 +16467,10 @@ extend LoopOpt {
         return t;
     }
 
-    // Instruction `t0` of a loop block past header `h`, its values `rn`'s: operands, value lists and
-    // edges' arguments, the lists and edges new when one changes.
     fn renamed(self: &mut Self, b: &mut Body, t0: Inst, h: u32) Inst {
         return self.rw_inst(b, t0, 0, h, 0);
     }
 
-    // Instruction `t0` of header `h` for its copy (`copy`: its values the copy's) or for the header itself;
-    // a branch's edge into `body` adds the header values the body takes (`hvals`), in the copy the copy's.
     fn header_copy(self: &mut Self, b: &mut Body, t0: Inst, h: u32, body: u32, copy: bool) Inst {
         return self.rw_inst(b, t0, ast::pick(copy, 4u8, 5u8), h, body);
     }
@@ -18327,8 +16497,6 @@ extend LoopOpt {
         return b.edge(ast::pick(tg == body, self.ebody, tg), &self.args);
     }
 
-    // Back-edge count of single-entry natural loop `h` when it qualifies for rotation, else 0; sets `inl`
-    // and `lblocks` to its blocks (`lbs[lb_at[h] >> 32..lb_at[h] as u32]`) and `latch` to its last latch.
     fn rotate_shape(self: &mut Self, b: &Body, lb_at: []u64, lbs: []u32, dpre: []u32, dpost: []u32, h: u32) u32 {
         self.reset_inl(b.blocks.len());
         if h as usize >= dpre.len() {
@@ -18460,9 +16628,6 @@ extend LoopOpt {
         let _ = self.vi(b, Inst { op: O_BR, ty: T_NONE, aux: orig_t.aux, a: cond, b: eb, c: ec }, orig_loc);
     }
 
-    // The instruction count of innermost loop `h` when it qualifies, else 0; sets `inl` and `lblocks` to
-    // its blocks (`lbs[lb_at[h] >> 32..lb_at[h] as u32]`) and `latch` to the block of its one back edge.
-    // `lbs` covers the blocks before the first transform; the blocks after them are in no loop.
     fn shape(self: &mut Self, b: &Body, lb_at: []u64, lbs: []u32, h: u32) u32 {
         self.reset_inl(b.blocks.len());
         let mut size: u32 = 0;
@@ -18494,12 +16659,6 @@ extend LoopOpt {
         return ast::pick(backs == 1, size, 0);
     }
 
-    // Make the loop's values leave it through edges only: the values the blocks outside it use (`lout`)
-    // become parameters of a landing block per exit target that dominates such a use (`dpre`, `dpost`:
-    // the dominator tree's numbers, by `proxy`), which that target's edges from the loop enter instead
-    // and which jumps on to it; the uses take the parameters of the landing block of the target that
-    // dominates them. False, the body unchanged, when a use has no such target, or its target has an edge
-    // from outside the loop. `h`: the loop's header.
     fn close(self: &mut Self, b: &mut Body, h: u32, dpre: []u32, dpost: []u32) bool {
         if !self.close_plan(b, h, dpre, dpost) {
             return false;
@@ -18508,11 +16667,9 @@ extend LoopOpt {
         return true;
     }
 
-    // `close`'s tests, the body unchanged: `lout`, `tgts`, `tgt_of` and `tused` for `close_apply`.
     fn close_plan(self: &mut Self, b: &Body, h: u32, dpre: []u32, dpost: []u32) bool {
         let nb = b.blocks.len();
         self.lout.truncate(0);
-        // The tables back to NONE and false where the last plan set them, as long as the body.
         for q in 0..self.tblk.len() {
             let k = self.tblk[q] as usize;
             if k < self.tgt_of.len() {
@@ -18553,7 +16710,6 @@ extend LoopOpt {
         if self.lout.len() == 0 {
             return true;
         }
-        // The exit targets.
         self.tgts.truncate(0);
         for j in 0..self.lblocks.len() {
             b.succ_edges(term(b, self.lblocks[j]), &mut self.edges);
@@ -18564,7 +16720,6 @@ extend LoopOpt {
                 }
             }
         }
-        // Each using block's target: the exit target that dominates it, which only the loop enters.
         fill(&mut self.tmask, self.tgts.len(), 0);
         for j in 0..self.tblk.len() {
             let k = self.tblk[j] as usize;
@@ -18585,10 +16740,6 @@ extend LoopOpt {
             self.tused[t as usize] = true;
             self.tmask[tq] |= self.bmask[j];
         }
-        // The targets' edges from outside the loop: of the blocks `close_index` found with one, and of what
-        // `xdone` holds of their loops (a transform makes an edge into a block only where its loop and
-        // preheader had one), and of the blocks the candidates no transform changed made, and the loop at
-        // hand; else of every block.
         let mut fast = h < self.xnb && h as usize < dpre.len();
         for q in 0..self.tgts.len() {
             fast = fast && (!self.tused[self.tgts[q] as usize] || self.tgts[q] < self.xnb);
@@ -18616,8 +16767,6 @@ extend LoopOpt {
         return true;
     }
 
-    // Whether a block outside the loop at hand has an edge into block `t`, one before the transforms
-    // (`close_plan`; `nb` blocks).
     fn close_entered(self: &mut Self, b: &Body, t: u32, nb: usize) bool {
         self.close_preds(t, nb);
         for q in 0..self.xscan.len() {
@@ -18635,10 +16784,6 @@ extend LoopOpt {
         return false;
     }
 
-    // The blocks that may have an edge into block `t`, one before the transforms (`nb` blocks), into
-    // `xscan` in order (a block more than once): the ones `close_index` found with one, what `xdone`
-    // holds of their loops (a transform makes an edge into a block only where its loop and preheader had
-    // one), the blocks the candidates no transform changed made, and the loop at hand.
     fn close_preds(self: &mut Self, t: u32, nb: usize) {
         self.xscan.truncate(0);
         self.xstamp += 1;
@@ -18646,7 +16791,6 @@ extend LoopOpt {
             let k = self.ps[q as usize];
             self.xscan.push(k);
             let mut e = self.xof[k as usize];
-            // Each step moves to a strictly smaller `xdone` index (`xchain[e] < e`).
             while e != NONE && self.xseen[e as usize] != self.xstamp {
                 self.xseen[e as usize] = self.xstamp;
                 self.close_took(e);
@@ -18662,12 +16806,7 @@ extend LoopOpt {
         self.xscan.sort();
     }
 
-    // `close_plan`'s reads of block `k` (`hpre`, `hpost`: the header's dominator numbers): the loop's
-    // values it reads join `lout`, and it joins `tblk`. False when they pass MAX_OUT.
     fn close_reads(self: &mut Self, b: &Body, k: usize, hpre: u32, hpost: u32, dpre: []u32, dpost: []u32) bool {
-        // A value of the loop has its uses where its definition dominates them: in the blocks the
-        // header dominates, or in one the entry does not reach (no dominator numbers, by `proxy`); a
-        // block of a transform's with no numbers is read too.
         let x = self.proxy[k] as usize;
         if self.inl[k] || x < dpre.len() && !(hpre <= dpre[x] && dpost[x] <= hpost) && (x == 0 || dpre[x] != 0 || dpost[x] != 0) {
             return true;
@@ -18704,14 +16843,10 @@ extend LoopOpt {
         return true;
     }
 
-    // `close`'s changes, after `close_plan` held.
     fn close_apply(self: &mut Self, b: &mut Body) {
         if self.lout.len() == 0 {
             return;
         }
-        // A landing block per target in use: the target's parameters, then the values in `tmask` that leave
-        // through it; it jumps on. Only the values read under `tg` land at `tg`, so an exit from another
-        // loop block never passes a value that does not dominate it.
         self.lbase.truncate(0);
         for q in 0..self.tgts.len() {
             let tg = self.tgts[q];
@@ -18765,7 +16900,6 @@ extend LoopOpt {
                 b.insts[i as usize] = t;
             }
         }
-        // The uses outside the loop take their landing block's parameters.
         for j in 0..self.tblk.len() {
             let k = self.tblk[j] as usize;
             let mut base = NONE;
@@ -18785,20 +16919,6 @@ extend LoopOpt {
         }
     }
 
-    // Whether loop `h` (preheader `p`, latch `u`) has bounds checks a guard before it proves: branches
-    // into a cold block on `x <u len` (or `len >u x`) with `len` defined outside the loop, `x` the header
-    // parameter `i` that the header's exit test keeps below `n` (`i <u n`, or `i <s n` with `i` starting at
-    // a constant of at least 0 and stepping by 1), or `i << s + c` (a shift or a product by `2^s`, plus or
-    // or-ed with a constant `c`, below `2^s` for an `or`, or plus a value `c` defined outside the loop: a
-    // row's start), `n` defined outside the loop. A check of `i` holds wherever `n <= len` does; one of
-    // `i << s + c` wherever `n <= bound(len)`, with `bound(len)` `((len - c - 1) >> s) + 1` when `len > c`,
-    // else 0: then `(n - 1) << s + c` stays below `len` and wraps nowhere. The exit test may also keep
-    // `i + k` below or at most `n`, or `i` below two bounds (`offset_head`), and a check may be a range's
-    // (`range_check`, `group_check`). A check of `i - c` from a start of at least `c` holds wherever `n <=
-    // len + c` (`counted_from`, `counted_from_value`), one of `i * w + c` wherever `(n - 1) * w + c <u len`
-    // without a wrap (`scaled`). Sets `fixes`, `fside` and the guard's `gx` (the `n`s), `gy` (the
-    // `len`s, VNONE for `offset_head`'s wrap test), `gsh`, `goff` and `gbase`, one comparison per `n`,
-    // `len`, shift and base. The loop with the checks a guard keeps (`BLOCK_NOVEC`) has none.
     fn checks(self: &mut Self, b: &Body, ptr: u32, h: u32, p: u32, u: u32) bool {
         self.fixes.truncate(0);
         self.fside.truncate(0);
@@ -18821,9 +16941,6 @@ extend LoopOpt {
         if (b.blocks[h as usize].flags & BLOCK_NOVEC) != 0 {
             return false;
         }
-        // The header's exit test: in-loop when `q < n`. A checked `while q + k <= n` header may first
-        // branch on `addo.u(q, k)`'s overflow flag to a cold trap before testing `q + k <= n` in its
-        // non-overflow successor `cmp_b`: the wrap guard `n <= top - d` proves that `addo.u` never wraps.
         let th = term(b, h);
         let mut t = th;
         let mut ovf_head = VNONE;
@@ -18848,8 +16965,6 @@ extend LoopOpt {
         if in_taken == self.inl[b.edge_target(t.c) as usize] {
             return false;
         }
-        // Rotated: the header's branch enters a cold block (a check), the latch's test `q + 1 <u n` the
-        // header (`rotated_test`).
         let (rq, rn) = if ovf_head == VNONE && u != h && (cold(b, b.edge_target(t.b)) || cold(b, b.edge_target(t.c))) {
             self.rotated_test(b, h, u)
         } else {
@@ -18876,7 +16991,6 @@ extend LoopOpt {
             self.fside.push(1u8);
         }
         if step != 0 {
-            // The test's sum wraps nowhere: `n <= max - step` (`version`).
             self.gx.push(ast::pick(self.hn.len() == 1, self.hn[0], VNONE));
             self.gy.push(VNONE);
             self.gsh.push(0);
@@ -18887,15 +17001,11 @@ extend LoopOpt {
             self.gsubv.push(VNONE);
             self.gmul.push(VNONE);
         }
-        // The comparison read as `q < n` on the in-loop side; `q != n` too, by steps of 1 from at most `n`
-        // (`gq`: the guard checks the start).
         let ne = !rot && oq == VNONE && (in_taken && ci.aux == C_NE || !in_taken && ci.aux == C_EQ);
         let hb0 = b.blocks[h as usize];
         let pa = (ci.a & VPARAM) != 0 && (ci.a & ~VPARAM) >= hb0.param_start && (ci.a & ~VPARAM) < hb0.param_start + hb0.param_len as u32;
         let pb = (ci.b & VPARAM) != 0 && (ci.b & ~VPARAM) >= hb0.param_start && (ci.b & ~VPARAM) < hb0.param_start + hb0.param_len as u32;
         self.gq = NONE;
-        // A counter down by 1 while not 0 (`grev`): a comparison's operands (another test, of an offset
-        // head or a rotated loop, has none).
         let cmp = ci.op == O_ICMP;
         let za = cmp && is_const(b, ci.a) && raw_const(b, ci.a) == 0;
         let zb = cmp && is_const(b, ci.b) && raw_const(b, ci.b) == 0;
@@ -18942,7 +17052,6 @@ extend LoopOpt {
             self.gq = qi;
         }
         if cond == C_SLT {
-            // From a constant of at least 0, by 1: no value below 0, none past `n` wraps.
             let qi = (q & ~VPARAM) - hb.param_start;
             let ty = b.params[(q & ~VPARAM) as usize];
             let init = b.edge_arg(term(b, p).a, qi);
@@ -18954,7 +17063,6 @@ extend LoopOpt {
                 return false;
             }
         }
-        // The checks: a branch whose one edge enters a cold block, on `q <u len`.
         for j in 0..self.lblocks.len() {
             let k = self.lblocks[j];
             if (k == h || k == cmp_b) && !rot {
@@ -18967,8 +17075,6 @@ extend LoopOpt {
             let bc = b.insts[bt.a as usize];
             let cold_b = cold(b, b.edge_target(bt.b));
             let cold_c = cold(b, b.edge_target(bt.c));
-            // A condition from before the loop (an outer index's check): the guard requires the value that
-            // does not fail.
             if cold_b != cold_c && !self.defined_in(bt.a) && b.type_of(bt.a) == T_I8 && self.ginv.len() < MAX_CHECKS {
                 self.fixes.push(k);
                 self.fside.push(ast::pick(cold_c, 0u8, 1u8));
@@ -18976,8 +17082,6 @@ extend LoopOpt {
                 self.ginh.push(cold_c);
                 continue;
             }
-            // Both bounds of a range at once, holding on the taken edge (`range_check`), or one of the two
-            // branches that check them into one failure block (`group_check`).
             let (rsh, roff, rlen) = if self.grev || cold_b == cold_c {
                 (0xFFu8, 0u64, VNONE)
             } else if bc.op == O_AND && cold_c {
@@ -18990,11 +17094,8 @@ extend LoopOpt {
             if bc.op != O_ICMP && rsh == 0xFF || cold_b == cold_c {
                 continue;
             }
-            // `x <u len` holds on the edge that does not fail, `x` of `q` (counting down, `x` is `q - 1`).
             let (mut sa, mut oa, mut ba) = self.affine(b, ptr, bc.a, q);
             let (mut sb, mut ob, mut bb) = self.affine(b, ptr, bc.b, q);
-            // `q - k` of a counter from at least `k` by steps of 1 (`counted_from`): below `len` wherever
-            // `n <= len + k`.
             let up_from = rsh == 0xFF && !self.grev && cond == C_ULT && self.hn.len() == 0;
             let mut ka = ast::pick(up_from && sa == 0xFF, self.counted_from(b, h, p, u, bc.a, q), 0u64);
             let mut kb = ast::pick(up_from && sb == 0xFF, self.counted_from(b, h, p, u, bc.b, q), 0u64);
@@ -19004,7 +17105,6 @@ extend LoopOpt {
             if kb != 0 {
                 sb = 0;
             }
-            // `q - c` with `c` from before the loop: below `len` wherever `c <= start` and `n <= len + c`.
             let va = ast::pick(up_from && sa == 0xFF, self.counted_from_value(b, h, u, bc.a, q), VNONE);
             let vb = ast::pick(up_from && sb == 0xFF, self.counted_from_value(b, h, u, bc.b, q), VNONE);
             if va != VNONE {
@@ -19013,7 +17113,6 @@ extend LoopOpt {
             if vb != VNONE {
                 sb = 0;
             }
-            // `(q << s + c) - k` with `c` from before the loop is `q << s + (c - k)`, wrapping or not.
             if rsh == 0xFF && sa == 0xFF {
                 let (s2, k2, b2) = self.base_less(b, ptr, bc.a, q);
                 if s2 != 0xFF {
@@ -19030,8 +17129,6 @@ extend LoopOpt {
                     bb = b2;
                 }
             }
-            // `q * w + c` with `w` and `c` from before the loop (`scaled`): below `len` wherever `(n - 1) * w + c`
-            // is and wraps nowhere, as every smaller `q`'s.
             let plain_up = rsh == 0xFF && !self.grev && self.hn.len() == 0;
             let (ma, ca, ka2) = if plain_up && sa == 0xFF {
                 self.scaled(b, ptr, bc.a, q)
@@ -19058,7 +17155,6 @@ extend LoopOpt {
                 sa = ast::pick(self.down_of(b, bc.a, q), 0u8, 0xFFu8);
                 sb = ast::pick(self.down_of(b, bc.b, q), 0u8, 0xFFu8);
             } else if cond == C_ULT {
-                // `(n - 1) - q` below `len` wherever `q` is: at most `n - 1`, as `q` itself is.
                 if sa == 0xFF && self.mirrored(b, bc.a, q, n) {
                     sa = 0;
                 }
@@ -19068,9 +17164,6 @@ extend LoopOpt {
             }
             let ok = rsh != 0xFF || sa != 0xFF && (bc.aux == C_ULT && cold_c || bc.aux == C_UGE && cold_b) || sb != 0xFF && (bc.aux == C_UGT && cold_c || bc.aux == C_ULE && cold_b);
             if !ok {
-                // An index its form keeps at most a bound from before the loop (`capped`): a strict `<u`
-                // check holds wherever that bound is below `len`, and a non-strict `<=u` slice-end check
-                // holds wherever that bound is at most `len`.
                 let xa = bc.aux == C_ULT && cold_c || bc.aux == C_UGE && cold_b;
                 let xb = bc.aux == C_UGT && cold_c || bc.aux == C_ULE && cold_b;
                 let ea = bc.aux == C_ULE && cold_c || bc.aux == C_UGT && cold_b;
@@ -19119,7 +17212,6 @@ extend LoopOpt {
             let ksub = ast::pick(rsh != 0xFF, 0u64, ast::pick(on_a, ka, kb));
             let vsub = ast::pick(rsh != 0xFF, VNONE, ast::pick(on_a, va, vb));
             let wmul = ast::pick(rsh != 0xFF, VNONE, ast::pick(on_a, ma, mb));
-            // The length of the index's width: `q`'s, or an extension's of it (`affine`).
             let it = if rsh != 0xFF || self.grev {
                 b.type_of(ast::pick(self.grev, q, n))
             } else {
@@ -19128,9 +17220,6 @@ extend LoopOpt {
             if len == VNONE || self.defined_in(len) || b.type_of(len) != it {
                 continue;
             }
-            // Under a test of `q + hoff` (`offset_head`): the test's bound that is `len`, else the least of its
-            // bounds (VNONE, `version`), and `x = (q + hoff) + (off - hoff)`, below `len` where `n <= len - (off
-            // - hoff)`; with `off <= hoff`, `x < q + hoff < n <= len`.
             let mut gn = n;
             let mut goff = off;
             if self.hn.len() != 0 {
@@ -19149,15 +17238,9 @@ extend LoopOpt {
                     0u64
                 };
             }
-            // A counter stepping by a power of 2 `k` from a multiple of `k`, its test `q + hoff <u n` against
-            // a bound that is one (`hoff` from `offset_head`, or from the bound `opt`'s `offset_test` made:
-            // `offset_bound`; else 0): `q + hoff` is at most `n - 1 - s`, `s` the distance from `hoff + 1` up
-            // to a multiple of `k` (`k - 1` for `q <u n`: the last value is `n - k`). So `q + c <u len` holds
-            // wherever the guard's bound is at most `len - (c - s)`, `c` the offset it checks (`gred`).
             let mut red: u64 = 0;
             if sh == 0 && base == VNONE && ksub == 0 && vsub == VNONE && wmul == VNONE && goff != 0 && gn != VNONE && !self.grev {
                 let qi = (q & ~VPARAM) - b.blocks[h as usize].param_start;
-                // `offset_head` gave the step of its counter.
                 let k = if step != 0 {
                     step
                 } else {
@@ -19173,8 +17256,6 @@ extend LoopOpt {
                     red = goff.min((k - (hoff % k + 1) % k) % k);
                 }
             }
-            // One comparison per bound, length and shift: the largest offset's, which implies the others.
-            // The least subtraction's, which implies the others of its length.
             let mut at = self.gx.len();
             for g in 0..self.gx.len() {
                 if self.gx[g] == gn && self.gy[g] == len && self.gsh[g] == sh && self.gbase[g] == base && ast::pick(
@@ -19191,11 +17272,6 @@ extend LoopOpt {
             if rsh != 0xFF || sh != 0 || ast::pick(on_a, fa, fb) == 0xFF || base != VNONE && off != 0 || ksub != 0 || vsub != VNONE || wmul != VNONE {
                 self.gplain = false;
             }
-            // `clip` enters the loop with the checks at the counter's start where that is past its bound:
-            // `q + c` fails there only where the sum does not wrap (with `c` past `len`, it may be below
-            // `len` again). It does not from 0 or, for a constant `c`, from a constant `s` with `s + c`
-            // in the index's width, or under the header's test `q <u n` of a constant `n` with
-            // `(n - 1) + c` in it.
             if base != VNONE || off != 0 {
                 let init = b.edge_arg(term(b, p).a, (q & ~VPARAM) - b.blocks[h as usize].param_start);
                 let top = mask_of(type_bits(it, ptr));
@@ -19214,7 +17290,6 @@ extend LoopOpt {
                 }
             }
             if vsub != VNONE && at == self.gx.len() {
-                // The start test `c <= q0`, a comparison as it is.
                 let qi = (q & ~VPARAM) - b.blocks[h as usize].param_start;
                 self.gx.push(vsub);
                 self.gy.push(b.edge_arg(term(b, p).a, qi));
@@ -19240,7 +17315,6 @@ extend LoopOpt {
                 self.gsubv.push(vsub);
                 self.gmul.push(wmul);
             } else if goff > self.goff[at] {
-                // The guard keeps the largest offset less its reduction of each.
                 let eff = (self.goff[at] - self.gred[at]).max(goff - red);
                 self.goff[at] = goff;
                 self.gred[at] = goff - eff;
@@ -19259,10 +17333,6 @@ extend LoopOpt {
         return self.fixes.len() != 0 && !self.guarded(b, p);
     }
 
-    // The `and` `t` of `x <=u len` and `len - x >=u w` (a range's two bounds, `s[x..x + w]`), `w` a nonzero
-    // constant and `x` as `q << s + c` (`affine`): the check `x + (w - 1) <u len` that `checks` guards, as
-    // (s, c + w - 1, len); (0xFF, 0, VNONE) when not of that form. Where the guard holds, `x + w - 1` stays
-    // below `len` without wrapping, so both bounds hold.
     fn range_check(self: &Self, b: &Body, ptr: u32, t: Inst, q: Value) (u8, u64, Value) {
         for side in 0..2u32 {
             let (x, y) = if side == 0 {
@@ -19306,8 +17376,6 @@ extend LoopOpt {
         return (0xFFu8, 0u64, VNONE);
     }
 
-    // Whether `x` is `(n - 1) - q`, the index from the end of a loop that keeps `q` below `n` (`checks`): it
-    // wraps nowhere and stays at most `n - 1`.
     const fn mirrored(self: &Self, b: &Body, x: Value, q: Value, n: Value) bool {
         if x == VNONE || (x & (VPARAM | VFLAG)) != 0 || !self.defined_in(x) {
             return false;
@@ -19320,11 +17388,6 @@ extend LoopOpt {
         return c.op == O_SUB && c.a == n && is_const(b, c.b) && raw_const(b, c.b) == 1;
     }
 
-    // Branch `bt` on a comparison (failing on its taken edge when `cold_b`) as one of the two branches of a
-    // vector access's bounds check: `len - x >=u w` where it does not fail (`room_test`), or `x <=u len`
-    // where its other edge enters a block that ends in that test of the same `x` and `len`. Both hold where
-    // `x + (w - 1) <u len` does: (s, c + w - 1, len) as `range_check` gives it; (0xFF, 0, VNONE) when not
-    // of that form.
     fn group_check(self: &Self, b: &Body, ptr: u32, bt: Inst, cold_b: bool, q: Value) (u8, u64, Value) {
         let bc = b.insts[bt.a as usize];
         let (sh0, off0, l0, _) = self.room_test(b, ptr, bc, cold_b, q);
@@ -19359,9 +17422,6 @@ extend LoopOpt {
         return (0xFFu8, 0u64, VNONE);
     }
 
-    // Comparison `t` (failing when true if `fails_true`) as `len - x >=u w` where it does not fail, `w` a
-    // nonzero constant and `x` as `q << s + c` (`affine`): (s, c + w - 1, len, x); (0xFF, 0, VNONE, VNONE)
-    // when not of that form.
     fn room_test(self: &Self, b: &Body, ptr: u32, t: Inst, fails_true: bool, q: Value) (u8, u64, Value, Value) {
         let r = if fails_true {
             opposite(t.aux)
@@ -19391,15 +17451,6 @@ extend LoopOpt {
         return (sh, off + w - 1, s.a, s.b);
     }
 
-    // Header `h`'s exit test `c` (preheader `p`, latch `u`; in the loop on its true side when `in_taken`) as
-    // `q + k <u n` or `q + k <=u n`, `q` a header parameter, `k` a constant, `n` from outside the loop: one
-    // comparison of `q + k` with `k` nonzero, or a conjunction of two of one value (`and` on the true side,
-    // `or` of their opposites on the false one). Sets `hn` (the `n`s) and `hoff` (`k`, or `k - 1` for
-    // `<=`: `q + hoff <u n` for each `n` in the loop) and gives `q` and the step to guard (`n <= max -
-    // step`), 0 for `q` itself; VNONE when not of that form. A sum `q + k` of `k > 0` wraps nowhere when `q`
-    // starts at a constant `s` with `s + k <= max` and steps by a constant `d`, and `n <= max - d`: each
-    // iteration's `q + k` is at most `n`, so the next is at most `n + d`. Then `q + hoff < n` holds in the
-    // loop without wrapping.
     fn offset_head(
         self: &mut Self,
         b: &Body,
@@ -19433,7 +17484,6 @@ extend LoopOpt {
                 return (VNONE, 0u64);
             }
             let t = b.insts[v as usize];
-            // The relation that holds in the loop.
             let r = if in_taken {
                 t.aux
             } else {
@@ -19457,9 +17507,6 @@ extend LoopOpt {
         }
         let hb = b.blocks[h as usize];
         let is_hparam = |v: Value| (v & VPARAM) != 0 && v != VNONE && (v & ~VPARAM) >= hb.param_start && (v & ~VPARAM) < hb.param_start + hb.param_len as u32;
-        // `q` alone: `q <u n`, of two bounds only (`checks` reads one). Otherwise a strength-reduced
-        // `q + k`: `sum` is a second header param starting at `q0 + k` and stepping by `d` alongside `q`
-        // (`next_q == sum` with `d == k`, or `next_q == q + d`).
         if is_hparam(sum) {
             if ovf_head != VNONE {
                 self.hn.truncate(0);
@@ -19487,7 +17534,6 @@ extend LoopOpt {
                 return (VNONE, 0u64);
             }
             let s0 = raw_const(b, inits) & top;
-            // `sum` steps by a nonzero constant `d` on every back-edge from `u` to `h`.
             let mut d: u64 = 0;
             b.succ_edges(term(b, u), &mut self.edges);
             for j in 0..self.edges.len() {
@@ -19585,7 +17631,6 @@ extend LoopOpt {
             self.hn.truncate(0);
             return (VNONE, 0u64);
         }
-        // The step: the latch passes `q + d`, `d` a nonzero constant (or `sum` itself when `ovf_head`).
         let mut d: u64 = 0;
         b.succ_edges(term(b, u), &mut self.edges);
         for j in 0..self.edges.len() {
@@ -19629,8 +17674,6 @@ extend LoopOpt {
         return (q, d);
     }
 
-    // `x` as `q << s + c` (`checks`): (s, c, VNONE), or (s, 0, `c`) for `c` a value defined outside the loop;
-    // (0xFF, 0, VNONE) when it is not of that form.
     fn affine(self: &Self, b: &Body, ptr: u32, x: Value, q: Value) (u8, u64, Value) {
         if x == q {
             return (0u8, 0u64, VNONE);
@@ -19639,7 +17682,6 @@ extend LoopOpt {
             return (0xFFu8, 0u64, VNONE);
         }
         let t = b.insts[x as usize];
-        // A narrower counter zero-extended to the length's width: its values (the guard extends `n`).
         if t.op == O_ZEXT && t.a == q {
             return (0u8, 0u64, VNONE);
         }
@@ -19650,7 +17692,6 @@ extend LoopOpt {
             u64::MAX
         };
         if t.op == O_ADD && k == u64::MAX && bits == type_bits(b.type_of(q), ptr) {
-            // Plus a value from outside the loop, either side.
             for side in 0..2u32 {
                 let (y, c) = ast::pick(side == 0, (t.a, t.b), (t.b, t.a));
                 if c == VNONE || !self.inv_expr(b, c, INV_DEPTH) || is_const(b, c) {
@@ -19680,8 +17721,6 @@ extend LoopOpt {
         return (0xFFu8, 0u64, VNONE);
     }
 
-    // Whether every guard `checks` gathered is a plain `x <=u y` already proved by `Body.rels` or
-    // `Body.field_rels`, so the checks in `fixes` can be dropped in place without cloning the loop.
     const fn all_guards_assumed(self: &Self, b: &Body, p: u32) bool {
         if self.grev || self.hn.len() != 0 || self.ginv.len() != 0 || self.cap_len.len() != 0 || self.gx.len() == 0 || self.gcond != C_ULE {
             return false;
@@ -19699,9 +17738,6 @@ extend LoopOpt {
         return true;
     }
 
-    // Whether a branch on the guard `version` would make (`gx`, `gy`, `gcond`) already enters preheader
-    // `p` where the guard fails: the loop is the copy that keeps its checks. Where it holds, the checks
-    // hold too.
     const fn guarded(self: &Self, b: &Body, p: u32) bool {
         for k in 0..b.blocks.len() {
             let t = term(b, k as u32);
@@ -19712,8 +17748,6 @@ extend LoopOpt {
         return false;
     }
 
-    // `(s, k, c)` when `x` is `(q << s + c) - k` (`affine`, `c` from before the loop, `k` a constant from 1):
-    // the counter's `q << s` plus `c - k`, the same value modulo the type's range. `(0xFF, 0, VNONE)` else.
     fn base_less(self: &Self, b: &Body, ptr: u32, x: Value, q: Value) (u8, u64, Value) {
         let none = (0xFFu8, 0u64, VNONE);
         if x == VNONE || (x & (VPARAM | VFLAG)) != 0 || !self.defined_in(x) || b.insts[x as usize].op != O_SUB || !is_const(
@@ -19730,10 +17764,6 @@ extend LoopOpt {
         return (s, k, base);
     }
 
-    // The bound of index `x` of the loop by its form, whatever the values it reads: `(c, k, below)` with
-    // `x <=u c` (`x <u c` where `below`) for `c` from before the loop (`x & c`, `x % c`), or `c` VNONE and
-    // `x <=u k` for a constant `k` below the type's greatest value (`cap_const`: a mask, a remainder, a
-    // shift, a narrow value extended). `(VNONE, u64::MAX, false)` else.
     fn capped(self: &Self, b: &Body, ptr: u32, x: Value) (Value, u64, bool) {
         let none = (VNONE, u64::MAX, false);
         if x == VNONE || (x & (VPARAM | VFLAG)) != 0 || !self.defined_in(x) || is_vec(b.insts[x as usize].ty) || !is_int(
@@ -19742,8 +17772,6 @@ extend LoopOpt {
             return none;
         }
         let t = b.insts[x as usize];
-        // A bound of 2^31 or more (a 32-bit value, a 64-bit one shifted by less than 33) leaves a guard that
-        // only a slice of 2^31 elements or more passes: no copy for it.
         let k = cap_const(b, ptr, x, 6);
         if k < mask_of(type_bits(t.ty, ptr)) && k < 1u64 << 31 {
             return (VNONE, k, false);
@@ -19762,9 +17790,6 @@ extend LoopOpt {
         return none;
     }
 
-    // `(q, n)` when latch `u` of loop `h` branches on `q + 1 <u n` (or its negation) into the header,
-    // its other edge leaving, `q` a header parameter that the back edge steps by 1 and `n` from before the
-    // loop: below `n` in every iteration after the first. `(VNONE, VNONE)` else.
     const fn rotated_test(self: &mut Self, b: &Body, h: u32, u: u32) (Value, Value) {
         let none = (VNONE, VNONE);
         let t = term(b, u);
@@ -19779,7 +17804,6 @@ extend LoopOpt {
         if c.op != O_ICMP || is_vec(b.type_of(c.a)) {
             return none;
         }
-        // `x <u n` on the edge into the header.
         let (x, n) = if c.aux == C_ULT && to_b || c.aux == C_UGE && !to_b {
             (c.a, c.b)
         } else if c.aux == C_UGT && to_b || c.aux == C_ULE && !to_b {
@@ -19801,9 +17825,6 @@ extend LoopOpt {
         return none;
     }
 
-    // Whether `v` is the same in every iteration: defined outside the loop, or a sum or difference of such
-    // values the loop computes (a sum of invariants reassociated in the loop, until a walk moves it out),
-    // at most `d` deep.
     fn inv_expr(self: &Self, b: &Body, v: Value, d: u32) bool {
         if v == VNONE || (v & VFLAG) != 0 {
             return false;
@@ -19822,8 +17843,6 @@ extend LoopOpt {
         );
     }
 
-    // Value `v` (`inv_expr`, or VNONE) where a guard before the loop reads it: itself when defined outside
-    // the loop, else its sum or difference made again at the end of the instructions (location `l`).
     fn inv_copy(self: &Self, b: &mut Body, v: Value, l: u32) Value {
         if v == VNONE || !self.defined_in(v) {
             return v;
@@ -19834,8 +17853,6 @@ extend LoopOpt {
         return vpush(b, bin(t.op, t.ty, x, y), l);
     }
 
-    // `(w, c, k)` when `x` is `q * w + c` (either order), `w` from before the loop, `c` a value from before
-    // it (`k` 0) or a constant `k` (`c` VNONE), or `q * w` (both none). `(VNONE, VNONE, 0)` else.
     fn scaled(self: &Self, b: &Body, ptr: u32, x: Value, q: Value) (Value, Value, u64) {
         let none = (VNONE, VNONE, 0u64);
         if x == VNONE || (x & (VPARAM | VFLAG)) != 0 || !self.defined_in(x) {
@@ -19872,9 +17889,6 @@ extend LoopOpt {
         return (w, c, 0u64);
     }
 
-    // The guard's comparison `k` of a check of `q * w + c` (`gmul`): `(n - 1) * w + c <u len`, the
-    // product and the sum checked; where either wraps, the type's greatest value, which no length
-    // exceeds. Below `n` the loop runs; with `n` 0 it does not.
     fn scaled_guard(self: &mut Self, b: &mut Body, k: usize, l0: u32) Value {
         let n = self.gx[k];
         let ty = b.type_of(n);
@@ -19899,9 +17913,6 @@ extend LoopOpt {
         return vpush(b, Inst { op: O_ICMP, ty: T_I8, aux: C_ULT, a: last, b: self.gy[k], c: 0 }, l0);
     }
 
-    // `c` when `x` is `q - c`, `c` a value from before loop `h` (latch `u`) that is no constant, `q` a header
-    // parameter that steps by 1: under the loop's test `q <u n` no step wraps, so every `q` is at least `c`
-    // where the start is (the guard tests it). VNONE else.
     const fn counted_from_value(self: &mut Self, b: &Body, h: u32, u: u32, x: Value, q: Value) Value {
         if x == VNONE || (x & (VPARAM | VFLAG)) != 0 || !self.defined_in(x) || b.insts[x as usize].op != O_SUB || b.insts[x as usize].a != q {
             return VNONE;
@@ -19914,9 +17925,6 @@ extend LoopOpt {
         return c;
     }
 
-    // `k` when `x` is `q - k` (a constant from 1), `q` header parameter `qi` of loop `h` (preheader `p`,
-    // latch `u`) that starts at a constant of at least `k` and steps by 1: under the loop's test `q <u n`
-    // no step wraps, so every `q` is at least `k`. 0 else.
     const fn counted_from(self: &mut Self, b: &Body, h: u32, p: u32, u: u32, x: Value, q: Value) u64 {
         if x == VNONE || (x & (VPARAM | VFLAG)) != 0 || !self.defined_in(x) || b.insts[x as usize].op != O_SUB || b.insts[x as usize].a != q || !is_const(
             b,
@@ -19940,11 +17948,9 @@ extend LoopOpt {
         return k;
     }
 
-    // Whether `v` is the guard `version` makes: the comparisons in order, joined by `and`.
     const fn is_guard(self: &Self, b: &Body, v: Value) bool {
         let mut c = v;
         let mut k = self.gx.len();
-        // Each step reads one comparison.
         while k > 0 {
             k -= 1;
             if (c & (VPARAM | VFLAG)) != 0 || c == VNONE {
@@ -19965,8 +17971,6 @@ extend LoopOpt {
         return true;
     }
 
-    // The constant the back edge from latch `u` to `h` adds to header parameter `q` (its `qi`-th), in the
-    // parameter's width; 0 for another value.
     const fn step_of(self: &Self, b: &Body, h: u32, u: u32, q: Value, qi: u32) u64 {
         let e = back_edge(b, h, u);
         if e == NONE {
@@ -19983,15 +17987,10 @@ extend LoopOpt {
         return raw_const(b, si.b) & mask_of(type_bits(b.type_of(q), 8));
     }
 
-    // Whether the back edge from latch `u` to `h` passes header parameter `q` (its `qi`-th) plus 1.
     const fn steps_by_one(self: &Self, b: &Body, h: u32, u: u32, q: Value, qi: u32) bool {
         return self.step_of(b, h, u, q, qi) == 1;
     }
 
-    // Whether header `h` (latch `u`, not `novec`) is `x = zext q; c = x <u n; br c` into the loop, `q` a
-    // parameter narrower than `n` stepping by 1 and `n` from outside the loop: `zext q <u n` is `q <u trunc n`
-    // where `n` is at most `q`'s greatest value (the counter cannot wrap there), so `version` makes a copy
-    // that tests `q`. Sets `wq`, `wty`, `wtop`, `wn`.
     const fn narrow_head(self: &mut Self, b: &Body, h: u32, u: u32) bool {
         let hb = b.blocks[h as usize];
         if hb.len != 3 || (hb.flags & BLOCK_NOVEC) != 0 || u == h {
@@ -20032,7 +18031,6 @@ extend LoopOpt {
         return true;
     }
 
-    // Whether the back edge of loop `h` from `u` passes `q - 1` (`down_by_one`) as `q` (header parameter `qi`).
     const fn steps_down(self: &Self, b: &Body, h: u32, u: u32, q: Value, qi: u32) bool {
         let e = back_edge(b, h, u);
         if e == NONE {
@@ -20042,13 +18040,10 @@ extend LoopOpt {
         return (nv & (VPARAM | VFLAG)) == 0 && nv != VNONE && down_by_one(b, b.insts[nv as usize], q);
     }
 
-    // Whether `x` is `q - 1` (`down_by_one`), defined in the loop.
     const fn down_of(self: &Self, b: &Body, x: Value, q: Value) bool {
         return x != VNONE && (x & (VPARAM | VFLAG)) == 0 && self.defined_in(x) && down_by_one(b, b.insts[x as usize], q);
     }
 
-    // A branch of loop `h` on a value defined outside it, not a constant (VNONE: none): unswitching
-    // copies the loop for each side. Sets `fixes` and `fside` to that branch.
     fn invariant_branch(self: &mut Self, b: &Body) Value {
         self.fixes.truncate(0);
         self.fside.truncate(0);
@@ -20060,7 +18055,6 @@ extend LoopOpt {
             if t.op != O_BR || t.a == VNONE || self.defined_in(t.a) || is_const(b, t.a) {
                 continue;
             }
-            // Each side's copy jumps to that side.
             self.fixes.push(k);
             self.fside.push(0);
             return t.a;
@@ -20068,11 +18062,6 @@ extend LoopOpt {
         return VNONE;
     }
 
-    // Whether `checks`' loop `h`, latch `u`, takes `clip` (`dpre`, `dpost`: the dominator tree's numbers):
-    // a value it carries besides the counter (a reduction: the loop with the checks keeps no copy of its
-    // recurrence, which pays for the lengths that stay live through the copy), an exit test `q <u n`, no
-    // wrap test, every check of `q + c` with a length of `n`'s type, each in a block every iteration that
-    // reaches the latch runs (one that dominates it).
     const fn clip_ok(self: &Self, b: &Body, h: u32, u: u32, dpre: []u32, dpost: []u32) bool {
         if b.blocks[h as usize].param_len < 2 || !self.gplain || self.gcmp != C_ULT || self.grev || self.hn.len() != 0 || self.gq != NONE || self.gn == VNONE {
             return false;
@@ -20091,12 +18080,6 @@ extend LoopOpt {
         return true;
     }
 
-    // `version` of loop `h` (preheader `p`) that `clip_ok` takes, its copy `hc` made without the checks:
-    // no guard. The copy runs while the counter is below `m`, the least of the exit test's bound `n` and
-    // each check's `len > c ? len - c : 0`, where every check holds; its exit enters the loop with the
-    // checks where `m < n` (`q + c` at `len` there or `c` past it, so that check fails in that iteration:
-    // the loop's back edge never runs, an `unreachable`), else the loop's exit (LLVM's inductive range
-    // check elimination).
     fn clip(self: &mut Self, b: &mut Body, h: u32, p: u32, hc: u32) {
         let hb = b.blocks[h as usize];
         let l0 = b.locs[hb.start as usize];
@@ -20140,15 +18123,12 @@ extend LoopOpt {
         b.pool[pe as usize] = gb;
         b.blocks.index_mut(gb as usize + 2).flags |= BLOCK_UNLIKELY;
         b.blocks.index_mut(h as usize).flags |= BLOCK_NOVEC;
-        // The copy's exit test against `m`.
         let cb = b.blocks[hc as usize];
         let ti = (cb.start + cb.len - 1) as usize;
         let mut tc = b.insts[ti];
         let ci = b.insts[tc.a as usize];
         b.insts.index_mut(tc.a as usize).a = ast::pick(ci.a == n, m, ci.a);
         b.insts.index_mut(tc.a as usize).b = ast::pick(ci.b == n, m, ci.b);
-        // Its exit into a block that tests `m < n`: the loop with the checks at the copy's values, else
-        // the exit.
         let eo = ast::pick(self.gin, tc.c, tc.b);
         let et = b.edge_target(eo);
         let na = b.edge_nargs(eo);
@@ -20191,7 +18171,6 @@ extend LoopOpt {
             tc.b = ne;
         }
         b.insts[ti] = tc;
-        // The back edge of the loop with the checks: unreachable.
         let ub = b.blocks.len() as u32;
         let start3 = b.insts.len() as u32;
         let _ = vpush(b, Inst { op: O_UNREACHABLE, ty: T_NONE, aux: 0, a: VNONE, b: VNONE, c: VNONE }, l0);
@@ -20215,8 +18194,6 @@ extend LoopOpt {
         b.insts[ui] = tu;
     }
 
-    // Block `k` of the instructions from `start` on and `n` parameters from `ps` (flags `fl`), dominated as
-    // `p` is: the per-block and per-instruction tables too.
     fn close_block(self: &mut Self, b: &mut Body, k: u32, start: u32, ps: u32, n: u16, fl: u16, p: u32) {
         let len = b.insts.len() as u32 - start;
         if b.inl.len() != 0 {
@@ -20243,9 +18220,6 @@ extend LoopOpt {
         self.proxy.push(self.proxy[p as usize]);
     }
 
-    // Whether value `x` of a block that starts at `sa` and holds `n` instructions is `y` of one that starts
-    // at `sb`: the same value defined before both (or two loads of one block that read the same memory,
-    // nothing between them writing any), or the same instruction of each.
     const fn same_val(self: &Self, b: &Body, x: Value, y: Value, sa: u32, sb: u32, n: u32) bool {
         let xi = x & ~VFLAG;
         let yi = y & ~VFLAG;
@@ -20279,13 +18253,6 @@ extend LoopOpt {
         return true;
     }
 
-    // Merge the sides `a` and `b` (the taken one first) of the branch of block `k` on `g`, defined before
-    // loop `h`: blocks without parameters that only that branch enters, of the same instructions but at
-    // one (`same_val`), each jumping to one block with the same arguments; the one that differs reads an
-    // integer constant (`ka` and `kb`) where the other's reads its own, or adds one constant where the other
-    // subtracts one. The constants (added: the subtracted one negated) and their select on `g` go into a
-    // block before `h`, which the preheader `p` enters; `k` jumps to `a`, which reads the select there.
-    // Whether it did.
     fn merge_sides(self: &mut Self, b: &mut Body, h: u32, p: u32, g: Value) bool {
         let k = self.fixes[0];
         let t = term(b, k);
@@ -20296,7 +18263,6 @@ extend LoopOpt {
         ) != 0 || b.edge_nargs(t.c) != 0 {
             return false;
         }
-        // Each side's one entry is the branch.
         let mut na = 0u32;
         let mut nb = 0u32;
         for j in 0..self.lblocks.len() {
@@ -20325,8 +18291,6 @@ extend LoopOpt {
                 return false;
             }
         }
-        // The one instruction that differs (`at`), the operand its select replaces (`slot`: 0, 1 or 2 for
-        // `a`, `b`, `c`), and the constants each side reads there.
         let mut at = NONE;
         let mut slot = 0u32;
         let mut ka = 0u64;
@@ -20364,7 +18328,6 @@ extend LoopOpt {
                 b,
                 y.b,
             ) {
-                // x - c adds -c.
                 flip = true;
                 slot = 1;
                 kty = x.ty;
@@ -20375,7 +18338,6 @@ extend LoopOpt {
             if x.op != y.op || x.ty != y.ty || x.aux != y.aux || f != F_BIN && f != F_CMP && f != F_TRI && f != F_STORE || f != F_TRI && x.c != y.c {
                 return false;
             }
-            // One operand: two constants, the rest the same.
             let (ox, oy, s) = if !sa0 && sb0 && sc0 {
                 (x.a, y.a, 0u32)
             } else if sa0 && !sb0 && sc0 {
@@ -20396,7 +18358,6 @@ extend LoopOpt {
         if at == NONE {
             return false;
         }
-        // The select's block before the loop, with the header's parameters.
         let hb = b.blocks[h as usize];
         let l0 = b.locs[hb.start as usize];
         let sk = b.blocks.len() as u32;
@@ -20419,7 +18380,6 @@ extend LoopOpt {
         self.close_block(b, sk, start, ps, hb.param_len, pf, p);
         let pe = term(b, p).a;
         b.pool[pe as usize] = sk;
-        // The side that stays reads the select.
         let ai = (ba.start + at) as usize;
         let mut x = b.insts[ai];
         if flip {
@@ -20438,11 +18398,6 @@ extend LoopOpt {
         return true;
     }
 
-    // Version loop `h` (preheader `p`): a copy of it whose back edge enters its own header, and a guard
-    // block the preheader enters instead, which enters the copy when the guard holds and the loop
-    // otherwise, each through a block that only jumps (its preheader). The guard is `g`, or with VNONE the
-    // conjunction of `gx[k] <=u gy[k]`. In the copy each branch of `fixes` jumps to its `fside` side; with
-    // `g` the loop's jumps to the other side.
     fn version(self: &mut Self, b: &mut Body, h: u32, p: u32, g: Value) {
         let first = b.blocks.len() as u32;
         let nl = self.lblocks.len() as u32;
@@ -20464,7 +18419,6 @@ extend LoopOpt {
             self.clip(b, h, p, hc);
             return;
         }
-        // The guard block: the header's parameters, the guard, the branch.
         let hb = b.blocks[h as usize];
         let gb = b.blocks.len() as u32;
         let ps = b.params.len() as u32;
@@ -20475,13 +18429,10 @@ extend LoopOpt {
         let start = b.insts.len() as u32;
         let l0 = b.locs[hb.start as usize];
         let mut gv = g;
-        // The least of two bounds of an exit test (`offset_head`), for a guard's VNONE `n` (counting down, `n`
-        // is VNONE and the guard reads the start).
         let mut hmin = VNONE;
         if self.asink {
             gv = self.apart_guard(b, hb, ps, l0);
         } else if self.wq != NONE {
-            // `narrow_head`: the bound fits the counter; the copy's test is the counter's own.
             let top = vpush(b, iconst_of(b.type_of(self.wn), self.wtop), l0);
             gv = vpush(b, Inst { op: O_ICMP, ty: T_I8, aux: C_ULE, a: self.wn, b: top, c: 0 }, l0);
             let tn = vpush(b, Inst { op: O_TRUNC, ty: self.wty, aux: 0, a: self.wn, b: VNONE, c: VNONE }, l0);
@@ -20496,7 +18447,6 @@ extend LoopOpt {
             };
         } else if g == VNONE {
             for k in 0..self.gx.len() {
-                // A base the loop computes from values before it (`inv_expr`), made again here.
                 self.gbase[k] = self.inv_copy(b, self.gbase[k], l0);
                 if self.gmul[k] != VNONE {
                     let c = self.scaled_guard(b, k, l0);
@@ -20514,10 +18464,8 @@ extend LoopOpt {
                 }
                 let mut y = self.gy[k];
                 if y == VNONE {
-                    // A sum of the counter wraps nowhere (`offset_head`): `n <= max - step`.
                     y = vpush(b, iconst_of(b.type_of(self.hn[0]), ~self.goff[k]), l0);
                 } else if self.gsub[k] != 0 && self.gbase[k] == VNONE || self.gsubv[k] != VNONE {
-                    // bound(len) = len + k, the type's greatest value where that wraps (`checks`).
                     let ty = b.type_of(y);
                     let top = mask_of(type_bits(ty, 8));
                     let all = vpush(b, iconst_of(ty, top), l0);
@@ -20530,7 +18478,6 @@ extend LoopOpt {
                     let s1 = vpush(b, bin(O_ADD, ty, y, kv), l0);
                     y = vpush(b, Inst { op: O_SELECT, ty: ty, aux: 0, a: ov, b: all, c: s1 }, l0);
                 } else if self.gsh[k] != 0 || self.goff[k] != self.gred[k] || self.gbase[k] != VNONE {
-                    // bound(len) = len > c ? ((len - c - 1) >> s) + 1 : 0 (`checks`), `c` less `gred`.
                     let ty = b.type_of(y);
                     let c0 = if self.gbase[k] != VNONE && self.gsub[k] != 0 {
                         let kv = vpush(b, iconst_of(ty, self.gsub[k]), l0);
@@ -20552,8 +18499,6 @@ extend LoopOpt {
                     }
                     y = vpush(b, Inst { op: O_SELECT, ty: ty, aux: 0, a: gt, b: s1, c: zero }, l0);
                 }
-                // Counting down from `i0`, the checks read `i0 - 1` at most: `i0 <= len`. A narrower `n`
-                // extends to the length's width, as the checked index does.
                 let mut x = if self.grev {
                     VPARAM | ps + self.gq
                 } else if self.gx[k] == VNONE {
@@ -20577,7 +18522,6 @@ extend LoopOpt {
                 }
             }
             for k in 0..self.ginv.len() {
-                // A condition from before the loop, as the edge that does not fail takes it (`checks`).
                 let c = if self.ginh[k] {
                     self.ginv[k]
                 } else {
@@ -20590,7 +18534,6 @@ extend LoopOpt {
                     vpush(b, Inst { op: O_AND, ty: T_I8, aux: 0, a: gv, b: c, c: 0 }, l0)
                 };
             }
-            // An index its form bounds (`capped`): `cap <u len`, or `cap <=u len` for a bound it is below.
             for k in 0..self.cap_len.len() {
                 let len = self.cap_len[k];
                 let cv = if self.cap_v[k] != VNONE {
@@ -20610,7 +18553,6 @@ extend LoopOpt {
                 };
             }
             if self.grot != NONE && gv != VNONE {
-                // A rotated loop's first iteration runs before any test: its counter `q0 <u n`.
                 let c = vpush(
                     b,
                     Inst { op: O_ICMP, ty: T_I8, aux: C_ULT, a: VPARAM | ps + self.grot, b: self.gn, c: 0 },
@@ -20619,7 +18561,6 @@ extend LoopOpt {
                 gv = vpush(b, Inst { op: O_AND, ty: T_I8, aux: 0, a: gv, b: c, c: 0 }, l0);
             }
             if self.gq != NONE && !self.grev && gv != VNONE {
-                // `i != n` from at most `n`: every value below `n`.
                 let c = vpush(
                     b,
                     Inst { op: O_ICMP, ty: T_I8, aux: C_ULE, a: VPARAM | ps + self.gq, b: self.gn, c: 0 },
@@ -20632,7 +18573,6 @@ extend LoopOpt {
         for q in 0..hb.param_len as u32 {
             self.args.push(VPARAM | ps + q);
         }
-        // The two preheaders follow the guard block.
         let ein = b.edge(gb + 1, &self.args);
         let eout = b.edge(gb + 2, &self.args);
         b.insts.push(Inst { op: O_BR, ty: T_NONE, aux: 0, a: gv, b: ein, c: eout });
@@ -20653,12 +18593,9 @@ extend LoopOpt {
         self.proxy.push(self.proxy[p as usize]);
         self.jump_block(b, hc, h, p);
         self.jump_block(b, h, h, p);
-        // The preheader enters the guard.
         let pe = term(b, p).a;
         b.pool[pe as usize] = gb;
         if g == VNONE {
-            // The loop with the checks runs only when one of them may fail: rarely, and as it is.
-            // Mark its preheader and body cold so layout places the fast copy inline and pushes the slow loop out of line.
             b.blocks.index_mut(gb as usize + 2).flags |= BLOCK_UNLIKELY | BLOCK_COLD;
             b.blocks.index_mut(h as usize).flags |= BLOCK_NOVEC;
             for x in 0..nl {
@@ -20670,7 +18607,6 @@ extend LoopOpt {
         }
     }
 
-    // A block with header `h`'s parameters that jumps to `to` with them, dominated as `p` is.
     fn jump_block(self: &mut Self, b: &mut Body, to: u32, h: u32, p: u32) {
         let hb = b.blocks[h as usize];
         let k = b.blocks.len() as u32;
@@ -20699,13 +18635,10 @@ extend LoopOpt {
         self.proxy.push(self.proxy[p as usize]);
     }
 
-    // The values instruction `t` uses, its edges' arguments too, into `uses`.
     fn outside_uses(self: &mut Self, b: &Body, t: Inst) {
         lv::uses_edges(b, t, &mut self.uses);
     }
 
-    // Terminator `t` with each edge into `tg` a new one into `land` that adds the values that leave
-    // (`lout`, as the loop has them) after its arguments.
     fn land_edges(self: &mut Self, b: &mut Body, t0: Inst, tg: u32, land: u32) Inst {
         return self.rw_inst(b, t0, 3, tg, land);
     }
@@ -20726,14 +18659,10 @@ extend LoopOpt {
         return b.edge(land, &self.args);
     }
 
-    // Instruction `t` outside the loop with each value that leaves the loop the landing block's parameter
-    // for it (at `base` on): its operands, value lists and edges' arguments, the lists and edges new.
     fn relanded(self: &mut Self, b: &mut Body, t0: Inst, base: u32) Inst {
         return self.rw_inst(b, t0, 1, base, 0);
     }
 
-    // `v`, or the landing block's parameter for it (from `base`) when it leaves the loop through the
-    // active target (`lmask`).
     const fn landed(self: &Self, v: Value, base: u32) Value {
         let mut slot: u32 = 0;
         for q in 0..self.lout.len() {
@@ -20748,7 +18677,6 @@ extend LoopOpt {
         return v;
     }
 
-    // Whether value `v` is defined in the loop at hand.
     const fn defined_in(self: &Self, v: Value) bool {
         if v == VNONE {
             return false;
@@ -20759,15 +18687,11 @@ extend LoopOpt {
         return self.inl[self.owner[(v & ~VFLAG) as usize] as usize];
     }
 
-    // The iteration (1-based, at most MAX_PEEL) at which block `e` of loop `h` (preheader `p`, latch `u`)
-    // leaves the loop by its branch on a counted comparison; 0 when the branch is not one or it does not
-    // leave within that.
     fn trip(self: &mut Self, b: &Body, ptr: u32, h: u32, p: u32, u: u32, e: u32) u32 {
         let t = term(b, e);
         if t.op != O_BR || (t.a & VPARAM) != 0 || t.a == VNONE {
             return 0;
         }
-        // Which edge leaves: the one whose target is outside the loop (the latch's other edge goes back).
         let out_taken = !self.inl[b.edge_target(t.b) as usize];
         let out_other = !self.inl[b.edge_target(t.c) as usize];
         if out_taken == out_other {
@@ -20782,7 +18706,6 @@ extend LoopOpt {
         } else if ci.op != O_ICMP {
             return 0;
         }
-        // The comparison's counted side `x` and constant side; `swap` when the constant comes first.
         let (x, kv, swap) = if is_flag || is_const(b, ci.b) {
             (ci.a, ci.b, false)
         } else if is_const(b, ci.a) {
@@ -20791,7 +18714,6 @@ extend LoopOpt {
             return 0;
         };
         let k = b.insts[kv as usize].a as u64 | b.insts[kv as usize].b as u64 << 32;
-        // `x` is header parameter `q`, or `q` and constant `xs` by a step operation `xop` (`step_op`).
         let mut q = x;
         let mut xop: u8 = 0;
         let mut xs: u64 = 0;
@@ -20816,14 +18738,11 @@ extend LoopOpt {
         if !is_int(ty) || ty == T_I128 {
             return 0;
         }
-        // Its start: the preheader's argument.
         let pe = term(b, p).a;
         let init = b.edge_arg(pe, qi);
         if !is_const(b, init) {
             return 0;
         }
-        // Its step: the back edge's argument, the parameter and a constant by a step operation (a sum,
-        // difference, product or shift: `x.pow(5)`'s exponent shifts right).
         b.succ_edges(term(b, u), &mut self.edges);
         let mut be = NONE;
         for j in 0..self.edges.len() {
@@ -20841,7 +18760,6 @@ extend LoopOpt {
         }
         let step = b.insts[si.b as usize].a as u64 | b.insts[si.b as usize].b as u64 << 32;
         let mut v = b.insts[init as usize].a as u64 | b.insts[init as usize].b as u64 << 32;
-        // Each iteration evaluates the comparison once.
         for n in 1..MAX_PEEL + 1 {
             let mut xv = v;
             if xop != 0 && le::int_fold(base_op(xop), ty, ptr, v, xs, &mut xv) != le::FOLD_OK {
@@ -20867,12 +18785,7 @@ extend LoopOpt {
         return 0;
     }
 
-    // The instructions a copy of the counted loop (`lblocks`, counter `ctr`) keeps once its counter is a
-    // constant: all but those computed from constants and the counter alone, the addresses they decide
-    // past a base from outside the loop, the branches on them, which the walk folds, and the jumps, which
-    // merge the blocks; at least 1.
     fn residual(self: &mut Self, b: &Body) u32 {
-        // `fixed` false again where the last call set it (`fixed_at`), as long as the body.
         for q in 0..self.fixed_at.len() {
             self.fixed[self.fixed_at[q] as usize] = false;
         }
@@ -20880,7 +18793,6 @@ extend LoopOpt {
         while self.fixed.len() < b.insts.len() {
             self.fixed.push(false);
         }
-        // Each pass marks what the last pass's marks decide; a chain longer than RESIDUAL_PASSES counts.
         for _ in 0..RESIDUAL_PASSES {
             for j in 0..self.lblocks.len() {
                 let bk = b.blocks[self.lblocks[j] as usize];
@@ -20896,8 +18808,6 @@ extend LoopOpt {
                         self.fixed[i as usize] = true;
                         self.fixed_at.push(i);
                     }
-                    // An address the counter decides past a base the loop does not define: a constant
-                    // offset, which the accesses take.
                     if !self.fixed[i as usize] && t.op == O_PTRADD && (self.decided(b, t.a) || !self.defined_in(t.a)) && (t.b == VNONE || self.decided(
                         b,
                         t.b,
@@ -20924,8 +18834,6 @@ extend LoopOpt {
         return n.max(1);
     }
 
-    // Whether a copy of the counted loop knows value `v` (`residual`): the counter, a constant, or what
-    // they compute.
     const fn decided(self: &Self, b: &Body, v: Value) bool {
         if v == self.ctr {
             return true;
@@ -20937,12 +18845,9 @@ extend LoopOpt {
         return self.fixed[x as usize] || b.insts[x as usize].op == O_ICONST;
     }
 
-    // Peel loop `h` (preheader `p`, blocks `lblocks`) `n` times: copy 1 takes the preheader's edge, copy j's
-    // back edge enters copy j + 1, copy n's the loop.
     fn peel(self: &mut Self, b: &mut Body, h: u32, p: u32, n: u32) {
         let first = b.blocks.len() as u32;
         let nl = self.lblocks.len() as u32;
-        // Copy j's blocks are `first + (j - 1) nl + x` for the loop's `x`-th block.
         fill(&mut self.bmap, b.blocks.len(), NONE);
         for j in 1..n + 1 {
             let base = first + (j - 1) * nl;
@@ -20956,12 +18861,10 @@ extend LoopOpt {
             };
             self.copy(b, h, next_h);
         }
-        // The preheader enters copy 1.
         let pe = term(b, p).a;
         b.pool[pe as usize] = first + self.lpos(h);
     }
 
-    // The position of loop block `k` in `lblocks`.
     fn lpos(self: &Self, k: u32) u32 {
         for x in 0..self.lblocks.len() {
             if self.lblocks[x] == k {
@@ -20972,10 +18875,7 @@ extend LoopOpt {
         return 0;
     }
 
-    // One copy of the loop's blocks at `bmap`, its back edge into block `next_h`.
     fn copy(self: &mut Self, b: &mut Body, h: u32, next_h: u32) {
-        // The copy's numbering: instructions and parameters in order after the body's. `cv` reads the maps
-        // only at the loop's values, which this sets: a copy per iteration clears nothing else.
         while self.imap.len() < b.insts.len() {
             self.imap.push(NONE);
         }
@@ -21026,7 +18926,6 @@ extend LoopOpt {
                 },
             );
             push_count(b, self.lblocks[x]);
-            // The tables of the blocks follow the copies: no loop holds them.
             let k = b.blocks.len() as u32 - 1;
             self.proxy.push(self.proxy[self.lblocks[x] as usize]);
             for _ in 0..bk.len {
@@ -21039,8 +18938,6 @@ extend LoopOpt {
         }
     }
 
-    // The instruction of block `bk` that its copy holds `k`th: in order, or with `asink` the stores after
-    // every other instruction but the terminator (`apart_plan`).
     const fn copy_at(self: &Self, b: &Body, bk: Block, k: u32) u32 {
         if !self.asink || k == bk.len - 1 {
             return bk.start + k;
@@ -21059,9 +18956,6 @@ extend LoopOpt {
         return bk.start + k;
     }
 
-    // Whether counted loop `h` (body `u`) loads through one pointer `x + q * sx` (at constant offsets) after
-    // storing through another, `y + q * sy`, with no other effect: `x` and `y` from before the loop, the
-    // scales positive, the counter stepping by one up to its bound. Sets `abase`, `ascale`, `alo`, `ahi`.
     const fn apart_plan(self: &mut Self, b: &Body, h: u32, u: u32) bool {
         if !self.counted(b, h, u) || self.vne || self.vrev || self.vexit || !self.steps_by_one(
             b,
@@ -21121,9 +19015,6 @@ extend LoopOpt {
         return late && n[0] >= 2 && n[1] >= 2 && self.abase[0] != self.abase[1];
     }
 
-    // `apart_plan`'s guard in a block of header `hb`'s parameters from `ps`: the bytes `[x + q0 * sx + lo, x +
-    // (n - 1) * sx + hi)` the loads reach end at or before those the stores reach start, or start at or
-    // after they end (`q0` the counter's start; with no iteration the copies are alike).
     fn apart_guard(self: &mut Self, b: &mut Body, hb: Block, ps: u32, l0: u32) Value {
         let qt = b.params[(self.viv & ~VPARAM) as usize];
         let q0 = VPARAM | ps + (self.viv & ~VPARAM) - hb.param_start;
@@ -21150,7 +19041,6 @@ extend LoopOpt {
         return vpush(b, Inst { op: O_OR, ty: T_I8, aux: 0, a: c1, b: c2, c: 0 }, l0);
     }
 
-    // The copy's value for `v`: a loop value's copy, any other as it is.
     const fn cv(self: &Self, v: Value) Value {
         if !self.defined_in(v) {
             return v;
@@ -21161,13 +19051,10 @@ extend LoopOpt {
         return self.imap[(v & ~VFLAG) as usize] | v & VFLAG;
     }
 
-    // Instruction `t0` of the loop for the copy: its values the copy's, its value lists and edges new.
     fn copy_inst(self: &mut Self, b: &mut Body, t0: Inst, h: u32, next_h: u32) Inst {
         return self.rw_inst(b, t0, 2, h, next_h);
     }
 
-    // A copy of edge `e`: into the copy's block for a loop block, `next_h` for the header, else the same
-    // block; its arguments the copy's.
     fn copy_edge(self: &mut Self, b: &mut Body, e: u32, h: u32, next_h: u32) u32 {
         let tg = b.edge_target(e);
         let nt = if tg == h {
@@ -21184,8 +19071,6 @@ extend LoopOpt {
         return b.edge(nt, &self.args);
     }
 
-    // Mark every `O_ASSUME` inside loop body `u` (and any pure instruction whose only uses feed those
-    // assumes) as `VK_ASSUME` so proved in-loop assertions/invariants never block vectorization.
     fn mark_loop_assumes(self: &mut Self, b: &Body, u: u32) {
         let ub = b.blocks[u as usize];
         if ub.len <= 1 {
@@ -21249,8 +19134,6 @@ extend LoopOpt {
         }
     }
 
-    // Header `h`'s loop-exit edge when `h` is top-tested, all exit edge arguments are outside the loop
-    // or parameters of `h`, and no block outside the loop reads any value (or header param) defined in the loop.
     fn clean_exit_edge(self: &mut Self, b: &Body, h: u32) u32 {
         if h == self.latch {
             return NONE;
@@ -21301,7 +19184,6 @@ extend LoopOpt {
         return out_e;
     }
 
-    // Build an edge to `out_e`'s target, replacing `h`'s parameters with `gps + idx` (`from_g`) or `self.args[idx]`.
     fn mapped_exit_edge(self: &Self, b: &mut Body, h: u32, out_e: u32, gps: u32, from_g: bool) u32 {
         let hb = b.blocks[h as usize];
         let ex = b.edge_target(out_e);
@@ -21328,8 +19210,6 @@ extend LoopOpt {
         return b.edge(ex, &margs);
     }
 
-    // Parse a scalar load/store address `a + disp0` as `(base, stride, off)` where `base` is outside the loop
-    // and the address equals `base + iv * stride + off`. Returns `(VNONE, 0, 0)` on mismatch.
     const fn cf_addr(self: &Self, b: &Body, a0: Value, iv: Value, disp0: i64) (Value, i64, i64) {
         let mut a = a0;
         let mut disp = disp0;
@@ -21350,7 +19230,6 @@ extend LoopOpt {
             if sc <= 0 {
                 return (VNONE, 0, 0);
             }
-            // Unwrap constant-offset `ptradd` layers on `t.a` to find an invariant base.
             let mut base = t.a;
             let mut bdisp = disp;
             for _ in 0..4u32 {
@@ -21390,8 +19269,6 @@ extend LoopOpt {
         return (VNONE, 0, 0);
     }
 
-    // Whether `f` is a fresh heap allocation (`OBJ_FRESH | f`) that never escapes into memory or any call
-    // before outer loop `blk` exits, so `other` (an already-computed pointer at entry to `blk`) cannot alias it.
     fn cf_fresh_disjoint(
         self: &Self,
         b: &Body,
@@ -21498,9 +19375,6 @@ extend LoopOpt {
         return false;
     }
 
-    // Whether two memory accesses `(inst_a, base_a, off_a, eb_a)` and `(inst_b, base_b, off_b, eb_b)` in loop
-    // `h` are provably disjoint: same-base non-overlapping offsets, `apart(cl)`, or two params of an outer
-    // block that are only swapped on back-edges and initialized from disjoint objects.
     fn cf_disjoint(
         self: &Self,
         b: &Body,
@@ -21593,8 +19467,6 @@ extend LoopOpt {
         return n_ext != 0;
     }
 
-    // Forward loop-carried adjacent scalar accesses (`a[j - 1]` from prior iteration's `a[j]` store or load)
-    // into header parameters on an unconditional bottom-tested inner loop `h`.
     fn carry_forward(
         self: &mut Self,
         b: &mut Body,
@@ -21654,7 +19526,6 @@ extend LoopOpt {
         } else {
             return false;
         }
-        // Require straight-line unconditional execution of `h`: only pure ops, non-volatile loads, non-volatile stores.
         for i in hb.start..hb.start + hb.len - 1 {
             let t = b.insts[i as usize];
             let ok = cf_pure(b, t) || (t.op == O_LOAD || t.op == O_STORE) && (t.aux & MEM_VOLATILE) == 0;
@@ -21662,11 +19533,9 @@ extend LoopOpt {
                 return false;
             }
         }
-        // Verify `h` has exactly two incoming edges: `p -> h` and `u -> h`.
         if !LoopOpt::header_in_two(b, h) {
             return false;
         }
-        // Find a +1 integer induction variable, or a pointer induction variable stepping by a scalar element size.
         let mut iv = VNONE;
         let mut j_init = VNONE;
         let mut is_ptr_iv = false;
@@ -21720,7 +19589,6 @@ extend LoopOpt {
         if iv == VNONE {
             return false;
         }
-        // Collect stores and candidate scalar loads in `h`.
         let mut st_i: [u32; 16] = [0; 16];
         let mut st_base: [Value; 16] = [VNONE; 16];
         let mut st_off: [i64; 16] = [0; 16];
@@ -21780,7 +19648,6 @@ extend LoopOpt {
         if n_ld == 0 {
             return false;
         }
-        // Match store-to-load (`off` vs store at `off + eb`) and load-to-load (`off` vs load at `off + eb`).
         let mut fwd_ld: [u32; 8] = [0; 8];
         let mut fwd_base: [Value; 8] = [VNONE; 8];
         let mut fwd_off: [i64; 8] = [0; 8];
@@ -21800,7 +19667,6 @@ extend LoopOpt {
             let eb = ld_eb[li];
             let ty = ld_ty[li];
             let mut carry = VNONE;
-            // Case A: store-to-load.
             for si in 0..n_st {
                 if st_base[si] != base || st_ty[si] != ty || st_eb[si] != eb || st_off[si] != off + eb {
                     continue;
@@ -21848,13 +19714,11 @@ extend LoopOpt {
                     break;
                 }
             }
-            // Case B: load-to-load (only if no store in `h` may alias either load).
             if carry == VNONE {
                 for lj in 0..n_ld {
                     if lj == li || ld_base[lj] != base || ld_ty[lj] != ty || ld_eb[lj] != eb || ld_off[lj] != off + eb {
                         continue;
                     }
-                    // Skip if `ld_i[lj]` is already scheduled to be forwarded (next round handles chains).
                     let mut already = false;
                     for fi in 0..n_fwd {
                         if fwd_ld[fi] == ld_i[lj] {
@@ -21920,7 +19784,6 @@ extend LoopOpt {
         if n_fwd == 0 {
             return false;
         }
-        // Build preload block `p2` inserted on edge `p -> h`.
         let pb = b.blocks[p as usize];
         let p_term = pb.start + pb.len - 1;
         let p2 = b.blocks.len() as u32;
@@ -21957,7 +19820,6 @@ extend LoopOpt {
             );
             preloads[fi] = b.push_at(Inst { op: O_LOAD, ty: ty, aux: aux, a: addr, b: VNONE, c: 0 }, p_term);
         }
-        // Emit `p2`'s jump to `h` with old entry args + preloads.
         let old_ps = hb.param_start;
         let old_np = hb.param_len as u32;
         self.args.truncate(0);
@@ -21983,11 +19845,9 @@ extend LoopOpt {
         while self.owner.len() < b.insts.len() {
             self.owner.push(p2);
         }
-        // Redirect `p` -> `p2`.
         let e_p_p2 = b.edge(p2, []);
         b.insts[p_term as usize] = Inst { op: O_JMP, ty: T_NONE, aux: 0, a: e_p_p2, b: VNONE, c: VNONE };
 
-        // Allocate `h`'s expanded parameter slice in `b.params`.
         let new_ps = b.params.len() as u32;
         for q in 0..old_np {
             let pt = b.params[(old_ps + q) as usize];
@@ -22001,7 +19861,6 @@ extend LoopOpt {
         b.blocks.index_mut(h as usize).param_start = new_ps;
         b.blocks.index_mut(h as usize).param_len = (old_np + n_fwd as u32) as u16;
 
-        // Value remap helper: old `h` params -> new `h` params, forwarded loads -> new carried params.
         let remap_v = |v: Value| {
             if v == VNONE {
                 return v;
@@ -22021,7 +19880,6 @@ extend LoopOpt {
             return v;
         };
 
-        // Update back-edge with remapped old args + remapped carried values.
         self.args.truncate(0);
         for q in 0..old_np {
             self.args.push(remap_v(b.edge_arg(back_ed, q)));
@@ -22041,7 +19899,6 @@ extend LoopOpt {
             b.insts.index_mut(u_term as usize).a = new_back;
         }
 
-        // Remap all uses in existing blocks `0..p2` (exclude `p2`, which already holds valid entry args).
         for k in 0..p2 {
             let bk = b.blocks[k as usize];
             for i in bk.start..bk.start + bk.len {
@@ -22173,16 +20030,12 @@ extend LoopOpt {
                 b.scopes.index_mut(s).root = nr;
             }
         }
-        // Neutralize the forwarded loads in `h` (now dead) so no redundant memory reads remain.
         for fi in 0..n_fwd {
             b.insts[fwd_ld[fi] as usize] = iconst_of(fwd_ty[fi], 0);
         }
         return true;
     }
 
-    // If top-tested header `h` (entered unconditionally via `entry_ed`) branches on a constant-true iteration-0
-    // comparison of a header parameter against a constant (so iteration 0 is guaranteed to execute) into a
-    // unique-predecessor 0-param body block `body != h`, returns `body`; else `NONE`.
     fn top_guaranteed_body(self: &Self, b: &Body, h: u32, entry_ed: u32) u32 {
         let hb = b.blocks[h as usize];
         if hb.len == 0 || hb.param_len == 0 {
@@ -22221,7 +20074,7 @@ extend LoopOpt {
         let mask = mask_of(bits);
         let j0 = raw_const(b, ji) & mask;
         let bn = raw_const(b, cmp.b) & mask;
-        let mut taken_known: u8 = 0; // 1 = th.b guaranteed, 2 = th.c guaranteed
+        let mut taken_known: u8 = 0;
         if cmp.aux == C_ULT {
             if j0 < bn {
                 taken_known = 1;
@@ -22263,7 +20116,6 @@ extend LoopOpt {
         if body == h || b.blocks[body as usize].param_len != 0 {
             return NONE;
         }
-        // Verify `body` has exactly one incoming edge in `b` (from `h`).
         let mut preds: u32 = 0;
         let mut edges = Vector::<u32>::new();
         for k in 0..b.blocks.len() {
@@ -22282,9 +20134,6 @@ extend LoopOpt {
         return ast::pick(preds == 1, body, NONE);
     }
 
-    // Hoist a loop-invariant cold-trap guard from any single-entry loop header `h` (or guaranteed-entered
-    // top-tested loop body `body`, outer or inner) into its unconditional preheader `p` with zero loop
-    // duplication. Iterates inner-to-outer so nested loops hoist out of every enclosing loop in one call.
     fn hoist_header_traps(
         self: &mut Self,
         b: &mut Body,
@@ -22408,13 +20257,6 @@ extend LoopOpt {
         return any;
     }
 
-    // Check whether single-entry, single-latch loop `h` (preheader `p`, latch `u`) is a linear chain of warm
-    // blocks (`self.uchain` = `[h, ..., u]`) whose only side exits go to `cold_trap_ok` blocks, either:
-    // - bottom-tested (`is_top == false`): latch `u` branches between `h` (`back_ed`) and normal exit (`exit_ed`), or
-    // - top-tested guaranteed >= 1 iter (`is_top == true`): header `h` branches between unique body block and
-    //   normal exit (`exit_ed`), and latch `u` jumps unconditionally back to `h` (`back_ed`).
-    // Returns `(ok, is_top, entry_ed, back_ed, back_is_b, exit_ed)` where `back_is_b` is whether `h` (bottom)
-    // or `stay` (top) is the `.b` edge of the test terminator.
     fn linear_trap_loop(self: &mut Self, b: &Body, h: u32, p: u32, u: u32) (bool, bool, u32, u32, bool, u32) {
         return self.linear_trap_chain(b, h, p, u, true);
     }
@@ -22477,7 +20319,6 @@ extend LoopOpt {
     ) {
         let tu = term(b, u);
         if tu.op == O_JMP && b.edge_target(tu.a) == h && u != h {
-            // Top-tested linear trap-chain loop (guaranteed >= 1 iter when `need_guar`).
             let th = term(b, h);
             let body = if need_guar {
                 self.top_guaranteed_body(b, h, entry_ed)
@@ -22605,8 +20446,6 @@ extend LoopOpt {
         return (true, false, entry_ed, back_ed, back_is_b, exit_ed);
     }
 
-    // Remap old header params (`old_ps..old_ps+old_np` -> `new_ps..`) and replaced instruction values
-    // (`rep_from[i] -> rep_to[i]`) across all existing blocks `0..end_blk`.
     fn remap_body_vals(
         self: &mut Self,
         b: &mut Body,
@@ -22781,11 +20620,6 @@ extend LoopOpt {
         }
     }
 
-    // If `cand_addr + cand_off` is an element `slot[outer_iv]` of non-escaping stack slot `cand_slot`
-    // inside an enclosing counted outer loop `oh` whose strictly-increasing `+1` IV `outer_iv` indexes
-    // distinct elements each iteration, no store to `cand_slot` precedes `p` in `oh`'s current iteration,
-    // every store to `cand_slot` inside `oh` writes only `(cand_addr, cand_off)`, and `cand_slot` was
-    // filled by a constant `O_MEMSET` before `oh`, return `(true, repeated_fill_val)`.
     fn outer_memset_val(
         self: &mut Self,
         b: &Body,
@@ -22844,7 +20678,6 @@ extend LoopOpt {
         if !ob_blks.contains(&p) {
             return (false, 0);
         }
-        // Find unique entry edge `op -> oh` and unique back-edge `latch -> oh` within `ob_blks`.
         let mut entry_ed = NONE;
         self.edges.truncate(0);
         b.succ_edges(term(b, op), &mut self.edges);
@@ -22897,8 +20730,6 @@ extend LoopOpt {
         if !is_inc {
             return (false, 0);
         }
-        // Verify either `oh` (top-tested) or `back_blk` (bottom-tested) exits on `idx_v` / `iv_next`
-        // reaching an upper bound so `idx_v` never wraps or repeats across iterations of `oh`.
         let mut bounded = false;
         for pass in 0..2u32 {
             let tb = ast::pick(pass == 0, oh, back_blk);
@@ -22938,7 +20769,6 @@ extend LoopOpt {
         if !bounded {
             return (false, 0);
         }
-        // Every store to `cand_slot` in `oh` must write only `(cand_addr, cand_off)` (no other index, no memcpy/memset).
         for bi in 0..ob_blks.len() {
             let bk = b.blocks[ob_blks[bi] as usize];
             for i in bk.start..bk.start + bk.len - 1 {
@@ -22952,7 +20782,6 @@ extend LoopOpt {
                 }
             }
         }
-        // Verify no path from `oh` to `p` within the current iteration of `oh` executes any store to `cand_slot`.
         let nb = b.blocks.len();
         let mut vis = Vector::<bool>::new();
         fill(&mut vis, nb, false);
@@ -22989,7 +20818,6 @@ extend LoopOpt {
                 }
             }
         }
-        // Walk backward from `op` through single-predecessor blocks to find a full-slot constant `O_MEMSET`.
         let mut reach = Vector::<bool>::new();
         fill(&mut reach, nb, false);
         let mut rq = Vector::<u32>::new();
@@ -23062,8 +20890,6 @@ extend LoopOpt {
         return (false, 0);
     }
 
-    // Promote an invariant-address load+store of a non-escaping local stack slot inside a linear trap-chain
-    // loop `h` into a loop-carried register parameter, preloading before `h` and storing once on normal exit.
     fn promote_local_slot(
         self: &mut Self,
         b: &mut Body,
@@ -23080,8 +20906,6 @@ extend LoopOpt {
         if !ok {
             return false;
         }
-        // Reject loops with calls, atomics, asm, sys, memcpy/memset, or impure vops, and pick a candidate
-        // invariant-address non-volatile store to a non-escaping local slot.
         let mut cand_addr = VNONE;
         let mut cand_off: u32 = 0;
         let mut cand_ty: u8 = T_NONE;
@@ -23114,8 +20938,6 @@ extend LoopOpt {
         if cand_addr == VNONE {
             return false;
         }
-        // Verify every load/store in `uchain` that may touch `cand_slot` accesses the exact same
-        // `(cand_addr, cand_off, cand_ty)` non-volatile location.
         let mut n_stores: u32 = 0;
         let mut n_loads: u32 = 0;
         for ci in 0..self.uchain.len() {
@@ -23168,8 +20990,6 @@ extend LoopOpt {
         let old_np = hb.param_len as u32;
         let pb = b.blocks[p as usize];
         let p_term = pb.start + pb.len - 1;
-        // Build preload block `p2` on `p -> h`: constant `fill_val` when proved from an outer memset, else
-        // `init_v = load cand_addr+cand_off`; then `jmp h(old_args..., init_v)`.
         let p2 = b.blocks.len() as u32;
         let p2_start = b.insts.len() as u32;
         let init_v = if have_fill {
@@ -23202,7 +21022,6 @@ extend LoopOpt {
         let no_vals: []Value = [];
         let e_p_p2 = b.edge(p2, no_vals);
         b.insts[p_term as usize] = Inst { op: O_JMP, ty: T_NONE, aux: 0, a: e_p_p2, b: VNONE, c: VNONE };
-        // Expand `h`'s parameter slice with the promoted scalar `cur_param`.
         let new_ps = b.params.len() as u32;
         for q in 0..old_np {
             let pt = b.params[(old_ps + q) as usize];
@@ -23214,7 +21033,6 @@ extend LoopOpt {
         b.blocks.index_mut(h as usize).param_start = new_ps;
         b.blocks.index_mut(h as usize).param_len = (old_np + 1) as u16;
         let cur_param = VPARAM | new_ps + old_np;
-        // Walk `uchain` in execution order, forwarding loads and eliminating stores.
         let mut rep_from = Vector::<Value>::with_capacity(n_loads as usize);
         let mut rep_to = Vector::<Value>::with_capacity(n_loads as usize);
         let mut cur_v = cur_param;
@@ -23227,7 +21045,6 @@ extend LoopOpt {
                     rep_to.push(cur_v);
                     b.insts[i as usize] = iconst_of(cand_ty, 0);
                 } else if t.op == O_STORE && t.a == cand_addr && t.c == cand_off && b.type_of(t.b) == cand_ty {
-                    // Resolve stored value if it was an old header param or a replaced load.
                     let mut sv = t.b;
                     if (sv & VPARAM) != 0 && (sv & VFLAG) == 0 {
                         let p0 = sv & ~VPARAM;
@@ -23247,8 +21064,6 @@ extend LoopOpt {
                 }
             }
         }
-        // Build exit-store block `ex2` on `exit_ed`: store `cur_param` (top-tested exit from `h`) or `cur_v`
-        // (bottom-tested exit from `u`), then jump to `exit_tgt(remapped_args)`.
         let ub = b.blocks[u as usize];
         let u_term = ub.start + ub.len - 1;
         let h_term = hb.start + hb.len - 1;
@@ -23292,7 +21107,6 @@ extend LoopOpt {
         while self.owner.len() < b.insts.len() {
             self.owner.push(ex2);
         }
-        // Update back-edge (with `cur_v`) and exit-edge (to `ex2`).
         self.args.truncate(0);
         for q in 0..old_np {
             let mut a = b.edge_arg(back_ed, q);
@@ -23332,9 +21146,6 @@ extend LoopOpt {
         return true;
     }
 
-    // Strength-reduce `j % u` inside a linear trap-chain loop `h` (top-tested guaranteed-1-iter or bottom-tested,
-    // where `j` is a non-wrapping +1 unsigned IV and `u` is a non-constant loop-invariant divisor) into a carried
-    // remainder `rem` updated by `r1 = rem + 1; rem_next = select(r1 == u, 0, r1)`.
     fn strength_reduce_urem(self: &mut Self, b: &mut Body, h: u32, p: u32, u: u32) bool {
         let (ok, is_top, entry_ed, back_ed, back_is_b, _) = self.linear_trap_loop(b, h, p, u);
         if !ok {
@@ -23349,7 +21160,6 @@ extend LoopOpt {
             return false;
         }
         let cmp = b.insts[tcmp.a as usize];
-        // Find a +1 IV header param whose exit test prevents unsigned wrap-around.
         let mut iv = VNONE;
         let mut iv_ty: u8 = T_NONE;
         let mut j_init = VNONE;
@@ -23377,8 +21187,6 @@ extend LoopOpt {
             if j0 >= max_v {
                 continue;
             }
-            // Verify `cmp` tests `cmp_lhs <u bound` (continue) or `cmp_lhs != const_bound > j0` (continue) so `iv`
-            // strictly increases without wrapping (`cmp_lhs` is `pv` for top-tested, `nx` for bottom-tested).
             let cmp_lhs = ast::pick(is_top, pv, nx);
             let cont_lt = back_is_b && cmp.aux == C_ULT && cmp.a == cmp_lhs && !self.defined_in(cmp.b) || !back_is_b && cmp.aux == C_UGE && cmp.a == cmp_lhs && !self.defined_in(
                 cmp.b,
@@ -23397,7 +21205,6 @@ extend LoopOpt {
         if iv == VNONE {
             return false;
         }
-        // Find the first `O_UREM(iv, u_div)` before any trapping op or trap branch in `uchain`.
         let mut u_div = VNONE;
         let mut found_trap = false;
         let mut urems = Vector::<Value>::new();
@@ -23433,7 +21240,6 @@ extend LoopOpt {
         }
         let pb = b.blocks[p as usize];
         let p_term = pb.start + pb.len - 1;
-        // Build preload block `p2` on `p -> h`: `rem0 = urem j_init, u_div; u_m1 = u_div - 1; jmp h(..., rem0)`.
         let p2 = b.blocks.len() as u32;
         let p2_start = b.insts.len() as u32;
         let rem0 = b.push_at(Inst { op: O_UREM, ty: iv_ty, aux: 0, a: j_init, b: u_div, c: 0 }, p_term);
@@ -23464,7 +21270,6 @@ extend LoopOpt {
         let no_vals: []Value = [];
         let e_p_p2 = b.edge(p2, no_vals);
         b.insts[p_term as usize] = Inst { op: O_JMP, ty: T_NONE, aux: 0, a: e_p_p2, b: VNONE, c: VNONE };
-        // Expand `h`'s parameter slice with `rem_param`.
         let new_ps = b.params.len() as u32;
         for q in 0..old_np {
             let pt = b.params[(old_ps + q) as usize];
@@ -23481,9 +21286,6 @@ extend LoopOpt {
             rep_to.push(rem_param);
             b.insts[urems[ri] as usize] = iconst_of(iv_ty, 0);
         }
-        // Build latch-update block `l2` on back-edge `u -> h`:
-        // `rnext = select(rem == u_div - 1, 0, rem + 1)` — breaks the 3-cycle add->cmp->csel chain into 2 cycles
-        // (`cmp rem, u_m1; csinc rem, wzr, rem, eq` on arm64).
         let ub = b.blocks[u as usize];
         let u_term = ub.start + ub.len - 1;
         let l2 = b.blocks.len() as u32;
@@ -23541,7 +21343,6 @@ extend LoopOpt {
         return true;
     }
 
-    // Peel `load(base + off)` or `load(ptradd(base, off1) + off2)` into `(base, total_off)` for `prove_nofull`.
     const fn load_base_off(b: &Body, v: Value) (Value, i64) {
         if v == VNONE || (v & (VPARAM | VFLAG)) != 0 {
             return (VNONE, 0);
@@ -23562,7 +21363,6 @@ extend LoopOpt {
         return (base, off);
     }
 
-    // Whether instruction `v` is `add/addo(x, 1)` (either operand order).
     const fn is_inc_one(b: &Body, v: Value, x: Value) bool {
         if v == VNONE || (v & (VPARAM | VFLAG)) != 0 {
             return false;
@@ -23577,7 +21377,6 @@ extend LoopOpt {
         ) == 1;
     }
 
-    // Whether value `v` is guaranteed `>= trips` (where trips <= `bound` and exact constant `tc` if `has_tc`).
     const fn nofull_val_ge_trips(b: &Body, v: Value, bound: Value, iv0: Value, has_tc: bool, tc: u64) bool {
         if v == VNONE {
             return false;
@@ -23605,7 +21404,6 @@ extend LoopOpt {
         return false;
     }
 
-    // Find the unique predecessor of block `blk`, or `NONE` if `blk` has 0 or >= 2 predecessors.
     const fn sole_pred(b: &Body, blk: u32) u32 {
         let mut found = NONE;
         for k in 0..b.blocks.len() as u32 {
@@ -23623,8 +21421,6 @@ extend LoopOpt {
         return found;
     }
 
-    // Whether a dominating branch guard on the single-pred chain above `p` proves `iv0 <u bound`
-    // (including `bound != 0` when `iv0 == 0`).
     const fn dom_entry_lt(b: &Body, p: u32, iv0: Value, bound: Value) bool {
         let zero_start = is_const(b, iv0) && raw_const(b, iv0) == 0;
         let mut cur = p;
@@ -23659,8 +21455,6 @@ extend LoopOpt {
         return false;
     }
 
-    // Whether every path from `(start_blk, start_inst)` to the end of `p` is free of calls/stores/asm/sys
-    // that could modify `Vector` header `base`.
     fn nofull_clean_path(b: &Body, start_blk: u32, start_inst: u32, p: u32) bool {
         let nb = b.blocks.len();
         let mut seen = Vector::<bool>::with_capacity(nb);
@@ -23712,10 +21506,6 @@ extend LoopOpt {
         return true;
     }
 
-    // Prove that `cap - len >= trips` at preheader `p` for `Vector::push` loop `h` (with header params
-    // `len_p`, `cap_p`, initial values `len0`, `cap0`, and counted-loop trip bound `(iv0, bound, has_tc, tc)`).
-    // When proved, delete the `len == cap` grow branch inside the loop so `grow_for` dies and vectorization /
-    // unrolling can run.
     fn prove_nofull(self: &mut Self, b: &mut Body, ptr: u32, h: u32, p: u32, u: u32, dpre: []u32, dpost: []u32) bool {
         if !self.has_grow_sym || p == NONE || u == NONE || self.lblocks.len() < 2 {
             return false;
@@ -23751,7 +21541,6 @@ extend LoopOpt {
         if entry_ed == NONE || back_ed == NONE {
             return false;
         }
-        // 1. Identify a counted +1 unsigned IV `(iv, iv_ty, iv0, bound, has_tc, tc)`.
         let mut iv_ty: u8 = T_NONE;
         let mut iv0 = VNONE;
         let mut bound = VNONE;
@@ -23837,8 +21626,6 @@ extend LoopOpt {
         if !found_iv {
             return false;
         }
-        // 2. Scan loop blocks for a `len_p == cap_p` grow branch where `len_p` steps by +1 and `cap_p`
-        //    is loop-invariant on the fast path.
         for li_b in 0..self.lblocks.len() {
             let k = self.lblocks[li_b];
             let tk = term(b, k);
@@ -23906,8 +21693,6 @@ extend LoopOpt {
             if tc_blk.op != O_JMP || b.edge_target(tc_blk.a) != join_blk {
                 continue;
             }
-            // Verify `cap_p` stays `cap_p` on the fast path (`join_blk` receives `cap_p` from `k`, and `u`
-            // passes that `join_blk` param or `cap_p` directly back to `cap_p`).
             let cap_back = b.edge_arg(back_ed, cap_i);
             let mut cap_inv = cap_back == cap_p;
             if !cap_inv && (cap_back & (VPARAM | VFLAG)) == VPARAM {
@@ -23940,7 +21725,6 @@ extend LoopOpt {
             if len0 == VNONE || cap0 == VNONE || self.defined_in(len0) || self.defined_in(cap0) {
                 continue;
             }
-            // 3. Prove `len0 <= cap0 && cap0 - len0 >= trips` at preheader `p`.
             let mut proved = false;
             if is_const(b, len0) && raw_const(b, len0) == 0 && LoopOpt::nofull_val_ge_trips(
                 b,
@@ -23966,7 +21750,6 @@ extend LoopOpt {
                 if b_len != VNONE && b_len == b_cap && o_len == p_i64 && o_cap == 2 * p_i64 && !self.defined_in(b_len) && p as usize < dpre.len() && (p == 0 || dpre[p as usize] != 0 || dpost[p as usize] != 0) {
                     let base = b_len;
                     let ndom = dpre.len().min(b.blocks.len()) as u32;
-                    // 3a. Inlined `reserve` diamond `r_cond -> (r_grow, d)` and `r_grow -> d` dominating `p`.
                     for d in 0..ndom {
                         if d != 0 && dpre[d as usize] == 0 && dpost[d as usize] == 0 {
                             continue;
@@ -23974,7 +21757,6 @@ extend LoopOpt {
                         if !(dpre[d as usize] <= dpre[p as usize] && dpost[p as usize] <= dpost[d as usize]) {
                             continue;
                         }
-                        // Collect predecessors of `d` (expecting exactly 2 for an inlined `reserve` diamond).
                         let mut p1 = NONE;
                         let mut p2 = NONE;
                         let mut npr: u32 = 0;
@@ -23992,7 +21774,6 @@ extend LoopOpt {
                             }
                         }
                         if npr == 2 && p1 != p2 {
-                            // Try `(r_cond, r_grow)` in either order.
                             for ord in 0..2u32 {
                                 let (r_cond, r_grow) = if ord == 0 {
                                     (p1, p2)
@@ -24015,7 +21796,6 @@ extend LoopOpt {
                                     continue;
                                 }
                                 let grow_cc = ast::pick(grow_on_true, cr.aux, opposite(cr.aux));
-                                // Need `add_v >u (cap_pre - len_pre)`.
                                 let (add_v, diff_v) = if grow_cc == C_UGT {
                                     (cr.a, cr.b)
                                 } else if grow_cc == C_ULT {
@@ -24038,7 +21818,6 @@ extend LoopOpt {
                                 if !LoopOpt::nofull_val_ge_trips(b, add_v, bound, iv0, has_tc, tc) {
                                     continue;
                                 }
-                                // Verify `r_grow` calls `Vector::grow_for(base, add_v)` or `reserve(base, add_v)`.
                                 let bg = b.blocks[r_grow as usize];
                                 let mut has_grow = false;
                                 for gi in bg.start..bg.start + bg.len - 1 {
@@ -24059,7 +21838,6 @@ extend LoopOpt {
                                 break;
                             }
                         }
-                        // 3b/3c. Direct non-inlined `reserve` / `reserve_exact` / `with_capacity` call in `d`.
                         let bd = b.blocks[d as usize];
                         for di in bd.start..bd.start + bd.len - 1 {
                             let dt = b.insts[di as usize];
@@ -24115,8 +21893,6 @@ extend LoopOpt {
         return false;
     }
 
-    // Whether `d` is known non-zero upon entering `p` (from its definition, a dominating `d != 0` / `d > 0`
-    // branch, or a dominating division/remainder by `d` along the sole-predecessor chain).
     const fn is_known_nonzero(b: &Body, p: u32, d: Value) bool {
         if d == VNONE {
             return false;
@@ -24138,7 +21914,6 @@ extend LoopOpt {
         }
         let mut cur = p;
         for _ in 0..16u32 {
-            // Check instructions in `cur` for an existing div/rem by `d`.
             let bc = b.blocks[cur as usize];
             for i in bc.start..bc.start + bc.len - 1 {
                 let t = b.insts[i as usize];
@@ -24177,9 +21952,6 @@ extend LoopOpt {
         return false;
     }
 
-    // Emit branchfree unsigned Granlund-Montgomery preheader reciprocal `(m, sh1, sh2)` for runtime divisor
-    // `d` (`d != 0`, `ty` is `T_I32` or `T_I64`) into the block currently being appended at the end of `b.insts`.
-    // For every `x` of type `ty`: `t = mulhu(x, m); q = (((x - t) >> sh1) + t) >> sh2` equals `x / d`.
     fn emit_gm_preheader(b: &mut Body, ty: u8, d: Value, from: u32) (Value, Value, Value) {
         let w = type_bits(ty, 8) as u64;
         let c0 = b.push_at(iconst_of(ty, 0), from);
@@ -24207,7 +21979,6 @@ extend LoopOpt {
             let m = b.push_at(bin(O_ADD, T_I32, q32, c1), from);
             return (m, sh1, sh2);
         }
-        // `ty == T_I64`: exact branchless Knuth 2-limb 32-bit division of `(rem_hi * 2^64) / d` (`rem_hi < d`, `d != 0`).
         let s = b.push_at(Inst { op: O_CLZ, ty: T_I64, aux: CNT_NONZERO, a: d, b: VNONE, c: VNONE }, from);
         let vn = b.push_at(bin(O_SHL, T_I64, d, s), from);
         let c32 = b.push_at(iconst_of(T_I64, 32), from);
@@ -24216,7 +21987,6 @@ extend LoopOpt {
         let vn1 = b.push_at(bin(O_LSHR, T_I64, vn, c32), from);
         let vn0 = b.push_at(bin(O_AND, T_I64, vn, cmask), from);
         let un32 = b.push_at(bin(O_SHL, T_I64, rem_hi, s), from);
-        // High 32-bit quotient digit `q1 = floor((un32 * 2^32) / vn)`.
         let q1_0 = b.push_at(bin(O_UDIV, T_I64, un32, vn1), from);
         let p1_0 = b.push_at(bin(O_MUL, T_I64, q1_0, vn1), from);
         let r1_0 = b.push_at(bin(O_SUB, T_I64, un32, p1_0), from);
@@ -24238,11 +22008,9 @@ extend LoopOpt {
         let adj1b = b.push_at(bin(O_AND, T_I8, lt1b, or1b), from);
         let sub1b = b.push_at(Inst { op: O_SELECT, ty: T_I64, aux: 0, a: adj1b, b: c1, c: c0 }, from);
         let q1 = b.push_at(bin(O_SUB, T_I64, q1_1, sub1b), from);
-        // Remainder `un21 = (un32 << 32) - q1 * vn`.
         let un32_hi = b.push_at(bin(O_SHL, T_I64, un32, c32), from);
         let q1_vn = b.push_at(bin(O_MUL, T_I64, q1, vn), from);
         let un21 = b.push_at(bin(O_SUB, T_I64, un32_hi, q1_vn), from);
-        // Low 32-bit quotient digit `q0 = floor((un21 * 2^32) / vn)`.
         let q0_0 = b.push_at(bin(O_UDIV, T_I64, un21, vn1), from);
         let p0_0 = b.push_at(bin(O_MUL, T_I64, q0_0, vn1), from);
         let r0_0 = b.push_at(bin(O_SUB, T_I64, un21, p0_0), from);
@@ -24270,9 +22038,6 @@ extend LoopOpt {
         return (m, sh1, sh2);
     }
 
-    // Rewrite every `O_UDIV(x, d)` and `O_UREM(x, d)` of type `ty` inside `target_blocks` to use hoisted
-    // Granlund-Montgomery `(m, sh1, sh2)`, rebuilding only affected blocks and remapping all uses (including
-    // `VFLAG` overflow flags and `O_SWITCH` edges) across the body.
     fn rewrite_div_in_blocks(
         self: &mut Self,
         b: &mut Body,
@@ -24493,9 +22258,6 @@ extend LoopOpt {
         }
     }
 
-    // Hoist a loop-invariant runtime unsigned divisor `d` (`O_UDIV`/`O_UREM` on `T_I32`/`T_I64`) into a
-    // preheader Granlund-Montgomery reciprocal `(m, sh1, sh2)`, guarded on `trips >= 8` (and `d != 0`).
-    // Returns 0 (unchanged), 1 (in-place without duplicating the loop), or 2 (versioned on `trips >= 8`).
     fn hoist_div_reciprocal(self: &mut Self, b: &mut Body, ptr: u32, h: u32, p: u32, u: u32, dpre: []u32, dpost: []u32) u32 {
         let hb = b.blocks[h as usize];
         if (hb.flags & (BLOCK_COLD | BLOCK_EPI)) != 0 {
@@ -24505,7 +22267,6 @@ extend LoopOpt {
         if tp.op != O_JMP || b.edge_target(tp.a) != h {
             return 0;
         }
-        // 1. Find a loop-invariant non-constant unsigned divisor `(d, d_ty)` with a loop-varying dividend.
         let mut d = VNONE;
         let mut d_ty: u8 = T_NONE;
         let mut total_insts: u32 = 0;
@@ -24531,7 +22292,6 @@ extend LoopOpt {
         if d == VNONE {
             return 0;
         }
-        // Verify `p` is the sole outside predecessor of `h`.
         for k in 0..b.blocks.len() as u32 {
             if k == p || self.inl[k as usize] {
                 continue;
@@ -24544,7 +22304,6 @@ extend LoopOpt {
             }
         }
         let known_nz = LoopOpt::is_known_nonzero(b, p, d);
-        // 2. Determine constant or symbolic trip count (`>= 8` required).
         let mut const_trips = self.trip(b, ptr, h, p, u, h);
         if const_trips == 0 && u != h {
             const_trips = self.trip(b, ptr, h, p, u, u);
@@ -24552,7 +22311,6 @@ extend LoopOpt {
         if const_trips != 0 && const_trips < 8 {
             return 0;
         }
-        // If `const_trips >= 8 && known_nz`, transform in-place with zero loop duplication.
         if const_trips >= 8 && known_nz {
             let pb = b.blocks[p as usize];
             let p_term = pb.start + pb.len - 1;
@@ -24586,7 +22344,6 @@ extend LoopOpt {
             self.rewrite_div_in_blocks(b, &tgt, d_ty, d, m, sh1, sh2);
             return 1;
         }
-        // Otherwise version the loop guarded on `trips >= 8` (and `d != 0` when `!known_nz`).
         if self.lblocks.len() > 8 || total_insts > 48 {
             return 0;
         }
@@ -24691,7 +22448,6 @@ extend LoopOpt {
         if !self.close(b, h, dpre, dpost) {
             return 0;
         }
-        // Clone the loop into `first..first+nl`, header `hc`.
         let first = b.blocks.len() as u32;
         let nl = self.lblocks.len() as u32;
         fill(&mut self.bmap, b.blocks.len(), NONE);
@@ -24700,7 +22456,6 @@ extend LoopOpt {
         }
         let hc = first + self.lpos(h);
         self.copy(b, h, hc);
-        // Build guard block `gb`, fast reciprocal preheader `p_rec -> hc`, and slow preheader `p_slow -> h`.
         let gb = b.blocks.len() as u32;
         let g_ps = b.params.len() as u32;
         for q in 0..hb.param_len as u32 {
@@ -24750,7 +22505,6 @@ extend LoopOpt {
         }
         self.inl.push(false);
         self.proxy.push(self.proxy[p as usize]);
-        // Fast preheader `p_rec`: compute `(m, sh1, sh2)` and jump to `hc`.
         let r_ps = b.params.len() as u32;
         self.args.truncate(0);
         for q in 0..hb.param_len as u32 {
@@ -24773,14 +22527,11 @@ extend LoopOpt {
         }
         self.inl.push(false);
         self.proxy.push(self.proxy[p as usize]);
-        // Slow preheader `p_slow -> h` (marked cold/no-vec so it will not re-version).
         self.jump_block(b, h, h, p);
         b.blocks.index_mut(p_slow as usize).flags |= BLOCK_UNLIKELY | BLOCK_COLD;
         b.blocks.index_mut(h as usize).flags |= BLOCK_COLD | BLOCK_NOVEC;
-        // Redirect preheader `p -> gb`.
         let pe = term(b, p).a;
         b.pool[pe as usize] = gb;
-        // Rewrite all `O_UDIV`/`O_UREM` by `d` inside the cloned fast loop `first..first+nl`.
         let mut tgt = Vector::<u32>::with_capacity(nl as usize);
         for x in 0..nl {
             tgt.push(first + x);
@@ -24789,8 +22540,6 @@ extend LoopOpt {
         return 2;
     }
 
-    // Whether a dominating single-predecessor branch into `pre` guarantees `k_val >= 1` when `k_val` is
-    // `x - 1` (via `x >u 1` / `x >=u 2`) or `x - y` (via `y <u x` / `x >u y`).
     const fn is_known_pos_diff(b: &Body, pre: u32, k_val: Value) bool {
         if k_val == VNONE || (k_val & (VPARAM | VFLAG)) != 0 {
             return false;
@@ -24841,13 +22590,11 @@ extend LoopOpt {
             if cond != VNONE && (cond & (VPARAM | VFLAG)) == 0 && b.insts[cond as usize].op == O_ICMP {
                 let cm = b.insts[cond as usize];
                 let cc = ast::pick(holds, cm.aux, opposite(cm.aux));
-                // Check `lo_v <u hi_v` (or `hi_v >u lo_v`).
                 if lo_v != VNONE {
                     if cc == C_ULT && cm.a == lo_v && cm.b == hi_v || cc == C_UGT && cm.a == hi_v && cm.b == lo_v {
                         return true;
                     }
                 }
-                // Check `hi_v >u 1` or `hi_v >=u 2` when `k_val == hi_v - 1`.
                 if lo_is_one {
                     if cm.a == hi_v && is_const(b, cm.b) {
                         let c = raw_const(b, cm.b);
@@ -24867,15 +22614,12 @@ extend LoopOpt {
         return false;
     }
 
-    // Whether `[0, vn)` and `[k_val - vn + 1, k_val]` are provably disjoint (`vn == 0 || 2 * vn <= k_val + 1`)
-    // for same-base forward (`VK_ADDR`) vs reverse (`VK_RADDR`) vectorization without runtime overlap checks.
     const fn half_range_apart(self: &Self, b: &Body, vn0: Value, k_val: Value) bool {
         if vn0 == VNONE || k_val == VNONE {
             return false;
         }
         let mut vn = vn0;
         let mut guarded_k_nz = false;
-        // Unwrap `select(cond, t_pos, 0)` (or `select(cond, 0, t_pos)`), noting when `cond` guarantees `k_val >= 1`.
         if (vn & (VPARAM | VFLAG)) == 0 && b.insts[vn as usize].op == O_SELECT {
             let st = b.insts[vn as usize];
             let c_z = is_const(b, st.c) && raw_const(b, st.c) == 0;
@@ -24912,7 +22656,6 @@ extend LoopOpt {
             return false;
         }
         let nt = b.insts[vn as usize];
-        // Pattern 1: `vn = ((k_val - 1) >> 1) + 1` (normalized converging loop) when `k_val >= 1` is guaranteed.
         if nt.op == O_ADD {
             let half = if is_const(b, nt.b) && raw_const(b, nt.b) == 1 {
                 nt.a
@@ -24930,7 +22673,6 @@ extend LoopOpt {
                         b,
                         dt.b,
                     ) && raw_const(b, dt.b) == all1 || dt.b == k_val && is_const(b, dt.a) && raw_const(b, dt.a) == all1);
-                    // Also handle reassociated `(x - 1) - 1 -> x + (-2)` when `k_val` is `x - 1`.
                     if !is_km1 && (k_val & (VPARAM | VFLAG)) == 0 {
                         let kt = b.insts[k_val as usize];
                         let kx = if kt.op == O_SUB && is_const(b, kt.b) && raw_const(b, kt.b) == 1 {
@@ -24960,7 +22702,6 @@ extend LoopOpt {
                 }
             }
         }
-        // Pattern 2 / 3: `vn = N >> 1` (or `N / 2`) where `k_val == N - 1` or `k_val == N`.
         let n_src = if nt.op == O_LSHR && is_const(b, nt.b) && raw_const(b, nt.b) == 1 || nt.op == O_UDIV && is_const(
             b,
             nt.b,
@@ -24988,15 +22729,10 @@ extend LoopOpt {
         return false;
     }
 
-    // Normalize a converging two-pointer loop (`while i <u j` with `i += 1`, `j -= 1`) into a counted loop
-    // `k in 0..trips` (`trips = select(i0 <u j0, ((j0 - i0 - 1) >> 1) + 1, 0)`) with shifted base
-    // `base_lo = ptradd(base, i0 * scale)` so `base[i]` becomes `base_lo[k]` (`VK_ADDR`) and `base[j]`
-    // becomes `base_lo[(j0 - i0) - k]` (`VK_RADDR`), feeding `vplan`/`vectorize` (`vreverse`).
     fn normalize_converging(self: &mut Self, b: &mut Body, ptr: u32, h: u32, p: u32, u: u32) bool {
         if u == h || self.lblocks.len() < 2 {
             return false;
         }
-        // Header `h` must only test `pv_i <u pv_j` and branch to `body_blk` (0 args) or `exit_blk` (0 args).
         let hb = b.blocks[h as usize];
         if hb.len != 2 || hb.param_len < 2 {
             return false;
@@ -25055,7 +22791,6 @@ extend LoopOpt {
         if i0 == VNONE || j0 == VNONE || self.defined_in(i0) || self.defined_in(j0) {
             return false;
         }
-        // Verify `p` is the sole outside predecessor of `h`, and `u` has the sole back-edge to `h`.
         let mut back_ed = NONE;
         for k in 0..b.blocks.len() as u32 {
             if k == p {
@@ -25093,8 +22828,6 @@ extend LoopOpt {
         if !ok_i || !ok_j {
             return false;
         }
-        // Verify `pv_i`, `pv_j`, `nx_i`, `nx_j` do not escape outside the loop, and `nx_i`/`nx_j` have no
-        // non-back-edge value uses inside the loop (overflow flags `VFLAG | nx_i`, `VFLAG | nx_j` fold to 0).
         let mut need_i_val = false;
         let mut need_j_val = false;
         let mut need_ridx = false;
@@ -25114,7 +22847,6 @@ extend LoopOpt {
                 if in_l && (idx == nx_i || idx == nx_j) {
                     continue;
                 }
-                // Check direct `ptradd(inv_base, pv_i|pv_j * scale)` inside the loop.
                 if in_l && idx_ptr_width && t.op == O_PTRADD && !self.defined_in(t.a) && t.c == 0 && scale_of(t) != 0 && (t.b == pv_i || t.b == pv_j) {
                     if t.b == pv_j {
                         need_ridx = true;
@@ -25149,7 +22881,6 @@ extend LoopOpt {
                         continue;
                     }
                     if v == nx_i || v == nx_j {
-                        // Allowed only on `back_ed` at positions `q_i` / `q_j` (checked on terminator below).
                         if !(k == u && idx == bk.start + bk.len - 1) {
                             return false;
                         }
@@ -25167,7 +22898,6 @@ extend LoopOpt {
                         need_j_val = true;
                     }
                 }
-                // Verify `nx_i` / `nx_j` only appear on `back_ed` at `q_i` / `q_j` in `u`'s terminator.
                 if k == u && idx == bk.start + bk.len - 1 {
                     let tu = t;
                     for ei in 0..edge_count(tu) {
@@ -25182,7 +22912,6 @@ extend LoopOpt {
                 }
             }
         }
-        // Build preheader block `p_norm` on `p -> h`: compute `diff`, `trips`, and shifted bases `base_lo`.
         let pb = b.blocks[p as usize];
         let p_term = pb.start + pb.len - 1;
         let p_norm = b.blocks.len() as u32;
@@ -25234,7 +22963,6 @@ extend LoopOpt {
         let no_vals: []Value = [];
         let e_p_pnorm = b.edge(p_norm, no_vals);
         b.insts[p_term as usize] = Inst { op: O_JMP, ty: T_NONE, aux: 0, a: e_p_pnorm, b: VNONE, c: VNONE };
-        // Build new header parameter list `[k_param, ...other_params]` for `h`.
         let new_ps = b.params.len() as u32;
         b.params.push(ty);
         self.powner.push(h);
@@ -25254,10 +22982,8 @@ extend LoopOpt {
         let k_param = VPARAM | new_ps;
         b.blocks.index_mut(h as usize).param_start = new_ps;
         b.blocks.index_mut(h as usize).param_len = (old_np - 1) as u16;
-        // Rewrite header `h`: `cmp_i = icmp.ult k_param, trips; br cmp_i, e_in, e_out`.
         b.insts[cmp_i as usize] = Inst { op: O_ICMP, ty: T_I8, aux: C_ULT, a: k_param, b: trips, c: 0 };
         b.insts[br_i as usize] = Inst { op: O_BR, ty: T_NONE, aux: 0, a: cmp_i, b: e_in, c: e_out };
-        // Rebuild non-header loop blocks (`body_blk` first so `ridx`/`i_val`/`j_val`/`ovf_zero` dominate the body).
         let orig_ni = b.insts.len();
         let mut rmap = Vector::<Value>::with_capacity(orig_ni);
         fill(&mut rmap, orig_ni, VNONE);
@@ -25265,7 +22991,6 @@ extend LoopOpt {
         let mut i_val = k_param;
         let mut j_val = VNONE;
         let mut ovf_zero = VNONE;
-        // Rebuild `body_blk` first, then any remaining non-`h` loop blocks.
         let mut order_blks = Vector::<u32>::with_capacity(self.lblocks.len());
         order_blks.push(body_blk);
         for li_b in 0..self.lblocks.len() {
@@ -25356,8 +23081,6 @@ extend LoopOpt {
                 self.owner.push(k);
             }
         }
-        // Remap old header params (`pv_i -> i_val`, `pv_j -> j_val`, others -> `param_map`), rebuilt instructions,
-        // and overflow flags (`VFLAG | nx_i` / `VFLAG | nx_j` -> `ovf_zero`) across all blocks.
         let map_v = |v: Value| {
             if v == VNONE {
                 return v;
@@ -25394,10 +23117,6 @@ extend LoopOpt {
         return true;
     }
 
-    // Eliminate provably non-overflowing unsigned `O_ADDO` accumulations in a constant-trip counted linear
-    // trap-chain loop `h`: when `acc` starts at constant `acc0` and adds `step` (constant, `iv`, `iv % u`,
-    // or a carried modular-step `rem <= r0 + k`) over `T` trips with `acc0 + max_sum <= type_max`, rewrite
-    // `O_ADDO` to `O_ADD nuw` and fold every `O_BR` on its overflow flag to `O_JMP` to the non-trap target.
     fn prove_bounded_addo(self: &mut Self, b: &mut Body, h: u32, p: u32, u: u32) bool {
         let (ok, is_top, entry_ed, back_ed, back_is_b, _) = self.linear_trap_chain(b, h, p, u, false);
         if !ok {
@@ -25412,7 +23131,6 @@ extend LoopOpt {
             return false;
         }
         let cmp = b.insts[tcmp.a as usize];
-        // Find a `+1` unsigned IV with constant start `j0` and constant upper bound `n_bound > j0`.
         let mut iv = VNONE;
         let mut j0: u64 = 0;
         let mut trips: u64 = 0;
@@ -25593,8 +23311,6 @@ extend LoopOpt {
             if !bound_ok || max_sum > max_u128 - acc0 {
                 continue;
             }
-            // Verify every use of `VFLAG | nx` across the function is an `O_BR` testing it directly,
-            // so we can replace `O_BR(flag, trap, cont)` with `O_JMP(cont)` and rewrite `nx` to `O_ADD nuw`.
             let flag = VFLAG | nx;
             let mut flag_ok = true;
             let mut br_insts = Vector::<u32>::new();
@@ -25666,9 +23382,6 @@ extend LoopOpt {
         return changed;
     }
 
-    // Proved unsigned upper bound for integer value `v` (`u64::MAX` when unknown), combining
-    // `Body.bools`, `Body.ranges`, `Body.field_ranges`, dominating `O_ASSUME` in block 0 / preheader
-    // `p`, and structural bounds (`iconst`, `zext`, `and`, `urem`, `lshr`, `|a - b|`, `select`).
     const fn value_ubound(b: &Body, p: u32, v: Value, depth: u32) u64 {
         if depth == 0 || v == VNONE || (v & VFLAG) != 0 {
             return u64::MAX;
@@ -25680,7 +23393,6 @@ extend LoopOpt {
         let bits = type_bits(ty, 8);
         let max_v = mask_of(bits);
         let mut best = u64::MAX;
-        // 1. Entry parameter ranges & bools.
         let pk = entry_param_idx(b, v);
         if pk != NONE {
             if pk < 64 && (b.bools >> pk as u64 & 1) != 0 {
@@ -25699,7 +23411,6 @@ extend LoopOpt {
                 k += 3;
             }
         }
-        // 2. Entry field ranges (e.g. slice length or struct bound from `requires`) and `REF_INNER` view length.
         if pk == NONE {
             if b.refs.len() != 0 {
                 let vu = view_len_ubound(b, v);
@@ -25725,7 +23436,6 @@ extend LoopOpt {
                 }
             }
         }
-        // 3. Dominating `O_ASSUME(AK_COND, icmp)` in block 0 and preheader `p`.
         for pass in 0..2u32 {
             let blk = if pass == 0 {
                 0u32
@@ -25881,7 +23591,6 @@ extend LoopOpt {
         return best;
     }
 
-    // Proved unsigned lower bound for integer value `v` (`0` when unknown).
     const fn value_lbound(b: &Body, p: u32, v: Value) u64 {
         if v == VNONE || (v & VFLAG) != 0 {
             return 0;
@@ -25967,7 +23676,6 @@ extend LoopOpt {
         return best;
     }
 
-    // Find a `+1` unsigned IV `(iv, iv_ty, j0, bound)` in a `linear_trap_chain` loop.
     const fn find_counted_iv(
         self: &Self,
         b: &Body,
@@ -26026,8 +23734,6 @@ extend LoopOpt {
         return none;
     }
 
-    // Verify every use of `VFLAG | nx` across `b` is an `O_BR` inside `self.lblocks` branching to a cold
-    // trap on `.b` and an in-loop block on `.c`; append those branch blocks to `out_blks`.
     fn addo_flag_brs(self: &mut Self, b: &Body, nx: u32, out_blks: &mut Vector<u32>) bool {
         let flag = VFLAG | nx;
         let before = out_blks.len();
@@ -26077,9 +23783,6 @@ extend LoopOpt {
         return out_blks.len() > before;
     }
 
-    // Version a counted loop whose unsigned `O_ADDO` reductions add values with a small static upper bound
-    // `M <= 65535` (e.g. `u8`/`u16` `zext`, `|u8 - u8|` SAD): under `n <= j0 + (MAX - acc0) / M`, the fast
-    // copy drops the overflow traps and rewrites `O_ADDO` to `O_ADD nuw`, unlocking auto-vectorization.
     fn version_bounded_addo(self: &mut Self, b: &mut Body, h: u32, p: u32, u: u32, dpre: []u32, dpost: []u32) bool {
         let (ok, is_top, entry_ed, back_ed, back_is_b, _) = self.linear_trap_chain(b, h, p, u, false);
         if !ok {
@@ -26176,8 +23879,6 @@ extend LoopOpt {
         self.wq = NONE;
         self.gcond = C_ULE;
         self.version(b, h, p, VNONE);
-        // Rewrite each cloned `O_ADDO` in the fast copy to `O_ADD nuw` immediately so the next round
-        // sees a plain non-trapping reduction.
         for k in 0..addo_nxs.len() {
             let nc = self.imap[addo_nxs[k] as usize];
             let tc = b.insts[nc as usize];
@@ -26186,9 +23887,6 @@ extend LoopOpt {
         return true;
     }
 
-    // Speculatively widen a pure read-only counted `T_I32` unsigned `O_ADDO` sum reduction into a trap-free
-    // `T_I64` accumulation loop (guarded by `trips <= 0xFFFF_FFFF` so `u64` cannot wrap) with a post-loop
-    // `acc64 <= 0xFFFF_FFFF` check that falls back to the original checked scalar loop on overflow.
     fn widen_checked_sum(self: &mut Self, b: &mut Body, h: u32, p: u32, u: u32, dpre: []u32, dpost: []u32) bool {
         let (ok, is_top, entry_ed, back_ed, back_is_b, _) = self.linear_trap_chain(b, h, p, u, false);
         if !ok {
@@ -26199,7 +23897,6 @@ extend LoopOpt {
             return false;
         }
         let hb = b.blocks[h as usize];
-        // Find a unique `T_I32` unsigned `O_ADDO` reduction header parameter.
         let mut acc_q = NONE;
         let mut acc_v = VNONE;
         let mut acc_nx = VNONE;
@@ -26235,8 +23932,6 @@ extend LoopOpt {
         }
         let trap_blk = br_blks[0];
         let cmp_blk = ast::pick(is_top, h, u);
-        // Verify the loop is pure read-only (no stores/calls/volatile/other traps) and `acc_v`/`acc_nx` have
-        // no unexpected in-loop uses.
         for x in 0..self.lblocks.len() {
             let k = self.lblocks[x];
             let bk = b.blocks[k as usize];
@@ -26289,7 +23984,6 @@ extend LoopOpt {
         if acc_slot == NONE {
             return false;
         }
-        // Build the widened clone `hc..`, guard `gb`, fast/slow preheaders, and post-check exit blocks.
         let first = b.blocks.len() as u32;
         let nl = self.lblocks.len() as u32;
         fill(&mut self.bmap, b.blocks.len(), NONE);
@@ -26315,7 +24009,6 @@ extend LoopOpt {
             let bk = b.blocks[self.lblocks[x] as usize];
             for i in bk.start..bk.start + bk.len {
                 if i == acc_nx {
-                    // Reserve `zext.i64` followed by `add.i64` (mapped to `acc_nx`).
                     ni += 1;
                 }
                 self.imap[i as usize] = ni;
@@ -26401,7 +24094,6 @@ extend LoopOpt {
             self.inl.push(false);
         }
         let l0 = b.locs[hb.start as usize];
-        // 1. Guard block `gb`: `n <=u j0 + 0xFFFF_FFFF` (for `T_I64`) -> `pre_fast` else `pre_slow`.
         let gb_ps = b.params.len() as u32;
         self.args.truncate(0);
         for q in 0..hb.param_len as u32 {
@@ -26436,7 +24128,6 @@ extend LoopOpt {
         }
         self.inl.push(false);
         self.proxy.push(self.proxy[p as usize]);
-        // 2. Fast preheader `pre_fast`: `zext.i64(acc0)` -> `hc`.
         let pf_ps = b.params.len() as u32;
         for q in 0..hb.param_len as u32 {
             let pt = b.params[(hb.param_start + q) as usize];
@@ -26467,13 +24158,11 @@ extend LoopOpt {
         }
         self.inl.push(false);
         self.proxy.push(self.proxy[p as usize]);
-        // 3. Slow preheader `pre_slow` (`BLOCK_UNLIKELY | BLOCK_COLD`) -> `h`.
         self.jump_block(b, h, h, p);
         b.blocks.index_mut(pre_slow as usize).flags |= BLOCK_UNLIKELY | BLOCK_COLD;
         if b.counts.len() == b.blocks.len() {
             b.counts[pre_slow as usize] = 0;
         }
-        // 4. Exit check `ex_chk`: test `acc64_out >u 0xFFFF_FFFF` -> `fallback` else `ok_exit`.
         let ec_ps = b.params.len() as u32;
         for s in 0..ex_nargs {
             let a = b.edge_arg(exit_ed, s);
@@ -26504,7 +24193,6 @@ extend LoopOpt {
         }
         self.inl.push(false);
         self.proxy.push(self.proxy[p as usize]);
-        // 5. `ok_exit`: `trunc.i32(acc64_out)` -> `orig_ex_blk`.
         let ok_start = b.insts.len() as u32;
         let acc32 = vpush(
             b,
@@ -26532,7 +24220,6 @@ extend LoopOpt {
         }
         self.inl.push(false);
         self.proxy.push(self.proxy[p as usize]);
-        // 6. `fallback` (`BLOCK_UNLIKELY | BLOCK_COLD`): re-enter `pre_slow` with original `gb` args.
         let fb_start = b.insts.len() as u32;
         self.args.truncate(0);
         for q in 0..hb.param_len as u32 {
@@ -26560,7 +24247,6 @@ extend LoopOpt {
         self.owner.push(fallback);
         self.inl.push(false);
         self.proxy.push(self.proxy[p as usize]);
-        // Wire preheader `p -> gb` and mark original slow loop `h` cold + `BLOCK_NOVEC`.
         let pe = term(b, p).a;
         b.pool[pe as usize] = gb;
         b.blocks.index_mut(h as usize).flags |= BLOCK_NOVEC;
@@ -26570,8 +24256,6 @@ extend LoopOpt {
         return true;
     }
 
-    // If `v` is an `O_LOAD` (`T_PTR`) of an `@owned` pointer field from a non-escaping (`OBJ_PRIVATE`)
-    // local stack slot, return that slot index; else NONE.
     const fn owned_slot_load(self: &Self, b: &Body, cl: Classes, ptr: u32, v: Value) u32 {
         if v == VNONE || (v & (VPARAM | VFLAG)) != 0 || ptr == 0 {
             return NONE;
@@ -26606,9 +24290,6 @@ extend LoopOpt {
         return sl;
     }
 
-    // Whether local stack slot `sl` is unmodified (no store/memcpy/memset/call/atomic taking an address
-    // derived from `sl`) on every path from `def_inst` to `stop_blk` (and throughout `oh` when `oh != NONE`
-    // and throughout the current inner loop `self.lblocks`).
     fn slot_unmodified_to(self: &mut Self, b: &Body, sl: u32, def_inst: Value, stop_blk: u32, oh: u32) bool {
         if def_inst == VNONE || (def_inst & (VPARAM | VFLAG)) != 0 || def_inst as usize >= self.owner.len() {
             return false;
@@ -26618,12 +24299,10 @@ extend LoopOpt {
         if def_blk as usize >= nb || stop_blk as usize >= nb {
             return false;
         }
-        // Check instructions strictly after `def_inst` in `def_blk`.
         let db = b.blocks[def_blk as usize];
         if slot_touched_range(b, sl, def_inst + 1, db.start + db.len) {
             return false;
         }
-        // Build predecessor lists on demand (only called when `apart` fails on a swapped/owned pair).
         let mut preds = Vector::<Vector<u32>>::new();
         for _ in 0..nb {
             preds.push(Vector::<u32>::new());
@@ -26642,7 +24321,6 @@ extend LoopOpt {
         let mut vis = Vector::<bool>::new();
         fill(&mut vis, nb, false);
         let mut q = Vector::<u32>::new();
-        // Seed BFS with the inner loop blocks, `stop_blk`, and all predecessors of `oh` (if any).
         for i in 0..self.lblocks.len() {
             let lb = self.lblocks[i];
             if lb as usize < nb && !vis[lb as usize] {
@@ -26672,11 +24350,9 @@ extend LoopOpt {
             let cur = q[qi];
             qi += 1;
             if cur == def_blk {
-                // Do not expand past `def_blk`.
                 continue;
             }
             if cur == 0 {
-                // Reached function entry without passing through `def_blk`: `def_blk` does not dominate.
                 return false;
             }
             let cb = b.blocks[cur as usize];
@@ -26694,19 +24370,15 @@ extend LoopOpt {
         return true;
     }
 
-    // Whether two base pointer root values `ra` and `rb` are provably disjoint throughout the current loop
-    // (and enclosing loop `oh`, if any).
     fn roots_disjoint(self: &mut Self, b: &Body, ptr: u32, cl: Classes, ra: Value, rb: Value, oh: u32) bool {
         if ra == rb || ra == VNONE || rb == VNONE {
             return false;
         }
-        // Distinct local stack slots.
         let sa = slot_of_addr(b, ra);
         let sb = slot_of_addr(b, rb);
         if sa != NONE && sb != NONE && sa != sb {
             return true;
         }
-        // `@owned` pointer fields loaded from non-escaping (`OBJ_PRIVATE`) local stack slots.
         let oa = self.owned_slot_load(b, cl, ptr, ra);
         let ob = self.owned_slot_load(b, cl, ptr, rb);
         let stop = self.latch;
@@ -26722,8 +24394,6 @@ extend LoopOpt {
         return false;
     }
 
-    // Prove two pointer bases `base_a` and `base_b` disjoint when they are either directly disjoint roots
-    // or swapped/permuted parameters of an enclosing loop header `oh` (2-color partition induction).
     fn swapped_apart_bases(self: &mut Self, b: &Body, ptr: u32, cl: Classes, base_a: Value, base_b: Value) bool {
         let va = strip_ptr_cast(b, base_a);
         let vb = strip_ptr_cast(b, base_b);
@@ -26733,7 +24403,6 @@ extend LoopOpt {
         if self.roots_disjoint(b, ptr, cl, va, vb, NONE) {
             return true;
         }
-        // Check if one or both are parameters of an enclosing loop header `oh` (`!self.inl[oh]`).
         let pa_blk = if (va & VPARAM) != 0 && (va & VFLAG) == 0 && (va & ~VPARAM) as usize < self.powner.len() {
             let bl = self.powner[(va & ~VPARAM) as usize];
             if !self.inl[bl as usize] {
@@ -26767,7 +24436,6 @@ extend LoopOpt {
         if np == 0 || np > 32 {
             return false;
         }
-        // Collect all incoming edges into `oh`.
         let mut inc = Vector::<u32>::new();
         for k in 0..b.blocks.len() {
             let kt = term(b, k as u32);
@@ -26782,14 +24450,12 @@ extend LoopOpt {
         if inc.len() < 2 {
             return false;
         }
-        // Case 1: Both `va` and `vb` are distinct params of the same enclosing header `oh` (2-color swap).
         if pa_blk == oh && pb_blk == oh {
             let ia = (va & ~VPARAM) - ob.param_start;
             let ib = (vb & ~VPARAM) - ob.param_start;
             if ia == ib || ia >= np || ib >= np {
                 return false;
             }
-            // Find an entry edge where neither `ia` nor `ib` comes from a param of `oh`.
             let mut e0 = NONE;
             let mut root_a = VNONE;
             let mut root_b = VNONE;
@@ -26806,7 +24472,6 @@ extend LoopOpt {
             if e0 == NONE || !self.roots_disjoint(b, ptr, cl, root_a, root_b, oh) {
                 return false;
             }
-            // Color every parameter of `oh` by `e0`: 1 = root_a, 2 = root_b, 0 = other.
             let mut color: [u8; 32] = [0; 32];
             for k in 0..np {
                 let rv = strip_ptr_cast(b, b.edge_arg(e0, k));
@@ -26819,7 +24484,6 @@ extend LoopOpt {
             if color[ia as usize] != 1 || color[ib as usize] != 2 {
                 return false;
             }
-            // Verify every incoming edge preserves or flips the `{1}` vs `{2}` partition across all colored params.
             for ei in 0..inc.len() {
                 let ed = inc[ei];
                 let a0 = strip_ptr_cast(b, b.edge_arg(ed, ia));
@@ -26871,8 +24535,6 @@ extend LoopOpt {
             }
             return true;
         }
-        // Case 2: One (`vp`) is a param of `oh` cycling among a closed set of roots, and the other (`other`)
-        // is invariant outside `oh` (`other` is disjoint from every root in `vp`'s closure).
         let (vp, other) = if pa_blk == oh && pb_blk == NONE {
             (va, vb)
         } else if pb_blk == oh && pa_blk == NONE {
@@ -26887,8 +24549,6 @@ extend LoopOpt {
         if ip >= np {
             return false;
         }
-        // Compute transitive closure of `oh` params reachable backward from `ip` along incoming edges,
-        // collecting all non-`oh`-param entry roots.
         let mut pmask: u32 = 1u32 << ip;
         let mut roots = Vector::<Value>::new();
         let mut changed = true;
@@ -26926,9 +24586,6 @@ extend LoopOpt {
         return true;
     }
 
-    // Eliminate a preheader `O_MEMSET(base, _, N * elem_bytes)` immediately before a trap-free counted
-    // loop `0..N` that unconditionally stores `elem_bytes` to `ptradd(base, j * elem_bytes)` for every
-    // `j in 0..N` with no intervening reads of `base`.
     fn dead_memset_before_loop(self: &mut Self, b: &mut Body, ptr: u32, h: u32, p: u32, u: u32, cl: Classes) bool {
         let mut is_top = false;
         let mut body_blk = h;
@@ -27005,7 +24662,6 @@ extend LoopOpt {
             return false;
         }
         let hb = b.blocks[h as usize];
-        // Find a `+1` IV starting at `0` whose upper bound `n_val` is tested by `ct`.
         let mut iv = VNONE;
         let mut n_val = VNONE;
         for q in 0..hb.param_len as u32 {
@@ -27053,14 +24709,12 @@ extend LoopOpt {
         if iv == VNONE || n_val == VNONE {
             return false;
         }
-        // If `p` conditionally enters bottom-tested `h`, ensure `p` only skips `h` when `n_val == 0`.
         if p_guarded_zero {
             let enter_true = b.edge_target(p_term.b) == h;
             if !branch_skips_only_zero(b, p_term.a, enter_true, n_val) {
                 return false;
             }
         }
-        // Scan `body_blk`: must be trap-free and contain an unconditional `base[iv] = val` store.
         let bb = b.blocks[body_blk as usize];
         let mut store_i = NONE;
         let mut base = VNONE;
@@ -27092,14 +24746,11 @@ extend LoopOpt {
         if store_i == NONE {
             return false;
         }
-        // Verify no load in `body_blk` may alias the store.
         for i in bb.start..bb.start + bb.len - 1 {
             if b.insts[i as usize].op == O_LOAD && !self.apart(cl, i, store_i) {
                 return false;
             }
         }
-        // Walk backward through `p` (and at most one single-predecessor block `p0` if `p` is a split preheader)
-        // looking for `O_MEMSET(base, _, n_val * eb)` with no intervening instruction that can read `base`.
         let base_owned_slot = self.owned_slot_load(b, cl, ptr, base);
         let base_owned_off = if base_owned_slot != NONE {
             let bt = b.insts[base as usize];
@@ -27112,8 +24763,6 @@ extend LoopOpt {
             -1i64
         };
         let base_slot = slot_of_addr(b, base);
-        // Compute reachable blocks from entry `0` so dead blocks left by earlier transforms in the same
-        // `Loops::run` call (e.g. `final_values` turning a prior fill loop into `O_MEMSET`) are ignored.
         let nb = b.blocks.len();
         let mut reach = Vector::<bool>::new();
         fill(&mut reach, nb, false);
@@ -27153,8 +24802,6 @@ extend LoopOpt {
                     continue;
                 }
                 if t.op == O_STORE {
-                    // Neither `memset` nor `store` reads `base`; reject only if `base` itself escapes via
-                    // the store or the store overwrites the `@owned` pointer field of `base_owned_slot`.
                     if t.b == base {
                         return false;
                     }
@@ -27183,8 +24830,6 @@ extend LoopOpt {
                     return false;
                 }
                 if t.op == O_CALL {
-                    // A call cannot observe `base` when `base` is an `@owned` buffer of an `OBJ_PRIVATE`
-                    // slot `base_owned_slot` and neither `base` nor `base_owned_slot` is passed to the call.
                     if base_owned_slot == NONE {
                         return false;
                     }
@@ -27211,8 +24856,6 @@ extend LoopOpt {
             if step == 11 {
                 break;
             }
-            // Walk backward to a unique reachable predecessor `p0`, or across a simple `pa -> pb -> cur_blk` /
-            // `pa -> cur_blk` diamond (e.g. `if n != 0 { memset(...) }` emitted by `final_values`).
             let mut pred0 = NONE;
             let mut pred1 = NONE;
             let mut n_preds: u32 = 0;
@@ -27250,7 +24893,6 @@ extend LoopOpt {
                 break;
             }
             if n_preds == 2 && pred0 != pred1 && pred0 != cur_blk && pred1 != cur_blk {
-                // Identify diamond `(pa, pb)` where `pa` branches to `{pb, cur_blk}` and `pb` jumps only to `cur_blk`.
                 let mut pa = NONE;
                 let mut pb = NONE;
                 let t0 = term(b, pred0);
@@ -27269,7 +24911,6 @@ extend LoopOpt {
                 if pa == NONE || pb == NONE {
                     break;
                 }
-                // Confirm `pb` has no other reachable predecessors besides `pa`.
                 let mut pb_preds: u32 = 0;
                 for k in 0..nb {
                     if !reach[k] {
@@ -27287,7 +24928,6 @@ extend LoopOpt {
                 if pb_preds != 1 {
                     break;
                 }
-                // Scan `pb` backward: if it holds our `O_MEMSET`, eliminate it; if it cannot read `base`, step to `pa`.
                 let pbb = b.blocks[pb as usize];
                 let mut p_ok = true;
                 let mut pidx = pbb.start + pbb.len - 1;
@@ -27351,12 +24991,6 @@ extend LoopOpt {
         return false;
     }
 
-    // ---- Loop interchange, 2D cache blocking/tiling, and indirect prefetch ----
-
-    // Decompose a memory address `addr0` (element size `elem`) inside a 2-level nest `(io, ji)` into:
-    //   (ok, i_kind, j_kind, injective)
-    // where `*_kind` is 0 (invariant), 1 (unit stride == elem), or 2 (strided > elem).
-    // `injective` is true when every `(io, ji)` maps to a distinct address or depends on at most one IV.
     const fn nest_addr_classify(
         self: &Self,
         b: &Body,
@@ -27394,7 +25028,6 @@ extend LoopOpt {
             }
             let sc = scale_of(t);
             if t.b != VNONE && sc != 0 {
-                // Collect up to 4 additive index terms from `t.b`.
                 let mut stack: [Value; 4] = [t.b, VNONE, VNONE, VNONE];
                 let mut sp: usize = 1;
                 let mut steps: u32 = 0;
@@ -27402,7 +25035,6 @@ extend LoopOpt {
                     steps += 1;
                     sp -= 1;
                     let mut v = stack[sp];
-                    // Strip ZEXT/SEXT wrappers.
                     for _ in 0..3 {
                         if v == VNONE || (v & (VPARAM | VFLAG)) != 0 {
                             break;
@@ -27452,7 +25084,6 @@ extend LoopOpt {
                     if vt.op == O_MUL && sc == elem {
                         let a = vt.a;
                         let c = vt.b;
-                        // Unwrap ZEXT/SEXT on either side.
                         let mut a0 = a;
                         if (a0 & (VPARAM | VFLAG)) == 0 && a0 != VNONE && (b.insts[a0 as usize].op == O_ZEXT || b.insts[a0 as usize].op == O_SEXT) {
                             a0 = b.insts[a0 as usize].a;
@@ -27550,7 +25181,6 @@ extend LoopOpt {
         return (true, i_kind, j_kind, inj);
     }
 
-    // Remap a body instruction using `self.lin_map` (both `pmap` and `imap`).
     fn nest_remap_inst(self: &Self, b: &mut Body, t0: Inst) Inst {
         let mut t = t0;
         let f = op_form(t.op);
@@ -27574,9 +25204,6 @@ extend LoopOpt {
         return t;
     }
 
-    // Prove that `v` is monotone in outer IV `io` over `[0, in_ - 1]` (`dir == 1`: non-decreasing unsigned,
-    // `dir == -1`: non-increasing unsigned), recording any arithmetic ops that require a runtime no-wrap
-    // check at `last_i = in_ - 1`.
     fn nest_val_mono(
         self: &Self,
         b: &Body,
@@ -27639,11 +25266,9 @@ extend LoopOpt {
             }
             return false;
         }
-        // `dir == -1` (non-increasing unsigned).
         if t.op == O_SELECT && t.a != VNONE && (t.a & (VPARAM | VFLAG)) == 0 {
             let ct = b.insts[t.a as usize];
             if ct.op == O_ICMP {
-                // `min(a, b)` of two non-increasing values is non-increasing.
                 let is_min_ab = (ct.aux == C_ULT || ct.aux == C_ULE) && t.b == ct.a && t.c == ct.b;
                 let is_min_ba = (ct.aux == C_UGT || ct.aux == C_UGE) && t.b == ct.b && t.c == ct.a;
                 if is_min_ab || is_min_ba {
@@ -27657,8 +25282,6 @@ extend LoopOpt {
                         depth + 1,
                     );
                 }
-                // `select(L >u x, tv, 0)` where `L` is invariant and `x` is non-decreasing:
-                // covers saturating subtraction `L - x` and strided capacity `((L - x - 1) >> c) + 1`.
                 let mut lim = VNONE;
                 let mut x = VNONE;
                 if ct.aux == C_UGT {
@@ -27682,7 +25305,6 @@ extend LoopOpt {
                         if tv.op == O_SUB && tv.a == lim && tv.b == x {
                             return true;
                         }
-                        // `((L - x - 1) >> c) + 1` or `((L - x - 1) / s) + 1`
                         if tv.op == O_ADD && is_const(b, tv.b) && raw_const(b, tv.b) == 1 && tv.a != VNONE && (tv.a & (VPARAM | VFLAG)) == 0 {
                             let q = b.insts[tv.a as usize];
                             let bits = ast::pick(tv.ty == T_I64, 64u64, 32u64);
@@ -27707,8 +25329,6 @@ extend LoopOpt {
         return false;
     }
 
-    // Prove that boolean `(v == want)` is monotone non-increasing over `io in [0, in_ - 1]`:
-    // holding at `io = in_ - 1` (with all `wraps` non-overflowing) guarantees it holds for every `io`.
     fn nest_bool_mono(
         self: &Self,
         b: &Body,
@@ -27805,10 +25425,6 @@ extend LoopOpt {
         return false;
     }
 
-    // Loop interchange and 2D cache blocking/tiling (`TILE = 32`) on a 2-level counted nest
-    // `(ho -> [chain_a] -> h -> u -> [chain_b] -> ho)`, including BCE-versioned nests whose entry chain
-    // branches on a monotone non-increasing bounds guard to a `BLOCK_COLD` fallback.
-    // Restores `self.shape(b, lb_at, lbs, h)` only if `self.inl` / `self.lblocks` was mutated before failing.
     fn nest_memory_opt(
         self: &mut Self,
         b: &mut Body,
@@ -27822,7 +25438,6 @@ extend LoopOpt {
         lbs: []u32,
         cl: Classes,
     ) bool {
-        // O(1) gates before running `counted`: reject non-nested, tiled, multi-param, or non-top-tested headers.
         let ho = lparent[h as usize];
         if ho == NONE || preh[ho as usize] == NONE {
             return false;
@@ -27873,7 +25488,6 @@ extend LoopOpt {
         }
         let ho_exit_target = b.edge_target(to_out);
         let a = b.edge_target(to_in);
-        // Walk entry chain from `a` to `h`, allowing at most one BCE branch to a `BLOCK_COLD` fallback.
         self.jblk.truncate(0);
         let mut guard_blk = NONE;
         let mut guard_idx: usize = 0;
@@ -27929,8 +25543,6 @@ extend LoopOpt {
             }
         }
         let na = self.jblk.len();
-        // Walk latch chain from `h`'s exit to `ho`. When BCE-versioned, the merge block may also be
-        // reached from the cold fallback path, so require `param_len == 0` instead of `preds == 1`.
         if guard_blk == NONE {
             if !self.jam_chain(b, b.edge_target(ex), ho) {
                 return false;
@@ -27962,8 +25574,6 @@ extend LoopOpt {
         if nj <= na || self.preds(b, h) != 2 || self.preds(b, ho) != 2 {
             return false;
         }
-        // Verify every block in `ho`'s natural loop is either `ho`, `h`, `u`, in `jblk`, or (when guarded)
-        // marked `BLOCK_COLD`.
         let r_ho = lb_at[ho as usize];
         let ho_lo = (r_ho >> 32) as u32;
         let ho_hi = r_ho as u32;
@@ -27986,7 +25596,6 @@ extend LoopOpt {
                 return false;
             }
         }
-        // From here on we temporarily set `self.inl`/`self.lblocks` to `ho`'s loop; restore `h` if we fail.
         let ok = self.nest_memory_opt_ho(
             b,
             ptr,
@@ -28093,7 +25702,6 @@ extend LoopOpt {
             return false;
         }
         let j0 = j0_raw;
-        // For BCE-versioned nests, prove the guard is monotone non-increasing over `io in [0, in_ - 1]`.
         let mut wraps: [u32; 8] = [0; 8];
         let mut nwrap: usize = 0;
         if guard_blk != NONE {
@@ -28104,7 +25712,6 @@ extend LoopOpt {
                 return false;
             }
         }
-        // Check purity of entry chain `0..na`, latch chain `na..nj`, and inner body `u`.
         let mut body_size: u32 = 0;
         for x in 0..na {
             let bk = b.blocks[self.jblk[x] as usize];
@@ -28132,7 +25739,6 @@ extend LoopOpt {
         if body_size > 64 {
             return false;
         }
-        // Collect memory ops in `u` and verify all non-memory ops are pure.
         let mut mems: [u32; 16] = [0; 16];
         let mut nmem: usize = 0;
         let mut nstore: usize = 0;
@@ -28154,8 +25760,6 @@ extend LoopOpt {
         if nstore == 0 {
             return false;
         }
-        // Verify no instruction defined inside the outer nest escapes outside `self.inl` (ignore cold
-        // unreachable panic blocks that only belong to `ho`'s fallback path).
         for k in 0..nb {
             if self.inl[k] || guard_blk != NONE && (b.blocks[k].flags & BLOCK_COLD) != 0 {
                 continue;
@@ -28170,7 +25774,6 @@ extend LoopOpt {
                 }
             }
         }
-        // Classify every memory access and check dependence legality + locality cost.
         let mut cur_cost: u32 = 0;
         let mut swap_cost: u32 = 0;
         let mut has_row_major = false;
@@ -28209,7 +25812,6 @@ extend LoopOpt {
             } else if !ok {
                 return false;
             }
-            // Locality cost: invariant = 0, unit-stride = 1, strided = 4.
             cur_cost += if jk == 0 {
                 0u32
             } else if jk == 1 {
@@ -28250,8 +25852,6 @@ extend LoopOpt {
         let mut init_blk = NONE;
         let mut init_start: u32 = 0;
         if guard_blk != NONE {
-            // Emit `g_nz` (`i0 < in_ ? g_chk : ho_exit_target`) and `g_chk` (evaluate monotone guard +
-            // no-wrap checks at `last_i = in_ - 1` -> `br ok, fast_entry, ho(i0)`).
             let g_nz = b.blocks.len() as u32;
             let g_chk = g_nz + 1;
             let fast_entry = g_nz + 2;
@@ -28314,7 +25914,6 @@ extend LoopOpt {
             let e_slow = b.edge(ho, &self.args);
             let _ = self.vi(b, Inst { op: O_BR, ty: T_NONE, aux: 0, a: all_ok, b: e_fast, c: e_slow }, l0);
             self.vblock(b, g_chk, s_gchk, b.params.len() as u32, 0, 0, g_nz);
-            // Retarget `po -> g_nz()` and mark original `ho` as tiled so it is not transformed again.
             self.args.truncate(0);
             let e_po = b.edge(g_nz, &self.args);
             let pob = b.blocks[po as usize];
@@ -28335,7 +25934,6 @@ extend LoopOpt {
         fill(&mut self.imap, b.insts.len(), NONE);
         fill(&mut self.pmap, b.params.len(), NONE);
         if do_interchange {
-            // Build 4 fresh blocks: new_ho (outer j), new_h (inner i), new_u (body), new_lo (j += 1).
             let new_ho = b.blocks.len() as u32 + (init_blk != NONE) as u32;
             let new_h = new_ho + 1;
             let new_u = new_ho + 2;
@@ -28347,7 +25945,6 @@ extend LoopOpt {
                 let _ = self.vi(b, Inst { op: O_JMP, ty: T_NONE, aux: 0, a: e_init, b: 0, c: 0 }, l0);
                 self.vblock(b, init_blk, init_start, b.params.len() as u32, 0, 0, po);
             }
-            // new_ho(new_j: jt): br (new_j < jn_use), new_h(i0), ho_exit_target
             let j_ps = b.params.len() as u32;
             b.params.push(jt);
             let new_j = VPARAM | j_ps;
@@ -28360,7 +25957,6 @@ extend LoopOpt {
             let e_exit = b.edge(ho_exit_target, &self.args);
             let _ = self.vi(b, Inst { op: O_BR, ty: T_NONE, aux: 0, a: jc, b: e_to_h, c: e_exit }, l0);
             self.vblock(b, new_ho, ho_start, j_ps, 1, hb.flags & ~BLOCK_EPI | BLOCK_TILED, entry_dom);
-            // new_h(new_i: it): br (new_i < in_), new_u(), new_lo()
             let i_ps = b.params.len() as u32;
             b.params.push(it);
             let new_i = VPARAM | i_ps;
@@ -28371,7 +25967,6 @@ extend LoopOpt {
             let e_to_lo = b.edge(new_lo, &self.args);
             let _ = self.vi(b, Inst { op: O_BR, ty: T_NONE, aux: 0, a: ic, b: e_to_u, c: e_to_lo }, l0);
             self.vblock(b, new_h, h_start, i_ps, 1, ib.flags & ~BLOCK_EPI, new_ho);
-            // new_u(): copy first chain `0..na` then `u` (skipping old `j_step`), step `new_i += 1`, jmp new_h.
             self.pmap[(io & ~VPARAM) as usize] = new_i;
             self.pmap[(ji & ~VPARAM) as usize] = new_j;
             let u_start = b.insts.len() as u32;
@@ -28398,7 +25993,6 @@ extend LoopOpt {
             let e_back_h = b.edge(new_h, &self.args);
             let _ = self.vi(b, Inst { op: O_JMP, ty: T_NONE, aux: 0, a: e_back_h, b: 0, c: 0 }, l0);
             self.vblock(b, new_u, u_start, b.params.len() as u32, 0, ub.flags & ~BLOCK_EPI, new_h);
-            // new_lo(): new_j += 1, jmp new_ho(next_j)
             let lo_start = b.insts.len() as u32;
             let one_j = self.vconst(b, jt, 1, l0);
             let next_j = self.vi(b, Inst { op: O_ADD, ty: jt, aux: 0, a: new_j, b: one_j, c: 0 }, l0);
@@ -28420,7 +26014,6 @@ extend LoopOpt {
             }
             return true;
         }
-        // 2D cache blocking/tiling (32x32 tiles) with overflow-free upper bounds:
         let tile: u64 = 32;
         let t_io = b.blocks.len() as u32 + (init_blk != NONE) as u32;
         let t_ib = t_io + 1;
@@ -28440,7 +26033,6 @@ extend LoopOpt {
             let _ = self.vi(b, Inst { op: O_JMP, ty: T_NONE, aux: 0, a: e_init, b: 0, c: 0 }, l0);
             self.vblock(b, init_blk, init_start, b.params.len() as u32, 0, 0, po);
         }
-        // t_io(ii: it)
         let ii_ps = b.params.len() as u32;
         b.params.push(it);
         let ii = VPARAM | ii_ps;
@@ -28451,7 +26043,6 @@ extend LoopOpt {
         let e_exit = b.edge(ho_exit_target, &self.args);
         let _ = self.vi(b, Inst { op: O_BR, ty: T_NONE, aux: 0, a: c_ii, b: e_tib, c: e_exit }, l0);
         self.vblock(b, t_io, s_tio, ii_ps, 1, hb.flags & ~BLOCK_EPI | BLOCK_TILED, entry_dom);
-        // t_ib: i_hi = ii + select((in_ - ii) >u 32, 32, in_ - ii); jmp t_jo(j0_use)
         let s_tib = b.insts.len() as u32;
         let rem_i = self.vi(b, Inst { op: O_SUB, ty: it, aux: 0, a: in_, b: ii, c: 0 }, l0);
         let c32_i = self.vconst(b, it, tile, l0);
@@ -28463,7 +26054,6 @@ extend LoopOpt {
         let e_tjo = b.edge(t_jo, &self.args);
         let _ = self.vi(b, Inst { op: O_JMP, ty: T_NONE, aux: 0, a: e_tjo, b: 0, c: 0 }, l0);
         self.vblock(b, t_ib, s_tib, b.params.len() as u32, 0, 0, t_io);
-        // t_jo(jj: jt)
         let jj_ps = b.params.len() as u32;
         b.params.push(jt);
         let jj = VPARAM | jj_ps;
@@ -28474,7 +26064,6 @@ extend LoopOpt {
         let e_til = b.edge(t_i_latch, &self.args);
         let _ = self.vi(b, Inst { op: O_BR, ty: T_NONE, aux: 0, a: c_jj, b: e_tjb, c: e_til }, l0);
         self.vblock(b, t_jo, s_tjo, jj_ps, 1, hb.flags & ~BLOCK_EPI | BLOCK_TILED, t_ib);
-        // t_jb: j_hi = jj + select((jn_use - jj) >u 32, 32, jn_use - jj); jmp in_ho(ii)
         let s_tjb = b.insts.len() as u32;
         let rem_j = self.vi(b, Inst { op: O_SUB, ty: jt, aux: 0, a: jn_use, b: jj, c: 0 }, l0);
         let c32_j = self.vconst(b, jt, tile, l0);
@@ -28486,7 +26075,6 @@ extend LoopOpt {
         let e_inho = b.edge(in_ho, &self.args);
         let _ = self.vi(b, Inst { op: O_JMP, ty: T_NONE, aux: 0, a: e_inho, b: 0, c: 0 }, l0);
         self.vblock(b, t_jb, s_tjb, b.params.len() as u32, 0, 0, t_jo);
-        // in_ho(new_i: it)
         let ni_ps = b.params.len() as u32;
         b.params.push(it);
         let new_i = VPARAM | ni_ps;
@@ -28497,7 +26085,6 @@ extend LoopOpt {
         let e_tjl = b.edge(t_j_latch, &self.args);
         let _ = self.vi(b, Inst { op: O_BR, ty: T_NONE, aux: 0, a: c_ni, b: e_inpre, c: e_tjl }, l0);
         self.vblock(b, in_ho, s_inho, ni_ps, 1, hb.flags & ~BLOCK_EPI | BLOCK_TILED, t_jb);
-        // in_pre: copy chain_a with io -> new_i; jmp in_h(jj)
         self.pmap[(io & ~VPARAM) as usize] = new_i;
         let s_inpre = b.insts.len() as u32;
         for x in 0..na {
@@ -28513,7 +26100,6 @@ extend LoopOpt {
         let e_inh = b.edge(in_h, &self.args);
         let _ = self.vi(b, Inst { op: O_JMP, ty: T_NONE, aux: 0, a: e_inh, b: 0, c: 0 }, l0);
         self.vblock(b, in_pre, s_inpre, b.params.len() as u32, 0, 0, in_ho);
-        // in_h(new_j: jt)
         let nj_ps = b.params.len() as u32;
         b.params.push(jt);
         let new_j = VPARAM | nj_ps;
@@ -28524,7 +26110,6 @@ extend LoopOpt {
         let e_inlo = b.edge(in_lo, &self.args);
         let _ = self.vi(b, Inst { op: O_BR, ty: T_NONE, aux: 0, a: c_nj, b: e_inu, c: e_inlo }, l0);
         self.vblock(b, in_h, s_inh, nj_ps, 1, ib.flags & ~BLOCK_EPI | BLOCK_TILED, in_pre);
-        // in_u: copy u with ji -> new_j; step new_j += 1; jmp in_h(next_j)
         self.pmap[(ji & ~VPARAM) as usize] = new_j;
         let s_inu = b.insts.len() as u32;
         for i in ub.start..ub.start + ub.len - 1 {
@@ -28542,7 +26127,6 @@ extend LoopOpt {
         let e_back_inh = b.edge(in_h, &self.args);
         let _ = self.vi(b, Inst { op: O_JMP, ty: T_NONE, aux: 0, a: e_back_inh, b: 0, c: 0 }, l0);
         self.vblock(b, in_u, s_inu, b.params.len() as u32, 0, ub.flags & ~BLOCK_EPI, in_h);
-        // in_lo: new_i += 1; jmp in_ho(next_i)
         let s_inlo = b.insts.len() as u32;
         let one_i = self.vconst(b, it, 1, l0);
         let next_i = self.vi(b, Inst { op: O_ADD, ty: it, aux: 0, a: new_i, b: one_i, c: 0 }, l0);
@@ -28551,14 +26135,12 @@ extend LoopOpt {
         let e_back_inho = b.edge(in_ho, &self.args);
         let _ = self.vi(b, Inst { op: O_JMP, ty: T_NONE, aux: 0, a: e_back_inho, b: 0, c: 0 }, l0);
         self.vblock(b, in_lo, s_inlo, b.params.len() as u32, 0, 0, in_ho);
-        // t_j_latch: jmp t_jo(j_hi)
         let s_tjl = b.insts.len() as u32;
         self.args.truncate(0);
         self.args.push(j_hi);
         let e_back_tjo = b.edge(t_jo, &self.args);
         let _ = self.vi(b, Inst { op: O_JMP, ty: T_NONE, aux: 0, a: e_back_tjo, b: 0, c: 0 }, l0);
         self.vblock(b, t_j_latch, s_tjl, b.params.len() as u32, 0, 0, t_jb);
-        // t_i_latch: jmp t_io(i_hi)
         let s_til = b.insts.len() as u32;
         self.args.truncate(0);
         self.args.push(i_hi);
@@ -28579,10 +26161,6 @@ extend LoopOpt {
         return true;
     }
 
-    // Insert non-faulting software prefetches (`SYS_PREFETCH_R0` / `SYS_PREFETCH_W0`) 24 iterations ahead
-    // for scalar counted loops performing indirect gather/scatter (`base2[base1[i]]`).
-    // Splits into a clamp-free `0 .. vn - 24` main loop reusing `a1 + 24 * scale1` (2-3 insts/iter) plus
-    // the original `h` tail for the final 24 iterations.
     fn prefetch_indirect(self: &mut Self, b: &mut Body, h: u32, p: u32, u: u32, cl: Classes) bool {
         let hb = b.blocks[h as usize];
         if (hb.flags & (BLOCK_PREFETCHED | BLOCK_EPI)) != 0 || p == NONE || hb.len != 2 || hb.param_len == 0 || hb.param_len > 8 {
@@ -28601,8 +26179,6 @@ extend LoopOpt {
         if tu.op != O_JMP || b.edge_target(tu.a) != h || b.edge_nargs(tu.a) != np {
             return false;
         }
-        // O(1) fast-path scan: verify `u` has at least one `load/store(ptradd(_, ext?(load(_))))` before
-        // running `self.counted` and alias analysis.
         let mut has_ind = false;
         for i in ub.start..ub.start + ub.len - 1 {
             let m2 = b.insts[i as usize];
@@ -28655,8 +26231,6 @@ extend LoopOpt {
         if b.edge_target(in_edge) != u || b.edge_nargs(in_edge) != 0 {
             return false;
         }
-        // Verify no trapping/side-effecting ops in `u` (only pure + non-volatile loads/stores) so `ld1`
-        // unconditionally executes for every `iv <u vn`, guaranteeing `base1[iv + 8]` is in-bounds in main.
         for i in ub.start..ub.start + ub.len - 1 {
             let t = b.insts[i as usize];
             if (t.op == O_LOAD || t.op == O_STORE) && (t.aux & MEM_VOLATILE) == 0 {
@@ -28669,8 +26243,6 @@ extend LoopOpt {
                 return false;
             }
         }
-        // Find up to 2 indirect accesses `mem2 = load/store(ptradd(base2, ext?(ld1), scale2))` where
-        // `ld1 = load(ptradd(base1, ext?(iv), scale1))` is loop-invariant wrt stores in `u`.
         let dist: u64 = 24;
         let mut cand_m2: [u32; 2] = [0; 2];
         let mut cand_ld1: [u32; 2] = [0; 2];
@@ -28733,7 +26305,6 @@ extend LoopOpt {
             if idx1 != iv {
                 continue;
             }
-            // Verify no store in `u` aliases `ld1`.
             let mut alias_ok = true;
             for j in ub.start..ub.start + ub.len - 1 {
                 if b.insts[j as usize].op == O_STORE && !self.apart(cl, j, idx2) {
@@ -28744,7 +26315,6 @@ extend LoopOpt {
             if !alias_ok {
                 continue;
             }
-            // Deduplicate read-modify-write to the same indirect address (`hist[idx[i]] += 1`).
             let mut dup = false;
             for k in 0..nc {
                 let prev = b.insts[cand_m2[k] as usize];
@@ -28769,12 +26339,10 @@ extend LoopOpt {
         if nc == 0 {
             return false;
         }
-        // Build 3 fresh blocks: `pf_chk -> pf_h -> pf_u -> pf_h`, exiting to original `h(pf_params...)`.
         let l0 = b.locs[ub.start as usize];
         let pf_chk = b.blocks.len() as u32;
         let pf_h = pf_chk + 1;
         let pf_u = pf_chk + 2;
-        // pf_chk: has_main = vn >u dist; pf_end = vn - dist; br has_main, pf_h(init_args), h(init_args)
         let s_chk = b.insts.len() as u32;
         let cdist = self.vconst(b, qt, dist, l0);
         let has_main = self.vi(b, Inst { op: O_ICMP, ty: T_I8, aux: C_UGT, a: vn, b: cdist, c: 0 }, l0);
@@ -28787,7 +26355,6 @@ extend LoopOpt {
         let e_to_h0 = b.edge(h, &self.args);
         let _ = self.vi(b, Inst { op: O_BR, ty: T_NONE, aux: 0, a: has_main, b: e_to_pfh, c: e_to_h0 }, l0);
         self.vblock(b, pf_chk, s_chk, b.params.len() as u32, 0, 0, p);
-        // pf_h(pf_params...): br (pf_iv <u pf_end), pf_u(), h(pf_params...)
         fill(&mut self.imap, b.insts.len(), NONE);
         fill(&mut self.pmap, b.params.len(), NONE);
         let pf_ps = b.params.len() as u32;
@@ -28807,8 +26374,6 @@ extend LoopOpt {
         let e_to_tail = b.edge(h, &self.args);
         let _ = self.vi(b, Inst { op: O_BR, ty: T_NONE, aux: 0, a: c_main, b: e_to_pfu, c: e_to_tail }, l0);
         self.vblock(b, pf_h, s_pfh, pf_ps, np as u16, hb.flags | BLOCK_PREFETCHED, pf_chk);
-        // pf_u: clone `u` with remapped params, emit clamp-free prefetch reusing `imap[a1] + dist*scale1`,
-        // then jump back to `pf_h`.
         let s_pfu = b.insts.len() as u32;
         for i in ub.start..ub.start + ub.len - 1 {
             let nt = self.nest_remap_inst(b, b.insts[i as usize]);
@@ -28847,7 +26412,6 @@ extend LoopOpt {
         let e_back = b.edge(pf_h, &self.args);
         let _ = self.vi(b, Inst { op: O_JMP, ty: T_NONE, aux: 0, a: e_back, b: 0, c: 0 }, l0);
         self.vblock(b, pf_u, s_pfu, b.params.len() as u32, 0, ub.flags, pf_h);
-        // Retarget `p -> pf_chk()` and mark original `h` prefetched.
         self.args.truncate(0);
         let e_p = b.edge(pf_chk, &self.args);
         let pb = b.blocks[p as usize];
@@ -28857,7 +26421,6 @@ extend LoopOpt {
     }
 }
 
-// Record `v` in `wraps` (deduplicated, up to 8 entries).
 const fn nest_add_wrap(v: u32, wraps: &mut [u32; 8], nwrap: &mut usize) bool {
     for i in 0..*nwrap {
         if wraps[i] == v {
@@ -28872,7 +26435,6 @@ const fn nest_add_wrap(v: u32, wraps: &mut [u32; 8], nwrap: &mut usize) bool {
     return true;
 }
 
-// Strip pointer/integer round-trip casts (`O_INTTOPTR`, `O_PTRTOINT`).
 const fn strip_ptr_cast(b: &Body, mut v: Value) Value {
     for _ in 0..8 {
         if v == VNONE || (v & (VPARAM | VFLAG)) != 0 {
@@ -28888,7 +26450,6 @@ const fn strip_ptr_cast(b: &Body, mut v: Value) Value {
     return v;
 }
 
-// Parameter index within block `bk` if `v` is one of `bk`'s parameters, else NONE.
 const fn param_in_block(bk: Block, v: Value) u32 {
     if (v & VPARAM) == 0 || (v & VFLAG) != 0 {
         return NONE;
@@ -28900,8 +26461,6 @@ const fn param_in_block(bk: Block, v: Value) u32 {
     return NONE;
 }
 
-// Whether `v` is a pointer originating outside any local `@owned` slot: an entry parameter, a load from
-// an entry parameter (e.g. slice data pointer), a local slot address, or a global symbol address.
 const fn is_preexisting_base(b: &Body, v: Value) bool {
     if v == VNONE {
         return false;
@@ -28927,8 +26486,6 @@ const fn is_preexisting_base(b: &Body, v: Value) bool {
     return false;
 }
 
-// Whether any instruction in `[lo, hi)` writes to local stack slot `sl` or passes an address derived
-// from `sl` to a call/atomic/asm/sys/memcpy/memset.
 const fn slot_touched_range(b: &Body, sl: u32, lo: u32, hi: u32) bool {
     for i in lo..hi {
         let t = b.insts[i as usize];
@@ -28964,7 +26521,6 @@ const fn slot_touched_range(b: &Body, sl: u32, lo: u32, hi: u32) bool {
     return false;
 }
 
-// Whether `v` derives from `base` via `O_PTRADD`, `O_PTRTOINT`, or `O_INTTOPTR`.
 const fn derived_from_val(b: &Body, mut v: Value, base: Value) bool {
     for _ in 0..8 {
         if v == base {
@@ -28983,7 +26539,6 @@ const fn derived_from_val(b: &Body, mut v: Value, base: Value) bool {
     return false;
 }
 
-// Strip zero-offset `O_PTRADD(base, 0, 0)` and pointer/integer casts.
 const fn unwrap_zero_ptradd(b: &Body, mut v: Value) Value {
     for _ in 0..8 {
         v = strip_ptr_cast(b, v);
@@ -29000,7 +26555,6 @@ const fn unwrap_zero_ptradd(b: &Body, mut v: Value) Value {
     return v;
 }
 
-// Simplify trivial trip-count wrappers (`zext(x)`, `x - 0`, `x + 0`, `(x - 1) + 1`).
 const fn unwrap_count_expr(b: &Body, mut v: Value) Value {
     for _ in 0..8 {
         if v == VNONE || (v & (VPARAM | VFLAG)) != 0 {
@@ -29031,7 +26585,6 @@ const fn unwrap_count_expr(b: &Body, mut v: Value) Value {
     return v;
 }
 
-// Whether `n_bytes` equals `n_val * eb` (`eb` in `{1, 2, 4, 8}`).
 const fn memset_matches_count(b: &Body, n_bytes: Value, n_val: Value, eb: u32) bool {
     if is_const(b, n_bytes) && is_const(b, n_val) {
         return raw_const(b, n_bytes) == raw_const(b, n_val).wrapping_mul(eb);
@@ -29064,8 +26617,6 @@ const fn memset_matches_count(b: &Body, n_bytes: Value, n_val: Value, eb: u32) b
     return false;
 }
 
-// Whether branch condition `cond` (taking the loop when `enter_true` matches) skips the loop ONLY when
-// `n_val == 0`.
 const fn branch_skips_only_zero(b: &Body, cond: Value, enter_true: bool, n_val: Value) bool {
     if cond == VNONE || (cond & (VPARAM | VFLAG)) != 0 {
         return false;
@@ -29079,7 +26630,6 @@ const fn branch_skips_only_zero(b: &Body, cond: Value, enter_true: bool, n_val: 
     } else {
         opposite(t.aux)
     };
-    // Loop entered iff `n_val != 0` or `n_val > 0` (unsigned) or `0 < n_val` (unsigned).
     if t.a == n_val && is_const(b, t.b) && raw_const(b, t.b) == 0 {
         return cc == C_NE || cc == C_UGT;
     }
@@ -29089,7 +26639,6 @@ const fn branch_skips_only_zero(b: &Body, cond: Value, enter_true: bool, n_val: 
     return false;
 }
 
-// Pure SIMD `O_VOP` check (no memory effects or traps).
 const fn vop_pure(t: Inst) bool {
     let sc = core::op_simd_code(t.aux & VOP_CODE);
     if sc < 0 {
@@ -29099,7 +26648,6 @@ const fn vop_pure(t: Inst) bool {
     return s <= core::SIMD_CONCAT || s >= core::SIMD_SWIZZLE && s <= core::SIMD_DOT || s >= core::SIMD_SWIZZLE2_ZERO && s <= core::SIMD_APPROX_SWIZZLE;
 }
 
-// Local stack slot index reached from pointer `v` through `O_PTRADD` chains, else NONE.
 const fn slot_of_addr(b: &Body, v0: Value) u32 {
     let mut v = v0;
     for _ in 0..8 {
@@ -29119,8 +26667,6 @@ const fn slot_of_addr(b: &Body, v0: Value) u32 {
     return NONE;
 }
 
-// Whether local stack slot `slot` never escapes `b` (addresses derived from `O_SLOTADDR slot` via
-// `O_PTRADD` are used only as address operands of `O_LOAD`, `O_STORE`, `O_MEMSET`, or `O_PTRADD`).
 fn slot_non_escaping(b: &Body, slot: u32) bool {
     let mut derived = Vector::<Value>::new();
     for i in 0..b.insts.len() {
@@ -29226,7 +26772,6 @@ fn slot_non_escaping(b: &Body, slot: u32) bool {
     return true;
 }
 
-// Whether condition `c` (possibly an `O_AND` chain) implies `v >=s 0`.
 const fn cond_ge_zero(b: &Body, c: Value, v: Value, depth: u32) bool {
     if depth == 0 || c == VNONE || (c & (VPARAM | VFLAG)) != 0 {
         return false;
@@ -29250,7 +26795,6 @@ const fn cond_ge_zero(b: &Body, c: Value, v: Value, depth: u32) bool {
     return false;
 }
 
-// Entry parameter index of `v` in block 0, or NONE.
 const fn entry_param_idx(b: &Body, v: Value) u32 {
     if v == VNONE || b.blocks.len() == 0 {
         return NONE;
@@ -29258,7 +26802,6 @@ const fn entry_param_idx(b: &Body, v: Value) u32 {
     return param_in_block(b.blocks[0], v);
 }
 
-// Upper bound `[0, isize::MAX / elem_size]` for a `REF_INNER | REF_BYTES` slice/str parameter length load.
 const fn view_len_ubound(b: &Body, v: Value) u64 {
     if b.refs.len() == 0 || v == VNONE || (v & (VPARAM | VFLAG)) != 0 || b.blocks.len() == 0 || v as usize >= b.insts.len() {
         return u64::MAX;
@@ -29278,8 +26821,6 @@ const fn view_len_ubound(b: &Body, v: Value) u64 {
     return (mask_of(type_bits(t.ty, 8)) >> 1) / (rf & REF_BYTES) as u64;
 }
 
-// Match `v` as an unmodified entry-time field load `load.<mty>(p<pk> + off)` whose value still
-// reflects function entry (read-only referent or loaded in block 0 before any memory write).
 const fn entry_field_of(b: &Body, v: Value) (bool, u32, u32, u8) {
     if v == VNONE || (v & (VPARAM | VFLAG)) != 0 || b.blocks.len() == 0 || v as usize >= b.insts.len() {
         return false, 0, 0, T_NONE;
@@ -29307,7 +26848,6 @@ const fn entry_field_of(b: &Body, v: Value) (bool, u32, u32, u8) {
     return false, 0, 0, T_NONE;
 }
 
-// Whether `b.rels` or `b.field_rels` proves `v1 < v2` (`need_strict`) or `v1 <= v2` (`!need_strict`).
 const fn assumed_rel_holds(b: &Body, p: u32, v1: Value, v2: Value, signed: bool, need_strict: bool) bool {
     if v1 == VNONE || v2 == VNONE || v1 == v2 {
         return !need_strict && v1 != VNONE && v1 == v2;
@@ -29378,7 +26918,6 @@ const fn assumed_rel_holds(b: &Body, p: u32, v1: Value, v2: Value, signed: bool,
             }
         }
     }
-    // Check dominating `O_ASSUME(AK_COND, icmp)` in block 0 / preheader `p` directly relating `v1` and `v2`.
     for pass in 0..2u32 {
         let blk = if pass == 0 {
             0u32
@@ -29421,7 +26960,6 @@ const fn assumed_rel_holds(b: &Body, p: u32, v1: Value, v2: Value, signed: bool,
             }
         }
     }
-    // Unsigned interval separation via `Body.ranges`, `Body.field_ranges`, constants, and `O_ASSUME`.
     if !signed {
         let ub1 = LoopOpt::value_ubound(b, p, v1, 3);
         if ub1 != u64::MAX {
@@ -29434,7 +26972,6 @@ const fn assumed_rel_holds(b: &Body, p: u32, v1: Value, v2: Value, signed: bool,
     return false;
 }
 
-// Whether dominating `O_ASSUME`, entry `b.ranges`, or `b.field_ranges` proves `v >=s 0`.
 const fn assumed_ge_zero(b: &Body, p: u32, v: Value) bool {
     if v == VNONE {
         return false;
@@ -29478,7 +27015,6 @@ const fn assumed_ge_zero(b: &Body, p: u32, v: Value) bool {
     return false;
 }
 
-// Whether condition `c` (possibly an `O_AND` chain) proves `d | v`.
 const fn cond_divisible(b: &Body, c: Value, v: Value, d: u64, depth: u32) bool {
     if depth == 0 || c == VNONE || (c & (VPARAM | VFLAG)) != 0 {
         return false;
@@ -29520,7 +27056,6 @@ const fn cond_divisible(b: &Body, c: Value, v: Value, d: u64, depth: u32) bool {
     return false;
 }
 
-// Whether `v` is proved divisible by `d` (from its definition or dominating `O_ASSUME`s).
 const fn assumed_divisible(b: &Body, p: u32, v: Value, d: u64) bool {
     if d <= 1 {
         return true;
@@ -29568,7 +27103,6 @@ const fn assumed_divisible(b: &Body, p: u32, v: Value, d: u64) bool {
     return false;
 }
 
-// Update `(lo, hi)` trip-count bounds for a loop from `init` to `bound` using condition `c`.
 const fn cond_trip_bounds(
     b: &Body,
     c: Value,
@@ -29596,14 +27130,12 @@ const fn cond_trip_bounds(
     let m = mask_of(bits);
     let lt_op = ast::pick(signed, C_SLT, C_ULT);
     let gt_op = ast::pick(signed, C_SGT, C_UGT);
-    // Direct `init < bound` or `bound > init` proves at least 1 trip.
     if ci.a == init && ci.b == bound && ci.aux == lt_op || ci.a == bound && ci.b == init && ci.aux == gt_op {
         *lo = lo.max(1);
     }
     if !init_zero {
         return;
     }
-    // `init == 0`: constant bounds on `bound` bound the trip count directly.
     if ci.a == bound && is_const(b, ci.b) {
         let raw = raw_const(b, ci.b) & m;
         if !signed {
@@ -29671,8 +27203,6 @@ const fn cond_trip_bounds(
     }
 }
 
-// Lower and upper trip-count bounds proved by `b.ranges`, `b.field_ranges`, `b.rels`, `b.field_rels`,
-// and dominating `O_ASSUME`s.
 const fn assumed_trip_bounds(b: &Body, p: u32, init: Value, bound: Value, signed: bool, bits: u32) (u64, u64) {
     let mut lo: u64 = 0;
     let mut hi: u64 = u64::MAX;
@@ -29758,7 +27288,6 @@ const fn assumed_trip_bounds(b: &Body, p: u32, init: Value, bound: Value, signed
     return (lo, hi);
 }
 
-// Proved float flags (`AF_*`) on value `v` from constant bits or `O_ASSUME(AK_FLOAT)` in blocks `0`, `p`, `u`.
 const fn assumed_float_flags(b: &Body, p: u32, u: u32, v: Value) u16 {
     if v == VNONE {
         return 0;
@@ -29817,7 +27346,6 @@ const fn assumed_float_flags(b: &Body, p: u32, u: u32, v: Value) u16 {
     return fl;
 }
 
-// Match `v` as `ptrtoint(base)` (or `base` itself).
 const fn as_ptr_base(b: &Body, v: Value, base: Value) bool {
     if v == base {
         return true;
@@ -29831,7 +27359,6 @@ const fn as_ptr_base(b: &Body, v: Value, base: Value) bool {
     return false;
 }
 
-// Whether `end` equals `base + off` where `off >= lim * scale` (covering the loop's span on `base`).
 const fn ptr_end_covers(b: &Body, end: Value, base: Value, lim: Value, scale: u32) bool {
     if end == VNONE || (end & (VPARAM | VFLAG)) != 0 {
         return false;
@@ -29875,7 +27402,6 @@ const fn ptr_end_covers(b: &Body, end: Value, base: Value, lim: Value, scale: u3
     return false;
 }
 
-// Whether `cmp` asserts `base1 + lim*scale1 <=u base2`.
 const fn cond_end_le_base(b: &Body, cmp: Value, base1: Value, base2: Value, lim: Value, scale1: u32) bool {
     if cmp == VNONE || (cmp & (VPARAM | VFLAG)) != 0 {
         return false;
@@ -29903,7 +27429,6 @@ const fn cond_end_le_base(b: &Body, cmp: Value, base1: Value, base2: Value, lim:
     return false;
 }
 
-// Whether condition `c` proves `[base1, base1 + lim*scale1)` and `[base2, base2 + lim*scale2)` are disjoint.
 const fn cond_apart_bases(
     b: &Body,
     c: Value,
@@ -29955,7 +27480,6 @@ const fn cond_apart_bases(
     return false;
 }
 
-// Whether dominating `O_ASSUME(AK_COND)` proves `base1` and `base2` do not overlap over `lim` elements.
 const fn assumed_apart_bases(b: &Body, p: u32, base1: Value, base2: Value, lim: Value, scale1: u32, scale2: u32) bool {
     let blks = [0u32, p];
     for bi in 0..2usize {
@@ -29983,18 +27507,15 @@ const fn assumed_apart_bases(b: &Body, p: u32, base1: Value, base2: Value, lim: 
     return false;
 }
 
-// Whether operation `op` reads or writes memory as an access the vectorizer copies (`vectorize`).
 const fn mem_op(op: u8) bool {
     return op == O_LOAD || op == O_STORE;
 }
 
-// Whether `t` is the minimum or maximum of two operands lane by lane (`SIMD_MIN`, `SIMD_MAX`).
 const fn lane_extreme(t: Inst) bool {
     let code = (t.aux & VOP_CODE) as u32;
     return t.op == O_VOP && t.b == 2 && is_vec(t.ty) && (code == core::OP_SIMD + core::SIMD_MIN as u32 || code == core::OP_SIMD + core::SIMD_MAX as u32);
 }
 
-// Whether `t` is `q - 1` (or `q + -1`).
 const fn down_by_one(b: &Body, t: Inst, q: Value) bool {
     if t.op == O_SUB {
         return t.a == q && is_const(b, t.b) && raw_const(b, t.b) == 1;
@@ -30009,9 +27530,6 @@ const fn down_by_one(b: &Body, t: Inst, q: Value) bool {
     ) & m) == m;
 }
 
-// Whether vector `v` of `b` is 0 in each lane a masked load of the masked last iteration leaves 0 (`masked_access`,
-// its fallback 0), `depth` operations deep: such a load; a product or AND with such a value; a sum, difference,
-// OR or XOR of two; an extension, truncation or shift of one.
 const fn zero_lanes(b: &Body, v: Value, depth: u32) bool {
     if (v & (VPARAM | VFLAG)) != 0 || v == VNONE {
         return false;
@@ -30063,7 +27581,6 @@ const fn cmp_code(t: Inst) u16 {
     return (core::OP_SIMD + k as u32) as u16 | ast::pick(sg, VOP_SIGNED, 0);
 }
 
-// Branch terminator of block `k` as a jump to its taken edge (`side` 0) or its other one.
 const fn fix_branch(b: &mut Body, k: u32, side: u8) {
     let bk = b.blocks[k as usize];
     let i = (bk.start + bk.len - 1) as usize;
@@ -30072,9 +27589,6 @@ const fn fix_branch(b: &mut Body, k: u32, side: u8) {
     b.insts[i] = Inst { op: O_JMP, ty: T_NONE, aux: 0, a: e, b: 0, c: 0 };
 }
 
-// Whether block `k` is a failure path: cold, or ending in a panic or a trap, or a block of loads and stores
-// that jumps to one (a place `opt::promote_places` keeps in a register, stored back on the way out), at
-// most COLD_HOPS of those.
 const fn cold(b: &Body, k: u32) bool {
     let mut x = k;
     for _ in 0..COLD_HOPS {
@@ -30097,8 +27611,6 @@ const fn cold(b: &Body, k: u32) bool {
     return false;
 }
 
-// Constant `k` as powers of 2 a product by it takes: `(p, 0, 1)` for `2^p`, `(p, q, 2)` for `2^p + 2^q`,
-// `(p, q, 3)` for `2^p - 2^q` (`p > q`); `(0, 0, 0)` for another.
 const fn mul_split(k: u64) (u32, u32, u8) {
     if k == 0 {
         return 0, 0, 0;
@@ -30117,10 +27629,6 @@ const fn mul_split(k: u64) (u32, u32, u8) {
     return 0, 0, 0;
 }
 
-// Whether vector conversion `op` of lanes of `from` into lanes of `to` is one the targets that convert
-// vectors in registers do (`Package.vops`), in steps of twice or half the width (`vconv`): an integer to
-// a float of its width and back, an integer to 2, 4 or 8 times its width and back, a narrower integer to
-// a float, a float to a narrower integer (clamped) and f32 to an 8-byte one, f32 to f64 and back.
 const fn vconv_ok(op: u8, from: u8, to: u8, ptr: u32, vmax: u32) bool {
     let fb = type_bytes(from, ptr);
     let tb = type_bytes(to, ptr);
@@ -30133,7 +27641,6 @@ const fn vconv_ok(op: u8, from: u8, to: u8, ptr: u32, vmax: u32) bool {
     ) && ti && (fb >= tb || from == T_F32 && tb == 8) || op == O_FPEXT && from == T_F32 && to == T_F64 || op == O_FPTRUNC && from == T_F64 && to == T_F32;
 }
 
-// Whether `v` is the length of the slice whose pointer load `pl` reads: a load of the word after it.
 const fn slice_len(b: &Body, pl: Inst, v: Value, ptr: u32) bool {
     if (v & (VPARAM | VFLAG)) != 0 {
         return false;
@@ -30144,8 +27651,6 @@ const fn slice_len(b: &Body, pl: Inst, v: Value, ptr: u32) bool {
     ) && type_bytes(nl.ty, ptr) == ptr;
 }
 
-// Whether `v` is the length of the slice whose pointer load is `pl` (`slice_len`), or a minimum
-// (`select (x <u y), x, y`) of values one of which is, `depth` minimums deep: a value at most that length.
 fn min_of_len(b: &Body, v: Value, pl: Inst, ptr: u32, depth: u32) bool {
     if slice_len(b, pl, v, ptr) {
         return true;
@@ -30167,8 +27672,6 @@ fn min_of_len(b: &Body, v: Value, pl: Inst, ptr: u32, depth: u32) bool {
     ) || min_of_len(b, s.c, pl, ptr, depth - 1));
 }
 
-// Whether `v` is narrow operand `x` of a sum (`LoopOpt::narrow_of`), or for a constant one (`x` VNONE) the
-// constant `k` in the low bits `top` covers.
 const fn same_lane(b: &Body, v: Value, x: Value, k: u64, top: u64) bool {
     return if x != VNONE {
         v == x
@@ -30177,8 +27680,6 @@ const fn same_lane(b: &Body, v: Value, x: Value, k: u64, top: u64) bool {
     };
 }
 
-// The `K` of index `t`, the counter modulo a constant: `x % K` or `x & (K - 1)` (`VK_MIDX`), at least 2
-// and at most 2^31; 0 for another.
 const fn mod_k(b: &Body, t: Inst) u32 {
     if t.b == VNONE || !is_const(b, t.b) {
         return 0;
@@ -30194,10 +27695,8 @@ const fn mod_k(b: &Body, t: Inst) u32 {
     return ast::pick(k >= 2 && k <= 0x80000000, k as u32, 0u32);
 }
 
-// The greatest common divisor of `a` and `b` (0 with 0 is the other).
 const fn gcd(a: u32, b: u32) u32 {
     let (mut x, mut y) = (a, b);
-    // Each step at least halves the larger: at most 64 steps.
     while y != 0 {
         let r = x % y;
         x = y;
@@ -30206,7 +27705,6 @@ const fn gcd(a: u32, b: u32) u32 {
     return x;
 }
 
-// Constant `v` as a count's unit in `bits` bits: 0, 1, or -1 for all ones; 2 when `v` is no such constant.
 const fn count_unit(b: &Body, v: Value, bits: u32) i32 {
     let k = int_bits(b, v);
     if k.is_none() {
@@ -30224,13 +27722,6 @@ const fn count_unit(b: &Body, v: Value, bits: u32) i32 {
     };
 }
 
-// Link `v` of a count's chain (`LoopOpt::count_bytes`), a value that is 0 or the chain's unit (1 or -1):
-// (its flag, the link after it, whether it takes the flag negated, whether the two combine by `or`, else
-// `and`, the unit the link shows, 0 for none). A flag itself (a byte of 0 or 1) and an extension of a flag
-// end the chain (no link after: VNONE) with the unit 1, and so does a select on a flag of a unit and 0, or
-// of 0 and a unit (the flag negated). A select on flag `f` of a value `x` and one of those constants is a
-// link before `x`: `select(f, x, 0)` is `f and x`, `select(f, unit, x)` is `f or x`, `select(f, 0, x)` and
-// `select(f, x, unit)` those of `f` negated. The flag is VNONE for a select that is none of these.
 const fn count_link(b: &Body, v: Value) (Value, Value, bool, bool, i32) {
     let t = b.insts[v as usize];
     if t.op != O_SELECT {
@@ -30248,21 +27739,15 @@ const fn count_link(b: &Body, v: Value) (Value, Value, bool, bool, i32) {
     return (t.a, ast::pick(ub != 2, t.c, t.b), ub != 2 == (k == 0), k != 0, k);
 }
 
-// The fewer of `cap` (0: no bound) and the masks that an accumulator of type `vt` holds for a count added
-// to a sum of type `ct`: its lanes' greatest value where they are narrower than the sum (lanes as wide
-// wrap as the sum does).
 const fn lane_cap(cap: u64, vt: u8, ct: u8) u64 {
     let m = mask_of(type_bits(lane_type(vt), 8));
     return ast::pick(type_bits(lane_type(vt), 8) < type_bits(ct, 8) && (cap == 0 || m < cap), m, cap);
 }
 
-/// The bit of `Package.vec_sumw` for a widening sum of lanes of `n` bytes into lanes of `a` bytes (each 1, 2,
-/// 4 or 8, `n` below `a`).
 pub(package) const fn sumw_bit(n: u32, a: u32) u16 {
     return 1u16 << (n.trailing_zeros() * 4 + a.trailing_zeros()) as u16;
 }
 
-// Append `t` at location `l` to `b` (in the block being built at its end); its value.
 fn vpush(b: &mut Body, t: Inst, l: u32) Value {
     let v = b.insts.len() as u32;
     b.insts.push(t);
@@ -30270,7 +27755,6 @@ fn vpush(b: &mut Body, t: Inst, l: u32) Value {
     return v;
 }
 
-// Whether `v` is the least or greatest of two values, `select (x < y), x, y` or its mirror (`bound_min`).
 const fn least_of_two(b: &Body, v: Value) bool {
     if v == VNONE || (v & (VPARAM | VFLAG)) != 0 || b.insts[v as usize].op != O_SELECT {
         return false;
@@ -30283,10 +27767,6 @@ const fn least_of_two(b: &Body, v: Value) bool {
     return c.a == t.b && c.b == t.c || c.a == t.c && c.b == t.b;
 }
 
-// The greatest value integer `v` takes by its form, `depth` instructions deep: a constant; the least of
-// an `and`'s operands' bounds; the bits up to an `or`'s operands' top bit; below its divisor's bound for
-// a remainder; a right shift of its operand's; an extension of a narrower value's; the type's greatest
-// value else.
 fn cap_const(b: &Body, ptr: u32, v: Value, depth: u32) u64 {
     let m = mask_of(type_bits(b.type_of(v), ptr));
     if v == VNONE || (v & (VPARAM | VFLAG)) != 0 || depth == 0 {
@@ -30303,12 +27783,10 @@ fn cap_const(b: &Body, ptr: u32, v: Value, depth: u32) u64 {
         return cap_const(b, ptr, t.a, depth - 1).min(cap_const(b, ptr, t.b, depth - 1));
     }
     if t.op == O_OR {
-        // No bit above the higher operand's top bit.
         let u = cap_const(b, ptr, t.a, depth - 1).max(cap_const(b, ptr, t.b, depth - 1));
         return mask_of(64 - u.leading_zeros() as u32) & m;
     }
     if t.op == O_UREM {
-        // Below the divisor's bound (a zero divisor traps first).
         return cap_const(b, ptr, t.b, depth - 1).max(1) - 1;
     }
     if t.op == O_ADD {
@@ -30336,7 +27814,6 @@ fn cap_const(b: &Body, ptr: u32, v: Value, depth: u32) u64 {
     if t.op == O_TRUNC {
         return cap_const(b, ptr, t.a, depth - 1).min(m);
     }
-    // `n - (mulhu(n, k) >> s) * d`, the remainder by `d` the division by a constant gives (`divide`).
     if t.op == O_SUB && is_op(b, t.b, O_MUL) {
         let mt = b.insts[t.b as usize];
         for side in 0..2u32 {
@@ -30349,10 +27826,6 @@ fn cap_const(b: &Body, ptr: u32, v: Value, depth: u32) u64 {
     return m;
 }
 
-// Whether `q` is the quotient of `n` by `d` (from 2) for every `n` of its width `w`, the forms `divide`
-// makes: `mulhu(n, k) >> s`; `((n - h) >> 1 + h) >> (s - 1)` with `h = mulhu(n, k)`, which is `n * (2^w + k)`
-// over `2^(w + s)`; or for 32 bits `trunc((zext(n) * k) >> (32 + s))`. The multiplier `m` (`k`, or
-// `2^w + k`) is `2^(w + s) / d` rounded up and errs by at most `2^s` (Granlund and Montgomery 1994).
 const fn exact_quotient(b: &Body, ptr: u32, q: Value, n: Value, d: u64) bool {
     if d < 2 || q == VNONE || (q & (VPARAM | VFLAG)) != 0 || is_vec(b.insts[q as usize].ty) {
         return false;
@@ -30362,7 +27835,6 @@ const fn exact_quotient(b: &Body, ptr: u32, q: Value, n: Value, d: u64) bool {
         return false;
     }
     let one: u128 = 1;
-    // `(m, s)` of the forms above, `s` 128 when `q` is none of them.
     let mut m: u128 = 0;
     let mut s: u64 = 128;
     let (mut x, mut sh) = (q, 0u64);
@@ -30408,7 +27880,6 @@ const fn exact_quotient(b: &Body, ptr: u32, q: Value, n: Value, d: u64) bool {
         return false;
     }
     let p = one << (w as u64 + s) as usize;
-    // Below 2^63 by a multiplier below 2^65 the product fits.
     if d >= 1u64 << 63 || m >= one << 65 {
         return false;
     }
@@ -30416,7 +27887,6 @@ const fn exact_quotient(b: &Body, ptr: u32, q: Value, n: Value, d: u64) bool {
     return md >= p && md - p <= one << s as usize;
 }
 
-// `k` when `h` is `mulhu(n, k)` for a constant `k`.
 const fn high_of(b: &Body, ptr: u32, h: Value, n: Value) Option<u64> {
     if !is_op(b, h, O_MULHU) || b.insts[h as usize].a != n || !is_const(b, b.insts[h as usize].b) {
         return None;
@@ -30424,7 +27894,6 @@ const fn high_of(b: &Body, ptr: u32, h: Value, n: Value) Option<u64> {
     return Some(raw_const(b, b.insts[h as usize].b) & mask_of(type_bits(b.insts[h as usize].ty, ptr)));
 }
 
-// The access class of instruction `i` (`Classes.acc`); CL_MANY for one made since.
 const fn class_at(cl: Classes, i: u32) u8 {
     return if i as usize < cl.acc.len() {
         cl.acc[i as usize]
@@ -30445,10 +27914,8 @@ const fn private_obj(o: u32) bool {
     return o != NONE && (o & OBJ_PRIVATE) != 0;
 }
 
-// The slot address `v` offsets (through `ptradd`s, by constants or by indexes), VNONE when it reaches none.
 const fn slot_root(b: &Body, v0: Value) Value {
     let mut v = v0;
-    // Each step reads one address: at most one per instruction.
     for _ in 0..b.insts.len() {
         if v == VNONE || (v & (VPARAM | VFLAG)) != 0 {
             return VNONE;
@@ -30465,8 +27932,6 @@ const fn slot_root(b: &Body, v0: Value) Value {
     return VNONE;
 }
 
-// Whether access `t` through a modulo address `slot + (i mod K) * size` (VK_MADDR) at a non-negative offset
-// reads within the slot whatever `i` is: the slot holds its `K` elements.
 const fn slot_holds(b: &Body, t: Inst) bool {
     let a = b.insts[t.a as usize];
     if (a.a & (VPARAM | VFLAG)) != 0 || a.a == VNONE || b.insts[a.a as usize].op != O_SLOTADDR || (a.b & (VPARAM | VFLAG)) != 0 || a.b == VNONE {
@@ -30478,7 +27943,6 @@ const fn slot_holds(b: &Body, t: Inst) bool {
     return k != 0 && off >= 0 && size != 0 && (k - 1) * scale_of(a) as i64 + off + size <= b.slots[b.insts[a.a as usize].a as usize].size as i64;
 }
 
-// Lookup `v` as a known constant in `b` or `(env_k, env_v)` (`single_trip_outer`).
 const fn lookup_env(b: &Body, ptr: u32, v: Value, env_k: &StaticVector<Value, 96>, env_v: &StaticVector<u64, 96>) (
     bool,
     u64
@@ -30498,7 +27962,6 @@ const fn lookup_env(b: &Body, ptr: u32, v: Value, env_k: &StaticVector<Value, 96
     return (false, 0u64);
 }
 
-// Constant-fold integer instruction `t` under `(env_k, env_v)` (`single_trip_outer`).
 const fn eval_inst_env(b: &Body, ptr: u32, t: Inst, env_k: &StaticVector<Value, 96>, env_v: &StaticVector<u64, 96>) (
     bool,
     u64
@@ -30574,7 +28037,6 @@ const fn eval_inst_env(b: &Body, ptr: u32, t: Inst, env_k: &StaticVector<Value, 
     return (false, 0u64);
 }
 
-// Whether knowing `cond == want_true` proves `arg <h_exits> h_k` (`single_trip_outer`).
 const fn branch_implies_exit(
     b: &Body,
     ptr: u32,
@@ -30626,7 +28088,6 @@ const fn branch_implies_exit(
     return false;
 }
 
-// Whether `x <p_holds> p_k` implies `x <h_exits> h_k` for values `x` of integer type `ty`.
 const fn cmp_implies(p_holds: u16, p_k: u64, h_exits: u16, h_k: u64, ty: u8, ptr: u32) bool {
     let bits = type_bits(ty, ptr);
     let m = mask_of(bits);
@@ -30667,8 +28128,6 @@ const fn cmp_implies(p_holds: u16, p_k: u64, h_exits: u16, h_k: u64, ty: u8, ptr
     return false;
 }
 
-// Whether `(c_init - k * step) mod 2^bits` never triggers condition `kind` (0: `== 0`, 1: `<=s 0`,
-// 2: `<s 0`) for any `1 <= k <= n_max` (`step != 0`).
 const fn countdown_safe(c_init: u64, step: u64, bits: u32, n_max: u32, kind: u8) bool {
     if n_max == 0 {
         return true;
@@ -30723,12 +28182,8 @@ const fn offset_bound(b: &Body, v: Value) (Value, u64) {
     };
 }
 
-// `mult_of` looks through at most MULT_DEPTH operations.
 const MULT_DEPTH: u32 = 4;
 
-// Whether integer `v` is a multiple of power of 2 `k`: a constant one, `x & m` or `x << s` or `x * c` that
-// clears its low bits, `x - (x & (j - 1))` or `x - x % j` with `j` a multiple of `k`, a sum or difference of
-// two, `depth` operations deep.
 const fn mult_of(b: &Body, v: Value, k: u64, depth: u32) bool {
     if v == VNONE || (v & (VPARAM | VFLAG)) != 0 {
         return false;
@@ -30755,7 +28210,6 @@ const fn mult_of(b: &Body, v: Value, k: u64, depth: u32) bool {
         return true;
     }
     if t.op == O_SUB && (t.b & (VPARAM | VFLAG)) == 0 && t.b != VNONE {
-        // `x - x % j` or `x - (x & (j - 1))`, `j` a multiple of `k`.
         let r = b.insts[t.b as usize];
         let j = if r.op == O_UREM && r.a == t.a && is_const(b, r.b) {
             raw_const(b, r.b)
@@ -30771,16 +28225,11 @@ const fn mult_of(b: &Body, v: Value, k: u64, depth: u32) bool {
     return (t.op == O_ADD || t.op == O_SUB) && mult_of(b, t.a, k, depth - 1) && mult_of(b, t.b, k, depth - 1);
 }
 
-// Whether slot address `s` reaches no access but through addresses that offset it: every reader of it or of
-// such an address is a load's or store's address, a fill's destination (an array's initial value), a
-// copy's destination or source, or another offset's base, never a stored value, an argument or an edge's
-// (its bytes are no other pointer's).
 fn slot_private(b: &Body, s: Value) bool {
     let mut d = Vector::<bool>::new();
     d.resize_default(b.insts.len());
     d[s as usize] = true;
     let mut uses = Vector::<Value>::new();
-    // Each pass marks the offsets of the marked addresses: at most MAX_PEEL passes.
     for _ in 0..MAX_PEEL {
         let mut grew = false;
         for i in 0..b.insts.len() {
@@ -30802,7 +28251,6 @@ fn slot_private(b: &Body, s: Value) bool {
             } else if t.op == O_STORE {
                 at_a && !((t.b & (VPARAM | VFLAG)) == 0 && t.b != VNONE && d[t.b as usize])
             } else {
-                // The address and the length are no value the fill or the copy writes.
                 t.op == O_MEMSET || t.op == O_MEMCPY
             };
             if !ok {
@@ -30824,13 +28272,10 @@ const fn is_const(b: &Body, v: Value) bool {
     return v != VNONE && (v & (VPARAM | VFLAG)) == 0 && b.insts[v as usize].op == O_ICONST;
 }
 
-// Whether `op` steps a counter `trip` evaluates: an addition or a subtraction, checked or not (the value
-// result), a product or a shift.
 const fn step_op(op: u8) bool {
     return op == O_ADD || op == O_SUB || op == O_ADDO || op == O_SUBO || op == O_MUL || op >= O_SHL && op <= O_ASHR;
 }
 
-// The unchecked operation of step `op`.
 const fn base_op(op: u8) u8 {
     return if op == O_ADD || op == O_ADDO {
         O_ADD
@@ -30841,19 +28286,10 @@ const fn base_op(op: u8) u8 {
     };
 }
 
-// A loop's counted exit (`LoopOpt::cf_bits`): a counter, or a value that loses its lowest set bit
-// (popcount iterations) or shifts right by 1 (bit length) per iteration.
 const CB_NONE: u8 = 0;
 const CB_POP: u8 = 1;
 const CB_LEN: u8 = 2;
 
-// ---- Final values: facts ----
-
-// What a loop value is as a function of the iteration (`LoopOpt::fact`): `st` PS_YES when it equals a
-// polynomial of degree `deg` with integer values modulo 2^`m`; with `rng`, that polynomial's values lie
-// in [`lo`, `hi`] and the value equals it modulo 2^(its bits). With `tog` (degree 1, all its bits), it is
-// no polynomial but takes one value on even iterations and another on odd ones: a header parameter that
-// steps by an `xor` with an invariant, and the values of such ones and invariants (`p_tog`).
 struct Poly {
     pub(package) st: u8,
     pub(package) deg: u8,
@@ -30866,10 +28302,8 @@ struct Poly {
 
 extend Poly as Copy {}
 
-// The per-instruction tables hold one each (`LoopOpt::cf_fv`, `cf_lre`): the flags share one word.
 static_assert(sizeof(Poly) == 24, "Poly keeps its flags in one word");
 
-// A value as `coef` times a header parameter plus `rest` (`LoopOpt::lin`).
 struct Lin {
     pub(package) coef: i64,
     pub(package) rest: Poly,
@@ -30877,11 +28311,10 @@ struct Lin {
 
 extend Lin as Copy {}
 
-const PS_UNKNOWN: u8 = 0; // it reads a header parameter not resolved yet
-const PS_NO: u8 = 1; // no polynomial
+const PS_UNKNOWN: u8 = 0;
+const PS_NO: u8 = 1;
 const PS_YES: u8 = 2;
 
-// The status of a value of two operands of statuses `a` and `b`.
 const fn p_st(a: u8, b: u8) u8 {
     return if a == PS_NO || b == PS_NO {
         PS_NO
@@ -30896,7 +28329,6 @@ const fn p_of(st: u8) Poly {
     return Poly { st: st, deg: 0, m: 0, rng: false, lo: 0, hi: 0, tog: false };
 }
 
-// A value of `w` bits the same on every iteration.
 const fn p_inv(w: u32) Poly {
     return Poly { st: PS_YES, deg: 0, m: w as u8, rng: false, lo: 0, hi: 0, tog: false };
 }
@@ -30905,13 +28337,10 @@ const fn p_const(w: u32, c: i64) Poly {
     return Poly { st: PS_YES, deg: 0, m: w as u8, rng: true, lo: c, hi: c, tog: false };
 }
 
-// A value of `w` bits that alternates between two values (`Poly.tog`).
 const fn p_tog(w: u32) Poly {
     return Poly { st: PS_YES, deg: 1, m: w as u8, rng: false, lo: 0, hi: 0, tog: true };
 }
 
-// The facts of a value of operands `x` and `y` (`w` bits, each PS_YES), one of them alternating: an
-// alternating value when the other is too or the same on every iteration.
 const fn tog_of(x: Poly, y: Poly, w: u32) Poly {
     return if (x.tog || x.deg == 0) && (y.tog || y.deg == 0) {
         p_tog(w)
@@ -30924,7 +28353,6 @@ const fn p_zero(w: u32) Poly {
     return p_const(w, 0);
 }
 
-// The facts of value `v` the loop does not define.
 const fn const_fact(b: &Body, ptr: u32, v: Value) Poly {
     let w = type_bits(b.type_of(v), ptr);
     if is_const(b, v) {
@@ -30933,7 +28361,6 @@ const fn const_fact(b: &Body, ptr: u32, v: Value) Poly {
     return p_inv(w);
 }
 
-// The facts of a value that is `x` on some runs of the loop and `y` on the others (`w` bits).
 const fn either(x: Poly, y: Poly, w: u32) Poly {
     let st = p_st(x.st, y.st);
     if st != PS_YES {
@@ -30957,7 +28384,6 @@ const fn either(x: Poly, y: Poly, w: u32) Poly {
     };
 }
 
-// `f` (`w` bits) times a constant: its degree and bits, no interval.
 const fn scaled(f: Poly, w: u32) Poly {
     return if f.st != PS_YES || f.tog {
         f
@@ -30966,7 +28392,6 @@ const fn scaled(f: Poly, w: u32) Poly {
     };
 }
 
-// The facts of `x op y` in `w` bits, `op` an addition, a subtraction or a multiplication.
 const fn arith_fact(op: u8, x: Poly, y: Poly, w: u32) Poly {
     let st = p_st(x.st, y.st);
     if st != PS_YES {
@@ -31012,7 +28437,6 @@ const fn arith_fact(op: u8, x: Poly, y: Poly, w: u32) Poly {
     return r;
 }
 
-// The value of `x`; clears `ok` when there is none.
 const fn ck(x: Option<i64>, ok: &mut bool) i64 {
     if let Some(v) = x {
         return v;
@@ -31021,7 +28445,6 @@ const fn ck(x: Option<i64>, ok: &mut bool) i64 {
     return 0;
 }
 
-// The interval of the products of intervals `x` and `y`; clears `ok` when one overflows.
 const fn products(x: Poly, y: Poly, ok: &mut bool) (i64, i64) {
     let a = ck(x.lo.checked_mul(y.lo), ok);
     let b = ck(x.lo.checked_mul(y.hi), ok);
@@ -31030,9 +28453,6 @@ const fn products(x: Poly, y: Poly, ok: &mut bool) (i64, i64) {
     return (a.min(b).min(c).min(d), a.max(b).max(c).max(d));
 }
 
-// The facts of instruction `t` (`w` bits) from its operands' (`fa`, `fb`, each PS_YES, not all of
-// degree 0): ring operations keep a polynomial, a conversion keeps it in the bits it keeps, an exact right
-// shift by a constant divides it.
 const fn op_fact(b: &Body, ptr: u32, t: Inst, fa: Poly, fb: Poly, w: u32) Poly {
     let op = t.op;
     if op == O_ADD || op == O_SUB || op == O_MUL {
@@ -31089,16 +28509,12 @@ const fn op_fact(b: &Body, ptr: u32, t: Inst, fa: Poly, fb: Poly, w: u32) Poly {
     return p_of(PS_NO);
 }
 
-// A fill or copy of consecutive elements (`LoopOpt::mem_run`): the destination `dst + r * scale + doff`,
-// `r` header parameter `idx`; a fill's byte (`byte`, else the constant `k`), a copy's source `src + r *
-// scale + soff`.
-// `final_values` takes a copy of at most this many load and store pairs (`mem_pairs`).
 pub(package) const MR_PAIRS: usize = 8;
 
 struct MemRun {
     copy: bool,
     dst: Value,
-    dst_load: u32, // invariant base-pointer load inside loop (`NONE` if `dst` is already outside)
+    dst_load: u32,
     src: Value,
     idx: u32,
     scale: u32,
@@ -31106,14 +28522,11 @@ struct MemRun {
     soff: u32,
     byte: Value,
     k: u64,
-    extra: u32, // the store's runs past the back edge's: 1 in the header, 0 in the latch
+    extra: u32,
 }
 
 extend MemRun as Copy {}
 
-/// Whether instruction `t` of a loop computes its value without an effect and without a trap, so the loop
-/// may not run: the arithmetic, comparisons, conversions and selects of scalars, a division by a constant
-/// it may take (not 0, a signed one not -1).
 pub(package) const fn cf_pure(b: &Body, t: Inst) bool {
     let op = t.op;
     if is_vec(t.ty) || op == O_ADDO || op == O_SUBO || op == O_MULO {
@@ -31125,7 +28538,6 @@ pub(package) const fn cf_pure(b: &Body, t: Inst) bool {
     return op >= O_ICONST && op <= O_INTTOPTR || op == O_PTRADD || op == O_SELECT || op == O_CLZ || op == O_CTZ || op == O_POPCNT || op == O_FMA || op == O_MULHU || op == O_MULHS || op == O_BSWAP || op == O_SPLAT || op == O_SECRET || op == O_PUBLIC;
 }
 
-// Whether instruction `t` is side-effect-free and non-trapping for `dead_loop`.
 const fn dead_pure(b: &Body, t: Inst) bool {
     let op = t.op;
     if op == O_SECRET || op == O_PUBLIC {
@@ -31140,7 +28552,6 @@ const fn dead_pure(b: &Body, t: Inst) bool {
     return is_vec(t.ty) && (op >= O_ICONST && op <= O_INTTOPTR && !(op >= O_SDIV && op <= O_UREM) || op == O_SELECT || op == O_SPLAT || op == O_FMA);
 }
 
-// Whether quotient or remainder `t` (a scalar) is by a constant it may take: not 0, a signed one not -1.
 const fn by_constant(b: &Body, t: Inst) bool {
     if !is_const(b, t.b) || t.ty == T_I128 {
         return false;
@@ -31149,7 +28560,6 @@ const fn by_constant(b: &Body, t: Inst) bool {
     return d != 0 && (t.op == O_UDIV || t.op == O_UREM || d != mask_of(type_bits(t.ty, 8)));
 }
 
-// Whether addresses `x` and `y` are one: the same value, or the same `ptradd` of the same operands.
 const fn same_address(b: &Body, x: Value, y: Value) bool {
     if x == y {
         return true;
@@ -31162,7 +28572,6 @@ const fn same_address(b: &Body, x: Value, y: Value) bool {
     return s.op == O_PTRADD && t.op == O_PTRADD && s.a == t.a && s.b == t.b && s.aux == t.aux && s.c == t.c;
 }
 
-// Value `v` of `from` bits as type `ty`: zero-extended or truncated.
 fn cf_conv(b: &mut Body, v: Value, from: u32, ty: u8, ptr: u32, at: u32) Value {
     let to = type_bits(ty, ptr);
     if to == from {
@@ -31171,7 +28580,6 @@ fn cf_conv(b: &mut Body, v: Value, from: u32, ty: u8, ptr: u32, at: u32) Value {
     return b.push_at(Inst { op: ast::pick(to > from, O_ZEXT, O_TRUNC), ty: ty, aux: 0, a: v, b: VNONE, c: VNONE }, at);
 }
 
-// The constant `v` of type `ty`, a 128-bit one as a wide constant.
 fn cf_wide_const(b: &mut Body, ty: u8, v: u64, at: u32) Value {
     if ty != T_I128 {
         return b.push_at(iconst_of(ty, v), at);
@@ -31186,12 +28594,10 @@ const fn bin(op: u8, ty: u8, a: Value, b: Value) Inst {
     return Inst { op: op, ty: ty, aux: 0, a: a, b: b, c: VNONE };
 }
 
-// The integer constant `v` of type `ty` (up to 64 bits), truncated to it.
 const fn iconst_of(ty: u8, v: u64) Inst {
     return iconst(ty, v & mask_of(type_bits(ty, 8)));
 }
 
-// The amount constant `v` shifts by (a wide constant's when its high word is 0); ~0 when it is none.
 const fn shift_amount(b: &Body, v: Value) u64 {
     if v == VNONE || (v & (VPARAM | VFLAG)) != 0 {
         return ~0u64;
@@ -31206,14 +28612,11 @@ const fn shift_amount(b: &Body, v: Value) u64 {
     return ~0u64;
 }
 
-// The 64 bits of integer constant `v`, as stored.
 const fn raw_const(b: &Body, v: Value) u64 {
     let t = b.insts[v as usize];
     return t.a as u64 | t.b as u64 << 32;
 }
 
-// An unsigned bound on `v`'s `w` bits from the instructions that make it, `depth` deep: a constant, an
-// `and` with a constant, a right shift by one, a zero extension; else all ones.
 const fn top_of(b: &Body, v: Value, w: u32, depth: u32) u64 {
     let all = mask_of(w);
     if (v & (VPARAM | VFLAG)) != 0 || v == VNONE || depth == 0 {
@@ -31239,7 +28642,6 @@ const fn top_of(b: &Body, v: Value, w: u32, depth: u32) u64 {
     return all;
 }
 
-// `x`'s low `w` bits as a signed or an unsigned integer (`w` below 64 when unsigned).
 const fn int_value(x: u64, w: u32, signed: bool) i64 {
     return if signed {
         sign_extend(x, w)
@@ -31248,7 +28650,6 @@ const fn int_value(x: u64, w: u32, signed: bool) i64 {
     };
 }
 
-// The least and greatest signed values of `w` bits, and the greatest unsigned one, within i64.
 const fn smin(w: u32) i64 {
     return if w >= 64 {
         i64::MIN
@@ -31273,7 +28674,6 @@ const fn umax(w: u32) i64 {
     };
 }
 
-// The greatest and least values of `w` bits, signed or not, as stored.
 const fn type_max(w: u32, signed: bool) u64 {
     return if signed {
         mask_of(w) >> 1
@@ -31290,7 +28690,6 @@ const fn type_min(w: u32, signed: bool) u64 {
     };
 }
 
-// The twos in `j!`, and its odd part.
 const fn factorial_twos(j: u32) u32 {
     let mut n: u32 = 0;
     for i in 2..j + 1 {
@@ -31308,7 +28707,6 @@ const fn factorial_odd(j: u32) u64 {
     return p;
 }
 
-// The inverse of odd `x` modulo 2^64 (Newton's iteration: each step doubles the bits that hold).
 const fn inverse_of(x: u64) u64 {
     let mut y = x;
     for _ in 0..5 {
@@ -31317,7 +28715,6 @@ const fn inverse_of(x: u64) u64 {
     return y;
 }
 
-// `v` grown to `n` facts, when shorter.
 fn grow_poly(v: &mut Vector<Poly>, n: usize) {
     if v.len() >= n {
         return;
@@ -31328,21 +28725,15 @@ fn grow_poly(v: &mut Vector<Poly>, n: usize) {
     }
 }
 
-// `pointer_ivs` takes at most this many pointers per loop.
 const PIV_MAX: usize = 8;
-// `wide_ivs` widens at most this many counters of one loop.
 const WIDE_MAX: usize = 4;
-// `pointer_ivs`: several blocks of a loop jump back to its first.
 const PIV_MANY: u32 = NONE - 1;
 
-// Whether block `x` lies in the loop block `h` heads (`inner`: per block its innermost loop's first block,
-// `lparent`: per first block the one of the loop around it; a block made since has none).
 const fn piv_within(inner: []u32, lparent: []u32, h: u32, x: u32) bool {
     if x as usize >= inner.len() {
         return false;
     }
     let mut l = inner[x as usize];
-    // Each step leaves one loop.
     while l != NONE {
         if l == h {
             return true;
@@ -31352,18 +28743,6 @@ const fn piv_within(inner: []u32, lparent: []u32, h: u32, x: u32) bool {
     return false;
 }
 
-/// LLVM's loop strength reduction where accesses step their address (`Package.postinc`): a loop whose
-/// counter steps by a constant carries, per base from before the loop that the counter indexes in the
-/// loop's first block with one scale for two or more accesses, a pointer: the base, plus the counter
-/// times the scale, plus the offset of the last access or pair through it. The accesses read it at their
-/// offsets less that one, so the last reads it at 0, and it steps after them in that block (in a loop of
-/// one block right before the back edge, where the code generator steps it in that access: arm64's
-/// post-indexed `ldr`, `ldp`, `str`, `stp`), where each iteration added the scaled counter to the base. In
-/// a loop of one block, a counter that only steps, indexes them and meets its bound gives its exit test
-/// to the first pointer and goes. A loop of several blocks has one block that jumps back (`inner`,
-/// `lparent`: the loop nesting of `opt::Opt`), which passes the stepped pointers. Whether it changed a
-/// loop; the caller's rebuild then drops what it left unused and renumbers the body
-/// (`opt::Opt::pointer_ivs`). `map` is scratch.
 fn piv_retarget_entry(b: &mut Body, e: u32, te: Inst, ee: u32, pre: u32) {
     let noargs: []Value = [];
     let to_pre = b.edge(pre, noargs);
@@ -31472,6 +28851,8 @@ fn piv_apply_map(b: &mut Body, map: &Vector<Value>, ni: usize, npar: usize, skip
     }
 }
 
+/// Convert counted-loop indexed addresses into stepped pointer IVs for targets with post-index
+/// addressing (`Package.postinc`). Run on final loop shapes; caller rebuilds `b`.
 pub(package) fn pointer_ivs(
     b: &mut Body,
     inner: []u32,
@@ -31512,12 +28893,8 @@ pub(package) fn pointer_ivs(
     return any;
 }
 
-/// The loops whose counter feeds only its step by 1 and the exit test (`while i < n`, `i != n`, signed
-/// or unsigned, `n` from before the loop) count the iterations left down to 0 (RyuJIT's
-/// optMakeLoopDownwardsCounted): the counter starts at `n - i0`, steps by -1 and meets 0, so `n` is not
-/// live in the loop and the step sets the flags its test reads. The loop is entered only where `i0 < n`
-/// (the rotated loop's guard, or constants), so it runs `n - i0` times in both forms. Whether it changed a
-/// loop; the caller's rebuild renumbers the body (`opt::Opt::down_counts`).
+/// Rewrite single-step upward counters used only by their step and exit test to count down to 0
+/// so the bound leaves live registers and the decrement sets exit flags directly.
 pub(package) fn down_counts(b: &mut Body, inner: []u32, lparent: []u32, ll: &mut LoopLatches, cnt: &mut Vector<u32>) bool {
     let nb = b.blocks.len();
     ll.build_into(b, inner, lparent);
@@ -31561,9 +28938,8 @@ const fn cf_ptr_addr(b: &Body, a0: Value, piv: Value, disp0: i64) (bool, i64) {
     return (a == piv, disp);
 }
 
-/// Rebase loop pointer accesses after a constant pointer increment (`n = ptradd p, c`) onto `n`
-/// (`load/store n + (off - c)`) when every remaining use of `p` after `n` is rewritable so `p` dies at
-/// `n` and updates in place with no back-edge copy.
+/// Rebase loop memory accesses after a constant `ptradd p, c` onto the bumped pointer so `p`
+/// dies at the bump without a back-edge register copy.
 pub(package) fn bump_loop_ptrs(
     b: &mut Body,
     ptr: u32,
@@ -31621,8 +28997,6 @@ pub(package) fn bump_loop_ptrs(
             if dpre[nbk as usize] > dpre[u as usize] || dpost[u as usize] > dpost[nbk as usize] {
                 continue;
             }
-            // Check every use of `p` in the body: uses strictly before `n` stay; every other use
-            // must be dominated by `n` and be a load/store whose rebased offset fits cleanly.
             rws.truncate(0);
             let mut ok = true;
             for i in 0..ni as u32 {
@@ -31700,7 +29074,6 @@ fn down_loop(b: &mut Body, h: u32, e: u32, g: u32, u: u32, cnt: &Vector<u32>, ni
     if c.op != O_ICMP {
         return false;
     }
-    // The comparison as it holds on the back edge, of the stepped counter `x` with the bound `n`.
     let hb = b.blocks[h as usize];
     let mut cd = ast::pick(on_true, c.aux, opposite(c.aux));
     let mut q = stepped_param(b, hb, back, c.a);
@@ -31715,7 +29088,6 @@ fn down_loop(b: &mut Body, h: u32, e: u32, g: u32, u: u32, cnt: &Vector<u32>, ni
     if q == NONE || cd != C_ULT && cd != C_SLT && cd != C_NE || !is_int(ty) || ty == T_PTR || ty == T_I128 || cnt[ni + (hb.param_start + q) as usize] != 1 || cnt[x as usize] != 2 {
         return false;
     }
-    // The edge into the loop, and the branch that guards it.
     let ee = if te.op == O_JMP {
         te.a
     } else {
@@ -31734,7 +29106,6 @@ fn down_loop(b: &mut Body, h: u32, e: u32, g: u32, u: u32, cnt: &Vector<u32>, ni
     let m = mask_of(w);
     let ki = int_bits(b, i0);
     let kn = int_bits(b, n);
-    // Constants: `i0 < n` in the comparison's sense.
     let mut below = ki.is_some() && kn.is_some() && (cd == C_NE && (ki.unwrap() & m) != (kn.unwrap() & m) || cd == C_ULT && (ki.unwrap() & m) < (kn.unwrap() & m) || cd == C_SLT && sign_extend(
         ki.unwrap(),
         w,
@@ -31748,8 +29119,6 @@ fn down_loop(b: &mut Body, h: u32, e: u32, g: u32, u: u32, cnt: &Vector<u32>, ni
     if !below {
         return false;
     }
-    // The counter starts at `n - i0`: `n` itself from 0 when the guard reads it (it is made before), else
-    // in a new block on the entry edge, with the 0 the test reads.
     let one = ast::pick(
         b.insts[x as usize].a == (VPARAM | hb.param_start + q),
         b.insts[x as usize].b,
@@ -31793,8 +29162,6 @@ fn down_loop(b: &mut Body, h: u32, e: u32, g: u32, u: u32, cnt: &Vector<u32>, ni
     return true;
 }
 
-// The header parameter of `hb` (its index among them) that `x` steps by 1 (`q + 1`) and the back edge
-// `back` passes `x` as; NONE when none.
 const fn stepped_param(b: &Body, hb: Block, back: u32, x: Value) u32 {
     if x == VNONE || (x & (VPARAM | VFLAG)) != 0 || b.insts[x as usize].op != O_ADD {
         return NONE;
@@ -31809,9 +29176,6 @@ const fn stepped_param(b: &Body, hb: Block, back: u32, x: Value) u32 {
     return ast::pick(b.edge_arg(back, q) == x, q, NONE);
 }
 
-// Whether comparison `cd0` of `l` and `r`, which holds where a loop is entered, keeps its counter's first
-// value `i0` below its bound `n` in the sense of the loop's test `cd` (`down_counts`): signed for `<s`,
-// unsigned for `<u`, and either or `i0 != n` for `!=` (the counter meets the bound by steps of 1).
 const fn entry_below(b: &Body, cd: u16, i0: Value, n: Value, cd0: u16, l: Value, r: Value) bool {
     let (gc, v) = if l == n {
         (cd0, r)
@@ -31820,7 +29184,6 @@ const fn entry_below(b: &Body, cd: u16, i0: Value, n: Value, cd0: u16, l: Value,
     } else {
         return false;
     };
-    // `n gc v` holds.
     let w = type_bits(b.type_of(n), 8);
     let m = mask_of(w);
     let kv = int_bits(b, v);
@@ -31837,15 +29200,8 @@ const fn entry_below(b: &Body, cd: u16, i0: Value, n: Value, cd0: u16, l: Value,
     return cd == C_SLT && signed || cd == C_ULT && unsigned || cd == C_NE && (signed || unsigned || differ);
 }
 
-/// The 32-bit counters that an extension to 64 bits reads in their loop (`zext.i64 q`: an index) are
-/// carried extended where the target's 32-bit operations clear the bits above and its addresses take no
-/// extended 32-bit index (`Package.wide_ivs`, x86-64; RyuJIT's IV widening): the header parameter holds
-/// the extended value, which the extensions read, and the counter's 32-bit readers read its truncation,
-/// made first in the header; each edge into the header passes its argument extended, in a new block on
-/// the entry edge and before the latch's branch, where the code generator reads the 32-bit step's result
-/// as it is (`lv::FOLD_ZX32`). The counter's arithmetic stays 32-bit, so no wrap changes. At most
-/// WIDE_MAX counters per loop; a loop whose blocks another one changed waits. Whether it changed a loop;
-/// the caller's rebuild drops the extensions and renumbers the body (`opt::Opt::wide_ivs`).
+/// Carry 32-bit loop counters extended to 64 bits across loop edges on targets whose 32-bit ops
+/// zero-extend (`Package.wide_ivs`), eliminating per-iteration address zero-extensions.
 pub(package) fn wide_ivs(b: &mut Body, inner: []u32, lparent: []u32, map: &mut Vector<Value>, ll: &mut LoopLatches) bool {
     let nb = b.blocks.len();
     ll.build_into(b, inner, lparent);
@@ -31854,7 +29210,6 @@ pub(package) fn wide_ivs(b: &mut Body, inner: []u32, lparent: []u32, map: &mut V
     }
     let ni = b.insts.len();
     let npar = b.params.len();
-    // Per parameter, its block (`pblk`), so the scan below is O(1) per zext instead of O(nb).
     fill(&mut ll.pblk, npar, NONE);
     for h in 0..nb {
         let hb = b.blocks[h];
@@ -31862,7 +29217,6 @@ pub(package) fn wide_ivs(b: &mut Body, inner: []u32, lparent: []u32, map: &mut V
             ll.pblk[q as usize] = h as u32;
         }
     }
-    // Per parameter, whether an extension in a loop it heads reads it.
     fill(&mut ll.read, npar, false);
     let mut any_read = false;
     for k in 0..nb {
@@ -31874,7 +29228,6 @@ pub(package) fn wide_ivs(b: &mut Body, inner: []u32, lparent: []u32, map: &mut V
             }
             let q = t.a & ~VPARAM;
             let h = ll.pblk[q as usize];
-            // The parameter's block heads a loop that holds the extension.
             if h != NONE && (h == k as u32 || piv_within(inner, lparent, h, k as u32)) {
                 ll.read[q as usize] = true;
                 any_read = true;
@@ -31908,14 +29261,10 @@ pub(package) fn wide_ivs(b: &mut Body, inner: []u32, lparent: []u32, map: &mut V
     if !any {
         return false;
     }
-    // The readers read the new values; not the truncations, which read the parameters themselves.
     piv_apply_map(b, map, ni, npar, skip[0..skip.len()], &mut ll.es);
     return true;
 }
 
-// `wide_ivs` of the loop block `h` heads, which `e` enters and whose block `u` jumps back: whether it
-// changed it. `read` marks the parameters an extension in their loop reads; `map` takes the new values of
-// the `ni` instructions, then the parameters; `skip` takes the truncations.
 fn wide_loop(
     b: &mut Body,
     h: u32,
@@ -31946,8 +29295,6 @@ fn wide_loop(
     ) == b.edge_target(te.c) {
         return false;
     }
-    // The counters: 32-bit parameters an extension reads, which the back edge passes a 32-bit instruction's
-    // value.
     let hb = b.blocks[h as usize];
     let mut qs = StaticVector::<u32, WIDE_MAX>::new();
     for q in 0..hb.param_len as u32 {
@@ -31962,7 +29309,6 @@ fn wide_loop(
     let none: []u8 = [];
     let mut args = Vector::<Value>::new();
     let at = hb.start;
-    // The entry edge passes each counter's start extended, from a new block.
     let pre = b.add_block(none);
     push_count(b, e);
     b.begin(pre);
@@ -31981,8 +29327,6 @@ fn wide_loop(
     let to_h = b.edge(h, &args);
     let _ = piv_put(b, Inst { op: O_JMP, ty: T_NONE, aux: 0, a: to_h, b: 0, c: 0 }, at);
     piv_retarget_entry(b, e, te, ee, pre);
-    // The parameters hold the extended values: their 32-bit readers read the truncations, their extensions
-    // the parameters.
     for g in 0..qs.len() {
         let p = hb.param_start + qs[g];
         b.params[p as usize] = T_I64;
@@ -31991,7 +29335,6 @@ fn wide_loop(
     if u != h {
         wide_block(b, u, h, u, back, &qs, map, ni, skip, false);
     }
-    // Every extension of a counter, in the loop or after it, reads the parameter.
     for k in 0..b.blocks.len() {
         let bk = b.blocks[k];
         for i in bk.start..bk.start + bk.len {
@@ -32004,7 +29347,6 @@ fn wide_loop(
     return true;
 }
 
-// Whether `v` is one of the counters `qs` of header `hb` (`wide_ivs`).
 const fn wide_param(hb: Block, qs: &StaticVector<u32, WIDE_MAX>, v: Value) bool {
     if v == VNONE || (v & VFLAG) != 0 || (v & VPARAM) == 0 {
         return false;
@@ -32017,10 +29359,6 @@ const fn wide_param(hb: Block, qs: &StaticVector<u32, WIDE_MAX>, v: Value) bool 
     return false;
 }
 
-// Block `k` of the loop `h` heads, latch `u` (back edge `back`), again (`wide_ivs`): the header first
-// truncates each counter `qs` (`head`), the latch extends each value the back edge passes them before its
-// branch; an extension of a counter goes (its readers read the parameter). `map` takes the new values of
-// the `ni` instructions; `skip` the truncations.
 fn wide_block(
     b: &mut Body,
     k: u32,
@@ -32054,7 +29392,6 @@ fn wide_block(
             map[i as usize] = piv_put(b, t, i);
             continue;
         }
-        // The latch's branch: the back edge passes the counters' next values extended.
         let mut args = Vector::<Value>::new();
         for a in 0..b.edge_nargs(back) {
             args.push(b.edge_arg(back, a));
@@ -32080,8 +29417,6 @@ fn wide_block(
     }
 }
 
-// Count (`up`) or uncount the reads of block `k`'s instructions and edges in `cnt` (`pointer_ivs`): of
-// the values before the first change (`ni` instructions, `npar` parameters). `es`: scratch.
 fn piv_count(b: &Body, k: u32, cnt: &mut Vector<u32>, ni: usize, npar: usize, up: bool, es: &mut Vector<u32>) {
     let bk = b.blocks[k as usize];
     for i in bk.start..bk.start + bk.len {
@@ -32108,8 +29443,6 @@ fn piv_count(b: &Body, k: u32, cnt: &mut Vector<u32>, ni: usize, npar: usize, up
     }
 }
 
-// One pointer of `pointer_ivs`: base `base` indexed by counter parameter `q` (step `k`) with scale
-// `scale`; `bias` the offset of the last access or pair through it, `size` that access's bytes.
 struct Piv {
     base: Value,
     q: u32,
@@ -32117,13 +29450,9 @@ struct Piv {
     k: i64,
     bias: i64,
     size: u32,
-    n: u32, // its accesses
+    n: u32,
 }
 
-// `pointer_ivs` of the loop block `h` heads, which `e` enters from outside and whose block `u` jumps back
-// (`h` itself for a loop of one block): whether it changed it. `map` takes the new values of the loop's, of
-// the `ni` instructions and `npar` parameters before the first change; `cnt` holds their reads
-// (`piv_count`), kept as the loop changes.
 fn piv_loop(
     b: &mut Body,
     h: u32,
@@ -32146,7 +29475,6 @@ fn piv_loop(
     } else {
         tu.c
     };
-    // The edge that leaves a loop of one block.
     let out = if tu.op == O_JMP {
         NONE
     } else if back == tu.b {
@@ -32159,7 +29487,6 @@ fn piv_loop(
     }
     let hb = b.blocks[h as usize];
     let mut es = Vector::<u32>::new();
-    // The pointers, per counted index of a base from outside the loop; per loop instruction its pointer.
     let mut ps = StaticVector::<Piv, PIV_MAX>::new();
     let mut of = Vector::<u32>::new();
     of.resize_default(hb.len as usize);
@@ -32186,9 +29513,6 @@ fn piv_loop(
         }
         of[(i - hb.start) as usize] = g;
     }
-    // Each pointer's accesses: the last access or pair (two adjacent accesses of one kind and size at
-    // consecutive offsets, from the first on) gives the bias. Per pointer, an access the next may pair
-    // with (NONE: none).
     let mut pend = StaticVector::<u32, PIV_MAX>::new();
     for _ in 0..ps.len() {
         pend.push(NONE);
@@ -32218,10 +29542,6 @@ fn piv_loop(
         }
         ps[g].n += 1;
     }
-    // The exit test the pointers of the first counter with an access take over: an unsigned or equality
-    // `icmp` of that counter's next value with a bound from before the loop, which the branch alone reads,
-    // when the counter steps up and only that test, its step and its pointers' addresses read it. The
-    // counter then goes, so even a pointer of one access pays.
     let mut first = NONE;
     for x in 0..ps.len() {
         if first == NONE && ps[x].n != 0 {
@@ -32249,7 +29569,6 @@ fn piv_loop(
                 hb,
                 other,
             ) {
-                // The counter's readers: its step, then each address of a pointer of it.
                 let mut mc: u32 = 1;
                 for i in hb.start..hb.start + hb.len {
                     let g = of[(i - hb.start) as usize];
@@ -32264,9 +29583,6 @@ fn piv_loop(
             }
         }
     }
-    // The entry edge. A constant address of a slot lies in it (`lir::verify`): where the first pointer's
-    // first value or its value past the last iteration would not (`piv_in_slot`; with its bias, the end of
-    // a loop over a slot's elements lies past it), the counter keeps its exit test.
     let ee = if te.op == O_JMP {
         te.a
     } else if b.edge_target(te.b) == h {
@@ -32281,8 +29597,6 @@ fn piv_loop(
             tq = NONE;
         }
     }
-    // Per pointer, its parameter after the loop's own (NONE: no pointer): one of two or more accesses, or
-    // of the counter whose exit test the first takes over, whose first value lies in its slot.
     let mut used = StaticVector::<u32, PIV_MAX>::new();
     let mut np: u32 = 0;
     for x in 0..ps.len() {
@@ -32297,15 +29611,12 @@ fn piv_loop(
     if np == 0 {
         return false;
     }
-    // The reads of the blocks it changes go, and come back once changed.
     piv_count(b, h, cnt, ni, npar, false, &mut es);
     piv_count(b, e, cnt, ni, npar, false, &mut es);
     if !single {
         piv_count(b, u, cnt, ni, npar, false, &mut es);
     }
     let last = hb.start + hb.len - 1;
-    // The new preheader: each pointer's initial value from the entry edge's counter, then the loop with
-    // the entry edge's arguments and those.
     let none: []u8 = [];
     let pre = b.add_block(none);
     push_count(b, e);
@@ -32321,7 +29632,6 @@ fn piv_loop(
             args.push(v);
         }
     }
-    // The first pointer's value past the last iteration, for the exit test.
     let end = if test != VNONE {
         piv_at(b, ps[first as usize], bound, test)
     } else {
@@ -32329,10 +29639,7 @@ fn piv_loop(
     };
     let to_h = b.edge(h, &args);
     let _ = piv_put(b, Inst { op: O_JMP, ty: T_NONE, aux: 0, a: to_h, b: 0, c: 0 }, last);
-    // The entry edge enters the new preheader.
     piv_retarget_entry(b, e, te, ee, pre);
-    // The loop's parameters: its own, then the pointers. Per old instruction and parameter, its new value
-    // (NONE: the same).
     let start = b.params.len() as u32;
     for q in 0..hb.param_len as u32 {
         let pt = b.params[(hb.param_start + q) as usize];
@@ -32347,8 +29654,6 @@ fn piv_loop(
     let p0 = start + hb.param_len as u32;
     b.blocks.index_mut(h as usize).param_start = start;
     b.blocks.index_mut(h as usize).param_len = hb.param_len + np as u16;
-    // The loop again: each access through an address of a pointer at its offset from it (the address
-    // stays for its other readers), each pointer's step, the terminator.
     b.begin(h);
     for i in hb.start..last {
         if i == test {
@@ -32401,7 +29706,6 @@ fn piv_loop(
     args.extend_from_slice(&steps);
     let nback = b.edge(h, &args);
     if !single {
-        // The first block ends as it did; the block that jumps back passes the stepped pointers.
         let tt = piv_mapped(b, th, map, ni, npar, &mut es);
         let _ = piv_put(b, tt, last);
         let uk = b.blocks[u as usize];
@@ -32451,9 +29755,6 @@ fn piv_loop(
     return true;
 }
 
-// Whether `piv_at(b, p, x, _)` lies in the slot `p.base` points into, where that gives a constant address
-// of a slot (`x` a constant, `p.base` a slot's address plus constants): its offset from 0 to the slot's
-// size. True for any other.
 const fn piv_in_slot(b: &Body, p: Piv, x: Value) bool {
     if x == VNONE || (x & (VPARAM | VFLAG)) != 0 || b.insts[x as usize].op != O_ICONST {
         return true;
@@ -32464,7 +29765,6 @@ const fn piv_in_slot(b: &Body, p: Piv, x: Value) bool {
     }
     let mut off = k * p.scale as i64 + p.bias;
     let mut v = p.base;
-    // Each step reads one constant offset: at most one per instruction.
     for _ in 0..b.insts.len() {
         if v == VNONE || (v & (VPARAM | VFLAG)) != 0 || b.insts[v as usize].op != O_PTRADD || b.insts[v as usize].b != VNONE {
             break;
@@ -32518,17 +29818,14 @@ fn piv_at(b: &mut Body, p: Piv, x: Value, from: u32) Value {
     return piv_put(b, Inst { op: O_PTRADD, ty: T_PTR, aux: p.scale, a: p.base, b: x, c: (p.bias as i32) as u32 }, from);
 }
 
-// Whether `v` is a parameter of block `hb`.
 const fn piv_param(hb: Block, v: Value) bool {
     return v != VNONE && (v & VFLAG) == 0 && (v & VPARAM) != 0 && (v & ~VPARAM) >= hb.param_start && (v & ~VPARAM) < hb.param_start + hb.param_len as u32;
 }
 
-// Whether `v` is an instruction of block `hb`.
 const fn piv_inst(hb: Block, v: Value) bool {
     return v != VNONE && (v & (VPARAM | VFLAG)) == 0 && v >= hb.start && v < hb.start + hb.len;
 }
 
-// Instruction `t` at the end of the block begun last, with instruction `from`'s location; its value.
 fn piv_put(b: &mut Body, t: Inst, from: u32) Value {
     let v = b.push_at(t, from);
     let k = b.current();
@@ -32536,20 +29833,9 @@ fn piv_put(b: &mut Body, t: Inst, from: u32) Value {
     return v;
 }
 
-/// The counted form of each loop that steps a pointer and no counter (`while p < end`, `while p != end`): a
-/// header that tests a pointer parameter `p` against an end from before the loop and enters a body block
-/// that it alone enters, which steps `p` by a constant `k` (an in-bounds `ptradd p + k`) and jumps back,
-/// branches back and out (an early exit), or branches out and into a latch block that jumps back. The
-/// header takes a counter `i` from 0 by 1 and tests it against the iterations `n`: `m` for an end
-/// `p0 + m * k` (`p0` the entry value), else `ceil((end - p0) / k)` (for `!=`, `end - p0` when `k` is 1);
-/// for `<`, 0 where `p0 <u end` fails. The body, and an exit block the body alone enters, read each pointer
-/// that steps by a positive constant at `p0 + i * k`. A pointer that steps down (`while p > begin` or
-/// `p != begin`, `ptradd p - k`) takes a counter from `n` down while `i >u 0` (`i != 0`), `n` the
-/// iterations from `begin` up to `p0` alike, each pointer stepping down at `r0 - (n - i) * k` (for the tested
-/// one of a start `begin + m * k`, `begin + i * k`). The loop is then the counted shape the vectorizer
-/// and the other loop transforms read; `pointer_ivs` steps the pointers of a loop that stays scalar again.
-/// Whether it changed a loop; the caller's rebuild drops the pointers no instruction reads any more. `pa`,
-/// `ps`: the body's predecessor lists (`Opt`'s `pred_at`, `preds`); `map` is scratch.
+/// Normalize pointer-stepping loops (`while p < end` / `p != end`) into integer-counted form
+/// so vectorization and final-value replacement apply; [`pointer_ivs`] restores pointer stepping
+/// for loops that remain scalar.
 pub(package) fn pointer_counts(b: &mut Body, ptr: u32, pa: []u32, ps: []u32, map: &mut Vector<Value>) bool {
     let mut any = false;
     for h in 1..b.blocks.len() as u32 {
@@ -32560,8 +29846,6 @@ pub(package) fn pointer_counts(b: &mut Body, ptr: u32, pa: []u32, ps: []u32, map
     return any;
 }
 
-// The edges into block `k` of the predecessor lists `pa`, `ps` (`Opt`'s, of the body before
-// `pointer_counts` changed it; 0 for a block made since), and its first and last predecessors.
 const fn pc_in(pa: []u32, k: u32) u32 {
     return if k as usize + 1 < pa.len() {
         pa[k as usize + 1] - pa[k as usize]
@@ -32578,9 +29862,6 @@ const fn pc_last(pa: []u32, ps: []u32, k: u32) u32 {
     return ps[pa[k as usize + 1] as usize - 1];
 }
 
-// The body and the latch of loop header `h` through its successor `s` (`pointer_counts`), `(NONE, NONE)`
-// for none: `s` when it is a predecessor of `h` that only `h` enters; else `s`, only `h` entering it,
-// and the block it branches to that only it enters and that jumps to `h` alone.
 const fn pc_body(b: &Body, h: u32, s: u32, pa: []u32, ps: []u32) (u32, u32) {
     if s == h || pc_in(pa, s) != 1 {
         return (NONE, NONE);
@@ -32606,7 +29887,6 @@ const fn pc_body(b: &Body, h: u32, s: u32, pa: []u32, ps: []u32) (u32, u32) {
     return (NONE, NONE);
 }
 
-// `pointer_counts` of header `h` (`pa`, `ps`: the predecessor lists): whether it changed its loop.
 fn pc_loop(b: &mut Body, h: u32, ptr: u32, pa: []u32, ps: []u32, map: &mut Vector<Value>) bool {
     let hb = b.blocks[h as usize];
     let th = term(b, h);
@@ -32626,7 +29906,6 @@ fn pc_loop(b: &mut Body, h: u32, ptr: u32, pa: []u32, ps: []u32, map: &mut Vecto
     if u == NONE {
         return false;
     }
-    // The header's exit enters none of the loop's blocks; the entry block is its other predecessor.
     let x = ast::pick(u == sb, sc, sb);
     let e = ast::pick(pc_first(pa, ps, h) == lat, pc_last(pa, ps, h), pc_first(pa, ps, h));
     if x == h || x == lat || e == lat || e == h || e == u {
@@ -32645,8 +29924,6 @@ fn pc_loop(b: &mut Body, h: u32, ptr: u32, pa: []u32, ps: []u32, map: &mut Vecto
     if back == NONE || ee == NONE {
         return false;
     }
-    // The test with the pointer parameter on the left, on the side into the body: `p <u end` or
-    // `p != end` for a pointer stepping up, `p >u begin` or `p != begin` for one stepping down.
     let ct = b.insts[th.a as usize];
     let p = if pc_ptr(b, hb, ub, lb, back, ct.a) {
         ct.a
@@ -32680,7 +29957,6 @@ fn pc_loop(b: &mut Body, h: u32, ptr: u32, pa: []u32, ps: []u32, map: &mut Vecto
     }
     let p0 = b.edge_arg(ee, q);
     let cty = ast::pick(ptr == 8, T_I64, T_I32);
-    // The higher and the lower address the pointer runs between; a higher one `lo + m * k`: `m` iterations.
     let (hi, lo) = if down {
         (p0, end)
     } else {
@@ -32699,7 +29975,6 @@ fn pc_loop(b: &mut Body, h: u32, ptr: u32, pa: []u32, ps: []u32, map: &mut Vecto
     }
     let ni = b.insts.len();
     let npar = b.params.len();
-    // The new preheader: the iterations, then the loop with the entry edge's arguments and the counter's 0.
     let none: []u8 = [];
     let pre = b.add_block(none);
     push_count(b, e);
@@ -32708,8 +29983,6 @@ fn pc_loop(b: &mut Body, h: u32, ptr: u32, pa: []u32, ps: []u32, map: &mut Vecto
     let cnt = if direct {
         et.b
     } else {
-        // The bytes from `p0` to the end: of an end in bounds of `p0`, its index times its scale plus its
-        // offset.
         let near = et.op == O_PTRADD && et.a == lo && (et.aux & PTR_INBOUNDS) != 0 && (et.b == VNONE || b.type_of(et.b) == cty);
         let d = if near {
             let off = piv_put(b, iconst(cty, ((et.c as i32) as i64) as u64), th.a);
@@ -32728,7 +30001,6 @@ fn pc_loop(b: &mut Body, h: u32, ptr: u32, pa: []u32, ps: []u32, map: &mut Vecto
         if k == 1 {
             d
         } else {
-            // The quotient by `k`, plus 1 for a remainder: no sum that may wrap.
             let kv = piv_put(b, iconst(cty, k as u64), th.a);
             let qu = piv_put(b, Inst { op: O_UDIV, ty: cty, aux: 0, a: d, b: kv, c: 0 }, th.a);
             let re = piv_put(b, Inst { op: O_UREM, ty: cty, aux: 0, a: d, b: kv, c: 0 }, th.a);
@@ -32737,8 +30009,6 @@ fn pc_loop(b: &mut Body, h: u32, ptr: u32, pa: []u32, ps: []u32, map: &mut Vecto
             piv_put(b, Inst { op: O_ADD, ty: cty, aux: 0, a: qu, b: up, c: 0 }, th.a)
         }
     };
-    // An end `p0 + m * k` in bounds is `m * k` bytes past `p0`, a signed offset: `p <u end` is `i <s m`.
-    // Counting down, `i` from `n` while `i >u 0`.
     let n = if ne || direct && !down {
         cnt
     } else {
@@ -32746,8 +30016,6 @@ fn pc_loop(b: &mut Body, h: u32, ptr: u32, pa: []u32, ps: []u32, map: &mut Vecto
         piv_put(b, Inst { op: O_SELECT, ty: cty, aux: 0, a: ent, b: cnt, c: zero }, th.a)
     };
     let one = piv_put(b, iconst(cty, 1), th.a);
-    // Counting down, each pointer stepping down by `kr` from `r0` is at `r0 - (n - i) * kr`: its base
-    // `r0 - n * kr` (the bound itself for the tested pointer of a higher address `lo + m * k`).
     let mut bases = Vector::<Value>::new();
     for y in 0..hb.param_len as u32 {
         let r = VPARAM | hb.param_start + y;
@@ -32776,8 +30044,6 @@ fn pc_loop(b: &mut Body, h: u32, ptr: u32, pa: []u32, ps: []u32, map: &mut Vecto
     let to_h = b.edge(h, &args);
     let _ = piv_put(b, Inst { op: O_JMP, ty: T_NONE, aux: 0, a: to_h, b: 0, c: 0 }, th.a);
     piv_retarget_entry(b, e, te, ee, pre);
-    // The header's parameters: its own, then the counter. Per old instruction and parameter, its new value
-    // (NONE: the same).
     let start = b.params.len() as u32;
     for y in 0..hb.param_len as u32 {
         let pt = b.params[(hb.param_start + y) as usize];
@@ -32791,7 +30057,6 @@ fn pc_loop(b: &mut Body, h: u32, ptr: u32, pa: []u32, ps: []u32, map: &mut Vecto
     let ci = VPARAM | start + hb.param_len as u32;
     b.blocks.index_mut(h as usize).param_start = start;
     b.blocks.index_mut(h as usize).param_len = hb.param_len + 1;
-    // The header tests the counter, in place: signed against an end in bounds; counting down, against 0.
     let mut nt = ct;
     if direct && !ne && !down {
         nt.aux = ct.aux - C_ULT + C_SLT;
@@ -32808,8 +30073,6 @@ fn pc_loop(b: &mut Body, h: u32, ptr: u32, pa: []u32, ps: []u32, map: &mut Vecto
     let mut es = Vector::<u32>::new();
     let hbr = piv_mapped(b, th, map, ni, npar, &mut es);
     b.insts[(hb.start + 1) as usize] = hbr;
-    // The body again: each pointer that steps by a positive constant at its address from the counter, its
-    // instructions; then the latch's, the counter's step and the jump back.
     b.begin(u);
     let mut addrs = Vector::<Value>::new();
     for y in 0..hb.param_len as u32 {
@@ -32826,7 +30089,6 @@ fn pc_loop(b: &mut Body, h: u32, ptr: u32, pa: []u32, ps: []u32, map: &mut Vecto
                 ub.start,
             )
         } else if kr < 0 && down {
-            // In bounds from the bound itself; another base may lie before its object.
             let ib = ast::pick(bases[y as usize] == lo && y == q, PTR_INBOUNDS, 0u16);
             piv_put(
                 b,
@@ -32875,8 +30137,6 @@ fn pc_loop(b: &mut Body, h: u32, ptr: u32, pa: []u32, ps: []u32, map: &mut Vecto
         tt.c = ast::pick(back == tu.b, nout, nback);
     }
     let _ = piv_put(b, tt, lu);
-    // The other blocks read the body's new values; an exit block only the body enters, the pointers'
-    // addresses; the others, the header's new parameters.
     for k in 0..b.blocks.len() as u32 {
         if k == h || k == u || k == lat || k == pre {
             continue;
@@ -32894,8 +30154,6 @@ fn pc_loop(b: &mut Body, h: u32, ptr: u32, pa: []u32, ps: []u32, map: &mut Vecto
     return true;
 }
 
-// The edge of terminator `t` (a jump or a branch) into block `h`; NONE when none, or when the other edge of a
-// branch enters `h` or `u` too.
 const fn pc_edge(b: &Body, t: Inst, h: u32, u: u32) u32 {
     if t.op == O_JMP {
         return ast::pick(b.edge_target(t.a) == h, t.a, NONE);
@@ -32913,8 +30171,6 @@ const fn pc_edge(b: &Body, t: Inst, h: u32, u: u32) u32 {
     };
 }
 
-// Whether `v` is a pointer parameter of header `hb` (body `ub`, latch `lb`, back edge `back`) that steps by a
-// constant (`pc_step`).
 const fn pc_ptr(b: &Body, hb: Block, ub: Block, lb: Block, back: u32, v: Value) bool {
     return piv_param(hb, v) && b.params[(v & ~VPARAM) as usize] == T_PTR && pc_step(
         b,
@@ -32925,8 +30181,6 @@ const fn pc_ptr(b: &Body, hb: Block, ub: Block, lb: Block, back: u32, v: Value) 
     ) != 0;
 }
 
-// The step of pointer parameter `r` when `v`, its value on the back edge, is an in-bounds `ptradd r + k` of
-// block `ub` or `lb` with `k` not 0 and a scale's size at most; else 0.
 const fn pc_step(b: &Body, ub: Block, lb: Block, r: Value, v: Value) i64 {
     if !piv_inst(ub, v) && !piv_inst(lb, v) {
         return 0;
@@ -32940,9 +30194,6 @@ const fn pc_step(b: &Body, ub: Block, lb: Block, r: Value, v: Value) i64 {
     );
 }
 
-// The step of counter parameter `q` of loop `h` (back edge `back`): the constant its next value in the
-// loop adds, between -0xFFFF and 0xFFFF; 0 for none. The next value is an instruction of `h` in a loop
-// of one block (`single`), of any block else.
 fn counter_step(b: &Body, h: u32, back: u32, q: u32, single: bool) i64 {
     let hb = b.blocks[h as usize];
     let c = VPARAM | hb.param_start + q;
@@ -32967,13 +30218,10 @@ fn counter_step(b: &Body, h: u32, back: u32, q: u32, single: bool) i64 {
     return ast::pick(k > -0x10000 && k < 0x10000, k, 0);
 }
 
-// How many times the instructions and edges of the body read `x`, `y` and `z`, values before the first
-// change (`cnt`, `piv_count`).
 const fn piv_uses(cnt: &Vector<u32>, ni: usize, npar: usize, x: Value, y: Value, z: Value) (u32, u32, u32) {
     return (piv_reads(cnt, ni, npar, x), piv_reads(cnt, ni, npar, y), piv_reads(cnt, ni, npar, z));
 }
 
-// `piv_uses` of one value: 0 for a flag or a value made since.
 const fn piv_reads(cnt: &Vector<u32>, ni: usize, npar: usize, v: Value) u32 {
     if v == VNONE || (v & VFLAG) != 0 {
         return 0;
@@ -32993,7 +30241,6 @@ const fn piv_reads(cnt: &Vector<u32>, ni: usize, npar: usize, v: Value) u32 {
     };
 }
 
-// Value `v` renumbered by `map` (`ni` instructions, `npar` parameters before `pointer_ivs`).
 const fn piv_map(v: Value, map: &Vector<Value>, ni: usize, npar: usize) Value {
     if v == VNONE {
         return v;
@@ -33014,8 +30261,6 @@ const fn piv_map(v: Value, map: &Vector<Value>, ni: usize, npar: usize) Value {
     };
 }
 
-// Instruction `t` with its operands, lists and edges' arguments renumbered by `map` (`piv_map`); the
-// lists and edges in place (`es`: scratch).
 pub(package) fn piv_mapped(b: &mut Body, t0: Inst, map: &Vector<Value>, ni: usize, npar: usize, es: &mut Vector<u32>) Inst {
     let mut t = t0;
     let f = op_form(t.op);
@@ -33048,7 +30293,6 @@ pub(package) fn piv_mapped(b: &mut Body, t0: Inst, map: &Vector<Value>, ni: usiz
     return t;
 }
 
-// The last instruction of block `k` that reads or writes memory or calls when it is a store, else NONE.
 const fn last_store(b: &Body, k: u32) u32 {
     let bk = b.blocks[k as usize];
     let mut i = bk.start + bk.len - 1;
@@ -33065,7 +30309,6 @@ const fn last_store(b: &Body, k: u32) u32 {
     return NONE;
 }
 
-// Whether the operands of `t` are `x` and `y`, in either order (`t.a`, `t.b`; a select's `t.b`, `t.c`).
 const fn of_pair(t: Inst, x: Value, y: Value) bool {
     let (p, q) = if t.op == O_SELECT {
         (t.b, t.c)
@@ -33075,29 +30318,22 @@ const fn of_pair(t: Inst, x: Value, y: Value) bool {
     return p == x && q == y || p == y && q == x;
 }
 
-// The place of bit operation `op`'s lane sizes in `LoopOpt.vbits`: `clz`, `popcnt`, `bswap`.
 const fn bit_shift(op: u8) u32 {
     return ast::pick(op == O_CLZ, 0u32, ast::pick(op == O_POPCNT, 8u32, 16u32));
 }
 
-// The lane operation (`core::SIMD_*`) of bit operation `op`.
 const fn bit_code(op: u8) u8 {
     return ast::pick(op == O_CLZ, core::SIMD_CLZ, ast::pick(op == O_POPCNT, core::SIMD_POPCNT, core::SIMD_BSWAP));
 }
 
-/// The `O_VOP` code of lane operation `f` (`lane_fn`): a min or max as C's (VOP_NUM).
 const fn lane_code(f: u8) u16 {
     return (core::OP_SIMD + f as u32) as u16 | ast::pick(f == core::SIMD_MIN || f == core::SIMD_MAX, VOP_NUM, 0u16);
 }
 
-/// `lane_fn` of `round`, which rounds halfway away from zero: no lane operation, but the truncation of
-/// `x + copysign(0.5 - ulp, x)` (`LoopOpt::vround_away`), exact for every `x`.
 pub(package) const ROUND_AWAY: u8 = 0xFF;
 
-/// The vector operation (`core::SIMD_*`) a call of C float function `name` computes per lane, 0 for none:
-/// `fabs`, `floor`, `ceil`, `trunc`, `round` (ROUND_AWAY), `fma`, `fmin` and `fmax` (which ignore a NaN
-/// operand, as the lanes' SIMD_MIN and SIMD_MAX do), and their `f` forms, which set no `errno`
-/// (`Package.vfloat`).
+/// Map pure C libm float call `name` (`fabs`, `floor`, `ceil`, `trunc`, `round`, `fma`, `fmin`,
+/// `fmax`, and `f` suffixes) to its `core::SIMD_*` code (or `ROUND_AWAY`), or `0` if none.
 pub(package) const fn lane_fn(name: str) u8 {
     let n = if name.ends_with("f") && name != "f" {
         name.slice(0, name.len() - 1)
@@ -33125,8 +30361,6 @@ pub(package) const fn lane_fn(name: str) u8 {
     };
 }
 
-// The two vectors whose even (`odd` 0) or odd (1) lanes `v` of `b` is (`vunzip`): (VNONE, VNONE) for
-// another value.
 const fn unzipped(b: &Body, v: Value, odd: u16) (Value, Value) {
     if (v & (VPARAM | VFLAG)) != 0 || v == VNONE || b.insts[v as usize].op != O_VUNZIP || b.insts[v as usize].aux != odd {
         return (VNONE, VNONE);
@@ -33134,13 +30368,10 @@ const fn unzipped(b: &Body, v: Value, odd: u16) (Value, Value) {
     return (b.insts[v as usize].a, b.insts[v as usize].b);
 }
 
-// Whether lane operation `o` of two vectors has no effect but its lanes': an integer or float sum,
-// difference or product, a bitwise `and`, `or` or `xor`.
 const fn lane_wise(o: u8) bool {
     return o >= O_ADD && o <= O_MUL || o >= O_AND && o <= O_XOR || o >= O_FADD && o <= O_FMUL;
 }
 
-// Whether `x` and `y` of `b` are one value or two loads of one type, address, offset and flags.
 const fn same_access(b: &Body, x: Value, y: Value) bool {
     if x == y {
         return true;
@@ -33153,15 +30384,8 @@ const fn same_access(b: &Body, x: Value, y: Value) bool {
     return p.op == O_LOAD && q.op == O_LOAD && p.a == q.a && p.c == q.c && p.ty == q.ty && p.aux == q.aux && (p.aux & MEM_VOLATILE) == 0;
 }
 
-// The elements an unbounded scan tests one at a time before its aligned vectors, in copies of its loop
-// (`aligned_scan`): those of a short string cost no vector test.
 const SCAN_FIRST: u32 = 4;
 
-// An unbounded scan's facts (`aligned_scan`): its header `h`, the address `ptradd` (`pa`, NONE for a
-// pointer counter) and load `ld` of an element, the base `ba`, the elements' bytes `e` and offset `off`,
-// whether the header stays on its test's true side (`stay_b`), the vector and mask types, the aligned
-// loads' flags (`aux`), the test the header branches on, the pointers' bytes, the block its vectors
-// leave to (`to`: the loop's exit or its preheader) with the counter `nargs` times.
 struct ScanLane {
     h: u32,
     pa: u32,
@@ -33179,13 +30403,11 @@ struct ScanLane {
     nargs: u32,
 }
 
-// The instruction that ends block `k` of `b`.
 const fn tp_at(b: &Body, k: u32) u32 {
     let bk = b.blocks[k as usize];
     return bk.start + bk.len - 1;
 }
 
-// Keep `b.counts` aligned after appending one block whose execution count follows block `src`.
 fn push_count(b: &mut Body, src: u32) {
     if b.counts.len() + 1 == b.blocks.len() {
         let c = if src as usize < b.counts.len() {
@@ -33196,8 +30418,6 @@ fn push_count(b: &mut Body, src: u32) {
         b.counts.push(c);
     }
 }
-
-// ---- Formal legality proofs ----
 
 spec fn passes_up(x: int, bound: int, ns: bool) bool {
     return if ns {
@@ -33253,8 +30473,6 @@ spec fn trip_count_down(x0: int, bound: int, c: int, ns: bool) int
     };
 }
 
-// Wrap-free bound limit for ascending loops (`cf_test`): when `bound <= hi - c + 1 - ns1`, any counter
-// value `x` in `[lo, hi]` passing the test steps by `+c` without wrapping past `hi`.
 lemma trip_limit_no_wrap_up(lo: int, hi: int, x: int, bound: int, c: int, ns: bool)
     requires lo <= x && x <= hi
     requires c > 0
@@ -33267,8 +30485,6 @@ lemma trip_limit_no_wrap_up(lo: int, hi: int, x: int, bound: int, c: int, ns: bo
     ensures lo <= x + c && x + c <= hi
 {}
 
-// Wrap-free bound limit for descending loops (`cf_test`): when `bound >= lo + c - 1 + ns1`, any counter
-// value `x` in `[lo, hi]` passing the test steps by `-c` without wrapping below `lo`.
 lemma trip_limit_no_wrap_down(lo: int, hi: int, x: int, bound: int, c: int, ns: bool)
     requires lo <= x && x <= hi
     requires c > 0
@@ -33281,8 +30497,6 @@ lemma trip_limit_no_wrap_down(lo: int, hi: int, x: int, bound: int, c: int, ns: 
     ensures lo <= x - c && x - c <= hi
 {}
 
-// Exact trip-count formula for ascending loops with unit or constant stride `c` (`cf_count`, `vectorize`,
-// `unroll_guard`): every iteration `0 <= j < trips` passes the test, and `j == trips` exits.
 lemma trip_count_up_exact(x0: int, bound: int, c: int, ns: bool, j: int)
     requires c > 0
     requires 0 <= j && j <= trip_count_up(x0, bound, c, ns)
@@ -33322,7 +30536,6 @@ lemma trip_count_up_exact(x0: int, bound: int, c: int, ns: bool, j: int)
     }
 }
 
-// Exact trip-count formula for descending loops with unit or constant stride `c` (`cf_count`).
 lemma trip_count_down_exact(x0: int, bound: int, c: int, ns: bool, j: int)
     requires c > 0
     requires 0 <= j && j <= trip_count_down(x0, bound, c, ns)
@@ -33362,8 +30575,6 @@ lemma trip_count_down_exact(x0: int, bound: int, c: int, ns: bool, j: int)
     }
 }
 
-// Unit-stride `!=` exit tests (`cf_count`, `counted_by`): ascending `bound - x0` and descending `x0 - bound`
-// hit `bound` on iteration `t` and no earlier iteration `j < t`.
 lemma trip_count_ne_unit(x0: u64, bound: u64, j: u64)
     ensures x0.wrapping_add(bound.wrapping_sub(x0)) == bound
     ensures j < bound.wrapping_sub(x0) ==> x0.wrapping_add(j) != bound
@@ -33371,8 +30582,6 @@ lemma trip_count_ne_unit(x0: u64, bound: u64, j: u64)
     ensures j < x0.wrapping_sub(bound) ==> x0.wrapping_sub(j) != bound
 {}
 
-// Signed countdown `i >s 0` stepping by -1 (`counted_by` / `vectorize`): runs `max(i0, 0)` iterations with
-// strictly positive counter values `1 <= i0 - j <= i0` and exits at `<= 0`.
 lemma trip_count_signed_down_zero(i0: i64, j: int)
     requires 0 <= j && j <= if i0 > 0 {
         i0 as int
@@ -33396,8 +30605,6 @@ lemma trip_count_signed_down_zero(i0: i64, j: int)
     } <= 0
 {}
 
-// Non-negative signed counter start from `top_of` bound (`vplan_with`): when the masked bits are at most
-// `type_max(w, true)`, the sign bit is clear so `sign_extend(x, w) >= 0`.
 lemma nonneg_from_top_bound(x: u64, w: u32)
     requires w == 8 || w == 16 || w == 32 || w == 64
     requires (x & mask_of(w)) <= type_max(w, true)
@@ -33418,16 +30625,12 @@ lemma nonneg_from_top_bound(x: u64, w: u32)
     }
 }
 
-// Bit-count loop termination steps (`bit_count`): both `x & (x - 1)` and `x >> 1` strictly decrease nonzero `x`.
 lemma bit_count_steps_decrease(x: u64)
     requires x != 0
     ensures (x & x - 1) < x
     ensures x >> 1 < x
 {}
 
-// Alias-disjointness of two memory streams `[b1, b1 + n * s1)` and `[b2, b2 + n * s2)` (`vchecks`, `vrange`,
-// `apart_guard`): when the intervals are disjoint, no byte accessed in any iteration of stream 1 equals any
-// byte accessed in any iteration of stream 2.
 lemma stream_disjoint_ranges(b1: int, b2: int, n: int, s1: int, s2: int, i: int, j: int, o1: int, o2: int)
     requires n >= 1 && s1 > 0 && s2 > 0
     requires 0 <= i && i < n && 0 <= j && j < n
@@ -33441,8 +30644,6 @@ lemma stream_disjoint_ranges(b1: int, b2: int, n: int, s1: int, s2: int, i: int,
     arith::mul_nonneg(j, s2);
 }
 
-// Exact byte range for reversed accesses `VK_RADDR` (`base + (k - i) * scale + off` for `i in [i0, vn)`)
-// used by `vrange` and `vchecks` runtime alias-check versioning.
 lemma raddr_range_exact(base: int, k: int, i0: int, vn: int, scale: int, off: int, i: int, o: int)
     requires scale > 0
     requires i0 <= i && i < vn
@@ -33455,7 +30656,6 @@ lemma raddr_range_exact(base: int, k: int, i0: int, vn: int, scale: int, off: in
     arith::mul_le(k - i, k - i0, scale);
 }
 
-// Exact byte range for modulo accesses `VK_MADDR` (`base + (i % k) * scale + off`) used by `vrange`.
 lemma maddr_range_exact(base: int, k: int, scale: int, off: int, i: int, o: int)
     requires k > 0 && scale > 0 && i >= 0
     requires 0 <= o && o < scale
@@ -33468,9 +30668,6 @@ lemma maddr_range_exact(base: int, k: int, scale: int, off: int, i: int, o: int)
     arith::mul_le(r + 1, k, scale);
 }
 
-// Modulo-stride non-overlap (`distance_ok`): if `d = q * step + r` with `sz_s <= r <= step - sz_o`, then
-// store `[base + i * step, base + i * step + sz_s)` and access `[base + j * step + d, base + j * step + d + sz_o)`
-// never share a byte for any iterations `i, j`.
 lemma mod_stride_disjoint(base: int, step: int, q: int, r: int, sz_s: int, sz_o: int, i: int, j: int, os: int, oo: int)
     requires step > 0 && sz_s > 0 && sz_o > 0
     requires sz_s <= r && r <= step - sz_o
@@ -33489,8 +30686,6 @@ lemma mod_stride_disjoint(base: int, step: int, q: int, r: int, sz_s: int, sz_o:
     }
 }
 
-// Backward-carried dependence distance (`distance_ok`): when `-d >= w * step`, a load at lane `i` of vector
-// chunk `[v, v + w)` reads strictly before the chunk's first stored address `base + v * step`.
 lemma backward_dep_distance_ok(base: int, step: int, d: int, w: int, v: int, i: int, l: int)
     requires step > 0 && w > 0
     requires -d >= w * step
@@ -33502,8 +30697,6 @@ lemma backward_dep_distance_ok(base: int, step: int, d: int, w: int, v: int, i: 
     arith::mul_nonneg(l, step);
 }
 
-// Forward-carried anti-dependence (`distance_ok`): when `d > 0`, no store at iteration `j <= i` can write
-// the address `base + i * step + d` read by a load running before the store.
 lemma forward_dep_no_conflict(base: int, step: int, d: int, i: int, j: int)
     requires step > 0 && d > 0 && j <= i
     ensures base + j * step < base + i * step + d
@@ -33511,8 +30704,6 @@ lemma forward_dep_no_conflict(base: int, step: int, d: int, i: int, j: int)
     arith::mul_le(j, i, step);
 }
 
-// Modulo address vector alignment (`vmodk`): when `w` divides both `k` and `i0`, a vector of `w` consecutive
-// iterations starting at `i0 + v * w` never wraps modulo `k`.
 lemma modulo_vec_no_wrap(i0: int, k: int, w: int, v: int, l: int)
     requires w > 0 && k > 0 && i0 >= 0 && v >= 0
     requires k % w == 0 && i0 % w == 0
@@ -33542,8 +30733,6 @@ lemma modulo_vec_no_wrap(i0: int, k: int, w: int, v: int, l: int)
     arith::mod_unique(base + l, q, rw * w + l, k);
 }
 
-// Vector-width / unroll remainder split (`vectorize`, `unroll_guard`): `trips == (trips / w) * w + trips % w`
-// with remainder strictly below `w`, and power-of-two masking equals `(trips / w) * w`.
 lemma vec_remainder_split(trips: u64, w: u64)
     requires w > 0
     ensures trips / w * w + trips % w == trips
@@ -33574,8 +30763,6 @@ lemma vec_remainder_pow2_mask(trips: u64, k: u32)
     }
 }
 
-// Zero-overflow guarantee for vector loop counter stepping (`vectorize`, `unroll_guard`): every vector
-// iteration `0 <= v < main / w` starts strictly below `n` and advances by `w * c` within `i0 + main * c`.
 lemma vec_step_no_overflow(i0: int, n: int, w: int, c: int, v: int)
     requires i0 <= n && w > 0 && c > 0
     requires 0 <= v && v < trip_count_up(i0, n, c, false) / w
@@ -33595,8 +30782,6 @@ lemma vec_step_no_overflow(i0: int, n: int, w: int, c: int, v: int)
     arith::mul_le((v + 1) * w, q * w, c);
 }
 
-// Exactness of `mul_split` (`vclass` / `mul_by_halves`): multiplying by `2^p`, `2^p + 2^q`, or `2^p - 2^q`
-// matches shifts plus at most one add or subtract, and `mul_split`'s bit-count decomposition recovers `k`.
 lemma mul64_distrib_add(x: u64, a: u64, b: u64)
     ensures x.wrapping_mul(a.wrapping_add(b)) == x.wrapping_mul(a).wrapping_add(x.wrapping_mul(b))
 {
@@ -33671,9 +30856,6 @@ lemma pow2_bit_decomp(p: u32, q: u32)
     ensures (1u64 << p as u64).wrapping_sub(1u64 << q as u64).wrapping_add(1u64 << q as u64) == 1u64 << p as u64
 {}
 
-// Newton's 2-adic lifting step for `inverse_of` (used by `cf_value` exact binomial division): if `x * y - 1`
-// is a multiple of `m`, then `x * (y * (2 - x * y)) - 1` is a multiple of `m * m` (quadratic convergence:
-// 5 iterations lift mod 2^2 to mod 2^64).
 lemma newton_step_lifts(x: int, y: int, k: int, m: int)
     requires x * y - 1 == k * m
     ensures x * (y * (2 - x * y)) - 1 == -(k * k) * (m * m)
@@ -33685,8 +30867,6 @@ lemma newton_step_lifts(x: int, y: int, k: int, m: int)
     assert(d * d == k * m * (k * m));
 }
 
-// Exact associativity, commutativity, identity and idempotence of 64-bit integer reductions (`vplan_with`,
-// `reduction`, `identity`).
 lemma mul64_ac(a: u64, b: u64, c: u64)
     ensures a.wrapping_mul(b) == b.wrapping_mul(a)
     ensures a.wrapping_mul(b).wrapping_mul(c) == a.wrapping_mul(b.wrapping_mul(c))
@@ -33720,8 +30900,6 @@ lemma int_red_bit_id(a: u64, b: u64, c: u64)
     ensures (a ^ 0) == a && (a ^ b) == (b ^ a) && (a ^ b ^ c) == (a ^ (b ^ c))
 {}
 
-// Equivalence of subtraction reductions and conditional subtraction reductions (`vplan_with`, `cond_red`, `red_op`):
-// accumulating `-x` per lane and adding the horizontal sum to `r0` equals repeated scalar subtraction.
 lemma sub_eq_add_neg(a: u64, b: u64)
     ensures a.wrapping_sub(b) == a.wrapping_add(0u64.wrapping_sub(b))
 {}
@@ -33749,8 +30927,6 @@ lemma sub_red_equivalence(r0: u64, x1: u64, x2: u64, cond: bool, acc: u64, x: u6
     int_red_arith_id(r0, n1, n2);
 }
 
-// IEEE-754 float reduction identities (`identity`: -0.0 for fadd, 1.0 for fmul) and strict non-associativity
-// witnesses justifying the `FM_ASSOC` gate in `vplan_with`, `cond_red`, and `reduction`.
 lemma fadd_identities(x32: f32, x64: f64)
     requires !x32.is_nan() && !x64.is_nan()
     ensures x32 + -0.0f32 == x32
@@ -33770,8 +30946,6 @@ lemma ieee_float_non_assoc()
     ensures 1.0e200f64 * 1.0e200f64 * 1.0e-200f64 != 1.0e200f64 * (1.0e200f64 * 1.0e-200f64)
 {}
 
-// Vector lane-mask boolean homomorphism (`VK_MASK` in `vclass`, `vbody`, `flag_bytes`): mapping `false -> 0`
-// and `true -> ~0` preserves `AND`, `OR`, `XOR`, `NOT` (bitwise `~`), and negation recovers `0`/`1`.
 spec fn lane_mask_val(b: bool) u64 {
     return if b {
         0xFFFFFFFFFFFFFFFFu64
@@ -33788,8 +30962,6 @@ lemma mask_bool_ops_equiv(a: bool, b: bool)
     ensures 0u64.wrapping_sub(lane_mask_val(a)) == a as u64
 {}
 
-// Hierarchical DAG predication (`linearize_dag`): branch edge masks partition their block mask
-// disjointly, and a 3-way if / else-if / else cascade partitions `true` into pairwise-disjoint masks.
 lemma dag_mask_partition(m: bool, c: bool, c1: bool, c2: bool)
     ensures !(m && c && (m && !c))
     ensures (m && c || m && !c) == m
@@ -33799,9 +30971,6 @@ lemma dag_mask_partition(m: bool, c: bool, c1: bool, c2: bool)
     ensures c1 || !c1 && c2 || !c1 && !c2
 {}
 
-// DAG phi `O_SELECT` chain (`linearize_dag` + `dag_phi_select`): on any pairwise-disjoint 3-way
-// partition `(m0, m1, m2)` covering `true`, the nested select yields the unique active arm, and
-// short-circuit boolean selects fold losslessly into `&&`/`||`/`!`.
 lemma dag_phi_select_equiv(m0: bool, m1: bool, m2: bool, v0: i64, v1: i64, v2: i64, c: bool, x: bool, y: bool)
     requires !(m0 && m1) && !(m0 && m2) && !(m1 && m2)
     requires m0 || m1 || m2
@@ -33853,8 +31022,6 @@ lemma dag_phi_select_equiv(m0: bool, m1: bool, m2: bool, v0: i64, v1: i64, v2: i
     } == (c && x || !c && y)
 {}
 
-// Safe speculative load from a fixed-size stack slot (`side_counted`, `counted_at`, `counted_down`):
-// when `off + n * eb <= slot_sz`, every iteration `0 <= i < n` reads strictly inside `[0, slot_sz)`.
 lemma spec_load_slot_safe(off: int, n: int, eb: int, slot_sz: int, i: int)
     requires off >= 0 && n > 0 && eb > 0
     requires off + n * eb <= slot_sz
@@ -33865,8 +31032,6 @@ lemma spec_load_slot_safe(off: int, n: int, eb: int, slot_sz: int, i: int)
     arith::mul_le(i + 1, n, eb);
 }
 
-// Safe speculative load covered by an unconditional access at the same base address (`every_iteration`):
-// every byte in `[t_off, t_off + t_sz)` lies in `[s_off, s_off + s_sz)`.
 lemma spec_load_uncond_cover_safe(s_off: int, s_sz: int, t_off: int, t_sz: int, b: int)
     requires s_sz > 0 && t_sz > 0
     requires s_off <= t_off && t_off + t_sz <= s_off + s_sz
@@ -33874,9 +31039,6 @@ lemma spec_load_uncond_cover_safe(s_off: int, s_sz: int, t_off: int, t_sz: int, 
     ensures s_off <= b && b < s_off + s_sz
 {}
 
-// Check-first multi-exit vectorization (`linearize_dag` + `vexit_test`): combining exit conditions
-// `e0 || e1` across a 4-lane vector chunk guarantees no lane exits when the combined OR is false, and
-// guarantees a unique first exiting lane when the combined OR is true.
 lemma check_first_multi_exit_sound(
     e00: bool,
     e01: bool,
@@ -33891,9 +31053,6 @@ lemma check_first_multi_exit_sound(
     ensures e00 || e10 || (e01 || e11) || (e02 || e12) || (e03 || e13) ==> e00 || e10 || !(e00 || e10) && (e01 || e11) || !(e00 || e10) && !(e01 || e11) && (e02 || e12) || !(e00 || e10) && !(e01 || e11) && !(e02 || e12) && (e03 || e13)
 {}
 
-// `arg_pair` / `arg_exit` tie-breaking: both first-wins (`<`) and last-wins (`<=`) lexicographic merges
-// are associative on distinct indices, and for last-wins with `init_k <= i0 <= xk`, an updated lane
-// with `xk > init_k` always beats an untouched lane holding `(init_v, init_k)`.
 spec fn arg_pick_first(xm: i64, xk: u64, bm: i64, bk: u64) bool {
     return xm < bm || xm == bm && xk < bk;
 }
@@ -33975,8 +31134,6 @@ lemma argmin_first_and_last_tie_assoc(
     ensures xk > init_k ==> arg_pick_last(init_v, xk, init_v, init_k)
 {}
 
-// Last-match carried select (`last_match`, `VK_LM`): unsigned max-position merge is associative with
-// identity `(r0, 0)`, and for any unsigned loop iteration `i < n <= u64::MAX`, `i + 1 >= 1` never wraps.
 spec fn lm_v(v1: i64, p1: u64, v2: i64, p2: u64) i64 {
     return if p2 > p1 {
         v2
@@ -34008,8 +31165,6 @@ lemma last_match_merge_assoc(v1: i64, p1: u64, v2: i64, p2: u64, v3: i64, p3: u6
     ensures lm_p(lm_p(p1, p2), p3) == lm_p(p1, lm_p(p2, p3))
 {}
 
-// Dead-flag `O_ADDO` / `O_SUBO` lowering (`vclass`, `vbody`): when the overflow flag is unread,
-// `addo`/`subo` produces the exact wrapping sum/difference as `O_ADD`/`O_SUB`.
 lemma addo_subo_dead_flag_equiv(a32: u32, b32: u32, a64: u64, b64: u64)
     ensures a32.wrapping_add(b32) == ((a32 as int + b32 as int) % 4294967296) as u32
     ensures a32.wrapping_sub(b32) == ((a32 as int - b32 as int + 4294967296) % 4294967296) as u32
@@ -34017,9 +31172,6 @@ lemma addo_subo_dead_flag_equiv(a32: u32, b32: u32, a64: u64, b64: u64)
     ensures a64.wrapping_sub(b64) == a64.wrapping_sub(b64)
 {}
 
-// Non-power-of-2 constant counter step (`vqk` in `1..=16` in `vectorize` & `ind_at`): using
-// `cnt = (n - 1 - i0) / k` guarantees `i0 + cnt * k < n` (never wraps for any `n`), and
-// `(i0 + m * k - i0) / k == m` recovers the exact iteration count.
 lemma non_pow2_step_no_wrap(i0: int, n: int, k: int, step: int, m: int)
     requires 0 <= i0 && i0 < n
     requires 1 <= k && k <= 16
@@ -34036,8 +31188,6 @@ lemma non_pow2_step_no_wrap(i0: int, n: int, k: int, step: int, m: int)
     arith::div_mod(m * k, k);
 }
 
-// General `int_mask` extraction (`SIMD_CMP_LT | VOP_SIGNED` against zero vector): on any `VK_MASK`
-// lane holding `0` (false) or `-1` (true), signed `< 0` is identical to `!= 0`.
 lemma int_mask_signed_lt_zero(b: bool)
     ensures if b {
         -1i32
@@ -34051,8 +31201,6 @@ lemma int_mask_signed_lt_zero(b: bool)
     } < 0i64 == b
 {}
 
-// Constant trip-count copy clamping (`const_cap`): when `trips >= vlanes` and `1 <= c <= trips / vlanes`,
-// the clamped vector step `c * vlanes` never exceeds `trips`, so the vector loop executes at least once.
 lemma const_cap_executes_at_least_once(trips: int, vlanes: int, c: int)
     requires vlanes >= 1 && trips >= vlanes
     requires 1 <= c && c <= trips / vlanes
@@ -34063,8 +31211,6 @@ lemma const_cap_executes_at_least_once(trips: int, vlanes: int, c: int)
     arith::mul_le(c, trips / vlanes, vlanes);
 }
 
-// Proved divisibility (`assumed_divisible`, `exact_div`): when `step | n`, the vector loop leaves a zero
-// remainder (`n - (n / step) * step == 0`), and for power-of-2 steps masking by `~mask` is the identity.
 lemma divisible_zero_tail(n: int, step: int, n_u: u64, mask: u64)
     requires n >= 0 && step >= 1 && n % step == 0
     requires mask > 0 && mask < u64::MAX && (mask & mask + 1) == 0 && (n_u & mask) == 0
@@ -34075,8 +31221,6 @@ lemma divisible_zero_tail(n: int, step: int, n_u: u64, mask: u64)
     arith::div_mod(n, step);
 }
 
-// Proved trip-count lower bounds (`assumed_trip_bounds`): `i0 < n` guarantees a positive trip count (no
-// zero-trip guard), and `n - i0 >= step` guarantees at least one full vector iteration (no `n < vlanes` guard).
 lemma trip_bounds_skip_guards(i0: int, n: int, step: int)
     requires i0 < n && step >= 1 && n - i0 >= step
     ensures n - i0 >= 1
@@ -34086,14 +31230,11 @@ lemma trip_bounds_skip_guards(i0: int, n: int, step: int)
     arith::mul_le(1, (n - i0) / step, step);
 }
 
-// Proved wrap-free induction step (`ARITH_NUW` / `ARITH_NSW`): a non-wrapping step `step >= 1` strictly
-// advances the counter and stays bounded by `hi`, ensuring finite termination without a wrap guard.
 lemma nuw_nsw_iv_no_wrap(i: int, step: int, n: int, hi: int)
     requires step >= 1 && i < n && n <= hi && i + step <= hi
     ensures i < i + step && i + step <= hi && n - (i + step) < n - i
 {}
 
-// Whether value `v` is loop counter `ctr` or a single-step instruction directly reading `ctr`.
 const fn ctr_derived(b: &Body, v: Value, ctr: Value) bool {
     if v == ctr {
         return true;
@@ -34105,7 +31246,6 @@ const fn ctr_derived(b: &Body, v: Value, ctr: Value) bool {
     return t.a == ctr || t.b == ctr;
 }
 
-// Helpers for `LoopOpt::fuse_adjacent`.
 const fn fuse_same_val(b: &Body, x: Value, y: Value) bool {
     if x == y {
         return true;

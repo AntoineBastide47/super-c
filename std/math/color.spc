@@ -1,6 +1,7 @@
-// Color conversions: the sRGB curves on f32 and f64 vectors of 1 to 4 components, and HSV, saturation,
-// luminosity, YCoCg and CIE XYZ on 3-component colors. A 4-component color is RGBA: its alpha (w) passes
-// through unchanged.
+// Color space conversions: sRGB transfer curves on 1..=4 component float vectors, plus HSV, saturation,
+// luminosity, YCoCg/YCoCg-R, and CIE XYZ transforms on 3-component colors.
+// On 4-component RGBA inputs, alpha (`w`) passes through unchanged.
+
 import std::math::scalar as *;
 import std::math::vec as *;
 import std::math::mat as *;
@@ -8,29 +9,26 @@ import std::math::common as *;
 import std::math::compare as *;
 import std::math::geometric as *;
 
-/// Each color component clamped to [0, 1], then `c * 12.92` below 0.0031308, else
-/// `pow(c, 0.41666) * 1.055 - 0.055`.
+/// Converts linear RGB(A) to sRGB, clamping each color channel to `[0, 1]` and preserving alpha `w`.
 pub fn convert_linear_to_srgb<T: Float, const N: usize>(color_linear: Vec<T, N>) Vec<T, N> {
     return linear_to_srgb(color_linear, T::from_f64(0.41666));
 }
 
-/// `convert_linear_to_srgb` with the exponent `1 / gamma`.
+/// Converts linear RGB(A) to sRGB using exponent `1 / gamma` instead of the standard curve.
 pub fn convert_linear_to_srgb_gamma<T: Float, const N: usize>(color_linear: Vec<T, N>, gamma: T) Vec<T, N> {
     return linear_to_srgb(color_linear, T::one() / gamma);
 }
 
-/// Each color component `c * (1 / 12.92)` up to 0.04045, else `pow((c + 0.055) * (1 / 1.055), 2.4)`.
-/// No clamp.
+/// Converts sRGB to linear RGB(A) without clamping inputs, preserving alpha `w`.
 pub fn convert_srgb_to_linear<T: Float, const N: usize>(color_srgb: Vec<T, N>) Vec<T, N> {
     return srgb_to_linear(color_srgb, T::from_f64(2.4));
 }
 
-/// `convert_srgb_to_linear` with the exponent `gamma`.
+/// Converts sRGB to linear RGB(A) using exponent `gamma`.
 pub fn convert_srgb_to_linear_gamma<T: Float, const N: usize>(color_srgb: Vec<T, N>, gamma: T) Vec<T, N> {
     return srgb_to_linear(color_srgb, gamma);
 }
 
-// The clamp is `min(max(c, 0), 1)`: a NaN component stays NaN.
 fn linear_to_srgb<T: Float, const N: usize>(color: Vec<T, N>, g: T) Vec<T, N> {
     let mut r = color;
     for i in 0..N {
@@ -53,7 +51,6 @@ fn linear_to_srgb<T: Float, const N: usize>(color: Vec<T, N>, g: T) Vec<T, N> {
     return r;
 }
 
-// The two long constants are 1 / 12.92 and 1 / 1.055.
 fn srgb_to_linear<T: Float, const N: usize>(color: Vec<T, N>, g: T) Vec<T, N> {
     let mut r = color;
     for i in 0..N {
@@ -76,8 +73,9 @@ fn srgb_to_linear<T: Float, const N: usize>(color: Vec<T, N>, g: T) Vec<T, N> {
     return r;
 }
 
-/// The RGB color of an HSV color (hue in degrees in x, saturation in y, value in z). A saturation within
-/// `epsilon` of 0 gives the grey `splat(value)`; a hue outside [0, 360) takes the red sector.
+/// Converts HSV `(hue_deg, saturation, value)` to RGB.
+///
+/// Saturation within `epsilon` of `0` yields grey `splat(value)`; hue outside `[0, 360)` uses the red sector.
 pub fn rgb_color<T: Float>(hsv_color: Vec<T, 3>) Vec<T, 3> {
     let h = hsv_color.e[0];
     let s = hsv_color.e[1];
@@ -90,8 +88,6 @@ pub fn rgb_color<T: Float>(hsv_color: Vec<T, 3>) Vec<T, 3> {
     let o = v * (T::one() - s);
     let p = v * (T::one() - s * frac);
     let q = v * (T::one() - s * (T::one() - frac));
-    // The sector is compared as a float, which needs no conversion to an integer: a NaN or any sector
-    // outside 1..5, also one too large for an integer, takes the red sector.
     if sector.equal(T::one()) {
         return Vec::<T, 3>::new(p, v, o);
     }
@@ -110,8 +106,7 @@ pub fn rgb_color<T: Float>(hsv_color: Vec<T, 3>) Vec<T, 3> {
     return Vec::<T, 3>::new(v, q, o);
 }
 
-/// The HSV color (hue in degrees in [0, 360) in x, saturation in y, value in z) of an
-/// RGB color. A value within `epsilon` of 0 gives hue and saturation 0.
+/// Converts RGB to HSV `(hue_deg in [0, 360), saturation, value)` (value within `epsilon` of `0` yields `0` hue/saturation).
 pub fn hsv_color<T: Float>(rgb_color: Vec<T, 3>) Vec<T, 3> {
     let r = rgb_color.e[0];
     let g = rgb_color.e[1];
@@ -123,7 +118,6 @@ pub fn hsv_color<T: Float>(rgb_color: Vec<T, 3>) Vec<T, 3> {
         return Vec::<T, 3>::new(T::zero(), T::zero(), hi);
     }
     let saturation = delta / hi;
-    // Each branch gives the hue `offset + 60 * difference / delta`; the branches only choose the operands.
     let (offset, difference) = if within_epsilon(r, hi) {
         (T::zero(), g - b)
     } else if within_epsilon(g, hi) {
@@ -140,13 +134,11 @@ pub fn hsv_color<T: Float>(rgb_color: Vec<T, 3>) Vec<T, 3> {
     return Vec::<T, 3>::new(hue, saturation, hi);
 }
 
-// `abs(x - y) <= epsilon`, false for a NaN. `Float::abs` lets the C compiler use its `fabs`.
 fn within_epsilon<T: Float>(x: T, y: T) bool {
     return (x - y).abs().less_equal(T::epsilon());
 }
 
-/// The 4x4 matrix that sets the saturation of an RGBA color to `s`
-/// (1 keeps it, 0 gives the grey of luma weights 0.2126, 0.7152, 0.0722); w passes through.
+/// Builds a 4x4 RGBA saturation adjustment matrix (`s == 1` is identity; `s == 0` yields Rec. 709 greyscale; `w` passes through).
 pub fn saturation<T: Scalar>(s: T) Mat<T, 4, 4> {
     let rgbw = Vec::<T, 3>::new(T::from_f64(0.2126), T::from_f64(0.7152), T::from_f64(0.0722));
     let col = rgbw * (T::one() - s);
@@ -163,8 +155,7 @@ pub fn saturation<T: Scalar>(s: T) Mat<T, 4, 4> {
     return m;
 }
 
-/// `saturation(s) * color` for an RGBA color, and for an RGB color the
-/// first three components of `saturation(s) * (color, 0)`. A size other than 3 or 4 is a compile error.
+/// Applies [`saturation`] matrix `s` to a 3-component RGB or 4-component RGBA color (other `N` fails at compile time).
 pub fn saturation_color<T: Scalar, const N: usize>(s: T, color: Vec<T, N>) Vec<T, N> {
     static_assert(N == 3 || N == 4, "'saturation_color' takes an RGB or an RGBA color");
     let mut rgba = Vec::<T, 4>::zero();
@@ -179,22 +170,18 @@ pub fn saturation_color<T: Scalar, const N: usize>(s: T, color: Vec<T, N>) Vec<T
     return r;
 }
 
-/// `dot(color, (0.33, 0.59, 0.11))`.
+/// Computes perceived luminosity `dot(color, (0.33, 0.59, 0.11))`.
 pub fn luminosity<T: Float>(color: Vec<T, 3>) T {
     return dot(color, Vec::<T, 3>::new(T::from_f64(0.33), T::from_f64(0.59), T::from_f64(0.11)));
 }
 
-/// (Y, Co, Cg) = (r / 4 + g / 2 + b / 4, r / 2 - b / 2, -r / 4 + g / 2 - b / 4) in `T`'s arithmetic
-/// (an integer `T` divides truncating toward zero).
+/// Converts RGB to YCoCg `(r / 4 + g / 2 + b / 4, r / 2 - b / 2, -r / 4 + g / 2 - b / 4)`.
 pub fn rgb_to_ycocg<T: Scalar>(rgb_color: Vec<T, 3>) Vec<T, 3> {
     let r = rgb_color.e[0];
     let g = rgb_color.e[1];
     let b = rgb_color.e[2];
     let two = T::from_i64(2);
     let four = T::from_i64(4);
-    // For a float and an 8- or 16-bit integer, `-r / 4 + g / 2` is `g / 2 - r / 4`: the result of a
-    // negation of `r` in 32 bits, where it cannot wrap. A 32- or 64-bit integer negates `r` in `T`, so an
-    // unsigned `r` wraps before the division.
     let cg_head = if T::is_float() || sizeof(T) < 4 {
         g / two - r / four
     } else {
@@ -205,7 +192,7 @@ pub fn rgb_to_ycocg<T: Scalar>(rgb_color: Vec<T, 3>) Vec<T, 3> {
     return Vec::<T, 3>::new(y, co, cg_head - b / four);
 }
 
-/// The RGB color of a YCoCg color: (r, g, b) = (Y + Co - Cg, Y + Cg, Y - Co - Cg).
+/// Converts YCoCg to RGB `(Y + Co - Cg, Y + Cg, Y - Co - Cg)`.
 pub const fn ycocg_to_rgb<T: Scalar>(ycocg_color: Vec<T, 3>) Vec<T, 3> {
     let y = ycocg_color.e[0];
     let co = ycocg_color.e[1];
@@ -213,21 +200,20 @@ pub const fn ycocg_to_rgb<T: Scalar>(ycocg_color: Vec<T, 3>) Vec<T, 3> {
     return Vec::<T, 3>::new(y + co - cg, y + cg, y - co - cg);
 }
 
-// The YCoCg-R lifting steps with shifts for an integer `T`, with halves and quarters for a float one.
+/// Scalar types implementing reversible YCoCg-R lifting transforms via [`rgb_to_ycocg_r`] and [`ycocg_r_to_rgb`].
 pub interface YCoCgR: Scalar {
+    /// Forward YCoCg-R transform.
     fn rgb_to_ycocg_r(rgb: Vec<Self, 3>) Vec<Self, 3>;
+    /// Inverse YCoCg-R transform.
     fn ycocg_r_to_rgb(ycocg: Vec<Self, 3>) Vec<Self, 3>;
 }
 
-/// The reversible YCoCg-R transform. An integer `T` uses the lifting steps (Co = r - b,
-/// t = b + (Co >> 1), Cg = g - t, Y = t + (Cg >> 1)), which `ycocg_r_to_rgb` inverts exactly; a float `T`
-/// computes (g / 2 + (r + b) / 4, r - b, g - (r + b) / 2).
+/// Applies the reversible YCoCg-R forward transform (exact bit-shifting lifting on integers; fractional weights on floats).
 pub const fn rgb_to_ycocg_r<T: YCoCgR>(rgb_color: Vec<T, 3>) Vec<T, 3> {
     return T::rgb_to_ycocg_r(rgb_color);
 }
 
-/// The inverse of `rgb_to_ycocg_r` (t = Y - (Cg >> 1), g = Cg + t, b = t - (Co >> 1),
-/// r = b + Co, with `* 0.5` for `>> 1` on a float `T`).
+/// Inverts [`rgb_to_ycocg_r`] to recover RGB.
 pub const fn ycocg_r_to_rgb<T: YCoCgR>(ycocg_color: Vec<T, 3>) Vec<T, 3> {
     return T::ycocg_r_to_rgb(ycocg_color);
 }
@@ -281,8 +267,7 @@ fn float_ycocg_r_to_rgb<T: Float>(ycocg: Vec<T, 3>) Vec<T, 3> {
     return Vec::<T, 3>::new(b + ycocg.e[1], g, b);
 }
 
-/// `(M * c + N * c + O * c) * 5.650675255693055` with `*` per component and M, N, O f32 coefficient
-/// vectors: not a matrix product, so each output component depends only on the same input component.
+/// Converts linear sRGB to CIE XYZ (D65) using GLM's component-wise coefficient sum `(M * c + N * c + O * c) * 5.650675255693055`.
 pub fn convert_linear_srgb_to_d65_xyz<T: Scalar>(color_linear_srgb: Vec<T, 3>) Vec<T, 3> {
     let m = vec3_from_f32::<T>(0.490, 0.17697, 0.2);
     let n = vec3_from_f32::<T>(0.31, 0.8124, 0.01063);
@@ -291,7 +276,7 @@ pub fn convert_linear_srgb_to_d65_xyz<T: Scalar>(color_linear_srgb: Vec<T, 3>) V
     return (m * c + n * c + o * c) * T::from_f32(5.650675255693055);
 }
 
-/// `M * c + N * c + O * c` with `*` per component and M, N, O f32 coefficient vectors.
+/// Converts linear sRGB to CIE XYZ (D50) using GLM's component-wise coefficient sum `M * c + N * c + O * c`.
 pub fn convert_linear_srgb_to_d50_xyz<T: Scalar>(color_linear_srgb: Vec<T, 3>) Vec<T, 3> {
     let m = vec3_from_f32::<T>(0.436030342570117, 0.222438466210245, 0.013897440074263);
     let n = vec3_from_f32::<T>(0.385101860087134, 0.716942745571917, 0.097076381494207);
@@ -300,7 +285,7 @@ pub fn convert_linear_srgb_to_d50_xyz<T: Scalar>(color_linear_srgb: Vec<T, 3>) V
     return m * c + n * c + o * c;
 }
 
-/// `M * c + N * c + O * c` with `*` per component and M, N, O f32 coefficient vectors.
+/// Converts CIE XYZ (D65) to linear sRGB using GLM's component-wise coefficient sum `M * c + N * c + O * c`.
 pub fn convert_d65_xyz_to_linear_srgb<T: Scalar>(color_d65_xyz: Vec<T, 3>) Vec<T, 3> {
     let m = vec3_from_f32::<T>(0.41847, -0.091169, 0.0009209);
     let n = vec3_from_f32::<T>(-0.15866, 0.25243, 0.015708);
@@ -309,7 +294,7 @@ pub fn convert_d65_xyz_to_linear_srgb<T: Scalar>(color_d65_xyz: Vec<T, 3>) Vec<T
     return m * c + n * c + o * c;
 }
 
-/// `M * c + N * c + O * c` with `*` per component and M, N, O f32 coefficient vectors.
+/// Adapts CIE XYZ (D65) to CIE XYZ (D50) using GLM's component-wise coefficient sum `M * c + N * c + O * c`.
 pub fn convert_d65_xyz_to_d50_xyz<T: Scalar>(color_d65_xyz: Vec<T, 3>) Vec<T, 3> {
     let m = vec3_from_f32::<T>(1.047844353856414, 0.029549007606644, -0.009250984365223);
     let n = vec3_from_f32::<T>(0.022898981050086, 0.990508028941971, 0.015072338237051);
@@ -318,7 +303,6 @@ pub fn convert_d65_xyz_to_d50_xyz<T: Scalar>(color_d65_xyz: Vec<T, 3>) Vec<T, 3>
     return m * c + n * c + o * c;
 }
 
-// Each literal is rounded to f32, then converted to `T` with `from_f32`.
 fn vec3_from_f32<T: Scalar>(x: f32, y: f32, z: f32) Vec<T, 3> {
     return Vec::<T, 3>::new(T::from_f32(x), T::from_f32(y), T::from_f32(z));
 }

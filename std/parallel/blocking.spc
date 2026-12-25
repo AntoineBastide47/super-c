@@ -1,52 +1,9 @@
-// The escape hatch for work that blocks its OS thread. Import with `import std::parallel::blocking;`.
-//
-//     let data = blocking::call(fn() Data {
-//         return read_from_a_library_that_blocks();
-//     });
-//
-// A worker thread belongs to the scheduler: a coroutine that calls something which blocks the thread;
-// `read()`, a legacy C library, anything the runtime cannot park: takes that worker out of circulation
-// for the duration, and enough of them stall the whole pool. `call` moves the work onto a separate pool of
-// plain OS threads (which are allowed to block) and PARKS the calling coroutine until the result comes
-// back, so the worker keeps serving other tasks meanwhile. Called from a non-coroutine thread it still
-// works: the caller blocks, which is what it would have done anyway. Called from a pool thread (a
-// blocking body that itself calls `call`) the work runs right there: that thread may block, and a
-// saturated pool never waits on itself.
-//
-// Bounds. At most `MAX_THREADS` pool threads exist, reservations for threads being created included, and
-// at most `MAX_PENDING` accepted calls wait for a thread: a coroutine past that bound parks for admission
-// (its wait node lives in its own frame, so admission storage is bounded by the tasks that exist), a plain
-// thread blocks for it. A thread idle for `idle` nanoseconds (`set_idle_ns`, ten seconds by default) exits;
-// its handle is announced first, so a join never waits for a running thread, and the handles are reaped at
-// the next thread creation and at shutdown. Cancellable-call records are recycled within `CACHE_BUDGET`
-// bytes.
-//
-// Cost. The queue is guarded by a spinlock held for a few stores; an OS mutex here was the pool's whole
-// cost under load (every contended acquisition is a kernel round trip). Idle threads sleep one by one on
-// a mutex and condition variable of their own and are woken one by one, most recently idle first (a
-// shared parking lot woke every thread in a bucket per wake). One thread at a time spins for the next job
-// before it sleeps, with a budget that doubles when the spin pays and halves when it does not, so a
-// stream of short calls costs no thread wake, and an idle pool costs a short spin per wake.
-//
-// Ownership. A `call` and a `@blocking` call are not cancellable: their whole record (queue link, closure,
-// result) lives in the caller's frame, which is alive until the pool thread has stored the value, and the
-// thread's wake of the caller is its LAST touch of that frame. A `call_c` may be abandoned by a
-// cancellation while its body still runs, so its record is heap-owned and reference-counted: the task and
-// the pool thread hold one reference each, the completion/abandonment race is one compare-and-swap on the
-// record's state, and whichever side ends with the value destroys it exactly once. Abandoning a call never
-// stops the body: it returns whenever it returns, and the pool thread then destroys the unclaimed value.
-//
-// Shutdown. `try_shutdown(grace_ns)` closes the pool (a later call runs on its caller's own thread),
-// releases admission waiters the same way, drains accepted work and reaps threads until the deadline, and
-// reports what is left. What is left keeps everything it can reach: an expired deadline never means a
-// foreign call stopped. `shutdown()` is the process-exit form: it aborts if the pool is not released. A
-// program that never calls either releases the pool at normal exit (`exit_release`, an `atexit` handler).
-// Stop the scheduler (`runtime::shutdown()`) after this pool: a task parked in a call keeps its stack
-// until the call returns, which the scheduler's own bounded shutdown reports rather than frees.
-//
-// `f` must be `Send + 'static` for the same reason a launched task must: it runs on another thread, and
-// it may still be running when the call that submitted it is gone (an abandoned `call_c`).
-
+// Dedicated OS thread pool for blocking calls (`call`, `call_c`, `@blocking` extern shims).
+// Offloads blocking work from scheduler worker threads while parking the calling coroutine (plain OS
+// threads block; pool threads execute inline to avoid self-deadlock). Bounds concurrency to
+// `MAX_THREADS` and queued jobs to `MAX_PENDING` with frame-allocated admission waiters.
+// Non-cancellable `call` jobs live in the caller's stack frame; cancellable `call_c` jobs use
+// reference-counted heap records recycled up to `CACHE_BUDGET` bytes.
 import atomic;
 import sc_runtime;
 import stdlib;
@@ -55,130 +12,128 @@ import std::parallel::platform as platform;
 import std::mem::ptr;
 import std::parallel::rec_cache as rc;
 
-/// The most threads the blocking pool starts: the effective concurrency limit of `call`.
-pub const MAX_THREADS: usize = 64; // enough concurrent blocking calls for real programs, bounded for safety
-/// The most accepted calls waiting for a thread; past it, callers wait for admission.
+/// Maximum concurrent OS threads started by the blocking pool.
+pub const MAX_THREADS: usize = 64;
+/// Maximum accepted blocking calls queued waiting for a pool thread before admission backpressure applies.
 pub const MAX_PENDING: usize = 1024;
-/// How long `shutdown()` gives accepted work to finish before it aborts the process.
+/// Default grace window in nanoseconds used by [`shutdown`] before aborting on stuck calls.
 pub const SHUTDOWN_GRACE_NS: u64 = 1000000000;
-/// Bytes of recycled `call_c` records the pool keeps for reuse.
+/// Maximum retained byte budget for recycled cancellable [`call_c`] job records.
 pub const CACHE_BUDGET: usize = 65536;
-const IDLE_NS_DEFAULT: i64 = 10000000000; // a thread with nothing to do for ten seconds goes away again
-const SPIN_MIN: i32 = 32; // the spinner's look-again floor: see `pool_main`
-const SPIN_MAX: i32 = 512; // and its ceiling: a spin longer than the wake it stands in for cannot pay
-const CACHE_MIN: usize = rc::CACHE_MIN; // the smallest record class
-const CLASSES: usize = rc::CLASSES; // classes double from CACHE_MIN: 64, 128, ..., 4096
-const POOL_THREAD: i32 = -2; // the worker-index slot of a pool thread: off the scheduler, may block
+const IDLE_NS_DEFAULT: i64 = 10000000000;
+const SPIN_MIN: i32 = 32;
+const SPIN_MAX: i32 = 512;
+const CACHE_MIN: usize = rc::CACHE_MIN;
+const CLASSES: usize = rc::CLASSES;
+const POOL_THREAD: i32 = -2;
 
-static mut G_STATE: i32 = 0; // 0 uninit / 1 building / 2 ready / 3 closing (a bounded shutdown is on)
+static mut G_STATE: i32 = 0;
 static mut G_POOL: *mut Pool = null
     invariant G_POOL == null || Global::owns(G_POOL, sizeof(Pool), alignof(Pool));
-static mut G_EXT: usize = 0; // atomic: plain threads between reading state 2 and leaving the pool's lock
+static mut G_EXT: usize = 0;
 static mut G_IDLE_NS: i64 = IDLE_NS_DEFAULT;
-static mut G_PUBLISH_DELAY_NS: i64 = 0; // test hook: a pause between creating a thread and publishing it
-static mut G_AT_EXIT: bool = false; // `exit_release` is registered (written by the build winner only)
+static mut G_PUBLISH_DELAY_NS: i64 = 0;
+static mut G_AT_EXIT: bool = false;
 
-// The header every job carries: its queue link, the trampoline that runs and settles it, and who waits.
-// A coroutine waits through its park token; a plain thread waits on `done`.
+/// Intrusive job header enqueued onto the blocking pool; internal linkage struct.
 @no_const
 pub struct Job
     invariant self.unit == null || rc_share(self.unit, 0, 1)
 {
-    pub next: *mut Job,
-    pub run: fn(*mut Job) void,
-    pub co: *mut runtime::Coroutine,
-    pub token: u32,
-    pub done: i32, // atomic latch for a plain-thread caller
-    pub t: *mut PThread, // the pool thread running the job; null for a job run in place
-    unit: *mut void, // a `call_c` record's unit for the pool thread (`run_ccall`); null for another job
+    pub next: *mut Job, /// intrusive queue next pointer
+    pub run: fn(*mut Job) void, /// trampoline invoked on the pool thread
+    pub co: *mut runtime::Coroutine, /// waiting coroutine, or null for plain OS thread
+    pub token: u32, /// coroutine park token
+    pub done: i32, /// atomic completion latch for plain OS thread callers
+    pub t: *mut PThread, /// executing pool thread, or null when run inline
+    unit: *mut void,
 }
 
-// A coroutine waiting for admission: the node lives in its frame, on the pool's list under the lock.
+/// Frame-allocated admission waiter node for a coroutine parked at [`MAX_PENDING`]; internal linkage struct.
 @no_const
 pub struct Admit {
-    pub co: *mut runtime::Coroutine,
-    pub token: u32,
-    pub next: *mut Admit,
+    pub co: *mut runtime::Coroutine, /// parked coroutine awaiting admission
+    pub token: u32, /// park token claimed on admission or shutdown
+    pub next: *mut Admit, /// intrusive FIFO queue link
 }
 
-// One pool thread. The creator publishes the handle into the record before the thread may take work;
-// an idle thread parks on its futex word `park` (0 = empty, 1 = notified, 2 = parked) from the idle stack;
-// retirement moves the record from `live` to `retired`, whose handles a reap joins.
+/// Per-thread state record for a blocking pool OS thread; internal linkage struct.
 @no_const
 pub struct PThread
     invariant self.next == null || Global::owns(self.next, sizeof(PThread), alignof(PThread))
 {
-    pub handle: *mut void,
-    next: *mut PThread, // the live list, then the retired list
-    pub inext: *mut PThread, // the idle stack
-    pub pool: *mut Pool,
-    pub published: i32, // atomic: the handle is stored
-    pub park: i32, // atomic: 0 = empty on idle stack, 1 = popped/notified, 2 = parked in kernel
-    pub wakes: i32, // atomic: wakes a submitter still owes this thread (popped while parked, unpark pending)
-    pub covering: i32, // became the spinner when it released its last call (pool lock)
+    pub handle: *mut void, /// opaque OS thread handle
+    next: *mut PThread,
+    pub inext: *mut PThread, /// intrusive idle-stack link
+    pub pool: *mut Pool, /// owning blocking pool
+    pub published: i32, /// atomic flag set once `handle` is stored
+    pub park: i32, /// atomic futex park word (`0` idle-stack, `1` notified, `2` parked)
+    pub wakes: i32, /// atomic count of pending unpark calls owed to this thread
+    pub covering: i32, /// non-zero if this thread transitioned directly to spinner
 }
 
-/// Pool counters, read under the pool lock: a consistent snapshot.
+/// Consistent snapshot of blocking pool counters returned by [`stats`].
 pub struct Stats {
-    pub live: usize, // threads that may take work
-    pub starting: usize, // reserved thread slots whose creation is in progress
-    pub idle: usize, // threads parked for work
-    pub queued: usize, // accepted calls not yet started (reservations included)
-    pub running: usize, // calls executing on pool threads
-    pub peak_threads: usize, // most live plus starting at once
-    pub peak_queued: usize, // most accepted calls waiting at once
-    pub created: usize, // threads created over the pool's life
-    pub exited: usize, // exited threads not joined yet (the next creation or the shutdown joins them)
-    pub reaped: usize, // exited threads joined
-    pub admit_waits: usize, // admission parks and blocks
-    pub cache_bytes: usize, // recycled record bytes held
+    pub live: usize, /// active threads able to accept work
+    pub starting: usize, /// reserved slots with thread creation in progress
+    pub idle: usize, /// live threads currently parked idle
+    pub queued: usize, /// accepted jobs waiting for a thread
+    pub running: usize, /// jobs currently executing on pool threads
+    pub peak_threads: usize, /// peak `live + starting` count observed
+    pub peak_queued: usize, /// peak queued job count observed
+    pub created: usize, /// total threads created over pool lifetime
+    pub exited: usize, /// retired threads awaiting join
+    pub reaped: usize, /// retired threads already joined
+    pub admit_waits: usize, /// total admission waits incurred at `MAX_PENDING`
+    pub cache_bytes: usize, /// bytes currently retained in the `call_c` record cache
 }
 
-/// What a bounded shutdown left behind. `released` means the pool is gone: nothing else is owed.
+/// Summary of outstanding state returned by [`try_shutdown`].
 pub struct ShutdownReport {
-    pub queued: usize, // accepted calls still waiting for a thread
-    pub running: usize, // calls still executing
-    pub threads: usize, // threads not yet retired, creations not yet settled
-    pub released: bool,
+    pub queued: usize, /// accepted jobs still queued at deadline
+    pub running: usize, /// jobs still executing at deadline
+    pub threads: usize, /// threads not yet retired or still starting
+    pub released: bool, /// `true` when the pool fully drained and released its resources
 }
 
+/// Blocking pool singleton state; internal linkage struct.
 @no_const
 pub struct Pool
     invariant self.live_list == null || Global::owns(self.live_list, sizeof(PThread), alignof(PThread))
     invariant self.retired == null || Global::owns(self.retired, sizeof(PThread), alignof(PThread))
 {
-    pub spin: i32, // the queue lock: guards everything below but the atomics and the cache
-    pub head: *mut Job, // written with atomic stores: the spinner reads it without the lock
-    pub tail: *mut Job,
-    pub idle_head: *mut PThread, // parked threads, most recently idle first
-    pub idle: usize,
-    pub live: usize,
-    pub starting: usize,
-    pub running: usize,
-    pub spinner: i32, // a thread is spinning for the next job: a linked job needs no wake
-    pub spin_budget: i32, // SPIN_MIN..SPIN_MAX
-    pub shutting: i32,
+    pub spin: i32, /// queue spinlock guarding non-atomic fields
+    pub head: *mut Job, /// queue head pointer (written atomically for lock-free spinner checks)
+    pub tail: *mut Job, /// queue tail pointer
+    pub idle_head: *mut PThread, /// LIFO stack of parked idle threads
+    pub idle: usize, /// number of threads on `idle_head`
+    pub live: usize, /// live worker count
+    pub starting: usize, /// threads currently starting
+    pub running: usize, /// actively executing job count
+    pub spinner: i32, /// non-zero while one thread is spinning for incoming jobs
+    pub spin_budget: i32, /// adaptive spin iteration budget
+    pub shutting: i32, /// non-zero once shutdown has begun
     live_list: *mut PThread,
     retired: *mut PThread,
-    pub admit_head: *mut Admit,
-    pub admit_tail: *mut Admit,
-    pub ext_waiters: usize, // plain threads parked on `admit_gen`
-    pub admit_gen: i32, // atomic: bumped when a plain admission waiter should look again
-    pub done_gen: i32, // atomic: bumped when a shutdown waiter should look again
-    pub peak_threads: usize,
-    pub peak_queued: usize,
-    pub created: usize,
-    pub exited: usize, // retired, not yet joined: live + exited + reaped == created
-    pub reaped: usize,
-    pub admit_waits: usize,
-    pub pad_q: Array<u64, 16>, // `queued` on a line of its own: every submitting worker adds to it outside
-    pub queued: usize, // atomic: accepted, not yet started (the admission bound)
-    pub pad_w: Array<u64, 15>,
-    pub wakes: usize, // atomic: claimed wakes not yet handed to the scheduler, a stack through `run.next`
-    pub pad_c: Array<u64, 15>, // the lock, and the cache below, must not share these lines
-    pub cache_spin: i32, // the record cache has its own lock: freeing a record must not take the queue lock
-    pub cache_bytes: usize,
-    c0: rc::RecList<0>, // the recycled records by class
+    pub admit_head: *mut Admit, /// FIFO head of coroutines awaiting admission
+    pub admit_tail: *mut Admit, /// FIFO tail of coroutines awaiting admission
+    pub ext_waiters: usize, /// plain OS threads waiting on `admit_gen`
+    pub admit_gen: i32, /// atomic generation counter for plain-thread admission waits
+    pub done_gen: i32, /// atomic generation counter for shutdown drain waits
+    pub peak_threads: usize, /// high-water thread count
+    pub peak_queued: usize, /// high-water queued count
+    pub created: usize, /// cumulative threads created
+    pub exited: usize, /// retired threads not yet reaped
+    pub reaped: usize, /// retired threads reaped
+    pub admit_waits: usize, /// cumulative admission waits
+    pub pad_q: Array<u64, 16>, /// cache-line padding before `queued`
+    pub queued: usize, /// atomic accepted-but-not-started job count
+    pub pad_w: Array<u64, 15>, /// cache-line padding before `wakes`
+    pub wakes: usize, /// atomic stack head of claimed coroutine wakes pending handoff
+    pub pad_c: Array<u64, 15>, /// cache-line padding separating record cache lock
+    pub cache_spin: i32, /// spinlock protecting recycled `call_c` record freelists
+    pub cache_bytes: usize, /// current bytes retained across `c0`..`c6`
+    c0: rc::RecList<0>,
     c1: rc::RecList<1>,
     c2: rc::RecList<2>,
     c3: rc::RecList<3>,
@@ -186,8 +141,6 @@ pub struct Pool
     c5: rc::RecList<5>,
     c6: rc::RecList<6>,
 }
-
-// --- the pool -----------------------------------------------------------------------------------------.
 
 @platform(!wasm)
 fn build_pool() *mut Pool
@@ -239,9 +192,6 @@ fn build_pool() *mut Pool
     return p;
 }
 
-// The pool, started on first use; null while a shutdown is closing it. Same init state machine as the
-// scheduler's: `G_POOL` is ordered by `G_STATE`, which the compiler cannot see: the CAS winner publishes the
-// pointer and THEN releases state 2, and every reader acquires state 2 first.
 @platform(!wasm)
 fn ensure_pool() *mut Pool {
     unsafe {
@@ -271,21 +221,16 @@ fn ensure_pool() *mut Pool {
             if s == 3 {
                 return null;
             }
-            // Being built: give the builder the CPU rather than spin against it. A builder that fails
-            // panics, which ends the process, so the state always moves on.
             sc_runtime::sc_rt_thread_yield();
         }
     }
 }
 
-// No pool on wasm: its one thread cannot run a pool thread, so every call runs on the caller's thread.
 @platform(wasm)
 fn ensure_pool() *mut Pool {
     return null;
 }
 
-// Normal process exit (`atexit`): release the pool as `try_shutdown` does, so a program that returns
-// from main without calling `shutdown` leaves no pool behind. Outstanding work keeps it, as there.
 @platform(!wasm)
 fn exit_release() {
     if !on_pool_thread() {
@@ -293,14 +238,12 @@ fn exit_release() {
     }
 }
 
-/// Set the idle timeout of pool threads, in nanoseconds. Takes effect for parks that start after it. A
-/// negative value never times out, like a timeout past the clock's range.
+/// Set the idle retirement timeout for blocking pool threads in nanoseconds (negative disables timeout).
 pub fn set_idle_ns(ns: i64) {
     unsafe atomic::store_i64(&mut G_IDLE_NS, ns, 0);
 }
 
-/// Test hook: pause every thread creation for `ns` between the thread's start and the publication of its
-/// handle, to widen the window in which a thread runs before it may take work.
+/// Inject an artificial delay in nanoseconds before newly created pool threads publish their handle (test hook).
 pub fn set_publish_delay_ns(ns: i64) {
     unsafe atomic::store_i64(&mut G_PUBLISH_DELAY_NS, ns, 0);
 }
@@ -313,8 +256,6 @@ fn unlock(p: *mut Pool) {
     unsafe sc_runtime::sc_rt_spin_unlock(&mut (*p).spin);
 }
 
-// The queue head is read by the spinner without the lock: every write is an atomic store (a plain
-// store on every target, and a defined one against that read).
 fn head_store(p: *mut Pool, j: *mut Job) {
     unsafe atomic::store_usize(((&mut (*p).head) as *mut *mut Job) as *mut usize, j as usize, 0);
 }
@@ -323,16 +264,11 @@ fn on_pool_thread() bool {
     return sc_runtime::sc_rt_widx_get() == POOL_THREAD;
 }
 
-// Something a shutdown waits for changed. Caller holds the lock.
 fn done_bump(p: *mut Pool) {
     let _ = unsafe atomic::add_i32(&mut (*p).done_gen, 1, 3);
     unsafe sc_runtime::sc_rt_unpark_all(&mut (*p).done_gen);
 }
 
-// --- threads ------------------------------------------------------------------------------------------.
-
-// Join every announced exit. Caller holds the lock, which the joins release: each waits for at most an
-// exiting thread's last instructions, never for a running one.
 fn reap(p: *mut Pool)
     panics if true
 {
@@ -349,9 +285,6 @@ fn reap(p: *mut Pool)
         if unsafe sc_runtime::sc_rt_thread_join((*t).handle) != 0 {
             panic("blocking pool: cannot join an exited pool thread");
         }
-        // A submitter that popped this thread while it was idle may not have sent its signal yet (it was
-        // held off between releasing the pool lock and taking this one); the thread has exited, but its
-        // lock and condition must outlive that signal. Bounded by that submitter's few instructions.
         while unsafe atomic::load_i32(&mut (*t).wakes, 1) != 0 {
             sc_runtime::sc_rt_thread_yield();
         }
@@ -363,7 +296,6 @@ fn reap(p: *mut Pool)
     unsafe (*p).reaped = unsafe (*p).reaped + n;
 }
 
-// Free thread record `t`, which no thread runs. Returns the next record of its list.
 fn free_thread(t: *mut PThread) *mut PThread
     requires Global::owns(t, sizeof(PThread), alignof(PThread))
     ensures |r| r == null || Global::owns(r, sizeof(PThread), alignof(PThread))
@@ -374,8 +306,6 @@ fn free_thread(t: *mut PThread) *mut PThread
     return nx;
 }
 
-// Put thread record `t`, which thread `h` runs, on the live list. Caller holds the lock. The record is
-// written last: a write through `t` ends what the proof knows of `*p`, which `t` may alias.
 fn push_live(p: *mut Pool, t: *mut PThread, h: *mut void)
     requires Global::owns(t, sizeof(PThread), alignof(PThread))
 {
@@ -385,16 +315,11 @@ fn push_live(p: *mut Pool, t: *mut PThread, h: *mut void)
     unsafe (*t).next = old;
 }
 
-// What a job just linked needs from the caller once the lock is released: the idle thread to unpark, or a
-// thread to create.
 struct Post {
     pub wake: *mut PThread,
     pub spawn: bool,
 }
 
-// See to a taker for a job just linked. Caller holds the lock. A spinning thread will find the job by
-// itself, but it takes only one: any job beyond the one it covers pops the most recently idle thread, or
-// reserves a thread while the limit allows, which the caller creates after unlocking.
 fn plan(p: *mut Pool) Post {
     let mut post = Post { wake: null, spawn: false };
     if unsafe (*p).spinner != 0 && unsafe (*(*p).head).next == null {
@@ -420,9 +345,6 @@ fn plan(p: *mut Pool) Post {
     return post;
 }
 
-// Pop the most recently idle thread for a wake, or null. Caller holds the lock. Swaps `park` to 1
-// (notified); sets `need_unpark = true` and increments `wakes` only if the thread had already entered
-// state 2 (parked in kernel), so an unpark syscall is skipped whenever the thread has not slept yet.
 fn pop_idle(p: *mut Pool, need_unpark: &mut bool) *mut PThread {
     let t = unsafe (*p).idle_head;
     if t == null {
@@ -441,8 +363,6 @@ fn pop_idle(p: *mut Pool, need_unpark: &mut bool) *mut PThread {
     return t;
 }
 
-// Wake a thread popped by `pop_idle` while parked in the kernel (`park` already set to 1). The owed wake
-// count keeps the record alive until `sc_rt_unpark_one` finishes.
 fn wake_thread(t: *mut PThread) {
     unsafe sc_runtime::sc_rt_unpark_one(&mut (*t).park);
     let _ = unsafe atomic::sub_i32(&mut (*t).wakes, 1, 3);
@@ -457,10 +377,6 @@ fn post_run(p: *mut Pool, post: Post) {
     }
 }
 
-// Create the thread a reservation stands for, outside the lock. Success publishes the handle and moves
-// the reservation to the live count before the thread may take work; failure releases the reservation.
-// With nothing else able to run the queued work, a failure is fatal; otherwise it is reported and a live
-// thread takes the work when it frees up.
 fn spawn_thread(p: *mut Pool) {
     let mut g = Global {};
     let t = (unsafe g.alloc(sizeof(PThread), alignof(PThread))) as *mut PThread;
@@ -482,8 +398,6 @@ fn spawn_thread(p: *mut Pool) {
     }
     lock(p);
     if rc == 0 {
-        // The joins release the lock: the reservation stays counted until the thread is on the live list,
-        // or a shutdown running meanwhile sees neither and releases the pool under this publication.
         reap(p);
         unsafe (*p).starting = unsafe (*p).starting - 1;
         push_live(p, t, h);
@@ -497,7 +411,7 @@ fn spawn_thread(p: *mut Pool) {
     unsafe (*p).starting = unsafe (*p).starting - 1;
     let _ = free_thread(t);
     let stranded = unsafe (*p).live == 0 && unsafe (*p).starting == 0 && unsafe (*p).head != null;
-    done_bump(p); // a shutdown counting reservations
+    done_bump(p);
     unlock(p);
     if stranded {
         panic("blocking pool: cannot create a thread and none is running");
@@ -505,7 +419,6 @@ fn spawn_thread(p: *mut Pool) {
     eprintln("super-c: blocking pool: thread creation failed with code {}; the job waits for a live thread", rc);
 }
 
-// Take this thread off the live list and announce its exit. Caller holds the lock.
 fn retire(p: *mut Pool, t: *mut PThread) {
     let nx = unsafe (*t).next;
     if unsafe (*p).live_list == t {
@@ -524,7 +437,6 @@ fn retire(p: *mut Pool, t: *mut PThread) {
     done_bump(p);
 }
 
-// Take this thread off the idle stack, where its timed-out park left it. Caller holds the lock.
 fn idle_unlink(p: *mut Pool, t: *mut PThread) {
     let mut pp = (&mut unsafe (*p).idle_head) as *mut *mut PThread;
     while unsafe pp[0] != t {
@@ -534,11 +446,8 @@ fn idle_unlink(p: *mut Pool, t: *mut PThread) {
     unsafe (*p).idle = unsafe (*p).idle - 1;
 }
 
-// A job was taken off the queue: one more may be accepted. Caller holds the lock.
 fn admit_next(p: *mut Pool) {
     let _ = unsafe atomic::sub_usize(&mut (*p).queued, 1, 3);
-    // A node whose park a cancellation already claimed cannot use the slot: pass it to the next node.
-    // Bounded by the list, which only shrinks here.
     let mut a = unsafe (*p).admit_head;
     while a != null {
         unsafe (*p).admit_head = unsafe (*a).next;
@@ -556,8 +465,6 @@ fn admit_next(p: *mut Pool) {
     }
 }
 
-// Park this idle thread until it is handed work or the idle timeout passes. Caller holds the lock, which
-// is released across the park and held again on return; reports whether work was handed over.
 fn idle_park(p: *mut Pool, t: *mut PThread) bool {
     unsafe atomic::store_i32(&mut (*t).park, 0, 2);
     unsafe (*t).inext = unsafe (*p).idle_head;
@@ -582,15 +489,10 @@ fn idle_park(p: *mut Pool, t: *mut PThread) bool {
     return false;
 }
 
-// The C-ABI thread body: wait for the creator's publication, then take work until the pool drains at
-// shutdown or the thread has been idle for the timeout. Between jobs, one thread spins for the next
-// before parking; the budget adapts to whether the spin paid. A thread that just served a call is that
-// spinner from before its caller is woken (see `release`), so a call the caller makes at once finds it.
 fn pool_main(arg: *mut void) *mut void {
     let t = arg as *mut PThread;
     let p = unsafe (*t).pool;
     unsafe sc_runtime::sc_rt_widx_set(POOL_THREAD);
-    // Report an overflow rather than dying on a bare fault: a call runs user code on this stack.
     unsafe sc_runtime::sc_rt_stack_guard_install();
     while unsafe atomic::load_i32(&mut (*t).published, 1) == 0 {
         unsafe sc_runtime::sc_rt_park(&mut (*t).published, 0, -1);
@@ -611,8 +513,6 @@ fn pool_main(arg: *mut void) *mut void {
             unsafe (*j).t = t;
             admit_next(p);
             unlock(p);
-            // Outside the lock: this is the part that is allowed to block. The trampoline counts this
-            // thread out again (`release`) before it wakes the caller.
             let run = unsafe (*j).run;
             run(j);
             lock(p);
@@ -632,8 +532,6 @@ fn pool_main(arg: *mut void) *mut void {
                 continue;
             }
         }
-        // Timed out with still nothing to do: a burst of blocking calls should not cost threads for the
-        // rest of the process. A submission starts another the moment one is needed again.
         if !idle_park(p, t) && unsafe (*p).head == null && unsafe (*p).shutting == 0 {
             break;
         }
@@ -643,8 +541,6 @@ fn pool_main(arg: *mut void) *mut void {
     return null;
 }
 
-// Spin for the next job as the pool's one spinner: the caller holds the lock and has set `spinner`. Back
-// under the lock with `spinner` cleared and the budget adapted to whether the spin paid.
 fn spin_for_work(p: *mut Pool) bool {
     let budget = unsafe (*p).spin_budget;
     unlock(p);
@@ -670,9 +566,6 @@ fn spin_for_work(p: *mut Pool) bool {
     return found;
 }
 
-// Count the pool thread running `j` out of the call, before its caller is woken: with no spinner, this
-// thread becomes it, so a caller that calls again at once is covered instead of reserving a creation.
-// A job run in place (`t` null) has nothing to release.
 fn release(j: *mut Job) {
     let t = unsafe (*j).t;
     if t == null {
@@ -690,10 +583,6 @@ fn release(j: *mut Job) {
     unlock(p);
 }
 
-// --- submission ---------------------------------------------------------------------------------------.
-
-// Link an accepted job. Caller holds the lock and has reserved the job's admission; the returned plan is
-// run after unlocking.
 fn enqueue(p: *mut Pool, j: *mut Job) Post {
     unsafe (*j).next = null;
     if unsafe (*p).tail == null {
@@ -709,9 +598,6 @@ fn enqueue(p: *mut Pool, j: *mut Job) Post {
     return plan(p);
 }
 
-// The park hand-off of a coroutine call: link the job once the coroutine's context is saved, so the pool
-// cannot wake a task that is still switching out. A pool found closed here (a shutdown landed between
-// admission and this hand-off) runs the job on this worker at once: no thread is promised to take it.
 fn commit_submit(a: *mut void) {
     let j = a as *mut Job;
     let p = unsafe G_POOL;
@@ -728,9 +614,6 @@ fn commit_submit(a: *mut void) {
     post_run(p, post);
 }
 
-// Take one admission below `MAX_PENDING`: true when taken. A compare-and-swap rather than an add and a
-// check: a refused caller never raises `queued`, even for a moment, so neither the count nor the peak read
-// from it passes the bound, and a check under the lock cannot race a lock-free taker to the last slot.
 fn reserve(p: *mut Pool) bool {
     let mut q = unsafe atomic::load_usize(&mut (*p).queued, 0);
     while q < MAX_PENDING {
@@ -746,10 +629,6 @@ fn commit_unlock(a: *mut void) {
     unsafe sc_runtime::sc_rt_spin_unlock(a as *mut i32);
 }
 
-// Admit one coroutine call: the pool, or null when the call must run on the caller's thread (the pool is
-// closing) or, for a cancellable wait, the admission was cancelled (`cancelled`). The caller has recorded
-// its wait kind; the fence orders that record before the state read, so a stopping pool's registry scan
-// sees every task that may still reach it.
 fn admit(co: *mut runtime::Coroutine, cancellable: bool, cancelled: &mut bool) *mut Pool {
     atomic::fence(4);
     let p = ensure_pool();
@@ -790,7 +669,6 @@ fn admit(co: *mut runtime::Coroutine, cancellable: bool, cancelled: &mut bool) *
     }
 }
 
-// Take an admission node off the list if a wake did not already pop it. Caller holds the lock.
 fn admit_unlink(p: *mut Pool, ap: *mut Admit) {
     let mut prev: *mut Admit = null;
     let mut cur = unsafe (*p).admit_head;
@@ -811,8 +689,6 @@ fn admit_unlink(p: *mut Pool, ap: *mut Admit) {
     }
 }
 
-// Submit from a plain thread: wait for admission if the pool is full, link the job, see to a thread.
-// Returns false when the pool is closing, in which case the caller runs the job itself.
 fn submit_ext(p: *mut Pool, j: *mut Job) bool {
     lock(p);
     while unsafe (*p).shutting == 0 && !reserve(p) {
@@ -834,17 +710,13 @@ fn submit_ext(p: *mut Pool, j: *mut Job) bool {
     return true;
 }
 
-// Block a plain thread until its job has settled.
 fn wait_ext(j: *mut Job) {
-    runtime::replay_release(); // about to block: in replay mode the pool runs while we do not
+    runtime::replay_release();
     while unsafe atomic::load_i32(&mut (*j).done, 1) == 0 {
         unsafe sc_runtime::sc_rt_park(&mut (*j).done, 0, -1);
     }
 }
 
-// The job's value is stored: wake its caller. For a coroutine the claim is the last touch of the record
-// (the frame may end the moment the park is claimed); for a plain thread the latch store is, and the
-// unpark that follows uses only the address.
 fn settle(j: *mut Job) {
     let co = unsafe (*j).co;
     if co != null {
@@ -858,11 +730,6 @@ fn settle(j: *mut Job) {
     unsafe sc_runtime::sc_rt_unpark_all(&mut (*j).done);
 }
 
-// Hand a claimed task to the scheduler in a batch: threads that complete together push onto one stack,
-// and the one that found it empty flushes everything pushed meanwhile under a single scheduler lock
-// (sixty-four threads injecting one wake each made that lock the pool's cost). A push onto a non-empty
-// stack is covered by that stack's flusher; a push onto an empty one flushes itself. A flush is one
-// swap and one scheduler operation, so a wake waits for at most the batch in front of it.
 fn wake_push(co: *mut runtime::Coroutine) {
     let p = unsafe G_POOL;
     let hp = (&mut unsafe (*p).wakes) as *mut usize;
@@ -878,15 +745,8 @@ fn wake_push(co: *mut runtime::Coroutine) {
     }
 }
 
-//
-// One swap per flusher is enough, and it is what bounds a flush: only a flusher swaps, a stack holds
-// exactly one element pushed onto it while empty, and the stack a push lands on still holds that element
-// (a swap would have emptied it), so its flusher's swap comes later and takes the push. The swap is never
-// empty for the same reason: this flusher's own element is still on the stack. Pushes after a swap find
-// the stack empty again and flush themselves.
 fn wake_flush(hp: *mut usize) {
     let got = unsafe atomic::swap_usize(hp, 0, 3);
-    // Pushed last in, first out: reverse into completion order.
     let tail = ptr::from_addr_mut::<runtime::Coroutine>(got);
     let mut head: *mut runtime::Coroutine = null;
     let mut cur = tail;
@@ -901,11 +761,6 @@ fn wake_flush(hp: *mut usize) {
     unsafe runtime::run_claimed(head, tail, n);
 }
 
-// --- call: frame-resident records ---------------------------------------------------------------------.
-
-// The record of a non-cancellable call: the job, the closure and the value, in the caller's frame. Written
-// through a raw pointer into a `Frame`, so the frame owns nothing of it: the pool thread consumes the
-// closure and the caller reads the value out exactly once.
 @no_const
 struct Call<F, T> {
     pub job: Job,
@@ -913,15 +768,14 @@ struct Call<F, T> {
     pub value: T,
 }
 
-// Frame storage for one record that the frame never drops: a union runs no destructor, so whoever
-// consumes the record's fields releases them.
 union Frame<R> {
     pub rec: R,
     pub none: u8,
 }
 
-/// The per-`(F, T)` trampoline of `call`: run the closure on the pool thread, store its value, wake the
-/// caller. `pub` for linkage.
+/// Pool-thread trampoline for [`call`]; internal linkage hook.
+///
+/// Safety: `j` must point to the embedded `Job` header of a live `CallJob<F, T>` frame awaiting completion.
 pub unsafe fn run_call<F: fn move() T + Send, T>(j: *mut Job) {
     let rp = j as *mut Call<F, T>;
     let f = (*rp).body;
@@ -930,7 +784,6 @@ pub unsafe fn run_call<F: fn move() T + Send, T>(j: *mut Job) {
     settle(j);
 }
 
-// A plain thread or a pool thread calling: block on the result, or run the body right here.
 fn call_ext<F: fn move() T + Send + 'static, T: Send>(f: F) T {
     if on_pool_thread() {
         return f();
@@ -966,11 +819,10 @@ fn call_ext<F: fn move() T + Send + 'static, T: Send>(f: F) T {
     return v;
 }
 
-/// Run `f` on the blocking pool and return its value. The calling coroutine PARKS while it runs, so the
-/// worker thread stays available; a plain thread blocks; a pool thread runs it in place. Not a
-/// cancellation point: a cancelled task returns from here only with the value. This is how a coroutine
-/// calls something that would otherwise hold a worker hostage: a blocking `read`, a legacy library, a slow
-/// syscall.
+/// Execute blocking closure `f` on the blocking OS thread pool and return its result.
+///
+/// Parks the calling coroutine without stalling its scheduler worker; plain OS threads block and
+/// blocking pool threads run `f` inline. Not a cancellation point.
 pub fn call<F: fn move() T + Send + 'static, T: Send>(f: F) T {
     let co = runtime::current();
     if co == null {
@@ -1008,7 +860,6 @@ pub fn call<F: fn move() T + Send + 'static, T: Send>(f: F) T {
     return v;
 }
 
-// The record of a `@blocking` call: an already type-erased body and its argument frame.
 @no_const
 struct Raw {
     pub job: Job,
@@ -1016,7 +867,9 @@ struct Raw {
     pub env: *mut void,
 }
 
-/// Runs one `run_blocking` job on a pool thread. `pub` for linkage.
+/// Pool-thread trampoline for [`run_blocking`]; internal linkage hook.
+///
+/// Safety: `j` must point to the embedded `Job` header of a live `RawJob` frame awaiting completion.
 pub unsafe fn run_raw(j: *mut Job) {
     let rp = j as *mut Raw;
     let run = (*rp).run;
@@ -1026,9 +879,10 @@ pub unsafe fn run_raw(j: *mut Job) {
     settle(j);
 }
 
-/// Run `run(env)` on the blocking pool and park the caller until it returns. What a `@blocking` extern
-/// function's generated wrapper hands its work to: hence the pinned C symbol, which is the name codegen
-/// emits. Masked: foreign code whose result lands through `env` can never be abandoned.
+/// Execute `run(env)` on the blocking pool, parking the calling coroutine until it returns; ABI hook
+/// invoked by compiler-generated `@blocking` extern wrappers.
+///
+/// Safety: `run` and `env` must remain valid until `run_blocking` returns.
 @export("__sc_blocking_run")
 pub unsafe fn run_blocking(run: fn(*mut void) void, env: *mut void) {
     if on_pool_thread() {
@@ -1075,39 +929,30 @@ pub unsafe fn run_blocking(run: fn(*mut void) void, env: *mut void) {
     runtime::wait_clear();
 }
 
-// --- call_c: heap records ---------------------------------------------------------------------------.
-
-// The states of a cancellable call's record: the single-winner race between completion and abandonment.
 const BS_PENDING: i32 = 0;
 const BS_COMPLETE: i32 = 1;
 const BS_ABANDONED: i32 = 2;
 
-// The record of a cancellable call, heap-owned and reference-counted (task and pool thread): a block of
-// `crec_bytes` bytes, which the cache classes by.
 @no_const
 struct CCall<F, T> {
     pub job: Job,
     @counter("crec_guard")
-    pub refs: i32, // atomic: the task and the pool thread hold one unit each
-    pub state: i32, // atomic BS_*
+    pub refs: i32,
+    pub state: i32,
     pub body: F,
     pub value: T,
 }
 
-// The block size of a record of `(F, T)`.
 const fn crec_bytes<F, T>() usize
     ensures |r| r != 0 && r as int <= isize::MAX as int
 {
     return rec_size(sizeof(CCall<F, T>));
 }
 
-// What the live count of record `rp` holds: its block.
 spec fn crec_guard<F, T>(rp: *mut CCall<F, T>) bool {
     return Global::owns(rp, crec_bytes::<F, T>(), 16);
 }
 
-// The block size of a record of `bytes` bytes: the size of the smallest class that holds it, or `bytes`
-// past the classes.
 const fn rec_size(bytes: usize) usize
     requires bytes as int <= isize::MAX as int
     ensures |r| r != 0 && r as int <= isize::MAX as int
@@ -1123,7 +968,6 @@ const fn rec_size(bytes: usize) usize
     return CACHE_MIN << CLASSES - 1;
 }
 
-// The class of `size`-byte records, or CLASSES when no class has that size.
 const fn size_class(size: usize) usize
     ensures |c| c == CLASSES || c < CLASSES && size == CACHE_MIN << c
 {
@@ -1135,8 +979,6 @@ const fn size_class(size: usize) usize
     return CLASSES;
 }
 
-// The cache's last record of class `c`, which leaves the cache; null when it has none. Caller holds the
-// cache lock.
 fn cache_take(p: *mut Pool, c: usize) *mut void
     requires c < CLASSES
     ensures |r| r == null || Global::owns(r, CACHE_MIN << c, 16)
@@ -1152,7 +994,6 @@ fn cache_take(p: *mut Pool, c: usize) *mut void
     };
 }
 
-// Cache record `b` of class `c`. Caller holds the cache lock.
 fn cache_give(p: *mut Pool, c: usize, b: *mut void)
     requires c < CLASSES && Global::owns(b, CACHE_MIN << c, 16)
 {
@@ -1167,7 +1008,6 @@ fn cache_give(p: *mut Pool, c: usize, b: *mut void)
     }
 }
 
-// A record block of `size` bytes (`rec_size`): a cached one of its class, else a new one.
 fn cache_alloc(p: *mut Pool, size: usize) *mut void
     requires size != 0 && size as int <= isize::MAX as int
     ensures |r| Global::owns(r, size, 16)
@@ -1188,7 +1028,6 @@ fn cache_alloc(p: *mut Pool, size: usize) *mut void
     return unsafe g.alloc(size, 16);
 }
 
-// Recycle record block `blk` of `size` bytes: into the cache within its budget, else back to the heap.
 fn cache_free(p: *mut Pool, blk: *mut void, size: usize)
     requires Global::owns(blk, size, 16)
     panics if true
@@ -1208,7 +1047,6 @@ fn cache_free(p: *mut Pool, blk: *mut void, size: usize)
     unsafe g.dealloc(blk, size, 16);
 }
 
-// Release every cached record. No thread runs.
 fn cache_drain(p: *mut Pool) {
     unsafe (*p).c0.drain();
     unsafe (*p).c1.drain();
@@ -1220,7 +1058,6 @@ fn cache_drain(p: *mut Pool) {
     unsafe (*p).cache_bytes = 0;
 }
 
-// Drop one reference; the last one recycles the record (its value was settled by then).
 fn crec_drop<F, T>(rp: *mut CCall<F, T>)
     requires rc_share(rp, 0, 1)
     panics if true
@@ -1231,12 +1068,11 @@ fn crec_drop<F, T>(rp: *mut CCall<F, T>)
     }
 }
 
-/// The per-`(F, T)` trampoline of `call_c`: run the closure, publish the value into the record, and settle
-/// the ownership race. If the task abandoned the call, the value is destroyed HERE: the pool thread never
-/// touches the coroutine after an abandonment. `pub` for linkage.
+/// Pool-thread trampoline for [`call_c`]; internal linkage hook.
+///
+/// Safety: `j` must point to the embedded `Job` header of a reference-counted `CCallJob<F, T>` record.
 pub unsafe fn run_ccall<F: fn move() T + Send, T>(j: *mut Job) {
     let rp = j as *mut CCall<F, T>;
-    // The pool thread's unit leaves the job.
     let u = (*j).unit as *mut CCall<F, T>;
     (*j).unit = null;
     if u == null {
@@ -1254,14 +1090,13 @@ pub unsafe fn run_ccall<F: fn move() T + Send, T>(j: *mut Job) {
     crec_drop::<F, T>(u);
 }
 
-/// `call`, but the park is a cancellation point: `None` means the wait was cancelled, before the call was
-/// admitted or while its body ran. The task's side of the job is ABANDONED: the blocking operation is
-/// not stopped; when it returns, the pool thread destroys the unclaimed result. The cancellable form for
-/// callers that can propagate cancellation.
+/// Cancellable variant of [`call`] returning `None` if the calling task is cancelled while waiting.
+///
+/// Note: abandoning a call does not interrupt `f`; when `f` eventually returns, the pool thread
+/// destroys the unclaimed result and recycles the record.
 pub fn call_c<F: fn move() T + Send + 'static, T: Send>(f: F) Option<T> {
     let co = runtime::current();
     if co == null {
-        // A plain thread has no task to cancel.
         return Some(call_ext::<F, T>(f));
     }
     runtime::wait_note(runtime::WK_BLOCKING, 0);
@@ -1280,13 +1115,11 @@ pub fn call_c<F: fn move() T + Send + 'static, T: Send>(f: F) Option<T> {
     unsafe (*rp).state = BS_PENDING;
     unsafe (*rp).body = f;
     unsafe (*rp).refs = 2;
-    // The job carries the pool thread's unit.
     let jp = rp as *mut Job;
     unsafe *jp = Job { next: null, run: unsafe run_ccall::<F, T>, co: co, token: token, done: 0, t: null, unit: rp };
     let _ = unsafe runtime::park_timed(token, 0, commit_submit, rp, true);
     if runtime::cancel_after_wait(true) {
         if !unsafe atomic::cas_i32(&mut (*rp).state, BS_PENDING, BS_ABANDONED, false, 4, 0) {
-            // Completed first: the value is this side's to destroy.
             let vp = (&mut unsafe (*rp).value) as *mut T;
             vp.free();
         }
@@ -1304,9 +1137,7 @@ pub fn call_c<F: fn move() T + Send + 'static, T: Send>(f: F) Option<T> {
     return Some(v);
 }
 
-// --- diagnostics and shutdown -------------------------------------------------------------------------.
-
-/// The pool's counters, all zero when it is not running.
+/// Return a snapshot of blocking pool counters (all zeros if the pool has not started).
 pub fn stats() Stats {
     let mut s = Stats {
         live: 0,
@@ -1346,7 +1177,6 @@ pub fn stats() Stats {
     return s;
 }
 
-// Jobs linked and not yet taken. Caller holds the lock.
 fn queued_jobs(p: *mut Pool) usize {
     let mut n: usize = 0;
     let mut j = unsafe (*p).head;
@@ -1357,12 +1187,10 @@ fn queued_jobs(p: *mut Pool) usize {
     return n;
 }
 
-/// Close the pool and drain it for up to `grace_ns`. Admission stops at once: a call that arrives from
-/// here on, and every caller waiting for admission, runs on its own thread. Accepted work runs to the
-/// end; threads exit as the queue empties and announced exits are joined. Nothing is destroyed while work
-/// or a thread is outstanding: the report says what remains, the pool stays closed, a late completion
-/// still settles its caller, and a later call here finishes the drain. Callable from any thread that is
-/// not on the pool. Idempotent; a pool that never started reports released.
+/// Close the blocking pool, drain accepted jobs and retire threads up to `grace_ns` nanoseconds,
+/// and return a [`ShutdownReport`] of any remaining work.
+///
+/// Idempotent; must not be called from a blocking pool thread.
 pub fn try_shutdown(grace_ns: u64) ShutdownReport {
     let mut r = ShutdownReport { queued: 0, running: 0, threads: 0, released: true };
     let sp = (&mut unsafe G_STATE) as *mut i32;
@@ -1379,7 +1207,6 @@ pub fn try_shutdown(grace_ns: u64) ShutdownReport {
     lock(p);
     if unsafe (*p).shutting == 0 {
         unsafe (*p).shutting = 1;
-        // Idle threads: woken to find the pool closed and exit.
         while unsafe (*p).idle_head != null {
             let mut need_unpark = false;
             let t = pop_idle(p, &mut need_unpark);
@@ -1387,7 +1214,6 @@ pub fn try_shutdown(grace_ns: u64) ShutdownReport {
                 wake_thread(t);
             }
         }
-        // Admission waiters: woken to find the pool closed and run their calls themselves.
         let mut a = unsafe (*p).admit_head;
         unsafe (*p).admit_head = null;
         unsafe (*p).admit_tail = null;
@@ -1404,7 +1230,7 @@ pub fn try_shutdown(grace_ns: u64) ShutdownReport {
     loop {
         reap(p);
         if unsafe (*p).retired != null {
-            continue; // retirements landed while the joins ran unlocked
+            continue;
         }
         let left = unsafe (*p).head != null || unsafe (*p).running != 0 || unsafe (*p).live != 0 || unsafe (*p).starting != 0;
         if !left {
@@ -1427,8 +1253,6 @@ pub fn try_shutdown(grace_ns: u64) ShutdownReport {
         r.released = false;
         return r;
     }
-    // Every caller that read state 2 has either left the lock or recorded a blocking wait; wait for both
-    // counts to clear before the record they may still touch goes away.
     while unsafe atomic::load_usize(&mut G_EXT, 4) != 0 || runtime::tasks_waiting(runtime::WK_BLOCKING) != 0 {
         if platform::now_ns() >= deadline {
             r.released = false;
@@ -1437,7 +1261,6 @@ pub fn try_shutdown(grace_ns: u64) ShutdownReport {
         sc_runtime::sc_rt_sleep_ns(200000);
     }
     cache_drain(p);
-    // The record leaves the static, then goes: the static's invariant gives its block.
     let gone = unsafe G_POOL;
     unsafe G_POOL = null;
     if gone != null {
@@ -1448,10 +1271,9 @@ pub fn try_shutdown(grace_ns: u64) ShutdownReport {
     return r;
 }
 
-/// Stop the blocking pool and join its threads: `try_shutdown` with `SHUTDOWN_GRACE_NS`. Call it once,
-/// from the main thread, after every call has returned, alongside `runtime::shutdown()`. Work still
-/// outstanding at the deadline is reported and the process aborts: the pool cannot be released under an
-/// unreturned foreign call, and running on without releasing it would hide that.
+/// Stop the blocking pool with [`SHUTDOWN_GRACE_NS`] grace period and abort if unreturned work remains.
+///
+/// Call once from the main thread before `runtime::shutdown()`.
 pub fn shutdown() {
     let r = try_shutdown(SHUTDOWN_GRACE_NS);
     if r.released {

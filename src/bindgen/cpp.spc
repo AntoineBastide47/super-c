@@ -1,7 +1,7 @@
-// The C11 preprocessor of `super-c bindgen`: it prints what `cc -E` and `cc -E -dM` print. Each file
-// becomes 16-byte tokens once; macros expand by Prosser's algorithm over hash-consed hide sets; the output is
-// `cc -E` text with line markers. Bounds: include depth 200, `#if` nesting 1024, expression and argument
-// nesting 256, and 2^24 token steps per top-level expansion; every other loop is bounded by its input.
+// C11 preprocessor for `super-c bindgen` and `extern "C"` header checking (`cc -E` and `-dM`).
+// Tokenizes each file into 16-byte tokens once and expands macros via Prosser's algorithm over
+// hash-consed hide sets. Hard limits bound include depth (200), `#if` depth (1024), expr/expand
+// depth (256), and top-level expansion steps (2^24).
 import module::loader as loader;
 import utils::names as nm;
 import std::platform::fs;
@@ -15,8 +15,6 @@ const WORK_MAX: u64 = 16777216;
 const TEXT_PAD: usize = 8;
 const FLUSH_AT: usize = 512;
 
-// Token kinds. `K_PARAM`, `K_STRINGIFY`, `K_PASTE` and `K_VAOPT` occur only in stored macro bodies;
-// `K_PLACE` only while a body is substituted; `K_PRAGMA` carries the text of a `#pragma` line.
 const K_IDENT: u8 = 0;
 const K_NUM: u8 = 1;
 const K_STR: u8 = 2;
@@ -32,10 +30,8 @@ const K_PRAGMA: u8 = 11;
 
 const F_SPC: u8 = 1;
 const F_BOL: u8 = 2;
-const F_CONT: u8 = 4; // a file token on a later physical line than the logical line it began on
+const F_CONT: u8 = 4;
 
-// Spelling ids. Id 0 is the empty string and ids 1..255 are the one-byte strings, so a one-byte token's id is
-// its byte. `FIXED` follows from `ID_ELLIPSIS`, in this order.
 const ID_HASH: u32 = 35;
 const ID_LPAREN: u32 = 40;
 const ID_RPAREN: u32 = 41;
@@ -112,7 +108,6 @@ const FIXED: []str = [
     "__WCHAR_UNSIGNED__",
 ];
 
-// Macro kinds. A built-in's `param_count` holds its `B_*` code.
 const M_OBJ: u8 = 0;
 const M_FUNC: u8 = 1;
 const M_BUILTIN: u8 = 2;
@@ -143,8 +138,6 @@ const B_IS_TARGET_OS: u32 = 23;
 const B_IS_TARGET_ENVIRONMENT: u32 = 24;
 const B_IS_TARGET_VARIANT_OS: u32 = 25;
 const B_IS_TARGET_VARIANT_ENVIRONMENT: u32 = 26;
-// `__FLT_EVAL_METHOD__`, a built-in in clang (a pragma can change it): defined, and absent from `-dM`. 0 on
-// every target bindgen has (x86-64's SSE, AArch64, wasm32).
 const B_FLT_EVAL_METHOD: u32 = 27;
 
 const BUILTINS: []str = [
@@ -224,7 +217,6 @@ const KEYWORDS: []str = [
     "_Thread_local",
 ];
 
-// Conditional states: low two bits, plus a bit once `#else` was seen.
 const C_TAKE: u8 = 0;
 const C_WAIT: u8 = 1;
 const C_DONE: u8 = 2;
@@ -239,19 +231,15 @@ const OP_GE: u32 = 0x3d3eu32;
 const OP_SHL: u32 = 0x3c3cu32;
 const OP_SHR: u32 = 0x3e3eu32;
 
-/// An in-memory file: `path` is what an `#include` resolves to, `text` its contents.
 pub(package) struct VFile {
     pub(package) path: String,
     pub(package) text: String,
 }
 
-/// Search paths, in-memory files and macro text for one preprocessor.
 pub(package) struct PpConfig {
     pub(package) quote_dirs: Vector<String>,
     pub(package) dirs: Vector<String>,
     pub(package) sys_dirs: Vector<String>,
-    /// Apple framework directories, searched after `sys_dirs`: `Name/Header.h` is
-    /// `<dir>/Name.framework/Headers/Header.h`, then `PrivateHeaders`.
     pub(package) frameworks: Vector<String>,
     pub(package) files: Vector<VFile>,
     pub(package) predefs: String,
@@ -267,8 +255,6 @@ struct Tok {
     pub(package) hide: u32,
 }
 
-// `param_count` counts the parameters, a variadic one included. `variadic` is 0, 1 (`...`) or 2 (`name...`). A `simple` body
-// holds no parameter, `#`, `##` or `__VA_OPT__`, so an expansion copies it.
 struct Macro {
     pub(package) name: u32,
     pub(package) kind: u8,
@@ -292,11 +278,10 @@ struct Val {
     pub(package) u: bool,
 }
 
-// The class bits of each byte, for the lexer: one load per byte instead of a chain of compares.
-const B_SPACE: u8 = 1; // horizontal space, a vertical tab, a form feed, a carriage return, a NUL
-const B_START: u8 = 2; // starts an identifier
+const B_SPACE: u8 = 1;
+const B_START: u8 = 2;
 const B_DIGIT: u8 = 4;
-const B_CMT: u8 = 8; // ends a run of a block comment's text: `*` or a newline
+const B_CMT: u8 = 8;
 const CLS: [u8; 256] = classes();
 
 const fn classes() [u8; 256] {
@@ -314,7 +299,6 @@ const fn classes() [u8; 256] {
         if c == b'*' || c == b'\n' {
             k |= B_CMT;
         }
-        // `i` stays below the 256 entries.
         t[i] = k;
     }
     return t;
@@ -329,8 +313,6 @@ const fn byte_at(b: str, i: usize) u8 {
     };
 }
 
-// The end of the run from `i` of bytes with a class bit of `bits`: the first other offset, or `n`. A
-// counted loop with no call runs strip-mined.
 const fn run_end(b: str, i: usize, n: usize, bits: u8) usize {
     for k in i..n {
         if (CLS[b[k] as usize] & bits) == 0 {
@@ -340,7 +322,6 @@ const fn run_end(b: str, i: usize, n: usize, bits: u8) usize {
     return n;
 }
 
-// The end of the run from `i` of bytes with no class bit of `bits`, or `n`.
 const fn run_end_not(b: str, i: usize, n: usize, bits: u8) usize {
     for k in i..n {
         if (CLS[b[k] as usize] & bits) != 0 {
@@ -350,7 +331,6 @@ const fn run_end_not(b: str, i: usize, n: usize, bits: u8) usize {
     return n;
 }
 
-// The CLS entry of `c`: a byte indexes the 256 entries in bounds.
 const fn cls(c: u8) u8 {
     return CLS[c as usize];
 }
@@ -371,7 +351,6 @@ const fn is_punct_byte(c: u8) bool {
     return c > b' ' && c < 0x7f && !is_id_body(c) && c != b'\\' && c != b'@' && c != b'`';
 }
 
-// Whether `c` separates directories in a path on this host.
 @platform(windows)
 const fn is_separator(c: u8) bool {
     return c == b'/' || c == b'\\';
@@ -396,8 +375,6 @@ const fn pair_code(a: u8, b: u8) u32 {
     return a as u32 | b as u32 << 8;
 }
 
-// The Prosser-safe test for a pair of adjacent output tokens: whether printing them without a space would lex
-// differently.
 const fn needs_space(pk: u8, pl: u8, k: u8, f: u8) bool {
     if pk == K_OTHER || k == K_OTHER {
         return true;
@@ -440,7 +417,6 @@ const fn is_string_prefix(b: str) bool {
     return n == 2 && a == b'u' && b[1] == b'8';
 }
 
-// The end of the quoted literal that opens at `i`, or 0 when a newline or the end comes first.
 const fn scan_quoted(b: str, i: usize, n: usize) usize {
     let q = b[i];
     let mut j = i + 1;
@@ -511,12 +487,10 @@ const fn punct_len(b: str, i: usize) usize {
     return 1;
 }
 
-// The first offset at or after `i` of a backslash that ends a physical line, or `n`.
 const fn find_splice(text: str, i: usize) usize {
     let n = text.len();
     let b = text;
     let mut j = i;
-    // Each step passes one backslash: at most `n - i` steps.
     while j < n {
         let rel = text.slice(j, n).find_byte(b'\\');
         if rel < 0 {
@@ -532,7 +506,6 @@ const fn find_splice(text: str, i: usize) usize {
     return n;
 }
 
-// Spellings, interned once: the single bytes first, so a byte is its own id, then the fixed names.
 fn names_new() nm::Names {
     let mut n = nm::Names::with_capacity(1 << 20, 1 << 14);
     n.intern("");
@@ -548,16 +521,14 @@ fn names_new() nm::Names {
     return n;
 }
 
-// Hide sets: sorted lists of macro names, hash-consed so a set is its id. Set 0 is empty.
 struct Hides {
     pub(package) off: Vector<u32>,
     pub(package) data: Vector<u32>,
     pub(package) tab: Vector<u32>,
     pub(package) tmp: Vector<u32>,
-    // Direct-mapped cache of merges: the same argument set is merged into every token of an expansion.
     pub(package) memo_key: Vector<u64>,
     pub(package) memo_set: Vector<u32>,
-    pub(package) add_key: Vector<u64>, // the same for `add`: (set, name)
+    pub(package) add_key: Vector<u64>,
     pub(package) add_set: Vector<u32>,
 }
 
@@ -619,7 +590,6 @@ extend Hides {
         return true;
     }
 
-    // The id of the set held in `tmp`, sorted and without repeats.
     fn make(self: &mut Hides) u32 {
         let n = self.tmp.len();
         if n == 0 {
@@ -770,8 +740,6 @@ extend Hides {
     }
 }
 
-// Tokenise `text` (phases 1 to 3), appending to `toks`. The byte at `text[len]` and the `TEXT_PAD - 1` after
-// it must be readable zeros. Returns 0, or the line of an unterminated comment.
 fn tokenize(names: &mut nm::Names, text: str, toks: &mut Vector<Tok>) u32 {
     let n0 = text.len();
     let b0 = text;
@@ -827,7 +795,6 @@ fn lex(names: &mut nm::Names, text: str, cuts: &Vector<u32>, toks: &mut Vector<T
         }
         if c == b'/' && byte_at(b, i + 1) == b'*' {
             let mut j = i + 2;
-            // Each step passes a run of text and one `*` or newline: at most `n - i` steps.
             loop {
                 j = run_end_not(b, j, n, B_CMT);
                 if j >= n || b[j] == b'*' && byte_at(b, j + 1) == b'/' {
@@ -932,7 +899,6 @@ const fn is_punct(t: Tok, id: u32) bool {
     return t.kind == K_PUNCT && t.id == id;
 }
 
-// `#` and `##`, also in their digraph spellings `%:` and `%:%:`.
 const fn is_hash(t: Tok) bool {
     return t.kind == K_PUNCT && (t.id == ID_HASH || t.id == ID_DIGRAPH_HASH);
 }
@@ -953,7 +919,6 @@ fn report(err: &mut String, file: str, line: u32, msg: str, quiet: bool) {
     }
 }
 
-// Append the strings of `src` to `dst`, in order, without copying them.
 fn move_all(dst: &mut Vector<String>, mut src: Vector<String>) {
     src.reverse();
     while let Some(s) = src.pop() {
@@ -971,8 +936,6 @@ fn push_escaped(out: &mut String, s: str) {
     }
 }
 
-// The string literal of `toks[s..s + l]` as `#` spells it: one space where a token had white space, and a
-// backslash before each quote and backslash inside a string or character literal. Placemarkers are skipped.
 fn stringify_tokens(names: &mut nm::Names, tmp: &mut String, toks: &Vector<Tok>, s: usize, l: usize) u32 {
     tmp.clear();
     tmp.push_byte(b'"');
@@ -993,7 +956,6 @@ fn stringify_tokens(names: &mut nm::Names, tmp: &mut String, toks: &Vector<Tok>,
             tmp.push_str(spelling);
         }
     }
-    // A final backslash that escapes nothing is dropped.
     let mut slashes: usize = 0;
     while slashes + 1 < tmp.len() && tmp.byte(tmp.len() - 1 - slashes) == b'\\' {
         slashes += 1;
@@ -1005,7 +967,6 @@ fn stringify_tokens(names: &mut nm::Names, tmp: &mut String, toks: &Vector<Tok>,
     return names.intern(tmp.as_str());
 }
 
-// `__x__` becomes `x`, also on each side of a `::` scope.
 fn push_attribute_name(out: &mut String, name: str) {
     let mut a: usize = 0;
     let n = name.len();
@@ -1028,11 +989,11 @@ fn push_attribute_name(out: &mut String, name: str) {
     }
 }
 
-/// A C preprocessor over one configuration. `preprocess` may run more than once; macros persist.
+/// Stateful C preprocessor for one configuration; macros persist across repeated `preprocess` calls.
 pub(package) struct Pp {
     search_dirs: Vector<String>,
     n_quote: usize,
-    n_plain: usize, // the search directories before the framework directories
+    n_plain: usize,
     memory_files: Vector<VFile>,
     memory_file_index: Map<String, u32>,
     predefs: String,
@@ -1081,20 +1042,16 @@ pub(package) struct Pp {
     counter: u64,
     error_line: u32,
     failed: bool,
-    /// The paths of the files read from disk, in the order of the first read.
     pub(package) disk_paths: Vector<String>,
-    /// Errors are kept in `err`, not printed.
     pub(package) quiet: bool,
     primed: bool,
     in_args: bool,
     queried_seen: Set<String>,
-    /// The `has` keys the run asked for, each once, in the order asked.
     pub(package) queried: Vector<String>,
     pub(package) err: String,
 }
 
 extend Pp {
-    /// A preprocessor for `config`. Nothing runs until `preprocess`.
     pub(package) fn new(mut config: PpConfig) Pp {
         let mut search_dirs = Vector::<String>::new();
         move_all(&mut search_dirs, replace(&mut config.quote_dirs, Vector::<String>::new()));
@@ -1197,9 +1154,6 @@ extend Pp {
         return self.names.intern(&self.tmp);
     }
 
-    // ---- Files -------------------------------------------------------------------------------------------
-
-    // Tokenise `text` into a new cached file. None on an unterminated comment (reported against `path`).
     fn add_file(self: &mut Pp, text: str, path: str) Option<u32> {
         let start = self.toks.len();
         let error_line = tokenize(&mut self.names, text, &mut self.toks);
@@ -1217,7 +1171,6 @@ extend Pp {
         return Some(idx);
     }
 
-    // The macro G when the whole file is `#ifndef G`, `#define G ..`, a body and the matching `#endif`.
     const fn detect_guard(self: &Pp, start: usize, end: usize) u32 {
         if end < start + 6 {
             return NONE;
@@ -1266,9 +1219,6 @@ extend Pp {
         return NONE;
     }
 
-    // The cached file at `path`: an in-memory file first, then the disk. A second path to a file already read
-    // (same device and index) reuses its tokens, and a path that holds no file is remembered as a miss, so a
-    // search list is walked once per name.
     fn load(self: &mut Pp, path: str) Option<u32> {
         let key = String::from_str(path);
         if let Some(v) = self.by_path.get(&key) {
@@ -1284,7 +1234,6 @@ extend Pp {
         let mut identity = key.clone();
         let mut disk = String::new();
         if vfile_index == NONE {
-            // The identity of a regular file: two paths of one physical file give one key.
             let st = fs::stat(&key);
             if st.is_err() {
                 self.by_path.insert(key, NONE);
@@ -1335,7 +1284,6 @@ extend Pp {
         out.push_str(name);
     }
 
-    // Search for an include. On success `found_dir` is the search directory that held it.
     fn find_include(self: &mut Pp, name: str, angled: bool, next: bool) Option<u32> {
         let absolute = is_absolute_path(name);
         let mut cand = String::new();
@@ -1359,7 +1307,6 @@ extend Pp {
             while cut > 0 && !is_separator(p.byte_at(cut - 1)) {
                 cut -= 1;
             }
-            // clang names the includer's own directory `.` when the includer has none: `./inc/h.h`.
             Pp::join_path(
                 if cut == 0 {
                     "."
@@ -1398,8 +1345,6 @@ extend Pp {
                 }
             }
         }
-        // As clang does last: a header of a subframework of the framework that holds the includer
-        // (`<Sub/H.h>` from `<dir>/X.framework/Headers/..` is `<dir>/X.framework/Frameworks/Sub.framework/Headers/H.h`).
         let fw = self.path.as_str().find(".framework/");
         if fw >= 0 && !self.failed {
             let outer = String::from_str(self.path.as_str().slice(0, fw as usize + 10));
@@ -1413,8 +1358,6 @@ extend Pp {
         return None;
     }
 
-    // `Name/Header.h` in framework directory `dir`: `Name.framework/Headers/Header.h`, then
-    // `Name.framework/PrivateHeaders/Header.h`. None for a name without a directory part.
     fn framework_header(self: &mut Pp, dir: str, name: str) Option<u32> {
         let slash = name.find_byte(b'/');
         if slash <= 0 {
@@ -1435,8 +1378,6 @@ extend Pp {
         return None;
     }
 
-    // ---- Output ------------------------------------------------------------------------------------------
-
     fn marker(self: &mut Pp, line: u32, flag: u32, out: &mut String) {
         if !self.at_bol {
             out.push_byte(b'\n');
@@ -1456,7 +1397,6 @@ extend Pp {
         self.marker_due = false;
     }
 
-    // Bring the output to `line`: nothing when it is there, newlines for a short gap, else a marker.
     fn sync(self: &mut Pp, line: u32, out: &mut String) {
         if !self.marker_due && line == self.out_line {
             return;
@@ -1494,7 +1434,6 @@ extend Pp {
                 continue;
             }
             let s = self.names.spell(t.id);
-            // A `#` first on an output line would read as a directive: clang indents it.
             if self.at_bol && is_hash(t) {
                 out.push_byte(b' ');
             } else if !self.at_bol && ((t.flags & F_SPC) != 0 || needs_space(
@@ -1513,10 +1452,7 @@ extend Pp {
         sink.clear();
     }
 
-    // ---- Driver ------------------------------------------------------------------------------------------
-
-    /// Preprocess the file `path` into `out` as `cc -E` prints it. False after an error, reported on stderr
-    /// as `file:line: message` and kept in `err`.
+    /// Preprocess `path` into `out` in `cc -E` format; returns false on error (stored in `self.err`).
     pub(package) fn preprocess(self: &mut Pp, path: str, out: &mut String) bool {
         self.failed = false;
         self.err.clear();
@@ -1558,7 +1494,6 @@ extend Pp {
         }
     }
 
-    // Run one file as the current file. `ret_line` is the parent line the output returns to, or NONE.
     fn run_file(self: &mut Pp, file_index: u32, path: str, dir: u32, ret_line: u32, out: &mut String) {
         let info = self.files[file_index as usize];
         let saved_name = replace(&mut self.name, String::from_str(path));
@@ -1605,7 +1540,6 @@ extend Pp {
         return r;
     }
 
-    // Move to the next directive: the rest of a skipped group holds no token that matters.
     const fn skip_group(self: &mut Pp) {
         while self.pos < self.end && !self.at_directive() {
             self.pos += 1;
@@ -1669,8 +1603,6 @@ extend Pp {
         self.give_vec(sink);
     }
 
-    // ---- Directives --------------------------------------------------------------------------------------
-
     fn push_cond(self: &mut Pp, state: u8) {
         if self.conditions.len() >= COND_DEPTH_MAX {
             self.error("conditional directives nest too deeply");
@@ -1679,7 +1611,6 @@ extend Pp {
         self.conditions.push(state);
     }
 
-    // The tokens `tokens_start..tokens_end` of a directive, macro-expanded in `cond` mode or not, into `sink`.
     fn expand_range(self: &mut Pp, tokens_start: usize, tokens_end: usize, cond: bool, sink: &mut Vector<Tok>) {
         let mut st = self.take_vec();
         let mut k = tokens_end;
@@ -1712,7 +1643,6 @@ extend Pp {
         return r;
     }
 
-    // `#ifdef` and `#ifndef`: whether the name at `tokens_start` is defined.
     fn name_defined(self: &mut Pp, tokens_start: usize, tokens_end: usize) bool {
         if tokens_start >= tokens_end {
             self.error("macro name missing");
@@ -2040,7 +1970,6 @@ extend Pp {
         self.set_macro(name_token.id, idx + 1);
     }
 
-    // The header named by `v`: 1 for "x", 2 for <x>, 0 when it is neither. The name goes to `name`.
     fn header_name(self: &Pp, v: &Vector<Tok>, name: &mut String) u32 {
         name.clear();
         if v.len() == 0 {
@@ -2118,7 +2047,6 @@ extend Pp {
         self.run_file(f, &path, dir, ret, out);
     }
 
-    // `#line N "file"` and the GNU `# N "file" flags`.
     fn do_line(self: &mut Pp, a: usize, tokens_end: usize, marker: bool) {
         let mut v = self.take_vec();
         if marker {
@@ -2172,8 +2100,6 @@ extend Pp {
         self.marker_due = true;
     }
 
-    // The effect of a pragma given as tokens: `once` is consumed (true), `push_macro` and `pop_macro` run and
-    // are kept in the output.
     fn pragma_effect(self: &mut Pp, v: &Vector<Tok>) bool {
         if v.len() == 0 || v[0].kind != K_IDENT {
             return false;
@@ -2228,8 +2154,6 @@ extend Pp {
         self.give_vec(v);
     }
 
-    // ---- Expansion ---------------------------------------------------------------------------------------
-
     const fn file_ready(self: &Pp) bool {
         if self.pos >= self.end {
             return false;
@@ -2247,7 +2171,6 @@ extend Pp {
         if !from_file {
             return None;
         }
-        // Inside the arguments of a macro call a directive is processed, as clang does.
         while self.in_args && self.pos < self.end && self.at_directive() && !self.failed {
             let mut unused_sink = self.take_vec();
             let mut unused_out = String::new();
@@ -2265,7 +2188,6 @@ extend Pp {
         return None;
     }
 
-    // The next token; on the end of the source an error, and a `K_OTHER` token.
     fn need_tok(self: &mut Pp, st: &mut Vector<Tok>, from_file: bool) Tok {
         if let Some(t) = self.next_tok(st, from_file) {
             return t;
@@ -2345,8 +2267,6 @@ extend Pp {
         self.give_vec(res);
     }
 
-    // Push `res` on `st` so its first token pops first: each token gets the hide set, the line and the spacing
-    // of the macro name `t`; placemarkers go.
     fn push_result(self: &mut Pp, res: &mut Vector<Tok>, t: Tok, new_hide: u32, st: &mut Vector<Tok>) {
         let base = st.len();
         let mut k = res.len();
@@ -2362,8 +2282,6 @@ extend Pp {
             } else {
                 self.hides.merge(x.hide, new_hide)
             };
-            // An argument token that began a source line keeps that: clang starts a new output line there, at the
-            // line of the macro name.
             x.line = t.line;
             if (x.flags & F_BOL) != 0 {
                 x.flags = x.flags & (F_SPC | F_BOL);
@@ -2405,8 +2323,6 @@ extend Pp {
         }
         self.arg_tokens.truncate(tokens_base);
         self.arg_ranges.truncate(ranges_base);
-        // `__LINE__` in the result reports the closing parenthesis of the outermost invocation; the result
-        // itself prints where the macro name was.
         if t.hide == 0 || close_paren.hide == 0 {
             self.exp_end = close_paren.line;
         }
@@ -2424,9 +2340,6 @@ extend Pp {
         self.arg_ranges.push(0);
     }
 
-    // Read the arguments after `(` into `arg_tokens` and `arg_ranges` (four words each: start, length, and the start and
-    // length of the expanded form, NONE until needed). An omitted variable argument has start NONE. Returns the
-    // closing `)`.
     fn collect_args(self: &mut Pp, m: &Macro, st: &mut Vector<Tok>, from_file: bool) Tok {
         let saved = self.in_args;
         self.in_args = from_file;
@@ -2502,8 +2415,6 @@ extend Pp {
         return closed;
     }
 
-    // The expanded form of argument `p` as (start, length) in `arg_tokens`; an argument with nothing to expand is
-    // its own expansion.
     fn arg_expanded(self: &mut Pp, ranges_base: usize, p: usize) (usize, usize) {
         let o = ranges_base + 4 * p;
         if self.arg_ranges[o + 2] != NONE {
@@ -2544,7 +2455,6 @@ extend Pp {
         return (expanded_start, expanded_len);
     }
 
-    // Append argument `p` to `res`. A raw argument that is empty leaves a placemarker.
     fn append_arg(self: &mut Pp, ranges_base: usize, p: usize, expanded: bool, spc: u8, res: &mut Vector<Tok>) {
         let mut s = self.arg_ranges[ranges_base + 4 * p] as usize;
         let mut l = self.arg_ranges[ranges_base + 4 * p + 1] as usize;
@@ -2568,8 +2478,6 @@ extend Pp {
         }
     }
 
-    // `#` applied to the operand at body index `i + 1`: an argument, or the `__VA_OPT__` group. Returns the
-    // string token and the body index after the operand.
     fn stringify_operand(self: &mut Pp, m: &Macro, i: u32, hi: u32, ranges_base: usize) (Tok, u32) {
         let operand = self.macro_body[(m.body_start + i + 1) as usize];
         let mut next = i + 2;
@@ -2636,8 +2544,6 @@ extend Pp {
         return hi;
     }
 
-    // `__VA_OPT__ ( .. )` at body index `i`: its tokens when the variable arguments expand to something, else a
-    // placemarker. Returns the index after the `)`.
     fn subst_vaopt(self: &mut Pp, m: &Macro, i: u32, hi: u32, ranges_base: usize, res: &mut Vector<Tok>) u32 {
         let close = self.vaopt_close(m, i, hi);
         let (_es, expanded_len) = self.arg_expanded(ranges_base, (m.param_count - 1) as usize);
@@ -2649,8 +2555,6 @@ extend Pp {
         return close + 1;
     }
 
-    // The `##` at body index `i`: join the last token of `res` with the first token of its right operand.
-    // Returns the index after the operand.
     fn subst_paste(self: &mut Pp, m: &Macro, i: u32, hi: u32, ranges_base: usize, res: &mut Vector<Tok>) u32 {
         let j = i + 1;
         let r = self.macro_body[(m.body_start + j) as usize];
@@ -2705,7 +2609,6 @@ extend Pp {
         return next;
     }
 
-    // Substitute the body tokens `lo..hi` of `m` into `res`, with the arguments at `ranges_base` in `arg_ranges`.
     fn substitute(self: &mut Pp, m: &Macro, lo: u32, hi: u32, ranges_base: usize, res: &mut Vector<Tok>) {
         let mut i = lo;
         while i < hi && !self.failed {
@@ -2730,7 +2633,6 @@ extend Pp {
         }
     }
 
-    // `defined X` and `defined(X)` inside an `#if`.
     fn expand_defined(self: &mut Pp, t: Tok, st: &mut Vector<Tok>, from_file: bool, sink: &mut Vector<Tok>) {
         let mut a = self.need_tok(st, from_file);
         let paren = is_punct(a, ID_LPAREN);
@@ -2767,7 +2669,6 @@ extend Pp {
         );
     }
 
-    // `_Pragma("text")` becomes a pragma token.
     fn expand_pragma_op(self: &mut Pp, t: Tok, st: &mut Vector<Tok>, from_file: bool, sink: &mut Vector<Tok>) {
         let a = self.need_tok(st, from_file);
         let s = self.need_tok(st, from_file);
@@ -2852,7 +2753,6 @@ extend Pp {
         sink.push(r);
     }
 
-    // `__has_include(..)`, `__has_feature(..)` and the other query operators.
     fn expand_query(self: &mut Pp, code: u32, t: Tok, st: &mut Vector<Tok>, from_file: bool, sink: &mut Vector<Tok>) {
         let open = self.need_tok(st, from_file);
         if !self.failed && !is_punct(open, ID_LPAREN) {
@@ -2965,8 +2865,6 @@ extend Pp {
         );
     }
 
-    // ---- #if expressions ---------------------------------------------------------------------------------
-
     fn expr_top(self: &mut Pp) bool {
         if self.expr.len() == 0 {
             self.error("#if with no expression");
@@ -2979,7 +2877,6 @@ extend Pp {
         return v.v != 0;
     }
 
-    // The operator at the cursor as its bytes (`pair_code` for two), or 0.
     const fn expr_op(self: &Pp) u32 {
         if self.expr_pos >= self.expr.len() {
             return 0;
@@ -3234,7 +3131,6 @@ extend Pp {
         return zero;
     }
 
-    // The value of an integer constant into `out`; an error message, or "".
     const fn parse_int(self: &Pp, id: u32, out: &mut Val) str<'static> {
         let s = self.names.spell(id);
         let n = s.len();
@@ -3297,7 +3193,6 @@ extend Pp {
         return "";
     }
 
-    // The value of a character constant: an `int` for a plain one, the char type's value for a prefixed one.
     const fn parse_char(self: &Pp, id: u32, out: &mut Val) str<'static> {
         let s = self.names.spell(id);
         let n = s.len();
@@ -3408,7 +3303,6 @@ extend Pp {
             *out = Val { v: (((value as u8) as i8) as i64) as u64, u: false };
             return "";
         }
-        // `L'..'` has the type of `wchar_t`: unsigned where the target says so (aarch64 Linux, Windows).
         if wide == 1 && self.macro_index(ID_WCHAR_UNSIGNED) != 0 {
             *out = Val { v: value & 0xFFFFFFFFu64, u: true };
             return "";
@@ -3428,9 +3322,7 @@ extend Pp {
         return "";
     }
 
-    // ---- Macro dump --------------------------------------------------------------------------------------
-
-    /// Every macro defined now, one per line, as `cc -E -dM` prints them.
+    /// Append all currently defined macros to `out` in `cc -E -dM` format.
     pub(package) fn dump_macros(self: &Pp, out: &mut String) {
         for i in 0..self.macros.len() {
             let m = self.macros[i];

@@ -1,32 +1,15 @@
-// The typed-facts boundary: every semantic decision the type checker records for a body -- node
-// types, resolutions, call targets, bound-call conformances, generic arguments, operator methods,
-// coercion/dereference sequences, dynamic conversions, wide literals and captures -- behind ONE
-// read-only interface. Core IR lowering and every later new
-// consumer reads these accessors, never the Ast side tables directly, so the tables can move off
-// `Ast` without touching consumers. Nothing here mutates.
-//
-// The freeze contract (enforced by the driver's SC_FACTS_CHECK mode after borrow checking AND after
-// codegen): at type-check completion every semantic DECISION table is final -- nodes, children,
-// resolutions, per-node types, coercions, bound calls, mono/method-instance demands, method_refs,
-// dyn/deref selections, wide literals, attributes, lifetime declarations, call_info, op_method,
-// pattern values. Every later stage (borrow checking, Core IR lowering, instance planning, const-eval
-// fold discharge, emission) reads this data frozen. The ONE sanctioned mutation is interning: the type
-// pools (the module's `pool` and the package table `gt`, with their instances, const-expression
-// forms and index tables) grow append-only whenever a later stage interns a substituted or replayed
-// type, and an interned entry is never removed or renumbered -- growth changes no existing answer.
-// A batch build frees a table, or its body-arena part, at its last reader (`Ast::Released`: the
-// body-node `call_info` and `mono` entries with the body arena, `method_refs` and `seeds` after the
-// checks); the check holds the table to its snapshot up to that point and to its released length after.
+// Read-only typed-facts boundary and freeze-contract verifier (`SC_FACTS_CHECK`) over one module's
+// `Ast`. Every post-typecheck pass reads semantic decisions through `TypedFacts`, never mutating
+// decision tables; only append-only type-pool interning (`pool`, `gt`) and documented batch-build
+// table releases (`Ast::Released`) may alter lengths after typecheck completes.
 import ast::ast as *;
 
-/// Read-only view of one module's typed AST. Holds a raw pointer because consumers thread it through
-/// stages that also hold the package; the Ast must outlive the view (it always does: views are built
-/// per pass over a loaded package).
+/// Read-only view over a module's typed `Ast`.
+/// Safety: the backing `Ast` must outlive this view; raw pointer avoids borrowing the whole `Package`.
 pub(package) struct TypedFacts {
     pub(package) ast: *const Ast,
-    /// The reader cannot see this item's checked state (`graph::items::visible`): every TYPED
-    /// accessor answers as an unchecked item would (syntax accessors stay live), whatever a
-    /// worker has done with it, so every schedule reads the same facts.
+    /// When true, typed accessors answer as an unchecked item while syntax/resolution stay live
+    /// (`graph::items::visible`), keeping worker schedules deterministic.
     pub(package) unchecked_view: bool,
 }
 
@@ -39,12 +22,10 @@ extend TypedFacts {
         return unsafe &*self.ast;
     }
 
-    /// The node itself (syntax structure stays readable through the boundary).
     pub(package) const fn node(self: &Self, n: NodeId) &Node {
         return self.a().at_const(n);
     }
 
-    /// The payload node `n` keeps outside itself (`Ast::ext`).
     pub(package) const fn ext(self: &Self, n: NodeId) &NodeExt {
         return self.a().ext(n);
     }
@@ -61,7 +42,6 @@ extend TypedFacts {
         return self.a().list(l);
     }
 
-    /// The checked type of expression/decl node `n`.
     pub(package) const fn node_type(self: &Self, n: NodeId) TypeId {
         if self.unchecked_view {
             return TYPE_NONE;
@@ -77,7 +57,6 @@ extend TypedFacts {
         return self.a().instance(i);
     }
 
-    /// `Ast::targs_of`: instance `t`, or a vector or mask as the instance it stands for.
     pub(package) const fn targs_of(self: &Self, t: TypeId, out: &mut TyInstance) bool {
         return self.a().targs_of(t, out);
     }
@@ -86,12 +65,11 @@ extend TypedFacts {
         return self.a().lanes(y);
     }
 
-    /// The resolved declaration a reference names (module-qualified).
     pub(package) const fn res(self: &Self, n: NodeId) DefId {
-        return self.a().resolution_def(n); // resolution is resolve-final: live in every view
+        // Resolution is finalized before typecheck and stays live in unchecked views.
+        return self.a().resolution_def(n);
     }
 
-    /// The type args recorded for `n` (turbofish/inference), or null.
     pub(package) const fn type_args(self: &Self, n: NodeId) *const MonoUse {
         if self.unchecked_view {
             return null;
@@ -99,7 +77,6 @@ extend TypedFacts {
         return self.a().type_args(n);
     }
 
-    /// The type args recorded for `n` (turbofish/inference), if any.
     pub(package) const fn type_args_opt(self: &Self, n: NodeId) Option<MonoUse> {
         let p = self.type_args(n);
         if p == null {
@@ -108,8 +85,7 @@ extend TypedFacts {
         return Some(*unsafe &*p);
     }
 
-    /// The call target + ABI data the type checker selected at call node `n`
-    /// ((fmod << 40 | fdecl << 8 | skip) -- the record borrowck replays), or None.
+    /// Return packed call target and ABI skip `(fmod << 40 | fdecl << 8 | skip)`, or `None`.
     pub(package) const fn call_info(self: &Self, n: NodeId) Option<u64> {
         if self.unchecked_view {
             return None;
@@ -117,12 +93,11 @@ extend TypedFacts {
         return self.a().call_info_of(n);
     }
 
-    /// The operator method selected at operator node `n` ((module << 32 | node)), or None.
-    /// Whether array index node `n` checks its index at run time (`Ast::checked_index`).
     pub(package) const fn index_checked(self: &Self, n: NodeId) bool {
         return self.a().checked_index.contains(&n);
     }
 
+    /// Return operator method `(module << 32 | node)` chosen by typecheck, or `None`.
     pub(package) const fn op_method(self: &Self, n: NodeId) Option<u64> {
         if self.unchecked_view {
             return None;
@@ -133,8 +108,7 @@ extend TypedFacts {
         };
     }
 
-    /// The value of integer constant pattern `n` (a literal-pattern value or a range bound) in the
-    /// matched type, as two's complement bits, or None.
+    /// Return the integer pattern value at `n` as two's-complement bits in the matched type, or `None`.
     pub(package) const fn pat_value(self: &Self, n: NodeId) Option<u64> {
         if self.unchecked_view {
             return None;
@@ -145,7 +119,6 @@ extend TypedFacts {
         };
     }
 
-    /// The conversion recorded at `n` (`target::from(expr)` or a builtin widening), or null.
     pub(package) const fn coercion(self: &Self, n: NodeId) *const CoerceUse {
         if self.unchecked_view {
             return null;
@@ -153,7 +126,6 @@ extend TypedFacts {
         return self.a().coerce_of(n);
     }
 
-    /// The conversion recorded at `n`, if any.
     pub(package) const fn coercion_opt(self: &Self, n: NodeId) Option<CoerceUse> {
         let p = self.coercion(n);
         if p == null {
@@ -162,7 +134,6 @@ extend TypedFacts {
         return Some(*unsafe &*p);
     }
 
-    /// The `dyn I<args>` naming the conformance bound call `n` dispatches to, or TYPE_NONE.
     pub(package) const fn bound_call(self: &Self, n: NodeId) TypeId {
         if self.unchecked_view {
             return TYPE_NONE;
@@ -170,7 +141,6 @@ extend TypedFacts {
         return self.a().bound_call_of(n);
     }
 
-    /// The `SeqIndex<T, S>` dispatch recorded at `NODE_PATTERN_SLICE` `n`, or null.
     pub(package) const fn seq_pat(self: &Self, n: NodeId) *const SeqPatUse {
         if self.unchecked_view {
             return null;
@@ -178,7 +148,6 @@ extend TypedFacts {
         return self.a().seq_pat_of(n);
     }
 
-    /// The `MatchView` dispatch recorded at `NODE_MATCH` or nested pattern `n`, or null.
     pub(package) const fn match_view(self: &Self, n: NodeId) *const MatchViewUse {
         if self.unchecked_view {
             return null;
@@ -186,7 +155,6 @@ extend TypedFacts {
         return self.a().match_view_of(n);
     }
 
-    /// The auto-dereference chain recorded at `n` (receiver adjustments, in order), or null.
     pub(package) const fn derefs(self: &Self, n: NodeId) *const DerefUse {
         if self.unchecked_view {
             return null;
@@ -194,7 +162,6 @@ extend TypedFacts {
         return self.a().deref_use_at(n);
     }
 
-    /// The auto-dereference chain recorded at `n`, if any.
     pub(package) const fn derefs_opt(self: &Self, n: NodeId) Option<DerefUse> {
         let p = self.derefs(n);
         if p == null {
@@ -203,7 +170,6 @@ extend TypedFacts {
         return Some(*unsafe &*p);
     }
 
-    /// The dynamic-interface erasure recorded at `n`, or null.
     pub(package) const fn dyn_conv(self: &Self, n: NodeId) *const DynUse {
         if self.unchecked_view {
             return null;
@@ -211,7 +177,6 @@ extend TypedFacts {
         return self.a().dyn_use_at(n);
     }
 
-    /// The wide-literal record for `n` (limbs already two's-complemented/masked), or null.
     pub(package) const fn wide_lit(self: &Self, n: NodeId) *const WideLit {
         if self.unchecked_view {
             return null;
@@ -223,26 +188,19 @@ extend TypedFacts {
         return self.a().wide_lits.at(i as usize);
     }
 
-    /// A closure's captures: the binding list the type checker recorded on the closure node (its
-    /// `mut_caps` mask names the captures taken as implicit `&mut`).
     pub(package) const fn captures(self: &Self, closure: NodeId) NodeList {
         return self.ext(closure).closure.captures;
     }
 }
 
-/// Type-check completion watermarks for one module: the length of every semantic table when the
-/// checker finished. SC_FACTS_CHECK compares these after later stages -- borrow checking must change
-/// nothing; codegen/propagation changes must stay inside the documented allowlist above.
+/// Snapshot of per-module semantic table lengths at typecheck completion (`WM_NAMES` order).
 pub(package) struct FactsWatermark {
     pub(package) n: [usize; WM_N],
 }
 
 const WM_N: usize = 25;
-// The first WM_BODY entries are module tables; the next four are body-arena tables, checked only
-// while the arena is live (the driver releases it after the instance graph; see
-// `Package::release_bodies`).
+// Indices [WM_BODY, 2*WM_BODY) track body-arena tables, checked only while the body arena is live.
 const WM_BODY: usize = 4;
-// The entries of the tables the batch driver frees at their last reader (`Ast::Released`).
 const WM_MONO: usize = 11;
 const WM_METHOD_REFS: usize = 12;
 const WM_CALL_INFO: usize = 20;
@@ -277,7 +235,6 @@ static_assert(WM_NAMES[WM_MONO] == "mono", "WM_MONO names the mono entry");
 static_assert(WM_NAMES[WM_METHOD_REFS] == "method_refs", "WM_METHOD_REFS names the method_refs entry");
 static_assert(WM_NAMES[WM_CALL_INFO] == "call_info", "WM_CALL_INFO names the call_info entry");
 
-/// Snapshot module `a`'s semantic-table lengths, in WM_NAMES order.
 pub(package) const fn watermark(a: &Ast) FactsWatermark {
     return FactsWatermark {
         n: [
@@ -310,13 +267,9 @@ pub(package) const fn watermark(a: &Ast) FactsWatermark {
     };
 }
 
-/// Compare a stored watermark against module `a`'s current tables; report every difference through
-/// stderr prefixed with `facts-check:`. Returns the number of differences. One strict set applies
-/// after EVERY later stage -- borrow checking, lowering, planning, and codegen all read frozen
-/// semantic data; only the intern pools (see the module header) may grow. A table the batch driver
-/// freed at its last reader must match the snapshot up to its release and its released length
-/// since, and must be released at its point: the body facts with the body arena, `method_refs` and
-/// `seeds` once `after_checks`.
+/// Compare snapshot `w` against `a`'s current tables and report mismatches to stderr under
+/// `facts-check:`. Enforces batch-build release points: body facts must release with the body
+/// arena, and `method_refs`/`seeds` must release once `after_checks` is true.
 @cold
 pub(package) fn watermark_check(a: &Ast, w: &FactsWatermark, mid: u32, after_checks: bool) u32 {
     let now = watermark(a);
@@ -355,7 +308,6 @@ pub(package) fn watermark_check(a: &Ast, w: &FactsWatermark, mid: u32, after_che
     return d;
 }
 
-// Report table `k` of module `mid` going from length `was` to `cur` (`when` qualifies it), as 1.
 @cold
 fn wm_diff(mid: u32, k: usize, was: usize, cur: usize, when: str) u32 {
     if was == cur {

@@ -1,18 +1,17 @@
-// Post-pass codegen verifier: validates register allocation live-range non-interference (`Live::assign`)
-// and stack-slot alignment / non-overlap (`Live::place_slots`, `color_multi_slots`). Gated by
-// `SC_CG_VERIFY` in the generators (checked once per generator and reusing `Scratch` with zero
-// per-body allocations) and exercised directly by unit tests.
+// Post-pass codegen verifier checking register-segment non-interference (`Live::assign`) and
+// stack-slot alignment/non-overlap (`Live::place_slots`). Gated at runtime by `SC_CG_VERIFY` and
+// invoked directly by unit tests; callers reuse `Scratch` across bodies for zero steady-state allocations.
+
 import lir::ir as *;
 import codegen::live as lv;
 import stdlib;
 
-/// Whether runtime post-pass codegen verification (`SC_CG_VERIFY`) is enabled.
 pub(package) fn enabled() bool {
     return stdlib::getenv("SC_CG_VERIFY") != null;
 }
 
-/// Reusable scratch buffers for `verify_reg_plan_with` and `verify_slot_layout_with`: stays empty
-/// (zero allocations) when `SC_CG_VERIFY` is disabled, and uses `O(np + ni + ns)` space when active.
+/// Reusable stamp-based scratch buffers for `verify_reg_plan_with` and `verify_slot_layout_with`
+/// (stays unallocated when `SC_CG_VERIFY` is unset).
 pub(package) struct Scratch {
     gen: u32,
     val_st: Vector<u32>,
@@ -77,12 +76,10 @@ extend Scratch {
     }
 }
 
-/// The union of all register classes `sets` permits a segment to hold.
 pub(package) const fn allowed_regs(sets: lv::Sets) u64 {
     return sets.xc | sets.xs | sets.xw | sets.vc | sets.vs | sets.xa | sets.vu;
 }
 
-/// Whether two inclusive half-instruction intervals `[lo1, hi1]` and `[lo2, hi2]` share a point.
 pub(package) const fn half_intervals_overlap(lo1: u32, hi1: u32, lo2: u32, hi2: u32) bool
     ensures |r| r == (lo1 <= hi2 && lo2 <= hi1)
     ensures |r| !(lo1 <= hi1 && lo2 <= hi2) || !r == (hi1 < lo2 || hi2 < lo1)
@@ -90,7 +87,6 @@ pub(package) const fn half_intervals_overlap(lo1: u32, hi1: u32, lo2: u32, hi2: 
     return lo1 <= hi2 && lo2 <= hi1;
 }
 
-/// Whether two half-open stack byte ranges `[o1, o1 + s1)` and `[o2, o2 + s2)` share a byte.
 pub(package) const fn byte_ranges_overlap(o1: u32, s1: u32, o2: u32, s2: u32) bool
     ensures |r| r == (s1 != 0 && s2 != 0 && o1 as u64 < o2 as u64 + s2 as u64 && o2 as u64 < o1 as u64 + s1 as u64)
     ensures |r| !(s1 == 0 || s2 == 0) || !r
@@ -99,16 +95,12 @@ pub(package) const fn byte_ranges_overlap(o1: u32, s1: u32, o2: u32, s2: u32) bo
     return s1 != 0 && s2 != 0 && o1 as u64 < o2 as u64 + s2 as u64 && o2 as u64 < o1 as u64 + s1 as u64;
 }
 
-/// Whether a stack slot at offset `off` of `size` bytes and power-of-two alignment `al` lies within
-/// `[at, top]` and is aligned to `al`.
 pub(package) const fn slot_in_frame(off: u32, size: u32, al: u32, at: u32, top: u32) bool
     ensures |r| !r || al != 0 && (al & al - 1) == 0 && off >= at && (off & al - 1) == 0 && off as u64 + size as u64 <= top as u64
 {
     return al != 0 && (al & al - 1) == 0 && off >= at && (off & al - 1) == 0 && off as u64 + size as u64 <= top as u64;
 }
 
-// Whether any segment of value `u` in `sc.vseg_s[sc.vseg_at[u]..sc.vseg_at[u + 1]]` holds its
-// register in layout position `q`.
 const fn vseg_holds(lv: &lv::Live, sc: &Scratch, u: usize, q: u32) bool {
     let a = sc.vseg_at[u] as usize;
     let z = sc.vseg_at[u + 1] as usize;
@@ -121,15 +113,14 @@ const fn vseg_holds(lv: &lv::Live, sc: &Scratch, u: usize, q: u32) bool {
     return false;
 }
 
-/// Convenience wrapper for unit tests: verify the register plan with a fresh `Scratch`.
 pub(package) fn verify_reg_plan(b: &Body, lv: &lv::Live, sets: lv::Sets) str<'static> {
     let mut sc = Scratch::new();
     return verify_reg_plan_with(b, lv, sets, &mut sc);
 }
 
-/// Verify the register segment plan produced by `Live::assign` on body `b` under register sets `sets`,
-/// reusing `sc` across bodies. Returns `""` when every structural, CSR, register-set, cross-block
-/// continuity, and half-position non-interference check passes, or the first violated invariant.
+/// Verify `lv`'s register segment plan on `b` under `sets`, reusing `sc`.
+/// Returns `""` when all structural, CSR, cross-block continuity, and half-position interference
+/// checks pass, or a static tag naming the first violated invariant.
 pub(package) fn verify_reg_plan_with(b: &Body, lv: &lv::Live, sets: lv::Sets, sc: &mut Scratch) str<'static> {
     let ns = lv.seg_x.len();
     if lv.seg_a.len() != ns || lv.seg_b.len() != ns || lv.seg_r.len() != ns || lv.seg_at.len() != ns {
@@ -179,8 +170,6 @@ pub(package) fn verify_reg_plan_with(b: &Body, lv: &lv::Live, sets: lv::Sets, sc
     fill(&mut sc.dup_at, np + 1, 0);
     let mut dup_total: u32 = 0;
 
-    // Pass 2: validate `sin`, `gpool`, `bmask`, O(1) duplicate-value check, and detect blocks where
-    // two or more segments share a physical register (`dup_mask[q]`).
     for q in 0..np {
         let s0 = lv.sin_at[q] as usize;
         let s1 = lv.sin_at[q + 1] as usize;
@@ -235,7 +224,7 @@ pub(package) fn verify_reg_plan_with(b: &Body, lv: &lv::Live, sets: lv::Sets, sc
     }
     sc.dup_at[np] = dup_total;
 
-    // Also include segmented values without a stack home (`!seg_mem[x]`) for cross-block continuity.
+    // Track values without a stack home (`!seg_mem`) for cross-block continuity checks.
     if np > 1 {
         for s in 0..ns {
             let x = lv.seg_x[s] as usize;
@@ -252,7 +241,6 @@ pub(package) fn verify_reg_plan_with(b: &Body, lv: &lv::Live, sets: lv::Sets, sc
         return "";
     }
 
-    // Build compact CSR of segments per tracked value (`vseg_at`/`vseg_s`).
     fill(&mut sc.vseg_at, n_need + 1, 0);
     for s in 0..ns {
         let x = lv.seg_x[s] as usize;
@@ -277,8 +265,6 @@ pub(package) fn verify_reg_plan_with(b: &Body, lv: &lv::Live, sets: lv::Sets, sc
         }
     }
 
-    // Build compact CSR of read blocks `(q, last_inst)` for tracked values in two linear scans over
-    // body instructions + edge arguments (no `n_need * np` dense table).
     fill(&mut sc.rd_at, n_need + 1, 0);
     fill(&mut sc.rd_seen, n_need, NONE);
     for q in 0..np {
@@ -374,8 +360,6 @@ pub(package) fn verify_reg_plan_with(b: &Body, lv: &lv::Live, sets: lv::Sets, sc
         sc.dup_cur.extend_copy(&sc.dup_at);
     }
 
-    // Per tracked value `u`: run sparse O(live blocks) stamp-based backward BFS, check cross-block
-    // continuity for `!seg_mem` values, and emit `(r, lo, hi)` entries for any shared-register blocks.
     let ni = b.insts.len() as u32;
     let nv = ni + b.params.len() as u32;
     for u in 0..n_need {
@@ -418,8 +402,7 @@ pub(package) fn verify_reg_plan_with(b: &Body, lv: &lv::Live, sets: lv::Sets, sc
             }
         }
 
-        // Cross-block continuity: if `x` has no stack home (`!seg_mem`), every block `q` where `x`
-        // is live-in and reached from a predecessor holding `x` must also hold `x` in a segment.
+        // A value with no stack home live-in from a held predecessor must also hold a segment here.
         if !lv.seg_mem[x as usize] && sc.work.len() != 0 {
             for wi in 0..sc.work.len() {
                 let q = sc.work[wi];
@@ -437,7 +420,6 @@ pub(package) fn verify_reg_plan_with(b: &Body, lv: &lv::Live, sets: lv::Sets, sc
             }
         }
 
-        // Emit exact `(r, lo, hi)` only for blocks `q` where `x`'s register is shared by >= 2 segments.
         if dup_total != 0 {
             let va = sc.vseg_at[u] as usize;
             let vz = sc.vseg_at[u + 1] as usize;
@@ -483,7 +465,6 @@ pub(package) fn verify_reg_plan_with(b: &Body, lv: &lv::Live, sets: lv::Sets, sc
         }
     }
 
-    // Check pairwise half-position non-interference ONLY in blocks with shared registers.
     if dup_total != 0 {
         for q in 0..np {
             let d0 = sc.dup_at[q] as usize;
@@ -506,14 +487,13 @@ pub(package) fn verify_reg_plan_with(b: &Body, lv: &lv::Live, sets: lv::Sets, sc
     return "";
 }
 
-/// Convenience wrapper for unit tests: verify stack-slot layout with a fresh `Scratch`.
 pub(package) fn verify_slot_layout(b: &Body, lv: &lv::Live, at: u32, top: u32, off: &Vector<u32>) str<'static> {
     let mut sc = Scratch::new();
     return verify_slot_layout_with(b, lv, at, top, off, &mut sc);
 }
 
-/// Verify stack-slot alignment, frame bounds, and pairwise non-overlap for the offsets `off`
-/// produced by `Live::place_slots` (both single-block and multi-block coloring paths), reusing `sc`.
+/// Verify stack-slot alignment, `[at, top]` bounds, and pairwise non-overlap for `off` (both
+/// single-block and multi-block coloring paths), reusing `sc`. Returns `""` or the first violation tag.
 pub(package) fn verify_slot_layout_with(b: &Body, lv: &lv::Live, at: u32, top: u32, off: &Vector<u32>, sc: &mut Scratch) str<
     'static
 > {
@@ -539,7 +519,6 @@ pub(package) fn verify_slot_layout_with(b: &Body, lv: &lv::Live, at: u32, top: u
     }
     let sp = &lv.spans;
     if sp.multi_colored {
-        // Independently validate the multi-block dataflow fixpoint (`born`, `need`) over reachable blocks.
         let nb = b.blocks.len();
         let m = sp.c_slot.len();
         let wcnt = (m + 63) / 64;
@@ -663,7 +642,6 @@ pub(package) fn verify_slot_layout_with(b: &Body, lv: &lv::Live, at: u32, top: u
         return "";
     }
 
-    // Single-block coloring path.
     for a in 0..ns {
         if lv.slot_al[a] == 0 {
             continue;
@@ -693,48 +671,38 @@ pub(package) fn verify_slot_layout_with(b: &Body, lv: &lv::Live, at: u32, top: u
     return "";
 }
 
-// --- Verification proofs for interval, byte-range, alignment, and register non-interference ---
-
-// Disjoint inclusive half-instruction intervals share no program half-point `p`.
 lemma half_interval_non_interference(lo1: u32, hi1: u32, lo2: u32, hi2: u32, p: u32)
     requires lo1 <= hi1 && lo2 <= hi2
     requires !half_intervals_overlap(lo1, hi1, lo2, hi2)
     ensures !(lo1 <= p && p <= hi1 && lo2 <= p && p <= hi2)
 {}
 
-// Half-interval overlap is symmetric and reflexive.
 lemma half_interval_sym_refl(lo1: u32, hi1: u32, lo2: u32, hi2: u32)
     requires lo1 <= hi1 && lo2 <= hi2
     ensures half_intervals_overlap(lo1, hi1, lo1, hi1)
     ensures half_intervals_overlap(lo1, hi1, lo2, hi2) == half_intervals_overlap(lo2, hi2, lo1, hi1)
 {}
 
-// Disjoint stack byte ranges share no stack byte address `x`.
 lemma byte_range_non_overlap(o1: u32, s1: u32, o2: u32, s2: u32, x: u64)
     requires !byte_ranges_overlap(o1, s1, o2, s2)
     ensures !(o1 as u64 <= x && x < o1 as u64 + s1 as u64 && o2 as u64 <= x && x < o2 as u64 + s2 as u64)
 {}
 
-// Byte-range overlap is symmetric and reflexive for non-empty slots.
 lemma byte_range_sym_refl(o1: u32, s1: u32, o2: u32, s2: u32)
     ensures byte_ranges_overlap(o1, s1, o2, s2) == byte_ranges_overlap(o2, s2, o1, s1)
     ensures s1 == 0 || byte_ranges_overlap(o1, s1, o1, s1)
 {}
 
-// Power-of-two mask alignment implies exact shift-aligned offset (`(off >> k) << k == off`).
 lemma slot_alignment_pow2(off: u32, k: u32)
     requires k < 31 && (off & (1u32 << k) - 1) == 0
     ensures off >> k << k == off
 {}
 
-// Distinct physical register numbers below 64 occupy disjoint bits in `u64` masks (`bmask`, `sets`).
 lemma reg_mask_disjoint(r1: u8, r2: u8)
     requires r1 < 64 && r2 < 64 && r1 != r2
     ensures (1u64 << r1 as u64 & 1u64 << r2 as u64) == 0
 {}
 
-// Multi-block slot liveness dataflow soundness: a slot live at both entry and exit (`live_in && live_out`)
-// spans the whole block `[0, u32::MAX]`, which overlaps every valid in-block span `[lo, hi]`.
 lemma live_through_overlaps_any_span(lo: u32, hi: u32)
     requires lo <= hi
     ensures half_intervals_overlap(0, u32::MAX, lo, hi)

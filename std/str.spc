@@ -1,13 +1,7 @@
-// The `str` module: the borrowed UTF-8 view that is the type of every string literal. This module is
-// auto-imported as the prelude, so `str` is in scope unqualified everywhere.
-//
-// `str` is a non-owning (ptr, len) view: it never allocates, resizes, or mutates the bytes it points
-// at, so its whole API returns either sub-views (`str`) or scalar values. Owning/mutating operations
-// live on `String`. The `(ptr, len)` fields are PRIVATE: read them through the `.ptr()` / `.len()`
-// accessors, and build a view from raw parts with `str::from_raw(ptr, len)` (the only way to make one).
-//
-// Borrowed iterators (`bytes`, `chars`, `split`, `lines`) live at the bottom of this module as small
-// cursor structs implementing `Iterator`, so `for b in s.bytes() { .. }` works.
+// Borrowed immutable string view (`str`), UTF-8 specification lemmas, iterators, and numeric parsers.
+// A `str` is a non-owning `(ptr, len)` byte slice; literals and `String::as_str` uphold UTF-8,
+// while `str::from_raw` and byte-indexed slicing rely on the caller to maintain UTF-8 boundaries.
+// All indexing, slicing, and search operations use byte offsets.
 
 import std::spec::seq as *;
 
@@ -15,13 +9,27 @@ extern "C" {
     fn memcmp(a: *const void, b: *const void, n: usize) i32;
 }
 
-/// A borrowed view over UTF-8 bytes: the type of a string literal. Non-owning: the bytes outlive it.
+/// Borrowed immutable view of a contiguous UTF-8 byte sequence.
+///
+/// Carries a pointer and byte length without owning the backing storage. Byte-indexed
+/// operations require valid bounds and expect callers to slice on UTF-8 character boundaries.
+///
+/// Examples:
+///
+/// ```superc
+/// let s: str = "  hello, world  ".trim();
+/// assert(s.starts_with("hello"));
+/// assert(s.contains("world"));
+/// assert(s.len() == 12);
+/// let n = "42".parse_i64().unwrap();
+/// assert(n == 42);
+/// ```
 pub struct str<'a> {
-    ptr: *const u8, // start of the bytes
-    len: usize, // number of bytes
+    ptr: *const u8,
+    len: usize,
 }
 
-/// Length (1..=4) of the well-formed RFC 3629 UTF-8 sequence starting at `b[i]`, or 0 if ill-formed.
+/// Returns the valid UTF-8 sequence length (`1..=4`) starting at byte `i` of `b`, or `0` if invalid.
 pub spec fn utf8_seq_len(b: Seq<u8>, i: int) int
     requires 0 <= i && i < b.len()
 {
@@ -65,7 +73,7 @@ pub spec fn utf8_seq_len(b: Seq<u8>, i: int) int
     };
 }
 
-/// True when the suffix `b[i..]` is a sequence of well-formed RFC 3629 UTF-8 scalar encodings.
+/// Holds when the suffix `b[i..]` is valid UTF-8.
 pub spec fn utf8_valid_from(b: Seq<u8>, i: int) bool
     requires 0 <= i && i <= b.len()
     decreases b.len() - i
@@ -160,12 +168,12 @@ lemma utf8_step_4(b0: u8, b1: u8, b2: u8, b3: u8, lo: u8, hi: u8)
     })
 {}
 
-/// True when `i` is a UTF-8 character boundary in `b` (the end or a non-continuation byte).
+/// Holds when `i` is a valid UTF-8 code-point boundary in `b` (including `0` and `b.len()`).
 pub spec fn is_utf8_boundary(b: Seq<u8>, i: int) bool {
     return 0 <= i && i <= b.len() && (i == b.len() || (b[i] & 0xC0) != 0x80);
 }
 
-/// A well-formed UTF-8 sequence depends only on its own bytes.
+/// Proves two byte sequences with matching slices at `ia` and `ib` have the same UTF-8 sequence length.
 pub lemma utf8_seq_len_same(a: Seq<u8>, b: Seq<u8>, ia: int, ib: int)
     requires 0 <= ia && ia < a.len() && 0 <= ib && ib < b.len()
     requires utf8_seq_len(a, ia) > 0 && ia + utf8_seq_len(a, ia) <= a.len() && ib + utf8_seq_len(a, ia) <= b.len()
@@ -187,7 +195,7 @@ pub lemma utf8_seq_len_same(a: Seq<u8>, b: Seq<u8>, ia: int, ib: int)
     }
 }
 
-/// The lead byte of a valid sequence is not a continuation byte; every trailing byte is.
+/// Proves every interior byte of a valid multi-byte UTF-8 sequence is a continuation byte (`0x80..=0xBF`).
 pub lemma utf8_seq_len_cont(b: Seq<u8>, i: int, k: int)
     requires 0 <= i && i < b.len() && utf8_seq_len(b, i) > 0
     ensures utf8_seq_len(b, i) <= 4 && (b[i] & 0xC0) != 0x80
@@ -220,7 +228,7 @@ pub lemma utf8_seq_len_cont(b: Seq<u8>, i: int, k: int)
     }
 }
 
-/// Equal suffixes share UTF-8 validity.
+/// Transfers `utf8_valid_from` between two byte sequences whose suffixes from `ia` and `ib` are equal.
 pub lemma utf8_valid_shift(a: Seq<u8>, b: Seq<u8>, ia: int, ib: int)
     requires 0 <= ia && ia <= a.len() && 0 <= ib && ib <= b.len()
     requires a.skip(ia) == b.skip(ib) && utf8_valid_from(a, ia)
@@ -258,7 +266,7 @@ lemma utf8_valid_concat_from(a: Seq<u8>, b: Seq<u8>, i: int)
     }
 }
 
-/// Concatenating two valid UTF-8 sequences yields valid UTF-8.
+/// Proves concatenating two valid UTF-8 byte sequences produces valid UTF-8.
 pub lemma utf8_valid_concat(a: Seq<u8>, b: Seq<u8>)
     requires utf8_valid_from(a, 0) && utf8_valid_from(b, 0)
     ensures utf8_valid_from(a.concat(b), 0)
@@ -266,7 +274,7 @@ pub lemma utf8_valid_concat(a: Seq<u8>, b: Seq<u8>)
     utf8_valid_concat_from(a, b, 0);
 }
 
-/// Splitting a valid UTF-8 sequence at any character boundary preserves validity on both sides.
+/// Proves splitting valid UTF-8 at a non-continuation boundary preserves validity on both halves.
 pub lemma utf8_valid_split_at(b: Seq<u8>, i: int, j: int)
     requires 0 <= i && i <= j && j <= b.len() && utf8_valid_from(b, i)
     requires j == b.len() || (b[j] & 0xC0) != 0x80
@@ -311,7 +319,7 @@ lemma utf8_valid_match_step(b: Seq<u8>, pat: Seq<u8>, i: int, k: int)
     }
 }
 
-/// Self-synchronization: any match of a non-empty valid UTF-8 pattern in valid UTF-8 starts and ends on boundaries.
+/// Proves the byte immediately following a valid UTF-8 pattern match inside valid UTF-8 is a valid boundary.
 pub lemma utf8_valid_match_end(b: Seq<u8>, pat: Seq<u8>, i: int)
     requires 0 <= i && pat.len() > 0 && i + pat.len() <= b.len()
     requires utf8_valid_from(b, 0) && utf8_valid_from(pat, 0)
@@ -331,7 +339,7 @@ pub lemma utf8_valid_match_end(b: Seq<u8>, pat: Seq<u8>, i: int)
     utf8_valid_shift(b, b.skip(i + pat.len()), i + pat.len(), 0);
 }
 
-/// Appending an ASCII byte preserves UTF-8 validity.
+/// Proves appending an ASCII byte (`< 0x80`) preserves UTF-8 validity.
 pub lemma utf8_valid_push_ascii(b: Seq<u8>, c: u8)
     requires utf8_valid_from(b, 0) && c < 0x80
     ensures utf8_valid_from(b.push(c), 0)
@@ -343,7 +351,7 @@ pub lemma utf8_valid_push_ascii(b: Seq<u8>, c: u8)
     utf8_valid_concat(b, one);
 }
 
-/// Replacing an ASCII byte with another ASCII byte preserves UTF-8 validity.
+/// Proves replacing an ASCII byte with another ASCII byte preserves UTF-8 validity.
 pub lemma utf8_valid_update_ascii(b: Seq<u8>, idx: int, c: u8)
     requires utf8_valid_from(b, 0) && 0 <= idx && idx < b.len() && b[idx] < 0x80 && c < 0x80
     ensures utf8_valid_from(b.update(idx, c), 0)
@@ -359,7 +367,7 @@ pub lemma utf8_valid_update_ascii(b: Seq<u8>, idx: int, c: u8)
     assert b.update(idx, c) == b.take(idx).push(c).concat(b.skip(idx + 1)) by {};
 }
 
-/// The UTF-8 encoding of any Unicode scalar value is valid UTF-8.
+/// Proves UTF-8 encoding any Unicode scalar value produces a valid UTF-8 sequence.
 pub lemma utf8_valid_char(ch: u32)
     requires ch <= 0x10FFFF && (ch < 0xD800 || ch > 0xDFFF)
     ensures utf8_valid_from(utf8(ch), 0)
@@ -396,16 +404,16 @@ pub lemma utf8_valid_char(ch: u32)
 }
 
 extend str {
-    /// Construct a view over `len` bytes at `ptr`. The building block for the rest of std and for callers
-    /// bridging from a raw C buffer: the fields are private, so this is the only way to make a `str`.
-    /// Unsafe: the caller promises `len` readable bytes at `ptr` for `'a`, which nothing writes meanwhile.
+    /// Constructs a `str` from a raw byte pointer and byte length.
+    ///
+    /// Safety: `ptr` must be readable for `len` bytes for the returned lifetime `'a`.
     pub unsafe const fn from_raw<'a>(ptr: *const u8, len: usize) str<'a> {
         return str { ptr: ptr, len: len };
     }
 
-    /// View a NUL-terminated C string as a `str` (length found by scanning to the NUL). Zero-copy:
-    /// the returned view borrows `s`. The bridge for callers holding a raw `*const char`. Unsafe: the
-    /// caller promises a NUL-terminated string at `s` for `'a`, which nothing writes meanwhile.
+    /// Constructs a `str` from a NUL-terminated C string by scanning to the first `0` byte.
+    ///
+    /// Safety: `s` must point to a readable NUL-terminated byte sequence valid for `'a`.
     pub unsafe const fn from_cstr<'a>(s: *const char) str<'a> {
         let mut n: usize = 0;
         while s[n] != 0 as char {
@@ -414,8 +422,7 @@ extend str {
         return str::from_raw(s as *const u8, n);
     }
 
-    /// View the text of a C string buffer: the bytes of `buf` up to its first NUL, or all of them when
-    /// it holds none. The safe form of `from_cstr` for a buffer the program owns.
+    /// Constructs a `str` from the prefix of `buf` before the first NUL byte, or all of `buf` if none.
     pub const fn from_cbuf<'a>(buf: Slice<'a, char>) str<'a> {
         let mut n: usize = 0;
         while n < buf.len && buf[n] != 0 as char {
@@ -424,22 +431,22 @@ extend str {
         return unsafe str::from_raw(buf.ptr as *const u8, n);
     }
 
-    // --- length & raw access -------------------------------------------------------------------.
-
-    /// True when the view has no bytes.
+    /// Returns `true` if `self` has zero bytes.
     pub const fn is_empty(self: &str) bool
         ensures |r| r == (self.len() == 0)
     {
         return self.len == 0;
     }
 
-    /// A read-only pointer to the first byte (the view's backing storage; not NUL-terminated).
+    /// Returns a raw pointer to the first byte of `self`.
     @always_inline
     pub const fn ptr(self: &str) *const u8 {
         return self.ptr;
     }
 
-    /// The byte at `index`. Panics unless `index < len`.
+    /// Returns the byte at `index`.
+    ///
+    /// Panics: if `index >= self.len()`.
     pub const fn byte_at(self: &str, index: usize) u8
         panics if index >= self.len
         ensures |r| r == self.view()[index as int]
@@ -452,8 +459,9 @@ extend str {
         return bytes[index];
     }
 
-    /// The sub-view of bytes [start, end): allocation-free, it borrows `self`'s bytes. Panics unless
-    /// `start <= end <= len`; the caller keeps `start`/`end` on UTF-8 boundaries.
+    /// Returns the sub-view covering bytes `[start, end)`.
+    ///
+    /// Panics: if `start > end` or `end > self.len()`.
     pub const fn slice<'a>(self: &str<'a>, start: usize, end: usize) str<'a>
         panics if start > end || end > self.len()
         ensures |r| r.len() == end - start && r.view() == self.view().subrange(start as int, end as int)
@@ -464,9 +472,7 @@ extend str {
         return str { ptr: unsafe (self.ptr + start), len: end - start };
     }
 
-    // --- search --------------------------------------------------------------------------------.
-
-    /// True when the bytes begin with `prefix`.
+    /// Returns `true` if `self` begins with the bytes of `prefix`.
     pub const fn starts_with(self: &str, prefix: str) bool
         ensures |r| !r || prefix.len() <= self.len()
     {
@@ -479,7 +485,7 @@ extend str {
         return unsafe memcmp(self.ptr, prefix.ptr, prefix.len) == 0;
     }
 
-    /// True when the bytes end with `suffix`.
+    /// Returns `true` if `self` ends with the bytes of `suffix`.
     pub const fn ends_with(self: &str, suffix: str) bool
         ensures |r| !r || suffix.len() <= self.len()
     {
@@ -492,7 +498,7 @@ extend str {
         return unsafe memcmp(self.ptr + (self.len - suffix.len), suffix.ptr, suffix.len) == 0;
     }
 
-    /// First index of byte `byte`, or -1 if absent.
+    /// Returns the byte index of the first occurrence of `byte`, or `-1` if absent.
     pub const fn find_byte(self: &str, byte: u8) isize
         ensures |r| r < 0 || r as usize < self.len()
         ensures |r| r >= 0 ==> self.view()[r as int] == byte
@@ -508,8 +514,9 @@ extend str {
         return -1;
     }
 
-    /// First byte index where `needle` occurs, or -1 if absent (naive O(n*m) window scan; a byte search,
-    /// which vectorizes, for a one-byte needle).
+    /// Returns the starting byte index of the first occurrence of `needle`, or `-1` if absent.
+    ///
+    /// Returns `0` when `needle` is empty.
     pub const fn find(self: &str, needle: str) isize
         ensures |r| r < 0 || r as usize + needle.len() <= self.len()
         ensures |r| r >= 0 ==> self.view().subrange(r as int, r as int + needle.view().len()) == needle.view()
@@ -540,16 +547,14 @@ extend str {
         return -1;
     }
 
-    /// True when `needle` occurs as a substring.
+    /// Returns `true` if `needle` occurs anywhere inside `self`.
     pub const fn contains(self: &str, needle: str) bool
         ensures |r| !r || needle.len() <= self.len()
     {
         return self.find(needle) >= 0;
     }
 
-    // --- trim (returns sub-views; no allocation) -----------------------------------------------.
-
-    /// The view with leading ASCII whitespace (space, tab, newline, carriage return) removed.
+    /// Returns a sub-view with leading ASCII whitespace (` `, `\t`, `\r`, `\n`) removed.
     pub const fn trim_start<'a>(self: &str<'a>) str<'a>
         ensures |r| r.len() <= self.len()
         ensures |r| utf8_valid_from(self.view(), 0) ==> utf8_valid_from(r.view(), 0)
@@ -578,7 +583,7 @@ extend str {
         return r;
     }
 
-    /// The view with trailing ASCII whitespace removed.
+    /// Returns a sub-view with trailing ASCII whitespace (` `, `\t`, `\r`, `\n`) removed.
     pub const fn trim_end<'a>(self: &str<'a>) str<'a>
         ensures |r| r.len() <= self.len()
         ensures |r| utf8_valid_from(self.view(), 0) ==> utf8_valid_from(r.view(), 0)
@@ -609,7 +614,7 @@ extend str {
         return r;
     }
 
-    /// The view with ASCII whitespace removed from both ends.
+    /// Returns a sub-view with leading and trailing ASCII whitespace removed.
     pub const fn trim<'a>(self: &str<'a>) str<'a>
         ensures |r| r.len() <= self.len()
         ensures |r| utf8_valid_from(self.view(), 0) ==> utf8_valid_from(r.view(), 0)
@@ -618,10 +623,7 @@ extend str {
         return t.trim_end();
     }
 
-    // --- UTF-8 queries -------------------------------------------------------------------------.
-
-    /// Number of UTF-8 scalar values: every byte that is not a 0b10xxxxxx continuation starts one.
-    /// (Assumes valid UTF-8; pair with `is_valid_utf8` if the source is untrusted.)
+    /// Returns the number of UTF-8 code points in `self` by counting non-continuation bytes.
     pub const fn char_count(self: &str) usize
         ensures |r| r <= self.len()
     {
@@ -636,8 +638,7 @@ extend str {
         return count;
     }
 
-    /// True if the bytes are well-formed UTF-8 (Unicode Table 3-7): no overlong encoding, no
-    /// surrogate scalar (U+D800..U+DFFF), no scalar above U+10FFFF, and no truncated sequence.
+    /// Returns `true` if `self` is well-formed UTF-8 (rejecting overlong forms and surrogates).
     pub const fn is_valid_utf8(self: &str) bool
         ensures |r| r == utf8_valid_from(self.view(), 0)
         panics if false
@@ -657,8 +658,6 @@ extend str {
                 i += 1;
                 continue;
             }
-            // The second byte's range carries the overlong, surrogate and U+10FFFF limits; every
-            // later byte is a plain 0x80..=0xBF continuation.
             let mut n: usize = 0;
             let mut lo: u8 = 0x80;
             let mut hi: u8 = 0xBF;
@@ -679,7 +678,6 @@ extend str {
                     hi = 0x8F;
                 }
             } else {
-                // A continuation byte as a leader, C0/C1 (always overlong), or F5..FF.
                 utf8_step_bad(bytes.view(), i as int);
                 return false;
             }
@@ -718,7 +716,7 @@ extend str {
         return true;
     }
 
-    /// Allocate an owning String holding a copy of this view's bytes.
+    /// Allocates an owned [`String`] containing a copy of `self`.
     pub fn to_string(self: &str) String {
         let mut out = String::with_capacity(self.len);
         out.push_str(*self);
@@ -726,14 +724,10 @@ extend str {
     }
 }
 
-// A view of bytes nothing writes while it lives (`from_raw`'s contract): another thread may read them.
 unsafe extend str as Send {}
 unsafe extend str as Sync {}
 
-// Standard-interface conformances. `eq`/`cmp` take `other: &str` (the `&Self` convention), so `str` works
-// behind `T: Eq`/`T: Ord` bounds and the `==`/`<` operators dispatch to it.
 extend str as Eq {
-    /// The same bytes.
     spec fn equiv(self: &str, other: &str) bool {
         return self.view() == other.view();
     }
@@ -756,15 +750,12 @@ extend str as Eq {
     lemma equiv_trans(a: &str, b: &str, c: &str) {}
 }
 
-/// The lexicographic order of byte sequences (`seq_less` of `u8`): the sign of a `memcmp` of them, which the
-/// prover's model of `memcmp` gives.
+/// Holds when byte sequence `a` is lexicographically strictly less than `b`.
 pub spec fn bytes_less(a: Seq<u8>, b: Seq<u8>) bool {
     return seq_less(a, b);
 }
 
-/// Byte sequences `a` and `b` whose first `n` bytes, `n` at most both lengths, decide where they differ:
-/// their order is those bytes' (`bytes_less`), and where those are the same, the shorter is less and
-/// equal lengths are the same sequence.
+/// Proves that when two byte sequences share all `min(a.len(), b.len())` bytes, the shorter one is strictly less.
 pub lemma bytes_prefix(a: Seq<u8>, b: Seq<u8>, n: int)
     requires 0 <= n && n <= a.len() && n <= b.len() && (n == a.len() || n == b.len())
     ensures a.subrange(0, n) != b.subrange(0, n) ==> seq_less(a, b) == bytes_less(a.subrange(0, n), b.subrange(0, n))
@@ -791,13 +782,10 @@ pub lemma bytes_prefix(a: Seq<u8>, b: Seq<u8>, n: int)
 }
 
 extend str as Ord {
-    /// The bytes' lexicographic order (`seq_less`).
     spec fn less(self: &str, other: &str) bool {
         return seq_less(self.view(), other.view());
     }
 
-    /// Lexicographic byte comparison: <0 if self < other, 0 if equal, >0 if self > other. Shorter strings
-    /// sort before longer ones sharing their prefix.
     pub const fn cmp(self: &str, other: &str) i32 {
         let mut n = self.len;
         if other.len < n {
@@ -847,8 +835,6 @@ extend str as Hash {
 
     lemma hash_equiv(a: &str, b: &str) {}
 
-    /// The bytes, then a 0xFF terminator that no UTF-8 text contains, so the boundary between two
-    /// strings of a key is part of what the hasher sees.
     pub fn hash_into<H: Hasher>(self: &str, h: &mut H) {
         ghost let h0 = &old(*h);
         let b = unsafe Slice::<u8> { ptr: self.ptr, len: self.len };
@@ -863,18 +849,12 @@ extend str as Hash {
 unsafe extend str as Zeroable {}
 
 extend str as Default {
-    /// The empty view (a null, zero-length `str`).
     pub const fn default() str<'static> {
         return str { ptr: null, len: 0 };
     }
 }
 
-// Index conformance: `s[i]` borrows the byte at `i`; `s[lo..hi]`; any range form, `..=` including the
-// end byte, an open end meaning `len()`: is the sub-view `slice(lo, hi)`. Byte-addressed: bounds past
-// `len` panic, and the caller keeps them on UTF-8 boundaries, exactly like `byte_at`/`slice`.
-// No IndexMut: a `str` is a read-only view. The byte and the sub-view borrow what the view borrows.
 extend str as Len {
-    /// Number of bytes in the view. `s.len()` is the accessor for the private `len` field.
     @always_inline
     pub const fn len(self: &str) usize {
         return self.len;
@@ -904,75 +884,73 @@ extend str as Index<u8, str> {
     }
 }
 
-// --- iterators -----------------------------------------------------------------------------------
-// Borrowing cursors over a `str`. Each holds a copy of the (ptr, len) view, so the borrowed bytes must
-// outlive the iterator (the same borrowing contract as `Vector::iter`). Bind the source first: iterating a
-// TEMPORARY (`for c in make_string().chars() { .. }`) reads freed memory once the temporary is dropped at
-// the end of the construction expression: bind it to a `let` whose scope covers the loop. They live in
-// this module (alongside `str`), so no prelude header cycle arises.
-
-/// Iterator over the bytes of a `str`.
+/// Borrowing iterator yielding each byte (`u8`) of a [`str`].
 pub struct Bytes<'a> {
+    /// Borrowed string view.
     pub s: str<'a>,
+    /// Byte index of the next byte to yield.
     pub i: usize,
 }
-/// Iterator over the Unicode scalars of a `str` (assumes valid UTF-8).
+/// Borrowing iterator decoding UTF-8 scalar values (`u32`) from a [`str`].
+///
+/// Malformed byte sequences yield U+FFFD (`0xFFFD`) and advance one byte.
 pub struct Chars<'a> {
+    /// Borrowed string view.
     pub s: str<'a>,
+    /// Byte index of the next code point to decode.
     pub i: usize,
 }
-/// Iterator over the pieces of a `str` between occurrences of a separator; an empty input yields one
-/// empty piece.
+/// Borrowing iterator yielding sub-views separated by `sep`.
+///
+/// Yields a single whole-string item if `sep` is empty, and preserves trailing empty segments.
 pub struct Split<'a> {
+    /// Borrowed string view being split.
     pub s: str<'a>,
+    /// Byte offset of the next segment (`s.len() + 1` once exhausted).
     pub i: usize,
+    /// Separator pattern.
     pub sep: str<'a>,
 }
-/// Iterator over the lines of a `str` without their terminators (`\n` or `\r\n`).
+/// Borrowing iterator yielding lines delimited by `\n` or `\r\n` without line endings.
 pub struct Lines<'a> {
+    /// Borrowed string view being split into lines.
     pub s: str<'a>,
+    /// Byte offset of the next line.
     pub i: usize,
 }
 
 extend str {
-    /// Iterate the raw bytes (`u8`).
+    /// Returns an iterator over the raw bytes of `self`.
     pub const fn bytes<'a>(self: &str<'a>) Bytes<'a>
         ensures |r| r.s.view() == self.view() && r.i == 0
     {
         return Bytes { s: self.slice(0, self.len), i: 0 };
     }
 
-    /// Iterate Unicode scalar values (`u32` code points), decoding UTF-8. Assumes valid UTF-8; a
-    /// malformed leading byte yields U+FFFD and advances one byte.
+    /// Returns an iterator decoding the UTF-8 scalar values of `self`.
     pub const fn chars<'a>(self: &str<'a>) Chars<'a>
         ensures |r| r.s.view() == self.view() && r.i == 0
     {
         return Chars { s: self.slice(0, self.len), i: 0 };
     }
 
-    /// Iterate the sub-views separated by `sep`. An empty `sep` yields the whole view once; adjacent or
-    /// edge separators produce empty views.
+    /// Returns an iterator over sub-views of `self` separated by `sep`.
     pub const fn split<'a>(self: &str<'a>, sep: str<'a>) Split<'a>
         ensures |r| r.s.view() == self.view() && r.i == 0 && r.sep.view() == sep.view()
     {
         return Split { s: self.slice(0, self.len), i: 0, sep: sep };
     }
 
-    /// Iterate lines split on '\n', dropping a trailing '\r' (so "\r\n" works). A final newline does not
-    /// yield a trailing empty line.
+    /// Returns an iterator over the lines of `self`, stripping trailing `\n` and `\r\n`.
     pub const fn lines<'a>(self: &str<'a>) Lines<'a>
         ensures |r| r.s.view() == self.view() && r.i == 0
     {
         return Lines { s: self.slice(0, self.len), i: 0 };
     }
 
-    // --- string -> number parsing ----------------------------------------------------------------
-    // Whole-string parses: the entire view must be `[+|-]digits` (no surrounding whitespace; trim
-    // first). Radix forms accept 2..=36 with case-insensitive digits. Empty input, a stray sign,
-    // an invalid digit, or overflow all yield `None`.
-
-    /// Parse an unsigned integer in `radix` (2..=36) with an optional leading `+`; None on an empty string,
-    /// a bad digit, or overflow.
+    /// Parses the entire string as an unsigned 64-bit integer in `radix` (`2..=36`).
+    ///
+    /// Accepts an optional leading `+` and case-insensitive digits; rejects whitespace, invalid digits, or overflow with `None`.
     pub const fn parse_u64_radix(self: &str, radix: u32) Option<u64> {
         let mut start: usize = 0;
         if self.len > 0 && self.byte_at(0) == b'+' {
@@ -981,8 +959,9 @@ extend str {
         return __str_digits_u64(self, radix, start);
     }
 
-    /// Parse a signed integer in `radix` (2..=36) with an optional sign; None on an empty string, a bad
-    /// digit, or overflow.
+    /// Parses the entire string as a signed 64-bit integer in `radix` (`2..=36`).
+    ///
+    /// Accepts an optional `+` or `-` and case-insensitive digits; returns `None` on invalid input or overflow.
     pub const fn parse_i64_radix(self: &str, radix: u32) Option<i64> {
         if self.len == 0 {
             return None;
@@ -995,7 +974,6 @@ extend str {
         }
         return switch __str_digits_u64(self, radix, start) {
             Some(v) => switch neg {
-                // |i64::MIN| = 2^63 is spellable only with the sign; a wrapping negate avoids overflow.
                 true => switch v <= 0x8000_0000_0000_0000u64 {
                     true => Some(v.wrapping_neg() as i64),
                     false => None,
@@ -1009,15 +987,15 @@ extend str {
         };
     }
 
-    /// `parse_u64_radix(10)`.
+    /// Parses the entire string as a base-10 `u64`, or returns `None` on invalid input or overflow.
     pub const fn parse_u64(self: &str) Option<u64> {
         return self.parse_u64_radix(10);
     }
-    /// `parse_i64_radix(10)`.
+    /// Parses the entire string as a base-10 `i64`, or returns `None` on invalid input or overflow.
     pub const fn parse_i64(self: &str) Option<i64> {
         return self.parse_i64_radix(10);
     }
-    /// Decimal parse into usize; None on overflow for the target width.
+    /// Parses the entire string as a base-10 `usize`, or returns `None` on invalid input or overflow.
     pub const fn parse_usize(self: &str) Option<usize> {
         return switch self.parse_u64() {
             Some(v) => switch v <= usize::MAX as u64 {
@@ -1027,7 +1005,7 @@ extend str {
             None => Option::<usize>::None,
         };
     }
-    /// Decimal parse into isize; None on overflow for the target width.
+    /// Parses the entire string as a base-10 `isize`, or returns `None` on invalid input or overflow.
     pub const fn parse_isize(self: &str) Option<isize> {
         return switch self.parse_i64() {
             Some(v) => switch v >= isize::MIN as i64 && v <= isize::MAX as i64 {
@@ -1037,7 +1015,7 @@ extend str {
             None => Option::<isize>::None,
         };
     }
-    /// Decimal parse; None when the value does not fit.
+    /// Parses the entire string as a base-10 `u32`, or returns `None` on invalid input or overflow.
     pub const fn parse_u32(self: &str) Option<u32> {
         return switch self.parse_u64() {
             Some(v) => switch v <= 0xFFFF_FFFFu64 {
@@ -1047,7 +1025,7 @@ extend str {
             None => Option::<u32>::None,
         };
     }
-    /// Decimal parse; None when the value does not fit.
+    /// Parses the entire string as a base-10 `u16`, or returns `None` on invalid input or overflow.
     pub const fn parse_u16(self: &str) Option<u16> {
         return switch self.parse_u64() {
             Some(v) => switch v <= 65535 {
@@ -1057,7 +1035,7 @@ extend str {
             None => Option::<u16>::None,
         };
     }
-    /// Decimal parse; None when the value does not fit.
+    /// Parses the entire string as a base-10 `u8`, or returns `None` on invalid input or overflow.
     pub const fn parse_u8(self: &str) Option<u8> {
         return switch self.parse_u64() {
             Some(v) => switch v <= 255 {
@@ -1067,7 +1045,7 @@ extend str {
             None => Option::<u8>::None,
         };
     }
-    /// Decimal parse; None when the value does not fit.
+    /// Parses the entire string as a base-10 `i32`, or returns `None` on invalid input or overflow.
     pub const fn parse_i32(self: &str) Option<i32> {
         return switch self.parse_i64() {
             Some(v) => switch v >= -2_147_483_648 && v <= 2_147_483_647 {
@@ -1077,7 +1055,7 @@ extend str {
             None => Option::<i32>::None,
         };
     }
-    /// Decimal parse; None when the value does not fit.
+    /// Parses the entire string as a base-10 `i16`, or returns `None` on invalid input or overflow.
     pub const fn parse_i16(self: &str) Option<i16> {
         return switch self.parse_i64() {
             Some(v) => switch v >= -32_768 && v <= 32_767 {
@@ -1087,7 +1065,7 @@ extend str {
             None => Option::<i16>::None,
         };
     }
-    /// Decimal parse; None when the value does not fit.
+    /// Parses the entire string as a base-10 `i8`, or returns `None` on invalid input or overflow.
     pub const fn parse_i8(self: &str) Option<i8> {
         return switch self.parse_i64() {
             Some(v) => switch v >= -128 && v <= 127 {
@@ -1098,10 +1076,9 @@ extend str {
         };
     }
 
-    /// Decimal float: `[+|-] digits [. digits] [(e|E) [+|-] digits]`, correctly rounded (to nearest,
-    /// ties to even), so it agrees with the C compiler's reading of the same literal. Up to 19
-    /// significant digits and a power of ten within 10^22 take one exact IEEE operation; anything else
-    /// takes exact decimal arithmetic (`DecDigits`).
+    /// Parses the entire string as a correctly rounded IEEE 754 `f64`.
+    ///
+    /// Accepts optional sign, decimal mantissa and exponent, `inf`/`infinity`, and `nan` (case-insensitive); returns `None` otherwise.
     pub const fn parse_f64(self: &str) Option<f64> {
         let mut dec = DecDigits { d: Array::<u8, 800>::new(), nd: 0, dp: 0, trunc: false };
         let mut neg = false;
@@ -1117,8 +1094,6 @@ extend str {
             }
             let e10 = dec.dp - dec.nd as i64;
             if mant <= 1u64 << 53 && e10 >= -22 && e10 <= 22 {
-                // Both operands are exact (every power of ten up to 10^22 is a double), so the one
-                // multiply or divide is the only rounding.
                 let mut p: f64 = 1.0;
                 let mut k: i64 = 0;
                 while k < e10 || k < 0 - e10 {
@@ -1142,8 +1117,9 @@ extend str {
         return Some(v);
     }
 
-    /// The f32 twin of `parse_f64`, rounded once from the decimal text (a detour through f64 would
-    /// round twice).
+    /// Parses the entire string as a correctly rounded IEEE 754 `f32`.
+    ///
+    /// Accepts optional sign, decimal mantissa and exponent, `inf`/`infinity`, and `nan` (case-insensitive); returns `None` otherwise.
     pub const fn parse_f32(self: &str) Option<f32> {
         let mut dec = DecDigits { d: Array::<u8, 800>::new(), nd: 0, dp: 0, trunc: false };
         let mut neg = false;
@@ -1159,7 +1135,6 @@ extend str {
             }
             let e10 = dec.dp - dec.nd as i64;
             if mant <= 1u64 << 24 && e10 >= -10 && e10 <= 10 {
-                // Every power of ten up to 10^10 is exact in f32.
                 let mut p: f32 = 1.0;
                 let mut k: i64 = 0;
                 while k < e10 || k < 0 - e10 {
@@ -1183,8 +1158,6 @@ extend str {
         return Some(v);
     }
 
-    // The float grammar of `parse_f64` read into `dec` (trailing zeros trimmed) and `neg`; false when the
-    // text does not match it.
     const fn parse_decimal(self: &str, dec: &mut DecDigits, neg: &mut bool) bool {
         let n = self.len;
         if n == 0 {
@@ -1210,7 +1183,6 @@ extend str {
             }
             any = true;
             if b == b'0' && dec.nd == 0 {
-                // A leading zero only moves the point after the dot.
                 if seen_dot {
                     dec.dp -= 1;
                 }
@@ -1277,25 +1249,19 @@ union StrF32Bits {
     pub f: f32,
 }
 
-// Digits kept exactly by the decimal slow path. 800 covers every digit that can decide the rounding of
-// an f64 (the longest exact binary fraction has 767 significant digits); digits past it only set `trunc`,
-// which still settles an apparent tie upward.
+// 800 digits cover the longest exact binary fraction in f64 (767 significant digits);
+// dropped nonzero digits past this limit set `trunc` so ties still round upward.
 const DEC_DIGITS: usize = 800;
 
-// For a decimal point at dp (value below 10^dp), a power of two that keeps the value at least 1/2 after
-// dividing by it (from Go's strconv, like the algorithm below).
 const DEC_POW2: [i64; 9] = [1, 3, 6, 9, 13, 16, 19, 23, 26];
 
-// Exact decimal arithmetic for correctly rounded float parsing: the simple decimal conversion algorithm
-// of Go's strconv. The value is 0.d[0]d[1]..d[nd-1] * 10^dp with digit values 0..=9 and no leading or
-// trailing zero digit; nd == 0 is zero. It is scaled by exact powers of two into [1/2, 1), then shifted
-// by the significand width, and the integer part is rounded to nearest even.
-// (Fields `pub` only so the parser methods on `str` reach them; the type itself is module-private.)
+// Exact decimal significand `0.d[0..nd] * 10^dp` for correctly rounded float parsing;
+// fields are `pub` only so `extend str` methods in this file can access them.
 struct DecDigits {
     pub d: Array<u8, 800>,
     pub nd: usize,
     pub dp: i64,
-    pub trunc: bool, // nonzero digits were dropped past DEC_DIGITS
+    pub trunc: bool,
 }
 
 extend DecDigits {
@@ -1308,12 +1274,10 @@ extend DecDigits {
         }
     }
 
-    // Divide by 2^k, 1 <= k <= 60 (so n * 10 below stays within 64 bits). Requires a nonzero value.
     const fn shr(self: &mut DecDigits, k: u64) {
         let mut r: usize = 0;
         let mut w: usize = 0;
         let mut n: u64 = 0;
-        // Enough leading digits to produce the first output digit.
         while n >> k == 0 {
             if r >= self.nd {
                 while n >> k == 0 {
@@ -1349,8 +1313,6 @@ extend DecDigits {
         self.trim();
     }
 
-    // Multiply by 2^k, 1 <= k <= 60: the carry stays below 2^60, so n stays within 64 bits. The product
-    // is written least significant digit first from the end of `out` (at most 19 digits longer).
     const fn shl(self: &mut DecDigits, k: u64) {
         let mut out = Array::<u8, 820>::new();
         let mut w: usize = 820;
@@ -1385,7 +1347,6 @@ extend DecDigits {
         self.trim();
     }
 
-    // Multiply by 2^k (k > 0) or divide by 2^-k (k < 0), in steps of at most 60 bits.
     const fn shift(self: &mut DecDigits, k: i64) {
         if self.nd == 0 {
             return;
@@ -1406,8 +1367,6 @@ extend DecDigits {
         }
     }
 
-    // Whether cutting the digits at index i rounds up: past the half, or exactly at it with an odd digit
-    // before the cut or dropped nonzero digits after it.
     const fn round_up_at(self: &DecDigits, i: i64) bool {
         if i < 0 || i >= self.nd as i64 {
             return false;
@@ -1422,7 +1381,6 @@ extend DecDigits {
         return self.d[u] >= 5;
     }
 
-    // The integer part, rounded to nearest even. The caller keeps it below 2^64.
     const fn rounded_integer(self: &DecDigits) u64 {
         let mut n: u64 = 0;
         let mut i: i64 = 0;
@@ -1439,8 +1397,6 @@ extend DecDigits {
         return n;
     }
 
-    // The IEEE binary encoding (sign bit clear) with `mbits` stored fraction bits and `ebits` exponent
-    // bits, correctly rounded; infinity past the largest finite value. Consumes the digits.
     const fn to_bits(self: &mut DecDigits, mbits: u64, ebits: u64) u64 {
         let bias: i64 = 1 - (1i64 << (ebits - 1) as i64);
         let emask = (1u64 << ebits) - 1;
@@ -1451,7 +1407,6 @@ extend DecDigits {
         if self.dp > 310 {
             return inf;
         }
-        // Scale into [1/2, 1), tracking the binary exponent.
         let mut exp: i64 = 0;
         while self.dp > 0 {
             let n: i64 = if self.dp >= 9 {
@@ -1471,10 +1426,8 @@ extend DecDigits {
             self.shift(n);
             exp -= n;
         }
-        // [1/2, 1) is [1, 2) one exponent down.
         exp -= 1;
         if exp < bias + 1 {
-            // Subnormal: denormalize to the minimum exponent.
             let n = bias + 1 - exp;
             self.shift(0 - n);
             exp += n;
@@ -1485,7 +1438,6 @@ extend DecDigits {
         self.shift(1 + mbits as i64);
         let mut mant = self.rounded_integer();
         if mant == 2u64 << mbits {
-            // Rounding carried into a new bit.
             mant = mant >> 1;
             exp += 1;
             if exp - bias >= emask as i64 {
@@ -1493,15 +1445,12 @@ extend DecDigits {
             }
         }
         if (mant & 1u64 << mbits) == 0 {
-            // No implicit bit: a subnormal, encoded with a zero exponent field.
             exp = bias;
         }
         return mant & (1u64 << mbits) - 1 | ((exp - bias) as u64 & emask) << mbits;
     }
 }
 
-// Digits of `s` in `[start, s.len)` in `radix`, all consumed exactly.
-// `None` on radix outside 2..=36, empty digit run, an invalid digit, or u64 overflow.
 const fn __str_digits_u64(s: &str, radix: u32, start: usize) Option<u64> {
     if radix < 2 || radix > 36 || start >= s.len() {
         return None;
@@ -1524,7 +1473,6 @@ const fn __str_digits_u64(s: &str, radix: u32, start: usize) Option<u64> {
         }
         let dv = d as u64;
         if acc > (0xFFFF_FFFF_FFFF_FFFFu64 - dv) / r {
-            // Would overflow u64.
             return None;
         }
         acc = acc * r + dv;
@@ -1572,11 +1520,9 @@ extend Chars as Iterator<u32> {
             n = 4;
         } else {
             self.i = self.i + 1;
-            // A continuation byte or 5+ byte leader: not a valid start.
             return Some(0xFFFD);
         }
         if n > self.s.len() - self.i {
-            // Truncated sequence at the end of the view.
             self.i = self.i + 1;
             return Some(0xFFFD);
         }
@@ -1586,7 +1532,6 @@ extend Chars as Iterator<u32> {
         {
             let cb = self.s.byte_at(self.i + k);
             if (cb & 0xC0) != 0x80 {
-                // A non-continuation byte where one is required: malformed.
                 self.i = self.i + 1;
                 return Some(0xFFFD);
             }
@@ -1740,7 +1685,7 @@ extend Lines as Iterator<str> {
     }
 }
 
-// `{}` formats a str natively; the INTERFACE fact exists for `V: Format` bounds (reflection).
+// `{}` formats `str` natively; this conformance satisfies generic `V: Format` bounds.
 extend str as Format {
     pub fn fmt(self: &str) String {
         return format("{}", *self);

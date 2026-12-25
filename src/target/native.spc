@@ -1,7 +1,7 @@
-// The native backends' entry: an object of LIR functions and data for a target. The supported targets
-// are macOS arm64 (arm64, Apple AAPCS64, Mach-O), Linux x86-64 (x86-64, System V, ELF), Linux arm64
-// (arm64, AAPCS64, ELF), Windows x86-64 (x86-64, Microsoft x64, COFF) and wasm32-wasip1 (the basic C
-// ABI, a relocatable wasm object).
+// Native backend dispatcher: prepares LIR packages and compiles function/data slices into Mach-O
+// (macOS arm64/x86-64), ELF (Linux x86-64/arm64), COFF (Windows x86-64), or relocatable wasm32
+// objects. Callers must run `prepare` once per package before `object*` when `needs_prepare` is
+// true, and pass disjoint `ipra_ptr` slots across concurrent pieces.
 import lir::ir as *;
 import lir::opt as lopt;
 import codegen::obj as ob;
@@ -23,29 +23,23 @@ import codegen::place as pl;
 import codegen::vscalar as vsc;
 import ast::ast as ast;
 
-/// Whether a native backend compiles for operating system `os` on instruction set `isa`.
 pub(package) const fn supported(os: i32, isa: i32) bool {
     return apple_arm64(os, isa) || linux_x64(os, isa) || linux_arm64(os, isa) || windows_x64(os, isa) || wasm32(os, isa);
 }
 
-/// Whether native codegen supports bottom-up IPRA on `(os, isa)`.
 pub(package) const fn supports_ipra(os: i32, isa: i32) bool {
     return apple_arm64(os, isa) || linux_arm64(os, isa) || linux_x64(os, isa) || windows_x64(os, isa);
 }
 
-/// Caller-saved register pools `(gp_pool, fp_pool, min_free_gp)` eligible for top-down call-register
-/// avoidance (`codegen::reggraph`) on `(os, isa)`.
+/// Return `(gp_pool, fp_pool, min_free_gp)` caller-saved scratch registers eligible for top-down call-register avoidance (`codegen::reggraph`) on `(os, isa)`.
 pub(package) const fn ipra_avoid_pool(os: i32, isa: i32) (u64, u64, u32) {
     if apple_arm64(os, isa) || linux_arm64(os, isa) {
-        // x9..x15 (non-arg GP scratch homes) and v16..v29 (non-arg vector scratch homes).
         return (0xFE00u64, 0x3FFF0000_00000000u64, 1);
     }
     if linux_x64(os, isa) {
-        // r8..r9 (survive 0..4-arg SysV calls) and xmm8..xmm13 (non-arg SysV vector scratch homes).
         return (0x300u64, 0x3F00_0000u64, 0);
     }
     if windows_x64(os, isa) {
-        // r8..r9 (survive 0..2-arg Win64 calls); Win64 uses callee-saved xmm6..xmm15.
         return (0x300u64, 0u64, 0);
     }
     return (0u64, 0u64, 0);
@@ -71,8 +65,6 @@ pub(package) const fn wasm32(os: i32, isa: i32) bool {
     return tgt::obj_of(os).name == "wasm" && tgt::isa(isa).name == "wasm32";
 }
 
-/// The own linker's format for `(os, isa)` (`link::link`): none, Mach-O arm64, ELF x86-64, ELF arm64, PE
-/// x86-64 or wasm32.
 pub(package) const LINK_NONE: u8 = 0;
 pub(package) const LINK_MACHO: u8 = 1;
 pub(package) const LINK_ELF_X64: u8 = 2;
@@ -80,7 +72,6 @@ pub(package) const LINK_ELF_A64: u8 = 3;
 pub(package) const LINK_PE: u8 = 4;
 pub(package) const LINK_WASM: u8 = 5;
 
-/// The object format of OS `os` (`target::table::ObjFormat`), as the archiver reads objects.
 pub(package) const OBJ_MACHO: u8 = 0;
 pub(package) const OBJ_ELF: u8 = 1;
 pub(package) const OBJ_COFF: u8 = 2;
@@ -115,8 +106,6 @@ pub(package) const fn own_linker(os: i32, isa: i32) u8 {
 
 const NONE16: u16 = 0xFFFF;
 
-// The context operation (`SYS_CTXSWAP`, `SYS_CTXENTRY`) whose naked function package function `s` is, or
-// NONE16.
 const fn ctx_op(p: &Package, s: u32) u16 {
     let b = &p.bodies[p.syms[s as usize].def as usize];
     if !b.naked {
@@ -131,7 +120,6 @@ const fn ctx_op(p: &Package, s: u32) u16 {
     return NONE16;
 }
 
-// Whether any defined body of `p` still holds an `O_ASSUME` marker (e.g. unoptimized external LIR).
 const fn has_assumes(p: &Package) bool {
     for k in 0..p.bodies.len() {
         let b = &p.bodies[k];
@@ -144,7 +132,6 @@ const fn has_assumes(p: &Package) bool {
     return false;
 }
 
-/// Whether package `p` needs `prepare` before `object` for `(os, isa)`.
 pub(package) fn needs_prepare(p: &Package, os: i32, isa: i32) bool {
     if has_assumes(p) {
         return true;
@@ -165,10 +152,7 @@ pub(package) fn needs_prepare(p: &Package, os: i32, isa: i32) bool {
     return false;
 }
 
-/// Package `p` made ready for `object` for `(os, isa)`: strip any remaining `O_ASSUME` markers,
-/// target-independent scalar lowering of unkept vector operations, and C-ABI entries of the functions
-/// of Super-C's own convention whose address it takes (`w64::thunks`). False, with the reason in `err`,
-/// when it cannot be.
+/// Prepare `p` for native emission on `(os, isa)`: strip `O_ASSUME`, scalar-lower unkept vector ops, and synthesize C-ABI thunks (`win64::thunks`). Return false with `err` on failure.
 pub(package) fn prepare(p: &mut Package, os: i32, isa: i32, err: &mut String) bool {
     for k in 0..p.bodies.len() {
         let _ = lopt::strip_assumes(&mut p.bodies[k]);
@@ -197,9 +181,7 @@ pub(package) fn prepare(p: &mut Package, os: i32, isa: i32, err: &mut String) bo
     return true;
 }
 
-/// Write into `out` an object for `(os, isa)` that defines function symbols `funcs` and data symbols
-/// `datas` of package `p`, and module-level assembly `text`. False, with the function and
-/// the reason in `err`, when a body is outside what the backend compiles.
+/// Compile `funcs`, `datas`, and module-level assembly `text` of `p` into a target object in `out`; return false with `err` on unsupported LIR or assembly.
 pub(package) fn object(
     p: &Package,
     os: i32,
@@ -214,8 +196,7 @@ pub(package) fn object(
     return object_with(p, os, isa, funcs, datas, text, out, err, &mut syms);
 }
 
-/// `object`, its generator's object symbols in `syms` (`place::Osyms`): a cleared table, which it leaves
-/// cleared for the next object when the object compiles.
+/// Compile an object into `out` like `object`, reusing and leaving `syms` cleared across objects.
 pub(package) fn object_with(
     p: &Package,
     os: i32,
@@ -251,8 +232,7 @@ pub(package) fn object_with(
     return object_with_ipra(p, os, isa, funcs, datas, text, out, err, syms, ip, il, NONE, 0);
 }
 
-/// Per-worker reusable object and register-generator scratch for `object_with_scratch`, avoiding
-/// reconstructing `Obj` and the ~160 scratch vectors of `a64gen::Gen` / `x64gen::Gen` per object piece.
+/// Reusable per-worker `Obj`, target generator, and object-writer buffers for `object_with_scratch`.
 pub(package) struct ObjScratch {
     obj: ob::Obj,
     a64: Option<Box<gen::Gen>>,
@@ -277,8 +257,7 @@ extend ObjScratch {
     }
 }
 
-/// `object_with` with optional bottom-up IPRA clobber table `ipra_ptr[0..ipra_len]` and piece/SCC ids
-/// (`piece == NONE` enables standalone intra-object bottom-up IPRA).
+/// Compile an object into `out` with optional bottom-up IPRA clobber table `ipra_ptr[0..ipra_len]`; pass `piece == NONE` for standalone intra-object IPRA.
 pub(package) fn object_with_ipra(
     p: &Package,
     os: i32,
@@ -304,7 +283,7 @@ pub(package) fn object_with_ipra(
     return ok;
 }
 
-/// `object_with_ipra`, reusing `sc`'s `Obj` and target generator buffers across object pieces.
+/// Compile an object into `out` with IPRA like `object_with_ipra`, reusing `sc` across object pieces.
 pub(package) fn object_with_scratch(
     p: &Package,
     os: i32,
@@ -345,8 +324,6 @@ pub(package) fn object_with_scratch(
     } else {
         asmr::FMT_ELF
     };
-    // The context switch and its entry are their target's assembly (`target::ctxswitch`), after the
-    // module-level assembly, as the runtime held them.
     let mut all = String::from_str(text);
     if x64 {
         let op: *const ob::Obj = &sc.obj;
@@ -413,7 +390,6 @@ pub(package) fn object_with_scratch(
         elf::write_with(&sc.obj, !x64, p.split, out, &mut sc.elf);
         return true;
     }
-    // A named section the format does not know is an error.
     for k in ob::S_COUNT as usize..sc.obj.secs.len() {
         let mut sect: str = "";
         let mut seg: str = "";
@@ -433,9 +409,7 @@ pub(package) fn object_with_scratch(
     return true;
 }
 
-/// Write into `out` a Mach-O x86-64 object of SysV x86-64 functions `funcs` and data `datas` of package `p`
-/// (using the same `x64gen` / `x64mir` / `greedy_ra` SysV backend as `linux/x86_64`), for local Rosetta 2
-/// execution verification on macOS arm64.
+/// Compile SysV x86-64 `funcs` and `datas` into a Mach-O x86-64 object in `out` for local Rosetta 2 verification on macOS arm64.
 pub(package) fn object_x64_macho(
     p: &Package,
     funcs: []u32,
@@ -475,7 +449,6 @@ pub(package) fn object_x64_macho(
     return true;
 }
 
-// Deterministic bottom-up postorder of `funcs` over intra-object direct `O_CALL` edges (callees before callers).
 fn ipra_order(p: &Package, funcs: []u32) Vector<u32> {
     let nf = funcs.len();
     let mut order = Vector::<u32>::with_capacity(nf);
@@ -512,7 +485,6 @@ fn ipra_order(p: &Package, funcs: []u32) Vector<u32> {
         }
     }
     adj_at.push(adj.len() as u32);
-    // Iterative DFS postorder: state 0=unvisited, 1=visiting, 2=done.
     let mut st = Vector::<u8>::with_capacity(nf);
     st.resize_default(nf);
     let mut stk_n = Vector::<u32>::new();
@@ -550,7 +522,6 @@ fn ipra_order(p: &Package, funcs: []u32) Vector<u32> {
     return order;
 }
 
-// Emit the object's functions, tick thunks, data, and local copies through `g`.
 fn emit_items(
     p: &Package,
     o: *const ob::Obj,
@@ -565,7 +536,6 @@ fn emit_items(
     ipra_len: usize,
     piece: u32,
 ) bool {
-    // The object that defines `__sc_preempt_check` makes the tick thunks (`place::tick_calls`).
     let (pre, _) = pl::tick_syms(p);
     let mut ticks = false;
     let use_ord = ipra_ptr != null && funcs.len() > 1;
@@ -595,6 +565,7 @@ fn emit_items(
             return false;
         }
         if ipra_ptr != null && fs as usize < ipra_len && (piece == NONE || p.syms[fs as usize].pkg_internal) {
+            // Safety: caller guarantees `ipra_ptr` backs `ipra_len` u64 entries with no concurrent writer to `fs`.
             unsafe ipra_ptr[fs as usize] = g.last_clob();
         }
     }
@@ -607,17 +578,15 @@ fn emit_items(
             return false;
         }
     }
-    // Copies of what the object references that the package defines and no unit owns (string literals,
-    // say: `ob::copy_flags`); the zero-sized sentinels are the registry's. Each step defines a symbol or
-    // ends.
+    // Emit local copies of unowned package symbols referenced by this object; `on` must not outlive `g.func`/`g.data` mutations to `o`.
     let mut k: usize = 0;
+    // Safety: `o` points to `sc.obj` owned by the caller of `emit_items`, read only between `g` mutations.
     while k < unsafe (*o).syms.len() {
         let y = unsafe (*o).syms[k];
         k += 1;
         if y.sec != ob::NOSEC {
             continue;
         }
-        // The name is the package symbol's (`p.spell`): the object's may move as the generator adds one.
         let on = unsafe (*o).name_of(k as u32 - 1);
         let s = p.find_symbol(on);
         if s == NONE || on.starts_with("__sc_zst_") {
@@ -641,7 +610,6 @@ fn emit_items(
     return true;
 }
 
-// The generator of the target: the arm64 one, or the x86-64 one. Both share the object.
 enum Backend<'a> {
     X64(&'a mut xgen::Gen),
     A64(&'a mut gen::Gen),
@@ -673,7 +641,6 @@ extend Backend {
         }
     }
 
-    // The first refusal's reason.
     const fn why(self: &Self) str {
         return switch self {
             Backend::X64(x) => x.cr.err.as_str(),
@@ -689,7 +656,6 @@ extend Backend {
     }
 }
 
-// `object` for wasm32: the code generator fills a wasm object, local copies included.
 fn wasm_object(
     p: &Package,
     funcs: []u32,
@@ -725,8 +691,6 @@ fn wasm_object(
             return false;
         }
     }
-    // Copies of what the object references that the package defines and no unit owns (`ob::copy_flags`).
-    // Each step defines a symbol or ends.
     let mut k: usize = 0;
     while k < o.syms.len() {
         let y = o.syms[k];
@@ -734,7 +698,6 @@ fn wasm_object(
         if y.def != wobj::NONE || y.kind == wobj::K_GLOBAL || y.kind == wobj::K_TABLE {
             continue;
         }
-        // The name is the package symbol's (`p.spell`): the object's may move as the generator adds one.
         let on = o.name_of(k as u32 - 1);
         let s = p.find_symbol(on);
         if s == NONE || on.starts_with("__sc_zst_") {

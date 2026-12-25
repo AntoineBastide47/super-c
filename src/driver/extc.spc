@@ -1,5 +1,7 @@
-// External C libraries: `@link` values become `-l<v>` (verbatim when starting with '-'), written with the
-// runtime's own libm on POSIX to `build/<profile>/raw/__ldflags` for the final link line.
+// External C library link-flag collector: scans live `@link` attributes across loaded
+// modules and writes `<gen_root>/__ldflags` (unlinking it when empty). Prepends `-l`
+// unless a flag starts with `-`, and seeds target `libm` on POSIX. Caller runs after
+// `platform_filter`.
 import stdio;
 import ast::ast as *;
 import std::platform::fs;
@@ -7,18 +9,13 @@ import module::loader as loader;
 import driver::util as *;
 import target::table as tgt;
 
-/// Scan every module for `@link` and write the flags to `<gen_root>/__ldflags` (removed when none). A C
-/// library comes prebuilt and reaches the link through `@link` only: no C source of the program's tree is
-/// compiled. Sets `*err` on a write failure; an already-set value is never cleared.
+/// Collect `@link` flags from all live modules into `<gen_root>/__ldflags`.
+/// Sets `*err = true` on write failure and never clears an already-set `*err`.
 pub(package) fn ext_c_collect(p: &mut loader::Package, err: &mut bool, target: i32) {
     let root = p.gen_root.as_str();
     let mut ld = Vector::<String>::new();
-    // Libm, on every POSIX link line: the prelude's float methods (`f64::fma` and friends) are emitted into
-    // every program whether or not it calls them, and glibc keeps those out of libc, so the link fails
-    // without it, which macOS hides because libSystem has them. It is seeded here rather than as a
-    // `@link` on the prelude's extern block because that block DECLARES the functions for every target,
-    // Windows included: gating it to carry the flag would take the declarations away from Windows, whose
-    // CRT provides the functions and has no libm to name. wasm links its own C library, `std::rt::libm`.
+    // Seed libm here rather than via `@link` on prelude's extern block: that block declares
+    // float math for all targets, while glibc splits libm from libc and Windows/wasm do not use `-lm`.
     let libm = tgt::os(target).libm;
     if libm.len() != 0 {
         ld.push(String::from_str(libm));
@@ -30,9 +27,6 @@ pub(package) fn ext_c_collect(p: &mut loader::Package, err: &mut bool, target: i
         }
         let src = p.modules[m].source.as_str().ptr() as *const char;
         let ap = p.module_ast_const(m as ModuleId);
-        // Live top-level items, after `platform_filter` compacted `program.items`: a `@platform`-gated-out
-        // `@link` leaves its attr in the table, so skip attrs whose owning item is gone (else every OS
-        // would take every other OS's `-l` flags).
         let rootn = ap.root;
         let live = ap.at_const(rootn).as_data.program.items;
         let live_ids = ap.list(live);
@@ -41,6 +35,8 @@ pub(package) fn ext_c_collect(p: &mut loader::Package, err: &mut bool, target: i
             if at.kind != AttrKind::ATTR_C_LINK as u8 || at.str_span.end <= at.str_span.start {
                 continue;
             }
+            // `platform_filter` compacts `program.items` without removing entries from `ap.attrs`;
+            // skip attributes whose owning top-level item was gated out for this target.
             if at.owner != rootn {
                 let mut owner_live = false;
                 for li in 0..live.len {
@@ -54,6 +50,7 @@ pub(package) fn ext_c_collect(p: &mut loader::Package, err: &mut bool, target: i
                 }
             }
             let vl = (at.str_span.end - at.str_span.start) as i32;
+            // Safety: `at.str_span` is a validated byte range within `p.modules[m].source`.
             let v = unsafe (src + at.str_span.start);
             let mut flag = String::new();
             if unsafe *v != '-' as char {
@@ -74,7 +71,8 @@ pub(package) fn ext_c_collect(p: &mut loader::Package, err: &mut bool, target: i
     }
     let mut ldpath = build_out_path(root, "__ldflags", "");
     if ld.len() != 0 {
-        let f = stdio::fopen(&ldpath, "wb"); // binary: no CRLF so linker flags read back clean on Windows
+        // Binary mode prevents CRLF line endings on Windows.
+        let f = stdio::fopen(&ldpath, "wb");
         let mut ok = f != null;
         if ok {
             for k in 0..ld.len() {

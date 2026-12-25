@@ -1,7 +1,6 @@
-// Canonical content hashes of lowered Core IR bodies (`ir::CoreBody`), independent of module
-// load order (`ModuleId`), module-local `TypeId` numbering, and source byte offsets (`Span`).
-// Used by the proof cache (`driver::emit::prove_cached`) so frontend/lowering edits invalidate
-// only modules whose lowered Core IR or caller-visible contracts actually changed.
+// Canonical content hashes of lowered `CoreBody`s for incremental proof-cache invalidation.
+// Hashes are invariant to module load order (`ModuleId`), local `TypeId` numbering, and source byte
+// offsets (`Span`), so edits invalidate only modules whose lowered IR or contract surface changed.
 import ast::ast as *;
 import ir::core as ir;
 import lexer::token as tok;
@@ -33,8 +32,8 @@ const fn mix_span_text(h: u64, src: str, sp: tok::Span) u64 {
     return mix(h, 0);
 }
 
-/// Flat `NodeId`-shift-invariant canonical symbol ID table (`(module, node) -> sym_id`, 0 if absent).
-/// Indexed directly by `mod_off[m] + node` to avoid hash-map construction and lookups per declaration.
+/// Flat `(module, node) -> sym_id` table (`0` if absent), indexed by `mod_off[m] + node`.
+/// Invariant to `NodeId` shifts across unrelated edits; avoids per-declaration hash-map lookups.
 pub(package) struct SymTable {
     pub(package) mod_off: Vector<u32>,
     pub(package) mod_len: Vector<u32>,
@@ -57,7 +56,7 @@ extend SymTable {
         return self.get((dk >> 32) as usize, (dk & 0xFFFFFFFF) as u32);
     }
 
-    /// Reverse map (`sym_id -> module << 32 | node`), built lazily only when an item cache has `@id s` reads.
+    /// Build the reverse map (`sym_id -> (module << 32) | node`), called lazily when `@id` cache reads occur.
     pub(package) fn build_rev(self: &SymTable) Map<u64, u64> {
         let mut rev = Map::<u64, u64>::new();
         let nm = self.mod_len.len();
@@ -76,7 +75,7 @@ extend SymTable {
     }
 }
 
-/// Append one module's canonical symbol IDs into `out_sids`, returning the slot count (`decl_end`).
+/// Append one module's canonical symbol IDs into `out_sids` and return its slot count (`decl_end`).
 pub(package) fn build_sym_mod(a: &Ast, src: str, mh: u64, out_sids: &mut Vector<u64>) u32 {
     let nb = pick(a.decl_end != 0, a.decl_end as usize, a.nodes.len());
     let base_off = out_sids.len();
@@ -84,7 +83,6 @@ pub(package) fn build_sym_mod(a: &Ast, src: str, mh: u64, out_sids: &mut Vector<
     let mut owner_h = Vector::<u64>::new();
     owner_h.resize_default(nb);
     let mut seen = Map::<u64, u32>::new();
-    // Pass 1: tag methods inside `extend` and `interface` blocks with their owner header text.
     for id in 1..nb {
         let nid = id as NodeId;
         let nd = a.at_const(nid);
@@ -118,7 +116,6 @@ pub(package) fn build_sym_mod(a: &Ast, src: str, mh: u64, out_sids: &mut Vector<
             }
         }
     }
-    // Pass 2: assign deterministic symbol IDs to declarations in source order.
     for id in 1..nb {
         let nid = id as NodeId;
         let nd = a.at_const(nid);
@@ -147,8 +144,8 @@ pub(package) fn build_sym_mod(a: &Ast, src: str, mh: u64, out_sids: &mut Vector<
     return nb as u32;
 }
 
-/// Build a flat `SymTable` for every module in `p`, reusing `p.carry.prove_sids` for prelude modules
-/// when `pre_n > 0`.
+/// Build a flat `SymTable` across all modules in `p`, reusing `p.carry.prove_sids` for prelude
+/// modules when `pre_n > 0`.
 pub(package) fn build_sym_table(p: &loader::Package, mh_id: &Vector<u64>, pre_n: usize) SymTable {
     let n = p.modules.len();
     let mut out = SymTable::new();
@@ -180,8 +177,8 @@ pub(package) fn build_sym_table(p: &loader::Package, mh_id: &Vector<u64>, pre_n:
     return out;
 }
 
-/// Hash of all non-function declarations and struct invariants in module `m`, invariant to editing,
-/// adding, or removing top-level functions, lemmas, or non-invariant `extend` methods.
+/// Hash all non-function declarations and struct invariants of module `m`, invariant to edits of
+/// top-level functions, lemmas, or non-invariant `extend` methods.
 pub(package) fn nonfn_mod_hash(p: &loader::Package, m: usize) u64 {
     if m >= p.modules.len() || !p.modules.at(m).has_ast {
         return 0;
@@ -410,7 +407,7 @@ fn hash_const(
     return h;
 }
 
-/// Complete canonical Core IR hash of body `b`. `tcache` caches `TypeId` hashes for `b.module`.
+/// Compute the full canonical Core IR hash of `b`, using `tcache` to memoize `TypeId` hashes for `b.module`.
 pub(package) fn body_hash(
     p: &loader::Package,
     b: &ir::CoreBody,
@@ -420,9 +417,8 @@ pub(package) fn body_hash(
 ) u64 {
     let mut h = mix(BASIS, def_key(mh_id, sym_map, b.owner));
     h = mix(h, b.args as u64 | b.returns as u64 << 32);
-    // Omit `inst_ticks`: it is a codegen-only preemption flag that the prover never reads; hashing
-    // it would invalidate every std proof record (including prelude interface shells) whenever a
-    // build adds or removes `launch`.
+    // Omit `inst_ticks`: it is a codegen-only preemption flag the prover never reads, so hashing it
+    // would invalidate std proof records whenever a build adds or removes `launch`.
     let flags: u64 = b.is_generic as u64 | b.has_reflect as u64 << 1 | b.has_lists as u64 << 2 | b.has_unchecked as u64 << 3 | b.has_zst_cond as u64 << 4 | b.has_uninit_decl as u64 << 5 | b.elaborated as u64 << 6;
     h = mix(h, flags);
     if (b.owner.node & NODE_BODY) == 0 && b.owner.module as usize < p.modules.len() && p.modules.at(
@@ -640,9 +636,8 @@ const fn is_caller_contract(kind: u32) bool {
     return kind == CT_REQUIRES || kind == CT_ENSURES || kind == CT_OLD || kind == CT_OLD_RUN || kind == CT_TYPE_INVARIANT || kind == CT_PANICS;
 }
 
-// Canonical local index inside a contract-surface hash: return/arg slots keep their fixed index;
-// temps created inside contract chains number sequentially by first encounter so unrelated body
-// edits do not perturb the hash.
+// Return/arg locals keep fixed indices; temps inside contract chains number by first encounter
+// so unrelated body edits do not perturb the contract-surface hash.
 fn canon_local(
     p: &loader::Package,
     b: &ir::CoreBody,
@@ -830,10 +825,9 @@ const fn rel_blk(blk: u32, lo: u32, hi: u32) u32 {
     return ir::IR_NONE;
 }
 
-/// Canonical hash of the caller-visible contract surface of `b` (0 when `b` is neither a `spec fn`
-/// nor carries caller-visible `requires`/`ensures`/`old`/`panics if`/`invariant` clauses). Body-only
-/// edits to non-spec functions leave this hash unchanged. Reuses caller-owned `lmap`/`seen_cl`
-/// scratch maps to avoid per-body heap allocations.
+/// Compute the canonical hash of `b`'s caller-visible contract surface, or `0` if `b` is neither
+/// a `spec fn` nor has `requires`/`ensures`/`old`/`panics if`/`invariant` clauses.
+/// Reuses caller-owned `lmap` and `seen_cl` scratch maps across calls.
 pub(package) fn contract_hash_reuse(
     p: &loader::Package,
     b: &ir::CoreBody,

@@ -1,34 +1,32 @@
-// Paths of std::platform: the native separator, the absolute-path test, and the conversion between the
-// `str` paths of the layer's API and the NUL-terminated native form the operating system takes (bytes on
-// POSIX and WASI, UTF-16 on Windows). A path the layer reports on Windows uses '/' separators, so it can
-// go into a C string literal or a JSON string unescaped. Unstable, internal to std and the compiler.
+// Native OS path conversions and predicates: path separators, absoluteness checks, and
+// NUL-terminated OS path buffers (UTF-8 bytes on POSIX/WASI, UTF-16 code units on Windows).
+// Short paths (< 512 native units) stay inline with zero heap allocation.
+
 import std::text::utf16;
 
-/// The separator the operating system prints.
+/// Native path separator character printed on Windows (`'\\'`).
 @platform(windows)
 pub const SEPARATOR: u8 = b'\\';
-/// The separator the operating system prints.
+/// Native path separator character printed on POSIX and WASI (`'/'`).
 @platform(!windows)
 pub const SEPARATOR: u8 = b'/';
 
-/// A unit of a native path: a byte, or a UTF-16 code unit on Windows.
+/// Native path code unit (`u16` UTF-16 on Windows).
 @platform(windows)
 pub type NativeUnit = u16;
-/// A unit of a native path: a byte, or a UTF-16 code unit on Windows.
+/// Native path code unit (`u8` byte on POSIX and WASI).
 @platform(!windows)
 pub type NativeUnit = u8;
 
-// The units a path converts into without an allocation, its NUL included.
 const INLINE_UNITS: usize = 512;
 
-/// A path in the operating system's form, NUL-terminated. A path shorter than 512 units lives inline; a
-/// longer one takes one allocation.
+/// NUL-terminated OS path buffer keeping paths under 512 units inline without heap allocation.
 pub struct NativePath {
     inline: [NativeUnit; INLINE_UNITS],
     heap: Vector<NativeUnit>,
 }
 
-/// Whether `b` separates path components: '/', and also '\' on Windows.
+/// Returns whether byte `b` is a path separator (`'/'`, plus `'\\'` on Windows).
 pub const fn is_separator(b: u8) bool {
     if PLATFORM == Platform::Windows {
         return b == b'/' || b == b'\\';
@@ -36,8 +34,7 @@ pub const fn is_separator(b: u8) bool {
     return b == b'/';
 }
 
-/// Whether `p` names a file without reference to a current directory: a leading '/' on POSIX and WASI; a
-/// drive and a separator (`C:/`) or a leading pair of separators (a UNC or device path) on Windows.
+/// Returns whether `p` is an absolute path (leading `'/'` on POSIX; drive or UNC prefix on Windows).
 pub const fn is_absolute(p: str) bool {
     if PLATFORM == Platform::Windows {
         if p.len() >= 3 && p.byte_at(1) == b':' && is_separator(p.byte_at(2)) {
@@ -49,8 +46,9 @@ pub const fn is_absolute(p: str) bool {
     return p.len() >= 1 && p.byte_at(0) == b'/';
 }
 
-/// The native form of `p`. InvalidInput when `p` holds a NUL byte, or on Windows when it is not
-/// well-formed UTF-8; `op` names the operation in the error.
+/// Encodes `p` into a NUL-terminated [`NativePath`], tagging validation errors with `op`.
+///
+/// Errors: Returns `InvalidInput` if `p` contains a NUL byte or (on Windows) ill-formed UTF-8.
 pub fn native(p: str, op: IoOp) Result<NativePath, IoError> {
     if p.find_byte(0) >= 0 {
         return Err(IoError::new(IoErrorKind::InvalidInput, op));
@@ -62,8 +60,9 @@ pub fn native(p: str, op: IoOp) Result<NativePath, IoError> {
     return Ok(np);
 }
 
-/// Append the UTF-8 form of the UTF-16 units `units` to `out`, '\' written as '/' when `slashes`: an
-/// unpaired surrogate is InvalidData for `op`.
+/// Appends UTF-16 `units` encoded as UTF-8 to `out`, normalizing `'\\'` to `'/'` when `slashes` is true.
+///
+/// Errors: Returns `InvalidData` for `op` if `units` contains an unpaired surrogate.
 @platform(windows)
 pub fn push_wide(out: &mut String, units: []u16, slashes: bool, op: IoOp) Result<Unit, IoError> {
     let start = out.len();
@@ -80,12 +79,12 @@ pub fn push_wide(out: &mut String, units: []u16, slashes: bool, op: IoOp) Result
     return Ok(Unit {});
 }
 
-/// The units of the NUL-terminated wide string at `p`, without the NUL.
-/// Safety: `p` points to a NUL-terminated array of u16 that outlives the view.
+/// Returns a slice of UTF-16 code units from NUL-terminated `p` excluding the terminating NUL.
+///
+/// Safety: `p` must point to a valid NUL-terminated UTF-16 array that outlives `'a`.
 @platform(windows)
 pub unsafe fn wide_view<'a>(p: *const u16) []'a u16 {
     let mut n: usize = 0;
-    // Bounded by the terminating NUL.
     while p[n] != 0 {
         n += 1;
     }
@@ -96,7 +95,7 @@ extend NativePath {
     fn empty() NativePath {
         return NativePath { inline: [0; INLINE_UNITS], heap: Vector::<NativeUnit>::new() };
     }
-    /// The NUL-terminated bytes, valid while the path lives.
+    /// Returns the NUL-terminated byte pointer valid for the lifetime of `self`.
     @platform(!windows)
     pub const fn ptr(self: &NativePath) *const char {
         if self.heap.len() != 0 {
@@ -104,7 +103,7 @@ extend NativePath {
         }
         return ((&self.inline[0]) as *const u8) as *const char;
     }
-    /// The NUL-terminated UTF-16 units, valid while the path lives.
+    /// Returns the NUL-terminated UTF-16 pointer valid for the lifetime of `self`.
     @platform(windows)
     pub fn ptr(self: &NativePath) *const u16 {
         if self.heap.len() != 0 {
@@ -112,7 +111,7 @@ extend NativePath {
         }
         return &self.inline[0];
     }
-    /// `ptr` to write in place (`CreateProcessW` may change its command line).
+    /// Returns a mutable NUL-terminated UTF-16 pointer (e.g., for in-place `CreateProcessW` args).
     @platform(windows)
     pub fn ptr_mut(self: &mut NativePath) *mut u16 {
         if self.heap.len() != 0 {
@@ -121,7 +120,6 @@ extend NativePath {
         return &mut self.inline[0];
     }
 
-    // Copy `p` (no NUL inside) with its terminator: false when it is not representable.
     @platform(!windows)
     fn fill(self: &mut NativePath, p: str) bool {
         if p.len() < INLINE_UNITS {
@@ -139,9 +137,8 @@ extend NativePath {
     }
     @platform(windows)
     fn fill(self: &mut NativePath, p: str) bool {
-        // A UTF-16 form never has more units than the UTF-8 form has bytes.
         if p.len() < INLINE_UNITS {
-            return utf16::encode_into(p, self.inline).is_ok(); // the NUL after it is already there
+            return utf16::encode_into(p, self.inline).is_ok();
         }
         if utf16::encode(p, &mut self.heap).is_err() {
             return false;

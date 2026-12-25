@@ -1,13 +1,12 @@
-// The Advanced SIMD (Neon) entries of the portable vector operations (`@simd_impl`), one per
-// operation, lane type and lane count: 128 bits, and for a conversion the 256 bits whose other side
-// is 128. The lowering planner splits a wider vector into these; an operation without an entry keeps
-// its lane loop. Each entry gives the operation's exact result for every input: a trapping operator's
-// `Overflow` entry, or its count check, runs before its wrapping twin.
+// AArch64 Neon `@simd_impl` lowerings for portable `Simd` operations: 128-bit kernels
+// and 256-bit-to-128-bit conversions. The lowering planner splits wider vectors into
+// these entries and falls back to scalar lane loops when no entry matches. Every entry
+// matches the portable lane semantics bit-for-bit; trapping `Overflow` and shift-count
+// checks run before their wrapping twins.
 import std::cpu;
 import std::simd;
 import arm_neon as *;
 
-// Vector `x` in a register, and back.
 @arch(aarch64)
 @target_feature([cpu::Feature::Neon])
 fn q_s8(x: i8x16) int8x16_t {
@@ -36,7 +35,6 @@ fn v_u8(r: uint8x16_t) u8x16 {
     return x;
 }
 
-// Vector `x` in a register, and back.
 @arch(aarch64)
 @target_feature([cpu::Feature::Neon])
 fn q_s16(x: i16x8) int16x8_t {
@@ -51,7 +49,6 @@ fn v_s16(r: int16x8_t) i16x8 {
     return x;
 }
 
-// Vector `x` in a register, and back.
 @arch(aarch64)
 @target_feature([cpu::Feature::Neon])
 fn q_u16(x: u16x8) uint16x8_t {
@@ -66,7 +63,6 @@ fn v_u16(r: uint16x8_t) u16x8 {
     return x;
 }
 
-// Vector `x` in a register, and back.
 @arch(aarch64)
 @target_feature([cpu::Feature::Neon])
 fn q_s32(x: i32x4) int32x4_t {
@@ -81,7 +77,6 @@ fn v_s32(r: int32x4_t) i32x4 {
     return x;
 }
 
-// Vector `x` in a register, and back.
 @arch(aarch64)
 @target_feature([cpu::Feature::Neon])
 fn q_u32(x: u32x4) uint32x4_t {
@@ -96,7 +91,6 @@ fn v_u32(r: uint32x4_t) u32x4 {
     return x;
 }
 
-// Vector `x` in a register, and back.
 @arch(aarch64)
 @target_feature([cpu::Feature::Neon])
 fn q_s64(x: i64x2) int64x2_t {
@@ -111,7 +105,6 @@ fn v_s64(r: int64x2_t) i64x2 {
     return x;
 }
 
-// Vector `x` in a register, and back.
 @arch(aarch64)
 @target_feature([cpu::Feature::Neon])
 fn q_u64(x: u64x2) uint64x2_t {
@@ -126,7 +119,6 @@ fn v_u64(r: uint64x2_t) u64x2 {
     return x;
 }
 
-// Vector `x` in a register, and back.
 @arch(aarch64)
 @target_feature([cpu::Feature::Neon])
 fn q_f32(x: f32x4) float32x4_t {
@@ -141,7 +133,6 @@ fn v_f32(r: float32x4_t) f32x4 {
     return x;
 }
 
-// Vector `x` in a register, and back.
 @arch(aarch64)
 @target_feature([cpu::Feature::Neon])
 fn q_f64(x: f64x2) float64x2_t {
@@ -156,7 +147,6 @@ fn v_f64(r: float64x2_t) f64x2 {
     return x;
 }
 
-// 64-bit vector `x` in a register, and back.
 @arch(aarch64)
 @target_feature([cpu::Feature::Neon])
 fn d_s8(x: Simd<i8, 8>) int8x8_t {
@@ -185,7 +175,6 @@ fn w_u8(r: uint8x8_t) Simd<u8, 8> {
     return x;
 }
 
-// 64-bit vector `x` in a register, and back.
 @arch(aarch64)
 @target_feature([cpu::Feature::Neon])
 fn d_s16(x: Simd<i16, 4>) int16x4_t {
@@ -200,7 +189,6 @@ fn w_s16(r: int16x4_t) Simd<i16, 4> {
     return x;
 }
 
-// 64-bit vector `x` in a register, and back.
 @arch(aarch64)
 @target_feature([cpu::Feature::Neon])
 fn d_u16(x: Simd<u16, 4>) uint16x4_t {
@@ -215,7 +203,6 @@ fn w_u16(r: uint16x4_t) Simd<u16, 4> {
     return x;
 }
 
-// 64-bit vector `x` in a register, and back.
 @arch(aarch64)
 @target_feature([cpu::Feature::Neon])
 fn d_s32(x: Simd<i32, 2>) int32x2_t {
@@ -230,7 +217,6 @@ fn w_s32(r: int32x2_t) Simd<i32, 2> {
     return x;
 }
 
-// 64-bit vector `x` in a register, and back.
 @arch(aarch64)
 @target_feature([cpu::Feature::Neon])
 fn d_u32(x: Simd<u32, 2>) uint32x2_t {
@@ -245,7 +231,6 @@ fn w_u32(r: uint32x2_t) Simd<u32, 2> {
     return x;
 }
 
-// 64-bit vector `x` in a register, and back.
 @arch(aarch64)
 @target_feature([cpu::Feature::Neon])
 fn d_f32(x: Simd<f32, 2>) float32x2_t {
@@ -260,7 +245,6 @@ fn w_f32(r: float32x2_t) Simd<f32, 2> {
     return x;
 }
 
-// The byte indexes of `compress` over 8 lanes of 2 bytes, for each mask: two words.
 @arch(aarch64)
 const COMPRESS_2_8_Q: [u64; 512] = [
     0x1716151413121110,
@@ -777,7 +761,6 @@ const COMPRESS_2_8_Q: [u64; 512] = [
     0x0F0E0D0C0B0A0908,
 ];
 
-// The byte indexes of `expand` over 8 lanes of 2 bytes, for each mask: two words.
 @arch(aarch64)
 const EXPAND_2_8_Q: [u64; 512] = [
     0x1716151413121110,
@@ -1294,7 +1277,6 @@ const EXPAND_2_8_Q: [u64; 512] = [
     0x0F0E0D0C0B0A0908,
 ];
 
-// The byte indexes of `compress` over 4 lanes of 4 bytes, for each mask: two words.
 @arch(aarch64)
 const COMPRESS_4_4_Q: [u64; 32] = [
     0x1716151413121110,
@@ -1331,7 +1313,6 @@ const COMPRESS_4_4_Q: [u64; 32] = [
     0x0F0E0D0C0B0A0908,
 ];
 
-// The byte indexes of `expand` over 4 lanes of 4 bytes, for each mask: two words.
 @arch(aarch64)
 const EXPAND_4_4_Q: [u64; 32] = [
     0x1716151413121110,
@@ -1368,7 +1349,6 @@ const EXPAND_4_4_Q: [u64; 32] = [
     0x0F0E0D0C0B0A0908,
 ];
 
-// The byte indexes of `compress` over 2 lanes of 8 bytes, for each mask: two words.
 @arch(aarch64)
 const COMPRESS_8_2_Q: [u64; 8] = [
     0x1716151413121110,
@@ -1381,7 +1361,6 @@ const COMPRESS_8_2_Q: [u64; 8] = [
     0x0F0E0D0C0B0A0908,
 ];
 
-// The byte indexes of `expand` over 2 lanes of 8 bytes, for each mask: two words.
 @arch(aarch64)
 const EXPAND_8_2_Q: [u64; 8] = [
     0x1716151413121110,
@@ -1394,7 +1373,6 @@ const EXPAND_8_2_Q: [u64; 8] = [
     0x0F0E0D0C0B0A0908,
 ];
 
-// The byte indexes of `compress` over 8 lanes of 1 bytes, for each mask: one word.
 @arch(aarch64)
 const COMPRESS_1_8_D: [u64; 256] = [
     0x0F0E0D0C0B0A0908,
@@ -1655,7 +1633,6 @@ const COMPRESS_1_8_D: [u64; 256] = [
     0x0706050403020100,
 ];
 
-// The byte indexes of `expand` over 8 lanes of 1 bytes, for each mask: one word.
 @arch(aarch64)
 const EXPAND_1_8_D: [u64; 256] = [
     0x0F0E0D0C0B0A0908,
@@ -1916,7 +1893,6 @@ const EXPAND_1_8_D: [u64; 256] = [
     0x0706050403020100,
 ];
 
-// The byte indexes of `compress` over 4 lanes of 2 bytes, for each mask: one word.
 @arch(aarch64)
 const COMPRESS_2_4_D: [u64; 16] = [
     0x0F0E0D0C0B0A0908,
@@ -1937,7 +1913,6 @@ const COMPRESS_2_4_D: [u64; 16] = [
     0x0706050403020100,
 ];
 
-// The byte indexes of `expand` over 4 lanes of 2 bytes, for each mask: one word.
 @arch(aarch64)
 const EXPAND_2_4_D: [u64; 16] = [
     0x0F0E0D0C0B0A0908,
@@ -1958,11 +1933,9 @@ const EXPAND_2_4_D: [u64; 16] = [
     0x0706050403020100,
 ];
 
-// The byte indexes of `compress` over 2 lanes of 4 bytes, for each mask: one word.
 @arch(aarch64)
 const COMPRESS_4_2_D: [u64; 4] = [0x0F0E0D0C0B0A0908, 0x0F0E0D0C03020100, 0x0F0E0D0C07060504, 0x0706050403020100];
 
-// The byte indexes of `expand` over 2 lanes of 4 bytes, for each mask: one word.
 @arch(aarch64)
 const EXPAND_4_2_D: [u64; 4] = [0x0F0E0D0C0B0A0908, 0x0F0E0D0C03020100, 0x030201000B0A0908, 0x0706050403020100];
 
@@ -3276,10 +3249,8 @@ fn maximum_f32x4(a: f32x4, b: f32x4) f32x4 {
     return v_f32(vmaxq_f32(q_f32(a), q_f32(b)));
 }
 
-// `min_num`, `max_num` and their reductions: `fmax(x, x)` quiets a signaling NaN, for which `fminnm`
-// and `fmaxnm` would return NaN; Clang and GCC keep it (they fold `x * 1.0` and `fminnm(x, x)`). A NaN
-// `y` selects `x` quieted, as the lane rule does: the C compilers may swap `fminnm`'s operands, so
-// its choice between two NaNs is not the first.
+// `vmaxq_f32(x, x)` quiets signaling NaNs because Clang/GCC fold `x * 1.0` and `fminnm(x, x)`.
+// Selecting `qx` when `y` is NaN preserves first-NaN preference even if the compiler swaps `fminnm` operands.
 @arch(aarch64)
 @simd_impl(simd::Op::Min, [cpu::Feature::Neon])
 fn min_num_f32x4(a: f32x4, b: f32x4) f32x4 {

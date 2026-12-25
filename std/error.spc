@@ -1,60 +1,52 @@
-// Error values: `Error`, a tiny owned error for APIs that want more context than a bare i32 code, the error
-// chain (`ErrorSource`), and the I/O contract types every `Reader`, `Writer` and platform call shares (`Unit`,
-// `IoError`, `IoErrorKind`, `IoOp`).
-//
-// Chaining: an `Error` may own the `Error` it wraps (`Error::with_source`), and any `ErrorSource` names the
-// `Error` it wraps (`source`), so `sources()` walks the chain, nearest cause first, in O(1) per link. An
-// `IoError` joins a chain as `Error::from_string(io.code, io.fmt())`. No prelude conversion does it: every
-// program carries the prelude's non-generic code, and a conversion would instantiate the derived
-// `IoError::fmt` in every build. The links are `Error` values, not `dyn ErrorSource` ones: there is no
-// run-time downcast, so a `dyn` link would show only `fmt` and `source`, which an `Error` carries; a
-// concrete link keeps `Error` `Clone`, `Send` and `Sync`. The stable categories stay on the concrete types
-// (`Error.code`, `IoError.kind`): branch on them before wrapping. Error text is not identity.
+// Owned error values (`Error`), causal chains (`ErrorSource`, `ErrorSources`), and shared I/O
+// failure types (`Unit`, `IoError`, `IoErrorKind`, `IoOp`, `Caller`).
+// Causal chains walk nearest-cause-first in O(1) per step; callers branch on `Error.code` or
+// `IoError.kind` rather than formatted error text.
 
-/// A code plus an owned message, and the `Error` it wraps, if any; clones deep-copy the message and the
-/// chain.
+/// Owned error holding an integer code, message string, and optional wrapped cause.
 pub struct Error {
-    pub code: i32,
+    pub code: i32, /// numeric error code
     message: String,
     source: Option<Box<Error>>,
 }
 
-/// An error that may wrap another: `source` returns the `Error` it wraps. `source` DEFAULTS to none, so a
-/// leaf error conforms with an empty extend (`@derive(ErrorSource)`).
+/// Interface for errors that may wrap a lower-level [`Error`] cause.
+///
+/// [`ErrorSource::source`] defaults to `None`, so leaf errors conform via `@derive(ErrorSource)`.
 pub interface ErrorSource: Format {
+    /// Return the directly wrapped cause error, or `None` for a leaf error.
     fn source(self: &Self) Option<&Error> {
         return None;
     }
 
-    /// The chain below `self`: `source()`, then its source, until one has none. `self` is not part of it.
+    /// Return an iterator over wrapped causes below `self`, nearest first (excluding `self`).
     fn sources(self: &Self) ErrorSources {
         return ErrorSources { next: self.source() };
     }
 }
 
-/// The iterator of `ErrorSource::sources`: the wrapped errors, nearest first.
+/// Iterator over the causal chain returned by [`ErrorSource::sources`], nearest cause first.
 pub struct ErrorSources<'a> {
     pub(package) next: Option<&'a Error>,
 }
 
 extend Error {
-    /// Copies `message`'s bytes into an owned String the Error frees.
+    /// Create an error with `code` and a copy of `message`.
     pub fn new(code: i32, message: str) Error {
         return Error { code: code, message: String::from_str(message), source: None };
     }
 
-    /// Takes ownership of `message` (no byte copy).
+    /// Create an error taking ownership of `message` without copying bytes.
     pub const fn from_string(code: i32, message: String) Error {
         return Error { code: code, message: message, source: None };
     }
 
-    /// An Error that wraps `source`: copies `message`, and takes ownership of `source` (one allocation for
-    /// its box).
+    /// Create an error wrapping `source` as its causal error (boxes `source` on the heap).
     pub fn with_source(code: i32, message: str, source: Error) Error {
         return Error { code: code, message: String::from_str(message), source: Some(Box::new(source)) };
     }
 
-    /// The message text.
+    /// Borrow the error message text.
     pub const fn message(self: &Error) &String {
         return &self.message;
     }
@@ -96,122 +88,120 @@ extend<'a> ErrorSources<'a> as Iterator<&'a Error> {
     }
 }
 
-/// The success value of an operation that returns no data (`Result<Unit, IoError>`). Zero bytes.
+/// Zero-sized success value for operations that produce no data (e.g. `Result<Unit, IoError>`).
 pub struct Unit {}
 
-/// The stable category of an I/O or operating-system failure: what a caller branches on. The native error
-/// number stays in `IoError.code`.
+/// Platform-independent category of an I/O or OS failure; branch on this rather than [`IoError::code`].
 @derive(Eq, Format)
 pub enum IoErrorKind {
-    Refused, // nothing is listening
-    Unreachable, // no route, or the name does not resolve
-    Reset, // the peer dropped the connection
-    AddressInUse, // something already holds that address
-    Closed, // the peer closed, or the handle is closed
-    Other,
-    NotFound,
-    PermissionDenied,
-    AlreadyExists,
-    InvalidInput, // an argument the operation rejects (a path with a NUL byte, a bad flag)
-    InvalidData, // bytes that do not decode
-    UnexpectedEnd, // the stream ended inside a unit the caller needs whole
-    TimedOut,
-    Interrupted, // a signal stopped the call; the platform layer retries it and never returns this kind
-    WouldBlock,
-    Unsupported, // the target has no such facility
-    OutOfMemory,
-    Cancelled,
-    LimitExceeded, // a size, count or descriptor limit
+    Refused, /// connection refused by peer
+    Unreachable, /// network unreachable or name resolution failed
+    Reset, /// connection reset by peer
+    AddressInUse, /// address or port already bound
+    Closed, /// peer closed connection or handle is closed
+    Other, /// unclassified OS error
+    NotFound, /// path, file, or entity does not exist
+    PermissionDenied, /// insufficient permissions
+    AlreadyExists, /// target already exists
+    InvalidInput, /// invalid argument rejected by operation
+    InvalidData, /// malformed or undecodable input bytes
+    UnexpectedEnd, /// stream ended before completing required read
+    TimedOut, /// operation exceeded deadline
+    Interrupted, /// signal interrupted call (retried internally by platform layer)
+    WouldBlock, /// non-blocking operation cannot make immediate progress
+    Unsupported, /// operation unavailable on this target
+    OutOfMemory, /// memory allocation failed
+    Cancelled, /// operation was cancelled
+    LimitExceeded, /// size, count, or descriptor limit exceeded
 }
 
-/// The operation that failed.
+/// Operating-system or I/O operation that produced an [`IoError`].
 @derive(Eq, Format)
 pub enum IoOp {
-    Other,
-    Open,
-    Close,
-    Read,
-    Write,
-    Seek,
-    Sync,
-    Stat,
-    ReadDir,
-    CreateDir,
-    RemoveDir,
-    Unlink,
-    Rename,
-    Link,
-    Symlink,
-    ReadLink,
-    RealPath,
-    SetPermissions,
-    SetTimes,
-    Lock,
-    Unlock,
-    Spawn,
-    Wait,
-    Kill,
-    Pipe,
-    ExePath,
-    CurrentDir,
-    SetCurrentDir,
-    TempDir,
-    SetEnv,
-    UnsetEnv,
-    Entropy,
-    Reserve,
-    Commit,
-    Protect,
-    Release,
-    Advise,
-    ThreadCreate,
-    ThreadJoin,
-    Signal,
-    Socket,
-    Connect,
-    Bind,
-    Listen,
-    Accept,
-    Send,
-    Recv,
-    Resolve,
-    Poll,
-    LoadLibrary,
-    Symbol,
-    GetEnv,
-    ThreadLocal,
-    ProcessId,
-    ResourceUsage,
-    SetLimit,
+    Other, /// unclassified operation
+    Open, /// open file or handle
+    Close, /// close file or handle
+    Read, /// read bytes
+    Write, /// write bytes
+    Seek, /// reposition stream offset
+    Sync, /// flush file data or metadata
+    Stat, /// query file metadata
+    ReadDir, /// read directory entries
+    CreateDir, /// create directory
+    RemoveDir, /// remove directory
+    Unlink, /// remove file or link
+    Rename, /// rename or move path
+    Link, /// create hard link
+    Symlink, /// create symbolic link
+    ReadLink, /// read symbolic link target
+    RealPath, /// canonicalize path
+    SetPermissions, /// change file permissions
+    SetTimes, /// change file timestamps
+    Lock, /// acquire file lock
+    Unlock, /// release file lock
+    Spawn, /// spawn child process
+    Wait, /// wait for child process
+    Kill, /// signal or terminate process
+    Pipe, /// create pipe
+    ExePath, /// query current executable path
+    CurrentDir, /// query current working directory
+    SetCurrentDir, /// change current working directory
+    TempDir, /// query temporary directory path
+    SetEnv, /// set environment variable
+    UnsetEnv, /// remove environment variable
+    Entropy, /// read OS cryptographic entropy
+    Reserve, /// reserve virtual memory range
+    Commit, /// commit virtual memory pages
+    Protect, /// change virtual memory protection
+    Release, /// release virtual memory range
+    Advise, /// issue virtual memory advice
+    ThreadCreate, /// create OS thread
+    ThreadJoin, /// join OS thread
+    Signal, /// configure or send OS signal
+    Socket, /// create network socket
+    Connect, /// connect socket
+    Bind, /// bind socket address
+    Listen, /// listen for incoming connections
+    Accept, /// accept incoming connection
+    Send, /// send socket data
+    Recv, /// receive socket data
+    Resolve, /// resolve network address or host
+    Poll, /// poll readiness events
+    LoadLibrary, /// load shared library
+    Symbol, /// resolve dynamic library symbol
+    GetEnv, /// read environment variable
+    ThreadLocal, /// access thread-local storage
+    ProcessId, /// query process identifier
+    ResourceUsage, /// query process resource usage
+    SetLimit, /// configure process resource limit
 }
 
-/// Why an I/O or operating-system operation failed. `code` is the native error number (`errno`, a Win32 or
-/// Winsock code), 0 when there is none. Error text is not identity: compare `kind`.
+/// Structured I/O or OS error combining a portable [`IoErrorKind`], native error code, and [`IoOp`].
 @derive(Eq, Format, ErrorSource)
 pub struct IoError {
-    pub kind: IoErrorKind,
-    pub code: i32,
-    pub op: IoOp,
+    pub kind: IoErrorKind, /// portable failure category
+    pub code: i32, /// native `errno`, Win32, or Winsock code (0 if none)
+    pub op: IoOp, /// operation that failed
 }
 
 extend IoError {
-    /// An error with no native code.
+    /// Construct an [`IoError`] with `code` set to 0.
     pub const fn new(kind: IoErrorKind, op: IoOp) IoError {
         return IoError { kind: kind, code: 0, op: op };
     }
-    /// The kind, for a caller that does not care about the number.
+
+    /// Return the portable [`IoErrorKind`].
     pub const fn kind(self: &IoError) IoErrorKind {
         return self.kind;
     }
 }
 
-/// Source location of a call site, supplied implicitly for a trailing `Caller` parameter on a
-/// function annotated with `@caller_location`.
+/// Call-site source location supplied implicitly to a trailing parameter of `@caller_location` functions.
 @derive(Copy, Eq)
 pub struct Caller {
-    pub file: str<'static>,
-    pub line: u32,
-    pub col: u32,
+    pub file: str<'static>, /// source file path
+    pub line: u32, /// 1-based line number
+    pub col: u32, /// 1-based column number
 }
 
 extend Caller as Clone {
@@ -221,6 +211,7 @@ extend Caller as Clone {
 }
 
 extend Caller {
+    /// Construct a [`Caller`] from explicit file path, line, and column.
     pub const fn new(file: str<'static>, line: u32, col: u32) Caller {
         return Caller { file: file, line: line, col: col };
     }

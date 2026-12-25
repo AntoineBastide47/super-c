@@ -1,47 +1,8 @@
-// Benchmarking. Import with `import std::testing::bench;`.
-//
-// A benchmark is a `pub fn` marked `@bench` in a file under `bench/`. `super-c bench` finds them the way
-// `super-c test` finds `@test` functions (no registry, no `main` to maintain), hands each one a `Bencher`
-// and prints one report per benchmark.
-//
-//     @bench
-//     pub fn parse_a_file(b: &mut bench::Bencher) {
-//         let src = load_fixture();       // setup: outside the loop, so it is not timed
-//         b.each(src.len() as i64);       // optional: report per byte as well as per round
-//         while b.running() {
-//             parse(src);                 // the measured work
-//             b.tally(1, 1);              // optional: work units done, and how many were validated
-//         }
-//     }
-//
-// `running()` is the whole protocol: it starts the clock, and each time round it stops the clock, keeps the
-// sample and decides whether another round is wanted. The rounds come in two phases:
-//
-//   1. throughput: `warmup` rounds first (the first one is kept apart as the COLD sample, since it pays for
-//      cold caches and lazily-started runtimes and is not the number anyone means), then `rounds` samples
-//      with allocation accounting OFF, so nothing but the clock reads touch the measured work. Each sample
-//      carries its wall time, the CPU cycles every thread of the process spent in it and the process CPU time.
-//   2. diagnostic: `diag_rounds` more rounds with allocation accounting ON, for the allocation calls and bytes
-//      per round. Their wall times are kept apart: the difference to the throughput median is what the
-//      accounting cost, and a diagnostic figure is never mixed into a throughput one.
-//
-// What is reported is the DISTRIBUTION (min, median, p95, p99 once there are a hundred samples, standard
-// deviation), since a single mean hides exactly the variance that makes a benchmark a lie. Memory is reported
-// after the rounds: the resident set (its peak is independent only when the runner gave the benchmark a fresh
-// process, which it does by default), the bytes mapped for task stacks, and what the task pool retains.
-//
-// Setup that has to happen INSIDE a round is excluded with `pause`/`resume`:
-//
-//     while b.running() {
-//         b.pause();
-//         let input = build_input();      // not counted
-//         b.resume();
-//         process(input);                 // counted
-//     }.
-//
-// Every report also goes to `$SC_BENCH_LOG` as one JSON object per line when that variable is set: the
-// build identity, the platform, the worker limits, the sample counts and every figure above.
-
+// Benchmark harness, distribution statistics, optimization barriers, and runner state (`Bencher`, `Run`).
+// Benchmarks run in two phases via `while b.running()`: warm-up plus timed throughput rounds
+// (wall time, CPU cycles, process CPU time) with allocation accounting disabled, followed by
+// diagnostic rounds with allocation accounting enabled. Reports distributions (min/median/p95/p99/sd),
+// resident/stack/pool memory, and optional JSONL records to `$SC_BENCH_LOG`.
 import stdio;
 import stdlib;
 import math;
@@ -50,32 +11,35 @@ import std::parallel::runtime as runtime;
 import std::parallel::blocking as blocking;
 import std::testing::bench_sys as sys;
 
-const DEFAULT_ROUNDS: i32 = 100; // throughput samples kept per benchmark (p99 needs a hundred)
-const DEFAULT_WARMUP: i32 = 1; // rounds run first; the first is the cold sample
-const DEFAULT_DIAG: i32 = 3; // diagnostic rounds, allocation accounting on
-const P99_MIN_SAMPLES: usize = 100; // below this a p99 is not reported
-const NO_P99: f64 = 0.0; // the p99 of too few samples
-const UNAVAILABLE: f64 = -1.0; // a figure whose counter this platform lacks
+const DEFAULT_ROUNDS: i32 = 100;
+const DEFAULT_WARMUP: i32 = 1;
+const DEFAULT_DIAG: i32 = 3;
+const P99_MIN_SAMPLES: usize = 100;
+const NO_P99: f64 = 0.0;
+const UNAVAILABLE: f64 = -1.0;
 
-static mut G_BUILD_ID: str<'static> = ""; // what the runner was built from (see `begin`)
-static mut G_FLAGS: str<'static> = ""; // the profile and C flags the runner was compiled with
-static mut G_FAILED: bool = false; // a benchmark reported a failure (see `fail`)
-static mut G_FRESH: bool = false; // every benchmark runs in a process of its own (see `Run::wants`)
-static mut G_BURN_NS: f64 = 0.0; // `burn`'s measured cost per iteration (see `calibrate`)
+static mut G_BUILD_ID: str<'static> = "";
+static mut G_FLAGS: str<'static> = "";
+static mut G_FAILED: bool = false;
+static mut G_FRESH: bool = false;
+static mut G_BURN_NS: f64 = 0.0;
 
-/// The distribution of a sample set: `summarize` fills one. `p99` is 0 and not reported below
-/// `P99_MIN_SAMPLES` samples.
+/// Descriptive statistics of a sorted sample set computed by [`summarize`].
+///
+/// Note: `p99` is `0.0` when `n < 100`.
 pub struct Summary {
-    pub n: usize,
-    pub min: f64,
-    pub median: f64,
-    pub p95: f64,
-    pub p99: f64,
-    pub mean: f64,
-    pub sd: f64, // population standard deviation
+    pub n: usize, /// number of samples
+    pub min: f64, /// smallest sample
+    pub median: f64, /// median (50th percentile)
+    pub p95: f64, /// 95th percentile
+    pub p99: f64, /// 99th percentile (`0.0` when `n < 100`)
+    pub mean: f64, /// arithmetic mean
+    pub sd: f64, /// population standard deviation
 }
 
-/// Sort `samples` in place and describe them. Panics: `samples` is empty (assert).
+/// Sort `samples` in place and compute its [`Summary`] distribution.
+///
+/// Panics: `samples` is empty.
 pub fn summarize(samples: &mut Vector<f64>) Summary {
     let n = samples.len();
     assert(n > 0);
@@ -105,8 +69,7 @@ pub fn summarize(samples: &mut Vector<f64>) Summary {
     };
 }
 
-/// A per-operation distribution as note text: `name` and its `unit`, then median, p95, p99 (when the
-/// samples allow one) and the maximum over `samples`, which are sorted in place. Empty samples give "".
+/// Format a sorted-in-place sample distribution as note text (`name`, `unit`, median/p95/p99/max), or `""` if empty.
 pub fn dist_text(name: str, unit: str, samples: &mut Vector<f64>) String {
     let mut t = String::new();
     if samples.len() == 0 {
@@ -132,45 +95,44 @@ pub fn dist_text(name: str, unit: str, samples: &mut Vector<f64>) String {
     return t;
 }
 
-/// One benchmark's driver: the loop condition, the clock, the counters and the samples it collects. The
-/// runner makes one per `@bench` function; a benchmark only ever calls the methods below.
+/// Per-benchmark timing driver, counter collector, and report formatter passed to `@bench` functions.
 @no_const
 pub struct Bencher {
     name: String,
-    units: i64, // work units per round (`each`); 0 reports per round only
+    units: i64,
     unit_name: String,
-    samples: Vector<f64>, // throughput phase: seconds per round, warm-ups excluded
-    cycles: Vector<f64>, // throughput phase: CPU cycles per round (every thread), when available
-    cpu: Vector<f64>, // throughput phase: process CPU nanoseconds per round
-    diag: Vector<f64>, // diagnostic phase: seconds per round
+    samples: Vector<f64>,
+    cycles: Vector<f64>,
+    cpu: Vector<f64>,
+    diag: Vector<f64>,
     extra: String,
     rounds: i32,
     warmup: i32,
     diag_rounds: i32,
-    done: i32, // rounds started so far, warm-ups included
-    diag_done: i32, // diagnostic rounds started so far
-    phase: i32, // 0 throughput, 1 diagnostic
-    cold: f64, // seconds of the very first round; negative when there was no warm-up round
-    t0: u64, // when the current round's clock started
-    excluded: u64, // ns paused out of the current round
-    pause_at: u64, // when `pause` stopped the clock; 0 when running
-    c0: i64, // cycle counter at the round start
-    p0: i64, // process CPU ns at the round start
-    a0: i64, // allocation calls at the round start (diagnostic phase)
-    b0: i64, // allocation bytes at the round start (diagnostic phase)
+    done: i32,
+    diag_done: i32,
+    phase: i32,
+    cold: f64,
+    t0: u64,
+    excluded: u64,
+    pause_at: u64,
+    c0: i64,
+    p0: i64,
+    a0: i64,
+    b0: i64,
     diag_calls: i64,
     diag_bytes: i64,
-    work: i64, // `tally`: work units the benchmark did, every round
-    ok: i64, // `tally`: of those, how many it validated
+    work: i64,
+    ok: i64,
     tallied: bool,
-    rss_before: i64, // resident bytes before the first round (-1 unavailable)
-    rss_after: i64, // resident bytes after the throughput rounds
-    stack_after: usize, // bytes mapped for task stacks after the throughput rounds
-    pool_after: usize, // bytes the task pool retains after the throughput rounds
+    rss_before: i64,
+    rss_after: i64,
+    stack_after: usize,
+    pool_after: usize,
 }
 
 extend Bencher {
-    /// A fresh benchmark named `name`. The runner calls this; a benchmark never needs to.
+    /// Construct a fresh [`Bencher`] with default round counts (100 throughput, 1 warmup, 3 diagnostic).
     pub fn new(name: str) Bencher {
         return Bencher {
             name: String::from_str(name),
@@ -207,48 +169,45 @@ extend Bencher {
         };
     }
 
-    /// How many throughput samples to keep (default 100). Call before the loop.
+    /// Set the number of throughput samples collected (default `100`; ignores `n <= 0`). Call before the loop.
     pub fn set_rounds(self: &mut Self, n: i32) {
         if n > 0 {
             self.rounds = n;
         }
     }
 
-    /// How many rounds to run first (default 1; the first is the cold sample). Call before the loop.
+    /// Set the number of warm-up rounds excluded from throughput stats (default `1`; first round is recorded as cold).
     pub fn set_warmup(self: &mut Self, n: i32) {
         if n >= 0 {
             self.warmup = n;
         }
     }
 
-    /// How many diagnostic rounds to run with allocation accounting on (default 3; 0 for a benchmark that
-    /// reads the allocation counters itself). Call before the loop.
+    /// Set the number of extra diagnostic rounds run with allocation accounting enabled (default `3`; `0` disables).
     pub fn set_diag_rounds(self: &mut Self, n: i32) {
         if n >= 0 {
             self.diag_rounds = n;
         }
     }
 
-    /// How many units of work one round does, so the report carries a per-unit cost as well as a per-round
-    /// one. `b.each(1000)` on a round that processes a thousand tasks gives "ns/op" per task.
+    /// Declare how many work units each round processes so the report includes per-unit nanoseconds.
     pub fn each(self: &mut Self, units: i64) {
         self.units = units;
     }
 
-    /// Rename the unit in the report ("op" by default): `b.unit("task")`, `b.unit("byte")`.
+    /// Set the unit label printed alongside per-unit timings (default `"op"`).
     pub fn unit(self: &mut Self, name: str) {
         self.unit_name.clear();
         self.unit_name.push_str(name);
     }
 
-    /// Anything else worth printing in this benchmark's report: a cache hit rate, a per-item latency.
-    /// Printed verbatim on the report's last row.
+    /// Replace the custom note printed on the report's final row and logged in JSONL.
     pub fn note(self: &mut Self, s: str) {
         self.extra.clear();
         self.extra.push_str(s);
     }
 
-    /// Append to the note, after what is already there.
+    /// Append `s` to the custom report note, separated by `"; "` when non-empty.
     pub fn note_more(self: &mut Self, s: str) {
         if self.extra.len() != 0 {
             self.extra.push_str("; ");
@@ -256,23 +215,23 @@ extend Bencher {
         self.extra.push_str(s);
     }
 
-    /// Record one round's work: `done` units performed, `ok` of them validated. Summed over every round
-    /// and printed; a benchmark whose `ok` falls short of `done` is a failed run (`fail` is called for it).
+    /// Accumulate `done` work units performed and `ok` validated in the current round.
+    ///
+    /// Note: [`Bencher::report`] fails the benchmark run if total `ok != done`.
     pub fn tally(self: &mut Self, done: i64, ok: i64) {
         self.work = self.work + done;
         self.ok = self.ok + ok;
         self.tallied = true;
     }
 
-    /// The loop condition. Stops the clock on the finished round, keeps it unless it was a warm-up,
-    /// and starts the next one. False when enough samples have been collected.
+    /// Advance the benchmark state machine: close the previous round, record samples, and start the next.
+    ///
+    /// Note: returns `false` once all warm-up, throughput, and diagnostic rounds finish.
     pub fn running(self: &mut Self) bool {
-        // The clock stops first; every counter is read outside the timed interval.
+        // Stop wall clock first so counter reads stay outside the timed interval.
         let now = platform::now_ns();
         if self.done > 0 {
             if self.pause_at != 0 {
-                // A benchmark that paused and never resumed still gets a usable number: the pause ends
-                // at `now`, so the round is never shorter than zero.
                 self.excluded = self.excluded + (now - self.pause_at);
                 self.pause_at = 0;
             }
@@ -292,7 +251,7 @@ extend Bencher {
                     }
                 }
             } else {
-                // The counters first: the push may allocate, and that call is the runner's.
+                // Read allocation counters before pushing `dt` so runner growth is not charged to the round.
                 self.diag_calls = self.diag_calls + (unsafe sys::sc_bs_alloc_calls() - self.a0);
                 self.diag_bytes = self.diag_bytes + (unsafe sys::sc_bs_alloc_bytes() - self.b0);
                 self.diag.push(dt);
@@ -328,14 +287,14 @@ extend Bencher {
         return true;
     }
 
-    /// Stop the clock for setup that should not be measured. Balanced by `resume`.
+    /// Pause the round timer to exclude per-round setup; pair with [`Bencher::resume`].
     pub fn pause(self: &mut Self) {
         if self.pause_at == 0 {
             self.pause_at = platform::now_ns();
         }
     }
 
-    /// Start the clock again after a `pause`.
+    /// Resume the round timer after [`Bencher::pause`].
     pub fn resume(self: &mut Self) {
         if self.pause_at != 0 {
             self.excluded = self.excluded + (platform::now_ns() - self.pause_at);
@@ -343,13 +302,12 @@ extend Bencher {
         }
     }
 
-    /// The throughput samples, in seconds, oldest first. For a benchmark that wants to report something of
-    /// its own.
+    /// Borrow the collected throughput samples in seconds (oldest first).
     pub fn samples(self: &Self) &Vector<f64> {
         return &self.samples;
     }
 
-    /// Print this benchmark's report and log its record. The runner calls this; a benchmark never needs to.
+    /// Print the formatted benchmark report to stdout and append a JSONL record to `$SC_BENCH_LOG`.
     pub fn report(self: &mut Self) {
         let n = self.samples.len();
         if n == 0 {
@@ -368,7 +326,6 @@ extend Bencher {
             fail(&what);
         }
         let sm = summarize(&mut self.samples);
-        // One labeled row per measure under the name; every row states its units.
         println("");
         println("{}", self.name.as_str());
         print_label("time (ms)");
@@ -396,7 +353,6 @@ extend Bencher {
             unsafe stdio::printf("%.1f ns\n".ptr() as *const char, sm.median * 1000000000.0 / self.units as f64);
         }
 
-        // Per-round resources of the throughput rounds, and the validated work.
         print_label("cpu");
         let mut cpu_ms: f64 = UNAVAILABLE;
         if self.cpu.len() != 0 {
@@ -423,7 +379,6 @@ extend Bencher {
             unsafe stdio::printf("%lld units, %lld validated\n".ptr() as *const char, self.work, self.ok);
         }
 
-        // Allocations (diagnostic rounds) and memory.
         print_label("alloc");
         let dn = self.diag.len();
         let mut calls_pr: f64 = UNAVAILABLE;
@@ -434,8 +389,6 @@ extend Bencher {
             bytes_pr = self.diag_bytes as f64 / dn as f64;
             let sd = summarize(&mut self.diag);
             diag_ms = sd.median * 1000.0;
-            // Mean figures over the diagnostic rounds: a fraction of a call keeps its digits, so the
-            // calls agree with the bytes they requested (one 64 B call in 3 rounds: 0.33 calls, 21 B).
             let cfmt = if (calls_pr as i64) as f64 == calls_pr {
                 "%.0f calls, "
             } else {
@@ -452,8 +405,6 @@ extend Bencher {
                 );
             }
             unsafe stdio::printf("; counted in %zu extra rounds, median %.3f ms".ptr() as *const char, dn, diag_ms);
-            // The accounting's cost against the throughput median, which a round under the clock's
-            // resolution measures as zero: no ratio then.
             if sm.median > 0.0 {
                 unsafe stdio::printf(" (%+.1f%%)".ptr() as *const char, (sd.median / sm.median - 1.0) * 100.0);
             }
@@ -492,7 +443,6 @@ extend Bencher {
             println("{}", self.extra.as_str());
         }
 
-        // The record.
         let mut js = String::with_capacity(1024);
         js.push_str("{\"v\":1,\"name\":");
         json_str(&mut js, &self.name);
@@ -567,12 +517,10 @@ extend Bencher {
     }
 }
 
-// A report row's label, indented and padded to one column.
 fn print_label(label: str) {
     unsafe stdio::printf("  %-14.*s".ptr() as *const char, label.len() as i32, label.ptr() as *const char);
 }
 
-// `bytes` in the largest unit that keeps it at 1 or more: B, KiB or MiB.
 fn print_bytes(bytes: f64) {
     if bytes < 1024.0 {
         unsafe stdio::printf("%.0f B".ptr() as *const char, bytes);
@@ -591,7 +539,6 @@ const fn median_of(v: &Vector<f64>) f64 {
     return v[n / 2];
 }
 
-// A stable name for what the cycle counter covers.
 fn cycles_scope_name() str<'static> {
     let s = unsafe sys::sc_bs_cycles_scope();
     if s == 0 {
@@ -609,7 +556,7 @@ fn cycles_scope_name() str<'static> {
     return "all threads, kernel excluded";
 }
 
-/// Append `s` inside a JSON string, escaped.
+/// Append `s` as a JSON-escaped quoted string to `js`.
 pub fn json_str(js: &mut String, s: str) {
     js.push_byte(b'"');
     for i in 0..s.len() {
@@ -626,7 +573,7 @@ pub fn json_str(js: &mut String, s: str) {
     js.push_byte(b'"');
 }
 
-/// Append a distribution as `,"name":{...}`; `scale` converts the samples' unit to the reported one.
+/// Append `,"name":{...}` encoding `sm` scaled by `scale` to `js`.
 pub fn json_dist(js: &mut String, name: str, sm: &Summary, scale: f64) {
     js.push_str(",\"");
     js.push_str(name);
@@ -647,7 +594,7 @@ pub fn json_dist(js: &mut String, name: str, sm: &Summary, scale: f64) {
     js.push_byte(b'}');
 }
 
-/// Append the record fields every log line shares: build, flags, platform, CPU, worker limits.
+/// Append shared build, flag, OS, architecture, CPU, and worker-pool identity fields to `js`.
 pub fn json_identity(js: &mut String) {
     js.push_str(",\"build\":");
     json_str(js, unsafe G_BUILD_ID);
@@ -679,8 +626,7 @@ pub fn json_identity(js: &mut String) {
     );
 }
 
-/// Append one line to `$SC_BENCH_LOG` when it is set. A file that cannot be opened is a failed run: a
-/// record the caller asked for and did not get is not a result.
+/// Append one JSONL record line to `$SC_BENCH_LOG` when set; marks the run failed if opening fails.
 pub fn log_line(line: str) {
     let outp = stdlib::getenv("SC_BENCH_LOG");
     if outp == null {
@@ -699,19 +645,15 @@ pub fn log_line(line: str) {
     unsafe stdio::fclose(f);
 }
 
-// --- the optimisation barrier ---------------------------------------------------------------------------
-
-/// Consume `v`: the computation that produced it cannot be deleted or folded past this call, whatever the
-/// optimiser proves about it. A store behind a compiler memory barrier in the platform glue.
+/// Prevent dead-code elimination or constant folding of `v` via an external compiler memory barrier.
 pub fn black_box(v: u64) {
     unsafe sys::sc_bs_sink(v);
 }
 
-/// `rounds` iterations of a dependent multiply-add chain: arithmetic a task can be given so it is not pure
-/// scheduling. The chain starts from the barrier's last value (a load behind a compiler memory barrier), so
-/// the result is unknown at compile time however constant `rounds` is; the caller feeds the result to
-/// `black_box`. The multiplier is that value too: with a constant one, LLVM 22 folds eight steps into one
-/// multiply-add by the eighth power. Unsigned, so it wraps at width where the signed form would trap.
+/// Execute `rounds` iterations of a data-dependent multiply-add chain seeded from the barrier sink.
+///
+/// Note: feed the return value to [`black_box`]; both seed and multiplier are runtime-opaque so
+/// LLVM cannot close-form or fold multi-step powers.
 pub fn burn(rounds: i64) u64 {
     let k: u64 = unsafe sys::sc_bs_sunk() | 1;
     let mut acc = k;
@@ -721,14 +663,12 @@ pub fn burn(rounds: i64) u64 {
     return acc;
 }
 
-/// `burn`'s cost per iteration, in nanoseconds, measured by `calibrate`; 0 before it ran.
+/// Return the calibrated nanoseconds per iteration of [`burn`] (`0.0` before [`begin`]).
 pub fn burn_ns_per_iter() f64 {
     return unsafe G_BURN_NS;
 }
 
-// Measure `burn` once per process and fail the run when the loop is not being executed: a dependent 64-bit
-// multiply chain cannot run under a quarter of a nanosecond per iteration on any current core, so a figure
-// below that means the optimiser deleted or closed-formed the work the benchmarks charge tasks with.
+// Fail if the dependent multiply chain runs below 0.25 ns/iter, indicating the barrier was optimized away.
 fn calibrate() {
     let n: i64 = 1 << 22;
     let mut best: f64 = 0.0;
@@ -746,10 +686,6 @@ fn calibrate() {
     }
 }
 
-// --- the runner ---------------------------------------------------------------------------------------
-
-// The benchmark selection from the runner's arguments: the text after `--filter=`, or "" when every
-// benchmark runs.
 const fn filter_of<'a>(argv: &Vector<str<'a>>) str<'a> {
     for i in 0..argv.len() {
         let a = argv[i];
@@ -760,7 +696,6 @@ const fn filter_of<'a>(argv: &Vector<str<'a>>) str<'a> {
     return "";
 }
 
-// Whether the benchmark called `name` runs under `filter`: a substring match, and "" selects all.
 const fn selected(name: str, filter: str) bool {
     return filter.len() == 0 || name.contains(filter);
 }
@@ -774,14 +709,13 @@ const fn has_flag(argv: &Vector<str>, flag: str) bool {
     return false;
 }
 
-/// Printed once before the first benchmark. `build_id` names the sources the runner was built from
-/// (the checkout's commit, "-dirty" appended when it had local changes) and `flags` the profile and C
-/// flags it was compiled with. Opens the cycle counter while the process still has one thread, and
-/// calibrates the optimisation barrier. `pub` for the generated runner.
+/// Initialize the benchmark runner with `build_id` and `flags`, open cycle counters, and calibrate [`burn`].
+///
+/// Note: must be called on the main thread before any worker or blocking pool spawns threads.
 pub fn begin(build_id: str<'static>, flags: str<'static>) {
     unsafe G_BUILD_ID = build_id;
     unsafe G_FLAGS = flags;
-    let _ = unsafe sys::sc_bs_cycles_scope(); // opens the counters while this is the only thread
+    let _ = unsafe sys::sc_bs_cycles_scope();
     calibrate();
     let mut cpu = Array::<char, 256>::new();
     if unsafe sys::sc_bs_cpu_model(&mut cpu[0], 256) != 0 {
@@ -807,38 +741,36 @@ pub fn begin(build_id: str<'static>, flags: str<'static>) {
     );
 }
 
-/// The identity `begin` was given.
+/// Return the `build_id` string supplied to [`begin`].
 pub fn build_id() str<'static> {
     return unsafe G_BUILD_ID;
 }
 
-/// A benchmark could not measure what it claims to: the run exits nonzero after every benchmark ran.
+/// Mark the benchmark run as failed with reason `what` (printed to stderr; causes non-zero exit).
 pub fn fail(what: str) {
     unsafe G_FAILED = true;
     eprintln("bench: FAILED: {}", what);
 }
 
-// Release every runtime pool a benchmark may have started. The blocking pool has threads of its own that
-// `runtime::shutdown` does not join, so it goes first; both are no-ops when nothing started them.
+// Join blocking pool before runtime shutdown because blocking threads are managed separately.
 fn shutdown_pools() {
     blocking::shutdown();
     runtime::shutdown();
 }
 
-/// The generated runner's state: the selection, the process mode and the count of benchmarks run. The
-/// runner calls each benchmark directly, never through a fn value: the coroutine and cancellation
-/// reachability is package-wide, so a benchmark held as a fn value makes every fn-value call of the code
-/// it reaches a cancellation edge, and the benchmark no longer runs the code it measures. `pub` for the
-/// generated runner.
+/// Runner session state tracking `--filter`, fork isolation, and executed benchmark count.
+///
+/// Note: generated runners invoke `@bench` functions directly rather than through function values
+/// to keep package-wide coroutine/cancellation reachability accurate.
 pub struct Run {
     filter: String,
     can_fork: bool,
-    ran: i32, // benchmarks selected so far
-    child: bool, // this process is the forked child of one benchmark
+    ran: i32,
+    child: bool,
 }
 
 extend Run {
-    /// The run the runner's arguments ask for: `--filter=S` selects, `--in-process` forks no child.
+    /// Parse runner arguments (`--filter=SUBSTR`, `--in-process`) into a [`Run`] controller.
     pub fn new(argv: &Vector<str>) Run {
         return Run {
             filter: String::from_str(filter_of(argv)),
@@ -848,10 +780,9 @@ extend Run {
         };
     }
 
-    /// Whether the benchmark called `name` runs in this process now. A selected benchmark runs in a forked
-    /// process of its own (so its peak resident set and its runtime pools are its alone, and a crash fails
-    /// only it), unless `--in-process` is given or the platform has no fork: the parent waits for the child
-    /// here and gets false.
+    /// Decide whether `name` runs in this process, forking an isolated child by default when supported.
+    ///
+    /// Note: in parent mode, waits for the forked child, records non-zero exits via [`fail`], and returns `false`.
     pub fn wants(self: &mut Self, name: str) bool {
         if !selected(name, &self.filter) {
             return false;
@@ -863,15 +794,12 @@ extend Run {
         unsafe sys::sc_bs_flush();
         let pid = unsafe sys::sc_bs_fork();
         if pid == 0 {
-            // The child: this one benchmark, then its exit code goes back through `main` (`done`), so the
-            // runner's own frames are released and the leak tracker's exit report sees a clean process.
             unsafe G_FRESH = true;
-            unsafe G_FAILED = false; // an earlier benchmark's failure is the parent's, not this one's
+            unsafe G_FAILED = false;
             self.child = true;
             return true;
         }
         if pid < 0 {
-            // No fork here (Windows, wasm): the rest of the run stays in this process.
             self.can_fork = false;
             return true;
         }
@@ -890,8 +818,7 @@ extend Run {
         return false;
     }
 
-    /// After the benchmark `wants` selected ran with `b`: its report unless `quiet`. In a forked child the
-    /// runtime pools are released and the result is the exit code `main` must return now; else -1.
+    /// Finish one benchmark: print/log `b` unless `quiet`, shut down pools in a child, and return exit code (`-1` in parent).
     pub fn done(self: &Self, b: &mut Bencher, quiet: bool) i32 {
         if !quiet {
             b.report();
@@ -907,9 +834,9 @@ extend Run {
         };
     }
 
-    /// After the last benchmark: release the runtime pools, print how many ran, and return the process exit
-    /// code. A filter that selected nothing is an error, as a mistyped name would otherwise report success;
-    /// so is any `fail`.
+    /// Finalize the benchmark session, shut down runtime pools, print summary count, and return process exit code.
+    ///
+    /// Note: returns `1` if a non-empty filter matched zero benchmarks or any benchmark called [`fail`].
     pub fn end(self: &Self) i32 {
         shutdown_pools();
         println("");

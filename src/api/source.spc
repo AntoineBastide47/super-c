@@ -1,23 +1,21 @@
-// The compiler API's source input: file providers, which a session reads every file through, and byte-range
-// edits. A provider answers for whole files and directory listings; the session keeps editor buffers and
-// generated text above it. Paths are the provider's own names: the host's for `DiskFiles`, any `/`-separated
-// names for `MemoryFiles`.
+// Virtual filesystem providers (`FileProvider`, `DiskFiles`, `MemoryFiles`) and validated byte-range
+// text edits (`Edit`, `apply_edits`) for Compiler API sessions.
+// `apply_edits` validates UTF-8 boundaries and non-overlap before producing edited text.
 import std::platform::fs;
 import api::errors as *;
 
-/// A file system a session reads its sources and its `build.toml` through.
+/// Abstract read-only source file and directory provider for compiler sessions.
+/// Implementations return `Ok(false)` when a path does not exist and `Err(IoError)` on I/O failures.
 pub interface FileProvider {
-    /// Put the bytes of file `path` into `out`: true, or false when `path` names no file.
     fn read(self: &mut Self, path: str, out: &mut String) Result<bool, IoError>;
-    /// Push the names directly in directory `dir` into `out`, in any order: true, or false when `dir`
-    /// names no directory.
     fn list(self: &mut Self, dir: str, out: &mut Vector<String>) Result<bool, IoError>;
 }
 
-/// The host's file system.
+/// `FileProvider` reading files and directories directly from the host filesystem.
 pub struct DiskFiles {}
 
 extend DiskFiles as FileProvider {
+    /// Read regular file `path` into `out`; returns `Ok(false)` if missing or not a regular file.
     pub fn read(self: &mut Self, path: str, out: &mut String) Result<bool, IoError> {
         let mut f = switch fs::open(path, fs::OpenOptions { read: true }) {
             Ok(f) => f,
@@ -42,6 +40,7 @@ extend DiskFiles as FileProvider {
         return Ok(true);
     }
 
+    /// Append entry names of directory `dir` to `out`; returns `Ok(false)` if `dir` does not exist.
     pub fn list(self: &mut Self, dir: str, out: &mut Vector<String>) Result<bool, IoError> {
         let mut d = switch fs::read_dir(dir) {
             Ok(d) => d,
@@ -53,7 +52,6 @@ extend DiskFiles as FileProvider {
                 };
             },
         };
-        // Bounded by the entries of the directory.
         while let Some(r) = d.next() {
             out.push(String::from_str(r?.name));
         }
@@ -61,28 +59,27 @@ extend DiskFiles as FileProvider {
     }
 }
 
-/// Files held in memory, by name, optionally above the host's files. A directory is every name prefix that
-/// ends before a `/`, and with the host's files below, every host directory too.
+/// In-memory file overlay table, optionally backed by `DiskFiles` and confined to canonical roots.
 pub struct MemoryFiles {
     names: Vector<String>,
     texts: Vector<String>,
     disk: bool,
-    roots: Vector<String>, // real paths: the host files read lie in one; empty: any
+    roots: Vector<String>,
 }
 
 extend MemoryFiles {
-    /// Memory files alone.
+    /// Create an empty memory-only provider that never falls back to disk.
     pub fn new() MemoryFiles {
         return MemoryFiles { names: Vector::<String>::new(), texts: Vector::<String>::new(), disk: false };
     }
 
-    /// Memory files above the host's: a name the memory does not hold reads from the host.
+    /// Create an overlay provider that falls back to `DiskFiles` for paths not stored in memory.
     pub fn over_disk() MemoryFiles {
         return MemoryFiles { names: Vector::<String>::new(), texts: Vector::<String>::new(), disk: true };
     }
 
-    /// Memory files above the host's files under directories `roots`: a host path is read or listed only
-    /// when its real path (symbolic links resolved) lies in a root. `IoError` when a root does not resolve.
+    /// Create an overlay provider backed by disk only within the canonicalized `roots` directories.
+    /// Errors: returns `IoError` if any root cannot be canonicalized.
     pub fn over_disk_within(roots: Slice<String>) Result<MemoryFiles, IoError> {
         let mut m = MemoryFiles::over_disk();
         for i in 0..roots.len() {
@@ -91,7 +88,6 @@ extend MemoryFiles {
         return Ok(m);
     }
 
-    // Whether the host's file `path` may be read: no roots, or its real path lies in one.
     fn reachable(self: &Self, path: str) bool {
         if self.roots.len() == 0 {
             return true;
@@ -112,7 +108,7 @@ extend MemoryFiles {
         return false;
     }
 
-    /// Set file `name` to `text`, added when new.
+    /// Insert or replace the in-memory contents of `name` with `text`.
     pub fn set(self: &mut Self, name: str, text: str) {
         for i in 0..self.names.len() {
             if self.names[i].as_str() == name {
@@ -124,7 +120,7 @@ extend MemoryFiles {
         self.texts.push(String::from_str(text));
     }
 
-    /// Remove file `name`; false when it is not there.
+    /// Remove `name` from the in-memory overlay; returns true if an entry existed.
     pub const fn remove(self: &mut Self, name: str) bool {
         for i in 0..self.names.len() {
             if self.names[i].as_str() == name {
@@ -138,6 +134,7 @@ extend MemoryFiles {
 }
 
 extend MemoryFiles as FileProvider {
+    /// Read `path` from the overlay, or from disk when disk fallback is enabled and permitted.
     pub fn read(self: &mut Self, path: str, out: &mut String) Result<bool, IoError> {
         for i in 0..self.names.len() {
             if self.names[i].as_str() == path {
@@ -153,6 +150,7 @@ extend MemoryFiles as FileProvider {
         return Ok(false);
     }
 
+    /// List deduplicated child entries of `dir` across in-memory overlays and permitted disk fallback.
     pub fn list(self: &mut Self, dir: str, out: &mut Vector<String>) Result<bool, IoError> {
         let base = out.len();
         let mut found = false;
@@ -202,16 +200,15 @@ extend MemoryFiles as FileProvider {
     }
 }
 
-/// One replacement: bytes `[start, end)` of a text become `text`.
+/// Replacement of UTF-8 byte range `[start, end)` with `text`.
 pub struct Edit {
     pub start: u32,
     pub end: u32,
     pub text: String,
 }
 
-/// `text` with `edits` applied into `out`. Every offset is a byte offset into `text` on a UTF-8 character
-/// boundary; edits do not overlap, and inserts at one offset apply in their order. Any other edit set is
-/// `InvalidArgument`, with `out` unchanged.
+/// Apply non-overlapping UTF-8-aligned `edits` to `text` and store the result in `out`.
+/// Errors: `InvalidArgument` if any range is out of bounds, splits a UTF-8 codepoint, or overlaps.
 pub fn apply_edits(text: str, edits: Slice<Edit>, out: &mut String) Result<Unit, ApiError> {
     let mut order = Vector::<u32>::with_capacity(edits.len());
     for i in 0..edits.len() {
@@ -221,7 +218,6 @@ pub fn apply_edits(text: str, edits: Slice<Edit>, out: &mut String) Result<Unit,
         }
         order.push(i as u32);
     }
-    // By start, an insert before a replacement at its offset.
     order.sort_stable_by_key(|i: &u32| edits[(*i) as usize].start as u64 << 32 | edits[(*i) as usize].end as u64);
     for k in 1..order.len() {
         if edits[order[k] as usize].start < edits[order[k - 1] as usize].end {
@@ -241,7 +237,6 @@ pub fn apply_edits(text: str, edits: Slice<Edit>, out: &mut String) Result<Unit,
     return Ok(Unit {});
 }
 
-// Whether byte offset `at` of `text` starts a character or ends the text.
 const fn boundary(text: str, at: u32) bool {
     return at as usize == text.len() || (text.byte_at(at as usize) & 0xC0) != 0x80;
 }

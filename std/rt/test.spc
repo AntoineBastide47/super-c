@@ -1,12 +1,8 @@
-// The test runner of a `super-c test` build. The generated `__test_main.c` holds the test table (each
-// test's display name, wrapper, `should_panic` flag and timeout) and a `main` that hands it to
-// `sc_test_main`. The runner selects the tests (`--filter`, `--shard` balanced by recorded durations), runs
-// each in its own process (POSIX forks, Windows runs this binary again with `--run-one`), or all in this
-// process with `--no-fork`, enforces the timeouts and reports. Each test's output goes to its own capture
-// file, replayed only when the test fails, in a `failures:` section after the run; `--quiet` also drops
-// the per-test `ok` lines. The process tree shares one jobserver budget with the compiler that started it
-// (`SC_JOBSERVER`, src/driver_shim.spc). The loader adds this module to test builds only
-// (`Package::rt_test`).
+// Built-in test runner linked into `super-c test` binaries (`sc_test_main`).
+// Selects tests (`--filter`, `--shard`), executes each test in an isolated child process (or
+// in-process under `--no-fork`), captures output per test, enforces timeouts, and shares the
+// compiler's `SC_JOBSERVER` token budget.
+
 import stdio;
 import stdlib;
 import errno;
@@ -19,10 +15,8 @@ import fcntl;
 import filesystem;
 import std::mem::ptr;
 
-// One test of the table: its wrapper runs it with the global env (null without one).
 type TestFn = fn(*mut void);
 
-// The test table of the generated `main`: entry `i` of each array describes test `i`.
 struct Table {
     pub n: usize,
     pub names: *const *const char,
@@ -48,7 +42,6 @@ extend Table {
     }
 
     @platform(!wasm)
-    // The seconds test `i` may run: its own `@test(timeout = N)`, else the run's `--timeout` (0: none).
     const fn limit(self: &Table, i: usize, timeout: i32) u32 {
         let own = unsafe self.timeouts[i];
         if own != 0 {
@@ -62,7 +55,6 @@ extend Table {
     }
 }
 
-// The runner's options.
 struct Opts {
     pub jobs: i32,
     pub no_fork: bool,
@@ -75,23 +67,19 @@ struct Opts {
     pub filter_file: str<'static>,
     pub weights: str<'static>,
     pub record: str<'static>,
-    // Windows: the child mode (`--run-one=I`, -1: the parent) and its capture file.
     pub run_one: i32,
     pub capture: str<'static>,
 }
 
-// A failed test: its output and how its process ended.
 struct Failure {
     pub test: usize,
     pub out: String,
     pub why: String,
 }
 
-// The exit code of a runner that cannot go on.
 const BROKEN: i32 = 101;
 
 extern "C" {
-    // The runtime's entry points (std/rt/base.spc), by C symbol.
     fn sc_lk_fork_child_reset();
     fn sc_lk_report_now();
 }
@@ -103,11 +91,9 @@ extern "C" {
 
 @platform(!windows)
 extern "C" {
-    // The environment: no header the build's POSIX level includes declares it.
     static mut environ: *mut *mut char;
 }
 
-// The environment's entries.
 @platform(!windows)
 fn env_block() *mut *mut char {
     return unsafe environ;
@@ -115,11 +101,9 @@ fn env_block() *mut *mut char {
 
 @platform(windows)
 extern "C" "stdlib.h" {
-    // The C runtime's environment block: `_environ` is a macro over this accessor.
     fn __p__environ() *mut *mut *mut char;
 }
 
-// The environment's entries.
 @platform(windows)
 fn env_block() *mut *mut char {
     return unsafe *__p__environ();
@@ -137,10 +121,6 @@ extern "C" "string.h" {
     fn strerror(code: i32) *mut char;
 }
 
-// A failing test aborts: its report adds the thread's last error code, which a failed open, spawn or write
-// the test made often explains (errno is reset when the test starts; a code may still predate the
-// failure). Then the default action runs: abort ends the process when the handler returns (POSIX by
-// SIGABRT, Windows with exit code 3).
 fn on_abort(_sig: i32) {
     let e = errno::errno();
     if e != 0 {
@@ -149,16 +129,13 @@ fn on_abort(_sig: i32) {
     unsafe stdio::fflush(stdio::stderr());
 }
 
-// A forked `should_panic` child catches SIGABRT and exits 134 directly, avoiding OS crash-report
-// generation (macOS ReportCrash) while preserving the expected-panic exit status (`run_pool`).
 @platform(macos | ios | linux | android)
 fn on_expected_abort(_sig: i32) {
     unsafe exit_now(134);
 }
 
-/// Run the tests of the table the generated `main` passes (`names`, `fns`, `panics` and `timeouts` hold
-/// `n` entries each) with the command line `argv`; the exit code: the failures, at most 100, 2 for a bad
-/// argument, 101 when the runner cannot go on.
+/// Runs the compiled test suite described by `tests[0..count]` using CLI arguments `(argc, argv)`,
+/// returning `0` if all selected tests pass or non-zero on failure.
 @export("sc_test_main")
 pub fn test_main(
     argc: i32,
@@ -180,7 +157,6 @@ pub fn test_main(
         genv_init: genv_init,
         genv_free: genv_free,
     };
-    // Forked children must not inherit (and flush again) buffered lines.
     unsafe setvbuf(stdio::stdout(), null, _IOLBF, 0);
     prepare_stderr();
     unsafe signal::signal(signal::SIGABRT, on_abort);
@@ -285,8 +261,6 @@ pub fn test_main(
     };
 }
 
-// Apply one command-line argument to `o`; false (after a message) for a malformed or unknown one: a
-// misspelled option must not quietly run the whole suite.
 fn parse_arg(a: str<'static>, o: &mut Opts) bool {
     if a.starts_with("--jobs=") {
         o.jobs = leading_int(a.slice(7, a.len()));
@@ -338,7 +312,6 @@ fn parse_arg(a: str<'static>, o: &mut Opts) bool {
     return true;
 }
 
-// The decimal integer `s` starts with, 0 without one (as C's atoi).
 const fn leading_int(s: str) i32 {
     let mut e: usize = 0;
     if e < s.len() && (s.byte_at(0) == b'-' || s.byte_at(0) == b'+') {
@@ -350,18 +323,12 @@ const fn leading_int(s: str) i32 {
     return s.slice(0, e).parse_i32().unwrap_or(0);
 }
 
-// ---- selection and durations ----------------------------------------------------------------------------
-
-// Test durations, one `<seconds>\t<name>` line per test (`#` starts a comment): read by `--weights` to
-// balance the shards, merged by `--record` with what this run measured (`dur`, -1: not run).
 struct Durations {
     pub dur: Vector<f64>,
     pub known: Vector<f64>,
-    // The test indexes sorted by name, for `find`.
     pub by_name: Vector<u32>,
 }
 
-// A test index with its name, sorted by name.
 struct Named {
     pub name: str<'static>,
     pub i: u32,
@@ -383,7 +350,6 @@ extend Durations {
         }
     }
 
-    // The index of the test named `name`, or -1 when this binary does not have it.
     const fn find(self: &Durations, t: &Table, name: str) isize {
         let mut lo: isize = 0;
         let mut hi = self.by_name.len() as isize - 1;
@@ -403,7 +369,6 @@ extend Durations {
         return -1;
     }
 
-    // Fill `known` from the file at `path` (-1 for a test it does not name); false when it cannot be read.
     fn read(self: &mut Durations, t: &Table, path: str) bool {
         for i in 0..t.n {
             self.known.set(i, -1.0);
@@ -433,10 +398,6 @@ extend Durations {
         return true;
     }
 
-    // Merge this run's durations into the file at `path`: a test that ran gets its new time, one that did
-    // not keeps its old one, and a name the suite no longer has is dropped. A filtered run's binary has
-    // only the files with a match, so there a name the binary does not have keeps its line. Written whole
-    // through a temp file, sorted by name so the file diffs line by line.
     fn write(self: &mut Durations, t: &Table, path: str, filtered: bool) {
         let _ = self.read(t, path);
         let mut lines = Vector::<Line>::new();
@@ -485,7 +446,6 @@ extend Durations {
             return;
         }
         let mut p = String::from_str(path);
-        // A rename over an existing file fails on Windows.
         let _ = unsafe stdio::remove(p.cstr());
         if unsafe stdio::rename(tmp.cstr(), p.cstr()) != 0 {
             unsafe stdio::perror(p.cstr());
@@ -493,7 +453,6 @@ extend Durations {
     }
 }
 
-// One line of a durations file.
 struct Line {
     pub name: String,
     pub secs: f64,
@@ -504,7 +463,6 @@ const fn line_cmp(a: &Line, b: &Line) i32 {
     return a.name.as_str().cmp(&bn);
 }
 
-// The seconds and the name of one `<seconds>\t<name>` line; None for a comment or a line without a tab.
 const fn duration_line<'a>(line: str<'a>) Option<(f64, str<'a>)> {
     if line.starts_with("#") {
         return None;
@@ -522,7 +480,6 @@ const fn duration_line<'a>(line: str<'a>) Option<(f64, str<'a>)> {
     return Some((leading_f64(line.slice(0, tab as usize)), name));
 }
 
-// The decimal number `s` starts with, 0 without one (as C's atof on the files this runner writes).
 const fn leading_f64(s: str) f64 {
     let mut e: usize = 0;
     while e < s.len() && (s.byte_at(e) >= b'0' && s.byte_at(e) <= b'9' || s.byte_at(e) == b'.' || e == 0 && s.byte_at(e) == b'-') {
@@ -531,18 +488,11 @@ const fn leading_f64(s: str) f64 {
     return s.slice(0, e).parse_f64().unwrap_or(0.0);
 }
 
-// The tests of shard `o.shard` of `o.shards` among those the filter matches. Without durations the
-// matches are dealt round-robin in table order; with them (`o.weights`), each match (the longest first)
-// goes to the shard with the least time so far (ties: the lowest shard), and a test the file does not
-// name counts as the median known duration. Every shard computes the same assignment. In forked runs
-// (`!o.no_fork`), the selected tests run longest-first so slow tests start immediately and do not straggle
-// at the tail; `--no-fork` keeps table order.
 const fn str_cmp(a: &String, b: &String) i32 {
     let bn = b.as_str();
     return a.as_str().cmp(&bn);
 }
 
-// Read `--filter-file`: one test name (or `module::` prefix) per line, `#` comments and blanks skipped.
 fn load_filter_file(path: str, exact: &mut Vector<String>, pref: &mut Vector<String>) bool {
     let text = switch read_file(path) {
         Some(s) => s,
@@ -674,13 +624,11 @@ fn choose(t: &Table, o: &Opts, d: &mut Durations, allow_exact: &Vector<String>, 
     return sel;
 }
 
-// A test index with its weight.
 struct Weighted {
     pub i: usize,
     pub secs: f64,
 }
 
-// The longest first; equal ones in table order.
 const fn weighted_cmp(a: &Weighted, b: &Weighted) i32 {
     if a.secs != b.secs {
         return if a.secs < b.secs {
@@ -706,10 +654,6 @@ const fn f64_cmp(a: &f64, b: &f64) i32 {
     };
 }
 
-// ---- the run's results ------------------------------------------------------------------------------------
-
-// The slowest tests a forked run reports, longest first: what a timeout (`--timeout`, `@test(timeout = N)`)
-// must leave room for on the machine that ran them.
 const SLOWEST: usize = 5;
 
 struct Run {
@@ -723,7 +667,6 @@ struct Run {
 
 extend Run {
     @platform(!wasm)
-    // Record test `ti`'s run time `secs`.
     fn note(self: &mut Run, d: &mut Durations, ti: usize, secs: f64) {
         d.dur.set(ti, secs);
         let mut k: usize = 0;
@@ -764,7 +707,6 @@ extend Run {
     }
 
     @platform(!wasm)
-    // A test that ended as declared.
     fn pass(self: &mut Run, t: &Table, o: &Opts, ti: usize) {
         if !o.quiet {
             let how = if t.should_panic(ti) {
@@ -778,14 +720,11 @@ extend Run {
     }
 
     @platform(!wasm)
-    // A failed test, its captured output `out` and `why` it failed.
     fn fail(self: &mut Run, ti: usize, out: String, why: String) {
         self.fails.push(Failure { test: ti, out: out, why: why });
     }
 }
 
-// The failures, together, after the run: each test's captured output under its own header, how the process
-// ended, then the bare list of names.
 fn report_failures(t: &Table, fails: &Vector<Failure>) {
     println("\nfailures:");
     for k in 0..fails.len() {
@@ -807,17 +746,10 @@ fn report_failures(t: &Table, fails: &Vector<Failure>) {
 }
 
 @platform(!wasm)
-// `why` of a timed-out test.
 fn timed_out_why(limit: u32) String {
     return format("timed out after {} s", limit);
 }
 
-// ---- the in-process run -----------------------------------------------------------------------------------
-
-// Run every selected test in this process: nothing is captured, and a failure ends the run where it
-// happens, so no `should_panic` test can run. There is no per-test process, so the run restores the
-// environment and the working directory itself: tests set compiler switches (SC_INLINE, SC_BCE, ...) and
-// rely on the fork for isolation.
 fn run_in_process(t: &Table, o: &Opts, sel: &Vector<usize>, genv: *mut void, r: &mut Run) i32 {
     for k in 0..sel.len() {
         let i = sel[k];
@@ -849,7 +781,6 @@ fn run_in_process(t: &Table, o: &Opts, sel: &Vector<usize>, genv: *mut void, r: 
     return 0;
 }
 
-// The environment's entries, copied.
 fn env_snapshot() Vector<String> {
     let mut v = Vector::<String>::new();
     let e = env_block();
@@ -861,10 +792,7 @@ fn env_snapshot() Vector<String> {
     return v;
 }
 
-// Make the environment equal `snap` again: unset each variable it lacks, then set each one whose value
-// changed.
 fn env_restore(snap: &Vector<String>) {
-    // Unsetting a variable compacts the environment, so the index advances only past kept entries.
     let mut i: usize = 0;
     loop {
         let e = env_block();
@@ -910,9 +838,6 @@ fn env_restore(snap: &Vector<String>) {
     }
 }
 
-// ---- files --------------------------------------------------------------------------------------------------
-
-// The whole file at `path`, None when it cannot be read.
 fn read_file(path: str) Option<String> {
     let mut p = String::from_str(path);
     let mut mode = String::from_str("rb");
@@ -926,7 +851,6 @@ fn read_file(path: str) Option<String> {
     };
 }
 
-// Write `text` to the file at `path`, whole; false when it cannot be written.
 fn write_file(path: str, text: str) bool {
     let f = stdio::fopen(path, "wb");
     if f == null {
@@ -937,22 +861,14 @@ fn write_file(path: str, text: str) bool {
 }
 
 @platform(!wasm)
-// The output a test wrote to the capture file at `path` (empty when it wrote nothing).
 fn slurp(path: str) String {
     return read_file(path).unwrap_or(String::new());
 }
 
-// ---- the process-tree jobserver -----------------------------------------------------------------------------
-
-// The most slots a jobserver may have.
 const JS_MAX: i32 = 1024;
-// The number of slots of the active jobserver (-1: none yet) and the slot bytes this runner holds.
 static mut JS_SLOTS: i32 = -1;
 static mut JS_OWN: [u8; 1024] = [0u8; 1024];
 
-// A runner started without an inherited jobserver makes its own of `capacity` slots, one implicit, as the
-// compiler does (src/driver_shim.spc): the tests and every process they start share one budget. True when
-// a jobserver is active.
 fn js_init(capacity: i32) bool {
     if js_active() {
         return true;
@@ -968,7 +884,6 @@ fn js_init(capacity: i32) bool {
 }
 
 @platform(!wasm)
-// Take a free slot: true, or false when every slot is held. A lock error aborts: the tree's budget is gone.
 fn js_try_acquire() bool {
     if !js_active() {
         return false;
@@ -992,8 +907,6 @@ fn js_try_acquire() bool {
 }
 
 @platform(!wasm)
-// Give back one held slot. A token the runner cannot hand back would shrink the process tree's budget for
-// good: stop, and say why.
 fn js_give_back() {
     if js_active() {
         for i in 0..(unsafe JS_SLOTS) as usize {
@@ -1013,7 +926,6 @@ fn js_give_back() {
 }
 
 @platform(!wasm)
-// The slot count and the rest of an `SC_JOBSERVER` value `<n>,<rest>`, None when malformed.
 const fn js_parse(v: str<'static>) Option<(i32, str<'static>)> {
     let c = v.find_byte(b',');
     if c <= 0 {
@@ -1032,7 +944,6 @@ const fn js_parse(v: str<'static>) Option<(i32, str<'static>)> {
 }
 
 @platform(!wasm)
-// The jobserver's tokens for one pool slot: `implicit` is the one slot this process owns without a token.
 struct Tokens {
     pub shared: bool,
     pub implicit: bool,
@@ -1044,7 +955,6 @@ extend Tokens {
         return Tokens { shared: js_active(), implicit: true };
     }
 
-    // Take the budget for one more test: 1 with a token, 0 with the implicit slot, -1 when none is free.
     fn take(self: &mut Tokens) i32 {
         if !self.shared {
             return 0;
@@ -1060,7 +970,6 @@ extend Tokens {
         };
     }
 
-    // Return what `take` gave (`token`).
     fn give(self: &mut Tokens, token: i32) {
         if !self.shared {
             return;
@@ -1072,8 +981,6 @@ extend Tokens {
         }
     }
 }
-
-// ---- POSIX ----------------------------------------------------------------------------------------------------
 
 @platform(macos | ios | linux | android)
 const fn prepare_stderr() {}
@@ -1224,7 +1131,6 @@ extern "C" "time.h" {
 
 @platform(macos | ios)
 extern "C" {
-    // <libproc.h>: the children of `ppid` into `buf`, a count of pids.
     fn proc_listchildpids(ppid: i32, buf: *mut void, size: i32) i32;
 }
 
@@ -1239,13 +1145,9 @@ extern "C" "dirent.h" {
     }
 }
 
-// The slot file whose descriptor every process of the tree inherits.
 @platform(macos | ios | linux | android)
 static mut JS_FD: i32 = -1;
 
-// The process-tree jobserver the compiler made (src/driver_shim.spc): each slot is one byte of the unlinked
-// slot file whose descriptor every process inherits, held by an fcntl record lock, which the system drops
-// when the holder ends and a forked child does not inherit.
 @platform(macos | ios | linux | android)
 fn js_active() bool {
     if unsafe JS_SLOTS >= 0 {
@@ -1277,7 +1179,6 @@ fn js_active() bool {
     return true;
 }
 
-// Lock (`lock`) or unlock slot byte `i`: 1 done, 0 another process holds it, -1 an error.
 @platform(macos | ios | linux | android)
 fn js_lock(i: i32, lock: bool) i32 {
     let mut fl = unsafe zeroed::<flock>();
@@ -1305,8 +1206,6 @@ fn js_lock(i: i32, lock: bool) i32 {
     }
 }
 
-// A jobserver of `n` slots, made by this runner: an unlinked temp file, no FD_CLOEXEC, so every process
-// the tree starts inherits the descriptor.
 @platform(macos | ios | linux | android)
 fn js_make(n: i32) bool {
     let mut path = tmp_template("super-c-jobs-XXXXXX");
@@ -1331,7 +1230,6 @@ fn js_make(n: i32) bool {
     return true;
 }
 
-// `$TMPDIR/<leaf>` (else /tmp), a mkstemp template.
 @platform(macos | ios | linux | android)
 fn tmp_template(leaf: str) String {
     let d = stdlib::get_env("TMPDIR").unwrap_or(String::new());
@@ -1341,17 +1239,9 @@ fn tmp_template(leaf: str) String {
     return format("{}/{}", d.as_str(), leaf);
 }
 
-// Timeout diagnostics. Each test's capture file is a named file, and the test's process carries its path
-// in SC_TEST_DIAG, which every process it starts inherits: the runtime of every Super-C program in the tree
-// answers SIGURG by appending its own threads' stacks there (__sc_diag_install, std/rt/base.spc), and a
-// library chains its state dump in front (std's reactor). Past a test's deadline the runner asks each
-// process of the test's tree in turn, adds the kernel's view of each thread on Linux, then kills the whole
-// tree DIAG_GRACE seconds later. SIGURG is ignored by default: cc, ld and the like are left running.
 const DIAG_GRACE: f64 = 3.0;
 const DIAG_TREE: usize = 64;
 
-// A named capture file in $TMPDIR (else /tmp): its descriptor, -1 when it cannot be made. Every writer
-// appends (the test, and the dumps the runner asks for), so none overwrites another.
 @platform(macos | ios | linux | android)
 fn cap_open(path: &mut String) i32 {
     *path = tmp_template("sc-test-XXXXXX");
@@ -1364,7 +1254,6 @@ fn cap_open(path: &mut String) i32 {
     return fd;
 }
 
-// The process tree under `root`, root first, breadth first: at most DIAG_TREE processes.
 @platform(macos | ios)
 fn tree(root: i32) Vector<i32> {
     let mut out = Vector::<i32>::new();
@@ -1372,7 +1261,6 @@ fn tree(root: i32) Vector<i32> {
     let mut k: usize = 0;
     while k < out.len() && out.len() < DIAG_TREE {
         let mut kids = [0i32; 64];
-        // A count of pids, not bytes.
         let nk = unsafe proc_listchildpids(out[k], (&mut kids[0]) as *mut i32, 256);
         for i in 0..nk.max(0i32) as usize {
             if i >= DIAG_TREE || out.len() >= DIAG_TREE {
@@ -1408,13 +1296,11 @@ fn tree(root: i32) Vector<i32> {
                 continue;
             }
             let stat = slurp(format("/proc/{}/stat", p).as_str());
-            // The last close paren: the command name may hold spaces and parens.
             let s = stat.as_str();
             let rp = last_byte(s, b')');
             if rp < 0 {
                 continue;
             }
-            // `) <state> <ppid> ...`
             let rest = s.slice(rp as usize + 1, s.len()).trim_start();
             let sp = rest.find_byte(b' ');
             if sp < 0 {
@@ -1430,8 +1316,6 @@ fn tree(root: i32) Vector<i32> {
     return out;
 }
 
-// Ask every process of the test's tree for its dump, one after the other, into the capture file at `path`;
-// on Linux append each thread's state and kernel wait channel too.
 @platform(macos | ios | linux | android)
 fn diag_request(root: i32, path: str, limit: u32) {
     append_file(
@@ -1475,7 +1359,6 @@ fn kernel_view(tr: &Vector<i32>, path: str) {
             let wc = slurp(format("/proc/{}/task/{}/wchan", tr[k], tid).as_str());
             let s = first_line(&st);
             let rp = last_byte(s, b')');
-            // The last close paren, as in `tree`.
             let state = if rp >= 0 && rp as usize + 2 < s.len() && s.byte_at(rp as usize + 1) == b' ' {
                 s.slice(rp as usize + 2, rp as usize + 3)
             } else {
@@ -1499,7 +1382,6 @@ fn kernel_view(tr: &Vector<i32>, path: str) {
 }
 
 @platform(linux | android)
-// The index of the last byte `b` of `s`, -1 without one.
 fn last_byte(s: str, b: u8) isize {
     let mut i = s.len();
     while i > 0 {
@@ -1512,7 +1394,6 @@ fn last_byte(s: str, b: u8) isize {
 }
 
 @platform(linux | android)
-// The text of `s` up to its first newline.
 fn first_line(s: str) str {
     let n = s.find_byte(b'\n');
     return if n < 0 {
@@ -1523,7 +1404,6 @@ fn first_line(s: str) str {
 }
 
 @platform(macos | ios | linux | android)
-// Append `text` to the file at `path`; nothing when it cannot be opened.
 fn append_file(path: str, text: str) {
     let f = stdio::fopen(path, "ab");
     if f == null {
@@ -1533,7 +1413,6 @@ fn append_file(path: str, text: str) {
     let _ = unsafe stdio::fclose(f);
 }
 
-// Kill the test's whole tree: a hung grandchild would otherwise outlive the run.
 @platform(macos | ios | linux | android)
 fn kill_tree(root: i32) {
     let tr = tree(root);
@@ -1544,10 +1423,6 @@ fn kill_tree(root: i32) {
     }
 }
 
-// A process whose parent ended goes to the nearest subreaper. On Linux the runner is one: what its tests
-// leave (git's detached maintenance, the tree a timeout killed) comes to its wait loop, not to an init that
-// never reaps it (a container's), where each process held a pid until the container stopped. macOS's
-// launchd reaps orphans.
 @platform(linux | android)
 fn adopt_orphans() {
     let _ = unsafe prctl(PR_SET_CHILD_SUBREAPER, 1u64);
@@ -1558,8 +1433,6 @@ fn adopt_orphans() {}
 
 const ORPHAN_ROUNDS: u32 = 64;
 
-// At the run's end, kill what its tests left running and reap it. A killed process's children come to the
-// runner, so each round takes the tree again.
 @platform(linux | android)
 fn end_orphans() {
     let me = unistd::getpid();
@@ -1571,7 +1444,6 @@ fn end_orphans() {
         for k in 1..tr.len() {
             let _ = unsafe kill(tr[k], SIGKILL);
         }
-        // A process of the tree that is not a child of the runner fails at once; a killed child ends.
         for k in 1..tr.len() {
             let mut st: i32 = 0;
             let _ = unsafe waitpid(tr[k], &mut st, 0);
@@ -1582,14 +1454,11 @@ fn end_orphans() {
 @platform(macos | ios | windows | wasm)
 fn end_orphans() {}
 
-// The parent's tick: SIGALRM every second while a timeout applies, without SA_RESTART, so wait(2) returns
-// and the runner checks the deadlines.
 @platform(macos | ios | linux | android)
 fn tick(_sig: i32) {
     let _ = unsafe alarm(1);
 }
 
-// Install `h` for SIGALRM, no flags (`h` null: the default action).
 @platform(macos | ios | linux | android)
 fn on_signal(sig: i32, h: fn(i32), dfl: bool) {
     let mut sa = unsafe zeroed::<sigaction>();
@@ -1600,14 +1469,9 @@ fn on_signal(sig: i32, h: fn(i32), dfl: bool) {
     let _ = unsafe c_sigaction(sig, &sa, null);
 }
 
-// Each test leads a process group of its own, killed when the test ends: what the test leaves running ends
-// with it, also after its parent ended (on macOS, launchd takes such an orphan). The terminal's Ctrl-C
-// reaches the runner's group alone, so the runner kills the running tests' groups on a stop signal. The
-// groups of the tests running now (0: a free entry): each holds a jobserver token, so at most JS_MAX + 1.
 @platform(macos | ios | linux | android)
 static mut LIVE: [i32; 1025] = [0i32; 1025];
 
-// Replace the entry `old` of LIVE with `new`.
 @platform(macos | ios | linux | android)
 fn live_set(old: i32, new: i32) {
     for i in 0..1025usize {
@@ -1618,7 +1482,6 @@ fn live_set(old: i32, new: i32) {
     }
 }
 
-// SIGINT, SIGTERM or SIGHUP: kill the running tests' groups, then end as the signal would have.
 @platform(macos | ios | linux | android)
 fn on_stop(sig: i32) {
     for i in 0..1025usize {
@@ -1630,7 +1493,6 @@ fn on_stop(sig: i32) {
     unsafe exit_now(128 + sig);
 }
 
-// Install (`dfl` false) or reset the stop signals' handler.
 @platform(macos | ios | linux | android)
 fn on_stops(dfl: bool) {
     on_signal(SIGINT, on_stop, dfl);
@@ -1639,12 +1501,10 @@ fn on_stops(dfl: bool) {
 }
 
 @platform(macos | ios | linux | android)
-// The seconds since an unspecified start.
 fn now() f64 {
     return sc_runtime::sc_rt_now_ns() as f64 / 1e9;
 }
 
-// One line on how a failed test's process ended, from its wait status.
 @platform(macos | ios | linux | android)
 fn why_posix(st: i32, should_panic: bool) String {
     if signaled(st) {
@@ -1663,8 +1523,6 @@ fn why_posix(st: i32, should_panic: bool) String {
 }
 
 @platform(macos | ios | linux | android)
-// The wait status macros: the low 7 bits are the terminating signal (0: exited, 0x7f: stopped), the next
-// byte the exit code.
 const fn exited(st: i32) bool {
     return (st & 0x7f) == 0;
 }
@@ -1679,7 +1537,6 @@ const fn signaled(st: i32) bool {
     return (st & 0x7f) != 0 && (st & 0x7f) != 0x7f;
 }
 
-// One running test of the fork pool.
 @platform(macos | ios | linux | android)
 struct Child {
     pub pid: i32,
@@ -1687,14 +1544,10 @@ struct Child {
     pub path: String,
     pub token: i32,
     pub start: f64,
-    // 0 before the deadline, the time the dump was asked for after it, -1 once the tree is killed.
     pub diag: f64,
     pub limit: u32,
 }
 
-// Fork-per-test isolation with a wait(2) pool bounded by the process-tree jobserver. Each forked child
-// writes to its own capture file, so a test's output is attributed to that test rather than interleaved
-// with the pool's.
 @platform(macos | ios | linux | android)
 fn run_pool(t: &Table, o: &Opts, sel: &Vector<usize>, genv: *mut void, r: &mut Run, d: &mut Durations) i32 {
     let mut kids = Vector::<Child>::new();
@@ -1723,7 +1576,6 @@ fn run_pool(t: &Table, o: &Opts, sel: &Vector<usize>, genv: *mut void, r: &mut R
                     unsafe stdio::perror("dup2".ptr() as *const char);
                     unsafe exit_now(BROKEN);
                 }
-                // The parent's tick and stop handler; a group of its own.
                 on_signal(SIGALRM, tick, true);
                 on_stops(true);
                 let _ = unsafe setpgid(0, 0);
@@ -1747,7 +1599,6 @@ fn run_pool(t: &Table, o: &Opts, sel: &Vector<usize>, genv: *mut void, r: &mut R
                 unsafe stdio::perror("fork".ptr() as *const char);
                 return BROKEN;
             }
-            // Both sides set the group, so it exists before the stop handler can see the entry.
             let _ = unsafe setpgid(pid, pid);
             live_set(0, pid);
             let limit = t.limit(ti, o.timeout);
@@ -1760,8 +1611,6 @@ fn run_pool(t: &Table, o: &Opts, sel: &Vector<usize>, genv: *mut void, r: &mut R
             next += 1;
             active += 1;
         }
-        // Past its deadline a child is asked for its state (diag > 0), then killed DIAG_GRACE seconds later
-        // (diag < 0); either way it has timed out, also when it ends inside the grace.
         let tn = now();
         for k in 0..kids.len() {
             let c = &mut kids[k];
@@ -1792,26 +1641,21 @@ fn run_pool(t: &Table, o: &Opts, sel: &Vector<usize>, genv: *mut void, r: &mut R
                 break;
             }
         }
-        // A child the global env started, not a test.
         if found == kids.len() {
             continue;
         }
         let c = kids.swap_remove(found).unwrap();
-        // What the test left running in its group ends with it.
         let _ = unsafe kill(-c.pid, SIGKILL);
         live_set(c.pid, 0);
         active -= 1;
         tokens.give(c.token);
         let ti = c.test;
         r.note(d, ti, now() - c.start);
-        // A panic aborts (SIGABRT) and the stack-overflow report exits 134. Any other end of a should_panic
-        // test, a SIGSEGV or a leak report's exit 23 included, fails it.
         let as_declared = if t.should_panic(ti) {
             signaled(st) && (st & 0x7f) == signal::SIGABRT || exited(st) && exit_code(st) == 134
         } else {
             exited(st) && exit_code(st) == 0
         };
-        // Past its deadline, killed or not.
         if c.diag != 0.0 {
             println("test {} ... FAILED (timed out)", t.name(ti));
             r.fail(ti, slurp(&c.path), timed_out_why(c.limit));
@@ -1837,20 +1681,9 @@ fn run_pool(t: &Table, o: &Opts, sel: &Vector<usize>, genv: *mut void, r: &mut R
     return 0;
 }
 
-// ---- Windows ----------------------------------------------------------------------------------------------------
-//
-// Windows has no fork(): each test runs in its own subprocess (`self --run-one=<i> --capture=<file>`), so a
-// should_panic or crashing test is caught by the child's exit code. The PARENT runs the global
-// @test_init/@test_free pair once, exactly as POSIX does: that pair's output is the visible one, since every
-// child's stdout goes to its capture file (deleted for passing tests). Each child then builds a private env
-// for its own test: no fork means the parent's pointer cannot cross the process boundary. The child
-// redirects its own stdout and stderr into the capture file; the parent reads it back for a failed test and
-// deletes it.
-
 @platform(windows)
 extern "C" "windows.h" {
     fn CreateFileA(name: *const char, access: u32, share: u32, sa: *mut void, disp: u32, flags: u32, tmpl: *mut void) *mut void;
-    // The OVERLAPPED argument passes as `void *`: its offset words sit behind a union.
     fn LockFileEx(h: *mut void, flags: u32, reserved: u32, lo: u32, hi: u32, ov: *mut void) i32;
     fn UnlockFileEx(h: *mut void, reserved: u32, lo: u32, hi: u32, ov: *mut void) i32;
     fn GetLastError() u32;
@@ -1859,8 +1692,6 @@ extern "C" "windows.h" {
     fn GetTickCount64() u64;
     fn CloseHandle(h: *mut void) i32;
     fn WaitForMultipleObjects(n: u32, handles: *const *mut void, all: i32, ms: u32) u32;
-    // `LPDWORD` points to an `unsigned long`, which no Super-C type spells: the 4-byte object passes as
-    // `void *`.
     fn GetExitCodeProcess(h: *mut void, code: *mut void) i32;
     fn TerminateProcess(h: *mut void, code: u32) i32;
     const GENERIC_READ: u32;
@@ -1911,20 +1742,17 @@ extern "C" "stdio.h" {
     fn _fileno(f: *mut stdio::FILE) i32;
 }
 
-// The slot file of the jobserver.
 @platform(windows)
 static mut JS_H: *mut void = null;
 
 @platform(windows)
 const INVALID_HANDLE: usize = 0xFFFFFFFFFFFFFFFF;
 
-// Keep each child's flushed diagnostic in one append.
 @platform(windows)
 fn prepare_stderr() {
     unsafe setvbuf(stdio::stderr(), null, _IOFBF, BUFSIZ as usize);
 }
 
-// WaitForMultipleObjects cannot watch more than MAXIMUM_WAIT_OBJECTS handles at once.
 @platform(windows)
 fn cap_jobs(jobs: i32) i32 {
     return jobs.min(MAXIMUM_WAIT_OBJECTS as i32);
@@ -1958,8 +1786,6 @@ fn env_unset(name: &mut String) {
     let _ = unsafe _putenv_s(name.cstr(), "".ptr() as *const char);
 }
 
-// The process-tree jobserver the compiler made (src/driver_shim.spc): each slot is one byte of a slot file,
-// held by a LockFileEx byte lock, which the system drops when the holder ends.
 @platform(windows)
 fn js_active() bool {
     if unsafe JS_SLOTS >= 0 {
@@ -1995,10 +1821,8 @@ fn js_active() bool {
     return true;
 }
 
-// Lock (`lock`) or unlock slot byte `i`: 1 done, 0 another process holds it, -1 an error.
 @platform(windows)
 fn js_lock(i: i32, lock: bool) i32 {
-    // OVERLAPPED: two pointer-sized words, then the offset's low and high words, then the event handle.
     let mut ov = [0u32; 8];
     ov[4] = i as u32;
     let p = ((&mut ov[0]) as *mut u32) as *mut void;
@@ -2019,7 +1843,6 @@ fn js_lock(i: i32, lock: bool) i32 {
     };
 }
 
-// The temp directory with its trailing separator, None when the system has none.
 @platform(windows)
 fn temp_dir() Option<String> {
     let mut b = [0u8; 300];
@@ -2030,7 +1853,6 @@ fn temp_dir() Option<String> {
     return Some(String::from_str(unsafe str::from_raw(&b[0], n as usize)));
 }
 
-// A jobserver of `n` slots, made by this runner: a temp file deleted when its last handle closes.
 @platform(windows)
 fn js_make(n: i32) bool {
     let dir = switch temp_dir() {
@@ -2052,7 +1874,6 @@ fn js_make(n: i32) bool {
     if h as usize == INVALID_HANDLE {
         return false;
     }
-    // _putenv_s sets the C runtime's copy, which getenv and _spawnv read, and the process's own.
     let mut name = String::from_str("SC_JOBSERVER");
     let mut text = format("{},{}", n, path.as_str());
     if unsafe _putenv_s(name.cstr(), text.cstr()) != 0 {
@@ -2066,10 +1887,6 @@ fn js_make(n: i32) bool {
     return true;
 }
 
-// The child: run exactly one test in this process; the exit status reports a crash or a panic. Both streams
-// go into the one capture file, UNBUFFERED: a panic aborts without flushing, and freopen resets stdout to
-// full buffering (Windows has no line buffering at all), so any buffered output would die with the
-// crashing test.
 @platform(windows)
 fn run_one(t: &Table, o: &Opts) i32 {
     if o.capture.len() != 0 {
@@ -2095,13 +1912,11 @@ fn run_one(t: &Table, o: &Opts) i32 {
     return 0;
 }
 
-// The capture file of test `i` in this run: deterministic, so the parent can name it again at reap time.
 @platform(windows)
 fn cap_path(tmp: &String, i: usize) String {
     return format("{}sc-test-{}-{}.txt", tmp.as_str(), unsafe GetCurrentProcessId(), i);
 }
 
-// One line on how a failed test's process ended, from its exit code.
 @platform(windows)
 fn why_win(code: u32, should_panic: bool) String {
     if code != 0 {
@@ -2124,8 +1939,6 @@ fn why_win(code: u32, should_panic: bool) String {
     );
 }
 
-// This image's path to run again: argv[0] is whatever the caller typed and need not name a file the loader
-// can open (`./__tests` from a shell has no .exe), so the C runtime's real path, else `fallback`.
 @platform(windows)
 fn self_path() String {
     let mut p: *mut char = null;
@@ -2135,7 +1948,6 @@ fn self_path() String {
     return String::from_str("__tests.exe");
 }
 
-// One running test of the subprocess pool.
 @platform(windows)
 struct Child {
     pub h: *mut void,
@@ -2146,9 +1958,6 @@ struct Child {
     pub late: bool,
 }
 
-// A pool of subprocesses, `jobs` at a time, the same shape as the POSIX fork pool: _P_NOWAIT hands back a
-// process handle instead of blocking, and WaitForMultipleObjects reaps whichever finishes first. A late
-// child is terminated (no state dump: no signals here).
 @platform(windows)
 fn run_pool(t: &Table, o: &Opts, sel: &Vector<usize>, _genv: *mut void, r: &mut Run, d: &mut Durations) i32 {
     let tmp = switch temp_dir() {
@@ -2172,7 +1981,6 @@ fn run_pool(t: &Table, o: &Opts, sel: &Vector<usize>, _genv: *mut void, r: &mut 
             let ti = sel[next];
             next += 1;
             let mut id = format("--run-one={}", ti);
-            // _spawnv joins the arguments with spaces and quotes nothing; the temp path may hold spaces.
             let mut cap = format("--capture=\"{}\"", cap_path(&tmp, ti).as_str());
             let args: [*const char; 4] = [me.cstr(), id.cstr(), cap.cstr(), null];
             let ph = unsafe _spawnv(_P_NOWAIT, me.cstr(), &args[0]);
@@ -2231,14 +2039,11 @@ fn run_pool(t: &Table, o: &Opts, sel: &Vector<usize>, _genv: *mut void, r: &mut 
         let mut code: u32 = 1;
         let _ = unsafe GetExitCodeProcess(kids[slot as usize].h, (&mut code) as *mut u32);
         let _ = unsafe CloseHandle(kids[slot as usize].h);
-        // The pool is unordered: backfill from the end.
         let c = kids.swap_remove(slot as usize).unwrap();
         let _ = handles.swap_remove(slot as usize);
         tokens.give(c.token);
         let ti = c.test;
         r.note(d, ti, (unsafe GetTickCount64() - c.start) as f64 / 1000.0);
-        // A panic aborts: exit code 3, or 0xC0000409 when the CRT fails fast; the stack-overflow report
-        // exits 134. Any other code fails a should_panic test.
         let as_declared = if t.should_panic(ti) {
             code == 3 || code == 134 || code == 0xC0000409
         } else {
@@ -2268,8 +2073,6 @@ fn run_pool(t: &Table, o: &Opts, sel: &Vector<usize>, _genv: *mut void, r: &mut 
     }
     return 0;
 }
-
-// ---- wasm: one thread, no processes ----------------------------------------------------------------------------
 
 @platform(wasm)
 fn prepare_stderr() {}
@@ -2310,7 +2113,6 @@ fn js_make(_n: i32) bool {
     return true;
 }
 
-// wasm has no process to isolate a test in: the tests run in this process.
 @platform(wasm)
 fn run_pool(t: &Table, o: &Opts, sel: &Vector<usize>, genv: *mut void, r: &mut Run, _d: &mut Durations) i32 {
     return run_in_process(t, o, sel, genv, r);

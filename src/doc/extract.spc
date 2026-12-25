@@ -1,9 +1,6 @@
-// Canonical doc-comment extraction and structured parsing shared by `super-c doc`, `super-c lsp`,
-// `super-c lint --docs`, and executable doc-tests. Recovers contiguous `///` and `//` blocks
-// above declarations (skipping single- and multi-line `@attr` blocks), module headers, terse
-// contract lead-ins (`Panics:`, `Safety:`, `Ownership:`, `Errors:`, `Complexity:`), intra-doc
-// links (`` [`Symbol`] ``), and fenced Super-C code blocks.
-
+// Canonical doc-comment extractor and parser shared by `super-c doc`, `super-c lsp`,
+// `super-c lint --docs`, and doc-tests. Recovers module headers, declaration doc blocks across
+// single- and multi-line `@attr` stacks, terse lead-in sections, intra-doc links, and code fences.
 pub(package) const DOC_NONE: u8 = 0;
 pub(package) const DOC_TRIPLE: u8 = 1;
 pub(package) const DOC_DOUBLE: u8 = 2;
@@ -15,7 +12,6 @@ pub(package) const FENCE_COMPILE_FAIL: u8 = 2;
 pub(package) const FENCE_IGNORE: u8 = 3;
 pub(package) const FENCE_OTHER: u8 = 4;
 
-/// One intra-doc symbol reference parsed from `` [`Target`] `` or `` [label](`Target`) ``.
 pub(package) struct DocLink {
     pub(package) target: String,
     pub(package) display: String,
@@ -23,8 +19,8 @@ pub(package) struct DocLink {
     pub(package) len: u32,
 }
 
-/// One fenced code block extracted from a doc comment or markdown document.
-/// `code` preserves `# ` hidden setup lines (prefix stripped) for compilation; `display_code` omits them.
+/// Fenced code block from a doc comment or Markdown file.
+/// `code` includes `# ` hidden setup lines (prefix stripped) for compilation; `display_code` omits them.
 pub(package) struct DocFence {
     pub(package) lang: String,
     pub(package) kind: u8,
@@ -34,13 +30,11 @@ pub(package) struct DocFence {
     pub(package) offset: u32,
 }
 
-/// One terse contract lead-in section (`Panics:`, `Safety:`, `Ownership:`, `Errors:`, `Complexity:`).
 pub(package) struct DocSection {
     pub(package) label: String,
     pub(package) body: String,
 }
 
-/// Parsed documentation attached to a declaration or module.
 pub(package) struct DocComment {
     pub(package) raw: String,
     pub(package) summary: String,
@@ -144,7 +138,6 @@ const fn is_decl_prefix(pre: str) bool {
     if pre.len() == 0 {
         return true;
     }
-    // Visibility, qualifier, or item keyword tokens sitting before the item name on its line.
     let mut i: usize = 0;
     while i < pre.len() {
         while i < pre.len() && (pre[i] == b' ' || pre[i] == b'\t') {
@@ -154,7 +147,6 @@ const fn is_decl_prefix(pre: str) bool {
             break;
         }
         if pre[i] == b'@' {
-            // Inline attribute on the declaration line (`@inline pub fn ...`).
             i += 1;
             let mut depth: i32 = 0;
             while i < pre.len() {
@@ -246,20 +238,27 @@ const fn valid_link_target(t: str) bool {
 
 fn scan_links_in_line(line: str, line_offset: u32, links: &mut Vector<DocLink>) {
     let mut i: usize = 0;
-    let mut in_code = false;
+    let mut code_ticks: usize = 0;
     while i < line.len() {
         let b = line[i];
         if b == b'`' {
-            in_code = !in_code;
-            i += 1;
+            let s = i;
+            while i < line.len() && line[i] == b'`' {
+                i += 1;
+            }
+            let n = i - s;
+            if code_ticks == 0 {
+                code_ticks = n;
+            } else if n == code_ticks {
+                code_ticks = 0;
+            }
             continue;
         }
-        if in_code {
+        if code_ticks != 0 {
             i += 1;
             continue;
         }
         if b == b'[' {
-            // Form 1: `[`Target`]`
             if i + 2 < line.len() && line[i + 1] == b'`' {
                 let mut j = i + 2;
                 while j < line.len() && line[j] != b'`' {
@@ -281,7 +280,6 @@ fn scan_links_in_line(line: str, line_offset: u32, links: &mut Vector<DocLink>) 
                     continue;
                 }
             }
-            // Form 2: `[display](`Target`)`
             let mut close_br = i + 1;
             while close_br < line.len() && line[close_br] != b']' {
                 close_br += 1;
@@ -313,8 +311,6 @@ fn scan_links_in_line(line: str, line_offset: u32, links: &mut Vector<DocLink>) 
     }
 }
 
-/// Parse a stripped doc body (or standalone markdown file) into summary paragraph, terse lead-in
-/// sections, intra-doc symbol links, and fenced code blocks.
 pub(package) fn parse_doc_markdown(text: str, base_offset: u32) (
     String,
     Vector<DocSection>,
@@ -367,7 +363,6 @@ pub(package) fn parse_doc_markdown(text: str, base_offset: u32) (
                 fence_disp = String::new();
                 in_fence = false;
             } else {
-                // Leading `# ` inside a fenced Super-C block is compiled by doc-tests but hidden from rendered docs.
                 let is_hidden = fence_kind != FENCE_OTHER && (line == "#" || line.starts_with("# "));
                 if is_hidden {
                     let hidden_body = if line.len() > 2 {
@@ -463,14 +458,12 @@ pub(package) fn parse_doc_markdown(text: str, base_offset: u32) (
     return summary, sections, links, fences;
 }
 
-/// Extract all fenced code blocks from a standalone markdown file (`README.md`, guides).
 pub(package) fn extract_markdown_fences(md: str) Vector<DocFence> {
     let (_, _, _, fences) = parse_doc_markdown(md, 0);
     return fences;
 }
 
-/// Extract the leading Tier-1 module header (`//` or `///` lines at top of file before the first
-/// blank line or code item).
+/// Extract contiguous leading `//` or `///` lines starting at byte 0 before the first blank line or item.
 pub(package) fn extract_module_header(src: str) DocComment {
     let mut doc = empty_doc();
     let mut i: usize = 0;
@@ -533,10 +526,10 @@ pub(package) fn extract_module_header(src: str) DocComment {
     return doc;
 }
 
-/// Extract the contiguous doc comment block directly above `[decl_start, decl_end)` (skipping
-/// single- and multi-line `@attr` blocks), plus an optional trailing comment on the declaration's
-/// own line. When `only_triple` is true, plain `//` lines are excluded from `raw` while `kind`
-/// still records whether `//`, `///`, or mixed comments sit above the item.
+/// Extract the contiguous doc block above `[decl_start, decl_end)` (skipping `@attr` blocks)
+/// plus any trailing comment on the declaration line.
+/// When `only_triple` is true, plain `//` lines are omitted from `raw` while `kind` still records
+/// `DOC_DOUBLE` or `DOC_MIXED` for `lint --docs`.
 pub(package) fn extract_decl_doc(src: str, decl_start: u32, decl_end: u32, only_triple: bool) DocComment {
     let mut doc = empty_doc();
     if decl_start as usize > src.len() {
@@ -625,7 +618,6 @@ pub(package) fn extract_decl_doc(src: str, decl_start: u32, decl_end: u32, only_
         i = next_line_start(src, le);
     }
 
-    // Trailing comment on the declaration's own line (fields, constants, variants).
     let mut j = if decl_end as usize > src.len() {
         src.len()
     } else {

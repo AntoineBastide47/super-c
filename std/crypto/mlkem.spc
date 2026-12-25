@@ -1,36 +1,28 @@
-// ML-KEM (FIPS 203), proved: ML-KEM-512, ML-KEM-768 and ML-KEM-1024 as one implementation over the rank
-// k. The specification is the standard's algorithms as spec functions over sequences (K-PKE in
-// `ek_spec`, `pke_c` and `m_dec`, ML-KEM in `key_dec`), and each function computes exactly what they
-// define: key generation, encapsulation and decapsulation with implicit rejection, the NTT, the samplers
-// and the encodings. The input checks of FIPS 203, 7.2 and 7.3 are `ek_ok` and `dk_ok`; the length
-// checks are `requires`. Every function on secret bytes runs in constant time (`@constant_time`), and no
-// operation panics. SampleNTT stops after a fixed number of SHAKE128 blocks; a function that reaches it
-// returns false (FIPS 203, Appendix B). Import with `import std::crypto::mlkem;`.
-
+// Formally verified constant-time ML-KEM (FIPS 203) post-quantum key encapsulation mechanism.
+// Implements ML-KEM-512, ML-KEM-768, and ML-KEM-1024 uniformly over rank `k`, including NTT/INTT,
+// samplers, byte codecs, K-PKE, keygen, encaps, and decaps with implicit rejection and FIPS 203
+// Section 7.2/7.3 input validation (`ek_ok`, `dk_ok`). Every secret-touching path runs in
+// `@constant_time` and is proved panic-free; `SampleNTT` bounds XOF iterations at `SAMPLE_ITERATIONS`.
 import std::crypto::secret as *;
 import std::crypto::sha3;
 import std::spec::seq as *;
 import std::spec::arith;
 import std::platform::entropy;
 
-// Coefficients below q.
 spec fn reduced(f: Seq<Secret<u32>>) bool {
     return forall i in 0..f.len() { f[i].value() < 3329 };
 }
 
-// A coefficient below q written into coefficients below q.
 lemma reduced_update(s: Seq<Secret<u32>>, i: int, x: Secret<u32>)
     requires reduced(s) && x.value() < 3329 && 0 <= i && i < s.len()
     ensures reduced(s.update(i, x)) && s.update(i, x).len() == s.len()
 {}
 
-// A value `y` modulo q as a `u32`.
 lemma cast_q(r: Secret<u32>, y: int)
     requires y >= 0 && r.value() as int == y % 3329
     ensures r.value() == (y % 3329) as u32
 {}
 
-// `a + b` modulo q.
 @constant_time
 fn add_q(a: Secret<u32>, b: Secret<u32>) Secret<u32>
     requires a.value() < 3329 && b.value() < 3329
@@ -40,7 +32,6 @@ fn add_q(a: Secret<u32>, b: Secret<u32>) Secret<u32>
     return Secret::pick(s.lt(Secret::new(3329u32)), s, s - Secret::new(3329u32));
 }
 
-// `a - b` modulo q.
 @constant_time
 fn sub_q(a: Secret<u32>, b: Secret<u32>) Secret<u32>
     requires a.value() < 3329 && b.value() < 3329
@@ -49,14 +40,12 @@ fn sub_q(a: Secret<u32>, b: Secret<u32>) Secret<u32>
     return Secret::pick(a.lt(b), a + Secret::new(3329u32) - b, a - b);
 }
 
-// The Barrett quotient `t` of `x` below 2^26: `x - 3329 t` lies in [0, 6657].
 lemma barrett(x: int, t: int)
     requires 0 <= x && x < 0x4000000
     requires t * 0x100000000 <= x * 1290167 && x * 1290167 < (t + 1) * 0x100000000
     ensures 3329 * t <= x && x < 3329 * t + 6658
 {}
 
-// `x` modulo q from `x - 3329 t` in [0, 6657].
 lemma reduce_mod(x: int, t: int)
     requires 0 <= x && 3329 * t <= x && x < 3329 * t + 6658
     ensures x - 3329 * t < 3329 ==> x % 3329 == x - 3329 * t
@@ -65,7 +54,6 @@ lemma reduce_mod(x: int, t: int)
     arith::div_mod(x, 3329);
 }
 
-// `x` modulo q, for `x` below 2^26.
 @constant_time
 fn reduce(x: Secret<u64>) Secret<u32>
     requires x.value() < 0x4000000
@@ -78,7 +66,6 @@ fn reduce(x: Secret<u64>) Secret<u32>
     return Secret::pick(r.lt(Secret::new(3329u32)), r, r - Secret::new(3329u32));
 }
 
-// `a * b` modulo q.
 @constant_time
 fn mul_q(a: Secret<u32>, b: Secret<u32>) Secret<u32>
     requires a.value() < 3329 && b.value() < 3329
@@ -87,7 +74,7 @@ fn mul_q(a: Secret<u32>, b: Secret<u32>) Secret<u32>
     return reduce(a.cast::<u64>() * b.cast::<u64>());
 }
 
-/// The values zeta^BitRev7(i) modulo q of FIPS 203, Appendix A, for i in [0, 127].
+/// Return the 128 NTT twiddle factors `zeta^BitRev7(i) mod 3329` (FIPS 203 Appendix A).
 pub spec fn zetas() [u32; 128] {
     return [
         1,
@@ -221,7 +208,6 @@ pub spec fn zetas() [u32; 128] {
     ];
 }
 
-// The zeta of index `i`.
 @constant_time
 const fn zeta(i: usize) Secret<u32>
     requires i < 128
@@ -361,8 +347,6 @@ const fn zeta(i: usize) Secret<u32>
     return Secret::new(t[i]);
 }
 
-// The butterflies of FIPS 203, Algorithm 9, from index `j` to `start + len` of the polynomial at `o` in
-// `f`, with zeta `z`.
 spec fn bfly(f: Seq<Secret<u32>>, o: int, len: int, start: int, j: int, z: Secret<u32>) Seq<Secret<u32>>
     decreases start + len - j
 {
@@ -390,7 +374,6 @@ spec fn bfly(f: Seq<Secret<u32>>, o: int, len: int, start: int, j: int, z: Secre
     };
 }
 
-// Butterfly groups from `start` (FIPS 203, Algorithm 9's middle loop), group `i` with zeta `zetas()[i]`.
 spec fn ntt_starts(f: Seq<Secret<u32>>, o: int, len: int, start: int, i: int) Seq<Secret<u32>>
     decreases 256 - start
 {
@@ -401,7 +384,6 @@ spec fn ntt_starts(f: Seq<Secret<u32>>, o: int, len: int, start: int, i: int) Se
     };
 }
 
-// The layers of FIPS 203, Algorithm 9, from butterfly length `len` and zeta index `i`.
 spec fn ntt_layers(f: Seq<Secret<u32>>, o: int, len: int, i: int) Seq<Secret<u32>>
     decreases len
 {
@@ -412,13 +394,11 @@ spec fn ntt_layers(f: Seq<Secret<u32>>, o: int, len: int, i: int) Seq<Secret<u32
     };
 }
 
-/// `f` with its polynomial at `o` replaced by its NTT (FIPS 203, Algorithm 9).
+/// Return `f` with the 256-coefficient polynomial at `o` replaced by its FIPS 203 Algorithm 9 NTT.
 pub spec fn ntt_spec(f: Seq<Secret<u32>>, o: int) Seq<Secret<u32>> {
     return ntt_layers(f, o, 128, 1);
 }
 
-// The butterflies from index `start` of FIPS 203, Algorithm 9's inner loop, in place on the polynomial at
-// `o` in `f`.
 @constant_time
 fn butterflies(f: []mut Secret<u32>, o: usize, len: usize, start: usize, z: Secret<u32>)
     requires o as int + 256 <= f.len() as int && start as int + 2 * len as int <= 256 && z.value() < 3329 && reduced(
@@ -449,20 +429,17 @@ fn butterflies(f: []mut Secret<u32>, o: usize, len: usize, start: usize, z: Secr
     }
 }
 
-// `ntt_starts` as a step: one group, then the rest.
 lemma starts_next(f: Seq<Secret<u32>>, o: int, len: int, start: int, i: int, g: Seq<Secret<u32>>)
     requires 0 <= start && start + 2 * len <= 256 && len >= 1 && 0 <= i && i < 128
     requires g == bfly(f, o, len, start, start, Secret::new(zetas()[i as usize]))
     ensures ntt_starts(f, o, len, start, i) == ntt_starts(g, o, len, start + 2 * len, i + 1)
 {}
 
-// `ntt_layers` as a step.
 lemma layers_next(f: Seq<Secret<u32>>, o: int, len: int, i: int, g: Seq<Secret<u32>>)
     requires len >= 2 && g == ntt_starts(f, o, len, 0, i)
     ensures ntt_layers(f, o, len, i) == ntt_layers(g, o, len / 2, i + 128 / len)
 {}
 
-// One layer of FIPS 203, Algorithm 9: the `i` groups of butterfly length `len` with zetas from index `i`.
 @constant_time
 fn ntt_layer(f: []mut Secret<u32>, o: usize, len: usize, i: usize)
     requires o as int + 256 <= f.len() as int && reduced(f.view()) && len >= 2 && i as int * len as int == 128
@@ -494,7 +471,7 @@ fn ntt_layer(f: []mut Secret<u32>, o: usize, len: usize, i: usize)
     assert ntt_starts(f.view(), o as int, len as int, start as int, 2 * i as int) == f.view() by {};
 }
 
-/// The NTT of the polynomial at `o` in `f` (coefficients below q), in place (FIPS 203, Algorithm 9).
+/// Compute the in-place FIPS 203 Algorithm 9 forward NTT of the 256-coefficient polynomial at `f[o..o + 256]`.
 @constant_time
 pub fn ntt(f: []mut Secret<u32>, o: usize)
     requires o as int + 256 <= f.len() as int && reduced(f.view())
@@ -524,8 +501,6 @@ pub fn ntt(f: []mut Secret<u32>, o: usize)
     assert ntt_layers(f.view(), o as int, 1, 128) == f.view() by {};
 }
 
-// The butterflies of FIPS 203, Algorithm 10, from index `j` to `start + len` of the polynomial at `o` in
-// `f`, with zeta `z`.
 spec fn ibfly(f: Seq<Secret<u32>>, o: int, len: int, start: int, j: int, z: Secret<u32>) Seq<Secret<u32>>
     decreases start + len - j
 {
@@ -548,7 +523,6 @@ spec fn ibfly(f: Seq<Secret<u32>>, o: int, len: int, start: int, j: int, z: Secr
     };
 }
 
-// Butterfly groups from `start` (FIPS 203, Algorithm 10's middle loop), group zetas from index `i` down.
 spec fn intt_starts(f: Seq<Secret<u32>>, o: int, len: int, start: int, i: int) Seq<Secret<u32>>
     decreases 256 - start
 {
@@ -559,7 +533,6 @@ spec fn intt_starts(f: Seq<Secret<u32>>, o: int, len: int, start: int, i: int) S
     };
 }
 
-// The layers of FIPS 203, Algorithm 10, from butterfly length `len` and zeta index `i`.
 spec fn intt_layers(f: Seq<Secret<u32>>, o: int, len: int, i: int) Seq<Secret<u32>>
     decreases 256 - len
 {
@@ -570,8 +543,6 @@ spec fn intt_layers(f: Seq<Secret<u32>>, o: int, len: int, i: int) Seq<Secret<u3
     };
 }
 
-// Coefficients `c` to 255 of the polynomial at `o` in `f` times 3303 modulo q (FIPS 203, Algorithm 10,
-// line 14).
 spec fn scaled(f: Seq<Secret<u32>>, o: int, c: int) Seq<Secret<u32>>
     decreases 256 - c
 {
@@ -582,12 +553,11 @@ spec fn scaled(f: Seq<Secret<u32>>, o: int, c: int) Seq<Secret<u32>>
     };
 }
 
-/// `f` with its polynomial at `o` replaced by its inverse NTT (FIPS 203, Algorithm 10).
+/// Return `f` with the 256-coefficient polynomial at `o` replaced by its FIPS 203 Algorithm 10 inverse NTT.
 pub spec fn intt_spec(f: Seq<Secret<u32>>, o: int) Seq<Secret<u32>> {
     return scaled(intt_layers(f, o, 2, 127), o, 0);
 }
 
-// The butterflies from index `start` of FIPS 203, Algorithm 10's inner loop.
 @constant_time
 fn ibutterflies(f: []mut Secret<u32>, o: usize, len: usize, start: usize, z: Secret<u32>)
     requires o as int + 256 <= f.len() as int && start as int + 2 * len as int <= 256 && z.value() < 3329 && reduced(
@@ -618,21 +588,17 @@ fn ibutterflies(f: []mut Secret<u32>, o: usize, len: usize, start: usize, z: Sec
     }
 }
 
-// `intt_starts` as a step.
 lemma istarts_next(f: Seq<Secret<u32>>, o: int, len: int, start: int, i: int, g: Seq<Secret<u32>>)
     requires 0 <= start && start + 2 * len <= 256 && len >= 1 && 0 <= i && i < 128
     requires g == ibfly(f, o, len, start, start, Secret::new(zetas()[i as usize]))
     ensures intt_starts(f, o, len, start, i) == intt_starts(g, o, len, start + 2 * len, i - 1)
 {}
 
-// `intt_layers` as a step.
 lemma ilayers_next(f: Seq<Secret<u32>>, o: int, len: int, i: int, g: Seq<Secret<u32>>)
     requires len >= 1 && len <= 128 && g == intt_starts(f, o, len, 0, i)
     ensures intt_layers(f, o, len, i) == intt_layers(g, o, 2 * len, i - 128 / len)
 {}
 
-// One layer of FIPS 203, Algorithm 10: the `n` groups of butterfly length `len` with zetas from index `i`
-// down.
 @constant_time
 fn intt_layer(f: []mut Secret<u32>, o: usize, len: usize, n: usize, i: usize)
     requires o as int + 256 <= f.len() as int && reduced(f.view()) && len >= 2 && n as int * len as int == 128
@@ -665,15 +631,13 @@ fn intt_layer(f: []mut Secret<u32>, o: usize, len: usize, n: usize, i: usize)
     assert intt_starts(f.view(), o as int, len as int, start as int, i as int - n as int) == f.view() by {};
 }
 
-// `scaled` as a step.
 lemma scaled_next(f: Seq<Secret<u32>>, o: int, c: int, g: Seq<Secret<u32>>)
     requires 0 <= c && c < 256 && 0 <= o && o + 256 <= f.len()
     requires g == f.update(o + c, Secret::new((f[o + c].value() as int * 3303 % 3329) as u32))
     ensures scaled(f, o, c) == scaled(g, o, c + 1)
 {}
 
-/// The inverse NTT of the polynomial at `o` in `f` (coefficients below q), in place (FIPS 203, Algorithm
-/// 10).
+/// Compute the in-place FIPS 203 Algorithm 10 inverse NTT of the 256-coefficient polynomial at `f[o..o + 256]`.
 @constant_time
 pub fn intt(f: []mut Secret<u32>, o: usize)
     requires o as int + 256 <= f.len() as int && reduced(f.view())
@@ -719,7 +683,7 @@ pub fn intt(f: []mut Secret<u32>, o: usize)
     assert scaled(f.view(), o as int, 256) == f.view() by {};
 }
 
-/// The values zeta^(2 BitRev7(i) + 1) modulo q of FIPS 203, Appendix A, for i in [0, 127].
+/// Return the 128 base-multiplication twiddles `zeta^(2 * BitRev7(i) + 1) mod 3329` (FIPS 203 Appendix A).
 pub spec fn gammas() [u32; 128] {
     return [
         17,
@@ -853,7 +817,6 @@ pub spec fn gammas() [u32; 128] {
     ];
 }
 
-// The gamma of index `i`.
 @constant_time
 const fn gamma(i: usize) Secret<u32>
     requires i < 128
@@ -993,8 +956,6 @@ const fn gamma(i: usize) Secret<u32>
     return Secret::new(t[i]);
 }
 
-// The polynomial at `ao` in `acc` plus the product (FIPS 203, Algorithms 11 and 12) of the NTTs at `af` in
-// `a` and at `so` in `s`, from pair `p` on; each step modulo q.
 spec fn macc(acc: Seq<Secret<u32>>, ao: int, a: Seq<Secret<u32>>, af: int, s: Seq<Secret<u32>>, so: int, p: int) Seq<
     Secret<u32>
 >
@@ -1025,7 +986,6 @@ spec fn macc(acc: Seq<Secret<u32>>, ao: int, a: Seq<Secret<u32>>, af: int, s: Se
     };
 }
 
-// `macc` as a step.
 lemma macc_next(
     acc: Seq<Secret<u32>>,
     ao: int,
@@ -1051,7 +1011,6 @@ lemma macc_next(
     ensures macc(acc, ao, a, af, s, so, p) == macc(g, ao, a, af, s, so, p + 1)
 {}
 
-// `x * y` for `x` and `y` below q.
 @constant_time
 const fn mul_small(x: Secret<u64>, y: Secret<u64>) Secret<u64>
     requires x.value() < 3329 && y.value() < 3329
@@ -1060,7 +1019,6 @@ const fn mul_small(x: Secret<u64>, y: Secret<u64>) Secret<u64>
     return x * y;
 }
 
-// `x + y` for `x` and `y` below 2^25.
 @constant_time
 const fn add_small(x: Secret<u64>, y: Secret<u64>) Secret<u64>
     requires x.value() < 0x2000000 && y.value() < 0x2000000
@@ -1069,7 +1027,6 @@ const fn add_small(x: Secret<u64>, y: Secret<u64>) Secret<u64>
     return x + y;
 }
 
-// The product of `a0 + a1 X` and `b0 + b1 X` modulo `X^2 - g` (FIPS 203, Algorithm 12), each step modulo q.
 @constant_time
 fn base_mul(a0: Secret<u32>, a1: Secret<u32>, b0: Secret<u32>, b1: Secret<u32>, g: Secret<u32>) [Secret<u32>; 2]
     requires a0.value() < 3329 && a1.value() < 3329 && b0.value() < 3329 && b1.value() < 3329 && g.value() < 3329
@@ -1085,7 +1042,6 @@ fn base_mul(a0: Secret<u32>, a1: Secret<u32>, b0: Secret<u32>, b1: Secret<u32>, 
     ];
 }
 
-// Pair `x0 + x1 X` plus the product of `a0 + a1 X` and `b0 + b1 X` modulo `X^2 - g`: the step of `macc`.
 @constant_time
 fn pair_step(
     x0: Secret<u32>,
@@ -1119,8 +1075,6 @@ fn pair_step(
     return [r0, r1];
 }
 
-// Adds the product of the NTTs at `af` in `a` and at `so` in `s` to the polynomial at `ao` in `acc` (FIPS
-// 203, Algorithms 11 and 12).
 @constant_time
 fn mul_acc(acc: []mut Secret<u32>, ao: usize, a: []Secret<u32>, af: usize, s: []Secret<u32>, so: usize)
     requires ao as int + 256 <= acc.len() as int && af as int + 256 <= a.len() as int && so as int + 256 <= s.len() as int
@@ -1161,8 +1115,6 @@ fn mul_acc(acc: []mut Secret<u32>, ao: usize, a: []Secret<u32>, af: usize, s: []
     assert macc(acc.view(), ao as int, a.view(), af as int, s.view(), so as int, 128) == acc.view() by {};
 }
 
-// Coefficients `c` to 255 of the polynomial at `fo` in `f` plus (`neg`: minus) those at `go` in `g`, modulo
-// q.
 spec fn padd(f: Seq<Secret<u32>>, fo: int, g: Seq<Secret<u32>>, go: int, neg: bool, c: int) Seq<Secret<u32>>
     decreases 256 - c
 {
@@ -1189,7 +1141,6 @@ spec fn padd(f: Seq<Secret<u32>>, fo: int, g: Seq<Secret<u32>>, go: int, neg: bo
     };
 }
 
-// `padd` as a step.
 lemma padd_next(
     f: Seq<Secret<u32>>,
     fo: int,
@@ -1207,7 +1158,6 @@ lemma padd_next(
     ensures padd(f, fo, g, go, neg, c) == padd(h, fo, g, go, neg, c + 1)
 {}
 
-// Adds (`neg`: subtracts) the polynomial at `go` in `g` to the one at `fo` in `f`, modulo q.
 @constant_time
 fn poly_add(f: []mut Secret<u32>, fo: usize, g: []Secret<u32>, go: usize, neg: bool)
     requires fo as int + 256 <= f.len() as int && go as int + 256 <= g.len() as int && reduced(f.view()) && reduced(
@@ -1246,25 +1196,20 @@ fn poly_add(f: []mut Secret<u32>, fo: usize, g: []Secret<u32>, go: usize, neg: b
     assert padd(f.view(), fo as int, g.view(), go as int, neg, 256) == f.view() by {};
 }
 
-// Elements `lo` to `hi - 1` of `f` below `p`.
 spec fn below_from(f: Seq<Secret<u32>>, lo: int, hi: int, p: u32) bool {
     return forall j in lo..hi { f[j].value() < p };
 }
 
-// Element `lo` written: elements `lo + 1` to `hi - 1` stay below `p`.
 lemma below_update(f: Seq<Secret<u32>>, lo: int, hi: int, p: u32, x: Secret<u32>)
     requires below_from(f, lo, hi, p) && 0 <= lo && lo < hi && hi <= f.len()
     ensures below_from(f.update(lo, x), lo + 1, hi, p) && f[lo].value() < p
 {}
 
-// Element `hi` written with a value below `p`: elements `lo` to `hi` below `p`.
 lemma below_push(f: Seq<Secret<u32>>, lo: int, hi: int, p: u32, x: Secret<u32>)
     requires below_from(f, lo, hi, p) && 0 <= lo && lo <= hi && hi < f.len() && x.value() < p
     ensures below_from(f.update(hi, x), lo, hi + 1, p)
 {}
 
-// Bit `k` of the bit array FIPS 203, Algorithm 4 makes of the bytes from `bo` in `b`: bit `k % 8` of byte
-// `k / 8` (lines 4 and 5 take each byte's bits from the lowest).
 spec fn bbit(b: Seq<Secret<u8>>, bo: int, k: int) u32 {
     return if k < 0 || bo < 0 || bo + k / 8 >= b.len() {
         0
@@ -1273,8 +1218,6 @@ spec fn bbit(b: Seq<Secret<u8>>, bo: int, k: int) u32 {
     };
 }
 
-// Bits `i d` to `i d + d - 1` of the bit array from `bo` in `b` as a number, the first the lowest (FIPS
-// 203, Algorithm 6, line 3, before the reduction: a sum of distinct powers of 2, their OR).
 spec fn dec_bits(b: Seq<Secret<u8>>, bo: int, d: int, i: int) u32 {
     return bbit(b, bo, i * d) | if d > 1 {
         bbit(b, bo, i * d + 1) << 1
@@ -1323,8 +1266,7 @@ spec fn dec_bits(b: Seq<Secret<u8>>, bo: int, d: int, i: int) u32 {
     };
 }
 
-/// Coefficient `i` of ByteDecode_d of the bytes from `bo` in `b` (FIPS 203, Algorithms 4 and 6): its `d`
-/// bits modulo q for `d` 12; a number of `d` bits is its own value modulo 2^d.
+/// Return coefficient `i` of FIPS 203 `ByteDecode_d` over `b[bo..]` (modulo `q` when `d == 12`).
 pub spec fn dec_coeff(b: Seq<Secret<u8>>, bo: int, d: int, i: int) u32 {
     return if d == 12 {
         dec_bits(b, bo, d, i) % 3329
@@ -1333,8 +1275,6 @@ pub spec fn dec_coeff(b: Seq<Secret<u8>>, bo: int, d: int, i: int) u32 {
     };
 }
 
-// Coefficients `c` to 255 of the polynomial at `fo` in `f` set to those of ByteDecode_d of the bytes from
-// `bo` in `b`.
 spec fn decoded(f: Seq<Secret<u32>>, fo: int, b: Seq<Secret<u8>>, bo: int, d: int, c: int) Seq<Secret<u32>>
     decreases 256 - c
 {
@@ -1345,7 +1285,6 @@ spec fn decoded(f: Seq<Secret<u32>>, fo: int, b: Seq<Secret<u8>>, bo: int, d: in
     };
 }
 
-// `decoded` as a step.
 lemma decoded_next(
     f: Seq<Secret<u32>>,
     fo: int,
@@ -1361,7 +1300,6 @@ lemma decoded_next(
     ensures decoded(f, fo, b, bo, d, c) == decoded(h, fo, b, bo, d, c + 1)
 {}
 
-// Bit `k` of the bit array is bit `t` of the byte at `p` for `k == 8 (p - bo) + t`.
 lemma bbit_at(b: Seq<Secret<u8>>, bo: int, k: int, p: int, t: int)
     requires 0 <= t && t < 8 && 0 <= bo && bo <= p && p < b.len() && k == (p - bo) * 8 + t
     ensures bbit(b, bo, k) == (b[p].value() as u32 >> t as u32 & 1)
@@ -1370,7 +1308,6 @@ lemma bbit_at(b: Seq<Secret<u8>>, bo: int, k: int, p: int, t: int)
     bbit_eq(b, bo, k, p, t);
 }
 
-// `bbit_at` from the quotient and the remainder.
 lemma bbit_eq(b: Seq<Secret<u8>>, bo: int, k: int, p: int, t: int)
     requires 0 <= t && t < 8 && 0 <= bo && bo <= p && p < b.len() && k / 8 == p - bo && k % 8 == t && k >= 0
     ensures bbit(b, bo, k) == (b[p].value() as u32 >> t as u32 & 1)
@@ -1378,7 +1315,6 @@ lemma bbit_eq(b: Seq<Secret<u8>>, bo: int, k: int, p: int, t: int)
     assert bo + k / 8 == p by {};
 }
 
-// `x` modulo q for `x` below 2^12.
 @constant_time
 fn mod_q12(x: Secret<u32>) Secret<u32>
     requires x.value() < 4096
@@ -1387,12 +1323,10 @@ fn mod_q12(x: Secret<u32>) Secret<u32>
     return Secret::pick(x.lt(Secret::new(3329u32)), x, x - Secret::new(3329u32));
 }
 
-// Coefficient 0 of a group of ByteDecode_1 as the bits of the bytes that hold it.
 lemma dec1_bits0(x0: u8)
     ensures (x0 as u32 & 1u32) == (x0 as u32 >> 0u32 & 1)
 {}
 
-// Coefficient `8 g + 0` of ByteDecode_1 of the bytes from `bo` in `b`.
 @constant_time
 fn dec1_coeff0(b: []Secret<u8>, bo: usize, g: usize) Secret<u32>
     requires g < 32 && bo as int + 32 <= b.len() as int
@@ -1404,12 +1338,10 @@ fn dec1_coeff0(b: []Secret<u8>, bo: usize, g: usize) Secret<u32>
     return x0.cast::<u32>() & Secret::new(1u32);
 }
 
-// Coefficient 1 of a group of ByteDecode_1 as the bits of the bytes that hold it.
 lemma dec1_bits1(x0: u8)
     ensures (x0 as u32 >> 1u32 & 1u32) == (x0 as u32 >> 1u32 & 1)
 {}
 
-// Coefficient `8 g + 1` of ByteDecode_1 of the bytes from `bo` in `b`.
 @constant_time
 fn dec1_coeff1(b: []Secret<u8>, bo: usize, g: usize) Secret<u32>
     requires g < 32 && bo as int + 32 <= b.len() as int
@@ -1421,12 +1353,10 @@ fn dec1_coeff1(b: []Secret<u8>, bo: usize, g: usize) Secret<u32>
     return x0.cast::<u32>() >> 1 & Secret::new(1u32);
 }
 
-// Coefficient 2 of a group of ByteDecode_1 as the bits of the bytes that hold it.
 lemma dec1_bits2(x0: u8)
     ensures (x0 as u32 >> 2u32 & 1u32) == (x0 as u32 >> 2u32 & 1)
 {}
 
-// Coefficient `8 g + 2` of ByteDecode_1 of the bytes from `bo` in `b`.
 @constant_time
 fn dec1_coeff2(b: []Secret<u8>, bo: usize, g: usize) Secret<u32>
     requires g < 32 && bo as int + 32 <= b.len() as int
@@ -1438,12 +1368,10 @@ fn dec1_coeff2(b: []Secret<u8>, bo: usize, g: usize) Secret<u32>
     return x0.cast::<u32>() >> 2 & Secret::new(1u32);
 }
 
-// Coefficient 3 of a group of ByteDecode_1 as the bits of the bytes that hold it.
 lemma dec1_bits3(x0: u8)
     ensures (x0 as u32 >> 3u32 & 1u32) == (x0 as u32 >> 3u32 & 1)
 {}
 
-// Coefficient `8 g + 3` of ByteDecode_1 of the bytes from `bo` in `b`.
 @constant_time
 fn dec1_coeff3(b: []Secret<u8>, bo: usize, g: usize) Secret<u32>
     requires g < 32 && bo as int + 32 <= b.len() as int
@@ -1455,12 +1383,10 @@ fn dec1_coeff3(b: []Secret<u8>, bo: usize, g: usize) Secret<u32>
     return x0.cast::<u32>() >> 3 & Secret::new(1u32);
 }
 
-// Coefficient 4 of a group of ByteDecode_1 as the bits of the bytes that hold it.
 lemma dec1_bits4(x0: u8)
     ensures (x0 as u32 >> 4u32 & 1u32) == (x0 as u32 >> 4u32 & 1)
 {}
 
-// Coefficient `8 g + 4` of ByteDecode_1 of the bytes from `bo` in `b`.
 @constant_time
 fn dec1_coeff4(b: []Secret<u8>, bo: usize, g: usize) Secret<u32>
     requires g < 32 && bo as int + 32 <= b.len() as int
@@ -1472,12 +1398,10 @@ fn dec1_coeff4(b: []Secret<u8>, bo: usize, g: usize) Secret<u32>
     return x0.cast::<u32>() >> 4 & Secret::new(1u32);
 }
 
-// Coefficient 5 of a group of ByteDecode_1 as the bits of the bytes that hold it.
 lemma dec1_bits5(x0: u8)
     ensures (x0 as u32 >> 5u32 & 1u32) == (x0 as u32 >> 5u32 & 1)
 {}
 
-// Coefficient `8 g + 5` of ByteDecode_1 of the bytes from `bo` in `b`.
 @constant_time
 fn dec1_coeff5(b: []Secret<u8>, bo: usize, g: usize) Secret<u32>
     requires g < 32 && bo as int + 32 <= b.len() as int
@@ -1489,12 +1413,10 @@ fn dec1_coeff5(b: []Secret<u8>, bo: usize, g: usize) Secret<u32>
     return x0.cast::<u32>() >> 5 & Secret::new(1u32);
 }
 
-// Coefficient 6 of a group of ByteDecode_1 as the bits of the bytes that hold it.
 lemma dec1_bits6(x0: u8)
     ensures (x0 as u32 >> 6u32 & 1u32) == (x0 as u32 >> 6u32 & 1)
 {}
 
-// Coefficient `8 g + 6` of ByteDecode_1 of the bytes from `bo` in `b`.
 @constant_time
 fn dec1_coeff6(b: []Secret<u8>, bo: usize, g: usize) Secret<u32>
     requires g < 32 && bo as int + 32 <= b.len() as int
@@ -1506,12 +1428,10 @@ fn dec1_coeff6(b: []Secret<u8>, bo: usize, g: usize) Secret<u32>
     return x0.cast::<u32>() >> 6 & Secret::new(1u32);
 }
 
-// Coefficient 7 of a group of ByteDecode_1 as the bits of the bytes that hold it.
 lemma dec1_bits7(x0: u8)
     ensures (x0 as u32 >> 7u32 & 1u32) == (x0 as u32 >> 7u32 & 1)
 {}
 
-// Coefficient `8 g + 7` of ByteDecode_1 of the bytes from `bo` in `b`.
 @constant_time
 fn dec1_coeff7(b: []Secret<u8>, bo: usize, g: usize) Secret<u32>
     requires g < 32 && bo as int + 32 <= b.len() as int
@@ -1523,7 +1443,6 @@ fn dec1_coeff7(b: []Secret<u8>, bo: usize, g: usize) Secret<u32>
     return x0.cast::<u32>() >> 7 & Secret::new(1u32);
 }
 
-// Coefficients `8 g + 0` to `8 g + 3` of ByteDecode_1 of the bytes from `bo` in `b` into the polynomial at `fo` in `f`.
 @constant_time
 fn dec1_part0(f: []mut Secret<u32>, fo: usize, b: []Secret<u8>, bo: usize, g: usize)
     requires g < 32 && fo as int + 256 <= f.len() as int && bo as int + 32 <= b.len() as int && reduced(f.view())
@@ -1565,7 +1484,6 @@ fn dec1_part0(f: []mut Secret<u32>, fo: usize, b: []Secret<u8>, bo: usize, g: us
     decoded_next(h3, fo as int, b.view(), bo as int, 1, 8 * g as int + 3, r3, f.view());
 }
 
-// Coefficients `8 g + 4` to `8 g + 7` of ByteDecode_1 of the bytes from `bo` in `b` into the polynomial at `fo` in `f`.
 @constant_time
 fn dec1_part4(f: []mut Secret<u32>, fo: usize, b: []Secret<u8>, bo: usize, g: usize)
     requires g < 32 && fo as int + 256 <= f.len() as int && bo as int + 32 <= b.len() as int && reduced(f.view())
@@ -1607,7 +1525,6 @@ fn dec1_part4(f: []mut Secret<u32>, fo: usize, b: []Secret<u8>, bo: usize, g: us
     decoded_next(h7, fo as int, b.view(), bo as int, 1, 8 * g as int + 7, r7, f.view());
 }
 
-// ByteDecode_1 of the bytes from `bo` in `b` into the polynomial at `fo` in `f`.
 @constant_time
 fn decode1(f: []mut Secret<u32>, fo: usize, b: []Secret<u8>, bo: usize)
     requires fo as int + 256 <= f.len() as int && bo as int + 32 <= b.len() as int && reduced(f.view())
@@ -1639,12 +1556,10 @@ fn decode1(f: []mut Secret<u32>, fo: usize, b: []Secret<u8>, bo: usize)
     assert decoded(f.view(), fo as int, b.view(), bo as int, 1, 256) == f.view() by {};
 }
 
-// Coefficient 0 of a group of ByteDecode_4 as the bits of the bytes that hold it.
 lemma dec4_bits0(x0: u8)
     ensures (x0 as u32 & 15u32) == (x0 as u32 >> 0u32 & 1 | (x0 as u32 >> 1u32 & 1) << 1 | (x0 as u32 >> 2u32 & 1) << 2 | (x0 as u32 >> 3u32 & 1) << 3)
 {}
 
-// Coefficient `2 g + 0` of ByteDecode_4 of the bytes from `bo` in `b`.
 @constant_time
 fn dec4_coeff0(b: []Secret<u8>, bo: usize, g: usize) Secret<u32>
     requires g < 128 && bo as int + 128 <= b.len() as int
@@ -1659,12 +1574,10 @@ fn dec4_coeff0(b: []Secret<u8>, bo: usize, g: usize) Secret<u32>
     return x0.cast::<u32>() & Secret::new(15u32);
 }
 
-// Coefficient 1 of a group of ByteDecode_4 as the bits of the bytes that hold it.
 lemma dec4_bits1(x0: u8)
     ensures (x0 as u32 >> 4u32 & 15u32) == (x0 as u32 >> 4u32 & 1 | (x0 as u32 >> 5u32 & 1) << 1 | (x0 as u32 >> 6u32 & 1) << 2 | (x0 as u32 >> 7u32 & 1) << 3)
 {}
 
-// Coefficient `2 g + 1` of ByteDecode_4 of the bytes from `bo` in `b`.
 @constant_time
 fn dec4_coeff1(b: []Secret<u8>, bo: usize, g: usize) Secret<u32>
     requires g < 128 && bo as int + 128 <= b.len() as int
@@ -1679,7 +1592,6 @@ fn dec4_coeff1(b: []Secret<u8>, bo: usize, g: usize) Secret<u32>
     return x0.cast::<u32>() >> 4 & Secret::new(15u32);
 }
 
-// Coefficients `2 g + 0` to `2 g + 1` of ByteDecode_4 of the bytes from `bo` in `b` into the polynomial at `fo` in `f`.
 @constant_time
 fn dec4_part0(f: []mut Secret<u32>, fo: usize, b: []Secret<u8>, bo: usize, g: usize)
     requires g < 128 && fo as int + 256 <= f.len() as int && bo as int + 128 <= b.len() as int && reduced(f.view())
@@ -1709,7 +1621,6 @@ fn dec4_part0(f: []mut Secret<u32>, fo: usize, b: []Secret<u8>, bo: usize, g: us
     decoded_next(h1, fo as int, b.view(), bo as int, 4, 2 * g as int + 1, r1, f.view());
 }
 
-// ByteDecode_4 of the bytes from `bo` in `b` into the polynomial at `fo` in `f`.
 @constant_time
 fn decode4(f: []mut Secret<u32>, fo: usize, b: []Secret<u8>, bo: usize)
     requires fo as int + 256 <= f.len() as int && bo as int + 128 <= b.len() as int && reduced(f.view())
@@ -1740,12 +1651,10 @@ fn decode4(f: []mut Secret<u32>, fo: usize, b: []Secret<u8>, bo: usize)
     assert decoded(f.view(), fo as int, b.view(), bo as int, 4, 256) == f.view() by {};
 }
 
-// Coefficient 0 of a group of ByteDecode_5 as the bits of the bytes that hold it.
 lemma dec5_bits0(x0: u8)
     ensures (x0 as u32 & 31u32) == (x0 as u32 >> 0u32 & 1 | (x0 as u32 >> 1u32 & 1) << 1 | (x0 as u32 >> 2u32 & 1) << 2 | (x0 as u32 >> 3u32 & 1) << 3 | (x0 as u32 >> 4u32 & 1) << 4)
 {}
 
-// Coefficient `8 g + 0` of ByteDecode_5 of the bytes from `bo` in `b`.
 @constant_time
 fn dec5_coeff0(b: []Secret<u8>, bo: usize, g: usize) Secret<u32>
     requires g < 32 && bo as int + 160 <= b.len() as int
@@ -1761,12 +1670,10 @@ fn dec5_coeff0(b: []Secret<u8>, bo: usize, g: usize) Secret<u32>
     return x0.cast::<u32>() & Secret::new(31u32);
 }
 
-// Coefficient 1 of a group of ByteDecode_5 as the bits of the bytes that hold it.
 lemma dec5_bits1(x0: u8, x1: u8)
     ensures (x0 as u32 >> 5u32 & 7u32 | (x1 as u32 & 3u32) << 3u32) == (x0 as u32 >> 5u32 & 1 | (x0 as u32 >> 6u32 & 1) << 1 | (x0 as u32 >> 7u32 & 1) << 2 | (x1 as u32 >> 0u32 & 1) << 3 | (x1 as u32 >> 1u32 & 1) << 4)
 {}
 
-// Coefficient `8 g + 1` of ByteDecode_5 of the bytes from `bo` in `b`.
 @constant_time
 fn dec5_coeff1(b: []Secret<u8>, bo: usize, g: usize) Secret<u32>
     requires g < 32 && bo as int + 160 <= b.len() as int
@@ -1783,12 +1690,10 @@ fn dec5_coeff1(b: []Secret<u8>, bo: usize, g: usize) Secret<u32>
     return x0.cast::<u32>() >> 5 & Secret::new(7u32) | (x1.cast::<u32>() & Secret::new(3u32)) << 3;
 }
 
-// Coefficient 2 of a group of ByteDecode_5 as the bits of the bytes that hold it.
 lemma dec5_bits2(x1: u8)
     ensures (x1 as u32 >> 2u32 & 31u32) == (x1 as u32 >> 2u32 & 1 | (x1 as u32 >> 3u32 & 1) << 1 | (x1 as u32 >> 4u32 & 1) << 2 | (x1 as u32 >> 5u32 & 1) << 3 | (x1 as u32 >> 6u32 & 1) << 4)
 {}
 
-// Coefficient `8 g + 2` of ByteDecode_5 of the bytes from `bo` in `b`.
 @constant_time
 fn dec5_coeff2(b: []Secret<u8>, bo: usize, g: usize) Secret<u32>
     requires g < 32 && bo as int + 160 <= b.len() as int
@@ -1804,12 +1709,10 @@ fn dec5_coeff2(b: []Secret<u8>, bo: usize, g: usize) Secret<u32>
     return x1.cast::<u32>() >> 2 & Secret::new(31u32);
 }
 
-// Coefficient 3 of a group of ByteDecode_5 as the bits of the bytes that hold it.
 lemma dec5_bits3(x1: u8, x2: u8)
     ensures (x1 as u32 >> 7u32 & 1u32 | (x2 as u32 & 15u32) << 1u32) == (x1 as u32 >> 7u32 & 1 | (x2 as u32 >> 0u32 & 1) << 1 | (x2 as u32 >> 1u32 & 1) << 2 | (x2 as u32 >> 2u32 & 1) << 3 | (x2 as u32 >> 3u32 & 1) << 4)
 {}
 
-// Coefficient `8 g + 3` of ByteDecode_5 of the bytes from `bo` in `b`.
 @constant_time
 fn dec5_coeff3(b: []Secret<u8>, bo: usize, g: usize) Secret<u32>
     requires g < 32 && bo as int + 160 <= b.len() as int
@@ -1826,12 +1729,10 @@ fn dec5_coeff3(b: []Secret<u8>, bo: usize, g: usize) Secret<u32>
     return x1.cast::<u32>() >> 7 & Secret::new(1u32) | (x2.cast::<u32>() & Secret::new(15u32)) << 1;
 }
 
-// Coefficient 4 of a group of ByteDecode_5 as the bits of the bytes that hold it.
 lemma dec5_bits4(x2: u8, x3: u8)
     ensures (x2 as u32 >> 4u32 & 15u32 | (x3 as u32 & 1u32) << 4u32) == (x2 as u32 >> 4u32 & 1 | (x2 as u32 >> 5u32 & 1) << 1 | (x2 as u32 >> 6u32 & 1) << 2 | (x2 as u32 >> 7u32 & 1) << 3 | (x3 as u32 >> 0u32 & 1) << 4)
 {}
 
-// Coefficient `8 g + 4` of ByteDecode_5 of the bytes from `bo` in `b`.
 @constant_time
 fn dec5_coeff4(b: []Secret<u8>, bo: usize, g: usize) Secret<u32>
     requires g < 32 && bo as int + 160 <= b.len() as int
@@ -1848,12 +1749,10 @@ fn dec5_coeff4(b: []Secret<u8>, bo: usize, g: usize) Secret<u32>
     return x2.cast::<u32>() >> 4 & Secret::new(15u32) | (x3.cast::<u32>() & Secret::new(1u32)) << 4;
 }
 
-// Coefficient 5 of a group of ByteDecode_5 as the bits of the bytes that hold it.
 lemma dec5_bits5(x3: u8)
     ensures (x3 as u32 >> 1u32 & 31u32) == (x3 as u32 >> 1u32 & 1 | (x3 as u32 >> 2u32 & 1) << 1 | (x3 as u32 >> 3u32 & 1) << 2 | (x3 as u32 >> 4u32 & 1) << 3 | (x3 as u32 >> 5u32 & 1) << 4)
 {}
 
-// Coefficient `8 g + 5` of ByteDecode_5 of the bytes from `bo` in `b`.
 @constant_time
 fn dec5_coeff5(b: []Secret<u8>, bo: usize, g: usize) Secret<u32>
     requires g < 32 && bo as int + 160 <= b.len() as int
@@ -1869,12 +1768,10 @@ fn dec5_coeff5(b: []Secret<u8>, bo: usize, g: usize) Secret<u32>
     return x3.cast::<u32>() >> 1 & Secret::new(31u32);
 }
 
-// Coefficient 6 of a group of ByteDecode_5 as the bits of the bytes that hold it.
 lemma dec5_bits6(x3: u8, x4: u8)
     ensures (x3 as u32 >> 6u32 & 3u32 | (x4 as u32 & 7u32) << 2u32) == (x3 as u32 >> 6u32 & 1 | (x3 as u32 >> 7u32 & 1) << 1 | (x4 as u32 >> 0u32 & 1) << 2 | (x4 as u32 >> 1u32 & 1) << 3 | (x4 as u32 >> 2u32 & 1) << 4)
 {}
 
-// Coefficient `8 g + 6` of ByteDecode_5 of the bytes from `bo` in `b`.
 @constant_time
 fn dec5_coeff6(b: []Secret<u8>, bo: usize, g: usize) Secret<u32>
     requires g < 32 && bo as int + 160 <= b.len() as int
@@ -1891,12 +1788,10 @@ fn dec5_coeff6(b: []Secret<u8>, bo: usize, g: usize) Secret<u32>
     return x3.cast::<u32>() >> 6 & Secret::new(3u32) | (x4.cast::<u32>() & Secret::new(7u32)) << 2;
 }
 
-// Coefficient 7 of a group of ByteDecode_5 as the bits of the bytes that hold it.
 lemma dec5_bits7(x4: u8)
     ensures (x4 as u32 >> 3u32 & 31u32) == (x4 as u32 >> 3u32 & 1 | (x4 as u32 >> 4u32 & 1) << 1 | (x4 as u32 >> 5u32 & 1) << 2 | (x4 as u32 >> 6u32 & 1) << 3 | (x4 as u32 >> 7u32 & 1) << 4)
 {}
 
-// Coefficient `8 g + 7` of ByteDecode_5 of the bytes from `bo` in `b`.
 @constant_time
 fn dec5_coeff7(b: []Secret<u8>, bo: usize, g: usize) Secret<u32>
     requires g < 32 && bo as int + 160 <= b.len() as int
@@ -1912,7 +1807,6 @@ fn dec5_coeff7(b: []Secret<u8>, bo: usize, g: usize) Secret<u32>
     return x4.cast::<u32>() >> 3 & Secret::new(31u32);
 }
 
-// Coefficients `8 g + 0` to `8 g + 3` of ByteDecode_5 of the bytes from `bo` in `b` into the polynomial at `fo` in `f`.
 @constant_time
 fn dec5_part0(f: []mut Secret<u32>, fo: usize, b: []Secret<u8>, bo: usize, g: usize)
     requires g < 32 && fo as int + 256 <= f.len() as int && bo as int + 160 <= b.len() as int && reduced(f.view())
@@ -1954,7 +1848,6 @@ fn dec5_part0(f: []mut Secret<u32>, fo: usize, b: []Secret<u8>, bo: usize, g: us
     decoded_next(h3, fo as int, b.view(), bo as int, 5, 8 * g as int + 3, r3, f.view());
 }
 
-// Coefficients `8 g + 4` to `8 g + 7` of ByteDecode_5 of the bytes from `bo` in `b` into the polynomial at `fo` in `f`.
 @constant_time
 fn dec5_part4(f: []mut Secret<u32>, fo: usize, b: []Secret<u8>, bo: usize, g: usize)
     requires g < 32 && fo as int + 256 <= f.len() as int && bo as int + 160 <= b.len() as int && reduced(f.view())
@@ -1996,7 +1889,6 @@ fn dec5_part4(f: []mut Secret<u32>, fo: usize, b: []Secret<u8>, bo: usize, g: us
     decoded_next(h7, fo as int, b.view(), bo as int, 5, 8 * g as int + 7, r7, f.view());
 }
 
-// ByteDecode_5 of the bytes from `bo` in `b` into the polynomial at `fo` in `f`.
 @constant_time
 fn decode5(f: []mut Secret<u32>, fo: usize, b: []Secret<u8>, bo: usize)
     requires fo as int + 256 <= f.len() as int && bo as int + 160 <= b.len() as int && reduced(f.view())
@@ -2028,12 +1920,10 @@ fn decode5(f: []mut Secret<u32>, fo: usize, b: []Secret<u8>, bo: usize)
     assert decoded(f.view(), fo as int, b.view(), bo as int, 5, 256) == f.view() by {};
 }
 
-// Coefficient 0 of a group of ByteDecode_10 as the bits of the bytes that hold it.
 lemma dec10_bits0(x0: u8, x1: u8)
     ensures (x0 as u32 | (x1 as u32 & 3u32) << 8u32) == (x0 as u32 >> 0u32 & 1 | (x0 as u32 >> 1u32 & 1) << 1 | (x0 as u32 >> 2u32 & 1) << 2 | (x0 as u32 >> 3u32 & 1) << 3 | (x0 as u32 >> 4u32 & 1) << 4 | (x0 as u32 >> 5u32 & 1) << 5 | (x0 as u32 >> 6u32 & 1) << 6 | (x0 as u32 >> 7u32 & 1) << 7 | (x1 as u32 >> 0u32 & 1) << 8 | (x1 as u32 >> 1u32 & 1) << 9)
 {}
 
-// Coefficient `4 g + 0` of ByteDecode_10 of the bytes from `bo` in `b`.
 @constant_time
 fn dec10_coeff0(b: []Secret<u8>, bo: usize, g: usize) Secret<u32>
     requires g < 64 && bo as int + 320 <= b.len() as int
@@ -2055,12 +1945,10 @@ fn dec10_coeff0(b: []Secret<u8>, bo: usize, g: usize) Secret<u32>
     return x0.cast::<u32>() | (x1.cast::<u32>() & Secret::new(3u32)) << 8;
 }
 
-// Coefficient 1 of a group of ByteDecode_10 as the bits of the bytes that hold it.
 lemma dec10_bits1(x1: u8, x2: u8)
     ensures (x1 as u32 >> 2u32 & 63u32 | (x2 as u32 & 15u32) << 6u32) == (x1 as u32 >> 2u32 & 1 | (x1 as u32 >> 3u32 & 1) << 1 | (x1 as u32 >> 4u32 & 1) << 2 | (x1 as u32 >> 5u32 & 1) << 3 | (x1 as u32 >> 6u32 & 1) << 4 | (x1 as u32 >> 7u32 & 1) << 5 | (x2 as u32 >> 0u32 & 1) << 6 | (x2 as u32 >> 1u32 & 1) << 7 | (x2 as u32 >> 2u32 & 1) << 8 | (x2 as u32 >> 3u32 & 1) << 9)
 {}
 
-// Coefficient `4 g + 1` of ByteDecode_10 of the bytes from `bo` in `b`.
 @constant_time
 fn dec10_coeff1(b: []Secret<u8>, bo: usize, g: usize) Secret<u32>
     requires g < 64 && bo as int + 320 <= b.len() as int
@@ -2082,12 +1970,10 @@ fn dec10_coeff1(b: []Secret<u8>, bo: usize, g: usize) Secret<u32>
     return x1.cast::<u32>() >> 2 & Secret::new(63u32) | (x2.cast::<u32>() & Secret::new(15u32)) << 6;
 }
 
-// Coefficient 2 of a group of ByteDecode_10 as the bits of the bytes that hold it.
 lemma dec10_bits2(x2: u8, x3: u8)
     ensures (x2 as u32 >> 4u32 & 15u32 | (x3 as u32 & 63u32) << 4u32) == (x2 as u32 >> 4u32 & 1 | (x2 as u32 >> 5u32 & 1) << 1 | (x2 as u32 >> 6u32 & 1) << 2 | (x2 as u32 >> 7u32 & 1) << 3 | (x3 as u32 >> 0u32 & 1) << 4 | (x3 as u32 >> 1u32 & 1) << 5 | (x3 as u32 >> 2u32 & 1) << 6 | (x3 as u32 >> 3u32 & 1) << 7 | (x3 as u32 >> 4u32 & 1) << 8 | (x3 as u32 >> 5u32 & 1) << 9)
 {}
 
-// Coefficient `4 g + 2` of ByteDecode_10 of the bytes from `bo` in `b`.
 @constant_time
 fn dec10_coeff2(b: []Secret<u8>, bo: usize, g: usize) Secret<u32>
     requires g < 64 && bo as int + 320 <= b.len() as int
@@ -2109,12 +1995,10 @@ fn dec10_coeff2(b: []Secret<u8>, bo: usize, g: usize) Secret<u32>
     return x2.cast::<u32>() >> 4 & Secret::new(15u32) | (x3.cast::<u32>() & Secret::new(63u32)) << 4;
 }
 
-// Coefficient 3 of a group of ByteDecode_10 as the bits of the bytes that hold it.
 lemma dec10_bits3(x3: u8, x4: u8)
     ensures (x3 as u32 >> 6u32 & 3u32 | x4 as u32 << 2u32) == (x3 as u32 >> 6u32 & 1 | (x3 as u32 >> 7u32 & 1) << 1 | (x4 as u32 >> 0u32 & 1) << 2 | (x4 as u32 >> 1u32 & 1) << 3 | (x4 as u32 >> 2u32 & 1) << 4 | (x4 as u32 >> 3u32 & 1) << 5 | (x4 as u32 >> 4u32 & 1) << 6 | (x4 as u32 >> 5u32 & 1) << 7 | (x4 as u32 >> 6u32 & 1) << 8 | (x4 as u32 >> 7u32 & 1) << 9)
 {}
 
-// Coefficient `4 g + 3` of ByteDecode_10 of the bytes from `bo` in `b`.
 @constant_time
 fn dec10_coeff3(b: []Secret<u8>, bo: usize, g: usize) Secret<u32>
     requires g < 64 && bo as int + 320 <= b.len() as int
@@ -2136,7 +2020,6 @@ fn dec10_coeff3(b: []Secret<u8>, bo: usize, g: usize) Secret<u32>
     return x3.cast::<u32>() >> 6 & Secret::new(3u32) | x4.cast::<u32>() << 2;
 }
 
-// Coefficients `4 g + 0` to `4 g + 3` of ByteDecode_10 of the bytes from `bo` in `b` into the polynomial at `fo` in `f`.
 @constant_time
 fn dec10_part0(f: []mut Secret<u32>, fo: usize, b: []Secret<u8>, bo: usize, g: usize)
     requires g < 64 && fo as int + 256 <= f.len() as int && bo as int + 320 <= b.len() as int && reduced(f.view())
@@ -2178,7 +2061,6 @@ fn dec10_part0(f: []mut Secret<u32>, fo: usize, b: []Secret<u8>, bo: usize, g: u
     decoded_next(h3, fo as int, b.view(), bo as int, 10, 4 * g as int + 3, r3, f.view());
 }
 
-// ByteDecode_10 of the bytes from `bo` in `b` into the polynomial at `fo` in `f`.
 @constant_time
 fn decode10(f: []mut Secret<u32>, fo: usize, b: []Secret<u8>, bo: usize)
     requires fo as int + 256 <= f.len() as int && bo as int + 320 <= b.len() as int && reduced(f.view())
@@ -2209,12 +2091,10 @@ fn decode10(f: []mut Secret<u32>, fo: usize, b: []Secret<u8>, bo: usize)
     assert decoded(f.view(), fo as int, b.view(), bo as int, 10, 256) == f.view() by {};
 }
 
-// Coefficient 0 of a group of ByteDecode_11 as the bits of the bytes that hold it.
 lemma dec11_bits0(x0: u8, x1: u8)
     ensures (x0 as u32 | (x1 as u32 & 7u32) << 8u32) == (x0 as u32 >> 0u32 & 1 | (x0 as u32 >> 1u32 & 1) << 1 | (x0 as u32 >> 2u32 & 1) << 2 | (x0 as u32 >> 3u32 & 1) << 3 | (x0 as u32 >> 4u32 & 1) << 4 | (x0 as u32 >> 5u32 & 1) << 5 | (x0 as u32 >> 6u32 & 1) << 6 | (x0 as u32 >> 7u32 & 1) << 7 | (x1 as u32 >> 0u32 & 1) << 8 | (x1 as u32 >> 1u32 & 1) << 9 | (x1 as u32 >> 2u32 & 1) << 10)
 {}
 
-// Coefficient `8 g + 0` of ByteDecode_11 of the bytes from `bo` in `b`.
 @constant_time
 fn dec11_coeff0(b: []Secret<u8>, bo: usize, g: usize) Secret<u32>
     requires g < 32 && bo as int + 352 <= b.len() as int
@@ -2237,12 +2117,10 @@ fn dec11_coeff0(b: []Secret<u8>, bo: usize, g: usize) Secret<u32>
     return x0.cast::<u32>() | (x1.cast::<u32>() & Secret::new(7u32)) << 8;
 }
 
-// Coefficient 1 of a group of ByteDecode_11 as the bits of the bytes that hold it.
 lemma dec11_bits1(x1: u8, x2: u8)
     ensures (x1 as u32 >> 3u32 & 31u32 | (x2 as u32 & 63u32) << 5u32) == (x1 as u32 >> 3u32 & 1 | (x1 as u32 >> 4u32 & 1) << 1 | (x1 as u32 >> 5u32 & 1) << 2 | (x1 as u32 >> 6u32 & 1) << 3 | (x1 as u32 >> 7u32 & 1) << 4 | (x2 as u32 >> 0u32 & 1) << 5 | (x2 as u32 >> 1u32 & 1) << 6 | (x2 as u32 >> 2u32 & 1) << 7 | (x2 as u32 >> 3u32 & 1) << 8 | (x2 as u32 >> 4u32 & 1) << 9 | (x2 as u32 >> 5u32 & 1) << 10)
 {}
 
-// Coefficient `8 g + 1` of ByteDecode_11 of the bytes from `bo` in `b`.
 @constant_time
 fn dec11_coeff1(b: []Secret<u8>, bo: usize, g: usize) Secret<u32>
     requires g < 32 && bo as int + 352 <= b.len() as int
@@ -2265,12 +2143,10 @@ fn dec11_coeff1(b: []Secret<u8>, bo: usize, g: usize) Secret<u32>
     return x1.cast::<u32>() >> 3 & Secret::new(31u32) | (x2.cast::<u32>() & Secret::new(63u32)) << 5;
 }
 
-// Coefficient 2 of a group of ByteDecode_11 as the bits of the bytes that hold it.
 lemma dec11_bits2(x2: u8, x3: u8, x4: u8)
     ensures (x2 as u32 >> 6u32 & 3u32 | x3 as u32 << 2u32 | (x4 as u32 & 1u32) << 10u32) == (x2 as u32 >> 6u32 & 1 | (x2 as u32 >> 7u32 & 1) << 1 | (x3 as u32 >> 0u32 & 1) << 2 | (x3 as u32 >> 1u32 & 1) << 3 | (x3 as u32 >> 2u32 & 1) << 4 | (x3 as u32 >> 3u32 & 1) << 5 | (x3 as u32 >> 4u32 & 1) << 6 | (x3 as u32 >> 5u32 & 1) << 7 | (x3 as u32 >> 6u32 & 1) << 8 | (x3 as u32 >> 7u32 & 1) << 9 | (x4 as u32 >> 0u32 & 1) << 10)
 {}
 
-// Coefficient `8 g + 2` of ByteDecode_11 of the bytes from `bo` in `b`.
 @constant_time
 fn dec11_coeff2(b: []Secret<u8>, bo: usize, g: usize) Secret<u32>
     requires g < 32 && bo as int + 352 <= b.len() as int
@@ -2294,12 +2170,10 @@ fn dec11_coeff2(b: []Secret<u8>, bo: usize, g: usize) Secret<u32>
     return x2.cast::<u32>() >> 6 & Secret::new(3u32) | x3.cast::<u32>() << 2 | (x4.cast::<u32>() & Secret::new(1u32)) << 10;
 }
 
-// Coefficient 3 of a group of ByteDecode_11 as the bits of the bytes that hold it.
 lemma dec11_bits3(x4: u8, x5: u8)
     ensures (x4 as u32 >> 1u32 & 127u32 | (x5 as u32 & 15u32) << 7u32) == (x4 as u32 >> 1u32 & 1 | (x4 as u32 >> 2u32 & 1) << 1 | (x4 as u32 >> 3u32 & 1) << 2 | (x4 as u32 >> 4u32 & 1) << 3 | (x4 as u32 >> 5u32 & 1) << 4 | (x4 as u32 >> 6u32 & 1) << 5 | (x4 as u32 >> 7u32 & 1) << 6 | (x5 as u32 >> 0u32 & 1) << 7 | (x5 as u32 >> 1u32 & 1) << 8 | (x5 as u32 >> 2u32 & 1) << 9 | (x5 as u32 >> 3u32 & 1) << 10)
 {}
 
-// Coefficient `8 g + 3` of ByteDecode_11 of the bytes from `bo` in `b`.
 @constant_time
 fn dec11_coeff3(b: []Secret<u8>, bo: usize, g: usize) Secret<u32>
     requires g < 32 && bo as int + 352 <= b.len() as int
@@ -2322,12 +2196,10 @@ fn dec11_coeff3(b: []Secret<u8>, bo: usize, g: usize) Secret<u32>
     return x4.cast::<u32>() >> 1 & Secret::new(127u32) | (x5.cast::<u32>() & Secret::new(15u32)) << 7;
 }
 
-// Coefficient 4 of a group of ByteDecode_11 as the bits of the bytes that hold it.
 lemma dec11_bits4(x5: u8, x6: u8)
     ensures (x5 as u32 >> 4u32 & 15u32 | (x6 as u32 & 127u32) << 4u32) == (x5 as u32 >> 4u32 & 1 | (x5 as u32 >> 5u32 & 1) << 1 | (x5 as u32 >> 6u32 & 1) << 2 | (x5 as u32 >> 7u32 & 1) << 3 | (x6 as u32 >> 0u32 & 1) << 4 | (x6 as u32 >> 1u32 & 1) << 5 | (x6 as u32 >> 2u32 & 1) << 6 | (x6 as u32 >> 3u32 & 1) << 7 | (x6 as u32 >> 4u32 & 1) << 8 | (x6 as u32 >> 5u32 & 1) << 9 | (x6 as u32 >> 6u32 & 1) << 10)
 {}
 
-// Coefficient `8 g + 4` of ByteDecode_11 of the bytes from `bo` in `b`.
 @constant_time
 fn dec11_coeff4(b: []Secret<u8>, bo: usize, g: usize) Secret<u32>
     requires g < 32 && bo as int + 352 <= b.len() as int
@@ -2350,12 +2222,10 @@ fn dec11_coeff4(b: []Secret<u8>, bo: usize, g: usize) Secret<u32>
     return x5.cast::<u32>() >> 4 & Secret::new(15u32) | (x6.cast::<u32>() & Secret::new(127u32)) << 4;
 }
 
-// Coefficient 5 of a group of ByteDecode_11 as the bits of the bytes that hold it.
 lemma dec11_bits5(x6: u8, x7: u8, x8: u8)
     ensures (x6 as u32 >> 7u32 & 1u32 | x7 as u32 << 1u32 | (x8 as u32 & 3u32) << 9u32) == (x6 as u32 >> 7u32 & 1 | (x7 as u32 >> 0u32 & 1) << 1 | (x7 as u32 >> 1u32 & 1) << 2 | (x7 as u32 >> 2u32 & 1) << 3 | (x7 as u32 >> 3u32 & 1) << 4 | (x7 as u32 >> 4u32 & 1) << 5 | (x7 as u32 >> 5u32 & 1) << 6 | (x7 as u32 >> 6u32 & 1) << 7 | (x7 as u32 >> 7u32 & 1) << 8 | (x8 as u32 >> 0u32 & 1) << 9 | (x8 as u32 >> 1u32 & 1) << 10)
 {}
 
-// Coefficient `8 g + 5` of ByteDecode_11 of the bytes from `bo` in `b`.
 @constant_time
 fn dec11_coeff5(b: []Secret<u8>, bo: usize, g: usize) Secret<u32>
     requires g < 32 && bo as int + 352 <= b.len() as int
@@ -2379,12 +2249,10 @@ fn dec11_coeff5(b: []Secret<u8>, bo: usize, g: usize) Secret<u32>
     return x6.cast::<u32>() >> 7 & Secret::new(1u32) | x7.cast::<u32>() << 1 | (x8.cast::<u32>() & Secret::new(3u32)) << 9;
 }
 
-// Coefficient 6 of a group of ByteDecode_11 as the bits of the bytes that hold it.
 lemma dec11_bits6(x8: u8, x9: u8)
     ensures (x8 as u32 >> 2u32 & 63u32 | (x9 as u32 & 31u32) << 6u32) == (x8 as u32 >> 2u32 & 1 | (x8 as u32 >> 3u32 & 1) << 1 | (x8 as u32 >> 4u32 & 1) << 2 | (x8 as u32 >> 5u32 & 1) << 3 | (x8 as u32 >> 6u32 & 1) << 4 | (x8 as u32 >> 7u32 & 1) << 5 | (x9 as u32 >> 0u32 & 1) << 6 | (x9 as u32 >> 1u32 & 1) << 7 | (x9 as u32 >> 2u32 & 1) << 8 | (x9 as u32 >> 3u32 & 1) << 9 | (x9 as u32 >> 4u32 & 1) << 10)
 {}
 
-// Coefficient `8 g + 6` of ByteDecode_11 of the bytes from `bo` in `b`.
 @constant_time
 fn dec11_coeff6(b: []Secret<u8>, bo: usize, g: usize) Secret<u32>
     requires g < 32 && bo as int + 352 <= b.len() as int
@@ -2407,12 +2275,10 @@ fn dec11_coeff6(b: []Secret<u8>, bo: usize, g: usize) Secret<u32>
     return x8.cast::<u32>() >> 2 & Secret::new(63u32) | (x9.cast::<u32>() & Secret::new(31u32)) << 6;
 }
 
-// Coefficient 7 of a group of ByteDecode_11 as the bits of the bytes that hold it.
 lemma dec11_bits7(x9: u8, x10: u8)
     ensures (x9 as u32 >> 5u32 & 7u32 | x10 as u32 << 3u32) == (x9 as u32 >> 5u32 & 1 | (x9 as u32 >> 6u32 & 1) << 1 | (x9 as u32 >> 7u32 & 1) << 2 | (x10 as u32 >> 0u32 & 1) << 3 | (x10 as u32 >> 1u32 & 1) << 4 | (x10 as u32 >> 2u32 & 1) << 5 | (x10 as u32 >> 3u32 & 1) << 6 | (x10 as u32 >> 4u32 & 1) << 7 | (x10 as u32 >> 5u32 & 1) << 8 | (x10 as u32 >> 6u32 & 1) << 9 | (x10 as u32 >> 7u32 & 1) << 10)
 {}
 
-// Coefficient `8 g + 7` of ByteDecode_11 of the bytes from `bo` in `b`.
 @constant_time
 fn dec11_coeff7(b: []Secret<u8>, bo: usize, g: usize) Secret<u32>
     requires g < 32 && bo as int + 352 <= b.len() as int
@@ -2435,7 +2301,6 @@ fn dec11_coeff7(b: []Secret<u8>, bo: usize, g: usize) Secret<u32>
     return x9.cast::<u32>() >> 5 & Secret::new(7u32) | x10.cast::<u32>() << 3;
 }
 
-// Coefficients `8 g + 0` to `8 g + 3` of ByteDecode_11 of the bytes from `bo` in `b` into the polynomial at `fo` in `f`.
 @constant_time
 fn dec11_part0(f: []mut Secret<u32>, fo: usize, b: []Secret<u8>, bo: usize, g: usize)
     requires g < 32 && fo as int + 256 <= f.len() as int && bo as int + 352 <= b.len() as int && reduced(f.view())
@@ -2477,7 +2342,6 @@ fn dec11_part0(f: []mut Secret<u32>, fo: usize, b: []Secret<u8>, bo: usize, g: u
     decoded_next(h3, fo as int, b.view(), bo as int, 11, 8 * g as int + 3, r3, f.view());
 }
 
-// Coefficients `8 g + 4` to `8 g + 7` of ByteDecode_11 of the bytes from `bo` in `b` into the polynomial at `fo` in `f`.
 @constant_time
 fn dec11_part4(f: []mut Secret<u32>, fo: usize, b: []Secret<u8>, bo: usize, g: usize)
     requires g < 32 && fo as int + 256 <= f.len() as int && bo as int + 352 <= b.len() as int && reduced(f.view())
@@ -2519,7 +2383,6 @@ fn dec11_part4(f: []mut Secret<u32>, fo: usize, b: []Secret<u8>, bo: usize, g: u
     decoded_next(h7, fo as int, b.view(), bo as int, 11, 8 * g as int + 7, r7, f.view());
 }
 
-// ByteDecode_11 of the bytes from `bo` in `b` into the polynomial at `fo` in `f`.
 @constant_time
 fn decode11(f: []mut Secret<u32>, fo: usize, b: []Secret<u8>, bo: usize)
     requires fo as int + 256 <= f.len() as int && bo as int + 352 <= b.len() as int && reduced(f.view())
@@ -2551,12 +2414,10 @@ fn decode11(f: []mut Secret<u32>, fo: usize, b: []Secret<u8>, bo: usize)
     assert decoded(f.view(), fo as int, b.view(), bo as int, 11, 256) == f.view() by {};
 }
 
-// Coefficient 0 of a group of ByteDecode_12 as the bits of the bytes that hold it.
 lemma dec12_bits0(x0: u8, x1: u8)
     ensures (x0 as u32 | (x1 as u32 & 15u32) << 8u32) == (x0 as u32 >> 0u32 & 1 | (x0 as u32 >> 1u32 & 1) << 1 | (x0 as u32 >> 2u32 & 1) << 2 | (x0 as u32 >> 3u32 & 1) << 3 | (x0 as u32 >> 4u32 & 1) << 4 | (x0 as u32 >> 5u32 & 1) << 5 | (x0 as u32 >> 6u32 & 1) << 6 | (x0 as u32 >> 7u32 & 1) << 7 | (x1 as u32 >> 0u32 & 1) << 8 | (x1 as u32 >> 1u32 & 1) << 9 | (x1 as u32 >> 2u32 & 1) << 10 | (x1 as u32 >> 3u32 & 1) << 11)
 {}
 
-// Coefficient `2 g + 0` of ByteDecode_12 of the bytes from `bo` in `b`.
 @constant_time
 fn dec12_coeff0(b: []Secret<u8>, bo: usize, g: usize) Secret<u32>
     requires g < 128 && bo as int + 384 <= b.len() as int
@@ -2580,12 +2441,10 @@ fn dec12_coeff0(b: []Secret<u8>, bo: usize, g: usize) Secret<u32>
     return mod_q12(x0.cast::<u32>() | (x1.cast::<u32>() & Secret::new(15u32)) << 8);
 }
 
-// Coefficient 1 of a group of ByteDecode_12 as the bits of the bytes that hold it.
 lemma dec12_bits1(x1: u8, x2: u8)
     ensures (x1 as u32 >> 4u32 & 15u32 | x2 as u32 << 4u32) == (x1 as u32 >> 4u32 & 1 | (x1 as u32 >> 5u32 & 1) << 1 | (x1 as u32 >> 6u32 & 1) << 2 | (x1 as u32 >> 7u32 & 1) << 3 | (x2 as u32 >> 0u32 & 1) << 4 | (x2 as u32 >> 1u32 & 1) << 5 | (x2 as u32 >> 2u32 & 1) << 6 | (x2 as u32 >> 3u32 & 1) << 7 | (x2 as u32 >> 4u32 & 1) << 8 | (x2 as u32 >> 5u32 & 1) << 9 | (x2 as u32 >> 6u32 & 1) << 10 | (x2 as u32 >> 7u32 & 1) << 11)
 {}
 
-// Coefficient `2 g + 1` of ByteDecode_12 of the bytes from `bo` in `b`.
 @constant_time
 fn dec12_coeff1(b: []Secret<u8>, bo: usize, g: usize) Secret<u32>
     requires g < 128 && bo as int + 384 <= b.len() as int
@@ -2609,7 +2468,6 @@ fn dec12_coeff1(b: []Secret<u8>, bo: usize, g: usize) Secret<u32>
     return mod_q12(x1.cast::<u32>() >> 4 & Secret::new(15u32) | x2.cast::<u32>() << 4);
 }
 
-// Coefficients `2 g + 0` to `2 g + 1` of ByteDecode_12 of the bytes from `bo` in `b` into the polynomial at `fo` in `f`.
 @constant_time
 fn dec12_part0(f: []mut Secret<u32>, fo: usize, b: []Secret<u8>, bo: usize, g: usize)
     requires g < 128 && fo as int + 256 <= f.len() as int && bo as int + 384 <= b.len() as int && reduced(f.view())
@@ -2635,7 +2493,6 @@ fn dec12_part0(f: []mut Secret<u32>, fo: usize, b: []Secret<u8>, bo: usize, g: u
     decoded_next(h1, fo as int, b.view(), bo as int, 12, 2 * g as int + 1, r1, f.view());
 }
 
-// ByteDecode_12 of the bytes from `bo` in `b` into the polynomial at `fo` in `f`.
 @constant_time
 fn decode12(f: []mut Secret<u32>, fo: usize, b: []Secret<u8>, bo: usize)
     requires fo as int + 256 <= f.len() as int && bo as int + 384 <= b.len() as int && reduced(f.view())
@@ -2664,7 +2521,6 @@ fn decode12(f: []mut Secret<u32>, fo: usize, b: []Secret<u8>, bo: usize)
     assert decoded(f.view(), fo as int, b.view(), bo as int, 12, 256) == f.view() by {};
 }
 
-// 2^d for the `d` of the ML-KEM parameter sets (1, 4, 5, 10 and 11); 1 for another.
 spec fn two_pow(d: int) int {
     return if d == 1 {
         2
@@ -2681,19 +2537,16 @@ spec fn two_pow(d: int) int {
     };
 }
 
-/// Compress_d(x) (FIPS 203, (4.7)): the rounding of `2^d x / q` (`(2^(d + 1) x + q) / 2q` rounded down)
-/// modulo 2^d.
+/// Compute FIPS 203 `Compress_d(x)` = `round(2^d * x / q) mod 2^d` (Equation 4.7).
 pub spec fn compress(d: int, x: u32) int {
     return (x as int * 2 * two_pow(d) + 3329) / 6658 % two_pow(d);
 }
 
-/// Decompress_d(y) (FIPS 203, (4.8)): the rounding of `q y / 2^d` (`(2 q y + 2^d) / 2^(d + 1)` rounded
-/// down).
+/// Compute FIPS 203 `Decompress_d(y)` = `round(q * y / 2^d)` (Equation 4.8).
 pub spec fn decompress(d: int, y: u32) int {
     return (6658 * y as int + two_pow(d)) / (2 * two_pow(d));
 }
 
-// Coefficients `c` to 255 of the polynomial at `o` in `f` compressed (`dec`: decompressed) with `d` bits.
 spec fn compressed(f: Seq<Secret<u32>>, o: int, d: int, dec: bool, c: int) Seq<Secret<u32>>
     decreases 256 - c
 {
@@ -2706,7 +2559,6 @@ spec fn compressed(f: Seq<Secret<u32>>, o: int, d: int, dec: bool, c: int) Seq<S
     };
 }
 
-// `compressed` as a step.
 lemma compressed_next(f: Seq<Secret<u32>>, o: int, d: int, dec: bool, c: int, x: Secret<u32>, h: Seq<Secret<u32>>)
     requires 0 <= c && c < 256 && 0 <= o && o + 256 <= f.len()
     requires dec ==> x.value() == decompress(d, f[o + c].value()) as u32
@@ -2715,7 +2567,6 @@ lemma compressed_next(f: Seq<Secret<u32>>, o: int, d: int, dec: bool, c: int, x:
     ensures compressed(f, o, d, dec, c) == compressed(h, o, d, dec, c + 1)
 {}
 
-// The quotient `t` of `y` below 2^24 by 2q: `y * 41285358 >> 38`.
 lemma div_2q(y: int, t: int)
     requires 0 <= y && y < 0x1000000
     requires t * 0x4000000000 <= y * 41285358 && y * 41285358 < (t + 1) * 0x4000000000
@@ -2724,7 +2575,6 @@ lemma div_2q(y: int, t: int)
     arith::mod_unique(y, t, y - 6658 * t, 6658);
 }
 
-// Compress_1(x) for `x` below q.
 @constant_time
 fn compress1(x: Secret<u32>) Secret<u32>
     requires x.value() < 3329
@@ -2738,12 +2588,10 @@ fn compress1(x: Secret<u32>) Secret<u32>
     return (t & Secret::new(1u64)).cast::<u32>();
 }
 
-// A mask of the low 1 bits is the remainder by 2^1.
 lemma mask1(t: u64)
     ensures (t & 1u64) == t % 2u64
 {}
 
-// Decompress_1(y) for `y` below 2^1.
 @constant_time
 fn decompress1(y: Secret<u32>) Secret<u32>
     requires y.value() < 2
@@ -2752,7 +2600,6 @@ fn decompress1(y: Secret<u32>) Secret<u32>
     return (y.cast::<u64>() * Secret::new(3329u64) + Secret::new(1u64) >> 1).cast::<u32>();
 }
 
-// Compresses the polynomial at `o` in `f` with 1 bits, in place.
 @constant_time
 fn compress_poly1(f: []mut Secret<u32>, o: usize)
     requires o as int + 256 <= f.len() as int && reduced(f.view())
@@ -2771,7 +2618,6 @@ fn compress_poly1(f: []mut Secret<u32>, o: usize)
     assert compressed(f.view(), o as int, 1, false, 256) == f.view() by {};
 }
 
-// Decompresses the polynomial at `o` in `f` of 1-bit coefficients, in place.
 @constant_time
 fn decompress_poly1(f: []mut Secret<u32>, o: usize)
     requires o as int + 256 <= f.len() as int && reduced(f.view())
@@ -2793,7 +2639,6 @@ fn decompress_poly1(f: []mut Secret<u32>, o: usize)
     assert compressed(f.view(), o as int, 1, true, 256) == f.view() by {};
 }
 
-// Compress_4(x) for `x` below q.
 @constant_time
 fn compress4(x: Secret<u32>) Secret<u32>
     requires x.value() < 3329
@@ -2807,12 +2652,10 @@ fn compress4(x: Secret<u32>) Secret<u32>
     return (t & Secret::new(15u64)).cast::<u32>();
 }
 
-// A mask of the low 4 bits is the remainder by 2^4.
 lemma mask4(t: u64)
     ensures (t & 15u64) == t % 16u64
 {}
 
-// Decompress_4(y) for `y` below 2^4.
 @constant_time
 fn decompress4(y: Secret<u32>) Secret<u32>
     requires y.value() < 16
@@ -2821,7 +2664,6 @@ fn decompress4(y: Secret<u32>) Secret<u32>
     return (y.cast::<u64>() * Secret::new(3329u64) + Secret::new(8u64) >> 4).cast::<u32>();
 }
 
-// Compresses the polynomial at `o` in `f` with 4 bits, in place.
 @constant_time
 fn compress_poly4(f: []mut Secret<u32>, o: usize)
     requires o as int + 256 <= f.len() as int && reduced(f.view())
@@ -2840,7 +2682,6 @@ fn compress_poly4(f: []mut Secret<u32>, o: usize)
     assert compressed(f.view(), o as int, 4, false, 256) == f.view() by {};
 }
 
-// Decompresses the polynomial at `o` in `f` of 4-bit coefficients, in place.
 @constant_time
 fn decompress_poly4(f: []mut Secret<u32>, o: usize)
     requires o as int + 256 <= f.len() as int && reduced(f.view())
@@ -2862,7 +2703,6 @@ fn decompress_poly4(f: []mut Secret<u32>, o: usize)
     assert compressed(f.view(), o as int, 4, true, 256) == f.view() by {};
 }
 
-// Compress_5(x) for `x` below q.
 @constant_time
 fn compress5(x: Secret<u32>) Secret<u32>
     requires x.value() < 3329
@@ -2876,12 +2716,10 @@ fn compress5(x: Secret<u32>) Secret<u32>
     return (t & Secret::new(31u64)).cast::<u32>();
 }
 
-// A mask of the low 5 bits is the remainder by 2^5.
 lemma mask5(t: u64)
     ensures (t & 31u64) == t % 32u64
 {}
 
-// Decompress_5(y) for `y` below 2^5.
 @constant_time
 fn decompress5(y: Secret<u32>) Secret<u32>
     requires y.value() < 32
@@ -2890,7 +2728,6 @@ fn decompress5(y: Secret<u32>) Secret<u32>
     return (y.cast::<u64>() * Secret::new(3329u64) + Secret::new(16u64) >> 5).cast::<u32>();
 }
 
-// Compresses the polynomial at `o` in `f` with 5 bits, in place.
 @constant_time
 fn compress_poly5(f: []mut Secret<u32>, o: usize)
     requires o as int + 256 <= f.len() as int && reduced(f.view())
@@ -2909,7 +2746,6 @@ fn compress_poly5(f: []mut Secret<u32>, o: usize)
     assert compressed(f.view(), o as int, 5, false, 256) == f.view() by {};
 }
 
-// Decompresses the polynomial at `o` in `f` of 5-bit coefficients, in place.
 @constant_time
 fn decompress_poly5(f: []mut Secret<u32>, o: usize)
     requires o as int + 256 <= f.len() as int && reduced(f.view())
@@ -2931,7 +2767,6 @@ fn decompress_poly5(f: []mut Secret<u32>, o: usize)
     assert compressed(f.view(), o as int, 5, true, 256) == f.view() by {};
 }
 
-// Compress_10(x) for `x` below q.
 @constant_time
 fn compress10(x: Secret<u32>) Secret<u32>
     requires x.value() < 3329
@@ -2945,12 +2780,10 @@ fn compress10(x: Secret<u32>) Secret<u32>
     return (t & Secret::new(1023u64)).cast::<u32>();
 }
 
-// A mask of the low 10 bits is the remainder by 2^10.
 lemma mask10(t: u64)
     ensures (t & 1023u64) == t % 1024u64
 {}
 
-// Decompress_10(y) for `y` below 2^10.
 @constant_time
 fn decompress10(y: Secret<u32>) Secret<u32>
     requires y.value() < 1024
@@ -2959,7 +2792,6 @@ fn decompress10(y: Secret<u32>) Secret<u32>
     return (y.cast::<u64>() * Secret::new(3329u64) + Secret::new(512u64) >> 10).cast::<u32>();
 }
 
-// Compresses the polynomial at `o` in `f` with 10 bits, in place.
 @constant_time
 fn compress_poly10(f: []mut Secret<u32>, o: usize)
     requires o as int + 256 <= f.len() as int && reduced(f.view())
@@ -2990,7 +2822,6 @@ fn compress_poly10(f: []mut Secret<u32>, o: usize)
     assert compressed(f.view(), o as int, 10, false, 256) == f.view() by {};
 }
 
-// Decompresses the polynomial at `o` in `f` of 10-bit coefficients, in place.
 @constant_time
 fn decompress_poly10(f: []mut Secret<u32>, o: usize)
     requires o as int + 256 <= f.len() as int && reduced(f.view())
@@ -3012,7 +2843,6 @@ fn decompress_poly10(f: []mut Secret<u32>, o: usize)
     assert compressed(f.view(), o as int, 10, true, 256) == f.view() by {};
 }
 
-// Compress_11(x) for `x` below q.
 @constant_time
 fn compress11(x: Secret<u32>) Secret<u32>
     requires x.value() < 3329
@@ -3026,12 +2856,10 @@ fn compress11(x: Secret<u32>) Secret<u32>
     return (t & Secret::new(2047u64)).cast::<u32>();
 }
 
-// A mask of the low 11 bits is the remainder by 2^11.
 lemma mask11(t: u64)
     ensures (t & 2047u64) == t % 2048u64
 {}
 
-// Decompress_11(y) for `y` below 2^11.
 @constant_time
 fn decompress11(y: Secret<u32>) Secret<u32>
     requires y.value() < 2048
@@ -3040,7 +2868,6 @@ fn decompress11(y: Secret<u32>) Secret<u32>
     return (y.cast::<u64>() * Secret::new(3329u64) + Secret::new(1024u64) >> 11).cast::<u32>();
 }
 
-// Compresses the polynomial at `o` in `f` with 11 bits, in place.
 @constant_time
 fn compress_poly11(f: []mut Secret<u32>, o: usize)
     requires o as int + 256 <= f.len() as int && reduced(f.view())
@@ -3071,7 +2898,6 @@ fn compress_poly11(f: []mut Secret<u32>, o: usize)
     assert compressed(f.view(), o as int, 11, false, 256) == f.view() by {};
 }
 
-// Decompresses the polynomial at `o` in `f` of 11-bit coefficients, in place.
 @constant_time
 fn decompress_poly11(f: []mut Secret<u32>, o: usize)
     requires o as int + 256 <= f.len() as int && reduced(f.view())
@@ -3093,9 +2919,6 @@ fn decompress_poly11(f: []mut Secret<u32>, o: usize)
     assert compressed(f.view(), o as int, 11, true, 256) == f.view() by {};
 }
 
-// Bit `n` of the bit array FIPS 203, Algorithm 5 makes of the polynomial at `fo` in `f` with `d`-bit
-// coefficients: bit `n % d` of coefficient `n / d` (lines 4 and 5 take the coefficient's bits from the
-// lowest).
 spec fn fbit(f: Seq<Secret<u32>>, fo: int, d: int, n: int) u32 {
     return if d < 1 || d > 12 || n < 0 || fo < 0 || fo + n / d >= f.len() {
         0
@@ -3104,9 +2927,7 @@ spec fn fbit(f: Seq<Secret<u32>>, fo: int, d: int, n: int) u32 {
     };
 }
 
-/// Byte `m` of ByteEncode_d of the polynomial at `fo` in `f` (FIPS 203, Algorithms 5 and 3): bits `8 m`
-/// to `8 m + 7` of the bit array, the first the lowest (Algorithm 3 adds their distinct powers of 2: their
-/// OR).
+/// Return byte `m` of FIPS 203 `ByteEncode_d` for the polynomial at `f[fo..]`.
 pub spec fn enc_byte(f: Seq<Secret<u32>>, fo: int, d: int, m: int) u32 {
     return fbit(f, fo, d, 8 * m) | fbit(f, fo, d, 8 * m + 1) << 1 | fbit(f, fo, d, 8 * m + 2) << 2 | fbit(
         f,
@@ -3121,8 +2942,6 @@ pub spec fn enc_byte(f: Seq<Secret<u32>>, fo: int, d: int, m: int) u32 {
     ) << 7;
 }
 
-// Bytes `m` to `32 d - 1` of `out` from `oo` on set to those of ByteEncode_d of the polynomial at `fo` in
-// `f`.
 spec fn encoded(out: Seq<Secret<u8>>, oo: int, f: Seq<Secret<u32>>, fo: int, d: int, m: int) Seq<Secret<u8>>
     decreases 32 * d - m
 {
@@ -3133,7 +2952,6 @@ spec fn encoded(out: Seq<Secret<u8>>, oo: int, f: Seq<Secret<u32>>, fo: int, d: 
     };
 }
 
-// `encoded` as a step.
 lemma encoded_next(
     out: Seq<Secret<u8>>,
     oo: int,
@@ -3149,7 +2967,6 @@ lemma encoded_next(
     ensures encoded(out, oo, f, fo, d, m) == encoded(h, oo, f, fo, d, m + 1)
 {}
 
-// Bit `n` of the bit array is bit `j` of the coefficient at `p` for `n == (p - fo) d + j`.
 lemma fbit_at(f: Seq<Secret<u32>>, fo: int, d: int, n: int, p: int, j: int)
     requires 1 <= d && d <= 12 && 0 <= j && j < d && 0 <= fo && fo <= p && p < f.len() && n == (p - fo) * d + j
     ensures fbit(f, fo, d, n) == (f[p].value() >> j as u32 & 1)
@@ -3158,7 +2975,6 @@ lemma fbit_at(f: Seq<Secret<u32>>, fo: int, d: int, n: int, p: int, j: int)
     fbit_eq(f, fo, d, n, p, j);
 }
 
-// `fbit_at` from the quotient and the remainder.
 lemma fbit_eq(f: Seq<Secret<u32>>, fo: int, d: int, n: int, p: int, j: int)
     requires 1 <= d && d <= 12 && 0 <= j && j < d && 0 <= fo && fo <= p && p < f.len() && n / d == p - fo && n % d == j && n >= 0
     ensures fbit(f, fo, d, n) == (f[p].value() >> j as u32 & 1)
@@ -3166,12 +2982,10 @@ lemma fbit_eq(f: Seq<Secret<u32>>, fo: int, d: int, n: int, p: int, j: int)
     assert fo + n / d == p by {};
 }
 
-// Byte 0 of a group of ByteEncode_1 as the bits of the coefficients it holds.
 lemma enc1_bits0(c0: u32, c1: u32, c2: u32, c3: u32, c4: u32, c5: u32, c6: u32, c7: u32)
     ensures (c0 & 1u32 | (c1 & 1u32) << 1u32 | (c2 & 1u32) << 2u32 | (c3 & 1u32) << 3u32 | (c4 & 1u32) << 4u32 | (c5 & 1u32) << 5u32 | (c6 & 1u32) << 6u32 | (c7 & 1u32) << 7u32) == (c0 >> 0u32 & 1 | (c1 >> 0u32 & 1) << 1 | (c2 >> 0u32 & 1) << 2 | (c3 >> 0u32 & 1) << 3 | (c4 >> 0u32 & 1) << 4 | (c5 >> 0u32 & 1) << 5 | (c6 >> 0u32 & 1) << 6 | (c7 >> 0u32 & 1) << 7)
 {}
 
-// Byte `1 g + 0` of ByteEncode_1 of the polynomial at `fo` in `f`.
 @constant_time
 fn enc1_byte0(f: []Secret<u32>, fo: usize, g: usize) Secret<u8>
     requires g < 32 && fo as int + 256 <= f.len() as int
@@ -3201,7 +3015,6 @@ fn enc1_byte0(f: []Secret<u32>, fo: usize, g: usize) Secret<u8>
     )) << 7).cast::<u8>();
 }
 
-// Bytes `1 g + 0` to `1 g + 0` of ByteEncode_1 of the polynomial at `fo` in `f` into `out` from `oo` on.
 @constant_time
 fn enc1_part0(out: []mut Secret<u8>, oo: usize, f: []Secret<u32>, fo: usize, g: usize)
     requires g < 32 && oo as int + 32 <= out.len() as int && fo as int + 256 <= f.len() as int
@@ -3221,7 +3034,6 @@ fn enc1_part0(out: []mut Secret<u8>, oo: usize, f: []Secret<u32>, fo: usize, g: 
     encoded_next(o0, oo as int, f.view(), fo as int, 1, 1 * g as int + 0, r0, out.view());
 }
 
-// ByteEncode_1 of the polynomial at `fo` in `f` into `out` from `oo` on.
 @constant_time
 fn encode1(out: []mut Secret<u8>, oo: usize, f: []Secret<u32>, fo: usize)
     requires oo as int + 32 <= out.len() as int && fo as int + 256 <= f.len() as int
@@ -3242,12 +3054,10 @@ fn encode1(out: []mut Secret<u8>, oo: usize, f: []Secret<u32>, fo: usize)
     assert encoded(out.view(), oo as int, f.view(), fo as int, 1, 32) == out.view() by {};
 }
 
-// Byte 0 of a group of ByteEncode_4 as the bits of the coefficients it holds.
 lemma enc4_bits0(c0: u32, c1: u32)
     ensures (c0 & 15u32 | (c1 & 15u32) << 4u32) == (c0 >> 0u32 & 1 | (c0 >> 1u32 & 1) << 1 | (c0 >> 2u32 & 1) << 2 | (c0 >> 3u32 & 1) << 3 | (c1 >> 0u32 & 1) << 4 | (c1 >> 1u32 & 1) << 5 | (c1 >> 2u32 & 1) << 6 | (c1 >> 3u32 & 1) << 7)
 {}
 
-// Byte `1 g + 0` of ByteEncode_4 of the polynomial at `fo` in `f`.
 @constant_time
 fn enc4_byte0(f: []Secret<u32>, fo: usize, g: usize) Secret<u8>
     requires g < 128 && fo as int + 256 <= f.len() as int
@@ -3267,7 +3077,6 @@ fn enc4_byte0(f: []Secret<u32>, fo: usize, g: usize) Secret<u8>
     return (c0 & Secret::new(15u32) | (c1 & Secret::new(15u32)) << 4).cast::<u8>();
 }
 
-// Bytes `1 g + 0` to `1 g + 0` of ByteEncode_4 of the polynomial at `fo` in `f` into `out` from `oo` on.
 @constant_time
 fn enc4_part0(out: []mut Secret<u8>, oo: usize, f: []Secret<u32>, fo: usize, g: usize)
     requires g < 128 && oo as int + 128 <= out.len() as int && fo as int + 256 <= f.len() as int
@@ -3287,7 +3096,6 @@ fn enc4_part0(out: []mut Secret<u8>, oo: usize, f: []Secret<u32>, fo: usize, g: 
     encoded_next(o0, oo as int, f.view(), fo as int, 4, 1 * g as int + 0, r0, out.view());
 }
 
-// ByteEncode_4 of the polynomial at `fo` in `f` into `out` from `oo` on.
 @constant_time
 fn encode4(out: []mut Secret<u8>, oo: usize, f: []Secret<u32>, fo: usize)
     requires oo as int + 128 <= out.len() as int && fo as int + 256 <= f.len() as int
@@ -3308,12 +3116,10 @@ fn encode4(out: []mut Secret<u8>, oo: usize, f: []Secret<u32>, fo: usize)
     assert encoded(out.view(), oo as int, f.view(), fo as int, 4, 128) == out.view() by {};
 }
 
-// Byte 0 of a group of ByteEncode_5 as the bits of the coefficients it holds.
 lemma enc5_bits0(c0: u32, c1: u32)
     ensures (c0 & 31u32 | (c1 & 7u32) << 5u32) == (c0 >> 0u32 & 1 | (c0 >> 1u32 & 1) << 1 | (c0 >> 2u32 & 1) << 2 | (c0 >> 3u32 & 1) << 3 | (c0 >> 4u32 & 1) << 4 | (c1 >> 0u32 & 1) << 5 | (c1 >> 1u32 & 1) << 6 | (c1 >> 2u32 & 1) << 7)
 {}
 
-// Byte `5 g + 0` of ByteEncode_5 of the polynomial at `fo` in `f`.
 @constant_time
 fn enc5_byte0(f: []Secret<u32>, fo: usize, g: usize) Secret<u8>
     requires g < 32 && fo as int + 256 <= f.len() as int
@@ -3333,12 +3139,10 @@ fn enc5_byte0(f: []Secret<u32>, fo: usize, g: usize) Secret<u8>
     return (c0 & Secret::new(31u32) | (c1 & Secret::new(7u32)) << 5).cast::<u8>();
 }
 
-// Byte 1 of a group of ByteEncode_5 as the bits of the coefficients it holds.
 lemma enc5_bits1(c1: u32, c2: u32, c3: u32)
     ensures (c1 >> 3u32 & 3u32 | (c2 & 31u32) << 2u32 | (c3 & 1u32) << 7u32) == (c1 >> 3u32 & 1 | (c1 >> 4u32 & 1) << 1 | (c2 >> 0u32 & 1) << 2 | (c2 >> 1u32 & 1) << 3 | (c2 >> 2u32 & 1) << 4 | (c2 >> 3u32 & 1) << 5 | (c2 >> 4u32 & 1) << 6 | (c3 >> 0u32 & 1) << 7)
 {}
 
-// Byte `5 g + 1` of ByteEncode_5 of the polynomial at `fo` in `f`.
 @constant_time
 fn enc5_byte1(f: []Secret<u32>, fo: usize, g: usize) Secret<u8>
     requires g < 32 && fo as int + 256 <= f.len() as int
@@ -3359,12 +3163,10 @@ fn enc5_byte1(f: []Secret<u32>, fo: usize, g: usize) Secret<u8>
     return (c1 >> 3 & Secret::new(3u32) | (c2 & Secret::new(31u32)) << 2 | (c3 & Secret::new(1u32)) << 7).cast::<u8>();
 }
 
-// Byte 2 of a group of ByteEncode_5 as the bits of the coefficients it holds.
 lemma enc5_bits2(c3: u32, c4: u32)
     ensures (c3 >> 1u32 & 15u32 | (c4 & 15u32) << 4u32) == (c3 >> 1u32 & 1 | (c3 >> 2u32 & 1) << 1 | (c3 >> 3u32 & 1) << 2 | (c3 >> 4u32 & 1) << 3 | (c4 >> 0u32 & 1) << 4 | (c4 >> 1u32 & 1) << 5 | (c4 >> 2u32 & 1) << 6 | (c4 >> 3u32 & 1) << 7)
 {}
 
-// Byte `5 g + 2` of ByteEncode_5 of the polynomial at `fo` in `f`.
 @constant_time
 fn enc5_byte2(f: []Secret<u32>, fo: usize, g: usize) Secret<u8>
     requires g < 32 && fo as int + 256 <= f.len() as int
@@ -3384,12 +3186,10 @@ fn enc5_byte2(f: []Secret<u32>, fo: usize, g: usize) Secret<u8>
     return (c3 >> 1 & Secret::new(15u32) | (c4 & Secret::new(15u32)) << 4).cast::<u8>();
 }
 
-// Byte 3 of a group of ByteEncode_5 as the bits of the coefficients it holds.
 lemma enc5_bits3(c4: u32, c5: u32, c6: u32)
     ensures (c4 >> 4u32 & 1u32 | (c5 & 31u32) << 1u32 | (c6 & 3u32) << 6u32) == (c4 >> 4u32 & 1 | (c5 >> 0u32 & 1) << 1 | (c5 >> 1u32 & 1) << 2 | (c5 >> 2u32 & 1) << 3 | (c5 >> 3u32 & 1) << 4 | (c5 >> 4u32 & 1) << 5 | (c6 >> 0u32 & 1) << 6 | (c6 >> 1u32 & 1) << 7)
 {}
 
-// Byte `5 g + 3` of ByteEncode_5 of the polynomial at `fo` in `f`.
 @constant_time
 fn enc5_byte3(f: []Secret<u32>, fo: usize, g: usize) Secret<u8>
     requires g < 32 && fo as int + 256 <= f.len() as int
@@ -3410,12 +3210,10 @@ fn enc5_byte3(f: []Secret<u32>, fo: usize, g: usize) Secret<u8>
     return (c4 >> 4 & Secret::new(1u32) | (c5 & Secret::new(31u32)) << 1 | (c6 & Secret::new(3u32)) << 6).cast::<u8>();
 }
 
-// Byte 4 of a group of ByteEncode_5 as the bits of the coefficients it holds.
 lemma enc5_bits4(c6: u32, c7: u32)
     ensures (c6 >> 2u32 & 7u32 | (c7 & 31u32) << 3u32) == (c6 >> 2u32 & 1 | (c6 >> 3u32 & 1) << 1 | (c6 >> 4u32 & 1) << 2 | (c7 >> 0u32 & 1) << 3 | (c7 >> 1u32 & 1) << 4 | (c7 >> 2u32 & 1) << 5 | (c7 >> 3u32 & 1) << 6 | (c7 >> 4u32 & 1) << 7)
 {}
 
-// Byte `5 g + 4` of ByteEncode_5 of the polynomial at `fo` in `f`.
 @constant_time
 fn enc5_byte4(f: []Secret<u32>, fo: usize, g: usize) Secret<u8>
     requires g < 32 && fo as int + 256 <= f.len() as int
@@ -3435,7 +3233,6 @@ fn enc5_byte4(f: []Secret<u32>, fo: usize, g: usize) Secret<u8>
     return (c6 >> 2 & Secret::new(7u32) | (c7 & Secret::new(31u32)) << 3).cast::<u8>();
 }
 
-// Bytes `5 g + 0` to `5 g + 3` of ByteEncode_5 of the polynomial at `fo` in `f` into `out` from `oo` on.
 @constant_time
 fn enc5_part0(out: []mut Secret<u8>, oo: usize, f: []Secret<u32>, fo: usize, g: usize)
     requires g < 32 && oo as int + 160 <= out.len() as int && fo as int + 256 <= f.len() as int
@@ -3467,7 +3264,6 @@ fn enc5_part0(out: []mut Secret<u8>, oo: usize, f: []Secret<u32>, fo: usize, g: 
     encoded_next(o3, oo as int, f.view(), fo as int, 5, 5 * g as int + 3, r3, out.view());
 }
 
-// Bytes `5 g + 4` to `5 g + 4` of ByteEncode_5 of the polynomial at `fo` in `f` into `out` from `oo` on.
 @constant_time
 fn enc5_part4(out: []mut Secret<u8>, oo: usize, f: []Secret<u32>, fo: usize, g: usize)
     requires g < 32 && oo as int + 160 <= out.len() as int && fo as int + 256 <= f.len() as int
@@ -3487,7 +3283,6 @@ fn enc5_part4(out: []mut Secret<u8>, oo: usize, f: []Secret<u32>, fo: usize, g: 
     encoded_next(o4, oo as int, f.view(), fo as int, 5, 5 * g as int + 4, r4, out.view());
 }
 
-// ByteEncode_5 of the polynomial at `fo` in `f` into `out` from `oo` on.
 @constant_time
 fn encode5(out: []mut Secret<u8>, oo: usize, f: []Secret<u32>, fo: usize)
     requires oo as int + 160 <= out.len() as int && fo as int + 256 <= f.len() as int
@@ -3509,12 +3304,10 @@ fn encode5(out: []mut Secret<u8>, oo: usize, f: []Secret<u32>, fo: usize)
     assert encoded(out.view(), oo as int, f.view(), fo as int, 5, 160) == out.view() by {};
 }
 
-// Byte 0 of a group of ByteEncode_10 as the bits of the coefficients it holds.
 lemma enc10_bits0(c0: u32)
     ensures (c0 & 255u32) == (c0 >> 0u32 & 1 | (c0 >> 1u32 & 1) << 1 | (c0 >> 2u32 & 1) << 2 | (c0 >> 3u32 & 1) << 3 | (c0 >> 4u32 & 1) << 4 | (c0 >> 5u32 & 1) << 5 | (c0 >> 6u32 & 1) << 6 | (c0 >> 7u32 & 1) << 7)
 {}
 
-// Byte `5 g + 0` of ByteEncode_10 of the polynomial at `fo` in `f`.
 @constant_time
 fn enc10_byte0(f: []Secret<u32>, fo: usize, g: usize) Secret<u8>
     requires g < 64 && fo as int + 256 <= f.len() as int
@@ -3533,12 +3326,10 @@ fn enc10_byte0(f: []Secret<u32>, fo: usize, g: usize) Secret<u8>
     return (c0 & Secret::new(255u32)).cast::<u8>();
 }
 
-// Byte 1 of a group of ByteEncode_10 as the bits of the coefficients it holds.
 lemma enc10_bits1(c0: u32, c1: u32)
     ensures (c0 >> 8u32 & 3u32 | (c1 & 63u32) << 2u32) == (c0 >> 8u32 & 1 | (c0 >> 9u32 & 1) << 1 | (c1 >> 0u32 & 1) << 2 | (c1 >> 1u32 & 1) << 3 | (c1 >> 2u32 & 1) << 4 | (c1 >> 3u32 & 1) << 5 | (c1 >> 4u32 & 1) << 6 | (c1 >> 5u32 & 1) << 7)
 {}
 
-// Byte `5 g + 1` of ByteEncode_10 of the polynomial at `fo` in `f`.
 @constant_time
 fn enc10_byte1(f: []Secret<u32>, fo: usize, g: usize) Secret<u8>
     requires g < 64 && fo as int + 256 <= f.len() as int
@@ -3558,12 +3349,10 @@ fn enc10_byte1(f: []Secret<u32>, fo: usize, g: usize) Secret<u8>
     return (c0 >> 8 & Secret::new(3u32) | (c1 & Secret::new(63u32)) << 2).cast::<u8>();
 }
 
-// Byte 2 of a group of ByteEncode_10 as the bits of the coefficients it holds.
 lemma enc10_bits2(c1: u32, c2: u32)
     ensures (c1 >> 6u32 & 15u32 | (c2 & 15u32) << 4u32) == (c1 >> 6u32 & 1 | (c1 >> 7u32 & 1) << 1 | (c1 >> 8u32 & 1) << 2 | (c1 >> 9u32 & 1) << 3 | (c2 >> 0u32 & 1) << 4 | (c2 >> 1u32 & 1) << 5 | (c2 >> 2u32 & 1) << 6 | (c2 >> 3u32 & 1) << 7)
 {}
 
-// Byte `5 g + 2` of ByteEncode_10 of the polynomial at `fo` in `f`.
 @constant_time
 fn enc10_byte2(f: []Secret<u32>, fo: usize, g: usize) Secret<u8>
     requires g < 64 && fo as int + 256 <= f.len() as int
@@ -3583,12 +3372,10 @@ fn enc10_byte2(f: []Secret<u32>, fo: usize, g: usize) Secret<u8>
     return (c1 >> 6 & Secret::new(15u32) | (c2 & Secret::new(15u32)) << 4).cast::<u8>();
 }
 
-// Byte 3 of a group of ByteEncode_10 as the bits of the coefficients it holds.
 lemma enc10_bits3(c2: u32, c3: u32)
     ensures (c2 >> 4u32 & 63u32 | (c3 & 3u32) << 6u32) == (c2 >> 4u32 & 1 | (c2 >> 5u32 & 1) << 1 | (c2 >> 6u32 & 1) << 2 | (c2 >> 7u32 & 1) << 3 | (c2 >> 8u32 & 1) << 4 | (c2 >> 9u32 & 1) << 5 | (c3 >> 0u32 & 1) << 6 | (c3 >> 1u32 & 1) << 7)
 {}
 
-// Byte `5 g + 3` of ByteEncode_10 of the polynomial at `fo` in `f`.
 @constant_time
 fn enc10_byte3(f: []Secret<u32>, fo: usize, g: usize) Secret<u8>
     requires g < 64 && fo as int + 256 <= f.len() as int
@@ -3608,12 +3395,10 @@ fn enc10_byte3(f: []Secret<u32>, fo: usize, g: usize) Secret<u8>
     return (c2 >> 4 & Secret::new(63u32) | (c3 & Secret::new(3u32)) << 6).cast::<u8>();
 }
 
-// Byte 4 of a group of ByteEncode_10 as the bits of the coefficients it holds.
 lemma enc10_bits4(c3: u32)
     ensures (c3 >> 2u32 & 255u32) == (c3 >> 2u32 & 1 | (c3 >> 3u32 & 1) << 1 | (c3 >> 4u32 & 1) << 2 | (c3 >> 5u32 & 1) << 3 | (c3 >> 6u32 & 1) << 4 | (c3 >> 7u32 & 1) << 5 | (c3 >> 8u32 & 1) << 6 | (c3 >> 9u32 & 1) << 7)
 {}
 
-// Byte `5 g + 4` of ByteEncode_10 of the polynomial at `fo` in `f`.
 @constant_time
 fn enc10_byte4(f: []Secret<u32>, fo: usize, g: usize) Secret<u8>
     requires g < 64 && fo as int + 256 <= f.len() as int
@@ -3632,7 +3417,6 @@ fn enc10_byte4(f: []Secret<u32>, fo: usize, g: usize) Secret<u8>
     return (c3 >> 2 & Secret::new(255u32)).cast::<u8>();
 }
 
-// Bytes `5 g + 0` to `5 g + 3` of ByteEncode_10 of the polynomial at `fo` in `f` into `out` from `oo` on.
 @constant_time
 fn enc10_part0(out: []mut Secret<u8>, oo: usize, f: []Secret<u32>, fo: usize, g: usize)
     requires g < 64 && oo as int + 320 <= out.len() as int && fo as int + 256 <= f.len() as int
@@ -3664,7 +3448,6 @@ fn enc10_part0(out: []mut Secret<u8>, oo: usize, f: []Secret<u32>, fo: usize, g:
     encoded_next(o3, oo as int, f.view(), fo as int, 10, 5 * g as int + 3, r3, out.view());
 }
 
-// Bytes `5 g + 4` to `5 g + 4` of ByteEncode_10 of the polynomial at `fo` in `f` into `out` from `oo` on.
 @constant_time
 fn enc10_part4(out: []mut Secret<u8>, oo: usize, f: []Secret<u32>, fo: usize, g: usize)
     requires g < 64 && oo as int + 320 <= out.len() as int && fo as int + 256 <= f.len() as int
@@ -3684,7 +3467,6 @@ fn enc10_part4(out: []mut Secret<u8>, oo: usize, f: []Secret<u32>, fo: usize, g:
     encoded_next(o4, oo as int, f.view(), fo as int, 10, 5 * g as int + 4, r4, out.view());
 }
 
-// ByteEncode_10 of the polynomial at `fo` in `f` into `out` from `oo` on.
 @constant_time
 fn encode10(out: []mut Secret<u8>, oo: usize, f: []Secret<u32>, fo: usize)
     requires oo as int + 320 <= out.len() as int && fo as int + 256 <= f.len() as int
@@ -3706,12 +3488,10 @@ fn encode10(out: []mut Secret<u8>, oo: usize, f: []Secret<u32>, fo: usize)
     assert encoded(out.view(), oo as int, f.view(), fo as int, 10, 320) == out.view() by {};
 }
 
-// Byte 0 of a group of ByteEncode_11 as the bits of the coefficients it holds.
 lemma enc11_bits0(c0: u32)
     ensures (c0 & 255u32) == (c0 >> 0u32 & 1 | (c0 >> 1u32 & 1) << 1 | (c0 >> 2u32 & 1) << 2 | (c0 >> 3u32 & 1) << 3 | (c0 >> 4u32 & 1) << 4 | (c0 >> 5u32 & 1) << 5 | (c0 >> 6u32 & 1) << 6 | (c0 >> 7u32 & 1) << 7)
 {}
 
-// Byte `11 g + 0` of ByteEncode_11 of the polynomial at `fo` in `f`.
 @constant_time
 fn enc11_byte0(f: []Secret<u32>, fo: usize, g: usize) Secret<u8>
     requires g < 32 && fo as int + 256 <= f.len() as int
@@ -3730,12 +3510,10 @@ fn enc11_byte0(f: []Secret<u32>, fo: usize, g: usize) Secret<u8>
     return (c0 & Secret::new(255u32)).cast::<u8>();
 }
 
-// Byte 1 of a group of ByteEncode_11 as the bits of the coefficients it holds.
 lemma enc11_bits1(c0: u32, c1: u32)
     ensures (c0 >> 8u32 & 7u32 | (c1 & 31u32) << 3u32) == (c0 >> 8u32 & 1 | (c0 >> 9u32 & 1) << 1 | (c0 >> 10u32 & 1) << 2 | (c1 >> 0u32 & 1) << 3 | (c1 >> 1u32 & 1) << 4 | (c1 >> 2u32 & 1) << 5 | (c1 >> 3u32 & 1) << 6 | (c1 >> 4u32 & 1) << 7)
 {}
 
-// Byte `11 g + 1` of ByteEncode_11 of the polynomial at `fo` in `f`.
 @constant_time
 fn enc11_byte1(f: []Secret<u32>, fo: usize, g: usize) Secret<u8>
     requires g < 32 && fo as int + 256 <= f.len() as int
@@ -3755,12 +3533,10 @@ fn enc11_byte1(f: []Secret<u32>, fo: usize, g: usize) Secret<u8>
     return (c0 >> 8 & Secret::new(7u32) | (c1 & Secret::new(31u32)) << 3).cast::<u8>();
 }
 
-// Byte 2 of a group of ByteEncode_11 as the bits of the coefficients it holds.
 lemma enc11_bits2(c1: u32, c2: u32)
     ensures (c1 >> 5u32 & 63u32 | (c2 & 3u32) << 6u32) == (c1 >> 5u32 & 1 | (c1 >> 6u32 & 1) << 1 | (c1 >> 7u32 & 1) << 2 | (c1 >> 8u32 & 1) << 3 | (c1 >> 9u32 & 1) << 4 | (c1 >> 10u32 & 1) << 5 | (c2 >> 0u32 & 1) << 6 | (c2 >> 1u32 & 1) << 7)
 {}
 
-// Byte `11 g + 2` of ByteEncode_11 of the polynomial at `fo` in `f`.
 @constant_time
 fn enc11_byte2(f: []Secret<u32>, fo: usize, g: usize) Secret<u8>
     requires g < 32 && fo as int + 256 <= f.len() as int
@@ -3780,12 +3556,10 @@ fn enc11_byte2(f: []Secret<u32>, fo: usize, g: usize) Secret<u8>
     return (c1 >> 5 & Secret::new(63u32) | (c2 & Secret::new(3u32)) << 6).cast::<u8>();
 }
 
-// Byte 3 of a group of ByteEncode_11 as the bits of the coefficients it holds.
 lemma enc11_bits3(c2: u32)
     ensures (c2 >> 2u32 & 255u32) == (c2 >> 2u32 & 1 | (c2 >> 3u32 & 1) << 1 | (c2 >> 4u32 & 1) << 2 | (c2 >> 5u32 & 1) << 3 | (c2 >> 6u32 & 1) << 4 | (c2 >> 7u32 & 1) << 5 | (c2 >> 8u32 & 1) << 6 | (c2 >> 9u32 & 1) << 7)
 {}
 
-// Byte `11 g + 3` of ByteEncode_11 of the polynomial at `fo` in `f`.
 @constant_time
 fn enc11_byte3(f: []Secret<u32>, fo: usize, g: usize) Secret<u8>
     requires g < 32 && fo as int + 256 <= f.len() as int
@@ -3804,12 +3578,10 @@ fn enc11_byte3(f: []Secret<u32>, fo: usize, g: usize) Secret<u8>
     return (c2 >> 2 & Secret::new(255u32)).cast::<u8>();
 }
 
-// Byte 4 of a group of ByteEncode_11 as the bits of the coefficients it holds.
 lemma enc11_bits4(c2: u32, c3: u32)
     ensures (c2 >> 10u32 & 1u32 | (c3 & 127u32) << 1u32) == (c2 >> 10u32 & 1 | (c3 >> 0u32 & 1) << 1 | (c3 >> 1u32 & 1) << 2 | (c3 >> 2u32 & 1) << 3 | (c3 >> 3u32 & 1) << 4 | (c3 >> 4u32 & 1) << 5 | (c3 >> 5u32 & 1) << 6 | (c3 >> 6u32 & 1) << 7)
 {}
 
-// Byte `11 g + 4` of ByteEncode_11 of the polynomial at `fo` in `f`.
 @constant_time
 fn enc11_byte4(f: []Secret<u32>, fo: usize, g: usize) Secret<u8>
     requires g < 32 && fo as int + 256 <= f.len() as int
@@ -3829,12 +3601,10 @@ fn enc11_byte4(f: []Secret<u32>, fo: usize, g: usize) Secret<u8>
     return (c2 >> 10 & Secret::new(1u32) | (c3 & Secret::new(127u32)) << 1).cast::<u8>();
 }
 
-// Byte 5 of a group of ByteEncode_11 as the bits of the coefficients it holds.
 lemma enc11_bits5(c3: u32, c4: u32)
     ensures (c3 >> 7u32 & 15u32 | (c4 & 15u32) << 4u32) == (c3 >> 7u32 & 1 | (c3 >> 8u32 & 1) << 1 | (c3 >> 9u32 & 1) << 2 | (c3 >> 10u32 & 1) << 3 | (c4 >> 0u32 & 1) << 4 | (c4 >> 1u32 & 1) << 5 | (c4 >> 2u32 & 1) << 6 | (c4 >> 3u32 & 1) << 7)
 {}
 
-// Byte `11 g + 5` of ByteEncode_11 of the polynomial at `fo` in `f`.
 @constant_time
 fn enc11_byte5(f: []Secret<u32>, fo: usize, g: usize) Secret<u8>
     requires g < 32 && fo as int + 256 <= f.len() as int
@@ -3854,12 +3624,10 @@ fn enc11_byte5(f: []Secret<u32>, fo: usize, g: usize) Secret<u8>
     return (c3 >> 7 & Secret::new(15u32) | (c4 & Secret::new(15u32)) << 4).cast::<u8>();
 }
 
-// Byte 6 of a group of ByteEncode_11 as the bits of the coefficients it holds.
 lemma enc11_bits6(c4: u32, c5: u32)
     ensures (c4 >> 4u32 & 127u32 | (c5 & 1u32) << 7u32) == (c4 >> 4u32 & 1 | (c4 >> 5u32 & 1) << 1 | (c4 >> 6u32 & 1) << 2 | (c4 >> 7u32 & 1) << 3 | (c4 >> 8u32 & 1) << 4 | (c4 >> 9u32 & 1) << 5 | (c4 >> 10u32 & 1) << 6 | (c5 >> 0u32 & 1) << 7)
 {}
 
-// Byte `11 g + 6` of ByteEncode_11 of the polynomial at `fo` in `f`.
 @constant_time
 fn enc11_byte6(f: []Secret<u32>, fo: usize, g: usize) Secret<u8>
     requires g < 32 && fo as int + 256 <= f.len() as int
@@ -3879,12 +3647,10 @@ fn enc11_byte6(f: []Secret<u32>, fo: usize, g: usize) Secret<u8>
     return (c4 >> 4 & Secret::new(127u32) | (c5 & Secret::new(1u32)) << 7).cast::<u8>();
 }
 
-// Byte 7 of a group of ByteEncode_11 as the bits of the coefficients it holds.
 lemma enc11_bits7(c5: u32)
     ensures (c5 >> 1u32 & 255u32) == (c5 >> 1u32 & 1 | (c5 >> 2u32 & 1) << 1 | (c5 >> 3u32 & 1) << 2 | (c5 >> 4u32 & 1) << 3 | (c5 >> 5u32 & 1) << 4 | (c5 >> 6u32 & 1) << 5 | (c5 >> 7u32 & 1) << 6 | (c5 >> 8u32 & 1) << 7)
 {}
 
-// Byte `11 g + 7` of ByteEncode_11 of the polynomial at `fo` in `f`.
 @constant_time
 fn enc11_byte7(f: []Secret<u32>, fo: usize, g: usize) Secret<u8>
     requires g < 32 && fo as int + 256 <= f.len() as int
@@ -3903,12 +3669,10 @@ fn enc11_byte7(f: []Secret<u32>, fo: usize, g: usize) Secret<u8>
     return (c5 >> 1 & Secret::new(255u32)).cast::<u8>();
 }
 
-// Byte 8 of a group of ByteEncode_11 as the bits of the coefficients it holds.
 lemma enc11_bits8(c5: u32, c6: u32)
     ensures (c5 >> 9u32 & 3u32 | (c6 & 63u32) << 2u32) == (c5 >> 9u32 & 1 | (c5 >> 10u32 & 1) << 1 | (c6 >> 0u32 & 1) << 2 | (c6 >> 1u32 & 1) << 3 | (c6 >> 2u32 & 1) << 4 | (c6 >> 3u32 & 1) << 5 | (c6 >> 4u32 & 1) << 6 | (c6 >> 5u32 & 1) << 7)
 {}
 
-// Byte `11 g + 8` of ByteEncode_11 of the polynomial at `fo` in `f`.
 @constant_time
 fn enc11_byte8(f: []Secret<u32>, fo: usize, g: usize) Secret<u8>
     requires g < 32 && fo as int + 256 <= f.len() as int
@@ -3928,12 +3692,10 @@ fn enc11_byte8(f: []Secret<u32>, fo: usize, g: usize) Secret<u8>
     return (c5 >> 9 & Secret::new(3u32) | (c6 & Secret::new(63u32)) << 2).cast::<u8>();
 }
 
-// Byte 9 of a group of ByteEncode_11 as the bits of the coefficients it holds.
 lemma enc11_bits9(c6: u32, c7: u32)
     ensures (c6 >> 6u32 & 31u32 | (c7 & 7u32) << 5u32) == (c6 >> 6u32 & 1 | (c6 >> 7u32 & 1) << 1 | (c6 >> 8u32 & 1) << 2 | (c6 >> 9u32 & 1) << 3 | (c6 >> 10u32 & 1) << 4 | (c7 >> 0u32 & 1) << 5 | (c7 >> 1u32 & 1) << 6 | (c7 >> 2u32 & 1) << 7)
 {}
 
-// Byte `11 g + 9` of ByteEncode_11 of the polynomial at `fo` in `f`.
 @constant_time
 fn enc11_byte9(f: []Secret<u32>, fo: usize, g: usize) Secret<u8>
     requires g < 32 && fo as int + 256 <= f.len() as int
@@ -3953,12 +3715,10 @@ fn enc11_byte9(f: []Secret<u32>, fo: usize, g: usize) Secret<u8>
     return (c6 >> 6 & Secret::new(31u32) | (c7 & Secret::new(7u32)) << 5).cast::<u8>();
 }
 
-// Byte 10 of a group of ByteEncode_11 as the bits of the coefficients it holds.
 lemma enc11_bits10(c7: u32)
     ensures (c7 >> 3u32 & 255u32) == (c7 >> 3u32 & 1 | (c7 >> 4u32 & 1) << 1 | (c7 >> 5u32 & 1) << 2 | (c7 >> 6u32 & 1) << 3 | (c7 >> 7u32 & 1) << 4 | (c7 >> 8u32 & 1) << 5 | (c7 >> 9u32 & 1) << 6 | (c7 >> 10u32 & 1) << 7)
 {}
 
-// Byte `11 g + 10` of ByteEncode_11 of the polynomial at `fo` in `f`.
 @constant_time
 fn enc11_byte10(f: []Secret<u32>, fo: usize, g: usize) Secret<u8>
     requires g < 32 && fo as int + 256 <= f.len() as int
@@ -3977,7 +3737,6 @@ fn enc11_byte10(f: []Secret<u32>, fo: usize, g: usize) Secret<u8>
     return (c7 >> 3 & Secret::new(255u32)).cast::<u8>();
 }
 
-// Bytes `11 g + 0` to `11 g + 3` of ByteEncode_11 of the polynomial at `fo` in `f` into `out` from `oo` on.
 @constant_time
 fn enc11_part0(out: []mut Secret<u8>, oo: usize, f: []Secret<u32>, fo: usize, g: usize)
     requires g < 32 && oo as int + 352 <= out.len() as int && fo as int + 256 <= f.len() as int
@@ -4009,7 +3768,6 @@ fn enc11_part0(out: []mut Secret<u8>, oo: usize, f: []Secret<u32>, fo: usize, g:
     encoded_next(o3, oo as int, f.view(), fo as int, 11, 11 * g as int + 3, r3, out.view());
 }
 
-// Bytes `11 g + 4` to `11 g + 7` of ByteEncode_11 of the polynomial at `fo` in `f` into `out` from `oo` on.
 @constant_time
 fn enc11_part4(out: []mut Secret<u8>, oo: usize, f: []Secret<u32>, fo: usize, g: usize)
     requires g < 32 && oo as int + 352 <= out.len() as int && fo as int + 256 <= f.len() as int
@@ -4041,7 +3799,6 @@ fn enc11_part4(out: []mut Secret<u8>, oo: usize, f: []Secret<u32>, fo: usize, g:
     encoded_next(o7, oo as int, f.view(), fo as int, 11, 11 * g as int + 7, r7, out.view());
 }
 
-// Bytes `11 g + 8` to `11 g + 10` of ByteEncode_11 of the polynomial at `fo` in `f` into `out` from `oo` on.
 @constant_time
 fn enc11_part8(out: []mut Secret<u8>, oo: usize, f: []Secret<u32>, fo: usize, g: usize)
     requires g < 32 && oo as int + 352 <= out.len() as int && fo as int + 256 <= f.len() as int
@@ -4069,7 +3826,6 @@ fn enc11_part8(out: []mut Secret<u8>, oo: usize, f: []Secret<u32>, fo: usize, g:
     encoded_next(o10, oo as int, f.view(), fo as int, 11, 11 * g as int + 10, r10, out.view());
 }
 
-// ByteEncode_11 of the polynomial at `fo` in `f` into `out` from `oo` on.
 @constant_time
 fn encode11(out: []mut Secret<u8>, oo: usize, f: []Secret<u32>, fo: usize)
     requires oo as int + 352 <= out.len() as int && fo as int + 256 <= f.len() as int
@@ -4092,12 +3848,10 @@ fn encode11(out: []mut Secret<u8>, oo: usize, f: []Secret<u32>, fo: usize)
     assert encoded(out.view(), oo as int, f.view(), fo as int, 11, 352) == out.view() by {};
 }
 
-// Byte 0 of a group of ByteEncode_12 as the bits of the coefficients it holds.
 lemma enc12_bits0(c0: u32)
     ensures (c0 & 255u32) == (c0 >> 0u32 & 1 | (c0 >> 1u32 & 1) << 1 | (c0 >> 2u32 & 1) << 2 | (c0 >> 3u32 & 1) << 3 | (c0 >> 4u32 & 1) << 4 | (c0 >> 5u32 & 1) << 5 | (c0 >> 6u32 & 1) << 6 | (c0 >> 7u32 & 1) << 7)
 {}
 
-// Byte `3 g + 0` of ByteEncode_12 of the polynomial at `fo` in `f`.
 @constant_time
 fn enc12_byte0(f: []Secret<u32>, fo: usize, g: usize) Secret<u8>
     requires g < 128 && fo as int + 256 <= f.len() as int
@@ -4116,12 +3870,10 @@ fn enc12_byte0(f: []Secret<u32>, fo: usize, g: usize) Secret<u8>
     return (c0 & Secret::new(255u32)).cast::<u8>();
 }
 
-// Byte 1 of a group of ByteEncode_12 as the bits of the coefficients it holds.
 lemma enc12_bits1(c0: u32, c1: u32)
     ensures (c0 >> 8u32 & 15u32 | (c1 & 15u32) << 4u32) == (c0 >> 8u32 & 1 | (c0 >> 9u32 & 1) << 1 | (c0 >> 10u32 & 1) << 2 | (c0 >> 11u32 & 1) << 3 | (c1 >> 0u32 & 1) << 4 | (c1 >> 1u32 & 1) << 5 | (c1 >> 2u32 & 1) << 6 | (c1 >> 3u32 & 1) << 7)
 {}
 
-// Byte `3 g + 1` of ByteEncode_12 of the polynomial at `fo` in `f`.
 @constant_time
 fn enc12_byte1(f: []Secret<u32>, fo: usize, g: usize) Secret<u8>
     requires g < 128 && fo as int + 256 <= f.len() as int
@@ -4141,12 +3893,10 @@ fn enc12_byte1(f: []Secret<u32>, fo: usize, g: usize) Secret<u8>
     return (c0 >> 8 & Secret::new(15u32) | (c1 & Secret::new(15u32)) << 4).cast::<u8>();
 }
 
-// Byte 2 of a group of ByteEncode_12 as the bits of the coefficients it holds.
 lemma enc12_bits2(c1: u32)
     ensures (c1 >> 4u32 & 255u32) == (c1 >> 4u32 & 1 | (c1 >> 5u32 & 1) << 1 | (c1 >> 6u32 & 1) << 2 | (c1 >> 7u32 & 1) << 3 | (c1 >> 8u32 & 1) << 4 | (c1 >> 9u32 & 1) << 5 | (c1 >> 10u32 & 1) << 6 | (c1 >> 11u32 & 1) << 7)
 {}
 
-// Byte `3 g + 2` of ByteEncode_12 of the polynomial at `fo` in `f`.
 @constant_time
 fn enc12_byte2(f: []Secret<u32>, fo: usize, g: usize) Secret<u8>
     requires g < 128 && fo as int + 256 <= f.len() as int
@@ -4165,7 +3915,6 @@ fn enc12_byte2(f: []Secret<u32>, fo: usize, g: usize) Secret<u8>
     return (c1 >> 4 & Secret::new(255u32)).cast::<u8>();
 }
 
-// Bytes `3 g + 0` to `3 g + 2` of ByteEncode_12 of the polynomial at `fo` in `f` into `out` from `oo` on.
 @constant_time
 fn enc12_part0(out: []mut Secret<u8>, oo: usize, f: []Secret<u32>, fo: usize, g: usize)
     requires g < 128 && oo as int + 384 <= out.len() as int && fo as int + 256 <= f.len() as int
@@ -4193,7 +3942,6 @@ fn enc12_part0(out: []mut Secret<u8>, oo: usize, f: []Secret<u32>, fo: usize, g:
     encoded_next(o2, oo as int, f.view(), fo as int, 12, 3 * g as int + 2, r2, out.view());
 }
 
-// ByteEncode_12 of the polynomial at `fo` in `f` into `out` from `oo` on.
 @constant_time
 fn encode12(out: []mut Secret<u8>, oo: usize, f: []Secret<u32>, fo: usize)
     requires oo as int + 384 <= out.len() as int && fo as int + 256 <= f.len() as int
@@ -4214,13 +3962,10 @@ fn encode12(out: []mut Secret<u8>, oo: usize, f: []Secret<u32>, fo: usize)
     assert encoded(out.view(), oo as int, f.view(), fo as int, 12, 384) == out.view() by {};
 }
 
-// Whether `d` is a `d` of the parameter sets (1, 4, 5, 10, 11; with `twelve` also 12).
 spec fn d_ok(d: int, twelve: bool) bool {
     return d == 1 || d == 4 || d == 5 || d == 10 || d == 11 || twelve && d == 12;
 }
 
-// ByteDecode_d of the bytes from `bo` in `b` into the polynomial at `fo` in `f`, for `d` of the parameter
-// sets.
 @constant_time
 fn decode_d(f: []mut Secret<u32>, fo: usize, b: []Secret<u8>, bo: usize, d: usize)
     requires d_ok(d as int, true) && fo as int + 256 <= f.len() as int && bo as int + 32 * d as int <= b.len() as int && reduced(
@@ -4293,7 +4038,6 @@ fn decode_d(f: []mut Secret<u32>, fo: usize, b: []Secret<u8>, bo: usize, d: usiz
     }
 }
 
-// Compress_d of the polynomial at `o` in `f`, for `d` of the parameter sets.
 @constant_time
 fn compress_d(f: []mut Secret<u32>, o: usize, d: usize)
     requires d_ok(d as int, false) && o as int + 256 <= f.len() as int && reduced(f.view())
@@ -4329,7 +4073,6 @@ fn compress_d(f: []mut Secret<u32>, o: usize, d: usize)
     }
 }
 
-// Decompress_d of the polynomial at `o` in `f`, for `d` of the parameter sets.
 @constant_time
 fn decompress_d(f: []mut Secret<u32>, o: usize, d: usize)
     requires d_ok(d as int, false) && o as int + 256 <= f.len() as int && reduced(f.view())
@@ -4366,7 +4109,6 @@ fn decompress_d(f: []mut Secret<u32>, o: usize, d: usize)
     }
 }
 
-// ByteEncode_d of the polynomial at `fo` in `f` into `out` from `oo` on, for `d` of the parameter sets.
 @constant_time
 fn encode_d(out: []mut Secret<u8>, oo: usize, f: []Secret<u32>, fo: usize, d: usize)
     requires d_ok(d as int, true) && oo as int + 32 * d as int <= out.len() as int && fo as int + 256 <= f.len() as int
@@ -4394,7 +4136,6 @@ fn encode_d(out: []mut Secret<u8>, oo: usize, f: []Secret<u32>, fo: usize, d: us
     }
 }
 
-// Polynomials `i` to `k - 1` of `f` in the NTT domain (`ntt_spec`; `inv`: back from it, `intt_spec`).
 spec fn ntt_vec(f: Seq<Secret<u32>>, k: int, inv: bool, i: int) Seq<Secret<u32>>
     decreases k - i
 {
@@ -4407,7 +4148,6 @@ spec fn ntt_vec(f: Seq<Secret<u32>>, k: int, inv: bool, i: int) Seq<Secret<u32>>
     };
 }
 
-// `ntt_vec` as a step.
 lemma ntt_vec_next(f: Seq<Secret<u32>>, k: int, inv: bool, i: int, g: Seq<Secret<u32>>)
     requires 0 <= i && i < k
     requires inv ==> g == intt_spec(f, 256 * i)
@@ -4415,7 +4155,6 @@ lemma ntt_vec_next(f: Seq<Secret<u32>>, k: int, inv: bool, i: int, g: Seq<Secret
     ensures ntt_vec(f, k, inv, i) == ntt_vec(g, k, inv, i + 1)
 {}
 
-// The `k` polynomials of `f` into the NTT domain (`inv`: back from it).
 @constant_time
 fn ntt_all(f: []mut Secret<u32>, k: usize, inv: bool)
     requires 1 <= k && k <= 4 && f.len() as int == 256 * k as int && reduced(f.view())
@@ -4435,7 +4174,6 @@ fn ntt_all(f: []mut Secret<u32>, k: usize, inv: bool)
     }
 }
 
-// Polynomials `i` to `k - 1` of `f` plus (`neg`: minus) those of `g`.
 spec fn vadd(f: Seq<Secret<u32>>, g: Seq<Secret<u32>>, k: int, neg: bool, i: int) Seq<Secret<u32>>
     decreases k - i
 {
@@ -4446,13 +4184,11 @@ spec fn vadd(f: Seq<Secret<u32>>, g: Seq<Secret<u32>>, k: int, neg: bool, i: int
     };
 }
 
-// `vadd` as a step.
 lemma vadd_next(f: Seq<Secret<u32>>, g: Seq<Secret<u32>>, k: int, neg: bool, i: int, h: Seq<Secret<u32>>)
     requires 0 <= i && i < k && h == padd(f, 256 * i, g, 256 * i, neg, 0)
     ensures vadd(f, g, k, neg, i) == vadd(h, g, k, neg, i + 1)
 {}
 
-// Adds (`neg`: subtracts) the `k` polynomials of `g` to those of `f`.
 @constant_time
 fn vec_add(f: []mut Secret<u32>, g: []Secret<u32>, k: usize, neg: bool)
     requires 1 <= k && k <= 4 && f.len() as int == 256 * k as int && g.len() as int == 256 * k as int && reduced(
@@ -4470,8 +4206,6 @@ fn vec_add(f: []mut Secret<u32>, g: []Secret<u32>, k: usize, neg: bool)
     }
 }
 
-// The polynomial of entry (`i`, `j`) of a `k` by `k` matrix (`tr`: of its transpose), the entries row by
-// row.
 spec fn ent(k: int, i: int, j: int, tr: bool) int {
     return if tr {
         j * k + i
@@ -4480,7 +4214,6 @@ spec fn ent(k: int, i: int, j: int, tr: bool) int {
     };
 }
 
-// An entry of a `k` by `k` matrix lies in it.
 lemma ent_in(k: int, i: int, j: int, tr: bool)
     requires 1 <= k && k <= 4 && 0 <= i && i < k && 0 <= j && j < k
     ensures 0 <= ent(k, i, j, tr) && ent(k, i, j, tr) + 1 <= k * k
@@ -4491,8 +4224,6 @@ lemma ent_in(k: int, i: int, j: int, tr: bool)
     arith::mul_nonneg(j, k);
 }
 
-// The polynomial at `to` in `t` plus the NTT-domain products of entries (`i`, `j`) to (`i`, `k - 1`) of
-// matrix `a` (`tr`: its transpose) with polynomials `j` to `k - 1` of `s` (FIPS 203, (2.12), one row).
 spec fn row(t: Seq<Secret<u32>>, to: int, a: Seq<Secret<u32>>, s: Seq<Secret<u32>>, k: int, i: int, tr: bool, j: int) Seq<
     Secret<u32>
 >
@@ -4505,7 +4236,6 @@ spec fn row(t: Seq<Secret<u32>>, to: int, a: Seq<Secret<u32>>, s: Seq<Secret<u32
     };
 }
 
-// `row` as a step.
 lemma row_next(
     t: Seq<Secret<u32>>,
     to: int,
@@ -4521,7 +4251,6 @@ lemma row_next(
     ensures row(t, to, a, s, k, i, tr, j) == row(h, to, a, s, k, i, tr, j + 1)
 {}
 
-// Adds row `i` of matrix `a` (`tr`: of its transpose) times vector `s` to the polynomial at `to` in `t`.
 @constant_time
 fn mat_row(t: []mut Secret<u32>, to: usize, a: []Secret<u32>, s: []Secret<u32>, k: usize, i: usize, tr: bool)
     requires 1 <= k && k <= 4 && i < k && to as int + 256 <= t.len() as int
@@ -4565,7 +4294,6 @@ fn mat_row(t: []mut Secret<u32>, to: usize, a: []Secret<u32>, s: []Secret<u32>, 
     }
 }
 
-// Polynomials `i` to `k - 1` of `t` plus the rows of matrix `a` (`tr`: its transpose) times `s`.
 spec fn rows(t: Seq<Secret<u32>>, a: Seq<Secret<u32>>, s: Seq<Secret<u32>>, k: int, tr: bool, i: int) Seq<Secret<u32>>
     decreases k - i
 {
@@ -4576,7 +4304,6 @@ spec fn rows(t: Seq<Secret<u32>>, a: Seq<Secret<u32>>, s: Seq<Secret<u32>>, k: i
     };
 }
 
-// `rows` as a step.
 lemma rows_next(
     t: Seq<Secret<u32>>,
     a: Seq<Secret<u32>>,
@@ -4590,7 +4317,6 @@ lemma rows_next(
     ensures rows(t, a, s, k, tr, i) == rows(h, a, s, k, tr, i + 1)
 {}
 
-// Adds matrix `a` (`tr`: its transpose) times vector `s` to vector `t`.
 @constant_time
 fn mat_mul(t: []mut Secret<u32>, a: []Secret<u32>, s: []Secret<u32>, k: usize, tr: bool)
     requires 1 <= k && k <= 4 && t.len() as int == 256 * k as int
@@ -4622,7 +4348,6 @@ fn mat_mul(t: []mut Secret<u32>, a: []Secret<u32>, s: []Secret<u32>, k: usize, t
     }
 }
 
-// Bytes of `out` from `oo` on set to ByteEncode_12 of polynomials `i` to `k - 1` of `f`, 384 bytes each.
 spec fn enc_vec(out: Seq<Secret<u8>>, oo: int, f: Seq<Secret<u32>>, k: int, i: int) Seq<Secret<u8>>
     decreases k - i
 {
@@ -4633,13 +4358,11 @@ spec fn enc_vec(out: Seq<Secret<u8>>, oo: int, f: Seq<Secret<u32>>, k: int, i: i
     };
 }
 
-// `enc_vec` as a step.
 lemma enc_vec_next(out: Seq<Secret<u8>>, oo: int, f: Seq<Secret<u32>>, k: int, i: int, h: Seq<Secret<u8>>)
     requires 0 <= i && i < k && h == encoded(out, oo + 384 * i, f, 256 * i, 12, 0)
     ensures enc_vec(out, oo, f, k, i) == enc_vec(h, oo, f, k, i + 1)
 {}
 
-// ByteEncode_12 of the `k` polynomials of `f` into `out` from `oo` on.
 @constant_time
 fn encode_vec(out: []mut Secret<u8>, oo: usize, f: []Secret<u32>, k: usize)
     requires 1 <= k && k <= 4 && f.len() as int == 256 * k as int && oo as int + 384 * k as int <= out.len() as int
@@ -4661,7 +4384,6 @@ fn encode_vec(out: []mut Secret<u8>, oo: usize, f: []Secret<u32>, k: usize)
     }
 }
 
-// `n` zero coefficients.
 spec fn zeros32(n: int) Seq<Secret<u32>>
     decreases n
 {
@@ -4672,7 +4394,6 @@ spec fn zeros32(n: int) Seq<Secret<u32>>
     };
 }
 
-// `n` zero bytes.
 spec fn zeros8(n: int) Seq<Secret<u8>>
     decreases n
 {
@@ -4683,13 +4404,11 @@ spec fn zeros8(n: int) Seq<Secret<u8>>
     };
 }
 
-// A coefficient below q pushed onto coefficients below q.
 lemma reduced_push(s: Seq<Secret<u32>>, x: Secret<u32>)
     requires reduced(s) && x.value() < 3329
     ensures reduced(s.push(x)) && s.push(x).len() == s.len() + 1
 {}
 
-// `n` zero coefficients, a vector of `n / 256` polynomials.
 fn new_polys(n: usize) Vector<Secret<u32>>
     requires n as int <= isize::MAX as int / 4
     ensures |v| v.len() == n && v.view() == zeros32(n as int) && reduced(v.view())
@@ -4704,7 +4423,6 @@ fn new_polys(n: usize) Vector<Secret<u32>>
     return v;
 }
 
-// `n` zero bytes.
 fn new_bytes(n: usize) Vector<Secret<u8>>
     requires n as int <= isize::MAX as int
     ensures |v| v.len() == n && v.view() == zeros8(n as int)
@@ -4718,13 +4436,11 @@ fn new_bytes(n: usize) Vector<Secret<u8>>
     return v;
 }
 
-// The first `j + 1` elements: the first `j`, then element `j`.
 lemma take_next(s: Seq<Secret<u8>>, j: int)
     requires 0 <= j && j < s.len()
     ensures s.take(j + 1) == s.take(j).push(s[j])
 {}
 
-// `src` followed by byte `n`.
 fn with_byte(src: []Secret<u8>, n: Secret<u8>) Vector<Secret<u8>>
     requires src.len() as int < isize::MAX as int
     ensures |v| v.view() == src.view().push(n) && v.len() == src.len() + 1
@@ -4741,7 +4457,6 @@ fn with_byte(src: []Secret<u8>, n: Secret<u8>) Vector<Secret<u8>>
     return v;
 }
 
-// Bytes `c` to `src.len() - 1` of `out` from `oo` on set to those of `src`.
 spec fn copied(out: Seq<Secret<u8>>, oo: int, src: Seq<Secret<u8>>, c: int) Seq<Secret<u8>>
     decreases src.len() - c
 {
@@ -4752,7 +4467,6 @@ spec fn copied(out: Seq<Secret<u8>>, oo: int, src: Seq<Secret<u8>>, c: int) Seq<
     };
 }
 
-// Copies `src` into `out` from `oo` on.
 fn copy_bytes(out: []mut Secret<u8>, oo: usize, src: []Secret<u8>)
     requires oo as int + src.len() as int <= out.len() as int
     ensures out.len() == old(out.len()) && out.view() == copied(old(out.view()), oo as int, src.view(), 0)
@@ -4772,8 +4486,6 @@ fn copy_bytes(out: []mut Secret<u8>, oo: usize, src: []Secret<u8>)
     assert copied(out.view(), oo as int, src.view(), src.len() as int) == out.view() by {};
 }
 
-// Bytes `lo` to `lo + n - 1` of the output of the sponge of rate `rate` and domain `ds` (FIPS 202) on
-// `m`, as secrets.
 spec fn out_seq(m: Seq<Secret<u8>>, rate: int, ds: u8, lo: int, n: int) Seq<Secret<u8>>
     decreases n
 {
@@ -4784,7 +4496,6 @@ spec fn out_seq(m: Seq<Secret<u8>>, rate: int, ds: u8, lo: int, n: int) Seq<Secr
     };
 }
 
-// `out_seq` one byte longer.
 lemma out_seq_next(m: Seq<Secret<u8>>, rate: int, ds: u8, lo: int, n: int)
     requires n >= 0
     ensures out_seq(m, rate, ds, lo, n + 1) == out_seq(m, rate, ds, lo, n).push(
@@ -4792,7 +4503,6 @@ lemma out_seq_next(m: Seq<Secret<u8>>, rate: int, ds: u8, lo: int, n: int)
     )
 {}
 
-// `out_seq` has `n` bytes.
 lemma out_seq_len(m: Seq<Secret<u8>>, rate: int, ds: u8, lo: int, n: int)
     requires n >= 0
     ensures out_seq(m, rate, ds, lo, n).len() == n
@@ -4803,8 +4513,6 @@ lemma out_seq_len(m: Seq<Secret<u8>>, rate: int, ds: u8, lo: int, n: int)
         out_seq_next(m, rate, ds, lo, n - 1);
     }
 }
-
-// Bytes `lo` to `lo + 31` of G's output `g` on `m` (FIPS 203, (4.5): SHA3-512), as a vector.
 
 @constant_time
 fn g_part0(g: [Secret<u8>; 64], m: []Secret<u8>) Vector<Secret<u8>>
@@ -5084,12 +4792,10 @@ fn g_part32(g: [Secret<u8>; 64], m: []Secret<u8>) Vector<Secret<u8>>
     return v;
 }
 
-// Byte `j` of the XOF stream of seed `s` (SHAKE128, FIPS 203, 4.1).
 spec fn xof(s: Seq<Secret<u8>>, j: int) int {
     return sha3::output(s, 168, 0x1f, j) as int;
 }
 
-// `d1` and `d2` of iteration `it` of FIPS 203, Algorithm 7 (lines 6 and 7) on the XOF stream of `s`.
 spec fn d1(s: Seq<Secret<u8>>, it: int) int {
     return xof(s, 3 * it) + 256 * (xof(s, 3 * it + 1) % 16);
 }
@@ -5098,8 +4804,6 @@ spec fn d2(s: Seq<Secret<u8>>, it: int) int {
     return xof(s, 3 * it + 1) / 16 + 16 * xof(s, 3 * it + 2);
 }
 
-// Lines 8 to 11 of iteration `it`: the coefficients at `ao` in `a` with `d1` as coefficient `n` when it
-// is below q.
 spec fn take1(a: Seq<Secret<u32>>, ao: int, s: Seq<Secret<u8>>, it: int, n: int) Seq<Secret<u32>> {
     return if d1(s, it) < 3329 && 0 <= ao + n && ao + n < a.len() {
         a.update(ao + n, Secret::new(d1(s, it) as u32))
@@ -5108,7 +4812,6 @@ spec fn take1(a: Seq<Secret<u32>>, ao: int, s: Seq<Secret<u8>>, it: int, n: int)
     };
 }
 
-// The count after lines 8 to 11.
 spec fn count1(s: Seq<Secret<u8>>, it: int, n: int) int {
     return if d1(s, it) < 3329 {
         n + 1
@@ -5117,7 +4820,6 @@ spec fn count1(s: Seq<Secret<u8>>, it: int, n: int) int {
     };
 }
 
-// Lines 12 to 15 of iteration `it`, after count `n`.
 spec fn take2(a: Seq<Secret<u32>>, ao: int, s: Seq<Secret<u8>>, it: int, n: int) Seq<Secret<u32>> {
     return if d2(s, it) < 3329 && n < 256 && 0 <= ao + n && ao + n < a.len() {
         a.update(ao + n, Secret::new(d2(s, it) as u32))
@@ -5134,12 +4836,9 @@ spec fn count2(s: Seq<Secret<u8>>, it: int, n: int) int {
     };
 }
 
-/// The XOF iterations SampleNTT runs at most: FIPS 203, Appendix B, Table 4 allows 280, which the loop
-/// passes with probability 2^-261.
+/// Maximum SHAKE128 squeeze iterations in `SampleNTT` (FIPS 203 Appendix B Table 4; failure probability < 2^-261).
 pub const SAMPLE_ITERATIONS: usize = 280;
 
-// The coefficients at `ao` in `a` after iterations `it` to 279 of FIPS 203, Algorithm 7 from count `n`
-// on the XOF stream of `s` (the loop ends at count 256).
 spec fn sampled(a: Seq<Secret<u32>>, ao: int, s: Seq<Secret<u8>>, it: int, n: int) Seq<Secret<u32>>
     decreases 280 - it
 {
@@ -5156,7 +4855,6 @@ spec fn sampled(a: Seq<Secret<u32>>, ao: int, s: Seq<Secret<u8>>, it: int, n: in
     };
 }
 
-// The count after iterations `it` to 279 from count `n`.
 spec fn sample_count(s: Seq<Secret<u8>>, it: int, n: int) int
     decreases 280 - it
 {
@@ -5167,13 +4865,11 @@ spec fn sample_count(s: Seq<Secret<u8>>, it: int, n: int) int
     };
 }
 
-/// Whether SampleNTT of seed `s` sets all 256 coefficients within SAMPLE_ITERATIONS.
+/// Return `true` iff `SampleNTT(s)` produces all 256 coefficients within [`SAMPLE_ITERATIONS`].
 pub spec fn sample_ok(s: Seq<Secret<u8>>) bool {
     return sample_count(s, 0, 0) == 256;
 }
 
-// `sampled` and `sample_count` as a step of count `n` below 256: lines 6 to 11 give `b1` and `m1`, lines
-// 12 to 15 `b` and `m`.
 lemma sampled_next(
     a: Seq<Secret<u32>>,
     ao: int,
@@ -5195,21 +4891,18 @@ lemma sampled_next(
     ensures sample_count(s, it, n) == sample_count(s, it + 1, m)
 {}
 
-// `sampled` and `sample_count` past count 256.
 lemma sampled_done(a: Seq<Secret<u32>>, ao: int, s: Seq<Secret<u8>>, it: int, n: int)
     requires 0 <= it && it < 280 && n >= 256
     ensures sampled(a, ao, s, it, n) == sampled(a, ao, s, it + 1, n)
     ensures sample_count(s, it, n) == sample_count(s, it + 1, n)
 {}
 
-// Coefficient values of the bytes: `d1` and `d2` of bytes `c0`, `c1` and `c2`.
 lemma digits(c0: u32, c1: u32, c2: u32)
     requires c0 < 256 && c1 < 256 && c2 < 256
     ensures (c0 | (c1 & 15) << 8) == c0 + 256 * (c1 % 16)
     ensures (c1 >> 4 | c2 << 4) == c1 / 16 + 16 * c2
 {}
 
-// The first 840 bytes of the XOF stream of `seed`: the bytes of SAMPLE_ITERATIONS iterations.
 fn xof_stream(seed: []Secret<u8>) Vector<Secret<u8>>
     ensures |st| st.len() == 840 && forall j in 0..st.len() {
         st.view()[j as int].value() as int == xof(seed.view(), j as int)
@@ -5225,8 +4918,6 @@ fn xof_stream(seed: []Secret<u8>) Vector<Secret<u8>>
     return st;
 }
 
-// Lines 6 and 8 to 11 of iteration `it` of FIPS 203, Algorithm 7, after count `n`, from stream bytes
-// `c0` and `c1` of the iteration: the new count.
 fn sample_take1(a: []mut Secret<u32>, ao: usize, seed: []Secret<u8>, it: usize, n: usize, c0: u32, c1: u32) usize
     requires ao as int + 256 <= a.len() as int && reduced(a.view()) && it < 280 && n < 256
     requires c0 as int == xof(seed.view(), 3 * it as int) && c1 as int == xof(seed.view(), 3 * it as int + 1) && c0 < 256 && c1 < 256
@@ -5249,8 +4940,6 @@ fn sample_take1(a: []mut Secret<u32>, ao: usize, seed: []Secret<u8>, it: usize, 
     return n;
 }
 
-// Lines 7 and 12 to 15 of iteration `it`, after count `n`, from stream bytes `c1` and `c2`: the new
-// count.
 fn sample_take2(a: []mut Secret<u32>, ao: usize, seed: []Secret<u8>, it: usize, n: usize, c1: u32, c2: u32) usize
     requires ao as int + 256 <= a.len() as int && reduced(a.view()) && it < 280 && n <= 256
     requires c1 as int == xof(seed.view(), 3 * it as int + 1) && c2 as int == xof(seed.view(), 3 * it as int + 2) && c1 < 256 && c2 < 256
@@ -5273,8 +4962,6 @@ fn sample_take2(a: []mut Secret<u32>, ao: usize, seed: []Secret<u8>, it: usize, 
     return n;
 }
 
-// The coefficients at `ao` in `a` sampled from the XOF stream of `seed` (FIPS 203, Algorithm 7,
-// bounded by Appendix B): whether all 256 were set. The seed is public (`rho`).
 fn sample_ntt(a: []mut Secret<u32>, ao: usize, seed: []Secret<u8>) bool
     requires ao as int + 256 <= a.len() as int && reduced(a.view())
     ensures |ok| a.len() == old(a.len()) && reduced(a.view()) && a.view() == sampled(
@@ -5317,8 +5004,6 @@ fn sample_ntt(a: []mut Secret<u32>, ao: usize, seed: []Secret<u8>) bool
     return n == 256;
 }
 
-// Bit `k` of the bit array of PRF output with input `s` (FIPS 203, (4.3): SHAKE256), Algorithm 4: bit
-// `k % 8` of byte `k / 8`.
 spec fn pbit(s: Seq<Secret<u8>>, k: int) u32 {
     return if k < 0 {
         0
@@ -5327,7 +5012,6 @@ spec fn pbit(s: Seq<Secret<u8>>, k: int) u32 {
     };
 }
 
-// The sum of bits `k` to `k + eta - 1` of the PRF output of `s`, for `eta` 2 or 3.
 spec fn bsum(s: Seq<Secret<u8>>, k: int, eta: int) int {
     return pbit(s, k) as int + pbit(s, k + 1) as int + if eta > 2 {
         pbit(s, k + 2) as int
@@ -5336,14 +5020,11 @@ spec fn bsum(s: Seq<Secret<u8>>, k: int, eta: int) int {
     };
 }
 
-/// Coefficient `i` of SamplePolyCBD_eta of the PRF output of `s` (FIPS 203, Algorithm 8): `x - y` modulo
-/// q for `x` the sum of bits `2 i eta` to `2 i eta + eta - 1` and `y` that of the next `eta`.
+/// Return coefficient `i` of FIPS 203 Algorithm 8 `SamplePolyCBD_eta` from PRF bytes `s` modulo `q`.
 pub spec fn cbd_coeff(s: Seq<Secret<u8>>, eta: int, i: int) int {
     return (bsum(s, 2 * i * eta, eta) - bsum(s, 2 * i * eta + eta, eta) + 3329) % 3329;
 }
 
-// Coefficients `c` to 255 of the polynomial at `fo` in `f` set to those of SamplePolyCBD_eta of the PRF
-// output of `s`.
 spec fn cbd(f: Seq<Secret<u32>>, fo: int, s: Seq<Secret<u8>>, eta: int, c: int) Seq<Secret<u32>>
     decreases 256 - c
 {
@@ -5354,14 +5035,12 @@ spec fn cbd(f: Seq<Secret<u32>>, fo: int, s: Seq<Secret<u8>>, eta: int, c: int) 
     };
 }
 
-// `cbd` as a step.
 lemma cbd_next(f: Seq<Secret<u32>>, fo: int, s: Seq<Secret<u8>>, eta: int, c: int, x: Secret<u32>, h: Seq<Secret<u32>>)
     requires 0 <= c && c < 256 && 0 <= fo && fo + 256 <= f.len()
     requires x.value() == cbd_coeff(s, eta, c) as u32 && h == f.update(fo + c, x)
     ensures cbd(f, fo, s, eta, c) == cbd(h, fo, s, eta, c + 1)
 {}
 
-// Bit `k` of the PRF output is bit `t` of byte `p` for `k == 8 p + t`.
 lemma pbit_at(s: Seq<Secret<u8>>, k: int, p: int, t: int)
     requires 0 <= t && t < 8 && 0 <= p && k == p * 8 + t
     ensures pbit(s, k) == (sha3::output(s, 136, 0x1f, p) as u32 >> t as u32 & 1)
@@ -5370,13 +5049,11 @@ lemma pbit_at(s: Seq<Secret<u8>>, k: int, p: int, t: int)
     pbit_eq(s, k, p, t);
 }
 
-// `pbit_at` from the quotient and the remainder.
 lemma pbit_eq(s: Seq<Secret<u8>>, k: int, p: int, t: int)
     requires 0 <= t && t < 8 && 0 <= p && k / 8 == p && k % 8 == t && k >= 0
     ensures pbit(s, k) == (sha3::output(s, 136, 0x1f, p) as u32 >> t as u32 & 1)
 {}
 
-// `a0 + a1 - b0 - b1` modulo q for bits `a0`, `a1`, `b0` and `b1`.
 @constant_time
 fn cbd_val2(a0: Secret<u32>, a1: Secret<u32>, b0: Secret<u32>, b1: Secret<u32>) Secret<u32>
     requires a0.value() <= 1 && a1.value() <= 1 && b0.value() <= 1 && b1.value() <= 1
@@ -5395,7 +5072,6 @@ fn cbd_val2(a0: Secret<u32>, a1: Secret<u32>, b0: Secret<u32>, b1: Secret<u32>) 
     return r;
 }
 
-// `a0 + a1 + a2 - b0 - b1 - b2` modulo q for bits `a0` to `b2`.
 @constant_time
 fn cbd_val3(a0: Secret<u32>, a1: Secret<u32>, a2: Secret<u32>, b0: Secret<u32>, b1: Secret<u32>, b2: Secret<u32>) Secret<
     u32
@@ -5416,7 +5092,6 @@ fn cbd_val3(a0: Secret<u32>, a1: Secret<u32>, a2: Secret<u32>, b0: Secret<u32>, 
     return r;
 }
 
-// Coefficient `2 g + 0` of SamplePolyCBD_2 of the PRF output of `seed`, from its bytes 0 of group `g`.
 @constant_time
 fn cbd2_coeff0(x0: Secret<u8>, seed: []Secret<u8>, g: usize) Secret<u32>
     requires g < 128 && x0.value() == sha3::output(seed.view(), 136, 0x1f, (1 * g + 0) as int)
@@ -5434,7 +5109,6 @@ fn cbd2_coeff0(x0: Secret<u8>, seed: []Secret<u8>, g: usize) Secret<u32>
     );
 }
 
-// Coefficient `2 g + 1` of SamplePolyCBD_2 of the PRF output of `seed`, from its bytes 0 of group `g`.
 @constant_time
 fn cbd2_coeff1(x0: Secret<u8>, seed: []Secret<u8>, g: usize) Secret<u32>
     requires g < 128 && x0.value() == sha3::output(seed.view(), 136, 0x1f, (1 * g + 0) as int)
@@ -5452,7 +5126,6 @@ fn cbd2_coeff1(x0: Secret<u8>, seed: []Secret<u8>, g: usize) Secret<u32>
     );
 }
 
-// SamplePolyCBD_2 of the PRF output `b` of `seed` into the polynomial at `fo` in `f` (FIPS 203, Algorithm 8).
 @constant_time
 fn sample_cbd2(f: []mut Secret<u32>, fo: usize, b: []Secret<u8>, seed: []Secret<u8>)
     requires fo as int + 256 <= f.len() as int && b.len() == 128 && reduced(f.view())
@@ -5485,7 +5158,6 @@ fn sample_cbd2(f: []mut Secret<u32>, fo: usize, b: []Secret<u8>, seed: []Secret<
     assert cbd(f.view(), fo as int, seed.view(), 2, 256) == f.view() by {};
 }
 
-// Coefficient `4 g + 0` of SamplePolyCBD_3 of the PRF output of `seed`, from its bytes 0 of group `g`.
 @constant_time
 fn cbd3_coeff0(x0: Secret<u8>, seed: []Secret<u8>, g: usize) Secret<u32>
     requires g < 64 && x0.value() == sha3::output(seed.view(), 136, 0x1f, (3 * g + 0) as int)
@@ -5507,7 +5179,6 @@ fn cbd3_coeff0(x0: Secret<u8>, seed: []Secret<u8>, g: usize) Secret<u32>
     );
 }
 
-// Coefficient `4 g + 1` of SamplePolyCBD_3 of the PRF output of `seed`, from its bytes 0, 1 of group `g`.
 @constant_time
 fn cbd3_coeff1(x0: Secret<u8>, x1: Secret<u8>, seed: []Secret<u8>, g: usize) Secret<u32>
     requires g < 64 && x0.value() == sha3::output(seed.view(), 136, 0x1f, (3 * g + 0) as int) && x1.value() == sha3::output(
@@ -5534,7 +5205,6 @@ fn cbd3_coeff1(x0: Secret<u8>, x1: Secret<u8>, seed: []Secret<u8>, g: usize) Sec
     );
 }
 
-// Coefficient `4 g + 2` of SamplePolyCBD_3 of the PRF output of `seed`, from its bytes 1, 2 of group `g`.
 @constant_time
 fn cbd3_coeff2(x1: Secret<u8>, x2: Secret<u8>, seed: []Secret<u8>, g: usize) Secret<u32>
     requires g < 64 && x1.value() == sha3::output(seed.view(), 136, 0x1f, (3 * g + 1) as int) && x2.value() == sha3::output(
@@ -5561,7 +5231,6 @@ fn cbd3_coeff2(x1: Secret<u8>, x2: Secret<u8>, seed: []Secret<u8>, g: usize) Sec
     );
 }
 
-// Coefficient `4 g + 3` of SamplePolyCBD_3 of the PRF output of `seed`, from its bytes 2 of group `g`.
 @constant_time
 fn cbd3_coeff3(x2: Secret<u8>, seed: []Secret<u8>, g: usize) Secret<u32>
     requires g < 64 && x2.value() == sha3::output(seed.view(), 136, 0x1f, (3 * g + 2) as int)
@@ -5583,7 +5252,6 @@ fn cbd3_coeff3(x2: Secret<u8>, seed: []Secret<u8>, g: usize) Secret<u32>
     );
 }
 
-// SamplePolyCBD_3 of the PRF output `b` of `seed` into the polynomial at `fo` in `f` (FIPS 203, Algorithm 8).
 @constant_time
 fn sample_cbd3(f: []mut Secret<u32>, fo: usize, b: []Secret<u8>, seed: []Secret<u8>)
     requires fo as int + 256 <= f.len() as int && b.len() == 192 && reduced(f.view())
@@ -5630,13 +5298,10 @@ fn sample_cbd3(f: []mut Secret<u32>, fo: usize, b: []Secret<u8>, seed: []Secret<
     assert cbd(f.view(), fo as int, seed.view(), 3, 256) == f.view() by {};
 }
 
-// Whether `eta` is an eta of the parameter sets (2 or 3).
 spec fn eta_ok(eta: int) bool {
     return eta == 2 || eta == 3;
 }
 
-// The seed of matrix entry `m` (row `m / k`, column `m % k`) of FIPS 203, Algorithm 13, line 5: `rho`,
-// the column, the row.
 spec fn mat_seed(rho: Seq<Secret<u8>>, k: int, m: int) Seq<Secret<u8>> {
     return if k < 1 {
         rho
@@ -5645,8 +5310,6 @@ spec fn mat_seed(rho: Seq<Secret<u8>>, k: int, m: int) Seq<Secret<u8>> {
     };
 }
 
-// Matrix entries `m` to `k k - 1` of `a` sampled (FIPS 203, Algorithm 13, lines 3 to 7), entry `m` at
-// polynomial `m`.
 spec fn mat(a: Seq<Secret<u32>>, rho: Seq<Secret<u8>>, k: int, m: int) Seq<Secret<u32>>
     decreases k * k - m
 {
@@ -5657,7 +5320,6 @@ spec fn mat(a: Seq<Secret<u32>>, rho: Seq<Secret<u8>>, k: int, m: int) Seq<Secre
     };
 }
 
-// Whether SampleNTT sets every coefficient of entries `m` to `k k - 1`.
 spec fn mat_ok(rho: Seq<Secret<u8>>, k: int, m: int) bool
     decreases k * k - m
 {
@@ -5668,15 +5330,12 @@ spec fn mat_ok(rho: Seq<Secret<u8>>, k: int, m: int) bool
     };
 }
 
-// `mat` and `mat_ok` as a step.
 lemma mat_next(a: Seq<Secret<u32>>, rho: Seq<Secret<u8>>, k: int, m: int, b: Seq<Secret<u32>>, ok: bool)
     requires 1 <= k && 0 <= m && m < k * k
     requires b == sampled(a, 256 * m, mat_seed(rho, k, m), 0, 0) && ok == sample_ok(mat_seed(rho, k, m))
     ensures mat(a, rho, k, m) == mat(b, rho, k, m + 1) && mat_ok(rho, k, m) == (ok && mat_ok(rho, k, m + 1))
 {}
 
-// The matrix of seed `rho` into `a` (FIPS 203, Algorithm 13, lines 3 to 7): whether every entry was
-// sampled within the iteration bound.
 fn sample_matrix(a: []mut Secret<u32>, rho: []Secret<u8>, k: usize) bool
     requires rho.len() == 32 && 2 <= k && k <= 4 && a.len() as int == 256 * k as int * k as int && reduced(a.view())
     ensures |ok| a.len() == old(a.len()) && reduced(a.view()) && a.view() == mat(old(a.view()), rho.view(), k as int, 0)
@@ -5700,8 +5359,6 @@ fn sample_matrix(a: []mut Secret<u32>, rho: []Secret<u8>, k: usize) bool
     return ok;
 }
 
-// Polynomials `i` to `k - 1` of `f` set to SamplePolyCBD_eta(PRF_eta(s, n0 + i)) (FIPS 203, Algorithm 13,
-// lines 8 to 15).
 spec fn cbd_vec(f: Seq<Secret<u32>>, s: Seq<Secret<u8>>, eta: int, k: int, n0: int, i: int) Seq<Secret<u32>>
     decreases k - i
 {
@@ -5712,14 +5369,11 @@ spec fn cbd_vec(f: Seq<Secret<u32>>, s: Seq<Secret<u8>>, eta: int, k: int, n0: i
     };
 }
 
-// `cbd_vec` as a step.
 lemma cbd_vec_next(f: Seq<Secret<u32>>, s: Seq<Secret<u8>>, eta: int, k: int, n0: int, i: int, g: Seq<Secret<u32>>)
     requires 0 <= i && i < k && g == cbd(f, 256 * i, s.push(Secret::new((n0 + i) as u8)), eta, 0)
     ensures cbd_vec(f, s, eta, k, n0, i) == cbd_vec(g, s, eta, k, n0, i + 1)
 {}
 
-// SamplePolyCBD_eta(PRF_eta(seed)) into the polynomial at `fo` in `f` (FIPS 203, Algorithm 13, lines 9
-// and 13).
 @constant_time
 fn noise_poly(f: []mut Secret<u32>, fo: usize, seed: []Secret<u8>, eta: usize)
     requires eta_ok(eta as int) && fo as int + 256 <= f.len() as int && reduced(f.view())
@@ -5740,7 +5394,6 @@ fn noise_poly(f: []mut Secret<u32>, fo: usize, seed: []Secret<u8>, eta: usize)
     }
 }
 
-// The noise vector of seed `s` with counters from `n0` into `f` (FIPS 203, Algorithm 13, lines 8 to 15).
 @constant_time
 fn sample_noise(f: []mut Secret<u32>, s: []Secret<u8>, eta: usize, k: usize, n0: usize)
     requires s.len() == 32 && 1 <= k && k <= 4 && eta_ok(eta as int) && n0 <= 8 && f.len() as int == 256 * k as int && reduced(
@@ -5773,12 +5426,10 @@ fn sample_noise(f: []mut Secret<u32>, s: []Secret<u8>, eta: usize, k: usize, n0:
     }
 }
 
-// The input of G in FIPS 203, Algorithm 13, line 1: `d` and the byte `k`.
 spec fn g_seed(d: Seq<Secret<u8>>, k: int) Seq<Secret<u8>> {
     return d.push(Secret::new(k as u8));
 }
 
-// rho and sigma of FIPS 203, Algorithm 13, line 1: the halves of G(d || k).
 spec fn rho_of(d: Seq<Secret<u8>>, k: int) Seq<Secret<u8>> {
     return out_seq(g_seed(d, k), 72, 6, 0, 32);
 }
@@ -5787,18 +5438,17 @@ spec fn sigma_of(d: Seq<Secret<u8>>, k: int) Seq<Secret<u8>> {
     return out_seq(g_seed(d, k), 72, 6, 32, 32);
 }
 
-/// The matrix A-hat of seed `rho` (FIPS 203, Algorithm 13, lines 3 to 7), entry (`i`, `j`) at
-/// polynomial `k i + j`.
+/// Specify the `k x k` NTT matrix `A-hat` expanded from seed `rho` (FIPS 203 Algorithm 13).
 pub spec fn a_hat(rho: Seq<Secret<u8>>, k: int) Seq<Secret<u32>> {
     return mat(zeros32(256 * k * k), rho, k, 0);
 }
 
-/// s-hat of FIPS 203, Algorithm 13, lines 8 to 11 and 16, of seed `sigma`.
+/// Specify secret vector `s-hat` sampled from seed `sigma` (FIPS 203 Algorithm 13).
 pub spec fn s_hat(sigma: Seq<Secret<u8>>, k: int, eta1: int) Seq<Secret<u32>> {
     return ntt_vec(cbd_vec(zeros32(256 * k), sigma, eta1, k, 0, 0), k, false, 0);
 }
 
-/// t-hat of FIPS 203, Algorithm 13, lines 12 to 15, 17 and 18, of seeds `rho` and `sigma`.
+/// Specify public vector `t-hat = A-hat * s-hat + e-hat` from seeds `rho` and `sigma` (FIPS 203 Algorithm 13).
 pub spec fn t_hat(rho: Seq<Secret<u8>>, sigma: Seq<Secret<u8>>, k: int, eta1: int) Seq<Secret<u32>> {
     return vadd(
         rows(zeros32(256 * k), a_hat(rho, k), s_hat(sigma, k, eta1), k, false, 0),
@@ -5809,8 +5459,6 @@ pub spec fn t_hat(rho: Seq<Secret<u8>>, sigma: Seq<Secret<u8>>, k: int, eta1: in
     );
 }
 
-// The NTT of the noise vector of seed `sigma` with counters from `n0` (FIPS 203, Algorithm 13, lines 8 to
-// 16; Algorithm 14, lines 9 to 12 without the NTT).
 @constant_time
 fn noise_vec(sigma: []Secret<u8>, eta: usize, k: usize, n0: usize, hat: bool) Vector<Secret<u32>>
     requires sigma.len() == 32 && 1 <= k && k <= 4 && eta_ok(eta as int) && n0 <= 8
@@ -5831,7 +5479,6 @@ fn noise_vec(sigma: []Secret<u8>, eta: usize, k: usize, n0: usize, hat: bool) Ve
     return v;
 }
 
-// A-hat times `s` plus `e` (FIPS 203, Algorithm 13, line 18).
 @constant_time
 fn mat_vec_add(a: []Secret<u32>, s: []Secret<u32>, e: []Secret<u32>, k: usize) Vector<Secret<u32>>
     requires 2 <= k && k <= 4 && a.len() as int == 256 * k as int * k as int && s.len() as int == 256 * k as int && e.len() as int == 256 * k as int
@@ -5851,7 +5498,6 @@ fn mat_vec_add(a: []Secret<u32>, s: []Secret<u32>, e: []Secret<u32>, k: usize) V
     return t;
 }
 
-// The matrix A-hat of seed `rho`: whether SampleNTT set every coefficient within its iteration bound.
 fn matrix(a: []mut Secret<u32>, rho: []Secret<u8>, k: usize) bool
     requires rho.len() == 32 && 2 <= k && k <= 4 && a.len() as int == 256 * k as int * k as int && a.view() == zeros32(
         256 * k as int * k as int,
@@ -5866,7 +5512,6 @@ fn matrix(a: []mut Secret<u32>, rho: []Secret<u8>, k: usize) bool
     return sample_matrix(a, rho, k);
 }
 
-// `n` zero coefficients lie below q.
 lemma zeros_reduced(n: int)
     ensures reduced(zeros32(n))
     decreases n
@@ -5877,9 +5522,6 @@ lemma zeros_reduced(n: int)
     }
 }
 
-// Lines 3 to 20 of K-PKE.KeyGen (FIPS 203, Algorithm 13) from seeds `rho` and `sigma`: ek_PKE into `ek`
-// from `eo` on and dk_PKE into `dk` from `dko` on; whether SampleNTT set every coefficient of A-hat within
-// its iteration bound.
 fn kpke_core(
     rho: []Secret<u8>,
     sigma: []Secret<u8>,
@@ -5918,8 +5560,6 @@ fn kpke_core(
     return ok;
 }
 
-// K-PKE.KeyGen(d) (FIPS 203, Algorithm 13): ek_PKE into `ek` from `eo` on and dk_PKE into `dk` from `dko`
-// on; whether SampleNTT set every coefficient of A-hat within its iteration bound.
 fn kpke_keygen(
     d: []Secret<u8>,
     k: usize,
@@ -5966,7 +5606,6 @@ fn kpke_keygen(
     return kpke_core(&rho, &sigma, k, eta1, ek, eo, dk, dko);
 }
 
-// Polynomials `i` to `k - 1` of `f` set to ByteDecode_d of the bytes from `bo` in `b`, `32 d` bytes each.
 spec fn dvec(f: Seq<Secret<u32>>, b: Seq<Secret<u8>>, bo: int, k: int, d: int, i: int) Seq<Secret<u32>>
     decreases k - i
 {
@@ -5977,13 +5616,11 @@ spec fn dvec(f: Seq<Secret<u32>>, b: Seq<Secret<u8>>, bo: int, k: int, d: int, i
     };
 }
 
-// `dvec` as a step.
 lemma dvec_next(f: Seq<Secret<u32>>, b: Seq<Secret<u8>>, bo: int, k: int, d: int, i: int, h: Seq<Secret<u32>>)
     requires 0 <= i && i < k && h == decoded(f, 256 * i, b, bo + 32 * d * i, d, 0)
     ensures dvec(f, b, bo, k, d, i) == dvec(h, b, bo, k, d, i + 1)
 {}
 
-// ByteDecode_12 of `k` polynomials from `bo` in `b` into `f`.
 @constant_time
 fn decode_vec(f: []mut Secret<u32>, b: []Secret<u8>, bo: usize, k: usize)
     requires 1 <= k && k <= 4 && f.len() as int == 256 * k as int && bo as int + 384 * k as int <= b.len() as int && reduced(
@@ -6015,7 +5652,6 @@ fn decode_vec(f: []mut Secret<u32>, b: []Secret<u8>, bo: usize, k: usize)
     }
 }
 
-// Polynomials `i` to `k - 1` of `f` compressed with `d` bits.
 spec fn cvec(f: Seq<Secret<u32>>, k: int, d: int, i: int) Seq<Secret<u32>>
     decreases k - i
 {
@@ -6026,13 +5662,11 @@ spec fn cvec(f: Seq<Secret<u32>>, k: int, d: int, i: int) Seq<Secret<u32>>
     };
 }
 
-// `cvec` as a step.
 lemma cvec_next(f: Seq<Secret<u32>>, k: int, d: int, i: int, h: Seq<Secret<u32>>)
     requires 0 <= i && i < k && h == compressed(f, 256 * i, d, false, 0)
     ensures cvec(f, k, d, i) == cvec(h, k, d, i + 1)
 {}
 
-// Bytes of `out` from `oo` on set to ByteEncode_d of polynomials `i` to `k - 1` of `f`, `32 d` bytes each.
 spec fn evec(out: Seq<Secret<u8>>, oo: int, f: Seq<Secret<u32>>, k: int, d: int, i: int) Seq<Secret<u8>>
     decreases k - i
 {
@@ -6043,7 +5677,6 @@ spec fn evec(out: Seq<Secret<u8>>, oo: int, f: Seq<Secret<u32>>, k: int, d: int,
     };
 }
 
-// `evec` as a step.
 lemma evec_next(
     out: Seq<Secret<u8>>,
     oo: int,
@@ -6059,8 +5692,6 @@ lemma evec_next(
     ensures evec(out, oo, f, k, d, i) == evec(h, oo, f, k, d, i + 1)
 {}
 
-// ByteEncode_d(Compress_d) of the `k` polynomials of `f` into `out` from `oo` on (FIPS 203, Algorithm
-// 14, lines 22 and 23); `f` keeps the compressed values.
 @constant_time
 fn compress_encode(out: []mut Secret<u8>, oo: usize, f: []mut Secret<u32>, k: usize, d: usize)
     requires 1 <= k && k <= 4 && d_ok(d as int, false) && f.len() as int == 256 * k as int && reduced(f.view())
@@ -6104,8 +5735,6 @@ fn compress_encode(out: []mut Secret<u8>, oo: usize, f: []mut Secret<u32>, k: us
     }
 }
 
-// The polynomial at `to` in `t` plus the NTT-domain products of polynomials `j` to `k - 1` of `a` and
-// `s` (FIPS 203, (2.13)).
 spec fn drow(t: Seq<Secret<u32>>, to: int, a: Seq<Secret<u32>>, s: Seq<Secret<u32>>, k: int, j: int) Seq<Secret<u32>>
     decreases k - j
 {
@@ -6116,7 +5745,6 @@ spec fn drow(t: Seq<Secret<u32>>, to: int, a: Seq<Secret<u32>>, s: Seq<Secret<u3
     };
 }
 
-// `drow` as a step.
 lemma drow_next(
     t: Seq<Secret<u32>>,
     to: int,
@@ -6130,7 +5758,6 @@ lemma drow_next(
     ensures drow(t, to, a, s, k, j) == drow(h, to, a, s, k, j + 1)
 {}
 
-// Adds the NTT-domain dot product of vectors `a` and `s` to the polynomial at `to` in `t`.
 @constant_time
 fn dot(t: []mut Secret<u32>, to: usize, a: []Secret<u32>, s: []Secret<u32>, k: usize)
     requires 1 <= k && k <= 4 && to as int + 256 <= t.len() as int && a.len() as int == 256 * k as int && s.len() as int == 256 * k as int
@@ -6161,12 +5788,11 @@ fn dot(t: []mut Secret<u32>, to: usize, a: []Secret<u32>, s: []Secret<u32>, k: u
     }
 }
 
-/// u of FIPS 203, Algorithm 14, line 19: NTT^-1(A-hat^T y-hat) + e1.
+/// Specify ciphertext vector `u = INTT(A-hat^T * y-hat) + e1` (FIPS 203 Algorithm 14).
 pub spec fn u_spec(a: Seq<Secret<u32>>, y: Seq<Secret<u32>>, e1: Seq<Secret<u32>>, k: int) Seq<Secret<u32>> {
     return vadd(ntt_vec(rows(zeros32(256 * k), a, y, k, true, 0), k, true, 0), e1, k, false, 0);
 }
 
-// u of FIPS 203, Algorithm 14, line 19.
 @constant_time
 fn u_of(a: []Secret<u32>, y: []Secret<u32>, e1: []Secret<u32>, k: usize) Vector<Secret<u32>>
     requires 2 <= k && k <= 4 && a.len() as int == 256 * k as int * k as int && y.len() as int == 256 * k as int && e1.len() as int == 256 * k as int
@@ -6185,14 +5811,13 @@ fn u_of(a: []Secret<u32>, y: []Secret<u32>, e1: []Secret<u32>, k: usize) Vector<
     return u;
 }
 
-/// v of FIPS 203, Algorithm 14, line 21: NTT^-1(t-hat^T y-hat) + e2 + mu.
+/// Specify ciphertext polynomial `v = INTT(t-hat^T * y-hat) + e2 + mu` (FIPS 203 Algorithm 14).
 pub spec fn v_spec(t: Seq<Secret<u32>>, y: Seq<Secret<u32>>, e2: Seq<Secret<u32>>, mu: Seq<Secret<u32>>, k: int) Seq<
     Secret<u32>
 > {
     return padd(padd(intt_spec(drow(zeros32(256), 0, t, y, k, 0), 0), 0, e2, 0, false, 0), 0, mu, 0, false, 0);
 }
 
-// v of FIPS 203, Algorithm 14, line 21.
 @constant_time
 fn v_of(t: []Secret<u32>, y: []Secret<u32>, e2: []Secret<u32>, mu: []Secret<u32>, k: usize) Vector<Secret<u32>>
     requires 2 <= k && k <= 4 && t.len() as int == 256 * k as int && y.len() as int == 256 * k as int && e2.len() == 256 && mu.len() == 256
@@ -6213,12 +5838,11 @@ fn v_of(t: []Secret<u32>, y: []Secret<u32>, e2: []Secret<u32>, mu: []Secret<u32>
     return v;
 }
 
-/// mu of FIPS 203, Algorithm 14, line 20: Decompress_1(ByteDecode_1(m)).
+/// Specify message polynomial `mu = Decompress_1(ByteDecode_1(m))` (FIPS 203 Algorithm 14).
 pub spec fn mu_spec(m: Seq<Secret<u8>>) Seq<Secret<u32>> {
     return compressed(decoded(zeros32(256), 0, m, 0, 1, 0), 0, 1, true, 0);
 }
 
-// mu of FIPS 203, Algorithm 14, line 20.
 @constant_time
 fn mu_of(m: []Secret<u8>) Vector<Secret<u32>>
     requires m.len() == 32
@@ -6230,13 +5854,11 @@ fn mu_of(m: []Secret<u8>) Vector<Secret<u32>>
     return v;
 }
 
-// Elements `lo` to `hi - 1` of `s`, one more: element `hi` after them.
 lemma sub_next(s: Seq<Secret<u8>>, lo: int, hi: int)
     requires 0 <= lo && lo <= hi && hi < s.len()
     ensures s.subrange(lo, hi + 1) == s.subrange(lo, hi).push(s[hi])
 {}
 
-// Bytes `lo` to `lo + n - 1` of `s` as a vector.
 fn bytes_at(s: []Secret<u8>, lo: usize, n: usize) Vector<Secret<u8>>
     requires lo as int + n as int <= s.len() as int
     ensures |v| v.len() == n && v.view() == s.view().subrange(lo as int, lo as int + n as int)
@@ -6251,12 +5873,12 @@ fn bytes_at(s: []Secret<u8>, lo: usize, n: usize) Vector<Secret<u8>>
     return v;
 }
 
-/// t-hat of FIPS 203, Algorithm 14, line 2: ByteDecode_12 of the first `384 k` bytes of `ek`.
+/// Decode `t-hat` from the first `384 * k` bytes of encapsulation key `ek` (FIPS 203 Algorithm 14).
 pub spec fn t_ek(ek: Seq<Secret<u8>>, k: int) Seq<Secret<u32>> {
     return dvec(zeros32(256 * k), ek, 0, k, 12, 0);
 }
 
-/// rho of FIPS 203, Algorithm 14, line 3: bytes `384 k` to `384 k + 31` of `ek`.
+/// Extract the 32-byte matrix seed `rho` at `ek[384 * k .. 384 * k + 32]` (FIPS 203 Algorithm 14).
 pub spec fn rho_ek(ek: Seq<Secret<u8>>, k: int) Seq<Secret<u8>> {
     return if k < 0 || 384 * k + 32 > ek.len() {
         ek
@@ -6265,7 +5887,7 @@ pub spec fn rho_ek(ek: Seq<Secret<u8>>, k: int) Seq<Secret<u8>> {
     };
 }
 
-/// c of K-PKE.Encrypt(ek, m, r) (FIPS 203, Algorithm 14) written over `c` from `co` on.
+/// Specify `K-PKE.Encrypt(ek, m, r)` ciphertext written into `c` starting at `co` (FIPS 203 Algorithm 14).
 pub spec fn pke_c(
     c: Seq<Secret<u8>>,
     co: int,
@@ -6305,7 +5927,6 @@ pub spec fn pke_c(
     );
 }
 
-// t-hat of FIPS 203, Algorithm 14, line 2.
 @constant_time
 fn t_of(ek: []Secret<u8>, k: usize) Vector<Secret<u32>>
     requires 2 <= k && k <= 4 && ek.len() as int == 384 * k as int + 32
@@ -6316,8 +5937,6 @@ fn t_of(ek: []Secret<u8>, k: usize) Vector<Secret<u32>>
     return t;
 }
 
-// K-PKE.Encrypt(ek, m, r) (FIPS 203, Algorithm 14): c into `c` from `co` on; whether SampleNTT set every
-// coefficient of A-hat within its iteration bound.
 fn kpke_encrypt(
     ek: []Secret<u8>,
     m: []Secret<u8>,
@@ -6384,8 +6003,6 @@ fn kpke_encrypt(
     return ok;
 }
 
-// Polynomials `i` to `k - 1` of `f` set to Decompress_d(ByteDecode_d) of the bytes from `bo` in `b`, `32 d`
-// bytes each.
 spec fn ddvec(f: Seq<Secret<u32>>, b: Seq<Secret<u8>>, bo: int, k: int, d: int, i: int) Seq<Secret<u32>>
     decreases k - i
 {
@@ -6396,7 +6013,6 @@ spec fn ddvec(f: Seq<Secret<u32>>, b: Seq<Secret<u8>>, bo: int, k: int, d: int, 
     };
 }
 
-// `ddvec` as a step.
 lemma ddvec_next(
     f: Seq<Secret<u32>>,
     b: Seq<Secret<u8>>,
@@ -6419,8 +6035,6 @@ lemma ddvec_next(
     ensures ddvec(f, b, bo, k, d, i) == ddvec(h, b, bo, k, d, i + 1)
 {}
 
-// Decompress_d(ByteDecode_d) of `k` polynomials from `bo` in `b` into `f` (FIPS 203, Algorithm 15, lines 3
-// and 4).
 @constant_time
 fn decode_decompress(f: []mut Secret<u32>, b: []Secret<u8>, bo: usize, k: usize, d: usize)
     requires 1 <= k && k <= 4 && d_ok(d as int, false) && f.len() as int == 256 * k as int && bo as int + 32 * d as int * k as int <= b.len() as int && reduced(
@@ -6457,8 +6071,7 @@ fn decode_decompress(f: []mut Secret<u32>, b: []Secret<u8>, bo: usize, k: usize,
     }
 }
 
-/// w of FIPS 203, Algorithm 15, line 6: v' - NTT^-1(s-hat^T NTT(u')) for the dk_PKE `dk` and the
-/// ciphertext `c` from `co` on.
+/// Specify `w = v' - INTT(s-hat^T * NTT(u'))` in `K-PKE.Decrypt` (FIPS 203 Algorithm 15).
 pub spec fn w_spec(dk: Seq<Secret<u8>>, c: Seq<Secret<u8>>, co: int, k: int, du: int, dv: int) Seq<Secret<u32>> {
     return padd(
         ddvec(zeros32(256), c, co + 32 * du * k, 1, dv, 0),
@@ -6480,7 +6093,6 @@ pub spec fn w_spec(dk: Seq<Secret<u8>>, c: Seq<Secret<u8>>, co: int, k: int, du:
     );
 }
 
-// w of FIPS 203, Algorithm 15, line 6.
 @constant_time
 fn w_of(dk: []Secret<u8>, c: []Secret<u8>, co: usize, k: usize, du: usize, dv: usize) Vector<Secret<u32>>
     requires 2 <= k && k <= 4 && d_ok(du as int, false) && d_ok(dv as int, false) && 384 * k as int <= dk.len() as int
@@ -6509,8 +6121,6 @@ fn w_of(dk: []Secret<u8>, c: []Secret<u8>, co: usize, k: usize, du: usize, dv: u
     return v;
 }
 
-// K-PKE.Decrypt(dk, c) (FIPS 203, Algorithm 15): m into `m`, of the dk_PKE `dk` and the ciphertext `c`
-// from `co` on.
 @constant_time
 fn kpke_decrypt(dk: []Secret<u8>, c: []Secret<u8>, co: usize, k: usize, du: usize, dv: usize, m: []mut Secret<u8>)
     requires 2 <= k && k <= 4 && d_ok(du as int, false) && d_ok(dv as int, false) && 384 * k as int <= dk.len() as int
@@ -6528,13 +6138,11 @@ fn kpke_decrypt(dk: []Secret<u8>, c: []Secret<u8>, co: usize, k: usize, du: usiz
     compress_encode(m, 0, &mut w, 1, 1);
 }
 
-// `a` and the first `j + 1` elements of `b`: `a` and the first `j`, then element `j`.
 lemma cat_next(a: Seq<Secret<u8>>, b: Seq<Secret<u8>>, j: int)
     requires 0 <= j && j < b.len()
     ensures a.concat(b.take(j + 1)) == a.concat(b.take(j)).push(b[j])
 {}
 
-// `a` followed by `b`.
 fn cat_bytes(a: []Secret<u8>, b: []Secret<u8>) Vector<Secret<u8>>
     requires a.len() <= 4096 && b.len() <= 4096
     ensures |v| v.len() == a.len() + b.len() && v.view() == a.view().concat(b.view())
@@ -6558,7 +6166,6 @@ fn cat_bytes(a: []Secret<u8>, b: []Secret<u8>) Vector<Secret<u8>>
     return v;
 }
 
-// H(s) of FIPS 203, (4.4): SHA3-256, as a vector.
 @constant_time
 fn h_of(s: []Secret<u8>) Vector<Secret<u8>>
     ensures |v| v.len() == 32 && v.view() == out_seq(s.view(), 136, 6, 0, 32)
@@ -6666,7 +6273,7 @@ fn h_of(s: []Secret<u8>) Vector<Secret<u8>>
     return v;
 }
 
-/// eta_1 of the parameter set of rank `k` (FIPS 203, Table 2): 3 for ML-KEM-512, else 2.
+/// Return FIPS 203 Table 2 parameter `eta_1` for rank `k` (`3` for ML-KEM-512, `2` for 768/1024).
 pub spec fn eta1_of(k: int) int {
     return if k == 2 {
         3
@@ -6675,7 +6282,7 @@ pub spec fn eta1_of(k: int) int {
     };
 }
 
-/// d_u of the parameter set of rank `k`: 11 for ML-KEM-1024, else 10.
+/// Return FIPS 203 Table 2 parameter `d_u` for rank `k` (`11` for ML-KEM-1024, `10` for 512/768).
 pub spec fn du_of(k: int) int {
     return if k == 4 {
         11
@@ -6684,7 +6291,7 @@ pub spec fn du_of(k: int) int {
     };
 }
 
-/// d_v of the parameter set of rank `k`: 5 for ML-KEM-1024, else 4.
+/// Return FIPS 203 Table 2 parameter `d_v` for rank `k` (`5` for ML-KEM-1024, `4` for 512/768).
 pub spec fn dv_of(k: int) int {
     return if k == 4 {
         5
@@ -6693,7 +6300,6 @@ pub spec fn dv_of(k: int) int {
     };
 }
 
-// eta_1 of rank `k`.
 const fn eta1_for(k: usize) usize
     requires 2 <= k && k <= 4
     ensures |r| r as int == eta1_of(k as int) && eta_ok(r as int)
@@ -6705,7 +6311,6 @@ const fn eta1_for(k: usize) usize
     };
 }
 
-// d_u of rank `k`.
 const fn du_for(k: usize) usize
     requires 2 <= k && k <= 4
     ensures |r| r as int == du_of(k as int) && d_ok(r as int, false)
@@ -6717,7 +6322,6 @@ const fn du_for(k: usize) usize
     };
 }
 
-// d_v of rank `k`.
 const fn dv_for(k: usize) usize
     requires 2 <= k && k <= 4
     ensures |r| r as int == dv_of(k as int) && d_ok(r as int, false)
@@ -6729,13 +6333,12 @@ const fn dv_for(k: usize) usize
     };
 }
 
-/// ek of ML-KEM.KeyGen_internal(d, z) (FIPS 203, Algorithm 16) of rank `k`, written over `e`.
+/// Specify the encapsulation key `ek` produced by `ML-KEM.KeyGen_internal(d, z)` (FIPS 203 Algorithm 16).
 pub spec fn ek_spec(e: Seq<Secret<u8>>, d: Seq<Secret<u8>>, k: int) Seq<Secret<u8>> {
     return copied(enc_vec(e, 0, t_hat(rho_of(d, k), sigma_of(d, k), k, eta1_of(k)), k, 0), 384 * k, rho_of(d, k), 0);
 }
 
-/// dk of ML-KEM.KeyGen_internal(d, z) of rank `k` and encapsulation key `ek`, written over `e`: dk_PKE,
-/// ek, H(ek), z.
+/// Specify the decapsulation key `dk = dk_PKE || ek || H(ek) || z` (FIPS 203 Algorithm 16).
 pub spec fn dk_spec(e: Seq<Secret<u8>>, d: Seq<Secret<u8>>, z: Seq<Secret<u8>>, ek: Seq<Secret<u8>>, k: int) Seq<
     Secret<u8>
 > {
@@ -6752,9 +6355,10 @@ pub spec fn dk_spec(e: Seq<Secret<u8>>, d: Seq<Secret<u8>>, z: Seq<Secret<u8>>, 
     );
 }
 
-/// ML-KEM.KeyGen_internal(d, z) (FIPS 203, Algorithm 16) of rank `k`: ek into `ek` and dk into `dk`;
-/// whether SampleNTT set every coefficient of A-hat within its iteration bound. Deterministic: for
-/// known-answer tests; `keygen` draws d and z.
+/// Run deterministic `ML-KEM.KeyGen_internal(d, z)` (FIPS 203 Algorithm 16) for rank `k`.
+///
+/// Note: intended for known-answer tests; production callers should use [`keygen`]. Returns `false`
+/// if `SampleNTT` reaches [`SAMPLE_ITERATIONS`].
 pub fn keygen_internal(d: []Secret<u8>, z: []Secret<u8>, k: usize, ek: []mut Secret<u8>, dk: []mut Secret<u8>) bool
     requires d.len() == 32 && z.len() == 32 && 2 <= k && k <= 4
     requires ek.len() as int == 384 * k as int + 32 && dk.len() as int == 768 * k as int + 96
@@ -6781,7 +6385,6 @@ pub fn keygen_internal(d: []Secret<u8>, z: []Secret<u8>, k: usize, ek: []mut Sec
     return ok;
 }
 
-// J(s) of FIPS 203, (4.4): SHAKE256 with 32 bytes of output, as a vector.
 @constant_time
 fn j_of(s: []Secret<u8>) Vector<Secret<u8>>
     ensures |v| v.len() == 32 && v.view() == out_seq(s.view(), 136, 0x1f, 0, 32)
@@ -6889,7 +6492,7 @@ fn j_of(s: []Secret<u8>) Vector<Secret<u8>>
     return v;
 }
 
-/// Whether the first `n` bytes of `a` and `b` are equal.
+/// Return `true` iff the first `n` secret bytes of `a` and `b` have identical ghost values.
 pub spec fn same_upto(a: Seq<Secret<u8>>, b: Seq<Secret<u8>>, n: int) bool
     decreases n
 {
@@ -6900,12 +6503,10 @@ pub spec fn same_upto(a: Seq<Secret<u8>>, b: Seq<Secret<u8>>, n: int) bool
     };
 }
 
-// `d | (x ^ y)` is 0 exactly where `d` is 0 and `x` is `y`.
 lemma or_xor_zero(d: u8, x: u8, y: u8)
     ensures (d | x ^ y) == 0 == (d == 0 && x == y)
 {}
 
-// Whether `a` and `b` are equal, in time independent of their bytes.
 @constant_time
 fn ct_same(a: []Secret<u8>, b: []Secret<u8>) Secret<bool>
     requires a.len() == b.len()
@@ -6921,7 +6522,7 @@ fn ct_same(a: []Secret<u8>, b: []Secret<u8>) Secret<bool>
     return d.eq(Secret::new(0u8));
 }
 
-/// The first `n` bytes of `a` where `c` holds, else of `b`, byte by byte.
+/// Select the first `n` bytes of `a` when `c` holds, else of `b`.
 pub spec fn sel_seq(c: bool, a: Seq<Secret<u8>>, b: Seq<Secret<u8>>, n: int) Seq<Secret<u8>>
     decreases n
 {
@@ -6940,7 +6541,6 @@ pub spec fn sel_seq(c: bool, a: Seq<Secret<u8>>, b: Seq<Secret<u8>>, n: int) Seq
     };
 }
 
-// `sel_seq` one byte longer.
 lemma sel_next(c: bool, a: Seq<Secret<u8>>, b: Seq<Secret<u8>>, n: int)
     requires 0 <= n && n < a.len() && n < b.len()
     ensures sel_seq(c, a, b, n + 1) == sel_seq(c, a, b, n).push(
@@ -6954,7 +6554,6 @@ lemma sel_next(c: bool, a: Seq<Secret<u8>>, b: Seq<Secret<u8>>, n: int)
     )
 {}
 
-// `a` where `c` holds, else `b`, in time independent of `c`.
 @constant_time
 fn ct_select(c: Secret<bool>, a: []Secret<u8>, b: []Secret<u8>) Vector<Secret<u8>>
     requires a.len() == 32 && b.len() == 32
@@ -6971,7 +6570,7 @@ fn ct_select(c: Secret<bool>, a: []Secret<u8>, b: []Secret<u8>) Vector<Secret<u8
     return v;
 }
 
-/// Bytes `lo` to `lo + n - 1` of `s` (`s` where they do not lie in it).
+/// Return the subrange `s[lo..lo + n]` when in bounds, else `s`.
 pub spec fn part(s: Seq<Secret<u8>>, lo: int, n: int) Seq<Secret<u8>> {
     return if lo < 0 || n < 0 || lo + n > s.len() {
         s
@@ -6980,7 +6579,6 @@ pub spec fn part(s: Seq<Secret<u8>>, lo: int, n: int) Seq<Secret<u8>> {
     };
 }
 
-// The ciphertext length of rank `k` is at most 1568, and `32 (du k + dv)` for its `du` and `dv`.
 lemma ct_len_le(k: int, du: int, dv: int)
     requires 2 <= k && k <= 4 && du == du_of(k) && dv == dv_of(k)
     ensures ct_len_of(k) <= 1568 && ct_len_of(k) >= 768 && ct_len_of(k) == 32 * du * k + 32 * dv
@@ -6994,12 +6592,11 @@ lemma ct_len_le(k: int, du: int, dv: int)
     }
 }
 
-/// G(s) of FIPS 203, (4.5): SHA3-512, its 64 bytes.
+/// Specify FIPS 203 `G(s) = SHA3-512(s)` as a 64-byte secret sequence.
 pub spec fn g_spec(s: Seq<Secret<u8>>) Seq<Secret<u8>> {
     return out_seq(s, 72, 6, 0, 32).concat(out_seq(s, 72, 6, 32, 32));
 }
 
-// G(gin) of FIPS 203, (4.5), as a vector.
 @constant_time
 fn g_of(gin: []Secret<u8>) Vector<Secret<u8>>
     ensures |v| v.len() == 64 && v.view() == g_spec(gin.view())
@@ -7010,19 +6607,20 @@ fn g_of(gin: []Secret<u8>) Vector<Secret<u8>>
     return cat_bytes(&a, &b);
 }
 
-/// The input of G in ML-KEM.Encaps_internal(ek, m) (FIPS 203, Algorithm 17, line 1): m || H(ek).
+/// Specify `m || H(ek)` passed to `G` in `ML-KEM.Encaps_internal` (FIPS 203 Algorithm 17).
 pub spec fn kr_in(ek: Seq<Secret<u8>>, m: Seq<Secret<u8>>) Seq<Secret<u8>> {
     return m.concat(out_seq(ek, 136, 6, 0, 32));
 }
 
-/// The ciphertext length of rank `k`: `32 (d_u k + d_v)`.
+/// Return the ciphertext byte length `32 * (d_u * k + d_v)` for rank `k`.
 pub spec fn ct_len_of(k: int) int {
     return 32 * du_of(k) * k + 32 * dv_of(k);
 }
 
-/// ML-KEM.Encaps_internal(ek, m) (FIPS 203, Algorithm 17) of rank `k`: c into `c` and K into `key`;
-/// whether SampleNTT set every coefficient of A-hat within its iteration bound. Deterministic and without
-/// the modulus check: for known-answer tests; `encaps` checks `ek` and draws m.
+/// Run deterministic `ML-KEM.Encaps_internal(ek, m)` (FIPS 203 Algorithm 17) without modulus check.
+///
+/// Note: intended for known-answer tests; production callers should use [`encaps`], which validates
+/// `ek` via [`ek_ok`] and draws fresh OS entropy.
 pub fn encaps_internal(ek: []Secret<u8>, m: []Secret<u8>, k: usize, c: []mut Secret<u8>, key: []mut Secret<u8>) bool
     requires 2 <= k && k <= 4 && ek.len() as int == 384 * k as int + 32 && m.len() == 32 && key.len() == 32
     requires c.len() as int == ct_len_of(k as int)
@@ -7066,17 +6664,17 @@ pub fn encaps_internal(ek: []Secret<u8>, m: []Secret<u8>, k: usize, c: []mut Sec
     return ok;
 }
 
-/// m' of ML-KEM.Decaps_internal(dk, c) (FIPS 203, Algorithm 18, line 5) of rank `k`.
+/// Specify decrypted message `m'` in `ML-KEM.Decaps_internal(dk, c)` (FIPS 203 Algorithm 18).
 pub spec fn m_dec(dk: Seq<Secret<u8>>, c: Seq<Secret<u8>>, k: int) Seq<Secret<u8>> {
     return evec(zeros8(32), 0, cvec(w_spec(dk, c, 0, k, du_of(k), dv_of(k)), 1, 1, 0), 1, 1, 0);
 }
 
-/// The input of G in Algorithm 18, line 6: m' || h.
+/// Specify `m' || h` passed to `G` in `ML-KEM.Decaps_internal` (FIPS 203 Algorithm 18).
 pub spec fn kr_dec(dk: Seq<Secret<u8>>, c: Seq<Secret<u8>>, k: int) Seq<Secret<u8>> {
     return m_dec(dk, c, k).concat(part(dk, 768 * k + 32, 32));
 }
 
-/// c' of Algorithm 18, line 8: K-PKE.Encrypt(ek_PKE, m', r').
+/// Specify re-encrypted ciphertext `c'` in `ML-KEM.Decaps_internal` (FIPS 203 Algorithm 18).
 pub spec fn c_dec(dk: Seq<Secret<u8>>, c: Seq<Secret<u8>>, k: int) Seq<Secret<u8>> {
     return pke_c(
         zeros8(c.len()),
@@ -7092,8 +6690,7 @@ pub spec fn c_dec(dk: Seq<Secret<u8>>, c: Seq<Secret<u8>>, k: int) Seq<Secret<u8
     );
 }
 
-/// K' of ML-KEM.Decaps_internal(dk, c) (FIPS 203, Algorithm 18) of rank `k`: the key of m' where c' is c,
-/// else the implicit rejection J(z || c), byte by byte.
+/// Specify shared key `K'` (or implicit-rejection `J(z || c)` if `c' != c`) in FIPS 203 Algorithm 18.
 pub spec fn key_dec(dk: Seq<Secret<u8>>, c: Seq<Secret<u8>>, k: int) Seq<Secret<u8>> {
     return sel_seq(
         same_upto(c, c_dec(dk, c, k), c.len()),
@@ -7103,9 +6700,6 @@ pub spec fn key_dec(dk: Seq<Secret<u8>>, c: Seq<Secret<u8>>, k: int) Seq<Secret<
     );
 }
 
-// Lines 1 to 8 of ML-KEM.Decaps_internal(dk, c) (FIPS 203, Algorithm 18) of rank `k`: c' into `cp` (zeros
-// before); G of m' and h, the key of m' first. SampleNTT fails within its bound for no ek_PKE whose key generation it did not
-// fail for: the same seed rho samples the same matrix.
 fn decaps_reencrypt(dk: []Secret<u8>, c: []Secret<u8>, k: usize, cp: []mut Secret<u8>) Vector<Secret<u8>>
     requires 2 <= k && k <= 4 && dk.len() as int == 768 * k as int + 96 && c.len() as int == ct_len_of(k as int)
     requires cp.len() == c.len() && cp.view() == zeros8(c.len() as int)
@@ -7136,14 +6730,14 @@ fn decaps_reencrypt(dk: []Secret<u8>, c: []Secret<u8>, k: usize, cp: []mut Secre
     return g;
 }
 
-// The same selection of equal choices.
 lemma sel_same(c1: bool, c2: bool, a1: Seq<Secret<u8>>, a2: Seq<Secret<u8>>, b: Seq<Secret<u8>>)
     requires c1 == c2 && a1 == a2
     ensures sel_seq(c1, a1, b, 32) == sel_seq(c2, a2, b, 32)
 {}
 
-/// ML-KEM.Decaps_internal(dk, c) (FIPS 203, Algorithm 18) of rank `k`: K'. Without the hash check:
-/// `decaps` checks `dk`.
+/// Run `ML-KEM.Decaps_internal(dk, c)` (FIPS 203 Algorithm 18) with implicit rejection, without `dk` hash check.
+///
+/// Note: production callers should use [`decaps`], which verifies `dk` via [`dk_ok`] first.
 pub fn decaps_internal(dk: []Secret<u8>, c: []Secret<u8>, k: usize) Vector<Secret<u8>>
     requires 2 <= k && k <= 4 && dk.len() as int == 768 * k as int + 96 && c.len() as int == ct_len_of(k as int)
     ensures |key| key.len() == 32 && key.view() == key_dec(dk.view(), c.view(), k as int)
@@ -7173,14 +6767,14 @@ pub fn decaps_internal(dk: []Secret<u8>, c: []Secret<u8>, k: usize) Vector<Secre
     );
     return r;
 }
-/// The rank k of ML-KEM-512 (FIPS 203, Table 2).
+/// Module rank `k = 2` for ML-KEM-512 (FIPS 203 Table 2).
 pub const ML_KEM_512: usize = 2;
-/// The rank k of ML-KEM-768.
+/// Module rank `k = 3` for ML-KEM-768 (FIPS 203 Table 2).
 pub const ML_KEM_768: usize = 3;
-/// The rank k of ML-KEM-1024.
+/// Module rank `k = 4` for ML-KEM-1024 (FIPS 203 Table 2).
 pub const ML_KEM_1024: usize = 4;
 
-/// The length in bytes of an encapsulation key of rank `k` (FIPS 203, Table 3).
+/// Return the encapsulation key byte length for rank `k` (`800`, `1184`, or `1568`; FIPS 203 Table 3).
 pub const fn ek_len(k: usize) usize
     requires 2 <= k && k <= 4
     ensures |n| n as int == 384 * k as int + 32
@@ -7188,7 +6782,7 @@ pub const fn ek_len(k: usize) usize
     return 384 * k + 32;
 }
 
-/// The length in bytes of a decapsulation key of rank `k`.
+/// Return the decapsulation key byte length for rank `k` (`1632`, `2400`, or `3168`; FIPS 203 Table 3).
 pub const fn dk_len(k: usize) usize
     requires 2 <= k && k <= 4
     ensures |n| n as int == 768 * k as int + 96
@@ -7196,7 +6790,7 @@ pub const fn dk_len(k: usize) usize
     return 768 * k + 96;
 }
 
-/// The length in bytes of a ciphertext of rank `k`.
+/// Return the ciphertext byte length for rank `k` (`768`, `1088`, or `1568`; FIPS 203 Table 3).
 pub const fn ct_len(k: usize) usize
     requires 2 <= k && k <= 4
     ensures |n| n as int == ct_len_of(k as int)
@@ -7205,12 +6799,11 @@ pub const fn ct_len(k: usize) usize
     return 32 * du_for(k) * k + 32 * dv_for(k);
 }
 
-/// The modulus check of FIPS 203, 7.2: ByteEncode_12(ByteDecode_12(ek[0 : 384 k])) is ek[0 : 384 k].
+/// Specify the FIPS 203 Section 7.2 encapsulation-key modulus check (`ByteEncode_12(ByteDecode_12(ek)) == ek`).
 pub spec fn ek_ok(ek: Seq<Secret<u8>>, k: int) bool {
     return same_upto(enc_vec(zeros8(384 * k), 0, t_ek(ek, k), k, 0), part(ek, 0, 384 * k), 384 * k);
 }
 
-// The modulus check of `ek`, in time independent of its bytes.
 @constant_time
 fn modulus_check(ek: []Secret<u8>, k: usize) Secret<bool>
     requires 2 <= k && k <= 4 && ek.len() as int == 384 * k as int + 32
@@ -7224,12 +6817,11 @@ fn modulus_check(ek: []Secret<u8>, k: usize) Secret<bool>
     return ct_same(&e, &p);
 }
 
-/// The hash check of FIPS 203, 7.3: H(dk[384 k : 768 k + 32]) is dk[768 k + 32 : 768 k + 64].
+/// Specify the FIPS 203 Section 7.3 decapsulation-key hash check (`H(ek) == dk[768k + 32 .. 768k + 64]`).
 pub spec fn dk_ok(dk: Seq<Secret<u8>>, k: int) bool {
     return same_upto(out_seq(part(dk, 384 * k, 384 * k + 32), 136, 6, 0, 32), part(dk, 768 * k + 32, 32), 32);
 }
 
-// The hash check of `dk`, in time independent of its bytes.
 @constant_time
 fn hash_check(dk: []Secret<u8>, k: usize) Secret<bool>
     requires 2 <= k && k <= 4 && dk.len() as int == 768 * k as int + 96
@@ -7250,7 +6842,6 @@ fn hash_check(dk: []Secret<u8>, k: usize) Secret<bool>
     return r;
 }
 
-// Fills `v` with bytes of the system's entropy, as secrets; false when the source fails.
 fn random_into(v: []mut Secret<u8>) bool
     requires v.len() <= 64
     ensures v.len() == old(v.len())
@@ -7267,10 +6858,10 @@ fn random_into(v: []mut Secret<u8>) bool
     return true;
 }
 
-/// ML-KEM.KeyGen (FIPS 203, Algorithm 19) of rank `k`: the encapsulation key into `ek` and the
-/// decapsulation key into `dk`, from 64 bytes of the system's entropy (`keygen_internal` of them). False
-/// when `k` is no rank, a buffer has the wrong length (`ek_len`, `dk_len`), the entropy source fails, or
-/// SampleNTT reaches its iteration bound; `ek` and `dk` then hold no key.
+/// Generate an ML-KEM keypair of rank `k` into `ek` and `dk` from 64 bytes of OS entropy (FIPS 203 Algorithm 19).
+///
+/// Errors: returns `false` if `k` is invalid, buffer lengths do not match [`ek_len`]/[`dk_len`], OS
+/// entropy fails, or `SampleNTT` hits [`SAMPLE_ITERATIONS`].
 pub fn keygen(k: usize, ek: []mut Secret<u8>, dk: []mut Secret<u8>) bool
     ensures ek.len() == old(ek.len()) && dk.len() == old(dk.len())
 {
@@ -7286,10 +6877,10 @@ pub fn keygen(k: usize, ek: []mut Secret<u8>, dk: []mut Secret<u8>) bool
     return keygen_internal(&d, &z, k, ek, dk);
 }
 
-/// ML-KEM.Encaps (FIPS 203, Algorithm 20) of rank `k`: the ciphertext into `c` and the shared key into
-/// `key`, from 32 bytes of the system's entropy (`encaps_internal` of them). False when `k` is no rank, a
-/// buffer has the wrong length (`ek_len`, `ct_len`, 32), `ek` fails the modulus check (`ek_ok`), the
-/// entropy source fails, or SampleNTT reaches its iteration bound; `c` and `key` then hold no result.
+/// Validate `ek` and encapsulate a 32-byte shared secret `key` and ciphertext `c` (FIPS 203 Algorithm 20).
+///
+/// Errors: returns `false` if `k` is invalid, lengths mismatch [`ek_len`]/[`ct_len`]/`32`, `ek` fails
+/// [`ek_ok`], OS entropy fails, or `SampleNTT` hits [`SAMPLE_ITERATIONS`].
 pub fn encaps(ek: []Secret<u8>, k: usize, c: []mut Secret<u8>, key: []mut Secret<u8>) bool
     ensures |ok| c.len() == old(c.len()) && key.len() == old(key.len())
     ensures |ok| ok ==> 2 <= k && k <= 4 && ek.len() as int == 384 * k as int + 32 && ek_ok(ek.view(), k as int)
@@ -7307,9 +6898,10 @@ pub fn encaps(ek: []Secret<u8>, k: usize, c: []mut Secret<u8>, key: []mut Secret
     return encaps_internal(ek, &m, k, c, key);
 }
 
-/// ML-KEM.Decaps (FIPS 203, Algorithm 21) of rank `k`: the shared key of `c` into `key`
-/// (`decaps_internal`). False, with `key` unchanged, when `k` is no rank, a buffer has the wrong length
-/// (`dk_len`, `ct_len`, 32), or `dk` fails the hash check (`dk_ok`).
+/// Validate `dk` and decapsulate ciphertext `c` into 32-byte shared secret `key` (FIPS 203 Algorithm 21).
+///
+/// Errors: returns `false` leaving `key` unchanged if `k` is invalid, lengths mismatch [`dk_len`]/[`ct_len`]/`32`,
+/// or `dk` fails [`dk_ok`]; malformed ciphertexts trigger constant-time implicit rejection.
 pub fn decaps(dk: []Secret<u8>, c: []Secret<u8>, k: usize, key: []mut Secret<u8>) bool
     ensures |ok| key.len() == old(key.len()) && (!ok ==> key.view() == old(key.view()))
     ensures |ok| ok == (2 <= k && k <= 4 && dk.len() as int == 768 * k as int + 96 && c.len() as int == ct_len_of(

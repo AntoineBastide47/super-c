@@ -1,14 +1,15 @@
-// The CPU features of the machine the program runs on, detected once (ffi/sc_cpu.spc): CPUID and XGETBV on
-// x86_64, `sysctlbyname` on macOS and iOS (aarch64, and x86_64's AVX-512 state), `getauxval` on Linux
-// and Android, `IsProcessorFeaturePresent` on Windows aarch64, none on wasm32 (an engine rejects a
-// module whose features it lacks). `dispatch` chooses a function once by them. A feature the build enables is present
-// by definition. Detection selects code only: no language result depends on it.
+// Runtime CPU feature detection and cached one-time function dispatch.
+// Queries CPUID/XGETBV (x86_64), sysctlbyname (macOS/iOS), getauxval (Linux/Android),
+// IsProcessorFeaturePresent (Windows aarch64), or build flags (wasm32). Compile-time enabled
+// features are present by definition; detection selects code paths only.
 import atomic;
 import std::cpu;
 import sc_cpu;
 import string;
 
-/// The features of this machine: the detected ones and the build's.
+/// Return the union of runtime-detected and compile-time enabled CPU features.
+///
+/// Note: caches the first OS query in a process-wide atomic word.
 @always_inline
 pub fn features() cpu::CpuFeatures {
     return cpu::CpuFeatures {
@@ -16,24 +17,25 @@ pub fn features() cpu::CpuFeatures {
     };
 }
 
-/// The features the OS reports, without the build's: a new query on each call (`features` keeps the
-/// first answer).
+/// Query the operating system for currently available CPU features without build flags.
+///
+/// Note: executes a fresh OS query on every call; use [`features`] for the cached union.
 pub fn detected() cpu::CpuFeatures {
     let mut w: [u64; 2] = [0, 0];
     unsafe sc_cpu::sc_cpu_detected_words(&mut w[0]);
     return cpu::CpuFeatures { bits: w };
 }
 
-/// The features the build enables (`TARGET_FEATURES`): the platform's baseline, `target-features`,
-/// `--target-feature`, and what they imply. Every machine that runs the program has them.
+/// Return the CPU features enabled at compile time via target baseline and flags.
 pub const fn static_features() cpu::CpuFeatures {
     let mut w: [u64; 2] = [0, 0];
     unsafe sc_cpu::sc_cpu_static_words(&mut w[0]);
     return cpu::CpuFeatures { bits: w };
 }
 
-/// Whether this machine has feature `f`. Compile-time enabled features fold to `true` with no load;
-/// otherwise reads the cached feature word in a single acquire load.
+/// Return `true` if the host supports CPU feature `f`.
+///
+/// Complexity: O(1); compile-time enabled features fold to `true`, others issue one acquire load.
 @always_inline
 pub fn has(f: cpu::Feature) bool {
     let i = f as u64;
@@ -46,15 +48,15 @@ pub fn has(f: cpu::Feature) bool {
     return (sc_cpu::sc_cpu_word() >> i & 1) != 0;
 }
 
-/// Whether this machine has feature `f` and the operating system lets this process use it, asking for the
-/// register state it needs where the system wants that asked: Linux's AMX tile data
-/// (`arch_prctl(ARCH_REQ_XCOMP_PERM)`, once per process; the state then enlarges each signal frame). Any
-/// other feature: `has(f)`.
+/// Return `true` if the host supports `f` and the OS permits this process to use it.
+///
+/// Note: requests extended register state where required (such as Linux AMX tile permission via
+/// `arch_prctl`, which enlarges signal frames once granted); falls back to [`has`] otherwise.
 pub fn request(f: cpu::Feature) bool {
     return sc_cpu::sc_cpu_request(f as i32) != 0;
 }
 
-/// Whether this machine has every feature of x86-64 level `l`.
+/// Return `true` if the host supports every feature in x86-64 microarchitecture level `l`.
 @always_inline
 pub fn has_level(l: cpu::Level) bool {
     let fs = l.features();
@@ -68,34 +70,33 @@ pub fn has_level(l: cpu::Level) bool {
     return (sc_cpu::sc_cpu_word() & mask) == mask;
 }
 
-/// The cached choice of one dispatching entry point (`dispatch`): the chosen function's address, 0 until
-/// the first call. One object serves one entry point and its one table: a second table read through it
-/// gets the first table's choice. The slot is its only field: a `*mut Dispatch` addresses it.
+/// Cached function-pointer slot for one [`dispatch`] entry point.
+///
+/// Note: dedicate one `Dispatch` instance per dispatch table; reusing it across distinct tables
+/// returns the first table's cached pointer.
 pub struct Dispatch {
     slot: usize,
 }
 
 extend Dispatch {
+    /// Return an uninitialized dispatch slot (`0` until first resolution).
     pub const fn new() Dispatch {
         return Dispatch { slot: 0 };
     }
 }
 
-/// The first function of `table` whose feature this machine has (`has`), in table order, else
-/// `fallback`, chosen once per `d`: the first call reads the machine's features and publishes the
-/// choice with a release store; every later call is one acquire load, which the optimizing inliner
-/// splices into the caller. Two first callers store the same address. `unsafe`: the table's functions
-/// may need features the caller lacks (`@target_feature`), which only the check here makes valid to
-/// call, so each row's feature must imply every feature its function needs (key a level's function
-/// with a feature only that level's machines have, or check `has_level` first); `d` serves this table
-/// alone.
+/// Select and cache the first function in `table` whose feature is present, or `fallback`.
+///
+/// Safety: `d` must be a valid pointer dedicated exclusively to this `table`, and every entry's
+/// `cpu::Feature` must imply all `@target_feature` requirements of its paired function.
+/// Complexity: O(1) acquire load after the first call; first call scans `table` and publishes
+/// with a release store.
 pub unsafe fn dispatch<F: FnPtr, const K: usize>(d: *mut Dispatch, table: [(cpu::Feature, F); K], fallback: F) F {
     let s = atomic::load_usize(d as *mut usize, 1);
     if s != 0 {
         return s as F;
     }
-    // A copy the first call reads: the argument's address never escapes, so the steady state does not
-    // write it.
+    // Local copy prevents the argument address from escaping on the fast path.
     let rows = table;
     return dispatch_first(
         d,
@@ -105,10 +106,11 @@ pub unsafe fn dispatch<F: FnPtr, const K: usize>(d: *mut Dispatch, table: [(cpu:
     ) as F;
 }
 
-/// The first call of `dispatch` on `d` over the `k` rows of its table at `rows`, each a feature and a
-/// function pointer laid out as `(cpu::Feature, usize)` (one layout: a function pointer has the size and
-/// alignment of a `usize`): the chosen address, published. The address is copied out as bytes (a function
-/// pointer is no `usize` object). Call `dispatch` instead.
+/// Slow-path resolver for [`dispatch`]: scan `k` `(feature, fn_ptr)` rows and publish to `d`.
+///
+/// Safety: `d` must point to a valid [`Dispatch`], `rows` must point to `k` initialized
+/// `(cpu::Feature, usize)` entries whose function addresses match each feature's requirements,
+/// and `fallback` must be a valid function pointer address. Call [`dispatch`] instead.
 @noinline
 pub unsafe fn dispatch_first(d: *mut Dispatch, rows: *const (cpu::Feature, usize), k: usize, fallback: usize) usize {
     let fs = features();
@@ -116,6 +118,7 @@ pub unsafe fn dispatch_first(d: *mut Dispatch, rows: *const (cpu::Feature, usize
     for i in 0..k {
         let r = rows + i;
         if fs.has((*r).0) {
+            // Byte copy avoids treating a function pointer slot as a plain usize object.
             string::memcpy(&mut f, &(*r).1, sizeof(usize));
             break;
         }

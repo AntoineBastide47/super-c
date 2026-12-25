@@ -1,18 +1,7 @@
-// The Microsoft x64 calling convention, as mingw-w64 gcc applies it: each argument takes one 8-byte
-// position; the first four go in rcx, rdx, r8, r9, or xmm0..xmm3 for a float, by position; the rest go
-// on the stack past the callee's 32-byte home area. An aggregate of 1, 2, 4 or 8 bytes passes as an
-// integer of its size; any other aggregate, an i128 and a vector past 8 bytes pass as a pointer to a
-// copy the caller makes. A variadic float goes in both its vector and its integer register. A result of
-// 1, 2, 4 or 8 bytes returns in rax, a float and an i128 in xmm0; any other result goes through memory
-// whose address the caller passes as the first argument and the callee returns in rax. std's `i128` and
-// `u128` pass as an i128 (`abi::int128`), their copy aligned to 16 bytes (`x64gen::Gen::by_address`); C
-// holds every vector in a struct (`mangle::vec_def`), so vectors follow the aggregate rules (the
-// runtime's own `__int128` calls are `x64gen::rt_call128_win`'s).
-//
-// Super-C's own convention (`sc`), for a call of a function no C code reaches by name, differs in one
-// rule: any aggregate of 1 to 16 bytes passes in 1 or 2 integer registers, by position, when enough
-// remain, and returns in rax (and rdx for 9 to 16 bytes), as System V passes it. `thunks` gives C a
-// Microsoft x64 entry to each such function whose address the program takes.
+// Microsoft x64 calling-convention classifier (mingw-w64 ABI) and cross-target C-ABI thunk
+// generator. Maps LIR signatures into `CallLayout`, with Super-C internal extensions `sc` (1–16B
+// aggregates in 1–2 GP regs) and `sc_wide` (17–32B aggregates in `rax/rdx/rcx/r8` or arg regs).
+// `thunks` rewrites address-taken internal functions to local per-object C-ABI wrapper thunks.
 import lir::ir as *;
 import codegen::abi as *;
 import codegen::place as pl;
@@ -21,47 +10,38 @@ import target::sysv as sv;
 import target::wasmabi as wa;
 import ast::ast as ast;
 
-/// Target ABI selectors for `thunks` and `needs_thunks`.
 pub(package) const THUNK_WIN64: u8 = 0;
 pub(package) const THUNK_SYSV: u8 = 1;
 pub(package) const THUNK_AAPCS64: u8 = 2;
 pub(package) const THUNK_APPLE_AAPCS64: u8 = 3;
 pub(package) const THUNK_WASM: u8 = 4;
 
-/// Integer argument register of position `k` (0 to 3): rcx, rdx, r8, r9.
+/// Return the x86-64 machine register number for Win64 GP argument slot `k` (`0..3`: rcx, rdx, r8, r9).
 pub(package) const fn gp_arg(k: u32) u8 {
     return (0x09080201u32 >> 8 * k & 0xFF) as u8;
 }
 
-// Integer result register `k` (0 to 3): rax, rdx, rcx, r8.
 const fn gp_ret(k: u32) u8 {
     return (0x08010200u32 >> 8 * k & 0xFF) as u8;
 }
 
-// Whether `n` bytes pass in one integer register under Microsoft x64.
 const fn reg_size(n: u32) bool {
     return n == 1 || n == 2 || n == 4 || n == 8;
 }
 
-// Whether an aggregate of `n` bytes (3, 5, 6, 7) passes in one integer register under Super-C's own
-// convention where Microsoft x64 passes it by reference / sret.
 const fn odd_reg_size(n: u32) bool {
     return n > 0 && n <= 8 && !reg_size(n);
 }
 
-// Whether an aggregate of `n` bytes passes in two integer registers under Super-C's own convention.
 const fn pair_size(n: u32) bool {
     return n > 8 && n <= 16;
 }
 
-// Whether an aggregate of `n` bytes passes in 1 or 2 integer registers under Super-C's own convention
-// where Microsoft x64 passes a pointer to a copy or returns via sret.
 const fn sc_small_size(n: u32) bool {
     return n > 0 && n <= 16 && !reg_size(n);
 }
 
-/// Whether signature `sig` of body `b` passes or returns a 1 to 16 byte aggregate in registers under
-/// Super-C's own convention where Microsoft x64 passes a pointer to a copy or returns via sret.
+/// Return true when `sig` passes or returns a non-power-of-two or 9–16 byte aggregate that `sc` keeps in GP registers instead of Win64 by-ref/sret.
 pub(package) const fn pairs_in(b: &Body, sig: u32) bool {
     if (b.pool[sig as usize + 1] & SIG_VARIADIC) != 0 {
         return false;
@@ -76,8 +56,7 @@ pub(package) const fn pairs_in(b: &Body, sig: u32) bool {
     return false;
 }
 
-/// Whether signature `sig` of body `b` returns a 17 to 32 byte aggregate in registers under Super-C's own
-/// convention (`sc_wide`) where Microsoft x64 returns it through memory (`rcx`).
+/// Return true when `sc_wide` returns `sig`'s 17–32 byte aggregate in registers instead of Win64 `rcx` sret.
 pub(package) const fn wide_ret(b: &Body, sig: u32) bool {
     if (b.pool[sig as usize + 1] & SIG_VARIADIC) != 0 {
         return false;
@@ -90,8 +69,7 @@ pub(package) const fn wide_ret(b: &Body, sig: u32) bool {
     return n > 16 && n <= 32;
 }
 
-/// Whether signature `sig` of body `b` passes a 17 to 32 byte aggregate argument in registers under Super-C's
-/// own convention (`sc_wide`) where Microsoft x64 passes it by reference.
+/// Return true when `sc_wide` passes any 17–32 byte aggregate parameter of `sig` in GP registers instead of Win64 by-ref.
 pub(package) const fn wide_arg(b: &Body, sig: u32) bool {
     if (b.pool[sig as usize + 1] & SIG_VARIADIC) != 0 {
         return false;
@@ -128,20 +106,16 @@ pub(package) const fn wide_arg(b: &Body, sig: u32) bool {
     return false;
 }
 
-/// The layout of signature `sig` of body `b` (`ptr`-byte pointers), by Super-C's own convention when `sc`
-/// (and returning 17 to 32 byte aggregates in `rax/rdx/rcx/r8` when `sc_wide`).
-/// C passes every vector as a struct, so the package's `vec_regs` changes nothing.
+/// Classify `sig` of `b` into `out` under Microsoft x64 (or Super-C's `sc` / `sc_wide` extensions on non-variadic calls). Reserves the 32-byte callee home area in `out.stack_bytes`.
 pub(package) fn classify(b: &Body, sig: u32, ptr: u32, sc: bool, sc_wide: bool, out: &mut CallLayout) {
     out.locs.truncate(0);
     out.parts.truncate(0);
     let np = b.pool[sig as usize];
-    // An aggregate passes by its size alone: its leaves never matter.
     out.unknown = false;
     let fixed = b.pool[sig as usize + 1];
     let nfixed = nfixed(fixed, np);
     let two = sc && (fixed & SIG_VARIADIC) == 0;
     let wide = sc_wide && (fixed & SIG_VARIADIC) == 0;
-    // The position of the next argument.
     let mut at: u32 = 0;
     let rt = b.pool[sig as usize + 2];
     let mut r = none();
@@ -158,18 +132,15 @@ pub(package) fn classify(b: &Body, sig: u32, ptr: u32, sc: bool, sc_wide: bool, 
             r.n = 1;
             out.parts.push(Part { reg: 0, v: false, size: n as u8, off: 0 });
         } else if two && (rt & AGG) != 0 && odd_reg_size(n) {
-            // rax, exact non-power-of-two width (3, 5, 6, 7 bytes).
             r.kind = L_REG;
             r.n = 1;
             out.parts.push(Part { reg: 0, v: false, size: n as u8, off: 0 });
         } else if two && (rt & AGG) != 0 && pair_size(n) {
-            // rax, then rdx.
             r.kind = L_REG;
             r.n = 2;
             out.parts.push(Part { reg: 0, v: false, size: 8, off: 0 });
             out.parts.push(Part { reg: 2, v: false, size: (n - 8) as u8, off: 8 });
         } else if wide && (rt & AGG) != 0 && n > 16 && n <= 32 {
-            // rax, rdx, rcx, r8.
             let nr = (n + 7) / 8;
             r.kind = L_REG;
             r.n = nr as u8;
@@ -182,7 +153,7 @@ pub(package) fn classify(b: &Body, sig: u32, ptr: u32, sc: bool, sc_wide: bool, 
                 out.parts.push(Part { reg: gp_ret(k), v: false, size: s as u8, off: 8 * k });
             }
         } else if (rt & AGG) == 0 && t == T_I128 || (rt & AGG) != 0 && int128(b, (rt & ~AGG) as usize) {
-            // C's 128-bit integer returns in xmm0.
+            // mingw-w64 returns `__int128` in `xmm0`.
             r.kind = L_REG;
             r.n = 1;
             out.parts.push(Part { reg: 0, v: true, size: 16, off: 0 });
@@ -201,7 +172,6 @@ pub(package) fn classify(b: &Body, sig: u32, ptr: u32, sc: bool, sc_wide: bool, 
         let agg = (pt & AGG) != 0;
         let mut loc = none();
         loc.p0 = out.parts.len() as u32;
-        // By value in an integer register's width, a float, or by reference.
         let byref = if agg {
             !reg_size(n)
         } else {
@@ -264,7 +234,7 @@ pub(package) fn classify(b: &Body, sig: u32, ptr: u32, sc: bool, sc_wide: bool, 
                     },
                 );
                 if flt && k >= nfixed {
-                    // A variadic float also in its integer register, which `va_arg` reads.
+                    // Win64 variadic floats travel in both their XMM slot and the matching GP register.
                     loc.n = 2;
                     out.parts.push(Part { reg: gp_arg(at), v: false, size: n as u8, off: 0 });
                 }
@@ -283,7 +253,6 @@ pub(package) fn classify(b: &Body, sig: u32, ptr: u32, sc: bool, sc_wide: bool, 
     if nfixed == np {
         out.named_bytes = 8 * at;
     }
-    // Every call reserves the callee's home area.
     let stack = if at > 4 {
         32 + 8 * (at - 4)
     } else {
@@ -293,7 +262,6 @@ pub(package) fn classify(b: &Body, sig: u32, ptr: u32, sc: bool, sc_wide: bool, 
     out.ret = r;
 }
 
-// A copy of signature `sig` of body `src` in body `dst`'s pool, with its layouts: its index there.
 fn copy_sig(src: &Body, sig: u32, dst: &mut Body) u32 {
     let np = src.pool[sig as usize];
     let mut ts = Vector::<u32>::with_capacity(np as usize + 1);
@@ -315,8 +283,7 @@ fn copy_sig(src: &Body, sig: u32, dst: &mut Body) u32 {
     return dst.signature(ts[1..ts.len()], fixed & ~SIG_FLAGS, (fixed & SIG_VARIADIC) != 0, ts[0]);
 }
 
-/// Whether package `p` takes the address of any function that needs a C-ABI thunk for target ABI `kind`
-/// (`THUNK_*`).
+/// Return true when `p` takes the address of any internal-ABI function needing a C-ABI thunk under `kind` (`THUNK_*`).
 pub(package) fn needs_thunks(p: &Package, kind: u8) bool {
     let nb = p.held_bodies();
     let nd = if p.held.data == NONE {
@@ -343,12 +310,7 @@ pub(package) fn needs_thunks(p: &Package, kind: u8) bool {
     return false;
 }
 
-/// C-ABI entries to the functions of package `p` whose address its bodies and data take and that take
-/// Super-C's own convention for target ABI `kind` (`THUNK_*`), which C does not know: each such address is
-/// the address of a local thunk of the object that takes it (its unit's own symbols or the rest, `Sym.own`),
-/// which passes its arguments on to the function (a call through the address may reach C code too, so it
-/// takes C's convention). Held bodies and data are a cached unit's, whose object has its own thunks. False,
-/// with the reason in `err`, when the package records no signature of such a function.
+/// Generate local per-object C-ABI thunks for address-taken internal-ABI functions in `p` under `kind` (`THUNK_*`), rewriting `O_SYMADDR` and data relocs to them. Return false with `err` set if a required signature is missing or a thunk name collides.
 pub(package) fn thunks(p: &mut Package, kind: u8, err: &mut String) bool {
     let nb = p.held_bodies();
     let nd = if p.held.data == NONE {
@@ -356,8 +318,6 @@ pub(package) fn thunks(p: &mut Package, kind: u8, err: &mut String) bool {
     } else {
         p.held.data as usize
     };
-    // Each body's and data definition's object: 2 × its unit, + 1 when not of the unit's own symbols
-    // (`driver::emit::native_plan`'s parts); NONE for no unit.
     let mut bpart = Vector::<u32>::with_capacity(p.bodies.len());
     for _ in 0..p.bodies.len() {
         bpart.push(NONE);
@@ -371,6 +331,7 @@ pub(package) fn thunks(p: &mut Package, kind: u8, err: &mut String) bool {
         if y.def == NONE || y.unit == NONE {
             continue;
         }
+        // Object piece ID matches `driver::emit::native_plan`: `2 * unit` for own symbols, `+ 1` for non-own.
         let part = 2 * y.unit + (!y.own) as u32;
         if y.kind == SK_FUNC {
             bpart[y.def as usize] = part;
@@ -378,7 +339,6 @@ pub(package) fn thunks(p: &mut Package, kind: u8, err: &mut String) bool {
             dpart[y.def as usize] = part;
         }
     }
-    // Per object << 32 | function, its thunk.
     let mut made = Map::<u64, u32>::new();
     for k in 0..nb {
         for i in 0..p.bodies[k].insts.len() {
@@ -416,8 +376,6 @@ pub(package) fn thunks(p: &mut Package, kind: u8, err: &mut String) bool {
     return true;
 }
 
-// Whether package symbol `s` is a function of Super-C's own convention whose signature C passes otherwise
-// under target ABI `kind`.
 fn needs_thunk(p: &Package, s: u32, kind: u8) bool {
     if !pl::sc_conv(p, s) {
         return false;
@@ -446,7 +404,6 @@ fn needs_thunk(p: &Package, s: u32, kind: u8) bool {
     return wide && a64::sc_differs(b, sig, p.ptr_bytes, kind == THUNK_APPLE_AAPCS64, p.vec_regs);
 }
 
-// Body `k` of `p`'s bodies, then of its `decls`.
 const fn body_at<'a>(p: &'a Package, k: u32) &'a Body {
     if k >= p.bodies.len() as u32 {
         return &p.decls[(k - p.bodies.len() as u32) as usize];
@@ -454,8 +411,6 @@ const fn body_at<'a>(p: &'a Package, k: u32) &'a Body {
     return &p.bodies[k as usize];
 }
 
-// The body that holds the signature of function symbol `s` of `p` (its definition, else `decls[sig]` as
-// `bodies.len() + sig`) and that signature; NONE when neither.
 const fn sig_of(p: &Package, s: u32) (u32, u32) {
     let y = p.syms[s as usize];
     if y.def != NONE {
@@ -467,8 +422,6 @@ const fn sig_of(p: &Package, s: u32) (u32, u32) {
     return (NONE, NONE);
 }
 
-// The thunk of object `o` to function `s` (`thunks`), made when new (`made`); NONE, with the reason in
-// `err`, when `p` records no signature of `s`.
 fn thunk(p: &mut Package, s: u32, o: u32, kind: u8, made: &mut Map<u64, u32>, err: &mut String) u32 {
     let key = o as u64 << 32 | s as u64;
     if let Some(th) = made.get(&key) {
@@ -481,7 +434,6 @@ fn thunk(p: &mut Package, s: u32, o: u32, kind: u8, made: &mut Map<u64, u32>, er
     }
     let mut b = Body::new();
     let ns = copy_sig(body_at(p, sb), sig, &mut b);
-    // The parameters: an aggregate's address, and the result's last when it is an aggregate.
     let np = b.pool[ns as usize];
     let rt = b.pool[ns as usize + 2];
     let mut types = Vector::<u8>::new();
@@ -514,7 +466,6 @@ fn thunk(p: &mut Package, s: u32, o: u32, kind: u8, made: &mut Map<u64, u32>, er
     let v = b.emit(Inst { op: O_CALL, ty: rty, aux: types.len() as u16, a: fs, b: ns, c: al }, 0);
     let _ = b.emit(Inst { op: O_RET, ty: T_NONE, aux: 0, a: ast::pick(rty == T_NONE, VNONE, v), b: VNONE, c: VNONE }, 0);
     b.sig = ns;
-    // An object's number tells its thunks apart (a package of no unit has one each).
     let suf = ast::pick(kind == THUNK_WIN64, ".msabi", ".cabi");
     let mut name = format("{}{}", p.spell(p.syms[s as usize].name), suf);
     if o != NONE {
@@ -530,7 +481,7 @@ fn thunk(p: &mut Package, s: u32, o: u32, kind: u8, made: &mut Map<u64, u32>, er
         y.unit = o / 2;
         y.own = o % 2 == 0;
     }
-    // C's convention (`x64gen::Gen::sc_conv`).
+    // Setting `used` forces the thunk itself to compile with C ABI (`place::sc_conv`).
     y.used = true;
     made.insert(key, th);
     return th;

@@ -1,8 +1,7 @@
-// Core IR: the typed, control-flow, non-SSA executable form every body lowers
-// to. One CoreBody per function, method, closure, or constant initializer. Storage is dense
-// append-only vectors of u32-indexed records -- no per-node heap allocation, no pointers into other
-// stages. Types are the owning module's TypeIds; syntax is referenced only through spans and the
-// optional origin NodeId kept for diagnostic compatibility.
+// Core IR data model: typed, CFG-based, non-SSA executable form for every lowered body.
+// One `CoreBody` per function, method, closure, or constant initializer; all tables are dense
+// `u32`-indexed vectors inside a contract-verified `CoreArena` with no pointers into other stages.
+// Types are the owning module's `TypeId`s; syntax survives only as spans and diagnostic `NodeId`s.
 import ast::ast as *;
 import lexer::token as tok;
 import lexer::token_type as tt;
@@ -17,44 +16,39 @@ pub(package) type ProjId = u32;
 pub(package) type ConstId = u32;
 pub(package) const IR_NONE: u32 = 0xFFFFFFFF;
 
-/// Local storage classes (LocalDecl.storage).
+/// Local storage classes (`LocalDecl.storage`).
 pub(package) const LS_ARG: u8 = 0;
 pub(package) const LS_RET: u8 = 1;
 pub(package) const LS_USER: u8 = 2;
 pub(package) const LS_TEMP: u8 = 3;
-pub(package) const LS_STATIC_REF: u8 = 4; // a reference to an item (global/static); base of item places
-/// An inlined callee's declared local (its arg or user binding, decl cleared by the splice):
-/// drop elaboration schedules its storage-death drops exactly as the callee's own would have.
-pub(package) const LS_INL: u8 = 5;
+pub(package) const LS_STATIC_REF: u8 = 4; /// static/global item reference; base of item places
+pub(package) const LS_INL: u8 = 5; /// inlined callee binding (`decl` cleared); drops as a user local
 
-/// The declaration a user local binds (`LocalDecl.dkind`): what the emitter reads of it after
-/// the body syntax is released.
+/// Source declaration kind preserved after body AST release (`LocalDecl.dkind`).
 pub(package) const LK_NONE: u8 = 0;
 pub(package) const LK_LET: u8 = 1;
-pub(package) const LK_FOR: u8 = 3; // `for` / `inline for` binding
+pub(package) const LK_FOR: u8 = 3; /// `for` or `inline for` binding
 pub(package) const LK_PATTERN: u8 = 4;
-pub(package) const LK_GHOST: u8 = 5; // a `ghost let` binding: only ghost code writes it
+pub(package) const LK_GHOST: u8 = 5; /// `ghost let` binding; never written or dropped at runtime
 
-// The `@derive(Copy)` tags of this file restate the derivation for the bootstrap compiler, which checks a
-// `Copy` bound against written conformances only.
-/// One local slot: argument, return slot, user variable, or compiler temporary.
+// Explicit `@derive(Copy)` tags in this file are required by the bootstrap compiler, which checks
+// `Copy` bounds against written conformances only.
+/// One local slot: argument, return slot (`0..returns`), user variable, or compiler temporary.
+/// `name_off`/`name_len` pack the binding name relative to `span.start` (`0/0` for temps).
 @derive(Copy)
 pub(package) struct LocalDecl {
     pub(package) ty: TypeId,
     pub(package) storage: u8,
     pub(package) is_mutable: bool,
-    pub(package) dkind: u8, // an LK_* kind
+    pub(package) dkind: u8,
     pub(package) span: tok::Span,
-    pub(package) decl: NodeId, // binding decl node for user locals (diagnostic compatibility); NODE_NONE else
-    // The binding's name text as (offset from `span.start`, length); 0/0 for a temporary. Packed
-    // so the record stays at 32 bytes (the analyses copy it by value).
+    pub(package) decl: NodeId,
     pub(package) name_off: u16,
     pub(package) name_len: u16,
-    pub(package) item: DefId, // LS_STATIC_REF: the item this local names; {0, NODE_NONE} else
+    pub(package) item: DefId,
 }
 
 extend LocalDecl {
-    /// A mutable nameless local of `storage` class with no binding decl and no item.
     pub(package) const fn anon(ty: TypeId, storage: u8, span: tok::Span) LocalDecl {
         return LocalDecl {
             ty: ty,
@@ -69,7 +63,6 @@ extend LocalDecl {
         };
     }
 
-    /// The binding's name text span (empty for a temporary).
     pub(package) const fn name(self: &Self) tok::Span {
         return tok::Span {
             start: self.span.start + self.name_off as u32,
@@ -78,37 +71,33 @@ extend LocalDecl {
     }
 }
 
-/// One inline-assembly statement's text (see IN_ASM): the template and, in `CoreBody.asm_spans`
-/// from `cons`, the output constraints, the input constraints, then the clobbers.
 @derive(Copy)
 pub(package) struct AsmRec {
-    pub(package) template: tok::Span, // empty = none
+    pub(package) template: tok::Span,
     pub(package) cons: u32,
     pub(package) nout: u32,
     pub(package) nin: u32,
     pub(package) nclob: u32,
 }
 
-/// Place projections (applied left to right from the base local).
+/// Place projection kinds applied left to right from `Place.base`.
 pub(package) const PJ_DEREF: u8 = 0;
-pub(package) const PJ_FIELD: u8 = 1; // sub = field decl NodeId (data then IR_NONE or the index); positional: data = index
-pub(package) const PJ_INDEX_CONST: u8 = 2; // data = constant index
-pub(package) const PJ_UNION_FIELD: u32 = 0xFFFFFFFE; // PJ_FIELD data marker: union member (fields alias)
-pub(package) const PJ_INDEX_OP: u8 = 3; // data = OperandId of the dynamic index
-pub(package) const PJ_DOWNCAST: u8 = 4; // data = variant index, sub = variant decl NodeId
+pub(package) const PJ_FIELD: u8 = 1; /// named: `sub = field NodeId`; positional: `data = index`
+pub(package) const PJ_INDEX_CONST: u8 = 2; /// `data = constant index`
+pub(package) const PJ_UNION_FIELD: u32 = 0xFFFFFFFE; /// `PJ_FIELD.data` sentinel marking aliasing union members
+pub(package) const PJ_INDEX_OP: u8 = 3; /// `data = OperandId` of dynamic index
+pub(package) const PJ_DOWNCAST: u8 = 4; /// `data = variant index`, `sub = variant NodeId`
 
 @derive(Copy)
 pub(package) struct Projection {
     pub(package) kind: u8,
     pub(package) data: u32,
     pub(package) sub: u32,
-    pub(package) ty: TypeId, // the type AFTER this projection applies
+    pub(package) ty: TypeId, /// type after this projection applies
 }
 
-/// Do field projections `x` and `y` of one struct name different members? Named members compare by
-/// declaration (`data` may or may not carry the index), positional members by index; a named and a
-/// positional projection prove nothing. Union members (`PJ_UNION_FIELD`) share storage: test them
-/// first, as everything below one union member overlaps everything below another.
+/// Return true if field projections `x` and `y` on the same struct prove distinct members.
+/// Callers must check `PJ_UNION_FIELD` first because union members alias storage.
 pub(package) const fn fields_differ(x: &Projection, y: &Projection) bool {
     if x.sub != NODE_NONE || y.sub != NODE_NONE {
         return x.sub != NODE_NONE && y.sub != NODE_NONE && x.sub != y.sub;
@@ -116,8 +105,6 @@ pub(package) const fn fields_differ(x: &Projection, y: &Projection) bool {
     return x.data != IR_NONE && y.data != IR_NONE && x.data != y.data;
 }
 
-/// The `data` of field projection `pj` with a named member's index dropped, so one member has one
-/// identity whichever form names it.
 pub(package) const fn field_data(pj: &Projection) u32 {
     if pj.sub != NODE_NONE && pj.data != PJ_UNION_FIELD {
         return IR_NONE;
@@ -125,19 +112,17 @@ pub(package) const fn field_data(pj: &Projection) u32 {
     return pj.data;
 }
 
-/// A place: base local plus a projection range (into CoreBody.projections).
 @derive(Copy)
 pub(package) struct Place {
     pub(package) base: LocalId,
     pub(package) proj_start: u32,
     pub(package) proj_len: u32,
-    pub(package) ty: TypeId, // the final projected type
+    pub(package) ty: TypeId,
 }
 
-/// Operand kinds.
-pub(package) const OP_COPY: u8 = 0; // data = PlaceId
-pub(package) const OP_MOVE: u8 = 1; // data = PlaceId
-pub(package) const OP_CONST: u8 = 2; // data = ConstId
+pub(package) const OP_COPY: u8 = 0;
+pub(package) const OP_MOVE: u8 = 1;
+pub(package) const OP_CONST: u8 = 2;
 
 @derive(Copy)
 pub(package) struct Operand {
@@ -146,18 +131,16 @@ pub(package) struct Operand {
     pub(package) ty: TypeId,
 }
 
-/// Constant kinds.
-pub(package) const CK_INT: u8 = 0; // val = bits (sign per ty)
-pub(package) const CK_FLOAT: u8 = 1; // raw span keeps the exact literal spelling
-pub(package) const CK_BOOL: u8 = 2; // val = 0/1
-pub(package) const CK_STR: u8 = 3; // raw span = content
-pub(package) const CK_UNIT: u8 = 4; // no value (void/empty)
-pub(package) const CK_ITEM: u8 = 5; // item = resolved fn/const DefId; val = bound generic arguments (targ_val)
-pub(package) const CK_WIDE: u8 = 6; // val = wide-literal record index in the module Ast
-/// A folded `const fn` call's float: val = its IEEE bits (an `f32`'s in the low 32).
-pub(package) const CK_FBITS: u8 = 7;
-/// A folded `const fn` call's `str`: val = start << 32 | length of its bytes in CoreBody.bytes.
-pub(package) const CK_BYTES: u8 = 8;
+/// Constant kinds (`Constant.kind`).
+pub(package) const CK_INT: u8 = 0; /// `val = bits` (signedness from `ty`)
+pub(package) const CK_FLOAT: u8 = 1; /// `span` preserves exact source literal spelling
+pub(package) const CK_BOOL: u8 = 2; /// `val = 0 | 1`
+pub(package) const CK_STR: u8 = 3; /// `span` indexes source literal content
+pub(package) const CK_UNIT: u8 = 4;
+pub(package) const CK_ITEM: u8 = 5; /// `item = DefId`, `val = targ_val(start, len)` into `targ_pool`
+pub(package) const CK_WIDE: u8 = 6; /// `val = wide-literal index` in module `Ast`
+pub(package) const CK_FBITS: u8 = 7; /// folded `const fn` IEEE-754 bits (`f32` in low 32 bits)
+pub(package) const CK_BYTES: u8 = 8; /// folded `const fn` `str`: `val = (start << 32) | len` in `CoreBody.bytes`
 
 @derive(Copy)
 pub(package) struct Constant {
@@ -169,26 +152,19 @@ pub(package) struct Constant {
 }
 static_assert(sizeof(Constant) == 32, "Constant stays 32 bytes: CK_ITEM keeps its generic arguments in val");
 
-/// A CK_ITEM `val`: `len` bound generic arguments from `start` in CoreBody.targ_pool.
 pub(package) const fn targ_val(start: u32, len: u32) i64 {
     return len as i64 << 32 | start as i64;
 }
 
 extend Constant {
-    /// CK_ITEM: the first bound generic argument in CoreBody.targ_pool.
     pub(package) const fn targ_start(self: &Self) u32 {
         return self.val as u32;
     }
 
-    /// CK_ITEM: the number of bound generic arguments.
     pub(package) const fn targ_len(self: &Self) u32 {
         return (self.val >> 32) as u32;
     }
 
-    /// CK_INT: the exact integer behind the spelling in `src`, the source its span indexes: decimal,
-    /// hex, binary, octal, underscores, width suffixes, character literals with escapes, and `null`
-    /// (0). A lowered literal's `val` holds the same value. False past u64::MAX or for a malformed
-    /// character literal.
     pub(package) const fn int_value(self: &Self, src: str, out: &mut i64) bool {
         let sp = self.raw;
         if sp.end <= sp.start || sp.end as usize > src.len() {
@@ -199,8 +175,6 @@ extend Constant {
         let n = s.len();
         let b0 = s.byte_at(0);
         if b0 == 39 {
-            // 'c' with escapes -- but ONLY a real character literal (a synthesized constant may
-            // carry a diagnostic span that happens to start at a label's quote)
             if n < 3 || s.byte_at(n - 1) != 39 {
                 *out = self.val;
                 return true;
@@ -213,7 +187,6 @@ extend Constant {
             return true;
         }
         if !(b0 >= 48 && b0 <= 57) {
-            // `null` and every other non-numeric spelling lower with the value the record carries
             *out = self.val;
             return true;
         }
@@ -247,11 +220,9 @@ extend Constant {
                 d = ch - 48;
             }
             if d < 0 {
-                break; // suffix
+                break;
             }
             if v > (0xFFFFFFFFFFFFFFFFu64 - d as u64) / base {
-                // Past u64::MAX. The checker reports the literal ("integer literal is too large to fit in a
-                // 64-bit integer"), but a constant initializer that holds it still reaches the evaluator.
                 return false;
             }
             v = v * base + d as u64;
@@ -261,8 +232,6 @@ extend Constant {
         if !any {
             return false;
         }
-        // the tail must be a width suffix (identifier characters only): anything else means the
-        // span is a synthesized diagnostic span, not this constant's spelling -- trust `val`
         while i < n {
             let ch2 = s.byte_at(i);
             let idc = ch2 == 95 || ch2 >= 48 && ch2 <= 57 || ch2 >= 97 && ch2 <= 122 || ch2 >= 65 && ch2 <= 90;
@@ -277,66 +246,55 @@ extend Constant {
     }
 }
 
-/// Rvalue kinds.
-pub(package) const RV_USE: u8 = 0; // a = OperandId; b = 1 (shared) or 2 (mutable) for an array's slice view, which borrows the array
-// Borrowck replay tape events (recorded by the Lowerer at the walk's AST sites; consumed by
-// bc_replay): entry = kind << 56 | aux << 32 | node. Synthetic/desugared lowering never records.
+/// Rvalue kinds (`Rvalue.kind`) and borrowck replay tape opcodes (`TP_*`, packed as `(kind << 56) | (aux << 32) | node`).
+pub(package) const RV_USE: u8 = 0; /// `a = OperandId`; `b = 1` (shared) or `2` (mut) for array-to-slice borrow view
 pub(package) const TP_SCOPE_PUSH: u8 = 1;
 pub(package) const TP_SCOPE_POP: u8 = 2;
-pub(package) const TP_NLL: u8 = 3; // node = block, aux = statement index
+pub(package) const TP_NLL: u8 = 3;
 pub(package) const TP_MARK_PUSH: u8 = 4;
 pub(package) const TP_MARK_POP: u8 = 5;
 pub(package) const TP_LET: u8 = 6;
 pub(package) const TP_LET_TUPLE: u8 = 7;
 pub(package) const TP_ASSIGN_PRE: u8 = 8;
 pub(package) const TP_ASSIGN_POST: u8 = 9;
-pub(package) const TP_RET_VAL: u8 = 10; // node = value expr, aux = index
+pub(package) const TP_RET_VAL: u8 = 10;
 pub(package) const TP_RET_POST: u8 = 11;
 pub(package) const TP_CALL_MARK: u8 = 12;
-pub(package) const TP_CALL: u8 = 13; // aux 1 = dyn free receiver
+pub(package) const TP_CALL: u8 = 13;
 pub(package) const TP_REF: u8 = 14;
-pub(package) const TP_CAST_ERASE: u8 = 15; // node = cast expression operand
+pub(package) const TP_CAST_ERASE: u8 = 15;
 pub(package) const TP_SLICE: u8 = 16;
 pub(package) const TP_CLOSURE: u8 = 17;
 pub(package) const TP_FLOW_SAVE: u8 = 19;
 pub(package) const TP_FLOW_ELSE: u8 = 20;
 pub(package) const TP_FLOW_JOIN: u8 = 21;
-pub(package) const TP_LOOP_PUSH: u8 = 22; // aux 1 = for loop
+pub(package) const TP_LOOP_PUSH: u8 = 22;
 pub(package) const TP_LOOP_POP: u8 = 23;
-pub(package) const TP_BODY_START: u8 = 24; // aux 1 = always runs; for-loops also record the binding depth
+pub(package) const TP_BODY_START: u8 = 24;
 pub(package) const TP_BODY_END: u8 = 25;
-pub(package) const TP_MATCH_PRE: u8 = 26; // aux 1 = value position
-pub(package) const TP_ARM: u8 = 27; // node = arm, aux = arm index
+pub(package) const TP_MATCH_PRE: u8 = 26;
+pub(package) const TP_ARM: u8 = 27;
 pub(package) const TP_ARM_END: u8 = 28;
 pub(package) const TP_MATCH_POST: u8 = 29;
-/// An argument a FOLDED call consumed: no IR op survives for the analysis, so the replay marks
-/// the move directly with the const-move category loud (the one flow check a fold erases).
-pub(package) const TP_CONST_MOVE: u8 = 30;
+pub(package) const TP_CONST_MOVE: u8 = 30; /// move consumed by a folded `const fn` call (no IR op survives)
 
-pub(package) const RV_REF: u8 = 1; // &place; a = PlaceId, b = 1 when mutable
-pub(package) const RV_ADDR: u8 = 2; // raw address of place; a = PlaceId, b = 1 when *mut
-pub(package) const RV_UNARY: u8 = 3; // a = OperandId, b = token op
-pub(package) const RV_BINARY: u8 = 4; // a/b = OperandIds, c = token op
-pub(package) const RV_CAST: u8 = 5; // a = OperandId, b = CastKind, target = ty
-pub(package) const RV_AGGREGATE: u8 = 6; // a = operand range start, b = len, c = AggKind, item = decl/variant
-pub(package) const RV_REPEAT: u8 = 7; // a = element OperandId, b = count OperandId
-pub(package) const RV_LEN: u8 = 8; // a = PlaceId
-pub(package) const RV_DISCRIMINANT: u8 = 9; // a = PlaceId
-pub(package) const RV_DYN: u8 = 10; // dynamic-interface construction; a = OperandId, b = alloc TypeId
-pub(package) const RV_CLOSURE: u8 = 11; // a = capture operand range start, b = len, item = closure body owner
-pub(package) const RV_INTRINSIC: u8 = 12; // a = operand range start, b = len (IN_SIZEOF/IN_ALIGNOF: the measured TypeId), c = IntrinsicKind
-/// Structural view slicing `base[lo..hi]`: a = the container PLACE, b = start OperandId (IR_NONE =
-/// from 0), item.node = end OperandId (IR_NONE = to the container's length), c bit0 = inclusive.
-/// Kept structural so end-openness survives (a materialized Range value cannot express it).
-pub(package) const RV_SLICE: u8 = 13;
-/// A named vector operation: a = operand range start, b = len, c = SIMD_* code, target = result
-/// type, item.node = the start of its index list in `simd_aux` (SIMD_SWIZZLE, SIMD_SHUFFLE) or IR_NONE.
-/// Lane-wise operators and casts stay RV_BINARY, RV_UNARY and RV_CAST over vector types.
-pub(package) const RV_SIMD: u8 = 14;
+pub(package) const RV_REF: u8 = 1; /// `a = PlaceId`, `b = 1` if `&mut`
+pub(package) const RV_ADDR: u8 = 2; /// `a = PlaceId`, `b = 1` if `*mut`
+pub(package) const RV_UNARY: u8 = 3; /// `a = OperandId`, `b = TokenType`
+pub(package) const RV_BINARY: u8 = 4; /// `a, b = OperandId`, `c = TokenType`
+pub(package) const RV_CAST: u8 = 5; /// `a = OperandId`, `b = CAST_*`, `target = ty`
+pub(package) const RV_AGGREGATE: u8 = 6; /// `a..a+b` in `oper_pool`, `c = AGG_*`, `item = decl/variant`
+pub(package) const RV_REPEAT: u8 = 7; /// `a = elem OperandId`, `b = count OperandId`
+pub(package) const RV_LEN: u8 = 8; /// `a = PlaceId`
+pub(package) const RV_DISCRIMINANT: u8 = 9; /// `a = PlaceId`
+pub(package) const RV_DYN: u8 = 10; /// `a = OperandId`, `b = alloc TypeId`
+pub(package) const RV_CLOSURE: u8 = 11; /// `a..a+b` capture operands, `item = closure body owner`
+pub(package) const RV_INTRINSIC: u8 = 12; /// `a..a+b` operands (or `b = TypeId` if `type_payload(c)`), `c = IN_*`
+pub(package) const RV_SLICE: u8 = 13; /// `a = base PlaceId`, `b = lo` (`IR_NONE` = 0), `item.node = hi` (`IR_NONE` = len), `c & 1` = inclusive
+pub(package) const RV_SIMD: u8 = 14; /// `a..a+b` operands, `c = SIMD_*`, `item.node = simd_aux` index or `IR_NONE`
 
-/// The live edge of switch block `x` of `b` when it switches on a literal: the index of the case it
-/// takes (`sw_len` for the default edge), IR_NONE otherwise. Every pass that walks the control flow
-/// skips the dead edges.
+/// Return the taken arm index of a literal-discriminant switch (`sw_len` for default), or `IR_NONE`.
+/// Panics: `x >= b.blocks_n()`.
 pub(package) const fn const_switch_edge(b: &CoreBody, x: u32) u32
     panics if x as int >= b.blocks_n()
 {
@@ -365,16 +323,12 @@ pub(package) const fn const_switch_edge(b: &CoreBody, x: u32) u32
     return t.sw_len;
 }
 
-/// True for the rvalue kinds whose operands are the range `a`, `b` long, in `oper_pool`.
 pub(package) const fn has_op_range(rv: &Rvalue) bool {
     return rv.kind == RV_AGGREGATE || rv.kind == RV_CLOSURE || rv.kind == RV_SIMD || rv.kind == RV_INTRINSIC && !type_payload(
         rv.c,
     );
 }
 
-/// RV_SIMD operation codes (`Rvalue.c`), indexes of SIMD_OPS. Append-only. One code per lane rule:
-/// the element kind selects the scalar rule, as for RV_BINARY (`MIN` is IEEE minimumNumber on float
-/// lanes, `ABS` clears the sign bit of a float lane).
 pub(package) const SIMD_IOTA: u8 = 0;
 pub(package) const SIMD_CMP_EQ: u8 = 1;
 pub(package) const SIMD_CMP_NE: u8 = 2;
@@ -421,30 +375,30 @@ pub(package) const SIMD_IS_FINITE: u8 = 42;
 pub(package) const SIMD_IS_NORMAL: u8 = 43;
 pub(package) const SIMD_IS_SUBNORMAL: u8 = 44;
 pub(package) const SIMD_IS_SIGN_NEG: u8 = 45;
-pub(package) const SIMD_CAST_CHANGED: u8 = 46; // (source, cast result): the lanes whose value changed or were NaN
+pub(package) const SIMD_CAST_CHANGED: u8 = 46;
 pub(package) const SIMD_NARROW_CHECKED: u8 = 47;
 pub(package) const SIMD_NARROW_SAT: u8 = 48;
 pub(package) const SIMD_BITCAST: u8 = 49;
 pub(package) const SIMD_LOW_HALF: u8 = 50;
 pub(package) const SIMD_HIGH_HALF: u8 = 51;
 pub(package) const SIMD_CONCAT: u8 = 52;
-pub(package) const SIMD_LOAD: u8 = 53; // (slice, checked start): reads N elements
-pub(package) const SIMD_STORE: u8 = 54; // (slice, checked start, vector): writes N elements
-pub(package) const SIMD_LOAD_RAW: u8 = 55; // (pointer): reads sizeof(T) * N bytes
-pub(package) const SIMD_STORE_RAW: u8 = 56; // (pointer, vector): writes sizeof(T) * N bytes
-pub(package) const SIMD_SWIZZLE: u8 = 57; // (v) and an index list: lane i is v[idx[i]]
-pub(package) const SIMD_SHUFFLE: u8 = 58; // (a, b) and an index list: lane i is (a ++ b)[idx[i]]
-pub(package) const SIMD_SWIZZLE_ZERO: u8 = 59; // (v, idx): lane i is v[idx[i]], or 0 past the lanes
-pub(package) const SIMD_SWIZZLE_OOB: u8 = 60; // (v, idx): the lanes whose index is past the lanes
-pub(package) const SIMD_COMPRESS: u8 = 61; // (m, v, fill)
-pub(package) const SIMD_EXPAND: u8 = 62; // (m, packed, fill)
+pub(package) const SIMD_LOAD: u8 = 53;
+pub(package) const SIMD_STORE: u8 = 54;
+pub(package) const SIMD_LOAD_RAW: u8 = 55;
+pub(package) const SIMD_STORE_RAW: u8 = 56;
+pub(package) const SIMD_SWIZZLE: u8 = 57;
+pub(package) const SIMD_SHUFFLE: u8 = 58;
+pub(package) const SIMD_SWIZZLE_ZERO: u8 = 59;
+pub(package) const SIMD_SWIZZLE_OOB: u8 = 60;
+pub(package) const SIMD_COMPRESS: u8 = 61;
+pub(package) const SIMD_EXPAND: u8 = 62;
 pub(package) const SIMD_REDUCE_ADD: u8 = 63;
 pub(package) const SIMD_REDUCE_MUL: u8 = 64;
 pub(package) const SIMD_REDUCE_ADD_ORD: u8 = 65;
 pub(package) const SIMD_REDUCE_MUL_ORD: u8 = 66;
 pub(package) const SIMD_REDUCE_ADD_TREE: u8 = 67;
 pub(package) const SIMD_REDUCE_MUL_TREE: u8 = 68;
-pub(package) const SIMD_REDUCE_ADD_OVF: u8 = 69; // whether the exact sum does not fit the lane type
+pub(package) const SIMD_REDUCE_ADD_OVF: u8 = 69;
 pub(package) const SIMD_REDUCE_MUL_OVF: u8 = 70;
 pub(package) const SIMD_REDUCE_MIN: u8 = 71;
 pub(package) const SIMD_REDUCE_MAX: u8 = 72;
@@ -455,85 +409,79 @@ pub(package) const SIMD_REDUCE_MAXIMUM: u8 = 76;
 pub(package) const SIMD_REDUCE_AND: u8 = 77;
 pub(package) const SIMD_REDUCE_OR: u8 = 78;
 pub(package) const SIMD_REDUCE_XOR: u8 = 79;
-pub(package) const SIMD_ARG_MIN: u8 = 80; // the lowest lane holding the extreme value
+pub(package) const SIMD_ARG_MIN: u8 = 80;
 pub(package) const SIMD_ARG_MAX: u8 = 81;
-pub(package) const SIMD_ARG_MIN_NUM: u8 = 82; // the same over the non-NaN lanes; N when every lane is NaN
+pub(package) const SIMD_ARG_MIN_NUM: u8 = 82;
 pub(package) const SIMD_ARG_MAX_NUM: u8 = 83;
-pub(package) const SIMD_DOT: u8 = 84; // (a, b): the products in the result type, summed as REDUCE_ADD(_ORD)
-pub(package) const SIMD_LOAD_OR: u8 = 85; // (slice, start, fallback)
-pub(package) const SIMD_LOAD_MASKED: u8 = 86; // (slice, start, m, fallback)
-pub(package) const SIMD_STORE_MASKED: u8 = 87; // (slice, start, m, v)
-pub(package) const SIMD_GATHER: u8 = 88; // (slice, idx, m, fallback)
-pub(package) const SIMD_SCATTER: u8 = 89; // (slice, idx, m, v)
-pub(package) const SIMD_COMPRESS_STORE: u8 = 90; // (slice, start, m, v): the active lane count
-pub(package) const SIMD_GATHER_UNCHECKED: u8 = 91; // (slice, idx, m, fallback): `GATHER` with no index check
-pub(package) const SIMD_GATHER_PTR: u8 = 92; // ([*const T; N], m, fallback)
-pub(package) const SIMD_SCATTER_PTR: u8 = 93; // ([*mut T; N], m, v)
-pub(package) const SIMD_LOAD_MASKED_PTR: u8 = 94; // (pointer, m, fallback)
-pub(package) const SIMD_STORE_MASKED_PTR: u8 = 95; // (pointer, m, v)
-pub(package) const SIMD_SWIZZLE2_ZERO: u8 = 96; // (a, b, idx): lane i is (a ++ b)[idx[i]], or 0 past 2 * N
-pub(package) const SIMD_SWIZZLE2_OOB: u8 = 97; // (a, b, idx): the lanes whose index is at least 2 * N
-pub(package) const SIMD_WIDEN_ADD_LO: u8 = 98; // (a, b): low half widening sum into Simd<W, N / 2>
-pub(package) const SIMD_WIDEN_ADD_HI: u8 = 99; // (a, b): high half widening sum into Simd<W, N / 2>
-pub(package) const SIMD_WIDEN_MUL_LO: u8 = 100; // (a, b): low half widening product into Simd<W, N / 2>
-pub(package) const SIMD_WIDEN_MUL_HI: u8 = 101; // (a, b): high half widening product into Simd<W, N / 2>
-pub(package) const SIMD_PAIRWISE_ADD_WIDEN: u8 = 102; // (a): (a[2i] as W) + (a[2i + 1] as W) into Simd<W, N / 2>
-pub(package) const SIMD_PAIRWISE_DOT: u8 = 103; // (a, b): (a[2i]*b[2i] + a[2i+1]*b[2i+1]) mod 2^W into Simd<W, N / 2>
-pub(package) const SIMD_DOT4_ADD: u8 = 104; // (acc, a, b): acc[i] + sum_{k=0..4} a[4i+k]*b[4i+k] mod 2^32 into Simd<i32, N / 4>
-pub(package) const SIMD_APPROX_MIN: u8 = 105; // (a, b): fast lane-wise float minimum (NaN/+-0 engine-defined)
-pub(package) const SIMD_APPROX_MAX: u8 = 106; // (a, b): fast lane-wise float maximum (NaN/+-0 engine-defined)
-pub(package) const SIMD_APPROX_MADD: u8 = 107; // (a, b, c): fused or unfused a * b + c
-pub(package) const SIMD_APPROX_MSUB: u8 = 108; // (a, b, c): fused or unfused a * b - c
-pub(package) const SIMD_APPROX_RCP: u8 = 109; // (a): fast reciprocal estimate (~1/a)
-pub(package) const SIMD_APPROX_RCP_NR: u8 = 110; // (a): reciprocal estimate + 1 Newton-Raphson step
-pub(package) const SIMD_APPROX_RSQRT: u8 = 111; // (a): fast reciprocal square root estimate (~1/sqrt(a))
-pub(package) const SIMD_APPROX_RSQRT_NR: u8 = 112; // (a): reciprocal square root estimate + 1 Newton-Raphson step
-pub(package) const SIMD_APPROX_TRUNC: u8 = 113; // (a): trap-free float-to-int truncation (OOB/NaN target-defined)
-pub(package) const SIMD_APPROX_REDUCE_MIN: u8 = 114; // (a): fast horizontal float minimum
-pub(package) const SIMD_APPROX_REDUCE_MAX: u8 = 115; // (a): fast horizontal float maximum
-pub(package) const SIMD_APPROX_REDUCE_ADD: u8 = 116; // (a): unordered horizontal float sum
-pub(package) const SIMD_APPROX_REDUCE_MUL: u8 = 117; // (a): unordered horizontal float product
-pub(package) const SIMD_APPROX_SWIZZLE: u8 = 118; // (v, idx): raw dynamic byte/lane lookup (OOB target-defined)
+pub(package) const SIMD_DOT: u8 = 84;
+pub(package) const SIMD_LOAD_OR: u8 = 85;
+pub(package) const SIMD_LOAD_MASKED: u8 = 86;
+pub(package) const SIMD_STORE_MASKED: u8 = 87;
+pub(package) const SIMD_GATHER: u8 = 88;
+pub(package) const SIMD_SCATTER: u8 = 89;
+pub(package) const SIMD_COMPRESS_STORE: u8 = 90;
+pub(package) const SIMD_GATHER_UNCHECKED: u8 = 91;
+pub(package) const SIMD_GATHER_PTR: u8 = 92;
+pub(package) const SIMD_SCATTER_PTR: u8 = 93;
+pub(package) const SIMD_LOAD_MASKED_PTR: u8 = 94;
+pub(package) const SIMD_STORE_MASKED_PTR: u8 = 95;
+pub(package) const SIMD_SWIZZLE2_ZERO: u8 = 96;
+pub(package) const SIMD_SWIZZLE2_OOB: u8 = 97;
+pub(package) const SIMD_WIDEN_ADD_LO: u8 = 98;
+pub(package) const SIMD_WIDEN_ADD_HI: u8 = 99;
+pub(package) const SIMD_WIDEN_MUL_LO: u8 = 100;
+pub(package) const SIMD_WIDEN_MUL_HI: u8 = 101;
+pub(package) const SIMD_PAIRWISE_ADD_WIDEN: u8 = 102;
+pub(package) const SIMD_PAIRWISE_DOT: u8 = 103;
+pub(package) const SIMD_DOT4_ADD: u8 = 104;
+pub(package) const SIMD_APPROX_MIN: u8 = 105;
+pub(package) const SIMD_APPROX_MAX: u8 = 106;
+pub(package) const SIMD_APPROX_MADD: u8 = 107;
+pub(package) const SIMD_APPROX_MSUB: u8 = 108;
+pub(package) const SIMD_APPROX_RCP: u8 = 109;
+pub(package) const SIMD_APPROX_RCP_NR: u8 = 110;
+pub(package) const SIMD_APPROX_RSQRT: u8 = 111;
+pub(package) const SIMD_APPROX_RSQRT_NR: u8 = 112;
+pub(package) const SIMD_APPROX_TRUNC: u8 = 113;
+pub(package) const SIMD_APPROX_REDUCE_MIN: u8 = 114;
+pub(package) const SIMD_APPROX_REDUCE_MAX: u8 = 115;
+pub(package) const SIMD_APPROX_REDUCE_ADD: u8 = 116;
+pub(package) const SIMD_APPROX_REDUCE_MUL: u8 = 117;
+pub(package) const SIMD_APPROX_SWIZZLE: u8 = 118;
 
-/// SimdOp.rule: how the operands and the result relate (V is operand 0's vector type, N its lanes).
-pub(package) const SR_VEC: u8 = 0; // every operand and the result are V
-pub(package) const SR_MASK: u8 = 1; // every operand is V; the result is Mask<N>
-pub(package) const SR_CHOOSE: u8 = 2; // (Mask<N>, V, V) -> V; V is operand 1's type
-pub(package) const SR_LANES: u8 = 3; // (V) or (V, V) -> a vector of N other lanes
-pub(package) const SR_CHANGED: u8 = 4; // (V, W), W of N lanes -> Mask<N>
-pub(package) const SR_BITCAST: u8 = 5; // V -> a vector of the same size
-pub(package) const SR_HALF: u8 = 6; // V -> N / 2 lanes of V's element
-pub(package) const SR_CONCAT: u8 = 7; // (V, V) -> 2 * N lanes of V's element
-pub(package) const SR_ANY: u8 = 8; // no operand; the result is any vector
-pub(package) const SR_LOAD: u8 = 9; // a slice or pointer of T [, usize start] -> Simd<T, N>
-pub(package) const SR_STORE: u8 = 10; // a slice or pointer of T [, usize start], Simd<T, N> -> unit
-pub(package) const SR_INDEX: u8 = 11; // (V) or (V, V) and an index list of M -> M lanes of V's element
-pub(package) const SR_RT_INDEX: u8 = 12; // (V, M lanes of an unsigned integer) -> M lanes of V's element, or Mask<M>
-pub(package) const SR_MASKED: u8 = 13; // (Mask<N>, V, V) -> V
-pub(package) const SR_REDUCE: u8 = 14; // (V) -> the element (bool for an overflow test, usize for a lane index)
-pub(package) const SR_DOT: u8 = 15; // (V, V) -> a scalar of the same kind, at least as wide as the element
-pub(package) const SR_MLOAD: u8 = 16; // the elements' place, [start or index vector,] [Mask<N>,] V -> V
-pub(package) const SR_MSTORE: u8 = 17; // the elements' place, start or index vector, Mask<N>, V -> unit (usize)
-pub(package) const SR_WIDEN_HALF: u8 = 18; // (V) or (V, V) -> Simd<W, N / 2>, W same signedness and twice the width
-pub(package) const SR_DOT4: u8 = 19; // (Simd<i32, N / 4>, Simd<A, N>, Simd<B, N>) -> Simd<i32, N / 4>, A/B 8-bit ints
+pub(package) const SR_VEC: u8 = 0;
+pub(package) const SR_MASK: u8 = 1;
+pub(package) const SR_CHOOSE: u8 = 2;
+pub(package) const SR_LANES: u8 = 3;
+pub(package) const SR_CHANGED: u8 = 4;
+pub(package) const SR_BITCAST: u8 = 5;
+pub(package) const SR_HALF: u8 = 6;
+pub(package) const SR_CONCAT: u8 = 7;
+pub(package) const SR_ANY: u8 = 8;
+pub(package) const SR_LOAD: u8 = 9;
+pub(package) const SR_STORE: u8 = 10;
+pub(package) const SR_INDEX: u8 = 11;
+pub(package) const SR_RT_INDEX: u8 = 12;
+pub(package) const SR_MASKED: u8 = 13;
+pub(package) const SR_REDUCE: u8 = 14;
+pub(package) const SR_DOT: u8 = 15;
+pub(package) const SR_MLOAD: u8 = 16;
+pub(package) const SR_MSTORE: u8 = 17;
+pub(package) const SR_WIDEN_HALF: u8 = 18;
+pub(package) const SR_DOT4: u8 = 19;
 
-/// SimdOp.elem: the lane types the operation accepts (operand 0's lanes, or the result's for SR_ANY).
 pub(package) const SE_ANY: u8 = 0;
 pub(package) const SE_INT: u8 = 1;
 pub(package) const SE_FLOAT: u8 = 2;
-pub(package) const SE_SIGNED: u8 = 3; // a signed integer or a float
-pub(package) const SE_SINT: u8 = 4; // a signed integer
+pub(package) const SE_SIGNED: u8 = 3;
+pub(package) const SE_SINT: u8 = 4;
 
-/// SimdOp.effect: the memory the operation touches through operand 0: none, the lanes' elements, or
-/// (masked and gather forms) one element per active lane at a lane-dependent address.
 pub(package) const SM_NONE: u8 = 0;
 pub(package) const SM_READ: u8 = 1;
 pub(package) const SM_WRITE: u8 = 2;
 pub(package) const SM_READ_LANES: u8 = 3;
 pub(package) const SM_WRITE_LANES: u8 = 4;
 
-/// One RV_SIMD operation: its intrinsic name (`@intrinsic("simd.<name>")`), operand count, type
-/// rule, lane types, and memory effect through operand 0.
 pub(package) struct SimdOp {
     pub(package) name: str<'static>,
     pub(package) arity: u8,
@@ -550,10 +498,9 @@ const fn mop(name: str<'static>, arity: u8, rule: u8, effect: u8) SimdOp {
     return SimdOp { name: name, arity: arity, rule: rule, elem: SE_ANY, effect: effect };
 }
 
-/// The number of original RV_SIMD codes before OP_CMP_LANES (fixed for bootstrap compatibility).
+// Fixed at 96 for bootstrap compatibility with pre-existing `OP_CMP_LANES` discriminants.
 pub(package) const SIMD_BASE_CODES: usize = 96;
 
-/// The number of RV_SIMD codes.
 pub(package) const SIMD_CODES: usize = 119;
 
 pub(package) const SIMD_OPS: [SimdOp; SIMD_CODES] = [
@@ -678,31 +625,26 @@ pub(package) const SIMD_OPS: [SimdOp; SIMD_CODES] = [
     sop("approx_swizzle", 2, SR_RT_INDEX, SE_ANY),
 ];
 
-/// The SIMD_OPS row of code `c`.
 pub(package) const fn simd_op(c: u8) SimdOp {
     let t: []SimdOp = SIMD_OPS;
     return t[c as usize];
 }
 
-/// Lane `i` of the index list at `simd_aux[start..]`: its length, then its lanes four to a word.
 pub(package) const fn aux_lane(b: &CoreBody, start: u32, i: u64) u32 {
     return b.simd_aux[(start as u64 + 1 + i / 4) as usize] >> (i % 4 * 8) as u32 & 0xFF;
 }
 
-/// Whether code `c` writes through operand 0 (`SM_WRITE`, `SM_WRITE_LANES`).
 pub(package) const fn simd_writes(c: u8) bool {
     let e = simd_op(c).effect;
     return e == SM_WRITE || e == SM_WRITE_LANES;
 }
 
-/// What `@intrinsic("simd.<name>")` lowers to (`simd_intrinsic`).
-pub(package) const SI_BINARY: u32 = 1; // RV_BINARY, c = the operator token
-pub(package) const SI_UNARY: u32 = 2; // RV_UNARY, b = the operator token
-pub(package) const SI_CAST: u32 = 3; // RV_CAST, c = the cast kind
-pub(package) const SI_SIMD: u32 = 4; // RV_SIMD, c = the code
-pub(package) const SI_HINT: u32 = 5; // RV_INTRINSIC, c = IN_LIKELY, IN_UNLIKELY, IN_RETURN_ADDRESS, IN_VOLATILE_LOAD, IN_VOLATILE_STORE or IN_DECLASSIFY
+pub(package) const SI_BINARY: u32 = 1;
+pub(package) const SI_UNARY: u32 = 2;
+pub(package) const SI_CAST: u32 = 3;
+pub(package) const SI_SIMD: u32 = 4;
+pub(package) const SI_HINT: u32 = 5;
 
-/// The lowering of `@intrinsic("<name>")`: SI_* << 8 | c, or 0 for an unknown name.
 pub(package) const fn simd_intrinsic(name: str) u32 {
     if name == "float.to_int_unchecked" {
         return SI_CAST << 8 | CAST_UNCHECKED as u32;
@@ -781,12 +723,6 @@ pub(package) const fn simd_intrinsic(name: str) u32 {
     return 0;
 }
 
-/// The portable vector operations a `@simd_impl` entry implements, `std::simd::Op` in the same
-/// order (a variant's discriminant is its index): the operators of `simd_intrinsic` (`add` to `shr`,
-/// `neg`, `not`), the numeric cast, the RV_SIMD codes from OP_SIMD, then the forms only the
-/// lowering planner uses: the comparisons and `choose` over lane masks (a lane of all ones when
-/// true), the conversions between a lane mask and `Mask<N>`, the lane-mask `any` and `all`, and the
-/// shifts by one scalar count already checked to be below the lane width.
 pub(package) const OP_ADD: u32 = 0;
 pub(package) const OP_SUB: u32 = 1;
 pub(package) const OP_MUL: u32 = 2;
@@ -801,7 +737,7 @@ pub(package) const OP_NEG: u32 = 10;
 pub(package) const OP_NOT: u32 = 11;
 pub(package) const OP_CAST: u32 = 12;
 pub(package) const OP_SIMD: u32 = 13;
-pub(package) const OP_CMP_LANES: u32 = OP_SIMD + SIMD_BASE_CODES as u32; // eq, ne, lt, le, gt, ge
+pub(package) const OP_CMP_LANES: u32 = OP_SIMD + SIMD_BASE_CODES as u32;
 pub(package) const OP_CHOOSE_LANES: u32 = OP_CMP_LANES + 6;
 pub(package) const OP_LANES_TO_MASK: u32 = OP_CHOOSE_LANES + 1;
 pub(package) const OP_MASK_TO_LANES: u32 = OP_CHOOSE_LANES + 2;
@@ -809,10 +745,9 @@ pub(package) const OP_ANY_LANES: u32 = OP_CHOOSE_LANES + 3;
 pub(package) const OP_ALL_LANES: u32 = OP_CHOOSE_LANES + 4;
 pub(package) const OP_SHL_SCALAR: u32 = OP_CHOOSE_LANES + 5;
 pub(package) const OP_SHR_SCALAR: u32 = OP_CHOOSE_LANES + 6;
-pub(package) const OP_EXT_SIMD: u32 = OP_CHOOSE_LANES + 7; // extended RV_SIMD codes (SIMD_BASE_CODES..)
+pub(package) const OP_EXT_SIMD: u32 = OP_CHOOSE_LANES + 7;
 pub(package) const OP_COUNT: u32 = OP_EXT_SIMD + (SIMD_CODES - SIMD_BASE_CODES) as u32;
 
-/// The `OP_*` / `std::simd::Op` discriminant of RV_SIMD code `c`.
 pub(package) const fn simd_op_code(c: u8) u32 {
     if c as usize < SIMD_BASE_CODES {
         return OP_SIMD + c as u32;
@@ -820,7 +755,6 @@ pub(package) const fn simd_op_code(c: u8) u32 {
     return OP_EXT_SIMD + (c as usize - SIMD_BASE_CODES) as u32;
 }
 
-/// The RV_SIMD code (`0..SIMD_CODES`) of `OP_*` code `op`, or -1 when `op` is not an RV_SIMD op.
 pub(package) const fn op_simd_code(op: u32) i32 {
     if op >= OP_SIMD && op < OP_CMP_LANES {
         return (op - OP_SIMD) as i32;
@@ -862,7 +796,6 @@ const OP_PLAN_NAMES: [str<'static>; 13] = [
     "shr_scalar",
 ];
 
-/// The name of operation `op` (below OP_COUNT): an operator's, a vector operation's, a planner form's.
 pub(package) const fn op_name(op: u32) str<'static> {
     let ops: []str<'static> = OP_NAMES;
     let pl: []str<'static> = OP_PLAN_NAMES;
@@ -876,7 +809,6 @@ pub(package) const fn op_name(op: u32) str<'static> {
     return pl[(op - OP_CMP_LANES) as usize];
 }
 
-/// The `std::simd::Op` variant of operation `op`: its name in CamelCase, a comparison prefixed `Cmp`.
 pub(package) const fn op_variant(op: u32) String {
     let mut out = String::new();
     let n = op_name(op);
@@ -896,9 +828,6 @@ pub(package) const fn op_variant(op: u32) String {
     return out;
 }
 
-/// The run-time and compile-time trap message of a failing lane of rvalue kind `rk`: RV_BINARY with
-/// operator token `op`, RV_UNARY (`-`), or RV_SIMD with code `op`; `second` for the second failure
-/// kind of `/` and `%` (MIN / -1 after a zero divisor). The trap reads `lane <i>: <message>`.
 pub(package) const fn lane_trap_msg(rk: u8, op: u8, second: bool) str<'static> {
     if rk != RV_BINARY {
         return pick(
@@ -924,20 +853,17 @@ pub(package) const fn lane_trap_msg(rk: u8, op: u8, second: bool) str<'static> {
     };
 }
 
-/// Cast kinds (RV_CAST.b).
 pub(package) const CAST_NUMERIC: u8 = 0;
-pub(package) const CAST_COERCE_FROM: u8 = 1; // library `from` conversion; item = selected method
-pub(package) const CAST_SIMD_ARRAY: u8 = 2; // `[T; N]` to `Simd<T, N>` or back: the same lanes (std only)
-pub(package) const CAST_MASK_BITS: u8 = 3; // `Mask<N>` to `u64` or back: lane `i` is bit `i` (std only)
-pub(package) const CAST_UNCHECKED: u8 = 4; // float to integer by truncation, no saturation: the value is not NaN and fits (std's `to_int_unchecked`)
+pub(package) const CAST_COERCE_FROM: u8 = 1;
+pub(package) const CAST_SIMD_ARRAY: u8 = 2;
+pub(package) const CAST_MASK_BITS: u8 = 3;
+pub(package) const CAST_UNCHECKED: u8 = 4;
 
-/// Aggregate kinds (RV_AGGREGATE.c).
 pub(package) const AGG_STRUCT: u8 = 0;
 pub(package) const AGG_TUPLE: u8 = 1;
 pub(package) const AGG_ARRAY: u8 = 2;
-pub(package) const AGG_VARIANT: u8 = 3; // item = variant decl; c2 = discriminant index
+pub(package) const AGG_VARIANT: u8 = 3;
 
-/// Compiler intrinsics that stay explicit operations (RV_INTRINSIC.c). Append-only.
 pub(package) const IN_SIZEOF: u8 = 0;
 pub(package) const IN_ALIGNOF: u8 = 1;
 pub(package) const IN_VA_START: u8 = 2;
@@ -945,158 +871,75 @@ pub(package) const IN_VA_ARG: u8 = 3;
 pub(package) const IN_VA_END: u8 = 4;
 pub(package) const IN_TYPE_INFO: u8 = 5;
 pub(package) const IN_ZEROED: u8 = 6;
-pub(package) const IN_REFLECT: u8 = 7; // angle-3 compatibility: reflection binder/projection forms
-// Inline assembly: `item.node` indexes the body's `asms` record (template, constraints and
-// clobbers as source spans); operands are the outputs' places (as copies) then the input values,
-// in source order.
+pub(package) const IN_REFLECT: u8 = 7;
 pub(package) const IN_ASM: u8 = 10;
-pub(package) const IN_SAFEPOINT: u8 = 11; // loop-body preemption marker; printed only for runtime-using programs
-pub(package) const IN_DANGLING: u8 = 12; // non-null aligned no-storage pointer (`dangling::<T>()`; ZST buffers)
-pub(package) const IN_DYN_TID: u8 = 13; // dyn_cast type test: operand = the fat value, target = the queried &T
-pub(package) const IN_DYN_DATA: u8 = 14; // dyn_cast payload: operand = the fat value, target = the result &T
-/// Safe-access checks (bounds-check normalization).
-/// IN_BOUNDS(index, len): panics when index >= len, else returns the unchanged index. The
-/// PROVEN twin has identical language semantics but a BCE proof that the panic edge is
-/// unreachable: the C emitter prints only the index; the interpreter still checks.
+pub(package) const IN_SAFEPOINT: u8 = 11;
+pub(package) const IN_DANGLING: u8 = 12;
+pub(package) const IN_DYN_TID: u8 = 13;
+pub(package) const IN_DYN_DATA: u8 = 14;
 pub(package) const IN_BOUNDS: u8 = 15;
-/// The `item.node` of an IN_BOUNDS on a vector lane index: its trap names the index and the lane count.
 pub(package) const CHECK_LANES: NodeId = 1;
 pub(package) const IN_BOUNDS_PROVEN: u8 = 16;
-/// IN_RANGE_BOUNDS(start, end, len): panics unless start <= end <= len, else returns the
-/// validated exclusive end. Inclusive ranges are decomposed at lowering (IN_BOUNDS(end, len)
-/// proves end < len BEFORE end + 1 is computed), so no inclusive flag exists in the IR.
 pub(package) const IN_RANGE_BOUNDS: u8 = 17;
 pub(package) const IN_RANGE_BOUNDS_PROVEN: u8 = 18;
-/// IN_BOUNDS_GROUP(index, len, width): panics unless index <= len && width <= len - index (the
-/// overflow-safe spelling of `index + width <= len`), else returns the unchanged index. Two
-/// producers: BCE range-check coalescing (one group check at the FIRST access site covers the
-/// accesses index .. index + width - 1, whose own element checks become IN_BOUNDS_PROVEN), and
-/// the lowering of a vector load or store (SIMD_LOAD, SIMD_STORE), whose check is `CHECK_VEC`.
 pub(package) const IN_BOUNDS_GROUP: u8 = 19;
-/// The `item.node` of the IN_BOUNDS_GROUP before a vector load or store: its trap names the start,
-/// the lane count and the length.
 pub(package) const CHECK_VEC: NodeId = 2;
-/// Combined preemption + cancellation safepoint (i32 result): the emitted hot path is the same
-/// tick decrement as IN_SAFEPOINT; the cold half additionally asks the runtime's cancel hook
-/// whether an unmasked request is pending, ACCEPTS it, and reports 1 -- the following switch then
-/// enters the frame's cancellation ladder. Emitted instead of IN_SAFEPOINT when the body can carry
-/// a cancellation edge.
 pub(package) const IN_SAFEPOINT_C: u8 = 20;
-/// Strip-mined counted loop: IN_CHUNK(i, end) with `i < end` returns the exclusive end `lim` of the
-/// chunk that starts at `i`, `i < lim <= end`. A safepoint right before it counted the chunk's first
-/// iteration; the chunk's other `lim - i - 1` iterations fit the tick budget left and are charged
-/// to it here, so the chunk's backedges run without a tick. Where no tick prints, `lim` is `end`.
 pub(package) const IN_CHUNK: u8 = 21;
-/// IN_LIKELY(cond): returns the bool `cond` unchanged; the C emitter tells the C compiler that it
-/// is usually true (the success test of `?`, whose failure path returns early, and `likely`).
 pub(package) const IN_LIKELY: u8 = 22;
-/// IN_BOUNDS_GROUP with a BCE proof that the panic edge is unreachable (a vector access's group
-/// check in a strided loop): the C emitter prints only the index; the interpreter still checks.
 pub(package) const IN_BOUNDS_GROUP_PROVEN: u8 = 23;
-/// IN_UNLIKELY(cond): IN_LIKELY's twin for a condition that is usually false (`unlikely`).
 pub(package) const IN_UNLIKELY: u8 = 24;
-/// IN_RETURN_ADDRESS(): the code address the running function returns to (`*const void`), null where
-/// the target has no frame walk (wasm). No compile-time value. Only a `@noinline` function names its
-/// own caller with it (`std::rt::base`'s allocation sites).
 pub(package) const IN_RETURN_ADDRESS: u8 = 25;
-/// IN_VOLATILE_LOAD(p): the value `p` points to, read once (`*(volatile T *)p`); target = T.
-/// IN_VOLATILE_STORE(p, v): writes `v` where `p` points, once; target = void. Neither is pure: no
-/// pass drops one, merges two, or moves one across another, and C keeps each access. The evaluator
-/// runs them as an ordinary load and store.
 pub(package) const IN_VOLATILE_LOAD: u8 = 26;
 pub(package) const IN_VOLATILE_STORE: u8 = 27;
-/// IN_GROUP_FITS(index, len, width): the bool `index <= len && width <= len - index`, the
-/// overflow-safe spelling of `index + width <= len`. It never panics: BCE widens the first of a run
-/// of panic guards `root + k < len` to it, and its true edge proves every member guard.
 pub(package) const IN_GROUP_FITS: u8 = 28;
-/// IN_TYPE_NAME: `type_info::<T>().qualified_name` read alone, T in `b`: a `str` constant spelling T,
-/// with the trailing generic arguments that equal their parameter's default dropped (`Vector<i32>`).
 pub(package) const IN_TYPE_NAME: u8 = 29;
-/// IN_DECLASSIFY(x): `x` unchanged (`std::crypto::secret`'s `declassify`): the constant-time check
-/// (`lir::ct`) no longer counts the value as secret.
 pub(package) const IN_DECLASSIFY: u8 = 30;
-/// IN_PREFETCH_READ(p) / IN_PREFETCH_WRITE(p): software cache prefetch hints on address `p`.
 pub(package) const IN_PREFETCH_READ: u8 = 31;
 pub(package) const IN_PREFETCH_WRITE: u8 = 32;
-/// IN_NT_LOAD(p) / IN_NT_STORE(p, v): non-temporal (streaming) cache-bypassing load and store.
 pub(package) const IN_NT_LOAD: u8 = 33;
 pub(package) const IN_NT_STORE: u8 = 34;
-/// IN_SFENCE(): store fence ordering prior non-temporal stores.
 pub(package) const IN_SFENCE: u8 = 35;
-/// IN_SIMD_LOAD_NT(p) / IN_SIMD_STORE_NT(p, v): non-temporal SIMD load/store via element pointer `p`.
 pub(package) const IN_SIMD_LOAD_NT: u8 = 36;
 pub(package) const IN_SIMD_STORE_NT: u8 = 37;
-/// IN_TYPE_ID: `Reflect::type_id::<T>()`: deterministic canonical u64 hash of type `T` (`b`).
 pub(package) const IN_TYPE_ID: u8 = 38;
-/// IN_CUSTOM_ATTR: `Reflect::attr::<T, A>()` / `f.attr::<A>()` / `Reflect::fn_attr::<A>(fn)`:
-/// returns `Option<A>` (`target`) for decl `item` and attribute type `b`.
 pub(package) const IN_CUSTOM_ATTR: u8 = 39;
-/// IN_CUSTOM_ATTRS: `Reflect::attrs::<T, A>()` / `f.attrs::<A>()` / `Reflect::fn_attrs::<A>(fn)`:
-/// returns `Slice<'static, A>` (`target`) for decl `item` and attribute type `b`.
 pub(package) const IN_CUSTOM_ATTRS: u8 = 40;
-/// IN_ANNOTATED: `Reflect::annotated::<A>()`: returns `Slice<'static, AnnotatedItem<A>>` (`target`)
-/// across all loaded modules for attribute type `b`.
 pub(package) const IN_ANNOTATED: u8 = 41;
-/// IN_ANNOTATED_FNS: `Reflect::annotated_fns::<A, F>()`: returns `Slice<'static, AnnotatedFn<A, F>>`
-/// (`target`) across all loaded modules for attribute type `b`.
 pub(package) const IN_ANNOTATED_FNS: u8 = 42;
-/// IN_SIMD_LOAD_INTERLEAVED(p) / IN_SIMD_STORE_INTERLEAVED(p, v): interleaved K-way SIMD load/store
-/// (`[Simd<T, N>; K]`, K in 2..=4) via element pointer `p`.
 pub(package) const IN_SIMD_LOAD_INTERLEAVED: u8 = 43;
 pub(package) const IN_SIMD_STORE_INTERLEAVED: u8 = 44;
-/// IN_SIMD_NATIVE_LANES: `simd::native_lanes::<T>()`: native lane count of element type `T` (`b`)
-/// under the enclosing function's effective `CpuFeatureSet` and `Package.simd_width`.
 pub(package) const IN_SIMD_NATIVE_LANES: u8 = 45;
 
-/// True for the intrinsics whose `b` is a type, not an operand count: the measuring, describing and
-/// naming intrinsics, `dangling`, and custom-attribute queries.
+/// Return true for intrinsics whose `Rvalue.b` holds a `TypeId` rather than an operand count.
 pub(package) const fn type_payload(c: u8) bool {
     return c == IN_SIZEOF || c == IN_ALIGNOF || c == IN_TYPE_INFO || c == IN_DANGLING || c == IN_TYPE_NAME || c == IN_TYPE_ID || c == IN_SIMD_NATIVE_LANES || c == IN_CUSTOM_ATTR || c == IN_CUSTOM_ATTRS || c == IN_ANNOTATED || c == IN_ANNOTATED_FNS;
 }
 
-/// The `item.module` of a check the prover proved (`prove::check_kept`), made its PROVEN twin before
-/// instances and emission copy the body: BCE's re-verification (`SC_CORE_IR`) cannot re-prove it.
+/// `Rvalue.item.module` sentinel marking a bounds check discharged by the prover (rather than local BCE).
 pub(package) const CHECK_PROVER: ModuleId = 0xFFFF;
 
-/// Call-site proof facts stamped onto `Terminator.proved` by the prover (`driver/emit.spc`).
+/// Prover fact kinds stamped onto `Terminator.proved` before inlining and emission.
 pub(package) const CP_NONE: u8 = 0;
-/// Prover proved this std container index/range/slice/byte_at/set call is in bounds on every path:
-/// LIR lowering and C emission lower it directly to unchecked access (zero bounds-check branch).
-pub(package) const CP_BOUNDS: u8 = 1;
-/// Prover proved this contracted call's `requires` and `!panics if` hold unconditionally on every
-/// path: inlining may treat its panic edges and internal bounds checks as unreachable/proven.
-pub(package) const CP_NO_PANIC: u8 = 2;
-/// Prover proved this `TM_SWITCH`'s default arm is unreachable: LIR lowering emits a pure
-/// `O_UNREACHABLE` default block so `switches.spc` / codegen omit range checks.
-pub(package) const CP_SW_COVERED: u8 = 3;
-/// Proved pure boolean assertion/contract/invariant kept for LIR `O_ASSUME` emission (no runtime
-/// panic check; C emission and CTFE treat it as a no-op jump).
-pub(package) const CP_ASSUME: u8 = 4;
+pub(package) const CP_BOUNDS: u8 = 1; /// container index/slice/set call proved in bounds
+pub(package) const CP_NO_PANIC: u8 = 2; /// contracted call's `requires` and `!panics if` proved
+pub(package) const CP_SW_COVERED: u8 = 3; /// `TM_SWITCH` default arm proved unreachable
+pub(package) const CP_ASSUME: u8 = 4; /// proved pure boolean kept as LIR `O_ASSUME` (no runtime check)
 
-/// High-bit tags in the lower 32 bits of a prover fact (`kept << 32 | payload`): bit 31 clear is an
-/// rvalue index (when bits 30..28 are 0) or one of the tagged channels below; bit 31 set is a
-/// `TM_CALL` block index (`payload & FACT_CALL_MASK`), bit 30 distinguishing `CP_NO_PANIC` from
-/// `CP_BOUNDS`.
+/// High-bit tags in the lower 32 bits of a prover fact record (`(kept << 32) | payload`).
 pub(package) const FACT_CALL_BOUNDS: u32 = 0x80000000;
 pub(package) const FACT_CALL_NOPANIC: u32 = 0xC0000000;
 pub(package) const FACT_CALL_MASK: u32 = 0x3FFFFFFF;
 pub(package) const FACT_TAG_MASK: u32 = 0xF0000000;
 pub(package) const FACT_VAL_MASK: u32 = 0x0FFFFFFF;
-/// Dead switch edge (`blk << 8 | arm`, `arm == FACT_DFLT_ARM` for default `t0`, `FACT_ASSERT_ARM`
-/// for a proved runtime `TM_ASSERT`).
 pub(package) const FACT_SW_DEAD: u32 = 0x10000000;
 pub(package) const FACT_ASSERT_ARM: u32 = 0xFE;
 pub(package) const FACT_DFLT_ARM: u32 = 0xFF;
-/// Proved non-wrapping unsigned arithmetic (`RV_BINARY`/`RV_UNARY` rvalue index).
 pub(package) const FACT_ARITH_NUW: u32 = 0x20000000;
-/// Proved non-wrapping signed arithmetic (`RV_BINARY`/`RV_UNARY` rvalue index).
 pub(package) const FACT_ARITH_NSW: u32 = 0x30000000;
-/// Proved exact division (`a % b == 0`, `RV_BINARY` rvalue index).
 pub(package) const FACT_DIV_EXACT: u32 = 0x40000000;
-/// Body-level proved flags (`BF_*` in low bits).
 pub(package) const FACT_BODY_FLAGS: u32 = 0x50000000;
-pub(package) const BF_TOTAL: u8 = 1; // proved panic-free and finite-terminating
-/// Proved IEEE-754 float facts on a parameter local (`(ff << 24) | local`) or rvalue (`(ff << 24) | rv`).
+pub(package) const BF_TOTAL: u8 = 1;
 pub(package) const FACT_FLOAT_LOCAL: u32 = 0x60000000;
 pub(package) const FACT_FLOAT_RV: u32 = 0x70000000;
 pub(package) const FF_NONNAN: u32 = 1;
@@ -1104,7 +947,6 @@ pub(package) const FF_FINITE: u32 = 2;
 pub(package) const FF_NONNEG: u32 = 4;
 pub(package) const FF_NONEG0: u32 = 8;
 
-/// Prover-discharged flags on `Rvalue.pflags`.
 pub(package) const RVF_NUW: u8 = 1;
 pub(package) const RVF_NSW: u8 = 2;
 pub(package) const RVF_EXACT: u8 = 4;
@@ -1113,7 +955,6 @@ pub(package) const RVF_F_FINITE: u8 = 16;
 pub(package) const RVF_F_NONNEG: u8 = 32;
 pub(package) const RVF_F_NONEG0: u8 = 64;
 
-/// Core-IR return-summary seed flags (`CoreBody.ret_flags`, matching `lir::ir::RET_*`).
 pub(package) const CRET_NONNULL: u16 = 1;
 pub(package) const CRET_BOOL: u16 = 2;
 pub(package) const CRET_RANGE: u16 = 4;
@@ -1122,42 +963,37 @@ pub(package) const CRET_F_FINITE: u16 = 64;
 pub(package) const CRET_F_NONNEG: u16 = 128;
 pub(package) const CRET_F_NONEG0: u16 = 256;
 
-/// Struct invariant field fact kinds (`FieldFact.kind`).
-pub(package) const FFK_FIELD_CMP_FIELD: u8 = 1; // param.f1 <op> param.f2
-pub(package) const FFK_FIELD_CMP_CONST: u8 = 2; // param.f1 <op> val
-pub(package) const FFK_FIELD_REM_ZERO: u8 = 3; // param.f1 % val == 0
-pub(package) const FFK_FIELD_NONNULL: u8 = 4; // param.f1 != null
-pub(package) const FFK_FIELD_LE_DIV_TPARAM: u8 = 5; // param.f1 <= val / sizeof(T_param[f2]) when sizeof != 0
+pub(package) const FFK_FIELD_CMP_FIELD: u8 = 1;
+pub(package) const FFK_FIELD_CMP_CONST: u8 = 2;
+pub(package) const FFK_FIELD_REM_ZERO: u8 = 3;
+pub(package) const FFK_FIELD_NONNULL: u8 = 4;
+pub(package) const FFK_FIELD_LE_DIV_TPARAM: u8 = 5;
 
-/// A pure relational/range/nonnull/divisibility fact extracted from a parameter's proved struct
-/// `invariant` method for LIR lowering (`Body.field_ranges`/`field_rels` or `O_ASSUME`).
-/// `sub1`/`sub2` hold a second-level nested field index (`self.f1.sub1`), or `IR_NONE` for direct fields.
+/// Pure relational, range, non-null, or divisibility fact extracted from a struct `invariant` for LIR `O_ASSUME`.
+/// `sub1`/`sub2` hold a second-level field index (`IR_NONE` for direct fields).
 @derive(Copy)
 pub(package) struct FieldFact {
-    pub(package) param: u32, // CoreBody parameter local index
-    pub(package) f1: u32, // first struct field index
-    pub(package) sub1: u32, // nested field index under `f1` (IR_NONE: direct field)
-    pub(package) f2: u32, // second struct field index (FFK_FIELD_CMP_FIELD)
-    pub(package) sub2: u32, // nested field index under `f2` (IR_NONE: direct field)
-    pub(package) op: u8, // tt::TokenType comparison operator
-    pub(package) kind: u8, // FFK_*
-    pub(package) val: u64, // constant (FFK_FIELD_CMP_CONST / FFK_FIELD_REM_ZERO)
+    pub(package) param: u32,
+    pub(package) f1: u32,
+    pub(package) sub1: u32,
+    pub(package) f2: u32,
+    pub(package) sub2: u32,
+    pub(package) op: u8,
+    pub(package) kind: u8,
+    pub(package) val: u64,
 }
 
-/// Proved std container bounds-checked call shapes (`ir::inline::std_bounds_kind`), shared by
-/// `ir/inline.spc`, `lir/lower.spc`, and `emit/cemit.spc`.
 pub(package) const SBK_NONE: u8 = 0;
-pub(package) const SBK_ELEM_PTR: u8 = 1; // Vector::{index,index_mut,at}, Slice/SliceMut::{index,at,get,index_mut}, str::index
-pub(package) const SBK_ARR_ELEM_PTR: u8 = 2; // Array::{index,index_mut,at}
-pub(package) const SBK_STR_BYTE_AT: u8 = 3; // str::byte_at
-pub(package) const SBK_STR_SLICE: u8 = 4; // str::slice
-pub(package) const SBK_RANGE_SLICE: u8 = 5; // Vector/Slice/SliceMut/str::index_range[_mut]
-pub(package) const SBK_ARR_RANGE_SLICE: u8 = 6; // Array::index_range[_mut]
-pub(package) const SBK_ELEM_SET: u8 = 7; // Vector::set
-pub(package) const SBK_SLICE_SET: u8 = 8; // SliceMut::set (self by value)
-pub(package) const SBK_ARR_SET: u8 = 9; // Array::set
+pub(package) const SBK_ELEM_PTR: u8 = 1;
+pub(package) const SBK_ARR_ELEM_PTR: u8 = 2;
+pub(package) const SBK_STR_BYTE_AT: u8 = 3;
+pub(package) const SBK_STR_SLICE: u8 = 4;
+pub(package) const SBK_RANGE_SLICE: u8 = 5;
+pub(package) const SBK_ARR_RANGE_SLICE: u8 = 6;
+pub(package) const SBK_ELEM_SET: u8 = 7;
+pub(package) const SBK_SLICE_SET: u8 = 8;
+pub(package) const SBK_ARR_SET: u8 = 9;
 
-/// The PROVEN twin of check intrinsic `c` (`c` itself for a proven one).
 pub(package) const fn proven_twin(c: u8) u8 {
     return if c == IN_BOUNDS {
         IN_BOUNDS_PROVEN
@@ -1170,13 +1006,10 @@ pub(package) const fn proven_twin(c: u8) u8 {
     };
 }
 
-/// True for the six safe-access check intrinsics.
 pub(package) const fn is_check(c: u8) bool {
     return c == IN_BOUNDS || c == IN_BOUNDS_PROVEN || c == IN_BOUNDS_GROUP || c == IN_BOUNDS_GROUP_PROVEN || c == IN_RANGE_BOUNDS || c == IN_RANGE_BOUNDS_PROVEN;
 }
 
-/// Operand count of a check intrinsic: element checks take (index, len); range and group checks
-/// take (start, end, len) / (index, len, width).
 pub(package) const fn check_arity(c: u8) u32 {
     if c == IN_BOUNDS || c == IN_BOUNDS_PROVEN {
         return 2;
@@ -1184,26 +1017,21 @@ pub(package) const fn check_arity(c: u8) u32 {
     return 3;
 }
 
-// Field order packs to 24 bytes (kind/c share the item's tail padding); bodies hold one record
-// per expression, so the two byte flags sit last.
 @derive(Copy)
 pub(package) struct Rvalue {
     pub(package) a: u32,
     pub(package) b: u32,
-    pub(package) target: TypeId, // result type
-    pub(package) item: DefId, // selected method/decl when the kind carries one
+    pub(package) target: TypeId,
+    pub(package) item: DefId,
     pub(package) kind: u8,
     pub(package) c: u8,
-    pub(package) pflags: u8, // RVF_* prover-discharged arithmetic/float flags (uses trailing pad)
+    pub(package) pflags: u8,
 }
 
-/// Whether rvalue `r` is a comparison of a type parameter's values (an RV_BINARY whose item the lowering
-/// set): the type's `Eq` and `Ord`, which for `f32` and `f64` compare the total order of the encodings.
 pub(package) const fn generic_cmp(r: &Rvalue) bool {
     return r.kind == RV_BINARY && r.item.node != NODE_NONE;
 }
 
-/// An Rvalue that selects no item.
 pub(package) const fn rv(kind: u8, a: u32, b: u32, c: u8, target: TypeId) Rvalue {
     return Rvalue {
         a: a,
@@ -1216,10 +1044,9 @@ pub(package) const fn rv(kind: u8, a: u32, b: u32, c: u8, target: TypeId) Rvalue
     };
 }
 
-/// Statement kinds.
-pub(package) const ST_ASSIGN: u8 = 0; // place = rvalue
-pub(package) const ST_STORAGE_LIVE: u8 = 1; // a = LocalId
-pub(package) const ST_STORAGE_DEAD: u8 = 2; // a = LocalId
+pub(package) const ST_ASSIGN: u8 = 0;
+pub(package) const ST_STORAGE_LIVE: u8 = 1;
+pub(package) const ST_STORAGE_DEAD: u8 = 2;
 
 @derive(Copy)
 pub(package) struct Statement {
@@ -1230,37 +1057,27 @@ pub(package) struct Statement {
     pub(package) span: tok::Span,
 }
 
-/// Terminator kinds.
-pub(package) const TM_GOTO: u8 = 0; // t0 = successor
-pub(package) const TM_SWITCH: u8 = 1; // a = discriminant OperandId; values/targets in switch pool; t0 = otherwise
-pub(package) const TM_CALL: u8 = 2; // callee item or fn-value operand; args in operand range; t0 = normal
-pub(package) const TM_RETURN: u8 = 3; // args_len = RET_CANCEL marks a cancellation return (zero-valued, unread)
+pub(package) const TM_GOTO: u8 = 0;
+pub(package) const TM_SWITCH: u8 = 1;
+pub(package) const TM_CALL: u8 = 2;
+pub(package) const TM_RETURN: u8 = 3;
 
-/// TM_RETURN.args_len value marking a cancellation-edge return: the frame's cleanup already ran and
-/// the caller (itself unwinding) never reads the value, so the backend spells a zero literal.
 pub(package) const RET_CANCEL: u32 = 1;
-pub(package) const TM_DROP: u8 = 4; // place; t0 = successor
-pub(package) const TM_ASSERT: u8 = 5; // a = condition OperandId; t0 = success
+pub(package) const TM_DROP: u8 = 4;
+pub(package) const TM_ASSERT: u8 = 5;
 pub(package) const TM_UNREACHABLE: u8 = 6;
-/// `Terminator.sw_len` marker on `TM_ASSERT` (with `args_len == 0`) for an explicit `calc` step;
-/// disjoint from runtime `assert_eq`/`assert_ne`/`assert_no_alloc` flavors (`0..5`, `args_len == 4`).
 pub(package) const ASSERT_CALC_STEP: u32 = 16;
 
-/// Verified intrinsic calls (Terminator.intr): a TM_CALL of the extern C memory or atomic routine the
-/// kind names, with the routine's arity and a pointer or reference first argument (CI_FENCE takes
-/// none). Analyses read the exact effect from the kind; the call itself stays an ordinary call.
-/// Append-only.
 pub(package) const CI_NONE: u8 = 0;
 pub(package) const CI_MEMCPY: u8 = 1;
 pub(package) const CI_MEMMOVE: u8 = 2;
 pub(package) const CI_MEMSET: u8 = 3;
-pub(package) const CI_ATOMIC_LOAD: u8 = 4; // `__sc_atomic_load_<T>(p, order)`
-pub(package) const CI_ATOMIC_STORE: u8 = 5; // `__sc_atomic_store_<T>(p, v, order)`
-pub(package) const CI_ATOMIC_RMW: u8 = 6; // `__sc_atomic_{swap,add,sub,and,or,xor}_<T>(p, v, order)`
-pub(package) const CI_ATOMIC_CAS: u8 = 7; // `__sc_atomic_cas_<T>(p, expected, desired, weak, success, failure)`
-pub(package) const CI_FENCE: u8 = 8; // `__sc_atomic_fence(order)`
+pub(package) const CI_ATOMIC_LOAD: u8 = 4;
+pub(package) const CI_ATOMIC_STORE: u8 = 5;
+pub(package) const CI_ATOMIC_RMW: u8 = 6;
+pub(package) const CI_ATOMIC_CAS: u8 = 7;
+pub(package) const CI_FENCE: u8 = 8;
 
-/// The intrinsic kind an extern function named `name` is, or CI_NONE.
 pub(package) const fn ci_of_name(name: str) u8 {
     if name == "memcpy" {
         return CI_MEMCPY;
@@ -1295,7 +1112,6 @@ pub(package) const fn ci_of_name(name: str) u8 {
     return CI_NONE;
 }
 
-/// The argument count of intrinsic kind `k` (0 for CI_NONE).
 pub(package) const fn ci_arity(k: u8) u32 {
     if k == CI_MEMCPY || k == CI_MEMMOVE || k == CI_MEMSET || k == CI_ATOMIC_STORE || k == CI_ATOMIC_RMW {
         return 3;
@@ -1312,7 +1128,6 @@ pub(package) const fn ci_arity(k: u8) u32 {
     return 0;
 }
 
-/// The printed name of intrinsic kind `k`.
 pub(package) const fn ci_name(k: u8) str<'static> {
     if k == CI_MEMCPY {
         return "memcpy";
@@ -1341,35 +1156,32 @@ pub(package) const fn ci_name(k: u8) str<'static> {
     return "none";
 }
 
-// Field order leaves no interior padding: 68 bytes, the three byte fields in the tail.
+/// Block terminator: `a`, `args_*`, `dests_*`, `sw_*`, `callee`, `iface`, `recv` are interpreted by `kind`.
+/// For `TM_CALL`, `callee.node == NODE_NONE` indicates an indirect fn-value call with operand `a`;
+/// `TM_DROP` puts the dropped `PlaceId` in `a` and an optional bool guard local in `args_start` (`args_len == 1`).
 @derive(Copy)
 pub(package) struct Terminator {
-    pub(package) a: u32, // per kind (see above)
-    pub(package) args_start: u32, // TM_CALL: argument operand range
+    pub(package) a: u32,
+    pub(package) args_start: u32,
     pub(package) args_len: u32,
-    pub(package) dests_start: u32, // TM_CALL: destination place range (multi-return)
+    pub(package) dests_start: u32,
     pub(package) dests_len: u32,
-    pub(package) sw_start: u32, // TM_SWITCH: (value, target) pair range in switch pool
+    pub(package) sw_start: u32,
     pub(package) sw_len: u32,
-    pub(package) t0: BlockId, // primary successor (goto/normal/success/otherwise)
-    pub(package) targs_start: u32, // TM_CALL: the checker's bound generic arguments (CoreBody.targ_pool)
+    pub(package) t0: BlockId,
+    pub(package) targs_start: u32,
     pub(package) targs_len: u32,
-    pub(package) callee: DefId, // TM_CALL resolved target; node == NODE_NONE for fn-value calls (a = operand)
-    // TM_CALL of a generic interface's method through a bound: `dyn I<args>` naming the conformance
-    // each instance dispatches to (`BoundCall`); TYPE_NONE otherwise.
+    pub(package) callee: DefId,
     pub(package) iface: TypeId,
-    // TM_CALL of an interface's associated function through a type parameter (`T::count()`,
-    // `Self::make()` in a default body): the implementor, the parameter itself; TYPE_NONE otherwise.
     pub(package) recv: TypeId,
     pub(package) span: tok::Span,
     pub(package) kind: u8,
     pub(package) is_variadic: bool,
-    pub(package) intr: u8, // TM_CALL: a CI_* verified intrinsic kind, CI_NONE otherwise
-    pub(package) proved: u8, // TM_CALL: a CP_* prover fact stamped before inlining/emission
+    pub(package) intr: u8,
+    pub(package) proved: u8,
 }
 static_assert(sizeof(Terminator) == 68, "Terminator stays 68 bytes: intr and proved sit in the tail padding");
 
-/// A terminator of `kind` with no operands and no successor.
 pub(package) const fn term0(kind: u8, sp: tok::Span) Terminator
     ensures |r| r.kind == kind
 {
@@ -1395,41 +1207,32 @@ pub(package) const fn term0(kind: u8, sp: tok::Span) Terminator
     };
 }
 
-/// A goto to `to`.
 pub(package) const fn goto_term(to: BlockId, sp: tok::Span) Terminator {
     let mut t = term0(TM_GOTO, sp);
     t.t0 = to;
     return t;
 }
 
-/// One basic block: a statement range plus exactly one terminator.
 @derive(Copy)
 pub(package) struct BasicBlock {
     pub(package) stmt_start: u32,
     pub(package) stmt_len: u32,
     pub(package) term: Terminator,
-    pub(package) sealed: bool, // terminator present (the verifier rejects unsealed blocks)
+    pub(package) sealed: bool,
 }
 static_assert(sizeof(BasicBlock) == 80, "BasicBlock stays 80 bytes");
 
-/// A contract check the lowering placed: block `pred` jumps to `chain`, whose blocks evaluate one
-/// clause and end in the `TM_ASSERT` of block `check`, which continues at `cont`. The chain's blocks
-/// are [`chain`, `cont`), and nothing else enters them, so skipping the check is one jump: `pred` to
-/// `cont` (`skip_contracts`).
+/// Lowered contract-check region `[chain, cont)` entered from `pred` and terminating in `TM_ASSERT` at `check`.
 pub(package) struct ContractSite {
     pub(package) pred: BlockId,
     pub(package) chain: BlockId,
     pub(package) check: BlockId,
     pub(package) cont: BlockId,
-    pub(package) clause: u32, // the index in the owner module's `Ast::contracts`
-    pub(package) kind: u32, // the clause's `CT_*`
-    pub(package) value: OperandId, // a `decreases` measure's operand; IR_NONE for a condition
+    pub(package) clause: u32,
+    pub(package) kind: u32,
+    pub(package) value: OperandId,
 }
 
-/// A `for` loop over a range written in place whose binding the body cannot assign: at `head`, the
-/// binding `ind` holds the start (on entry) or a value at most the end, place `end_pl` or constant
-/// `end_k` (IR_NONE both: an open range), since each step runs only below the end. The prover reads it
-/// as the loop's own invariant; nothing else does.
 pub(package) struct RangeLoop {
     pub(package) head: BlockId,
     pub(package) ind: LocalId,
@@ -1437,11 +1240,6 @@ pub(package) struct RangeLoop {
     pub(package) end_k: ConstId,
 }
 
-/// A quantifier (`forall i in lo..hi { E }`, `exists ..`): a loop over the range that `-fcontract-checks`
-/// runs, from `entry` (entered only from the block before it) to `exit`; its blocks are [entry, exit).
-/// `E`'s value is computed from `body` to `check`, whose switch reads it; `var` is the binding, `lo`
-/// and `hi` the bounds' operands (read before `entry`), `result` the place of the `bool`. The prover
-/// never walks the loop: it reads the quantifier from this record.
 pub(package) struct QuantSite {
     pub(package) entry: BlockId,
     pub(package) body: BlockId,
@@ -1451,31 +1249,22 @@ pub(package) struct QuantSite {
     pub(package) lo: OperandId,
     pub(package) hi: OperandId,
     pub(package) result: PlaceId,
-    pub(package) flags: u32, // QF_*
+    pub(package) flags: u32,
 }
 pub(package) const QF_EXISTS: u32 = 1;
 pub(package) const QF_INCLUSIVE: u32 = 2;
-/// Sentinel local id in `CoreBody.entry_ranges` for a proved `ensures` range on return local 0.
 pub(package) const RET_RANGE_LOCAL: u32 = 0x7FFFFFFF;
-/// Sentinel local id in `CoreBody.entry_rels` / `entry_field_rels` for return local 0 (`ensures`).
 pub(package) const REL_RET_LOCAL: u32 = 0xFFFFFF;
-/// Relational operator codes packed into `CoreBody.entry_rels` (`p1 << 36 | p2 << 12 | sg << 8 | op`).
 pub(package) const REL_EQ: u64 = 0;
 pub(package) const REL_NE: u64 = 1;
 pub(package) const REL_LT: u64 = 2;
 pub(package) const REL_LE: u64 = 3;
-/// Bit layout of `CoreBody.entry_field_rels`:
-/// `(is_f1 << 62) | (id1 << 38) | (is_f2 << 37) | (id2 << 13) | (sg << 8) | REL_*`.
 pub(package) const FREL_L_FIELD: u64 = 1u64 << 62;
 pub(package) const FREL_L_SHIFT: u64 = 38;
 pub(package) const FREL_R_FIELD: u64 = 1u64 << 37;
 pub(package) const FREL_R_SHIFT: u64 = 13;
 pub(package) const FREL_ID_MASK: u64 = 0xFFFFFF;
 
-/// Mark in `bits` (one per block of `b`) the blocks of contract site `s` using `stack` as scratch:
-/// those its chain reaches before its continuation. The drop elaboration appends the blocks of a
-/// chain's drops at the body's end, so they need not lie in `[s.chain, s.cont)`. Each block enters
-/// once.
 pub(package) fn site_mark_with(b: &CoreBody, s: ContractSite, bits: &mut Vector<u64>, stack: &mut Vector<u32>) {
     let mut x = s.chain;
     while x != s.cont && x as usize < b.blocks_len() && !in_blocks(bits, x) {
@@ -1513,126 +1302,68 @@ pub(package) fn site_mark_with(b: &CoreBody, s: ContractSite, bits: &mut Vector<
     }
 }
 
-/// Mark in `bits` (one per block of `b`) the blocks of contract site `s`: those its chain reaches
-/// before its continuation. Walks straight-line chains without allocating; uses a stack on switches.
 pub(package) fn site_mark(b: &CoreBody, s: ContractSite, bits: &mut Vector<u64>) {
     let mut stack = Vector::<u32>::new();
     site_mark_with(b, s, bits, &mut stack);
 }
 
-/// Whether block `blk` is in set `bits` (`ghost_blocks`).
 pub(package) const fn in_blocks(bits: &Vector<u64>, blk: u32) bool {
     return (blk / 64) as usize < bits.len() && (bits[(blk / 64) as usize] >> (blk % 64) as u64 & 1u64) != 0;
 }
 
-/// Whether a contract site of kind `k` is ghost code in a body: no build runs it.
 pub(package) const fn is_ghost_site(k: u32) bool {
     return k == CT_ASSERT || k == CT_GHOST || k == CT_OLD || k == CT_STATIC || k == CT_CALC || is_calc_step(k);
 }
 
-/// One lowered body. All ranges index the body-local pools below; nothing points at another body.
+/// Lowered `CoreBody`: dense `u32`-indexed tables sealed in `a: CoreArena`, plus prover/contract metadata.
+/// Return slots occupy locals `0..returns`; parameters occupy `returns..returns + args`.
 pub(package) struct CoreBody {
-    pub(package) owner: DefId, // the function/const decl this body lowers
+    pub(package) owner: DefId,
     pub(package) module: ModuleId,
     pub(package) args: u32,
     pub(package) returns: u32,
-    pub(package) is_generic: bool, // generic bodies may carry symbolic types (verifier rule 15)
-    /// The body contains an UNEXPANDED reflection binder (`inline for .. in fields(..)` whose
-    /// owner stayed symbolic): instances must RE-LOWER with the demand env, never share this body.
-    pub(package) has_reflect: bool,
-    /// A vector index list names a generic parameter (`SIMD_SWIZZLE`/`SIMD_SHUFFLE` with no
-    /// `simd_aux` record): instances re-lower with the demand env as for `has_reflect`, and the
-    /// inliner re-lowers the callee under each call's bindings.
-    pub(package) has_lists: bool,
-    /// The body holds a float's unchecked conversion (CAST_UNCHECKED), whose precondition the prover
-    /// proves as a call's `requires`.
-    pub(package) has_unchecked: bool,
-    /// The body contains an unfolded `sizeof(T) <op> <const>` branch: instances re-lower with the
-    /// demand env so the untaken side (a ZST container path or its material twin) never emits.
-    pub(package) has_zst_cond: bool,
-    // Some `let x: T;` declared a local without a value: only then can a use-before-init exist,
-    // so bodies without it (and without moves) skip the move/init dataflow outright.
-    pub(package) has_uninit_decl: bool,
-    /// Drop elaboration ran on this body (`ir::drops`): every scheduled drop is a `TM_DROP`
-    /// terminator and the guarded ones read their flag temps. The borrow pass elaborates every
-    /// body it keeps; emission elaborates only the bodies it lowers itself.
-    pub(package) elaborated: bool,
-    /// The pre-elaboration size passed the inliner's callee limits (`ir::inline`): the vet reads
-    /// this bit so an elaborated callee is judged by the shape the limits were tuned for.
-    pub(package) inline_size_ok: bool,
-    /// The owner is a std decl that runs user code only through bound dispatch
-    /// (`Package::co_inst_on`): an instance prints its preemption ticks only when a binding names
-    /// a type whose methods can be user code.
-    pub(package) inst_ticks: bool,
-    /// The blocks and the chunks the counted-loop lowering added (`chunk_open`: one block per
-    /// counted loop; `chunk_close`: two blocks, two statements and two locals per chunk): the
-    /// inliner's size gate leaves them out.
-    pub(package) count_blocks: u32,
-    pub(package) chunks: u32,
-    /// The blocks, statements and locals the contract checks added (`contracts`): the inliner's size
-    /// gate leaves them out, so a build that skips the checks inlines as it would without them.
-    pub(package) contract_blocks: u32,
+    pub(package) is_generic: bool,
+    pub(package) has_reflect: bool, /// unexpanded reflection binder: instances must re-lower
+    pub(package) has_lists: bool, /// generic SIMD index list: instances and inliner must re-lower
+    pub(package) has_unchecked: bool, /// contains `CAST_UNCHECKED` requiring prover discharge
+    pub(package) has_zst_cond: bool, /// unfolded `sizeof(T)` branch: instances must re-lower
+    pub(package) has_uninit_decl: bool, /// contains uninitialized `let`; enables move/init dataflow
+    pub(package) elaborated: bool, /// drop elaboration ran (`ir::drops`); never elaborate twice
+    pub(package) inline_size_ok: bool, /// pre-elaboration size passed inliner callee limits
+    pub(package) inst_ticks: bool, /// emit preemption ticks only for instances calling user code
+    pub(package) count_blocks: u32, /// strip-mined loop blocks excluded from inliner size budget
+    pub(package) chunks: u32, /// strip-mined chunks excluded from inliner size budget
+    pub(package) contract_blocks: u32, /// contract-check blocks excluded from inliner size budget
     pub(package) contract_stmts: u32,
     pub(package) contract_locals: u32,
     a: CoreArena,
-    pub(package) targ_pool: Vector<TypeId>, // generic-argument ranges for calls and item constants
-    // Bit per operand: this OP_MOVE is a USER consumption (let/return/argument/aggregate/assign
-    // positions the walk's move rules check) -- pattern binds, downcasts, and spills stay unmarked.
-    pub(package) user_moves: Vector<u64>,
+    pub(package) targ_pool: Vector<TypeId>,
+    pub(package) user_moves: Vector<u64>, /// per-operand bit: user-syntax `OP_MOVE` checked by borrowck
     pub(package) asms: Vector<AsmRec>,
     pub(package) asm_spans: Vector<tok::Span>,
-    /// The bytes of the CK_BYTES constants.
-    pub(package) bytes: Vector<u8>,
-    /// RV_SIMD index lists (`item.node` is the start): the length, then the lane indexes four `u8` per
-    /// word, low byte first.
-    pub(package) simd_aux: Vector<u32>,
-    /// The calls the inliner replaced whose callee instance holds a per-instantiation
-    /// `static_assert`: the emitter still demands each instance, so the assert still runs.
-    pub(package) demands: Vector<Terminator>,
-    /// The blocks whose `TM_GOTO` replaced a call of the body's function to itself (`ir::tailcall`):
-    /// the unbounded-recursion check reads each one as that call (`ir::recursion`).
-    pub(package) tail_jumps: Vector<BlockId>,
-    /// The contract checks, in lowering order.
+    pub(package) bytes: Vector<u8>, /// backing bytes for `CK_BYTES` constants
+    pub(package) simd_aux: Vector<u32>, /// length-prefixed packed `u8` lane index lists for `RV_SIMD`
+    pub(package) demands: Vector<Terminator>, /// inlined calls carrying per-instance `static_assert`
+    pub(package) tail_jumps: Vector<BlockId>, /// `TM_GOTO` blocks converted from self tail calls (`ir::recursion`)
     pub(package) contracts: Vector<ContractSite>,
-    /// The counted range loops, in lowering order.
     pub(package) ranges: Vector<RangeLoop>,
-    /// The quantifiers, in lowering order (an inner one after its outer one).
     pub(package) quants: Vector<QuantSite>,
-    /// The ranges of integer parameters each proved `requires` of a skipped check states
-    /// (`skip_contracts`): three words each, `local << 1 | signed`, then the least and the greatest
-    /// value in the parameter's width (signed ones sign-extended). The LIR's entry ranges.
-    pub(package) entry_ranges: Vector<u64>,
-    /// Pairwise integer parameter relations proved by skipped `requires` / `ensures`
-    /// (`p1 << 36 | p2 << 12 | sg << 8 | REL_*`; `REL_RET_LOCAL` names return local 0).
-    pub(package) entry_rels: Vector<u64>,
-    /// Proved non-null pointer bits from skipped `requires p != null` / `ensures |r| r != null`:
-    /// bit 0 = return local 0, bit `1 + (p - returns)` = parameter local `p` (`p - returns < 63`).
-    pub(package) entry_nonnull: u64,
-    /// Proved entry integer ranges on parameter struct/slice fields (`requires s.len > 0`, etc.):
-    /// three words each, `place_id << 1 | signed`, `lo`, `hi`.
-    pub(package) entry_field_ranges: Vector<u64>,
-    /// Proved entry/return integer relations involving at least one parameter struct/slice field:
-    /// `(is_f1 << 62) | (id1 << 38) | (is_f2 << 37) | (id2 << 13) | (sg << 8) | REL_*`.
-    pub(package) entry_field_rels: Vector<u64>,
-    /// Prover-discharged body flags (`BF_*`, e.g. `BF_TOTAL`).
-    pub(package) body_flags: u8,
-    /// Proved `ensures` return-value summary flags (`CRET_*`).
-    pub(package) ret_flags: u16,
-    /// Proved `ensures` parameter-relative return fact (`0` or `(lir_cond + 1) << 16 | param_idx`).
-    pub(package) ret_rel: u32,
-    /// Proved `ensures` signed return range `[ret_lo, ret_hi]` when `CRET_RANGE` is set.
+    pub(package) entry_ranges: Vector<u64>, /// triples `(local << 1 | signed, lo, hi)`
+    pub(package) entry_rels: Vector<u64>, /// `(p1 << 36) | (p2 << 12) | (sg << 8) | REL_*`
+    pub(package) entry_nonnull: u64, /// bit 0 = ret0, bit `1 + (p - returns)` = param `p`
+    pub(package) entry_field_ranges: Vector<u64>, /// triples `(place_id << 1 | signed, lo, hi)`
+    pub(package) entry_field_rels: Vector<u64>, /// `FREL_*`-packed param/ret/field relations
+    pub(package) body_flags: u8, /// `BF_*` prover flags
+    pub(package) ret_flags: u16, /// `CRET_*` return-summary flags
+    pub(package) ret_rel: u32, /// `0` or `((lir_cond + 1) << 16) | param_idx`
     pub(package) ret_lo: i64,
     pub(package) ret_hi: i64,
-    /// Proved IEEE-754 float flags per parameter local: `(ff << 24) | local`.
-    pub(package) float_params: Vector<u32>,
-    /// Parameter bitmask (first 64 params) proved non-aliasing via `owns` in `requires`.
-    pub(package) noalias_params: u64,
-    /// Pure field facts extracted from parameter struct invariants for entry `O_ASSUME` lowering.
+    pub(package) float_params: Vector<u32>, /// `(FF_* << 24) | local`
+    pub(package) noalias_params: u64, /// bitmask of first 64 params proved non-aliasing via `owns`
     pub(package) field_facts: Vector<FieldFact>,
     pub(package) entry: BlockId,
 }
 
-// An exact-capacity copy of `v` (a kept body never grows).
 fn exact<T: Copy>(v: &Vector<T>) Vector<T>
     panics if v.view().len() > Vector::<T, Global>::max_len()
     ensures |r| r.view() == v.view()
@@ -2398,15 +2129,12 @@ extend CoreBody {
         return id as BlockId;
     }
 
-    /// True when a projection of place `pl` is a deref: the place reaches through a reference.
     pub(package) const fn place_has_deref(self: &Self, pl: PlaceId) bool
         panics if pl as int >= self.places_n()
     {
         return self.deref_past(pl, 0);
     }
 
-    /// True when a projection of place `pl` past its first `n` is a deref: a place `n` projections
-    /// long on its path holds a reference the place reaches through.
     pub(package) const fn deref_past(self: &Self, pl: PlaceId, n: u32) bool
         panics if pl as int >= self.places_n()
     {
@@ -2424,9 +2152,6 @@ extend CoreBody {
         return false;
     }
 
-    /// Rewrite every type this body holds through a publication map (`Package::map_type` for the
-    /// body's module): locals, places, projections, operands, constants, generic arguments, rvalue
-    /// result types and the type payloads of dyn construction and the measuring intrinsics.
     pub(package) fn remap_types(self: &mut Self, map: &Vector<TypeId>)
         panics if true
     {
@@ -2445,8 +2170,6 @@ extend CoreBody {
         return CoreBody { owner: owner, module: module, a: CoreArena::empty() };
     }
 
-    /// Re-seed for a fresh body, keeping every pool's heap capacity so the next lowering refills
-    /// instead of reallocating. Callers that reuse one Lowerer across bodies rely on this.
     pub(package) fn clear(self: &mut Self, owner: DefId, module: ModuleId) {
         self.owner = owner;
         self.module = module;
@@ -2496,7 +2219,6 @@ extend CoreBody {
         self.entry = 0;
     }
 
-    /// The bytes the body's pools hold (capacity, slack included).
     pub(package) const fn retained_bytes(self: &Self) u64 {
         let mut n = self.a.retained_bytes();
         n += (self.targ_pool.capacity() + self.simd_aux.capacity() + self.tail_jumps.capacity() + self.float_params.capacity()) * 4 + self.contracts.capacity() * sizeof(ContractSite) + self.ranges.capacity() * sizeof(RangeLoop) + self.quants.capacity() * sizeof(QuantSite) + (self.entry_ranges.capacity() + self.entry_rels.capacity() + self.entry_field_ranges.capacity() + self.entry_field_rels.capacity()) * 8 + self.field_facts.capacity() * sizeof(FieldFact);
@@ -2506,9 +2228,6 @@ extend CoreBody {
         return n as u64;
     }
 
-    /// An exact-size deep copy: every pool reserves its final length, so a kept body carries no
-    /// growth slack and costs one allocation per non-empty pool. The copy leaves out the borrow
-    /// pass inputs `has_uninit_decl` and `user_moves`: every reader of them runs before the copy.
     pub(package) fn compact_from(src: &CoreBody) CoreBody
         panics if true
     {
@@ -2556,7 +2275,6 @@ extend CoreBody {
         return out;
     }
 
-    /// Does the body hold a preemption safepoint (plain or combined)?
     pub(package) const fn has_safepoint(self: &Self) bool {
         for si in 0..self.stmts_len() {
             let s = self.stmt(si as u32);
@@ -2571,7 +2289,6 @@ extend CoreBody {
     }
 }
 
-// The value of hex digit `c`, or -1.
 pub(package) const fn hex_digit(c: u8) i64 {
     if c >= 48 && c <= 57 {
         return c - 48;
@@ -2584,8 +2301,6 @@ pub(package) const fn hex_digit(c: u8) i64 {
     }
     return -1;
 }
-
-// ---- verified CoreBody arena --------------------------------------------------------------------
 
 pub(package) struct CoreTables {
     pub(package) locals: Vector<LocalDecl>,
@@ -2960,6 +2675,8 @@ const fn check_blocks_term(t: &CoreTables)
     }
 }
 
+/// Sealed, invariant-enforced backing arena for `CoreBody` pools.
+/// Mutating passes unseal into `CoreTables` and re-seal via `CoreArena::seal` to re-verify all indices.
 pub(package) struct CoreArena
     invariant forall p in 0..self.t.places.view().len() {
         place_ok(self.t.places.view()[p], self.t.locals.view().len(), self.t.projections.view().len())

@@ -1,24 +1,21 @@
-// Type rendering: a type as Super-C surface syntax, for diagnostics, hover and `TypeInfo.qualified_name`.
+// Type surface-syntax rendering, canonical type hashing, and cross-module structural equality.
+// Reads an `Ast` type pool and owning `Package` without mutating either; serves diagnostics,
+// LSP hover, `TypeInfo.qualified_name`, and `Reflect::type_id::<T>()`.
 import lexer::token as tok;
 import lexer::token_type as tt;
 import ast::ast as *;
 import module::loader as loader;
 
-// Whether module `m` is the prelude tuple module: its instances are tuples.
 const fn rt_tuple(pkg: &loader::Package, m: ModuleId) bool {
     return pkg.modules[m as usize].path.as_str() == "__std::tuple";
 }
 
-// The Ast to read for module `m`'s decls when rendering against the current ast `a` (mirrors
-// TypeChecker::mod_ast): foreign modules come from the package, the current one from `a` itself.
 const fn rt_ast<'a>(pkg: &'a loader::Package, a: &'a Ast, m: ModuleId) &'a Ast {
     if m != a.module {
         return pkg.modules[m as usize].ast.get_ref();
     }
     return a;
 }
-// Whether closure node `n` returns its body's value without a written result list: an expression
-// body, or a block whose `return`s give one (`ClosureData.ret_infer`).
 pub(module) const fn closure_body_ret(a: &Ast, n: NodeId) bool {
     return a.ext_closure(n).expr_body || a.ext_closure(n).ret_infer;
 }
@@ -30,10 +27,8 @@ fn rt_src<'a>(pkg: &'a loader::Package, a: &Ast, cur_src: str<'a>, m: ModuleId) 
     return cur_src;
 }
 
-// `fn(P, Q) R` from a function type's decl node. Reads the CACHED type of each parameter/return node
-// rather than lowering (no checker here); an uncached slot renders `..`, so a signature never checked
-// still names itself. Without this every function type printed as a bare "fn" and a mismatch between
-// two of them read "expected 'fn', found 'fn'".
+// Reads cached slot types without lowering; uncached slots render `..` so unchecked
+// signatures remain distinguishable in diagnostics.
 fn render_fn_sig_str(pkg: &loader::Package, a: &Ast, cur_src: str, ty: &Ty, out: &mut String) {
     if ty.fn_sig() {
         render_sig_str(pkg, a, cur_src, ty, out);
@@ -55,7 +50,6 @@ fn render_fn_sig_str(pkg: &loader::Package, a: &Ast, cur_src: str, ty: &Ty, out:
     }
     out.push_str(")");
     let dn = ma.at_const(ty.as_data.decl);
-    // A closure that lists no return and returns its body's value: the body's type is the return type.
     let bt = if dn.kind == NodeKind::NODE_CLOSURE && closure_body_ret(ma, ty.as_data.decl) && rs.len == 0 {
         ma.type_of(ma.ext(ty.as_data.decl).closure.body)
     } else {
@@ -65,7 +59,6 @@ fn render_fn_sig_str(pkg: &loader::Package, a: &Ast, cur_src: str, ty: &Ty, out:
         out.push_str(" ");
         render_slot_str(pkg, a, cur_src, ma, ma.list(rs)[0], out);
     } else if rs.len > 1 {
-        // Several results in parentheses, as `render_sig_str` spells them.
         out.push_str(" (");
         for i in 0..rs.len {
             if i != 0 {
@@ -80,16 +73,12 @@ fn render_fn_sig_str(pkg: &loader::Package, a: &Ast, cur_src: str, ty: &Ty, out:
     }
 }
 
-// Function-pointer type `ty` (pool `a`): `fn(P, ..) R`, `move fn(..)`, several results in parentheses.
 fn render_sig_str(pkg: &loader::Package, a: &Ast, cur_src: str, ty: &Ty, out: &mut String) {
     let mut next: u8 = 0;
     let none = Vector::<String>::new();
     render_sig_lts(pkg, a, cur_src, ty, &none, &mut next, false, out);
 }
 
-// Append function-pointer type `ty` with the lifetimes it names: a lifetime it takes from outside it
-// as `outer` names it (else `'1`, `'2`, ..), its own groups as letters from `*next` on, under a
-// `for<..>` when `binder`.
 fn render_sig_lts(
     pkg: &loader::Package,
     a: &Ast,
@@ -106,7 +95,6 @@ fn render_sig_lts(
     if a.instance(ty.as_data.fnp.sig).lts != 0 {
         pkg.sig_classes(a, ty, &mut cls, &mut fl, &mut nres, &mut loader::Invariant {});
     }
-    // The name at each position.
     let first = *next;
     let mut names = Vector::<String>::new();
     let mut letter = Vector::<u8>::new();
@@ -173,7 +161,6 @@ fn render_sig_lts(
     }
 }
 
-// Append lifetime letter `l`: `'a` .. `'z`, then `'a26` ...
 fn lt_letter(out: &mut String, l: u8) {
     out.push_byte(b'\'');
     out.push_byte(b'a' + l % 26);
@@ -182,9 +169,8 @@ fn lt_letter(out: &mut String, l: u8) {
     }
 }
 
-// Append type `t` with the lifetime names `names` at its positions, from `*pos` on, and advance
-// `*pos` past them (`Package::lt_walk` order; `depth` its depth there). A function type in it names
-// its own lifetimes from `*next` on.
+// Consumes `names` from `*pos` in `Package::lt_walk` order; nested function types allocate
+// their own binder letters from `*next`.
 fn render_lt_type(
     pkg: &loader::Package,
     a: &Ast,
@@ -325,9 +311,6 @@ fn render_lt_type(
     }
 }
 
-// Append function-pointer type `y` inside a rendered type: its positions there (`names` from `*pos`
-// on) name the lifetimes it takes from outside it; one with no name is a lifetime of the enclosing
-// type's own, named from `*next` on.
 fn render_lt_fn(
     pkg: &loader::Package,
     a: &Ast,
@@ -355,8 +338,6 @@ fn render_lt_fn(
     render_sig_lts(pkg, a, cur_src, y, &outer, next, true, out);
 }
 
-// Append the lifetime name at position `*pos` of `names` and advance; an elided one is `'_` as an
-// argument (`whole`), or nothing after `&` and `[]`. Not as an argument, a space follows a name.
 fn render_lt_name(names: &Vector<String>, pos: &mut u32, out: &mut String, whole: bool) {
     let p = (*pos) as usize;
     *pos = *pos + 1;
@@ -372,7 +353,6 @@ fn render_lt_name(names: &Vector<String>, pos: &mut u32, out: &mut String, whole
     }
 }
 
-// Text `w` on one line: each run of white space as one space.
 pub(module) fn one_line(w: str) String {
     let mut s = String::new();
     let mut gap = false;
@@ -391,9 +371,7 @@ pub(module) fn one_line(w: str) String {
     return s;
 }
 
-// One parameter/return slot of a function type: the node is either a NODE_PARAMETER wrapping a type
-// node or the type node itself. A type that names a lifetime renders as written (a type does not keep
-// lifetime names).
+// Types spelling a lifetime render verbatim from source because interned `Ty` discards names.
 fn render_slot_str(pkg: &loader::Package, a: &Ast, cur_src: str, ma: &Ast, slot: NodeId, out: &mut String) {
     let tn = ma.slot_type_node(slot);
     let mut t = TYPE_NONE;
@@ -416,19 +394,16 @@ fn render_slot_str(pkg: &loader::Package, a: &Ast, cur_src: str, ma: &Ast, slot:
     render_type_str(pkg, ma, rt_src(pkg, a, cur_src, ma.module), t, out);
 }
 
-// Append name span `s` of module `m`'s source.
 fn rt_put_name(pkg: &loader::Package, a: &Ast, cur_src: str, m: ModuleId, s: tok::Span, out: &mut String) {
     out.push_str(rt_src(pkg, a, cur_src, m).slice(s.start as usize, s.end as usize));
 }
 
-/// The interface instance a `dyn` type `t` erases to, as written in a bound or a conformance:
-/// `Mul<Simd<f32, 4>>`, `fn(i32) i32`, appended to `out`.
+/// Append the erased interface or function target of `dyn` type `t` without its wrapper (`&dyn`, `Box<dyn ...>`).
 pub(package) fn render_iface_str(pkg: &loader::Package, a: &Ast, cur_src: str, t: TypeId, out: &mut String) {
     let ty = *a.type_at(t);
     rt_dyn_str(pkg, a, cur_src, &ty, out);
 }
 
-// Append the interface or function type `dyn` type `ty` erases to.
 fn rt_dyn_str(pkg: &loader::Package, a: &Ast, cur_src: str, ty: &Ty, out: &mut String) {
     let ma = rt_ast(pkg, a, ty.module);
     let dsig = a.dyn_fn_sig(ty);
@@ -443,7 +418,6 @@ fn rt_dyn_str(pkg: &loader::Package, a: &Ast, cur_src: str, ty: &Ty, out: &mut S
     if di.n == 0 {
         return;
     }
-    // A generic interface names its arguments: `&dyn I<bool>`, never a bare `&dyn I`.
     out.push_str("<");
     for i in 0..di.n {
         if i != 0 {
@@ -454,31 +428,23 @@ fn rt_dyn_str(pkg: &loader::Package, a: &Ast, cur_src: str, ty: &Ty, out: &mut S
     out.push_str(">");
 }
 
-/// Render `tid` as Super-C surface syntax. The standalone form of TypeChecker::type_str: `a` is the
-/// Ast owning the type pool (a checker's in-flight ast, or a module's held ast after the build),
-/// `cur_src` that module's source, `pkg` the package for cross-module decl names (null falls back to
-/// `a`/`cur_src` for everything). Also serves LSP hover, which renders from a fully built package.
+/// Render `tid` from `a`'s type pool as Super-C surface syntax (`pkg` supplies cross-module names).
 pub(package) fn type_str_of(pkg: &loader::Package, a: &Ast, cur_src: str, tid: TypeId) String {
     let mut out = String::new();
     render_type_str(pkg, a, cur_src, tid, &mut out);
     return out;
 }
 
-/// Append `tid` as Super-C surface syntax to `out` (`type_str_of`).
+/// Append `tid` from `a`'s type pool to `out` as Super-C surface syntax.
 pub(package) fn render_type_str(pkg: &loader::Package, a: &Ast, cur_src: str, tid: TypeId, out: &mut String) {
     render_ty(pkg, a, cur_src, false, tid, out);
 }
 
-/// Append `tid` (a type of module `a`) as `TypeInfo.qualified_name` spells it: `render_type_str`, with
-/// the trailing generic arguments that equal their parameter's default dropped (`Vector<i32>`,
-/// `Vector<i32, Arena>`).
+/// Append `tid` as `TypeInfo.qualified_name`, eliding trailing generic arguments equal to non-generic defaults.
 pub(package) fn render_qualified_name(pkg: &loader::Package, a: &Ast, tid: TypeId, out: &mut String) {
     render_ty(pkg, a, pkg.source_of(a.module as usize), true, tid, out);
 }
 
-// Does argument `arg` (a type of `a`) equal the default of generic parameter `i` of declaration
-// `decl` (of `ma`)? Only a default naming a non-generic struct or enum is compared; any other keeps
-// its argument.
 fn default_arg(ma: &Ast, decl: NodeId, i: u32, a: &Ast, arg: TypeId) bool {
     let gens = ma.ext(decl).aggregate.generics;
     if i >= gens.len || arg == TYPE_NONE {
@@ -493,9 +459,6 @@ fn default_arg(ma: &Ast, decl: NodeId, i: u32, a: &Ast, arg: TypeId) bool {
     return d.node != NODE_NONE && (y.kind == TypeKind::TYPE_STRUCT || y.kind == TypeKind::TYPE_ENUM) && y.module == d.module && y.as_data.decl == d.node;
 }
 
-// Argument `arg` of enum-typed const parameter `i` of aggregate `decl` (module Ast `ma`) as its variant
-// (`FloatFamily::FF_IEEE`), where a variant has its discriminant: each written value an integer literal, an
-// unwritten one the previous plus one, as `tc_const_arg_i` computes them. False for another argument.
 fn enum_arg(pkg: &loader::Package, ma: &Ast, pm: ModuleId, decl: NodeId, i: u32, a: &Ast, arg: TypeId, out: &mut String) bool {
     let y = *a.type_at(arg);
     let gens = ma.ext(decl).aggregate.generics;
@@ -556,7 +519,6 @@ fn render_ty(pkg: &loader::Package, a: &Ast, cur_src: str, elide: bool, tid: Typ
     if tid == TYPE_NONE || !a.type_at(tid).has_pat() {
         return;
     }
-    // A pattern type: its base, then ` is ` and the pattern.
     let ty = *a.type_at(tid);
     let p = *a.type_at(ty.pat());
     out.push_str(" is ");
@@ -591,8 +553,6 @@ fn render_ty(pkg: &loader::Package, a: &Ast, cur_src: str, elide: bool, tid: Typ
 
 fn render_ty_base(pkg: &loader::Package, a: &Ast, cur_src: str, elide: bool, tid: TypeId, out: &mut String) {
     if tid == TYPE_NONE {
-        // No type was ever assigned: there is nothing IN the value to render. Instance arguments
-        // recover the parameter's NAME from their declaration below; a bare hole has no declaration.
         out.push_str("_");
         return;
     }
@@ -606,7 +566,6 @@ fn render_ty_base(pkg: &loader::Package, a: &Ast, cur_src: str, elide: bool, tid
             if ty.qualifier == TypeQualifier::TYPE_QUAL_MUT as u8 {
                 out.push_str("mut ");
             } else if ty.kind == TypeKind::TYPE_POINTER && ty.qualifier == TypeQualifier::TYPE_QUAL_CONST as u8 {
-                // A bare `*T` and `*const T` are distinct types.
                 out.push_str("const ");
             }
             render_ty(pkg, a, cur_src, elide, ty.as_data.elem, out);
@@ -637,7 +596,6 @@ fn render_ty_base(pkg: &loader::Package, a: &Ast, cur_src: str, elide: bool, tid
             rt_put_name(pkg, a, cur_src, ty.module, s, out);
         },
         TypeKind::TYPE_ASSOC => {
-            // `T::Output`: the projected type, then the associated type's name.
             let it = *a.instance(ty.as_data.inst);
             render_ty(pkg, a, cur_src, elide, it.args[0], out);
             out.push_str("::");
@@ -649,7 +607,6 @@ fn render_ty_base(pkg: &loader::Package, a: &Ast, cur_src: str, elide: bool, tid
             let mut it = TyInstance {};
             let _ = a.targs_of(tid, &mut it);
             if rt_tuple(pkg, it.module) {
-                // A tuple shows as it is written: `(A, B)`.
                 out.push_str("(");
                 for i in 0..it.n {
                     if i != 0 {
@@ -663,7 +620,6 @@ fn render_ty_base(pkg: &loader::Package, a: &Ast, cur_src: str, elide: bool, tid
             let ma = rt_ast(pkg, a, it.module);
             let s = ma.at_const(ma.ext_name(it.decl)).as_data.name.text;
             rt_put_name(pkg, a, cur_src, it.module, s, out);
-            // A qualified name drops the trailing arguments that equal their parameter's default.
             let mut shown = it.n;
             while elide && shown > 0 && default_arg(ma, it.decl, shown - 1, a, it.args[(shown - 1) as usize]) {
                 shown -= 1;
@@ -678,8 +634,7 @@ fn render_ty_base(pkg: &loader::Package, a: &Ast, cur_src: str, elide: bool, tid
                 }
                 let ai = it.args[i as usize];
                 if ai == TYPE_NONE || a.type_at(ai).kind == TypeKind::TYPE_ERROR {
-                    // An argument inference never filled: name the declaration's own parameter;
-                    // `UInt<BITS>` says WHAT is undetermined, where `UInt<?>` said nothing.
+                    // Name the undetermined parameter (`UInt<BITS>`) rather than `?` when a declaration exists.
                     let gens = ma.ext(it.decl).aggregate.generics;
                     if i as u32 < gens.len {
                         let gid = ma.list(gens)[i as usize];
@@ -710,11 +665,9 @@ fn render_ty_base(pkg: &loader::Package, a: &Ast, cur_src: str, elide: bool, tid
         },
         TypeKind::TYPE_CONST => out.push_str(ty.cval().to_string().as_str()),
         TypeKind::TYPE_CONST_EXPR => {
-            // Printed from the canonical form rather than as written: two of these failing to match is the
-            // one diagnostic this type produces, and the forms are what differ.
+            // Render the canonical linear form rather than source spelling so mismatches show why forms differ.
             let l = a.const_lin_at(ty.as_data.inst);
             let mut t = String::from_str("{");
-            // A divisor covers the whole sum: `{(N + 63) / 64}`.
             let mut parts: u32 = pick(l.k.is_zero(), 0u32, 1u32);
             for i in 0..l.n {
                 parts += pick(l.c[i as usize].is_zero(), 0u32, 1u32);
@@ -724,6 +677,7 @@ fn render_ty_base(pkg: &loader::Package, a: &Ast, cur_src: str, elide: bool, tid
                 t.push_str("(");
             }
             for i in 0..l.n {
+                // Safety: `i < l.n`, bounded by `ConstLin.c` capacity.
                 let c = unsafe &l.c[i as usize];
                 if c.is_zero() {
                     continue;
@@ -755,8 +709,6 @@ fn render_ty_base(pkg: &loader::Package, a: &Ast, cur_src: str, elide: bool, tid
             out.push_str(&t);
         },
         TypeKind::TYPE_FIELD_PROJECTION => {
-            // The symbolic per-field type of a reflection loop: name it by what it projects, a field or
-            // (a `variants` or `payloads` loop's) a payload.
             let pa = rt_ast(pkg, a, ty.module);
             let it = pa.ext(ty.as_data.proj.binder).for_stmt.iterable;
             let mut cl = pa.at_const(it).as_data.call.callee;
@@ -869,13 +821,14 @@ fn canon_type_hash(pkg: &loader::Package, m: ModuleId, tid: TypeId, h0: u64, dep
     }
 }
 
-/// Deterministic canonical type identity hash (`Reflect::type_id::<T>()`): module-path-qualified
-/// so identically named structs in different modules never collide, and independent of `ModuleId`/`TypeId`.
+/// Compute a deterministic module-path-qualified FNV-1a hash for `Reflect::type_id::<T>()`.
+/// Independent of `ModuleId` and `TypeId` assignment order so identically named structs in
+/// different modules never collide.
 pub(package) fn canon_type_id(pkg: &loader::Package, m: ModuleId, tid: TypeId) u64 {
     return canon_type_hash(pkg, m, tid, 14695981039346656037u64, 0);
 }
 
-/// Structural equality of two concrete types across modules.
+/// Test structural equality of two concrete types across module pools (depth-capped at 32).
 pub(package) fn same_concrete_type(pkg: &loader::Package, m1: ModuleId, t1: TypeId, m2: ModuleId, t2: TypeId) bool {
     return same_concrete_type_i(pkg, m1, t1, m2, t2, 0);
 }
@@ -936,7 +889,6 @@ fn same_concrete_type_i(pkg: &loader::Package, m1: ModuleId, t1: TypeId, m2: Mod
     }
 }
 
-/// Whether declaration `(dm, dnode)` carries at least one custom attribute of concrete type `(am, aty)`.
 pub(package) fn decl_has_custom_attr(pkg: &loader::Package, dm: ModuleId, dnode: NodeId, am: ModuleId, aty: TypeId) bool {
     if dnode == NODE_NONE || aty == TYPE_NONE {
         return false;

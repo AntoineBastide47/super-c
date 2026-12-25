@@ -1,10 +1,6 @@
-// Latest-value watch channel: one `Sender<T>` publishes updates and any number of cloneable
-// `Receiver<T>` handles observe the latest value and wait for changes. Import with
-// `import std::parallel::watch;`.
-//
-// Intermediate updates between two observations are coalesced into the latest value. Every
-// wait is task-aware and honors cancellation and `task::within`.
-
+// Single-producer multi-consumer latest-value watch channel (`Sender<T>`, `Receiver<T>`).
+// Intermediate writes between observations coalesce to the newest value tracked by a monotonic
+// version counter. All waits are task-aware and honor cancellation and `task::within` deadlines.
 import std::parallel::arc as arc;
 import std::parallel::runtime as runtime;
 import std::parallel::sync as sync;
@@ -22,19 +18,18 @@ struct WatchInner<T> {
     cv: sync::Condvar,
 }
 
-/// The publishing half of a watch channel. Dropping it closes the channel and wakes receivers.
+/// Publishing half of a watch channel; dropping closes the channel and wakes waiting receivers.
 pub struct Sender<T: Send + Clone> {
     inner: arc::Arc<WatchInner<T>>,
 }
 
-/// A cloneable observing handle of a watch channel, tracking the last version it saw.
+/// Cloneable observing half of a watch channel tracking the last version observed.
 pub struct Receiver<T: Send + Clone> {
     inner: arc::Arc<WatchInner<T>>,
     seen: u64,
 }
 
-/// Create a watch channel initialized with `initial`. The initial receiver starts with version
-/// 0 already marked as seen, so `changed()` waits for the first `send()`.
+/// Create a watch channel initialized with `initial` (version 0 already marked seen on the initial receiver).
 pub fn channel<T: Send + Clone>(initial: T) (Sender<T>, Receiver<T>) {
     let inner = arc::Arc::<WatchInner<T>>::new(
         WatchInner::<T> {
@@ -60,8 +55,7 @@ fn effective_deadline(deadline: u64) u64 {
 }
 
 extend<T: Send + Clone> Sender<T> {
-    /// Publish a new value, advancing the version and waking all waiting receivers.
-    /// Returns `true` when at least one receiver is alive.
+    /// Publish `value`, increment the version, and wake all waiting receivers; returns `true` if any receiver is live.
     pub fn send(self: &Sender<T>, value: T) bool {
         let mut g = self.inner.get().state.lock();
         let st = g.get_mut();
@@ -72,13 +66,13 @@ extend<T: Send + Clone> Sender<T> {
         return has_rx;
     }
 
-    /// Return a clone of the current value.
+    /// Return a clone of the latest published value.
     pub fn get(self: &Sender<T>) T {
         let g = self.inner.get().state.lock();
         return g.get().value.clone();
     }
 
-    /// Create a new receiver initialized to the current version.
+    /// Create a new [`Receiver`] positioned at the current version.
     pub fn subscribe(self: &Sender<T>) Receiver<T> {
         let ver: u64;
         {
@@ -90,13 +84,13 @@ extend<T: Send + Clone> Sender<T> {
         return Receiver::<T> { inner: self.inner.clone(), seen: ver };
     }
 
-    /// Number of currently live receivers.
+    /// Return the number of currently live receivers.
     pub fn receiver_count(self: &Sender<T>) usize {
         let g = self.inner.get().state.lock();
         return g.get().receivers;
     }
 
-    /// True when no receivers remain alive.
+    /// Return `true` when no receivers remain alive.
     pub fn is_closed(self: &Sender<T>) bool {
         return self.receiver_count() == 0;
     }
@@ -114,13 +108,13 @@ extend<T: Send + Clone> Sender<T> as Free {
 }
 
 extend<T: Send + Clone> Receiver<T> {
-    /// Return a clone of the latest value without marking it as seen.
+    /// Return a clone of the latest value without marking its version seen.
     pub fn get(self: &Receiver<T>) T {
         let g = self.inner.get().state.lock();
         return g.get().value.clone();
     }
 
-    /// Return a clone of the latest value and mark the current version as seen.
+    /// Return a clone of the latest value and mark the current version seen.
     pub fn get_and_update(self: &mut Receiver<T>) T {
         let g = self.inner.get().state.lock();
         let st = g.get();
@@ -128,19 +122,19 @@ extend<T: Send + Clone> Receiver<T> {
         return st.value.clone();
     }
 
-    /// True if a newer value has been published since this receiver last marked seen.
+    /// Return `true` if a newer version has been published since this receiver last observed one.
     pub fn has_changed(self: &Receiver<T>) bool {
         let g = self.inner.get().state.lock();
         return g.get().version != self.seen;
     }
 
-    /// Wait until a newer value is published. Returns `true` and marks the new version seen,
-    /// or `false` if the sender dropped, the task was cancelled, or `task::within` expired.
+    /// Wait until a newer version is published and mark it seen; returns `false` on sender drop,
+    /// cancellation, or `task::within` deadline expiration.
     pub fn changed(self: &mut Receiver<T>) bool {
         return self.changed_until(0);
     }
 
-    /// Wait until a newer value is published or `deadline` passes.
+    /// Wait until a newer version is published or monotonic `deadline` (`0` means unbounded) elapses.
     pub fn changed_until(self: &mut Receiver<T>, deadline: u64) bool {
         let eff_dl = effective_deadline(deadline);
         let g = self.inner.get().state.lock();
@@ -167,7 +161,7 @@ extend<T: Send + Clone> Receiver<T> {
         }
     }
 
-    /// Wait up to `d` for a newer value.
+    /// Wait up to `d` for a newer version to be published.
     pub fn changed_timeout(self: &mut Receiver<T>, d: time::Duration) bool {
         return self.changed_until(time::deadline_in(d));
     }

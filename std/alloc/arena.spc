@@ -1,31 +1,8 @@
-// Arena<'b, A = Global>: a monotonic bump allocator, after C++ `std::pmr::monotonic_buffer_resource`
-// ([mem.res.monotonic.buffer]). Containers take its `ArenaAlloc` handle: `Vector::new_in(arena.allocator())`.
-//
-// Memory comes from an optional caller buffer (`with_buffer`), then from chunks requested from the upstream
-// allocator `A`. The first chunk is 4 KiB (one page: a short-lived arena costs one small request); each next
-// chunk doubles, as `Vector` capacity does, up to 64 MiB. The arena owns its chunks as values in a `Vector`
-// from `A` (one record of four words per chunk).
-// So N bytes take O(log N) upstream calls (then one per 64 MiB), and for blocks small next to the chunks
-// the chunks hold at most about twice the bytes handed out. After a caller buffer of n bytes, the first
-// chunk is the larger of 4 KiB and 2n. A request that does not fit the current chunk gets a new chunk, of
-// its own size when that is larger; the rest of the previous chunk stays unused.
-//
-// - `alloc`: O(1), a cursor bump; amortized O(1) with the chunk requests. Each block is aligned to its
-//   request, any power of two. Overhead: no per-block header, only the padding to the alignment.
-// - `dealloc`: O(1). It frees nothing, except a block that ends at the cursor (the most recent one): the
-//   cursor moves back to the block's start, so blocks freed in reverse order are all reclaimed.
-// - `realloc`: O(1) in place when the block ends at the cursor and the new size fits the chunk, or when the
-//   size shrinks; otherwise a new block and a copy of the old bytes, and the old block stays used.
-// - `reset`: O(chunks). Every block becomes invalid. The largest chunk stays for reuse, the others go back
-//   upstream, and allocation starts again in the caller buffer.
-// - Zero-size requests return a non-null pointer aligned to the request, with no memory behind it.
-//
-// Lifetimes: an `Arena<'b>` cannot outlive the buffer it borrows for `'b`; an `ArenaAlloc<'a>` borrows its
-// arena, so a container that holds one cannot outlive the arena, and `reset` and a move of the arena wait
-// until no handle is live. Thread safety: an `Arena` is `Send` when `A` is, never `Sync`; a handle is
-// neither. Exhaustion: the upstream allocator decides (`Global` aborts, `NoAlloc` panics); a size whose
-// chunk does not fit a `usize` panics. The arena never returns null.
-
+// Monotonic bump allocator over an optional caller buffer and geometrically growing chunks from `A`.
+// Chunks start at 4 KiB (or twice the caller buffer) and double up to 64 MiB; allocations bump in
+// O(1) amortized time with no per-block header, and reverse-order frees reclaim immediately.
+// `Arena` is `Send` when `A` is `Send` and never `Sync`; [`ArenaAlloc`] handles borrow the arena and
+// prevent moving, resetting, or freeing it while any handle is live.
 import std::alloc::block as blk;
 import std::mem::ptr;
 
@@ -33,15 +10,10 @@ extern "C" {
     fn memcpy(dst: *mut void, src: *const void, n: usize) *mut void;
 }
 
-// The alignment of every chunk requested upstream, and of the data after its header: what `malloc` gives
-// without an over-aligned request (16 bytes on 64-bit targets, 8 on wasm32).
 const CHUNK_ALIGN: usize = 2 * sizeof(usize);
 const CHUNK_SIZE_INITIAL: usize = 4096;
-// The geometric chunk size stops growing here; a larger request still gets a chunk that fits it.
 const CHUNK_SIZE_GROWTH_MAX: usize = 1 << 26;
 
-// The first address at or after `p` that is a multiple of `mask + 1`, a power of two: at most `mask`
-// bytes after it, in a region that holds `mask` bytes past `p` before `end`.
 @always_inline
 const fn round_up(p: *mut u8, end: *mut u8, mask: usize) *mut u8
     requires mask < usize::MAX && (mask & mask + 1) == 0 && (p as usize) as int + mask as int <= (end as usize) as int
@@ -50,44 +22,59 @@ const fn round_up(p: *mut u8, end: *mut u8, mask: usize) *mut u8
     return unsafe (p + ((p as usize).wrapping_neg() & mask));
 }
 
-// The bump state. `base` is never null, so a null pointer (an empty container's buffer) never ends at the
-// cursor.
+// Sentinel non-null `base` prevents null pointers from empty containers from matching the cursor.
 struct ArenaState<A: Allocator>
     invariant self.base != null && self.base as usize <= self.cur as usize && self.cur as usize <= self.end as usize && (self.buf_len == 0 || self.buf != null && (self.buf as usize) as int + self.buf_len as int <= usize::MAX as int) && self.next_size <= CHUNK_SIZE_GROWTH_MAX
 {
-    cur: *mut u8, // next free byte of the current region
-    end: *mut u8, // one past the current region
-    base: *mut u8, // start of the current region
-    used_closed: usize, // bytes used in the regions before the current one
-    chunks: Vector<blk::RawBlock<A>, A>, // chunks in use, oldest first
-    spare: Option<blk::RawBlock<A>>, // the chunk `reset` kept, not in use
-    buf: *mut u8, // the caller buffer
-    buf_len: usize, // its length; 0 when there is none
-    reserved: usize, // bytes of the chunks held, `spare` included
-    next_size: usize, // size of the next chunk requested upstream
+    cur: *mut u8,
+    end: *mut u8,
+    base: *mut u8,
+    used_closed: usize,
+    chunks: Vector<blk::RawBlock<A>, A>,
+    spare: Option<blk::RawBlock<A>>,
+    buf: *mut u8,
+    buf_len: usize,
+    reserved: usize,
+    next_size: usize,
     upstream: A,
 }
 
-/// A monotonic bump allocator over an optional caller buffer and chunks from `A`. Owns its chunks and
-/// returns them upstream when freed. Containers allocate through `allocator()`.
+/// Monotonic bump allocator backed by an optional caller buffer and chunks from upstream `A`.
+///
+/// Containers allocate through handles returned by [`Arena::allocator`]. Chunks are owned by the
+/// arena and returned to `A` when dropped or discarded by [`Arena::reset`].
+///
+/// ```superc
+/// # import std::alloc::arena;
+/// # fn main() i32 {
+/// let a = arena::Arena::<Global>::new();
+/// let mut v = Vector::<i32, arena::ArenaAlloc<Global>>::new_in(a.allocator());
+/// v.push(10);
+/// v.push(20);
+/// assert(v.len() == 2);
+/// assert(a.bytes_used() >= 8);
+/// # return 0;
+/// # }
+/// ```
 pub struct Arena<'b, A: Allocator = Global> {
     state: UnsafeCell<ArenaState<A>>,
 }
 
-/// The `Allocator` handle of an `Arena`: one pointer, `Copy`, valid while the arena is borrowed for `'a`.
+/// Borrowed `Allocator` handle for an [`Arena`].
+///
+/// Ownership: each handle borrows the arena for `'a`; the arena cannot be reset, moved, or freed
+/// while any handle is live.
 @derive(Copy)
 pub struct ArenaAlloc<'a, A: Allocator = Global> {
     state: *mut ArenaState<A>,
 }
 
-// The address of an empty region: non-null and aligned, never dereferenced.
 const fn empty_region() *mut u8
     ensures |r| r != null
 {
     return ptr::from_addr_mut::<u8>(CHUNK_ALIGN);
 }
 
-// The chunk size after `n`: twice as large, up to `CHUNK_SIZE_GROWTH_MAX`.
 const fn grown(n: usize) usize
     ensures |r| r <= CHUNK_SIZE_GROWTH_MAX
 {
@@ -122,7 +109,6 @@ extend<A: Allocator> ArenaState<A> {
         return s;
     }
 
-    // Point the cursor at the start of the caller buffer, or at an empty region when there is none.
     const fn restart(self: &mut Self)
         ensures self.base == self.cur && self.cur as usize <= self.end as usize && self.used_closed == 0
         ensures self.chunks.view().len() == old(self.chunks.view().len())
@@ -159,7 +145,6 @@ extend<A: Allocator> ArenaState<A> {
         return self.alloc_slow(size, align);
     }
 
-    // The request does not fit the current region: take the spare chunk or a new one from upstream.
     @noinline
     unsafe fn alloc_slow(self: &mut Self, size: usize, align: usize) *mut void
         requires size as int <= isize::MAX as int && align != 0 && (align & align - 1) == 0
@@ -172,9 +157,7 @@ extend<A: Allocator> ArenaState<A> {
         if size == 0 {
             return ptr::from_addr_mut::<void>(align);
         }
-        // The padding that aligns the data at the chunk's start: at most `align - 1` bytes.
         let pad_max = align - 1;
-        // No block is larger than `isize::MAX` bytes.
         let limit = isize::MAX as usize;
         if pad_max > limit || size > limit - pad_max {
             panic("Arena: allocation size overflow");
@@ -186,8 +169,6 @@ extend<A: Allocator> ArenaState<A> {
         return p;
     }
 
-    // Make the spare chunk when it holds `need` bytes, else a new chunk of at least `need` bytes, the
-    // current region, empty.
     fn open_chunk(self: &mut Self, need: usize)
         requires need != 0 && need as int <= isize::MAX as int
         panics if self.reserved as int + CHUNK_SIZE_GROWTH_MAX as int + need as int > usize::MAX as int || self.chunks.view().len() + 1 > Vector::<
@@ -214,7 +195,6 @@ extend<A: Allocator> ArenaState<A> {
         self.use_chunk(c);
     }
 
-    // Keep chunk `c` in use and make it the current region, empty.
     fn use_chunk(self: &mut Self, c: blk::RawBlock<A>)
         panics if self.chunks.view().len() + 1 > Vector::<blk::RawBlock<A>, A>::max_len()
         ensures self.base == self.cur && (self.end as usize) as int - (self.base as usize) as int == old(c.size()) as int
@@ -229,8 +209,6 @@ extend<A: Allocator> ArenaState<A> {
         self.chunks.push(c);
     }
 
-    // The block of the current region that ends at the cursor gives its bytes back. Integer arithmetic:
-    // `ptr` may be null with a zero size.
     @always_inline
     unsafe const fn dealloc(self: &mut Self, ptr: *mut void, size: usize)
         ensures self.base == old(self.base) && self.end == old(self.end)
@@ -265,7 +243,6 @@ extend<A: Allocator> ArenaState<A> {
         return p;
     }
 
-    // Keep the largest chunk as the spare, return the others upstream.
     fn reset(self: &mut Self)
         ensures self.base == self.cur && self.used_closed == 0 && self.chunks.view().len() == 0
     {
@@ -300,15 +277,17 @@ extend<A: Allocator> ArenaState<A> {
 }
 
 extend<'b, A: Allocator> Arena<'b, A> {
-    /// An empty arena whose chunks come from `upstream`; it requests nothing before the first `alloc`.
+    /// Create an empty arena backed by `upstream` without requesting chunks until the first allocation.
     pub const fn new_in(upstream: A) Arena<'b, A>
         panics if false
     {
         return Arena::<A> { state: UnsafeCell::<ArenaState<A>>::new(ArenaState::<A>::new(null, 0, upstream)) };
     }
 
-    /// An arena that allocates from `buf` first and from chunks of `upstream` once `buf` is full. It
-    /// borrows `buf` for `'b` and never frees it.
+    /// Create an arena that allocates from `buf` first and falls back to `upstream` once `buf` fills.
+    ///
+    /// Ownership: borrows `buf` for `'b` and never frees it.
+    /// Panics: `buf` is non-empty with a null pointer or wraps past `usize::MAX`.
     pub const fn with_buffer_in(buf: []'b mut u8, upstream: A) Arena<'b, A>
         panics if buf.len != 0 && (buf.ptr == null || (buf.ptr as usize) as int + buf.len as int > usize::MAX as int)
     {
@@ -319,29 +298,33 @@ extend<'b, A: Allocator> Arena<'b, A> {
         return Arena::<A> { state: UnsafeCell::<ArenaState<A>>::new(st) };
     }
 
-    /// The allocator handle for containers. Every copy borrows the arena: it cannot be reset, moved or
-    /// freed while a handle is live.
+    /// Return a `Copy` [`ArenaAlloc`] handle bound to this arena borrow.
     pub const fn allocator(self: &Self) ArenaAlloc<A>
         panics if false
     {
         return ArenaAlloc::<A> { state: self.state.get() };
     }
 
-    /// Invalidate every block: keep the largest chunk for reuse, return the other chunks upstream, and
-    /// start again at the caller buffer. O(chunks).
+    /// Rewind the arena to the caller buffer, keeping the largest chunk as a spare and returning all
+    /// other chunks to the upstream allocator.
+    ///
+    /// Complexity: O(chunks).
     pub fn reset(self: &mut Self) {
         unsafe (*self.state.get()).reset();
     }
 
-    /// Bytes of the blocks handed out since construction or `reset`, with their alignment padding, minus
-    /// the blocks rolled back by `dealloc` or a shrinking `realloc`.
+    /// Return bytes handed out since construction or the last [`Arena::reset`], including alignment
+    /// padding and excluding LIFO-reclaimed bytes.
+    ///
+    /// Panics: total used bytes overflow `usize`.
     pub const fn bytes_used(self: &Self) usize
         panics if true
     {
         return self.state.get_ref().bytes_used();
     }
 
-    /// Bytes the arena can hand out without new chunks: the caller buffer and every chunk it holds.
+    /// Return total bytes currently available without requesting new chunks (caller buffer plus held
+    /// chunks).
     pub const fn bytes_reserved(self: &Self) usize
         panics if true
     {
@@ -351,15 +334,17 @@ extend<'b, A: Allocator> Arena<'b, A> {
 }
 
 extend<'b, A: Allocator + Default> Arena<'b, A> {
-    /// An empty arena over a default-constructed upstream allocator.
+    /// Create an empty arena over a default-constructed upstream allocator.
     pub fn new() Arena<'b, A>
         panics if false
     {
         return Arena::<A>::new_in(A::default());
     }
 
-    /// `with_buffer_in` with a default-constructed upstream allocator. `Arena::<NoAlloc>::with_buffer`
-    /// never touches the heap: a request past the buffer panics.
+    /// Create an arena over `buf` with a default-constructed upstream allocator.
+    ///
+    /// Panics: `buf` is non-empty with a null pointer or wraps past `usize::MAX`.
+    /// Note: pair with `NoAlloc` to panic instead of touching the heap when `buf` is exhausted.
     pub fn with_buffer(buf: []'b mut u8) Arena<'b, A>
         panics if buf.len != 0 && (buf.ptr == null || (buf.ptr as usize) as int + buf.len as int > usize::MAX as int)
     {
@@ -367,10 +352,9 @@ extend<'b, A: Allocator + Default> Arena<'b, A> {
     }
 }
 
-// The handle reaches the state through a raw pointer while other handles exist: no method keeps a
-// reference to the state past its return, and the borrow of the arena keeps the state alive.
+// Safety: handles are neither Send nor Sync and borrow the arena, so only one thread accesses
+// `ArenaState` and no reference outlives a single `Allocator` call.
 extend<'a, A: Allocator> ArenaAlloc<'a, A> as Allocator {
-    // A block of a chunk: not null, aligned as asked.
     pub spec fn owns(ptr: *mut void, size: usize, align: usize) bool {
         return ptr != null && align != 0 && (ptr as usize & align - 1) == 0;
     }
@@ -397,5 +381,5 @@ extend<'b, A: Allocator + Default> Arena<'b, A> as Default {
     }
 }
 
-// The arena owns its chunks, and a handle cannot outlive the borrow that pins it to one thread.
+// Safety: `Arena` owns its chunks and cannot move while any `ArenaAlloc` borrow is live.
 unsafe extend<'b, A: Allocator + Send> Arena<'b, A> as Send {}

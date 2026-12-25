@@ -1,27 +1,8 @@
-// The optimizer of an optimizing build: one walk of a LIR body's dominator tree, after Click's global
-// value numbering and Cranelift's scoped elaboration (Fallin 2026: the hash-consed dominator walk carries
-// most of the gain of its e-graph). Each instruction is rewritten in place as the walk reaches it:
-//
-// - its operands take the values that replaced theirs;
-// - an operation of constants folds to a constant by the evaluator's own arithmetic (`le::int_fold`),
-//   an identity (`x + 0`, `x * 1`, `x & x`, ...) to its operand, a branch on a constant to a jump;
-// - a pure operation a dominating block already computed becomes that value;
-// - a load of a place a dominating instruction read or stored in the same memory state becomes that
-//   value (each write starts a memory state, and a block whose one predecessor is its dominator
-//   continues that block's last);
-// - a branch whose sides reach one block, each directly or through an empty block, becomes a jump whose
-//   arguments that differ by side are selects on its condition (if-conversion);
-// - an unsigned comparison an edge into a dominating block decides, through the minimums its bound is
-//   (`i <u min(a, b)`: `i <u a` and `i <u b`), decides the same comparison of other values (a bounds
-//   check of a loop over the shorter of two slices);
-// - a load of read-only data folds to the constant it reads;
-// - a pure operation of loop-invariant operands that cannot trap moves to the loop's preheader, and so
-//   does a load of a field of a slot, a data symbol, an aggregate parameter or a reference parameter's
-//   referent in a loop that writes none of the memory it may read (`classes`: an exclusive reference
-//   parameter's referent is reached through that parameter alone).
-//
-// A rebuild then drops what was replaced and places what moved, and the lowering's `tidy` removes what
-// nothing uses. Every step is linear in the body, the loop membership tests in its nesting depth.
+// LIR optimizer: single-pass dominator-tree GVN, scoped elaboration, and interprocedural passes.
+// Consumes lowered `Body` values in `Package`, rewriting instructions in place via constant folding,
+// CSE, tag-partitioned load forwarding, if-conversion, range/order reasoning, and loop hoisting.
+// Package-level passes (`effects`, `levels`, `dead_args`, `internalize_and_prune`, `merge_funcs_jobs`)
+// enforce canonical ordering and TUC invariance so clean and cached builds emit identical object bytes.
 import lir::ir as *;
 import lir::ir as ir;
 import ir::core as core;
@@ -44,7 +25,6 @@ import std::platform::clock as pclock;
 import ast::ast as ast;
 import std::spec::arith as arith;
 
-// `Opt.repl` of an instruction without a value that the rebuild drops.
 const DROPPED: u32 = 0xFFFFFFFE;
 
 struct DecideCtx {
@@ -55,8 +35,6 @@ struct DecideCtx {
     holds: u64,
 }
 
-// Zero-allocation iterator over every incoming edge `(pb, ed)` into block `k`, deduplicating
-// predecessor blocks that appear more than once in `preds`.
 struct PredEdges {
     start: u32,
     x: u32,
@@ -153,67 +131,42 @@ extend PredEdges {
         return false;
     }
 }
-// `Opt::ret_chunks` joins at most RUN_MAX result stores before a return.
 const RUN_MAX: usize = 16;
-// `same_params` compares the parameters of loop headers of at most SAME_MAX of them.
 const SAME_MAX: u32 = 16;
-// `Opt::sb` for an instruction more than one other block reads.
 const MANY: u32 = 0xFFFFFFFE;
 
-// `agg_params` follows an entry parameter through at most this many edges (copies inside copies).
 const AGG_ROUNDS: u32 = 4;
 
-// `coalesce_checks` reads at most this many checks after the first, of index offsets below COALESCE_OFFSET.
 const COALESCE_BLOCKS: usize = 16;
 const COALESCE_OFFSET: u64 = 1u64 << 32;
-// `coalesce_checks` follows at most this many of the chain's parameters.
 const COALESCE_PARAMS: usize = 64;
-// `clone_checks` takes chains of CLONE_CHECKS to CLONE_CHECKS_MAX checks (RyuJIT's MIN_CHECKS_PER_GROUP is
-// 4) that copy at most CLONE_INSTS instructions.
 const CLONE_CHECKS: usize = 4;
 const CLONE_CHECKS_MAX: usize = 16;
 const CLONE_INSTS: u32 = 64;
-// `slice_of` looks through at most NONNULL_STEPS offsets, `nonnull` as many conversions.
 const NONNULL_STEPS: u32 = 4;
-// `zero_unless_zero` looks through at most ZERO_TEST_DEPTH extensions and negations.
 const ZERO_TEST_DEPTH: u32 = 4;
 
-// The scoped tables (`Opt.log`).
 const LOG_PURE: u8 = 0;
 const LOG_MEM: u8 = 1;
 const LOG_COND: u8 = 2;
 const LOG_REL: u8 = 3;
 const LOG_UB: u8 = 4;
 const LOG_EQ: u8 = 5;
-// A lower bound's key in the bounds' table (`ub`, LOG_UB): the value's with this bit.
 const LB_KEY: u64 = 1u64 << 40;
-// The keys of the two values a value is known to be at most (`Opt::note_le`), in the bounds' table.
 const UP_KEY: u64 = 1u64 << 41;
 const UP2_KEY: u64 = 1u64 << 42;
-// The key of a value known to be at least 0 as a signed value (`Opt::param_bounds`), in the bounds' table.
 const NN_KEY: u64 = 1u64 << 43;
-// `Opt::edge_value` follows at most THROUGH_MAX edges.
 const THROUGH_MAX: u32 = 4;
-// `ub` key of a value that is nonzero (`param_bounds`: a header parameter every edge in proves nonzero).
 const NZ_KEY: u64 = 1u64 << 44;
-// The keys of a value's signed bounds from below and from above (`Opt::srange`), in the bounds' table: a
-// constant's value shifted left by 2, plus 1 + the offset (-1, 0 or 1) the bound adds to it (`signed_bound`).
 const SLO_KEY: u64 = 1u64 << 45;
 const SHI_KEY: u64 = 1u64 << 46;
-// Sentinel `SLO_KEY` / `SHI_KEY` payloads relative to the signed extremes (`signed_bound`):
-// `SB_MIN_P | d` is `tmin + 1 + d`, `SB_MAX_M | d` is `tmax - 1 - d` (`d` in 0..4), disjoint from `NONE`.
+// Sentinel `SLO_KEY`/`SHI_KEY` payloads relative to signed extremes (`SB_MIN_P | d` = `tmin + 1 + d`,
+// `SB_MAX_M | d` = `tmax - 1 - d`, `d` in `0..4`), disjoint from `NONE`.
 const SB_MIN_P: u32 = 0xFFFFFFF0;
 const SB_MAX_M: u32 = 0xFFFFFFF4;
-// The key of a value from before a loop that a counter down from it stays at most as a signed value
-// (`Opt::signed_counter`), in the bounds' table.
 const SHV_KEY: u64 = 1u64 << 47;
-// The key of a value the branches in scope keep other than the value (`Opt::order_facts`), in the bounds' table.
 const NE_KEY: u64 = 1u64 << 48;
-// The key of a value's proved unsigned additive room (`v <= MAX - r`, from non-overflowing unsigned
-// `O_ADDO` / `O_SUBO` in `Opt::order_facts`), in the bounds' table.
 const ROOM_KEY: u64 = 1u64 << 49;
-// Scoped prover-assumption keys in `ub` (`LOG_UB`): float class flags (`AF_*`), pointer alignment
-// `align_log2`, proved non-null pointer, and known-zero bit masks (low/high 32-bit halves).
 const FKNOWN_KEY: u64 = 1u64 << 50;
 const ALIGN_KEY: u64 = 1u64 << 51;
 const NONNULL_KEY: u64 = 1u64 << 52;
@@ -224,119 +177,70 @@ const KONE_HI_KEY: u64 = 1u64 << 56;
 const KBITS_KEYS: u64 = KZERO_LO_KEY | KZERO_HI_KEY | KONE_LO_KEY | KONE_HI_KEY;
 const UB_PLAIN_KEY: u64 = 1u64 << 63;
 const UB_PLAIN_TAG: u32 = (UB_PLAIN_KEY >> 40) as u32;
-// `Opt::overwrite` keeps at most PEND_MAX stores (PEND_FP_MAX in small FP-heavy bodies), and a fill of at most FILL_MAX bytes.
 const PEND_MAX: u32 = 8;
 const PEND_FP_MAX: u32 = 32;
 const FILL_MAX: u32 = 512;
-// `Opt::results_in_place`' mark of a slot some other instruction uses.
-const BAD_USE: u32 = 0xFFFFFFFE;
-// `Opt::results_in_place` looks at most at this many instructions of a body between calls and copies.
+const BAD_USE: u32 = 0xFFFFFFFE; // sentinel in `results_in_place` marking a slot with non-elidable uses
 const IN_PLACE_WORK: u32 = 1 << 18;
-// `Opt::zero_fills` merges stores of 0 into a fill when they cover at least RUN_FILL bytes; where stores
-// pair (`Package.store_pairs`), at most FILL_INLINE (the generators store those bytes themselves:
-// `codegen::place::MEM_INLINE`) or at least FILL_CALL (a call of `memset` is then smaller than the pairs);
-// where a fill is always a call (`Package.fill_inline` false), at least FILL_CALL.
 const RUN_FILL: i64 = 16;
 const FILL_INLINE: i64 = 128;
 const FILL_CALL: i64 = 1024;
-// `Opt::ubound` follows at most UB_DEPTH instructions.
 const UB_DEPTH: u32 = 4;
-// `Opt::room` follows at most ROOM_DEPTH facts and differences.
 const ROOM_DEPTH: u32 = 3;
-// An if-conversion makes at most MAX_SELECTS selects; the values an order fact's bound is at most are
-// followed MIN_DEPTH deep (`Opt::upper_parts`).
 const MAX_SELECTS: u32 = 2;
-// The instructions but constants an if-conversion moves out of its two sides (`Opt::speculate`); in a loop,
-// where a branch a select replaces may stand between the body and the vectorizer, SPEC_LOOP.
 const SPEC_MAX: u32 = 4;
 const SPEC_LOOP: u32 = 8;
-// `ConstSlot::find` follows address chains at most CONST_PASSES deep.
 const CONST_PASSES: u32 = 8;
-// `bit_set` takes at most SET_MAX comparisons.
 const SET_MAX: usize = 16;
-// `param_slots` copies by-value aggregates of at most PSLOT_MAX bytes into slots.
 const PSLOT_MAX: u32 = 64;
-// `dead_allocs` takes at most FRESH_MAX allocations of a body.
 const FRESH_MAX: usize = 16;
 const H2S_MAX_ONE: u32 = 256;
 const H2S_MAX_TOTAL: u32 = 1024;
 const H2S_MAX_FREES: usize = 8;
 const H2S_MAX_REALLOCS: usize = 4;
-// `flag_next` moves a flag's definition at most FLAG_REACH instructions.
 const FLAG_REACH: u32 = 8;
-// `memcmp_eq` expands counts of at most MEMCMP_MAX bytes (MEMCMP_EQ_MAX for an equality), in at most
-// MEMCMP_LOADS loads a side (MEMCMP_EQ_LOADS).
 const MEMCMP_MAX: u64 = 32;
 const MEMCMP_LOADS: u32 = 4;
 const MEMCMP_EQ_MAX: u64 = 64;
 const MEMCMP_EQ_LOADS: u32 = 8;
 const MIN_DEPTH: u32 = 3;
-// `Opt::private_load`'s answers besides a value, and the memory state of the loads it keeps.
 const PRIV_NONE: Value = VNONE;
 const PRIV_KEPT: Value = VNONE - 1;
 const PRIV_REWRITTEN: Value = VNONE - 2;
 const KEPT_STATE: u32 = NONE;
-// Private memory with more writes than this has no load promoted or kept (`private_load` scans them).
 const SLOT_WRITES_MAX: u32 = 64;
-// The loop transforms run at most LOOP_ROUNDS times per body: each round may double a loop.
-// A vector load of what scalar stores just wrote waits for them (no store forwarding): its cost in
-// instructions (`Opt::weigh`).
 const GATHER_COST: u64 = 8;
 pub(package) const LOOP_ROUNDS: u32 = 3;
-// `Opt::between_writes` visits at most BETWEEN_MAX blocks; WRITES_ALL is its answer past them.
 const BETWEEN_MAX: u32 = 64;
 const WRITES_ALL: u32 = 0x10000;
-// `Opt::join_out` keeps the facts of a join block's first JOIN_MAX parameters, of blocks with at most
-// JOIN_PREDS edges in.
 const JOIN_MAX: u32 = 8;
 const JOIN_PREDS: u32 = 8;
-// `Opt.jat` of a join block whose edges a rewrite changed during the walk: no facts.
-const JOIN_BAD: u32 = 0xFFFFFFFE;
-// `in_frame` follows at most FRAME_DEPTH values.
+const JOIN_BAD: u32 = 0xFFFFFFFE; // sentinel in `Opt.jat` marking a join block whose incoming edges changed during the walk
 const FRAME_DEPTH: u32 = 8;
-// `Opt::result_into` follows at most RESULT_HOPS copies of a call's result.
 const RESULT_HOPS: u32 = 4;
-// `Opt::counted_mask` reads operations of masks' bits at most COUNT_DEPTH deep.
 const COUNT_DEPTH: u32 = 3;
-// `Opt::preader` and `ireader` of a value several blocks read, or an edge.
 const MULTI: u32 = 0xFFFFFFFE;
-// `Opt::thread_rounds` runs at most THREAD_ROUNDS times per optimization of a body. A block an edge
-// threads through holds at most THREAD_BLOCK_MAX instructions, its terminator included, and its
-// branch's condition is followed THREAD_DEPTH instructions deep.
 const THREAD_ROUNDS: u32 = 3;
 const THREAD_BLOCK_MAX: u32 = 8;
-// `twins` compares blocks of at most TWIN_MAX instructions.
 const TWIN_MAX: u32 = 16;
-// `Opt::dedup_tails` merges closed single-entry acyclic tail regions up to these limits.
 const TAIL_BLOCKS_MAX: usize = 96;
 const TAIL_INSTS_MAX: usize = 512;
-// The depth of the sums `inv_val` reads as invariant.
 const INV_DEPTH: u32 = 3;
-// The instructions of each side `hoist_common` compares, and the maximum unique arms it inspects.
 const COMMON_MAX: u32 = 24;
 const COMMON_ARMS_MAX: usize = 32;
 const THREAD_DEPTH: u32 = 4;
-// `cond_fact` and `eq_const` read conditions joined by `and` and `or` this many levels deep: a chain of
-// conditional comparisons (`codegen::live`'s, 8).
 const CCMP_DEPTH: u32 = 8;
-// `Opt::implied` follows a parameter back through at most IMPLY_FAN edges into its block.
 const IMPLY_FAN: u32 = 4;
-// A write carries at most RECENT_MAX of the places known last into its memory state (`Opt::carry`);
-// small FP-heavy bodies (e.g. peeled n-body loops) widen within-block tracking to RECENT_FP_MAX.
 const RECENT_MAX: usize = 16;
 const RECENT_FP_MAX: usize = 48;
-// The analyses `Opt::tables` keeps for the body at hand (`Opt.kept`), each level with those before it.
 const K_NONE: u8 = 0;
-const K_CFG: u8 = 1; // `cfg` (`succ_at`, `succs`, `order`, `rpo`, `cfg_cyclic`)
-const K_GRAPH: u8 = 2; // `graph`
-const K_DOM: u8 = 3; // `dominators`
-const K_NEST: u8 = 4; // `nest`
-const K_MEM: u8 = 5; // `memory`
-const K_SLOTS: u8 = 6; // `slot_writes`
+const K_CFG: u8 = 1;
+const K_GRAPH: u8 = 2;
+const K_DOM: u8 = 3;
+const K_NEST: u8 = 4;
+const K_MEM: u8 = 5;
+const K_SLOTS: u8 = 6;
 
-// Per-opcode classification and body/block category flags (`OP_FLAGS`).
-// Low bits (0..17) also serve as body-level (`Opt.body_ops`) and block-level (`Opt.blk_ops`)
-// presence bitmasks so passes skip bodies or blocks that contain no matching opcode.
 const OF_SLOTADDR: u32 = 1u32 << 0;
 const OF_LOAD: u32 = 1u32 << 1;
 const OF_STORE: u32 = 1u32 << 2;
@@ -512,9 +416,8 @@ const fn visit_post_table() [u8; 256] {
     return t;
 }
 
-/// The optimizer's scratch, reused from body to body.
-// Intrusive flat-array scoped hash map for `Opt::walk`: O(1) push, O(1) hash-free pop on `unwind`,
-// and zero-memset reset between walks (since `unwind(0)` leaves `head` all-`NONE`).
+// Intrusive flat-array scoped hash map for `Opt::walk`: O(1) push, O(1) hash-free pop on unwind,
+// and zero-memset reset between walks (`unwind(0)` leaves `head` all-`NONE`).
 @derive(Copy)
 struct ScopedNode {
     pub key: u64,
@@ -530,16 +433,19 @@ struct ScopedMap {
 }
 
 extend ScopedMap as Default {
+    /// Create an empty scoped map with no allocated buckets.
     pub const fn default() ScopedMap {
         return ScopedMap { head: Vector::<u32>::new(), nodes: Vector::<ScopedNode>::new(), shift: 0 };
     }
 }
 
 extend ScopedMap {
+    /// Return the number of active scoped entries.
     pub const fn len(self: &Self) usize {
         return self.nodes.len();
     }
 
+    /// Return the most recently pushed value for `key`, or `None` if absent.
     @always_inline
     pub const fn get(self: &Self, key: &u64) Option<&u32> {
         if self.nodes.len() == 0 {
@@ -558,8 +464,7 @@ extend ScopedMap {
         return None;
     }
 
-    // Most recent entry for `key` entered before `nodes.len()` reached `limit` (a dominating block's
-    // watermark in `walk`).
+    /// Return the most recent entry for `key` pushed before `nodes.len()` reached `limit`.
     pub const fn get_before(self: &Self, key: &u64, limit: u32) Option<&u32> {
         if self.nodes.len() == 0 || limit == 0 {
             return None;
@@ -596,6 +501,7 @@ extend ScopedMap {
         }
     }
 
+    /// Push a scoped `(key, val)` binding, shadowing any prior binding of `key` until popped.
     @always_inline
     pub fn push_scoped(self: &mut Self, key: u64, val: u32) {
         if unlikely(self.nodes.len() * 2 >= self.head.len()) {
@@ -608,6 +514,9 @@ extend ScopedMap {
         self.head[bkt as usize] = idx;
     }
 
+    /// Pop the most recently pushed binding, restoring its previous bucket chain head, and return its key.
+    ///
+    /// Panics: the map is empty.
     @always_inline
     pub fn pop_scoped(self: &mut Self) u64 {
         let n = self.nodes.pop().unwrap();
@@ -615,6 +524,7 @@ extend ScopedMap {
         return n.key;
     }
 
+    /// Unwind all entries and release the bucket table if its length exceeds `max_slots`.
     pub fn clear_keeping(self: &mut Self, max_slots: usize) {
         while self.nodes.len() != 0 {
             let n = self.nodes.pop().unwrap();
@@ -643,25 +553,19 @@ struct PromPlace {
     init_v: Value,
 }
 
+/// Reusable per-worker LIR optimizer state and cached CFG/dominator/loop/memory analyses.
 pub(package) struct Opt {
-    // The control flow graph: per block, its successors and predecessors as ranges of one list each.
     succ_at: Vector<u32>,
     succs: Vector<u32>,
     pred_at: Vector<u32>,
     preds: Vector<u32>,
     pub(package) edges: Vector<u32>,
-    // Per instruction of the body `memory` saw, the slots (bit: slot index, the first 64) whose address may
-    // have escaped before it on some path (`slot_escapes`); per block, those on its entry.
     sl_at: Vector<u64>,
     sl_in: Vector<u64>,
-    // `slot_escapes`' scratch: per block the escapes on its exit and those its instructions add, the
-    // worklist and its members.
     sl_bout: Vector<u64>,
     sl_bgen: Vector<u64>,
     sl_work: Vector<u32>,
     sl_queued: Vector<bool>,
-    // Reverse postorder, immediate dominators and the dominator tree (children as ranges; preorder and
-    // postorder numbers for the dominance test).
     rpo: Vector<u32>,
     order: Vector<u32>,
     idom: Vector<u32>,
@@ -669,144 +573,118 @@ pub(package) struct Opt {
     kids: Vector<u32>,
     dpre: Vector<u32>,
     dpost: Vector<u32>,
-    // Loops: per block, its innermost loop's header (NONE outside loops); per header, the header of the
-    // loop around it, its preheader (NONE: none) and the alias classes its blocks write (`class_bit`).
     inner: Vector<u32>,
     lparent: Vector<u32>,
     preh: Vector<u32>,
     writes: Vector<u64>,
-    // The alias class of each instruction's and each block parameter's value (`classes`).
     icls: Vector<u8>,
     pcls: Vector<u8>,
-    // Scoped classes (`Body.scopes`): per class, its site (NONE: a parameter's) and its roots' block;
-    // per scope, its class index; per instruction, the scope classes it belongs to; the scope classes;
-    // pinned roots; per instruction, its access's class (`acc`) for the loop transforms.
     csite: Vector<u32>,
     croot: Vector<u32>,
     sgroup: Vector<u32>,
-    cgroup: Vector<u32>, // per class, its scope group (`scope_seeds`)
-    cbase: Vector<u8>, // per class, the class its scope roots have apart from their pins (`class_flow`)
-    sroot: Vector<Value>, // per scope class, the value its roots are constant offsets from (`root_bases`)
-    smulti: Vector<bool>, // per scope class, whether its roots are offsets from two values
-    site_cls: Vector<u64>, // per `lines` entry, the scope classes of its inline site (`scope_seeds`)
+    cgroup: Vector<u32>,
+    cbase: Vector<u8>,
+    sroot: Vector<Value>,
+    smulti: Vector<bool>,
+    site_cls: Vector<u64>,
     imem: Vector<u64>,
     sbits: u64,
-    fbits: u64, // the classes of allocations' blocks (`fresh_seeds`)
-    obits: u64, // the classes of owned buffers (`owned_seeds`)
-    cnext: u32, // the first class index past the parameters' and the scopes'
-    fcall: Vector<u32>, // per class index, the allocation whose block it is (`fresh_seeds`)
-    sclass: Vector<u32>, // per slot, the class index of its memory (`slot_seeds`), NONE
-    sloop: Vector<bool>, // per slot, whether a load in a loop reads it (`slot_seeds`)
-    oparam: Vector<u32>, // per class index, the parameter whose owned buffer it is (`owned_seeds`)
-    opmask: Vector<u64>, // scratch 64-entry per-param owned-class bitmask (`owned_seeds_scan`)
-    ooff: Vector<u32>, // per class index, the owned field's offset in the parameter's referent
-    oload: Vector<u32>, // per instruction, the class index of the owned field it loads (NONE: none)
-    ostore: Vector<u32>, // per instruction, the class index of the owned field it stores into (NONE: none)
-    okeys: Vector<u64>, // the owned fields the body loads a pointer from, sorted (`owned_seeds`)
-    sroots: Vector<u64>, // the scopes' roots and class indices, `root << 32 | index`, sorted (`scope_seeds`)
-    oder: Vector<u32>, // per instruction, the parameter its address arithmetic starts from (`owned_seeds`)
-    ooffs: Vector<i64>, // per instruction, that arithmetic's constant offset (OFF_ANY: not constant)
+    fbits: u64,
+    obits: u64,
+    cnext: u32,
+    fcall: Vector<u32>,
+    sclass: Vector<u32>,
+    sloop: Vector<bool>,
+    oparam: Vector<u32>,
+    opmask: Vector<u64>,
+    ooff: Vector<u32>,
+    oload: Vector<u32>,
+    ostore: Vector<u32>,
+    okeys: Vector<u64>,
+    sroots: Vector<u64>,
+    oder: Vector<u32>,
+    ooffs: Vector<i64>,
     ipin: Vector<bool>,
     ppin: Vector<bool>,
-    // The work of a `class_flow` round, built once per `classes`: in reverse postorder, the address
-    // arithmetic and pointer selects of each reached block, then its terminator with CF_EDGES when it
-    // passes pointer block arguments.
     cf_work: Vector<u32>,
-    esc_work: Vector<u32>, // instructions `escaped` inspects (may consume a pointer operand)
-    slot_pins: Vector<u32>, // `O_SLOTADDR` instructions with an assigned `sclass` (`classes` -> `class_flow`)
-    oload_pins: Vector<u32>, // instructions with `oload[i] != NONE` (`owned_seeds` -> `class_flow`)
-    view_pins: Vector<u64>, // `i << 32 | k` for view-parameter pointer loads (`classes` -> `class_flow`)
+    esc_work: Vector<u32>,
+    slot_pins: Vector<u32>,
+    oload_pins: Vector<u32>,
+    view_pins: Vector<u64>,
     acls: Vector<u8>,
-    aobj: Vector<u32>, // per load or store, the object it accesses (`object`)
-    frz: Vector<bool>, // per instruction, a load of a read-only referent (`frozen`)
-    frz_ptr: Vector<bool>, // `frozen`'s per instruction, whether its value points into a read-only referent
-    frz_par: Vector<u32>, // `frozen`'s per instruction, entry parameter index behind nested `O_PTRADD` (NONE)
-    frz_off: Vector<i64>, // `frozen`'s per instruction, constant offset from `frz_par` (OFF_ANY)
-    frz_pp: Vector<bool>, // `frozen` scratch: non-entry pointer param read-only flags
-    frz_reach: Vector<bool>, // `frozen` scratch: reachable blocks from entry
-    frz_seen: Vector<bool>, // `frozen` scratch: blocks with an incoming reachable edge
-    frz_qblk: Vector<u32>, // `frozen` scratch: BFS queue
-    ra_dep: Vector<u64>, // `reassoc` scratch: per-block dependency bitsets
-    ra_idepth: Vector<u32>, // `reassoc` scratch: per-block instruction depths
-    ra_ldepth: Vector<u32>, // `reassoc` scratch: chain leaf depths
+    aobj: Vector<u32>,
+    frz: Vector<bool>,
+    frz_ptr: Vector<bool>,
+    frz_par: Vector<u32>,
+    frz_off: Vector<i64>,
+    frz_pp: Vector<bool>,
+    frz_reach: Vector<bool>,
+    frz_seen: Vector<bool>,
+    frz_qblk: Vector<u32>,
+    ra_dep: Vector<u64>,
+    ra_idepth: Vector<u32>,
+    ra_ldepth: Vector<u32>,
     pub(package) mark: Vector<u32>,
-    hdr: Vector<bool>, // per block, whether it heads a loop (`thread`)
-    preader: Vector<u32>, // per block parameter, the block outside its own that reads it (`thread`)
-    pcount: Vector<u8>, // per block parameter, how many instructions read it, up to 2 (`thread`)
-    icount: Vector<u8>, // per instruction, how many instructions read it, up to 2 (`readers`)
-    ireader: Vector<u32>, // per instruction, the block outside its own that reads it (`thread`)
-    in_or: Vector<bool>, // per instruction, whether an `or` reads it (`readers`, for `bit_set`)
-    counted: bool, // `icount` and `in_or` are those of the operand tables (`readers`)
-    // `dead_allocs`: the allocations, whether each may go, per block whether a path visited it, the blocks
-    // to visit, an instruction's operands.
+    hdr: Vector<bool>,
+    preader: Vector<u32>,
+    pcount: Vector<u8>,
+    icount: Vector<u8>,
+    ireader: Vector<u32>,
+    in_or: Vector<bool>,
+    counted: bool,
     fresh: Vector<u32>,
-    pub(package) pslots: bool, // whether `param_slots` may look at the body (once per body after the inliner)
-    // `divide` keeps scalar quotients and remainders by a constant for the loop vectorizer (`defer_div`,
-    // until the loop transforms ran), and whether it kept one (`deferred`).
+    pub(package) pslots: bool,
     pub(package) defer_div: bool,
     pub(package) deferred: bool,
-    pub(package) unit: u32, // the unit of the body's function (`Sym.unit`; NONE: none), for `fold_ptr`
+    pub(package) unit: u32,
     fresh_ok: Vector<bool>,
-    fresh_free: Vector<u32>, // per allocation, the block of its one free (NONE: none)
+    fresh_free: Vector<u32>,
     seen: Vector<bool>,
     fstack: Vector<u32>,
     fuses: Vector<Value>,
-    puser: Vector<u32>, // per block parameter, the last instruction that reads it (`thread`)
-    textra: Vector<u32>, // the constants `thread` made, for the walk's `extra`
-    settle: Vector<u32>, // `thread`'s settled branches: block, edge
-    trepl: Vector<u64>, // instruction << 32 | the value `thread` replaced it with, for the walk
-    // Per block parameter its block; per instruction its block (a moved one's new block), what replaced
-    // it (VNONE: nothing) and whether it moved.
+    puser: Vector<u32>,
+    textra: Vector<u32>,
+    settle: Vector<u32>,
+    trepl: Vector<u64>,
     pblock: Vector<u32>,
     blk_of: Vector<u32>,
     repl: Vector<u32>,
-    prepl: Vector<u32>, // per block parameter, the value that replaced it (VNONE: none)
-    frepl: Vector<u32>, // per checked operation, the value that replaced its flag (VNONE: none)
-    extra: Vector<u32>, // the constants the walk made, which the entry block starts with
-    aggp: u64, // the entry parameters whose loads move to the entry's start (`agg_params`)
-    aggint: u64, // per such parameter `k` below 16 and 8-byte chunk `c` below 4, bit 4k + c: an integer load reads it
-    // The largest aggregate parameter the target passes in registers: at most 32 bytes, at most
-    // `Package.arg_copy` (wasm32 none, Microsoft x64 8 bytes).
+    prepl: Vector<u32>,
+    frepl: Vector<u32>,
+    extra: Vector<u32>,
+    aggp: u64,
+    aggint: u64,
     aggregs: u32,
-    aggload: [u32; 64], // per such chunk, its load this walk made at the entry's start (`agg_chunk`), NONE
-    entry_loads: Vector<u64>, // `(param << 40 | off << 16 | mty)` -> inst id (pairs of u64) for `Body.field_rels`
-    entry_fload: Vector<u8>, // per inst: 1 when `O_LOAD` reads an entry field before any aliasing write (`Body.field_ranges`)
-    efload_dirty: Vector<u32>, // indices written in `entry_fload` this walk (sparse reset)
-    fr_params: u64, // bitmask of entry params present in `Body.field_ranges` or `Body.field_rels` (`~0` if any >= 64)
-    frel_params: u64, // bitmask of entry params present as fields in `Body.field_rels` (`~0` if any >= 64)
-    aggal: Vector<u32>, // per block parameter, the entry parameter it stands for (`agg_params`): NONE, MANY
-    cmap: StaticVector<(u32, Value), COALESCE_PARAMS>, // `coalesce_checks`: the chain's parameters and their arguments
-    rslot: Vector<u32>, // per slot, the one call whose aggregate result it holds, which only loads read, else NONE
-    rcall: bool, // a call has an aggregate result of at most 32 bytes (`operands`; `result_slots`)
-    rload: Vector<Value>, // per slot and 8-byte chunk (4 per slot), its load after that call (`res_chunk`), NONE
-    made: Map<u64, u32>, // a made constant's hash to the constant
+    aggload: [u32; 64],
+    entry_loads: Vector<u64>,
+    entry_fload: Vector<u8>,
+    efload_dirty: Vector<u32>,
+    fr_params: u64,
+    frel_params: u64,
+    aggal: Vector<u32>,
+    cmap: StaticVector<(u32, Value), COALESCE_PARAMS>,
+    rslot: Vector<u32>,
+    rcall: bool,
+    rload: Vector<Value>,
+    made: Map<u64, u32>,
     moved: Vector<bool>,
-    nofx: Vector<bool>, // per instruction, a call that writes no memory and comes back: it goes when unused
-    hoisted: Vector<u64>, // block << 32 | instruction, in the order they moved
-    pnew: Vector<bool>, // per block, a preheader `preheaders` made
-    ptypes: Vector<u8>, // `preheaders`: a new preheader's parameter types
-    pargs: Vector<Value>, // `preheaders`: its jump's arguments
-    touched: Vector<bool>, // per block, one `promote_places` changed: a preheader or a block of a loop
-    /// `place_of`'s guard of a place the loop reaches on its first pass only after tests (`guarded`): per test,
-    /// its condition, the block it leaves to, and whether the loop goes on when it holds (bit 0) and the
-    /// guard compares the entry values again (bit 1, `entry_cmp`); empty for none.
+    nofx: Vector<bool>,
+    hoisted: Vector<u64>,
+    pnew: Vector<bool>,
+    ptypes: Vector<u8>,
+    pargs: Vector<Value>,
+    touched: Vector<bool>,
     gchain: Vector<u32>,
-    gcmp: u32, // the header's comparison the guard repeats on the entry values; NONE: no guard
-    gout: u32, // the header's edge out of the loop
-    gstay: bool, // whether the header stays in the loop when its comparison holds
-    // `reassociate`'s scratch: per value its uses and its one user (NONE: an edge's or none), a chain's
-    // nodes and leaves, the partial sums (depth << 32 | value).
+    gcmp: u32,
+    gout: u32,
+    gstay: bool,
     rcount: Vector<u32>,
     ruser: Vector<u32>,
     rnodes: Vector<u32>,
     rleaves: Vector<u32>,
     rsums: Vector<u64>,
-    pre: Vector<u64>, // instruction << 32 | an instruction the walk made to run right before it, in order
-    unbiased: Map<u32, u32>, // per indexed address with an offset, the address without it (`visit`)
-    // `thread`'s merge of the blocks that end the program (`dead_rep`): per hash, the first such block; per
-    // block its hash (0: none yet) and an edge into it without arguments (NONE: none yet); per slot the
-    // one block whose instructions name its address (NONE: none, MULTI: several; `dead_slots`, once
-    // `dslots_ok`); the slots one comparison paired; an instruction's operands.
+    pre: Vector<u64>,
+    unbiased: Map<u32, u32>,
     dfirst: Map<u64, u32>,
     dhash: Vector<u64>,
     dedge: Vector<u32>,
@@ -814,131 +692,99 @@ pub(package) struct Opt {
     dslots_ok: bool,
     dpair: Vector<u64>,
     duse: Vector<Value>,
-    dcopy: Map<u32, u32>, // per constant or address `dead_hoist` copied to the entry, its copy
-    dxs: Vector<u32>, // `dead_twins`: each block's instructions but its constants and addresses
+    dcopy: Map<u32, u32>,
+    dxs: Vector<u32>,
     dys: Vector<u32>,
-    merged: bool, // the last rebuild left a block one edge enters that several entered at the walk
-    selected: bool, // the last walk made selects (`diamond`), which no walk simplified
-    has_select: bool, // whether the body has or created any `O_SELECT` during the current walk
-    // The last walk folded a value its readers saw before (`null_test`, `merge_exits`), or made instructions
-    // it did not visit (`copysign_bits`).
+    merged: bool,
+    selected: bool,
+    has_select: bool,
     refold: bool,
-    exits: bool, // the last walk made two branches into one block one (`merge_exits`)
-    // The walks before a promotion leave a copy of 1, 2, 4 or 8 bytes into or out of a slot that does not
-    // escape a copy (`slot_copy`): the promotion makes it loads and stores of the slot's fields, in their
-    // types, where an integer of the copy's size would pack the fields. `waited`: such a copy stayed.
+    exits: bool,
     wait_copies: bool,
     waited: bool,
-    rethru: bool, // `thread` made a jump a return (`ret_folded`)
-    // The last walk dropped a store in a loop, whose loads may leave it now, or one before a call, whose
-    // loads may move past it (`sink_load`).
+    rethru: bool,
     unstored: bool,
-    // The walk gave a call's argument the source of the copy it took (`copied_args`): a change of the call's
-    // arguments in the pool, which its instruction does not show.
     rewrote: bool,
-    // `copy_fed`: the loads made before a copy this walk: copy << 32 | offset, type, value.
     fed_key: Vector<u64>,
     fed_ty: Vector<u8>,
     fed_v: Vector<Value>,
-    wide_mask: u64, // bitmask of `addr & 63` remembered with integer width >= 2 (`recall_part`)
-    copy_st: Vector<u32>, // per `O_MEMCPY` instruction, `tstate[0]` after the copy (`copy_fed`, `sink_copies`)
-    copy_pst: Vector<u32>, // per `O_MEMCPY` instruction, `pstate` after the copy
-    copy_dirty: Vector<u32>, // indices written in `copy_st` this walk (sparse reset)
-    cmark: Vector<u32>, // per block stamp for `copy_src_clean`
+    wide_mask: u64,
+    copy_st: Vector<u32>,
+    copy_pst: Vector<u32>,
+    copy_dirty: Vector<u32>,
+    cmark: Vector<u32>,
     cmark_id: u32,
-    cstack: Vector<u32>, // `copy_src_clean` reverse-walk stack
-    pre_at: Vector<u32>, // the rebuild's ranges of `pre_list` per instruction
-    // `param_cycles`' scratch, per parameter: its set (union-find), the set's one outside value, whether
-    // the set has more than one.
-    tdirty: Vector<u32>, // the instructions but terminators `thread` rewrote (`param_cmp`)
+    cstack: Vector<u32>,
+    pre_at: Vector<u32>,
+    tdirty: Vector<u32>,
     pc_uf: Vector<u32>,
     pc_ext: Vector<Value>,
     pc_bad: Vector<bool>,
     pre_list: Vector<u32>,
-    // The scoped tables: a pure instruction's hash to the instruction, a memory place's hash to its
-    // `places` entry, a branch condition the edge into the scope decides to 0 or 1. `log` holds the
-    // table tag of each insertion of the open scopes.
     pure: ScopedMap,
     mem: ScopedMap,
     cond: ScopedMap,
-    rel: ScopedMap, // `y << 32 | x` -> whether `x <u y` holds (`rel_key`)
-    eqs: ScopedMap, // `eq_key(x, y)` -> 1 where `x == y` holds, 0 where `x != y` holds
-    ub: ScopedMap, // value -> constant `k` << 1 | 1 when `value <u k` holds, `k` << 1 when `value <=u k`
-    nsigned: u32, // the signed bounds `ub` holds (`SLO_KEY`, `SHI_KEY`): not 0 while it holds one
-    nkzero: u32, // the known-zero masks `ub` holds (`KZERO_LO_KEY`, `KZERO_HI_KEY`): not 0 while it holds one
-    ub_tags: u32, // bitmask of `key >> 40` tags (or `UB_PLAIN_TAG`) ever entered into `ub` in this body
-    ub_bloom: u64, // 64-bit monotone Bloom filter of values entered into `ub` under plain/NN/UP/UP2
-    lb_bloom: u64, // 64-bit monotone Bloom filter of values entered into `ub` under LB/NZ
-    sr_bloom: u64, // 64-bit monotone Bloom filter of values entered into `ub` under SLO/SHI
-    kzero_bloom: u64, // 64-bit monotone Bloom filter of values entered into `ub` under KZERO_LO/KZERO_HI
-    ub_end: Vector<u32>, // per block, `ub.len()` at the block's end in `walk` (watermark for ancestor queries)
+    rel: ScopedMap,
+    eqs: ScopedMap,
+    ub: ScopedMap,
+    nsigned: u32,
+    nkzero: u32,
+    ub_tags: u32,
+    ub_bloom: u64,
+    lb_bloom: u64,
+    sr_bloom: u64,
+    kzero_bloom: u64,
+    ub_end: Vector<u32>,
     log: Vector<u8>,
     places: Vector<Place>,
-    recent: Vector<u32>, // the `places` entries made last in the walk's block and its dominators (`carry`)
-    recent_cap: usize, // per-body cap on `recent` (RECENT_MAX, or RECENT_FP_MAX in small FP-heavy bodies)
-    pend_cap: u32, // per-body cap on `pend` (PEND_MAX, or PEND_FP_MAX in small FP-heavy bodies)
-    // Per depth in the dominator tree, `recent` at the end of the walk's block there: RECENT_MAX entries, NONE
-    // past its count. Only a block's children read it, while the walk is below the block.
+    recent: Vector<u32>,
+    recent_cap: usize,
+    pend_cap: u32,
     end_recent: Vector<u32>,
-    state: u32, // the current memory state of the visited access (its tag's)
-    prior: u32, // the memory state of the visited access's tag before it
-    // The private and the untagged memory states before the visited instruction: no write between two
-    // instructions when both are the same.
+    state: u32,
+    prior: u32,
     pprior: u32,
     tprior: u32,
-    tbefore: [u32; TBAA_TAGS], // the type tags' states before the walk's current write (`carry`)
-    tstate: [u32; TBAA_TAGS], // per type tag, the current memory state of its accesses
-    tags: Vector<u16>, // per loop header, the type tags its blocks write (`block_writes`)
-    // Private memory (`slot_writes`): the slots, then the aggregate arguments (each a copy the callee
-    // owns). Per instruction the one its address value points into (NONE: none) and the offset; per one
-    // whether its address escapes; the writes, by place (`wat`).
+    tbefore: [u32; TBAA_TAGS],
+    tstate: [u32; TBAA_TAGS],
+    tags: Vector<u16>,
     sbase: Vector<u32>,
     soff: Vector<i64>,
     sesc: Vector<bool>,
     wr: Vector<SlotWrite>,
     wat: Vector<u32>,
     wl: Vector<SlotWrite>,
-    end_state: Vector<u32>, // per depth (as `end_recent`) and type tag, the state at the block's end
-    pstate: u32, // the current memory state of the private slots' accesses (`privates`)
-    end_pstate: Vector<u32>, // per depth (as `end_recent`), `pstate` at the block's end
-    pder: Vector<u32>, // per instruction, the slot its address derives from (NONE: none)
-    pwrite: Vector<bool>, // per loop header, whether the loop writes a private slot's memory
-    lst: Vector<u32>, // the loops' plain stores of an exclusive parameter's class, each loop's together
-    lst_at: Vector<u64>, // per loop header, its range of `lst`: start << 32 | end
-    imprecise: Vector<u64>, // per loop header, the classes a write but a plain store touches
-    pesc: Vector<bool>, // per slot, whether its address escapes
-    /// Per slot, whether its address reaches memory or a callee (`privates`): an escape but a by-value
-    /// aggregate argument the backend copies (`arg_copied`).
+    end_state: Vector<u32>,
+    pstate: u32,
+    end_pstate: Vector<u32>,
+    pder: Vector<u32>,
+    pwrite: Vector<bool>,
+    lst: Vector<u32>,
+    lst_at: Vector<u64>,
+    imprecise: Vector<u64>,
+    pesc: Vector<bool>,
     pleak: Vector<bool>,
-    bwrites: Vector<u16>, // per block, the type tags its writes write (bit 0: an untagged write, all of them)
-    bw_blks: Vector<u32>, // blocks with writes visited by the last `between_writes`
-    bw_writes: Vector<u32>, // writing instructions collected from `bw_blks` (`join_carry`)
-    // Cold-side diamond load PRE for the current join block `k` (`pre_cold_load`): `pre_dom` branches
-    // directly to `pre_cold` (rare, single-pred `pre_dom`, jumps to `k`) and `k` (warm, 0 initial params).
+    bwrites: Vector<u16>,
+    bw_blks: Vector<u32>,
+    bw_writes: Vector<u32>,
     pre_dom: u32,
     pre_cold: u32,
     pre_d: usize,
     pre_d_args: Vector<Value>,
     pre_c_args: Vector<Value>,
     pre_j_writes: Vector<u32>,
-    rmark: Vector<u32>, // per block, generation stamp for `between_writes`
+    rmark: Vector<u32>,
     rmark_gen: u32,
-    jat: Vector<u32>, // per block, its parameters' first `JoinFact` in `jfacts` (NONE: none yet)
-    jcnt: Vector<u32>, // per block, the edges into it whose facts `jfacts` holds
-    jdirty: Vector<u32>, // blocks written in `jat`/`jcnt` this walk (sparse reset)
+    jat: Vector<u32>,
+    jcnt: Vector<u32>,
+    jdirty: Vector<u32>,
     jfacts: Vector<JoinFact>,
     rstack: Vector<u32>,
     stack: Vector<u64>,
-    pend: Vector<u32>, // the walk's block's stores no instruction since may read (`overwrite`)
-    // `zero_fills`' scratch (`zero_window`, `fill_ranges`).
+    pend: Vector<u32>,
     zrun: Vector<(u32, i64, i64, bool)>,
     zsort: Vector<u64>,
     zfill: Vector<(i64, i64, u32)>,
-    // `results_in_place`' scratch: per value, the memory it addresses (a slot, or the slot count for the
-    // body's result `ip_rp`; NONE: none) and the offset; per memory, whether only accesses and calls'
-    // results take its addresses, and its accesses (a list in `ip_acc`: instruction, next; first and
-    // last); per slot, the one copy of all of it (NONE: none, BAD_USE: more, or a part); the blocks a check saw and the ones it has
-    // still to see.
     ip_base: Vector<u32>,
     ip_off: Vector<i64>,
     ip_ok: Vector<bool>,
@@ -949,30 +795,29 @@ pub(package) struct Opt {
     ip_seen: Vector<bool>,
     ip_todo: Vector<u32>,
     ip_rp: Value,
-    fillc: Vector<u64>, // the bytes of the fill in `pend` (at most one) that later stores wrote
+    fillc: Vector<u64>,
     work: Vector<u32>,
-    // The rebuild.
-    bmap: Vector<u32>, // per block, its new number (NONE: unreached)
-    in_at: Vector<u32>, // per block, the range of `ins` (and `insrc`) of the edges into it
+    bmap: Vector<u32>,
+    in_at: Vector<u32>,
     ins: Vector<u32>,
-    insrc: Vector<u32>, // the block each of those edges leaves
-    nxt: Vector<u32>, // per block, the block that continues it (NONE: none)
-    sread: Vector<bool>, // per slot, whether it is read (`slot_reads`)
-    sskip: Vector<bool>, // per instruction, a dead load the rebuild's second walk counts as no read (`dead_slot_loads`)
-    strk: Vector<bool>, // per slot, whether each use of its address is an access `slot_reads` places
-    suse: Vector<SlotUse>, // those accesses in block order, then (`path_dead`) by slot in `sbuf`
+    insrc: Vector<u32>,
+    nxt: Vector<u32>,
+    sread: Vector<bool>,
+    sskip: Vector<bool>,
+    strk: Vector<bool>,
+    suse: Vector<SlotUse>,
     sbuf: Vector<SlotUse>,
-    splaced: bool, // whether `suse` has an access of an instruction the walk moved or made
-    sat: Vector<u32>, // per slot, the range of `sbuf` of its accesses
-    sbnd: Vector<u32>, // the ends of the accesses of `path_dead`'s slot, in order: a cell lies between two
-    sgen: Vector<u64>, // per block, the cells of `path_dead`'s slot it reads before it writes them
-    skill: Vector<u64>, // per block, the cells it writes before it reads them
-    sout: Vector<u64>, // per block, the cells a path from its end reads before it writes them
-    sliv: Vector<u64>, // the cells read after the place `path_dead` is at
-    sused: Vector<u32>, // per slot, NONE when no emitted instruction takes its address (`emit`), else its new number
-    done_pool: Vector<u32>, // per pool word, generation stamp `dp_gen` when renumbered
+    splaced: bool,
+    sat: Vector<u32>,
+    sbnd: Vector<u32>,
+    sgen: Vector<u64>,
+    skill: Vector<u64>,
+    sout: Vector<u64>,
+    sliv: Vector<u64>,
+    sused: Vector<u32>,
+    done_pool: Vector<u32>,
     dp_gen: u32,
-    slot_mask: Vector<u64>, // compact 1-bit-per-inst bitset of slot-address candidates (`slot_reads`)
+    slot_mask: Vector<u64>,
     params: Vector<u8>,
     live: Vector<bool>,
     uses: Vector<Value>,
@@ -984,62 +829,44 @@ pub(package) struct Opt {
     sb: Vector<u32>, // per instruction, the one other block that reads it, NONE or MANY (`sink_heads`)
     newidx: Vector<u32>,
     into: Vector<u32>,
-    done: Vector<bool>, // per block, whether another block's chain continues into it
-    // Promotion of private slots (`lir::promote`) and the body it builds; `rebuild` builds its instructions,
-    // locations, inline marks and blocks in that body's tables too.
+    done: Vector<bool>,
     prom: pr::Promoter,
     pbody: Body,
-    pub(package) cps: PoolScratch, // `Body::compact_pool`'s
-    // The spare a snapshot of the body is copied into (`Run::job`, `slp`): the one a body keeps leaves it
-    // empty.
+    pub(package) cps: PoolScratch,
     pub(package) snap: Body,
     pub(package) unr: lu::LoopOpt,
     slp: sl::Slp,
     pairs: pa::Pairs,
     wide: wd::Wide,
     narrow: nw::Narrow,
-    wgt: Vector<u64>, // per block, the weight of an instruction there (`weigh`)
-    // The analyses that describe the body at hand (`K_*`, `tables`); a change of the body drops them.
+    wgt: Vector<u64>,
     kept: u8,
-    // Monotonic mutation epoch and per-pass clean stamps: skip idempotent passes in O(1) when unchanged.
     ep: u32,
     saved_ep: u32,
     cl_prom: u32,
     cl_places: u32,
     cl_thread: u32,
     cl_dedup: u32,
-    // Body-level and per-block op-category bitmasks (`OF_*`), computed during `operands` and updated on `splice_ops`.
     body_ops: u32,
     blk_ops: Vector<u32>,
     saved_nb: u32,
-    // Staged terminator rewrites in `thread` so `follow`/`entry_fact` read one consistent CFG and `preds`.
     tterm_i: Vector<u32>,
     tterm_v: Vector<Inst>,
-    // Per instruction, its operands, then a terminator's edges' arguments: `ops[ops_at[i]..ops_at[i + 1]]`,
-    // the arguments from `ops_arg[i]` (`graph`).
     ops_at: Vector<u32>,
     ops_arg: Vector<u32>,
     ops: Vector<Value>,
-    // Per loop header, its blocks in `lbs` as start << 32 | end, in block order (`nest`).
     lb_at: Vector<u64>,
     lbs: Vector<u32>,
     lsort: Vector<u32>,
-    // Per block in a loop, its writes, found once (`memory`, `block_writes`): classes, tags, private
-    // writes, and the other writes' classes and the stores (`bst[bst_at[k]..bst_at[k + 1]]`).
     bw: Vector<u64>,
     bt: Vector<u16>,
     bpw: Vector<bool>,
     bimp: Vector<u64>,
     bst_at: Vector<u32>,
     bst: Vector<u32>,
-    // `preheaders`' changes for `unpreheaders`: each terminator it rewrote with its old form, and the
-    // lengths of the instructions, locations, inline marks, parameters, pool and blocks before it.
     pundo: Vector<(u32, Inst)>,
     plen: [u32; 6],
-    phd: Vector<u32>, // per block `preheaders` made, the header it enters
-    // The operand lists before the last `splice_ops` (`splices` of them), and the tables before the last
-    // `preheaders` that kept them (`saved`: the vectors `save_tables` names, in its order; `saved_lb`:
-    // `lb_at`; the lengths of `blk_of` and `pblock`; the splice whose spares hold its operand lists).
+    phd: Vector<u32>,
     xat: Vector<u32>,
     xarg: Vector<u32>,
     xops: Vector<Value>,
@@ -1050,26 +877,18 @@ pub(package) struct Opt {
     saved_np: u32,
     saved_splice: u32,
     saved_on: bool,
-    promote: bool, // SC_LIR_PROMOTE=0 promotes nothing (a debugging aid)
-    // The parts the jobs of a run share (`Pools`: those a large body's passes use, `SHARE_MIN`), null outside
-    // one: a pass reaches the run through them alone.
+    promote: bool,
     pub(package) shared: *const Pools,
-    // Post-optimization summaries of lower-level callees indexed by body-local symbol (`b.syms`),
-    // populated in `Run::job` through `oc::Reads` so every cross-body read stays cache-tracked.
     pub(package) csums: Vector<BodySum>,
     pub(package) has_csum: Vector<bool>,
-    // Whether the last `cfg(b)` DFS saw a back-edge (exact cycle detection for reducible + irreducible CFGs).
     pub(package) cfg_cyclic: bool,
-    // Reused scratch for `Opt::compute_summary` (zero per-body heap allocations across 25k+ bodies).
     fx_sc: FxScratch,
     sum_pass: Vector<u64>,
     sum_poff: Vector<i64>,
     sum_sp: Vector<u64>,
-    // Compact escape events recorded during `privates` and consumed by `slot_escapes` (single 0..ni scan).
     sl_ev_i: Vector<u32>,
     sl_ev_k: Vector<u32>,
     sl_ev_m: Vector<u64>,
-    // Reused scratch for `Opt::sink_copies` (O(deg(q)) per-candidate use list instead of O(nc * total_uses)).
     sc_slot_to_c: Vector<u32>,
     sc_lca: Vector<u32>,
     sc_first: Vector<u32>,
@@ -1082,13 +901,10 @@ pub(package) struct Opt {
     sc_ci: Vector<u32>,
     sc_cb: Vector<u32>,
     sc_sz: Vector<i64>,
-    // Reused scratch for `Opt::dse_slots`.
     dse_sbit: Vector<u8>,
     dse_in: Vector<u64>,
     dse_out: Vector<u64>,
-    // Reused scratch for `Opt::dedup_tails`, `split_exits`, `param_slots`, `unused_call`, `clone_checks`.
     dedup: DedupScratch,
-    // Reused scratch for `lu::pointer_ivs` and `lu::down_counts`.
     ll: lu::LoopLatches,
     ll_cnt: Vector<u32>,
 }
@@ -1149,19 +965,15 @@ extend DedupScratch {
     }
 }
 
-/// What `optimize` does: the inline budget, and the loop transforms' budgets.
+/// Inlining, loop-transform, and worker-thread budgets for package optimization.
 pub(package) struct Config {
     pub(package) inline: il::Budget,
     pub(package) loops: lu::Budgets,
-    pub(package) jobs: u32, // the build's workers: 1 runs every pass on the calling thread
+    pub(package) jobs: u32,
 }
 
 extend Config as Copy {}
 
-// An access of a slot whose accesses `Opt::slot_reads` follows (`Opt.strk`): instruction `inst`, at place
-// `at` of block `blk` (twice its index in the block plus 1; even for an instruction the walk put before
-// that one), reads bytes `lo` to `hi` of slot `slot` (SU_READ), writes them all (SU_WRITE), or writes
-// bytes of the slot it does not name (SU_WEAK).
 struct SlotUse {
     pub(package) slot: u32,
     pub(package) inst: u32,
@@ -1177,17 +989,10 @@ extend SlotUse as Copy {}
 const SU_READ: u8 = 0;
 const SU_WRITE: u8 = 1;
 const SU_WEAK: u8 = 2;
-// `SlotUse.at` of an instruction another visit places (`Opt::slot_reads`).
 const SU_LISTED: u32 = 0xFFFFFFFE;
-// `Opt::path_dead` follows the cells of several slots at once, CELLS_BATCH at most (8 words per block)
-// unless one slot has more; a table of more than CELLS_WORDS words (32 MiB) is not made: that slot's
-// accesses then count for the whole slot.
 const CELLS_BATCH: u32 = 512;
 const CELLS_WORDS: usize = 1 << 22;
 
-// A write into private memory whose address does not escape: bytes `off` to `end` of `slot` (`Opt.sbase`),
-// by store `inst` in block `blk` (NONE: a copy or a fill), by copy `copy` (NONE: a store or a fill), or by
-// fill `fill` (NONE: a store or a copy).
 struct SlotWrite {
     pub(package) slot: u32,
     pub(package) off: i64,
@@ -1200,24 +1005,18 @@ struct SlotWrite {
 
 extend SlotWrite as Copy {}
 
-// A memory place in a memory state, and the value it holds.
 struct Place {
     pub(package) addr: u32,
     pub(package) off: u32,
     pub(package) ty: u8,
-    pub(package) tag: u8, // TBAA tag whose state `state` belongs to (0: untagged, private, or KEPT_STATE)
+    pub(package) tag: u8,
     pub(package) state: u32,
     pub(package) val: u32,
-    pub(package) mem: u64, // the scopes' classes whose copy holds the access that made it (`Opt::member`)
+    pub(package) mem: u64,
 }
 
 extend Place as Copy {}
 
-// What the edges into a join block recorded so far give one of its integer parameters (`Opt::join_out`): its
-// unsigned range `[lo, hi]`, its signed range `[slo, shi]` where `sk`, and up to two values `w` from before the
-// join it is at most (below where `ws`), `nw` of them (NONE: no edge but constants 0 yet, which any `w` is at
-// least); `sw`, a value from before the join it is at most as a signed one (NONE: none yet; VNONE: none);
-// `dead`: an edge gave nothing.
 struct JoinFact {
     pub(package) lo: u64,
     pub(package) hi: u64,
@@ -1299,8 +1098,6 @@ extend Opt {
         return pk.syms[b.syms[t.a as usize] as usize].wargs;
     }
 
-    // Whether value `v` is an operand of call `t` of `b` only in parameter positions that do not escape
-    // (`call_esc`): no copy of `v` survives the call.
     const fn call_no_escape(self: &Self, pk: &Package, b: &Body, t: Inst, v: Value) bool {
         if t.op != O_CALL {
             return false;
@@ -1314,9 +1111,6 @@ extend Opt {
         return true;
     }
 
-    // Whether value `v` is an operand of call `t` of `b` only as arguments a direct call reads alone: the
-    // callee writes no memory through those parameters and keeps no copy of them (`call_wargs`, `call_esc`),
-    // so the call reads what `v` points to and no code writes it through `v` after the call.
     @always_inline
     const fn lends(self: &Self, pk: &Package, b: &Body, t: Inst, v: Value) bool {
         if t.op != O_CALL {
@@ -1336,8 +1130,6 @@ extend Opt {
         return true;
     }
 
-    // The aggregate result's address call `t` of `b` passes (VNONE: none, or one the callee may keep:
-    // `call_esc`).
     const fn result_arg(self: &Self, pk: &Package, b: &Body, t: Inst) Value {
         if t.op != O_CALL {
             return VNONE;
@@ -1369,7 +1161,7 @@ extend Opt {
         }
         return None;
     }
-    /// Whether `cfg(b)` has already been computed on the current body and proved it has no cycles.
+    /// Return whether `cfg` is live on the current body and proved it acyclic.
     pub(package) const fn known_acyclic(self: &Self) bool {
         return self.kept >= K_CFG && !self.cfg_cyclic;
     }
@@ -1386,14 +1178,14 @@ extend Opt {
         }
     }
 
-    /// Drop the analyses of the body at hand (`tables`): the next body's passes compute their own.
+    /// Invalidate all cached per-body analyses before switching bodies or after external IR mutations.
     pub(package) const fn forget(self: &mut Self) {
         self.kept = K_NONE;
         self.wuse_ok = false;
         self.bump_ep();
     }
 
-    /// Whether `b` contains any `O_FDIV` or `O_FSQRT` instruction (O(1) when `K_GRAPH` is live).
+    /// Return whether `b` contains `O_FDIV` or `O_FSQRT` (O(1) when `K_GRAPH` is live).
     pub(package) const fn has_fdiv_sqrt(self: &Self, b: &Body) bool {
         if self.kept >= K_GRAPH {
             return (self.body_ops & OF_FDIV_SQRT) != 0;
@@ -1407,10 +1199,6 @@ extend Opt {
         return false;
     }
 
-    // The block parameters of `b` (but the entry's) of the pointers' integer type that every edge passes as
-    // `ptrtoint` of a pointer and that only `inttoptr` reads: pointers, which the edges pass, each
-    // `inttoptr` of one the parameter itself (a `ptradd` of 0, which the walk folds). An `Option<&T>` as a
-    // pointer or 0 (an iterator's `next`) gives such an integer. Whether any changed.
     fn ptr_params(self: &mut Self, pk: &Package, b: &mut Body) bool {
         if self.kept >= K_GRAPH && (self.body_ops & OF_PTRTOINT) == 0 {
             return false;
@@ -1427,7 +1215,6 @@ extend Opt {
         if !any {
             return false;
         }
-        // An edge must pass `ptrtoint` of a pointer: without one, no parameter qualifies.
         let mut casts = false;
         for i in 0..b.insts.len() {
             let t = b.insts[i];
@@ -1495,7 +1282,6 @@ extend Opt {
                     let ed = self.edges[x];
                     let ps = b.blocks[b.edge_target(ed) as usize].param_start;
                     for q in 0..b.edge_nargs(ed) {
-                        // An edge two terminators share comes twice: its argument is rewritten once.
                         let a = b.edge_arg(ed, q);
                         if self.pok[(ps + q) as usize] && is_op(b, a, O_PTRTOINT) {
                             b.pool[(ed + 2 + q) as usize] = b.insts[a as usize].a;
@@ -1507,11 +1293,6 @@ extend Opt {
         return true;
     }
 
-    // Each loop whose header only jumps into the header of a loop inside it, passing its own parameters
-    // (each once), so that the inner loop goes on from where it stopped: the inner loop's back edges go to
-    // the outer header, which passes their arguments on, and its other parameters unchanged. The two loops
-    // are one, which steps once per item (a `filter` that `count` drains: the search for the next match
-    // and the count, one loop the vectorizer reads). Whether any did.
     pub(package) fn unnest(self: &mut Self, pk: &Package, b: &mut Body) bool {
         if b.naked {
             return false;
@@ -1533,7 +1314,6 @@ extend Opt {
                 if h2 == h1 || self.inner[h2 as usize] != h2 || self.lparent[h2 as usize] != h1 || self.pred_at[h2 as usize + 1] - self.pred_at[h2 as usize] < 2 {
                     continue;
                 }
-                // The outer header's arguments: each a parameter of its own, none twice.
                 let np = hb.param_len as u32;
                 let na = b.edge_nargs(t.a);
                 let mut ok = true;
@@ -1545,14 +1325,11 @@ extend Opt {
                         ok = ok && b.edge_arg(t.a, q2) != a;
                     }
                 }
-                // The inner header's other predecessors: blocks of its loop, which end in a jump or a branch.
                 for x in self.pred_at[h2 as usize]..self.pred_at[h2 as usize + 1] {
                     let s = self.preds[x as usize];
                     let op = term(b, s).op;
                     ok = ok && (s == h1 || self.dominates(h2, s) && (op == O_JMP || op == O_BR));
                 }
-                // Redirecting `h2`'s back edges to `h1` overwrites each `h1` parameter that `t.a` forwards on
-                // every inner iteration, so none of them may have any use outside `h1`'s own jump.
                 if ok && na != 0 {
                     for k in 0..b.blocks.len() {
                         if self.rpo[k] == NONE {
@@ -1615,8 +1392,6 @@ extend Opt {
                         if e == NONE || b.edge_target(e) != h2 {
                             continue;
                         }
-                        // The outer header's parameters: the edge's argument where the outer header passes it on,
-                        // else itself.
                         self.uargs.truncate(0);
                         for r in 0..np {
                             let pv = VPARAM | hb.param_start + r;
@@ -1651,14 +1426,10 @@ extend Opt {
         return any;
     }
 
-    // Each loop header's exit merged with the exit of the block it enters in the loop (`merge_exits`): a
-    // loop that stops at the end of either of two slices tests one bound, the counted shape the
-    // vectorizer reads. Whether any did.
     pub(package) fn merge_heads(self: &mut Self, pk: &Package, b: &mut Body) bool {
         if b.naked {
             return false;
         }
-        // Only loop headers merge (`nest`'s blocks: none without a loop).
         self.tables(pk, b, K_NEST);
         if self.lbs.len() == 0 {
             return false;
@@ -1680,20 +1451,12 @@ extend Opt {
         return any;
     }
 
-    // The instructions of each loop header that compute a value from their operands alone and that only the
-    // block the header enters inside the loop reads, or one block it dominates (a step the back edge
-    // passes), when that block has no other predecessor: moved to its start, in their order. The header is then a test alone, the counted shape the vectorizer and the
-    // unroller read (an iterator's `next` computes its item before the test). Whether any moved.
     pub(package) fn sink_heads(self: &mut Self, pk: &Package, b: &mut Body) bool {
         if b.naked || b.blocks.len() < 3 {
             return false;
         }
         let mut hdr_any = false;
-        // Cascade up to 3 hops so pure chains and non-volatile loads sink down multi-arm
-        // `if / else if` chains (e.g. struct field extractions and 16B copies only used on a branch).
         for _pass in 0..3 {
-            // Only loop headers sink (`nest`'s blocks: none without a loop). The rebuild reads the slots the
-            // memory analysis finds read (`dead_store`).
             self.tables(pk, b, K_NEST);
             if self.lbs.len() == 0 {
                 break;
@@ -1701,8 +1464,6 @@ extend Opt {
             self.tables(pk, b, K_MEM);
             let nb = b.blocks.len();
             let ni = b.insts.len();
-            // The reads of each instruction (its operands and edge arguments, `ops`): in its own block, and the
-            // LCA of all other blocks that read it.
             fill(&mut self.sn, ni, 0);
             fill(&mut self.sb, ni, NONE);
             for k in 0..nb {
@@ -1763,10 +1524,6 @@ extend Opt {
                         nt = 1;
                     }
                 } else if self.inner[h as usize] == NONE {
-                    // Non-loop branch: sink pure chains and non-volatile loads into a single-predecessor
-                    // non-loop successor when the sibling arm is not rare (e.g. early-exit guard before a
-                    // hash/probe computation). Inside loops, leave non-header blocks alone so `LoopOpt`
-                    // if-conversion and masked vectorization keep their expected shapes.
                     if x != h && x != 0 && self.inner[x as usize] == NONE && b.blocks[x as usize].len >= 2 && self.pred_at[x as usize + 1] - self.pred_at[x as usize] == 1 && (b.blocks[y as usize].flags & BLOCK_RARE) == 0 {
                         targets[nt] = x;
                         nt += 1;
@@ -1776,9 +1533,6 @@ extend Opt {
                         nt += 1;
                     }
                 }
-                // Single backward pass over `h`: guarantees every sunk pair `i1 < i2` targeting the
-                // same block is reversed into original SSA order `[i1, i2]` in `self.pre`, even when
-                // pure instructions sink across a call or directly to a dominated join block `r`.
                 let n0 = self.pre.len();
                 let mut mem_written = false;
                 for j in 1..hb.len {
@@ -1835,7 +1589,6 @@ extend Opt {
                         }
                     }
                 }
-                // In their order: they were found last first.
                 let n1 = self.pre.len();
                 for q in 0..(n1 - n0) / 2 {
                     let a = self.pre[n0 + q];
@@ -1857,9 +1610,6 @@ extend Opt {
         return hdr_any;
     }
 
-    /// Clone warm pure constant-offset `O_PTRADD(base, VNONE, c)` whose every use lies in `BLOCK_RARE`
-    /// blocks into each using rare block and delete the warm definition (eliminating hot-path address
-    /// computation and stack spills for cold `grow_for` / panic paths).
     pub(package) fn sink_cold_ptradds(self: &mut Self, pk: &Package, b: &mut Body) bool {
         if b.naked || b.blocks.len() < 3 {
             return false;
@@ -1888,7 +1638,6 @@ extend Opt {
             for i in bk.start..bk.start + bk.len {
                 let t = b.insts[i as usize];
                 if t.op == O_PTRADD && t.b == VNONE && t.c != 0 {
-                    // Skip chains of candidate `O_PTRADD`s in one pass so bases always remain defined in warm blocks.
                     let base_cand = (t.a & (VPARAM | VFLAG)) == 0 && t.a != VNONE && b.insts[t.a as usize].op == O_PTRADD && b.insts[t.a as usize].b == VNONE && b.insts[t.a as usize].c != 0 && (b.blocks[self.blk_of[t.a as usize] as usize].flags & BLOCK_RARE) == 0;
                     if !base_cand {
                         self.sn[i as usize] = 1;
@@ -1923,7 +1672,6 @@ extend Opt {
         }
         let mut any_sink = false;
         for i in 0..ni {
-            // `sn[i]` is 1 + number of distinct rare blocks using `i` (cap at 16 rare clones).
             if self.sn[i] >= 2 && self.sn[i] <= 17 {
                 any_sink = true;
             } else {
@@ -2012,10 +1760,6 @@ extend Opt {
         return true;
     }
 
-    /// On scaled-offset targets (`Package.postinc`), hoist large constant byte offsets on loop
-    /// `O_LOAD`/`O_STORE` instructions (those outside immediate addressing range `[-256, 255]` or
-    /// `[0, 4095*sz]` aligned) into a shared `O_PTRADD(base, anchor)` in the outermost enclosing loop's
-    /// preheader when `base` is invariant. Avoids rematerializing large offset immediates inside hot loops.
     pub(package) fn hoist_large_offsets(self: &mut Self, pk: &Package, b: &mut Body) bool {
         if b.naked || b.blocks.len() < 2 || !pk.postinc {
             return false;
@@ -2225,9 +1969,6 @@ extend Opt {
         return true;
     }
 
-    /// On `O_BR(O_ICMP(C_EQ/C_NE, x, K), e_t, e_f)`, replace any edge argument equal to `K` (of `x`'s
-    /// type) on the equal edge with `x`: coalescing `x` with the target block parameter eliminates
-    /// redundant `mov $K, r; jmp join` trampoline blocks and restores hot fallthroughs.
     pub(package) fn fold_eq_edge_args(self: &mut Self, b: &mut Body) bool {
         if b.naked || b.blocks.len() < 2 {
             return false;
@@ -2296,9 +2037,6 @@ extend Opt {
         return changed;
     }
 
-    /// Short-circuit `O_BR(O_OR(c1, c2), tb, fb)` when `tb` has no parameters and contains only a branch
-    /// on `c1` or `c2` (e.g. `if a || b { if a { ... } else { ... } }`): splits into `O_BR(first, e1, chk)`
-    /// and `chk: O_BR(second, e2, fb)`, eliminating `setcc + or + test` on the fast path.
     pub(package) fn split_or_br(self: &mut Self, pk: &Package, b: &mut Body) bool {
         if b.naked || b.blocks.len() < 3 {
             return false;
@@ -2468,20 +2206,10 @@ extend Opt {
         return true;
     }
 
-    /// The chains of at least CLONE_CHECKS checks of indices `x + c` (constants `c` below 2^32) against one
-    /// length `n` of at most `isize::MAX`, which fail into one block or its twins (`dead_twins`), each
-    /// check's block entered by the one before alone, take a copy without the checks after one test that
-    /// all pass, `x <u n` and `x + cmax <u n`; the chain stays for the other case, unlikely (RyuJIT's range
-    /// check cloning). The chain may store, unlike `coalesce_checks`'s: a check that fails still follows
-    /// every store before it. The values the chain makes that later blocks read are parameters of the
-    /// block after it. A chain copies at most CLONE_INSTS instructions, none a call, an assembly block or
-    /// a vector operation. Whether it changed the body; the rebuild drops the copies' comparisons and joins
-    /// the copies.
     pub(package) fn clone_checks(self: &mut Self, pk: &Package, b: &mut Body) bool {
         if b.naked {
             return false;
         }
-        // Most bodies have fewer checks than a chain: one look at each terminator tells.
         let mut checks: usize = 0;
         for k in 0..b.blocks.len() {
             if check_parts(b, term(b, k as u32)).0 != NONE {
@@ -2512,7 +2240,6 @@ extend Opt {
             if n == VNONE || x == VNONE {
                 continue;
             }
-            // The length's bound: its form's (a view's length), or an unsigned range of the parameter.
             let pr = param_range(b, n);
             let top = if pr.is_some() && !pr.unwrap().0 {
                 pr.unwrap().2
@@ -2522,12 +2249,10 @@ extend Opt {
             if top > width_mask(b.type_of(n), pk.ptr_bytes) >> 1 {
                 continue;
             }
-            // The chain's blocks after `k0`, the greatest offset, and the edge past the last check.
             let mut chain = StaticVector::<u32, CLONE_CHECKS_MAX>::new();
             let mut cmax = c0;
             let mut ok = ast::pick(on_true, t.c, t.b);
             let mut size: u32 = 0;
-            // Each step takes one block of the chain.
             for _ in 0..CLONE_CHECKS_MAX {
                 let s = b.edge_target(ok);
                 if s == k0 || done[s as usize] || self.pred_at[s as usize + 1] - self.pred_at[s as usize] != 1 || b.edge_nargs(
@@ -2575,8 +2300,6 @@ extend Opt {
         return any;
     }
 
-    // `clone_checks` of the chain of checks whose first ends block `k0`, its other blocks `chain`, into
-    // block `c` by edge `ok`, of indices `x + c` against `n`, at most `x + cmax`.
     fn clone_chain(
         self: &mut Self,
         b: &mut Body,
@@ -2596,7 +2319,6 @@ extend Opt {
         let kb = b.blocks[k0 as usize];
         let ti = kb.start + kb.len - 1;
         let t = b.insts[ti as usize];
-        // The values the chain makes that a block after it reads, by a scan of the other blocks.
         let mut inside = Vector::<bool>::new();
         inside.resize_default(ni);
         for q in 0..m {
@@ -2623,7 +2345,6 @@ extend Opt {
                 }
             }
         }
-        // The blocks: the test, the first check, the copies.
         let have_counts = b.counts.len() == b.blocks.len();
         let g = b.add_block(none);
         let s0 = b.add_block(none);
@@ -2639,7 +2360,6 @@ extend Opt {
                 b.counts.push(cq);
             }
         }
-        // The block after the chain takes the values it makes.
         let cs = b.params.len() as u32;
         for q in 0..outs.len() {
             b.params.push(b.type_of(outs[q]));
@@ -2657,13 +2377,11 @@ extend Opt {
         let to_slow = b.edge(s0, noargs);
         let _ = b.push_at(Inst { op: O_BR, ty: T_NONE, aux: 0, a: fast, b: to_fast, c: to_slow }, ti);
         b.blocks.index_mut(g as usize).len = 6;
-        // The first check, as it was.
         b.begin(s0);
         let _ = b.push_at(t, ti);
         b.blocks.index_mut(s0 as usize).len = 1;
         let to_g = b.edge(g, noargs);
         b.insts[ti as usize] = Inst { op: O_JMP, ty: T_NONE, aux: 0, a: to_g, b: 0, c: 0 };
-        // The copies, each value at its copy's place (`lmap`), their checks jumps.
         let mut lmap = Vector::<Value>::new();
         fill(&mut lmap, ni, NONE);
         for q in 0..m {
@@ -2701,7 +2419,6 @@ extend Opt {
             }
         }
         b.blocks.index_mut(s0 as usize).flags |= BLOCK_UNLIKELY;
-        // The chain's last check passes its values to the block after it, which every later block reads.
         let last = b.blocks[chain[m - 1] as usize];
         let li = last.start + last.len - 1;
         let tl = b.insts[li as usize];
@@ -2730,8 +2447,6 @@ extend Opt {
         }
     }
 
-    /// `lu::wide_ivs` on body `b` of package `pk` (it reads the loop nesting), then the rebuild, which drops
-    /// the extensions it left unread and renumbers the body. Whether it changed it.
     pub(package) fn wide_ivs(self: &mut Self, pk: &Package, b: &mut Body) bool {
         if b.naked || !pk.wide_ivs {
             return false;
@@ -2747,8 +2462,6 @@ extend Opt {
         return true;
     }
 
-    /// `lu::down_counts` on body `b` of package `pk` (it reads the loop nesting), then the rebuild, which
-    /// renumbers the body. Whether it changed it.
     pub(package) fn down_counts(self: &mut Self, pk: &Package, b: &mut Body) bool {
         if b.naked {
             return false;
@@ -2773,8 +2486,6 @@ extend Opt {
         return true;
     }
 
-    /// `lu::pointer_counts` on body `b` of package `pk` (loops that step a pointer and no counter take one),
-    /// then the rebuild, which drops the pointers the loops no longer read. Whether it changed it.
     pub(package) fn pointer_counts(self: &mut Self, pk: &Package, b: &mut Body) bool {
         if b.naked {
             return false;
@@ -2787,7 +2498,6 @@ extend Opt {
         return true;
     }
 
-    // The rebuild of a body a transform outside the walk changed, which reads the block map alone (`fresh`).
     pub(package) fn renumber(self: &mut Self, pk: &Package, b: &mut Body) {
         self.forget();
         self.tables(pk, b, K_GRAPH);
@@ -2796,7 +2506,6 @@ extend Opt {
         self.forget();
     }
 
-    // The analyses up to level `want` (`K_*`) for body `b`: those `kept` lacks, computed.
     fn tables(self: &mut Self, pk: &Package, b: &Body, want: u8) {
         let have = self.kept;
         if have >= want {
@@ -2823,14 +2532,11 @@ extend Opt {
         self.kept = want;
     }
 
-    /// Optimize body `b` of package `pk`; with `force` the rebuild runs though nothing changed (after the
-    /// inliner, which leaves blocks the entry may not reach). Whether it changed.
+    /// Optimize `b` in place; when `force` is true, rebuild even if no rewrite fired (required after inlining).
     pub(package) fn run(self: &mut Self, pk: &Package, b: &mut Body, force: bool) bool {
         return self.run_as(pk, b, force, false);
     }
 
-    // `run`; `light`: skips `thread`, promotion, `thread_rounds` and `dedup_tails` after transforms that
-    // expose neither newly scalarizable slots nor threadable branches.
     fn run_as(self: &mut Self, pk: &Package, b: &mut Body, force: bool, light: bool) bool {
         if b.naked {
             return false;
@@ -2840,16 +2546,12 @@ extend Opt {
         if self.ptr_params(pk, b) {
             self.forget();
         }
-        // `thread` computes the graph and the dominators: they stand when it moves no edge (`kept`).
         let threaded = !light && self.thread(pk, b);
         self.tables(pk, b, K_NEST);
-        // The walk hoists into preheaders: the memory facts are those of the body that has them.
         let entered = self.preheaders(b, false);
         self.tables(pk, b, K_SLOTS);
         self.wait_copies = !light && self.promote && b.slots.len() != 0;
         self.waited = false;
-        // A walk that changed nothing may still leave a write no path reads (`dead_writes`): the rebuild
-        // drops it.
         let ni = b.insts.len();
         let mut changed = self.walk(pk, b) || force || threaded || entered || self.unused_call(b);
         let mut have_edges = false;
@@ -2866,9 +2568,6 @@ extend Opt {
         } else {
             self.revert_walk(b, ni);
         }
-        // The by-value aggregate parameters a loop writes, once the walk forwarded the parameters an inlined
-        // body's entry takes (their uses are then their own): slots (`param_slots`), whose addresses one
-        // more walk forwards for the promotion.
         if self.param_slots(pk, b) {
             self.tables(pk, b, K_SLOTS);
             self.wait_copies = !light && self.promote;
@@ -2876,7 +2575,6 @@ extend Opt {
             self.rebuild(pk, b);
             changed = true;
         }
-        // The walks from here on make the copies loads and stores; one runs when a copy waited.
         self.wait_copies = false;
         self.refold = self.refold || self.waited;
         if light {
@@ -2894,8 +2592,6 @@ extend Opt {
 
     fn revert_walk(self: &mut Self, b: &mut Body, ni: usize) {
         if b.insts.len() != ni {
-            // Else the body stays as it was: the constants the walk made for its memory facts alone
-            // (`constant_rest`), which the rebuild would place, have no reader.
             b.insts.truncate(ni);
             b.locs.truncate(ni);
             if b.inl.len() != 0 {
@@ -2922,8 +2618,6 @@ extend Opt {
         return self.dedup_tails(pk, b) || fc || mb || d || s || w || r;
     }
 
-    // Run `split_select_slots` + `Promoter::run` and, if promotion succeeded, run the post-promotion
-    // cleanup pipeline; otherwise mark `cl_prom = ep` and return false.
     fn run_promote_step(self: &mut Self, pk: &Package, b: &mut Body, changed: &mut bool, run_fold: bool) bool {
         self.tables(pk, b, K_DOM);
         let own = if self.shares(b) {
@@ -2991,8 +2685,6 @@ extend Opt {
         } else {
             self.cl_prom = self.ep;
         }
-        // Promotion turns the flags a `&&` or `||` stores into parameters `thread` reads: it runs before the
-        // walk, which serves both.
         let _ = self.thread(pk, b);
         self.tables(pk, b, K_SLOTS);
         let _ = self.walk(pk, b);
@@ -3009,9 +2701,7 @@ extend Opt {
         return true;
     }
 
-    /// Post-unroll cleanup run once after `loop_opts` rounds finish when an exposing loop transform
-    /// ran: tries `thread` and `Promoter` reusing already-computed `K_DOM`/`K_SLOTS` tables, and runs
-    /// the full walk/rebuild pipeline only if `thread` or `Promoter` actually transformed the body.
+    /// Run post-loop-unroll threading and slot promotion reusing cached `K_DOM`/`K_SLOTS`, running full `run` only if changed.
     pub(package) fn post_loop_cleanup(self: &mut Self, pk: &Package, b: &mut Body) bool {
         if b.naked {
             return false;
@@ -3026,9 +2716,6 @@ extend Opt {
         return false;
     }
 
-    // The block parameters the walk left integers of pointers (`ptr_params`) as pointers, and two more walks:
-    // the first folds their reads (a null test of one is a constant), the second what those folds leave (an
-    // `and` with that constant). Whether it ran.
     fn settle(self: &mut Self, pk: &Package, b: &mut Body) bool {
         if !self.ptr_params(pk, b) {
             return false;
@@ -3042,12 +2729,6 @@ extend Opt {
         return true;
     }
 
-    // A block the last rebuild left with one predecessor of several (`merged`), instructions the last walk
-    // hoisted into blocks it had visited, the selects the last walk made are new, a fold of the last walk
-    // came after its readers (`refold`), a jump this `run` made a return left the values it passed dead,
-    // which the walk counted where it would make two returns one (`rethru`, `ret_diamond`), and a loop may
-    // write less: one more walk forwards into that block, numbers the hoisted instructions (a load the
-    // preheader's dominator holds), simplifies the selects and hoists the loads. Whether it ran.
     fn rewalk(self: &mut Self, pk: &Package, b: &mut Body) bool {
         if !self.merged && self.hoisted.len() == 0 && !self.selected && !self.unstored && !self.refold && !self.rethru {
             return false;
@@ -3061,8 +2742,6 @@ extend Opt {
             self.revert_walk(b, ni0);
             self.merged = false;
         }
-        // Two checks into one failure block that only that walk made one branch (`merge_exits`): once
-        // more, with the preheaders `bound_min` puts the one bound in, the form the loop transforms read.
         if self.exits {
             self.tables(pk, b, K_NEST);
             let entered = self.preheaders(b, false);
@@ -3078,9 +2757,6 @@ extend Opt {
                 self.revert_walk(b, ni1);
             }
         }
-        // A block this rebuild left with one predecessor (`merged`; the sides of a choice of two loads
-        // become one): one more walk forwards its parameters, and the rebuild joins it to that predecessor,
-        // so a loop's body is one block for the loop transforms.
         if self.merged {
             self.tables(pk, b, K_SLOTS);
             let _ = self.walk(pk, b);
@@ -3089,9 +2765,6 @@ extend Opt {
         return true;
     }
 
-    // `thread`, then the walk and the rebuild, while `thread` moves an edge, at most THREAD_ROUNDS times:
-    // each round may leave a branch whose sides now meet (a three-way comparison tested against 0 takes
-    // two). Whether any round ran.
     fn thread_rounds(self: &mut Self, pk: &Package, b: &mut Body) bool {
         let mut round: u32 = 0;
         while round < THREAD_ROUNDS && self.thread(pk, b) {
@@ -3103,10 +2776,7 @@ extend Opt {
         return round != 0;
     }
 
-    /// Whether body `b` has no loop (`nest`), no quotient kept for the loop vectorizer (`deferred`), no
-    /// 128-bit value, and no `memcmp` call where the walk expands one into vectors (`memcmp_eq`): then the
-    /// loop transforms, the rotation and the splits leave it as it is, and only the packing makes vectors
-    /// in it.
+    /// Return whether `b` has no loops, deferred loop quotients, 128-bit values, or vectorized `memcmp` sites (allowing loop passes to be skipped).
     pub(package) fn straight(self: &mut Self, pk: &Package, b: &Body) bool {
         if self.deferred || pk.pairs && pa::has_i128(b) {
             return false;
@@ -3133,9 +2803,7 @@ extend Opt {
         return true;
     }
 
-    /// Pack body `b`'s isomorphic scalar values into vectors (`lir::slp`), kept when the instruction
-    /// count weighted by loop depth drops; then optimize it again. The body before the packing when it
-    /// kept one, else None.
+    /// Pack isomorphic scalar trees in `b` into vectors via `lir::slp`; returns the pre-packing `Body` if kept, else `None`.
     pub(package) fn slp(self: &mut Self, pk: &Package, b: &mut Body) Option<Body> {
         if b.naked || pk.cpu_of(b).vector < 16 {
             return None;
@@ -3149,8 +2817,6 @@ extend Opt {
         self.slp.late_terms = !pk.apairs;
         self.slp.pairs = pk.apairs;
         self.slp.red_step = pk.vec_reduce;
-        // The packs without the alias classes, then with them where they might keep a seed's lanes apart from
-        // the accesses between them (`Slp.wants`): the memory analysis only for such a body.
         let none_u8: []u8 = [];
         let none_u32: []u32 = [];
         let mut ok = self.slp.plan(
@@ -3186,8 +2852,6 @@ extend Opt {
                 self.sbits,
             );
         }
-        // A packing that saves one instruction, which the optimizer's run after it would most often undo,
-        // is not tried (each try rebuilds and optimizes the body again).
         if !ok || self.slp.paid < 2 {
             self.slp_done(own);
             return None;
@@ -3218,10 +2882,10 @@ extend Opt {
     }
 
     const fn shared_ref(self: &Self) &Pools {
+        // Safety: `self.shared` is non-null when `shares(b)` holds and points to `Pools` outliving the worker run.
         return unsafe &*self.shared;
     }
 
-    // The packing's scratch back to the run that lent it (`Pools::slps`), the scratch's own (`own`) in its place.
     fn slp_done(self: &mut Self, own: Option<sl::Slp>) {
         if let Some(x) = own {
             let prev = replace(&mut self.slp, x);
@@ -3229,7 +2893,6 @@ extend Opt {
         }
     }
 
-    // The loop window's scratch `x` in place of this one's, which it returns (`Pools::loops`).
     pub(package) fn swap_loops(self: &mut Self, x: LoopParts) LoopParts {
         let mut y = x;
         let u = replace(&mut y.unr, lu::LoopOpt::new());
@@ -3241,23 +2904,15 @@ extend Opt {
         return y;
     }
 
-    // Whether body `b` takes the run's shared parts for a pass (`SHARE_MIN`).
     pub(package) const fn shares(self: &Self, b: &Body) bool {
         return self.shared != null && b.insts.len() > SHARE_MIN;
     }
 
-    /// Mark the rare blocks of body `b` past the lowering's marks (`BLOCK_COLD`, `BLOCK_UNLIKELY`): a block
-    /// that panics is cold; one that calls a `@cold` or abort function, or ends in `unreachable` (after a
-    /// call that does not return), is unlikely; a branch-guarded slow path calling an allocator, growth, or
-    /// preemption helper that rejoins the warm sibling (or preemption check) is unlikely. A block whose
-    /// every successor is rare is too (cold when each one is), and so is a block the entry reaches only
-    /// through rare blocks (cold when only through cold ones). It only adds marks.
+    /// Propagate `BLOCK_COLD` and `BLOCK_UNLIKELY` marks across panic, `@cold`, abort, and slow-path rejoin regions.
     pub(package) fn estimate(self: &mut Self, pk: &Package, b: &mut Body) {
         if b.naked {
             return;
         }
-        // The marks change no analysis `tables` keeps. They read the successors and the reverse postorder
-        // alone (`cfg`): keep `K_CFG` so `graph` reuses it without running `cfg` a second time.
         if self.kept < K_CFG {
             self.cfg(b);
             self.kept = K_CFG;
@@ -3296,16 +2951,10 @@ extend Opt {
         self.seen = seen;
     }
 
-    // Propagate `BLOCK_COLD` / `BLOCK_UNLIKELY` to a fixed point: a block whose every successor is
-    // `BLOCK_COLD` (terminating cold/noreturn) is `BLOCK_COLD` too, and a block reached from entry only
-    // through rare blocks is rare (`unreached`). `BLOCK_UNLIKELY` is never propagated backwards across
-    // rejoining branches so warm entry blocks and warm continuations are not poisoned.
     fn settle_rare(self: &mut Self, b: &mut Body, seen: &mut Vector<bool>) {
         let n = self.order.len();
-        // Each round but the last adds a mark to a block: at most two per block.
         for _ in 0..2 * n + 1 {
             let mut changed = false;
-            // The successors, in postorder (`BLOCK_COLD` only).
             for i in 0..n {
                 let k = self.order[n - 1 - i] as usize;
                 if self.succ_at[k] == self.succ_at[k + 1] {
@@ -3323,7 +2972,6 @@ extend Opt {
                     changed = true;
                 }
             }
-            // The blocks reached only through marked ones.
             changed = self.unreached(b, BLOCK_COLD, BLOCK_COLD, seen) || changed;
             changed = self.unreached(b, BLOCK_RARE, BLOCK_UNLIKELY, seen) || changed;
             if !changed {
@@ -3333,10 +2981,6 @@ extend Opt {
         assert(false, "opt: the rare blocks do not settle");
     }
 
-    // Static cold-branch inference for bodies without frontend branch hints: mark a single-predecessor,
-    // non-loop-header branch arm as `BLOCK_UNLIKELY` when it calls a preemption hook, or when a short
-    // single-predecessor chain starting there calls an allocator/growth/cold routine and rejoins the warm
-    // sibling directly (fast-path / slow-path diamond such as `Vector::push`). Whether any block was marked.
     fn infer_cold_branches(self: &mut Self, pk: &Package, b: &mut Body) bool {
         let nb = b.blocks.len();
         fill(&mut self.work, nb, 0);
@@ -3388,7 +3032,6 @@ extend Opt {
                 if self.work[cold_t as usize] != 1 || self.rpo[k] >= self.rpo[cold_t as usize] {
                     continue;
                 }
-                // Preemption hooks are always slow paths when guarding a single-predecessor forward arm.
                 if (self.mark[cold_t as usize] & 2) != 0 {
                     b.blocks.index_mut(cold_t as usize).flags |= BLOCK_UNLIKELY;
                     any = true;
@@ -3397,14 +3040,9 @@ extend Opt {
                 if self.mark[warm_t as usize] != 0 {
                     continue;
                 }
-                // Diamond slow path: only in compact fast-path wrappers (`b.insts.len() <= 120`, e.g.
-                // `Vector::push`) where a branch-guarded slow call rejoining the warm sibling is a true
-                // cold-path diamond; larger functions suffer cold-outlining and IPC regressions.
                 if b.insts.len() > 120 {
                     continue;
                 }
-                // Follow up to 4 single-predecessor blocks along their unique non-rare successor; mark
-                // `cold_t` only if the chain calls a slow routine and rejoins `warm_t`.
                 let mut cur = cold_t;
                 let mut saw_slow = false;
                 let mut rejoined = false;
@@ -3448,8 +3086,6 @@ extend Opt {
         return any;
     }
 
-    // Mark `add` on each reachable block of `b` the entry reaches only through a block marked in `mask`
-    // (`graph`'s); none when the entry is marked. Whether any was not marked yet.
     fn unreached(self: &mut Self, b: &mut Body, mask: u16, add: u16, seen: &mut Vector<bool>) bool {
         if (b.blocks[0].flags & mask) != 0 {
             return false;
@@ -3459,7 +3095,6 @@ extend Opt {
         seen[0] = true;
         self.stack.truncate(0);
         self.stack.push(0);
-        // Each block enters the stack once.
         while self.stack.len() != 0 {
             let k = self.stack.pop().unwrap() as usize;
             for e in self.succ_at[k]..self.succ_at[k + 1] {
@@ -3480,9 +3115,6 @@ extend Opt {
         return changed;
     }
 
-    // `wgt` for body `b`: an instruction weighs 16 per loop around it, up to three; and the instruction
-    // count with each instruction weighed, a vector load from a slot (`lir::slp`'s gathers) GATHER_COST
-    // more.
     fn weigh(self: &mut Self, pk: &Package, b: &Body) u64 {
         self.tables(pk, b, K_NEST);
         let nb = b.blocks.len();
@@ -3491,7 +3123,6 @@ extend Opt {
         for k in 0..nb {
             let mut depth: u32 = 0;
             let mut h = self.inner[k];
-            // Each step leaves one loop.
             while h != NONE && depth < nb as u32 {
                 depth += 1;
                 h = self.lparent[h as usize];
@@ -3514,8 +3145,6 @@ extend Opt {
         return sum;
     }
 
-    /// Rotate the innermost loops of body `b` whose header holds at most `max` instructions
-    /// (`lir::loops`), then optimize it again. Whether any changed.
     pub(package) fn rotate(self: &mut Self, pk: &Package, b: &mut Body, max: u32) bool {
         if b.naked {
             return false;
@@ -3545,22 +3174,15 @@ extend Opt {
         return true;
     }
 
-    /// Transform the innermost loops of body `b` (`lir::loops`) within budgets `bu`, then optimize it
-    /// again. Whether any changed.
     pub(package) fn loop_opts(self: &mut Self, pk: &Package, b: &mut Body, bu: lu::Budgets) bool {
         if b.naked {
             return false;
         }
         self.tables(pk, b, K_NEST);
-        // Every transform takes a loop (`nest`'s blocks: none without one).
         if self.lbs.len() == 0 {
             return false;
         }
         let pre = self.preheaders(b, true);
-        // With the final values alone to compute, the classes serve a loop that fills or copies
-        // (`LoopOpt::mem_run`) alone: without one, the transforms read none. Each of their reads asks
-        // whether a store of a loop is apart from another access (`LoopOpt::apart`): without a store in a
-        // loop, none.
         let fin_only = bu.peel == 0 && bu.partial == 0 && bu.version == 0 && bu.unswitch == 0 && bu.vector == 0;
         let classes = (!fin_only || self.run_loops(b)) && self.loop_stores(b);
         if classes {
@@ -3582,8 +3204,6 @@ extend Opt {
         self.unr.vabsd = pk.vec_absd;
         let cpu = pk.cpu_of(b);
         self.unr.vbits = cpu.vec_bits;
-        // A run-time copy level that counts bits in one instruction (`Package.copy_flags`) runs on the
-        // machines that have it (every x86-64 processor since 2008): a count it gets stays scalar there.
         let mut copy_pop = false;
         for k in 0..pk.copy_flags.len() {
             copy_pop = copy_pop || (pk.copy_flags[k] & CPU_POPCNT) != 0;
@@ -3676,7 +3296,6 @@ extend Opt {
             &self.dpost,
             cl,
         );
-        // A transform that does not apply leaves the body as it was: the preheaders no transform used go.
         if !any {
             if pre {
                 self.unpreheaders(b);
@@ -3685,9 +3304,6 @@ extend Opt {
         }
         self.forget();
         let _ = self.run_as(pk, b, true, true);
-        // Once a round made a copy that tests a narrow counter itself (`lu::LoopOpt::narrow_head`): the
-        // extensions of a counter its header holds into the body, the counted shape the next round reads
-        // (a later copy of that loop, and the walk, may bring one back).
         if self.unr.narrowed || self.unr.exposed {
             if self.sink_heads(pk, b) {
                 let _ = self.run_as(pk, b, true, true);
@@ -3696,7 +3312,6 @@ extend Opt {
         return true;
     }
 
-    /// Partially unroll small single-block vector loops exposed by SLP (`LoopOpt::unroll_slp`).
     pub(package) fn unroll_slp_loops(self: &mut Self, pk: &Package, b: &mut Body, budget: u32) bool {
         if b.naked || budget == 0 {
             return false;
@@ -3731,7 +3346,6 @@ extend Opt {
         return true;
     }
 
-    // Whether a block of a loop of `b` stores. The tables of K_NEST.
     const fn loop_stores(self: &Self, b: &Body) bool {
         for k in 0..b.blocks.len() {
             if self.inner[k] == NONE {
@@ -3747,11 +3361,6 @@ extend Opt {
         return false;
     }
 
-    // Whether an innermost loop of `b` with a preheader (the loops `LoopOpt::run` takes) may fill or copy
-    // (`LoopOpt::mem_run`, `mem_pairs`, from `final_values`): one store and at most one load, or as many
-    // stores as loads, up to `lu::MR_PAIRS`, every other instruction
-    // without an effect (`lu::cf_pure`), its blocks ending in jumps, branches or switches, its header no
-    // vectorizer's rest. The tables of K_NEST.
     const fn run_loops(self: &Self, b: &Body) bool {
         let nb = b.blocks.len();
         for h in 0..nb {
@@ -3764,7 +3373,6 @@ extend Opt {
             let mut ok = true;
             for q in (r >> 32) as u32..r as u32 {
                 let k = self.lbs[q as usize] as usize;
-                // A block of a loop inside this one: not innermost.
                 ok = ok && (self.lparent[k] != h as u32 || k == h);
                 let bk = b.blocks[k];
                 for i in bk.start..bk.start + bk.len - 1 {
@@ -3787,11 +3395,6 @@ extend Opt {
         return false;
     }
 
-    /// Give each loop exit of body `b` that passes arguments from a branch whose other side stays in the
-    /// loop a block of its own that jumps on with them: the native layout places that block after the
-    /// loop, so the loop's path takes no branch around the exit's moves. Not an exit whose arguments the
-    /// other side passes too: an exit parameter shares the register of the loop's parameter that takes the
-    /// same value (`lv::Live::share`), and the back edge's moves before the branch serve both. Whether any.
     pub(package) fn split_exits(self: &mut Self, pk: &Package, b: &mut Body) bool {
         if b.naked {
             return false;
@@ -3803,7 +3406,6 @@ extend Opt {
         let nb = b.blocks.len();
         let have_counts = b.counts.len() == nb;
         let mut any = false;
-        // Deduplicate created exit trampolines that jump to the same target with the same dominating args.
         let mut tramp_blk = replace(&mut self.dedup.tramp_blk, Vector::<u32>::new());
         let mut tramp_edge = replace(&mut self.dedup.tramp_edge, Vector::<u32>::new());
         let mut tramp_map = replace(&mut self.dedup.tramp_map, Map::<u64, u32>::new());
@@ -3904,9 +3506,6 @@ extend Opt {
         return any || deduped;
     }
 
-    // Collect the closed single-entry acyclic tail region rooted at `e` (all blocks dominated by `e`,
-    // acyclic, outside loops, 0 block params, and all external exits outside loops). Returns false if
-    // `e` does not head a valid bounded tail region.
     fn tail_collect(
         self: &mut Self,
         pk: &Package,
@@ -3993,7 +3592,6 @@ extend Opt {
                 break;
             }
         }
-        // Skip trivial 1-inst `ret` (which `ret_edges` intentionally clones) and 1-inst 0-arg `jmp`.
         if ok && blks.len() - b0 == 1 {
             let be = b.blocks[e as usize];
             let tm = term(b, e);
@@ -4014,7 +3612,6 @@ extend Opt {
         return true;
     }
 
-    // Internal `(block_index, inst_index)` of `idx` inside region `(b0..b1, o0, insts)`, or NONE.
     const fn tail_loc(
         b: &Body,
         blks: &Vector<u32>,
@@ -4041,7 +3638,6 @@ extend Opt {
         return (NONE, NONE);
     }
 
-    // Internal block index of block `blk` in `blks[b0..b1]`, or NONE.
     const fn tail_blk_idx(blks: &Vector<u32>, b0: usize, b1: usize, blk: u32) u32 {
         for bi in 0..b1 - b0 {
             if blks[b0 + bi] == blk {
@@ -4091,7 +3687,6 @@ extend Opt {
         return mix(h, v as u64 | 1u64 << 48);
     }
 
-    // Canonical hash of region `(b0..b1, o0, insts)`. Never 0.
     fn tail_hash(
         self: &mut Self,
         pk: &Package,
@@ -4175,7 +3770,6 @@ extend Opt {
         return h | 1;
     }
 
-    // Whether value `v` in region 1 matches value `w` in region 2.
     const fn tail_val(
         pk: &Package,
         b: &Body,
@@ -4215,7 +3809,6 @@ extend Opt {
         return v == w;
     }
 
-    // Whether edges `e1` (in region 1) and `e2` (in region 2) match.
     const fn tail_edge_equal(
         pk: &Package,
         b: &Body,
@@ -4268,7 +3861,6 @@ extend Opt {
         return true;
     }
 
-    // Exact structural and operand equivalence of two collected tail regions.
     const fn tail_equal(
         pk: &Package,
         b: &Body,
@@ -4428,8 +4020,6 @@ extend Opt {
         return true;
     }
 
-    // Whether every external non-`pure_const` value read by region `(b0..b1, o0, insts)` dominates every
-    // live predecessor of `e2`.
     fn tail_reaches(
         self: &mut Self,
         pk: &Package,
@@ -4473,7 +4063,6 @@ extend Opt {
         return true;
     }
 
-    // Copy a `pure_const` value `v` defined outside `b0` (and outside region `e1`) into `self.extra`.
     fn tail_entry_const(self: &mut Self, pk: &Package, b: &mut Body, e1: u32, v: Value, hmap: &mut Map<u32, u32>) Value {
         if v == VNONE || (v & (VPARAM | VFLAG)) != 0 {
             return v;
@@ -4511,7 +4100,6 @@ extend Opt {
         return ni;
     }
 
-    // Hoist external non-entry `pure_const` values read by region `(b0..b1, o0, insts)` into `self.extra`.
     fn tail_hoist(
         self: &mut Self,
         pk: &Package,
@@ -4612,13 +4200,6 @@ extend Opt {
         }
     }
 
-    // Deduplicate identical closed single-entry acyclic tail/cold regions (e.g. duplicate cancel-tick
-    // cleanup diamonds, error returns, and panic/stub blocks). Whether any region merged.
-    // Dead-store elimination on non-leaking local stack slots (`!self.pleak[q]`, up to 64 slots):
-    // 1. Backward CFG whole-slot liveness eliminates dead trailing stores/memsets (such as inlined
-    //    `Vector::drop` / `String::drop` zeroing right before function return or panic).
-    // 2. Per-block backward field-offset tracking eliminates overwritten non-volatile stores to the
-    //    same slot span with no intervening read of the slot.
     fn dse_slots(self: &mut Self, pk: &Package, b: &mut Body) bool {
         if b.naked || b.slots.len() == 0 {
             return false;
@@ -4938,7 +4519,6 @@ extend Opt {
         }
         fill(&mut rpos, nb, NONE);
         fill(&mut dead, nb, false);
-        // Arena of canonical regions: block list, per-block inst offsets, inst indices, and per-region ranges.
         blks.truncate(0);
         boff.truncate(0);
         insts.truncate(0);
@@ -4947,7 +4527,6 @@ extend Opt {
         reg_o0.truncate(0);
         reg_next.truncate(0);
         hmap.clear_keeping(KEEP_SLOTS);
-        // Recorded merges: `(e2_src, canonical_reg_idx)`.
         merges.truncate(0);
         let n_ord = self.order.len();
         for q in 0..n_ord {
@@ -5117,8 +4696,6 @@ extend Opt {
         return true;
     }
 
-    // Match an `O_BR` whose condition tests integer `x` against 1..=8 constants (`C_EQ`/`C_NE` or an
-    // `O_OR` of `C_EQ` / `O_AND` of `C_NE` on the same `x`). Returns `(ok, x, match_edge, fall_edge)`.
     fn match_br_eq(b: &Body, ptr_bytes: u32, br: Inst, want_x: Value, vals: &mut Vector<u64>) (bool, Value, u32, u32) {
         vals.truncate(0);
         if br.op != O_BR || br.a == VNONE || (br.a & (VPARAM | VFLAG)) != 0 {
@@ -5202,8 +4779,6 @@ extend Opt {
         return (true, xv, ast::pick(eq_branch, br.b, br.c), ast::pick(eq_branch, br.c, br.b));
     }
 
-    // Fold linear `if x == K0 ... else if x == K1 ...` equality chains (including `||`/`&&` and trailing
-    // `O_SWITCH` on the same `x`) into a single `O_SWITCH` so native backends emit dense jump tables.
     fn fold_switch_chains(self: &mut Self, pk: &Package, b: &mut Body) bool {
         if b.naked || b.blocks.len() < 4 || self.kept >= K_GRAPH && (self.body_ops & OF_BR) == 0 {
             return false;
@@ -5295,8 +4870,6 @@ extend Opt {
                 if nbk.param_len != 0 || nbk.len == 0 || nbk.len > 16 {
                     break;
                 }
-                // Verify every non-terminator instruction in `nxt` is pure and used ONLY inside `nxt`
-                // (never outside `nxt` and never in any outgoing edge argument).
                 let nterm_i = nbk.start + nbk.len - 1;
                 let nterm = b.insts[nterm_i as usize];
                 if nterm.op != O_BR && (nterm.op != O_SWITCH || nterm.a != xv) {
@@ -5452,31 +5025,18 @@ extend Opt {
         return true;
     }
 
-    /// Turn each call of body `b`'s own function (body `j`) whose result its block returns at once into a
-    /// jump back to the body's start with the call's arguments (tail recursion elimination, LLVM's
-    /// TailCallElim; `Package.tail`): a new entry block jumps to the old one, which the calls' jumps then
-    /// enter too. A call whose block returns `op(call, x)` instead, `op` an integer add, mul, and, or or xor
-    /// (associative and commutative) and the same for every such call, keeps `x` in an accumulator (LLVM's
-    /// accumulator recursion elimination): the jumps enter a block between the new entry and the old one
-    /// whose last parameter the accumulator is, `op`'s identity first, and every other return gives
-    /// `op(accumulator, value)`. Only when the call's signature is the body's, no parameter or result is an
-    /// aggregate (an aggregate argument is a copy in the caller's frame) and no slot's address escapes (each
-    /// call had a frame of its own). Whether any call did.
     pub(package) fn tail_self(self: &mut Self, pk: &Package, b: &mut Body, j: u32) bool {
         if !(pk.tail || b.tail_call) || b.naked || b.sig == NONE || (b.pool[b.sig as usize + 1] & SIG_VARIADIC) != 0 {
             return false;
         }
         let np = b.pool[b.sig as usize];
         for k in 0..np + 1 {
-            // The result, then the parameters.
             let code = b.pool[(b.sig + 2 + k) as usize];
             if (code & AGG) != 0 {
                 return false;
             }
         }
         let nb = b.blocks.len() as u32;
-        // Per site, its block, its call, whether it accumulates, and its post-check return block (NONE unless
-        // checked `O_ADDO`); `aop` the accumulating sites' operation.
         let mut sites = Vector::<(u32, u32, bool, u32)>::new();
         let mut aop: u8 = 0;
         let mut trap_blk = NONE;
@@ -5542,8 +5102,6 @@ extend Opt {
         if sites.len() == 0 || lv::frame_escapes(pk, b, []) {
             return false;
         }
-        // The new entry: the old one's parameters again, passed on to it, through the accumulator's block
-        // `h` when a site accumulates.
         let e0 = b.blocks[0];
         let mut types = Vector::<u8>::with_capacity(e0.param_len as usize + 1);
         for q in 0..e0.param_len as u32 {
@@ -5563,7 +5121,6 @@ extend Opt {
         }
         let ne = b.add_block(&types);
         if have_counts {
-            // After block `0` and `ne` swap, `0` is the new entry (`c0`) and `ne` is the loop body (`loop_c`).
             b.counts.push(loop_c);
         }
         let mut args = Vector::<Value>::with_capacity(types.len() + 1);
@@ -5591,8 +5148,6 @@ extend Opt {
             } else {
                 (1u64 << bits as u64) - 1
             };
-            // Preserve a simple base-case early return in `e0` directly at the new entry `ne` (where
-            // `acc == id`, so `op(id, v) == v` with no overflow), keeping the entry shrink-wrappable.
             let mut peeled = false;
             if e0.len >= 2 && e0.len <= 8 {
                 let et = b.insts[(e0.start + e0.len - 1) as usize];
@@ -5732,9 +5287,6 @@ extend Opt {
         let old = b.blocks[0];
         b.blocks.set(0, b.blocks[ne as usize]);
         b.blocks.set(ne as usize, old);
-        // Each call: a jump to the old entry (now block `ne`), or to `h`, with its arguments and the
-        // accumulator, its return gone. An accumulating call's `op` takes the accumulator for the call's
-        // result, the call a constant the next walk drops, the return the jump.
         for x in 0..sites.len() {
             let (k0, ci, acc, okb0) = sites[x];
             let k = ast::pick(k0 == 0, ne, k0);
@@ -5794,7 +5346,6 @@ extend Opt {
                 b.insts[oi as usize + 1] = jump(b.edge(into, &args));
             }
         }
-        // Every other return: through `op(accumulator, value)`.
         if accs {
             let rt: []u8 = [rty];
             let xb = b.add_block(rt);
@@ -5853,8 +5404,6 @@ extend Opt {
         return true;
     }
 
-    /// Narrow proved-in-range integer SSA webs and private stack-slot arrays (`lir::narrow`).
-    /// Whether any value or slot was narrowed.
     pub(package) fn narrow_ints(self: &mut Self, pk: &Package, b: &mut Body, allow_vec: bool) bool {
         if b.naked || b.blocks.len() == 0 {
             return false;
@@ -5882,13 +5431,10 @@ extend Opt {
         return true;
     }
 
-    /// Split each 128-bit integer of body `b` into its two 64-bit words (`Package.pairs`, `lir::pairs`).
-    /// Whether any was.
     pub(package) fn split_pairs(self: &mut Self, pk: &Package, b: &mut Body) bool {
         if !pk.pairs || b.naked || !pa::has_i128(b) {
             return false;
         }
-        // The rewrite reads the reverse postorder alone (`cfg`), and every table goes after it.
         if self.kept < K_CFG {
             self.cfg(b);
         }
@@ -5899,14 +5445,11 @@ extend Opt {
         return true;
     }
 
-    /// Split each vector of body `b` wider than the native backend's registers into register-wide parts
-    /// (`lir::wide`). Whether `b` had one.
     pub(package) fn split_wide(self: &mut Self, pk: &Package, b: &mut Body) bool {
         let vector = pk.cpu_of(b).vector;
         if vector == 0 || b.naked || !wd::has_wide(b, vector) {
             return false;
         }
-        // The rewrite reads the reverse postorder alone (`cfg`), and every table goes after it.
         if self.kept < K_CFG {
             self.cfg(b);
         }
@@ -5917,22 +5460,13 @@ extend Opt {
         return true;
     }
 
-    /// Keep in a register the place each innermost loop of body `b` reads and writes through an exclusive
-    /// pointer, or in a `static mut`, from outside the loop (LLVM's LICM scalar promotion), when the loop has
-    /// a preheader, calls nothing, orders no memory (an atomic, a fence) and no other access of it may touch
-    /// the place's bytes. A data race is undefined behavior: with no synchronizing operation and no
-    /// suspension point in the loop, no other thread may read or write a static meanwhile; the store back is
-    /// then made only when the value differs from the one loaded before the loop (a loop that wrote nothing
-    /// writes nothing, as another thread may write the static outside such a run). A new slot takes the
-    /// place's accesses in the loop, loaded from the place in a block between the preheader and the loop and
-    /// stored back to it in a block on each edge out; the promotion of `run` makes the slot values. Whether
-    /// any loop's did.
+    /// Promote loop-invariant exclusive-pointer and `static mut` places in innermost loops into SSA registers.
+    ///
+    /// Note: `static mut` store-back is guarded on value change so a loop that never writes does not introduce a data race.
     pub(package) fn promote_places(self: &mut Self, pk: &Package, b: &mut Body, allow_cold: bool) bool {
         if b.naked || self.cl_places == self.ep {
             return false;
         }
-        // Only loops keep places (`collect_places`; `nest`'s blocks: none without a loop), and only a loop of
-        // the shape `collect_places` takes before its classes (`placeable`) needs them.
         self.tables(pk, b, K_NEST);
         if self.lbs.len() == 0 {
             self.cl_places = self.ep;
@@ -5989,7 +5523,6 @@ extend Opt {
                     any_written = true;
                 }
             }
-            // The block before the loop: each place's value into its slot.
             let pi = b.blocks[pre as usize].start + b.blocks[pre as usize].len - 1;
             let mut pt = b.insts[pi as usize];
             let loc = b.locs[pi as usize];
@@ -6011,7 +5544,6 @@ extend Opt {
                 b.counts.push(pre_c);
             }
             if into != NONE {
-                // The guard's last test into the load.
                 b.pool[into as usize] = nk;
             }
             b.begin(nk);
@@ -6052,7 +5584,6 @@ extend Opt {
                 self.touched[x] = true;
                 let bk = b.blocks[x];
                 let x_cold = has_cold && x as u32 != h && (bk.flags & BLOCK_RARE) != 0;
-                // Rewrite hot blocks' accesses of each promoted place to its slot; cold blocks see memory.
                 if !x_cold {
                     for i in bk.start..bk.start + bk.len {
                         let t = b.insts[i as usize];
@@ -6068,8 +5599,6 @@ extend Opt {
                         }
                     }
                 }
-                // Boundary edges: hot -> exit (writeback written places), hot -> cold (writeback written
-                // places), cold -> hot (reload all places). Cold -> exit already has memory up to date.
                 let ti = bk.start + bk.len - 1;
                 let mut t = b.insts[ti as usize];
                 b.succ_edges(t, &mut self.edges);
@@ -6105,7 +5634,6 @@ extend Opt {
                         if np == 1 && places[0].stat {
                             let pp = places[0];
                             let w = b.emit(Inst { op: O_LOAD, ty: pp.ty, aux: pp.al, a: pp.sa, b: VNONE, c: 0 }, l);
-                            // A static: stored back only when the loop changed it, then on along a copy of `e`.
                             let (bx, by) = if pp.ty == T_F32 || pp.ty == T_F64 {
                                 let it = ast::pick(pp.ty == T_F32, T_I32, T_I64);
                                 (
@@ -6185,10 +5713,6 @@ extend Opt {
         return any;
     }
 
-    // The guard of a place the first pass of loop `h` reaches after tests (`guarded`), on the preheader's jump
-    // `pt` (instruction `pi`, location `loc`), which goes to its first block: the header's comparison on the
-    // entry values, to the exit with its arguments' entry values when the loop would not run; each check, to
-    // its block when the run would leave there. The edge its last test continues on (target to set).
     fn guard_blocks(self: &mut Self, b: &mut Body, h: u32, pt: Inst, loc: u32, pi: u32, pre_c: u64) u32 {
         let none: []u8 = [];
         let noargs: []Value = [];
@@ -6213,7 +5737,6 @@ extend Opt {
             self.uargs.push(Opt::entry_of(b, h, args[0..args.len()], b.edge_arg(self.gout, k)));
         }
         let xe = b.edge(b.edge_target(self.gout), &self.uargs);
-        // Each test's edge on: its target set when the next block exists (one test per step).
         let mut on = b.edge(h, noargs);
         let _ = b.emit(
             Inst {
@@ -6237,7 +5760,6 @@ extend Opt {
             on = b.edge(h, noargs);
             let side = b.edge(self.gchain[q + 1], noargs);
             let stay = (self.gchain[q + 2] & 1) != 0;
-            // A comparison of entry values (`entry_cmp`) on them.
             let mut cq = self.gchain[q];
             if (self.gchain[q + 2] & 2) != 0 {
                 let t = b.insts[cq as usize];
@@ -6259,13 +5781,7 @@ extend Opt {
         return on;
     }
 
-    /// Regroup chains of associative, commutative scalar integer operations (`+`, `*`, `&`, `|`, `^`, and
-    /// `min`/`max` recognized as `icmp` + `select`; skipping `i8` boolean `&`/`|` and atomic rotate/BFI
-    /// nodes) of 3 to 64 leaves inside one block: fold multiple `O_ICONST` leaves first, then balance into
-    /// a fold-preserving (`FOLD_SHOP`/`FOLD_NOT`/`FOLD_MADD`) lower-latency tree ordered by critical-path
-    /// availability, keeping any `O_ICONST` in `t.b` and combining loop-carried recurrence leaves last.
     pub(package) fn reassociate(self: &mut Self, pk: &Package, b: &mut Body) {
-        // Fast pre-check: any >= 3-leaf chain needs at least two same-op/type nodes in the same block.
         let mut any_chain = false;
         for k in 0..b.blocks.len() {
             let bk = b.blocks[k];
@@ -6301,7 +5817,6 @@ extend Opt {
         }
         fill(&mut self.rcount, ni, 0);
         fill(&mut self.ruser, ni, NONE);
-        // Each instruction's uses: its operands and edge arguments (`ops`).
         self.tables(pk, b, K_GRAPH);
         for k in 0..b.blocks.len() {
             let bk = b.blocks[k];
@@ -6316,8 +5831,6 @@ extend Opt {
                 }
             }
         }
-        // A `min`/`max` compare + select uses each operand twice (once in `icmp`, once in `select`): discount
-        // the single-use `icmp`'s reads so inner `min`/`max` nodes see `rcount == 1` with `ruser == select`.
         for k in 0..b.blocks.len() {
             let bk = b.blocks[k];
             for i in bk.start..bk.start + bk.len {
@@ -6358,7 +5871,6 @@ extend Opt {
             if !has_assoc {
                 continue;
             }
-            // Detect loop-carried recurrence parameters fed by back-edges leaving block `k`.
             let mut ncand: usize = 0;
             let term_t = b.insts[(bk.start + bk.len - 1) as usize];
             let nec = edge_count(term_t);
@@ -6424,8 +5936,6 @@ extend Opt {
                 for c in 0..ncand {
                     let arg = cand_arg[c];
                     if (dep[(arg - bk.start) as usize] >> c as u64 & 1) != 0 {
-                        // Exclude single-step induction variables (`i + k`, `p + k`) from recurrence weighting:
-                        // they advance independently of data recurrences.
                         let pv = cand_pv[c];
                         let at_i = b.insts[arg as usize];
                         let a_out = (at_i.a & (VPARAM | VFLAG)) != 0 || at_i.a < bk.start || at_i.a >= bk.start + bk.len;
@@ -6437,8 +5947,6 @@ extend Opt {
                     }
                 }
             }
-            // Critical-path depth within block `k` (self-recurrence params weighted at 1024 so they combine last;
-            // loads/calls/muls/divs weighted by ready latency; constants and single-use foldable shifts/NOT at 0).
             idepth.truncate(0);
             idepth.resize_default(blen);
             for i in bk.start..bk.start + bk.len {
@@ -6481,7 +5989,6 @@ extend Opt {
                 };
                 idepth[(i - bk.start) as usize] = md + step;
             }
-            // Each root once; a chain's nodes precede its root.
             for r in bk.start..bk.start + bk.len {
                 let (kind, _, _) = self.assoc_node(b, bk, r);
                 if kind == 0 || self.chained_kind(b, bk, r, kind) {
@@ -6514,8 +6021,6 @@ extend Opt {
                 if nl < 3 || nl > 64 {
                     continue;
                 }
-                // Fold all `O_ICONST` leaves before tree balancing on `kind 1..=5` (`+`, `*`, `&`, `|`, `^`)
-                // so post-`Opt::run` regrouping never pairs two constants into a runtime op.
                 let mut n_const: usize = 0;
                 let mut kc: u64 = if kind == 2 {
                     1
@@ -6609,7 +6114,6 @@ extend Opt {
                     }
                     ldepth.push(vd);
                 }
-                // Original chain's `(orig_d, orig_extra)` from leaf depths upward.
                 self.rsums.truncate(0);
                 self.rnodes.sort();
                 let mut orig_extra: u32 = 0;
@@ -6706,10 +6210,6 @@ extend Opt {
         }
     }
 
-    // Regroup chain `rleaves` with leaf depths `ldepth` into a fold-preserving, minimum-depth tree of `kind`
-    // (loop-carried recurrences combined last, any `O_ICONST` kept in `t.b`). When `write`, emit intermediate
-    // operations before root `r` in block `k` and overwrite `b.insts[r]` with the final root operation so all
-    // existing uses of `r` stay valid; return `(result_depth, lost_folds)`.
     fn regroup_chain(
         self: &mut Self,
         b: &mut Body,
@@ -6731,7 +6231,6 @@ extend Opt {
         let mut last_d: u32 = 0;
         let mut extra: u32 = 0;
         for step in 0..nl - 1 {
-            // Pick the pair `(i, j)` minimizing `(hits_recurrence, lost_fold, max_d, min_d)`.
             let nr = self.rsums.len();
             let mut bi: usize = 0;
             let mut bj: usize = 1;
@@ -6770,7 +6269,6 @@ extend Opt {
             if write {
                 let is_last = step + 1 == nl - 1;
                 if kind <= 5 {
-                    // Keep any `O_ICONST` in `t.b` so arm64 `addsub_imm`/`logic_imm` match it directly.
                     let (a, bv) = if fk0 == 1 && fk1 != 1 {
                         (s1 as u32, s0 as u32)
                     } else {
@@ -6824,8 +6322,6 @@ extend Opt {
         return (last_d, extra);
     }
 
-    // Operand fold class for `reassociate`: `0` = plain register, `1` = `O_ICONST`, `2` = single-use arm64
-    // foldable leaf (`FOLD_SHOP` shift, `FOLD_MADD` multiply on `O_ADD`, `FOLD_NOT` invert on bitwise ops).
     const fn reassoc_fold(self: &Self, b: &Body, kind: u8, bits: u32, v: Value) u8 {
         if kind == 2 || kind >= 6 {
             return 0;
@@ -6855,9 +6351,6 @@ extend Opt {
         return 0;
     }
 
-    // Classify instruction `i` of block `bk` for `reassociate`: returns `(kind, lhs, rhs)` where `kind` is
-    // 0 (none), 1..=5 (`add`, `mul`, `and`, `or`, `xor`; skipping `i8` boolean `and`/`or` and atomic
-    // `FOLD_ROT`/`FOLD_BFI` pairs), or 6..=9 (`umin`, `umax`, `smin`, `smax`).
     const fn assoc_node(self: &Self, b: &Body, bk: Block, i: u32) (u8, Value, Value) {
         if i < bk.start || i >= bk.start + bk.len {
             return 0, VNONE, VNONE;
@@ -6867,8 +6360,6 @@ extend Opt {
             return 0, VNONE, VNONE;
         }
         if t.op == O_ADD || t.op == O_OR || t.op == O_XOR {
-            // Keep atomic `FOLD_ROT` (`(x << s) op (x >> (w - s))`) and `FOLD_BFI` (`(x & ~m) | ((v & k) << s)`)
-            // pairs intact as leaves of any outer chain.
             if type_bits(t.ty, 8) >= 32 && (t.a & (VPARAM | VFLAG)) == 0 && (t.b & (VPARAM | VFLAG)) == 0 && t.a as usize < self.rcount.len() && t.b as usize < self.rcount.len() && self.rcount[t.a as usize] == 1 && self.rcount[t.b as usize] == 1 {
                 let ia = b.insts[t.a as usize];
                 let ib = b.insts[t.b as usize];
@@ -6934,8 +6425,6 @@ extend Opt {
         return 0, VNONE, VNONE;
     }
 
-    // Whether value `v` is an inner node of a `kind` chain in block `bk` (`reassociate`): one logical use in
-    // another node of the same `kind` and type.
     const fn chained_kind(self: &Self, b: &Body, bk: Block, v: Value, kind: u8) bool {
         if v == VNONE || (v & (VPARAM | VFLAG)) != 0 || v < bk.start || v >= bk.start + bk.len || self.rcount[v as usize] != 1 {
             return false;
@@ -6952,8 +6441,6 @@ extend Opt {
         return uk == kind && b.insts[u as usize].ty == b.insts[v as usize].ty;
     }
 
-    // Unique outside predecessor of loop `h` that `promote_places` can split (`O_JMP` preheader or single
-    // `O_BR` edge into `h`). NONE when none.
     const fn place_preheader(self: &Self, b: &Body, h: u32) u32 {
         if self.preh[h as usize] != NONE {
             return self.preh[h as usize];
@@ -6977,8 +6464,6 @@ extend Opt {
         return NONE;
     }
 
-    // Whether `pre` itself already dereferenced `(addr, off)` (at least `min_bytes` wide, or any offset of
-    // `addr` when `any_off` is true) with no memory-writing call after that access before leaving `pre`.
     const fn accessed_in_pre(pk: &Package, b: &Body, pre: u32, addr: Value, off: u32, min_bytes: u32, any_off: bool) bool {
         let bk = b.blocks[pre as usize];
         let mut seen = false;
@@ -7004,9 +6489,6 @@ extend Opt {
         return seen;
     }
 
-    // Whether every forward path from `start` within loop `h`'s hot blocks (`h \ R`) reaches a non-volatile
-    // load/store of `(addr, off)` (or of any offset of `addr` when `any_off` is true) before any call, trap,
-    // cold block, loop exit, or back-edge. Bounded DAG walk (<= 8 blocks, strictly increasing RPO).
     const fn must_access(
         self: &Self,
         pk: &Package,
@@ -7087,8 +6569,6 @@ extend Opt {
         return true;
     }
 
-    // Whether access `i` (`t`, type `tt`) in loop `h` is disjoint from candidate place `cand` (`s`, type `ty`,
-    // size `n`, byte offset `lo`, alias class `cls`).
     const fn place_apart(
         self: &Self,
         pk: &Package,
@@ -7107,7 +6587,6 @@ extend Opt {
         let c = self.loop_acc(i, h);
         let qlo = (t.c as i32) as i64;
         let o = self.aobj[i as usize];
-        // A scope class is only disjoint from `CL_OTHER` accesses inside the same scope.
         let scope_other = (class_bit(cls) & self.sbits) != 0 && c == CL_OTHER && (self.member(i) & class_bit(cls)) == 0;
         return !scope_other && c < CL_MANY && c != cls || c == cls && t.a == s.a && (qlo + type_bytes(tt, pk.ptr_bytes) as i64 <= lo || lo + n <= qlo) || (c >= CL_MANY || c == CL_OTHER) && (tbaa(
             t,
@@ -7119,8 +6598,6 @@ extend Opt {
         );
     }
 
-    // Collect up to `MAX_PROM_PLACES` scalar places that `promote_places` keeps in registers for loop `h`
-    // (including across `BLOCK_RARE` cold-call blocks). Returns the preheader block (NONE when ineligible).
     fn collect_places(
         self: &mut Self,
         pk: &Package,
@@ -7159,7 +6636,6 @@ extend Opt {
                     }
                 }
             }
-            // Require at least one latch of `h` off the cold-call paths so the hot iteration stays call-free.
             let mut hot_latch = false;
             for p in self.pred_at[h as usize]..self.pred_at[h as usize + 1] {
                 let u = self.preds[p as usize];
@@ -7187,8 +6663,6 @@ extend Opt {
             }
         }
         let pt = term(b, pre);
-        // Pass 0: written places (load + store in hot blocks). Pass 1 (only with cold calls): read-only
-        // places in hot blocks whose LICM hoist was blocked by the cold call.
         let passes: u32 = ast::pick(has_cold, 2, 1);
         for pass in 0..passes {
             for q in (r >> 32) as u32..r as u32 {
@@ -7301,9 +6775,6 @@ extend Opt {
                             continue;
                         }
                     }
-                    // When cold-call blocks return to hot blocks, every reload edge `u (cold) -> v (hot)`
-                    // must be non-faulting: either `safe_load`, `u` already dereferenced `s.a` after its last
-                    // call, or `v` dereferences `s.a` before any call/exit.
                     if has_cold && !sl {
                         let mut rl_ok = true;
                         for q2 in (r >> 32) as u32..r as u32 {
@@ -7363,16 +6834,11 @@ extend Opt {
         return pre;
     }
 
-    // Whether access `t` of loop `h` and the place of store `s` (`place_of`) are elements of one array,
-    // `base + j * size` and `base + i * size` at one offset, with `j` the header parameter the header's
-    // exit test keeps below `i` (`for j in 0..i`, a triangular solve's `x[i] -= l[i][j] * x[j]`), both in
-    // bounds: other elements in every iteration.
     const fn below_place(self: &Self, b: &Body, h: u32, s: Inst, t: Inst) bool {
         if (s.a & (VPARAM | VFLAG)) != 0 || (t.a & (VPARAM | VFLAG)) != 0 || s.a == VNONE || t.a == VNONE || s.c != t.c {
             return false;
         }
         let (sa, ta) = (b.insts[s.a as usize], b.insts[t.a as usize]);
-        // In bounds of one object, two indexes apart are two addresses apart.
         if sa.op != O_PTRADD || ta.op != O_PTRADD || sa.a != ta.a || (sa.aux & PTR_SCALE) != (ta.aux & PTR_SCALE) || sa.c != ta.c || (sa.aux & PTR_SCALE) == 0 || (sa.aux & ta.aux & PTR_INBOUNDS) == 0 {
             return false;
         }
@@ -7390,7 +6856,6 @@ extend Opt {
         if c.op != O_ICMP || taken == self.in_loop(h, b.edge_target(th.c)) {
             return false;
         }
-        // `q <u n` on the edge into the loop.
         let n = if taken && c.aux == C_ULT && c.a == q || !taken && c.aux == C_UGE && c.a == q {
             c.b
         } else if taken && c.aux == C_UGT && c.b == q || !taken && c.aux == C_ULE && c.b == q {
@@ -7401,7 +6866,6 @@ extend Opt {
         return n != VNONE && n == sa.b;
     }
 
-    // Validate loop `h`'s block/op shape and hot-loop budgets for `collect_places` and `placeable`.
     const fn check_place_shape(self: &Self, b: &Body, h: u32, allow_cold: bool, check_touched: bool) (bool, bool) {
         let r = self.lb_at[h as usize];
         let mut has_cold = false;
@@ -7463,10 +6927,6 @@ extend Opt {
         return (true, has_cold);
     }
 
-    // Whether a loop of `b` has the shape `collect_places` takes, its tests that read no alias class: an
-    // innermost loop with a splittable single outside predecessor whose blocks end in jumps and branches and
-    // hold only loads, stores, and (when `allow_cold` is true, within a tight hot-loop budget) rare cold calls,
-    // plus a candidate written place through an address from outside the loop.
     const fn placeable(self: &Self, b: &Body, allow_cold: bool) bool {
         for h in 0..b.blocks.len() as u32 {
             if self.inner[h as usize] != h || (b.blocks[h as usize].flags & BLOCK_RARE) != 0 || self.place_preheader(
@@ -7513,15 +6973,6 @@ extend Opt {
         return false;
     }
 
-    // Whether loop `h`'s first pass reaches an access of place `s` (its address and offset) before anything
-    // but pure instructions, given tests the code before the loop can make: none when the header holds the
-    // access (a rotated loop: entering it runs the header); else a header that is one comparison of its
-    // parameters and values from outside and a branch (in and out of the loop, the exit's arguments the same
-    // kinds), then blocks to the access whose branches test a value from outside, or compare entry values
-    // (`entry_cmp`: a check of the counter, made again on them), with one side leaving to a block that ends
-    // in a trap or a panic and reads only values from outside. Those tests (`gcmp`,
-    // `gchain`), on the entry values, guard the place's load before the loop: the header's sends the run to
-    // the exit, nothing loaded; a check's to its block, as the first pass would.
     fn guarded(self: &mut Self, b: &Body, h: u32, s: Inst) bool {
         self.gchain.truncate(0);
         let hb = b.blocks[h as usize];
@@ -7562,14 +7013,11 @@ extend Opt {
             }
         }
         let mut x = b.edge_target(into);
-        // One block per step.
         for _ in 0..b.blocks.len() {
             let bk = b.blocks[x as usize];
             for i in bk.start..bk.start + bk.len - 1 {
                 let t = b.insts[i as usize];
                 if (t.op == O_LOAD || t.op == O_STORE) && t.a == s.a && t.c == s.c {
-                    // The guard bypasses `h` straight to `out`: reject if any block outside loop `h`
-                    // dominated by `h` directly uses a value defined inside loop `h`.
                     for k in 0..self.rpo.len() {
                         if self.rpo[k] == NONE || self.in_loop(h, k as u32) || !self.dominates(h, k as u32) {
                             continue;
@@ -7593,8 +7041,6 @@ extend Opt {
                 }
             }
             let e = b.insts[(bk.start + bk.len - 1) as usize];
-            // A test of a value from outside, or a comparison of entry values (a check of the counter), which
-            // the guard makes again on them.
             let again = e.op == O_BR && !self.outside(e.a, h) && self.entry_cmp(b, h, e.a);
             if e.op != O_BR || !self.outside(e.a, h) && !again || b.edge_nargs(e.b) != 0 || b.edge_nargs(e.c) != 0 {
                 return false;
@@ -7614,8 +7060,6 @@ extend Opt {
         return false;
     }
 
-    // Whether `v` is a scalar integer comparison of `entry_expr` values (`guarded`): its value on loop `h`'s
-    // first pass is the comparison of their values from the entry values.
     fn entry_cmp(self: &Self, b: &Body, h: u32, v: Value) bool {
         if (v & (VPARAM | VFLAG)) != 0 || v == VNONE {
             return false;
@@ -7629,9 +7073,6 @@ extend Opt {
         );
     }
 
-    // Whether `v` is a value `entry_val` takes, or a scalar integer sum, difference or product of such, up
-    // to `depth` operations deep (`i * n + j`, an index the loop checks): `entry_again` computes it from the
-    // entry values. None traps.
     fn entry_expr(self: &Self, b: &Body, h: u32, v: Value, depth: u32) bool {
         if self.entry_val(b, h, v) {
             return true;
@@ -7648,8 +7089,6 @@ extend Opt {
         ) && self.entry_expr(b, h, t.b, depth - 1);
     }
 
-    // `entry_expr` value `v` of loop `h` computed again in the block at hand from the entry values `args`
-    // (`entry_of`), at location `loc`.
     fn entry_again(self: &Self, b: &mut Body, h: u32, args: []Value, v: Value, loc: u32) Value {
         if self.entry_val(b, h, v) {
             return Opt::entry_of(b, h, args, v);
@@ -7660,8 +7099,6 @@ extend Opt {
         return b.emit(Inst { op: t.op, ty: t.ty, aux: 0, a: x, b: y, c: VNONE }, loc);
     }
 
-    // Whether `v` is a parameter of loop header `h` or a value from outside the loop: on the entry edge, the
-    // edge's argument or itself (`entry_of`).
     const fn entry_val(self: &Self, b: &Body, h: u32, v: Value) bool {
         let hb = b.blocks[h as usize];
         return (v & VPARAM) != 0 && (v & ~VPARAM) >= hb.param_start && (v & ~VPARAM) < hb.param_start + hb.param_len as u32 || self.outside(
@@ -7670,7 +7107,6 @@ extend Opt {
         );
     }
 
-    // `v` on the edge into header `h` whose arguments `args` are: a parameter's argument, else `v`.
     const fn entry_of(b: &Body, h: u32, args: []Value, v: Value) Value {
         let hb = b.blocks[h as usize];
         if (v & VPARAM) != 0 && (v & ~VPARAM) >= hb.param_start && (v & ~VPARAM) < hb.param_start + hb.param_len as u32 {
@@ -7679,8 +7115,6 @@ extend Opt {
         return v;
     }
 
-    // Whether block `x`, out of loop `h`, ends the run (a trap or a panic) and reads only values from outside
-    // the loop, with no parameter: a guard may jump to it before the loop.
     fn ends_run(self: &Self, b: &Body, h: u32, x: u32) bool {
         let bk = b.blocks[x as usize];
         if self.in_loop(h, x) || bk.param_len != 0 || bk.len == 0 {
@@ -7702,7 +7136,6 @@ extend Opt {
         return true;
     }
 
-    // Whether access `i` is of a read-only data definition of the package (`aobj`), which no write touches.
     const fn rodata(self: &Self, pk: &Package, i: u32) bool {
         let o = self.aobj[i as usize];
         if o == NONE || (o & (lu::OBJ_SLOT | lu::OBJ_PRIVATE | lu::OBJ_FRESH)) != 0 {
@@ -7721,11 +7154,6 @@ extend Opt {
         return (y.kind == SK_DATA || y.kind == SK_TLS) && y.def != NONE && !pk.data[y.def as usize].readonly;
     }
 
-    // Give each loop header no preheader enters one (LLVM's LoopSimplify): a block that the jumps and
-    // branches from outside the loop enter instead, and that jumps on to the header: with the one such
-    // edge's arguments, or with the header's parameters for several. A header a switch enters from
-    // outside keeps none. The tables up to `nest` stay (`enter_tables`); with `undo`, those before it too,
-    // for `unpreheaders`. Whether any.
     fn preheaders(self: &mut Self, b: &mut Body, undo: bool) bool {
         let nb = b.blocks.len();
         let mut any = false;
@@ -7761,7 +7189,6 @@ extend Opt {
                     } else {
                         t.c
                     };
-                    // A branch with both sides into the header is two edges.
                     if t.op == O_BR && b.edge_target(t.b) == h && b.edge_target(t.c) == h {
                         n += 1;
                     }
@@ -7836,9 +7263,6 @@ extend Opt {
         return any;
     }
 
-    // The operand tables (`operands`) of `b` from those of its first instructions: the instructions
-    // `lsort` lists (ascending; a repeat is redone once) and those past the old tables decoded, the
-    // others' entries moved. None of the decoded ones is or was a call: `rcall` stands.
     fn splice_ops(self: &mut Self, b: &Body) {
         let oat = replace(&mut self.ops_at, replace(&mut self.xat, Vector::<u32>::new()));
         let oarg = replace(&mut self.ops_arg, replace(&mut self.xarg, Vector::<u32>::new()));
@@ -7854,7 +7278,6 @@ extend Opt {
         let ni0 = oat.len() - 1;
         let mut c: usize = 0;
         let mut i: usize = 0;
-        // Each step moves a span and redoes one listed instruction, or moves the rest.
         for _ in 0..self.lsort.len() + 1 {
             let next = if c < self.lsort.len() {
                 self.lsort[c] as usize
@@ -7863,7 +7286,6 @@ extend Opt {
             };
             let a0 = oat[i] as usize;
             let a1 = oat[next] as usize;
-            // The span moves down when a terminator before it lost its edges' arguments (`redirect`).
             let d = self.ops.len() as i64 - oat[i] as i64;
             for j in i..next {
                 self.ops_at.push((oat[j] as i64 + d) as u32);
@@ -7899,15 +7321,9 @@ extend Opt {
         self.splices += 1;
     }
 
-    // The tables up to `nest` (`kept` = K_NEST) for the blocks `preheaders` added to a body of `nb0`
-    // blocks (block `nb0 + q` enters header `phd[q]` from outside its loop), as `graph`, `dominators` and
-    // `nest` compute them: the depth-first search enters each new block where it entered its header, just
-    // before the header; the new block's dominator is its header's, and it dominates its header; it is in
-    // each loop around its header's loop and in no other, and heads none.
     fn enter_tables(self: &mut Self, b: &Body, nb0: usize) {
         let nb = b.blocks.len();
         let m = nb - nb0;
-        // The successors: a rewritten terminator keeps its edges' order (`redirect`); a new block jumps.
         for q in 0..self.pundo.len() {
             let i = self.pundo[q].0;
             let k = self.blk_of[i as usize] as usize;
@@ -7922,7 +7338,6 @@ extend Opt {
             self.succs.push(self.phd[q]);
             self.succ_at.push(self.succs.len() as u32);
         }
-        // The reverse postorder, each new block before its header.
         fill(&mut self.mark, nb0, NONE);
         for q in 0..m {
             self.mark[self.phd[q] as usize] = (nb0 + q) as u32;
@@ -7942,7 +7357,6 @@ extend Opt {
             self.rpo[self.order[i] as usize] = i as u32;
         }
         self.pred_lists(nb);
-        // The blocks of the new parameters and instructions, which come last in block order.
         for x in nb0..nb {
             let bk = b.blocks[x];
             for _ in 0..bk.param_len {
@@ -7956,8 +7370,6 @@ extend Opt {
             self.blk_of.len() == b.insts.len() && self.pblock.len() == b.params.len(),
             "opt: the preheaders' blocks come last",
         );
-        // The operands: the rewritten terminators' and the new jumps' again (no call among them: `rcall`
-        // stays), the others' moved.
         for _ in 0..m {
             self.blk_ops.push(0);
         }
@@ -7967,7 +7379,6 @@ extend Opt {
         }
         self.lsort.sort();
         self.splice_ops(b);
-        // The dominators.
         for q in 0..m {
             self.idom.push(self.idom[self.phd[q] as usize]);
         }
@@ -7975,8 +7386,6 @@ extend Opt {
             self.idom[self.phd[q] as usize] = (nb0 + q) as u32;
         }
         self.dom_tree(nb);
-        // The loops: each new block in its header's enclosing loops, after their blocks (it has the
-        // greatest number), in block order.
         self.stack.truncate(0);
         for q in 0..m {
             let h = self.phd[q] as usize;
@@ -7986,7 +7395,6 @@ extend Opt {
             self.lb_at.push(0);
             self.preh[h] = (nb0 + q) as u32;
             let mut l = self.lparent[h];
-            // Each step leaves one loop.
             while l != NONE {
                 self.stack.push(self.rpo[l as usize] as u64 << 32 | (nb0 + q) as u64);
                 l = self.lparent[l as usize];
@@ -8016,9 +7424,6 @@ extend Opt {
         self.bump_ep();
     }
 
-    // Copy the tables up to `nest` that `enter_tables` rewrites (`unpreheaders` takes them back): the operand
-    // lists stay in the spares of the splice it makes (`splice_ops`), and the instructions' and parameters'
-    // blocks only grow.
     fn save_tables(self: &mut Self) {
         if self.saved.len() == 0 {
             for _ in 0..15 {
@@ -8065,7 +7470,6 @@ extend Opt {
         self.saved_on = true;
     }
 
-    // The tables `save_tables` copied, back in place (the copies keep the current ones' buffers).
     fn restore_tables(self: &mut Self) {
         let t0 = replace(&mut self.succ_at, Vector::<u32>::new());
         self.succ_at = replace(self.saved.index_mut(0), t0);
@@ -8118,9 +7522,7 @@ extend Opt {
         }
     }
 
-    // Undo the last `preheaders`: the body as it was before it.
     fn unpreheaders(self: &mut Self, b: &mut Body) {
-        // In reverse: a terminator rewritten twice gets its first form.
         let n = self.pundo.len();
         for q in 0..n {
             let (i, t) = self.pundo[n - 1 - q];
@@ -8143,9 +7545,6 @@ extend Opt {
         }
     }
 
-    // Take out each preheader `preheaders` made that the walk moved nothing into and that has no
-    // parameters (the walk may have put those in place of the header's): the edge into it enters its
-    // loop's header again, with the arguments its jump passes. The rebuild drops it.
     fn unenter(self: &mut Self, b: &mut Body) {
         self.forget();
         for q in 0..self.hoisted.len() {
@@ -8168,7 +7567,6 @@ extend Opt {
         }
     }
 
-    // Edge `e`, or the edge past the unused preheader it enters (`unenter`).
     fn unentered(self: &Self, b: &mut Body, e: u32, args: &mut Vector<Value>) u32 {
         let x = b.edge_target(e);
         if x as usize >= self.pnew.len() || !self.pnew[x as usize] || b.blocks[x as usize].param_len != 0 {
@@ -8182,8 +7580,6 @@ extend Opt {
         return b.edge(b.edge_target(j), args.as_slice());
     }
 
-    // Edge `e` of `b`, entering block `x` when it enters `h`: without arguments when `bare`, else with
-    // its own.
     fn redirect(b: &mut Body, e: u32, h: u32, x: u32, bare: bool) u32 {
         if b.edge_target(e) != h {
             return e;
@@ -8207,16 +7603,12 @@ extend Opt {
         return b.edge(x, &args);
     }
 
-    // ---- Analysis --------------------------------------------------------------------------------------
-
     fn graph_rest(self: &mut Self, b: &Body) {
         self.pred_lists(b.blocks.len());
         self.block_map(b);
         self.operands(b);
     }
 
-    // `graph`'s successors (`succ_at`, `succs`), reverse postorder (`rpo`, `order`), and exact cycle flag
-    // (`cfg_cyclic`).
     fn cfg(self: &mut Self, b: &Body) {
         let nb = b.blocks.len();
         self.succ_at.truncate(0);
@@ -8251,14 +7643,11 @@ extend Opt {
             }
         }
         self.succ_at.push(self.succs.len() as u32);
-        // Postorder by an explicit-stack depth-first search (block << 1 | finished), then its reverse.
-        // During DFS: `rpo[k] == NONE` unseen, `0` on the active DFS stack, `1` finished.
         fill(&mut self.rpo, nb, NONE);
         self.cfg_cyclic = false;
         self.work.truncate(0);
         self.stack.truncate(0);
         self.stack.push(0);
-        // Each pop finishes a block, visits one, or drops a repeat: at most 2 per block and 1 per edge.
         while self.stack.len() != 0 {
             let x = self.stack.pop().unwrap();
             let k = (x >> 1) as usize;
@@ -8295,8 +7684,6 @@ extend Opt {
         }
     }
 
-    // The predecessors among the reached blocks (`rpo`), in block order, from the successors (`graph`): a
-    // block the rewrites left behind (a branch folded, an edge threaded) enters nothing.
     fn pred_lists(self: &mut Self, nb: usize) {
         fill(&mut self.pred_at, nb + 1, 0);
         for k in 0..nb {
@@ -8322,8 +7709,6 @@ extend Opt {
         }
     }
 
-    // `ops_at`, `ops_arg`, `ops` for `b`: the passes over one body read its instructions' operands once;
-    // `rcall`, `body_ops`, and `blk_ops`.
     fn operands(self: &mut Self, b: &Body) {
         let ni = b.insts.len();
         self.ops_at.truncate(0);
@@ -8359,10 +7744,6 @@ extend Opt {
         self.ops_at.push(self.ops.len() as u32);
     }
 
-    // Per instruction of `b` the operand tables cover, how many instructions read it, up to 2 (`icount`),
-    // and whether an `or` reads it (`in_or`); nothing when they are those of these tables already. The
-    // walk asks at its first use: the instructions it appended since have no entries, and an instruction's
-    // readers come after it in the walk's order, so when the walk asks about it, it rewrote none of them.
     fn readers(self: &mut Self, b: &Body) {
         if self.counted {
             return;
@@ -8373,7 +7754,6 @@ extend Opt {
         let ops_p = self.ops.as_slice();
         let ic_p = self.icount.as_mut_slice();
         for u in 0..self.ops.len() {
-            // VNONE has the VPARAM bit too.
             let v = ops_p[u];
             if (v & VPARAM) != 0 {
                 continue;
@@ -8409,7 +7789,6 @@ extend Opt {
         }
     }
 
-    // Instruction `i`'s entries of `operands`, appended; returns `op_flags(t.op)`.
     @always_inline
     fn operands_of(self: &mut Self, b: &Body, i: usize) u32 {
         let t = b.insts[i];
@@ -8467,8 +7846,6 @@ extend Opt {
         }
     }
 
-    // Per block parameter and per instruction of `b`, its block (`pblock`, `blk_of`; NONE: none). The walk
-    // moves instructions in it.
     fn block_map(self: &mut Self, b: &Body) {
         fill(&mut self.pblock, b.params.len(), NONE);
         fill(&mut self.blk_of, b.insts.len(), NONE);
@@ -8483,8 +7860,6 @@ extend Opt {
         }
     }
 
-    // Immediate dominators by Cooper, Harvey and Kennedy's iteration in reverse postorder (RPO-indexed),
-    // skipping the confirmation pass on acyclic CFGs, then the dominator tree's children and pre/post numbers.
     fn dominators(self: &mut Self, b: &Body) {
         let nb = b.blocks.len();
         let n = self.order.len();
@@ -8494,7 +7869,6 @@ extend Opt {
         self.work[0] = 0;
         let mut saw_back = false;
         let mut changed = true;
-        // A reducible graph settles in two passes; a DAG in one; any graph in at most its block count.
         let mut passes: usize = 0;
         while changed && passes <= nb {
             changed = false;
@@ -8555,8 +7929,6 @@ extend Opt {
         self.dom_tree(nb);
     }
 
-    // The dominator tree of `idom` (`dominators`): each block's children in reverse postorder, and the
-    // tree's preorder and postorder numbers.
     fn dom_tree(self: &mut Self, nb: usize) {
         fill(&mut self.kid_at, nb + 1, 0);
         for i in 1..self.order.len() {
@@ -8579,7 +7951,6 @@ extend Opt {
         let mut post: u32 = 0;
         self.stack.truncate(0);
         self.stack.push(0);
-        // Each block is pushed and finished once.
         while self.stack.len() != 0 {
             let x = self.stack.pop().unwrap();
             let k = (x >> 1) as usize;
@@ -8597,29 +7968,8 @@ extend Opt {
         }
     }
 
-    // The alias class of every address value: CL_NOALIAS + k for one that comes from exclusive reference
-    // parameter k (`Body.refs`, or the aggregate result's pointer) through address arithmetic, selects and block parameters, CL_OTHER for one
-    // that comes from none, CL_MANY for one that may come from several. Two accesses of different classes,
-    // neither CL_MANY, touch different bytes: the language makes the parameter the only path to its
-    // referent during the call. A parameter whose value escapes (any use but as an access's address,
-    // address arithmetic, a select, a comparison or a block argument) is not exclusive here: another
-    // pointer may hold it. Joins at block parameters iterate in reverse postorder up to CLASS_ROUNDS
-    // times; a body they do not settle in that many has no exclusive parameter.
-    //
-    // An inlined call's exclusive parameter (`Body.scopes`) is a class of its own past the parameters',
-    // its roots pinned to it, that holds only for the accesses of the call's copy (`acc`, `imem`) and
-    // only for the loops its roots are outside of (`loop_acc`): a root inside a loop is a new pointer in
-    // each iteration, each a call of its own. A use of it outside the copy is no escape.
-    //
-    // The block an allocation returns (`ALLOC_FRESH`) is a class of its own past those, its call pinned
-    // to it: no other pointer reaches the block until the pointer escapes, and returning it or freeing it
-    // is no escape (no access of the body follows the one, any access of the block after the other is
-    // undefined).
-    //
-    // So is the memory of a slot whose address is no private one's (`privates`: it goes to calls), past
-    // those, its addresses (`O_SLOTADDR`) pinned to it: until the address escapes, only the calls it goes
-    // to reach the slot, which `write_bits` counts as writes of its class (`arg_bits`), and a call that
-    // takes no address of it touches none of its bytes (LLVM's no-capture allocas).
+    // Computes alias classes (`CL_NOALIAS`, inlined `Body.scopes`, `ALLOC_FRESH`, and non-escaping slots).
+    // Scope classes apply only inside their inlined copy and for loops outside the scope's roots.
     fn classes(self: &mut Self, pk: &Package, b: &Body) {
         let ni = b.insts.len();
         let mut has_write = false;
@@ -8680,15 +8030,10 @@ extend Opt {
                 seeds |= 1u64 << k as u64;
             }
         }
-        // The pointer to an aggregate result, the parameter after the signature's: the caller passes memory
-        // no other pointer of the call reaches (a slot of its own, its own result, an exclusive parameter's
-        // referent no other argument reaches: `result_into`), as C callers do (an `sret` is `noalias`).
         let np = b.pool[b.sig as usize];
         if (b.pool[b.sig as usize + 2] & AGG) != 0 && np < (CL_FROZEN - CL_NOALIAS) as u32 && np < e.param_len as u32 {
             seeds |= 1u64 << np as u64;
         }
-        // The slots loads in loops read first (`slot_seeds`): their loads leave the loops past calls that take
-        // no address of them.
         let use_slots = b.slots.len() != 0 && (self.body_ops & OF_SLOTADDR) != 0;
         let mut early: u64 = 0;
         if use_slots {
@@ -8697,7 +8042,6 @@ extend Opt {
             self.cnext += early.count_ones() as u32;
             seeds |= early;
         }
-        // Own fresh allocations and `@owned` buffers before inlined scopes so scopes cannot starve them.
         let mut fresh: u64 = if (self.body_ops & OF_CALL) != 0 {
             self.fresh_seeds(pk, b)
         } else {
@@ -8757,7 +8101,6 @@ extend Opt {
         self.esc_work.truncate(0);
         let has_slots = (early | late) != 0;
         if self.order.len() == b.blocks.len() {
-            // Every block is reachable: fuse `cf_work`, `slot_pins`, and `esc_work` into one RPO pass.
             let scan_mask = OF_PTRADD | OF_SELECT | OF_ESC_CHECK;
             for o in 0..self.order.len() {
                 let k = self.order[o] as usize;
@@ -8803,7 +8146,6 @@ extend Opt {
                 }
             }
         }
-        // Each pass drops at least one seed that escapes.
         for _ in 0..CL_MANY {
             if seeds == 0 || !self.class_flow(b, seeds, fresh) {
                 fill(&mut self.icls, ni, CL_OTHER);
@@ -8812,7 +8154,6 @@ extend Opt {
                 return;
             }
             let mut kept = seeds & ~self.escaped(pk, b, cand << 1, fresh << 1);
-            // An owned buffer's class goes with its parameter's: another pointer may then load the field.
             for idx in 0..(CL_FROZEN - CL_NOALIAS) as u64 {
                 if (owned >> idx & 1) != 0 && (kept >> self.oparam[idx as usize] as u64 & 1) == 0 {
                     kept &= ~(1u64 << idx);
@@ -8829,9 +8170,6 @@ extend Opt {
         assert(false, "opt: the escape passes do not settle");
     }
 
-    // The scopes' seeds (bits of their class indices, past the parameters'): one per site and group whose
-    // roots share one block and are no exclusive parameter; `csite`, `croot`, `sgroup` and the members
-    // (`imem`) set.
     @noinline
     fn scope_seeds(self: &mut Self, b: &Body, params: u64) u64 {
         let ni = b.insts.len();
@@ -8851,7 +8189,6 @@ extend Opt {
                 self.blk_of[(r & ~VFLAG) as usize]
             };
             let k = entry_param(b, r);
-            // The class of an earlier scope of the same site and group; none once the classes ran out.
             let mut idx = NONE;
             for c in CL_NOALIAS as u32 + first..CL_NOALIAS as u32 + next {
                 if self.csite[c as usize] == sc.site && self.cgroup[c as usize] == sc.group {
@@ -8868,15 +8205,11 @@ extend Opt {
             }
             self.sgroup[x] = idx;
             self.cnext = next;
-            // A group's roots in two blocks, or one that is already an exclusive parameter or slot, end it.
             let is_excl_slot = r != VNONE && (r & (VPARAM | VFLAG)) == 0 && b.insts[r as usize].op == O_SLOTADDR && b.insts[r as usize].a as usize < self.sclass.len() && self.sclass[b.insts[r as usize].a as usize] != NONE && (params >> self.sclass[b.insts[r as usize].a as usize] as u64 & 1) != 0;
             if idx != NONE && (blk == NONE || self.croot[(CL_NOALIAS as u32 + idx) as usize] != blk || k < 64 && (params >> k as u64 & 1) != 0 || is_excl_slot) {
                 out &= ~(1u64 << idx as u64);
             }
         }
-        // Two single-root scopes from different sites that share the exact same root value share one class
-        // index (each site exclusively borrows that root); a root shared with any multi-root group still ends
-        // both classes so no base escapes under a mismatched scope.
         let mut root_of = [VNONE; CL_MANY as usize];
         let mut multi_of = [false; CL_MANY as usize];
         for x in 0..b.scopes.len() {
@@ -8910,14 +8243,12 @@ extend Opt {
                 let clo = (CL_NOALIAS as u32 + ilo) as usize;
                 let chi = (CL_NOALIAS as u32 + ihi) as usize;
                 if (out >> ilo as u64 & 1) != 0 && (out >> ihi as u64 & 1) != 0 && !multi_of[clo] && !multi_of[chi] && self.croot[clo] == self.croot[chi] {
-                    // Merge `ihi` into `ilo`: all scopes of `ihi` join `ilo`.
                     for x in 0..b.scopes.len() {
                         if self.sgroup[x] == ihi {
                             self.sgroup[x] = ilo;
                         }
                     }
                     out &= ~(1u64 << ihi as u64);
-                    // Keep `lo` as the representative for any further identical root in `sroots`.
                     self.sroots[q] = lo;
                 } else {
                     out &= ~(1u64 << ilo as u64) & ~(1u64 << ihi as u64);
@@ -8942,9 +8273,6 @@ extend Opt {
         return out;
     }
 
-    // The slots' seeds (bits of their class indices from `start`): with `looped`, up to SLOT_LOOP_CLASSES of
-    // the slots a load in a loop reads; else the others; each one whose address escapes the private slots'
-    // rules (`pesc`), while classes are left; `sclass` set.
     fn slot_seeds(self: &mut Self, b: &Body, start: u32, looped: bool) u64 {
         let ns = b.slots.len().min(self.pesc.len());
         let top: u32 = CL_FROZEN - CL_NOALIAS;
@@ -9027,13 +8355,6 @@ extend Opt {
         return out;
     }
 
-    // The owned buffers' seeds (bits of their class indices, from `start`): per `Body.owned` field of an
-    // exclusive parameter `params` holds (no view), while class indices are left, unless an address into
-    // the parameter's referent has a use but as an access's address, the base of address arithmetic or a
-    // comparison's operand (a copy, a call or a join could reach the field another way), or an access may
-    // touch the field's bytes but a pointer load of exactly them, which `oload` pins to the class (a load
-    // of it elsewhere would give a pointer of no class); `oparam`, `ooff` set. The user's promise
-    // (`@owned`): while the parameter lives, no pointer but one loaded from the field reaches the buffer.
     fn owned_seeds(self: &mut Self, pk: &Package, b: &Body, params: u64, start: u32, fresh: &mut u64) u64 {
         self.oload.truncate(0);
         self.ostore.truncate(0);
@@ -9125,7 +8446,6 @@ extend Opt {
         let ni = b.insts.len();
         fill(&mut self.oload, ni, NONE);
         fill(&mut self.ostore, ni, NONE);
-        // Per parameter, its fields' class indices, and bitmask of parameters that hold any active owned field.
         if unlikely(self.opmask.len() < 64) {
             self.opmask.resize_default(64);
         }
@@ -9138,7 +8458,7 @@ extend Opt {
             self.opmask[pk_i as usize] |= 1u64 << idx as u64;
             active_out |= 1u64 << pk_i as u64;
         }
-        let mut lost: u64 = 0; // the parameters whose fields lose their classes
+        let mut lost: u64 = 0;
         let mut gone: u64 = 0;
         let insts = b.insts.as_slice();
         for i in 0..ni {
@@ -9171,8 +8491,6 @@ extend Opt {
                     continue;
                 }
                 let addr = op == O_LOAD && t.a == v && u == u0 || op == O_STORE && t.a == v && t.b != v || op == O_PTRADD && t.a == v && t.b != v || op == O_ICMP;
-                // A direct call's argument reaches the fields its span covers (`owned_args`); a callee that
-                // lets it escape takes the parameter's class, and its fields' with it (`classes`).
                 if !addr && op != O_CALL {
                     lost |= 1u64 << k as u64;
                     continue;
@@ -9294,7 +8612,6 @@ extend Opt {
         let mut oder_init = false;
         self.okeys.truncate(0);
         if likely(self.order.len() == b.blocks.len()) {
-            // Every block is reachable: RPO visits every `O_PTRADD` base before its uses in one pass.
             let insts = b.insts.as_slice();
             for o in 0..self.order.len() {
                 let k = self.order[o] as usize;
@@ -9377,8 +8694,6 @@ extend Opt {
         return self.owned_seeds_scan(pk, b, out, oder_init, ep0, ep1, fresh);
     }
 
-    // The entry parameter value `v` of `b` is or is address arithmetic on (`oder`), with the constant offset
-    // (`ooffs`, OFF_ANY when not constant); NONE for none.
     const fn param_at(self: &Self, b: &Body, v: Value) (u32, i64) {
         let k = entry_param(b, v);
         if k != NONE {
@@ -9390,7 +8705,6 @@ extend Opt {
         return (self.oder[v as usize], self.ooffs[v as usize]);
     }
 
-    // The scope classes instruction `i` belongs to (`imem`).
     const fn member(self: &Self, i: u32) u64 {
         return if i as usize < self.imem.len() {
             self.imem[i as usize]
@@ -9399,9 +8713,6 @@ extend Opt {
         };
     }
 
-    // The class of instruction `i`'s access through address `a`: its address's; a scope's class outside that
-    // scope's copy, its roots' base's (`base_at`); in a scope's copy, the scope's for an offset from the value
-    // its roots are offsets from (`sroot`): the copy's access through a root, folded onto that value.
     const fn acc(self: &Self, b: &Body, i: u32, a: Value) u8 {
         let c = self.class(a);
         if c < CL_MANY && (class_bit(c) & self.sbits) != 0 {
@@ -9414,10 +8725,8 @@ extend Opt {
         return self.acc_root(b, a, c, m);
     }
 
-    // `acc` of address `a` of class `c` (no scope's) in the copies of scopes `m`.
     const fn acc_root(self: &Self, b: &Body, a: Value, c: u8, m: u64) u8 {
         let (base, _) = address_of(b, a);
-        // The classes from CL_NOALIAS up, the lowest first: each step takes one bit of `m`.
         let mut left = m & ~class_bit(CL_OTHER);
         while left != 0 {
             let s = left.trailing_zeros();
@@ -9429,12 +8738,8 @@ extend Opt {
         return c;
     }
 
-    // Class `c` at an instruction of the scope classes `m` (`member`), of the scope classes `scoped`: past
-    // its copy a scope's root is a pointer of its roots' base's class (`cbase`), through nested scopes;
-    // CL_MANY when that base is not one class.
     const fn base_at(self: &Self, c: u8, m: u64, scoped: u64) u8 {
         let mut x = c;
-        // Each step goes from a scope class to its roots' base; a cycle of roots ends with CL_MANY.
         for _ in 0..CL_MANY {
             if x >= CL_MANY {
                 return CL_MANY;
@@ -9447,8 +8752,6 @@ extend Opt {
         return CL_MANY;
     }
 
-    // The class of load or store `i`'s access (`acls`) as loop `h` sees it: CL_MANY for a scope's whose
-    // roots the loop holds.
     const fn loop_acc(self: &Self, i: u32, h: u32) u8 {
         let c = if i as usize < self.acls.len() {
             self.acls[i as usize]
@@ -9464,13 +8767,9 @@ extend Opt {
         return c;
     }
 
-    // The classes of `classes` from the parameters, scopes and allocations `seeds` marks (the allocations'
-    // bits `fresh`): whether the joins settled.
     @noinline
     fn class_flow(self: &mut Self, b: &Body, seeds: u64, fresh: u64) bool {
         let e = b.blocks[0];
-        // Unreached address arithmetic and selects start as CL_OTHER: no reached value reads them, and the
-        // settled classes make CL_UNSET CL_OTHER.
         fill(&mut self.icls, b.insts.len(), CL_OTHER);
         for w in 0..self.cf_work.len() {
             let x = self.cf_work[w];
@@ -9487,7 +8786,6 @@ extend Opt {
                 CL_OTHER
             };
         }
-        // The scopes' roots, pinned to their classes.
         fill(&mut self.ipin, b.insts.len(), false);
         fill(&mut self.ppin, b.params.len(), false);
         for x in 0..b.scopes.len() {
@@ -9507,7 +8805,6 @@ extend Opt {
                 self.ipin[r as usize] = true;
             }
         }
-        // The allocations' blocks, pinned to their classes.
         for idx in 0..(CL_FROZEN - CL_NOALIAS) as u32 {
             if ((seeds & fresh) >> idx as u64 & 1) != 0 {
                 let i = self.fcall[idx as usize] as usize;
@@ -9515,7 +8812,6 @@ extend Opt {
                 self.ipin[i] = true;
             }
         }
-        // The slots' addresses, pinned to their classes.
         for q in 0..self.slot_pins.len() {
             let i = self.slot_pins[q] as usize;
             let sc = self.sclass[b.insts[i].a as usize];
@@ -9524,7 +8820,6 @@ extend Opt {
                 self.ipin[i] = true;
             }
         }
-        // The owned buffers' pointer loads, pinned to their classes.
         for q in 0..self.oload_pins.len() {
             let i = self.oload_pins[q] as usize;
             let idx = self.oload[i];
@@ -9533,7 +8828,6 @@ extend Opt {
                 self.ipin[i] = true;
             }
         }
-        // A view parameter's elements: the pointer a load reads from its offset 0.
         for q in 0..self.view_pins.len() {
             let vp = self.view_pins[q];
             let k = vp as u32;
@@ -9541,7 +8835,6 @@ extend Opt {
                 self.icls[(vp >> 32) as usize] = CL_NOALIAS + k as u8;
             }
         }
-        // Each round joins every value once; a value's class rises at most twice.
         for _ in 0..CLASS_ROUNDS {
             let mut changed = false;
             for w in 0..self.cf_work.len() {
@@ -9580,7 +8873,6 @@ extend Opt {
                 }
             }
             if !changed {
-                // A value of no reachable definition is no parameter's. Only the work's values start unset.
                 for w in 0..self.cf_work.len() {
                     let x = self.cf_work[w];
                     if (x & CF_EDGES) == 0 && self.icls[x as usize] == CL_UNSET {
@@ -9599,8 +8891,6 @@ extend Opt {
         return false;
     }
 
-    // Per scope class, the class its roots would have without their pins (`cbase`): a root is address
-    // arithmetic or a select over values of that class, CL_MANY for a block parameter's.
     fn root_bases(self: &mut Self, b: &Body, seeds: u64) {
         fill(&mut self.cbase, CL_MANY as usize, CL_UNSET);
         fill(&mut self.sroot, CL_MANY as usize, VNONE);
@@ -9613,7 +8903,6 @@ extend Opt {
             }
             let s = CL_NOALIAS as usize + idx as usize;
             self.cbase[s] = join(self.cbase[s], self.unpinned(b, r, seeds));
-            // The value a root is a constant offset from (`acc`), when it is one; two such values, any.
             let (base, _) = address_of(b, r);
             if base != r {
                 self.smulti[s] = self.smulti[s] || self.sroot[s] != VNONE && self.sroot[s] != base;
@@ -9622,7 +8911,6 @@ extend Opt {
         }
     }
 
-    // The class pinned root `r` would have without its pin (`class_flow`'s rules, one step).
     const fn unpinned(self: &Self, b: &Body, r: Value, seeds: u64) u8 {
         if (r & VPARAM) != 0 {
             let k = entry_param(b, r);
@@ -9650,12 +8938,8 @@ extend Opt {
         return CL_OTHER;
     }
 
-    // The classes (bits) a use of a value of class `c` lets escape at an instruction outside the copies of
-    // the scope classes `foreign`: its own; for one of those scope classes, its roots' base's (`cbase`),
-    // since past its copy a root is a pointer of that class.
     const fn escape_bits(self: &Self, c: u8, foreign: u64) u64 {
         let mut x = c;
-        // Each step goes from a scope class to its roots' base; a cycle of roots ends with every class.
         for _ in 0..CL_MANY {
             if x >= CL_MANY || (class_bit(x) & foreign) == 0 {
                 return class_bit(x) & ~foreign;
@@ -9665,9 +8949,6 @@ extend Opt {
         return class_bit(CL_MANY) & ~foreign;
     }
 
-    // Exact escape bitset for a value `v` whose collapsed class is `CL_MANY`: walks backwards through
-    // the only ops that can synthesize `CL_MANY` in `class_flow` (`O_PTRADD`, `O_SELECT`, block params)
-    // so e.g. `select.ptr(CL_OTHER, slot_class)` (String SSO) escapes ONLY `slot_class`, not all 64 classes.
     const fn exact_many_escape(self: &Self, b: &Body, v0: Value, foreign: u64) u64 {
         let mut stk: [Value; 64] = [VNONE; 64];
         let mut seen: [Value; 64] = [VNONE; 64];
@@ -9781,15 +9062,6 @@ extend Opt {
         return out;
     }
 
-    // The parameters (bits) whose value escapes: a use of a value of their class but as an access's
-    // address, address arithmetic's base, a select's operand, a comparison's operand, a block argument or
-    // an argument of a parameter the callee does not let escape (`Sym.esc`; the call then writes the
-    // class, `arg_bits`); for a view parameter (`REF_INNER`), any use of the parameter itself but as a
-    // load's address. A scope class (bits `scoped`) escapes only through a use in its own copy, there
-    // through any call argument too: its root may be an offset into a parameter's referent, and the
-    // copy's accesses folded onto the parameter's address are of the parameter's class, which the call's
-    // write would not reach; a use outside its copy is one of its roots' base (`escape_bits`). An
-    // allocation's class (bits `fresh`) escapes not through a return or a free (`ALLOC_FREE`).
     @noinline
     const fn escaped(self: &mut Self, pk: &Package, b: &Body, scoped: u64, fresh: u64) u64 {
         let mut out: u64 = 0;
@@ -9798,7 +9070,6 @@ extend Opt {
             let t = b.insts[i];
             let op = t.op;
             let foreign = scoped & ~self.member(i as u32);
-            // A CL_OTHER value adds only bit 0 (`scoped` holds none), which the result drops.
             if op == O_STORE {
                 let c = self.class(t.b);
                 if c != CL_OTHER {
@@ -9816,7 +9087,6 @@ extend Opt {
             let u0 = self.ops_at[i];
             let nu = self.ops_arg[i] - u0;
             let freed = ast::pick(op == O_RET || op == O_CALL && call_alloc(pk, b, t) == ALLOC_FREE, fresh, 0u64);
-            // A call's uses are its arguments.
             let kept = if op == O_CALL {
                 ~self.call_esc(pk, b, t)
             } else {
@@ -9841,7 +9111,6 @@ extend Opt {
         return out >> 1;
     }
 
-    // The alias class of value `v` (`classes`); CL_MANY for an instruction made after them.
     const fn class(self: &Self, v: Value) u8 {
         if v == VNONE || (v & VFLAG) != 0 {
             return CL_OTHER;
@@ -9861,14 +9130,6 @@ extend Opt {
         };
     }
 
-    // The summary of block `k` of `b`, in one scan, pushed to `bw`, `bt`, `bpw`, `bimp` and `bst`, a private
-    // slot's writes aside but in `bpw`:
-    // - `bw`: the alias classes it writes (`write_bits`);
-    // - `bt`: the type tags it writes (bit 0: an untagged write, all of them; `write_tag`);
-    // - `bpw`: whether it writes a private slot's memory (`privates`);
-    // - `bst`: its plain stores whose class is an exclusive parameter's, and its direct calls with an
-    //   argument of an exclusive class, which `fields_apart` checks by their spans (`call_apart`);
-    // - `bimp`: the classes its other writes touch (`bw`'s, those stores' and those arguments' aside).
     fn block_writes(self: &mut Self, pk: &Package, b: &Body, k: u32) {
         if (self.blk_ops[k as usize] & OF_MEM_WRITE) == 0 {
             self.bw.push(0);
@@ -9897,7 +9158,6 @@ extend Opt {
             if wr {
                 w |= self.write_bits(pk, b, i);
                 let g = write_tag(pk, b, t);
-                // A volatile store, like any write but a store or a call, may touch any tag.
                 if g < TBAA_TAGS {
                     tg |= if t.op == O_STORE && (t.aux & MEM_VOLATILE) == 0 || t.op == O_CALL {
                         1u16 << g as u16
@@ -9918,14 +9178,11 @@ extend Opt {
             } else if wr && t.op == O_CALL {
                 let cfx = self.call_fx(pk, b, t);
                 if (cfx & (FX_WRITE | FX_ARG)) == 0 && (cfx & FX_PREEMPT) != 0 {
-                    // A pure preemption tick may synchronize with other threads (`CL_OTHER`) but touches no
-                    // exclusive parameter, `@owned` buffer, scope, or local slot.
                     imp |= class_bit(CL_OTHER);
                 } else {
                     imp |= class_bit(CL_OTHER) | other | self.owned_args(pk, b, t);
                     let mut precise = false;
                     for q in 0..t.aux as u32 {
-                        // The argument's access class, as `write_bits` takes it (`acc`).
                         let c = self.acc(b, i, b.pool[(t.c + q) as usize]);
                         if c >= CL_NOALIAS && c < CL_FROZEN && (class_bit(c) & self.sbits) == 0 {
                             precise = true;
@@ -9951,10 +9208,7 @@ extend Opt {
         self.bimp.push(imp);
     }
 
-    // The alias classes write `i` of `b` touches (`class_bit`): a store's, a copy's or a fill's access
-    // class (`acc`); CL_MANY for inline assembly (may clobber any referent, including `CL_NOALIAS`);
-    // CL_OTHER for any other write, which reaches no exclusive parameter's referent; and, outside a
-    // scope's copy, the scope's class too. A free writes none.
+    // Returns touched alias-class bitmask; inline assembly returns `CL_MANY` because it may clobber any referent.
     const fn write_bits(self: &Self, pk: &Package, b: &Body, i: u32) u64 {
         let t = b.insts[i as usize];
         if t.op == O_ASM {
@@ -9982,10 +9236,6 @@ extend Opt {
         return class_bit(c) | sb | self.arg_bits(pk, b, i, t);
     }
 
-    // The classes write `i` (`t`) of `b` touches for a read that may lie outside the copies of the scopes it
-    // writes through: `write_bits`, and for each scope class it writes, its roots' base's (`under_bits`).
-    // A read outside a copy reaches the root's bytes through that class, and the copy's own accesses folded
-    // onto the base's address are of it too.
     const fn read_bits(self: &Self, pk: &Package, b: &Body, i: u32, t: Inst) u64 {
         let mut out = self.write_bits(pk, b, i);
         if self.sbits == 0 || out == 0 {
@@ -10001,14 +9251,9 @@ extend Opt {
         return out;
     }
 
-    // The classes a write through an address of class `c` touches: `c`'s; for a scope's class its roots'
-    // base's too, since the bytes the copy writes through a root are the ones the accesses outside it, and
-    // its own folded onto the base's address, reach through that class (every class for a root of no
-    // known base).
     const fn under_bits(self: &Self, c: u8) u64 {
         let mut x = c;
         let mut out: u64 = 0;
-        // Each step goes from a scope class to its roots' base; a cycle of roots ends with every class.
         for _ in 0..CL_MANY {
             if x >= CL_MANY || (class_bit(x) & self.sbits) == 0 {
                 return out | class_bit(x);
@@ -10019,8 +9264,6 @@ extend Opt {
         return class_bit(CL_MANY);
     }
 
-    // The alias-class bitset for an access of class `ac` inside scopes `mem`: `ac` itself, plus every
-    // scope class outside `mem` whose underlying base class (`under_bits`) overlaps `under_bits(ac)`.
     @always_inline
     const fn scope_overlap(self: &Self, ac: u8, mem: u64) u64 {
         let out = class_bit(ac);
@@ -10044,9 +9287,6 @@ extend Opt {
         return out;
     }
 
-    // The classes call `t`, instruction `i` of `b`, may write through its arguments (a class a callee does
-    // not let escape stays, `escaped`), the owned buffers it reaches through them too (`owned_args`); none
-    // for any other instruction.
     const fn arg_bits(self: &Self, pk: &Package, b: &Body, i: u32, t: Inst) u64 {
         let mut out: u64 = 0;
         if t.op == O_CALL || t.op == O_CALLIND {
@@ -10058,10 +9298,6 @@ extend Opt {
         return out;
     }
 
-    // The owned buffers' classes (`obits`) call `t` of `b` reaches through an argument into its
-    // parameter's referent: each whose field's bytes meet the bytes the callee reaches through that
-    // argument (`Sym.span`, at the argument's constant offset), every one of that parameter when the offset
-    // or the span is unknown. Only a load of the field reaches the buffer while the reference lives.
     const fn owned_args(self: &Self, pk: &Package, b: &Body, t: Inst) u64 {
         if self.obits == 0 || t.op != O_CALL && t.op != O_CALLIND {
             return 0;
@@ -10090,7 +9326,6 @@ extend Opt {
             let (pa, o) = self.param_at(b, v);
             let known = s != SPAN_ANY && pa == k && o != OFF_ANY;
             let mut m = self.obits;
-            // Each step clears one bit: at most 64 steps.
             while m != 0 {
                 let cb = m.trailing_zeros() as u64;
                 m &= m - 1;
@@ -10107,10 +9342,6 @@ extend Opt {
         return out;
     }
 
-    // Whether load `t` of class bit `cls`, an exclusive parameter's, reads no byte loop
-    // `h` writes: every write of that class in the loop is a plain store through the load's address value
-    // at a constant range apart from the load's (another field of the parameter's referent), or a call
-    // whose arguments of that class reach only bytes apart from the load's (`call_apart`).
     @noinline
     const fn fields_apart(self: &Self, pk: &Package, b: &Body, h: u32, t: Inst, cls: u64) bool {
         if (cls & cls - 1) != 0 || (cls & class_bit(CL_OTHER)) != 0 || (self.imprecise[h as usize] & cls) != 0 {
@@ -10153,16 +9384,10 @@ extend Opt {
         return true;
     }
 
-    // Whether block `a` dominates block `x`.
     const fn dominates(self: &Self, a: u32, x: u32) bool {
         return self.dpre[a as usize] <= self.dpre[x as usize] && self.dpost[x as usize] <= self.dpost[a as usize];
     }
 
-    // The natural loops: a back edge `u -> h` (`h` dominates `u`) makes `h` a header, and the blocks that
-    // reach `u` without passing `h` its body (`lb_at`, `lbs`, in block order). A header dominates the headers of the loops inside its own, so in reverse postorder an
-    // outer loop comes first: each block keeps the last loop that holds it, its innermost, and a header's
-    // innermost loop before its own is its parent. A loop's preheader is its one predecessor outside it,
-    // when that block only jumps to it.
     fn nest(self: &mut Self, b: &Body) {
         let nb = b.blocks.len();
         fill(&mut self.inner, nb, NONE);
@@ -10192,7 +9417,6 @@ extend Opt {
             self.mark[h as usize] = h;
             self.lsort.truncate(0);
             self.lsort.push(h);
-            // Each block enters the walk once.
             while self.work.len() != 0 {
                 let x = self.work.pop().unwrap();
                 self.inner[x as usize] = h;
@@ -10224,18 +9448,12 @@ extend Opt {
         }
     }
 
-    // The memory facts of body `b` and of the loops `nest` found: the private slots, the alias classes,
-    // each load's and store's access class and object; per loop the classes, the type tags and the private
-    // memory its blocks write, and its plain stores of an exclusive parameter's class, from one summary per
-    // block in a loop.
     fn memory(self: &mut Self, pk: &Package, b: &Body) {
         let nb = b.blocks.len();
         self.lst.truncate(0);
         self.privates(pk, b);
         self.classes(pk, b);
         self.slot_escapes(b);
-        // The classes of the loads' and stores' accesses before the walk forwards their addresses: a
-        // parameter an inlined body's accesses go through, a scope's, becomes the caller's pointer.
         if (self.body_ops & (OF_LOAD | OF_STORE)) == 0 {
             self.acls.truncate(0);
             self.aobj.truncate(0);
@@ -10333,7 +9551,6 @@ extend Opt {
         fill(&mut self.pwrite, nb, false);
         fill(&mut self.lst_at, nb, 0);
         fill(&mut self.imprecise, nb, 0);
-        // Each block in a loop, once.
         fill(&mut self.bst_at, nb + 1, 0);
         self.bst.truncate(0);
         self.bw.truncate(0);
@@ -10352,7 +9569,6 @@ extend Opt {
             }
         }
         self.bst_at[nb] = self.bst.len() as u32;
-        // Each loop, outer ones first: its blocks' writes.
         for hi in 0..self.order.len() {
             let h = self.order[hi];
             if self.inner[h as usize] != h {
@@ -10374,9 +9590,6 @@ extend Opt {
                     self.lst.push(self.bst[s as usize]);
                 }
             }
-            // A scope whose roots the loop holds is re-entered each iteration: its writes may reach
-            // any byte of its underlying base class and any scope class, without clobbering unrelated
-            // non-escaping classes (e.g., an outer-loop struct promoted across an inlined method call).
             let mut sm = wr & self.sbits;
             while sm != 0 {
                 let c = sm.trailing_zeros() as u8;
@@ -10402,10 +9615,8 @@ extend Opt {
         return false;
     }
 
-    // Whether loop `h` holds block `x`.
     const fn in_loop(self: &Self, h: u32, x: u32) bool {
         let mut l = self.inner[x as usize];
-        // Each step leaves one loop.
         while l != NONE {
             if l == h {
                 return true;
@@ -10415,9 +9626,6 @@ extend Opt {
         return false;
     }
 
-    // ---- The walk --------------------------------------------------------------------------------------
-
-    // Whether a call the walk found removable (`nofx`) is a value nothing reads: the rebuild drops it.
     fn unused_call(self: &mut Self, b: &Body) bool {
         let mut any = false;
         for i in 0..self.nofx.len() {
@@ -10459,9 +9667,6 @@ extend Opt {
         return false;
     }
 
-    // Whether an instruction changed.
-    // The rebuild's tables for body `b` with nothing replaced, moved or made.
-    // Its block map is `graph`'s (`block_map`): every caller runs on the body `tables` just read.
     fn fresh(self: &mut Self, b: &Body) {
         let ni = b.insts.len();
         assert(self.blk_of.len() == ni && self.pblock.len() == b.params.len(), "opt: the block map is the body's");
@@ -10480,13 +9685,6 @@ extend Opt {
         self.unbiased.clear_keeping(KEEP_SLOTS);
     }
 
-    // The entry parameters that point at a by-value aggregate of at most PSLOT_MAX bytes (the body's own copy)
-    // that only loads and stores at constant offsets and copies of a constant size address, and that a store
-    // or a copy in a loop writes: each becomes a slot that a new entry block copies the aggregate into and
-    // passes to the old one, for that parameter, which promotion then turns into values: a loop a tail
-    // recursion made carries them in registers. A parameter of the block the entry jumps to alone (an entry
-    // a copy without constant parameters added, `drop_params`) that the jump passes one of them stands for
-    // it. Once per body; not when an edge enters the entry. Whether any did.
     fn param_slots(self: &mut Self, pk: &Package, b: &mut Body) bool {
         if b.sig == NONE || !self.pslots || !self.promote {
             return false;
@@ -10504,8 +9702,6 @@ extend Opt {
         if cand == 0 {
             return false;
         }
-        // The jump that ends the entry when it enters a block no other edge enters: its parameters that
-        // receive entry parameters (`fwd`: per entry parameter, that block parameter or VNONE).
         let mut fwd = replace(&mut self.dedup.ps_fwd, Vector::<Value>::new());
         defer {
             self.dedup.ps_fwd = fwd;
@@ -10533,15 +9729,11 @@ extend Opt {
                     if (v & VPARAM) != 0 && (v & ~VPARAM) >= e.param_start && (v & ~VPARAM) < e.param_start + np && fwd[((v & ~VPARAM) - e.param_start) as usize] == VNONE {
                         fwd.set(((v & ~VPARAM) - e.param_start) as usize, b.param(s, q));
                     } else if (v & VPARAM) != 0 && (v & ~VPARAM) >= e.param_start && (v & ~VPARAM) < e.param_start + np {
-                        // Passed twice: two names of one aggregate.
                         cand &= ~(1u64 << ((v & ~VPARAM) - e.param_start) as u64);
                     }
                 }
             }
         }
-        // Track constant-offset `O_PTRADD` derivatives in RPO order, and collect candidates written in a loop
-        // or written anywhere with scalar accesses (`Promoter` then turns the entry copy into field loads and
-        // promotes conditional/diamond writes as well as looped writes into SSA registers).
         self.tables(pk, b, K_NEST);
         let ni = b.insts.len();
         let mut pder = replace(&mut self.dedup.ps_pder, Vector::<u32>::new());
@@ -10623,7 +9815,6 @@ extend Opt {
                         }
                         for q in 0..b.edge_nargs(self.edges[x]) {
                             let v = b.edge_arg(self.edges[x], q);
-                            // The entry's jump passing a parameter on to its stand-in is no use of it.
                             if i != fj || entry_of(e, &fwd, v) == NONE || fwd[entry_of(e, &fwd, v) as usize] != b.param(
                                 b.edge_target(self.edges[x]),
                                 q,
@@ -10683,7 +9874,6 @@ extend Opt {
         if cand == 0 {
             return false;
         }
-        // The new entry: the old one's parameters again, passed on to it but the copied ones' slots.
         let mut types = Vector::<u8>::with_capacity(e.param_len as usize);
         for q in 0..e.param_len as u32 {
             types.push(b.params[(e.param_start + q) as usize]);
@@ -10726,11 +9916,6 @@ extend Opt {
         return true;
     }
 
-    // The entry parameters (bits) that point at a by-value aggregate of at most 16 bytes, which the targets
-    // pass in registers (but `aggregs`), that only loads outside cold blocks read: their loads may move to the entry's
-    // start, where the code generator takes each part's register for its load and the aggregate needs no
-    // memory. A block parameter that every edge into its block passes one such parameter (an inlined copy's
-    // entry, which the walk forwards) reads as that parameter (`aggal`).
     fn agg_params(self: &mut Self, b: &Body) u64 {
         if b.sig == NONE {
             return 0;
@@ -10749,14 +9934,12 @@ extend Opt {
         if out == 0 {
             return 0;
         }
-        // The parameter each block parameter stands for: NONE for none, MANY where its edges disagree.
         fill(&mut self.aggal, b.params.len(), NONE);
         for k in 0..np.min(64) {
             if (out >> k as u64 & 1) != 0 {
                 self.aggal[(ps + k) as usize] = k;
             }
         }
-        // Each round passes the parameters one edge further (copies inside copies).
         for _ in 0..AGG_ROUNDS {
             let mut grew = false;
             for kb in 0..b.blocks.len() {
@@ -10798,8 +9981,6 @@ extend Opt {
                 break;
             }
         }
-        // A parameter one of whose edges passes it to a block parameter that stands for something else escapes
-        // the rule.
         for kb in 0..b.blocks.len() {
             let bk = b.blocks[kb];
             if bk.len == 0 {
@@ -10827,7 +10008,6 @@ extend Opt {
             let bk = b.blocks[k];
             for i in bk.start..bk.start + bk.len {
                 let t = b.insts[i as usize];
-                // An edge's arguments: checked above.
                 if t.op == O_JMP || t.op == O_BR || t.op == O_SWITCH {
                     continue;
                 }
@@ -10856,19 +10036,10 @@ extend Opt {
                 }
             }
         }
-        // Only reject cold-only reads; if a register-passed aggregate parameter is already read in hot code,
-        // a cold-block load does not force spilling it to memory.
         out &= ~(cold_read & ~hot_read);
         return out;
     }
 
-    // Store or constant fill `i`, the last before block `blk`'s `ret`, of the run of them before it (past
-    // instructions that touch no memory and loads of the body's own slots) to the address of an aggregate result the
-    // target returns in registers (`Package.ret_regs`, `ret_part`): each 8-byte chunk (of 1, 2, 4 or 8 bytes) whose every leaf byte (of the result's
-    // layout; the others are padding) two or more of the run write, each byte once, one of them with an
-    // integer, is one store of their values joined (bits of a float as an integer, a fill's bytes as a
-    // constant, each shifted to its offset, padding 0). The targets return such a chunk in one integer
-    // register, which the code generator moves the store's value into (`ret_stores`). Whether it did.
     fn ret_chunks(self: &mut Self, pk: &Package, b: &mut Body, blk: u32, i: u32) bool {
         let rt = b.pool[b.sig as usize + 2];
         if b.sig == NONE || (rt & AGG) == 0 || b.pool[(rt & ~AGG) as usize] > pk.ret_regs {
@@ -10877,14 +10048,11 @@ extend Opt {
         let size = b.pool[(rt & ~AGG) as usize];
         let pv = VPARAM | b.blocks[0].param_start + b.pool[b.sig as usize];
         let bk = b.blocks[blk as usize];
-        // The run, from `i` back, at most RUN_MAX.
         let mut run = StaticVector::<u32, RUN_MAX>::new();
         let mut j = i + 1;
         while j > bk.start && run.len() < RUN_MAX {
             j -= 1;
             let s = b.insts[j as usize];
-            // Past a load this walk replaced, and one of the body's own slot, which the result's bytes (the
-            // caller's) are not.
             if s.op != O_STORE && s.op != O_MEMSET && (pure_op(s.op) || s.op == O_LOAD && (self.repl[j as usize] != VNONE || is_op(
                 b,
                 s.a,
@@ -10904,7 +10072,6 @@ extend Opt {
             if (cs & cs - 1) != 0 {
                 continue;
             }
-            // Its parts: each within the chunk, their bytes once each, one an integer's.
             let mut mask: u32 = 0;
             let mut n: u32 = 0;
             let mut int = false;
@@ -10924,7 +10091,6 @@ extend Opt {
                 n += 1;
                 int = int || x == VNONE || is_int(b.type_of(x));
             }
-            // The chunk's leaf bytes (an i128's half in it, as an 8-byte integer's).
             let lay = (rt & ~AGG) as usize;
             let mut leaves: u32 = 0;
             for q in 0..b.pool[lay + 2] {
@@ -10944,7 +10110,6 @@ extend Opt {
             }
             let ct = int_type(cs);
             let mut v = VNONE;
-            // The joined store's alignment: the chunk's first byte's store's; no type tag (it writes several).
             let mut al: u16 = 0;
             for r in 0..run.len() {
                 let (off, sz, val, fill) = ret_part(b, pk.ptr_bytes, run[r], pv);
@@ -10986,8 +10151,6 @@ extend Opt {
             stores.push(Inst { op: O_STORE, ty: T_NONE, aux: al, a: pv, b: v, c: 8 * c });
             any = true;
         }
-        // Emit every result store consecutively right before `ret`, after all chunk-joining ALU, so
-        // codegen's `ret_stores` moves them directly into the return registers without a stack frame.
         let mut all_stores = true;
         for r in 0..run.len() {
             let j = run[r];
@@ -11016,12 +10179,6 @@ extend Opt {
         return any;
     }
 
-    // Load `i` (`u`) of an 8-byte chunk of entry aggregate parameter `k` (`aggp`) that an integer load
-    // reads (`aggint`), of fewer bytes than the chunk: the chunk's load (1, 2, 4 or 8 bytes) shifted and
-    // truncated, an f32's or f64's bits as the float. The targets pass such a chunk in one integer
-    // register (an aggregate of at most `aggregs` bytes), which the code generator takes for the chunk's load (`place::parts_taken`). The
-    // parameter's bytes are a copy nothing writes: one load at the entry's start serves each part
-    // (`aggload`). Whether it did.
     fn agg_chunk(self: &mut Self, pk: &Package, b: &mut Body, blk: u32, i: u32, u: Inst, k: u32) bool {
         let lay = (b.pool[(b.sig + 3 + k) as usize] & ~AGG) as usize;
         let size = b.pool[lay];
@@ -11047,7 +10204,6 @@ extend Opt {
             return false;
         }
         if self.aggload[slot] == NONE {
-            // The aggregate's alignment, capped to the chunk's own alignment so odd 8-byte offsets stay valid.
             let al = (b.pool[lay + 1] as u16 & 15).min(cs.trailing_zeros() as u16);
             self.aggload[slot] = self.placed(
                 b,
@@ -11068,8 +10224,6 @@ extend Opt {
         return self.extract_chunk(b, blk, i, self.aggload[slot], ct, cs, o, u.ty, s);
     }
 
-    // Shift, truncate, and reinterpret chunk value `w` (type `ct`, `cs` bytes) at byte offset `o` as `ty`
-    // (`sz` bytes) to replace load `i` of block `blk`.
     fn extract_chunk(
         self: &mut Self,
         b: &mut Body,
@@ -11099,10 +10253,6 @@ extend Opt {
         return true;
     }
 
-    // `rslot`: per slot of `b`, the call whose aggregate result the target returns in registers
-    // (`Package.ret_regs`) it receives, when that
-    // call is the only use of the slot's addresses but loads (not volatile) of them; NONE else. `rload`
-    // emptied.
     fn result_slots(self: &mut Self, pk: &Package, b: &Body) {
         let ns = b.slots.len();
         fill(&mut self.rslot, ns, NONE);
@@ -11110,11 +10260,9 @@ extend Opt {
         if ns == 0 {
             return;
         }
-        // Only a call with an aggregate result of at most 32 bytes gives a slot one (`rcall`).
         if !self.rcall {
             return;
         }
-        // A slot another use rules out: NONE - 1.
         let bad = NONE - 1;
         for k in 0..b.blocks.len() {
             let bk = b.blocks[k];
@@ -11131,7 +10279,6 @@ extend Opt {
                     if t.op == O_LOAD && t.a == v && nu == 1 && (t.aux & MEM_VOLATILE) == 0 {
                         continue;
                     }
-                    // The result's address of a call (its last operand), once.
                     let call = (t.op == O_CALL || t.op == O_CALLIND) && (b.pool[t.b as usize + 2] & AGG) != 0 && b.pool[(b.pool[t.b as usize + 2] & ~AGG) as usize] <= pk.ret_regs && b.pool[(t.c + b.pool[t.b as usize]) as usize] == v;
                     let mut once = true;
                     for r in 0..nu {
@@ -11148,11 +10295,6 @@ extend Opt {
         }
     }
 
-    // Load `i` (`u`) of block `blk` from a slot that only holds call `c`'s aggregate result (`rslot`), `c`
-    // before it on every path: a part of the result's 8-byte chunk that holds an integer field (which
-    // every target returns in an integer register), read from that chunk's load right after the call
-    // (`rload`), shifted, truncated, as a float's or a pointer's bits. The code generators give that load
-    // the result's register (`lv::Live::rrelay`). Whether it did.
     fn res_chunk(self: &mut Self, pk: &Package, b: &mut Body, blk: u32, i: u32, u: Inst) bool {
         let s = b.insts[u.a as usize].a;
         let ci = self.rslot[s as usize];
@@ -11173,7 +10315,6 @@ extend Opt {
         if (cs & cs - 1) != 0 || o + sz > cs {
             return false;
         }
-        // An integer field in the chunk (an i128's half).
         let mut int = false;
         for q in 0..b.pool[lay + 2] as usize {
             let lo = b.pool[lay + 3 + 2 * q];
@@ -11185,8 +10326,6 @@ extend Opt {
         }
         let ct = int_type(cs);
         let at = (4 * s + c) as usize;
-        // A load of the whole chunk after the call, with only loads of the slot between (an earlier walk's):
-        // the chunk's load, which the later ones read.
         if o == 0 && sz == cs && u.ty == ct && blk == cb && !self.moved[i as usize] {
             let mut next = true;
             for j in ci + 1..i {
@@ -11201,12 +10340,9 @@ extend Opt {
             }
         }
         if self.rload[at] == NONE {
-            // At the call's own address of the result, which dominates its next instruction; the
-            // aggregate's alignment, no type tag (the chunk holds several values).
             let rv = b.pool[(t.c + b.pool[t.b as usize]) as usize];
             let al = (b.pool[lay + 1] as u16 & 15).min(cs.trailing_zeros() as u16);
             let ld = Inst { op: O_LOAD, ty: ct, aux: al, a: rv, b: VNONE, c: 8 * c };
-            // Before the instruction after the call, or at the block's end when that is the terminator.
             let cbk = b.blocks[cb as usize];
             self.rload[at] = if ci + 2 == cbk.start + cbk.len {
                 self.placed(b, cb, ci, ld, false)
@@ -11221,7 +10357,6 @@ extend Opt {
         let body_ops = self.body_ops;
         let nb = b.blocks.len();
         self.fresh(b);
-        // The walk reads the analyses `tables` made for the body (`K_MEM`), then changes it.
         self.kept = K_NONE;
         self.wuse_ok = false;
         self.made.clear_keeping(KEEP_SLOTS);
@@ -11230,7 +10365,6 @@ extend Opt {
         self.refold = false;
         self.exits = false;
         self.unstored = false;
-        // What `thread` made and replaced.
         for x in 0..self.textra.len() {
             let i = self.textra[x];
             self.extra.push(i);
@@ -11369,11 +10503,8 @@ extend Opt {
         self.fed_ty.truncate(0);
         self.fed_v.truncate(0);
         let mut changed = self.param_cycles(b);
-        // Preorder over the dominator tree: depth << 33 | block << 1 enters a block, n << 33 | 1 closes its
-        // scope at log length n.
         self.stack.truncate(0);
         self.stack.push(0);
-        // Each block is entered and left once.
         while self.stack.len() != 0 {
             let x = self.stack.pop().unwrap();
             if (x & 1) != 0 {
@@ -11383,7 +10514,6 @@ extend Opt {
             let k = (x >> 1 & 0xFFFFFFFF) as usize;
             let dep = (x >> 33) as usize;
             self.stack.push(self.log.len() as u64 << 33 | 1);
-            // The places its dominator knew last; those of a state no longer current are not found.
             self.recent.truncate(0);
             if k != 0 {
                 let base_r = (dep - 1) * RECENT_MAX;
@@ -11414,9 +10544,7 @@ extend Opt {
                 if dep - 1 < self.end_pstate.len() {
                     self.pstate = self.end_pstate[dep - 1];
                 }
-                // Its parameters are its one edge's arguments.
                 changed = self.forward_params(b, k as u32) || changed;
-                // Its one edge decides its dominator's branch condition here and below.
                 let t = term(b, self.idom[k]);
                 if t.op == O_BR && b.edge_target(t.b) != b.edge_target(t.c) && int_bits(b, t.a).is_none() {
                     let taken: u32 = ast::pick(b.edge_target(t.b) == k as u32, 1, 0);
@@ -11424,8 +10552,6 @@ extend Opt {
                     self.cond_parts(pk, b, t.a, taken != 0, MIN_DEPTH);
                 }
             } else if k != 0 {
-                // Several edges enter: the tags no block between its dominator and it writes keep the
-                // dominator's state; the others, and the untagged accesses when any is written, a new one.
                 changed = self.same_args(b, k as u32) || changed;
                 self.join_in(pk, b, k as u32);
                 let w = self.between_writes(k as u32);
@@ -11463,8 +10589,6 @@ extend Opt {
                 } else if loop_pre && self.recent.len() != 0 {
                     self.loop_carry(pk, b, k as u32, d);
                 }
-                // Detect a warm 2-pred diamond whose rare side jumps straight into `k` (`pre_cold_load`),
-                // or recover memory places carried by existing diamond parameters across rewalks.
                 if (b.blocks[k].flags & BLOCK_RARE) == 0 && self.inner[k] != k as u32 && self.pred_at[k + 1] - self.pred_at[k] == 2 {
                     let dom = self.idom[k];
                     let p0 = self.preds[self.pred_at[k] as usize];
@@ -11529,8 +10653,6 @@ extend Opt {
             self.pend.truncate(0);
             let mut called = false;
             for i in bk.start..bk.start + bk.len {
-                // A write starts a new state for its tag's accesses and the untagged ones; an untagged
-                // write, for all.
                 let t = b.insts[i as usize];
                 if t.op <= O_SLOTADDR && (t.op != O_SYMADDR || !tls_addr(pk, b, t)) {
                     if !self.moved[i as usize] {
@@ -11548,7 +10670,6 @@ extend Opt {
                 let pbefore = self.pstate;
                 if (fl & OF_MEM_WRITE) != 0 {
                     let g = write_tag(pk, b, t);
-                    // An access of a private slot's memory has states of its own: no other access touches it.
                     private = self.private(t);
                     self.prior = if private {
                         pbefore
@@ -11568,8 +10689,6 @@ extend Opt {
                             self.tbefore = self.tstate;
                             let ds = self.tstate[TBAA_COUNT_DELTA as usize];
                             self.tstate = [states; TBAA_TAGS];
-                            // A plain untagged store, or a direct call that neither preempts nor writes global
-                            // memory (or is a known non-yielding C runtime routine), cannot migrate a coroutine.
                             let no_migrate = t.op == O_STORE && (t.aux & MEM_VOLATILE) == 0 || t.op == O_CALL && {
                                 let sy = pk.syms[b.syms[t.a as usize] as usize];
                                 let cfx = self.call_fx(pk, b, t);
@@ -11594,7 +10713,6 @@ extend Opt {
                         self.tstate[0]
                     };
                 }
-                // An instruction `thread` replaced is gone; one `speculate` moved stays as it is.
                 if self.moved[i as usize] {
                     continue;
                 }
@@ -11605,7 +10723,6 @@ extend Opt {
                         }
                         continue;
                     }
-                    // An instruction the visit puts before `i` (a copy's load) may read the pending stores.
                     let np = self.pre.len();
                     let ni_before = b.insts.len();
                     changed = if i + 1 == bk.start + bk.len && (fl & OF_TERM) != 0 {
@@ -11616,8 +10733,6 @@ extend Opt {
                     if unlikely(self.pre.len() != np) {
                         self.pend.truncate(0);
                     }
-                    // A load of a small by-value aggregate parameter moves to the entry's start, before any
-                    // call (`agg_params`); one of part of an integer chunk reads the chunk (`agg_chunk`).
                     let u = b.insts[i as usize];
                     if unlikely(!self.has_select && (u.op == O_SELECT || self.selected || b.insts.len() != ni_before)) {
                         self.has_select = true;
@@ -11649,7 +10764,6 @@ extend Opt {
                                         self.refold = true;
                                     }
                                 }
-                                // A select on a condition the branches before the block decide is that side.
                                 if b.insts[i as usize].op == O_SELECT && self.repl[i as usize] == VNONE {
                                     let d = self.cond_at(b, k as u32, u.a, THREAD_DEPTH);
                                     if d != 0 {
@@ -11706,7 +10820,6 @@ extend Opt {
                                 }
                             },
                             ir::O_RET => {
-                                // A comparison the branches before the block decide, returned: that constant.
                                 if is_op(b, u.a, O_ICMP) {
                                     let d = self.cond_at(b, k as u32, u.a, THREAD_DEPTH);
                                     if d != 0 {
@@ -11718,7 +10831,6 @@ extend Opt {
                             },
                             ir::O_BR => {
                                 if self.repl[i as usize] == VNONE && u.b != u.c {
-                                    // A branch on `x ^ 1` of a 0/1 value is a branch on `x` with swapped edges.
                                     if (u.a & (VPARAM | VFLAG)) == 0 && u.a != VNONE {
                                         let ca = b.insts[u.a as usize];
                                         if ca.op == O_XOR && int_bits(b, ca.b) == Some(1) && zero_one(b, ca.a, ZO_DEPTH) {
@@ -11767,7 +10879,6 @@ extend Opt {
                             _ => {},
                         }
                     }
-                    // A store the visit dropped wrote nothing.
                     if (fl & OF_MEM_WRITE) != 0 {
                         if t.op == O_STORE && self.repl[i as usize] == DROPPED {
                             if !private {
@@ -11832,8 +10943,6 @@ extend Opt {
                 self.stack.push((dep + 1) as u64 << 33 | x as u64 << 1);
                 continue;
             }
-            // The children that join edges into parameters (or warm 2-pred diamonds for cold-side load PRE)
-            // pop last, in reverse postorder: such a join comes after the blocks before it (`join_in`, `pre_cold_load`).
             for late in 0..2u32 {
                 for c in 0..k1 - k0 {
                     let x = self.kids[ast::pick(late == 0, k1 - 1 - c, k0 + c) as usize];
@@ -11851,14 +10960,6 @@ extend Opt {
         return changed || self.rewrote;
     }
 
-    // Instruction `i`, which stays, in the walk's order within its block: a store drops each earlier one
-    // of `pend` it writes all bytes of through the same address (no instruction between reads their bytes
-    // or leaves the block), then joins `pend`; a fill of at most FILL_MAX bytes joins an empty `pend`, and
-    // goes once the stores through its address after it wrote each of its bytes (`fillc`); a call keeps the
-    // stores it cannot read: the ones of a class it does not reach, and, for a call that comes back (no
-    // `FX_STALL`), the ones whose bytes it does not read (`call_apart`); a load keeps the stores and the
-    // fill whose bytes it does not read; any other instruction but a pure one that cannot trap empties
-    // `pend`. Whether it dropped any.
     @always_inline
     fn overwrite(self: &mut Self, pk: &Package, b: &Body, i: u32) bool {
         let t = b.insts[i as usize];
@@ -11884,13 +10985,9 @@ extend Opt {
             return false;
         }
         if t.op == O_CALL || t.op == O_CALLIND {
-            // A call that comes back (no `FX_STALL`: a panic may unwind to code that reads those bytes) keeps
-            // the stores into an exclusive parameter's referent whose class it does not reach (`carry`'s
-            // test: no pointer it holds points there), and those of bytes it does not read (`call_apart`).
             let wb = self.write_bits(pk, b, i) | self.sbits;
             let back = t.op == O_CALL && (self.call_fx(pk, b, t) & FX_STALL) == 0;
             let mut x: usize = 0;
-            // Each step keeps or drops one entry.
             while x < self.pend.len() {
                 let j = self.pend[x];
                 let s = b.insts[j as usize];
@@ -11931,16 +11028,12 @@ extend Opt {
             return false;
         }
         if t.op == O_LOAD && (t.aux & (MEM_VOLATILE | MEM_BLOCK)) == 0 {
-            // A load keeps the stores and the fill whose bytes it does not read: through its address apart
-            // from its bytes, of another alias class, or of a slot its address does not derive and that no
-            // address of escaped before it (`slot_apart`).
             let a = self.val(t.a);
             let lo = (t.c as i32) as i64;
             let hi = lo + type_bytes(t.ty, pk.ptr_bytes) as i64;
             let mi = self.member(i);
             let cl = self.acc(b, i, t.a);
             let mut x: usize = 0;
-            // Each step keeps or drops one entry.
             while x < self.pend.len() {
                 let j = self.pend[x];
                 let s = b.insts[j as usize];
@@ -11950,8 +11043,6 @@ extend Opt {
                     let o = (s.c as i32) as i64;
                     (o, o + type_bytes(b.type_of(s.b), pk.ptr_bytes) as i64)
                 };
-                // A noalias scope separates accesses only inside that scope: project both classes into
-                // the scopes shared by `i` and `j` before comparing them.
                 let both = mi & self.member(j);
                 let cl2 = self.base_at(cl, both, self.sbits);
                 let cs2 = self.base_at(self.acc(b, j, s.a), both, self.sbits);
@@ -11980,18 +11071,15 @@ extend Opt {
         let hi = lo + type_bytes(b.type_of(t.b), pk.ptr_bytes) as i64;
         let mut dropped = false;
         let mut x: usize = 0;
-        // Each step keeps or drops one entry.
         while x < self.pend.len() {
             let j = self.pend[x];
             let s = b.insts[j as usize];
             if s.op == O_MEMSET {
-                // The fill's bytes this store writes; all of them: it goes.
                 let fl = int_bits(b, s.c).unwrap_or(0) as i64;
                 if self.repl[j as usize] != VNONE || self.val(s.a) != a {
                     x += 1;
                     continue;
                 }
-                // Each step marks one byte, at most FILL_MAX.
                 for q in lo.max(0)..hi.min(fl) {
                     self.fillc[(q / 64) as usize] |= 1u64 << (q % 64) as u64;
                 }
@@ -12015,7 +11103,6 @@ extend Opt {
             ) as i64 <= hi {
                 self.repl[j as usize] = DROPPED;
                 dropped = true;
-                // Each step reads one instruction between the two stores.
                 for x in j + 1..i {
                     self.unstored = self.unstored || b.insts[x as usize].op == O_CALL;
                 }
@@ -12027,7 +11114,6 @@ extend Opt {
             }
         }
         if self.pend.len() as u32 >= self.pend_cap {
-            // The fill stays: the cap bounds the stores. A fill joins an empty `pend`, so it is the only one.
             let mut fp = NONE;
             for x in 0..self.pend.len() {
                 if b.insts[self.pend[x] as usize].op == O_MEMSET {
@@ -12043,16 +11129,6 @@ extend Opt {
         return dropped;
     }
 
-    /// Each slot that one copy of all of it reads last is built in the copy's destination in place, and the
-    /// copy goes (C++'s copy elision, LLVM's MemCpyOpt call slot optimization): its addresses become the
-    /// destination's, at a constant offset of the body's result memory or of another slot, aligned for the
-    /// slot. The two take addresses only for accesses and calls' results, which their callees keep no
-    /// copy of (`Sym.esc`), so no call reaches them otherwise. The block that dominates the slot's accesses
-    /// dominates the copy's, and each path from its first access reaches the copy, but one that stops (a
-    /// panic, a trap), with no access of the destination's bytes on the way, and holds each access of the
-    /// slot; no path from the copy comes back to them. A path that stops leaves the destination to no code:
-    /// a slot's frame is gone, and a body's result is a real object only for a callee that comes back
-    /// (`result_into`), in which no path stops. Whether any.
     pub(package) fn results_in_place(self: &mut Self, pk: &Package, b: &mut Body) bool {
         let ni = b.insts.len();
         let ns = b.slots.len();
@@ -12061,7 +11137,6 @@ extend Opt {
         }
         self.tables(pk, b, K_NEST);
         self.fresh(b);
-        // The body's result memory, memory `ns`, and its alignment.
         let mut rp = VNONE;
         let mut ralign: u32 = 0;
         if b.sig != NONE && (b.pool[b.sig as usize + 2] & AGG) != 0 && b.blocks[0].param_len as u32 > b.pool[b.sig as usize] {
@@ -12077,7 +11152,6 @@ extend Opt {
         fill(&mut self.ip_tail, ns + 1, NONE);
         self.ip_acc.truncate(0);
         let mut cand = false;
-        // In reverse postorder: an address's definition comes before its uses.
         for r in 0..self.order.len() {
             let bk = b.blocks[self.order[r] as usize];
             for i in bk.start..bk.start + bk.len {
@@ -12121,8 +11195,6 @@ extend Opt {
         }
         let mut work = IN_PLACE_WORK;
         let mut any = false;
-        // Two rounds: a slot whose destination slot's address comes after its own (`dest_addr`) may go in
-        // the second, once that destination is in place.
         for r in 0..2 * ns {
             let s = (r % ns) as u32;
             let i = self.ip_copy[s as usize];
@@ -12151,7 +11223,6 @@ extend Opt {
             if al > dalign || (off & (1i64 << al) - 1) != 0 || off < 0 || off + size > dsize {
                 continue;
             }
-            // The block that dominates the slot's accesses, and the first of them there.
             let (kc, j) = self.ip_slot_dom_first(b, s);
             if kc == NONE {
                 continue;
@@ -12163,8 +11234,6 @@ extend Opt {
             ) {
                 continue;
             }
-            // Each of the slot's addresses has one of the destination's before it to add the offset to
-            // (`dest_addr`: a look at each instruction for a slot's address at an offset).
             let mut sa: u64 = 0;
             for x in 0..ni {
                 sa += (self.ip_base[x] == s && b.insts[x].op == O_SLOTADDR) as u64;
@@ -12186,7 +11255,6 @@ extend Opt {
             if !based {
                 continue;
             }
-            // The slot's addresses become the destination's.
             for x in 0..ni as u32 {
                 if self.ip_base[x as usize] != s {
                     continue;
@@ -12202,7 +11270,6 @@ extend Opt {
                 self.ip_base[x as usize] = d;
                 self.ip_off[x as usize] += off;
             }
-            // Its accesses are the destination's.
             if self.ip_head[d as usize] == NONE {
                 self.ip_head[d as usize] = self.ip_head[s as usize];
             } else {
@@ -12219,7 +11286,6 @@ extend Opt {
         return any;
     }
 
-    // Access `i` of memory `x` joins its list (`results_in_place`).
     fn ip_link(self: &mut Self, x: u32, i: u32) {
         let q = self.ip_acc.len() as u32;
         self.ip_acc.push((i, NONE));
@@ -12231,13 +11297,10 @@ extend Opt {
         self.ip_tail[x as usize] = q;
     }
 
-    // Whether each access of slot `s` but copy `i` lies on the paths `clear_between` saw from instruction
-    // `j` to `i`.
     const fn ip_held(self: &Self, s: u32, j: u32, i: u32) bool {
         let kc = self.blk_of[j as usize];
         let km = self.blk_of[i as usize];
         let mut q = self.ip_head[s as usize];
-        // Each step takes one access of the list.
         while q != NONE {
             let (x, next) = self.ip_acc[q as usize];
             q = next;
@@ -12258,9 +11321,6 @@ extend Opt {
         return true;
     }
 
-    // The address of memory `d` (`results_in_place`) that slot address `x` becomes, at offset `off`, adds
-    // to: the body's result; `x` itself, as `d`'s `slotaddr`, at offset 0; else a `slotaddr` of `d` before
-    // `x` (NONE: none).
     const fn dest_addr(self: &Self, b: &Body, d: u32, off: i64, x: u32) u32 {
         if d as usize == b.slots.len() {
             return self.ip_rp;
@@ -12282,13 +11342,10 @@ extend Opt {
         return NONE;
     }
 
-    // Whether a path from copy `i` (`results_in_place`) enters block `kc` again: a loop around both, along
-    // which the slot's bytes the next pass reads first would no longer be the destination's.
     fn ip_again(self: &mut Self, b: &Body, i: u32, kc: u32) bool {
         fill(&mut self.ip_seen, b.blocks.len(), false);
         self.ip_todo.truncate(0);
         self.ip_todo.push(self.blk_of[i as usize]);
-        // Each step takes one block off the list; a block enters it at most once.
         while self.ip_todo.len() > 0 {
             let x = self.ip_todo.pop().unwrap();
             b.succ_edges(term(b, x), &mut self.edges);
@@ -12306,8 +11363,6 @@ extend Opt {
         return false;
     }
 
-    // The memory value `v` addresses for `results_in_place` (`ip_base`; `ip_rp` the body's result, memory
-    // `ip_ok.len() - 1`), NONE when none.
     const fn mem_of(self: &Self, v: Value) u32 {
         if v == self.ip_rp && v != VNONE {
             return self.ip_ok.len() as u32 - 1;
@@ -12318,7 +11373,6 @@ extend Opt {
         return self.ip_base[v as usize];
     }
 
-    // The offset in its memory of an address `mem_of` knows.
     const fn off_of(self: &Self, v: Value) i64 {
         if (v & (VPARAM | VFLAG)) != 0 || v as usize >= self.ip_off.len() {
             return 0;
@@ -12326,9 +11380,6 @@ extend Opt {
         return self.ip_off[v as usize];
     }
 
-    // Whether each path from instruction `j` reaches copy `i` (in a block `j`'s dominates, of its loop) or
-    // stops, with no access of the bytes of write `w` (memory, offset, size: `results_in_place`) from `j` on;
-    // `work` the instructions it may still look at. The blocks it saw past `j`'s are `ip_seen`.
     fn clear_between(self: &mut Self, pk: &Package, b: &Body, j: u32, i: u32, w: (u32, i64, i64), work: &mut u32) bool {
         return self.clear_between_cfg(pk, b, j, i, false, w, VNONE, NONE, false, work);
     }
@@ -12465,7 +11516,6 @@ extend Opt {
         fill(&mut self.ip_seen, b.blocks.len(), false);
         self.ip_todo.truncate(0);
         self.ip_todo.push(kc);
-        // Each step takes one block off the list; a block enters it at most once per edge into it.
         while self.ip_todo.len() > 0 {
             let x = self.ip_todo.pop().unwrap();
             if x != kc {
@@ -12503,8 +11553,6 @@ extend Opt {
         return true;
     }
 
-    // Whether instructions `from` to `to` (excluded) of one block (`clear_between`) access no byte of write
-    // `w` (memory, offset, size).
     const fn clear_range(self: &Self, pk: &Package, b: &Body, from: u32, to: u32, w: (u32, i64, i64), work: &mut u32) bool {
         if to - from > *work {
             return false;
@@ -12516,7 +11564,6 @@ extend Opt {
                 continue;
             }
             let ptr = pk.ptr_bytes;
-            // The bytes it accesses at each of its addresses into `d`.
             let n: i64 = if t.op == O_LOAD {
                 type_bytes(t.ty, ptr)
             } else if t.op == O_STORE {
@@ -12534,7 +11581,6 @@ extend Opt {
                 t.a
             };
             let c = ast::pick(t.op == O_MEMCPY, t.b, VNONE);
-            // A load's or store's own offset.
             let at: i64 = ast::pick(t.op == O_LOAD || t.op == O_STORE, t.c as i32, 0);
             if self.touches(a, at, n, w) || self.touches(c, 0, n, w) {
                 return false;
@@ -12543,8 +11589,6 @@ extend Opt {
         return true;
     }
 
-    // Whether the `n` bytes at `at` past address `a` (VNONE: none) reach the bytes of write `w` (memory,
-    // offset, size: `results_in_place`).
     const fn touches(self: &Self, a: Value, at: i64, n: i64, w: (u32, i64, i64)) bool {
         let (d, off, size) = w;
         if a == VNONE || self.mem_of(a) != d {
@@ -12554,8 +11598,6 @@ extend Opt {
         return o < off + size && off < o + n;
     }
 
-    // Whether pointer `v` is derived from `root` through `O_PTRADD` hops (`DestField`/`DestBuf` alias check),
-    // returning `(derived, exact_const_off, has_const_off)`.
     const fn ext_from_root(b: &Body, v0: Value, root: Value) (bool, i64, bool) {
         let mut v = v0;
         let mut off: i64 = 0;
@@ -12582,7 +11624,6 @@ extend Opt {
         return (false, 0, false);
     }
 
-    // Whether instruction/param `def` strictly dominates instruction `use_i` in `b`.
     const fn ext_dom_inst(self: &Self, b: &Body, def: Value, use_i: u32) bool {
         if def == VNONE {
             return false;
@@ -12604,7 +11645,6 @@ extend Opt {
         return kd == ku && def < use_i || kd != ku && self.dominates(kd, ku);
     }
 
-    // Block owning parameter `pid` (entry params are in block 0).
     const fn pblk_of(b: &Body, pid: u32) u32 {
         if b.blocks.len() != 0 {
             let e0 = b.blocks[0];
@@ -12621,8 +11661,6 @@ extend Opt {
         return NONE;
     }
 
-    // Whether `root` (a `REF_NOALIAS` param or `@owned` buffer pointer) never escapes in `b` (never stored,
-    // never cast to int, never passed to any call) so no indirect pointer or call without `root` can alias it.
     fn ext_root_unaliased(self: &mut Self, b: &Body, root: Value, root_pid: u32, is_buf: bool) bool {
         let owner = if is_buf && b.blocks.len() != 0 {
             VPARAM | b.blocks[0].param_start + root_pid
@@ -12692,8 +11730,6 @@ extend Opt {
         return true;
     }
 
-    // Whether an external pointer `a` is provably disjoint from `(root, root_pid, is_buf, off, size)` for
-    // `emplace_ext_slot`.
     const fn ext_ptr_disjoint(
         self: &Self,
         b: &Body,
@@ -12721,8 +11757,6 @@ extend Opt {
             let o = doff + at;
             return !(o < off + size && off < o + n);
         }
-        // A load/store from a distinct entry parameter (`REF_READONLY` or another `REF_NOALIAS` param, or
-        // the owning struct `root_pid` itself when `is_buf` points into its `@owned` heap buffer).
         let e0 = b.blocks[0];
         let mut cur = a;
         for _ in 0..6u32 {
@@ -12774,7 +11808,6 @@ extend Opt {
         return false;
     }
 
-    // Whether every instruction in `from..to` is trap-free and cannot read/write `(root, off, size)`.
     const fn ext_clear_range(
         self: &Self,
         pk: &Package,
@@ -12902,8 +11935,6 @@ extend Opt {
         return true;
     }
 
-    // Whether every path from first access `j` reaches `O_MEMCPY` `i` without traps, early returns, loops, or
-    // aliasing accesses to `(root, off, size)`. Populates `self.ip_seen` for `ip_held`.
     fn ext_clear_between(
         self: &mut Self,
         pk: &Package,
@@ -12920,8 +11951,6 @@ extend Opt {
         return self.clear_between_cfg(pk, b, j, i, true, (NONE, off, size), root, root_pid, is_buf, work);
     }
 
-    // Large-aggregate (`>= 64 B`) `DestField` (`&mut Struct` field) and `DestBuf` (`Vector`/`[]mut` buffer
-    // element) emplacement: construct slot `s` directly in `m.a` and drop whole-slot `O_MEMCPY` `i`.
     fn emplace_ext_slot(self: &mut Self, pk: &Package, b: &mut Body, s: u32, i: u32, work: &mut u32) bool {
         let ni = b.insts.len();
         let size = b.slots[s as usize].size as i64;
@@ -12933,13 +11962,10 @@ extend Opt {
         let dst = m.a;
         let e0 = b.blocks[0];
         let align_mask = (1i64 << al) - 1;
-        // 1. Classify `dst` as either `DestField` (`REF_NOALIAS` param + const offset) or `DestBuf`
-        //    (`O_PTRADD` from `@owned` buffer / `REF_NOALIAS | REF_INNER` slice / `ALLOC_FRESH`).
         let mut is_buf = false;
         let mut root = VNONE;
         let mut root_pid: u32 = NONE;
         let mut off: i64 = 0;
-        // Try `DestField` first: constant `O_PTRADD` chain to an exclusive `&mut Struct` entry param.
         {
             let mut cur = dst;
             let mut coff: i64 = 0;
@@ -12978,7 +12004,6 @@ extend Opt {
                 root = VNONE;
             }
         }
-        // Else try `DestBuf`: dynamic `O_PTRADD` into an `@owned` / `REF_NOALIAS|REF_INNER` / `ALLOC_FRESH` buffer.
         if root == VNONE {
             let mut cur = dst;
             let mut coff: i64 = 0;
@@ -12995,7 +12020,6 @@ extend Opt {
                         saw_dyn = true;
                         let sc = scale_of(ct) as i64;
                         if sc == 0 || (sc & align_mask) != 0 {
-                            // If scale is 1, verify `ct.b` is a multiple of `1 << al` (e.g. `idx * size`).
                             let mut mul_ok = false;
                             if sc == 1 && (ct.b & (VPARAM | VFLAG)) == 0 {
                                 let bt = b.insts[ct.b as usize];
@@ -13025,7 +12049,6 @@ extend Opt {
             if saw_dyn && stride_ok && (coff & align_mask) == 0 && cur != VNONE && (cur & (VPARAM | VFLAG)) == 0 {
                 let bt = b.insts[cur as usize];
                 if bt.op == O_LOAD && bt.ty == T_PTR {
-                    // Check `b.owned` (`Vector.ptr` of `&mut Vector<T>`) or `REF_NOALIAS | REF_INNER` (`[]mut T`).
                     let mut lp = bt.a;
                     let mut foff: i64 = bt.c as i32;
                     for _ in 0..4u32 {
@@ -13071,14 +12094,11 @@ extend Opt {
         if root == VNONE {
             return false;
         }
-        // 2. Find dominating block `kc` and earliest access `j` of slot `s`.
         let (kc, j) = self.ip_slot_dom_first(b, s);
         if kc == NONE {
             return false;
         }
         let mut q: u32 = NONE;
-        // For `DestBuf`, `dst` must dominate `j` AND every non-`O_SLOTADDR` instruction derived from `s`
-        // (e.g. `O_PTRADD(slotaddr s, ...)`), so replacing `O_SLOTADDR s` with `dst` preserves SSA dominance.
         if is_buf {
             if !self.ext_dom_inst(b, dst, j) {
                 return false;
@@ -13101,8 +12121,6 @@ extend Opt {
                 q = next;
             }
         }
-        // 3. Verify strict trap-freedom, reachability, no re-entry loop, zero aliasing on every path `j -> i`,
-        //    and that `root` never escapes in `b`.
         if !self.ext_clear_between(pk, b, j, i, root, root_pid, is_buf, off, size, work) || !self.ip_held(s, j, i) || self.ip_again(
             b,
             i,
@@ -13110,7 +12128,6 @@ extend Opt {
         ) || !self.ext_root_unaliased(b, root, root_pid, is_buf) {
             return false;
         }
-        // 4. Emplace: redirect every `O_SLOTADDR s` to `root + off` (DestField) or `dst` (DestBuf) and drop `i`.
         for x in 0..ni as u32 {
             if self.ip_base[x as usize] != s {
                 continue;
@@ -13138,10 +12155,7 @@ extend Opt {
         return true;
     }
 
-    /// Each run of stores of 0 of body `b` (`fill_ranges`) as one fill in place of its first store, the others
-    /// dropped (LLVM's MemCpyOpt merges such stores into a memset): for the code generators, which store a
-    /// small fill's bytes by pairs of general and vector registers. Not the form callers inline, whose
-    /// promotion and forwarding read the stores. Whether any.
+    /// Merge contiguous zero-store runs in `b` into `O_MEMSET` for codegen; must run post-inlining, not on inlineable forms.
     pub(package) fn zero_fills(self: &mut Self, pk: &Package, b: &mut Body) bool {
         if b.naked {
             return false;
@@ -13153,8 +12167,6 @@ extend Opt {
             let bk = b.blocks[k as usize];
             let end = bk.start + bk.len;
             let mut i = bk.start;
-            // Each step moves `i` past one window of at least one instruction (windows do not overlap, so
-            // none holds a store an earlier one dropped).
             while i < end {
                 if !zero_store(pk, b, i) {
                     i += 1;
@@ -13200,8 +12212,6 @@ extend Opt {
         return any;
     }
 
-    // The type tags (`bwrites`) the blocks on the paths from block `k`'s immediate dominator into `k` write,
-    // `k` included when such a path passes it again; WRITES_ALL when more than BETWEEN_MAX blocks are on them.
     fn between_writes(self: &mut Self, k: u32) u32 {
         let nb = self.idom.len();
         if unlikely(self.rmark.len() < nb) {
@@ -13221,7 +12231,6 @@ extend Opt {
         for q in self.pred_at[k as usize]..self.pred_at[k as usize + 1] {
             self.rstack.push(self.preds[q as usize]);
         }
-        // Each block enters the stack once (`rmark`), at most BETWEEN_MAX of them.
         while self.rstack.len() != 0 {
             let x = self.rstack.pop().unwrap();
             if x == d || self.rmark[x as usize] == stamp {
@@ -13245,7 +12254,6 @@ extend Opt {
         return w;
     }
 
-    // The scoped table `LOG_*` `t` names.
     const fn table(self: &mut Self, t: u8) &mut ScopedMap {
         return if t == LOG_PURE {
             &mut self.pure
@@ -13263,7 +12271,6 @@ extend Opt {
     }
 
     fn unwind(self: &mut Self, to: usize) {
-        // Each entry undoes one insertion in O(1) without hashing.
         while self.log.len() > to {
             let table = self.log.pop().unwrap();
             let key = self.table(table).pop_scoped();
@@ -13306,20 +12313,11 @@ extend Opt {
         return self.ub.len() != 0 && (self.ub_tags & (key >> 40) as u32) != 0;
     }
 
-    // ---- If-conversion and order facts ----
-
-    // Branch `t`, instruction `i` ending block `k`, whose sides reach one block `j`, each through its edge
-    // or an empty block it alone enters: the edge of a jump to `j` whose arguments that differ by side
-    // are selects on the condition (at most MAX_SELECTS, integers up to 64 bits, pointers or scalar floats), which move
-    // to the end of `k`; when the two sides alone enter `j`, its parameters take them in the rest of the
-    // walk. NONE when not.
     fn diamond(self: &mut Self, pk: &Package, b: &mut Body, k: u32, i: u32, t: Inst) u32 {
         let budget = ast::pick(k as usize < self.inner.len() && self.inner[k as usize] != NONE, SPEC_LOOP, SPEC_MAX);
         let (e0, s0) = self.arm(b, k, t.b, budget);
         let (e1, s1) = self.arm(b, k, t.c, budget);
         let j = b.edge_target(e0);
-        // A rare side of a warm branch keeps its branch: the warm path then neither runs its code nor waits for
-        // a select.
         let rare = (b.blocks[s0 as usize].flags | b.blocks[s1 as usize].flags) & ~b.blocks[k as usize].flags & BLOCK_RARE;
         if j != b.edge_target(e1) || j == k || rare != 0 || self.speculated(pk, b, k, s0) + self.speculated(
             pk,
@@ -13329,7 +12327,6 @@ extend Opt {
         ) > budget {
             return NONE;
         }
-        // The join's parameters are the selects when the two sides alone enter it.
         let p0 = self.preds[self.pred_at[j as usize] as usize];
         let p1 = self.preds[self.pred_at[j as usize] as usize + 1];
         let only = self.pred_at[j as usize + 1] - self.pred_at[j as usize] == 2 && (p0 == s0 && p1 == s1 || p0 == s1 && p1 == s0);
@@ -13339,7 +12336,6 @@ extend Opt {
             return NONE;
         }
         self.selected = true;
-        // The sides' instructions move to the end of `k`, in order, before the selects that read them.
         self.speculate(b, k, s0);
         self.speculate(b, k, s1);
         let mut args = Vector::<Value>::with_capacity(jb.param_len as usize);
@@ -13381,18 +12377,10 @@ extend Opt {
         return b.edge(j, &args);
     }
 
-    // Branch `t`, instruction `i` ending block `k`, whose false side enters a block `x` of no parameters that
-    // `k` alone enters along an edge of no arguments, whose code but constants is one instruction `speculated`
-    // allows, and which branches to `t`'s true side along an edge of the same arguments: one branch on the `or`
-    // of the two conditions, `x`'s code at the end of `k` (`speculate`), then the same along `x`'s false side
-    // (LLVM's FoldBranchToCommonDest). A chain of `==` tests of one value is then an `or` tree (`bit_set`).
-    // `x`, which no edge enters, jumps to its false side, so the walk's facts and parameters below it hold.
-    // The branch; `t` when none merges.
     fn common_true(self: &mut Self, pk: &Package, b: &mut Body, k: u32, i: u32, t0: Inst) Inst {
         let mut t = t0;
         let mut from = k;
         let ty = b.type_of(t.a);
-        // Each step merges one more block of the chain.
         for _ in 0..b.blocks.len() {
             let x = b.edge_target(t.c);
             let xb = b.blocks[x as usize];
@@ -13437,7 +12425,6 @@ extend Opt {
             b.insts[(xb.start + xb.len - 1) as usize] = jump(e);
             let v = self.placed(b, k, i, Inst { op: O_OR, ty: ty, aux: 0, a: t.a, b: c, c: VNONE }, false);
             let r = simplify(pk, b, v);
-            // The odds of `b` after both tests: those of the first, and of the second for the rest.
             let aux = if t.aux != 0 && u.aux != 0 {
                 let (p, q) = ((t.aux - 1) as u64, (u.aux - 1) as u64);
                 (p + (BR_ODDS as u64 - p) * q / BR_ODDS as u64 + 1) as u16
@@ -13450,9 +12437,6 @@ extend Opt {
         return t;
     }
 
-    // Whether edges `e0` and `e1` into one block differ in 1 to MAX_SELECTS arguments, each an integer of up
-    // to 64 bits, a pointer or a scalar float: the selects of an if-conversion (`diamond`). The walk's
-    // replacements apply when `walk`.
     const fn selectable(self: &Self, b: &Body, e0: u32, e1: u32, walk: bool, in_loop: bool) bool {
         let jt = b.edge_target(e0);
         let jb = b.blocks[jt as usize];
@@ -13493,11 +12477,6 @@ extend Opt {
         return nsel != 0;
     }
 
-    // Branch `t`, instruction `i` ending block `k`, whose sides each enter a block that `k` alone enters,
-    // costs at most SPEC_MAX together (`speculated`) and returns an integer of up to 64 bits, a
-    // pointer or a scalar float: those instructions move to the end of `k` (`speculate`), which returns the select of the
-    // two results on the condition (if-conversion of a return diamond, as LLVM's SimplifyCFG with
-    // FoldTwoEntryPHINode after merging the returns). The value `k` returns; NONE when not.
     fn ret_diamond(self: &mut Self, pk: &Package, b: &mut Body, k: u32, i: u32, t: Inst) u32 {
         let s0 = b.edge_target(t.b);
         let s1 = b.edge_target(t.c);
@@ -13530,25 +12509,14 @@ extend Opt {
         return self.side_select(pk, b, k, i, ty, t.a, x, y);
     }
 
-    // The select of `x` and `y` of type `ty` on condition `c`, with instruction `i`'s location, at the end of
-    // block `k` (`hoisted`): its operands are final, so it is simplified now, as no later walk may see it
-    // (the rewalk's own). The value it is.
     fn side_select(self: &mut Self, pk: &Package, b: &mut Body, k: u32, i: u32, ty: u8, c: Value, x: Value, y: Value) Value {
         let v = self.placed_at(b, k, i, Inst { op: O_SELECT, ty: ty, aux: 0, a: c, b: x, c: y });
         let r = simplify(pk, b, v);
         let s = ast::pick(r != VNONE, r, v);
-        // A choice of two comparisons of one value that is a range test (`x >= 'a' && x <= 'f'` as one side
-        // of a `||` chain's return) is its one comparison: no later walk visits the `and`.
         let q = self.range_placed(pk, b, k, i, s);
         return ast::pick(q != VNONE, q, s);
     }
 
-    // Branch `t`, instruction `i` ending block `k`, whose sides each enter a block of no parameters that `k`
-    // alone enters along an edge of no arguments, the two the same instructions but for 1 to MAX_SELECTS
-    // operands from outside both (integers of up to 64 bits, pointers or scalar floats): the first side, its
-    // differing operands the selects on the condition at the end of `k` (`side_select`), as LLVM's
-    // SimplifyCFG sinks the code two predecessors share. A choice of two aggregates copies once. The edge
-    // `k` then jumps along; NONE when not.
     fn twin_sides(self: &mut Self, pk: &Package, b: &mut Body, k: u32, i: u32, t: Inst) u32 {
         let s0 = b.edge_target(t.b);
         let s1 = b.edge_target(t.c);
@@ -13563,7 +12531,6 @@ extend Opt {
         if rare != 0 || !one0 || !one1 || x.len != y.len || x.len > TWIN_MAX || x.param_len != 0 || y.param_len != 0 {
             return NONE;
         }
-        // Each difference: the first side's instruction << 2 | its operand (0 to 2).
         let mut diffs = StaticVector::<u32, 2>::new();
         for j in 0..x.len {
             let s = b.insts[(x.start + j) as usize];
@@ -13637,11 +12604,6 @@ extend Opt {
         return t.b;
     }
 
-    // The value the block edge `e` enters returns as a side `ret_diamond` takes (one predecessor, at most
-    // SPEC_MAX instructions before a return of a value or a jump to a block that only returns, parameters
-    // only before a return alone: the edge's arguments; a block that only returns its parameter may have
-    // several, as the join of a `||` chain: nothing of it moves, and the value is the edge's argument);
-    // VNONE when it is not one.
     const fn ret_arm(self: &Self, b: &Body, e: u32) Value {
         let a = b.edge_target(e);
         let ab = b.blocks[a as usize];
@@ -13659,8 +12621,6 @@ extend Opt {
         if ta.op != O_JMP {
             return VNONE;
         }
-        // A jump to a block that only returns (`ret_through`, which the walk reaches after this branch):
-        // not a value the walk placed in that block.
         let (ok, r) = ret_through(b, ta.a);
         let x = r & ~VFLAG;
         if !ok || r == VNONE || (r & VPARAM) == 0 && x as usize < self.blk_of.len() && self.blk_of[x as usize] == b.edge_target(
@@ -13671,9 +12631,6 @@ extend Opt {
         return r;
     }
 
-    // Side `e` of a branch ending block `k`, as `diamond` takes it: the edge out of the block without
-    // parameters it alone enters that holds at most `budget` instructions besides its jump, and that block;
-    // else `e` and `k`.
     const fn arm(self: &Self, b: &Body, k: u32, e: u32, budget: u32) (u32, u32) {
         let a = b.edge_target(e);
         let ab = b.blocks[a as usize];
@@ -13684,8 +12641,6 @@ extend Opt {
         return (e, k);
     }
 
-    // Whether shift `t` cannot overflow in the current scope: its scalar shift amount is below the width
-    // (`ubound`), so speculating `t` into the current block has defined behavior.
     fn safe_shift(self: &Self, pk: &Package, b: &Body, t: Inst) bool {
         if t.op != O_SHL && t.op != O_LSHR && t.op != O_ASHR || is_vec(t.ty) || t.ty == T_I128 {
             return false;
@@ -13694,10 +12649,6 @@ extend Opt {
         return hi.is_some() && hi.unwrap() < type_bits(t.ty, pk.ptr_bytes) as u64;
     }
 
-    // The weighted cost, excluding constants, of side `a` of block `k`'s branch (`arm`) that `speculate`
-    // would move into `k`: each must be pure and speculable (or a shift whose count `k`'s scope keeps
-    // below the width without relying on a load inside `a`), or a load that cannot fault (`safe_load`);
-    // SPEC_LOOP + 1 when one is not.
     fn speculated(self: &Self, pk: &Package, b: &Body, k: u32, a: u32) u32 {
         if a == k {
             return 0;
@@ -13726,8 +12677,6 @@ extend Opt {
             if !ok {
                 return SPEC_LOOP + 1;
             }
-            // Expensive arithmetic must not run on both sides of a select. Other multiplies and
-            // loads consume more of the budget than a register operation.
             n += if t.op == O_FDIV || t.op == O_FSQRT || t.ty == T_I128 {
                 SPEC_LOOP + 1
             } else if t.op == O_MUL || t.op == O_FMUL || t.op == O_FMA || t.op == O_LOAD {
@@ -13739,8 +12688,6 @@ extend Opt {
         return n;
     }
 
-    // Whether `ub` holds `NE_KEY | v` equal to signed constant `target` (at width `w`) entered before `limit`
-    // (`NONE`: current scope). Walks the bucket chain so an earlier `v != -1` shadowed by `v != 0` still matches.
     const fn ub_ne_const_at(self: &Self, b: &Body, v: Value, w: u32, target: i64, limit: u32) bool {
         if self.ub.nodes.len() == 0 || !self.ub_has(NE_KEY) || limit == 0 {
             return false;
@@ -13762,8 +12709,6 @@ extend Opt {
         return false;
     }
 
-    // Whether integer value `v` (width `w`, mask `m`) is proved nonzero at `ub` watermark `limit` (`NONE`:
-    // current scope).
     fn val_nonzero_at(self: &Self, pk: &Package, b: &Body, v: Value, w: u32, m: u64, limit: u32) bool {
         if v == VNONE || (v & VFLAG) != 0 {
             return false;
@@ -13833,8 +12778,6 @@ extend Opt {
         return false;
     }
 
-    // Signed range `(lo, hi)` of scalar integer value `v` (width `w`, extremes `tmin..=tmax`) valid at `ub`
-    // watermark `limit` (`NONE`: current scope).
     fn signed_range_at(self: &Self, pk: &Package, b: &Body, v: Value, w: u32, tmin: i64, tmax: i64, limit: u32) (
         i64,
         i64
@@ -13883,9 +12826,6 @@ extend Opt {
         return (lo, hi);
     }
 
-    // Whether scalar integer division or remainder `t` cannot trap at `ub` watermark `limit` (`NONE`:
-    // current scope): divisor is nonzero, and for signed ops either divisor is not `-1` or dividend is not
-    // the signed minimum.
     @noinline
     fn safe_div_at(self: &Self, pk: &Package, b: &Body, t: Inst, limit: u32) bool {
         if t.op < O_SDIV || t.op > O_UREM || is_vec(t.ty) || t.ty == T_I128 || !is_int(t.ty) {
@@ -13918,8 +12858,6 @@ extend Opt {
         return alo <= ahi && (alo > tmin || self.ub_ne_const_at(b, a, w, tmin, limit));
     }
 
-    // Whether instruction `x` inside a branch/switch arm cannot trap, exit, call, or write memory in the
-    // parent block's scope, so a trapping op or load after `x` still executes on every path before any effect.
     fn arm_barrier_free(self: &Self, pk: &Package, b: &Body, x: Inst) bool {
         if x.op <= O_SLOTADDR || x.op == O_ASSUME {
             return true;
@@ -13930,8 +12868,6 @@ extend Opt {
         return pure_op(x.op) && (speculable(pk, b, x) || self.safe_shift(pk, b, x) || self.safe_div_at(pk, b, x, NONE));
     }
 
-    // Whether non-volatile plain store `s` provably writes no byte of scalar load `u` (whose address is
-    // already remapped).
     const fn store_apart_load(self: &Self, pk: &Package, b: &Body, s: Inst, u: Inst) bool {
         let sa = self.val(s.a);
         let (sbase, soff) = address_of(b, sa);
@@ -13963,8 +12899,6 @@ extend Opt {
         return st != 0 && ut != 0 && st != ut && st < TBAA_COUNT_DELTA as usize && ut < TBAA_COUNT_DELTA as usize;
     }
 
-    // Whether active instruction `w` before candidate load `u` (with fault safety `safe_ld`) in an arm blocks
-    // hoisting `u` above `w`.
     fn inst_blocks_load(self: &Self, pk: &Package, b: &Body, w: Inst, u: Inst, safe_ld: bool) bool {
         if w.op == O_CALL || w.op == O_CALLIND || w.op == O_ASM || w.op == O_SYS && !sys_is_prefetch(w.aux) || w.op == O_VAARG || w.op == O_VASTART || w.op == O_VAEND || w.op == O_ALOAD || w.op == O_ASTORE || w.op == O_ARMW || w.op == O_ACAS || w.op == O_FENCE {
             return true;
@@ -13978,7 +12912,6 @@ extend Opt {
         return !safe_ld && !self.arm_barrier_free(pk, b, w);
     }
 
-    // Whether every active instruction in `[lo..hi)` of an arm allows hoisting load `u` above it.
     fn arm_load_clear(self: &Self, pk: &Package, b: &Body, lo: u32, hi: u32, u: Inst, safe_ld: bool) bool {
         for p in lo..hi {
             if self.moved[p as usize] || self.repl[p as usize] != VNONE {
@@ -13991,11 +12924,6 @@ extend Opt {
         return true;
     }
 
-    // Branch or switch `t` ending block `k`, whose unique target arms each have no parameters and `k` as
-    // their sole predecessor block: each matching pure op (including safe or guaranteed-executed integer
-    // divisions) or non-volatile scalar load in the first `COMMON_MAX` instructions of every arm whose
-    // operands are available in `k` moves to the end of `k`, replaces every other arm's twin directly, and
-    // enters `k`'s GVN/memory scope (LLVM's SimplifyCFG / GVNHoist).
     fn hoist_common(self: &mut Self, pk: &Package, b: &mut Body, k: u32, t: Inst) {
         if t.op == O_BR {
             let s0 = b.edge_target(t.b);
@@ -14340,12 +13268,10 @@ extend Opt {
                 self.repl[twins[a] as usize] = i;
             }
             self.rewrote = true;
-            // In `k`'s scope now: later instructions in every arm see it in this walk.
             self.enter(LOG_PURE, value_hash(b, u), i);
         }
     }
 
-    // Whether value `v` (VNONE: none) is defined in block `k` or one dominating it.
     const fn avail(self: &Self, v: Value, k: u32) bool {
         if v == VNONE {
             return true;
@@ -14370,7 +13296,6 @@ extend Opt {
         return t;
     }
 
-    // Move the instructions of side `a` of block `k`'s branch (`speculated`) to the end of `k`.
     fn speculate(self: &mut Self, b: &mut Body, k: u32, a: u32) {
         if a == k {
             return;
@@ -14384,8 +13309,6 @@ extend Opt {
         }
     }
 
-    // Comparison `c` as `x <u y` (`rel_key(x, y)`) and whether `c` is its negation; `(VNONE, VNONE, _)`
-    // when `c` is no unsigned order comparison of scalars.
     @inline
     const fn as_ult(b: &Body, c: Value) (Value, Value, bool) {
         if (c & (VPARAM | VFLAG)) != 0 {
@@ -14410,8 +13333,6 @@ extend Opt {
         return (VNONE, VNONE, false);
     }
 
-    // Comparison `c` as `x <s y` and whether `c` is its negation; `(VNONE, VNONE, _)` when `c` is no signed
-    // order comparison of scalars (`as_ult`'s signed twin).
     @inline
     const fn as_slt(b: &Body, c: Value) (Value, Value, bool) {
         if (c & (VPARAM | VFLAG)) != 0 || c == VNONE {
@@ -14432,7 +13353,6 @@ extend Opt {
         };
     }
 
-    // Whether integer `v` is at least 0 as a signed value here: its unsigned bound clears the sign bit.
     fn nonneg(self: &Self, pk: &Package, b: &Body, v: Value) bool {
         let ty = b.type_of(v);
         if !is_int(ty) || ty == T_I128 {
@@ -14442,7 +13362,6 @@ extend Opt {
         return hi.is_some() && hi.unwrap() <= width_mask(ty, pk.ptr_bytes) >> 1;
     }
 
-    // Seed one proved relational fact `v1 <op> v2` (signed iff `sg`) into GVN tables.
     fn seed_rel_pair(self: &mut Self, pk: &Package, b: &Body, v1: Value, v2: Value, sg: bool, op: u64) {
         if v1 == VNONE || v2 == VNONE || v1 == v2 {
             return;
@@ -14480,8 +13399,6 @@ extend Opt {
         }
     }
 
-    // Seed `Body.field_ranges` and `Body.field_rels` for an entry-value load `i = load.<mty>(p<pk_idx> + off)`.
-    // Returns `Some(k)` when `field_ranges` pins the integer load to a single constant `lo == hi`.
     fn seed_field_load(self: &mut Self, pk: &Package, b: &Body, blk: u32, i: u32, pk_idx: u32, off: u32, mty: u8) Option<
         u64
     > {
@@ -14594,7 +13511,6 @@ extend Opt {
         return VNONE;
     }
 
-    // Seed a callee's `BodySum` `RET_REL` / `RET_REL2` return-to-arg or return-to-field relation at call `i`.
     fn seed_call_ret_rel(self: &mut Self, pk: &Package, b: &Body, i: u32, u: Inst, rec: u64) {
         let is_field = rec >> 63 != 0;
         let arg_k = (rec >> 48 & 0x7FFF) as u32;
@@ -14634,8 +13550,6 @@ extend Opt {
         self.seed_rel_pair(pk, b, v1, v2, sg, op);
     }
 
-    // Seed GVN entry facts from prover-verified `Body.rels` (pairwise parameter relations) and non-zero
-    // `Body.ranges` (pattern types and `requires` clauses).
     fn seed_entry_facts(self: &mut Self, pk: &Package, b: &Body) {
         if b.blocks.len() == 0 || b.rels.len() == 0 && b.ranges.len() == 0 {
             return;
@@ -14699,9 +13613,6 @@ extend Opt {
 
     @noinline
     fn cond_parts_phi(self: &mut Self, pk: &Package, b: &Body, c: Value, holds: bool, depth: u32) bool {
-        // Short-circuit `let ok = a && b` / `a || b` diamond phi: when `holds` contradicts
-        // the constant edge from `idom[pb]`, both the dominating guard `a` and the non-const
-        // incoming argument `b` are proved on the active path.
         let pidx = (c & ~VPARAM) as usize;
         if pidx < self.pblock.len() {
             let pb = self.pblock[pidx];
@@ -14771,7 +13682,6 @@ extend Opt {
             if (c & (VPARAM | VFLAG)) == 0 && b.insts[c as usize].ty == T_I8 {
                 let t = b.insts[c as usize];
                 if t.op == O_AND && holds || t.op == O_OR && !holds {
-                    // Each part is decided as the whole (an overflow flag `o` of `o || p > n` fails).
                     self.enter(LOG_COND, t.a, holds as u32);
                     self.enter(LOG_COND, t.b, holds as u32);
                     self.cond_parts(pk, b, t.a, holds, depth - 1);
@@ -14792,9 +13702,6 @@ extend Opt {
         self.order_facts(pk, b, c, holds);
     }
 
-    // Condition `c`, `holds` on the edge into the scope: `x <u y` decided, and with it `x <u u` for each value
-    // `u` that `y` is at most (`upper_parts`).
-    // Its steps are proved by the lemmas at the end of the file: `ub_below`, `of_shr_nonzero`, `of_slt_as_ult`,
     @noinline
     fn order_facts_ovf(self: &mut Self, pk: &Package, b: &Body, c: Value) {
         let d = c & ~VFLAG;
@@ -14933,14 +13840,11 @@ extend Opt {
                 self.note_signed(pk, b, v, slt, sx, ast::pick(slt, 1i32, 0i32));
             }
         }
-        // A counter down from a value before its loop at least 0 here (`shv_le`).
         for j in 0..6usize {
             if vs[j] != VNONE {
                 self.shv_le(pk, b, vs[j]);
             }
         }
-        // Two values: the smaller's bound from below bounds the larger, the larger's from above the
-        // smaller, one more apart where strict (`i <s len - 2` with `i >= 0`: `len - 2 >= 1`).
         if int_bits(b, sx).is_none() && int_bits(b, sy).is_none() && type_bits(b.type_of(sx), pk.ptr_bytes) <= 64 {
             let (lo, hi) = ast::pick(slt, (sx, sy), (sy, sx));
             let d: i32 = ast::pick(slt, 1i32, 0i32);
@@ -14982,15 +13886,11 @@ extend Opt {
         return self.nonneg(pk, b, ast::pick(slt, sx, sy));
     }
 
-    // `of_chain`, `of_below`.
     fn order_facts(self: &mut Self, pk: &Package, b: &Body, c: Value, holds: bool) {
-        // A checked-arithmetic overflow flag that did not fire (`!holds`): record the proved order/bounds.
         if (c & VFLAG) != 0 && !holds {
             self.order_facts_ovf(pk, b, c);
             return;
         }
-        // An equality that holds here: its sides are one value below, each at most the other, and one
-        // with a constant bounds the other from both sides.
         if (c & (VPARAM | VFLAG)) == 0 && b.insts[c as usize].op == O_ICMP && !is_vec(b.insts[c as usize].ty) {
             let t = b.insts[c as usize];
             if t.aux == C_EQ && holds || t.aux == C_NE && !holds {
@@ -15019,8 +13919,6 @@ extend Opt {
                     }
                 }
             }
-            // An inequality that holds: record `!=` in `eqs`; a constant side moves the other's bound that
-            // equals it by one; two values note each other (`NE_KEY`) for a later equality with a constant (`equal_const`).
             if t.aux == C_NE && holds || t.aux == C_EQ && !holds {
                 self.enter(LOG_EQ, eq_key(t.a, t.b), 0);
                 if (t.a & VFLAG) == 0 && (t.b & VFLAG) == 0 && is_int(b.type_of(t.a)) && b.type_of(t.a) != T_I128 && int_bits(
@@ -15041,7 +13939,6 @@ extend Opt {
                     }
                 }
             }
-            // `x != 0`: `x` is at least 1 (`lbound`), and so is `a` where `x` is `a >> k` (`i / 2 != 0`).
             if (t.aux == C_NE && holds || t.aux == C_EQ && !holds) && int_bits(b, t.b) == Some(0u64) && (t.a & VFLAG) == 0 {
                 self.enter(LOG_UB, LB_KEY | t.a as u64, t.b << 1 | 1);
                 if is_op(b, t.a, O_LSHR) && (b.insts[t.a as usize].a & VFLAG) == 0 {
@@ -15051,7 +13948,6 @@ extend Opt {
         }
         let (mut x, mut y, mut neg) = Opt::as_ult(b, c);
         if x == VNONE {
-            // `x <s y` with `x` at least 0 is `x <u y`; `x >=s y` with `y` at least 0 is `x >=u y`.
             let (sx, sy, sneg) = Opt::as_slt(b, c);
             if sx == VNONE || (sx & VFLAG) != 0 || (sy & VFLAG) != 0 || !self.order_facts_slt(
                 pk,
@@ -15071,8 +13967,6 @@ extend Opt {
         self.enter(LOG_REL, rel_key(x, y), lt as u32);
         if lt {
             self.upper_parts(pk, b, x, y, MIN_DEPTH);
-            // Both values of a maximum `select(u <u w, w, u)` are below what it is below (two tests
-            // `i <u n && j <u n` merged into one).
             if (x & (VPARAM | VFLAG)) == 0 && is_op(b, x, O_SELECT) && !is_vec(b.type_of(x)) {
                 let t = b.insts[x as usize];
                 let (u, w, neg) = Opt::as_ult(b, t.a);
@@ -15084,15 +13978,12 @@ extend Opt {
         }
         if (x & VFLAG) == 0 && (y & VFLAG) == 0 && int_bits(b, x).is_none() && int_bits(b, y).is_none() {
             if lt {
-                // Above a value, `y` is nonzero (`lbound`).
                 self.enter(LOG_UB, NZ_KEY | y as u64, 1);
                 self.note_le(x, y);
             } else {
                 self.note_le(y, x);
             }
         }
-        // A constant side bounds the other: `x <u k`, or `y <=u k` when `k <u y` fails; from below `k <u y`,
-        // or `x >=u k` when `x <u k` fails (`lbound`).
         if lt && int_bits(b, y).is_some() && (x & VFLAG) == 0 {
             self.enter(LOG_UB, x, y << 1 | 1);
             let m = width_mask(b.type_of(x), pk.ptr_bytes);
@@ -15138,8 +14029,6 @@ extend Opt {
         }
     }
 
-    // `v <=u hi` holds: when `v` is `a + kb` that cannot wrap (`ubound(a) <= m - kb`), `a <=u hi - kb`
-    // (where the body holds that constant or `hi - kb + 1` for `<`).
     fn add_upper_back(self: &mut Self, pk: &Package, b: &Body, v: Value, hi: u64) {
         if (v & (VPARAM | VFLAG)) != 0 || v == VNONE {
             return;
@@ -15175,10 +14064,6 @@ extend Opt {
         }
     }
 
-    // `x == c` (`c` a constant value) holds: each value the facts keep `x` at most (`note_le`) is at least `c`,
-    // and equal to it where it is at most `x` too (`i == j`, then `i == 5`); a value the facts keep other than `x`
-    // (`NE_KEY`) has its bound at `c` moved by one (`not_bound`).
-    // Its steps are proved by the lemmas at the end of the file: `ec_bounds`.
     @noinline
     fn equal_const(self: &mut Self, pk: &Package, b: &Body, x: Value, c: Value) {
         let m = width_mask(b.type_of(x), pk.ptr_bytes);
@@ -15199,8 +14084,6 @@ extend Opt {
                 self.enter(LOG_UB, f, c << 1);
             }
         }
-        // As a signed value too: a counter down from a value before its loop then stays at most it unsigned
-        // (`shv_le`: `a[i]` after a loop down to `i == 0` from `len - 1`).
         if type_bits(b.type_of(x), pk.ptr_bytes) <= 64 {
             self.note_signed(pk, b, x, true, c, 0);
             self.note_signed(pk, b, x, false, c, 0);
@@ -15215,10 +14098,6 @@ extend Opt {
         }
     }
 
-    // `x != k` holds: a least value `k` of `x` becomes `k + 1`, a greatest `k - 1` (where the body holds that
-    // constant or `k` itself for strict `<`/`>`: `known_const`), and steps back through bijective constant
-    // operations (`c - a`, `a - c`, `a + c`, `a ^ c`, `-a`).
-    // Its steps are proved by the lemmas at the end of the file: `of_ne`.
     fn not_bound(self: &mut Self, pk: &Package, b: &Body, x: Value, k: u64) {
         let mut cur = x;
         let mut raw = k;
@@ -15279,9 +14158,6 @@ extend Opt {
         }
     }
 
-    // Whether `srange(v, depth)` is None by `v`'s form alone: no signed bound is in `ub`, and `v` is a
-    // parameter or an instruction other than a constant, a load and, with depth left, a select, a sum, a
-    // difference, a product or an extension.
     @always_inline
     const fn no_srange(self: &Self, b: &Body, v: Value, depth: u32) bool {
         if v == VNONE || (v & VFLAG) != 0 {
@@ -15332,12 +14208,6 @@ extend Opt {
         return false;
     }
 
-    // The signed range `(lo, hi)` of integer `v` (of at most 64 bits) here, `depth` operations deep: a
-    // constant's; the signed bounds the branches in scope and the loop counters set (`SLO_KEY`, `SHI_KEY`:
-    // `order_facts`, `signed_counter`); a sum or difference with a constant, a product by a constant of at
-    // least 0, an extension, when neither end leaves the type. None when nothing bounds it.
-    // Its steps are proved by the lemmas at the end of the file: `sr_unsigned`, `sr_least`, `sr_select`, `sr_add`,
-    // `sr_sub`, `sr_mul`, `sr_zext`, `sr_sext`.
     fn srange(self: &Self, pk: &Package, b: &Body, v: Value, depth: u32) Option<(i64, i64)> {
         if v == VNONE || (v & VFLAG) != 0 {
             return None;
@@ -15378,7 +14248,6 @@ extend Opt {
                 known = true;
             }
         }
-        // A parameter's range for the call (`param_range`): a signed one, or an unsigned one below the sign bit.
         if (v & VPARAM) != 0 && b.ranges.len() != 0 {
             if let Some((sg, plo, phi)) = param_range(b, v) {
                 if sg {
@@ -15393,7 +14262,6 @@ extend Opt {
             }
         }
         if (v & VPARAM) != 0 {
-            // At least 0: the unsigned least value the branches set is a signed one too (`len != 0`: `len - 1 >= 0`).
             if known && lo >= 0 && (self.lb_bloom & bloom_bit(v)) != 0 && self.ub_has(LB_KEY) {
                 if let Some(f) = self.ub.get(&(LB_KEY | v as u64)) {
                     let c = int_bits(b, *f >> 1).unwrap() & mask_of(w);
@@ -15408,7 +14276,6 @@ extend Opt {
         let t = b.insts[v as usize];
         let m = mask_of(w);
         if t.op == O_CALL {
-            // A post-opt callee summary's return range (`BodySum`: `RET_RANGE` or `RET_BOOL`).
             if let Some((rlo, rhi)) = self.call_ret_range(t) {
                 let clo = clamp_i64(rlo, tmin, tmax);
                 let chi = clamp_i64(rhi, tmin, tmax);
@@ -15430,7 +14297,6 @@ extend Opt {
             return ast::pick(known, Some((lo, hi)), Option::<(i64, i64)>::None);
         }
         if t.op == O_LOAD {
-            // A bounded load's, view length's, or proved entry field range's bound below the sign bit.
             let mut r = load_bound(t, m);
             if r.is_none() {
                 r = view_len_max(b, t, pk.ptr_bytes);
@@ -15464,7 +14330,6 @@ extend Opt {
             }
             return ast::pick(known, Some((lo, hi)), Option::<(i64, i64)>::None);
         }
-        // At least 0: the unsigned least value the branches set is a signed one too (`len != 0`: `len - 1 >= 0`).
         if known && lo >= 0 && (self.lb_bloom & bloom_bit(v)) != 0 && self.ub_has(LB_KEY) {
             if let Some(f) = self.ub.get(&(LB_KEY | v as u64)) {
                 let c = int_bits(b, *f >> 1).unwrap() & m;
@@ -15492,7 +14357,6 @@ extend Opt {
         let mut r = Option::<(i64, i64)>::None;
         switch t.op {
             ir::O_SELECT => {
-                // A select: the larger of each end of a maximum's values, the smaller of a minimum's, else the union.
                 if depth != 0 {
                     let (xa, _) = extreme_arms(b, v, true);
                     let (na, _) = extreme_arms(b, v, false);
@@ -15733,7 +14597,6 @@ extend Opt {
         return r;
     }
 
-    // Record encoded signed bound `f` (`SLO_KEY` / `SHI_KEY` payload) for `x`, where tighter than in scope.
     fn note_signed_raw(self: &mut Self, pk: &Package, b: &Body, x: Value, low: bool, f: u32) {
         if (x & VFLAG) != 0 || int_bits(b, x).is_some() || is_vec(b.type_of(x)) || type_bits(b.type_of(x), pk.ptr_bytes) > 64 {
             return;
@@ -15752,8 +14615,6 @@ extend Opt {
         self.enter(LOG_UB, key, f);
     }
 
-    // Record signed bound `c + adj` (`c` a constant value, `adj` -1, 0 or 1) of `x` from below (`low`) or
-    // above, where it is tighter than the one in scope.
     fn note_signed(self: &mut Self, pk: &Package, b: &Body, x: Value, low: bool, c: Value, adj: i32) {
         if c >= SB_MIN_P >> 2 {
             return;
@@ -15761,11 +14622,6 @@ extend Opt {
         self.note_signed_raw(pk, b, x, low, c << 2 | (adj + 1) as u32);
     }
 
-    // The least unsigned value `v` takes here: a constant's, a bound the branches in scope set
-    // (`order_facts`), or one a subtraction of a constant (`a + k` as `a - d`, which does not wrap when
-    // `a`'s bound is at least `d`) or a zero extension keeps, `depth` instructions deep; None when unknown.
-    // Its steps are proved by the lemmas at the end of the file: `ub_srange`, `lb_above`, `lb_nonzero`,
-    // `lb_sub_const`, `lb_sub_ne`, `lb_sub_range`, `lb_xor_ne`, `lb_add_as_sub`, `lb_or`, `lb_select`.
     fn lbound(self: &Self, pk: &Package, b: &Body, v0: Value, depth: u32) Option<u64> {
         let v = self.val_known(v0);
         if v == VNONE || (v & VFLAG) != 0 {
@@ -15790,7 +14646,6 @@ extend Opt {
         if lb_hit && self.ub_has(LB_KEY) {
             if let Some(f) = self.ub.get(&(LB_KEY | v as u64)) {
                 let c = int_bits(b, *f >> 1).unwrap() & width_mask(b.type_of(*f >> 1), pk.ptr_bytes);
-                // Above the type's greatest value: the block does not run.
                 best = Some(
                     if (*f & 1) == 0 || c == m {
                         c
@@ -15803,7 +14658,6 @@ extend Opt {
         if lb_hit && (best.is_none() || best.unwrap() == 0) && self.ub_has(NZ_KEY) && self.ub.get(&(NZ_KEY | v as u64)).is_some() {
             best = Some(1);
         }
-        // An unsigned parameter's range for the call (a signed one is `srange`'s, below).
         if (v & VPARAM) != 0 && b.ranges.len() != 0 {
             if let Some((sg, plo, _)) = param_range(b, v) {
                 if !sg && (best.is_none() || plo > best.unwrap()) {
@@ -15811,7 +14665,6 @@ extend Opt {
                 }
             }
         }
-        // A signed range at or above 0 bounds the unsigned value from below too.
         if !self.no_srange(b, v, depth) {
             if let Some(sr) = self.srange(pk, b, v, depth) {
                 if sr.0 >= 0 && (best.is_none() || sr.0 as u64 > best.unwrap()) {
@@ -15851,7 +14704,6 @@ extend Opt {
                                 best = Some(r);
                             }
                         }
-                        // A sum with a constant that cannot wrap (`ubound(a) <= m - kb`) is at least `lbound(a) + kb`.
                         if t.op == O_ADD {
                             let hi = self.ubound(pk, b, ta, depth - 1);
                             if hi.is_some() && hi.unwrap() <= m - kb {
@@ -15865,7 +14717,6 @@ extend Opt {
                             }
                         }
                     } else if t.op == O_SUB && int_bits(b, ta).is_some() {
-                        // A constant less a value at most it does not wrap: at least `ka - hi`.
                         let ka = int_bits(b, ta).unwrap() & m;
                         let hi = self.ubound(pk, b, tb, depth - 1);
                         if hi.is_some() && hi.unwrap() <= ka {
@@ -15893,7 +14744,6 @@ extend Opt {
             },
             ir::O_XOR => {
                 if !is_vec(t.ty) && t.ty != T_I128 {
-                    // A low mask `kv` xored with a value at most `kv` is `kv - a`: at least `kv - hi`.
                     if let Some(kb) = int_bits(b, t.b) {
                         let kv = kb & m;
                         if (kv & kv.wrapping_add(1)) == 0 {
@@ -15914,7 +14764,6 @@ extend Opt {
                 }
             },
             ir::O_ZEXT => {
-                // A zero extension keeps its operand's bound.
                 if !is_vec(t.ty) {
                     let x = self.lbound(pk, b, t.a, depth - 1);
                     if x.is_some() && (best.is_none() || x.unwrap() > best.unwrap()) {
@@ -15923,8 +14772,6 @@ extend Opt {
                 }
             },
             ir::O_SHL => {
-                // Shifting a nonzero constant left by an amount that cannot shift its lowest set bit
-                // out of the type width leaves that bit set: `(ka << y) & m >= 1 << (tz + lb(y))`.
                 if !is_vec(t.ty) && t.ty != T_I128 {
                     if let Some(ka0) = int_bits(b, self.val_known(t.a)) {
                         let ka = ka0 & m;
@@ -15945,7 +14792,6 @@ extend Opt {
                 }
             },
             ir::O_OR => {
-                // An `or` is at least either operand.
                 if !is_vec(t.ty) && t.ty != T_I128 {
                     for v2 in [t.a, t.b] {
                         let x = self.lbound(pk, b, v2, depth - 1);
@@ -15956,7 +14802,6 @@ extend Opt {
                 }
             },
             ir::O_SELECT => {
-                // A select is at least the smaller arm (or either arm for an unsigned maximum).
                 if !is_vec(t.ty) && t.ty != T_I128 {
                     let x = self.lbound(pk, b, t.b, depth - 1);
                     let y = self.lbound(pk, b, t.c, depth - 1);
@@ -15981,14 +14826,6 @@ extend Opt {
         return best;
     }
 
-    // The greatest unsigned value `v` takes here: a constant's, a bound the branches in scope set
-    // (`order_facts`) or that of a value they keep `v` at most (`note_le`), a `bool`, bounded load's
-    // (`load_bound`) or view length's (`view_len_max`), or one an `and` with a constant, a right shift, a
-    // remainder or quotient by a constant, a zero extension, a select, or a shift, product by a constant or
-    // sum that cannot wrap keeps, `depth` instructions deep; None when unknown.
-    // Its steps are proved by the lemmas at the end of the file: `ub_below`, `ub_nonneg`, `ub_up`, `ub_srange`,
-    // `ub_and`, `ub_lshr`, `ub_urem`, `ub_udiv`, `ub_shl`, `ub_mul`, `ub_add`, `ub_sub_const`, `ub_sext`,
-    // `ub_trunc`, `lb_sub_const`, `ub_cmp_zext`, `ub_zeros`, `ub_select`.
     fn ubound(self: &Self, pk: &Package, b: &Body, v0: Value, depth: u32) Option<u64> {
         let v = self.val_known(v0);
         if v == VNONE || (v & VFLAG) != 0 {
@@ -16036,7 +14873,6 @@ extend Opt {
                 best = if (*f & 1) == 0 {
                     Some(c)
                 } else if c == 0 {
-                    // No value is below 0: the block does not run.
                     Some(0)
                 } else {
                     Some(c - 1)
@@ -16055,7 +14891,6 @@ extend Opt {
                 }
             }
         }
-        // An unsigned parameter's range for the call (a signed one is `srange`'s, below).
         if (v & VPARAM) != 0 && b.ranges.len() != 0 {
             if let Some((sg, _, phi)) = param_range(b, v) {
                 if !sg && (best.is_none() || phi < best.unwrap()) {
@@ -16063,14 +14898,12 @@ extend Opt {
                 }
             }
         }
-        // A value at least 0 as a signed one (`param_bounds`) clears its sign bit.
         if has_ub && (self.ub_tags & (NN_KEY >> 40) as u32) != 0 && self.ub.get(&(NN_KEY | v as u64)).is_some() {
             let h = width_mask(b.type_of(v), pk.ptr_bytes) >> 1;
             if best.is_none() || h < best.unwrap() {
                 best = Some(h);
             }
         }
-        // At most the bound of a value the branches keep it at most (`note_le`), below it where `v <u f` holds.
         if depth != 0 && has_ub && (self.ub_tags & ((UP_KEY | UP2_KEY) >> 40) as u32) != 0 {
             if (self.ub_tags & (UP_KEY >> 40) as u32) != 0 {
                 if let Some(f) = self.ub.get(&(UP_KEY | v as u64)) {
@@ -16095,7 +14928,6 @@ extend Opt {
                 }
             }
         }
-        // A signed range at or above 0 is an unsigned one.
         if !self.no_srange(b, v, depth) {
             if let Some(sr) = self.srange(pk, b, v, depth) {
                 if sr.0 >= 0 && (best.is_none() || sr.1 as u64 < best.unwrap()) {
@@ -16190,7 +15022,6 @@ extend Opt {
             },
             ir::O_SHL | ir::O_MUL | ir::O_ADD => {
                 if !is_vec(t.ty) && t.ty != T_I128 {
-                    // A shift by a constant, a product or a sum whose bounds' result fits the type does not wrap.
                     let x = self.ubound(pk, b, t.a, depth - 1);
                     let y = if t.op != O_SHL {
                         self.ubound(pk, b, t.b, depth - 1)
@@ -16212,7 +15043,6 @@ extend Opt {
             ir::O_SUB => {
                 if !is_vec(t.ty) && t.ty != T_I128 {
                     if let Some(kb) = int_bits(b, t.b) {
-                        // A difference with a constant at most its operand's least value does not wrap.
                         let k = kb & m;
                         let lo = self.lbound(pk, b, t.a, depth - 1);
                         let hi = self.ubound(pk, b, t.a, depth - 1);
@@ -16220,7 +15050,6 @@ extend Opt {
                             r = Some(hi.unwrap() - k);
                         }
                     } else if let Some(ka0) = int_bits(b, t.a) {
-                        // A constant less a value at most it does not wrap: at most `ka - lo`.
                         let ka = ka0 & m;
                         let hi = self.ubound(pk, b, t.b, depth - 1);
                         if hi.is_some() && hi.unwrap() <= ka {
@@ -16268,7 +15097,6 @@ extend Opt {
             },
             ir::O_ICMP => {
                 if !is_vec(t.ty) {
-                    // A comparison is 0 or 1.
                     r = Some(1);
                 }
             },
@@ -16281,14 +15109,12 @@ extend Opt {
                 };
             },
             ir::O_SEXT => {
-                // An operand whose sign bit its bound clears extends as with zeros.
                 let x = self.ubound(pk, b, t.a, depth - 1);
                 if x.is_some() && x.unwrap() >> (type_bits(b.type_of(t.a), pk.ptr_bytes) - 1) as u64 == 0 {
                     r = x;
                 }
             },
             ir::O_TRUNC => {
-                // The operand's bound when the narrower type holds it, else any value of that type.
                 let x = self.ubound(pk, b, t.a, depth - 1);
                 r = if x.is_some() && x.unwrap() <= m {
                     x
@@ -16298,8 +15124,6 @@ extend Opt {
             },
             ir::O_CLZ | ir::O_CTZ => {
                 if !is_vec(t.ty) && t.ty != T_I128 {
-                    // The width, or for an operand of at least `lo` above 0 the zeros above `lo`'s top bit (`clz`),
-                    // one less than the width (`ctz`).
                     let w = type_bits(t.ty, pk.ptr_bytes) as u64;
                     let lo = self.lbound(pk, b, t.a, depth - 1);
                     r = Some(
@@ -16333,20 +15157,11 @@ extend Opt {
         return r;
     }
 
-    // Instruction `i`, which the bounds in scope (`ubound`) decide: a remainder or quotient by a constant
-    // above its dividend's bound (the dividend, 0), a right shift that leaves nothing, an `and` with a
-    // low mask that covers its operand's bound, a low mask less a value within it (an `xor`, in place), an integer comparison with a constant that every value
-    // up to the bound answers alike (a signed one when the bound leaves the sign bit clear).
-    // Its replacement value (VNONE: none); a constant result rewrites `i` in place.
-    // Its steps are proved by the lemmas at the end of the file: `rf_sub_xor`, `rf_sub_xor_mask`, `rf_urem`,
-    // `rf_lshr`, `rf_and`, `rf_signed`, `rf_signed_as_unsigned`, `rf_unsigned`.
     fn range_fold(self: &mut Self, pk: &Package, b: &mut Body, i: u32) Value {
         let t = b.insts[i as usize];
         if is_vec(t.ty) || t.ty == T_I128 {
             return VNONE;
         }
-        // A low mask less a value its bound keeps within the mask clears the value's bits: their `xor`, which
-        // takes the operands in either order.
         if t.op == O_SUB {
             let k = int_bits(b, t.a);
             let m = width_mask(t.ty, pk.ptr_bytes);
@@ -16398,8 +15213,6 @@ extend Opt {
             }
             return VNONE;
         }
-        // Non-negative signed division/remainder equals unsigned division/remainder (which unlocks
-        // power-of-two shift/mask and unsigned magic without sign fixup). `ubound` already checks `srange`.
         if t.op == O_SDIV || t.op == O_SREM {
             let m = width_mask(t.ty, pk.ptr_bytes);
             let half = m >> 1;
@@ -16429,7 +15242,6 @@ extend Opt {
                     return VNONE;
                 }
             }
-            // Signed division/remainder by -1 when dividend is proven strictly above `tmin`.
             let k = int_bits(b, t.b);
             if k.is_some() && (k.unwrap() & m) == m && !self.no_srange(b, t.a, UB_DEPTH) {
                 if let Some(sr) = self.srange(pk, b, t.a, UB_DEPTH) {
@@ -16445,7 +15257,6 @@ extend Opt {
             }
             return VNONE;
         }
-        // Arithmetic right shift of a non-negative integer is a logical right shift (`ubound` checks `srange`).
         if t.op == O_ASHR {
             let m = width_mask(t.ty, pk.ptr_bytes);
             if let Some(hi) = self.ubound(pk, b, t.a, 2) {
@@ -16460,7 +15271,6 @@ extend Opt {
             }
             return VNONE;
         }
-        // Sign extension of an integer whose source sign bit is known clear is a zero extension (`ubound` checks `srange`).
         if t.op == O_SEXT && is_int(t.ty) {
             let ft = b.type_of(t.a);
             if is_int(ft) && ft != T_I128 && ft != T_PTR {
@@ -16485,8 +15295,6 @@ extend Opt {
             if is_vec(at) || at == T_I128 {
                 return VNONE;
             }
-            // Two non-constant operands with disjoint ranges (`ubound(a) < lbound(b)` or signed ranges).
-            // Lazily query `lbound` first (gated by per-value `may_lbound_pos`) and cap depth at 1.
             if k.is_none() {
                 let c = t.aux;
                 if c <= C_NE && !self.ub_has(LB_KEY | SLO_KEY | SHI_KEY | SHV_KEY | UB_PLAIN_KEY) && b.ranges.len() == 0 {
@@ -16536,7 +15344,6 @@ extend Opt {
                         b.insts[i as usize] = iconst(t.ty, yes as u64);
                         return VNONE;
                     }
-                    // Relative offset order (e.g. `j <u j - 1` under `j >= 1`, `j <=u m < m + 1`).
                     if self.ub_has(LB_KEY | NZ_KEY | UP_KEY | UP2_KEY | UB_PLAIN_KEY) || b.ranges.len() != 0 {
                         if c == C_ULT || c == C_UGE {
                             if let Some(lt) = self.offset_order(pk, b, t.a, t.b) {
@@ -16560,7 +15367,6 @@ extend Opt {
                 }
                 return VNONE;
             }
-            // A signed compare that the value's signed range decides (a negative range too).
             if t.aux >= C_SLT && t.aux <= C_SGE && !self.no_srange(b, t.a, UB_DEPTH) {
                 if let Some((lo, hi)) = self.srange(pk, b, t.a, UB_DEPTH) {
                     let kv = sign_extend(k.unwrap(), type_bits(at, pk.ptr_bytes));
@@ -16581,7 +15387,6 @@ extend Opt {
             if x.is_some() {
                 let hi = x.unwrap();
                 if c >= C_SLT && c <= C_SGE {
-                    // Values 0 to `hi` without the sign bit compare signed as unsigned, above a negative constant.
                     if hi > m >> 1 {
                         return VNONE;
                     }
@@ -16591,7 +15396,6 @@ extend Opt {
                     }
                     c += C_ULT - C_SLT;
                 }
-                // Decided when every value 0 to `hi` gives one answer.
                 r = if c <= C_NE {
                     if kv > hi {
                         Some((c == C_NE) as u64)
@@ -16635,8 +15439,6 @@ extend Opt {
                 b.insts[i as usize] = iconst(t.ty, r.unwrap());
                 return VNONE;
             }
-            // Canonicalize comparisons against 1 (or 0-ordering) on a proven 0/1 value (`hi == 1`)
-            // to equality against 0 so backends emit single-instruction `cbz`/`cbnz`.
             if x == Some(1u64) && at != T_I128 {
                 let mut ncond: u16 = 0xFFFF;
                 if (c == C_EQ || c == C_NE) && kv == 1 {
@@ -16666,10 +15468,6 @@ extend Opt {
         return VNONE;
     }
 
-    // The value `p` that `v` is at most by its form, and whether below it: `p - w` where `w <=u p` holds (a
-    // constant within `p`'s lower bound, strictly below `p` from 1 on), `p >> c` and `p / c` by a nonzero
-    // constant, `p & m`; `(VNONE, false)` else.
-    // Its steps are proved by the lemmas at the end of the file: `ub_and`, `ub_lshr`, `ub_udiv`, `am_sub`.
     fn at_most_of(self: &Self, pk: &Package, b: &Body, v: Value) (Value, bool) {
         if v == VNONE || (v & (VPARAM | VFLAG)) != 0 {
             return (VNONE, false);
@@ -16699,9 +15497,6 @@ extend Opt {
         return ast::pick(t.op == O_AND, (t.a, false), (VNONE, false));
     }
 
-    // `(k, s)` when `v` is `(k << s) + c` (`k * 2^s`, the value of a checked sum too) with `c` a constant
-    // from 1 to `2^s` and `s` the constant shift's value; `(VNONE, VNONE)` else.
-    // Its steps are proved by the lemmas at the end of the file: `od_chunk`.
     const fn chunk_end(self: &Self, pk: &Package, b: &Body, v: Value) (Value, Value) {
         let none = (VNONE, VNONE);
         if v == VNONE || (v & (VPARAM | VFLAG)) != 0 {
@@ -16724,7 +15519,6 @@ extend Opt {
         return (sh.a, sh.b);
     }
 
-    // Whether `x <u y` holds in the scope (`rel`).
     const fn below(self: &Self, x: Value, y: Value) bool {
         return switch self.rel.get(&rel_key(x, y)) {
             Some(r) => *r != 0,
@@ -16732,7 +15526,6 @@ extend Opt {
         };
     }
 
-    // Whether `x == y` holds in the scope (`eqs`).
     const fn known_eq(self: &Self, x: Value, y: Value) bool {
         return switch self.eqs.get(&eq_key(x, y)) {
             Some(v) => *v != 0,
@@ -16740,7 +15533,6 @@ extend Opt {
         };
     }
 
-    // Whether `x != y` holds in the scope (`eqs`, or strict unsigned order `rel`).
     const fn known_ne(self: &Self, x: Value, y: Value) bool {
         if let Some(v) = self.eqs.get(&eq_key(x, y)) {
             if *v == 0 {
@@ -16750,10 +15542,6 @@ extend Opt {
         return self.below(x, y) || self.below(y, x);
     }
 
-    // Whether the product of `w` and `h`, computed in scope, wraps nowhere and is at most `y`: a product
-    // whose operands' bounds (`ubound`) multiply within the type, or an unsigned checked one whose flag
-    // the branches in scope clear.
-    // Its steps are proved by the lemmas at the end of the file: `od_row`.
     fn product_le(self: &Self, pk: &Package, b: &Body, w: Value, h: Value, y: Value) bool {
         let ty = b.type_of(w);
         let m = width_mask(ty, pk.ptr_bytes);
@@ -16793,8 +15581,6 @@ extend Opt {
         return false;
     }
 
-    // Whether the sum `w + h` exists in scope (`pure`), is at most `y` (`known_le`), and wraps nowhere
-    // (`ARITH_NUW`, unsigned `O_ADDO` whose overflow flag is known 0, or `ubound(w) + ubound(h) <= mask`).
     fn sum_le(self: &Self, pk: &Package, b: &Body, w: Value, h: Value, y: Value) bool {
         if w == VNONE || h == VNONE || (w & VFLAG) != 0 || (h & VFLAG) != 0 {
             return false;
@@ -16843,8 +15629,6 @@ extend Opt {
         return false;
     }
 
-    // Whether `u <=u y` holds in the scope: `u` is `y`, the order facts give it, or `y` is a value `u` is at
-    // most (`note_le`).
     const fn known_le(self: &Self, u: Value, y: Value) bool {
         if u == y {
             return true;
@@ -16871,8 +15655,6 @@ extend Opt {
         return false;
     }
 
-    // Whether `u0 <=u y0` holds in the scope: equality, `rel` / transitive `note_le` chains, or unsigned
-    // monotone ops (`&`, `>>u`, `/u`, `%u`, unsigned `min`, `|`) up to `depth` steps deep.
     fn le_holds(self: &Self, pk: &Package, b: &Body, u0: Value, y0: Value, depth: u32) bool {
         let u = self.val_known(u0);
         let y = self.val_known(y0);
@@ -16929,7 +15711,6 @@ extend Opt {
             } else if t.op == O_SUB || t.op == O_SUBO && (t.aux & OV_SIGNED) == 0 {
                 if let Some(cv) = int_bits(b, t.b) {
                     if (cv & width_mask(ty, pk.ptr_bytes)) == 1 {
-                        // `u <u a` implies `a >=u 1` and `u <=u a - 1`.
                         let ta = self.val_known(t.a);
                         if self.below(u, ta) {
                             return true;
@@ -16954,8 +15735,6 @@ extend Opt {
         return false;
     }
 
-    // `x <=u w` holds in the scope: `w` is one of the two values `x` is known to be at most (`UP_KEY`,
-    // `UP2_KEY`), the newer first, for `upper_parts`.
     fn note_le(self: &mut Self, x: Value, w: Value) {
         let prev = switch self.ub.get(&(UP_KEY | x as u64)) {
             Some(f) => *f,
@@ -16970,14 +15749,6 @@ extend Opt {
         self.enter(LOG_UB, UP_KEY | x as u64, w);
     }
 
-    // `x <u y` holds: so does `x <u u` for each value `u` that `y` is at most, `depth` steps deep: an operand
-    // of minimum `y` (a select of the lesser of two values); `n` of `n - k` where `k <=u n` (a saturating
-    // difference, a select of `n - k` where the condition gives `k <=u n` and of 0 where not; a difference
-    // of a constant at most `n`'s lower bound, or of a value the branches keep at most `n`); `n` of `n >> c`,
-    // `n / c` by a constant below the width, above 0; both operands of `n & m`; `n` and `w` of `w % n` where
-    // `n` is at least 1; the values the branches in scope keep `y` at most (`note_le`).
-    // Its steps are proved by the lemmas at the end of the file: `ub_and`, `ub_lshr`, `ub_udiv`, `lb_sub_const`,
-    // `am_sub`, `up_min`, `up_urem`.
     @noinline
     fn upper_parts(self: &mut Self, pk: &Package, b: &Body, x: Value, y: Value, depth: u32) {
         if depth == 0 || (y & VFLAG) != 0 || y == VNONE {
@@ -17001,7 +15772,6 @@ extend Opt {
                     ups[nu + 1] = t.c;
                     nu += 2;
                 } else if u != VNONE {
-                    // The condition holds on the true side; `k <=u n` where it gives `!(n <u k)` or `k <u n`.
                     for side in 0..2u32 {
                         let (d, z) = ast::pick(side == 0, (t.b, t.c), (t.c, t.b));
                         if !is_op(b, d, O_SUB) || int_bits(b, z) != Some(0u64) {
@@ -17065,15 +15835,6 @@ extend Opt {
         }
     }
 
-    // Loop header `h`'s parameters that stay at most the one value from outside the loop every entry passes
-    // (`note_le`): each back edge passes the parameter itself, a select of such values, or a midpoint
-    // `lo + ((p - lo) >> c)` (a quotient by at least 2 too) below the parameter `p` where the header's test
-    // `lo <u p` holds into the loop (by induction over the iterations; a binary search's `hi`). And a counter
-    // `p` from a constant of at least 0 by steps of 1 under the test `p <s n` stays at least 0 (its bound
-    // clears the sign bit, `ubound`): the step never passes `n`; under `p <u n`, at least its start (`lbound`,
-    // or `p >=u s` for a start `s` that is no constant).
-    // Its steps are proved by the lemmas at the end of the file: `pb_mid`, `pb_mid_div`, `pb_half_sum`, `pb_down`,
-    // `pb_up`.
     fn param_bounds(self: &mut Self, pk: &Package, b: &Body, h: u32) {
         let hb = b.blocks[h as usize];
         let th = term(b, h);
@@ -17095,7 +15856,6 @@ extend Opt {
             (VNONE, VNONE, false)
         };
         let slt = sx != VNONE && one_in && tin != sneg;
-        // Header test `p != n` (or `!(p == n)`): when `p` starts at 0 and steps by +1, `p <=u n` holds at `h`.
         let mut ne_a = VNONE;
         let mut ne_b = VNONE;
         if one_in && th.a != VNONE && (th.a & (VPARAM | VFLAG)) == 0 && b.insts[th.a as usize].op == O_ICMP && !is_vec(
@@ -17111,12 +15871,8 @@ extend Opt {
             let p = VPARAM | hb.param_start + q;
             let mut e = VNONE;
             let mut ok = true;
-            // A back edge passes `(lo + p) >> 1` (`half_sum`) below `p` where `lo <u p`: then the start's bound
-            // keeps the sum from wrapping.
             let mut halves = false;
-            // Every edge in passes a value it proves nonzero (`nonzero_on`): `p` is at least 1.
             let mut nz = true;
-            // The header's test keeps `p` nonzero into the loop: `p - 1` on a back edge wraps nowhere.
             let hz = one_in && self.nonzero_on(pk, b, th, tin, p, false);
             let mut up = slt && sx == p;
             let ne_lim = if ne_a == p && self.outside(ne_b, h) {
@@ -17127,8 +15883,6 @@ extend Opt {
                 VNONE
             };
             let mut ne_up = ne_lim != VNONE;
-            // Counting up by `k` where the header's test or each back edge's leaves `p` room for `k` (`p <u y`,
-            // `p <=u y` with `y`'s bound low enough: `step_room`): no step wraps, so `p` stays at least its start.
             let mut rise = true;
             let hroom = if one_in {
                 self.step_room(pk, b, th.a, tin, p)
@@ -17180,14 +15934,12 @@ extend Opt {
                     rise = rise && k > 0 && hroom.max(eroom) >= k as u64;
                 }
             }
-            // A step down by 1 counts only where `p` is nonzero.
             let down = !(hz || nz || lbp != 0) && self.steps_down_from(b, h, q, p);
             let eu = self.ubound(pk, b, e, UB_DEPTH);
             let wraps = halves && (eu.is_none() || eu.unwrap() > width_mask(b.type_of(p), pk.ptr_bytes) >> 1);
             if ok && !down && !wraps && e != VNONE && int_bits(b, e).is_none() {
                 self.note_le(p, e);
             }
-            // A constant start bounds the parameter itself (`j` of `while i < j { j -= 1 }` from `200`).
             if ok && !down && !wraps && e != VNONE && (e & VFLAG) == 0 && int_bits(b, e).is_some() && self.ub.get(
                 &(p as u64),
             ).is_none() {
@@ -17215,8 +15967,6 @@ extend Opt {
                 }
             }
         }
-        // Below a value from before the loop that every edge in proves its argument below; a second round
-        // takes an argument that is a parameter the first round bounded (`j` of `i = j` after `j <u n`).
         let mut done = 0u64;
         for _ in 0..2u32 {
             for q in 0..(hb.param_len as u32).min(64) {
@@ -17237,7 +15987,6 @@ extend Opt {
                 }
             }
         }
-        // At most such a value where the edges' tests are inclusive (`edge_le`).
         for q in 0..(hb.param_len as u32).min(64) {
             let p = VPARAM | hb.param_start + q;
             if (done >> q & 1) != 0 {
@@ -17253,7 +16002,6 @@ extend Opt {
                 self.enter(LOG_UB, p, w << 1);
             }
         }
-        // A constant bound one step past a test (`edge_ub`: the count `i + 1` a loop `i < 128` exits with).
         for q in 0..(hb.param_len as u32).min(64) {
             let p = VPARAM | hb.param_start + q;
             if self.ub.get(&(p as u64)).is_some() || !is_int(b.type_of(p)) || b.type_of(p) == T_I128 || is_vec(
@@ -17272,12 +16020,6 @@ extend Opt {
         }
     }
 
-    // The greatest value each edge into loop `h` passes for its header parameter `q` (`p`): on an edge from
-    // outside the argument's bound (`ubound`); on a back edge `p + k` (`k` above 0) where the edge's test or the
-    // header's `hc` (holding into the loop where `tin`) keeps `p` below a constant `c` (`c - 1 + k`) or at most
-    // it (`c + k`), else the argument's bound in the header's scope. None when some edge has none, or a sum
-    // passes the type.
-    // Its steps are proved by the lemmas at the end of the file: `eu_below`, `eu_at_most`.
     fn edge_ub(self: &mut Self, pk: &Package, b: &Body, h: u32, q: u32, p: Value, hc: Value, tin: bool) Option<u64> {
         let m = width_mask(b.type_of(p), pk.ptr_bytes);
         let mut best: u64 = 0;
@@ -17321,17 +16063,6 @@ extend Opt {
         return Some(best);
     }
 
-    // Signed bounds of loop header `h`'s parameter `p` (index `q`): a counter from one start `e` that each back
-    // edge steps by one constant `k` (`step_of`), up or down, within a bound `B` (`limit_of`: a constant plus
-    // -1, 0 or 1, or a value `n` from before the loop, whose signed range gives `B`: `bound_num`). With the
-    // header's test `hc` holding into the loop (`tin`), `p` is within `B` before each step, which then does not
-    // wrap (`B + k` stays in the type), and the exit sees up to `k` past it: up, `[e, max(e, B + k)]`. With every
-    // back edge's own test, by induction from `e` within `B`: up, `[e, B]`. Down is the mirror. A start `e` from
-    // before the loop (no constant): under the header's test, down at most `e` as a signed value (`SHV_KEY`), up
-    // at least the start's signed bound from below; under every edge's test against a constant (the entry's
-    // too), also within that constant. Up from a constant `e` of at least 0 under every edge's `a <s n`: `p` is
-    // below `n` as an unsigned value too, and `n` above `e`.
-    // Its steps are proved by the lemmas at the end of the file: `shv`, `sc_nonneg_below`, `sc_up`, `sc_down`.
     fn signed_counter(self: &mut Self, pk: &Package, b: &Body, h: u32, q: u32, p: Value, hc: Value, tin: bool) {
         if is_vec(b.type_of(p)) || type_bits(b.type_of(p), pk.ptr_bytes) > 64 {
             return;
@@ -17380,7 +16111,6 @@ extend Opt {
         let w = type_bits(b.type_of(p), pk.ptr_bytes);
         let tmax64 = (width_mask(b.type_of(p), pk.ptr_bytes) >> 1) as i64;
         let (tmax, tmin) = (tmax64 as i128, (-tmax64 - 1) as i128);
-        // Whether one more step from `v` stays in the type.
         let fits = |v: i128| v + k <= tmax && v + k >= tmin;
         let (hk, ha) = if hc != VNONE {
             Opt::limit_of(b, hc, tin, p, up)
@@ -17389,7 +16119,6 @@ extend Opt {
         };
         let hn = self.bound_num(pk, b, h, hk, ha, up);
         if int_bits(b, e).is_none() {
-            // A start from before the loop.
             let lo = switch self.ub.get(&(SLO_KEY | e as u64)) {
                 Some(f) => *f,
                 None => VNONE,
@@ -17425,7 +16154,6 @@ extend Opt {
                 return;
             }
             self.note_signed(pk, b, p, up, e, 0);
-            // Up to one step past a constant bound; a bound the encoding cannot hold stays unnoted.
             let far = ha as i64 + k;
             if int_bits(b, hk).is_some() {
                 if ast::pick(up, ev > hv + k, ev < hv + k) {
@@ -17466,8 +16194,6 @@ extend Opt {
         }
     }
 
-    // The signed bound `k + adj` (`limit_of`) as a number for loop header `h`: a constant's; for a value `k` from
-    // before the loop, the greatest (`up`) or least value of its signed range (`srange`). None else.
     fn bound_num(self: &Self, pk: &Package, b: &Body, h: u32, k: Value, adj: i32, up: bool) Option<i128> {
         if k == VNONE {
             return None;
@@ -17487,8 +16213,6 @@ extend Opt {
         };
     }
 
-    // The bound (`limit_of`) every edge into loop `h` from outside it gives start `e`; `(VNONE, 0)` when they
-    // differ or one gives none.
     fn entry_limit(self: &mut Self, b: &Body, h: u32, e: Value, up: bool) (Value, i32) {
         let mut r = (VNONE, 0i32);
         let mut first = true;
@@ -17512,9 +16236,6 @@ extend Opt {
         return r;
     }
 
-    // A counter down from a value before its loop (`SHV_KEY`) that `v` is, at least 0 here, is at most that value
-    // as an unsigned one too, and below `n` where that value is `n - 1`.
-    // Its steps are proved by the lemmas at the end of the file: `shv`, `shv_pred`.
     fn shv_le(self: &mut Self, pk: &Package, b: &Body, v: Value) {
         let e = switch self.ub.get(&(SHV_KEY | v as u64)) {
             Some(f) => *f,
@@ -17532,12 +16253,6 @@ extend Opt {
         }
     }
 
-    // At terminator `t` of block `k`, in its scope: for each edge into a join block (no loop header, from 2 to
-    // JOIN_PREDS edges in) with parameters, the facts the edge's condition and the scope give each argument,
-    // joined with those of the edges into it recorded before (`JoinFact`, `join_arg`). The walk visits a join
-    // after its predecessors; it enters what every edge gave (`join_in`: the count a scan loop exits with). An
-    // edge of the block's terminator `t0` before the visit that `t` no longer has (a branch it decided) passes
-    // nothing, and counts.
     @always_inline
     fn set_jat(self: &mut Self, j: u32, v: u32) {
         let ji = j as usize;
@@ -17594,8 +16309,6 @@ extend Opt {
             return;
         }
         let split = t.op == O_BR && b.edge_target(t.b) != b.edge_target(t.c) && int_bits(b, t.a).is_none();
-        // An edge `t` has that `t0` had not (a side's edge an if-conversion took over) enters its block from
-        // a block its predecessors at the walk's start do not list: that block keeps no facts.
         let mut tes: [u32; 2] = [NONE; 2];
         if t.op == O_JMP {
             tes[0] = t.a;
@@ -17616,7 +16329,6 @@ extend Opt {
             if jb.param_len == 0 || np < 2 || np > JOIN_PREDS || self.inner[j as usize] == j || j == k || j as usize < self.jat.len() && self.jat[j as usize] == JOIN_BAD {
                 continue;
             }
-            // An edge from a block the walk's start did not list (one a rewrite moved here) spoils the count.
             let mut listed = false;
             for x in self.pred_at[j as usize]..self.pred_at[j as usize + 1] {
                 listed = listed || self.preds[x as usize] == k;
@@ -17671,10 +16383,6 @@ extend Opt {
         }
     }
 
-    // Fact `f` of a parameter of join block `j` joined with argument `a` of one more edge into it, in that edge's
-    // scope: the ranges' union; of the values `f` is at most, those `a` is at most too (`le_of`); the first edge
-    // that is no constant 0 gives them: the values from before the join that `a` is at most (`uppers`).
-    // Its steps are proved by the lemmas at the end of the file: `jn_sle_sub`.
     fn join_arg(self: &Self, pk: &Package, b: &Body, j: u32, a: Value, f: &mut JoinFact) {
         let ty = b.type_of(a);
         if a == VNONE || (a & VFLAG) != 0 || !is_int(ty) || ty == T_I128 || is_vec(ty) {
@@ -17693,8 +16401,6 @@ extend Opt {
                 f.sk = false;
             },
         }
-        // At most a value as a signed one: the first edge's `a` or the start a counter down stays at most
-        // (`SHV_KEY`), which every later edge's keeps (`sle_of`).
         if f.sw == NONE {
             f.sw = self.sle_first(b, j, a);
         } else if f.sw != VNONE && !self.sle_of(pk, b, a, f.sw) {
@@ -17756,8 +16462,6 @@ extend Opt {
         f.nw = kept;
     }
 
-    // A value from before join block `j` that `a` is at most as a signed one: `a` itself, else the value a counter
-    // down `a` is stays at most (`SHV_KEY`); VNONE for none.
     const fn sle_first(self: &Self, b: &Body, j: u32, a: Value) Value {
         if a == VNONE || (a & VFLAG) != 0 || int_bits(b, a).is_some() {
             return VNONE;
@@ -17775,8 +16479,6 @@ extend Opt {
         };
     }
 
-    // Whether `a <=s w` holds here: `a` is `w`, a counter down from `w` (`SHV_KEY`), or `p - k` (`k` a constant
-    // of at least 0) that does not wrap (`p` at least the type's least value plus `k`) of such a `p`.
     fn sle_of(self: &Self, pk: &Package, b: &Body, a: Value, w: Value) bool {
         if a == w {
             return true;
@@ -17807,7 +16509,6 @@ extend Opt {
         };
     }
 
-    // Whether `a <=u w` holds here: 2 when `a <u w`, 1 when only `a <=u w` is known, 0 when neither.
     fn le_of(self: &Self, pk: &Package, b: &Body, a: Value, w: Value) u32 {
         if a == w {
             return 1;
@@ -17818,8 +16519,6 @@ extend Opt {
         return ast::pick(self.known_le(a, w) || self.offset_order(pk, b, w, a) == Some(false), 1u32, 0u32);
     }
 
-    // Block `j`, which several edges enter, with every edge's facts recorded (`join_out`): its parameters take
-    // them (a bound needs a constant the body holds: `known_const`).
     fn join_in(self: &mut Self, pk: &Package, b: &Body, j: u32) {
         if self.jdirty.len() == 0 || j as usize >= self.jat.len() {
             return;
@@ -17869,11 +16568,7 @@ extend Opt {
         }
     }
 
-    // The bound `(k, adj)` (`v` is at most `k + adj` when `up`, at least it else; `k` a constant, or a value
-    // the caller checks) that signed condition `c` gives `v` where it is `holds`; `(VNONE, 0)` when none. Of
-    // the two sides of an `and`, a constant bound first.
     const fn limit_of(b: &Body, c: Value, holds: bool, v: Value, up: bool) (Value, i32) {
-        // Both sides of an `and` that holds hold (`ia >= 0 && ib >= 0`).
         if holds && (c & (VPARAM | VFLAG)) == 0 && c != VNONE && is_op(b, c, O_AND) && !is_vec(b.insts[c as usize].ty) {
             let l = Opt::limit_of(b, b.insts[c as usize].a, true, v, up);
             let r = Opt::limit_of(b, b.insts[c as usize].b, true, v, up);
@@ -17899,9 +16594,6 @@ extend Opt {
         return (VNONE, 0);
     }
 
-    // Whether condition `t.a` of branch `t`, holding where `holds` (or terminator `t` none: `out`), keeps `a`
-    // nonzero: `a != 0`, `a == 0` failing, `0 <u a`, `a <u 1` failing; with `out` (an edge from outside the
-    // loop, whose facts are in scope) also a constant other than 0, or `a`'s lower bound of 1.
     fn nonzero_on(self: &Self, pk: &Package, b: &Body, t: Inst, holds: bool, a: Value, out: bool) bool {
         if a == VNONE || (a & VFLAG) != 0 {
             return false;
@@ -17926,16 +16618,10 @@ extend Opt {
         }
         let (x, y, neg) = Opt::as_ult(b, t.a);
         let lt = holds != neg;
-        // `x <u a` holding makes `a` at least 1 for any `x` (a counter down to a lower one: `while i < j`).
         return x != VNONE && (lt && y == a || !lt && x == a && int_bits(b, y) == Option::<u64>::Some(1));
     }
 
-    // The value `y` from before loop `h` that each edge into it proves its argument for header parameter `q`
-    // (`p`) below (`edge_below`, or on a back edge the header's test `hc`), `y` from such a test; VNONE where
-    // there is none (a rotated loop's counter, or one that trails it: `i = j` after `j <u n`).
     fn edge_bound(self: &mut Self, pk: &Package, b: &Body, h: u32, q: u32, p: Value, hc: Value, tin: bool) Value {
-        // The header's test `hc` (VNONE: none that leaves the loop) as `x <u w` on the side into the loop
-        // (`tin`): every back edge is below that side.
         let (hx, hw, hn) = Opt::as_ult(b, hc);
         let hlt = hc != VNONE && hx != VNONE && tin != hn;
         let mut y = VNONE;
@@ -17956,8 +16642,6 @@ extend Opt {
                     if y == VNONE && hlt && hx == a && self.in_loop(h, pb) && self.outside(hw, h) {
                         y = hw;
                     }
-                    // A wrap-around select `select(x >=u w, 0, x)` / `select(x <u w, x, 0)` where `w != 0`
-                    // (e.g. open-addressed hash-table linear probing) keeps its result strictly below `w`.
                     if y == VNONE && self.in_loop(h, pb) && is_op(b, a, O_SELECT) {
                         let s = b.insts[a as usize];
                         let (sx, sw, sn) = Opt::as_ult(b, self.val(s.a));
@@ -17975,7 +16659,6 @@ extend Opt {
                             }
                         }
                     }
-                    // A parameter the facts keep below a value it is at most (`note_le`).
                     for key in [UP_KEY, UP2_KEY] {
                         if let Some(f) = self.ub.get(&(key | a as u64)) {
                             if y == VNONE && self.in_loop(h, pb) && self.below(a, *f) && self.outside(*f, h) {
@@ -17997,11 +16680,8 @@ extend Opt {
         return y;
     }
 
-    // Value `v`, or for a parameter of a block with one edge in, the argument that edge passes (a block
-    // the walk has not reached yet forwards it later: `forward_params`), at most THROUGH_MAX steps.
     const fn edge_value(self: &Self, b: &Body, v: Value) Value {
         let mut a = v;
-        // Each step crosses one edge.
         for _ in 0..THROUGH_MAX {
             if a == VNONE || (a & VPARAM) == 0 || (a & ~VPARAM) as usize >= self.pblock.len() {
                 return a;
@@ -18026,9 +16706,6 @@ extend Opt {
         return a;
     }
 
-    // Whether the edge of terminator `t` (a branch with distinct targets where `split`, its condition holding
-    // where `holds`) keeps `a <u y`: the condition is `a <u y`, or `x <u y` with `a` 0; or the facts in scope
-    // (the header's, which hold on its back edges too) give it.
     fn edge_below(self: &Self, pk: &Package, b: &Body, t: Inst, holds: bool, split: bool, a: Value, y: Value, out: bool) bool {
         if a == VNONE || (a & VFLAG) != 0 {
             return false;
@@ -18090,10 +16767,6 @@ extend Opt {
         return k.is_some() && (k.unwrap() & width_mask(b.type_of(a), pk.ptr_bytes)) == 0;
     }
 
-    // The value `w` from before loop `h` that each edge into it keeps its argument for header parameter `q`
-    // (`p`) at most: on a back edge its test `a <=u w` (or `a <u w`), or the argument is `p`; on an edge from
-    // outside the argument is 0, `w`, or a value the facts in scope keep at most `w`. VNONE when none (a
-    // rotated loop's `while i <= len - 128`).
     const fn edge_le(self: &mut Self, pk: &Package, b: &Body, h: u32, q: u32, p: Value) Value {
         let mut w = VNONE;
         for pass in 0..2u32 {
@@ -18106,8 +16779,6 @@ extend Opt {
                 let (c, holds) = self.edge_cond(b, pb, ed);
                 let (x, y, neg) = Opt::as_ult(b, c);
                 let lt = x != VNONE && holds != neg;
-                // The value the edge's test keeps `a` (or the argument it forwards) at most: `a <u y` holding, `x <u a`
-                // failing, or `a == p + 1` under `p <u y` holding (no wrap, so `p + 1 <=u y`).
                 let tw = if lt && (x == a || x == a0 || inl && x == p && (step_of(b, a, p) == 1 || step_of(b, a0, p) == 1)) {
                     y
                 } else if x != VNONE && !lt && (y == a || y == a0) {
@@ -18135,10 +16806,6 @@ extend Opt {
         return w;
     }
 
-    // The least unsigned value each edge into loop `h` passes for its header parameter `q` (`p`), with its
-    // `LB_KEY` entry: the edge's test `a >=u c` (or `c <u a`), or on an edge from outside a constant or the
-    // bound the facts in scope give it (`lbound`'s entry); `(0, 0)` when some edge gives none (a counter down
-    // by 2 while `i >= 2`).
     const fn edge_floor(self: &mut Self, pk: &Package, b: &Body, h: u32, q: u32, p: Value) (u64, u32) {
         let mut best: (u64, u32) = (u64::MAX, 0);
         let mut pe = PredEdges::new(self, h);
@@ -18182,9 +16849,6 @@ extend Opt {
         return ast::pick(best.0 == u64::MAX, (0u64, 0u32), best);
     }
 
-    // The condition that decides edge `ed` out of block `pb`, and whether it holds there: `pb`'s branch, or for
-    // a `pb` that only jumps, the branch of its one predecessor into it (a latch after the test). `(VNONE,
-    // false)` for none.
     const fn edge_cond(self: &Self, b: &Body, pb: u32, ed: u32) (Value, bool) {
         let tp = term(b, pb);
         if tp.op == O_BR && b.edge_target(tp.b) != b.edge_target(tp.c) {
@@ -18200,8 +16864,6 @@ extend Opt {
         return (tq.a, b.edge_target(tq.b) == pb);
     }
 
-    // The room above `p` (`room`) that condition `c`, where it `holds`, leaves: `p <u y` one more than `y`'s,
-    // `p <=u y` `y`'s; 0 for none.
     fn step_room(self: &Self, pk: &Package, b: &Body, c: Value, holds: bool, p: Value) u64 {
         let (x, y, neg) = Opt::as_ult(b, c);
         if x == VNONE || !is_int(b.type_of(p)) || b.type_of(p) == T_I128 {
@@ -18215,7 +16877,6 @@ extend Opt {
         return ast::pick(!lt && y == p, self.room(pk, b, x, ROOM_DEPTH), 0u64);
     }
 
-    // Whether a back edge of loop `h` passes `p - 1` as header parameter `q`.
     const fn steps_down_from(self: &Self, b: &Body, h: u32, q: u32, p: Value) bool {
         let mut pe = PredEdges::new(self, h);
         while pe.next(self, b, h) {
@@ -18226,8 +16887,6 @@ extend Opt {
         return false;
     }
 
-    // Whether back edge value `a` is at most header parameter `p` (`param_bounds`): `p`, a select of such
-    // values, or a midpoint of `lo` (VNONE: none) and `p`, `depth` selects deep.
     fn below_param(self: &Self, b: &Body, a: Value, p: Value, lo: Value, depth: u32) bool {
         if a == p {
             return true;
@@ -18242,7 +16901,6 @@ extend Opt {
         return lo != VNONE && midpoint(b, a, lo, p);
     }
 
-    // `val(v)` for a value the maps know; a value the walk added is its own.
     @always_inline
     const fn val_known(self: &Self, v: Value) Value {
         if likely((v & (VPARAM | VFLAG)) == 0) {
@@ -18264,11 +16922,6 @@ extend Opt {
         return self.val_slow(v);
     }
 
-    // The low bits of `v` known to be 0 (at most the width), `depth` operations deep: a constant's, a sum's or
-    // difference's fewest, a product's or shift's sum, an `and`'s most. Parameter `p` counts `assume`; any
-    // other parameter counts its own (`param_zeros`) while `depth` lasts.
-    // Its steps are proved by the lemmas at the end of the file: `lz_wrap`, `lz_add`, `lz_sub`, `lz_fewer`,
-    // `lz_mul`, `lz_and`.
     fn low_zeros(self: &Self, b: &Body, v: Value, p: Value, assume: u32, depth: u32) u32 {
         if v == p {
             return assume;
@@ -18311,7 +16964,6 @@ extend Opt {
         return 0;
     }
 
-    // The non-entry reachable block of parameter `a` when it has 1..=IMPLY_FAN predecessors, else NONE.
     const fn param_fan_block(self: &Self, a: Value) u32 {
         let k = if (a & ~VPARAM) as usize < self.pblock.len() {
             self.def_blk(a)
@@ -18325,9 +16977,6 @@ extend Opt {
         return ast::pick(np != 0 && np <= IMPLY_FAN, k, NONE);
     }
 
-    // The low bits of block parameter `a` known to be 0: the fewest of the values the edges into its block
-    // pass, by induction over the iterations (the values that pass `a` itself, its own count assumed, keep
-    // at least that count).
     fn param_zeros(self: &Self, b: &Body, a: Value, depth: u32) u32 {
         let k = self.param_fan_block(a);
         if k == NONE {
@@ -18353,13 +17002,6 @@ extend Opt {
         return s.min(type_bits(b.type_of(a), 8));
     }
 
-    // What float `v` (a scalar, or every lane of a vector) is known to hold, `depth` operations deep: FC_QUIET
-    // (no signaling NaN) or FC_NUMBER (no NaN). Parameter `p` counts `assume`; another parameter counts its
-    // own (`param_fclass`) while `depth` lasts. A constant by its bits; the result of an arithmetic operation
-    // or a conversion is quiet, and a sum with a zero is a number when the other operand is; a minimum or
-    // maximum (`SIMD_MIN`, `SIMD_MAX`) is a number when an operand is, and quiet when both are. C's
-    // (`VOP_NUM`) by the target's instruction (`Package.vminnum`): arm64's `fminnm` gives a quiet result,
-    // and a NaN for a signaling operand, so its number needs the other operand quiet.
     fn fclass(self: &Self, pk: &Package, b: &Body, v: Value, p: Value, assume: u8, depth: u32) u8 {
         if v == p {
             return assume;
@@ -18439,9 +17081,6 @@ extend Opt {
         return ast::pick(ca == FC_NUMBER || cb == FC_NUMBER, FC_NUMBER, both);
     }
 
-    // What float block parameter `a` is known to hold (`fclass`): the least of the values the edges into its
-    // block pass, by induction over the iterations (the values computed from `a` itself, its own class
-    // assumed, keep that class). Within another parameter's induction (`p`), under that one's assumption.
     fn param_fclass(self: &Self, pk: &Package, b: &Body, a: Value, p: Value, assume: u8, depth: u32) u8 {
         let k = self.param_fan_block(a);
         if k == NONE {
@@ -18471,10 +17110,6 @@ extend Opt {
         return s;
     }
 
-    // Float sum or float minimum or maximum `t` (instruction `i`) by what its operands hold (`fclass`). A
-    // sum with -0.0, or a minimum or maximum of a value and itself, quiets its operand: it is a quiet
-    // operand itself. A minimum or maximum with a number operand takes it first (`VOP_NUMBER`): a NaN of
-    // the other gives it in either order, and the target blends no lane for a NaN of its own.
     fn float_known(self: &mut Self, pk: &Package, b: &mut Body, i: u32, t: &mut Inst) bool {
         if t.op == O_FCMP && !is_vec(b.type_of(t.a)) && t.a == t.b {
             let finite = ((pk.fmath | b.fmath) & FM_FINITE) != 0;
@@ -18542,11 +17177,7 @@ extend Opt {
         return true;
     }
 
-    // The value of condition `c` the order facts in scope decide (`order_facts`), if any: `x <u y` itself,
-    // or `x <u a + 1` false where `a <u x` holds (`a + 1` does not wrap: an inclusive range's second test,
-    // `i + 1 <=u last` after `i <u last`).
-    // Its steps are proved by the lemmas at the end of the file: `lb_nonzero`, `rf_urem`, `up_urem`, `od_succ`,
-    // `od_diff_nonzero`, `od_succ_nonzero`, `od_chunk`, `od_less_k`, `od_row`, `od_offset`, `od_bounds`.
+    // Soundness of each algebraic rule is proved by the `od_*` / `ub_*` lemmas at the bottom of this file.
     fn order_decided(self: &Self, pk: &Package, b: &Body, c: Value) Option<u64> {
         if c == VNONE || (c & (VPARAM | VFLAG)) != 0 {
             return None;
@@ -18570,7 +17201,6 @@ extend Opt {
             }
         }
         if x == VNONE {
-            // `v == 0` fails, `v != 0` holds, for a `v` of at least 1 (`lbound`: `y | 1`, a divisor).
             let t = b.insts[c as usize];
             if (t.aux == C_EQ || t.aux == C_NE) && t.a != t.b {
                 if self.known_eq(t.a, t.b) {
@@ -18590,11 +17220,9 @@ extend Opt {
                 if lo.is_some() && lo.unwrap() != 0 {
                     return Some((t.aux == C_NE) as u64);
                 }
-                // `a - q == 0` fails where `q <u a` holds (`a[i..].len()` below `i <u len`).
                 if is_op(b, v, O_SUB) && self.below(b.insts[v as usize].b, b.insts[v as usize].a) {
                     return Some((t.aux == C_NE) as u64);
                 }
-                // `a + 1 == 0` fails where `a` is below some value (`a[..i + 1]` below `i <u len`).
                 if is_op(b, v, O_ADD) && int_bits(b, b.insts[v as usize].b) == Some(1u64) {
                     let a = b.insts[v as usize].a;
                     for key in [UP_KEY, UP2_KEY] {
@@ -18611,7 +17239,6 @@ extend Opt {
         if let Some(r) = self.rel.get(&rel_key(x, y)) {
             return Some((*r != 0 != neg) as u64);
         }
-        // `y <u x` holding makes `x <u y` fail.
         if self.below(y, x) {
             return Some(neg as u64);
         }
@@ -18633,8 +17260,6 @@ extend Opt {
         if b.type_of(x) == T_I128 {
             return None;
         }
-        // `n <u (k << s) + c` fails where `k <u n >> s` holds and `c <= 2^s`: `k << s` is at most `n - 2^s`, so
-        // the sum does not wrap and is at most `n` (a chunk `a[k * w..k * w + w]` of `a.len() / w` chunks).
         let ch = self.chunk_end(pk, b, y);
         if ch.0 != VNONE {
             let w = Inst { op: O_LSHR, ty: b.type_of(x), aux: 0, a: x, b: ch.1, c: VNONE };
@@ -18648,9 +17273,6 @@ extend Opt {
                 }
             }
         }
-        // A value at most `p` (`p - w` that does not wrap, `p >> c`, `p / c`, `p & m`) is below a `y` that `p` is
-        // below; `p - w` for a constant `w` of at least 1, below `p`, below a `y` that `p` is at most (`y` itself
-        // for `(y >> 1) - 1`).
         let (p, strict) = self.at_most_of(pk, b, x);
         if p != VNONE {
             let lt = switch self.rel.get(&rel_key(p, y)) {
@@ -18661,8 +17283,6 @@ extend Opt {
                 return Some((!neg) as u64);
             }
         }
-        // A value at most `y - k` (itself, or an `and` with it; `k` a constant of at least 1) with `y` at least
-        // `k` is below `y` (`h & (len - 1)` where `len != 0`).
         let mut sides: [Value; 3] = [x, VNONE, VNONE];
         if is_op(b, x, O_AND) {
             sides[1] = b.insts[x as usize].a;
@@ -18678,7 +17298,6 @@ extend Opt {
                 }
             }
         }
-        // `x <u (x + 1) >> 1` fails where `x + 1` does not wrap: half of `x + 1` rounded down is at most `x`.
         if is_op(b, y, O_LSHR) && int_bits(b, b.insts[y as usize].b) == Some(1u64) && is_op(
             b,
             b.insts[y as usize].a,
@@ -18693,7 +17312,6 @@ extend Opt {
                 return Some(neg as u64);
             }
         }
-        // `zext(a - 1) <u y` where `a` is at least 1 and `zext(a) <u y` holds (`x[j - 1]` after `x[j]`).
         if is_op(b, x, O_ZEXT) && is_op(b, b.insts[x as usize].a, O_SUB) {
             let d = b.insts[b.insts[x as usize].a as usize];
             let lo = self.lbound(pk, b, d.a, UB_DEPTH);
@@ -18706,7 +17324,6 @@ extend Opt {
                 }
             }
         }
-        // `zext(a) <u y` where `a <u trunc(y)` holds: a truncation is at most its operand (`i < len as u32`).
         if is_op(b, x, O_ZEXT) && (b.insts[x as usize].a & VFLAG) == 0 {
             let a = b.insts[x as usize].a;
             let tr = Inst { op: O_TRUNC, ty: b.type_of(a), aux: 0, a: y, b: VNONE, c: VNONE };
@@ -18716,7 +17333,6 @@ extend Opt {
                 }
             }
         }
-        // `x <u x - w` fails where `w <=u x` (`!(x <u w)` or `ubound(w) <= lbound(x)`): the difference does not wrap.
         if is_op(b, y, O_SUB) && b.insts[y as usize].a == x {
             let w = b.insts[y as usize].b;
             let le = switch self.rel.get(&rel_key(x, w)) {
@@ -18729,8 +17345,6 @@ extend Opt {
                 return Some(neg as u64);
             }
         }
-        // `(y - 1) - p <u y` where `p <u y` holds: `p` is at most `y - 1`, so neither difference wraps (the
-        // mirror `a[n - 1 - i]` of a counter below `n / 2`, which the facts carry to `n`: `upper_parts`).
         if is_op(b, x, O_SUB) && !is_vec(b.type_of(x)) {
             let d = b.insts[x as usize];
             if is_op(b, d.a, O_SUB) && b.insts[d.a as usize].a == y && int_bits(b, b.insts[d.a as usize].b) == Some(
@@ -18743,8 +17357,6 @@ extend Opt {
                 }
             }
         }
-        // `a - (a >> c)` (`c` at least 1) or `a - a / k` (`k` at least 2) is at least `a >> c` or `a / k`: a
-        // value below that part is below the rest (`split_at(len / 2)`: the right half is no shorter).
         if is_op(b, y, O_SUB) && !is_vec(b.type_of(y)) {
             let d = b.insts[y as usize];
             if half_of(b, d.b, d.a) {
@@ -18755,9 +17367,6 @@ extend Opt {
                 }
             }
         }
-        // `p + k <u y` where `p <u m`, `p` and `m` are multiples of `2^s` above `k`, and `m <=u y` (`y` itself,
-        // `y & mask`): `p` is at most `m - 2^s`, so the sum does not wrap and stays below `m` (a stride
-        // `a[i + 3]` of a loop `i += 4` while `i < len & -4`).
         if is_op(b, x, O_ADD) && !is_vec(b.type_of(x)) {
             let ad = b.insts[x as usize];
             let k = int_bits(b, ad.b);
@@ -18792,8 +17401,6 @@ extend Opt {
                 }
             }
         }
-        // A value at most the largest of its parts (`max_parts`: `abs_diff`, `saturating_sub`, `midpoint`) is
-        // below a `y` every part is below.
         let mut parts: [Value; 2] = [VNONE, VNONE];
         let np = max_parts(b, x, &mut parts);
         if np != 0 {
@@ -18808,7 +17415,6 @@ extend Opt {
                 return Some((!neg) as u64);
             }
         }
-        // A value `w` that `x` is at most (`note_le`) below `y`: `x` is too.
         for key in [UP_KEY, UP2_KEY] {
             if let Some(f) = self.ub.get(&(key | x as u64)) {
                 let (pw, sw) = self.at_most_of(pk, b, *f);
@@ -18817,8 +17423,6 @@ extend Opt {
                 }
             }
         }
-        // An extension of `a` where `a <u n` holds is below the same extension of `n`, so below a `y` that one
-        // is at most: both extensions keep the unsigned order.
         if is_op(b, x, O_ZEXT) || is_op(b, x, O_SEXT) {
             let e = b.insts[x as usize];
             for key in [UP_KEY, UP2_KEY] {
@@ -18839,8 +17443,6 @@ extend Opt {
                 }
             }
         }
-        // A midpoint `lo + ((hi - lo) >> c)` where `lo <u hi` holds is below `hi`, so below a `y` that `hi` is
-        // at most.
         if is_op(b, x, O_ADD) {
             let ad = b.insts[x as usize];
             for side in 0..2u32 {
@@ -18855,8 +17457,6 @@ extend Opt {
                 }
             }
         }
-        // `(l + h) >> k` where `l <u h` holds and the bounds keep `l + h` from wrapping is below `h`, so below a
-        // `y` that `h` is at most (a binary search's `(lo + hi) / 2`).
         let (l0, l1) = half_sum(b, x);
         if l0 != VNONE && b.type_of(x) != T_I128 {
             let m = width_mask(b.type_of(x), pk.ptr_bytes);
@@ -18867,8 +17467,6 @@ extend Opt {
                 return Some((!neg) as u64);
             }
         }
-        // A row's element `q * w + z <u y` where `z <u w`, `q <u h` and `w * h` wraps nowhere and is at most
-        // `y`: `q * w + z` is at most `(h - 1) * w + w - 1 = w * h - 1`, so neither wraps (`a[r * w + x]`).
         if (x & (VPARAM | VFLAG)) == 0 && as_plain(b.insts[x as usize]).op == O_ADD && (b.insts[x as usize].aux & OV_SIGNED) == 0 && !is_vec(
             b.insts[x as usize].ty,
         ) {
@@ -18893,9 +17491,6 @@ extend Opt {
                     }
                 }
             }
-            // A sum `a0 + b0 <u y` where `a0 <u u1`, `b0 <=u u2` (from `UP_KEY`/`UP2_KEY` or a constant bound
-            // in `ub`), and `u1 + u2` wraps nowhere and is at most `y` (`x[i + k]` under `i < n`, `k < 64`,
-            // `n + 64 <= x.len()`): `a0 + b0 <= (u1 - 1) + u2 < u1 + u2 <= y`.
             for side in 0..2u32 {
                 let (a0, b0) = ast::pick(side == 0, (ad.a, ad.b), (ad.b, ad.a));
                 let mut u2s: [Value; 3] = [VNONE, VNONE, VNONE];
@@ -18933,8 +17528,6 @@ extend Opt {
             }
         }
         let lo = self.lbound(pk, b, y, UB_DEPTH);
-        // `p + k <u y` where `p <u w - k` holds, `w - k` does not wrap (`k <=u w`) and `w <=u y`: nor does
-        // `p + k`. `w` is `y`, or a value `y` is at most that is at most `y` (an equal one, `note_le`).
         if is_op(b, x, O_ADD) {
             let ad = b.insts[x as usize];
             let k = int_bits(b, ad.b);
@@ -18968,8 +17561,6 @@ extend Opt {
                 }
             }
         }
-        // Bounds that keep every value of `x` below every value of `y`, or none below; `w % y` is below a `y`
-        // of at least 1.
         if lo.is_some() && lo.unwrap() != 0 {
             let hi = self.ubound(pk, b, x, UB_DEPTH);
             if hi.is_some() && hi.unwrap() < lo.unwrap() || is_op(b, x, O_UREM) && b.insts[x as usize].b == y {
@@ -18983,8 +17574,6 @@ extend Opt {
                 return Some(neg as u64);
             }
         }
-        // A signed minimum of two values at least 0 is at most each as an unsigned one: below a `y` one of them is
-        // below (`min(max(i, 0), len - 1)`).
         let (ma, mb) = extreme_arms(b, x, false);
         if ma != VNONE && self.srange(pk, b, ma, UB_DEPTH).unwrap_or((-1, 0)).0 >= 0 && self.srange(pk, b, mb, UB_DEPTH).unwrap_or(
             (-1, 0),
@@ -18995,7 +17584,6 @@ extend Opt {
                 }
             }
         }
-        // A select whose every value is below `y` (`v[if c { a } else if d { b } else { e }]` after three checks).
         if self.arms_below(pk, b, x, y, MIN_DEPTH) {
             return Some((!neg) as u64);
         }
@@ -19005,8 +17593,6 @@ extend Opt {
         };
     }
 
-    // Whether select `x` (selects of selects, `depth` deep) takes only values the order facts keep below `y`, or
-    // constants below `y`'s least value.
     fn arms_below(self: &Self, pk: &Package, b: &Body, x: Value, y: Value, depth: u32) bool {
         if depth == 0 || x == VNONE || (x & (VPARAM | VFLAG)) != 0 || !is_op(b, x, O_SELECT) || is_vec(b.type_of(x)) {
             return false;
@@ -19027,12 +17613,6 @@ extend Opt {
         return true;
     }
 
-    // Whether `x <u y` holds (true) or fails (false) by offsets that do not wrap (`offset_form`): `x` as
-    // `xa + dx` and `y` as `ya + dy`, each base at most a value of its own at an offset (`uppers`). `x <u y`
-    // holds where an upper value `u + d` of `xa` has `u` equal to `ya` (`d + dx < dy`), below it (`d + dx <= dy`)
-    // or at most it (`d + dx < dy`); it fails where an upper value of `ya` meets `xa` the same way (`y <= x`).
-    // None when neither (`s[i - 32..i]` under `i <= len`, `a[i + 32]` under `i <= len - 128`).
-    // Its steps are proved by the lemmas at the end of the file: `oo_below`, `oo_not_below`.
     fn offset_order(self: &Self, pk: &Package, b: &Body, x: Value, y: Value) Option<bool> {
         let ty = b.type_of(x);
         if ty < T_I8 || ty > T_I64 || ((x | y) & VFLAG) != 0 {
@@ -19048,7 +17628,6 @@ extend Opt {
             return None;
         }
         if !has_up || (self.ub_bloom & (bloom_bit(xa) | bloom_bit(ya))) == 0 {
-            // Neither side has `UP_KEY`/`UP2_KEY` facts: `ux = [(xa, 0)]`, `uy = [(ya, 0)]`.
             if dx < dy {
                 if xa == ya || self.below(xa, ya) || self.known_le(xa, ya) {
                     return Some(true);
@@ -19071,7 +17650,6 @@ extend Opt {
         }
         let mut ux: [(Value, i64); 3] = [(VNONE, 0); 3];
         let nx = self.uppers(pk, b, xa, &mut ux);
-        // Side 0: `x <= u + d + dx` against `ya + dy` (`x <u y` needs `x <= y - 1`).
         for q in 0..nx {
             let (u, d) = ux[q];
             let s: i128 = d as i128 + dx;
@@ -19087,7 +17665,6 @@ extend Opt {
         }
         let mut uy: [(Value, i64); 3] = [(VNONE, 0); 3];
         let ny = self.uppers(pk, b, ya, &mut uy);
-        // Side 1: `y <= u + d + dy` against `xa + dx` (`y <= x` needs `y <= x`).
         for q in 0..ny {
             let (u, d) = uy[q];
             let s: i128 = d as i128 + dy;
@@ -19104,10 +17681,6 @@ extend Opt {
         return None;
     }
 
-    // Integer `v` as `a + d` (`d` a constant within 2^62 either way) where the sum or difference does not wrap:
-    // `a - k` where `a` is at least `k` or the result at most the greatest value less `k`; `a + k` where `a`'s
-    // room (`room`) is at least `k` or the result at least `k`. `(v, 0)` else.
-    // Its steps are proved by the lemmas at the end of the file: `lb_add_as_sub`.
     @always_inline
     fn offset_form(self: &Self, pk: &Package, b: &Body, v: Value) (Value, i64) {
         if v == VNONE || (v & (VPARAM | VFLAG)) != 0 {
@@ -19138,7 +17711,6 @@ extend Opt {
         let m = width_mask(t.ty, pk.ptr_bytes);
         let mut k = kb.unwrap() & m;
         let mut down = sub;
-        // `a + k` for a `k` past half the type is `a - (2^w - k)`.
         if k > m >> 1 {
             k = m - k + 1;
             down = !down;
@@ -19157,9 +17729,6 @@ extend Opt {
         return ast::pick(exact, (t.a, ast::pick(down, -(k as i64), k as i64)), (v, 0i64));
     }
 
-    // The values `(u, d)` with `a <=u u + d` here, `u + d` not wrapping, into `out`: `(a, 0)`, and for each value
-    // `f` the facts keep `a` at most (`note_le`) its offset form (`offset_form`), less 1 where `a <u f`. Their
-    // count.
     fn uppers(self: &Self, pk: &Package, b: &Body, a: Value, out: &mut [(Value, i64); 3]) usize {
         out[0] = (a, 0);
         if a == VNONE || (a & VFLAG) != 0 || !self.ub_has(UP_KEY | UP2_KEY) || (self.ub_bloom & bloom_bit(a)) == 0 {
@@ -19184,12 +17753,6 @@ extend Opt {
         return n;
     }
 
-    // The least distance from integer `v` up to its type's greatest value here, `depth` steps deep (0 when none
-    // is known): its bound's (`ubound`); that of a value the facts keep `v` at most (`note_le`), one more where
-    // `v` is below it; `k` more than `a`'s for `v` a difference `a - k` that does not wrap; either operand's
-    // room for `a & b`; and the least room across non-self incoming edges for a block parameter (using flow
-    // facts only on values that strictly dominate that parameter's block).
-    // Its steps are proved by the lemmas at the end of the file: `am_sub`, `room_sub`.
     fn room(self: &Self, pk: &Package, b: &Body, v: Value, depth: u32) u64 {
         return self.room_in(pk, b, v, depth, NONE);
     }
@@ -19207,8 +17770,6 @@ extend Opt {
         if dk != NONE {
             let db = self.def_blk(v);
             if db != NONE && db != dk && self.dominates(db, dk) {
-                // `v` and all its transitive inputs strictly dominate `dk`, so current facts hold on every
-                // execution of `dk`.
                 dk = NONE;
             }
         }
@@ -19291,8 +17852,6 @@ extend Opt {
         return best;
     }
 
-    // The parameters of block `k`, whose one predecessor (its dominator, which the walk visited) has
-    // the one edge into it: replaced by that edge's arguments. Whether it has any that did.
     fn forward_params(self: &mut Self, b: &Body, k: u32) bool {
         let bk = b.blocks[k as usize];
         if bk.param_len == 0 {
@@ -19307,11 +17866,9 @@ extend Opt {
                 return true;
             }
         }
-        // The predecessor's branch folded to its other edge: the rebuild drops the block.
         return false;
     }
 
-    // The block that defines value `v` (NONE: none known).
     const fn def_blk(self: &Self, v: Value) u32 {
         if (v & VPARAM) != 0 {
             return self.pblock[(v & ~VPARAM) as usize];
@@ -19324,14 +17881,8 @@ extend Opt {
         };
     }
 
-    // The block parameters of a set that every edge into them passes either a member of the set or one value
-    // `v` (an iterator's flag that only a constant ever sets, carried through a loop and its joins): each is
-    // `v` (`prepl`), by induction over the edges taken, when `v` dominates their blocks (the redundant phi
-    // cycles of Braun et al., "Simple and Efficient Construction of Static Single Assignment Form"). The sets
-    // are the parameters the edges connect. Whether any is.
     fn param_cycles(self: &mut Self, b: &Body) bool {
         let np = b.params.len();
-        // The entry's parameters take the caller's values: with no other, none is replaced.
         if np == b.blocks[0].param_len as usize {
             return false;
         }
@@ -19341,7 +17892,6 @@ extend Opt {
         }
         fill(&mut self.pc_ext, np, VNONE);
         fill(&mut self.pc_bad, np, false);
-        // Two passes over the reached edges: the sets, then each set's other values.
         for pass in 0..2u32 {
             for k in 1..b.blocks.len() {
                 let kb = b.blocks[k];
@@ -19379,7 +17929,6 @@ extend Opt {
                 }
             }
         }
-        // The entry's parameters take the caller's values.
         let e0 = b.blocks[0];
         for q in e0.param_start..e0.param_start + e0.param_len as u32 {
             let r = set_of(&mut self.pc_uf, q) as usize;
@@ -19401,9 +17950,6 @@ extend Opt {
         return any;
     }
 
-    // Each parameter of block `k` that every edge in passes one value (`prepl`), the edges of its
-    // predecessors at the walk's start. A block a rewrite of this walk gave an edge from another block
-    // (`common_true`'s merged branch, JOIN_BAD) has an edge that list misses: none.
     fn same_args(self: &mut Self, b: &mut Body, k: u32) bool {
         if self.jdirty.len() != 0 && k as usize < self.jat.len() && self.jat[k as usize] == JOIN_BAD {
             return false;
@@ -19440,8 +17986,6 @@ extend Opt {
                     }
                 }
             }
-            // The value must dominate the block: the walk visits its definition first, so it is final. An
-            // edge a folded branch left as the only one may come from a block that does not.
             let d = if one && v != VNONE {
                 self.def_blk(v)
             } else {
@@ -19462,15 +18006,6 @@ extend Opt {
         return any;
     }
 
-    // ---- Jump threading ----
-
-    // Thread the edges of the graph (`follow`): through a block that holds only a jump (its parameters
-    // read by the jump alone; not one whose rare mark the edge's block has not), and through a block whose branch or switch the edge's constant arguments decide (a `&&`
-    // or `||` joins there, an `Option` a call returned is tested there: `through`); a jump into a block
-    // that only branches on one of its parameters becomes a branch on its argument. Neither kind of block
-    // heads a loop, and no edge moves into a loop header: an edge into a block that heads no loop comes
-    // from inside every loop around it, so the graph stays reducible and each loop keeps its preheader.
-    // Whether any edge moved.
     fn thread(self: &mut Self, pk: &Package, b: &mut Body) bool {
         if self.cl_thread == self.ep {
             return false;
@@ -19488,8 +18023,6 @@ extend Opt {
             }
         }
         self.tables(pk, b, K_DOM);
-        // Its rewrites move edges alone: keep any higher-level tables (`K_NEST`/`K_MEM`/`K_SLOTS`) intact
-        // when `thread` changes nothing; when it does move an edge, line `self.kept = K_GRAPH` drops them.
         self.tdirty.truncate(0);
         if nb <= 1 && (nb == 0 || self.pred_at[1] == self.pred_at[0]) {
             self.cl_thread = self.ep;
@@ -19514,12 +18047,6 @@ extend Opt {
                 }
             }
         }
-        // Per parameter and per instruction: how many instructions read it (up to 2; `readers` for an
-        // instruction), the last one for a parameter, and the nearest block that dominates every block
-        // outside its own that reads it (`preader`, `ireader`: NONE for none, MULTI for a reader no path
-        // reaches). An edge's argument is read in its terminator's block; one of the value's own block is
-        // read inside it (`through` checks the edge it threads along). The instructions' counts as
-        // `readers` makes them, in this walk over the operands when they are not those of the tables.
         let count = !self.counted;
         let count_or = count && (self.body_ops & OF_OR) != 0;
         if count {
@@ -19611,8 +18138,6 @@ extend Opt {
                 any = true;
             }
         }
-        // The branches every edge into their block decides alike, all on the graph before any edge
-        // moves (`settled` reads every edge into a block), then their jumps.
         self.settle.truncate(0);
         if (self.body_ops & (OF_BR | OF_SWITCH)) != 0 {
             for k in 0..nb {
@@ -19646,8 +18171,7 @@ extend Opt {
                 }
             }
         }
-        // Stage terminator and switch-edge rewrites across `0..nb` so `follow`/`entry_fact`/`diamond_side`
-        // never observe an edge moved to a block missing from `self.preds`.
+        // Stage rewrites across `0..nb` so `follow`/`entry_fact` never observe an edge missing from `self.preds`.
         self.tterm_i.truncate(0);
         self.tterm_v.truncate(0);
         self.settle.truncate(0);
@@ -19664,7 +18188,6 @@ extend Opt {
                     let j = b.edge_target(t.a);
                     let r = self.ret_folded(pk, b, k as u32, t.a);
                     if r.is_some() {
-                        // The jump returns what its target would.
                         let mut rt = term(b, j);
                         rt.a = r.unwrap();
                         self.tterm_i.push(i);
@@ -19747,9 +18270,6 @@ extend Opt {
             b.insts[self.tterm_i[x] as usize] = self.tterm_v[x];
         }
         if any {
-            // The edges moved, the blocks stand: the successors, the order and the predecessors again, the
-            // dominators to come; the operands of the terminators and of `param_cmp`'s rewrites again, the
-            // others' moved (`splice_ops`); its constants in no block.
             self.cfg(b);
             self.pred_lists(nb);
             for _ in self.blk_of.len()..b.insts.len() {
@@ -19771,10 +18291,6 @@ extend Opt {
         return any;
     }
 
-    // Parameter `p`, whose one use is a comparison with a constant in its own block (a three-way
-    // comparison's result tested against 0), when every edge into the block passes a constant for it, or
-    // a select of two constants the edge alone reads: each edge passes the comparison's result instead (a
-    // select of the results), and the comparison's uses read the parameter. Whether it did.
     fn param_cmp(self: &mut Self, pk: &Package, b: &mut Body, p: u32) bool {
         let j = self.pblock[p as usize];
         let u = self.puser[p as usize];
@@ -19792,8 +18308,6 @@ extend Opt {
             return false;
         }
         let q = p - jb.param_start;
-        // The first pass checks every edge, the second rewrites them, each once: terminators may share an
-        // edge (`done`). The predecessors come in block order, a block once per edge.
         let mut done = Vector::<u32>::new();
         for pass in 0..2u32 {
             let mut pe = PredEdges::new(self, j);
@@ -19829,7 +18343,6 @@ extend Opt {
             }
         }
         b.params[p as usize] = t.ty;
-        // The comparison reads the result as it now is (`ret_folded` evaluates it before the walk).
         let z = self.tconst(b, t.ty, 0);
         b.insts[u as usize] = Inst { op: O_ICMP, ty: t.ty, aux: C_NE, a: VPARAM | p, b: z, c: VNONE };
         self.tdirty.push(u);
@@ -19837,8 +18350,6 @@ extend Opt {
         return true;
     }
 
-    // An integer constant of type `ty` and bits `v` that `thread` makes: the walk's entry block starts with
-    // it (`extra`).
     fn tconst(self: &mut Self, b: &mut Body, ty: u8, v: u64) Value {
         let t = iconst(ty, v);
         for x in 0..self.textra.len() {
@@ -19856,12 +18367,6 @@ extend Opt {
         return i;
     }
 
-    // ---- Blocks that end the program ----
-
-    // Edge `e` of block `k`, into the first block that does what its target does when that target ends the
-    // program (a failure path: a call that does not return, a panic) and takes no value: the copies of one
-    // callee each bring such a block, and one serves them all (LLVM's tail merging of blocks without
-    // successors). The values the block reads from outside it must reach `k`.
     fn dead_rep(self: &mut Self, b: &mut Body, k: u32, e: u32) u32 {
         let x = b.edge_target(e);
         if b.edge_nargs(e) != 0 || !self.dead_end(b, x) {
@@ -19883,7 +18388,6 @@ extend Opt {
             return e;
         }
         if !self.dead_reaches(b, a, k) {
-            // The constants and addresses `a` reads move to the entry: they reach every block.
             self.dead_hoist(b, a);
             if !self.dead_reaches(b, a, k) {
                 return e;
@@ -19896,8 +18400,6 @@ extend Opt {
         return self.dedge[a as usize];
     }
 
-    // Whether block `x` of `b` ends the program and takes no value: at most TWIN_MAX instructions, the
-    // last `unreachable` or a panic.
     const fn dead_end(self: &Self, b: &Body, x: u32) bool {
         let bx = b.blocks[x as usize];
         if bx.param_len != 0 || bx.len > TWIN_MAX || self.rpo[x as usize] == NONE {
@@ -19907,9 +18409,6 @@ extend Opt {
         return op == O_UNREACHABLE || op == O_PANIC;
     }
 
-    // A hash of what `dead_twins` compares in block `x` of `b`: each instruction's operation but the
-    // constants' and addresses', a call's callee, a panic's message, and the constants and symbols its
-    // operands are. Never 0.
     fn dead_hash(self: &mut Self, b: &Body, x: u32) u64 {
         let bx = b.blocks[x as usize];
         let mut h: u64 = 0x51;
@@ -19938,9 +18437,6 @@ extend Opt {
         return h | 1;
     }
 
-    // Whether blocks `x` and `y` of `b`, each a `dead_end`, do the same: but for the constants and
-    // addresses they make, which their readers compare (`dead_val`), instruction by instruction the same
-    // operation on the same values, a call with the same callee and signature.
     fn dead_twins(self: &mut Self, b: &Body, x: u32, y: u32) bool {
         let bx = b.blocks[x as usize];
         let by = b.blocks[y as usize];
@@ -19991,10 +18487,6 @@ extend Opt {
         return true;
     }
 
-    // Whether value `v` in block `x` stands where value `w` in block `y` does (`dead_twins`): one value,
-    // two constants or symbol addresses of the same bits (wherever each is made), the addresses of two
-    // slots only their own block names, of one size and alignment (each slot of `x` with one slot of `y`),
-    // or the results of the instructions at the same place in each (`dxs`, `dys`).
     fn dead_val(self: &mut Self, b: &Body, x: u32, y: u32, v: Value, w: Value) bool {
         if v == VNONE || w == VNONE || ((v | w) & VPARAM) != 0 {
             return v == w;
@@ -20031,8 +18523,6 @@ extend Opt {
         return false;
     }
 
-    // Whether slot `sx`, which block `x` alone names, pairs with slot `sy`, which block `y` alone names
-    // (`dpair`: each with one partner).
     fn dead_slot_pair(self: &mut Self, b: &Body, x: u32, y: u32, sx: u32, sy: u32) bool {
         if !self.dslots_ok {
             self.dead_slots(b);
@@ -20053,8 +18543,6 @@ extend Opt {
         return true;
     }
 
-    // Per slot of `b`, the one reached block whose instructions or edges name its address or an address
-    // made from it (`dslot`).
     fn dead_slots(self: &mut Self, b: &Body) {
         fill(&mut self.dslot, b.slots.len(), NONE);
         for k in 0..b.blocks.len() {
@@ -20084,8 +18572,6 @@ extend Opt {
         self.dslots_ok = true;
     }
 
-    // The constants and the symbol and slot addresses block `a` of `b` reads from blocks other than the
-    // entry: each a copy in the entry (`dead_entry`), so `a` may take an edge from any block.
     fn dead_hoist(self: &mut Self, b: &mut Body, a: u32) {
         let ba = b.blocks[a as usize];
         for j in 0..ba.len {
@@ -20124,8 +18610,6 @@ extend Opt {
         }
     }
 
-    // Value `v` of `b`, or the entry's copy of it when it is a constant or a symbol's or slot's address
-    // that a block other than the entry defines.
     fn dead_entry(self: &mut Self, b: &mut Body, v: Value) Value {
         if v == VNONE || (v & (VPARAM | VFLAG)) != 0 {
             return v;
@@ -20142,7 +18626,6 @@ extend Opt {
         if have != NONE {
             return have;
         }
-        // In no block, for the walk's `extra` (`textra`), as `tconst`'s.
         let i = b.insts.len() as u32;
         b.insts.push(t);
         b.locs.push(0);
@@ -20154,8 +18637,6 @@ extend Opt {
         return i;
     }
 
-    // Whether every value block `a` of `b` reads from outside it is defined in a block that dominates
-    // block `k`: an edge from `k` may then enter `a`.
     fn dead_reaches(self: &mut Self, b: &Body, a: u32, k: u32) bool {
         let ba = b.blocks[a as usize];
         for j in 0..ba.len {
@@ -20174,17 +18655,12 @@ extend Opt {
         return true;
     }
 
-    // Edge `e0` of block `k`'s terminator, threaded (`thread`): the edge it becomes. Along it, value `cond`
-    // (VNONE: none) is `holds`: the condition of `k`'s branch.
     fn follow(self: &mut Self, pk: &Package, b: &mut Body, k: u32, e0: u32, cond: Value, holds: u64) u32 {
         let mut e = e0;
-        // Each step passes a block of one instruction that heads no loop: at most the block count.
         for _ in 0..b.blocks.len() {
             let j = b.edge_target(e);
             let jb = b.blocks[j as usize];
             let jt = term(b, j);
-            // Not through a block with a rare mark `k` has not: the mark is that edge's (a hinted branch's
-            // rare side that only jumps on).
             if j != k && j != 0 && jb.len == 1 && jt.op == O_JMP && (jb.flags & ~b.blocks[k as usize].flags & BLOCK_RARE) == 0 && !self.hdr[j as usize] && !self.hdr[b.edge_target(
                 jt.a,
             ) as usize] && self.read_here(jb) {
@@ -20204,7 +18680,6 @@ extend Opt {
         return e;
     }
 
-    // Whether only block `jb`'s own instructions read its parameters.
     const fn read_here(self: &Self, jb: Block) bool {
         for q in jb.param_start..jb.param_start + jb.param_len as u32 {
             if self.preader[q as usize] != NONE {
@@ -20214,11 +18689,6 @@ extend Opt {
         return true;
     }
 
-    // The edge of block `j`'s terminator that edge `e` into `j` (of block `k`'s terminator, along which value
-    // `cond` is `holds`) takes for sure: `j` heads no loop, nor does any block it enters, it holds at most
-    // THREAD_BLOCK_MAX pure instructions, and `e`'s arguments decide its branch or switch (`decide`). The
-    // edge leaves `j` behind, so a block that reads `j`'s parameters or instructions must be one only `j`
-    // enters, through another of its edges (an `Option`'s payload read where it is `Some`). NONE when not.
     fn through(self: &Self, pk: &Package, b: &Body, k: u32, e: u32, cond: Value, holds: u64) u32 {
         let j = b.edge_target(e);
         let jb = b.blocks[j as usize];
@@ -20232,9 +18702,6 @@ extend Opt {
                 return NONE;
             }
         }
-        // A branch whose one side enters `j` and whose other side is a small block of pure instructions that
-        // jumps to `j` too is a diamond the walk makes selects of (`diamond`: `a || b` of comparisons, an
-        // `or`): threading either side (from the branch, or from the small block) would leave none.
         if self.diamond_side(pk, b, k, e, j) {
             return NONE;
         }
@@ -20251,7 +18718,6 @@ extend Opt {
                 return NONE;
             }
         }
-        // The new edge passes `s`'s arguments, `j`'s parameters replaced: none may be `j`'s instruction.
         for q in 0..b.edge_nargs(s) {
             let a = b.edge_arg(s, q);
             if (a & VPARAM) == 0 && a != VNONE && self.made_in(a & ~VFLAG, j) {
@@ -20266,11 +18732,6 @@ extend Opt {
         return s;
     }
 
-    // What the return ending block `j` gives along jump `e` of block `k` into `j`, as a value `k` has: `j`
-    // heads no loop and holds at most THREAD_BLOCK_MAX pure instructions, and each one the return reads,
-    // `j`'s parameters the edge's arguments, simplifies (`simplify`, on scratch instructions after the
-    // body's) to a value `k` has or to a constant a block that dominates `k` holds (an `Option` built on
-    // each side of a join and taken apart after it). None when not.
     fn ret_folded(self: &Self, pk: &Package, b: &mut Body, k: u32, e: u32) Option<Value> {
         let j = b.edge_target(e);
         let jb = b.blocks[j as usize];
@@ -20279,7 +18740,6 @@ extend Opt {
             return None;
         }
         let base = b.insts.len() as u32;
-        // Per instruction of `j`: its value along the edge, VNONE when it does not simplify.
         let mut sub: [Value; THREAD_BLOCK_MAX as usize] = [VNONE; THREAD_BLOCK_MAX as usize];
         let mut ok = true;
         for i in jb.start..jb.start + jb.len - 1 {
@@ -20327,7 +18787,6 @@ extend Opt {
         let (mut w, kw) = thru_val(b, jb, e, &sub, jt.a);
         ok = ok && kw;
         if ok && w != VNONE && (w & (VPARAM | VFLAG)) == 0 && w >= base {
-            // A constant: one a block that dominates `k` holds.
             let c = b.insts[w as usize];
             w = VNONE;
             for d in [k, 0u32] {
@@ -20351,9 +18810,6 @@ extend Opt {
         };
     }
 
-    // Whether edge `e` of block `k` into `j` is a side of a diamond the walk makes selects of (`diamond`):
-    // `k` branches into `j` and into a small block of pure, speculable instructions (`arm`) that jumps to
-    // `j`, or `k` is that block.
     const fn diamond_side(self: &Self, pk: &Package, b: &Body, k: u32, e: u32, j: u32) bool {
         let kt = term(b, k);
         let (p, other) = if kt.op == O_BR && (kt.b == e || kt.c == e) {
@@ -20388,8 +18844,6 @@ extend Opt {
         return n <= SPEC_MAX && self.selectable(b, direct, oe, false, false);
     }
 
-    // The edge of block `j`'s branch or switch that every edge into `j` decides alike (`decide`): `j` is
-    // not the entry, heads no loop and has at most IMPLY_FAN edges into it; NONE when not.
     fn settled(self: &Self, pk: &Package, b: &Body, j: u32) u32 {
         let jt = term(b, j);
         let n = self.pred_at[j as usize + 1] - self.pred_at[j as usize];
@@ -20411,8 +18865,6 @@ extend Opt {
         return decided(b, jt, r.unwrap());
     }
 
-    // Reader `r` (`preader`, `ireader`) after block `k` reads the value too: the nearest block that
-    // dominates both (Cooper, Harvey and Kennedy's intersection on the reverse postorder).
     fn reader(self: &Self, r: u32, k: u32) u32 {
         if r == MULTI || self.rpo[k as usize] == NONE {
             return MULTI;
@@ -20420,7 +18872,6 @@ extend Opt {
         if r == NONE || r == k {
             return k;
         }
-        // The usual case: one dominates the other (the tables of `thread`'s K_DOM).
         if self.dominates(r, k) {
             return r;
         }
@@ -20429,7 +18880,6 @@ extend Opt {
         }
         let mut x = r;
         let mut y = k;
-        // Each step moves one of the two up the dominator tree: at most twice the block count.
         for _ in 0..2 * self.rpo.len() {
             if x == y {
                 return x;
@@ -20444,9 +18894,6 @@ extend Opt {
         return MULTI;
     }
 
-    // Whether reader `x` (`preader`, `ireader`: the block that dominates every block that reads a value of
-    // block `j`) stays out of the paths an edge threaded along `j`'s edge `s` takes: none, or a block that
-    // a block only `j` enters, through another edge, dominates.
     const fn apart(self: &Self, b: &Body, j: u32, s: u32, x: u32) bool {
         if x == NONE {
             return true;
@@ -20454,7 +18901,6 @@ extend Opt {
         if x == MULTI {
             return false;
         }
-        // Up the dominator tree to `j`'s child: at most the block count.
         let mut y = x;
         for _ in 0..b.blocks.len() {
             if y == j || y == 0 || self.idom[y as usize] == j {
@@ -20465,8 +18911,6 @@ extend Opt {
         return y != j && self.idom[y as usize] == j && !self.dominates(y, b.edge_target(s)) && self.pred_at[y as usize + 1] - self.pred_at[y as usize] == 1;
     }
 
-    // Value `v` of block `j` as it reaches `j` along edge `e`: a parameter of `j` is the edge's argument, a
-    // value of another block itself; VNONE for an instruction of `j` other than a pointer-width cast.
     const fn along(self: &Self, b: &Body, j: u32, e: u32, v: Value, ptr: u32) Value {
         let mut x = v;
         for _ in 0..4 {
@@ -20494,14 +18938,10 @@ extend Opt {
         return VNONE;
     }
 
-    // Whether instruction `i` is one of block `j`'s; a constant `thread` made (`tconst`) is no block's.
     const fn made_in(self: &Self, i: u32, j: u32) bool {
         return i as usize < self.blk_of.len() && self.blk_of[i as usize] == j;
     }
 
-    // Resolve `v` along edge `e` into block `j`, also unwrapping a single `O_ZEXT` / `O_SEXT`
-    // defined in `j` so variable-vs-variable comparisons like `zext(param) < n` match dominating
-    // `zext(arg) < n` branches.
     const fn along_ext(self: &Self, b: &Body, j: u32, e: u32, v: Value, ptr: u32) (Value, u8, u8) {
         let a = self.along(b, j, e, v, ptr);
         if a != VNONE {
@@ -20519,7 +18959,6 @@ extend Opt {
         return (VNONE, 0u8, T_NONE);
     }
 
-    // Whether value `u` equals `(val, ext_op, ext_ty)` produced by `along_ext`.
     const fn match_ext(b: &Body, u: Value, val: Value, ext_op: u8, ext_ty: u8) bool {
         if ext_op == 0 {
             return u == val;
@@ -20527,8 +18966,6 @@ extend Opt {
         return (u & (VPARAM | VFLAG)) == 0 && u != VNONE && b.insts[u as usize].op == ext_op && b.insts[u as usize].ty == ext_ty && b.insts[u as usize].a == val;
     }
 
-    // Whether the branch leaving `k0` along `e0` or a single-predecessor dominating branch implies
-    // variable-vs-variable comparison `t` (`O_ICMP`) in block `j`: returns 0 (false), 1 (true), or 2 (unknown).
     const fn implied_icmp(self: &Self, b: &Body, k0: u32, j: u32, e0: u32, t: Inst, ptr: u32, depth: u32) u8 {
         if t.aux > C_UGE {
             return 2;
@@ -20601,10 +19038,6 @@ extend Opt {
         return 2;
     }
 
-    // Whether value `a` equals constant `c` where edge `e` of block `k`'s terminator leaves, as the
-    // branches before it settle: `k`'s branch on an equality of `a` with a constant (or on an `and` of
-    // conditions that holds along the edge, an `or` that does not: `cond_fact`), else what holds where
-    // `k` starts (`entry_fact`); None when they do not.
     fn implied(self: &Self, pk: &Package, b: &Body, k: u32, e: u32, a: Value, c: u64, depth: u32) Option<bool> {
         let m = width_mask(b.type_of(a), pk.ptr_bytes);
         let ka = int_bits(b, a);
@@ -20621,9 +19054,6 @@ extend Opt {
         return self.entry_fact(pk, b, k, a, c, depth);
     }
 
-    // Null test `i` (block `k`) of an element address of a slice parameter (`slice_of`), `p == 0` or
-    // `p != 0`, where the branches before `k` make the slice not empty (`len_set_at`): the constant.
-    // Whether it did.
     fn null_test(self: &Self, pk: &Package, b: &mut Body, k: u32, i: u32) bool {
         let t = b.insts[i as usize];
         if t.aux != C_EQ && t.aux != C_NE || int_bits(b, t.b) != Some(0u64) {
@@ -20637,10 +19067,6 @@ extend Opt {
         return true;
     }
 
-    // Select `i` (block `k`) of a loop's carried value `a` (a parameter of a loop header) and `a op d` (an
-    // `add`, `or`, `xor`, or `sub` of `d` from `a`): `a op select(c, d, 0)` (arms
-    // swapped when `a` is the first), the step a reduction the vectorizer widens (a conditional count,
-    // `a + zext(c)`). Whether it did.
     fn select_step(self: &mut Self, b: &mut Body, k: u32, i: u32) bool {
         let t = b.insts[i as usize];
         for side in 0..2u32 {
@@ -20686,9 +19112,6 @@ extend Opt {
         return false;
     }
 
-    // Select `i` of block `k` between two loads of its block alike (type, offset, flags; not volatile, no
-    // bound) that only it reads, with no write from the first to it: one load of the selected address
-    // (both ran, so the one left reads nothing new). Whether it did.
     fn select_loads(self: &mut Self, pk: &Package, b: &mut Body, k: u32, i: u32) bool {
         let t = b.insts[i as usize];
         if !is_op(b, t.b, O_LOAD) || !is_op(b, t.c, O_LOAD) || t.b == t.c || !self.made_in(t.b, k) || !self.made_in(
@@ -20704,8 +19127,6 @@ extend Opt {
         ) && t.ty != T_PTR && t.ty != T_F32 && t.ty != T_F64 {
             return false;
         }
-        // Keep stack-slot loads apart: folding `select(c, load(&a), load(&b))` into `load(select(c, &a, &b))`
-        // escapes both slots and blocks scalar promotion (`lir::promote`).
         if slot_of(b, x.a) != NONE || slot_of(b, y.a) != NONE {
             return false;
         }
@@ -20715,8 +19136,6 @@ extend Opt {
                 return false;
             }
         }
-        // Only the select reads them (`readers`, the loads the walk made after the tables by a body scan):
-        // else both loads stay with the one added.
         self.readers(b);
         let n0 = self.ops_at.len() as u32 - 1;
         for v in [t.b, t.c] {
@@ -20733,10 +19152,6 @@ extend Opt {
         return true;
     }
 
-    // Load `i` of block `k` from `select(c, p1, p2)` where both `p1` and `p2` are known in-bounds private
-    // local stack slot addresses (directly or via constant `ptradd`): split into `select(c, load(p1), load(p2))`
-    // at `i`'s exact program point (so any writes before `i` have already run) when `select` is only used by
-    // eligible loads and neither slot leaks externally, allowing `lir::promote` to promote both slots.
     @always_inline
     fn load_select_slot(self: &mut Self, pk: &Package, b: &mut Body, k: u32, i: u32) bool {
         if !is_op(b, b.insts[i as usize].a, O_SELECT) {
@@ -20792,8 +19207,6 @@ extend Opt {
         return true;
     }
 
-    // Whether `s1` and `s2` have no external leaking escape (only local memory ops, selects, or jump edges)
-    // and `sel_i` is read solely by at most 4 eligible in-bounds non-volatile scalar loads.
     fn select_slot_loads_only(
         self: &mut Self,
         pk: &Package,
@@ -20873,7 +19286,6 @@ extend Opt {
                     let e = self.edges[ei];
                     let tb = b.blocks[b.edge_target(e) as usize];
                     for m in 0..b.edge_nargs(e) {
-                        // Skip edge arguments whose target block parameter was already replaced (`diamond`).
                         if (tb.param_start + m) as usize < self.prepl.len() && self.prepl[(tb.param_start + m) as usize] != VNONE {
                             continue;
                         }
@@ -20888,13 +19300,6 @@ extend Opt {
         return nloads != 0;
     }
 
-    // Select or `add`, `sub`, `or`, `xor` `i` of block `k` (in no loop) whose operands are
-    // truncations from one wider integer type, or constants, at least one a truncation: the truncation of
-    // that operation on the wide values (a constant sign-extended), whose result dies there, where a
-    // truncation of a value that stays live takes a copy. Outside loops, so a vector loop keeps its narrow
-    // lanes; a select of 32 bits or more, as wasm masks a narrower truncation the narrow select needs not.
-    // `and` stays narrow so bit-test folds (`FOLD_TST`/`tbz`/`tbnz`) and zero-extending masks stay intact.
-    // Whether it did.
     fn wide_trunc(self: &mut Self, b: &mut Body, k: u32, i: u32) bool {
         let t = b.insts[i as usize];
         let sel = t.op == O_SELECT;
@@ -20953,10 +19358,6 @@ extend Opt {
         return true;
     }
 
-    // The parameters of loop header `k` (at most SAME_MAX) that equal an earlier one of its own: each edge
-    // into `k` passes the two one value, or the same operation of each with one other operand (`i + 1` and
-    // `j + 1`, two counters a `zip` steps together), so by induction they are equal; the later one is the
-    // earlier (`prepl`). Whether any is.
     const fn same_params(self: &mut Self, b: &Body, k: u32) bool {
         let kb = b.blocks[k as usize];
         let np = kb.param_len as u32;
@@ -20989,12 +19390,6 @@ extend Opt {
         return any;
     }
 
-    // The parameters of loop header `k` (at most SAME_MAX) that are an earlier one of its own plus a
-    // constant: the edges from outside the loop pass two constants `d` apart, each other edge the sum (or
-    // difference) of each with one other operand (`j += 1` on both sides of a branch beside `i += 1`), so
-    // by induction the later one is the earlier plus `d` at every iteration, modulo its bits. The later one
-    // is that sum, made at the header's start (`prepl`; LLVM's IndVarSimplify rewrites such inductions
-    // through the canonical one). Whether any is.
     fn offset_params(self: &mut Self, b: &mut Body, k: u32) bool {
         let kb = b.blocks[k as usize];
         let np = kb.param_len as u32;
@@ -21027,12 +19422,6 @@ extend Opt {
         return any;
     }
 
-    // The pointer parameters of block `k` (at most SAME_MAX parameters) that are one address of a
-    // pointer-wide integer parameter of its own: every edge into `k` passes the pointer `base + x * s + c`
-    // for the integer `x` it passes (a rotated loop, whose header made the address of its counter for the
-    // body: the edge from before the loop passes the base beside 0, the back edge the address of the
-    // stepped counter). The pointer is that address, made at the block's start (`prepl`), so the loop
-    // carries the counter alone and its accesses index it. Whether any is.
     fn address_params(self: &mut Self, pk: &Package, b: &mut Body, k: u32) bool {
         let kb = b.blocks[k as usize];
         let np = kb.param_len as u32;
@@ -21067,11 +19456,6 @@ extend Opt {
         return any;
     }
 
-    // `address_params` of block `k`'s parameters `p` (the integer) and `q` (the pointer): the base, scale
-    // and byte offset of the address every edge passes as `q` for what it passes as `p`; a base of VNONE
-    // when the edges pass no one such address. The first edge whose pointer has an index that is no
-    // constant gives the three; then every edge agrees. An index that is the integer plus or minus a
-    // constant moves that constant, scaled, into the offset (modulo the pointer's width, as the address).
     const fn args_address(self: &mut Self, b: &Body, k: u32, p: u32, q: u32) (Value, u32, i32) {
         let none = (VNONE, 0u32, 0i32);
         let mut base = VNONE;
@@ -21085,7 +19469,6 @@ extend Opt {
                 if a == VNONE || c == VNONE || (a & VFLAG) != 0 || (c & VFLAG) != 0 {
                     return none;
                 }
-                // The pointer as base, index, scale and offset; a constant index joins the offset.
                 let mut cb = c;
                 let mut cx = VNONE;
                 let mut cs: u32 = 0;
@@ -21097,7 +19480,6 @@ extend Opt {
                     if t.b != VNONE {
                         cx = self.val(t.b);
                         cs = scale_of(t);
-                        // An index as wide as the integer: a narrower one is no sum with it.
                         if type_bits(b.type_of(cx), 8) != type_bits(b.type_of(a), 8) {
                             return none;
                         }
@@ -21107,7 +19489,6 @@ extend Opt {
                         }
                     }
                 }
-                // The integer as that index plus a constant.
                 let mut d: i128 = 0;
                 let mut ax = a;
                 if cx != VNONE && a != cx && (a & VPARAM) == 0 {
@@ -21132,7 +19513,6 @@ extend Opt {
                     return none;
                 }
                 if cx == VNONE {
-                    // No index: the integer is a constant, whose address this is.
                     let ka = int_bits(b, a);
                     if ka.is_none() || off + sign_extend(ka.unwrap(), type_bits(b.type_of(a), 8)) as i128 * scale != co {
                         return none;
@@ -21148,8 +19528,6 @@ extend Opt {
         return (base, scale, off as i32);
     }
 
-    // `offset_params` of block `k`'s parameters `p` and `q` (values `vp`, `vq`, of type `ty`): the
-    // constant `q - p` modulo the bits of `ty`, 0 when they are not that apart (or equal).
     const fn args_apart(self: &mut Self, b: &Body, k: u32, p: u32, q: u32, vp: Value, vq: Value, ty: u8) u64 {
         let m = mask_of(type_bits(ty, 8));
         let mut d: u64 = 0;
@@ -21170,8 +19548,6 @@ extend Opt {
                 seen = true;
                 continue;
             }
-            // Directly offset arguments on this edge (`c = a + dd` or `a = c - dd`), including when `a`
-            // is itself a header parameter (e.g. a rotated `(i, i + K)` pair passing `(vq, vq + K)`).
             let mut direct_d = Option::<u64>::None;
             if (c & (VPARAM | VFLAG)) == 0 && c != VNONE {
                 let tc = b.insts[c as usize];
@@ -21232,8 +19608,6 @@ extend Opt {
         return ast::pick(seen && !(non_const && used_steps), d, 0u64);
     }
 
-    // Value `v`, or, when `v` is a parameter of a block every edge into which passes it one value (a join
-    // of two sides that both step an induction), that value.
     const fn one_arg(self: &Self, b: &Body, v: Value) Value {
         if v == VNONE || (v & VPARAM) == 0 || (v & VFLAG) != 0 {
             return v;
@@ -21242,7 +19616,6 @@ extend Opt {
         let jb = b.blocks[j as usize];
         let q = (v & ~VPARAM) - jb.param_start;
         let mut w = VNONE;
-        // Jumps and branches into the block (a switch: `v`).
         for x in self.pred_at[j as usize]..self.pred_at[j as usize + 1] {
             let t = term(b, self.preds[x as usize]);
             let es: [u32; 2] = if t.op == O_JMP {
@@ -21266,8 +19639,6 @@ extend Opt {
         return ast::pick(w == VNONE, v, w);
     }
 
-    // Whether every edge into block `k` passes as its parameters `p` and `q` (values `vp`, `vq`) one value,
-    // or the same operation of `vp` and of `vq` with one other operand.
     const fn args_agree(self: &Self, b: &Body, k: u32, p: u32, q: u32, vp: Value, vq: Value) bool {
         let mut pe = PredEdges::new(self, k);
         while pe.next(self, b, k) {
@@ -21292,10 +19663,6 @@ extend Opt {
         return true;
     }
 
-    // Branch `i` of `b`: each edge argument that is a select on the branch's condition, or on the opposite
-    // comparison, takes the side the edge implies (`select(c, x, y)` passed where `c` holds is `x`); the
-    // branch's comparison itself is 1 along the true edge and 0 along the other (when they differ). An edge
-    // it changes becomes the branch's own first: terminators may share one. Whether any did.
     fn edge_selects(self: &mut Self, b: &mut Body, i: u32) bool {
         let t = b.insts[i as usize];
         if b.edge_nargs(t.b) == 0 && b.edge_nargs(t.c) == 0 {
@@ -21305,7 +19672,6 @@ extend Opt {
         let mut any = false;
         for q in 0..2u32 {
             let mut e = ast::pick(q == 0, t.b, t.c);
-            // Where the edge runs, the condition holds (the true edge) or fails.
             let holds = q == 0;
             let mut own = false;
             for k in 0..b.edge_nargs(e) {
@@ -21340,9 +19706,6 @@ extend Opt {
         return any;
     }
 
-    // Whether condition `c` holds (1) or fails (2) where block `k` starts, or neither is known (0): `k` has
-    // one predecessor, whose branch on `c` or on the opposite comparison enters `k` by one side alone, or
-    // which `depth` such steps back does.
     fn cond_at(self: &Self, b: &Body, k: u32, c: Value, depth: u32) u8 {
         if depth == 0 || self.rpo[k as usize] == NONE || self.pred_at[k as usize + 1] - self.pred_at[k as usize] != 1 {
             return 0;
@@ -21361,9 +19724,6 @@ extend Opt {
         return self.cond_at(b, src, c, depth - 1);
     }
 
-    // Whether the length of slice parameter `s` is not 0 where block `k` starts: each edge into `k` (at most
-    // IMPLY_FAN) is a branch on a comparison that implies it there (`len_set`), or leaves a block where it
-    // holds, `depth` blocks back.
     fn len_set_at(self: &Self, pk: &Package, b: &Body, k: u32, s: Value, depth: u32) bool {
         if depth == 0 || self.rpo[k as usize] == NONE {
             return false;
@@ -21399,9 +19759,6 @@ extend Opt {
         return true;
     }
 
-    // Value `v` read in block `k`: when it is a select of another block whose condition the branches into
-    // `k` decide (`cond`, `order_decided`, or an equality with a constant `entry_fact` settles), the arm it
-    // takes there (the pointer of an `Option` of a reference that a `None` test left).
     @always_inline
     fn select_arm(self: &Self, pk: &Package, b: &Body, k: u32, v: Value) Value {
         if v == VNONE || (v & (VPARAM | VFLAG)) != 0 || v as usize >= self.blk_of.len() || self.blk_of[v as usize] == k || b.insts[v as usize].op != O_SELECT {
@@ -21436,9 +19793,6 @@ extend Opt {
         };
     }
 
-    // Whether value `a` (no instruction of block `k`) equals constant `c` where `k` starts: for a parameter
-    // of `k`, its argument on every edge into `k` (at most IMPLY_FAN of them, `implied`), else along the
-    // one edge into `k`, `depth` blocks back; None when the branches do not settle it.
     fn entry_fact(self: &Self, pk: &Package, b: &Body, k: u32, a: Value, c: u64, depth: u32) Option<bool> {
         if depth == 0 || self.rpo[k as usize] == NONE {
             return None;
@@ -21482,10 +19836,6 @@ extend Opt {
         return self.implied(pk, b, src, only, a, c, depth - 1);
     }
 
-    // The value `v` of block `j` (its parameter, an instruction of it, or a value of a block that dominates
-    // it) takes along edge `e` (of block `k`'s terminator) into `j`, when the edge's constant arguments,
-    // `cond` being `holds` and the branches before the edge (`implied`) decide it, through at most `depth`
-    // instructions; None when not.
     fn decide(
         self: &Self,
         pk: &Package,
@@ -21593,7 +19943,6 @@ extend Opt {
         if ri != 2 {
             return Some(ri);
         }
-        // An equality with a constant the branches before the edge settle, or a non-null pointer against 0.
         if t.aux == C_EQ || t.aux == C_NE {
             let y = self.decide_step(pk, b, cx, t.b, depth - 1);
             let mut a = a0;
@@ -21627,7 +19976,6 @@ extend Opt {
 
     @noinline
     fn decide_inst(self: &Self, pk: &Package, b: &Body, cx: &DecideCtx, v: Value, depth: u32) Option<u64> {
-        // A comparison `param_cmp` moved into the edges is its parameter now.
         if unlikely(self.trepl.len() != 0) {
             for x in 0..self.trepl.len() {
                 if (self.trepl[x] >> 32) as u32 == v {
@@ -21707,9 +20055,6 @@ extend Opt {
         return Some(r);
     }
 
-    // When block `j` is a branch on one of its parameters (directly, through a lone `O_TRUNC`, or
-    // through `O_TRUNC` + `icmp.eq/ne(..., 0)` read only by that branch), return
-    // `(param_index, trunc_ty, invert)`; `(NONE, T_NONE, false)` otherwise.
     const fn branch_param(self: &Self, b: &Body, j: u32) (u32, u8, bool) {
         let jb = b.blocks[j as usize];
         let jt = term(b, j);
@@ -21774,9 +20119,6 @@ extend Opt {
         return (p - jb.param_start, tty, inv);
     }
 
-    // When block `j` is a branch on one of its parameters (directly or through a lone `O_TRUNC`),
-    // push any other parameter read solely under a single-predecessor branch target down into that
-    // target's parameters so `threadable` can thread predecessors past `j`.
     fn push_thread_params(self: &mut Self, b: &mut Body, j: u32) bool {
         let (bp, tty, _) = self.branch_param(b, j);
         if bp == NONE {
@@ -21792,7 +20134,6 @@ extend Opt {
         if self.preader[(jb.param_start + bp) as usize] != NONE {
             return false;
         }
-        // Require at least one `O_JMP` predecessor that can actually thread through `j`.
         let mut has_jmp = false;
         for px in self.pred_at[j as usize]..self.pred_at[j as usize + 1] {
             let pr = self.preds[px as usize];
@@ -21874,8 +20215,6 @@ extend Opt {
             } else {
                 new_t.c = ne;
             }
-            // Rewrite every use of pushed parameters in blocks dominated by `dst`, and record exact
-            // outside-`dst` readers in `preader` so `follow` in this same `thread` round cannot bypass `dst`.
             for k in 0..b.blocks.len() {
                 if self.rpo[k] == NONE || k as u32 != dst && !self.dominates(dst, k as u32) {
                     continue;
@@ -22057,10 +20396,6 @@ extend Opt {
         return true;
     }
 
-    // When a predecessor edge into `j` decides `j`'s `O_BR`/`O_SWITCH` to target `dst` (`through`), but
-    // live-through parameters of `j` read inside `dom(dst)` block threading, push those parameters onto
-    // `dst`, update every reachable predecessor edge into `dst`, and rewrite uses in `dom(dst)` so `follow`
-    // in this same `thread` round threads the decided predecessor edge directly to `dst`.
     fn push_through_params(self: &mut Self, pk: &Package, b: &mut Body, j: u32) bool {
         let jb = b.blocks[j as usize];
         let jt = term(b, j);
@@ -22207,9 +20542,6 @@ extend Opt {
         return false;
     }
 
-    // Append parameters `push_q` (with post-push outside-owner readers `rem_rd`) to block `dst`, append
-    // them as arguments to every reachable predecessor edge targeting `dst`, and rewrite all uses in the
-    // dominator subtree rooted at `dst`.
     fn push_params_to_block(
         self: &mut Self,
         b: &mut Body,
@@ -22233,7 +20565,6 @@ extend Opt {
             b.blocks.index_mut(dst as usize).param_start = ps;
         }
         b.blocks.index_mut(dst as usize).param_len = (old_len + n as u32) as u16;
-        // Update every reachable predecessor edge targeting `dst`.
         let dp0 = self.pred_at[dst as usize];
         let dp1 = self.pred_at[dst as usize + 1];
         for px in dp0..dp1 {
@@ -22275,7 +20606,6 @@ extend Opt {
                 b.insts[pi as usize] = u;
             }
         }
-        // Rewrite every use of `push_q` in blocks dominated by `dst`, recording exact outside-`dst` readers.
         self.stack.truncate(0);
         self.stack.push(dst);
         for _ in 0..b.blocks.len() {
@@ -22425,9 +20755,6 @@ extend Opt {
         }
     }
 
-    // The index of the parameter of block `j` that its branch tests (and `trunc_ty` when through a
-    // lone `O_TRUNC`), when `j` heads no loop and is not block `k`, and neither side heads a loop;
-    // `(NONE, T_NONE)` when not.
     const fn threadable(self: &Self, b: &Body, k: u32, j: u32) (u32, u8, bool) {
         if j == k || j == 0 {
             return (NONE, T_NONE, false);
@@ -22441,7 +20768,6 @@ extend Opt {
         if self.hdr[b.edge_target(t.b) as usize] || self.hdr[b.edge_target(t.c) as usize] {
             return (NONE, T_NONE, false);
         }
-        // The blocks `j` dominates may read its parameters; then `j` stays on every path into them.
         for q in jb.param_start..jb.param_start + jb.param_len as u32 {
             if self.preader[q as usize] != NONE {
                 return (NONE, T_NONE, false);
@@ -22450,8 +20776,6 @@ extend Opt {
         return (bp, tty, inv);
     }
 
-    // A new edge for edge `e` into block `j` that continues along `j`'s side `s`: `s`'s target, its
-    // arguments with `j`'s parameters replaced by `e`'s arguments.
     fn thread_edge(self: &mut Self, b: &mut Body, e: u32, j: u32, s: u32) u32 {
         let jb = b.blocks[j as usize];
         self.uses.truncate(0);
@@ -22469,7 +20793,6 @@ extend Opt {
         return b.edge(b.edge_target(s), &self.uses);
     }
 
-    // The value `v` stands for now.
     @always_inline
     const fn val(self: &Self, v: Value) Value {
         if likely((v & (VPARAM | VFLAG)) == 0) {
@@ -22536,8 +20859,6 @@ extend Opt {
         return v;
     }
 
-    // The integer constant of type `ty` and bits `v` (truncated to it) the dominating blocks hold or the walk
-    // made (`constant`); NONE when none: a fact needs no new instruction, which only a changed body places.
     fn known_const(self: &Self, b: &Body, ty: u8, v: u64) Value {
         let t = iconst(ty, v & mask_of(type_bits(ty, 8)));
         let h = hash(t);
@@ -22554,8 +20875,6 @@ extend Opt {
         return NONE;
     }
 
-    // An integer constant of type `ty` and bits `v` (truncated to it): one the dominating blocks hold, else
-    // a new one at the start of the entry block.
     fn constant(self: &mut Self, b: &mut Body, ty: u8, v: u64) Value {
         let t = iconst(ty, v & mask_of(type_bits(ty, 8)));
         let h = hash(t);
@@ -22575,8 +20894,6 @@ extend Opt {
         return self.add_const(b, t, h);
     }
 
-    // Constant `t` (hash `h`) at the end of the instructions, which the rebuild places in the entry
-    // (`extra`).
     fn add_const(self: &mut Self, b: &mut Body, t: Inst, h: u64) Value {
         let i = b.insts.len() as u32;
         b.insts.push(t);
@@ -22593,11 +20910,6 @@ extend Opt {
         return i;
     }
 
-    // Checked operation `i` (`addo`, `subo`, `mulo`) whose plain operation on its operands an earlier
-    // instruction computes: that one becomes the checked operation, whose value and flag are `i`'s (one
-    // product, not two); when the earlier one is the same checked operation, `i`'s value and flag are its
-    // own. Else `i` stands for the plain operation in the numbering (`as_plain`), for a later one. Whether it
-    // merged.
     fn checked_plain(self: &mut Self, b: &mut Body, i: u32) bool {
         let t = b.insts[i as usize];
         let p = as_plain(t);
@@ -22625,9 +20937,6 @@ extend Opt {
         return false;
     }
 
-    // Checked sum, difference or product `i` of block `k` that the bounds and order facts in scope keep
-    // within its type (`srange` for signed ops; `ubound` / `room` / `le_holds` / `lbound` for unsigned ops):
-    // rewrite to a plain operation with flag 0, and value-number it. Whether it is.
     fn checked_range(self: &mut Self, pk: &Package, b: &mut Body, k: u32, i: u32) bool {
         let t = b.insts[i as usize];
         if is_vec(t.ty) || t.ty == T_I128 || int_bits(b, t.a).is_some() && int_bits(b, t.b).is_some() {
@@ -22690,7 +20999,6 @@ extend Opt {
                 } {
                     safe = true;
                 } else if t.op == O_ADDO {
-                    // A constant added within the other operand's room (`room`: `i + 32` where `i <= len - 128`).
                     let (v, kv) = ast::pick(
                         int_bits(b, t.b).is_some(),
                         (t.a, int_bits(b, t.b)),
@@ -22699,10 +21007,6 @@ extend Opt {
                     if kv.is_some() && self.room(pk, b, v, ROOM_DEPTH) >= (kv.unwrap() & m) {
                         safe = true;
                     } else if kv.is_some() && (kv.unwrap() & m) == 1 && w == 8 * pk.ptr_bytes && (v & VPARAM) != 0 {
-                        // Pointer-wide `0, 1, 2, ...` loop counter stepping by 1 where every back-edge
-                        // passes `i` and either the header `hk` or the back-edge block `pb` executes an
-                        // `inbounds` `O_PTRADD` (`[-isize::MAX .. +isize::MAX]`): `isize::MAX + 1 = i64::MIN`
-                        // is outside `inbounds`, so `v <= isize::MAX` inductively and `v + 1` cannot overflow.
                         let vp = v & ~VPARAM;
                         let hk = if vp as usize < self.pblock.len() {
                             self.pblock[vp as usize]
@@ -22783,10 +21087,6 @@ extend Opt {
                             if all_ok && saw_back {
                                 safe = true;
                             }
-                            // Wrapping probe loop counter `v < cap <= m`: every entry passes `0`, `x & (cap - 1)`
-                            // or `x % cap` with `cap >= 1` invariant to `hk`, and every back-edge wraps `i = v + 1`
-                            // back to `0` at `cap` (via `select` or guarded branch). Then `v <= m - 1` inductively
-                            // so `v + 1` cannot overflow.
                             if !safe {
                                 let mut cap = VNONE;
                                 for px in self.pred_at[hk as usize]..self.pred_at[hk as usize + 1] {
@@ -23014,11 +21314,6 @@ extend Opt {
         return true;
     }
 
-    // Whether unsigned `O_ADDO` instruction `i` (`t`) in block `k` cannot overflow because it is either:
-    // (a) a power-of-2 stepped counter `v += K` guarded by `v < bound` where both `v`'s entry values
-    //     and `bound` are multiples of `K`, or
-    // (b) a loop accumulator `v += d` starting at 0 with `d <= K` per iteration alongside a sibling
-    //     non-wrapping loop counter `iv` of the same header stepping by `K` per iteration.
     fn addo_loop_safe(self: &Self, pk: &Package, b: &Body, k: u32, i: u32, t: Inst, m: u64) bool {
         if t.op != O_ADDO || (t.aux & OV_SIGNED) != 0 || !is_int(t.ty) || t.ty == T_I128 {
             return false;
@@ -23058,7 +21353,6 @@ extend Opt {
         } else {
             return false;
         };
-        // (a) Power-of-2 stepped counter `v += K` under `v < bound` where `bound % K == 0`.
         if d_const.is_some() && d_max >= 2 && (d_max & d_max - 1) == 0 {
             let mut ok = true;
             let mut saw_back = false;
@@ -23109,8 +21403,6 @@ extend Opt {
                 return true;
             }
         }
-        // (b) Conditional or unconditional accumulator `v += d` starting at 0, bounded by a sibling
-        //     non-wrapping counter `iv` of header `hk` stepping by `K >= d_max` per iteration.
         let mut acc_ok = true;
         let mut acc_back = false;
         for px in self.pred_at[hk as usize]..self.pred_at[hk as usize + 1] {
@@ -23309,8 +21601,6 @@ extend Opt {
         return false;
     }
 
-    // Whether `arg` passed on a back-edge for accumulator `v` (whose single increment in the loop is `inc`)
-    // is `v`, `inc`, a select between them, or a param of a dominated join block fed only by `v` or `inc`.
     const fn is_acc_step(self: &Self, b: &Body, hk: u32, arg: Value, v: Value, inc: Value) bool {
         if arg == v || arg == inc {
             return true;
@@ -23373,7 +21663,6 @@ extend Opt {
         return false;
     }
 
-    // Whether header `hk`'s branch guarantees `iv <u bound` on the side entering block `k`, returning `bound`.
     const fn hdr_lt_bound(self: &Self, b: &Body, hk: u32, k: u32, iv: Value) Value {
         if hk == k {
             return VNONE;
@@ -23414,7 +21703,6 @@ extend Opt {
         return bd != VNONE && is_mult_pow2(b, bd, step, 4);
     }
 
-    // Whether branch edge `e` of block `pb` guarantees `val <u bound` for some `bound`.
     const fn edge_lt_guard(self: &Self, b: &Body, pb: u32, e: u32, val: Value) bool {
         let pt = term(b, pb);
         if pt.op != O_BR || (pt.a & (VPARAM | VFLAG)) != 0 || pt.a == VNONE {
@@ -23435,8 +21723,6 @@ extend Opt {
         return ca == val && aux == C_ULT || cb == val && aux == C_UGT;
     }
 
-    // Checked operation `i` of constants, or of an identity (`x + 0`, `x - 0`, `x - x`, `x * 1`, `x * 0`):
-    // its value and flag replaced by the result and a constant flag. Whether it folded.
     fn fold_checked(self: &mut Self, pk: &Package, b: &mut Body, i: u32) bool {
         let t = b.insts[i as usize];
         if is_vec(t.ty) || t.ty == T_I128 {
@@ -23477,8 +21763,6 @@ extend Opt {
         return true;
     }
 
-    // Value `v` when the direct bounds in scope pin it to one constant (`ub == 0`, or `lb == ub`): that
-    // constant, else `v`.
     @always_inline
     fn pinned_const(self: &mut Self, pk: &Package, b: &mut Body, v: Value) Value {
         if self.ub.len() == 0 || (self.ub_tags & UB_PLAIN_TAG) == 0 || v == VNONE || (v & VFLAG) != 0 || (self.ub_bloom & bloom_bit(
@@ -23533,7 +21817,6 @@ extend Opt {
         return v;
     }
 
-    // Rare vector/float/popcnt folding arm split out of `visit` so `&mut t` never escapes in `visit`.
     @noinline
     fn visit_vec_float(self: &mut Self, pk: &Package, b: &mut Body, k: u32, i: u32, t0: Inst) bool {
         let mut t = t0;
@@ -23600,14 +21883,11 @@ extend Opt {
     @noinline
     fn visit_memcpy_memset(self: &mut Self, pk: &Package, b: &mut Body, k: u32, i: u32) bool {
         let mut t = b.insts[i as usize];
-        // A copy or a fill of no byte does nothing.
         let size = int_bits(b, t.c);
         if size.is_some() && size.unwrap() == 0 {
             self.repl[i as usize] = DROPPED;
             return true;
         }
-        // A copy of 1, 2, 4 or 8 bytes is a load and a store of an integer that size, untagged (the bytes
-        // of any type): the load reads before the store writes, as a copy of overlapping bytes must.
         if t.op == O_MEMCPY && size.is_some() && (t.aux & MEM_VOLATILE) == 0 {
             let n = size.unwrap();
             let ty = if n == 1 {
@@ -23629,7 +21909,6 @@ extend Opt {
                 b.insts[i as usize] = t;
             }
         }
-        // A fill of 1, 2, 4 or 8 bytes with a constant byte is a store of the integer of those bytes.
         let fill = if t.op == O_MEMSET && (t.aux & MEM_VOLATILE) == 0 {
             int_bits(b, t.b)
         } else {
@@ -23640,7 +21919,6 @@ extend Opt {
             if n == 1 || n == 2 || n == 4 || n == 8 {
                 let ty = int_type(n as u32);
                 let v = self.constant(b, ty, (fill.unwrap() & 0xFF) * 0x0101010101010101 & width_mask(ty, 8));
-                // At a constant offset from an address: that address and the offset.
                 let (base, off) = if is_op(b, t.a, O_PTRADD) && b.insts[t.a as usize].b == VNONE {
                     (b.insts[t.a as usize].a, b.insts[t.a as usize].c)
                 } else {
@@ -23654,10 +21932,6 @@ extend Opt {
             return true;
         }
         if t.op == O_MEMCPY && (t.aux & MEM_VOLATILE) == 0 && size.is_some() {
-            // A copy of the bytes a copy of as many wrote, with no write since (neither memory state
-            // changed): a copy of that copy's source, which holds them still when that copy did not
-            // overlap it (no move, or one between two private memories), as a move (the source may be
-            // the destination's bytes). The source copy may then go.
             let m = self.recall(t.b, self.pprior, T_NONE, self.tprior, 0);
             let mut fwd = false;
             if m != VNONE {
@@ -23673,7 +21947,6 @@ extend Opt {
                 }
             }
             if !fwd {
-                // Single-write non-escaping slot populated by a dominating copy whose source is clean up to `i`.
                 let sb = self.base(b, t.b) as usize;
                 if sb != NONE as usize && !self.sesc[sb] && self.wat[sb + 1] - self.wat[sb] == 1 {
                     let w = self.wl[self.wat[sb] as usize];
@@ -23693,8 +21966,6 @@ extend Opt {
                     }
                 }
             }
-            // Keyed by the destination and both states after the copy; not in `recent`, whose places
-            // `carry` keeps across writes that do not touch them, as a source's write would.
             self.enter(LOG_MEM, place_hash(t.a, self.pstate, T_NONE, self.tstate[0], 0), self.places.len() as u32);
             self.places.push(
                 Place { addr: t.a, off: self.pstate, ty: T_NONE, tag: 0, state: self.tstate[0], val: i, mem: 0 },
@@ -23704,17 +21975,12 @@ extend Opt {
                 self.copy_pst[i as usize] = self.pstate;
             }
         }
-        // Record constant-byte `O_MEMSET` under its destination and post-write memory states so
-        // immediately following loads (even on escaping slots) fold to the filled constant.
         if t.op == O_MEMSET && (t.aux & MEM_VOLATILE) == 0 && size.is_some() && fill.is_some() {
             self.enter(LOG_MEM, place_hash(t.a, self.pstate, T_NONE, self.tstate[0], 0), self.places.len() as u32);
             self.places.push(
                 Place { addr: t.a, off: self.pstate, ty: T_NONE, tag: 0, state: self.tstate[0], val: i, mem: 0 },
             );
         }
-        // Clear MEM_OVERLAP when the destination and source are proven disjoint (separate private
-        // memories, a non-leaking stack slot against a pointer not derived from it, or non-overlapping
-        // constant offsets within the same private memory).
         if t.op == O_MEMCPY && (t.aux & MEM_OVERLAP) != 0 {
             let ca = self.base(b, t.a);
             let cb = self.base(b, t.b);
@@ -23751,15 +22017,10 @@ extend Opt {
     @noinline
     fn visit_br_slow(self: &mut Self, pk: &Package, b: &mut Body, k: u32, i: u32, t0: Inst) Inst {
         let mut t = t0;
-        // A chain of checks that fail into this branch's failure block: this one fails as the chain
-        // would, and the others pass (`coalesce_checks`).
         let nc = self.coalesce_checks(pk, b, k, i, t);
         if nc != VNONE {
             t.a = nc;
         }
-        // The if-conversions first, which speculate the sides; then sides that differ in operands
-        // alone; then a branch to a common true side (`common_true`); else the instructions both
-        // sides compute move before the branch (`hoist_common`).
         let e = self.diamond(pk, b, k, i, t);
         if e != NONE {
             return jump(e);
@@ -23831,15 +22092,12 @@ extend Opt {
                     b.pool[at] = self.val(b.pool[at]);
                 }
             }
-            // A branch on a flag's `xor` with 1 (`!f`) is one on the flag, its edges swapped.
             if (t.a & (VPARAM | VFLAG)) == 0 && t.a != VNONE {
                 let n = b.insts[t.a as usize];
                 if n.op == O_XOR && int_bits(b, n.b) == Some(1u64) && zero_one(b, n.a, ZO_DEPTH) {
                     t = Inst { op: O_BR, ty: t.ty, aux: br_swap(t.aux), a: n.a, b: t.c, c: t.b };
                 }
             }
-            // A branch on a constant jumps, and so does a branch on a condition the edge into a
-            // dominating block decides.
             let mut c = int_bits(b, t.a);
             if c.is_none() {
                 if let Some(x) = self.cond.get(&(t.a as u64)) {
@@ -23854,7 +22112,6 @@ extend Opt {
                 t = self.visit_br_slow(pk, b, k, i, t);
             }
         } else {
-            // `O_SWITCH`
             t.a = self.val(t.a);
             if unlikely((self.ub_tags & UB_PLAIN_TAG) != 0) && self.ub.len() != 0 && (self.ub_bloom & bloom_bit(t.a)) != 0 {
                 t.a = self.pinned_const(pk, b, t.a);
@@ -23881,8 +22138,6 @@ extend Opt {
                 self.hoist_common(pk, b, k, t);
             }
         }
-        // A jump to a block that only returns returns here: a call before it becomes a sibling call, and
-        // the moves into the block's parameter go (LLVM's tail duplication of return blocks).
         if t.op == O_JMP {
             let (ok, r) = ret_through(b, t.a);
             let v = self.val(r);
@@ -23893,7 +22148,6 @@ extend Opt {
                 t = Inst { op: O_RET, ty: T_NONE, aux: 0, a: v, b: VNONE, c: VNONE };
             }
         } else if t.op == O_BR {
-            // Fold `select(t.a, x, y)` arguments along `t`'s edges: `t.a` is 1 on `t.b` and 0 on `t.c`.
             for side in 0..2 {
                 let e = ast::pick(side == 0, t.b, t.c);
                 let na = b.edge_nargs(e);
@@ -23941,7 +22195,6 @@ extend Opt {
 
     fn visit(self: &mut Self, pk: &Package, b: &mut Body, k: u32, i: u32) bool {
         let op = b.insts[i as usize].op;
-        // Channel 2: ingest proved `O_ASSUME` into dominator-scoped fact tables (zero runtime cost).
         if unlikely(op == O_ASSUME) {
             return self.visit_assume(pk, b, i);
         }
@@ -24001,8 +22254,6 @@ extend Opt {
         } else {
             switch t.op {
                 ir::O_LOAD | ir::O_STORE | ir::O_PTRADD => {
-                    // Item 7 + StridedCong: upgrade `O_LOAD` / `O_STORE` alignment from dominating
-                    // `ALIGN_KEY` or stack slot alignment combined with `Tnum` index trailing zeros.
                     if t.op != O_PTRADD && (t.aux & MEM_BLOCK) == 0 {
                         let mut best_a = (t.aux & 0xF) as u32;
                         if self.ub_has(ALIGN_KEY) {
@@ -24053,10 +22304,6 @@ extend Opt {
                             t.aux = t.aux & ~0xFu16 | best_a as u16;
                         }
                     }
-                    // A load or a store through a constant index of a slot's address, its bytes inside the slot and aligned
-                    // as the verifier asks: the index joins the offset (`simplify` keeps a slot's index, which may be past
-                    // the slot on a path that never runs), so the access is a place of the slot for `recall` and the
-                    // promotion.
                     if t.op != O_PTRADD && (t.a & (VPARAM | VFLAG)) == 0 && b.insts[t.a as usize].op == O_PTRADD && b.insts[t.a as usize].b != VNONE {
                         let pa = b.insts[t.a as usize];
                         let ix = int_bits(b, pa.b);
@@ -24085,8 +22332,6 @@ extend Opt {
                             }
                         }
                     }
-                    // A load or a store through a constant offset from another address takes that address and the sum
-                    // of the offsets: one place per base for `recall`, and an addressing mode for the code generator.
                     if t.op != O_PTRADD && (t.a & (VPARAM | VFLAG)) == 0 && b.insts[t.a as usize].op == O_PTRADD && b.insts[t.a as usize].b == VNONE {
                         let off = (t.c as i32) as i64 + (b.insts[t.a as usize].c as i32) as i64;
                         if off >= -0x80000000 && off <= 0x7FFFFFFF {
@@ -24094,13 +22339,6 @@ extend Opt {
                             t.c = off as u32;
                         }
                     }
-                    // Through an indexed address with an offset (a field of an element): that address without the
-                    // offset, made right before it once, and the offset joins the access's (`ldr x, [x, #off]` on
-                    // arm64 after one `add`; the accesses of other fields share the address). Not for an address moved
-                    // or made in this walk: its place in the instructions is not where it runs.
-                    // An indexed address from an indexed address with an offset (an element of a row at an offset) the
-                    // same: the rows' elements at one index are then one address and constant offsets (`lir::slp` packs
-                    // their loads).
                     if (t.op != O_PTRADD || t.b != VNONE) && (t.a & (VPARAM | VFLAG)) == 0 && b.insts[t.a as usize].op == O_PTRADD && b.insts[t.a as usize].b != VNONE && b.insts[t.a as usize].c != 0 && !self.moved[t.a as usize] && !slot_based(
                         b,
                         b.insts[t.a as usize].a,
@@ -24124,7 +22362,6 @@ extend Opt {
                             t.a = q;
                             t.c = off as u32;
                             if t.op == O_PTRADD {
-                                // `q` may leave the object: no longer in bounds of its base.
                                 t.aux &= ~PTR_INBOUNDS;
                             }
                         }
@@ -24142,7 +22379,6 @@ extend Opt {
                     b.insts[i as usize] = t;
                 },
                 ir::O_ICMP => {
-                    // Fold `x == c` / `x != c` from full tristate `Tnum` (`known_zero` + `known_one`).
                     if (t.aux == C_EQ || t.aux == C_NE) && !is_vec(t.ty) {
                         let vty = b.type_of(t.a);
                         if is_int(vty) && vty != T_I128 {
@@ -24160,7 +22396,6 @@ extend Opt {
                             }
                         }
                     }
-                    // A reference or prover-assumed non-null pointer is never null (`nonnull` / `NONNULL_KEY`).
                     if t.op == O_ICMP && (t.aux == C_EQ || t.aux == C_NE) {
                         let has_nn = self.ub_has(NONNULL_KEY);
                         if int_bits(b, t.b) == Some(0u64) && (nonnull(b, t.a, pk.ptr_bytes) || has_nn && self.ub.get(
@@ -24171,9 +22406,6 @@ extend Opt {
                             t = iconst(t.ty, (t.aux == C_NE) as u64);
                         }
                     }
-                    // An `inbounds` `ptradd(base, off)` is null iff `base` is null (`PTR_INBOUNDS` cannot leave an
-                    // allocation or wrap across 0, and a non-zero offset from null is UB). Testing `base` directly
-                    // lets `ptradd` fold into loads/stores and lets dominating null checks eliminate the test.
                     if t.op == O_ICMP && (t.aux == C_EQ || t.aux == C_NE) && (int_bits(b, t.b) == Some(0u64) || int_bits(
                         b,
                         t.a,
@@ -24200,7 +22432,6 @@ extend Opt {
                             t.b = self.constant(b, T_PTR, 0);
                         }
                     }
-                    // Item 5: non-wrapping arithmetic comparisons (`x +nuw y <u x` is false; `x +nsw k <s x` for `k >= 0` is false).
                     if t.op == O_ICMP && (t.a & (VPARAM | VFLAG)) == 0 && t.a != VNONE {
                         let ta = b.insts[t.a as usize];
                         if ta.op == O_ADD && (ta.aux & (ARITH_NUW | ARITH_NSW)) != 0 && !is_vec(ta.ty) {
@@ -24229,15 +22460,11 @@ extend Opt {
                             }
                         }
                     }
-                    // An unsigned compare with a constant that the largest value of its other side settles (`umax_cmp`): a
-                    // shift amount masked below the width, a bit count, a remainder.
                     if t.op == O_ICMP && t.aux >= C_ULT && t.aux <= C_UGE {
                         let r = umax_cmp(b, t, pk.ptr_bytes);
                         if r.is_some() {
                             t = iconst(t.ty, r.unwrap() as u64);
                         } else if !is_vec(t.ty) && (t.a & (VPARAM | VFLAG)) == 0 && t.a != VNONE && b.insts[t.a as usize].op == O_AND {
-                            // `(x & (2*P - 1)) >=u P` / `>u P-1` -> `(x & P) != 0`; `<u P` / `<=u P-1` -> `(x & P) == 0`
-                            // for power-of-2 `P`: lets codegen emit a single `tst #P` (`FOLD_TST`).
                             let and_i = b.insts[t.a as usize];
                             let w = type_bits(and_i.ty, pk.ptr_bytes);
                             if w > 0 && w <= 64 {
@@ -24279,9 +22506,6 @@ extend Opt {
                             }
                         }
                     }
-                    // An equality of a value from before the block with a constant that the branches into the block
-                    // settle (`entry_fact`): the `None` test of an `Option` a loop that stops on `Some` returns. So is
-                    // `x <u 1`, which is `x == 0`, and `x >=u 1` (a bounds check of index 0 after a length test).
                     let below1 = t.op == O_ICMP && (t.aux == C_ULT || t.aux == C_UGE) && int_bits(b, t.b) == Some(1u64);
                     if below1 && (t.a & VFLAG) == 0 && !((t.a & VPARAM) == 0 && (t.a as usize >= self.blk_of.len() || self.blk_of[t.a as usize] == k)) && int_bits(
                         b,
@@ -24306,8 +22530,6 @@ extend Opt {
                                 t = iconst(t.ty, (r.unwrap() == (t.aux == C_EQ)) as u64);
                             }
                         } else if kc.is_none() && !local && is_int(b.type_of(t.a)) {
-                            // Two values from before the block (`a` is the second) that the branches into it settle to
-                            // constants (`count_fact`): two lengths each tested against 32, then against each other.
                             let la = (t.a & VFLAG) != 0 || (t.a & VPARAM) == 0 && (t.a as usize >= self.blk_of.len() || self.blk_of[t.a as usize] == k);
                             let x = if la {
                                 Option::<u64>::None
@@ -24325,9 +22547,6 @@ extend Opt {
                     b.insts[i as usize] = t;
                 },
                 ir::O_AND => {
-                    // Full `Tnum` (`known_zero` + `known_one`) fold for `x & k`:
-                    // all bits of `k` known-zero -> `0`; all bits of `k` known-one -> `k`;
-                    // all bits cleared by `& k` known-zero -> `x`.
                     if !is_vec(t.ty) && is_int(t.ty) && t.ty != T_I128 {
                         if let Some(kc) = int_bits(b, t.b) {
                             if self.tnum_has_signal(b, t.a) {
@@ -24345,8 +22564,6 @@ extend Opt {
                             }
                         }
                     }
-                    // On targets with `bic` (`Package.postinc`), rewrite `x & ((1 << n) - 1)` to `x & ~((-1) << n)`
-                    // so `FOLD_NOT` emits `lsl + bic` with loop-invariant `-1` (`movn #0`) instead of `mov #1 + lsl + sub #1 + and`.
                     if pk.postinc && t.op == O_AND && !is_vec(t.ty) && (t.ty == T_I32 || t.ty == T_I64) {
                         for side in 0..2 {
                             let mv = ast::pick(side == 0, t.b, t.a);
@@ -24381,7 +22598,6 @@ extend Opt {
                     b.insts[i as usize] = t;
                 },
                 ir::O_MUL => {
-                    // Item 5: exact-division algebraic identity (`(x /exact c) * c == x`).
                     if !is_vec(t.ty) {
                         if (t.a & (VPARAM | VFLAG)) == 0 && t.a != VNONE {
                             let da = b.insts[t.a as usize];
@@ -24426,7 +22642,6 @@ extend Opt {
                     b.insts[i as usize] = t;
                 },
                 ir::O_UDIV | ir::O_SDIV => {
-                    // Item 5: exact-division algebraic identity (`(x *nuw/nsw c) /exact c == x`).
                     if t.aux == DIV_EXACT && !is_vec(t.ty) && (t.a & (VPARAM | VFLAG)) == 0 && t.a != VNONE {
                         let ma = b.insts[t.a as usize];
                         let need = ast::pick(t.op == O_UDIV, ARITH_NUW, ARITH_NSW);
@@ -24457,7 +22672,6 @@ extend Opt {
                 },
                 ir::O_CALL | ir::O_CALLIND => {
                     b.insts[i as usize] = t;
-                    // Channel 4: ingest callee `BodySum` float flags and parameter-relative return facts.
                     if t.op == O_CALL && t.a as usize < self.has_csum.len() && self.has_csum[t.a as usize] {
                         let cs = self.csums[t.a as usize];
                         if (cs.ret_flags & (RET_FLOAT_NONNAN | RET_FLOAT_FINITE | RET_FLOAT_NONNEG | RET_FLOAT_NONEG0)) != 0 {
@@ -24487,7 +22701,6 @@ extend Opt {
         let tfl = op_flags(t.op);
         if (tfl & OF_PURE) != 0 && (t.op != O_SYMADDR || !tls_addr(pk, b, t)) {
             if t.op >= O_ADDO && t.op <= O_MULO {
-                // Before `checked_range`, which would keep an identity's operation (`x + 0` as an `add`).
                 if self.fold_checked(pk, b, i) || self.checked_range(pk, b, k, i) || self.checked_plain(b, i) {
                     return true;
                 }
@@ -24508,9 +22721,6 @@ extend Opt {
                     self.exact_reciprocal(b, i);
                 }
             } else if t.op == O_TRUNC && is_int(t.ty) && (t.a & (VPARAM | VFLAG)) == 0 && t.a != VNONE {
-                // A truncation of an addition, subtraction, product or bitwise operation of two values extended
-                // from its type, which it alone reads, is that operation on them: the result's low bits are
-                // those of the operands'. (Another reader keeps the wide operation; the truncation is free.)
                 let w = b.insts[t.a as usize];
                 if w.op >= O_ADD && w.op <= O_XOR && !(w.op >= O_SDIV && w.op <= O_UREM) {
                     let x = ext_from(b, w.a, t.ty);
@@ -24522,10 +22732,6 @@ extend Opt {
                         }
                     }
                 } else if w.op == O_LSHR && is_int(w.ty) && w.ty != T_I128 || w.op == O_LOAD && is_int(w.ty) && w.ty != T_I128 {
-                    // Narrow byte-aligned field extractions (`trunc(load)` or `trunc(lshr(load, kc))`)
-                    // of a wide integer load in the same block with no intervening memory writes into
-                    // direct narrow loads — including multi-field struct copies (`icount[wa] <= 4`) when
-                    // every use of `wa` in the function is a narrow field extraction in this block.
                     let (wa, kc_opt) = if w.op == O_LOAD {
                         (t.a, Some(0u64))
                     } else {
@@ -24618,14 +22824,11 @@ extend Opt {
                     }
                 }
             }
-            // Two operands the branches in scope make equal: one of them twice (`x - y` is 0 where `x == y`).
             if self.eqs.len() != 0 && (tfl & OF_EQ_BINOP) != 0 && t.a != t.b && !is_vec(t.ty) && self.known_eq(t.a, t.b) {
                 let mut u = b.insts[i as usize];
                 u.b = u.a;
                 b.insts[i as usize] = u;
             }
-            // Substitute boolean operands already decided by dominating branches (`self.cond`),
-            // including `!c` (`O_XOR(c, 1)`), so `1 & x -> x`, `0 & x -> 0`, `zext(c) -> 0/1`, etc.
             if self.cond.len() != 0 {
                 let u0 = b.insts[i as usize];
                 if (u0.op == O_AND || u0.op == O_OR || u0.op == O_XOR) && u0.ty == T_I8 {
@@ -24788,8 +22991,6 @@ extend Opt {
                         },
                         ir::O_SELECT => {
                             nonzero_arm(b, i);
-                            // Sink zero-extension out of `select(c, zext(x), 0)` / `select(c, 0, zext(x))` so
-                            // the select runs in narrow lanes and exposes `O_ZEXT` to widening reductions.
                             if b.insts[i as usize].op == O_SELECT && !is_vec(t.ty) && is_int(t.ty) && t.ty != T_I128 {
                                 let st = b.insts[i as usize];
                                 let zb = int_bits(b, st.b) == Some(0u64);
@@ -24889,15 +23090,12 @@ extend Opt {
                             }
                         },
                         ir::O_CLZ | ir::O_CTZ => {
-                            // A count whose operand the bounds in scope keep above 0 (`CNT_NONZERO`).
                             if b.insts[i as usize].aux == 0 {
                                 let lo = self.lbound(pk, b, t.a, UB_DEPTH);
                                 if lo.is_some() && lo.unwrap() != 0 {
                                     b.insts.index_mut(i as usize).aux = CNT_NONZERO;
                                 }
                             }
-                            // Two's complement negation preserves trailing zeros: `ctz(-x) == ctz(x)` and
-                            // `ctz(b - a) == ctz(a - b)` when `a - b` is already in scope (e.g. binary GCD).
                             if pop == O_CTZ && (t.a & (VPARAM | VFLAG)) == 0 && t.a != VNONE && is_int(
                                 b.insts[i as usize].ty,
                             ) {
@@ -24994,7 +23192,6 @@ extend Opt {
             return self.number(pk, b, k, i) || !same(b.insts[i as usize], t0);
         } else if t.op == O_LOAD && (t.aux & MEM_VOLATILE) == 0 {
             let mut p = self.private_load(pk, b, k, i, t);
-            // A load of a copy's bytes whose source no write touches reads the source.
             if p == PRIV_NONE {
                 let (a, c) = self.copy_source(pk, b, k, i, t);
                 if a != VNONE {
@@ -25011,9 +23208,6 @@ extend Opt {
                 p = self.copy_fed(pk, b, k, i, t);
             }
             if p == PRIV_NONE && (t.aux & MEM_BLOCK) == 0 && t.a != VNONE {
-                // Immediately after an unoverlapped `O_MEMCPY` or constant `O_MEMSET` with no
-                // intervening write (even into an escaping stack slot), read the copy's source
-                // directly or fold the fill constant.
                 let mc = self.recall(t.a, self.pstate, T_NONE, self.tstate[0], 0);
                 if mc != VNONE && (mc & (VPARAM | VFLAG)) == 0 {
                     let c = b.insts[mc as usize];
@@ -25068,8 +23262,6 @@ extend Opt {
                 let _ = self.number(pk, b, k, i);
                 return true;
             }
-            // A load of bytes no write touches (a private slot's, a read-only referent's: `frozen`, a view
-            // parameter's own words: `view_word`) reads one value in every memory state.
             let word = view_word(b, t);
             let kept = p == PRIV_KEPT || word || i as usize < self.acls.len() && self.acls[i as usize] == CL_FROZEN;
             let priv_ld = self.private(t);
@@ -25114,9 +23306,6 @@ extend Opt {
                 return true;
             }
             self.remember(t.a, t.c, t.ty, i, st, self.member(i), tag);
-            // A wide little-endian integer load whose top byte is already loaded in the same memory
-            // state inherits that byte's lower bound shifted up (e.g. `String::capacity`'s tag byte
-            // `>= 128` proves the 64-bit word is `>= 0x8000_0000_0000_0000`).
             if is_int(t.ty) && t.ty != T_I8 && t.ty != T_I128 && (t.aux & MEM_BLOCK) == 0 && tag < TBAA_COUNT_DELTA as u8 {
                 let wn = type_bytes(t.ty, pk.ptr_bytes);
                 let hi_off = (t.c as i32) as i64 + (wn - 1) as i64;
@@ -25136,10 +23325,8 @@ extend Opt {
                     }
                 }
             }
-            // A load that may fault leaves only the loop whose every entry runs it.
             let safe = self.safe_load(pk, b, t);
             if (safe || self.runs_first(b, k, i)) && self.hoist(pk, b, k, i, true, p == PRIV_KEPT || word, !safe) {
-                // Out of a header into its preheader, which always enters it, the load keeps its guard.
                 if self.inner[k as usize] != k || self.preh[k as usize] != self.blk_of[i as usize] {
                     b.insts[i as usize] = unguarded(b.insts[i as usize]);
                 }
@@ -25149,7 +23336,6 @@ extend Opt {
                 return true;
             }
         } else if t.op == O_STORE && (t.aux & MEM_VOLATILE) == 0 {
-            // A store of the value its place holds (a load of it, or a store to it) does nothing.
             let sty = b.type_of(t.b);
             let priv_st = self.private(t);
             let stag = ast::pick(priv_st, 0u8, tbaa(t) as u8);
@@ -25161,8 +23347,6 @@ extend Opt {
                 self.repl[i as usize] = DROPPED;
                 return true;
             }
-            // Narrow a non-private wide read-modify-write `(prev & mask) | lane` into a single aligned
-            // narrow store (`str w` / `strh` / `strb`), leaving private slots intact for scalar promotion.
             if !priv_st && prev != VNONE && (sty == T_I64 || sty == T_I32 || sty == T_I16) && (t.b & (VPARAM | VFLAG)) == 0 {
                 let pv = self.val_known(prev);
                 let wbytes = type_bytes(sty, pk.ptr_bytes) as u64;
@@ -25351,12 +23535,6 @@ extend Opt {
                     }
                 }
             }
-            // A store of a constant right after one of the bytes next to it, both of 1, 2 or 4 bytes: one
-            // store of both, twice as wide (little-endian), the other dropped, untagged (its bytes are two
-            // values of the narrower type; the verifier takes a tag of the stored type only), with the
-            // lower one's alignment. The bytes written are the same; an untagged write starts the states of
-            // every tag. Stores of fields of other types merge too, a pair of merged ones again: a struct's
-            // constant fields are one store (RyuJIT's store coalescing).
             if i > 0 && self.blk_of[i as usize - 1] == k && self.repl[i as usize - 1] == VNONE && !self.moved[i as usize - 1] && b.insts[i as usize - 1].op == O_STORE {
                 let p = b.insts[i as usize - 1];
                 let ty = b.type_of(t.b);
@@ -25393,7 +23571,6 @@ extend Opt {
             if self.combine_stores(pk, b, k, i) {
                 return true;
             }
-            // A load of the place the store wrote, in the state the store starts, reads the stored value.
             let rtag = ast::pick(priv_st, 0u8, tbaa(t) as u8);
             let rst = ast::pick(priv_st, self.pstate, ast::pick(rtag != 0, self.state, self.tstate[0]));
             self.remember(t.a, t.c, b.type_of(t.b), t.b, rst, self.member(i), rtag);
@@ -25405,9 +23582,6 @@ extend Opt {
                 return true;
             }
             if t.ty != T_NONE && (self.call_fx(pk, b, t) & (FX_WRITE | FX_ARG | FX_PREEMPT)) == 0 {
-                // A call of a function that writes no memory gives what an earlier one with the same
-                // arguments gave, when it reads none either, or none was written since (the untagged
-                // accesses' memory state, which every write starts anew).
                 let reads = (self.call_fx(pk, b, t) & FX_READ) != 0;
                 let h = mix(
                     call_hash(b, t),
@@ -25431,9 +23605,6 @@ extend Opt {
                 }
             }
         } else if t.op == O_SYMADDR && tls_addr(pk, b, t) {
-            // The running thread's copy: a task moves to another thread only in a call that writes memory,
-            // so one address serves until `tstate[TBAA_COUNT_DELTA]` changes, and it leaves the loops
-            // without such a call.
             let h = mix(value_hash(b, t), self.tstate[TBAA_COUNT_DELTA as usize] as u64 + 1);
             let found = switch self.pure.get(&h) {
                 Some(v) => *v,
@@ -25451,9 +23622,6 @@ extend Opt {
         return !same(t, t0);
     }
 
-    // Vector choice `t` (instruction `i` of block `k`) by the bits of a lane mask (`lane_mask_of`), or by
-    // other bits made a lane mask (`bits_lanes`): a select by the lane mask (`O_VSEL`), narrowed or widened
-    // to the chosen lanes (`mask_width`). Whether it did.
     fn mask_choose(self: &mut Self, b: &mut Body, k: u32, i: u32, t: &mut Inst) bool {
         let code = (t.aux & VOP_CODE) as u32;
         if code != core::OP_SIMD + core::SIMD_CHOOSE as u32 || t.b != 3 || t.c != VNONE || !is_vec(t.ty) {
@@ -25476,9 +23644,6 @@ extend Opt {
         return true;
     }
 
-    // Lane select `choose(m, x + k, x)` or `choose(m, x - k, x)` for constant vector `k`: `x + (m & k)` or
-    // `x - (m & k)`, breaking the select and exposing `m & k` off `x`'s critical path (`+/-1` folds in
-    // `simplify_vec` to a single `sub`/`add`).
     fn vsel_const(self: &mut Self, b: &mut Body, k: u32, i: u32) bool {
         let t = b.insts[i as usize];
         if t.op != O_VSEL || !is_vec(t.ty) || !is_int(lane_type(t.ty)) || b.type_of(t.a) != t.ty || !lane_mask(
@@ -25507,12 +23672,6 @@ extend Opt {
         return true;
     }
 
-    // The lane mask of the bits of integer `v` for the lanes of vector type `vt` (instruction `i` of block
-    // `k` reads it): `v` in every lane of integer lanes wide enough to hold each lane's bit (the lanes'
-    // width, or twice it: 16 byte lanes take 16-bit ones, which `mask_width` narrows; 8-byte lanes take two
-    // 4-byte ones each, which every target compares in a register, cast to the 8-byte mask), ANDed with
-    // each lane's bit (`lane_bits`) and compared with it. The splat, the constant and the mask are values
-    // the walk numbers and moves out of a loop. VNONE for bits of no such width.
     fn bits_lanes(self: &mut Self, b: &mut Body, k: u32, i: u32, v: Value, vt: u8) Value {
         let bt = b.type_of(v);
         let n = lanes(vt);
@@ -25557,8 +23716,6 @@ extend Opt {
         return self.before(b, k, i, Inst { op: O_BITCAST, ty: mask_type(vt), aux: 0, a: mk, b: VNONE, c: VNONE });
     }
 
-    // The wide constant of integer vector type `wt` whose lane `l` holds bit `l / rep` (before instruction
-    // `i` of block `k`).
     fn lane_bits(self: &mut Self, b: &mut Body, k: u32, i: u32, wt: u8, rep: u32) Value {
         let n = lanes(wt);
         let w = type_bytes(lane_type(wt), 8);
@@ -25577,11 +23734,6 @@ extend Opt {
         return self.before(b, k, i, Inst { op: O_WCONST, ty: wt, aux: 0, a: at, b: nw, c: VNONE });
     }
 
-    // Bit count `t` (instruction `i` of block `k`) of the bits of a lane mask (`counted_mask`), extended or
-    // not: the negated sum of the lane mask, each lane -1 or 0, in the count's type. A mask has at most 64
-    // lanes, so the sum fits the lanes' width. Not of the bits of a mask of several registers another
-    // instruction reads (`bits_kept`): their count takes fewer instructions than a second sum. Whether it
-    // did.
     fn mask_count(self: &mut Self, b: &mut Body, k: u32, i: u32, t: &mut Inst) bool {
         if !is_int(t.ty) || self.bits_kept(b, t.a, i) {
             return false;
@@ -25610,15 +23762,8 @@ extend Opt {
         return true;
     }
 
-    // The lane mask whose set lanes are the set bits of `v`, for a count (instruction `i` of block `k`):
-    // `lane_mask_of`'s before its sign extensions (the lanes `mask_sum` widened for the bits set the same
-    // lanes), so the comparison's own lanes; or, `depth` operations deep, through extensions and
-    // truncations to no fewer bits than lanes, the `and`, `or` or `xor` of the masks of two such values, of
-    // one type, for that operation of the values, and a mask's complement for an `xor` with every lane's
-    // bit. VNONE when none.
     fn counted_mask(self: &mut Self, b: &mut Body, k: u32, i: u32, v: Value, depth: u32) Value {
         let mut m = self.lane_mask_of(b, k, i, v, 0);
-        // Each step halves the lanes' width: at most 3.
         for _ in 0..3 {
             if is_op(b, m, O_SEXT) {
                 m = b.insts[m as usize].a;
@@ -25629,7 +23774,6 @@ extend Opt {
         }
         let mut x = v;
         let mut kept: u32 = 64;
-        // Each step takes one extension or truncation: at most 6, as `lane_mask_of`.
         for _ in 0..6 {
             if is_op(b, x, O_ZEXT) || is_op(b, x, O_TRUNC) {
                 if b.insts[x as usize].op == O_TRUNC {
@@ -25673,8 +23817,6 @@ extend Opt {
         return self.before(b, k, i, Inst { op: t.op, ty: lt, aux: 0, a: l, b: r, c: VNONE });
     }
 
-    // Whether bits `v` (through extensions and truncations) are the bits of a lane mask of more than 16 bytes
-    // (`mask_cmp`, or their sum: `bits_mask`) that an instruction besides `i` or an edge reads.
     fn bits_kept(self: &mut Self, b: &Body, v: Value, i: u32) bool {
         let mut x = v;
         for _ in 0..6 {
@@ -25685,7 +23827,6 @@ extend Opt {
         if x == VNONE || (x & (VPARAM | VFLAG)) != 0 {
             return false;
         }
-        // The mask's bytes: a sum over one register's lanes takes fewer instructions than a count.
         let bm = bits_mask(b, x);
         let mc = mask_cmp(b, x);
         let nb = if bm != VNONE {
@@ -25698,9 +23839,6 @@ extend Opt {
         return nb > 16 && !self.mask_single_use(b, v, i);
     }
 
-    // Whether masked loads and stores through a pointer alone read mask bits `i`, each as an SVE predicate of
-    // the comparison that makes them (`pred_mask`; where the body has SVE, `vpred`, or the access runs only
-    // where the processor has it, `VOP_PRED`): the comparison stays, each access compares into its predicate.
     fn pred_reads(self: &mut Self, b: &Body, i: u32, vpred: bool, max_bytes: u32) bool {
         let mut n: u32 = 0;
         for j in 0..b.insts.len() as u32 {
@@ -25719,8 +23857,6 @@ extend Opt {
         return n != 0;
     }
 
-    // Pure fast-fail check mirroring `counted_mask` so `mask_icmp` skips non-mask comparisons in O(1)
-    // without scanning the body for uses.
     fn may_be_counted_mask(b: &Body, v: Value, depth: u32) bool {
         let mut x = v;
         for _ in 0..6 {
@@ -25750,7 +23886,6 @@ extend Opt {
         return int_bits(b, t.b).is_some() || Opt::may_be_counted_mask(b, t.b, depth - 1);
     }
 
-    // Whether instruction `i` is the sole reader of mask value `v` (through its `zext`/`trunc` chain).
     fn mask_single_use(self: &mut Self, b: &Body, v: Value, i: u32) bool {
         let mut chain: [Value; 7] = [VNONE; 7];
         let mut n: usize = 0;
@@ -25781,9 +23916,6 @@ extend Opt {
         return true;
     }
 
-    // Equality test `i` of block `k` comparing a lane-mask bitmask with 0 (`mask.any()`/`none()`) or with
-    // all lane bits set (`mask.all()` on `!pk.mask_bits`): replace with `SIMD_REDUCE_OR` / `SIMD_REDUCE_AND`
-    // on the underlying lane mask so backends emit `UMAXP`/`UMINV`/`PTEST`/`any_true`/`all_true`.
     fn mask_icmp(self: &mut Self, pk: &Package, b: &mut Body, k: u32, i: u32) bool {
         let t = b.insts[i as usize];
         if t.op != O_ICMP || t.aux != C_EQ && t.aux != C_NE || !is_int(b.type_of(t.a)) {
@@ -25834,11 +23966,6 @@ extend Opt {
         return true;
     }
 
-    // On targets without single-instruction movemask (`!pk.cmp_bits`), lower 8- or 16-byte lane-mask
-    // bitmasks whose consumers are exclusively `== 0`/`!= 0`, non-zero `ctz`, `clz` (`Mask::first_set`,
-    // `Mask::last_set`), and optional `m & (m - 1)` LSB-clearing loops via packed 64-bit lanes
-    // (`SHRN.8B #4` for 16x`i8`, `XTN` for wider 16-byte lanes, direct `bitcast` for 8-byte lanes;
-    // masked to 1 bit per lane when `m & (m - 1)` is present) + shifted `ctz`/`clz`.
     fn fold_mask_bitscans(self: &mut Self, pk: &Package, b: &mut Body) bool {
         if pk.cmp_bits {
             return false;
@@ -25892,11 +24019,9 @@ extend Opt {
             if nb != 8 && nb != 16 || n != 2 && n != 4 && n != 8 && n != 16 {
                 continue;
             }
-            // Collect the value closure rooted at `m` (`zext`/`trunc`, `T_I64` `x & (x - 1)` clear-LSB
-            // steps, and closed `T_I64` block params) and check all readers of the closure.
             let mut vals: [Value; 32] = [VNONE; 32];
             let mut val_src: [Value; 32] = [VNONE; 32];
-            let mut val_kind: [u8; 32] = [0; 32]; // 0 = root, 1 = cast, 2 = clear_lsb, 3 = param
+            let mut val_kind: [u8; 32] = [0; 32];
             let mut nvals: usize = 1;
             vals[0] = m;
             let mut subs: [u32; 16] = [0; 16];
@@ -26029,8 +24154,6 @@ extend Opt {
                         nscans += 1;
                         continue;
                     }
-                    // `x & (x - 1)` clear-LSB step on `T_I64` (requires `u` to be the sole `sub(x, 1)` or
-                    // `add(x, -1)` paired with an `and(x, u)`).
                     if u.ty == T_I64 && (u.op == O_SUB && int_bits(b, u.b) == Some(1) && vals[0..nvals].contains(&u.a) || u.op == O_ADD && vals[0..nvals].contains(
                         &u.a,
                     ) && int_bits(b, u.b) == Some(u64::MAX)) {
@@ -26077,7 +24200,6 @@ extend Opt {
             if !ok || expanded || nscans == 0 || need_lsb && has_clz {
                 continue;
             }
-            // Verify every collected block param receives ONLY values from `vals` on all incoming edges.
             for pi in 0..nparams {
                 let tb = param_blks[pi];
                 let slot = param_slots[pi];
@@ -26115,7 +24237,6 @@ extend Opt {
             } else {
                 raw_mk
             };
-            // Pack lane mask `mk` into 64 bits (`64 / n` bits per lane).
             let packed = if nb == 8 {
                 mk
             } else if eb == 1 {
@@ -26151,7 +24272,6 @@ extend Opt {
             } else {
                 raw64
             };
-            // Map each value in `vals` to its `T_I64` packed-mask replacement (ordered by discovery).
             let mut val_rep: [Value; 32] = [VNONE; 32];
             for vi in 0..nvals {
                 let k = val_kind[vi];
@@ -26174,7 +24294,6 @@ extend Opt {
             let z64 = self.before(b, mk_blk, m, iconst(T_I64, 0));
             let shift = (64 / n).trailing_zeros() as u64;
             let shc = self.before(b, mk_blk, m, iconst(T_I64, shift));
-            // Rewrite `sub`/`and` operands to point to the `T_I64` mapped values and drop nowrap flags.
             for si in 0..nsubs {
                 let sj = subs[si];
                 let aj = sub_and[si];
@@ -26192,7 +24311,6 @@ extend Opt {
                 let nb2 = ast::pick(au.b == sj, sj, x);
                 b.insts[aj as usize] = Inst { op: O_AND, ty: T_I64, aux: 0, a: na, b: nb2, c: VNONE };
             }
-            // Rewrite edge arguments targeting collected block params to their `T_I64` replacements.
             for pi in 0..nparams {
                 let tb = param_blks[pi];
                 let slot = param_slots[pi];
@@ -26376,10 +24494,6 @@ extend Opt {
         return changed;
     }
 
-    // Mask bits `t` (instruction `i` of block `k`) of a lane-wise comparison (`mask_cmp`), on a target that
-    // makes a comparison's bits in no shorter operation (`Package.cmp_bits`): the comparison's lane mask
-    // (`O_VCMP`), widened until each lane holds its bit (`mask_width`; at most 64 bytes), ANDed with each
-    // lane's bit (a wide constant, which leaves a loop) and summed (`reduce_add`). Whether it did.
     fn mask_sum(self: &mut Self, pk: &Package, b: &mut Body, k: u32, i: u32, t: &mut Inst) bool {
         let cpu = pk.cpu_of(b);
         if pk.cmp_bits || !is_int(t.ty) || self.pred_reads(b, i, cpu.vpred, cpu.vector.max(16)) {
@@ -26393,7 +24507,6 @@ extend Opt {
         let tp = b.type_of(p);
         let n = lanes(tp);
         let mut w = type_bytes(lane_type(tp), 8);
-        // Each step doubles the lanes' width: at most 3 steps.
         while 8 * w < n && w < 8 {
             w *= 2;
         }
@@ -26424,16 +24537,11 @@ extend Opt {
         return true;
     }
 
-    // Integer lane `t` (`O_VEXTRACT`, instruction `i` of block `k`) of a vector a plain load in the block
-    // reads (or of its lane-wise extension: the lane's load extended), nothing between writing its bytes (a store into a slot whose address leaks nowhere writes none
-    // of a load not derived from it): a load of the lane's element (one instruction, as the lane's
-    // move to a general register; neighbouring ones pair, `lir::pairs`). Whether it did.
     const fn lane_load(self: &mut Self, pk: &Package, b: &mut Body, k: u32, i: u32, t: &mut Inst) bool {
         let mut lv = t.a;
         if !is_int(t.ty) || (lv & (VPARAM | VFLAG)) != 0 || lv == VNONE {
             return false;
         }
-        // Through a lane-wise extension: the narrow lane's load, extended.
         let x = b.insts[lv as usize];
         let ext = x.op == O_ZEXT || x.op == O_SEXT;
         if ext {
@@ -26495,11 +24603,6 @@ extend Opt {
         return true;
     }
 
-    // Masked access `t` through a pointer (instruction `i` of block `k`; `SIMD_LOAD_MASKED_PTR`,
-    // `SIMD_STORE_MASKED_PTR`) of a 16-byte vector under a constant mask of lane 0 alone, where the target
-    // moves no single lane at an address in one instruction (`Package.lane_mem`): the lane's scalar load
-    // inserted into the fallback, or the store of the vector's lane 0, whose address then takes the
-    // pointer's constant offset as every load and store does. Whether it did.
     fn lane0_access(self: &mut Self, pk: &Package, b: &mut Body, k: u32, i: u32, t: &mut Inst) bool {
         let code = (t.aux & VOP_CODE) as u32;
         let ld = code == core::OP_SIMD + core::SIMD_LOAD_MASKED_PTR as u32;
@@ -26524,17 +24627,6 @@ extend Opt {
         return true;
     }
 
-    // Unchecked gather `t` (instruction `i` of block `k`; `SIMD_GATHER_UNCHECKED` of a slice's address, an
-    // index vector, a constant mask and a fallback vector) by chunks of at most 16 bytes: a chunk's indices,
-    // then its elements (neighbouring index reads pair, and one chunk's indices fit the registers), each
-    // active lane a load of its element at the slice's pointer plus its index zero-extended (the caller
-    // keeps it in bounds). Where the target inserts a lane in a register (`Package.lane_insert`) the loads
-    // go into the fallback's chunk, or onto the first one's splat when every lane of the chunk is active;
-    // else the chunk is interleaves of its lanes (`gather_zips`). A chunk of no active lane is the
-    // fallback's; the chunks are joined (`concat`). A backend loads a gather's lanes one by one, and the
-    // slice's pointer, the index lanes and the addresses are then the optimizer's values. Also where a
-    // processor gathers every lane in one instruction (x86-64's AVX2 VGATHER): the loads ran faster on
-    // four of the five processor models measured. Whether it did.
     fn gather_lanes(self: &mut Self, pk: &Package, b: &mut Body, k: u32, i: u32, t: &mut Inst) bool {
         let code = (t.aux & VOP_CODE) as u32;
         if code != core::OP_SIMD + core::SIMD_GATHER_UNCHECKED as u32 || t.b != 4 || t.c != VNONE || !is_vec(t.ty) {
@@ -26597,8 +24689,6 @@ extend Opt {
                     i,
                     Inst { op: O_VEXTRACT, ty: it, aux: (c * cl + j) as u16, a: ix, b: VNONE, c: VNONE },
                 );
-                // The index at the size of a pointer: a narrower lane zero-extends, a wider one counts
-                // modulo the address size.
                 let z = if type_bytes(it, pk.ptr_bytes) < pk.ptr_bytes {
                     self.before(b, k, i, Inst { op: O_ZEXT, ty: pi, aux: 0, a: e, b: VNONE, c: VNONE })
                 } else if type_bytes(it, pk.ptr_bytes) > pk.ptr_bytes {
@@ -26618,7 +24708,6 @@ extend Opt {
                     continue;
                 }
                 let x = self.gather_load(b, k, i, lt, lb, ptr, ads[j as usize]);
-                // Every lane loaded: the first one's splat is the vector the others go into.
                 acc = self.before(
                     b,
                     k,
@@ -26633,7 +24722,6 @@ extend Opt {
             chunks.push(acc);
         }
         let cat = (core::OP_SIMD + core::SIMD_CONCAT as u32) as u16;
-        // Each round halves the chunks: at most 2 rounds (64 bytes).
         while chunks.len() > 1 {
             next.truncate(0);
             for p in 0..chunks.len() / 2 {
@@ -26660,8 +24748,6 @@ extend Opt {
         return true;
     }
 
-    // The load of a gathered lane of type `lt` (`lb` bytes) at `ptr` plus index `ad` scaled, for instruction
-    // `i` of block `k`.
     fn gather_load(self: &mut Self, b: &mut Body, k: u32, i: u32, lt: u8, lb: u32, ptr: Value, ad: Value) Value {
         let a = self.before(
             b,
@@ -26672,13 +24758,10 @@ extend Opt {
         return self.before(b, k, i, Inst { op: O_LOAD, ty: lt, aux: lb.trailing_zeros() as u16, a: a, b: VNONE, c: 0 });
     }
 
-    // Chunk `c` of the `nc` chunks (a power of two) of vector `v`, for instruction `i` of block `k`: `v`, or
-    // the half of a half (`low_half`, `high_half`) that holds it.
     fn chunk_of(self: &mut Self, b: &mut Body, k: u32, i: u32, v: Value, c: u32, nc: u32) Value {
         let mut x = v;
         let mut n = nc;
         let mut at = c;
-        // Each round halves the vector: at most 2 rounds (64 bytes).
         while n > 1 {
             n /= 2;
             let hi = at >= n;
@@ -26698,13 +24781,6 @@ extend Opt {
         return x;
     }
 
-    // A gather's chunk of type `ct` (at most 16 bytes; for instruction `i` of block `k`) from its lanes, where
-    // the target inserts no lane in a register (`Package.lane_insert`): each lane a vector whose lane 0 is
-    // the lane's element (at `ptr` plus index `ads[j]` scaled), inserted into zeros when it has 4 or 8 bytes
-    // (x86-64 loads it so: `codegen::live::FOLD_ZLANE`), else its splat; an inactive lane (`ads[j]` VNONE) the
-    // splat of its lane of `base`, the fallback's chunk. The vectors are interleaved in pairs at the lanes'
-    // width, then at twice it, until one holds the chunk's lanes in order (x86-64 `punpckl*`): an interleave
-    // reads the low half of its operands, so of each lane's vector lane 0 alone. The vector, of integer lanes.
     fn gather_zips(
         self: &mut Self,
         pk: &Package,
@@ -26744,7 +24820,6 @@ extend Opt {
             }
             level.push(self.before(b, k, i, Inst { op: O_VINSERT, ty: ct, aux: 0, a: zero, b: x, c: VNONE }));
         }
-        // At most 4 levels of interleaves (2 to 16 lanes).
         let mut w = eb;
         while level.len() > 1 {
             next.truncate(0);
@@ -26770,14 +24845,9 @@ extend Opt {
         return level[0];
     }
 
-    // The lane mask (each lane all ones or 0) of `n` lanes (0: any) whose bits value `v` of `b` is, for
-    // instruction `i` of block `k`: a new comparison (`O_VCMP`) for a `vop` comparison (`mask_cmp`), or the
-    // lane mask a sum of each lane's bit reads (`bits_mask`), each zero-extended or truncated to no fewer
-    // bits than lanes, or not. VNONE when neither.
     fn lane_mask_of(self: &mut Self, b: &mut Body, k: u32, i: u32, v: Value, n: u32) Value {
         let mut x = v;
         let mut kept: u32 = 64;
-        // Each step takes one extension or truncation: at most 6 (1 to 8 bytes and back).
         for _ in 0..6 {
             if (x & (VPARAM | VFLAG)) == 0 && x != VNONE && (b.insts[x as usize].op == O_ZEXT || b.insts[x as usize].op == O_TRUNC) {
                 if b.insts[x as usize].op == O_TRUNC {
@@ -26799,13 +24869,9 @@ extend Opt {
         return ast::pick(m != VNONE && (n == 0 || lanes(b.type_of(m)) == n) && kept >= lanes(b.type_of(m)), m, VNONE);
     }
 
-    // Lane mask `mk` (each lane all ones or 0; instruction `i` of block `k` reads it) as a lane mask of type
-    // `to`, of as many lanes: truncated or sign-extended one width at a time, which keeps each lane all ones
-    // or 0.
     fn mask_width(self: &mut Self, b: &mut Body, k: u32, i: u32, mk: Value, to: u8) Value {
         let mut v = mk;
         let tw = type_bytes(lane_type(to), 8);
-        // Each step halves or doubles the lanes' width: at most 3 steps (1 to 8 bytes).
         for _ in 0..3 {
             let ft = b.type_of(v);
             let fw = type_bytes(lane_type(ft), 8);
@@ -26824,10 +24890,6 @@ extend Opt {
         return v;
     }
 
-    // Comparison `i` (block `k`) of integer lanes of vectors of at most 32 bytes as unsigned, on a target
-    // that compares them as signed only (`Package.vucmp`): the signed comparison of the operands with their
-    // sign bits flipped (an `xor` with a splat of the lanes' sign bit, which folds into a constant
-    // operand). Whether it did.
     fn signed_vcmp(self: &mut Self, pk: &Package, b: &mut Body, k: u32, i: u32) bool {
         let t = b.insts[i as usize];
         let vt = b.type_of(t.a);
@@ -26852,9 +24914,6 @@ extend Opt {
         return true;
     }
 
-    // Instruction `i`, a sum or difference of a constant and a sum or difference of a constant: in place one
-    // sum of the inner operand and the constants combined (`(x + 1) + 1` is `x + 2`; an unrolled loop's
-    // counter steps).
     fn add_pair(self: &mut Self, pk: &Package, b: &mut Body, i: u32) {
         let t = b.insts[i as usize];
         let bits = type_bits(t.ty, pk.ptr_bytes);
@@ -27088,7 +25147,6 @@ extend Opt {
             return;
         }
         if s.op == O_SUB && !self.outside(s.a, h) && self.outside(s.b, h) && int_bits(b, s.b).is_none() {
-            // `x - y`: `q = ptradd p, (0 - y) * s`, the same address modulo the pointer's width.
             let p = self.preh[h as usize];
             let at = b.blocks[p as usize].start + b.blocks[p as usize].len - 1;
             let zero = self.constant(b, s.ty, 0);
@@ -27151,10 +25209,6 @@ extend Opt {
         }
     }
 
-    // Instruction `i`, a logical shift right of a shift left by the same constant (or left of right): in
-    // place the mask of the bits both keep (`x << k >> k` is `x & (ones >> k)`). A shift of a shift the
-    // same way, both by constants below the width: in place one shift by their sum (`x << 1 << 62` is
-    // `x << 63`); from the width up, 0, or for an arithmetic one the sign (a shift by the width less 1).
     fn shift_pair(self: &mut Self, pk: &Package, b: &mut Body, blk: u32, i: u32) {
         let mut t = b.insts[i as usize];
         if t.op != O_LSHR && t.op != O_SHL && t.op != O_ASHR || !is_int(t.ty) || t.ty == T_I128 || (t.a & (VPARAM | VFLAG)) != 0 {
@@ -27162,7 +25216,6 @@ extend Opt {
         }
         let k = int_bits(b, t.b);
         let bits = type_bits(t.ty, pk.ptr_bytes) as u64;
-        // Strip low-only `O_OR`/`O_XOR` arms shifted completely out by `O_LSHR(..., k)` (bitfield unpack).
         if t.op == O_LSHR && k.is_some() && k.unwrap() > 0 && k.unwrap() < bits {
             for _ in 0..4u32 {
                 if (t.a & (VPARAM | VFLAG)) != 0 || t.a == VNONE {
@@ -27187,8 +25240,6 @@ extend Opt {
             }
         }
         let x = b.insts[t.a as usize];
-        // A logical right shift of a truncation of a wider logical right shift that already zeroed every
-        // bit above the narrow width (`c1 + bits >= wb`): one wide right shift, truncated.
         if t.op == O_LSHR && x.op == O_TRUNC && k.is_some() && k.unwrap() < bits && (x.a & (VPARAM | VFLAG)) == 0 && x.a != VNONE {
             let y = b.insts[x.a as usize];
             let wb = type_bits(y.ty, pk.ptr_bytes) as u64;
@@ -27262,7 +25313,6 @@ extend Opt {
         b.insts[i as usize] = Inst { op: O_AND, ty: t.ty, aux: 0, a: x.a, b: mv, c: VNONE };
     }
 
-    // Simplify `O_TRUNC` of packed bitfields (`O_OR`/`O_XOR` with high-shifted arms or `O_LSHR` of `O_OR`/`O_XOR`).
     fn narrow_or_bits(self: &mut Self, pk: &Package, b: &mut Body, blk: u32, i: u32) bool {
         let t = b.insts[i as usize];
         if t.op != O_TRUNC || !is_int(t.ty) || t.ty == T_I128 || is_vec(t.ty) || (t.a & (VPARAM | VFLAG)) != 0 || t.a == VNONE {
@@ -27307,8 +25357,6 @@ extend Opt {
         return false;
     }
 
-    // Instruction `i`, an integer product, unsigned quotient or unsigned remainder by a power of two
-    // (scalar or 128-bit): in place a shift left, a shift right or a mask.
     fn pow2(self: &mut Self, b: &mut Body, i: u32) {
         let t = b.insts[i as usize];
         if t.op != O_MUL && t.op != O_UDIV && t.op != O_UREM && !(t.op == O_SDIV && t.aux == DIV_EXACT) || !is_int(t.ty) {
@@ -27371,7 +25419,6 @@ extend Opt {
         b.insts[i as usize] = Inst { op: op, ty: t.ty, aux: ax, a: t.a, b: s, c: VNONE };
     }
 
-    // Channel 2: ingest one proved `O_ASSUME` into dominator-scoped fact tables.
     fn ingest_assume(self: &mut Self, pk: &Package, b: &Body, t: Inst) {
         if t.a == VNONE || (t.a & VFLAG) != 0 {
             return;
@@ -27517,8 +25564,6 @@ extend Opt {
         return hi << 32 | lo;
     }
 
-    // Carry-aware tristate known-bit addition (Vishwanathan/eBPF `tnum_add`): exact for power-of-2
-    // strided congruences (`x ≡ r (mod 2^k)`) and carry propagation through unknown bits.
     const fn tnum_add(kz_a: u64, ko_a: u64, kz_b: u64, ko_b: u64, m: u64) (u64, u64) {
         let ma = m & ~(kz_a | ko_a);
         let mb = m & ~(kz_b | ko_b);
@@ -27532,8 +25577,6 @@ extend Opt {
         return (kz, ko);
     }
 
-    // Fast O(1) leaf check for `tnum_has_signal`: true when `v` has scoped known-bit facts or is a
-    // bit-producing opcode (filtering out unfacted params, loads, calls, and unrelated ops).
     const fn tnum_has_leaf(self: &Self, b: &Body, v: Value) bool {
         if v == VNONE || (v & VFLAG) != 0 {
             return false;
@@ -27548,8 +25591,6 @@ extend Opt {
         return op == O_ICONST || op == O_AND || op == O_OR || op == O_XOR || op == O_SHL || op == O_LSHR || op == O_ASHR || op == O_ZEXT || op == O_TRUNC || op == O_NOT || op == O_ADD || op == O_SUB || op == O_MUL || op == O_SELECT || op == O_ICMP;
     }
 
-    // Fast O(1) gate before recursing into `tnum_of`: rejects values that cannot yield known bits
-    // (such as unfacted params/loads or `add(param, 1)` loops) without recursive calls.
     const fn tnum_has_signal(self: &Self, b: &Body, v: Value) bool {
         if v == VNONE || (v & VFLAG) != 0 {
             return false;
@@ -27582,8 +25623,6 @@ extend Opt {
         return false;
     }
 
-    // Full tristate known-bit (`Tnum`) transfer: returns `(known_zero, known_one)` masked to `v`'s width,
-    // merging scoped branch/assumption facts (`KZERO_*`, `KONE_*`) with bounded structural propagation.
     fn tnum_of(self: &Self, pk: &Package, b: &Body, v: Value, depth: u32) (u64, u64) {
         if v == VNONE || (v & VFLAG) != 0 {
             return (0u64, 0u64);
@@ -27680,7 +25719,6 @@ extend Opt {
                 if (zb | ob) != 0 {
                     let (za, oa) = self.tnum_of(pk, b, t.a, depth - 1);
                     if (za | oa) != 0 {
-                        // `a - b = a + (~b) + 1`: compose two `tnum_add` steps.
                         let (nz, no) = Opt::tnum_add(ob & m, zb & m, m & ~1u64, 1u64, m);
                         let (rz, ro) = Opt::tnum_add(za, oa, nz, no, m);
                         skz = rz;
@@ -27748,7 +25786,6 @@ extend Opt {
             return;
         }
         if t.op == O_ICMP && !is_vec(b.type_of(t.a)) {
-            // Non-null pointer: `p != 0`.
             if t.aux == C_NE && b.type_of(t.a) == T_PTR {
                 if int_bits(b, t.b) == Some(0u64) && (t.a & VFLAG) == 0 {
                     self.enter(LOG_UB, NONNULL_KEY | t.a as u64, 1);
@@ -27756,8 +25793,6 @@ extend Opt {
                     self.enter(LOG_UB, NONNULL_KEY | t.b as u64, 1);
                 }
             }
-            // Known-zero / known-one bits and alignment from `(x & mask) == c`, `(x | mask) == c`,
-            // `(x % 2^k) == 0`, or direct `x == c`.
             if t.aux == C_EQ {
                 let (lhs, rhs_c) = if let Some(kc) = int_bits(b, t.b) {
                     (t.a, Some(kc))
@@ -27821,7 +25856,6 @@ extend Opt {
                     }
                 }
             }
-            // Known-one high prefix from `x >=u c` / `x >u c`.
             if (t.aux == C_UGE || t.aux == C_UGT) && (t.a & VFLAG) == 0 && is_int(b.type_of(t.a)) && b.type_of(t.a) != T_I128 {
                 if let Some(kc) = int_bits(b, t.b) {
                     let m = width_mask(b.type_of(t.a), pk.ptr_bytes);
@@ -27849,7 +25883,6 @@ extend Opt {
                     }
                 }
             }
-            // Known-zero high bits from `x <u 2^k` or `x <=u 2^k - 1`.
             if (t.aux == C_ULT || t.aux == C_ULE) && (t.a & VFLAG) == 0 {
                 if let Some(kc) = int_bits(b, t.b) {
                     let m = width_mask(b.type_of(t.a), pk.ptr_bytes);
@@ -27871,7 +25904,6 @@ extend Opt {
                 }
             }
         } else if t.op == O_FCMP && !is_vec(b.type_of(t.a)) {
-            // Ordered float comparison proves both operands non-NaN (`AF_NONNAN`), and `>= 0.0` / `> 0.0` adds sign facts.
             if t.aux >= C_OEQ && t.aux <= C_OGE {
                 let mut fa = AF_NONNAN as u32;
                 let mut fb = AF_NONNAN as u32;
@@ -27905,7 +25937,6 @@ extend Opt {
         }
     }
 
-    // Channel 4: ingest callee `BodySum.ret_rel` (`res <lc> arg`) into scoped `rel` / `ub` / `eq`.
     fn ingest_ret_rel(self: &mut Self, pk: &Package, b: &Body, res: Value, arg: Value, lc: u16) {
         if res == VNONE || arg == VNONE || (arg & VFLAG) != 0 || b.type_of(res) != b.type_of(arg) {
             return;
@@ -27936,7 +25967,6 @@ extend Opt {
         }
     }
 
-    // The 128-bit constant `(lo, hi)`, made in the entry block once per value.
     fn wconstant(self: &mut Self, b: &mut Body, lo: u64, hi: u64) Value {
         let h = mix(mix(O_WCONST as u64 | T_I128 as u64 << 8, lo), hi);
         let f = switch self.made.get(&h) {
@@ -27952,13 +25982,7 @@ extend Opt {
         return self.add_const(b, Inst { op: O_WCONST, ty: T_I128, aux: 0, a: w, b: 2, c: VNONE }, h);
     }
 
-    // Store `i` of block `k`, the last of stores of pieces of one integer value `x` (`x as u8`,
-    // `(x >> 16) as u16`, ...: `stored_piece`) through one address, with no other memory access between
-    // them (up to 3 instructions a byte back), that cover a contiguous range of 2, 4 or 8 of its bytes in
-    // its little-endian order: one store of that range of `x` at the lowest offset, the others dropped,
-    // untagged (LLVM's store merging). Byte stores in the reverse order store the range's bytes reversed
-    // (`Package.bswap`). A run that a store after `i` continues waits for that store. Every native target is
-    // little-endian. Whether it did.
+    // Assumes all native targets are little-endian; reverse-order byte runs require `Package.bswap`.
     fn combine_stores(self: &mut Self, pk: &Package, b: &mut Body, k: u32, i: u32) bool {
         let t = b.insts[i as usize];
         let (x, s0, n0) = stored_piece(b, t.b, pk.ptr_bytes);
@@ -27972,7 +25996,6 @@ extend Opt {
         }
         let bk = b.blocks[k as usize];
         let end = bk.start + bk.len;
-        // Each step goes forward one instruction of the block.
         let mut j = i + 1;
         for _ in 0..3 * w {
             if j >= end {
@@ -27992,7 +26015,6 @@ extend Opt {
             }
             j += 1;
         }
-        // Per byte of `x`, the offset its store writes (`i64::MIN`: none); the other stores of the run.
         let mut at = [i64::MIN; 8];
         for q in 0..n0 {
             at[(s0 + q) as usize] = t.c as i32 + q as i64;
@@ -28000,7 +26022,6 @@ extend Opt {
         let mut run = StaticVector::<u32, 8>::new();
         let mut bytes = n0 == 1;
         j = i;
-        // Each step goes back one instruction of the block: a piece's store, its shift and its truncation.
         for _ in 0..3 * w {
             if j == bk.start {
                 break;
@@ -28032,7 +26053,6 @@ extend Opt {
         if run.len() == 0 {
             return false;
         }
-        // The covered bytes `lo` to `hi`, every one between.
         let mut lo = w;
         let mut hi: u32 = 0;
         for q in 0..w {
@@ -28045,7 +26065,6 @@ extend Opt {
         if n != 2 && n != 4 && n != 8 {
             return false;
         }
-        // Byte `q` at `at[lo] + q - lo` (little-endian) or at `at[hi] + hi - q` (big-endian).
         let mut le = true;
         let mut be = pk.bswap && bytes;
         for q in lo..hi + 1 {
@@ -28093,10 +26112,6 @@ extend Opt {
         return true;
     }
 
-    // Decompose a load address `(ptr, disp)` into `(base, didx, dscale, total_off, dyn_ptr)` by peeling
-    // up to 4 `O_PTRADD` layers (`a + b * scale + c`) where `b` is absent, a constant, a dynamic value,
-    // or pointer-width `O_ADD`/`O_SUB` of a dynamic value and a constant. `dyn_ptr` records an existing
-    // `O_PTRADD(base, didx * dscale + 0)` when directly observed, else `VNONE`.
     const fn load_addr_key(self: &Self, pk: &Package, b: &Body, ptr: Value, disp: i64) (Value, Value, u16, i64, Value) {
         let mut base = self.val(ptr);
         let mut didx = VNONE;
@@ -28185,11 +26200,6 @@ extend Opt {
         return base, didx, dscale, off, dyn_ptr;
     }
 
-    // `or` or `add` `i` of block `k` that assembles a little-endian word from its bytes (`b0 | b1 << 8 | ...`
-    // or `b0 + (b1 << 8) + ...`, each the zero extension of a byte load, of consecutive bytes from one
-    // base+optional dynamic index): one load of the word, unaligned, when the byte loads are in the block
-    // and nothing between the first and `i` writes; a big-endian word (`b0 << 24 | ... | b3`) the load's
-    // bytes reversed (`Package.bswap`). Every native target is little-endian. Whether it did.
     fn combine_loads(self: &mut Self, pk: &Package, b: &mut Body, k: u32, i: u32) bool {
         let t = b.insts[i as usize];
         let n = type_bytes(t.ty, pk.ptr_bytes);
@@ -28206,7 +26216,6 @@ extend Opt {
         if opa != O_SHL && opa != O_ZEXT && opa != O_OR && opa != O_ADD || opb != O_SHL && opb != O_ZEXT && opb != O_OR && opb != O_ADD {
             return false;
         }
-        // Two adjacent half-width loads (`zext(load(p)) |/+ (zext(load(p + n/2)) << 4*n)`): one wide load.
         if (n == 4 || n == 8) && (opa == O_ZEXT && opb == O_SHL || opb == O_ZEXT && opa == O_SHL) {
             let hty = ast::pick(n == 8, T_I32, T_I16);
             let hsh = (n * 4) as u64;
@@ -28482,11 +26491,6 @@ extend Opt {
         return true;
     }
 
-    // `or` `i` of block `k` that no `or` reads, a tree of single-use `or`s containing at least 3
-    // equalities of one integer `x` with distinct constants within 64 of each other, `lo` the least:
-    // replace those equalities with `x - lo <=u span` and bit `x - lo` of the constants' mask (LLVM's
-    // bit tests for switches; from 0 when every constant is below 64), ORed with any remaining non-matching
-    // arms of the tree. Shared equality leaves are allowed when the fold still saves enough instructions.
     fn bit_set(self: &mut Self, pk: &Package, b: &mut Body, k: u32, i: u32) bool {
         let t = b.insts[i as usize];
         if is_vec(t.ty) || t.op != O_OR && t.op != O_AND {
@@ -28494,9 +26498,6 @@ extend Opt {
         }
         let is_and = t.op == O_AND;
         let cmp_aux = ast::pick(is_and, C_NE, C_EQ);
-        // A tree with at least 3 leaves must have at least one child of the same op (or an existing negated bit_set).
-        // For a 2-leaf tree of `x == c0 || x == c1` (or `x != c0 && x != c1`), fold adjacent pairs (`hi - lo == 1`)
-        // into `(x - lo) <=u 1` and 1-bit-diff pairs (`(c0 ^ c1) == 1 << bit`) into `(x | diff) == (c0 | diff)`.
         let ca_ok = (t.a & (VPARAM | VFLAG)) == 0 && (b.insts[t.a as usize].op == t.op || is_and && b.insts[t.a as usize].op == O_XOR || !is_and && b.insts[t.a as usize].op == O_AND) && b.insts[t.a as usize].ty == t.ty;
         let cb_ok = (t.b & (VPARAM | VFLAG)) == 0 && (b.insts[t.b as usize].op == t.op || is_and && b.insts[t.b as usize].op == O_XOR || !is_and && b.insts[t.b as usize].op == O_AND) && b.insts[t.b as usize].ty == t.ty;
         if !ca_ok && !cb_ok {
@@ -28600,7 +26601,6 @@ extend Opt {
         let mut stack = StaticVector::<Value, SET_MAX>::new();
         stack.push(t.a);
         stack.push(t.b);
-        // Each step takes a value off the stack; a matching child puts back two: at most 2 * SET_MAX steps.
         let mut had_bs = false;
         for _ in 0..2 * SET_MAX {
             if stack.len() == 0 {
@@ -28629,7 +26629,6 @@ extend Opt {
                         continue;
                     }
                 }
-                // Unpack an already-folded bit_set leaf so later if-converted compares merge into one mask.
                 let mut hit_v = v;
                 let mut bs_ok = !is_and;
                 if is_and && u.op == O_XOR && u.ty == t.ty && int_bits(b, u.b) == Some(1) && (u.a & (VPARAM | VFLAG)) == 0 && v as usize < self.icount.len() && self.icount[v as usize] == 1 {
@@ -28712,7 +26711,6 @@ extend Opt {
         if stack.len() != 0 || eq_x.len() < min_cnt as usize {
             return false;
         }
-        // Pick the variable `x` with the most equality leaves (>= min_cnt) whose constants fit in 64 bits.
         let mut best_x = VNONE;
         let mut best_n: u32 = 0;
         let mut best_lo = u64::MAX;
@@ -28773,12 +26771,10 @@ extend Opt {
         if mask.count_ones() < min_cnt as usize {
             return false;
         }
-        // Require a net instruction-count win when some leaf compares remain live for other readers.
         let min_saved = ast::pick(lo == 0, 4u32, 5u32);
         if dead_cmps < best_n && dead_cmps + best_n - 1 < min_saved {
             return false;
         }
-        // Contiguous bitmask `{lo_bit..=best_hi}` folds into a single unsigned range compare without shift/mask.
         let tz = mask.trailing_zeros() as u64;
         let msh = mask >> tz;
         if msh != ~0u64 && (msh & msh + 1) == 0 {
@@ -28812,7 +26808,6 @@ extend Opt {
         if type_bits(ty, pk.ptr_bytes) < 64 {
             d64 = self.before(b, k, i, Inst { op: O_ZEXT, ty: T_I64, aux: 0, a: d, b: VNONE, c: VNONE });
         }
-        // The amount within the width: the range test discards the bit past it.
         let k63 = self.constant(b, T_I64, 63);
         let amt = self.before(b, k, i, Inst { op: O_AND, ty: T_I64, aux: 0, a: d64, b: k63, c: VNONE });
         let mv = self.constant(b, T_I64, mask);
@@ -28838,7 +26833,6 @@ extend Opt {
                 };
             }
         } else if extras.len() == 0 {
-            // The range test is 0 or 1: it keeps bit 0 of the shifted mask alone.
             b.insts[i as usize] = Inst { op: O_AND, ty: t.ty, aux: 0, a: inr, b: low, c: VNONE };
         } else {
             let mut acc = self.before(b, k, i, Inst { op: O_AND, ty: t.ty, aux: 0, a: inr, b: low, c: VNONE });
@@ -28853,18 +26847,6 @@ extend Opt {
         return true;
     }
 
-    // Branch `t`, instruction `i` ending block `k`, one edge of which enters a failure block `f` (no
-    // parameters, ending the program) when a length `n` is at most a constant or an index `x + c` is at
-    // least `n` (`check_form`): along the chain of blocks its other side starts, each entered by the one
-    // before alone (by a check's other side or a jump, whose arguments the chain's parameters take: an
-    // inlined copy's, which the walk forwards later), running only what writes no memory and cannot trap,
-    // up to COALESCE_BLOCKS checks of the same form into `f` or its twin (`dead_twins`, which `thread`
-    // merges later): this check fails as any of them would, and the later ones pass (their comparisons
-    // constants): `a[0] + a[1] + a[2] + a[3]` checks `n <=u 3` once. Nothing between the checks can be seen
-    // when one fails, and the failure blocks do the same. An index check keeps its own test beside the
-    // greatest one's, and `n` is at most `isize::MAX`, so no index between the two wraps. The new condition,
-    // placed at the end of `k` (`placed_at`: nothing runs before a terminator); VNONE when not (RyuJIT's
-    // bounds check coalescing).
     fn coalesce_checks(self: &mut Self, pk: &Package, b: &mut Body, k: u32, i: u32, t: Inst) Value {
         let (f, on_true, code, l, r) = check_parts(b, t);
         if f == NONE {
@@ -28875,7 +26857,6 @@ extend Opt {
         if n == VNONE {
             return VNONE;
         }
-        // An index check's length is at most `isize::MAX` (the later checks' lengths are the same value).
         if x != VNONE {
             let hi_n = self.ubound(pk, b, n, UB_DEPTH);
             if hi_n.is_none() || hi_n.unwrap() > width_mask(b.type_of(n), pk.ptr_bytes) >> 1 {
@@ -28886,14 +26867,12 @@ extend Opt {
         let mut later = StaticVector::<u32, COALESCE_BLOCKS>::new();
         let mut later_on = StaticVector::<bool, COALESCE_BLOCKS>::new();
         let mut ok = ast::pick(on_true, t.c, t.b);
-        // Each step takes one block of the chain.
         for _ in 0..COALESCE_BLOCKS * 2 {
             let s = b.edge_target(ok);
             if s == k || self.pred_at[s as usize + 1] - self.pred_at[s as usize] != 1 || (b.blocks[s as usize].flags & BLOCK_RARE) != 0 || later.len() == COALESCE_BLOCKS {
                 break;
             }
             let sb = b.blocks[s as usize];
-            // The block's parameters are the edge's arguments.
             for q in 0..b.edge_nargs(ok) {
                 if self.cmap.len() < COALESCE_PARAMS {
                     let v = self.resolved(b.edge_arg(ok, q));
@@ -28906,7 +26885,6 @@ extend Opt {
                 free = free && !writes_memory(u) && !(u.op >= O_SDIV && u.op <= O_UREM) && u.op != O_PANIC && (u.op != O_LOAD || (u.aux & MEM_VOLATILE) == 0);
             }
             let u = term(b, s);
-            // A jump on (an inlined copy's return into its continuation) continues the chain.
             if free && u.op == O_JMP {
                 ok = u.a;
                 continue;
@@ -28919,8 +26897,6 @@ extend Opt {
                 break;
             }
             let (gn, gx, gc) = self.check_form(pk, b, gcode, gl, gr);
-            // The comparison is its block's own: every use of it then follows this branch's other edge,
-            // where it is decided.
             if gn == VNONE || !self.same_read(b, k, n, gn) || x == VNONE != (gx == VNONE) || x != VNONE && !self.same_read(
                 b,
                 k,
@@ -28937,8 +26913,6 @@ extend Opt {
         if later.len() == 0 || cmax == c0 {
             return VNONE;
         }
-        // The later checks pass: each comparison is the constant its pass reads (0 where the failure block is
-        // its true side).
         for q in 0..later.len() {
             let j = later[q];
             b.insts[j as usize] = iconst(T_I8, later_on[q] as u64 ^ 1);
@@ -28946,7 +26920,6 @@ extend Opt {
         let ty = b.type_of(n);
         let cv = self.constant(b, ty, cmax);
         if x == VNONE {
-            // `n <=u cmax` fails.
             return self.placed_at(
                 b,
                 k,
@@ -28954,7 +26927,6 @@ extend Opt {
                 Inst { op: O_ICMP, ty: T_I8, aux: ast::pick(on_true, C_ULE, C_UGT), a: n, b: cv, c: VNONE },
             );
         }
-        // `x + cmax >=u n` fails too.
         let sum = self.placed_at(b, k, i, Inst { op: O_ADD, ty: ty, aux: 0, a: x, b: cv, c: VNONE });
         let top = self.placed_at(
             b,
@@ -28970,11 +26942,8 @@ extend Opt {
         );
     }
 
-    // Value `v` as the walk replaced it, with the chain's parameters as the arguments its edges pass
-    // (`coalesce_checks`).
     const fn resolved(self: &Self, v: Value) Value {
         let mut x = self.val(v);
-        // Each step reads one parameter back: the map holds each once.
         for _ in 0..COALESCE_PARAMS {
             if (x & VPARAM) == 0 || (x & VFLAG) != 0 || x == VNONE {
                 return x;
@@ -28993,9 +26962,6 @@ extend Opt {
         return x;
     }
 
-    // Whether value `x` of block `k` or before it and value `y` of the chain after `k` are the same
-    // (`coalesce_checks`, whose chain writes no memory): one value, or loads of one type at one offset from
-    // one address, the first in `k` with no write after it.
     const fn same_read(self: &Self, b: &Body, k: u32, x: Value, y: Value) bool {
         if x == y {
             return true;
@@ -29019,7 +26985,6 @@ extend Opt {
         return true;
     }
 
-    // `check_shape` of a check of the walk (`coalesce_checks`): its values as the chain's edges pass them.
     fn check_form(self: &Self, pk: &Package, b: &Body, code: u16, l: Value, r: Value) (Value, Value, u64) {
         return check_shape(b, pk.ptr_bytes, code, self.resolved(l), self.resolved(r), |v: Value| self.resolved(v));
     }
@@ -29055,17 +27020,10 @@ extend Opt {
         return self.placed_at(b, k, i, cmp);
     }
 
-    // `and` `i` of block `k` of two comparisons of one integer `x` with constants, each of which holds on
-    // one interval of `x` (signed or unsigned, the same for both): `x` in their intersection [`lo`, `hi`],
-    // one unsigned comparison `x - lo <=u hi - lo`; an `or` of two such, `x` out of the intersection of
-    // their opposites, `x - lo >u hi - lo` (LLVM InstCombine's range checks). Whether it did.
     fn range_check(self: &mut Self, pk: &Package, b: &mut Body, k: u32, i: u32) bool {
         return self.range_emit(pk, b, k, i, i, true) != VNONE;
     }
 
-    // `range_check` of `and` or `or` value `v`, which the walk placed at the end of block `k` (`hoisted`, a
-    // return diamond's select of two comparisons): the new comparison, placed after it, with instruction
-    // `i`'s location; VNONE when `v` is no such range.
     fn range_placed(self: &mut Self, pk: &Package, b: &mut Body, k: u32, i: u32, v: Value) Value {
         if (v & (VPARAM | VFLAG)) != 0 || v == VNONE {
             return VNONE;
@@ -29073,8 +27031,6 @@ extend Opt {
         return self.range_emit(pk, b, k, i, v, false);
     }
 
-    // Instruction `t`, with instruction `i`'s location, at the end of block `k` after the ones the walk
-    // moved there (`hoisted`). The value it is.
     fn placed_at(self: &mut Self, b: &mut Body, k: u32, i: u32, t: Inst) Value {
         let v = b.push_at(t, i);
         self.repl.push(VNONE);
@@ -29085,16 +27041,11 @@ extend Opt {
         return v;
     }
 
-    // `and` or `or` `i` (block `k`) of two comparisons of one value `x` with two others in one direction:
-    // one comparison with their minimum or maximum (`x <u a && x <u b` is `x <u umin(a, b)`, `x >=u a ||
-    // x >=u b` is `x >=u umin(a, b)`; the maximum for the other two; signed the same), as a loop that
-    // stops at the end of either of two slices tests (`zip`). Whether it did.
     fn bound_min(self: &mut Self, b: &mut Body, k: u32, i: u32) bool {
         let t = b.insts[i as usize];
         if !is_op(b, t.a, O_ICMP) || !is_op(b, t.b, O_ICMP) || t.a == t.b {
             return false;
         }
-        // Each as `x c y` with `x` the shared value.
         let p = b.insts[t.a as usize];
         let q = b.insts[t.b as usize];
         let (x, pc, pa, qc, qa) = if p.a == q.a {
@@ -29111,15 +27062,12 @@ extend Opt {
         if x == VNONE || pc != qc || pc == C_EQ || pc == C_NE || pa == qa || !is_int(b.type_of(x)) || b.type_of(x) == T_I128 {
             return false;
         }
-        // `x` below the bound (`<`, `<=`): `and` takes the minimum; above it, `or` does.
         let below = pc == C_ULT || pc == C_ULE || pc == C_SLT || pc == C_SLE;
         let min = below == (t.op == O_AND);
         let signed = pc >= C_SLT && pc <= C_SGE;
         let ty = b.type_of(pa);
         let c = Inst { op: O_ICMP, ty: T_I8, aux: ast::pick(signed, C_SLT, C_ULT), a: pa, b: qa, c: VNONE };
         let h = self.inner[k as usize];
-        // Of two bounds from before the loop: in its preheader, where versioning reads a bound from before
-        // the loop (`lir::loops`' `checks`).
         let m = if h != NONE && self.preh[h as usize] != NONE && self.outside(pa, h) && self.outside(qa, h) {
             let pb = self.preh[h as usize];
             let at = b.blocks[pb as usize].start + b.blocks[pb as usize].len - 1;
@@ -29139,7 +27087,6 @@ extend Opt {
                 i,
                 Inst { op: O_SELECT, ty: ty, aux: 0, a: lt, b: ast::pick(min, pa, qa), c: ast::pick(min, qa, pa) },
             );
-            // The minimum or maximum, made before `i`, leaves its loop in one more walk.
             self.refold = true;
             m
         };
@@ -29240,7 +27187,6 @@ extend Opt {
             if !ex2_true && !ex2_false {
                 continue;
             }
-            // `s` does nothing but its branch: loads and pure instructions alone.
             let sb = b.blocks[s as usize];
             let mut quiet = true;
             for j in sb.start..sb.start + sb.len - 1 {
@@ -29310,19 +27256,15 @@ extend Opt {
                 false,
             );
             b.insts.index_mut(i as usize).a = both;
-            // `s` goes on: its branch on the constant that takes the other side.
             let on = self.constant(b, T_I8, (!ex2_true) as u64);
             let ti = sb.start + sb.len - 1;
             b.insts.index_mut(ti as usize).a = on;
-            // `join_out` already ran on `k` under the narrower condition `t.a`, and `s -> x` is now dead;
-            // invalidate `x`'s join facts for this walk.
             self.set_jat(x, JOIN_BAD);
             return true;
         }
         return false;
     }
 
-    // Whether edges `e` and `f` pass the same values.
     const fn args_alike(self: &Self, b: &Body, e: u32, f: u32) bool {
         if b.edge_nargs(e) != b.edge_nargs(f) {
             return false;
@@ -29335,10 +27277,6 @@ extend Opt {
         return true;
     }
 
-    // `and` `i` (block `k`) of `x != 0` and `(x & (x - 1)) == 0`, either order, `x` an integer: whether `x`
-    // is a power of two, in place `popcnt(x) == 1` where the target counts bits in one instruction
-    // (`Package.popcnt`), else `(x ^ (x - 1)) >u x - 1`; the `or` of their opposites `!=`, `<=u` (LLVM's
-    // expansion of `ctpop(x) == 1` without a population count). Whether it did.
     fn pow2_test(self: &mut Self, pk: &Package, b: &mut Body, k: u32, i: u32) bool {
         let t = b.insts[i as usize];
         let neg = t.op == O_OR;
@@ -29381,9 +27319,6 @@ extend Opt {
         return false;
     }
 
-    // Comparison `i` of an extended value with a constant its type holds, or of two values extended the
-    // same way from one type: the comparison of the narrow values (an equality or an order that the
-    // extension keeps: unsigned for `zext`, signed for `sext`). Whether it did.
     fn narrow_cmp(self: &mut Self, pk: &Package, b: &mut Body, i: u32) bool {
         let t = b.insts[i as usize];
         if (t.aux == C_EQ || t.aux == C_NE) && !is_vec(b.type_of(t.a)) && int_bits(b, t.b) == Some(0u64) && is_op(
@@ -29427,7 +27362,6 @@ extend Opt {
         let nb = type_bits(nt, pk.ptr_bytes);
         let c = kv.unwrap() & width_mask(wt, pk.ptr_bytes);
         let low = c & width_mask(nt, pk.ptr_bytes);
-        // The constant is an extension of its low bits the same way.
         let fits = if sg {
             let top = (low >> (nb - 1) as u64 & 1) != 0;
             let ext = if top {
@@ -29451,18 +27385,12 @@ extend Opt {
         return true;
     }
 
-    // Truncation `i` (block `k`) of an addition, subtraction, product, bitwise operation or left shift by
-    // less than its width of a value extended from its type or a narrower one and a constant: that
-    // operation at its type on the value
-    // (extended the same way to it) and the constant's low bits (the result's low bits are the
-    // operands'), simplified. Whether it did.
     fn narrow_const(self: &mut Self, pk: &Package, b: &mut Body, k: u32, i: u32) bool {
         let t = b.insts[i as usize];
         if !is_int(t.ty) || (t.a & (VPARAM | VFLAG)) != 0 || t.a == VNONE {
             return false;
         }
         let w = b.insts[t.a as usize];
-        // A left shift by less than the narrow width: its low bits are the shifted value's.
         let shl = w.op == O_SHL && int_bits(b, w.b).is_some() && int_bits(b, w.b).unwrap() < type_bits(
             t.ty,
             pk.ptr_bytes,
@@ -29506,9 +27434,6 @@ extend Opt {
         return true;
     }
 
-    // Bit count `i` (block `k`) of a zero-extended integer: the count of the narrow one (`clz` plus the
-    // extension's bits); `ctz` of one with the bit above it set (`x as u64 | 1 << 32`, a zero counting
-    // the narrow width) the same. Whether it did.
     fn narrow_count(self: &mut Self, pk: &Package, b: &mut Body, k: u32, i: u32) bool {
         let t = b.insts[i as usize];
         if !is_int(t.ty) || t.ty == T_I128 || (t.a & (VPARAM | VFLAG)) != 0 || t.a == VNONE {
@@ -29516,11 +27441,9 @@ extend Opt {
         }
         let mut x = b.insts[t.a as usize];
         let wide = type_bits(t.ty, pk.ptr_bytes);
-        // The narrow count keeps `CNT_NONZERO` but of the bit above (its narrow operand may be 0).
         let mut aux = t.aux;
         if t.op == O_CTZ && x.op == O_OR {
             aux = 0;
-            // The bit right above the narrow value, the other operand a zero extension.
             let (e, c) = if int_bits(b, x.b).is_some() {
                 (x.a, int_bits(b, x.b))
             } else {
@@ -29542,7 +27465,6 @@ extend Opt {
         if !is_int(nt) || narrow < 8 || narrow >= wide || nt == T_I128 {
             return false;
         }
-        // A count of an extension something else reads: the narrow count extends its operand again.
         if t.op == O_POPCNT {
             self.readers(b);
             if t.a as usize < self.icount.len() && self.icount[t.a as usize] > 1 {
@@ -29560,10 +27482,6 @@ extend Opt {
         return true;
     }
 
-    // Equality `i` (block `k`) of a signed remainder by 2^s, in the form `divide_signed` gives it
-    // (`n - ((n + bias) & -2^s)`), with a constant `c`: `n`'s low `s` bits and its sign against `c`'s, or
-    // its low bits against 0 for `c` 0; a constant when no remainder is `c` (LLVM InstCombine's
-    // `X srem 2^s == C`). Whether it did.
     fn srem_cmp(self: &mut Self, pk: &Package, b: &mut Body, k: u32, i: u32) bool {
         let t = b.insts[i as usize];
         if t.aux != C_EQ && t.aux != C_NE || (t.a & (VPARAM | VFLAG)) != 0 || t.a == VNONE {
@@ -29611,7 +27529,6 @@ extend Opt {
         let sign = 1u64 << w - 1;
         let mask = p - 1;
         let neg = (cv & sign) != 0;
-        // The remainders lie in (-2^s, 2^s): a `c` outside never equals one.
         let mag = if neg {
             0u64.wrapping_sub(cv) & wm
         } else {
@@ -29635,8 +27552,6 @@ extend Opt {
         return true;
     }
 
-    // Equality `i` of two same-block values masked by the same non-zero constant (`(x & m) == (y & m)` ->
-    // `((x ^ y) & m) == 0`): saves an `and` and lets power-of-two masks lower to `eor; tbz/tbnz`.
     fn masked_eq_cmp(self: &mut Self, pk: &Package, b: &mut Body, k: u32, i: u32) bool {
         let t = b.insts[i as usize];
         if t.aux != C_EQ && t.aux != C_NE || (t.a & (VPARAM | VFLAG)) != 0 || t.a == VNONE || (t.b & (VPARAM | VFLAG)) != 0 || t.b == VNONE {
@@ -29666,10 +27581,6 @@ extend Opt {
         return true;
     }
 
-    // `or` `i` whose every byte is a byte of one value `x` of its type, through `or`s, shifts by whole bytes
-    // and masks of whole bytes (`bytes_of`): `x` when each byte keeps its place, `x`'s bytes reversed
-    // (`O_BSWAP`, `Package.bswap`) when each takes the mirrored one (LLVM's byte swap idiom). Whether it
-    // did.
     fn byte_perm(self: &mut Self, pk: &Package, b: &mut Body, i: u32) bool {
         let t = b.insts[i as usize];
         let n = type_bytes(t.ty, pk.ptr_bytes);
@@ -29680,7 +27591,6 @@ extend Opt {
             return false;
         }
         let mut src = VNONE;
-        // A tree of shared parts expands: 16 steps a byte covers the halving steps of 8 bytes.
         let mut budget: u32 = 16 * n;
         let mut by = [NOBYTE; 8];
         if !self.bytes_of(b, n, i, &mut src, &mut by, &mut budget) {
@@ -29703,10 +27613,6 @@ extend Opt {
         return true;
     }
 
-    // Into `by`, for each of the `n` bytes of value `v` (of the type of the `or` at hand), the byte of `src`
-    // it is (NOBYTE: 0), through `or`s of disjoint bytes, shifts by whole bytes and `and`s with masks of
-    // whole bytes; any other value (or the first one past `budget` steps) is `src` itself, which must be the
-    // same everywhere. False when it is not.
     fn bytes_of(self: &Self, b: &Body, n: u32, v0: Value, src: &mut Value, by: &mut [u8; 8], budget: &mut u32) bool {
         if *budget == 0 {
             return false;
@@ -29795,13 +27701,6 @@ extend Opt {
         return true;
     }
 
-    // The return slot (C++'s named return value, LLVM's sret promotion): the body's result pointer (the
-    // parameter after the signature's) is read only by one whole copy into it from a slot, right before a
-    // return, and that slot's address only addresses loads, stores, copies and fills of a slot no more
-    // aligned than the result: the slot is the result's memory, and the copy goes. The caller passes memory
-    // no other pointer of the call reaches. Not in a body that may unwind (a `panic`, a call of a body that
-    // may not come back, an indirect call), which would leave that memory half written for the code a panic
-    // unwinds to (`result_into` passes real objects as results). Whether it did.
     pub(package) fn return_slot(self: &mut Self, pk: &Package, b: &mut Body) bool {
         if b.sig == NONE || (b.pool[b.sig as usize + 2] & AGG) == 0 {
             return false;
@@ -29854,7 +27753,6 @@ extend Opt {
         if b.slots[s as usize].size != size || b.slots[s as usize].align_log2 as u32 > b.pool[l + 1] {
             return false;
         }
-        // Each use of the slot's address: an access's address, a copy's or fill's memory.
         for k in 0..b.blocks.len() {
             let bk = b.blocks[k];
             for i in bk.start..bk.start + bk.len {
@@ -29893,7 +27791,6 @@ extend Opt {
         return true;
     }
 
-    // Whether layouts `l1` and `l2` in `b.pool` describe the exact same aggregate ABI.
     const fn same_layout(b: &Body, l1: u32, l2: u32) bool {
         if l1 == l2 {
             return true;
@@ -29912,8 +27809,6 @@ extend Opt {
         return true;
     }
 
-    // Classify pointer `v` relative to local slot `s` (kind 1) or return pointer `rp` (kind 2)
-    // through constant `O_PTRADD` hops, returning `(kind, byte_offset)`.
     const fn ft_base_off(b: &Body, v0: Value, s: u32, rp: Value) (u8, i64) {
         let mut v = v0;
         let mut off: i64 = 0;
@@ -29938,8 +27833,6 @@ extend Opt {
         return (0, 0);
     }
 
-    // Whether arm block `arm` solely re-wraps variant `arm_tag` from callee slot `s` into `rp` and returns,
-    // with no side effects, drops, or payload mutations.
     const fn ft_arm_ok(
         b: &Body,
         arm: u32,
@@ -30002,7 +27895,6 @@ extend Opt {
                     }
                     return false;
                 }
-                // Payload store: must copy verbatim from `s + doff` loaded in this arm or after `call_i` in `call_blk`.
                 if sv == VNONE || (sv & (VPARAM | VFLAG)) != 0 {
                     return false;
                 }
@@ -30053,10 +27945,6 @@ extend Opt {
         return wrote_tag && !tmp_active;
     }
 
-    // Transparent `Result`/`Option`/enum tail-call forwarding: when a call writes an identical-layout
-    // aggregate enum into a local slot (or returns a scalar niche enum), is immediately branched or switched
-    // Verify `rp` never escapes and is only written in blocks that terminate in `O_RET` (so no prior
-    // write to `rp` can precede any tail call in a branching block, and no call can alias `rp`).
     fn ft_rp_safe(self: &mut Self, b: &Body, rp: Value) bool {
         for k in 0..b.blocks.len() {
             let bk = b.blocks[k];
@@ -30086,9 +27974,6 @@ extend Opt {
         return true;
     }
 
-    // on its tag, and every reachable arm solely unwraps and re-wraps the identical tag + payload into the
-    // caller's return slot/value before `O_RET`, forward directly into `call ..., rp; ret` (or `v = call; ret v`)
-    // so `tail_self` and sibling tail-call emission (`jmp`/`b`/`return_call`) apply.
     pub(package) fn forward_tail_enum(self: &mut Self, pk: &Package, b: &mut Body) bool {
         let _ = pk;
         if b.naked || b.sig == NONE || b.blocks.len() < 3 {
@@ -30102,7 +27987,6 @@ extend Opt {
                 return false;
             }
             let ret_ty = ret_word as u8;
-            // Scalar niche-enum forwarding: `v = call @f(...); br (v == c), b_eq(ret c), b_ne(ret v)`.
             for k in 0..b.blocks.len() {
                 let bk = b.blocks[k];
                 if bk.len < 3 {
@@ -30134,7 +28018,6 @@ extend Opt {
                 if tc.op != O_CALL && tc.op != O_CALLIND || tc.ty != ret_ty {
                     continue;
                 }
-                // Nothing with side effects between `cv` and `br_i`.
                 let mut pure_after = true;
                 for i in cv + 1..br_i {
                     let ti = b.insts[i as usize];
@@ -30188,7 +28071,6 @@ extend Opt {
             }
             return changed;
         }
-        // Aggregate (`AGG`) sret enum forwarding.
         let np = b.pool[b.sig as usize];
         let e0 = b.blocks[0];
         if e0.param_len as u32 <= np {
@@ -30198,7 +28080,7 @@ extend Opt {
         let ret_layout = ret_word & ~AGG;
         let ret_size = b.pool[ret_layout as usize];
         let ret_align = b.pool[ret_layout as usize + 1];
-        let mut rp_checked: u8 = 0; // 0 = unchecked, 1 = safe, 2 = unsafe
+        let mut rp_checked: u8 = 0;
         for k in 0..b.blocks.len() {
             let bk = b.blocks[k];
             if bk.len < 3 {
@@ -30209,7 +28091,6 @@ extend Opt {
             if term.op != O_BR && term.op != O_SWITCH {
                 continue;
             }
-            // Find the last call in block `k` with matching aggregate return layout into a local slot `s`.
             let mut ci = NONE;
             let mut s = NONE;
             for i in bk.start..term_i {
@@ -30238,7 +28119,6 @@ extend Opt {
             if b.slots[s as usize].size != ret_size || b.slots[s as usize].align_log2 as u32 > ret_align {
                 continue;
             }
-            // Ensure `s` is not also passed as a non-sret input argument of `tc`.
             let mut s_in_args = false;
             for q in 0..c_np {
                 let a = b.pool[(tc.c + q) as usize];
@@ -30251,7 +28131,6 @@ extend Opt {
             if s_in_args {
                 continue;
             }
-            // Verify every instruction between `ci` and `term_i` is pure or a non-volatile load from `s`.
             let mut after_ok = true;
             for i in ci + 1..term_i {
                 let t = b.insts[i as usize];
@@ -30270,7 +28149,6 @@ extend Opt {
             if !after_ok {
                 continue;
             }
-            // Trace the tag value feeding `term` back to a `MEM_RANGE`-bounded load from `s + tag_off`.
             let mut cond_val = VNONE;
             let mut br_c0: u64 = 0;
             let mut br_eq = true;
@@ -30297,7 +28175,6 @@ extend Opt {
             } else {
                 cond_val = term.a;
             }
-            // Unwrap a single `O_ZEXT` / `O_SEXT` / `O_TRUNC` to the tag load in `k` after `ci`.
             let mut tag_v = cond_val;
             if tag_v != VNONE && (tag_v & (VPARAM | VFLAG)) == 0 && tag_v > ci && tag_v < term_i {
                 let tt = b.insts[tag_v as usize];
@@ -30319,7 +28196,6 @@ extend Opt {
             let tag_off = toff0 + (tag_ld.c as i32) as i64;
             let tag_ty = tag_ld.ty;
             let max_tag = tag_ld.b as u64;
-            // Verify every arm of `term`.
             let mut all_ok = true;
             if term.op == O_BR {
                 if max_tag != 1 || br_c0 > 1 {
@@ -30403,7 +28279,6 @@ extend Opt {
             if rp_checked == 2 {
                 break;
             }
-            // Collapse block `k` directly into `call @callee(..., rp); ret`.
             let new_at = b.pool.len() as u32;
             for q in 0..c_np {
                 let a = b.pool[(tc.c + q) as usize];
@@ -30425,7 +28300,6 @@ extend Opt {
         return changed;
     }
 
-    // Unsigned upper bound on `v` implied by `cmp` (`O_ICMP`) evaluating to `want_true`, or `u64::MAX`.
     const fn h2s_icmp_ub(b: &Body, cmp: Inst, v: Value, want_true: bool, bits: u32, max_v: u64, nonneg: bool) u64 {
         if cmp.op != O_ICMP || cmp.aux > C_UGE {
             return u64::MAX;
@@ -30508,7 +28382,6 @@ extend Opt {
         return u64::MAX;
     }
 
-    // Whether integer value `v` is provably non-negative (`>=s 0`) at instruction `at_inst` (or block end if NONE) of block `blk`.
     fn h2s_is_nonneg(self: &Self, pk: &Package, b: &Body, blk: u32, at_inst: u32, v: Value) bool {
         if v == VNONE || (v & VFLAG) != 0 {
             return false;
@@ -30538,7 +28411,6 @@ extend Opt {
                 return true;
             }
         }
-        // Check dominating `O_ASSUME(AK_COND, v >=s 0)` along dominator chain.
         let mut cur = blk;
         for _ in 0..32u32 {
             if cur == NONE || cur as usize >= b.blocks.len() {
@@ -30573,10 +28445,6 @@ extend Opt {
         return false;
     }
 
-    // Proved unsigned upper bound on integer value `v` at instruction `at_inst` (or block end if NONE) of
-    // block `blk` (requiring `K_DOM`), combining constants, `int_bounds`, `Body.bools`/`ranges`/`field_ranges`,
-    // callee `BodySum` return ranges, structural arithmetic/select/`min(x, K)`, dominating `O_ASSUME`,
-    // dominating `O_BR` guards, and bounded block parameters. Returns `u64::MAX` when unknown.
     fn h2s_ubound(self: &Self, pk: &Package, b: &Body, blk: u32, at_inst: u32, v: Value, depth: u32) u64 {
         if v == VNONE || (v & VFLAG) != 0 {
             return u64::MAX;
@@ -30591,7 +28459,6 @@ extend Opt {
             return k & mask;
         }
         let mut best = u64::MAX;
-        // 1. Entry param ranges & bools.
         if (v & VPARAM) != 0 {
             let ep = entry_param(b, v);
             if ep != NONE {
@@ -30604,7 +28471,6 @@ extend Opt {
                     }
                 }
             } else if depth != 0 {
-                // Non-entry block parameter: max upper bound across non-self incoming edge arguments.
                 let pidx = v & ~VPARAM;
                 let mut pb: u32 = NONE;
                 for q in 0..self.order.len() {
@@ -30656,14 +28522,12 @@ extend Opt {
                 }
             }
         } else {
-            // 2. Instruction-local structural bounds (`int_bounds`, `field_ranges`, `csums`, arithmetic, select).
             let (_, ib_hi) = int_bounds(b, v, pk.ptr_bytes, 3);
             if ib_hi < best {
                 best = ib_hi;
             }
             let t = b.insts[v as usize];
             if t.op == O_LOAD && b.field_ranges.len() != 0 && (t.aux & MEM_VOLATILE) == 0 {
-                // Valid if load is in entry block 0 before any memory write.
                 if self.blk_of[v as usize] == 0 {
                     let mut clean = true;
                     let e0 = b.blocks[0];
@@ -30753,7 +28617,6 @@ extend Opt {
                     if ua != u64::MAX && ub != u64::MAX {
                         best = best.min(ua.max(ub));
                     }
-                    // Detect `min(x, C)`: `select(x <u C || x <=u C, x, C)` or `select(x >u C || x >=u C, C, x)`.
                     if t.a != VNONE && (t.a & (VPARAM | VFLAG)) == 0 {
                         let cmp = b.insts[t.a as usize];
                         if cmp.op == O_ICMP {
@@ -30771,7 +28634,6 @@ extend Opt {
                 }
             }
         }
-        // 3. Dominating `O_ASSUME(AK_COND, icmp)` and single-predecessor dominating `O_BR` guards up to block 0.
         let nn = self.h2s_is_nonneg(pk, b, blk, at_inst, v);
         let mut cur = blk;
         for _ in 0..32u32 {
@@ -30826,9 +28688,6 @@ extend Opt {
         return best;
     }
 
-    // Constant OR proved upper-bounded byte layout `(size, align_log2, zeroed)` for a stack-promotable
-    // Classify an `ALLOC_FRESH` call: `(kind, arg0, arg1)` where `kind` is 0=none, 1=single size (`arg0`),
-    // 2=calloc (`arg0` * `arg1`), 3=aligned (`arg0` = size, `arg1` = align).
     const fn alloc_kind_args(pk: &Package, b: &Body, t: Inst) (u8, Value, Value) {
         let raw = pk.spell(pk.syms[b.syms[t.a as usize] as usize].name);
         let nm = if raw.starts_with("__sc_x_") {
@@ -30861,7 +28720,6 @@ extend Opt {
         return (sz as u32, (al.trailing_zeros() as u8).max(4), zero);
     }
 
-    // `ALLOC_FRESH` call at instruction `at_inst` in block `blk`, or `(0, 0, false)`. Requires `K_DOM`.
     fn alloc_layout_ub(self: &Self, pk: &Package, b: &Body, blk: u32, at_inst: u32, t: Inst) (u32, u8, bool) {
         let (csz, cal, cz) = Opt::alloc_layout(pk, b, t);
         if csz != 0 {
@@ -30895,7 +28753,6 @@ extend Opt {
         return Opt::validate_alloc_layout(sz, al, zero);
     }
 
-    // Constant byte layout `(size, align_log2, zeroed)` for a stack-promotable `ALLOC_FRESH` call, or `(0, 0, false)`.
     const fn alloc_layout(pk: &Package, b: &Body, t: Inst) (u32, u8, bool) {
         let (kind, a0, a1) = Opt::alloc_kind_args(pk, b, t);
         let mut sz: u64 = 0;
@@ -30921,13 +28778,6 @@ extend Opt {
         return Opt::validate_alloc_layout(sz, al, zero);
     }
 
-    // The allocations (`ALLOC_FRESH` by the name, a `realloc` of null alone, at most FRESH_MAX) whose pointer
-    // only stores write through, equalities with null test and one free (`ALLOC_FREE`) takes, which every
-    // path from the allocation to a return or back to it passes once: they go with their stores and free, and
-    // the tests fold as for a block that exists (LLVM InstCombine's removal of unused allocations). Any
-    // remaining non-escaping constant-size allocation (`<= H2S_MAX_ONE`) freed once on every non-null path
-    // promotes to a private stack slot (`heap2stack`) for SROA/mem2reg. The runtime's leak tracker counts
-    // such a pair as nothing either. Whether any went or promoted.
     pub(package) fn dead_allocs(self: &mut Self, pk: &Package, b: &mut Body) bool {
         let mut has_fresh_sym = false;
         for s in 0..b.syms.len() {
@@ -30953,7 +28803,6 @@ extend Opt {
         if self.fresh.len() == 0 {
             return false;
         }
-        // Each instruction's uses (`ops`), each allocation's block (`blk_of`).
         self.tables(pk, b, K_GRAPH);
         fill(&mut self.fresh_ok, self.fresh.len(), true);
         fill(&mut self.fresh_free, self.fresh.len(), NONE);
@@ -31017,9 +28866,6 @@ extend Opt {
             dead_mask |= 1u32 << f as u32;
             any = true;
         }
-        // Promote remaining non-escaping constant-size OR proved upper-bounded dynamic allocations
-        // (`<= H2S_MAX_ONE`), including `phi(alloc, null)` / `select(alloc, null)`, multi-free exit paths,
-        // non-escaping callees (`call_no_escape`), and bounded `realloc` chains, to private stack slots.
         let mut h2s_cands: u32 = 0;
         let mut h2s_sz: [u32; FRESH_MAX] = [0; FRESH_MAX];
         let mut h2s_al: [u8; FRESH_MAX] = [0; FRESH_MAX];
@@ -31088,15 +28934,12 @@ extend Opt {
                     self.soff[v] = 0;
                 }
             }
-            // Fixpoint (at most 4 rounds) propagating ownership through `VPARAM` (`phi(alloc, null)`),
-            // `O_SELECT(cond, alloc, null)`, `O_PTRADD`, and bounded `realloc(p, new_sz)`.
             let mut te = Vector::<u32>::new();
             for _ in 0..4u32 {
                 let mut changed = false;
                 for q in 0..self.order.len() {
                     let k = self.order[q];
                     let bk = b.blocks[k as usize];
-                    // Block parameters (non-entry): accept `phi(same_ow_base, null, self)`.
                     if k != 0 && bk.param_len != 0 {
                         for pi in 0..bk.param_len as u32 {
                             let pidx = (bk.param_start + pi) as usize;
@@ -31157,7 +29000,6 @@ extend Opt {
                             }
                         }
                     }
-                    // Instructions inside block `k`.
                     for i in bk.start..bk.start + bk.len {
                         if self.ruser[i as usize] != 0 {
                             continue;
@@ -31267,7 +29109,6 @@ extend Opt {
                     break;
                 }
             }
-            // Validate every `O_PTRADD` constant offset against final `h2s_sz[f]`.
             for i in 0..ni {
                 let ow = self.ruser[i];
                 if ow != 0 && self.soff[i] != i64::MIN {
@@ -31277,7 +29118,6 @@ extend Opt {
                     }
                 }
             }
-            // Verify every instruction operand and every terminator edge argument in RPO.
             for q in 0..self.order.len() {
                 let k = self.order[q];
                 let bk = b.blocks[k as usize];
@@ -31327,7 +29167,6 @@ extend Opt {
                                 h2s_al[f] = al;
                             }
                         }
-                        // Allow bounded `realloc(v, new_sz)` already promoted to `ruser[i] == ow`.
                         if !ok && is_base_ptr && t.op == O_CALL && t.aux == 2 && b.pool[t.c as usize] == v && b.pool[t.c as usize + 1] != v && self.ruser[i as usize] == ow && grows_block(
                             pk,
                             b,
@@ -31335,7 +29174,6 @@ extend Opt {
                         ) {
                             ok = true;
                         }
-                        // Allow `memcmp` and calls to non-escaping callees (`call_no_escape`).
                         if !ok && t.op == O_CALL {
                             let na = named_alloc(pk, b, t);
                             if na == ALLOC_MEMCMP && t.aux == 3 && b.pool[t.c as usize + 2] != v {
@@ -31345,7 +29183,6 @@ extend Opt {
                                 ok = true;
                             }
                         }
-                        // Allow multiple `ALLOC_FREE` sites (e.g. early returns, guarded drops) on base ptr.
                         let mut free = false;
                         if !ok && is_base_ptr && t.op == O_CALL && t.ty == T_NONE && t.aux >= 1 && b.pool[t.c as usize] == v && (t.aux < 2 || b.pool[t.c as usize + 1] != v) && named_alloc(
                             pk,
@@ -31371,7 +29208,6 @@ extend Opt {
                             self.fresh_ok[f] = false;
                         }
                     }
-                    // Verify terminator edge arguments only flow into tracked `bp_ow == ow` parameters.
                     if is_terminator(t.op) {
                         te.truncate(0);
                         b.succ_edges(t, &mut te);
@@ -31425,7 +29261,6 @@ extend Opt {
                 for fi in 0..nf {
                     b.insts[h2s_finst[f][fi] as usize] = iconst(T_I8, 0);
                 }
-                // Fold null checks ONLY on direct non-null alloc/realloc results (never on `phi(alloc, null)`).
                 for i in 0..ni {
                     let t = b.insts[i];
                     if t.op == O_ICMP && (t.aux == C_EQ || t.aux == C_NE) && (int_bits(b, t.a) == Some(0u64) || int_bits(
@@ -31467,9 +29302,6 @@ extend Opt {
                 self.rebuild(pk, b);
             }
         }
-        // Read-only variable-size heap copy forwarding (`heapfwd`): `p = alloc(n); memcpy(p, src, n);
-        // read(p); free(p)` -> read `src` directly and remove the copy when nothing writes memory
-        // between `memcpy` and any read of `p`.
         if !b.naked && !b.ct {
             let mut has_rem = false;
             for f in 0..self.fresh.len() {
@@ -31497,15 +29329,11 @@ extend Opt {
         return any;
     }
 
-    // Dynamic byte-count operand of an `ALLOC_FRESH` call (`malloc`, `realloc(null, n)`, `aligned_alloc`,
-    // `_aligned_malloc`), or `VNONE`.
     const fn alloc_size_arg(pk: &Package, b: &Body, t: Inst) Value {
         let (kind, a0, _) = Opt::alloc_kind_args(pk, b, t);
         return ast::pick(kind == 1 || kind == 3, a0, VNONE);
     }
 
-    // Read-only heap copy forwarding (`heapfwd`) for allocations in `self.fresh` not yet eliminated in
-    // `dead_mask`. Assumes `b` has at least one `O_MEMCPY`.
     fn heap_fwd(self: &mut Self, pk: &Package, b: &mut Body, dead_mask: u32) bool {
         self.tables(pk, b, K_DOM);
         let ni = b.insts.len();
@@ -31539,7 +29367,6 @@ extend Opt {
         if cands == 0 {
             return false;
         }
-        // Track pointers derived through `O_PTRADD` from each candidate allocation.
         for q in 0..self.order.len() {
             let bk = b.blocks[self.order[q] as usize];
             for i in bk.start..bk.start + bk.len {
@@ -31633,8 +29460,6 @@ extend Opt {
             if !self.freed_once(b, base, free_blk[f], true) {
                 continue;
             }
-            // Every read must be dominated by `mc_blk` (and after `mi` in `mc_blk`), and no path from
-            // `mc_blk` to any read may write memory (or call a writing function).
             fill(&mut vis, nb, false);
             fill(&mut rmax, nb, 0);
             work.truncate(0);
@@ -31711,7 +29536,6 @@ extend Opt {
                 }
                 let bk = b.blocks[k];
                 let lo = ast::pick(k as u32 == mb, mi + 1, bk.start);
-                // If any successor of `k` is in `vis`, a path continues past `k` to another read.
                 let mut cont = k as u32 == mb && leaves_mb;
                 if !cont {
                     for se in self.succ_at[k]..self.succ_at[k + 1] {
@@ -31742,7 +29566,6 @@ extend Opt {
             if !safe {
                 continue;
             }
-            // Rewrite every read of `base` (and lower alignment on derived loads) to read `src` directly.
             for i in 0..ni {
                 let t = b.insts[i];
                 if t.op == O_LOAD && (t.a & (VPARAM | VFLAG)) == 0 && t.a as usize < ni && self.ruser[t.a as usize] == ow {
@@ -31771,10 +29594,6 @@ extend Opt {
         return any;
     }
 
-    // Multi-free generalization of `freed_once`: every path from allocation `v` (taking non-null arms
-    // for `v` and any `phi(v, null)` owned by `ow` that cannot be overwritten with null after `v` before a
-    // free) reaches some free block in `fblks` before returning or looping back to `home`, and every path
-    // from each free block reaches `home` or returns before reaching any free block again.
     fn freed_once_multi(
         self: &mut Self,
         b: &Body,
@@ -31793,9 +29612,6 @@ extend Opt {
             }
         }
         if !in_home {
-            // Verify no edge reachable from `home` (before `fblks`) feeds a nullable or pre-`home` value
-            // into any owned block parameter. Combined with `!dom(bp_blk, home)`, any owned `bp` used on a
-            // path from `home` before `fblks` is provably non-null.
             let mut any_bp_clob = false;
             fill(&mut self.seen, b.blocks.len(), false);
             self.fstack.truncate(0);
@@ -31843,7 +29659,6 @@ extend Opt {
                     }
                 }
             }
-            // Check every path from `home` reaches some block in `fblks` before `O_RET` or `home`.
             fill(&mut self.seen, b.blocks.len(), false);
             self.fstack.truncate(0);
             self.push_live_succs_multi(b, term(b, home), home, v, ow, bp_ow, bp_blk, any_bp_clob);
@@ -31875,7 +29690,6 @@ extend Opt {
                 return false;
             }
         }
-        // From every free block, every path must reach `home` or `O_RET` before hitting any free block again.
         for fi in 0..fblks.len() {
             let fb = fblks[fi];
             fill(&mut self.seen, b.blocks.len(), false);
@@ -31953,13 +29767,8 @@ extend Opt {
         }
     }
 
-    // Whether every path from allocation `v` (`dead_allocs`) to a return or back to the allocation passes
-    // block `fb`, which frees it, and every path from that free to a return passes the allocation before
-    // the free again: the block is freed once. With `nonnull`, branches testing `v == 0` follow only the
-    // non-null edge.
     fn freed_once(self: &mut Self, b: &Body, v: u32, fb: u32, nonnull: bool) bool {
         let home = self.blk_of[v as usize];
-        // The free in the allocation's block comes after it (it reads its value).
         return home == fb || self.reaches_end(b, home, fb, home, ast::pick(nonnull, v, VNONE)) && self.reaches_end(
             b,
             fb,
@@ -31969,13 +29778,10 @@ extend Opt {
         );
     }
 
-    // Whether every path from the end of block `from` reaches block `stop` before a return or block `back`.
-    // When `nn != VNONE`, a branch testing `nn == 0` / `nn != 0` follows only its non-null arm.
     fn reaches_end(self: &mut Self, b: &Body, from: u32, stop: u32, back: u32, nn: Value) bool {
         fill(&mut self.seen, b.blocks.len(), false);
         self.fstack.truncate(0);
         self.push_live_succs(b, term(b, from), nn);
-        // Each step visits one block once, or drops one already visited.
         for _ in 0..b.blocks.len() + self.fstack.len() + b.pool.len() {
             if self.fstack.len() == 0 {
                 return true;
@@ -32010,9 +29816,6 @@ extend Opt {
         }
     }
 
-    // Comparison `i` of block `k` that tests the carry, the borrow or the signed overflow of an addition
-    // or subtraction (`flag_of`, `borrow_of`): the operation becomes the checked one, whose flag `i` is
-    // (`repl`) or whose flag's equality with 0 `i` becomes. Whether it did.
     fn flag_test(self: &mut Self, b: &mut Body, k: u32, i: u32) bool {
         let (f, signed, fneg) = flag_of(b, b.insts[i as usize]);
         let (d, dneg) = if f == VNONE {
@@ -32037,12 +29840,6 @@ extend Opt {
         return true;
     }
 
-    // Body `k` of a loop whose header only tests a counter `q` (`counted`'s shape: the body jumps back): each
-    // pointer the header carries that the body steps by a constant and alone reads becomes its initial value
-    // plus that step times the iterations done, before the body's first instruction; a counter that steps
-    // down by 1 to 0, which only its step reads, first counts up from 0 to its initial value. The vectorizer
-    // and the unroller read such a loop as indexed (LLVM's canonical induction variable and its rewrite of
-    // the others). Whether it did.
     fn index_ivs(self: &mut Self, b: &mut Body, k: u32) bool {
         let h = self.inner[k as usize];
         if h == NONE || h == k {
@@ -32060,7 +29857,6 @@ extend Opt {
         if !stay_t && b.edge_target(th.c) != k || b.edge_nargs(se) != 0 {
             return false;
         }
-        // The preheader's edge.
         let mut pe = NONE;
         for j in self.pred_at[h as usize]..self.pred_at[h as usize + 1] {
             let pb = self.preds[j as usize];
@@ -32077,7 +29873,6 @@ extend Opt {
         if pe == NONE {
             return false;
         }
-        // The counter: the test of a parameter with a value from outside the loop.
         let c = b.insts[th.a as usize];
         if c.op != O_ICMP {
             return false;
@@ -32101,14 +29896,12 @@ extend Opt {
             return false;
         }
         let q0 = self.val(b.edge_arg(pe, m));
-        // Down by 1 to 0: `q != 0` stays, `q == 0` leaves.
         let bound = ast::pick(c.a == qv, c.b, c.a);
         let down = step == 2 && int_bits(b, bound) == Some(0u64) && (stay_t && c.aux == C_NE || !stay_t && c.aux == C_EQ);
         let up = step == 1 && int_bits(b, q0) == Some(0u64);
         if !down && !up {
             return false;
         }
-        // The pointers: stepped in the body by a constant, read in it alone.
         let mut ivs = StaticVector::<(u32, u32), 8>::new();
         for q in 0..np {
             let pn = b.edge_arg(tk.a, q);
@@ -32125,8 +29918,6 @@ extend Opt {
             return false;
         }
         if down {
-            // Count up from 0 to the initial value: the preheader passes 0, the body adds 1, the header tests
-            // the count against the initial value.
             let z = self.constant(b, qt, 0);
             b.pool[(pe + 2 + m) as usize] = z;
             let sn = b.insts[qnext as usize];
@@ -32147,12 +29938,10 @@ extend Opt {
         return true;
     }
 
-    // Whether value `v` is read by instructions and edges of block `k` alone.
     const fn only_in(self: &mut Self, b: &Body, v: Value, k: u32) bool {
         return self.only_step(b, v, NONE, k);
     }
 
-    // Whether counter `q` of header `h` is read only there and by `next`, its step.
     const fn only_step(self: &mut Self, b: &Body, q: Value, next: Value, h: u32) bool {
         for j in 0..b.blocks.len() {
             if j as u32 == h {
@@ -32196,11 +29985,6 @@ extend Opt {
         return true;
     }
 
-    // Select `i` of block `k` on a comparison or a checked operation's flag defined earlier in `k`, which no
-    // instruction between reads (up to FLAG_REACH back): that definition moves right before `i`, where
-    // every backend tests its flags in place rather than setting a register.
-    // Definition `s` of block `k` moved right before instruction `to`, when an instruction lies between and
-    // none of those reads it: else the definition is in place already.
     fn move_before(self: &mut Self, b: &Body, k: u32, s: u32, to: u32) {
         let mut between = false;
         for j in s + 1..to {
@@ -32212,9 +29996,7 @@ extend Opt {
             }
             between = between || !self.moved[j as usize] && self.repl[j as usize] == VNONE;
         }
-        // The instructions the walk made before those (`pre`): the newest entries, from the last back.
         let mut q = self.pre.len();
-        // Each step goes back one entry.
         while q > 0 {
             q -= 1;
             let at = (self.pre[q] >> 32) as u32;
@@ -32250,11 +30032,6 @@ extend Opt {
         self.move_before(b, k, s, i);
     }
 
-    // Branch `t` ending block `k` on a comparison in `k` of an `add` or `sub` of `k` by a constant (a counter's
-    // step), or on whether an `add`, `sub` or `and` of `k` equals 0: when instructions lie between them and
-    // read neither (up to FLAG_REACH back), the operation moves right before the comparison. Its operand's
-    // reads end before it, so the step writes the operand's register in place, and every backend tests
-    // the flags it sets against 0.
     @noinline
     fn step_next(self: &mut Self, b: &Body, k: u32, t: Inst) {
         let c = t.a;
@@ -32287,9 +30064,6 @@ extend Opt {
         self.move_before(b, k, s, c);
     }
 
-    // Select `i` of `n - a` where `a <u n` or `a <=u n` holds and of 0 else (a subtraction floored at 0, as a
-    // vector loop's remainder count takes it) when `a <=u n` always holds (`at_most`): the subtraction.
-    // VNONE else.
     fn floor_sub(self: &Self, b: &Body, i: u32) Value {
         let t = b.insts[i as usize];
         let c = self.val(t.a);
@@ -32328,8 +30102,6 @@ extend Opt {
         return ast::pick(!ok || !self.at_most(b, a, n, UB_DEPTH), VNONE, s);
     }
 
-    // Whether `a <=u n` always holds: `a` is `n`, 0, an `and` with an operand that is at most `n`, a select
-    // of two, or a parameter every edge into its block passes such a value for (up to `depth` deep).
     fn at_most(self: &Self, b: &Body, a: Value, n: Value, depth: u32) bool {
         if a == n || int_bits(b, a) == Some(0u64) {
             return true;
@@ -32349,7 +30121,6 @@ extend Opt {
             let (p, q) = (self.val(x.a), self.val(x.b));
             return self.at_most(b, p, n, depth - 1) || self.at_most(b, q, n, depth - 1);
         }
-        // A parameter or block the walk added has no entry in the maps.
         let k = if (a & ~VPARAM) as usize < self.pblock.len() {
             self.def_blk(a)
         } else {
@@ -32372,7 +30143,6 @@ extend Opt {
         return true;
     }
 
-    // Whether `v` is an `add` or `sub` of a value by a constant.
     const fn counter_step(self: &Self, b: &Body, v: Value) bool {
         if v == VNONE || (v & (VPARAM | VFLAG)) != 0 {
             return false;
@@ -32394,7 +30164,6 @@ extend Opt {
         }
     }
 
-    // Whether instruction `j` reads value `s` or its flag (operands as the walk replaced them).
     fn reads(self: &mut Self, b: &Body, j: u32, s: u32) bool {
         lv::uses(b, b.insts[j as usize], &mut self.uses);
         for u in 0..self.uses.len() {
@@ -32406,8 +30175,6 @@ extend Opt {
         return false;
     }
 
-    // Select `i` of block `k` of `~c` or `c` by the sign of `x`, an integer of its type: `(x >>s (n - 1)) ^ c`,
-    // no compare (LLVM InstCombine's select of a sign test). Whether it did.
     fn sign_select(self: &mut Self, pk: &Package, b: &mut Body, k: u32, i: u32) bool {
         let t = b.insts[i as usize];
         if !is_int(t.ty) || t.ty == T_PTR || t.ty == T_I128 || t.a == VNONE || (t.a & (VPARAM | VFLAG)) != 0 {
@@ -32423,7 +30190,6 @@ extend Opt {
         if x.is_none() || y.is_none() || ((x.unwrap() ^ y.unwrap()) & m) != m {
             return false;
         }
-        // The constant where `x` is not negative.
         let k0 = if c.aux == C_SLT {
             y.unwrap()
         } else {
@@ -32437,10 +30203,6 @@ extend Opt {
         return true;
     }
 
-    // Integer comparison `i` of block `k` of a select with a constant, whose arms are each a constant, a
-    // three-way comparison (`order_test`) or such a select, ZO_DEPTH deep: a select of the arms'
-    // comparisons, each a flag constant or one comparison (LLVM InstCombine's fold of a compare into a
-    // select whose arms simplify). Whether it did.
     fn icmp_select(self: &mut Self, pk: &Package, b: &mut Body, k: u32, i: u32) bool {
         let t = b.insts[i as usize];
         if t.aux > C_UGE {
@@ -32462,8 +30224,6 @@ extend Opt {
         return true;
     }
 
-    // Comparison `t` with value `v` in place of its non-constant side (`left`: its first), made before
-    // instruction `i` of block `k`, through the selects `cmp_arm` accepts. The value made.
     fn cmp_into(self: &mut Self, pk: &Package, b: &mut Body, k: u32, i: u32, t: Inst, left: bool, v: Value) Value {
         let mut u = t;
         if left {
@@ -32490,10 +30250,6 @@ extend Opt {
         return self.made(pk, b, k, i, Inst { op: O_SELECT, ty: t.ty, aux: 0, a: sel.a, b: p, c: q });
     }
 
-    // Call `i` of block `k` of an intrinsic of the target that is one lane-wise operation on whole vectors
-    // (`intrin::arith_form`), which one register of the body's processor holds: that operation on the lanes
-    // the name gives. The generators place it as they place a loop's own (in place, a load as its memory
-    // operand), and the walk numbers and hoists it as any other.
     fn lane_call(self: &mut Self, pk: &Package, b: &mut Body, k: u32, i: u32) bool {
         let t = b.insts[i as usize];
         let s = pk.syms[b.syms[t.a as usize] as usize];
@@ -32542,8 +30298,6 @@ extend Opt {
         return true;
     }
 
-    // Rewrite `@__sc_x_vmull_p64_q(a, b)` to direct NEON `pmull`/`pmull2` (`__sc_x_vmull_p64_v` /
-    // `__sc_x_vmull_high_p64_v`) when an operand is extracted from a `v2i64` lane (eliminating GPR moves).
     fn pmull_vec_call(self: &mut Self, pk: &Package, b: &mut Body, k: u32, i: u32) bool {
         let t = b.insts[i as usize];
         let v16i8 = vec_type(T_I8, 16);
@@ -32626,8 +30380,6 @@ extend Opt {
         return true;
     }
 
-    // Call `i` of block `k` of C's `copysign` or `copysignf`: the magnitude's bits and the sign's bit, in
-    // integer operations every target computes in registers and the vectorizer widens.
     fn copysign_bits(self: &mut Self, pk: &Package, b: &mut Body, k: u32, i: u32) bool {
         let t = b.insts[i as usize];
         if t.aux != 2 || t.ty != T_F64 && t.ty != T_F32 {
@@ -32654,23 +30406,10 @@ extend Opt {
         let ya = self.made(pk, b, k, i, Inst { op: O_AND, ty: it, aux: 0, a: yb, b: sgn, c: VNONE });
         let o = self.made(pk, b, k, i, Inst { op: O_OR, ty: it, aux: 0, a: xa, b: ya, c: VNONE });
         b.insts[i as usize] = Inst { op: O_BITCAST, ty: t.ty, aux: 0, a: o, b: VNONE, c: VNONE };
-        // The next walk hoists what the loop does not change, before the loop transforms read it.
         self.refold = true;
         return true;
     }
 
-    // Call `i` of block `k` of the C library's `memcmp` (by its name: wasm32's C library is the package's own)
-    // of a count up to MEMCMP_MAX bytes that is a constant or that a branch into the block settles: loads of
-    // both sides, the widest power of two of at most 8 bytes, up to MEMCMP_LOADS each, the last overlapping
-    // the one before for a count it does not divide (LLVM ExpandMemCmp). A result whose one reader is an
-    // equality with 0 right after is whether a pair differs: then the widest power of two that fits each
-    // remaining count, unless that takes more loads than the overlapping ones (5 bytes as 4 and 1, 7 as two
-    // overlapping 4), a narrower pair extended to the widest; past 16 bytes, where the target computes
-    // 16-byte vectors (`Package.vector`), the `or` of 16-byte pairs' differences (the last overlapping), its
-    // lanes' `or` tested: with conditional comparisons (`Package.ccmp`) only when a side is read-only data,
-    // as for two loaded sides the chain is as fast and has less latency. Another is the order of the
-    // first pair that differs, compared as big-endian numbers (`Package.bswap`). A load of read-only data
-    // folds to its constant. Whether it did.
     fn memcmp_eq(self: &mut Self, pk: &Package, b: &mut Body, k: u32, i: u32) bool {
         let t = b.insts[i as usize];
         let bk = b.blocks[k as usize];
@@ -32706,8 +30445,6 @@ extend Opt {
             return true;
         }
         if eq && c > 16 && pk.cpu_of(b).vector >= 16 && (!pk.ccmp || ro_operand(pk, b, pa, pb, c)) {
-            // The `or` of the 16-byte pairs' differences, the last pair overlapping the one before; whether
-            // a lane of it is not 0.
             let vt = vec_type(T_I8, 16);
             let mut d = VNONE;
             for q in 0..(c + 15) / 16 {
@@ -32769,7 +30506,6 @@ extend Opt {
             la.push(x);
             lb.push(y);
         }
-        // Equality over fewer loads of falling widths (4 and 1 for 5 bytes) when they take no more.
         let mut np: u32 = 0;
         let mut left = c;
         while left != 0 {
@@ -32786,9 +30522,6 @@ extend Opt {
             np += 1;
         }
         if eq && np <= parts && np > 1 {
-            // With conditional comparisons (`Package.ccmp`), the reader is the pairs' equalities' `and` (its
-            // test `== 0`) or their inequalities' `or` (`!= 0`), and the call's result goes; else the
-            // reader tests the `or` of the pairs' differences.
             let ui = i + 1;
             let rel = b.insts[ui as usize].aux;
             let mut d = VNONE;
@@ -32803,7 +30536,6 @@ extend Opt {
                 } else {
                     1u32
                 };
-                // A narrower pair loads zero-extended to the widest width.
                 let st = int_type(s);
                 let mut x = self.made(pk, b, k, i, Inst { op: O_LOAD, ty: st, aux: 0, a: pa, b: VNONE, c: off });
                 let _ = fold_data(pk, b, x);
@@ -32842,7 +30574,6 @@ extend Opt {
             return true;
         }
         if eq {
-            // One pair: its compare; more: the `or` of their differences against 0.
             let (l, r) = if parts == 1 {
                 (la[0], lb[0])
             } else {
@@ -32861,7 +30592,6 @@ extend Opt {
             b.insts[i as usize] = Inst { op: O_ZEXT, ty: T_I32, aux: 0, a: ne, b: VNONE, c: VNONE };
             return true;
         }
-        // From the last pair back: the pair's order where it differs, else the order after it.
         let mut r = VNONE;
         for e in 0..parts as usize {
             let q = parts as usize - 1 - e;
@@ -32896,9 +30626,6 @@ extend Opt {
         return true;
     }
 
-    // The constant that value `n` (no instruction of block `k`) equals where `k` starts, by the first
-    // equality of `n` with a constant that a branch's condition holds up the chain of one-predecessor
-    // blocks into `k` (THREAD_DEPTH of them; `eq_const`, `entry_fact` settles it); None when none does.
     fn count_fact(self: &Self, pk: &Package, b: &Body, k: u32, n: Value) Option<u64> {
         let mut q = k;
         for _ in 0..THREAD_DEPTH {
@@ -32922,10 +30649,6 @@ extend Opt {
         return None;
     }
 
-    // An instruction for block `k` that runs right before instruction `at` (`pre`), its operands final;
-    // its value.
-    // Instruction `x` made before instruction `at` of block `k` (`before`), simplified (`simplify`) as the
-    // walk, which has passed it, would: the value it is.
     fn made(self: &mut Self, pk: &Package, b: &mut Body, k: u32, at: u32, x: Inst) Value {
         let v = self.before(b, k, at, x);
         let r = simplify(pk, b, v);
@@ -32936,8 +30659,6 @@ extend Opt {
         return v;
     }
 
-    // Instruction `t`, with instruction `at`'s location, at the end of block `k`, before its terminator
-    // (`hoisted`); or at the entry's start (`extra`) when `start`.
     fn placed(self: &mut Self, b: &mut Body, k: u32, at: u32, t: Inst, start: bool) Value {
         let v = b.push_at(t, at);
         self.repl.push(VNONE);
@@ -32953,8 +30674,6 @@ extend Opt {
         return v;
     }
 
-    // Instruction `t` at the start of block `k`: before its first instruction, or, in a block of its
-    // terminator alone, before that one (`placed`: the rebuild places nothing before a terminator).
     fn at_start(self: &mut Self, b: &mut Body, k: u32, t: Inst) Value {
         let kb = b.blocks[k as usize];
         if kb.len == 1 {
@@ -32973,15 +30692,6 @@ extend Opt {
         return v;
     }
 
-    // Instruction `i` of block `k`, a quotient or remainder of an integer by a constant: replaced by the high
-    // half of the product by the multiplier `magic` (unsigned) or `smagic` (signed) gives, a 64-bit one where
-    // the backend has one instruction for it (`Package.mul_high`); a signed one by a power of two by shifts
-    // (Warren, Hacker's Delight, 10-1). Not by 0, nor a signed one by -1 (the minimum's overflow stays the
-    // division's), nor an unsigned one by a power of two (`pow2`). A vector's divisor is one constant in
-    // every lane, of a size whose high products the backend computes (`Package.vec_mulh`); a scalar of such
-    // a size, and an unsigned remainder of a pointer's width (the index of a modulo address,
-    // `loops::mod_index`), stays while the loop vectorizer may take it (`defer_div`); a scalar one stays
-    // without `Package.mul_high`. Whether it did.
     fn divide(self: &mut Self, pk: &Package, b: &mut Body, k: u32, i: u32) bool {
         let t = b.insts[i as usize];
         if t.op < O_SDIV || t.op > O_UREM || t.ty == T_I128 || t.ty == T_PTR {
@@ -32993,8 +30703,6 @@ extend Opt {
         } else {
             t.ty
         };
-        // A scalar one stays where the backend has no one-instruction high product (wasm32, whose engines
-        // divide by a constant themselves).
         if !is_int(lt) || vec && (pk.vec_mulh & type_bytes(lt, pk.ptr_bytes) as u8) == 0 || !vec && !pk.mul_high {
             return false;
         }
@@ -33025,7 +30733,6 @@ extend Opt {
         let n = t.a;
         let mut q = VNONE;
         if bits == 32 && !add && !vec {
-            // A 32-bit dividend: its 64-bit product by the multiplier, shifted once by 32 more.
             let w = self.before(b, k, i, Inst { op: O_ZEXT, ty: T_I64, aux: 0, a: n, b: VNONE, c: VNONE });
             let mv = self.constant(b, T_I64, m);
             let p = self.before(b, k, i, Inst { op: O_MUL, ty: T_I64, aux: 0, a: w, b: mv, c: VNONE });
@@ -33071,8 +30778,6 @@ extend Opt {
         return true;
     }
 
-    // `divide`'s quotient of `n` (instruction `i` of block `k`) by the high half of its product by `m`,
-    // `add` adding `n` back (a multiplier one bit wider than the type), shifted right by `sh`.
     fn mulhu_quotient(self: &mut Self, b: &mut Body, k: u32, i: u32, n: Value, m: u64, sh: u64, add: bool) Value {
         let t = b.insts[i as usize];
         let mv = self.lane_const(b, t.ty, m);
@@ -33091,14 +30796,6 @@ extend Opt {
         return q;
     }
 
-    // `divide` of signed quotient or remainder `i` by `d`, the constant sign-extended. By a power of two
-    // 2^s (or its negation), the dividend plus 2^s - 1 when negative (`bias`), shifted, the remainder the
-    // dividend less those bits but the low `s`; by another, `h`: the product by `smagic`'s multiplier `m` of
-    // `|d|` over `2^(bits + sh)`, rounded down, of the dividend's sign. Up to 32 bits, the 64-bit product by
-    // `m` read unsigned, shifted once (its magnitude is below `2^(2 * bits - 1)`: no correction, Lemire
-    // 2026); at 64, the high half of the product by `m`, plus the dividend when `m` is negative, shifted.
-    // The quotient rounds toward 0 from the dividend's sign, off `h`'s path: `h + 1` when negative by a
-    // positive `d`, `-1 - h` when negative by a negative one, else `h` or `-h`.
     fn divide_signed(self: &mut Self, pk: &Package, b: &mut Body, k: u32, i: u32, d: i64) bool {
         let t = b.insts[i as usize];
         let ty = t.ty;
@@ -33226,8 +30923,6 @@ extend Opt {
         return true;
     }
 
-    // Constant `v` of type `ty`: a scalar one (`constant`), or a vector of `v` in every lane, in the entry
-    // too, once per type and value.
     fn lane_const(self: &mut Self, b: &mut Body, ty: u8, v: u64) Value {
         if !is_vec(ty) {
             return self.constant(b, ty, v);
@@ -33250,9 +30945,6 @@ extend Opt {
         return self.add_const(b, Inst { op: O_WCONST, ty: ty, aux: 0, a: w, b: nw, c: VNONE }, h);
     }
 
-    // Remainder `i` of block `k` of an integer by a value whose quotient a dominating instruction computes:
-    // the dividend less that quotient times the divisor (one division where `a / b + a % b` took two).
-    // Whether it did.
     fn rem_by_quotient(self: &mut Self, b: &mut Body, k: u32, i: u32) bool {
         let t = b.insts[i as usize];
         if t.op != O_UREM && t.op != O_SREM || !is_int(t.ty) || t.ty == T_I128 || is_vec(t.ty) {
@@ -33271,13 +30963,6 @@ extend Opt {
         return true;
     }
 
-    // Call `i` of `b`, each by-value aggregate argument that a copy of as many bytes wrote with no write since
-    // (neither memory state changed) passing that copy's source in its place, when the source still holds
-    // the bytes (the copy did not overlap it: no move, or a private destination that the source does not
-    // point into) and the callee sees them as its copy: one of at most `Package.arg_copy` bytes, which the
-    // backend copies; a larger one when the callee neither writes nor keeps its parameter nor compares its
-    // address (`Sym.wargs`, `Sym.esc`) and nothing writes the source during the call (`kept_source`). The
-    // copy may then go. The call.
     const fn copied_args(self: &mut Self, pk: &Package, b: &mut Body, i: u32) Inst {
         let t = b.insts[i as usize];
         let np = b.pool[t.b as usize].min(t.aux);
@@ -33293,8 +30978,6 @@ extend Opt {
             }
             let mut m = self.recall(v, self.pprior, T_NONE, self.tprior, 0);
             if m == VNONE || (m & (VPARAM | VFLAG)) != 0 || b.insts[m as usize].op != O_MEMCPY {
-                // Step back over disjoint non-leaking slot writes (e.g. a sibling argument's copy) in the
-                // same block to find the `O_MEMCPY` into private slot `v`.
                 let vs = if (v & (VPARAM | VFLAG)) == 0 && v as usize < self.pder.len() {
                     self.pder[v as usize]
                 } else {
@@ -33348,7 +31031,6 @@ extend Opt {
                 }
             }
             if m == VNONE || (m & (VPARAM | VFLAG)) != 0 || b.insts[m as usize].op != O_MEMCPY {
-                // A private copy no write touched since, of a source no write touches, passes its source.
                 let size = b.pool[(pt & ~AGG) as usize] as i64;
                 let (src, rel, cp) = self.copy_of(b, self.blk_of[i as usize], i, v, 0, size);
                 let n = if cp == NONE {
@@ -33366,14 +31048,12 @@ extend Opt {
             let n = int_bits(b, c.c);
             let ca = self.base(b, c.a);
             let cb = self.base(b, c.b);
-            // A slot whose address leaks nowhere holds no bytes of a source not derived from it.
             let s = if (c.a & (VPARAM | VFLAG)) == 0 && c.a as usize < self.pder.len() {
                 self.pder[c.a as usize]
             } else {
                 NONE
             };
             let foreign = s != NONE && !self.pleak[s as usize] && ((c.b & (VPARAM | VFLAG)) != 0 || c.b as usize < self.pder.len() && self.pder[c.b as usize] != s);
-            // A caller's memory that nothing writes holds no byte of this frame.
             let kept = big && self.kept_source(pk, b, i, t, k, c.b);
             let apart = (c.aux & MEM_OVERLAP) == 0 || ca != NONE && cb != NONE && ca != cb || foreign || kept;
             if c.a != v || c.b == v || (c.aux & MEM_VOLATILE) != 0 || n.is_none() || n.unwrap() != b.pool[(pt & ~AGG) as usize] as u64 || !apart || big && !kept {
@@ -33385,22 +31065,12 @@ extend Opt {
         return t;
     }
 
-    // Copy `t`, instruction `i` of block `k`, of a call's whole aggregate result from the slot that call
-    // writes it to, right after the call (pure instructions and whole copies between slots that pass the
-    // result on between), into an exclusive parameter's referent whose address exists before the call (not
-    // one of those pure instructions): the call writes its result there in place of those slots, which
-    // nothing else uses, and the copies go. The callee keeps no copy of its result's address (`Sym.esc`) and
-    // no other argument reaches that referent, so it neither reads those bytes nor sees them change but
-    // through its result; it comes back (no `FX_STALL`), so no panic unwinds to code that reads the bytes it
-    // left half written. Whether it did.
     fn result_into(self: &mut Self, pk: &Package, b: &mut Body, k: u32, i: u32, t: Inst) bool {
         let n = int_bits(b, t.c);
         let c = self.acc(b, i, t.a);
         if c < CL_NOALIAS || c >= CL_FROZEN || (class_bit(c) & self.sbits) != 0 {
             return false;
         }
-        // Back to the call, through at most RESULT_HOPS copies (`hops`): each step goes back one
-        // instruction of the block.
         let mut hops = Vector::<u32>::new();
         let mut src = t.b;
         let bk = b.blocks[k as usize];
@@ -33445,7 +31115,6 @@ extend Opt {
                 return false;
             }
         }
-        // No other instruction takes those slots' addresses.
         for x in 0..b.insts.len() as u32 {
             let mut chain = x == i || x == j;
             for h in 0..hops.len() {
@@ -33470,18 +31139,12 @@ extend Opt {
         for h in 0..hops.len() {
             self.repl[hops[h] as usize] = DROPPED;
         }
-        // The call now writes the stores' memory `overwrite` keeps across it.
         self.pend.truncate(0);
         return true;
     }
 
-    // Whether no write touches the memory at address `a` while call `t` (instruction `i` of `b`) runs, when
-    // `a` passes as its argument `k`, which the callee does not write: a read-only parameter's referent
-    // (`REF_READONLY`, through constant offsets), or an exclusive parameter's that no other argument
-    // reaches.
     const fn kept_source(self: &Self, pk: &Package, b: &Body, i: u32, t: Inst, k: u32, a: Value) bool {
         let mut x = a;
-        // Each step goes back one offset.
         for _ in 0..FRAME_DEPTH {
             if (x & (VPARAM | VFLAG)) != 0 || b.insts[x as usize].op != O_PTRADD || b.insts[x as usize].b != VNONE {
                 break;
@@ -33492,15 +31155,12 @@ extend Opt {
         if q != NONE && q as usize < b.refs.len() && (b.refs[q as usize] & (REF_READONLY | REF_INNER)) == REF_READONLY {
             return true;
         }
-        // A by-value aggregate entry parameter that this body never writes or leaks (`slot_writes`).
         if q != NONE && b.sig != NONE && q < b.pool[b.sig as usize] && (b.pool[(b.sig + 3 + q) as usize] & AGG) != 0 {
             let ab = self.base(b, a);
             if ab != NONE && !self.sesc[ab as usize] {
                 return true;
             }
         }
-        // A stack slot whose address never leaks to memory or an escaping call (`pleak`) is untouched by
-        // `t` unless another writable/escaping argument of `t` itself derives from the same slot.
         let sl = if (a & (VPARAM | VFLAG)) == 0 && a as usize < self.pder.len() {
             self.pder[a as usize]
         } else {
@@ -33539,8 +31199,6 @@ extend Opt {
         return true;
     }
 
-    // Value-number pure instruction `i` of block `k`: an equal one of a dominating block replaces it, else
-    // it enters the scope and moves out of the loops it does not vary in. Whether it went or moved.
     fn number(self: &mut Self, pk: &Package, b: &mut Body, k: u32, i: u32) bool {
         let t = b.insts[i as usize];
         let h = value_hash(b, t);
@@ -33549,15 +31207,12 @@ extend Opt {
             None => NONE,
         };
         if found != NONE && same_value(b, as_plain(b.insts[found as usize]), t) {
-            // A reference's address (`PTR_NONNULL`) that stands for another address too says nothing more:
-            // its fact holds where a reference is made.
             if t.op == O_PTRADD && (t.aux & PTR_NONNULL) == 0 {
                 b.insts.index_mut(found as usize).aux &= PTR_SCALE;
             }
             self.repl[i as usize] = found;
             return true;
         }
-        // On a hash collision the newer entry shadows the older: either is correct.
         self.enter(LOG_PURE, h, i);
         if self.inner[k as usize] != NONE && self.hoist(pk, b, k, i, false, false, false) {
             if t.op >= O_SDIV && t.op <= O_UREM && !(self.inner[k as usize] == k && self.preh[k as usize] == self.blk_of[i as usize] && self.runs_first_pure(
@@ -33573,13 +31228,10 @@ extend Opt {
         return false;
     }
 
-    // Division `i` of a scalar or vector float by a uniform power of 2 whose reciprocal is a normal number:
-    // in place, the product by that reciprocal, which rounds the same exact value once (LLVM's exact
-    // inverse; `x / 2.0` is `x * 0.5` in every mode).
     fn exact_reciprocal(self: &mut Self, b: &mut Body, i: u32) {
         let mut t = b.insts[i as usize];
         if t.op != O_FDIV {
-            return; // `fast_math` made it a product already
+            return;
         }
         let lt = if is_vec(t.ty) {
             lane_type(t.ty)
@@ -33600,11 +31252,6 @@ extend Opt {
         }
     }
 
-    // The rewrites of scalar or vector float operation `i` the package's `fmath` allows: an identity's
-    // operand (`x + 0` without signed zeros; `x * 1`, `x / 1` and, without signed zeros either, `x * 0` and
-    // `x - x` when no value is NaN or infinite) as its replacement, or in place a division by a uniform
-    // constant as a product by its reciprocal, two constants of one operation chain as one (reassociation),
-    // a sum or difference of a product as a fused multiply-add (contraction). The replacement, or VNONE.
     fn fast_math(self: &mut Self, pk: &Package, b: &mut Body, k: u32, i: u32) Value {
         let fm = pk.fmath | b.fmath;
         let mut t = b.insts[i as usize];
@@ -33618,7 +31265,6 @@ extend Opt {
         if lt != T_F32 && lt != T_F64 {
             return VNONE;
         }
-        // A commutative operation takes a constant second.
         if (op == O_FADD || op == O_FMUL) && float_splat(b, t.a).is_some() && float_splat(b, t.b).is_none() {
             let x = t.a;
             t.a = t.b;
@@ -33647,10 +31293,8 @@ extend Opt {
                     return VNONE;
                 }
             }
-            // (x op c1) op c2: x op (c1 op c2).
             if (op == O_FADD || op == O_FMUL) && (fm & FM_ASSOC) != 0 && (t.a & (VPARAM | VFLAG)) == 0 {
                 let x = b.insts[t.a as usize];
-                // Only an operation of two values has a value second operand (a call's is its signature).
                 let c1 = if x.op == op && x.ty == t.ty {
                     float_splat(b, x.b)
                 } else {
@@ -33670,11 +31314,6 @@ extend Opt {
         if op == O_FSUB && t.a == t.b && finite && nsz {
             return self.fconst_of(b, t.ty, 0);
         }
-        // a * b + c: one rounding; a * b - c and c - a * b too when the negated operand is a constant, an
-        // existing negation, or the product has one use (inserted `fneg` before `i`, leaving the dead `fmul`
-        // to DCE without mutating it in place). Not when `c` is a loop's accumulator, a parameter of the
-        // header of a loop holding the sum: the chain through it waits on the fused operation's latency,
-        // longer than an addition's, where the product computes beside it (GCC's FMA deferring, PR 81616).
         let cpu = pk.cpu_of(b);
         let nb = type_bytes(t.ty, 8);
         let fma_ok = if vec {
@@ -33764,7 +31403,6 @@ extend Opt {
         return VNONE;
     }
 
-    // Whether `c` is a parameter of the header of a loop holding block `k`: a value the loop carries.
     const fn carried(self: &Self, c: Value, k: u32) bool {
         if (c & (VPARAM | VFLAG)) != VPARAM {
             return false;
@@ -33773,7 +31411,6 @@ extend Opt {
         return self.inner[h as usize] == h && self.in_loop(h, k);
     }
 
-    // The float constant of type `ty` with bits `v`, made in the entry block as `constant` makes integers.
     fn fconstant(self: &mut Self, b: &mut Body, ty: u8, v: u64) Value {
         let t = Inst { op: O_FCONST, ty: ty, aux: 0, a: v as u32, b: (v >> 32) as u32, c: VNONE };
         let h = hash(t);
@@ -33787,8 +31424,6 @@ extend Opt {
         return self.add_const(b, t, h);
     }
 
-    // Float constant `v` of scalar or vector type `ty`: `fconstant` for a scalar, uniform `O_WCONST` in the
-    // entry block for a vector, deduplicated by `(ty, v)`.
     fn fconst_of(self: &mut Self, b: &mut Body, ty: u8, v: u64) Value {
         if !is_vec(ty) {
             return self.fconstant(b, ty, v);
@@ -33813,13 +31448,6 @@ extend Opt {
         return self.add_const(b, Inst { op: O_WCONST, ty: ty, aux: 0, a: w, b: nw, c: VNONE }, h);
     }
 
-    // ---- Memory ----
-
-    // The writes into each slot or aggregate argument whose address does not escape (`sbase`, `soff`,
-    // `sesc`, `wat`, `wl`): its address and the constant offsets from it are only a load's or a store's
-    // address, a copy's source, a copy's or a fill's destination, the slice a vector access reads
-    // (`header_read`) or an argument a call only reads (`lends`). Every other use lets unknown code write it. The reached blocks in reverse postorder:
-    // a definition comes before its uses.
     fn slot_writes(self: &mut Self, pk: &Package, b: &Body) {
         let ns = b.slots.len() + b.blocks[0].param_len as usize;
         let ni = b.insts.len();
@@ -33861,7 +31489,6 @@ extend Opt {
                     self.slot_mask[(i >> 6) as usize] |= 1u64 << (i & 63) as u64;
                     continue;
                 }
-                // A constant index too: a slot's address keeps its index (`simplify`).
                 if op == O_PTRADD {
                     let ta = b.insts[i as usize].a;
                     let sb = if has_agg || (ta & (VPARAM | VFLAG)) == 0 {
@@ -33931,9 +31558,7 @@ extend Opt {
                         b,
                         t,
                         v,
-                    ) {
-                        // A read.
-                    } else if op == O_MEMCPY && t.a == v && t.b != v || op == O_MEMSET && t.a == v {
+                    ) {} else if op == O_MEMCPY && t.a == v && t.b != v || op == O_MEMSET && t.a == v {
                         let o = self.base_off(v);
                         let size = int_bits(b, t.c);
                         let end = if size.is_some() && size.unwrap() < 1u64 << 40 {
@@ -33952,7 +31577,6 @@ extend Opt {
                 }
             }
         }
-        // The writes by slot: a counting sort.
         fill(&mut self.wat, ns + 1, 0);
         if self.wr.len() == 0 {
             self.wl.truncate(0);
@@ -33974,21 +31598,17 @@ extend Opt {
         }
     }
 
-    // Whether address value `v` points into a slot whose address does not escape (`slot_writes`), which the
-    // promotion may take.
     const fn slot_copy(self: &Self, b: &Body, v: Value) bool {
         let s = self.base(b, v);
         return s != NONE && s as usize < b.slots.len() && !self.sesc[s as usize];
     }
 
-    // The private memory address value `v` points into (`sbase`'s numbering), NONE for none.
     @always_inline
     const fn base(self: &Self, b: &Body, v: Value) u32 {
         if (v & VFLAG) != 0 {
             return NONE;
         }
         if likely((v & VPARAM) == 0) {
-            // A select the walk made (`diamond`) takes values `slot_writes` saw escape as edge arguments.
             return if v as usize < self.sbase.len() {
                 self.sbase[v as usize]
             } else {
@@ -34002,14 +31622,12 @@ extend Opt {
     const fn base_param(b: &Body, v: Value) u32 {
         let p = v & ~VPARAM;
         let e = b.blocks[0];
-        // The parameters past the signature's: an aggregate result's pointer, the caller's memory.
         if b.sig == NONE || p < e.param_start || p >= e.param_start + b.pool[b.sig as usize] || (b.pool[(b.sig + 3 + p - e.param_start) as usize] & AGG) == 0 {
             return NONE;
         }
         return b.slots.len() as u32 + p - e.param_start;
     }
 
-    // The offset of address value `v` into its private memory (`base`).
     const fn base_off(self: &Self, v: Value) i64 {
         if (v & (VPARAM | VFLAG)) != 0 {
             return 0;
@@ -34017,11 +31635,6 @@ extend Opt {
         return self.soff[v as usize];
     }
 
-    // Load `t` (instruction `i` of block `k`) of private memory whose address does not escape: PRIV_NONE
-    // when that does not hold or another write touches its bytes; PRIV_KEPT when no write touches them, so
-    // it reads the same value wherever it runs; else the value the stores that write exactly its bytes all
-    // store when one of them dominates it (as LLVM's mem2reg promotes an alloca of one store: on any path
-    // to the load the last write of those bytes is one of those stores').
     const fn private_load(self: &Self, pk: &Package, b: &Body, k: u32, i: u32, t: Inst) Value {
         let s = self.base(b, t.a) as usize;
         if s == NONE as usize || self.sesc[s] || self.wat[s + 1] - self.wat[s] > SLOT_WRITES_MAX {
@@ -34058,8 +31671,6 @@ extend Opt {
             return PRIV_NONE;
         }
         if has_fill {
-            // Every overlapping `O_MEMSET` must be overwritten by one of the exact matching stores
-            // later in the same block (and before `i` when that block is `k` and the fill precedes `i`).
             for q in self.wat[s]..self.wat[s + 1] {
                 let wf = self.wl[q as usize];
                 if wf.off < end && off < wf.end && wf.fill != NONE && wf.inst == NONE {
@@ -34083,9 +31694,6 @@ extend Opt {
         return v;
     }
 
-    // Load `t` (instruction `i` of block `k`) of private non-escaping memory whose overlapping
-    // writes are all covering constant-byte `O_MEMSET`s of the same byte, with one dominating `i`:
-    // the repeated-byte constant of `t.ty`; PRIV_NONE otherwise.
     fn private_fill(self: &mut Self, pk: &Package, b: &mut Body, k: u32, i: u32, t: Inst) Value {
         if is_vec(t.ty) || !(is_int(t.ty) || t.ty == T_PTR) {
             return PRIV_NONE;
@@ -34132,19 +31740,11 @@ extend Opt {
         return self.constant(b, t.ty, byte * 0x0101010101010101u64 & width_mask(t.ty, pk.ptr_bytes));
     }
 
-    // The address and offset load `t` (instruction `i` of block `k`) of private memory may read instead
-    // (`copy_of`); VNONE for none.
     const fn copy_source(self: &Self, pk: &Package, b: &Body, k: u32, i: u32, t: Inst) (Value, u32) {
         let (src, rel, _) = self.copy_of(b, k, i, t.a, t.c as i32, type_bytes(t.ty, pk.ptr_bytes));
         return (src, rel);
     }
 
-    // Load `t` (instruction `i` of block `k`) of private memory whose address does not escape, when the one
-    // write of its bytes is a copy of a constant size that runs before it, from other memory: the value of
-    // a load of the same bytes of the source, made right before the copy (LLVM's SROA splits such a copy
-    // into its fields' loads), so the copy and its memory may go when nothing else reads them. It keeps no
-    // alignment or type tag (the source may hold another type's bytes), and its bound only in the copy's
-    // block: elsewhere the load now runs on paths the first did not (`unguarded`). PRIV_NONE for none.
     fn copy_fed(self: &mut Self, pk: &Package, b: &mut Body, k: u32, i: u32, t: Inst) Value {
         let s = self.base(b, t.a) as usize;
         if s == NONE as usize || self.sesc[s] || self.wat[s + 1] - self.wat[s] > SLOT_WRITES_MAX || (t.aux & MEM_BLOCK) != 0 {
@@ -34177,10 +31777,6 @@ extend Opt {
         ).is_none() || w.end - w.off >= 1i64 << 31 || self.base(b, c.b) == s as u32 {
             return PRIV_NONE;
         }
-        // If the load is in a later dominated block at the same loop depth and nothing modified the
-        // copy's source between the copy and the load, rewrite the load in place to read the source
-        // directly instead of hoisting it into the copy's block (avoiding speculative loads and spills
-        // before early rejections).
         let src = self.val(c.b);
         if w.blk != k && src != VNONE && self.inner[k as usize] == self.inner[w.blk as usize] && self.copy_src_clean(
             pk,
@@ -34211,9 +31807,6 @@ extend Opt {
                 }
             }
         }
-        // When `k` cannot rewrite in place (e.g. a later call with FX_PREEMPT), hoist only as high as the
-        // lowest dominator of `k` where the copy's source is still clean and the dominator chain from
-        // `w.blk` to `dk` has intact incoming edges that cannot be bypassed during the walk.
         let mut hoist_blk = w.blk;
         if w.blk != k && src != VNONE && self.inner[k as usize] == self.inner[w.blk as usize] {
             let mut dk = self.idom[k as usize];
@@ -34232,7 +31825,6 @@ extend Opt {
                 dk = self.idom[dk as usize];
             }
         }
-        // In the copy's block the load runs when the first did: it keeps its bound.
         let mut u = if w.blk == k {
             t
         } else {
@@ -34261,9 +31853,6 @@ extend Opt {
         return v;
     }
 
-    // The bytes `n` at offset `at` past address `a` of private memory hold at instruction `i` of block `k`:
-    // when the one write of them is a copy that runs before `i` from private memory no write touches, that
-    // copy's source, their offset into it and the copy; VNONE otherwise.
     const fn copy_of(self: &Self, b: &Body, k: u32, i: u32, a: Value, at: i64, n: i64) (Value, u32, u32) {
         let s = self.base(b, a) as usize;
         if s == NONE as usize || self.sesc[s] || self.wat[s + 1] - self.wat[s] > SLOT_WRITES_MAX {
@@ -34308,9 +31897,6 @@ extend Opt {
         return (c.b, rel as u32, w.copy);
     }
 
-    // The value a vector load `t` (instruction `i` of block `k`) of a private slot splats: one store alone
-    // writes each of its lanes, each of the same value, and each runs before the load (`[x; N]` as a
-    // vector), or one fill alone writes its byte lanes (`[x; N]` of bytes); VNONE otherwise.
     const fn private_splat(self: &Self, pk: &Package, b: &Body, k: u32, i: u32, t: Inst) Value {
         if !is_vec(t.ty) || lanes(t.ty) > 64 {
             return VNONE;
@@ -34331,7 +31917,6 @@ extend Opt {
                 continue;
             }
             if w.fill != NONE {
-                // One fill of the lanes with a byte, before the load: byte lanes of that value.
                 let f = b.insts[w.fill as usize];
                 if eb != 1 || seen != 0 || w.off > off || w.end < end || b.type_of(f.b) != lt || w.blk == k && w.fill >= i || w.blk != k && !self.dominates(
                     w.blk,
@@ -34361,11 +31946,6 @@ extend Opt {
         return ast::pick(seen.count_ones() as u32 == lanes(t.ty), v, VNONE);
     }
 
-    // The private slots: those whose address and the addresses derived from it (`ptradd`) are only the
-    // addresses of loads, stores, copies and fills (`pder`, `pesc`). No pointer but these reaches their
-    // memory, so no other access touches it. A derived address another way used (stored, passed, joined,
-    // compared) escapes; one that is not a by-value aggregate argument the backend copies or a vector
-    // operation's operand leaks (`pleak`).
     fn privates(self: &mut Self, pk: &Package, b: &Body) {
         let ni = b.insts.len();
         fill(&mut self.pesc, b.slots.len(), false);
@@ -34380,7 +31960,6 @@ extend Opt {
         fill(&mut self.pder, ni, NONE);
         fill(&mut self.slot_mask, (ni + 63) / 64, 0);
         let sm_mut = self.slot_mask.as_mut_slice();
-        // In reverse postorder a definition comes before its uses: block arguments, which escape, aside.
         let mut any_slot = false;
         for q in 0..self.order.len() {
             let k = self.order[q] as usize;
@@ -34407,8 +31986,6 @@ extend Opt {
             self.pder.truncate(0);
             return;
         }
-        // Single pass over all instructions and operands: computes both `pesc`/`pleak` and the compact
-        // per-instruction escape events (`sl_ev_*`) that `slot_escapes` propagates without re-scanning `0..ni`.
         let sm_p = self.slot_mask.as_slice();
         let ops_p = self.ops.as_slice();
         let ni32 = ni as u32;
@@ -34448,8 +32025,6 @@ extend Opt {
                     let addr = priv_addr && (t.op == O_LOAD && t.a == v && u == u0 || t.op == O_STORE && t.a == v && t.b != v || t.op == O_MEMCPY && (t.a == v || t.b == v) && t.c != v || t.op == O_MEMSET && t.a == v && t.b != v && t.c != v || t.op == O_PTRADD && t.a == v && t.b != v);
                     if !addr || (fl & (OF_LOAD | OF_STORE)) != 0 && (t.aux & MEM_VOLATILE) != 0 {
                         self.pesc[q as usize] = true;
-                        // A vector operation accesses memory through its operands and stores none of them; a direct
-                        // call whose parameter does not escape (`Sym.esc`) keeps no copy of the address past the call.
                         if !arg_copied(pk, b, t, v) && !self.call_no_escape(pk, b, t, v) && t.op != O_VOP {
                             self.pleak[q as usize] = true;
                         }
@@ -34487,10 +32062,6 @@ extend Opt {
         }
     }
 
-    // The object address `a` of `b` points into (`lu::Classes.obj`): a slot (`privates`), private or not,
-    // a data symbol the package defines (not a C library's, which another name may alias), or the block an
-    // allocation returns (`ALLOC_FRESH`), through at most FRAME_DEPTH steps of address arithmetic; NONE for
-    // any other.
     const fn object(self: &Self, pk: &Package, b: &Body, a: Value) u32 {
         if (a & (VPARAM | VFLAG)) != 0 {
             return NONE;
@@ -34522,11 +32093,8 @@ extend Opt {
         return NONE;
     }
 
-    // The slot address value `v` of `b` derives through pointer sums (`pder`; a value the walk made, through
-    // at most 8 sums it made first), NONE for none: a block parameter, or a value of an unreached block.
     const fn der_slot(self: &Self, b: &Body, v: Value) u32 {
         let mut x = v;
-        // Each step leaves one pointer sum the walk made.
         for _ in 0..8 {
             if x == VNONE || (x & (VPARAM | VFLAG)) != 0 {
                 return NONE;
@@ -34546,8 +32114,6 @@ extend Opt {
         return NONE;
     }
 
-    // Whether instruction `t` accesses only a private slot's memory (`privates`): a load from one, or a
-    // store, copy or fill into one. Inline: the walk and the block summaries call it per instruction.
     @always_inline
     const fn private(self: &Self, t: Inst) bool {
         if (op_flags(t.op) & OF_PRIVATE_OP) == 0 || (t.a & (VPARAM | VFLAG)) != 0 || t.a as usize >= self.pder.len() {
@@ -34557,8 +32123,6 @@ extend Opt {
         return s != NONE && !self.pesc[s as usize] && (t.aux & MEM_VOLATILE) == 0;
     }
 
-    // The value a load of `addr + off` of type `ty` reads in memory state `state` under TBAA tag `tag`,
-    // VNONE when unknown.
     @always_inline
     const fn recall(self: &Self, addr: u32, off: u32, ty: u8, state: u32, tag: u8) Value {
         if self.mem.len() == 0 {
@@ -34580,9 +32144,6 @@ extend Opt {
         return ast::pick(p.addr == addr && p.off == off && p.ty == ty && p.tag == tag && p.state == state, p.val, VNONE);
     }
 
-    // Load `t`, instruction `i` of block `k`, of an integer of at most 4 bytes: the bytes of a wider integer
-    // an untagged or private store left in the place that holds them in memory state `st`, shifted down and
-    // truncated (little-endian, as every native target is). VNONE when none.
     fn recall_part(self: &mut Self, pk: &Package, b: &mut Body, k: u32, i: u32, t: Inst, st: u32) Value {
         let n = type_bytes(t.ty, pk.ptr_bytes) as i64;
         if !is_int(t.ty) || n > 4 {
@@ -34596,7 +32157,6 @@ extend Opt {
                 if m <= n {
                     continue;
                 }
-                // Each start of a wider place that holds the load's bytes: at most 7.
                 for d in 0..m - n + 1 {
                     let o0 = off + n - m + d;
                     let v0 = self.recall(t.a, (o0 as i32) as u32, w, st, 0);
@@ -34616,9 +32176,6 @@ extend Opt {
                 }
             }
         }
-        // Look ahead in the same block for a wider non-volatile load from the same base that covers
-        // this narrow load (e.g. reading `t.op`/`t.aux` before a struct copy's `load.i32` in
-        // `Opt::emit`), hoisting the wider load here so both this load and the later one share it.
         if (t.aux & MEM_VOLATILE) == 0 && t.a != VNONE && (t.a & VFLAG) == 0 && !view_word(b, t) {
             let bk = b.blocks[k as usize];
             let end = bk.start + bk.len - 1;
@@ -34675,8 +32232,6 @@ extend Opt {
         }
         let idx = self.places.len() as u32;
         if unlikely(self.recent_cap > RECENT_MAX) {
-            // In small FP-heavy bodies, deduplicate in-place so repeated carries across stores do not
-            // evict earlier live fields from `recent`.
             let mut slot = self.recent.len();
             for r in 0..self.recent.len() {
                 let q = self.places[self.recent[r] as usize];
@@ -34703,15 +32258,8 @@ extend Opt {
         self.places.push(Place { addr: addr, off: off, ty: ty, tag: tag, state: state, val: v, mem: mem });
     }
 
-    // Write `i`, which started memory state `states` for the type tags whose state `before` held
-    // otherwise: each place of `recent` known in such a state that the write cannot touch holds its value
-    // in the new state too. A write cannot touch a place of an alias class it writes none of (`write_bits`,
-    // a scope's class aside; a write of a scope's class within its copy, only a place an access of that
-    // copy made: outside the copy the root may reach any byte), nor a store bytes of its own address apart
-    // from its own, nor a call bytes its arguments reach none of (`call_apart`). A place moves only along
-    // the states of its own `tag` (`0` for untagged, nonzero for its TBAA tag), so an untagged place killed
-    // by a tagged write cannot be resurrected when a later untagged write advances that tag's stale state.
-    // A store of part of an integer constant's place that no write followed keeps the rest (`constant_rest`).
+    // Carries unaffected `recent` places across write `i` strictly within each place's own TBAA tag (`0` for untagged)
+    // so an untagged place killed by a tagged write cannot be resurrected by a later untagged write.
     @always_inline
     fn carry(self: &mut Self, pk: &Package, b: &mut Body, k: u32, i: u32) {
         let n = self.recent.len();
@@ -34736,7 +32284,6 @@ extend Opt {
     @noinline
     fn carry_slow(self: &mut Self, pk: &Package, b: &mut Body, k: u32, i: u32, first: usize, n: usize) {
         let t = b.insts[i as usize];
-        // A place may be read after the scopes the write is in: their roots' bases' bytes too (`read_bits`).
         let wb = self.read_bits(pk, b, i, t);
         let inside = wb & self.sbits & self.member(i);
         let is_store = t.op == O_STORE;
@@ -34754,7 +32301,6 @@ extend Opt {
             (VNONE, 0i64)
         };
         let has_sl = i as usize < self.sl_at.len();
-        // Each entry is checked once; the carried ones join `recent` after the old ones.
         for r in first..n {
             let p = self.places[self.recent[r] as usize];
             let g1 = p.tag as usize;
@@ -34801,7 +32347,6 @@ extend Opt {
         }
     }
 
-    // Whether call `u` writes only private non-leaking stack slots distinct from `addr`'s slot.
     const fn call_only_other_slots(self: &Self, pk: &Package, b: &Body, u: Inst, addr: Value) bool {
         if u.op != O_CALL {
             return false;
@@ -34835,8 +32380,6 @@ extend Opt {
         return true;
     }
 
-    // Whether non-private write instruction `wi` cannot touch bytes `[lo, hi)` past `addr` with scope
-    // membership `mem` (`tagged`: remembered under nonzero TBAA tag `g1`).
     const fn write_apart_range(
         self: &Self,
         pk: &Package,
@@ -34893,8 +32436,6 @@ extend Opt {
         );
     }
 
-    // Whether non-private write instruction `wi` cannot touch place `(addr + off, ty)` with scope membership
-    // `mem` and TBAA tag `g1` (`0`: untagged).
     const fn write_apart_place(
         self: &Self,
         pk: &Package,
@@ -34911,7 +32452,6 @@ extend Opt {
         return self.write_apart_range(pk, b, wi, addr, lo, hi, mem, g1, g1 != 0);
     }
 
-    // Emit pure instruction `t` at the start of block `k` (handling 1-instruction blocks via `hoisted`).
     fn emit_start(self: &mut Self, b: &mut Body, k: u32, t: Inst) Value {
         let bk = b.blocks[k as usize];
         if bk.len > 1 {
@@ -34926,9 +32466,6 @@ extend Opt {
         return v;
     }
 
-    // Carry recent places known at the end of `idom[k]` into loop header `k` (whose only outside
-    // predecessor is `idom[k]`) when loop `k`'s summarized writes (`writes`, `tags`, `fields_apart`)
-    // cannot touch those places.
     fn loop_carry(self: &mut Self, pk: &Package, b: &Body, k: u32, d: usize) {
         let mut wb = self.writes[k as usize];
         if self.sbits != 0 && (wb & self.sbits) != 0 {
@@ -34959,8 +32496,6 @@ extend Opt {
             if to == NONE {
                 continue;
             }
-            // Match `acc` + `loop_acc`: resolve `p.addr` inside `p.mem`'s scopes (including scope roots
-            // forwarded during the walk) so `cls` agrees with `self.acls` / `fields_apart`.
             let c0 = self.class(p.addr);
             let mut ac = if c0 < CL_MANY && (class_bit(c0) & self.sbits) != 0 {
                 self.base_at(c0, p.mem, self.sbits)
@@ -34990,8 +32525,6 @@ extend Opt {
                 ac = CL_MANY;
             }
             let mut cls = self.scope_overlap(ac, p.mem);
-            // Include any written scope whose underlying class overlaps `cls`, and any underlying class
-            // written when `ac` itself is a scope class, so `fields_apart` cannot miss aliased stores.
             if self.sbits != 0 {
                 let mut sm = self.writes[k as usize] & self.sbits;
                 while sm != 0 {
@@ -35020,8 +32553,6 @@ extend Opt {
         }
     }
 
-    // Carry recent places known at the end of `idom[k]` (`end_state[d..]`) across a join block whose
-    // intervening blocks (`bw_blks`) contain only writes disjoint from those places (`write_apart_place`).
     fn join_carry(self: &mut Self, pk: &Package, b: &mut Body, k: u32, d: usize) {
         let n = self.recent.len();
         if n == 0 {
@@ -35062,8 +32593,6 @@ extend Opt {
         }
         for r in first..n {
             let p = self.places[self.recent[r] as usize];
-            // Private slots use `pstate`, whose value at a join may match `tstate[0]` while a between-block
-            // wrote the private slot without setting `bwrites`.
             let ps = self.der_slot(b, p.addr);
             if ps != NONE && !self.pesc[ps as usize] {
                 continue;
@@ -35090,8 +32619,6 @@ extend Opt {
                     self.remember(p.addr, p.off, p.ty, p.val, to, p.mem, p.tag);
                 }
             } else if !tagged && p.ty == T_I64 {
-                // When a partial store (e.g. a 4-byte field store into an 8-byte struct half) blocks
-                // carrying a `T_I64` place across a join, preserve each untouched 4-byte half as `T_I32`.
                 let pv = self.val(p.val);
                 if pv != VNONE && pv != DROPPED && b.type_of(pv) == T_I64 && self.val_dom(pv, k) {
                     let kv = int_bits(b, pv);
@@ -35131,7 +32658,6 @@ extend Opt {
         }
     }
 
-    // Whether value `v` is defined in a block dominating `dom`.
     const fn val_dom(self: &Self, v: Value, dom: u32) bool {
         if v == VNONE || (v & VFLAG) != 0 {
             return false;
@@ -35146,9 +32672,6 @@ extend Opt {
         );
     }
 
-    // For a 2-predecessor diamond join `k` that already has parameters (from an earlier walk's
-    // `pre_cold_load`), remember each parameter whose warm edge carries the dominator's value of a place
-    // and whose cold edge carries a fresh load of the same place at the end of `cold`.
     fn remember_diamond_params(self: &mut Self, pk: &Package, b: &Body, k: u32, cold: u32, ed: u32, ec: u32, d: usize) {
         let bk = b.blocks[k as usize];
         let bc = b.blocks[cold as usize];
@@ -35212,7 +32735,6 @@ extend Opt {
         }
     }
 
-    // Whether value `v` is defined in block `blk` itself (either an instruction or a parameter of `blk`).
     const fn val_in_blk(self: &Self, v: Value, blk: u32) bool {
         if v == VNONE || (v & VFLAG) != 0 {
             return false;
@@ -35224,8 +32746,6 @@ extend Opt {
         return v as usize < self.blk_of.len() && self.blk_of[v as usize] == blk;
     }
 
-    // Rewrite any reference to relocated parameters `[old_p0 .. old_p0 + cur_n)` in instruction `ix`
-    // (operands, pool entries, terminator edges, and `repl[ix]`) to `[new_p0 .. new_p0 + cur_n)`.
     const fn reloc_param_inst(self: &mut Self, b: &mut Body, ix: u32, old_p0: u32, cur_n: u32, new_p0: u32) {
         let mut inst = b.insts[ix as usize];
         let m = lv::op_use_mask(inst.op);
@@ -35272,13 +32792,7 @@ extend Opt {
         }
     }
 
-    // Cold-side diamond load PRE: load `i` (`t`) in warm join block `k` whose value is already known at the
-    // end of `pre_dom` (`val_d`, defined in `pre_dom` itself so live ranges stay local) and untouched by prior
-    // writes in `k` (`pre_j_writes`) is replaced by a new block parameter of `k`, passing `val_d` on the warm
-    // edge and inserting a reload at the end of `pre_cold`.
     fn pre_cold_load(self: &mut Self, pk: &Package, b: &mut Body, k: u32, i: u32, t: Inst, st: u32) bool {
-        // Outside loops, restrict cold-side load PRE to pointers and 64-bit scalars (e.g. `Vector.ptr`
-        // and `Vector.cap`, capped at 2 values per diamond), avoiding hot reloads after growth checks.
         if self.inner[k as usize] == NONE && t.ty != T_PTR && t.ty != T_I64 {
             return false;
         }
@@ -35290,7 +32804,6 @@ extend Opt {
         }
         let mut load_safe = self.safe_load(pk, b, t);
         if !load_safe && self.inner[k as usize] != NONE && self.pre_j_writes.len() == 0 {
-            // A pure tick/yield cold block cannot free or unmap memory already loaded in `pre_dom`/`idom[pre_dom]`.
             let cbk = b.blocks[self.pre_cold as usize];
             let mut no_wr = true;
             for ci in cbk.start..cbk.start + cbk.len {
@@ -35362,8 +32875,6 @@ extend Opt {
                 self.pre_c_args.push(b.edge_arg(ec_old, q));
             }
             if old_p0 + cur_n != b.params.len() as u32 {
-                // Collect `k`'s dominator subtree (the only blocks that may reference `k`'s parameters in SSA)
-                // and verify it is small and free of `O_ASM`/`O_VOP` before relocating `k`'s parameter range.
                 let mut sub = StaticVector::<u32, 64>::new();
                 sub.push(k);
                 let mut si: usize = 0;
@@ -35453,8 +32964,6 @@ extend Opt {
         let pv = VPARAM | pid;
         self.pre_d_args.push(val_d);
         self.pre_c_args.push(new_ld);
-        // Update both incoming edges immediately so `b.edge_nargs(e) == b.blocks[k].param_len` holds
-        // for any subsequent instruction in `k` that inspects `pv` through predecessor edges.
         let ed = b.edge(k, &self.pre_d_args);
         if b.edge_target(td.b) == k {
             td.b = ed;
@@ -35478,10 +32987,6 @@ extend Opt {
         return true;
     }
 
-    // Bytes `lo..hi` of place `p` that holds an integer constant, which a store of the bytes next to them
-    // just wrote over and no write came between: a place of their own, of the constant's bytes there
-    // (little-endian), in the untagged state (a vector's length and capacity, which one store of both set,
-    // keep the length when a store sets the capacity). None when they are not 1, 2, 4 or 8.
     @noinline
     fn constant_rest(self: &mut Self, b: &mut Body, p: Place, lo: i64, hi: i64) {
         let n = hi - lo;
@@ -35499,9 +33004,6 @@ extend Opt {
         }
     }
 
-    // Bytes `lo..hi` (4 bytes) of a non-constant `T_I64` place `p` untouched by a partial store at
-    // instruction `i` of block `k`: remember the surviving 32-bit half so narrow field loads (e.g.
-    // `Inst.op`/`Inst.ty`/`Inst.aux` after storing `Inst.c`) forward from registers instead of reloading.
     @noinline
     fn value_rest(self: &mut Self, b: &mut Body, k: u32, i: u32, p: Place, lo: i64, hi: i64) {
         if hi - lo != 4 || p.ty != T_I64 {
@@ -35562,9 +33064,6 @@ extend Opt {
         return self.write_apart_range(pk, b, j, src, 0, size, mem, 0, false);
     }
 
-    // Whether memory `[src, src + size)` read by `O_MEMCPY` `ci` in block `cb` is unmodified on every path
-    // from `ci` to instruction `tgt_inst` in dominated block `tgt_blk` (`in_walk`: `tstate`/`pstate` match
-    // `tgt_inst`).
     fn copy_src_clean(
         self: &mut Self,
         pk: &Package,
@@ -35593,7 +33092,6 @@ extend Opt {
         }
         let mem = self.member(ci);
         let mut checks: u32 = 0;
-        // Check instructions after `ci` in `cb`.
         let bcb = b.blocks[cb as usize];
         if src_priv || self.bwrites[cb as usize] != 0 {
             for j in ci + 1..bcb.start + bcb.len {
@@ -35602,7 +33100,6 @@ extend Opt {
                 }
             }
         }
-        // Check instructions before `tgt_inst` in `tgt_blk`.
         let bt = b.blocks[tgt_blk as usize];
         if src_priv || self.bwrites[tgt_blk as usize] != 0 {
             for j in bt.start..tgt_inst {
@@ -35611,7 +33108,6 @@ extend Opt {
                 }
             }
         }
-        // Reverse DFS from `preds[tgt_blk]` back to `cb` (bounded at 32 blocks).
         let nb = b.blocks.len();
         if unlikely(self.cmark.len() < nb) {
             fill(&mut self.cmark, nb, 0);
@@ -35658,8 +33154,6 @@ extend Opt {
         return true;
     }
 
-    // Whether every block on the idom chain from `tgt` up to (excluding) `top` still has all its
-    // original incoming edges targeting it (and, when `in_walk`, cannot lose them later in `walk`).
     const fn dom_chain_intact(self: &Self, b: &Body, top: u32, tgt: u32, in_walk: bool) bool {
         let mut x = tgt;
         for _ in 0..32u32 {
@@ -35702,16 +33196,12 @@ extend Opt {
         return false;
     }
 
-    // Sink single-write `O_MEMCPY` instructions into private non-escaping slots down to the dominator-tree
-    // LCA of their remaining uses when at the same loop depth and the copy's source is unmodified along
-    // every intervening path (e.g. a 32-byte local struct copy only passed to a cold callee). Whether any moved.
     fn sink_copies(self: &mut Self, pk: &Package, b: &mut Body) bool {
         if b.slots.len() == 0 {
             return false;
         }
         let ns = b.slots.len();
         let nb = b.blocks.len();
-        // Candidate slots: slot index, copy inst, copy block, size.
         self.sc_cs.truncate(0);
         self.sc_ci.truncate(0);
         self.sc_cb.truncate(0);
@@ -35761,8 +33251,6 @@ extend Opt {
         self.sc_unext.truncate(0);
         self.sc_uk.truncate(0);
         self.sc_uj.truncate(0);
-        // Disqualify any candidate slot referenced by a `pre`/`hoisted` instruction, or whose source
-        // could be written by a `pre`/`hoisted` memory write.
         for q in 0..self.pre.len() + self.hoisted.len() {
             let j = if q < self.pre.len() {
                 self.pre[q] as u32
@@ -35784,7 +33272,6 @@ extend Opt {
                 }
             }
         }
-        // Scan all live non-moved instructions in reached blocks to find the LCA of all uses of each candidate.
         for k in 0..nb {
             if self.rpo[k] == NONE {
                 continue;
@@ -35836,13 +33323,10 @@ extend Opt {
             let ci = self.sc_ci[q];
             let c = b.insts[ci as usize];
             let src = self.val(c.b);
-            // Do not sink a copy whose source is another candidate slot we also sink.
             let src_s = self.der_slot(b, src);
             if src_s != NONE && src_s as usize < ns && self.sc_slot_to_c[src_s as usize] != NONE {
                 continue;
             }
-            // When no use lies in `tgt` itself and the copy is small enough (`<= 128` bytes), partition all
-            // uses under `tgt`'s immediate dominator children in O(deg(q)) via `sc_uhead`/`sc_unext`.
             if self.sc_first[q] == NONE && self.sc_sz[q] <= 128 {
                 let mut c1 = NONE;
                 let mut s1 = NONE;
@@ -35976,14 +33460,10 @@ extend Opt {
         return any;
     }
 
-    // Load `t`, instruction `i` of block `k`, that cannot fault: moved past the next call of its block when
-    // that call does not write its bytes (`call_apart`) and nothing before the call reads it, loads or
-    // writes memory: its value then need not live across the call. Whether it moved.
     fn sink_load(self: &mut Self, pk: &Package, b: &Body, k: u32, i: u32, t: Inst) bool {
         let bk = b.blocks[k as usize];
         let lo = (t.c as i32) as i64;
         let hi = lo + type_bytes(t.ty, pk.ptr_bytes) as i64;
-        // Each step reads one later instruction of the block.
         for j in i + 1..bk.start + bk.len - 1 {
             let u = b.insts[j as usize];
             if self.moved[j as usize] || self.repl[j as usize] != VNONE {
@@ -36014,16 +33494,9 @@ extend Opt {
         return false;
     }
 
-    // `sl_at`, `sl_in` for `b`: a slot's address escapes where a value it derives (`pder`) is used other
-    // than as a load's or store's address, a copy's or fill's address or a pointer sum's base (a call's
-    // argument, a stored value, a block argument, a comparison or a select's operand, a return, a
-    // conversion), and stays escaped on every path from there (a forward pass over the blocks: each block's
-    // entry set grows at most 64 times).
     fn slot_escapes(self: &mut Self, b: &Body) {
         let nb = b.blocks.len();
         let ni = b.insts.len();
-        // `privates` already recorded every slot escape event `< 64` in `sl_ev_*`: with none, every set
-        // stays empty (`slot_apart` treats `i >= sl_at.len()` as 0).
         if self.sl_ev_i.len() == 0 {
             self.sl_at.truncate(0);
             self.sl_in.truncate(0);
@@ -36038,7 +33511,6 @@ extend Opt {
             bgen[self.sl_ev_k[ev] as usize] |= m;
             self.sl_at[self.sl_ev_i[ev] as usize] |= m;
         }
-        // Forward RPO sweep: acyclic graphs converge in 1 pass, reducible loops in 2.
         let n = self.order.len();
         for _ in 0..nb + 1 {
             let mut changed = false;
@@ -36061,8 +33533,6 @@ extend Opt {
                 break;
             }
         }
-        // Per instruction, the escapes before it: its block's entry set and those of the instructions before
-        // it there. Clean blocks (`sl_in[k] == 0 && bgen[k] == 0`) are already zero from `fill`.
         for k in 0..nb {
             let mut acc = self.sl_in[k];
             if acc == 0 && bgen[k] == 0 {
@@ -36091,10 +33561,6 @@ extend Opt {
         return vb == base && s != SPAN_ANY && !(span_lo(s) + vo < off + hi && off + lo < span_hi(s) + vo);
     }
 
-    // Whether access `t`, instruction `i` of `b`, a call, a store or a load, touches none of the bytes
-    // `[lo, hi)` past address `a` in a slot whose address has not escaped before it (`sl_at`): a store or a
-    // load through no value that slot derives; a call none of whose arguments that slot derives, or each at a constant offset from the
-    // same address, through which the callee reaches only bytes apart from those (`Sym.span`).
     const fn slot_apart(self: &Self, pk: &Package, b: &Body, i: u32, t: Inst, a: Value, lo: i64, hi: i64) bool {
         if i as usize >= self.sl_at.len() {
             return false;
@@ -36117,8 +33583,6 @@ extend Opt {
             if self.der_slot(b, v) != q {
                 continue;
             }
-            // By-value small aggregates pass a register copy (callee cannot write slot `q`); non-written,
-            // non-escaping arguments cannot write slot `q` either.
             if k < np {
                 let pt = b.pool[(t.b + 3 + k) as usize];
                 if (pt & AGG) != 0 && b.pool[(pt & ~AGG) as usize] <= pk.arg_copy {
@@ -36163,9 +33627,6 @@ extend Opt {
         return true;
     }
 
-    // Whether load `t` cannot fault wherever its address is defined: it reads inside a slot, a data
-    // symbol of the package (a thread-local one's copy), an aggregate the caller passes by reference or a reference parameter's
-    // referent (an entry block parameter: valid for the whole call).
     const fn safe_load(self: &Self, pk: &Package, b: &Body, t: Inst) bool {
         if (t.a & VFLAG) != 0 {
             return false;
@@ -36203,11 +33664,6 @@ extend Opt {
         return off >= 0 && off + type_bytes(t.ty, pk.ptr_bytes) as i64 <= size;
     }
 
-    // ---- Hoisting ----
-
-    // Whether block `k` dominates every back-edge source (latch) of loop `h` (and is not marked rare):
-    // a load in `k` executes on every completed iteration of `h`, so hoisting it to `h`'s preheader is
-    // not speculative across conditional branches (e.g. a hash-match arm inside a probe loop).
     const fn dom_latches(self: &Self, b: &Body, k: u32, h: u32) bool {
         if k == h {
             return true;
@@ -36228,9 +33684,6 @@ extend Opt {
         return any;
     }
 
-    // Move instruction `i` of block `k`, pure or a load (`load`), to the preheader of each loop around it
-    // whose blocks do not define its operands (and, for a load, write no memory); with `one`, of the
-    // innermost loop only. Whether it moved.
     @always_inline
     fn hoist(self: &mut Self, pk: &Package, b: &Body, k: u32, i: u32, load: bool, kept: bool, one: bool) bool {
         let h = self.inner[k as usize];
@@ -36247,9 +33700,6 @@ extend Opt {
         let kept = (fl & 2) != 0;
         let one = (fl & 4) != 0;
         let t = b.insts[i as usize];
-        // A constant leaves its loops too: the backends rebuild one that one instruction makes at each use
-        // and keep the others in a register (a 64-bit integer on arm64, a float, a wide constant). A slot's
-        // or a symbol's address is one (`live::remat_inst`): an inlined check's panic arguments.
         let tls = tls_addr(pk, b, t);
         let konst = t.op == O_ICONST || t.op == O_FCONST || t.op == O_WCONST || t.op == O_SLOTADDR || t.op == O_SYMADDR && !tls;
         let div_op = t.op >= O_SDIV && t.op <= O_UREM;
@@ -36257,7 +33707,6 @@ extend Opt {
             return false;
         }
         let mut target = k;
-        // Each step leaves one loop.
         let private = load && self.private(t);
         let delta_load = load && tbaa(t) == TBAA_COUNT_DELTA as usize;
         loop {
@@ -36269,8 +33718,6 @@ extend Opt {
             ) || (tls || delta_load) && self.moves_task(pk, b, h) {
                 break;
             }
-            // A load stays when the loop writes its alias class (a scope's too, outside the scope) and its
-            // type tag (or untagged); one of a private slot's memory, when the loop writes that memory.
             if load && !kept && !delta_load {
                 if private {
                     if self.pwrite[h as usize] {
@@ -36324,9 +33771,6 @@ extend Opt {
         return true;
     }
 
-    // Whether a block of loop `h` of `b` holds a call that may preempt/migrate (`FX_PREEMPT`, or a global
-    // memory write outside known non-yielding C routines), or an indirect call, assembly or system
-    // operation that writes memory: a task may resume on another thread.
     @noinline
     const fn moves_task(self: &Self, pk: &Package, b: &Body, h: u32) bool {
         if pk.no_coro_migrate {
@@ -36351,14 +33795,6 @@ extend Opt {
         return false;
     }
 
-    // Header `h`'s exit test `q + c <u n`, true on the edge into a body of other blocks, of a counter `q` that
-    // starts at a constant and steps by a constant `d`, `c` a nonzero constant whose sum with the start does
-    // not wrap, `n` from outside the loop, at most `max - d + 1` (any `n` for a step by 1; else a bound the
-    // branches in scope set, `ubound`): `q <u n - min(n, c)`, the difference made in the preheader. Each sum
-    // the test reads is below `n + d`, so none wraps and both tests agree; the header then only tests its
-    // counter, a counted loop (LLVM's IndVarSimplify). A test `q + c <=u n` likewise, `n` at most `max - d`:
-    // `q <u (n >=u c ? n - (c - 1) : 0)`. The sum may be a checked one's (`addo`, unsigned): it wraps
-    // nowhere, so its flag is 0 and it is a plain sum. Whether it did.
     fn offset_test(self: &mut Self, pk: &Package, b: &mut Body, h: u32) bool {
         let p = self.preh[h as usize];
         let th = term(b, h);
@@ -36367,8 +33803,6 @@ extend Opt {
         ) == h {
             return false;
         }
-        // The test holds on the edge into the body: where it fails the loop leaves, so each counter value
-        // passed the test before its step.
         if !self.in_loop(h, b.edge_target(th.b)) || self.in_loop(h, b.edge_target(th.c)) {
             return false;
         }
@@ -36398,7 +33832,6 @@ extend Opt {
         }
         let kc = off.unwrap();
         let qi = (s.a & ~VPARAM) - hb.param_start;
-        // The start from the preheader, one step `d` from each other edge into the header.
         let mut d: u64 = 0;
         for j in self.pred_at[h as usize]..self.pred_at[h as usize + 1] {
             let pb = self.preds[j as usize];
@@ -36460,12 +33893,6 @@ extend Opt {
         return true;
     }
 
-    // Call `i` of block `k`, of a function that writes no memory, to the preheader of the loop `k` heads,
-    // when its arguments come from outside the loop, the loop writes no memory but private slots' (which
-    // no call reaches) and nothing before the call in `k` writes memory: every entry into the loop runs
-    // the call first, with the arguments and the memory every iteration has, so the preheader runs it
-    // once in place of each iteration. From any block of the innermost loop when the function comes back
-    // (no `FX_STALL`): it may run where that block would not. Whether it moved.
     fn hoist_call(self: &mut Self, pk: &Package, b: &Body, k: u32, i: u32) bool {
         let h = self.inner[k as usize];
         let t = b.insts[i as usize];
@@ -36490,9 +33917,6 @@ extend Opt {
         return true;
     }
 
-    // Whether instruction `i` of loop header `k` runs on every entry into the loop: no instruction before
-    // it in `k` may leave the function or trap but by a fault of memory (a call, inline assembly, a system
-    // operation, a division).
     const fn runs_first(self: &Self, b: &Body, k: u32, i: u32) bool {
         if self.inner[k as usize] != k {
             return false;
@@ -36507,9 +33931,6 @@ extend Opt {
         return true;
     }
 
-    // Whether instruction `i` of loop header `k` executes on every entry into the loop before any trap,
-    // exit, call, or side effect (strictly stronger than `runs_first`: also rejects stores and faulting
-    // loads, so a trapping division may move to `k`'s preheader without reordering traps or effects).
     @noinline
     fn runs_first_pure(self: &Self, pk: &Package, b: &Body, k: u32, i: u32) bool {
         if self.inner[k as usize] != k {
@@ -36568,7 +33989,6 @@ extend Opt {
         if u.op != O_ADD && u.op != O_SUB || u.aux != 0 || u.ty != t.ty {
             return;
         }
-        // `u` as `x op a`, `a` from outside, `x` not.
         let (x, a) = if self.inv_val(b, u.b, h, INV_DEPTH) && !self.inv_val(b, u.a, h, INV_DEPTH) {
             (u.a, u.b)
         } else if u.op == O_ADD && self.inv_val(b, u.a, h, INV_DEPTH) && !self.inv_val(b, u.b, h, INV_DEPTH) {
@@ -36599,8 +34019,6 @@ extend Opt {
         b.insts[i as usize] = Inst { op: top, ty: t.ty, aux: 0, a: x, b: w, c: 0 };
     }
 
-    // Whether `v` is the same in every iteration of loop `h`: defined outside it, or a sum or difference of
-    // such values (`invariant_sum`'s, until a walk moves them out), at most `d` deep.
     fn inv_val(self: &Self, b: &Body, v: Value, h: u32, d: u32) bool {
         if self.outside(v, h) {
             return true;
@@ -36612,7 +34030,6 @@ extend Opt {
         return (t.op == O_ADD || t.op == O_SUB) && self.inv_val(b, t.a, h, d - 1) && self.inv_val(b, t.b, h, d - 1);
     }
 
-    // Whether every operand of `t` is defined outside loop `h`.
     const fn invariant(self: &Self, b: &Body, t: Inst, h: u32) bool {
         let f = op_form(t.op);
         if f == F_VOP {
@@ -36640,9 +34057,6 @@ extend Opt {
         return !self.in_loop(h, d);
     }
 
-    // ---- The rebuild -----------------------------------------------------------------------------------
-
-    // `bmap` (`reach`), and the edges into each reached block (`in_at` ranges of `ins`, `insrc`).
     fn edges_in(self: &mut Self, b: &Body) {
         let nb = b.blocks.len();
         self.reach(b);
@@ -36677,9 +34091,6 @@ extend Opt {
         }
     }
 
-    // Whether body `b`, which the walk left as it was, has a write into a slot that no path reads
-    // (`path_dead`), or a load of a slot that nothing uses (`dead_slot_loads`), which may be the slot's only
-    // read: the rebuild then runs and drops them.
     fn dead_writes(self: &mut Self, pk: &Package, b: &Body) bool {
         if b.slots.len() == 0 {
             return false;
@@ -36697,9 +34108,6 @@ extend Opt {
         return dead;
     }
 
-    // Liveness over instructions and parameters for the rebuild: what has an effect in a reached block
-    // (and the entry block's parameters, the signature's), then what it uses; a parameter that stays keeps
-    // its edges' arguments. The slots' reads first (`slot_reads`), which name the stores that stay.
     fn live_walk(self: &mut Self, pk: &Package, b: &Body, nofx: &Vector<bool>, have_slots: bool) {
         let ni = b.insts.len();
         let nb = b.blocks.len();
@@ -36741,8 +34149,6 @@ extend Opt {
                 }
             }
         }
-        // The instructions made to run before another or at a block's end (a vector store or a gather's
-        // stores `lir::slp` made, say).
         for q in 0..self.pre.len() + self.hoisted.len() {
             let v = if q < self.pre.len() {
                 self.pre[q] as u32
@@ -36760,7 +34166,6 @@ extend Opt {
                 wlen += (!was) as usize;
             }
         }
-        // Each instruction and parameter enters the walk once (branchless mark into pre-sized `work`).
         self.live_drain(b, wlen);
     }
 
@@ -36839,7 +34244,6 @@ extend Opt {
         self.work.truncate(0);
     }
 
-    // After `live_walk`: `sskip` marks each reached load of a slot's bytes the walk left dead. Whether any.
     fn dead_slot_loads(self: &mut Self, b: &Body) bool {
         if b.slots.len() == 0 || self.slot_mask.len() == 0 {
             return false;
@@ -36866,11 +34270,6 @@ extend Opt {
         return any;
     }
 
-    // The body without what the entry no longer reaches, what was replaced, and the pure instructions and
-    // block parameters nothing uses (an edge argument is a use only for a parameter that stays); a block
-    // whose one predecessor jumps to it continues that block; each moved instruction at the end of its
-    // new block before the terminator, in the order they moved; every block, parameter and value
-    // renumbered. No operand names a replaced value: the walk visits a definition before its uses.
     fn rebuild(self: &mut Self, pk: &Package, b: &mut Body) {
         self.rebuild_with(pk, b, false);
     }
@@ -36878,24 +34277,18 @@ extend Opt {
     fn rebuild_with(self: &mut Self, pk: &Package, b: &mut Body, have_edges: bool) {
         let ni = b.insts.len();
         let nb = b.blocks.len();
-        // The walk's removable calls (`nofx`) hold for this rebuild alone: another runs on renumbered
-        // instructions.
         let mut nofx = replace(&mut self.nofx, Vector::<bool>::new());
         let npar = b.params.len();
         fill(&mut self.sused, b.slots.len(), NONE);
         if !have_edges {
             self.edges_in(b);
         }
-        // Liveness over instructions and parameters (`live_walk`), keeping `self.kept` intact so
-        // `slot_read_val` reuses `pder`/`sbase`/`soff`; again when a load of a slot it leaves dead read
-        // the slot: that load reads nothing then, so a store only it read goes too.
         self.live_walk(pk, b, &nofx, false);
         if self.dead_slot_loads(b) {
             self.live_walk(pk, b, &nofx, false);
         }
         self.forget();
         self.sskip.truncate(0);
-        // Merges: `nxt[p]` is the block that continues block `p` (NONE: none), a block it alone jumps to.
         fill(&mut self.nxt, nb, NONE);
         for k in 1..nb {
             if self.bmap[k] == NONE || self.in_at[k + 1] - self.in_at[k] != 1 {
@@ -36911,25 +34304,18 @@ extend Opt {
                 self.nxt[p as usize] = k as u32;
             }
         }
-        // The heads: the reached blocks no other continues, numbered in order; a merged block takes its
-        // head's number.
         fill(&mut self.done, nb, false);
         for k in 0..nb {
             if self.nxt[k] != NONE {
                 self.done[self.nxt[k] as usize] = true;
             }
         }
-        // A reached block one edge enters now that several entered at the walk (the walk's tables, or a
-        // block it made): the next walk gives it that edge's arguments and its predecessor's facts
-        // (`forward_params`, the memory states). A block that kept its one edge saw them already.
         self.merged = false;
         for k in 1..nb {
             if self.bmap[k] != NONE && self.in_at[k + 1] - self.in_at[k] == 1 && (k + 1 >= self.pred_at.len() || self.pred_at[k + 1] - self.pred_at[k] != 1) {
                 self.merged = true;
                 break;
             }
-            // A branch arm whose check folded away coalesced with its continuation (`nxt`): a rewalk can
-            // now if-convert its parent branch (`diamond` / `ret_diamond`).
             if self.bmap[k] != NONE && !self.done[k] && self.nxt[k] != NONE && self.in_at[k + 1] - self.in_at[k] == 1 && term(
                 b,
                 self.insrc[self.in_at[k] as usize],
@@ -36953,7 +34339,6 @@ extend Opt {
             if self.bmap[k] != NONE && !self.done[k] {
                 self.bmap[k] = nk;
                 let mut cur = self.nxt[k];
-                // Each step takes one block of the chain.
                 while cur != NONE {
                     self.bmap[cur as usize] = nk;
                     cur = self.nxt[cur as usize];
@@ -36961,7 +34346,6 @@ extend Opt {
                 nk += 1;
             }
         }
-        // The moved instructions left, grouped by block: `into[work[k] .. work[k + 1]]`.
         let has_hoisted = self.hoisted.len() != 0;
         if has_hoisted {
             fill(&mut self.work, nb + 1, 0);
@@ -36984,9 +34368,6 @@ extend Opt {
                 }
             }
         }
-        // The instructions to run right before each (`pre`), in the order the walk made them.
-        // Counted into `pre_at[i + 2]`, summed, then placed with `pre_at[i + 1]` as the cursor: it ends at
-        // the range's end, so `pre_list[pre_at[i] .. pre_at[i + 1]]` holds instruction `i`'s.
         let has_pre = self.pre.len() != 0;
         if has_pre {
             fill(&mut self.pre_at, ni + 2, 0);
@@ -37003,8 +34384,6 @@ extend Opt {
                 self.pre_at[at + 1] += 1;
             }
         }
-        // New numbers in emission order: per head block its parameters that stay (stored at `newidx[ni + q]`
-        // with `VPARAM` set for branchless `renum`), then its chain's instructions.
         fill(&mut self.newidx, ni + npar, NONE);
         self.params.truncate(0);
         let lp = self.live.as_slice();
@@ -37032,7 +34411,6 @@ extend Opt {
                 }
             }
             let mut cur = k as u32;
-            // Each step takes one block of the chain.
             while cur != NONE {
                 let ck = b.blocks[cur as usize];
                 if !has_pre {
@@ -37112,7 +34490,6 @@ extend Opt {
             }
             let mut cur = k as u32;
             let mut flags = bk.flags;
-            // Each step takes one block of the chain.
             while cur != NONE {
                 let ck = b.blocks[cur as usize];
                 flags &= ck.flags;
@@ -37145,8 +34522,6 @@ extend Opt {
                     len: self.pbody.insts.len() as u32 - start,
                     param_start: ps,
                     param_len: (np - ps) as u16,
-                    // The blocks of a chain run equally often, as often as control enters its head: the head's
-                    // rare marks are the merged block's (a later block's describe an edge into it that is gone).
                     flags: flags & ~BLOCK_RARE | bk.flags & BLOCK_RARE,
                 },
             );
@@ -37154,7 +34529,6 @@ extend Opt {
                 self.pbody.counts.push(b.counts[k]);
             }
         }
-        // A scope's root: its replacement, renumbered; one no longer live goes.
         let mut ns: usize = 0;
         for x in 0..b.scopes.len() {
             let sc = b.scopes[x];
@@ -37170,8 +34544,6 @@ extend Opt {
             }
         }
         b.scopes.truncate(ns);
-        // Copied into the body's own buffers, which hold the input and so fit the output: a swap would hand
-        // the body this scratch's buffers, sized for the largest body yet, and the scratch would grow anew.
         assign(&mut b.insts, &self.pbody.insts);
         assign(&mut b.locs, &self.pbody.locs);
         if b.inl.len() != 0 {
@@ -37183,13 +34555,10 @@ extend Opt {
         }
         assign(&mut b.params, &self.params);
         self.drop_slots(b);
-        // Empty, its buffer kept for the next walk's.
         nofx.truncate(0);
         self.nofx = nofx;
     }
 
-    // Drop the slots no emitted instruction takes the address of (promoted, merged or dead ones; `sused`),
-    // and renumber the others in order.
     fn drop_slots(self: &mut Self, b: &mut Body) {
         let mut n: u32 = 0;
         for s in 0..b.slots.len() {
@@ -37211,22 +34580,12 @@ extend Opt {
         }
     }
 
-    // `sread`: per slot, whether a reached instruction reads it or takes its address further than a store
-    // or a fill into it. The instructions the walk made sit past every block (`hoisted`, and `pre`
-    // before an instruction): a diamond's select may take a slot's address on to a call, a copy's load
-    // reads its source. Then the writes no path reads go (`path_dead`; whether any did): `strk` and
-    // `suse` hold the accesses of each slot whose every access has a place in a block. An instruction
-    // the walk moved has the place of its list (`live` marks the listed ones for this walk, then is
-    // clear again): a hoisted one before its block's terminator, one of `pre` before its instruction.
     fn slot_reads(self: &mut Self, pk: &Package, b: &Body) bool {
         fill(&mut self.sread, b.slots.len(), false);
         if b.slots.len() == 0 {
             self.slot_mask.truncate(0);
             return false;
         }
-        // Build a compact 1-bit-per-inst superset of `O_SLOTADDR` and slot-derived `O_PTRADD` so
-        // `slot_read_val` rejects non-slot operands in L1D without random `b.insts[v]` loads;
-        // trailing zero word at `nw` lets `slot_reads_of` test `a`/`b`/`c` branchlessly.
         let ni = b.insts.len();
         let nw = (ni + 63) / 64;
         fill(&mut self.slot_mask, nw + 1, 0);
@@ -37268,7 +34627,6 @@ extend Opt {
             }
             let bk = b.blocks[k];
             for i in bk.start..bk.start + bk.len {
-                // A moved instruction no list places has no place.
                 let at = if !self.moved[i as usize] {
                     2 * (i - bk.start) + 1
                 } else if self.live[i as usize] {
@@ -37290,8 +34648,6 @@ extend Opt {
             let v = self.pre[q] as u32;
             self.live[v as usize] = false;
             if self.bmap[self.blk_of[v as usize] as usize] != NONE {
-                // Before instruction `j` of its block, the terminator not among them (the rebuild puts
-                // the hoisted ones there).
                 let j = (self.pre[q] >> 32) as u32;
                 let k = self.blk_of[j as usize];
                 let bk = b.blocks[k as usize];
@@ -37306,7 +34662,6 @@ extend Opt {
         return self.suse.len() != 0 && self.path_dead(b);
     }
 
-    // `slot_reads` of one operand `v` of instruction `i` (callers pre-filter `slot_mask`).
     @noinline
     fn slot_read_val(self: &mut Self, pk: &Package, b: &Body, k: u32, at: u32, i: u32, v: Value) {
         if self.kept >= K_MEM && v as usize < self.pder.len() && self.pder[v as usize] == NONE {
@@ -37316,7 +34671,6 @@ extend Opt {
         if d != O_SLOTADDR && d != O_PTRADD {
             return;
         }
-        // An offset from a parameter or from another instruction's result is no slot's address.
         let r = b.insts[v as usize].a;
         if d == O_PTRADD && ((r & (VPARAM | VFLAG)) != 0 || b.insts[r as usize].op != O_SLOTADDR && b.insts[r as usize].op != O_PTRADD) {
             return;
@@ -37375,8 +34729,6 @@ extend Opt {
         }
     }
 
-    // `slot_reads` of instruction `i`, at place `at` of block `k` (`SlotUse.at`; NONE: it has no place;
-    // SU_LISTED: another visit places it), unless the walk replaced it.
     @always_inline
     fn slot_reads_of(self: &mut Self, pk: &Package, b: &Body, k: u32, at: u32, i: u32) {
         if unlikely(self.repl[i as usize] != VNONE || i as usize < self.sskip.len() && self.sskip[i as usize]) {
@@ -37401,13 +34753,6 @@ extend Opt {
         }
     }
 
-    // The access instruction `i`, at place `at` of block `k`, makes of slot `s` through address `v`
-    // (`slot_at`: `off` bytes into it when `exact`), onto `suse`: a load's or a store's of the bytes of its
-    // type, a fill's or a copy's of a constant count of bytes, the read of a vector access of the slice the
-    // slot holds (`header_read`) or of a call that only reads its argument (`lends`); an access of bytes
-    // it does not name (an index that is no constant, a count that is none, a copy within the slot) reads
-    // the whole slot or writes some of it (SU_WEAK). A `ptradd` of the address is no access. Any other
-    // use, a volatile write, or an instruction without a place: the slot's accesses have no order (`strk`).
     @noinline
     fn slot_use(
         self: &mut Self,
@@ -37444,7 +34789,6 @@ extend Opt {
             if c.is_some() && c.unwrap() < 1u64 << 31 {
                 hi = lo + c.unwrap() as i64;
             }
-            // A copy from the slot reads; one into it from the same slot writes bytes it may read first.
             if !src {
                 kind = ast::pick(t.op == O_MEMCPY && slot_at(pk, b, t.b).0 == s, SU_WEAK, SU_WRITE);
                 ok = t.op == O_MEMSET || (t.aux & MEM_VOLATILE) == 0;
@@ -37465,17 +34809,9 @@ extend Opt {
         self.suse.push(SlotUse { slot: s, inst: i, blk: k, at: at, lo: lo as u32, hi: hi as u32, kind: kind });
     }
 
-    // The stores, fills and copies into a slot that no path reads: `repl` DROPPED for each write of bytes
-    // that every path from it writes again, or leaves the body, before it reads one of them (the address
-    // of a slot with `strk` goes nowhere else: its memory ends with the body). Whether any went. A
-    // backward liveness over the reached blocks (`cells_flow`) of the slots' cells: the bytes between two
-    // ends of a slot's accesses (`sbnd`), so an access covers whole cells and a slot of any size has at
-    // most twice its accesses and one. The slots' cells lie side by side, a batch at a time.
     fn path_dead(self: &mut Self, b: &Body) bool {
         let ns = b.slots.len();
         let nb = b.blocks.len();
-        // Only a slot that is read and written has a write to weigh (one never read goes whole,
-        // `dead_store`).
         fill(&mut self.sat, ns + 1, 0);
         for q in 0..self.suse.len() {
             let u = self.suse[q];
@@ -37497,7 +34833,6 @@ extend Opt {
 
     @noinline
     fn path_dead_slow(self: &mut Self, b: &Body, ns: usize, nb: usize) bool {
-        // Their accesses by slot, in block order: a counting sort.
         for q in 0..self.suse.len() {
             self.sat[self.suse[q].slot as usize + 1] += self.strk[self.suse[q].slot as usize] as u32;
         }
@@ -37516,10 +34851,8 @@ extend Opt {
             }
         }
         let mut dropped = false;
-        // The batch so far: the accesses from `qa` on, `cells` cells.
         let mut qa: usize = 0;
         let mut cells: u32 = 0;
-        // Each range's start is the end the sort left in the slot before.
         for s in 0..ns {
             let q0 = if s == 0 {
                 0
@@ -37530,13 +34863,10 @@ extend Opt {
             if q0 == q1 {
                 continue;
             }
-            // The moved instructions' accesses came last: each goes to its place, by block then by place.
-            // An insertion sort: the others are in order.
             if self.splaced {
                 for q in q0 + 1..q1 {
                     let u = self.sbuf[q];
                     let mut x = q;
-                    // Each step moves one entry up: at most the range.
                     while x > q0 && (self.sbuf[x - 1].blk > u.blk || self.sbuf[x - 1].blk == u.blk && self.sbuf[x - 1].at > u.at) {
                         self.sbuf[x] = self.sbuf[x - 1];
                         x -= 1;
@@ -37567,7 +34897,6 @@ extend Opt {
                 qa = q0;
                 cells = 0;
             }
-            // Each access from here on names its cells of the batch.
             for q in q0..q1 {
                 let mut u = self.sbuf[q];
                 if whole {
@@ -37585,9 +34914,6 @@ extend Opt {
         return self.cells_flow(nb, qa, self.sbuf.len(), cells) || dropped;
     }
 
-    // `path_dead` for the accesses `qa` up to `qb` of `sbuf`, which name `cells` cells (`SlotUse.lo`, `hi`):
-    // `sout` grows from the blocks that read (`sgen`) through the edges into each (`ins`), past no block
-    // that writes the cells first (`skill`); then each write of cells nothing reads after it goes.
     fn cells_flow(self: &mut Self, nb: usize, qa: usize, qb: usize, cells: u32) bool {
         if unlikely(cells == 0) {
             return false;
@@ -37595,7 +34921,6 @@ extend Opt {
         if unlikely(cells > 64) {
             return self.cells_flow_wide(nb, qa, qb, cells);
         }
-        // Single-word (`w == 1`) fast path: keeps live bits in a register and avoids `k * w` math / `sliv` bounces.
         if unlikely(self.sout.len() < nb) {
             fill(&mut self.sgen, nb, 0);
             fill(&mut self.skill, nb, 0);
@@ -37684,7 +35009,6 @@ extend Opt {
 
     @noinline
     fn cells_flow_wide(self: &mut Self, nb: usize, qa: usize, qb: usize, cells: u32) bool {
-        // `w` words of cells per block; the tables are zero between two calls.
         let w = (cells as usize + 63) / 64;
         if unlikely(self.sout.len() < nb * w) {
             fill(&mut self.sgen, nb * w, 0);
@@ -37692,7 +35016,6 @@ extend Opt {
             fill(&mut self.sout, nb * w, 0);
         }
         fill(&mut self.sliv, w, 0);
-        // Per slot and block, from its last access back: what it reads before it writes, and the reverse.
         let mut q = qb;
         while q > qa {
             q -= 1;
@@ -37706,8 +35029,6 @@ extend Opt {
                 cells_clear(&mut self.skill, at, u.lo, u.hi);
             }
         }
-        // `work` is a queue: a block enters when a cell joins its `sout`, at most once per cell, and at
-        // first once per slot that reads in it.
         self.work.truncate(0);
         for i in qa..qb {
             let u = self.sbuf[i];
@@ -37745,7 +35066,6 @@ extend Opt {
                 }
             }
         }
-        // From each block's last access of a slot back: a write of cells nothing reads after it goes.
         let mut dropped = false;
         q = qb;
         while q > qa {
@@ -37769,7 +35089,6 @@ extend Opt {
                 cells_clear(&mut self.sliv, 0, u.lo, u.hi);
             }
         }
-        // The tables back to zero.
         for i in qa..qb {
             let k = self.sbuf[i].blk as usize;
             if i == qa || self.sbuf[i - 1].blk as usize != k {
@@ -37789,7 +35108,6 @@ extend Opt {
         return dropped;
     }
 
-    // Whether `t` of `b` stores, fills or copies into a slot nothing reads (`sread`), not volatile.
     @always_inline
     const fn dead_store(self: &Self, b: &Body, t: Inst) bool {
         if (op_flags(t.op) & OF_DEAD_STORE_OP) == 0 || (t.op == O_STORE || t.op == O_MEMCPY) && (t.aux & MEM_VOLATILE) != 0 || (t.a & (VPARAM | VFLAG)) != 0 {
@@ -37799,13 +35117,11 @@ extend Opt {
         return a.op == O_SLOTADDR && !self.sread[a.a as usize];
     }
 
-    // `bmap`: 0 for each block the entry reaches through the rewritten terminators, else NONE.
     fn reach(self: &mut Self, b: &Body) {
         fill(&mut self.bmap, b.blocks.len(), NONE);
         self.bmap[0] = 0;
         self.work.truncate(0);
         self.work.push(0);
-        // Each block enters the walk once.
         while self.work.len() != 0 {
             let k = self.work.pop().unwrap();
             let tm = term(b, k);
@@ -37869,7 +35185,6 @@ extend Opt {
             }
         }
         if (m & lv::U_EDGE) != 0 {
-            // Each edge: its target's number, and the arguments of the parameters that stay.
             let gen = self.dp_gen;
             let nec = edge_count(t);
             for e in 0..nec {
@@ -37902,8 +35217,7 @@ extend Opt {
     }
 }
 
-/// Lockless bounded reuse pool backed by two 64-bit atomic occupancy masks (`ready`: idle values
-/// ready to take; `free`: empty slots ready to receive returned values). Zero spinlocks.
+/// Lockless bounded reuse pool backed by two 64-bit atomic occupancy masks (`ready` and `free`).
 pub(package) struct SlotPool<T> {
     ready: UnsafeCell<u64>,
     free: UnsafeCell<u64>,
@@ -37931,6 +35245,8 @@ extend<T> SlotPool<T> {
 
     pub(package) fn take(self: &Self) Option<T> {
         let rp = self.ready.get();
+        // Safety: acquire CAS clearing `bit` in `ready` transfers exclusive ownership of `slots[idx]`
+        // until the release `or_u64` sets `bit` in `free`.
         let mut m = unsafe atomic::load_u64(rp, 1);
         while m != 0 {
             let bit = m & 0u64.wrapping_sub(m);
@@ -37948,6 +35264,8 @@ extend<T> SlotPool<T> {
 
     pub(package) fn give(self: &Self, x: T) {
         let fp = self.free.get();
+        // Safety: acquire CAS clearing `bit` in `free` grants exclusive write access to `slots[idx]`
+        // before the release `or_u64` publishes `bit` to `ready`.
         let mut m = unsafe atomic::load_u64(fp, 1);
         while m != 0 {
             let bit = m & 0u64.wrapping_sub(m);
@@ -37960,12 +35278,10 @@ extend<T> SlotPool<T> {
             }
             m = unsafe atomic::load_u64(fp, 1);
         }
-        // Pool full (only possible with >64 concurrent large bodies): drop `x`.
     }
 }
 
-/// The scratch parts the jobs of a run share (`lir::run::Run`): the parts of a scratch a large
-/// body's job (`SHARE_MIN`) takes for one pass and gives back via lockless `SlotPool`s.
+/// Shared worker scratch pools borrowed by large bodies (`>= SHARE_MIN` insts) during `lir::run::Run`.
 pub(package) struct Pools {
     pub(package) free: SlotPool<Box<Scratch>>,
     pub(package) proms: SlotPool<pr::Promoter>,
@@ -37986,20 +35302,14 @@ extend Pools {
     }
 }
 
-// A large body's loop window's scratch (`Pools::loops`): the transforms' and the tables `save_tables` keeps.
 pub(package) struct LoopParts {
     pub(package) unr: lu::LoopOpt,
     pub(package) saved: Vector<Vector<u32>>,
     pub(package) saved_lb: Vector<u64>,
 }
 
-// The instructions of a body past which its passes take the run's shared parts (`Pools::proms`): the
-// scratches' own parts grow to smaller bodies' tables only, and a smaller body's pass takes no lock.
 const SHARE_MIN: usize = 512;
 
-// Keep the buffers of `x`, a body a job is done with, as the spare of a rebuild of `sc` whose own are
-// smaller (by instructions; the spare it takes the place of goes on to the next): the spares grow to the
-// largest body the scratch serves, and the rebuilds stop allocating.
 pub(package) const fn recycle(sc: &mut Box<Scratch>, done: Body) {
     let mut x = done;
     if x.insts.capacity() > sc.il.spare.insts.capacity() {
@@ -38051,7 +35361,6 @@ pub(package) struct Scratch {
     pub(package) rec: RecScratch,
 }
 
-// Whether `b` holds a vector value or stores one.
 pub(package) const fn packed(b: &Body) bool {
     for i in 0..b.insts.len() {
         let t = b.insts[i];
@@ -38062,10 +35371,7 @@ pub(package) const fn packed(b: &Body) bool {
     return false;
 }
 
-// Each switch of the optimized bodies that selects symbol addresses (`sws::symbol_table`) reads them from
-// a read-only table of its own (LLVM's switch to lookup table): a load in place of a branch per case. A
-// body that took one is optimized again, which removes the cases' blocks. Its form before, the one its
-// callers inlined, stays in `pre` (`Run::take_inlined`) unless an earlier one does.
+/// Promote symbol-address switches to read-only lookup tables, preserving pre-transform inlineable bodies in `pre`.
 pub(package) fn symbol_tables(pk: &mut Package, pre: &mut Vector<Option<Box<Body>>>) {
     let held = pk.held_bodies();
     let owner = pk.body_owners();
@@ -38135,6 +35441,7 @@ struct ZfCtx {
 }
 
 fn zf_chunk(raw: *mut void, c: usize) {
+    // Safety: `raw` outlives `par::chunks`, `pk`/`owner` are read-only, and chunk `c` writes disjoint indices `lo..hi` of `cand`.
     let cx = unsafe &*(raw as *const ZfCtx);
     let pk = unsafe &*cx.pk;
     let lo = c * CS_CHUNK;
@@ -38149,9 +35456,7 @@ fn zf_chunk(raw: *mut void, c: usize) {
     }
 }
 
-// Each run of stores of 0 of the optimized bodies as one fill (`Opt::zero_fills`, by `o`), after
-// `const_slots`, whose slots of constant stores then hold no fill. Its form before, the one its callers
-// inlined, stays in `pre` (`Run::take_inlined`) unless an earlier one does.
+/// Apply `Opt::zero_fills` across eligible bodies, saving pre-transform inlineable forms in `pre`; must run after `const_slots`.
 pub(package) fn zero_fill_bodies(pk: &mut Package, pre: &mut Vector<Option<Box<Body>>>, o: &mut Opt, jobs: u32) {
     let held = pk.held_bodies();
     let owner = pk.body_owners();
@@ -38180,25 +35485,13 @@ pub(package) fn zero_fill_bodies(pk: &mut Package, pre: &mut Vector<Option<Box<B
     }
 }
 
-// At most CONST_SLOT_BYTES bytes of a slot go to read-only data (`const_slots`).
 const CONST_SLOT_BYTES: u32 = 4096;
-// `const_slots`' offset of an address the slot gives at a variable place.
 const OFF_VAR: u64 = 0xFFFFFFFFFFFFFFFE;
 
-// Place each slot of the optimized bodies that only constants of disjoint bytes are stored into, and whose
-// address only those stores and loads read (through offsets and indices), or a direct call as an aggregate
-// argument its callee only reads (`Sym.wargs`, `Sym.esc`), in read-only data of its own: the code loads from it
-// rather than store the constants at each call (a constant local array; LLVM promotes such an alloca to a
-// constant global). A stored constant may be a symbol's address (`image`): a relocation. A byte no store
-// writes is 0, which a read of it before any store, undefined, may give. The stores and the values only
-// they read become unused constants. A body's form before, the one its callers inlined, stays in `pre`
-// (`Run::take_inlined`) unless an earlier one does: a unit that inlines it from a record then makes the data its
-// own.
+/// Promote constant-initialized read-only stack slots into local `.rodata` globals, preserving pre-transform forms in `pre`.
 pub(package) fn const_slots(pk: &mut Package, pre: &mut Vector<Option<Box<Body>>>, jobs: u32) {
     let held = pk.held_bodies();
     let owner = pk.body_owners();
-    // Which bodies have a slot to place, by chunks on worker threads: the scan reads the package alone. The
-    // few that do are scanned again below, in order, as they change the package.
     let mut cand = Vector::<bool>::new();
     fill(&mut cand, held, false);
     let nc = (held + CS_CHUNK - 1) / CS_CHUNK;
@@ -38250,10 +35543,8 @@ pub(package) fn const_slots(pk: &mut Package, pre: &mut Vector<Option<Box<Body>>
     }
 }
 
-// The bodies of a `const_slots` scan chunk.
 const CS_CHUNK: usize = 256;
 
-// What the scan chunks read, and per body whether it has a slot to place, each written by its chunk alone.
 struct CsCtx {
     pk: *const Package,
     owner: *const u32,
@@ -38262,6 +35553,7 @@ struct CsCtx {
 }
 
 fn cs_chunk(ctx: *mut void, c: usize) {
+    // Safety: `ctx` outlives `par::chunks`, `pk`/`owner` are immutable, and chunk `c` writes disjoint indices in `cand`.
     let x = unsafe &*(ctx as *const CsCtx);
     let pk = unsafe &*x.pk;
     let mut cs = ConstSlot::new();
@@ -38270,11 +35562,6 @@ fn cs_chunk(ctx: *mut void, c: usize) {
     }
 }
 
-// `const_slots`'s scratch, per body: per instruction the slot an address it gives is into (`slot`, NONE for
-// none; a store's, its address's) and the offset into it (`off`, OFF_VAR for a variable one), per slot
-// whether something but stores of constants and loads reads its address (`bad`) and whether a constant
-// store writes it (`has`); the slot addresses and offsets (`adds`), operands, edges, the constant stores;
-// per slot at hand its bytes and which are stored.
 struct ConstSlot {
     slot: Vector<u32>,
     off: Vector<u64>,
@@ -38286,11 +35573,11 @@ struct ConstSlot {
     stores: Vector<u32>,
     bytes: Vector<u8>,
     set: Vector<bool>,
-    relocs: Vector<Reloc>, // the slot at hand's relocations
-    cnt: Vector<u32>, // `drop_unused`: per instruction, its reads
-    work: Vector<u32>, // the values the removed stores wrote
-    hold_bad: Vector<bool>, // per slot, whether its address serves more than stores into it and view arguments
-    held: Vector<(u32, u32)>, // the slots whose address a store puts at offset 0 of another, and that one
+    relocs: Vector<Reloc>,
+    cnt: Vector<u32>,
+    work: Vector<u32>,
+    hold_bad: Vector<bool>,
+    held: Vector<(u32, u32)>,
 }
 
 extend ConstSlot {
@@ -38298,17 +35585,8 @@ extend ConstSlot {
         return ConstSlot {};
     }
 
-    // The slots of `b` and the addresses they give, each instruction read a few times: whether a slot is
-    // stored into with constants and read by loads alone or as a call's aggregate its callee only reads
-    // (`Sym.wargs`, `Sym.esc`; not `bad`), or as the pointer of a view (`[]T`, `str`) at offset 0 of another
-    // slot whose address only stores into it and direct calls read, each as an argument of a read-only
-    // view parameter (`REF_INNER | REF_READONLY`: nothing writes the elements during the call).
     fn scan(self: &mut Self, pk: &Package, b: &Body) bool {
         let n = b.insts.len();
-        // A slot read at constant offsets alone became values (`lir::promote`): a table has an index, and a
-        // call's argument stays a slot (taken as indexed here). Most bodies have no constant store into a
-        // slot nor an indexed slot address: one look at each instruction tells; the slots' addresses and the
-        // offsets kept for the passes below.
         let mut cstore = false;
         let mut indexed = false;
         let ptr = pk.ptr_bytes;
@@ -38347,8 +35625,6 @@ extend ConstSlot {
                 }
             }
         }
-        // The addresses offsets and indices give, a chain at most CONST_PASSES deep (a use may come before
-        // its definition in the instruction order); a deeper one makes the body's slots stay.
         let mut changed = true;
         let mut pass: u32 = 0;
         while changed {
@@ -38392,9 +35668,6 @@ extend ConstSlot {
                 continue;
             }
             if t.op == O_CALL {
-                // A whole slot as a fixed aggregate argument of a callee that neither writes its memory nor
-                // keeps nor compares its address (`Sym.wargs`, `Sym.esc`: a replayed unit's record holds
-                // them too), which the call passes as its address (`by_address`): a read.
                 let sy = pk.syms[b.syms[t.a as usize] as usize];
                 let ro = ~(sy.wargs | sy.esc);
                 let nf = b.pool[t.b as usize + 1] & ~SIG_FLAGS;
@@ -38414,8 +35687,6 @@ extend ConstSlot {
                 }
                 continue;
             }
-            // A view's pointer into a slot, stored at offset 0 of another one: kept while that one holds
-            // the view alone (`hold_bad`), which then stays.
             if t.op == O_STORE && (t.aux & MEM_VOLATILE) == 0 && self.gives(t.a) && self.gives(t.b) && self.off[t.b as usize] != OFF_VAR && self.off[t.a as usize] != OFF_VAR && self.off[t.a as usize].wrapping_add(
                 ((t.c as i32) as i64) as u64,
             ) == 0 && self.slot[t.a as usize] != self.slot[t.b as usize] {
@@ -38425,8 +35696,6 @@ extend ConstSlot {
                 continue;
             }
             lv::uses(b, t, &mut self.us);
-            // A load's or an offset's address, a store's address (of a constant at a known offset, not
-            // volatile): kept; any other read of a slot's address makes the slot stay.
             let mut keep = VNONE;
             if t.op == O_LOAD && (t.aux & MEM_VOLATILE) == 0 || t.op == O_PTRADD {
                 keep = t.a;
@@ -38459,7 +35728,6 @@ extend ConstSlot {
                 self.bad[s as usize] = true;
             }
         }
-        // A slot without a constant store stays.
         fill(&mut self.has, b.slots.len(), false);
         for q in 0..self.stores.len() {
             self.has[self.slot[self.stores[q] as usize] as usize] = true;
@@ -38471,8 +35739,6 @@ extend ConstSlot {
         return any;
     }
 
-    // Slot `s`'s bytes from its constant stores (`scan`), when it is not `bad`, has one, and none overlaps
-    // another or passes its end (constants of `ptr`-byte pointers aside). Whether it goes to data.
     fn fill_bytes(self: &mut Self, b: &Body, s: u32, ptr: u32) bool {
         if self.bad[s as usize] || !self.has[s as usize] {
             return false;
@@ -38522,20 +35788,15 @@ extend ConstSlot {
         return n != 0;
     }
 
-    // Whether value `v` is an address a slot gives.
     const fn gives(self: &Self, v: Value) bool {
         return (v & (VPARAM | VFLAG)) == 0 && v != VNONE && self.slot[v as usize] != NONE;
     }
 
-    // Whether a call passes the slot whose address `v` is as that address, not as its bytes in registers
-    // or on the stack: every one on wasm32 (`Package.arg_copy` 0), elsewhere one larger than both
-    // `arg_copy` and two pointers.
     const fn by_address(self: &Self, pk: &Package, b: &Body, v: Value) bool {
         let size = b.slots[self.slot[v as usize] as usize].size;
         return pk.arg_copy == 0 || size > pk.arg_copy && size > 2 * pk.ptr_bytes;
     }
 
-    // Whether a store of value `v` writes known bytes (`image`).
     fn known(self: &Self, b: &Body, v: Value, ptr: u32) bool {
         let mut bits: u64 = 0;
         let mut sym = NONE;
@@ -38543,10 +35804,6 @@ extend ConstSlot {
         return self.image(b, v, ptr, 0, &mut bits, &mut sym, &mut add);
     }
 
-    // The bytes value `v` holds (`bits`), `depth` of at most 3 steps down: a constant; a symbol's address
-    // (bits 0, the relocation of `sym` plus `add` at its first byte), that address as an integer of its
-    // width, zero-extended, or the `or` of one of those and a constant clear over the address's bytes.
-    // Whether they are known.
     fn image(self: &Self, b: &Body, v: Value, ptr: u32, depth: u32, bits: &mut u64, sym: &mut u32, add: &mut i64) bool {
         if (v & (VPARAM | VFLAG)) != 0 || v == VNONE || depth > 3 {
             return false;
@@ -38603,8 +35860,6 @@ extend ConstSlot {
         return false;
     }
 
-    // The values the removed stores wrote (`work`) that nothing else reads become unused constants, and so
-    // do the values only those read, down their chains.
     fn drop_unused(self: &mut Self, b: &mut Body) {
         let n = b.insts.len();
         fill(&mut self.cnt, n, 0);
@@ -38629,7 +35884,6 @@ extend ConstSlot {
                 }
             }
         }
-        // Each value enters the list once: when its reads reach 0.
         while self.work.len() != 0 {
             let v = self.work.pop().unwrap();
             if (v & (VPARAM | VFLAG)) != 0 || v == VNONE || self.cnt[v as usize] != 0 {
@@ -38649,7 +35903,6 @@ extend ConstSlot {
         }
     }
 
-    // One read of value `v` less (`drop_unused`): listed when none is left.
     fn read_less(self: &mut Self, v: Value) {
         if (v & (VPARAM | VFLAG)) != 0 || v == VNONE {
             return;
@@ -38661,12 +35914,6 @@ extend ConstSlot {
     }
 }
 
-// The direct calls of the bodies (`Run::new`): per body, its range of `callee` (in instruction order, with the
-// functions whose address it takes, then the functions of the read-only tables it names; a held body's from
-// its record). Per call, whether `effects`
-// counts it (`live`: one of a body below `held` outside a block that ends the program), and its range of
-// `arg` and `bits`: for each of its first 64
-// arguments, `q | root << 8` and the parameters the root takes (`root`).
 pub(package) struct Calls {
     pub(package) at: Vector<u32>,
     pub(package) callee: Vector<u32>,
@@ -38676,8 +35923,6 @@ pub(package) struct Calls {
     pub(package) bits: Vector<u64>,
 }
 
-// `Calls` of `bodies`: the bodies below `held` by chunks on worker threads unless `jobs` is 1, then in
-// body order into lists of their exact sizes.
 pub(package) fn calls_of(p: &Package, bodies: &Vector<Body>, held: u32, cs: &mut Calls, jobs: u32) {
     let hd = &p.held;
     let mut bounds = Vector::<u32>::new();
@@ -38693,7 +35938,6 @@ pub(package) fn calls_of(p: &Package, bodies: &Vector<Body>, held: u32, cs: &mut
     }
     let mut cx = CallCtx { p: p, bodies: bodies, chunks: chunks.as_mut_ptr() };
     par::chunks(chunks.len(), jobs, call_chunk, (&mut cx) as *mut CallCtx);
-    // The lists at once, at their sizes: a held body's calls, then the chunks'.
     let (mut nc, mut na) = (1usize, 1usize);
     for k in held as usize..bodies.len() {
         let h = k - held as usize;
@@ -38743,8 +35987,6 @@ pub(package) fn calls_of(p: &Package, bodies: &Vector<Body>, held: u32, cs: &mut
     cs.arg_at.push(cs.arg.len() as u32);
 }
 
-// One chunk of `calls_of`: bodies `lo..hi`, their calls as `Calls` gives them (`c.at` per body), each body's
-// first argument (`aat`).
 struct CallChunk {
     lo: usize,
     hi: usize,
@@ -38763,7 +36005,6 @@ extend CallChunk {
     }
 }
 
-// The package and bodies the chunks read, and the chunks, each written by its own task alone.
 struct CallCtx {
     p: *const Package,
     bodies: *const Vector<Body>,
@@ -38771,6 +36012,7 @@ struct CallCtx {
 }
 
 fn call_chunk(ctx: *mut void, ci: usize) {
+    // Safety: `ctx` outlives `par::chunks`, `p`/`bodies` are read-only, and worker `ci` owns `x.chunks + ci`.
     let x = unsafe &*(ctx as *const CallCtx);
     let p = unsafe &*x.p;
     let bodies = unsafe &*x.bodies;
@@ -38803,9 +36045,6 @@ fn call_chunk(ctx: *mut void, ci: usize) {
             let t = b.insts[i];
             let c = call_target(p, b, t);
             if c == NONE {
-                // A function whose address it takes, which `effects` does not count: a call through that
-                // address becomes direct when the walk forwards it (an inlined callee's parameter), and the body
-                // waits for it to inline it (`Run::direct_known`).
                 if t.op != O_SYMADDR {
                     continue;
                 }
@@ -38830,9 +36069,6 @@ fn call_chunk(ctx: *mut void, ci: usize) {
                 cs.bits.push(m);
             }
         }
-        // The functions of the read-only tables it names (a conformance's methods), which `effects` does
-        // not count: a call through one becomes direct when the walk reads the table (`fold_ptr`), and the
-        // body waits for them to inline it (`Run::direct_known`).
         for x in 0..b.syms.len() {
             let sy = p.syms[b.syms[x] as usize];
             if sy.kind != SK_DATA || sy.def == NONE || !p.data[sy.def as usize].readonly {
@@ -38853,20 +36089,9 @@ fn call_chunk(ctx: *mut void, ci: usize) {
     ch.aat.push(cs.arg.len() as u32);
 }
 
-// Per body of `bodies`, the memory outside its frame a call of it may read or write (`Sym.fx`): its own
-// loads, stores, copies and fills of any memory but its slots, any other access or ordering of memory
-// (an atomic, a fence, assembly, a system or vector operation, a variadic access, a volatile load), and
-// its calls': a body's, as this inference finds it (a fixed point: the flags only grow, at most twice per
-// body), both for any other call. A block that ends the program (`panic`, `unreachable`) counts for
-// nothing (but `FX_STALL`): no code of the caller runs after it. A body that may not come back (`FX_STALL`):
-// one that may end the program, loops, calls a function that may not come back, or is on a cycle of calls (a
-// least fixed point: a body comes back when each body it calls does). A held body (`Package.held`) keeps the flags and the
-// parameters its unit's build found: the others then take the values a build without held bodies gives
-// them. Into `wargs`, per body, the parameters whose memory it may write (`FX_ARG`), a bit each; into
-// `esc`, those whose pointer it may let escape (`Sym.esc`): its own uses' (`own_escapes`), every argument
-// past its parameters (a variadic one, which its accesses do not show), and a pass to a body's parameter
-// that escapes; into `sp`, the byte ranges of its parameters (`Sym.span`'s entries,
-// `sp[sp_at[k]..sp_at[k + 1]]`, `spans`). The calls and their arguments' roots are `cs`'s.
+/// Compute interprocedural memory effects (`FX_*`), written args (`wargs`), escapes (`esc`), and byte spans (`sp`) as a least fixed point.
+///
+/// Note: held TUC bodies retain their recorded facts so clean and cached builds converge identically.
 pub(package) fn effects(
     p: &Package,
     bodies: &Vector<Body>,
@@ -38884,13 +36109,9 @@ pub(package) fn effects(
     esc.truncate(0);
     sp.truncate(0);
     sp_at.truncate(0);
-    // Per body below `held`, its parameters' passes to a body and their offsets (`own_escapes`):
-    // `pass[at[k]..at[k + 1]]`.
     let mut pass = Vector::<u64>::new();
     let mut poff = Vector::<i64>::new();
     let mut at = Vector::<u32>::with_capacity(held + 1);
-    // The bodies' own facts by chunks of about equal instructions, on worker threads (`par::chunks`), then
-    // in body order: each chunk's lists are what the bodies append in order.
     let mut bounds = Vector::<u32>::new();
     chunk_bounds(bodies, held, &mut bounds);
     let mut chunks = Vector::<FxChunk>::with_capacity(bounds.len());
@@ -38930,8 +36151,6 @@ pub(package) fn effects(
     }
     sp_at.push(sp.len() as u32);
     at.push(pass.len() as u32);
-    // Per body, the bodies below `held` whose flags read its own: their live calls of it (`rc`), their
-    // passes to its parameters (`rp`).
     let mut rc_at = Vector::<u32>::new();
     let mut rc = Vector::<u32>::new();
     let mut rp_at = Vector::<u32>::new();
@@ -38972,9 +36191,6 @@ pub(package) fn effects(
             putp[c] += 1;
         }
     }
-    // Override runtime preemption hooks when defined in this package: `__sc_preempt_check` yields through
-    // `PRE_HOOK` (indirect call), which under Super-C's data-race-free model touches only `CL_OTHER`/TLS
-    // and always returns; `__sc_cancel_tick` reads cancellation state.
     let pre_s = p.find_symbol("__sc_preempt_check");
     let pre_b = if pre_s != NONE && p.syms[pre_s as usize].def < held as u32 {
         p.syms[pre_s as usize].def
@@ -38997,8 +36213,6 @@ pub(package) fn effects(
         wargs[can_b as usize] = 0;
         esc[can_b as usize] = 0;
     }
-    // The least fixed point by a worklist of the bodies whose callees' flags grew; the flags only grow, so
-    // the result does not depend on the order.
     let mut queued = Vector::<bool>::new();
     fill(&mut queued, n, false);
     let mut work = Vector::<u32>::with_capacity(held);
@@ -39010,8 +36224,6 @@ pub(package) fn effects(
         queued[bk as usize] = true;
         work.push(bk);
     }
-    // Each evaluation that changes a body adds one of its 5 flags, 64 written or 64 escaping parameters,
-    // and queues each body that reads it once.
     let bound = held + 134 * (rc.len() + rp.len()) + 1;
     for _ in 0..bound {
         if work.len() == 0 {
@@ -39047,7 +36259,6 @@ pub(package) fn effects(
                 continue;
             }
             f |= fx[c] & ~(FX_ARG | FX_SLOW);
-            // A write through an argument: none in this frame, this body's own through its parameters.
             for y in a0..a1 {
                 let q = cs.arg[y as usize] & 0xFF;
                 if (wargs[c] >> q as u64 & 1) == 0 {
@@ -39086,11 +36297,6 @@ pub(package) fn effects(
     return fx;
 }
 
-// The byte ranges of the parameters of the bodies below `held` (`effects`), from their own accesses in
-// `sp`: any byte through one that escapes (`esc`); with each pass to a body's parameter (`pass`, `poff`,
-// `at`) that parameter's bytes moved by the pass's offset. The least fixed point: a worklist of the
-// bodies whose ranges grew, each pass into such a body evaluated again; a range only grows, to SPAN_ANY
-// past SPAN_MAX, so the result does not depend on the order.
 fn spans(
     sp: &mut Vector<u64>,
     sp_at: &Vector<u32>,
@@ -39108,7 +36314,6 @@ fn spans(
             }
         }
     }
-    // The passes by callee (`into[into_at[c]..into_at[c + 1]]`) and per pass its caller.
     let np = pass.len();
     let mut from = Vector::<u32>::with_capacity(np);
     for k in 0..held {
@@ -39140,7 +36345,6 @@ fn spans(
         queued[c] = true;
         work.push(c as u32);
     }
-    // Each entry grows at most 4 * SPAN_MAX + 2 times, and each growth queues at most one body.
     let bound = n + (sp.len() + 1) * (4 * SPAN_MAX as usize + 2);
     for _ in 0..bound {
         if work.len() == 0 {
@@ -39171,10 +36375,6 @@ fn spans(
     assert(work.len() == 0, "opt: the parameter ranges do not settle");
 }
 
-// `FX_STALL` for each body below `held` that is on a cycle of calls or calls one (`effects`): the bodies
-// that come back are those whose own code does and each of whose calls' bodies does, from none up. Per
-// body its live calls of bodies not known to come back (`left`); one that comes back takes one from each
-// call of it (`rc[rc_at[c]..rc_at[c + 1]]`, a caller per live call).
 fn stalls(fx: &mut Vector<u8>, bs: &Vector<Body>, cs: &Calls, rc_at: &Vector<u32>, rc: &Vector<u32>, held: usize) {
     let n = fx.len();
     let mut back = Vector::<bool>::with_capacity(n);
@@ -39200,7 +36400,6 @@ fn stalls(fx: &mut Vector<u8>, bs: &Vector<Body>, cs: &Calls, rc_at: &Vector<u32
             work.push(k as u32);
         }
     }
-    // Each body comes back once, and its callers' counts drop once per call.
     for _ in 0..held + 1 {
         if work.len() == 0 {
             break;
@@ -39225,8 +36424,6 @@ fn stalls(fx: &mut Vector<u8>, bs: &Vector<Body>, cs: &Calls, rc_at: &Vector<u32
     }
 }
 
-// The flags (`FX_*`) of body `b`'s own instructions (`effects`), and into `w` the parameters whose memory
-// they may write: a call of a body counts for none here.
 fn own_effects(p: &Package, b: &Body, w: &mut u64, fs: &mut FxScratch, known_acyclic: bool) u8 {
     let total = (b.pflags & PF_TOTAL) != 0;
     let mut f: u8 = ast::pick(!total && !known_acyclic && has_stall_cycle(b, fs), FX_STALL, 0);
@@ -39264,7 +36461,6 @@ fn own_effects(p: &Package, b: &Body, w: &mut u64, fs: &mut FxScratch, known_acy
                 f |= p.syms[b.syms[t.a as usize] as usize].fx & ~(FX_ARG | FX_SLOW);
             } else if writes_memory(t) {
                 f |= FX_READ | FX_WRITE;
-                // Another function's call, assembly or a system operation may not come back or may preempt.
                 if t.op == O_CALLIND || t.op == O_ASM || t.op == O_SYS {
                     f |= FX_STALL | FX_PREEMPT;
                 }
@@ -39274,11 +36470,8 @@ fn own_effects(p: &Package, b: &Body, w: &mut u64, fs: &mut FxScratch, known_acy
     return f;
 }
 
-// The chunks the per-body passes of `Run::new` split the bodies into (`chunk_bounds`): a fixed count, so the
-// chunks do not depend on the workers.
 const BODY_CHUNKS: u64 = 64;
 
-// Into `out`, the end of each chunk of bodies `0..held` of about equal instructions (`BODY_CHUNKS`).
 fn chunk_bounds(bodies: &Vector<Body>, held: usize, out: &mut Vector<u32>) {
     out.truncate(0);
     let mut tot: u64 = 0;
@@ -39294,9 +36487,6 @@ fn chunk_bounds(bodies: &Vector<Body>, held: usize, out: &mut Vector<u32>) {
     }
 }
 
-// One chunk of `effects`' own facts: bodies `lo..hi`, per body its flags, written parameters and escaping
-// parameters, and its passes (`pass`, `poff` from `at[i]`) and spans (`sp` from `sp_at[i]`), as `effects`
-// appends them.
 struct FxChunk {
     lo: usize,
     hi: usize,
@@ -39324,7 +36514,6 @@ extend FxChunk {
     }
 }
 
-// The package and bodies the chunks read, and the chunks, each written by its own task alone.
 struct FxCtx {
     p: *const Package,
     bodies: *const Vector<Body>,
@@ -39332,6 +36521,7 @@ struct FxCtx {
 }
 
 fn fx_chunk(ctx: *mut void, c: usize) {
+    // Safety: `ctx` outlives `par::chunks`, `p`/`bodies` are read-only, and chunk `c` owns `x.chunks + c`.
     let x = unsafe &*(ctx as *const FxCtx);
     let p = unsafe &*x.p;
     let bodies = unsafe &*x.bodies;
@@ -39362,11 +36552,8 @@ fn fx_chunk(ctx: *mut void, c: usize) {
     ch.at.push(ch.pass.len() as u32);
 }
 
-// The bodies of a `Run::new` shape test chunk.
 pub(package) const SHAPE_CHUNK: usize = 256;
 
-// What the shape test chunks read (per body its function's symbol, NONE for none), and per body its
-// result, each written by its chunk alone.
 pub(package) struct ShapeCtx {
     pub(package) p: *const Package,
     pub(package) bodies: *const Vector<Body>,
@@ -39375,7 +36562,11 @@ pub(package) struct ShapeCtx {
     pub(package) shape: *mut bool,
 }
 
+/// Evaluate `il::shape_ok` for chunk `c` of `ShapeCtx` during parallel `Run::new` setup.
+///
+/// Safety: `ctx` must point to a live `ShapeCtx` outliving `par::chunks` with disjoint index ranges per chunk `c`.
 pub(package) const fn shape_chunk(ctx: *mut void, c: usize) {
+    // Safety: caller guarantees `ctx` outlives `par::chunks` and chunk `c` owns disjoint indices in `x.shape`.
     let x = unsafe &*(ctx as *const ShapeCtx);
     let p = unsafe &*x.p;
     let bodies = unsafe &*x.bodies;
@@ -39387,12 +36578,11 @@ pub(package) const fn shape_chunk(ctx: *mut void, c: usize) {
     }
 }
 
-// `effects`'s scratch, reused from body to body.
 struct FxScratch {
-    state: Vector<u8>, // `has_cycle`
+    state: Vector<u8>,
     path: Vector<u64>,
     es: Vector<u32>,
-    der: Vector<u32>, // `own_escapes`
+    der: Vector<u32>,
     doff: Vector<i64>,
     uses: Vector<Value>,
     edges: Vector<u32>,
@@ -39404,11 +36594,6 @@ extend FxScratch {
     }
 }
 
-// Whether a block of `b` reaches itself (a loop): a depth-first walk that meets a block on its path.
-// Whether back-edge `edge` from block `k` to on-path header `s` (reached from `s` via branch edge `s_edge`)
-// is guaranteed to terminate: `s` branches on `q < lim` (or `q > lim`) with `lim` loop-invariant (constant
-// or entry parameter) and `edge` passes `q + 1` (or `q - 1`) for block parameter `q`, so strict inequality
-// prevents wraparound and the non-negative distance strictly decreases every iteration.
 const fn counted_backedge(b: &Body, s: u32, s_edge: u32, k: u32, edge: u32) bool {
     if s_edge != 0 {
         return false;
@@ -39469,16 +36654,12 @@ const fn counted_backedge(b: &Body, s: u32, s_edge: u32, k: u32, edge: u32) bool
     return (st.op == O_SUB || st.op == O_SUBO) && st.a == q && int_bits(b, st.b).is_some_and(|v| v == 1);
 }
 
-// Whether body `b` has a cycle whose back-edge is not provably terminating (`counted_backedge`).
 fn has_stall_cycle(b: &Body, fs: &mut FxScratch) bool {
     let nb = b.blocks.len();
-    // Per block: 0 unseen, 1 on the walk's path, 2 done.
     fill(&mut fs.state, nb, 0);
-    // The path: a block and its next edge to take, each block on it once.
     fs.path.truncate(0);
     fs.state[0] = 1;
     fs.path.push(0);
-    // Each step takes an edge or leaves a block: at most the edges and blocks.
     while fs.path.len() != 0 {
         let top = fs.path[fs.path.len() - 1];
         let k = (top & 0xFFFFFFFF) as u32;
@@ -39515,14 +36696,6 @@ fn has_stall_cycle(b: &Body, fs: &mut FxScratch) bool {
     return false;
 }
 
-// The parameters (the first 64, a bit each) whose pointer body `b`'s own instructions may let escape
-// (`effects`): a use of the parameter, or of address arithmetic on it, but as an access's address, the
-// base of more arithmetic or a comparison's operand (not a by-value aggregate's, whose address compared
-// tells its copy from the bytes `copied_args` passes in its place). A pass to a body's parameter goes into
-// `pass` instead (`body << 32 | argument << 8 | parameter`), its offset from the parameter into `poff`
-// (OFF_ANY: not constant): it escapes when that parameter does. Into `span`, per parameter of the first
-// 64, the bytes its accesses touch (`Sym.span`'s entries). A block that ends the program counts for
-// nothing.
 fn own_escapes(
     p: &Package,
     b: &Body,
@@ -39532,9 +36705,6 @@ fn own_escapes(
     fs: &mut FxScratch,
 ) u64 {
     let ni = b.insts.len();
-    // Per instruction, the parameter its value is address arithmetic on (NONE: none) and the constant
-    // offset (`doff`, OFF_ANY: not constant or past SPAN_MAX). Each pass sets at least one more or ends: at
-    // most `ni + 1`.
     fill(&mut fs.der, ni, NONE);
     fill(&mut fs.doff, ni, OFF_ANY);
     for _ in 0..ni + 1 {
@@ -39552,7 +36722,6 @@ fn own_escapes(
                         int_bits(b, t.b)
                     };
                     if o != OFF_ANY && n.is_some() {
-                        // A 32-bit index is a 32-bit target's: its address arithmetic wraps at 32 bits.
                         let x = if t.b != VNONE && b.type_of(t.b) == T_I32 {
                             ((n.unwrap() as u32) as i32) as i64
                         } else {
@@ -39622,8 +36791,6 @@ fn own_escapes(
                 if x == NONE || !kept || t.op == O_PTRADD || t.op == O_ICMP {
                     continue;
                 }
-                // An access: its bytes from the parameter, any when the offset or a copy's count is not
-                // constant.
                 let o = off_of(&fs.doff, v);
                 let (lo, n) = if t.op == O_LOAD {
                     ((t.c as i32) as i64, type_bytes(t.ty, p.ptr_bytes) as i64)
@@ -39654,8 +36821,6 @@ fn own_escapes(
     return out;
 }
 
-// The constant offset (`own_escapes`' `doff`) of address value `v` from the parameter it is address
-// arithmetic on: 0 for the parameter itself.
 const fn off_of(doff: &Vector<i64>, v: Value) i64 {
     return if (v & (VPARAM | VFLAG)) != 0 {
         0i64
@@ -39664,7 +36829,6 @@ const fn off_of(doff: &Vector<i64>, v: Value) i64 {
     };
 }
 
-// The `Sym.span` entry of the bytes `[lo, hi)`: SPAN_ANY past SPAN_MAX.
 const fn span_of(lo: i64, hi: i64) u64 {
     if lo >= hi {
         return SPAN_NONE;
@@ -39675,7 +36839,6 @@ const fn span_of(lo: i64, hi: i64) u64 {
     return ((lo as i32) as u32) as u64 << 32 | ((hi as i32) as u32) as u64;
 }
 
-// The bytes of `Sym.span` entry `s` (not SPAN_NONE or SPAN_ANY).
 const fn span_lo(s: u64) i64 {
     return ((s >> 32) as u32) as i32;
 }
@@ -39684,7 +36847,6 @@ const fn span_hi(s: u64) i64 {
     return (s as u32) as i32;
 }
 
-// The `Sym.span` entry of the bytes either of `a` and `c` holds.
 const fn span_join(a: u64, c: u64) u64 {
     if a == SPAN_ANY || c == SPAN_ANY {
         return SPAN_ANY;
@@ -39695,7 +36857,6 @@ const fn span_join(a: u64, c: u64) u64 {
     return span_of(span_lo(a).min(span_lo(c)), span_hi(a).max(span_hi(c)));
 }
 
-// `Sym.span` entry `s` moved `off` bytes (OFF_ANY: not constant).
 const fn span_shift(s: u64, off: i64) u64 {
     if s == SPAN_NONE || s == SPAN_ANY {
         return s;
@@ -39707,7 +36868,6 @@ const fn span_shift(s: u64, off: i64) u64 {
     };
 }
 
-// The parameter (of the first 64) value `v` of `b` is or is address arithmetic on (`der`), NONE for none.
 const fn param_of(b: &Body, der: &Vector<u32>, v: Value) u32 {
     if v == VNONE || (v & VFLAG) != 0 {
         return NONE;
@@ -39724,14 +36884,11 @@ const fn param_of(b: &Body, der: &Vector<u32>, v: Value) u32 {
     return der[v as usize];
 }
 
-// Whether address `v` of `b` is inside one of its slots (`root`).
 const fn in_frame(b: &Body, v: Value) bool {
     let mut w: u64 = 0;
     return root(b, v, &mut w) == ROOT_FRAME;
 }
 
-// The effect (`FX_*`) of a write through address `v` of `b` on memory outside its frame: none in a slot,
-// FX_ARG through its parameters (added to `w`, a bit each), else FX_WRITE.
 const fn write_effect(b: &Body, v: Value, w: &mut u64) u8 {
     let r = root(b, v, w);
     return if r == ROOT_FRAME {
@@ -39743,13 +36900,9 @@ const fn write_effect(b: &Body, v: Value, w: &mut u64) u8 {
     };
 }
 
-// `root`: what address arithmetic and selects (at most FRAME_DEPTH steps) derive an address from:
-// slots only, slots and the signature's first 64 parameters (added to `w`, a bit each), or anything
-// else (past FRAME_DEPTH steps with every parameter in `w`).
 const ROOT_FRAME: u8 = 0;
 const ROOT_ARGS: u8 = 1;
 const ROOT_ANY: u8 = 2;
-// `root`'s work list: each of its at most FRAME_DEPTH steps takes one value and puts back at most two.
 const ROOT_WORK: usize = FRAME_DEPTH as usize + 1;
 
 const fn root(b: &Body, v: Value, w: &mut u64) u8 {
@@ -39758,12 +36911,10 @@ const fn root(b: &Body, v: Value, w: &mut u64) u8 {
     let mut steps: u32 = 0;
     let mut r = ROOT_FRAME;
     let mut m: u64 = 0;
-    // Each step takes one value; FRAME_DEPTH bounds them.
     while work.len() != 0 {
         let x = work.pop().unwrap();
         steps += 1;
         if steps > FRAME_DEPTH {
-            // The rest may hold any parameter.
             *w = ~0u64;
             return ROOT_ANY;
         }
@@ -39793,12 +36944,9 @@ const fn root(b: &Body, v: Value, w: &mut u64) u8 {
     return r;
 }
 
-// Per body of the `n` of `p`, its level (`optimize`): Tarjan SCC decomposition over direct calls
-// (`calls[call_at[k]..call_at[k + 1]]`) of bodies `shape` marks. Callee SCCs finish before caller SCCs;
-// within a mutual-recursion SCC of size >= 2, nodes are ordered deterministically by inlinability and
-// body size (smaller, inlinable bodies first) so larger callers in the SCC get strictly higher levels
-// (`level[callee] < level[caller]`) and can inline smaller callees without cyclic wait edges or infinite
-// recursion.
+/// Assign bottom-up optimization levels via Tarjan SCC decomposition over direct calls.
+///
+/// Note: canonical order by `(symbol name, unit)` ensures level assignments are independent of worker scheduling.
 pub(package) fn levels(
     p: &Package,
     pre_insts: &Vector<u32>,
@@ -39813,8 +36961,6 @@ pub(package) fn levels(
     if n == 0 {
         return;
     }
-    // Canonical order by symbol (name, then unit), then index order for unnamed bodies: independent of
-    // worker schedule.
     let mut fns = Vector::<u32>::new();
     for k in 0..p.syms.len() {
         if p.syms[k].kind == SK_FUNC && p.syms[k].def != NONE {
@@ -39848,7 +36994,6 @@ pub(package) fn levels(
             roots.push(r as u32);
         }
     }
-    // Iterative Tarjan SCC over edges `k -> c` where `shape[c] && c != k`.
     let mut idx = Vector::<u32>::new();
     fill(&mut idx, n, NONE);
     let mut low = Vector::<u32>::new();
@@ -39922,8 +37067,6 @@ pub(package) fn levels(
         }
     }
     scc_at.push(sccs.len() as u32);
-    // Process SCCs bottom-up (callees' SCCs before callers' SCCs). Inside an SCC of size >= 2,
-    // sort smaller inlinable bodies first so larger callers get higher levels and can inline them.
     let mut done = Vector::<bool>::new();
     done.resize_default(n);
     let mut comp = Vector::<u32>::new();
@@ -39969,8 +37112,6 @@ pub(package) fn levels(
     }
 }
 
-// Signed integer range `[lo, hi]` of value `v` (width `w <= 64`) in optimized body `b`, using lower-level
-// callee summaries `csums` (`has_csum`) for `O_CALL`. None when unbounded.
 fn ret_val_range(p: &Package, b: &Body, has_csum: &Vector<bool>, csums: &Vector<BodySum>, v: Value, w: u32, depth: u32) Option<
     (i64, i64)
 > {
@@ -40112,8 +37253,7 @@ fn ret_val_range(p: &Package, b: &Body, has_csum: &Vector<bool>, csums: &Vector<
 }
 
 extend Opt {
-    /// Compute post-optimization `BodySum` for body `b` (symbol `sym`), reusing pooled `FxScratch` /
-    /// escape vectors and `self.known_acyclic()` (`K_CFG`) to avoid per-body allocations and DFS.
+    /// Compute post-optimization `BodySum` for `b` (`sym`), reusing pooled scratch and `K_CFG` when live.
     pub(package) fn compute_summary(self: &mut Self, p: &Package, b: &Body, sym: u32) BodySum {
         if sym != NONE {
             let nm = p.spell(p.syms[sym as usize].name);
@@ -40328,8 +37468,6 @@ extend Opt {
                             ret_lo = rlo;
                             ret_hi = rhi;
                         }
-                        // Carry up to two proved return-to-parameter or return-to-field relations
-                        // (`REL_RET_PARAM` / `FREL_RET`) in `rel0`/`rel1`, independent of `RET_RANGE`.
                         if nret != 0 && rty != T_I128 {
                             let mut nrel: u32 = 0;
                             for x in 0..b.rels.len() {
@@ -40393,7 +37531,6 @@ extend Opt {
                 }
             }
         }
-        // Combine inferred return facts with proved `ensures` seeds (`Body.seed_ret_*`).
         let sf = b.seed_ret_flags;
         if (sf & RET_NONNULL) != 0 {
             ret_flags |= RET_NONNULL;
@@ -40430,7 +37567,7 @@ extend Opt {
     }
 }
 
-/// Stamp `SIG_NONNULL` / `SIG_BOOL` onto `b`'s own return signature when `ret_flags` proves them.
+/// Stamp `SIG_NONNULL` / `SIG_BOOL` onto `b`'s return signature when proven by `ret_flags`.
 pub(package) fn stamp_ret_flags(b: &mut Body, ret_flags: u16) {
     if b.sig == NONE {
         return;
@@ -40467,7 +37604,7 @@ pub(package) fn stamp_ret_flags(b: &mut Body, ret_flags: u16) {
     b.sig = b.signature(&ps, fl & ~SIG_VARIADIC, (fl & SIG_VARIADIC) != 0, rc | add);
 }
 
-/// Stamp `SIG_NONNULL` / `SIG_BOOL` onto direct calls of `b` whose lower-level callee summary reports them.
+/// Stamp `SIG_NONNULL` / `SIG_BOOL` onto direct calls in `b` whose callee `BodySum` proves them.
 pub(package) fn stamp_call_flags(b: &mut Body, has_csum: &Vector<bool>, csums: &Vector<BodySum>) {
     let mut ps = Vector::<u32>::new();
     for i in 0..b.insts.len() {
@@ -40499,8 +37636,7 @@ pub(package) fn stamp_call_flags(b: &mut Body, has_csum: &Vector<bool>, csums: &
     }
 }
 
-/// Replace every `O_ASSUME` in `b` (and dead pure feeders in `-O0`) with a dead `iconst.i8 0` so
-/// codegen emits 0 machine instructions; optimizing builds' subsequent `Opt::run` deletes them completely.
+/// Replace `O_ASSUME` instructions (and dead pure feeders in `-O0`) with dead `iconst.i8 0` before codegen.
 pub(package) fn strip_assumes(b: &mut Body) bool {
     let n = b.insts.len();
     let mut any = false;
@@ -40566,7 +37702,6 @@ pub(package) fn strip_assumes(b: &mut Body) bool {
     return true;
 }
 
-// The body index a direct call `t` of `b` reaches (NONE: not a call, or no body).
 pub(package) const fn call_target(p: &Package, b: &Body, t: Inst) u32 {
     if t.op != O_CALL {
         return NONE;
@@ -40575,9 +37710,6 @@ pub(package) const fn call_target(p: &Package, b: &Body, t: Inst) u32 {
     return ast::pick(sy.kind == SK_FUNC && sy.def != NONE, sy.def, NONE);
 }
 
-// The slot address value `v` of `b` points into, the constant offset into it, and whether the offset is
-// that constant (no index that is none on the way): through the `ptradd`s that derive `v`. NONE for an
-// address of no slot.
 @always_inline
 const fn slot_at(pk: &Package, b: &Body, v: Value) (u32, i64, bool) {
     if (v & (VPARAM | VFLAG)) != 0 {
@@ -40595,7 +37727,6 @@ const fn slot_at(pk: &Package, b: &Body, v: Value) (u32, i64, bool) {
 
 @noinline
 const fn slot_at_slow(pk: &Package, b: &Body, v: Value) (u32, i64, bool) {
-    // The root first: most addresses derive from no slot. Each step goes one address up.
     let mut x = v;
     for _ in 0..b.insts.len() {
         if (x & (VPARAM | VFLAG)) != 0 || b.insts[x as usize].op != O_PTRADD {
@@ -40609,7 +37740,6 @@ const fn slot_at_slow(pk: &Package, b: &Body, v: Value) (u32, i64, bool) {
     x = v;
     let mut off: i128 = 0;
     let mut exact = true;
-    // Each step goes one address up: at most the instruction count.
     for _ in 0..b.insts.len() {
         if (x & (VPARAM | VFLAG)) != 0 {
             break;
@@ -40636,11 +37766,9 @@ const fn slot_at_slow(pk: &Package, b: &Body, v: Value) (u32, i64, bool) {
     return (NONE, 0, false);
 }
 
-// The cell of `Opt::path_dead` that starts at byte `x`, one of the ends `bnd` holds in order.
 const fn cell_of(bnd: &Vector<u32>, x: u32) u32 {
     let mut lo: usize = 0;
     let mut hi = bnd.len();
-    // A binary search: each step halves the range.
     while lo + 1 < hi {
         let mid = (lo + hi) / 2;
         if bnd[mid] <= x {
@@ -40652,7 +37780,6 @@ const fn cell_of(bnd: &Vector<u32>, x: u32) u32 {
     return lo as u32;
 }
 
-// Cells `c0` up to `c1` of the table of `v` at `at`: set.
 @always_inline
 const fn cells_set(v: &mut Vector<u64>, at: usize, c0: u32, c1: u32) {
     if c0 < c1 {
@@ -40673,7 +37800,6 @@ const fn cells_set(v: &mut Vector<u64>, at: usize, c0: u32, c1: u32) {
     }
 }
 
-// Cells `c0` up to `c1` of the table of `v` at `at`: cleared.
 @always_inline
 const fn cells_clear(v: &mut Vector<u64>, at: usize, c0: u32, c1: u32) {
     if c0 < c1 {
@@ -40694,7 +37820,6 @@ const fn cells_clear(v: &mut Vector<u64>, at: usize, c0: u32, c1: u32) {
     }
 }
 
-// Whether one of cells `c0` up to `c1` of the table of `v` at `at` is set.
 @always_inline
 const fn cells_any(v: &Vector<u64>, at: usize, c0: u32, c1: u32) bool {
     if c0 < c1 {
@@ -40734,21 +37859,14 @@ const fn droppable(t: Inst) bool {
             return false;
         }
         let s = sc as u8;
-        // Pure SIMD lane, shuffle, widening, and reduction ops have no memory effects or traps.
         return s <= core::SIMD_CONCAT || s >= core::SIMD_SWIZZLE && s <= core::SIMD_DOT || s >= core::SIMD_SWIZZLE2_ZERO && s <= core::SIMD_APPROX_SWIZZLE;
     }
     return false;
 }
 
-// ---- Folding ------------------------------------------------------------------------------------------
-
-// `umax_of` looks through at most UMAX_DEPTH instructions.
 const UMAX_DEPTH: u32 = 4;
 
-// Whether unsigned compare `t` of `b` (pointers `ptr` bytes) of an integer and a constant holds whatever the
-// integer is, from the largest value it can hold (`umax_of`); None when that does not settle it.
 const fn umax_cmp(b: &Body, t: Inst, ptr: u32) Option<bool> {
-    // The unsigned minimum of two values is at most each (`umin_of`): `min(x, y) <= y`, `y < min(x, y)`.
     if t.aux == C_ULE && umin_of(b, t.a, t.b) || t.aux == C_UGE && umin_of(b, t.b, t.a) {
         return Some(true);
     }
@@ -40762,7 +37880,6 @@ const fn umax_cmp(b: &Body, t: Inst, ptr: u32) Option<bool> {
         return None;
     }
     let all = mask_of(type_bits(ty, ptr));
-    // `x op c`, or `c op x` read as `x op' c` with the operands swapped (`<` becomes `>`).
     let (c, m, op) = if kb.is_some() {
         (kb.unwrap() & all, umax_of(b, t.a, ptr, UMAX_DEPTH), t.aux)
     } else {
@@ -40785,8 +37902,6 @@ const fn umax_cmp(b: &Body, t: Inst, ptr: u32) Option<bool> {
     return None;
 }
 
-// Whether value `v` of `b` is the unsigned minimum of `w` and another value: `select(x <u y, x, y)` (or
-// `<=u`) with `w` one of `x` and `y`.
 const fn umin_of(b: &Body, v: Value, w: Value) bool {
     if (v & (VPARAM | VFLAG)) != 0 || b.insts[v as usize].op != O_SELECT {
         return false;
@@ -40799,8 +37914,6 @@ const fn umin_of(b: &Body, v: Value, w: Value) bool {
     return c.op == O_ICMP && (c.aux == C_ULT || c.aux == C_ULE) && c.a == s.b && c.b == s.c && (w == s.b || w == s.c);
 }
 
-// The largest length load `t` of `b` (pointers `ptr` bytes) reads when it reads a view parameter's length
-// (`REF_INNER`, its element's bytes in REF_BYTES): no object is larger than `isize::MAX` bytes. None else.
 const fn view_len_max(b: &Body, t: Inst, ptr: u32) Option<u64> {
     if t.op != O_LOAD || t.c != ptr || !is_int(t.ty) || type_bytes(t.ty, ptr) != ptr || (t.aux & MEM_VOLATILE) != 0 {
         return None;
@@ -40812,9 +37925,6 @@ const fn view_len_max(b: &Body, t: Inst, ptr: u32) Option<u64> {
     return Some((mask_of(type_bits(t.ty, ptr)) >> 1) / (b.refs[q as usize] & REF_BYTES) as u64);
 }
 
-// The largest unsigned value integer `v` of `b` (pointers `ptr` bytes) can hold, from its form up to `depth`
-// instructions deep: a constant, a mask, a zero extension, a select, a bit count, a quotient or a remainder,
-// a right shift, a view parameter's length; else its type's largest.
 const fn umax_of(b: &Body, v: Value, ptr: u32, depth: u32) u64 {
     let all = mask_of(type_bits(b.type_of(v), ptr));
     let k = int_bits(b, v);
@@ -40882,7 +37992,6 @@ const fn umax_of(b: &Body, v: Value, ptr: u32, depth: u32) u64 {
         return n;
     }
     if t.op == O_UREM {
-        // Below the divisor, which is not 0 when the remainder is computed.
         let x = umax_of(b, t.a, ptr, depth - 1);
         let y = umax_of(b, t.b, ptr, depth - 1);
         return if y != 0 && y - 1 < x {
@@ -40894,10 +38003,6 @@ const fn umax_of(b: &Body, v: Value, ptr: u32, depth: u32) u64 {
     return all;
 }
 
-// Store or fill `j` of `b` (pointers `ptr` bytes) into the result at address `pv` (`Opt::ret_chunks`): the
-// offset, the bytes and the value of a store of a scalar of up to 8 bytes (no pointer, no vector), or of a
-// fill of 1 to 8 bytes with a constant byte at a constant offset, its value VNONE and its bytes' integer
-// fourth; the offset NONE when `j` is neither, or is volatile or past 16 bytes.
 const fn ret_part(b: &Body, ptr: u32, j: u32, pv: Value) (u32, u32, Value, u64) {
     let none = (NONE, 0u32, VNONE, 0u64);
     let s = b.insts[j as usize];
@@ -40938,8 +38043,6 @@ const fn ret_part(b: &Body, ptr: u32, j: u32, pv: Value) (u32, u32, Value, u64) 
     );
 }
 
-// The `x` of comparison `v` of `b`, `x != 0` (`x == 0` when `eq`) of an integer `x` (no pointer); VNONE
-// when `v` is no such comparison.
 const fn zero_test(b: &Body, v: Value, eq: bool) Value {
     if (v & (VPARAM | VFLAG)) != 0 || v == VNONE {
         return VNONE;
@@ -40959,8 +38062,6 @@ const fn zero_test(b: &Body, v: Value, eq: bool) Value {
     return t.a;
 }
 
-// The `d` of comparison `v` of `b`, `(x & d) == 0` (`!= 0` when `ne`) with `d` = `x - 1` (`x + -1`),
-// pointers `ptr` bytes; VNONE when `v` is no such comparison (or `x` is VNONE).
 const fn low_clear(b: &Body, ptr: u32, v: Value, ne: bool, x: Value) Value {
     if x == VNONE || (v & (VPARAM | VFLAG)) != 0 || v == VNONE {
         return VNONE;
@@ -40989,7 +38090,6 @@ const fn low_clear(b: &Body, ptr: u32, v: Value, ne: bool, x: Value) Value {
     );
 }
 
-// Whether condition `c` of `b` is condition `x` (1), its opposite comparison (2), or neither (0).
 const fn same_test(b: &Body, x: Value, c: Value) u8 {
     if x == c {
         return 1;
@@ -41011,9 +38111,6 @@ const fn same_test(b: &Body, x: Value, c: Value) u8 {
     };
 }
 
-// Operand `v` of block `jb`'s instructions along edge `e` into it (`Opt::ret_folded`): a parameter of `jb` is
-// the edge's argument, an instruction of `jb` its value in `sub`, another value itself; and whether it is
-// known (an instruction of `jb` that did not simplify is not).
 const fn thru_val(b: &Body, jb: Block, e: u32, sub: &[Value; THREAD_BLOCK_MAX as usize], v: Value) (Value, bool) {
     if v == VNONE || (v & VFLAG) != 0 {
         return (v, true);
@@ -41032,10 +38129,6 @@ const fn thru_val(b: &Body, jb: Block, e: u32, sub: &[Value; THREAD_BLOCK_MAX as
     return (v, true);
 }
 
-// The slice or `str` parameter (`REF_INNER`: its address at offset 0, its length at the pointers' bytes)
-// whose element pointer address `p` of `b` (maybe as an integer, `ptrtoint`) offsets, through at most
-// NONNULL_STEPS offsets; VNONE when none. A slice that is not empty points at its elements, never null,
-// and an offset within them is not null either.
 const fn slice_of(b: &Body, p: Value) Value {
     let mut q = p;
     if is_op(b, q, O_PTRTOINT) {
@@ -41059,8 +38152,6 @@ const fn slice_of(b: &Body, p: Value) Value {
     );
 }
 
-// Whether comparison `c` of `b` holding (failing, when not `holds`) implies the length of slice parameter
-// `s` (at offset `ptr`) is not 0: `i <u len`, `len >u i` or `len != 0`.
 fn len_set(b: &Body, ptr: u32, s: Value, c: Value, holds: bool) bool {
     if !is_op(b, c, O_ICMP) {
         return false;
@@ -41077,7 +38168,6 @@ fn len_set(b: &Body, ptr: u32, s: Value, c: Value, holds: bool) bool {
     ) || len(k.b) && int_bits(b, k.a) == Some(0u64));
 }
 
-// Whether value `v` of `b` is a multiple of power-of-two `step >= 2` (up to `depth` steps).
 fn is_mult_pow2(b: &Body, v: Value, step: u64, depth: u32) bool {
     let mask = step - 1;
     if let Some(cv) = int_bits(b, v) {
@@ -41117,7 +38207,6 @@ fn is_mult_pow2(b: &Body, v: Value, step: u64, depth: u32) bool {
     return false;
 }
 
-// Total `i8` mask lanes summed by an `O_ADD` tree of `O_VCMP` values (0 if not such a tree or > 127).
 fn vcmp_tree_lanes(b: &Body, v: Value, depth: u32) u32 {
     if depth == 0 || v == VNONE || (v & (VPARAM | VFLAG)) != 0 {
         return 0;
@@ -41139,7 +38228,6 @@ fn vcmp_tree_lanes(b: &Body, v: Value, depth: u32) u32 {
     return 0;
 }
 
-// Upper bound on a negated sign-extended `i8` mask-sum count (`neg(sext(reduce_add(sum_of_vcmps)))`).
 fn mask_count_max(b: &Body, v: Value) Option<u64> {
     if v == VNONE || (v & (VPARAM | VFLAG)) != 0 {
         return None;
@@ -41163,9 +38251,6 @@ fn mask_count_max(b: &Body, v: Value) Option<u64> {
     return Some(n);
 }
 
-// Whether value `v` of `b` is 0 unless value `x` is 0: a test that `x` is 0 (`x == 0`, `x <u 1`, the
-// borrow of `x - 1`: `borrow_of`'s form of `x <u 1`), extended or negated (`-y`, `0 - y`), at most
-// ZERO_TEST_DEPTH times.
 const fn zero_unless_zero(b: &Body, v: Value, x: Value) bool {
     let mut u = v;
     for _ in 0..ZERO_TEST_DEPTH {
@@ -41189,9 +38274,6 @@ const fn zero_unless_zero(b: &Body, v: Value, x: Value) bool {
     return false;
 }
 
-// Value `v` of `b` (an instruction or a flag) as the comparison it is: the borrow of an unsigned `subo x, y`
-// is `x <u y` (`borrow_of` makes it of that comparison), another flag no comparison (`unreachable`), an
-// instruction itself.
 const fn cmp_view(b: &Body, v: Value) Inst {
     if (v & VFLAG) == 0 {
         return b.insts[v as usize];
@@ -41203,7 +38285,6 @@ const fn cmp_view(b: &Body, v: Value) Inst {
     return Inst { op: O_UNREACHABLE, ty: T_NONE, aux: 0, a: VNONE, b: VNONE, c: VNONE };
 }
 
-// The words of 128-bit constant `v` (low, high), if it is one.
 const fn wide_of(b: &Body, v: Value) Option<(u64, u64)> {
     if v == VNONE || (v & (VPARAM | VFLAG)) != 0 || b.insts[v as usize].op != O_WCONST || b.insts[v as usize].ty != T_I128 {
         return None;
@@ -41212,9 +38293,6 @@ const fn wide_of(b: &Body, v: Value) Option<(u64, u64)> {
     return Some((b.words[w], b.words[w + 1]));
 }
 
-// Pure 128-bit instruction `i` of `b`, its operands final, as `simplify`: an extension of a constant and
-// an operation on constants become constants; an operation with a constant that leaves its other operand
-// is that operand.
 fn simplify_wide(b: &mut Body, i: u32) Value {
     let mut t = b.insts[i as usize];
     let mut r: (u64, u64) = (0, 0);
@@ -41338,7 +38416,6 @@ fn simplify_wide(b: &mut Body, i: u32) Value {
     return VNONE;
 }
 
-// The value of type `ty` that `v` extends (`zext`, `sext`), else VNONE.
 const fn ext_from(b: &Body, v: Value, ty: u8) Value {
     if (v & (VPARAM | VFLAG)) != 0 {
         return VNONE;
@@ -41363,7 +38440,6 @@ fn lane_fold(pk: &Package, b: &mut Body, i: u32) Value {
             return w;
         }
         if w != VNONE {
-            // A secret mark on a lane marks the vector: the constant-time check derives the same secrets.
             b.insts[i as usize] = Inst { op: O_SECRET, ty: t.ty, aux: 0, a: w, b: VNONE, c: VNONE };
             return VNONE;
         }
@@ -41371,7 +38447,6 @@ fn lane_fold(pk: &Package, b: &mut Body, i: u32) Value {
             t.a = b.insts[t.a as usize].a;
             b.insts[i as usize] = t;
         }
-        // Inserts of one scalar into every lane: its splat.
         let n = lanes(t.ty);
         let mut set: u64 = 0;
         let mut v = i;
@@ -41390,7 +38465,6 @@ fn lane_fold(pk: &Package, b: &mut Body, i: u32) Value {
             b.insts[i as usize] = Inst { op: O_SPLAT, ty: t.ty, aux: 0, a: t.b, b: VNONE, c: VNONE };
             return VNONE;
         }
-        // Constant lane inserted into a constant vector: fold to `O_WCONST`.
         let lt = lane_type(t.ty);
         let nb = type_bytes(t.ty, 8);
         if is_int(lt) && nb % 8 == 0 && t.aux as u32 < n {
@@ -41545,7 +38619,6 @@ fn lane_fold(pk: &Package, b: &mut Body, i: u32) Value {
         }
         return VNONE;
     }
-    // Past the inserts of other lanes, at most LANE_WALK of them.
     let mut v = t.a;
     for _ in 0..LANE_WALK {
         if (v & (VPARAM | VFLAG)) != 0 {
@@ -41602,9 +38675,6 @@ fn lane_fold(pk: &Package, b: &mut Body, i: u32) Value {
     return VNONE;
 }
 
-// The vector `w` whose every lane insert `i` of `b` and the inserts under it put back into the same lane
-// (`O_VEXTRACT` of `w`, under a secret mark or not, the outermost insert of each lane counting), and
-// whether a mark was among them; VNONE when another value fills a lane or one is left.
 const fn rebuilt(b: &Body, i: u32) (Value, bool) {
     let t = b.insts[i as usize];
     let n = lanes(t.ty);
@@ -41620,7 +38690,6 @@ const fn rebuilt(b: &Body, i: u32) (Value, bool) {
     let mut w = VNONE;
     let mut mark = false;
     let mut v = i;
-    // Each step leaves one insert: at most LANE_WALK.
     for _ in 0..LANE_WALK {
         if set == all || (v & (VPARAM | VFLAG)) != 0 || b.insts[v as usize].op != O_VINSERT {
             break;
@@ -41652,7 +38721,6 @@ const fn rebuilt(b: &Body, i: u32) (Value, bool) {
     return ast::pick(set == all, w, VNONE), mark;
 }
 
-// Whether float `v` of `b` is the result of an arithmetic operation or a conversion, so no signaling NaN.
 const fn quiet(b: &Body, v: Value) bool {
     if (v & (VPARAM | VFLAG)) != 0 {
         return false;
@@ -41661,21 +38729,16 @@ const fn quiet(b: &Body, v: Value) bool {
     return op >= O_FADD && op <= O_FDIV || op == O_FMA || op == O_FSQRT || op >= O_FPEXT && op <= O_FPTRUNC || op == O_SITOFP || op == O_UITOFP;
 }
 
-// The inserts `lane_fold` looks through.
 const LANE_WALK: u32 = 64;
 
-// What `fclass` knows of a float value: no signaling NaN; no NaN at all (which holds FC_QUIET).
 const FC_QUIET: u8 = 1;
 const FC_NUMBER: u8 = 3;
 
-// Whether `t` is a minimum or maximum (`SIMD_MIN`, `SIMD_MAX`: the minimumNumber's, or C's with VOP_NUM)
-// of two float vectors.
 const fn minmax_vop(t: Inst) bool {
     let code = (t.aux & VOP_CODE) as u32;
     return t.op == O_VOP && t.b == 2 && t.c == VNONE && is_vec(t.ty) && is_float(lane_type(t.ty)) && (code == core::OP_SIMD + core::SIMD_MIN as u32 || code == core::OP_SIMD + core::SIMD_MAX as u32);
 }
 
-// The class (`fclass`) of the float of type `lt` with encoding `x`.
 const fn bits_fclass(lt: u8, x: u64) u8 {
     let (eb, mb) = ast::pick(lt == T_F64, (11u64, 52u64), (8u64, 23u64));
     if (x >> mb & (1u64 << eb) - 1) != (1u64 << eb) - 1 || (x & (1u64 << mb) - 1) == 0 {
@@ -41684,8 +38747,6 @@ const fn bits_fclass(lt: u8, x: u64) u8 {
     return ast::pick((x >> mb - 1 & 1) != 0, FC_QUIET, 0u8);
 }
 
-// The encoding float constant `v` holds, in every lane for a vector (a splat of a constant, a wide constant
-// of equal lanes).
 const fn float_splat(b: &Body, v: Value) Option<u64> {
     if v == VNONE || (v & (VPARAM | VFLAG)) != 0 {
         return None;
@@ -41716,12 +38777,6 @@ const fn float_const(b: &Body, v: Value) Option<u64> {
     return Some(t.b as u64 << 32 | t.a as u64);
 }
 
-// Each vector select of integer lanes of at most 4 bytes, of `x` or `y` by their comparison `x REL y` (an
-// order, signed or not) of at most `max` bytes: the lanes' maximum or minimum (`vop.max`, `vop.min`; arm64
-// `smax`, x86-64 `pmaxsw`), as LLVM InstCombine's select of a compare; of `x - y` or `y - x` by it, of lanes
-// of a size in `absd` (`Package.vec_absd`): their absolute difference (`vop.abs_diff`; arm64 `uabd`).
-// Outside the walk, which reads a vector operation's operands in the pool only where it numbers them.
-// Whether any changed.
 pub(package) fn vec_minmaxes(b: &mut Body, max: u32, absd: u8, max_eb: u32) bool {
     let mut any = false;
     for i in 0..b.insts.len() {
@@ -41743,8 +38798,6 @@ pub(package) fn vec_minmaxes(b: &mut Body, max: u32, absd: u8, max_eb: u32) bool
     return any;
 }
 
-// `vec_minmaxes` of `and(vcmp(x, 0), x)` (where `simplify_vec` turned `vsel(vcmp, x, 0)` into `O_AND`):
-// signed order against 0 selects `x` or `0`, which is `vop.max.s(x, 0)` or `vop.min.s(x, 0)`.
 fn vec_and_minmax(b: &mut Body, i: u32, max_eb: u32) bool {
     let t = b.insts[i as usize];
     let lt = lane_type(t.ty);
@@ -41785,7 +38838,6 @@ fn vec_and_minmax(b: &mut Body, i: u32, max_eb: u32) bool {
     return false;
 }
 
-// `vec_minmaxes`' absolute difference of vector select `i`: whether it changed.
 fn vec_absdiff(b: &mut Body, i: u32, absd: u8) bool {
     let t = b.insts[i as usize];
     let lt = lane_type(t.ty);
@@ -41799,7 +38851,6 @@ fn vec_absdiff(b: &mut Body, i: u32, absd: u8) bool {
     let (sd, se) = (b.insts[d as usize], b.insts[e as usize]);
     let gt = m.aux == C_SGT || m.aux == C_SGE || m.aux == C_UGT || m.aux == C_UGE;
     let lt_ = m.aux == C_SLT || m.aux == C_SLE || m.aux == C_ULT || m.aux == C_ULE;
-    // `x > y ? x - y : y - x`, or `x < y ? y - x : x - y`.
     let (hi, lo) = ast::pick(gt, (m.a, m.b), (m.b, m.a));
     if !gt && !lt_ || sd.op != O_SUB || se.op != O_SUB || sd.ty != t.ty || se.ty != t.ty || sd.a != hi || sd.b != lo || se.a != lo || se.b != hi {
         return false;
@@ -41812,9 +38863,6 @@ fn vec_absdiff(b: &mut Body, i: u32, absd: u8) bool {
     return true;
 }
 
-// Vector comparison `m` as the unsigned comparison it computes when it compares signed its operands with
-// their sign bits flipped (`signed_vcmp`, a target without unsigned vector comparisons): of the operands
-// themselves; else `m`.
 const fn unflip(b: &Body, m: Inst) Inst {
     if m.op != O_VCMP || m.aux < C_SLT || m.aux > C_SGE || !is_op(b, m.a, O_XOR) || !is_op(b, m.b, O_XOR) {
         return m;
@@ -41828,7 +38876,6 @@ const fn unflip(b: &Body, m: Inst) Inst {
     return Inst { op: O_VCMP, ty: m.ty, aux: m.aux - C_SLT + C_ULT, a: x.a, b: y.a, c: VNONE };
 }
 
-// `vec_minmaxes` of vector select `i`: whether it changed.
 fn vec_minmax(b: &mut Body, i: u32, max_eb: u32) bool {
     let t = b.insts[i as usize];
     let lt = lane_type(t.ty);
@@ -41846,7 +38893,6 @@ fn vec_minmax(b: &mut Body, i: u32, max_eb: u32) bool {
         return false;
     }
     let signed = m.aux == C_SGT || m.aux == C_SGE || m.aux == C_SLT || m.aux == C_SLE;
-    // `x > y ? x : y` is the maximum; with the sides swapped, the minimum.
     let max = gt == same;
     let code = (core::OP_SIMD + ast::pick(max, core::SIMD_MAX, core::SIMD_MIN) as u32) as u16 | ast::pick(
         signed,
@@ -41859,9 +38905,6 @@ fn vec_minmax(b: &mut Body, i: u32, max_eb: u32) bool {
     return true;
 }
 
-// Vector instruction `i` of `b` (integer lanes), in place: a sum with a negation a difference, a
-// difference with one a sum; a sum, difference, product, `and`, `or` or `xor` of two constants
-// (`vec_words`) a wide constant, lane by lane, wrapping.
 fn simplify_vec(b: &mut Body, i: u32) {
     let t = b.insts[i as usize];
     let lt = lane_type(t.ty);
@@ -41880,8 +38923,6 @@ fn simplify_vec(b: &mut Body, i: u32) {
     let nb = type_bytes(t.ty, 8);
     let mut x: [u64; 8] = [0; 8];
     let mut y: [u64; 8] = [0; 8];
-    // A lane mask (each lane -1 or 0) choosing between constants or `x +/- 1` and `x`: bitwise/arithmetic
-    // form that drops the select (and any second constant).
     if t.op == O_VSEL && is_int(lt) && b.type_of(t.a) == t.ty && lane_mask(b, t.a, 4) {
         let bits = 8 * type_bytes(lt, 8);
         let lm = if bits == 64 {
@@ -42004,7 +39045,6 @@ fn simplify_vec(b: &mut Body, i: u32) {
             let (ma, xa) = ap[ai];
             for bi in 0..2usize {
                 let (mb, xb) = bp[bi];
-                // Match `mb == ~ma` or `ma == ~mb`.
                 let mut m_hit = VNONE;
                 let mut x_hit = VNONE;
                 let mut y_hit = VNONE;
@@ -42072,7 +39112,6 @@ fn simplify_vec(b: &mut Body, i: u32) {
         };
         for q in 0..nb / 8 {
             let mut w: u64 = 0;
-            // Each step computes one lane of the word.
             for l in 0..64 / bits {
                 let sh = (l * bits) as u64;
                 let (p, r) = (x[q as usize] >> sh & m, y[q as usize] >> sh & m);
@@ -42097,7 +39136,6 @@ fn simplify_vec(b: &mut Body, i: u32) {
     }
 }
 
-// Whether every lane of vector `v` of `b` (of type `vt`) is the constant `k`.
 const fn lanes_are(b: &Body, v: Value, vt: u8, k: u64) bool {
     if (v & (VPARAM | VFLAG)) != 0 || v == VNONE {
         return false;
@@ -42124,11 +39162,8 @@ const fn lanes_are(b: &Body, v: Value, vt: u8, k: u64) bool {
     return true;
 }
 
-// `marked` follows at most MARK_DEPTH operations.
 const MARK_DEPTH: u32 = 6;
 
-// Whether value `v` of `b` is an `O_SECRET`, or an operand of it is, `depth` operations deep: a value the
-// constant-time check counts as secret (`lir::ct`). Not through an `O_PUBLIC` or a block parameter.
 fn marked(b: &Body, v: Value, depth: u32) bool {
     if v == VNONE || (v & (VPARAM | VFLAG)) != 0 {
         return false;
@@ -42148,7 +39183,6 @@ fn marked(b: &Body, v: Value, depth: u32) bool {
     );
 }
 
-// The zero or sign extension that defines `v` (not of an overflow flag), else an `iconst` (no extension).
 const fn extension(b: &Body, v: Value) Inst {
     if v != VNONE && (v & (VPARAM | VFLAG)) == 0 && (b.insts[v as usize].op == O_ZEXT || b.insts[v as usize].op == O_SEXT) && (b.insts[v as usize].a & VFLAG) == 0 {
         return b.insts[v as usize];
@@ -42158,8 +39192,6 @@ const fn extension(b: &Body, v: Value) Inst {
 
 fn simplify(pk: &Package, b: &mut Body, i: u32) Value {
     let mut t = b.insts[i as usize];
-    // A secret mark of a value that depends on another mark adds nothing the check does not derive
-    // (`lir::ct`); without it, the rewrites that do not look through a mark see the operation.
     if t.op == O_SECRET && marked(b, t.a, MARK_DEPTH) {
         return t.a;
     }
@@ -42170,13 +39202,11 @@ fn simplify(pk: &Package, b: &mut Body, i: u32) Value {
         return simplify_wide(b, i);
     }
     if is_vec(t.ty) {
-        // A vector's bits read as another type and back are the vector.
         if t.op == O_BITCAST && (t.a & (VPARAM | VFLAG)) == 0 && b.insts[t.a as usize].op == O_BITCAST && b.type_of(
             b.insts[t.a as usize].a,
         ) == t.ty {
             return b.insts[t.a as usize].a;
         }
-        // A choice of vectors on a constant, or between one vector and itself: that vector.
         if t.op == O_SELECT && (int_bits(b, t.a).is_some() || t.b == t.c) {
             return ast::pick(t.b == t.c || int_bits(b, t.a).unwrap() != 0, t.b, t.c);
         }
@@ -42216,7 +39246,6 @@ fn simplify(pk: &Package, b: &mut Body, i: u32) Value {
                 }
             }
         }
-        // Idempotent vector `and`: `and(x, x) -> x`, `and(and(x, k), k) -> and(x, k)`.
         if t.op == O_AND && is_int(lane_type(t.ty)) {
             if t.a == t.b {
                 return t.a;
@@ -42236,8 +39265,6 @@ fn simplify(pk: &Package, b: &mut Body, i: u32) Value {
                 }
             }
         }
-        // Redundant vector compare against 0 on a lane mask (or `and(lane_mask, nonzero_k)`):
-        // `vcmp.ne(m, 0) -> m`, `vcmp.eq(m, 0) -> not(m)`.
         if t.op == O_VCMP && (t.aux == C_NE || t.aux == C_EQ) && is_int(lane_type(t.ty)) && b.type_of(t.a) == t.ty {
             let mut src = VNONE;
             if splat_of(b, t.b) == Some(0) {
@@ -42268,7 +39295,6 @@ fn simplify(pk: &Package, b: &mut Body, i: u32) Value {
                 }
             }
         }
-        // Integer lanes plus, minus, `or` or `xor` a vector of zeros: the other operand.
         if is_int(lane_type(t.ty)) && (t.op == O_ADD || t.op == O_SUB || t.op == O_OR || t.op == O_XOR) {
             if splat_of(b, t.b) == Some(0) {
                 return t.a;
@@ -42277,7 +39303,6 @@ fn simplify(pk: &Package, b: &mut Body, i: u32) Value {
                 return t.b;
             }
         }
-        // Integer SIMD min/max and saturating add/sub identity and absorbing folds.
         if t.op == O_VOP && t.b == 2 && t.c == VNONE && is_int(lane_type(t.ty)) {
             let code = (t.aux & VOP_CODE) as u32;
             let sg = (t.aux & VOP_SIGNED) != 0;
@@ -42321,7 +39346,6 @@ fn simplify(pk: &Package, b: &mut Body, i: u32) Value {
         return VNONE;
     }
     let ptr = pk.ptr_bytes;
-    // A byte or bit reversal or a bit count of a constant.
     if (t.op == O_BSWAP || t.op == O_BITREV || t.op >= O_CLZ && t.op <= O_POPCNT) && is_int(t.ty) && t.ty != T_PTR {
         let c = int_bits(b, t.a);
         if c.is_some() {
@@ -42344,7 +39368,6 @@ fn simplify(pk: &Package, b: &mut Body, i: u32) Value {
             return VNONE;
         }
     }
-    // `(uN >> (N - 1)) != 0` is already 0 or 1: replace with `trunc.i8` (or the shift itself for `i8`).
     if t.op == O_ICMP && t.ty == T_I8 && t.aux == C_NE && int_bits(b, t.b) == Some(0u64) && is_op(b, t.a, O_LSHR) {
         let sh = b.insts[t.a as usize];
         if is_int(sh.ty) && sh.ty != T_I128 && sh.ty != T_PTR {
@@ -42358,10 +39381,6 @@ fn simplify(pk: &Package, b: &mut Body, i: u32) Value {
             }
         }
     }
-    // A null test of `select(c, 0, p)` (or `select(c, p, 0)`), `p` never null (`nonnull`: an `Option` of a
-    // reference) or an element address of a slice parameter, which is not null where `c` (its opposite)
-    // implies the slice is not empty: the test is the condition or its opposite (an iterator's `next` as a
-    // pointer or null, `slice_of`).
     if t.op == O_ICMP && (t.aux == C_EQ || t.aux == C_NE) && int_bits(b, t.b) == Some(0u64) && is_op(b, t.a, O_SELECT) {
         let s = b.insts[t.a as usize];
         let (p, when) = if int_bits(b, s.b) == Some(0u64) {
@@ -42411,7 +39430,6 @@ fn simplify(pk: &Package, b: &mut Body, i: u32) Value {
         if c.is_some() {
             return ast::pick(c.unwrap() != 0, t.b, t.c);
         }
-        // A select on a zero extension of an `i8` (a flag) tests that `i8`.
         if (t.a & (VPARAM | VFLAG)) == 0 && t.a != VNONE {
             let c = b.insts[t.a as usize];
             if c.op == O_ZEXT && b.type_of(c.a) == T_I8 {
@@ -42419,7 +39437,6 @@ fn simplify(pk: &Package, b: &mut Body, i: u32) Value {
                 t = b.insts[i as usize];
             }
         }
-        // A select on a flag's equality with 0 or its `xor` with 1 (`!f`) is one on the flag, arms swapped.
         if (t.a & (VPARAM | VFLAG)) == 0 && t.a != VNONE {
             let c = b.insts[t.a as usize];
             let not = c.op == O_XOR && int_bits(b, c.b) == Some(1u64) && zero_one(b, c.a, ZO_DEPTH);
@@ -42434,7 +39451,6 @@ fn simplify(pk: &Package, b: &mut Body, i: u32) Value {
                 t = b.insts[i as usize];
             }
         }
-        // An arm that is a select on a condition this one decides (`implied`) is that select's arm.
         let tb = decided_arm(b, t.a, t.b, true);
         let tc = decided_arm(b, t.a, t.c, false);
         if tb != t.b || tc != t.c {
@@ -42445,8 +39461,6 @@ fn simplify(pk: &Package, b: &mut Body, i: u32) Value {
             b.insts.index_mut(i as usize).c = tc;
             t = b.insts[i as usize];
         }
-        // A flag (`zero_one`) chosen as 1 or 0 is the flag; as 0 or 1, the opposite comparison, or the
-        // flag's equality with that 0.
         let x = int_bits(b, t.b);
         let y = int_bits(b, t.c);
         let zc = zero_one(b, t.a, ZO_DEPTH);
@@ -42455,7 +39469,6 @@ fn simplify(pk: &Package, b: &mut Body, i: u32) Value {
         if f && x.unwrap() == 1 && y.unwrap() == 0 {
             return t.a;
         }
-        // Of another width: the flag extended or truncated, as its value is 0 or 1.
         let g = zc && is_int(t.ty) && x.is_some() && y.is_some();
         if g && !f && x.unwrap() == 1 && y.unwrap() == 0 {
             let wide = type_bits(t.ty, ptr) > type_bits(ct, ptr);
@@ -42479,8 +39492,6 @@ fn simplify(pk: &Package, b: &mut Body, i: u32) Value {
             b.insts[i as usize] = Inst { op: O_ICMP, ty: t.ty, aux: opposite(ci.aux), a: ci.a, b: ci.b, c: VNONE };
             return VNONE;
         }
-        // A choice between a constant 0 or 1 and another flag, on a flag: one operation on the two flags
-        // (`c ? 0 : f` is `f >u c`, `c ? f : 1` is `f >=u c`).
         let fc = zc && ct == t.ty;
         let flag_b = zero_one(b, t.b, ZO_DEPTH) && b.type_of(t.b) == t.ty;
         let flag_c = zero_one(b, t.c, ZO_DEPTH) && b.type_of(t.c) == t.ty;
@@ -42500,15 +39511,12 @@ fn simplify(pk: &Package, b: &mut Body, i: u32) Value {
             };
             return VNONE;
         }
-        // The flag itself on one side, another flag on the other: `c ? f : c` is `c & f`, `c ? c : f` is
-        // `c | f` (a `&&` or `||` of flags).
         if fc && (t.c == t.a && flag_b || t.b == t.a && flag_c) {
             let op = ast::pick(t.c == t.a, O_AND, O_OR);
             let f = ast::pick(t.c == t.a, t.b, t.c);
             b.insts[i as usize] = Inst { op: op, ty: t.ty, aux: 0, a: t.a, b: f, c: VNONE };
             return VNONE;
         }
-        // A choice between the two sides of an equality on it is one side: `x != y ? x : y` is `x`.
         if (t.a & (VPARAM | VFLAG)) == 0 && b.insts[t.a as usize].op == O_ICMP {
             let ci = b.insts[t.a as usize];
             if (ci.aux == C_EQ || ci.aux == C_NE) && (t.b == ci.a && t.c == ci.b || t.b == ci.b && t.c == ci.a) {
@@ -42518,14 +39526,10 @@ fn simplify(pk: &Package, b: &mut Body, i: u32) Value {
         return ast::pick(t.b == t.c, t.b, VNONE);
     }
     if t.op == O_PTRADD {
-        // A slot's address keeps its index: a constant offset past the slot in a path that never runs
-        // would fail the verifier's check of slot accesses.
         let ix = int_bits(b, t.b);
         if ix == Some(0) {
-            // An index of 0 adds nothing, on a slot's address too.
             t.b = VNONE;
         } else if ix.is_some() && !slot_based(b, t.a) {
-            // In 128 bits: a constant index times the scale may not fit 64.
             let off = (t.c as i32) as i128 + sign_extend(ix.unwrap(), type_bits(b.type_of(t.b), ptr)) as i128 * scale_of(
                 t,
             );
@@ -42534,14 +39538,11 @@ fn simplify(pk: &Package, b: &mut Body, i: u32) Value {
                 t.c = off as u32;
             }
         }
-        // A pointer-wide index plus or minus a constant: the constant scaled joins the offset (modulo
-        // 2^64 both ways).
         if t.b != VNONE && (t.b & (VPARAM | VFLAG)) == 0 && type_bits(b.type_of(t.b), ptr) == ptr * 8 && !slot_based(
             b,
             t.a,
         ) {
             let x = b.insts[t.b as usize];
-            // An `or` of a constant below `2^s` with a value shifted left by `s` adds it.
             let low = if x.op == O_OR && (x.a & (VPARAM | VFLAG)) == 0 && b.insts[x.a as usize].op == O_SHL {
                 int_bits(b, b.insts[x.a as usize].b)
             } else {
@@ -42556,7 +39557,6 @@ fn simplify(pk: &Package, b: &mut Body, i: u32) Value {
             };
             if k.is_some() {
                 let kv = sign_extend(k.unwrap(), ptr * 8);
-                // In 128 bits: the constant times the scale may not fit 64.
                 let d = if x.op == O_SUB {
                     0i128 - kv
                 } else {
@@ -42564,15 +39564,11 @@ fn simplify(pk: &Package, b: &mut Body, i: u32) Value {
                 };
                 let off = (t.c as i32) as i128 + d * scale_of(t);
                 if kv > -0x80000000 && kv < 0x80000000 && off >= -0x80000000 && off <= 0x7FFFFFFF {
-                    // The index alone times the scale may overflow: the same address, not in bounds.
                     t.b = x.a;
                     t.c = off as u32;
                     t.aux &= ~PTR_INBOUNDS;
                 }
             }
-            // A pointer-wide index times a constant (a product, or a left shift below the width): the
-            // constant joins the scale when the product fits it (modulo 2^64 both ways), so a strided access
-            // is one of the counter.
             let x2 = if (t.b & (VPARAM | VFLAG)) == 0 {
                 b.insts[t.b as usize]
             } else {
@@ -42596,7 +39592,6 @@ fn simplify(pk: &Package, b: &mut Body, i: u32) Value {
         if t.b == VNONE && (t.a & (VPARAM | VFLAG)) == 0 && b.insts[t.a as usize].op == O_PTRADD && b.insts[t.a as usize].b == VNONE {
             let off = (t.c as i32) as i64 + (b.insts[t.a as usize].c as i32) as i64;
             if off >= -0x80000000 && off <= 0x7FFFFFFF {
-                // In bounds of the inner base when both steps are.
                 if (b.insts[t.a as usize].aux & PTR_INBOUNDS) == 0 {
                     t.aux &= ~PTR_INBOUNDS;
                 }
@@ -42605,8 +39600,6 @@ fn simplify(pk: &Package, b: &mut Body, i: u32) Value {
             }
         }
         b.insts[i as usize] = t;
-        // The address a reference takes of a pointer (`PTR_NONNULL`, `&*p`) says the pointer is not null
-        // where it is made: it stays unless the pointer says so too (`nonnull`).
         let fact = (t.aux & PTR_NONNULL) != 0 && !nonnull(b, t.a, pk.ptr_bytes);
         return ast::pick(t.b == VNONE && t.c == 0 && !fact, t.a, VNONE);
     }
@@ -42616,8 +39609,6 @@ fn simplify(pk: &Package, b: &mut Body, i: u32) Value {
         if ca.is_some() && cb.is_some() {
             b.insts[i as usize] = iconst(t.ty, le::icmp(t.aux, b.type_of(t.a), ptr, ca.unwrap(), cb.unwrap()) as u64);
         } else if ca.is_some() || cb.is_some() {
-            // A constant compared with selects of constants (an ordering `cmp` returns, tested): the
-            // comparison of each, when that leaves a constant or one of the selects' conditions.
             let (k, r) = sel_cmp(b, t, ptr, ca.is_none(), SEL_CMP_DEPTH);
             if k == SC_VALUE && b.type_of(r) == t.ty {
                 return r;
@@ -42626,14 +39617,10 @@ fn simplify(pk: &Package, b: &mut Body, i: u32) Value {
                 b.insts[i as usize] = iconst(t.ty, k);
                 return VNONE;
             }
-            // The constant second (an immediate operand), the condition mirrored; an unsigned order
-            // against zero is equality or a constant.
             let mut c = t;
             if ca.is_some() {
                 c = Inst { op: O_ICMP, ty: t.ty, aux: mirror(t.aux), a: t.b, b: t.a, c: VNONE };
             }
-            // A flag (a comparison, extended or not) against 0 or 1 is the comparison or its opposite; another
-            // flag (`zero_one`) of the result's type, the flag itself when the test is its being 1.
             let kk = int_bits(b, c.b).unwrap();
             let mut fl = c.a;
             if (fl & (VPARAM | VFLAG)) == 0 && b.insts[fl as usize].op == O_ZEXT && zero_one(
@@ -42680,7 +39667,6 @@ fn simplify(pk: &Package, b: &mut Body, i: u32) Value {
             if int_bits(b, c.b).unwrap() == 0 && (c.aux == C_UGT || c.aux == C_ULE) {
                 c.aux = ast::pick(c.aux == C_UGT, C_NE, C_EQ);
             }
-            // Impossible bitmask equalities: `(x & m) == k` when `(k & ~m) != 0`, `(x | m) == k` when `(k & m) != m`.
             if (c.aux == C_EQ || c.aux == C_NE) && (c.a & (VPARAM | VFLAG)) == 0 && c.a != VNONE {
                 let lhs = b.insts[c.a as usize];
                 let lm = if lhs.op == O_AND || lhs.op == O_OR {
@@ -42714,7 +39700,6 @@ fn simplify(pk: &Package, b: &mut Body, i: u32) Value {
         }
         return VNONE;
     }
-    // Skip float, conversion, and bitcast rules in one branch for integer ALU ops (`O_ADD..O_NOT`).
     if t.op >= O_FCMP {
         if t.op == O_MULHU || t.op == O_MULHS {
             if is_int(t.ty) && !is_vec(t.ty) && t.ty != T_I128 {
@@ -42738,7 +39723,6 @@ fn simplify(pk: &Package, b: &mut Body, i: u32) Value {
     if !is_int(t.ty) || t.op < O_ADD || t.op > O_NOT {
         return VNONE;
     }
-    // A commutative operation takes a constant second.
     let op = t.op;
     if (op == O_ADD || op == O_MUL || op == O_AND || op == O_OR || op == O_XOR) && int_bits(b, t.a).is_some() && int_bits(
         b,
@@ -42775,7 +39759,6 @@ fn simplify(pk: &Package, b: &mut Body, i: u32) Value {
     let ones = trunc_bits(0xFFFFFFFFFFFFFFFF, type_bits(t.ty, ptr));
     if cb.is_some() {
         let y = cb.unwrap();
-        // `-x - 1`, `(0 - x) - 1`, and `-x + (-1)` are `~x` (`O_NOT(x)`).
         if (op == O_SUB && y == 1 || op == O_ADD && y == ones) && t.ty != T_I128 {
             if is_op(b, t.a, O_NEG) {
                 b.insts[i as usize] = Inst {
@@ -42800,7 +39783,6 @@ fn simplify(pk: &Package, b: &mut Body, i: u32) Value {
                 return VNONE;
             }
         }
-        // The negation of a comparison (`!(a < b)`) is the opposite comparison.
         if op == O_XOR && y == 1 && (t.a & (VPARAM | VFLAG)) == 0 && b.insts[t.a as usize].op == O_ICMP && b.insts[t.a as usize].ty == t.ty {
             let c = b.insts[t.a as usize];
             b.insts[i as usize] = Inst { op: O_ICMP, ty: t.ty, aux: opposite(c.aux), a: c.a, b: c.b, c: VNONE };
@@ -42830,13 +39812,10 @@ fn simplify(pk: &Package, b: &mut Body, i: u32) Value {
         }
         return VNONE;
     }
-    // A product with a factor that is 0 unless the other is 0 is 0 (`x * -(x == 0)`, which a 128-bit
-    // product splits into: `lir::pairs`).
     if op == O_MUL && t.ty != T_I128 && (zero_unless_zero(b, t.a, t.b) || zero_unless_zero(b, t.b, t.a)) {
         b.insts[i as usize] = iconst(t.ty, 0);
         return VNONE;
     }
-    // A sum with a negation is a difference, a difference with one a sum.
     if (op == O_ADD || op == O_SUB) && t.ty != T_I128 {
         if is_op(b, t.b, O_NEG) {
             let o = ast::pick(op == O_ADD, O_SUB, O_ADD);
@@ -42848,8 +39827,6 @@ fn simplify(pk: &Package, b: &mut Body, i: u32) Value {
             return VNONE;
         }
     }
-    // `(x == k) | ((x & m) != 0)` where `(k & m) != 0` is `(x & m) != 0`, and its dual
-    // `(x != k) & ((x & m) == 0)` where `(k & m) != 0` is `(x & m) == 0`.
     if (op == O_OR || op == O_AND) && t.ty != T_I128 {
         let eq_c = ast::pick(op == O_OR, C_EQ, C_NE);
         let mask_c = ast::pick(op == O_OR, C_NE, C_EQ);
@@ -42886,8 +39863,6 @@ fn simplify(pk: &Package, b: &mut Body, i: u32) Value {
             b.insts[i as usize] = iconst(t.ty, 0);
         }
     }
-    // Combine `O_OR` / `O_AND` / `O_XOR` of two integer comparisons of the same operands (`(a < b) | (a <= b)` ->
-    // `a <= b`, `(a < b) | (a == b)` -> `a <= b`, `(a != b) & (a <= b)` -> `a < b`, `(a < b) | (a >= b)` -> 1).
     if (op == O_OR || op == O_AND || op == O_XOR) && t.ty != T_I128 && t.a != VNONE && t.b != VNONE && (t.a & (VPARAM | VFLAG)) == 0 && (t.b & (VPARAM | VFLAG)) == 0 {
         let ia = b.insts[t.a as usize];
         let ib = b.insts[t.b as usize];
@@ -42927,7 +39902,6 @@ fn simplify(pk: &Package, b: &mut Body, i: u32) Value {
             }
         }
     }
-    // Bitwise complement identities: `x & ~x == 0`, `x | ~x == ones`, `x ^ ~x == ones`.
     if (op == O_AND || op == O_OR || op == O_XOR) && (is_op(b, t.a, O_NOT) && b.insts[t.a as usize].a == t.b || is_op(
         b,
         t.b,
@@ -42936,7 +39910,6 @@ fn simplify(pk: &Package, b: &mut Body, i: u32) Value {
         b.insts[i as usize] = iconst(t.ty, ast::pick(op == O_AND, 0u64, ones));
         return VNONE;
     }
-    // `(x - y) - x` and `x - (x + y)` are `-y` (a constant negated), `x - (x - y)` is `y`.
     if op == O_SUB && t.ty != T_I128 {
         let none = Inst { op: 0, ty: 0, aux: 0, a: VNONE, b: VNONE, c: VNONE };
         let c = if (t.b & (VPARAM | VFLAG)) == 0 {
@@ -42977,7 +39950,6 @@ fn simplify(pk: &Package, b: &mut Body, i: u32) Value {
     return VNONE;
 }
 
-// Float, conversion, and bitcast folds split out of `simplify` to keep the integer fast path compact.
 const fn simplify_float_cast(b: &mut Body, i: u32, t: Inst, ptr: u32) Value {
     if t.op == O_FNEG && !is_vec(t.ty) && is_op(b, t.a, O_FNEG) {
         return b.insts[t.a as usize].a;
@@ -43218,8 +40190,6 @@ const fn simplify_float_cast(b: &mut Body, i: u32, t: Inst, ptr: u32) Value {
     return VNONE;
 }
 
-// The operand a sum or difference `t` leaves when one of its terms cancels: `(x + y) - x` is `y`,
-// `(x - y) + y` is `x`, also of the wrapped value of a checked sum or difference; VNONE when none does.
 const fn cancel(b: &Body, t: Inst) Value {
     let a = if (t.a & (VPARAM | VFLAG)) == 0 {
         b.insts[t.a as usize]
@@ -43246,7 +40216,6 @@ const fn cancel(b: &Body, t: Inst) Value {
     if t.op == O_ADD && (c.op == O_SUB || c.op == O_SUBO) && same_term(b, c.b, t.a) {
         return c.a;
     }
-    // XOR cancellation: `(x ^ y) ^ y == x`, `(x ^ y) ^ x == y` (and commuted).
     if t.op == O_XOR {
         if a.op == O_XOR {
             if same_term(b, a.b, t.b) {
@@ -43265,7 +40234,6 @@ const fn cancel(b: &Body, t: Inst) Value {
             }
         }
     }
-    // Bitwise absorption and idempotence: `(x & y) | x == x`, `(x | y) & x == x`, `(x & y) & x == x & y`.
     if t.op == O_OR {
         if a.op == O_AND && (same_term(b, a.a, t.b) || same_term(b, a.b, t.b)) {
             return t.b;
@@ -43297,8 +40265,6 @@ const fn cancel(b: &Body, t: Inst) Value {
     return VNONE;
 }
 
-// Whether `h` is at most half of `a`: `a >> c` for a constant `c` from 1 below the width, or `a / k` for
-// a constant `k` of at least 2. Then `a - h` does not wrap and is at least `h`.
 const fn half_of(b: &Body, h: Value, a: Value) bool {
     if !is_op(b, h, O_LSHR) && !is_op(b, h, O_UDIV) {
         return false;
@@ -43309,10 +40275,6 @@ const fn half_of(b: &Body, h: Value, a: Value) bool {
     return t.a == a && k.is_some() && !is_vec(t.ty) && (t.op == O_LSHR && k.unwrap() != 0 && k.unwrap() < w || t.op == O_UDIV && k.unwrap() >= 2);
 }
 
-// The values `x` is at most the largest of, by its form, in `out` (their count; 0: none known): a select
-// whose arms are each 0, a value, or a difference `p - q` the arm's condition keeps from wrapping (`q <=u
-// p`, so at most `p`: `abs_diff`, `saturating_sub`); a midpoint `(a & b) + ((a ^ b) >> 1)`, at most the
-// larger of `a` and `b` (`midpoint`).
 const fn max_parts(b: &Body, x: Value, out: &mut [Value; 2]) u32 {
     if x == VNONE || (x & (VPARAM | VFLAG)) != 0 || is_vec(b.type_of(x)) {
         return 0;
@@ -43341,7 +40303,7 @@ const fn max_parts(b: &Body, x: Value, out: &mut [Value; 2]) u32 {
     for side in 0..2u32 {
         let v = ast::pick(side == 0, t.b, t.c);
         if int_bits(b, v) == Some(0u64) {
-            continue; // 0 is at most any part
+            continue;
         }
         out[k as usize] = arm_top(b, t.a, v, side == 0);
         k += 1;
@@ -43349,8 +40311,6 @@ const fn max_parts(b: &Body, x: Value, out: &mut [Value; 2]) u32 {
     return k;
 }
 
-// The value select arm `v` is at most where condition `c` is `holds`: a difference `p - q` the condition
-// keeps from wrapping (`q <=u p`): `p`; any other value: itself.
 const fn arm_top(b: &Body, c: Value, v: Value, holds: bool) Value {
     if !is_op(b, v, O_SUB) {
         return v;
@@ -43360,7 +40320,6 @@ const fn arm_top(b: &Body, c: Value, v: Value, holds: bool) Value {
     if lo == VNONE {
         return v;
     }
-    // `lo <u hi` holds on this arm, or `hi <=u lo` does.
     let lt = holds != neg;
     if lt && d.a == hi && d.b == lo || !lt && d.a == lo && d.b == hi {
         return d.a;
@@ -43368,9 +40327,6 @@ const fn arm_top(b: &Body, c: Value, v: Value, holds: bool) Value {
     return v;
 }
 
-// `hi` when `a` is a midpoint `lo + ((hi - lo) >> c)` (`c` a constant from 1 below the width, or a quotient
-// by a constant of at least 2), which is below `hi` wherever `lo <u hi` holds: `hi - lo` does not wrap and
-// its part less than itself added to `lo` stays below `hi`; VNONE else.
 const fn mid_top(b: &Body, a: Value, lo: Value) Value {
     if !is_op(b, a, O_ADD) || is_vec(b.insts[a as usize].ty) {
         return VNONE;
@@ -43394,8 +40350,6 @@ const fn mid_top(b: &Body, a: Value, lo: Value) Value {
     return ast::pick(d.b == lo, d.a, VNONE);
 }
 
-// `(x, y)` when `a` is `(x + y) >> k` (`k` from 1) or `(x + y) / k` (`k` from 2), a midpoint where the
-// sum does not wrap; `(VNONE, VNONE)` else.
 const fn half_sum(b: &Body, a: Value) (Value, Value) {
     let none = (VNONE, VNONE);
     if !is_op(b, a, O_LSHR) && !is_op(b, a, O_UDIV) || is_vec(b.insts[a as usize].ty) {
@@ -43415,12 +40369,10 @@ const fn half_sum(b: &Body, a: Value) (Value, Value) {
     return (d.a, d.b);
 }
 
-// Whether `a` is a midpoint of `lo` and `hi` (`mid_top`).
 const fn midpoint(b: &Body, a: Value, lo: Value, hi: Value) bool {
     return hi != VNONE && mid_top(b, a, lo) == hi;
 }
 
-// Whether terms `x` and `y` of one sum are one value: the same, or equal constants not yet numbered one.
 const fn same_term(b: &Body, x: Value, y: Value) bool {
     if x == y {
         return true;
@@ -43429,7 +40381,6 @@ const fn same_term(b: &Body, x: Value, y: Value) bool {
     return k.is_some() && k == int_bits(b, y);
 }
 
-// Whether float bits `r` of type `ty` are a normal number: neither zero, subnormal, infinite nor NaN.
 const fn regular(ty: u8, r: u64) bool {
     let e = if ty == T_F64 {
         r >> 52 & 0x7FF
@@ -43440,17 +40391,14 @@ const fn regular(ty: u8, r: u64) bool {
     return e != 0 && e != top;
 }
 
-// Whether `v` of `b` is a float product of type `ty`.
 const fn is_fmul(b: &Body, v: Value, ty: u8) bool {
     return (v & (VPARAM | VFLAG)) == 0 && v != VNONE && b.insts[v as usize].op == O_FMUL && b.insts[v as usize].ty == ty;
 }
 
-// Whether `v` of `b` is a float negation of type `ty`.
 const fn is_fneg(b: &Body, v: Value, ty: u8) bool {
     return (v & (VPARAM | VFLAG)) == 0 && v != VNONE && b.insts[v as usize].op == O_FNEG && b.insts[v as usize].ty == ty;
 }
 
-// Whether `op` makes a constant or a symbol's or slot's address: the same value wherever it is made.
 const fn const_like(op: u8) bool {
     return op == O_ICONST || op == O_FCONST || op == O_SYMADDR || op == O_SLOTADDR;
 }
@@ -43461,8 +40409,6 @@ const fn pure_const(pk: &Package, b: &Body, t: Inst) bool {
     return const_like(t.op) && !is_tls_sym(pk, b, t);
 }
 
-// Whether signatures `s` and `r` of `b`'s pool say the same: the parameter counts, the result and each
-// parameter's code, two layouts of the same bytes and leaves alike.
 const fn same_call_sig(b: &Body, s: u32, r: u32) bool {
     if s == r {
         return true;
@@ -43481,7 +40427,6 @@ const fn same_call_sig(b: &Body, s: u32, r: u32) bool {
     return true;
 }
 
-// Whether layouts `x` and `y` of `b`'s pool are of the same size, alignment and leaves.
 const fn same_layout(b: &Body, x: u32, y: u32) bool {
     let n = b.pool[x as usize + 2];
     if n != b.pool[y as usize + 2] {
@@ -43495,8 +40440,6 @@ const fn same_layout(b: &Body, x: u32, y: u32) bool {
     return true;
 }
 
-// Whether signatures `s` and `r` of `b`'s pool are one: the parameter counts, the result and the
-// parameters' codes.
 const fn same_sig(b: &Body, s: u32, r: u32) bool {
     let n = b.pool[s as usize];
     if n != b.pool[r as usize] {
@@ -43510,7 +40453,6 @@ const fn same_sig(b: &Body, s: u32, r: u32) bool {
     return true;
 }
 
-// The outcomes (bits: below, equal, above) of a comparison of two integers for which code `c` holds.
 const fn outcomes(c: u16) u32 {
     let k = if c < C_SLT {
         c
@@ -43532,10 +40474,6 @@ const fn outcomes(c: u16) u32 {
     };
 }
 
-// The value of condition `q` of `b` where condition `p` is `truth`: 1 true, 0 false, 2 unknown. `q` is `p`,
-// or both are integer comparisons of the same two values (either order), a borrow as the comparison it
-// tests (`cmp_view`), whose outcomes, of one signedness, one contains or excludes the other's (`a < b`
-// decides `a <= b`, `b > a` and `a == b`).
 const fn implied(b: &Body, p: Value, q: Value, truth: bool) u8 {
     if q == p {
         return truth as u8;
@@ -43560,7 +40498,6 @@ const fn implied(b: &Body, p: Value, q: Value, truth: bool) u8 {
     } else {
         opposite(x.aux)
     };
-    // Of two ordered comparisons, one signed and one unsigned: unrelated.
     if pc >= C_SLT && qc >= C_SLT && pc >= C_ULT != qc >= C_ULT {
         return 2;
     }
@@ -43575,8 +40512,6 @@ const fn implied(b: &Body, p: Value, q: Value, truth: bool) u8 {
     };
 }
 
-// Arm `v` of a select on `p`, taken where `p` is `truth`: through each select on a condition `p` decides
-// there (`implied`), the arm it takes. At most ZO_DEPTH steps.
 const fn decided_arm(b: &Body, p: Value, v: Value, truth: bool) Value {
     let mut x = v;
     for _ in 0..ZO_DEPTH {
@@ -43593,9 +40528,6 @@ const fn decided_arm(b: &Body, p: Value, v: Value, truth: bool) Value {
     return x;
 }
 
-// Whether comparison `t` with value `v` in place of its non-constant side (`left`: its first) folds into
-// constants and comparisons (`Opt::icmp_select`): `v` is a constant, a three-way comparison, or a select of
-// such values, `depth` selects deep.
 fn cmp_arm(pk: &Package, b: &Body, t: Inst, left: bool, v: Value, depth: u32) bool {
     if int_bits(b, v).is_some() {
         return true;
@@ -43623,7 +40555,6 @@ fn cmp_arm(pk: &Package, b: &Body, t: Inst, left: bool, v: Value, depth: u32) bo
     );
 }
 
-// Integer condition `c` between constants `x` and `y` of `bits` bits.
 const fn holds_const(c: u16, x: u64, y: u64, bits: u32) bool {
     let xu = trunc_bits(x, bits);
     let yu = trunc_bits(y, bits);
@@ -43652,8 +40583,6 @@ const fn holds_const(c: u16, x: u64, y: u64, bits: u32) bool {
     };
 }
 
-// Unwrap a `0/1` boolean flag (`O_ICMP`, `O_ZEXT(O_ICMP)`, or `O_SELECT(O_ICMP, 1, 0)`) to its
-// `(cond_op, a, b)`. Returns `(0, VNONE, VNONE)` when not one.
 const fn flag_cmp01(b: &Body, v: Value) (u16, Value, Value) {
     let none = (0u16, VNONE, VNONE);
     if v == VNONE || (v & (VPARAM | VFLAG)) != 0 {
@@ -43679,8 +40608,6 @@ const fn flag_cmp01(b: &Body, v: Value) (u16, Value, Value) {
     return none;
 }
 
-// Unwrap a `0/-1` flag (`O_SEXT(O_ICMP)`, `O_NEG(flag_cmp01)`, or `O_SELECT(O_ICMP, -1, 0)`) where
-// `m` is `-1` masked to the integer type's width. Returns `(0, VNONE, VNONE)` when not one.
 const fn flag_cmpm1(b: &Body, v: Value, m: u64) (u16, Value, Value) {
     let none = (0u16, VNONE, VNONE);
     if v == VNONE || (v & (VPARAM | VFLAG)) != 0 {
@@ -43706,9 +40633,6 @@ const fn flag_cmpm1(b: &Body, v: Value, m: u64) (u16, Value, Value) {
     return none;
 }
 
-// The two values and the signedness of three-way comparison `v` of `b`: `(x > y) - (x < y)` or
-// `select(x < y, -1, zext(x > y))` / `select(x > y, 1, sext(x < y))` / `select(x == y, 0, select(x < y, -1, 1))`,
-// the comparisons of one signedness and of one pair (either order). VNONE when `v` is not one.
 const fn three_way(b: &Body, v: Value) (Value, Value, bool) {
     let none = (VNONE, VNONE, false);
     if v == VNONE || (v & (VPARAM | VFLAG)) != 0 {
@@ -43743,7 +40667,6 @@ const fn three_way(b: &Body, v: Value) (Value, Value, bool) {
     let m = width_mask(s.ty, 8);
     let kb = int_bits(b, s.b);
     let kc = int_bits(b, s.c);
-    // Pattern 1: `select(c1, -1, flag01(c2))` (or arms swapped).
     if kb == Some(m) || kc == Some(m) {
         let swap = kb != Some(m);
         let c1op = ast::pick(swap, opposite(c1.aux), c1.aux);
@@ -43764,7 +40687,6 @@ const fn three_way(b: &Body, v: Value) (Value, Value, bool) {
             }
         }
     }
-    // Pattern 2: `select(c1, 1, flagm1(c2))` (or arms swapped).
     if kb == Some(1u64) || kc == Some(1u64) {
         let swap = kb != Some(1u64);
         let c1op = ast::pick(swap, opposite(c1.aux), c1.aux);
@@ -43785,7 +40707,6 @@ const fn three_way(b: &Body, v: Value) (Value, Value, bool) {
             }
         }
     }
-    // Pattern 3: `select(x == y, 0, select(x < y, -1, 1))` (or `!=` / swapped arms).
     if c1.aux == C_EQ && kb == Some(0u64) || c1.aux == C_NE && kc == Some(0u64) {
         let other = ast::pick(c1.aux == C_EQ, s.c, s.b);
         if other != VNONE && (other & (VPARAM | VFLAG)) == 0 && b.insts[other as usize].op == O_SELECT {
@@ -43818,8 +40739,6 @@ const fn three_way(b: &Body, v: Value) (Value, Value, bool) {
     return none;
 }
 
-// Comparison `t` of a three-way comparison of `x` and `y` (`three_way`, of -1, 0 or 1) with a constant: the
-// comparison of `x` and `y` that holds for the same outcomes, or a constant flag. None when `t` is not one.
 const fn order_test(b: &Body, t: Inst, ptr: u32) Option<Inst> {
     let (v, k, code) = if int_bits(b, t.b).is_some() {
         (t.a, int_bits(b, t.b).unwrap(), t.aux)
@@ -43835,7 +40754,6 @@ const fn order_test(b: &Body, t: Inst, ptr: u32) Option<Inst> {
     let bits = type_bits(b.type_of(v), ptr);
     let m = width_mask(b.type_of(v), ptr);
     let ks = sign_extend(k, bits);
-    // Per outcome (below, equal, above: -1, 0, 1), whether `code` holds of it against `k`.
     let mut holds: u32 = 0;
     for o in 0..3 {
         let r = o as i64 - 1;
@@ -43866,12 +40784,8 @@ const fn order_test(b: &Body, t: Inst, ptr: u32) Option<Inst> {
     return None;
 }
 
-// `at_most` follows at most AM_DEPTH operations.
 const AM_DEPTH: u32 = 4;
 
-// Whether integer value `v` of `b` is at most `x` (unsigned) by its form alone: `x` itself, or a right
-// shift, a quotient, a remainder of such a value, an `and` with one, a minimum with one operand such a
-// value (a select of the lesser of two values), a select of two such values, `depth` operations deep.
 fn at_most(b: &Body, v: Value, x: Value, depth: u32) bool {
     if v == x {
         return true;
@@ -43896,8 +40810,6 @@ fn at_most(b: &Body, v: Value, x: Value, depth: u32) bool {
     return at_most(b, t.b, x, depth - 1) && at_most(b, t.c, x, depth - 1);
 }
 
-// Unsigned comparison `t` of a value with one its form keeps at most it (`at_most`): `x >> 1 >u x` and
-// `x <u x / d` are false, `x & m <=u x` and `x >=u x % m` hold. None when the forms do not decide it.
 fn self_bound(b: &Body, t: Inst) Option<Inst> {
     if t.aux < C_ULT || t.aux > C_UGE || is_vec(b.type_of(t.a)) {
         return None;
@@ -43911,8 +40823,6 @@ fn self_bound(b: &Body, t: Inst) Option<Inst> {
     return None;
 }
 
-// Address `v` of `b` as base, index (VNONE: none), scale and offset: a `ptradd` in bounds of its base
-// (PTR_INBOUNDS), else `v` itself at offset 0.
 const fn in_bounds_parts(b: &Body, v: Value) (Value, Value, u32, i64) {
     if (v & (VPARAM | VFLAG)) == 0 && v != VNONE {
         let t = b.insts[v as usize];
@@ -43928,11 +40838,6 @@ const fn in_bounds_parts(b: &Body, v: Value) (Value, Value, u32, i64) {
     return (v, VNONE, 0, 0);
 }
 
-// Comparison `t` of two addresses in bounds of one base (PTR_INBOUNDS, `in_bounds_parts`) as their offsets
-// compare: both in one object of at most `isize::MAX` bytes, so `base + i * s + c` orders as `i * s + c`
-// signed, which no product overflows (LLVM's `inbounds` compares). Of constant offsets alone, or of one
-// index, a constant; of two indices of one type, scale and offset, the indices' comparison (signed for an
-// order: `p + i < p + n` is `i <s n`). None for another comparison.
 const fn in_bounds_test(b: &Body, t: Inst) Option<Inst> {
     if b.type_of(t.a) != T_PTR || t.aux > C_UGE || t.aux >= C_SLT && t.aux <= C_SGE {
         return None;
@@ -43942,14 +40847,12 @@ const fn in_bounds_test(b: &Body, t: Inst) Option<Inst> {
     if p != q || p == t.a && q == t.b {
         return None;
     }
-    // The signed condition of an unsigned one; `==` and `!=` stay.
     let sc = if t.aux <= C_NE {
         t.aux
     } else {
         t.aux - (C_ULT - C_SLT)
     };
     if i == n {
-        // Equal products: the offsets decide.
         let hold = if sc == C_EQ {
             c == d
         } else if sc == C_NE {
@@ -43971,12 +40874,8 @@ const fn in_bounds_test(b: &Body, t: Inst) Option<Inst> {
     return Some(Inst { op: O_ICMP, ty: t.ty, aux: sc, a: i, b: n, c: VNONE });
 }
 
-// `zero_bits` follows at most ZB_DEPTH operations.
 const ZB_DEPTH: u32 = 6;
 
-// The bits of integer value `v` of `b` known to be 0, within its type's width (LLVM's known bits, for
-// zeros): constants, extensions, comparisons, `bool` values, bitwise operations, shifts by constants,
-// selects and bit counts, `depth` operations deep.
 fn zero_bits(b: &Body, v: Value, ptr: u32, depth: u32) u64 {
     if v == VNONE {
         return 0;
@@ -44005,7 +40904,6 @@ fn zero_bits(b: &Body, v: Value, ptr: u32, depth: u32) u64 {
     }
     let lb = load_bound(t, m);
     if lb.is_some() {
-        // The bits above the bound's highest.
         let x = lb.unwrap();
         return if x == 0 {
             m
@@ -44014,7 +40912,6 @@ fn zero_bits(b: &Body, v: Value, ptr: u32, depth: u32) u64 {
         };
     }
     if t.op >= O_CLZ && t.op <= O_POPCNT {
-        // A count is at most the width: below twice the width.
         return ~(2 * type_bits(t.ty, ptr) as u64 - 1) & m;
     }
     if depth == 0 {
@@ -44091,12 +40988,8 @@ fn zero_bits(b: &Body, v: Value, ptr: u32, depth: u32) u64 {
     return z & m;
 }
 
-// `or` leaves `rejoined` takes at most.
 const REJOIN_MAX: usize = 8;
 
-// The value whose bits `v` of `b` keeps in place and their mask: `x`, `x & c`, `zext(trunc x)`,
-// `zext(trunc(x >> s)) << s`, `x >> s << s`, `x << s >> s`, each of `x` of `v`'s type; VNONE when `v` is
-// none of them.
 const fn in_place(b: &Body, v: Value, ty: u8, ptr: u32) (Value, u64) {
     let m = width_mask(ty, ptr);
     let bits = type_bits(ty, ptr) as u64;
@@ -44116,7 +41009,6 @@ const fn in_place(b: &Body, v: Value, ty: u8, ptr: u32) (Value, u64) {
         let s = c.unwrap();
         let u = b.insts[t.a as usize];
         let back = ast::pick(t.op == O_SHL, O_LSHR, O_SHL);
-        // `x >> s << s` and `x << s >> s`.
         if u.op == back && int_bits(b, u.b) == c && u.ty == ty {
             return (
                 u.a,
@@ -44127,7 +41019,6 @@ const fn in_place(b: &Body, v: Value, ty: u8, ptr: u32) (Value, u64) {
                 }
             );
         }
-        // `zext(trunc(x >> s)) << s`.
         if t.op == O_SHL {
             let (x, lo, n) = piece_of(b, t.a, ptr);
             if x != VNONE && lo == s && b.type_of(x) == ty {
@@ -44146,7 +41037,6 @@ const fn in_place(b: &Body, v: Value, ty: u8, ptr: u32) (Value, u64) {
     return (VNONE, 0);
 }
 
-// `zext(trunc.N x)` or `zext(trunc.N(x >> s))` of `b`: `x`, `s` and the bytes N. VNONE when `v` is neither.
 const fn piece_of(b: &Body, v: Value, ptr: u32) (Value, u64, u32) {
     if v == VNONE || (v & (VPARAM | VFLAG)) != 0 || b.insts[v as usize].op != O_ZEXT {
         return (VNONE, 0, 0);
@@ -44155,9 +41045,6 @@ const fn piece_of(b: &Body, v: Value, ptr: u32) (Value, u64, u32) {
     return (x, 8 * j as u64, n);
 }
 
-// `or` tree `i` of `b` whose leaves (at most REJOIN_MAX) each keep bits of one value `x` in place
-// (`in_place`) and together all of them: `x` (the pieces of a value a wide store split into fields, which a
-// wide load joins). VNONE when it is not one.
 const fn rejoined(b: &Body, i: u32, ptr: u32) Value {
     let t = b.insts[i as usize];
     if !is_int(t.ty) || t.ty == T_PTR || t.ty == T_I128 {
@@ -44169,7 +41056,6 @@ const fn rejoined(b: &Body, i: u32, ptr: u32) Value {
     let mut src = VNONE;
     let mut mask: u64 = 0;
     let mut leaves: usize = 0;
-    // Each step takes one node of the tree: an `or` adds two, a leaf none; at most REJOIN_MAX leaves.
     for _ in 0..2 * REJOIN_MAX {
         if todo.len() == 0 {
             break;
@@ -44197,8 +41083,6 @@ const fn rejoined(b: &Body, i: u32, ptr: u32) Value {
     return ast::pick(mask == width_mask(t.ty, ptr), src, VNONE);
 }
 
-// Through `or` and `xor` operations: `v` without each operand whose possibly-set bits are outside mask `dm`
-// (the bits a reader of `v` reads). At most ZB_DEPTH steps.
 fn undemanded(b: &Body, v: Value, dm: u64, ptr: u32) Value {
     let mut x = v;
     for _ in 0..ZB_DEPTH {
@@ -44239,11 +41123,6 @@ fn undemanded(b: &Body, v: Value, dm: u64, ptr: u32) Value {
     return x;
 }
 
-// Demanded and known bits of integer instruction `i` (a truncation, shift by a constant, `and` or `or`; LLVM
-// InstCombine's SimplifyDemandedBits, in part): an `or` or `xor` operand whose bits it does not read goes
-// (`undemanded`); `x << c >> c` and `x >> c << c` are `x` masked, and an `and` that keeps every bit its
-// other operand may have is that operand, as is an `or` with a value of no possible bit; a truncation to
-// known 0 bits is 0. The value `i` is (VNONE: none; `i` may be rewritten).
 fn demanded_fold(b: &mut Body, i: u32, ptr: u32) Value {
     let t = b.insts[i as usize];
     let m = width_mask(t.ty, ptr);
@@ -44260,7 +41139,6 @@ fn demanded_fold(b: &mut Body, i: u32, ptr: u32) Value {
     if !is_int(at) || at == T_PTR || at == T_I128 {
         return VNONE;
     }
-    // A truncation to bits that are known 0 (a part of a word below its shifted field) is 0.
     if t.op == O_TRUNC && (~zero_bits(b, t.a, ptr, ZB_DEPTH) & m) == 0 {
         b.insts[i as usize] = iconst(t.ty, 0);
         return VNONE;
@@ -44292,7 +41170,6 @@ fn demanded_fold(b: &mut Body, i: u32, ptr: u32) Value {
         let z = zero_bits(b, u.a, ptr, ZB_DEPTH);
         return ast::pick((~z & m & ~dm) == 0, u.a, VNONE);
     }
-    // `x << c >> c` and `x >> c << c`, which the `and` that follows folds when `x`'s other bits are 0.
     if (u.op == O_LSHR || u.op == O_SHL) && (u.a & (VPARAM | VFLAG)) == 0 {
         let w = b.insts[u.a as usize];
         let inner = ast::pick(u.op == O_LSHR, O_SHL, O_LSHR);
@@ -44311,15 +41188,11 @@ fn demanded_fold(b: &mut Body, i: u32, ptr: u32) Value {
     return VNONE;
 }
 
-// `Opt::entry_expr` follows at most ENTRY_DEPTH operations.
 const ENTRY_DEPTH: u32 = 3;
 
-// The slot whose address plus constant offsets address `v` of `b` is, their sum in `off`; NONE when `v` is
-// no such address.
 const fn slot_place(b: &Body, v: Value, off: &mut i64) u32 {
     let mut x = v;
     let mut sum: i64 = 0;
-    // Each step goes to an earlier address of the chain: at most the instruction count.
     for _ in 0..b.insts.len() {
         if (x & (VPARAM | VFLAG)) != 0 {
             return NONE;
@@ -44338,14 +41211,11 @@ const fn slot_place(b: &Body, v: Value, off: &mut i64) u32 {
     return NONE;
 }
 
-// Whether address `v` of `b` is a slot's address plus constant offsets.
 const fn slot_based(b: &Body, v: Value) bool {
     let mut off: i64 = 0;
     return slot_place(b, v, &mut off) != NONE;
 }
 
-// Like `slot_place`, also resolving constant-index `O_PTRADD` (which `simplify` keeps un-folded on slot
-// bases to preserve verifier bounds checks). Returns the slot ID and sets `*off` to the byte offset, or NONE.
 const fn slot_place_const(b: &Body, v: Value, ptr: u32, off: &mut i64) u32 {
     let mut x = v;
     let mut sum: i128 = 0;
@@ -44378,8 +41248,6 @@ const fn slot_place_const(b: &Body, v: Value, ptr: u32, off: &mut i64) u32 {
     return NONE;
 }
 
-// Private `Sym.fx` bit: defined function whose only side-effecting paths (or all paths) call an allocator,
-// growth helper, or panic/abort routine. Never propagated unconditionally by `effects`/`compute_summary`.
 const FX_SLOW: u8 = 32;
 
 const fn is_alloc_or_cold_sym(pk: &Package, sy: Sym) bool {
@@ -44390,10 +41258,6 @@ const fn is_alloc_or_cold_sym(pk: &Package, sy: Sym) bool {
     return nm.starts_with("sc_lk_") || le::is_trap(nm) || nm == "_exit" || nm == "__assert_fail";
 }
 
-// Whether body `b` is a growth/allocation/panic-only helper: calls at least one slow/allocator/cold callee
-// (or only panics with no `O_RET`) and has no path from entry to `O_RET` that avoids slow calls while
-// performing a non-frame memory write (so `Vector::reserve`/`grow_for`/`grow_to` qualify while `Vector::push`
-// does not).
 fn is_slow_body(p: &Package, b: &Body, fx_by_body: []u8, has_csum: []bool, csums: []BodySum, edges: &mut Vector<u32>) bool {
     let nb = b.blocks.len();
     if b.naked || nb == 0 || nb > 32 || b.insts.len() > 160 {
@@ -44462,7 +41326,6 @@ fn is_slow_body(p: &Package, b: &Body, fx_by_body: []u8, has_csum: []bool, csums
     if (bflag[0] & 3) != 0 {
         return true;
     }
-    // BFS over `(block, wrote)` avoiding slow/panic blocks: if a writing path reaches `O_RET`, not slow-only.
     let mut vis: [u8; 32] = [0; 32];
     let mut q_blk: [u16; 64] = [0; 64];
     let mut q_st: [u8; 64] = [0; 64];
@@ -44512,8 +41375,6 @@ fn is_slow_body(p: &Package, b: &Body, fx_by_body: []u8, has_csum: []bool, csums
     return true;
 }
 
-// Monotone worklist computing `FX_SLOW` on bodies `0..held` after `FX_READ`/`FX_WRITE`/`FX_ARG`/`FX_STALL`
-// have settled, so `SL_WRITE` is fixed and `FX_SLOW` only grows (`0 -> 1`).
 fn infer_slow_fx(
     p: &Package,
     bodies: &Vector<Body>,
@@ -44568,9 +41429,6 @@ fn infer_slow_fx(
     }
 }
 
-// Pointer load `i` of `b`, of read-only data of the package at the place of a relocation (a method in a
-// conformance table): the relocation's symbol address, when an object of unit `unit` may name it (a global
-// symbol, or one of that unit); a call through it becomes direct (`direct_calls`). Whether it did.
 fn fold_ptr(pk: &Package, b: &mut Body, i: u32, unit: u32) bool {
     let t = b.insts[i as usize];
     if t.ty != T_PTR || (t.a & (VPARAM | VFLAG)) != 0 || b.insts[t.a as usize].op != O_SYMADDR {
@@ -44602,16 +41460,12 @@ fn fold_ptr(pk: &Package, b: &mut Body, i: u32, unit: u32) bool {
     return false;
 }
 
-// Whether the `n` bytes at pointer `pa` or `pb` of body `b` are read-only data (`ro_span`): their loads fold
-// to constants.
 const fn ro_operand(pk: &Package, b: &Body, pa: Value, pb: Value, n: i64) bool {
     let (da, _) = ro_span(pk, b, pa, 0, n);
     let (db, _) = ro_span(pk, b, pb, 0, n);
     return da != NONE || db != NONE;
 }
 
-// The `n` bytes at pointer `p` of body `b` plus `c`, when they are read-only data of the package clear of its
-// relocations: the data's index and their offset in it; NONE when they are not.
 const fn ro_span(pk: &Package, b: &Body, p: Value, c: u32, n: i64) (u32, i64) {
     if (p & (VPARAM | VFLAG)) != 0 || b.insts[p as usize].op != O_SYMADDR {
         return NONE, 0;
@@ -44635,9 +41489,6 @@ const fn ro_span(pk: &Package, b: &Body, p: Value, c: u32, n: i64) (u32, i64) {
     return s.def, off;
 }
 
-// A load of read-only data of the package at a constant place clear of its relocations (`ro_span`):
-// rewritten to the constant it reads (a 16-byte vector's where the target computes them in registers,
-// `Package.vector`). Whether instruction `i` folded.
 fn fold_data(pk: &Package, b: &mut Body, i: u32) bool {
     let t = b.insts[i as usize];
     let vec = is_vec(t.ty) && type_bytes(t.ty, 8) == 16 && pk.cpu_of(b).vector >= 16;
@@ -44650,7 +41501,6 @@ fn fold_data(pk: &Package, b: &mut Body, i: u32) bool {
         return false;
     }
     let d = pk.data[di as usize];
-    // Little-endian, as every native target.
     if vec {
         let w = b.words.len() as u32;
         for h in 0..2i64 {
@@ -44680,10 +41530,6 @@ fn fold_data(pk: &Package, b: &mut Body, i: u32) bool {
     return true;
 }
 
-// ---- Helpers ------------------------------------------------------------------------------------------
-
-// Whether vector operation `t` reads the slice at `v`, its first operand and no other, and writes no byte
-// of it: a checked load or store, or a masked, partial or gather access of a slice.
 const fn header_read(b: &Body, t: Inst, v: Value) bool {
     let sc = core::op_simd_code(t.aux & VOP_CODE);
     if sc < 0 || t.b == 0 || b.pool[t.a as usize] != v {
@@ -44699,15 +41545,11 @@ const fn header_read(b: &Body, t: Inst, v: Value) bool {
     return rule == core::SR_LOAD && c != core::SIMD_LOAD_RAW || rule == core::SR_STORE && c != core::SIMD_STORE_RAW || (rule == core::SR_MLOAD || rule == core::SR_MSTORE) && c < core::SIMD_GATHER_PTR;
 }
 
-// Whether allocation call `t` (`ALLOC_FRESH`) is a `realloc` of a block that may exist (its pointer not the
-// null constant), which frees that block: `dead_allocs` keeps it.
 const fn grows_block(pk: &Package, b: &Body, t: Inst) bool {
     let name = pk.spell(pk.syms[b.syms[t.a as usize] as usize].name);
     return name.ends_with("realloc") && int_bits(b, b.pool[t.c as usize]) != Some(0u64);
 }
 
-// The `Sym.alloc` of call `t`'s function by its name alone, whether the package defines it or not
-// (`dead_allocs`, `memcmp_eq`): ALLOC_NONE for another instruction.
 const fn named_alloc(pk: &Package, b: &Body, t: Inst) u8 {
     return if t.op == O_CALL {
         pk.syms[b.syms[t.a as usize] as usize].alloc
@@ -44716,8 +41558,6 @@ const fn named_alloc(pk: &Package, b: &Body, t: Inst) u8 {
     };
 }
 
-// The `Sym.alloc` of the function call `t` calls, ALLOC_NONE for any other instruction and for a function
-// the package defines: its own code (wasm's C library, the runtime's leak tracker) reads what it writes.
 const fn call_alloc(pk: &Package, b: &Body, t: Inst) u8 {
     if t.op != O_CALL {
         return ALLOC_NONE;
@@ -44726,9 +41566,6 @@ const fn call_alloc(pk: &Package, b: &Body, t: Inst) u8 {
     return ast::pick(s.def == NONE, s.alloc, ALLOC_NONE);
 }
 
-// The type tag of the memory write `t` writes that the program may read (`TBAA_TAGS` past the tags: none):
-// a load's or a store's own, an allocation's `errno` (an `i32`); a free writes none; 0 for any other write,
-// which may touch any.
 @always_inline
 const fn write_tag(pk: &Package, b: &Body, t: Inst) usize {
     if t.op == O_LOAD || t.op == O_STORE {
@@ -44747,17 +41584,11 @@ const fn write_tag(pk: &Package, b: &Body, t: Inst) usize {
     };
 }
 
-// `param_twins` looks back at most TWIN_READS loads.
 const TWIN_READS: usize = 8;
 
-// The loads of the entry block of `b` that read a word of an aggregate parameter the body takes by value
-// a second time, as an integer where an earlier load read a pointer or as a pointer where it read an
-// integer as wide (`ptr` bytes), no instruction that writes memory between the two: each becomes the
-// first load's bits (`ptrtoint`, `inttoptr`). The walks number a load with its type, so a niche enum's
-// test and its payload's read stay two loads of one word; one load per word lets a parameter that arrives
-// in registers stay there (`place::parts_taken`). On the body's final form, after every pass that tells
-// more of a pointer's load than of a conversion; a caller that inlines the body reads the argument's
-// values, where the two conversions cancel. Whether any changed.
+/// Replace duplicate entry-block pointer/integer loads of the same by-value parameter word with `ptrtoint`/`inttoptr`.
+///
+/// Must run on the final body form after pointer-aware passes so register-passed parameters keep one load per word.
 pub(package) const fn param_twins(b: &mut Body, ptr: u32) bool {
     let e = b.blocks[0];
     let wide = int_type(ptr);
@@ -44797,8 +41628,6 @@ pub(package) const fn param_twins(b: &mut Body, ptr: u32) bool {
     return any;
 }
 
-// The range entry parameter `v` of `b` holds for the whole call (`Body.ranges`): whether it is a
-// signed one, its least and its greatest value in the parameter's width. None for another value.
 const fn param_range(b: &Body, v: Value) Option<(bool, u64, u64)> {
     if b.ranges.len() == 0 || b.type_of(v) == T_I128 {
         return None;
@@ -44832,10 +41661,6 @@ const fn field_range_of(b: &Body, t: Inst) Option<(bool, u64, u64)> {
     return None;
 }
 
-// Per instruction of `b` into `out`: whether it is a load through a read-only parameter's referent
-// (`REF_READONLY`): through the parameter, or a view's (`REF_INNER`) pointer at its offset 0, then
-// offsets of either (`ptradd`, a `select` of two). One pass in order: a pointer defined after its use
-// counts as none. `fp` holds, per instruction, whether its value points into such a referent.
 fn frozen(
     b: &Body,
     out: &mut Vector<bool>,
@@ -44986,7 +41811,6 @@ fn frozen_slow(
                         0u32
                     };
                     via = (r & REF_READONLY) != 0 && ((r & REF_INNER) == 0 || t.op == O_LOAD && t.c == 0 && t.ty == T_PTR);
-                    // A view's own words are no element: its pointer, through which the elements are.
                     if (r & REF_INNER) != 0 {
                         fp[i] = via;
                         continue;
@@ -45102,7 +41926,6 @@ fn frozen_slow(
             break;
         }
         if _iter + 1 == max_iters {
-            // Did not converge within bound: fail closed on non-entry pointer params and recompute once.
             for k in 1..nb {
                 let bk = b.blocks[k];
                 for q in 0..bk.param_len as u32 {
@@ -45191,7 +42014,6 @@ fn frozen_slow(
     }
 }
 
-// Whether `Body.owned` holds a field of parameter `k` at offset `off`.
 const fn owned_at(b: &Body, k: u32, off: u32) bool {
     for x in 0..b.owned.len() {
         if b.owned[x] == (k as u64 << 32 | off as u64) {
@@ -45201,22 +42023,14 @@ const fn owned_at(b: &Body, k: u32, off: u32) bool {
     return false;
 }
 
-// Whether signature parameter `k` of `b` is a view whose loaded pointer is exclusive (`REF_INNER`).
 const fn inner(b: &Body, k: u32) bool {
     return k < b.refs.len() as u32 && (b.refs[k as usize] & REF_INNER) != 0;
 }
 
-// Whether load `t` reads a view parameter's own words (its element pointer or length) through the
-// parameter: the body does not rebind the view (`REF_INNER`, `Lower::view_ref`), and no other pointer
-// reaches the parameter's bytes, so they hold one value for the whole call. Checked at the load's
-// visit, where its address is current: an inlined copy's accesses reach the parameter only once the
-// walk forwarded the copy's entry parameters, after `frozen` ran.
 const fn view_word(b: &Body, t: Inst) bool {
     return t.op == O_LOAD && (t.aux & MEM_VOLATILE) == 0 && inner(b, entry_param(b, t.a));
 }
 
-// Conservative unsigned bounds `(lo, hi)` of integer value `v` of `b` (within its bit width, up to
-// `depth` levels of pure integer operations).
 const fn int_bounds(b: &Body, v: Value, ptr: u32, depth: u32) (u64, u64) {
     if v == VNONE || (v & (VPARAM | VFLAG)) != 0 {
         return (0, u64::MAX);
@@ -45299,15 +42113,10 @@ const fn int_bounds(b: &Body, v: Value, ptr: u32, depth: u32) (u64, u64) {
     return (0, mask);
 }
 
-// Whether integer value `v` of `b` is provably nonzero via `int_bounds`.
 const fn nonzero_int(b: &Body, v: Value, ptr: u32) bool {
     return int_bounds(b, v, ptr, 4).0 != 0;
 }
 
-// Whether value `v` of `b` is never null: a reference parameter (`ref_param`), the address a reference
-// takes (`PTR_NONNULL`), a slot's or symbol's address, a nonnull call result (`SIG_NONNULL`), an inbounds
-// offset of a nonnull pointer (`PTR_INBOUNDS`), a select whose arms are both nonnull, as a pointer or an
-// integer as wide (`ptrtoint`, `inttoptr`), through at most `steps` conversions.
 const fn nonnull_in(b: &Body, v: Value, ptr: u32, steps: u32) bool {
     let mut x = v;
     for s in 0..steps {
@@ -45361,7 +42170,6 @@ const fn nonnull(b: &Body, v: Value, ptr: u32) bool {
     return nonnull_in(b, v, ptr, NONNULL_STEPS);
 }
 
-// Whether value `v` is a reference parameter of `b` (`Body.refs`), not a view: never null.
 const fn ref_param(b: &Body, v: Value) bool {
     if v == VNONE || (v & VPARAM) == 0 || (v & VFLAG) != 0 {
         return false;
@@ -45375,7 +42183,6 @@ const fn ref_param(b: &Body, v: Value) bool {
     return r != 0 && (r & REF_INNER) == 0;
 }
 
-// Whether any signature parameter of `b` is a view (`inner`).
 const fn any_inner(b: &Body) bool {
     for k in 0..b.refs.len() {
         if (b.refs[k] & REF_INNER) != 0 {
@@ -45385,19 +42192,13 @@ const fn any_inner(b: &Body) bool {
     return false;
 }
 
-// `Opt::owned_seeds`: an offset that is not constant.
 const OFF_ANY: i64 = -0x8000000000000000;
 
-// An alias class (`CL_*`) not yet joined.
 const CL_UNSET: u8 = 65;
-// The classes a body's slots that loads in loops read take before the inlined scopes' (`slot_seeds`).
 const SLOT_LOOP_CLASSES: u32 = 16;
-// The rounds of joins `Opt::classes` runs before it gives up.
 const CLASS_ROUNDS: u32 = 8;
-// `Opt::cf_work`: an entry that is a terminator whose edges pass values (else address arithmetic or a select).
 const CF_EDGES: u32 = 1u32 << 31;
 
-// The bits of the classes an access of class `c` may touch.
 const fn class_bit(c: u8) u64 {
     return if c >= CL_MANY {
         ~0u64
@@ -45406,7 +42207,6 @@ const fn class_bit(c: u8) u64 {
     };
 }
 
-// The class of a value that may be either `a`'s or `b`'s.
 const fn join(a: u8, b: u8) u8 {
     return if a == CL_UNSET || a == b {
         b
@@ -45417,15 +42217,11 @@ const fn join(a: u8, b: u8) u8 {
     };
 }
 
-// Whether opcode `op` computes a value from its operands alone, the same each time it does not trap.
 @always_inline
 const fn pure_op(op: u8) bool {
     return (op_flags(op) & OF_PURE) != 0;
 }
 
-// Whether pure `t` of `b` may run where the program would not run it: it has operands (a constant is
-// `tidy`'s to place), cannot trap and gives a defined value (a shift amount below the width; no division
-// or float to integer conversion). Checked arithmetic gives its wrapped value and its flag, defined both.
 const fn speculable(pk: &Package, b: &Body, t: Inst) bool {
     let op = t.op;
     if op <= O_SLOTADDR || op >= O_SDIV && op <= O_UREM || op == O_FPTOSI || op == O_FPTOUI {
@@ -45496,8 +42292,6 @@ fn writes_homes(pk: &Package, b: &Body) bool {
     return false;
 }
 
-// Whether value `v` is an operand of call `t` of `b` only as by-value aggregate arguments of at most
-// `Package.arg_copy` bytes, which the backend copies: the callee never sees `v`.
 const fn arg_copied(pk: &Package, b: &Body, t: Inst, v: Value) bool {
     if t.op != O_CALL && t.op != O_CALLIND || t.op == O_CALLIND && t.a == v {
         return false;
@@ -45519,7 +42313,6 @@ const fn arg_copied(pk: &Package, b: &Body, t: Inst, v: Value) bool {
     return true;
 }
 
-// Whether slot `s` is one `result_into`'s copy `t` and its copies `hops` pass the result through.
 const fn result_slot(b: &Body, t: Inst, hops: &Vector<u32>, s: u32) bool {
     if b.insts[t.b as usize].a == s {
         return true;
@@ -45532,7 +42325,6 @@ const fn result_slot(b: &Body, t: Inst, hops: &Vector<u32>, s: u32) bool {
     return false;
 }
 
-// Whether value `v` is the address of a slot `result_slot` names, as copy `t` or one of `hops` reads it.
 const fn result_addr(b: &Body, t: Inst, hops: &Vector<u32>, v: Value) bool {
     if v == t.b {
         return true;
@@ -45545,7 +42337,6 @@ const fn result_addr(b: &Body, t: Inst, hops: &Vector<u32>, v: Value) bool {
     return false;
 }
 
-// Whether `t` and `u` are the same instruction.
 @always_inline
 const fn same(t: Inst, u: Inst) bool {
     return t.op == u.op && t.ty == u.ty && t.aux == u.aux && t.a == u.a && t.b == u.b && t.c == u.c;
@@ -45556,7 +42347,6 @@ const fn bloom_bit(v: u32) u64 {
     return 1u64 << ((v ^ v >> 6 ^ v >> 12) & 63) as u64;
 }
 
-// `v` within `[lo, hi]`.
 const fn clamp_i64(v: i128, lo: i64, hi: i64) i64 {
     if v < lo {
         return lo;
@@ -45564,7 +42354,6 @@ const fn clamp_i64(v: i128, lo: i64, hi: i64) i64 {
     return ast::pick(v > hi, hi, v as i64);
 }
 
-// The signed bound a `SLO_KEY` or `SHI_KEY` entry `f` gives for a value of `w` bits: its constant plus its offset.
 const fn signed_bound(b: &Body, f: u32, w: u32) i128 {
     if f >= SB_MIN_P {
         let tmax64 = (mask_of(w) >> 1) as i64;
@@ -45578,15 +42367,12 @@ const fn signed_bound(b: &Body, f: u32, w: u32) i128 {
     return sign_extend(int_bits(b, f >> 2).unwrap(), w) as i128 + (f & 3) - 1;
 }
 
-// The two values `s` is the signed maximum (`max`) or minimum of, as a select (a bound on `s` from above, or
-// below, bounds both); `(VNONE, VNONE)` else.
 const fn extreme_arms(b: &Body, s: Value, max: bool) (Value, Value) {
     if (s & (VPARAM | VFLAG)) != 0 || s == VNONE || !is_op(b, s, O_SELECT) || is_vec(b.insts[s as usize].ty) {
         return (VNONE, VNONE);
     }
     let t = b.insts[s as usize];
     let (x, y, neg) = Opt::as_slt(b, t.a);
-    // The select takes `x` when `x <s y` (`neg`: when it fails), so its true arm is the smaller.
     let small_first = t.b == x && t.c == y && !neg || t.b == y && t.c == x && neg;
     let large_first = t.b == y && t.c == x && !neg || t.b == x && t.c == y && neg;
     return if x != VNONE && ast::pick(max, large_first, small_first) {
@@ -45596,8 +42382,6 @@ const fn extreme_arms(b: &Body, s: Value, max: bool) (Value, Value) {
     };
 }
 
-// The constant step `k` (within 2^32 either way) of `a` as `p + k` or `p - (-k)`, as a signed value of the
-// type; 0 for none.
 const fn step_of(b: &Body, a: Value, p: Value) i64 {
     if a == VNONE || (a & (VPARAM | VFLAG)) != 0 || is_vec(b.insts[a as usize].ty) || b.insts[a as usize].ty == T_I128 {
         return 0;
@@ -45626,7 +42410,6 @@ const fn step_of(b: &Body, a: Value, p: Value) i64 {
     return ast::pick(is_add, s, -s);
 }
 
-// Whether `a` is `p - 1` (or `p + ~0`).
 const fn minus_one(b: &Body, a: Value, p: Value) bool {
     if a == VNONE || (a & (VPARAM | VFLAG)) != 0 || b.insts[a as usize].a != p || is_vec(b.insts[a as usize].ty) || b.insts[a as usize].ty == T_I128 {
         return false;
@@ -45637,7 +42420,6 @@ const fn minus_one(b: &Body, a: Value, p: Value) bool {
     return k.is_some() && ((t.op == O_SUB || t.op == O_SUBO) && (k.unwrap() & m) == 1 || (t.op == O_ADD || t.op == O_ADDO) && (k.unwrap() & m) == m);
 }
 
-// Whether every bit at index `>= k` of scalar integer `v` is provably zero.
 const fn low_bits_only(b: &Body, v: Value, ptr: u32, k: u64, depth: u32) bool {
     if k >= 64 {
         return true;
@@ -45697,7 +42479,6 @@ const fn low_bits_only(b: &Body, v: Value, ptr: u32, k: u64, depth: u32) bool {
     return false;
 }
 
-// Whether every bit at index `< k` of scalar integer `v` is provably zero.
 const fn high_bits_only(b: &Body, v: Value, k: u64, depth: u32) bool {
     if k == 0 {
         return true;
@@ -45744,11 +42525,9 @@ const fn high_bits_only(b: &Body, v: Value, k: u64, depth: u32) bool {
     return false;
 }
 
-// The hash of pure instruction `t` of `b`, a wide constant's by its words.
 @always_inline
 const fn value_hash(b: &Body, t: Inst) u64 {
     if t.op == O_PTRADD {
-        // Of the address alone: one a reference takes (`PTR_NONNULL`) is the same value.
         return hash(Inst { op: t.op, ty: t.ty, aux: t.aux & PTR_SCALE, a: t.a, b: t.b, c: t.c });
     }
     if t.op == O_ADD || t.op == O_SUB || t.op == O_MUL || t.op == O_SHL || t.op == O_NEG || t.op == O_SDIV || t.op == O_UDIV {
@@ -45763,7 +42542,6 @@ const fn value_hash(b: &Body, t: Inst) u64 {
 @noinline
 const fn value_hash_wide(b: &Body, t: Inst) u64 {
     if t.op == O_VOP {
-        // Of its operands (`minmax_vop`: the one vector operation the walk numbers).
         let mut h = mix(O_VOP as u64 | t.ty as u64 << 8 | t.aux as u64 << 16, t.b);
         for q in 0..t.b {
             h = mix(h, b.pool[(t.a + q) as usize]);
@@ -45777,15 +42555,8 @@ const fn value_hash_wide(b: &Body, t: Inst) u64 {
     return h;
 }
 
-// Comparison `t` of `b` that tests whether an addition or subtraction `s` carried or overflowed: a sum
-// `s = x + y` below `x` (either order) carried, at or above it did not; the sign of `(x ^ s) & (y ^ s)`
-// for `s = x + y`, or of `(x ^ y) & (x ^ s)` for `s = x - y` (operands in any order), compared with 0 is
-// the signed overflow (`< 0`) or its absence (`>= 0`). `s`, whether signed, whether `t` is the flag's
-// negation; VNONE when `t` is none of these (LLVM's `uadd.with.overflow` and `sadd.with.overflow`
-// idioms).
 const fn flag_of(b: &Body, t: Inst) (Value, bool, bool) {
     let none = (VNONE, false, false);
-    // Most comparisons are equalities.
     if t.op != O_ICMP || t.aux < C_SLT || t.aux > C_UGE {
         return none;
     }
@@ -45808,13 +42579,8 @@ const fn flag_of(b: &Body, t: Inst) (Value, bool, bool) {
     return none;
 }
 
-// `flag_of` for signed comparison `t`.
-// `borrow_of` looks this many instructions back.
 const BORROW_REACH: u32 = 4;
 
-// The difference `x - y` whose borrow comparison `i` of `b` tests (`x < y` unsigned, and whether `i` is
-// its negation, `x >= y`), at most BORROW_REACH instructions before it in its block, which starts at
-// instruction `start` (LLVM's `usub.with.overflow` of a subtraction and its comparison); VNONE else.
 const fn borrow_of(b: &Body, start: u32, i: u32) (Value, bool) {
     let t = b.insts[i as usize];
     let (x, y, negated) = if t.aux == C_ULT {
@@ -45857,7 +42623,6 @@ const fn signed_flag_of(b: &Body, t: Inst) (Value, bool, bool) {
     }
     let p = b.insts[mi.a as usize];
     let q = b.insts[mi.b as usize];
-    // Each common operand `c` of the two `xor`s, with their other operands `po` and `qo`.
     for e in 0..4 {
         let (c, po) = if e < 2 {
             (p.a, p.b)
@@ -45872,7 +42637,6 @@ const fn signed_flag_of(b: &Body, t: Inst) (Value, bool, bool) {
         if c != qc {
             continue;
         }
-        // `s` the common operand, `s = po + qo`; or `x` the common one, `s = x - y` the other.
         let mut s = VNONE;
         if is_op(b, c, O_ADD) && (b.insts[c as usize].a == po && b.insts[c as usize].b == qo || b.insts[c as usize].a == qo && b.insts[c as usize].b == po) {
             s = c;
@@ -45888,13 +42652,8 @@ const fn signed_flag_of(b: &Body, t: Inst) (Value, bool, bool) {
     return none;
 }
 
-// `bit_sources` follows at most BIT_DEPTH operations.
 const BIT_DEPTH: u32 = 12;
 
-// The value whose bits integer value `v` of `b` (of `bits` bits) moves, and per bit of `v` the bit of that
-// value it holds (`src`, 0xFF: 0): through `or`s of values of disjoint bits, `and`s with constants, shifts
-// by constants and byte swaps of one type, `depth` operations deep; else `v` itself. VNONE when the two
-// sides of an `or` move different values or overlap.
 fn bit_sources(b: &Body, v: Value, bits: u32, depth: u32, src: &mut [u8; 64]) Value {
     let t = if v == VNONE || (v & (VPARAM | VFLAG)) != 0 {
         Inst { op: O_ICONST, ty: T_NONE, aux: 0, a: VNONE, b: VNONE, c: VNONE }
@@ -45956,7 +42715,6 @@ fn bit_sources(b: &Body, v: Value, bits: u32, depth: u32, src: &mut [u8; 64]) Va
                 0xFF
             }
         } else {
-            // A byte swap: bit `j` comes from byte `bits / 8 - 1 - j / 8`, the same bit of that byte.
             x[((bits / 8 - 1 - j / 8) * 8 + j % 8) as usize]
         };
         src[j as usize] = s;
@@ -45964,7 +42722,6 @@ fn bit_sources(b: &Body, v: Value, bits: u32, depth: u32, src: &mut [u8; 64]) Va
     return base;
 }
 
-// Whether value `v` of `b` is a shift, a mask or a byte swap: what each side of a bit reversal's `or` is.
 const fn moves_bits(b: &Body, v: Value) bool {
     if v == VNONE || (v & (VPARAM | VFLAG)) != 0 {
         return false;
@@ -45973,9 +42730,6 @@ const fn moves_bits(b: &Body, v: Value) bool {
     return op == O_SHL || op == O_LSHR || op == O_AND || op == O_BSWAP;
 }
 
-// `or` `i` of `b` whose bits are those of one value in reverse order (`bit_sources`; `u32::reverse_bits`'s
-// swaps of halves, nibbles, pairs and bits): in place, that value's `bitrev` (`Package.bitrev`). Whether it
-// did.
 fn bit_reverse(pk: &Package, b: &mut Body, i: u32) bool {
     let t = b.insts[i as usize];
     if !is_int(t.ty) || t.ty == T_PTR || t.ty == T_I128 || !moves_bits(b, t.a) || !moves_bits(b, t.b) {
@@ -45996,7 +42750,6 @@ fn bit_reverse(pk: &Package, b: &mut Body, i: u32) bool {
     return true;
 }
 
-// The plain operation whose value checked operation `t` (`addo`, `subo`, `mulo`) gives; else `t`.
 const fn as_plain(t: Inst) Inst {
     let op = if t.op == O_ADDO {
         O_ADD
@@ -46010,7 +42763,6 @@ const fn as_plain(t: Inst) Inst {
     return Inst { op: op, ty: t.ty, aux: 0, a: t.a, b: t.b, c: VNONE };
 }
 
-// Whether pure instructions `t` and `u` of `b` compute one value: equal, or wide constants of equal words.
 const fn same_value(b: &Body, t: Inst, u: Inst) bool {
     if t.op == O_PTRADD && u.op == O_PTRADD {
         return same(
@@ -46045,8 +42797,6 @@ const fn same_value(b: &Body, t: Inst, u: Inst) bool {
     return true;
 }
 
-// The `Opt.rel` key of `x <u y`.
-// The key of `x` and `y` in `Opt.eqs`, either order.
 const fn eq_key(x: Value, y: Value) u64 {
     return if x < y {
         rel_key(x, y)
@@ -46059,15 +42809,10 @@ const fn rel_key(x: Value, y: Value) u64 {
     return y as u64 << 32 | x as u64;
 }
 
-// `sel_cmp`'s answers besides a constant 0 or 1: a value, or none.
 const SC_VALUE: u8 = 2;
 const SC_NONE: u8 = 3;
-// `sel_cmp` follows selects SEL_CMP_DEPTH deep.
 const SEL_CMP_DEPTH: u32 = 3;
 
-// Comparison `t` of a tree of selects of constants (operand `a` when `left`, else `b`) with a constant,
-// at most `depth` selects deep: `(0 or 1, _)` when it is that constant, `(SC_VALUE, c)` when it is the
-// comparison `c` a select tests, else `(SC_NONE, _)`.
 fn sel_cmp(b: &Body, t: Inst, ptr: u32, left: bool, depth: u32) (u8, Value) {
     let v = ast::pick(left, t.a, t.b);
     let ty = b.type_of(t.a);
@@ -46088,7 +42833,6 @@ fn sel_cmp(b: &Body, t: Inst, ptr: u32, left: bool, depth: u32) (u8, Value) {
     if depth == 0 || (v & (VPARAM | VFLAG)) != 0 {
         return (SC_NONE, VNONE);
     }
-    // A comparison widened (`simplify`'s form of a select of 1 or 0): as that select.
     let z = b.insts[v as usize];
     if z.op == O_ZEXT && (z.a & (VPARAM | VFLAG)) == 0 && b.insts[z.a as usize].op == O_ICMP {
         let o = if left {
@@ -46130,7 +42874,6 @@ fn sel_cmp(b: &Body, t: Inst, ptr: u32, left: bool, depth: u32) (u8, Value) {
     if x <= 1 && x == y {
         return (x, VNONE);
     }
-    // The select's condition is the result when it is a comparison (0 or 1) and picks 1 over 0.
     let c = sel.a;
     if x == 1 && y == 0 && (c & (VPARAM | VFLAG)) == 0 && b.insts[c as usize].op == O_ICMP {
         return (SC_VALUE, c);
@@ -46138,14 +42881,11 @@ fn sel_cmp(b: &Body, t: Inst, ptr: u32, left: bool, depth: u32) (u8, Value) {
     return (SC_NONE, VNONE);
 }
 
-// `smagic`'s result.
 struct Smagic {
     m: u64,
     s: u32,
 }
 
-// The multiplier and shift of signed division by `d` at `bits` bits (Warren, Hacker's Delight, 10-1:
-// `magic`), `d` at least 3 and no power of two: the multiplier `bits` wide, the smallest shift.
 const fn smagic(d: u64, bits: u32) Smagic
     panics if !(d >= 3 && (d & d - 1) != 0 && bits >= 3 && bits <= 64 && d < 1u64 << (bits - 1) as u64)
     ensures |r| !(d >= 3 && (d & d - 1) != 0 && bits >= 3 && bits <= 64 && d < 1u64 << (bits - 1) as u64) || r.s < bits && r.m as int == arith::pow2(
@@ -46210,18 +42950,12 @@ const fn smagic_p(d: u64, bits: u32) u32
     return p;
 }
 
-// `magic`'s result.
 struct Magic {
     m: u64,
     s: u32,
     add: bool,
 }
 
-// The multiplier and shift that divide a `bits`-bit unsigned value by `d` (neither 0 nor a power of two)
-// with a high product (Granlund and Montgomery 1994; Warren, Hacker's Delight, 10-8): `(m, s, false)` for
-// `mulhu(n, m) >> s`, with the least `s` whose `m = ceil(2^(bits + s) / d)` fits in `bits` bits and errs
-// by at most `2^s` (`m * d - 2^(bits + s) <= 2^s`, exact for every `n`); else `(m, l - 1, true)` for
-// `((n - h) / 2 + h) >> (l - 1)`, `h = mulhu(n, m)`, `m = 2^bits * (2^l - d) / d + 1`, `l = ceil(log2 d)`.
 const fn magic(d: u64, bits: u32) Magic
     panics if !(d >= 3 && (d & d - 1) != 0 && bits >= 2 && bits <= 64 && (bits == 64 || d < 1u64 << bits as u64))
     ensures |r| !(d >= 3 && (d & d - 1) != 0 && bits >= 2 && bits <= 64 && (bits == 64 || d < 1u64 << bits as u64)) || r.add || r.s < 64 && r.m as u128 < 1u128 << bits as usize
@@ -46253,7 +42987,6 @@ const fn magic(d: u64, bits: u32) Magic
     return magic_add(d, bits);
 }
 
-// `magic`'s form with `add`, `l = ceil(log2 d)`.
 const fn magic_add(d: u64, bits: u32) Magic
     panics if !(d >= 3 && (d & d - 1) != 0 && bits >= 2 && bits <= 64 && (bits == 64 || d < 1u64 << bits as u64))
     ensures |r| !(d >= 3 && (d & d - 1) != 0 && bits >= 2 && bits <= 64 && (bits == 64 || d < 1u64 << bits as u64)) || r.add && r.s + 1 == 64 - (d - 1).leading_zeros() as u32 && r.m as int == arith::pow2(
@@ -46271,13 +43004,6 @@ const fn magic_add(d: u64, bits: u32) Magic
     return Magic { m: m as u64, s: l - 1, add: true };
 }
 
-// ---- The divisions by a constant, proved ----
-
-// Over `int`: `magic`'s two forms and `smagic`'s multiplier give the quotient of every dividend of the type;
-// the lemmas restate each function's quantities and tests (`2^p` as `p`, `2^(W-1)` as `h`) and the
-// instructions `divide` and `divide_signed` emit (`mulhu`, `mulhs` and the shifts as floors, `fdiv`).
-
-// `magic`'s `l = 64 - lzcnt(d - 1)`: `2^(l - 1) < d < 2^l` for `d` at least 3 and no power of two.
 lemma l_holds(d: u64)
     requires d >= 3 && (d & d - 1) != 0
     ensures 64 - (d - 1).leading_zeros() as u64 >= 2
@@ -46285,7 +43011,6 @@ lemma l_holds(d: u64)
     ensures (d - 1).leading_zeros() as u64 == 0 || d < 1u64 << 64 - (d - 1).leading_zeros() as u64
 {}
 
-// A shift of 1 is the power of two.
 lemma shl_pow2(k: u32)
     requires k < 64
     ensures (1u64 << k) as int == arith::pow2(k as nat)
@@ -46297,7 +43022,6 @@ lemma shl_pow2(k: u32)
     }
 }
 
-// The core: a multiplier `m` with `m * d = p + e`, `0 <= e`, and `n * e < p` gives `n * m / p == n / d`.
 lemma mul_div(n: int, d: int, m: int, p: int, e: int)
     requires d > 0 && p > 0 && n >= 0 && e >= 0
     requires m * d == p + e && n * e < p
@@ -46305,14 +43029,11 @@ lemma mul_div(n: int, d: int, m: int, p: int, e: int)
 {
     let q = n / d;
     arith::div_mod(n, d);
-    // n * m * d == n * p + n * e
     arith::mul_eq(n, m * d, p + e);
     assert n * (p + e) == n * p + n * e by {};
     assert n * m * d == n * (m * d) by {};
-    // q * p * d <= n * p
     arith::mul_le(q * d, n, p);
     assert q * p * d == q * d * p by {};
-    // n * p + n * e < (q + 1) * d * p
     arith::mul_le(n + 1, (q + 1) * d, p);
     assert (q + 1) * p * d == (q + 1) * d * p by {};
     let x = n * m;
@@ -46325,7 +43046,6 @@ lemma mul_div(n: int, d: int, m: int, p: int, e: int)
     arith::mod_unique(x, q, x - q * p, p);
 }
 
-// `magic`'s multiplier `ceil(p / d)`: at most `d - 1` past `p / d`.
 lemma ceil_holds(p: int, d: int)
     requires p >= 0 && d > 0
     ensures (p + d - 1) / d * d >= p && (p + d - 1) / d * d - p < d
@@ -46333,8 +43053,6 @@ lemma ceil_holds(p: int, d: int)
     arith::div_mod(p + d - 1, d);
 }
 
-// `magic` without `add`: `m * d - 2^(bits + s)` in [0, 2^s] makes `mulhu(n, m) >> s` the quotient of
-// every `bits`-bit `n`.
 lemma magic_holds(n: int, d: int, m: int, bits: nat, s: nat)
     requires d > 0 && n >= 0 && n < arith::pow2(bits)
     requires m * d >= arith::pow2(bits + s) && m * d - arith::pow2(bits + s) <= arith::pow2(s)
@@ -46349,7 +43067,6 @@ lemma magic_holds(n: int, d: int, m: int, bits: nat, s: nat)
     mul_div(n, d, m, arith::pow2(bits + s), e);
 }
 
-// A quotient of a quotient: `x / a / b == x / (a * b)`.
 lemma div_div(x: int, a: int, b: int)
     requires x >= 0 && a > 0 && b > 0
     ensures x / a / b == x / (a * b)
@@ -46360,7 +43077,6 @@ lemma div_div(x: int, a: int, b: int)
     let q2 = q1 / b;
     let r2 = q1 % b;
     arith::div_mod(q1, b);
-    // x == q2 * (a * b) + (r2 * a + r1)
     arith::mul_eq(a, q1, q2 * b + r2);
     assert a * (q2 * b + r2) == q2 * (a * b) + r2 * a by {};
     assert q1 * a == a * q1 by {};
@@ -46370,7 +43086,6 @@ lemma div_div(x: int, a: int, b: int)
     arith::mod_unique(x, q2, r2 * a + r1, a * b);
 }
 
-// A sum with a multiple of `m`: its quotient by `m` gains the multiple's.
 lemma div_add(x: int, k: int, m: int)
     requires x >= 0 && k >= 0 && m > 0
     ensures (x + k * m) / m == x / m + k
@@ -46379,9 +43094,6 @@ lemma div_add(x: int, k: int, m: int)
     arith::mod_unique(x + k * m, x / m + k, x % m, m);
 }
 
-// `magic` with `add`, `l = ceil(log2 d)` (`2^(l - 1) < d < 2^l`): its multiplier `m = 2^bits * (2^l -
-// d) / d + 1` fits `bits` bits, and `m + 2^bits` is `2^(bits + l) / d + 1`, which errs by `d - 2^(bits +
-// l) % d`, in [1, 2^l].
 lemma magic_add_mult(d: int, m: int, bits: nat, l: nat)
     requires l >= 1 && arith::pow2(l - 1) < d && d < arith::pow2(l) && d < arith::pow2(bits)
     requires m == arith::pow2(bits) * (arith::pow2(l) - d) / d + 1
@@ -46396,7 +43108,6 @@ lemma magic_add_mult(d: int, m: int, bits: nat, l: nat)
     assert a == p - t * d by {};
     arith::div_mod(a, d);
     arith::mod_unique(p, a / d + t, a % d, d);
-    // a < (t - 1) * d: 2 * t * d >= t * 2^l + 2 * t > t * 2^l + d.
     assert arith::pow2(l) == 2 * arith::pow2(l - 1) by {};
     arith::mul_le(arith::pow2(l) + 2, 2 * d, t);
     if a / d >= t - 1 {
@@ -46404,7 +43115,6 @@ lemma magic_add_mult(d: int, m: int, bits: nat, l: nat)
     }
 }
 
-// A product by `m` below `t`, divided by `t`: at most the other factor.
 lemma mulhi_le(n: int, m: int, t: int)
     requires n >= 0 && m >= 0 && m < t
     ensures n * m / t <= n
@@ -46416,7 +43126,6 @@ lemma mulhi_le(n: int, m: int, t: int)
     }
 }
 
-// Half the gap to `n` above `h`: `(n - h) / 2 + h == (n + h) / 2`.
 lemma half_gap(n: int, h: int)
     requires 0 <= h && h <= n
     ensures (n - h) / 2 + h == (n + h) / 2
@@ -46424,8 +43133,6 @@ lemma half_gap(n: int, h: int)
     div_add(n - h, h, 2);
 }
 
-// `mulhu_quotient` with `add` for `t = 2^bits`, `u = 2^(l - 1)`: `h = mulhu(n, m)`, `((n - h) / 2 + h) >> (l
-// - 1)` is `n * (m + t) / (t * 2 * u)`, without wrapping: `h <= n`.
 lemma add_steps(n: int, m: int, t: int, u: int)
     requires n >= 0 && m >= 0 && m < t && u > 0
     ensures n * m / t <= n
@@ -46455,7 +43162,6 @@ lemma magic_add_steps(n: int, m: int, bits: nat, l: nat)
     assert arith::pow2(bits) * 2 * arith::pow2(l - 1) == arith::pow2(bits + l) by {};
 }
 
-// `magic` with `add`: the steps give the quotient of every `bits`-bit `n`.
 lemma magic_add_holds(n: int, d: int, m: int, bits: nat, l: nat)
     requires l >= 1 && arith::pow2(l - 1) < d && d < arith::pow2(l) && d < arith::pow2(bits)
     requires m == arith::pow2(bits) * (arith::pow2(l) - d) / d + 1
@@ -46468,7 +43174,6 @@ lemma magic_add_holds(n: int, d: int, m: int, bits: nat, l: nat)
     magic_holds(n, d, m + arith::pow2(bits), bits, l);
 }
 
-// A shift of a 128-bit 1 is the power of two.
 lemma shl128_pow2(k: usize)
     requires k < 128
     ensures (1u128 << k) as int == arith::pow2(k as nat)
@@ -46486,7 +43191,6 @@ lemma shl128_pow2(k: usize)
     }
 }
 
-// A 128-bit product of `2^bits` by `g` is the integers' product, proved apart from its callers' facts.
 lemma pow2_mul(bits: u32, g: u128)
     requires bits <= 64 && g <= 1u128 << 63usize
     ensures (1u128 << bits as usize) * g <= 1u128 << 127usize
@@ -46495,15 +43199,12 @@ lemma pow2_mul(bits: u32, g: u128)
     shl128_pow2(bits as usize);
 }
 
-// A quotient by `d` of a 128-bit `x` of at most 2^127, plus 1: the integers' one, and its word below 2^64.
 lemma quot_one(x: u128, d: u64)
     requires x <= 1u128 << 127usize && d >= 1
     ensures x / d <= 1u128 << 127usize && (x / d + 1) as int == x as int / d as int + 1
     ensures !(x / d + 1 < 1u128 << 64usize) || ((x / d + 1) as u64) as int == (x / d + 1) as int
 {}
 
-// `magic`'s `add` multiplier in 128 bits, `2^bits * g / d + 1` for `g = 2^l - d`: its bounds, the integers'
-// quotient, and its word when it is below 2^64.
 lemma add_m(bits: u32, g: u128, d: u64, l: usize)
     requires bits <= 64 && g <= 1u128 << 63usize && d >= 1 && g as int == arith::pow2(l as nat) - d as int
     ensures (1u128 << bits as usize) * g <= 1u128 << 127usize && (1u128 << bits as usize) * g / d <= 1u128 << 127usize
@@ -46516,7 +43217,6 @@ lemma add_m(bits: u32, g: u128, d: u64, l: usize)
     quot_one((1u128 << bits as usize) * g, d);
 }
 
-// A product of a factor of at most 2^64 by one of at most 2^63.
 lemma prod_bound(a: int, b: int)
     ensures !(0 <= a && a <= 18446744073709551616 && 0 <= b && b <= 9223372036854775808) || a * b <= 170141183460469231731687303715884105728
 {
@@ -46527,7 +43227,6 @@ lemma prod_bound(a: int, b: int)
     }
 }
 
-// A product of two factors below 2^64.
 lemma prod_below(a: int, b: int)
     ensures !(0 <= a && a < 18446744073709551616 && 0 <= b && b < 18446744073709551616) || a * b < 340282366920938463463374607431768211456
 {
@@ -46538,13 +43237,10 @@ lemma prod_below(a: int, b: int)
     }
 }
 
-// A 128-bit value below `2^bits`, at most 2^64, is its word's value: proved apart from how a caller made it
-// (`magic`'s divisions).
 lemma word_of(m: u128, bits: u32)
     ensures !(bits <= 64 && m < 1u128 << bits as usize) || (m as u64) as u128 == m
 {}
 
-// A product of a 128-bit value below 2^64 by a word: the product of their integers.
 lemma prod_value(m: u128, d: u64)
     ensures !(m < 1u128 << 64usize) || (m * d) as int == (m as u64) as int * d as int
 {
@@ -46557,7 +43253,6 @@ lemma prod_value(m: u128, d: u64)
     }
 }
 
-// `magic`'s facts where its arguments are ones it takes.
 lemma magic_args(d: u64, bits: u32)
     ensures !(d >= 3 && (d & d - 1) != 0 && bits >= 2 && bits <= 64 && (bits == 64 || d < 1u64 << bits as u64)) || 64 - (d - 1).leading_zeros() as u64 >= 2 && 1u64 << 63 - (d - 1).leading_zeros() as u64 < d && ((d - 1).leading_zeros() as u64 == 0 || d < 1u64 << 64 - (d - 1).leading_zeros() as u64)
 {
@@ -46566,7 +43261,6 @@ lemma magic_args(d: u64, bits: u32)
     }
 }
 
-// `magic`'s `add` form: `2^l` above `d` and below `2d`, `2^bits` at most 2^64.
 lemma add_bits(d: u64, bits: u32)
     requires d >= 3 && (d & d - 1) != 0 && bits >= 2 && bits <= 64 && (bits == 64 || d < 1u64 << bits as u64)
     ensures 1u128 << 64 - (d - 1).leading_zeros() > d && (1u128 << 64 - (d - 1).leading_zeros()) - d <= 1u128 << 63usize
@@ -46575,7 +43269,6 @@ lemma add_bits(d: u64, bits: u32)
     l_holds(d);
 }
 
-// Its multiplier, below 2^bits.
 lemma add_value(d: u64, bits: u32)
     requires d >= 3 && (d & d - 1) != 0 && bits >= 2 && bits <= 64 && (bits == 64 || d < 1u64 << bits as u64)
     ensures (1u128 << bits as usize) as int * ((1u128 << 64 - (d - 1).leading_zeros()) - d) as int <= 170141183460469231731687303715884105728
@@ -46599,7 +43292,6 @@ lemma add_value(d: u64, bits: u32)
     shl128_pow2(l - 1);
     assert (1u128 << l - 1) as int < d as int by {};
     add_m(bits, g, d, l);
-    // The clauses' quotient, computed once: its overflow checks cover theirs.
     let _m = t * g / d + 1;
     magic_add_mult(
         d as int,
@@ -46609,7 +43301,6 @@ lemma add_value(d: u64, bits: u32)
     );
 }
 
-// The implication form `magic` calls.
 lemma magic_add_facts(d: u64, bits: u32)
     ensures !(d >= 3 && (d & d - 1) != 0 && bits >= 2 && bits <= 64 && (bits == 64 || d < 1u64 << bits as u64)) || 1u128 << 64 - (d - 1).leading_zeros() > d && (1u128 << bits as usize) as int * ((1u128 << 64 - (d - 1).leading_zeros()) - d) as int <= 170141183460469231731687303715884105728
     ensures !(d >= 3 && (d & d - 1) != 0 && bits >= 2 && bits <= 64 && (bits == 64 || d < 1u64 << bits as u64)) || (1u128 << bits as usize) * ((1u128 << 64 - (d - 1).leading_zeros()) - d) / d + 1 < 1u128 << bits as usize
@@ -46627,7 +43318,6 @@ lemma magic_add_facts(d: u64, bits: u32)
     }
 }
 
-// `magic`'s `l`: `2^(l - 1) < d < 2^l`, as 128-bit shifts.
 lemma l_bounds(d: u64)
     requires d >= 3 && (d & d - 1) != 0
     ensures (1u128 << 63 - (d - 1).leading_zeros()) as int < d as int
@@ -46643,7 +43333,6 @@ lemma l_bounds(d: u64)
     }
 }
 
-// `magic`'s result divides every `bits`-bit `n` by `d`: `mulhu(n, m) >> s` (`magic_holds`) ...
 lemma magic_divides(d: u64, bits: u32, n: int)
     requires d >= 3 && (d & d - 1) != 0 && bits >= 2 && bits <= 64 && (bits == 64 || d < 1u64 << bits as u64)
     requires n >= 0 && n < arith::pow2(bits as nat) && !magic(d, bits).add
@@ -46655,8 +43344,6 @@ lemma magic_divides(d: u64, bits: u32, n: int)
     magic_holds(n, d as int, r.m as int, bits as nat, r.s as nat);
 }
 
-// ... or with `add` `((n - h) / 2 + h) >> s` for `h = mulhu(n, m)` (`magic_add_holds`), over `magic_add`'s
-// multiplier `m` and shift `s`.
 lemma add_divides(d: u64, bits: u32, n: int, m: u64, s: u32)
     requires d >= 3 && (d & d - 1) != 0 && bits >= 2 && bits <= 64 && (bits == 64 || d < 1u64 << bits as u64)
     requires n >= 0 && n < arith::pow2(bits as nat)
@@ -46685,7 +43372,6 @@ lemma magic_add_divides(d: u64, bits: u32, n: int)
     add_divides(d, bits, n, magic(d, bits).m, magic(d, bits).s);
 }
 
-// `smagic`'s multiplier `M = 2^p / d + 1` (`q2 + 1`) errs by `e = M * d - 2^p`, in [1, d].
 lemma smagic_err(p: int, d: int)
     requires p >= 0 && d > 0
     ensures (p / d + 1) * d - p >= 1 && (p / d + 1) * d - p <= d
@@ -46693,8 +43379,6 @@ lemma smagic_err(p: int, d: int)
     arith::div_mod(p, d);
 }
 
-// The positive dividends: `nc = 2^(W-1) - 1 - 2^(W-1) % d` (`anc`) and `nc * e < 2^p` make `n * M / 2^p`
-// the quotient of every `n` in [0, 2^(W-1)).
 lemma smagic_pos(n: int, d: int, m: int, p: int, e: int, h: int)
     requires d >= 3 && h > d && h % d != 0 && p > 0 && n >= 0 && n < h
     requires m * d == p + e && e >= 1 && e <= d
@@ -46705,18 +43389,15 @@ lemma smagic_pos(n: int, d: int, m: int, p: int, e: int, h: int)
     let nc = h - 1 - h % d;
     arith::div_mod(h, d);
     arith::div_mod(n, d);
-    // nc is the largest value below h of remainder d - 1; above it, n * e < 2 * p.
     arith::mod_unique(nc, h / d - 1, d - 1, d);
     if n <= nc {
         arith::mul_le(n, nc, e);
         arith::mul_le(n % d + 1, d, p);
     } else {
-        // n in (nc, h): n % d is n - nc - 1 <= h % d - 1 <= d - 2, and n <= 2 * nc.
         arith::mod_unique(n, h / d, n - nc - 1, d);
         arith::mul_le(n, 2 * nc, e);
         arith::mul_le(n % d + 2, d, p);
     }
-    // n * m * d == n * p + n * e
     arith::mul_eq(n, m * d, p + e);
     assert n * (p + e) == n * p + n * e by {};
     assert n * m * d == n * (m * d) by {};
@@ -46737,7 +43418,6 @@ lemma smagic_pos(n: int, d: int, m: int, p: int, e: int, h: int)
     arith::mod_unique(x, q, x - q * p, p);
 }
 
-// A ceiling: `x` in (q * p, (q + 1) * p] has `(x + p - 1) / p == q + 1`.
 lemma ceil_div(x: int, q: int, p: int)
     requires p > 0 && q >= 0 && q * p < x && x <= (q + 1) * p
     ensures (x + p - 1) / p == q + 1
@@ -46745,9 +43425,6 @@ lemma ceil_div(x: int, q: int, p: int)
     arith::mod_unique(x + p - 1, q + 1, x - 1 - q * p, p);
 }
 
-// The negative dividends `-k`, `k` in [1, 2^(W-1)]: `ceil(k * M / 2^p)` is `k / d + 1`, so the floor of
-// `-k * M / 2^p` (`mulhs`, then `>> s`) plus 1 (`n >>u (W - 1)`) is `-(k / d)`, the truncated quotient.
-// `2^p` is a multiple `c * 2^(W-1)` of `h = 2^(W-1)`.
 lemma smagic_neg(k: int, d: int, m: int, p: int, e: int, h: int, c: int)
     requires d >= 3 && h > d && h % d != 0 && c >= 1 && p == c * h && k >= 1 && k <= h
     requires m == p / d + 1 && m * d == p + e && e >= 1 && e <= d
@@ -46756,7 +43433,6 @@ lemma smagic_neg(k: int, d: int, m: int, p: int, e: int, h: int, c: int)
 {
     let q = k / d;
     arith::div_mod(k, d);
-    // x * d == k * p + k * e
     arith::mul_eq(k, m * d, p + e);
     assert k * (p + e) == k * p + k * e by {};
     assert k * m * d == k * (m * d) by {};
@@ -46775,7 +43451,6 @@ lemma smagic_neg(k: int, d: int, m: int, p: int, e: int, h: int, c: int)
             arith::mul_lt((q + 1) * p, x, d);
         }
     } else {
-        // h * M <= h * (q + 1) * c: (q + 1) * c * d > c * h = p, so (q + 1) * c > p / d.
         arith::div_mod(p, d);
         arith::mul_lt(h, (q + 1) * d, c);
         assert h * c == p && (q + 1) * d * c == (q + 1) * c * d by {};
@@ -46788,8 +43463,6 @@ lemma smagic_neg(k: int, d: int, m: int, p: int, e: int, h: int, c: int)
     ceil_div(x, q, p);
 }
 
-// `smagic`'s loop test: with `q1 = 2^p / anc` and `r1 = 2^p % anc`, `q1 > delta || q1 == delta && r1 != 0`
-// is `2^p > anc * delta`.
 lemma smagic_test(p: int, a: int, e: int)
     requires p >= 0 && a > 0 && e >= 0
     ensures (p / a > e || p / a == e && p % a != 0) == p > a * e
@@ -46804,8 +43477,6 @@ lemma smagic_test(p: int, a: int, e: int)
     assert a * e == e * a by {};
 }
 
-// `smagic`'s loop ends: at `2^p >= h * h` (`p = 2W - 2`, in its `W` rounds) `2^p > anc * e`, as `anc < h`
-// and `e <= d < h`.
 lemma smagic_ends(p: int, d: int, e: int, h: int)
     requires d >= 3 && h > d && e >= 1 && e <= d && p >= h * h
     ensures p > (h - 1 - h % d) * e
@@ -46816,8 +43487,6 @@ lemma smagic_ends(p: int, d: int, e: int, h: int)
     assert h * e == e * h by {};
 }
 
-// `smagic`'s multiplier fits `W` bits (`2h`): at the least `p` past `W`, the one before fails
-// (`2^(p-1) <= anc * e'`, `e' <= d`), so `2^p / d <= 2 * anc < 2h - 1`; at `p = W`, `2h / d < 2h - 1`.
 lemma smagic_fits(p: int, d: int, e1: int, h: int)
     requires d >= 3 && h > d && h % d != 0 && e1 >= 1 && e1 <= d && p >= 2 * h
     requires p == 2 * h || p % 2 == 0 && p / 2 <= (h - 1 - h % d) * e1
@@ -46837,8 +43506,6 @@ lemma smagic_fits(p: int, d: int, e1: int, h: int)
     }
 }
 
-// The floor of `x / t` (`t > 0`; 0 for another `t`), what an arithmetic shift right and `mulhs` give; `/`
-// truncates.
 spec fn fdiv(x: int, t: int) int {
     return if t <= 0 {
         0
@@ -46849,7 +43516,6 @@ spec fn fdiv(x: int, t: int) int {
     };
 }
 
-// The floor is the `q` with `q * t <= x < (q + 1) * t`.
 lemma fdiv_unique(x: int, q: int, t: int)
     requires t > 0 && q * t <= x && x < (q + 1) * t
     ensures fdiv(x, t) == q
@@ -46863,13 +43529,11 @@ lemma fdiv_unique(x: int, q: int, t: int)
         if q >= 0 {
             arith::mul_nonneg(q, t);
         }
-        // -x + t - 1 == (-q) * t + (q * t + t - 1 - x)
         assert -x + t - 1 == -q * t + (q * t + t - 1 - x) by {};
         arith::mod_unique(-x + t - 1, -q, q * t + t - 1 - x, t);
     }
 }
 
-// The floor's bounds.
 lemma fdiv_bounds(x: int, t: int)
     requires t > 0
     ensures fdiv(x, t) * t <= x && x < (fdiv(x, t) + 1) * t
@@ -46881,8 +43545,6 @@ lemma fdiv_bounds(x: int, t: int)
     }
 }
 
-// `mulhs` by `M - 2^W` plus `n` (`M` at least `2^(W-1)`, negative at `W` bits): the floor of `n * M /
-// 2^W`.
 lemma fdiv_add(z: int, n: int, t: int)
     requires t > 0
     ensures fdiv(z + n * t, t) == fdiv(z, t) + n
@@ -46893,7 +43555,6 @@ lemma fdiv_add(z: int, n: int, t: int)
     fdiv_unique(z + n * t, fdiv(z, t) + n, t);
 }
 
-// An arithmetic shift of the high product: the floor of a floor is the floor by the product.
 lemma fdiv_fdiv(x: int, a: int, b: int)
     requires a > 0 && b > 0
     ensures fdiv(fdiv(x, a), b) == fdiv(x, a * b)
@@ -46908,7 +43569,6 @@ lemma fdiv_fdiv(x: int, a: int, b: int)
     fdiv_unique(x, q2, a * b);
 }
 
-// `smagic_holds` for a negative `n`.
 lemma smagic_neg_holds(n: int, d: int, m: int, p: int, h: int, c: int)
     requires d >= 3 && h > d && h % d != 0 && c >= 1 && p == c * h && n >= -h && n < 0
     requires m == p / d + 1 && m * d - p >= 1 && m * d - p <= d && (h - 1 - h % d) * (m * d - p) < p
@@ -46920,8 +43580,6 @@ lemma smagic_neg_holds(n: int, d: int, m: int, p: int, h: int, c: int)
     assert n / d == -(-n / d) by {};
 }
 
-// `divide_signed`: the floor of `n * M / 2^p` plus 1 for a negative `n` (`n >>u (W - 1)`) is the
-// truncated quotient `n / d`, for `n` in [-2^(W-1), 2^(W-1)).
 lemma smagic_holds(n: int, d: int, m: int, p: int, h: int, c: int)
     requires d >= 3 && h > d && h % d != 0 && c >= 2 && p == c * h && n >= -h && n < h
     requires m == p / d + 1 && (h - 1 - h % d) * (m * d - p) < p
@@ -46940,7 +43598,6 @@ lemma smagic_holds(n: int, d: int, m: int, p: int, h: int, c: int)
     }
 }
 
-// `shl128_pow2` where the count is below 128.
 lemma shl_if(p: u32)
     ensures !(p < 128) || (1u128 << p as usize) as int == arith::pow2(p as nat)
 {
@@ -46949,7 +43606,6 @@ lemma shl_if(p: u32)
     }
 }
 
-// `smagic`'s arguments as integers: `h = 2^(bits - 1)` above `d`, at most 2^63; `2^bits` at most 2^64.
 lemma smagic_args(d: u64, bits: u32)
     ensures !(d >= 3 && (d & d - 1) != 0 && bits >= 3 && bits <= 64 && d < 1u64 << (bits - 1) as u64) || arith::pow2(
         (bits - 1) as nat,
@@ -46966,7 +43622,6 @@ lemma smagic_args(d: u64, bits: u32)
     }
 }
 
-// An odd divisor of a power of two is 1.
 lemma odd_divisor(o: int, k: nat, q: int)
     requires o >= 1 && o % 2 == 1 && q >= 0 && arith::pow2(k) == o * q
     ensures o == 1
@@ -46990,8 +43645,6 @@ lemma odd_divisor(o: int, k: nat, q: int)
     }
 }
 
-// A power of two is no multiple of a `d` that is no power of two: an odd `d` above 1 divides none
-// (`odd_divisor`); an even one does where its half does.
 lemma pow2_not_multiple(d: u64, k: nat)
     requires d >= 3 && (d & d - 1) != 0
     ensures arith::pow2(k) % d as int != 0
@@ -47021,8 +43674,6 @@ lemma pow2_not_multiple(d: u64, k: nat)
     }
 }
 
-// The exit's arithmetic: at `x = 2^p`, the first `p` from `bits` (`x == 2h`) or one whose test failed at
-// `p - 1` (error `e1`), whose test holds: the multiplier fits and has the error bound (`a` is `anc`).
 lemma exit_core(d: int, h: int, a: int, x: int, e1: int)
     requires d >= 3 && h > d && h % d != 0 && x >= 2 * h && x % 2 == 0 && e1 >= 1 && e1 <= d
     requires a == h - 1 - h % d
@@ -47036,7 +43687,6 @@ lemma exit_core(d: int, h: int, a: int, x: int, e1: int)
     arith::mul_eq(a, (x / d + 1) * d - x, d - x % d);
 }
 
-// `smagic`'s `anc = 2^(bits - 1) - 1 - 2^(bits - 1) % d` and its test at `p`: `2^p > anc * (d - 2^p % d)`.
 spec fn s_anc(d: u64, bits: u32) int
     requires bits >= 1 && d != 0
 {
@@ -47049,12 +43699,10 @@ spec fn s_test(d: u64, bits: u32, p: u32) bool
     return arith::pow2(p as nat) > s_anc(d, bits) * (d as int - arith::pow2(p as nat) % d as int);
 }
 
-// A 128-bit quotient and remainder are the integers'.
 lemma divmod_value(t: u128, a: u128)
     ensures !(a > 0) || (t / a) as int == t as int / a as int && (t % a) as int == t as int % a as int
 {}
 
-// The test on integers `x = 2^p`, `a = anc` and `e = d - 2^p % d` in its quotient form is `s_test`.
 lemma test_int(d: u64, bits: u32, p: u32, x: int, a: int, e: int)
     requires bits >= 1 && d != 0 && x >= 0 && a > 0 && e >= 0
     requires x == arith::pow2(p as nat) && a == s_anc(d, bits) && e == d as int - arith::pow2(p as nat) % d as int
@@ -47064,7 +43712,6 @@ lemma test_int(d: u64, bits: u32, p: u32, x: int, a: int, e: int)
     arith::mul_eq(a, e, d as int - arith::pow2(p as nat) % d as int);
 }
 
-// The loop's test on the 128-bit values is `s_test`: `h = 2^(bits - 1)` and `t = 2^p`.
 lemma test_link(d: u64, bits: u32, p: u32, h: u128, t: u128)
     ensures !(d >= 3 && (d & d - 1) != 0 && bits >= 3 && bits <= 64 && d < 1u64 << (bits - 1) as u64 && p < 127 && h as int == arith::pow2(
         (bits - 1) as nat,
@@ -47088,8 +43735,6 @@ lemma test_link(d: u64, bits: u32, p: u32, h: u128, t: u128)
     }
 }
 
-// The exit at `p`, the least from `bits` whose test holds (`p == bits` or the test failed at `p - 1`): the
-// multiplier fits `bits` bits and has the error bound.
 lemma smagic_exit(d: u64, bits: u32, p: u32)
     ensures !(d >= 3 && (d & d - 1) != 0 && bits >= 3 && bits <= 64 && d < 1u64 << (bits - 1) as u64 && p >= bits && p <= 2 * bits - 2 && s_test(
         d,
@@ -47129,7 +43774,6 @@ lemma smagic_exit(d: u64, bits: u32, p: u32)
     }
 }
 
-// The test holds at `p = 2 bits - 2`, where `2^p = h * h` (`smagic_ends`): the loop ends there at the latest.
 lemma smagic_last(d: u64, bits: u32)
     ensures !(d >= 3 && (d & d - 1) != 0 && bits >= 3 && bits <= 64 && d < 1u64 << (bits - 1) as u64) || s_test(
         d,
@@ -47151,7 +43795,6 @@ lemma smagic_last(d: u64, bits: u32)
     }
 }
 
-// `smagic_holds` with `anc` as an atom `a` and the multiplier's error as `smagic`'s contract states it.
 lemma signed_core(n: int, d: int, m: int, p: int, h: int, c: int, a: int)
     requires d >= 3 && h > d && h % d != 0 && c >= 2 && p == c * h && n >= -h && n < h
     requires a == h - 1 - h % d && m == p / d + 1 && a * ((p / d + 1) * d - p) < p
@@ -47165,8 +43808,6 @@ lemma signed_core(n: int, d: int, m: int, p: int, h: int, c: int, a: int)
     smagic_holds(n, d, m, p, h, c);
 }
 
-// `smagic`'s result divides every `bits`-bit signed `n` by `d`: the floor of `n * m / 2^(bits + s)`, plus 1
-// for a negative `n`, is the truncated quotient (`smagic_holds`), over its multiplier `m` and shift `s`.
 lemma signed_divides(d: u64, bits: u32, n: int, m: u64, s: u32)
     requires d >= 3 && (d & d - 1) != 0 && bits >= 3 && bits <= 64 && d < 1u64 << (bits - 1) as u64
     requires n >= -(arith::pow2((bits - 1) as nat) as int) && n < arith::pow2((bits - 1) as nat)
@@ -47204,9 +43845,6 @@ lemma smagic_divides(d: u64, bits: u32, n: int)
     signed_divides(d, bits, n, smagic(d, bits).m, smagic(d, bits).s);
 }
 
-// Whether blocks `x` and `y`, without parameters, of at most TWIN_MAX instructions, compute the same values
-// from the same values and end by the same jump or return: a branch to one or the other jumps to `x` (LLVM
-// SimplifyCFG's merge of identical successors). Only `y` reads its own results, as it jumps or returns.
 const fn twins(b: &Body, x: u32, y: u32) bool {
     let bx = b.blocks[x as usize];
     let by = b.blocks[y as usize];
@@ -47244,8 +43882,6 @@ const fn twins(b: &Body, x: u32, y: u32) bool {
     return true;
 }
 
-// Whether value `v` in block `bx` stands where value `w` in block `by` does (`twins`): one value from
-// outside both blocks, or the results at the same place in each.
 const fn twin_val(bx: Block, by: Block, v: Value, w: Value) bool {
     if v == VNONE || w == VNONE || (v & VPARAM) != 0 || (w & VPARAM) != 0 {
         return v == w;
@@ -47258,8 +43894,6 @@ const fn twin_val(bx: Block, by: Block, v: Value, w: Value) bool {
     return v == w && !(j >= by.start && j < by.start + by.len);
 }
 
-// The value whose piece stored value `v` is, the piece's first byte and its byte count (`combine_stores`):
-// `trunc x` is the low bytes of `x`, `trunc (lshr x, 8j)` the bytes from `j`. VNONE when `v` is neither.
 const fn stored_piece(b: &Body, v: Value, ptr: u32) (Value, u32, u32) {
     if v == VNONE || (v & (VPARAM | VFLAG)) != 0 || b.insts[v as usize].op != O_TRUNC || !is_int(b.insts[v as usize].ty) {
         return (VNONE, 0, 0);
@@ -47277,8 +43911,6 @@ const fn stored_piece(b: &Body, v: Value, ptr: u32) (Value, u32, u32) {
     return (x, 0, n);
 }
 
-// Select `i` of `b` on `x == 0` (or `x != 0`) whose arm for `x != 0` is a count of `x` only it reads: the
-// count is `CNT_NONZERO` (its value for 0 is never taken).
 fn nonzero_arm(b: &mut Body, i: u32) {
     let t = b.insts[i as usize];
     if !is_op(b, t.a, O_ICMP) {
@@ -47299,7 +43931,6 @@ fn nonzero_arm(b: &mut Body, i: u32) {
     b.insts.index_mut(arm as usize).aux = CNT_NONZERO;
 }
 
-// Whether instruction `at` of `b` is the one use of value `v`: no other instruction or edge reads it.
 fn only_use(b: &Body, v: Value, at: u32) bool {
     let mut us = Vector::<Value>::new();
     let mut es = Vector::<u32>::new();
@@ -47327,8 +43958,6 @@ fn only_use(b: &Body, v: Value, at: u32) bool {
     return true;
 }
 
-// Edge `q` (0: the true one, 1: the false one) of branch `i` of `b` as a copy only the branch passes:
-// its index.
 fn own_edge(b: &mut Body, i: u32, q: u32) u32 {
     let t = b.insts[i as usize];
     let e = ast::pick(q == 0, t.b, t.c);
@@ -47345,18 +43974,15 @@ fn own_edge(b: &mut Body, i: u32, q: u32) u32 {
     return n;
 }
 
-// The edge branch `t` takes when its condition is `c`.
 const fn side(t: Inst, c: u64) u32 {
     return ast::pick(c != 0, t.b, t.c);
 }
 
-// The bits of a value of type `ty`.
 @always_inline
 const fn width_mask(ty: u8, ptr: u32) u64 {
     return mask_of(type_bits(ty, ptr));
 }
 
-// The edge branch or switch `t` takes for condition value `c`.
 const fn decided(b: &Body, t: Inst, c: u64) u32 {
     if t.op == O_BR {
         return side(t, c);
@@ -47371,15 +43997,10 @@ const fn decided(b: &Body, t: Inst, c: u64) u32 {
     return b.switch_edge(t, t.aux);
 }
 
-// Whether `c` calls body `j`'s own function.
 const fn self_call(pk: &Package, b: &Body, j: u32, c: Inst) bool {
     return c.op == O_CALL && pk.syms[b.syms[c.a as usize] as usize].def == j && pk.syms[b.syms[c.a as usize] as usize].kind == SK_FUNC;
 }
 
-// The call of body `j`'s own function (in the block from instruction `start`) whose result the instruction
-// before return `ri` combines with another value by an integer add, mul, and, or or xor of the call's
-// type (associative and commutative: accumulator recursion elimination, `Opt::tail_self`), the
-// instructions between them pure, unable to trap and not reading the call's result; else NONE.
 const fn merge_syms_compat(o: Sym, a: Sym, c: usize, s: usize, called_by_own: &Vector<bool>) bool {
     if o.cold != a.cold || o.rare_callee != a.rare_callee || o.hot != a.hot {
         return false;
@@ -47418,9 +44039,6 @@ const fn acc_call(pk: &Package, b: &Body, j: u32, start: u32, ri: u32) u32 {
     return find_acc_self_call(pk, b, j, start, oi, o);
 }
 
-// Like `acc_call`, for an unsigned checked addition (`O_ADDO` with `OV_SIGNED` clear) followed by
-// `br ovf, trap_blk, ok_blk` where `trap_blk` is a 1-instruction `O_PANIC` block and `ok_blk` returns
-// the sum directly. Returns `(call_inst, trap_blk, ok_blk)` or `(NONE, NONE, NONE)`.
 const fn acc_checked_call(pk: &Package, b: &Body, j: u32, k: u32, start: u32, ri: u32) (u32, u32, u32) {
     let oi = ri - 1;
     let o = b.insts[oi as usize];
@@ -47451,8 +44069,6 @@ const fn acc_checked_call(pk: &Package, b: &Body, j: u32, k: u32, start: u32, ri
     return (NONE, NONE, NONE);
 }
 
-// Whether body `b` has no externally observable side effects or distinct panics, so reordering an
-// unsigned `O_ADDO` overflow trap ahead of the tail self-call preserves exact semantics.
 const fn body_pure_for_checked_acc(pk: &Package, b: &Body, j: u32, trap_msg: u32) bool {
     for k in 0..b.blocks.len() {
         let bk = b.blocks[k];
@@ -47478,7 +44094,6 @@ const fn body_pure_for_checked_acc(pk: &Package, b: &Body, j: u32, trap_msg: u32
     return true;
 }
 
-// Map an operand of original entry block `e0` to the peeled entry block `ne` (`Opt::tail_self`).
 const fn remap_e0(v: Value, e0: Block, ne_ps: u32, emap: &Vector<Value>) Value {
     if v == VNONE {
         return VNONE;
@@ -47496,10 +44111,8 @@ const fn remap_e0(v: Value, e0: Block, ne_ps: u32, emap: &Vector<Value>) Value {
     return v;
 }
 
-// `Opt::bytes_of`: a byte that is 0.
 const NOBYTE: u8 = 0xFF;
 
-// Value `v` as a copy of a chain of checks reads it (`clone_chain`): its copy's, when the chain makes it.
 const fn chain_val(lmap: &Vector<Value>, v: Value) Value {
     return if v != VNONE && (v & (VPARAM | VFLAG)) == 0 && v as usize < lmap.len() && lmap[v as usize] != NONE {
         lmap[v as usize]
@@ -47508,16 +44121,10 @@ const fn chain_val(lmap: &Vector<Value>, v: Value) Value {
     };
 }
 
-// The form of a check (`coalesce_checks`, `clone_checks`) whose comparison `code` of `l` and `r` holds
-// where its failure block is entered (pointers `ptr` bytes): the length `n`, and either VNONE and the
-// greatest length that fails (`n <=u c`), or the index's base `x` and its constant `c` (`x + c >=u n`
-// fails; `x` alone is `c` 0); `res` gives the values a sum's operands stand for. `n` VNONE when no such
-// form.
 const fn check_shape<F: fn(Value) Value>(b: &Body, ptr: u32, code: u16, l: Value, r: Value, res: F) (Value, Value, u64) {
     let none = (VNONE, VNONE, 0u64);
     let kl = int_bits(b, l);
     let kr = int_bits(b, r);
-    // A length at most a constant: the interval [0, k] fails (`n == 0` the interval [0, 0]).
     if kl.is_some() != kr.is_some() {
         let (y, k, cd) = if kr.is_some() {
             (l, kr.unwrap(), code)
@@ -47529,7 +44136,6 @@ const fn check_shape<F: fn(Value) Value>(b: &Body, ptr: u32, code: u16, l: Value
         }
         return none;
     }
-    // An index at least the length fails: `x + c >=u n`, or `n <=u x + c`.
     let (ix, n) = if code == C_UGE {
         (l, r)
     } else if code == C_ULE {
@@ -47540,7 +44146,6 @@ const fn check_shape<F: fn(Value) Value>(b: &Body, ptr: u32, code: u16, l: Value
     if (ix & (VPARAM | VFLAG)) == 0 && ix != VNONE && b.insts[ix as usize].op == O_ADD {
         let a = b.insts[ix as usize];
         let kb = int_bits(b, res(a.b));
-        // An offset below half the type's range adds: a greater one subtracts.
         if kb.is_some() && kb.unwrap() < COALESCE_OFFSET && kb.unwrap() <= width_mask(b.type_of(ix), ptr) >> 1 {
             return (n, res(a.a), kb.unwrap());
         }
@@ -47548,9 +44153,6 @@ const fn check_shape<F: fn(Value) Value>(b: &Body, ptr: u32, code: u16, l: Value
     return (n, ix, 0);
 }
 
-// The check branch `t` makes (`coalesce_checks`): its failure block (NONE when none: an edge without
-// arguments into a block of no parameters that ends the program), whether its true edge enters it, and
-// the integer comparison that holds there (its code and operands).
 const fn check_parts(b: &Body, t: Inst) (u32, bool, u16, Value, Value) {
     let none = (NONE, false, 0u16, VNONE, VNONE);
     if t.op != O_BR || (t.a & (VPARAM | VFLAG)) != 0 || t.a == VNONE || b.edge_target(t.b) == b.edge_target(t.c) {
@@ -47574,10 +44176,6 @@ const fn check_parts(b: &Body, t: Inst) (u32, bool, u16, Value, Value) {
     return (f, on_true, ast::pick(on_true, c.aux, opposite(c.aux)), c.a, c.b);
 }
 
-// `and` or `or` `t` of two comparisons of one integer `x` with constants, each of which holds on one
-// interval of `x` (signed or unsigned, the same for both; for an `or`, their opposites): `x`, the
-// intersection's least value `lo`, its span `hi - lo` in `x`'s width, and whether it is empty (`range_check`).
-// `x` VNONE when `t` is no such pair.
 const fn range_of(pk: &Package, b: &Body, t: Inst) (Value, u64, u64, bool) {
     if t.op != O_AND && t.op != O_OR || t.a == t.b {
         return (VNONE, 0, 0, false);
@@ -47590,7 +44188,6 @@ const fn range_of(pk: &Package, b: &Body, t: Inst) (Value, u64, u64, bool) {
     }
     let ty = b.type_of(x);
     let w = type_bits(ty, pk.ptr_bytes);
-    // In the comparison's order: signed values biased to unsigned ones.
     let bias = if sg {
         1u64 << (w - 1) as u64
     } else {
@@ -47602,9 +44199,6 @@ const fn range_of(pk: &Package, b: &Body, t: Inst) (Value, u64, u64, bool) {
     return (x, lo, hi.wrapping_sub(lo) & m, (lo ^ bias) > (hi ^ bias));
 }
 
-// When flag `v` is a comparison of an integer `x` of up to 64 bits with a constant that holds (with
-// `neg`, fails) on one interval of `x`: `x`, whether the order is signed, and the interval's bounds (each
-// in `x`'s bits); else VNONE.
 const fn bound_by(pk: &Package, b: &Body, v: Value, neg: bool) (Value, bool, u64, u64) {
     let none = (VNONE, false, 0u64, 0u64);
     if (v & (VPARAM | VFLAG)) != 0 || v == VNONE || b.insts[v as usize].op != O_ICMP {
@@ -47639,7 +44233,6 @@ const fn bound_by(pk: &Package, b: &Body, v: Value, neg: bool) (Value, bool, u64
         (0u64, m)
     };
     let kc = k & m;
-    // An empty interval (`x <u 0`) is no range.
     return if (cond2 == C_ULT || cond2 == C_SLT) && kc != min {
         (x, sg, min, kc.wrapping_sub(1) & m)
     } else if cond2 == C_ULE || cond2 == C_SLE {
@@ -47653,7 +44246,6 @@ const fn bound_by(pk: &Package, b: &Body, v: Value, neg: bool) (Value, bool, u64
     };
 }
 
-// Whether `v` is an `or`, a shift or an `and`: what a byte permutation's operands are (`Opt::byte_perm`).
 const fn byte_part(b: &Body, v: Value) bool {
     if (v & (VPARAM | VFLAG)) != 0 || v == VNONE {
         return false;
@@ -47662,7 +44254,6 @@ const fn byte_part(b: &Body, v: Value) bool {
     return op == O_OR || op == O_SHL || op == O_LSHR || op == O_AND;
 }
 
-// Whether each of the low `n` bytes of mask `m` is 0 or 0xFF.
 const fn whole_bytes(m: u64, n: u32) bool {
     for j in 0..n {
         let x = m >> (8 * j) as u64 & 0xFF;
@@ -47673,16 +44264,12 @@ const fn whole_bytes(m: u64, n: u32) bool {
     return true;
 }
 
-// The edge of branch `t` that is not `e`.
 const fn other_edge(t: Inst, e: u32) u32 {
     return ast::pick(t.b == e, t.c, t.b);
 }
 
-// Make each indirect call of `pk`'s bodies through the address of a function whose signature the call fits
-// a direct call of it, before the bodies' calls order their optimization: the inliner may inline it (a
-// local binding of a function called; LLVM's InstCombine).
+/// Rewrite indirect calls through known function addresses into direct calls before level ordering and inlining.
 pub(package) fn direct_calls(pk: &mut Package) {
-    // (body, instruction, the body's symbol number), found before any changes.
     let mut fix = Vector::<(u32, u32, u32)>::new();
     for k in 0..pk.bodies.len() {
         let b = &pk.bodies[k];
@@ -47709,24 +44296,10 @@ pub(package) fn direct_calls(pk: &mut Package) {
     }
 }
 
-// The least instructions a region `outline_cold` moves, the most values it passes, and the most regions it
-// moves out of one body.
 const OUTLINE_MIN: u32 = 12;
 const OUTLINE_ARGS: usize = 6;
 const OUTLINE_MAX: u32 = 16;
 
-/// Hot/cold splitting (LLVM's HotColdSplitting): in each body of `pk`, a region that one block enters alone,
-/// with no loop, of at least OUTLINE_MIN instructions, that addresses no slot of the frame the rest
-/// addresses (its own slots move with it) and reads at most OUTLINE_ARGS scalar values made before it other
-/// than constants and addresses, which the new function makes again (the entry's parameters with them),
-/// moves to a function of its own, `<name>.cold<k>`, which is cold (the cold text): its entry calls that
-/// function with those values. The region is one whose every path ends the program (`unreachable`,
-/// `panic`: an error path, cold by itself), entered from a block that may return; or one of unlikely blocks
-/// (`BLOCK_UNLIKELY`: a profile's, `@cold` calls') entered from a likely one, whose paths end the program,
-/// return a scalar or nothing, or all go on to one block with at most one scalar, when the rest addresses
-/// no slot: the function returns that value, which the entry returns or passes on. The body's code then
-/// holds its warm blocks alone, and each function keeps one unwind record. Once, on the optimized bodies of
-/// the units the build emits (`Package::drop_held` removed the others).
 struct OcScanCtx {
     pk: *const Package,
     fn_of: *const u32,
@@ -47735,6 +44308,7 @@ struct OcScanCtx {
 }
 
 fn oc_scan_chunk(raw: *mut void, c: usize) {
+    // Safety: `raw` outlives `par::chunks`, `pk`/`fn_of` are read-only, and chunk `c` writes disjoint indices `lo..hi` of `cand`.
     let cx = unsafe &*(raw as *const OcScanCtx);
     let pk = unsafe &*cx.pk;
     let lo = c * CS_CHUNK;
@@ -47756,6 +44330,7 @@ pub(package) fn outline_cold(pk: &mut Package) {
     outline_cold_jobs(pk, 1);
 }
 
+/// Outline cold single-entry regions into dedicated `SL_LOCAL` cold helpers across `jobs` workers.
 pub(package) fn outline_cold_jobs(pk: &mut Package, jobs: u32) {
     let nb = pk.bodies.len();
     let mut fn_of = Vector::<u32>::new();
@@ -47781,7 +44356,6 @@ pub(package) fn outline_cold_jobs(pk: &mut Package, jobs: u32) {
             continue;
         }
         let s = fn_of[j];
-        // Each step moves one region or ends: at most OUTLINE_MAX.
         for k in 0..OUTLINE_MAX {
             let mut b = replace(pk.bodies.index_mut(j), Body::empty());
             let mut moved = false;
@@ -47819,16 +44393,9 @@ pub(package) fn outline_cold_jobs(pk: &mut Package, jobs: u32) {
     }
 }
 
-// A region `Opt::cold_region` found: its entry and blocks, and the values it reads (`ins`: the entry's
-// `nentry` parameters, then the values made before it), with their types; and its scratch: per block whether it is
-// in the region and how many edges enter it, per instruction and parameter its block, per instruction
-// whether the rest reads it, per slot whether the rest reads an address of it; and the constants and
-// addresses made before the region that it reads, which its function makes again (`loc`).
 struct ColdRegion {
     entry: u32,
     nentry: usize,
-    // The region ends the program (`ends`); else its paths return (`rets`) or go on to block `exit`, and the
-    // function returns `rty` (a signature's word).
     ends: bool,
     rets: bool,
     no_pm: bool,
@@ -47856,8 +44423,6 @@ extend ColdRegion {
     }
 }
 
-// Value `v` of a region `rg` copied into its function (`Opt::cold_body`): an earlier value it reads is the
-// new entry's parameter (from `np0`) or its copy of a constant or address (from instruction `at`).
 const fn cold_value(rg: &ColdRegion, np0: u32, at: u32, v: Value) Value {
     for q in rg.nentry..rg.ins.len() {
         if rg.ins[q] == v {
@@ -47872,14 +44437,10 @@ const fn cold_value(rg: &ColdRegion, np0: u32, at: u32, v: Value) Value {
     return v;
 }
 
-// Whether a value of type `t` passes in a register of either file.
 const fn scalar_type(t: u32) bool {
     return t == T_I8 as u32 || t == T_I16 as u32 || t == T_I32 as u32 || t == T_I64 as u32 || t == T_F32 as u32 || t == T_F64 as u32 || t == T_PTR as u32;
 }
 
-// Whether block `k` is a small terminal dead-end block (`O_PANIC` or `O_UNREACHABLE`, at most 4
-// instructions, no block parameters) that may be duplicated into an outlined cold function while staying
-// in the caller for its other predecessors (e.g. a `dead_rep`-merged bounds-check panic block).
 const fn shared_dead(b: &Body, rg: &ColdRegion, k: u32) bool {
     let bk = b.blocks[k as usize];
     if !rg.noret[k as usize] || bk.param_len != 0 || bk.len == 0 || bk.len > 4 {
@@ -47924,7 +44485,6 @@ const fn exit_trivially_returns(b: &Body, exit: u32) bool {
 }
 
 extend Opt {
-    // The first region of body `b` `outline_cold` moves, into `rg`: whether there is one.
     fn cold_region(self: &mut Self, b: &Body, rg: &mut ColdRegion) bool {
         let nb = b.blocks.len();
         if nb < 2 || b.sig == NONE {
@@ -48080,8 +44640,6 @@ extend Opt {
         }
     }
 
-    // Whether the blocks `e` reaches make a region `outline_cold` moves, into `rg`: those that end the
-    // program (`ends`), else the unlikely ones (`grow_unlikely`).
     fn region_at(self: &mut Self, b: &Body, e: u32, rg: &mut ColdRegion, ends: bool) bool {
         let nb = b.blocks.len();
         rg.blocks.truncate(0);
@@ -48095,7 +44653,6 @@ extend Opt {
         let mut size: u32 = 0;
         if ends {
             let mut q: usize = 0;
-            // Each block enters the region once.
             while q < rg.blocks.len() {
                 let k = rg.blocks[q];
                 q += 1;
@@ -48127,7 +44684,6 @@ extend Opt {
             }
         } else {
             self.grow_unlikely(b, rg);
-            // Its ends: returns, or edges to one block out of it.
             for r in 0..rg.blocks.len() {
                 let k = rg.blocks[r];
                 let t = term(b, k);
@@ -48223,8 +44779,6 @@ extend Opt {
                 rg.sout[t.a as usize] = true;
             }
         }
-        // A region the rest goes on after: the rest addresses no slot, which the function might write, and
-        // reads no value of the region but through the edges out of it.
         if !ends {
             for k in 0..b.slots.len() {
                 if rg.sout[k] {
@@ -48260,7 +44814,6 @@ extend Opt {
         rg.vals.truncate(0);
         rg.vals.push(e);
         let mut q2: usize = 0;
-        // Each block is taken once, when the last edge into it from the region is.
         while q2 < rg.vals.len() {
             let k = rg.vals[q2];
             q2 += 1;
@@ -48311,8 +44864,6 @@ extend Opt {
                     if at != NONE && rg.in_r[at as usize] {
                         continue;
                     }
-                    // A constant, a symbol's address or that of a slot the rest does not read: the new entry
-                    // makes it again.
                     let vf = if param {
                         F_NONE
                     } else {
@@ -48350,8 +44901,6 @@ extend Opt {
                 }
             }
         }
-        // The values in the order they are numbered: a function's parameters in their own order, which the
-        // caller's registers often hold already.
         for x in rg.nentry + 1..rg.ins.len() {
             let mut y = x;
             while y > rg.nentry && rg.ins[y - 1] > rg.ins[y] {
@@ -48364,8 +44913,6 @@ extend Opt {
         return true;
     }
 
-    // The function of region `rg` of `b` (`outline_cold`): a copy of `b` whose entry takes the region's
-    // values and jumps to its entry with that block's own, the region reading the others.
     fn cold_body(self: &mut Self, pk: &Package, b: &Body, rg: &ColdRegion) Body {
         let mut c = Body::empty();
         b.copy_into(&mut c);
@@ -48392,8 +44939,6 @@ extend Opt {
                 c.inl.push(b.inl[eb.start as usize]);
             }
         }
-        // The new entry goes first, the old one last, where the edges into it now go: `rebuild` drops it
-        // with its parameters.
         let have_counts = c.counts.len() == c.blocks.len() && c.counts.len() != 0;
         let last = c.blocks.len() as u32;
         c.blocks.push(c.blocks[0]);
@@ -48414,7 +44959,6 @@ extend Opt {
                 }
             }
         }
-        // The edges out of a region the rest goes on after return their value.
         if rg.exit != NONE {
             let xb = b.blocks[rg.exit as usize];
             let rp = c.params.len() as u32;
@@ -48451,7 +44995,6 @@ extend Opt {
             }
         }
         c.sig = c.signature(rg.tys[0..rg.tys.len()], n, false, rg.rty);
-        // The facts of the entry parameters were the body's.
         c.refs.truncate(0);
         c.owned.truncate(0);
         c.ranges.truncate(0);
@@ -48459,8 +45002,6 @@ extend Opt {
         c.field_ranges.truncate(0);
         c.field_rels.truncate(0);
         c.bools = 0;
-        // The region's reads of earlier values read the new entry's: its operands, its calls' arguments, its
-        // vector operations' operands and its edges' arguments (the rest of the copy goes).
         for r in 0..rg.blocks.len() {
             let bk = c.blocks[rg.blocks[r] as usize];
             for i in bk.start..bk.start + bk.len {
@@ -48503,7 +45044,6 @@ extend Opt {
         return c;
     }
 
-    // Region `rg` of `b` out (`outline_cold`): its entry calls `cs`, the region's function, with its values.
     fn cold_call(self: &mut Self, pk: &Package, b: &mut Body, rg: &ColdRegion, cs: u32) {
         let eb = b.blocks[rg.entry as usize];
         let n = rg.ins.len() as u32;
@@ -48524,7 +45064,6 @@ extend Opt {
         let rt = (rg.rty & ~(SIG_BOOL | SIG_NONNULL)) as u8;
         b.insts.push(Inst { op: O_CALL, ty: rt, aux: n as u16, a: b.syms.len() as u32 - 1, b: sig, c: args });
         let v = ast::pick(rt == T_NONE, VNONE, at);
-        // After the call: the program ended, or the region's value returns or goes on.
         let end = if rg.ends {
             Inst { op: O_UNREACHABLE, ty: T_NONE, aux: 0, a: 0, b: 0, c: 0 }
         } else if rg.rets {
@@ -48555,21 +45094,11 @@ extend Opt {
     }
 }
 
-// Interprocedural constant propagation by copies (GCC's IPA-CP): a function of `Sym.internal` whose
-// direct calls from the own bodies of its unit all pass one constant (`O_ICONST`, `O_FCONST`) to a scalar
-// parameter, but its own calls that pass that parameter on, gets a copy `<name>.cp<mask>` without those
-// parameters: its new entry passes the constants to the old one. Those calls call the copy without them.
-// The function stays for its other callers (its module's instances, which a build renders while the unit
-// replays, and assembly): the decision reads only the unit's own bodies, which a build renders or replays
-// together, so an incremental build makes the copies a full build makes. The copies go before the held
-// bodies (`Package.held`).
+/// Clone `Sym.internal` functions whose unit-local direct calls all pass identical constants to a scalar parameter (IPA-CP).
 pub(package) fn specialize(pk: &mut Package) {
     let n = pk.bodies.len();
     let held = pk.held_bodies();
     let ns = pk.syms.len();
-    // Per body below `held`, its function's symbol; per symbol, the parameters every call passes one
-    // constant (`mask`, after `seen`), those constants (`vals`, by `symbol << 6 | parameter`), and the
-    // calls from other bodies.
     let owner = pk.body_owners();
     let mut mask = Vector::<u64>::new();
     fill(&mut mask, ns, 0);
@@ -48621,7 +45150,7 @@ pub(package) fn specialize(pk: &mut Package) {
                 }
                 let v = b.pool[(t.c + q) as usize];
                 if k as u32 == f.def && v == b.param(0, q) {
-                    continue; // passed on: the copy's own call passes the constant too
+                    continue;
                 }
                 let key = s as u64 << 6 | q as u64;
                 let mut c = iconst(T_I8, 0);
@@ -48638,8 +45167,6 @@ pub(package) fn specialize(pk: &mut Package) {
             }
         }
     }
-    // The copies, in symbol order, each of its function's body as the lowering made it; per symbol its
-    // copy's symbol (`copy`).
     let mut copy = Vector::<u32>::new();
     fill(&mut copy, ns, NONE);
     let mut made = Vector::<Body>::new();
@@ -48650,7 +45177,6 @@ pub(package) fn specialize(pk: &mut Package) {
         if m == 0 || ext[s] == 0 {
             continue;
         }
-        // Each parameter of the mask passed one constant at least once.
         let mut all = true;
         for q in 0..64u32 {
             all = all && ((m >> q as u64 & 1) == 0 || vals.get(&(s as u64 << 6 | q as u64)).is_some());
@@ -48684,8 +45210,6 @@ pub(package) fn specialize(pk: &mut Package) {
     if made.len() == 0 {
         return;
     }
-    // The calls that pass the constants call the copies, in the unit's own bodies and the copies; a copy's
-    // own calls that pass the parameters on too.
     for k in 0..held + made.len() {
         let caller = if k < held {
             owner[k]
@@ -48743,7 +45267,6 @@ pub(package) fn specialize(pk: &mut Package) {
         }
         drop_params(made.index_mut(j), mask[s as usize], &cs);
     }
-    // Before the held bodies: theirs move up.
     let k0 = made.len() as u32;
     if pk.held.body != NONE {
         for s in 0..pk.syms.len() {
@@ -48768,8 +45291,6 @@ pub(package) fn specialize(pk: &mut Package) {
     }
 }
 
-// The entry parameter of entry block `e` that value `v` is, or stands for (`fwd`, `param_slots`); NONE for
-// another value.
 const fn entry_of(e: Block, fwd: &Vector<Value>, v: Value) u32 {
     if v == VNONE || (v & VPARAM) == 0 {
         return NONE;
@@ -48785,7 +45306,6 @@ const fn entry_of(e: Block, fwd: &Vector<Value>, v: Value) u32 {
     return NONE;
 }
 
-// Into `out` the constant instruction value `v` of `b` is, when it is a scalar one of at most 64 bits.
 const fn const_inst(b: &Body, v: Value, out: &mut Inst) bool {
     if v == VNONE || (v & (VPARAM | VFLAG)) != 0 {
         return false;
@@ -48798,12 +45318,10 @@ const fn const_inst(b: &Body, v: Value, out: &mut Inst) bool {
     return true;
 }
 
-// Whether constant instructions `x` and `y` (`const_inst`) are one value of one type.
 const fn same_const(x: Inst, y: Inst) bool {
     return x.op == y.op && x.ty == y.ty && x.a == y.a && x.b == y.b;
 }
 
-// Make call `i` of `b` a call of symbol `sym` without the arguments of `mask` (`specialize`).
 fn retarget(b: &mut Body, i: u32, sym: u32, mask: u64) {
     let t = b.insts[i as usize];
     let mut ls = NONE;
@@ -48837,9 +45355,6 @@ fn retarget(b: &mut Body, i: u32, sym: u32, mask: u64) {
     u.c = c;
 }
 
-// Drop the entry parameters of `b` that `mask` names (`specialize`): a new entry without them passes
-// their constants `cs` (by parameter) and its own parameters to the old one, which the edges into the
-// entry enter too, and the signature, the reference facts and the `bool` bits lose them.
 fn drop_params(b: &mut Body, mask: u64, cs: &Vector<Inst>) {
     let e = b.blocks[0];
     let np = e.param_len as u32;
@@ -48875,7 +45390,6 @@ fn drop_params(b: &mut Body, mask: u64, cs: &Vector<Inst>) {
             b.inl.push(0);
         }
     }
-    // Block `ne` is the old entry once the two swap.
     let mut es = Vector::<u32>::new();
     for k in 0..nb {
         let bk = b.blocks[k as usize];
@@ -48898,8 +45412,6 @@ fn drop_params(b: &mut Body, mask: u64, cs: &Vector<Inst>) {
     remap_param_meta(b, mask);
 }
 
-// Remap entry-parameter metadata (`refs`, `owned`, `bools`, `ranges`, `rels`, `field_ranges`, `field_rels`)
-// after dropping parameters selected by bitmask `mask`.
 fn remap_param_meta(b: &mut Body, mask: u64) {
     let below = |q: u64| q - if q >= 64 {
         mask.count_ones() as u64
@@ -49004,7 +45516,6 @@ fn remap_param_meta(b: &mut Body, mask: u64) {
     }
 }
 
-// Whether entry block 0 of `b` is targeted by any internal control-flow edge.
 fn has_entry_pred(b: &Body) bool {
     let mut es = Vector::<u32>::new();
     for k in 0..b.blocks.len() {
@@ -49022,8 +45533,6 @@ fn has_entry_pred(b: &Body) bool {
     return false;
 }
 
-// Bitmask of entry parameters `0..sig_np.min(64)` of `b` (function symbol `self_sym`) that have any use
-// other than passing themselves unchanged at the same argument position in a self-recursive `O_CALL`.
 fn used_params(b: &Body, self_sym: u32, sig_np: u32) u64 {
     let e = b.blocks[0];
     let p0 = e.param_start;
@@ -49078,7 +45587,6 @@ fn used_params(b: &Body, self_sym: u32, sig_np: u32) u64 {
     return used;
 }
 
-// Rewrite direct `O_CALL` at instruction `i` of `b` to drop the dead arguments in `mask` (all bits < sig_np).
 fn retarget_dae(b: &mut Body, i: u32, mask: u64) {
     let t = b.insts[i as usize];
     let sig_np = b.pool[t.b as usize];
@@ -49106,8 +45614,6 @@ fn retarget_dae(b: &mut Body, i: u32, mask: u64) {
     u.c = c;
 }
 
-// Remove unused entry parameters in `mask` (all bits < sig_np) from `b` in place (entry block has no
-// internal predecessors), compacting entry params and remapping all kept entry `VPARAM` uses and metadata.
 fn strip_dead_params(b: &mut Body, mask: u64) {
     let e = b.blocks[0];
     let p0 = e.param_start;
@@ -49208,7 +45714,6 @@ fn strip_dead_params(b: &mut Body, mask: u64) {
     remap_param_meta(b, mask);
 }
 
-// Scan body `b` (owned by `caller_sym`) for dead-argument ineligibility and call counts.
 const fn dae_scan_body(
     pk: &Package,
     b: &Body,
@@ -49249,11 +45754,9 @@ const fn dae_scan_body(
     }
 }
 
-/// Dead-Argument Elimination (DAE): drop parameters with zero uses from non-`own` `pkg_internal`,
-/// `internal`, or `SL_LOCAL` functions whose address is never taken and whose post-inlining callers
-/// are all non-`own`, rewriting both the callee and all direct call sites identically with or
-/// without TUC. Must run post-inlining (`Run::finish`) so clean builds and TUC-replayed builds see
-/// the exact same post-inlining `own` references (`pk.bodies`/`finals` vs `pk.held`).
+/// Eliminate unused parameters from non-address-taken internal functions and rewrite all direct call sites.
+///
+/// Must run post-inlining (`Run::finish`) so clean builds and TUC-replayed builds see identical `own` references.
 pub(package) fn dead_args(
     pk: &mut Package,
     finals: &mut Vector<Option<Box<Body>>>,
@@ -49304,7 +45807,6 @@ pub(package) fn dead_args(
         sig_nps[s] = sig_np;
         agg_rets[s] = agg_ret;
     }
-    // Any function referenced by data relocations or held bodies is address-taken / externally visible.
     for d in 0..pk.data.len() {
         let dd = pk.data[d];
         for r in dd.relocs..dd.relocs + dd.nrelocs {
@@ -49372,7 +45874,6 @@ pub(package) fn dead_args(
     if !any {
         return;
     }
-    // Rewrite direct call sites first (before callee signatures change).
     for k in 0..held {
         let mut hit_main = false;
         let b = pk.bodies.index_mut(k);
@@ -49406,7 +45907,6 @@ pub(package) fn dead_args(
             touched.push(k as u32 | ast::pick(hit_fin, 0x80000000u32, 0u32));
         }
     }
-    // Rewrite each callee body and update its `Sym` parameter bitmasks/spans.
     for s in 0..ns {
         let m = drops[s];
         if m == 0 {
@@ -49461,13 +45961,9 @@ pub(package) fn dead_args(
     }
 }
 
-/// Whole-package post-opt pruning & safe `SL_LOCAL` internalization for executable builds:
-/// - Dead non-`own` `pkg_internal` functions unreachable from any root (non-`pkg_internal`, `own`,
-///   `@used`/`@export`, `main`, test hooks, data relocations, or held refs) are marked `SL_LOCAL`
-///   and detached from codegen (`unit = NONE`) unless `keep_dead_units` (`SC_LIR_EVAL`/`SC_LIR_TEXT`).
-/// - Live non-`own` or `internal` `pkg_internal` functions referenced only within their own `(unit, own)`
-///   part (and whose part fits within a single native object piece `<= 60000` insts) are marked `SL_LOCAL`.
-///   Decisions never depend on whether TUC is enabled so clean and replayed builds match byte-for-byte.
+/// Detach unreachable non-`own` `pkg_internal` bodies and internalize unit-local functions to `SL_LOCAL`.
+///
+/// Note: decisions are TUC-invariant so clean and cached builds emit byte-identical objects.
 pub(package) fn internalize_and_prune(pk: &mut Package, held_ref: &Vector<bool>, keep_dead_units: bool) {
     let ns = pk.syms.len();
     if ns == 0 {
@@ -49498,7 +45994,6 @@ pub(package) fn internalize_and_prune(pk: &mut Package, held_ref: &Vector<bool>,
             push_root(pk.relocs[r as usize].sym as usize, &mut live, &mut work);
         }
     }
-    // Transitive reachability across live instructions (`O_CALL`, `O_SYMADDR`; `O_ASM` conservatively keeps all `b.syms`).
     for _ in 0..ns + 1 {
         if work.len() == 0 {
             break;
@@ -49524,7 +46019,6 @@ pub(package) fn internalize_and_prune(pk: &mut Package, held_ref: &Vector<bool>,
             }
         }
     }
-    // Compute per-(unit, own) part total instruction count and cross-part references among emitted items.
     let mut max_u: usize = 0;
     for s in 0..ns {
         let y = pk.syms[s];
@@ -49608,7 +46102,6 @@ pub(package) fn internalize_and_prune(pk: &mut Package, held_ref: &Vector<bool>,
     }
 }
 
-// Whether every argument of edge `e` of `b` is an argument of edge `o` too.
 const fn args_among(b: &Body, e: u32, o: u32) bool {
     for q in 0..b.edge_nargs(e) {
         let mut found = false;
@@ -49622,11 +46115,6 @@ const fn args_among(b: &Body, e: u32, o: u32) bool {
     return true;
 }
 
-// Per body, the body of its class it copies, NONE for the first of a class and for every other body. A
-// class holds the identical bodies (`Body::same`) of instances (not `Sym.own`: every build lowers them, so a
-// cached unit never reads the classes) at one level, with the same inliner shape, unit, function attributes
-// and whether a call is the only reference (`Run.sole`): the passes read nothing else of a body
-// (`Run::job`), so each gives them the same result and inliner facts.
 struct DupHashCtx {
     p: *const Package,
     bodies: *const Vector<Body>,
@@ -49636,6 +46124,7 @@ struct DupHashCtx {
 }
 
 const fn dup_hash_chunk(raw: *mut void, c: usize) {
+    // Safety: `raw` outlives `par::chunks`, `p`/`bodies`/`owner` are read-only, and chunk `c` writes disjoint indices `lo..hi` of `out`.
     let cx = unsafe &*(raw as *const DupHashCtx);
     let p = unsafe &*cx.p;
     let bodies = unsafe &*cx.bodies;
@@ -49662,7 +46151,7 @@ const fn dup_hash_chunk(raw: *mut void, c: usize) {
         for i in 0..b.syms.len() {
             h = mix(h, b.syms[i]);
         }
-        // Store (k + 1) in low 32 bits so 0 unambiguously marks skipped bodies.
+        // Store `k + 1` in the low 32 bits so `0` unambiguously marks skipped bodies.
         unsafe *(cx.out + k) = h as u128 << 32 | k as u64 + 1;
     }
 }
@@ -49700,7 +46189,6 @@ pub(package) fn duplicates(
         }
     }
     keys.sort();
-    // The first bodies of the classes of one hash, by index.
     let mut firsts = Vector::<u32>::new();
     for i in 0..keys.len() {
         if i == 0 || keys[i] >> 32 != keys[i - 1] >> 32 {
@@ -49728,8 +46216,6 @@ pub(package) fn duplicates(
     return dup;
 }
 
-// The edges of the bodies' job graph (`Run::edges`), pushed onto `edges` when `list`; their count. A caller
-// waits for each distinct direct callee of a lower level (`seen`: the last caller that listed it).
 pub(package) fn waits(
     n: usize,
     call_at: &Vector<u32>,
@@ -49756,17 +46242,10 @@ pub(package) fn waits(
     return ne;
 }
 
-// At most RET_EDGES branch edges of a body return through blocks of their own (`ret_edges`).
 const RET_EDGES: u32 = 8;
 
-// Give each edge of a branch of `b` that passes arguments to a block that only returns a block of its own
-// that returns the value (`ret_through`), up to RET_EDGES and but one edge into each such block (which stays
-// reachable): the native code returns at once rather than move the arguments and jump (LLVM's tail
-// duplication of return blocks; the walk makes a jump's own return). Whether any. `into` and `es` are
-// scratch.
 pub(package) fn ret_edges(b: &mut Body, into: &mut Vector<u32>, es: &mut Vector<u32>) bool {
     let nb = b.blocks.len();
-    // Per block, the edges into it.
     fill(into, nb, 0);
     for k in 0..nb {
         let bk = b.blocks[k];
@@ -49835,8 +46314,6 @@ const fn ret_through(b: &Body, e: u32) (bool, Value) {
     return (true, r.a);
 }
 
-// The step of counter parameter `q` that `v` (what a loop passes it back) takes: 1 for `q + 1`, 2 for `q - 1`
-// (or `q + -1`), else 0.
 const fn counter_step(b: &Body, v: Value, q: Value) u32 {
     if !is_op(b, v, O_ADD) && !is_op(b, v, O_SUB) || b.insts[v as usize].a != q {
         return 0;
@@ -49857,8 +46334,6 @@ const fn counter_step(b: &Body, v: Value, q: Value) u32 {
     };
 }
 
-// The constant positive byte step of pointer parameter `q` that `v` (what a loop passes it back) takes,
-// `ptradd q, k * scale + c` of a constant `k` or none (the step up to PTR_SCALE); else 0.
 const fn ptr_step(b: &Body, v: Value, q: Value) u32 {
     if !is_op(b, v, O_PTRADD) || b.insts[v as usize].a != q {
         return 0;
@@ -49879,10 +46354,8 @@ const fn ptr_step(b: &Body, v: Value, q: Value) u32 {
     };
 }
 
-// The representative of parameter `q`'s set in union-find `uf`, its path halved (`param_cycles`).
 const fn set_of(uf: &mut Vector<u32>, q: u32) u32 {
     let mut x = q;
-    // Each step halves the path: at most its length.
     while uf[x as usize] != x {
         let up = uf[uf[x as usize] as usize];
         uf[x as usize] = up;
@@ -49891,7 +46364,6 @@ const fn set_of(uf: &mut Vector<u32>, q: u32) u32 {
     return x;
 }
 
-// Whether values `x` and `y` of `b` are integer constants of one type and value.
 const fn same_iconst(b: &Body, x: Value, y: Value) bool {
     if (x & (VPARAM | VFLAG)) != 0 || (y & (VPARAM | VFLAG)) != 0 || x == VNONE || y == VNONE {
         return false;
@@ -49900,7 +46372,6 @@ const fn same_iconst(b: &Body, x: Value, y: Value) bool {
     return s.op == O_ICONST && u.op == O_ICONST && s.ty == u.ty && s.a == u.a && s.b == u.b;
 }
 
-// Whether value `v` of `b` is defined outside block `k`: not one of its instructions or parameters.
 const fn outside(b: &Body, v: Value, k: u32) bool {
     if v == VNONE || (v & VFLAG) != 0 {
         return false;
@@ -49913,7 +46384,6 @@ const fn outside(b: &Body, v: Value, k: u32) bool {
     return !in_block(b, v, k);
 }
 
-// If `t` compares `a` with a constant via `C_EQ`/`C_NE`, return that constant.
 const fn cmp_const_rhs(b: &Body, t: Inst, a: Value) Option<u64> {
     if t.a == a {
         return int_bits(b, t.b);
@@ -49924,9 +46394,6 @@ const fn cmp_const_rhs(b: &Body, t: Inst, a: Value) Option<u64> {
     return None;
 }
 
-// Whether value `a` equals constant `c` (`m` its type's mask) where condition `v` is `want` (true: not 0):
-// an equality or inequality of `a` with a constant settles it, as each operand of an `and` that holds and
-// of an `or` that does not, `depth` levels down. None when they do not.
 fn cond_fact(b: &Body, v: Value, want: bool, a: Value, c: u64, m: u64, depth: u32) Option<bool> {
     if depth == 0 || v == VNONE || (v & (VPARAM | VFLAG)) != 0 {
         return None;
@@ -49938,7 +46405,6 @@ fn cond_fact(b: &Body, v: Value, want: bool, a: Value, c: u64, m: u64, depth: u3
             return None;
         }
         let same = (k2.unwrap() & m) == (c & m);
-        // `a == k2` holds, or `a != k2`.
         if t.aux == C_EQ == want {
             return Some(same);
         }
@@ -49959,7 +46425,6 @@ fn cond_fact(b: &Body, v: Value, want: bool, a: Value, c: u64, m: u64, depth: u3
     return None;
 }
 
-// The constant that value `n` equals where condition `v` is `want` (`cond_fact`'s conditions), if one does.
 fn eq_const(b: &Body, v: Value, want: bool, n: Value, depth: u32) Option<u64> {
     if depth == 0 || v == VNONE || (v & (VPARAM | VFLAG)) != 0 {
         return None;
@@ -49979,7 +46444,6 @@ fn eq_const(b: &Body, v: Value, want: bool, n: Value, depth: u32) Option<u64> {
     return None;
 }
 
-// Whether instruction value `v` of `b` is one of block `k`'s.
 const fn in_block(b: &Body, v: Value, k: u32) bool {
     if v == VNONE || (v & (VPARAM | VFLAG)) != 0 {
         return false;
@@ -50004,7 +46468,6 @@ const fn mix(h: u64, x: u64) u64 {
     return m ^ m >> 31;
 }
 
-// The hash of call `t` of `b` by its callee, type and arguments.
 const fn call_hash(b: &Body, t: Inst) u64 {
     let mut h = mix(O_CALL as u64 | t.ty as u64 << 8 | t.aux as u64 << 16, b.syms[t.a as usize]);
     for q in 0..t.aux as u32 {
@@ -50013,7 +46476,6 @@ const fn call_hash(b: &Body, t: Inst) u64 {
     return h;
 }
 
-// Whether calls `x` and `y` of `b` call one function with the same arguments and type.
 const fn same_call(b: &Body, x: Inst, y: Inst) bool {
     if x.op != O_CALL || x.ty != y.ty || x.aux != y.aux || b.syms[x.a as usize] != b.syms[y.a as usize] {
         return false;
@@ -50026,9 +46488,6 @@ const fn same_call(b: &Body, x: Inst, y: Inst) bool {
     return true;
 }
 
-// The operation's word is mixed before the first operand joins it: else two instructions whose words and
-// first operands differ in the same bits (`shl` and `lshr` of two parameters one apart, by one constant)
-// hash alike, and in the value numbering the newer shadows the older.
 const fn hash(t: Inst) u64 {
     return mix(mix(mix(mix(t.op as u64 | t.ty as u64 << 8 | t.aux as u64 << 16, 0), t.a), t.b), t.c);
 }
@@ -50037,19 +46496,11 @@ const fn place_hash(addr: u32, off: u32, ty: u8, state: u32, tag: u8) u64 {
     return mix(mix(addr as u64 | ty as u64 << 32 | tag as u64 << 40, off), state);
 }
 
-// ---- The range and order rules, proved ---------------------------------------------------------------
-
-// Each lemma states one arithmetic step of the range and order rules above, for every value it covers; the
-// build proves it. A value of an integer type of `w` bits is a `u64` at most the type's mask `m`
-// (`2^w - 1`, `width`); its signed value is `sv`; a sum, difference or product of the type is the exact
-// result wrapped (`wrap`). A rule's comment names its lemmas.
-
-// `m` is the mask of a LIR integer type: 8, 16, 32 or 64 bits.
+// Proved arithmetic lemmas backing order, range, and division-by-constant rewrites above.
 spec fn width(m: u64) bool {
     return m == 0xFF || m == 0xFFFF || m == 0xFFFF_FFFF || m == 0xFFFF_FFFF_FFFF_FFFF;
 }
 
-// The signed value of `x`, a value of the type of mask `m`.
 spec fn sv(x: u64, m: u64) int {
     return if x > m >> 1 {
         x as int - m as int - 1
@@ -50058,20 +46509,16 @@ spec fn sv(x: u64, m: u64) int {
     };
 }
 
-// `v` (at least 0) as a value of the type of mask `m`: its low bits, `v` modulo `2^w`. A sum, difference or
-// product of the type is the exact result wrapped: a difference `x - y` is `x + (2^w - y)`.
 spec fn wrap(v: int, m: u64) int {
     return v % (m as int + 1);
 }
 
-// `wrap(v, m)` is `r` where `v` is `q` times `2^w` plus `r`.
 lemma wrap_is(v: int, q: int, r: int, m: u64)
     requires 0 <= v && 0 <= r && r <= m as int && v == q * (m as int + 1) + r
     ensures wrap(v, m) == r
 {
     arith::mod_unique(v, q, r, m as int + 1);
 }
-// The signed value of a value `r` of the type, from 0 to `2^w - 1`, that is `s` modulo `2^w`, `s` within the signed range.
 lemma sv_of(r: int, s: int, m: u64)
     requires width(m)
     requires 0 <= r
@@ -50084,64 +46531,52 @@ lemma sv_of(r: int, s: int, m: u64)
     assert (r as u64) as int == r by {};
 }
 
-// `ubound`, `order_facts`: a value below `c` is at most `c - 1`.
 lemma ub_below(x: u64, c: u64)
     requires x < c
     ensures 1 <= c && x <= c - 1
 {}
 
-// `ubound`: a value at least 0 as a signed one clears its sign bit.
 lemma ub_nonneg(x: u64, m: u64)
     requires width(m) && x <= m && sv(x, m) >= 0
     ensures x <= m >> 1
 {}
 
-// `ubound`: at most a value `f` at most `u` is at most `u`, and below `f` at most `u - 1`.
 lemma ub_up(x: u64, f: u64, u: u64)
     requires x <= f && f <= u
     ensures x <= u
     ensures !(x < f) || 1 <= u && x <= u - 1
 {}
 
-// `ubound`, `lbound`: a signed range at or above 0 is the unsigned one.
 lemma ub_srange(x: u64, m: u64, lo: int, hi: int)
     requires width(m) && x <= m && lo <= sv(x, m) && sv(x, m) <= hi && lo >= 0
     ensures lo <= x as int && x as int <= hi
 {}
 
-// `ubound`, `at_most_of`, `upper_parts`: an `and` is at most each operand.
 lemma ub_and(x: u64, y: u64, ux: u64)
     requires x <= ux
     ensures (x & y) <= ux && (y & x) <= ux
 {}
 
-// `ubound`, `at_most_of`, `upper_parts`: a right shift by a count below the width keeps the order, and is at
-// most its operand.
 lemma ub_lshr(x: u64, hi: u64, s: u64)
     requires x <= hi && s < 64
     ensures x >> s <= hi >> s && x >> s <= x
 {}
 
-// `ubound`: a remainder by a nonzero constant is below it.
 lemma ub_urem(x: u64, d: u64)
     requires d != 0
     ensures x % d <= d - 1
 {}
 
-// `ubound`, `at_most_of`, `upper_parts`: a quotient by a nonzero constant keeps the order, and is at most its
-// operand.
 lemma ub_udiv(x: u64, hi: u64, d: u64)
     requires x <= hi && d != 0
     ensures x / d <= hi / d && x / d <= x
 {}
 
-// `ubound`: a left shift whose bound keeps every bit in the type.
 lemma ub_shl(x: u64, ux: u64, s: u64, m: u64)
     requires width(m) && x <= ux && s < 64 && ux <= m >> s
     ensures (x << s & m) <= ux << s
 {}
 
-// `ubound`: a product whose bounds multiply within the type.
 lemma ub_mul(x: u64, y: u64, ux: u64, uy: u64, m: u64)
     requires x <= ux && y <= uy && (uy == 0 || ux <= m / uy)
     ensures (x.wrapping_mul(y) & m) <= ux * uy
@@ -50151,31 +46586,26 @@ lemma ub_mul(x: u64, y: u64, ux: u64, uy: u64, m: u64)
     assert x.wrapping_mul(y) as int == x as int * y as int by {};
 }
 
-// `ubound`: a sum whose bounds add within the type.
 lemma ub_add(x: u64, y: u64, ux: u64, uy: u64, m: u64)
     requires width(m) && x <= ux && y <= uy && uy <= m && ux <= m - uy
     ensures (x.wrapping_add(y) & m) <= ux + uy
 {}
 
-// `ubound`: a difference with a constant at most the operand's least value.
 lemma ub_sub_const(x: u64, lo: u64, hi: u64, k: u64, m: u64)
     requires width(m) && lo <= x && x <= hi && hi <= m && k <= lo
     ensures (x.wrapping_sub(k) & m) <= hi - k
 {}
 
-// `ubound`: a sign extension of a value whose bound clears its sign bit extends with zeros.
 lemma ub_sext(x: u64, ux: u64, ms: u64)
     requires width(ms) && x <= ux && ux <= ms >> 1
     ensures sv(x, ms) == x as int
 {}
 
-// `ubound`: a truncation keeps a value the narrower type holds, and any value is at most its mask.
 lemma ub_trunc(x: u64, ux: u64, m: u64)
     requires width(m) && x <= ux && ux <= m
     ensures (x & m) == x
 {}
 
-// `ubound`: a comparison is 0 or 1; a zero extension keeps the value, at most the operand type's mask.
 lemma ub_cmp_zext(c: bool, x: u64, m: u64)
     requires x <= m
     ensures if c {
@@ -50185,15 +46615,12 @@ lemma ub_cmp_zext(c: bool, x: u64, m: u64)
     } <= 1 && x <= m
 {}
 
-// `ubound`: the top set bit of a value at least `lo` is at or above `lo`'s.
 lemma top_bit_order(x: u64, lo: u64, rx: usize, rl: usize)
     requires 1 <= lo && lo <= x && rx < 64 && rl < 64
     requires x >> (63 - rx) as u64 == 1 && lo >> (63 - rl) as u64 == 1
     ensures rx <= rl
 {}
 
-// `ubound`: `clz` of a value at least `lo` (above 0) is at most `lo`'s (of a `w`-bit value, both less
-// `64 - w`); `ctz` of a value other than 0 is below the width, of 0 the width.
 lemma ub_zeros(x: u64, lo: u64)
     requires 1 <= lo && lo <= x
     ensures x.leading_zeros() <= lo.leading_zeros()
@@ -50203,50 +46630,41 @@ lemma ub_zeros(x: u64, lo: u64)
     top_bit_order(x, lo, x.leading_zeros(), lo.leading_zeros());
 }
 
-// `lbound`: a value above `c` is at least `c + 1`.
 lemma lb_above(x: u64, c: u64, m: u64)
     requires c < x && x <= m
     ensures c + 1 <= x
 {}
 
-// `lbound`, `order_decided`: a nonzero value is at least 1.
 lemma lb_nonzero(x: u64)
     requires x != 0
     ensures 1 <= x
 {}
 
-// `lbound`, `ubound`, `upper_parts`: a difference with a constant at most the operand's least value wraps
-// nowhere.
 lemma lb_sub_const(x: u64, lx: u64, d: u64, m: u64)
     requires width(m) && x <= m && lx <= x && d <= lx
     ensures (x.wrapping_sub(d) & m) == x - d && x - d >= lx - d
 {}
 
-// `lbound`, `offset_form`: a sum with `k` is a difference with `2^w - k`.
 lemma lb_add_as_sub(x: u64, k: u64, m: u64)
     requires width(m) && x <= m && k <= m
     ensures (x.wrapping_add(k) & m) == (x.wrapping_sub((m - k).wrapping_add(1) & m) & m)
 {}
 
-// `lbound`: two distinct values have a nonzero modular difference.
 lemma lb_sub_ne(x: u64, y: u64, m: u64)
     requires width(m) && x <= m && y <= m && x != y
     ensures (x.wrapping_sub(y) & m) >= 1
 {}
 
-// `lbound`: a difference where the left's least value exceeds the right's greatest wraps nowhere.
 lemma lb_sub_range(x: u64, y: u64, lx: u64, hy: u64, m: u64)
     requires width(m) && x <= m && y <= m && lx <= x && y <= hy && hy < lx
     ensures (x.wrapping_sub(y) & m) == x - y && x - y >= lx - hy
 {}
 
-// `lbound`: two distinct values have a nonzero xor.
 lemma lb_xor_ne(x: u64, y: u64, m: u64)
     requires width(m) && x <= m && y <= m && x != y
     ensures ((x ^ y) & m) >= 1
 {}
 
-// `lbound`: a select is at least the smaller arm, and an unsigned maximum at least the larger.
 lemma lb_select(c: bool, x: u64, y: u64, lx: u64, ly: u64)
     requires lx <= x && ly <= y
     ensures if c {
@@ -50269,7 +46687,6 @@ lemma lb_select(c: bool, x: u64, y: u64, lx: u64, ly: u64)
     }
 {}
 
-// `ubound`: a select is at most the larger arm, and an unsigned minimum at most the smaller.
 lemma ub_select(c: bool, x: u64, y: u64, hx: u64, hy: u64)
     requires x <= hx && y <= hy
     ensures if c {
@@ -50292,24 +46709,20 @@ lemma ub_select(c: bool, x: u64, y: u64, hx: u64, hy: u64)
     }
 {}
 
-// `lbound`: an `or` is at least each operand.
 lemma lb_or(x: u64, y: u64)
     ensures (x | y) >= x && (x | y) >= y
 {}
 
-// `srange`: an unsigned range below the sign bit is the signed one.
 lemma sr_unsigned(x: u64, lo: u64, hi: u64, m: u64)
     requires width(m) && lo <= x && x <= hi && hi <= m >> 1
     ensures lo as int <= sv(x, m) && sv(x, m) <= hi as int
 {}
 
-// `srange`: the unsigned least value of a value at least 0 as a signed one is a signed one too.
 lemma sr_least(x: u64, c: u64, m: u64)
     requires width(m) && x <= m && sv(x, m) >= 0 && c <= x
     ensures c as int <= sv(x, m)
 {}
 
-// `srange`: a select of the greater (smaller) of two values, or either, within the arms' ranges.
 lemma sr_select(a: int, b: int, al: int, ah: int, bl: int, bh: int)
     requires al <= a && a <= ah && bl <= b && b <= bh
     ensures if a >= b {
@@ -50360,7 +46773,6 @@ lemma sr_select(a: int, b: int, al: int, ah: int, bl: int, bh: int)
     }
 {}
 
-// `srange`: a sum with a constant where neither end leaves the type.
 lemma sr_add(x: u64, c: u64, m: u64)
     requires width(m) && x <= m && c <= m
     requires -((m >> 1) as int) - 1 <= sv(x, m) + sv(c, m) && sv(x, m) + sv(c, m) <= (m >> 1) as int
@@ -50382,7 +46794,6 @@ lemma sr_add(x: u64, c: u64, m: u64)
     sv_of(r, s, m);
 }
 
-// `srange`: a difference with a constant where neither end leaves the type.
 lemma sr_sub(x: u64, c: u64, m: u64)
     requires width(m) && x <= m && c <= m
     requires -((m >> 1) as int) - 1 <= sv(x, m) - sv(c, m) && sv(x, m) - sv(c, m) <= (m >> 1) as int
@@ -50407,7 +46818,6 @@ lemma sr_sub(x: u64, c: u64, m: u64)
     sv_of(r, s, m);
 }
 
-// `srange`: a product by a constant at least 0 where neither end leaves the type.
 lemma sr_mul(x: u64, c: u64, m: u64)
     requires width(m) && x <= m && c <= m >> 1
     requires -((m >> 1) as int) - 1 <= sv(x, m) * c as int && sv(x, m) * c as int <= (m >> 1) as int
@@ -50435,13 +46845,11 @@ lemma sr_mul(x: u64, c: u64, m: u64)
     sv_of(r, s, m);
 }
 
-// `srange`: a zero extension of a value at least 0 as a signed one keeps its signed value.
 lemma sr_zext(x: u64, ms: u64, md: u64)
     requires width(ms) && width(md) && ms <= md && x <= ms && sv(x, ms) >= 0
     ensures sv(x, md) == sv(x, ms)
 {}
 
-// `srange`: a sign extension keeps the signed value: its bits are that value wrapped to the wider type.
 lemma sr_sext(x: u64, ms: u64, md: u64)
     requires width(ms) && width(md) && ms <= md && x <= ms
     ensures sv(wrap(sv(x, ms) + md as int + 1, md) as u64, md) == sv(x, ms)
@@ -50461,37 +46869,31 @@ lemma sr_sext(x: u64, ms: u64, md: u64)
     sv_of(r, s, md);
 }
 
-// `range_fold`: a low mask less a value its bound keeps within the mask is their `xor`.
 lemma rf_sub_xor(k: u64, x: u64)
     requires (k & k.wrapping_add(1)) == 0 && x <= k
     ensures k - x == (x ^ k)
 {}
 
-// `range_fold`: the type's mask less any value is their `xor`.
 lemma rf_sub_xor_mask(x: u64, m: u64)
     requires width(m) && x <= m
     ensures (m.wrapping_sub(x) & m) == (x ^ m)
 {}
 
-// `range_fold`, `order_decided`: a remainder or quotient by a constant above the dividend's bound.
 lemma rf_urem(x: u64, hi: u64, c: u64)
     requires x <= hi && hi < c
     ensures x % c == x && x / c == 0
 {}
 
-// `range_fold`: a right shift that leaves nothing.
 lemma rf_lshr(x: u64, hi: u64, c: u64)
     requires x <= hi && c < 64 && hi >> c == 0
     ensures x >> c == 0
 {}
 
-// `range_fold`: an `and` with a low mask that covers the operand's bound.
 lemma rf_and(x: u64, hi: u64, c: u64)
     requires (c & c.wrapping_add(1)) == 0 && x <= hi && hi <= c
     ensures (x & c) == x
 {}
 
-// `range_fold`: a signed comparison with a constant that the signed range decides.
 lemma rf_signed(x: int, lo: int, hi: int, k: int)
     requires lo <= x && x <= hi
     ensures !(hi < k) || x < k
@@ -50500,28 +46902,23 @@ lemma rf_signed(x: int, lo: int, hi: int, k: int)
     ensures !(lo >= k) || x >= k
 {}
 
-// `range_fold`: values without the sign bit compare signed as unsigned, above a negative constant.
 lemma rf_signed_as_unsigned(x: u64, hi: u64, k: u64, m: u64)
     requires width(m) && x <= hi && hi <= m >> 1 && k <= m
     ensures !(k > m >> 1) || sv(x, m) > sv(k, m)
     ensures k > m >> 1 || sv(x, m) < sv(k, m) == x < k && sv(x, m) <= sv(k, m) == x <= k
 {}
 
-// `range_fold`: an unsigned comparison with a constant that every value up to the bound answers alike.
 lemma rf_unsigned(x: u64, hi: u64, k: u64)
     requires x <= hi
     ensures !(hi < k) || x < k && x != k
     ensures !(hi <= k) || x <= k
 {}
 
-// `at_most_of`, `upper_parts`, `room`: a difference that does not wrap is at most its first operand, below
-// it for a second operand above 0.
 lemma am_sub(x: u64, y: u64)
     requires y <= x
     ensures x - y <= x && (y == 0 || x - y < x)
 {}
 
-// `upper_parts`: below the lesser of two values is below each.
 lemma up_min(x: u64, u: u64, w: u64)
     requires x < if u < w {
         u
@@ -50531,40 +46928,33 @@ lemma up_min(x: u64, u: u64, w: u64)
     ensures x < u && x < w
 {}
 
-// `upper_parts`, `order_decided`: a remainder by a value at least 1 is below it and at most the dividend.
 lemma up_urem(w: u64, n: u64)
     requires n >= 1
     ensures w % n < n && w % n <= w
 {}
 
-// `order_facts`: a right shift that is not 0 has an operand of at least 1.
 lemma of_shr_nonzero(a: u64, k: u64)
     requires k < 64 && a >> k != 0
     ensures a >= 1
 {}
 
-// `equal_const`: `x == c` and `x <= f` give `c <= f`, and `f == c` where `f <= x` too.
 lemma ec_bounds(x: u64, c: u64, f: u64)
     requires x == c && x <= f
     ensures c <= f && (!(f <= x) || f == c)
 {}
 
-// `not_bound`: a value other than `k` moves its bound at `k` by one.
 lemma of_ne(x: u64, k: u64)
     requires x != k
     ensures !(k <= x) || k + 1 <= x
     ensures !(x <= k) || 1 <= k && x <= k - 1
 {}
 
-// `order_facts`: `x <s y` with `x` at least 0 is `x <u y`; `x >=s y` with `y` at least 0 is `x >=u y`.
 lemma of_slt_as_ult(x: u64, y: u64, m: u64)
     requires width(m) && x <= m && y <= m
     ensures !(sv(x, m) >= 0 && sv(x, m) < sv(y, m)) || x < y
     ensures !(sv(y, m) >= 0 && sv(x, m) >= sv(y, m)) || x >= y
 {}
 
-// `order_facts`: the smaller's bound from below bounds the larger, the larger's from above the smaller, one
-// apart where strict.
 lemma of_chain(lo: int, hi: int, d: int, l: int, h: int)
     requires d == 0 || d == 1
     requires lo + d <= hi
@@ -50572,7 +46962,6 @@ lemma of_chain(lo: int, hi: int, d: int, l: int, h: int)
     ensures !(hi <= h) || lo <= h - d
 {}
 
-// `order_facts`: below a value, a value is not 0; both values of a maximum are below what it is below.
 lemma of_below(x: u64, y: u64, u: u64, w: u64)
     requires x < y
     ensures 1 <= y
@@ -50583,45 +46972,37 @@ lemma of_below(x: u64, y: u64, u: u64, w: u64)
     }) || u < y && w < y
 {}
 
-// `shv_le`, `signed_counter`: a value at least 0 at most another as signed values is at most it unsigned.
 lemma shv(v: u64, e: u64, m: u64)
     requires width(m) && v <= m && e <= m && sv(v, m) >= 0 && sv(v, m) <= sv(e, m)
     ensures v <= e
 {}
 
-// `shv_le`: and below `n` where the other is `n - 1`.
 lemma shv_pred(v: u64, n: u64, m: u64)
     requires width(m) && v <= m && n <= m && sv(v, m) >= 0
     requires sv(v, m) <= sv(wrap(n as int + m as int, m) as u64, m)
     ensures v < n
 {}
 
-// `signed_counter`: up from 0 under `p <s n`, the counter is below `n` unsigned too.
 lemma sc_nonneg_below(p: u64, n: u64, m: u64)
     requires width(m) && p <= m && n <= m && sv(p, m) >= 0 && sv(p, m) < sv(n, m)
     ensures p < n
 {}
 
-// `signed_counter`: a step `k` up from within `[e, b]` where `b + k` stays in the type: by induction over the
-// iterations, the counter stays in `[e, max(e, b + k)]` and no step wraps.
 lemma sc_up(e: int, p: int, b: int, k: int, tmax: int)
     requires e <= p && p <= b && k > 0 && b + k <= tmax
     ensures e <= p + k && p + k <= b + k && p + k <= tmax
 {}
 
-// `signed_counter`: the mirror, a step down.
 lemma sc_down(e: int, p: int, b: int, k: int, tmin: int)
     requires b <= p && p <= e && k < 0 && b + k >= tmin
     ensures b + k <= p + k && p + k <= e && tmin <= p + k
 {}
 
-// `param_bounds`: a midpoint `lo + ((p - lo) >> c)` below `p` where `lo <u p`.
 lemma pb_mid(lo: u64, p: u64, c: u64)
     requires lo < p && c >= 1 && c < 64
     ensures lo + (p - lo >> c) < p
 {}
 
-// `param_bounds`: a midpoint `lo + (p - lo) / c` below `p` where `lo <u p`, for `c` at least 2.
 lemma pb_mid_div(lo: u64, p: u64, c: u64)
     requires lo < p && c >= 2
     ensures lo + (p - lo) / c < p
@@ -50631,13 +47012,11 @@ lemma pb_mid_div(lo: u64, p: u64, c: u64)
     arith::mul_le(2, c as int, d / c as int);
 }
 
-// `param_bounds`: `(lo + p) >> 1` below `p` where `lo <u p` and the start's bound keeps the sum in the type.
 lemma pb_half_sum(lo: u64, p: u64, m: u64)
     requires width(m) && lo < p && p <= m >> 1
     ensures lo + p <= m && lo + p >> 1 < p
 {}
 
-// `param_bounds`: a step down by at most the least value wraps nowhere (`p - 1` below a nonzero `p` too).
 lemma pb_down(p: u64, k: u64, lo: u64, m: u64)
     requires p <= m && lo <= p && k <= lo
     ensures wrap(p as int + m as int + 1 - k as int, m) == p as int - k as int && p - k <= p
@@ -50645,44 +47024,36 @@ lemma pb_down(p: u64, k: u64, lo: u64, m: u64)
     arith::mod_unique(p as int + m as int + 1 - k as int, 1, p as int - k as int, m as int + 1);
 }
 
-// `param_bounds`: a step up by `k` with room for it wraps nowhere.
 lemma pb_up(p: u64, k: u64, m: u64)
     requires k <= m && p <= m - k
     ensures wrap(p as int + k as int, m) == p as int + k as int && p <= p + k
 {}
 
-// `edge_ub`: one step `k` past a test `p <u c` is at most `c - 1 + k` where that stays in the type.
 lemma eu_below(p: u64, c: u64, k: u64, m: u64)
     requires c <= m && k <= m && p < c && c - 1 <= m - k
     ensures wrap(p as int + k as int, m) <= c as int - 1 + k as int
 {}
 
-// `edge_ub`: one step `k` past a test `p <=u c` is at most `c + k` where that stays in the type.
 lemma eu_at_most(p: u64, c: u64, k: u64, m: u64)
     requires c <= m && k <= m && p <= c && c <= m - k
     ensures wrap(p as int + k as int, m) <= c as int + k as int
 {}
 
-// `order_decided`: `x <u a + 1` fails where `a <u x` (the sum does not wrap).
 lemma od_succ(a: u64, x: u64, m: u64)
     requires a < x && x <= m
     ensures wrap(a as int + 1, m) == a as int + 1 && !(x < a + 1)
 {}
 
-// `order_decided`: `a - q == 0` fails where `q <u a`.
 lemma od_diff_nonzero(a: u64, q: u64)
     requires q < a
     ensures a - q != 0
 {}
 
-// `order_decided`: `a + 1 == 0` fails where `a` is below some value.
 lemma od_succ_nonzero(a: u64, f: u64, m: u64)
     requires f <= m && a < f
     ensures wrap(a as int + 1, m) != 0
 {}
 
-// `order_decided`, `chunk_end`: `n <u (k << s) + c` fails where `k <u n >> s` and `1 <= c <= 2^s`: the sum does not wrap and
-// is at most `n`.
 lemma od_chunk(k: u64, n: u64, s: u64, c: u64)
     requires s < 64 && k < n >> s && 1 <= c && c <= 1 << s
     ensures (k << s) as int + c as int <= n as int
@@ -50695,14 +47066,11 @@ lemma od_chunk(k: u64, n: u64, s: u64, c: u64)
     assert (k << s) as int == k as int * p as int by {};
 }
 
-// `order_decided`: a value at most `y - k` (`k` at least 1, `y` at least `k`) is below `y`.
 lemma od_less_k(x: u64, y: u64, k: u64)
     requires 1 <= k && k <= y && x <= y - k
     ensures x < y
 {}
 
-// `order_decided`, `product_le`: a row's element `q * w + z <u y` where `z <u w`, `q <u h` and `w * h` wraps
-// nowhere and is at most `y`.
 lemma od_row(q: u64, w: u64, z: u64, h: u64, y: u64)
     requires z < w && q < h && w as int * h as int <= y as int
     ensures q as int * w as int + z as int < y as int
@@ -50710,40 +47078,32 @@ lemma od_row(q: u64, w: u64, z: u64, h: u64, y: u64)
     arith::mul_le(q as int + 1, h as int, w as int);
 }
 
-// `order_decided`: `p + k <u y` where `p <u w - k`, `k <=u w` and `w <=u y`.
 lemma od_offset(p: u64, k: u64, w: u64, y: u64)
     requires k <= w && p < w - k && w <= y
     ensures p + k < y
 {}
 
-// `order_decided`: bounds that keep every value of `x` below every value of `y`, or none.
 lemma od_bounds(x: u64, y: u64, hx: u64, ly: u64, lx: u64, hy: u64)
     requires x <= hx && ly <= y && lx <= x && y <= hy
     ensures !(hx < ly) || x < y
     ensures !(lx >= hy) || !(x < y)
 {}
 
-// `offset_order`: `x <u y` holds where an upper value `u + s` of `x` has `u` at most `ya` and `s + 1 <= dy`
-// (`y` is `ya + dy`), or `u` below `ya` and `s <= dy`.
 lemma oo_below(x: int, u: int, s: int, ya: int, dy: int)
     requires x <= u + s && (u <= ya && s + 1 <= dy || u < ya && s <= dy)
     ensures x < ya + dy
 {}
 
-// `offset_order`: it fails where an upper value `u + s` of `y` meets `xa` (`x` is `xa + dx`) the same way: `y`
-// at most `x`.
 lemma oo_not_below(y: int, u: int, s: int, xa: int, dx: int)
     requires y <= u + s && (u <= xa && s <= dx || u < xa && s <= dx + 1)
     ensures y <= xa + dx
 {}
 
-// `room`: the room above a difference `a - k` that does not wrap is `k` more than `a`'s.
 lemma room_sub(a: u64, k: u64, ra: u64, m: u64)
     requires width(m) && a <= m && k <= a && ra <= m && a <= m - ra
     ensures a - k <= m - ra - k
 {}
 
-// `low_zeros`: a multiple of `p`, a divisor of `2^w`, wraps to a multiple of `p`.
 lemma lz_wrap(v: int, i: int, p: int, n: int, m: u64)
     requires v >= 0 && p >= 1 && v == i * p && m as int + 1 == n * p
     ensures wrap(v, m) % p == 0
@@ -50756,7 +47116,6 @@ lemma lz_wrap(v: int, i: int, p: int, n: int, m: u64)
     arith::mod_unique(v % mm, i - q * n, 0, p);
 }
 
-// `low_zeros`: a sum of multiples of `p` (the fewer low zeros of the two) is one, after the wrap.
 lemma lz_add(x: u64, y: u64, i: int, j: int, p: int, n: int, m: u64)
     requires p >= 1 && x as int == i * p && y as int == j * p && m as int + 1 == n * p
     ensures wrap(x as int + y as int, m) % p == 0
@@ -50764,7 +47123,6 @@ lemma lz_add(x: u64, y: u64, i: int, j: int, p: int, n: int, m: u64)
     lz_wrap(x as int + y as int, i + j, p, n, m);
 }
 
-// `low_zeros`: and so is a difference (`x + 2^w - y`).
 lemma lz_sub(x: u64, y: u64, i: int, j: int, p: int, n: int, m: u64)
     requires p >= 1 && x as int == i * p && y as int == j * p && m as int + 1 == n * p && y <= m
     ensures wrap(x as int + m as int + 1 - y as int, m) % p == 0
@@ -50772,15 +47130,11 @@ lemma lz_sub(x: u64, y: u64, i: int, j: int, p: int, n: int, m: u64)
     lz_wrap(x as int + m as int + 1 - y as int, i + n - j, p, n, m);
 }
 
-// `low_zeros`: a multiple of `p * r` is a multiple of `p` (the fewest of two counts holds for both).
 lemma lz_fewer(x: int, i: int, p: int, r: int)
     requires x == i * (p * r)
     ensures x == i * r * p
 {}
 
-// `low_zeros`: a product of a multiple of `p` and one of `q` is a multiple of `p * q`; a left shift by `s` is a
-// product by `2^s`. With `p * q` a divisor of `2^w` (else `2^w` itself, the count capped at the width), so is
-// the wrapped product.
 lemma lz_mul(x: u64, y: u64, i: int, j: int, p: int, q: int)
     requires x as int == i * p && y as int == j * q
     ensures x as int * y as int == i * j * (p * q)
@@ -50789,13 +47143,11 @@ lemma lz_mul(x: u64, y: u64, i: int, j: int, p: int, q: int)
     arith::mul_eq(j * q, x as int, i * p);
 }
 
-// `low_zeros`: an `and` has the low zeros of either operand.
 lemma lz_and(x: u64, y: u64, lo: u64)
     requires (lo & lo.wrapping_add(1)) == 0 && (x & lo) == 0
     ensures (x & y & lo) == 0 && (y & x & lo) == 0
 {}
 
-// `join_arg`: `p - k` (`k` at least 0) that does not wrap, of a `p <=s w`, is `<=s w` too.
 lemma jn_sle_sub(p: u64, k: u64, w: u64, m: u64)
     requires width(m) && p <= m && k <= m >> 1 && w <= m
     requires sv(p, m) <= sv(w, m) && -((m >> 1) as int) - 1 + k as int <= sv(p, m)
@@ -50804,9 +47156,6 @@ lemma jn_sle_sub(p: u64, k: u64, w: u64, m: u64)
     sr_sub(p, k, m);
 }
 
-// ---- The float rewrites, proved ----
-
-// `is_nan` and `regular` read the encodings: a NaN, a normal number.
 lemma is_nan_holds(v: f64, u: f32)
     ensures is_nan(T_F64, v.to_bits()) == (v != v)
     ensures is_nan(T_F32, u.to_bits()) == (u != u)
@@ -50817,8 +47166,6 @@ lemma regular_holds(v: f64, u: f32)
     ensures regular(T_F32, u.to_bits()) == u.is_normal()
 {}
 
-// The identities the folds apply without fast math (a NaN operand: a NaN, its payload the machine's):
-// -0.0 + v, 1.0 * v and v / 1.0 are v.
 lemma neg0_add_holds(v: f64, u: f32)
     ensures v != v || (f64::from_bits(0x8000000000000000) + v).to_bits() == v.to_bits()
     ensures u != u || (f32::from_bits(0x80000000) + u).to_bits() == u.to_bits()
@@ -50833,8 +47180,6 @@ lemma one_mul_holds(v: f64, u: f32)
     ensures u != u || (u / f32::from_bits(0x3F800000)).to_bits() == u.to_bits()
 {}
 
-// `fast_math`: without signed zeros, v + 0.0 is v (-0.0 gives 0.0, an equal value); without NaN and
-// infinities, v * 0.0 and v - v are 0.0 (v * 0.0 of a negative v is -0.0).
 lemma fast_math_holds(v: f64, u: f32)
     ensures v != v || v + 0.0 == v
     ensures u != u || u + 0.0f32 == u
@@ -50842,33 +47187,22 @@ lemma fast_math_holds(v: f64, u: f32)
     ensures !u.is_finite() || u * 0.0f32 == 0.0f32 && (u - u).to_bits() == 0
 {}
 
-// `exact_reciprocal`: a division by a power of two whose reciprocal is normal is the product by the
-// reciprocal, bit for bit (both round the same exact value once): the halves and quarters, f64 and f32.
 lemma reciprocal_holds(v: f64, u: f32)
     ensures v != v || (v / 2.0).to_bits() == (v * 0.5).to_bits() && (v / 4.0).to_bits() == (v * 0.25).to_bits()
     ensures u != u || (u / 2.0f32).to_bits() == (u * 0.5f32).to_bits() && (u / 4.0f32).to_bits() == (u * 0.25f32).to_bits()
     ensures v != v || (v / 0.5).to_bits() == (v * 2.0).to_bits()
 {}
 
-// ---- The integer rewrites, proved ----
-
-// `simplify`'s and `cancel`'s rewrites of integer operations, each against `le::int_fold`, the operations' meaning.
-
-// `le::int_fold`'s value of `op` on `x` and `y` at type `ty` (pointers of 8 bytes): the semantics the
-// rewrites below keep.
 spec fn folded(op: u8, ty: u8, x: u64, y: u64) u64 {
     let mut r: u64 = 0;
     let _ = le::int_fold(op, ty, 8, x, y, &mut r);
     return r;
 }
 
-// A value of the integer type `ty` (8 to 64 bits): its bits above the type's are 0.
 spec fn fits_type(ty: u8, x: u64) bool {
     return ty >= T_I8 && ty <= T_I64 && x == trunc_bits(x, type_bits(ty, 8));
 }
 
-// `simplify`'s identities of a constant second operand: `x + 0`, `x - 0`, `x | 0`, `x ^ 0`, the shifts by 0,
-// `x * 1`, `x /u 1` and `x & -1` are `x`; `x * 0` and `x & 0` are 0, `x | -1` is -1.
 lemma identities(ty: u8, x: u64)
     requires fits_type(ty, x)
     ensures folded(O_ADD, ty, x, 0) == x && folded(O_SUB, ty, x, 0) == x
@@ -50883,7 +47217,6 @@ lemma identities(ty: u8, x: u64)
     )
 {}
 
-// `x /s 1` is `x`, at each width.
 lemma sdiv_one_8(x: u64)
     requires fits_type(T_I8, x)
     ensures folded(O_SDIV, T_I8, x, 1) == x
@@ -50904,7 +47237,6 @@ lemma sdiv_one_64(x: u64)
     ensures folded(O_SDIV, T_I64, x, 1) == x
 {}
 
-// `x * -1` is `-x`: the product by `2^w - 1` is `(x << w) - x`, at each width.
 lemma mul_ones_8(x: u64)
     requires fits_type(T_I8, x)
     ensures folded(O_MUL, T_I8, x, 0xFF) == folded(O_NEG, T_I8, x, 0)
@@ -50933,7 +47265,6 @@ lemma mul_ones_64(x: u64)
     assert x.wrapping_mul(0xFFFFFFFFFFFFFFFF) == 0u64.wrapping_sub(x) by {};
 }
 
-// A sum with a negation is a difference, a difference with one a sum; an operation of a value with itself.
 lemma negations(ty: u8, x: u64, y: u64)
     requires fits_type(ty, x) && fits_type(ty, y)
     ensures folded(O_ADD, ty, x, folded(O_NEG, ty, y, 0)) == folded(O_SUB, ty, x, y)
@@ -50943,8 +47274,6 @@ lemma negations(ty: u8, x: u64, y: u64)
     ensures folded(O_SUB, ty, x, x) == 0 && folded(O_XOR, ty, x, x) == 0
 {}
 
-// `(x - y) - x`, `x - (x + y)` and `x - (y + x)` are `-y`, `x - (x - y)` is `y`; `cancel`: `(x + y) - x` is
-// `y`, `(x + y) - y` is `x`, `(x - y) + y` and `y + (x - y)` are `x`.
 lemma cancels(ty: u8, x: u64, y: u64)
     requires fits_type(ty, x) && fits_type(ty, y)
     ensures folded(O_SUB, ty, folded(O_SUB, ty, x, y), x) == folded(O_NEG, ty, y, 0)
@@ -50957,7 +47286,6 @@ lemma cancels(ty: u8, x: u64, y: u64)
     ensures folded(O_ADD, ty, y, folded(O_SUB, ty, x, y)) == x
 {}
 
-// A commutative operation takes its constant second.
 lemma commutes(ty: u8, x: u64, y: u64)
     requires fits_type(ty, x) && fits_type(ty, y)
     ensures folded(O_ADD, ty, x, y) == folded(O_ADD, ty, y, x) && folded(O_MUL, ty, x, y) == folded(O_MUL, ty, y, x)
@@ -50965,8 +47293,6 @@ lemma commutes(ty: u8, x: u64, y: u64)
     ensures folded(O_XOR, ty, x, y) == folded(O_XOR, ty, y, x)
 {}
 
-// `!(a < b)` (`xor` with 1 of a comparison) is the opposite comparison: `==` and `!=`, then the signed and
-// the unsigned orders, one code at a time.
 lemma opposite_eq(c: u16, ty: u8, x: u64, y: u64)
     requires c <= C_NE && fits_type(ty, x) && fits_type(ty, y)
     ensures le::icmp(opposite(c), ty, 8, x, y) == !le::icmp(c, ty, 8, x, y)
@@ -51021,14 +47347,10 @@ lemma opposites(c: u16, ty: u8, x: u64, y: u64)
     }
 }
 
-// `le::int_convert`'s value (`le::scalar_convert`'s) of integer conversion `op` of `x` from type `from` to
-// type `to`.
 spec fn converted(op: u8, from: u8, to: u8, x: u64) u64 {
     return le::int_convert(op, from, to, 8, x);
 }
 
-// `simplify`'s truncation of an extension (zero or sign) from `f` to `t` (wider) back to `g`: `x` itself at
-// `g == f`, `x` truncated to a narrower `g`, `x` extended alike to a wider one.
 lemma trunc_of_zext_same(f: u8, t: u8, x: u64)
     requires fits_type(f, x) && f < t && t <= T_I64
     ensures converted(O_TRUNC, t, f, converted(O_ZEXT, f, t, x)) == x
@@ -51076,14 +47398,12 @@ lemma trunc_of_zext_wide(f: u8, t: u8, g: u8, x: u64)
     ensures converted(O_TRUNC, t, g, converted(O_ZEXT, f, t, x)) == converted(O_ZEXT, f, g, x)
 {}
 
-// Integer types in order have widths in order, at most 64 bits.
 @prove_exhaustive
 lemma widths_order(g: u8, t: u8)
     requires g >= T_I8 && g < t && t <= T_I64
     ensures type_bits(g, 8) < type_bits(t, 8) && type_bits(t, 8) <= 64
 {}
 
-// Masks nest: the low `a` bits of the low `b` bits (`a <= b`) are the low `a` bits.
 lemma masks_nest(v: u64, a: u32, b: u32)
     requires a <= b && b <= 64
     ensures trunc_bits(trunc_bits(v, b), a) == trunc_bits(v, a)
@@ -51108,8 +47428,6 @@ lemma trunc_of_ext_wide(op: u8, f: u8, t: u8, g: u8, x: u64)
     }
 }
 
-// A truncation of a truncation is one; a zero extension of one is one; a bit count (at most 64) truncated
-// to 8 bits or more and extended back is itself.
 lemma conversions(s: u8, f: u8, g: u8, x: u64)
     requires fits_type(s, x) && g >= T_I8 && g < f && f < s && s <= T_I64
     ensures converted(O_TRUNC, f, g, converted(O_TRUNC, s, f, x)) == converted(O_TRUNC, s, g, x)
@@ -51122,24 +47440,16 @@ lemma conversions(s: u8, f: u8, g: u8, x: u64)
     ensures x > 64 || converted(O_ZEXT, g, s, converted(O_TRUNC, s, g, x)) == x
 {}
 
-// A product with a factor that is 0 unless the other is 0 (`x * -(x == 0)`, extended or negated) is 0.
 lemma zero_product(ty: u8, x: u64, f: u64)
     requires fits_type(ty, x) && fits_type(ty, f) && (x == 0 || f == 0)
     ensures folded(O_MUL, ty, x, f) == 0
     ensures folded(O_NEG, ty, 0, 0) == 0 && folded(O_SUB, ty, 0, 0) == 0
 {}
 
-// ---- The combining rules, proved ----
-
-// `simplify`'s, `range_check`'s, `bit_set`'s, `pow2_test`'s, `at_most`'s and `vec_minmaxes`'s rewrites, each
-// against `le::int_fold` and `le::icmp`.
-
-// All ones of type `ty`.
 spec fn ones(ty: u8) u64 {
     return trunc_bits(0xFFFFFFFFFFFFFFFF, type_bits(ty, 8));
 }
 
-// A sum with constants, the constants combined: `(x + a) + b`, `(x - a) + b` and `(x + a) - b`.
 lemma reassoc_8(x: u64, a: u64, b: u64)
     requires fits_type(T_I8, x) && fits_type(T_I8, a) && fits_type(T_I8, b)
     ensures folded(O_ADD, T_I8, folded(O_ADD, T_I8, x, a), b) == folded(O_ADD, T_I8, x, folded(O_ADD, T_I8, a, b))
@@ -51154,13 +47464,11 @@ lemma reassoc_16(x: u64, a: u64, b: u64)
     ensures folded(O_SUB, T_I16, folded(O_ADD, T_I16, x, a), b) == folded(O_ADD, T_I16, x, folded(O_SUB, T_I16, a, b))
 {}
 
-// The low 32 bits of a sum or difference: those of the operands' low 32 bits.
 lemma low32(u: u64, v: u64)
     ensures ((u & 0xFFFFFFFF).wrapping_sub(v) & 0xFFFFFFFF) == (u.wrapping_sub(v) & 0xFFFFFFFF)
     ensures (u.wrapping_add(v & 0xFFFFFFFF) & 0xFFFFFFFF) == (u.wrapping_add(v) & 0xFFFFFFFF)
 {}
 
-// `reassoc_32`'s sums of words, proved apart from the folds' facts.
 lemma sums32(x: u64, a: u64, b: u64)
     ensures ((x.wrapping_add(a) & 0xFFFFFFFF).wrapping_add(b) & 0xFFFFFFFF) == (x.wrapping_add(
         a.wrapping_add(b) & 0xFFFFFFFF,
@@ -51206,8 +47514,6 @@ lemma reassoc_64(x: u64, a: u64, b: u64)
     ensures folded(O_SUB, T_I64, folded(O_ADD, T_I64, x, a), b) == folded(O_ADD, T_I64, x, folded(O_SUB, T_I64, a, b))
 {}
 
-// A shift back by the same constant keeps the bits both keep: `x << k >> k` is `x & (ones >> k)`,
-// `x >> k << k` is `x & (ones << k)`.
 lemma shift_pair_8(x: u64, k: u64)
     requires fits_type(T_I8, x) && k < type_bits(T_I8, 8) as u64
     ensures folded(O_LSHR, T_I8, folded(O_SHL, T_I8, x, k), k) == folded(O_AND, T_I8, x, ones(T_I8) >> k)
@@ -51252,8 +47558,6 @@ lemma shift_pair_64(x: u64, k: u64)
     )
 {}
 
-// A shift of a shift the same way by constants below the width: one shift by their sum below the width;
-// from the width up 0, or for an arithmetic shift the sign (a shift by the width less 1).
 lemma shift_shift_8(x: u64, a: u64, b: u64)
     requires fits_type(T_I8, x) && a < type_bits(T_I8, 8) as u64 && b < type_bits(T_I8, 8) as u64
     ensures a + b >= type_bits(T_I8, 8) as u64 || folded(O_SHL, T_I8, folded(O_SHL, T_I8, x, a), b) == folded(
@@ -51322,13 +47626,11 @@ lemma shift_shift_16(x: u64, a: u64, b: u64)
     )
 {}
 
-// An arithmetic shift by `a`, then by `b`, is one by `a + b`: proved apart from the folds' facts.
 lemma sar_sar(s: i64, a: u64, b: u64)
     requires a < 64 && b < 64 && a + b < 64
     ensures s >> a as i64 >> b as i64 == s >> (a + b) as i64
 {}
 
-// `shift_shift` at 32 bits, one shift operation at a time.
 lemma shl_shl_32(x: u64, a: u64, b: u64)
     requires fits_type(T_I32, x) && a < 32 && b < 32
     ensures a + b >= 32 || folded(O_SHL, T_I32, folded(O_SHL, T_I32, x, a), b) == folded(O_SHL, T_I32, x, a + b)
@@ -51365,7 +47667,6 @@ lemma ashr_ashr_32(x: u64, a: u64, b: u64)
     }
 }
 
-// `shift_shift` at 64 bits, one shift operation at a time.
 lemma shl_shl_64(x: u64, a: u64, b: u64)
     requires fits_type(T_I64, x) && a < 64 && b < 64
     ensures a + b >= 64 || folded(O_SHL, T_I64, folded(O_SHL, T_I64, x, a), b) == folded(O_SHL, T_I64, x, a + b)
@@ -51403,7 +47704,6 @@ lemma ashr_ashr_64(x: u64, a: u64, b: u64)
     ) by {};
 }
 
-// The lesser and the greater of `a` and `b`, unsigned and signed.
 spec fn umin(ty: u8, a: u64, b: u64) u64 {
     return ast::pick(le::icmp(C_ULT, ty, 8, a, b), a, b);
 }
@@ -51420,9 +47720,6 @@ spec fn smax(ty: u8, a: u64, b: u64) u64 {
     return ast::pick(le::icmp(C_SLT, ty, 8, a, b), b, a);
 }
 
-// Two comparisons of one value with two bounds: one with the lesser or the greater (`x <u a && x <u b` is
-// `x <u umin(a, b)`, `x >=u a || x >=u b` is `x >=u umin(a, b)`, the greater for the other two; signed the
-// same).
 lemma merge_bounds_8(x: u64, a: u64, b: u64)
     requires fits_type(T_I8, x) && fits_type(T_I8, a) && fits_type(T_I8, b)
     ensures (le::icmp(C_ULT, T_I8, 8, x, a) && le::icmp(C_ULT, T_I8, 8, x, b)) == le::icmp(
@@ -51663,7 +47960,6 @@ lemma merge_bounds_64(x: u64, a: u64, b: u64)
     )
 {}
 
-// `range_check`: `x` in [`lo`, `hi`] (unsigned or signed, `lo` at most `hi`) is `x - lo <=u hi - lo`.
 lemma range_holds_8(x: u64, lo: u64, hi: u64)
     requires fits_type(T_I8, x) && fits_type(T_I8, lo) && fits_type(T_I8, hi)
     ensures !le::icmp(C_ULE, T_I8, 8, lo, hi) || (le::icmp(C_ULE, T_I8, 8, lo, x) && le::icmp(C_ULE, T_I8, 8, x, hi)) == le::icmp(
@@ -51736,7 +48032,6 @@ lemma range_holds_64(x: u64, lo: u64, hi: u64)
     )
 {}
 
-// Bit `i` of `m` with bit `j` set: 1 at `j`, else `m`'s.
 lemma bit_or(m: u64, j: u64, i: u64)
     requires i < 64 && j < 64
     ensures ((m | 1u64 << j) >> i & 1) == if i == j {
@@ -51764,8 +48059,6 @@ lemma bit_or(m: u64, j: u64, i: u64)
     }
 }
 
-// `bit_set`: one more equality `x == c`, `c` within 64 above `lo`, is one more bit of the mask the test
-// `x - lo <=u span` and bit `x - lo` read.
 lemma bit_set_step_8(x: u64, lo: u64, span: u64, mask: u64, c: u64)
     requires fits_type(T_I8, x) && fits_type(T_I8, lo) && fits_type(T_I8, c) && span < 64 && folded(O_SUB, T_I8, c, lo) <= span
     ensures (x == c || folded(O_SUB, T_I8, x, lo) <= span && (mask >> folded(O_SUB, T_I8, x, lo) & 1) == 1) == (folded(
@@ -51828,12 +48121,10 @@ lemma bit_set_step_64(x: u64, lo: u64, span: u64, mask: u64, c: u64)
     }
 }
 
-// A power of two is a value of one set bit: the count of `pow2_holds_8` to `pow2_holds_64`, proved once.
 lemma one_bit(x: u64)
     ensures (x != 0 && (x & x - 1) == 0) == (x.count_ones() == 1)
 {}
 
-// `pow2_test`: `x != 0 && (x & (x - 1)) == 0` is `popcnt(x) == 1`, and `(x ^ (x - 1)) >u x - 1`.
 lemma pow2_holds_8(x: u64)
     requires fits_type(T_I8, x)
     ensures (x != 0 && folded(O_AND, T_I8, x, folded(O_SUB, T_I8, x, 1)) == 0) == (x.count_ones() == 1)
@@ -51890,7 +48181,6 @@ lemma pow2_holds_64(x: u64)
     one_bit(x);
 }
 
-// `at_most`: `x >> 1`, `x / d`, `x & m` and `x % d` are at most `x`.
 lemma at_most_holds_8(x: u64, d: u64, m: u64)
     requires fits_type(T_I8, x) && fits_type(T_I8, d) && fits_type(T_I8, m) && d != 0
     ensures le::icmp(C_ULE, T_I8, 8, folded(O_LSHR, T_I8, x, 1), x) && le::icmp(
@@ -51963,8 +48253,6 @@ lemma at_most_holds_64(x: u64, d: u64, m: u64)
     )
 {}
 
-// A signed order with a side at least 0 gives the unsigned one: `x <s y` with `x` at least 0, `x >=s y` with
-// `y` at least 0.
 lemma signed_as_unsigned_8(x: u64, y: u64)
     requires fits_type(T_I8, x) && fits_type(T_I8, y)
     ensures !(le::icmp(C_SGE, T_I8, 8, x, 0) && le::icmp(C_SLT, T_I8, 8, x, y)) || le::icmp(C_ULT, T_I8, 8, x, y)
@@ -51989,9 +48277,6 @@ lemma signed_as_unsigned_64(x: u64, y: u64)
     ensures !(le::icmp(C_SGE, T_I64, 8, y, 0) && le::icmp(C_SGE, T_I64, 8, x, y)) || le::icmp(C_UGE, T_I64, 8, x, y)
 {}
 
-// `vec_minmaxes`, per lane: a select of `x` or `y` by their order is their maximum or minimum (`lane_int`'s
-// SIMD_MAX and SIMD_MIN: the greater or lesser, signed or not), of `x - y` or `y - x` their absolute
-// difference (SIMD_ABS_DIFF).
 lemma select_minmax_8(x: u64, y: u64)
     requires fits_type(T_I8, x) && fits_type(T_I8, y)
     ensures if le::icmp(C_SGT, T_I8, 8, x, y) {
@@ -52120,8 +48405,6 @@ lemma select_minmax_64(x: u64, y: u64)
     } == x
 {}
 
-// The order facts: `x <u 1` is `x == 0`; `x <u (x + 1) >> 1`, `x <u x - w` (`w <=u x`) and `x <u a + 1`
-// (`a <u x`) fail where the sum does not wrap.
 lemma order_facts_8(x: u64, w: u64, a: u64)
     requires fits_type(T_I8, x) && fits_type(T_I8, w) && fits_type(T_I8, a)
     ensures le::icmp(C_ULT, T_I8, 8, x, 1) == (x == 0)
@@ -52154,11 +48437,6 @@ lemma order_facts_64(x: u64, w: u64, a: u64)
     ensures !le::icmp(C_ULT, T_I64, 8, a, x) || !le::icmp(C_ULT, T_I64, 8, x, folded(O_ADD, T_I64, a, 1))
 {}
 
-// ---- Extended algebraic, range, overflow, 128-bit and float rewrites, proved ----
-
-// `fold_checked` and `checked_range`: `x - x` never overflows (signed or unsigned); unsigned `a - b`
-// never underflows when `lbound(a) >= ubound(b)`; signed `a op b` never overflows when the exact
-// interval `[rlo, rhi]` lies within `[tmin, tmax]`.
 lemma checked_sub_self_safe(ty: u8, x: u64)
     requires fits_type(ty, x)
     ensures folded(O_SUB, ty, x, x) == 0
@@ -52216,7 +48494,6 @@ lemma checked_signed_interval_safe(a: int, b: int, al: int, ah: int, bl: int, bh
     mul_interval_bounds(a, b, al, ah, bl, bh);
 }
 
-// `srange`: `O_NEG`, `O_AND` with non-negative constant, `O_LSHR`, `O_ASHR`, `O_SDIV` and `O_SREM`.
 lemma srange_extra_holds(x: i64, al: i64, ah: i64, c: i64, s: u64)
     requires al <= x && x <= ah
     ensures !(al > i64::MIN) || -ah <= -x && -x <= -al
@@ -52228,9 +48505,6 @@ lemma srange_extra_holds(x: i64, al: i64, ah: i64, c: i64, s: u64)
     ensures c <= 0 || al < 0 || 0 <= x % c && x % c <= c - 1
 {}
 
-// `range_fold` and `divide_signed`: non-negative signed division/remainder equals unsigned, non-negative
-// signed pow2 division/remainder equals `lshr`/`and`, non-negative `ashr` equals `lshr`, and non-negative
-// `sext` equals `zext`.
 lemma sdiv_nonneg_as_udiv_8(x: u64, y: u64)
     requires fits_type(T_I8, x) && fits_type(T_I8, y) && y != 0 && x <= 0x7F && y <= 0x7F
     ensures folded(O_SDIV, T_I8, x, y) == folded(O_UDIV, T_I8, x, y)
@@ -52296,7 +48570,6 @@ lemma ashr_sext_nonneg(f: u8, t: u8, x: u64, s: u64)
     if f == T_I8 || f == T_I16 || f == T_I32 {} else {}
 }
 
-// `range_fold`: two-operand disjoint unsigned and signed range comparisons.
 lemma rf_cmp_ranges_u(x: u64, y: u64, lx: u64, hx: u64, ly: u64, hy: u64)
     requires lx <= x && x <= hx && ly <= y && y <= hy
     ensures !(hx < ly) || x < y && x <= y && x != y && !(x == y) && !(x > y) && !(x >= y)
@@ -52313,8 +48586,6 @@ lemma rf_cmp_ranges_s(x: int, y: int, lx: int, hx: int, ly: int, hy: int)
     ensures !(lx >= hy) || x >= y && !(x < y)
 {}
 
-// `simplify` and `cancel`: double unary cancellation, `-(x - y) == y - x`, bitwise complement,
-// XOR cancellation, absorption and idempotence.
 lemma unary_and_bitwise_laws(ty: u8, x: u64, y: u64)
     requires fits_type(ty, x) && fits_type(ty, y)
     ensures folded(O_NEG, ty, folded(O_NEG, ty, x, 0), 0) == x
@@ -52330,7 +48601,6 @@ lemma unary_and_bitwise_laws(ty: u8, x: u64, y: u64)
     ensures folded(O_OR, ty, folded(O_OR, ty, x, y), x) == folded(O_OR, ty, x, y)
 {}
 
-// `add_pair`: constant reassociation for bitwise `and`, `or`, `xor` and wrapping `mul`.
 lemma reassoc_bit(ty: u8, x: u64, a: u64, b: u64)
     requires fits_type(ty, x) && fits_type(ty, a) && fits_type(ty, b)
     ensures folded(O_AND, ty, folded(O_AND, ty, x, a), b) == folded(O_AND, ty, x, folded(O_AND, ty, a, b))
@@ -52353,7 +48623,6 @@ lemma reassoc_mul_mod(x: int, a: int, b: int, m: int)
     assert x * a * b == x * (a * b) by {};
 }
 
-// `simplify`: `O_SEXT(O_SEXT(x)) == O_SEXT(x)` and `O_SEXT(O_ZEXT(x)) == O_ZEXT(x)`.
 lemma ext_chain_sext_sext_8_16(s: u8, x: u64)
     requires fits_type(T_I8, x) && (s == T_I32 || s == T_I64)
     ensures converted(O_SEXT, T_I16, s, converted(O_SEXT, T_I8, T_I16, x)) == converted(O_SEXT, T_I8, s, x)
@@ -52375,7 +48644,6 @@ lemma ext_chain_sext_zext(g: u8, f: u8, s: u8, x: u64)
     if g == T_I8 && f == T_I16 && s == T_I32 {} else if g == T_I8 && f == T_I16 && s == T_I64 {} else if g == T_I8 && f == T_I32 && s == T_I64 {} else {}
 }
 
-// `shift_pair`: `(x >>s k) << k == x & (ones << k)` at each integer width.
 lemma ashr_shl_mask_8(x: u64, k: u64)
     requires fits_type(T_I8, x) && k >= 1 && k < 8
     ensures folded(O_SHL, T_I8, folded(O_ASHR, T_I8, x, k), k) == folded(O_AND, T_I8, x, 0xFFu64 << k & 0xFF)
@@ -52413,7 +48681,6 @@ lemma ashr_shl_mask_64(x: u64, k: u64)
     ashr_shl_word64(x as i64, k);
 }
 
-// `simplify`: impossible bitmask equalities and equality cancellation across `not`/`neg`.
 lemma icmp_mask_and_unary(ty: u8, x: u64, y: u64, m: u64, k: u64)
     requires fits_type(ty, x) && fits_type(ty, y) && fits_type(ty, m) && fits_type(ty, k)
     ensures (k & ~m & ones(ty)) == 0 || folded(O_AND, ty, x, m) != k
@@ -52432,7 +48699,6 @@ spec fn w128_hi(op: u8, xl: u64, xh: u64, yl: u64, yh: u64) u64 {
     return h;
 }
 
-// `simplify_wide` on 128-bit integers: algebraic identities and negation simplifications against `le::int128_fold`.
 lemma wide_identities_holds(xl: u64, xh: u64, yl: u64, yh: u64)
     ensures w128_lo(O_MUL, xl, xh, 0, 0) == 0 && w128_hi(O_MUL, xl, xh, 0, 0) == 0
     ensures w128_lo(O_AND, xl, xh, 0, 0) == 0 && w128_hi(O_AND, xl, xh, 0, 0) == 0
@@ -52580,7 +48846,6 @@ lemma wide_div_one_holds(x: u128, s: i128)
     ensures s / 1i128 == s && s % 1i128 == 0
 {}
 
-// Strict IEEE-754 float identities, `O_FCMP` laws, and `fast_math` subtraction by ±0.0.
 lemma float_extra_holds(v: f64, u: f32, w: f64)
     ensures (--v).to_bits() == v.to_bits() && (--u).to_bits() == u.to_bits()
     ensures v != v || (v - 0.0).to_bits() == v.to_bits()
@@ -52592,7 +48857,6 @@ lemma float_extra_holds(v: f64, u: f32, w: f64)
     ensures -v < -w == w < v && -v <= -w == w <= v && -v == -w == (w == v)
 {}
 
-// Proved `ARITH_NUW` / `ARITH_NSW` monotonic comparisons and signed range preservation (`opt::fold`, `srange`).
 lemma nuw_nsw_arith_holds(xu: u64, yu: u64, xs: i64, k: i64, lo: i64, hi: i64)
     requires xu as int + yu as int <= u64::MAX as int
     requires lo <= xs && xs <= hi
@@ -52603,7 +48867,6 @@ lemma nuw_nsw_arith_holds(xu: u64, yu: u64, xs: i64, k: i64, lo: i64, hi: i64)
     ensures lo + k <= xs + k && xs + k <= hi + k
 {}
 
-// Proved `DIV_EXACT` / `ARITH_NUW` / `ARITH_NSW` cancellation identities (`opt::fold`).
 lemma exact_div_identities(x: int, q: int, c: int)
     requires c > 0 && x >= 0 && x % c == 0
     requires q >= 0
@@ -52614,8 +48877,6 @@ lemma exact_div_identities(x: int, q: int, c: int)
     arith::mod_unique(q * c, q, 0, c);
 }
 
-// Signed exact division by `2^k` matches arithmetic right shift `ashr` (`opt::strength`):
-// any in-range exact multiple `xs = q << k` recovers `q` under `>> k` and has zero low `k` bits.
 lemma exact_sdiv_pow2_ashr(q: i64, k: i64)
     requires 1 <= k && k < 63
     requires q >= i64::MIN >> k && q <= i64::MAX >> k
@@ -52634,8 +48895,6 @@ lemma exact_sdiv_pow2_ashr(q: i64, k: i64)
     }
 }
 
-// Proved non-NaN and no-`-0.0` float identities (`AF_NONNAN | AF_NO_NEG0`): `x + 0.0 == x` bitwise and
-// IEEE-754 min/max commutativity without `vzr` signed-zero replay.
 lemma float_no_neg0_identities(x: f64, y: f64, u: f32, v: f32)
     requires x == x && x.to_bits() != 0x8000000000000000
     requires y == y && y.to_bits() != 0x8000000000000000
@@ -52681,7 +48940,6 @@ lemma float_no_neg0_identities(x: f64, y: f64, u: f32, v: f32)
     }.to_bits()
 {}
 
-// Proved known-zero bit folding (`KZERO_*`) and aligned pointer offset preservation (`ALIGN_KEY`).
 lemma known_zero_and_fold(x: u64, kz: u64, m: u64, align: u64, off: u64)
     requires (x & kz) == 0 && (kz & m) == m
     requires align >= 2 && (align & align - 1) == 0 && (x & align - 1) == 0 && (off & align - 1) == 0
@@ -52689,7 +48947,6 @@ lemma known_zero_and_fold(x: u64, kz: u64, m: u64, align: u64, off: u64)
     ensures (x.wrapping_add(off) & align - 1) == 0
 {}
 
-// Proved known-one bit folds (`KONE_*`) and carry-aware `Tnum` addition (`Opt::tnum_add`).
 lemma tnum_kone_and_or_fold(x: u64, ko: u64, m: u64)
     requires (x & ko) == ko && (ko & m) == m
     ensures (x & m) == m
@@ -52709,7 +48966,6 @@ lemma tnum_add_sound(a: u64, b: u64, kz_a: u64, ko_a: u64, kz_b: u64, ko_b: u64)
     ).1
 {}
 
-// Whether body `b` has a run of stores of 0 `Opt::zero_fills` makes one fill, `w`, `z` and `out` scratch.
 fn has_zero_fill(
     pk: &Package,
     b: &Body,
@@ -52724,7 +48980,6 @@ fn has_zero_fill(
         let bk = b.blocks[k];
         let end = bk.start + bk.len;
         let mut i = bk.start;
-        // Each step moves `i` past one window of at least one instruction.
         while i < end {
             if !zero_store(pk, b, i) {
                 i += 1;
@@ -52741,7 +48996,6 @@ fn has_zero_fill(
     return false;
 }
 
-// Whether `b` copies all of a slot through its address (`Opt::results_in_place`' candidates).
 const fn whole_slot_copy(b: &Body) bool {
     for i in 0..b.insts.len() {
         let t = b.insts[i];
@@ -52754,7 +49008,6 @@ const fn whole_slot_copy(b: &Body) bool {
     return false;
 }
 
-// Whether instruction `i` of `b` stores 0, a scalar's of at most 8 bytes.
 const fn zero_store(pk: &Package, b: &Body, i: u32) bool {
     let t = b.insts[i as usize];
     return t.op == O_STORE && (t.aux & MEM_VOLATILE) == 0 && type_bytes(b.type_of(t.b), pk.ptr_bytes) <= 8 && const_bits(
@@ -52763,15 +49016,10 @@ const fn zero_store(pk: &Package, b: &Body, i: u32) bool {
     ).unwrap_or(1) == 0;
 }
 
-// From store of 0 `i` of a block that ends before `end`, the stores through its address into `w` (each one, its
-// bytes, whether it stores 0) up to the first instruction that is neither such a store nor a pure operation
-// that cannot trap: no instruction in between reads memory or writes bytes those stores may share. That
-// instruction's index.
 fn zero_window(pk: &Package, b: &Body, i: u32, end: u32, w: &mut Vector<(u32, i64, i64, bool)>) u32 {
     let a = b.insts[i as usize].a;
     w.truncate(0);
     let mut j = i;
-    // Each step reads one instruction of the block.
     while j < end {
         let u = b.insts[j as usize];
         if u.op == O_STORE && (u.aux & MEM_VOLATILE) == 0 && u.a == a {
@@ -52785,14 +49033,6 @@ fn zero_window(pk: &Package, b: &Body, i: u32, end: u32, w: &mut Vector<(u32, i6
     return j;
 }
 
-// The ranges of window `w` (`zero_window`) through address `a` of `b` one fill writes into `out` (start, end,
-// the first of their stores in the block): each range two stores of 0 or more cover without a gap, of at
-// least RUN_FILL bytes, that no other store of the window writes into. With `pairs` (`Package.store_pairs`:
-// the generator joins stores of 8 bytes by pairs), only a range with a store of less than 8 bytes, of at
-// most FILL_INLINE or at least FILL_CALL bytes, at offset 0 or of a slot's address (an address the
-// generators fold, where another base takes one more instruction). Without `inline` (`Package.fill_inline`:
-// a fill is a call at every size), only a range of at least FILL_CALL bytes. `z` scratch: the stores of 0 by offset
-// (biased past the sign) then window index.
 fn fill_ranges(
     b: &Body,
     a: Value,
@@ -52812,7 +49052,6 @@ fn fill_ranges(
     }
     z.sort();
     let mut s: usize = 0;
-    // Each step takes the stores of one range.
     while s < z.len() {
         let (q0, lo, h0, _) = w[(z[s] & 0xFFFFFFFF) as usize];
         let mut hi = h0;
@@ -52847,8 +49086,6 @@ fn fill_ranges(
     }
 }
 
-// Whether `(op, ty)` is an associative integer operation eligible for `Opt::reassociate` (skips `i8`
-// boolean `O_AND`/`O_OR` chains matched by `FOLD_BRCONJ`/`FOLD_CCMP`).
 const fn reassoc_op(op: u8, ty: u8) bool {
     if !is_int(ty) || ty == T_I128 || is_vec(ty) {
         return false;
@@ -52856,14 +49093,10 @@ const fn reassoc_op(op: u8, ty: u8) bool {
     return op == O_ADD || op == O_MUL || op == O_XOR || (op == O_AND || op == O_OR) && ty != T_I8;
 }
 
-// Extra instruction cost when `reassociate` pairs fold classes `(fk0, fk1)`: pairing two foldable
-// operands (`FK_FOLD` = 2) or a foldable operand with an `O_ICONST` (`FK_CONST` = 1) prevents one arm64
-// shifted/inverted/multiply-add fold.
 const fn reassoc_extra(fk0: u8, fk1: u8) u32 {
     return ast::pick(fk0 == 2 && fk1 != 0 || fk1 == 2 && fk0 != 0, 1u32, 0u32);
 }
 
-// Whether value `v` is an `O_ICONST` equal to the all-ones bitmask for `bits`.
 const fn is_all_ones_const(b: &Body, v: Value, bits: u32) bool {
     if v == VNONE || (v & (VPARAM | VFLAG)) != 0 || b.insts[v as usize].op != O_ICONST {
         return false;
@@ -52877,8 +49110,6 @@ const fn is_all_ones_const(b: &Body, v: Value, bits: u32) bool {
     return ((t.a as u64 | t.b as u64 << 32) & m) == m;
 }
 
-// ---- Post-opt function merging (exact + 1-constant-diff) & cold_args outlining ----
-
 const fn same_code_body_nocpu(a: &Body, b: &Body, keep_debug: bool) bool {
     if keep_debug && (a.locs != b.locs || a.lines != b.lines) {
         return false;
@@ -52886,14 +49117,11 @@ const fn same_code_body_nocpu(a: &Body, b: &Body, keep_debug: bool) bool {
     return a.insts == b.insts && a.blocks == b.blocks && a.params == b.params && a.pool == b.pool && a.words == b.words && a.slots == b.slots && a.syms == b.syms && a.msgs == b.msgs && a.sig == b.sig && a.fmath == b.fmath && a.ct == b.ct && a.sec_params == b.sec_params && a.naked == b.naked && a.tail_call == b.tail_call;
 }
 
-// Monotonic feature rank so lower-feature (wider-compatibility) bodies sort before higher-feature ones.
 const fn cpu_rank(c: Cpu) u32 {
     return c.vector + c.flags().count_ones() as u32 * 4 + c.half as u32 * 2 + c.vec_bits.count_ones() as u32 + c.vec_mulw.count_ones() as u32 + c.vec_dot.count_ones() as u32 + (c.vec_perm3 != 0) as u32;
 }
 
-// Whether body `b` contains any instruction or parameter whose codegen can benefit from features
-// present in `hi` beyond `lo` (precondition: `lo.within(hi)`). When false, redirecting `hi -> lo`
-// preserves both target safety and generated code quality.
+// Precondition: `lo.within(hi)`. Returns false when redirecting `hi -> lo` preserves target safety and code quality.
 const fn cpu_differs_for_body(b: &Body, lo: Cpu, hi: Cpu) bool {
     if lo == hi {
         return false;
@@ -53041,8 +49269,6 @@ const fn merge_body_hash(b: &Body, mask_entry_consts: bool) u64 {
     return h;
 }
 
-// Whether bodies `a` and `b` are structurally identical except for exactly ONE entry-block scalar
-// `O_ICONST` or `O_SYMADDR` instruction, returning its index (or `NONE` if not a 1-const-diff match).
 const fn one_const_diff_idx(a: &Body, b: &Body) u32 {
     if a.insts.len() != b.insts.len() || a.blocks != b.blocks || a.params != b.params || a.pool != b.pool || a.words != b.words || a.slots != b.slots || a.msgs != b.msgs || a.sig != b.sig || a.fmath != b.fmath || a.ct != b.ct || a.cpu != b.cpu || a.naked != b.naked || a.tail_call != b.tail_call {
         return NONE;
@@ -53086,8 +49312,6 @@ const fn one_const_diff_idx(a: &Body, b: &Body) u32 {
     return diff;
 }
 
-// Append one scalar entry parameter `dty` (after `sig_np` fixed params, requires `!agg_ret`) to `b`,
-// replacing all uses of instruction `diff_i` with the new parameter and neutralizing `diff_i`.
 fn append_param_for_const(b: &mut Body, diff_i: u32, dty: u8) {
     let e = b.blocks[0];
     let p0 = e.param_start;
@@ -53097,7 +49321,6 @@ fn append_param_for_const(b: &mut Body, diff_i: u32, dty: u8) {
     let ret = b.pool[(b.sig + 2) as usize];
     let new_pid = p0 + sig_np;
     let old_end = p0 + total_np;
-    // Insert `dty` at `new_pid` in `b.params` and shift later blocks' `param_start`.
     let old_plen = b.params.len();
     b.params.push(0);
     let mut k = old_plen;
@@ -53187,6 +49410,7 @@ struct MfHashCtx {
 }
 
 const fn mf_hash_chunk(raw: *mut void, c: usize) {
+    // Safety: `raw` outlives `par::chunks`, `pk`/`elig` are read-only, and chunk `c` writes disjoint indices `lo..hi` of `out`.
     let cx = unsafe &*(raw as *const MfHashCtx);
     let pk = unsafe &*cx.pk;
     let lo = c * CS_CHUNK;
@@ -53197,17 +49421,14 @@ const fn mf_hash_chunk(raw: *mut void, c: usize) {
         }
         let b = &pk.bodies[pk.syms[s].def as usize];
         let h = merge_body_hash(b, cx.mask_const);
+        // Store `s + 1` in the low 32 bits so `0` unambiguously marks skipped symbols.
         unsafe *(cx.out + s) = h as u128 << 32 | s as u64 + 1;
     }
 }
 
-/// Post-opt identical and 1-constant-diff function merging (pre-codegen):
-/// - Phase 1 merges identical non-address-taken bodies (`SL_LOCAL` within the same `(unit, own)` piece,
-///   or non-`own` `pkg_internal` bodies whose callers are all non-`own`), redirecting all direct calls
-///   to the lowest-index canonical symbol and detaching duplicates so codegen compiles them once.
-/// - Phase 2 merges `>= 3` (or `>= 2` with `>= 40` insts) structurally identical non-recursive bodies
-///   that differ in a single entry-block `O_ICONST` or `O_SYMADDR` into one parameterized body.
-/// Clean and TUC-replayed builds make identical decisions.
+/// Merge identical and single-constant-diff non-address-taken bodies to the lowest-index canonical symbol.
+///
+/// Note: decisions are TUC-invariant so clean and cached builds emit byte-identical objects.
 pub(package) fn merge_funcs_jobs(pk: &mut Package, held_ref: &Vector<bool>, keep_dead_units: bool, jobs: u32) {
     let ns = pk.syms.len();
     if ns < 2 {
@@ -53275,7 +49496,6 @@ pub(package) fn merge_funcs_jobs(pk: &mut Package, held_ref: &Vector<bool>, keep
             }
         }
     }
-    // Phase 1: Exact identical-body merging.
     let mut elig = Vector::<bool>::new();
     fill(&mut elig, ns, false);
     let mut nelig: usize = 0;
@@ -53400,7 +49620,6 @@ pub(package) fn merge_funcs_jobs(pk: &mut Package, held_ref: &Vector<bool>, keep
             }
         }
     }
-    // Phase 2: 1-constant-diff parameterized function merging (`>= 3` bodies, or `>= 2` with `>= 40` insts).
     let mut pel = Vector::<bool>::new();
     fill(&mut pel, ns, false);
     let mut npel: usize = 0;
@@ -53440,8 +49659,6 @@ pub(package) fn merge_funcs_jobs(pk: &mut Package, held_ref: &Vector<bool>, keep
         }
     }
     pkeys.sort();
-    // Per symbol in a merged parameterized group: target canonical sym (`p_canon`), extra const inst (`p_inst`),
-    // and for `O_SYMADDR`, the package symbol id (`p_psym`).
     let mut p_canon = Vector::<u32>::new();
     let mut p_inst = Vector::<Inst>::new();
     let mut p_psym = Vector::<u32>::new();
@@ -53482,7 +49699,6 @@ pub(package) fn merge_funcs_jobs(pk: &mut Package, held_ref: &Vector<bool>, keep
                 if pbucket.len() - ai < min_grp {
                     continue;
                 }
-                // Try each distinct diff index found against `c`.
                 let mut group = Vector::<u32>::new();
                 let mut chosen_diff = NONE;
                 for bi in ai + 1..pbucket.len() {
@@ -53509,7 +49725,6 @@ pub(package) fn merge_funcs_jobs(pk: &mut Package, held_ref: &Vector<bool>, keep
                 if group.len() < min_grp || chosen_diff == NONE {
                     continue;
                 }
-                // Ensure no body in `group` calls another body in `group` (avoids mutating self/peer calls).
                 let mut internal_call = false;
                 for gi in 0..group.len() {
                     let gb = &pk.bodies[pk.syms[group[gi] as usize].def as usize];
@@ -53555,7 +49770,6 @@ pub(package) fn merge_funcs_jobs(pk: &mut Package, held_ref: &Vector<bool>, keep
     if !any_param {
         return;
     }
-    // Rewrite every caller body calling any symbol in `p_canon` using `Opt::before` + `Opt::rebuild`.
     let mut o = Opt::new();
     for bi in 0..pk.bodies.len() {
         let mut needs = false;
@@ -53649,7 +49863,7 @@ struct ColdArgSite {
     nargs: u8,
     ret: u32,
     cty: [u8; 8],
-    ckind: [u8; 8], // 0 = non-const, 1 = iconst, 2 = symaddr
+    ckind: [u8; 8],
     cval: [u64; 8],
     psig: [u32; 8],
 }
@@ -53671,10 +49885,7 @@ const fn same_cold_arg_key(a: &ColdArgSite, b: &ColdArgSite) bool {
     return true;
 }
 
-/// Partial-const cold-argument outlining (`cold_args`): within each `(unit, own)` piece, when `>= 3`
-/// `BLOCK_RARE` direct calls target the same callee with the same `>= 2` constant (`O_ICONST` /
-/// `O_SYMADDR`) arguments, share one `SL_LOCAL` cold wrapper that materializes those constants once and
-/// rewrite the call sites in place to pass only the remaining variable arguments.
+/// Share one `SL_LOCAL` cold wrapper when `>= 3` `BLOCK_RARE` direct calls in a piece pass the same `>= 2` constants.
 pub(package) fn outline_cold_args(pk: &mut Package) {
     let nb = pk.bodies.len();
     if nb == 0 {
@@ -53860,7 +50071,6 @@ pub(package) fn outline_cold_args(pk: &mut Package) {
                     dup += 1;
                 }
                 let ws = pk.add_symbol(&wname, SK_FUNC, SL_LOCAL);
-                // Build wrapper body: takes only non-const args, materializes constants, calls `rep.callee`.
                 let mut wb = Body::empty();
                 wb.lines.push(Loc { file: 0, line: 0, col: 0 });
                 wb.cpu = pk.cpu;
@@ -53922,7 +50132,6 @@ pub(package) fn outline_cold_args(pk: &mut Package) {
                 z.noinline = true;
                 z.internal = true;
                 z.rare_callee = true;
-                // Rewrite all `>= 3` cold call sites in place to call `ws` with variable args only.
                 for gi in 0..grp.len() {
                     let st = sites[grp[gi]];
                     let cb = pk.bodies.index_mut(st.body as usize);

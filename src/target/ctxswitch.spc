@@ -25,6 +25,7 @@ import target::table as tgt;
 import lir::ir as ir;
 import ast::ast as ast;
 
+// Frame layout (64B below return address): 48B GP CSRs + 8B MXCSR/x87cw; `sp + 64` is 16-aligned at entry.
 const SYSV_SWAP: str<'static> = M"(  .cfi_startproc
   pushq %rbp
   .cfi_adjust_cfa_offset 8
@@ -82,6 +83,7 @@ const SYSV_ENTRY: str<'static> = M"(  .cfi_startproc
   ud2
   .cfi_endproc)";
 
+// Frame layout (176B, 16-aligned): x19-x30 (96B), d8-d15 (64B), FPCR at +160; `sp` goes via `x2` since `str sp` is invalid.
 const A64_SWAP: str<'static> = M"(  .cfi_startproc
   sub  sp, sp, #176
   .cfi_def_cfa_offset 176
@@ -136,6 +138,9 @@ const A64_ENTRY: str<'static> = M"(  .cfi_startproc
   brk  #0
   .cfi_endproc)";
 
+// Frame layout (264B, 16-aligned for `movaps`, ret addr at +264): xmm6-15 (0..160), GP CSRs (160..224),
+// TEB StackBase/StackLimit/DeallocationStack (`gs:0x08/0x10/0x1478`, 224..248), MXCSR/x87cw (248..256),
+// TEB GuaranteedStackBytes (`gs:0x1748`, 256..260). TEB stack bounds are required by `__chkstk` and SEH.
 const WIN_SWAP: str<'static> = M"(  subq $264, %rsp
   .seh_stackalloc 264
   movaps %xmm6,    0(%rsp)
@@ -228,8 +233,6 @@ const WIN_ENTRY: str<'static> = M"(  pushq $0
   ud2
   .seh_endproc)";
 
-// The instructions of context operation `op` for x86-64 (`x64`; `win`: the Microsoft x64 convention) or
-// arm64, with their unwind directives, after the label.
 const fn lines(op: u16, x64: bool, win: bool) str<'static> {
     let swap = op == ir::SYS_CTXSWAP;
     if win && x64 {

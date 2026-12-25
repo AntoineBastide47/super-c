@@ -1,16 +1,14 @@
-// Text-based stubs (TAPI `.tbd`, version 4): the interface of an Apple SDK library without its code. A
-// file holds YAML documents, one per library (libSystem's lists its re-exported libraries after its
-// own); each names its install name, its re-exported libraries and its exported symbols per target.
-// The parser reads the YAML subset these files use: top-level keys, sequences of mappings whose items
-// start with `- `, flow sequences `[ ... ]` across lines, single-quoted and plain scalars.
+// TAPI version-4 `.tbd` stub parser for Apple SDK libraries (`link::macho`).
+// Consumes YAML stub bytes and target triples (e.g. `arm64-macos`) and produces zero-copy `Doc`
+// records holding `install-name`, exported symbol spans, and re-exported library spans.
+// Callers must keep the input byte slice `t` alive while dereferencing spans via `span`.
 
-/// How an exported name spells its symbols.
-pub(package) const E_PLAIN: u8 = 0; // the name itself
-pub(package) const E_OBJC_CLASS: u8 = 1; // `_OBJC_CLASS_$_` and `_OBJC_METACLASS_$_` before it
-pub(package) const E_OBJC_EH: u8 = 2; // `_OBJC_EHTYPE_$_` before it
-pub(package) const E_OBJC_IVAR: u8 = 3; // `_OBJC_IVAR_$_` before it
+/// Export symbol name-prefix kinds encoded in `Span.kind`.
+pub(package) const E_PLAIN: u8 = 0; /// symbol spelled verbatim
+pub(package) const E_OBJC_CLASS: u8 = 1; /// expands to `_OBJC_CLASS_$_` and `_OBJC_METACLASS_$_`
+pub(package) const E_OBJC_EH: u8 = 2; /// expands to `_OBJC_EHTYPE_$_`
+pub(package) const E_OBJC_IVAR: u8 = 3; /// expands to `_OBJC_IVAR_$_`
 
-/// Bytes `at .. at + len` of the file.
 pub(package) struct Span {
     pub(package) at: u32,
     pub(package) len: u32,
@@ -19,21 +17,18 @@ pub(package) struct Span {
 
 extend Span as Copy {}
 
-/// One library: its install name, the names it exports for the target, the install names of the
-/// libraries it re-exports.
 pub(package) struct Doc {
     pub(package) install: Span,
     pub(package) exports: Vector<Span>,
     pub(package) reexports: Vector<Span>,
 }
 
-// The top-level key whose sequence is being read.
 const K_OTHER: u8 = 0;
-const K_EXPORTS: u8 = 1; // `exports` and `reexports`: symbols this library provides
-const K_LIBS: u8 = 2; // `reexported-libraries`
+const K_EXPORTS: u8 = 1;
+const K_LIBS: u8 = 2;
 
-/// The libraries of stub file `t` for a target `want` names (`arm64-macos`), into `docs`. False when the
-/// file is not a version 4 stub.
+/// Parse TAPI v4 YAML documents from `t` matching any target in `want` into `docs`.
+/// Returns false if `t` is not a valid version-4 stub.
 pub(package) fn parse(t: []u8, want: []str, docs: &mut Vector<Doc>) bool {
     let n = t.len();
     let mut p: usize = 0;
@@ -41,7 +36,6 @@ pub(package) fn parse(t: []u8, want: []str, docs: &mut Vector<Doc>) bool {
     let mut item_ok = false;
     let mut in_doc = false;
     let mut items = Vector::<Span>::new();
-    // Each step consumes one line, or one key and its value.
     while p < n {
         let ls = p;
         while p < n && t[p] == b' ' {
@@ -87,7 +81,6 @@ pub(package) fn parse(t: []u8, want: []str, docs: &mut Vector<Doc>) bool {
                 p += 1;
             }
         }
-        // The key.
         let ks = p;
         while p < n && t[p] != b':' && t[p] != b'\n' {
             p += 1;
@@ -95,12 +88,12 @@ pub(package) fn parse(t: []u8, want: []str, docs: &mut Vector<Doc>) bool {
         if p >= n || t[p] != b':' {
             return false;
         }
+        // Safety: `ks <= p < t.len()` and YAML keys in TAPI stubs are ASCII bytes within `t`.
         let key = unsafe str::from_raw(t.as_ptr() + ks, p - ks);
         p += 1;
         while p < n && t[p] == b' ' {
             p += 1;
         }
-        // The value: a flow sequence, a scalar, or nothing (a block follows).
         items.truncate(0);
         if p < n && t[p] == b'[' {
             p += 1;
@@ -163,7 +156,7 @@ pub(package) fn parse(t: []u8, want: []str, docs: &mut Vector<Doc>) bool {
         for i in 0..items.len() {
             let mut s = items[i];
             s.kind = kind;
-            // `$ld$` names direct the static linker for older deployment targets; nothing binds them.
+            // `$ld$` symbols are legacy linker directives for older deployment targets, not bindable exports.
             if !span(t, s).starts_with("$ld$") {
                 docs.index_mut(d).exports.push(s);
             }
@@ -172,8 +165,9 @@ pub(package) fn parse(t: []u8, want: []str, docs: &mut Vector<Doc>) bool {
     return true;
 }
 
-/// The bytes of span `s` of `t`.
+/// View byte span `s` inside source buffer `t` as a borrowed `str`.
 pub(package) const fn span<'a>(t: Slice<'a, u8>, s: Span) str<'a> {
+    // Safety: `s` was produced by `scalar` over `t`, so `s.at + s.len <= t.len()` and bytes are UTF-8.
     return unsafe str::from_raw(t.as_ptr() + s.at as usize, s.len as usize);
 }
 
@@ -198,7 +192,6 @@ const fn skip_line(t: []u8, p: &mut usize) {
     }
 }
 
-// A scalar at `*p`: single-quoted, or plain to the end of the line (or a flow separator inside `[ ]`).
 const fn scalar(t: []u8, p: &mut usize) Span {
     let n = t.len();
     if t[*p] == b'\'' {
@@ -226,10 +219,8 @@ const fn scalar(t: []u8, p: &mut usize) Span {
     return Span { at: s as u32, len: (e - s) as u32, kind: 0 };
 }
 
-// The items of a flow sequence whose `[` precedes `*p`, into `items`; `*p` past its `]`.
 fn flow(t: []u8, p: &mut usize, items: &mut Vector<Span>) bool {
     let n = t.len();
-    // Each step consumes a separator or an item.
     while *p < n {
         let c = t[*p];
         if c == b']' {

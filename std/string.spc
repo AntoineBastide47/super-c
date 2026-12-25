@@ -1,37 +1,7 @@
-// The string module: the owning, growable UTF-8 `String`. Auto-imported as the prelude, so `String` is
-// in scope unqualified everywhere. The borrowed `str` view it builds on (the type of a string literal)
-// lives in the sibling `str` prelude module.
-//
-// Representation: the SMALL STRING OPTIMIZATION. `String` is a struct of a `repr` (an untagged union of two
-// same-sized layouts, 24 bytes on a 64-bit target and 12 on a 32-bit one) plus the allocator it was built
-// through:
-//   - Large { ptr, len, cap }: a heap buffer the value owns.
-//   - Small { data: [u8; SSO_CAP], len: u8 }; that many UTF-8 bytes stored INLINE, no allocation.
-// The union's last byte is `Small.len` and (little-endian) the most-significant byte of `Large.cap`. The
-// high bit of that byte is the discriminant: set => large (so `cap` keeps its real value in the remaining
-// bits), clear => small (a small length 0..=SSO_CAP always has its high bit clear). So a freshly built short
-// string lives entirely inline and the first push that crosses SSO_CAP bytes transitions it to the heap.
-//
-// The allocator `A` is a VALUE stored OUTSIDE the SSO union (`alloc: A`), so the same allocator instance
-// that made an allocation also releases it, which a stateful arena/pool handle requires (`alloc`/`dealloc`
-// never reconstruct a fresh `A`). A zero-sized allocator (`Global`) costs no space, so a `String<Global>` is
-// still exactly the union; a non-zero handle makes `String<A>` larger: the price of a stateful allocator.
-// `new()`/`from_str()`/... use a default-constructed allocator; build a stateful one with `new_in`/
-// `with_capacity_in`/`from_str_in` (the convenience constructors require `A: Default`).
-//
-// Bytes are UTF-8, length is tracked explicitly (no NUL terminator, embedded zeros are fine), appends are
-// amortised O(1), and bulk work goes through libc memcpy/memmove/memcmp. Every method reads the bytes
-// of the active representation (the heap block, or the inline array, which a pointer to it reaches
-// alone) and the length through `len()`; callers see no small/large split.
-//
-// Caveat: for a SMALL string `as_ptr()` points INTO the String value itself, so it is invalidated when the
-// String is moved/copied as well as when a mutation grows it onto the heap.
-//
-// Encapsulation: `String` is `pub` but its `repr`/`alloc` members are private; the Repr/Large/Small helper
-// types are module-private (their fields are `pub` only so `String`'s own methods can reach them).
-//
-// Borrowed raw access is available through `as_ptr` / `as_str`; higher-level borrowed iterators remain
-// out of scope until the prelude can express them without header cycles.
+// Owned, growable UTF-8 string (`String<A = Global>`) with small-string optimization (SSO).
+// Stores up to `sizeof(StringLarge) - 1` bytes inline and transitions to allocator `A` beyond
+// that threshold, using the high bit of the trailing discriminant byte to distinguish heap vs
+// inline storage. Also declares the `format`/`print`/`println`/`eprint`/`eprintln` builtins.
 
 import std::spec::seq as *;
 
@@ -47,8 +17,6 @@ extern "C" {
     fn fwrite(p: *const void, size: usize, n: usize, f: *mut FILE) usize;
 }
 
-// The standard output streams: `stdout` and `stderr` are macros over a per-target C object. wasm's C
-// library defines no such object: its streams come from `sc_stdio_stream` (`std::rt::libc`).
 @platform(macos | ios)
 extern "C" "stdio.h" {
     @import("__stdoutp")
@@ -97,7 +65,6 @@ fn std_err() *mut FILE {
     return unsafe __acrt_iob_func(2);
 }
 
-// Heap representation. `cap`'s top bit is the "is large" discriminant; its real value is the rest.
 struct StringLarge {
     @owned
     pub ptr: *mut u8,
@@ -105,31 +72,34 @@ struct StringLarge {
     pub cap: usize,
 }
 
-// Both numbers are DERIVED from the pointer width rather than written out. On a 32-bit target (wasm32)
-// `StringLarge` is 12 bytes, so a fixed 23-byte inline buffer would put the discriminant byte past `cap`
-// altogether: every heap string then read back as inline and printed its own header.
+// Derived from pointer width so 32-bit targets (wasm32) keep the discriminant byte aligned with `cap` MSB.
 const SSO_CAP: usize = sizeof(StringLarge) - 1;
 const LARGE_BIT: usize = 1 << sizeof(usize) * 8 - 1;
 
-// Inline representation: up to SSO_CAP UTF-8 bytes plus a 0..=SSO_CAP length whose high bit (the
-// discriminant) is always clear.
+// `data` uses `sizeof(StringLarge) - 1` instead of `SSO_CAP` so cross-module const lowering folds without resolving consts.
 struct StringSmall {
-    // Spelled out rather than `[u8; SSO_CAP]`: an array length that NAMES a const cannot be folded while
-    // lowering this type for a module typechecked before this one, which is what materializing a
-    // `const S: String` in another module does. A `sizeof` needs only the layout, so it folds there.
     pub data: [u8; sizeof(StringLarge) - 1],
     pub len: u8,
 }
 
-// The SSO union: the heap and inline layouts overlap in the same 24 bytes (the allocator lives beside it in
-// `String`, never inside this union).
 union StringRepr {
     pub large: StringLarge,
     pub small: StringSmall,
 }
 
-/// A growable, heap-owning byte string with a small inline buffer; not NUL-terminated (see `cstr`). A
-/// is the allocator of the large representation.
+/// Owned, growable UTF-8 string with inline small-string optimization.
+///
+/// Short strings live inline without allocation; longer strings allocate through `A`.
+/// Not NUL-terminated (use [`String::cstr`] when passing to C APIs).
+///
+/// Examples:
+///
+/// ```superc
+/// let mut s = String::from_str("hello");
+/// s.push_str(", world");
+/// assert(s.eq_str("hello, world"));
+/// assert(s.len() == 12);
+/// ```
 pub struct String<A: Allocator = Global>
     invariant self.repr.small.len < 0x80 ==> self.repr.small.len as usize <= SSO_CAP
     invariant self.repr.small.len >= 0x80 ==> self.repr.large.cap >= LARGE_BIT && self.repr.large.len <= self.repr.large.cap - LARGE_BIT && A::owns(
@@ -140,17 +110,14 @@ pub struct String<A: Allocator = Global>
     invariant self.repr.small.len >= 0x80 ==> block(self.repr.large.ptr).len() == (self.repr.large.cap - LARGE_BIT) as int
 {
     repr: StringRepr,
-    alloc: A, // the allocator the heap buffer (if any) was obtained through (private; zero-sized for Global)
+    alloc: A,
 }
 
-// A String owns its bytes, so it is safe to send to / share with another thread when its allocator is
-// (the raw buffer pointer would otherwise make it structurally neither).
 unsafe extend<A: Allocator> String<A> as Zeroable {}
 unsafe extend<A: Allocator + Send> String<A> as Send {}
 
 unsafe extend<A: Allocator + Sync> String<A> as Sync {}
 
-// Two-digit decimal lookup table ("00".."99") and powers of 10 for O(1) digit-count computation.
 const DEC_PAIRS: str<'static> = "00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
 
 const POW10_U64: [u64; 20] = [
@@ -358,7 +325,6 @@ lemma dec_digits_eq(value: u64, bits: usize, t: usize, th: u64, r: usize)
     }
 }
 
-// `floor(log2(value | 1)) * 1233 >> 12` underestimates `floor(log10(value))` by at most 1 (t in 0..=18).
 @always_inline
 const fn dec_digits_u64(value: u64) usize
     ensures |r| r as int == dec_len(value) && 1 <= r && r <= 20
@@ -401,7 +367,6 @@ unsafe const fn dec_write_8(p: *mut u8, n: u32)
     dec_write_4(p + 4, lo);
 }
 
-// Write the base-10 digits of `value` ending at `end` (caller reserved `dec_digits_u64(value)` bytes).
 @always_inline
 unsafe const fn dec_write_u64_end(end: *mut u8, value: u64)
     ensures true
@@ -444,12 +409,10 @@ unsafe const fn dec_write_u64_end(end: *mut u8, value: u64)
     }
 }
 
-// The bytes of an inline buffer in order.
 spec fn inline_view(data: []u8) Seq<u8> {
     return data.view();
 }
 
-// Digit count of `v` in base 16 (1..=16).
 spec fn hex_len(v: u64) int
     decreases v
 {
@@ -460,7 +423,6 @@ spec fn hex_len(v: u64) int
     };
 }
 
-// Digit count of `v` in base 2 (1..=64).
 spec fn bin_len(v: u64) int
     decreases v
 {
@@ -525,7 +487,6 @@ lemma hex_len_bounds(v: u64)
     }
 }
 
-// Digit count of `v` in base 10 (1..=20).
 spec fn dec_len(v: u64) int
     decreases v
 {
@@ -787,12 +748,11 @@ const fn pad_layout(n: usize, pad: usize, fill: u8, align: u8, first_is_minus: b
 }
 
 extend<A: Allocator> String<A> {
-    /// Its bytes in order: `s.len()` is its length, `s[i]` its byte `i`.
+    /// Specification model of the string bytes as `Seq<u8>`.
     pub spec fn view(self: &String<A>) Seq<u8> {
         return self.storage().take(self.length());
     }
 
-    // The bytes of the active representation: the heap block, or the inline buffer.
     spec fn storage(self: &String<A>) Seq<u8> {
         return if self.repr.small.len >= 0x80 {
             block(self.repr.large.ptr)
@@ -801,7 +761,6 @@ extend<A: Allocator> String<A> {
         };
     }
 
-    // The length of the active representation.
     spec fn length(self: &String<A>) int {
         return if self.repr.small.len >= 0x80 {
             self.repr.large.len as int
@@ -810,16 +769,12 @@ extend<A: Allocator> String<A> {
         };
     }
 
-    // --- representation helpers (private) ------------------------------------------------------.
-
-    // The high bit of the union's last byte: set for the heap layout, clear for the inline one.
     const fn is_large(self: &String<A>) bool
         ensures |r| r == self.repr.small.len >= 0x80
     {
         return self.repr.small.len >= 0x80;
     }
 
-    // Set the byte length in whichever representation is active (caller keeps a small length <= SSO_CAP).
     const fn set_len(self: &mut String<A>, n: usize)
         requires n <= self.capacity()
         ensures self.len() == n && self.capacity() == old(self.capacity()) && self.is_large() == old(self.is_large())
@@ -834,9 +789,6 @@ extend<A: Allocator> String<A> {
         }
     }
 
-    // Ensure the heap buffer holds at least `new_cap` bytes, transitioning inline -> heap if needed
-    // (copying the inline bytes out first). `new_cap` must exceed the inline budget. Allocates through the
-    // STORED allocator (a String buffer is a byte array, so the alignment is always 1).
     fn grow_to(self: &mut String<A>, new_cap: usize)
         requires new_cap < LARGE_BIT && new_cap > self.capacity()
         ensures self.is_large() && self.capacity() == new_cap && self.len() == old(self.len()) && self.view() == old(self.view())
@@ -846,7 +798,6 @@ extend<A: Allocator> String<A> {
             let p = (unsafe self.alloc.realloc(self.repr.large.ptr, cap, new_cap, 1)) as *mut u8;
             self.repr.large.ptr = p;
             self.repr.large.cap = new_cap + LARGE_BIT;
-            // The capacity's top bit is the inline length's high bit.
             assert self.repr.small.len >= 0x80 by {};
             return;
         }
@@ -861,17 +812,14 @@ extend<A: Allocator> String<A> {
         assert self.repr.small.len >= 0x80 by {};
     }
 
-    // --- construction --------------------------------------------------------------------------.
-
-    /// An empty string backed by an explicit allocator value (a stateful arena/pool handle, or a zero-sized
-    /// tag): inline, owns no heap yet. `small.len = 0` also clears the discriminant bit.
+    /// Creates an empty inline string using explicit allocator `alloc` without heap allocation.
     pub const fn new_in(alloc: A) String<A>
         ensures |r| r.view() == Seq::<u8>::empty()
     {
         return String::<A> { repr: StringRepr { small: StringSmall { len: 0 } }, alloc: alloc };
     }
 
-    /// Pre-size for `cap` bytes through an explicit allocator. Up to SSO_CAP stay inline (no allocation).
+    /// Creates an empty string backed by `alloc` with room for at least `cap` bytes (stays inline if `cap <= SSO_CAP`).
     pub fn with_capacity_in(mut alloc: A, cap: usize) String<A>
         panics if cap > SSO_CAP && cap >= LARGE_BIT
         ensures |r| r.len() == 0 && r.capacity() >= cap && r.view() == Seq::<u8>::empty()
@@ -880,7 +828,6 @@ extend<A: Allocator> String<A> {
             return String::<A> { repr: StringRepr { small: StringSmall { len: 0 } }, alloc: alloc };
         }
         if cap >= LARGE_BIT {
-            // The capacity's top bit is the discriminant.
             panic("String: capacity overflow");
         }
         let p = (unsafe alloc.alloc(cap, 1)) as *mut u8;
@@ -888,12 +835,11 @@ extend<A: Allocator> String<A> {
             repr: StringRepr { large: StringLarge { ptr: p, len: 0, cap: cap + LARGE_BIT } },
             alloc: alloc,
         };
-        // The capacity's top bit is the inline length's high bit.
         assert r.repr.small.len >= 0x80 by {};
         return r;
     }
 
-    /// A new string through an explicit allocator, holding a copy of `text`'s bytes.
+    /// Creates a string backed by `alloc` containing a copy of `text`.
     pub fn from_str_in(alloc: A, text: str) String<A>
         panics if text.len() > SSO_CAP && text.len() >= LARGE_BIT
         ensures |r| r.view() == text.view()
@@ -903,41 +849,34 @@ extend<A: Allocator> String<A> {
         return s;
     }
 
-    // --- capacity & length ---------------------------------------------------------------------.
-
-    /// Total bytes available before the next growth: the real heap capacity, or the inline budget.
+    /// Returns the byte capacity available before reallocation (heap capacity or inline SSO capacity).
     pub const fn capacity(self: &String<A>) usize
         ensures |r| self.repr.small.len >= 0x80 && r == self.repr.large.cap - LARGE_BIT || self.repr.small.len < 0x80 && r == SSO_CAP
     {
         if self.is_large() {
-            // Drop the discriminant bit.
             return self.repr.large.cap - LARGE_BIT;
         }
         return SSO_CAP;
     }
 
-    /// True when the length is 0.
+    /// Returns `true` if `self` contains zero bytes.
     pub const fn is_empty(self: &String<A>) bool
         ensures |r| r == (self.view().len() == 0)
     {
         return self.len() == 0;
     }
 
-    /// Guarantee room for `additional` more bytes, growing by doubling (amortised O(1) append). Stays
-    /// inline while the total fits in the inline budget.
+    /// Reserves capacity for at least `additional` more bytes with geometric growth (amortized O(1) append).
     pub fn reserve(self: &mut String<A>, additional: usize)
         panics if additional as int > self.capacity() as int - self.len() as int && additional as int + self.len() as int >= LARGE_BIT as int
         ensures self.len() == old(self.len()) && self.len() as int + additional as int <= self.capacity() as int
         ensures self.view() == old(self.view())
     {
-        // `capacity - len` cannot wrap, where `len + additional` could.
         if unlikely(additional > self.capacity() - self.len()) {
             self.grow_for(additional);
         }
     }
 
-    // The growth path of `reserve`, out of line so the check above stays small enough to inline into
-    // every append.
     @noinline
     fn grow_for(self: &mut String<A>, additional: usize)
         requires additional as int > self.capacity() as int - self.len() as int
@@ -946,7 +885,6 @@ extend<A: Allocator> String<A> {
         ensures self.view() == old(self.view())
     {
         let needed = self.checked_needed(additional);
-        // A capacity stays below LARGE_BIT, so doubling it cannot wrap.
         let mut new_cap = self.capacity() * 2;
         if new_cap >= LARGE_BIT {
             new_cap = LARGE_BIT - 1;
@@ -957,7 +895,7 @@ extend<A: Allocator> String<A> {
         self.grow_to(new_cap);
     }
 
-    /// Like `reserve`, but allocate exactly enough (no doubling slack).
+    /// Reserves capacity for at least `additional` more bytes without extra doubling slack.
     pub fn reserve_exact(self: &mut String<A>, additional: usize)
         panics if additional as int > self.capacity() as int - self.len() as int && additional as int + self.len() as int >= LARGE_BIT as int
         ensures self.len() == old(self.len()) && self.len() as int + additional as int <= self.capacity() as int
@@ -968,8 +906,6 @@ extend<A: Allocator> String<A> {
         }
     }
 
-    // `len + additional`, which must stay below LARGE_BIT: the capacity's top bit is the discriminant.
-    // Panics otherwise.
     const fn checked_needed(self: &String<A>, additional: usize) usize
         panics if additional as int + self.len() as int >= LARGE_BIT as int
         ensures |r| r < LARGE_BIT && r as int == self.len() as int + additional as int
@@ -980,10 +916,9 @@ extend<A: Allocator> String<A> {
         return self.len() + additional;
     }
 
-    /// Read-ahead sentinel padding: guarantee at least `n` zero bytes immediately after the logical end,
-    /// WITHOUT changing len. Code that establishes this may then over-read up to `n` bytes past the end
-    /// safely: e.g. a lexer whose scan loops rely on the trailing NUL to terminate (no per-byte bounds
-    /// check) or that reads 8-byte words. Pre-size with with_capacity(len+n) and this never reallocates.
+    /// Ensures at least `n` zero bytes exist immediately past `self.len()` without changing length.
+    ///
+    /// Enables safe read-ahead sentinel scans (for example lexers reading trailing NULs or word chunks).
     pub fn pad_nul(self: &mut String<A>, n: usize)
         panics if n as int > self.capacity() as int - self.len() as int && n as int + self.len() as int >= LARGE_BIT as int
         ensures self.len() == old(self.len()) && self.view() == old(self.view()) && self.len() as int + n as int <= self.capacity() as int
@@ -1009,11 +944,9 @@ extend<A: Allocator> String<A> {
         }
     }
 
-    // --- raw tail writes: for an external writer (a C vsnprintf/memcpy) that fills the spare region ------.
-
-    /// Reserve room for `additional` more bytes and return a writable pointer at the current end (into the
-    /// spare capacity, `capacity() - len()` bytes of it). Write up to that many bytes there, then commit them
-    /// with `advance_len`. The returned pointer is invalidated by any later growth: re-fetch after one.
+    /// Reserves room for `additional` bytes and returns a writable pointer to the spare region at `self.len()`.
+    ///
+    /// Commit written bytes with [`String::advance_len`]. Invalidated by any later reallocation.
     pub fn spare_mut(self: &mut String<A>, additional: usize) *mut u8
         panics if additional as int > self.capacity() as int - self.len() as int && additional as int + self.len() as int >= LARGE_BIT as int
         ensures self.len() == old(self.len()) && self.len() as int + additional as int <= self.capacity() as int
@@ -1030,8 +963,9 @@ extend<A: Allocator> String<A> {
         return unsafe (p + self.len());
     }
 
-    /// Grow the length by `n` bytes written into the spare region via `spare_mut`. Caller guarantees
-    /// `len() + n <= capacity()` and that those `n` bytes were initialised.
+    /// Increases length by `n` bytes previously initialized through [`String::spare_mut`].
+    ///
+    /// Callers must ensure `self.len() + n <= self.capacity()` and that all `n` bytes are initialized.
     pub const fn advance_len(self: &mut String<A>, n: usize)
         requires self.len() as int + n as int <= self.capacity() as int
         ensures self.len() == old(self.len()) + n && self.capacity() == old(self.capacity())
@@ -1039,8 +973,7 @@ extend<A: Allocator> String<A> {
         self.set_len(self.len() + n);
     }
 
-    /// Free unused capacity. A heap string short enough to fit inline moves back onto the stack and frees
-    /// its buffer; otherwise it reallocs down to its length. Inline strings are already minimal.
+    /// Releases excess heap capacity, moving back to inline storage when length fits in SSO.
     pub fn shrink_to_fit(self: &mut String<A>)
         ensures self.view() == old(self.view())
     {
@@ -1050,14 +983,11 @@ extend<A: Allocator> String<A> {
         ghost let v0 = self.view();
         let n = self.repr.large.len;
         let p = self.repr.large.ptr;
-        let cap = self.capacity(); // read BEFORE any memcpy: the inline move overwrites the union's cap field
+        let cap = self.capacity();
         if n <= SSO_CAP {
-            // Move back inline, then free the heap buffer.
             if n > 0 {
                 unsafe memcpy(&mut self.repr.small.data[0], p, n);
             }
-            // Clears the discriminant (n <= SSO_CAP): the string is whole again before the free, which
-            // may panic.
             self.repr.small.len = n as u8;
             assert self.repr.small.len < 0x80 && self.view() == v0 by {};
             unsafe self.alloc.dealloc(p, cap, 1);
@@ -1072,14 +1002,16 @@ extend<A: Allocator> String<A> {
         }
     }
 
-    /// Free the contents but keep any heap allocation for reuse.
+    /// Sets length to `0` while keeping any allocated heap buffer for reuse.
     pub const fn clear(self: &mut String<A>)
         ensures self.view() == Seq::<u8>::empty()
     {
         self.set_len(0);
     }
 
-    /// Shorten to at most `new_len` bytes (no-op if already shorter). Caller keeps UTF-8 boundaries.
+    /// Shortens `self` to at most `new_len` bytes (no-op if `new_len >= self.len()`).
+    ///
+    /// Callers are responsible for truncating on a UTF-8 character boundary.
     pub const fn truncate(self: &mut String<A>, new_len: usize)
         ensures new_len as int >= old(self.view()).len() ==> self.view() == old(self.view())
         ensures new_len as int < old(self.view()).len() ==> self.view() == old(self.view()).take(new_len as int)
@@ -1100,11 +1032,7 @@ extend<A: Allocator> String<A> {
         }
     }
 
-    // --- append --------------------------------------------------------------------------------.
-
-    /// Append the bytes of `src` (the bulk primitive the other appenders build on).
-    // Out of line: each representation has its own copy, too large for every append site (inlined, they
-    // made the compiler 6% larger and its build no faster).
+    /// Appends all bytes of `src` to the end of `self`.
     @noinline
     pub fn push_bytes(self: &mut String<A>, src: Slice<u8>)
         panics if self.view().len() + src.view().len() >= LARGE_BIT as int
@@ -1122,7 +1050,6 @@ extend<A: Allocator> String<A> {
         }
     }
 
-    // `push_bytes` past the growth, on the heap representation: each representation proves alone.
     fn append_large(self: &mut String<A>, src: Slice<u8>)
         requires self.repr.small.len >= 0x80 && self.len() as int + src.len as int <= self.capacity() as int
         ensures self.view() == old(self.view()).concat(src.view())
@@ -1132,13 +1059,11 @@ extend<A: Allocator> String<A> {
         ghost let v1 = self.view();
         let p = self.repr.large.ptr;
         unsafe memcpy(p + len, src.ptr, n);
-        // The block: the first `len` bytes, then the copied ones.
         assert block(self.repr.large.ptr).take(len as int + n as int) == v1.concat(src.view()) by {};
         assert self.storage().take(len as int + n as int) == v1.concat(src.view()) by {};
         self.set_len(len + n);
     }
 
-    // `push_bytes` past the growth, on the inline representation.
     fn append_small(self: &mut String<A>, src: Slice<u8>)
         requires self.repr.small.len < 0x80 && self.len() as int + src.len as int <= self.capacity() as int
         ensures self.view() == old(self.view()).concat(src.view())
@@ -1152,14 +1077,13 @@ extend<A: Allocator> String<A> {
         self.set_len(len + n);
     }
 
-    /// Append one raw byte.
+    /// Appends a single raw byte `b`.
     pub fn push_byte(self: &mut String<A>, b: u8)
         panics if self.view().len() + 1 >= LARGE_BIT as int
         ensures self.view() == old(self.view()).push(b)
         ensures self.view().len() == old(self.view()).len() + 1
         ensures utf8_valid_from(old(self.view()), 0) && b < 0x80 ==> utf8_valid_from(self.view(), 0)
     {
-        // The growth keeps the length: read before it.
         let len = self.len();
         self.reserve(1);
         ghost let v0 = self.view();
@@ -1180,7 +1104,7 @@ extend<A: Allocator> String<A> {
         };
     }
 
-    /// Append one Unicode scalar value, UTF-8 encoded into 1-4 bytes.
+    /// Appends Unicode scalar value `ch` encoded as 1–4 UTF-8 bytes.
     pub fn push(self: &mut String<A>, ch: u32)
         panics if self.view().len() + 4 >= LARGE_BIT as int
         ensures self.view() == old(self.view()).concat(utf8(ch))
@@ -1195,7 +1119,6 @@ extend<A: Allocator> String<A> {
             self.push_byte(ch as u8);
             return;
         }
-        // The encoding, then one append.
         let mut b: [u8; 4] = [0; 4];
         let mut n: usize = 4;
         if ch < 0x800 {
@@ -1228,7 +1151,7 @@ extend<A: Allocator> String<A> {
         };
     }
 
-    /// Append the bytes of a `str` (e.g. a string literal).
+    /// Appends the bytes of `text`.
     @always_inline
     pub fn push_str(self: &mut String<A>, text: str)
         panics if self.view().len() + text.view().len() >= LARGE_BIT as int
@@ -1249,7 +1172,7 @@ extend<A: Allocator> String<A> {
         };
     }
 
-    /// Append another String's bytes.
+    /// Appends the bytes of `other`.
     pub fn push_string(self: &mut String<A>, other: &String<A>)
         panics if self.view().len() + other.view().len() >= LARGE_BIT as int
         ensures self.view() == old(self.view()).concat(other.view())
@@ -1261,8 +1184,6 @@ extend<A: Allocator> String<A> {
         self.push_str(other.as_str());
     }
 
-    // Write the `n` base-10 ASCII digits of `value` (and a leading '-' when `neg` is set) into `self`'s
-    // already-reserved tail `len..len + total`, then advance the length.
     @always_inline
     @trusted
     const fn append_dec_u64(self: &mut String<A>, value: u64, n: usize, neg: bool)
@@ -1290,8 +1211,7 @@ extend<A: Allocator> String<A> {
         self.set_len(len + total);
     }
 
-    /// Append the base-10 digits of an unsigned integer: the space for all of them is reserved once, then
-    /// the digits are written in place.
+    /// Appends the base-10 decimal representation of `value`.
     pub fn push_u64(self: &mut String<A>, value: u64)
         panics if self.view().len() + dec_len(value) >= LARGE_BIT as int
         ensures self.view().len() == old(self.view()).len() + dec_len(value)
@@ -1305,8 +1225,7 @@ extend<A: Allocator> String<A> {
         self.append_dec_u64(value, n, false);
     }
 
-    /// Append the base-10 digits of a signed integer, with a leading '-' when negative. The magnitude is
-    /// taken in u64 (`0 - value`) so i64::MIN is handled without overflow.
+    /// Appends the base-10 decimal representation of `value` with leading `-` for negatives.
     pub fn push_i64(self: &mut String<A>, value: i64)
         panics if self.view().len() + 21 >= LARGE_BIT as int
         ensures self.view().len() > old(self.view()).len() && self.view().len() <= old(self.view()).len() + 21
@@ -1324,8 +1243,7 @@ extend<A: Allocator> String<A> {
         }
     }
 
-    /// Append the base-16 digits of an unsigned integer (no "0x" prefix). `upper` selects A-F vs a-f.
-    /// Recurses on the high nibbles so they print first; 0 prints as a single "0".
+    /// Appends base-16 digits of `value` without a `0x` prefix (`upper` selects `A-F` vs `a-f`).
     pub fn push_hex(self: &mut String<A>, value: u64, upper: bool)
         panics if self.view().len() + hex_len(value) >= LARGE_BIT as int
         ensures self.view().len() == old(self.view()).len() + hex_len(value)
@@ -1339,16 +1257,15 @@ extend<A: Allocator> String<A> {
         if d < 10 {
             self.push_byte((48 + d) as u8);
         } else {
-            let mut base: u64 = 87; // 'a' - 10
+            let mut base: u64 = 87;
             if upper {
-                // 'A' - 10.
                 base = 55;
             }
             self.push_byte((base + d) as u8);
         }
     }
 
-    /// Append a signed integer in hex, with a leading '-' on negatives (magnitude in u64, so i64::MIN is safe).
+    /// Appends a signed integer in base-16 with leading `-` for negatives (no `0x` prefix).
     pub fn push_hex_i64(self: &mut String<A>, value: i64, upper: bool)
         panics if self.view().len() + 17 >= LARGE_BIT as int
         ensures self.view().len() > old(self.view()).len() && self.view().len() <= old(self.view()).len() + 17
@@ -1365,7 +1282,7 @@ extend<A: Allocator> String<A> {
         }
     }
 
-    /// Append the base-2 digits of an unsigned integer ('{:b}', no "0b" prefix). 0 prints as "0".
+    /// Appends base-2 digits of `value` without a `0b` prefix.
     pub fn push_bin(self: &mut String<A>, value: u64)
         panics if self.view().len() + bin_len(value) >= LARGE_BIT as int
         ensures self.view().len() == old(self.view()).len() + bin_len(value)
@@ -1378,18 +1295,15 @@ extend<A: Allocator> String<A> {
         self.push_byte((48 + value % 2) as u8);
     }
 
-    /// Append a floating-point value with exactly `prec` digits after the decimal point ('{:.N}').
+    /// Appends `value` formatted with `prec` digits after the decimal point.
     pub fn push_f64_prec(self: &mut String<A>, value: f64, prec: u32)
         panics if true
         ensures self.len() >= old(self.len())
     {
-        // A NaN's sign is the machine's (IEEE 754 leaves it open): every NaN prints as `nan`.
         if value != value {
             self.push_str("nan");
             return;
         }
-        // Straight into the spare capacity. snprintf reports the full length, so a result that did not fit
-        // (with its NUL) is formatted again into a reservation of exactly that size.
         let len = self.len();
         let room = self.capacity() - len;
         let p = if self.is_large() {
@@ -1413,9 +1327,9 @@ extend<A: Allocator> String<A> {
         self.advance_len(n as usize);
     }
 
-    /// Append `s` in a `width`-byte field padded with `fill` ('{:>8}', '{:08}', '{:^6}').
-    /// `align`: 0 = left, 1 = right, 2 = center. A right-aligned zero fill is numeric-aware:
-    /// a leading '-' stays in front of the zeros.
+    /// Appends `s` padded with `fill` to at least `width` bytes (`align`: `0` left, `1` right, `2` center).
+    ///
+    /// Right-aligned zero padding (`fill == b'0'`) keeps a leading `-` before the zeros.
     pub fn push_padded(self: &mut String<A>, s: str, width: usize, fill: u8, align: u8)
         panics if self.view().len() + if width > s.len() {
             width as nat
@@ -1485,10 +1399,9 @@ extend<A: Allocator> String<A> {
         }
     }
 
-    /// Pad, in place, the field appended since `from` (a prior `len()`) to `width` bytes: the
-    /// no-temporary twin of `push_padded` for values formatted directly into this string: one
-    /// reserve, one memmove of the field, then two fills. Same rules: `align` 0 = left, 1 = right,
-    /// 2 = center; a right-aligned zero fill keeps a leading '-' in front of the zeros.
+    /// Pads the suffix appended since byte offset `from` in place to at least `width` bytes.
+    ///
+    /// Uses the same `align` (`0` left, `1` right, `2` center) and numeric zero-fill rules as [`String::push_padded`].
     pub fn pad_at(self: &mut String<A>, from: usize, width: usize, fill: u8, align: u8)
         panics if from > self.len() || width > self.len() - from && from as int + width as int >= LARGE_BIT as int
         ensures self.len() == if width > old(self.len()) - from {
@@ -1526,8 +1439,6 @@ extend<A: Allocator> String<A> {
         };
     }
 
-    // `pad_at`'s writes: the field of `n` bytes at `from` moves `lead` bytes right after its first `sign`
-    // bytes, and `fill` takes the `lead` bytes it leaves and the bytes after it up to `from + width`.
     const fn pad_field(self: &mut String<A>, from: usize, n: usize, width: usize, lead: usize, sign: usize, fill: u8)
         requires sign <= n && n as int + lead as int <= width as int && from as int + n as int == self.len() as int
         requires from as int + width as int <= self.capacity() as int
@@ -1647,18 +1558,15 @@ extend<A: Allocator> String<A> {
         }
     }
 
-    /// Append a floating-point value formatted by C's "%g" (compact, round-trip-ish), written straight
-    /// into the spare capacity: "%g" needs at most 13 bytes plus the NUL, so the second format never runs.
+    /// Appends `value` formatted compactly using C `%g`.
     pub fn push_f64(self: &mut String<A>, value: f64)
         panics if true
         ensures self.len() >= old(self.len())
     {
-        // A NaN's sign is the machine's (IEEE 754 leaves it open): every NaN prints as `nan`.
         if value != value {
             self.push_str("nan");
             return;
         }
-        // A result that did not fit (with its NUL) is formatted again into a reservation of that size.
         self.reserve(16);
         let len = self.len();
         let p = if self.is_large() {
@@ -1682,7 +1590,9 @@ extend<A: Allocator> String<A> {
         self.advance_len(n as usize);
     }
 
-    /// Insert one byte at index `i`, shifting the tail right. Panics when `i > len`.
+    /// Inserts byte `b` at byte index `i`, shifting subsequent bytes right.
+    ///
+    /// Panics: if `i > self.len()`.
     pub fn insert_byte(self: &mut String<A>, i: usize, b: u8)
         panics if i as int > self.view().len() || self.view().len() + 1 >= LARGE_BIT as int
         ensures self.view() == old(self.view()).take(i as int).push(b).concat(old(self.view()).skip(i as int))
@@ -1722,8 +1632,6 @@ extend<A: Allocator> String<A> {
         };
     }
 
-    // Move bytes `i` to `len` one place right (`insert_byte`'s room): the bytes before `i` stay. One function
-    // per representation, each proved alone.
     const fn shift_right(self: &mut String<A>, i: usize, len: usize)
         requires i <= len && len == self.len() && len < self.capacity()
         ensures self.len() == len && self.capacity() == old(self.capacity()) && len as int < self.storage().len()
@@ -1757,7 +1665,9 @@ extend<A: Allocator> String<A> {
         unsafe memmove(p + i + 1, p + i, len - i);
     }
 
-    /// Insert a `str` at byte index `i`, shifting the tail right. Panics when `i > len`.
+    /// Inserts `text` at byte index `i`, shifting subsequent bytes right.
+    ///
+    /// Panics: if `i > self.len()`.
     pub fn insert_str(self: &mut String<A>, i: usize, text: str)
         panics if i as int > self.view().len() || self.view().len() + text.view().len() >= LARGE_BIT as int
         ensures self.view() == old(self.view()).take(i as int).concat(text.view()).concat(
@@ -1837,9 +1747,7 @@ extend<A: Allocator> String<A> {
         self.set_len(len + text.len());
     }
 
-    // --- remove --------------------------------------------------------------------------------.
-
-    /// Remove and return the last byte, or 0 if the string is empty.
+    /// Removes and returns the final byte, or `0` if empty.
     pub const fn pop_byte(self: &mut String<A>) u8
         ensures |r| old(self.view()).len() == 0 ==> r == 0 && self.view() == old(self.view())
         ensures |r| old(self.view()).len() > 0 ==> r == old(self.view())[old(self.view()).len() - 1] && self.view() == old(self.view()).take(
@@ -1874,8 +1782,7 @@ extend<A: Allocator> String<A> {
         return b0;
     }
 
-    /// Remove and return the last UTF-8 scalar value (walking back over continuation bytes), or 0 if
-    /// empty: the inverse of `push`.
+    /// Removes and returns the final UTF-8 scalar value, or `0` if empty.
     pub const fn pop(self: &mut String<A>) u32
         ensures |r| old(self.view()).len() == 0 ==> r == 0 && self.view() == old(self.view())
         ensures old(self.view()).len() > 0 ==> self.view().len() < old(self.view()).len() && self.view() == old(self.view()).take(
@@ -1894,7 +1801,6 @@ extend<A: Allocator> String<A> {
         while start > 0 && (bs[start] & 0xC0) == 0x80
             invariant start < len && len == bs.len && len == self.len() && len <= self.capacity()
         {
-            // Skip 0b10xxxxxx continuation bytes.
             start = start - 1;
         }
         let ch = String::<A>::decode_utf8_at(bs, start, len - start);
@@ -1909,7 +1815,9 @@ extend<A: Allocator> String<A> {
         return ch;
     }
 
-    /// Remove and return the byte at index `i`, shifting the tail left. Panics when `i >= len`.
+    /// Removes and returns the byte at index `i`, shifting subsequent bytes left.
+    ///
+    /// Panics: if `i >= self.len()`.
     pub const fn remove_byte(self: &mut String<A>, i: usize) u8
         panics if i as int >= self.view().len()
         ensures |r| r == old(self.view())[i as int]
@@ -1942,7 +1850,6 @@ extend<A: Allocator> String<A> {
         return b;
     }
 
-    // Move bytes `i + 1` to `len` one place left (`remove_byte`'s gap): the bytes before `i` stay.
     const fn shift_left(self: &mut String<A>, i: usize, len: usize)
         requires i < len && len == self.len()
         ensures self.len() == len && self.capacity() == old(self.capacity()) && len as int <= self.storage().len()
@@ -1963,9 +1870,9 @@ extend<A: Allocator> String<A> {
         take_take(s0, len as int, i as int);
     }
 
-    // --- access --------------------------------------------------------------------------------.
-
-    /// The byte at `i`. Panics when `i >= len`.
+    /// Returns the byte at index `i`.
+    ///
+    /// Panics: if `i >= self.len()`.
     pub const fn byte(self: &String<A>, i: usize) u8
         panics if i as int >= self.view().len()
         ensures |r| r == self.view()[i as int]
@@ -1977,7 +1884,9 @@ extend<A: Allocator> String<A> {
         return s[i];
     }
 
-    /// Overwrite the byte at `i`. Panics when `i >= len`.
+    /// Overwrites the byte at index `i` with `b`.
+    ///
+    /// Panics: if `i >= self.len()`.
     pub const fn set_byte(self: &mut String<A>, i: usize, b: u8)
         panics if i as int >= self.view().len()
         ensures self.view() == old(self.view()).update(i as int, b)
@@ -1993,7 +1902,9 @@ extend<A: Allocator> String<A> {
         unsafe p[i] = b;
     }
 
-    /// A read-only pointer to the bytes (inline or heap). See the module-level caveat on small strings.
+    /// Returns a read-only pointer to the string bytes (inline or heap).
+    ///
+    /// Invalidated by reallocating mutations and, for inline SSO strings, by moving `self`.
     pub const fn as_ptr(self: &String<A>) *const u8
         ensures |r| self.repr.small.len >= 0x80 ==> r == self.repr.large.ptr as *const u8
     {
@@ -2003,7 +1914,6 @@ extend<A: Allocator> String<A> {
         return &self.repr.small.data[0];
     }
 
-    // The bytes as a slice of the active representation.
     const fn bytes_slice(self: &String<A>) []u8
         ensures |r| r.view() == self.view()
     {
@@ -2013,8 +1923,9 @@ extend<A: Allocator> String<A> {
         return unsafe Slice::<u8> { ptr: &self.repr.small.data[0], len: self.repr.small.len as usize };
     }
 
-    /// Raw mutable pointer to the bytes, from the exclusive borrow (`as_ptr`'s never writes); a write keeps
-    /// them UTF-8. Invalidated by any reallocating mutation.
+    /// Returns a writable pointer to the string bytes (inline or heap).
+    ///
+    /// Invalidated by reallocating mutations and, for inline SSO strings, by moving `self`.
     pub const fn as_mut_ptr(self: &mut String<A>) *mut u8
         ensures self.view() == old(self.view()) && self.len() == old(self.len()) && self.capacity() == old(self.capacity())
         ensures self.repr.small.len >= 0x80 == old(self.repr.small.len >= 0x80)
@@ -2027,38 +1938,37 @@ extend<A: Allocator> String<A> {
         return &mut self.repr.small.data[0];
     }
 
-    /// Borrowed iterators over the bytes: delegate to the `str` view: valid until the next mutation, and
-    /// only while `self` is alive (bind the String to a `let`; do not iterate a temporary's iterator).
+    /// Returns a borrowing iterator over the bytes of `self`.
     pub const fn bytes(self: &String<A>) Bytes
         ensures |r| r.s.view() == self.view() && r.i == 0
     {
         return self.as_str().bytes();
     }
 
-    /// Iterator over the Unicode scalars (assumes valid UTF-8).
+    /// Returns a borrowing iterator decoding the UTF-8 scalar values of `self`.
     pub const fn chars(self: &String<A>) Chars
         ensures |r| r.s.view() == self.view() && r.i == 0
     {
         return self.as_str().chars();
     }
 
-    /// Iterator over the pieces between occurrences of `sep`.
+    /// Returns a borrowing iterator over sub-views separated by `sep`.
     pub const fn split<'a>(self: &'a String<A>, sep: str<'a>) Split<'a>
         ensures |r| r.s.view() == self.view() && r.i == 0 && r.sep.view() == sep.view()
     {
         return self.as_str().split(sep);
     }
 
-    /// Iterator over the lines without their terminators.
+    /// Returns a borrowing iterator over lines delimited by `\n` or `\r\n`.
     pub const fn lines(self: &String<A>) Lines
         ensures |r| r.s.view() == self.view() && r.i == 0
     {
         return self.as_str().lines();
     }
 
-    /// A NUL-terminated `*const char` view of the bytes, for passing to C APIs (the FFI `.cstr()` bridge).
-    /// Writes a trailing 0 right past `len` without changing the length, growing by one byte if needed. The
-    /// pointer is valid until the next mutation; embedded NULs make C see a truncated string.
+    /// Ensures a trailing NUL byte past `self.len()` and returns a C string pointer.
+    ///
+    /// Does not change `self.len()`. Pointer is invalidated by mutations or moving an inline string.
     pub fn cstr(self: &mut String<A>) *const char
         panics if self.view().len() + 1 >= LARGE_BIT as int
         ensures self.view() == old(self.view()) && self.len() == old(self.len()) && self.len() < self.capacity()
@@ -2079,8 +1989,7 @@ extend<A: Allocator> String<A> {
         return p as *const char;
     }
 
-    /// `cstr` to write in place (a C routine that fills a template, `mkstemp`'s `XXXXXX`); a write keeps the
-    /// bytes UTF-8.
+    /// Ensures a trailing NUL byte past `self.len()` and returns a mutable C string pointer for in-place FFI writes.
     pub fn cstr_mut(self: &mut String<A>) *mut char
         panics if self.view().len() + 1 >= LARGE_BIT as int
         ensures self.view() == old(self.view()) && self.len() == old(self.len()) && self.len() < self.capacity()
@@ -2091,7 +2000,7 @@ extend<A: Allocator> String<A> {
         return self.as_mut_ptr() as *mut char;
     }
 
-    /// Number of UTF-8 scalar values: every byte that is not a 0b10xxxxxx continuation starts one.
+    /// Returns the number of UTF-8 code points in `self`.
     pub const fn char_count(self: &String<A>) usize
         ensures |r| r <= self.len()
     {
@@ -2107,8 +2016,9 @@ extend<A: Allocator> String<A> {
         return count;
     }
 
-    /// Bytes [start, end) copied into a new owned String (through a copy of this string's allocator).
-    /// Panics unless `start <= end <= len`.
+    /// Allocates a new `String` (using a copy of `self`'s allocator) containing bytes `[start, end)`.
+    ///
+    /// Panics: if `start > end` or `end > self.len()`.
     pub fn substring(self: &String<A>, start: usize, end: usize) String<A>
         panics if start > end || end > self.len()
         ensures |r| r.view() == self.view().subrange(start as int, end as int)
@@ -2138,7 +2048,7 @@ extend<A: Allocator> String<A> {
         return r;
     }
 
-    /// `self` repeated `n` times in a freshly allocated String (same allocator).
+    /// Returns a new `String` containing `self` repeated `n` times.
     pub fn repeat(self: &String<A>, n: usize) String<A>
         panics if n != 0 && self.view().len() * n as int >= LARGE_BIT as int
         ensures |r| r.view().len() == self.view().len() * n as int
@@ -2151,7 +2061,6 @@ extend<A: Allocator> String<A> {
         if n != 0 && len > (LARGE_BIT - 1) / n {
             panic("String::repeat: capacity overflow");
         }
-        // One reservation: each append then fits.
         let mut out = String::<A>::with_capacity_in(self.alloc, len * n);
         if len > 0 {
             let view_str = self.as_str();
@@ -2166,16 +2075,14 @@ extend<A: Allocator> String<A> {
         return out;
     }
 
-    // --- compare -------------------------------------------------------------------------------.
-
-    /// Byte equality with another String.
+    /// Returns `true` if `self` and `other` have identical bytes.
     pub const fn equals(self: &String<A>, other: &String<A>) bool
         ensures |r| r == (self.view() == other.view())
     {
         return self.bytes_slice() == other.bytes_slice();
     }
 
-    /// Byte equality with a `str`.
+    /// Returns `true` if `self` has identical bytes to `text`.
     pub const fn eq_str(self: &String<A>, text: str) bool
         ensures |r| r == (self.view() == text.view())
     {
@@ -2183,7 +2090,7 @@ extend<A: Allocator> String<A> {
         return a.eq(&text);
     }
 
-    /// ASCII-case-insensitive content equality (multibyte bytes must match exactly).
+    /// Returns `true` if `self` and `other` match ignoring ASCII letter case.
     pub const fn eq_ignore_ascii_case(self: &String<A>, other: &String<A>) bool
         ensures |r| r ==> self.len() == other.len()
     {
@@ -2197,7 +2104,7 @@ extend<A: Allocator> String<A> {
             let mut y = b[i];
             if x >= 65 && x <= 90 {
                 x = x + 32;
-            } // fold A-Z to a-z
+            }
             if y >= 65 && y <= 90 {
                 y = y + 32;
             }
@@ -2208,7 +2115,7 @@ extend<A: Allocator> String<A> {
         return true;
     }
 
-    /// True if every byte is ASCII (< 0x80): i.e. no multibyte UTF-8 sequences.
+    /// Returns `true` if every byte in `self` is ASCII (`< 0x80`).
     pub const fn is_ascii(self: &String<A>) bool
         ensures |r| r ==> utf8_valid_from(self.view(), 0)
     {
@@ -2228,9 +2135,7 @@ extend<A: Allocator> String<A> {
         return true;
     }
 
-    // --- search --------------------------------------------------------------------------------.
-
-    /// True when the bytes begin with `prefix`.
+    /// Returns `true` if `self` begins with `prefix`.
     pub const fn starts_with(self: &String<A>, prefix: str) bool
         ensures |r| !r || prefix.len() <= self.len()
     {
@@ -2243,7 +2148,7 @@ extend<A: Allocator> String<A> {
         return unsafe memcmp(self.as_ptr(), prefix.ptr(), prefix.len()) == 0;
     }
 
-    /// True when the bytes end with `suffix`.
+    /// Returns `true` if `self` ends with `suffix`.
     pub const fn ends_with(self: &String<A>, suffix: str) bool
         ensures |r| !r || suffix.len() <= self.len()
     {
@@ -2257,7 +2162,7 @@ extend<A: Allocator> String<A> {
         return unsafe memcmp(self.as_ptr() + (n - suffix.len()), suffix.ptr(), suffix.len()) == 0;
     }
 
-    /// First index of byte `b`, or `len` (a past-the-end sentinel) if absent.
+    /// Returns the first byte index of `b`, or `self.len()` if absent.
     pub const fn index_of_byte(self: &String<A>, b: u8) usize
         ensures |r| r <= self.len()
     {
@@ -2270,7 +2175,7 @@ extend<A: Allocator> String<A> {
         return bs.len;
     }
 
-    /// Last index of byte `b`, or `len` if absent.
+    /// Returns the last byte index of `b`, or `self.len()` if absent.
     pub const fn last_index_of_byte(self: &String<A>, b: u8) usize
         ensures |r| r <= self.len()
     {
@@ -2288,14 +2193,14 @@ extend<A: Allocator> String<A> {
         return n;
     }
 
-    /// True when byte `b` occurs.
+    /// Returns `true` if `b` occurs in `self`.
     pub const fn contains_byte(self: &String<A>, b: u8) bool
         ensures |r| !r || self.len() > 0
     {
         return self.index_of_byte(b) < self.len();
     }
 
-    /// Count of (non-overlapping at the byte level) occurrences of byte `b`.
+    /// Returns the number of occurrences of byte `b` in `self`.
     pub const fn count_byte(self: &String<A>, b: u8) usize
         ensures |r| r <= self.len()
     {
@@ -2311,7 +2216,7 @@ extend<A: Allocator> String<A> {
         return n;
     }
 
-    /// First byte index where `needle` occurs, or `len` if absent (naive O(n*m) window scan).
+    /// Returns the first byte index where `needle` occurs, or `self.len()` if absent.
     pub const fn find(self: &String<A>, needle: str) usize
         ensures |r| r == self.len() || r + needle.len() <= self.len()
     {
@@ -2332,7 +2237,7 @@ extend<A: Allocator> String<A> {
         return n;
     }
 
-    /// Last byte index where `needle` occurs, or `len` if absent.
+    /// Returns the last byte index where `needle` occurs, or `self.len()` if absent.
     pub const fn rfind(self: &String<A>, needle: str) usize
         ensures |r| r == self.len() || r + needle.len() <= self.len()
     {
@@ -2344,7 +2249,7 @@ extend<A: Allocator> String<A> {
             return n;
         }
         let p = self.as_ptr();
-        let mut i = n - needle.len() + 1; // one past the highest candidate; walk down to 0
+        let mut i = n - needle.len() + 1;
         while i > 0
             invariant i <= n - needle.len() + 1
         {
@@ -2356,16 +2261,14 @@ extend<A: Allocator> String<A> {
         return n;
     }
 
-    /// True when `needle` occurs as a substring.
+    /// Returns `true` if `needle` occurs as a substring of `self`.
     pub const fn contains(self: &String<A>, needle: str) bool
         ensures |r| !r || needle.len() <= self.len()
     {
         return self.find(needle) != self.len();
     }
 
-    // --- transform & replace -------------------------------------------------------------------.
-
-    /// Uppercase every ASCII letter in place; other bytes untouched.
+    /// Converts ASCII lowercase letters (`a..=z`) to uppercase in place.
     pub const fn to_ascii_upper(self: &mut String<A>)
         ensures self.view().len() == old(self.view()).len()
         ensures utf8_valid_from(old(self.view()), 0) ==> utf8_valid_from(self.view(), 0)
@@ -2377,7 +2280,6 @@ extend<A: Allocator> String<A> {
         {
             let b = self.byte(i);
             if b >= 97 && b <= 122 {
-                // 'a'..='z' -> 'A'..='Z'.
                 ghost let v0 = self.view();
                 self.set_byte(i, b - 32);
                 assert utf8_valid_from(v0, 0) ==> utf8_valid_from(self.view(), 0) by {
@@ -2389,7 +2291,7 @@ extend<A: Allocator> String<A> {
         }
     }
 
-    /// Lowercase every ASCII letter in place; other bytes untouched.
+    /// Converts ASCII uppercase letters (`A..=Z`) to lowercase in place.
     pub const fn to_ascii_lower(self: &mut String<A>)
         ensures self.view().len() == old(self.view()).len()
         ensures utf8_valid_from(old(self.view()), 0) ==> utf8_valid_from(self.view(), 0)
@@ -2401,7 +2303,6 @@ extend<A: Allocator> String<A> {
         {
             let b = self.byte(i);
             if b >= 65 && b <= 90 {
-                // 'A'..='Z' -> 'a'..='z'.
                 ghost let v0 = self.view();
                 self.set_byte(i, b + 32);
                 assert utf8_valid_from(v0, 0) ==> utf8_valid_from(self.view(), 0) by {
@@ -2413,7 +2314,7 @@ extend<A: Allocator> String<A> {
         }
     }
 
-    /// Replace every byte equal to `from` with `to`, in place.
+    /// Replaces every occurrence of byte `from` with `to` in place.
     pub const fn replace_byte(self: &mut String<A>, from: u8, to: u8)
         ensures self.view().len() == old(self.view()).len()
         ensures utf8_valid_from(old(self.view()), 0) && from < 0x80 && to < 0x80 ==> utf8_valid_from(self.view(), 0)
@@ -2438,8 +2339,7 @@ extend<A: Allocator> String<A> {
         }
     }
 
-    /// A new String (same allocator) with every non-overlapping occurrence of `from` replaced by `to`.
-    /// Unmatched runs are copied in bulk (memcpy via push_bytes); only the replacements interrupt the copy.
+    /// Returns a new `String` with every non-overlapping occurrence of `from` replaced by `to`.
     pub fn replace(self: &String<A>, from: str, to: str) String<A>
         panics if true
         ensures |r| from.len() == 0 || from.len() > self.len() ==> r.view() == self.view()
@@ -2456,7 +2356,7 @@ extend<A: Allocator> String<A> {
         let mut out = String::<A>::new_in(self.alloc);
         let last = n - from.len();
         let mut i: usize = 0;
-        let mut run: usize = 0; // start of the pending unmatched run
+        let mut run: usize = 0;
         while i <= last
             invariant run <= i && i <= n && last == n - from.len()
             invariant utf8_valid_from(self.view(), 0) && utf8_valid_from(from.view(), 0) && utf8_valid_from(
@@ -2492,7 +2392,6 @@ extend<A: Allocator> String<A> {
                 i = i + 1;
             }
         }
-        // Trailing run.
         let tail = s.slice(run, n);
         assert utf8_valid_from(self.view(), run as int) ==> utf8_valid_from(tail.view(), 0) by {
             if utf8_valid_from(self.view(), run as int) {
@@ -2504,7 +2403,7 @@ extend<A: Allocator> String<A> {
         return out;
     }
 
-    /// Free leading ASCII whitespace (space, tab, newline, carriage return), shifting bytes left.
+    /// Removes leading ASCII whitespace (` `, `\t`, `\r`, `\n`) in place.
     pub const fn trim_start(self: &mut String<A>)
         ensures self.view().len() <= old(self.view()).len()
         ensures utf8_valid_from(old(self.view()), 0) ==> utf8_valid_from(self.view(), 0)
@@ -2549,7 +2448,7 @@ extend<A: Allocator> String<A> {
         self.set_len(len - start);
     }
 
-    /// Free trailing ASCII whitespace.
+    /// Removes trailing ASCII whitespace (` `, `\t`, `\r`, `\n`) in place.
     pub const fn trim_end(self: &mut String<A>)
         ensures self.view().len() <= old(self.view()).len()
         ensures utf8_valid_from(old(self.view()), 0) ==> utf8_valid_from(self.view(), 0)
@@ -2574,7 +2473,7 @@ extend<A: Allocator> String<A> {
         self.truncate(len);
     }
 
-    /// Free ASCII whitespace from both ends.
+    /// Removes leading and trailing ASCII whitespace in place.
     pub const fn trim(self: &mut String<A>)
         ensures self.view().len() <= old(self.view()).len()
         ensures utf8_valid_from(old(self.view()), 0) ==> utf8_valid_from(self.view(), 0)
@@ -2583,16 +2482,14 @@ extend<A: Allocator> String<A> {
         self.trim_start();
     }
 
-    // --- output --------------------------------------------------------------------------------.
-
-    /// Write the UTF-8 bytes to stdout (no trailing newline).
+    /// Writes the bytes of `self` to stdout without a trailing newline.
     pub fn print(self: &String<A>)
         ensures true
     {
         unsafe fwrite(self.as_ptr(), 1, self.len(), std_out());
     }
 
-    /// Write the bytes plus a newline to stdout.
+    /// Writes the bytes of `self` followed by `\n` to stdout.
     pub fn println(self: &String<A>)
         ensures true
     {
@@ -2600,14 +2497,14 @@ extend<A: Allocator> String<A> {
         unsafe putchar(10);
     }
 
-    /// Write the UTF-8 bytes to stderr (no trailing newline): the `eprint`/`eprintln` builtins' writer.
+    /// Writes the bytes of `self` to stderr without a trailing newline.
     pub fn eprint(self: &String<A>)
         ensures true
     {
         unsafe fwrite(self.as_ptr(), 1, self.len(), std_err());
     }
 
-    /// Write the bytes plus a newline to stderr.
+    /// Writes the bytes of `self` followed by `\n` to stderr.
     pub fn eprintln(self: &String<A>)
         ensures true
     {
@@ -2617,14 +2514,14 @@ extend<A: Allocator> String<A> {
 }
 
 extend<A: Allocator + Default> String<A> {
-    /// An empty string (default-constructed allocator: `Global`, or any zero-sized/reconstructible tag).
+    /// Creates an empty inline string using the default allocator without heap allocation.
     pub fn new() String<A>
         ensures |r| r.view() == Seq::<u8>::empty()
     {
         return String::<A>::new_in(A::default());
     }
 
-    /// Pre-size for `cap` bytes (default allocator). Up to SSO_CAP stay inline (no allocation); more allocates.
+    /// Creates an empty string with room for at least `cap` bytes (stays inline if `cap <= SSO_CAP`).
     pub fn with_capacity(cap: usize) String<A>
         panics if cap > SSO_CAP && cap >= LARGE_BIT
         ensures |r| r.len() == 0 && r.capacity() >= cap && r.view() == Seq::<u8>::empty()
@@ -2632,7 +2529,7 @@ extend<A: Allocator + Default> String<A> {
         return String::<A>::with_capacity_in(A::default(), cap);
     }
 
-    /// A new string (default allocator) holding a copy of `text`'s bytes.
+    /// Creates an owned string holding a copy of `text`.
     pub fn from_str(text: str) String<A>
         panics if text.len() > SSO_CAP && text.len() >= LARGE_BIT
         ensures |r| r.view() == text.view()
@@ -2640,9 +2537,9 @@ extend<A: Allocator + Default> String<A> {
         return String::<A>::from_str_in(A::default(), text);
     }
 
-    /// A new string copied from a NUL-terminated C string (the inverse of `cstr`), for FFI return values
-    /// such as `getenv`/`strerror`. Copies up to the first NUL. Unsafe: the caller promises a
-    /// NUL-terminated string at `s`.
+    /// Creates an owned string by copying bytes up to the first NUL byte from C string `s`.
+    ///
+    /// Safety: `s` must point to a readable NUL-terminated byte sequence.
     pub unsafe fn from_cstr(s: *const char) String<A>
         panics if true
         ensures true
@@ -2653,7 +2550,7 @@ extend<A: Allocator + Default> String<A> {
         return out;
     }
 
-    /// Build a fresh String (default allocator) from an unsigned / signed integer or a float.
+    /// Creates a new string holding the base-10 representation of `value`.
     pub fn from_u64(value: u64) String<A>
         ensures |r| r.view().len() > 0 && r.view().len() <= 20 && utf8_valid_from(r.view(), 0)
     {
@@ -2662,7 +2559,7 @@ extend<A: Allocator + Default> String<A> {
         s.push_u64(value);
         return s;
     }
-    /// The decimal spelling of `value`.
+    /// Creates a new string holding the base-10 representation of `value`.
     pub fn from_i64(value: i64) String<A>
         ensures |r| r.view().len() > 0 && r.view().len() <= 21 && utf8_valid_from(r.view(), 0)
     {
@@ -2670,7 +2567,7 @@ extend<A: Allocator + Default> String<A> {
         s.push_i64(value);
         return s;
     }
-    /// The default spelling of `value` (see push_f64).
+    /// Creates a new string holding the compact `%g` representation of `value`.
     pub fn from_f64(value: f64) String<A>
         panics if true
         ensures true
@@ -2679,7 +2576,7 @@ extend<A: Allocator + Default> String<A> {
         s.push_f64(value);
         return s;
     }
-    /// The hexadecimal spelling of `value`, without a prefix; `upper` selects A-F.
+    /// Creates a new string holding the base-16 representation of `value` without a `0x` prefix.
     pub fn from_hex(value: u64, upper: bool) String<A>
         ensures |r| r.view().len() == hex_len(value) && utf8_valid_from(r.view(), 0)
     {
@@ -2690,24 +2587,16 @@ extend<A: Allocator + Default> String<A> {
     }
 }
 
-// Release the heap buffer (through the STORED allocator) and reset to the empty, inline state. Auto-`Free`:
-// a `String` is freed at scope exit (unless moved out or freed explicitly). This is sound because every
-// `String`-returning method here (`clone`/`substring`/`replace`/`repeat`) allocates a FRESH buffer: none
-// hands out a copy that shares the heap pointer, so no aliased owner ever exists to double-free.
 extend<A: Allocator> String<A> as Free {
     pub fn free(self: &mut String<A>) {
         if self.is_large() {
             unsafe self.alloc.dealloc(self.repr.large.ptr, self.capacity(), 1);
         }
-        // Back to inline, empty (clears the discriminant).
         self.repr.small.len = 0;
     }
 }
 
-// Standard-interface conformances. Thin wrappers over the methods above so `String` can be used behind
-// generic bounds (`fn join<T: Format>(..)`, `fn max<T: Ord>(..)`) and so operators dispatch to it.
 extend<A: Allocator> String<A> as Eq {
-    /// The same bytes.
     spec fn equiv(self: &String<A>, other: &String<A>) bool {
         return self.view() == other.view();
     }
@@ -2724,14 +2613,12 @@ extend<A: Allocator> String<A> as Eq {
 }
 
 extend<A: Allocator> String<A> as Hash {
-    /// The chunks of `str`'s hash.
     spec fn hash_chunks(self: &String<A>) Seq<Seq<u8>> {
         return Seq::<Seq<u8>>::empty().push(self.view()).push(Seq::<u8>::empty().push(0xFF));
     }
 
     lemma hash_equiv(a: &String<A>, b: &String<A>) {}
 
-    /// The bytes and terminator `str::hash_into` feeds, so an equal `str` and `String` hash alike.
     pub fn hash_into<H: Hasher>(self: &String<A>, h: &mut H) {
         self.as_str().hash_into(h);
     }
@@ -2744,12 +2631,10 @@ extend<A: Allocator> str as Equivalent<String<A>> {
 }
 
 extend<A: Allocator> String<A> as Ord {
-    /// The bytes' lexicographic order (`seq_less`).
     spec fn less(self: &String<A>, other: &String<A>) bool {
         return seq_less(self.view(), other.view());
     }
 
-    /// Lexicographic byte order; shorter is less when one is a prefix of the other.
     pub fn cmp(self: &String<A>, other: &String<A>) i32 {
         let a = self.bytes_slice();
         let b = other.bytes_slice();
@@ -2814,8 +2699,6 @@ extend<A: Allocator + Default> String<A> as From<str> {
 }
 
 extend<A: Allocator> String<A> as Clone {
-    /// A deep copy: an independent value with the same contents, through a copy of this string's allocator
-    /// (inline copies need no allocation).
     pub fn clone(self: &String<A>) String<A> {
         let n = self.len();
         let mut s = String::<A>::with_capacity_in(self.alloc, n);
@@ -2832,9 +2715,6 @@ extend<A: Allocator> String<A> as Clone {
     }
 }
 
-// A String is its own textual form, and it is the canonical in-memory sink for formatting. `Format::fmt`
-// yields the default-allocator `String` (the universal text type) regardless of `self`'s allocator, so it
-// copies the bytes into a fresh `String<Global>`.
 extend<A: Allocator> String<A> as Format {
     pub fn fmt(self: &String<A>) String<Global>
         ensures |r| r.view() == self.view()
@@ -2844,7 +2724,6 @@ extend<A: Allocator> String<A> as Format {
 }
 
 extend<A: Allocator> String<A> as Writer {
-    /// Append the bytes: always `Ok(bytes.len())`, the buffer grows on demand.
     pub fn write(self: &mut String<A>, bytes: []u8) Result<usize, IoError>
         ensures |r| old(self.view()).len() + bytes.view().len() < LARGE_BIT as int ==> r == Ok(bytes.len()) && self.view() == old(self.view()).concat(
             bytes.view(),
@@ -2859,13 +2738,7 @@ extend<A: Allocator> String<A> as Writer {
     }
 }
 
-// Index conformance: `s[i]` borrows the byte at `i`, and `s[lo..hi]`; any range form, `..=` including
-// the end byte, an open end meaning `len()`: is a borrowed `str` sub-view (valid until the next
-// mutation, like `as_str`). Byte-addressed: bounds past `len` panic, and the caller keeps them on UTF-8
-// boundaries. No IndexMut: bytes are mutated through the growing/UTF-8-aware String API.
 extend<A: Allocator> String<A> as Len {
-    /// Bytes currently stored. `s.len()` (this method) is the public accessor; the small/large split is
-    /// internal. (A bare `s.len` would be a private member: a compile error outside this module.)
     pub const fn len(self: &String<A>) usize
         ensures |r| self.repr.small.len >= 0x80 && r == self.repr.large.len || self.repr.small.len < 0x80 && r == self.repr.small.len as usize
         ensures |r| r as int == self.view().len()
@@ -2900,39 +2773,38 @@ extend<A: Allocator> String<A> as Index<u8, str> {
     }
 }
 
-/// Formatted output, compiler builtins. The first argument is a string literal with `{}` placeholders; the
-/// trailing arguments fill them in order and are appended by their type (any integer/float, bool, char, str,
-/// String, or any `Format` type). `{{`/`}}` are literal braces. `format` returns the built String; `print`
-/// writes it to stdout; `println` adds a trailing newline. (Bodies are stubs: the typechecker rewrites a
-/// `format` call into `sugar_fmt_*` shim calls, so it const-folds; the print family is lowered by codegen.)
+/// Formats arguments into a new [`String`] using `{}` placeholders (`{{`/`}}` for literal braces).
+///
+/// Builtin rewritten by the compiler into `sugar_fmt_*` calls so constant arguments const-fold.
 pub fn format(_fmt: str, ...) String {
     return String::<Global>::new();
 }
-/// Formatted print to stdout; the compiler lowers calls, this body is never run.
+/// Formats and writes to stdout without a trailing newline (compiler-lowered builtin).
 pub fn print(_fmt: str, ...) {}
+/// Formats and writes to stdout followed by a newline (compiler-lowered builtin).
 pub fn println(_fmt: str, ...) {}
-/// Formatted print to stderr; the compiler lowers calls, this body is never run.
-pub fn eprint(_fmt: str, ...) {} // like print/println, written to stderr
+/// Formats and writes to stderr without a trailing newline (compiler-lowered builtin).
+pub fn eprint(_fmt: str, ...) {}
+/// Formats and writes to stderr followed by a newline (compiler-lowered builtin).
 pub fn eprintln(_fmt: str, ...) {}
 
-/// The print family's desugar tails: consume the rendered buffer (write, then free) so the
-/// checker-built sugar block owns no live String at its end.
+/// Compiler desugaring shim for `print`: writes `f` to stdout and consumes it.
 pub fn sugar_print(f: String) {
     f.print();
 }
-/// `println` shim: prints the formatted String plus newline to stdout and consumes it.
+/// Compiler desugaring shim for `println`: writes `f` plus newline to stdout and consumes it.
 pub fn sugar_println(f: String) {
     f.println();
 }
-/// `eprint` shim: prints the formatted String to stderr and consumes it.
+/// Compiler desugaring shim for `eprint`: writes `f` to stderr and consumes it.
 pub fn sugar_eprint(f: String) {
     f.eprint();
 }
-/// `eprintln` shim: prints the formatted String plus newline to stderr and consumes it.
+/// Compiler desugaring shim for `eprintln`: writes `f` plus newline to stderr and consumes it.
 pub fn sugar_eprintln(f: String) {
     f.eprintln();
 }
-/// `format_into`'s desugar tail: append the rendered piece into the destination buffer, consuming it.
+/// Compiler desugaring shim for `format_into`: appends `f` into `dst` and consumes `f`.
 pub fn sugar_format_into(dst: &mut String, f: String)
     panics if dst.view().len() + f.view().len() >= LARGE_BIT as int
     ensures dst.view() == old(dst.view()).concat(f.view())
@@ -2940,31 +2812,22 @@ pub fn sugar_format_into(dst: &mut String, f: String)
     dst.push_string(&f);
 }
 
-// Like `format`, but APPENDS the rendered output into this buffer instead of returning a new String:
-// zero allocation (reuses the buffer's capacity). It is a METHOD so the receiver's `&mut` borrow defers
-// past the argument evaluation (a free-fn `&mut dst` arg would collide with `self.X` format args).
-// Lowered by codegen; this body is never emitted.
 extend<A: Allocator> String<A> {
-    /// Formatted append; the compiler lowers calls, this body is never run.
+    /// Compiler-lowered formatted append directly into `self` using `{}` placeholders.
+    ///
+    /// The stub body is never executed; calls are rewritten by the compiler.
     pub fn format_into(self: &mut String<A>, _fmt: str, ...) {}
 }
 
-/// The typechecker rewrites every `format(..)` call into a block of assignments through these
-/// shims (`f = sugar_fmt_i64(f, v);`) so the result const-folds like ordinary code. The String
-/// threads BY VALUE (move in, move out): statements keep C's evaluation order strict, and a padded
-/// placeholder reuses the same shims to render its piece as one nested expression, so no second
-/// local is ever needed. Each value parameter's type is what the widening rules let every dispatched
-/// source type reach implicitly (the rewrite synthesizes no casts). Not meant to be called by hand.
+/// Compiler desugaring shim: starts a `format` accumulator string.
 pub fn sugar_fmt_new() String
     ensures |r| r.view() == Seq::<u8>::empty()
 {
     return String::<Global>::new();
 }
-/// Matchertext interpolation guard: a hole's rendered piece must itself be matchertext; the
-/// ASCII matchers (), [], {} must properly match, so no runtime value can break out of the
-/// literal's structure (each compliant piece keeps the whole result compliant, and matching can
-/// never complete ACROSS holes). Byte-level scan: matchers are ASCII, every other byte passes
-/// through uninspected. Panics on violation; in a const context the panic fails the fold instead.
+/// Compiler desugaring shim for matchertext interpolation: appends `piece` after verifying balanced ASCII `()`, `[]`, `{}`.
+///
+/// Panics: if `piece` has unmatched or mismatched delimiters.
 pub fn sugar_mt_splice(mut s: String, piece: String) String
     panics if true
     ensures |r| r.view() == old(s.view()).concat(old(piece.view()))
@@ -3000,7 +2863,7 @@ pub fn sugar_mt_splice(mut s: String, piece: String) String
     s.push_string(&piece);
     return s;
 }
-/// `format` shim: appends a `str` to `s` and returns it.
+/// Compiler `format` shim: appends `str` `v` to `s`.
 pub fn sugar_fmt_str(mut s: String, v: str) String
     panics if s.view().len() + v.view().len() >= LARGE_BIT as int
     ensures |r| r.view() == old(s.view()).concat(v.view())
@@ -3009,7 +2872,7 @@ pub fn sugar_fmt_str(mut s: String, v: str) String
     s.push_str(v);
     return s;
 }
-/// `format` shim: appends a borrowed String to `s` and returns it.
+/// Compiler `format` shim: appends borrowed `&String` `v` to `s`.
 pub fn sugar_fmt_string(mut s: String, v: &String) String
     panics if s.view().len() + v.view().len() >= LARGE_BIT as int
     ensures |r| r.view() == old(s.view()).concat(v.view())
@@ -3018,7 +2881,7 @@ pub fn sugar_fmt_string(mut s: String, v: &String) String
     s.push_string(v);
     return s;
 }
-/// `format` shim: appends an owned String (consumed) to `s` and returns it.
+/// Compiler `format` shim: appends owned `String` `v` to `s` and consumes it.
 pub fn sugar_fmt_owned(mut s: String, v: String) String
     panics if s.view().len() + v.view().len() >= LARGE_BIT as int
     ensures |r| r.view() == old(s.view()).concat(old(v.view()))
@@ -3027,7 +2890,7 @@ pub fn sugar_fmt_owned(mut s: String, v: String) String
     s.push_string(&v);
     return s;
 }
-/// `format` shim: appends a signed integer in decimal to `s` and returns it.
+/// Compiler `format` shim: appends signed integer `v` in decimal to `s`.
 pub fn sugar_fmt_i64(mut s: String, v: i64) String
     panics if s.view().len() + 21 >= LARGE_BIT as int
     ensures |r| utf8_valid_from(old(s.view()), 0) ==> utf8_valid_from(r.view(), 0)
@@ -3035,7 +2898,7 @@ pub fn sugar_fmt_i64(mut s: String, v: i64) String
     s.push_i64(v);
     return s;
 }
-/// `format` shim: appends an unsigned integer in decimal to `s` and returns it.
+/// Compiler `format` shim: appends unsigned integer `v` in decimal to `s`.
 pub fn sugar_fmt_u64(mut s: String, v: u64) String
     panics if s.view().len() + 20 >= LARGE_BIT as int
     ensures |r| utf8_valid_from(old(s.view()), 0) ==> utf8_valid_from(r.view(), 0)
@@ -3044,8 +2907,7 @@ pub fn sugar_fmt_u64(mut s: String, v: u64) String
     s.push_u64(v);
     return s;
 }
-/// Isize/usize have no implicit widening (their width is platform-dependent), so they get their own
-/// shims; same for their hex/bin forms below.
+/// Compiler `format` shim: appends `isize` `v` in decimal to `s`.
 pub fn sugar_fmt_isize(mut s: String, v: isize) String
     panics if s.view().len() + 21 >= LARGE_BIT as int
     ensures |r| utf8_valid_from(old(s.view()), 0) ==> utf8_valid_from(r.view(), 0)
@@ -3053,7 +2915,7 @@ pub fn sugar_fmt_isize(mut s: String, v: isize) String
     s.push_i64(v as i64);
     return s;
 }
-/// `format` shim: appends a usize in decimal to `s` and returns it.
+/// Compiler `format` shim: appends `usize` `v` in decimal to `s`.
 pub fn sugar_fmt_usize(mut s: String, v: usize) String
     panics if s.view().len() + 20 >= LARGE_BIT as int
     ensures |r| utf8_valid_from(old(s.view()), 0) ==> utf8_valid_from(r.view(), 0)
@@ -3062,7 +2924,7 @@ pub fn sugar_fmt_usize(mut s: String, v: usize) String
     s.push_u64(v as u64);
     return s;
 }
-/// `format` shim: appends an f64 with the default precision to `s` and returns it.
+/// Compiler `format` shim: appends `f64` `v` with default precision to `s`.
 pub fn sugar_fmt_f64(mut s: String, v: f64) String
     panics if true
     ensures |r| r.len() >= old(s.len())
@@ -3070,7 +2932,7 @@ pub fn sugar_fmt_f64(mut s: String, v: f64) String
     s.push_f64(v);
     return s;
 }
-/// `format` shim: appends an f64 with `prec` fractional digits to `s` and returns it.
+/// Compiler `format` shim: appends `f64` `v` with `prec` fractional digits to `s`.
 pub fn sugar_fmt_f64_prec(mut s: String, v: f64, prec: u32) String
     panics if true
     ensures |r| r.len() >= old(s.len())
@@ -3078,7 +2940,7 @@ pub fn sugar_fmt_f64_prec(mut s: String, v: f64, prec: u32) String
     s.push_f64_prec(v, prec);
     return s;
 }
-/// `format` shim: appends `true`/`false` to `s` and returns it.
+/// Compiler `format` shim: appends `"true"` or `"false"` to `s`.
 pub fn sugar_fmt_bool(mut s: String, v: bool) String
     panics if s.view().len() + 5 >= LARGE_BIT as int
     ensures |r| utf8_valid_from(old(s.view()), 0) ==> utf8_valid_from(r.view(), 0)
@@ -3097,7 +2959,7 @@ pub fn sugar_fmt_bool(mut s: String, v: bool) String
     }
     return s;
 }
-/// `format` shim: appends a char as one byte to `s` and returns it.
+/// Compiler `format` shim: appends `char` `v` as one byte to `s`.
 pub fn sugar_fmt_char(mut s: String, v: char) String
     panics if s.view().len() + 1 >= LARGE_BIT as int
     ensures |r| r.view() == old(s.view()).push(v as u8)
@@ -3105,7 +2967,7 @@ pub fn sugar_fmt_char(mut s: String, v: char) String
     s.push_byte(v as u8);
     return s;
 }
-/// `format` shim: appends a signed integer in lowercase hex to `s` and returns it.
+/// Compiler `format` shim: appends `i64` `v` in lowercase hexadecimal to `s`.
 pub fn sugar_fmt_hex_i(mut s: String, v: i64) String
     panics if s.view().len() + 17 >= LARGE_BIT as int
     ensures |r| utf8_valid_from(old(s.view()), 0) ==> utf8_valid_from(r.view(), 0)
@@ -3113,7 +2975,7 @@ pub fn sugar_fmt_hex_i(mut s: String, v: i64) String
     s.push_hex_i64(v, false);
     return s;
 }
-/// `format` shim: appends a signed integer in uppercase hex to `s` and returns it.
+/// Compiler `format` shim: appends `i64` `v` in uppercase hexadecimal to `s`.
 pub fn sugar_fmt_hex_i_up(mut s: String, v: i64) String
     panics if s.view().len() + 17 >= LARGE_BIT as int
     ensures |r| utf8_valid_from(old(s.view()), 0) ==> utf8_valid_from(r.view(), 0)
@@ -3121,7 +2983,7 @@ pub fn sugar_fmt_hex_i_up(mut s: String, v: i64) String
     s.push_hex_i64(v, true);
     return s;
 }
-/// `format` shim: appends an unsigned integer in lowercase hex to `s` and returns it.
+/// Compiler `format` shim: appends `u64` `v` in lowercase hexadecimal to `s`.
 pub fn sugar_fmt_hex_u(mut s: String, v: u64) String
     panics if s.view().len() + 16 >= LARGE_BIT as int
     ensures |r| utf8_valid_from(old(s.view()), 0) ==> utf8_valid_from(r.view(), 0)
@@ -3130,7 +2992,7 @@ pub fn sugar_fmt_hex_u(mut s: String, v: u64) String
     s.push_hex(v, false);
     return s;
 }
-/// `format` shim: appends an unsigned integer in uppercase hex to `s` and returns it.
+/// Compiler `format` shim: appends `u64` `v` in uppercase hexadecimal to `s`.
 pub fn sugar_fmt_hex_u_up(mut s: String, v: u64) String
     panics if s.view().len() + 16 >= LARGE_BIT as int
     ensures |r| utf8_valid_from(old(s.view()), 0) ==> utf8_valid_from(r.view(), 0)
@@ -3139,7 +3001,7 @@ pub fn sugar_fmt_hex_u_up(mut s: String, v: u64) String
     s.push_hex(v, true);
     return s;
 }
-/// `format` shim: appends a char in lowercase hex to `s` and returns it.
+/// Compiler `format` shim: appends `char` `v` in lowercase hexadecimal to `s`.
 pub fn sugar_fmt_hex_c(mut s: String, v: char) String
     panics if s.view().len() + 16 >= LARGE_BIT as int
     ensures |r| utf8_valid_from(old(s.view()), 0) ==> utf8_valid_from(r.view(), 0)
@@ -3148,7 +3010,7 @@ pub fn sugar_fmt_hex_c(mut s: String, v: char) String
     s.push_hex(v as u64, false);
     return s;
 }
-/// `format` shim: appends a char in uppercase hex to `s` and returns it.
+/// Compiler `format` shim: appends `char` `v` in uppercase hexadecimal to `s`.
 pub fn sugar_fmt_hex_c_up(mut s: String, v: char) String
     panics if s.view().len() + 16 >= LARGE_BIT as int
     ensures |r| utf8_valid_from(old(s.view()), 0) ==> utf8_valid_from(r.view(), 0)
@@ -3157,7 +3019,7 @@ pub fn sugar_fmt_hex_c_up(mut s: String, v: char) String
     s.push_hex(v as u64, true);
     return s;
 }
-/// `format` shim: appends an isize in lowercase hex to `s` and returns it.
+/// Compiler `format` shim: appends `isize` `v` in lowercase hexadecimal to `s`.
 pub fn sugar_fmt_hex_is(mut s: String, v: isize) String
     panics if s.view().len() + 17 >= LARGE_BIT as int
     ensures |r| utf8_valid_from(old(s.view()), 0) ==> utf8_valid_from(r.view(), 0)
@@ -3165,7 +3027,7 @@ pub fn sugar_fmt_hex_is(mut s: String, v: isize) String
     s.push_hex_i64(v as i64, false);
     return s;
 }
-/// `format` shim: appends an isize in uppercase hex to `s` and returns it.
+/// Compiler `format` shim: appends `isize` `v` in uppercase hexadecimal to `s`.
 pub fn sugar_fmt_hex_is_up(mut s: String, v: isize) String
     panics if s.view().len() + 17 >= LARGE_BIT as int
     ensures |r| utf8_valid_from(old(s.view()), 0) ==> utf8_valid_from(r.view(), 0)
@@ -3173,7 +3035,7 @@ pub fn sugar_fmt_hex_is_up(mut s: String, v: isize) String
     s.push_hex_i64(v as i64, true);
     return s;
 }
-/// `format` shim: appends a usize in lowercase hex to `s` and returns it.
+/// Compiler `format` shim: appends `usize` `v` in lowercase hexadecimal to `s`.
 pub fn sugar_fmt_hex_us(mut s: String, v: usize) String
     panics if s.view().len() + 16 >= LARGE_BIT as int
     ensures |r| utf8_valid_from(old(s.view()), 0) ==> utf8_valid_from(r.view(), 0)
@@ -3182,7 +3044,7 @@ pub fn sugar_fmt_hex_us(mut s: String, v: usize) String
     s.push_hex(v as u64, false);
     return s;
 }
-/// `format` shim: appends a usize in uppercase hex to `s` and returns it.
+/// Compiler `format` shim: appends `usize` `v` in uppercase hexadecimal to `s`.
 pub fn sugar_fmt_hex_us_up(mut s: String, v: usize) String
     panics if s.view().len() + 16 >= LARGE_BIT as int
     ensures |r| utf8_valid_from(old(s.view()), 0) ==> utf8_valid_from(r.view(), 0)
@@ -3191,8 +3053,7 @@ pub fn sugar_fmt_hex_us_up(mut s: String, v: usize) String
     s.push_hex(v as u64, true);
     return s;
 }
-/// `{:b}` renders at the ARGUMENT's width (an i8 shows 8 digits), so one shim per width; the sub-64
-/// ones take i64 because every narrower integer, signed or not, widens to it losslessly.
+/// Compiler `format` shim: appends low 8 bits of `v` in binary to `s`.
 pub fn sugar_fmt_bin8(mut s: String, v: i64) String
     panics if s.view().len() + 64 >= LARGE_BIT as int
     ensures |r| utf8_valid_from(old(s.view()), 0) ==> utf8_valid_from(r.view(), 0)
@@ -3202,7 +3063,7 @@ pub fn sugar_fmt_bin8(mut s: String, v: i64) String
     s.push_bin(x);
     return s;
 }
-/// `format` shim: appends the low 16 bits in binary to `s` and returns it.
+/// Compiler `format` shim: appends low 16 bits of `v` in binary to `s`.
 pub fn sugar_fmt_bin16(mut s: String, v: i64) String
     panics if s.view().len() + 64 >= LARGE_BIT as int
     ensures |r| utf8_valid_from(old(s.view()), 0) ==> utf8_valid_from(r.view(), 0)
@@ -3212,7 +3073,7 @@ pub fn sugar_fmt_bin16(mut s: String, v: i64) String
     s.push_bin(x);
     return s;
 }
-/// `format` shim: appends the low 32 bits in binary to `s` and returns it.
+/// Compiler `format` shim: appends low 32 bits of `v` in binary to `s`.
 pub fn sugar_fmt_bin32(mut s: String, v: i64) String
     panics if s.view().len() + 64 >= LARGE_BIT as int
     ensures |r| utf8_valid_from(old(s.view()), 0) ==> utf8_valid_from(r.view(), 0)
@@ -3222,7 +3083,7 @@ pub fn sugar_fmt_bin32(mut s: String, v: i64) String
     s.push_bin(x);
     return s;
 }
-/// `format` shim: appends a signed integer's 64 bits in binary to `s` and returns it.
+/// Compiler `format` shim: appends signed 64-bit `v` in binary to `s`.
 pub fn sugar_fmt_bin64i(mut s: String, v: i64) String
     panics if s.view().len() + 64 >= LARGE_BIT as int
     ensures |r| utf8_valid_from(old(s.view()), 0) ==> utf8_valid_from(r.view(), 0)
@@ -3231,7 +3092,7 @@ pub fn sugar_fmt_bin64i(mut s: String, v: i64) String
     s.push_bin(v as u64);
     return s;
 }
-/// `format` shim: appends an unsigned integer in binary to `s` and returns it.
+/// Compiler `format` shim: appends unsigned 64-bit `v` in binary to `s`.
 pub fn sugar_fmt_bin64u(mut s: String, v: u64) String
     panics if s.view().len() + 64 >= LARGE_BIT as int
     ensures |r| utf8_valid_from(old(s.view()), 0) ==> utf8_valid_from(r.view(), 0)
@@ -3240,7 +3101,7 @@ pub fn sugar_fmt_bin64u(mut s: String, v: u64) String
     s.push_bin(v);
     return s;
 }
-/// `format` shim: appends a char in binary to `s` and returns it.
+/// Compiler `format` shim: appends `char` `v` in binary to `s`.
 pub fn sugar_fmt_bin_c(mut s: String, v: char) String
     panics if s.view().len() + 64 >= LARGE_BIT as int
     ensures |r| utf8_valid_from(old(s.view()), 0) ==> utf8_valid_from(r.view(), 0)
@@ -3249,7 +3110,7 @@ pub fn sugar_fmt_bin_c(mut s: String, v: char) String
     s.push_bin(v as u64);
     return s;
 }
-/// `format` shim: appends an isize in binary to `s` and returns it.
+/// Compiler `format` shim: appends `isize` `v` in binary to `s`.
 pub fn sugar_fmt_bin_is(mut s: String, v: isize) String
     panics if s.view().len() + 64 >= LARGE_BIT as int
     ensures |r| utf8_valid_from(old(s.view()), 0) ==> utf8_valid_from(r.view(), 0)
@@ -3259,7 +3120,7 @@ pub fn sugar_fmt_bin_is(mut s: String, v: isize) String
     s.push_bin(x);
     return s;
 }
-/// `format` shim: appends a usize in binary to `s` and returns it.
+/// Compiler `format` shim: appends `usize` `v` in binary to `s`.
 pub fn sugar_fmt_bin_us(mut s: String, v: usize) String
     panics if s.view().len() + 64 >= LARGE_BIT as int
     ensures |r| utf8_valid_from(old(s.view()), 0) ==> utf8_valid_from(r.view(), 0)
@@ -3268,7 +3129,7 @@ pub fn sugar_fmt_bin_us(mut s: String, v: usize) String
     s.push_bin(v as u64);
     return s;
 }
-/// `format` shim: appends a `Format` value through its `fmt` to `s` and returns it.
+/// Compiler `format` shim: appends a borrowed `Format` value to `s`.
 pub fn sugar_fmt_val<T: Format>(mut s: String, v: &T) String
     panics if true
     ensures |r| r.len() >= old(s.len())
@@ -3277,7 +3138,7 @@ pub fn sugar_fmt_val<T: Format>(mut s: String, v: &T) String
     s.push_string(&r);
     return s;
 }
-/// `format` shim: appends an owned `Format` value (consumed) through its `fmt` to `s` and returns it.
+/// Compiler `format` shim: appends an owned `Format` value to `s` and consumes it.
 pub fn sugar_fmt_val_owned<T: Format>(mut s: String, v: T) String
     panics if true
     ensures |r| r.len() >= old(s.len())
@@ -3286,9 +3147,7 @@ pub fn sugar_fmt_val_owned<T: Format>(mut s: String, v: T) String
     s.push_string(&r);
     return s;
 }
-/// Width padding: `piece` is the placeholder rendered on its own (by the shims above, on a fresh
-/// String: SSO keeps short pieces off the heap); it lands in `s` filled up to `width` with
-/// `fill`'s first byte (space when empty: the spec had no fill character to point at).
+/// Compiler `format` shim: appends `piece` left-aligned in `width` bytes padded with `fill`.
 pub fn sugar_fmt_pad_l(mut s: String, piece: String, width: usize, fill: str) String
     panics if true
     ensures |r| r.len() >= old(s.len())
@@ -3298,7 +3157,7 @@ pub fn sugar_fmt_pad_l(mut s: String, piece: String, width: usize, fill: str) St
     s.pad_at(from, width, sugar_fill_byte(fill), 0u8);
     return s;
 }
-/// `format` shim: appends `piece` right-aligned in `width` columns, padded with `fill`.
+/// Compiler `format` shim: appends `piece` right-aligned in `width` bytes padded with `fill`.
 pub fn sugar_fmt_pad_r(mut s: String, piece: String, width: usize, fill: str) String
     panics if true
     ensures |r| r.len() >= old(s.len())
@@ -3308,7 +3167,7 @@ pub fn sugar_fmt_pad_r(mut s: String, piece: String, width: usize, fill: str) St
     s.pad_at(from, width, sugar_fill_byte(fill), 1u8);
     return s;
 }
-/// `format` shim: appends `piece` centered in `width` columns, padded with `fill`.
+/// Compiler `format` shim: appends `piece` centered in `width` bytes padded with `fill`.
 pub fn sugar_fmt_pad_c(mut s: String, piece: String, width: usize, fill: str) String
     panics if true
     ensures |r| r.len() >= old(s.len())
@@ -3329,7 +3188,6 @@ const fn sugar_fill_byte(fill: str) u8
 }
 
 extend<A: Allocator> String<A> as AsStr {
-    /// The bytes as a borrowed `str` view: valid until the next mutation and, for a small string, until a move.
     @trusted
     pub const fn as_str(self: &String<A>) str
         ensures |r| r.view() == self.view()

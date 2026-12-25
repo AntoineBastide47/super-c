@@ -1,23 +1,19 @@
-// The C compilers' intrinsics the native backends expand in place of a call: the table of each instruction
-// set, a row's lookup, the expansion of its constant arguments, and the vector registers an expansion
-// names and writes and the general ones it reads as addresses, which a backend renames to where its
-// arguments are.
+// Target intrinsic lookup, constant-argument expansion, register renaming, and form classification
+// across `aarch64`, `x86_64`, and `wasm32`. Consumers pass canonical ISA names from `target::table`;
+// lookup strips `__sc_x_` prefixes and distinguishes zero-instruction casts (`has`) from missing rows.
 import lir::ir as *;
 import target::a64intrin as a64i;
 import target::x64intrin as x64i;
 import target::wasmintrin as wasmi;
 import ast::ast as ast;
 
-/// The instructions of intrinsic `name` on instruction set `isa` (`target::table`'s `ISA_*` name: "aarch64",
-/// "x86_64", "wasm32"); empty when the backend has none, or when the intrinsic needs no instruction (`has`).
+/// Return the template for `name` on `isa`, or `""` for an unknown intrinsic or zero-instruction cast (`has`).
 pub(package) const fn find(isa: str, name: str) str<'static> {
     let (_k, t) = row(isa, name);
     return t;
 }
 
-/// Whether intrinsic `name` of `isa` is an operation on secrets: a row whose instructions are all in
-/// `ops` (`target::table::Isa::const_time`: an x86-64 VEX form as its legacy mnemonic), or an empty row
-/// (no instruction). False for no row.
+/// Return true when `name` exists on `isa` and every instruction mnemonic appears in space-separated `ops` (matching x86-64 VEX `v`-prefixed forms against legacy names).
 pub(package) const fn constant_time(isa: str, ops: str, name: str) bool {
     let (k, text) = row(isa, name);
     if !k {
@@ -44,8 +40,6 @@ pub(package) const fn constant_time(isa: str, ops: str, name: str) bool {
     return true;
 }
 
-// Whether `w` matches any space-separated entry in `ops`: mode 0 exact, 1 prefix (`w.starts_with(e)`),
-// 2 `implicit_of(w, e)`.
 const fn listed_mode(ops: str, w: str, mode: u8) bool {
     let mut a: usize = 0;
     for i in 0..ops.len() + 1 {
@@ -68,20 +62,17 @@ const fn listed_mode(ops: str, w: str, mode: u8) bool {
     return false;
 }
 
-// Whether `w` is a word of the space-separated list `ops`.
 const fn listed(ops: str, w: str) bool {
     return listed_mode(ops, w, 0);
 }
 
-/// Whether `isa` has intrinsic `name`: an empty row (`_mm_castps_si128`, `vget_low_f32`) reinterprets its
-/// argument's bytes, which the lowering does without a call.
+/// Return true when `isa` recognizes `name`, including zero-instruction bitcast intrinsics whose `find` result is empty.
 pub(package) const fn has(isa: str, name: str) bool {
     let (k, _t) = row(isa, name);
     return k;
 }
 
-/// Per symbol of body `b` of package `p`, the instructions of the intrinsic it names on `isa` (`find`, a
-/// `__sc_x_` prefix aside), into `out`; empty for a function the package defines or no intrinsic.
+/// Populate `out` with per-symbol intrinsic templates for `b` on `isa`, stripping `__sc_x_` prefixes and leaving `""` for package-defined or non-intrinsic symbols.
 pub(package) fn of_symbols(p: &Package, b: &Body, isa: str, out: &mut Vector<str<'static>>) {
     out.truncate(0);
     for s in 0..b.syms.len() {
@@ -104,7 +95,7 @@ pub(package) fn of_symbols(p: &Package, b: &Body, isa: str, out: &mut Vector<str
     }
 }
 
-/// `of_symbols` for x86-64 with SSE4.1: the C library's exact roundings (`x64i::SSE41_ROWS`) too.
+/// Overlay `x64intrin::SSE41_ROWS` onto `out` produced by `of_symbols` for external libm symbols.
 pub(package) const fn x64_sse41(p: &Package, b: &Body, out: &mut Vector<str<'static>>) {
     let rows: [](str<'static>, str<'static>) = x64i::SSE41_ROWS;
     for s in 0..b.syms.len() {
@@ -121,7 +112,6 @@ pub(package) const fn x64_sse41(p: &Package, b: &Body, out: &mut Vector<str<'sta
     }
 }
 
-// Binary search `rows` for `name`.
 const fn bsearch(rows: [](str<'static>, str<'static>), name: str) (bool, str<'static>) {
     let mut lo: usize = 0;
     let mut hi = rows.len();
@@ -140,7 +130,6 @@ const fn bsearch(rows: [](str<'static>, str<'static>), name: str) (bool, str<'st
     return (false, "");
 }
 
-// Binary search `rows` for `name` with byte `at` replaced by `rep`.
 const fn bsearch_sub(rows: [](str<'static>, str<'static>), name: str, at: usize, rep: u8) (bool, str<'static>) {
     let mut lo: usize = 0;
     let mut hi = rows.len();
@@ -172,12 +161,10 @@ const fn bsearch_sub(rows: [](str<'static>, str<'static>), name: str, at: usize,
     return (false, "");
 }
 
-// Whether `t` is a NEON lane type suffix; `w64` allows 64-bit lanes and `fl` allows floats.
 const fn neon_ty(t: str, w64: bool, fl: bool) bool {
     return listed("s8 s16 s32 u8 u16 u32", t) || fl && t == "f32" || w64 && (t == "s64" || t == "u64" || fl && t == "f64");
 }
 
-// Resolve arm64 zero-instruction casts and lane-type aliases that share a canonical row in `a64i::ROWS`.
 const fn a64_alias(name: str) (bool, str<'static>) {
     if name.starts_with("vget_low_") && neon_ty(name.slice(9, name.len()), false, true) {
         return (true, "");
@@ -257,7 +244,6 @@ const fn a64_alias(name: str) (bool, str<'static>) {
     return (false, "");
 }
 
-// Resolve x86-64 zero-instruction casts and `_pd`/`_si*` aliases of `_ps` rows in `x64i::ROWS`.
 const fn x64_alias(name: str) (bool, str<'static>) {
     let pre: [](str, str) = [("_mm_", "si128"), ("_mm256_", "si256"), ("_mm512_", "si512")];
     for p in 0..pre.len() {
@@ -310,7 +296,6 @@ const fn x64_alias(name: str) (bool, str<'static>) {
     return (false, "");
 }
 
-// The row of intrinsic `name` of `isa`: whether there is one, and its instructions.
 const fn row(isa: str, name: str) (bool, str<'static>) {
     if isa == "aarch64" {
         let hit = bsearch(a64i::ROWS, name);
@@ -326,8 +311,7 @@ const fn row(isa: str, name: str) (bool, str<'static>) {
     return (false, "");
 }
 
-/// Row text `text` with each `@k` and `@(k*a+b)` replaced by constant argument `k` (`imm[k]`, `known[k]`) or that
-/// multiple of it, onto `out`; false when it names an argument that is no constant.
+/// Append `text` to `out` with `@k` and `@(k*a+b)` replaced by `imm[k]`; return false if any referenced index has `!known[k]`.
 pub(package) fn expand(text: str, imm: []i64, known: []bool, out: &mut String) bool {
     let mut i: usize = 0;
     while i < text.len() {
@@ -337,7 +321,6 @@ pub(package) fn expand(text: str, imm: []i64, known: []bool, out: &mut String) b
             i += 1;
             continue;
         }
-        // `@k` or `@(k*a+b)`, a signed `a` and `b`.
         let mut k: usize = 0;
         let mut a: i64 = 1;
         let mut b: i64 = 0;
@@ -358,7 +341,6 @@ pub(package) fn expand(text: str, imm: []i64, known: []bool, out: &mut String) b
                 },
             });
             let rest = e.slice(star as usize + 1, e.len());
-            // The sign of `b` is the last `+` or `-` past `a`'s own sign.
             let mut s = rest.len();
             while s > 1 && rest.byte_at(s - 1) != b'+' && rest.byte_at(s - 1) != b'-' {
                 s -= 1;
@@ -399,9 +381,7 @@ pub(package) fn expand(text: str, imm: []i64, known: []bool, out: &mut String) b
     return true;
 }
 
-/// The vector register a template names at byte `i` of `text` (arm64 `isa`: `v`, `q`, `d`, `s`, `h` or
-/// `b` and its number; else x86-64's `%xmm`, `%ymm` or `%zmm` and its number): its number and its
-/// spelling's length, the number 99 for none.
+/// Parse a vector register token at byte `i` of `text`, returning `(reg_num, byte_len)` or `(99, 0)` on miss.
 pub(package) const fn vreg_at(a64: bool, text: str, i: usize) (u32, usize) {
     let n = text.len();
     let mut j = i;
@@ -426,7 +406,6 @@ pub(package) const fn vreg_at(a64: bool, text: str, i: usize) (u32, usize) {
     }
     let d0 = j;
     let mut r: u32 = 0;
-    // At most two digits.
     while j < n && j < d0 + 2 && text.byte_at(j) >= b'0' && text.byte_at(j) <= b'9' {
         r = r * 10 + (text.byte_at(j) - b'0') as u32;
         j += 1;
@@ -437,7 +416,6 @@ pub(package) const fn vreg_at(a64: bool, text: str, i: usize) (u32, usize) {
     return (r, j - i);
 }
 
-/// Whether template `text` names vector register `r` (`vreg_at`).
 pub(package) const fn vnames(a64: bool, text: str, r: u32) bool {
     for i in 0..text.len() {
         let (k, _l) = vreg_at(a64, text, i);
@@ -448,9 +426,7 @@ pub(package) const fn vnames(a64: bool, text: str, r: u32) bool {
     return false;
 }
 
-/// Whether x86-64 template `text` reads `%xmm0` as a fixed operand, which no other register can take: a
-/// legacy (not VEX) instruction of three operands whose first is `%xmm0` (`blendvps`, `blendvpd`,
-/// `pblendvb`, `sha256rnds2`). `r` is 0 for that.
+/// Return true when x86-64 template `text` pins `r` (`0` for `%xmm0`) as a legacy non-VEX implicit operand (`blendvp*`, `pblendvb`, `sha256rnds2`).
 pub(package) const fn vfixed(text: str, r: u32) bool {
     if r != 0 {
         return false;
@@ -480,8 +456,7 @@ pub(package) const fn vfixed(text: str, r: u32) bool {
     return false;
 }
 
-/// Whether arm64 template `text` names vector register `r` in a register list of two or more
-/// (`{ v0.16b, v1.16b }`), whose registers must be consecutive: the generators keep it.
+/// Return true when arm64 template `text` references `r` inside a multi-register `{ vN, vN+1, ... }` list that requires consecutive register numbers.
 pub(package) const fn vlisted(text: str, r: u32) bool {
     let mut depth: i32 = 0;
     let mut found = false;
@@ -507,14 +482,9 @@ pub(package) const fn vlisted(text: str, r: u32) bool {
     return false;
 }
 
-/// Whether template `text` may write vector register `r`. Per instruction: an arm64 one its first operand
-/// (all of a register list), a load, swap or compare-and-swap (`ld*`, `swp*`, `cas*`) every operand; an
-/// x86-64 one its last operand, an exchange or a gather (`xchg`, `xadd`, `gather`) every operand. An arm64
-/// store (`st*`) writes no vector register. A compare counts as a write: the answer errs on the side of a
-/// write.
+/// Return true when template `text` may write vector register `r`; conservatively treats comparisons, loads, swaps, and gathers as writes.
 pub(package) const fn vwrites(a64: bool, text: str, r: u32) bool {
     let mut at: usize = 0;
-    // Each step takes one instruction (a line or a `;`-separated part).
     while at < text.len() {
         let mut end = at;
         while end < text.len() && text.byte_at(end) != b'\n' && text.byte_at(end) != b';' {
@@ -539,7 +509,6 @@ pub(package) const fn vwrites(a64: bool, text: str, r: u32) bool {
         } else {
             mn.contains("xchg") || mn.contains("xadd") || mn.contains("gather")
         };
-        // The written operand's bytes: the first or the last at bracket depth 0.
         let mut ws = m;
         let mut we = ins.len();
         if !all {
@@ -575,9 +544,7 @@ pub(package) const fn vwrites(a64: bool, text: str, r: u32) bool {
     return false;
 }
 
-/// Template `text` with each spelling of vector register `from[j]` (`vreg_at`) spelled as register
-/// `to[j]`, onto `out`; outside the destination operand of a one-instruction template (`vsplit_dest`),
-/// register `src.0` as `src.1` instead (99: none).
+/// Append `text` to `out` with vector registers in `from` renamed to `to`; when `src.0 != 99`, rewrite `src.0` to `src.1` outside the destination operand of a single-instruction template.
 pub(package) fn vrename(a64: bool, text: str, from: []u32, to: []u32, src: (u32, u32), out: &mut String) {
     let (ds, de) = if src.0 == 99 {
         (0usize, 0usize)
@@ -606,7 +573,6 @@ pub(package) fn vrename(a64: bool, text: str, from: []u32, to: []u32, src: (u32,
             i += 1;
             continue;
         }
-        // The spelling's letters, then the new number.
         let letters = ast::pick(a64, 1usize, 4usize);
         out.push_str(text.slice(i, i + letters));
         out.push_u64(r);
@@ -614,8 +580,6 @@ pub(package) fn vrename(a64: bool, text: str, from: []u32, to: []u32, src: (u32,
     }
 }
 
-// The bytes of the destination operand of one-instruction template `text`: arm64's first operand (to its
-// first comma outside brackets), x86-64's last (from its last such comma).
 const fn dest_span(a64: bool, text: str) (usize, usize) {
     let mut depth: i32 = 0;
     let mut first = text.len();
@@ -636,20 +600,11 @@ const fn dest_span(a64: bool, text: str) (usize, usize) {
     return ast::pick(a64, (0usize, first), (last, text.len()));
 }
 
-// The arm64 vector instructions that read their destination register: accumulations, bit selects,
-// inserts, table extensions, narrowings into the high half, the cryptographic rounds.
 const READS_DEST: str = "bsl bit bif mla mls fmla fmls fmlal fmlal2 fmlsl fmlsl2 sdot udot usdot sudot bfdot bfmmla smmla ummla usmmla saba uaba sabal sabal2 uabal uabal2 sadalp uadalp smlal smlal2 umlal umlal2 smlsl smlsl2 umlsl umlsl2 sqdmlal sqdmlal2 sqdmlsl sqdmlsl2 sqrdmlah sqrdmlsh ssra usra srsra ursra sri sli tbx ins fcmla aese aesd sha1c sha1m sha1p sha1su0 sha1su1 sha256h sha256h2 sha256su0 sha256su1 sm4e";
 
-// The x86-64 three-operand (VEX) vector instructions that read their destination register: the fused
-// multiply-adds, the dot products, the two-table permutations, the gathers and scatters, the funnel shifts
-// by vector amounts.
 const READS_DEST_X64: str = "vfmadd vfmsub vfnmadd vfnmsub vpdp vpermi2 vpermt2 vpgather vgather vpscatter vscatter vpshldv vpshrdv";
 
-/// Whether template `text` is one instruction that writes vector register `r` whole as its destination
-/// (arm64's first operand: no lane, no list; x86-64's last, of a three-operand `v` form without masking),
-/// does not read its destination (`READS_DEST`, an arm64 narrowing into the high half: a mnemonic of `hn2`
-/// or `n2`; `READS_DEST_X64`), and names `r` again as a source: its sources may then read `r`'s value from
-/// another register, its destination left as it is (`vrename`'s `src`).
+/// Return true when `text` is a single non-masked instruction that overwrites whole vector register `r` without reading its prior value while also reading `r` as a source, enabling split-destination renaming via `vrename`.
 pub(package) const fn vsplit_dest(a64: bool, text: str, r: u32) bool {
     for j in 0..text.len() {
         let c = text.byte_at(j);
@@ -677,7 +632,6 @@ pub(package) const fn vsplit_dest(a64: bool, text: str, r: u32) bool {
     if a64 && de == text.len() || !a64 && ds == text.len() {
         return false;
     }
-    // The destination: register `r` alone.
     let mut d0 = ast::pick(a64, m, ds + 1);
     while d0 < de && text.byte_at(d0) == b' ' {
         d0 += 1;
@@ -704,7 +658,6 @@ pub(package) const fn vsplit_dest(a64: bool, text: str, r: u32) bool {
     return false;
 }
 
-// The 64-bit general registers by number (x86-64's encoding: rax 0 .. r15 15).
 const GP64_X64: [str; 16] = [
     "rax",
     "rcx",
@@ -724,21 +677,12 @@ const GP64_X64: [str; 16] = [
     "r15",
 ];
 
-// The x86-64 instructions that read or write a general register they do not name: a mnemonic, with or
-// without a size suffix (`b`, `w`, `l`, `q`), or with `*` the prefix of mnemonics. Products and quotients of
-// one operand, exchanges, string operations, the processor's identity and counters, the stack, the
-// non-temporal masked stores (rdi), compare-exchanges, state saves, the explicit- and implicit-length
-// string compares (rax, rdx, rcx).
 const IMPLICIT_GP_X64: str = "mul imul div idiv xadd xchg rep repe repne movs stos lods scas cmps xlat cpuid rdpid rdmsr wrmsr push pop call ret enter leave maskmovdqu maskmovq cmpxchg* xsave* xrstor* rdtsc* pcmpestr* vpcmpestr* pcmpistr* vpcmpistr*";
 
-/// The general registers x86-64 template `text` names (bit `r` for register `r`, rax 0 .. r15 15) when it
-/// names each only as the 64-bit base or index of a memory operand, which its instruction only reads, and
-/// none of its instructions touches a general register it does not name (`IMPLICIT_GP_X64`): a generator
-/// may read those addresses from any registers (`grename`). `~0` for another template.
+/// Return a bitmask of x86-64 GP registers (`0..15`) used solely as 64-bit memory base/index operands, or `~0u64` if any GP is used outside memory or touched implicitly.
 pub(package) const fn gp_addresses(text: str) u64 {
     let mut m: u64 = 0;
     let mut at: usize = 0;
-    // Each step takes one instruction (a line or a `;`-separated part).
     while at < text.len() {
         let mut end = at;
         while end < text.len() && text.byte_at(end) != b'\n' && text.byte_at(end) != b';' {
@@ -793,7 +737,6 @@ pub(package) const fn gp_addresses(text: str) u64 {
     return m;
 }
 
-// Whether mnemonic `mn` is entry `e` of `IMPLICIT_GP_X64`.
 const fn implicit_of(mn: str, e: str) bool {
     if e.ends_with("*") {
         return mn.starts_with(e.slice(0, e.len() - 1));
@@ -804,8 +747,6 @@ const fn implicit_of(mn: str, e: str) bool {
     ) || mn.ends_with("q"));
 }
 
-/// x86-64 template `text` with each 64-bit general register `from[j]` spelled as register `to[j]` (register
-/// numbers as `gp_addresses` gives them), onto `out`.
 pub(package) fn grename(text: str, from: []u8, to: []u8, out: &mut String) {
     let mut i: usize = 0;
     while i < text.len() {
@@ -835,20 +776,15 @@ pub(package) fn grename(text: str, from: []u8, to: []u8, out: &mut String) {
     }
 }
 
-// Whether byte `c` continues a word: a letter, a digit or `_`.
 const fn word_byte(c: u8) bool {
     return c >= b'a' && c <= b'z' || c >= b'A' && c <= b'Z' || c >= b'0' && c <= b'9' || c == b'_';
 }
 
-/// `mem_form`: no plain memory access, a load of the vector its pointer argument addresses, a store of
-/// its second argument at its first.
 pub(package) const MF_NONE: u8 = 0;
 pub(package) const MF_LOAD: u8 = 1;
 pub(package) const MF_STORE: u8 = 2;
 
-/// The lane bytes of an x86 vector its scalar arguments give, the first the lowest lane, for a `setr`
-/// intrinsic of more arguments than the templates' registers (`_mm_setr_epi8`, `_mm256_setr_epi16`: no
-/// row covers one); 0 for another name or instruction set `isa`.
+/// Return lane byte width for x86-64 `_mm*_setr_epi*` multi-scalar intrinsics, or `0` otherwise.
 pub(package) fn lane_form(isa: str, name: str) u32 {
     if isa != "x86_64" {
         return 0;
@@ -868,17 +804,10 @@ pub(package) fn lane_form(isa: str, name: str) u32 {
     return 0;
 }
 
-// The mnemonics, or for x86-64 their prefixes, of instructions that access no memory operand but change or
-// read machine state beyond their operands: time stamps, random numbers, fences, system registers, hints,
-// traps, the stack, the implicit memory of `maskmovdqu`, the x87 and MMX state, cache maintenance, the
-// tile registers and their configuration (AMX).
 const IMPURE_X64: str = "rdtsc rdrand rdseed rdpid rdpmc rdfsbase rdgsbase wrfsbase wrgsbase cpuid xgetbv xsetbv lfence mfence sfence pause serialize xbegin xend xabort xtest maskmov push pop ud2 vzero emms femms monitor mwait umonitor tpause tile ldtilecfg sttilecfg tdp";
 const IMPURE_A64: str = "mrs msr rndr rndrrs dmb dsb isb yield wfe wfi sev sevl hint svc brk clrex dc ic tlbi sys udf";
 
-/// Whether intrinsic `name` of `isa` computes its result from its arguments alone: its instructions have no
-/// memory operand (x86-64's `(`, arm64's `[`, no wasm load, store, atomic or memory operation) and are none
-/// of `IMPURE_X64` or `IMPURE_A64`. The floating-point environment counts as no state, as C compilers count
-/// it without `#pragma STDC FENV_ACCESS`. A call of one is a value the optimizer numbers and hoists.
+/// Return true when `name0` on `isa` has no memory operands and no side-effecting mnemonics (ignoring FP rounding/exception state).
 pub(package) const fn pure(isa: str, name0: str) bool {
     let name = ast::pick(
         name0.starts_with("__sc_x_"),
@@ -896,7 +825,6 @@ pub(package) const fn pure(isa: str, name0: str) bool {
     }
     let mut i: usize = 0;
     while i < t.len() {
-        // Instruction by instruction: its mnemonic.
         while i < t.len() && (t.byte_at(i) == b' ' || t.byte_at(i) == b'\n' || t.byte_at(i) == b';' || t.byte_at(i) == b'\t') {
             i += 1;
         }
@@ -915,10 +843,7 @@ pub(package) const fn pure(isa: str, name0: str) bool {
     return true;
 }
 
-/// The lanes intrinsic `name` fills with its one scalar argument: their bytes and whether they hold floats
-/// (`_mm_set1_epi32`: (4, false), its x86 vector type of 8-byte lanes notwithstanding); (0, false) for the
-/// lanes of its result type (`vdupq_n_u8`, `vmov_n_f32`, `wasm_i32x4_splat`), (0, true) for another name.
-/// The lowering makes it a `splat`.
+/// Return `(lane_bytes, is_float)` for scalar-to-vector splat intrinsics; `(0, false)` inherits result lanes, and `(0, true)` means non-splat.
 pub(package) const fn splat_form(name: str) (u32, bool) {
     let pre: []str = ["_mm_set1_", "_mm256_set1_", "_mm512_set1_"];
     for p in 0..pre.len() {
@@ -940,15 +865,7 @@ pub(package) const fn splat_form(name: str) (u32, bool) {
     return (0u32, !lanes);
 }
 
-/// The lane-wise operation intrinsic `name` is, one instruction on whole vectors, on x86 (`_mm_add_ps`,
-/// `_mm256_sub_epi16`, `_mm_and_si128`, `_mm_sqrt_pd`), arm64 (`vaddq_u32`, `vsub_s8`, `veorq_u8`,
-/// `vsqrtq_f64`) and wasm32 (`wasm_i32x4_add`, `wasm_v128_xor`, `wasm_f32x4_div`): the LIR operation
-/// (`O_ADD`, ...), its lanes' bytes and whether they hold floats; (0, 0, false) for another name. An
-/// integer sum, difference and product wrap (a saturating one has another name: `_mm_adds_epi8`,
-/// `vqaddq_u8`, `wasm_u8x16_add_sat`) and are the same for signed and unsigned lanes. A bitwise operation
-/// takes integer lanes (those of a float vector: of the floats' size). The optimizer makes it that
-/// operation (`lir::opt`'s `lane_call`), which the generators place as they place a loop's own: in
-/// place, a load as its memory operand.
+/// Return `(lir_op, lane_bytes, is_float)` for single-instruction whole-vector arithmetic/bitwise intrinsics, or `(0, 0, false)` otherwise.
 pub(package) const fn arith_form(name: str) (u8, u32, bool) {
     if name.starts_with("wasm_") {
         return wasm_form(name.slice(5, name.len()));
@@ -982,7 +899,6 @@ pub(package) const fn arith_form(name: str) (u8, u32, bool) {
             "epi64" => 8,
             _ => 0,
         };
-        // The integer type of a bitwise operation names the width: si128 with `_mm`, and so on.
         let si: []str = ["si128", "si256", "si512"];
         let bits = op == "and" || op == "or" || op == "xor";
         if bits && (fb != 0 || ty == si[p]) {
@@ -1020,8 +936,6 @@ pub(package) const fn arith_form(name: str) (u8, u32, bool) {
     return (0u8, 0u32, false);
 }
 
-// `arith_form` of the arm64 intrinsic `v<rest>`: `<operation>_<lanes>` on 8 bytes, `<operation>q_<lanes>` on
-// 16, the lanes `s8` to `u64`, `f32` and `f64`.
 const fn neon_form(rest: str) (u8, u32, bool) {
     let at = rest.find("_");
     if at < 1 {
@@ -1057,8 +971,6 @@ const fn neon_form(rest: str) (u8, u32, bool) {
     return (o, ast::pick(o != 0, lb, 0u32), o != 0 && fl);
 }
 
-// `arith_form` of the wasm32 intrinsic `wasm_<rest>`: `<shape>_<operation>`, the shape `i8x16` to `i64x2`,
-// `f32x4`, `f64x2`, or `v128` for a bitwise operation.
 const fn wasm_form(rest: str) (u8, u32, bool) {
     let at = rest.find("_");
     if at < 1 {
@@ -1093,7 +1005,6 @@ const fn wasm_form(rest: str) (u8, u32, bool) {
     return (o, ast::pick(o != 0, lb, 0u32), o != 0 && fl);
 }
 
-// The LIR operation of an arm64 or wasm32 intrinsic's operation name `op` on integer lanes, 0 for none.
 const fn int_form(op: str) u8 {
     return switch op {
         "add" => O_ADD,
@@ -1103,7 +1014,6 @@ const fn int_form(op: str) u8 {
     };
 }
 
-// `int_form` on float lanes.
 const fn float_form(op: str) u8 {
     return switch op {
         "add" => O_FADD,
@@ -1115,16 +1025,12 @@ const fn float_form(op: str) u8 {
     };
 }
 
-/// Whether intrinsic `name` reads one lane of a vector at an index its second argument gives
-/// (`vget_lane_f32`, `vgetq_lane_s64`): the lowering makes it a lane read (`vextract`) for a constant index.
+/// Return true for NEON `vget*_lane_*` intrinsics lowered to LIR `vextract` on constant indices.
 pub(package) const fn lane_read(name: str) bool {
     return name.starts_with("vget_lane_") || name.starts_with("vgetq_lane_");
 }
 
-/// Whether intrinsic `name` only loads or stores one whole vector at its pointer argument, of any
-/// alignment (`vld1q_f32`, `_mm_loadu_ps`, `_mm256_store_si256`, `wasm_v128_load`): the lowering makes it
-/// a plain load or store the optimizer sees through. An aligned form's alignment is a precondition, so an
-/// unaligned access computes the same.
+/// Classify plain whole-vector load/store intrinsics into `MF_LOAD`, `MF_STORE`, or `MF_NONE`; aligned forms treat alignment as a precondition and lower identically to unaligned accesses.
 pub(package) const fn mem_form(name: str) u8 {
     if name == "wasm_v128_load" {
         return MF_LOAD;
@@ -1143,7 +1049,6 @@ pub(package) const fn mem_form(name: str) u8 {
             );
         }
     }
-    // `_mm`, `_mm256` or `_mm512`, then the operation, then the type.
     let pre: []str = ["_mm_", "_mm256_", "_mm512_"];
     let ops: []str = ["loadu_", "load_", "lddqu_", "storeu_", "store_"];
     let tys: []str = ["ps", "pd", "si128", "si256", "si512"];
@@ -1157,7 +1062,6 @@ pub(package) const fn mem_form(name: str) u8 {
                 continue;
             }
             let r2 = r1.slice(ops[o].len(), r1.len());
-            // The integer type names the width: si128 with `_mm`, si256 with `_mm256`, si512 with `_mm512`.
             if r2 == "ps" || r2 == "pd" || r2 == tys[p + 2] {
                 return ast::pick(o < 3, MF_LOAD, MF_STORE);
             }

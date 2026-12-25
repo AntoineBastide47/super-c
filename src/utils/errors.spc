@@ -1,27 +1,25 @@
-// Diagnostics for every pass: structured records accumulate as (span, message, note chain) rows,
-// one vector per severity, against one source buffer; `finalize` dedups the records, then renders
-// each one into a caret-annotated terminal block held in a parallel `rendered_*` store (it never
-// rewrites a stored record), and `log` prints warnings then errors. The LSP and the build system read the records
-// directly; nothing parses rendered text back into data.
-// LintFix rows are the structured suggestion store: machine-applicable repairs for `lint --fix`, each
-// attached to the warning it repairs (kind 4 carries generated text via `fix_texts`).
+// Diagnostic accumulator for every compiler pass against one source buffer.
+// Records accumulate as structured (span, message, note chain) rows plus machine-applicable
+// LintFix edits; `finalize` deduplicates errors and renders terminal or JSONL text into parallel
+// `rendered_*` vectors without mutating raw records. The LSP and build system read raw records.
 import lexer::token as tok;
 import utils::diag_codes as dc;
 import std::platform::fs as pfs;
 
-/// Per-category cap on recorded diagnostics; emit/warn silently drop rows past it.
+/// Per-severity cap on recorded diagnostics; `emit` and `warn` silently drop entries past it.
 pub(package) const ERRORS_MAX: usize = 256;
 
-/// `fmt -s` confirms its removals with a check of the edited program: `log` prints nothing meanwhile.
+/// Suppress `log` output during `fmt -s` verification checks.
 pub(package) static mut SILENT: bool = false;
 
-/// Structured JSONL diagnostic mode (`--diagnostics-json[=PATH]`).
+/// Emit diagnostics as JSONL (`--diagnostics-json[=PATH]`).
 pub(package) static mut JSON_MODE: bool = false;
 static mut JSON_PATH_BUF: [u8; 4096] = [0; 4096];
 static mut JSON_PATH_LEN: usize = 0;
 
-/// Enable JSONL diagnostic output. Empty `path` writes to stderr; non-empty truncates and appends to `path`.
+/// Enable JSONL diagnostic output; empty `path` writes to stderr, non-empty truncates then appends.
 pub(package) fn enable_json(path: str) {
+    // Safety: configured once on the main CLI thread before worker threads log diagnostics.
     unsafe JSON_MODE = true;
     if path.len() != 0 {
         let mut n = path.len();
@@ -47,59 +45,50 @@ pub(package) fn enable_json(path: str) {
     }
 }
 
-/// Empty note-chain link (note indexes are dense u32s into Errors.note_pool).
+/// Empty note-chain link sentinel indexing `Errors.note_pool`.
 pub(package) const NOTE_NONE: u32 = 0xFFFFFFFF;
 
-/// A machine-applicable fix for a lint diagnostic: kind 0 deletes [start, end); kind 1 inserts '_'
-/// before `start` (unused-binding rename); kind 2 inserts 'const ' before `start` (const-fn
-/// suggestion); kind 4 replaces [start, end) with `fix_texts[text]` (an edit no delete/insert pair
-/// expresses, e.g. unwrapping `(*e)` to `e`). Collected alongside `warn` and applied by `lint --fix`;
-/// `warn` indexes the warning it repairs (the LSP turns those into quick fixes).
+/// Machine-applicable repair for `lint --fix` and LSP quick fixes.
+/// `kind`: 0 deletes `[start, end)`, 1 inserts `_` before `start`, 2 inserts `const ` before `start`,
+/// 4 replaces `[start, end)` with `fix_texts[text]`.
 pub(package) struct LintFix {
     pub(package) start: u32,
     pub(package) end: u32,
     pub(package) kind: u8,
     pub(package) warn: u32, // index into `warns`; 0xFFFFFFFF = unattached
     pub(package) text: u32, // index into `fix_texts` (kind 4); 0xFFFFFFFF = none
-    pub(package) module: u32, // owning ModuleId, stamped when fixes drain into the driver's shared vector (0 inside Errors)
+    pub(package) module: u32, // owning ModuleId stamped on drain; 0 inside `Errors`
 }
 
-/// One structured diagnostic. The span is bytes into the owning source buffer; `code` is its stable
-/// `utils::diag_codes` code.
 pub(package) struct Diagnostic {
     pub(package) code: u16,
     pub(package) start: u32,
     pub(package) len: u32,
     pub(package) msg: String,
-    pub(package) note_head: u32, // first attached note in Errors.note_pool; NOTE_NONE = none
+    pub(package) note_head: u32, // index into `Errors.note_pool`; `NOTE_NONE` = none
     pub(package) note_tail: u32,
 }
 
-/// One note line, chained per diagnostic through the shared pool (no vector per diagnostic).
 pub(package) struct Note {
     pub(package) text: String,
-    pub(package) next: u32, // next note of the same diagnostic; NOTE_NONE at the end
-    pub(package) help: bool, // a fix to apply (`= help:`), not a fact about the diagnostic (`= note:`)
+    pub(package) next: u32, // next note in chain; `NOTE_NONE` at tail
+    pub(package) help: bool, // true renders `= help:`, false renders `= note:`
 }
 
-/// Diagnostic accumulator for one source buffer. Records stay raw for the whole pipeline; `finalize`
-/// fills the parallel `rendered_*` vectors the terminal `log` prints.
 pub(package) struct Errors {
     pub(package) errors: Vector<Diagnostic>,
-    pub(package) warns: Vector<Diagnostic>, // non-fatal lint diagnostics (rendered like errors, never fail the build)
-    pub(package) note_pool: Vector<Note>, // shared note storage; per-diagnostic chains via note_head/next
-    pub(package) rendered_errors: Vector<String>, // finalize's terminal blocks, parallel to the (deduped) records
+    pub(package) warns: Vector<Diagnostic>,
+    pub(package) note_pool: Vector<Note>,
+    pub(package) rendered_errors: Vector<String>,
     pub(package) rendered_warns: Vector<String>,
     pub(package) fixes: Vector<LintFix>,
-    pub(package) fix_texts: Vector<String>, // generated replacement payloads for kind-4 fixes
+    pub(package) fix_texts: Vector<String>,
 }
 
-// A diagnostic of `code` at [at, at+len) with no notes.
 const fn diagnostic(code: u16, at: u32, len: u32, msg: String) Diagnostic {
     return Diagnostic { code: code, start: at, len: len, msg: msg, note_head: NOTE_NONE, note_tail: NOTE_NONE };
 }
 
-// A note link of an appended container, shifted by the `nb` notes already in the pool.
 const fn note_rebase(link: u32, nb: u32) u32 {
     return if link == NOTE_NONE {
         NOTE_NONE
@@ -108,7 +97,6 @@ const fn note_rebase(link: u32, nb: u32) u32 {
     };
 }
 
-// Move the records of `src` to the end of `dst` up to ERRORS_MAX, with note links shifted by `nb`.
 fn append_diags(dst: &mut Vector<Diagnostic>, src: &mut Vector<Diagnostic>, nb: u32) {
     for k in 0..src.len() {
         if dst.len() >= ERRORS_MAX {
@@ -128,29 +116,23 @@ fn append_diags(dst: &mut Vector<Diagnostic>, src: &mut Vector<Diagnostic>, nb: 
     }
 }
 
-/// A borrowed `str` view of the source bytes in the span [start, end), for diagnostic arguments.
 pub(package) const fn span_str(src: str, start: u32, end: u32) str {
     return src[start as usize..end as usize];
 }
 
 extend Errors {
-    /// An empty accumulator with no heap storage.
     pub(package) const fn new() Errors {
         return Errors {};
     }
 
-    /// True once any error is recorded.
     pub(package) const fn has_errors(self: &Self) bool {
         return self.errors.len() != 0;
     }
 
-    /// True once any warning is recorded.
     pub(package) const fn has_warnings(self: &Self) bool {
         return self.warns.len() != 0;
     }
 
-    /// Record a non-fatal warning of `code` at [at, at+len). Takes ownership of `msg`; drops it past
-    /// ERRORS_MAX.
     @cold
     pub(package) fn warn(self: &mut Self, code: u16, at: u32, len: u32, msg: String) {
         if self.warns.len() >= ERRORS_MAX {
@@ -159,16 +141,12 @@ extend Errors {
         self.warns.push(diagnostic(code, at, len, msg));
     }
 
-    /// `warn` over the source span `sp`.
     @cold
     pub(package) fn warn_span(self: &mut Self, code: u16, sp: tok::Span, msg: String) {
         self.warn(code, sp.start, sp.end - sp.start, msg);
     }
 
-    /// Move every record of `o` (an item's diagnostics) to the end of this container, in `o`'s
-    /// order: note chains, fixes and their payloads keep their links through rebased indexes.
-    /// `o` is left empty. What a module's
-    /// per-item outputs concatenate through, in item order, before `finalize`.
+    /// Drain all records, notes, and fixes from `o` into `self`, rebasing pool and warning indices.
     @cold
     pub(package) fn append(self: &mut Self, o: &mut Errors) {
         let nb = self.note_pool.len() as u32;
@@ -202,22 +180,15 @@ extend Errors {
         o.fix_texts.clear();
     }
 
-    /// Attach a machine-applicable fix to the warning being emitted (fix() always follows its warn();
-    /// past the ERRORS_MAX cap the index degrades to the last kept warning).
     @cold
     pub(package) fn fix(self: &mut Self, start: u32, end: u32, kind: u8) {
         self.fixes.push(LintFix { start: start, end: end, kind: kind, warn: self.last_warn(), text: 0xFFFFFFFF });
     }
 
-    // The index of the last warning. Callers emit a warning first.
     const fn last_warn(self: &Self) u32 {
         return self.warns.len() as u32 - 1;
     }
 
-    /// Attach a replace fix to the WARNING just emitted (kind 4): `lint --fix` deletes [start, end) and
-    /// inserts `text` in its place. A single fix expresses an edit that no delete/insert pair can (e.g.
-    /// unwrapping `(*e)` to `e`, where the kept text sits between the two deletions). Takes ownership of
-    /// `text` (fix() always follows its warn(); past the cap the index degrades to the last kept warning).
     @cold
     pub(package) fn fix_replace(self: &mut Self, start: u32, end: u32, text: String) {
         let t = self.fix_texts.len() as u32;
@@ -225,8 +196,6 @@ extend Errors {
         self.fixes.push(LintFix { start: start, end: end, kind: 4, warn: self.last_warn(), text: t });
     }
 
-    /// Record an error of `code` (an already-formatted message, built with `format(...)`) at the source
-    /// span [at, at+len). Takes ownership of `msg` (freed here if the message cap is hit).
     @cold
     pub(package) fn emit(self: &mut Self, code: u16, at: u32, len: u32, msg: String) {
         if self.errors.len() >= ERRORS_MAX {
@@ -235,13 +204,12 @@ extend Errors {
         self.errors.push(diagnostic(code, at, len, msg));
     }
 
-    /// `emit` over the source span `sp`.
     @cold
     pub(package) fn emit_span(self: &mut Self, code: u16, sp: tok::Span, msg: String) {
         self.emit(code, sp.start, sp.end - sp.start, msg);
     }
 
-    /// `emit_span` of the first line of `msg`; the text after its line feed, if any, is a note.
+    /// Emit an error whose `msg` splits on the first `\n` into primary message plus attached note.
     @cold
     pub(package) fn emit_span_note(self: &mut Self, code: u16, sp: tok::Span, msg: String) {
         let cut = msg.as_str().find_byte(b'\n');
@@ -253,11 +221,7 @@ extend Errors {
         self.note(String::from_str(msg.as_str().slice(cut as usize + 1, msg.len())));
     }
 
-    /// Record a diagnostic produced OUT of source order: a region/lifetime error the solver
-    /// only discovers after the whole function body has been walked. `from` is the index the enclosing
-    /// function's diagnostics start at; the record is inserted at the first position in [from, len)
-    /// whose span starts after `at`, so it lands where a reader expects it instead of after every other
-    /// diagnostic in the function. Diagnostics already recorded keep their relative order. Returns the index it landed at, for `note_at`.
+    /// Insert an error in ascending `start` order from index `from`; returns `ERRORS_MAX` at cap.
     @cold
     pub(package) fn emit_ordered(self: &mut Self, code: u16, from: usize, at: u32, len: u32, msg: String) usize {
         if self.errors.len() >= ERRORS_MAX {
@@ -276,9 +240,6 @@ extend Errors {
         return k;
     }
 
-    // Append `msg` to error `index`'s note chain (shared pool; insertion order preserved).
-    /// Attach a note to a SPECIFIC diagnostic (the index `emit_ordered` returned); `note` always
-    /// targets the last one, which is wrong once a diagnostic has been inserted out of order.
     @cold
     pub(package) fn note_at(self: &mut Self, index: usize, msg: String) {
         if index >= self.errors.len() {
@@ -295,8 +256,6 @@ extend Errors {
         self.errors[index].note_tail = id;
     }
 
-    /// Attach a help line (`= help:`, how to fix it) to the most recent warning. Takes ownership of
-    /// `msg`; its later lines print as they are.
     @cold
     pub(package) fn warn_help(self: &mut Self, msg: String) {
         let n = self.warns.len();
@@ -314,7 +273,6 @@ extend Errors {
         self.warns[n - 1].note_tail = id;
     }
 
-    /// Attach a note line to the most recent diagnostic. Takes ownership of `msg`.
     @cold
     pub(package) fn note(self: &mut Self, msg: String) {
         let n = self.errors.len();
@@ -324,8 +282,6 @@ extend Errors {
         self.note_at(n - 1, msg);
     }
 
-    // Structural equality for dedup: span, message bytes, and the note chains. Severity is
-    // implied (dedup runs within one record vector).
     @cold
     const fn same_diag(self: &Self, a: &Diagnostic, b: &Diagnostic) bool {
         if a.start != b.start || a.len != b.len || !a.msg.equals(&b.msg) {
@@ -343,16 +299,12 @@ extend Errors {
         return x == NOTE_NONE && y == NOTE_NONE;
     }
 
-    /// Dedup identical records (order-preserving; the same error can be emitted from more than one
-    /// pass), then render every survivor into a caret-annotated terminal block against `source`/`file`.
-    /// The records themselves are never rewritten. Call once, before `log`.
+    /// Deduplicate errors and populate `rendered_errors` and `rendered_warns` for `log`.
     @cold
     pub(package) fn finalize(self: &mut Self, source: str, file: str) {
         if self.errors.len() == 0 && self.warns.len() == 0 {
             return;
         }
-        // Cold path: move survivors into a fresh vector, drop the rest (note chains stay valid: the
-        // pool is append-only and chains are copied by index).
         let mut uniq = Vector::<Diagnostic>::new();
         for k in 0..self.errors.len() {
             let mut seen = false;
@@ -402,8 +354,6 @@ extend Errors {
         self.rendered_warns = rw;
     }
 
-    /// Print the finalized blocks to stderr, warnings before errors. Falls back to the raw messages
-    /// when `finalize` has not run.
     @cold
     pub(package) fn log(self: &Self) {
         if unsafe SILENT {
@@ -422,6 +372,7 @@ extend Errors {
                 }
             }
             if buf.len() != 0 {
+                // Safety: `JSON_PATH_BUF[0..JSON_PATH_LEN]` holds valid UTF-8 copied from `enable_json`.
                 let p = unsafe str::from_raw(&JSON_PATH_BUF[0], JSON_PATH_LEN);
                 let opts = pfs::OpenOptions {
                     read: false,
@@ -433,6 +384,7 @@ extend Errors {
                     mode: 0o644,
                 };
                 if let Ok(mut f) = pfs::open(p, opts) {
+                    // Safety: `buf` is live for the duration of `write_all`.
                     let _ = f.write_all(unsafe Slice::<u8> { ptr: buf.as_str().ptr(), len: buf.len() });
                 }
             }
@@ -456,7 +408,6 @@ extend Errors {
     }
 }
 
-// The start offset of every line of `source`: after `\n`, `\r\n`, or a lone `\r`.
 @cold
 pub(package) fn line_starts_of(source: str) Vector<u32> {
     let len = source.len();
@@ -499,20 +450,16 @@ const fn line_index(line_starts: &Vector<u32>, off: u32) usize {
     return lo - 1;
 }
 
-/// The 1-based line of byte `off`, given the line ends `line_starts_of` returned for its source.
 pub(package) const fn line_in(line_starts: &Vector<u32>, off: u32) u32 {
     return line_index(line_starts, off) as u32 + 1;
 }
 
-/// The 1-based line of byte `off` of `source`, with the line ends of `line_starts_of`.
 @cold
 pub(package) fn line_of(source: str, off: u32) u32 {
     let ls = line_starts_of(source);
     return line_index(&ls, off) as u32 + 1;
 }
 
-// The `--> file:line:col` location, the offending source line (windowed to 120 cols), and the
-// caret run under the span: the block every rendered diagnostic shares.
 @cold
 fn push_loc_block(out: &mut String, source: str, line_starts: &Vector<u32>, mut off: u32, span: u32, file: str) {
     let src_len = source.len();
@@ -560,9 +507,6 @@ fn push_loc_block(out: &mut String, source: str, line_starts: &Vector<u32>, mut 
     out.push_u64(line_no as u64);
     out.push_byte(58);
     out.push_u64((real_col + 1) as u64);
-    // The gutter width is the line number's digit count: the numbered source line reads "<line_no> | ",
-    // so the blank and caret lines must pad that many spaces before " | " or the caret run lands one
-    // column left of its span for every digit in the line number.
     let mut nd: usize = 1;
     let mut t = line_no;
     while t >= 10 {
@@ -590,8 +534,6 @@ fn push_loc_block(out: &mut String, source: str, line_starts: &Vector<u32>, mut 
     }
 }
 
-// Render one record into a pretty source-annotated block: the message, the location block, and the
-// note chain ("\n  = note: <text>" per note, "= help:" for a help line, continuation lines unprefixed).
 @cold
 fn render(d: &Diagnostic, source: str, line_starts: &Vector<u32>, file: str, pool: &Vector<Note>, kind: str) String {
     let mut out = String::new();
@@ -706,8 +648,6 @@ fn render_json(d: &Diagnostic, source: str, line_starts: &Vector<u32>, file: str
     return out;
 }
 
-/// A bare location block for a SECONDARY site, rendered into a note where the primary rendering
-/// pass cannot reach another file's source. Builds its own line index (cold path).
 @cold
 pub(package) fn render_site(source: str, file: str, off: u32, span: u32) String {
     let line_starts = line_starts_of(source);

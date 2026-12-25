@@ -1,24 +1,23 @@
-// Array<T, const N: usize>: a fixed-size inline array, monomorphized per (element type, length). The N
-// elements live directly in the value (no heap, no allocator) and every slot always holds a valid element,
-// so the length-mutating parts of Vector's API (push/pop/insert/remove/clear/...) do not exist: everything
-// length-preserving does, with the same semantics: peek accessors borrow (`at` -> `&T`, bounds-checked
-// `get`/`first`/`last`/`find` -> `Option<&T>`), `set` frees the replaced element. Construct with `new()`
-// (every slot `T::default()`) or `filled(&x)` (every slot a clone of `x`). Conditionally `Free`: an Array of
-// a Free element type deep-frees its elements at scope exit; an Array of plain values stays a plain value.
-//
-// Complexity: every access is O(1); swap is O(1); reverse, map, find and the sequence algorithms of
-// `as_mut_slice()` keep the bounds std/slice.spc states. The storage never moves while the Array does not,
-// so a borrow ends only when the Array is moved or mutated; iteration is in index order. No allocation; an
-// Array is Send / Sync when its elements are.
-
+// Fixed-length inline array `Array<T, const N: usize>` with all `N` slots always initialized.
+// Stores elements inline with no heap allocation and provides length-preserving sequence methods,
+// slice views (`AsSlice`, `AsSliceMut`), indexing, and conditional `Free`, `Clone`, `Eq`, `Hash`,
+// `Format`, and `Default` conformances.
 import std::spec::seq as *;
 
-/// A fixed-size inline array of N elements, always fully initialized. A distinct type from the builtin `[T; N]`.
+/// Fixed-size inline array of `N` always-initialized elements (distinct from builtin `[T; N]`).
+///
+/// ```superc
+/// let mut a = Array::<i32, 3>::filled(&5);
+/// a.set(1, 2);
+/// a.sort();
+/// assert_eq(*a.at(0), 2);
+/// assert_eq(*a.at(2), 5);
+/// ```
 pub struct Array<T, const N: usize> {
-    data: [T; N], // the N elements, all always initialized (private)
+    data: [T; N],
 }
 
-// Zero is a valid array where it is a valid element: the zero-fill check reads `T` itself.
+// Safety: element zeroability is checked on `T` by the compiler's `Zeroable` check.
 unsafe extend<T, const N: usize> Array<T, N> as Zeroable {}
 
 extern "C" {
@@ -26,24 +25,25 @@ extern "C" {
 }
 
 extend<T, const N: usize> Array<T, N> as Len {
-    /// Always N.
     pub const fn len(self: &Array<T, N>) usize {
         return N;
     }
 }
 
 extend<T, const N: usize> Array<T, N> {
-    /// Always N.
+    /// Return the fixed capacity `N`.
     pub const fn capacity(self: &Array<T, N>) usize {
         return N;
     }
 
-    /// True iff N is 0.
+    /// Return true if `N == 0`.
     pub const fn is_empty(self: &Array<T, N>) bool {
         return N == 0;
     }
 
-    /// Bounds-checked element access: panics when `index >= N`. Borrows the element in place.
+    /// Borrow the element at `index`.
+    ///
+    /// Panics: `index >= N`.
     pub const fn at(self: &Array<T, N>, index: usize) &T {
         if index >= N {
             panic("Array::at: index out of bounds");
@@ -51,13 +51,14 @@ extend<T, const N: usize> Array<T, N> {
         return &self.data[index];
     }
 
-    /// Unchecked element access: the caller PROVES `index < N` (hot loops with an established
-    /// bound). Out of range is undefined behavior, hence `unsafe`.
+    /// Borrow the element at `index` without bounds checking.
+    ///
+    /// Safety: caller must ensure `index < N`.
     pub unsafe const fn get_unsafe(self: &Array<T, N>, index: usize) &T {
         return &self.data[index];
     }
 
-    /// Bounds-checked element access: borrows the element (`&T`) so the Array keeps sole ownership.
+    /// Borrow the element at `index`, or return `None` when out of bounds.
     pub const fn get(self: &Array<T, N>, index: usize) Option<&T> {
         if index >= N {
             return None;
@@ -65,7 +66,9 @@ extend<T, const N: usize> Array<T, N> {
         return Some(&self.data[index]);
     }
 
-    /// Panics when `index >= N`. Frees the replaced element, then takes ownership of `value`.
+    /// Replace the element at `index` with `value`, freeing the replaced element.
+    ///
+    /// Panics: `index >= N`.
     pub const fn set(self: &mut Array<T, N>, index: usize, value: T) {
         if index >= N {
             panic("Array::set: index out of bounds");
@@ -73,12 +76,12 @@ extend<T, const N: usize> Array<T, N> {
         self.data[index] = value;
     }
 
-    /// The first element, None for an empty array.
+    /// Borrow the first element, or return `None` if `N == 0`.
     pub const fn first(self: &Array<T, N>) Option<&T> {
         return self.get(0);
     }
 
-    /// The last element, None for an empty array.
+    /// Borrow the last element, or return `None` if `N == 0`.
     pub const fn last(self: &Array<T, N>) Option<&T> {
         if N == 0 {
             return None;
@@ -86,19 +89,23 @@ extend<T, const N: usize> Array<T, N> {
         return Some(&self.data[N - 1]);
     }
 
-    /// Raw pointer to the inline elements; invalidated when the Array is moved.
+    /// Return a raw read-only pointer to the inline element storage.
+    ///
+    /// Ownership: invalidated when `self` is moved.
     pub const fn as_ptr(self: &Array<T, N>) *const T {
         return &unsafe self.data[0];
     }
 
-    /// Raw byte copy into the array's storage: `memcpy(&data[0], src, n)`. Unsafe: the caller
-    /// promises `n` readable bytes at `src`, `n <= N * sizeof(T)`, and that the bytes form valid `T`s;
-    /// overwritten elements are NOT freed (raw overwrite, unlike `set`).
+    /// Copy `n` raw bytes from `src` directly into the inline storage without freeing overwritten elements.
+    ///
+    /// Safety: `src` must be valid for `n` readable bytes, `n <= N * sizeof(T)`, and the copied bytes must form valid `T` values; overwritten `Free` elements are not dropped.
     pub unsafe const fn copy_from(self: &mut Array<T, N>, src: *const void, n: usize) {
         memcpy(&mut self.data[0], src, n);
     }
 
-    /// Exchange the elements at `i` and `j`: panics when either is out of range.
+    /// Swap the elements at indices `i` and `j`.
+    ///
+    /// Panics: `i >= N` or `j >= N`.
     pub const fn swap(self: &mut Array<T, N>, i: usize, j: usize) {
         if i >= N || j >= N {
             panic("Array::swap: index out of bounds");
@@ -114,11 +121,10 @@ extend<T, const N: usize> Array<T, N> {
         self.as_mut_slice().reverse();
     }
 
-    /// A new Array with `f` applied to every element. `f` BORROWS each element (`&T`): this map reads
-    /// `self` and leaves it owning its elements, so it must not consume them (passing a Free element by
-    /// value would free the Array's still-owned copy).
+    /// Build a new [`Array`] by applying `f` to a borrow of each element in order.
     pub const fn map<U, F: fn(&T) U>(self: &Array<T, N>, f: F) Array<U, N> {
-        let mut out = Uninit::<Array<U, N>> { none: 0 }; // every slot is written below before a read
+        // Every slot `0..N` is initialized before returning `out.value`.
+        let mut out = Uninit::<Array<U, N>> { none: 0 };
         let p = (&mut unsafe out.value.data[0]) as *mut U;
         for i in 0..N {
             unsafe p[i] = f(self.at(i));
@@ -126,7 +132,7 @@ extend<T, const N: usize> Array<T, N> {
         return unsafe out.value;
     }
 
-    /// A borrow of the first element matching `pred`, or `None`. `pred` borrows (`&T`); it must not consume.
+    /// Borrow the first element satisfying `pred`, or return `None`.
     pub const fn find<F: fn(&T) bool>(self: &Array<T, N>, pred: F) Option<&T> {
         for i in 0..N {
             if pred(self.at(i)) {
@@ -136,18 +142,16 @@ extend<T, const N: usize> Array<T, N> {
         return None;
     }
 
-    /// A by-reference iterator over the elements in order.
+    /// Return a borrowing iterator over all elements in index order.
     pub const fn iter(self: &Array<T, N>) VecIter<T> {
         return VecIter::<T> { data: self.as_ptr(), idx: 0, stop: N };
     }
 }
 
-// Constructors. Fields are private, so these are the public way in: `new()` default-constructs every
-// slot; `filled(&x)` clones `x` into every slot.
 extend<T: Default, const N: usize> Array<T, N> {
-    /// An array of N default values.
+    /// Construct an array with every slot initialized to `T::default()`.
     pub const fn new() Array<T, N> {
-        let mut a = Uninit::<Array<T, N>> { none: 0 }; // every slot is written below before a read
+        let mut a = Uninit::<Array<T, N>> { none: 0 };
         let p = (&mut unsafe a.value.data[0]) as *mut T;
         for i in 0..N {
             unsafe p[i] = T::default();
@@ -157,9 +161,9 @@ extend<T: Default, const N: usize> Array<T, N> {
 }
 
 extend<T: Clone, const N: usize> Array<T, N> {
-    /// An array of N clones of `x`.
+    /// Construct an array with every slot initialized to `x.clone()`.
     pub const fn filled(x: &T) Array<T, N> {
-        let mut a = Uninit::<Array<T, N>> { none: 0 }; // every slot is written below before a read
+        let mut a = Uninit::<Array<T, N>> { none: 0 };
         let p = (&mut unsafe a.value.data[0]) as *mut T;
         for i in 0..N {
             unsafe p[i] = x.clone();
@@ -168,9 +172,6 @@ extend<T: Clone, const N: usize> Array<T, N> {
     }
 }
 
-// Deep-free every element. Conditional: an Array is Free exactly when its element is, so an Array of
-// plain values (i32, ...) stays a plain copyable value. Sound for the same reason as Vector: the peek
-// accessors borrow (`&T`) rather than hand out sharing copies, so the Array is the only owner.
 extend<T: Free, const N: usize> Array<T, N> as Free {
     pub fn free(self: &mut Array<T, N>) {
         for i in 0..N {
@@ -179,16 +180,16 @@ extend<T: Free, const N: usize> Array<T, N> as Free {
     }
 }
 
-// Standard-interface conformances.
 extend<T: Default, const N: usize> Array<T, N> as Default {
     pub const fn default() Array<T, N> {
         return Array::<T, N>::new();
     }
 }
 
-// Equality-based algorithms (available when the element type is `Eq`).
 extend<T: Eq, const N: usize> Array<T, N> {
-    /// True if any element equals `x` (per `Eq`); O(n) linear scan.
+    /// Return true if any element equals `x`.
+    ///
+    /// Complexity: O(N) linear scan.
     pub const fn contains(self: &Array<T, N>, x: &T) bool {
         for i in 0..N {
             if self.data[i] == *x {
@@ -198,7 +199,7 @@ extend<T: Eq, const N: usize> Array<T, N> {
         return false;
     }
 
-    /// Index of the first element equal to `x`, or `None`.
+    /// Return the index of the first element equal to `x`, or `None`.
     pub const fn position(self: &Array<T, N>, x: &T) Option<usize> {
         for i in 0..N {
             if self.data[i] == *x {
@@ -209,55 +210,53 @@ extend<T: Eq, const N: usize> Array<T, N> {
     }
 }
 
-// Order-based algorithms: the shared slice algorithms (std/slice.spc) over the elements.
 extend<T: Ord, const N: usize> Array<T, N> {
-    /// True if the elements are in non-decreasing order (per `Ord`).
+    /// Return true if elements are in non-decreasing order.
     pub const fn is_sorted(self: &Array<T, N>) bool {
         return self.as_slice().is_sorted();
     }
 
-    /// Binary search of a sorted array: `Ok(i)` where an equal element lives (any one of several), or
-    /// `Err(i)`, the index a missing element would be inserted at to keep order. O(log n); unspecified
-    /// result if not sorted.
+    /// Binary search a sorted array for `x`, returning `Ok(index)` if found or `Err(insert_index)`.
+    ///
+    /// Complexity: O(log N); result is unspecified if the array is not sorted.
     pub const fn binary_search(self: &Array<T, N>, x: &T) Result<usize, usize> {
         return self.as_slice().binary_search(x);
     }
 
-    /// Sort in place into non-decreasing order, unstable (pattern-defeating quicksort: O(n log n) worst
-    /// case, no allocation).
+    /// Sort elements in place in non-decreasing order (unstable, non-allocating).
+    ///
+    /// Complexity: O(N log N) worst case.
     pub const fn sort(self: &mut Array<T, N>) {
         self.as_mut_slice().sort();
     }
 
-    /// Sort in place into non-decreasing order, stable, with no allocation: O(n log n) comparisons and
-    /// O(n log^2 n) moves (`SliceMut::sort_stable_in_place`).
+    /// Sort elements in place in non-decreasing order while preserving relative order of equal elements.
+    ///
+    /// Complexity: O(N log N) comparisons, O(N log^2 N) moves, O(1) space.
     pub fn sort_stable_in_place(self: &mut Array<T, N>) {
         self.as_mut_slice().sort_stable_in_place();
     }
 }
 
-// Comparator-driven sorting (no `Ord` required: the closure decides the order).
 extend<T, const N: usize> Array<T, N> {
-    /// Sort in place by a comparator returning negative / zero / positive, unstable. O(n log n).
+    /// Sort elements in place using comparator `cmp` (negative, zero, positive), unstable.
+    ///
+    /// Complexity: O(N log N) worst case, O(1) space.
     pub const fn sort_by<F: fn(&T, &T) i32>(self: &mut Array<T, N>, cmp: F) {
         self.as_mut_slice().sort_by(cmp);
     }
 
-    /// Stable `sort_by` with no allocation (`SliceMut::sort_stable_in_place_by`).
+    /// Sort elements in place stably using comparator `cmp` with no allocation.
     pub fn sort_stable_in_place_by<F: fn(&T, &T) i32>(self: &mut Array<T, N>, cmp: F) {
         self.as_mut_slice().sort_stable_in_place_by(cmp);
     }
 
-    /// Sort in place by a derived `Ord` key, unstable. O(n log n); the key is computed twice per
-    /// comparison.
+    /// Sort elements in place by derived [`Ord`] key `key` (unstable; `key` is called twice per comparison).
     pub const fn sort_by_key<K: Ord, F: fn(&T) K>(self: &mut Array<T, N>, key: F) {
         self.as_mut_slice().sort_by_key::<K, F>(key);
     }
 }
 
-// Index conformances: `a[i]` borrows the element in place (bounds-checked like `at`), and `a[lo..hi]`; any
-// range form, `..=` including the end, an open end meaning `N`: is a borrowed `[]T` view of the
-// elements. Views alias the inline buffer, so they are invalidated when the Array is moved.
 extend<T, const N: usize> Array<T, N> as Index<T, []T> {
     pub const fn index(self: &Array<T, N>, i: usize) &T {
         if i >= N {
@@ -281,9 +280,6 @@ extend<T, const N: usize> Array<T, N> as Index<T, []T> {
     }
 }
 
-// The writable counterpart: `a[i] = x` stores through the returned element pointer (a plain `=` over a
-// Free element frees the replaced value first, compiler-inserted: same semantics as `set`);
-// `index_range_mut` is an in-place writable view.
 extend<T, const N: usize> Array<T, N> as IndexMut<T, []mut T> {
     pub const fn index_mut(self: &mut Array<T, N>, i: usize) &mut T {
         if i >= N {
@@ -308,12 +304,9 @@ extend<T, const N: usize> Array<T, N> as IndexMut<T, []mut T> {
     }
 }
 
-// Conditional conformances: an Array is Clone/Eq/Hash exactly when its element is. Each dispatches to
-// the element's bound method (`e.clone()`, `a.eq(&b)`, `e.hash_into(h)`), monomorphized per element type.
 extend<T: Clone, const N: usize> Array<T, N> as Clone {
-    /// A deep copy whose elements are independent clones.
     pub const fn clone(self: &Array<T, N>) Array<T, N> {
-        let mut out = Uninit::<Array<T, N>> { none: 0 }; // every slot is written below before a read
+        let mut out = Uninit::<Array<T, N>> { none: 0 };
         let p = (&mut unsafe out.value.data[0]) as *mut T;
         for i in 0..N
             invariant forall k in 0..i { clone_keeps(&self.data[k], &unsafe out.value.data[k]) }
@@ -325,13 +318,11 @@ extend<T: Clone, const N: usize> Array<T, N> as Clone {
 }
 
 extend<T: Eq, const N: usize> Array<T, N> as Eq {
-    /// Equivalent elements in order.
     spec fn equiv(self: &Array<T, N>, other: &Array<T, N>) bool {
         return forall k in 0..N { T::equiv(&self.data[k], &other.data[k]) };
     }
 
     pub const fn eq(self: &Array<T, N>, other: &Array<T, N>) bool {
-        // A loop with no call: the elements, which may hold a cell, are read in one memory state.
         let mut i: usize = 0;
         while i < N
             invariant i <= N && forall k in 0..i { T::equiv(&self.data[k], &other.data[k]) }
@@ -366,7 +357,6 @@ extend<T: Hash, const N: usize> Array<T, N> as Hash {
         fixed_chunks_equiv(chunk_u64(N as u64), &a.data, &b.data, N, N as int);
     }
 
-    /// The length, then every element through its own `hash_into`: equal sequences feed equal streams.
     pub fn hash_into<H: Hasher>(self: &Array<T, N>, h: &mut H) {
         ghost let h0 = &old(*h);
         after_one(h0, le_u64(self.len() as u64));
@@ -382,7 +372,6 @@ extend<T: Hash, const N: usize> Array<T, N> as Hash {
 }
 
 extend<T: Format, const N: usize> Array<T, N> as Format {
-    /// `[e0, e1, ...]` with each element rendered through its own `fmt`.
     pub fn fmt(self: &Array<T, N>) String {
         let mut s = String::from_str("[");
         for i in 0..N {
@@ -399,14 +388,12 @@ extend<T: Format, const N: usize> Array<T, N> as Format {
 }
 
 extend<T, const N: usize> Array<T, N> as AsSlice<T> {
-    /// A shared view of every element.
     pub const fn as_slice(self: &Array<T, N>) []T {
         return unsafe Slice::<T> { ptr: self.as_ptr(), len: N };
     }
 }
 
 extend<T, const N: usize> Array<T, N> as AsSliceMut<T> {
-    /// A writable view of every element: the shared slice algorithms run on it.
     pub const fn as_mut_slice(self: &mut Array<T, N>) []mut T {
         return unsafe SliceMut::<T> { ptr: &mut self.data[0], len: N };
     }

@@ -1,6 +1,6 @@
-// Shared target and budget configuration for the LIR optimizer (`lir::run`): populates `Package`'s
-// target/ISA/ABI knobs and optimization budgets identically for Super-C builds (`emit::cemit`,
-// `driver::emit`) and external LIR frontends (`api::lir::Program::optimize`).
+// Target, ISA, ABI, and optimization-budget configuration shared by Super-C builds and external
+// LIR frontends. Consumes target OS/arch, closed `CpuFeatureSet`, optimization level, and codegen
+// flags; populates `Package` knobs and drives the `lir::run` optimization pipeline.
 import ast::ast as ast;
 import build_system::manifest as bman;
 import codegen::obj as cob;
@@ -14,13 +14,11 @@ import lir::run as lrun;
 import target::native as nat;
 import target::table as tgt;
 
-/// Whether feature set `fs` of instruction set `arch` holds CPU feature `name`.
 pub(package) const fn has_feature(arch: i32, fs: cf::CpuFeatureSet, name: str) bool {
     let k = cf::find(name, arch);
     return k >= 0 && cf::has(fs, k as usize);
 }
 
-/// What the processor features `fs` (closed) give `arch`'s native backend (`lir::ir::Cpu`).
 pub(package) const fn cpu_facts_for(arch: i32, fs: cf::CpuFeatureSet) lir_ir::Cpu {
     let isa = tgt::isa(arch);
     let half = if has_feature(arch, fs, "fp16") {
@@ -80,8 +78,6 @@ pub(package) const fn cpu_facts_for(arch: i32, fs: cf::CpuFeatureSet) lir_ir::Cp
     };
 }
 
-/// Populate `pkg`'s target, ISA, ABI, float-math, and code-generation knobs for `(os, arch)` with
-/// closed CPU feature set `fs`, optimization level `opt`, and effective codegen flags `cg`.
 pub(package) const fn configure_target(
     pkg: &mut lir_ir::Package,
     os: i32,
@@ -179,7 +175,6 @@ pub(package) const fn configure_target(
     };
 }
 
-/// The inline budget for `arch`, optimization level `opt`, and effective codegen flags `cg`.
 pub(package) const fn inline_budget(arch: i32, opt: i32, cg: u64) il::Budget {
     if (cg & bman::CG_INLINE) == 0 {
         return il::NONE_INLINES;
@@ -204,7 +199,6 @@ pub(package) const fn inline_budget(arch: i32, opt: i32, cg: u64) il::Budget {
     };
 }
 
-/// The loop transform budgets for `(os, arch)`, optimization level `opt`, and codegen flags `cg`.
 pub(package) const fn loop_budgets(os: i32, arch: i32, opt: i32, cg: u64) lu::Budgets {
     let tight = tgt::isa(arch).tight_regs;
     return lu::Budgets {
@@ -272,9 +266,9 @@ pub(package) const fn loop_budgets(os: i32, arch: i32, opt: i32, cg: u64) lu::Bu
     };
 }
 
-/// Mark defined functions in a whole-package executable build that are not externally visible
-/// (`used`, named section, `ext`, `main`, `_start`, test hooks, or sealed assembly unit) as
-/// `Sym.pkg_internal`.
+/// Mark defined functions in a whole-package executable build as `Sym.pkg_internal`, excluding
+/// externally visible symbols (`used`, `ext`, named sections, `main`, `_start`, test hooks, and
+/// symbols owned by `sealed` units).
 pub(package) fn mark_pkg_internal(pk: &mut lir_ir::Package, sealed: &Vector<bool>) {
     for s in 0..pk.syms.len() {
         let y = pk.syms[s];
@@ -292,9 +286,9 @@ pub(package) fn mark_pkg_internal(pk: &mut lir_ir::Package, sealed: &Vector<bool
     }
 }
 
-/// Configure `pkg` for `(os, arch)` and run the full LIR optimization pipeline (`lir::run`,
-/// internalization/pruning when `whole_program`, cold outlining, and function merging). At `opt <= 0`,
-/// only target configuration and `O_ASSUME` stripping run.
+/// Configure `pkg` for `(os, arch)` and run the LIR optimization pipeline (`lir::run`,
+/// whole-program pruning/merging, and cold outlining). At `opt <= 0`, configures the target and
+/// strips `O_ASSUME` markers only.
 pub(package) fn optimize_package(
     pkg: &mut lir_ir::Package,
     os: i32,

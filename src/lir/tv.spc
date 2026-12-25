@@ -1,7 +1,7 @@
-// Alive2-style bounded translation validation for acyclic pure LIR bodies: symbolically encodes
-// pre- and post-pass LIR into exact bit-vectors (`prove::terms`, `prove::blast`), solves for a
-// refinement counterexample (`prove::sat`), and checks UNSAT verdicts via `prove::kernel::Lrat`.
-// Gated by `SC_LIR_TV=1` in `lir::run` with zero cost when disabled.
+// Bounded Alive2-style translation validation for pure LIR bodies, gated by `SC_LIR_TV=1` in
+// `lir::run`. Combines concrete differential FastCheck, exact GF(2)/lane-uniform algebraic
+// checkers for wide SIMD and bit-twiddling bodies, and bit-blasted SAT/LRAT refinement proofs
+// ensuring `after` neither introduces UB, changes panic behavior, nor returns a different value.
 import lir::ir as *;
 import lir::eval as leval;
 import ir::core as core;
@@ -12,13 +12,11 @@ import prove::kernel as pk;
 import ast::ast as ast;
 import stdlib;
 
-/// Validation verdict for a `(before, after)` LIR body pair.
 pub(package) const TV_SKIP: u8 = 0;
 pub(package) const TV_PROVED: u8 = 1;
 pub(package) const TV_MISMATCH: u8 = 2;
 pub(package) const TV_TIMEOUT: u8 = 3;
 
-/// Reason for a `TV_MISMATCH` counterexample.
 pub(package) const MIS_NONE: u8 = 0;
 pub(package) const MIS_VALUE: u8 = 1;
 pub(package) const MIS_UB: u8 = 2;
@@ -28,11 +26,11 @@ const MAX_BLOCKS: usize = 64;
 const MAX_INSTS: usize = 512;
 const SAT_BUDGET: u32 = 100000;
 
-/// Result of validating one `(before, after)` body pair.
+/// Validation verdict (`TV_SKIP`, `TV_PROVED`, `TV_MISMATCH`, `TV_TIMEOUT`) with counterexample
+/// inputs (`arg_lo`, `arg_hi`) populated on `TV_MISMATCH`.
 pub(package) struct Verdict {
     pub(package) status: u8,
     pub(package) kind: u8,
-    /// Concrete entry-parameter values on `TV_MISMATCH` (`lo`, `hi` for 128-bit values).
     pub(package) arg_lo: Vector<u64>,
     pub(package) arg_hi: Vector<u64>,
     pub(package) before_ret: u64,
@@ -52,7 +50,6 @@ extend Verdict {
     }
 }
 
-/// Whether runtime LIR translation validation (`SC_LIR_TV=1`) is enabled.
 pub(package) fn enabled() bool {
     return stdlib::env_is("SC_LIR_TV", "1");
 }
@@ -123,7 +120,6 @@ const fn val_type(b: &Body, v: Value) u8 {
     return b.insts[v as usize].ty;
 }
 
-// Topological sort of blocks reachable from block 0; returns false if any cycle exists or bounds fail.
 fn topo_reachable(b: &Body, topo: &mut Vector<u32>, reach_flag: &mut Vector<u8>) bool {
     let nb = b.blocks.len();
     if nb == 0 || nb > MAX_BLOCKS || b.insts.len() > MAX_INSTS {
@@ -214,8 +210,7 @@ fn topo_reachable(b: &Body, topo: &mut Vector<u32>, reach_flag: &mut Vector<u8>)
     return topo.len() == nreach;
 }
 
-/// Whether `b` is a bounded, pure scalar-integer (acyclic or cyclic for FastCheck) or wide-SIMD
-/// body eligible for translation validation.
+/// Return true if `b` is a bounded, pure scalar-integer or wide-SIMD body eligible for validation.
 pub(package) fn eligible(b: &Body) bool {
     if b.blocks.len() == 0 || b.blocks.len() > MAX_BLOCKS || b.insts.len() > MAX_INSTS {
         return false;
@@ -350,11 +345,11 @@ fn encode_bitrev(tm: &mut pt::Terms, x0: u32, w: u16) u32 {
 }
 
 struct Encoded {
-    ub: u32, // bool term: body hit UB
-    panicked: u32, // bool term: body hit O_PANIC
+    ub: u32,
+    panicked: u32,
     has_ret: bool,
     ret_ty: u8,
-    ret: u32, // return value term (valid when !ub && !panicked)
+    ret: u32,
 }
 
 fn encode_body(tm: &mut pt::Terms, b: &Body, topo: &Vector<u32>, entry_args: &Vector<u32>) Option<Encoded> {
@@ -400,7 +395,6 @@ fn encode_body(tm: &mut pt::Terms, b: &Body, topo: &Vector<u32>, entry_args: &Ve
         let bi = topo[ti] as usize;
         let blk = b.blocks[bi];
         let rc = reach[bi];
-        // Initialize any unseeded block parameters (should not happen for reachable blocks).
         for pk in 0..blk.param_len as usize {
             let pi = blk.param_start as usize + pk;
             if !phas[pi] {
@@ -935,8 +929,8 @@ fn read_expr_val(bl: &mut pb::Blaster, tm: &pt::Terms, sat: &ps::Sat, t: u32, w:
     return 0;
 }
 
-/// Validate that `after` refines `before` for all inputs satisfying `before`'s preconditions and
-/// definedness: `after` cannot introduce UB, add/drop a panic, or return a different value.
+/// Verify that `after` refines `before` on all inputs satisfying `before`'s preconditions:
+/// `after` must not introduce UB, add or drop a panic, or return a different result.
 pub(package) fn validate(before: &Body, after: &Body) Verdict {
     if before.blocks.len() == 0 || after.blocks.len() == 0 {
         return Verdict::of(TV_SKIP);
@@ -958,8 +952,6 @@ pub(package) fn validate(before: &Body, after: &Body) Verdict {
             any_vec = true;
         }
     }
-    // Wide-SIMD algebraic equivalence checkers (F2-linear, F2-bilinear, lane-uniform): exact
-    // exhaustive verification without SAT bit-blast blowup.
     if any_vec {
         let f2 = check_f2_linear(before, after);
         if f2.status != TV_SKIP {
@@ -971,8 +963,6 @@ pub(package) fn validate(before: &Body, after: &Body) Verdict {
         }
         return Verdict::of(TV_SKIP);
     }
-    // FastCheck pre-filter: sub-millisecond concrete differential evaluation (boundary words +
-    // ordered triples + SplitMix64) covering both acyclic and bounded cyclic scalar bodies.
     let fc = fast_check(before, after);
     if fc.status == TV_MISMATCH {
         return fc;
@@ -987,8 +977,6 @@ pub(package) fn validate(before: &Body, after: &Body) Verdict {
     if !topo_reachable(after, &mut topo_a, &mut rf_a) {
         return Verdict::of(TV_SKIP);
     }
-    // Try F2-linear / F2-bilinear exact checkers on wide scalar bit-twiddling / clmul bodies
-    // before falling back to full SAT bit-blasting.
     let sf2 = check_f2_linear(before, after);
     if sf2.status != TV_SKIP {
         return sf2;
@@ -1084,8 +1072,6 @@ pub(package) fn validate(before: &Body, after: &Body) Verdict {
     }
     return res;
 }
-
-// ---- FastCheck: sub-millisecond concrete differential pre-filter (acyclic + cyclic scalar) ----
 
 const FC_RET: u8 = 0;
 const FC_PANIC: u8 = 1;
@@ -1270,7 +1256,6 @@ fn eval_scalar_concrete(b: &Body, args_lo: []u64, args_hi: []u64) FastRes {
                 };
                 let w = int_bits(t.ty);
                 if w <= 64 {
-                    // Check `.nsw` / `.nuw` poison-to-UB flags on `add`/`sub`/`mul`.
                     if (op == O_ADD || op == O_SUB || op == O_MUL) && (t.aux & (ARITH_NSW | ARITH_NUW)) != 0 {
                         let chk_op = if op == O_ADD {
                             O_ADDO
@@ -1493,9 +1478,8 @@ fn check_sample(before: &Body, after: &Body, args_lo: []u64, args_hi: []u64) Opt
     return Some(v);
 }
 
-/// Deterministic `< 1 ms` differential FastCheck pre-filter over boundary words, ordered triples,
-/// and SplitMix64 samples. Returns `TV_MISMATCH` with concrete counterexample on any divergence,
-/// or `TV_SKIP` when no counterexample is found (never claims `TV_PROVED`).
+/// Sub-millisecond concrete differential pre-filter over boundary words, ordered triples, and
+/// SplitMix64 samples. Returns `TV_MISMATCH` on divergence or `TV_SKIP` otherwise (never `TV_PROVED`).
 pub(package) fn fast_check(before: &Body, after: &Body) Verdict {
     if !scalar_fast_eligible(before) || !scalar_fast_eligible(after) {
         return Verdict::of(TV_SKIP);
@@ -1547,7 +1531,6 @@ pub(package) fn fast_check(before: &Body, after: &Body) Verdict {
         ~1u64,
         ~0u64,
     ];
-    // 1. Uniform boundary words + single-axis boundary sweeps.
     for bi in 0..24usize {
         let w = bounds[bi];
         for k in 0..np {
@@ -1576,7 +1559,6 @@ pub(package) fn fast_check(before: &Body, after: &Body) Verdict {
             }
         }
     }
-    // 2. Ordered triples (covers strict ordering / min-max / select arm permutations).
     if np >= 2 {
         let triples: [[u64; 3]; 6] = [
             [0, 1, 2],
@@ -1597,7 +1579,6 @@ pub(package) fn fast_check(before: &Body, after: &Body) Verdict {
             }
         }
     }
-    // 3. Deterministic SplitMix64 sampling (mix of full-width and small-loop-friendly values).
     let mut rng: u64 = 0x517CC1B727220A95u64;
     for s in 0..48usize {
         for k in 0..np {
@@ -1613,8 +1594,6 @@ pub(package) fn fast_check(before: &Body, after: &Body) Verdict {
     }
     return Verdict::of(TV_SKIP);
 }
-
-// ---- Wide-SIMD & GF(2) algebraic equivalence checkers (F2-linear, F2-bilinear, lane-uniform) ----
 
 const fn vec_total_bits(ty: u8) u32 {
     if is_vec(ty) {
@@ -1693,7 +1672,6 @@ const fn is_const_vec_or_int(b: &Body, v: Value) bool {
     return false;
 }
 
-// Single-block / acyclic concrete evaluator for 8..256-bit scalar & SIMD bodies.
 fn eval_vec_body(b: &Body, args: [][u64; 4]) Option<[u64; 4]> {
     if b.blocks.len() == 0 || b.blocks.len() > MAX_BLOCKS {
         return None;
@@ -2113,8 +2091,6 @@ fn eval_vec_body(b: &Body, args: [][u64; 4]) Option<[u64; 4]> {
     return None;
 }
 
-// Whether `b` is a pure single-entry acyclic F2-affine function over bits (XOR/NOT/const-mask AND/
-// const-shift/shuffle/zip/swizzle/bitcast/zext/trunc/bswap/bitrev).
 fn is_f2_linear_body(b: &Body) bool {
     if b.blocks.len() == 0 || b.blocks.len() > MAX_BLOCKS || b.insts.len() > MAX_INSTS || b.ranges.len() != 0 {
         return false;
@@ -2175,8 +2151,8 @@ fn is_f2_linear_body(b: &Body) bool {
     return has_ret;
 }
 
-/// Complete F2-affine equivalence checker: proves equivalence of wide SIMD/scalar XOR/shuffle/
-/// swizzle/shift/bit-permutation maps across all `2^N` inputs using `N + 1` basis evaluations.
+/// Exhaustive equivalence checker for pure F2-affine scalar/SIMD bit maps over `2^N` inputs
+/// using `N + 1` basis evaluations; returns `TV_SKIP` if either body is not F2-affine.
 pub(package) fn check_f2_linear(before: &Body, after: &Body) Verdict {
     if !is_f2_linear_body(before) || !is_f2_linear_body(after) {
         return Verdict::of(TV_SKIP);
@@ -2196,7 +2172,6 @@ pub(package) fn check_f2_linear(before: &Body, after: &Body) Verdict {
     for _ in 0..np {
         args.push(vec_zero());
     }
-    // Check constant offset `f(0) == g(0)`.
     let rb0 = switch eval_vec_body(before, &args) {
         Some(v) => v,
         None => {
@@ -2220,7 +2195,6 @@ pub(package) fn check_f2_linear(before: &Body, after: &Body) Verdict {
         res.after_ret = ra0[0];
         return res;
     }
-    // Check every unit basis vector `e_k = 1 << bit` across all input parameters.
     for p in 0..np {
         let bits = vec_total_bits(before.params[eb.param_start as usize + p]);
         for bit in 0..bits {
@@ -2254,8 +2228,6 @@ pub(package) fn check_f2_linear(before: &Body, after: &Body) Verdict {
     return Verdict::of(TV_PROVED);
 }
 
-// Whether `b` is an F2-bilinear 2-parameter map (degree <= 1 in param 0, degree <= 1 in param 1),
-// such as carryless multiplication (`clmul64` / `pmull` / Karatsuba GF(2) product).
 fn is_f2_bilinear_body(b: &Body) bool {
     if b.blocks.len() != 1 || b.insts.len() > MAX_INSTS || b.ranges.len() != 0 {
         return false;
@@ -2269,7 +2241,6 @@ fn is_f2_bilinear_body(b: &Body) bool {
     if w0 == 0 || w1 == 0 || w0 > 64 || w1 > 64 {
         return false;
     }
-    // Degree bitmask per value: bit 0 = linear in p0, bit 1 = linear in p1.
     let mut deg = Vector::<u8>::new();
     deg.resize_default(b.insts.len());
     let mut has_ret = false;
@@ -2313,7 +2284,6 @@ fn is_f2_bilinear_body(b: &Body) bool {
             continue;
         }
         if op == O_AND {
-            // Bilinear product: no variable appears on both sides (`(da & db) == 0`).
             if (da & db) != 0 {
                 return false;
             }
@@ -2321,7 +2291,6 @@ fn is_f2_bilinear_body(b: &Body) bool {
             continue;
         }
         if op == O_ICMP && t.aux == C_NE && is_const_vec_or_int(b, t.b) && b.insts[t.b as usize].op == O_ICONST && b.insts[t.b as usize].a == 0 && b.insts[t.b as usize].b == 0 {
-            // Single-bit test `(v & 1) != 0` or `((p >> k) & 1) != 0` stays degree-1 in its variable.
             if (t.a & (VPARAM | VFLAG)) == 0 && b.insts[t.a as usize].op == O_AND && is_const_vec_or_int(
                 b,
                 b.insts[t.a as usize].b,
@@ -2337,7 +2306,6 @@ fn is_f2_bilinear_body(b: &Body) bool {
             return false;
         }
         if op == O_SELECT {
-            // `select(bit_of_p0, linear_in_p1, 0)` (or mirrored): bilinear product of `cond` and arm.
             let dc = if (t.c & VPARAM) != 0 {
                 let pi = (t.c & ~VPARAM) - blk.param_start;
                 ast::pick(pi == 0, 1u8, 2u8)
@@ -2361,9 +2329,8 @@ fn is_f2_bilinear_body(b: &Body) bool {
     return has_ret;
 }
 
-/// Complete F2-bilinear equivalence checker: proves equivalence of 2-input GF(2) bilinear maps
-/// (e.g., `clmul64` / `pmull` / Karatsuba GF(2) products) across all `2^(Wa + Wb)` input pairs
-/// via `(Wa + 1) * (Wb + 1)` basis-pair evaluations.
+/// Exhaustive equivalence checker for 2-input F2-bilinear maps (e.g. `clmul`/Karatsuba GF(2)
+/// products) using `(Wa + 1) * (Wb + 1)` basis-pair evaluations.
 pub(package) fn check_f2_bilinear(before: &Body, after: &Body) Verdict {
     if !is_f2_bilinear_body(before) || !is_f2_bilinear_body(after) {
         return Verdict::of(TV_SKIP);
@@ -2416,9 +2383,6 @@ pub(package) fn check_f2_bilinear(before: &Body, after: &Body) Verdict {
     return Verdict::of(TV_PROVED);
 }
 
-// Whether `b` is a single-input lane-uniform 8-bit SIMD map (`v16i8` or `v32i8` -> `v16i8`/`v32i8`),
-// where every lane executes the identical independent function `h: u8 -> u8` (including constant-table
-// `SIMD_SWIZZLE_ZERO` such as `vpshufb` / GF(2^8) split-nibble transforms).
 fn is_lane_uniform_body(b: &Body) bool {
     if b.blocks.len() != 1 || b.insts.len() > MAX_INSTS || b.ranges.len() != 0 {
         return false;
@@ -2455,8 +2419,6 @@ fn is_lane_uniform_body(b: &Body) bool {
         if op == O_VOP {
             let c = (t.aux as u32 - core::OP_SIMD) as u8;
             if c == core::SIMD_SWIZZLE_ZERO && t.b == 2 {
-                // Table lookup `vpshufb(const_table, lane_indices)`: each output lane depends only on
-                // the corresponding index lane and the constant lookup table.
                 let tbl = b.pool[t.a as usize];
                 if is_const_vec_or_int(b, tbl) && val_type(b, tbl) == pt {
                     continue;
@@ -2476,9 +2438,8 @@ fn is_lane_uniform_body(b: &Body) bool {
     return has_ret;
 }
 
-/// Complete lane-uniform wide-SIMD equivalence checker: proves equivalence of lane-independent
-/// byte-SIMD maps (e.g., `vpshufb` GF(2^8) split-nibble multiply, bytewise S-boxes) across all
-/// `2^128` or `2^256` inputs using 256 splatted evaluations.
+/// Exhaustive equivalence checker for single-input lane-uniform byte-SIMD maps (`v16i8`/`v32i8`)
+/// across all `2^128` or `2^256` inputs using 256 splatted evaluations.
 pub(package) fn check_lane_uniform(before: &Body, after: &Body) Verdict {
     if !is_lane_uniform_body(before) || !is_lane_uniform_body(after) {
         return Verdict::of(TV_SKIP);
@@ -2487,8 +2448,6 @@ pub(package) fn check_lane_uniform(before: &Body, after: &Body) Verdict {
     if pt != after.params[after.blocks[0].param_start as usize] {
         return Verdict::of(TV_SKIP);
     }
-    // Verify uniform constant lookup tables (if any `wconst` appears as a data operand, it is
-    // checked lane-by-lane since we compare all `lanes(pt)` output lanes of `splat(x)`).
     let mut args = [vec_zero()];
     for x in 0..256u64 {
         args[0] = vec_splat_val(pt, x);

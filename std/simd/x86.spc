@@ -1,12 +1,10 @@
-// x86-64 operations with no portable meaning, over the portable vector types. Each needs the features
-// it names: a call is valid in a function whose features hold them (`@target_feature`), else inside
-// `unsafe` after a run-time check (`std::cpu::detect::has`). They have no memory effect; each calls a C
-// intrinsic, so no constant has its value. An immediate operand is a const parameter, checked to fit
-// in 8 bits.
+// x86-64 ISA-specific SIMD and crypto intrinsics over portable `Simd` types.
+// Callers must enable each function's `@target_feature` statically or guard the call
+// inside `unsafe` after a run-time `std::cpu::detect::has` check. Immediate operands
+// are compile-time `const` parameters checked to fit in `[0, 255]`; none run at CTFE.
 import std::cpu;
 import immintrin as *;
 
-// Vectors in registers, and back.
 @arch(x86_64)
 @target_feature([cpu::Feature::Sse2])
 fn xi<T: SimdElement, const N: usize>(x: Simd<T, N>) __m128i {
@@ -49,30 +47,36 @@ fn ziv<T: SimdElement, const N: usize>(r: __m512i) Simd<T, N> {
     return x;
 }
 
-/// The products of unsigned `a` and signed `b` bytes, adjacent pairs added with signed saturation
-/// (`pmaddubsw`).
+/// Multiply unsigned bytes of `a` by signed bytes of `b` and sum adjacent pairs with `i16` saturation.
+///
+/// Note: requires `x86_64` with `ssse3`.
 @arch(x86_64)
 @target_feature([cpu::Feature::Ssse3])
 pub fn maddubs(a: u8x16, b: i8x16) i16x8 {
     return xiv::<i16, 8>(_mm_maddubs_epi16(xi(a), xi(b)));
 }
 
-/// The products of `a` and `b`, adjacent pairs added, modulo 2^32 (`pmaddwd`).
+/// Multiply signed `i16` lanes and add adjacent pairs into 4 `i32` lanes.
+///
+/// Note: requires `x86_64` with `sse2`.
 @arch(x86_64)
 @target_feature([cpu::Feature::Sse2])
 pub fn madd(a: i16x8, b: i16x8) i32x4 {
     return xiv::<i32, 4>(_mm_madd_epi16(xi(a), xi(b)));
 }
 
-/// The sums of the absolute differences of the bytes of each 64-bit half (`psadbw`).
+/// Compute sums of absolute differences of 8-byte halves of `a` and `b` into 2 `u64` lanes.
+///
+/// Note: requires `x86_64` with `sse2`.
 @arch(x86_64)
 @target_feature([cpu::Feature::Sse2])
 pub fn sad_u8(a: u8x16, b: u8x16) u64x2 {
     return xiv::<u64, 2>(_mm_sad_epu8(xi(a), xi(b)));
 }
 
-/// The carry-less product of a 64-bit lane of `a` and one of `b` (`pclmulqdq`): bit 0 of `IMM` selects
-/// `a`'s lane, bit 4 `b`'s.
+/// Perform carryless 64x64->128-bit polynomial multiplication selecting halves via `IMM` (bits 0 and 4).
+///
+/// Note: requires `x86_64` with `pclmulqdq` and `0 <= IMM < 256`.
 @arch(x86_64)
 @target_feature([cpu::Feature::Pclmulqdq])
 pub fn clmul<const IMM: i32>(a: u64x2, b: u64x2) u64x2 {
@@ -80,92 +84,117 @@ pub fn clmul<const IMM: i32>(a: u64x2, b: u64x2) u64x2 {
     return xiv::<u64, 2>(unsafe _mm_clmulepi64_si128(xi(a), xi(b), IMM));
 }
 
-/// One AES encryption round of `state` under `key` (`aesenc`).
+/// Perform one 128-bit AES encryption round (`ShiftRows`, `SubBytes`, `MixColumns`, `AddRoundKey`).
+///
+/// Note: requires `x86_64` with `aes`.
 @arch(x86_64)
 @target_feature([cpu::Feature::Aesni])
 pub fn aesenc(state: u8x16, key: u8x16) u8x16 {
     return xiv::<u8, 16>(_mm_aesenc_si128(xi(state), xi(key)));
 }
 
-/// The last AES encryption round (`aesenclast`).
+/// Perform the final 128-bit AES encryption round (`ShiftRows`, `SubBytes`, `AddRoundKey`).
+///
+/// Note: requires `x86_64` with `aes`.
 @arch(x86_64)
 @target_feature([cpu::Feature::Aesni])
 pub fn aesenclast(state: u8x16, key: u8x16) u8x16 {
     return xiv::<u8, 16>(_mm_aesenclast_si128(xi(state), xi(key)));
 }
 
-/// One AES decryption round (`aesdec`).
+/// Perform one 128-bit AES decryption round (`InvShiftRows`, `InvSubBytes`, `InvMixColumns`, `AddRoundKey`).
+///
+/// Note: requires `x86_64` with `aes`.
 @arch(x86_64)
 @target_feature([cpu::Feature::Aesni])
 pub fn aesdec(state: u8x16, key: u8x16) u8x16 {
     return xiv::<u8, 16>(_mm_aesdec_si128(xi(state), xi(key)));
 }
 
-/// The last AES decryption round (`aesdeclast`).
+/// Perform the final 128-bit AES decryption round (`InvShiftRows`, `InvSubBytes`, `AddRoundKey`).
+///
+/// Note: requires `x86_64` with `aes`.
 @arch(x86_64)
 @target_feature([cpu::Feature::Aesni])
 pub fn aesdeclast(state: u8x16, key: u8x16) u8x16 {
     return xiv::<u8, 16>(_mm_aesdeclast_si128(xi(state), xi(key)));
 }
 
-/// `aesenc` of two blocks at once, each under its own key (VAES).
+/// Perform one AES encryption round on two independent 128-bit lanes in parallel.
+///
+/// Note: requires `x86_64` with `vaes`.
 @arch(x86_64)
 @target_feature([cpu::Feature::Vaes])
 pub fn aesenc_x2(state: u8x32, key: u8x32) u8x32 {
     return yiv::<u8, 32>(_mm256_aesenc_epi128(yi(state), yi(key)));
 }
 
-/// `aesenc` of four blocks at once, each under its own key (VAES).
+/// Perform one AES encryption round on four independent 128-bit lanes in parallel.
+///
+/// Note: requires `x86_64` with `vaes` and `avx512f`.
 @arch(x86_64)
 @target_feature([cpu::Feature::Vaes, cpu::Feature::Avx512f])
 pub fn aesenc_x4(state: u8x64, key: u8x64) u8x64 {
     return ziv::<u8, 64>(_mm512_aesenc_epi128(zi(state), zi(key)));
 }
 
-/// `aesenclast` of two blocks at once (VAES).
+/// Perform the final AES encryption round on two independent 128-bit lanes in parallel.
+///
+/// Note: requires `x86_64` with `vaes`.
 @arch(x86_64)
 @target_feature([cpu::Feature::Vaes])
 pub fn aesenclast_x2(state: u8x32, key: u8x32) u8x32 {
     return yiv::<u8, 32>(_mm256_aesenclast_epi128(yi(state), yi(key)));
 }
 
-/// `aesenclast` of four blocks at once (VAES).
+/// Perform the final AES encryption round on four independent 128-bit lanes in parallel.
+///
+/// Note: requires `x86_64` with `vaes` and `avx512f`.
 @arch(x86_64)
 @target_feature([cpu::Feature::Vaes, cpu::Feature::Avx512f])
 pub fn aesenclast_x4(state: u8x64, key: u8x64) u8x64 {
     return ziv::<u8, 64>(_mm512_aesenclast_epi128(zi(state), zi(key)));
 }
 
-/// `aesdec` of two blocks at once (VAES).
+/// Perform one AES decryption round on two independent 128-bit lanes in parallel.
+///
+/// Note: requires `x86_64` with `vaes`.
 @arch(x86_64)
 @target_feature([cpu::Feature::Vaes])
 pub fn aesdec_x2(state: u8x32, key: u8x32) u8x32 {
     return yiv::<u8, 32>(_mm256_aesdec_epi128(yi(state), yi(key)));
 }
 
-/// `aesdec` of four blocks at once (VAES).
+/// Perform one AES decryption round on four independent 128-bit lanes in parallel.
+///
+/// Note: requires `x86_64` with `vaes` and `avx512f`.
 @arch(x86_64)
 @target_feature([cpu::Feature::Vaes, cpu::Feature::Avx512f])
 pub fn aesdec_x4(state: u8x64, key: u8x64) u8x64 {
     return ziv::<u8, 64>(_mm512_aesdec_epi128(zi(state), zi(key)));
 }
 
-/// `aesdeclast` of two blocks at once (VAES).
+/// Perform the final AES decryption round on two independent 128-bit lanes in parallel.
+///
+/// Note: requires `x86_64` with `vaes`.
 @arch(x86_64)
 @target_feature([cpu::Feature::Vaes])
 pub fn aesdeclast_x2(state: u8x32, key: u8x32) u8x32 {
     return yiv::<u8, 32>(_mm256_aesdeclast_epi128(yi(state), yi(key)));
 }
 
-/// `aesdeclast` of four blocks at once (VAES).
+/// Perform the final AES decryption round on four independent 128-bit lanes in parallel.
+///
+/// Note: requires `x86_64` with `vaes` and `avx512f`.
 @arch(x86_64)
 @target_feature([cpu::Feature::Vaes, cpu::Feature::Avx512f])
 pub fn aesdeclast_x4(state: u8x64, key: u8x64) u8x64 {
     return ziv::<u8, 64>(_mm512_aesdeclast_epi128(zi(state), zi(key)));
 }
 
-/// The affine transform of each byte of `x` in GF(2^8) by the 8x8 bit matrix of the 64-bit lane that
-/// holds it, then XOR with `B` (`gf2p8affineqb`).
+/// Apply the GF(2) 8x8 bit-matrix affine transformation `a * x ^ B` to each byte of `x`.
+///
+/// Note: requires `x86_64` with `gfni` and `0 <= B < 256`.
 @arch(x86_64)
 @target_feature([cpu::Feature::Gfni])
 pub fn gf2p8affine<const B: i32>(x: u8x16, a: u64x2) u8x16 {
@@ -173,58 +202,72 @@ pub fn gf2p8affine<const B: i32>(x: u8x16, a: u64x2) u8x16 {
     return xiv::<u8, 16>(unsafe _mm_gf2p8affine_epi64_epi8(xi(x), xi(a), B));
 }
 
-/// The products of the bytes in GF(2^8) modulo x^8 + x^4 + x^3 + x + 1 (`gf2p8mulb`).
+/// Multiply bytes of `a` and `b` in GF(2^8) modulo the AES polynomial `x^8 + x^4 + x^3 + x + 1`.
+///
+/// Note: requires `x86_64` with `gfni`.
 @arch(x86_64)
 @target_feature([cpu::Feature::Gfni])
 pub fn gf2p8mul(a: u8x16, b: u8x16) u8x16 {
     return xiv::<u8, 16>(_mm_gf2p8mul_epi8(xi(a), xi(b)));
 }
 
-/// `acc` plus, per 32-bit lane, the sum of the four products of unsigned bytes of `a` and signed bytes
-/// of `b`, modulo 2^32 (`vpdpbusd`).
+/// Accumulate 4-way dot products of unsigned bytes `a` and signed bytes `b` into 16 `i32` lanes.
+///
+/// Note: requires `x86_64` with `avx512vnni`.
 @arch(x86_64)
 @target_feature([cpu::Feature::Avx512vnni])
 pub fn dpbusd(acc: i32x16, a: u8x64, b: i8x64) i32x16 {
     return ziv::<i32, 16>(_mm512_dpbusd_epi32(zi(acc), zi(a), zi(b)));
 }
 
-/// `acc` plus, per 32-bit lane, the sum of the two products of `a` and `b`, modulo 2^32 (`vpdpwssd`).
+/// Accumulate 2-way dot products of signed `i16` pairs from `a` and `b` into 16 `i32` lanes.
+///
+/// Note: requires `x86_64` with `avx512vnni`.
 @arch(x86_64)
 @target_feature([cpu::Feature::Avx512vnni])
 pub fn dpwssd(acc: i32x16, a: i16x32, b: i16x32) i32x16 {
     return ziv::<i32, 16>(_mm512_dpwssd_epi32(zi(acc), zi(a), zi(b)));
 }
 
-/// Lane `i`: `(a ++ b)[idx[i] % 32]` (`vpermt2d`).
+/// Gather 16 `i32` lanes from concatenated `(a, b)` using the low 5 bits of each `idx` lane.
+///
+/// Note: requires `x86_64` with `avx512f`.
 @arch(x86_64)
 @target_feature([cpu::Feature::Avx512f])
 pub fn permutex2var_i32(a: i32x16, idx: u32x16, b: i32x16) i32x16 {
     return ziv::<i32, 16>(_mm512_permutex2var_epi32(zi(a), zi(idx), zi(b)));
 }
 
-/// Lane `i`: `(a ++ b)[idx[i] % 16]` (`vpermt2q`).
+/// Gather 8 `i64` lanes from concatenated `(a, b)` using the low 4 bits of each `idx` lane.
+///
+/// Note: requires `x86_64` with `avx512f`.
 @arch(x86_64)
 @target_feature([cpu::Feature::Avx512f])
 pub fn permutex2var_i64(a: i64x8, idx: u64x8, b: i64x8) i64x8 {
     return ziv::<i64, 8>(_mm512_permutex2var_epi64(zi(a), zi(idx), zi(b)));
 }
 
-/// Lane `i`: `(a ++ b)[idx[i] % 64]` (`vpermt2w`).
+/// Gather 32 `i16` lanes from concatenated `(a, b)` using the low 6 bits of each `idx` lane.
+///
+/// Note: requires `x86_64` with `avx512bw`.
 @arch(x86_64)
 @target_feature([cpu::Feature::Avx512bw])
 pub fn permutex2var_i16(a: i16x32, idx: u16x32, b: i16x32) i16x32 {
     return ziv::<i16, 32>(_mm512_permutex2var_epi16(zi(a), zi(idx), zi(b)));
 }
 
-/// Lane `i`: `(a ++ b)[idx[i] % 128]` (`vpermt2b`).
+/// Gather 64 `u8` lanes from concatenated `(a, b)` using the low 7 bits of each `idx` lane.
+///
+/// Note: requires `x86_64` with `avx512vbmi`.
 @arch(x86_64)
 @target_feature([cpu::Feature::Avx512vbmi])
 pub fn permutex2var_u8(a: u8x64, idx: u8x64, b: u8x64) u8x64 {
     return ziv::<u8, 64>(_mm512_permutex2var_epi8(zi(a), zi(idx), zi(b)));
 }
 
-/// Each bit: bit `(a << 2) | (b << 1) | c` of `IMM`, the truth table of any function of three inputs
-/// (`vpternlogd`).
+/// Evaluate the 3-input bitwise truth table `IMM` across all 512 bits of `(a, b, c)`.
+///
+/// Note: requires `x86_64` with `avx512f` and `0 <= IMM < 256`.
 @arch(x86_64)
 @target_feature([cpu::Feature::Avx512f])
 pub fn ternarylogic<const IMM: i32>(a: u32x16, b: u32x16, c: u32x16) u32x16 {
@@ -232,14 +275,18 @@ pub fn ternarylogic<const IMM: i32>(a: u32x16, b: u32x16, c: u32x16) u32x16 {
     return ziv::<u32, 16>(unsafe _mm512_ternarylogic_epi32(zi(a), zi(b), zi(c), IMM));
 }
 
-/// Lane `i`: the bits of the lanes below `i` equal to lane `i` (`vpconflictd`).
+/// Compute per-lane bitmasks of earlier equal `u32` lanes in `a` (`VPCONFLICTD`).
+///
+/// Note: requires `x86_64` with `avx512cd`.
 @arch(x86_64)
 @target_feature([cpu::Feature::Avx512cd])
 pub fn conflict_u32(a: u32x16) u32x16 {
     return ziv::<u32, 16>(_mm512_conflict_epi32(zi(a)));
 }
 
-/// Lane `i`: the bits of the lanes below `i` equal to lane `i` (`vpconflictq`).
+/// Compute per-lane bitmasks of earlier equal `u64` lanes in `a` (`VPCONFLICTQ`).
+///
+/// Note: requires `x86_64` with `avx512cd`.
 @arch(x86_64)
 @target_feature([cpu::Feature::Avx512cd])
 pub fn conflict_u64(a: u64x8) u64x8 {

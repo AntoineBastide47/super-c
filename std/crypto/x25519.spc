@@ -1,45 +1,34 @@
-// X25519 (RFC 7748, 5), proved: the specification is the RFC's Montgomery ladder on the integers modulo
-// p = 2^255 - 19 (`scalar_mult`), and `x25519` computes exactly the u-coordinate it defines, encoded in 32
-// little-endian bytes. The implementation holds a field element in ten limbs of 26 and 25 bits (`val`),
-// swaps with `Secret::pick`, and inverts by Fermat's theorem; each function runs in constant time on the
-// scalar and the coordinate (`@constant_time`). No operation panics. Import with
-// `import std::crypto::x25519;`.
-
+// Formally verified constant-time X25519 elliptic-curve Diffie-Hellman (RFC 7748, Section 5).
+// Proved exact against the Montgomery ladder specification (`scalar_mult`) modulo p = 2^255 - 19
+// and panic-free. Uses ten 26/25-bit limbs, branchless `Secret::pick` conditional swaps, and
+// Fermat inversion (`z^(p - 2)`) so both scalar and u-coordinate execute in constant time.
 import std::crypto::secret as *;
 import std::spec::arith;
 
-// The prime 2^255 - 19.
 pub(package) spec fn p() int {
     return 0x7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffed;
 }
 
-// The value of limbs `f`: limb `i` at weight 2^ceil(25.5 i), 26 bits at even `i` and 25 at odd `i`.
 pub(package) spec fn val(f: [Secret<u64>; 10]) int {
     return f[0].value() as int + f[1].value() as int * 0x4000000 + f[2].value() as int * 0x8000000000000 + f[3].value() as int * 0x20000000000000000000 + f[4].value() as int * 0x40000000000000000000000000 + f[5].value() as int * 0x100000000000000000000000000000000 + f[6].value() as int * 0x200000000000000000000000000000000000000 + f[7].value() as int * 0x800000000000000000000000000000000000000000000 + f[8].value() as int * 0x1000000000000000000000000000000000000000000000000000 + f[9].value() as int * 0x4000000000000000000000000000000000000000000000000000000000;
 }
 
-// The limbs `carry` leaves: each below its width, but the second, below 2^25 + 2^20.
 pub(package) spec fn carried(f: [Secret<u64>; 10]) bool {
     return f[0].value() < 0x4000000 && f[1].value() < 0x2100000 && f[2].value() < 0x4000000 && f[3].value() < 0x2000000 && f[4].value() < 0x4000000 && f[5].value() < 0x2000000 && f[6].value() < 0x4000000 && f[7].value() < 0x2000000 && f[8].value() < 0x4000000 && f[9].value() < 0x2000000;
 }
 
-// The limbs `mul` takes: each below 4 times its width.
 pub(package) spec fn loose(f: [Secret<u64>; 10]) bool {
     return f[0].value() < 0x10000000 && f[1].value() < 0x8000000 && f[2].value() < 0x10000000 && f[3].value() < 0x8000000 && f[4].value() < 0x10000000 && f[5].value() < 0x8000000 && f[6].value() < 0x10000000 && f[7].value() < 0x8000000 && f[8].value() < 0x10000000 && f[9].value() < 0x8000000;
 }
 
-// Limbs `f2` are twice limbs `f`.
 spec fn doubled(f: [Secret<u64>; 10], f2: [Secret<u64>; 10]) bool {
     return f2[0].value() as int == 2 * f[0].value() as int && f2[1].value() as int == 2 * f[1].value() as int && f2[2].value() as int == 2 * f[2].value() as int && f2[3].value() as int == 2 * f[3].value() as int && f2[4].value() as int == 2 * f[4].value() as int && f2[5].value() as int == 2 * f[5].value() as int && f2[6].value() as int == 2 * f[6].value() as int && f2[7].value() as int == 2 * f[7].value() as int && f2[8].value() as int == 2 * f[8].value() as int && f2[9].value() as int == 2 * f[9].value() as int;
 }
 
-// Limbs `g19` are 19 times limbs `g`.
 spec fn times19(g: [Secret<u64>; 10], g19: [Secret<u64>; 10]) bool {
     return g19[0].value() as int == 19 * g[0].value() as int && g19[1].value() as int == 19 * g[1].value() as int && g19[2].value() as int == 19 * g[2].value() as int && g19[3].value() as int == 19 * g[3].value() as int && g19[4].value() as int == 19 * g[4].value() as int && g19[5].value() as int == 19 * g[5].value() as int && g19[6].value() as int == 19 * g[6].value() as int && g19[7].value() as int == 19 * g[7].value() as int && g19[8].value() as int == 19 * g[8].value() as int && g19[9].value() as int == 19 * g[9].value() as int;
 }
 
-// The products of the limbs at their weights: the column sums of `mul` plus a multiple of p, since
-// 2^255 = p + 19 and the weights of two odd limbs add to one more than their column's.
 lemma product_id(
     p00: int,
     p01: int,
@@ -145,7 +134,6 @@ lemma product_id(
     ensures p00 + p01 * 0x4000000 + p02 * 0x8000000000000 + p03 * 0x20000000000000000000 + p04 * 0x40000000000000000000000000 + p05 * 0x100000000000000000000000000000000 + p06 * 0x200000000000000000000000000000000000000 + p07 * 0x800000000000000000000000000000000000000000000 + p08 * 0x1000000000000000000000000000000000000000000000000000 + p09 * 0x4000000000000000000000000000000000000000000000000000000000 + p10 * 0x4000000 + p11 * 0x10000000000000 + p12 * 0x20000000000000000000 + p13 * 0x80000000000000000000000000 + p14 * 0x100000000000000000000000000000000 + p15 * 0x400000000000000000000000000000000000000 + p16 * 0x800000000000000000000000000000000000000000000 + p17 * 0x2000000000000000000000000000000000000000000000000000 + p18 * 0x4000000000000000000000000000000000000000000000000000000000 + p19 * 0x10000000000000000000000000000000000000000000000000000000000000000 + p20 * 0x8000000000000 + p21 * 0x20000000000000000000 + p22 * 0x40000000000000000000000000 + p23 * 0x100000000000000000000000000000000 + p24 * 0x200000000000000000000000000000000000000 + p25 * 0x800000000000000000000000000000000000000000000 + p26 * 0x1000000000000000000000000000000000000000000000000000 + p27 * 0x4000000000000000000000000000000000000000000000000000000000 + p28 * 0x8000000000000000000000000000000000000000000000000000000000000000 + p29 * 0x20000000000000000000000000000000000000000000000000000000000000000000000 + p30 * 0x20000000000000000000 + p31 * 0x80000000000000000000000000 + p32 * 0x100000000000000000000000000000000 + p33 * 0x400000000000000000000000000000000000000 + p34 * 0x800000000000000000000000000000000000000000000 + p35 * 0x2000000000000000000000000000000000000000000000000000 + p36 * 0x4000000000000000000000000000000000000000000000000000000000 + p37 * 0x10000000000000000000000000000000000000000000000000000000000000000 + p38 * 0x20000000000000000000000000000000000000000000000000000000000000000000000 + p39 * 0x80000000000000000000000000000000000000000000000000000000000000000000000000000 + p40 * 0x40000000000000000000000000 + p41 * 0x100000000000000000000000000000000 + p42 * 0x200000000000000000000000000000000000000 + p43 * 0x800000000000000000000000000000000000000000000 + p44 * 0x1000000000000000000000000000000000000000000000000000 + p45 * 0x4000000000000000000000000000000000000000000000000000000000 + p46 * 0x8000000000000000000000000000000000000000000000000000000000000000 + p47 * 0x20000000000000000000000000000000000000000000000000000000000000000000000 + p48 * 0x40000000000000000000000000000000000000000000000000000000000000000000000000000 + p49 * 0x100000000000000000000000000000000000000000000000000000000000000000000000000000000000 + p50 * 0x100000000000000000000000000000000 + p51 * 0x400000000000000000000000000000000000000 + p52 * 0x800000000000000000000000000000000000000000000 + p53 * 0x2000000000000000000000000000000000000000000000000000 + p54 * 0x4000000000000000000000000000000000000000000000000000000000 + p55 * 0x10000000000000000000000000000000000000000000000000000000000000000 + p56 * 0x20000000000000000000000000000000000000000000000000000000000000000000000 + p57 * 0x80000000000000000000000000000000000000000000000000000000000000000000000000000 + p58 * 0x100000000000000000000000000000000000000000000000000000000000000000000000000000000000 + p59 * 0x400000000000000000000000000000000000000000000000000000000000000000000000000000000000000000 + p60 * 0x200000000000000000000000000000000000000 + p61 * 0x800000000000000000000000000000000000000000000 + p62 * 0x1000000000000000000000000000000000000000000000000000 + p63 * 0x4000000000000000000000000000000000000000000000000000000000 + p64 * 0x8000000000000000000000000000000000000000000000000000000000000000 + p65 * 0x20000000000000000000000000000000000000000000000000000000000000000000000 + p66 * 0x40000000000000000000000000000000000000000000000000000000000000000000000000000 + p67 * 0x100000000000000000000000000000000000000000000000000000000000000000000000000000000000 + p68 * 0x200000000000000000000000000000000000000000000000000000000000000000000000000000000000000000 + p69 * 0x800000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000 + p70 * 0x800000000000000000000000000000000000000000000 + p71 * 0x2000000000000000000000000000000000000000000000000000 + p72 * 0x4000000000000000000000000000000000000000000000000000000000 + p73 * 0x10000000000000000000000000000000000000000000000000000000000000000 + p74 * 0x20000000000000000000000000000000000000000000000000000000000000000000000 + p75 * 0x80000000000000000000000000000000000000000000000000000000000000000000000000000 + p76 * 0x100000000000000000000000000000000000000000000000000000000000000000000000000000000000 + p77 * 0x400000000000000000000000000000000000000000000000000000000000000000000000000000000000000000 + p78 * 0x800000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000 + p79 * 0x2000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000 + p80 * 0x1000000000000000000000000000000000000000000000000000 + p81 * 0x4000000000000000000000000000000000000000000000000000000000 + p82 * 0x8000000000000000000000000000000000000000000000000000000000000000 + p83 * 0x20000000000000000000000000000000000000000000000000000000000000000000000 + p84 * 0x40000000000000000000000000000000000000000000000000000000000000000000000000000 + p85 * 0x100000000000000000000000000000000000000000000000000000000000000000000000000000000000 + p86 * 0x200000000000000000000000000000000000000000000000000000000000000000000000000000000000000000 + p87 * 0x800000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000 + p88 * 0x1000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000 + p89 * 0x4000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000 + p90 * 0x4000000000000000000000000000000000000000000000000000000000 + p91 * 0x10000000000000000000000000000000000000000000000000000000000000000 + p92 * 0x20000000000000000000000000000000000000000000000000000000000000000000000 + p93 * 0x80000000000000000000000000000000000000000000000000000000000000000000000000000 + p94 * 0x100000000000000000000000000000000000000000000000000000000000000000000000000000000000 + p95 * 0x400000000000000000000000000000000000000000000000000000000000000000000000000000000000000000 + p96 * 0x800000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000 + p97 * 0x2000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000 + p98 * 0x4000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000 + p99 * 0x10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000 == p00 + 38 * p19 + 19 * p28 + 38 * p37 + 19 * p46 + 38 * p55 + 19 * p64 + 38 * p73 + 19 * p82 + 38 * p91 + (p01 + p10 + 19 * p29 + 19 * p38 + 19 * p47 + 19 * p56 + 19 * p65 + 19 * p74 + 19 * p83 + 19 * p92) * 0x4000000 + (p02 + 2 * p11 + p20 + 38 * p39 + 19 * p48 + 38 * p57 + 19 * p66 + 38 * p75 + 19 * p84 + 38 * p93) * 0x8000000000000 + (p03 + p12 + p21 + p30 + 19 * p49 + 19 * p58 + 19 * p67 + 19 * p76 + 19 * p85 + 19 * p94) * 0x20000000000000000000 + (p04 + 2 * p13 + p22 + 2 * p31 + p40 + 38 * p59 + 19 * p68 + 38 * p77 + 19 * p86 + 38 * p95) * 0x40000000000000000000000000 + (p05 + p14 + p23 + p32 + p41 + p50 + 19 * p69 + 19 * p78 + 19 * p87 + 19 * p96) * 0x100000000000000000000000000000000 + (p06 + 2 * p15 + p24 + 2 * p33 + p42 + 2 * p51 + p60 + 38 * p79 + 19 * p88 + 38 * p97) * 0x200000000000000000000000000000000000000 + (p07 + p16 + p25 + p34 + p43 + p52 + p61 + p70 + 19 * p89 + 19 * p98) * 0x800000000000000000000000000000000000000000000 + (p08 + 2 * p17 + p26 + 2 * p35 + p44 + 2 * p53 + p62 + 2 * p71 + p80 + 38 * p99) * 0x1000000000000000000000000000000000000000000000000000 + (p09 + p18 + p27 + p36 + p45 + p54 + p63 + p72 + p81 + p90) * 0x4000000000000000000000000000000000000000000000000000000000 + p() * (2 * p19 + p28 + p29 * 0x4000000 + 2 * p37 + p38 * 0x4000000 + 2 * p39 * 0x8000000000000 + p46 + p47 * 0x4000000 + p48 * 0x8000000000000 + p49 * 0x20000000000000000000 + 2 * p55 + p56 * 0x4000000 + 2 * p57 * 0x8000000000000 + p58 * 0x20000000000000000000 + 2 * p59 * 0x40000000000000000000000000 + p64 + p65 * 0x4000000 + p66 * 0x8000000000000 + p67 * 0x20000000000000000000 + p68 * 0x40000000000000000000000000 + p69 * 0x100000000000000000000000000000000 + 2 * p73 + p74 * 0x4000000 + 2 * p75 * 0x8000000000000 + p76 * 0x20000000000000000000 + 2 * p77 * 0x40000000000000000000000000 + p78 * 0x100000000000000000000000000000000 + 2 * p79 * 0x200000000000000000000000000000000000000 + p82 + p83 * 0x4000000 + p84 * 0x8000000000000 + p85 * 0x20000000000000000000 + p86 * 0x40000000000000000000000000 + p87 * 0x100000000000000000000000000000000 + p88 * 0x200000000000000000000000000000000000000 + p89 * 0x800000000000000000000000000000000000000000000 + 2 * p91 + p92 * 0x4000000 + 2 * p93 * 0x8000000000000 + p94 * 0x20000000000000000000 + 2 * p95 * 0x40000000000000000000000000 + p96 * 0x100000000000000000000000000000000 + 2 * p97 * 0x200000000000000000000000000000000000000 + p98 * 0x800000000000000000000000000000000000000000000 + 2 * p99 * 0x1000000000000000000000000000000000000000000000000000)
 {}
 
-// `a` times the value `g` of limbs `b0` to `b9`.
 lemma row(a: int, g: int, b0: int, b1: int, b2: int, b3: int, b4: int, b5: int, b6: int, b7: int, b8: int, b9: int)
     requires g == b0 + b1 * 0x4000000 + b2 * 0x8000000000000 + b3 * 0x20000000000000000000 + b4 * 0x40000000000000000000000000 + b5 * 0x100000000000000000000000000000000 + b6 * 0x200000000000000000000000000000000000000 + b7 * 0x800000000000000000000000000000000000000000000 + b8 * 0x1000000000000000000000000000000000000000000000000000 + b9 * 0x4000000000000000000000000000000000000000000000000000000000
     ensures a * g == a * b0 + a * b1 * 0x4000000 + a * b2 * 0x8000000000000 + a * b3 * 0x20000000000000000000 + a * b4 * 0x40000000000000000000000000 + a * b5 * 0x100000000000000000000000000000000 + a * b6 * 0x200000000000000000000000000000000000000 + a * b7 * 0x800000000000000000000000000000000000000000000 + a * b8 * 0x1000000000000000000000000000000000000000000000000000 + a * b9 * 0x4000000000000000000000000000000000000000000000000000000000
@@ -157,7 +145,6 @@ lemma row(a: int, g: int, b0: int, b1: int, b2: int, b3: int, b4: int, b5: int, 
     );
 }
 
-// The value `f` of limbs `a0` to `a9` times `g`.
 lemma column(f: int, g: int, a0: int, a1: int, a2: int, a3: int, a4: int, a5: int, a6: int, a7: int, a8: int, a9: int)
     requires f == a0 + a1 * 0x4000000 + a2 * 0x8000000000000 + a3 * 0x20000000000000000000 + a4 * 0x40000000000000000000000000 + a5 * 0x100000000000000000000000000000000 + a6 * 0x200000000000000000000000000000000000000 + a7 * 0x800000000000000000000000000000000000000000000 + a8 * 0x1000000000000000000000000000000000000000000000000000 + a9 * 0x4000000000000000000000000000000000000000000000000000000000
     ensures f * g == a0 * g + a1 * g * 0x4000000 + a2 * g * 0x8000000000000 + a3 * g * 0x20000000000000000000 + a4 * g * 0x40000000000000000000000000 + a5 * g * 0x100000000000000000000000000000000 + a6 * g * 0x200000000000000000000000000000000000000 + a7 * g * 0x800000000000000000000000000000000000000000000 + a8 * g * 0x1000000000000000000000000000000000000000000000000000 + a9 * g * 0x4000000000000000000000000000000000000000000000000000000000
@@ -169,7 +156,6 @@ lemma column(f: int, g: int, a0: int, a1: int, a2: int, a3: int, a4: int, a5: in
     );
 }
 
-// A product of two values at most `x` and `y` is at most `x * y`.
 lemma product_below(a: int, b: int, x: int, y: int)
     requires 0 <= a && a <= x && 0 <= b && b <= y
     ensures a * b <= x * y
@@ -178,7 +164,6 @@ lemma product_below(a: int, b: int, x: int, y: int)
     arith::mul_le(b, y, x);
 }
 
-// `c + a * b`, below 2^64.
 @constant_time
 const fn mul_add(c: Secret<u64>, a: Secret<u64>, b: Secret<u64>) Secret<u64>
     requires c.value() as int + a.value() as int * b.value() as int < 0x10000000000000000
@@ -187,7 +172,6 @@ const fn mul_add(c: Secret<u64>, a: Secret<u64>, b: Secret<u64>) Secret<u64>
     return c + a * b;
 }
 
-// `a + b`, below 2^64.
 @constant_time
 const fn add(a: Secret<u64>, b: Secret<u64>) Secret<u64>
     requires a.value() as int + b.value() as int < 0x10000000000000000
@@ -196,7 +180,6 @@ const fn add(a: Secret<u64>, b: Secret<u64>) Secret<u64>
     return a + b;
 }
 
-// `m * a`, below 2^64.
 @constant_time
 const fn times(a: Secret<u64>, m: u64) Secret<u64>
     requires a.value() as int * m as int < 0x10000000000000000
@@ -205,7 +188,6 @@ const fn times(a: Secret<u64>, m: u64) Secret<u64>
     return a * Secret::new(m);
 }
 
-// Column 0 of the product of `f` and `g`: `f2` holds twice the limbs of `f`, `g19` 19 times those of `g`.
 @constant_time
 fn column0(f: [Secret<u64>; 10], g: [Secret<u64>; 10], f2: [Secret<u64>; 10], g19: [Secret<u64>; 10]) Secret<u64>
     requires loose(f) && loose(g) && doubled(f, f2) && times19(g, g19)
@@ -267,7 +249,6 @@ fn column0(f: [Secret<u64>; 10], g: [Secret<u64>; 10], f2: [Secret<u64>; 10], g1
     );
 }
 
-// Column 1 of the product of `f` and `g`: `f2` holds twice the limbs of `f`, `g19` 19 times those of `g`.
 @constant_time
 fn column1(f: [Secret<u64>; 10], g: [Secret<u64>; 10], f2: [Secret<u64>; 10], g19: [Secret<u64>; 10]) Secret<u64>
     requires loose(f) && loose(g) && doubled(f, f2) && times19(g, g19)
@@ -323,7 +304,6 @@ fn column1(f: [Secret<u64>; 10], g: [Secret<u64>; 10], f2: [Secret<u64>; 10], g1
     );
 }
 
-// Column 2 of the product of `f` and `g`: `f2` holds twice the limbs of `f`, `g19` 19 times those of `g`.
 @constant_time
 fn column2(f: [Secret<u64>; 10], g: [Secret<u64>; 10], f2: [Secret<u64>; 10], g19: [Secret<u64>; 10]) Secret<u64>
     requires loose(f) && loose(g) && doubled(f, f2) && times19(g, g19)
@@ -383,7 +363,6 @@ fn column2(f: [Secret<u64>; 10], g: [Secret<u64>; 10], f2: [Secret<u64>; 10], g1
     );
 }
 
-// Column 3 of the product of `f` and `g`: `f2` holds twice the limbs of `f`, `g19` 19 times those of `g`.
 @constant_time
 fn column3(f: [Secret<u64>; 10], g: [Secret<u64>; 10], f2: [Secret<u64>; 10], g19: [Secret<u64>; 10]) Secret<u64>
     requires loose(f) && loose(g) && doubled(f, f2) && times19(g, g19)
@@ -437,7 +416,6 @@ fn column3(f: [Secret<u64>; 10], g: [Secret<u64>; 10], f2: [Secret<u64>; 10], g1
     );
 }
 
-// Column 4 of the product of `f` and `g`: `f2` holds twice the limbs of `f`, `g19` 19 times those of `g`.
 @constant_time
 fn column4(f: [Secret<u64>; 10], g: [Secret<u64>; 10], f2: [Secret<u64>; 10], g19: [Secret<u64>; 10]) Secret<u64>
     requires loose(f) && loose(g) && doubled(f, f2) && times19(g, g19)
@@ -495,7 +473,6 @@ fn column4(f: [Secret<u64>; 10], g: [Secret<u64>; 10], f2: [Secret<u64>; 10], g1
     );
 }
 
-// Column 5 of the product of `f` and `g`: `f2` holds twice the limbs of `f`, `g19` 19 times those of `g`.
 @constant_time
 fn column5(f: [Secret<u64>; 10], g: [Secret<u64>; 10], f2: [Secret<u64>; 10], g19: [Secret<u64>; 10]) Secret<u64>
     requires loose(f) && loose(g) && doubled(f, f2) && times19(g, g19)
@@ -547,7 +524,6 @@ fn column5(f: [Secret<u64>; 10], g: [Secret<u64>; 10], f2: [Secret<u64>; 10], g1
     );
 }
 
-// Column 6 of the product of `f` and `g`: `f2` holds twice the limbs of `f`, `g19` 19 times those of `g`.
 @constant_time
 fn column6(f: [Secret<u64>; 10], g: [Secret<u64>; 10], f2: [Secret<u64>; 10], g19: [Secret<u64>; 10]) Secret<u64>
     requires loose(f) && loose(g) && doubled(f, f2) && times19(g, g19)
@@ -603,7 +579,6 @@ fn column6(f: [Secret<u64>; 10], g: [Secret<u64>; 10], f2: [Secret<u64>; 10], g1
     );
 }
 
-// Column 7 of the product of `f` and `g`: `f2` holds twice the limbs of `f`, `g19` 19 times those of `g`.
 @constant_time
 fn column7(f: [Secret<u64>; 10], g: [Secret<u64>; 10], f2: [Secret<u64>; 10], g19: [Secret<u64>; 10]) Secret<u64>
     requires loose(f) && loose(g) && doubled(f, f2) && times19(g, g19)
@@ -653,7 +628,6 @@ fn column7(f: [Secret<u64>; 10], g: [Secret<u64>; 10], f2: [Secret<u64>; 10], g1
     );
 }
 
-// Column 8 of the product of `f` and `g`: `f2` holds twice the limbs of `f`, `g19` 19 times those of `g`.
 @constant_time
 fn column8(f: [Secret<u64>; 10], g: [Secret<u64>; 10], f2: [Secret<u64>; 10], g19: [Secret<u64>; 10]) Secret<u64>
     requires loose(f) && loose(g) && doubled(f, f2) && times19(g, g19)
@@ -707,7 +681,6 @@ fn column8(f: [Secret<u64>; 10], g: [Secret<u64>; 10], f2: [Secret<u64>; 10], g1
     );
 }
 
-// Column 9 of the product of `f` and `g`: `f2` holds twice the limbs of `f`, `g19` 19 times those of `g`.
 @constant_time
 fn column9(f: [Secret<u64>; 10], g: [Secret<u64>; 10], f2: [Secret<u64>; 10], g19: [Secret<u64>; 10]) Secret<u64>
     requires loose(f) && loose(g) && doubled(f, f2) && times19(g, g19)
@@ -755,7 +728,6 @@ fn column9(f: [Secret<u64>; 10], g: [Secret<u64>; 10], f2: [Secret<u64>; 10], g1
     );
 }
 
-// `x` split at bit 26.
 lemma split26(x: u64)
     ensures x as int == (x & 0x3ffffff) as int + 0x4000000 * (x >> 26) as int
     ensures (x & 0x3ffffff) < 0x4000000
@@ -765,7 +737,6 @@ lemma split26(x: u64)
     assert x as int == (x % 0x4000000) as int + 0x4000000 * (x / 0x4000000) as int by {};
 }
 
-// The low 26 bits of `x` and the carry past them.
 @constant_time
 const fn carry26(x: Secret<u64>) [Secret<u64>; 2]
     ensures |o| x.value() as int == o[0].value() as int + 0x4000000 * o[1].value() as int
@@ -775,7 +746,6 @@ const fn carry26(x: Secret<u64>) [Secret<u64>; 2]
     return [x & Secret::new(0x3ffffffu64), x >> 26];
 }
 
-// `x` split at bit 25.
 lemma split25(x: u64)
     ensures x as int == (x & 0x1ffffff) as int + 0x2000000 * (x >> 25) as int
     ensures (x & 0x1ffffff) < 0x2000000
@@ -785,7 +755,6 @@ lemma split25(x: u64)
     assert x as int == (x % 0x2000000) as int + 0x2000000 * (x / 0x2000000) as int by {};
 }
 
-// The low 25 bits of `x` and the carry past them.
 @constant_time
 const fn carry25(x: Secret<u64>) [Secret<u64>; 2]
     ensures |o| x.value() as int == o[0].value() as int + 0x2000000 * o[1].value() as int
@@ -795,7 +764,6 @@ const fn carry25(x: Secret<u64>) [Secret<u64>; 2]
     return [x & Secret::new(0x1ffffffu64), x >> 25];
 }
 
-// Limbs of the value of column sums `d` modulo p, as `carried` holds them.
 @constant_time
 fn carry(d: [Secret<u64>; 10]) [Secret<u64>; 10]
     requires d[0].value() < 0x8000000000000000 && d[1].value() < 0x8000000000000000 && d[2].value() < 0x8000000000000000 && d[3].value() < 0x8000000000000000 && d[4].value() < 0x8000000000000000 && d[5].value() < 0x8000000000000000 && d[6].value() < 0x8000000000000000 && d[7].value() < 0x8000000000000000 && d[8].value() < 0x8000000000000000 && d[9].value() < 0x8000000000000000
@@ -819,7 +787,6 @@ fn carry(d: [Secret<u64>; 10]) [Secret<u64>; 10]
     return h;
 }
 
-// Twice limbs `f`.
 @constant_time
 const fn double(f: [Secret<u64>; 10]) [Secret<u64>; 10]
     requires loose(f)
@@ -839,7 +806,6 @@ const fn double(f: [Secret<u64>; 10]) [Secret<u64>; 10]
     ];
 }
 
-// 19 times limbs `g`.
 @constant_time
 const fn times19_of(g: [Secret<u64>; 10]) [Secret<u64>; 10]
     requires loose(g)
@@ -859,7 +825,6 @@ const fn times19_of(g: [Secret<u64>; 10]) [Secret<u64>; 10]
     ];
 }
 
-// `f * g` modulo p, as limbs of `carry`.
 @constant_time
 pub(package) fn mul(f: [Secret<u64>; 10], g: [Secret<u64>; 10]) [Secret<u64>; 10]
     requires loose(f) && loose(g)
@@ -1146,27 +1111,25 @@ pub(package) fn mul(f: [Secret<u64>; 10], g: [Secret<u64>; 10]) [Secret<u64>; 10
     return carry(d);
 }
 
-// The field element limbs `f` stand for.
 pub(package) spec fn fe(f: [Secret<u64>; 10]) int {
     return val(f) % p();
 }
 
-/// `a + b` in the field of the integers modulo p.
+/// Return `(a + b) mod (2^255 - 19)` in GF(p).
 pub spec fn fadd(a: int, b: int) int {
     return (a + b) % p();
 }
 
-/// `a - b` in the field, for `a` and `b` in [0, p - 1].
+/// Return `(a - b) mod (2^255 - 19)` in GF(p) for `a, b` in `[0, p - 1]`.
 pub spec fn fsub(a: int, b: int) int {
     return (a + p() - b) % p();
 }
 
-/// `a * b` in the field.
+/// Return `(a * b) mod (2^255 - 19)` in GF(p).
 pub spec fn fmul(a: int, b: int) int {
     return a * b % p();
 }
 
-// `f * g`.
 @constant_time
 fn fe_mul(f: [Secret<u64>; 10], g: [Secret<u64>; 10]) [Secret<u64>; 10]
     requires loose(f) && loose(g)
@@ -1177,7 +1140,6 @@ fn fe_mul(f: [Secret<u64>; 10], g: [Secret<u64>; 10]) [Secret<u64>; 10]
     return o;
 }
 
-// `f + g`.
 @constant_time
 fn fe_add(f: [Secret<u64>; 10], g: [Secret<u64>; 10]) [Secret<u64>; 10]
     requires carried(f) && carried(g)
@@ -1199,7 +1161,6 @@ fn fe_add(f: [Secret<u64>; 10], g: [Secret<u64>; 10]) [Secret<u64>; 10]
     return o;
 }
 
-// `a + k - b`, at least 0 and below 2^64.
 @constant_time
 const fn add_sub(a: Secret<u64>, k: u64, b: Secret<u64>) Secret<u64>
     requires a.value() as int + k as int < 0x10000000000000000 && b.value() as int <= a.value() as int + k as int
@@ -1208,7 +1169,6 @@ const fn add_sub(a: Secret<u64>, k: u64, b: Secret<u64>) Secret<u64>
     return a + Secret::new(k) - b;
 }
 
-// `a + 2p - b` modulo p is `a - b` in the field, for `b` below 2p.
 lemma sub_mod(a: int, b: int)
     requires a >= 0 && 0 <= b && b < 2 * p()
     ensures (a + 2 * p() - b) % p() == fsub(a % p(), b % p())
@@ -1218,7 +1178,6 @@ lemma sub_mod(a: int, b: int)
     arith::mod_add_multiple(a % p() + p() - b % p(), a / p() + 1 - b / p(), p());
 }
 
-// `f - g`, as `f + 2p - g` limb by limb.
 @constant_time
 fn fe_sub(f: [Secret<u64>; 10], g: [Secret<u64>; 10]) [Secret<u64>; 10]
     requires carried(f) && carried(g)
@@ -1241,7 +1200,6 @@ fn fe_sub(f: [Secret<u64>; 10], g: [Secret<u64>; 10]) [Secret<u64>; 10]
     return o;
 }
 
-// `121665 * f`.
 @constant_time
 fn fe_mul121665(f: [Secret<u64>; 10]) [Secret<u64>; 10]
     requires loose(f)
@@ -1263,7 +1221,6 @@ fn fe_mul121665(f: [Secret<u64>; 10]) [Secret<u64>; 10]
     ghost let v = val(f);
     assert val(d) == 121665 * v by {};
     assert fe(o) == 121665 * v % p() by {};
-    // 121665 v = 121665 (v mod p) + 121665 (v / p) p.
     arith::div_mod(v, p());
     ghost let r = v % p();
     ghost let q = v / p();
@@ -1273,7 +1230,6 @@ fn fe_mul121665(f: [Secret<u64>; 10]) [Secret<u64>; 10]
     return o;
 }
 
-// `f` where `c` is true, else `g`.
 spec fn chosen(c: bool, f: [Secret<u64>; 10], g: [Secret<u64>; 10]) [Secret<u64>; 10] {
     return if c {
         f
@@ -1282,7 +1238,6 @@ spec fn chosen(c: bool, f: [Secret<u64>; 10], g: [Secret<u64>; 10]) [Secret<u64>
     };
 }
 
-// `f` where `c` is true, else `g`, in constant time.
 @constant_time
 fn fe_pick(c: Secret<bool>, f: [Secret<u64>; 10], g: [Secret<u64>; 10]) [Secret<u64>; 10]
     ensures |o| o == chosen(c.value(), f, g)
@@ -1301,7 +1256,7 @@ fn fe_pick(c: Secret<bool>, f: [Secret<u64>; 10], g: [Secret<u64>; 10]) [Secret<
     ];
 }
 
-/// `z` to the power `e`, in the field.
+/// Return `z^e mod (2^255 - 19)` in GF(p).
 pub spec fn pow(z: int, e: int) int
     decreases e
 {
@@ -1312,7 +1267,6 @@ pub spec fn pow(z: int, e: int) int
     };
 }
 
-// A power lies in [0, p - 1].
 lemma pow_range(z: int, e: int)
     requires 0 <= z && z < p()
     ensures 0 <= pow(z, e) && pow(z, e) < p()
@@ -1325,7 +1279,6 @@ lemma pow_range(z: int, e: int)
     }
 }
 
-// `z^(a + b)` is `z^a * z^b`.
 lemma pow_add(z: int, a: int, b: int)
     requires 0 <= z && z < p() && a >= 0 && b >= 0
     ensures pow(z, a + b) == pow(z, a) * pow(z, b) % p()
@@ -1347,7 +1300,6 @@ lemma pow_add(z: int, a: int, b: int)
         arith::mod_unique(x, 0, x, p());
         assert pow(z, a + b) == z * pow(z, a + b - 1) % p() by {};
         assert pow(z, a + b - 1) == x * y % p() by {};
-        // z (x y mod p) and x (z y mod p) are both z x y modulo p.
         arith::mod_mul(z, x * y, p());
         assert pow(z, a + b) == z * (x * y) % p() by {};
         assert pow(z, b) == z * y % p() by {};
@@ -1356,7 +1308,6 @@ lemma pow_add(z: int, a: int, b: int)
         arith::mul_eq(z, x * y, y * x);
     }
 }
-// `(z^e)^m` is `z^(e m)`.
 lemma pow_pow(z: int, e: int, m: int)
     requires 0 <= z && z < p() && e >= 0 && m >= 0
     ensures pow(pow(z, e), m) == pow(z, e * m)
@@ -1375,14 +1326,12 @@ lemma pow_pow(z: int, e: int, m: int)
     }
 }
 
-// The element of limbs `f` lies in [0, p - 1].
 lemma fe_range(f: [Secret<u64>; 10])
     ensures 0 <= fe(f) && fe(f) < p()
 {
     arith::div_mod(val(f), p());
 }
 
-// `f` squared `n` times.
 @constant_time
 fn sq_n(f: [Secret<u64>; 10], n: usize) [Secret<u64>; 10]
     requires carried(f)
@@ -1409,7 +1358,6 @@ fn sq_n(f: [Secret<u64>; 10], n: usize) [Secret<u64>; 10]
     return x;
 }
 
-// The powers of 2 the inversion's chain reads.
 lemma powers()
     ensures arith::pow2(1) == 2 && arith::pow2(2) == 4 && arith::pow2(5) == 32 && arith::pow2(10) == 0x400
     ensures arith::pow2(20) == 0x100000 && arith::pow2(50) == 0x4000000000000 && arith::pow2(100) == 0x10000000000000000000000000
@@ -1425,7 +1373,6 @@ lemma powers()
     arith::pow2_add(50, 50);
 }
 
-// `f^(p - 2)`, the inverse of a nonzero `f` (Fermat), by 254 squarings and 11 products.
 @constant_time
 fn invert(f: [Secret<u64>; 10]) [Secret<u64>; 10]
     requires carried(f)
@@ -1452,7 +1399,6 @@ fn invert(f: [Secret<u64>; 10]) [Secret<u64>; 10]
     let z22 = fe_mul(z11, z11);
     pow_add(z, 11, 11);
     assert fe(z22) == pow(z, 0x16) by {};
-    // z^(2^k - 1) for k = 5, 10, 20, 40, 50, 100, 200, 250.
     let a5 = fe_mul(z22, z9);
     pow_add(z, 22, 9);
     assert fe(a5) == pow(z, 0x1f) by {};
@@ -1492,7 +1438,7 @@ fn invert(f: [Secret<u64>; 10]) [Secret<u64>; 10]
     return o;
 }
 
-/// Byte `i` of scalar `k` as RFC 7748, 5 decodes it: bits 0 to 2 cleared, bit 255 cleared, bit 254 set.
+/// Return byte `i` of scalar `k` after RFC 7748 clamping (clear bits 0..2 and 255, set bit 254).
 pub spec fn clamped(k: [u8; 32], i: int) u8 {
     return if i == 0 {
         k[0] & 248
@@ -1505,7 +1451,7 @@ pub spec fn clamped(k: [u8; 32], i: int) u8 {
     };
 }
 
-/// Bit `t` of the decoded scalar `k`: 0 or 1.
+/// Return bit `t` (`0` or `1`) of RFC 7748 clamped scalar `k`.
 pub spec fn scalar_bit(k: [u8; 32], t: int) int {
     return if 0 <= t && t < 256 {
         (clamped(k, t / 8) >> (t % 8) as u8 & 1) as int
@@ -1514,12 +1460,11 @@ pub spec fn scalar_bit(k: [u8; 32], t: int) int {
     };
 }
 
-/// The u-coordinate `u` decodes to (RFC 7748, 5): little-endian, bit 255 cleared, modulo p.
+/// Decode 32 little-endian bytes `u` as a Curve25519 u-coordinate (bit 255 masked, mod `p`).
 pub spec fn decode_u(u: [u8; 32]) int {
     return (u[0] as int + u[1] as int * 0x100 + u[2] as int * 0x10000 + u[3] as int * 0x1000000 + u[4] as int * 0x100000000 + u[5] as int * 0x10000000000 + u[6] as int * 0x1000000000000 + u[7] as int * 0x100000000000000 + u[8] as int * 0x10000000000000000 + u[9] as int * 0x1000000000000000000 + u[10] as int * 0x100000000000000000000 + u[11] as int * 0x10000000000000000000000 + u[12] as int * 0x1000000000000000000000000 + u[13] as int * 0x100000000000000000000000000 + u[14] as int * 0x10000000000000000000000000000 + u[15] as int * 0x1000000000000000000000000000000 + u[16] as int * 0x100000000000000000000000000000000 + u[17] as int * 0x10000000000000000000000000000000000 + u[18] as int * 0x1000000000000000000000000000000000000 + u[19] as int * 0x100000000000000000000000000000000000000 + u[20] as int * 0x10000000000000000000000000000000000000000 + u[21] as int * 0x1000000000000000000000000000000000000000000 + u[22] as int * 0x100000000000000000000000000000000000000000000 + u[23] as int * 0x10000000000000000000000000000000000000000000000 + u[24] as int * 0x1000000000000000000000000000000000000000000000000 + u[25] as int * 0x100000000000000000000000000000000000000000000000000 + u[26] as int * 0x10000000000000000000000000000000000000000000000000000 + u[27] as int * 0x1000000000000000000000000000000000000000000000000000000 + u[28] as int * 0x100000000000000000000000000000000000000000000000000000000 + u[29] as int * 0x10000000000000000000000000000000000000000000000000000000000 + u[30] as int * 0x1000000000000000000000000000000000000000000000000000000000000 + (u[31] & 127) as int * 0x100000000000000000000000000000000000000000000000000000000000000) % p();
 }
 
-// The first argument where `sw` is 0, the second where it is 1 (`cswap`).
 spec fn cs(sw: int, a: int, b: int) int {
     return if sw == 1 {
         b
@@ -1528,8 +1473,7 @@ spec fn cs(sw: int, a: int, b: int) int {
     };
 }
 
-/// One step of the Montgomery ladder (RFC 7748, 5) on state `s` = [x_2, z_2, x_3, z_3, swap], with
-/// u-coordinate `x1` and scalar bit `kt`.
+/// Execute one RFC 7748 Montgomery ladder step on `[x_2, z_2, x_3, z_3, swap]` with `x1` and bit `kt`.
 pub spec fn ladder_step(s: [int; 5], x1: int, kt: int) [int; 5] {
     let sw = (s[4] + kt) % 2;
     let x2 = cs(sw, s[0], s[2]);
@@ -1554,7 +1498,7 @@ pub spec fn ladder_step(s: [int; 5], x1: int, kt: int) [int; 5] {
     ];
 }
 
-/// The ladder's state after its first `n` steps, on bits 254 down to 255 - n of scalar `k`.
+/// Return the Montgomery ladder state after `n` steps over scalar bits `254` down to `255 - n`.
 pub spec fn ladder(k: [u8; 32], x1: int, n: int) [int; 5]
     decreases n
 {
@@ -1565,18 +1509,17 @@ pub spec fn ladder(k: [u8; 32], x1: int, n: int) [int; 5]
     };
 }
 
-/// X25519(k, u) (RFC 7748, 5): the u-coordinate of the scalar multiple, `x_2 * z_2^(p - 2)` after the
-/// last swap, in [0, p - 1].
+/// Return the RFC 7748 `X25519(k, u)` u-coordinate in `[0, 2^255 - 20]`.
 pub spec fn scalar_mult(k: [u8; 32], u: [u8; 32]) int {
     let s = ladder(k, decode_u(u), 255);
     return fmul(cs(s[4], s[0], s[2]), pow(cs(s[4], s[1], s[3]), p() - 2));
 }
 
-/// The value of little-endian bytes `b`.
+/// Interpret 32 little-endian bytes `b` as a non-negative integer.
 pub spec fn le_value(b: [u8; 32]) int {
     return b[0] as int + b[1] as int * 0x100 + b[2] as int * 0x10000 + b[3] as int * 0x1000000 + b[4] as int * 0x100000000 + b[5] as int * 0x10000000000 + b[6] as int * 0x1000000000000 + b[7] as int * 0x100000000000000 + b[8] as int * 0x10000000000000000 + b[9] as int * 0x1000000000000000000 + b[10] as int * 0x100000000000000000000 + b[11] as int * 0x10000000000000000000000 + b[12] as int * 0x1000000000000000000000000 + b[13] as int * 0x100000000000000000000000000 + b[14] as int * 0x10000000000000000000000000000 + b[15] as int * 0x1000000000000000000000000000000 + b[16] as int * 0x100000000000000000000000000000000 + b[17] as int * 0x10000000000000000000000000000000000 + b[18] as int * 0x1000000000000000000000000000000000000 + b[19] as int * 0x100000000000000000000000000000000000000 + b[20] as int * 0x10000000000000000000000000000000000000000 + b[21] as int * 0x1000000000000000000000000000000000000000000 + b[22] as int * 0x100000000000000000000000000000000000000000000 + b[23] as int * 0x10000000000000000000000000000000000000000000000 + b[24] as int * 0x1000000000000000000000000000000000000000000000000 + b[25] as int * 0x100000000000000000000000000000000000000000000000000 + b[26] as int * 0x10000000000000000000000000000000000000000000000000000 + b[27] as int * 0x1000000000000000000000000000000000000000000000000000000 + b[28] as int * 0x100000000000000000000000000000000000000000000000000000000 + b[29] as int * 0x10000000000000000000000000000000000000000000000000000000000 + b[30] as int * 0x1000000000000000000000000000000000000000000000000000000000000 + b[31] as int * 0x100000000000000000000000000000000000000000000000000000000000000;
 }
-/// The values of bytes `b`.
+/// Extract the ghost byte values of a 32-byte secret array.
 pub spec fn bytes(b: [Secret<u8>; 32]) [u8; 32] {
     return [
         b[0].value(),
@@ -1614,7 +1557,6 @@ pub spec fn bytes(b: [Secret<u8>; 32]) [u8; 32] {
     ];
 }
 
-// 1 where `b` holds, else 0.
 spec fn bit(b: bool) int {
     return if b {
         1
@@ -1623,23 +1565,19 @@ spec fn bit(b: bool) int {
     };
 }
 
-// The ladder state of field elements `s` and swap `sw`.
 spec fn state(s: [[Secret<u64>; 10]; 4], sw: bool) [int; 5] {
     return [fe(s[0]), fe(s[1]), fe(s[2]), fe(s[3]), bit(sw)];
 }
 
-// Each of the field elements of `s` as `carry` leaves it.
 spec fn all_carried(s: [[Secret<u64>; 10]; 4]) bool {
     return carried(s[0]) && carried(s[1]) && carried(s[2]) && carried(s[3]);
 }
 
-// The element `fe_pick` chose.
 lemma picked(c: bool, f: [Secret<u64>; 10], g: [Secret<u64>; 10], o: [Secret<u64>; 10])
     requires o == chosen(c, f, g) && carried(f) && carried(g)
     ensures fe(o) == cs(bit(c), fe(g), fe(f)) && carried(o)
 {}
 
-// One ladder step (`ladder_step`) on state `s` with swap `swap`, u-coordinate `x1` and scalar bit `kt`.
 @constant_time
 fn step(s: [[Secret<u64>; 10]; 4], swap: Secret<bool>, x1: [Secret<u64>; 10], kt: Secret<bool>) [[Secret<u64>; 10]; 4]
     requires all_carried(s) && carried(x1)
@@ -1669,8 +1607,6 @@ fn step(s: [[Secret<u64>; 10]; 4], swap: Secret<bool>, x1: [Secret<u64>; 10], kt
     return [fe_mul(aa, bb), fe_mul(e, fe_add(aa, fe_mul121665(e))), fe_mul(sum, sum), fe_mul(x1, fe_mul(dif, dif))];
 }
 
-// Bit 254 - `n` of the decoded scalar `k`, the bit of ladder step `n`: the low bit of clamped byte
-// `t / 8` (`clamped`) shifted right by `t % 8`.
 @constant_time
 fn scalar_bit_ct(k: [Secret<u8>; 32], n: usize) Secret<bool>
     requires n < 255
@@ -1688,7 +1624,6 @@ fn scalar_bit_ct(k: [Secret<u8>; 32], n: usize) Secret<bool>
     return (x >> t % 8 & Secret::new(1u8)).ne(Secret::new(0u8));
 }
 
-// A state equal to `ladder(n)`, stepped on bit 255 - (n + 1), is `ladder(n + 1)`.
 lemma ladder_next(k: [u8; 32], x1: int, n: int, x: [int; 5], b: int)
     requires 0 <= n && x == ladder(k, x1, n) && b == scalar_bit(k, 255 - (n + 1))
     ensures ladder_step(x, x1, b) == ladder(k, x1, n + 1)
@@ -1696,7 +1631,6 @@ lemma ladder_next(k: [u8; 32], x1: int, n: int, x: [int; 5], b: int)
     assert ladder(k, x1, n + 1) == ladder_step(ladder(k, x1, n), x1, scalar_bit(k, 255 - (n + 1))) by {};
 }
 
-// The ladder on scalar `k` and u-coordinate `x1`, after its last swap: x_2 and z_2.
 @constant_time
 fn ladder_ct(k: [Secret<u8>; 32], x1: [Secret<u64>; 10]) [[Secret<u64>; 10]; 2]
     requires carried(x1)
@@ -1745,7 +1679,6 @@ fn ladder_ct(k: [Secret<u8>; 32], x1: [Secret<u64>; 10]) [[Secret<u64>; 10]; 2]
     return [x2, z2];
 }
 
-// Limb 0 of a little-endian number: bits 0 to 25, from its bytes 0 to 3.
 @constant_time
 const fn limb0(b0: Secret<u64>, b1: Secret<u64>, b2: Secret<u64>, b3: Secret<u64>) Secret<u64>
     requires b0.value() < 256 && b1.value() < 256 && b2.value() < 256 && b3.value() < 256
@@ -1755,7 +1688,6 @@ const fn limb0(b0: Secret<u64>, b1: Secret<u64>, b2: Secret<u64>, b3: Secret<u64
     return b0 + (b1 << 8) + (b2 << 16) + ((b3 & Secret::new(0x3u64)) << 24);
 }
 
-// Limb 1 of a little-endian number: bits 26 to 50, from its bytes 3 to 6.
 @constant_time
 const fn limb1(b0: Secret<u64>, b1: Secret<u64>, b2: Secret<u64>, b3: Secret<u64>) Secret<u64>
     requires b0.value() < 256 && b1.value() < 256 && b2.value() < 256 && b3.value() < 256
@@ -1765,7 +1697,6 @@ const fn limb1(b0: Secret<u64>, b1: Secret<u64>, b2: Secret<u64>, b3: Secret<u64
     return (b0 >> 2) + (b1 << 6) + (b2 << 14) + ((b3 & Secret::new(0x7u64)) << 22);
 }
 
-// Limb 2 of a little-endian number: bits 51 to 76, from its bytes 6 to 9.
 @constant_time
 const fn limb2(b0: Secret<u64>, b1: Secret<u64>, b2: Secret<u64>, b3: Secret<u64>) Secret<u64>
     requires b0.value() < 256 && b1.value() < 256 && b2.value() < 256 && b3.value() < 256
@@ -1775,7 +1706,6 @@ const fn limb2(b0: Secret<u64>, b1: Secret<u64>, b2: Secret<u64>, b3: Secret<u64
     return (b0 >> 3) + (b1 << 5) + (b2 << 13) + ((b3 & Secret::new(0x1fu64)) << 21);
 }
 
-// Limb 3 of a little-endian number: bits 77 to 101, from its bytes 9 to 12.
 @constant_time
 const fn limb3(b0: Secret<u64>, b1: Secret<u64>, b2: Secret<u64>, b3: Secret<u64>) Secret<u64>
     requires b0.value() < 256 && b1.value() < 256 && b2.value() < 256 && b3.value() < 256
@@ -1785,7 +1715,6 @@ const fn limb3(b0: Secret<u64>, b1: Secret<u64>, b2: Secret<u64>, b3: Secret<u64
     return (b0 >> 5) + (b1 << 3) + (b2 << 11) + ((b3 & Secret::new(0x3fu64)) << 19);
 }
 
-// Limb 4 of a little-endian number: bits 102 to 127, from its bytes 12 to 15.
 @constant_time
 const fn limb4(b0: Secret<u64>, b1: Secret<u64>, b2: Secret<u64>, b3: Secret<u64>) Secret<u64>
     requires b0.value() < 256 && b1.value() < 256 && b2.value() < 256 && b3.value() < 256
@@ -1795,7 +1724,6 @@ const fn limb4(b0: Secret<u64>, b1: Secret<u64>, b2: Secret<u64>, b3: Secret<u64
     return (b0 >> 6) + (b1 << 2) + (b2 << 10) + (b3 << 18);
 }
 
-// Limb 5 of a little-endian number: bits 128 to 152, from its bytes 16 to 19.
 @constant_time
 const fn limb5(b0: Secret<u64>, b1: Secret<u64>, b2: Secret<u64>, b3: Secret<u64>) Secret<u64>
     requires b0.value() < 256 && b1.value() < 256 && b2.value() < 256 && b3.value() < 256
@@ -1805,7 +1733,6 @@ const fn limb5(b0: Secret<u64>, b1: Secret<u64>, b2: Secret<u64>, b3: Secret<u64
     return b0 + (b1 << 8) + (b2 << 16) + ((b3 & Secret::new(0x1u64)) << 24);
 }
 
-// Limb 6 of a little-endian number: bits 153 to 178, from its bytes 19 to 22.
 @constant_time
 const fn limb6(b0: Secret<u64>, b1: Secret<u64>, b2: Secret<u64>, b3: Secret<u64>) Secret<u64>
     requires b0.value() < 256 && b1.value() < 256 && b2.value() < 256 && b3.value() < 256
@@ -1815,7 +1742,6 @@ const fn limb6(b0: Secret<u64>, b1: Secret<u64>, b2: Secret<u64>, b3: Secret<u64
     return (b0 >> 1) + (b1 << 7) + (b2 << 15) + ((b3 & Secret::new(0x7u64)) << 23);
 }
 
-// Limb 7 of a little-endian number: bits 179 to 203, from its bytes 22 to 25.
 @constant_time
 const fn limb7(b0: Secret<u64>, b1: Secret<u64>, b2: Secret<u64>, b3: Secret<u64>) Secret<u64>
     requires b0.value() < 256 && b1.value() < 256 && b2.value() < 256 && b3.value() < 256
@@ -1825,7 +1751,6 @@ const fn limb7(b0: Secret<u64>, b1: Secret<u64>, b2: Secret<u64>, b3: Secret<u64
     return (b0 >> 3) + (b1 << 5) + (b2 << 13) + ((b3 & Secret::new(0xfu64)) << 21);
 }
 
-// Limb 8 of a little-endian number: bits 204 to 229, from its bytes 25 to 28.
 @constant_time
 const fn limb8(b0: Secret<u64>, b1: Secret<u64>, b2: Secret<u64>, b3: Secret<u64>) Secret<u64>
     requires b0.value() < 256 && b1.value() < 256 && b2.value() < 256 && b3.value() < 256
@@ -1835,7 +1760,6 @@ const fn limb8(b0: Secret<u64>, b1: Secret<u64>, b2: Secret<u64>, b3: Secret<u64
     return (b0 >> 4) + (b1 << 4) + (b2 << 12) + ((b3 & Secret::new(0x3fu64)) << 20);
 }
 
-// Limb 9 of a little-endian number: bits 230 to 254, from its bytes 28 to 31.
 @constant_time
 const fn limb9(b0: Secret<u64>, b1: Secret<u64>, b2: Secret<u64>, b3: Secret<u64>) Secret<u64>
     requires b0.value() < 256 && b1.value() < 256 && b2.value() < 256 && b3.value() < 256
@@ -1845,7 +1769,6 @@ const fn limb9(b0: Secret<u64>, b1: Secret<u64>, b2: Secret<u64>, b3: Secret<u64
     return (b0 >> 6) + (b1 << 2) + (b2 << 10) + ((b3 & Secret::new(0x7fu64)) << 18);
 }
 
-// Byte `b` split at bit 1.
 lemma byte_split1(b: u64)
     requires b < 256
     ensures b as int == (b & 0x1) as int + 0x2 * (b >> 1) as int && b >> 1 < 0x80
@@ -1853,7 +1776,6 @@ lemma byte_split1(b: u64)
     assert (b & 0x1) == b % 0x2 && b >> 1 == b / 0x2 by {};
 }
 
-// Byte `b` split at bit 2.
 lemma byte_split2(b: u64)
     requires b < 256
     ensures b as int == (b & 0x3) as int + 0x4 * (b >> 2) as int && b >> 2 < 0x40
@@ -1861,7 +1783,6 @@ lemma byte_split2(b: u64)
     assert (b & 0x3) == b % 0x4 && b >> 2 == b / 0x4 by {};
 }
 
-// Byte `b` split at bit 3.
 lemma byte_split3(b: u64)
     requires b < 256
     ensures b as int == (b & 0x7) as int + 0x8 * (b >> 3) as int && b >> 3 < 0x20
@@ -1869,7 +1790,6 @@ lemma byte_split3(b: u64)
     assert (b & 0x7) == b % 0x8 && b >> 3 == b / 0x8 by {};
 }
 
-// Byte `b` split at bit 4.
 lemma byte_split4(b: u64)
     requires b < 256
     ensures b as int == (b & 0xf) as int + 0x10 * (b >> 4) as int && b >> 4 < 0x10
@@ -1877,7 +1797,6 @@ lemma byte_split4(b: u64)
     assert (b & 0xf) == b % 0x10 && b >> 4 == b / 0x10 by {};
 }
 
-// Byte `b` split at bit 5.
 lemma byte_split5(b: u64)
     requires b < 256
     ensures b as int == (b & 0x1f) as int + 0x20 * (b >> 5) as int && b >> 5 < 0x8
@@ -1885,7 +1804,6 @@ lemma byte_split5(b: u64)
     assert (b & 0x1f) == b % 0x20 && b >> 5 == b / 0x20 by {};
 }
 
-// Byte `b` split at bit 6.
 lemma byte_split6(b: u64)
     requires b < 256
     ensures b as int == (b & 0x3f) as int + 0x40 * (b >> 6) as int && b >> 6 < 0x4
@@ -1893,7 +1811,6 @@ lemma byte_split6(b: u64)
     assert (b & 0x3f) == b % 0x40 && b >> 6 == b / 0x40 by {};
 }
 
-// Byte `b` split at bit 7.
 lemma byte_split7(b: u64)
     requires b < 256
     ensures b as int == (b & 0x7f) as int + 0x80 * (b >> 7) as int && b >> 7 < 0x2
@@ -1901,12 +1818,10 @@ lemma byte_split7(b: u64)
     assert (b & 0x7f) == b % 0x80 && b >> 7 == b / 0x80 by {};
 }
 
-// The low 7 bits of byte `x`, at 64 bits and at 8.
 lemma mask_byte(x: u8)
     ensures (x as u64 & 0x7f) as int == (x & 127) as int
 {}
 
-// The field element little-endian bytes `u` spell, bit 255 aside.
 @constant_time
 fn decode(u: [Secret<u8>; 32]) [Secret<u64>; 10]
     ensures |o| fe(o) == decode_u(bytes(u)) && carried(o)
@@ -2001,13 +1916,10 @@ fn decode(u: [Secret<u8>; 32]) [Secret<u64>; 10]
     assert val(o) == b[0].value() as int + b[1].value() as int * 0x100 + b[2].value() as int * 0x10000 + b[3].value() as int * 0x1000000 + b[4].value() as int * 0x100000000 + b[5].value() as int * 0x10000000000 + b[6].value() as int * 0x1000000000000 + b[7].value() as int * 0x100000000000000 + b[8].value() as int * 0x10000000000000000 + b[9].value() as int * 0x1000000000000000000 + b[10].value() as int * 0x100000000000000000000 + b[11].value() as int * 0x10000000000000000000000 + b[12].value() as int * 0x1000000000000000000000000 + b[13].value() as int * 0x100000000000000000000000000 + b[14].value() as int * 0x10000000000000000000000000000 + b[15].value() as int * 0x1000000000000000000000000000000 + b[16].value() as int * 0x100000000000000000000000000000000 + b[17].value() as int * 0x10000000000000000000000000000000000 + b[18].value() as int * 0x1000000000000000000000000000000000000 + b[19].value() as int * 0x100000000000000000000000000000000000000 + b[20].value() as int * 0x10000000000000000000000000000000000000000 + b[21].value() as int * 0x1000000000000000000000000000000000000000000 + b[22].value() as int * 0x100000000000000000000000000000000000000000000 + b[23].value() as int * 0x10000000000000000000000000000000000000000000000 + b[24].value() as int * 0x1000000000000000000000000000000000000000000000000 + b[25].value() as int * 0x100000000000000000000000000000000000000000000000000 + b[26].value() as int * 0x10000000000000000000000000000000000000000000000000000 + b[27].value() as int * 0x1000000000000000000000000000000000000000000000000000000 + b[28].value() as int * 0x100000000000000000000000000000000000000000000000000000000 + b[29].value() as int * 0x10000000000000000000000000000000000000000000000000000000000 + b[30].value() as int * 0x1000000000000000000000000000000000000000000000000000000000000 + (b[31].value() & 0x7f) as int * 0x100000000000000000000000000000000000000000000000000000000000000 by {};
     return o;
 }
-// Limbs `f` each below their width: the value lies in [0, 2^255 - 1].
 spec fn exact(f: [Secret<u64>; 10]) bool {
     return f[0].value() < 0x4000000 && f[1].value() < 0x2000000 && f[2].value() < 0x4000000 && f[3].value() < 0x2000000 && f[4].value() < 0x4000000 && f[5].value() < 0x2000000 && f[6].value() < 0x4000000 && f[7].value() < 0x2000000 && f[8].value() < 0x4000000 && f[9].value() < 0x2000000;
 }
 
-// 1 where the value of carried limbs `h` is at least p, else 0: the carry out of bit 255 of the value
-// plus 19.
 @constant_time
 const fn quotient(h: [Secret<u64>; 10]) Secret<u64>
     requires carried(h)
@@ -2027,8 +1939,6 @@ const fn quotient(h: [Secret<u64>; 10]) Secret<u64>
     return a9[1];
 }
 
-// The limbs of the value of carried limbs `h` plus `19 q`, each below its width, and the carry out of
-// bit 255.
 @constant_time
 const fn subtract(h: [Secret<u64>; 10], q: Secret<u64>) [Secret<u64>; 11]
     requires carried(h) && q.value() <= 1
@@ -2049,18 +1959,14 @@ const fn subtract(h: [Secret<u64>; 10], q: Secret<u64>) [Secret<u64>; 11]
     return [b0[0], b1[0], b2[0], b3[0], b4[0], b5[0], b6[0], b7[0], b8[0], b9[0], b9[1]];
 }
 
-// The value of limbs `o[0]` to `o[9]`.
 spec fn low(o: [Secret<u64>; 11]) int {
     return o[0].value() as int + o[1].value() as int * 0x4000000 + o[2].value() as int * 0x8000000000000 + o[3].value() as int * 0x20000000000000000000 + o[4].value() as int * 0x40000000000000000000000000 + o[5].value() as int * 0x100000000000000000000000000000000 + o[6].value() as int * 0x200000000000000000000000000000000000000 + o[7].value() as int * 0x800000000000000000000000000000000000000000000 + o[8].value() as int * 0x1000000000000000000000000000000000000000000000000000 + o[9].value() as int * 0x4000000000000000000000000000000000000000000000000000000000;
 }
 
-// Limbs `o[0]` to `o[9]` each below their width.
 spec fn exact_low(o: [Secret<u64>; 11]) bool {
     return o[0].value() < 0x4000000 && o[1].value() < 0x2000000 && o[2].value() < 0x4000000 && o[3].value() < 0x2000000 && o[4].value() < 0x4000000 && o[5].value() < 0x2000000 && o[6].value() < 0x4000000 && o[7].value() < 0x2000000 && o[8].value() < 0x4000000 && o[9].value() < 0x2000000;
 }
 
-// The carry out of bit 255 of `v + 19 q`, for `v` below 2^255 + 2^46 and `q` 1 where `v` is at least p,
-// is `q`.
 lemma top_carry(v: int, l: int, q: int, c: int)
     requires 0 <= q && q <= 1 && q == 1 == v >= p() && 0 <= l && l < 0x8000000000000000000000000000000000000000000000000000000000000000 && 0 <= c && v < 0x8000000000000000000000000000000000000000000000000000400000000000
     requires v + 19 * q == l + 0x8000000000000000000000000000000000000000000000000000000000000000 * c
@@ -2070,7 +1976,6 @@ lemma top_carry(v: int, l: int, q: int, c: int)
     assert q == 1 || c == 0 by {};
 }
 
-// Limbs of the value of carried limbs `h` modulo p, each below its width.
 @constant_time
 fn freeze(h: [Secret<u64>; 10]) [Secret<u64>; 10]
     requires carried(h)
@@ -2086,7 +1991,6 @@ fn freeze(h: [Secret<u64>; 10]) [Secret<u64>; 10]
     return o;
 }
 
-// The byte pieces of limb 0: bits 0 to 7, 8 to 15, 16 to 23, 24 to 25.
 @constant_time
 const fn pieces0(x: Secret<u64>) [Secret<u64>; 4]
     requires x.value() < 0x4000000
@@ -2105,7 +2009,6 @@ const fn pieces0(x: Secret<u64>) [Secret<u64>; 4]
     return [x & Secret::new(0xffu64), x >> 8 & Secret::new(0xffu64), x >> 16 & Secret::new(0xffu64), x >> 24];
 }
 
-// The byte pieces of limb 1: bits 0 to 5, 6 to 13, 14 to 21, 22 to 24.
 @constant_time
 const fn pieces1(x: Secret<u64>) [Secret<u64>; 4]
     requires x.value() < 0x2000000
@@ -2124,7 +2027,6 @@ const fn pieces1(x: Secret<u64>) [Secret<u64>; 4]
     return [x & Secret::new(0x3fu64), x >> 6 & Secret::new(0xffu64), x >> 14 & Secret::new(0xffu64), x >> 22];
 }
 
-// The byte pieces of limb 2: bits 0 to 4, 5 to 12, 13 to 20, 21 to 25.
 @constant_time
 const fn pieces2(x: Secret<u64>) [Secret<u64>; 4]
     requires x.value() < 0x4000000
@@ -2143,7 +2045,6 @@ const fn pieces2(x: Secret<u64>) [Secret<u64>; 4]
     return [x & Secret::new(0x1fu64), x >> 5 & Secret::new(0xffu64), x >> 13 & Secret::new(0xffu64), x >> 21];
 }
 
-// The byte pieces of limb 3: bits 0 to 2, 3 to 10, 11 to 18, 19 to 24.
 @constant_time
 const fn pieces3(x: Secret<u64>) [Secret<u64>; 4]
     requires x.value() < 0x2000000
@@ -2162,7 +2063,6 @@ const fn pieces3(x: Secret<u64>) [Secret<u64>; 4]
     return [x & Secret::new(0x7u64), x >> 3 & Secret::new(0xffu64), x >> 11 & Secret::new(0xffu64), x >> 19];
 }
 
-// The byte pieces of limb 4: bits 0 to 1, 2 to 9, 10 to 17, 18 to 25.
 @constant_time
 const fn pieces4(x: Secret<u64>) [Secret<u64>; 4]
     requires x.value() < 0x4000000
@@ -2181,7 +2081,6 @@ const fn pieces4(x: Secret<u64>) [Secret<u64>; 4]
     return [x & Secret::new(0x3u64), x >> 2 & Secret::new(0xffu64), x >> 10 & Secret::new(0xffu64), x >> 18];
 }
 
-// The byte pieces of limb 5: bits 0 to 7, 8 to 15, 16 to 23, 24 to 24.
 @constant_time
 const fn pieces5(x: Secret<u64>) [Secret<u64>; 4]
     requires x.value() < 0x2000000
@@ -2200,7 +2099,6 @@ const fn pieces5(x: Secret<u64>) [Secret<u64>; 4]
     return [x & Secret::new(0xffu64), x >> 8 & Secret::new(0xffu64), x >> 16 & Secret::new(0xffu64), x >> 24];
 }
 
-// The byte pieces of limb 6: bits 0 to 6, 7 to 14, 15 to 22, 23 to 25.
 @constant_time
 const fn pieces6(x: Secret<u64>) [Secret<u64>; 4]
     requires x.value() < 0x4000000
@@ -2219,7 +2117,6 @@ const fn pieces6(x: Secret<u64>) [Secret<u64>; 4]
     return [x & Secret::new(0x7fu64), x >> 7 & Secret::new(0xffu64), x >> 15 & Secret::new(0xffu64), x >> 23];
 }
 
-// The byte pieces of limb 7: bits 0 to 4, 5 to 12, 13 to 20, 21 to 24.
 @constant_time
 const fn pieces7(x: Secret<u64>) [Secret<u64>; 4]
     requires x.value() < 0x2000000
@@ -2238,7 +2135,6 @@ const fn pieces7(x: Secret<u64>) [Secret<u64>; 4]
     return [x & Secret::new(0x1fu64), x >> 5 & Secret::new(0xffu64), x >> 13 & Secret::new(0xffu64), x >> 21];
 }
 
-// The byte pieces of limb 8: bits 0 to 3, 4 to 11, 12 to 19, 20 to 25.
 @constant_time
 const fn pieces8(x: Secret<u64>) [Secret<u64>; 4]
     requires x.value() < 0x4000000
@@ -2257,7 +2153,6 @@ const fn pieces8(x: Secret<u64>) [Secret<u64>; 4]
     return [x & Secret::new(0xfu64), x >> 4 & Secret::new(0xffu64), x >> 12 & Secret::new(0xffu64), x >> 20];
 }
 
-// The byte pieces of limb 9: bits 0 to 1, 2 to 9, 10 to 17, 18 to 24.
 @constant_time
 const fn pieces9(x: Secret<u64>) [Secret<u64>; 4]
     requires x.value() < 0x2000000
@@ -2276,7 +2171,6 @@ const fn pieces9(x: Secret<u64>) [Secret<u64>; 4]
     return [x & Secret::new(0x3u64), x >> 2 & Secret::new(0xffu64), x >> 10 & Secret::new(0xffu64), x >> 18];
 }
 
-// `a + m * b`, below 2^64.
 @constant_time
 const fn join(a: Secret<u64>, b: Secret<u64>, m: u64) Secret<u64>
     requires a.value() as int + m as int * b.value() as int < 0x10000000000000000
@@ -2285,7 +2179,6 @@ const fn join(a: Secret<u64>, b: Secret<u64>, m: u64) Secret<u64>
     return a + b * Secret::new(m);
 }
 
-// `x` below 256 as a byte.
 @constant_time
 fn to_byte(x: Secret<u64>) Secret<u8>
     requires x.value() < 256
@@ -2294,7 +2187,6 @@ fn to_byte(x: Secret<u64>) Secret<u8>
     return x.cast::<u8>();
 }
 
-// The 32 little-endian bytes of the limbs `l`, each below its width.
 @constant_time
 fn encode(l: [Secret<u64>; 10]) [Secret<u8>; 32]
     requires exact(l)
@@ -2347,8 +2239,10 @@ fn encode(l: [Secret<u64>; 10]) [Secret<u8>; 32]
     return o;
 }
 
-/// X25519 (RFC 7748, 5): the u-coordinate of the multiple of the point of u-coordinate `u` by the
-/// scalar `k` decodes to, encoded as 32 little-endian bytes.
+/// Compute RFC 7748 `X25519(k, u)` in constant time and return the 32-byte little-endian u-coordinate.
+///
+/// Note: callers requiring contributory behavior must check the output for the all-zero low-order result
+/// in constant time. Proved constant-time on `k` and `u` and panic-free.
 @constant_time
 pub fn x25519(k: [Secret<u8>; 32], u: [Secret<u8>; 32]) [Secret<u8>; 32]
     ensures |o| le_value(bytes(o)) == scalar_mult(bytes(k), bytes(u))
@@ -2359,7 +2253,7 @@ pub fn x25519(k: [Secret<u8>; 32], u: [Secret<u8>; 32]) [Secret<u8>; 32]
     return encode(freeze(x));
 }
 
-/// The public key of private key `k` (RFC 7748, 6.1): `x25519(k, 9)`.
+/// Derive the 32-byte Curve25519 public key for private scalar `k` (`x25519(k, 9)`, RFC 7748 Section 6.1).
 @constant_time
 pub fn x25519_base(k: [Secret<u8>; 32]) [Secret<u8>; 32]
     ensures |o| le_value(bytes(o)) == scalar_mult(bytes(k), base_point())
@@ -2403,7 +2297,7 @@ pub fn x25519_base(k: [Secret<u8>; 32]) [Secret<u8>; 32]
     return x25519(k, u);
 }
 
-/// The u-coordinate 9 of the base point, in 32 little-endian bytes.
+/// Return the 32-byte little-endian Curve25519 base point (`u = 9`).
 pub spec fn base_point() [u8; 32] {
     return [9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 }

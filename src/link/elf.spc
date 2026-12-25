@@ -1,13 +1,8 @@
-// The ELF linker for x86-64 and arm64 Linux: objects plus the system's shared libraries (glibc's, read
-// for their exported symbols and versions) into a position-independent executable or a shared library.
-// Imports bind at load (BIND_NOW): a call to an imported function goes through a stub that jumps through
-// its GOT slot; a pointer in writable data is a dynamic relocation. The executable starts at its own
-// `_start`, which calls glibc's `__libc_start_main` (version GLIBC_2.34, which runs the executable's
-// initializers itself) with `main`. Thread-local accesses relax to the local-exec model in an
-// executable and to initial-exec in a shared library, which exports its default-visibility globals and
-// leaves what no input defines to the program that loads it. The image carries
-// `.eh_frame` with its binary search table, the symbol table, the debug sections with their
-// relocations applied, and the section headers.
+// ELF64 Linux linker for x86-64 and arm64: links ELF objects, archives, GNU ld scripts, and glibc
+// shared libraries into a PIE executable (`BIND_NOW`, synthesized `_start` calling `GLIBC_2.34`
+// `__libc_start_main`) or shared library. Handles local-exec/initial-exec TLS relaxation, `.eh_frame`
+// + `.eh_frame_hdr` search table, `--gc-sections`, `--icf=safe`, Ext-TSP ordering, and build-id hash.
+
 import link::util as lu;
 import link::ar;
 import driver::util as dutil;
@@ -19,29 +14,24 @@ import codegen::obj as ob;
 import target::elf as *;
 import std::spec::arith as arith;
 
-/// What a link produces: an executable, or a shared library (`soname` its name).
 pub(package) const K_EXE: u8 = 0;
 pub(package) const K_SHARED: u8 = 1;
 
-/// A link: the objects, the libraries (`-l` names searched in `dirs`, then the system's directories
-/// under `sysroot`), the output, the instruction set (`a64`: arm64, else x86-64), and whether to leave
-/// out the symbol table and the debug sections (`strip`).
 pub(package) struct Opts {
     pub(package) out: String,
-    pub(package) kind: u8,
+    pub(package) kind: u8, /// `K_EXE` or `K_SHARED`
     pub(package) objs: Vector<String>,
     pub(package) libs: Vector<String>,
     pub(package) dirs: Vector<String>,
     pub(package) sysroot: String,
-    pub(package) a64: bool,
-    pub(package) strip: bool,
+    pub(package) a64: bool, /// true for AArch64, false for x86-64
+    pub(package) strip: bool, /// omit `.symtab` and DWARF debug sections
     pub(package) soname: String,
-    pub(package) gc: bool, // drop the sections nothing reaches (`--gc-sections`, `collect`)
-    pub(package) fold: bool, // one copy of identical functions whose address nothing takes (`--icf=safe`, with `gc`)
-    /// A shared library's exports: None, every default-visibility global; else the globals named.
-    pub(package) exports: Option<Set<String>>,
-    pub(package) mem: *mut lu::Mem, // the objects held in memory (`lu::take_held`)
-    pub(package) jobs: u32, // 1: the sections relocate in this thread, else on the task pool
+    pub(package) gc: bool, /// drop unreferenced sections (`--gc-sections`)
+    pub(package) fold: bool, /// fold identical non-address-taken code sections (`--icf=safe`)
+    pub(package) exports: Option<Set<String>>, /// shared-library export filter (`None` exports all default-visibility globals)
+    pub(package) mem: *mut lu::Mem,
+    pub(package) jobs: u32,
 }
 
 const SHT_HASH: u32 = 5;
@@ -115,7 +105,6 @@ const DT_SONAME: u64 = 14;
 const DF_1_NOW: u64 = 1;
 const DF_1_PIE: u64 = 0x08000000;
 
-// x86-64 relocation types.
 const X_GLOB_DAT: u32 = 6;
 const X_RELATIVE: u32 = 8;
 const X_GOTPCREL: u32 = 9;
@@ -126,7 +115,6 @@ const X_TLSLD: u32 = 20;
 const X_DTPOFF32: u32 = 21;
 const X_PC64: u32 = 24;
 
-// arm64 relocation types.
 const A_PREL64: u32 = 260;
 const A_LD_PREL_LO19: u32 = 273;
 const A_ADR_PREL_LO21: u32 = 274;
@@ -147,7 +135,6 @@ const A_GLOB_DAT: u32 = 1025;
 const A_RELATIVE: u32 = 1027;
 const A_TLS_TPREL64: u32 = 1030;
 
-// The system directories glibc's own linker searches, per instruction set.
 const DIRS_X64: [str; 6] = [
     "/lib/x86_64-linux-gnu",
     "/usr/lib/x86_64-linux-gnu",
@@ -165,7 +152,6 @@ const DIRS_A64: [str; 6] = [
     "/usr/lib",
 ];
 
-// An input file: its bytes in the blob, its sections (one per section header) and symbols.
 struct IFile {
     pub(package) path: u32,
     pub(package) sec0: u32,
@@ -173,11 +159,6 @@ struct IFile {
     pub(package) nsym: u32,
 }
 
-// An input section: name (`sn` id), type, flags, alignment, size, its bytes in the blob, the index of the
-// relocation section that applies to it (NONE: none), its linked section (`sh_link`, in its file), and
-// where it lands. Garbage collection leaves a section nothing reaches not `live`, and gives a `.eh_frame`
-// its records `L.eh[eh .. eh + neh]` (`eh` NONE: copied whole), `size` then their kept bytes. A section
-// identical code folding left out (`fold_code`) is not `live` and lands where section `fold` does.
 struct ISec {
     pub(package) file: u32,
     pub(package) name: u32,
@@ -196,9 +177,6 @@ struct ISec {
     pub(package) fold: u32,
 }
 
-// A record of an input `.eh_frame`: bytes `old .. old + len` (its length field included), at `new` in the
-// section's kept bytes, NONE when dropped (a frame entry of a function the link drops, or a common entry
-// no kept one names).
 struct EhRec {
     pub(package) old: u32,
     pub(package) len: u32,
@@ -206,7 +184,6 @@ struct EhRec {
     pub(package) cie: bool,
 }
 
-// An input symbol.
 struct ISym {
     pub(package) name: u32,
     pub(package) info: u8,
@@ -222,15 +199,15 @@ struct GSym {
     pub(package) kind: u8,
     pub(package) sym: u32,
     pub(package) lib: u32,
-    pub(package) ver: u32, // `vers` index, NONE: unversioned
+    pub(package) ver: u32,
     pub(package) size: u64,
     pub(package) align: u64,
     pub(package) at: u64,
     pub(package) got: u32,
     pub(package) plt: u32,
-    pub(package) dynix: u32, // `.dynsym` index
-    pub(package) used: bool, // a kept relocation refers to it
-    pub(package) strong: bool, // an object references it with a global (not weak) undefined symbol
+    pub(package) dynix: u32,
+    pub(package) used: bool,
+    pub(package) strong: bool,
     pub(package) func: bool,
     pub(package) tls: bool,
 }
@@ -257,7 +234,6 @@ extend GSym as lu::LinkGlobal {
     }
 }
 
-// An output section.
 struct OSec {
     pub(package) name: u32,
     pub(package) ty: u32,
@@ -270,20 +246,17 @@ struct OSec {
     pub(package) entsize: u64,
 }
 
-// A library: its name for DT_NEEDED and whether a symbol binds to it.
 struct Lib {
     pub(package) soname: String,
     pub(package) used: bool,
 }
 
-// A symbol version a library defines: its library and name.
 struct Ver {
     pub(package) lib: u32,
     pub(package) name: String,
-    pub(package) index: u32, // `.gnu.version` index once needed (0: not needed)
+    pub(package) index: u32,
 }
 
-// A dynamic relocation: at image address `at`, type `ty`, dynamic symbol `sym` (0: none), `addend`.
 struct DRel {
     pub(package) at: u64,
     pub(package) ty: u32,
@@ -291,7 +264,6 @@ struct DRel {
     pub(package) addend: i64,
 }
 
-// A TLS initial-exec GOT slot: target key (`tls_key`) and addend.
 struct TlsSlot {
     pub(package) key: u64,
     pub(package) addend: i64,
@@ -318,31 +290,30 @@ struct L {
     pub(package) libs: Vector<Lib>,
     pub(package) vers: Vector<Ver>,
     pub(package) osecs: Vector<OSec>,
-    pub(package) got: Vector<u32>, // per slot: its `gs` index
-    pub(package) plt: Vector<u32>, // per stub: its `gs` index
+    pub(package) got: Vector<u32>,
+    pub(package) plt: Vector<u32>,
     pub(package) drels: Vector<DRel>,
-    pub(package) dyns: Vector<u32>, // `.dynsym` after the null entry: `gs` indices
-    pub(package) skip: Vector<u64>, // relaxed sequences: (input section << 32 | offset) of each relocation they consume
-    pub(package) eh: Vector<EhRec>, // the `.eh_frame` records garbage collection parsed (`ISec.eh`)
+    pub(package) dyns: Vector<u32>,
+    pub(package) skip: Vector<u64>,
+    pub(package) eh: Vector<EhRec>,
     pub(package) nfde: u32,
     pub(package) tls_start: u64,
     pub(package) tls_off: u64,
     pub(package) tls_file: u64,
     pub(package) tls_size: u64,
     pub(package) tls_align: u64,
-    pub(package) o: Vector<u32>, // output section indices by role (`O_*`)
-    pub(package) start_at: u64, // `_start`'s address
-    pub(package) nph: u32, // program headers
-    pub(package) shared: bool, // a shared library: no entry, exported symbols, thread-locals as initial-exec
-    pub(package) lgot: Vector<u32>, // the GOT slots of local symbols (after `got`): their input symbols
-    pub(package) lgot_slot: Map<u32, u32>, // input symbol -> its `lgot` slot
-    pub(package) tls_keys: Vector<TlsSlot>, // initial-exec thread-local GOT slots (after `lgot`)
-    pub(package) tls_slot: Map<u64, u32>, // zero-addend symbol key (`tls_key`) -> slot
-    pub(package) seq: Vector<u32>, // the input sections in the order the layout places them (`code_order`)
+    pub(package) o: Vector<u32>,
+    pub(package) start_at: u64,
+    pub(package) nph: u32,
+    pub(package) shared: bool,
+    pub(package) lgot: Vector<u32>,
+    pub(package) lgot_slot: Map<u32, u32>,
+    pub(package) tls_keys: Vector<TlsSlot>,
+    pub(package) tls_slot: Map<u64, u32>,
+    pub(package) seq: Vector<u32>,
     pub(package) err: String,
 }
 
-// Output section roles.
 const O_INTERP: usize = 0;
 const O_HASH: usize = 1;
 const O_DYNSYM: usize = 2;
@@ -360,13 +331,12 @@ const O_BSS: usize = 13;
 const O_NOTE: usize = 14;
 const O_COUNT: usize = 15;
 
-// The build-id note: its name ("GNU" and its terminator), its type and its descriptor's size, a content
-// hash of the image.
 const NT_GNU_BUILD_ID: u32 = 3;
 const BUILD_ID_SIZE: u64 = 8;
 const NOTE_SIZE: u64 = 16 + BUILD_ID_SIZE;
 
-/// Link `o`. False with the reason in `err` when it fails.
+/// Link ELF64 objects, archives, and shared libraries configured in `o` into `o.out`.
+/// Returns false with the failure reason in `err`.
 pub(package) fn link(o: &Opts, err: &mut String) bool {
     let mut l = L {
         a64: o.a64,
@@ -385,7 +355,6 @@ pub(package) fn link(o: &Opts, err: &mut String) bool {
 }
 
 fn run(l: &mut L, o: &Opts, blob: &mut Vector<u8>) bool {
-    // The archives, positional and of the libraries, take part before the shared libraries.
     let mut ars = ar::Archives::new();
     if !ar::load_inputs(l, &mut ars, nat::OBJ_ELF, &o.objs, o.mem, blob, parse_object) {
         return false;
@@ -394,7 +363,6 @@ fn run(l: &mut L, o: &Opts, blob: &mut Vector<u8>) bool {
     if !lib_files(l, o, &mut sos, &mut ars) {
         return false;
     }
-    // An executable's entry references `main` and glibc's start routine.
     let mut main = lu::NONE;
     let mut lsm = lu::NONE;
     if !l.shared {
@@ -429,9 +397,9 @@ fn run(l: &mut L, o: &Opts, blob: &mut Vector<u8>) bool {
     return lu::write_out(&o.out, &img, &mut l.err);
 }
 
-// The build-id note's descriptor: the content hash (`str_id`) of the complete image, taken while the
-// descriptor is still zero. A reader of the file's head knows the image by it (`driver::util::exe_id`).
+// Hash the complete image while the 8-byte build-id descriptor is still zero (`driver::util::exe_id`).
 fn build_id(l: &L, img: &mut Vector<u8>) {
+    // Safety: `dutil::str_id` hashes raw bytes without UTF-8 assumptions; `img` is valid for `img.len()`.
     let h = dutil::str_id(unsafe str::from_raw(img.as_ptr(), img.len()));
     lu::p64(img, l.osecs[l.o[O_NOTE] as usize].off as usize + 16, h);
 }
@@ -459,9 +427,6 @@ extend L as ar::Members {
     }
 }
 
-// ---- input ----------------------------------------------------------------------------------------------
-
-// Record the sections and symbols of the object at `at` of the blob, named `path`.
 fn parse_object(l: &mut L, path: str, at: usize, blob: &Vector<u8>) bool {
     let b = blob.as_slice();
     let mach: u32 = ast::pick(l.a64, 183, 62);
@@ -520,7 +485,6 @@ fn parse_object(l: &mut L, path: str, at: usize, blob: &Vector<u8>) bool {
             symtab_shndx = h;
         }
     }
-    // Each relocation section to the section it applies to.
     for k in 0..shnum {
         let h = shoff + 64 * k;
         if lu::r32(b, h + 4) == SHT_RELA {
@@ -572,8 +536,6 @@ const fn type_of(y: ISym) u8 {
     return y.info & 15;
 }
 
-// Enter every object's global symbols: a strong definition beats a weak one, two strong ones are an
-// error; a tentative one takes the largest size.
 fn resolve_objects(l: &mut L, from: usize) bool {
     for f in from..l.files.len() {
         let fl = l.files[f];
@@ -623,9 +585,6 @@ fn resolve_objects(l: &mut L, from: usize) bool {
     return true;
 }
 
-// ---- libraries ------------------------------------------------------------------------------------------
-
-// The shared libraries `lib_files` found, in order; each one's exports bind the globals still undefined.
 fn load_libraries(l: &mut L, sos: &Vector<String>) bool {
     for i in 0..sos.len() {
         if !load_so(l, &sos[i]) {
@@ -635,11 +594,7 @@ fn load_libraries(l: &mut L, sos: &Vector<String>) bool {
     return true;
 }
 
-// The files of each `-l` library of link `o`, then of libc: shared libraries into `sos`, static ones into
-// `ars`. A GNU ld script gives each file it names (its `AS_NEEDED` ones too: a library no symbol binds to
-// gets no DT_NEEDED anyway).
 fn lib_files(l: &mut L, o: &Opts, sos: &mut Vector<String>, ars: &mut ar::Archives) bool {
-    // Each library once.
     let mut names = Vector::<String>::new();
     for i in 0..o.libs.len() + 1 {
         let s = String::from_str(
@@ -669,7 +624,6 @@ fn lib_files(l: &mut L, o: &Opts, sos: &mut Vector<String>, ars: &mut ar::Archiv
         }
         for k in 0..files.len() {
             let f = files[k].as_str();
-            // A file two libraries name (a script's, libc's) loads once.
             if taken.contains(&files[k]) {
                 continue;
             }
@@ -686,14 +640,11 @@ fn lib_files(l: &mut L, o: &Opts, sos: &mut Vector<String>, ars: &mut ar::Archiv
     return true;
 }
 
-// The library directories of a link, in search order (its own, then the system's), each with its entries
-// once `newest_version` listed it.
 struct LibDirs {
     dirs: Vector<String>,
     ents: Vector<Option<Vector<String>>>,
 }
 
-// The library directories of link `o`.
 fn lib_dirs(o: &Opts) LibDirs {
     let sys: []str = ast::pick(o.a64, DIRS_A64, DIRS_X64);
     let mut ld = LibDirs { dirs: Vector::<String>::new(), ents: Vector::<Option<Vector<String>>>::new() };
@@ -709,8 +660,6 @@ fn lib_dirs(o: &Opts) LibDirs {
     return ld;
 }
 
-/// Library `-l<name>` in directories `ld`, as glibc's linker searches: each directory for `lib<name>.so` (a
-/// shared library or a GNU ld script), `lib<name>.so.<N>`, then `lib<name>.a`; its path into `path`.
 fn find(ld: &mut LibDirs, name: str, path: &mut String) u8 {
     for d in 0..ld.dirs.len() {
         let so = format("{}/lib{}.so", ld.dirs[d].as_str(), name);
@@ -732,7 +681,6 @@ fn find(ld: &mut LibDirs, name: str, path: &mut String) u8 {
     return lu::LIB_NONE;
 }
 
-// The newest `lib<name>.so.<N>` of directory `d` of `ld` (the largest N), empty when none.
 fn newest_version(ld: &mut LibDirs, d: usize, name: str) String {
     let mut best = String::new();
     let mut best_v: u64 = 0;
@@ -763,9 +711,6 @@ fn newest_version(ld: &mut LibDirs, d: usize, name: str) String {
     return best;
 }
 
-// The files GNU ld script `path` names into `out` (each absolute word ending in `.so`, `.so.<N>` or `.a`),
-// under the sysroot of link `o` when the script is and the file is there (a cross C library's scripts name
-// their files by full path); false when `path` is an ELF file, not a script.
 fn script_files(o: &Opts, path: str, out: &mut Vector<String>) bool {
     let data = lu::read(path);
     if data.is_none() {
@@ -780,9 +725,9 @@ fn script_files(o: &Opts, path: str, out: &mut Vector<String>) bool {
     } else {
         ""
     };
+    // Safety: `d` is non-ELF linker script text of length `d.len()`, scanned byte-by-byte below.
     let t = unsafe str::from_raw(d.as_ptr(), d.len());
     let mut i: usize = 0;
-    // Each step consumes one word.
     while i < t.len() {
         while i < t.len() && is_script_space(t.byte_at(i)) {
             i += 1;
@@ -808,8 +753,6 @@ const fn is_script_space(c: u8) bool {
     return c == b' ' || c == b'\n' || c == b'\t' || c == b'(' || c == b')';
 }
 
-// Load shared library `path`: its soname, its version definitions and its exported symbols; each export
-// an undefined global takes binds it here, at the export's default version.
 fn load_so(l: &mut L, path: str) bool {
     let data = lu::read_err(path, &mut l.err);
     if data.is_none() {
@@ -847,7 +790,6 @@ fn load_so(l: &mut L, path: str) bool {
     let strh = shoff + 64 * lu::r32(b, dynsym + 40) as usize;
     let st = lu::r64(b, strh + 24) as usize;
     let strs = b[st..b.len()];
-    // The soname: DT_SONAME, else the file's name.
     let mut soname = String::from_str(lu::basename(path));
     if dynamic != 0 {
         let doff = lu::r64(b, dynamic + 24) as usize;
@@ -860,7 +802,6 @@ fn load_so(l: &mut L, path: str) bool {
     }
     let lib = l.libs.len() as u32;
     l.libs.push(Lib { soname: soname, used: false });
-    // Version definitions: index to `vers` entry.
     let mut vix = Vector::<u32>::new();
     if verdef != 0 {
         let mut p = lu::r64(b, verdef + 24) as usize;
@@ -894,7 +835,6 @@ fn load_so(l: &mut L, path: str) bool {
         let mut ver = lu::NONE;
         if versym != 0 {
             let v = lu::r16(b, vs + 2 * k);
-            // A hidden version is an old one: new links take the default.
             if (v & 0x8000) != 0 {
                 continue;
             }
@@ -916,9 +856,6 @@ fn load_so(l: &mut L, path: str) bool {
     return true;
 }
 
-// The symbols no input defines: `__dso_handle` is the image itself (the key glibc's `__cxa_atexit` takes);
-// a `__sc_zst_<A>` sentinel, a weak reference and any other undefined one are errors but for a weak one,
-// which stays zero.
 fn finish_symbols(l: &mut L) bool {
     let mut miss = lu::Missing::new();
     for g in 0..l.st.gs.len() {
@@ -935,7 +872,6 @@ fn finish_symbols(l: &mut L) bool {
             continue;
         }
         if l.shared {
-            // The program that loads the library defines it; bound weakly, it does not stop the load.
             let m = l.st.gs.index_mut(g);
             m.kind = lu::G_IMPORT;
             m.lib = lu::NONE;
@@ -946,8 +882,7 @@ fn finish_symbols(l: &mut L) bool {
     return miss.report(&mut l.err);
 }
 
-// glibc 2.34's `__libc_start_main` runs the executable's initializers itself; an older one leaves them to
-// the C toolchain's start files.
+// glibc 2.34's `__libc_start_main` runs `.init_array` itself; older versions rely on C start files.
 fn check_glibc(l: &mut L, lsm: u32) bool {
     let gy = l.st.gs[lsm as usize];
     if gy.kind == lu::G_IMPORT && gy.ver != lu::NONE {
@@ -971,9 +906,6 @@ fn check_glibc(l: &mut L, lsm: u32) bool {
     return false;
 }
 
-// ---- relocation scan ------------------------------------------------------------------------------------
-
-// The global an input symbol refers to (NONE: a local symbol).
 const fn gof(l: &L, k: u32) u32 {
     let y = l.syms[k as usize];
     if bind_of(y) == STB_LOCAL {
@@ -982,13 +914,10 @@ const fn gof(l: &L, k: u32) u32 {
     return l.st.of(y.name);
 }
 
-// Whether input section `s` is part of the loaded image.
 const fn alloc(s: ISec) bool {
     return (s.flags & SHF_ALLOC) != 0;
 }
 
-// Whether input section `s` is kept at all: loaded (and reached, under garbage collection), or debug
-// information.
 const fn kept(l: &L, s: ISec) bool {
     if s.ty == SHT_RELA || s.ty == SHT_SYMTAB || s.ty == SHT_SYMTAB_SHNDX || s.ty == SHT_STRTAB || s.ty == SHT_GROUP || s.ty == 0 {
         return false;
@@ -996,15 +925,6 @@ const fn kept(l: &L, s: ISec) bool {
     return alloc(s) && s.live || l.sn.spell(s.name).starts_with(".debug_");
 }
 
-// ---- garbage collection ---------------------------------------------------------------------------------
-
-// Keep only the loaded sections a root reaches through relocations (`--gc-sections`, as lld does): the
-// entry's `main` or a shared library's exported symbols, the initializer and finalizer lists, the notes
-// and the sections marked to stay (`SHF_GNU_RETAIN`). A section linked to another (`SHF_LINK_ORDER`)
-// stays with it. `.eh_frame` is no root: a frame entry stays when its function does, and keeps what it
-// names (its language data), its common entry with it (`eh_records`). Each round marks a new section or
-// ends the loop. With `fold`, the identical functions whose address nothing takes fold (`fold_code`) before
-// the frame entries are kept: the roots and the relocations but a call's mark the taken ones.
 struct ElfGc<'a> {
     l: &'a mut L,
     ehs: &'a Vector<u32>,
@@ -1083,7 +1003,6 @@ fn collect(l: &mut L, b: []u8, main: u32, exports: &Option<Set<String>>, fold: b
             }
         }
     }
-    // Each `.eh_frame` section's relocations by offset: a frame entry's take a binary search.
     let mut ix = Vector::<Vector<u64>>::with_capacity(ehs.len());
     for i in 0..ehs.len() {
         ix.push(rel_index(l, b, ehs[i]));
@@ -1106,7 +1025,6 @@ fn collect(l: &mut L, b: []u8, main: u32, exports: &Option<Set<String>>, fold: b
     }
 }
 
-// The relocations of section `s` as offset << 32 | index, sorted: by offset, then in their order.
 fn rel_index(l: &L, b: []u8, s: u32) Vector<u64> {
     let sc = l.secs[s as usize];
     let mut ix = Vector::<u64>::new();
@@ -1123,12 +1041,10 @@ fn rel_index(l: &L, b: []u8, s: u32) Vector<u64> {
     return ix;
 }
 
-// The first entry of relocation index `ix` (`rel_index`) at offset `off` or after.
 const fn first_at(ix: []u64, off: u64) usize {
     return lu::bsearch(0, ix.len(), |m: usize| ix[m] >> 32 < off);
 }
 
-// Walk each FDE record `(p, len, id)` in `.eh_frame` section `sc`.
 const fn eh_fdes<F: fn(usize, usize, usize)>(b: []u8, sc: ISec, f: F) {
     let mut p: usize = 0;
     let end = sc.size as usize;
@@ -1145,7 +1061,6 @@ const fn eh_fdes<F: fn(usize, usize, usize)>(b: []u8, sc: ISec, f: F) {
     }
 }
 
-// Mark live what the relocations of section `s` (index `ix`) at offsets `lo .. hi` refer to.
 fn reach_range(l: &L, b: []u8, s: u32, ix: []u64, gc: &mut lu::Gc, lo: u64, hi: u64) {
     let sc = l.secs[s as usize];
     let rs = l.secs[sc.rela as usize];
@@ -1159,12 +1074,9 @@ fn reach_range(l: &L, b: []u8, s: u32, ix: []u64, gc: &mut lu::Gc, lo: u64, hi: 
     }
 }
 
-// Whether relocation type `ty` is a call's or a jump's, which takes no address.
 const fn call_rel(l: &L, ty: u32) bool {
     return ast::pick(l.a64, ty == R_AARCH64_CALL26 || ty == R_AARCH64_JUMP26, ty == R_X86_64_PLT32);
 }
-
-// ---- identical code folding -----------------------------------------------------------------------------
 
 extend L as lu::FoldHost {
     fn fold_rels(self: &mut Self, b: []u8, s: u32, ci: &Vector<u32>, rs: &mut Vector<lu::FoldRel>) {
@@ -1216,7 +1128,6 @@ extend L as lu::FoldHost {
     }
 }
 
-// Fold each live code section into the first identical one (`lu::run_fold`), as LLD's `--icf=safe` does.
 fn fold_code(l: &mut L, b: []u8, ehs: &Vector<u32>, ix: &Vector<Vector<u64>>, taken: &Vector<u8>, jobs: u32) {
     let ns = l.secs.len();
     let mut cand = Vector::<bool>::new();
@@ -1270,7 +1181,6 @@ fn fold_code(l: &mut L, b: []u8, ehs: &Vector<u32>, ix: &Vector<Vector<u64>>, ta
     lu::run_fold(l, &mut all, b, ns, jobs);
 }
 
-// The input section that symbol `k` (through its global) is defined in, or NONE when undefined or absolute.
 const fn def_section(l: &L, k: u32) u32 {
     let mut d = k;
     let g = gof(l, k);
@@ -1287,7 +1197,6 @@ const fn def_section(l: &L, k: u32) u32 {
     return l.files[y.file as usize].sec0 + y.shndx;
 }
 
-// Mark live the section that defines symbol `k` (a global: its definition).
 fn reach_sym(l: &L, k: u32, gc: &mut lu::Gc) {
     let s = def_section(l, k);
     if s != lu::NONE {
@@ -1298,7 +1207,6 @@ fn reach_sym(l: &L, k: u32, gc: &mut lu::Gc) {
     }
 }
 
-// The section the first relocation at offset `off` of section `s` (index `ix`) refers to (NONE: none).
 const fn reloc_section(l: &L, b: []u8, s: u32, ix: []u64, off: u64) u32 {
     let k = first_at(ix, off);
     if k < ix.len() && ix[k] >> 32 == off {
@@ -1311,8 +1219,6 @@ const fn reloc_section(l: &L, b: []u8, s: u32, ix: []u64, off: u64) u32 {
     return lu::NONE;
 }
 
-// Each frame entry of `.eh_frame` section `e` whose function is live keeps what its relocations name and
-// its common entry's (the personality routine). Each record is read once per round.
 fn eh_reach(l: &L, b: []u8, e: u32, ix: []u64, gc: &mut lu::Gc) {
     let sc = l.secs[e as usize];
     eh_fdes(
@@ -1329,9 +1235,6 @@ fn eh_reach(l: &L, b: []u8, e: u32, ix: []u64, gc: &mut lu::Gc) {
     );
 }
 
-// The records of `.eh_frame` section `e` into `L.eh`: the frame entries of live functions, the common
-// entries they name and a terminator stay, packed from the section's start; the section's size becomes
-// theirs, and it stays out when no entry is left. A frame entry's common entry precedes it.
 fn eh_records(l: &mut L, b: []u8, e: u32, ix: []u64) {
     let sc = l.secs[e as usize];
     let first = l.eh.len() as u32;
@@ -1380,7 +1283,6 @@ fn eh_records(l: &mut L, b: []u8, e: u32, ix: []u64) {
     ms.live = any;
 }
 
-// The record of `L.eh[first .. last]` that holds offset `off` of its section (NONE: none).
 const fn eh_find(l: &L, first: u32, last: u32, off: u32) u32 {
     let i = lu::bsearch(first as usize, last as usize, |m: usize| l.eh[m].old <= off);
     if i == first as usize {
@@ -1390,7 +1292,6 @@ const fn eh_find(l: &L, first: u32, last: u32, off: u32) u32 {
     return ast::pick(off < r.old + r.len, (i - 1) as u32, lu::NONE);
 }
 
-// One relocation of a section: offset, type, symbol (file-relative), addend.
 struct Rel {
     pub(package) off: u64,
     pub(package) ty: u32,
@@ -1411,7 +1312,6 @@ const fn rel_at(b: []u8, rs: ISec, i: usize) Rel {
     };
 }
 
-// Mark the relocation at `off` of input section `s` consumed by a relaxed sequence.
 fn skip_rel(l: &mut L, s: u32, off: u64) {
     l.skip.push(s as u64 << 32 | off);
 }
@@ -1420,8 +1320,6 @@ const fn skipped(l: &L, s: u32, off: u64) bool {
     return l.skip.binary_search(&(s as u64 << 32 | off)).is_ok();
 }
 
-// The globals the kept relocations refer to; a relaxed thread-local sequence's call of `__tls_get_addr` is
-// no reference.
 fn mark_used(l: &mut L, b: []u8) {
     if !l.a64 {
         for s in 0..l.secs.len() {
@@ -1433,10 +1331,8 @@ fn mark_used(l: &mut L, b: []u8) {
             for i in 0..(rs.size / 24) as usize {
                 let r = rel_at(b, rs, i);
                 if r.ty == R_X86_64_TLSGD {
-                    // data16 lea x@tlsgd(%rip), %rdi; data16 data16 rex.W call __tls_get_addr@PLT (+8).
                     skip_rel(l, s as u32, r.off + 8);
                 } else if r.ty == X_TLSLD && !l.shared {
-                    // lea x@tlsld(%rip), %rdi; call __tls_get_addr@PLT (+5) or call *__tls_get_addr@GOTPCREL (+6).
                     let p = sc.off + r.off as usize + 4;
                     if p + 2 <= b.len() && (b[p] == 0xFF && b[p + 1] == 0x15 || b[p] == 0x67 && b[p + 1] == 0xE8) {
                         skip_rel(l, s as u32, r.off + 6);
@@ -1468,8 +1364,6 @@ fn mark_used(l: &mut L, b: []u8) {
     }
 }
 
-// What each kept relocation needs: a GOT slot, a stub, a dynamic relocation; relaxed thread-local
-// sequences drop their call of `__tls_get_addr`.
 fn scan(l: &mut L, b: []u8, lsm: u32) bool {
     for s in 0..l.secs.len() {
         let sc = l.secs[s];
@@ -1570,7 +1464,6 @@ fn scan(l: &mut L, b: []u8, lsm: u32) bool {
     if !l.shared {
         need_got(l, lsm);
     }
-    // The binding of each used import; its library is needed.
     for g in 0..l.st.gs.len() {
         let gy = l.st.gs[g];
         if gy.kind == lu::G_IMPORT && gy.used && gy.lib != lu::NONE {
@@ -1583,13 +1476,10 @@ fn scan(l: &mut L, b: []u8, lsm: u32) bool {
     return true;
 }
 
-// Whether arm64 relocation `ty` is a TLSDESC instruction always relaxed to NOP.
 const fn tls_desc_nop(l: &L, ty: u32) bool {
     return l.a64 && (ty == R_AARCH64_TLSDESC_ADD_LO12 || ty == R_AARCH64_TLSDESC_CALL);
 }
 
-// Whether relocation `ty` against global `g` uses an initial-exec TLS GOT slot (in a shared library
-// or for an external `G_IMPORT` TLS symbol in a PIE executable).
 const fn tls_uses_ie(l: &L, g: u32, ty: u32) bool {
     let ie = l.shared || g != lu::NONE && l.st.gs[g as usize].kind == lu::G_IMPORT;
     if !ie {
@@ -1598,7 +1488,6 @@ const fn tls_uses_ie(l: &L, g: u32, ty: u32) bool {
     return !l.a64 && ty == R_X86_64_TLSGD || l.a64 && (ty == R_AARCH64_TLSDESC_ADR_PAGE21 || ty == R_AARCH64_TLSDESC_LD64_LO12 || ty == A_TLSIE_ADR_GOTTPREL_PAGE21 || ty == A_TLSIE_LD64_GOTTPREL_LO12_NC);
 }
 
-// The key of thread-local symbol `k` (global `g`, or NONE for a local one).
 const fn tls_key(g: u32, k: u32) u64 {
     return ast::pick(g != lu::NONE, 1u64 << 63 | g as u64, k);
 }
@@ -1621,7 +1510,6 @@ fn tls_slot(l: &mut L, g: u32, k: u32, addend: i64) {
     l.tls_keys.push(TlsSlot { key: key, addend: addend });
 }
 
-// The address of the GOT slot that holds the thread pointer offset of thread-local symbol `k` + `addend`.
 fn tls_got_addr(l: &L, k: u32, addend: i64) u64 {
     let key = tls_key(gof(l, k), k);
     let mut slot: u32 = 0;
@@ -1638,7 +1526,6 @@ fn tls_got_addr(l: &L, k: u32, addend: i64) u64 {
     return l.osecs[l.o[O_GOT] as usize].addr + 8 * (l.got.len() + l.lgot.len() + slot as usize) as u64;
 }
 
-// The GOT slot of the target of relocation symbol `k` (global `g`, or NONE for a local one).
 fn slot_addr(l: &L, g: u32, k: u32) u64 {
     if g != lu::NONE {
         return got_addr(l, g);
@@ -1646,9 +1533,6 @@ fn slot_addr(l: &L, g: u32, k: u32) u64 {
     return l.osecs[l.o[O_GOT] as usize].addr + 8 * (l.got.len() as u64 + (*l.lgot_slot.get(&k).unwrap()) as u64);
 }
 
-// Whether x86-64 relocation `r` against global `g` (NONE: a local symbol) is a call through a GOT slot,
-// `call *x@GOTPCREL(%rip)` (`op` its two opcode bytes), of a function the output defines and no library
-// may replace: it becomes `addr32 call x` (the psABI's relaxation), which needs no slot.
 const fn call_relaxes(l: &L, g: u32, r: Rel, op: u16) bool {
     if l.a64 || r.ty != R_X86_64_GOTPCRELX || op != 0xFF15 || r.addend != -4 {
         return false;
@@ -1671,9 +1555,6 @@ fn need_got(l: &mut L, g: u32) {
     }
 }
 
-// ---- layout ---------------------------------------------------------------------------------------------
-
-// The output section named `name`, added when new.
 fn out_section(l: &mut L, name: str, ty: u32, flags: u64, rank: u32) u32 {
     let id = l.sn.intern(name);
     for i in 0..l.osecs.len() {
@@ -1685,10 +1566,6 @@ fn out_section(l: &mut L, name: str, ty: u32, flags: u64, rank: u32) u32 {
     return (l.osecs.len() - 1) as u32;
 }
 
-// An input section's output name and its rank: the order within the image, which groups the segments.
-// R: headers, dynamic linking tables, read-only data, unwind tables; RX: code; RW (relro): thread-local
-// templates, initializer arrays, read-only-after-relocation data, the dynamic section, the GOT; RW: data,
-// then zero-filled data; then the sections the image does not load.
 const fn out_name<'a>(l: &'a L, s: ISec, rank: &mut u32) str<'a> {
     let n = l.sn.spell(s.name);
     if !alloc(s) {
@@ -1735,7 +1612,6 @@ const fn out_name<'a>(l: &'a L, s: ISec, rank: &mut u32) str<'a> {
     return ast::pick(n.starts_with(".data"), ".data", n);
 }
 
-// The segment of rank `r`: 0 R, 1 RX, 2 RW relro, 3 RW, 4 not loaded.
 const fn seg_of(r: u32) u32 {
     if r < 300 {
         return 0;
@@ -1773,7 +1649,6 @@ fn layout(l: &mut L, o: &Opts, b: []u8) {
     if !l.shared {
         role(l, O_INTERP, ".interp", SHT_PROGBITS, SHF_ALLOC, 10);
     }
-    // After `.interp`, in the first page, where a reader of the file's head finds it.
     role(l, O_NOTE, ".note.gnu.build-id", SHT_NOTE, SHF_ALLOC, 10);
     set(l, O_NOTE, NOTE_SIZE, 4, 0);
     role(l, O_HASH, ".hash", SHT_HASH, SHF_ALLOC, 11);
@@ -1788,13 +1663,10 @@ fn layout(l: &mut L, o: &Opts, b: []u8) {
     }
     role(l, O_DYNAMIC, ".dynamic", SHT_DYNAMIC, SHF_ALLOC | SHF_WRITE, 440);
     role(l, O_GOT, ".got", SHT_PROGBITS, SHF_ALLOC | SHF_WRITE, 450);
-    // `_start` leads the code. On arm64 executables, align `.text` to a cache line so 56-byte
-    // `_start` never straddles a 64-byte line or 4096-byte page boundary (`keep_code` pads inputs).
     let text = l.o[O_TEXT] as usize;
     l.osecs.index_mut(text).size = ast::pick(l.shared, 0u64, start_size(l.a64));
     l.osecs.index_mut(text).align = ast::pick(l.a64 && !l.shared, lu::KEEP_LINE, 16u64);
     let mut has_eh = false;
-    // The last input's output section and its name: the next input of that name joins it.
     let mut prev = String::new();
     let mut prev_o = lu::NONE;
     l.seq = code_order(l, b);
@@ -1821,7 +1693,6 @@ fn layout(l: &mut L, o: &Opts, b: []u8) {
         ms.out = o;
         ms.at = at;
     }
-    // Tentative definitions: in `.bss`.
     for g in 0..l.st.gs.len() {
         let gy = l.st.gs[g];
         if gy.kind != lu::G_COMMON {
@@ -1838,9 +1709,7 @@ fn layout(l: &mut L, o: &Opts, b: []u8) {
         l.osecs.index_mut(l.o[O_EH] as usize).size += 4;
         set(l, O_EHHDR, 12 + 8 * l.nfde as u64, 4, 0);
     }
-    // The dynamic linking tables' sizes.
     dyn_tables(l, o);
-    // Sort by rank, then first appearance; remap the inputs and roles.
     let n = l.osecs.len();
     let mut keys = Vector::<u64>::with_capacity(n);
     for i in 0..n {
@@ -1854,8 +1723,6 @@ fn layout(l: &mut L, o: &Opts, b: []u8) {
         l.o[r] = lu::remap(l.o[r], &newix);
     }
     l.nph = nphdrs(l);
-    // Propagate the maximum TLS alignment onto the first TLS output section so `PT_TLS.p_vaddr`
-    // is aligned to `PT_TLS.p_align`.
     let mut max_tls_al: u64 = 0;
     let mut first_tls: usize = n;
     for i in 0..n {
@@ -1866,11 +1733,10 @@ fn layout(l: &mut L, o: &Opts, b: []u8) {
             max_tls_al = max_tls_al.max(l.osecs[i].align);
         }
     }
+    // Propagate max TLS alignment to the first TLS section so `PT_TLS.p_vaddr % PT_TLS.p_align == 0`.
     if first_tls != n && l.osecs[first_tls].align < max_tls_al {
         l.osecs.index_mut(first_tls).align = max_tls_al;
     }
-    // Addresses: the headers, then each segment from a new page in memory, its file offset congruent to
-    // its address.
     let hdr = 64 + 56 * l.nph as u64;
     let mut off = hdr;
     let mut va = hdr;
@@ -1908,7 +1774,6 @@ fn layout(l: &mut L, o: &Opts, b: []u8) {
         off += size;
         va += size;
     }
-    // The thread-local template: `.tdata` then `.tbss`.
     let mut first = true;
     for i in 0..n {
         let os = l.osecs[i];
@@ -1925,7 +1790,6 @@ fn layout(l: &mut L, o: &Opts, b: []u8) {
             l.tls_align = l.tls_align.max(os.align);
         }
     }
-    // A folded section lands where its copy does (`fold_code`).
     for s in 0..l.secs.len() {
         let d = l.secs[s].fold;
         if d != lu::NONE {
@@ -1937,7 +1801,6 @@ fn layout(l: &mut L, o: &Opts, b: []u8) {
     }
 }
 
-// Numeric priority suffix of `.init_array.<N>`, `.fini_array.<N>`, or `.preinit_array.<N>` (65536 when absent).
 const fn array_prio(name: str, base: str) u64 {
     if name.len() > base.len() + 1 && name.starts_with(base) && name.byte_at(base.len()) == b'.' {
         if let Some(v) = lu::parse_dec(name.slice(base.len() + 1, name.len())) {
@@ -1947,8 +1810,6 @@ const fn array_prio(name: str, base: str) u64 {
     return 65536;
 }
 
-// Stably sort `.init_array.<priority>`, `.fini_array.<priority>`, and `.preinit_array.<priority>`
-// input sections in `l.seq` by ascending numeric priority before laying them out.
 fn sort_init_fini(l: &mut L) {
     let bases: [str; 3] = [".init_array", ".fini_array", ".preinit_array"];
     let tys: [u32; 3] = [SHT_INIT_ARRAY, SHT_FINI_ARRAY, SHT_PREINIT_ARRAY];
@@ -1976,7 +1837,6 @@ fn sort_init_fini(l: &mut L) {
     }
 }
 
-// Follow identical-code-folding redirects (`fold_code`) to the canonical surviving input section.
 const fn canon_sec(l: &L, mut sec: u32) u32 {
     for _ in 0..4u32 {
         if sec == lu::NONE || l.secs[sec as usize].fold == lu::NONE {
@@ -1987,11 +1847,6 @@ const fn canon_sec(l: &L, mut sec: u32) u32 {
     return sec;
 }
 
-// The order the layout places the input sections in (`L.seq`): their input order, but the code that goes
-// to `.text` in the order of the calls between the functions (`lu::CallBuckets`, from `ob::CALLS_ELF`
-// records or static call-relocation fallback for objects without `ob::CALLS_ELF`): `.text.hot`, `.text`,
-// and `.text.unlikely` ordered independently so Ext-TSP distances inside hot or warm code are never
-// distorted by cold sections. Resolves ICF-folded endpoints to their canonical surviving section.
 fn code_order(l: &L, b: []u8) Vector<u32> {
     let ns = l.secs.len();
     let mut text = Vector::<bool>::with_capacity(ns);
@@ -2058,8 +1913,6 @@ fn code_order(l: &L, b: []u8) Vector<u32> {
             );
         }
     }
-    // Fallback for objects without `ob::CALLS_ELF` (e.g. C runtime/stdlib or -O0 objects): derive unit-weight
-    // edges from direct call relocations (`call_rel`), following ICF folds.
     for s in 0..ns {
         if !text[s] {
             continue;
@@ -2083,8 +1936,6 @@ fn code_order(l: &L, b: []u8) Vector<u32> {
     return cb.seq(&text);
 }
 
-// The class of a section of code by its name: 0 `.text.hot`, 2 `.text.unlikely` (each with `.` and a
-// function's name or alone), 1 another.
 const fn text_class(n: str) u32 {
     if n == ".text.hot" || n.starts_with(".text.hot.") {
         return 0;
@@ -2092,7 +1943,6 @@ const fn text_class(n: str) u32 {
     return ast::pick(n == ".text.unlikely" || n.starts_with(".text.unlikely."), 2u32, 1u32);
 }
 
-// Place arm64 code sections of output section `q` off page/line boundaries (`lu::keep_pad_step`).
 fn keep_code(l: &mut L, b: []u8, q: u32, addr: u64) u64 {
     let os = l.osecs[q as usize];
     let mut size = os.size;
@@ -2114,13 +1964,11 @@ fn keep_code(l: &mut L, b: []u8, q: u32, addr: u64) u64 {
     return size;
 }
 
-// The output section of role `r`, added when new.
 fn role(l: &mut L, r: usize, name: str, ty: u32, flags: u64, rank: u32) {
     let o = out_section(l, name, ty, flags, rank);
     l.o[r] = o;
 }
 
-// Whether the image has thread-locals.
 const fn has_tls(l: &L) bool {
     for i in 0..l.osecs.len() {
         if (l.osecs[i].flags & SHF_TLS) != 0 {
@@ -2130,7 +1978,6 @@ const fn has_tls(l: &L) bool {
     return false;
 }
 
-// Whether loadable segment `seg` has a section.
 const fn seg_used(l: &L, seg: u32) bool {
     for i in 0..l.osecs.len() {
         if seg_of(l.osecs[i].rank) == seg {
@@ -2140,8 +1987,6 @@ const fn seg_used(l: &L, seg: u32) bool {
     return seg == 0;
 }
 
-// The number of program headers: PHDR, INTERP, NOTE, a LOAD per used segment, DYNAMIC, GNU_STACK,
-// GNU_RELRO, and TLS and GNU_EH_FRAME when the image has thread-locals and frames.
 const fn nphdrs(l: &L) u32 {
     let mut n: u32 = 5 + (!l.shared) as u32 + has_tls(l) as u32 + (l.o[O_EHHDR] != lu::NONE) as u32;
     for seg in 0..4u32 {
@@ -2150,7 +1995,6 @@ const fn nphdrs(l: &L) u32 {
     return n;
 }
 
-// The end of the file's loaded bytes.
 const fn file_end(l: &L) u64 {
     let mut e: u64 = 0;
     for i in 0..l.osecs.len() {
@@ -2162,8 +2006,6 @@ const fn file_end(l: &L) u64 {
     return e;
 }
 
-// The dynamic linking tables: the symbols (the imports, in binding order), their names and versions, the
-// hash table, the needed versions, the relocations and the dynamic section.
 fn dyn_tables(l: &mut L, o: &Opts) {
     let mut strsz: u64 = 1 + o.soname.len() as u64 + 1;
     for g in 0..l.st.gs.len() {
@@ -2202,7 +2044,6 @@ fn dyn_tables(l: &mut L, o: &Opts) {
     set(l, O_DYNSTR, strsz, 1, 0);
     set(l, O_HASH, 8 + 4 * nbucket(nsym) + 4 * nsym, 8, 4);
     set(l, O_VERSYM, 2 * nsym, 2, 2);
-    // The libraries with a needed version each get a Verneed record; each version a Vernaux.
     let mut nvlib: u64 = 0;
     for i in 0..l.libs.len() {
         let mut any = false;
@@ -2214,8 +2055,6 @@ fn dyn_tables(l: &mut L, o: &Opts) {
         }
     }
     set(l, O_VERNEED, 16 * nvlib + 16 * nver, 8, 0);
-    // A dynamic relocation per pointer in writable data and per resolved GOT slot (unresolved weak
-    // undefined symbols stay zero with no dynamic relocation).
     let mut ngot_rel: u64 = 0;
     for i in 0..l.got.len() {
         if l.st.gs[l.got[i] as usize].kind != lu::G_UNDEF {
@@ -2238,12 +2077,10 @@ fn dyn_tables(l: &mut L, o: &Opts) {
     }
 }
 
-// The program interpreter, glibc's dynamic linker.
 const fn interp(l: &L) str<'static> {
     return ast::pick(l.a64, "/lib/ld-linux-aarch64.so.1", "/lib64/ld-linux-x86-64.so.2");
 }
 
-// Whether a shared library exports global `g`: an object defines it, visible by default.
 const fn exported(l: &L, g: u32) bool {
     let gy = l.st.gs[g as usize];
     if gy.kind == lu::G_COMMON {
@@ -2263,7 +2100,6 @@ const fn nbucket(nsym: u64) u64 {
     return (nsym / 2).max(1);
 }
 
-// The frame description entries of the inputs' `.eh_frame` sections.
 const fn count_fdes(l: &L, b: []u8) u32 {
     let mut n: u32 = 0;
     for s in 0..l.secs.len() {
@@ -2288,8 +2124,6 @@ const fn count_fdes(l: &L, b: []u8) u32 {
     }
     return n;
 }
-
-// ---- addresses ------------------------------------------------------------------------------------------
 
 const fn sym_addr(l: &L, k: u32) u64 {
     let y = l.syms[k as usize];
@@ -2320,7 +2154,6 @@ const fn g_addr(l: &L, g: u32) u64 {
     return 0;
 }
 
-// The address of a relocation's target symbol `k` (a library's function: its stub).
 const fn target(l: &L, k: u32) u64 {
     let g = gof(l, k);
     if g == lu::NONE {
@@ -2333,8 +2166,8 @@ const fn got_addr(l: &L, g: u32) u64 {
     return l.osecs[l.o[O_GOT] as usize].addr + 8 * l.st.gs[g as usize].got as u64;
 }
 
-// The thread pointer offset of thread-local address `a`, honoring ELF TLS `p_vaddr % p_align`
-// congruence (Variant I on arm64 after the 16-byte TCB, Variant II on x86-64 below TP).
+// Compute thread-pointer offset honoring ELF TLS `p_vaddr % p_align` congruence (Variant I on
+// arm64 after the 16-byte TCB; Variant II on x86-64 below TP).
 const fn tpoff(l: &L, a: u64) i64 {
     let al = l.tls_align.max(1);
     if l.a64 {
@@ -2345,10 +2178,6 @@ const fn tpoff(l: &L, a: u64) i64 {
     return (a - l.tls_start) as i64 - (l.tls_size + mis) as i64;
 }
 
-// ---- section bytes and relocations ----------------------------------------------------------------------
-
-// x86-64 code sections: `int3` between the inputs, so that the processor decodes no memory access past a
-// `ret` (arm64's 0 words are `udf`).
 const fn fill_code(l: &L, img: &mut Vector<u8>) {
     if !l.a64 {
         for k in 0..l.osecs.len() {
@@ -2369,9 +2198,6 @@ const fn reloc_weight(l: &L, s: usize) u64 {
     };
 }
 
-// Copy each input section into the image and apply its relocations: the sections by chunks on worker
-// threads unless `jobs` is 1 (each writes its own bytes), then the dynamic relocations they add in section
-// order. The first error in section order fails the link.
 fn apply(l: &mut L, b: []u8, img: &mut Vector<u8>, jobs: u32) bool {
     fill_code(l, img);
     let mut drels = Vector::<DRel>::new();
@@ -2384,8 +2210,6 @@ fn apply(l: &mut L, b: []u8, img: &mut Vector<u8>, jobs: u32) bool {
     return ok;
 }
 
-// Input section `s` into image `img`, its relocations applied: the dynamic relocations it adds into
-// `drels`, in order. False, with the reason in `err`, when a relocation cannot be applied.
 fn relocate(l: &L, b: []u8, img: lu::Img, s: usize, drels: &mut Vector<DRel>, err: &mut String) bool {
     let sc = l.secs[s];
     if sc.out == lu::NONE || sc.fold != lu::NONE || seg_of(l.osecs[sc.out as usize].rank) == 4 {
@@ -2437,7 +2261,6 @@ fn relocate(l: &L, b: []u8, img: lu::Img, s: usize, drels: &mut Vector<DRel>, er
     return true;
 }
 
-// Apply relocation `r` (of symbol `k` of file `f`) at image address `pa`, file offset `p`.
 fn reloc(
     l: &L,
     img: lu::Img,
@@ -2697,7 +2520,6 @@ fn reloc(
     return false;
 }
 
-// Dynamic relocation `(at, ty, sym, addend)` into `d`.
 fn drel(d: &mut Vector<DRel>, at: u64, ty: u32, sym: u32, addend: i64) {
     d.push(DRel { at: at, ty: ty, sym: sym, addend: addend });
 }
@@ -2735,9 +2557,6 @@ const fn apply_debug(l: &L, b: []u8, img: &mut Vector<u8>) {
     }
 }
 
-// Whether symbol `k` (a global: its definition) lies in a loaded section garbage collection dropped, or
-// identical code folding did and the reference is no line table's (`line`): as LLD's, a folded function's
-// debug information describes no code, while its lines stay on its copy, for breakpoints.
 const fn dropped_target(l: &L, k: u32, line: bool) bool {
     let y = l.syms[k as usize];
     if y.shndx != SHN_UNDEF && y.shndx < SHN_SPECIAL {
@@ -2754,8 +2573,6 @@ const fn dropped_target(l: &L, k: u32, line: bool) bool {
     return alloc(s) && !s.live && (s.fold == lu::NONE || !line);
 }
 
-// Copy the kept records of packed `.eh_frame` section `sc` to `img` at `at`, each frame entry's pointer to
-// its common entry recomputed.
 fn copy_eh(l: &L, b: []u8, sc: ISec, img: lu::Img, at: usize) {
     for j in sc.eh..sc.eh + sc.neh {
         let r = l.eh[j as usize];
@@ -2772,16 +2589,10 @@ fn copy_eh(l: &L, b: []u8, sc: ISec, img: lu::Img, at: usize) {
     }
 }
 
-// ---- the entry ------------------------------------------------------------------------------------------
-
 const fn start_size(a64: bool) u64 {
     return ast::pick(a64, 56, 48);
 }
 
-// `_start`: the stack's argc and argv, the dynamic linker's finalizer, then
-// `__libc_start_main(main, argc, argv, 0, 0, rtld_fini, stack_end)`, which does not return.
-// x86-64: xor %ebp,%ebp; mov %rdx,%r9; pop %rsi; mov %rsp,%rdx; and $-16,%rsp; push %rax; push %rsp;
-// xor %r8d,%r8d; xor %ecx,%ecx; lea main(%rip),%rdi; call *slot(%rip); hlt.
 const START_X64: []u8 = [
     0x31,
     0xED,
@@ -2831,20 +2642,20 @@ const fn write_start(l: &mut L, main: u32, lsm: u32, img: &mut Vector<u8>) {
             img,
             p,
             [
-                0xD280001D, // mov x29, #0
-                0xD280001E, // mov x30, #0
-                0xAA0003E5, // mov x5, x0
-                0xF94003E1, // ldr x1, [sp]
-                0x910023E2, // add x2, sp, #8
-                0x910003E6, // mov x6, sp
+                0xD280001D,
+                0xD280001E,
+                0xAA0003E5,
+                0xF94003E1,
+                0x910023E2,
+                0x910003E6,
                 lu::a64_adrp(0x90000000, lu::a64_page_delta(ma, a + 24)),
                 lu::a64_lo12(0x91000000, ma, 0),
-                0xD2800003, // mov x3, #0
-                0xD2800004, // mov x4, #0
+                0xD2800003,
+                0xD2800004,
                 lu::a64_adrp(0x90000010, lu::a64_page_delta(slot, a + 40)),
                 lu::a64_lo12(0xF9400210, slot, 3),
-                0xD63F0200, // blr x16
-                0xD4200000, // brk #0
+                0xD63F0200,
+                0xD4200000,
             ],
         );
         return;
@@ -2854,10 +2665,7 @@ const fn write_start(l: &mut L, main: u32, lsm: u32, img: &mut Vector<u8>) {
     lu::p32(img, p + 29, slot.wrapping_sub(a + 33) as u32);
 }
 
-// ---- synthetic sections ---------------------------------------------------------------------------------
-
 fn write_synthetic(l: &mut L, _b: []u8, img: &mut Vector<u8>) {
-    // The stubs: jmp *slot(%rip); arm64: adrp x16, slot; ldr x17, [x16, :lo12:slot]; br x17.
     if l.plt.len() != 0 {
         let os = l.osecs[l.o[O_PLT] as usize];
         for i in 0..l.plt.len() {
@@ -2925,14 +2733,11 @@ fn write_synthetic(l: &mut L, _b: []u8, img: &mut Vector<u8>) {
     }
 }
 
-// `.eh_frame_hdr`: the frames' address, their count and the table of (start, entry) sorted by start,
-// both relative to the header.
 fn write_eh_hdr(l: &L, img: &mut Vector<u8>) {
     let eh = l.osecs[l.o[O_EH] as usize];
     let hh = l.osecs[l.o[O_EHHDR] as usize];
     let mut ent = Vector::<u64>::with_capacity(l.nfde as usize);
     let mut fdes = Vector::<u64>::with_capacity(l.nfde as usize);
-    // Walk the merged frames as relocated: each CIE's pointer encoding, each FDE's start.
     let base = eh.off as usize;
     let end = base + eh.size as usize - 4;
     let mut p = base;
@@ -2977,13 +2782,13 @@ fn write_eh_hdr(l: &L, img: &mut Vector<u8>) {
     }
 }
 
-// The FDE pointer encoding of the CIE at `p` ('R' in its augmentation; absolute otherwise).
 const fn cie_fde_enc(b: []u8, p: usize) u8 {
     let mut q = p + 9;
     let aug = q;
     while b[q] != 0 {
         q += 1;
     }
+    // Safety: CIE augmentation strings in `.eh_frame` are NUL-terminated ASCII starting at `aug <= q`.
     let augs = unsafe str::from_raw(b.as_ptr() + aug, q - aug);
     q += 1;
     let _ = lu::read_uleb(b, &mut q);
@@ -3016,9 +2821,6 @@ const fn ptr_size(e: u8) usize {
     return ast::pick(f == 0x03 || f == 0x0B, 4, 8);
 }
 
-// ---- the dynamic tables, the headers, the symbol table --------------------------------------------------
-
-// The SysV ELF hash of `s`.
 const fn elf_hash(s: str) u32 {
     let mut h: u32 = 0;
     for i in 0..s.len() {
@@ -3043,10 +2845,8 @@ fn finish(l: &mut L, o: &Opts, b: []u8, img: &mut Vector<u8>) {
     if !l.shared {
         lu::put_str_at(img, l.osecs[l.o[O_INTERP] as usize].off as usize, interp(l));
     }
-    // The build-id note's header; `build_id` fills its descriptor once the image is complete.
     let on = l.osecs[l.o[O_NOTE] as usize].off as usize;
-    lu::p32s(img, on, [4, BUILD_ID_SIZE as u32, NT_GNU_BUILD_ID, 0x00554E47]); // "GNU\0"
-    // .dynstr and .dynsym.
+    lu::p32s(img, on, [4, BUILD_ID_SIZE as u32, NT_GNU_BUILD_ID, 0x00554E47]);
     let mut ds = Vector::<u8>::new();
     ds.push(0);
     let soname = put_opt_str(&mut ds, l.shared, &o.soname);
@@ -3108,7 +2908,6 @@ fn finish(l: &mut L, o: &Opts, b: []u8, img: &mut Vector<u8>) {
             },
         );
     }
-    // .hash
     let nsym = l.dyns.len() as u64 + 1;
     let nb = nbucket(nsym);
     let oh = l.osecs[l.o[O_HASH] as usize];
@@ -3121,7 +2920,6 @@ fn finish(l: &mut L, o: &Opts, b: []u8, img: &mut Vector<u8>) {
         lu::p32(img, h + 8 + 4 * nb as usize + 4 * si as usize, head);
         lu::p32(img, h + 8 + 4 * bk, si);
     }
-    // .gnu.version_r: per library with needed versions, its Verneed then the Vernaux records.
     let ovn = l.osecs[l.o[O_VERNEED] as usize];
     let mut q = ovn.off as usize;
     let mut nvlib: u32 = 0;
@@ -3161,7 +2959,6 @@ fn finish(l: &mut L, o: &Opts, b: []u8, img: &mut Vector<u8>) {
             q += 16;
         }
     }
-    // .rela.dyn: the relative relocations first (DT_RELACOUNT), each group by address.
     let mut keyed = Vector::<u64>::with_capacity(l.drels.len());
     let mut nrel: u64 = 0;
     for i in 0..l.drels.len() {
@@ -3180,7 +2977,6 @@ fn finish(l: &mut L, o: &Opts, b: []u8, img: &mut Vector<u8>) {
         lu::p64s(img, ora.off as usize + 24 * i, [dr.at, dr.sym as u64 << 32 | dr.ty as u64, dr.addend as u64]);
     }
     let rela_size = 24 * keyed.len() as u64;
-    // .dynamic
     let od = l.osecs[l.o[O_DYNAMIC] as usize];
     let mut dv = Vector::<u64>::new();
     for i in 0..l.libs.len() {
@@ -3214,7 +3010,6 @@ fn finish(l: &mut L, o: &Opts, b: []u8, img: &mut Vector<u8>) {
     for i in 0..dv.len() {
         lu::p64(img, od.off as usize + 8 * i, dv[i]);
     }
-    // The sections the image does not load: debug information, then the symbol and string tables.
     let mut shstr = Vector::<u8>::new();
     shstr.push(0);
     let mut sh_name = Vector::<u32>::new();
@@ -3241,7 +3036,6 @@ fn finish(l: &mut L, o: &Opts, b: []u8, img: &mut Vector<u8>) {
         }
         apply_debug(l, b, img);
     }
-    // .symtab: the locals (the files', then `_start`), then the globals.
     let mut st = Vector::<u8>::new();
     st.push(0);
     let mut syms = Vector::<u8>::new();
@@ -3309,7 +3103,6 @@ fn finish(l: &mut L, o: &Opts, b: []u8, img: &mut Vector<u8>) {
     let shstr_off = img.len() as u64;
     img.extend_from_slice(&shstr);
     lu::pad_align(img, 8);
-    // The section headers: null, the output sections, .symtab, .strtab, .shstrtab.
     let shoff = img.len() as u64;
     let nsh = l.osecs.len() + 4;
     img.resize_default(img.len() + 64);
@@ -3381,7 +3174,6 @@ fn put_shdr(
     lu::w64s(o, [align, entsize]);
 }
 
-// The ELF header and the program headers.
 fn write_headers(l: &L, img: &mut Vector<u8>, shoff: u64, nsh: u32) {
     let mut h = Vector::<u8>::new();
     lu::w64s(&mut h, [0x00010102464C457F, 0]);
@@ -3466,10 +3258,6 @@ fn phdr(h: &mut Vector<u8>, ty: u32, flags: u32, off: u64, addr: u64, filesz: u6
     lu::w64s(h, [off, addr, addr, filesz, memsz, align]);
 }
 
-// ---- ELF segment congruence and relocation bit-patching proofs ----
-
-// `congruent(off, va, page)`: yields the smallest file offset `>= off` congruent to `va` modulo `page`
-// (`PT_LOAD` requirement `p_offset % p_align == p_vaddr % p_align`).
 lemma elf_congruent_holds(off: u64, va: u64, page: u64)
     requires page >= 1 && page <= 0x1000000 && off <= 0xFFFFFFFFFFFFFFFF - page
     ensures congruent(off, va, page) >= off && congruent(off, va, page) < off + page
@@ -3487,31 +3275,23 @@ lemma elf_congruent_holds(off: u64, va: u64, page: u64)
     }
 }
 
-// `R_X86_64_PC32` / `R_X86_64_PLT32`: when `lu::fits(sa - pa, 32)`, sign-extending the 32-bit patched
-// displacement and adding to `pa` recovers `sa`.
 lemma elf_x64_pc32_holds(sa: u64, pa: u64)
     requires lu::fits(sa.wrapping_sub(pa) as i64, 32)
     ensures pa.wrapping_add(((((sa.wrapping_sub(pa) as i64) as u32) as i32) as i64) as u64) == sa
 {}
 
-// `A_CONDBR19` / `A_LD_PREL_LO19`: preserves opcode/rt/cond (`0xFF00001F`), and when `fits(d, 21)` and
-// 4-byte aligned, sign-extending [23:5] * 4 recovers `d`.
 lemma elf_a64_condbr19_holds(insn: u32, d: i64)
     requires lu::fits(d, 21) && (d & 3) == 0
     ensures ((insn & 0xFF00001F | ((d >> 2) as u32 & 0x7FFFF) << 5) & 0xFF00001F) == (insn & 0xFF00001F)
     ensures ((insn & 0xFF00001F | ((d >> 2) as u32 & 0x7FFFF) << 5) >> 5 & 0x7FFFF) as i64 << 45 >> 45 << 2 == d
 {}
 
-// `A_TSTBR14`: preserves opcode/bit/rt (`0xFFF8001F`), and when `fits(d, 16)` and 4-byte aligned,
-// sign-extending [18:5] * 4 recovers `d`.
 lemma elf_a64_tstbr14_holds(insn: u32, d: i64)
     requires lu::fits(d, 16) && (d & 3) == 0
     ensures ((insn & 0xFFF8001F | ((d >> 2) as u32 & 0x3FFF) << 5) & 0xFFF8001F) == (insn & 0xFFF8001F)
     ensures ((insn & 0xFFF8001F | ((d >> 2) as u32 & 0x3FFF) << 5) >> 5 & 0x3FFF) as i64 << 50 >> 50 << 2 == d
 {}
 
-// AArch64 TLS local-exec MOVZ+MOVK (`< 2^32`) and ADD HI12+LO12 (`< 2^24`) pairs reconstruct `tp` cleanly
-// without clobbering opcode or register bits.
 lemma elf_a64_tls_le_holds(insn: u32, rd: u32, tp: u64)
     requires rd < 32
     ensures tp >= 1u64 << 32 || (((0xD2A00000u32 | rd | (tp >> 16 & 0xFFFF) as u32 << 5) >> 5 & 0xFFFF) as u64 << 16 | ((0xF2800000u32 | rd | (tp & 0xFFFF) as u32 << 5) >> 5 & 0xFFFF) as u64) == tp

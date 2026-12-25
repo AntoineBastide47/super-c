@@ -1,7 +1,7 @@
-// High-throughput completion I/O: asynchronous files (`AsyncFile`), pipelined multi-operation batches
-// (`IoBatch`), and dedicated submission/completion rings (`IoRing`) with fixed buffers, fixed files,
-// kernel-managed provided buffer rings (`BufRing`/`RecvBuf`), and multishot accept/recv.
-// Import with `import std::parallel::ring as ring;`.
+// Completion-based I/O primitives: asynchronous files (`AsyncFile`), pipelined multi-operation
+// batches (`IoBatch`), and dedicated rings (`IoRing`) with fixed buffers, fixed files, provided
+// buffer rings (`BufRing`/`RecvBuf`), and multishot accept/recv. Falls back transparently when
+// `io_uring` is unavailable.
 
 import std::parallel::io as io;
 import std::parallel::proactor as proactor;
@@ -22,11 +22,6 @@ import sc_uring;
 
 @platform(windows)
 import sc_iocp;
-
-// ==========================================================================================================
-// Async File I/O (`AsyncFile`), Pipelined Batches (`IoBatch`), and Zero-Copy Rings (`IoRing`, `BufRing`,
-// `RecvBuf`, `MultishotAccept`, `MultishotRecv`)
-// ==========================================================================================================
 
 @platform(!windows)
 extern "C" "unistd.h" {
@@ -49,19 +44,24 @@ extern "C" "sys/socket.h" {
 @platform(!windows)
 const SEEK_END: i32 = 2;
 
-/// An asynchronous file handle: uses `io_uring` on Linux, overlapped IOCP (`FILE_FLAG_OVERLAPPED`)
-/// on Windows, and the blocking pool on macOS/iOS/Android/epoll so scheduler workers never block on
-/// disk I/O.
+/// Asynchronous file handle backed by `io_uring` on Linux or blocking-pool fallbacks elsewhere.
+///
+/// Ownership: Closes the underlying descriptor when dropped.
 @platform(!windows)
 @no_const
 pub struct AsyncFile {
+    /// Underlying POSIX file descriptor (`-1` after close).
     pub fd: i32,
     pos: u64,
 }
 
+/// Asynchronous file handle backed by IOCP overlapped handles on Windows.
+///
+/// Ownership: Closes the underlying Win32 handle when dropped.
 @platform(windows)
 @no_const
 pub struct AsyncFile {
+    /// Underlying Win32 overlapped `HANDLE` (`null` after close).
     pub handle: *mut void,
     pos: u64,
 }
@@ -143,34 +143,42 @@ fn async_open_impl(path: str, read: bool, write: bool, create: bool, truncate: b
 }
 
 extend AsyncFile {
-    /// Open an existing file for asynchronous reading.
+    /// Opens an existing file at `path` for asynchronous reading.
+    ///
+    /// Errors: Returns [`IoError`] if the path cannot be opened.
     pub fn open_read(path: str) Result<AsyncFile, IoError> {
         return async_open_impl(path, true, false, false, false);
     }
 
-    /// Open or create a file for asynchronous writing (truncating existing contents).
+    /// Creates or truncates a file at `path` for asynchronous writing.
+    ///
+    /// Errors: Returns [`IoError`] if the file cannot be created or truncated.
     pub fn create(path: str) Result<AsyncFile, IoError> {
         return async_open_impl(path, true, true, true, true);
     }
 
-    /// Open or create a file for asynchronous read/write without truncating.
+    /// Opens or creates a file at `path` for asynchronous read/write without truncating.
+    ///
+    /// Errors: Returns [`IoError`] if the file cannot be opened or created.
     pub fn open_rw(path: str) Result<AsyncFile, IoError> {
         return async_open_impl(path, true, true, true, false);
     }
 
-    /// Underlying POSIX file descriptor (`-1` on Windows).
+    /// Returns the underlying POSIX file descriptor, or `-1` after close.
     @platform(!windows)
     pub fn raw_fd(self: &AsyncFile) i32 {
         return self.fd;
     }
 
-    /// Underlying POSIX file descriptor (`-1` on Windows).
+    /// Returns `-1` on Windows (use `self.handle` for the native handle).
     @platform(windows)
     pub fn raw_fd(self: &AsyncFile) i32 {
         return -1;
     }
 
-    /// Positional asynchronous read at `offset` into `buf`.
+    /// Reads bytes starting at `offset` into `buf` without modifying the sequential cursor.
+    ///
+    /// Errors: Returns [`IoError`] on OS or cancellation failure.
     @platform(linux)
     pub fn read_at(self: &AsyncFile, offset: u64, buf: []mut u8) Result<usize, IoError> {
         if self.fd < 0 {
@@ -217,7 +225,9 @@ extend AsyncFile {
         return Ok(n as usize);
     }
 
-    /// Positional asynchronous read at `offset` into `buf`.
+    /// Reads bytes starting at `offset` into `buf` without modifying the sequential cursor.
+    ///
+    /// Errors: Returns [`IoError`] on OS failure.
     @platform(macos | ios | android | wasm)
     pub fn read_at(self: &AsyncFile, offset: u64, buf: []mut u8) Result<usize, IoError> {
         if self.fd < 0 {
@@ -229,7 +239,9 @@ extend AsyncFile {
         return self.read_at_posix(offset, buf);
     }
 
-    /// Positional asynchronous read at `offset` into `buf`.
+    /// Reads bytes starting at `offset` into `buf` without modifying the sequential cursor.
+    ///
+    /// Errors: Returns [`IoError`] on OS or IOCP failure.
     @platform(windows)
     pub fn read_at(self: &AsyncFile, offset: u64, buf: []mut u8) Result<usize, IoError> {
         if self.handle == null || self.handle == sc_iocp::invalid_handle() {
@@ -245,7 +257,6 @@ extend AsyncFile {
             }
             return Ok(n as usize);
         }
-        // Plain-thread synchronous overlapped fallback (suppresses IOCP posting via hEvent | 1).
         let len32 = if buf.len() > 0x7FFFFFFFusize {
             0x7FFFFFFFu32
         } else {
@@ -258,7 +269,9 @@ extend AsyncFile {
         return Ok(got as usize);
     }
 
-    /// Positional asynchronous write at `offset` from `buf`.
+    /// Writes bytes from `buf` starting at `offset` without modifying the sequential cursor.
+    ///
+    /// Errors: Returns [`IoError`] on OS or cancellation failure.
     @platform(linux)
     pub fn write_at(self: &AsyncFile, offset: u64, buf: []u8) Result<usize, IoError> {
         if self.fd < 0 {
@@ -305,7 +318,9 @@ extend AsyncFile {
         return Ok(n as usize);
     }
 
-    /// Positional asynchronous write at `offset` from `buf`.
+    /// Writes bytes from `buf` starting at `offset` without modifying the sequential cursor.
+    ///
+    /// Errors: Returns [`IoError`] on OS failure.
     @platform(macos | ios | android | wasm)
     pub fn write_at(self: &AsyncFile, offset: u64, buf: []u8) Result<usize, IoError> {
         if self.fd < 0 {
@@ -317,7 +332,9 @@ extend AsyncFile {
         return self.write_at_posix(offset, buf);
     }
 
-    /// Positional asynchronous write at `offset` from `buf`.
+    /// Writes bytes from `buf` starting at `offset` without modifying the sequential cursor.
+    ///
+    /// Errors: Returns [`IoError`] on OS or IOCP failure.
     @platform(windows)
     pub fn write_at(self: &AsyncFile, offset: u64, buf: []u8) Result<usize, IoError> {
         if self.handle == null || self.handle == sc_iocp::invalid_handle() {
@@ -345,21 +362,27 @@ extend AsyncFile {
         return Ok(got as usize);
     }
 
-    /// Sequential asynchronous read advancing the internal cursor.
+    /// Reads bytes sequentially into `buf` and advances the internal cursor.
+    ///
+    /// Errors: Returns [`IoError`] on OS failure.
     pub fn read(self: &mut AsyncFile, buf: []mut u8) Result<usize, IoError> {
         let n = self.read_at(self.pos, buf)?;
         self.pos = self.pos + n as u64;
         return Ok(n);
     }
 
-    /// Sequential asynchronous write advancing the internal cursor.
+    /// Writes bytes sequentially from `buf` and advances the internal cursor.
+    ///
+    /// Errors: Returns [`IoError`] on OS failure.
     pub fn write(self: &mut AsyncFile, buf: []u8) Result<usize, IoError> {
         let n = self.write_at(self.pos, buf)?;
         self.pos = self.pos + n as u64;
         return Ok(n);
     }
 
-    /// Write all bytes of `buf` starting at `offset`.
+    /// Writes every byte of `buf` starting at `offset`, looping over short writes.
+    ///
+    /// Errors: Returns [`IoError`] on OS failure or a zero-byte write.
     pub fn write_all_at(self: &AsyncFile, offset: u64, buf: []u8) Result<Unit, IoError> {
         let mut at: usize = 0;
         while at < buf.len() {
@@ -397,7 +420,9 @@ extend AsyncFile {
         return Ok(Unit {});
     }
 
-    /// Flush file data and metadata to storage asynchronously.
+    /// Flushes file data and metadata to storage asynchronously.
+    ///
+    /// Errors: Returns [`IoError`] if the sync fails.
     @platform(linux)
     pub fn fsync(self: &AsyncFile) Result<Unit, IoError> {
         if self.fd < 0 {
@@ -412,7 +437,9 @@ extend AsyncFile {
         return self.fsync_posix();
     }
 
-    /// Flush file data to storage asynchronously (`IORING_FSYNC_DATASYNC` on Linux).
+    /// Flushes file data (excluding non-essential metadata) to storage asynchronously.
+    ///
+    /// Errors: Returns [`IoError`] if the sync fails.
     @platform(linux)
     pub fn fdatasync(self: &AsyncFile) Result<Unit, IoError> {
         if self.fd < 0 {
@@ -446,6 +473,9 @@ extend AsyncFile {
         return Ok(Unit {});
     }
 
+    /// Flushes file data and metadata to storage.
+    ///
+    /// Errors: Returns [`IoError`] if the sync fails.
     @platform(macos | ios | android | wasm)
     pub fn fsync(self: &AsyncFile) Result<Unit, IoError> {
         if self.fd < 0 {
@@ -454,11 +484,17 @@ extend AsyncFile {
         return self.fsync_posix();
     }
 
+    /// Flushes file data to storage.
+    ///
+    /// Errors: Returns [`IoError`] if the sync fails.
     @platform(macos | ios | android | wasm)
     pub fn fdatasync(self: &AsyncFile) Result<Unit, IoError> {
         return self.fsync();
     }
 
+    /// Flushes file data and metadata to storage via `FlushFileBuffers`.
+    ///
+    /// Errors: Returns [`IoError`] if the flush fails.
     @platform(windows)
     pub fn fsync(self: &AsyncFile) Result<Unit, IoError> {
         if self.handle == null || self.handle == sc_iocp::invalid_handle() {
@@ -480,12 +516,17 @@ extend AsyncFile {
         return Ok(Unit {});
     }
 
+    /// Flushes file data to storage via `FlushFileBuffers`.
+    ///
+    /// Errors: Returns [`IoError`] if the flush fails.
     @platform(windows)
     pub fn fdatasync(self: &AsyncFile) Result<Unit, IoError> {
         return self.fsync();
     }
 
-    /// Return the current file size in bytes (uses `IORING_OP_STATX` on Linux `io_uring`).
+    /// Returns the file size in bytes (via `IORING_OP_STATX` when `io_uring` is active).
+    ///
+    /// Errors: Returns [`IoError`] if the stat query fails.
     @platform(linux)
     pub fn size(self: &AsyncFile) Result<u64, IoError> {
         if self.fd < 0 {
@@ -504,6 +545,9 @@ extend AsyncFile {
         return Ok(s as u64);
     }
 
+    /// Returns the file size in bytes.
+    ///
+    /// Errors: Returns [`IoError`] if `fstat` fails.
     @platform(macos | ios | android | wasm)
     pub fn size(self: &AsyncFile) Result<u64, IoError> {
         if self.fd < 0 {
@@ -516,6 +560,9 @@ extend AsyncFile {
         return Ok(s as u64);
     }
 
+    /// Returns the file size in bytes.
+    ///
+    /// Errors: Returns [`IoError`] if `GetFileSizeEx` fails.
     @platform(windows)
     pub fn size(self: &AsyncFile) Result<u64, IoError> {
         if self.handle == null || self.handle == sc_iocp::invalid_handle() {
@@ -528,7 +575,7 @@ extend AsyncFile {
         return Ok(s as u64);
     }
 
-    /// Close the file handle explicitly (`IORING_OP_CLOSE` on Linux `io_uring`).
+    /// Closes the file descriptor explicitly (idempotent).
     @platform(linux)
     pub fn close(self: &mut AsyncFile) {
         if self.fd >= 0 {
@@ -542,6 +589,7 @@ extend AsyncFile {
         }
     }
 
+    /// Closes the file descriptor explicitly (idempotent).
     @platform(macos | ios | android | wasm)
     pub fn close(self: &mut AsyncFile) {
         if self.fd >= 0 {
@@ -551,6 +599,7 @@ extend AsyncFile {
         }
     }
 
+    /// Closes the Win32 file handle explicitly (idempotent).
     @platform(windows)
     pub fn close(self: &mut AsyncFile) {
         if self.handle != null && self.handle != sc_iocp::invalid_handle() {
@@ -559,7 +608,6 @@ extend AsyncFile {
             let _ = unsafe sc_iocp::sc_iocp_close_file(h);
         }
     }
-    /// Synchronous close safe to call from `Free::free` destructors (never parks a coroutine).
     @platform(linux)
     fn close_sync(self: &mut AsyncFile) {
         if self.fd >= 0 {
@@ -587,8 +635,6 @@ extend AsyncFile as Free {
     }
 }
 
-// ---- IoBatch: pipelined multi-operation submission -------------------------------------------------------
-
 const BATCH_READ_AT: i32 = 1;
 const BATCH_WRITE_AT: i32 = 2;
 const BATCH_FSYNC: i32 = 3;
@@ -606,33 +652,37 @@ struct BatchEntry {
     pub flags: u32,
 }
 
-/// Pipelined I/O batch: queues multiple independent operations and submits them together in one
-/// `io_uring_enter` + one coroutine park on Linux `io_uring`, with transparent portable execution on
-/// other backends.
+/// Multi-operation I/O batch submitted in one `io_uring_enter` and coroutine park on Linux,
+/// with portable sequential fallback on other backends.
 @no_const
 pub struct IoBatch {
     entries: Vector<BatchEntry>,
 }
 
 extend IoBatch {
+    /// Creates an empty batch.
     pub fn new() IoBatch {
         return IoBatch { entries: Vector::<BatchEntry>::new() };
     }
 
+    /// Creates an empty batch with space reserved for `cap` queued operations.
     pub fn with_capacity(cap: usize) IoBatch {
         return IoBatch { entries: Vector::<BatchEntry>::with_capacity(cap) };
     }
 
+    /// Returns the number of currently queued operations.
     pub fn len(self: &IoBatch) usize {
         return self.entries.len();
     }
 
+    /// Discards all queued operations without executing them.
     pub fn clear(self: &mut IoBatch) {
         self.entries.clear();
     }
 
-    /// Queue a positional read from `file` at `offset` into `buf`. The caller must keep `file` and
-    /// `buf` alive until `submit_and_wait` returns.
+    /// Queues a positional read from `file` at `offset` into `buf`.
+    ///
+    /// Caller must keep `file` and `buf` alive until `submit_and_wait` returns.
     @platform(!windows)
     pub fn push_read_at(self: &mut IoBatch, file: &AsyncFile, offset: u64, buf: []mut u8) {
         self.entries.push(
@@ -648,6 +698,9 @@ extend IoBatch {
         );
     }
 
+    /// Queues a positional read from `file` at `offset` into `buf`.
+    ///
+    /// Caller must keep `file` and `buf` alive until `submit_and_wait` returns.
     @platform(windows)
     pub fn push_read_at(self: &mut IoBatch, file: &AsyncFile, offset: u64, buf: []mut u8) {
         self.entries.push(
@@ -663,7 +716,9 @@ extend IoBatch {
         );
     }
 
-    /// Queue a positional write to `file` at `offset` from `buf`.
+    /// Queues a positional write to `file` at `offset` from `buf`.
+    ///
+    /// Caller must keep `file` and `buf` alive until `submit_and_wait` returns.
     @platform(!windows)
     pub fn push_write_at(self: &mut IoBatch, file: &AsyncFile, offset: u64, buf: []u8) {
         self.entries.push(
@@ -679,6 +734,9 @@ extend IoBatch {
         );
     }
 
+    /// Queues a positional write to `file` at `offset` from `buf`.
+    ///
+    /// Caller must keep `file` and `buf` alive until `submit_and_wait` returns.
     @platform(windows)
     pub fn push_write_at(self: &mut IoBatch, file: &AsyncFile, offset: u64, buf: []u8) {
         self.entries.push(
@@ -694,7 +752,7 @@ extend IoBatch {
         );
     }
 
-    /// Queue an `fsync` (or `fdatasync` when `datasync` is true) on `file`.
+    /// Queues an `fsync` (or `fdatasync` when `datasync` is true) on `file`.
     @platform(!windows)
     pub fn push_fsync(self: &mut IoBatch, file: &AsyncFile, datasync: bool) {
         self.entries.push(
@@ -714,6 +772,7 @@ extend IoBatch {
         );
     }
 
+    /// Queues a flush on `file`.
     @platform(windows)
     pub fn push_fsync(self: &mut IoBatch, file: &AsyncFile, datasync: bool) {
         self.entries.push(
@@ -733,7 +792,7 @@ extend IoBatch {
         );
     }
 
-    /// Queue a socket/stream read from `fd` into `buf`.
+    /// Queues a stream or socket read from descriptor `fd` into `buf`.
     pub fn push_read_fd(self: &mut IoBatch, fd: i32, buf: []mut u8) {
         self.entries.push(
             BatchEntry {
@@ -748,7 +807,7 @@ extend IoBatch {
         );
     }
 
-    /// Queue a socket/stream write to `fd` from `buf`.
+    /// Queues a stream or socket write to descriptor `fd` from `buf`.
     pub fn push_write_fd(self: &mut IoBatch, fd: i32, buf: []u8) {
         self.entries.push(
             BatchEntry {
@@ -763,9 +822,10 @@ extend IoBatch {
         );
     }
 
-    /// Submit all queued operations and wait until every one finishes. Returns one `isize` result
-    /// per queued operation (bytes transferred or 0 on success, negative on error), then clears
-    /// the batch for reuse.
+    /// Submits all queued operations, waits until all finish, and clears the batch for reuse.
+    ///
+    /// Returns one `isize` per queued operation: bytes transferred or `0` on success, negative
+    /// `-errno` on error.
     @platform(linux)
     pub fn submit_and_wait(self: &mut IoBatch) Vector<isize> {
         let n = self.entries.len();
@@ -830,6 +890,9 @@ extend IoBatch {
         return self.submit_fallback();
     }
 
+    /// Executes all queued operations, waits until all finish, and clears the batch for reuse.
+    ///
+    /// Returns one `isize` per queued operation: bytes transferred or `0` on success, negative on error.
     @platform(!linux)
     pub fn submit_and_wait(self: &mut IoBatch) Vector<isize> {
         return self.submit_fallback();
@@ -940,16 +1003,12 @@ extend IoBatch {
     }
 }
 
-// ---- IoRing: owned ring for fixed buffers, fixed files, provided buffer rings, and multishot ops ---------
-
 @no_const
 struct RegBufView {
     pub addr: usize,
     pub len: usize,
 }
 
-/// Shared state for a provided buffer ring (`IORING_REGISTER_PBUF_RING` on Linux 5.19+, portable
-/// backing slab elsewhere). Heap-owned by `BufRing` so `RecvBuf` can safely return its slot on drop.
 @platform(linux)
 @no_const
 struct BufRingState
@@ -984,8 +1043,10 @@ struct BufRingState
     pub next_fallback: u32,
 }
 
-/// A provided buffer ring registered with an `IoRing` (Linux 5.19+ `IORING_REGISTER_PBUF_RING`), or
-/// a reusable buffer slab on other backends. Must outlive every `RecvBuf` borrowed from it.
+/// Provided buffer ring registered with an [`IoRing`] (Linux 5.19+ `IORING_REGISTER_PBUF_RING`),
+/// or a reusable buffer slab on other backends.
+///
+/// Ownership: Must outlive every [`RecvBuf`] borrowed from it.
 @no_const
 pub struct BufRing
     invariant self.state == null || Global::owns(self.state, sizeof(BufRingState), alignof(BufRingState))
@@ -993,8 +1054,9 @@ pub struct BufRing
     state: *mut BufRingState,
 }
 
-/// A received payload view handed out by `BufRing` (`recv_provided` or `MultishotRecv::next`).
-/// Dropping it automatically recycles the buffer slot back to the kernel's provided buffer ring.
+/// Received payload slice backed by a [`BufRing`] slot.
+///
+/// Ownership: Dropping recycles the buffer slot back to the owning [`BufRing`].
 @no_const
 pub struct RecvBuf {
     state: *mut BufRingState,
@@ -1005,7 +1067,7 @@ pub struct RecvBuf {
 }
 
 extend RecvBuf {
-    /// Bytes received in this buffer (empty on EOF).
+    /// Returns the received bytes (empty on EOF).
     pub fn as_slice(self: &RecvBuf) []u8 {
         if self.len == 0 || self.ptr == null {
             return unsafe Slice::<u8> { ptr: null, len: 0 };
@@ -1013,10 +1075,12 @@ extend RecvBuf {
         return unsafe Slice::<u8> { ptr: self.ptr, len: self.len };
     }
 
+    /// Returns the number of received bytes.
     pub fn len(self: &RecvBuf) usize {
         return self.len;
     }
 
+    /// Returns the buffer slot identifier within the owning [`BufRing`].
     pub fn buffer_id(self: &RecvBuf) u16 {
         return self.bid;
     }
@@ -1048,10 +1112,12 @@ extend RecvBuf as Free {
 }
 
 extend BufRing {
+    /// Returns whether this ring is backed by a kernel-mapped `IORING_REGISTER_PBUF_RING`.
     pub fn is_kernel_ring(self: &BufRing) bool {
         return self.state != null && unsafe (*self.state).pbuf_active;
     }
 
+    /// Returns the byte capacity of each buffer slot.
     pub fn buf_size(self: &BufRing) usize {
         return if self.state != null {
             unsafe (*self.state).buf_size
@@ -1060,6 +1126,7 @@ extend BufRing {
         };
     }
 
+    /// Returns the number of buffer slots in the ring.
     pub fn count(self: &BufRing) u32 {
         return if self.state != null {
             unsafe (*self.state).count
@@ -1068,6 +1135,7 @@ extend BufRing {
         };
     }
 
+    /// Returns the buffer group identifier registered with the ring.
     pub fn bgid(self: &BufRing) u16 {
         return if self.state != null {
             unsafe (*self.state).bgid
@@ -1143,8 +1211,8 @@ extend BufRing as Free {
     }
 }
 
-/// Multishot accept handle: on Linux 5.19+ `io_uring`, keeps one `IORING_OP_ACCEPT`
-/// (`IORING_ACCEPT_MULTISHOT`) armed across connections with zero per-accept SQE submission.
+/// Multishot accept stream backed by `IORING_ACCEPT_MULTISHOT` on Linux 5.19+, or per-call
+/// non-blocking accept on other backends.
 @no_const
 pub struct MultishotAccept {
     listen_fd: i32,
@@ -1152,8 +1220,8 @@ pub struct MultishotAccept {
     ud: u64,
 }
 
-/// Multishot receive handle: on Linux 5.19+ `io_uring`, keeps one `IORING_OP_RECV`
-/// (`IORING_RECV_MULTISHOT | IOSQE_BUFFER_SELECT`) armed against a `BufRing`.
+/// Multishot receive stream backed by `IORING_RECV_MULTISHOT | IOSQE_BUFFER_SELECT` on Linux 5.19+,
+/// or per-call receive on other backends.
 @no_const
 pub struct MultishotRecv {
     sock_fd: i32,
@@ -1162,10 +1230,8 @@ pub struct MultishotRecv {
     ud: u64,
 }
 
-/// Owned completion ring for registered fixed buffers (`IORING_REGISTER_BUFFERS`), fixed files
-/// (`IORING_REGISTER_FILES`), provided buffer rings (`IORING_REGISTER_PBUF_RING`), and multishot
-/// accept/recv streams. Parks cooperatively on its own `ring_fd` inside coroutines without blocking
-/// scheduler worker threads; provides transparent portable fallbacks on non-`io_uring` targets.
+/// Dedicated `io_uring` submission/completion ring supporting fixed buffers, fixed files,
+/// provided buffer rings, and multishot operations, with portable fallbacks when unavailable.
 @platform(linux)
 @no_const
 pub struct IoRing {
@@ -1179,6 +1245,7 @@ pub struct IoRing {
     next_ud: u64,
 }
 
+/// Portable fallback `IoRing` handle on non-Linux targets.
 @platform(!linux)
 @no_const
 pub struct IoRing {
@@ -1241,7 +1308,10 @@ fn io_ring_wait_cqe(self: &mut IoRing, want_ud: u64, out: *mut sc_uring::IoUring
 }
 
 extend IoRing {
-    /// Create a new `IoRing` with `entries` SQ capacity (rounded up by the kernel to a power of two).
+    /// Creates an [`IoRing`] with submission queue capacity `entries` (rounded up by the kernel
+    /// to a power of two).
+    ///
+    /// Errors: Returns [`IoError`] if ring setup fails unexpectedly.
     @platform(linux)
     pub fn new(entries: u32) Result<IoRing, IoError> {
         let sz = if entries < 8 {
@@ -1262,8 +1332,6 @@ extend IoRing {
         r.ring.ring_fd = -1;
         r.ring.wake_efd = -1;
         if proactor::uring_active() {
-            // Omit SINGLE_ISSUER/DEFER_TASKRUN so the owning coroutine can move across workers and
-            // wait cooperatively on `ring_fd` readiness.
             if unsafe sc_uring::sc_uring_init(&mut r.ring, sz, sz * 4, 0) == 0 {
                 r.active = true;
             }
@@ -1271,23 +1339,29 @@ extend IoRing {
         return Ok(r);
     }
 
+    /// Creates a fallback [`IoRing`] on non-Linux platforms.
     @platform(!linux)
     pub fn new(_entries: u32) Result<IoRing, IoError> {
         return Ok(IoRing { reg_bufs: Vector::<RegBufView>::new(), reg_files: Vector::<i32>::new(), next_ud: 16 });
     }
 
+    /// Returns whether this ring is backed by a native Linux `io_uring` instance.
     @platform(linux)
     pub fn is_native_uring(self: &IoRing) bool {
         return self.active;
     }
 
+    /// Returns `false` on non-Linux platforms.
     @platform(!linux)
     pub fn is_native_uring(self: &IoRing) bool {
         return false;
     }
 
-    /// Register pre-allocated buffers for zero-pin `read_fixed` / `write_fixed`. Callers must keep
-    /// the backing slices alive until `unregister_buffers` or `IoRing` drop.
+    /// Registers pre-allocated slices for zero-pin `read_fixed` and `write_fixed` operations.
+    ///
+    /// Caller must keep all backing slices alive until `unregister_buffers` or [`IoRing`] drop.
+    ///
+    /// Errors: Returns [`IoError`] if kernel buffer registration fails.
     @platform(linux)
     pub fn register_buffers(self: &mut IoRing, bufs: [][]mut u8) Result<Unit, IoError> {
         self.unregister_buffers();
@@ -1308,6 +1382,9 @@ extend IoRing {
         return Ok(Unit {});
     }
 
+    /// Records `bufs` for fallback `read_fixed` and `write_fixed` operations.
+    ///
+    /// Caller must keep all backing slices alive until `unregister_buffers` or [`IoRing`] drop.
     @platform(!linux)
     pub fn register_buffers(self: &mut IoRing, bufs: [][]mut u8) Result<Unit, IoError> {
         self.reg_bufs.clear();
@@ -1318,6 +1395,7 @@ extend IoRing {
         return Ok(Unit {});
     }
 
+    /// Unregisters all fixed buffers from the ring.
     @platform(linux)
     pub fn unregister_buffers(self: &mut IoRing) {
         if self.active && self.bufs_reg {
@@ -1327,12 +1405,15 @@ extend IoRing {
         self.reg_bufs.clear();
     }
 
+    /// Clears the recorded fixed buffer table.
     @platform(!linux)
     pub fn unregister_buffers(self: &mut IoRing) {
         self.reg_bufs.clear();
     }
 
-    /// Register file descriptors for zero-lookup `IOSQE_FIXED_FILE` operations.
+    /// Registers file descriptors for fixed-file (`IOSQE_FIXED_FILE`) operations.
+    ///
+    /// Errors: Returns [`IoError`] if kernel registration fails.
     @platform(linux)
     pub fn register_files(self: &mut IoRing, fds: []i32) Result<Unit, IoError> {
         self.unregister_files();
@@ -1350,6 +1431,7 @@ extend IoRing {
         return Ok(Unit {});
     }
 
+    /// Records file descriptors for fallback fixed-file operations.
     @platform(!linux)
     pub fn register_files(self: &mut IoRing, fds: []i32) Result<Unit, IoError> {
         self.reg_files.clear();
@@ -1359,7 +1441,9 @@ extend IoRing {
         return Ok(Unit {});
     }
 
-    /// Update one registered file table slot (`IORING_REGISTER_FILES_UPDATE`).
+    /// Replaces one descriptor slot in the registered file table (`IORING_REGISTER_FILES_UPDATE`).
+    ///
+    /// Errors: Returns [`IoError`] if `slot` is out of bounds or kernel update fails.
     @platform(linux)
     pub fn update_file(self: &mut IoRing, slot: u32, fd: i32) Result<Unit, IoError> {
         if slot as usize >= self.reg_files.len() {
@@ -1375,6 +1459,9 @@ extend IoRing {
         return Ok(Unit {});
     }
 
+    /// Replaces one descriptor slot in the recorded fixed-file table.
+    ///
+    /// Errors: Returns [`IoError`] if `slot` is out of bounds.
     @platform(!linux)
     pub fn update_file(self: &mut IoRing, slot: u32, fd: i32) Result<Unit, IoError> {
         if slot as usize >= self.reg_files.len() {
@@ -1384,6 +1471,7 @@ extend IoRing {
         return Ok(Unit {});
     }
 
+    /// Unregisters the fixed-file table from the ring.
     @platform(linux)
     pub fn unregister_files(self: &mut IoRing) {
         if self.active && self.files_reg {
@@ -1393,6 +1481,7 @@ extend IoRing {
         self.reg_files.clear();
     }
 
+    /// Clears the recorded fixed-file table.
     @platform(!linux)
     pub fn unregister_files(self: &mut IoRing) {
         self.reg_files.clear();
@@ -1434,7 +1523,9 @@ extend IoRing {
         return Ok(cqe.res as usize);
     }
 
-    /// Read from `file` at `offset` into registered buffer `buf_idx` (`IORING_OP_READ_FIXED`).
+    /// Reads up to `len` bytes from `file` at `offset` into registered buffer `buf_idx`.
+    ///
+    /// Errors: Returns [`IoError`] if `buf_idx` is invalid or the I/O fails.
     @platform(linux)
     pub fn read_fixed(self: &mut IoRing, file: &AsyncFile, buf_idx: u16, offset: u64, len: usize) Result<usize, IoError> {
         if buf_idx as usize >= self.reg_bufs.len() {
@@ -1449,6 +1540,9 @@ extend IoRing {
         return file.read_at(offset, s);
     }
 
+    /// Reads up to `len` bytes from `file` at `offset` into registered buffer `buf_idx`.
+    ///
+    /// Errors: Returns [`IoError`] if `buf_idx` is invalid or the I/O fails.
     @platform(!linux)
     pub fn read_fixed(self: &mut IoRing, file: &AsyncFile, buf_idx: u16, offset: u64, len: usize) Result<usize, IoError> {
         if buf_idx as usize >= self.reg_bufs.len() {
@@ -1460,7 +1554,9 @@ extend IoRing {
         return file.read_at(offset, s);
     }
 
-    /// Write to `file` at `offset` from registered buffer `buf_idx` (`IORING_OP_WRITE_FIXED`).
+    /// Writes up to `len` bytes to `file` at `offset` from registered buffer `buf_idx`.
+    ///
+    /// Errors: Returns [`IoError`] if `buf_idx` is invalid or the I/O fails.
     @platform(linux)
     pub fn write_fixed(self: &mut IoRing, file: &AsyncFile, buf_idx: u16, offset: u64, len: usize) Result<
         usize,
@@ -1478,6 +1574,9 @@ extend IoRing {
         return file.write_at(offset, s);
     }
 
+    /// Writes up to `len` bytes to `file` at `offset` from registered buffer `buf_idx`.
+    ///
+    /// Errors: Returns [`IoError`] if `buf_idx` is invalid or the I/O fails.
     @platform(!linux)
     pub fn write_fixed(self: &mut IoRing, file: &AsyncFile, buf_idx: u16, offset: u64, len: usize) Result<
         usize,
@@ -1496,8 +1595,10 @@ extend IoRing {
         return file.write_at(offset, s);
     }
 
-    /// Read from registered file `file_slot` into registered buffer `buf_idx` (`IORING_OP_READ_FIXED`
-    /// + `IOSQE_FIXED_FILE` on Linux: zero fd-table lookup and zero per-op page pinning).
+    /// Reads from registered file `file_slot` at `offset` into registered buffer `buf_idx`
+    /// (`IORING_OP_READ_FIXED` with `IOSQE_FIXED_FILE`).
+    ///
+    /// Errors: Returns [`IoError`] if either index is invalid or the I/O fails.
     @platform(linux)
     pub fn read_fixed_both(self: &mut IoRing, file_slot: u32, buf_idx: u16, offset: u64, len: usize) Result<
         usize,
@@ -1541,6 +1642,9 @@ extend IoRing {
         return self.pread_fixed_both_posix(file_slot, bv, offset, want);
     }
 
+    /// Reads from registered file `file_slot` into registered buffer `buf_idx`.
+    ///
+    /// Errors: Returns [`IoError`] if either index is invalid or the I/O fails.
     @platform(windows)
     pub fn read_fixed_both(self: &mut IoRing, file_slot: u32, buf_idx: u16, _offset: u64, len: usize) Result<
         usize,
@@ -1577,6 +1681,9 @@ extend IoRing {
         return Ok(n as usize);
     }
 
+    /// Reads from registered file `file_slot` at `offset` into registered buffer `buf_idx`.
+    ///
+    /// Errors: Returns [`IoError`] if either index is invalid or the I/O fails.
     @platform(macos | ios | android | wasm)
     pub fn read_fixed_both(self: &mut IoRing, file_slot: u32, buf_idx: u16, offset: u64, len: usize) Result<
         usize,
@@ -1590,7 +1697,9 @@ extend IoRing {
         return self.pread_fixed_both_posix(file_slot, bv, offset, want);
     }
 
-    /// Allocate and register a provided buffer ring (`count` must be a power of two, >= 2).
+    /// Allocates and registers a provided buffer ring (`count` must be a power of two >= 2).
+    ///
+    /// Errors: Returns [`IoError`] on invalid parameters or allocation failure.
     pub fn create_buf_ring(self: &mut IoRing, bgid: u16, count: u32, buf_size: usize) Result<BufRing, IoError> {
         if count < 2 || (count & count - 1) != 0 || buf_size == 0 {
             return Err(IoError::new(IoErrorKind::InvalidInput, IoOp::Other));
@@ -1609,7 +1718,9 @@ extend IoRing {
         return Ok(br);
     }
 
-    /// Receive from socket `fd` selecting a buffer from `br` (`IOSQE_BUFFER_SELECT` on Linux 5.19+).
+    /// Receives from socket `fd` into a buffer selected from `br` (`IOSQE_BUFFER_SELECT`).
+    ///
+    /// Errors: Returns [`IoError`] on socket failure or buffer ring exhaustion.
     @platform(linux)
     pub fn recv_provided(self: &mut IoRing, fd: i32, br: &mut BufRing) Result<RecvBuf, IoError> {
         let st = br.state;
@@ -1650,6 +1761,9 @@ extend IoRing {
         return recv_provided_fallback(fd, st);
     }
 
+    /// Receives from socket `fd` into a buffer allocated from `br`.
+    ///
+    /// Errors: Returns [`IoError`] on socket failure.
     @platform(!linux)
     pub fn recv_provided(self: &mut IoRing, fd: i32, br: &mut BufRing) Result<RecvBuf, IoError> {
         let st = br.state;
@@ -1659,14 +1773,14 @@ extend IoRing {
         return recv_provided_fallback(fd, st);
     }
 
-    /// Create a multishot accept stream on `listen_fd`.
+    /// Creates a [`MultishotAccept`] stream on listening descriptor `listen_fd`.
     pub fn accept_multishot(self: &mut IoRing, listen_fd: i32) MultishotAccept {
         let ud = self.next_ud;
         self.next_ud = ud + 1;
         return MultishotAccept { listen_fd: listen_fd, armed: false, ud: ud };
     }
 
-    /// Create a multishot receive stream on `sock_fd` backed by `br`.
+    /// Creates a [`MultishotRecv`] stream on socket `sock_fd` backed by `br`.
     pub fn recv_multishot(self: &mut IoRing, sock_fd: i32, br: &BufRing) MultishotRecv {
         let ud = self.next_ud;
         self.next_ud = ud + 1;
@@ -1687,8 +1801,10 @@ fn recv_provided_fallback(fd: i32, st: *mut BufRingState) Result<RecvBuf, IoErro
 }
 
 extend MultishotAccept {
-    /// Yield the next accepted non-blocking client descriptor. On Linux 5.19+ `io_uring`, reuses a
-    /// single armed `IORING_ACCEPT_MULTISHOT` SQE across connections.
+    /// Yields the next accepted non-blocking client descriptor using `IORING_ACCEPT_MULTISHOT`
+    /// when available.
+    ///
+    /// Errors: Returns [`IoError`] on accept failure or cancellation.
     @platform(linux)
     pub fn next(self: &mut MultishotAccept, ring: &mut IoRing) Result<i32, IoError> {
         if ring.active && (proactor::uring_caps() & sc_uring::CAP_MULTISHOT) != 0 {
@@ -1738,6 +1854,9 @@ extend MultishotAccept {
         return Ok(fd);
     }
 
+    /// Yields the next accepted non-blocking client descriptor.
+    ///
+    /// Errors: Returns [`IoError`] on accept failure or cancellation.
     @platform(!linux)
     pub fn next(self: &mut MultishotAccept, _ring: &mut IoRing) Result<i32, IoError> {
         let fd = io::accept(self.listen_fd, 0);
@@ -1749,8 +1868,9 @@ extend MultishotAccept {
 }
 
 extend MultishotRecv {
-    /// Yield the next received chunk in a buffer from `br` (empty slice on EOF). On Linux 5.19+
-    /// `io_uring`, keeps a single `IORING_RECV_MULTISHOT | IOSQE_BUFFER_SELECT` SQE armed.
+    /// Yields the next received chunk in a buffer from `br` (empty slice on EOF).
+    ///
+    /// Errors: Returns [`IoError`] on socket failure or cancellation.
     @platform(linux)
     pub fn next(self: &mut MultishotRecv, ring: &mut IoRing, br: &mut BufRing) Result<RecvBuf, IoError> {
         let st = br.state;
@@ -1788,8 +1908,6 @@ extend MultishotRecv {
                     self.armed = false;
                 }
                 if cqe.res == -105 && enobufs_retries < 4 {
-                    // -ENOBUFS: provided buffer ring temporarily drained during a kernel burst;
-                    // previous RecvBuf drops have recycled slots, so re-arm and continue.
                     enobufs_retries = enobufs_retries + 1;
                     continue;
                 }
@@ -1813,6 +1931,9 @@ extend MultishotRecv {
         return recv_provided_fallback(self.sock_fd, st);
     }
 
+    /// Yields the next received chunk in a buffer from `br` (empty slice on EOF).
+    ///
+    /// Errors: Returns [`IoError`] on socket failure or cancellation.
     @platform(!linux)
     pub fn next(self: &mut MultishotRecv, _ring: &mut IoRing, br: &mut BufRing) Result<RecvBuf, IoError> {
         let st = br.state;

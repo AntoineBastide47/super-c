@@ -1,23 +1,18 @@
-// Provably disjoint write witnesses and parallel scatter/tile/range helpers.
-//
-// `Distinct<T>` witnesses that every element in its vector is pairwise distinct.
-// `DisjointRanges<T>` witnesses that every half-open `[lo, hi)` range in its vector is valid (`lo <= hi`)
-// and pairwise non-overlapping.
-//
-// `parallel for` uses these types (along with affine and tiled index proofs in `src/hir/lower.spc`) to
-// allow safe direct writes (`out[i] = ...`, `out[2*i] = ...`, `out[i*S + j] = ...`, `out[d[i]] = ...`,
-// `for j in r.0..r.1 { out[j] = ... }`) into a shared mutable buffer without data races.
-
+// Disjoint-index and disjoint-range witnesses plus parallel scatter, range, and tile combinators.
+// [`Distinct`] proves pairwise element distinctness and [`DisjointRanges`] proves non-overlapping
+// half-open `[lo, hi)` spans so `parallel for` and helpers can perform data-race-free concurrent
+// writes into a shared mutable buffer.
 import std::parallel::data as data;
 
-/// A vector whose elements are proven pairwise distinct at construction time.
+/// Vector whose elements are guaranteed pairwise distinct.
 pub struct Distinct<T> {
     items: Vector<T>,
 }
 
 extend<T: Ord + Eq + Copy> Distinct<T> {
-    /// Verify pairwise distinctness in O(n log n) while preserving element order.
-    /// Returns `None` if any two elements are equal.
+    /// Validate pairwise distinctness while preserving original order, returning `None` on duplicates.
+    ///
+    /// Complexity: O(n log n) time, O(n) space.
     pub fn check(items: Vector<T>) Option<Distinct<T>> {
         if items.len() <= 1 {
             return Some(Distinct::<T> { items: items });
@@ -38,15 +33,19 @@ extend<T: Ord + Eq + Copy> Distinct<T> {
 }
 
 extend<T> Distinct<T> {
-    /// Construct a `Distinct<T>` without checking. Caller must guarantee all elements are pairwise distinct.
+    /// Construct a [`Distinct`] witness without checking for duplicates.
+    ///
+    /// Safety: all elements of `items` must be pairwise distinct.
     pub unsafe const fn from_unchecked(items: Vector<T>) Distinct<T> {
         return Distinct::<T> { items: items };
     }
 
+    /// Return `true` if no elements are stored.
     pub const fn is_empty(self: &Self) bool {
         return self.items.len() == 0;
     }
 
+    /// Return a reference to the `i`-th element, or `None` if out of bounds.
     pub const fn get(self: &Self, i: usize) Option<&T> {
         if i >= self.items.len() {
             return None;
@@ -54,6 +53,7 @@ extend<T> Distinct<T> {
         return Some(&self.items[i]);
     }
 
+    /// Return all elements as a read-only slice.
     pub const fn as_slice(self: &Self) []T {
         return self.items.as_slice();
     }
@@ -75,14 +75,16 @@ extend<T> Distinct<T> as Index<T, []T> {
     }
 }
 
-/// A vector of half-open `[lo, hi)` ranges proven valid (`lo <= hi`) and pairwise disjoint.
+/// Vector of half-open `[lo, hi)` ranges guaranteed valid (`lo <= hi`) and pairwise disjoint.
 pub struct DisjointRanges<T> {
     ranges: Vector<(T, T)>,
 }
 
 extend<T: Ord + Copy> DisjointRanges<T> {
-    /// Verify that every `(lo, hi)` satisfies `lo <= hi` and all non-empty ranges are pairwise disjoint.
-    /// Preserves caller order; returns `None` on any invalid or overlapping range.
+    /// Validate that every `(lo, hi)` satisfies `lo <= hi` and all non-empty ranges are disjoint,
+    /// preserving original order; returns `None` if any range is invalid or overlaps.
+    ///
+    /// Complexity: O(n log n) time, O(n) space.
     pub fn check(ranges: Vector<(T, T)>) Option<DisjointRanges<T>> {
         let mut non_empty = Vector::<(T, T)>::new();
         non_empty.reserve(ranges.len());
@@ -109,15 +111,19 @@ extend<T: Ord + Copy> DisjointRanges<T> {
 }
 
 extend<T> DisjointRanges<T> {
-    /// Construct `DisjointRanges<T>` without checking. Caller must guarantee `lo <= hi` and pairwise non-overlap.
+    /// Construct [`DisjointRanges`] without checking validity or non-overlap.
+    ///
+    /// Safety: every `(lo, hi)` must satisfy `lo <= hi` and all non-empty ranges must be pairwise disjoint.
     pub unsafe const fn from_unchecked(ranges: Vector<(T, T)>) DisjointRanges<T> {
         return DisjointRanges::<T> { ranges: ranges };
     }
 
+    /// Return `true` if no ranges are stored.
     pub const fn is_empty(self: &Self) bool {
         return self.ranges.len() == 0;
     }
 
+    /// Return a reference to the `i`-th range, or `None` if out of bounds.
     pub const fn get(self: &Self, i: usize) Option<&(T, T)> {
         if i >= self.ranges.len() {
             return None;
@@ -125,6 +131,7 @@ extend<T> DisjointRanges<T> {
         return Some(&self.ranges[i]);
     }
 
+    /// Return all ranges as a read-only slice.
     pub const fn as_slice(self: &Self) [](T, T) {
         return self.ranges.as_slice();
     }
@@ -146,9 +153,10 @@ extend<T> DisjointRanges<T> as Index<(T, T), [](T, T)> {
     }
 }
 
-/// Contiguous mutable buffers that `parallel for` can partition across disjoint element writes.
+/// Contiguous mutable buffer that `parallel for` can partition into disjoint element writes.
 pub interface DisjointBuf {
     type Elem;
+    /// Return raw mutable pointer and element length of the backing buffer.
     fn disjoint_parts(self: &mut Self) (*mut Self::Elem, usize);
 }
 
@@ -183,26 +191,29 @@ extend<T: Send, const N: usize> StaticVector<T, N> as DisjointBuf {
     }
 }
 
-/// Non-owning handle over a mutable buffer whose element writes are proven disjoint across parallel iterations.
+/// Non-owning raw slice handle for compiler-verified disjoint parallel writes.
 @derive(Copy)
 pub struct DisjointWrite<T> {
     ptr: *mut T,
     len: usize,
 }
 
+// Safety: callers guarantee every concurrent access targets a disjoint index while the backing buffer lives.
 unsafe extend<T: Send> DisjointWrite<T> as Send {}
 unsafe extend<T: Send> DisjointWrite<T> as Sync {}
 
-// Compiler-inserted shims for proven-disjoint `parallel for` writes (see `src/hir/lower.spc`).
-
-/// Capture raw pointer and length of `buf` for the duration of a scoped `parallel for`.
-/// Sound only when the compiler has proven all concurrent element accesses disjoint.
+/// Capture the raw pointer and length of `buf` for a scoped `parallel for` write; compiler lowering shim.
+///
+/// Safety: `buf` must outlive all accesses through the returned handle, and concurrent writes must be disjoint.
 pub unsafe fn sugar_write_buf<B: DisjointBuf>(buf: &mut B) DisjointWrite<B::Elem> {
     let (p, n) = buf.disjoint_parts();
     return DisjointWrite::<B::Elem> { ptr: p, len: n };
 }
 
-/// Bounds-checked element pointer into a `DisjointWrite<T>`.
+/// Return a bounds-checked mutable element pointer into `w`; compiler lowering shim.
+///
+/// Safety: no other task may concurrently read or write element `idx`.
+/// Panics: `idx >= w.len`.
 pub unsafe const fn sugar_ptr_at<T>(w: &DisjointWrite<T>, idx: usize) *mut T {
     if idx >= w.len {
         panic("parallel for: disjoint write index out of bounds");
@@ -210,17 +221,19 @@ pub unsafe const fn sugar_ptr_at<T>(w: &DisjointWrite<T>, idx: usize) *mut T {
     return w.ptr + idx;
 }
 
-/// Read the `i`-th distinct index; enforces at typecheck time that `d` is `Distinct<usize>`.
+/// Read the `i`-th index from a [`Distinct`] witness; compiler lowering shim.
 pub const fn sugar_distinct_at(d: &Distinct<usize>, i: usize) usize {
     return d.items[i];
 }
 
-/// Read the `i`-th disjoint range; enforces at typecheck time that `r` is `DisjointRanges<usize>`.
+/// Read the `i`-th half-open range from a [`DisjointRanges`] witness; compiler lowering shim.
 pub const fn sugar_range_at(r: &DisjointRanges<usize>, i: usize) (usize, usize) {
     return r.ranges[i];
 }
 
-/// Write `f(i)` into `dst[indices[i]]` in parallel for every `i` in `0..indices.len()`.
+/// Evaluate `f(i)` in parallel and write each result into `dst[indices[i]]`.
+///
+/// Panics: any index in `indices` is out of bounds for `dst`.
 pub fn scatter<T: Send, F: fn(usize) T + Send + Sync>(dst: &mut []mut T, indices: &Distinct<usize>, f: F) {
     let dw = unsafe sugar_write_buf(dst);
     data::range(
@@ -235,7 +248,9 @@ pub fn scatter<T: Send, F: fn(usize) T + Send + Sync>(dst: &mut []mut T, indices
     );
 }
 
-/// Run `f(i, subslice)` in parallel for each disjoint range `ranges[i] = (lo, hi)` of `dst`.
+/// Execute `f(i, subslice)` in parallel for each disjoint `[lo, hi)` range in `ranges`.
+///
+/// Panics: any range end exceeds `dst.len()`.
 pub fn for_ranges<T: Send, F: fn(usize, []mut T) + Send + Sync>(dst: &mut []mut T, ranges: &DisjointRanges<usize>, f: F) {
     let dw = unsafe sugar_write_buf(dst);
     data::range(
@@ -251,7 +266,9 @@ pub fn for_ranges<T: Send, F: fn(usize, []mut T) + Send + Sync>(dst: &mut []mut 
     );
 }
 
-/// Run `f(tile, subslice)` in parallel over `count` contiguous tiles of stride `stride` (each of width `width <= stride`).
+/// Execute `f(tile, subslice)` in parallel across `count` non-overlapping tiles of `width` at step `stride`.
+///
+/// Panics: `width > stride`, or the final tile extends past `dst.len()`.
 pub fn for_tiles<T: Send, F: fn(usize, []mut T) + Send + Sync>(
     dst: &mut []mut T,
     count: usize,

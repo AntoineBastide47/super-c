@@ -1,15 +1,13 @@
-// SHA-3 and SHAKE (FIPS 202), proved: the specification is the standard's Keccak-f[1600] permutation and
-// sponge as spec functions, and `sha3_256`, `sha3_512`, `shake128` and `shake256` compute exactly the bytes
-// they define. Each runs in constant time on the message bytes (`@constant_time`): only the lengths pick a
-// branch or an index. No operation panics. Import with `import std::crypto::sha3;`.
-
+// Formally verified constant-time SHA-3 and SHAKE (FIPS 202) over Keccak-f[1600].
+// Proved exact against the FIPS 202 sponge specification (`keccak_f`, `output`) and panic-free.
+// Automatically accelerates `keccak_f1600` with arm64 FEAT_SHA3 when available, with a proved
+// portable software path (`keccak_f1600_portable`). Only input and output lengths affect branching.
 import std::crypto::secret as *;
 import std::cpu;
 import std::cpu::detect as detect;
 import std::spec::arith;
 import std::spec::seq as *;
 
-// The round constants (FIPS 202, 3.2.5).
 const RC: [u64; 24] = [
     0x0000000000000001,
     0x0000000000008082,
@@ -37,7 +35,6 @@ const RC: [u64; 24] = [
     0x8000000080008008,
 ];
 
-// Theta (3.2.1).
 spec fn theta(a: [u64; 25]) [u64; 25] {
     return [
         a[0] ^ (a[4] ^ a[9] ^ a[14] ^ a[19] ^ a[24] ^ (a[1] ^ a[6] ^ a[11] ^ a[16] ^ a[21]).rotate_left(1)),
@@ -68,7 +65,6 @@ spec fn theta(a: [u64; 25]) [u64; 25] {
     ];
 }
 
-// Rho and pi (3.2.2, 3.2.3): lane (x, y) rotated, then moved to (y, 2x + 3y).
 spec fn rho_pi(a: [u64; 25]) [u64; 25] {
     return [
         a[0],
@@ -99,7 +95,6 @@ spec fn rho_pi(a: [u64; 25]) [u64; 25] {
     ];
 }
 
-// Chi (3.2.4).
 spec fn chi(b: [u64; 25]) [u64; 25] {
     return [
         b[0] ^ ~b[1] & b[2],
@@ -130,7 +125,6 @@ spec fn chi(b: [u64; 25]) [u64; 25] {
     ];
 }
 
-// Round `i` (3.3).
 spec fn round(a: [u64; 25], i: usize) [u64; 25]
     requires i < 24
 {
@@ -164,7 +158,6 @@ spec fn round(a: [u64; 25], i: usize) [u64; 25]
     ];
 }
 
-// The state after rounds `0..n`.
 spec fn rounds(a: [u64; 25], n: int) [u64; 25]
     decreases n
 {
@@ -175,7 +168,7 @@ spec fn rounds(a: [u64; 25], n: int) [u64; 25]
     };
 }
 
-/// The values of the lanes of `s`.
+/// Extract the ghost `u64` lane values from a 25-lane secret Keccak state.
 pub spec fn values(s: [Secret<u64>; 25]) [u64; 25] {
     return [
         s[0].value(),
@@ -206,7 +199,6 @@ pub spec fn values(s: [Secret<u64>; 25]) [u64; 25] {
     ];
 }
 
-// Theta.
 @constant_time
 fn theta_ct(a: [Secret<u64>; 25]) [Secret<u64>; 25]
     ensures |r| values(r) == theta(values(a))
@@ -254,7 +246,6 @@ fn theta_ct(a: [Secret<u64>; 25]) [Secret<u64>; 25]
     ];
 }
 
-// Rho and pi.
 @constant_time
 fn rho_pi_ct(a: [Secret<u64>; 25]) [Secret<u64>; 25]
     ensures |r| values(r) == rho_pi(values(a))
@@ -288,7 +279,6 @@ fn rho_pi_ct(a: [Secret<u64>; 25]) [Secret<u64>; 25]
     ];
 }
 
-// Chi.
 @constant_time
 const fn chi_ct(b: [Secret<u64>; 25]) [Secret<u64>; 25]
     ensures |r| values(r) == chi(values(b))
@@ -322,7 +312,6 @@ const fn chi_ct(b: [Secret<u64>; 25]) [Secret<u64>; 25]
     ];
 }
 
-// Round `i`.
 @constant_time
 fn round_ct(a: [Secret<u64>; 25], i: usize) [Secret<u64>; 25]
     requires i < 24
@@ -371,7 +360,6 @@ lemma round_next(s: [u64; 25], a: [u64; 25], i: int)
     rounds_step(s, i);
 }
 
-// Round `i` on the state after rounds `0..i` of `s`.
 @constant_time
 fn next_round(s: [Secret<u64>; 25], i: usize, x: [Secret<u64>; 25]) [Secret<u64>; 25]
     requires i < 24
@@ -382,7 +370,6 @@ fn next_round(s: [Secret<u64>; 25], i: usize, x: [Secret<u64>; 25]) [Secret<u64>
     return round_ct(x, i);
 }
 
-// Keccak-f[1600] (3.3): 24 rounds.
 @constant_time
 pub(package) fn keccak_ct(s: [Secret<u64>; 25]) [Secret<u64>; 25]
     ensures |r| values(r) == rounds(values(s), 24)
@@ -399,7 +386,6 @@ pub(package) fn keccak_ct(s: [Secret<u64>; 25]) [Secret<u64>; 25]
     return x;
 }
 
-// Chi, then iota of round `i` (3.2.4, 3.2.5).
 @arch(aarch64)
 spec fn chi_iota(b: [u64; 25], i: usize) [u64; 25]
     requires i < 24
@@ -434,14 +420,6 @@ spec fn chi_iota(b: [u64; 25], i: usize) [u64; 25]
     ];
 }
 
-// ---- The processor's SHA-3 instructions ----
-//
-// arm64's EOR3, RAX1, XAR and BCAX (FEAT_SHA3) compute theta's column sums and their rotated differences,
-// theta and rho in one step per lane, and chi. Their meaning is Arm's pseudocode (`std::crypto::secret`);
-// the permutation below holds each lane in lane 0 of a pair (lane 1 a copy) for all 24 rounds and is
-// proved to compute `rounds`.
-
-// The values of lane 0 of each pair of `p`.
 @arch(aarch64)
 spec fn lo(p: [[Secret<u64>; 2]; 25]) [u64; 25] {
     return [
@@ -473,7 +451,6 @@ spec fn lo(p: [[Secret<u64>; 2]; 25]) [u64; 25] {
     ];
 }
 
-// Theta and rho-pi of `a` with EOR3, RAX1 and XAR.
 @always_inline
 @constant_time
 @arch(aarch64)
@@ -520,7 +497,6 @@ fn theta_rho_pi_a64(a: [[Secret<u64>; 2]; 25]) [[Secret<u64>; 2]; 25]
     ];
 }
 
-// Chi and iota of round `i` on `b` with BCAX and EOR3.
 @always_inline
 @constant_time
 @arch(aarch64)
@@ -560,7 +536,6 @@ fn chi_iota_a64(b: [[Secret<u64>; 2]; 25], i: usize) [[Secret<u64>; 2]; 25]
     ];
 }
 
-// Round `i` of `a` (FIPS 202, 3.3) with arm64's SHA-3 instructions.
 @always_inline
 @constant_time
 @arch(aarch64)
@@ -573,7 +548,6 @@ fn round_a64(a: [[Secret<u64>; 2]; 25], i: usize) [[Secret<u64>; 2]; 25]
     return chi_iota_a64(theta_rho_pi_a64(a), i);
 }
 
-// Keccak-f[1600] (3.3) with arm64's SHA-3 instructions: 24 rounds on pairs.
 @constant_time
 @arch(aarch64)
 @target_feature([cpu::Feature::Sha3])
@@ -645,7 +619,6 @@ fn keccak_a64(s: [Secret<u64>; 25]) [Secret<u64>; 25]
     ];
 }
 
-// Keccak-f[1600] on `s`, with the processor's SHA-3 instructions when `hw` (the machine has them, `hw_ok`).
 @constant_time
 @arch(aarch64)
 fn keccak_on(s: [Secret<u64>; 25], hw: bool) [Secret<u64>; 25]
@@ -673,7 +646,6 @@ fn keccak_on(s: [Secret<u64>; 25], _hw: bool) [Secret<u64>; 25]
     return keccak_ct(s);
 }
 
-// Whether this machine has the SHA-3 instructions `keccak_on` uses.
 @always_inline
 @arch(aarch64)
 fn hw_ok() bool {
@@ -690,13 +662,14 @@ const fn hw_ok() bool {
     return false;
 }
 
-/// Keccak-f[1600] (FIPS 202, 3.3), the specification `keccak_f1600` meets.
+/// Return the FIPS 202 Section 3.3 Keccak-f[1600] permutation of 25-lane state `a`.
 pub spec fn keccak_f(a: [u64; 25]) [u64; 25] {
     return rounds(a, 24);
 }
 
-/// Keccak-f[1600] of state `s` (FIPS 202, 3.3; lane `x + 5y` at index `x + 5 * y`), with the processor's
-/// SHA-3 instructions where the machine has them (arm64 FEAT_SHA3).
+/// Compute the FIPS 202 Keccak-f[1600] permutation of `s` (lane `(x, y)` at `x + 5 * y`), using FEAT_SHA3 when present.
+///
+/// Note: proved constant-time on state lanes and panic-free.
 @constant_time
 pub fn keccak_f1600(s: [Secret<u64>; 25]) [Secret<u64>; 25]
     ensures |r| values(r) == keccak_f(values(s))
@@ -704,7 +677,7 @@ pub fn keccak_f1600(s: [Secret<u64>; 25]) [Secret<u64>; 25]
     return keccak_on(s, hw_ok());
 }
 
-/// Keccak-f[1600] of state `s` without the processor's SHA-3 instructions: the same state as `keccak_f1600`.
+/// Compute the FIPS 202 Keccak-f[1600] permutation of `s` using the portable constant-time software path.
 @constant_time
 pub fn keccak_f1600_portable(s: [Secret<u64>; 25]) [Secret<u64>; 25]
     ensures |r| values(r) == keccak_f(values(s))
@@ -712,8 +685,6 @@ pub fn keccak_f1600_portable(s: [Secret<u64>; 25]) [Secret<u64>; 25]
     return keccak_ct(s);
 }
 
-// Byte `p` of `m` padded for a rate of `rate` bytes with domain byte `ds` (5.1, B.2): the message, `ds`,
-// zeros, and 0x80 in the last byte of the last block; 0 outside it.
 pub(package) spec fn padded(m: Seq<Secret<u8>>, rate: int, ds: u8, p: int) u8 {
     let n = m.len() as int;
     let end = if rate > 0 {
@@ -736,7 +707,6 @@ pub(package) spec fn padded(m: Seq<Secret<u8>>, rate: int, ds: u8, p: int) u8 {
     };
 }
 
-// The little-endian lane at byte `p` of the padded message.
 spec fn lane(m: Seq<Secret<u8>>, rate: int, ds: u8, p: int) u64 {
     return padded(m, rate, ds, p) as u64 | padded(m, rate, ds, p + 1) as u64 << 8 | padded(m, rate, ds, p + 2) as u64 << 16 | padded(
         m,
@@ -751,7 +721,6 @@ spec fn lane(m: Seq<Secret<u8>>, rate: int, ds: u8, p: int) u64 {
     ) as u64 << 48 | padded(m, rate, ds, p + 7) as u64 << 56;
 }
 
-// Lane `k` of a state, `x`, with block `b` of the padded message added where `k` is below `rate / 8`.
 spec fn mix_lane(x: u64, m: Seq<Secret<u8>>, rate: int, ds: u8, b: int, k: int) u64 {
     return if k < rate / 8 {
         x ^ lane(m, rate, ds, b * rate + 8 * k)
@@ -760,7 +729,6 @@ spec fn mix_lane(x: u64, m: Seq<Secret<u8>>, rate: int, ds: u8, b: int, k: int) 
     };
 }
 
-// State `a` with block `b` of the padded message added to its first `rate / 8` lanes.
 spec fn mix(a: [u64; 25], m: Seq<Secret<u8>>, rate: int, ds: u8, b: int) [u64; 25] {
     return [
         mix_lane(a[0], m, rate, ds, b, 0),
@@ -791,7 +759,6 @@ spec fn mix(a: [u64; 25], m: Seq<Secret<u8>>, rate: int, ds: u8, b: int) [u64; 2
     ];
 }
 
-// The state after blocks `0..b` of the padded message (4, the absorbing phase).
 spec fn absorbed(m: Seq<Secret<u8>>, rate: int, ds: u8, b: int) [u64; 25]
     decreases b
 {
@@ -802,7 +769,6 @@ spec fn absorbed(m: Seq<Secret<u8>>, rate: int, ds: u8, b: int) [u64; 25]
     };
 }
 
-// The number of blocks of a padded message of `n` bytes.
 spec fn blocks(n: int, rate: int) int {
     return if rate > 0 {
         n / rate + 1
@@ -811,7 +777,6 @@ spec fn blocks(n: int, rate: int) int {
     };
 }
 
-// The state that block `q` of the output reads (4, the squeezing phase).
 spec fn squeezed(m: Seq<Secret<u8>>, rate: int, ds: u8, q: int) [u64; 25]
     decreases q
 {
@@ -822,7 +787,6 @@ spec fn squeezed(m: Seq<Secret<u8>>, rate: int, ds: u8, q: int) [u64; 25]
     };
 }
 
-// Byte `o` of state `s`, its lanes little-endian.
 spec fn state_byte(s: [u64; 25], o: int) u8 {
     return if 0 <= o && o < 200 {
         (s[(o / 8) as usize] >> (8 * (o % 8)) as u64) as u8
@@ -831,9 +795,9 @@ spec fn state_byte(s: [u64; 25], o: int) u8 {
     };
 }
 
-/// Byte `j` of the output of the Keccak sponge on `m`, with a rate of `rate` bytes and domain byte `ds`
-/// (FIPS 202, 4 and 6): SHA3-256 is rate 136 and domain 0x06, SHA3-512 rate 72 and 0x06, SHAKE128 rate
-/// 168 and 0x1F, SHAKE256 rate 136 and 0x1F.
+/// Return byte `j` of the FIPS 202 Keccak sponge output on `m` with `rate` bytes and domain byte `ds`.
+///
+/// Note: SHA3-256 uses `(136, 0x06)`, SHA3-512 `(72, 0x06)`, SHAKE128 `(168, 0x1F)`, SHAKE256 `(136, 0x1F)`.
 pub spec fn output(m: Seq<Secret<u8>>, rate: int, ds: u8, j: int) u8 {
     return if rate > 0 {
         state_byte(squeezed(m, rate, ds, j / rate), j % rate)
@@ -842,7 +806,6 @@ pub spec fn output(m: Seq<Secret<u8>>, rate: int, ds: u8, j: int) u8 {
     };
 }
 
-// Byte `p` of the padded message.
 @constant_time
 const fn pad_byte(m: []Secret<u8>, rate: usize, ds: u8, p: usize) Secret<u8>
     requires rate == 72 || rate == 136 || rate == 168
@@ -868,8 +831,6 @@ const fn pad_byte(m: []Secret<u8>, rate: usize, ds: u8, p: usize) Secret<u8>
     return Secret::new(0u8);
 }
 
-// The little-endian lane at byte `p` of the padded message: of the message's bytes alone where it lies
-// inside the message (a full block's), with no padding position computed.
 @constant_time
 fn lane_ct(m: []Secret<u8>, rate: usize, ds: u8, p: usize) Secret<u64>
     requires rate == 72 || rate == 136 || rate == 168
@@ -898,7 +859,6 @@ fn lane_ct(m: []Secret<u8>, rate: usize, ds: u8, p: usize) Secret<u64>
     return b0 | b1 << 8 | b2 << 16 | b3 << 24 | b4 << 32 | b5 << 40 | b6 << 48 | b7 << 56;
 }
 
-// Lane `k` of a state, `x`, with block `b` (at byte `p`) added (`mix_lane`).
 @constant_time
 fn mix_lane_ct(x: Secret<u64>, m: []Secret<u8>, rate: usize, ds: u8, b: usize, p: usize, k: usize) Secret<u64>
     requires rate == 72 || rate == 136 || rate == 168
@@ -911,7 +871,6 @@ fn mix_lane_ct(x: Secret<u64>, m: []Secret<u8>, rate: usize, ds: u8, b: usize, p
     return x;
 }
 
-// Block `b` (at byte `p`) added to state `a` (`mix`).
 @constant_time
 fn mix_ct(a: [Secret<u64>; 25], m: []Secret<u8>, rate: usize, ds: u8, b: usize, p: usize) [Secret<u64>; 25]
     requires rate == 72 || rate == 136 || rate == 168
@@ -947,7 +906,6 @@ fn mix_ct(a: [Secret<u64>; 25], m: []Secret<u8>, rate: usize, ds: u8, b: usize, 
     ];
 }
 
-// Lane `k` of the values of `s`.
 lemma values_at(s: [Secret<u64>; 25], k: usize)
     requires k < 25
     ensures values(s)[k] == s[k].value()
@@ -958,7 +916,6 @@ lemma absorbed_step(m: Seq<Secret<u8>>, rate: int, ds: u8, b: int)
     ensures absorbed(m, rate, ds, b + 1) == rounds(mix(absorbed(m, rate, ds, b), m, rate, ds, b), 24)
 {}
 
-// A state equal to `absorbed(b)`, mixed with block `b` and permuted, is `absorbed(b + 1)`.
 lemma absorbed_next(m: Seq<Secret<u8>>, rate: int, ds: u8, b: int, x: [u64; 25], y: [u64; 25])
     requires b >= 0 && x == absorbed(m, rate, ds, b) && y == mix(x, m, rate, ds, b)
     ensures rounds(y, 24) == absorbed(m, rate, ds, b + 1)
@@ -966,7 +923,6 @@ lemma absorbed_next(m: Seq<Secret<u8>>, rate: int, ds: u8, b: int, x: [u64; 25],
     absorbed_step(m, rate, ds, b);
 }
 
-// A state equal to `squeezed(q)`, permuted, is `squeezed(q + 1)`.
 lemma squeezed_next(m: Seq<Secret<u8>>, rate: int, ds: u8, q: int, x: [u64; 25])
     requires q >= 0 && x == squeezed(m, rate, ds, q)
     ensures rounds(x, 24) == squeezed(m, rate, ds, q + 1)
@@ -974,13 +930,11 @@ lemma squeezed_next(m: Seq<Secret<u8>>, rate: int, ds: u8, q: int, x: [u64; 25])
     squeezed_step(m, rate, ds, q);
 }
 
-// Equal states have equal bytes.
 lemma state_byte_eq(x: [u64; 25], y: [u64; 25], o: int)
     requires x == y
     ensures state_byte(x, o) == state_byte(y, o)
 {}
 
-// Output byte `j` is byte `o` of block `q` where `j` is `q * rate + o`.
 lemma output_at(m: Seq<Secret<u8>>, rate: int, ds: u8, j: int, q: int, o: int)
     requires rate > 0 && q >= 0 && 0 <= o && o < rate && j == q * rate + o
     ensures output(m, rate, ds, j) == state_byte(squeezed(m, rate, ds, q), o)
@@ -989,7 +943,6 @@ lemma output_at(m: Seq<Secret<u8>>, rate: int, ds: u8, j: int, q: int, o: int)
     arith::mod_unique(j, q, o, rate);
 }
 
-// The state after all blocks is the first one the output reads.
 lemma absorbed_all(m: Seq<Secret<u8>>, rate: int, ds: u8, nb: int, x: [u64; 25])
     requires nb == blocks(m.len(), rate) && x == absorbed(m, rate, ds, nb)
     ensures x == squeezed(m, rate, ds, 0)
@@ -1000,7 +953,6 @@ lemma squeezed_step(m: Seq<Secret<u8>>, rate: int, ds: u8, q: int)
     ensures squeezed(m, rate, ds, q + 1) == rounds(squeezed(m, rate, ds, q), 24)
 {}
 
-// The state after all blocks of the padded message.
 @constant_time
 fn absorb(m: []Secret<u8>, rate: usize, ds: u8) [Secret<u64>; 25]
     requires rate == 72 || rate == 136 || rate == 168
@@ -1029,7 +981,6 @@ fn absorb(m: []Secret<u8>, rate: usize, ds: u8) [Secret<u64>; 25]
     return s;
 }
 
-// Byte `o` of state `s` (`state_byte`).
 @constant_time
 fn byte_ct(s: [Secret<u64>; 25], o: usize) Secret<u8>
     requires o < 200
@@ -1039,7 +990,6 @@ fn byte_ct(s: [Secret<u64>; 25], o: usize) Secret<u8>
     return (s[o / 8] >> 8 * (o % 8)).cast::<u8>();
 }
 
-// The sponge's output bytes `0..out.len()` into `out`.
 @constant_time
 fn squeeze(m: []Secret<u8>, rate: usize, ds: u8, out: []mut Secret<u8>)
     requires rate == 72 || rate == 136 || rate == 168
@@ -1070,7 +1020,6 @@ fn squeeze(m: []Secret<u8>, rate: usize, ds: u8, out: []mut Secret<u8>)
     }
 }
 
-// Output byte `c` of the first block: byte `c` of the state after all blocks, `s`.
 @constant_time
 fn digest_byte(s: [Secret<u64>; 25], m: []Secret<u8>, rate: usize, ds: u8, c: usize) Secret<u8>
     requires (rate == 72 || rate == 136 || rate == 168) && c < rate
@@ -1082,7 +1031,9 @@ fn digest_byte(s: [Secret<u64>; 25], m: []Secret<u8>, rate: usize, ds: u8, c: us
     return byte_ct(s, c);
 }
 
-/// The SHAKE128 output of `m` (FIPS 202, 6.2), as many bytes as `out` holds, into `out`.
+/// Squeeze `out.len()` bytes of FIPS 202 SHAKE128 XOF output for message `m` into `out`.
+///
+/// Note: proved constant-time on `m` and panic-free.
 @constant_time
 pub fn shake128(m: []Secret<u8>, out: []mut Secret<u8>)
     ensures out.len() == old(out.len())
@@ -1091,7 +1042,9 @@ pub fn shake128(m: []Secret<u8>, out: []mut Secret<u8>)
     squeeze(m, 168, 0x1f, out);
 }
 
-/// The SHAKE256 output of `m` (FIPS 202, 6.2), as many bytes as `out` holds, into `out`.
+/// Squeeze `out.len()` bytes of FIPS 202 SHAKE256 XOF output for message `m` into `out`.
+///
+/// Note: proved constant-time on `m` and panic-free.
 @constant_time
 pub fn shake256(m: []Secret<u8>, out: []mut Secret<u8>)
     ensures out.len() == old(out.len())
@@ -1100,7 +1053,7 @@ pub fn shake256(m: []Secret<u8>, out: []mut Secret<u8>)
     squeeze(m, 136, 0x1f, out);
 }
 
-/// The first 32 bytes of SHAKE256(m) (FIPS 202, 6.2): output bytes of rate 136, domain 0x1f.
+/// Return the first 32 bytes of FIPS 202 SHAKE256 output for `m`.
 pub spec fn shake256_32_out(m: Seq<Secret<u8>>) [u8; 32] {
     return [
         output(m, 136, 0x1f, 0),
@@ -1138,7 +1091,7 @@ pub spec fn shake256_32_out(m: Seq<Secret<u8>>) [u8; 32] {
     ];
 }
 
-/// The SHA3-256 digest of `m` (FIPS 202, 6.1): the first 32 output bytes of rate 136, domain 0x06.
+/// Return the 32-byte FIPS 202 SHA3-256 specification digest of `m`.
 pub spec fn sha3_256_digest(m: Seq<Secret<u8>>) [u8; 32] {
     return [
         output(m, 136, 0x06, 0),
@@ -1176,7 +1129,7 @@ pub spec fn sha3_256_digest(m: Seq<Secret<u8>>) [u8; 32] {
     ];
 }
 
-/// The SHA3-512 digest of `m` (FIPS 202, 6.1): the first 64 output bytes of rate 72, domain 0x06.
+/// Return the 64-byte FIPS 202 SHA3-512 specification digest of `m`.
 pub spec fn sha3_512_digest(m: Seq<Secret<u8>>) [u8; 64] {
     return [
         output(m, 72, 0x06, 0),
@@ -1246,7 +1199,7 @@ pub spec fn sha3_512_digest(m: Seq<Secret<u8>>) [u8; 64] {
     ];
 }
 
-/// The values of the bytes of `d`.
+/// Extract the ghost byte values of a 32-byte secret array.
 pub spec fn values32(d: [Secret<u8>; 32]) [u8; 32] {
     return [
         d[0].value(),
@@ -1284,7 +1237,7 @@ pub spec fn values32(d: [Secret<u8>; 32]) [u8; 32] {
     ];
 }
 
-/// The values of the bytes of `d`.
+/// Extract the ghost byte values of a 64-byte secret array.
 pub spec fn values64(d: [Secret<u8>; 64]) [u8; 64] {
     return [
         d[0].value(),
@@ -1354,7 +1307,7 @@ pub spec fn values64(d: [Secret<u8>; 64]) [u8; 64] {
     ];
 }
 
-/// The SHA3-256 digest of `m` (FIPS 202, 6.1).
+/// Compute the 32-byte FIPS 202 SHA3-256 digest of `m` in constant time.
 @constant_time
 pub fn sha3_256(m: []Secret<u8>) [Secret<u8>; 32]
     ensures |d| values32(d) == sha3_256_digest(m.view())
@@ -1396,7 +1349,7 @@ pub fn sha3_256(m: []Secret<u8>) [Secret<u8>; 32]
     ];
 }
 
-/// The first 32 bytes of SHAKE256(m) (FIPS 202, 6.2).
+/// Compute the first 32 bytes of FIPS 202 SHAKE256 output for `m` in constant time.
 @constant_time
 pub fn shake256_32(m: []Secret<u8>) [Secret<u8>; 32]
     ensures |d| values32(d) == shake256_32_out(m.view())
@@ -1438,7 +1391,7 @@ pub fn shake256_32(m: []Secret<u8>) [Secret<u8>; 32]
     ];
 }
 
-/// The SHA3-512 digest of `m` (FIPS 202, 6.1).
+/// Compute the 64-byte FIPS 202 SHA3-512 digest of `m` in constant time.
 @constant_time
 pub fn sha3_512(m: []Secret<u8>) [Secret<u8>; 64]
     ensures |d| values64(d) == sha3_512_digest(m.view())

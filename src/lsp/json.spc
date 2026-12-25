@@ -1,58 +1,47 @@
-// JSON value + parser for the LSP: ordered key/value pair objects,
-// the iterative token-dispatch parser over an explicit value stack (no recursion,
-// depth-capped), SWAR quote/backslash/control scanning, run-copied string decoding with full \uXXXX
-// surrogate handling, and the strict error messages. Two protocol-driven deviations in dump(): strings are re-escaped on
-// output (the wire format must be valid JSON) and integral numbers print without a ".0" suffix (LSP
-// positions and ids are integers).
+// Ordered key/value JSON DOM, iterative depth-capped parser, and serializer for the LSP.
+// Uses an explicit value stack (no recursion), SWAR string scanning, and `\uXXXX` surrogate-pair
+// decoding. `dump` re-escapes strings and formats integral numbers without `.0` for LSP IDs/positions.
 import string as cstring;
 import lsp::text as text;
 
 const MAX_NESTING_DEPTH: usize = 1024;
 
-/// One ordered object member
 @derive(Clone)
 pub(package) struct JSONPair {
     pub(package) key: String,
     pub(package) value: JSON,
 }
 
-/// A JSON value. Only the active variant holds a payload, so a value is 32 bytes.
 pub(package) enum JSON {
     Null,
     Bool(bool),
     Num(f64),
     Str(String),
     Arr(Vector<JSON>),
-    Obj(Vector<JSONPair>), // members in insertion order
+    Obj(Vector<JSONPair>),
 }
 
 extend JSON {
-    /// An integer, stored as f64 (exact below 2^53).
     pub(package) const fn integer(value: i64) JSON {
         return Num(value as f64);
     }
 
-    /// A string value; `value` is copied.
     pub(package) fn str(value: str) JSON {
         return Str(String::from_str(value));
     }
 
-    /// Takes ownership of `value` (no copy): the JSON(std::string&&) constructor.
     pub(package) const fn string(value: String) JSON {
         return Str(value);
     }
 
-    /// An empty array.
     pub(package) fn array() JSON {
         return Arr(Vector::<JSON>::new());
     }
 
-    /// An empty object.
     pub(package) fn object() JSON {
         return Obj(Vector::<JSONPair>::new());
     }
 
-    /// Kind test.
     pub(package) const fn is_null(self: &Self) bool {
         return switch self {
             Null => true,
@@ -60,7 +49,6 @@ extend JSON {
         };
     }
 
-    /// Kind test.
     pub(package) const fn is_number(self: &Self) bool {
         return switch self {
             Num(_) => true,
@@ -68,7 +56,6 @@ extend JSON {
         };
     }
 
-    /// Kind test.
     pub(package) const fn is_string(self: &Self) bool {
         return switch self {
             Str(_) => true,
@@ -76,7 +63,6 @@ extend JSON {
         };
     }
 
-    /// Kind test.
     pub(package) const fn is_array(self: &Self) bool {
         return switch self {
             Arr(_) => true,
@@ -84,7 +70,6 @@ extend JSON {
         };
     }
 
-    /// Kind test.
     pub(package) const fn is_object(self: &Self) bool {
         return switch self {
             Obj(_) => true,
@@ -92,7 +77,6 @@ extend JSON {
         };
     }
 
-    /// The boolean. Panics: not a boolean.
     pub(package) const fn get_bool(self: &Self) bool {
         return switch self {
             Bool(b) => *b,
@@ -100,7 +84,6 @@ extend JSON {
         };
     }
 
-    /// The number. Panics: not a number.
     pub(package) const fn get_number(self: &Self) f64 {
         return switch self {
             Num(n) => *n,
@@ -108,7 +91,6 @@ extend JSON {
         };
     }
 
-    /// The number truncated to i64. Panics: not a number, or outside the i64 range (NaN included).
     pub(package) const fn get_i64(self: &Self) i64 {
         let n = self.get_number();
         if !in_i64_range(n) {
@@ -117,7 +99,6 @@ extend JSON {
         return n as i64;
     }
 
-    /// The string as a view. Panics: not a string.
     pub(package) const fn get_str(self: &Self) str {
         return switch self {
             Str(s) => s.as_str(),
@@ -125,7 +106,6 @@ extend JSON {
         };
     }
 
-    /// Element at `index`; panics out of bounds or on a non-array (JSON::At(size_t)).
     pub(package) const fn at(self: &Self, index: usize) &JSON {
         return switch self {
             Arr(a) => a.at(index),
@@ -133,7 +113,6 @@ extend JSON {
         };
     }
 
-    /// Member for `key`; panics when missing or on a non-object (JSON::At(string)).
     pub(package) const fn at_key(self: &Self, key: str) &JSON {
         return switch self.value(key) {
             Some(v) => v,
@@ -141,7 +120,6 @@ extend JSON {
         };
     }
 
-    /// Safe member lookup: None when absent or on a non-object (the JSON::Value analog, Option-shaped).
     pub(package) const fn value(self: &Self, key: str) Option<&JSON> {
         if let Obj(o) = self {
             for i in 0..o.len() {
@@ -153,13 +131,10 @@ extend JSON {
         return None;
     }
 
-    /// True when this object has member `key` (false for non-objects).
     pub(package) const fn contains_key(self: &Self, key: str) bool {
         return self.value(key).is_some();
     }
 
-    /// Member as integer / string view with a default: the common LSP request-field reads. A number
-    /// outside the i64 range (NaN included) also yields `dflt`.
     pub(package) const fn value_i64(self: &Self, key: str, dflt: i64) i64 {
         if let Some(v) = self.value(key) {
             if let Num(n) = v {
@@ -171,7 +146,6 @@ extend JSON {
         return dflt;
     }
 
-    /// Member `key` as a bool; false when absent or not a bool.
     pub(package) const fn value_bool(self: &Self, key: str) bool {
         if let Some(v) = self.value(key) {
             if let Bool(b) = v {
@@ -181,7 +155,6 @@ extend JSON {
         return false;
     }
 
-    /// Member `key` as a string view; empty when absent or not a string.
     pub(package) const fn value_str(self: &Self, key: str) str {
         if let Some(v) = self.value(key) {
             if let Str(s) = v {
@@ -191,7 +164,6 @@ extend JSON {
         return "";
     }
 
-    /// Element count of an array or member count of an object. Panics: a scalar.
     pub(package) const fn size(self: &Self) usize {
         return switch self {
             Arr(a) => a.len(),
@@ -200,7 +172,6 @@ extend JSON {
         };
     }
 
-    /// Append to the array; a non-array converts to one first (JSON::PushBack). Owns `value`.
     pub(package) fn push_back(self: &mut Self, value: JSON) {
         if !self.is_array() {
             *self = JSON::array();
@@ -208,8 +179,6 @@ extend JSON {
         self.items_mut().push(value);
     }
 
-    /// Set `key` to `value`, overwriting an existing member; a non-object converts to one first
-    /// (JSON::Emplace). Owns `value`.
     pub(package) fn emplace(self: &mut Self, key: str, value: JSON) {
         if !self.is_object() {
             *self = JSON::object();
@@ -224,7 +193,6 @@ extend JSON {
         o.push(JSONPair { key: String::from_str(key), value: value });
     }
 
-    /// Reserve capacity for `size` elements or members. Panics: a scalar.
     pub(package) fn reserve(self: &mut Self, size: usize) {
         switch self {
             Arr(a) => a.reserve(size),
@@ -233,7 +201,6 @@ extend JSON {
         }
     }
 
-    // The array elements. Panics: not an array.
     const fn items_mut(self: &mut Self) &mut Vector<JSON> {
         return switch self {
             Arr(a) => a,
@@ -241,7 +208,6 @@ extend JSON {
         };
     }
 
-    // The object members. Panics: not an object.
     const fn members_mut(self: &mut Self) &mut Vector<JSONPair> {
         return switch self {
             Obj(o) => o,
@@ -249,7 +215,6 @@ extend JSON {
         };
     }
 
-    // Element or member count; 0 for a scalar.
     const fn count(self: &Self) usize {
         return switch self {
             Arr(a) => a.len(),
@@ -258,14 +223,12 @@ extend JSON {
         };
     }
 
-    /// Serialize compactly (JSON::Dump).
     pub(package) fn dump(self: &Self) String {
         let mut out = String::with_capacity(256);
         self.dump_into(&mut out);
         return out;
     }
 
-    /// Append the compact serialization to `out`.
     pub(package) fn dump_into(self: &Self, out: &mut String) {
         switch self {
             Null => out.push_str("null"),
@@ -300,7 +263,6 @@ extend JSON {
 }
 
 extend JSON as Clone {
-    /// Deep copy
     pub fn clone(self: &Self) JSON {
         return switch self {
             Arr(a) => Arr(a.clone()),
@@ -314,19 +276,16 @@ extend JSON as Clone {
 }
 
 extend JSON as Default {
-    /// A JSON null
     pub fn default() JSON {
         return Null;
     }
 }
 
-// True when `n` truncates to an i64 without overflow (false for NaN: every comparison fails).
 const fn in_i64_range(n: f64) bool {
     return n >= -9223372036854775808.0 && n < 9223372036854775808.0;
 }
 
 fn dump_number(n: f64, out: &mut String) {
-    // NaN and infinity are not valid JSON: emit null so the wire format stays parseable.
     if n != n || n > 1.7976931348623157e308 || n < -1.7976931348623157e308 {
         out.push_str("null");
         return;
@@ -341,7 +300,6 @@ fn dump_number(n: f64, out: &mut String) {
     out.push_f64(n);
 }
 
-/// Append `s` as a JSON string literal: quote/backslash/control bytes escaped, raw UTF-8 kept.
 pub(package) fn dump_escaped(s: str, out: &mut String) {
     out.push_byte(b'"');
     for i in 0..s.len() {
@@ -367,7 +325,6 @@ pub(package) fn dump_escaped(s: str, out: &mut String) {
     out.push_byte(b'"');
 }
 
-// SWAR helpers (findStringStop): scan 8 bytes at a time for a quote, backslash or control byte.
 const SWAR_LO: u64 = 0x0101010101010101;
 const SWAR_HI: u64 = 0x8080808080808080;
 
@@ -418,13 +375,13 @@ struct JSONParser<'a> {
     pub(package) src: str<'a>,
     pub(package) stack: Vector<OpenFrame>,
     pub(package) root: JSON,
-    pub(package) pending_key: String, // the key waiting to be assigned
-    pub(package) candidate_key: String, // a parsed string that may become a key at the next ':'
+    pub(package) pending_key: String,
+    pub(package) candidate_key: String,
     pub(package) candidate_key_set: bool,
     pub(package) pending_key_set: bool,
     pub(package) comma_detected: bool,
     pub(package) found_data: bool,
-    pub(package) err: String, // first error message; empty = no error so far
+    pub(package) err: String,
 }
 
 extend JSONParser {
@@ -476,7 +433,6 @@ extend JSONParser {
         return &mut self.stack.index_mut(idx).val;
     }
 
-    // Attach `json` under the pending key of the open object; false on error.
     fn set_object_value(self: &mut Self, json: JSON) bool {
         if !self.comma_detected && self.top().count() != 0 {
             self.fail("Missing ',' between object members");
@@ -494,7 +450,6 @@ extend JSONParser {
         return true;
     }
 
-    // Add `json` to the open object or array; false on an error.
     fn add_value(self: &mut Self, json: JSON) bool {
         if self.top().is_object() {
             return self.set_object_value(json);
@@ -502,7 +457,6 @@ extend JSONParser {
         return self.set_array_value(json);
     }
 
-    // Append `json` to the open array; false on a comma error.
     fn set_array_value(self: &mut Self, json: JSON) bool {
         if !self.comma_detected && self.top().count() != 0 {
             self.fail("Missing ',' between array members");
@@ -513,7 +467,6 @@ extend JSONParser {
         return true;
     }
 
-    // Open a child container inside the current open object or array; false on error.
     fn open_child(self: &mut Self, child: JSON) bool {
         if self.top().is_object() {
             if !self.comma_detected && self.top().count() != 0 {
@@ -540,8 +493,6 @@ extend JSONParser {
         return true;
     }
 
-    // Close the top container frame and attach it to its parent (or `self.root` when outermost).
-    // Returns true when the root value finished.
     fn close_top(self: &mut Self) bool {
         let mut frame = self.stack.pop().unwrap();
         let val = replace(&mut frame.val, JSON::Null);
@@ -558,8 +509,6 @@ extend JSONParser {
         return false;
     }
 
-    // Decode the escaped content between src[from..to] (exclusive of the quotes): copy backslash-free
-    // runs whole (memchr), decode escapes incl. \uXXXX with strict surrogate-pair validation.
     fn parse_raw_string(self: &mut Self, from: usize, to: usize) String {
         let mut out = String::with_capacity(to - from);
         let base = self.src.ptr() as usize;
@@ -664,9 +613,6 @@ extend JSONParser {
         return code;
     }
 
-    // Validate the number in src[from..to] against the JSON grammar, then convert it with strtod: the
-    // value is correctly rounded, and an exponent past the f64 range saturates to infinity or zero at
-    // a cost linear in the digit count.
     fn parse_number(self: &mut Self, from: usize, to: usize) f64 {
         let mut p = from;
         if self.src[p] == b'-' {
@@ -721,7 +667,6 @@ extend JSONParser {
         return self.src.slice(from, to).parse_f64().unwrap();
     }
 
-    // The parseBuffer main loop over the whole (in-memory) input; returns the consumed byte count.
     fn parse_buffer(self: &mut Self) usize {
         let n = self.src.len();
         let mut i: usize = 0;
@@ -731,8 +676,6 @@ extend JSONParser {
             }
             let c = self.src[i];
             if is_ws(c) {} else if c == b'{' {
-                // Each open container holds one stack slot (the root container holds the root slot), so
-                // the stack length is the nesting depth.
                 if self.stack.len() >= MAX_NESTING_DEPTH {
                     self.fail("Nesting depth limit exceeded");
                     return i;
@@ -819,7 +762,6 @@ extend JSONParser {
                 self.candidate_key_set = false;
                 self.found_data = true;
             } else if c == b',' {
-                // A comma is valid only right after a complete member of a non-empty container.
                 if self.pending_key_set {
                     self.fail_s(format("Missing value for key '{}' in object", self.pending_key.as_str()));
                     return i;
@@ -832,7 +774,6 @@ extend JSONParser {
                     self.fail("Duplicate ','");
                     return i;
                 }
-                // The open container holds no member yet, or no container is open.
                 if self.top().count() == 0 {
                     self.fail("Unexpected ','");
                     return i;
@@ -971,8 +912,6 @@ extend JSONParser {
     }
 }
 
-/// Parse one JSON document from memory (JSONParser::Parse, string_view path). The whole input must be
-/// one value plus optional trailing whitespace.
 pub(package) fn parse(src: str) Result<JSON, String> {
     let mut p = JSONParser {
         src: src,

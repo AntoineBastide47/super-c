@@ -1,12 +1,7 @@
-// The COFF object writer for x86-64 (Windows): the header, a section per non-empty object section kind
-// and per named section, `.xdata` with each function's UNWIND_INFO and `.pdata` with its function table
-// entry, the relocations (implicit addends, in the section bytes), the symbol table (a section symbol per
-// section, then the object's symbols) and the string table. Under `-ffunction-sections` and
-// `-fdata-sections` the code and the variables split at their symbols into COMDAT sections, as clang's
-// are, each function's `.xdata` and `.pdata` associative to its code. Thread-local variables, all with their bytes,
-// go to `.tls$`, which the linker merges into the image's `.tls` (native TLS, as clang and gcc 16
-// built with it place them). The calls between functions (`ob::OCall`) go to `ob::CALLS_COFF`, which the
-// link reads and removes.
+// COFF relocatable object writer for Windows x86-64. Serializes `codegen::obj::Obj` sections,
+// `.xdata`/`.pdata` unwind tables, implicit-addend relocations, symbols, and strings into `out`.
+// Splitting (`ob::SPLIT_*`) emits COMDAT sections with associative `.xdata`/`.pdata`; TLS data
+// lands in `.tls$` and call-graph metadata in `ob::CALLS_COFF`.
 import codegen::obj as ob;
 import target::x64 as x;
 import ast::ast as ast;
@@ -36,16 +31,11 @@ const SEL_NODUPLICATES: u32 = 1;
 const SEL_ANY: u32 = 2;
 const SEL_ASSOCIATIVE: u32 = 5;
 
-// What a section of the file holds: a part of the object's sections, a frame's UNWIND_INFO (`.xdata`) or
-// function table entry (`.pdata`), or every frame's (`q` NONE32), or the calls (`ob::CALLS_COFF`).
 const CS_PART: u8 = 0;
 const CS_XDATA: u8 = 1;
 const CS_PDATA: u8 = 2;
 const CS_CALLS: u8 = 3;
 
-// A section of the file: what it holds (`kind`, the part or frame `q`), its flags, size and relocation count;
-// a COMDAT one's selection and, associative, the section number it goes with; where its bytes and its
-// relocations start (`raw`, `rat`, 0: none).
 struct CSec {
     pub(package) kind: u8,
     pub(package) q: u32,
@@ -60,7 +50,6 @@ struct CSec {
 
 extend CSec as Copy {}
 
-// The name of file section `s` of `o`.
 fn csec_name<'a>(o: &'a ob::Obj, parts: &Vector<ob::Part>, has_tls: &Vector<bool>, s: CSec) str<'a> {
     if s.kind == CS_XDATA {
         return ".xdata";
@@ -95,7 +84,6 @@ fn csec_name<'a>(o: &'a ob::Obj, parts: &Vector<ob::Part>, has_tls: &Vector<bool
     return ".bss";
 }
 
-// The flags of object section `k` of `o`.
 fn sec_flags(o: &ob::Obj, k: u8) u32 {
     let al = o.secs[k as usize].align_log2 as u32 + 1 << 20;
     if k >= ob::S_COUNT {
@@ -103,7 +91,6 @@ fn sec_flags(o: &ob::Obj, k: u8) u32 {
             return SCN_CODE | SCN_EXEC | SCN_READ | al;
         }
         if o.secs[k as usize].name.as_str().starts_with(".debug_") {
-            // Debug information: no part of the image.
             return SCN_DATA | SCN_DISCARDABLE | SCN_READ | al;
         }
         return SCN_DATA | SCN_READ | SCN_WRITE | al;
@@ -121,8 +108,6 @@ fn sec_flags(o: &ob::Obj, k: u8) u32 {
     return SCN_BSS | SCN_READ | SCN_WRITE | al;
 }
 
-// An `.xdata` section of `size` bytes and a `.pdata` one of `n` entries after it, for frame `q` (NONE32:
-// every frame), both COMDAT sections associative to section number `assoc` unless it is 0.
 fn unwind_pair(secs: &mut Vector<CSec>, q: u32, size: u64, n: u32, assoc: u32) {
     let (fl, sel) = if assoc != 0 {
         (SCN_LNK_COMDAT, SEL_ASSOCIATIVE)
@@ -146,14 +131,12 @@ fn unwind_pair(secs: &mut Vector<CSec>, q: u32, size: u64, n: u32, assoc: u32) {
     );
 }
 
-// A relocation entry: at `at`, against symbol table index `sym`, of type `ty`.
 fn put_rel(out: &mut Vector<u8>, at: u32, sym: u32, ty: u32) {
     ob::w32(out, at);
     ob::w32(out, sym);
     ob::w16(out, ty);
 }
 
-// Add `v` to the little-endian field of `n` bytes at `at` of `b` (an implicit addend).
 const fn add_field(b: &mut Vector<u8>, at: u32, n: u32, v: u64) {
     let mut cur: u64 = 0;
     for q in 0..n {
@@ -165,7 +148,6 @@ const fn add_field(b: &mut Vector<u8>, at: u32, n: u32, v: u64) {
     }
 }
 
-// The bytes a name takes in the string table: none inline (up to 8 bytes), else the name and its NUL.
 const fn str_len(name: str) u32 {
     return if name.len() <= 8 {
         0u32
@@ -174,8 +156,6 @@ const fn str_len(name: str) u32 {
     };
 }
 
-// The 8-byte name field of a symbol or section header: the name inline (up to 8 bytes), else what `long`
-// writes for the string table offset `*soff`, which then moves past the name.
 fn put_name(out: &mut Vector<u8>, soff: &mut u32, name: str, slash: bool) {
     if name.len() <= 8 {
         for i in 0..8usize {
@@ -190,7 +170,6 @@ fn put_name(out: &mut Vector<u8>, soff: &mut u32, name: str, slash: bool) {
         return;
     }
     if slash {
-        // "/<offset>" in decimal, NUL-padded, its first 8 bytes.
         let mut d: [u8; 10] = [0; 10];
         let mut n: usize = 0;
         let mut v = *soff;
@@ -217,7 +196,6 @@ fn put_name(out: &mut Vector<u8>, soff: &mut u32, name: str, slash: bool) {
     *soff += name.len() as u32 + 1;
 }
 
-// A symbol table entry: the name, value, section number, type, storage class and auxiliary entry count.
 fn put_sym(out: &mut Vector<u8>, soff: &mut u32, name: str, value: u32, sec: u32, ty: u32, class: u32, aux: u32) {
     put_name(out, soff, name, false);
     ob::w32(out, value);
@@ -227,7 +205,6 @@ fn put_sym(out: &mut Vector<u8>, soff: &mut u32, name: str, value: u32, sec: u32
     out.push(aux as u8);
 }
 
-// A long name's bytes and its NUL onto the string table.
 fn put_str(out: &mut Vector<u8>, name: str) {
     if name.len() > 8 {
         for i in 0..name.len() {
@@ -237,7 +214,7 @@ fn put_str(out: &mut Vector<u8>, name: str) {
     }
 }
 
-/// Reusable scratch buffers for `write_with`, avoiding 13 per-object vector allocations.
+/// Reusable scratch buffers for `write_with`, avoiding per-object vector allocations.
 pub(package) struct CoffScratch {
     parts: Vector<ob::Part>,
     first: Vector<u32>,
@@ -261,23 +238,19 @@ extend CoffScratch {
     }
 }
 
-/// Write object `o` as a COFF x86-64 object into `out`, its sections split at their symbols as `split`
-/// asks (`ob::SPLIT_*`). The file is laid out first, then written once at its size.
+/// Serialize `o` as a Windows x86-64 COFF object into `out`, splitting sections per `split` (`ob::SPLIT_*`).
 pub(package) fn write(o: &ob::Obj, split: u8, out: &mut Vector<u8>) {
     let mut sc = CoffScratch::new();
     write_with(o, split, out, &mut sc);
 }
 
-/// Write object `o` as a COFF x86-64 object into `out`, reusing `sc`'s buffers across objects.
+/// Serialize `o` as a Windows x86-64 COFF object into `out`, reusing `sc`'s buffers across objects.
 pub(package) fn write_with(o: &ob::Obj, split: u8, out: &mut Vector<u8>, sc: &mut CoffScratch) {
-    // The file's sections: the object's non-empty ones (or their parts), then `.xdata` and `.pdata` for
-    // the frames (a pair per frame when the code splits).
     let parts = &mut sc.parts;
     let first = &mut sc.first;
     parts.clear_copy();
     first.clear_copy();
     ob::parts_of(o, split, parts, first);
-    // Per symbol, its part (NONE32: undefined).
     let sp = &mut sc.sp;
     sp.clear_copy();
     sp.reserve(o.syms.len());
@@ -291,8 +264,6 @@ pub(package) fn write_with(o: &ob::Obj, split: u8, out: &mut Vector<u8>, sc: &mu
             },
         );
     }
-    // A part with a symbol the link must keep stays plain: the linker keeps every section but a COMDAT one
-    // nothing reaches. Track parts holding TLS symbols so custom `link_section` names still merge into `.tls`.
     let kept = &mut sc.kept;
     kept.assign_fill(parts.len(), false);
     let has_tls = &mut sc.has_tls;
@@ -321,7 +292,6 @@ pub(package) fn write_with(o: &ob::Obj, split: u8, out: &mut Vector<u8>, sc: &mu
     );
     for q in 0..parts.len() {
         let pt = parts[q];
-        // The part's own alignment in place of its section's.
         let mut fl = sec_flags(o, pt.k) & ~0x00F00000u32 | pt.al as u32 + 1 << 20;
         let comdat = pt.sym != ob::NONE32 && !kept[q];
         if comdat {
@@ -334,7 +304,6 @@ pub(package) fn write_with(o: &ob::Obj, split: u8, out: &mut Vector<u8>, sc: &mu
                 flags: fl,
                 size: pt.hi - pt.lo,
                 nrel: 0,
-                // A weak definition's section: the link keeps one of the objects' (`ob::SF_WEAK`).
                 sel: if !comdat {
                     0u32
                 } else if (o.syms[pt.sym as usize].flags & ob::SF_WEAK) != 0 {
@@ -349,7 +318,6 @@ pub(package) fn write_with(o: &ob::Obj, split: u8, out: &mut Vector<u8>, sc: &mu
         );
         parts.index_mut(q).hdr = secs.len() as u32;
     }
-    // Per frame, its `.xdata` and `.pdata` section numbers.
     let fxs = &mut sc.fxs;
     let fps = &mut sc.fps;
     fxs.clear_copy();
@@ -392,9 +360,8 @@ pub(package) fn write_with(o: &ob::Obj, split: u8, out: &mut Vector<u8>, sc: &mu
             },
         );
     }
-    // Standard COFF limits NumberOfSections to 65279 (0xFEFF). When section splitting overflows it and
-    // no weak COMDAT symbols require per-symbol sections, retry without splitting.
     if secs.len() > 0xFEFF && split != 0 {
+        // Standard COFF caps NumberOfSections at 65279 (0xFEFF); retry unsplit unless weak COMDATs require splitting.
         let mut has_weak = false;
         for y in 0..o.syms.len() {
             if (o.syms[y].flags & ob::SF_WEAK) != 0 && o.syms[y].sec != ob::NOSEC {
@@ -408,14 +375,12 @@ pub(package) fn write_with(o: &ob::Obj, split: u8, out: &mut Vector<u8>, sc: &mu
         }
     }
     assert(secs.len() <= 0xFEFF, "coff: object exceeds 65279 COFF sections");
-    // Symbol table indexes: a section symbol (with its auxiliary entry) per file section, then the
-    // object's symbols: in their order, or with the sections split each part's first one before its
-    // others, as a COMDAT section's symbol is the first that names it.
     let nsec = secs.len() as u32;
     let order = &mut sc.order;
     order.clear_copy();
     order.reserve(o.syms.len());
     for k in 0..o.syms.len() {
+        // Under COMDAT splitting, each section's defining symbol must precede other symbols in that section.
         let mut key: u64 = 0;
         if split != 0 {
             let q = sp[k];
@@ -432,7 +397,6 @@ pub(package) fn write_with(o: &ob::Obj, split: u8, out: &mut Vector<u8>, sc: &mu
     for i in 0..order.len() {
         symix[(order[i] & 0xFFFFFFFF) as usize] = 2 * nsec + i as u32;
     }
-    // The relocations by file section, each section's in the object's order (`rord` from `rfrom[s]`).
     let rsec = &mut sc.rsec;
     rsec.clear_copy();
     rsec.reserve(o.rels.len());
@@ -466,12 +430,9 @@ pub(package) fn write_with(o: &ob::Obj, split: u8, out: &mut Vector<u8>, sc: &mu
             at[s] += 1;
         }
     }
-    // Layout: the header, the section headers, then per section its bytes (4-aligned; none for `.bss`) and
-    // its relocations, then the symbol table and the string table.
     let mut at = 20 + 40 * nsec;
     let mut nstr: u32 = 4;
     for k in 0..nsec as usize {
-        // The long name: once for the header, once for the section symbol.
         nstr += 2 * str_len(csec_name(o, parts, has_tls, secs[k]));
         let s = secs.index_mut(k);
         let n = if (s.flags & SCN_BSS) != 0 {
@@ -484,7 +445,6 @@ pub(package) fn write_with(o: &ob::Obj, split: u8, out: &mut Vector<u8>, sc: &mu
             s.raw = at;
         }
         at += n;
-        // Past 65535 relocations the first entry holds their count, itself included.
         if s.nrel != 0 {
             s.rat = at;
         }
@@ -498,7 +458,6 @@ pub(package) fn write_with(o: &ob::Obj, split: u8, out: &mut Vector<u8>, sc: &mu
     let size = symtab as usize + 18 * nsyms as usize + nstr as usize;
     out.truncate(0);
     out.reserve_exact(size);
-    // The header, the section headers.
     ob::w16(out, 0x8664);
     ob::w16(out, nsec);
     ob::w32(out, 0);
@@ -521,7 +480,6 @@ pub(package) fn write_with(o: &ob::Obj, split: u8, out: &mut Vector<u8>, sc: &mu
         ob::w16(out, 0);
         ob::w32(out, s.flags | ast::pick(ovf, SCN_NRELOC_OVFL, 0));
     }
-    // Each section's bytes, its relocations' addends in them, then the relocations.
     let mut xat: u32 = 0;
     for k in 0..nsec as usize {
         let s = secs[k];
@@ -542,7 +500,6 @@ pub(package) fn write_with(o: &ob::Obj, split: u8, out: &mut Vector<u8>, sc: &mu
                     add_field(out, f, 4, rl.addend as u64);
                 } else {
                     assert(rl.kind == x::R_PC32 || rl.kind == x::R_PLT32, "coff: a relocation kind ELF alone takes");
-                    // REL32 is relative to the field's end: the addend's 4 bytes back.
                     add_field(out, f, 4, (rl.addend + 4) as u64);
                 }
             }
@@ -573,7 +530,6 @@ pub(package) fn write_with(o: &ob::Obj, split: u8, out: &mut Vector<u8>, sc: &mu
                 out.extend_from_slice(o.cfi[fr.cfi_at as usize..(fr.cfi_at + fr.cfi_len) as usize]);
             }
         } else {
-            // A function table entry per frame: its start and end, and its UNWIND_INFO in its `.xdata`.
             let (f0, f1) = if s.q == ob::NONE32 {
                 (0usize, o.frames.len())
             } else {
@@ -599,7 +555,6 @@ pub(package) fn write_with(o: &ob::Obj, split: u8, out: &mut Vector<u8>, sc: &mu
         }
     }
     assert(out.len() as u32 == symtab, "coff: the laid out size differs from the written one");
-    // Section symbols, each with its auxiliary entry: the length and the relocation count.
     for k in 0..nsec as usize {
         let s = secs[k];
         put_sym(out, &mut soff, csec_name(o, parts, has_tls, s), 0, k as u32 + 1, 0, CLASS_STATIC, 1);
@@ -636,7 +591,6 @@ pub(package) fn write_with(o: &ob::Obj, split: u8, out: &mut Vector<u8>, sc: &mu
         );
     }
     assert(soff == nstr, "coff: the string table counted differs from the one named");
-    // The string table: its size, then the long names in the order the offsets named them.
     ob::w32(out, nstr);
     for k in 0..nsec as usize {
         put_str(out, csec_name(o, parts, has_tls, secs[k]));

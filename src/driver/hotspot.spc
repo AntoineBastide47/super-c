@@ -1,12 +1,8 @@
-// `super-c hotspot`: static complexity analysis (Big-O + full symbolic expression) linked with
-// native runtime block-count profiling (`-fblock-counts` / `SC_BLOCK_PROFILE`).
-//
-// Walks the lowered Core IR (`irl::Keep`) to build per-function CFGs, dominators, natural loop
-// nests, loop bound classifications (constant, logarithmic, linear), interprocedural call graph,
-// Tarjan SCCs, and Master-Theorem recursion multipliers, then propagates both self and inclusive
-// complexity bottom-up across the call graph. When a runtime block profile is supplied or captured
-// live, links exact block execution counts, instruction-weighted self/inclusive runtime share,
-// observed loop trip counts, hottest source lines, and caller/callee hotspot chains.
+// Static complexity analysis (Big-O and symbolic cost polynomials) and runtime profile
+// linking (`super-c hotspot`). Walks lowered Core IR (`irl::Keep`) to build per-function
+// CFGs, dominators, natural loops, Tarjan SCCs, and recurrence multipliers, then optionally
+// merges native sample or `-fblock-counts` profiles and filters rewrite suggestions against
+// post-optimization LIR (`summarize_post_opt` / `apply_post_opt`).
 import ast::ast as ast;
 import lexer::token as tok;
 import lexer::token_type as tt;
@@ -52,17 +48,14 @@ const MAX_FACT_DEG: u8 = 4;
 const MAX_NN_DEG: u8 = 4;
 const MAX_POLY_TERMS: usize = 8;
 
-// ============================================================================
-// Symbolic complexity polynomial:
-//   sum of coef * (n^n)^nn_deg * (n!)^fact_deg * exp_base^n * n^deg * log(n)^log_deg
-// ============================================================================
-
+/// One symbolic complexity term: `coef * (n^n)^nn_deg * (n!)^fact_deg * exp_base^n * n^deg * log(n)^log_deg`.
+/// `exp_base == 0` denotes non-exponential; exponential terms normalize to `exp_base >= 2`.
 @derive(Copy)
 pub(package) struct Term {
     pub(package) coef: u64,
-    pub(package) nn_deg: u8, // (n^n)^nn_deg
-    pub(package) fact_deg: u8, // (n!)^fact_deg
-    pub(package) exp_base: u16, // 0 = non-exponential, >= 2 = exp_base^n (canonical)
+    pub(package) nn_deg: u8,
+    pub(package) fact_deg: u8,
+    pub(package) exp_base: u16,
     pub(package) deg: u8,
     pub(package) log_deg: u8,
 }
@@ -95,7 +88,6 @@ const fn clamp_u8(v: u32, hi: u8) u8 {
     };
 }
 
-// Strict total order on (nn_deg, fact_deg, exp_base, deg, log_deg): >0 if a dominates b, 0 iff same key.
 const fn term_order_cmp(a: Term, b: Term) i32 {
     if a.nn_deg != b.nn_deg {
         return if a.nn_deg > b.nn_deg {
@@ -261,7 +253,6 @@ extend Poly {
         self.terms = out;
     }
 
-    // O(|self| + |other|) linear merge of two already-normalized polynomials (capped at MAX_POLY_TERMS).
     pub(package) fn add(self: &Self, other: &Poly) Poly {
         let na = self.terms.len();
         let nb = other.terms.len();
@@ -324,11 +315,9 @@ extend Poly {
         return p;
     }
 
-    // Interprocedural multiplication (`site_mult * callee.incl_poly` or `scc_base * rec_factor`):
-    // prevents runaway transitive compounding across unrelated call layers (e.g. `n^13 * 256^n`):
-    // - Never multiplies two super-polynomial factors across a call boundary (keeps the dominant one).
-    // - Caps newly compounded polynomial degree at `max(4, max(a.deg, b.deg))` while preserving
-    //   any genuine single-function degree > 4.
+    /// Interprocedural multiplication across a call/SCC boundary: keeps only the dominant
+    /// super-polynomial factor (preventing runaway `2^n -> 4^n -> 256^n` compounding) and caps
+    /// newly compounded polynomial degree at `max(4, max(a.deg, b.deg))`.
     pub(package) fn mul_interproc(self: &Self, other: &Poly) Poly {
         if self.terms.len() == 0 || other.terms.len() == 0 {
             return Poly::constant(1);
@@ -342,7 +331,6 @@ extend Poly {
                 let b_super = tb.nn_deg > 0 || tb.fact_deg > 0 || tb.exp_base >= 2;
                 let mut m = term_mul(ta, tb);
                 if a_super && b_super {
-                    // Keep the asymptotically dominant super-polynomial factor instead of squaring 2^n -> 4^n -> 256^n.
                     if term_order_cmp(ta, tb) >= 0 {
                         m.nn_deg = ta.nn_deg;
                         m.fact_deg = ta.fact_deg;
@@ -401,8 +389,8 @@ extend Poly {
         return term_is_const(self.dominant());
     }
 
-    // Comparable asymptotic rank (top 32 bits = order, low 32 bits = leading coef):
-    // nn_deg (4b) > fact_deg (4b) > exp_base (9b) > deg (7b) > log_deg (8b) > coef (32b).
+    /// Pack dominant order and leading coefficient into a total-order key:
+    /// `nn_deg[63:60] | fact_deg[59:56] | exp_base[55:47] | deg[46:40] | log_deg[39:32] | coef[31:0]`.
     pub(package) const fn asymptotic_rank(self: &Self) u64 {
         let t = self.dominant();
         let nn_r: u64 = if t.nn_deg > 15 {
@@ -580,19 +568,15 @@ extend Poly {
     }
 }
 
-// ============================================================================
-// Analysis Data Structures
-// ============================================================================
-
 struct LoopInfo {
     header: u32,
-    kind: u8, // LOOP_*
+    kind: u8,
     const_trips: u64,
     ind_local: ir::LocalId,
     bound_local: ir::LocalId,
     submask_of: ir::LocalId,
     is_range: bool,
-    members: Vector<bool>, // indexed by block id
+    members: Vector<bool>,
 }
 
 struct BodyAnalysis {
@@ -641,18 +625,15 @@ struct FnRecord {
     indirect_in_loops: u32,
     self_poly: Poly,
     incl_poly: Poly,
-    // Post-optimization LIR summary (when opt >= 1)
     post_opt_seen: bool,
     post_opt_insts: u32,
     post_opt_loop_depth: u32,
-    // Per-block data kept for runtime linking
     blk_ops: Vector<u64>,
     blk_line: Vector<u32>,
     preds_off: Vector<u32>,
     preds: Vector<u32>,
     loop_headers: Vector<u32>,
     loop_members: Vector<Vector<bool>>,
-    // Runtime metrics (0 when static-only or never executed)
     rt_matched: bool,
     rt_exact_blocks: bool,
     rt_calls: u64,
@@ -664,7 +645,6 @@ struct FnRecord {
     rt_hot_pc_off: u64,
     rt_obs_max_trips: u64,
     rt_block_counts: Vector<u64>,
-    // Graph links (indices into `edges`)
     out_edges: Vector<usize>,
     in_edges: Vector<usize>,
 }
@@ -680,8 +660,8 @@ struct AlertRecord {
 
 struct RewriteSuggestion {
     kind: str<'static>,
-    reduction: str<'static>, // "order" or "coefficient"
-    confidence: str<'static>, // "exact" or "advisory"
+    reduction: str<'static>,
+    confidence: str<'static>,
     fn_idx: usize,
     file: String,
     line: u32,
@@ -769,10 +749,10 @@ pub(package) struct HotspotOpts {
     pub(package) json: bool,
     pub(package) suggest_only: bool,
     pub(package) verbose: bool,
-    pub(package) sort_by: u8, // SORT_SELF, SORT_INCL, SORT_CALLS
-    pub(package) top: usize, // 0 = all
+    pub(package) sort_by: u8,
+    pub(package) top: usize,
     pub(package) top_explicit: bool,
-    pub(package) profile_source: str<'static>, // "live", "file", "none"
+    pub(package) profile_source: str<'static>,
     pub(package) profile_name: String,
     pub(package) opt_level: i32,
     pub(package) child_exit_code: i32,
@@ -809,7 +789,7 @@ extend BinSymTable {
         }
         let s = self.syms.at(lo);
         let off = vm_addr - s.addr;
-        // Sanity cap (4 MiB max single function) so distant shared-library PCs never alias the last text symbol.
+        // 4 MiB single-function cap prevents distant shared-library PCs from aliasing the last text symbol.
         if off >= 4194304 {
             return None;
         }
@@ -864,10 +844,6 @@ extend HotspotReport {
         };
     }
 }
-
-// ============================================================================
-// Helpers: package info, naming, spans, JSON escaping
-// ============================================================================
 
 const fn pkg_info(p: &loader::Package, pkg: u16) (String, u8) {
     if pkg == loader::PKG_STD {
@@ -935,7 +911,6 @@ const fn span_line(line_starts: &Vector<u32>, src_len: usize, sp: tok::Span) u32
     return diag::line_in(line_starts, off);
 }
 
-// Verbatim text of 1-based line `line_no` (without trailing CR/LF).
 fn source_line_text(line_starts: &Vector<u32>, src: str, line_no: u32) String {
     if line_no == 0 || line_no as usize > line_starts.len() || src.len() == 0 {
         return String::new();
@@ -958,7 +933,6 @@ fn source_line_text(line_starts: &Vector<u32>, src: str, line_no: u32) String {
     return String::from_str(src.slice(ls, le));
 }
 
-// Leading whitespace prefix (spaces/tabs) of `line`.
 const fn line_leading_ws(line: str) str {
     let mut i: usize = 0;
     while i < line.len() && (line.byte_at(i) == b' ' || line.byte_at(i) == b'\t') {
@@ -967,8 +941,6 @@ const fn line_leading_ws(line: str) str {
     return line.slice(0, i);
 }
 
-// 1-based `(col, len)` of `sp` clipped to 1-based `line_no`; falls back to the trimmed content
-// span of `line_no` when `sp` is empty or lies on another line.
 const fn span_col_and_len(line_starts: &Vector<u32>, src: str, line_no: u32, sp: tok::Span) (u32, u32) {
     if line_no == 0 || line_no as usize > line_starts.len() || src.len() == 0 {
         return (1u32, 1u32);
@@ -1016,7 +988,6 @@ const fn span_col_and_len(line_starts: &Vector<u32>, src: str, line_no: u32, sp:
     return (col, slen);
 }
 
-// Replace `[col-1 .. col-1+span_len)` inside `src_line` with `repl`.
 fn replace_span_in_line(src_line: str, col: u32, span_len: u32, repl: str) String {
     if col == 0 || span_len == 0 {
         return String::new();
@@ -1033,8 +1004,6 @@ fn replace_span_in_line(src_line: str, col: u32, span_len: u32, repl: str) Strin
     return out;
 }
 
-// Extract the upper-bound expression from a simple `for <var> in 0..<expr> {` loop header line.
-// Returns empty string when the loop does not start at `0..` or the bound is not a clean single expression.
 fn extract_range_bound_from_line(line: str) String {
     let idx = line.find(" in 0..");
     if idx < 0 {
@@ -1070,7 +1039,6 @@ fn extract_range_bound_from_line(line: str) String {
         return String::new();
     }
     let raw = line.slice(s, e);
-    // Reject expressions with `..` or `&&` / `||` / comments.
     if raw.contains("..") || raw.contains("//") || raw.contains("&&") || raw.contains("||") {
         return String::new();
     }
@@ -1205,10 +1173,6 @@ fn push_padded_left(out: &mut String, s: str, width: usize) {
     out.push_str(s);
 }
 
-// ============================================================================
-// Per-Body CFG, Dominators, Natural Loops & Loop Bound Classification
-// ============================================================================
-
 fn collect_succs(b: &ir::CoreBody, u: u32, out: &mut Vector<u32>) {
     out.clear();
     let nb = b.blocks_len() as u32;
@@ -1252,7 +1216,6 @@ fn collect_succs(b: &ir::CoreBody, u: u32, out: &mut Vector<u32>) {
 }
 
 fn rpo_dfs(u: u32, succ_off: &Vector<u32>, succs: &Vector<u32>, vis: &mut Vector<bool>, post: &mut Vector<u32>) {
-    // Iterative DFS so deeply nested CFGs never risk stack overflow.
     let mut stack_node = Vector::<u32>::new();
     let mut stack_edge = Vector::<u32>::new();
     vis.set(u as usize, true);
@@ -1304,8 +1267,6 @@ const fn dominates(h: u32, mut u: u32, idom: &Vector<u32>, nb: usize) bool {
     return u == h;
 }
 
-// Extract an integer constant value from operand `op_id` if possible, chasing simple local copies
-// within block `blk` (or entry constants).
 const fn operand_const_int(b: &ir::CoreBody, src: str, op_id: ir::OperandId, blk: u32, out: &mut i64) bool {
     if op_id == ir::IR_NONE || op_id as usize >= b.operands_len() {
         return false;
@@ -1324,7 +1285,6 @@ const fn operand_const_int(b: &ir::CoreBody, src: str, op_id: ir::OperandId, blk
             return false;
         }
         let loc = pl.base;
-        // Scan statements in `blk` backwards for direct assignment `loc = const`.
         let bk = b.block(blk);
         let mut k = bk.stmt_len;
         while k > 0 {
@@ -1351,7 +1311,6 @@ const fn operand_const_int(b: &ir::CoreBody, src: str, op_id: ir::OperandId, blk
     return false;
 }
 
-// True when `d` is an immutable compile-time `const` declaration (not `static mut` or `extern`).
 const fn def_is_immutable_const(p: &loader::Package, d: ast::DefId) bool {
     if d.node == ast::NODE_NONE || d.module as usize >= p.modules.len() {
         return false;
@@ -1360,8 +1319,6 @@ const fn def_is_immutable_const(p: &loader::Package, d: ast::DefId) bool {
     return dn.kind == ast::NodeKind::NODE_CONST && !dn.as_const_def().is_static_mut && !dn.as_const_def().is_extern;
 }
 
-// True when `op_id` is a named `const` item (`ir::CK_ITEM` or immutable `const` `ir::LS_STATIC_REF`),
-// chasing simple local copies in `blk`.
 const fn operand_is_const_item(p: &loader::Package, b: &ir::CoreBody, op_id: ir::OperandId, blk: u32) bool {
     if op_id == ir::IR_NONE || op_id as usize >= b.operands_len() {
         return false;
@@ -1410,7 +1367,6 @@ const fn operand_is_const_item(p: &loader::Package, b: &ir::CoreBody, op_id: ir:
     return false;
 }
 
-// Find a constant initial assignment to `local` in predecessor blocks outside `members`.
 const fn find_const_init_before_loop(
     b: &ir::CoreBody,
     src: str,
@@ -1430,7 +1386,6 @@ const fn find_const_init_before_loop(
         if members[pr as usize] {
             continue;
         }
-        // Walk backwards along a short chain of single-predecessor setup blocks (at most 4).
         let mut cur = pr;
         let mut hit = false;
         for _step in 0..4 {
@@ -1481,7 +1436,6 @@ const fn is_cmp_op(op: u8) bool {
     return op == tt::TokenType::LessThan as u8 || op == tt::TokenType::LessThanEqual as u8 || op == tt::TokenType::GreaterThan as u8 || op == tt::TokenType::GreaterThanEqual as u8 || op == tt::TokenType::BangEqual as u8;
 }
 
-// Unwrap `RV_USE` / `RV_CAST` copies within a single block to find the underlying local.
 fn unwrap_local_in_block(b: &ir::CoreBody, op_id: ir::OperandId, blk: u32, depth: u32) ir::LocalId {
     if op_id == ir::IR_NONE || op_id as usize >= b.operands_len() {
         return ir::IR_NONE;
@@ -1520,7 +1474,6 @@ fn unwrap_local_in_block(b: &ir::CoreBody, op_id: ir::OperandId, blk: u32, depth
     return loc;
 }
 
-// Trace a local assigned outside `members` through simple `RV_USE` / `RV_CAST` copies.
 fn trace_local_source_outside(b: &ir::CoreBody, loc: ir::LocalId, members: &Vector<bool>, depth: u32) ir::LocalId {
     if loc == ir::IR_NONE || depth >= 4 || loc as usize >= b.locals_len() {
         return loc;
@@ -1563,9 +1516,6 @@ fn trace_local_source_outside(b: &ir::CoreBody, loc: ir::LocalId, members: &Vect
     return loc;
 }
 
-// True when `loc` has a constant upper-bound guard (`loc > K`, `loc >= K`, `K < loc`, `K <= loc`,
-// `loc < K`, or `loc <= K` with `1 <= K <= 16`) in a block outside `members`, bounding `1 << loc`
-// to a compile-time constant (e.g. `if cl > 8 { return 0; } for r in 0..1u64 << cl`).
 fn local_has_const_upper_bound(b: &ir::CoreBody, src: str, loc: ir::LocalId, members: &Vector<bool>, out_max: &mut u64) bool {
     if loc == ir::IR_NONE || loc as usize >= b.locals_len() {
         return false;
@@ -1606,8 +1556,6 @@ fn local_has_const_upper_bound(b: &ir::CoreBody, src: str, loc: ir::LocalId, mem
     return false;
 }
 
-// Detect whether `loc` is defined as `c << var` (returns 2 for LOOP_EXP2) or `c << K` (returns 1
-// with `*out_const = c << K`), searching `header` and blocks outside `members`.
 fn local_is_pow2_shift(
     b: &ir::CoreBody,
     src: str,
@@ -1665,7 +1613,6 @@ fn local_is_pow2_shift(
                         }
                         return 0;
                     }
-                    // Shift amount is a non-constant variable: require it to be loop-invariant.
                     let exp_loc = unwrap_local_in_block(b, rv.b, blk as u32, 0);
                     if exp_loc != ir::IR_NONE {
                         let root_exp = trace_local_source_outside(b, exp_loc, members, 0);
@@ -1692,7 +1639,6 @@ fn local_is_pow2_shift(
     return 0;
 }
 
-// Detect `sub = (sub - 1) & mask` submask enumeration inside `members`.
 fn detect_submask_loop(
     b: &ir::CoreBody,
     src: str,
@@ -1726,7 +1672,6 @@ fn detect_submask_loop(
             if la == ir::IR_NONE || lb == ir::IR_NONE {
                 continue;
             }
-            // Check both operand orders: `(sub - 1) & mask` and `mask & (sub - 1)`.
             let mut sub_cand = ir::IR_NONE;
             let mut mask_cand = ir::IR_NONE;
             for side in 0..2 {
@@ -1743,7 +1688,6 @@ fn detect_submask_loop(
                 if written[m_loc as usize] {
                     continue;
                 }
-                // Check if `dec_loc` was computed as `s - 1` earlier in `blk`.
                 let mut j = k;
                 while j > 0 {
                     j -= 1;
@@ -1774,7 +1718,6 @@ fn detect_submask_loop(
             if sub_cand == ir::IR_NONE {
                 continue;
             }
-            // Confirm `dst` is `sub_cand` or written back to `sub_cand` in `blk`.
             let mut writes_sub = dst == sub_cand;
             if !writes_sub {
                 for j in k + 1..bk.stmt_len {
@@ -1804,13 +1747,11 @@ fn detect_submask_loop(
     return false;
 }
 
-// Classify one natural loop as constant-bounded, logarithmic, linear, exponential (1 << n), or submask.
 fn classify_loop(b: &ir::CoreBody, src: str, lp: &mut LoopInfo, preds_off: &Vector<u32>, preds: &Vector<u32>) {
     let nb = b.blocks_len();
     let header = lp.header;
     let written = compute_loop_written_basic(b, &lp.members);
 
-    // 1. Check `CoreBody.ranges`: `for i in start..end` always steps by +1.
     for ri in 0..b.ranges.len() {
         let rl = b.ranges.at(ri);
         if rl.head == header {
@@ -1868,7 +1809,6 @@ fn classify_loop(b: &ir::CoreBody, src: str, lp: &mut LoopInfo, preds_off: &Vect
         }
     }
 
-    // 1b. Check submask iteration (`sub = (sub - 1) & mask`) before generic while classification.
     let mut sub_loc = ir::IR_NONE;
     let mut mask_loc = ir::IR_NONE;
     if detect_submask_loop(b, src, &lp.members, &written, &mut sub_loc, &mut mask_loc) {
@@ -1879,7 +1819,6 @@ fn classify_loop(b: &ir::CoreBody, src: str, lp: &mut LoopInfo, preds_off: &Vect
         return;
     }
 
-    // Collect locals compared in loop header's exit condition (and any constant or 1 << n bound).
     let mut cmp_locals = Vector::<ir::LocalId>::new();
     let mut has_const_bound = false;
     let mut bound_local: ir::LocalId = ir::IR_NONE;
@@ -1888,7 +1827,6 @@ fn classify_loop(b: &ir::CoreBody, src: str, lp: &mut LoopInfo, preds_off: &Vect
     let mut exp2_ind: ir::LocalId = ir::IR_NONE;
     let mut exp2_bound: ir::LocalId = ir::IR_NONE;
 
-    // Inspect header for exit comparison.
     let hbk = b.block(header);
     for k in 0..hbk.stmt_len {
         let st = b.stmt(hbk.stmt_start + k);
@@ -1955,7 +1893,6 @@ fn classify_loop(b: &ir::CoreBody, src: str, lp: &mut LoopInfo, preds_off: &Vect
         }
     }
 
-    // 2. Scan loop body for halving/doubling updates (O(log n)) and constant additive step updates.
     let mut has_log_update = false;
     let mut has_midpoint = false;
     let mut has_const_step = false;
@@ -1985,7 +1922,6 @@ fn classify_loop(b: &ir::CoreBody, src: str, lp: &mut LoopInfo, preds_off: &Vect
             let rv = b.rvalue(st.rvalue);
             if rv.kind == ir::RV_BINARY {
                 let op = rv.c;
-                // Detect halving / doubling: `x = x >> k`, `x = x / k`, `x = x << k`, `x = x * k` (k >= 1/2).
                 let is_shift = op == tt::TokenType::RightShift as u8 || op == tt::TokenType::LeftShift as u8;
                 let is_scale = op == tt::TokenType::Slash as u8 || op == tt::TokenType::Star as u8;
                 if is_shift || is_scale {
@@ -2015,7 +1951,6 @@ fn classify_loop(b: &ir::CoreBody, src: str, lp: &mut LoopInfo, preds_off: &Vect
                             if src_in_cmp && dst == src_loc {
                                 has_log_update = true;
                             } else if src_in_cmp && src_loc != ir::IR_NONE {
-                                // Record temp `dst = src_loc <op> k`; confirm only if written back to `src_loc`.
                                 scaled_tmps.push(dst);
                                 scaled_srcs.push(src_loc);
                             } else if (op == tt::TokenType::RightShift as u8 && rhs_c == 1 || op == tt::TokenType::Slash as u8 && rhs_c == 2) && cmp_locals.len() >= 2 {
@@ -2024,7 +1959,6 @@ fn classify_loop(b: &ir::CoreBody, src: str, lp: &mut LoopInfo, preds_off: &Vect
                         }
                     }
                 }
-                // Detect additive step on `exp2_ind`: `mask += c`.
                 if exp2_ind != ir::IR_NONE && (op == tt::TokenType::Plus as u8 || op == tt::TokenType::Minus as u8) {
                     let opa = b.operand(rv.a);
                     let mut sc: i64 = 0;
@@ -2035,7 +1969,6 @@ fn classify_loop(b: &ir::CoreBody, src: str, lp: &mut LoopInfo, preds_off: &Vect
                         }
                     }
                 }
-                // Detect constant step on `bound_local`: `i = i + c` or `i = i - c` (possibly via temp).
                 if has_const_bound && (op == tt::TokenType::Plus as u8 || op == tt::TokenType::Minus as u8) {
                     let opa = b.operand(rv.a);
                     let mut sc: i64 = 0;
@@ -2072,7 +2005,6 @@ fn classify_loop(b: &ir::CoreBody, src: str, lp: &mut LoopInfo, preds_off: &Vect
         }
     }
 
-    // Exponential `while mask < (1 << n)` loop check.
     if exp2_ind != ir::IR_NONE && exp2_ind_stepped && !has_log_update {
         lp.kind = LOOP_EXP2;
         lp.const_trips = 0;
@@ -2081,7 +2013,6 @@ fn classify_loop(b: &ir::CoreBody, src: str, lp: &mut LoopInfo, preds_off: &Vect
         return;
     }
 
-    // Constant-bounded `while` loop check (requires constant bound, constant init, single monotonic step).
     if has_const_bound && has_const_step && !has_log_update && bound_local_writes <= 2 && step_val > 0 {
         let mut init_v: i64 = 0;
         if find_const_init_before_loop(b, src, header, bound_local, &lp.members, preds_off, preds, &mut init_v) {
@@ -2116,7 +2047,6 @@ fn classify_loop(b: &ir::CoreBody, src: str, lp: &mut LoopInfo, preds_off: &Vect
         lp.const_trips = 0;
         return;
     }
-    // Binary search confirmation: midpoint computation + both compared locals updated inside loop.
     if has_midpoint && cmp_locals.len() >= 2 {
         let l0 = cmp_locals[0];
         let l1 = cmp_locals[1];
@@ -2169,7 +2099,6 @@ fn analyze_body(b: &ir::CoreBody, src: str, line_starts: &Vector<u32>, fn_line: 
     }
     succ_off.push(succs.len() as u32);
 
-    // Build reverse edges (predecessors) CSR.
     let mut pred_cnt = Vector::<u32>::new();
     pred_cnt.resize_default(nb);
     for u in 0..nb {
@@ -2197,8 +2126,6 @@ fn analyze_body(b: &ir::CoreBody, src: str, line_starts: &Vector<u32>, fn_line: 
         }
     }
 
-    // Mark cold blocks: contract-check chains and blocks that cannot reach any normal return
-    // (pure panic / unreachable paths).
     let mut cold = Vector::<bool>::new();
     cold.resize_default(nb);
     for ci in 0..b.contracts.len() {
@@ -2213,8 +2140,6 @@ fn analyze_body(b: &ir::CoreBody, src: str, line_starts: &Vector<u32>, fn_line: 
             cold.set(k, true);
         }
     }
-    // Backward reachability from `TM_RETURN` blocks: blocks with no path to return (e.g. panic arms)
-    // are cold unless the entire function never returns (`@noreturn` / infinite loop).
     let mut can_ret = Vector::<bool>::new();
     can_ret.resize_default(nb);
     let mut rq = Vector::<u32>::new();
@@ -2244,7 +2169,6 @@ fn analyze_body(b: &ir::CoreBody, src: str, line_starts: &Vector<u32>, fn_line: 
         }
     }
 
-    // Reachability + RPO from block 0.
     let mut vis = Vector::<bool>::new();
     vis.resize_default(nb);
     let mut post = Vector::<u32>::with_capacity(nb);
@@ -2265,7 +2189,6 @@ fn analyze_body(b: &ir::CoreBody, src: str, line_starts: &Vector<u32>, fn_line: 
         rpo.push(blk);
     }
 
-    // Cooper-Harvey-Kennedy iterative dominators.
     let mut idom = Vector::<u32>::new();
     idom.resize_default(nb);
     for i in 0..nb {
@@ -2300,7 +2223,6 @@ fn analyze_body(b: &ir::CoreBody, src: str, line_starts: &Vector<u32>, fn_line: 
         }
     }
 
-    // Natural loops: group back-edges `u -> h` where `h` dominates `u` by header `h`.
     let mut header_to_loop = Vector::<i64>::new();
     header_to_loop.resize_default(nb);
     for i in 0..nb {
@@ -2337,7 +2259,6 @@ fn analyze_body(b: &ir::CoreBody, src: str, line_starts: &Vector<u32>, fn_line: 
                         },
                     );
                 }
-                // Backwards DFS from latch `u` to header `h` to collect natural loop body.
                 let lp = loops.index_mut(li as usize);
                 if !lp.members[u] {
                     lp.members.set(u, true);
@@ -2360,8 +2281,6 @@ fn analyze_body(b: &ir::CoreBody, src: str, line_starts: &Vector<u32>, fn_line: 
         }
     }
 
-    // Classify each natural loop. Fixed-width integer operations in `std/int.spc` (`UInt<BITS>`,
-    // `Int<BITS>`) loop over compile-time limb counts (`BITS / 64`), which are O(1).
     for li in 0..loops.len() {
         if fixed_width_int {
             let lp = loops.index_mut(li);
@@ -2372,7 +2291,6 @@ fn analyze_body(b: &ir::CoreBody, src: str, line_starts: &Vector<u32>, fn_line: 
         }
     }
 
-    // Compute per-block depth, symbolic multiplier, static op count, and source line.
     let mut blk_ops = Vector::<u64>::with_capacity(nb);
     let mut blk_depth = Vector::<u32>::with_capacity(nb);
     let mut blk_mult = Vector::<Poly>::with_capacity(nb);
@@ -2415,7 +2333,6 @@ fn analyze_body(b: &ir::CoreBody, src: str, line_starts: &Vector<u32>, fn_line: 
         }
         let mut depth: u32 = 0;
         let mut mult = Poly::constant(1);
-        // Pair `LOOP_SUBMASK` nested inside matching `LOOP_EXP2` -> exact O(3^n) combined factor.
         for li in 0..loops.len() {
             let lp_sub = loops.at(li);
             if lp_sub.kind != LOOP_SUBMASK || !lp_sub.members[u] || paired_loop[li] {
@@ -2474,14 +2391,12 @@ fn analyze_body(b: &ir::CoreBody, src: str, line_starts: &Vector<u32>, fn_line: 
     };
 }
 
-// Check if a recursive call in block `blk` passes an argument computed by halving (`>> k` / `/ k`).
 const fn call_arg_is_halved(b: &ir::CoreBody, src: str, blk: u32) bool {
     let bk = b.block(blk);
     let t = bk.term;
     if t.kind != ir::TM_CALL || t.args_len == 0 {
         return false;
     }
-    // Check locals defined in `blk` (or direct operand definitions) via `>> k` or `/ k` (k >= 1/2).
     for ai in 0..t.args_len {
         let op_id = b.oper_arg(t.args_start as usize + ai as usize);
         if op_id == ir::IR_NONE || op_id as usize >= b.operands_len() {
@@ -2496,7 +2411,6 @@ const fn call_arg_is_halved(b: &ir::CoreBody, src: str, blk: u32) bool {
             continue;
         }
         let arg_loc = pl.base;
-        // Scan statements in `blk` (and block 0 if small) for `arg_loc = ... >> k` or `... / k`.
         let mut k = bk.stmt_len;
         while k > 0 {
             k -= 1;
@@ -2520,8 +2434,6 @@ const fn call_arg_is_halved(b: &ir::CoreBody, src: str, blk: u32) bool {
             }
         }
     }
-    // Fallback: check if the body computes a midpoint `(lo + hi) >> 1` or `/ 2` in `blk` (e.g.
-    // `quicksort`/`mergesort` passing `mid` or `mid + 1` to recursive calls).
     for k in 0..bk.stmt_len {
         let st = b.stmt(bk.stmt_start + k);
         if st.kind != ir::ST_ASSIGN {
@@ -2542,7 +2454,6 @@ const fn call_arg_is_halved(b: &ir::CoreBody, src: str, blk: u32) bool {
     return false;
 }
 
-// Find a local (typically a function parameter) copied into `target_loc` immediately before loop `header`.
 fn find_init_local_before_loop(
     b: &ir::CoreBody,
     header: u32,
@@ -2584,7 +2495,6 @@ fn find_init_local_before_loop(
     return ir::IR_NONE;
 }
 
-// Trace a call argument in `blk` to `(base_loc, additive_delta, is_bitwise_or)`.
 fn trace_call_arg_pattern(
     b: &ir::CoreBody,
     src: str,
@@ -2677,9 +2587,6 @@ fn trace_call_arg_pattern(
     *out_base = cur;
 }
 
-// True when `param_loc` has a constant/named-const upper guard (`depth > K`, `depth >= K`,
-// `depth < K`, `depth <= K`, or `depth >= max_depth` for a depth/fuel parameter) anywhere in `b`,
-// capping upward-counting recursion (`depth + 1`) to O(1) levels. Returns `K` (or 8 for named const) or 0.
 fn param_has_const_upper_guard(p: &loader::Package, b: &ir::CoreBody, src: str, param_loc: ir::LocalId) u64 {
     if param_loc < 1 || param_loc > b.args {
         return 0;
@@ -2740,9 +2647,6 @@ const fn is_depth_fuel_name(nm: str) bool {
     return nm == "depth" || nm == "d" || nm == "rem_depth" || nm == "max_depth" || nm == "fuel" || nm == "budget" || nm == "limit" || nm == "hops" || nm == "steps_left" || nm == "rem";
 }
 
-// True when `param_loc` is a bounded fuel/depth counter on a multi-argument structural walker
-// (`b.args >= 3`, named `depth`/`d`/`fuel`/..., and guarded by `param == 0` or `param <= 0`).
-// Never matches 1-2 arg math recurrences like `fib(n)` or `choose(n, k)`.
 fn param_is_depth_fuel(b: &ir::CoreBody, src: str, param_loc: ir::LocalId) bool {
     if b.args < 3 || param_loc < 1 || param_loc > b.args {
         return false;
@@ -2781,9 +2685,6 @@ fn param_is_depth_fuel(b: &ir::CoreBody, src: str, param_loc: ir::LocalId) bool 
     return false;
 }
 
-// Classify whether a recursive call at `blk` passes an unbounded stepped scalar parameter
-// (`2`: genuine unbounded scalar step like `fib(n-1)`, `1`: constant-capped depth/fuel parameter
-// like `depth + 1` with `depth > 8` or `depth - 1` on a structural walker, `0`: none).
 fn call_arg_stepped_kind(p: &loader::Package, b: &ir::CoreBody, src: str, ba: &BodyAnalysis, blk: u32) u8 {
     let t = b.block(blk).term;
     if t.kind != ir::TM_CALL || t.args_len == 0 {
@@ -2797,7 +2698,6 @@ fn call_arg_stepped_kind(p: &loader::Package, b: &ir::CoreBody, src: str, ba: &B
         let mut delta: i64 = 0;
         let mut is_bitor = false;
         trace_call_arg_pattern(b, src, op_id, blk, &mut base, &mut delta, &mut is_bitor);
-        // Check a unique immediate predecessor block (e.g. `let m = n - 1; ...; f(m)`).
         if delta == 0 && base != ir::IR_NONE && (base < 1 || base > b.args) {
             let ps = ba.preds_off[blk as usize];
             let pe = ba.preds_off[blk as usize + 1];
@@ -2853,15 +2753,11 @@ fn call_arg_stepped_kind(p: &loader::Package, b: &ir::CoreBody, src: str, ba: &B
     };
 }
 
-// Compute the maximum number of recursive calls to `scc_id` along any single acyclic CFG path
-// in `b` (skipping loop back-edges). Mutually exclusive `switch`/`if` arms take max(), while
-// sequential calls (`fib(n-1) + fib(n-2)`) sum().
 fn max_acyclic_path_rec_calls(b: &ir::CoreBody, ba: &BodyAnalysis, is_rec_blk: &Vector<bool>) u32 {
     let nb = ba.nb;
     if nb == 0 {
         return 0;
     }
-    // Build a loop-backedge filter: an edge `u -> v` is a back-edge if `v` is header of a loop containing `u`.
     let mut is_hdr = Vector::<bool>::new();
     is_hdr.resize_default(nb);
     for li in 0..ba.loops.len() {
@@ -2870,7 +2766,6 @@ fn max_acyclic_path_rec_calls(b: &ir::CoreBody, ba: &BodyAnalysis, is_rec_blk: &
             is_hdr.set(h, true);
         }
     }
-    // Iterative longest-path DP bounded by `nb` iterations (DAG after removing back-edges).
     let mut dp = Vector::<u32>::new();
     dp.resize_default(nb);
     for blk in 0..nb {
@@ -2900,7 +2795,6 @@ fn max_acyclic_path_rec_calls(b: &ir::CoreBody, ba: &BodyAnalysis, is_rec_blk: &
                 if s >= nb || ba.cold[s] || s == blk {
                     continue;
                 }
-                // Skip loop back-edges `blk -> s` where `s` is header of a loop containing `blk`.
                 let mut back = false;
                 if is_hdr[s] {
                     for li in 0..ba.loops.len() {
@@ -2937,12 +2831,6 @@ fn max_acyclic_path_rec_calls(b: &ir::CoreBody, ba: &BodyAnalysis, is_rec_blk: &
     return dp[0];
 }
 
-// Classify a recursive self-call inside one or more loops:
-// returns `(rec_kind, branch_base, has_bitmask)`:
-// - `REC_IN_LOOP_CONST` (O(K^n)) when enclosed only by constant-bounded loops with product K >= 2 AND a stepped scalar arg
-// - `REC_FACTORIAL` (O(n!)) for shrinking-start/end range loops or visited-bitmask recursion
-// - `REC_SUPER_EXP` (O(n^n)) for non-shrinking `0..n` loops with a separate decrementing/incrementing depth param
-// - `REC_TREE` (O(n)) fallback for general recursion inside a loop (e.g. tree/AST/directory traversal)
 fn classify_rec_in_loop(p: &loader::Package, b: &ir::CoreBody, src: str, ba: &BodyAnalysis, call_blk: u32) (
     u8,
     u8,
@@ -3015,19 +2903,15 @@ fn classify_rec_in_loop(p: &loader::Package, b: &ir::CoreBody, src: str, ba: &Bo
             base = trace_local_source_outside(b, base, &lp.members, 0);
         }
 
-        // Factorial pattern 3: visited bitmask (`mask | (1 << i)` passed into the same `mask` param).
         if is_bitor && base == param_loc && lp.bound_local != ir::IR_NONE {
             return (REC_FACTORIAL, 0, true);
         }
-        // Factorial pattern 1: shrinking start (`for i in start..n { rec(start + 1, n); }` or `i + 1`).
         if ind_init_param >= 1 && ind_init_param <= b.args && param_loc == ind_init_param && delta > 0 && (base == ind_init_param || base == lp.ind_local) {
             return (REC_FACTORIAL, 0, false);
         }
-        // Factorial pattern 2: shrinking end (`for i in 0..rem { rec(rem - 1); }`).
         if bound_param >= 1 && bound_param <= b.args && param_loc == bound_param && delta < 0 && base == bound_param {
             return (REC_FACTORIAL, 0, false);
         }
-        // Track super-exponential components: bound param `n` passed unchanged, other param stepped.
         if bound_param >= 1 && bound_param <= b.args && param_loc == bound_param && delta == 0 && base == bound_param {
             bound_passed_unchanged = true;
         }
@@ -3037,7 +2921,6 @@ fn classify_rec_in_loop(p: &loader::Package, b: &ir::CoreBody, src: str, ba: &Bo
     }
 
     if bound_passed_unchanged && other_param_stepped {
-        // Check if loop body marks/unmarks a visited array around the call (backtracking -> O(n!)).
         let mut has_mut_before = false;
         let mut has_mut_after = false;
         for blk in 0..ba.nb {
@@ -3080,8 +2963,6 @@ fn classify_rec_in_loop(p: &loader::Package, b: &ir::CoreBody, src: str, ba: &Bo
     return (REC_TREE, 0, false);
 }
 
-// Divide a polynomial by one factor of `n` (for recurrences `T(n) = n * T(n-1) + O(n)` where the
-// loop driving the recursion already contributed one `n` factor to `self_poly`).
 fn poly_div_n(p: &Poly) Poly {
     if p.terms.len() == 0 {
         return Poly::constant(1);
@@ -3114,10 +2995,6 @@ const fn rec_in_loop_rank(rk: u8, b: u8) u32 {
     }
     return 0;
 }
-
-// ============================================================================
-// Tarjan SCC on Call Graph (outputs SCCs in reverse topological order: callees first)
-// ============================================================================
 
 struct TarjanState {
     index: u32,
@@ -3192,10 +3069,6 @@ fn compute_sccs(fns: &Vector<FnRecord>, edges: &Vector<CallEdge>) (Vector<u32>, 
     return (comp, sccs);
 }
 
-// ============================================================================
-// Runtime Profile (`SC_BLOCK_PROFILE`) Parsing & Linking
-// ============================================================================
-
 struct ProfileEntry {
     name: String,
     counts: Vector<u64>,
@@ -3214,7 +3087,6 @@ fn parse_block_profile(text: str) Vector<ProfileEntry> {
             rest.slice(0, nl as usize)
         };
         at += line.len() + 1;
-        // Strip optional trailing '\r'.
         let trimmed = if line.len() != 0 && line.byte_at(line.len() - 1) == b'\r' {
             line.slice(0, line.len() - 1)
         } else {
@@ -3256,7 +3128,6 @@ fn parse_block_profile(text: str) Vector<ProfileEntry> {
                         pe.counts.set(k, pe.counts[k].saturating_add(cs[k]));
                     }
                 } else {
-                    // Sum total into block 0 if block counts differ across appended runs.
                     let mut tot: u64 = 0;
                     for k in 0..cs.len() {
                         tot = tot.saturating_add(cs[k]);
@@ -3365,7 +3236,6 @@ fn sym_order_less(addrs: &Vector<u64>, names: &Vector<String>, a: usize, b: usiz
     }
     let an = names.at(a).as_str();
     let bn = names.at(b).as_str();
-    // Prefer longer (more specific) symbol names at identical addresses.
     if an.len() != bn.len() {
         return an.len() > bn.len();
     }
@@ -3450,7 +3320,6 @@ pub(package) fn load_binary_symbols(bin_path: str) BinSymTable {
 
     let magic = rd_u32_le(b, 0);
     if magic == 0xfeedfacfu32 {
-        // Mach-O 64-bit little-endian.
         let ncmds = rd_u32_le(b, 16) as usize;
         let mut off: usize = 32;
         let mut symoff: usize = 0;
@@ -3458,7 +3327,7 @@ pub(package) fn load_binary_symbols(bin_path: str) BinSymTable {
         let mut stroff: usize = 0;
         let mut strsize: usize = 0;
         let mut text_sect = Vector::<bool>::new();
-        text_sect.push(false); // 1-based section index 0 = NO_SECT
+        text_sect.push(false);
         for _ci in 0..ncmds {
             if off + 8 > b.len() {
                 break;
@@ -3469,7 +3338,6 @@ pub(package) fn load_binary_symbols(bin_path: str) BinSymTable {
                 break;
             }
             if cmd == 0x19 && cmdsize >= 72 {
-                // LC_SEGMENT_64
                 let segname = rd_cstr_at(b, off + 8, off + 24);
                 let is_text = segname == "__TEXT";
                 let nsects = rd_u32_le(b, off + 64) as usize;
@@ -3477,7 +3345,6 @@ pub(package) fn load_binary_symbols(bin_path: str) BinSymTable {
                     text_sect.push(is_text);
                 }
             } else if cmd == 0x02 && cmdsize >= 24 {
-                // LC_SYMTAB
                 symoff = rd_u32_le(b, off + 8) as usize;
                 nsyms = rd_u32_le(b, off + 12) as usize;
                 stroff = rd_u32_le(b, off + 16) as usize;
@@ -3496,7 +3363,6 @@ pub(package) fn load_binary_symbols(bin_path: str) BinSymTable {
                 let n_type = b.byte_at(eo + 4);
                 let n_sect = b.byte_at(eo + 5) as usize;
                 let n_val = rd_u64_le(b, eo + 8);
-                // Non-STAB (`(n_type & 0xE0) == 0`) defined section symbol (`(n_type & 0x0E) == 0x0E`).
                 if (n_type & 0xE0) != 0 || (n_type & 0x0E) != 0x0E || n_sect == 0 || n_val == 0 {
                     continue;
                 }
@@ -3507,7 +3373,6 @@ pub(package) fn load_binary_symbols(bin_path: str) BinSymTable {
                 if raw.len() == 0 || raw == "__mh_execute_header" || raw == "_mh_execute_header" {
                     continue;
                 }
-                // Mach-O C symbols carry a leading `_`.
                 let clean = if raw.byte_at(0) == b'_' && raw.len() > 1 {
                     raw.slice(1, raw.len())
                 } else {
@@ -3520,7 +3385,6 @@ pub(package) fn load_binary_symbols(bin_path: str) BinSymTable {
     } else if b.byte_at(0) == 0x7f && b.byte_at(1) == b'E' && b.byte_at(2) == b'L' && b.byte_at(3) == b'F' && b.byte_at(
         4,
     ) == 2 {
-        // ELF 64-bit little-endian.
         let shoff = rd_u64_le(b, 40) as usize;
         let shent = rd_u16_le(b, 58) as usize;
         let shnum = rd_u16_le(b, 60) as usize;
@@ -3531,9 +3395,8 @@ pub(package) fn load_binary_symbols(bin_path: str) BinSymTable {
                 let h = shoff + si * shent;
                 let sh_type = rd_u32_le(b, h + 4);
                 let sh_flags = rd_u64_le(b, h + 8);
-                exec_sect.push((sh_flags & 4) != 0); // SHF_EXECINSTR
+                exec_sect.push((sh_flags & 4) != 0);
                 if sh_type == 2 {
-                    // SHT_SYMTAB
                     sym_sh = h;
                 }
             }
@@ -3575,8 +3438,6 @@ pub(package) fn load_binary_symbols(bin_path: str) BinSymTable {
             }
         }
     } else if b.byte_at(0) == b'M' && b.byte_at(1) == b'Z' {
-        // PE / COFF symbol table (when unstripped). `std::rt::sampler::image_slide()` returns the
-        // runtime image base (`GetModuleHandleA(null)`), so `pc - slide` is an RVA relative to 0.
         let pe = rd_u32_le(b, 0x3c) as usize;
         if pe + 24 <= b.len() && b.byte_at(pe) == b'P' && b.byte_at(pe + 1) == b'E' && b.byte_at(pe + 2) == 0 && b.byte_at(
             pe + 3,
@@ -3596,7 +3457,7 @@ pub(package) fn load_binary_symbols(bin_path: str) BinSymTable {
                     let sh = sec_off + si * 40;
                     sec_rva.push(rd_u32_le(b, sh + 12));
                     let ch = rd_u32_le(b, sh + 36);
-                    sec_exec.push((ch & 0x20000000u32) != 0); // IMAGE_SCN_MEM_EXECUTE
+                    sec_exec.push((ch & 0x20000000u32) != 0);
                 }
                 let str_off = sym_off + nsyms * 18;
                 let mut i: usize = 0;
@@ -3609,8 +3470,6 @@ pub(package) fn load_binary_symbols(bin_path: str) BinSymTable {
                     let sec_num = rd_u16_le(b, eo + 12) as i16;
                     let sclass = b.byte_at(eo + 16);
                     let aux = b.byte_at(eo + 17) as usize;
-                    // Keep only external (2) and static (3) defined executable symbols, skipping
-                    // section/debug markers (`.text`, `.bf`, `.ef`, `.L...`).
                     if (sclass == 2 || sclass == 3) && sec_num > 0 && sec_num as usize < sec_exec.len() && sec_exec[sec_num as usize] {
                         let z = rd_u32_le(b, eo);
                         let nm = if z == 0 {
@@ -3659,8 +3518,6 @@ fn strip_first_mod_prefix(s: str) str {
     return s;
 }
 
-// Fast O(segments) lookup of a runtime symbol name (from block-counts, binary symtab, or `dladdr`)
-// into `fns` via exact, `main` alias, stripped module prefix, and monomorphized base-name maps.
 fn resolve_fn_index(
     raw_name: str,
     exact_map: &Map<String, usize>,
@@ -3674,7 +3531,6 @@ fn resolve_fn_index(
     } else {
         raw_name
     };
-    // Strip LIR optimizer specialization/clone suffixes (`.cp1`, `.cold`, `.v2`, etc.).
     let dot = pnm0.find(".");
     let pnm = if dot > 0 {
         pnm0.slice(0, dot as usize)
@@ -3682,14 +3538,12 @@ fn resolve_fn_index(
         pnm0
     };
     let key = String::from_str(pnm);
-    // 1. Exact mangled symbol match.
     switch exact_map.get(&key) {
         Some(idx) => {
             return (*idx) as i64;
         },
         None => {},
     }
-    // 2. Entry `main` alias (`__sc_user_main`, `__sc_main`, or `main`).
     if pnm == "main" || pnm == "__sc_user_main" || pnm == "__sc_main" {
         let mk = String::from_str("main");
         switch exact_map.get(&mk) {
@@ -3699,7 +3553,6 @@ fn resolve_fn_index(
             None => {},
         }
     }
-    // 3. Stripped leading module prefix match (`mod__fn` <-> `fn`).
     let stripped = strip_first_mod_prefix(pnm);
     if stripped.len() != pnm.len() {
         let sk = String::from_str(stripped);
@@ -3719,7 +3572,6 @@ fn resolve_fn_index(
             },
         }
     }
-    // 4. Monomorphized generic instance match: strip trailing `__<type_args>` segments in O(segments).
     let mut end = pnm.len();
     while end > 2 {
         let mut found_sep: i64 = -1;
@@ -3768,8 +3620,6 @@ fn resolve_fn_index(
     return -1;
 }
 
-// Parse and apply an `SC_SAMPLE_PROFILE 1` file (from `std::rt::sampler`) using `bin_syms` + `SYM` fallbacks.
-// Returns `(hz, total_samples, matched_unique_fns, total_stacks, ext_samples)`.
 fn apply_sample_profile(
     fns: &mut Vector<FnRecord>,
     edges: &mut Vector<CallEdge>,
@@ -3783,15 +3633,12 @@ fn apply_sample_profile(
     let mut total_samples: u64 = 0;
     let mut total_stacks: usize = 0;
     let mut sym_fallback = Map::<u64, (String, u64)>::new();
-    // Cache resolved PC -> (fn_idx or -1, byte_offset, ext_name).
     let mut pc_fn_cache = Map::<u64, i64>::new();
     let mut pc_off_cache = Map::<u64, u64>::new();
     let mut pc_ext_cache = Map::<u64, String>::new();
     let mut ext_map = Map::<String, usize>::new();
     let mut ext_samples = Vector::<ExtSample>::new();
-    // Per-function hottest PC offset tracking: key = (fi << 32) | (off & 0xffffffff).
     let mut hot_pc_counts = Map::<u64, u64>::new();
-    // Edge lookup map: key = (caller << 32) | callee -> first edge index.
     let mut edge_map = Map::<u64, usize>::new();
     for ei in 0..edges.len() {
         let e = edges.at(ei);
@@ -3801,7 +3648,6 @@ fn apply_sample_profile(
         }
     }
 
-    // Pass 1: header (`HZ`, `SLIDE`) and `SYM` fallback records.
     let mut pos: usize = 0;
     while pos < profile_text.len() {
         let mut nl = pos;
@@ -3822,7 +3668,6 @@ fn apply_sample_profile(
         } else if line.starts_with("SLIDE ") {
             slide = parse_hex_u64(line.slice(6, line.len()));
         } else if line.starts_with("SYM ") {
-            // `SYM <hex_pc> <hex_saddr> <name>`
             let rest = line.slice(4, line.len());
             let sp1 = rest.find(" ");
             if sp1 > 0 {
@@ -3840,7 +3685,6 @@ fn apply_sample_profile(
         }
     }
 
-    // Pass 2: aggregate `STACK <count> <pc0> <pc1> ...` lines.
     pos = 0;
     let mut stack_fns = Vector::<i64>::new();
     let mut seen_fns = Vector::<usize>::new();
@@ -3994,7 +3838,6 @@ fn apply_sample_profile(
             depth += 1;
         }
 
-        // Attribute stack transitions `(caller = stack[k+1], callee = stack[k])` to static call edges.
         if stack_fns.len() >= 2 {
             for k in 0..stack_fns.len() - 1 {
                 let callee = stack_fns[k];
@@ -4012,7 +3855,6 @@ fn apply_sample_profile(
         }
     }
 
-    // Sort external hotspots by self_samples descending.
     for i in 1..ext_samples.len() {
         let mut j = i;
         while j > 0 && ext_samples.at(j).self_samples > ext_samples.at(j - 1).self_samples {
@@ -4109,7 +3951,6 @@ fn apply_runtime_profile(
                 }
             }
         } else {
-            // Block layout changed (e.g. `-O2` inlining or monomorphized body): keep weighted estimate.
             let mut avg_ops: u64 = 1;
             if f.nb != 0 {
                 let mut sum_o: u64 = 0;
@@ -4122,7 +3963,6 @@ fn apply_runtime_profile(
                 }
             }
             f.rt_self_ops = f.rt_self_ops.saturating_add(bsum.saturating_mul(avg_ops));
-            // Estimate observed max trip count from max block / entry count.
             let mut mx: u64 = 0;
             for b in 0..pe.counts.len() {
                 if pe.counts[b] > mx {
@@ -4145,7 +3985,6 @@ fn apply_runtime_profile(
         }
     }
 
-    // Finalize exact per-block ops, hottest block line, and observed loop trip counts.
     let mut total_ops: u64 = 0;
     let mut total_blocks: u64 = 0;
     for fi in 0..fns.len() {
@@ -4173,7 +4012,6 @@ fn apply_runtime_profile(
                 f.rt_hottest_execs = hot_execs;
                 f.rt_hottest_line = hot_line;
             }
-            // Compute observed average trip count per natural loop: header execs / preheader entries.
             for li in 0..f.loop_headers.len() {
                 let h = f.loop_headers[li] as usize;
                 let mem = f.loop_members.at(li);
@@ -4205,7 +4043,6 @@ fn apply_runtime_profile(
         total_blocks = total_blocks.saturating_add(f.rt_blocks);
     }
 
-    // Weight call edges by exact caller block execution count when available.
     for ei in 0..edges.len() {
         let caller = edges.at(ei).caller;
         let callee = edges.at(ei).callee;
@@ -4226,8 +4063,6 @@ fn apply_runtime_profile(
         edges.index_mut(ei).runtime_calls = rc;
     }
 
-    // Propagate inclusive runtime ops bottom-up across the SCC condensation DAG.
-    // Precompute total incoming edge runtime calls per function (from outside its SCC).
     let mut in_calls_total = Vector::<u64>::new();
     in_calls_total.resize_default(fns.len());
     for ei in 0..edges.len() {
@@ -4259,7 +4094,6 @@ fn apply_runtime_profile(
                 let share = if denom == 0 {
                     child_incl
                 } else {
-                    // Use overflow-safe scaling: divide first if huge.
                     if child_incl > 1000000000000 {
                         (child_incl / denom).saturating_mul(e.runtime_calls)
                     } else {
@@ -4302,10 +4136,6 @@ fn apply_runtime_profile(
 
     return (total_ops, total_blocks, matched_entries);
 }
-
-// ============================================================================
-// Master Analysis Entrypoint: Static Complexity + Optional Runtime Profile Link
-// ============================================================================
 
 struct ModLinesCtx {
     p: *const loader::Package,
@@ -4464,6 +4294,9 @@ fn finish_kept_record(
     analyses.push(ba);
 }
 
+/// Run Core IR static complexity analysis, interprocedural SCC propagation, optional runtime
+/// profile linking (auto-detecting sample vs block-count profiles), and rewrite suggestion generation.
+/// Functions are assembled in canonical `(module, node)` order so output is independent of worker count.
 pub(package) fn analyze(
     p: &loader::Package,
     keep: &irl::Keep,
@@ -4517,8 +4350,6 @@ pub(package) fn analyze(
     let mut def_to_fn = Map::<u64, usize>::new();
     let mut analyses = Vector::<BodyAnalysis>::new();
 
-    // Pre-scan interface declarations so interface default methods (e.g. `Eq::eq` calling
-    // `reflect_any_eq`) are never misclassified as same-type branching self-recursion.
     let mut iface_methods = Set::<u64>::new();
     for m in 0..nmods {
         let md = p.modules.at(m);
@@ -4547,9 +4378,6 @@ pub(package) fn analyze(
         }
     }
 
-    // 1. Analyze every kept Core IR body individually, then assemble in canonical `(module, node)`
-    // order so parallel `borrowck_all` worker completion order never affects `fns`, `callers`,
-    // or suggestion ordering (`--jobs=1` == `--jobs=N`).
     let nk = keep.kept.len();
     let mut order = Vector::<u128>::with_capacity(nk);
     for ki in 0..nk {
@@ -4635,7 +4463,6 @@ pub(package) fn analyze(
         }
     }
 
-    // 2. Build call graph edges + detect allocations/indirect calls inside loops.
     let mut edges = Vector::<CallEdge>::new();
     let mut alerts = Vector::<AlertRecord>::new();
     for fi in 0..fns.len() {
@@ -4685,8 +4512,6 @@ pub(package) fn analyze(
                     switch def_to_fn.get(&ckey) {
                         Some(cidx) => {
                             let callee = *cidx;
-                            // Skip polymorphic interface default methods (`Eq::eq`, etc.): monomorphized
-                            // calls dispatch to concrete `T::eq` (O(1)), not recursive `reflect_any_eq`.
                             if !fns.at(callee).is_iface_default {
                                 let ei = edges.len();
                                 edges.push(
@@ -4712,7 +4537,6 @@ pub(package) fn analyze(
                 }
             }
         }
-        // Tail-call jumps (`b.tail_jumps`) represent direct tail self-recursion.
         for ti in 0..b.tail_jumps.len() {
             let tblk = b.tail_jumps[ti] as usize;
             if tblk < ba.nb && !ba.cold[tblk] {
@@ -4735,12 +4559,10 @@ pub(package) fn analyze(
         }
     }
 
-    // 3. Tarjan SCCs + bottom-up interprocedural complexity propagation + recursion classification.
     let (comp, sccs) = compute_sccs(&fns, &edges);
 
     for si in 0..sccs.len() {
         let grp = sccs.at(si);
-        // Check if this SCC is recursive (size > 1 or self-edge).
         let mut is_rec = grp.len() > 1;
         let mut max_path_rec_sites: u32 = 0;
         let mut any_tail = false;
@@ -4809,7 +4631,6 @@ pub(package) fn analyze(
             }
         }
 
-        // First compute base inclusive cost from self + non-SCC outgoing edges.
         let mut scc_base = Poly::zero();
         for gi in 0..grp.len() {
             let u = grp[gi];
@@ -4826,8 +4647,6 @@ pub(package) fn analyze(
             scc_base = scc_base.add(&inc);
         }
 
-        // Bottom-up interprocedural purity: an SCC is pure iff every member is locally pure and
-        // every outgoing call to another SCC is pure.
         let mut scc_pure = true;
         for gi in 0..grp.len() {
             let u = grp[gi];
@@ -4853,7 +4672,6 @@ pub(package) fn analyze(
         }
 
         if is_rec {
-            // Apply recurrence / Master Theorem factor.
             let mut rec_kind = REC_LINEAR;
             let mut branch_b: u8 = 0;
             let mut rec_factor = Poly::var_n();
@@ -4875,15 +4693,11 @@ pub(package) fn analyze(
                     rec_kind = REC_BOUNDED;
                     rec_factor = Poly::constant(8);
                 } else {
-                    // Tree / AST / directory traversal (`for child in children { walk(child) }`):
-                    // total work across the tree is linear in node count O(n), not O(2^n).
                     rec_kind = REC_TREE;
                     rec_factor = Poly::var_n();
                     div_one_n = true;
                 }
             } else if max_path_rec_sites >= 2 && any_halved {
-                // Divide-and-conquer T(n) = 2*T(n/2) + f(n):
-                // f(n) = O(1) -> O(n); f(n) = O(n) -> O(n log n); f(n) = O(n^k), k>=2 -> O(n^k).
                 rec_kind = REC_DIV_CONQ;
                 let dom = scc_base.dominant();
                 if dom.deg == 0 && dom.log_deg == 0 {
@@ -4894,21 +4708,16 @@ pub(package) fn analyze(
                     rec_factor = Poly::constant(2);
                 }
             } else if max_path_rec_sites >= 2 && any_stepped_scalar {
-                // True scalar branching recursion T(n) = b*T(n-1) + f(n) -> O(b^n).
                 rec_kind = REC_BRANCH;
                 branch_b = clamp_u8(max_path_rec_sites, 8);
                 rec_factor = Poly::exp_n(branch_b);
             } else if any_const_capped && !any_stepped_scalar {
-                // Constant-depth-capped recursion (`depth > K` or `depth == 0` fuel guard): O(1) depth.
                 rec_kind = REC_BOUNDED;
                 rec_factor = Poly::constant(8);
             } else if max_path_rec_sites >= 2 {
-                // Multi-branch structural tree/AST traversal (disjoint subtrees) -> O(n).
                 rec_kind = REC_TREE;
                 rec_factor = Poly::var_n();
             } else if any_halved {
-                // Single halving recursion T(n) = T(n/2) + f(n):
-                // f(n) = O(1) -> O(log n); f(n) = O(n^k), k>=1 -> O(n^k).
                 rec_kind = REC_LOG;
                 let dom = scc_base.dominant();
                 if dom.deg == 0 {
@@ -4938,7 +4747,6 @@ pub(package) fn analyze(
                 fns.index_mut(u).recursion = rec_kind;
                 fns.index_mut(u).rec_branch_factor = branch_b;
                 fns.index_mut(u).rec_has_bitmask = best_loop_bitmask;
-                // Update direct self complexity too so self reflects recursive work.
                 let self_adj = if div_one_n {
                     poly_div_n(&fns.at(u).self_poly)
                 } else {
@@ -4976,7 +4784,6 @@ pub(package) fn analyze(
         }
     }
 
-    // 4. Link runtime profile if provided (auto-detects native sample profile vs block-count profile).
     let mut total_rt_ops: u64 = 0;
     let mut total_rt_blocks: u64 = 0;
     let mut matched_entries: usize = 0;
@@ -5006,8 +4813,6 @@ pub(package) fn analyze(
         }
     }
 
-    // 5. Generate complexity-amplification alerts (callee with non-O(1) self work called inside a
-    // non-O(1) loop — avoids cascading 30,000 alerts through O(1) wrapper chains).
     for ei in 0..edges.len() {
         let e = edges.at(ei);
         if e.loop_depth == 0 || e.site_mult.is_const_order() {
@@ -5040,8 +4845,6 @@ pub(package) fn analyze(
         }
     }
 
-    // 6. Rank functions deterministically before collecting rewrite suggestions so the hottest
-    // sampled / highest-complexity functions are always scanned first regardless of lowering order.
     let mut ranked = Vector::<usize>::with_capacity(fns.len());
     for i in 0..fns.len() {
         ranked.push(i);
@@ -5057,7 +4860,6 @@ pub(package) fn analyze(
         ranked.set(j, key);
     }
 
-    // 7. Generate complexity-lowering rewrite suggestions (order + coefficient) in ranked order.
     let mut suggestions = collect_rewrite_suggestions(
         p,
         keep,
@@ -5070,8 +4872,6 @@ pub(package) fn analyze(
         &mod_lines,
         include_std,
     );
-    // In native sampling mode, attribute each suggestion's runtime weight from its owning
-    // function's self CPU samples so cold wrappers (0 self samples) do not outrank hot kernels.
     if is_sample {
         for i in 0..suggestions.len() {
             let sg = suggestions.index_mut(i);
@@ -5081,7 +4881,6 @@ pub(package) fn analyze(
         }
     }
 
-    // Sort & deduplicate alerts by (kind, file, line).
     for i in 1..alerts.len() {
         let mut j = i;
         while j > 0 && alert_ranks_before(alerts.at(j), alerts.at(j - 1), use_rt) {
@@ -5110,7 +4909,6 @@ pub(package) fn analyze(
     }
     alerts = dedup_alerts;
 
-    // Sort & deduplicate rewrite suggestions by (fn_idx, line, kind).
     for i in 1..suggestions.len() {
         let mut j = i;
         while j > 0 && suggestion_ranks_before(suggestions.at(j), suggestions.at(j - 1), use_rt) {
@@ -5122,7 +4920,6 @@ pub(package) fn analyze(
     let mut seen_sugs = Set::<String>::new();
     for i in 0..suggestions.len() {
         let sg = suggestions.at(i);
-        // Drop any "order" suggestion whose displayed Big-O does not actually improve.
         if sg.reduction == "order" && sg.before_big_o == sg.after_big_o {
             continue;
         }
@@ -5154,12 +4951,6 @@ pub(package) fn analyze(
     };
 }
 
-// ============================================================================
-// Purity Analysis & Complexity-Lowering Rewrite Suggestion Engine
-// ============================================================================
-
-// True when `b` has no local side effects: not extern/unsafe, no inline asm, no deref writes, no
-// static/global refs, no indirect calls, and no calls outside `def_to_fn` (unless `const fn`).
 fn body_locally_pure(p: &loader::Package, b: &ir::CoreBody, def_to_fn: &Map<u64, usize>) bool {
     if b.asms.len() != 0 || b.owner.node == ast::NODE_NONE || b.owner.module as usize >= p.modules.len() {
         return false;
@@ -5192,7 +4983,6 @@ fn body_locally_pure(p: &loader::Package, b: &ir::CoreBody, def_to_fn: &Map<u64,
             if b.local(dpl.base).storage == ir::LS_STATIC_REF {
                 return false;
             }
-            // Any write through a dereference (`*p = ...` or mut ref parameter write) is a side effect.
             for j in 0..dpl.proj_len {
                 if b.proj(dpl.proj_start + j).kind == ir::PJ_DEREF {
                     return false;
@@ -5264,7 +5054,6 @@ fn local_name_text(b: &ir::CoreBody, src: str, loc: ir::LocalId) String {
     return String::new();
 }
 
-// True when local `loc` in `b` has a mutable reference (`&mut T`) or mutable pointer (`*mut T`) type.
 const fn local_is_mut_ref_or_ptr(a: &ast::Ast, b: &ir::CoreBody, loc: ir::LocalId) bool {
     if loc == ir::IR_NONE || loc as usize >= b.locals_len() {
         return false;
@@ -5277,7 +5066,6 @@ const fn local_is_mut_ref_or_ptr(a: &ast::Ast, b: &ir::CoreBody, loc: ir::LocalI
     return (ty.kind == ast::TypeKind::TYPE_REFERENCE || ty.kind == ast::TypeKind::TYPE_POINTER) && ty.qualifier == ast::TypeQualifier::TYPE_QUAL_MUT as u8;
 }
 
-// Basic loop-written locals (direct assigns, `&mut`/`*mut` borrows, call destinations, drops).
 fn compute_loop_written_basic(b: &ir::CoreBody, members: &Vector<bool>) Vector<bool> {
     let mut written = Vector::<bool>::new();
     written.resize_default(b.locals_len());
@@ -5314,8 +5102,6 @@ fn compute_loop_written_basic(b: &ir::CoreBody, members: &Vector<bool>) Vector<b
     return written;
 }
 
-// Compute every local potentially mutated (or mutably borrowed / passed as `&mut`/`*mut` to a
-// non-pure call / dropped) inside `members`.
 fn compute_loop_written(
     p: &loader::Package,
     b: &ir::CoreBody,
@@ -5332,9 +5118,6 @@ fn compute_loop_written(
         }
         let t = b.block(blk as u32).term;
         if t.kind == ir::TM_CALL {
-            // Check whether callee is known pure; if not, any `&mut`/`*mut` parameter or mutable
-            // borrow passed into the call may mutate its underlying local (e.g. `out.pop()` where
-            // `out: &mut String` has no fresh `RV_REF`).
             let mut callee_pure = false;
             if t.callee.node != ast::NODE_NONE {
                 let ckey = t.callee.module as u64 << 32 | t.callee.node as u64;
@@ -5360,8 +5143,6 @@ fn compute_loop_written(
     return written;
 }
 
-// True when `op_id` evaluates to a loop-invariant value with respect to `written` (chasing up to 4
-// intra-block pure temporary definitions).
 fn operand_is_invariant(b: &ir::CoreBody, op_id: ir::OperandId, blk: u32, written: &Vector<bool>, depth: u32) bool {
     if op_id == ir::IR_NONE || op_id as usize >= b.operands_len() {
         return false;
@@ -5371,7 +5152,6 @@ fn operand_is_invariant(b: &ir::CoreBody, op_id: ir::OperandId, blk: u32, writte
         return true;
     }
     let pl = b.place(op.data);
-    // Reject dereferences through pointers/refs whose target might be mutated elsewhere in the loop.
     for j in 0..pl.proj_len {
         if b.proj(pl.proj_start + j).kind == ir::PJ_DEREF {
             return false;
@@ -5383,7 +5163,6 @@ fn operand_is_invariant(b: &ir::CoreBody, op_id: ir::OperandId, blk: u32, writte
     if depth >= 4 || pl.proj_len != 0 {
         return false;
     }
-    // Temporary local defined within `blk`: check if its defining rvalue is pure and invariant.
     if b.local(pl.base).name_len != 0 {
         return false;
     }
@@ -5427,7 +5206,6 @@ fn operand_is_invariant(b: &ir::CoreBody, op_id: ir::OperandId, blk: u32, writte
     return false;
 }
 
-// True if `op_id` is a mutable reference/pointer temporary produced in `blk`.
 const fn operand_is_mut_ref(b: &ir::CoreBody, op_id: ir::OperandId, blk: u32) bool {
     if op_id == ir::IR_NONE || op_id as usize >= b.operands_len() {
         return false;
@@ -5459,7 +5237,6 @@ const fn operand_is_mut_ref(b: &ir::CoreBody, op_id: ir::OperandId, blk: u32) bo
     return false;
 }
 
-// Recover the base local behind a `&x` / `&mut x` / plain local call argument in `blk`.
 const fn arg_underlying_local(b: &ir::CoreBody, op_id: ir::OperandId, blk: u32) ir::LocalId {
     if op_id == ir::IR_NONE || op_id as usize >= b.operands_len() {
         return ir::IR_NONE;
@@ -5505,10 +5282,9 @@ const fn arg_underlying_local(b: &ir::CoreBody, op_id: ir::OperandId, blk: u32) 
     return pl.base;
 }
 
-// Recompute `fn_idx`'s inclusive polynomial with edge `override_ei` given multiplier `new_mult`
-// (and optional additive setup term `extra_cost`), using `mul_interproc` to match forward propagation.
-// Callers must NOT call this to compare against `f.incl_poly` when `f` is in a recursive SCC
-// (`f.recursion != REC_NONE`), because intra-SCC edges and `rec_factor` are excluded here.
+// Recompute `fn_idx`'s inclusive polynomial with edge `override_ei` weighted by `new_mult`.
+// Callers must NOT compare against `f.incl_poly` for recursive SCCs (`f.recursion != REC_NONE`),
+// because intra-SCC edges and `rec_factor` are excluded.
 fn recompute_incl_with_edge(
     fns: &Vector<FnRecord>,
     edges: &Vector<CallEdge>,
@@ -5545,7 +5321,6 @@ fn recompute_incl_with_edge(
     return inc;
 }
 
-// Subtract `delta` from the coefficient of terms matching `mult`'s dominant order (clamped >= 1).
 fn poly_reduce_coeff(p: &Poly, mult: &Poly, delta: u64) Poly {
     let md = mult.dominant();
     let mut out = Vector::<Term>::with_capacity(p.terms.len());
@@ -5574,8 +5349,6 @@ fn loop_factor_poly(lp: &LoopInfo) Poly {
     return Poly::var_n();
 }
 
-// True if `recv` already had `reserve` / `reserve_exact` / `with_capacity` called outside `members`,
-// or is a reused scratch buffer (`clear`/`truncate` before the loop, or swapped out via `replace`/`take`).
 fn container_preallocated_outside_loop(p: &loader::Package, b: &ir::CoreBody, members: &Vector<bool>, recv: ir::LocalId) bool {
     let nb = b.blocks_len();
     for blk in 0..nb {
@@ -5618,25 +5391,20 @@ const fn is_assoc_container_file(f: str) bool {
     ) || f.contains("topology.spc");
 }
 
-// Fixed-width integer types in `std/int.spc` (`UInt<BITS>`, `Int<BITS>`, e.g. `u128`/`i128`).
 const fn is_fixed_width_int_file(f: str) bool {
     return f.ends_with("/int.spc") || f == "int.spc" || f.ends_with("\\int.spc");
 }
 
-// String/str substring search (`s.contains("foo")`, `s.find("x")`) cannot be replaced by a Set/Map.
 const fn is_str_file(f: str) bool {
     return f.ends_with("/str.spc") || f == "str.spc" || f.ends_with("/string.spc") || f == "string.spc" || f.ends_with(
         "\\str.spc",
     ) || f.ends_with("\\string.spc");
 }
 
-// Trivial zero-cost std field getters (e.g. `Vector::len`, `Slice::is_empty`, `String::as_str`)
-// are always inlined and LICM'd at release; hoisting them never reduces complexity.
 const fn is_trivial_std_getter(name: str) bool {
     return name == "len" || name == "is_empty" || name == "capacity" || name == "as_ptr" || name == "as_mut_ptr" || name == "ptr" || name == "as_str" || name == "as_slice" || name == "byte_len" || name == "get_ref" || name == "is_none" || name == "is_some" || name == "is_ok" || name == "is_err";
 }
 
-// True when loop `li` is the innermost enclosing natural loop containing `blk`.
 const fn is_innermost_loop_for_block(ba: &BodyAnalysis, li: usize, blk: usize) bool {
     let my_lp = ba.loops.at(li);
     let mut my_sz: usize = 0;
@@ -5666,8 +5434,6 @@ const fn is_innermost_loop_for_block(ba: &BodyAnalysis, li: usize, blk: usize) b
     return true;
 }
 
-// True when `loc` is defined (parameter or assigned/initialized) outside `members`, so code
-// inserted right before the loop header can legally reference `loc`.
 const fn local_defined_outside_loop(b: &ir::CoreBody, members: &Vector<bool>, loc: ir::LocalId) bool {
     if loc == ir::IR_NONE || loc as usize >= b.locals_len() {
         return false;
@@ -5700,8 +5466,6 @@ const fn local_defined_outside_loop(b: &ir::CoreBody, members: &Vector<bool>, lo
     return false;
 }
 
-// True when `recv` is reset (`clear`/`clear_copy`/`truncate`) inside `members`, meaning the
-// container is reused across iterations rather than monotonically growing with the loop bound.
 fn container_cleared_in_loop(p: &loader::Package, b: &ir::CoreBody, members: &Vector<bool>, recv: ir::LocalId) bool {
     let nb = b.blocks_len();
     for blk in 0..nb {
@@ -5724,8 +5488,6 @@ fn container_cleared_in_loop(p: &loader::Package, b: &ir::CoreBody, members: &Ve
     return false;
 }
 
-// True when `blk` is executed unconditionally on every iteration of `lp` (either the loop header
-// itself, or along a non-branching chain from the header's unique in-loop successor).
 fn block_is_unconditional_in_loop(b: &ir::CoreBody, lp: &LoopInfo, blk: usize) bool {
     if blk == lp.header as usize {
         return true;
@@ -5762,7 +5524,6 @@ fn block_is_unconditional_in_loop(b: &ir::CoreBody, lp: &LoopInfo, blk: usize) b
     return false;
 }
 
-// Only std growable containers that actually provide `.reserve(n)` should receive `preallocate-loop`.
 const fn is_reservable_container_file(f: str) bool {
     return f.ends_with("/vector.spc") || f == "vector.spc" || f.ends_with("\\vector.spc") || f.ends_with("/string.spc") || f == "string.spc" || f.ends_with(
         "\\string.spc",
@@ -5783,7 +5544,6 @@ const fn is_pure_std_read_name(name: str) bool {
     return is_pure_index_read_name(name) || name == "len" || name == "is_empty" || name == "get" || name == "min" || name == "max" || name == "abs";
 }
 
-// Replace exponential base `from_b` with `to_b` in a polynomial (e.g. O(4^n) -> O(3^n)).
 fn poly_replace_exp_base(p: &Poly, from_b: u16, to_b: u16) Poly {
     if p.terms.len() == 0 {
         return Poly::constant(1);
@@ -5801,8 +5561,6 @@ fn poly_replace_exp_base(p: &Poly, from_b: u16, to_b: u16) Poly {
     return res;
 }
 
-// Check if `f` is a pure single-parameter linear recurrence (e.g. `fib(n-1) + fib(n-2)`), which
-// admits exact O(log n) matrix exponentiation / fast doubling (O(1) space).
 fn is_pure_linear_recurrence(
     b: &ir::CoreBody,
     src: str,
@@ -5852,7 +5610,6 @@ fn is_pure_linear_recurrence(
         return false;
     }
 
-    // Verify every operation consuming a recursive result is strictly linear (+, -, const *).
     let nb = b.blocks_len();
     for _pass in 0..4 {
         let mut changed = false;
@@ -5916,7 +5673,6 @@ fn is_pure_linear_recurrence(
     return true;
 }
 
-// True when `lp_in` contains an explicit submask filter `(m2 & m1) == m2`, `(m2 & m1) == m1`, or `(m1 | m2) == m1`.
 fn loop_has_submask_guard(b: &ir::CoreBody, ba: &BodyAnalysis, lp_in: &LoopInfo, m1: ir::LocalId, m2: ir::LocalId) bool {
     if m1 == ir::IR_NONE || m2 == ir::IR_NONE || m1 == m2 {
         return false;
@@ -5958,7 +5714,6 @@ fn loop_has_submask_guard(b: &ir::CoreBody, ba: &BodyAnalysis, lp_in: &LoopInfo,
     return false;
 }
 
-// True when `members` contains any impure, indirect, or mut-ref call.
 fn loop_has_impure_call(
     p: &loader::Package,
     b: &ir::CoreBody,
@@ -6004,7 +5759,6 @@ fn loop_has_impure_call(
     return false;
 }
 
-// True when any block in `region` mutates heap/slice/static memory or passes a mutable reference.
 const fn region_mutates_memory(b: &ir::CoreBody, ba: &BodyAnalysis, region: &Vector<bool>) bool {
     for blk in 0..ba.nb {
         if !region[blk] || ba.cold[blk] {
@@ -6095,8 +5849,6 @@ fn rvalue_uses_any(b: &ir::CoreBody, rv_id: ir::RvalueId, set: &Vector<bool>) bo
     return false;
 }
 
-// Compute locals written in `lp_out \ lp_in` whose values actually vary across iterations of `lp_out`
-// (distinguishing loop-invariant resets like `let mut inner = 0; j = 0;` from `i += 1`, `tot += inner`).
 fn compute_outer_variant_locals(
     b: &ir::CoreBody,
     ba: &BodyAnalysis,
@@ -6110,7 +5862,6 @@ fn compute_outer_variant_locals(
     if lp_out.ind_local != ir::IR_NONE && lp_out.ind_local as usize < nl {
         variant.set(lp_out.ind_local as usize, true);
     }
-    // Seed: any call destination or projected write in `lp_out \ lp_in` is outer-variant.
     for blk in 0..ba.nb {
         if !lp_out.members[blk] || lp_in.members[blk] || ba.cold[blk] {
             continue;
@@ -6135,7 +5886,6 @@ fn compute_outer_variant_locals(
             }
         }
     }
-    // Propagate: any assignment in `lp_out \ lp_in` reading a variant local, itself, or an inner-written local.
     for _pass in 0..8 {
         let mut changed = false;
         for blk in 0..ba.nb {
@@ -6166,7 +5916,6 @@ fn compute_outer_variant_locals(
     return variant;
 }
 
-// Exact check for hoisting a loop-independent inner loop `lp_in` out of `lp_out`.
 fn check_invariant_inner_loop(
     p: &loader::Package,
     b: &ir::CoreBody,
@@ -6177,12 +5926,9 @@ fn check_invariant_inner_loop(
     lp_in: &LoopInfo,
     inner_written: &Vector<bool>,
 ) bool {
-    // Reject if `lp_in` sits behind a conditional branch inside `lp_out` (hoisting across a guard
-    // could trigger traps/panics or execute dead work when the guard is false).
     if !block_is_unconditional_in_loop(b, lp_out, lp_in.header as usize) {
         return false;
     }
-    // Reject if `lp_out \ lp_in` or `lp_in` mutates memory or has impure calls.
     let mut outer_only = Vector::<bool>::new();
     outer_only.resize_default(ba.nb);
     for blk in 0..ba.nb {
@@ -6206,7 +5952,6 @@ fn check_invariant_inner_loop(
 
     let outer_var = compute_outer_variant_locals(b, ba, lp_out, lp_in, inner_written);
 
-    // Check `lp_in` range bound and initial induction value are not outer-variant.
     if lp_in.bound_local != ir::IR_NONE && outer_var[lp_in.bound_local as usize] {
         return false;
     }
@@ -6222,7 +5967,6 @@ fn check_invariant_inner_loop(
         return false;
     }
 
-    // Verify every block inside `lp_in` neither reads nor writes any outer-variant local and never returns early.
     let mut stmt_count: u32 = 0;
     for blk in 0..ba.nb {
         if !lp_in.members[blk] || ba.cold[blk] {
@@ -6263,8 +6007,6 @@ fn check_invariant_inner_loop(
     return stmt_count >= 2;
 }
 
-// Exact check for a pure range-sum inner loop `for j in lo..hi { acc += a[j]; }` where `lo` or `hi`
-// varies with `lp_out`, reducible to O(1) per outer iteration via O(n) prefix sums.
 fn check_prefix_sum_loop(
     p: &loader::Package,
     b: &ir::CoreBody,
@@ -6310,7 +6052,6 @@ fn check_prefix_sum_loop(
         return false;
     }
 
-    // Collect pure `index`/`at`/`get_unchecked` calls inside `lp_in`: record `(dest_local, arr_local)`.
     let mut idx_call_dst = Vector::<ir::LocalId>::new();
     let mut idx_call_arr = Vector::<ir::LocalId>::new();
     for blk in 0..ba.nb {
@@ -6321,7 +6062,6 @@ fn check_prefix_sum_loop(
         if t.kind == ir::TM_RETURN {
             return false;
         }
-        // Disallow extra control-flow branches inside the body (only header exit switch allowed).
         if t.kind == ir::TM_SWITCH && blk as u32 != lp_in.header {
             return false;
         }
@@ -6346,8 +6086,6 @@ fn check_prefix_sum_loop(
         }
     }
 
-    // Check statements in non-header blocks of `lp_in`: find `acc = acc + arr[j]`, reject any other
-    // arithmetic depending on outer-variant locals or non-additive reductions.
     let mut found_sum = false;
     let mut arr_loc = ir::IR_NONE;
     for blk in 0..ba.nb {
@@ -6355,7 +6093,6 @@ fn check_prefix_sum_loop(
             continue;
         }
         let bk = b.block(blk as u32);
-        // Track locals within `blk` that hold `arr[j]` (either via `PJ_INDEX_OP` or deref of `idx_call_dst`).
         let mut elem_locs = Vector::<ir::LocalId>::new();
         let mut elem_arrs = Vector::<ir::LocalId>::new();
         for ci in 0..idx_call_dst.len() {
@@ -6375,16 +6112,13 @@ fn check_prefix_sum_loop(
             let dst = dpl.base;
             let rv = b.rvalue(st.rvalue);
 
-            // Skip bounds-check intrinsics and `len` checks.
             if rv.kind == ir::RV_INTRINSIC || rv.kind == ir::RV_LEN || rv.kind == ir::RV_REF && rv.b == 0 {
                 continue;
             }
-            // Reject any read of an outer-variant local inside the body (except if `acc` itself is outer-variant).
             if rv.kind == ir::RV_USE || rv.kind == ir::RV_CAST {
                 let op = b.operand(rv.a);
                 if op.kind != ir::OP_CONST {
                     let pl = b.place(op.data);
-                    // Check direct slice/array indexing `a[j]` (`PJ_INDEX_OP`).
                     let mut is_elem_read = false;
                     let mut src_arr = ir::IR_NONE;
                     for pj in 0..pl.proj_len {
@@ -6416,14 +6150,12 @@ fn check_prefix_sum_loop(
                 continue;
             }
             if rv.kind == ir::RV_BINARY {
-                // Allow loop induction increment `j = j + 1`.
                 if rv.c == tt::TokenType::Plus as u8 {
                     let la = unwrap_local_in_block(b, rv.a, blk as u32, 0);
                     let lb = unwrap_local_in_block(b, rv.b, blk as u32, 0);
                     if la == lp_in.ind_local || lb == lp_in.ind_local {
                         continue;
                     }
-                    // Check `acc = acc + elem` or `acc = elem + acc` (possibly via temp written back to `acc`).
                     let mut elem_arr = ir::IR_NONE;
                     let mut acc_loc = ir::IR_NONE;
                     for ei in 0..elem_locs.len() {
@@ -6444,7 +6176,6 @@ fn check_prefix_sum_loop(
                         continue;
                     }
                 }
-                // Any other binary op (e.g. `*`, `%`, `^`, bitwise) disqualifies pure prefix-sum.
                 return false;
             }
         }
@@ -6498,8 +6229,6 @@ fn collect_rewrite_suggestions(
         let (fn_col, fn_slen) = span_col_and_len(ml, src, f.line, tok::Span {});
         let mut fn_sugs: usize = 0;
 
-        // Detector B1: Exact O(log n) matrix exponentiation for pure 1-arg linear recurrences (O(b^n) -> O(log n)).
-        // Detector B2: General pure branching recursion -> memoization / bottom-up DP (O(b^n) -> O(n) or O(n^2)).
         if f.recursion == REC_BRANCH && f.is_pure && b.args >= 1 {
             let mut lin_ord: u64 = 0;
             if is_pure_linear_recurrence(b, src, f, edges, fi, &mut lin_ord) {
@@ -6597,7 +6326,6 @@ fn collect_rewrite_suggestions(
             }
         }
 
-        // Detector B3: Factorial recursion O(n!) -> Held-Karp bitmask DP O(n^2 * 2^n) / Hungarian O(n^3).
         if f.recursion == REC_FACTORIAL && fn_sugs < 8 {
             let vn = Poly::var_n();
             let after_poly = Poly::exp_n(2).mul(&vn).mul(&vn);
@@ -6649,7 +6377,6 @@ fn collect_rewrite_suggestions(
             fn_sugs += 1;
         }
 
-        // Detector B4: Super-exponential O(n^n) recursion -> memoization / DP over (depth, state).
         if f.recursion == REC_SUPER_EXP && fn_sugs < 8 {
             let vn = Poly::var_n();
             let after_poly = vn.mul(&vn);
@@ -6706,7 +6433,6 @@ fn collect_rewrite_suggestions(
             fn_sugs += 1;
         }
 
-        // Detector B5: Constant-bounded loop recursion O(K^n) -> memoization / DP O(n).
         if f.recursion == REC_IN_LOOP_CONST && fn_sugs < 8 {
             let after_poly = Poly::var_n().scale(
                 if f.rec_branch_factor >= 2 {
@@ -6776,18 +6502,15 @@ fn collect_rewrite_suggestions(
             continue;
         }
 
-        // Precompute written-local bitsets for every natural loop of `f`.
         let nloops = ba.loops.len();
         let mut loop_written = Vector::<Vector<bool>>::with_capacity(nloops);
         for li in 0..nloops {
             loop_written.push(compute_loop_written(p, b, &ba.loops.at(li).members, fns, def_to_fn));
         }
 
-        // Track edges already handled by Detector A so Detector C does not duplicate them.
         let mut hoisted_edge = Vector::<bool>::new();
         hoisted_edge.resize_default(f.out_edges.len());
 
-        // Detector A: Hoist loop-invariant pure calls out of enclosing natural loops.
         for j in 0..f.out_edges.len() {
             if fn_sugs >= 8 {
                 break;
@@ -6805,14 +6528,12 @@ fn collect_rewrite_suggestions(
             if t.kind != ir::TM_CALL {
                 continue;
             }
-            // Skip trivial 1-2 block O(1) std field getters (`Vector::len`, `Slice::is_empty`, etc.).
             if callee.pkg_kind == PKG_STD && callee.incl_poly.is_const_order() && callee.nb <= 2 {
                 let short_c = def_callee_short_name(p, t.callee);
                 if is_trivial_std_getter(&short_c) {
                     continue;
                 }
             }
-            // Reject any call taking a mutable reference/pointer argument.
             let mut has_mut_arg = false;
             for ai in 0..t.args_len {
                 let op_id = b.oper_arg(t.args_start as usize + ai as usize);
@@ -6825,7 +6546,6 @@ fn collect_rewrite_suggestions(
                 continue;
             }
 
-            // Check invariance against each enclosing natural loop separately.
             let mut hoisted_mult = Poly::constant(1);
             let mut hoisted_any = false;
             let mut all_hoists_uncond = true;
@@ -6865,9 +6585,6 @@ fn collect_rewrite_suggestions(
                 continue;
             }
 
-            // Hoisting an O(1) callee out of a loop NEVER lowers asymptotic order (the loop itself
-            // still runs O(n) iterations). For recursive SCCs, compare the call site's own cost
-            // rather than dropping intra-SCC recursion in `recompute_incl_with_edge`.
             let old_site = e.site_mult.mul_interproc(&callee.incl_poly);
             let new_site = hoisted_mult.mul_interproc(&callee.incl_poly);
             let mut red: str<'static> = "coefficient";
@@ -6893,8 +6610,6 @@ fn collect_rewrite_suggestions(
                     aft_poly = new_site.clone_poly();
                 }
             }
-            // Never suggest hoisting a conditionally-guarded O(1) call across its branch guard:
-            // the guard may protect a precondition and hoisting wastes work on cold paths.
             if !all_hoists_uncond && red != "order" {
                 continue;
             }
@@ -7002,7 +6717,6 @@ fn collect_rewrite_suggestions(
             fn_sugs += 1;
         }
 
-        // Detector C: Repeated linear lookup in a loop with loop-variant needle -> index into Set/Map.
         for j in 0..f.out_edges.len() {
             if fn_sugs >= 8 {
                 break;
@@ -7020,12 +6734,9 @@ fn collect_rewrite_suggestions(
             if callee.recursion != REC_NONE || cdom.nn_deg > 0 || cdom.fact_deg > 0 || cdom.exp_base >= 2 || cdom.deg != 1 {
                 continue;
             }
-            // Never suggest indexing an already-indexed associative container or a string substring scan.
             if is_assoc_container_file(&callee.file) || is_str_file(&callee.file) {
                 continue;
             }
-            // Only suggest indexing a non-std O(n) callee into a Map/Set when it is a pure
-            // query/lookup (not a mutating builder like `copy_unrolled` or an OS syscall like `fs::stat`).
             if !callee.is_pure && !is_linear_lookup_name(&callee.name) {
                 continue;
             }
@@ -7112,12 +6823,6 @@ fn collect_rewrite_suggestions(
             fn_sugs += 1;
         }
 
-        // Nested-loop structural order reductions:
-        //   - Exact submask-iteration (O(4^n) -> O(3^n)) when nested 0..(1 << n) filters `(m2 & m1) == m2`
-        //   - Advisory SOS DP (O(3^n) / O(4^n) -> O(n * 2^n))
-        //   - Advisory meet-in-the-middle (O(2^n) -> O(2^(n/2))) for single 0..(1 << n) loops
-        //   - Exact hoist-invariant-loop (O(n^k) -> O(n^(k-1))) for loop-independent inner loops
-        //   - Exact prefix-sum (O(n^k) -> O(n^(k-1))) for pure range-sum inner loops
         let mut inner_handled = Vector::<bool>::new();
         inner_handled.resize_default(nloops);
         let mut emitted_sos = false;
@@ -7138,7 +6843,6 @@ fn collect_rewrite_suggestions(
                 0u64
             };
 
-            // Find an enclosing non-const outer loop `lp_out` (preferring immediate/innermost encloser).
             let mut best_out: i64 = -1;
             let mut best_out_size: usize = ba.nb + 1;
             for lj in 0..nloops {
@@ -7166,7 +6870,6 @@ fn collect_rewrite_suggestions(
                 let lp_out = ba.loops.at(out_idx);
                 let out_line = ba.blk_line[lp_out.header as usize];
 
-                // G1: Nested LOOP_EXP2 inside LOOP_EXP2 -> exact submask-iteration (O(4^n) -> O(3^n)) and/or SOS DP.
                 if lp_out.kind == LOOP_EXP2 && lp_in.kind == LOOP_EXP2 {
                     inner_handled.set(li, true);
                     if loop_has_submask_guard(b, ba, lp_in, lp_out.ind_local, lp_in.ind_local) {
@@ -7306,7 +7009,6 @@ fn collect_rewrite_suggestions(
                     continue;
                 }
 
-                // G2: Submask loop inside 0..(1 << n) (O(3^n)) -> advisory SOS DP (O(n * 2^n)).
                 if lp_out.kind == LOOP_EXP2 && lp_in.kind == LOOP_SUBMASK && lp_in.submask_of == lp_out.ind_local {
                     inner_handled.set(li, true);
                     if !emitted_sos && !loop_has_impure_call(p, b, fns, def_to_fn, ba, &lp_in.members) {
@@ -7362,7 +7064,6 @@ fn collect_rewrite_suggestions(
                     continue;
                 }
 
-                // G3: Exact loop-independent inner loop hoisting (O(n^k) -> O(n^(k-1))).
                 if !inner_handled[li] && check_invariant_inner_loop(
                     p,
                     b,
@@ -7430,7 +7131,6 @@ fn collect_rewrite_suggestions(
                     }
                 }
 
-                // G4: Exact prefix-sum reduction (O(n^k) -> O(n^(k-1))) for pure inner range-sum loops.
                 let mut arr_name = String::new();
                 if !inner_handled[li] && check_prefix_sum_loop(
                     p,
@@ -7501,7 +7201,6 @@ fn collect_rewrite_suggestions(
                 }
             }
 
-            // G5: Single 0..(1 << n) loop (O(2^n) or O(n * 2^n)) -> advisory meet-in-the-middle / value DP.
             if !emitted_mitm && lp_in.kind == LOOP_EXP2 && fn_sugs < 8 {
                 let dom = f.incl_poly.dominant();
                 if dom.nn_deg == 0 && dom.fact_deg == 0 && dom.exp_base == 2 && !loop_has_impure_call(
@@ -7571,8 +7270,6 @@ fn collect_rewrite_suggestions(
             }
         }
 
-        // Scan per-loop patterns: std linear lookup, container preallocation, double map lookup,
-        // loop-invariant division/remainder, and unproven hot bounds checks.
         for li in 0..nloops {
             if fn_sugs >= 8 {
                 break;
@@ -7586,7 +7283,6 @@ fn collect_rewrite_suggestions(
             let lmult = loop_factor_poly(lp);
             let l_line_txt_hdr = source_line_text(ml, src, hline);
 
-            // Check if this loop corresponds to a `RangeLoop` with an explicit bound.
             let mut has_range = false;
             let mut range_bound_str = String::new();
             for ri in 0..b.ranges.len() {
@@ -7632,16 +7328,12 @@ fn collect_rewrite_suggestions(
                     0u64
                 };
 
-                // Detector F1 & F2: Inspect block statements for loop-invariant div/rem and unproven IN_BOUNDS.
                 for k in 0..bk.stmt_len {
                     let st = b.stmt(bk.stmt_start + k);
                     if st.kind != ir::ST_ASSIGN {
                         continue;
                     }
                     let rv = b.rvalue(st.rvalue);
-                    // F1: Loop-invariant division/remainder (`/` or `%`) with at least one non-const operand.
-                    // Never hoist a trapping `/` or `%` across a branch guard inside the loop (the
-                    // guard may establish `divisor != 0`, e.g. `if i == pack_ld { j % pack_lanes }`).
                     if !emitted_inv_expr && rv.kind == ir::RV_BINARY && (rv.c == tt::TokenType::Slash as u8 || rv.c == tt::TokenType::Percent as u8) && is_innermost_loop_for_block(
                         ba,
                         li,
@@ -7744,7 +7436,6 @@ fn collect_rewrite_suggestions(
                             fn_sugs += 1;
                         }
                     }
-                    // F2: Unproven bounds check (`IN_BOUNDS` / `IN_RANGE_BOUNDS`) inside loop.
                     if !emitted_bounds && rv.kind == ir::RV_INTRINSIC && (rv.c == ir::IN_BOUNDS || rv.c == ir::IN_RANGE_BOUNDS) {
                         let sline = if st.span.end > st.span.start {
                             span_line(ml, src.len(), st.span)
@@ -7798,7 +7489,6 @@ fn collect_rewrite_suggestions(
                     }
                 }
 
-                // Call-based loop patterns (std linear lookup, preallocation, double map lookup).
                 let t = bk.term;
                 if t.kind != ir::TM_CALL || t.callee.node == ast::NODE_NONE {
                     continue;
@@ -7811,9 +7501,6 @@ fn collect_rewrite_suggestions(
                     ba.blk_line[blk]
                 };
 
-                // Detector C (std linear scan): `slice/vec.contains(...)` / `find(...)` inside loop.
-                // Exclude O(1)/O(log n) associative containers (`Set::contains`, `Map::contains`, `BitSet`, `BTree`)
-                // and string substring scans (`str::contains`, `String::find`), which cannot become Set/Map lookups.
                 let cfile = if t.callee.module as usize < p.modules.len() {
                     p.modules.at(t.callee.module as usize).file.as_str()
                 } else {
@@ -7828,7 +7515,6 @@ fn collect_rewrite_suggestions(
                         let mut bef_poly = f.incl_poly.add(&scan_cost);
                         let mut aft_poly = f.incl_poly.add(&vn);
                         if bef_poly.asymptotic_rank() >> 32 == aft_poly.asymptotic_rank() >> 32 {
-                            // Unrelated higher-order loop dominates `f.incl_poly`: show the site's own order reduction.
                             bef_poly = scan_cost;
                             aft_poly = ba.blk_mult.at(blk).clone_poly();
                         }
@@ -7900,12 +7586,6 @@ fn collect_rewrite_suggestions(
                     }
                 }
 
-                // Detector D: Container growth (`push`/`push_str`/`insert`) inside an innermost counted RangeLoop.
-                // Guard against:
-                //   - outer loops (only suggest at the innermost loop enclosing the push)
-                //   - containers declared inside the loop (cannot call `.reserve(...)` before the loop)
-                //   - reused scratch containers cleared/truncated inside the loop
-                //   - unknown loop bounds (never fabricate a nonexistent variable `n`)
                 if has_range && range_bound_str.len() != 0 && is_push_grow_name(cs) && is_reservable_container_file(
                     cfile,
                 ) && t.args_len >= 2 && is_innermost_loop_for_block(ba, li, blk) {
@@ -8008,7 +7688,6 @@ fn collect_rewrite_suggestions(
                     }
                 }
 
-                // Detector E: Double Map/Set lookup (`contains_key` + `get`/`get_mut`/`insert`/`remove`) in same loop.
                 if !emitted_dedup && t.args_len >= 2 {
                     let r0 = arg_underlying_local(b, b.oper_arg(t.args_start as usize), blk as u32);
                     let k0 = arg_underlying_local(b, b.oper_arg(t.args_start as usize + 1), blk as u32);
@@ -8128,10 +7807,6 @@ fn collect_rewrite_suggestions(
     return out;
 }
 
-// ============================================================================
-// Post-Optimization LIR Summary & Suggestion Cross-Check
-// ============================================================================
-
 const fn path_tail(p: str) str {
     let mut i = p.len();
     while i > 0 {
@@ -8148,7 +7823,6 @@ const fn is_panic_sym_name(s: str) bool {
     return s.contains("panic") || s.contains("bounds_fail") || s.contains("index_fail");
 }
 
-// Compute natural-loop depth per block of a post-opt LIR `Body` using iterative dominators.
 fn lir_body_loop_depths(b: &lir_ir::Body, out_depth: &mut Vector<u32>) u32 {
     let nb = b.blocks.len();
     out_depth.truncate(0);
@@ -8157,7 +7831,6 @@ fn lir_body_loop_depths(b: &lir_ir::Body, out_depth: &mut Vector<u32>) u32 {
         return 0;
     }
 
-    // Build flat predecessor lists.
     let mut pred_cnt = Vector::<u32>::new();
     pred_cnt.resize_default(nb);
     let mut succ_e = Vector::<u32>::with_capacity(8);
@@ -8204,7 +7877,6 @@ fn lir_body_loop_depths(b: &lir_ir::Body, out_depth: &mut Vector<u32>) u32 {
         }
     }
 
-    // BFS reachability + reverse-postorder-like order from entry block 0.
     let mut reach = Vector::<bool>::new();
     reach.resize_default(nb);
     let mut bfs = Vector::<u32>::with_capacity(nb);
@@ -8229,7 +7901,6 @@ fn lir_body_loop_depths(b: &lir_ir::Body, out_depth: &mut Vector<u32>) u32 {
         }
     }
 
-    // Assign bfs rank (smaller = closer to entry) and compute idom via Cooper-Harvey-Kennedy.
     let mut rank = Vector::<u32>::new();
     rank.resize_default(nb);
     for i in 0..bfs.len() {
@@ -8287,7 +7958,6 @@ fn lir_body_loop_depths(b: &lir_ir::Body, out_depth: &mut Vector<u32>) u32 {
         }
     }
 
-    // Collect natural loops by header and increment `out_depth` once per distinct loop header.
     let mut hdr_seen = Vector::<bool>::new();
     hdr_seen.resize_default(nb);
     let mut in_lp = Vector::<bool>::new();
@@ -8320,7 +7990,6 @@ fn lir_body_loop_depths(b: &lir_ir::Body, out_depth: &mut Vector<u32>) u32 {
                 in_lp.set(u, true);
                 wl.push(u as u32);
             }
-            // Also seed any other back-edges into the same header `h`.
             let hps = p_off[h] as usize;
             let hpe = p_off[h + 1] as usize;
             for hpi in hps..hpe {
@@ -8359,7 +8028,6 @@ fn lir_body_loop_depths(b: &lir_ir::Body, out_depth: &mut Vector<u32>) u32 {
     return max_d;
 }
 
-// True when block `t` is a trap/panic block (ends in `O_PANIC` or calls a panic helper).
 fn lir_block_is_trap(pkg: &lir_ir::Package, b: &lir_ir::Body, bi: usize) bool {
     if bi >= b.blocks.len() {
         return false;
@@ -8490,7 +8158,6 @@ fn summarize_one_lir_fn(
                 pf.has_indirect_in_loop = true;
             }
         }
-        // Check whether the loop block's branch targets a cold trap/panic block (bounds check!).
         let term_idx = (bk.start + bk.len - 1) as usize;
         let term = b.insts[term_idx];
         if term.op == lir_ir::O_BR || term.op == lir_ir::O_SWITCH {
@@ -8550,7 +8217,7 @@ fn post_opt_worker(ctx: *const PostOptParCtx) {
     }
 }
 
-/// Extract compact post-optimization LIR facts from `pkg` right after `lir::opt` finishes.
+/// Extract compact post-optimization LIR facts from `pkg` right after `lir::opt` completes.
 pub(package) fn summarize_post_opt(pkg: &lir_ir::Package, opt_level: i32, jobs: u32) PostOptSummary {
     let mut sum = PostOptSummary {
         active: true,
@@ -8670,9 +8337,8 @@ pub(package) fn summarize_post_opt(pkg: &lir_ir::Package, opt_level: i32, jobs: 
     return sum;
 }
 
-/// Filter pre-opt Core IR suggestions and update function metadata against the post-optimization
-/// LIR summary (`summarize_post_opt`) so anything already inlined, LICM-hoisted, strength-reduced,
-/// unrolled, or BCE/prover-discharged at the selected profile's opt level is never suggested.
+/// Filter pre-opt Core IR suggestions against `post` so patterns already eliminated by inlining,
+/// LICM, strength reduction, unrolling, or BCE/prover discharge are never reported.
 pub(package) fn apply_post_opt(rep: &mut HotspotReport, post: &PostOptSummary) {
     rep.post_opt = post.active;
     rep.opt_level = post.opt_level;
@@ -8703,8 +8369,6 @@ pub(package) fn apply_post_opt(rep: &mut HotspotReport, post: &PostOptSummary) {
             if sg.callee_symbol.len() != 0 {
                 if let Some(pf) = pf_opt {
                     if !pf.loop_callees.contains(&sg.callee_symbol) {
-                        // Inlining an O(1) helper eliminates the call; inlining an O(n)+ callee
-                        // inside an outer loop still leaves a nested loop (`max_loop_depth >= 2`).
                         if sg.reduction != "order" || pf.max_loop_depth < 2 {
                             keep_sg = false;
                         }
@@ -8828,7 +8492,6 @@ fn fn_ranks_before_by(a: &FnRecord, b: &FnRecord, use_rt: bool, sort_by: u8) boo
             return asr > bsr;
         }
     } else {
-        // Default (`SORT_SELF`): rank by self CPU work (live) or self complexity (static).
         if use_rt {
             if a.rt_self_ops != b.rt_self_ops {
                 return a.rt_self_ops > b.rt_self_ops;
@@ -8885,10 +8548,6 @@ fn alert_ranks_before(a: &AlertRecord, b: &AlertRecord, use_rt: bool) bool {
     return a.line < b.line;
 }
 
-// ============================================================================
-// Report Rendering: Human-Readable Text & Deterministic JSON
-// ============================================================================
-
 const fn visible_fn(f: &FnRecord, include_std: bool) bool {
     if !include_std && (f.pkg_kind == PKG_STD || f.pkg_kind == PKG_FFI) {
         return false;
@@ -8907,7 +8566,6 @@ fn push_trunc_padded(out: &mut String, s: str, width: usize) {
         }
         return;
     }
-    // Keep the tail (`...Type::method`) because module prefixes are repetitive.
     out.push_str("...");
     out.push_str(s.slice(s.len() - (width - 3), s.len()));
 }
@@ -8971,6 +8629,7 @@ fn build_flags_str(f: &FnRecord, edges: &Vector<CallEdge>, fns: &Vector<FnRecord
     return s;
 }
 
+/// Render `rep` as human-readable text or deterministic JSON according to `opts`.
 pub(package) fn render_report(rep: &HotspotReport, opts: &HotspotOpts) String {
     let mut visible = Vector::<usize>::new();
     let mut vis_rt_ops: u64 = 0;
@@ -9049,7 +8708,6 @@ pub(package) fn render_report(rep: &HotspotReport, opts: &HotspotOpts) String {
         "pre-opt"
     };
 
-    // Header summary
     if rep.has_runtime && rep.is_sample {
         let smp_s = format_count_compact(rep.total_samples);
         out.format_into(
@@ -9097,7 +8755,6 @@ pub(package) fn render_report(rep: &HotspotReport, opts: &HotspotOpts) String {
     }
 
     if !opts.suggest_only {
-        // Compute compact, aligned column widths.
         let mut fn_w: usize = 20;
         let mut self_w: usize = 6;
         let mut incl_w: usize = 6;
@@ -9223,9 +8880,6 @@ pub(package) fn render_report(rep: &HotspotReport, opts: &HotspotOpts) String {
             out.push_byte(b'\n');
         }
 
-        // Hot Call Chains: compact caller/callee context for the top functions.
-        // Default mode shows top 5 functions and only non-trivial callees (> O(1) or profiled),
-        // deduplicated per callee; `--verbose` prints full polynomials and all edges.
         let link_cap = if opts.verbose {
             if shown.len() < 10 {
                 shown.len()
@@ -9241,7 +8895,6 @@ pub(package) fn render_report(rep: &HotspotReport, opts: &HotspotOpts) String {
         for idx in 0..link_cap {
             let fi = shown[idx];
             let f = rep.fns.at(fi);
-            // Collect non-trivial callees (or all callees when `--verbose`).
             let mut hot_callees = Vector::<usize>::new();
             let mut seen_callee = Set::<usize>::new();
             for ci in 0..f.out_edges.len() {
@@ -9428,7 +9081,6 @@ pub(package) fn render_report(rep: &HotspotReport, opts: &HotspotOpts) String {
             }
         }
 
-        // External / Runtime Library Hotspots (e.g. malloc, memcpy, syscalls) in sample mode.
         if rep.is_sample && rep.total_samples > 0 && rep.ext_samples.len() != 0 {
             let mut ext_shown: usize = 0;
             let ext_lim: usize = if opts.verbose {
@@ -9461,7 +9113,6 @@ pub(package) fn render_report(rep: &HotspotReport, opts: &HotspotOpts) String {
             }
         }
 
-        // Complexity & Amplification Alerts
         if rep.alerts.len() != 0 {
             let acap = if opts.verbose {
                 if rep.alerts.len() < 25 {
@@ -9505,7 +9156,6 @@ pub(package) fn render_report(rep: &HotspotReport, opts: &HotspotOpts) String {
         }
     }
 
-    // Complexity-Lowering Rewrite Suggestions
     if shown_sugs.len() != 0 {
         let def_cap = if opts.verbose {
             25usize
@@ -9574,7 +9224,6 @@ fn push_gutter_num(out: &mut String, n: u32, gw: usize) {
     out.push_u64(n);
 }
 
-// Push caret/underline prefix matching tabs in `src_line` for the first `col_0` bytes.
 fn push_caret_indent(out: &mut String, src_line: str, col_0: usize) {
     let lim = if col_0 < src_line.len() {
         col_0

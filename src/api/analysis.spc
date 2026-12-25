@@ -1,8 +1,7 @@
-// Analyzers: checks a tool declares once and runs over the modules of a checked session. An analyzer reads
-// the session and the module's syntax tree, reports findings with optional fixes, and records facts that the
-// analyzers which require it read when they analyze the modules importing this one. Modules run imports
-// first; the analyzers of one module run in prerequisite order. A finding, a fact or a failure is a result,
-// never a change of the session. Results are sorted, so they do not depend on the order work finished in.
+// Custom static analyzer framework (`Analyzer`, `Pass`, `Runner`) over checked Compiler API sessions.
+// Schedules analyzers in topological dependency order and modules in import-closure order, shares
+// immutable byte-slice facts across import edges, caches per-(analyzer, module) results, and enforces
+// optional per-pass time and fact-size budgets.
 import api::errors as *;
 import api::session as ses;
 import api::syntax as syn;
@@ -12,8 +11,7 @@ import driver::util as dutil;
 import std::platform::clock;
 import stdlib;
 
-/// One finding: a range of a file, its severity (`ses::SEV_ERROR`, `ses::SEV_WARNING`), the analyzer and
-/// its rule (both stable names), a message, and the edits of its fix (none: no fix).
+/// Diagnostic finding and optional source edits emitted by an `Analyzer`.
 pub struct Finding {
     pub file: String,
     pub start: u32,
@@ -25,36 +23,33 @@ pub struct Finding {
     pub fix: Vector<Edit>,
 }
 
-/// A check a tool runs over a session's modules.
+/// Custom static analysis pass executed per non-std project module by `Runner`.
+/// `id` must be non-empty and unique; `requires` declares upstream analyzer IDs whose facts `Pass::fact` may read.
 pub interface Analyzer {
-    /// Its stable name, reverse-domain style: `org.example.no-unwrap`.
     fn id(self: &Self) str;
 
-    /// Its version: a new one makes every cached result and fact of it stale.
     fn version(self: &Self) u32;
 
-    /// The analyzers whose facts it reads, by id.
     fn requires(self: &Self, out: &mut Vector<String>) {}
 
-    /// Analyze the module of `pass`.
     fn run(self: &mut Self, pass: &mut Pass) Result<Unit, ApiError>;
 }
 
-/// What one analyzer sees of one module, and where it reports.
+/// Execution context for one `(Analyzer, module)` invocation, exposing session/AST access,
+/// finding reporters, and upstream fact queries.
 pub struct Pass<'p> {
     s: &'p ses::Session,
     tree: &'p syn::SyntaxTree,
     module: u32,
     id: str<'p>,
     config: str<'p>,
-    reads: Slice<'p, u32>, // the analyzers whose facts it reads (`Runner.list` indexes)
+    reads: Slice<'p, u32>,
     run: &'p mut Run,
     out: Vector<Finding>,
     facts: Vector<Fact>,
     fact_bytes: usize,
 }
 
-// One fact: an analyzer, a module, a key, and its bytes.
 struct Fact {
     pub analyzer: u32,
     pub module: String,
@@ -63,38 +58,37 @@ struct Fact {
 }
 
 extend<'p> Pass<'p> {
-    /// The checked session.
+    /// Return the checked `Session` being analyzed.
     pub const fn session(self: &Self) &'p ses::Session {
         return self.s;
     }
 
-    /// The module's file.
+    /// Return the filesystem path of the module currently being analyzed.
     pub const fn file(self: &Self) str<'p> {
         return self.s.package().modules[self.module as usize].file.as_str();
     }
 
-    /// The module's path (`app::util`).
+    /// Return the `::`-separated path of the module currently being analyzed.
     pub const fn module_path(self: &Self) str<'p> {
         return self.s.package().modules[self.module as usize].path.as_str();
     }
 
-    /// The module's syntax tree.
+    /// Return the parsed `SyntaxTree` of the current module.
     pub const fn tree(self: &Self) &'p syn::SyntaxTree {
         return self.tree;
     }
 
-    /// The analyzer's configuration text (`[tools.<id>]` of the project's build.toml, or what the runner
-    /// was given); empty when none.
+    /// Return the configuration string registered for this analyzer via `Runner::configure`.
     pub const fn config(self: &Self) str<'p> {
         return self.config;
     }
 
-    /// Report `message` at bytes `[start, end)` of the module's file, under rule `rule`.
+    /// Report a finding at byte range `[start, end)` in the current file without an automatic fix.
     pub fn report(self: &mut Self, start: u32, end: u32, severity: u8, rule: str, message: str) {
         self.report_fix(start, end, severity, rule, message, Vector::<Edit>::new());
     }
 
-    /// `report`, with the edits of the module's file that fix it.
+    /// Report a finding at byte range `[start, end)` in the current file with replacement edits `fix`.
     pub fn report_fix(self: &mut Self, start: u32, end: u32, severity: u8, rule: str, message: str, fix: Vector<Edit>) {
         self.out.push(
             Finding {
@@ -110,8 +104,7 @@ extend<'p> Pass<'p> {
         );
     }
 
-    /// Record fact `key` of this module: `bytes`, which the analyzers that require this one read when they
-    /// analyze a module that imports this one. A second fact of one key replaces the first.
+    /// Publish or overwrite a binary fact under `key` for the current module, readable by downstream analyzers.
     pub fn put_fact(self: &mut Self, key: str, bytes: Slice<u8>) {
         for i in 0..self.facts.len() {
             if self.facts[i].key.as_str() == key {
@@ -129,8 +122,7 @@ extend<'p> Pass<'p> {
         );
     }
 
-    /// Fact `key` that analyzer `analyzer` (this one, or one it requires) recorded for module `module`, which
-    /// this module imports, directly or through others; None when there is none or the module is no import.
+    /// Look up a fact published by `analyzer` for imported `module` under `key`, or `None` if unreachable.
     pub const fn fact(self: &Self, analyzer: str, module: str, key: str) Option<Slice<u8>> {
         let mut ai = NONE;
         for i in 0..self.reads.len() {
@@ -153,36 +145,33 @@ extend<'p> Pass<'p> {
 
 const NONE: u32 = 0xFFFFFFFF;
 
-/// An analyzer that failed on a module: its error, and nothing it reported there is kept.
+/// Error recorded when one analyzer fails or exceeds its budget on a file.
 pub struct Failure {
     pub analyzer: String,
     pub file: String,
     pub error: ApiError,
 }
 
-/// The results of one run, sorted: findings by file, start, end, analyzer, rule and message; failures by
-/// analyzer then file.
+/// Deterministic sorted findings and analyzer failures produced by `Runner::run`.
 pub struct Results {
     pub findings: Vector<Finding>,
     pub failures: Vector<Failure>,
 }
 
-/// Limits of one run, per analyzer and module: its time in nanoseconds and its fact bytes (0: none).
+/// Per-`(analyzer, module)` resource caps (`0` means unlimited).
 pub struct Budget {
     pub time_ns: u64,
     pub fact_bytes: usize,
 }
 
-// The state the passes of one run share.
 struct Run {
     pub ids: Vector<String>,
     pub facts: Vector<Fact>,
-    pub closure: Vector<Vector<bool>>, // per module: the modules it imports, directly or not
+    pub closure: Vector<Vector<bool>>,
     pub paths: Vector<String>,
 }
 
 extend Run {
-    // Whether module `m` imports the module of path `path`.
     const fn reaches(self: &Self, m: u32, path: str) bool {
         for k in 0..self.paths.len() {
             if self.paths[k].as_str() == path {
@@ -193,7 +182,6 @@ extend Run {
     }
 }
 
-// A cached result of one analyzer on one module: what made it, and what it produced.
 struct Cached {
     pub analyzer: u32,
     pub module: String,
@@ -202,21 +190,19 @@ struct Cached {
     pub facts: Vector<Fact>,
 }
 
-/// A set of analyzers, checked once, run over sessions. It keeps each analyzer's results per module and
-/// reuses them while the module's text, the analyzer's version and configuration, and the facts it reads
-/// stay the same.
+/// Cached scheduler that runs a validated DAG of `Analyzer`s over a `Session`.
 pub struct Runner {
     list: Vector<Box<dyn Analyzer>>,
-    order: Vector<u32>, // prerequisites first
-    reads: Vector<Vector<u32>>, // per analyzer: itself and the analyzers it requires, transitively
+    order: Vector<u32>,
+    reads: Vector<Vector<u32>>,
     config: Vector<String>,
     budget: Budget,
     cache: Vector<Cached>,
 }
 
 extend Runner {
-    /// A runner of `list`. `InvalidArgument` for an empty or repeated id, a requirement no analyzer of the
-    /// list has, or a cycle of requirements.
+    /// Validate analyzer IDs and `requires` edges (rejecting missing or cyclic dependencies) and build a `Runner`.
+    /// Errors: `InvalidArgument` on empty/duplicate IDs, unknown dependencies, or dependency cycles.
     pub fn new(list: Vector<Box<dyn Analyzer>>) Result<Runner, ApiError> {
         let n = list.len();
         let mut ids = Vector::<String>::with_capacity(n);
@@ -251,7 +237,6 @@ extend Runner {
             }
             deps.push(d);
         }
-        // Prerequisites first, by depth-first post-order; a node seen on the path is a cycle.
         let mut order = Vector::<u32>::with_capacity(n);
         let mut state = Vector::<u8>::new();
         state.resize_default(n);
@@ -267,7 +252,6 @@ extend Runner {
             let mut stack = Vector::<u32>::new();
             stack.push(i as u32);
             let mut r = Vector::<u32>::new();
-            // Each analyzer enters the stack once.
             while let Some(k) = stack.pop() {
                 if seen[k as usize] {
                     continue;
@@ -286,7 +270,7 @@ extend Runner {
         return Ok(Runner { list: list, order: order, reads: reads, config: config, budget: Budget {} });
     }
 
-    /// Give analyzer `id` the configuration text `text`; false when no analyzer has that id.
+    /// Set the opaque configuration string passed to analyzer `id`; returns false if `id` is unknown.
     pub fn configure(self: &mut Self, id: str, text: str) bool {
         for i in 0..self.list.len() {
             if self.list[i].id() == id {
@@ -297,14 +281,13 @@ extend Runner {
         return false;
     }
 
-    /// Limit each analyzer's time and fact bytes per module.
+    /// Set the per-pass time and fact-byte budget (`0` disables a limit).
     pub const fn set_budget(self: &mut Self, b: Budget) {
         self.budget = b;
     }
 
-    /// Run every analyzer over every module of the checked session `s` outside std and `ffi/`. An analyzer
-    /// that fails, or passes its budget, on a module is a failure there; the others go on. `NotChecked`
-    /// before a check; `Cancelled` or `Deadline` when `opts` stops the run between two passes.
+    /// Execute all registered analyzers over non-std modules in `s`, reusing cached results when inputs match.
+    /// Errors: `NotChecked`, `Cancelled`, or `Deadline`.
     pub fn run(self: &mut Self, s: &ses::Session, opts: &ses::RequestOptions) Result<Results, ApiError> {
         if !s.checked() {
             return Err(ApiError::new(Code::NotChecked, "the session holds no analysis of its current inputs"));
@@ -410,9 +393,6 @@ extend Runner {
         return Ok(res);
     }
 
-    // The key of analyzer `a`'s result on module `m` whose text has identity `src`: the analyzer's id,
-    // version and configuration, the text, and every fact it can read (its own and its prerequisites',
-    // of the modules `m` imports).
     fn cache_key(self: &Self, run: &Run, m: u32, a: u32, src: u64) u64 {
         let mut h = fnv_str(0xcbf29ce484222325, &run.ids[a as usize]);
         h = fnv_u64(h, self.list[a as usize].version());
@@ -441,7 +421,6 @@ extend Runner {
         return -1;
     }
 
-    // Keep analyzer `a`'s result on `module`, replacing an older one.
     fn store(self: &mut Self, a: u32, module: str, key: u64, findings: Vector<Finding>, facts: Vector<Fact>) {
         for i in 0..self.cache.len() {
             if self.cache[i].analyzer == a && self.cache[i].module.as_str() == module {
@@ -461,7 +440,6 @@ extend Runner {
     }
 }
 
-// The stop of a request: its token or its deadline.
 fn stopped(opts: &ses::RequestOptions) Option<ApiError> {
     if let Some(t) = &opts.cancel {
         if t.is_cancelled() {
@@ -474,8 +452,6 @@ fn stopped(opts: &ses::RequestOptions) Option<ApiError> {
     return None;
 }
 
-// Depth-first post-order of the requirement graph `deps` from `i`: false on a cycle. `state`: 0 new, 1 on
-// the path, 2 done.
 fn visit(deps: &Vector<Vector<u32>>, i: u32, state: &mut Vector<u8>, order: &mut Vector<u32>) bool {
     if state[i as usize] == 2 {
         return true;
@@ -494,7 +470,6 @@ fn visit(deps: &Vector<Vector<u32>>, i: u32, state: &mut Vector<u8>, order: &mut
     return true;
 }
 
-// The modules in import order: a module after every module it imports (an import cycle in load order).
 fn import_order(p: &loader::Package) Vector<u32> {
     let n = p.modules.len();
     let mut state = Vector::<u8>::new();
@@ -504,7 +479,6 @@ fn import_order(p: &loader::Package) Vector<u32> {
         if state[m] != 0 {
             continue;
         }
-        // An explicit stack of (module, next import): import chains can be as long as the module count.
         let mut stack = Vector::<(u32, u32)>::new();
         stack.push((m as u32, 0));
         state[m] = 1;
@@ -529,7 +503,6 @@ fn import_order(p: &loader::Package) Vector<u32> {
     return out;
 }
 
-// Per module, the modules it imports directly or through others.
 fn closures(p: &loader::Package) Vector<Vector<bool>> {
     let n = p.modules.len();
     let mut out = Vector::<Vector<bool>>::with_capacity(n);
@@ -538,7 +511,6 @@ fn closures(p: &loader::Package) Vector<Vector<bool>> {
         seen.resize_default(n);
         let mut stack = Vector::<u32>::new();
         stack.push(m as u32);
-        // Each module enters the stack once.
         while let Some(cur) = stack.pop() {
             for e in p.idx().mod_imports[cur as usize]..p.idx().mod_imports[cur as usize + 1] {
                 let c = p.idx().imports[e as usize];
@@ -599,8 +571,8 @@ const fn fnv_str(h: u64, s: str) u64 {
     return x;
 }
 
-/// `Finding` and `Fact` copies for the cache.
 extend Finding as Clone {
+    /// Return a deep copy of this finding and its edits.
     pub fn clone(self: &Self) Finding {
         let mut fx = Vector::<Edit>::with_capacity(self.fix.len());
         for i in 0..self.fix.len() {
@@ -627,11 +599,8 @@ extend Fact as Clone {
     }
 }
 
-/// Run `analyzers` as a command: `<tool> [--fix] [<project directory or file>]` (default: the current
-/// directory, a project when it holds a build.toml). Prints each finding as `file:line:col: severity: message
-/// [analyzer/rule]` and each failure, and with `--fix` applies every fix to the files. The std directory is
-/// `SC_STD_DIR`, else `std` beside the working directory. Exit status: 0 without findings, 1 with findings or
-/// failures, 2 when the input does not check.
+/// Standalone CLI driver executing `analyzers` on a project or file from `args` (supports `--fix`).
+/// Returns `0` when clean, `1` when findings or failures exist, or `2` on setup/I/O error.
 pub fn main_with(args: Slice<str>, analyzers: Vector<Box<dyn Analyzer>>) i32 {
     let mut fix = false;
     let mut target = ".";
@@ -659,7 +628,6 @@ pub fn main_with(args: Slice<str>, analyzers: Vector<Box<dyn Analyzer>>) i32 {
     return run_and_print(&mut s, analyzers, fix);
 }
 
-// Check `s`, run `analyzers` over it, and print what they find; `fix` applies the fixes to the files.
 fn run_and_print(s: &mut ses::Session, analyzers: Vector<Box<dyn Analyzer>>, fix: bool) i32 {
     if let Err(e) = s.check() {
         eprintln("error: {}", e.message.as_str());
@@ -730,7 +698,6 @@ fn run_and_print(s: &mut ses::Session, analyzers: Vector<Box<dyn Analyzer>>, fix
     };
 }
 
-// Environment variable `name`, else `default`.
 fn stdlib_env(name: str, default: str) String {
     let v = stdlib::get_env(name).unwrap_or(String::new());
     if v.len() == 0 {
@@ -739,7 +706,6 @@ fn stdlib_env(name: str, default: str) String {
     return v;
 }
 
-// The 1-based line and byte column of offset `off` in `text`.
 const fn line_col(text: str, off: u32) (u32, u32) {
     let mut line: u32 = 1;
     let mut ls: usize = 0;
@@ -753,9 +719,8 @@ const fn line_col(text: str, off: u32) (u32, u32) {
     return (line, (end - ls) as u32 + 1);
 }
 
-/// The analyzers of a project's tool compiler (`api::cli::LintTools`): `analyzers` over the project in directory
-/// `project`, std read from `std_dir`; each finding and failure printed as `main_with` prints them. Exit
-/// status: 0 without findings, 1 with findings or failures, 2 when the project does not check.
+/// Entry point for `super-c lint` tool plugins running `analyzers` against `project` with `std_dir`.
+/// Returns `0` when clean, `1` when findings or failures exist, or `2` on setup error.
 pub fn lint_tools(std_dir: str, project: str, analyzers: Vector<Box<dyn Analyzer>>) i32 {
     let mut s = switch ses::Session::open_project(project, ses::Config::host(std_dir)) {
         Ok(s) => s,

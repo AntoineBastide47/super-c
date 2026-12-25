@@ -1,15 +1,13 @@
-// ChaCha20-Poly1305 (RFC 8439, 2.8), proved: `seal` encrypts with `std::crypto::chacha20` and returns the
-// Poly1305 tag of the additional data and the ciphertext; `open` checks a tag and decrypts. Both state what
-// they compute against the RFC's definitions, and both run in constant time on the key, the data and the
-// tag: only the lengths and the nonce pick a branch or an index. A nonce encrypts one message under a key.
-// Import with `import std::crypto::chacha20poly1305;`.
-
+// Formally verified constant-time ChaCha20-Poly1305 AEAD (RFC 8439, Section 2.8).
+// `seal` encrypts with ChaCha20 (block 1+) and authenticates AAD and ciphertext with Poly1305
+// using ChaCha20 block 0 as the one-time key; `open` verifies the tag in constant time before
+// decrypting. Never reuse a `(key, nonce)` pair across distinct messages.
 import std::crypto::secret as *;
 import std::crypto::chacha20;
 import std::crypto::poly1305;
 import std::spec::seq as *;
 
-/// The one-time Poly1305 key of `key` and `nonce` (2.6): the first 32 bytes of ChaCha20 block 0.
+/// Return the 32-byte RFC 8439 Section 2.6 one-time Poly1305 key (first 32 bytes of ChaCha20 block 0).
 pub spec fn one_time_key(key: [Secret<u8>; 32], nonce: [u8; 12]) [u8; 32] {
     return [
         chacha20::byte_of(chacha20::block(key, 0, nonce), 0),
@@ -47,13 +45,12 @@ pub spec fn one_time_key(key: [Secret<u8>; 32], nonce: [u8; 12]) [u8; 32] {
     ];
 }
 
-/// The tag (2.8) of `aad` and ciphertext `ct` under `key` and `nonce`, as a number (`tag_of`).
+/// Return the RFC 8439 AEAD tag integer for `aad` and ciphertext `ct` under `(key, nonce)`.
 pub spec fn tag(key: [Secret<u8>; 32], nonce: [u8; 12], aad: Seq<Secret<u8>>, ct: Seq<Secret<u8>>) int {
     return tag_of(one_time_key(key, nonce), aad, ct);
 }
 
-/// The tag of `aad` and `ct` with one-time key `k`, as a number: Poly1305 on `aad` and `ct`, each padded
-/// with zeros to 16 bytes, then their lengths as two 64-bit little-endian numbers.
+/// Return the Poly1305 tag integer over padded `aad`, padded `ct`, and their 64-bit LE lengths under key `k`.
 pub spec fn tag_of(k: [u8; 32], aad: Seq<Secret<u8>>, ct: Seq<Secret<u8>>) int {
     let r = poly1305::r_of(k);
     let a1 = poly1305::acc(r, aad, (aad.len() as int + 15) / 16, true, 0);
@@ -62,7 +59,6 @@ pub spec fn tag_of(k: [u8; 32], aad: Seq<Secret<u8>>, ct: Seq<Secret<u8>>) int {
     return (a3 + poly1305::s_of(k)) % 0x100000000000000000000000000000000;
 }
 
-// The one-time key (`one_time_key`).
 @constant_time
 fn one_time_key_ct(key: [Secret<u8>; 32], nonce: [u8; 12]) [Secret<u8>; 32]
     ensures |k| poly1305::key_values(k) == one_time_key(key, nonce)
@@ -104,7 +100,6 @@ fn one_time_key_ct(key: [Secret<u8>; 32], nonce: [u8; 12]) [Secret<u8>; 32]
     ];
 }
 
-// The tag of `aad` and `ct` with one-time key `k` (`tag_of`).
 @constant_time
 fn tag_ct(k: [Secret<u8>; 32], aad: []Secret<u8>, ct: []Secret<u8>) [Secret<u8>; 16]
     ensures |t| poly1305::tag_value(t) == tag_of(poly1305::key_values(k), aad.view(), ct.view())
@@ -136,8 +131,27 @@ fn tag_ct(k: [Secret<u8>; 32], aad: []Secret<u8>, ct: []Secret<u8>) [Secret<u8>;
     return t;
 }
 
-/// Encrypts `plaintext` into `ciphertext` under `key` and `nonce`, and returns the tag of `aad` and the
-/// ciphertext (RFC 8439, 2.8).
+/// Encrypt `plaintext` into `ciphertext` under `(key, nonce)` and return the 16-byte AEAD tag.
+///
+/// Note: proved constant-time on `key`, `aad`, `plaintext`, and tag (`requires ciphertext.len() == plaintext.len()`).
+/// Each `(key, nonce)` pair must encrypt at most one message.
+///
+/// ```superc
+/// # import std::crypto::secret as *;
+/// # import std::crypto::chacha20poly1305 as aead;
+/// # fn main() i32 {
+/// let key = [Secret::<u8>::new(0x42); 32];
+/// let nonce: [u8; 12] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+/// let aad = [Secret::<u8>::new(b'h')];
+/// let pt = [Secret::<u8>::new(b'o'), Secret::<u8>::new(b'k')];
+/// let mut ct = [Secret::<u8>::new(0); 2];
+/// let mut out = [Secret::<u8>::new(0); 2];
+/// let tag = aead::seal(key, nonce, &aad[0..1], &pt[0..2], &mut ct[0..2]);
+/// assert(aead::open(key, nonce, &aad[0..1], &ct[0..2], tag, &mut out[0..2]));
+/// assert(out[0].declassify() == b'o' && out[1].declassify() == b'k');
+/// # return 0;
+/// # }
+/// ```
 @constant_time
 pub fn seal(
     key: [Secret<u8>; 32],
@@ -160,12 +174,10 @@ pub fn seal(
     return t;
 }
 
-// Tags of equal value have equal bytes.
 lemma bytes_of_equal(a: [Secret<u8>; 16], b: [Secret<u8>; 16])
     ensures poly1305::tag_value(a) == poly1305::tag_value(b) ==> a[0].value() == b[0].value() && a[1].value() == b[1].value() && a[2].value() == b[2].value() && a[3].value() == b[3].value() && a[4].value() == b[4].value() && a[5].value() == b[5].value() && a[6].value() == b[6].value() && a[7].value() == b[7].value() && a[8].value() == b[8].value() && a[9].value() == b[9].value() && a[10].value() == b[10].value() && a[11].value() == b[11].value() && a[12].value() == b[12].value() && a[13].value() == b[13].value() && a[14].value() == b[14].value() && a[15].value() == b[15].value()
 {}
 
-// Whether tags `a` and `b` are equal, in constant time.
 @constant_time
 fn tags_equal(a: [Secret<u8>; 16], b: [Secret<u8>; 16]) Secret<bool>
     ensures |e| e.value() ==> poly1305::tag_value(a) == poly1305::tag_value(b)
@@ -175,9 +187,10 @@ fn tags_equal(a: [Secret<u8>; 16], b: [Secret<u8>; 16]) Secret<bool>
     return tags_equal_ct(a, b);
 }
 
-/// Checks `expected` against the tag of `aad` and `ciphertext` under `key` and `nonce` (RFC 8439, 2.8)
-/// and, where it matches, decrypts `ciphertext` into `plaintext`; where it does not, `plaintext` stays as
-/// it was. Whether it matched.
+/// Verify `expected` in constant time and, if valid, decrypt `ciphertext` into `plaintext`.
+///
+/// Note: returns `false` and leaves `plaintext` unmodified when tag verification fails
+/// (`requires plaintext.len() == ciphertext.len()`).
 @constant_time
 pub fn open(
     key: [Secret<u8>; 32],

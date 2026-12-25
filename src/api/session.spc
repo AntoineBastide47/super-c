@@ -1,10 +1,6 @@
-// A compiler session: one package analyzed from one root (a project's manifest root, or a lone file) through
-// the analysis entry points the language server uses, updated in place on every change. It keeps the body
-// syntax of every module outside std, which the positional queries read. Files come from a
-// provider (the host's file system by default); editor buffers and generated text set with `set_text` or
-// `apply` take precedence over it. Views borrow the session: a change takes `&mut Session`, so no view
-// outlives the analysis it reads. A `check` that is cancelled or fails leaves the session unchecked, with its
-// inputs kept; the next `check` analyzes from scratch.
+// Incremental compiler analysis session (`api::session`): manages virtual/disk file overlays,
+// runs codegen-free resolution, typechecking, borrow checking, and proofs, and exposes sorted
+// diagnostics and loaded module views with cancellation, deadline, and memory limits.
 import api::errors as *;
 import api::source as *;
 import module::loader as loader;
@@ -15,8 +11,7 @@ import std::parallel::task as ptask;
 import std::platform::clock;
 import utils::diag_codes as dc;
 
-/// What a request may cost: `cancel` stops it, as does the monotonic clock passing `deadline_ns`
-/// (`std::platform::clock::monotonic_ns`, 0: none); a result above `result_limit` bytes is `Limit` (0: none).
+/// Per-request cancellation token, monotonic deadline (`0` = none), and result byte cap (`0` = unlimited).
 pub struct RequestOptions {
     pub cancel: Option<ptask::CancelToken>,
     pub deadline_ns: u64,
@@ -24,52 +19,46 @@ pub struct RequestOptions {
 }
 
 extend RequestOptions {
-    /// No cancellation, no deadline, no result limit.
+    /// Return default unbounded options with no cancellation token or deadline.
     pub fn none() RequestOptions {
         return RequestOptions { cancel: None };
     }
 
-    /// A request that ends `ms` milliseconds from now.
+    /// Return options with a monotonic deadline `ms` milliseconds from now.
     pub fn within_ms(ms: u64) RequestOptions {
         return RequestOptions { cancel: None, deadline_ns: clock::monotonic_ns() + ms * 1000000 };
     }
 }
 
-/// How a session reads its sources and what it analyzes.
+/// Session configuration: `std` root directory, target OS index (`-1` = host), optional virtual
+/// `FileProvider`, and retained-memory cap in bytes (`0` = unlimited).
 pub struct Config {
-    /// The std directory (`std/` of a compiler install; `SC_STD_DIR` names it to a test build).
     pub std_dir: String,
-    /// The target operating system, a `target::table` index; -1: the host's.
     pub target: i32,
-    /// The files the session reads; None: the host's file system.
     pub files: Option<Box<dyn FileProvider>>,
-    /// A session whose retained analysis passes this many bytes after a `check` drops it and reports
-    /// `Limit`; 0: no limit.
     pub memory_limit: usize,
 }
 
 extend Config {
-    /// The host's files and target, and the std directory `std_dir`.
+    /// Create a host-targeted configuration reading directly from disk with `std_dir`.
     pub fn host(std_dir: str) Config {
         return Config { std_dir: String::from_str(std_dir), target: -1, files: None };
     }
 
-    /// The files of `files`, the host's target, and the std directory `std_dir`.
+    /// Create a host-targeted configuration backed by custom `FileProvider` `files`.
     pub fn with_files(std_dir: str, files: Box<dyn FileProvider>) Config {
         return Config { std_dir: String::from_str(std_dir), target: -1, files: Some(files) };
     }
 }
 
-// One editor buffer or generated text: it replaces the provider's text of `path`.
 struct Buffer {
     pub path: String,
     pub text: String,
     pub version: i64,
 }
 
-/// One change of `apply`: file `path` gets `edits` (byte ranges of its current text), or its whole text
-/// `text` when `edits` is empty and `replace` is set. With `expected_version` at 0 or above the change
-/// applies only while the file's version (`Session::version`) is that one.
+/// Atomic file change applied by `Session::apply`: either full replacement (`replace = true` with
+/// empty `edits`) or UTF-8 byte-range `edits`, optionally guarded by `expected_version >= 0`.
 pub struct Change {
     pub path: String,
     pub edits: Vector<Edit>,
@@ -78,11 +67,12 @@ pub struct Change {
     pub expected_version: i64,
 }
 
-// Session states: no analysis, an analysis of older inputs, an analysis of the current inputs.
 const S_NONE: u8 = 0;
 const S_STALE: u8 = 1;
 const S_CHECKED: u8 = 2;
 
+/// Stateful compiler workspace holding open file overlays and the latest analyzed `Package`.
+/// Call `check` or `check_with` after edits before issuing semantic or diagnostic queries.
 pub struct Session {
     files: Option<Box<dyn FileProvider>>,
     std_dir: String,
@@ -90,7 +80,7 @@ pub struct Session {
     memory_limit: usize,
     root_file: String,
     root_dir: String,
-    lint_dir: String, // the project directory whose files report lints; "" for a lone file
+    lint_dir: String,
     bufs: Vector<Buffer>,
     pkg: loader::Package,
     diags: Vector<an::DiagRec>,
@@ -98,7 +88,6 @@ pub struct Session {
     revision: u64,
 }
 
-// The provider calls the loader makes during a check (`loader::FileSource`): `ctx` is a `SourceCtx`.
 struct SourceCtx {
     pub files: *mut Box<dyn FileProvider>,
     pub err: Option<IoError>,
@@ -128,7 +117,6 @@ fn source_list(ctx: *mut void, dir: str, out: &mut Vector<String>) bool {
 }
 
 extend SourceCtx {
-    // Keep the first failure: what the session reports.
     fn note(self: &mut Self, e: IoError, path: str) {
         if self.err.is_none() {
             self.err = Some(e);
@@ -137,8 +125,6 @@ extend SourceCtx {
     }
 }
 
-// The provider of a session lent to a scratch session (`Session::errors_with`), which ends before the call
-// that made it returns.
 struct Lent {
     pub files: *mut Box<dyn FileProvider>,
 }
@@ -153,14 +139,13 @@ extend Lent as FileProvider {
     }
 }
 
-// The borrow round's stop poll: the request's cancellation.
 fn bc_poll(_ctx: *mut void, _between: bool) bool {
     return loader::poll_stop();
 }
 
 extend Session {
-    /// A session over the project in directory `dir`: its `build.toml` names the root file and gives the
-    /// build settings, and every project file reports lints.
+    /// Open a project session from `build.toml` inside `dir`.
+    /// Errors: `InvalidArgument` if `build.toml` is missing, `ParseFailed` if invalid, or `Io`.
     pub fn open_project(dir: str, cfg: Config) Result<Session, ApiError> {
         let mut s = Session::make(cfg);
         let mp = loader::join2(dir, "build.toml");
@@ -182,7 +167,7 @@ extend Session {
         return Ok(s);
     }
 
-    /// A session over the lone file `path`: its directory is its import root.
+    /// Open a single-file session rooted at `path`.
     pub fn open_file(path: str, cfg: Config) Result<Session, ApiError> {
         let mut s = Session::make(cfg);
         s.root_file = s.canon(path);
@@ -206,7 +191,6 @@ extend Session {
         };
     }
 
-    // `path` canonical: the host's real path for the host's files, the provider's name otherwise.
     fn canon(self: &Self, path: str) String {
         if self.files.is_none() {
             return an::canon_path(path);
@@ -214,7 +198,6 @@ extend Session {
         return String::from_str(path);
     }
 
-    // The provider's text of `path` into `out`: false when it names no file.
     fn read_file(self: &mut Self, path: str, out: &mut String) Result<bool, ApiError> {
         let mut disk = DiskFiles {};
         let r = switch &mut self.files {
@@ -227,7 +210,6 @@ extend Session {
         };
     }
 
-    // The buffer of `path`, or -1.
     const fn buffer(self: &Self, path: str) i64 {
         for i in 0..self.bufs.len() {
             if self.bufs[i].path.as_str() == path {
@@ -237,19 +219,17 @@ extend Session {
         return -1;
     }
 
-    /// The root file's canonical path.
+    /// Return the canonicalized root source file path for this session.
     pub const fn root_file(self: &Self) str {
         return self.root_file.as_str();
     }
 
-    /// The number of input changes so far: every `set_text`, `apply`, `open` and `close` that changed an
-    /// input adds one.
+    /// Return the monotonically increasing revision counter bumped on every input change or reload.
     pub const fn revision(self: &Self) u64 {
         return self.revision;
     }
 
-    /// The version of file `path`: its buffer's (each change adds one), or -1 for a file the session reads
-    /// from its provider.
+    /// Return the current overlay buffer version for `path`, or `-1` if `path` is not open in memory.
     pub fn version(self: &Self, path: str) i64 {
         let b = self.buffer(self.canon(path).as_str());
         if b < 0 {
@@ -258,7 +238,7 @@ extend Session {
         return self.bufs[b as usize].version;
     }
 
-    /// The text of file `path`: its buffer, else the provider's, else None.
+    /// Read the current text of `path` from the in-memory overlay or underlying `FileProvider`, or `None` if absent.
     pub fn text(self: &mut Self, path: str) Result<Option<String>, ApiError> {
         let cp = self.canon(path);
         let b = self.buffer(&cp);
@@ -272,8 +252,7 @@ extend Session {
         return Ok(None);
     }
 
-    /// Give file `path` the text `text` (an editor buffer or generated text), version 0 when new. Returns
-    /// the new version.
+    /// Insert or replace the in-memory buffer for `path`, mark analysis stale, and return its new buffer version.
     pub fn set_text(self: &mut Self, path: str, text: str) i64 {
         let cp = self.canon(path);
         let b = self.buffer(&cp);
@@ -288,8 +267,8 @@ extend Session {
         return bb.version;
     }
 
-    /// Hold file `path` as a buffer of the provider's current text: the analysis keeps its function bodies
-    /// between checks, as it keeps every buffer's. Returns its version.
+    /// Load `path` from the `FileProvider` into an in-memory buffer (no-op if already open) and return its version.
+    /// Errors: `InvalidArgument` if `path` does not exist, or `Io`.
     pub fn open(self: &mut Self, path: str) Result<i64, ApiError> {
         let cp = self.canon(path);
         let b = self.buffer(&cp);
@@ -305,7 +284,7 @@ extend Session {
         return Ok(0);
     }
 
-    /// Drop the buffer of `path`: the provider's text applies again. False when it has none.
+    /// Close the in-memory buffer for `path`, dropping cached analysis if disk contents differ; returns true if open.
     pub fn close(self: &mut Self, path: str) bool {
         let cp = self.canon(path);
         let b = self.buffer(&cp);
@@ -313,8 +292,6 @@ extend Session {
             return false;
         }
         let gone = self.bufs.remove(b as usize).unwrap();
-        // The analysis updates in place only from buffers: a module whose text goes back to the
-        // provider's is analyzed again from scratch.
         let mut t = String::new();
         let same = switch self.read_file(&cp, &mut t) {
             Ok(b) => b && t.as_str() == gone.text.as_str(),
@@ -326,7 +303,7 @@ extend Session {
         return true;
     }
 
-    /// Analyze from scratch at the next `check`: the provider's files changed.
+    /// Drop cached analysis and increment the revision so the next `check` reloads from scratch.
     pub fn reload(self: &mut Self) {
         self.revision += 1;
         if self.state != S_NONE {
@@ -334,8 +311,8 @@ extend Session {
         }
     }
 
-    /// Apply `changes` together: each is checked against the current texts and versions first, and the
-    /// first that fails (`InvalidArgument`) leaves every file unchanged. Returns the new revision.
+    /// Validate and atomically apply a batch of file `changes`, returning the new session revision.
+    /// Errors: `InvalidArgument` on duplicate files, version mismatch, missing file, or invalid/overlapping edits.
     pub fn apply(self: &mut Self, changes: Slice<Change>) Result<u64, ApiError> {
         let mut texts = Vector::<String>::with_capacity(changes.len());
         let mut paths = Vector::<String>::with_capacity(changes.len());
@@ -382,22 +359,19 @@ extend Session {
         }
     }
 
-    /// Whether the analysis is of the current inputs.
+    /// Return true when cached analysis matches the current session inputs.
     pub const fn checked(self: &Self) bool {
         return self.state == S_CHECKED;
     }
 
-    /// Analyze the current inputs: parse, resolve, type check, evaluate constants, borrow check and lint,
-    /// as `super-c lint` does, updating the previous analysis in place where the changes allow it. A
-    /// cancelled request (`Cancelled`, `Deadline`), a provider failure (`Io`) or a retained analysis over
-    /// `Config.memory_limit` (`Limit`) drops the analysis. Diagnostics of the source are results, not
-    /// errors: read them with `diagnostics`.
+    /// Analyze current inputs with unbounded `RequestOptions::none()`.
     pub fn check(self: &mut Self) Result<Unit, ApiError> {
         let opts = RequestOptions::none();
         return self.check_with(&opts);
     }
 
-    /// `check` under the cancellation, deadline and limits of `opts`.
+    /// Incrementally or fully analyze current inputs (including borrowck and proofs) under `opts`.
+    /// Errors: `Io`, `Cancelled`, `Deadline`, `InvalidArgument` (unreadable root), or `Limit` (memory cap).
     pub fn check_with(self: &mut Self, opts: &RequestOptions) Result<Unit, ApiError> {
         if self.state == S_CHECKED {
             return Ok(Unit {});
@@ -418,7 +392,6 @@ extend Session {
             sc.files = f;
             loader::set_files(&fsrc);
         }
-        // Load errors reach the client as diagnostics (an import) or as the error below (the root file).
         let mut log = String::new();
         loader::set_load_log(&mut log);
         loader::set_stop(&mut req);
@@ -455,7 +428,6 @@ extend Session {
         return Ok(Unit {});
     }
 
-    // Whether the analysis holds the root file's module.
     const fn root_loaded(self: &Self) bool {
         for i in 0..self.pkg.modules.len() {
             if self.pkg.modules[i].file.as_str() == self.root_file.as_str() {
@@ -471,8 +443,6 @@ extend Session {
         self.state = S_NONE;
     }
 
-    // The analysis of the current inputs: in place when the previous one allows it, else from scratch;
-    // then every borrow check it owes.
     fn analyze(self: &mut Self) {
         let mut ovf = Vector::<str>::with_capacity(self.bufs.len());
         let mut ovt = Vector::<str>::with_capacity(self.bufs.len());
@@ -506,7 +476,6 @@ extend Session {
                 of.push(self.bufs[i].path.clone());
                 ot.push(self.bufs[i].text.clone());
             }
-            // Drop the previous analysis first: holding both doubles the peak.
             self.pkg = loader::Package::new();
             self.diags = Vector::<an::DiagRec>::new();
             self.pkg = an::compile_keeping(
@@ -522,7 +491,6 @@ extend Session {
                 &mut self.diags,
             );
         }
-        // Each round finishes at least one owed check unless stopped.
         for _ in 0..self.pkg.modules.len() + 1 {
             if loader::poll_stop() || !an::borrowck_runnable(&mut self.pkg, &self.diags, &ovf) {
                 return;
@@ -534,9 +502,7 @@ extend Session {
         }
     }
 
-    /// The number of errors the analysis reports with each file `paths[i]` holding `texts[i]` in place of its
-    /// current text: a scratch session over the same files and buffers is checked, then dropped. The session
-    /// itself does not change.
+    /// Speculatively check a scratch copy of this session with `(paths, texts)` overlaid and return its error count.
     pub fn errors_with(self: &mut Self, paths: Slice<String>, texts: Slice<String>) Result<usize, ApiError> {
         let files = switch &mut self.files {
             Some(f) => Option::<Box<dyn FileProvider>>::Some(Box::new(Lent { files: f })),
@@ -568,12 +534,13 @@ extend Session {
         return Ok(n);
     }
 
-    /// The bytes the analysis retains.
+    /// Return approximate bytes retained by the checked `Package`.
     pub const fn retained_bytes(self: &Self) usize {
         return self.pkg.retained_bytes();
     }
 
-    /// The diagnostics of the last `check`, by file then position; `NotChecked` before one.
+    /// Return a deterministic iterator over all diagnostics of the current checked state.
+    /// Errors: `NotChecked` if the session has not been checked for its current inputs.
     pub fn diagnostics(self: &Self) Result<Diagnostics, ApiError> {
         if self.state != S_CHECKED {
             return Err(ApiError::new(Code::NotChecked, "the session holds no analysis of its current inputs"));
@@ -586,7 +553,6 @@ extend Session {
         return Ok(Diagnostics { s: self, order: order, at: 0 });
     }
 
-    // Diagnostic order: file path, start, end, severity, then message bytes.
     const fn diag_cmp(self: &Self, a: u32, b: u32) i32 {
         let x = &self.diags[a as usize];
         let y = &self.diags[b as usize];
@@ -614,7 +580,8 @@ extend Session {
         return x.msg.cmp(&y.msg);
     }
 
-    /// The analyzed modules, in load order; `NotChecked` before a `check`.
+    /// Return an iterator over all loaded modules in the current checked state.
+    /// Errors: `NotChecked` if the session has not been checked for its current inputs.
     pub fn modules(self: &Self) Result<Modules, ApiError> {
         if self.state != S_CHECKED {
             return Err(ApiError::new(Code::NotChecked, "the session holds no analysis of its current inputs"));
@@ -622,7 +589,7 @@ extend Session {
         return Ok(Modules { s: self, at: 0 });
     }
 
-    /// The analyzed module of file `path`, or None.
+    /// Look up the checked `Module` loaded from `path`, or `None` if unchecked or absent.
     pub fn module_of(self: &Self, path: str) Option<Module> {
         if self.state != S_CHECKED {
             return None;
@@ -636,22 +603,21 @@ extend Session {
         return None;
     }
 
-    /// The analysis, for the facade modules that read it. Not part of the API.
     pub(package) const fn package(self: &Self) &loader::Package {
         return &self.pkg;
     }
 
-    /// The analysis, for the facade modules that parse bodies back into it. Not part of the API.
     pub(package) const fn package_mut(self: &mut Self) &mut loader::Package {
         return &mut self.pkg;
     }
 }
 
-/// Severities of a diagnostic.
+/// Diagnostic severity: fatal error.
 pub const SEV_ERROR: u8 = 1;
+/// Diagnostic severity: non-fatal warning.
 pub const SEV_WARNING: u8 = 2;
 
-/// A diagnostic of a checked session.
+/// Borrowed view of one diagnostic produced by `Session::check`.
 pub struct Diag<'s> {
     s: &'s Session,
     i: u32,
@@ -662,41 +628,42 @@ extend<'s> Diag<'s> {
         return &self.s.diags[self.i as usize];
     }
 
-    /// The file it concerns.
+    /// Return the path of the file owning this diagnostic.
     pub const fn file(self: &Self) str<'s> {
         return self.s.pkg.modules[self.rec().module as usize].file.as_str();
     }
 
-    /// Its byte range in the file's analyzed text.
+    /// Return the inclusive start byte offset of the diagnostic span.
     pub const fn start(self: &Self) u32 {
         return self.rec().start;
     }
 
+    /// Return the exclusive end byte offset of the diagnostic span.
     pub const fn end(self: &Self) u32 {
         return self.rec().start + self.rec().len;
     }
 
-    /// `SEV_ERROR` or `SEV_WARNING`.
+    /// Return the severity code (`SEV_ERROR` or `SEV_WARNING`).
     pub const fn severity(self: &Self) u8 {
         return self.rec().severity;
     }
 
-    /// Its stable code (`utils::diag_codes`), what a client branches on; message text is not identity.
+    /// Return the stable numeric diagnostic code from `utils::diag_codes`.
     pub const fn code(self: &Self) u16 {
         return self.rec().code;
     }
 
-    /// The stable name of its code (`use_of_moved`).
+    /// Return the stable snake_case diagnostic name, or empty if uncoded.
     pub const fn code_name(self: &Self) str<'static> {
         return dc::name(self.rec().code);
     }
 
-    /// The message: its first line, then one `= note: ` line per note.
+    /// Return the primary diagnostic message text.
     pub const fn message(self: &Self) str<'s> {
         return self.rec().msg.as_str();
     }
 
-    /// The machine-applicable fix, when there is one: the byte range it replaces and the replacement.
+    /// Return the machine-applicable quick-fix `Edit`, if one was attached.
     pub fn fix(self: &Self) Option<Edit> {
         let r = self.rec();
         if r.fix_kind < 0 {
@@ -717,7 +684,7 @@ extend<'s> Diag<'s> {
     }
 }
 
-/// The diagnostics of a checked session, in order.
+/// Sorted iterator yielding borrowed `Diag` handles from a checked `Session`.
 pub struct Diagnostics<'s> {
     s: &'s Session,
     order: Vector<u32>,
@@ -725,6 +692,7 @@ pub struct Diagnostics<'s> {
 }
 
 extend<'s> Diagnostics<'s> as Iterator<Diag<'s>> {
+    /// Yield the next diagnostic in deterministic `(file, start, len, severity, message)` order.
     pub fn next(self: &mut Self) Option<Diag<'s>> {
         if self.at >= self.order.len() {
             return None;
@@ -733,52 +701,54 @@ extend<'s> Diagnostics<'s> as Iterator<Diag<'s>> {
         return Some(Diag { s: self.s, i: self.order[self.at - 1] });
     }
 
+    /// Return the exact remaining diagnostic count.
     pub fn size_hint(self: &Self) (usize, Option<usize>) {
         let n = self.order.len() - self.at;
         return (n, Option::<usize>::Some(n));
     }
 }
 
-/// A module of a checked session.
+/// Borrowed view of a loaded module inside a checked `Session`.
 pub struct Module<'s> {
     s: &'s Session,
     i: u32,
 }
 
 extend<'s> Module<'s> {
-    /// Its module path (`std::vector`, `api::session`).
+    /// Return the `::`-separated module path.
     pub const fn path(self: &Self) str<'s> {
         return self.s.pkg.modules[self.i as usize].path.as_str();
     }
 
-    /// Its file.
+    /// Return the filesystem path from which this module was loaded.
     pub const fn file(self: &Self) str<'s> {
         return self.s.pkg.modules[self.i as usize].file.as_str();
     }
 
-    /// Its analyzed text.
+    /// Return the original user source text (excluding any synthesized `gen_struct` suffix).
     pub const fn text(self: &Self) str<'s> {
         return self.s.pkg.modules[self.i as usize].orig_source();
     }
 
-    /// Whether std's prelude loads it into every program.
+    /// Return true if this module is part of the auto-imported standard prelude.
     pub const fn prelude(self: &Self) bool {
         return self.s.pkg.modules[self.i as usize].prelude;
     }
 
-    /// Its index in load order. Not part of the API.
+    /// Return the dense module index within the session's `Package`.
     pub const fn index(self: &Self) u32 {
         return self.i;
     }
 }
 
-/// The modules of a checked session, in load order.
+/// Iterator yielding borrowed `Module` views from a checked `Session`.
 pub struct Modules<'s> {
     s: &'s Session,
     at: u32,
 }
 
 extend<'s> Modules<'s> as Iterator<Module<'s>> {
+    /// Yield the next loaded module in package order.
     pub fn next(self: &mut Self) Option<Module<'s>> {
         if self.at as usize >= self.s.pkg.modules.len() {
             return None;
@@ -787,6 +757,7 @@ extend<'s> Modules<'s> as Iterator<Module<'s>> {
         return Some(Module { s: self.s, i: self.at - 1 });
     }
 
+    /// Return the exact remaining module count.
     pub fn size_hint(self: &Self) (usize, Option<usize>) {
         let n = self.s.pkg.modules.len() - self.at as usize;
         return (n, Option::<usize>::Some(n));

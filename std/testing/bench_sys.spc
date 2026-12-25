@@ -1,16 +1,7 @@
-// Platform glue for the benchmark library: CPU cycles, CPU time, allocation accounting, resident memory,
-// machine identity, fresh processes and an optimisation barrier. The surface is platform-neutral; the
-// platform splits are `@platform` items. Nothing is reported as zero work when it is unavailable: every
-// counter has an availability query beside it. Import with `import std::testing::bench_sys as sys;`.
-// Every call requires `unsafe`.
-//
-// The C facts come from the real headers. A block names its header when the build's C flags
-// (`-D_POSIX_C_SOURCE=200809L`) can include it, so the build checks the values and layouts against it. The
-// functions those flags hide (Apple's `sysctlbyname`, `proc_pid_rusage` and zone functions, glibc's
-// `syscall` and `__libc_*`) and the Win32 calls (<windows.h> would define its macros in every unit of the
-// program) are in blocks without a header, which declare them from their Super-C types; the records they
-// take are Super-C structs with the header's layout.
-
+// Platform-neutral OS glue for `std::testing::bench`: hardware cycles, instructions, CPU time,
+// malloc-family allocation accounting, resident memory, CPU identity, fork/wait, and sink barrier.
+// Every metric pairs with an explicit availability check so unavailable counters are never
+// misreported as zero work. All public entrypoints are `unsafe` FFI/runtime primitives.
 import stdlib;
 import stdio;
 import atomic;
@@ -27,23 +18,20 @@ import time;
 import std::mem::ptr;
 import std::platform::process;
 
-// The memory-order codes of `atomic` (std/parallel/atomics.spc `MemoryOrder`).
 const RELAXED: i32 = 0;
 const ACQUIRE: i32 = 1;
 const RELEASE: i32 = 2;
 
-// ---- CPU cycles --------------------------------------------------------------------------------------
-
-/// `sc_bs_cycles_scope` bit: every thread of the process is counted, not only the caller.
+/// [`sc_bs_cycles_scope`] bit: counts every thread of the process rather than only the caller.
 pub const CYC_ALL: i32 = 1;
-/// `sc_bs_cycles_scope` bit: cycles spent in kernel mode are included.
+/// [`sc_bs_cycles_scope`] bit: includes kernel-mode cycles in addition to user mode.
 pub const CYC_KERNEL: i32 = 2;
-/// `sc_bs_cycles_scope` bit: threads that existed before the first call are counted. Linux opens one
-/// perf event per thread alive at that moment, inherited by every thread created later, so the first
-/// call belongs in `main` before any pool starts.
+/// [`sc_bs_cycles_scope`] bit: counts threads that existed before the first counter query.
 pub const CYC_EXISTING: i32 = 4;
 
-/// Cumulative CPU cycles of the scope `sc_bs_cycles_scope` reports; 0 and meaningless when that is 0.
+/// Return cumulative CPU cycles covered by [`sc_bs_cycles_scope`] (`0` when unavailable).
+///
+/// Safety: caller must not race initialization with thread spawning on platforms using per-thread counters.
 @platform(windows)
 pub unsafe fn sc_bs_cycles() i64 {
     let mut c: u64 = 0;
@@ -53,42 +41,44 @@ pub unsafe fn sc_bs_cycles() i64 {
     return c as i64;
 }
 
-/// What the cycle counter covers, as `CYC_*` bits; 0 when there is no counter on this platform.
-/// QueryProcessCycleTime counts every thread of the process, user and kernel mode alike.
+/// Return a [`CYC_ALL`]/[`CYC_KERNEL`]/[`CYC_EXISTING`] bitmask describing cycle coverage, or `0` if unavailable.
+///
+/// Safety: first call should occur before spawning worker pools on platforms that open per-thread PMU events.
 @platform(windows)
 pub unsafe fn sc_bs_cycles_scope() i32 {
     return CYC_ALL | CYC_KERNEL | CYC_EXISTING;
 }
 
-/// Cumulative CPU cycles of the scope `sc_bs_cycles_scope` reports; 0 and meaningless when that is 0.
+/// Return cumulative CPU cycles covered by [`sc_bs_cycles_scope`] (`0` on WebAssembly).
+///
+/// Safety: always returns `0` on `wasm`.
 @platform(wasm)
 pub unsafe fn sc_bs_cycles() i64 {
     return 0;
 }
 
-/// What the cycle counter covers, as `CYC_*` bits; 0 when there is no counter on this platform.
+/// Return cycle counter coverage bitmask (`0` on WebAssembly).
+///
+/// Safety: always returns `0` on `wasm`.
 @platform(wasm)
 pub unsafe fn sc_bs_cycles_scope() i32 {
     return 0;
 }
 
-/// Cumulative CPU cycles of the scope `sc_bs_cycles_scope` reports; 0 and meaningless when that is 0.
+/// Return cumulative process CPU cycles from `proc_pid_rusage` (`0` when unavailable).
+///
+/// Safety: FFI call into Darwin process accounting.
 @platform(macos | ios)
 pub unsafe fn sc_bs_cycles() i64 {
     return mac_cycles().max(0);
 }
 
-// The scope `sc_bs_cycles_scope` decided, -1 before the first call (atomic).
 @platform(macos | ios)
 static mut MAC_SCOPE: i32 = -1;
 
-/// What the cycle counter covers, as `CYC_*` bits; 0 when there is no counter on this platform.
+/// Return cycle counter coverage bitmask (`0` if `proc_pid_rusage` cycles do not advance, e.g. in VMs).
 ///
-/// A virtual machine (the hosted CI runners among them) answers the rusage call successfully with a
-/// counter that does not move. Availability therefore means the counter advanced by at least one cycle per
-/// step of a dependent multiply chain (the physical minimum; a real core spends three to four), decided
-/// once per process; a counter that stays put or under-counts is reported as unavailable, never as zero
-/// work.
+/// Safety: probes `proc_pid_rusage` once via a dependent multiply loop and caches the result atomically.
 @platform(macos | ios)
 pub unsafe fn sc_bs_cycles_scope() i32 {
     let s0 = atomic::load_i32(&MAC_SCOPE, ACQUIRE);
@@ -98,11 +88,11 @@ pub unsafe fn sc_bs_cycles_scope() i32 {
     let c0 = mac_cycles();
     let mut s: i32 = 0;
     if c0 >= 0 {
+        // VMs can return a frozen rusage cycle counter; require >= 1 cycle per dependent multiply step.
         let steps: i64 = 200000;
         let mut x: u64 = 1;
         for i in 0..steps {
             x = x.wrapping_mul(6364136223846793005u64).wrapping_add(i as u64);
-            // Each step reaches memory, so the whole chain runs.
             sc_bs_sink(x);
         }
         if mac_cycles() - c0 >= steps {
@@ -113,8 +103,6 @@ pub unsafe fn sc_bs_cycles_scope() i32 {
     return s;
 }
 
-// The process's cycle count from `proc_pid_rusage`, -1 on failure: the source of `time -l`'s "cycles
-// elapsed", unprivileged, per process, every thread, user and kernel mode.
 @platform(macos | ios)
 fn mac_cycles() i64 {
     let mut ri = unsafe zeroed::<RusageInfoV4>();
@@ -124,7 +112,9 @@ fn mac_cycles() i64 {
     return ri.ri_cycles as i64;
 }
 
-/// Cumulative CPU cycles of the scope `sc_bs_cycles_scope` reports; 0 and meaningless when that is 0.
+/// Return cumulative CPU cycles across all opened Linux `perf_event` descriptors (`0` when unavailable).
+///
+/// Safety: first call must not race another caller; initialize via [`sc_bs_cycles_scope`] before spawning threads.
 @platform(linux | android)
 pub unsafe fn sc_bs_cycles() i64 {
     if sc_bs_cycles_scope() == 0 {
@@ -141,13 +131,9 @@ pub unsafe fn sc_bs_cycles() i64 {
     return total;
 }
 
-/// What the cycle counter covers, as `CYC_*` bits; 0 when there is no counter on this platform.
+/// Open inherited Linux `PERF_COUNT_HW_CPU_CYCLES` events per live thread and return `CYC_*` scope (`0` if unavailable).
 ///
-/// PERF_COUNT_HW_CPU_CYCLES, one event per thread alive at the first call, each with `inherit` so every
-/// thread those threads create later is counted through its creator's event. Kernel-mode cycles are
-/// requested first and given up (`exclude_kernel`) when perf_event_paranoid forbids them. Unavailable
-/// (containers, paranoid=3, no PMU, more than PERF_MAX_EVENTS threads at the first call): 0. The first call
-/// must not race another call: it belongs in `main` before any thread starts.
+/// Safety: the first call mutates process-global `PERF_FDS`/`PERF_SCOPE` unsynchronized and must run on `main` before thread creation.
 @platform(linux | android)
 pub unsafe fn sc_bs_cycles_scope() i32 {
     if PERF_SCOPE < 0 {
@@ -156,14 +142,17 @@ pub unsafe fn sc_bs_cycles_scope() i32 {
     return PERF_SCOPE;
 }
 
-/// Cumulative retired user/kernel instructions of the process, or -1 when unavailable.
+/// Return cumulative retired instructions, or `-1` on platforms without hardware instruction counters.
+///
+/// Safety: always returns `-1` on this target.
 @platform(windows | wasm | macos | ios)
 pub unsafe fn sc_bs_instructions() i64 {
     return -1;
 }
 
-/// Cumulative retired instructions via Linux `perf_event_open` (`PERF_COUNT_HW_INSTRUCTIONS`),
-/// or -1 when PMU counters are unavailable (containers, `perf_event_paranoid`, or no hardware PMU).
+/// Return cumulative retired instructions via Linux `PERF_COUNT_HW_INSTRUCTIONS`, or `-1` when unavailable.
+///
+/// Safety: the first call mutates process-global `PERF_INSN_*` unsynchronized and must not race concurrent calls.
 @platform(linux | android)
 pub unsafe fn sc_bs_instructions() i64 {
     if PERF_INSN_STATE < 0 {
@@ -183,30 +172,22 @@ pub unsafe fn sc_bs_instructions() i64 {
     return total;
 }
 
-// ---- Linux perf events ------------------------------------------------------------------------------------
-
-// At most this many perf events, one per thread alive at the first call.
 @platform(linux | android)
 const PERF_MAX_EVENTS: i32 = 256;
 @platform(linux | android)
 static mut PERF_FDS: [i32; 256] = [0; 256];
 @platform(linux | android)
 static mut PERF_NFD: i32 = 0;
-// The scope `perf_open` decided, -1 before it ran.
 @platform(linux | android)
 static mut PERF_SCOPE: i32 = -1;
 @platform(linux | android)
 static mut PERF_INSN_FDS: [i32; 256] = [0; 256];
 @platform(linux | android)
 static mut PERF_INSN_NFD: i32 = 0;
-// Instruction counter state: -1 uninitialized, 0 unavailable, 1 open.
 @platform(linux | android)
 static mut PERF_INSN_STATE: i32 = -1;
 
-// `struct perf_event_attr` up to PERF_ATTR_SIZE_VER0, the first version of the kernel's ABI, which every
-// kernel accepts with `size` set to it. The header's struct cannot be declared: it has bit-fields, and
-// its size grows with the kernel version of the headers. The layout and the bit positions are the
-// header's; `PERF_ATTR_SIZE_VER0` checks the size.
+// Matches kernel `struct perf_event_attr` version 0 (64 bytes, checked by `PERF_ATTR_SIZE_VER0`).
 @platform(linux | android)
 struct PerfAttr {
     pub kind: u32,
@@ -215,8 +196,6 @@ struct PerfAttr {
     pub sample_period: u64,
     pub sample_type: u64,
     pub read_format: u64,
-    // The bit-field word: `disabled` is bit 0, then `inherit`, `pinned`, `exclusive`, `exclude_user`,
-    // `exclude_kernel`, `exclude_hv`, ... in declaration order.
     pub flags: u64,
     pub wakeup_events: u32,
     pub bp_type: u32,
@@ -252,13 +231,11 @@ extern "C" "errno.h" {
     const EPERM: i32 = 1;
 }
 
-// <unistd.h> declares `syscall` only beyond the build's POSIX level.
 @platform(linux | android)
 extern "C" {
     fn syscall(number: stdlib::c_long, ...) stdlib::c_long;
 }
 
-// The directory entry of <dirent.h>, every member (glibc and bionic agree).
 @platform(linux | android)
 extern "C" "dirent.h" {
     struct dirent {
@@ -270,7 +247,6 @@ extern "C" "dirent.h" {
     }
 }
 
-// One hardware perf event (`config`) for thread `tid`: its descriptor, or -1 with errno set.
 @platform(linux | android)
 fn perf_open_one(tid: i32, config: u64, exclude_kernel: bool) i32 {
     static_assert(sizeof(PerfAttr) == PERF_ATTR_SIZE_VER0 as usize, "PerfAttr has the version-0 size");
@@ -296,8 +272,6 @@ fn perf_close_all() {
     perf_close_fds(&mut unsafe PERF_INSN_FDS[0], &mut unsafe PERF_INSN_NFD);
 }
 
-// Open one hardware event per thread of the process into `fds`/`nfd`.
-// When `scope_mode` is true, returns the `CYC_*` scope mask; otherwise 1 on success, 0 when unavailable.
 @platform(linux | android)
 fn perf_open_events(fds: *mut i32, nfd: &mut i32, config: u64, scope_mode: bool) i32 {
     let path = "/proc/self/task".ptr() as *const char;
@@ -362,7 +336,6 @@ fn perf_open_insn() i32 {
     return perf_open_events(&mut unsafe PERF_INSN_FDS[0], &mut unsafe PERF_INSN_NFD, PERF_COUNT_HW_INSTRUCTIONS, false);
 }
 
-// The thread id a `/proc/self/task` entry names, -1 for "." and "..".
 @platform(linux | android)
 fn task_id(name: &[char; 256]) i64 {
     let mut v: i64 = 0;
@@ -378,15 +351,14 @@ fn task_id(name: &[char; 256]) i64 {
     };
 }
 
-// Open one event per thread of the process: the scope, 0 when unavailable.
 @platform(linux | android)
 fn perf_open() i32 {
     return perf_open_events(&mut unsafe PERF_FDS[0], &mut unsafe PERF_NFD, PERF_COUNT_HW_CPU_CYCLES, true);
 }
 
-// ---- CPU time ------------------------------------------------------------------------------------------
-
-/// User plus system CPU time of every thread of the process, in nanoseconds; -1 when unavailable.
+/// Return process-wide user plus system CPU time in nanoseconds, or `-1` on failure.
+///
+/// Safety: FFI call into `GetProcessTimes`.
 @platform(windows)
 pub unsafe fn sc_bs_cpu_ns() i64 {
     let mut c = FileTime { low: 0, high: 0 };
@@ -396,16 +368,20 @@ pub unsafe fn sc_bs_cpu_ns() i64 {
     if GetProcessTimes(GetCurrentProcess(), &mut c, &mut e, &mut k, &mut u) == 0 {
         return -1;
     }
-    return ((k.ticks() + u.ticks()) * 100) as i64; // FILETIME counts 100 ns intervals
+    return ((k.ticks() + u.ticks()) * 100) as i64;
 }
 
-/// User plus system CPU time of every thread of the process, in nanoseconds; -1 when unavailable.
+/// Return process CPU time in nanoseconds from `clock()`.
+///
+/// Safety: FFI call into libc `clock`.
 @platform(wasm)
 pub unsafe fn sc_bs_cpu_ns() i64 {
     return (time::clock() as f64 * (1e9 / time::CLOCKS_PER_SEC as f64)) as i64;
 }
 
-/// User plus system CPU time of every thread of the process, in nanoseconds; -1 when unavailable.
+/// Return process-wide user plus system CPU time in nanoseconds via `getrusage`, or `-1` on failure.
+///
+/// Safety: FFI call into `getrusage`.
 @platform(macos | ios | linux | android)
 pub unsafe fn sc_bs_cpu_ns() i64 {
     let mut ru = zeroed::<rusage>();
@@ -417,9 +393,6 @@ pub unsafe fn sc_bs_cpu_ns() i64 {
     return sec * 1000000000 + usec * 1000;
 }
 
-// <sys/time.h> and <sys/resource.h>, every member. At the build's POSIX level Apple's `struct rusage`
-// names its fourteen counters `ru_opaque`, in the full API's order (`ru_maxrss` first); glibc puts each
-// counter in an anonymous union, whose member the field names.
 @platform(macos | ios)
 extern "C" "sys/time.h" {
     struct timeval {
@@ -468,10 +441,7 @@ extern "C" "sys/resource.h" {
     const RUSAGE_SELF: i32 = 0;
 }
 
-// ---- Apple process accounting -----------------------------------------------------------------------------
-
-// `struct rusage_info_v4` of <sys/resource.h>, every member: the build's POSIX level hides it. C writes it
-// through `rusage_info_t *` (`void **`), which keeps no order, so it keeps its declared one.
+// Matches Darwin `struct rusage_info_v4` (296 bytes, verified by static_assert in `rusage_info`).
 @platform(macos | ios)
 @ordered
 struct RusageInfoV4 {
@@ -513,29 +483,21 @@ struct RusageInfoV4 {
     pub ri_runnable_time: u64,
 }
 
-// `proc_pid_rusage`'s flavor for `struct rusage_info_v4` (<sys/resource.h>).
 @platform(macos | ios)
 const RUSAGE_INFO_V4: i32 = 4;
 
-// <libproc.h> and <sys/sysctl.h> need the full Darwin API level.
 @platform(macos | ios)
 extern "C" {
     fn proc_pid_rusage(pid: i32, flavor: i32, buffer: *mut *mut void) i32;
     fn sysctlbyname(name: *const char, oldp: *mut void, oldlenp: *mut usize, newp: *mut void, newlen: usize) i32;
 }
 
-// Process `pid`'s `rusage_info_v4` into `ri`; false when the call fails.
 @platform(macos | ios)
 fn rusage_info(pid: i32, ri: &mut RusageInfoV4) bool {
     static_assert(sizeof(RusageInfoV4) == 296, "rusage_info_v4 is 296 bytes");
-    // The parameter is `rusage_info_t *` (`void **`) in C, but the call writes the record itself.
     return unsafe proc_pid_rusage(pid, RUSAGE_INFO_V4, (ri as *mut RusageInfoV4) as *mut *mut void) == 0;
 }
 
-// ---- Win32 ------------------------------------------------------------------------------------------------
-
-// <winreg.h>: `HKEY_LOCAL_MACHINE` is `(HKEY)(ULONG_PTR)(LONG)0x80000002`, `RRF_RT_REG_SZ` is 2;
-// <winerror.h>: `ERROR_SUCCESS` is 0.
 @platform(windows)
 const HKEY_LOCAL_MACHINE: isize = (0x80000002u32 as i32) as isize;
 @platform(windows)
@@ -543,8 +505,6 @@ const RRF_RT_REG_SZ: stdlib::c_ulong = 2;
 @platform(windows)
 const ERROR_SUCCESS: stdlib::c_long = 0;
 
-// The kernel32 and advapi32 calls, which the headers declare: a prototype of its own would conflict
-// with <windows.h>, which the runtime includes. `FILETIME` counts 100 ns intervals in two DWORDs.
 @platform(windows)
 extern "C" "windows.h" {
     @import("FILETIME")
@@ -557,7 +517,6 @@ extern "C" "windows.h" {
     fn GetCurrentProcess() *mut void;
     fn OpenProcess(access: stdlib::c_ulong, inherit: i32, pid: stdlib::c_ulong) *mut void;
     fn WaitForSingleObject(handle: *mut void, ms: stdlib::c_ulong) stdlib::c_ulong;
-    // `LPDWORD`, as `RegGetValueA`'s below.
     fn GetExitCodeProcess(process: *mut void, code: *mut void) i32;
     fn CloseHandle(handle: *mut void) i32;
     const SYNCHRONIZE: stdlib::c_ulong;
@@ -577,15 +536,12 @@ extern "C" "windows.h" {
         sub_key: *const char,
         value: *const char,
         flags: stdlib::c_ulong,
-        // `LPDWORD`: `stdlib::c_ulong` spells `uint32_t`, which C does not convert to `unsigned long *`.
         kind: *mut void,
         data: *mut void,
         data_len: *mut void,
     ) stdlib::c_long;
 }
 
-// <psapi.h> spells `GetProcessMemoryInfo` as kernel32's `K32GetProcessMemoryInfo` for every Windows 7 or
-// later target: no psapi library is linked.
 @platform(windows)
 extern "C" "psapi.h" {
     @import("PROCESS_MEMORY_COUNTERS")
@@ -613,29 +569,12 @@ extern "C" "psapi.h" {
     fn K32GetProcessMemoryInfo(process: *mut void, counters: *mut ProcessMemoryCounters, cb: stdlib::c_ulong) i32;
 }
 
-// The memory counters of `process` (a process handle) into `pmc`; false when the call fails.
 @platform(windows)
 fn memory_counters(process: *mut void, pmc: &mut ProcessMemoryCounters) bool {
     static_assert(sizeof(ProcessMemoryCounters) == 72, "PROCESS_MEMORY_COUNTERS is 72 bytes");
     return unsafe K32GetProcessMemoryInfo(process, pmc, sizeof(ProcessMemoryCounters) as stdlib::c_ulong) != 0;
 }
 
-// ---- allocation accounting -----------------------------------------------------------------------------
-//
-// Counted: every `malloc`, `calloc`, `realloc`, and over-aligned (`aligned_alloc` / `_aligned_malloc`)
-// call made by this binary's own object code (the program, std, the runtime, the ffi shims) while
-// accounting is enabled; `realloc` counts its new size. Not counted: `free`, and the allocations the C
-// library makes internally on Apple (two-level namespace: libc binds its own malloc) and on Windows
-// (the C runtime DLL binds its own); glibc binds ours, so on Linux those count too. wasm and Android
-// count nothing: `supported` is 0.
-//
-// Accounting is per thread (a cache line per thread, handed out on the thread's first counted call, never
-// reclaimed, at most ACCT_THREADS; later threads share one atomic line), so counting costs the owning thread
-// two relaxed stores and no other thread anything. A snapshot sums every line: it is exact for every
-// allocation that happens-before it (a joined thread, a waited task) and may miss or split the call another
-// thread is making at that instant. Disabled, a call costs one relaxed load and a branch.
-
-// The lines with a single owner; the threads after them share OVER.
 const ACCT_THREADS: u32 = 1024;
 
 @align(64)
@@ -645,30 +584,28 @@ struct Line {
 }
 
 static mut LINES: [Line; 1024] = [Line { calls: 0, bytes: 0 }; 1024];
-// The shared line: updated with atomic read-modify-writes.
 static mut OVER: Line = Line { calls: 0, bytes: 0 };
-// The lines handed out (atomic).
 static mut LINE_N: u32 = 0;
-// The accounting switch (atomic).
 static mut ACCT_ON: i32 = 0;
-// This thread's line, null before its first counted call.
 @thread_local
 static mut MINE: *mut Line = null;
 
-// Whether this build defines the malloc family below: the condition of their gates.
 const fn counted() bool {
     return PLATFORM == Platform::MacOS || PLATFORM == Platform::IOS || PLATFORM == Platform::Linux || PLATFORM == Platform::Windows;
 }
 
-/// Whether malloc-family calls are counted on this platform: 1, else 0.
+/// Return `1` if malloc-family allocation accounting is supported on this target, else `0`.
+///
+/// Safety: pure compile-time platform query.
 pub unsafe const fn sc_bs_alloc_supported() i32 {
     return counted() as i32;
 }
 
-/// Turn allocation accounting on (`on` nonzero) or off. Off, a call costs one relaxed load and a branch.
+/// Enable (`on != 0`) or disable malloc-family allocation accounting and runtime freelist hold.
+///
+/// Safety: toggles global relaxed atomic switch and runtime allocator cache hold.
 pub unsafe fn sc_bs_alloc_enable(on: i32) {
     atomic::store_i32(&mut ACCT_ON, (on != 0 && counted()) as i32, RELAXED);
-    // Each request reaches the C allocator while counted: the runtime's cache of freed blocks holds.
     sc_lk_cache_hold(on);
 }
 
@@ -676,13 +613,16 @@ extern "C" {
     fn sc_lk_cache_hold(on: i32);
 }
 
-/// Whether accounting is on: 1, else 0.
+/// Return `1` if allocation accounting is currently enabled, else `0`.
+///
+/// Safety: relaxed atomic read of global accounting flag.
 pub unsafe fn sc_bs_alloc_enabled() i32 {
     return atomic::load_i32(&ACCT_ON, RELAXED);
 }
 
-/// `out[0]` calls, `out[1]` bytes requested, `out[2]` threads that allocated, `out[3]` 1 when more threads
-/// allocated than have private lines (the excess shared one contended line). All 0 where nothing is counted.
+/// Write `[calls, bytes, threads, overflowed]` into `out[0..4]` from per-thread accounting lines.
+///
+/// Safety: `out` must point to at least 4 writable `i64` elements.
 pub unsafe fn sc_bs_alloc_snapshot(out: *mut i64) {
     let n = atomic::load_u32(&LINE_N, RELAXED);
     let mut calls = atomic::load_u64(&OVER.calls, RELAXED);
@@ -699,21 +639,24 @@ pub unsafe fn sc_bs_alloc_snapshot(out: *mut i64) {
     }
 }
 
-/// Cumulative counted allocation calls.
+/// Return cumulative counted allocation call count across all threads.
+///
+/// Safety: reads per-thread relaxed atomic counters via [`sc_bs_alloc_snapshot`].
 pub unsafe fn sc_bs_alloc_calls() i64 {
     let mut v: [i64; 4] = [0; 4];
     sc_bs_alloc_snapshot(&mut v[0]);
     return v[0];
 }
 
-/// Cumulative bytes those calls requested.
+/// Return cumulative bytes requested by counted allocations across all threads.
+///
+/// Safety: reads per-thread relaxed atomic counters via [`sc_bs_alloc_snapshot`].
 pub unsafe fn sc_bs_alloc_bytes() i64 {
     let mut v: [i64; 4] = [0; 4];
     sc_bs_alloc_snapshot(&mut v[0]);
     return v[1];
 }
 
-// Count one call that requests `n` bytes, when accounting is on.
 @platform(macos | ios | linux | windows)
 fn note(n: usize) {
     if unsafe atomic::load_i32(&ACCT_ON, RELAXED) == 0 {
@@ -736,9 +679,7 @@ fn note(n: usize) {
             atomic::add_u64(&mut (*a).bytes, n as u64, RELAXED);
             return;
         }
-        // An owner-only line: a relaxed load and store pair is a plain load and store on every target, and
-        // defined against the snapshot's concurrent relaxed loads. Bytes first, so a snapshot that sees the
-        // new call count also sees its bytes.
+        // Update bytes before calls so a concurrent snapshot observing a call sees its bytes.
         let b = atomic::load_u64(&(*a).bytes, RELAXED);
         atomic::store_u64(&mut (*a).bytes, b.wrapping_add(n as u64), RELAXED);
         let c = atomic::load_u64(&(*a).calls, RELAXED);
@@ -746,14 +687,6 @@ fn note(n: usize) {
     }
 }
 
-// The functions below are the malloc family of this binary: at static link every other object binds its
-// malloc/realloc/... references here (object files win over the shared libc), the generated runtime's leak
-// tracker included, which wraps the program's call sites and calls these. Each forwards to the real
-// allocator (the default zone on Apple, glibc's `__libc_*`), so pointers stay freely mixable with
-// libc-allocated memory in both directions.
-
-// `malloc_zone_t` of <malloc/malloc.h> up to the members called here, a prefix every zone version shares.
-// The build's POSIX level cannot include the header.
 @platform(macos | ios)
 struct Zone {
     pub reserved1: *mut void,
@@ -773,11 +706,7 @@ extern "C" {
     fn malloc_zone_memalign(z: *mut Zone, align: usize, size: usize) *mut void;
 }
 
-// The default zone, cached on first use (atomic, as an address). Its own entry points are called: the zone
-// API's wrappers (`malloc_zone_malloc` and friends) add validation and a second zone lookup that cost about
-// 3 ns per call on top of the 19 ns allocation itself (measured on an M3 Max). The default zone never
-// changes once the process has allocated. `free` and `realloc` still find the zone of the pointer they are
-// given, so memory from any zone stays freely mixable.
+// Call default zone hooks directly to avoid ~3 ns wrapper/lookup overhead; zone0 is immutable after init.
 @platform(macos | ios)
 static mut ZONE0: usize = 0;
 
@@ -791,7 +720,6 @@ fn zone0() *mut Zone {
     return z;
 }
 
-/// C `malloc`: counted, then the default zone's.
 @platform(macos | ios)
 @export("malloc")
 unsafe fn counted_malloc(n: usize) *mut void {
@@ -800,7 +728,6 @@ unsafe fn counted_malloc(n: usize) *mut void {
     return (*z).malloc(z, n);
 }
 
-/// C `calloc`: counted with the product of its arguments, then the default zone's.
 @platform(macos | ios)
 @export("calloc")
 unsafe fn counted_calloc(c: usize, n: usize) *mut void {
@@ -809,7 +736,6 @@ unsafe fn counted_calloc(c: usize, n: usize) *mut void {
     return (*z).calloc(z, c, n);
 }
 
-/// C `realloc`: counted with the new size, then the zone that owns `p`.
 @platform(macos | ios)
 @export("realloc")
 unsafe fn counted_realloc(p: *mut void, n: usize) *mut void {
@@ -824,7 +750,6 @@ unsafe fn counted_realloc(p: *mut void, n: usize) *mut void {
     return (*z).realloc(z, p, n);
 }
 
-/// C11 `aligned_alloc`: counted, then the default zone's `memalign`.
 @platform(macos | ios)
 @export("aligned_alloc")
 unsafe fn counted_aligned_alloc(align: usize, n: usize) *mut void {
@@ -837,7 +762,6 @@ unsafe fn counted_aligned_alloc(align: usize, n: usize) *mut void {
     return malloc_zone_memalign(zone0(), a, n);
 }
 
-/// C `free`: the zone that owns `p`; a pointer of no zone is ignored.
 @platform(macos | ios)
 @export("free")
 unsafe fn counted_free(p: *mut void) {
@@ -850,7 +774,6 @@ unsafe fn counted_free(p: *mut void) {
     }
 }
 
-// glibc's real allocator under its own names, which no header declares.
 @platform(linux)
 extern "C" {
     fn __libc_malloc(n: usize) *mut void;
@@ -860,7 +783,6 @@ extern "C" {
     fn __libc_free(p: *mut void);
 }
 
-/// C `malloc`: counted, then glibc's.
 @platform(linux)
 @export("malloc")
 unsafe fn counted_malloc(n: usize) *mut void {
@@ -868,7 +790,6 @@ unsafe fn counted_malloc(n: usize) *mut void {
     return __libc_malloc(n);
 }
 
-/// C `calloc`: counted with the product of its arguments, then glibc's.
 @platform(linux)
 @export("calloc")
 unsafe fn counted_calloc(c: usize, n: usize) *mut void {
@@ -876,7 +797,6 @@ unsafe fn counted_calloc(c: usize, n: usize) *mut void {
     return __libc_calloc(c, n);
 }
 
-/// C `realloc`: counted with the new size, then glibc's.
 @platform(linux)
 @export("realloc")
 unsafe fn counted_realloc(p: *mut void, n: usize) *mut void {
@@ -884,7 +804,6 @@ unsafe fn counted_realloc(p: *mut void, n: usize) *mut void {
     return __libc_realloc(p, n);
 }
 
-/// C11 `aligned_alloc`: counted, then glibc's `__libc_memalign`.
 @platform(linux)
 @export("aligned_alloc")
 unsafe fn counted_aligned_alloc(align: usize, n: usize) *mut void {
@@ -892,16 +811,12 @@ unsafe fn counted_aligned_alloc(align: usize, n: usize) *mut void {
     return __libc_memalign(align, n);
 }
 
-/// C `free`: glibc's.
 @platform(linux)
 @export("free")
 unsafe fn counted_free(p: *mut void) {
     __libc_free(p);
 }
 
-// The universal C runtime's allocator under the names its `malloc` family forwards to (ucrtbase.dll exports
-// them; no header declares them). The program's own `malloc` binds before the DLL's: the linker imports
-// only what no object defines.
 @platform(windows)
 extern "C" {
     fn _malloc_base(n: usize) *mut void;
@@ -911,7 +826,6 @@ extern "C" {
     fn _free_base(p: *mut void);
 }
 
-/// C `malloc`: counted, then the C runtime's.
 @platform(windows)
 @export("malloc")
 unsafe fn counted_malloc(n: usize) *mut void {
@@ -919,7 +833,6 @@ unsafe fn counted_malloc(n: usize) *mut void {
     return _malloc_base(n);
 }
 
-/// C `calloc`: counted with the product of its arguments, then the C runtime's.
 @platform(windows)
 @export("calloc")
 unsafe fn counted_calloc(c: usize, n: usize) *mut void {
@@ -927,7 +840,6 @@ unsafe fn counted_calloc(c: usize, n: usize) *mut void {
     return _calloc_base(c, n);
 }
 
-/// C `realloc`: counted with the new size, then the C runtime's.
 @platform(windows)
 @export("realloc")
 unsafe fn counted_realloc(p: *mut void, n: usize) *mut void {
@@ -935,7 +847,6 @@ unsafe fn counted_realloc(p: *mut void, n: usize) *mut void {
     return _realloc_base(p, n);
 }
 
-/// UCRT `_aligned_malloc`: counted, then the C runtime's `_aligned_offset_malloc`.
 @platform(windows)
 @export("_aligned_malloc")
 unsafe fn counted_aligned_malloc(n: usize, align: usize) *mut void {
@@ -943,16 +854,15 @@ unsafe fn counted_aligned_malloc(n: usize, align: usize) *mut void {
     return _aligned_offset_malloc(n, align, 0);
 }
 
-/// C `free`: the C runtime's.
 @platform(windows)
 @export("free")
 unsafe fn counted_free(p: *mut void) {
     _free_base(p);
 }
 
-// ---- resident memory -------------------------------------------------------------------------------------
-
-/// Peak resident set, bytes (`process::peak_rss`); -1 when unavailable.
+/// Return peak resident set size of this process in bytes, or `-1` when unavailable.
+///
+/// Safety: delegates to platform `process::peak_rss`.
 pub unsafe fn sc_bs_rss_peak() i64 {
     return switch process::peak_rss() {
         Ok(bytes) => bytes as i64,
@@ -960,7 +870,9 @@ pub unsafe fn sc_bs_rss_peak() i64 {
     };
 }
 
-/// Current resident set, bytes; -1 when unavailable.
+/// Return current resident working-set size in bytes, or `-1` on failure.
+///
+/// Safety: FFI call into `K32GetProcessMemoryInfo`.
 @platform(windows)
 pub unsafe fn sc_bs_rss_now() i64 {
     let mut pmc = zeroed::<ProcessMemoryCounters>();
@@ -970,13 +882,17 @@ pub unsafe fn sc_bs_rss_now() i64 {
     return pmc.working_set_size as i64;
 }
 
-/// Current resident set, bytes; -1 when unavailable.
+/// Return current resident set size (`-1` on WebAssembly).
+///
+/// Safety: always returns `-1` on `wasm`.
 @platform(wasm)
 pub unsafe fn sc_bs_rss_now() i64 {
     return -1;
 }
 
-/// Current resident set, bytes; -1 when unavailable.
+/// Return current resident set size in bytes via `proc_pid_rusage`, or `-1` on failure.
+///
+/// Safety: FFI call into Darwin process accounting.
 @platform(macos | ios)
 pub unsafe fn sc_bs_rss_now() i64 {
     let mut ri = zeroed::<RusageInfoV4>();
@@ -989,14 +905,14 @@ pub unsafe fn sc_bs_rss_now() i64 {
 @platform(linux | android)
 extern "C" "unistd.h" {
     fn sysconf(name: i32) stdlib::c_long;
-    // The C library's own value: glibc's and bionic's differ.
     const _SC_PAGESIZE: i32;
 }
 
-/// Current resident set, bytes; -1 when unavailable.
+/// Return current resident set size in bytes from `/proc/self/statm`, or `-1` on failure.
+///
+/// Safety: FFI file and `sysconf` calls.
 @platform(linux | android)
 pub unsafe fn sc_bs_rss_now() i64 {
-    // /proc/self/statm: "size resident shared text lib data dt", in pages.
     let fd = fcntl::open("/proc/self/statm".ptr() as *const char, fcntl::O_RDONLY);
     if fd < 0 {
         return -1;
@@ -1017,8 +933,6 @@ pub unsafe fn sc_bs_rss_now() i64 {
     return resident * sysconf(_SC_PAGESIZE) as i64;
 }
 
-// The unsigned decimal after the blanks at `*at` of `s[0..n]`, which `*at` then passes; -1 when there is
-// no digit there.
 @platform(linux | android)
 fn decimal_at(s: []u8, n: usize, at: &mut usize) i64 {
     while *at < n && (s[*at] == b' ' || s[*at] == b'\t' || s[*at] == b'\n') {
@@ -1037,12 +951,11 @@ fn decimal_at(s: []u8, n: usize, at: &mut usize) i64 {
     };
 }
 
-// ---- identity --------------------------------------------------------------------------------------------
-
-/// The CPU model name into `buf` (`cap` bytes), nul-terminated; 0 on success, -1 when unknown.
+/// Write the NUL-terminated CPU brand string into `buf[0..cap]`, returning `0` on success or `-1`.
+///
+/// Safety: `buf` must point to at least `cap` writable bytes.
 @platform(windows)
 pub unsafe fn sc_bs_cpu_model(buf: *mut char, cap: usize) i32 {
-    // RegGetValueA nul-terminates and fails cleanly on overflow.
     let mut len = cap as stdlib::c_ulong;
     let rc = RegGetValueA(
         ptr::from_addr_mut::<void>(HKEY_LOCAL_MACHINE as usize),
@@ -1060,13 +973,17 @@ pub unsafe fn sc_bs_cpu_model(buf: *mut char, cap: usize) i32 {
     };
 }
 
-/// The CPU model name into `buf` (`cap` bytes), nul-terminated; 0 on success, -1 when unknown.
+/// Write CPU brand string into `buf` (always returns `-1` on WebAssembly).
+///
+/// Safety: does not dereference `_buf`.
 @platform(wasm)
 pub unsafe fn sc_bs_cpu_model(_buf: *mut char, _cap: usize) i32 {
     return -1;
 }
 
-/// The CPU model name into `buf` (`cap` bytes), nul-terminated; 0 on success, -1 when unknown.
+/// Write the NUL-terminated CPU brand string into `buf[0..cap]` via `sysctlbyname`, returning `0` or `-1`.
+///
+/// Safety: `buf` must point to at least `cap` writable bytes.
 @platform(macos | ios)
 pub unsafe fn sc_bs_cpu_model(buf: *mut char, cap: usize) i32 {
     let mut l = cap;
@@ -1076,14 +993,12 @@ pub unsafe fn sc_bs_cpu_model(buf: *mut char, cap: usize) i32 {
     return 0;
 }
 
-// The longest /proc/cpuinfo line `sc_bs_cpu_model` reads whole; a longer one reads as several.
 @platform(linux | android)
 const CPUINFO_LINE: usize = 511;
 
-/// The CPU model name into `buf` (`cap` bytes), nul-terminated; 0 on success, -1 when unknown.
+/// Write the NUL-terminated `"model name"` from `/proc/cpuinfo` into `buf[0..cap]`, returning `0` or `-1`.
 ///
-/// The "model name" line of /proc/cpuinfo, an x86 convention: some ARM kernels lack it, and then the
-/// result is -1.
+/// Safety: `buf` must point to at least `cap` writable bytes when `cap > 0`.
 @platform(linux | android)
 pub unsafe fn sc_bs_cpu_model(buf: *mut char, cap: usize) i32 {
     if cap == 0 {
@@ -1127,8 +1042,6 @@ pub unsafe fn sc_bs_cpu_model(buf: *mut char, cap: usize) i32 {
     };
 }
 
-// /proc/cpuinfo line `line[0..n]`: 0 after it copied the model name into `buf`, -1 when it is a "model name"
-// line without a value, -2 when it is another line.
 @platform(linux | android)
 unsafe fn cpu_model_line(line: []u8, n: usize, buf: *mut char, cap: usize) i32 {
     let key = "model name";
@@ -1160,8 +1073,9 @@ unsafe fn cpu_model_line(line: []u8, n: usize, buf: *mut char, cap: usize) i32 {
     return 0;
 }
 
-/// The operating system this binary runs on: "macos" (every Apple target), "linux" (Android too),
-/// "windows" or "wasm".
+/// Return a static C string naming the OS family (`"macos"`, `"linux"`, `"windows"`, or `"wasm"`).
+///
+/// Safety: returned pointer is valid for the lifetime of the program.
 pub unsafe const fn sc_bs_os() *const char {
     if PLATFORM == Platform::Windows {
         return "windows".ptr() as *const char;
@@ -1173,7 +1087,9 @@ pub unsafe const fn sc_bs_os() *const char {
     return "wasm".ptr() as *const char;
 }
 
-/// The architecture this binary was built for: "aarch64", "x86_64" or "wasm32".
+/// Return a static C string naming the target architecture (`"aarch64"`, `"x86_64"`, or `"wasm32"`).
+///
+/// Safety: returned pointer is valid for the lifetime of the program.
 pub unsafe const fn sc_bs_arch() *const char {
     if ARCH == Arch::AArch64 {
         return "aarch64".ptr() as *const char;
@@ -1183,23 +1099,25 @@ pub unsafe const fn sc_bs_arch() *const char {
     return "wasm32".ptr() as *const char;
 }
 
-// ---- fresh processes ---------------------------------------------------------------------------------------
-
-/// Fork: 0 in the child, the child's pid in the parent, -1 where there is no fork (Windows, wasm).
+/// Fork the current process (always returns `-1` on Windows and WebAssembly).
+///
+/// Safety: no-op returning `-1` on this target.
 @platform(windows | wasm)
 pub unsafe fn sc_bs_fork() i64 {
     return -1;
 }
 
-/// Wait for child `pid`: its exit code, 128 plus the signal that killed it, or -1 when the wait itself
-/// failed.
+/// Wait for child `pid` (always returns `-1` on Windows and WebAssembly).
+///
+/// Safety: no-op returning `-1` on this target.
 @platform(windows | wasm)
 pub unsafe fn sc_bs_wait(_pid: i64) i32 {
     return -1;
 }
 
-/// Wait for child `pid`, which no other wait reaps: its exit code as `sc_bs_wait` gives it, and into
-/// `peak` the most memory the child held, in bytes, -1 when unavailable. Windows: its largest working set.
+/// Wait for Windows child `pid`, writing peak working-set bytes into `peak` (`-1` if unavailable) and returning exit code.
+///
+/// Safety: `pid` must be a valid child process ID not waited on elsewhere.
 @platform(windows)
 pub unsafe fn sc_bs_wait_peak(pid: i64, peak: &mut i64) i32 {
     *peak = -1;
@@ -1222,16 +1140,18 @@ pub unsafe fn sc_bs_wait_peak(pid: i64, peak: &mut i64) i32 {
     return code;
 }
 
-/// Wait for child `pid`; -1: wasm has no processes.
+/// Wait for child `pid` and read peak memory (always sets `*peak = -1` and returns `-1` on WebAssembly).
+///
+/// Safety: no-op on `wasm`.
 @platform(wasm)
 pub unsafe fn sc_bs_wait_peak(_pid: i64, peak: &mut i64) i32 {
     *peak = -1;
     return -1;
 }
 
-/// Fork: 0 in the child, the child's pid in the parent, -1 where there is no fork (Windows, wasm). On Linux
-/// the child drops the parent's cycle events, which count the child only once it exits, and opens its own
-/// on its first `sc_bs_cycles` call; the Apple counters are the calling process's own.
+/// Fork the current process (`0` in child, child PID in parent, `-1` on failure), resetting Linux perf state in the child.
+///
+/// Safety: caller must be single-threaded and flush buffered stdio before forking.
 @platform(macos | ios | linux | android)
 pub unsafe fn sc_bs_fork() i64 {
     let pid = unistd::fork();
@@ -1250,7 +1170,6 @@ extern "C" "sys/wait.h" {
     fn waitpid(pid: i32, status: *mut i32, options: i32) i32;
 }
 
-// `waitid`, which leaves the child waitable (WNOWAIT), so its usage record stays readable.
 @platform(macos | ios)
 extern "C" "sys/wait.h" {
     @import("idtype_t")
@@ -1266,16 +1185,15 @@ extern "C" "sys/wait.h" {
     const WNOWAIT: i32;
 }
 
-/// Wait for child `pid`: its exit code, 128 plus the signal that killed it, or -1 when the wait itself
-/// failed.
+/// Wait for child `pid`, returning exit code, `128 + signal`, or `-1` on wait failure.
+///
+/// Safety: `pid` must be a valid unreaped child process ID.
 @platform(macos | ios | linux | android)
 pub unsafe fn sc_bs_wait(pid: i64) i32 {
     let mut st: i32 = 0;
     if waitpid(pid as i32, &mut st, 0) as i64 != pid {
         return -1;
     }
-    // The status word of <sys/wait.h> on Apple and Linux: the low 7 bits hold the terminating signal, 0 for
-    // an exit, whose code is bits 8 to 15, and 0x7f for a stop.
     let sig = st & 0x7f;
     if sig == 0 {
         return st >> 8 & 0xff;
@@ -1286,10 +1204,9 @@ pub unsafe fn sc_bs_wait(pid: i64) i32 {
     return -1;
 }
 
-/// Wait for child `pid`, which no other wait reaps: its exit code as `sc_bs_wait` gives it, and into
-/// `peak` the most memory the child held, in bytes, -1 when unavailable. Apple: its physical footprint's
-/// maximum (`time -l`'s peak memory footprint): its dirty and compressed memory, without the clean file
-/// pages and the pages its allocator gave back, which its resident set still counts.
+/// Wait for Darwin child `pid`, writing peak physical footprint bytes into `peak` (`-1` if unavailable) and returning exit status.
+///
+/// Safety: `pid` must be a valid unreaped child process ID.
 @platform(macos | ios)
 pub unsafe fn sc_bs_wait_peak(pid: i64, peak: &mut i64) i32 {
     *peak = -1;
@@ -1301,33 +1218,31 @@ pub unsafe fn sc_bs_wait_peak(pid: i64, peak: &mut i64) i32 {
     return sc_bs_wait(pid);
 }
 
-/// Wait for child `pid`: its exit code as `sc_bs_wait` gives it; `peak` is -1. Linux and Android: the
-/// kernel's peak for a spawned child (`wait4`) also holds its parent's, which the child's exec records;
-/// only the child reads its own (`process::peak_rss`).
+/// Wait for Linux/Android child `pid` (always writes `-1` to `peak` because `wait4` mixes parent RSS).
+///
+/// Safety: `pid` must be a valid unreaped child process ID.
 @platform(linux | android)
 pub unsafe fn sc_bs_wait_peak(pid: i64, peak: &mut i64) i32 {
     *peak = -1;
     return sc_bs_wait(pid);
 }
 
-/// Flush every stdio stream (before a fork, so the child does not carry the parent's unwritten output).
+/// Flush all buffered C stdio streams (call before [`sc_bs_fork`] to prevent duplicate output).
+///
+/// Safety: FFI call into `fflush(NULL)`.
 pub unsafe fn sc_bs_flush() {
     stdio::fflush(null);
 }
 
-// ---- optimisation barrier ----------------------------------------------------------------------------------
-
-// The barrier's cell: written and read only next to a compiler memory barrier, with relaxed atomics, as
-// tasks on several threads consume their values at once.
 static mut SINK_CELL: u64 = 0;
 
-// A compiler memory barrier (`lir::ir::SYS_BARRIER`).
 extern "C" {
     fn sc_sys_barrier();
 }
 
-/// Store `v` where the compiler must assume it is read: the computation producing `v` cannot be deleted or
-/// folded across this call, however hard link-time optimization tries.
+/// Store `v` into an opaque sink behind a compiler memory barrier so producers cannot be optimized away.
+///
+/// Safety: uses relaxed atomic store and compiler barrier; safe for concurrent benchmark threads.
 pub unsafe fn sc_bs_sink(v: u64) {
     {
         atomic::store_u64(&mut SINK_CELL, v, RELAXED);
@@ -1335,7 +1250,9 @@ pub unsafe fn sc_bs_sink(v: u64) {
     }
 }
 
-/// The last value `sc_bs_sink` stored, read from memory: how a test proves the store happened.
+/// Load the last value written by [`sc_bs_sink`] across a compiler memory barrier.
+///
+/// Safety: uses relaxed atomic load after compiler barrier.
 pub unsafe fn sc_bs_sunk() u64 {
     sc_sys_barrier();
     return atomic::load_u64(&SINK_CELL, RELAXED);
@@ -1343,7 +1260,6 @@ pub unsafe fn sc_bs_sunk() u64 {
 
 @platform(windows)
 extend FileTime {
-    // The count as one 64-bit number.
     fn ticks(self: &Self) u64 {
         return self.high as u64 << 32 | self.low as u64;
     }

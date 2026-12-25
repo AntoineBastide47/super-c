@@ -1,46 +1,9 @@
-// The reactor: park a coroutine on a file descriptor instead of a thread. Import with
-// `import std::parallel::io;`.
-//
-//     let ok = io::wait_readable(fd);     // this worker runs other tasks meanwhile
-//     let n = io::read(fd, buf);          // reads, parking whenever the descriptor is not ready
-//
-// `blocking::call` makes a blocking call SAFE by moving it to a thread that is allowed to block, which
-// costs a thread per concurrent operation. This costs a registration instead: one reactor thread runs the
-// platform poller (kqueue, io_uring/epoll, or WSAPoll) and turns readiness into a wake, so ten thousand tasks waiting
-// on ten thousand descriptors are ten thousand parked coroutines and one thread.
-//
-// Ownership is what makes it safe. The reactor thread is the ONLY thread that touches the per-descriptor
-// records and the waiter lists; every other thread talks to it through a command list. A wait is a node
-// in the waiting task's own frame, linked into the record of its descriptor by the reactor and unlinked by
-// the reactor before the task is woken, so nothing is allocated per wait and no reference to a frame
-// outlives the frame. Waits carry the task's park token: the reactor claims it exactly like a timer or a
-// cancellation does, and exactly one wake reason wins a park. The operating-system registration itself is
-// idempotent and thread-safe, so the worker that publishes an arm also registers the interest: the
-// readiness event is then what wakes the reactor, and an arm costs no wake of its own. The reactor
-// registers again only where directions must be combined, or where an event found no waiter yet (the
-// worker's one-shot may have fired before the reactor saw the node), and never removes an interest: a
-// one-shot that fires is gone, a closed descriptor is gone, and an interest left by an expired wait fires
-// at most once into an empty list.
-//
-// The reclamation argument. A frame can end only when `wait_until` returns, and it returns either because
-// the reactor claimed the park with `WR_IO` (having already unlinked the node, its last touch) or, on any
-// other wake reason, after a second park that the reactor ends by acknowledging the node's removal. The
-// operating-system cookie is the descriptor number, not a pointer: an event that arrives for a descriptor
-// whose waiters are gone finds an empty list. Records are indexed by descriptor number and never freed
-// while the reactor runs, so no event batch can reach reclaimed storage. Read and write waits on one
-// descriptor are two lists and one combined interest; several waiters in one direction are all woken by
-// its event and each retries its operation. A descriptor number reused under a stale wait is registered
-// afresh by the next arm, so the new descriptor's waiter fires; the stale waiter's wake is spurious, which
-// the wait contract allows. A close reported through `io::close` (every `net` handle does) is stronger:
-// the record's generation moves on, its waiters settle as not ready at once, and an arm whose
-// registration raced the close registers again and fails.
-//
-// Readiness-based on every platform. Windows watches SOCKETS ONLY: a socket is not a CRT file descriptor
-// there, and its select() backend caps the simultaneously parked descriptors at FD_SETSIZE; arming past
-// that reports the wait as not ready rather than silently dropping it. WASI preview 1 has no poller and
-// no second thread: there only a plain-thread wait (poll on its one descriptor) works, a task's wait
-// panics when it starts the reactor, and every `net` call fails with ENOTSUP.
-
+// Task-aware non-blocking I/O reactor (`kqueue`, `epoll`, `WSAPoll`) and completion-based fast paths
+// (Linux per-worker `io_uring`, Windows overlapped IOCP).
+// A single reactor thread owns per-fd records and waiter lists; coroutines publish stack-allocated
+// `IoWait` nodes via an atomic command list and reclaim frames either on `WR_IO` or after a second
+// acknowledgement park following disarm. Calling `io::close` advances the fd generation and wakes
+// pending waiters immediately.
 import sc_runtime;
 import atomic;
 import sc_io;
@@ -53,114 +16,92 @@ import std::mem::ptr;
 @platform(linux)
 import sc_uring;
 
-/// Active I/O backend capabilities discovered at runtime.
+/// Active I/O backend feature flags discovered at runtime.
 pub type IoCaps = proactor::IoCaps;
 
-/// Name of the active I/O backend (`"io_uring"`, `"epoll"`, `"iocp"`, `"wsapoll"`, `"kqueue"`, or `"wasi"`).
+/// Return the active I/O backend name (`"io_uring"`, `"epoll"`, `"iocp"`, `"wsapoll"`, `"kqueue"`, or `"wasi"`).
 pub fn backend_name() str<'static> {
     return proactor::backend_name();
 }
 
-/// Feature flags supported by the active I/O backend on this host.
+/// Return runtime capability flags supported by the active I/O backend on this host.
 pub fn capabilities() IoCaps {
     return proactor::capabilities();
 }
 
-// Interest and readiness bits, as the poller spells them; `CLOSE` marks a command node that reports a
-// closed descriptor rather than a wait.
 const CLOSE: i32 = 0;
 const RD: i32 = 1;
 const WR: i32 = 2;
-// Descriptor numbers the record table may grow to hold: a wait past it is a programmer error.
 const REC_MAX: usize = 4194304;
-// First record table: enough for a small program without a resize.
 const REC_INIT: usize = 64;
-// `IoWait.state`, written by the reactor once the node is published.
-const NS_NEW: i32 = 0; // filled by the task, not yet processed
-const NS_ARMED: i32 = 1; // linked in its record's list
-const NS_FIRED: i32 = 2; // unlinked: an event, a failure or shutdown settled it
-const NS_CANCELLED: i32 = 3; // its disarm arrived before its arm: acknowledged when the arm does
-// Compile-time switch for the reactor counters: `io_stats()` reads them; off, nothing is counted.
+const NS_NEW: i32 = 0;
+const NS_ARMED: i32 = 1;
+const NS_FIRED: i32 = 2;
+const NS_CANCELLED: i32 = 3;
 const IO_STATS: bool = false;
 
-/// Is the reactor compiled with its counters? A `const fn`, so the emitter folds every `if` on it.
+/// Return `true` when reactor diagnostic counters are compiled in (`IO_STATS`).
 pub const fn io_stats_on() bool {
     return IO_STATS;
 }
 
-/// Reactor counters (all process-lifetime, summed over reactors started and stopped), zero unless
-/// `IO_STATS` is on.
+/// Process-lifetime reactor counters returned by [`io_stats`] (all zero unless `IO_STATS` is enabled).
 pub struct IoStats {
-    pub arms: u64, // arm commands processed
-    pub disarms: u64, // disarm commands processed (timeouts, cancellations, shutdown)
-    pub sets: u64, // poller registration calls (by workers and by the reactor)
-    pub polls: u64, // blocking poller waits
-    pub events: u64, // readiness events received
-    pub wakes: u64, // park claims won by readiness
-    pub pipe_wakes: u64, // wake-pipe writes by command pushers
-    pub batches: u64, // wake chains handed to the scheduler
-    pub stale: u64, // events that found no waiter (a later arm in that direction registers again)
-    pub records: u64, // records the table holds now (its retained memory is this times the record size)
+    pub arms: u64, /// arm commands processed
+    pub disarms: u64, /// disarm commands processed
+    pub sets: u64, /// OS poller registrations issued
+    pub polls: u64, /// blocking poller wait calls
+    pub events: u64, /// readiness events delivered by the poller
+    pub wakes: u64, /// coroutine parks claimed by readiness events
+    pub pipe_wakes: u64, /// wake-pipe writes issued by command pushers
+    pub batches: u64, /// wake chains handed to the scheduler
+    pub stale: u64, /// readiness events that arrived with no live waiter
+    pub records: u64, /// descriptor records currently allocated in the table
 }
 
-// A pending wait: lives in the waiting task's frame (see the reclamation argument above). The task fills it
-// and publishes it through the park hand-off; from then on only the reactor reads or writes it, except
-// `ack`, which the task writes before publishing its disarm and the reactor reads after popping that.
+/// Frame-allocated pending I/O wait node published to the reactor command list; internal linkage struct.
 @no_const
 pub struct IoWait
     invariant self.heap == null || Global::owns(self.heap, sizeof(IoWait), alignof(IoWait))
 {
-    pub co: *mut runtime::Coroutine,
-    pub token: u32, // the wait's park token: what a readiness event claims
-    pub ack: u32, // the acknowledgement park's token: what the disarm's completion claims
-    pub fd: i32,
-    pub dir: i32, // RD or WR
-    pub state: i32, // NS_*
-    pub rc: i32, // the worker's registration result: 0 registered, 1 always ready, -1 failed
-    pub gen: u32, // the record's generation when this node was linked: see `FdRec.gen`
-    pub seq: u64, // `Reactor.events` as the worker read it BEFORE registering: see `commit_arm`
-    pub anext: usize, // command-list link while the arm command is queued (tagged, see `push_cmd`)
-    pub dnext: usize, // the same for the disarm command
-    pub lnext: *mut IoWait, // the record's waiter list
-    heap: *mut IoWait, // a close command's own block, which the reactor frees; null for a wait in a frame
+    pub co: *mut runtime::Coroutine, /// waiting coroutine
+    pub token: u32, /// primary park token claimed by readiness
+    pub ack: u32, /// secondary park token claimed on disarm acknowledgement
+    pub fd: i32, /// watched descriptor number
+    pub dir: i32, /// wait direction (`RD` or `WR`)
+    pub state: i32, /// node lifecycle state (`NS_*`)
+    pub rc: i32, /// worker-side poller registration result (`0` ok, `1` ready, `-1` failed)
+    pub gen: u32, /// descriptor generation captured at link time
+    pub seq: u64, /// `PollState.events` snapshot taken before worker registration
+    pub anext: usize, /// tagged command-list link for arm command
+    pub dnext: usize, /// tagged command-list link for disarm command
+    pub lnext: *mut IoWait, /// reactor-owned waiter list link
+    heap: *mut IoWait,
 }
 
-// Command tags, in the low bit of a queued node pointer.
 const CMD_ARM: usize = 0;
 const CMD_DISARM: usize = 1;
 const CMD_MASK: usize = 1;
 
-// One descriptor's state: its waiters in each direction, whether the backend still holds a registration
-// for it (epoll keeps a fired one-shot registration, disabled, until the descriptor closes), the
-// directions whose last event found no waiter (`stale`: the next arm in such a direction registers again,
-// because the one-shot the event consumed may have been that arm's own, registered by its worker before
-// the reactor saw the node), the event count when this descriptor's last event was delivered (`evt`: an
-// arm whose worker registered before that event may have had its one-shot consumed by it, whoever the
-// event woke, so `do_arm` registers it again), and the record's generation: bumped by every close
-// reported through `io::close`, so the number's next file starts a new generation, every waiter of the
-// old one has been settled, and a node is only ever unlinked from the generation that linked it.
+/// Reactor-owned per-descriptor waiter lists and generation state; internal linkage struct.
 @no_const
 pub struct FdRec {
-    pub rd: *mut IoWait,
-    pub wr: *mut IoWait,
-    pub evt: u64,
-    pub gen: u32,
-    pub known: u8, // 0 or 1
-    pub stale: u8, // RD | WR bits
+    pub rd: *mut IoWait, /// read waiter list head
+    pub wr: *mut IoWait, /// write waiter list head
+    pub evt: u64, /// event sequence when last readiness fired
+    pub gen: u32, /// generation bumped on [`close`]
+    pub known: u8, /// non-zero if poller interest is registered
+    pub stale: u8, /// bitmask of directions with stale readiness
 }
 
-// Sized for 8-byte pointers; smaller on wasm32.
 @arch(x86_64 | aarch64)
 static_assert(sizeof(FdRec) == 32, "FdRec is one per descriptor number: keep it at 32 bytes");
 
-// A batch of poller events: `sc_io::EV_MAX` triples (descriptor, ready bits, dropped bits). Wrapped in a
-// struct so it is zero-initialized: reading an uninitialized array is (rightly) rejected.
 @no_const
 struct EvBuf {
     pub e: [i32; 3 * sc_io::EV_MAX as usize],
 }
 
-// Per-event pre-drain descriptor generations, parallel to `EvBuf`.
 @no_const
 struct GenBuf {
     pub g: [u32; sc_io::EV_MAX as usize],
@@ -168,8 +109,6 @@ struct GenBuf {
 
 const CH_CAP: usize = 3 * sc_io::EV_MAX as usize;
 
-// Batched `(fd, dir)` one-shot registrations accumulated by `reactor_main` on native targets and submitted
-// in chunks of up to `sc_io::EV_MAX` per `sc_io_wait_batch` call.
 @no_const
 struct ChBuf {
     pub fds: [i32; CH_CAP],
@@ -209,34 +148,32 @@ fn ch_remove(ch: &mut ChBuf, fd: i32) {
 @platform(wasm)
 fn ch_remove(_ch: &mut ChBuf, _fd: i32) {}
 
-// Line-aligned (see `reactor_bytes`), with the fields workers write and the fields the reactor reads on
-// every event on separate lines: the command head takes a compare-and-swap from every worker that arms,
-// and must not invalidate the line the reactor finds its poller and table on.
+/// Cache-line-isolated reactor sleep flag and monotonic event counter; internal linkage struct.
 @no_const
 pub struct PollState {
-    pub sleeping: i32, // atomic: the reactor is in, or about to enter, its blocking poll
-    pub events: u64, // atomic: readiness events delivered so far; workers read it around their registration
+    pub sleeping: i32, /// atomic flag set while the reactor is entering or inside poll
+    pub events: u64, /// atomic count of readiness events delivered
 }
 
+/// Reactor singleton state owned by the reactor thread; internal linkage struct.
 @no_const
 pub struct Reactor
     invariant owns_array::<FdRec, Global>(self.recs, self.nrec)
     invariant Global::owns(self.regs, (REG_SLOTS + 1) * R_ALIGN, R_ALIGN)
 {
-    pub poller: *mut void,
-    pub thread: *mut void,
-    recs: *mut FdRec, // the record table, indexed by descriptor number; reactor-owned
+    pub poller: *mut void, /// opaque platform poller handle
+    pub thread: *mut void, /// opaque reactor OS thread handle
+    recs: *mut FdRec,
     nrec: usize,
-    pub deferred: i32, // acknowledgements waiting for an arm still on its way: see `do_disarm`
-    regs: *mut i32, // REG_SLOTS + 1 registration counters, one line each: see `G_CLOSING`
-    pub cmds: mem_cache::CachePadded<usize>, // atomic: the command list head, tagged with CMD_*, 0 when empty
-    pub poll: mem_cache::CachePadded<PollState>,
-    pub st: IoStats,
+    pub deferred: i32, /// disarm acknowledgements awaiting an in-flight arm
+    regs: *mut i32,
+    pub cmds: mem_cache::CachePadded<usize>, /// atomic tagged command-list head (`CMD_*`)
+    pub poll: mem_cache::CachePadded<PollState>, /// reactor sleep/event state on its own cache line
+    pub st: IoStats, /// cumulative counters for this reactor instance
 }
 
 const R_ALIGN: usize = mem_cache::DESTRUCTIVE_INTERFERENCE_SIZE;
 
-// A chain of claimed tasks, linked through their run headers, handed to the scheduler in one operation.
 @no_const
 struct Batch {
     pub head: *mut runtime::Coroutine,
@@ -244,14 +181,11 @@ struct Batch {
     pub n: i32,
 }
 
-static mut G_STATE: i32 = 0; // 0 uninit / 1 building / 2 ready / 3 stopping / 4 stopping with no reactor
+static mut G_STATE: i32 = 0;
 
 static mut G_REACTOR: *mut Reactor = null
     invariant G_REACTOR == null || Global::owns(G_REACTOR, reactor_bytes(), R_ALIGN);
 
-// Close calls and park hand-offs still accessing the reactor. Padded to its own 128-byte cache line so
-// worker increments/decrements on every `commit_arm` never dirty the read-mostly `G_STATE`/`G_REACTOR`/
-// `G_CLOSING`/`G_CLOSES` line.
 @no_const
 @align(mem_cache::DESTRUCTIVE_INTERFERENCE_SIZE as u32)
 struct UsersLine {
@@ -260,21 +194,9 @@ struct UsersLine {
 
 static mut G_USERS_LINE: UsersLine = UsersLine { count: 0 };
 
-// Closes in progress: raised around every close(2) of a descriptor the reactor may hold, so that no
-// registration overlaps it. On macOS a close that overlaps a concurrent registration of the same socket
-// wedges both threads in the kernel for good (measured: every run of a registration racing a close),
-// so a registering thread counts itself in (`reg_enter`), and a closer waits for every count to reach
-// zero before it closes. Registering threads back off while a close is pending, so a close never waits
-// for more than the registrations already under way. The close report is published before the flag drops,
-// so it precedes every arm on a file that reuses the number.
 static mut G_CLOSING: i32 = 0;
-// Registration counters, one cache line per slot: slot 0 is the reactor thread, slot 1 + (worker index
-// mod REG_SLOTS) a worker; sharing a slot is safe, it only makes two workers wait for each other's close.
 const REG_SLOTS: usize = 64;
 
-// Closes reported so far. A worker reads it before registering an interest and after publishing the arm:
-// a change means a close raced the arm, whose event may never come and whose report the reactor may have
-// processed already, so the arm needs the wake it otherwise does without (see `commit_arm`).
 static mut G_CLOSES: u64 = 0;
 
 static mut G_STATS: IoStats = IoStats {
@@ -290,7 +212,7 @@ static mut G_STATS: IoStats = IoStats {
     records: 0,
 };
 
-/// The reactor counters (see `IoStats`): the totals of every reactor stopped so far plus the running one.
+/// Return accumulated reactor counters across stopped and currently running reactor instances.
 pub fn io_stats() IoStats {
     let mut s = IoStats {
         arms: 0,
@@ -304,16 +226,13 @@ pub fn io_stats() IoStats {
         stale: 0,
         records: 0,
     };
-    // The stopped reactors' totals: `shutdown` adds to them while this may run.
     let sp = ((&mut s) as *mut IoStats) as *mut u64;
     let gp = ((&mut unsafe G_STATS) as *mut IoStats) as *mut u64;
     for i in 0..sizeof(IoStats) / sizeof(u64) {
         unsafe sp[i] = unsafe atomic::load_u64(gp + i, 0);
     }
-    // The running reactor's pointer is ordered by the acquire of state 2, as its builder publishes it.
     if unsafe atomic::load_i32((&mut G_STATE) as *mut i32, 1) == 2 {
         let r = unsafe G_REACTOR;
-        // Relaxed reads of counters only the reactor thread writes: a snapshot, not a fence.
         s.arms = s.arms + unsafe atomic::load_u64(&mut (*r).st.arms, 0);
         s.disarms = s.disarms + unsafe atomic::load_u64(&mut (*r).st.disarms, 0);
         s.sets = s.sets + unsafe atomic::load_u64(&mut (*r).st.sets, 0);
@@ -328,9 +247,7 @@ pub fn io_stats() IoStats {
     return s;
 }
 
-/// Tasks inside an I/O wait (admitted or about to be, parked, or waiting for the reactor's
-/// acknowledgement): zero once every task has left its wait. Diagnostics only; the count is a snapshot,
-/// read from the task registry.
+/// Return a diagnostic snapshot of tasks currently inside an I/O wait.
 pub fn pending_waits() usize {
     return runtime::tasks_waiting(runtime::WK_IO);
 }
@@ -350,8 +267,6 @@ fn batch_add(b: &mut Batch, co: *mut runtime::Coroutine) {
     b.n = b.n + 1;
 }
 
-// Hand the batch to the scheduler. Every task in it holds a won claim, so none can run, complete or be
-// woken by anyone else until this: the bounded flush delay is one command drain or one event batch.
 fn batch_flush(r: *mut Reactor, b: &mut Batch) {
     if b.n == 0 {
         return;
@@ -365,8 +280,6 @@ fn batch_flush(r: *mut Reactor, b: &mut Batch) {
     b.n = 0;
 }
 
-// The record for `fd`, growing the table to reach it. Reactor thread only; nothing points into the table
-// (waiters carry their descriptor number), so a resize moves nothing but the records.
 fn rec_for(r: *mut Reactor, fd: i32) *mut FdRec {
     let i = fd as usize;
     if i >= unsafe (*r).nrec {
@@ -392,7 +305,6 @@ fn rec_for(r: *mut Reactor, fd: i32) *mut FdRec {
     return unsafe ((*r).recs + i);
 }
 
-// Give reactor `r` the record table `t` of `cap` records; the table it held goes back to the heap.
 fn set_recs(r: *mut Reactor, t: *mut FdRec, cap: usize)
     requires owns_array::<FdRec, Global>(t, cap)
 {
@@ -403,8 +315,6 @@ fn set_recs(r: *mut Reactor, t: *mut FdRec, cap: usize)
     unsafe g.dealloc(old, array_bytes::<FdRec>(n), alignof(FdRec));
 }
 
-// Count this thread into its registration slot, backing off while a close is pending (see `G_CLOSING`).
-// Returns the slot to leave through `reg_leave`.
 fn reg_enter(r: *mut Reactor) *mut i32 {
     let wi = sc_runtime::sc_rt_widx_get();
     let slot = if wi < 0 {
@@ -429,7 +339,6 @@ fn reg_leave(f: *mut i32) {
     let _ = unsafe atomic::sub_i32(f, 1, 2);
 }
 
-// Register `want` in `fd` from any thread, excluded against closes: 0 done, 1 always ready, -1 failed.
 @platform(wasm)
 fn register(r: *mut Reactor, fd: i32, want: i32, known: i32) i32 {
     let f = reg_enter(r);
@@ -438,11 +347,9 @@ fn register(r: *mut Reactor, fd: i32, want: i32, known: i32) i32 {
     return rc;
 }
 
-// Add `want` to the poller's interest in `fd`: 0 done, 1 the descriptor is always ready, -1 failed.
 @platform(wasm)
 fn set_interest(r: *mut Reactor, fd: i32, rec: *mut FdRec, want: i32) i32 {
     if io_stats_on() {
-        // Workers count registrations too (`commit_arm`): an atomic add, unlike the reactor's own counters.
         let _ = unsafe atomic::add_u64(&mut (*r).st.sets, 1, 0);
     }
     let rc = register(r, fd, want, unsafe (*rec).known);
@@ -459,15 +366,12 @@ fn list_of(rec: *mut FdRec, dir: i32) *mut *mut IoWait {
     return &mut unsafe (*rec).wr;
 }
 
-// Wake every waiter of one list with `reason` and empty it. A claim lost to a timeout or a cancellation
-// leaves the task to send its disarm; a claim won ends the wait here.
 fn fire_list(r: *mut Reactor, head: *mut *mut IoWait, reason: u32, b: &mut Batch) {
     let mut n = unsafe head[0];
     unsafe head[0] = null;
     while n != null {
         let next = unsafe (*n).lnext;
         unsafe (*n).state = NS_FIRED;
-        // The last touch of `n`: on a won claim the frame may end as soon as the batch is flushed.
         if unsafe runtime::claim_wake((*n).co, (*n).token, reason) {
             batch_add(b, unsafe (*n).co);
             if reason == runtime::WR_IO && io_stats_on() {
@@ -478,7 +382,6 @@ fn fire_list(r: *mut Reactor, head: *mut *mut IoWait, reason: u32, b: &mut Batch
     }
 }
 
-// Settle one node outside any list: wake it with `reason`; a lost claim leaves it to the disarm.
 fn settle_node(n: *mut IoWait, reason: u32, b: &mut Batch) {
     unsafe (*n).state = NS_FIRED;
     if unsafe runtime::claim_wake((*n).co, (*n).token, reason) {
@@ -486,22 +389,14 @@ fn settle_node(n: *mut IoWait, reason: u32, b: &mut Batch) {
     }
 }
 
-// Acknowledge a disarm: the wait is over for the reactor, and the task's frame may end.
 fn ack(n: *mut IoWait, b: &mut Batch) {
     unsafe (*n).state = NS_FIRED;
-    // The acknowledgement park is untimed and non-cancellable: this claim is its only waker.
     if !unsafe runtime::claim_wake((*n).co, (*n).ack, runtime::WR_IO) {
         panic("reactor: the acknowledgement park has exactly one waker");
     }
     batch_add(b, unsafe (*n).co);
 }
 
-// An arm command. The worker registered the interest itself before publishing (see `commit_arm`) and
-// left the result in the node: a descriptor the poller cannot watch is always ready (the task retries
-// its syscall at once); a real failure (a closed descriptor, the platform's registration limit) reports
-// the wait as not ready. Otherwise the waiter is linked, and the reactor registers again only where it
-// must: when the direction's last event found no waiter (the worker's one-shot may have been consumed
-// before this node was seen).
 @platform(!wasm)
 fn do_arm_link(r: *mut Reactor, n: *mut IoWait, b: &mut Batch, ch: &mut ChBuf) {
     let fd = unsafe (*n).fd;
@@ -552,13 +447,9 @@ fn do_arm_link(r: *mut Reactor, n: *mut IoWait, b: &mut Batch, _ch: &mut ChBuf) 
         again = dir;
     }
     if unsafe (*rec).evt > unsafe (*n).seq {
-        // An event on this descriptor was delivered after the worker registered: the one-shot it consumed
-        // may have been this node's, whichever waiters that event woke, so the interest is set again.
         again = again | dir;
     }
     if again != 0 && set_interest(r, fd, rec, again) != 0 {
-        // The descriptor cannot be watched any more (closed under its waiters, most often): every wait on
-        // it reports not ready, the same answer a failed first registration gives.
         fire_list(r, &mut unsafe (*rec).rd, runtime::WR_TIMEOUT, b);
         fire_list(r, &mut unsafe (*rec).wr, runtime::WR_TIMEOUT, b);
     }
@@ -573,22 +464,17 @@ fn do_arm(r: *mut Reactor, n: *mut IoWait, b: &mut Batch, ch: &mut ChBuf) {
         stat_add(&mut unsafe (*r).st.arms, 1);
     }
     if unsafe (*n).state == NS_CANCELLED {
-        // A deadline beat this arm's publication and the disarm is already waiting for it.
         unsafe (*r).deferred = unsafe (*r).deferred - 1;
         ack(n, b);
         return;
     }
     if unsafe atomic::load_i32((&mut G_STATE) as *mut i32, 4) == 3 {
-        // Shutting down: the wait is settled as not ready; its disarm follows and is acknowledged.
         settle_node(n, runtime::WR_TIMEOUT, b);
         return;
     }
     do_arm_link(r, n, b, ch);
 }
 
-// A closed descriptor, reported by `close`: the number's next file is a new generation. Every waiter of
-// the old one settles as not ready at once (its syscall would fail anyway), and the record forgets the
-// backend state, so an arm whose registration raced the close registers again and learns of it.
 fn do_close(r: *mut Reactor, n: *mut IoWait, ch: &mut ChBuf) {
     let fd = unsafe (*n).fd;
     ch_remove(ch, fd);
@@ -602,7 +488,6 @@ fn do_close(r: *mut Reactor, n: *mut IoWait, ch: &mut ChBuf) {
         fire_list(r, &mut unsafe (*rec).wr, runtime::WR_TIMEOUT, &mut b);
         batch_flush(r, &mut b);
     }
-    // The command's block leaves the record (it holds no block after), then goes back to the heap.
     let blk = unsafe (*n).heap;
     unsafe (*n).heap = null;
     if blk != null {
@@ -611,7 +496,6 @@ fn do_close(r: *mut Reactor, n: *mut IoWait, ch: &mut ChBuf) {
     }
 }
 
-// Take an armed node off its record's list.
 fn unlink(r: *mut Reactor, n: *mut IoWait) {
     let rec = unsafe ((*r).recs + (*n).fd as usize);
     if unsafe (*rec).gen != unsafe (*n).gen {
@@ -625,17 +509,11 @@ fn unlink(r: *mut Reactor, n: *mut IoWait) {
     unsafe (*n).state = NS_FIRED;
 }
 
-// A disarm command: the wait ended by another wake reason. Unlink the node if it is still armed, then
-// acknowledge, which lets the task's frame end. The interest stays with the poller: a one-shot that fires
-// into an empty list is ignored, and removing it would cost a call on every expired wait.
 fn do_disarm(r: *mut Reactor, n: *mut IoWait, b: &mut Batch) {
     if io_stats_on() {
         stat_add(&mut unsafe (*r).st.disarms, 1);
     }
     if unsafe (*n).state == NS_NEW {
-        // The arm has not arrived yet (its worker's hand-off lost the race with the deadline): the
-        // acknowledgement waits for it, so the node is never linked after its frame ends. The arm's push
-        // brings no wake, so the reactor polls with a bound while an acknowledgement is deferred.
         unsafe (*n).state = NS_CANCELLED;
         unsafe (*r).deferred = unsafe (*r).deferred + 1;
         return;
@@ -646,7 +524,6 @@ fn do_disarm(r: *mut Reactor, n: *mut IoWait, b: &mut Batch) {
     ack(n, b);
 }
 
-// The queue link a tagged node pointer travels on.
 fn cmd_link(v: usize) *mut usize {
     let n = ptr::from_addr_mut::<IoWait>(v & ~CMD_MASK);
     let tag = v & CMD_MASK;
@@ -656,8 +533,6 @@ fn cmd_link(v: usize) *mut usize {
     return &mut unsafe (*n).anext;
 }
 
-// Flush up to `sc_io::EV_MAX` queued changelist registrations with a non-blocking poll (`timeout_ms = 0`)
-// under `reg_enter`/`reg_leave`, processing any ready events or `EV_ERROR` entries returned.
 @platform(!wasm)
 fn flush_changelist(r: *mut Reactor, ch: &mut ChBuf, evs: &mut EvBuf, gens: &mut GenBuf, b: &mut Batch) {
     if ch.n == 0 {
@@ -734,7 +609,6 @@ fn rearm_interest(r: *mut Reactor, fd: i32, _rec: *mut FdRec, rearm: i32, _b: &m
 fn rearm_interest(r: *mut Reactor, fd: i32, rec: *mut FdRec, rearm: i32, b: &mut Batch, _ch: &mut ChBuf) {
     let rc = set_interest(r, fd, rec, rearm);
     if rc != 0 {
-        // The descriptor cannot be watched any more: its remaining waits report not ready.
         if (rearm & RD) != 0 {
             fire_list(r, &mut unsafe (*rec).rd, runtime::WR_TIMEOUT, b);
         }
@@ -744,14 +618,11 @@ fn rearm_interest(r: *mut Reactor, fd: i32, rec: *mut FdRec, rearm: i32, b: &mut
     }
 }
 
-// Take every queued command and run them oldest first, so a wait's arm precedes its disarm whenever both
-// were published in that order.
 fn drain_commands(r: *mut Reactor, b: &mut Batch, ch: &mut ChBuf, evs: &mut EvBuf, gens: &mut GenBuf) {
     let mut v = unsafe atomic::swap_usize((*r).cmds.as_mut_ptr(), 0, 4);
     if v == 0 {
         return;
     }
-    // The list is newest first; reverse it through the same links.
     let mut prev: usize = 0;
     while v != 0 {
         let link = cmd_link(v);
@@ -774,8 +645,6 @@ fn drain_commands(r: *mut Reactor, b: &mut Batch, ch: &mut ChBuf, evs: &mut EvBu
     }
 }
 
-// Deliver one event batch: wake the waiters of every ready direction, then re-arm what the backend let go
-// of while waiters remain (epoll disables a whole descriptor when either direction fires).
 fn process_events(r: *mut Reactor, evs: &mut EvBuf, gens: &GenBuf, n: i32, b: &mut Batch, ch: &mut ChBuf) {
     if n <= 0 {
         return;
@@ -783,8 +652,6 @@ fn process_events(r: *mut Reactor, evs: &mut EvBuf, gens: &GenBuf, n: i32, b: &m
     if io_stats_on() {
         stat_add(&mut unsafe (*r).st.events, n as u64);
     }
-    // Single writer (`reactor_main`): accumulate the event stamp locally and publish `(*r).events` once at
-    // the end of the batch (before `sleeping = 1`) instead of executing `n` SeqCst RMWs inside the loop.
     let mut ev_seq = unsafe (*r).poll.get().events;
     for i in 0..n as usize {
         let fd = evs.e[3 * i];
@@ -793,15 +660,11 @@ fn process_events(r: *mut Reactor, evs: &mut EvBuf, gens: &GenBuf, n: i32, b: &m
         if fd < 0 {
             continue;
         }
-        // The worker registers before it publishes its arm, so a descriptor's first event can come before
-        // the arm grew the table to it: the record is made here, or the event and its stale mark are lost.
         let rec = rec_for(r, fd);
         ev_seq = ev_seq + 1;
         unsafe (*rec).evt = ev_seq;
         let closed = unsafe (*rec).gen != gens.g[i];
         if (ready & sc_io::ERR) != 0 {
-            // A batched changelist registration failed (`EBADF`, `EINVAL`, ...): settle the waiters of the
-            // failed direction as not ready, matching `sc_io_set < 0`.
             if !closed {
                 if (dropped & RD) != 0 {
                     fire_list(r, &mut unsafe (*rec).rd, runtime::WR_TIMEOUT, b);
@@ -812,8 +675,6 @@ fn process_events(r: *mut Reactor, evs: &mut EvBuf, gens: &GenBuf, n: i32, b: &m
             }
             continue;
         }
-        // A direction is stale only when the backend dropped an interest there that no waiter had:
-        // an end-of-file sets both ready bits, but consumes only the filter that fired.
         let unowned = dropped & ~(if unsafe (*rec).rd != null {
             RD
         } else {
@@ -829,10 +690,6 @@ fn process_events(r: *mut Reactor, evs: &mut EvBuf, gens: &GenBuf, n: i32, b: &m
                 stat_add(&mut unsafe (*r).st.stale, 1);
             }
         }
-        // If `drain_commands` processed a `CLOSE` for `fd`, this event may belong to the closed file
-        // rather than to a post-close waiter on the reused number: do not wake post-close waiters from
-        // it. Re-arming below causes a genuinely ready new descriptor to fire on the next poll while an
-        // unready one stays parked.
         if !closed {
             if (ready & RD) != 0 {
                 fire_list(r, &mut unsafe (*rec).rd, runtime::WR_IO, b);
@@ -856,7 +713,6 @@ fn process_events(r: *mut Reactor, evs: &mut EvBuf, gens: &GenBuf, n: i32, b: &m
     unsafe atomic::store_u64(&mut (*r).poll.get_mut().events, ev_seq, 4);
 }
 
-// Shutdown: every armed wait is settled as not ready; its disarm follows and is acknowledged.
 fn settle_all(r: *mut Reactor, b: &mut Batch) {
     for i in 0..unsafe (*r).nrec {
         let rec = unsafe ((*r).recs + i);
@@ -865,15 +721,11 @@ fn settle_all(r: *mut Reactor, b: &mut Batch) {
     }
 }
 
-// The reactor thread: drain commands, deliver events, sleep in the poller; at shutdown, settle every wait
-// and keep acknowledging disarms until no admitted wait remains, then leave.
 fn reactor_main(arg: *mut void) *mut void {
-    unsafe sc_runtime::sc_rt_stack_guard_install(); // report an overflow rather than dying on a bare fault
+    unsafe sc_runtime::sc_rt_stack_guard_install();
     let r = arg as *mut Reactor;
     let mut evs = EvBuf {};
     let mut gens = GenBuf {};
-    // Separate buffers for `flush_changelist` so flushing mid-`drain_commands` never clobbers `evs`/`gens`
-    // returned by the blocking `sc_io_wait` before `process_events` consumes them.
     let mut fevs = EvBuf {};
     let mut fgens = GenBuf {};
     let mut ch = ChBuf { n: 0 };
@@ -889,8 +741,6 @@ fn reactor_main(arg: *mut void) *mut void {
                 settled = true;
             }
             batch_flush(r, &mut b);
-            // Every task that can still reach this reactor has recorded an I/O wait: none left means
-            // nothing more will be admitted. Counted users finish publishing and waking before it leaves.
             if runtime::tasks_waiting(runtime::WK_IO) == 0 && unsafe atomic::cas_i32(
                 &mut G_USERS_LINE.count,
                 0,
@@ -899,16 +749,12 @@ fn reactor_main(arg: *mut void) *mut void {
                 4,
                 4,
             ) {
-                // A user counts out after its last poller access, and a close that comes from here on finds
-                // the count negative and reports nothing: what the list holds now is all it will hold.
                 drain_commands(r, &mut b, &mut ch, &mut fevs, &mut fgens);
                 batch_flush(r, &mut b);
                 break;
             }
         }
         batch_flush(r, &mut b);
-        // Sleep only with an empty command list: a pusher that sees `sleeping` writes the wake pipe, and
-        // one that pushed before this store is caught by the load after it (both sides SeqCst).
         unsafe atomic::store_i32(&mut (*r).poll.get_mut().sleeping, 1, 4);
         if unsafe atomic::load_usize((*r).cmds.as_mut_ptr(), 4) != 0 {
             unsafe atomic::store_i32(&mut (*r).poll.get_mut().sleeping, 0, 4);
@@ -917,9 +763,6 @@ fn reactor_main(arg: *mut void) *mut void {
         if io_stats_on() {
             stat_add(&mut unsafe (*r).st.polls, 1);
         }
-        // Poll with a bound while an acknowledgement waits for an arm that brings no wake, and while
-        // stopping (a task that recorded its wait and then found the reactor stopping clears the record
-        // without a wake); otherwise sleep until an event or a wake.
         let n = unsafe sc_io::sc_io_wait(
             (*r).poller,
             &mut evs.e[0],
@@ -934,25 +777,18 @@ fn reactor_main(arg: *mut void) *mut void {
         if n < 0 {
             panic("reactor: the poller failed");
         }
-        // Snapshot each returned descriptor's generation before draining commands so `process_events`
-        // detects a `CLOSE` that raced this batch (ensuring the record exists so `do_close` bumps it).
         for i in 0..n as usize {
             let fd = evs.e[3 * i];
             if fd >= 0 {
                 gens.g[i] = unsafe (*rec_for(r, fd)).gen;
             }
         }
-        // Commands before events: a worker registers its interest right after publishing its arm, so
-        // the event that woke this poll may belong to a node still on the command list.
         drain_commands(r, &mut b, &mut ch, &mut fevs, &mut fgens);
         process_events(r, &mut evs, &gens, n, &mut b, &mut ch);
     }
     return null;
 }
 
-// Queue a command for the reactor: one compare-and-swap on the list head, then, for a command no event
-// will announce, a wake-pipe write if the reactor is asleep (see `reactor_main`). Runs on a worker in the
-// park hand-off, so it never waits.
 fn push_cmd(r: *mut Reactor, n: *mut IoWait, tag: usize, wake: bool) {
     let tagged = n as usize | tag;
     let link = cmd_link(tagged);
@@ -965,19 +801,16 @@ fn push_cmd(r: *mut Reactor, n: *mut IoWait, tag: usize, wake: bool) {
     }
     if wake && unsafe atomic::load_i32(&mut (*r).poll.get_mut().sleeping, 4) != 0 {
         if io_stats_on() {
-            // Pushers run on any thread: an atomic add.
             let _ = unsafe atomic::add_u64(&mut (*r).st.pipe_wakes, 1, 0);
         }
         unsafe sc_io::sc_io_wake((*r).poller);
     }
 }
 
-// The reactor record's allocation, line-aligned: the record rounded up to a line.
 const fn reactor_bytes() usize {
     return (sizeof(Reactor) + R_ALIGN - 1) / R_ALIGN * R_ALIGN;
 }
 
-// Free reactor record `r`, then its record table and counters, which it holds until it goes.
 fn free_reactor(r: *mut Reactor)
     requires r == null || Global::owns(r, reactor_bytes(), R_ALIGN)
 {
@@ -1033,8 +866,6 @@ fn build_reactor() *mut Reactor
     };
     let mut h: *mut void = null;
     if unsafe sc_runtime::sc_rt_thread_create(&mut h, reactor_main, r) != 0 {
-        // Nothing has seen `r`: release the poller and the record, then stop (a reactor that never
-        // polls would park every I/O task forever).
         unsafe sc_io::sc_io_free(poller);
         free_reactor(r);
         panic("reactor: cannot create the poller thread");
@@ -1044,7 +875,6 @@ fn build_reactor() *mut Reactor
     return r;
 }
 
-// One line of the timeout dump, built without allocating (it runs in a signal handler).
 @no_const
 struct DiagLine {
     pub b: [u8; 160],
@@ -1093,7 +923,6 @@ extend DiagLine {
     }
 }
 
-// The length of a waiter list, read without the reactor's ownership: bounded, since it may be changing.
 fn diag_len(head: usize) u64 {
     let mut n: u64 = 0;
     let mut w = ptr::from_addr_mut::<IoWait>(head);
@@ -1106,8 +935,6 @@ fn diag_len(head: usize) u64 {
     return n;
 }
 
-// The reactor's state, for a test that ran past its timeout (`sc_rt_diag_chain`): the reactor thread's
-// own fields read with relaxed loads, so a value may be torn between fields but never undefined.
 fn io_diag() {
     let r = unsafe G_REACTOR;
     let mut l = DiagLine { b: [[0] = 0u8], n: 0 };
@@ -1168,15 +995,10 @@ fn io_diag() {
     }
 }
 
-/// Start the reactor if it is not running and return it; null while a shutdown is in progress (a wait
-/// that begins then reports not ready: waiting for the restart would hold the stopping reactor's exit,
-/// which waits for every recorded I/O wait to clear). `pub` for linkage.
+/// Return the active [`Reactor`], starting it lazily if needed, or null if shutdown is in progress.
 pub fn ensure_reactor() *mut Reactor {
-    // `G_REACTOR` is ordered by `G_STATE`, which the compiler cannot see: the CAS winner publishes the
-    // pointer and THEN releases state 2, and every reader acquires state 2 first, so the write
-    // happens-before every read. That handshake is what this `unsafe` asserts.
     unsafe {
-        let sp = (&mut G_STATE) as *mut i32; // order codes: 0 Relaxed, 1 Acquire, 2 Release, 4 SeqCst
+        let sp = (&mut G_STATE) as *mut i32;
         loop {
             let st = atomic::load_i32(sp, 1);
             if st == 2 {
@@ -1186,25 +1008,17 @@ pub fn ensure_reactor() *mut Reactor {
                 return null;
             }
             if st == 0 && atomic::cas_i32(sp, 0, 1, false, 4, 0) {
-                // Closers count in again if a previous reactor's mark is still there (`shutdown` clears it).
-                // A closer that counted in while no reactor ran keeps its count: a plain store lost it,
-                // and its count out then left -1 under a running reactor, whose stop waited for good.
                 let _ = atomic::cas_i32(&mut G_USERS_LINE.count, -1, 0, false, 4, 4);
                 let r = build_reactor();
                 G_REACTOR = r;
                 atomic::store_i32(sp, 2, 2);
                 return r;
             }
-            // Being built.
             sc_runtime::sc_rt_thread_yield();
         }
     }
 }
 
-// Admit one wait. The caller has already recorded its wait kind (a fence orders that record before the
-// state load below); the stopping reactor's exit check reads the state, then scans those records, both
-// sequentially consistent, so a task that saw the reactor accepting is counted until it has cleared its
-// record, and the reactor it read stays alive that long. Null when the reactor is stopping.
 fn admit() *mut Reactor {
     if ensure_reactor() == null {
         return null;
@@ -1215,20 +1029,11 @@ fn admit() *mut Reactor {
     return unsafe G_REACTOR;
 }
 
-// The park hand-offs: publish the command once the coroutine's context is saved. Doing it here rather than
-// before the park is the whole trick: the reactor cannot wake a coroutine it does not know about, and it
-// does not know about this one until its context is safely stored.
 @platform(!wasm)
 fn commit_arm(p: *mut void) {
     let n = p as *mut IoWait;
-    // The task's wait record protects this increment until the command is published. Keep the
-    // reactor alive after publication too: another worker can already have ended that wait.
     let _ = unsafe atomic::add_i32(&mut G_USERS_LINE.count, 1, 4);
     let r = unsafe G_REACTOR;
-    // Native backends batch one-shot registrations in `reactor_main`: worker threads only push to the
-    // lock-free command stack and wake the reactor if asleep (coalesced via `wake_pending`).
-    // Hold `reg_enter` across `push_cmd` so a post-close arm on a reused descriptor number cannot
-    // overtake the closer's `CLOSE` report on `(*r).cmds` (see `close`).
     unsafe (*n).rc = 0;
     let f = reg_enter(r);
     push_cmd(r, n, CMD_ARM, true);
@@ -1239,15 +1044,9 @@ fn commit_arm(p: *mut void) {
 @platform(wasm)
 fn commit_arm(p: *mut void) {
     let n = p as *mut IoWait;
-    // The task's wait record protects this increment until the command is published. Keep the
-    // reactor alive after publication too: another worker can already have ended that wait.
     let _ = unsafe atomic::add_i32(&mut G_USERS_LINE.count, 1, 4);
     let r = unsafe G_REACTOR;
-    // Register, then publish: an event that lands before the node is seen marks the record stale and
-    // the arm registers again (see `do_arm`). A failed registration brings no event, so only then is the
-    // reactor woken for the command.
     if io_stats_on() {
-        // Workers count concurrently: an atomic add, unlike the reactor's own counters.
         let _ = unsafe atomic::add_u64(&mut (*r).st.sets, 1, 0);
     }
     let closes = unsafe atomic::load_u64(&mut G_CLOSES, 4);
@@ -1255,18 +1054,7 @@ fn commit_arm(p: *mut void) {
     unsafe (*n).seq = seq;
     let rc = register(r, unsafe (*n).fd, unsafe (*n).dir, 1);
     unsafe (*n).rc = rc;
-    // Nothing touches `n` after the push: the reactor may acknowledge it and the frame may end at once.
     push_cmd(r, n, CMD_ARM, rc != 0);
-    // The push brings no wake of its own: the event this registration raises is the wake. That event can
-    // be delivered, and consumed, BEFORE the push lands (the reactor drains commands, then events, then
-    // sleeps), and then nothing else would ever drain this arm. The event count says whether any event
-    // was delivered since the registration; if one was and the reactor sleeps, it is woken, and `do_arm`
-    // registers again where the descriptor's own stamp says the one-shot may be gone. The ordering is the
-    // sleep protocol's (both sides sequentially consistent): a reactor that read the command list after
-    // this push drains it, and one that read it before did so after counting the event, which this load
-    // then sees. Likewise a close between the two reads may have taken the registration with it (the
-    // kernel drops a closed descriptor's interests) after its report was processed, leaving this arm with
-    // no event and no wake. A close after the push is ordered behind the arm on the command list.
     if rc == 0 && (unsafe atomic::load_u64(&mut (*r).poll.get_mut().events, 4) != seq || unsafe atomic::load_u64(
         &mut G_CLOSES,
         4,
@@ -1282,24 +1070,19 @@ fn commit_disarm(p: *mut void) {
     let _ = unsafe atomic::sub_i32(&mut G_USERS_LINE.count, 1, 4);
 }
 
-/// Wait until `fd` is ready in the given direction, or until `deadline` (a `time::deadline_in` value; 0
-/// waits indefinitely). Reports whether it became ready: `false` means the deadline passed first, the wait
-/// was cancelled, the reactor is shutting down, or the descriptor could not be watched.
+/// Wait until `fd` is ready for reading (`write == false`) or writing (`write == true`), or until
+/// monotonic `deadline` (`0` = unbounded) expires; returns `true` if ready, `false` on timeout,
+/// cancellation, reactor shutdown, or invalid descriptor.
 ///
-/// From a coroutine this PARKS, freeing the worker. From any other thread it blocks that thread, which is
-/// what it would have done anyway.
+/// Parks coroutines without blocking their worker thread; plain OS threads block directly.
 pub fn wait_until(fd: i32, write: bool, deadline: u64) bool {
     let co = runtime::current();
     if co == null {
-        // Not a coroutine: nothing to park, so wait on the one descriptor. A poll(2) rather than a
-        // poller of its own: that meant building and tearing down a kqueue per call.
         let w = if write {
             1
         } else {
             0
         };
-        // poll(2) takes its timeout as an `int` of milliseconds, so a longer wait is several polls, each
-        // ending early only by readiness or an error. Bounded by the deadline.
         loop {
             let mut ms: i32 = -1;
             if deadline != 0 {
@@ -1317,13 +1100,11 @@ pub fn wait_until(fd: i32, write: bool, deadline: u64) bool {
         }
     }
     if fd < 0 {
-        // Never a descriptor: ready, so the caller's syscall reports the real error.
         return true;
     }
     if fd as usize >= REC_MAX {
         panic("reactor: descriptor number beyond the record table");
     }
-    // The wait record comes BEFORE admission: see `admit`.
     unsafe runtime::wait_note_co(co, runtime::WK_IO, fd as usize);
     atomic::fence(4);
     let r = admit();
@@ -1358,8 +1139,6 @@ pub fn wait_until(fd: i32, write: bool, deadline: u64) bool {
     }
     let ready = reason == runtime::WR_IO;
     if !ready {
-        // The deadline, a cancellation or shutdown won the park: the reactor may still hold the node,
-        // armed or not yet processed. Park again until it has let go; that park has exactly one waker.
         n.ack = unsafe runtime::park_begin(co);
         let _ = unsafe runtime::park_timed(n.ack, 0, commit_disarm, &mut n, false);
     }
@@ -1371,18 +1150,14 @@ pub fn wait_until(fd: i32, write: bool, deadline: u64) bool {
     return ready;
 }
 
-/// Close `fd` and tell the reactor, so that every task waiting on it is settled at once as not ready and
-/// the number's next file starts a fresh record generation. Returns what close(2) returned. Sockets
-/// closed any other way leave their waiters to their deadlines.
+/// Close `fd` and notify the reactor so pending waiters settle immediately as not ready and future
+/// reuses of `fd` start a fresh generation; returns the underlying `close` result.
 pub fn close(fd: i32) i32 {
     if fd < 0 {
         return unsafe sc_io::sc_io_close(fd);
     }
     proactor::cancel_fd(fd);
     let sp = (&mut unsafe G_STATE) as *mut i32;
-    // Count in before reading the state: a stopping reactor waits for the count (see `reactor_main`). A
-    // negative count means a stopping reactor has left: it saw no admitted wait, so nothing is registering.
-    // Every failed attempt is another closer's successful one.
     let cp = &mut unsafe G_USERS_LINE.count;
     let mut c = unsafe atomic::load_i32(cp, 4);
     while c >= 0 && !unsafe atomic::cas_i32(cp, c, c + 1, false, 4, 4) {
@@ -1393,14 +1168,10 @@ pub fn close(fd: i32) i32 {
     }
     let st = unsafe atomic::load_i32(sp, 4);
     if st != 2 && st != 3 {
-        // No reactor: nothing can be registering the descriptor.
         let rc = unsafe sc_io::sc_io_close(fd);
         let _ = unsafe atomic::sub_i32(cp, 1, 4);
         return rc;
     }
-    // Stopping (3) still needs the exclusion: a wait admitted before the stop may be registering now. A
-    // stopping reactor settles every wait as not ready and keeps no record past its exit, so it gets no
-    // report.
     let r = unsafe G_REACTOR;
     let mut n: *mut IoWait = null;
     if st == 2 {
@@ -1422,8 +1193,6 @@ pub fn close(fd: i32) i32 {
             heap: n,
         };
     }
-    // No registration may overlap the close (see `G_CLOSING`): raise the flag, wait out the ones under
-    // way, close, report, lower it.
     let _ = unsafe atomic::add_i32(&mut G_CLOSING, 1, 4);
     for slot in 0..REG_SLOTS + 1 {
         let f = unsafe ((*r).regs + slot * (R_ALIGN / 4));
@@ -1434,11 +1203,7 @@ pub fn close(fd: i32) i32 {
     let rc = unsafe sc_io::sc_io_close(fd);
     unsafe sc_io::sc_io_forget((*r).poller, fd);
     if n != null {
-        // Counted before the report is published, so an arm that saw the old count and then finds the new
-        // one knows its registration may have died with the descriptor.
         let _ = unsafe atomic::add_u64(&mut G_CLOSES, 1, 4);
-        // Published before the flag drops: a file that takes the number after close(2) registers its first
-        // wait only then, so that arm is ordered behind this report and the report cannot settle it.
         push_cmd(r, n, CMD_ARM, true);
     }
     let _ = unsafe atomic::sub_i32(&mut G_CLOSING, 1, 4);
@@ -1446,20 +1211,17 @@ pub fn close(fd: i32) i32 {
     return rc;
 }
 
-/// Wait until `fd` can be read without blocking. Reports whether it became readable: `false` for the
-/// reasons `wait_until` gives, less the deadline.
+/// Wait until `fd` is readable, returning `false` on cancellation, shutdown, or unwatchable descriptor.
 pub fn wait_readable(fd: i32) bool {
     return wait_until(fd, false, 0);
 }
 
-/// Wait until `fd` can be written without blocking. Reports whether it became writable, as `wait_readable`.
+/// Wait until `fd` is writable, returning `false` on cancellation, shutdown, or unwatchable descriptor.
 pub fn wait_writable(fd: i32) bool {
     return wait_until(fd, true, 0);
 }
 
-/// Read from `fd`, parking whenever it is not ready. Uses per-worker `io_uring` completions on Linux
-/// and overlapped IOCP on Windows when running inside a coroutine; falls back to the readiness reactor
-/// (`kqueue`, `epoll`, `wsapoll`) otherwise.
+/// Read from `fd` into `buf`, parking the coroutine when non-blocking I/O would block (Linux `io_uring` or readiness reactor).
 @platform(linux)
 pub fn read(fd: i32, buf: []mut u8) isize {
     let use_uring = runtime::current() != null && proactor::uring_active();
@@ -1482,6 +1244,7 @@ pub fn read(fd: i32, buf: []mut u8) isize {
     }
 }
 
+/// Read from `fd` into `buf`, parking the coroutine via overlapped IOCP or the readiness reactor (Windows).
 @platform(windows)
 pub fn read(fd: i32, buf: []mut u8) isize {
     let use_iocp = runtime::current() != null && proactor::iocp_active();
@@ -1502,6 +1265,7 @@ pub fn read(fd: i32, buf: []mut u8) isize {
     }
 }
 
+/// Read from `fd` into `buf`, parking the coroutine via the readiness reactor on `EAGAIN`.
 @platform(macos | ios | android | wasm)
 pub fn read(fd: i32, buf: []mut u8) isize {
     loop {
@@ -1518,8 +1282,7 @@ pub fn read(fd: i32, buf: []mut u8) isize {
     }
 }
 
-/// Write all of `buf` to `fd`, parking whenever it is not ready. Uses per-worker `io_uring` completions
-/// on Linux and overlapped IOCP on Windows when running inside a coroutine.
+/// Write all bytes of `buf` to `fd`, parking the coroutine when non-blocking I/O would block (Linux `io_uring` or readiness reactor).
 @platform(linux)
 pub fn write(fd: i32, buf: []u8) isize {
     let use_uring = runtime::current() != null && proactor::uring_active();
@@ -1548,6 +1311,7 @@ pub fn write(fd: i32, buf: []u8) isize {
     return at as isize;
 }
 
+/// Write all bytes of `buf` to `fd`, parking the coroutine via overlapped IOCP or the readiness reactor (Windows).
 @platform(windows)
 pub fn write(fd: i32, buf: []u8) isize {
     let use_iocp = runtime::current() != null && proactor::iocp_active();
@@ -1582,6 +1346,7 @@ pub fn write(fd: i32, buf: []u8) isize {
     return at as isize;
 }
 
+/// Write all bytes of `buf` to `fd`, parking the coroutine via the readiness reactor on `EAGAIN`.
 @platform(macos | ios | android | wasm)
 pub fn write(fd: i32, buf: []u8) isize {
     let mut at: usize = 0;
@@ -1604,8 +1369,8 @@ pub fn write(fd: i32, buf: []u8) isize {
     return at as isize;
 }
 
-/// Accept one connection on `lfd` (with optional monotonic `deadline`, 0 = none), returning the new
-/// non-blocking socket descriptor or `-1`. Uses `IORING_OP_ACCEPT` on Linux `io_uring`.
+/// Accept one connection on listening socket `lfd` before `deadline` (`0` = unbounded), returning
+/// the new non-blocking socket descriptor or `-1` (Linux `io_uring` or readiness reactor).
 @platform(linux)
 pub fn accept(lfd: i32, deadline: u64) i32 {
     if runtime::current() != null && proactor::uring_active() {
@@ -1625,6 +1390,8 @@ pub fn accept(lfd: i32, deadline: u64) i32 {
     }
 }
 
+/// Accept one connection on listening socket `lfd` before `deadline` (`0` = unbounded), returning
+/// the new non-blocking socket descriptor or `-1`.
 @platform(!linux)
 pub fn accept(lfd: i32, deadline: u64) i32 {
     loop {
@@ -1641,10 +1408,8 @@ pub fn accept(lfd: i32, deadline: u64) i32 {
     }
 }
 
-/// Zero-copy send of all bytes in `buf` over socket `fd`. On Linux 6.0+ `io_uring`, uses
-/// `IORING_OP_SEND_ZC` and parks until both the completion CQE and the `IORING_CQE_F_NOTIF` CQE
-/// arrive, so the caller's borrowed slice is safe to reuse or drop on return. Falls back to `write`
-/// elsewhere.
+/// Send `buf` on `fd` using zero-copy `IORING_OP_SEND_ZC` when supported, parking until both
+/// completion and buffer-reclaim notifications arrive so `buf` is safe to reuse on return.
 @platform(linux)
 pub fn send_zc(fd: i32, buf: []u8) isize {
     if runtime::current() != null && proactor::uring_active() {
@@ -1665,14 +1430,14 @@ pub fn send_zc(fd: i32, buf: []u8) isize {
     return write(fd, buf);
 }
 
+/// Send `buf` on `fd` (delegates to [`write`] on platforms without zero-copy send).
 @platform(!linux)
 pub fn send_zc(fd: i32, buf: []u8) isize {
     return write(fd, buf);
 }
 
-/// Kernel-to-kernel transfer of up to `len` bytes from `fd_in` (at `off_in`, `-1` for pipes/sockets)
-/// to `fd_out` (at `off_out`, `-1` for pipes/sockets). Uses `IORING_OP_SPLICE` on Linux `io_uring`
-/// and a buffered copy fallback elsewhere.
+/// Transfer up to `len` bytes directly between `fd_in` (at `off_in`, `-1` for streams) and `fd_out`
+/// (at `off_out`, `-1` for streams) using `IORING_OP_SPLICE` when available.
 @platform(linux)
 pub fn splice(fd_in: i32, off_in: i64, fd_out: i32, off_out: i64, len: usize) isize {
     if len == 0 {
@@ -1689,6 +1454,7 @@ pub fn splice(fd_in: i32, off_in: i64, fd_out: i32, off_out: i64, len: usize) is
     return splice_fallback(fd_in, fd_out, len);
 }
 
+/// Transfer up to `len` bytes from `fd_in` to `fd_out` via a buffered read/write fallback.
 @platform(!linux)
 pub fn splice(fd_in: i32, _off_in: i64, fd_out: i32, _off_out: i64, len: usize) isize {
     if len == 0 {
@@ -1733,10 +1499,9 @@ fn splice_fallback(fd_in: i32, fd_out: i32, len: usize) isize {
     return moved as isize;
 }
 
-/// Stop the reactor and release its poller. Idempotent. Call it once, from the main thread. Every wait
-/// still pending is settled as not ready (its task resumes and finds its operation failed), every wait
-/// started meanwhile reports not ready at once, and the thread is joined only when no wait references the
-/// reactor. A later wait starts a fresh reactor.
+/// Stop the reactor thread, settle all pending waits as not ready, and release the OS poller.
+///
+/// Idempotent; call once from the main thread. Subsequent waits start a fresh reactor.
 pub fn shutdown() {
     proactor::shutdown();
     let sp = (&mut unsafe G_STATE) as *mut i32;
@@ -1746,10 +1511,6 @@ pub fn shutdown() {
             break;
         }
         if st == 0 && unsafe atomic::cas_i32(sp, 0, 4, false, 4, 0) {
-            // No reactor, but a wait may have recorded itself and not yet admitted itself (see `admit`):
-            // it would start a reactor after this shutdown and wait on it. State 4 turns it away as not
-            // ready. With no reactor every I/O wait record is in that window, so the records clear at once;
-            // the order is the stopping reactor's (the state store, then the record scan, both SeqCst).
             while runtime::tasks_waiting(runtime::WK_IO) != 0 {
                 sc_runtime::sc_rt_thread_yield();
             }
@@ -1762,28 +1523,21 @@ pub fn shutdown() {
         sc_runtime::sc_rt_thread_yield();
     }
     let r = unsafe G_REACTOR;
-    // The reactor re-reads the state after every wake.
     unsafe sc_io::sc_io_wake((*r).poller);
     if unsafe sc_runtime::sc_rt_thread_join((*r).thread) != 0 {
         panic("reactor: cannot join the poller thread at shutdown");
     }
     unsafe sc_io::sc_io_free((*r).poller);
     if io_stats_on() {
-        // Every counter but `records` (the running reactor's table, not a total), atomically: `io_stats`
-        // may read the totals meanwhile.
         let gp = ((&mut unsafe G_STATS) as *mut IoStats) as *mut u64;
         let rp = ((&mut unsafe (*r).st) as *mut IoStats) as *mut u64;
         for i in 0..sizeof(IoStats) / sizeof(u64) - 1 {
             let _ = unsafe atomic::add_u64(gp + i, rp[i], 0);
         }
     }
-    // The record leaves the static, then goes.
     let gone = unsafe G_REACTOR;
     unsafe G_REACTOR = null;
     free_reactor(gone);
     unsafe atomic::store_i32(sp, 0, 4);
-    // Clear the reactor's leaving mark once the state says no reactor runs (a closer that counts in from
-    // here on closes plainly). A compare-and-swap, as the builder's: a reactor started since may already
-    // have cleared it and have closers counted in.
     let _ = unsafe atomic::cas_i32(&mut G_USERS_LINE.count, -1, 0, false, 4, 4);
 }

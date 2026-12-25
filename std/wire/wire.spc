@@ -1,59 +1,47 @@
-// Reflection-derived structural serialization for JSON (RFC 8259) and a compact little-endian
-// binary wire format.
-//
-// Any struct, tuple, or enum derives `Encode` via `extend T as Encode {}` or `@derive(Encode)`.
-// Any struct, tuple, or unit enum derives `Decode` via `extend T as Decode {}` or `@derive(Decode)`
-// (payload enums implement `Decode` using `JsonReader` / `BinReader`). Fields and variants support
-// `@reflect(rename = "wire_name")`, `@reflect(skip)`, and `@reflect(default)`.
-//
-// `std::crypto::secret::Secret<T>`, raw pointers (`*const T`, `*mut T`), function pointers, and
-// unions never implement `Encode` or `Decode` and are rejected at compile time if derived directly
-// or transitively inside an aggregate.
-//
-// Import with `import std::wire;`.
-
+// Reflection-derived serialization for RFC 8259 JSON and a compact little-endian binary format.
+// Structs, tuples, and enums derive `Encode` via `@derive(Encode)` or `extend T as Encode {}`;
+// structs, tuples, and unit enums derive `Decode` (payload enums implement `Decode` manually).
+// Supports `@reflect(rename = "...")`, `@reflect(skip)`, and `@reflect(default)`. Compile-time
+// rejects `Secret<T>`, raw pointers, function pointers, and unions anywhere in the type graph.
 import std::mem::endian;
 import std::mem::ptr;
 
-/// Maximum container nesting depth accepted by readers before returning `DepthLimit`.
+/// Maximum container nesting depth accepted by [`JsonReader`] and [`BinReader`] before [`WireErrorKind::DepthLimit`].
 pub const MAX_DEPTH: u32 = 64;
 
-/// Maximum number of fields supported by derived struct `Decode` stack tracking.
 const MAX_STRUCT_FIELDS: usize = 256;
 
-/// Category of a `std::wire` decoding failure.
+/// Category of a JSON or binary wire decoding failure.
 @derive(Copy, Eq, Format)
 pub enum WireErrorKind {
-    UnexpectedEof,
-    InvalidSyntax,
-    UnexpectedToken,
-    InvalidNumber,
-    InvalidEscape,
-    InvalidUtf8,
-    MissingField,
-    UnknownVariant,
-    TrailingData,
-    TypeMismatch,
-    DepthLimit,
-    IntegerOverflow,
+    UnexpectedEof, /// input ended before completing the expected value
+    InvalidSyntax, /// malformed byte or control character in input
+    UnexpectedToken, /// delimiter or literal did not match expected grammar
+    InvalidNumber, /// malformed or out-of-range numeric literal
+    InvalidEscape, /// invalid backslash escape or unpaired `\u` surrogate
+    InvalidUtf8, /// binary string payload was not valid UTF-8
+    MissingField, /// required struct field was absent from JSON object
+    UnknownVariant, /// enum name or discriminant index did not match any variant
+    TrailingData, /// unread non-whitespace bytes remained after top-level value
+    TypeMismatch, /// wire token kind did not match target type
+    DepthLimit, /// nesting exceeded [`MAX_DEPTH`]
+    IntegerOverflow, /// decoded integer fell outside target integer type range
 }
 
-/// Decoding failure with the byte offset where it occurred.
+/// Wire decoding error carrying the failure category and 0-based byte offset.
 @derive(Copy, Eq, Format)
 pub struct WireError {
-    pub kind: WireErrorKind,
-    pub offset: usize,
+    pub kind: WireErrorKind, /// category of decoding failure
+    pub offset: usize, /// byte offset in the input where the error was detected
 }
 
 extend WireError {
-    /// Construct a `WireError` at byte offset `offset`.
+    /// Construct a [`WireError`] with `kind` at byte `offset`.
     pub const fn new(kind: WireErrorKind, offset: usize) WireError {
         return WireError { kind: kind, offset: offset };
     }
 }
 
-/// Compile-time check that `T` is eligible for derived wire encoding or decoding.
-/// Rejects raw pointers, function pointers, unions, and `Secret<T>`.
 const fn check_wire_safe<T>() {
     static_assert(Reflect::type_info::<T>().kind != TypeTag::Pointer, "raw pointers cannot be encoded or decoded via std::wire");
     static_assert(Reflect::type_info::<T>().kind != TypeTag::Function, "function pointers cannot be encoded or decoded via std::wire");
@@ -114,34 +102,34 @@ fn push_utf8_codepoint(out: &mut String, cp: u32) {
     }
 }
 
-/// Incremental UTF-8 JSON encoder writing into an owned `String`.
+/// Incremental UTF-8 JSON encoder appending into an owned `String`.
 pub struct JsonWriter {
-    pub buf: String,
+    pub buf: String, /// accumulated UTF-8 JSON output buffer
 }
 
 extend JsonWriter {
-    /// Create an empty `JsonWriter`.
+    /// Create an empty [`JsonWriter`].
     pub fn new() JsonWriter {
         return JsonWriter { buf: String::new() };
     }
 
-    /// Create a `JsonWriter` backed by an existing `String`.
+    /// Wrap an existing `String` buffer in a [`JsonWriter`].
     pub const fn from_string(buf: String) JsonWriter {
         return JsonWriter { buf: buf };
     }
 
-    /// Consume the writer and return the accumulated JSON text.
+    /// Consume `self` and return the accumulated JSON `String`.
     pub fn into_string(self: Self) String {
         let mut s = self;
         return replace(&mut s.buf, String::new());
     }
 
-    /// Write JSON `null`.
+    /// Write JSON literal `null`.
     pub fn write_null(self: &mut Self) {
         self.buf.push_str("null");
     }
 
-    /// Write JSON `true` or `false`.
+    /// Write JSON boolean literal `true` or `false`.
     pub fn write_bool(self: &mut Self, v: bool) {
         if v {
             self.buf.push_str("true");
@@ -150,17 +138,17 @@ extend JsonWriter {
         }
     }
 
-    /// Write a signed 64-bit integer.
+    /// Write signed 64-bit integer `v` as a JSON number.
     pub fn write_i64(self: &mut Self, v: i64) {
         self.buf.push_i64(v);
     }
 
-    /// Write an unsigned 64-bit integer.
+    /// Write unsigned 64-bit integer `v` as a JSON number.
     pub fn write_u64(self: &mut Self, v: u64) {
         self.buf.push_u64(v);
     }
 
-    /// Write a finite floating-point number, or `null` for NaN/Infinity per RFC 8259.
+    /// Write finite `v` as a JSON number, or `null` for NaN and ±Infinity per RFC 8259.
     pub fn write_f64(self: &mut Self, v: f64) {
         if v != v || v == 1.0 / 0.0 || v == -1.0 / 0.0 {
             self.write_null();
@@ -169,7 +157,7 @@ extend JsonWriter {
         self.buf.push_f64(v);
     }
 
-    /// Write a quoted and RFC 8259-escaped JSON string.
+    /// Write `s` as a quoted and RFC 8259-escaped JSON string.
     pub fn write_str(self: &mut Self, s: str) {
         self.buf.push_byte(b'"');
         let n = s.len();
@@ -197,19 +185,19 @@ extend JsonWriter {
         self.buf.push_byte(b'"');
     }
 
-    /// Write a raw structural JSON byte (`{`, `}`, `[`, `]`, `,`, `:`).
+    /// Write a single structural JSON byte (`{`, `}`, `[`, `]`, `,`, `:`).
     pub fn write_byte(self: &mut Self, b: u8) {
         self.buf.push_byte(b);
     }
 
-    /// Write a quoted object key followed by `:`.
+    /// Write `k` as a quoted JSON object key followed by `:`.
     pub fn write_key(self: &mut Self, k: str) {
         self.write_str(k);
         self.buf.push_byte(b':');
     }
 }
 
-/// Zero-copy streaming JSON parser over a borrowed UTF-8 `str`.
+/// Zero-copy streaming RFC 8259 JSON parser over a borrowed UTF-8 `str`.
 pub struct JsonReader<'a> {
     src: str<'a>,
     pos: usize,
@@ -217,17 +205,17 @@ pub struct JsonReader<'a> {
 }
 
 extend<'a> JsonReader<'a> {
-    /// Construct a `JsonReader` at byte 0 of `src`.
+    /// Construct a [`JsonReader`] positioned at byte `0` of `src`.
     pub const fn new(src: str<'a>) JsonReader<'a> {
         return JsonReader { src: src, pos: 0, depth: 0 };
     }
 
-    /// Current byte offset in the input.
+    /// Return the current byte offset into the input slice.
     pub const fn offset(self: &Self) usize {
         return self.pos;
     }
 
-    /// Advance past ASCII JSON whitespace.
+    /// Advance past any ASCII JSON whitespace (`' '`, `'\t'`, `'\n'`, `'\r'`).
     pub const fn skip_ws(self: &mut Self) {
         let n = self.src.len();
         while self.pos < n && is_json_ws(self.src.byte_at(self.pos)) {
@@ -235,7 +223,7 @@ extend<'a> JsonReader<'a> {
         }
     }
 
-    /// Peek at the next non-whitespace byte, or `None` at EOF.
+    /// Skip whitespace and return the next byte without consuming it, or `None` at EOF.
     pub const fn peek(self: &mut Self) Option<u8> {
         self.skip_ws();
         if self.pos >= self.src.len() {
@@ -244,7 +232,9 @@ extend<'a> JsonReader<'a> {
         return Some(self.src.byte_at(self.pos));
     }
 
-    /// Expect and consume exact byte `want` after skipping whitespace.
+    /// Skip whitespace and consume exact byte `want`.
+    ///
+    /// Errors: returns [`WireErrorKind::UnexpectedEof`] or [`WireErrorKind::UnexpectedToken`].
     pub const fn expect_byte(self: &mut Self, want: u8) Result<Unit, WireError> {
         self.skip_ws();
         if self.pos >= self.src.len() {
@@ -257,7 +247,9 @@ extend<'a> JsonReader<'a> {
         return Ok(Unit {});
     }
 
-    /// Verify only whitespace remains before EOF.
+    /// Verify that only whitespace remains before the end of input.
+    ///
+    /// Errors: returns [`WireErrorKind::TrailingData`] if non-whitespace bytes remain.
     pub const fn expect_eof(self: &mut Self) Result<Unit, WireError> {
         self.skip_ws();
         if self.pos != self.src.len() {
@@ -296,7 +288,7 @@ extend<'a> JsonReader<'a> {
         return Ok(Unit {});
     }
 
-    /// Consume `null` if present and return `true`, otherwise leave position unchanged.
+    /// Consume JSON `null` if next after whitespace and return `true`; otherwise leave position unchanged.
     pub const fn try_read_null(self: &mut Self) bool {
         self.skip_ws();
         if self.pos + 4 <= self.src.len() && self.src.slice(self.pos, self.pos + 4) == "null" {
@@ -306,7 +298,9 @@ extend<'a> JsonReader<'a> {
         return false;
     }
 
-    /// Read a JSON boolean (`true` or `false`).
+    /// Parse a JSON boolean (`true` or `false`).
+    ///
+    /// Errors: returns [`WireErrorKind::UnexpectedEof`], [`WireErrorKind::UnexpectedToken`], or [`WireErrorKind::TypeMismatch`].
     pub const fn read_bool(self: &mut Self) Result<bool, WireError> {
         self.skip_ws();
         if self.pos >= self.src.len() {
@@ -374,7 +368,9 @@ extend<'a> JsonReader<'a> {
         return Ok((start, self.pos));
     }
 
-    /// Read a signed 64-bit JSON integer.
+    /// Parse a signed 64-bit JSON integer.
+    ///
+    /// Errors: returns [`WireErrorKind::UnexpectedEof`] or [`WireErrorKind::InvalidNumber`].
     pub const fn read_i64(self: &mut Self) Result<i64, WireError> {
         let (s, e) = self.scan_number_slice()?;
         let tok = self.src.slice(s, e);
@@ -384,7 +380,9 @@ extend<'a> JsonReader<'a> {
         };
     }
 
-    /// Read an unsigned 64-bit JSON integer.
+    /// Parse an unsigned 64-bit JSON integer.
+    ///
+    /// Errors: returns [`WireErrorKind::UnexpectedEof`] or [`WireErrorKind::InvalidNumber`].
     pub const fn read_u64(self: &mut Self) Result<u64, WireError> {
         let (s, e) = self.scan_number_slice()?;
         let tok = self.src.slice(s, e);
@@ -394,7 +392,9 @@ extend<'a> JsonReader<'a> {
         };
     }
 
-    /// Read a 64-bit JSON floating-point number.
+    /// Parse a 64-bit JSON floating-point number.
+    ///
+    /// Errors: returns [`WireErrorKind::UnexpectedEof`] or [`WireErrorKind::InvalidNumber`].
     pub fn read_f64(self: &mut Self) Result<f64, WireError> {
         let (s, e) = self.scan_number_slice()?;
         let tok = self.src.slice(s, e);
@@ -404,7 +404,9 @@ extend<'a> JsonReader<'a> {
         };
     }
 
-    /// Read a 32-bit JSON floating-point number.
+    /// Parse a 32-bit JSON floating-point number.
+    ///
+    /// Errors: returns [`WireErrorKind::UnexpectedEof`] or [`WireErrorKind::InvalidNumber`].
     pub fn read_f32(self: &mut Self) Result<f32, WireError> {
         let (s, e) = self.scan_number_slice()?;
         let tok = self.src.slice(s, e);
@@ -431,7 +433,9 @@ extend<'a> JsonReader<'a> {
         return Ok(val);
     }
 
-    /// Read and unescape a JSON string.
+    /// Parse and unescape a JSON string (including `\uHHHH` surrogate pairs).
+    ///
+    /// Errors: returns [`WireError`] on EOF, type mismatch, unescaped control bytes, or invalid escapes.
     pub fn read_string(self: &mut Self) Result<String, WireError> {
         self.skip_ws();
         let n = self.src.len();
@@ -499,7 +503,9 @@ extend<'a> JsonReader<'a> {
         return Err(WireError::new(WireErrorKind::UnexpectedEof, self.pos));
     }
 
-    /// Skip any well-formed JSON value, enforcing `MAX_DEPTH`.
+    /// Discard one well-formed JSON value while enforcing [`MAX_DEPTH`].
+    ///
+    /// Errors: returns [`WireError`] on syntax errors, unexpected EOF, or nesting past [`MAX_DEPTH`].
     pub fn skip_value(self: &mut Self) Result<Unit, WireError> {
         let b = switch self.peek() {
             Some(c) => c,
@@ -592,32 +598,32 @@ extend<'a> JsonReader<'a> {
 
 /// Compact little-endian binary wire encoder writing into an owned `Vector<u8>`.
 pub struct BinWriter {
-    pub buf: Vector<u8>,
+    pub buf: Vector<u8>, /// accumulated encoded byte buffer
 }
 
 extend BinWriter {
-    /// Create an empty `BinWriter`.
+    /// Create an empty [`BinWriter`].
     pub fn new() BinWriter {
         return BinWriter { buf: Vector::<u8>::new() };
     }
 
-    /// Create a `BinWriter` backed by an existing byte vector.
+    /// Wrap an existing `Vector<u8>` buffer in a [`BinWriter`].
     pub const fn from_vec(buf: Vector<u8>) BinWriter {
         return BinWriter { buf: buf };
     }
 
-    /// Consume the writer and return the encoded bytes.
+    /// Consume `self` and return the accumulated encoded bytes.
     pub fn into_bytes(self: Self) Vector<u8> {
         let mut s = self;
         return replace(&mut s.buf, Vector::<u8>::new());
     }
 
-    /// Append a single byte.
+    /// Append one unsigned byte `v`.
     pub fn write_u8(self: &mut Self, v: u8) {
         self.buf.push(v);
     }
 
-    /// Append a boolean (`0` or `1`).
+    /// Append boolean `v` encoded as `1u8` (`true`) or `0u8` (`false`).
     pub fn write_bool(self: &mut Self, v: bool) {
         self.buf.push(
             if v {
@@ -628,52 +634,52 @@ extend BinWriter {
         );
     }
 
-    /// Append a little-endian `u16`.
+    /// Append `v` in little-endian byte order.
     pub fn write_u16(self: &mut Self, v: u16) {
         endian::append_le(&mut self.buf, v);
     }
 
-    /// Append a little-endian `u32`.
+    /// Append `v` in little-endian byte order.
     pub fn write_u32(self: &mut Self, v: u32) {
         endian::append_le(&mut self.buf, v);
     }
 
-    /// Append a little-endian `u64`.
+    /// Append `v` in little-endian byte order.
     pub fn write_u64(self: &mut Self, v: u64) {
         endian::append_le(&mut self.buf, v);
     }
 
-    /// Append a little-endian `i8`.
+    /// Append signed byte `v`.
     pub fn write_i8(self: &mut Self, v: i8) {
         self.buf.push(v as u8);
     }
 
-    /// Append a little-endian `i16`.
+    /// Append `v` in little-endian byte order.
     pub fn write_i16(self: &mut Self, v: i16) {
         endian::append_le(&mut self.buf, v);
     }
 
-    /// Append a little-endian `i32`.
+    /// Append `v` in little-endian byte order.
     pub fn write_i32(self: &mut Self, v: i32) {
         endian::append_le(&mut self.buf, v);
     }
 
-    /// Append a little-endian `i64`.
+    /// Append `v` in little-endian byte order.
     pub fn write_i64(self: &mut Self, v: i64) {
         endian::append_le(&mut self.buf, v);
     }
 
-    /// Append a little-endian `f32`.
+    /// Append IEEE-754 `f32` `v` in little-endian byte order.
     pub fn write_f32(self: &mut Self, v: f32) {
         endian::append_le(&mut self.buf, v);
     }
 
-    /// Append a little-endian `f64`.
+    /// Append IEEE-754 `f64` `v` in little-endian byte order.
     pub fn write_f64(self: &mut Self, v: f64) {
         endian::append_le(&mut self.buf, v);
     }
 
-    /// Append a `u64` byte-length prefix followed by raw bytes.
+    /// Append a little-endian `u64` byte length followed by the raw UTF-8 bytes of `s`.
     pub fn write_str(self: &mut Self, s: str) {
         self.write_u64(s.len() as u64);
         if s.len() > 0 {
@@ -690,22 +696,24 @@ pub struct BinReader<'a> {
 }
 
 extend<'a> BinReader<'a> {
-    /// Construct a `BinReader` at byte 0 of `data`.
+    /// Construct a [`BinReader`] positioned at byte `0` of `data`.
     pub const fn new(data: Slice<'a, u8>) BinReader<'a> {
         return BinReader { data: data, pos: 0, depth: 0 };
     }
 
-    /// Current byte offset.
+    /// Return the current byte offset into `data`.
     pub const fn offset(self: &Self) usize {
         return self.pos;
     }
 
-    /// Remaining unread bytes.
+    /// Return the number of unread bytes remaining.
     pub const fn remaining(self: &Self) usize {
         return self.data.len() - self.pos;
     }
 
     /// Verify all input bytes were consumed.
+    ///
+    /// Errors: returns [`WireErrorKind::TrailingData`] if unread bytes remain.
     pub const fn expect_eof(self: &Self) Result<Unit, WireError> {
         if self.pos != self.data.len() {
             return Err(WireError::new(WireErrorKind::TrailingData, self.pos));
@@ -727,7 +735,9 @@ extend<'a> BinReader<'a> {
         }
     }
 
-    /// Read a single byte.
+    /// Read one unsigned byte.
+    ///
+    /// Errors: returns [`WireErrorKind::UnexpectedEof`] at end of input.
     pub const fn read_u8(self: &mut Self) Result<u8, WireError> {
         if self.pos >= self.data.len() {
             return Err(WireError::new(WireErrorKind::UnexpectedEof, self.pos));
@@ -737,7 +747,9 @@ extend<'a> BinReader<'a> {
         return Ok(v);
     }
 
-    /// Read a boolean (`0` or `1`).
+    /// Read a boolean byte (`0` -> `false`, `1` -> `true`).
+    ///
+    /// Errors: returns [`WireErrorKind::UnexpectedEof`] or [`WireErrorKind::InvalidSyntax`] for bytes `> 1`.
     pub const fn read_bool(self: &mut Self) Result<bool, WireError> {
         let start = self.pos;
         let b = self.read_u8()?;
@@ -750,7 +762,7 @@ extend<'a> BinReader<'a> {
         return Err(WireError::new(WireErrorKind::InvalidSyntax, start));
     }
 
-    /// Read a little-endian `u16`.
+    /// Read a little-endian `u16` (`UnexpectedEof` if fewer than 2 bytes remain).
     pub const fn read_u16(self: &mut Self) Result<u16, WireError> {
         let v = switch endian::try_read_le::<u16>(self.data, self.pos) {
             Some(x) => x,
@@ -762,7 +774,7 @@ extend<'a> BinReader<'a> {
         return Ok(v);
     }
 
-    /// Read a little-endian `u32`.
+    /// Read a little-endian `u32` (`UnexpectedEof` if fewer than 4 bytes remain).
     pub const fn read_u32(self: &mut Self) Result<u32, WireError> {
         let v = switch endian::try_read_le::<u32>(self.data, self.pos) {
             Some(x) => x,
@@ -774,7 +786,7 @@ extend<'a> BinReader<'a> {
         return Ok(v);
     }
 
-    /// Read a little-endian `u64`.
+    /// Read a little-endian `u64` (`UnexpectedEof` if fewer than 8 bytes remain).
     pub const fn read_u64(self: &mut Self) Result<u64, WireError> {
         let v = switch endian::try_read_le::<u64>(self.data, self.pos) {
             Some(x) => x,
@@ -786,13 +798,13 @@ extend<'a> BinReader<'a> {
         return Ok(v);
     }
 
-    /// Read a little-endian `i8`.
+    /// Read a signed byte (`UnexpectedEof` if no bytes remain).
     pub const fn read_i8(self: &mut Self) Result<i8, WireError> {
         let v = self.read_u8()?;
         return Ok(v as i8);
     }
 
-    /// Read a little-endian `i16`.
+    /// Read a little-endian `i16` (`UnexpectedEof` if fewer than 2 bytes remain).
     pub const fn read_i16(self: &mut Self) Result<i16, WireError> {
         let v = switch endian::try_read_le::<i16>(self.data, self.pos) {
             Some(x) => x,
@@ -804,7 +816,7 @@ extend<'a> BinReader<'a> {
         return Ok(v);
     }
 
-    /// Read a little-endian `i32`.
+    /// Read a little-endian `i32` (`UnexpectedEof` if fewer than 4 bytes remain).
     pub const fn read_i32(self: &mut Self) Result<i32, WireError> {
         let v = switch endian::try_read_le::<i32>(self.data, self.pos) {
             Some(x) => x,
@@ -816,7 +828,7 @@ extend<'a> BinReader<'a> {
         return Ok(v);
     }
 
-    /// Read a little-endian `i64`.
+    /// Read a little-endian `i64` (`UnexpectedEof` if fewer than 8 bytes remain).
     pub const fn read_i64(self: &mut Self) Result<i64, WireError> {
         let v = switch endian::try_read_le::<i64>(self.data, self.pos) {
             Some(x) => x,
@@ -828,7 +840,7 @@ extend<'a> BinReader<'a> {
         return Ok(v);
     }
 
-    /// Read a little-endian `f32`.
+    /// Read a little-endian `f32` (`UnexpectedEof` if fewer than 4 bytes remain).
     pub const fn read_f32(self: &mut Self) Result<f32, WireError> {
         let v = switch endian::try_read_le::<f32>(self.data, self.pos) {
             Some(x) => x,
@@ -840,7 +852,7 @@ extend<'a> BinReader<'a> {
         return Ok(v);
     }
 
-    /// Read a little-endian `f64`.
+    /// Read a little-endian `f64` (`UnexpectedEof` if fewer than 8 bytes remain).
     pub const fn read_f64(self: &mut Self) Result<f64, WireError> {
         let v = switch endian::try_read_le::<f64>(self.data, self.pos) {
             Some(x) => x,
@@ -852,7 +864,9 @@ extend<'a> BinReader<'a> {
         return Ok(v);
     }
 
-    /// Read a length-prefixed UTF-8 string, rejecting truncated payloads and invalid UTF-8.
+    /// Read a `u64`-length-prefixed UTF-8 string.
+    ///
+    /// Errors: returns [`WireErrorKind::UnexpectedEof`] on truncation or [`WireErrorKind::InvalidUtf8`] on invalid bytes.
     pub fn read_string(self: &mut Self) Result<String, WireError> {
         let start = self.pos;
         let len_u64 = self.read_u64()?;
@@ -870,38 +884,38 @@ extend<'a> BinReader<'a> {
     }
 }
 
-/// Structural wire and JSON serialization.
+/// Structural serializer for JSON and compact little-endian binary wire formats.
 ///
-/// Default method bodies derive serialization for any struct, tuple, or enum through compile-time
-/// reflection (`extend T as Encode {}` or `@derive(Encode)`). `Secret<T>`, raw pointers, function
-/// pointers, and unions are rejected at compile time.
+/// Note: default methods derive encoding for structs, tuples, and enums via compile-time
+/// reflection (`@derive(Encode)` or `extend T as Encode {}`), rejecting `Secret<T>`, pointers,
+/// and unions at compile time.
 pub interface Encode {
+    /// Encode `self` as JSON into `w`.
     fn encode_json(self: &Self, w: &mut JsonWriter) {
         reflect_encode_json(self, w);
     }
 
+    /// Encode `self` in little-endian binary format into `w`.
     fn encode_bin(self: &Self, w: &mut BinWriter) {
         reflect_encode_bin(self, w);
     }
 }
 
-/// Structural wire and JSON deserialization.
+/// Structural deserializer for JSON and compact little-endian binary wire formats.
 ///
-/// Default method bodies derive deserialization for any struct, tuple, or unit enum through
-/// compile-time reflection (`extend T as Decode {}` or `@derive(Decode)`). Payload enums implement
-/// `Decode` using `JsonReader` and `BinReader`. `Secret<T>`, raw pointers, function pointers, and
-/// unions are rejected at compile time.
+/// Note: default methods derive decoding for structs (up to 256 fields), tuples, and unit enums
+/// (`@derive(Decode)` or `extend T as Decode {}`); payload enums implement `Decode` manually.
 pub interface Decode {
+    /// Decode `Self` from JSON reader `r`.
     fn decode_json<'a>(r: &mut JsonReader<'a>) Result<Self, WireError> {
         return reflect_decode_json::<Self>(r);
     }
 
+    /// Decode `Self` from binary reader `r`.
     fn decode_bin<'a>(r: &mut BinReader<'a>) Result<Self, WireError> {
         return reflect_decode_bin::<Self>(r);
     }
 }
-
-// ---- Reflection helpers ----
 
 fn encode_json_field<V: Encode>(v: &V, w: &mut JsonWriter) {
     v.encode_json(w);
@@ -970,7 +984,7 @@ fn drop_prefix_fields<T>(u: &mut Uninit<T>, count: usize) {
     }
 }
 
-/// Reflection-driven JSON encoder for structs, tuples, and enums.
+/// Encode any reflectable struct, tuple, or enum `v` into `w` as JSON.
 pub fn reflect_encode_json<T>(v: &T, w: &mut JsonWriter) {
     check_wire_safe::<T>();
     let ti = Reflect::type_info::<T>();
@@ -1039,7 +1053,7 @@ pub fn reflect_encode_json<T>(v: &T, w: &mut JsonWriter) {
     w.write_byte(b'}');
 }
 
-/// Reflection-driven binary encoder for structs, tuples, and enums.
+/// Encode any reflectable struct, tuple, or enum `v` into `w` in binary wire format.
 pub fn reflect_encode_bin<T>(v: &T, w: &mut BinWriter) {
     check_wire_safe::<T>();
     let ti = Reflect::type_info::<T>();
@@ -1075,7 +1089,9 @@ fn write_unit_enum_tag<T>(u: &mut Uninit<T>, tag: i32) {
     }
 }
 
-/// Reflection-driven JSON decoder for structs, tuples, and unit enums.
+/// Decode any reflectable struct (up to 256 fields), tuple, or unit enum from JSON reader `r`.
+///
+/// Errors: returns [`WireError`] and drops all partially initialized fields on failure.
 pub fn reflect_decode_json<'a, T>(r: &mut JsonReader<'a>) Result<T, WireError> {
     check_wire_safe::<T>();
     let ti = Reflect::type_info::<T>();
@@ -1237,7 +1253,9 @@ pub fn reflect_decode_json<'a, T>(r: &mut JsonReader<'a>) Result<T, WireError> {
     return Ok(unsafe out.value);
 }
 
-/// Reflection-driven binary decoder for structs, tuples, and unit enums.
+/// Decode any reflectable struct (up to 256 fields), tuple, or unit enum from binary reader `r`.
+///
+/// Errors: returns [`WireError`] and drops all partially initialized fields on failure.
 pub fn reflect_decode_bin<'a, T>(r: &mut BinReader<'a>) Result<T, WireError> {
     check_wire_safe::<T>();
     let ti = Reflect::type_info::<T>();
@@ -1284,8 +1302,6 @@ pub fn reflect_decode_bin<'a, T>(r: &mut BinReader<'a>) Result<T, WireError> {
     r.leave();
     return Ok(unsafe out.value);
 }
-
-// ---- Primitive & standard container conformances ----
 
 extend bool as Encode {
     fn encode_json(self: &Self, w: &mut JsonWriter) {
@@ -1983,9 +1999,21 @@ extend<T: Decode, const N: usize> Array<T, N> as Decode {
     }
 }
 
-// ---- Top-level convenience entrypoints ----
-
-/// Serialize `v` to a compact UTF-8 JSON `String`.
+/// Serialize `v` into a compact UTF-8 JSON `String`.
+///
+/// ```superc
+/// # import std::wire as *;
+/// # @derive(Eq, Encode, Decode)
+/// # struct Point { x: i32, y: i32 }
+/// # fn main() i32 {
+/// let p = Point { x: 3, y: -4 };
+/// let json = to_json(&p);
+/// assert(json.as_str() == "{\"x\":3,\"y\":-4}");
+/// let back = from_json::<Point>(json.as_str()).unwrap();
+/// assert(back == p);
+/// # return 0;
+/// # }
+/// ```
 pub fn to_json<T: Encode>(v: &T) String {
     let mut w = JsonWriter::new();
     v.encode_json(&mut w);
@@ -1999,7 +2027,9 @@ pub fn encode_json_into<T: Encode>(v: &T, out: &mut String) {
     *out = w.into_string();
 }
 
-/// Deserialize a `T` from a JSON `str`, rejecting trailing non-whitespace tokens.
+/// Deserialize a `T` from JSON `s`, rejecting trailing non-whitespace tokens.
+///
+/// Errors: returns [`WireError`] with the failure category and byte offset.
 pub fn from_json<T: Decode>(s: str) Result<T, WireError> {
     let mut r = JsonReader::new(s);
     let val = T::decode_json(&mut r)?;
@@ -2007,7 +2037,20 @@ pub fn from_json<T: Decode>(s: str) Result<T, WireError> {
     return Ok(val);
 }
 
-/// Serialize `v` to the compact little-endian binary wire format.
+/// Serialize `v` into the compact little-endian binary wire format.
+///
+/// ```superc
+/// # import std::wire as *;
+/// # @derive(Eq, Encode, Decode)
+/// # struct Pair { a: u16, b: bool }
+/// # fn main() i32 {
+/// let v = Pair { a: 513, b: true };
+/// let bytes = to_bytes(&v);
+/// let back = from_bytes::<Pair>(&bytes).unwrap();
+/// assert(back == v);
+/// # return 0;
+/// # }
+/// ```
 pub fn to_bytes<T: Encode>(v: &T) Vector<u8> {
     let mut w = BinWriter::new();
     v.encode_bin(&mut w);
@@ -2021,7 +2064,9 @@ pub fn encode_bytes_into<T: Encode>(v: &T, out: &mut Vector<u8>) {
     *out = w.into_bytes();
 }
 
-/// Deserialize a `T` from binary wire bytes, rejecting trailing unread bytes.
+/// Deserialize a `T` from binary wire bytes `data`, rejecting trailing unread bytes.
+///
+/// Errors: returns [`WireError`] with the failure category and byte offset.
 pub fn from_bytes<T: Decode>(data: []u8) Result<T, WireError> {
     let mut r = BinReader::new(data);
     let val = T::decode_bin(&mut r)?;

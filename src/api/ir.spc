@@ -1,8 +1,6 @@
-// Read views of a checked session's lowered forms. HIR: the analyzed syntax after the sugar lowering, each node
-// with what it resolves to and its type. Core IR: one function lowered, borrow-checked and drop-elaborated as
-// the borrow check keeps it, with its locals, blocks, calls, moves, borrows and drops. A view is owned data
-// copied out of the analysis: it holds no borrow of the session and no compiler pointer. Both schemas are
-// provisional: they follow the compiler version.
+// Public HIR and Core IR inspection views for checked Compiler API sessions (`api::ir`).
+// Exposes resolved/typed HIR nodes over a byte range (`hir_nodes`) and lowered, borrow-checked,
+// drop-elaborated Core IR summaries (`core_function`) for individual functions.
 import api::errors as *;
 import api::session as ses;
 import api::syntax as syn;
@@ -14,9 +12,7 @@ import ir::core as ir;
 import ir::print as irp;
 import typechecker::render as rnd;
 
-/// One node of the analyzed form of a file: its kind, its range, whether the compiler made it after parsing
-/// (the sugar lowering of `launch`, `select` and `parallel for`, or a checker rewrite such as formatting
-/// sugar), the declaration it resolves to, and its type as the compiler spells it (empty: none).
+/// Resolved and typed HIR node within a module, flagging compiler-synthesized (`lowered`) nodes.
 pub struct HirNode {
     pub kind: syn::SyntaxKind,
     pub range: syn::TextRange,
@@ -25,7 +21,6 @@ pub struct HirNode {
     pub ty: String,
 }
 
-// Whether node `i` of `a` was appended after parsing: by the sugar lowering, or by a checker rewrite.
 const fn synthesized(a: &Ast, i: NodeId) bool {
     if Ast::in_body(i) {
         return a.hir_body != 0 && (i & NODE_BODY_MASK) >= a.hir_body;
@@ -33,8 +28,8 @@ const fn synthesized(a: &Ast, i: NodeId) bool {
     return a.hir_base != 0 && i >= a.hir_base;
 }
 
-/// The analyzed nodes of `file` whose ranges lie in `[start, end)`, in text order (a node before the nodes
-/// inside it).
+/// Return all HIR nodes in `file` contained within `[start, end)`, ordered by span start then outer-first.
+/// Errors: `NotChecked` if `s` is unchecked, or `InvalidArgument` if `file` is not in the session.
 pub fn hir_nodes(s: &ses::Session, file: str, start: u32, end: u32) Result<Vector<HirNode>, ApiError> {
     if !s.checked() {
         return Err(ApiError::new(Code::NotChecked, "the session holds no analysis of its current inputs"));
@@ -57,7 +52,6 @@ pub fn hir_nodes(s: &ses::Session, file: str, start: u32, end: u32) Result<Vecto
             ids.push(i);
         }
     }
-    // Text order, an outer node first; of two nodes with one range, the later-made one (the parent).
     ids.sort_by(
         |x: &NodeId, y: &NodeId| {
             let sx = a.at_const(*x).span;
@@ -97,7 +91,7 @@ pub fn hir_nodes(s: &ses::Session, file: str, start: u32, end: u32) Result<Vecto
     return Ok(out);
 }
 
-/// What ends a Core IR block.
+/// Control-flow terminator kind of a Core IR basic block.
 @derive(Eq, Format)
 pub enum Terminator {
     Goto,
@@ -109,36 +103,36 @@ pub enum Terminator {
     Unreachable,
 }
 
-/// A local of a Core IR body: its name (empty for a temporary), its type, and whether it is a parameter.
+/// Local slot of a Core IR body (`name` is empty for compiler temporaries).
 pub struct Local {
     pub name: String,
     pub ty: String,
     pub param: bool,
 }
 
-/// A block: its statements' count, what ends it, and the successors it names.
+/// Summary of one Core IR basic block and its deduplicated successor block indices.
 pub struct Block {
     pub statements: u32,
     pub terminator: Terminator,
     pub successors: Vector<u32>,
 }
 
-/// A call: the declaration it calls (None for a call through a function value) and its range.
+/// Direct or indirect call site extracted from a Core IR block terminator.
 pub struct Call {
     pub callee: Option<sem::SymbolKey>,
     pub range: syn::TextRange,
 }
 
-/// A move, a borrow or a drop of a local's place, at a range of the source.
+/// Move, borrow (`mutable` indicates `&mut`), or drop event on a Core IR `local`.
 pub struct PlaceEvent {
     pub local: u32,
     pub range: syn::TextRange,
-    pub mutable: bool, // a borrow: `&mut`
+    pub mutable: bool,
 }
 
-/// One function's Core IR: lowered, borrow-checked and drop-elaborated, as the borrow check keeps it.
+/// Lowered, borrow-checked, and drop-elaborated Core IR view of a single function body.
 pub struct CoreFunction {
-    pub text: String, // the compiler's own printed form of the body
+    pub text: String,
     pub generic: bool,
     pub locals: Vector<Local>,
     pub blocks: Vector<Block>,
@@ -148,9 +142,8 @@ pub struct CoreFunction {
     pub drops: Vector<PlaceEvent>,
 }
 
-/// The Core IR of the function or method named at `off` of `file` (its declaration or a use). Lowers it
-/// again as its module's borrow check does; parses its module's bodies back when they were released.
-/// `InvalidArgument` when no function is named there or it has no body.
+/// Lower the function referenced or defined at byte offset `off` in `file` into a `CoreFunction` view.
+/// Errors: `NotChecked` if `s` is unchecked, or `InvalidArgument` if no lowerable function is at `off`.
 pub fn core_function(s: &mut ses::Session, file: str, off: u32) Result<CoreFunction, ApiError> {
     if !s.checked() {
         return Err(ApiError::new(Code::NotChecked, "the session holds no analysis of its current inputs"));
@@ -172,8 +165,6 @@ pub fn core_function(s: &mut ses::Session, file: str, off: u32) Result<CoreFunct
     return Ok(materialize(s, &body));
 }
 
-// Record operand `op` of body `b` in `out` when it is a user move (`CoreBody.user_moves`): a value the
-// source consumes, not a copy the lowering made.
 fn user_move(b: &ir::CoreBody, op: u32, start: u32, end: u32, out: &mut Vector<PlaceEvent>) {
     let w = (op / 64) as usize;
     if w >= b.user_moves.len() || (b.user_moves[w] >> (op % 64) as u64 & 1) == 0 {
@@ -185,7 +176,6 @@ fn user_move(b: &ir::CoreBody, op: u32, start: u32, end: u32, out: &mut Vector<P
     }
 }
 
-// The owned view of body `b`.
 fn materialize(s: &ses::Session, b: &ir::CoreBody) CoreFunction {
     let p = s.package();
     let a = p.modules[b.module as usize].ast.get_ref();

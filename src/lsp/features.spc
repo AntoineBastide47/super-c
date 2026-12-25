@@ -1,7 +1,7 @@
-// Positional LSP queries over a built package: hover (rendered type + declaration signature),
-// go-to-definition, and find-references/rename spans. All package-scoped: the server maps modules to
-// URIs and byte spans to LSP ranges. Queries read the semantic tables the typechecker left on each
-// module's Ast (`types`, `resolutions`); nothing here mutates the package.
+// Package-scoped positional LSP queries: hover, go-to-definition, references, rename, completion,
+// document/workspace symbols, call hierarchy, and inlay hints.
+// Reads semantic tables (`types`, `resolutions`) left on module ASTs without mutating the package;
+// callers map module indices to URIs and byte offsets to LSP ranges.
 import lexer::token as tok;
 import lexer::lexer as lex;
 import lexer::token_type as ltt;
@@ -16,7 +16,6 @@ import ast::parser as par;
 import lsp::text as ltext;
 import doc::extract as docex;
 
-/// A definition/reference site: a byte span in `module`'s source.
 pub(package) struct Loc {
     pub(package) module: u32,
     pub(package) start: u32,
@@ -27,8 +26,6 @@ const fn mod_ast(p: &loader::Package, m: usize) &Ast {
     return p.modules.at(m).ast.get_ref();
 }
 
-/// The innermost node whose span contains `off` (ties prefer the later, more specific node). Linear over
-/// the node pool: microseconds at compiler scale.
 pub(package) fn node_at(a: &Ast, off: u32) NodeId {
     let mut best: NodeId = NODE_NONE;
     let mut blen: u32 = 0xFFFFFFFF;
@@ -44,7 +41,6 @@ pub(package) fn node_at(a: &Ast, off: u32) NodeId {
     return best;
 }
 
-// node_at with the editor convention that a cursor sitting just past a word still means that word.
 fn node_at_or_before(a: &Ast, off: u32) NodeId {
     let id = node_at(a, off);
     if id == NODE_NONE && off > 0 {
@@ -53,8 +49,6 @@ fn node_at_or_before(a: &Ast, off: u32) NodeId {
     return id;
 }
 
-/// The declaration's NAME node (whose span is the go-to/rename target); NODE_NONE when the kind has no
-/// distinct name node (callers fall back to the decl span).
 pub(package) const fn decl_name(a: &Ast, id: NodeId) NodeId {
     let n = a.at_const(id);
     if n.kind == NodeKind::NODE_FUNCTION {
@@ -93,8 +87,6 @@ pub(package) const fn decl_name(a: &Ast, id: NodeId) NodeId {
     return NODE_NONE;
 }
 
-// The name node of pattern binding `i` and `i` itself (a cursor lands on either), else NODE_NONE: a
-// pattern name that resolves is a variant or constant pattern, no binding.
 fn binding_name(a: &Ast, i: NodeId) NodeId {
     let n = a.at_const(i);
     if n.kind != NodeKind::NODE_PATTERN_NAME || a.resolution_def(i).node != NODE_NONE {
@@ -103,8 +95,6 @@ fn binding_name(a: &Ast, i: NodeId) NodeId {
     return n.as_data.pattern.name;
 }
 
-// The smallest node containing `off` that carries a resolution (a name node's resolution sometimes
-// lives on its enclosing member/path node, so innermost-alone is not enough).
 fn resolved_at(p: &loader::Package, a: &Ast, off: u32) DefId {
     let mut best = DefId { module: 0, node: NODE_NONE };
     let mut blen: u32 = 0xFFFFFFFF;
@@ -123,21 +113,15 @@ fn resolved_at(p: &loader::Package, a: &Ast, off: u32) DefId {
     return best;
 }
 
-/// The resolved definition under `off` in module `mi`; DefId{0, NODE_NONE} when nothing resolves. A
-/// cursor ON a declaration's own name resolves to that declaration (so rename/references work from the
-/// definition site too).
 pub(package) fn def_at(p: &loader::Package, mi: usize, off: u32) DefId {
     let a = mod_ast(p, mi);
     let mut d = resolved_at(p, a, off);
     if d.node == NODE_NONE && off > 0 {
-        // Cursor right past the word.
         d = resolved_at(p, a, off - 1);
     }
     if d.node != NODE_NONE {
         return d;
     }
-    // Maybe the cursor is on a decl's own name: find the decl this name node belongs to. A decl as wide as
-    // its name (a variant without payload) is itself the smallest node there.
     let id = node_at_or_before(a, off);
     let nm = if id == NODE_NONE {
         NODE_NONE
@@ -162,9 +146,6 @@ pub(package) fn def_at(p: &loader::Package, mi: usize, off: u32) DefId {
     return DefId { module: 0, node: NODE_NONE };
 }
 
-/// def_at, where an operator (`+`, a unary `-`, the brackets of `v[i]`) names the method the checker
-/// chose for it. The operator node is the innermost node only off its operands. Rename and references
-// keep def_at: an operator site does not spell the method's name.
 pub(package) fn target_at(p: &loader::Package, mi: usize, off: u32) DefId {
     let a = mod_ast(p, mi);
     let id = node_at(a, off);
@@ -179,8 +160,6 @@ pub(package) fn target_at(p: &loader::Package, mi: usize, off: u32) DefId {
     return def_at(p, mi, off);
 }
 
-/// Trimmed source slice of a declaration's head: a function up to its body, a type up to its name, a
-/// binding up to its type: capped so hover stays a one-liner-ish.
 pub(package) fn decl_signature(p: &loader::Package, d: DefId) String {
     let da = mod_ast(p, d.module as usize);
     let src = p.source_of(d.module as usize);
@@ -188,15 +167,12 @@ pub(package) fn decl_signature(p: &loader::Package, d: DefId) String {
     let s = n.span.start;
     let mut e = n.span.end;
     if n.kind == NodeKind::NODE_FUNCTION && da.ext(d.node).function.body != NODE_NONE {
-        // The signature ends at the body's brace: the first one after `fn` (no signature
-        // production spells a brace). The body node itself may be released with its module.
         let mut k = s as usize;
         while k < e as usize && src[k] != b'{' {
             k += 1;
         }
         e = k as u32;
     } else if n.kind == NodeKind::NODE_STRUCT || n.kind == NodeKind::NODE_ENUM || n.kind == NodeKind::NODE_INTERFACE {
-        // The head up to the generic parameter list's `>`, or the name.
         let gs = decl_generics(da, d.node);
         if gs.len == 0 {
             e = da.at_const(decl_name(da, d.node)).span.end;
@@ -217,7 +193,6 @@ pub(package) fn decl_signature(p: &loader::Package, d: DefId) String {
         e = src.len() as u32;
     }
     if e > s + 300 {
-        // Cap pathological heads at a character boundary: a cut UTF-8 sequence is invalid JSON text.
         e = s + 300;
         while e > s && (src[e as usize] & 0xC0) == 0x80 {
             e -= 1;
@@ -229,12 +204,10 @@ pub(package) fn decl_signature(p: &loader::Package, d: DefId) String {
     return String::from_str(src.slice(s as usize, e as usize).trim());
 }
 
-// A line ends at `\n`, `\r\n` or a lone `\r` (text::line_starts).
 const fn is_eol(b: u8) bool {
     return b == b'\n' || b == b'\r';
 }
 
-// Start of the line after the line end at `le`.
 const fn next_line_start(src: str, le: usize) usize {
     if le + 1 < src.len() && src[le] == b'\r' && src[le + 1] == b'\n' {
         return le + 2;
@@ -242,10 +215,6 @@ const fn next_line_start(src: str, le: usize) usize {
     return le + 1;
 }
 
-/// The contiguous `//`/`///` comment block sitting directly above the declaration (single- and
-/// multi-line attribute blocks between the comments and the item are skipped): the item's
-/// documentation. Delegates to `doc::extract::extract_decl_doc` so hover and `super-c doc`
-/// share one canonical comment scanner.
 pub(package) fn decl_doc(p: &loader::Package, d: DefId) String {
     let da = mod_ast(p, d.module as usize);
     let src = p.source_of(d.module as usize);
@@ -254,15 +223,12 @@ pub(package) fn decl_doc(p: &loader::Package, d: DefId) String {
     return replace(&mut doc.raw, String::new());
 }
 
-// One attribute for hover: its spelling after '@' (as `par::known_attributes` gives it, `unsafe`
-// for the `unsafe(..)` forms), its written form and what it does.
 struct AttrDoc {
     pub(package) name: str<'static>,
     pub(package) sig: str<'static>,
     pub(package) doc: str<'static>,
 }
 
-// The verification words the lexer reads as identifiers, for hover (`spec_word_hover`).
 const SPEC_WORD_DOCS: [AttrDoc; 14] = [
     AttrDoc {
         name: "requires",
@@ -336,7 +302,6 @@ const SPEC_WORD_DOCS: [AttrDoc; 14] = [
     },
 ];
 
-// All reserved language keywords plus contextual `inline for`, `parallel for`, `pub(module)`, and `pub(package)`.
 const KEYWORD_DOCS: [AttrDoc; 50] = [
     AttrDoc {
         name: "as",
@@ -732,9 +697,6 @@ const ATTR_DOCS: [AttrDoc; 47] = [
     },
 ];
 
-// The compile-time reflection constructs no declaration documents: the intrinsics (std/reflect.spc
-// is their reference) and the members of the `inline for` binders.
-
 const REFLECT_INTRINSICS: [AttrDoc; 15] = [
     AttrDoc {
         name: "type_info",
@@ -933,7 +895,6 @@ const VARIANT_BINDER_DOCS: [AttrDoc; 14] = [
     },
 ];
 
-// The markdown block of reflection construct `d`.
 fn reflect_doc_md(d: &AttrDoc) String {
     let mut out = String::from_str("```super-c\n");
     out.push_str(d.sig);
@@ -942,10 +903,6 @@ fn reflect_doc_md(d: &AttrDoc) String {
     return out;
 }
 
-/// Markdown hover for the reflection construct at `off` in module `mi` that no declaration
-/// documents: an unresolved intrinsic name (`type_info`, `zeroed`, `fields`, `variants`,
-/// `payloads`), or a member of an `inline for` binder (`f.name`, `v.tag`, `f.has_meta`). None
-/// elsewhere.
 pub(package) fn reflect_hover(p: &loader::Package, mi: usize, off: u32) Option<String> {
     let a = mod_ast(p, mi);
     let src = p.source_of(mi);
@@ -977,7 +934,6 @@ pub(package) fn reflect_hover(p: &loader::Package, mi: usize, off: u32) Option<S
     }
     let sp = a.at_const(id).as_data.name.text;
     let name = src.slice(sp.start as usize, sp.end as usize);
-    // A binder member (`f.name`, `v.tag`) or a `Reflect::<intrinsic>` path member.
     let n = a.nnodes();
     for i0 in 1..n {
         let i = a.nth_id(i0);
@@ -1054,8 +1010,6 @@ pub(package) fn reflect_hover(p: &loader::Package, mi: usize, off: u32) Option<S
     return None;
 }
 
-/// Markdown hover for the attribute name at `off` (the '@' or a byte of the name), None when `off`
-/// is not on a known attribute.
 pub(package) fn attribute_hover(src: str, off: u32) Option<String> {
     let mut s = off as usize;
     if s < src.len() && src[s] == b'@' {
@@ -1082,8 +1036,6 @@ pub(package) fn attribute_hover(src: str, off: u32) Option<String> {
     return None;
 }
 
-/// Markdown hover for the verification word at `off` (`spec_clause_words`, `spec_node_word`), None
-/// when `off` is on none.
 fn spec_word_hover(p: &loader::Package, mi: usize, off: u32) Option<String> {
     let a = mod_ast(p, mi);
     let src = p.source_of(mi);
@@ -1211,14 +1163,10 @@ fn keyword_hover_at(src: str, off: u32, include_self: bool) Option<String> {
     return keyword_doc(key);
 }
 
-/// Markdown hover for the keyword at `off`, None when `off` is not on a keyword token.
 pub(package) fn keyword_hover(src: str, off: u32) Option<String> {
     return keyword_hover_at(src, off, true);
 }
 
-/// Markdown hover for the position: the attribute's, verification word's, or keyword's documentation,
-/// else the expression's rendered type, then the resolved declaration's head. None when the position
-/// carries none of them.
 pub(package) fn hover(p: &loader::Package, mi: usize, off: u32) Option<String> {
     let src = p.source_of(mi);
     let ah = attribute_hover(src, off);
@@ -1256,8 +1204,6 @@ pub(package) fn hover(p: &loader::Package, mi: usize, off: u32) Option<String> {
     if t != TYPE_NONE {
         let mut buf = String::new();
         let src = p.source_of(mi);
-        // An interface name in a bound, a conformance or a `dyn` type: the interface instance with
-        // its defaulted arguments (`Mul<Simd<T, N>>`), not the erased value type that records it.
         if d.node != NODE_NONE && a.type_at(t).kind == TypeKind::TYPE_DYN && mod_ast(p, d.module as usize).at_const(
             d.node,
         ).kind == NodeKind::NODE_INTERFACE {
@@ -1270,7 +1216,6 @@ pub(package) fn hover(p: &loader::Package, mi: usize, off: u32) Option<String> {
         out.push_str("\n```");
     }
     if d.node == NODE_NONE {
-        // A reflection construct: its documentation after the rendered type.
         let rh = reflect_hover(p, mi, off);
         if rh.is_some() {
             if out.len() != 0 {
@@ -1307,12 +1252,6 @@ pub(package) fn hover(p: &loader::Package, mi: usize, off: u32) Option<String> {
     return Some(out);
 }
 
-// The layout block of a hover: a struct, union or enum's size and alignment, a field's offset,
-// size and alignment, and a variable/parameter/const's size (without alignment). `t` is the type
-// of the hovered expression at `off`. A use takes the instance it names (`S<i32>`, `g.t` of a
-// `g: S<i32>`); a declaration lays out its default instance, each defaulted generic parameter bound
-// to its default. Empty for another declaration, and where an unbound generic parameter decides the
-// layout.
 fn layout_line(p: &loader::Package, mi: usize, off: u32, t: TypeId, d: DefId) String {
     let da = mod_ast(p, d.module as usize);
     let k = da.at_const(d.node).kind;
@@ -1363,7 +1302,6 @@ fn layout_line(p: &loader::Package, mi: usize, off: u32, t: TypeId, d: DefId) St
         }
     } else if k == NodeKind::NODE_LET || k == NodeKind::NODE_PARAMETER || k == NodeKind::NODE_CONST || k == NodeKind::NODE_IDENTIFIER {
         show_align = false;
-        // A use has the type of the expression; the declaration itself, the type the checker gave it.
         l = if t != TYPE_NONE {
             svc.layout(mi as ModuleId, t)
         } else {
@@ -1385,8 +1323,6 @@ fn layout_line(p: &loader::Package, mi: usize, off: u32, t: TypeId, d: DefId) St
     return out;
 }
 
-// The type of the innermost node around `off` that is struct or enum `d` or an instance of it (a use:
-// `S<i32>`), TYPE_NONE when none is.
 fn type_naming(a: &Ast, off: u32, d: DefId) TypeId {
     let mut best = TYPE_NONE;
     let mut blen: u32 = 0xFFFFFFFF;
@@ -1416,7 +1352,6 @@ fn type_naming(a: &Ast, off: u32, d: DefId) TypeId {
     return best;
 }
 
-// The field access whose member name holds `off` (`g.t`), with a checked object; NODE_NONE off one.
 fn member_at(a: &Ast, off: u32) NodeId {
     let n = a.nnodes();
     for i0 in 1..n {
@@ -1433,12 +1368,10 @@ fn member_at(a: &Ast, off: u32) NodeId {
     return NODE_NONE;
 }
 
-// `n` bytes, in words: "1 byte", "16 bytes".
 fn bytes(n: u64) String {
     return format("{} {}", n, pick(n == 1, "byte", "bytes"));
 }
 
-// The struct whose members hold field `fid`, NODE_NONE when none does.
 fn field_owner(a: &Ast, fid: NodeId) NodeId {
     let items = a.at_const(a.root).as_data.program.items;
     let at = a.at_const(fid).span.start;
@@ -1458,8 +1391,6 @@ fn field_owner(a: &Ast, fid: NodeId) NodeId {
     return NODE_NONE;
 }
 
-/// The definition site for the position: the resolved decl's name span (decl span as the fallback).
-/// A build constant has none: the compiler generates its module (hover shows its value).
 pub(package) fn definition(p: &loader::Package, mi: usize, off: u32) Option<Loc> {
     let d = target_at(p, mi, off);
     if d.node == NODE_NONE || p.modules.at(d.module as usize).file.len() == 0 {
@@ -1474,8 +1405,6 @@ pub(package) fn definition(p: &loader::Package, mi: usize, off: u32) Option<Loc>
     return Some(Loc { module: d.module, start: sp.start, end: sp.end });
 }
 
-// The span rename/references should touch for a resolved node: a path member or type path narrows to
-// its final NAME segment (replacing the whole `util::Point` span would eat the qualifier).
 const fn ref_span(a: &Ast, i: NodeId) tok::Span {
     let n = a.at_const(i);
     if n.kind == NodeKind::NODE_MEMBER {
@@ -1490,21 +1419,13 @@ const fn ref_span(a: &Ast, i: NodeId) tok::Span {
     return n.span;
 }
 
-// Semantic tokens.
-
-/// One classified token: a byte span + the server's legend indexes.
 pub(package) struct Tok {
     pub(package) start: u32,
     pub(package) end: u32,
-    pub(package) ty: i32, // legend: 0 namespace, 1 type, 2 enum, 3 enumMember, 4 interface, 5 typeParameter,
-    // 6 parameter, 7 variable, 8 property, 9 function, 10 method, 11 keyword.
-    pub(package) mods: u32, // bit 0 declaration, bit 1 readonly
+    pub(package) ty: i32,
+    pub(package) mods: u32,
 }
 
-// A method is a function declared inside an `extend` block. The first parameter's SOURCE SPELLING
-// being `self` is checked as an assertion of the same fact, not inferred from its length.
-// Per-request cache for method classification: the sorted method ids of each touched module, so
-// semantic tokens pay one item scan per module instead of one per token.
 struct MethodCache {
     pub(package) mods: Vector<u32>,
     pub(package) sets: Vector<Vector<NodeId>>,
@@ -1534,7 +1455,6 @@ fn fn_is_method(p: &loader::Package, dm: usize, id: NodeId, mc: &mut MethodCache
                     continue;
                 }
                 let ps = a.ext(eid).function.params;
-                // An associated fn (constructor-shaped) still renders as a method.
                 let mut m = true;
                 if ps.len > 0 {
                     let p0 = a.list(ps)[0];
@@ -1552,7 +1472,6 @@ fn fn_is_method(p: &loader::Package, dm: usize, id: NodeId, mc: &mut MethodCache
     return mc.sets.at(slot).binary_search(&id).is_ok();
 }
 
-// Legend index for a resolved declaration; -1 = unclassified (skip the token).
 fn token_type_of(p: &loader::Package, d: DefId, mc: &mut MethodCache) i32 {
     let da = mod_ast(p, d.module as usize);
     let n = da.at_const(d.node);
@@ -1580,7 +1499,6 @@ fn token_type_of(p: &loader::Package, d: DefId, mc: &mut MethodCache) i32 {
     if n.kind == NodeKind::NODE_PARAMETER {
         return 6;
     }
-    // A `for` loop's binding resolves to the loop, a quantifier's to the binding's name.
     if n.kind == NodeKind::NODE_LET || n.kind == NodeKind::NODE_PATTERN_NAME || n.kind == NodeKind::NODE_FOR || n.kind == NodeKind::NODE_INLINE_FOR || n.kind == NodeKind::NODE_PARALLEL_FOR || n.kind == NodeKind::NODE_IDENTIFIER {
         return 7;
     }
@@ -1596,9 +1514,6 @@ fn token_type_of(p: &loader::Package, d: DefId, mc: &mut MethodCache) i32 {
     return -1;
 }
 
-// A `namespace` token for each module segment of the qualified path `i` (`fs::realpath`, `m::T`,
-// `std::time::Duration`): an unresolved segment whose prefix names a loaded module or, alone, an import of
-// module `mi`.
 fn qualifier_tokens(p: &loader::Package, a: &Ast, mi: usize, i: NodeId, out: &mut Vector<Tok>) {
     let mut segs = Vector::<NodeId>::new();
     let n = a.at_const(i);
@@ -1608,7 +1523,6 @@ fn qualifier_tokens(p: &loader::Package, a: &Ast, mi: usize, i: NodeId, out: &mu
         }
     } else if n.kind == NodeKind::NODE_MEMBER && n.as_member().path {
         let mut o = n.as_data.member.object;
-        // Each step moves to the object of one `::`; the node count bounds the chain.
         for _ in 0..a.nnodes() {
             let on = a.at_const(o);
             if on.kind == NodeKind::NODE_IDENTIFIER {
@@ -1642,7 +1556,6 @@ fn qualifier_tokens(p: &loader::Package, a: &Ast, mi: usize, i: NodeId, out: &mu
     }
 }
 
-// Whether an import of module `mi` binds `name` as a qualifier: its alias, else its last segment.
 fn import_binds(p: &loader::Package, a: &Ast, mi: usize, name: str) bool {
     let items = a.at_const(a.root).as_data.program.items;
     for i in 0..items.len {
@@ -1663,11 +1576,8 @@ fn import_binds(p: &loader::Package, a: &Ast, mi: usize, name: str) bool {
     return false;
 }
 
-// The legend index of `keyword` (`server::capabilities_with`).
 const TOK_KEYWORD: i32 = 11;
 
-// A keyword token for word `w` at offset `at` of `src` when the text there spells the whole word: a
-// record the parser built itself (an expanded invariant's) spells another text, and gives none.
 fn word_tok(src: str, at: u32, w: str, out: &mut Vector<Tok>) {
     let s = at as usize;
     let e = s + w.len();
@@ -1679,8 +1589,6 @@ fn word_tok(src: str, at: u32, w: str, out: &mut Vector<Tok>) {
     tok_push(out, at, e as u32, TOK_KEYWORD, 0);
 }
 
-// The keywords of the contract records of module `a` (source `src`), which the lexer reads as identifiers:
-// each clause's word, `assert` and the `by` before its block, and `ghost`.
 fn spec_clause_words(a: &Ast, src: str, out: &mut Vector<Tok>) {
     let cs = &a.contracts;
     for c in 0..cs.len() {
@@ -1695,7 +1603,6 @@ fn spec_clause_words(a: &Ast, src: str, out: &mut Vector<Tok>) {
             word_tok(src, r.at, contract_word(r.kind), out);
         }
         if r.kind == CT_ASSERT && r.owner != NODE_NONE && a.valid(r.owner) {
-            // `by` is the word before the block.
             let mut k = a.at_const(r.owner).span.start as usize;
             while k > r.at as usize && (src[k - 1] == b' ' || src[k - 1] == b'\t' || is_eol(src[k - 1])) {
                 k -= 1;
@@ -1707,8 +1614,6 @@ fn spec_clause_words(a: &Ast, src: str, out: &mut Vector<Tok>) {
     }
 }
 
-// The keyword node `i` of module `a` starts with, which the lexer reads as an identifier: `spec` or
-// `lemma` of a ghost function, a quantifier's `forall` or `exists`, `old`, and the `is` of a pattern type.
 fn spec_node_word(a: &Ast, src: str, i: NodeId, out: &mut Vector<Tok>) {
     let n = a.at_const(i);
     if n.kind == NodeKind::NODE_FUNCTION {
@@ -1737,7 +1642,6 @@ fn spec_node_word(a: &Ast, src: str, i: NodeId, out: &mut Vector<Tok>) {
     }
 }
 
-// Whether token `t` of `src` spans one word: identifier bytes, or bytes of a UTF-8 sequence.
 const fn one_word(src: str, t: &Tok) bool {
     for k in t.start as usize..t.end as usize {
         if !ltext::ident_byte(src[k]) && src[k] < 0x80 {
@@ -1751,12 +1655,9 @@ fn tok_push(out: &mut Vector<Tok>, start: u32, end: u32, ty: i32, mods: u32) {
     if ty < 0 || start >= end {
         return;
     }
-    // Duplicates (a member and its name node classifying the same span) are removed after the sort.
     out.push(Tok { start: start, end: end, ty: ty, mods: mods });
 }
 
-// By span; on one span the keyword first, then the declaration, so the duplicates' removal keeps them
-// over the tokens of the items the parser builds on the same words (an invariant's `spec fn`).
 const fn tok_cmp(a: &Tok, b: &Tok) i32 {
     if a.start != b.start {
         return a.start.cmp(&b.start);
@@ -1773,8 +1674,6 @@ const fn tok_cmp(a: &Tok, b: &Tok) i32 {
     return a.ty.cmp(&b.ty);
 }
 
-/// Every classifiable token in module `mi`: resolved references (through their name spans) plus each
-/// declaration's own name (with the `declaration` modifier). Sorted by start offset.
 pub(package) fn semantic_tokens(p: &loader::Package, mi: usize) Vector<Tok> {
     let a = mod_ast(p, mi);
     let src = p.source_of(mi);
@@ -1789,8 +1688,6 @@ pub(package) fn semantic_tokens(p: &loader::Package, mi: usize) Vector<Tok> {
             continue;
         }
         let sp = ref_span(a, i);
-        // HIR desugaring (`parallel for`, `launch`, `select`) reuses the keyword's span for
-        // synthetic shim calls/locals; keep those spans as keyword tokens, not functions/variables.
         if sp.start < sp.end && sp.end as usize <= src.len() {
             let w = src.slice(sp.start as usize, sp.end as usize);
             if d.node == par_range.node && d.module == par_range.module && w == "parallel" || w == "launch" || w == "select" {
@@ -1801,7 +1698,6 @@ pub(package) fn semantic_tokens(p: &loader::Package, mi: usize) Vector<Tok> {
         let mut mods: u32 = 0;
         let dk = mod_ast(p, d.module as usize).at_const(d.node).kind;
         if dk == NodeKind::NODE_CONST {
-            // Readonly.
             mods = 2;
         }
         tok_push(&mut out, sp.start, sp.end, token_type_of(p, d, &mut mc), mods);
@@ -1831,15 +1727,13 @@ pub(package) fn semantic_tokens(p: &loader::Package, mi: usize) Vector<Tok> {
             continue;
         }
         let sp = a.at_const(nm).span;
-        let mut mods: u32 = 1; // declaration
+        let mut mods: u32 = 1;
         if a.at_const(i).kind == NodeKind::NODE_CONST {
             mods = 3;
         }
         tok_push(&mut out, sp.start, sp.end, token_type_of(p, DefId { module: mi as ModuleId, node: i }, &mut mc), mods);
     }
     out.sort_by(tok_cmp);
-    // One pass over the sorted list removes the duplicate spans: O(n log n) total, never quadratic. A
-    // span of more than one word (the name of an item the parser builds on a clause) is no token.
     let mut w: usize = 0;
     for i in 0..out.len() {
         if w != 0 && out.at(w - 1).start == out.at(i).start && out.at(w - 1).end == out.at(i).end || !one_word(
@@ -1856,17 +1750,12 @@ pub(package) fn semantic_tokens(p: &loader::Package, mi: usize) Vector<Tok> {
     return out;
 }
 
-// Completion.
-
-/// One completion candidate; `kind` is the LSP CompletionItemKind.
 pub(package) struct CompItem {
     pub(package) label: String,
     pub(package) kind: i32,
     pub(package) detail: String,
 }
 
-/// For each item, whether it is the first offer of its label (several sources offer the same name, for
-/// example a local that shadows a prelude item: the first offer wins).
 pub(package) fn first_offers(items: &Vector<CompItem>) Vector<bool> {
     let mut order = Vector::<u32>::new();
     order.reserve(items.len());
@@ -1893,8 +1782,6 @@ pub(package) fn first_offers(items: &Vector<CompItem>) Vector<bool> {
     return first;
 }
 
-// Offer `label`. A label offered twice keeps its first offer: the server drops the later ones when
-// it renders the list (`first_offers`), in O(n log n) instead of a scan per push.
 fn comp_push(out: &mut Vector<CompItem>, label: str, kind: i32, detail: String) {
     if label.len() == 0 {
         return;
@@ -1902,9 +1789,6 @@ fn comp_push(out: &mut Vector<CompItem>, label: str, kind: i32, detail: String) 
     out.push(CompItem { label: String::from_str(label), kind: kind, detail: detail });
 }
 
-// A name node's text; "" when the node is not a name-bearing kind or its span is malformed.
-// NodeAs is an untagged union: reading `name.text` of any other kind reinterprets a different
-// payload as a Span: the negative-length slice that once made completion malloc 16 EB.
 const fn name_str(p: &loader::Package, m: usize, name_node: NodeId) str {
     if name_node == NODE_NONE {
         return "";
@@ -1925,13 +1809,10 @@ const fn name_str(p: &loader::Package, m: usize, name_node: NodeId) str {
     return src.slice(sp.start as usize, sp.end as usize);
 }
 
-// Whether module `req` sees an item or member of module `m` with visibility `v` (`Package::vis_ok`); one
-// without a modifier only in its module.
 const fn seen(p: &loader::Package, req: usize, m: usize, v: u8) bool {
     return req == m || v >= VIS_MODULE && p.vis_ok(req as u32, m as ModuleId, v);
 }
 
-// The visibility of top-level item `id` of `a`; VIS_PRIVATE for a kind that names no item.
 const fn item_vis(a: &Ast, id: NodeId) u8 {
     let n = a.at_const(id);
     return switch n.kind {
@@ -2106,8 +1987,6 @@ fn comp_aggregate(p: &loader::Package, dm: usize, dn: NodeId, req_mod: usize, ou
     }
 }
 
-// The name of top-level item `iid` of module `mm` when it is one of the declarations
-// `comp_module_publics` offers module `req`, else "".
 const fn public_item_name(p: &loader::Package, req: usize, mm: usize, iid: NodeId) str {
     let n = mod_ast(p, mm).at_const(iid);
     let v = item_vis(mod_ast(p, mm), iid);
@@ -2123,7 +2002,6 @@ const fn public_item_name(p: &loader::Package, req: usize, mm: usize, iid: NodeI
     };
 }
 
-// The top-level declarations of module `mm` that module `req` sees from another module.
 fn comp_module_publics(p: &loader::Package, req: usize, mm: usize, out: &mut Vector<CompItem>) {
     let am = mod_ast(p, mm);
     if !p.modules.at(mm).has_ast {
@@ -2168,14 +2046,9 @@ fn comp_module_publics(p: &loader::Package, req: usize, mm: usize, out: &mut Vec
     }
 }
 
-/// Member completion at `off`, which must sit inside the probe identifier the server spliced in after
-/// `.`/`::` (the buffer usually does not parse mid-edit; the probe makes it parse, and the typechecker
-/// still assigns the receiver's type even though the probe itself errors). Offers fields + methods for a
-/// value receiver, variants + methods for an enum path, and public items for a module path.
 pub(package) fn complete_member(p: &loader::Package, mi: usize, off: u32) Vector<CompItem> {
     let mut out = Vector::<CompItem>::new();
     let a = mod_ast(p, mi);
-    // The enclosing member node whose NAME span contains the probe.
     let mut mem: NodeId = NODE_NONE;
     let n = a.nnodes();
     for i0 in 1..n {
@@ -2197,7 +2070,6 @@ pub(package) fn complete_member(p: &loader::Package, mi: usize, off: u32) Vector
         return out;
     }
     let mo = a.at_const(mem).as_data.member.object;
-    // A path object resolving to an enum or an import: variants / module publics.
     if a.valid(mo) {
         let od = a.resolution_def(mo);
         if od.node != NODE_NONE && od.module as usize < p.modules.len() {
@@ -2232,7 +2104,6 @@ pub(package) fn complete_member(p: &loader::Package, mi: usize, off: u32) Vector
                 return out;
             }
             if ok == NodeKind::NODE_IMPORT {
-                // Resolve the import to its module by the '::'-joined path.
                 let parts = oa.at_const(od.node).as_data.import_decl.path;
                 let mut mp = String::new();
                 for i in 0..parts.len {
@@ -2249,7 +2120,6 @@ pub(package) fn complete_member(p: &loader::Package, mi: usize, off: u32) Vector
             }
         }
     }
-    // A value receiver: its type, references/pointers peeled, names the aggregate.
     if !a.valid(mo) {
         return out;
     }
@@ -2292,8 +2162,6 @@ pub(package) fn complete_member(p: &loader::Package, mi: usize, off: u32) Vector
     return out;
 }
 
-/// Keywords + builtin type names alone: the floor every general completion includes, and the
-/// fallback when no build (not even a probe build) parses the buffer.
 pub(package) fn complete_keywords() Vector<CompItem> {
     let mut out = Vector::<CompItem>::new();
     let kws = "as by do fn if in is asm dyn for let mut new old pub case else enum loop move null self Self spec true type break const defer false ghost lemma union where while assert exists extend extern forall import inline launch panics return select static struct switch sizeof unsafe alignof ensures va_arg va_end continue parallel requires va_start decreases interface invariant static_assert";
@@ -2311,8 +2179,6 @@ pub(package) fn complete_keywords() Vector<CompItem> {
     return out;
 }
 
-/// Whether a top-level item of module `mi` spans byte offset `off`: false between items, and where
-/// the parser dropped a declaration it could not read.
 pub(package) fn item_at(p: &loader::Package, mi: usize, off: u32) bool {
     let a = mod_ast(p, mi);
     let items = a.at_const(a.root).as_data.program.items;
@@ -2325,9 +2191,6 @@ pub(package) fn item_at(p: &loader::Package, mi: usize, off: u32) bool {
     return false;
 }
 
-/// General identifier completion from the last good build: keywords, builtin type names, the module's
-/// own top-level declarations, import aliases, prelude publics, and locals in scope (the enclosing
-/// function's parameters and earlier bindings).
 pub(package) fn complete_general(p: &loader::Package, mi: usize, off: u32) Vector<CompItem> {
     let mut out = complete_keywords();
     let a = mod_ast(p, mi);
@@ -2367,8 +2230,6 @@ pub(package) fn complete_general(p: &loader::Package, mi: usize, off: u32) Vecto
                 }
             }
         }
-        // The generic parameters of every declaration enclosing the cursor (a method's and its
-        // extend's), its header included.
         let nn0 = a.nnodes();
         for i0 in 1..nn0 {
             let i = a.nth_id(i0);
@@ -2386,10 +2247,6 @@ pub(package) fn complete_general(p: &loader::Package, mi: usize, off: u32) Vecto
                 );
             }
         }
-        // Locals, lexically scoped: the enclosing function's parameters, plus each binder whose
-        // OWN scope contains the cursor: a `let` from its statement to its enclosing block's end,
-        // a pattern name within its match arm / for loop / closure, a closure parameter within the
-        // closure. Bindings from closed or sibling scopes are never offered.
         let nn = a.nnodes();
         let mut fnode: NodeId = NODE_NONE;
         let mut flen: u32 = 0xFFFFFFFF;
@@ -2450,10 +2307,6 @@ pub(package) fn complete_general(p: &loader::Package, mi: usize, off: u32) Vecto
     return out;
 }
 
-// Lexical scope helpers for completion.
-
-// True when the innermost block containing a binder declared at `decl_start` also contains `off`:
-// the `let`-binding visibility rule (from its statement to its block's closing brace).
 fn binder_scope_has(a: &Ast, decl_start: u32, off: u32) bool {
     let mut best: u32 = 0xFFFFFFFF;
     let mut bs: u32 = 0;
@@ -2477,8 +2330,6 @@ fn binder_scope_has(a: &Ast, decl_start: u32, off: u32) bool {
     return bs <= off && off < be;
 }
 
-// The scope of a pattern binder: its match arm, for loop, or closure when one encloses it (that
-// node's whole span), else the let rule against its enclosing block.
 fn pattern_scope_has(a: &Ast, pid: NodeId, off: u32) bool {
     let psp = a.at_const(pid).span;
     let mut best: u32 = 0xFFFFFFFF;
@@ -2504,9 +2355,6 @@ fn pattern_scope_has(a: &Ast, pid: NodeId, off: u32) bool {
     return psp.start < off && binder_scope_has(a, psp.start, off);
 }
 
-// Attribute completion (the parser's inventory is the single source of truth).
-
-/// Every attribute the parser accepts, spelled as typed after `@`.
 pub(package) fn complete_attributes() Vector<CompItem> {
     let mut out = Vector::<CompItem>::new();
     let mut names = Vector::<String>::new();
@@ -2517,7 +2365,6 @@ pub(package) fn complete_attributes() Vector<CompItem> {
     return out;
 }
 
-/// Custom `@attribute` structs visible from module `mi` (appended after `@` completion).
 pub(package) fn complete_custom_attributes(p: &loader::Package, mi: usize, out: &mut Vector<CompItem>) {
     if !p.modules.at(mi).has_ast {
         return;
@@ -2551,7 +2398,6 @@ pub(package) fn complete_custom_attributes(p: &loader::Package, mi: usize, out: 
     }
 }
 
-/// Arguments valid inside `@attribute(...)`.
 pub(package) fn complete_attribute_schema_args() Vector<CompItem> {
     let mut out = Vector::<CompItem>::new();
     comp_push(&mut out, "targets", 5, String::from_str("targets = [...]"));
@@ -2576,7 +2422,6 @@ pub(package) fn complete_attribute_schema_args() Vector<CompItem> {
     return out;
 }
 
-/// Identifiers valid inside `@platform(...)`.
 pub(package) fn complete_platform_args() Vector<CompItem> {
     let mut out = Vector::<CompItem>::new();
     let names = tgt::axis_names(false);
@@ -2586,7 +2431,6 @@ pub(package) fn complete_platform_args() Vector<CompItem> {
     return out;
 }
 
-/// Identifiers valid inside `@arch(...)`.
 pub(package) fn complete_arch_args() Vector<CompItem> {
     let mut out = Vector::<CompItem>::new();
     let names = tgt::axis_names(true);
@@ -2618,8 +2462,6 @@ fn visible_modules(p: &loader::Package, mi: usize, a: &Ast, items: NodeList) Vec
     return visible;
 }
 
-/// Interface names visible from module `mi` (for `@derive(...)` arguments): the module's own
-/// interfaces plus public interfaces of the prelude and of every imported module.
 pub(package) fn complete_interfaces(p: &loader::Package, mi: usize) Vector<CompItem> {
     let mut out = Vector::<CompItem>::new();
     if !p.modules.at(mi).has_ast {
@@ -2650,7 +2492,6 @@ pub(package) fn complete_interfaces(p: &loader::Package, mi: usize) Vector<CompI
     return out;
 }
 
-/// Module paths for `import` completion: every module the package knows, "::"-joined.
 pub(package) fn complete_import_paths(p: &loader::Package) Vector<CompItem> {
     let mut out = Vector::<CompItem>::new();
     for mm in 0..p.modules.len() {
@@ -2662,7 +2503,6 @@ pub(package) fn complete_import_paths(p: &loader::Package) Vector<CompItem> {
     return out;
 }
 
-/// Loop labels of the function enclosing `off` (for `'label` completion after a quote).
 pub(package) fn complete_labels(p: &loader::Package, mi: usize, off: u32) Vector<CompItem> {
     let mut out = Vector::<CompItem>::new();
     if !p.modules.at(mi).has_ast {
@@ -2688,7 +2528,6 @@ pub(package) fn complete_labels(p: &loader::Package, mi: usize, off: u32) Vector
         if lab.end as usize <= src.len() {
             let mut s = lab.start as usize;
             if src[s] == b'\'' {
-                // The token span includes the quote; the user already typed it.
                 s += 1;
             }
             comp_push(&mut out, src.slice(s, lab.end as usize), 14, String::from_str("label"));
@@ -2697,14 +2536,10 @@ pub(package) fn complete_labels(p: &loader::Package, mi: usize, off: u32) Vector
     return out;
 }
 
-// Navigation queries: document symbols, workspace symbols, signature help, highlights, type
-// definition, implementations, folding, selection ranges, inlay hints.
-
-/// One document symbol; `parent` indexes the owning symbol in the same vector (-1 = top level).
 pub(package) struct Sym {
     pub(package) name: String,
     pub(package) detail: String,
-    pub(package) kind: i32, // LSP SymbolKind
+    pub(package) kind: i32,
     pub(package) start: u32,
     pub(package) end: u32,
     pub(package) sel_start: u32,
@@ -2748,9 +2583,6 @@ fn sym_push(
     return out.len() as i32 - 1;
 }
 
-/// The module's symbol tree in source order (functions, types with their fields/variants,
-/// interfaces with their methods, extends with their methods, consts, aliases). `detail` fills each
-/// symbol's signature text; without it `detail` stays empty.
 pub(package) fn document_symbols(p: &loader::Package, mi: usize, detail: bool) Vector<Sym> {
     let mut out = Vector::<Sym>::new();
     if !p.modules.at(mi).has_ast {
@@ -2794,7 +2626,6 @@ pub(package) fn document_symbols(p: &loader::Package, mi: usize, detail: bool) V
                 }
             }
         } else if n.kind == NodeKind::NODE_EXTEND {
-            // Name the extend by its target's source text ("extend Vector as Free").
             let tgt = a.ext(iid).extend_def.target_type;
             let mut label = String::from_str("extend");
             if tgt != NODE_NONE {
@@ -2833,7 +2664,6 @@ pub(package) fn document_symbols(p: &loader::Package, mi: usize, detail: bool) V
     return out;
 }
 
-/// One workspace-symbol hit.
 pub(package) struct WsSym {
     pub(package) name: String,
     pub(package) kind: i32,
@@ -2842,7 +2672,6 @@ pub(package) struct WsSym {
     pub(package) end: u32,
 }
 
-// Case-insensitive substring match (an empty query matches everything).
 pub(package) const fn fuzzy_has(name: str, q: str) bool {
     if q.len() == 0 {
         return true;
@@ -2858,8 +2687,6 @@ pub(package) const fn fuzzy_has(name: str, q: str) bool {
     return false;
 }
 
-/// Top-level declarations (and extend methods) matching `query` in the modules `searched` marks,
-/// bounded by `cap` results.
 pub(package) fn workspace_symbols(
     p: &loader::Package,
     query: str,
@@ -2889,14 +2716,12 @@ pub(package) fn workspace_symbols(
     }
 }
 
-/// Signature help for the innermost call containing `off`.
 pub(package) struct SigInfo {
     pub(package) label: String,
     pub(package) params: Vector<String>,
     pub(package) active: i32,
 }
 
-/// The generic parameters of declaration `id` of `a`: empty for a kind without them.
 const fn decl_generics(a: &Ast, id: NodeId) NodeList {
     let n = a.at_const(id);
     if n.kind == NodeKind::NODE_FUNCTION {
@@ -2913,9 +2738,6 @@ const fn decl_generics(a: &Ast, id: NodeId) NodeList {
     return NodeList { start: 0, len: 0 };
 }
 
-// The generic declaration named `name` that module `mi` sees: unqualified, an item of `mi` or a
-// visible item of a prelude module; qualified by `qual`, a visible item of the module an import of
-// `mi` names `qual` (by its alias or its last segment). NODE_NONE when there is none.
 fn generic_decl_named(p: &loader::Package, mi: usize, qual: str, name: str) DefId {
     let a = mod_ast(p, mi);
     let mut mods = Vector::<usize>::new();
@@ -2969,20 +2791,13 @@ fn generic_decl_named(p: &loader::Package, mi: usize, qual: str, name: str) DefI
     return DefId { module: 0, node: NODE_NONE };
 }
 
-// The bytes of a type argument list scan back from the cursor before it gives up.
 const TARG_SCAN: usize = 1024;
 
-/// Help for the type argument list enclosing byte offset `off` of module `mi` (`Mul<|`, `f::<|`):
-/// the declaration's head, its generic parameters as written (bounds and defaults included), and
-/// the active one. Read from the text, so a list still being typed is found. None outside one, or
-/// when the name before `<` names no generic declaration.
 pub(package) fn type_args_help(p: &loader::Package, mi: usize, off: u32) Option<SigInfo> {
     let src = p.source_of(mi);
     if off as usize > src.len() {
         return None;
     }
-    // The unclosed `<` before the cursor; a closer seen first nests, an unclosed `(`, `[`, `{` or a
-    // `;` ends the search.
     let mut i = off as usize;
     let mut angle: u32 = 0;
     let mut nest: u32 = 0;
@@ -3022,7 +2837,6 @@ pub(package) fn type_args_help(p: &loader::Package, mi: usize, off: u32) Option<
     if !found || lt > 0 && src[lt - 1] == b'<' {
         return None;
     }
-    // The name before `<`, past a turbofish's `::`, and its qualifier.
     let mut e = lt;
     while e > 0 && (src[e - 1] == b' ' || src[e - 1] == b'\t') {
         e -= 1;
@@ -3061,8 +2875,6 @@ pub(package) fn type_args_help(p: &loader::Package, mi: usize, off: u32) Option<
     return Some(SigInfo { label: decl_signature(p, d), params: params, active: active });
 }
 
-/// Signature help for the call enclosing byte offset `off` of module `mi`: the callee's label, its
-/// parameter labels, and the active parameter; None outside a call.
 pub(package) fn signature_help(p: &loader::Package, mi: usize, off: u32) Option<SigInfo> {
     let ta = type_args_help(p, mi, off);
     if ta.is_some() {
@@ -3105,7 +2917,6 @@ pub(package) fn signature_help(p: &loader::Package, mi: usize, off: u32) Option<
     if ps.len > 0 && a.at_const(callee).kind == NodeKind::NODE_MEMBER {
         let p0 = da.list(ps)[0];
         if name_str(p, d.module as usize, da.at_const(p0).as_data.parameter.name) == "self" {
-            // The receiver is not an argument slot.
             skip_self = true;
         }
     }
@@ -3133,8 +2944,6 @@ pub(package) fn signature_help(p: &loader::Package, mi: usize, off: u32) Option<
     return Some(SigInfo { label: decl_signature(p, d), params: params, active: active });
 }
 
-/// All same-document reference spans for the symbol under `off` (document highlights): only module
-/// `mi` is scanned.
 pub(package) fn document_highlights(p: &loader::Package, mi: usize, off: u32) Vector<Loc> {
     let d = def_at(p, mi, off);
     let mut out = Vector::<Loc>::new();
@@ -3148,7 +2957,6 @@ pub(package) fn document_highlights(p: &loader::Package, mi: usize, off: u32) Ve
     return out;
 }
 
-/// The declaration of the TYPE of the expression under `off` (references and pointers peeled).
 pub(package) fn type_definition(p: &loader::Package, mi: usize, off: u32) Option<Loc> {
     let a = mod_ast(p, mi);
     let id = node_at_or_before(a, off);
@@ -3192,8 +3000,6 @@ pub(package) fn type_definition(p: &loader::Package, mi: usize, off: u32) Option
     return None;
 }
 
-// The interface (`want_iface = true`) or extend block (`false`) owning method `fnid` in module
-// `im`, or NODE_NONE.
 fn owning_container(p: &loader::Package, im: usize, fnid: NodeId, want_iface: bool) NodeId {
     let a = mod_ast(p, im);
     let want = if want_iface {
@@ -3221,8 +3027,6 @@ fn owning_container(p: &loader::Package, im: usize, fnid: NodeId, want_iface: bo
     return NODE_NONE;
 }
 
-// Every `extend` block in `p` whose interface (`by_iface = true`) or target (`false`) resolves to
-// `def`.
 fn matching_extends(p: &loader::Package, def: DefId, by_iface: bool) Vector<DefId> {
     let mut out = Vector::<DefId>::new();
     for mm in 0..p.modules.len() {
@@ -3254,8 +3058,6 @@ fn matching_extends(p: &loader::Package, def: DefId, by_iface: bool) Vector<DefI
     return out;
 }
 
-/// Implementations of the interface (or interface method) under `off`: for an interface, every
-/// conforming `extend ... as I` block's target span; for one of its methods, each conformer's method.
 pub(package) fn implementations(p: &loader::Package, mi: usize, off: u32) Vector<Loc> {
     let mut out = Vector::<Loc>::new();
     let d = target_at(p, mi, off);
@@ -3310,7 +3112,6 @@ pub(package) fn implementations(p: &loader::Package, mi: usize, off: u32) Vector
     return out;
 }
 
-/// Foldable spans: multi-line item bodies and blocks, plus runs of full-line comments.
 pub(package) fn folding_ranges(p: &loader::Package, mi: usize) Vector<Loc> {
     let mut out = Vector::<Loc>::new();
     let src = p.source_of(mi);
@@ -3339,7 +3140,6 @@ pub(package) fn folding_ranges(p: &loader::Package, mi: usize) Vector<Loc> {
             }
         }
     }
-    // Comment runs: two or more consecutive lines whose first token is '//'.
     let mut i: usize = 0;
     let mut run_start: i64 = -1;
     let mut run_lines = 0;
@@ -3371,7 +3171,6 @@ pub(package) fn folding_ranges(p: &loader::Package, mi: usize) Vector<Loc> {
     return out;
 }
 
-/// Enclosing-node spans at `off`, innermost first, deduplicated (selection ranges).
 pub(package) fn selection_ranges(p: &loader::Package, mi: usize, off: u32) Vector<Loc> {
     let mut out = Vector::<Loc>::new();
     if !p.modules.at(mi).has_ast {
@@ -3379,7 +3178,7 @@ pub(package) fn selection_ranges(p: &loader::Package, mi: usize, off: u32) Vecto
     }
     let a = mod_ast(p, mi);
     let n = a.nnodes();
-    let mut spans = Vector::<u64>::new(); // (len << 32 | start), sorted by length
+    let mut spans = Vector::<u64>::new();
     for i0 in 1..n {
         let i = a.nth_id(i0);
         let sp = a.at_const(i).span;
@@ -3400,7 +3199,6 @@ pub(package) fn selection_ranges(p: &loader::Package, mi: usize, off: u32) Vecto
         if s == prev_s && e == prev_e {
             continue;
         }
-        // Each range must CONTAIN the previous (LSP requires a strict chain).
         if prev_s != 0xFFFFFFFF && (s > prev_s || e < prev_e) {
             continue;
         }
@@ -3411,13 +3209,11 @@ pub(package) fn selection_ranges(p: &loader::Package, mi: usize, off: u32) Vecto
     return out;
 }
 
-/// One inlay hint: `label` rendered after byte `off`.
 pub(package) struct Hint {
     pub(package) off: u32,
     pub(package) label: String,
 }
 
-/// Type hints for `let` bindings without a written type in [start, end).
 pub(package) fn inlay_hints(p: &loader::Package, mi: usize, start: u32, end: u32) Vector<Hint> {
     let mut out = Vector::<Hint>::new();
     if !p.modules.at(mi).has_ast {
@@ -3457,19 +3253,12 @@ pub(package) fn inlay_hints(p: &loader::Package, mi: usize, start: u32, end: u32
     return out;
 }
 
-// Cross-package symbol identity + rename validation. Until the compiler API owns stable symbol ids,
-// a definition travels between packages as (defining file, declaration kind, name text): the
-// documented temporary adapter. Same-name same-kind decls in ONE file cannot collide at top level.
-
-/// The defining module's FILE (as the loader spelled it), declaration kind, and name text of `d`.
 pub(package) struct SymKey {
     pub(package) file: String,
     pub(package) kind: u8,
     pub(package) name: String,
 }
 
-// Bootstrap constraint: the release compiler dispatches a generic `Free` call to a named `free`
-// symbol, and a synthesized destructor has none.
 extend SymKey as Free {
     pub fn free(self: &mut Self) {
         self.file.free();
@@ -3477,8 +3266,6 @@ extend SymKey as Free {
     }
 }
 
-/// The package-independent identity (file, kind, name) of declaration `d`, for cross-package
-/// symbol matching; None for an unresolved or out-of-range def.
 pub(package) fn sym_key(p: &loader::Package, d: DefId) Option<SymKey> {
     if d.node == NODE_NONE || d.module as usize >= p.modules.len() {
         return None;
@@ -3501,8 +3288,6 @@ pub(package) fn sym_key(p: &loader::Package, d: DefId) Option<SymKey> {
     );
 }
 
-/// The declaration in module `mi` matching (kind, name), or NODE_NONE. The span tiebreak keeps the
-/// FIRST (outermost source order) match, which is the declaration itself.
 pub(package) fn find_decl_by_key(p: &loader::Package, mi: usize, kind: u8, name: str) NodeId {
     let a = mod_ast(p, mi);
     let n = a.nnodes();
@@ -3529,8 +3314,6 @@ const fn loc_span_cmp(a: &Loc, b: &Loc) i32 {
     return a.end.cmp(&b.end);
 }
 
-// Append the reference sites of `d` in module `mm` to `out`, sorted by span with duplicate spans
-// removed (sort, then one pass over neighbours).
 fn refs_in_module(p: &loader::Package, d: DefId, mm: usize, out: &mut Vector<Loc>) {
     if !p.modules.at(mm).has_ast {
         return;
@@ -3555,7 +3338,6 @@ fn refs_in_module(p: &loader::Package, d: DefId, mm: usize, out: &mut Vector<Loc
     }
 }
 
-// Append the name span of declaration `d`, when it has one.
 fn push_decl_name(p: &loader::Package, d: DefId, out: &mut Vector<Loc>) {
     let da = mod_ast(p, d.module as usize);
     let nm = decl_name(da, d.node);
@@ -3565,7 +3347,6 @@ fn push_decl_name(p: &loader::Package, d: DefId, out: &mut Vector<Loc>) {
     }
 }
 
-// Binary search `p.def_refs[mm]` for any recorded reference to `d`.
 const fn mod_refers_def(p: &loader::Package, mm: usize, d: DefId) bool {
     if mm >= p.def_refs.len() {
         return true;
@@ -3585,8 +3366,6 @@ const fn mod_refers_def(p: &loader::Package, mm: usize, d: DefId) bool {
     return a < v.len() && v.at(a).key == want;
 }
 
-/// Every reference to definition `d` across the package (the span-narrowed reference sites, per
-/// module in span order); `include_decl` appends the declaration's own name span.
 pub(package) fn references_of_def(p: &loader::Package, d: DefId, include_decl: bool) Vector<Loc> {
     let mut out = Vector::<Loc>::new();
     if d.node == NODE_NONE {
@@ -3598,7 +3377,6 @@ pub(package) fn references_of_def(p: &loader::Package, d: DefId, include_decl: b
             refs_in_module(p, d, dm, &mut out);
         }
     } else {
-        // The generated build-constant module has no file to point into.
         for mm in 0..p.modules.len() {
             if p.modules.at(mm).file.len() != 0 && (mm == dm || mod_refers_def(p, mm, d)) {
                 refs_in_module(p, d, mm, &mut out);
@@ -3611,14 +3389,12 @@ pub(package) fn references_of_def(p: &loader::Package, d: DefId, include_decl: b
     return out;
 }
 
-/// The reference (or declaration-name) span AT the cursor, for prepareRename's editable range.
 pub(package) fn cursor_ref_span(p: &loader::Package, mi: usize, off: u32) Option<Loc> {
     let d = def_at(p, mi, off);
     if d.node == NODE_NONE {
         return None;
     }
     let a = mod_ast(p, mi);
-    // The narrowed span of the resolved node under the cursor.
     let mut best: u32 = 0xFFFFFFFF;
     let mut hit = tok::Span::empty();
     let nn = a.nnodes();
@@ -3659,9 +3435,6 @@ fn push_unique_def(out: &mut Vector<DefId>, cand: DefId) {
     out.push(cand);
 }
 
-/// The rename set for `d`: the definition itself plus its interface relations; an interface
-/// method renames its declaration AND every conformer's method; a conformance method renames the
-/// interface declaration and the sibling conformances with it.
 pub(package) fn related_decls(p: &loader::Package, d: DefId, out: &mut Vector<DefId>) {
     out.push(d);
     if d.node == NODE_NONE || d.module as usize >= p.modules.len() {
@@ -3692,7 +3465,6 @@ pub(package) fn related_decls(p: &loader::Package, d: DefId, out: &mut Vector<De
         return;
     }
     let name = name_str(p, dm, da.ext_name(d.node));
-    // The interface's own declaration of this method.
     let ia = mod_ast(p, iface.module as usize);
     if ia.at_const(iface.node).kind == NodeKind::NODE_INTERFACE {
         let ms = ia.ext(iface.node).interface_def.items;
@@ -3703,7 +3475,6 @@ pub(package) fn related_decls(p: &loader::Package, d: DefId, out: &mut Vector<De
             }
         }
     }
-    // Every conformer's method with this name.
     let exts = matching_extends(p, iface, true);
     for ei in 0..exts.len() {
         let ex = exts.at(ei);
@@ -3719,7 +3490,6 @@ pub(package) fn related_decls(p: &loader::Package, d: DefId, out: &mut Vector<De
     }
 }
 
-// True when `iid` is a top-level item of its module.
 fn is_top_level(a: &Ast, iid: NodeId) bool {
     let items = a.at_const(a.root).as_data.program.items;
     for i in 0..items.len {
@@ -3730,10 +3500,6 @@ fn is_top_level(a: &Ast, iid: NodeId) bool {
     return false;
 }
 
-/// Why renaming `d` to `new_name` would break resolution; "" when no conflict is detected.
-/// Simulates the lookup that matters for each declaration class: top-level items against their
-/// module's item table, fields against their aggregate, methods against the target's method set,
-/// locals and parameters against every binder of the enclosing function.
 pub(package) fn rename_conflict(p: &loader::Package, d: DefId, new_name: str) String {
     if d.node == NODE_NONE || d.module as usize >= p.modules.len() {
         return String::new();
@@ -3741,7 +3507,6 @@ pub(package) fn rename_conflict(p: &loader::Package, d: DefId, new_name: str) St
     let dm = d.module as usize;
     let a = mod_ast(p, dm);
     let k = a.at_const(d.node).kind;
-    // Top-level item: another item of the same module with the new name.
     if is_top_level(a, d.node) {
         let items = a.at_const(a.root).as_data.program.items;
         for i in 0..items.len {
@@ -3756,7 +3521,6 @@ pub(package) fn rename_conflict(p: &loader::Package, d: DefId, new_name: str) St
         }
         return String::new();
     }
-    // Field: sibling members of the owning aggregate.
     if k == NodeKind::NODE_FIELD || k == NodeKind::NODE_VARIANT {
         let n = a.nnodes();
         for i0 in 1..n {
@@ -3789,7 +3553,6 @@ pub(package) fn rename_conflict(p: &loader::Package, d: DefId, new_name: str) St
         }
         return String::new();
     }
-    // Method in an extend: the target type's other methods (any module).
     if k == NodeKind::NODE_FUNCTION {
         let ext = owning_container(p, dm, d.node, false);
         if ext != NODE_NONE {
@@ -3818,7 +3581,6 @@ pub(package) fn rename_conflict(p: &loader::Package, d: DefId, new_name: str) St
             return String::new();
         }
     }
-    // Local binder or parameter: any other binder of the enclosing function.
     if k == NodeKind::NODE_LET || k == NodeKind::NODE_PATTERN_NAME || k == NodeKind::NODE_PARAMETER {
         let dsp = a.at_const(d.node).span;
         let n = a.nnodes();
@@ -3859,23 +3621,17 @@ pub(package) fn rename_conflict(p: &loader::Package, d: DefId, new_name: str) St
     return String::new();
 }
 
-// Call / type hierarchy and code-action queries.
-
-/// The smallest function item whose span contains `off` (NODE_NONE when none does).
 pub(package) fn enclosing_function(p: &loader::Package, mi: usize, off: u32) NodeId {
     let fns = body_functions(p, mi);
     return enclosing_in(&fns, off);
 }
 
-/// A function that has a body: its node and span.
 pub(package) struct FnSpan {
     pub(package) node: NodeId,
     pub(package) start: u32,
     pub(package) end: u32,
 }
 
-/// Every function of module `mi` that has a body, in node order: one scan of the module serves
-/// many `enclosing_in` lookups.
 pub(package) fn body_functions(p: &loader::Package, mi: usize) Vector<FnSpan> {
     let mut out = Vector::<FnSpan>::new();
     if !p.modules.at(mi).has_ast {
@@ -3893,8 +3649,6 @@ pub(package) fn body_functions(p: &loader::Package, mi: usize) Vector<FnSpan> {
     return out;
 }
 
-/// The innermost function of `fns` whose span holds `off` (the first in node order on a tie), or
-/// NODE_NONE.
 pub(package) const fn enclosing_in(fns: &Vector<FnSpan>, off: u32) NodeId {
     let mut best = NODE_NONE;
     let mut blen: u32 = 0xFFFFFFFF;
@@ -3908,14 +3662,12 @@ pub(package) const fn enclosing_in(fns: &Vector<FnSpan>, off: u32) NodeId {
     return best;
 }
 
-/// One resolved call site inside a function body.
 pub(package) struct CallSite {
     pub(package) callee: DefId,
     pub(package) start: u32,
     pub(package) end: u32,
 }
 
-/// Every call inside `fnid`'s span whose callee resolves to a function declaration.
 pub(package) fn calls_in(p: &loader::Package, mi: usize, fnid: NodeId) Vector<CallSite> {
     let mut out = Vector::<CallSite>::new();
     let a = mod_ast(p, mi);
@@ -3931,7 +3683,6 @@ pub(package) fn calls_in(p: &loader::Package, mi: usize, fnid: NodeId) Vector<Ca
         if callee == NODE_NONE {
             continue;
         }
-        // A generic specialization call resolves through its expression.
         if a.at_const(callee).kind == NodeKind::NODE_GENERIC_SPECIALIZATION {
             callee = a.at_const(callee).as_data.specialization.expression;
         }
@@ -3952,15 +3703,11 @@ pub(package) fn calls_in(p: &loader::Package, mi: usize, fnid: NodeId) Vector<Ca
     return out;
 }
 
-/// One public top-level declaration exported by a non-prelude module, cached before root eviction
-/// so `codeAction` still offers missing imports after the batch package is dropped.
 pub(package) struct ExportSym {
     pub(package) name: String,
     pub(package) path: String,
 }
 
-/// Collect public top-level `(name, module_path)` pairs of non-prelude modules (`only_lint`: only
-/// modules marked in `Package.lint_set`).
 pub(package) fn import_exports(p: &loader::Package, only_lint: bool) Vector<ExportSym> {
     let mut out = Vector::<ExportSym>::new();
     let nmods = p.modules.len();
@@ -3983,8 +3730,6 @@ pub(package) fn import_exports(p: &loader::Package, only_lint: bool) Vector<Expo
     return out;
 }
 
-/// Module paths (import spellings) whose PUBLIC top-level declarations contain `name`. Prelude
-/// modules are auto-imported and the requesting module itself is excluded.
 pub(package) fn import_candidates(p: &loader::Package, mi: usize, name: str) Vector<String> {
     let mut out = Vector::<String>::new();
     for mm in 0..p.modules.len() {
@@ -4006,8 +3751,6 @@ pub(package) fn import_candidates(p: &loader::Package, mi: usize, name: str) Vec
     return out;
 }
 
-/// Byte offset where a new `import ...;` line belongs in module `mi`: right after the last existing
-/// top-level import line, else at the top of the file.
 pub(package) fn import_insert_at(p: &loader::Package, mi: usize) u32 {
     let src = p.source_of(mi);
     let mut at: u32 = 0;
@@ -4029,22 +3772,17 @@ pub(package) fn import_insert_at(p: &loader::Package, mi: usize) u32 {
     return at;
 }
 
-/// An insertion produced for a code action: byte offset plus the text.
 pub(package) struct StubIns {
     pub(package) at: u32,
     pub(package) text: String,
 }
 
-// Bootstrap constraint: the release compiler dispatches a generic `Free` call to a named `free`
-// symbol, and a synthesized destructor has none.
 extend StubIns as Free {
     pub fn free(self: &mut Self) {
         self.text.free();
     }
 }
 
-/// The stub for interface method `method_name`, inserted before the closing brace of the extend
-/// block containing `off` (the span the missing-method diagnostic points into).
 pub(package) fn iface_stub(p: &loader::Package, mi: usize, off: u32, method_name: str) Option<StubIns> {
     let none = Option::<StubIns>::None;
     if !p.modules.at(mi).has_ast {
@@ -4092,7 +3830,6 @@ pub(package) fn iface_stub(p: &loader::Package, mi: usize, off: u32, method_name
         }
         let sp = ia.at_const(fid).span;
         let mut sig = String::from_str(isrc.slice(sp.start as usize, sp.end as usize));
-        // The interface declaration ends in ';' (no body); the stub replaces it with a panicking body.
         while sig.len() != 0 && (sig.as_str()[sig.len() - 1] == b';' || sig.as_str()[sig.len() - 1] == b' ' || sig.as_str()[sig.len() - 1] == b'\n') {
             sig.truncate(sig.len() - 1);
         }
@@ -4108,9 +3845,6 @@ pub(package) fn iface_stub(p: &loader::Package, mi: usize, off: u32, method_name
     return none;
 }
 
-/// The `extend T as I` relations of `d`. When `up`, `d` is the aggregate and the result holds the
-/// name span of each interface it conforms to; otherwise `d` is the interface and the result holds
-/// the name span of each conforming struct or enum.
 pub(package) fn extend_relations(p: &loader::Package, d: DefId, up: bool) Vector<Loc> {
     let mut out = Vector::<Loc>::new();
     for mm in 0..p.modules.len() {
@@ -4161,7 +3895,6 @@ pub(package) fn extend_relations(p: &loader::Package, d: DefId, up: bool) Vector
     return out;
 }
 
-/// The new name must lex as exactly one identifier (rejects keywords, operators, spaces).
 pub(package) fn valid_ident(nm: str) bool {
     if nm.len() == 0 {
         return false;

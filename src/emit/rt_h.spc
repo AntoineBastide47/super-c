@@ -1,10 +1,9 @@
-// The runtime header of the C backend, `super_rt.h`: the C standard library includes every generated
-// file shares, the atomic shims, the bounds and arithmetic helpers the emitted code calls inline, the 128-bit
-// fast paths std binds without a header, and the prototypes of the runtime entry points the emitted code
-// calls (std/rt/base.spc defines them). The C emitter owns it: another backend lowers these helpers itself.
+// Embedded C11 runtime header (`super_rt.h`) for the C backend: shared standard headers, atomic
+// shims, inline bounds/arithmetic helpers, 128-bit fast paths, and runtime trap prototypes
+// implemented in `std/rt/base.spc`. Owned exclusively by the C emitter; native backends lower
+// these helpers directly.
 
-/// Whether `super_rt.h` includes header `h` (spelled as an `extern "C"` block names it), so every
-/// generated file sees it already.
+/// Return true when `super_rt.h` already `#include`s header `h` so emitted units do not repeat it.
 pub(package) fn rt_has_header(h: str) bool {
     let mut line = String::from_str("#include <");
     line.push_str(h);
@@ -12,9 +11,9 @@ pub(package) fn rt_has_header(h: str) bool {
     return super_rt_h().contains(&line);
 }
 
-/// Whether `super_rt.h` defines function `name` itself (a helper std binds without a header, as
-/// `sc_ctz64`): the emitted C must not declare it again, since a declaration without `inline` would make
-/// the unit's inline definition an external one.
+/// Return true when `super_rt.h` defines `name` as an `inline` function.
+/// Callers must omit any separate prototype: a non-`inline` declaration would promote the unit's
+/// inline definition to an external definition (C11 6.7.4p7).
 pub(package) const fn rt_defines(name: str) bool {
     for line in super_rt_h().lines() {
         if line.starts_with("inline ") {
@@ -30,7 +29,7 @@ pub(package) const fn rt_defines(name: str) bool {
     return false;
 }
 
-/// The text of `super_rt.h`, without its include guard.
+/// Return the body of `super_rt.h` without its include guard.
 pub(package) const fn super_rt_h() str<'static> {
     return M"(#if __has_include(<assert.h>)
 #include <assert.h>

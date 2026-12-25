@@ -1,47 +1,17 @@
-// Multidimensional views over a slice, after C++ <mdspan>. `MdSpan<'a, T, R>` reads and `MdSpanMut<'a, T, R>`
-// writes the elements of a `[]'a T` or `[]'a mut T` through R run-time extents and R strides in element units:
-// index tuple (i0, .., iR-1) is element `i0 * stride(0) + .. + iR-1 * stride(R-1)` of the slice. A view owns
-// nothing, never allocates, and borrows its slice for `'a`: the slice cannot be moved, resized or written
-// elsewhere while a view of it lives, so a view never dangles and no operation invalidates another view.
-//
-// Layouts, with the C++ names: `row_major` is `layout_right` (the last index is contiguous, strides are the
-// products of the later extents), `col_major` is `layout_left` (the first index is contiguous), `strided` is
-// `layout_stride` with caller strides. Unlike `layout_stride`, a stride may be 0, which repeats one element
-// along that dimension (broadcasting); such a view is not unique, and writes through two index tuples that
-// differ only there reach one element.
-//
-// Validation: every constructor checks, once, that the element count, every stride and the required span
-// size (the largest offset plus one) fit `usize`, and that the largest offset is below the slice length. A
-// failure returns `MdSpanError`: extents often come from user data, so a bad shape is an expected error, not a
-// panic. A view with a zero extent has no elements and needs no slice elements; `strided` then accepts any
-// strides, while the strides that `row_major` and `col_major` compute must still fit `usize`. After
-// construction an in-range index tuple always maps inside the slice, so access needs no overflow check.
-//
-// Complexity: construction, `get`, `get_checked`, `get_mut`, `set`, `size`, `slice_dim` and `fix` are O(R)
-// (`get` is R compares and one multiply-add chain); `is_unique`, `is_exhaustive` and `is_contiguous` are
-// O(R^2). Iteration visits the index tuples in row-major order (the last index fastest, whatever the layout)
-// at O(1) amortized per element when every extent is at least 2, O(R) in the worst case; it is
-// double-ended with an exact size. `as_slice` gives the fastest walk over a contiguous view.
-//
-// Thread safety: `MdSpan` and `MdIter` are `Send` and `Sync` when `T` is `Sync`, as `&T` is; `MdSpanMut` is
-// `Send` when `T` is `Send` and `Sync` when `T` is `Sync`, as `&mut T` is. `MdSpan` is `Copy`; `MdSpanMut` is
-// exclusive like `[]mut T`: it moves, and its sub-views reborrow it.
-
+// Non-owning multidimensional slice views (`MdSpan<'a, T, R>`, `MdSpanMut<'a, T, R>`) after C++ `<mdspan>`.
+// Maps rank-`R` index tuples `(i_0, ..., i_{R-1})` to `sum(i_d * stride[d])` over a borrowed slice,
+// supporting row-major, column-major, and arbitrary strided (including zero-stride broadcast) layouts.
+// Constructors validate element counts, strides, and required span once and return `Result<..., MdSpanError>`.
 import std::spec::arith;
 import std::spec::seq as *;
 
-/// Why a constructor rejected a shape.
+/// Error returned when constructing an [`MdSpan`] or [`MdSpanMut`] with invalid shape or short buffer.
 @derive(Eq, Format)
 pub enum MdSpanError {
-    /// The element count, a stride, or the required span size (the largest offset plus one) does not fit
-    /// `usize`.
-    Overflow,
-    /// The slice has `len` elements; the largest offset needs `required` (C++ `required_span_size`).
-    TooShort { required: usize, len: usize },
+    Overflow, /// element count, stride product, or required span overflows `usize`
+    TooShort { required: usize, len: usize }, /// backing slice length `len` is smaller than `required`
 }
 
-// Extents and strides of a view. Invariant, set by `checked_span`: the element count and every offset of an
-// in-range index tuple fit `usize`.
 @derive(Copy)
 struct Shape<const R: usize> {
     extents: [usize; R],
@@ -51,8 +21,6 @@ struct Shape<const R: usize> {
 spec fn av(a: []usize) Seq<usize> {
     return a.view();
 }
-
-// --- Pure mathematical model of multidimensional shapes and offsets over `Seq<usize>` ---
 
 spec fn shape_non_empty(e: Seq<usize>, k: int) bool
     requires 0 <= k && k <= e.len()
@@ -547,7 +515,21 @@ lemma shape2_unfold(e: Seq<usize>, st: Seq<usize>)
     } by {};
 }
 
-/// A read-only view of a slice with R dimensions. See the module comment for the layout rules.
+/// Immutable rank-`R` multidimensional view over a borrowed slice with run-time extents and strides.
+///
+/// Complexity: indexing, slicing, and dimension fixing are O(R) without allocating.
+///
+/// ```superc
+/// # import std::collections::mdspan as *;
+/// # fn main() i32 {
+/// let data: [i32; 6] = [1, 2, 3, 4, 5, 6];
+/// let m = MdSpan::<i32, 2>::row_major(data, [2, 3]).unwrap();
+/// assert(*m.get([1, 2]) == 6);
+/// let mt = m.transpose();
+/// assert(*mt.get([2, 1]) == 6);
+/// # return 0;
+/// # }
+/// ```
 @derive(Copy)
 pub struct MdSpan<'a, T, const R: usize>
     invariant shape_valid(av(self.shape.extents), av(self.shape.strides)) && self.data.len as int == shape_span(
@@ -555,22 +537,22 @@ pub struct MdSpan<'a, T, const R: usize>
         av(self.shape.strides),
     )
 {
-    data: Slice<'a, T>, // starts at the element of index (0, .., 0); len is the required span size
+    data: Slice<'a, T>,
     shape: Shape<R>,
 }
 
-/// A writable view of a slice with R dimensions; exclusive like `[]mut T`.
+/// Mutable rank-`R` multidimensional view over a borrowed mutable slice with run-time extents and strides.
 pub struct MdSpanMut<'a, T, const R: usize>
     invariant shape_valid(av(self.shape.extents), av(self.shape.strides)) && self.data.len as int == shape_span(
         av(self.shape.extents),
         av(self.shape.strides),
     )
 {
-    data: SliceMut<'a, T>, // starts at the element of index (0, .., 0); len is the required span size
+    data: SliceMut<'a, T>,
     shape: Shape<R>,
 }
 
-/// The elements of an `MdSpan` in row-major index order (the last index fastest); double-ended, exact size.
+/// Double-ended lexicographic iterator yielding `&T` over elements of an [`MdSpan`].
 pub struct MdIter<'a, T, const R: usize>
     invariant shape_valid(av(self.shape.extents), av(self.shape.strides)) && self.outer <= R
     invariant self.left == 0 || shape_non_empty(av(self.shape.extents), R as int) && self.run_len > 0 && self.front_run <= self.run_len && self.back_run <= self.run_len && shape_in_bounds(
@@ -581,21 +563,18 @@ pub struct MdIter<'a, T, const R: usize>
 {
     ptr: *const T,
     shape: Shape<R>,
-    // A run is a sequence of elements one `step` apart: the last dimensions, fused while each stride is the
-    // run's reach. `outer` dimensions remain, and their indices are the digits below.
     step: usize,
     run_len: usize,
     outer: usize,
-    front: [usize; R], // indices of the outer dimensions at the front
-    front_offset: usize, // offset of the next element from the front
-    front_run: usize, // elements left in the front run
-    back: [usize; R], // indices of the outer dimensions at the back
-    back_offset: usize, // offset of the next element from the back
-    back_run: usize, // elements left in the back run
-    left: usize, // elements not yet yielded from either end
+    front: [usize; R],
+    front_offset: usize,
+    front_run: usize,
+    back: [usize; R],
+    back_offset: usize,
+    back_run: usize,
+    left: usize,
 }
 
-// The strides of a dense layout: `last_fastest` gives `layout_right`, else `layout_left`.
 const fn dense_shape<const R: usize>(extents: [usize; R], last_fastest: bool) Result<Shape<R>, MdSpanError>
     ensures |r| switch r {
         Ok(sh) => sh.extents == extents,
@@ -623,7 +602,6 @@ const fn dense_shape<const R: usize>(extents: [usize; R], last_fastest: bool) Re
     return Ok(Shape::<R> { extents: extents, strides: strides });
 }
 
-// The required span size of `shape` over a slice of `len` elements, or why the shape does not fit it.
 const fn checked_span<const R: usize>(shape: &Shape<R>, len: usize) Result<usize, MdSpanError>
     ensures |r| switch r {
         Ok(sp) => shape_valid(av(shape.extents), av(shape.strides)) && sp as int == shape_span(
@@ -634,7 +612,6 @@ const fn checked_span<const R: usize>(shape: &Shape<R>, len: usize) Result<usize
     }
 {
     if shape.is_empty() {
-        // No index tuple exists: nothing is read, so neither the strides nor the slice matter.
         return Ok(0);
     }
     let mut count: usize = 1;
@@ -663,8 +640,6 @@ const fn checked_span<const R: usize>(shape: &Shape<R>, len: usize) Result<usize
     return Ok(last + 1);
 }
 
-// The dimensions of extent above 1 that move the offset (stride above 0), sorted by stride: (strides,
-// extents, count). The other dimensions add nothing to the set of offsets.
 const fn moving_dims<const R: usize>(shape: &Shape<R>) ([usize; R], [usize; R], usize)
     ensures |r| r.2 <= R
 {
@@ -716,7 +691,6 @@ extend<const R: usize> Shape<R> {
         return self.strides[d];
     }
 
-    // True when some extent is 0. Such a shape has no index tuple, and its strides may be any values.
     const fn is_empty(self: &Shape<R>) bool
         ensures |r| r == !shape_non_empty(av(self.extents), av(self.extents).len())
     {
@@ -754,7 +728,6 @@ extend<const R: usize> Shape<R> {
         return count;
     }
 
-    // Offset of `idx`; panics unless every index is below its extent.
     const fn offset(self: &Shape<R>, idx: [usize; R]) usize
         requires shape_valid(av(self.extents), av(self.strides))
         panics if !shape_in_bounds(av(self.extents), av(idx), R as int)
@@ -764,7 +737,6 @@ extend<const R: usize> Shape<R> {
         )
     {
         if self.is_empty() {
-            // If some extent is 0, no index tuple is in bounds (avoids intermediate overflow on empty strided views).
             assert !shape_in_bounds(av(self.extents), av(idx), R as int) by {
                 if shape_in_bounds(av(self.extents), av(idx), R as int) {
                     in_bounds_non_empty(av(self.extents), av(idx), R as int);
@@ -792,7 +764,6 @@ extend<const R: usize> Shape<R> {
         return offset;
     }
 
-    // Offset of `idx`, or None unless every index is below its extent.
     const fn offset_checked(self: &Shape<R>, idx: [usize; R]) Option<usize>
         requires shape_valid(av(self.extents), av(self.strides))
         ensures |r| switch r {
@@ -832,7 +803,6 @@ extend<const R: usize> Shape<R> {
         return Some(offset);
     }
 
-    // Offset of `idx` without bounds checks: the caller proves every index is below its extent.
     unsafe const fn offset_unchecked(self: &Shape<R>, idx: [usize; R]) usize
         requires shape_valid(av(self.extents), av(self.strides))
         panics if true
@@ -844,7 +814,6 @@ extend<const R: usize> Shape<R> {
         return offset;
     }
 
-    // C++ `[mdspan.layout.stride.cons]` uniqueness condition, over the dimensions that move the offset.
     const fn is_unique(self: &Shape<R>) bool
         panics if false
     {
@@ -866,7 +835,6 @@ extend<const R: usize> Shape<R> {
         return true;
     }
 
-    // A mixed-radix numbering of [0, span) by the dimensions that move the offset.
     const fn is_exhaustive(self: &Shape<R>) bool
         panics if false
     {
@@ -888,7 +856,6 @@ extend<const R: usize> Shape<R> {
         return true;
     }
 
-    // `self` with dimension `d` narrowed to [lo, hi), and the offset of its first element (0 when empty).
     const fn sliced(self: &Shape<R>, d: usize, lo: usize, hi: usize) (Shape<R>, usize)
         requires shape_valid(av(self.extents), av(self.strides))
         panics if d >= R || lo > hi || hi > self.extents[d]
@@ -946,7 +913,6 @@ extend<const R: usize> Shape<R> {
         return (out, lo * self.strides[d]);
     }
 
-    // `self` without dimension `d`, at index `i` of it, and the offset of that hyperplane (0 when empty).
     const fn fixed(self: &Shape<R>, d: usize, i: usize) (Shape<{R - 1}>, usize)
         requires R >= 1 && shape_valid(av(self.extents), av(self.strides))
         panics if d >= R || i >= self.extents[d]
@@ -1019,8 +985,6 @@ extend<const R: usize> Shape<R> {
         return (out, i * self.strides[d]);
     }
 
-    // The required span size: 0 without elements, else the largest offset plus one. Fits `usize` by the
-    // invariant.
     const fn span(self: &Shape<R>) usize
         requires shape_valid(av(self.extents), av(self.strides))
         ensures |r| r as int == shape_span(av(self.extents), av(self.strides))
@@ -1051,7 +1015,9 @@ extend Shape<2> {
 }
 
 extend<'a, T, const R: usize> MdSpan<'a, T, R> {
-    /// The `layout_right` view of `data`: the last index is contiguous. Err when the extents do not fit `data`.
+    /// Construct a row-major (`layout_right`, last index contiguous) view over `data`.
+    ///
+    /// Errors: returns [`MdSpanError::Overflow`] or [`MdSpanError::TooShort`] if `extents` does not fit `data`.
     pub const fn row_major(data: []'a T, extents: [usize; R]) Result<MdSpan<'a, T, R>, MdSpanError>
         panics if false
     {
@@ -1059,7 +1025,9 @@ extend<'a, T, const R: usize> MdSpan<'a, T, R> {
         return MdSpan::<'a, T, R>::checked(data, shape);
     }
 
-    /// The `layout_left` view of `data`: the first index is contiguous. Err when the extents do not fit `data`.
+    /// Construct a column-major (`layout_left`, first index contiguous) view over `data`.
+    ///
+    /// Errors: returns [`MdSpanError::Overflow`] or [`MdSpanError::TooShort`] if `extents` does not fit `data`.
     pub const fn col_major(data: []'a T, extents: [usize; R]) Result<MdSpan<'a, T, R>, MdSpanError>
         panics if false
     {
@@ -1067,8 +1035,9 @@ extend<'a, T, const R: usize> MdSpan<'a, T, R> {
         return MdSpan::<'a, T, R>::checked(data, shape);
     }
 
-    /// The `layout_stride` view of `data` with `strides` in elements; a stride may be 0 (broadcasting). Err
-    /// when an index tuple maps outside `data` or a size overflows.
+    /// Construct a strided view (`layout_stride`) with caller-supplied element `strides` (zero stride broadcasts).
+    ///
+    /// Errors: returns [`MdSpanError::Overflow`] or [`MdSpanError::TooShort`] if the span does not fit `data`.
     pub const fn strided(data: []'a T, extents: [usize; R], strides: [usize; R]) Result<MdSpan<'a, T, R>, MdSpanError>
         panics if false
     {
@@ -1095,7 +1064,6 @@ extend<'a, T, const R: usize> MdSpan<'a, T, R> {
         shape2_unfold(av(self.shape.extents), av(self.shape.strides));
     }
 
-    // The view of `shape` whose first element is at `offset`; the caller proves it is a sub-view of `self`.
     const fn sub<const N: usize>(self: &MdSpan<'a, T, R>, shape: Shape<N>, offset: usize) MdSpan<'a, T, N>
         requires shape_valid(av(shape.extents), av(shape.strides)) && offset as int + shape_span(
             av(shape.extents),
@@ -1107,14 +1075,16 @@ extend<'a, T, const R: usize> MdSpan<'a, T, R> {
         return MdSpan::<'a, T, N> { data: view, shape: shape };
     }
 
-    /// The number of dimensions, R.
+    /// Return the compile-time rank `R`.
     pub const fn rank(self: &MdSpan<'a, T, R>) usize
         ensures |r| r == R
     {
         return R;
     }
 
-    /// The extent of dimension `d`. Panics: `d >= R`.
+    /// Return the extent along dimension `d`.
+    ///
+    /// Panics: `d >= R`.
     pub const fn extent(self: &MdSpan<'a, T, R>, d: usize) usize
         panics if d >= R
         ensures |r| r == self.shape.extents[d]
@@ -1122,14 +1092,16 @@ extend<'a, T, const R: usize> MdSpan<'a, T, R> {
         return self.shape.extent(d);
     }
 
-    /// Every extent.
+    /// Return all `R` extents as an array.
     pub const fn extents(self: &MdSpan<'a, T, R>) [usize; R]
         ensures |r| r == self.shape.extents
     {
         return self.shape.extents;
     }
 
-    /// The stride of dimension `d` in elements. Panics: `d >= R`.
+    /// Return the element stride along dimension `d`.
+    ///
+    /// Panics: `d >= R`.
     pub const fn stride(self: &MdSpan<'a, T, R>, d: usize) usize
         panics if d >= R
         ensures |r| r == self.shape.strides[d]
@@ -1137,14 +1109,14 @@ extend<'a, T, const R: usize> MdSpan<'a, T, R> {
         return self.shape.stride(d);
     }
 
-    /// Every stride, in elements.
+    /// Return all `R` strides as an array.
     pub const fn strides(self: &MdSpan<'a, T, R>) [usize; R]
         ensures |r| r == self.shape.strides
     {
         return self.shape.strides;
     }
 
-    /// The number of index tuples: the product of the extents (1 for R = 0).
+    /// Return the total logical element count (product of all extents).
     pub const fn size(self: &MdSpan<'a, T, R>) usize
         ensures |r| r as int == if shape_non_empty(av(self.shape.extents), R as int) {
             shape_prod(av(self.shape.extents), R as int)
@@ -1155,47 +1127,42 @@ extend<'a, T, const R: usize> MdSpan<'a, T, R> {
         return self.shape.size();
     }
 
-    /// True when some extent is 0.
+    /// Return `true` if any extent is zero.
     pub const fn is_empty(self: &MdSpan<'a, T, R>) bool
         ensures |r| r == (self.data.len == 0)
     {
         return self.data.len == 0;
     }
 
-    /// True only when no two index tuples map to one element (C++ `is_unique`). Exact for the layouts that
-    /// meet the C++ `layout_stride` condition (the strides, sorted, each reach the previous stride times its
-    /// extent), false for a zero stride over an extent above 1, and false for some unique layouts with
-    /// interleaved strides, which C++ allows: an exact answer is not feasible in general.
+    /// Return `true` if every distinct in-bounds index tuple maps to a distinct element offset.
     pub const fn is_unique(self: &MdSpan<'a, T, R>) bool
         panics if false
     {
         return self.shape.is_unique();
     }
 
-    /// True only when every element of the required span is reached (C++ `is_exhaustive`). Exact for unique
-    /// layouts; false for some overlapping layouts that cover the span.
+    /// Return `true` if the mapped offsets cover every position in `0..span` without gaps.
     pub const fn is_exhaustive(self: &MdSpan<'a, T, R>) bool
         panics if false
     {
         return self.shape.is_exhaustive();
     }
 
-    /// True: every view of this module has a stride per dimension (C++ `is_strided`).
+    /// Return `true` (every [`MdSpan`] uses an explicit strided layout).
     pub const fn is_strided(self: &MdSpan<'a, T, R>) bool
         ensures |r| r
     {
         return true;
     }
 
-    /// True when the elements fill a slice of `size()` elements, each once: unique and exhaustive.
+    /// Return `true` if the view is both unique and exhaustive (bijection with `0..size()`).
     pub const fn is_contiguous(self: &MdSpan<'a, T, R>) bool
         panics if false
     {
         return self.shape.is_unique() && self.shape.is_exhaustive();
     }
 
-    /// The `size()` elements in memory order when `is_contiguous`, else None. Memory order is row-major
-    /// index order only for a row-major layout.
+    /// Return the underlying flat slice when contiguous, or `None` otherwise.
     pub const fn as_slice(self: &MdSpan<'a, T, R>) Option<[]'a T>
         panics if false
     {
@@ -1205,7 +1172,9 @@ extend<'a, T, const R: usize> MdSpan<'a, T, R> {
         return Some(self.data);
     }
 
-    /// The element at `idx`. Panics: an index is not below its extent.
+    /// Return a reference to the element at multi-index `idx`.
+    ///
+    /// Panics: any `idx[d] >= self.extent(d)`.
     pub const fn get(self: &MdSpan<'a, T, R>, idx: [usize; R]) &'a T
         panics if !shape_in_bounds(av(self.shape.extents), av(idx), R as int)
     {
@@ -1213,7 +1182,7 @@ extend<'a, T, const R: usize> MdSpan<'a, T, R> {
         return &self.data[offset];
     }
 
-    /// The element at `idx`, or None when an index is not below its extent.
+    /// Return `Some(&T)` at multi-index `idx`, or `None` if any coordinate is out of bounds.
     pub const fn get_checked(self: &MdSpan<'a, T, R>, idx: [usize; R]) Option<&'a T>
         ensures |r| r.is_some() == shape_in_bounds(av(self.shape.extents), av(idx), R as int)
     {
@@ -1223,15 +1192,18 @@ extend<'a, T, const R: usize> MdSpan<'a, T, R> {
         return None;
     }
 
-    /// The element at `idx` without bounds checks. Safety: every index is below its extent.
+    /// Return a reference to the element at `idx` without bounds checks.
+    ///
+    /// Safety: every coordinate must satisfy `idx[d] < self.extent(d)`.
     pub unsafe const fn get_unchecked(self: &MdSpan<'a, T, R>, idx: [usize; R]) &'a T
         panics if true
     {
         return &*(self.data.ptr + self.shape.offset_unchecked(idx));
     }
 
-    /// The view with dimension `d` narrowed to the indices [lo, hi), renumbered from 0; same rank, no copy (C++
-    /// `submdspan` with a range). Panics: `d >= R`, `lo > hi` or `hi > extent(d)`.
+    /// Narrow dimension `d` to half-open range `[lo, hi)`, returning a sub-view of the same rank.
+    ///
+    /// Panics: `d >= R`, `lo > hi`, or `hi > self.extent(d)`.
     pub const fn slice_dim(self: &MdSpan<'a, T, R>, d: usize, lo: usize, hi: usize) MdSpan<'a, T, R>
         panics if d >= R || lo > hi || hi > self.shape.extents[d]
     {
@@ -1239,8 +1211,9 @@ extend<'a, T, const R: usize> MdSpan<'a, T, R> {
         return self.sub(shape, offset);
     }
 
-    /// The rank R - 1 view of the elements whose index in dimension `d` is `i`, no copy (C++ `submdspan` with
-    /// an integer). `R = 0` is a compile error. Panics: `d >= R` or `i >= extent(d)`.
+    /// Fix dimension `d` at index `i`, returning a hyperplane view of rank `R - 1`.
+    ///
+    /// Panics: `d >= R` or `i >= self.extent(d)`.
     pub const fn fix(self: &MdSpan<'a, T, R>, d: usize, i: usize) MdSpan<'a, T, {R - 1}>
         requires R >= 1
         panics if d >= R || i >= self.shape.extents[d]
@@ -1269,7 +1242,7 @@ extend<'a, T, const R: usize> MdSpan<'a, T, R> {
         }
     }
 
-    /// The elements in row-major index order, as `&'a T`.
+    /// Return a double-ended iterator over elements in lexicographic index order.
     pub const fn iter(self: &MdSpan<'a, T, R>) MdIter<'a, T, R>
         ensures |r| r.left == self.size()
     {
@@ -1326,7 +1299,7 @@ extend<'a, T, const R: usize> MdSpan<'a, T, R> {
 }
 
 extend<'a, T> MdSpan<'a, T, 2> {
-    /// The 2-D view with the two dimensions swapped: `t.get([j, i])` is `get([i, j])`. No copy.
+    /// Return a transposed 2D view swapping axes 0 and 1 in O(1) without copying data.
     pub const fn transpose(self: &MdSpan<'a, T, 2>) MdSpan<'a, T, 2>
         ensures |r| r.shape.extents[0] == self.shape.extents[1] && r.shape.extents[1] == self.shape.extents[0]
     {
@@ -1338,7 +1311,9 @@ extend<'a, T> MdSpan<'a, T, 2> {
 }
 
 extend<'a, T, const R: usize> MdSpanMut<'a, T, R> {
-    /// The `layout_right` view of `data`: the last index is contiguous. Err when the extents do not fit `data`.
+    /// Construct a mutable row-major (`layout_right`) view over `data`.
+    ///
+    /// Errors: returns [`MdSpanError::Overflow`] or [`MdSpanError::TooShort`] if `extents` does not fit `data`.
     pub const fn row_major(data: []'a mut T, extents: [usize; R]) Result<MdSpanMut<'a, T, R>, MdSpanError>
         panics if false
     {
@@ -1346,7 +1321,9 @@ extend<'a, T, const R: usize> MdSpanMut<'a, T, R> {
         return MdSpanMut::<'a, T, R>::checked(data, shape);
     }
 
-    /// The `layout_left` view of `data`: the first index is contiguous. Err when the extents do not fit `data`.
+    /// Construct a mutable column-major (`layout_left`) view over `data`.
+    ///
+    /// Errors: returns [`MdSpanError::Overflow`] or [`MdSpanError::TooShort`] if `extents` does not fit `data`.
     pub const fn col_major(data: []'a mut T, extents: [usize; R]) Result<MdSpanMut<'a, T, R>, MdSpanError>
         panics if false
     {
@@ -1354,9 +1331,9 @@ extend<'a, T, const R: usize> MdSpanMut<'a, T, R> {
         return MdSpanMut::<'a, T, R>::checked(data, shape);
     }
 
-    /// The `layout_stride` view of `data` with `strides` in elements; a stride may be 0, and then index tuples
-    /// that differ only in that dimension write one element. Err when an index tuple maps outside `data` or a
-    /// size overflows.
+    /// Construct a mutable strided view with caller-supplied element `strides` (zero stride broadcasts).
+    ///
+    /// Errors: returns [`MdSpanError::Overflow`] or [`MdSpanError::TooShort`] if the span does not fit `data`.
     pub const fn strided(data: []'a mut T, extents: [usize; R], strides: [usize; R]) Result<
         MdSpanMut<'a, T, R>,
         MdSpanError
@@ -1374,7 +1351,6 @@ extend<'a, T, const R: usize> MdSpanMut<'a, T, R> {
         return Ok(MdSpanMut::<'a, T, R> { data: view, shape: shape });
     }
 
-    // The view of `shape` whose first element is at `offset`; the caller proves it is a sub-view of `self`.
     const fn sub<'s, const N: usize>(self: &'s mut MdSpanMut<'a, T, R>, shape: Shape<N>, offset: usize) MdSpanMut<
         's,
         T,
@@ -1390,14 +1366,16 @@ extend<'a, T, const R: usize> MdSpanMut<'a, T, R> {
         return MdSpanMut::<'s, T, N> { data: view, shape: shape };
     }
 
-    /// The number of dimensions, R.
+    /// Return the compile-time rank `R`.
     pub const fn rank(self: &MdSpanMut<'a, T, R>) usize
         ensures |r| r == R
     {
         return R;
     }
 
-    /// The extent of dimension `d`. Panics: `d >= R`.
+    /// Return the extent along dimension `d`.
+    ///
+    /// Panics: `d >= R`.
     pub const fn extent(self: &MdSpanMut<'a, T, R>, d: usize) usize
         panics if d >= R
         ensures |r| r == self.shape.extents[d]
@@ -1405,14 +1383,16 @@ extend<'a, T, const R: usize> MdSpanMut<'a, T, R> {
         return self.shape.extent(d);
     }
 
-    /// Every extent.
+    /// Return all `R` extents as an array.
     pub const fn extents(self: &MdSpanMut<'a, T, R>) [usize; R]
         ensures |r| r == self.shape.extents
     {
         return self.shape.extents;
     }
 
-    /// The stride of dimension `d` in elements. Panics: `d >= R`.
+    /// Return the element stride along dimension `d`.
+    ///
+    /// Panics: `d >= R`.
     pub const fn stride(self: &MdSpanMut<'a, T, R>, d: usize) usize
         panics if d >= R
         ensures |r| r == self.shape.strides[d]
@@ -1420,14 +1400,14 @@ extend<'a, T, const R: usize> MdSpanMut<'a, T, R> {
         return self.shape.stride(d);
     }
 
-    /// Every stride, in elements.
+    /// Return all `R` strides as an array.
     pub const fn strides(self: &MdSpanMut<'a, T, R>) [usize; R]
         ensures |r| r == self.shape.strides
     {
         return self.shape.strides;
     }
 
-    /// The number of index tuples: the product of the extents (1 for R = 0).
+    /// Return the total logical element count (product of all extents).
     pub const fn size(self: &MdSpanMut<'a, T, R>) usize
         ensures |r| r as int == if shape_non_empty(av(self.shape.extents), R as int) {
             shape_prod(av(self.shape.extents), R as int)
@@ -1438,15 +1418,14 @@ extend<'a, T, const R: usize> MdSpanMut<'a, T, R> {
         return self.shape.size();
     }
 
-    /// True when some extent is 0.
+    /// Return `true` if any extent is zero.
     pub const fn is_empty(self: &MdSpanMut<'a, T, R>) bool
         ensures |r| r == (self.data.len == 0)
     {
         return self.data.len == 0;
     }
 
-    /// The read-only view of the same elements; `self` cannot write while it lives. The layout queries,
-    /// `get_checked`, `get_unchecked`, `as_slice` and iteration are there.
+    /// Reborrow `self` as an immutable [`MdSpan`] for layout queries and read-only iteration.
     pub const fn as_view<'s>(self: &'s MdSpanMut<'a, T, R>) MdSpan<'s, T, R>
         ensures |r| r.shape == self.shape && r.data.len == self.data.len
     {
@@ -1454,7 +1433,7 @@ extend<'a, T, const R: usize> MdSpanMut<'a, T, R> {
         return MdSpan::<'s, T, R> { data: view, shape: self.shape };
     }
 
-    /// The elements in memory order when the view is contiguous (see `MdSpan::is_contiguous`), else None.
+    /// Return the underlying flat mutable slice when contiguous, or `None` otherwise.
     pub const fn as_mut_slice<'s>(self: &'s mut MdSpanMut<'a, T, R>) Option<[]'s mut T>
         panics if false
     {
@@ -1464,7 +1443,9 @@ extend<'a, T, const R: usize> MdSpanMut<'a, T, R> {
         return Some(unsafe SliceMut::<'s, T> { ptr: self.data.ptr, len: self.data.len });
     }
 
-    /// The element at `idx`. Panics: an index is not below its extent.
+    /// Return an immutable reference to the element at multi-index `idx`.
+    ///
+    /// Panics: any `idx[d] >= self.extent(d)`.
     pub const fn get(self: &MdSpanMut<'a, T, R>, idx: [usize; R]) &T
         panics if !shape_in_bounds(av(self.shape.extents), av(idx), R as int)
     {
@@ -1472,7 +1453,9 @@ extend<'a, T, const R: usize> MdSpanMut<'a, T, R> {
         return &self.data[offset];
     }
 
-    /// The element at `idx`, writable. Panics: an index is not below its extent.
+    /// Return a mutable reference to the element at multi-index `idx`.
+    ///
+    /// Panics: any `idx[d] >= self.extent(d)`.
     pub const fn get_mut(self: &mut MdSpanMut<'a, T, R>, idx: [usize; R]) &mut T
         panics if !shape_in_bounds(av(self.shape.extents), av(idx), R as int)
     {
@@ -1480,7 +1463,7 @@ extend<'a, T, const R: usize> MdSpanMut<'a, T, R> {
         return &mut self.data[offset];
     }
 
-    /// The element at `idx`, writable, or None when an index is not below its extent.
+    /// Return `Some(&mut T)` at multi-index `idx`, or `None` if any coordinate is out of bounds.
     pub const fn get_checked_mut(self: &mut MdSpanMut<'a, T, R>, idx: [usize; R]) Option<&mut T>
         ensures |r| r.is_some() == shape_in_bounds(av(self.shape.extents), av(idx), R as int)
     {
@@ -1490,14 +1473,18 @@ extend<'a, T, const R: usize> MdSpanMut<'a, T, R> {
         return None;
     }
 
-    /// The element at `idx`, writable, without bounds checks. Safety: every index is below its extent.
+    /// Return a mutable reference to the element at `idx` without bounds checks.
+    ///
+    /// Safety: every coordinate must satisfy `idx[d] < self.extent(d)`.
     pub unsafe const fn get_unchecked_mut(self: &mut MdSpanMut<'a, T, R>, idx: [usize; R]) &mut T
         panics if true
     {
         return &mut self.data.ptr[self.shape.offset_unchecked(idx)];
     }
 
-    /// Store `value` at `idx`, freeing the element it replaces. Panics: an index is not below its extent.
+    /// Assign `value` into the element at multi-index `idx`.
+    ///
+    /// Panics: any `idx[d] >= self.extent(d)`.
     pub const fn set(self: &mut MdSpanMut<'a, T, R>, idx: [usize; R], value: T)
         panics if !shape_in_bounds(av(self.shape.extents), av(idx), R as int)
     {
@@ -1505,8 +1492,9 @@ extend<'a, T, const R: usize> MdSpanMut<'a, T, R> {
         self.data[offset] = value;
     }
 
-    /// The writable view with dimension `d` narrowed to [lo, hi), renumbered from 0; it reborrows `self`.
-    /// Panics: `d >= R`, `lo > hi` or `hi > extent(d)`.
+    /// Narrow dimension `d` to half-open range `[lo, hi)`, returning a mutable sub-view of the same rank.
+    ///
+    /// Panics: `d >= R`, `lo > hi`, or `hi > self.extent(d)`.
     pub const fn slice_dim(self: &mut MdSpanMut<'a, T, R>, d: usize, lo: usize, hi: usize) MdSpanMut<T, R>
         panics if d >= R || lo > hi || hi > self.shape.extents[d]
     {
@@ -1526,8 +1514,9 @@ extend<'a, T, const R: usize> MdSpanMut<'a, T, R> {
         shape2_unfold(av(self.shape.extents), av(self.shape.strides));
     }
 
-    /// The writable rank R - 1 view of the elements whose index in dimension `d` is `i`; it reborrows `self`.
-    /// `R = 0` is a compile error. Panics: `d >= R` or `i >= extent(d)`.
+    /// Fix dimension `d` at index `i`, returning a mutable hyperplane view of rank `R - 1`.
+    ///
+    /// Panics: `d >= R` or `i >= self.extent(d)`.
     pub const fn fix(self: &mut MdSpanMut<'a, T, R>, d: usize, i: usize) MdSpanMut<T, {R - 1}>
         requires R >= 1
         panics if d >= R || i >= self.shape.extents[d]
@@ -1538,7 +1527,7 @@ extend<'a, T, const R: usize> MdSpanMut<'a, T, R> {
 }
 
 extend<'a, T> MdSpanMut<'a, T, 2> {
-    /// The writable 2-D view with the two dimensions swapped; it reborrows `self`. No copy.
+    /// Return a mutable transposed 2D view swapping axes 0 and 1 in O(1) without copying data.
     pub const fn transpose(self: &mut MdSpanMut<'a, T, 2>) MdSpanMut<T, 2>
         ensures |r| r.shape.extents[0] == self.shape.extents[1] && r.shape.extents[1] == self.shape.extents[0]
     {
@@ -1563,7 +1552,6 @@ extend<'a, T, const R: usize> MdIter<'a, T, R> as Iterator<&'a T> {
         }
         self.left -= 1;
         if unlikely(self.front_run == 0) {
-            // Step the outer digits to the next run; `left > 0` proves it exists.
             let mut offset = self.front_offset.wrapping_sub(self.run_len.wrapping_mul(self.step));
             let mut d = self.outer;
             while d > 0
@@ -1616,7 +1604,6 @@ extend<'a, T, const R: usize> MdIter<'a, T, R> as DoubleEndedIterator<&'a T> {
         }
         self.left -= 1;
         if unlikely(self.back_run == 0) {
-            // Step the outer digits to the previous run; `left > 0` proves it exists.
             let mut offset = self.back_offset.wrapping_add(self.run_len.wrapping_mul(self.step));
             let mut d = self.outer;
             while d > 0
@@ -1661,7 +1648,6 @@ unsafe extend<'a, T: Sync, const R: usize> MdIter<'a, T, R> as Send {}
 
 unsafe extend<'a, T: Sync, const R: usize> MdIter<'a, T, R> as Sync {}
 
-// Appends dimension `d` and the ones after it of the elements from `offset` as nested lists.
 fn fmt_dim<T: Format>(out: &mut String, data: []T, shape: []usize, strides: []usize, d: usize, offset: usize)
     requires d <= shape.len && shape.len == strides.len
     panics if true
@@ -1683,11 +1669,8 @@ fn fmt_dim<T: Format>(out: &mut String, data: []T, shape: []usize, strides: []us
 }
 
 extend<'a, T: Format, const R: usize> MdSpan<'a, T, R> as Format {
-    /// Nested lists in row-major index order, one level per dimension: `[[1, 2, 3], [4, 5, 6]]` for extents
-    /// [2, 3]; the element alone for R = 0.
     pub fn fmt(self: &MdSpan<'a, T, R>) String {
         let mut out = String::new();
-        // An empty view may hold any strides; with zero strides the walk computes no offset.
         let strides: [usize; R] = if self.data.len == 0 {
             [0; R]
         } else {
@@ -1699,7 +1682,6 @@ extend<'a, T: Format, const R: usize> MdSpan<'a, T, R> as Format {
 }
 
 extend<'a, T: Format, const R: usize> MdSpanMut<'a, T, R> as Format {
-    /// The `MdSpan` form of the same elements.
     pub fn fmt(self: &MdSpanMut<'a, T, R>) String {
         return self.as_view().fmt();
     }

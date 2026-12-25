@@ -1,14 +1,7 @@
-// Files and directories of std::platform: `open` gives a `File` that owns its native handle (a descriptor,
-// or a Win32 HANDLE) and closes it when dropped; path operations take `str` paths and convert them to the
-// native form inside (UTF-16 on Windows). Every call returns a `Result` with an `IoError`; an interrupted
-// call runs again inside. POSIX (macOS, iOS, Linux, Android) goes through libc, Windows through the Win32
-// API, WASI through std::rt::libc, which has no permission bits and no file locks: those calls are
-// Unsupported there. Unstable, internal to std and the compiler.
-//
-// Time of check to time of use: a path names whatever file is there at the moment of each call. A `stat`
-// followed by an `open`, or a `read_dir` followed by an operation on an entry, can see two different
-// files when another process renames, removes or replaces one in between, and a symbolic link swapped in
-// redirects any call that follows links. Decide on a handle (`File::metadata`) when that matters.
+// Filesystem handles, metadata, directory iteration, symlinks, file locks, and path operations
+// across POSIX (`libc`), Windows (Win32 UTF-16 API), and WASI (`std::rt::libc`).
+// All operations return `Result<_, IoError>` and retry `EINTR`; WASI lacks permission bits and locks.
+
 import errno;
 import fcntl;
 import sc_io;
@@ -19,8 +12,6 @@ import unistd;
 import std::platform::clock;
 import std::platform::error;
 import std::platform::path;
-
-// ---- C bindings: POSIX and WASI ---------------------------------------------------------------------
 
 @platform(macos | ios)
 type mode_t = u16;
@@ -35,8 +26,6 @@ extern "C" "time.h" {
     }
 }
 
-// `struct stat` as the build's feature level (`_POSIX_C_SOURCE=200809L`) declares it: Darwin then names
-// the times `st_mtime` and `st_mtimensec`.
 @platform(macos | ios)
 extern "C" "sys/stat.h" {
     struct stat {
@@ -239,8 +228,6 @@ extern "C" "fcntl.h" {
     const AT_FDCWD: i32;
 }
 
-// The length of `dirent.d_name`, per platform: the directory reader views the name through a pointer
-// to that array.
 @platform(macos | ios)
 const D_NAME_LEN: usize = 1024;
 @platform(linux | android)
@@ -268,8 +255,6 @@ extern "C" "dirent.h" {
         pub d_name: [char; D_NAME_LEN],
     }
 }
-// The build's feature level hides the DT_* names on Darwin and glibc; both define them as these values,
-// which their kernels' directory entries carry.
 @platform(macos | ios | linux | android)
 const DT_DIR: u8 = 4;
 @platform(macos | ios | linux | android)
@@ -324,8 +309,6 @@ extern "C" "fcntl.h" {
     const F_UNLCK: i32;
 }
 
-// ---- C bindings: Windows ----------------------------------------------------------------------------
-
 @platform(windows)
 extern "C" "windows.h" {
     @import("FILETIME")
@@ -364,7 +347,6 @@ extern "C" "windows.h" {
         pub cFileName: [u16; 260],
         pub cAlternateFileName: [u16; 14],
     }
-    // `Offset` and `OffsetHigh` are the members of an anonymous union that overlays `Pointer`.
     @import("OVERLAPPED")
     struct OVERLAPPED {
         pub Internal: usize,
@@ -379,8 +361,6 @@ extern "C" "windows.h" {
         pub quad: i64,
     }
 
-    // A `DWORD *` parameter is `*mut void`: DWORD is C `unsigned long`, which no Super-C type spells, and a
-    // call converts its argument through `void *`.
     fn CreateFileW(
         path: *const u16,
         access: u32,
@@ -477,91 +457,114 @@ extern "C" "windows.h" {
     const FSCTL_GET_REPARSE_POINT: u32 = 0x000900A8;
 }
 
-// `FileAttributeTagInfo` of FILE_INFO_BY_HANDLE_CLASS.
 @platform(windows)
 const FILE_ATTRIBUTE_TAG_INFO_CLASS: i32 = 9;
 
-// ---- Types ------------------------------------------------------------------------------------------
-
-/// The native handle a `File` owns: a descriptor on POSIX and WASI, a HANDLE on Windows.
+/// Native OS file handle (`i32` file descriptor on POSIX and WASI).
 @platform(!windows)
 pub type RawHandle = i32;
-/// The native handle a `File` owns: a descriptor on POSIX and WASI, a HANDLE on Windows.
+/// Native OS file handle (Win32 `HANDLE` on Windows).
 @platform(windows)
 pub type RawHandle = *mut void;
 
-/// How `open` opens a file. Every field defaults to false (zero): `OpenOptions { read: true }` reads an
-/// existing file. `mode` is the POSIX permission bits of a file `open` creates, before the umask; 0 means
-/// 0o666. Windows and WASI ignore `mode`.
+/// Options controlling how [`open`] opens or creates a file (all flags default to `false`/`0`).
 pub struct OpenOptions {
+    /// Open the file for reading.
     pub read: bool,
+    /// Open the file for writing.
     pub write: bool,
-    pub append: bool, // every write goes to the end of the file
+    /// Append every write atomically to the end of the file.
+    pub append: bool,
+    /// Truncate an existing file to zero length on open.
     pub truncate: bool,
+    /// Create the file if it does not already exist.
     pub create: bool,
-    pub create_new: bool, // create, and fail with AlreadyExists when the file exists
+    /// Create a new file, failing with `AlreadyExists` if the path exists.
+    pub create_new: bool,
+    /// POSIX permission mode before umask (`0` defaults to `0o666`; ignored on Windows and WASI).
     pub mode: u32,
 }
 
-/// An open file, directory or pipe end. Dropping it closes the handle, which also releases its lock.
+/// Owned open file, directory, or pipe handle (`O_CLOEXEC` / non-inheritable).
+///
+/// Ownership: Closes the handle and releases any held file lock on drop.
 @no_const
 pub struct File {
     raw: RawHandle,
 }
 
-/// Where `File::seek` counts from.
+/// Origin offset for [`File::seek`].
 pub enum SeekFrom {
+    /// Byte offset forward from the start of the file.
     Start(u64),
+    /// Signed byte offset relative to the current cursor position.
     Current(i64),
+    /// Signed byte offset relative to the end of the file.
     End(i64),
 }
 
-/// The kind of a file system entry.
+/// Category of a filesystem entry returned in [`Metadata`] and [`DirEntry`].
 @derive(Eq, Format)
 pub enum FileKind {
+    /// Regular file.
     File,
+    /// Directory.
     Dir,
+    /// Symbolic link.
     Symlink,
-    /// Windows only: a symbolic link or junction to a directory, which `rmdir` removes without touching its
-    /// target. POSIX and WASI report every link as `Symlink`.
+    /// Windows directory symbolic link or junction (removed via [`rmdir`] without touching target).
     DirSymlink,
+    /// Special entry (FIFO, socket, device node, or unknown type).
     Other,
 }
 
-/// What `stat`, `lstat` and `File::metadata` report. Times are nanoseconds since the Unix epoch (UTC), in
-/// 100 ns steps on Windows. `dev` and `ino` name the file: two paths with equal pairs are one file (the
-/// volume serial number and file index on Windows).
+/// File metadata returned by [`stat`], [`lstat`], and [`File::metadata`].
 pub struct Metadata {
+    /// Filesystem entry category.
     pub kind: FileKind,
+    /// Logical file size in bytes.
     pub size: u64,
-    /// POSIX permission bits (`0o7777` mask); on Windows 0o444 for a read-only file, else 0o666.
+    /// POSIX permission bits (`0o7777` mask; `0o444` read-only or `0o666` writable on Windows).
     pub permissions: u32,
+    /// Last modification time in nanoseconds since the Unix epoch (UTC).
     pub modified_ns: i64,
+    /// Last access time in nanoseconds since the Unix epoch (UTC).
     pub accessed_ns: i64,
-    /// None where the file system records no creation time (Linux `stat`, WASI).
+    /// Creation time in nanoseconds since the Unix epoch, or `None` when unsupported (Linux/WASI).
     pub created_ns: Option<i64>,
+    /// Device or volume identifier paired with `ino` to test file identity.
     pub dev: u64,
+    /// Inode or file-index identifier paired with `dev` to test file identity.
     pub ino: u64,
+    /// Hard-link count referencing this file.
     pub links: u64,
 }
 
-/// A time `set_times` gives a file.
+/// Timestamp specification passed to [`set_times`].
 @derive(Eq)
 pub enum FileTime {
+    /// Set timestamp to the current system time.
     Now,
+    /// Leave the existing timestamp unchanged.
     Keep,
-    At(i64), // nanoseconds since the Unix epoch
+    /// Set timestamp to exact nanoseconds since the Unix epoch (UTC).
+    At(i64),
 }
 
-/// One of the process's standard streams.
+/// Standard process stream selector for [`std_handle`].
 @derive(Eq)
 pub enum StdStream {
+    /// Standard input (`stdin`).
     Input,
+    /// Standard output (`stdout`).
     Output,
+    /// Standard error (`stderr`).
     Error,
 }
 
-/// An open directory: its entries one by one, without `.` and `..`. Closed when dropped.
+/// Open directory listing iterator yielding entries excluding `.` and `..`.
+///
+/// Ownership: Closes the directory handle on drop.
 @no_const
 pub struct ReadDir {
     state: DirState,
@@ -573,22 +576,23 @@ struct DirState {
 }
 @platform(windows)
 struct DirState {
-    pub find: *mut void, // INVALID_HANDLE_VALUE for an empty listing
+    pub find: *mut void,
     pub data: WIN32_FIND_DATAW,
-    pub pending: bool, // `data` holds an entry `next` has not returned yet
-    pub name: String, // the UTF-8 name of the last entry: one buffer for the whole listing
+    pub pending: bool,
+    pub name: String,
 }
 
-/// One entry of a `ReadDir`, valid until the next call of `next`.
+/// Borrowed directory entry returned by [`ReadDir::next`], valid until the next iteration.
 pub struct DirEntry<'a> {
+    /// Entry filename relative to the listed directory.
     pub name: str<'a>,
-    /// None when the directory listing does not say (some POSIX file systems): `lstat` the entry.
+    /// Entry type when provided by the directory stream, or `None` (caller may call [`lstat`]).
     pub kind: Option<FileKind>,
 }
 
-// ---- Opening and the File handle --------------------------------------------------------------------
-
-/// Open `path` as `opts` says. The handle is not inherited by child processes.
+/// Opens or creates `path` according to `opts` with close-on-exec / non-inheritable handle.
+///
+/// Errors: Returns [`IoError`] on invalid path, permissions, or OS open failure.
 @platform(!windows)
 pub fn open(path: str, opts: OpenOptions) Result<File, IoError> {
     let np = path::native(path, IoOp::Open)?;
@@ -615,7 +619,6 @@ pub fn open(path: str, opts: OpenOptions) Result<File, IoError> {
     } else {
         opts.mode
     };
-    // Bounded by the signals that interrupt the open (of a FIFO, a slow device).
     loop {
         let fd = unsafe fcntl::open(np.ptr(), flags | fcntl::O_CLOEXEC, mode);
         if fd >= 0 {
@@ -626,7 +629,9 @@ pub fn open(path: str, opts: OpenOptions) Result<File, IoError> {
         }
     }
 }
-/// Open `path` as `opts` says. The handle is not inherited by child processes.
+/// Opens or creates `path` according to `opts` via Win32 `CreateFileW`.
+///
+/// Errors: Returns [`IoError`] on invalid path, permissions, or OS open failure.
 @platform(windows)
 pub fn open(path: str, opts: OpenOptions) Result<File, IoError> {
     let np = path::native(path, IoOp::Open)?;
@@ -634,7 +639,6 @@ pub fn open(path: str, opts: OpenOptions) Result<File, IoError> {
     if opts.read {
         access = access | GENERIC_READ;
     }
-    // FILE_WRITE_DATA (in GENERIC_WRITE) would turn appends into writes at the file position.
     if opts.append {
         access = access | FILE_APPEND_DATA | FILE_WRITE_ATTRIBUTES | SYNCHRONIZE;
     } else if opts.write {
@@ -651,7 +655,6 @@ pub fn open(path: str, opts: OpenOptions) Result<File, IoError> {
     } else {
         OPEN_EXISTING
     };
-    // Backup semantics opens a directory too, as POSIX `open` does for reading.
     let h = unsafe CreateFileW(np.ptr(), access, SHARE_ALL, null, disposition, FILE_FLAG_BACKUP_SEMANTICS, null);
     if h == INVALID_HANDLE_VALUE {
         return fail::<File>(IoOp::Open);
@@ -662,8 +665,10 @@ pub fn open(path: str, opts: OpenOptions) Result<File, IoError> {
 @platform(windows)
 const SHARE_ALL: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
 
-/// The native handle of standard stream `s`, owned by the process: wrap it with `File::from_raw` only to
-/// release it again with `File::into_raw`. NotFound on Windows when the process has no such stream.
+/// Returns the process-owned native handle for standard stream `s`.
+///
+/// If wrapped via [`File::from_raw`], callers must release it with [`File::into_raw`] rather
+/// than closing the standard descriptor.
 @platform(!windows)
 pub const fn std_handle(s: StdStream) Result<RawHandle, IoError> {
     return Ok(
@@ -674,8 +679,7 @@ pub const fn std_handle(s: StdStream) Result<RawHandle, IoError> {
         },
     );
 }
-/// The native handle of standard stream `s`, owned by the process: wrap it with `File::from_raw` only to
-/// release it again with `File::into_raw`. NotFound on Windows when the process has no such stream.
+/// Returns the process-owned Win32 handle for standard stream `s`, or `NotFound` if detached.
 @platform(windows)
 pub fn std_handle(s: StdStream) Result<RawHandle, IoError> {
     let which = switch s {
@@ -693,9 +697,9 @@ pub fn std_handle(s: StdStream) Result<RawHandle, IoError> {
     return Ok(h);
 }
 
-// ---- Metadata ---------------------------------------------------------------------------------------
-
-/// The metadata of the file `path` names, following symbolic links.
+/// Returns [`Metadata`] for `path`, following symbolic links.
+///
+/// Errors: Returns [`IoError`] if `path` does not exist or cannot be inspected.
 @platform(!windows)
 pub fn stat(path: str) Result<Metadata, IoError> {
     let np = path::native(path, IoOp::Stat)?;
@@ -705,13 +709,17 @@ pub fn stat(path: str) Result<Metadata, IoError> {
     }
     return Ok(metadata_of(&st));
 }
-/// The metadata of the file `path` names, following symbolic links.
+/// Returns [`Metadata`] for `path`, following symbolic links.
+///
+/// Errors: Returns [`IoError`] if `path` does not exist or cannot be inspected.
 @platform(windows)
 pub fn stat(path: str) Result<Metadata, IoError> {
     return stat_windows(path, false);
 }
 
-/// The metadata of `path` itself: a symbolic link reports as one, not as its target.
+/// Returns [`Metadata`] for `path` without following a final symbolic link.
+///
+/// Errors: Returns [`IoError`] if `path` does not exist or cannot be inspected.
 @platform(!windows)
 pub fn lstat(path: str) Result<Metadata, IoError> {
     let np = path::native(path, IoOp::Stat)?;
@@ -721,14 +729,14 @@ pub fn lstat(path: str) Result<Metadata, IoError> {
     }
     return Ok(metadata_of(&st));
 }
-/// The metadata of `path` itself: a symbolic link reports as one, not as its target.
+/// Returns [`Metadata`] for `path` without following a final symbolic link or junction.
+///
+/// Errors: Returns [`IoError`] if `path` does not exist or cannot be inspected.
 @platform(windows)
 pub fn lstat(path: str) Result<Metadata, IoError> {
     return stat_windows(path, true);
 }
 
-// Windows `stat` (`link` false) or `lstat`: one handle that asks for no access, so no sharing mode of
-// another opener refuses it, and a directory opens too.
 @platform(windows)
 fn stat_windows(path: str, link: bool) Result<Metadata, IoError> {
     let np = path::native(path, IoOp::Stat)?;
@@ -773,7 +781,6 @@ const fn metadata_of(st: &stat) Metadata {
     };
 }
 
-// The modification, access and creation times of `st`.
 @platform(macos | ios)
 const fn times_of(st: &stat) (i64, i64, Option<i64>) {
     return (
@@ -816,9 +823,9 @@ fn kind_of_attributes(attributes: u32, tag: u32) FileKind {
     return File;
 }
 
-// ---- Directories ------------------------------------------------------------------------------------
-
-/// Open directory `path` for listing.
+/// Opens directory `path` for entry iteration via [`ReadDir`].
+///
+/// Errors: Returns [`IoError`] if `path` is missing, not a directory, or unreadable.
 @platform(!windows)
 pub fn read_dir(path: str) Result<ReadDir, IoError> {
     let np = path::native(path, IoOp::ReadDir)?;
@@ -828,7 +835,9 @@ pub fn read_dir(path: str) Result<ReadDir, IoError> {
     }
     return Ok(ReadDir::adopt(DirState { dir: d }));
 }
-/// Open directory `path` for listing.
+/// Opens directory `path` for entry iteration via [`ReadDir`].
+///
+/// Errors: Returns [`IoError`] if `path` is missing, not a directory, or unreadable.
 @platform(windows)
 pub fn read_dir(path: str) Result<ReadDir, IoError> {
     let mut pattern = String::with_capacity(path.len() + 2);
@@ -846,7 +855,6 @@ pub fn read_dir(path: str) Result<ReadDir, IoError> {
     };
     st.find = unsafe FindFirstFileW(np.ptr(), &mut st.data);
     if st.find == INVALID_HANDLE_VALUE {
-        // An existing directory with no entry at all (a drive root) is an empty listing.
         if unsafe GetLastError() != ERROR_FILE_NOT_FOUND {
             return fail::<ReadDir>(IoOp::ReadDir);
         }
@@ -856,7 +864,9 @@ pub fn read_dir(path: str) Result<ReadDir, IoError> {
     return Ok(ReadDir::adopt(st));
 }
 
-/// Create directory `path` (mode 0o775 before the umask on POSIX). AlreadyExists when anything is there.
+/// Creates directory `path` (mode `0o775` before umask on POSIX).
+///
+/// Errors: Returns `AlreadyExists` if any entry already exists at `path`.
 @platform(!windows)
 pub fn mkdir(path: str) Result<Unit, IoError> {
     let np = path::native(path, IoOp::CreateDir)?;
@@ -865,7 +875,9 @@ pub fn mkdir(path: str) Result<Unit, IoError> {
     }
     return done();
 }
-/// Create directory `path` (mode 0o775 before the umask on POSIX). AlreadyExists when anything is there.
+/// Creates directory `path`.
+///
+/// Errors: Returns `AlreadyExists` if any entry already exists at `path`.
 @platform(windows)
 pub fn mkdir(path: str) Result<Unit, IoError> {
     let np = path::native(path, IoOp::CreateDir)?;
@@ -875,9 +887,9 @@ pub fn mkdir(path: str) Result<Unit, IoError> {
     return done();
 }
 
-/// Create directory `path` and every missing parent (`mkdir -p`). Succeeds when `path` already is a
-/// directory, also when another process creates it at the same time; AlreadyExists when it is another
-/// kind of file.
+/// Creates directory `path` and any missing parent directories (`mkdir -p`).
+///
+/// Succeeds if `path` already exists as a directory; returns `AlreadyExists` for non-directories.
 pub fn mkdir_all(path: str) Result<Unit, IoError> {
     let r = mkdir(path);
     if r.is_ok() {
@@ -885,8 +897,6 @@ pub fn mkdir_all(path: str) Result<Unit, IoError> {
     }
     let e = r.unwrap_err();
     if e.kind == IoErrorKind::AlreadyExists || e.kind == IoErrorKind::PermissionDenied {
-        // An existing directory answers either way: a read-only parent refuses with PermissionDenied
-        // before it looks at the name.
         if let Ok(m) = stat(path) {
             if m.kind == FileKind::Dir {
                 return done();
@@ -898,7 +908,6 @@ pub fn mkdir_all(path: str) Result<Unit, IoError> {
     if e.kind != IoErrorKind::NotFound || cut == 0 {
         return Err(e);
     }
-    // Each level shortens the path by at least one component.
     mkdir_all(path.slice(0, cut))?;
     let again = mkdir(path);
     if again.is_err() && stat(path).map(|m: Metadata| m.kind == FileKind::Dir).unwrap_or(false) {
@@ -907,8 +916,6 @@ pub fn mkdir_all(path: str) Result<Unit, IoError> {
     return again;
 }
 
-// The length of the parent of `p` (trailing separators and the last component cut, then the separators
-// before it); 0 when `p` has no parent to create.
 const fn parent_len(p: str) usize {
     let mut k = p.len();
     while k > 0 && path::is_separator(p.byte_at(k - 1)) {
@@ -921,12 +928,14 @@ const fn parent_len(p: str) usize {
         k -= 1;
     }
     if k == 1 && path::is_separator(p.byte_at(0)) {
-        return 0; // the root
+        return 0;
     }
     return k;
 }
 
-/// Remove the empty directory `path` (on Windows also a directory symbolic link or junction).
+/// Removes the empty directory at `path`.
+///
+/// Errors: Returns [`IoError`] if `path` is missing, non-empty, or not a directory.
 @platform(!windows)
 pub fn rmdir(path: str) Result<Unit, IoError> {
     let np = path::native(path, IoOp::RemoveDir)?;
@@ -935,7 +944,9 @@ pub fn rmdir(path: str) Result<Unit, IoError> {
     }
     return done();
 }
-/// Remove the empty directory `path` (on Windows also a directory symbolic link or junction).
+/// Removes the empty directory, directory symlink, or junction at `path`.
+///
+/// Errors: Returns [`IoError`] if `path` is missing, non-empty, or cannot be removed.
 @platform(windows)
 pub fn rmdir(path: str) Result<Unit, IoError> {
     let np = path::native(path, IoOp::RemoveDir)?;
@@ -945,8 +956,9 @@ pub fn rmdir(path: str) Result<Unit, IoError> {
     return done();
 }
 
-/// Remove the name `path` of a file or a symbolic link (never its target). Windows refuses a read-only
-/// file: PermissionDenied (`remove_all` clears the flag first).
+/// Unlinks the file or symbolic link at `path` without touching any symlink target.
+///
+/// Errors: Returns [`IoError`] on missing path or permission failure.
 @platform(!windows)
 pub fn unlink(path: str) Result<Unit, IoError> {
     let np = path::native(path, IoOp::Unlink)?;
@@ -955,8 +967,9 @@ pub fn unlink(path: str) Result<Unit, IoError> {
     }
     return done();
 }
-/// Remove the name `path` of a file or a symbolic link (never its target). Windows refuses a read-only
-/// file: PermissionDenied (`remove_all` clears the flag first).
+/// Deletes the file or file symlink at `path` (fails with `PermissionDenied` on read-only files).
+///
+/// Errors: Returns [`IoError`] on missing path or permission failure.
 @platform(windows)
 pub fn unlink(path: str) Result<Unit, IoError> {
     let np = path::native(path, IoOp::Unlink)?;
@@ -966,10 +979,9 @@ pub fn unlink(path: str) Result<Unit, IoError> {
     return done();
 }
 
-/// Remove `path` and everything under it (`rm -rf`): a symbolic link or junction is removed, never
-/// followed, and a read-only file is made writable first on Windows. A missing `path` succeeds. The walk
-/// goes on past a failure and returns the first one. Another process that creates entries in the tree
-/// while it runs can leave some behind (a failed `rmdir`).
+/// Recursively removes `path` without following symlinks (succeeds if `path` is already missing).
+///
+/// Errors: Continues past per-entry failures and returns the first [`IoError`] encountered.
 pub fn remove_all(path: str) Result<Unit, IoError> {
     let m = lstat(path);
     if m.is_err() {
@@ -983,8 +995,6 @@ pub fn remove_all(path: str) Result<Unit, IoError> {
     return remove_tree(&mut buf, Option::<FileKind>::Some(m.unwrap().kind));
 }
 
-// Remove the tree at `p` (restored on return) of kind `kind` (None: lstat it). Recursion depth is the
-// tree's depth: each level holds one open directory.
 fn remove_tree(p: &mut String, kind: Option<FileKind>) Result<Unit, IoError> {
     let k = if let Some(x) = kind {
         x
@@ -1009,7 +1019,6 @@ fn remove_tree(p: &mut String, kind: Option<FileKind>) Result<Unit, IoError> {
             return Err(opened.unwrap_err());
         }
         let mut d = opened.unwrap();
-        // Bounded by the entries of the directory.
         loop {
             let mut child_kind = Option::<FileKind>::None;
             {
@@ -1043,8 +1052,6 @@ fn remove_tree(p: &mut String, kind: Option<FileKind>) Result<Unit, IoError> {
     return first;
 }
 
-// Remove the file (`dir` false) or empty directory `p`; on Windows a read-only one loses its read-only
-// flag and is removed again.
 @platform(!windows)
 fn remove_writable(p: str, dir: bool) Result<Unit, IoError> {
     if dir {
@@ -1078,11 +1085,9 @@ fn remove_writable(p: str, dir: bool) Result<Unit, IoError> {
     return r;
 }
 
-// ---- Names and links --------------------------------------------------------------------------------
-
-/// Rename `from` to `to`, replacing a file at `to`. On Windows a `to` that is a running executable, which
-/// Windows will not replace, is renamed aside to `<to>.old` first (removed by the next such rename that
-/// finds it free), so a program can replace itself.
+/// Atomically renames `from` to `to`, replacing an existing destination file.
+///
+/// Errors: Returns [`IoError`] on missing source, cross-device move, or permission failure.
 @platform(!windows)
 pub fn rename(from: str, to: str) Result<Unit, IoError> {
     let a = path::native(from, IoOp::Rename)?;
@@ -1092,9 +1097,9 @@ pub fn rename(from: str, to: str) Result<Unit, IoError> {
     }
     return done();
 }
-/// Rename `from` to `to`, replacing a file at `to`. On Windows a `to` that is a running executable, which
-/// Windows will not replace, is renamed aside to `<to>.old` first (removed by the next such rename that
-/// finds it free), so a program can replace itself.
+/// Renames `from` to `to`, moving a locked running executable aside to `<to>.old` if needed.
+///
+/// Errors: Returns [`IoError`] on missing source or OS rename failure.
 @platform(windows)
 pub fn rename(from: str, to: str) Result<Unit, IoError> {
     let a = path::native(from, IoOp::Rename)?;
@@ -1103,8 +1108,6 @@ pub fn rename(from: str, to: str) Result<Unit, IoError> {
         return done();
     }
     let e = error::last_error(IoOp::Rename);
-    // Windows refuses to delete or overwrite a running image but lets it be renamed: the mapped section
-    // holds the file object, not the name.
     let mut side = String::from_str(to);
     side.push_str(".old");
     let s = path::native(&side, IoOp::Rename)?;
@@ -1116,11 +1119,13 @@ pub fn rename(from: str, to: str) Result<Unit, IoError> {
         return done();
     }
     let e2 = error::last_error(IoOp::Rename);
-    unsafe MoveFileExW(s.ptr(), b.ptr(), MOVEFILE_REPLACE_EXISTING); // the name must not stay empty
+    unsafe MoveFileExW(s.ptr(), b.ptr(), MOVEFILE_REPLACE_EXISTING);
     return Err(e2);
 }
 
-/// Give the file `from` the second name `to` (a hard link).
+/// Creates a hard link at `to` referencing the same underlying file as `from`.
+///
+/// Errors: Returns [`IoError`] on missing source, existing destination, or cross-device failure.
 @platform(!windows)
 pub fn link(from: str, to: str) Result<Unit, IoError> {
     let a = path::native(from, IoOp::Link)?;
@@ -1130,7 +1135,9 @@ pub fn link(from: str, to: str) Result<Unit, IoError> {
     }
     return done();
 }
-/// Give the file `from` the second name `to` (a hard link).
+/// Creates a hard link at `to` referencing the same underlying file as `from`.
+///
+/// Errors: Returns [`IoError`] on missing source, existing destination, or OS failure.
 @platform(windows)
 pub fn link(from: str, to: str) Result<Unit, IoError> {
     let a = path::native(from, IoOp::Link)?;
@@ -1141,9 +1148,9 @@ pub fn link(from: str, to: str) Result<Unit, IoError> {
     return done();
 }
 
-/// Create the symbolic link `link` whose text is `target`. On Windows a link to an existing directory is
-/// a directory link, and creating one needs developer mode or the symbolic-link privilege
-/// (PermissionDenied otherwise).
+/// Creates a symbolic link at `link` pointing to `target`.
+///
+/// Errors: Returns [`IoError`] if `link` already exists or creation fails.
 @platform(!windows)
 pub fn symlink(target: str, link: str) Result<Unit, IoError> {
     let a = path::native(target, IoOp::Symlink)?;
@@ -1153,14 +1160,13 @@ pub fn symlink(target: str, link: str) Result<Unit, IoError> {
     }
     return done();
 }
-/// Create the symbolic link `link` whose text is `target`. On Windows a link to an existing directory is
-/// a directory link, and creating one needs developer mode or the symbolic-link privilege
-/// (PermissionDenied otherwise).
+/// Creates a symbolic link at `link` pointing to `target` (requires developer mode or privilege).
+///
+/// Errors: Returns `PermissionDenied` without symlink privilege or [`IoError`] on OS failure.
 @platform(windows)
 pub fn symlink(target: str, link: str) Result<Unit, IoError> {
     let a = path::native(target, IoOp::Symlink)?;
     let b = path::native(link, IoOp::Symlink)?;
-    // A relative target names a path from the link's directory: resolve it there to find its kind.
     let mut flags = SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE;
     let mut probe = String::new();
     if !path::is_absolute(target) {
@@ -1181,7 +1187,9 @@ pub fn symlink(target: str, link: str) Result<Unit, IoError> {
     return done();
 }
 
-/// The text of symbolic link `path` (the link need not resolve). InvalidInput when `path` is no link.
+/// Reads the target path stored in symbolic link `path`.
+///
+/// Errors: Returns `InvalidInput` if `path` is not a symbolic link or [`IoError`] on failure.
 @platform(!windows)
 pub fn readlink(path: str) Result<String, IoError> {
     let np = path::native(path, IoOp::ReadLink)?;
@@ -1195,8 +1203,6 @@ pub fn readlink(path: str) Result<String, IoError> {
         out.push_bytes(unsafe Slice::<u8> { ptr: ((&small[0]) as *const char) as *const u8, len: n as usize });
         return Ok(out);
     }
-    // A text that fills the buffer may be cut: read it again into a buffer that doubles each pass, up to
-    // a size no file system allows.
     let mut cap: usize = 4096;
     while cap <= 1 << 20 {
         let mut out = String::with_capacity(cap);
@@ -1212,7 +1218,9 @@ pub fn readlink(path: str) Result<String, IoError> {
     }
     return Err(IoError::new(IoErrorKind::LimitExceeded, IoOp::ReadLink));
 }
-/// The text of symbolic link `path` (the link need not resolve). InvalidInput when `path` is no link.
+/// Reads the target path stored in symbolic link or reparse point `path`.
+///
+/// Errors: Returns `InvalidInput` if `path` is not a link or [`IoError`] on failure.
 @platform(windows)
 pub fn readlink(path: str) Result<String, IoError> {
     let np = path::native(path, IoOp::ReadLink)?;
@@ -1222,7 +1230,6 @@ pub fn readlink(path: str) Result<String, IoError> {
         return fail::<String>(IoOp::ReadLink);
     }
     let f = File::adopt(h);
-    // MAXIMUM_REPARSE_DATA_BUFFER_SIZE: the largest reparse data a file holds.
     let mut buf = Vector::<u8>::new();
     buf.resize_default(16384);
     let mut got: u32 = 0;
@@ -1233,8 +1240,6 @@ pub fn readlink(path: str) Result<String, IoError> {
     return reparse_text(buf[0..got as usize]);
 }
 
-// The link text of REPARSE_DATA_BUFFER `b`: the print name, else the substitute name without its NT
-// prefix `\??\`. A symbolic link's path buffer starts at byte 20, after its flags; a junction's at 16.
 @platform(windows)
 fn reparse_text(b: []u8) Result<String, IoError> {
     let bad = Result::<String, IoError>::Err(IoError::new(IoErrorKind::InvalidInput, IoOp::ReadLink));
@@ -1249,11 +1254,11 @@ fn reparse_text(b: []u8) Result<String, IoError> {
     } else {
         return bad;
     };
-    let mut off = le16(b, 12) as usize; // the print name
+    let mut off = le16(b, 12) as usize;
     let mut len = le16(b, 14) as usize;
     let use_sub = len == 0;
     if use_sub {
-        off = le16(b, 8) as usize; // the substitute name
+        off = le16(b, 8) as usize;
         len = le16(b, 10) as usize;
     }
     if names > b.len() || off > b.len() - names || len > b.len() - names - off || len % 2 != 0 {
@@ -1284,13 +1289,12 @@ fn le32(b: []u8, i: usize) u32 {
     return le16(b, i) as u32 | le16(b, i + 2) as u32 << 16;
 }
 
-// Darwin's `realpath(3)` walks ancestors and fails with EPERM inside a sandboxed worktree; the kernel's
-// `F_GETPATH` resolves an open descriptor directly when `c_realpath` fails.
 @platform(macos | ios)
 const F_GETPATH: i32 = 50;
 
-/// The absolute path of `path`, which must exist. POSIX and WASI resolve every symbolic link and `..`;
-/// Windows makes the path absolute and normal (`..` folded) without resolving links, with '/' separators.
+/// Resolves `path` to its canonical absolute path, expanding all symlinks and `..`.
+///
+/// Errors: Returns [`IoError`] if `path` does not exist or cannot be resolved.
 @platform(macos | ios)
 pub fn realpath(path: str) Result<String, IoError> {
     let np = path::native(path, IoOp::RealPath)?;
@@ -1312,10 +1316,12 @@ pub fn realpath(path: str) Result<String, IoError> {
     out.advance_len(unsafe cstring::strnlen(r, 4096));
     return Ok(out);
 }
+/// Resolves `path` to its canonical absolute path, expanding all symlinks and `..`.
+///
+/// Errors: Returns [`IoError`] if `path` does not exist or cannot be resolved.
 @platform(linux | android | wasm)
 pub fn realpath(path: str) Result<String, IoError> {
     let np = path::native(path, IoOp::RealPath)?;
-    // PATH_MAX of Linux; Darwin's is 1024.
     let mut out = String::with_capacity(4096);
     let r = unsafe c_realpath(np.ptr(), out.spare_mut(4096) as *mut char);
     if r == null {
@@ -1324,13 +1330,12 @@ pub fn realpath(path: str) Result<String, IoError> {
     out.advance_len(unsafe cstring::strnlen(r, 4096));
     return Ok(out);
 }
-/// The absolute path of `path`, which must exist, with every symbolic link and `..` resolved. Windows gives
-/// the final path of the file it opens, in long names, with '/' separators and without the `\\?\` prefix:
-/// `C:/dir/file`, or `//server/share/file` for a share.
+/// Resolves `path` to its final long-name absolute path with `'/'` separators and no `\\?\` prefix.
+///
+/// Errors: Returns [`IoError`] if `path` does not exist or cannot be opened.
 @platform(windows)
 pub fn realpath(path: str) Result<String, IoError> {
     let np = path::native(path, IoOp::RealPath)?;
-    // No access: the handle only names the file, a directory too, the links followed.
     let h = unsafe CreateFileW(np.ptr(), 0, SHARE_ALL, null, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, null);
     if h == INVALID_HANDLE_VALUE {
         return fail::<String>(IoOp::RealPath);
@@ -1338,7 +1343,6 @@ pub fn realpath(path: str) Result<String, IoError> {
     let f = File::adopt(h);
     let mut buf = Vector::<u16>::new();
     let mut cap: u32 = 512;
-    // At most two passes: the second has the size the first reported.
     for _ in 0..3 {
         buf.clear();
         buf.resize_default(cap as usize);
@@ -1364,7 +1368,6 @@ pub fn realpath(path: str) Result<String, IoError> {
     return Err(IoError::new(IoErrorKind::Other, IoOp::RealPath));
 }
 
-// Whether the wide string `w` starts with the ASCII text `p`.
 @platform(windows)
 const fn wide_prefix(w: []u16, p: str) bool {
     if w.len() < p.len() {
@@ -1378,10 +1381,9 @@ const fn wide_prefix(w: []u16, p: str) bool {
     return true;
 }
 
-// ---- Permissions and times --------------------------------------------------------------------------
-
-/// Set the POSIX permission bits of `path` (`mode & 0o7777`), following links. Windows keeps only the
-/// owner's write bit: without it the file becomes read-only. Unsupported on WASI.
+/// Sets POSIX permission bits (`mode & 0o7777`) on `path`, following symbolic links.
+///
+/// Errors: Returns [`IoError`] if `chmod` fails.
 @platform(macos | ios | linux | android)
 pub fn set_permissions(path: str, mode: u32) Result<Unit, IoError> {
     let np = path::native(path, IoOp::SetPermissions)?;
@@ -1390,8 +1392,9 @@ pub fn set_permissions(path: str, mode: u32) Result<Unit, IoError> {
     }
     return done();
 }
-/// Set the POSIX permission bits of `path` (`mode & 0o7777`), following links. Windows keeps only the
-/// owner's write bit: without it the file becomes read-only. Unsupported on WASI.
+/// Updates the Windows read-only attribute on `path` from the owner-write bit of `mode`.
+///
+/// Errors: Returns [`IoError`] if attribute update fails.
 @platform(windows)
 pub fn set_permissions(path: str, mode: u32) Result<Unit, IoError> {
     let np = path::native(path, IoOp::SetPermissions)?;
@@ -1409,14 +1412,15 @@ pub fn set_permissions(path: str, mode: u32) Result<Unit, IoError> {
     }
     return done();
 }
-/// Set the POSIX permission bits of `path` (`mode & 0o7777`), following links. Windows keeps only the
-/// owner's write bit: without it the file becomes read-only. Unsupported on WASI.
+/// Always returns `Unsupported` on WASI.
 @platform(wasm)
 pub fn set_permissions(_path: str, _mode: u32) Result<Unit, IoError> {
     return Err(error::unsupported(IoOp::SetPermissions));
 }
 
-/// Set the access and modification times of `path`, following links (`touch`: both `FileTime::Now`).
+/// Sets access and modification timestamps on `path`, following symbolic links.
+///
+/// Errors: Returns [`IoError`] if `utimensat` fails.
 @platform(!windows)
 pub fn set_times(path: str, accessed: FileTime, modified: FileTime) Result<Unit, IoError> {
     let np = path::native(path, IoOp::SetTimes)?;
@@ -1426,7 +1430,9 @@ pub fn set_times(path: str, accessed: FileTime, modified: FileTime) Result<Unit,
     }
     return done();
 }
-/// Set the access and modification times of `path`, following links (`touch`: both `FileTime::Now`).
+/// Sets access and modification timestamps on `path`, following symbolic links.
+///
+/// Errors: Returns [`IoError`] if `SetFileTime` fails.
 @platform(windows)
 pub fn set_times(path: str, accessed: FileTime, modified: FileTime) Result<Unit, IoError> {
     let np = path::native(path, IoOp::SetTimes)?;
@@ -1475,7 +1481,6 @@ const fn timespec_of(t: FileTime) timespec {
     };
 }
 
-// `ns` as whole seconds (rounded down) and the nanoseconds past them.
 @platform(!windows)
 const fn split_ns(ns: i64) (i64, i64) {
     let sec = ns / 1000000000;
@@ -1502,12 +1507,11 @@ fn filetime_of(t: FileTime, now: FILETIME) FILETIME {
     };
 }
 
-// ---- Whole files and the temporary directory --------------------------------------------------------
-
-/// Make file `path` hold exactly `bytes`, creating missing parent directories: true when it was written,
-/// false when it already held them, so it keeps its modification time. The comparison reads through a
-/// 16 KiB stack buffer (no allocation); the write truncates the file and writes it in place, so a reader
-/// at the same time can see it partly written.
+/// Writes `bytes` to `path` only if the existing contents differ, returning `true` when written.
+///
+/// Preserves mtime when unchanged; overwrites in place via truncation when changed.
+///
+/// Errors: Returns [`IoError`] on read or write failure.
 pub fn publish(path: str, bytes: []u8) Result<bool, IoError> {
     if let Ok(mut f) = open(path, OpenOptions { read: true }) {
         if f.holds(bytes)? {
@@ -1519,7 +1523,6 @@ pub fn publish(path: str, bytes: []u8) Result<bool, IoError> {
     let mut f = if first.is_ok() {
         first.unwrap()
     } else {
-        // The parent directories exist for all but the first file written into each.
         let e = first.unwrap_err();
         let cut = parent_len(path);
         if e.kind != IoErrorKind::NotFound || cut == 0 {
@@ -1533,8 +1536,7 @@ pub fn publish(path: str, bytes: []u8) Result<bool, IoError> {
     return Ok(true);
 }
 
-/// The system's directory for temporary files, without a trailing separator: TMPDIR, else /tmp, on POSIX
-/// and WASI; GetTempPathW (TMP, TEMP, USERPROFILE, the Windows directory) with '/' separators on Windows.
+/// Returns the system temporary directory path without a trailing separator (`TMPDIR` or `/tmp`).
 @platform(!windows)
 pub fn temp_dir() Result<String, IoError> {
     let t = unsafe c_getenv("TMPDIR".ptr() as *const char);
@@ -1548,18 +1550,14 @@ pub fn temp_dir() Result<String, IoError> {
     }
     return Ok(out);
 }
-/// The system's directory for temporary files, without a trailing separator: TMPDIR, else /tmp, on POSIX
-/// and WASI; GetTempPathW (TMP, TEMP, USERPROFILE, the Windows directory) in long names (an 8.3 short name
-/// such as `RUNNER~1` spelled out, as `realpath` spells it) with '/' separators on Windows.
+/// Returns the long-name Windows temporary directory path with `'/'` separators.
 @platform(windows)
 pub fn temp_dir() Result<String, IoError> {
-    // MAX_PATH + 1: the most GetTempPathW returns.
     let mut short: [u16; 261] = [0; 261];
     let s = unsafe GetTempPathW(261, &mut short[0]);
     if s == 0 || s > 261 {
         return fail::<String>(IoOp::TempDir);
     }
-    // The longest path Windows takes, 32767 units and the NUL.
     let mut buf = Vector::<u16>::new();
     buf.resize_default(32768);
     let n = unsafe GetLongPathNameW(&short[0], buf.index_range_mut(0..32768).as_mut_ptr(), 32768);
@@ -1574,8 +1572,6 @@ pub fn temp_dir() Result<String, IoError> {
     return Ok(out);
 }
 
-// ---- Helpers ----------------------------------------------------------------------------------------
-
 const fn done() Result<Unit, IoError> {
     return Ok(Unit {});
 }
@@ -1584,9 +1580,7 @@ fn fail<T>(op: IoOp) Result<T, IoError> {
     return Err(error::last_error(op));
 }
 
-// ---- File -------------------------------------------------------------------------------------------
-
-/// Whether read result `r` is an error or a count of at most `n` bytes (`File::read_full`).
+/// Specification predicate stating that `r` is either an error or a read count `<= n`.
 pub spec fn read_at_most(r: Result<usize, IoError>, n: usize) bool {
     return switch r {
         Ok(k) => k <= n,
@@ -1599,24 +1593,26 @@ extend File {
         return File { raw: raw };
     }
 
-    /// Take ownership of the open native handle `raw`: the File closes it.
-    /// Safety: `raw` is open, and nothing else closes it or wraps it in another File.
+    /// Wraps an already-open native handle into an owning [`File`].
+    ///
+    /// Safety: `raw` must be a valid open handle not owned or closed by any other owner.
     pub unsafe fn from_raw(raw: RawHandle) File {
         return File::adopt(raw);
     }
-    /// Give up the handle without closing it.
+    /// Releases ownership of the underlying native handle without closing it.
     pub fn into_raw(self: File) RawHandle {
         let r = self.raw;
         forget(self);
         return r;
     }
-    /// The handle, still owned by the File.
+    /// Borrows the underlying native handle while `self` retains ownership.
     pub fn raw(self: &File) RawHandle {
         return self.raw;
     }
 
-    /// Close the file and report a failure of the close itself (a write-back error of some file
-    /// systems), which dropping the File ignores.
+    /// Closes the file descriptor and surfaces any close-time error ignored by `Drop`.
+    ///
+    /// Errors: Returns [`IoError`] if `close` fails.
     @platform(!windows)
     pub fn close(self: File) Result<Unit, IoError> {
         let r = self.into_raw();
@@ -1625,8 +1621,9 @@ extend File {
         }
         return done();
     }
-    /// Close the file and report a failure of the close itself (a write-back error of some file
-    /// systems), which dropping the File ignores.
+    /// Closes the Win32 handle and surfaces any close-time error ignored by `Drop`.
+    ///
+    /// Errors: Returns [`IoError`] if `CloseHandle` fails.
     @platform(windows)
     pub fn close(self: File) Result<Unit, IoError> {
         let r = self.into_raw();
@@ -1636,13 +1633,13 @@ extend File {
         return done();
     }
 
-    /// Read until `buf` is full or the stream ends: the count read. A failure after a partial read is
-    /// returned, and the bytes read before it are lost.
+    /// Reads until `buf` is full or EOF is reached, returning total bytes read.
+    ///
+    /// Errors: Returns [`IoError`] if any underlying read fails.
     pub fn read_full(self: &mut File, mut buf: []mut u8) Result<usize, IoError>
         ensures |r| read_at_most(r, buf.len())
     {
         let mut got: usize = 0;
-        // Each pass reads at least one byte or ends the loop.
         while got < buf.len()
             invariant got <= buf.len()
         {
@@ -1655,10 +1652,11 @@ extend File {
         return Ok(got);
     }
 
-    /// Write all of `bytes`. A write that accepts no byte is an error (Other).
+    /// Writes every byte of `bytes`, looping over short writes.
+    ///
+    /// Errors: Returns `Other` on a zero-byte write or [`IoError`] on write failure.
     pub fn write_all(self: &mut File, bytes: []u8) Result<Unit, IoError> {
         let mut off: usize = 0;
-        // Each pass writes at least one byte or returns.
         while off < bytes.len() {
             let n = self.write(bytes[off..bytes.len()])?;
             if n == 0 {
@@ -1669,8 +1667,6 @@ extend File {
         return done();
     }
 
-    // Whether the rest of the file, from its current position, is exactly `want`, read through a
-    // 16 KiB stack buffer.
     fn holds(self: &mut File, want: []u8) Result<bool, IoError> {
         let m = self.metadata()?;
         if m.kind != FileKind::File || m.size != want.len() as u64 {
@@ -1678,7 +1674,6 @@ extend File {
         }
         let mut buf: [u8; 16384] = [0; 16384];
         let mut off: usize = 0;
-        // Every pass but the last reads at least one byte and stays within `want`.
         loop {
             let n = self.read(buf)?;
             if n == 0 {
@@ -1691,7 +1686,9 @@ extend File {
         }
     }
 
-    /// Move the position: the new position from the start of the file.
+    /// Moves the file cursor to `to` and returns the new byte offset from the start.
+    ///
+    /// Errors: Returns [`IoError`] if `lseek` fails.
     @platform(!windows)
     pub fn seek(self: &mut File, to: SeekFrom) Result<u64, IoError> {
         let (off, whence) = switch to {
@@ -1705,7 +1702,9 @@ extend File {
         }
         return Ok(r as u64);
     }
-    /// Move the position: the new position from the start of the file.
+    /// Moves the file cursor to `to` and returns the new byte offset from the start.
+    ///
+    /// Errors: Returns [`IoError`] if `SetFilePointerEx` fails.
     @platform(windows)
     pub fn seek(self: &mut File, to: SeekFrom) Result<u64, IoError> {
         let (off, method) = switch to {
@@ -1720,7 +1719,9 @@ extend File {
         return Ok(pos.quad as u64);
     }
 
-    /// Write the file's data and metadata through to the device, and wait for it.
+    /// Flushes file data and metadata to persistent storage (`fsync`).
+    ///
+    /// Errors: Returns [`IoError`] if synchronization fails.
     @platform(!windows)
     pub fn sync(self: &mut File) Result<Unit, IoError> {
         if unsafe unistd::fsync(self.raw) != 0 {
@@ -1728,7 +1729,9 @@ extend File {
         }
         return done();
     }
-    /// Write the file's data and metadata through to the device, and wait for it.
+    /// Flushes file data and metadata to persistent storage (`FlushFileBuffers`).
+    ///
+    /// Errors: Returns [`IoError`] if synchronization fails.
     @platform(windows)
     pub fn sync(self: &mut File) Result<Unit, IoError> {
         if unsafe FlushFileBuffers(self.raw) == 0 {
@@ -1737,7 +1740,9 @@ extend File {
         return done();
     }
 
-    /// The metadata of the open file.
+    /// Returns [`Metadata`] for this open file descriptor (`fstat`).
+    ///
+    /// Errors: Returns [`IoError`] if `fstat` fails.
     @platform(!windows)
     pub fn metadata(self: &File) Result<Metadata, IoError> {
         let mut st = unsafe zeroed::<stat>();
@@ -1746,7 +1751,9 @@ extend File {
         }
         return Ok(metadata_of(&st));
     }
-    /// The metadata of the open file.
+    /// Returns [`Metadata`] for this open Win32 handle.
+    ///
+    /// Errors: Returns [`IoError`] if handle inspection fails.
     @platform(windows)
     pub fn metadata(self: &File) Result<Metadata, IoError> {
         let mut fi = unsafe zeroed::<BY_HANDLE_FILE_INFORMATION>();
@@ -1782,13 +1789,11 @@ extend File {
         );
     }
 
-    /// Take the exclusive lock of the file (other processes only: a POSIX record lock on the whole file,
-    /// a lock of its first byte on Windows), trying again every 100 ms for up to `timeout_ns`; 0 tries
-    /// once. TimedOut while another process still holds it. Closing the file releases the lock; on POSIX
-    /// so does closing any other descriptor of the same file in this process. Unsupported on WASI.
+    /// Acquires an exclusive advisory lock on this file, retrying up to `timeout_ns` (`0` = try once).
+    ///
+    /// Errors: Returns `TimedOut` if held past `timeout_ns`, or `Unsupported` on WASI.
     pub fn lock_exclusive(self: &mut File, timeout_ns: u64) Result<Unit, IoError> {
         let until = clock::monotonic_ns().saturating_add(timeout_ns);
-        // Bounded by `timeout_ns`: each failed try sleeps 100 ms.
         loop {
             if self.try_lock()? {
                 return done();
@@ -1800,13 +1805,11 @@ extend File {
         }
     }
 
-    // One attempt at the exclusive lock: false when another process holds it.
     @platform(macos | ios | linux | android)
     fn try_lock(self: &mut File) Result<bool, IoError> {
         let mut fl = unsafe zeroed::<flock>();
         fl.l_type = F_WRLCK as i16;
         fl.l_whence = stdio::SEEK_SET as i16;
-        // Bounded by the signals that interrupt the call.
         loop {
             if unsafe fcntl::fcntl(self.raw, F_SETLK, &mut fl) == 0 {
                 return Ok(true);
@@ -1817,7 +1820,7 @@ extend File {
         }
         let e = error::last_error(IoOp::Lock);
         if e.kind == IoErrorKind::WouldBlock || e.kind == IoErrorKind::PermissionDenied {
-            return Ok(false); // EAGAIN or EACCES: another process holds it
+            return Ok(false);
         }
         return Err(e);
     }
@@ -1837,7 +1840,9 @@ extend File {
         return Err(error::unsupported(IoOp::Lock));
     }
 
-    /// Release the lock `lock_exclusive` took. Unsupported on WASI.
+    /// Releases the exclusive lock previously acquired via [`File::lock_exclusive`].
+    ///
+    /// Errors: Returns [`IoError`] if unlocking fails.
     @platform(macos | ios | linux | android)
     pub fn unlock(self: &mut File) Result<Unit, IoError> {
         let mut fl = unsafe zeroed::<flock>();
@@ -1848,7 +1853,9 @@ extend File {
         }
         return done();
     }
-    /// Release the lock `lock_exclusive` took. Unsupported on WASI.
+    /// Releases the exclusive lock previously acquired via [`File::lock_exclusive`].
+    ///
+    /// Errors: Returns [`IoError`] if `UnlockFileEx` fails.
     @platform(windows)
     pub fn unlock(self: &mut File) Result<Unit, IoError> {
         let mut ov = unsafe zeroed::<OVERLAPPED>();
@@ -1857,13 +1864,15 @@ extend File {
         }
         return done();
     }
-    /// Release the lock `lock_exclusive` took. Unsupported on WASI.
+    /// Always returns `Unsupported` on WASI.
     @platform(wasm)
     pub fn unlock(self: &mut File) Result<Unit, IoError> {
         return Err(error::unsupported(IoOp::Unlock));
     }
 
-    /// Whether a read returns at once: bytes are waiting, or the stream ended or failed.
+    /// Reports whether a read on this descriptor will return immediately without blocking.
+    ///
+    /// Errors: Returns [`IoError`] if polling fails.
     @platform(!windows)
     pub fn pending(self: &File) Result<bool, IoError> {
         let r = unsafe sc_io::sc_io_wait_fd(self.raw, 0, 0);
@@ -1872,13 +1881,15 @@ extend File {
         }
         return Ok(r > 0);
     }
-    /// Whether a read returns at once: bytes are waiting, or the stream ended or failed.
+    /// Reports whether bytes or EOF are immediately available on this pipe or file handle.
+    ///
+    /// Errors: Returns [`IoError`] if probing fails.
     @platform(windows)
     pub fn pending(self: &File) Result<bool, IoError> {
         if unsafe GetFileType(self.raw) == FILE_TYPE_PIPE {
             let mut avail: u32 = 0;
             if unsafe PeekNamedPipe(self.raw, null, 0, null, &mut avail, null) == 0 {
-                return Ok(true); // a broken pipe: the read reports it
+                return Ok(true);
             }
             return Ok(avail > 0);
         }
@@ -1887,13 +1898,10 @@ extend File {
 }
 
 extend File as Reader {
-    /// One read of at most `buf.len()` bytes (at most 1 GiB): the count, 0 at the end of the stream. A
-    /// pipe whose writers all closed reads as its end.
     @platform(!windows)
     pub fn read(self: &mut File, buf: []mut u8) Result<usize, IoError>
         ensures |r| read_at_most(r, buf.len())
     {
-        // Bounded by the signals that interrupt the read.
         loop {
             let n = unsafe unistd::read(self.raw, buf.as_mut_ptr(), buf.len().min(1 << 30));
             if n >= 0 {
@@ -1904,8 +1912,6 @@ extend File as Reader {
             }
         }
     }
-    /// One read of at most `buf.len()` bytes (at most 1 GiB): the count, 0 at the end of the stream. A
-    /// pipe whose writers all closed reads as its end.
     @platform(windows)
     pub fn read(self: &mut File, buf: []mut u8) Result<usize, IoError>
         ensures |r| read_at_most(r, buf.len())
@@ -1924,11 +1930,8 @@ extend File as Reader {
 }
 
 extend File as Writer {
-    /// One write of at most `bytes.len()` bytes (at most 1 GiB): the count accepted, which may be fewer.
-    /// A failure after a partial write shows on the next call.
     @platform(!windows)
     pub fn write(self: &mut File, bytes: []u8) Result<usize, IoError> {
-        // Bounded by the signals that interrupt the write.
         loop {
             let n = unsafe unistd::write(self.raw, bytes.ptr, bytes.len().min(1 << 30));
             if n >= 0 {
@@ -1939,8 +1942,6 @@ extend File as Writer {
             }
         }
     }
-    /// One write of at most `bytes.len()` bytes (at most 1 GiB): the count accepted, which may be fewer.
-    /// A failure after a partial write shows on the next call.
     @platform(windows)
     pub fn write(self: &mut File, bytes: []u8) Result<usize, IoError> {
         let mut put: u32 = 0;
@@ -1963,18 +1964,16 @@ extend File as Free {
     }
 }
 
-// ---- ReadDir ----------------------------------------------------------------------------------------
-
 extend ReadDir {
     fn adopt(state: DirState) ReadDir {
         return ReadDir { state: state };
     }
 
-    /// The next entry, or None after the last. An entry another process adds or removes during the
-    /// listing may or may not appear.
+    /// Yields the next directory entry, or `None` after the final entry.
+    ///
+    /// Errors: Yields `Some(Err(IoError))` if reading the directory stream fails.
     @platform(!windows)
     pub fn next(self: &mut ReadDir) Option<Result<DirEntry, IoError>> {
-        // Bounded by the entries of the directory: `.` and `..` are skipped.
         loop {
             errno::set_errno(0);
             let e = unsafe readdir(self.state.dir);
@@ -2004,11 +2003,11 @@ extend ReadDir {
             return Some(Ok(DirEntry { name: name, kind: kind }));
         }
     }
-    /// The next entry, or None after the last. An entry another process adds or removes during the
-    /// listing may or may not appear.
+    /// Yields the next directory entry, or `None` after the final entry.
+    ///
+    /// Errors: Yields `Some(Err(IoError))` if `FindNextFileW` or UTF-16 decoding fails.
     @platform(windows)
     pub fn next(self: &mut ReadDir) Option<Result<DirEntry, IoError>> {
-        // Bounded by the entries of the directory: `.` and `..` are skipped.
         loop {
             if !self.state.pending {
                 if self.state.find == INVALID_HANDLE_VALUE {
@@ -2031,7 +2030,6 @@ extend ReadDir {
             if let Err(e) = path::push_wide(&mut self.state.name, units, false, IoOp::ReadDir) {
                 return Some(Err(e));
             }
-            // A reparse point's tag is in dwReserved0.
             let kind = kind_of_attributes(self.state.data.dwFileAttributes, self.state.data.dwReserved0);
             let entry = DirEntry { name: self.state.name.as_str(), kind: Some(kind) };
             return Some(Ok(entry));
@@ -2054,7 +2052,7 @@ extend ReadDir as Free {
 }
 
 extend Metadata {
-    /// Whether both describe one file: equal device and file number.
+    /// Returns `true` when `self` and `other` identify the same underlying file (`dev` and `ino` match).
     pub const fn same_file(self: &Metadata, other: &Metadata) bool {
         return self.dev == other.dev && self.ino == other.ino;
     }

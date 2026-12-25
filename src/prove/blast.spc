@@ -1,20 +1,9 @@
-// The meaning of terms as clauses, for the SAT refutations. Trusted, like `terms.spc`: the kernel
-// checks LRAT proofs against the clauses written here (`Kernel::lrat`), so a wrong clause here can make
-// a false proof pass.
-//
-// Two encodings:
-//
-// - the skeleton: the boolean structure of formulas (`!`, `&&`, `||`, `==` of booleans), each other
-//   formula a variable (an atom). An integer equality `a == b` has two more variables, `a < b`
-//   (SEL_LT) and `b < a` (SEL_GT), and the clause that one of the three holds. A branch the theory
-//   solvers refute adds the negation of its literals as a clause; the hypotheses imply the goal when
-//   these clauses and the skeleton have no model;
-// - bits: every integer term as the bits of its exact value in two's complement, wide enough to
-//   hold every value it can take (`nat_of`), each operation as its circuit, each comparison of
-//   integers as a comparator. An operation whose value is not defined (a zero divisor, a count past
-//   the width) is any value of its type. The meaning is the evaluator's (`Eval::apply`).
-//
-// A literal is `var << 1 | negated`; variable 0 is true (a unit clause).
+// Trusted CNF clause encoder for the contract prover (skeleton + bit-blasting).
+// Part of the TCB alongside `terms.spc` and `kernel.spc`: the kernel verifies LRAT proofs against
+// the clauses emitted here, so any unsound clause or lemma can make a false proof pass.
+// Encodes boolean skeletons (with `SEL_LT`/`SEL_GT` trichotomy clauses for integer equalities) and
+// two's-complement/IEEE-754 circuits matching `Eval::apply`; literal encoding is `var << 1 | neg`, `var 0 == true`.
+
 import prove::terms as *;
 import std::simd;
 
@@ -22,18 +11,17 @@ pub(package) const L_TRUE: u32 = 0;
 pub(package) const L_FALSE: u32 = 1;
 pub(package) const BLIT_FIXED: u64 = u64::MAX;
 
-// A theory literal: `term << 3 | sel << 1 | positive`.
-pub(package) const SEL_ATOM: u64 = 0; // the term itself
-pub(package) const SEL_LT: u64 = 1; // of an integer `a == b` or `a != b`: `a < b`
-pub(package) const SEL_GT: u64 = 2; // `b < a`
+/// Theory literal selector bits packed into `tlit(t, sel, pos) = t << 3 | sel << 1 | pos`.
+/// For integer `a == b`/`a != b`, `SEL_LT` denotes `a < b` and `SEL_GT` denotes `b < a`.
+pub(package) const SEL_ATOM: u64 = 0;
+pub(package) const SEL_LT: u64 = 1;
+pub(package) const SEL_GT: u64 = 2;
 
 pub(package) const fn tlit(t: u32, sel: u64, pos: bool) u64 {
     return t as u64 << 3 | sel << 1 | pos as u64;
 }
 
-// A formula's demand in the work list (an integer's is its width).
 const KB: u32 = 0xFFFF;
-// The widest bit vector, the literals of one CNF, the demands of one encoding.
 const NAT_MAX: u32 = 1024;
 const CNF_MAX: usize = 1 << 21;
 const WORK_MAX: u32 = 1 << 20;
@@ -49,14 +37,12 @@ const SIM_F32_A: [u64; 4] = [0x3F800000, 0x40000000, 0x3F000000, 0xBF800000];
 const SIM_F32_B: [u64; 4] = [0x00000000, 0x3F000000, 0x40400000, 0xC0000000];
 const SIM_F64_A: [u64; 4] = [0x3FF0000000000000, 0x4000000000000000, 0x3FE0000000000000, 0xBFF0000000000000];
 const SIM_F64_B: [u64; 4] = [0x0000000000000000, 0x3FE0000000000000, 0x4008000000000000, 0xC000000000000000];
-// Edge-lane indices in `simulate` whose unsigned high bits (> 63) are 1.
 const SIM_LANE_MAX: usize = 2;
 const SIM_LANE_SMAX: usize = 7;
 const SIM_LANE_SMAX_SUB: usize = 9;
 const SIM_LANE_ALT_BOUND: usize = 15;
 
-// Packed 16-byte gate record (8 per 128 B cache line): `out_op` packs `op` (2 bits) in bits 30..31
-// and the output variable (`v >> 1`, < 2^30) in bits 0..30.
+// 16-byte gate record (`out_op` packs 2-bit `op` in bits 30..31 and output var `v >> 1` in bits 0..29).
 struct Gate {
     out_op: u32,
     a: u32,
@@ -69,8 +55,6 @@ const fn make_gate(v: u32, a: u32, b: u32, c: u32, op: u8) Gate {
     return Gate { out_op: v >> 1 | op as u32 << 30, a: a, b: b, c: c };
 }
 
-// Single-array 16-byte slot (8 slots per 128 B cache line) for O(1)-clear generation-stamped
-// u64 -> u32 hash tables (`gates`, `muxes`, `atoms`, `vk`).
 @derive(Copy, Default)
 struct GateSlot {
     key: u64,
@@ -119,8 +103,8 @@ extend GateTable {
                 self.shift = 64;
                 return;
             }
-            // Decommit physical tail pages while keeping `self.cap` intact: `MADV_FREE_REUSABLE`
-            // either keeps stale `stamp < self.now` or zeroes `stamp == 0 != self.now`, so every slot stays empty.
+            // Physical tail decommit keeps `cap` intact: `MADV_FREE_REUSABLE` leaves either stale
+            // `stamp < self.now` or zeroed `stamp == 0 != self.now`, preserving logical emptiness.
             self.clear();
             let used_bytes = self.cap * sizeof(GateSlot);
             let keep: usize = pick(max_cap <= 8192, 65536, 262144);
@@ -134,8 +118,6 @@ extend GateTable {
         self.clear();
     }
 
-    // Mix all 64 bits (including high tag/selector bits of `gates` and `muxes`) into the top
-    // `log2(cap)` bits via Fibonacci hashing so `and2(a,b)` and `xor2(a,b)` never collide on home.
     @always_inline
     const fn slot_of(k: u64, shift: u32) usize {
         return ((k ^ k >> 32).wrapping_mul(0x9E3779B97F4A7C15u64) >> shift as u64) as usize;
@@ -219,8 +201,6 @@ extend GateTable {
         self.now = 1;
     }
 
-    // Single-probe lookup or vacant-slot reservation (grows first if load would exceed 50%).
-    // Returns `(true, stored_val)` on hit, or `(false, slot_idx)` ready for `put_at`.
     @always_inline
     fn probe_or_slot(self: &mut Self, key: u64) (bool, u32) {
         if unlikely(self.len >= self.cap >> 1) {
@@ -288,7 +268,6 @@ extend GateTable {
     }
 }
 
-// Clauses: clause j is [ends[j - 1], ends[j]) of `lits` (from 0 for the first).
 pub(package) struct Cnf {
     pub(package) nv: u32,
     lits: Vector<u32>,
@@ -394,7 +373,6 @@ extend Cnf {
         self.ends_cap = nc;
     }
 
-    // No clause but the unit of the true variable.
     pub(package) fn clear(self: &mut Self) {
         self.nv = 1;
         self.lits_len = 0;
@@ -734,42 +712,41 @@ pub(package) struct AbstEntry {
     pub(package) refined: bool,
 }
 
+/// Circuit and CNF builder for skeleton and bit-blasting modes.
+/// `dag` records gates in topological order for `simulate`; `abst` tracks CEGAR-abstracted nonlinear ops;
+/// `blit_span` maps each asserted theory literal to its 1-based CNF clause range or `BLIT_FIXED` for UNSAT cores.
 pub(package) struct Blaster {
-    // Hot circuit-building fields packed contiguously at the start of `Blaster`.
     pub(package) cnf: Cnf,
     pub(package) ok: bool,
     bits: bool,
     pub(package) abst_on: bool,
     pub(package) has_nonlin: bool,
-    dag: Vector<Gate>, // gates built in topological order (`simulate`)
-    var_and: Vector<u64>, // `(a << 32 | b)` for each AND gate output variable, 0 otherwise
-    pub(package) abst: Vector<AbstEntry>, // abstracted nonlinear ops awaiting CEGAR refinement
-    gates: GateTable, // and2 and xor2 by their inputs
-    muxes: GateTable, // mux (bit 63 = 0) and maj (bit 63 = 1) by their inputs, each below 2^21
-    atoms: GateTable, // `term << 2 | sel`: an atom's variable
-    sk_atom_stamp: Vector<u16>, // O(1) direct table for skeleton `SEL_ATOM` (`!self.bits`)
+    dag: Vector<Gate>,
+    var_and: Vector<u64>,
+    pub(package) abst: Vector<AbstEntry>,
+    gates: GateTable,
+    muxes: GateTable,
+    atoms: GateTable,
+    sk_atom_stamp: Vector<u16>,
     sk_atom_var: Vector<u32>,
     sk_now: u16,
-    vk: GateTable, // `term << 16 | width`: the start of its bits in `vecs`
+    vk: GateTable,
     pub(package) vecs: Vector<u32>,
-    fm: HybridU32Map, // a formula's literal
+    fm: HybridU32Map,
     nat: HashU32U32,
-    pub(package) leaves: Vector<u32>, // the integer terms the bits leave free, in order
+    pub(package) leaves: Vector<u32>,
     work: Vector<u64>,
     dep: Vector<u64>,
     nstack: Vector<u32>,
-    // Cold float-blasting state.
-    fx: u32, // the width of a float operation's signed exponents (`fx_of`)
-    // Where `round_pack` breaks a tie by `tie_up` (round the magnitude up) rather than to even (`fmid`).
+    fx: u32,
     tie_on: u32,
     tie_up: u32,
-    nan_c: u32, // where the float operation being built is NaN (`nan_if`)
+    nan_c: u32,
     cands_made: bool,
-    fterms: Vector<u32>, // the float operations built, in order (`float_lemmas`)
-    nan_of: HashU32U32, // per float operation built, `nan_c`
-    cands: Map<u32, Vector<u64>>, // the constants a float term is compared with (`cands_of`)
-    boxes: Map<u32, Vector<u64>>, // the bounds of a float operation built (`box_lemmas`)
-    // Reusable scratch bit-vectors for `build`, `assert_*`, `formula`, `mul`, `barrel`, `neg_if`.
+    fterms: Vector<u32>,
+    nan_of: HashU32U32,
+    cands: Map<u32, Vector<u64>>,
+    boxes: Map<u32, Vector<u64>>,
     s_r: Vector<u32>,
     s_p: Vector<u32>,
     s_q: Vector<u32>,
@@ -782,7 +759,6 @@ pub(package) struct Blaster {
     s_bd_m0: Vector<u64>,
     s_bd_m1: Vector<u64>,
     vpool: Vector<Vector<u32>>,
-    // Per-tlit assertion clause span `(c0 << 32) | c1` (1-based CNF ids) or `BLIT_FIXED` for UNSAT core extraction.
     pub(package) blit_span: Vector<u64>,
     last_c0: u32,
     last_c1: u32,
@@ -861,7 +837,6 @@ extend Blaster {
         }
     }
 
-    // The variable of atom `t` (selector `sel`), NONE when the encoding has none.
     pub(package) const fn atom_var(self: &Self, t: u32, sel: u64) u32 {
         if !self.bits && sel == SEL_ATOM {
             let ti = t as usize;
@@ -876,7 +851,6 @@ extend Blaster {
         };
     }
 
-    // A new CNF: `bits` encodes integers as bits, else each integer comparison is an atom.
     pub(package) fn reset(self: &mut Self, bits: bool) {
         self.cnf.clear();
         self.ok = true;
@@ -911,23 +885,18 @@ extend Blaster {
         self.last_c1 = 0;
     }
 
-    // Estimated retained VA footprint of this blaster, used by `BitsPool::take` to prefer warm slots.
     pub(package) const fn footprint(self: &Self) usize {
         return self.cnf.lits.capacity() + self.dag.capacity();
     }
 
-    // Whether any buffer dirtied enough physical pages to warrant tail decommit on pool return.
     pub(package) const fn needs_shrink(self: &Self) bool {
         return self.cnf.lits.len() > 524288 || self.cnf.ends.len() > 524288 || self.dag.len() > 131072 || self.gates.len > 16384;
     }
 
-    // Tighter threshold for light-tier pool slots so wide light pools stay low-RSS between blasts,
-    // without thrashing decommit/re-zero on ordinary 64-bit blasts.
     pub(package) const fn needs_shrink_light(self: &Self) bool {
         return self.cnf.lits.len() > 131072 || self.cnf.ends.len() > 131072 || self.dag.len() > 65536 || self.gates.len > 16384;
     }
 
-    // Release oversized working buffers between bodies (decommit physical tails, retain VA for reuse).
     pub(package) fn shrink(self: &mut Self, tight: bool) {
         let keep_bytes: usize = pick(tight, 16384, 65536);
         const VA_CAP: usize = 32 * 1024 * 1024;
@@ -977,7 +946,6 @@ extend Blaster {
         }
     }
 
-    // Assert formula `t` (`pos`) or its negation.
     pub(package) fn assert(self: &mut Self, tm: &Terms, t: u32, pos: bool) bool {
         if self.bits {
             let (t1, p1) = Blaster::peel_not(tm, t, pos);
@@ -999,8 +967,6 @@ extend Blaster {
         return self.ok;
     }
 
-    // Assert formula `t` (`pos`) guarded by a fresh assumption literal `act` (`act ==> (pos ? t : !t)`).
-    // Returns `act` (positive literal), or `NONE` on encoding limit.
     pub(package) fn assert_guarded(self: &mut Self, tm: &Terms, t: u32, pos: bool) u32 {
         let l = self.form(tm, t);
         if l == NONE {
@@ -1014,9 +980,9 @@ extend Blaster {
         return act;
     }
 
-    // Assert all theory literals `lits` in bit-blasting mode: first fix top-level integer leaves
-    // equated to constants so downstream gates fold away, then encode top-level integer equalities
-    // and disequalities directly without an `eqv` gate chain.
+    /// Asserts theory literals in bit-blasting mode: tightens fixed-width leaf bit-domains, aliases
+    /// equated leaves acyclically (blasting expressions before re-checking `!vk.contains_key(leaf)`),
+    /// and marks every contributing literal `BLIT_FIXED` so UNSAT core extraction retains it.
     pub(package) fn assert_tlits(self: &mut Self, tm: &Terms, lits: &Vector<u64>) bool {
         self.blit_span.clear_copy();
         self.blit_span.resize_default(lits.len());
@@ -1066,11 +1032,6 @@ extend Blaster {
             if unsat {
                 return self.ok;
             }
-            // Bit-domain tightening for unfixed fixed-width leaves (`w <= 64`, signed and unsigned):
-            // collects top-level range bounds (`v >= lo`, `v <= hi`) and bitmask equalities
-            // (`(v & K) == C`, `(v | K) == C`), fixes provably constant bits to `L_FALSE`/`L_TRUE`
-            // before leaf aliasing and circuit construction, and marks every contributing literal
-            // `BLIT_FIXED` so UNSAT core extraction always retains it.
             let mut bd_v = self.take_v();
             let mut bd_has_lo = self.take_v();
             let mut bd_has_hi = self.take_v();
@@ -1088,7 +1049,6 @@ extend Blaster {
             let mut bd_mj_j = self.take_v();
             for j in 0..lits.len() {
                 let l = lits[j];
-                // 1. Bitmask equality: `(v & K) == C` or `(v | K) == C`.
                 let (ea, eb, is_eq) = Blaster::decode_int_eq(tm, l);
                 if ea != NONE && is_eq {
                     let (op_t, c_t) = if tm.ref_at(eb).op == T_INT {
@@ -1201,7 +1161,6 @@ extend Blaster {
                     }
                     continue;
                 }
-                // 2. Order bound: `v < K`, `v <= K`, `K < v`, `K <= v`.
                 let t0 = (l >> 3) as u32;
                 let sel = l >> 1 & 3;
                 let pos0 = (l & 1) != 0;
@@ -1578,9 +1537,6 @@ extend Blaster {
                 bd_has_lo,
                 bd_v,
             );
-            // Alias unfixed fixed-width leaves equated at top level (same type, or a narrower leaf
-            // whose range fits losslessly in the wider leaf, e.g. `u32` widened to `u64`) so both share
-            // one set of bit variables with zero equality clauses.
             for j in 0..lits.len() {
                 let (a, b, is_eq) = Blaster::decode_int_eq(tm, lits[j]);
                 if a == NONE || !is_eq || a == b {
@@ -1627,7 +1583,6 @@ extend Blaster {
                     }
                     continue;
                 }
-                // Widening equality `wide == narrow` where every value of `narrow` fits in `wide`.
                 let (wide_t, nar_t) = if xb.w < xa.w && (!xb.sg || xa.sg) {
                     (a, b)
                 } else if xa.w < xb.w && (!xa.sg || xb.sg) {
@@ -1666,12 +1621,6 @@ extend Blaster {
                 self.put_v(rw);
                 self.blit_span.set(j, BLIT_FIXED);
             }
-            // Alias unfixed fixed-width leaves equated to non-leaf expressions (`ne == nl`, `ne < nl`,
-            // or `ne > nl`): eliminates fresh leaf variables and equality clauses for all value bits
-            // while letting `assert_eq_int` emit only any high/overflow bit constraints. Two passes
-            // prioritize expressions whose operands are not pending candidate leaves so chains like
-            // `b == a + 1; a == x & m` alias both `a` and `b`. Blasting `expr` first and re-checking
-            // `!vk.contains_key(leaf)` afterwards guarantees acyclicity.
             let mut cand_leaves = self.take_v();
             for j in 0..lits.len() {
                 if self.blit_span[j] == BLIT_FIXED {
@@ -1777,12 +1726,7 @@ extend Blaster {
                                         rw.push(L_FALSE);
                                     }
                                 } else {
-                                    // For unsigned `leaf` when `expr` is narrower with non-constant
-                                    // sign bit or wider (`ne >= nl`): force bit `nl - 1` to `L_FALSE`
-                                    // and sign-fill any gap below `nl - 1` with `L_FALSE`; `assert_eq_int`
-                                    // emits the exact unit constraints on `expr`'s sign/overflow bits.
                                     if ne < nl && sign_e != L_FALSE {
-                                        // Drop the sign bit copied at `ne - 1` so it becomes `L_FALSE`.
                                         rw.truncate_copy((ne - 1) as usize);
                                     }
                                     while rw.len() < nl as usize {
@@ -1832,7 +1776,6 @@ extend Blaster {
         return self.ok;
     }
 
-    // Decode a top-level integer equality or disequality literal into `(a, b, is_eq)`, or `(NONE, NONE, false)`.
     const fn decode_int_eq(tm: &Terms, l: u64) (u32, u32, bool) {
         if (l >> 1 & 3) != SEL_ATOM {
             return NONE, NONE, false;
@@ -1868,7 +1811,6 @@ extend Blaster {
         return (t, pos);
     }
 
-    // Whether integer op `op` is built as an opaque unknown leaf in `build`.
     const fn is_leaf(op: u8) bool {
         if op == T_INT || op == T_ADD || op == T_SUB || op == T_MUL || op == T_NEG {
             return false;
@@ -1882,7 +1824,6 @@ extend Blaster {
         return true;
     }
 
-    // If `t` is an integer constant or a leaf already fixed to constant bits, copy its bits into `out`.
     fn const_bits(self: &mut Self, tm: &Terms, t: u32, out: &mut Vector<u32>) bool {
         let x = tm.at(t);
         if x.op == T_INT {
@@ -1929,8 +1870,6 @@ extend Blaster {
         return false;
     }
 
-    // Fix integer leaf `leaf` to the two's-complement constant bits `kv`.
-    // Returns 0 (unchanged), 1 (newly fixed), 2 (contradiction; emitted L_FALSE), 3 (not ok).
     fn fix_leaf(self: &mut Self, tm: &Terms, leaf: u32, kv: &Vector<u32>) u8 {
         let x = tm.at(leaf);
         if exact_w(x.w) {
@@ -1977,7 +1916,6 @@ extend Blaster {
         return 1;
     }
 
-    // Assert integer `a == b` directly as unit / binary bitwise clauses.
     fn assert_eq_int(self: &mut Self, tm: &Terms, a: u32, b: u32) bool {
         let n = self.nat_of(tm, a).max(self.nat_of(tm, b));
         if !self.ok || !self.run(tm, a as u64 << 16 | n as u64) || !self.run(tm, b as u64 << 16 | n as u64) {
@@ -2066,7 +2004,6 @@ extend Blaster {
         return self.ok;
     }
 
-    // Assert integer `a != b` directly as one clause `[d_0, ..., d_{n-1}]` where `d_i = p[i] ^ q[i]`.
     fn assert_ne_int(self: &mut Self, tm: &Terms, a: u32, b: u32) bool {
         let n = self.nat_of(tm, a).max(self.nat_of(tm, b));
         if !self.ok || !self.run(tm, a as u64 << 16 | n as u64) || !self.run(tm, b as u64 << 16 | n as u64) {
@@ -2156,7 +2093,6 @@ extend Blaster {
         return res;
     }
 
-    // The clause of the negations of theory literals `lits`; false when one has no variable.
     pub(package) fn negation(self: &mut Self, tm: &Terms, lits: &Vector<u64>) bool {
         let mut c = replace(&mut self.s_c, Vector::<u32>::new());
         c.clear_copy();
@@ -2176,8 +2112,6 @@ extend Blaster {
         return ok;
     }
 
-    // The SAT literal of theory literal `l`, NONE when it has none. In the skeleton an atom's
-    // variables exist once the formula that holds it is encoded.
     pub(package) fn lit_for(self: &mut Self, tm: &Terms, l: u64) u32 {
         let t = (l >> 3) as u32;
         let sel = l >> 1 & 3;
@@ -2203,7 +2137,6 @@ extend Blaster {
         return x ^ neg as u32;
     }
 
-    // The literal of formula `t`, NONE past a bound.
     fn form(self: &mut Self, tm: &Terms, t: u32) u32 {
         if !self.run(tm, t as u64 << 16 | KB as u64) {
             return NONE;
@@ -2211,7 +2144,6 @@ extend Blaster {
         return *self.fm.get(&t).unwrap();
     }
 
-    // `p < q` for integers, as a comparator of their bits.
     fn less(self: &mut Self, tm: &Terms, p: u32, q: u32) u32 {
         let n = self.nat_of(tm, p).max(self.nat_of(tm, q));
         if !self.run(tm, p as u64 << 16 | n as u64) || !self.run(tm, q as u64 << 16 | n as u64) {
@@ -2227,7 +2159,6 @@ extend Blaster {
         return res;
     }
 
-    // The bits of leaf `t` (its type's width and a sign) into `out`.
     pub(package) fn leaf_bits(self: &Self, t: u32, out: &mut Vector<u32>) {
         let n = (*self.nat.get(&t).unwrap()) as usize;
         let s = (*self.vk.get(&(t as u64 << 16 | n as u64)).unwrap()) as usize;
@@ -2235,7 +2166,6 @@ extend Blaster {
         simd_copy_u32(out.as_mut_slice(), self.vecs.as_slice()[s..s + n]);
     }
 
-    // Verify that `model` satisfies every clause of `cnf` and keeps variable 0 true.
     const fn verify_model(cnf: &Cnf, model: &Vector<bool>) bool {
         if model.len() < cnf.nv as usize || !model[0] {
             return false;
@@ -2262,9 +2192,8 @@ extend Blaster {
         return true;
     }
 
-    // Deterministic 128-lane (`u64x2`) bit-parallel circuit simulation. Tries up to 256 structured
-    // and SplitMix64 leaf assignments, evaluates recorded gates in topological order, checks all
-    // CNF clauses in bit-parallel, and scalar-verifies any winning assignment before returning true.
+    /// Deterministic 128-lane (`u64x2`) bit-parallel circuit simulation over `dag` in topological order;
+    /// scalar-verifies every candidate against all CNF clauses before returning true.
     pub(package) fn simulate(self: &Self, val: &mut Vector<u64x2>, model: &mut Vector<bool>) bool {
         let nv = self.cnf.nv as usize;
         if !self.bits || nv == 0 || self.cnf.nv > SIM_MAX_VARS || self.cnf.lits_len > SIM_MAX_LITS {
@@ -2664,8 +2593,6 @@ extend Blaster {
         return false;
     }
 
-    // ---- the work list: each demand after the ones it reads -----------------------------------
-
     fn run(self: &mut Self, tm: &Terms, d0: u64) bool {
         self.work.clear_copy();
         self.work.push(d0);
@@ -2677,9 +2604,6 @@ extend Blaster {
                 return true;
             }
             let d = self.work[self.work.len() - 1];
-            // An exact integer of a specification has bits where its value is bounded (`nat_of`): a
-            // number of fixed-width values, constants and their sums, differences, products, quotients
-            // and remainders.
             if (d & 0xFFFF) as u32 != KB && exact_w(tm.at((d >> 16) as u32).w) {
                 let _ = self.nat_of(tm, (d >> 16) as u32);
                 if !self.ok {
@@ -2709,13 +2633,10 @@ extend Blaster {
         return false;
     }
 
-    // Whether integer `t`'s bits are cut to the width asked: a sum, difference, negation or product
-    // whose high bits are not read is built only to that width.
     const fn cut(op: u8) bool {
         return op == T_ADD || op == T_SUB || op == T_NEG || op == T_MUL;
     }
 
-    // The width the bits of `t` are kept at when `k` are asked.
     fn width(self: &mut Self, tm: &Terms, t: u32, k: u32) u32 {
         let n = self.nat_of(tm, t);
         return if Blaster::cut(tm.at(t).op) {
@@ -2851,7 +2772,6 @@ extend Blaster {
         return false;
     }
 
-    // Lookup the stored bit-vector slice start and width for term `t`, or `(0, 0)` if not yet blasted.
     pub(package) fn term_bits(self: &mut Self, tm: &Terms, t: u32, k: u32, out: &mut Vector<u32>) bool {
         out.clear_copy();
         let kk = self.width(tm, t, k);
@@ -2865,7 +2785,6 @@ extend Blaster {
         return false;
     }
 
-    // Refine abstracted entry `idx` in-place: blast its real circuit and bind its bits to the fresh output.
     pub(package) fn refine_one(self: &mut Self, tm: &Terms, idx: usize) bool {
         if idx >= self.abst.len() || self.abst[idx].refined {
             return self.ok;
@@ -2916,7 +2835,6 @@ extend Blaster {
         return self.ok;
     }
 
-    // Refine every unrefined abstracted nonlinear op (disabling further abstraction so nested ops blast directly).
     pub(package) fn refine_all_abst(self: &mut Self, tm: &Terms) bool {
         let prev = self.abst_on;
         self.abst_on = false;
@@ -3011,10 +2929,8 @@ extend Blaster {
         }
     }
 
-    // ---- widths ---------------------------------------------------------------------------------
-
-    // The bits of `t`'s exact value as a signed number: every value it can take fits. Past NAT_MAX
-    // the encoding stops (`ok`).
+    // Exact signed bit-width sufficient to hold every value `t0` can take; aborts encoding (`ok = false`)
+    // if the required width exceeds `NAT_MAX` or an exact `int`/`nat` expression is unbounded.
     fn nat_of(self: &mut Self, tm: &Terms, t0: u32) u32 {
         if let Some(n) = self.nat.get(&t0) {
             return *n;
@@ -3031,7 +2947,6 @@ extend Blaster {
                 continue;
             }
             let x = tm.at(t);
-            // An exact quotient (`T_DIV` of `int`) and a cast to `int` keep their operands' bounds.
             let xdiv = x.op == T_DIV && exact_w(x.w);
             let xcast = x.op == T_CAST && exact_w(x.w) && !tm.is_bool(x.a);
             let two = x.op == T_ADD || x.op == T_SUB || x.op == T_MUL || x.op == T_REM || xdiv;
@@ -3075,12 +2990,10 @@ extend Blaster {
             } else if x.op == T_REM {
                 a.min(b)
             } else if xdiv {
-                // |a / b| <= |a|: one bit more for -2^(a-1) / -1.
                 a + 1
             } else if xcast {
                 a
             } else if x.op == T_CAST && exact_w(x.w) {
-                // A boolean as an `int`: 0 or 1.
                 2
             } else if x.op == T_SHR && x.sg {
                 a.max(w)
@@ -3112,7 +3025,6 @@ extend Blaster {
         };
     }
 
-    // The low `k` bits of `t` into `out`, sign-extended past the width they are kept at.
     fn get(self: &mut Self, tm: &Terms, t: u32, k: u32, out: &mut Vector<u32>) {
         let kk = self.width(tm, t, k);
         let s = (*self.vk.get(&(t as u64 << 16 | kk as u64)).unwrap()) as usize;
@@ -3134,11 +3046,6 @@ extend Blaster {
         self.vecs.extend_copy(v);
     }
 
-    // ---- building one demand ----------------------------------------------------------------------
-
-    // If `t0` is an unsigned `1 << k` (possibly widened via `T_CAST`) whose shift amount `k` is
-    // already blasted and statically bounded in `[0, w_shl)` and `[0, lim)` by fixed constant high
-    // bits, return `(k_term, nb)` so `a * t0 == a << k`, `ua / t0 == ua >> k`, `ua % t0 == ua & (t0 - 1)`.
     fn sym_pow2(self: &mut Self, tm: &Terms, t0: u32, lim: u32) (u32, u32) {
         let t = Blaster::unwrap_sym_pow2(tm, t0);
         if t == NONE {
@@ -3171,7 +3078,6 @@ extend Blaster {
         return x.b, nb;
     }
 
-    // Whether `t` already has its bit-vector materialized in `self.vk` for at least `kk` bits.
     const fn has_vk_bits(self: &mut Self, tm: &Terms, t: u32, kk: u32) bool {
         let x = tm.ref_at(t);
         if x.op == T_INT {
@@ -3191,8 +3097,6 @@ extend Blaster {
         return self.vk.contains_key(&(t as u64 << 16 | need as u64));
     }
 
-    // If `t` is a constant `T_INT` or already materialized in `self.vk` with all constant bits over
-    // the low `w` bits (`1 <= w <= 64`), return its `w`-bit unsigned value.
     const fn const_u64(self: &Self, tm: &Terms, t: u32, w: u32) Option<u64> {
         let full_w: u64 = if w == 64 {
             ~0u64
@@ -3239,9 +3143,8 @@ extend Blaster {
         return Some(val);
     }
 
-    // Flatten nested modular linear ops (`+`, `-`, unary `-`, widening/exact casts, full masks,
-    // sign-bit XOR) modulo `2^kk` (`kk <= 64`) into a canonical sorted sum so cancellations like
-    // `(x + y) - x == y`, `x + (-y) == x - y`, and `(a + b) + c == a + (b + c)` hash-cons identically.
+    // Flattens modular linear ops (`+`, `-`, unary `-`, exact/widening casts, full masks, sign-bit XOR)
+    // modulo `2^kk` (`kk <= 64`) into a canonical sorted sum so algebraic equivalents hash-cons identically.
     fn try_mod_lin(self: &mut Self, tm: &Terms, root: u32, kk: u32, out: &mut Vector<u32>, force: bool) bool {
         if kk == 0 || kk > 64 {
             return false;
@@ -3271,7 +3174,6 @@ extend Blaster {
             sp -= 1;
             let mut cur = stk_t[sp];
             let sgn = stk_s[sp];
-            // Peel wrappers that preserve exact congruence modulo `2^kk`.
             for _p in 0..8 {
                 let cx = tm.ref_at(cur);
                 if cx.op == T_CAST && !tm.is_bool(cx.a) {
@@ -3386,7 +3288,6 @@ extend Blaster {
                 nterms += 1;
             }
         }
-        // Compact out cancelled terms (`coef == 0`); require unit coefficients (`±1`).
         let mut live: usize = 0;
         for i in 0..nterms {
             let c = coefs[i];
@@ -3404,7 +3305,6 @@ extend Blaster {
         if !force && raw_ops < 2 && live >= 2 && cst == 0 {
             return false;
         }
-        // Canonical sort by term id (insertion sort on `live <= 16`).
         for i in 1..live {
             let kt = terms[i];
             let kc = coefs[i];
@@ -3429,7 +3329,6 @@ extend Blaster {
         let mut tv = self.take_v();
         let mut nxt = self.take_v();
         let mut has_acc = false;
-        // Positive terms first in ascending term-id order, then negative terms, then constant.
         for i in 0..live {
             if coefs[i] == 1 {
                 self.get(tm, terms[i], kk, &mut tv);
@@ -3631,7 +3530,6 @@ extend Blaster {
                 while i + 4 <= wu {
                     let vp = simd::load::<u32, 4>(pp, i);
                     let vq = simd::load::<u32, 4>(qp, i);
-                    // Fast-path 4 constant bits at once (L_TRUE = 0, L_FALSE = 1): AND=|, OR=&, XOR=(^)^1.
                     if simd::reduce_max(vp | vq) <= L_FALSE {
                         let res = if x.op == T_BAND {
                             vp | vq
@@ -3671,7 +3569,6 @@ extend Blaster {
                 sign_of(&mut r, x.sg);
             }
         } else if x.op == T_CAST && tm.is_bool(x.a) {
-            // A boolean as an integer: 1 where it holds, else 0.
             let n = if exact_w(x.w) {
                 kk
             } else {
@@ -3686,7 +3583,6 @@ extend Blaster {
                 sign_of(&mut r, x.sg);
             }
         } else if x.op == T_CAST && exact_w(x.w) {
-            // A value as an `int`: its exact bits.
             self.get(tm, x.a, kk, &mut r);
         } else if x.op == T_BNOT || x.op == T_CAST {
             let mut cast_done = false;
@@ -3795,7 +3691,6 @@ extend Blaster {
             r.push(eq ^ 1);
             r.push(lt);
         } else {
-            // An unknown of its type.
             self.fresh_of(w, x.sg, &mut r);
             self.leaves.push(t);
         }
@@ -3847,7 +3742,6 @@ extend Blaster {
         if self.bits && float_op(x.op) {
             return self.float_cmp(tm, x);
         }
-        // An atom; an integer equality also has its two orders, one of which holds when it does not.
         let v = self.atom(t, SEL_ATOM);
         if !self.bits && Blaster::is_cmp(tm, x) && (x.op == T_EQ || x.op == T_NE) {
             let lt = self.atom(t, SEL_LT);
@@ -3883,8 +3777,6 @@ extend Blaster {
         return l;
     }
 
-    // ---- gates ----------------------------------------------------------------------------------
-
     @always_inline
     const fn fresh(self: &mut Self) u32 {
         let v = self.cnf.nv;
@@ -3895,7 +3787,6 @@ extend Blaster {
         return v << 1;
     }
 
-    // An unknown of type (`w`, `sg`): `w` fresh bits, and a zero sign when unsigned.
     fn fresh_of(self: &mut Self, w: u32, sg: bool, out: &mut Vector<u32>) {
         out.clear_copy();
         for _i in 0..w {
@@ -3944,7 +3835,6 @@ extend Blaster {
 
     @noinline
     fn and2_slow(self: &mut Self, a: u32, b: u32) u32 {
-        // 2-level AIG local rewriting (idempotence, contradiction, absorption, De Morgan dual).
         let pa = self.and_of(a);
         if pa != 0 {
             let ax = (pa >> 32) as u32;
@@ -4047,7 +3937,6 @@ extend Blaster {
         return v ^ neg;
     }
 
-    // `s ? t : e`.
     fn mux(self: &mut Self, s: u32, t: u32, e: u32) u32 {
         if s == L_TRUE || t == e {
             return t;
@@ -4075,7 +3964,6 @@ extend Blaster {
         if e == L_TRUE || e == (s ^ 1) {
             return self.and2(s, t ^ 1) ^ 1;
         }
-        // One gate per inputs: `s ? t : e` is `!s ? e : t`.
         let (s1, t1, e1) = pick((s & 1) != 0, (s ^ 1, e, t), (s, t, e));
         let key = s1 as u64 << 42 | t1 as u64 << 21 | e1 as u64;
         let small = (s1 | t1 | e1) < 1 << 21;
@@ -4098,7 +3986,6 @@ extend Blaster {
         return v;
     }
 
-    // At least two of `a`, `b`, `c`.
     fn maj(self: &mut Self, a: u32, b: u32, c: u32) u32 {
         if a == b || a == c {
             return a;
@@ -4115,7 +4002,6 @@ extend Blaster {
         if b == (c ^ 1) {
             return a;
         }
-        // A constant: true makes it `or` of the other two, false `and`.
         let (k, x, y) = if a <= L_FALSE {
             (a, b, c)
         } else if b <= L_FALSE {
@@ -4127,7 +4013,6 @@ extend Blaster {
             let ne = (k == L_TRUE) as u32;
             return self.and2(x ^ ne, y ^ ne) ^ ne;
         }
-        // Structural hashing of `maj(a, b, c)` by its sorted inputs.
         let mut mx = a;
         let mut my = b;
         let mut mz = c;
@@ -4167,9 +4052,6 @@ extend Blaster {
         return v;
     }
 
-    // ---- circuits over vectors of equal length -------------------------------------------------
-
-    // `x + y + cin` modulo 2^n.
     fn add(self: &mut Self, x: &Vector<u32>, y: &Vector<u32>, cin: u32, out: &mut Vector<u32>) {
         out.clear_copy();
         let n = x.len();
@@ -4183,7 +4065,6 @@ extend Blaster {
         }
     }
 
-    // Helper: shift bit-vector `x` left by constant `sh` modulo `2^n` into `out`.
     fn shl_const(x: &Vector<u32>, sh: usize, n: usize, out: &mut Vector<u32>) {
         out.clear_copy();
         out.reserve(n);
@@ -4195,8 +4076,6 @@ extend Blaster {
         }
     }
 
-    // `x * y` modulo 2^n: NAF constant-multiplier reduction for constant operands, then 3:2 Wallace
-    // carry-save adder tree (O(log n) depth) for `n <= 256`, falling back to ripple-carry wider.
     fn mul(self: &mut Self, x0: &Vector<u32>, y0: &Vector<u32>, out: &mut Vector<u32>) {
         let n = x0.len();
         let mut free_x: usize = 0;
@@ -4221,8 +4100,6 @@ extend Blaster {
             vec_simd_fill_u32(out, n, L_FALSE);
             return;
         }
-        // Fast path when either operand is a bit-constant: single shift for powers of 2, or
-        // Non-Adjacent Form `c ≡ P - M (mod 2^n)` when `|P| + |M| + 1 < popcount(c)` (e.g. `~0`, `2^k - 1`).
         if n <= 256 && (const_x || const_y) {
             let (var_v, cst_v, cst_ones) = if const_y && (!const_x || free_y <= free_x) {
                 (x0, y0, free_y)
@@ -4453,7 +4330,6 @@ extend Blaster {
         self.s_sum = sum;
     }
 
-    // `x < y` as unsigned numbers.
     fn ult(self: &mut Self, x: &Vector<u32>, y: &Vector<u32>) u32 {
         let mut lt = L_FALSE;
         let n = x.len();
@@ -4484,7 +4360,6 @@ extend Blaster {
         return lt;
     }
 
-    // `x < y` as two's-complement numbers: the unsigned order with the sign bits flipped (zero clone).
     fn slt(self: &mut Self, x: &Vector<u32>, y: &Vector<u32>) u32 {
         let n = x.len();
         let m = n - 1;
@@ -4547,7 +4422,6 @@ extend Blaster {
         return e;
     }
 
-    // `x` negated when `s` holds, modulo 2^n.
     fn neg_if(self: &mut Self, s: u32, x: &Vector<u32>, out: &mut Vector<u32>) {
         let n = x.len();
         if s == L_FALSE {
@@ -4615,12 +4489,8 @@ extend Blaster {
         }
     }
 
-    // ---- shifts and division ----------------------------------------------------------------------
-
-    // `a << b` or `a >> b` of type (w, sg) (`Eval::apply`): the low `w` bits of `a` shifted; a signed
-    // `>>` of a negative `a` is the floor of `a / 2^b` over `a`'s exact value. A count below 0 or of the
-    // width or more is not defined (any value of the type), but a wide shift (`k` 1) of a count past
-    // the width gives 0, or -1 for a negative `a` shifted right.
+    // Bit-blasts `a << b` / `a >> b`. Out-of-range counts (`b < 0` or `b >= w`) leave standard shifts
+    // unconstrained (any value of the type), while wide shifts (`k == 1`) yield `0` (or `-1` on signed `>>` of `< 0`).
     fn shift(self: &mut Self, tm: &Terms, x: &Term, r: &mut Vector<u32>) {
         let w = x.w as u32;
         let left = x.op == T_SHL;
@@ -4630,7 +4500,6 @@ extend Blaster {
         self.get(tm, x.a, w, &mut xa);
         let nb = self.nat_of(tm, x.b);
         self.get(tm, x.b, nb, &mut cb);
-        // 0 <= b < w, and b >= w.
         let nw = nb.max(min_bits(wide(w)));
         let mut bw = self.take_v();
         let mut wv = self.take_v();
@@ -4655,8 +4524,6 @@ extend Blaster {
             self.barrel(&xa, &cb, false, true, &mut sh);
             self.put_v(xa);
         } else if arith {
-            // The pattern's shift read as signed, against the floor of the exact value.
-            // Skip building the dead barrel shifter when the sign bit of `x.a` is statically known.
             let mut aa = self.take_v();
             self.get(tm, x.a, n, &mut aa);
             neg = aa[(n - 1) as usize];
@@ -4685,9 +4552,6 @@ extend Blaster {
                 }
             }
         } else {
-            // Algebraic shift-pair canonicalization (in-range `0 <= b < w`):
-            // `(y >> b) << b == y & (~0 << b)` (logical or arithmetic right shift) and
-            // `(y << b) >>l b == y & (~0 >>l b)`, avoiding two cascaded barrel shifters.
             let mut pair_done = false;
             if w >= 8 && w <= 64 && (w & w - 1) == 0 {
                 let mut inner_t = x.a;
@@ -4770,8 +4634,6 @@ extend Blaster {
         self.put_v(sh);
     }
 
-    // `v` shifted by the low bits of count `c` (a barrel: one stage per bit below the width): left with
-    // zeros, right with zeros or (`fill`) the top bit.
     fn barrel(self: &mut Self, v: &Vector<u32>, c: &Vector<u32>, left: bool, fill: bool, out: &mut Vector<u32>) {
         let n = v.len();
         if !left && fill && n >= 2 {
@@ -4795,8 +4657,6 @@ extend Blaster {
                     si += 1;
                 }
                 if has_sym_c {
-                    // `ashr(v, c) == lshr(v, c) | (sign & ~lshr(ones, c))`: shares all `lshr` gates
-                    // and collapses `ashr == lshr` in O(1) unit propagation whenever `sign == 0`.
                     let mut lshr_v = self.take_v();
                     self.barrel(v, c, false, false, &mut lshr_v);
                     let mut ones = self.take_v();
@@ -4830,8 +4690,6 @@ extend Blaster {
                 }
             }
             if sym_lo {
-                // Split 128-bit logical shift into 64-bit word shifts so `as128(l, h) >>/<< n`
-                // shares exact gate structure with `(l >> n) | ((h << 1) << (n ^ 63))` and `(h << n) | ((l >> 1) >> (n ^ 63))`.
                 let mut lo = self.take_v();
                 let mut hi = self.take_v();
                 vec_prep_u32(&mut lo, 64);
@@ -4991,9 +4849,8 @@ extend Blaster {
         self.s_acc = nxt;
     }
 
-    // `a / b` or `a % b` of type (w, sg), truncated toward zero, the remainder with `a`'s sign: the
-    // magnitudes by restoring division, the signs after. A zero divisor or a quotient outside the type
-    // is not defined (any value).
+    // Truncated-toward-zero division/remainder (remainder takes dividend sign). Zero divisor or
+    // fixed-width quotient overflow leaves the result unconstrained (any value of the type).
     fn divide(self: &mut Self, tm: &Terms, x: &Term, r: &mut Vector<u32>) {
         let w = x.w as u32;
         let n = self.nat_of(tm, x.a).max(self.nat_of(tm, x.b));
@@ -5008,8 +4865,6 @@ extend Blaster {
         self.neg_if(sa, &av, &mut ua);
         self.neg_if(sb, &bv, &mut ub);
         self.put_v(av);
-        // Width-minimized restoring division of n-bit magnitudes: fast paths for zero/power-of-2
-        // divisors and trimmed active operand widths (`a_bits`, `b_bits`, known high `1` bit `b_hi_true`).
         let mut q0 = self.take_v();
         let mut rem = self.take_v();
         q0.reserve(n as usize);
@@ -5100,7 +4955,6 @@ extend Blaster {
                         return;
                     }
                     let i = a_bits - 1 - s;
-                    // When `ub` has a known 1-bit at `b_hi_true`, `wide_r < 2^(s+1) <= ub` for `s < b_hi_true`.
                     if b_hi_true < n as usize && s < b_hi_true {
                         let mut j = s;
                         while j > 0 {
@@ -5147,7 +5001,6 @@ extend Blaster {
         self.put_v(q0);
         let mut val = self.take_v();
         let mut other = self.take_v();
-        // An exact quotient is defined for every nonzero divisor: its `a + 1` bits (`nat_of`).
         if exact_w(x.w) && x.op == T_DIV {
             let na = self.nat_of(tm, x.a) + 1;
             for i in 0..na {
@@ -5165,8 +5018,6 @@ extend Blaster {
             self.put_v(rem);
             return;
         }
-        // A remainder: its bits where the divisor is not zero, and for a fixed width where the quotient
-        // lies in the type, lo <= q <= hi over n + 1 bits or the type's width.
         if x.op == T_REM {
             let kk = self.nat_of(tm, x.a).min(self.nat_of(tm, x.b));
             rem.push(L_FALSE);
@@ -5224,16 +5075,7 @@ extend Blaster {
         self.put_v(other);
         self.put_v(val);
     }
-    // ---- floats -----------------------------------------------------------------------------------
-    //
-    // A float of width w and format code fd (`Terms`) is the bits of its encoding: M = F fraction bits, E =
-    // w - 1 - M exponent bits, the sign. Each operation computes its exact result as an integer X times 2^Z
-    // (Z a signed exponent of `fx` bits), or X with a last bit that stands for a nonzero rest below it; one
-    // rounding (`round_pack`) then gives the encoding. An exact result X with such a rest bit rounds as the
-    // exact value when the rounding unit is at least 2 of X's units: the exact value lies strictly between
-    // two such units, so it lies on the side of every midpoint that X does.
 
-    // `v`'s low `n` bits as constants.
     fn kbits(v: i64, n: u32, out: &mut Vector<u32>) {
         let nu = n as usize;
         vec_prep_u32(out, nu);
@@ -5258,7 +5100,6 @@ extend Blaster {
         }
     }
 
-    // Whether any of `v[from..to)` holds.
     fn any(self: &mut Self, v: &Vector<u32>, from: usize, to: usize) u32 {
         let mut r = L_FALSE;
         let vp = v.as_slice();
@@ -5283,7 +5124,6 @@ extend Blaster {
         return r;
     }
 
-    // Whether all of `v[from..to)` hold.
     fn all(self: &mut Self, v: &Vector<u32>, from: usize, to: usize) u32 {
         let mut r = L_TRUE;
         let vp = v.as_slice();
@@ -5312,7 +5152,6 @@ extend Blaster {
         return self.and2(a ^ 1, b ^ 1) ^ 1;
     }
 
-    // `x - y` modulo 2^n.
     fn sub(self: &mut Self, x: &Vector<u32>, y: &Vector<u32>, out: &mut Vector<u32>) {
         let mut ny = Vector::<u32>::with_capacity(y.len());
         for i in 0..y.len() {
@@ -5321,33 +5160,27 @@ extend Blaster {
         self.add(x, &ny, L_TRUE, out);
     }
 
-    // `x - k` of a signed exponent.
     fn sub_k(self: &mut Self, x: &Vector<u32>, k: i64, out: &mut Vector<u32>) {
         let mut kv = Vector::<u32>::new();
         Blaster::kbits(k, x.len() as u32, &mut kv);
         self.sub(x, &kv, out);
     }
 
-    // The format of width `w` and code `fd`: (E, M, whether it has no infinities).
     const fn fmt(w: u32, fd: u64) (u32, u32, bool) {
         let m = (fd & 0xFFFF) as u32;
         return w - 1 - m, m, (fd & FD_FINITE) != 0;
     }
 
-    // The width of signed exponents that holds every exponent an operation on format (`w`, `fd`) computes:
-    // the sum of two biased exponents, less twice the bias and the fraction bits.
     const fn fx_of(w: u32, fd: u64) u32 {
         let (e, _m, _fo) = Blaster::fmt(w, fd);
         return (e + 4).max(16);
     }
 
-    // The fields of encoding `x` of width `w`, format `fd`.
     fn unpack(self: &mut Self, x: &Vector<u32>, w: u32, fd: u64) Fp {
         let (e, m, fo) = Blaster::fmt(w, fd);
         let en = self.any(x, m as usize, (m + e) as usize);
         let eall = self.all(x, m as usize, (m + e) as usize);
         let fnz = self.any(x, 0, m as usize);
-        // The significand with its hidden bit; the exponent of a subnormal as 1.
         let mut sig = Vector::<u32>::with_capacity((m + 1) as usize);
         for i in 0..m {
             sig.push(x[i as usize]);
@@ -5374,8 +5207,6 @@ extend Blaster {
         return Fp { s: x[(w - 1) as usize], zero: self.and2(en ^ 1, fnz ^ 1), inf: inf, nan: nan, sig: sig, ee: ee };
     }
 
-    // `v` shifted left until its top bit is set, into `out`, and the count of its leading zeros into
-    // `lz` (fx bits); a zero `v` gives zeros.
     fn normalize(self: &mut Self, v: &Vector<u32>, out: &mut Vector<u32>, lz: &mut Vector<u32>) {
         let n = v.len();
         let mut cur = v.clone();
@@ -5411,7 +5242,6 @@ extend Blaster {
         out.extend_copy(&cur);
     }
 
-    // `v` shifted right by the unsigned `amt`, the bits shifted out ORed into the last bit.
     fn shr_sticky(self: &mut Self, v: &Vector<u32>, amt: &Vector<u32>, out: &mut Vector<u32>) {
         let n = v.len();
         let mut cur = v.clone();
@@ -5443,10 +5273,8 @@ extend Blaster {
         }
     }
 
-    // The encoding (w bits, format `fd`) of the exact value `(-1)^s * x * 2^z` rounded to nearest, ties to
-    // even (`x` may end in a rest bit); an `x` of zero gives the zero of sign `zs`. Past the largest finite
-    // value: infinity, or the largest finite value for a format without infinities. Without `norm` the
-    // caller knows that `x`'s top bit is set, or that the value is below half the least subnormal.
+    // Rounds `(-1)^s * x * 2^z` to IEEE format `(w, fd)` (nearest-even, or `tie_up` when `tie_on` holds).
+    // `x` may carry a trailing sticky bit: sound whenever the rounding unit is at least 2 LSBs of `x`.
     fn round_pack(
         self: &mut Self,
         s: u32,
@@ -5463,7 +5291,6 @@ extend Blaster {
         let bias = (1i64 << (e - 1) as i64) - 1;
         let mut x = Vector::<u32>::new();
         let mut z = Vector::<u32>::new();
-        // At least M + 3 bits: the significand, the guard bit and one below.
         let pad = (m + 3).max(x0.len() as u32) - x0.len() as u32;
         for _i in 0..pad {
             x.push(L_FALSE);
@@ -5480,14 +5307,12 @@ extend Blaster {
             xn.extend_copy(&x);
             Blaster::kbits(0, fx, &mut lz);
         }
-        // The biased exponent of the top bit: z + n - 1 + bias - lz.
         let mut t = Vector::<u32>::new();
         let mut be = Vector::<u32>::new();
         let mut kv = Vector::<u32>::new();
         Blaster::kbits(n as i64 - 1 + bias, fx, &mut kv);
         self.add(&z, &kv, L_FALSE, &mut t);
         self.sub(&t, &lz, &mut be);
-        // A biased exponent below 1 is a subnormal: shifted right by 1 - be, at exponent field 0.
         Blaster::kbits(1, fx, &mut kv);
         let tiny = self.slt(&be, &kv);
         let mut d = Vector::<u32>::new();
@@ -5508,8 +5333,6 @@ extend Blaster {
         };
         let up0 = self.or2(st, tie);
         let up = self.and2(g, up0);
-        // The encoding without its sign: (exponent - 1) << M plus the significand, whose top bit then adds
-        // the 1 back; a carry of the rounding moves into the exponent.
         let mut em = Vector::<u32>::new();
         let mut bm1 = Vector::<u32>::new();
         self.sub_k(&be, 1, &mut bm1);
@@ -5526,8 +5349,6 @@ extend Blaster {
         for i in m..m + fx {
             phi.push(p[i as usize]);
         }
-        // Past the largest exponent field (or, without infinities, on the NaN encoding): the largest
-        // finite value (all ones but the last fraction bit), or infinity (an all-ones exponent).
         let ovf = if fo {
             Blaster::kbits(1i64 << e as i64, fx, &mut kv);
             let past = self.ult(&phi, &kv) ^ 1;
@@ -5549,7 +5370,6 @@ extend Blaster {
         out.push(self.mux(nz, s, zs));
     }
 
-    // A NaN of width `w`, format `fd`: any sign and payload (without infinities, the one payload).
     fn fnan(self: &mut Self, w: u32, fd: u64, out: &mut Vector<u32>) {
         let (e, m, fo) = Blaster::fmt(w, fd);
         out.clear_copy();
@@ -5569,8 +5389,6 @@ extend Blaster {
         out.push(self.fresh());
     }
 
-    // The infinity (without infinities, the largest finite value), or (`inf` false) the zero, of width `w`,
-    // format `fd` and sign `s`.
     fn fspecial(inf: bool, s: u32, w: u32, fd: u64, out: &mut Vector<u32>) {
         let (_e, m, fo) = Blaster::fmt(w, fd);
         out.clear_copy();
@@ -5580,7 +5398,6 @@ extend Blaster {
         out.push(s);
     }
 
-    // `c ? t : v` into `v`.
     fn take_if(self: &mut Self, c: u32, t: &Vector<u32>, v: &mut Vector<u32>) {
         if c == L_FALSE {
             return;
@@ -5591,7 +5408,6 @@ extend Blaster {
         v.extend_copy(&r);
     }
 
-    // `v` as a NaN where `c` holds (and `nan_c` with it).
     fn nan_if(self: &mut Self, c: u32, w: u32, fd: u64, v: &mut Vector<u32>) {
         if c == L_FALSE {
             return;
@@ -5602,7 +5418,6 @@ extend Blaster {
         self.take_if(c, &nv, v);
     }
 
-    // The exponent `ee` of fx bits plus `k`, minus `lz` when given.
     fn exp_of(self: &mut Self, ee: &Vector<u32>, lz: &Vector<u32>, k: i64, out: &mut Vector<u32>) {
         let mut kv = Vector::<u32>::new();
         let mut t = Vector::<u32>::new();
@@ -5616,9 +5431,6 @@ extend Blaster {
         self.sub(&t, lz, out);
     }
 
-    // The sum of exact values `(-1)^sa * a * 2^ea` and `(-1)^sb * b * 2^eb`, of `a` and `b` of one width,
-    // `a` the greater magnitude, normalized or at the least exponent: X and its exponent. A part of `b`
-    // shifted past the guard bits is a rest bit, which happens only where `b` is below a 16th of `a`.
     fn fsum(
         self: &mut Self,
         a: &Vector<u32>,
@@ -5650,8 +5462,8 @@ extend Blaster {
         self.sub_k(ea, FG, z);
     }
 
-    // The value of float operation `x` (`Terms::farith`, `fconv`, `frint`, `ffma`) into `r`: its encoding or
-    // its integer, then the zero sign bit of an unsigned value.
+    // Bit-blasts IEEE-754 float operations over unsigned encoding bits (`M` fraction, `E` exponent, sign);
+    // NaN outputs stay unconstrained across valid NaN payloads (`FD_FINITE` uses the single all-ones NaN).
     fn float_value(self: &mut Self, tm: &Terms, x: &Term, r: &mut Vector<u32>) {
         let w = x.w as u32;
         let fd = tm.k0(x) & 0xFFFFFFFF;
@@ -5689,8 +5501,6 @@ extend Blaster {
             } else {
                 let bias2 = (1i64 << (e2 - 1) as i64) - 1;
                 if m2 >= m && bias2 >= bias + m as i64 {
-                    // Widening, where every value, a subnormal too, is a normal value of the target: the
-                    // significand normalized, the exponent rebiased.
                     let mut mn = Vector::<u32>::new();
                     let mut lz = Vector::<u32>::new();
                     self.normalize(&fa.sig, &mut mn, &mut lz);
@@ -5704,8 +5514,6 @@ extend Blaster {
                     }
                     v.push(fa.s);
                 } else {
-                    // Rounding. A source's subnormal below half the target's least one needs no
-                    // normalizing: it rounds to zero either way.
                     let low = 1 - bias <= 1 - bias2 - m2 as i64 - 1;
                     let mut z = Vector::<u32>::new();
                     self.exp_of(&fa.ee, &none, -bias - m as i64, &mut z);
@@ -5726,7 +5534,6 @@ extend Blaster {
         } else if x.op == T_FREM {
             self.frem(tm, x, &mut v);
         } else if x.op == T_FKEY {
-            // A positive value's bits with the sign set; a negative value's complemented.
             self.get(tm, x.a, w, &mut a);
             let s = a[(w - 1) as usize];
             for i in 0..w - 1 {
@@ -5741,7 +5548,6 @@ extend Blaster {
         sign_of(r, false);
     }
 
-    // `a + b`, `a * b` or `a / b` (`Terms::farith`) into `v`.
     fn float_arith(self: &mut Self, tm: &Terms, x: &Term, v: &mut Vector<u32>) {
         let w = x.w as u32;
         let fd = tm.k0(x) & 0xFFFFFFFF;
@@ -5756,7 +5562,6 @@ extend Blaster {
         let bias = (1i64 << (e - 1) as i64) - 1;
         let s = self.xor2(fa.s, fb.s);
         if x.op == T_FADD {
-            // The operand of greater magnitude first: its exponent is the greater too.
             let mut ma = Vector::<u32>::new();
             let mut mb = Vector::<u32>::new();
             for i in 0..w - 1 {
@@ -5778,7 +5583,6 @@ extend Blaster {
             self.fsum(&gb, &eb, &gs, &es, s, &mut xv, &mut z);
             let mut z2 = Vector::<u32>::new();
             self.sub_k(&z, bias + m as i64, &mut z2);
-            // An exact zero is +0, but -0 for two -0s.
             let zs = self.and2(s ^ 1, fa.s);
             self.round_pack(sbig, &xv, &z2, zs, w, fd, true, v);
             self.take_if(fb.inf, &b, v);
@@ -5813,7 +5617,6 @@ extend Blaster {
             let nan = self.or2(n0, n1);
             self.nan_if(nan, w, fd, v);
         } else {
-            // A quotient of normalized significands, K = M + 3 bits past the point.
             let k = m + 3;
             let mut an = Vector::<u32>::new();
             let mut bn = Vector::<u32>::new();
@@ -5845,7 +5648,6 @@ extend Blaster {
             let zero = self.or2(fa.zero, fb.inf);
             Blaster::fspecial(false, s, w, fd, &mut sp);
             self.take_if(zero, &sp, v);
-            // A finite value over zero: infinity, or NaN without infinities.
             let inf = pick(fo, fa.inf, self.or2(fa.inf, fb.zero));
             Blaster::fspecial(true, s, w, fd, &mut sp);
             self.take_if(inf, &sp, v);
@@ -5858,11 +5660,8 @@ extend Blaster {
         }
     }
 
-    // T_FMID: `b` plus the bound of the reals that round to `a` (`up`: the greatest), rounded once. The
-    // reals that round to `a` lie within half the gaps to its neighbors: as integers of a quarter unit of
-    // `a`, `4 sig + 2` away from zero and `4 sig - 2` toward it (`4 sig - 1` below a normal power of two,
-    // whose lower gap is half; 0 for a zero, whose sign they keep). A bound is one of them when `a` is
-    // even, the ties' choice; else a tie of the sum rounds toward `a`. Infinities and NaN as `a + b`.
+    // Bit-blasts `T_FMID`: `b` plus the upper/lower rounding boundary of `a` (in quarter-ULPs of `a`).
+    // For odd `a`, the boundary itself rounds away from `a`, so `tie_on` redirects midpoint ties toward `a`.
     fn fmid(self: &mut Self, tm: &Terms, x: &Term, up: bool, v: &mut Vector<u32>) {
         let w = x.w as u32;
         let fd = tm.k0(x) & 0xFFFFFFFF;
@@ -5902,7 +5701,6 @@ extend Blaster {
         }
         let mut in3 = Vector::<u32>::new();
         self.mux_vec(fa.zero, &zeros, &in2, &mut in3);
-        // Away from zero for the upper bound of a positive `a` and the lower of a negative one.
         let away = pick(up, fa.s ^ 1, fa.s);
         let mut sa = Vector::<u32>::new();
         self.mux_vec(away, &outer, &in3, &mut sa);
@@ -5910,7 +5708,6 @@ extend Blaster {
         sb.push(L_FALSE);
         sb.push(L_FALSE);
         sb.extend_copy(&fb.sig);
-        // The operand of greater magnitude first: its exponent is the greater too.
         let mut ka = sa.clone();
         ka.extend_copy(&fa.ee);
         let mut kb = sb.clone();
@@ -5932,8 +5729,6 @@ extend Blaster {
         let mut z2 = Vector::<u32>::new();
         self.sub_k(&z, bias + m as i64 + 2, &mut z2);
         let zs = self.and2(s ^ 1, fa.s);
-        // An odd `a`'s bound rounds away from `a`: the reals past it give the sum plus a little toward `a`,
-        // so a tie rounds toward `a`: down for the upper bound, up for the lower, in value.
         self.tie_on = fa.sig[0];
         self.tie_up = pick(up, sbig, sbig ^ 1);
         self.round_pack(sbig, &xv, &z2, zs, w, fd, true, v);
@@ -5947,11 +5742,8 @@ extend Blaster {
         self.nan_if(nan, w, fd, v);
     }
 
-    // `a % b` (`T_FREM`, C's `fmod`) into `v`: NaN for a NaN operand, an infinite `a` or a zero `b`; `a`
-    // where `|a| < |b|` (an infinite `b` too); else `|a| * 2^d mod |b|` of the normalized significands, d
-    // the difference of their exponents, by one doubling and subtraction per unit of d, exact, at `b`'s
-    // exponent and with `a`'s sign. Where those steps would pass FREM_CELLS, the result is a value that
-    // keeps what fmod keeps: below `|b|`, at most `|a|`, of `a`'s sign, not NaN.
+    // Bit-blasts C `fmod`: exact doubling-subtraction when `steps * bits <= FREM_CELLS` (`f32`),
+    // otherwise sound over-approximation constrained only by `|v| < |b|`, `|v| <= |a|`, sign of `a`, and non-NaN.
     fn frem(self: &mut Self, tm: &Terms, x: &Term, v: &mut Vector<u32>) {
         let w = x.w as u32;
         let fd = tm.k0(x) & 0xFFFFFFFF;
@@ -5975,7 +5767,6 @@ extend Blaster {
         let n0 = self.or2(fa.nan, fb.nan);
         let n1 = self.or2(fa.inf, fb.zero);
         let nan = self.or2(n0, n1);
-        // The steps: one per unit of the greatest exponent difference of normalized values.
         let steps = (1u32 << e) + m;
         if steps as u64 * (m as u64 + 2) <= FREM_CELLS {
             let mut an = Vector::<u32>::new();
@@ -5990,7 +5781,6 @@ extend Blaster {
             self.exp_of(&fa.ee, &la, 0, &mut ea);
             self.exp_of(&fb.ee, &lb, 0, &mut eb);
             self.sub(&ea, &eb, &mut d);
-            // R over M + 2 bits, always below 2 * bn; one subtraction first (an < 2 * bn).
             let n = (m + 2) as usize;
             let mut nb = Vector::<u32>::new();
             for i in 0..n + 1 {
@@ -6013,7 +5803,6 @@ extend Blaster {
                 if !self.ok {
                     return;
                 }
-                // Step i runs where d >= i.
                 Blaster::kbits(i, self.fx, &mut kv);
                 let on = self.slt(&d, &kv) ^ 1;
                 sh.clear_copy();
@@ -6036,7 +5825,6 @@ extend Blaster {
             }
             self.round_pack(fa.s, &xr, &z, fa.s, w, fd, true, v);
         } else {
-            // Where neither `a` nor NaN is the result: |v| < |b|, |v| <= |a|, v not NaN, of a's sign.
             let mut mv = Vector::<u32>::new();
             for _i in 0..w - 1 {
                 mv.push(self.fresh());
@@ -6056,8 +5844,6 @@ extend Blaster {
         self.nan_if(nan, w, fd, v);
     }
 
-    // The quotient of unsigned `num` by `den` (top bit set) into `q` (num's width), by restoring
-    // division; whether the remainder is not zero.
     fn udiv(self: &mut Self, num: &Vector<u32>, den: &Vector<u32>, q: &mut Vector<u32>) u32 {
         let n = num.len();
         let m = den.len();
@@ -6096,8 +5882,6 @@ extend Blaster {
         return self.any(&rem, 0, m + 1);
     }
 
-    // The integer square root of `rad` (an even count of bits) into `root`; whether the remainder is not
-    // zero.
     fn isqrt(self: &mut Self, rad: &Vector<u32>, root: &mut Vector<u32>) u32 {
         let n = rad.len() / 2;
         let mut rem = Vector::<u32>::new();
@@ -6117,7 +5901,6 @@ extend Blaster {
                 return L_FALSE;
             }
             let i = n - 1 - s;
-            // rem * 4 + the next two bits against root * 4 + 1, over n + 3 bits.
             sh.clear_copy();
             sh.push(rad[2 * i]);
             sh.push(rad[2 * i + 1]);
@@ -6144,11 +5927,9 @@ extend Blaster {
         return self.any(&rem, 0, n + 2);
     }
 
-    // The square root of `a` (fields `fa`, `sb` its bias plus M), width `w`, format `fd`, into `v`.
     fn fsqrt(self: &mut Self, a: &Vector<u32>, fa: &Fp, sb: i64, w: u32, fd: u64, v: &mut Vector<u32>) {
         let (_e, m, _fo) = Blaster::fmt(w, fd);
         let fx = self.fx;
-        // value = mn * 2^ex; an odd exponent moves one bit into the significand.
         let mut mn = Vector::<u32>::new();
         let mut lz = Vector::<u32>::new();
         self.normalize(&fa.sig, &mut mn, &mut lz);
@@ -6173,7 +5954,6 @@ extend Blaster {
         let mut xv = Vector::<u32>::new();
         xv.push(rnz);
         xv.extend_copy(&root);
-        // z = (ex - odd) / 2 - K - 1.
         let mut e2 = Vector::<u32>::new();
         ex.set(0, L_FALSE);
         for i in 0..fx {
@@ -6190,11 +5970,8 @@ extend Blaster {
         self.nan_if(nan, w, fd, v);
     }
 
-    // `a` rounded to an integral value (`Terms::frint`) into `v`. On the magnitude's encoding, where the
-    // value's fraction is its low M - u bits (u the unbiased exponent, 0 <= u < M): a sum that carries into
-    // the next binade leaves less than the mask past it, so the mask gives that binade's first value, the
-    // right result. Halves to even add one less than the half, and one more where the integral part is
-    // odd.
+    // Bit-blasts integral float rounding (`FR_ROUND`..`FR_EVEN`) directly on the magnitude encoding:
+    // carries into the next binade leave zeros below the new mask, yielding the exact binade boundary.
     fn frint(self: &mut Self, tm: &Terms, x: &Term, v: &mut Vector<u32>) {
         let w = x.w as u32;
         let fd = tm.k0(x) & 0xFFFFFFFF;
@@ -6216,7 +5993,6 @@ extend Blaster {
         Blaster::kbits(m, fx, &mut kv);
         let big = self.slt(&u, &kv) ^ 1;
         let small = u[(fx - 1) as usize];
-        // fb = M - u fraction bits: nm = ~0 << fb, half = 1 << (fb - 1).
         let mut fb = Vector::<u32>::new();
         self.sub(&kv, &u, &mut fb);
         let mut fb1 = Vector::<u32>::new();
@@ -6235,7 +6011,6 @@ extend Blaster {
         for i in 0..n {
             mask.push(nm[i as usize] ^ 1);
         }
-        // Up: round adds half; ceil of a positive and floor of a negative add the mask.
         let up_all = if md == FR_CEIL {
             fa.s ^ 1
         } else if md == FR_FLOOR {
@@ -6248,7 +6023,6 @@ extend Blaster {
         if md == FR_ROUND {
             addend.extend_copy(&half);
         } else if md == FR_EVEN {
-            // half - 1 is the mask shifted right; the integral part's last bit is at the half's next bit.
             let mut odd = L_FALSE;
             for i in 0..n {
                 addend.push(pick(i + 1 < n, mask[(i + 1).min(n - 1) as usize], L_FALSE));
@@ -6269,8 +6043,6 @@ extend Blaster {
         for i in 0..n {
             r.push(self.and2(sum[i as usize], nm[i as usize]));
         }
-        // Below 1: 0, or 1 where round meets at least a half (halves to even: past a half), or ceil and
-        // floor move a nonzero away from 0.
         let mut onev = Vector::<u32>::new();
         Blaster::kbits(bias << m as i64, n, &mut onev);
         Blaster::kbits(-1, fx, &mut kv);
@@ -6299,7 +6071,6 @@ extend Blaster {
         self.nan_if(fa.nan, w, fd, v);
     }
 
-    // `x * y + z` rounded once (`Terms::ffma`) into `v`.
     fn ffma(self: &mut Self, tm: &Terms, x: &Term, v: &mut Vector<u32>) {
         let w = x.w as u32;
         let fd = tm.k0(x) & 0xFFFFFFFF;
@@ -6315,7 +6086,6 @@ extend Blaster {
         let fy = self.unpack(&ya, w, fd);
         let fz = self.unpack(&za, w, fd);
         let sp = self.xor2(fx.s, fy.s);
-        // The exact product, and both values normalized to its 2M + 2 bits.
         let n = 2 * m + 2;
         let mut p0 = Vector::<u32>::new();
         let mut q0 = Vector::<u32>::new();
@@ -6343,7 +6113,6 @@ extend Blaster {
         self.normalize(&zv, &mut zn, &mut lzz);
         let mut ezn = Vector::<u32>::new();
         self.exp_of(&fz.ee, &lzz, -bias - 2 * m as i64 - 1, &mut ezn);
-        // The greater magnitude first: the greater exponent, then the greater significand.
         let elt = self.slt(&epn, &ezn);
         let eeq = self.eqv(&epn, &ezn);
         let slt0 = self.ult(&pn, &zn);
@@ -6363,7 +6132,6 @@ extend Blaster {
         let mut zs = Vector::<u32>::new();
         self.fsum(&gb, &eb, &gs, &es, sub, &mut xs, &mut zs);
         self.round_pack(sbig, &xs, &zs, L_FALSE, w, fd, true, v);
-        // A zero product: `z`, or a zero of both signs' and; a zero `z`: the product rounded.
         let pz = self.or2(fx.zero, fy.zero);
         let mut alt = Vector::<u32>::new();
         self.round_pack(sp, &pr, &ep, sp, w, fd, true, &mut alt);
@@ -6390,8 +6158,6 @@ extend Blaster {
         self.nan_if(nan, w, fd, v);
     }
 
-    // `a as` integer type (w, sg) of float `a` (`Terms::fconv`, its format `k`): truncated toward zero,
-    // saturated at the type's ends, NaN 0; its exact value into `r`.
     fn float_to_int(self: &mut Self, tm: &Terms, x: &Term, r: &mut Vector<u32>) {
         let k = tm.at(x.a).w as u32;
         let sfd = tm.k0(x) & 0xFFFFFFFF;
@@ -6402,7 +6168,6 @@ extend Blaster {
         let mut a = Vector::<u32>::new();
         self.get(tm, x.a, k, &mut a);
         let fa = self.unpack(&a, k, sfd);
-        // The unbiased exponent u: below 0 the value truncates to 0, from 67 on it saturates.
         let mut u = Vector::<u32>::new();
         self.sub_k(&fa.ee, bias, &mut u);
         let below = u[(fxw - 1) as usize];
@@ -6420,7 +6185,6 @@ extend Blaster {
         }
         let mut sh = Vector::<u32>::new();
         self.barrel(&mw, &amt, true, false, &mut sh);
-        // The magnitude floor(sig * 2^u / 2^M) over 68 bits, then the signed value over 70.
         let nb: u32 = 70;
         let mut mag = Vector::<u32>::new();
         for i in 0..nb {
@@ -6450,7 +6214,6 @@ extend Blaster {
         }
     }
 
-    // The IEEE comparison `x` (T_FLT, T_FLE, T_FEQ) of two floats, as a literal.
     fn float_cmp(self: &mut Self, tm: &Terms, x: &Term) u32 {
         let w = tm.at(x.a).w as u32;
         let fd = tm.k0(x) & 0xFFFFFFFF;
@@ -6462,23 +6225,6 @@ extend Blaster {
         return self.fcmp_bits(x.op, &a, &b, w, fd);
     }
 
-    // ---- facts of rounded operations ------------------------------------------------------------
-    //
-    // Clauses that hold of every operation `float_value` builds, which a SAT search over the circuits
-    // finds only at great cost: each rounds to nearest an exact result that is monotone in its operands,
-    // and rounding to nearest is monotone. Where the results are not NaN:
-    //
-    // - against its operands: a + b >= a for b >= 0 (<= for b <= 0); a * b against a by b >= 1 or b in [0, 1]
-    //   and a's sign; a / b against a likewise for b >= 1 or b in (0, 1]; sqrt(a) between 1 and a, or a and 1;
-    //   floor(a) <= a <= ceil(a); trunc, round and their halves to even keep a's side of 0 and trunc does
-    //   not grow; fmod: |r| <= |a|, |r| < |b|, r of a's sign;
-    // - against an earlier operation of one kind and format (FPAIR_MAX of them): sums by their operands'
-    //   order, either pairing; products of nonnegative operands likewise, and of one shared operand by
-    //   its sign; quotients of one positive divisor by their dividends, and of one dividend by their
-    //   positive divisors; one-operand operations (square root, one rounding mode, one conversion) by
-    //   their operands' order.
-
-    // The clause `!c[0] || ... || !c[n - 1] || r`.
     fn imply(self: &mut Self, c: &Vector<u32>, r: u32) {
         for j in 0..c.len() {
             if c[j] == L_FALSE {
@@ -6494,7 +6240,6 @@ extend Blaster {
         self.cnf.end();
     }
 
-    // The low `w` bits of float `t`.
     fn fbits(self: &mut Self, tm: &Terms, t: u32, w: u32) Vector<u32> {
         let mut v = Vector::<u32>::new();
         self.get(tm, t, w, &mut v);
@@ -6510,7 +6255,8 @@ extend Blaster {
         return v;
     }
 
-    // The facts of float operation `t` (`x`), built.
+    // Emits sound monotonicity and sign/bounds clauses implied by IEEE-754 nearest-even rounding
+    // for float op `t` so SAT avoids rediscovering them through raw multiplier/divider circuits.
     fn float_lemmas(self: &mut Self, tm: &Terms, t: u32, x: &Term) {
         let w = x.w as u32;
         let fd = tm.k0(x) & 0xFFFFFFFF;
@@ -6518,7 +6264,6 @@ extend Blaster {
         self.nan_of.insert(t, nc);
         let mut c = Vector::<u32>::new();
         if x.op != T_FTOI && x.op != T_FKEY {
-            // A result is NaN only where its operation makes one: every other value it takes is not.
             self.fx = Blaster::fx_of(w, fd);
             let r = self.fbits(tm, t, w);
             let fr = self.unpack(&r, w, fd);
@@ -6526,8 +6271,6 @@ extend Blaster {
             self.imply(&c, nc);
         }
         if x.op == T_FMID {
-            // Either bound of `p + o` is at least `p` where `o >= 0` and at most where `o <= 0`, and at least
-            // `o` where `p`'s sign is clear (the reals that round to it are not negative), at most where set.
             self.fx = Blaster::fx_of(w, fd);
             let r = self.fbits(tm, t, w);
             let p = self.fbits(tm, x.a, w);
@@ -6550,8 +6293,6 @@ extend Blaster {
             return;
         }
         if x.op == T_FFMA {
-            // `fma(a, b, c)` is at least `c` where `a * b >= 0`, at most where `a * b <= 0`: the exact sum
-            // moves `c` that way, and rounding keeps the order.
             self.fx = Blaster::fx_of(w, fd);
             let r = self.fbits(tm, t, w);
             let a = self.fbits(tm, tm.args[x.a as usize], w);
@@ -6626,7 +6367,6 @@ extend Blaster {
                     let q_lo = self.fcmp_bits(pick(x.op == T_FMUL, T_FLE, T_FLT), &zero, q, w, fd);
                     let q_hi = self.fcmp_bits(T_FLE, q, &one, w, fd);
                     let small = self.and2(q_lo, q_hi);
-                    // |r| >= |p| for a product by q >= 1 or a quotient by q in (0, 1]; |r| <= |p| the other way.
                     let (grow, shrink) = if x.op == T_FMUL {
                         (q_big, small)
                     } else {
@@ -6642,7 +6382,6 @@ extend Blaster {
                         self.imply(&c, pick(away, pr, rp));
                     }
                 }
-                // Sign of non-NaN product/quotient (`a.s ^ b.s`), non-negativity of squares, and `a / a == 1`.
                 let sx = self.xor2(a[(w - 1) as usize], b[(w - 1) as usize]);
                 let s_ok = self.xor2(r[(w - 1) as usize], sx) ^ 1;
                 c.clear_copy();
@@ -6663,7 +6402,6 @@ extend Blaster {
                     }
                 }
             } else {
-                // fmod: |r| <= |a|, |r| < |b|, r of a's sign.
                 let mut ma = Vector::<u32>::new();
                 let mut mb = Vector::<u32>::new();
                 let mut mr = Vector::<u32>::new();
@@ -6696,8 +6434,6 @@ extend Blaster {
             c.push(a_hi);
             self.imply(&c, ra);
             self.imply(&c, r_hi);
-            // Finite positive normal `a` gives finite positive normal `sqrt(a)` with biased exponent
-            // `floor((Ea + bias) / 2)` (even unbiased exponent) or that plus 1 (odd).
             let (e, m, fo) = Blaster::fmt(w, fd);
             if !fo && e >= 2 && m >= 1 {
                 let fa = self.unpack(&a, w, fd);
@@ -6734,7 +6470,6 @@ extend Blaster {
                 let eq_h = self.eqv(&er, &h);
                 let eq_h1 = self.eqv(&er, &h1);
                 let eq_either = self.or2(eq_h, eq_h1);
-                // `bias = 2^(e - 1) - 1` is odd, so unbiased `Ea - bias` is even iff `Ea[0]` is 1.
                 self.imply(&c, eq_either);
                 c.push(ea[0]);
                 self.imply(&c, eq_h);
@@ -6766,7 +6501,6 @@ extend Blaster {
         self.pair_lemmas(tm, t, x);
     }
 
-    // The facts of float operation `t` (`x`) against the earlier operations of its kind and format.
     fn pair_lemmas(self: &mut Self, tm: &Terms, t: u32, x: &Term) {
         let mut seen: u32 = 0;
         let mut j = self.fterms.len();
@@ -6789,7 +6523,6 @@ extend Blaster {
         self.fterms.push(t);
     }
 
-    // Whether two's-complement `v` fits in `k` signed bits (`-2^(k-1) <= v <= 2^(k-1) - 1`).
     fn fits_signed(self: &mut Self, v: &Vector<u32>, k: u32) u32 {
         let n = v.len() as u32;
         if n <= k {
@@ -6804,7 +6537,6 @@ extend Blaster {
         return ok;
     }
 
-    // Whether two's-complement `v` fits in integer type `(w, sg)`.
     fn fits_int_ty(self: &mut Self, v: &Vector<u32>, w: u32, sg: bool) u32 {
         if sg {
             return self.fits_signed(v, w);
@@ -6817,7 +6549,6 @@ extend Blaster {
         return ok;
     }
 
-    // Whether two integer terms `a` and `b` hold the same exact signed value.
     fn int_eq_term(self: &mut Self, tm: &Terms, a: u32, b: u32) u32 {
         if a == b {
             return L_TRUE;
@@ -6830,9 +6561,6 @@ extend Blaster {
         return self.eqv(&va, &vb);
     }
 
-    // Duality between `sq_t = T_FSQRT(b)` and `mul_t = T_FMUL(a, a)` in one format (`m >= 3`):
-    // where `p = a * a` is finite normal (or `a == 0`), `p <= b ==> |a| <= sqrt(b)` and
-    // `0 <= b <= p ==> sqrt(b) <= |a|`.
     fn sqrt_mul_pair(self: &mut Self, tm: &Terms, sq_t: u32, mul_t: u32) {
         let sx = tm.at(sq_t);
         let mx = tm.at(mul_t);
@@ -6878,9 +6606,6 @@ extend Blaster {
         self.imply(&c, r_le_a);
     }
 
-    // Exact-integer bridge between `itof_t = T_ITOF(n)` and `ftoi_t = T_FTOI(y)` in one IEEE format:
-    // where `n` is exact in `(w, fd)` and fits `ftoi_t`'s integer type, truncation toward zero keeps
-    // `n <= y ==> n <= trunc(y)` and `0 <= y < n ==> trunc(y) < n` (and the signed mirror for `n <= 0`).
     fn itof_ftoi_pair(self: &mut Self, tm: &Terms, itof_t: u32, ftoi_t: u32) {
         let ix = tm.at(itof_t);
         let fx = tm.at(ftoi_t);
@@ -6946,8 +6671,6 @@ extend Blaster {
         }
     }
 
-    // Exact-factor integer bridge: `fl(a) * fl(b) == fl(a * b)` and `fl(a) + fl(b) == fl(a + b)` where
-    // both integer operands are exact in `(w, fd)` and the integer operation does not wrap.
     fn itof_arith_pair(self: &mut Self, tm: &Terms, op_t: u32, itof_t: u32) {
         let ox = tm.at(op_t);
         let ix = tm.at(itof_t);
@@ -7022,13 +6745,9 @@ extend Blaster {
         self.imply(&c, eq_f);
     }
 
-    // Cross-operation IEEE-754 facts for float operation `t` (`x`):
-    // - `sqrt(b) * sqrt(b)` lies within 1 ULP of finite positive normal `b`;
-    // - `sqrt(b)` vs `a * a` duality;
-    // - `T_ITOF` vs `T_FTOI` exact-integer truncation;
-    // - `T_FMUL`/`T_FADD` of exact `T_ITOF`s against `T_ITOF` of the integer product/sum.
+    // Emits cross-op IEEE-754 identities: 1-ULP `sqrt(b)^2` bound, `sqrt(b)` vs `a^2` duality,
+    // exact-integer `itof`/`ftoi` truncation bridge, and exact-factor `itof` arithmetic preservation.
     fn cross_float_lemmas(self: &mut Self, tm: &Terms, t: u32, x: &Term) {
-        // 1-ULP round-trip for `q = sqrt(b) * sqrt(b)` on finite positive normal `b`.
         if x.op == T_FMUL && x.a == x.b {
             let rx = tm.at(x.a);
             let w = x.w as u32;
@@ -7101,13 +6820,11 @@ extend Blaster {
         }
     }
 
-    // The facts of two operations `t` (`x`) and `u` (`y`) of one kind and format.
     fn pair(self: &mut Self, tm: &Terms, t: u32, x: &Term, u: u32, y: &Term) {
         let w = x.w as u32;
         let fd = tm.k0(x) & 0xFFFFFFFF;
         let mut c = Vector::<u32>::new();
         if x.op == T_FTOI || x.op == T_ITOF {
-            // `as` saturates and is monotone, NaN aside; an integer rounds monotonically.
             let (n, fl) = if x.op == T_FTOI {
                 (w + (!x.sg) as u32, false)
             } else {
@@ -7154,7 +6871,6 @@ extend Blaster {
             return;
         }
         if x.op == T_FKEY {
-            // Of values not NaN, the keys' order is the IEEE order but for -0 below +0.
             self.fx = Blaster::fx_of(w, fd);
             let xa = self.fbits(tm, x.a, w);
             let ya = self.fbits(tm, y.a, w);
@@ -7210,7 +6926,6 @@ extend Blaster {
         let ge_b = self.fcmp_bits(T_FLE, &yb, &xb, w, fd);
         let zero = Blaster::fconst(w, fd, false);
         if x.op == T_FADD || x.op == T_FMUL {
-            // Either pairing of the operands; products only of nonnegative ones.
             let le_ab = self.fcmp_bits(T_FLE, &xa, &yb, w, fd);
             let ge_ab = self.fcmp_bits(T_FLE, &yb, &xa, w, fd);
             let le_ba = self.fcmp_bits(T_FLE, &xb, &ya, w, fd);
@@ -7234,7 +6949,6 @@ extend Blaster {
                 return;
             }
         }
-        // One shared operand: products by its sign; quotients by a positive divisor or a shared dividend.
         for s in 0..4 {
             let (sx, sy, ox, oy) = if s == 0 {
                 (x.a, y.a, &xb, &yb)
@@ -7257,7 +6971,6 @@ extend Blaster {
                 (self.fcmp_bits(T_FLE, &zero, &sv, w, fd), self.fcmp_bits(T_FLE, &sv, &zero, w, fd))
             };
             if x.op == T_FDIV && s == 0 {
-                // a / b against a / b' for 0 < b <= b': the greater divisor, the lesser quotient for a >= 0.
                 let bx = self.fcmp_bits(T_FLT, &zero, ox, w, fd);
                 let by = self.fcmp_bits(T_FLT, &zero, oy, w, fd);
                 let both = self.and2(bx, by);
@@ -7285,16 +6998,6 @@ extend Blaster {
         }
     }
 
-    // ---- bounds of `f32` and `f64` results ------------------------------------------------------------
-    //
-    // A result of a monotone rounded operation lies between the results at the corners of its operands'
-    // bounds (an interval of each): rounding to nearest is monotone, and so is each exact operation in
-    // each operand over such a box (a product, a quotient by a divisor of one sign: at a corner). The
-    // bounds of a value are the constants the encoding's term table compares it with, a constant's own,
-    // and those of the operations below it: the host computes each corner once, and the facts state the
-    // results' bounds where the operands' hold. Only the host's formats: it computes their corners.
-
-    // The constants term `t` is compared with, which bound it (`cands`, made once per encoding).
     fn cands_of(self: &mut Self, tm: &Terms, t: u32) Vector<u64> {
         if !self.cands_made {
             self.cands_made = true;
@@ -7311,7 +7014,6 @@ extend Blaster {
                 } else {
                     continue;
                 };
-                // A NaN bounds nothing: every order comparison with it is false.
                 let vw = tm.at(v).w;
                 if (vw == 32 || vw == 64) && host_nan(kv, vw) {
                     continue;
@@ -7328,9 +7030,6 @@ extend Blaster {
         };
     }
 
-    // The bounds (lo, hi pairs, encodings) known of float `t` of the host's width `w`: a constant's, a
-    // negation's and a magnitude's from their operand's, an operation's (`boxes`), and pairs of the
-    // constants `t` is compared with, each alone with an infinity on its other side.
     fn bounds_of(self: &mut Self, tm: &Terms, t: u32, w: u16) Vector<u64> {
         let x = tm.at(t);
         let mut out = Vector::<u64>::new();
@@ -7388,7 +7087,6 @@ extend Blaster {
         return out;
     }
 
-    // The constant bits of encoding `k` of width `w`.
     const fn kvec(self: &Self, k: u64, w: u32) Vector<u32> {
         let mut kv = Vector::<u32>::with_capacity(w as usize);
         for i in 0..w {
@@ -7397,7 +7095,6 @@ extend Blaster {
         return kv;
     }
 
-    // The literal `k <= v` (`le`) or `v <= k` of float bits `v` and the encoding `k`, width `w`.
     fn kcmp(self: &mut Self, v: &Vector<u32>, k: u64, w: u32, fd: u64, le: bool) u32 {
         let kv = self.kvec(k, w);
         return if le {
@@ -7407,10 +7104,8 @@ extend Blaster {
         };
     }
 
-    // The bounds of float operation `t` (`x`, of the host's format) from its operands' (`bounds_of`): per
-    // pair of their boxes whose corners the host computes without NaN, the clause that the operands in
-    // their box put `t` in the corners' hull, and against each constant `t` is compared with that the
-    // hull decides; the hull is one of `t`'s boxes.
+    // Emits interval-hull clauses for host-format (`f32`/`f64`) float ops from operand corner evaluations;
+    // sound because IEEE rounding to nearest is monotone and `match_hull` rejects boxes that may contain NaN.
     fn box_lemmas(self: &mut Self, tm: &Terms, t: u32, x: &Term, nc: u32) {
         let w = x.w;
         let fd = tm.k0(x) & 0xFFFFFFFF;
@@ -7419,7 +7114,6 @@ extend Blaster {
         if !(x.op == T_FADD || x.op == T_FMUL || x.op == T_FDIV || x.op == T_FMID || unary || fma) || host_fw(w, fd) == 0 {
             return;
         }
-        // The operands: a fused multiply-add's three lie in the argument pool.
         let (oa, ob, oc) = if fma {
             (tm.args[x.a as usize], tm.args[x.a as usize + 1], tm.args[x.a as usize + 2])
         } else {
@@ -7520,7 +7214,6 @@ extend Blaster {
         }
     }
 
-    // The IEEE comparison `op` of encodings `a` and `b` (width `w`, format `fd`).
     fn fcmp_bits(self: &mut Self, op: u8, a: &Vector<u32>, b: &Vector<u32>, w: u32, fd: u64) u32 {
         let fa = self.unpack(a, w, fd);
         let fb = self.unpack(b, w, fd);
@@ -7540,7 +7233,6 @@ extend Blaster {
         }
         let lt_m = self.ult(&ma, &mb);
         let gt_m = self.ult(&mb, &ma);
-        // Negative below positive; among negatives the greater magnitude is below.
         let neg = self.mux(fb.s, gt_m, L_TRUE);
         let pos = self.mux(fb.s, L_FALSE, lt_m);
         let ord = self.mux(fa.s, neg, pos);
@@ -7553,8 +7245,6 @@ extend Blaster {
     }
 }
 
-// The fields of a float (`Blaster::unpack`): sign, whether it is a zero, an infinity, a NaN; the
-// significand with its hidden bit (M + 1 bits), the exponent (fx bits, a subnormal's as 1).
 struct Fp {
     s: u32,
     zero: u32,
@@ -7564,11 +7254,8 @@ struct Fp {
     ee: Vector<u32>,
 }
 
-// The guard bits of a sum (`Blaster::fsum`), and the most cells (steps times bits) of an exact `fmod`
-// circuit (`Blaster::frem`): `f32`'s 279 steps of 25 bits fit, `f64`'s 2100 of 54 do not.
 const FG: u32 = 4;
 const FREM_CELLS: u64 = 16384;
-// The earlier operations of one kind and format each float operation gets facts against.
 const FPAIR_MAX: u32 = 16;
 
 const fn smix64(x0: u64) u64 {
@@ -7578,14 +7265,12 @@ const fn smix64(x0: u64) u64 {
     return z ^ z >> 31;
 }
 
-// A zero sign bit after the `w` bits of an unsigned value.
 fn sign_of(v: &mut Vector<u32>, sg: bool) {
     if !sg {
         v.push(L_FALSE);
     }
 }
 
-// Bit `i` of `k`'s two's complement.
 @inline
 fn num_bit(k: Num, i: u32) bool {
     if k.is_inline() {
@@ -7601,7 +7286,6 @@ fn num_bit(k: Num, i: u32) bool {
     return (k.limb((i / 64) as usize) >> (i % 64) as u64 & 1) != 0;
 }
 
-// The fewest bits that hold `k` as a signed number.
 @inline
 fn min_bits(k: Num) u32 {
     if k.is_inline() {
@@ -7615,12 +7299,10 @@ fn min_bits(k: Num) u32 {
     return min_bits_w::<NUM_BITS>(k.to_big());
 }
 
-// The most constants of one term (`Blaster::cands_of`) and boxes of one term (`bounds_of`, `box_lemmas`).
 const BOX_CANDS: usize = 4;
 const BOX_MAX: usize = 4;
 const NONE64: u64 = u64::MAX;
 
-// Whether encoding `a` is below encoding `b`, floats of the host's width `w` (IEEE: a NaN is neither).
 const fn host_lt(a: u64, b: u64, w: u16) bool {
     return if w == 32 {
         f32::from_bits(a as u32) < f32::from_bits(b as u32)
@@ -7629,7 +7311,6 @@ const fn host_lt(a: u64, b: u64, w: u16) bool {
     };
 }
 
-// Whether encoding `v` of the host's width `w` is a NaN.
 const fn host_nan(v: u64, w: u16) bool {
     return if w == 32 {
         f32::from_bits(v as u32).is_nan()
@@ -7638,13 +7319,11 @@ const fn host_nan(v: u64, w: u16) bool {
     };
 }
 
-// Whether encoding `v` of width `w` is an infinity.
 const fn host_inf(v: u64, w: u16) bool {
     let mg = fsign(w) - 1;
     return (v & mg) == pick(w == 32, 0x7F800000u64, 0x7FF0000000000000u64);
 }
 
-// The host's square root or rounding (`x.op`) of encoding `v` of width `w`; NONE64 for a NaN.
 const fn host_unary(x: &Term, k0: u64, v: u64) u64 {
     let w = x.w;
     let f = pick(w == 32, f32::from_bits(v as u32), f64::from_bits(v));
@@ -7670,7 +7349,6 @@ const fn host_unary(x: &Term, k0: u64, v: u64) u64 {
     return pick(w == 32, (r as f32).to_bits(), r.to_bits());
 }
 
-// The host float of width `w` next to encoding `v` toward +inf (`up`) or -inf: an infinity and a NaN stay.
 const fn host_next(v: u64, up: bool, w: u16) u64 {
     let sb = fsign(w);
     let mag = v & sb - 1;
@@ -7683,7 +7361,6 @@ const fn host_next(v: u64, up: bool, w: u16) u64 {
     return pick((v & sb) == 0 == up, v + 1, v - 1);
 }
 
-// `a * b + c` with one rounding, of host floats of width `w` (encodings); NONE64 for a NaN.
 const fn host_fma(a: u64, b: u64, c: u64, w: u16) u64 {
     let r = if w == 32 {
         f32::from_bits(a as u32).mul_add(f32::from_bits(b as u32), f32::from_bits(c as u32)).to_bits() as u64
@@ -7694,11 +7371,6 @@ const fn host_fma(a: u64, b: u64, c: u64, w: u16) u64 {
     return pick(mag > pick(w == 32, 0x7F800000u64, 0x7FF0000000000000u64), NONE64, r);
 }
 
-// The hull (lo, hi) of the results of float operation `x` over the operand boxes [la, ha], [lb, hb] and,
-// for a fused multiply-add, [lc, hc] (encodings; the first operand of width `sw`): the least and greatest
-// of the host's results at the corners (`a * b + c` is linear in each operand, and rounding keeps the
-// order); (NONE64, NONE64) where a NaN may lie inside (a corner's, an infinity against a zero factor or
-// another infinity, a divisor's zero).
 fn match_hull(tm: &Terms, x: &Term, la: u64, ha: u64, lb: u64, hb: u64, lc: u64, hc: u64, sw: u16) (u64, u64) {
     let w = x.w;
     let none = (NONE64, NONE64);
@@ -7733,7 +7405,6 @@ fn match_hull(tm: &Terms, x: &Term, la: u64, ha: u64, lb: u64, hb: u64, lc: u64,
                 }
             }
         }
-        // A bound of `p + o` lies between the sums with `p` and with its neighbor on the bound's side.
         if x.op == T_FMID {
             let up = tm.k0(x) >> 32 != 0;
             let fd = tm.k0(x) & 0xFFFFFFFF;
@@ -7775,8 +7446,6 @@ fn match_hull(tm: &Terms, x: &Term, la: u64, ha: u64, lb: u64, hb: u64, lc: u64,
     }
     return lo, hi;
 }
-
-// ---- TCB soundness proofs ----------------------------------------------------------------------
 
 lemma tlit_roundtrip(t: u32, sel: u64, pos: bool)
     requires sel <= 3

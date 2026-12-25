@@ -1,6 +1,7 @@
-// Production flow diagnostics from the Core IR loan/move analysis. `bc_fn` lowers every body,
-// replays its event tape, then analyzes the lowered bodies and emits the flow categories. A body
-// that fails to lower is a hard error (bc_lower_err): no body ever goes unchecked.
+// Core IR borrow-check driver, universal-region checker, drop-elaboration bridge, and diagnostic
+// emitter. Orchestrates per-body lowering (`bc_ir_lower`), feature-gated analysis (`bc_run_stages`),
+// drop elaboration (`bc_elaborate`), and deduplicated error emission (`bc_ir_analyze`). Any body
+// that fails to lower emits a hard error so no body goes unchecked.
 import lexer::token as tok;
 import stdlib;
 import ast::ast as *;
@@ -24,8 +25,7 @@ import emit::probe as prb;
 import utils::errors as diag;
 import utils::diag_codes as dc;
 
-/// Borrow-pass probe regions (SC_BORROW_STATS): lowering, the tape replay, the six analysis
-/// stages, the Free-move rules with the wording, diagnostic emission, and drop elaboration.
+/// Borrow-pass probe regions for `SC_BORROW_STATS` (indices must stay `< prb::P_COUNT`).
 pub(package) const BP_LOWER: usize = 0;
 pub(package) const BP_REPLAY: usize = 1;
 pub(package) const BP_FOREST: usize = 2;
@@ -36,15 +36,13 @@ pub(package) const BP_MOVES: usize = 6;
 pub(package) const BP_SOLVER: usize = 7;
 pub(package) const BP_RULES: usize = 8;
 pub(package) const BP_EMIT: usize = 9;
-pub(package) const BP_SETUP: usize = 10; // per-module checker construction and diagnostic finalization
-pub(package) const BP_DECL: usize = 11; // declaration-level lifetime checks and the per-function preludes
-// The package's coroutine and cancellation reachability (once); in the driver's stage, the whole
-// per-module prologue: the module reference rows, the body counts and the scans.
+pub(package) const BP_SETUP: usize = 10;
+pub(package) const BP_DECL: usize = 11;
 pub(package) const BP_REACH: usize = 12;
-pub(package) const BP_DROPS: usize = 13; // drop elaboration of the kept bodies (schedule and rewrite)
-pub(package) const BP_PUBLISH: usize = 14; // the type publication before the stage
-pub(package) const BP_KEEP: usize = 15; // the keep: its reservation, the kept copies and their absorption
-pub(package) const BP_TAIL: usize = 16; // tail-call conversion of the kept bodies
+pub(package) const BP_DROPS: usize = 13;
+pub(package) const BP_PUBLISH: usize = 14;
+pub(package) const BP_KEEP: usize = 15;
+pub(package) const BP_TAIL: usize = 16;
 const BP_NAMES: [str<'static>; 17] = [
     "lower",
     "replay",
@@ -67,12 +65,11 @@ const BP_NAMES: [str<'static>; 17] = [
 static_assert(BP_TAIL + 1 == 17, "one name per borrow region");
 static_assert(BP_TAIL < prb::P_COUNT, "the borrow regions fit the probe");
 
-/// Per-body tallies.
-pub(package) const BT_BODIES: usize = 0; // bodies analyzed (closures included)
-pub(package) const BT_BORING: usize = 1; // every stage skipped (stage_skip)
-pub(package) const BT_MV_SKIP: usize = 2; // move/init dataflow skipped
-pub(package) const BT_LV_SKIP: usize = 3; // liveness skipped (no loan)
-pub(package) const BT_CFG_SKIP: usize = 4; // CFG never built
+pub(package) const BT_BODIES: usize = 0;
+pub(package) const BT_BORING: usize = 1;
+pub(package) const BT_MV_SKIP: usize = 2;
+pub(package) const BT_LV_SKIP: usize = 3;
+pub(package) const BT_CFG_SKIP: usize = 4;
 pub(package) const BT_LOANS: usize = 5;
 pub(package) const BT_PATHS: usize = 6;
 pub(package) const BT_POINTS: usize = 7;
@@ -81,29 +78,28 @@ pub(package) const BT_LOCALS: usize = 9;
 pub(package) const BT_PLACES: usize = 10;
 pub(package) const BT_PROJS: usize = 11;
 pub(package) const BT_STMTS: usize = 12;
-pub(package) const BT_LOAN_SKIP: usize = 13; // loan discovery and dataflow skipped, move facts still generated
-pub(package) const BT_GENERIC_HELD: usize = 14; // the loan skip withheld only because a type is unresolved
-pub(package) const BT_TRIMS: usize = 15; // scratch releases past BC_SCRATCH_BUDGET
-pub(package) const BT_TAPE: usize = 16; // replay tape entries (8 bytes each)
-pub(package) const BT_IR_BYTES: usize = 17; // bytes of the lowered bodies' pools (kept exact-size)
-pub(package) const BT_TY_SLOTS: usize = 18; // type ids a publication remap rewrites in those bodies
-pub(package) const BT_ELAB: usize = 19; // bodies rewritten with drop terminators
-pub(package) const BT_DROPS: usize = 20; // drops scheduled in them
+pub(package) const BT_LOAN_SKIP: usize = 13;
+pub(package) const BT_GENERIC_HELD: usize = 14;
+pub(package) const BT_TRIMS: usize = 15;
+pub(package) const BT_TAPE: usize = 16;
+pub(package) const BT_IR_BYTES: usize = 17;
+pub(package) const BT_TY_SLOTS: usize = 18;
+pub(package) const BT_ELAB: usize = 19;
+pub(package) const BT_DROPS: usize = 20;
 pub(package) const BT_COUNT: usize = 21;
 const TP_KINDS: usize = 32;
 const TOP_N: usize = 8;
 
-/// The probe and its tallies, one per context; task copies fold into the driver's.
 pub(package) struct BcStats {
     pub(package) pr: prb::Probe,
     pub(package) t: Array<u64, BT_COUNT>,
-    pub(package) top_ns: Array<u64, TOP_N>, // the slowest bodies' analysis time, descending
-    pub(package) top_id: Array<u64, TOP_N>, // module << 32 | owner node
-    pub(package) top_sz: Array<u64, TOP_N>, // blocks << 32 | points
-    pub(package) tape: Array<u64, TP_KINDS>, // replay tape entries per event kind
-    pub(package) all: bool, // record every body (SC_ITEM_STATS): (id, ns) pairs in `body_ns` and `lower_ns`
+    pub(package) top_ns: Array<u64, TOP_N>,
+    pub(package) top_id: Array<u64, TOP_N>,
+    pub(package) top_sz: Array<u64, TOP_N>,
+    pub(package) tape: Array<u64, TP_KINDS>,
+    pub(package) all: bool,
     pub(package) body_ns: Vector<u64>,
-    pub(package) lower_ns: Vector<u64>, // Core IR lowering per body
+    pub(package) lower_ns: Vector<u64>,
 }
 
 extend BcStats {
@@ -118,7 +114,6 @@ extend BcStats {
         };
     }
 
-    /// Record body `id` (module << 32 | node) that took `ns` when it ranks among the slowest.
     const fn top_insert(self: &mut Self, ns: u64, id: u64, sz: u64) {
         if ns <= self.top_ns[TOP_N - 1] {
             return;
@@ -135,7 +130,6 @@ extend BcStats {
         self.top_sz[k] = sz;
     }
 
-    /// Fold a task's stats into this one.
     pub(package) fn merge(self: &mut Self, o: &BcStats) {
         self.pr.merge(&o.pr);
         for k in 0..BT_COUNT {
@@ -155,8 +149,6 @@ extend BcStats {
         }
     }
 
-    /// Tally one lowering's product: its tape entries by kind, its pools' bytes and the type ids a
-    /// publication remap would rewrite (`CoreBody::remap_types`).
     pub(package) const fn tally_ir(self: &mut Self, lw: &irl::Lowerer) {
         let b = &lw.body;
         for i in 0..lw.tape.len() {
@@ -167,7 +159,6 @@ extend BcStats {
         self.t[BT_TY_SLOTS] += (b.locals_len() + b.places_len() + b.projs_len() + b.operands_len() + b.consts_len() + b.targ_pool.len() + b.rvalues_len()) as u64;
     }
 
-    /// The report: regions, tallies, the slowest bodies, and the retained scratch capacity.
     pub(package) fn report(self: &Self, ctx: &BorrowCtx, out: &mut String) {
         let names: []str = BP_NAMES;
         self.pr.report_regions(out, "borrow-probe", names);
@@ -237,33 +228,29 @@ extend BcStats {
     }
 }
 
-/// One move/init/borrow diagnostic in source-span form, before wording and dedup.
 pub(package) struct FlowErr {
     pub(package) start: u32,
     pub(package) len: u32,
-    pub(package) cat: u8, // dedup category; 10 also selects the borrow-conflict note
+    pub(package) cat: u8,
     pub(package) msg: String,
 }
 
-/// Nesting stacks for the walk-tape replay (one per strictly-nested event family). Pooled in
-/// BorrowCtx; pre/acc are depth-indexed SLOTS (never popped), so a save refills a slot's buffers.
+/// Reusable nesting stacks for walk-tape replay; `pre` and `acc` are depth-indexed slots (never popped).
 pub(package) struct RepSt {
     pub(package) bms: Vector<u32>,
     pub(package) les: Vector<i32>,
     pub(package) mbm: Vector<u32>,
     pub(package) pre: Vector<tc::FlowState>,
     pub(package) acc: Vector<tc::FlowState>,
-    pub(package) seg: Vector<u64>, // start<<32 | nmoved0<<16 | nborrows0
+    pub(package) seg: Vector<u64>,
     pub(package) fdepth: usize,
 }
 
 extend RepSt {
-    /// Empty reporting state with no heap storage.
     pub(package) const fn new() RepSt {
         return RepSt {};
     }
 
-    /// Clear for the next body, keeping capacity.
     pub(package) fn reset(self: &mut Self) {
         self.bms.truncate(0);
         self.les.truncate(0);
@@ -273,38 +260,25 @@ extend RepSt {
     }
 }
 
-/// The most regions one signature may have: `UniSt` holds a set of regions in one word.
+// Universal-region limits and bit encodings: region 0 is `'static`, up to 64 regions fit in one u64 mask.
 const UNI_MAX: usize = 64;
-/// No region: past UNI_MAX, or an elided output position with no elision source.
 const UNI_NONE: u32 = 0xFFFFFFFF;
-/// The `elide` argument of an output walk when the signature has no elision source (the elision
-/// check reported it): an elided output position then has no region.
 const UNI_UNSOURCED: u32 = 0xFFFFFFFE;
-/// The most lifetime positions the check keeps apart in one value: a value of a type with more is
-/// one opaque position.
 const UNI_SLOTS_MAX: u32 = 64;
-/// Position keys (`bc_uni_walk`): a named lifetime is its token (bit 63, `Owner::lt_tok`), every
-/// other key carries a kind bit.
-const UK_GEN: u64 = 1u64 << 62; // a type parameter, | module << 32 | node; the aux's low 16 bits: the position in it
-const UK_EL: u64 = 1u64 << 61; // an elided lifetime, | type node << 8 | its slot
+const UK_GEN: u64 = 1u64 << 62;
+const UK_EL: u64 = 1u64 << 61;
 const UK_STATIC: u64 = 1u64 << 60;
-const UK_OPQ: u64 = 1u64 << 59; // an opaque position: an erased object, a function type
-const UK_TY: u64 = 1u64 << 58; // a function-pointer signature's opaque position, | its type
-const UK_ANY: u64 = 1u64 << 57; // a called object's captures: they may reach every output position
-/// Aux bit of a position behind a reference; the aux's high word is the node the key was read from.
+const UK_OPQ: u64 = 1u64 << 59;
+const UK_TY: u64 = 1u64 << 58;
+const UK_ANY: u64 = 1u64 << 57;
 const UA_BEHIND: u64 = 1u64 << 16;
-/// Aux bits of a function pointer's slot: its lifetime appears in a result (covariant), in a parameter
-/// (contravariant); both: invariant.
 const UA_CO: u64 = 1u64 << 17;
 const UA_CONTRA: u64 = 1u64 << 18;
-/// A position no slot holds (behind a raw pointer), and one of `'static` data.
 const POS_NONE: u32 = 0xFFFFFFFF;
 const POS_STATIC: u32 = 0xFFFFFFFE;
-/// `UniSt::emap` of an edge not mapped yet, and of one mapping every source slot to every target slot.
 const EM_NONE: u64 = 0xFFFFFFFFFFFFFFFF;
 const EM_COARSE: u64 = 0xFFFFFFFFFFFFFFFE;
 
-/// Scratch of the universal-region check (`bc_ir_universal`), kept across bodies. Region 0 is
 struct UniOuter {
     fy: *const Ty,
     kp: u32,
@@ -322,58 +296,55 @@ struct UniSig {
     slot: u32,
 }
 
-/// `'static`; every other region is a lifetime the signature names or an elided input position. A
-/// slot is one lifetime position of an origin's value (`bc_uni_len`).
+/// Reusable scratch for the universal-region check; region 0 is `'static`, other regions are
+/// named signature lifetimes or elided input positions.
 pub(package) struct UniSt {
-    pub(package) names: Vector<tok::Span>, // per region: its name, empty for an elided input position
-    pub(package) ol: Vector<u64>, // per region: the regions it is known to outlive
-    pub(package) pos: Vector<u64>, // pairs: an elided input position (type node << 8 | slot), its region
-    pub(package) base: Vector<u32>, // per origin: its first slot
-    pub(package) cnt: Vector<u32>, // per origin: its slot count
-    pub(package) opq: Vector<bool>, // per origin: one slot for the whole value (no local, or positions unknown)
-    pub(package) st: Vector<u64>, // per slot: the regions arrived there
-    pub(package) sk: Vector<u64>, // per slot of a parameter or a return slot: the regions it is declared to hold
-    pub(package) cv: Vector<bool>, // per slot: a parameter's position behind a reference or a view, in caller storage
-    pub(package) gen: Vector<bool>, // per slot: a parameter's or return slot's type parameter position
-    pub(package) vr: Vector<u8>, // per slot of a parameter or return slot: its variance (UA_CO, UA_CONTRA bits >> 17; 0: covariant)
-    pub(package) phl: Vector<u32>, // per universal origin: the parameter local it stands for, or BF_NONE
-    pub(package) emap: Vector<u64>, // per subset edge: EM_*, or its slot pairs (start << 32 | count in `pairs`)
-    pub(package) pairs: Vector<u64>, // source slot << 32 | target slot
-    pub(package) keys: Vector<u64>, // a walk's (key, aux) pairs
-    pub(package) bind: Vector<u64>, // a call's argument positions: (key, aux, slot) triples
-    pub(package) ka: Vector<u64>, // a call's keys per argument and result (`bc_uni_call_keys`)
+    pub(package) names: Vector<tok::Span>,
+    pub(package) ol: Vector<u64>,
+    pub(package) pos: Vector<u64>,
+    pub(package) base: Vector<u32>,
+    pub(package) cnt: Vector<u32>,
+    pub(package) opq: Vector<bool>,
+    pub(package) st: Vector<u64>,
+    pub(package) sk: Vector<u64>,
+    pub(package) cv: Vector<bool>,
+    pub(package) gen: Vector<bool>,
+    pub(package) vr: Vector<u8>,
+    pub(package) phl: Vector<u32>,
+    pub(package) emap: Vector<u64>,
+    pub(package) pairs: Vector<u64>,
+    pub(package) keys: Vector<u64>,
+    pub(package) bind: Vector<u64>,
+    pub(package) ka: Vector<u64>,
     pub(package) kof: Vector<u32>,
-    pub(package) wargs: Vector<TypeId>, // a field walk's declaration arguments (`bc_uni_walk`)
+    pub(package) wargs: Vector<TypeId>,
     pub(package) wdecl: DefId,
-    pub(package) pa: Vector<u32>, // position scratch
+    pub(package) pa: Vector<u32>,
     pub(package) pb: Vector<u32>,
     pub(package) pc: Vector<u32>,
     pub(package) toks: Vector<u64>,
-    pub(package) start: Vector<u32>, // per origin (+1): CSR into `edges` of the subset edges leaving it
+    pub(package) start: Vector<u32>,
     pub(package) edges: Vector<u32>,
     pub(package) queue: Vector<u32>,
     pub(package) queued: Vector<bool>,
-    pub(package) first: u32, // the first region of the parameter being walked
-    pub(package) m0: u64, // a signature walk's regions at the value's own level
-    pub(package) m1: u64, // a signature walk's regions behind a reference
-    pub(package) look: bool, // a signature walk looks its regions up: it creates none
-    pub(package) over: bool, // the signature has more than UNI_MAX regions
+    pub(package) first: u32,
+    pub(package) m0: u64,
+    pub(package) m1: u64,
+    pub(package) look: bool,
+    pub(package) over: bool,
 }
 
 extend UniSt {
-    /// Empty scratch with no heap storage.
     pub(package) const fn new() UniSt {
         return UniSt { wdecl: DefId { module: 0, node: NODE_NONE }, first: UNI_NONE };
     }
 
-    /// Heap bytes kept across bodies (capacity, not length).
     pub(package) const fn scratch_bytes(self: &Self) u64 {
         let words = self.ol.capacity() + self.pos.capacity() + self.st.capacity() + self.sk.capacity() + self.emap.capacity() + self.pairs.capacity() + self.keys.capacity() + self.bind.capacity() + self.ka.capacity() + self.toks.capacity();
         let halves = self.kof.capacity() + self.base.capacity() + self.cnt.capacity() + self.phl.capacity() + self.wargs.capacity() + self.pa.capacity() + self.pb.capacity() + self.pc.capacity() + self.start.capacity() + self.edges.capacity() + self.queue.capacity();
         return (self.names.capacity() * sizeof(tok::Span) + words * sizeof(u64) + halves * sizeof(u32) + self.opq.capacity() + self.cv.capacity() + self.gen.capacity() + self.vr.capacity() + self.queued.capacity()) as u64;
     }
 
-    // Add region `r` to the walk's regions at the value's own level, or behind a reference.
     const fn mark(self: &mut Self, r: u32, behind: bool) {
         if behind {
             self.m1 = self.m1 | 1u64 << r as u64;
@@ -382,8 +353,6 @@ extend UniSt {
         }
     }
 
-    // Does a region of `rs` not outlive every region of `s`? A value at a position whose region is
-    // unknown among several may sit at any of them.
     const fn fails(self: &Self, rs: u64, s: u64) bool {
         if rs == 0 || s == 0 {
             return false;
@@ -396,15 +365,12 @@ extend UniSt {
         return false;
     }
 
-    // Append slot pair `src` -> `dst` unless one is no slot.
     fn pair(self: &mut Self, src: u32, dst: u32) {
         if src < POS_STATIC && dst < POS_STATIC {
             self.pairs.push(src as u64 << 32 | dst as u64);
         }
     }
 
-    // Does a region of `rs` arriving at slot `s` break the slot's declared regions by its variance:
-    // covariant, it must outlive them; contravariant, they must outlive it; invariant, both?
     const fn fails_at_vr(self: &Self, rs: u64, s: usize, v: u8) bool {
         let sk = self.sk[s];
         if v != 1 && self.fails(rs, sk) {
@@ -421,8 +387,6 @@ extend UniSt {
         return false;
     }
 
-    // The regions of `rs` that slot `s` must check: at a type parameter's position, those its bounds
-    // name come with any value of the type.
     const fn typed(self: &Self, rs: u64, s: usize) u64 {
         if self.gen[s] {
             return rs & ~self.sk[s];
@@ -430,7 +394,6 @@ extend UniSt {
         return rs;
     }
 
-    // The regions at the slots of origin `o`.
     const fn all(self: &Self, o: u32) u64 {
         let mut rs: u64 = 0;
         for i in 0..self.cnt[o as usize] {
@@ -439,7 +402,6 @@ extend UniSt {
         return rs;
     }
 
-    // A new region named `nm` (empty: anonymous); UNI_NONE past UNI_MAX.
     fn fresh(self: &mut Self, nm: tok::Span) u32 {
         if self.names.len() >= UNI_MAX {
             self.over = true;
@@ -452,8 +414,9 @@ extend UniSt {
     }
 }
 
-/// Reusable owner of the per-body borrow pipeline: one instance is built once per analyze pass and
-/// reset-and-refilled for every body, so vector capacity is kept instead of reallocated 1873+ times.
+/// Reusable per-worker borrow-pipeline context: holds pooled analysis scratch, `lower_pool`,
+/// optional `keep` (adopted bodies for emission) and `recur` (LSP recursion summarizer).
+/// `built`, `have_cfg`, and `have_moves` record which stages ran for the current body.
 pub(package) struct BorrowCtx {
     pub(package) forest: bmp::MoveForest,
     pub(package) facts: bfx::BodyFacts,
@@ -461,11 +424,8 @@ pub(package) struct BorrowCtx {
     pub(package) liveness: bdf::Liveness,
     pub(package) moves: bdf::MoveFlow,
     pub(package) solver: bln::Solver,
-    pub(package) alt: bln::Solver, // validation: the same body solved with the other row representation
+    pub(package) alt: bln::Solver,
     pub(package) el: ird::ElabCtx,
-    /// What `bc_run_stages` left behind for the current body, read by `bc_elaborate`: the feature
-    /// bits, and whether the forest and facts, the control-flow graph and the move/init solution
-    /// describe this body (a skipped stage leaves the previous body's rows).
     pub(package) ft: u32,
     pub(package) built: bool,
     pub(package) have_cfg: bool,
@@ -474,30 +434,18 @@ pub(package) struct BorrowCtx {
     pub(package) rep: RepSt,
     pub(package) escaping: Vector<u32>,
     pub(package) uni: UniSt,
-    /// Spent Lowerers recycled across bodies: lower_fn/lower_closure_body re-seed on entry, so a
-    /// pooled entry only donates its heap capacity (bc_lw_take retargets it at the current module).
     pub(package) lower_pool: Vector<irl::Lowerer>,
-    /// Package store the driver hands in (null = discard lowerings): every body that lowers is
-    /// adopted here so the backend never lowers it again.
     pub(package) keep: *mut irl::Keep,
-    /// The language server's summarizer (null = none): the body of every function checked is
-    /// summarized for the unbounded-recursion check (`ir::recursion`).
     pub(package) recur: *mut recur::Summarizer,
     pub(package) st: BcStats,
-    /// Validation build (SC_BC_VALIDATE): every skipped stage runs and its emptiness is asserted.
     pub(package) validate: bool,
-    /// Elaborate drops even without `keep` (used by `api::ir::core_function` via `lsp::analysis::lower_item`).
     pub(package) elaborate: bool,
 }
 
-/// Heap the analyses and the elaboration may keep across bodies. One outsized body grows the
-/// scratch past it; the release after that body keeps every later body's retained capacity
-/// bounded by its own needs.
+/// Retained scratch cap across bodies; bodies exceeding this trigger a pool release afterward.
 pub(package) const BC_SCRATCH_BUDGET: u64 = 8u64 << 20;
 
 extend BorrowCtx {
-    /// Heap bytes the analyses, the elaboration and the Lowerer pool keep across bodies (capacity,
-    /// not length).
     pub(package) const fn scratch_bytes(self: &Self) u64 {
         let mut pool: u64 = 0;
         for i in 0..self.lower_pool.len() {
@@ -506,7 +454,6 @@ extend BorrowCtx {
         return pool + self.forest.scratch_bytes() + self.facts.scratch_bytes() + self.cfg.scratch_bytes() + self.liveness.scratch_bytes() + self.moves.scratch_bytes() + self.solver.scratch_bytes() + self.alt.scratch_bytes() + self.el.scratch_bytes() + self.uni.scratch_bytes();
     }
 
-    /// Release the analysis scratch when it outgrew the budget; the next body reallocates to its own size.
     fn trim_scratch(self: &mut Self) {
         if self.scratch_bytes() <= BC_SCRATCH_BUDGET {
             return;
@@ -526,7 +473,6 @@ extend BorrowCtx {
         }
     }
 
-    /// Build the control-flow graph of `body` unless it already describes it.
     fn ensure_cfg(self: &mut Self, body: &ir::CoreBody) {
         if !self.have_cfg {
             let t = self.st.pr.start();
@@ -536,7 +482,6 @@ extend BorrowCtx {
         }
     }
 
-    /// Solve the move/init flow of `body` unless it already describes it.
     fn ensure_moves(self: &mut Self, body: &ir::CoreBody) {
         if !self.have_moves {
             let t = self.st.pr.start();
@@ -546,7 +491,6 @@ extend BorrowCtx {
         }
     }
 
-    /// A context with every analysis empty; the first body allocates.
     pub(package) fn new() BorrowCtx {
         return BorrowCtx {
             forest: bmp::MoveForest::empty(),
@@ -565,8 +509,6 @@ extend BorrowCtx {
     }
 }
 
-// A Lowerer for `owner`: recycled from the pool when one is spent, else freshly built. The pool
-// crosses modules (one BorrowCtx per build), so a pooled entry is retargeted at `m` first.
 fn bc_lw_take(ctx: &mut BorrowCtx, pkg: *const loader::Package, m: ModuleId, owner: NodeId) irl::Lowerer {
     switch ctx.lower_pool.pop() {
         Some(lw) => {
@@ -579,18 +521,16 @@ fn bc_lw_take(ctx: &mut BorrowCtx, pkg: *const loader::Package, m: ModuleId, own
     return irl::Lowerer::new(pkg, m, owner);
 }
 
-/// Typed-IR feature summary of one lowered body. Every bit over-approximates a fact-generation
-/// trigger, read from the locals' types through the ownership oracle and from the operation kinds,
-/// never from source syntax.
-pub(package) const FT_CARRIER: u32 = 1; // a local's type carries a borrow (reference, dyn, capturing closure, a container of one), or is an untyped multi-return temp
-pub(package) const FT_BORROWED_PARAM: u32 = 2; // an argument local carries: the signature takes a borrowed input
-pub(package) const FT_BORROW_OP: u32 = 4; // a reference, address, slice, erasure or closure rvalue, or a call taking a `&'static` parameter (an implicit autoref for it borrows)
-pub(package) const FT_GENERIC: u32 = 8; // a local's type mentions an unresolved type parameter: a possible reference
-pub(package) const FT_OWNED: u32 = 16; // a local's type owns (Free): move and drop tracking
-pub(package) const FT_UNINIT: u32 = 32; // a split-init declaration: init tracking
-pub(package) const FT_UNKNOWN: u32 = 64; // an rvalue kind outside the classified set
+/// Over-approximating CoreBody feature bits gating which borrowck stages must run.
+pub(package) const FT_CARRIER: u32 = 1; // local carries a borrow or is an untyped temp
+pub(package) const FT_BORROWED_PARAM: u32 = 2; // parameter carries a borrow
+pub(package) const FT_BORROW_OP: u32 = 4; // borrow/addr/slice/dyn/closure op or `'static`-ref call
+pub(package) const FT_GENERIC: u32 = 8; // non-concrete generic type present
+pub(package) const FT_OWNED: u32 = 16; // owning (`Free`) local present
+pub(package) const FT_UNINIT: u32 = 32; // uninitialized local declaration present
+pub(package) const FT_UNKNOWN: u32 = 64; // unrecognized rvalue kind (forces full analysis)
 
-/// The feature bits of `body`.
+/// Summarize `body`'s feature bits for stage-skip gating (`loan_skip`, `stage_skip`).
 pub(package) fn body_features(ow: &mut bfx::Owner, body: &ir::CoreBody) u32 {
     let m = body.module;
     let mut ft: u32 = 0;
@@ -639,24 +579,16 @@ pub(package) fn body_features(ow: &mut bfx::Owner, body: &ir::CoreBody) u32 {
     return ft;
 }
 
-/// May loan discovery and loan dataflow skip? Only when no bit that can produce a loan is set:
-/// every loan the generator records needs a borrow rvalue, a carrying destination, or a closure,
-/// and a borrowed input or an unresolved type could hide one behind a substitution.
 pub(package) const fn loan_skip(ft: u32) bool {
     return (ft & (FT_CARRIER | FT_BORROWED_PARAM | FT_BORROW_OP | FT_GENERIC | FT_UNKNOWN)) == 0;
 }
 
-/// May every analysis stage skip? The loan skip, plus no owned local (no move or free event can
-/// exist) and no split-init declaration (no uninit read can exist): every stage is a no-op.
 pub(package) const fn stage_skip(ft: u32) bool {
     return loan_skip(ft) && (ft & (FT_OWNED | FT_UNINIT)) == 0;
 }
 
-/// Run the six analysis stages for `body` into `ctx` (reset-and-refill keeps vector capacity
-/// across bodies); the move and borrow errors land in `ctx.moves.errs` and `ctx.solver.errs`.
-/// Pure over the frozen `body`, the package's read-only ASTs, and the two private accumulators,
-/// so workers may run it concurrently. Under `ctx.validate` the skipped work runs anyway and its
-/// emptiness is asserted.
+/// Run move-forest, fact-generation, CFG, liveness, move-flow, and loan-solver stages for `body`,
+/// skipping provably irrelevant stages unless `ctx.validate` (`SC_BC_VALIDATE`) is enabled.
 pub(package) fn bc_run_stages(ow: &mut bfx::Owner, ctx: &mut BorrowCtx, body: &ir::CoreBody) {
     let ft = body_features(ow, body);
     let lskip = loan_skip(ft);
@@ -708,20 +640,11 @@ pub(package) fn bc_run_stages(ow: &mut bfx::Owner, ctx: &mut BorrowCtx, body: &i
             assert(ctx.facts.nmoves == 0);
         }
     }
-    // Boundary liveness only feeds the loan solver's origin-liveness stage, which runs for
-    // loan-bearing bodies (the solver's zero-loan gate, mirrored); leave the stale rows unread
-    // otherwise.
     let lv_need = ctx.facts.loans.len() != 0;
-    // No move events and every local initializes at its declaration (which dominates its uses):
-    // no move, double-move, partial, or uninit error can exist: skip the move/init dataflow.
     let mv_need = body.has_uninit_decl || ctx.facts.nmoves != 0;
-    // The CFG feeds only those two; a body needing neither never walks it (the solver's early
-    // return only stores the stale pointer).
     if lv_need || mv_need {
         ctx.ensure_cfg(body);
     }
-    // A destruction observes what its local stores only where the local may still hold a value: the
-    // move/init solution decides each recorded one before liveness reads the rows.
     if ctx.facts.drop_uses.len() != 0 {
         if mv_need {
             ctx.ensure_moves(body);
@@ -734,7 +657,6 @@ pub(package) fn bc_run_stages(ow: &mut bfx::Owner, ctx: &mut BorrowCtx, body: &i
         }
     }
     if lv_need {
-        // Liveness is the only predecessor consumer.
         let t3 = ctx.st.pr.start();
         ctx.cfg.build_preds();
         ctx.liveness.build_into(&ctx.facts, &ctx.cfg);
@@ -749,7 +671,6 @@ pub(package) fn bc_run_stages(ow: &mut bfx::Owner, ctx: &mut BorrowCtx, body: &i
     ctx.solver.build_into(body, &ctx.facts, &ctx.cfg, &ctx.liveness);
     ctx.st.pr.stop(BP_SOLVER, t5);
     if ctx.validate {
-        // Both row representations must give the same results.
         ctx.alt.build_rows(body, &ctx.facts, &ctx.cfg, &ctx.liveness, !ctx.solver.sparse);
         if ctx.solver.sparse {
             ctx.solver.assert_agrees(&mut ctx.alt);
@@ -791,12 +712,6 @@ pub(package) fn bc_run_stages(ow: &mut bfx::Owner, ctx: &mut BorrowCtx, body: &i
     }
 }
 
-// The validation build's structural checks over one body's analysis products: every move path
-// has a valid parent, the init rows are sized by the path count, every loan issues at a borrow
-// operation (a reference, a carrying projected copy or view, a closure capture, a `&mut` or
-// `[]mut T` reborrowed into a literal or a field, or a call's implicit autoref), every conflict
-// names a loan and a place of the body, and each fixpoint queue stayed within its monotone bound
-// (every push after the seeds follows a row change, and a row changes at most once per lattice bit).
 fn bc_validate_facts(ctx: &BorrowCtx, body: &ir::CoreBody, lv_need: bool, mv_need: bool) {
     let nl = body.locals_len();
     for p in 0..ctx.forest.paths.len() {
@@ -850,13 +765,8 @@ fn bc_validate_facts(ctx: &BorrowCtx, body: &ir::CoreBody, lv_need: bool, mv_nee
     }
 }
 
-/// Drop elaboration of `body` over what `bc_run_stages` left in `ctx`: the forest and facts, plus
-/// the control-flow graph and the move/init solution when the stages needed them (built here
-/// otherwise). Every kept body passes through once, so the keep holds elaborated bodies and the
-/// emission never analyzes ownership for them again; the inliner's vet reads the pre-elaboration
-/// size recorded here. A body without an owning local or an auto-freeing owning store schedules
-/// nothing and is left as it is. `verify`: the checker accepted the body, so validation checks
-/// the elaborated body.
+/// Elaborate drops into `body` in place and stamp `body.elaborated` / `body.inline_size_ok`.
+/// Reuses stages left in `ctx` by `bc_run_stages` when present.
 pub(package) fn bc_elaborate(ow: &mut bfx::Owner, ctx: &mut BorrowCtx, body: &mut ir::CoreBody, verify: bool) {
     let te = ctx.st.pr.start();
     body.inline_size_ok = inl::callee_size_ok(body, ow.p());
@@ -890,8 +800,7 @@ pub(package) fn bc_elaborate(ow: &mut bfx::Owner, ctx: &mut BorrowCtx, body: &mu
     ctx.st.pr.stop(BP_DROPS, te);
 }
 
-/// The validation build's checks of one elaborated body: the structural verifier and the
-/// ownership verifier; a failure prints the body and aborts.
+/// Verify IR invariants and drop-once soundness on an elaborated body; aborts on failure (`SC_BC_VALIDATE`).
 pub(package) fn bc_validate_elaborated(ow: &mut bfx::Owner, body: &ir::CoreBody) {
     let mut v = irv::verify(body, ow.ast_of(body.module).type_bound(), ow.pkg);
     if v.len() == 0 {
@@ -912,7 +821,6 @@ pub(package) fn bc_validate_elaborated(ow: &mut bfx::Owner, body: &ir::CoreBody)
     }
 }
 
-// The diagnostic code of flow category `cat` (`CAT_*`, dense from 0).
 const fn cat_code(cat: u8) u16 {
     let codes: [u16; 23] = [
         dc::USE_OF_UNINITIALIZED,
@@ -945,7 +853,6 @@ const fn cat_code(cat: u8) u16 {
     return codes[cat as usize];
 }
 
-// Walk-parity wording. The categories keep loop replays and defer duplication deduplicated.
 const CAT_UNINIT: u8 = 0;
 const CAT_MOVED: u8 = 1;
 const CAT_FREED: u8 = 2;
@@ -959,18 +866,17 @@ const CAT_C_CAP: u8 = 9;
 const CAT_C_ISSUE: u8 = 10;
 const CAT_DANGLE: u8 = 11;
 const CAT_ESCAPE: u8 = 12;
-const CAT_F_DEREF: u8 = 13; // Free value moved out of a dereference
-const CAT_F_REF: u8 = 14; // Free field moved out of borrowed content
-const CAT_F_WHOLE: u8 = 15; // Free field moved out of a Free aggregate
-const CAT_F_CAP: u8 = 16; // Free capture moved out of its closure
-const CAT_F_CONST: u8 = 17; // owning const moved
-const CAT_MOVED_PARAM: u8 = 18; // use of a moved value of a type parameter (adds the `Copy` hint)
-const CAT_U_RET: u8 = 19; // a returned region not declared to outlive the return type's
-const CAT_U_STORE: u8 = 20; // a region stored into caller storage it is not declared to outlive
-const CAT_U_STATIC: u8 = 21; // a region passed where `'static` is required
-const CAT_U_LIMIT: u8 = 22; // a signature past UNI_MAX regions
+const CAT_F_DEREF: u8 = 13;
+const CAT_F_REF: u8 = 14;
+const CAT_F_WHOLE: u8 = 15;
+const CAT_F_CAP: u8 = 16;
+const CAT_F_CONST: u8 = 17;
+const CAT_MOVED_PARAM: u8 = 18;
+const CAT_U_RET: u8 = 19;
+const CAT_U_STORE: u8 = 20;
+const CAT_U_STATIC: u8 = 21;
+const CAT_U_LIMIT: u8 = 22;
 
-// Bit `k` of a capture mask; past the 64th capture, every bit.
 const fn bit_or_all(k: u32) u64 {
     if k >= 64 {
         return 0xFFFFFFFFFFFFFFFFu64;
@@ -978,8 +884,6 @@ const fn bit_or_all(k: u32) u64 {
     return 1u64 << k as u64;
 }
 
-// Build a CSR index over `f.subsets`: `forward` indexes by source (storing subset indices), else
-// by target (storing source origins).
 fn bc_subset_csr(f: &bfx::BodyFacts, forward: bool, st: &mut Vector<u32>, items: &mut Vector<u32>) {
     let no = f.norigins as usize;
     st.resize_default(no + 1);
@@ -1004,7 +908,6 @@ fn bc_subset_csr(f: &bfx::BodyFacts, forward: bool, st: &mut Vector<u32>, items:
     }
 }
 
-// Mark in `into` every origin that can reach any origin initially on `stack` via `f.subsets`.
 fn bc_reach_backward(f: &bfx::BodyFacts, into: &mut Vector<bool>, stack: &mut Vector<u32>) {
     let mut st = Vector::<u32>::new();
     let mut src = Vector::<u32>::new();
@@ -1023,11 +926,7 @@ fn bc_reach_backward(f: &bfx::BodyFacts, into: &mut Vector<bool>, stack: &mut Ve
 }
 
 extend tc::TypeChecker {
-    // A body the lowering cannot express is a hard error (no body may go unchecked, and no other
-    // checker exists): reported at the failing construct with the lowerer's reason slug.
     fn bc_lower_err(self: &mut Self, lw: &irl::Lowerer, owner: NodeId) {
-        // Under `--bootstrap-tags` a body that calls an intrinsic this compiler does not know goes
-        // unchecked: the newer compiler checks it, and an emission of it fails.
         if lw.err == irl::UNKNOWN_INTRINSIC_SLUG && self.pkg().bootstrap {
             return;
         }
@@ -1044,9 +943,8 @@ extend tc::TypeChecker {
         self.errors.note(format("this is a compiler limitation; please report it"));
     }
 
-    /// Lower `fnid` and its closures; their tapes and facts drive the whole borrow pass.
-    /// False = a body did not lower (reported here as an error). Lowerers come from
-    /// `ctx.lower_pool` when available (entry re-seeds them), so steady state allocates nothing.
+    /// Lower `fnid` and every transitively nested closure body into `bodies`, updating `mut_caps`.
+    /// Return false if any body failed to lower (already diagnosed via `bc_lower_err`).
     pub(package) fn bc_ir_lower(self: &mut Self, fnid: NodeId, ctx: &mut BorrowCtx, bodies: &mut Vector<irl::Lowerer>) bool {
         let pkg = self.package as *const loader::Package;
         let m = self.cur_module();
@@ -1091,8 +989,6 @@ extend tc::TypeChecker {
             }
             i += 1;
         }
-        // The walk's tc_mark_capture_mut, from the recorded peels: a binding mutated in a closure
-        // body sets the mut_caps bit in EVERY enclosing closure that captures it (parent chain).
         for b in 0..bodies.len() {
             let bw = bodies.at(b);
             for k in 0..bw.mut_binds.len() {
@@ -1100,8 +996,6 @@ extend tc::TypeChecker {
                 let mut c = bw.body.owner.node;
                 loop {
                     let idx = self.tc_capture_index(c, d);
-                    // An owning capture the env holds is mutated in place: no `&mut` capture
-                    // (the checker already moved any it borrows into mut_caps).
                     if idx >= 0 && !self.tc_value_owns(
                         self.ast_ref().type_of(
                             self.ast_ref().list(self.ast_ref().ext(c).closure.captures)[idx as usize],
@@ -1132,8 +1026,8 @@ extend tc::TypeChecker {
         return ok;
     }
 
-    /// Analyze the pre-lowered bodies AFTER the walk ran (mut-capture bits are now final), then
-    /// elaborate the drops of every body the keep will hold, over the analyses just built.
+    /// Analyze `bodies` in inner-closure-first order so closure capture summaries precede enclosing
+    /// bodies, appending deduplicated flow diagnostics to `out`.
     pub(package) fn bc_ir_analyze(
         self: &mut Self,
         ow: &mut bfx::Owner,
@@ -1142,23 +1036,19 @@ extend tc::TypeChecker {
         out: &mut Vector<FlowErr>,
     ) {
         let mut seen = Vector::<u64>::new();
-        // Children first, in source order: a closure's body is checked before every body that can
-        // call it, so that call stores its arguments where the body does (`Owner::cap_reach`).
-        // A function without closures, nearly every one, has the one body and needs no order.
         let n = bodies.len();
         let mut order = Vector::<usize>::new();
         if n > 1 {
             order.reserve(n);
             let mut done = Vector::<bool>::new();
             done.resize_default(n);
-            let mut stack = Vector::<u64>::new(); // body << 32 | its next child
+            let mut stack = Vector::<u64>::new();
             for r in 0..n {
                 if done[r] {
                     continue;
                 }
                 done.set(r, true);
                 stack.push(r as u64 << 32);
-                // Each body is pushed once and each push advances once per child.
                 while stack.len() != 0 {
                     let top = stack[stack.len() - 1];
                     let b = (top >> 32) as usize;
@@ -1180,12 +1070,9 @@ extend tc::TypeChecker {
                 }
             }
         }
-        // The calls of the function to itself, converted or not: `@tail_recurse` requires one.
         let mut selfs: u32 = 0;
         let mut tcalls: u32 = 0;
         let mut clean = true;
-        // Without a keep (the language server) the bodies are elaborated and their tail calls
-        // checked only under `@tail_recurse` or `@tail_call`, for their errors.
         let f = self.icx.current_fn;
         let tagged = self.ast_ref().attr_of(f, AttrKind::ATTR_TAIL_RECURSE) != null;
         let tc_tagged = self.ast_ref().attr_of(f, AttrKind::ATTR_TAIL_CALL) != null;
@@ -1205,8 +1092,6 @@ extend tc::TypeChecker {
             ctx.st.pr.stop(BP_DECL, td);
             self.bc_ir_body(ow, &bodies.at(b).body, ctx, &mut seen, out);
             if convert {
-                // A rejected body never reaches emission, and its elaboration has no correct
-                // schedule to verify (a field moved out of a `Free` value cannot be released).
                 let rejected = self.errors.errors.len() != self.err_wm || out.len() != n0 || ctx.moves.errs.len() != 0 || ctx.solver.errs.len() != 0;
                 bc_elaborate(ow, ctx, &mut bodies.index_mut(b).body, !rejected);
                 clean = clean && !rejected;
@@ -1241,16 +1126,12 @@ extend tc::TypeChecker {
         }
     }
 
-    // The tail calls of elaborated body `body` of the function under check (`ir::tailcall`): its
-    // calls to itself become jumps where they can; under `@tail_recurse` each self call that cannot
-    // is an error, and under `@tail_call` each returning call that cannot is an error.
     fn bc_tail_calls(self: &mut Self, ow: &mut bfx::Owner, ctx: &mut BorrowCtx, body: &mut ir::CoreBody) (u32, u32) {
         let f = self.icx.current_fn;
         let m = self.cur_module();
         let tagged = self.ast_ref().attr_of(f, AttrKind::ATTR_TAIL_RECURSE) != null;
         let tc_tagged = self.ast_ref().attr_of(f, AttrKind::ATTR_TAIL_CALL) != null;
         if body.owner.node != f {
-            // A closure of the function: a call of the function runs in a frame of its own.
             let mut seen: u32 = 0;
             for bi in 0..body.blocks_len() {
                 let t = &body.block_ref(bi as u32).term;
@@ -1266,11 +1147,7 @@ extend tc::TypeChecker {
             }
             return seen, 0;
         }
-        // The prover reads the calls of a body with contract checks as calls; emission converts them
-        // once it skips the checks.
         if body.contracts.len() != 0 {
-            // Under `@tail_recurse` / `@tail_call` the calls check as they will once emission skips
-            // the checks: a copy without them answers.
             if tagged || tc_tagged {
                 let mut conv = ir::CoreBody::compact_from(body);
                 ir_ct::skip_contracts(&mut conv, false, ow.p().pat_checks_run(), null, false);
@@ -1331,7 +1208,6 @@ extend tc::TypeChecker {
         );
     }
 
-    // The words of miss `ms` of `body`.
     fn bc_tail_reason(self: &mut Self, body: &ir::CoreBody, ms: &irt::TailMiss, is_tail_call: bool) String {
         let mut nm = String::from_str("a temporary");
         if ms.local != irt::LOCAL_UNKNOWN && ms.local < body.locals_len() as u32 {
@@ -1383,7 +1259,6 @@ extend tc::TypeChecker {
         };
     }
 
-    // Does `sp` lie in a `defer` statement of the module?
     fn bc_in_defer(self: &mut Self, sp: tok::Span) bool {
         let a = self.ast_ref();
         for i in 0..a.nnodes() {
@@ -1395,8 +1270,6 @@ extend tc::TypeChecker {
         return false;
     }
 
-    // The `fn(..)` bound type of each generic parameter whose value `body` calls, and the function
-    // type of each closure naming lifetimes it calls (`Owner::gen_sigs`): the call follows them.
     fn bc_gen_sigs(self: &mut Self, ow: &mut bfx::Owner, body: &ir::CoreBody) {
         for bi in 0..body.blocks_len() {
             let t = &body.block_ref(bi as u32).term;
@@ -1404,7 +1277,6 @@ extend tc::TypeChecker {
                 continue;
             }
             if t.callee.node != NODE_NONE && self.mod_ast_ref(t.callee.module).at_const(t.callee.node).kind == NodeKind::NODE_CLOSURE {
-                // A closure called as its hoisted function.
                 let key = t.callee.module as u64 << 32 | t.callee.node as u64;
                 if !ow.gen_sigs.contains_key(&key) {
                     let mut cls = Vector::<u8>::new();
@@ -1425,7 +1297,6 @@ extend tc::TypeChecker {
                 continue;
             }
             if y.kind == TypeKind::TYPE_FUNCTION {
-                // A closure whose parameters name lifetimes: its classes, as a function type's.
                 let mut cls = Vector::<u8>::new();
                 let sig = self.tc_closure_sig(ct, &mut cls);
                 self.bc_closure_sig(ow, key, sig, &cls, DefId { module: y.module, node: y.as_data.decl });
@@ -1438,8 +1309,6 @@ extend tc::TypeChecker {
         }
     }
 
-    // Record closure `c`'s function type `sig` and classes `cls` (`tc_closure_sig`) under `key`; one
-    // no classes can show is an error, as its calls cannot follow its lifetimes.
     fn bc_closure_sig(self: &mut Self, ow: &mut bfx::Owner, key: u64, sig: TypeId, cls: &Vector<u8>, c: DefId) {
         if sig == TYPE_NONE {
             return;
@@ -1459,14 +1328,7 @@ extend tc::TypeChecker {
         }
     }
 
-    // The walk's Free-move safety rules, ported over Core IR moves (the walk stays silent for
-    // them under `bc_quiet`). Only USER-consumption moves (CoreBody.user_moves, set by the
-    // lowerer at let/return/argument/aggregate/assign positions) are checked, so pattern binds
-    // and spill plumbing never fire. Unsafe regions come from the walk's recorded spans; a
-    // `.free()` receiver is exempt.
     fn bc_ir_free_rules(self: &mut Self, body: &ir::CoreBody, seen: &mut Vector<u64>, out: &mut Vector<FlowErr>) {
-        // In a closure body, argument locals after the declared parameters are the captures; a
-        // whole-binding user move of a Free one is the walk's capture-move error.
         let mut cap_lo: u32 = 0xFFFFFFFFu32;
         let mut cap_hi: u32 = 0;
         let onode = body.owner.node;
@@ -1499,7 +1361,6 @@ extend tc::TypeChecker {
                     self.bc_free_rule_op(body, cap_lo, cap_hi, rv.a, s.span, false, seen, out);
                     self.bc_free_rule_op(body, cap_lo, cap_hi, rv.b, s.span, false, seen, out);
                 } else if k == ir::RV_AGGREGATE || k == ir::RV_CLOSURE {
-                    // A capture taken by pointer (mutated or borrowed) is not a move.
                     let mut by_ptr: u64 = 0;
                     if k == ir::RV_CLOSURE && rv.item.node != NODE_NONE {
                         if let Some(cf) = self.mod_ast_ref(body.module).closure_fact_ref(rv.item.node) {
@@ -1573,12 +1434,10 @@ extend tc::TypeChecker {
         }
         let uw = (oi / 64) as usize;
         if uw >= body.user_moves.len() || (body.user_moves[uw] >> (oi & 63) as u64 & 1u64) == 0 {
-            // Plumbing move (pattern bind, spill), not a user consumption.
             return;
         }
         let pl = body.place(op.data);
         if pl.proj_len == 0 {
-            // Whole-binding move: the capture and owning-const rules apply.
             let bl = body.local(pl.base);
             if bl.storage == ir::LS_STATIC_REF && bl.item.node != NODE_NONE {
                 if self.mod_ast_ref(bl.item.module).at_const(bl.item.node).kind == NodeKind::NODE_CONST {
@@ -1606,13 +1465,9 @@ extend tc::TypeChecker {
             }
             return;
         }
-        // The walk's own predicate (memoized), so generic bodies answer exactly as the walk does. A
-        // pointer or a reference owns nothing: moving one copies a handle.
         if !self.tc_value_owns(pl.ty) {
             return;
         }
-        // The statement span CONTAINS any unsafe-expression span inside it, so licensing is by
-        // intersection, not by start-containment.
         let mut in_unsafe = false;
         for u in 0..self.bc_unsafe_spans.len() {
             let r = self.bc_unsafe_spans[u];
@@ -1626,8 +1481,6 @@ extend tc::TypeChecker {
         } else {
             TypeKind::TYPE_ERROR
         };
-        // The whole pointee moved out of a dereference (`*r`, `p[i]`): the input type of the final
-        // projection is the reference/pointer itself.
         let last = body.proj(pl.proj_start + pl.proj_len - 1);
         let mut last_in = base_ty;
         if pl.proj_len > 1 {
@@ -1638,8 +1491,6 @@ extend tc::TypeChecker {
         } else {
             TypeKind::TYPE_ERROR
         };
-        // An indexed element of a view (slice, str, Vector: an instance or struct) lives in storage
-        // the view reaches through a pointer; only an array holds its elements in place.
         let is_index = last.kind == ir::PJ_INDEX_CONST || last.kind == ir::PJ_INDEX_OP;
         let deref_of_ind = lik == TypeKind::TYPE_REFERENCE || lik == TypeKind::TYPE_POINTER || is_index && (lik == TypeKind::TYPE_INSTANCE || lik == TypeKind::TYPE_STRUCT);
         if deref_of_ind && (last.kind == ir::PJ_DEREF || is_index) {
@@ -1660,7 +1511,6 @@ extend tc::TypeChecker {
             return;
         }
         if bk == TypeKind::TYPE_POINTER {
-            // Raw pointers are the unsafe world's escape hatch.
             return;
         }
         let has_deref = body.place_has_deref(op.data);
@@ -1771,7 +1621,6 @@ extend tc::TypeChecker {
             }
         }
         seen.push(key);
-        // `emit_ordered` places each record by span start; append order only breaks ties.
         out.push(FlowErr { start: sp.start, len: sp.end - sp.start, cat: cat, msg: msg });
     }
 
@@ -1785,13 +1634,9 @@ extend tc::TypeChecker {
     ) {
         bc_run_stages(ow, ctx, body);
         let tr = ctx.st.pr.start();
-        // Every free rule inspects operands marked in `body.user_moves`; a body with no owned local
-        // can still move out of `&T` or `&mut T` directly into a call argument.
         if body.user_moves.len() != 0 {
             self.bc_ir_free_rules(body, seen, out);
         }
-        // Capture sites: a move-of-moved AT a closure creation is worded as a capture. Only the
-        // move-error wording below reads them, so scan the body only when an error exists at all.
         ctx.cap_spans.truncate(0);
         if ctx.moves.errs.len() != 0 {
             for bi in 0..body.blocks_len() {
@@ -1811,7 +1656,6 @@ extend tc::TypeChecker {
             } else if er.kind == bdf::ME_PARTIAL {
                 self.bc_ir_push(out, seen, CAT_PARTIAL, er.span, format("use of partially moved value"));
             } else {
-                // A freed ANCESTOR taints the whole subtree (`a.free(); a.t` is a use after free).
                 let mut freed = false;
                 let mut fp = er.path;
                 while fp != bmp::MP_NONE {
@@ -1849,8 +1693,6 @@ extend tc::TypeChecker {
                 }
             }
         }
-        // An escaping loan's storage-death conflict is the same defect seen from the other end;
-        // the return-site report subsumes it.
         ctx.escaping.truncate(0);
         for e in 0..ctx.solver.errs.len() {
             if ctx.solver.errs.at(e).kind == bln::BE_ESCAPE {
@@ -1876,8 +1718,6 @@ extend tc::TypeChecker {
                 self.bc_ir_escape(body, &ctx.facts, &ctx.solver, &er, seen, out);
             }
         }
-        // Two arguments of one call that share borrowed storage, one mutably (read only when this
-        // body's facts were built).
         if ctx.built {
             for c in 0..ctx.facts.clashes.len() {
                 let cl = *ctx.facts.clashes.at(c);
@@ -1892,7 +1732,6 @@ extend tc::TypeChecker {
                 );
             }
         }
-        // Skipped stages leave the previous body's facts behind.
         if ctx.built && body.owner.node == self.icx.current_fn {
             self.bc_ir_universal(ow, body, ctx, seen, out);
         }
@@ -1902,11 +1741,6 @@ extend tc::TypeChecker {
         ctx.st.pr.stop(BP_RULES, tr);
     }
 
-    // A closure takes its arguments at any lifetime (its parameters name none): what an argument
-    // borrows outlives no capture, no other argument and not `'static`. Report a flow from a
-    // parameter's placeholder into a capture (its placeholder, or its own storage when the closure
-    // holds it), another parameter's placeholder or `'static`, flow-insensitively, at the edge that
-    // reaches it. Record the captures each parameter reaches (`Owner::cap_reach`).
     fn bc_closure_escape(
         self: &mut Self,
         ow: &mut bfx::Owner,
@@ -1918,7 +1752,6 @@ extend tc::TypeChecker {
         let np = self.mod_ast_ref(body.owner.module).ext(body.owner.node).closure.params.len.min(body.args);
         let no = f.norigins as usize;
         if no == 0 {
-            // A loan-skipped body: no origin, no flow.
             return;
         }
         let mut ext = Vector::<bool>::new();
@@ -1934,13 +1767,8 @@ extend tc::TypeChecker {
             if up == bfx::BF_NONE {
                 continue;
             }
-            // A parameter its type makes `'static` may go anywhere; one naming an enclosing lifetime
-            // may go into the captures (a call stores its argument where they point) and into a
-            // parameter naming the same lifetime (a call ties the two).
             let mut pl = Vector::<tok::Span>::new();
             let st = self.bc_closure_param_lts(body, p, &mut pl);
-            // The origins outside parameter `p`: `'static`, each capture's placeholder and storage,
-            // each other parameter's placeholder.
             ext.truncate(0);
             ext.resize_default(no);
             ext.set(0, !st);
@@ -1965,12 +1793,10 @@ extend tc::TypeChecker {
                     ext.set(uo as usize, true);
                 }
             }
-            // The origins the parameter's placeholder reaches.
             reach.truncate(0);
             reach.resize_default(no);
             reach.set(up as usize, true);
             let mut grew = true;
-            // Each pass that grows the set marks one more of `no` origins.
             for _pass in 0..no + 1 {
                 if !grew {
                     break;
@@ -2004,7 +1830,6 @@ extend tc::TypeChecker {
                     grew = true;
                 }
             }
-            // The captures the parameter reaches; past the 64th, all.
             let mut m: u64 = 0;
             for k in np..body.args {
                 let l = (body.returns + k) as usize;
@@ -2022,11 +1847,6 @@ extend tc::TypeChecker {
         }
     }
 
-    // Do the results of closure `body` (`np` parameters) hold only what lies behind its by-reference
-    // captures? None of the origins that reach a return slot is a by-value capture's (its own or its
-    // placeholder), and no loan that reaches one borrows a capture's own storage. A caller then
-    // ties a call through the closure value to what lies behind the value's references only
-    // (`Owner::res_deep`, `Gen::closure_result_tie`).
     fn bc_closure_result(self: &Self, body: &ir::CoreBody, f: &bfx::BodyFacts, np: u32) bool {
         let no = f.norigins as usize;
         if body.args - np > 64 {
@@ -2036,7 +1856,6 @@ extend tc::TypeChecker {
             Some(cf) => cf.mut_caps | cf.ref_caps,
             None => 0u64,
         };
-        // The origins that reach a return slot, found backward from the slots.
         let mut into = Vector::<bool>::new();
         into.resize_default(no);
         let mut stack = Vector::<u32>::new();
@@ -2063,8 +1882,6 @@ extend tc::TypeChecker {
                 return false;
             }
         }
-        // A loan on a capture's own storage counts where it reaches a return slot at a level the
-        // edges keep: a copy read through the reference holding it (`*v.index(0)`) drops it.
         let mut isret = Vector::<bool>::new();
         let mut fst = Vector::<u32>::new();
         let mut fe = Vector::<u32>::new();
@@ -2086,10 +1903,8 @@ extend tc::TypeChecker {
                         isret.set(f.ret_origin[r as usize] as usize, true);
                     }
                 }
-                // The edges by source: their indices into `f.subsets`.
                 bc_subset_csr(f, true, &mut fst, &mut fe);
             }
-            // States (origin, level), each pushed once.
             seen.truncate(0);
             seen.resize_default(no * 3);
             stack.truncate(0);
@@ -2116,9 +1931,6 @@ extend tc::TypeChecker {
         return true;
     }
 
-    // The captures (bit k) whose contents the destruction of closure `body` (`np` parameters) may
-    // read: the ones it owns whose destruction observes borrows, and each one whose own origin or a
-    // loan on it reaches one of those through the body's flows (past the 64th capture, all).
     fn bc_closure_keep(self: &Self, ow: &mut bfx::Owner, body: &ir::CoreBody, f: &bfx::BodyFacts, np: u32) u64 {
         let no = f.norigins as usize;
         let by_ptr = switch self.mod_ast_ref(body.owner.module).closure_fact_ref(body.owner.node) {
@@ -2126,7 +1938,6 @@ extend tc::TypeChecker {
             None => 0u64,
         };
         let mut keep: u64 = 0;
-        // The origins that reach an observing owned capture, found backward from those captures.
         let mut into = Vector::<bool>::new();
         into.resize_default(no);
         let mut stack = Vector::<u32>::new();
@@ -2149,7 +1960,6 @@ extend tc::TypeChecker {
         if stack.len() == 0 {
             return keep;
         }
-        // The sources of each origin, by counting sort on the target.
         bc_reach_backward(f, &mut into, &mut stack);
         for k in np..body.args {
             let l = (body.returns + k) as usize;
@@ -2169,8 +1979,6 @@ extend tc::TypeChecker {
         return keep;
     }
 
-    // The lifetimes closure parameter `p`'s type names (into `out`), `'static` aside; true when its own
-    // lifetime is `'static`.
     fn bc_closure_param_lts(self: &Self, body: &ir::CoreBody, p: u32, out: &mut Vector<tok::Span>) bool {
         let a = self.mod_ast_ref(body.owner.module);
         let ps = a.ext(body.owner.node).closure.params;
@@ -2215,8 +2023,6 @@ extend tc::TypeChecker {
             );
             return;
         }
-        // An access that itself issues (or activates) a loan at this point is the second borrow of
-        // a value.
         let mut issue = bfx::BF_NONE;
         for li in 0..f.loans.len() {
             let lo = f.loans.at(li);
@@ -2227,7 +2033,6 @@ extend tc::TypeChecker {
                 issue = li as u32;
             }
         }
-        // A WRITE access at a call's entry is the receiver/argument autoref claiming `&mut`.
         let mut autoref_mut = false;
         if issue == bfx::BF_NONE && er.acc == bfx::ACC_WRITE {
             for bi in 0..body.blocks_len() {
@@ -2288,17 +2093,6 @@ extend tc::TypeChecker {
         }
     }
 
-    // Rust's check of universal regions. The regions are `'static`, each lifetime the signature
-    // names and each elided input position, related by the declared bounds, by the bounds the
-    // signature's references imply (what lies behind `&'r T` outlives 'r) and by `'static`
-    // outliving every region. Each origin's value has one slot per lifetime position of its type
-    // (`bc_uni_len`); the parameters' slots start at the regions their signature spells there.
-    // The regions flow over the body's subset edges, flow-insensitively like NLL's outlives
-    // constraints, slot to slot where the operation at the edge shows which position of the
-    // source lands at which position of the target (`bc_uni_map`), into the placeholders: the
-    // return slots, the storage the parameters reach, and `'static`. A region arriving at a
-    // position must outlive the region the signature declares there; one arriving at a position
-    // the check cannot tell must outlive every region of the slot.
     fn bc_ir_universal(
         self: &mut Self,
         ow: &mut bfx::Owner,
@@ -2309,8 +2103,6 @@ extend tc::TypeChecker {
     ) {
         let f = &ctx.facts;
         let nu = f.nuniversal;
-        // Only an edge from the body into a placeholder or a parameter's local can force a region to
-        // outlive another.
         let mut into = false;
         for k in 0..f.subsets.len() {
             let e = f.subsets.at(k);
@@ -2373,7 +2165,6 @@ extend tc::TypeChecker {
             );
             return;
         }
-        // The declared bounds between named regions, then the transitive closure.
         let n = u.names.len();
         for i in 1..n {
             let ri = self.tc_lt_region_of_name(u.names[i]);
@@ -2404,7 +2195,6 @@ extend tc::TypeChecker {
                 }
             }
         }
-        // Each body origin's slots: the lifetime positions of its local's type.
         let no = f.norigins as usize;
         u.base.truncate(0);
         u.cnt.truncate(0);
@@ -2442,8 +2232,6 @@ extend tc::TypeChecker {
         for _o in 0..nu {
             u.phl.push(bfx::BF_NONE);
         }
-        // A parameter's slots start at the regions its signature spells there, which are also what
-        // the storage it reaches is declared to hold; a return slot's, what it is declared to hold.
         u.look = true;
         for i in 0..np {
             let l = body.returns + i;
@@ -2483,7 +2271,6 @@ extend tc::TypeChecker {
             }
         }
         u.look = false;
-        // A closure naming one of this function's lifetimes holds that region.
         for k in 0..f.named.len() {
             let to = (f.named[k] >> 32) as u32;
             let nm = f.uni_name[(f.named[k] & 0xFFFFFFFFu64) as usize];
@@ -2500,7 +2287,6 @@ extend tc::TypeChecker {
                 }
             }
         }
-        // The edges leaving each body origin (a placeholder only receives), by counting sort.
         u.start.truncate(0);
         u.start.resize_default(no + 1);
         for k in 0..f.subsets.len() {
@@ -2517,7 +2303,6 @@ extend tc::TypeChecker {
         for k in 0..f.subsets.len() {
             let fr = f.subsets.at(k).from as usize;
             if fr >= nu as usize {
-                // `start[fr]` advances as the cursor; the loop below restores it.
                 u.edges.set(u.start[fr] as usize, k as u32);
                 u.start.set(fr, u.start[fr] + 1);
             }
@@ -2533,7 +2318,6 @@ extend tc::TypeChecker {
             u.emap.push(EM_NONE);
         }
         u.pairs.truncate(0);
-        // A slot only gains regions, and each gain queues its origin once.
         let bound = u.queue.len() as u64 + ns as u64 * UNI_MAX as u64;
         let mut pushes = u.queue.len() as u64;
         while u.queue.len() != 0 {
@@ -2544,7 +2328,6 @@ extend tc::TypeChecker {
                 let ek = u.edges[k as usize];
                 let t = f.subsets.at(ek as usize).to;
                 if t < nu {
-                    // Checked below, edge by edge.
                     continue;
                 }
                 if !self.bc_uni_pass(ow, u, body, f, ek) {
@@ -2558,8 +2341,6 @@ extend tc::TypeChecker {
                 }
             }
         }
-        // Each edge from the body into a placeholder, and each into a return slot's local (the
-        // value a return stores; the return's own edge into the placeholder passes it on whole).
         for k in 0..f.subsets.len() {
             let e = *f.subsets.at(k);
             if e.from < nu {
@@ -2571,8 +2352,6 @@ extend tc::TypeChecker {
                     rs = r;
                 }
             }
-            // A store into a parameter's local reaches caller storage at its positions behind a
-            // reference or a view.
             let tl = if e.to >= nu {
                 f.origin_local[e.to as usize]
             } else {
@@ -2580,8 +2359,6 @@ extend tc::TypeChecker {
             };
             let mut vis = rs == UNI_NONE && tl != bfx::BF_NONE && tl >= body.returns && tl < body.returns + np;
             if vis {
-                // A mutable borrow's edge back into the borrowed parameter carries what is later stored
-                // through it; that store's own edge reports it, where it happens.
                 let mut si: u32 = 0;
                 let blk = body.block(self.bc_uni_site(f, e.point, &mut si) as u32);
                 if si < blk.stmt_len {
@@ -2622,8 +2399,6 @@ extend tc::TypeChecker {
                     "lifetime mismatch: the returned value's lifetime is not declared to outlive the return type's lifetime",
                 );
             }
-            // A declaration-level check already reported this relation at its operand, or this store
-            // was reported as reaching `'static` (a `'static` member) or caller storage.
             let mut dup = false;
             for d in self.err_wm..self.errors.errors.len() {
                 if self.errors.errors[d].msg.equals(&msg) {
@@ -2641,12 +2416,6 @@ extend tc::TypeChecker {
         }
     }
 
-    // Seed origin `o` from signature type node `tn` of its local's type `ty`: each slot holds the
-    // region the node spells at that position, as a parameter's start (`param`) and as the regions
-    // the slot is declared to hold. An elided position is a parameter's own region, a return's
-    // `elide`; a type parameter's position holds the regions its bounds name, and takes a value of
-    // that type only, so no region is declared there. A node that does not spell the type's
-    // positions makes the origin one opaque slot of all its regions.
     fn bc_uni_seed(
         self: &Self,
         ow: &mut bfx::Owner,
@@ -2704,8 +2473,6 @@ extend tc::TypeChecker {
                     u.m1 = 0;
                     let _ = self.bc_uni_type(u, (aux >> 32) as NodeId, false, el, 0);
                     r = u.m0 | u.m1;
-                    // A value of a type parameter holds the regions its bounds name; a value of the type
-                    // brings no other (`bc_uni_check`), but its bounds' methods may store one.
                     u.gen.set(b + i, (key & UK_GEN) != 0);
                 }
                 if r == 0 && sink && !u.gen[b + i] {
@@ -2743,7 +2510,6 @@ extend tc::TypeChecker {
         u.sk.set(b, u.m0 | u.m1);
     }
 
-    // The extend or interface the current function belongs to, or NODE_NONE.
     fn bc_uni_ext(self: &Self) NodeId {
         let ext = self.enclosing(self.cur_module(), self.icx.current_fn, NodeKind::NODE_EXTEND);
         if ext != NODE_NONE {
@@ -2752,7 +2518,6 @@ extend tc::TypeChecker {
         return self.enclosing(self.cur_module(), self.icx.current_fn, NodeKind::NODE_INTERFACE);
     }
 
-    // Pass the regions of edge `k` into its target's slots; true when one gained a region.
     fn bc_uni_pass(self: &Self, ow: &mut bfx::Owner, u: &mut UniSt, body: &ir::CoreBody, f: &bfx::BodyFacts, k: u32) bool {
         let e = *f.subsets.at(k as usize);
         let m = self.bc_uni_map(ow, u, body, f, k);
@@ -2780,10 +2545,6 @@ extend tc::TypeChecker {
         return grew;
     }
 
-    // Does the value edge `k` brings to a placeholder, a return slot's local or a parameter's local
-    // (`vis`: only its positions in caller storage) hold a region that does not outlive what the
-    // position it lands at is declared to hold? Into `'static` (`stat`): every region of the value
-    // the operation reads, past a read through a reference only those behind one.
     fn bc_uni_check(
         self: &Self,
         ow: &mut bfx::Owner,
@@ -2870,10 +2631,6 @@ extend tc::TypeChecker {
         return false;
     }
 
-    // The regions of edge `e`'s source that must outlive `'static`: those at the positions of the
-    // places of its local the operation at the edge's point reads (all of its slots when it reads
-    // none, or one does not map), only those behind a reference when the edge drops the value's own
-    // level past what the place itself reads through (`bc_uni_project` already left those).
     fn bc_uni_static(
         self: &Self,
         ow: &mut bfx::Owner,
@@ -2915,7 +2672,6 @@ extend tc::TypeChecker {
         return rs;
     }
 
-    // The regions at slots `pos` of a value of type `ty`; with `deref`, only those behind a reference.
     fn bc_uni_behind(self: &Self, u: &mut UniSt, pos: &Vector<u32>, ty: TypeId, deref: bool) u64 {
         let mut keep = replace(&mut u.toks, Vector::<u64>::new());
         keep.truncate(0);
@@ -2932,7 +2688,6 @@ extend tc::TypeChecker {
         return rs;
     }
 
-    // Per lifetime position of type `ty` (`bc_uni_len`), 1 when it lies behind a reference.
     fn bc_uni_levels(self: &Self, ty: TypeId, behind: bool, depth: i32, out: &mut Vector<u64>) {
         let n = self.bc_uni_len(ty, depth);
         if n == 0 || n > UNI_SLOTS_MAX {
@@ -2974,8 +2729,6 @@ extend tc::TypeChecker {
         }
     }
 
-    // Per lifetime position of type `ty` (`bc_uni_len`), its variance (0: covariant, 1: contravariant,
-    // 2: invariant) given outer 2-bit variance `v` (1: cov, 2: contra, 3: inv).
     fn bc_uni_ty_vr(self: &Self, ow: &mut bfx::Owner, ty: TypeId, v: u64, depth: i32, out: &mut Vector<u64>) {
         let n = self.bc_uni_len(ty, depth);
         if n == 0 || n > UNI_SLOTS_MAX {
@@ -3041,7 +2794,6 @@ extend tc::TypeChecker {
         }
     }
 
-    // The places of local `xl` the operation at `point` reads into its result, into `out`.
     fn bc_uni_reads(self: &Self, body: &ir::CoreBody, f: &bfx::BodyFacts, point: u32, xl: u32, out: &mut Vector<u32>) {
         let mut si: u32 = 0;
         let blk = body.block(self.bc_uni_site(f, point, &mut si) as u32);
@@ -3088,11 +2840,6 @@ extend tc::TypeChecker {
         }
     }
 
-    // The lifetime positions of a value of type `ty` (this body's module): a reference's own, then
-    // its pointee's; a declaration's lifetime parameters, then each type argument's (a view's: its
-    // own, then its element's); an array's element's; a function pointer's lifetimes fixed outside
-    // its type, by class; one for a type parameter, an erased object, a closure or an associated
-    // type; none for any other type. UNI_SLOTS_MAX + 1 past the bound.
     fn bc_uni_len(self: &Self, ty: TypeId, depth: i32) u32 {
         if ty == TYPE_NONE {
             return 0;
@@ -3129,7 +2876,6 @@ extend tc::TypeChecker {
         }
         if y.kind == TypeKind::TYPE_DYN {
             if self.ast_ref().dyn_fn_sig(&y) != TYPE_NONE {
-                // A function object: its captures' bound, then its signature's outer lifetimes.
                 return 1 + self.bc_uni_outer_count(self.type_at(self.ast_ref().dyn_fn_sig(&y)));
             }
             let mut n: u32 = 1;
@@ -3153,13 +2899,10 @@ extend tc::TypeChecker {
         return 0;
     }
 
-    // Are function-pointer type `y`'s lifetime classes past the encoding (`LTS_WIDE`)? A value of it can
-    // be neither called nor converted: one opaque position.
     fn bc_uni_wide(self: &Self, y: &Ty) bool {
         return self.ast_ref().instance(y.as_data.fnp.sig).lts == LTS_WIDE;
     }
 
-    // The lifetime classes function-pointer type `y` fixes outside it (`LC_OUTER`).
     fn bc_uni_outer_count(self: &Self, y: &Ty) u32 {
         let a = self.ast_ref();
         let mut g: u32 = 0;
@@ -3172,13 +2915,10 @@ extend tc::TypeChecker {
         return g;
     }
 
-    // Is (m, d) the prelude's `Slice` or `SliceMut`?
     const fn bc_uni_view(self: &Self, m: ModuleId, d: NodeId) bool {
         return d != NODE_NONE && (m == self.ph_slice.mid && d == self.ph_slice.node || m == self.ph_slicemut.mid && d == self.ph_slicemut.node);
     }
 
-    // The declaration of a struct, enum or instance type `ty` into `d`, and its argument count;
-    // false for another type.
     fn bc_uni_decl(self: &Self, ty: TypeId, d: &mut DefId, nargs: &mut u32) bool {
         let y = *self.type_at(ty);
         *nargs = 0;
@@ -3195,14 +2935,11 @@ extend tc::TypeChecker {
         return true;
     }
 
-    // Argument `i` of instance type `ty`.
     fn bc_uni_arg(self: &Self, ty: TypeId, i: u32) TypeId {
         let it = *self.ast_ref().instance(self.type_at(ty).as_data.inst);
         return it.args[i as usize];
     }
 
-    // Type node `tyn` of module `m`, a `Self` path read as the target type of extend `ext` (kept for an
-    // interface's, NODE_NONE when there is none).
     fn bc_uni_unself(self: &Self, m: ModuleId, ext: NodeId, tyn: NodeId) NodeId {
         if tyn == NODE_NONE || self.mod_ast_ref(m).at_const(tyn).kind != NodeKind::NODE_TYPE_PATH || !self.tc_path_is_self(
             m,
@@ -3219,7 +2956,6 @@ extend tc::TypeChecker {
         return self.mod_ast_ref(m).ext(ext).extend_def.target_type;
     }
 
-    // Append the key of lifetime node `lt` of module `m` (elided: slot `slot` of type node `at`).
     fn bc_uni_ltkey(
         self: &Self,
         ow: &bfx::Owner,
@@ -3245,12 +2981,6 @@ extend tc::TypeChecker {
         u.keys.push(lt as u64 << 32 | bf);
     }
 
-    // Walk type node `tn0` of module `m` (`Self` naming extend `ext`'s target) along type `ty`
-    // (this body's module), appending to `u.keys` a (key, aux) pair per lifetime position of `ty`
-    // (`bc_uni_len`): what the node spells there (`UK_*`). Inside a declaration whose arguments a
-    // field walk knows (`u.wdecl`), its type parameter stands for its argument only. False when
-    // the node does not spell the type's structure (an alias, another type) or the type is past
-    // the bound.
     fn bc_uni_walk(
         self: &Self,
         ow: &mut bfx::Owner,
@@ -3279,7 +3009,6 @@ extend tc::TypeChecker {
         if n.kind == NodeKind::NODE_TYPE_PATH {
             let mut d = a.path_def(tn);
             if ext != NODE_NONE && a.at_const(ext).kind == NodeKind::NODE_INTERFACE && self.tc_path_is_self(m, tn) {
-                // An interface's `Self` stands for the receiver's type.
                 d = DefId { module: m, node: ext };
             }
             if d.node != NODE_NONE && (d.node == ext && d.module == m || self.mod_ast_ref(d.module).at_const(d.node).kind == NodeKind::NODE_GENERIC_PARAM) {
@@ -3324,7 +3053,6 @@ extend tc::TypeChecker {
             return self.bc_uni_walk_fn(ow, u, m, tn, &y, ns, bf, depth);
         }
         if y.kind == TypeKind::TYPE_DYN {
-            // `Box<dyn ..>` is the owned object type itself.
             if n.kind == NodeKind::NODE_TYPE_PATH && a.at_const(tn).as_data.type_path.args.len == 1 {
                 let bd = a.path_def(tn);
                 if bd.node == self.ph_box.node && bd.module == self.ph_box.mid {
@@ -3343,7 +3071,6 @@ extend tc::TypeChecker {
             if n.kind != NodeKind::NODE_DYN_TYPE {
                 return false;
             }
-            // The captures' or object's bound: `'static` for an owned object.
             if y.qualifier == TypeQualifier::TYPE_QUAL_NONE as u8 {
                 u.keys.push(UK_STATIC);
                 u.keys.push(bf);
@@ -3385,7 +3112,6 @@ extend tc::TypeChecker {
         let mut d = DefId { module: 0, node: NODE_NONE };
         let mut nargs: u32 = 0;
         if !self.bc_uni_decl(ty, &mut d, &mut nargs) {
-            // One opaque position.
             u.keys.push(UK_OPQ);
             u.keys.push(tn as u64 << 32 | bf);
             return true;
@@ -3393,8 +3119,6 @@ extend tc::TypeChecker {
         return self.bc_uni_walk_decl(ow, u, m, ext, tn, ty, d, nargs, bf, depth, None);
     }
 
-    // `bc_uni_walk` of function type node `tn` (module `m`) along function-pointer type `y`: per class
-    // of a lifetime the type fixes outside it (`ns`), the lifetime the node names there.
     fn bc_uni_walk_fn(
         self: &Self,
         ow: &mut bfx::Owner,
@@ -3450,8 +3174,6 @@ extend tc::TypeChecker {
         return true;
     }
 
-    // Shared declaration walk for `bc_uni_walk` (`ou` is `None`, `flags` is `bf`) and `bc_uni_outer`
-    // (`ou` is `Some`, `flags` is `vf`).
     fn bc_uni_walk_decl(
         self: &Self,
         ow: &mut bfx::Owner,
@@ -3562,7 +3284,6 @@ extend tc::TypeChecker {
         if has_ou {
             return ti == nargs;
         }
-        // A defaulted argument the path leaves out must hold no lifetime position.
         while ti < nargs {
             if self.bc_uni_len(self.bc_uni_arg(ty, ti), 0) != 0 {
                 return false;
@@ -3597,6 +3318,7 @@ extend tc::TypeChecker {
     ) {
         switch ou {
             Some(o) => {
+                // Safety: `o.fy` points to the live signature `Ty` borrowed by the caller's walk.
                 self.bc_uni_outer_at(ow, u, m, lt, tn, k, unsafe &*o.fy, &mut o.kp, o.k0, flags);
             },
             None => {
@@ -3627,9 +3349,6 @@ extend tc::TypeChecker {
         }
     }
 
-    // Walk type node `tn` of module `m` along type `ty` of function-pointer type `ou.fy`'s signature
-    // in `Package::lt_walk` order, counting its lifetime positions in `ou.kp`: the first lifetime named
-    // at a position of class `LC_OUTER + g` keys slot `g` of the value (`u.keys[k0 + 2g]`).
     fn bc_uni_outer(
         self: &Self,
         ow: &mut bfx::Owner,
@@ -3669,6 +3388,7 @@ extend tc::TypeChecker {
             if !n.is_ref_type() {
                 return false;
             }
+            // Safety: `ou.fy` points to the live signature `Ty` borrowed by the caller's walk.
             self.bc_uni_outer_at(
                 ow,
                 u,
@@ -3719,8 +3439,6 @@ extend tc::TypeChecker {
         return self.bc_uni_walk_decl(ow, u, m, NODE_NONE, tn, ty, d, nargs, vf, depth, Some(ou));
     }
 
-    // Lifetime position `kp` of function-pointer type `fy` at slot `j` of a type parameter `gk`
-    // (`bc_uni_sig_walk`): its class's slot takes that key when it has none.
     fn bc_uni_outer_key(self: &Self, u: &mut UniSt, gk: u64, j: u32, fy: &Ty, kp: &mut u32, k0: usize, vf: u64) {
         let c = self.ast_ref().sig_lt_class(fy, *kp);
         *kp += 1;
@@ -3738,9 +3456,6 @@ extend tc::TypeChecker {
         }
     }
 
-    // Lifetime position `kp` of function-pointer type `fy`, named by lifetime node `lt` (elided: slot
-    // `slot` of type node `at`): when its class is `LC_OUTER + g` and slot `g` has no key yet
-    // (`bc_uni_outer`), the lifetime's key.
     fn bc_uni_outer_at(
         self: &Self,
         ow: &bfx::Owner,
@@ -3778,7 +3493,6 @@ extend tc::TypeChecker {
         }
     }
 
-    // The index of type parameter `g` among declaration `d`'s, or UNI_NONE.
     fn bc_uni_gen_index(self: &Self, d: DefId, g: DefId) u32 {
         if g.module != d.module {
             return UNI_NONE;
@@ -3792,10 +3506,6 @@ extend tc::TypeChecker {
         return UNI_NONE;
     }
 
-    // Replace the slots `pos[mark..]` of a value of struct, enum or instance type `pty` by those of
-    // its field of declared type node `fnode` and type `fty`: the field's positions name the
-    // declaration's lifetimes and type parameters, whose slots the value's are. False when the
-    // field's type does not map (or, for `fty` not the field's type, does not match it).
     fn bc_uni_field(
         self: &Self,
         ow: &mut bfx::Owner,
@@ -3818,7 +3528,6 @@ extend tc::TypeChecker {
         for i in 0..nargs {
             u.wargs.push(self.bc_uni_arg(pty, i));
         }
-        // The walk reads the declaration's own arguments from the top of `wargs`.
         let mut wa = replace(&mut u.wargs, Vector::<TypeId>::new());
         let mut own = Vector::<TypeId>::new();
         for i in a0..wa.len() {
@@ -3881,8 +3590,6 @@ extend tc::TypeChecker {
         return true;
     }
 
-    // The declared type node of the field projection `pj` reads of a value of type `ty` (a
-    // variant's payload after a downcast to `variant`), or NODE_NONE.
     fn bc_uni_field_node(self: &Self, ty: TypeId, variant: NodeId, pj: &ir::Projection) NodeId {
         let mut d = DefId { module: 0, node: NODE_NONE };
         let mut nargs: u32 = 0;
@@ -3911,9 +3618,6 @@ extend tc::TypeChecker {
         return mn;
     }
 
-    // Append to `out` the slots of place `p`'s value within origin `o`'s (its base local's): per
-    // lifetime position of the place's type, a slot, POS_STATIC (a field declared `'static`) or
-    // POS_NONE (behind a raw pointer). False when a projection leaves what the check maps.
     fn bc_uni_project(
         self: &Self,
         ow: &mut bfx::Owner,
@@ -3944,7 +3648,6 @@ extend tc::TypeChecker {
                     d.node,
                 );
                 if y.kind == TypeKind::TYPE_REFERENCE && pj.kind == ir::PJ_DEREF || view {
-                    // The pointee or element: past the reference's or view's own position.
                     for j in mark..out.len() - 1 {
                         out.set(j, out[j + 1]);
                     }
@@ -3972,8 +3675,6 @@ extend tc::TypeChecker {
         return out.len() - mark == self.bc_uni_len(pl.ty, 0) as usize;
     }
 
-    // Does place `p` read through a reference or a view (a step `bc_uni_project` leaves the
-    // reference's or view's own position at)?
     fn bc_uni_through(self: &Self, body: &ir::CoreBody, p: ir::PlaceId) bool {
         let pl = body.place(p);
         let mut ty = body.local(pl.base).ty;
@@ -3993,9 +3694,6 @@ extend tc::TypeChecker {
         return false;
     }
 
-    // Append to `out` the slots of each place a value of type `w` may take within a value of type
-    // `c` whose slots are `src[at..]`: the value itself, a reference's or view's pointee, an array's
-    // element, a type argument's value, a field of type `w`. Returns how many.
     fn bc_uni_locate(
         self: &Self,
         ow: &mut bfx::Owner,
@@ -4058,9 +3756,6 @@ extend tc::TypeChecker {
         return n;
     }
 
-    // The slot pairs of subset edge `k` (`UniSt::emap`), mapped once: where the operation at the
-    // edge's point puts each position of the source origin's value within the target's (an origin,
-    // or the parameter local a placeholder stands for). EM_COARSE when it cannot tell.
     fn bc_uni_map(self: &Self, ow: &mut bfx::Owner, u: &mut UniSt, body: &ir::CoreBody, f: &bfx::BodyFacts, k: u32) u64 {
         if u.emap[k as usize] != EM_NONE {
             return u.emap[k as usize];
@@ -4097,9 +3792,6 @@ extend tc::TypeChecker {
         return r;
     }
 
-    // The slots of place `p`'s value within target origin `tor` (whose local is `tl`) into `pb`, one
-    // list per place it may be: the place itself when it is of `tl`, else each place of its type
-    // within `tl`'s value (`bc_uni_locate`). Returns how many.
     fn bc_uni_dest(
         self: &Self,
         ow: &mut bfx::Owner,
@@ -4126,8 +3818,6 @@ extend tc::TypeChecker {
         return self.bc_uni_locate(ow, u, body.local(tl).ty, pc, 0, body.place(p).ty, pb, 0);
     }
 
-    // Emit the pairs of edge `e` from the operation at its point (see `bc_uni_map`); false when it
-    // cannot tell where a position lands.
     fn bc_uni_map_op(
         self: &Self,
         ow: &mut bfx::Owner,
@@ -4165,7 +3855,6 @@ extend tc::TypeChecker {
         }
         let rv = body.rvalue(st.rvalue);
         let dty = body.place(st.place).ty;
-        // The borrowed place of a borrow (an array's view borrows the array).
         let mut q: ir::PlaceId = ir::IR_NONE;
         if rv.kind == ir::RV_REF || rv.kind == ir::RV_SLICE {
             q = rv.a;
@@ -4176,7 +3865,6 @@ extend tc::TypeChecker {
             }
         }
         if q != ir::IR_NONE && rv.kind != ir::RV_SLICE && body.place(st.place).base == xl && body.place(q).base == tl {
-            // What a mutable borrow's holder stores behind it lands in the borrowed place.
             if !self.bc_uni_project(ow, u, body, e.from, st.place, pa) || !self.bc_uni_project(ow, u, body, tor, q, pb) || pa.len() != pb.len() + 1 {
                 return false;
             }
@@ -4198,9 +3886,7 @@ extend tc::TypeChecker {
             if !self.bc_uni_project(ow, u, body, e.from, q, pa) {
                 return false;
             }
-            // A borrow's or view's own position holds the loan; the borrowed value lies behind it.
             if rv.kind == ir::RV_SLICE {
-                // The elements, wherever the container holds them.
                 pc.truncate(0);
                 let mut d = DefId { module: 0, node: NODE_NONE };
                 let mut nargs: u32 = 0;
@@ -4297,7 +3983,6 @@ extend tc::TypeChecker {
                 }
                 for c in 0..nc as usize {
                     if rv.kind == ir::RV_CLOSURE {
-                        // A closure holds what it captures, at its one position.
                         for s in 0..pa.len() {
                             for j in 0..lv {
                                 u.pair(pa[s], pb[c * lv + j]);
@@ -4305,7 +3990,6 @@ extend tc::TypeChecker {
                         }
                         continue;
                     }
-                    // The member's positions within the built value (an array's element is the value's).
                     pc.truncate(0);
                     for j in 0..lv {
                         pc.push(pb[c * lv + j]);
@@ -4345,9 +4029,6 @@ extend tc::TypeChecker {
         return false;
     }
 
-    // The keys of argument place type `qty` passed as callee parameter type node `pn` (module `m`,
-    // `Self` naming extend `ext`'s target), appended to `u.keys`: a reference parameter taking a
-    // place that is no reference borrows it for the call, so all its positions lie behind it.
     fn bc_uni_arg_keys(
         self: &Self,
         ow: &mut bfx::Owner,
@@ -4369,12 +4050,9 @@ extend tc::TypeChecker {
         return self.bc_uni_walk(ow, u, m, ext, tn, qty, 0, 0);
     }
 
-    // Does type parameter `g` have a bound naming a type or a lifetime (a method of it may store a
-    // value of another type into one of it, or make one of it from one)?
     fn bc_uni_gen_open(self: &Self, g: DefId) bool {
         let ga = self.mod_ast_ref(g.module);
         if ga.at_const(g.node).kind == NodeKind::NODE_INTERFACE {
-            // An interface's `Self`: its methods may store what the interface's parameters name.
             return ga.ext(g.node).interface_def.generics.len != 0 || ga.lifetimes_of(g.node).len != 0;
         }
         let bs = ga.ext(g.node).generic_param.bounds;
@@ -4392,10 +4070,6 @@ extend tc::TypeChecker {
         return false;
     }
 
-    // Pair each argument position of `u.bind` whose value may land at a callee output position of
-    // key `key` (aux `aux`) with target slot `dst`: one of the same lifetime, of one the callee
-    // declares to outlive it (`rel`), or of `'static`; the same position of the same type
-    // parameter; any one where either is a type parameter whose bounds name other types.
     fn bc_uni_take(self: &Self, ow: &bfx::Owner, u: &mut UniSt, rel: u64, key: u64, aux: u64, dst: u32) {
         if dst >= POS_STATIC {
             return;
@@ -4428,8 +4102,6 @@ extend tc::TypeChecker {
         u.toks = toks;
     }
 
-    // The lifetime positions of callee type node `tn0` (module `m`, `Self` naming extend `ext`'s
-    // target) as the elision rule counts them, the key of the first in walk order into `first`.
     fn bc_uni_first(
         self: &Self,
         ow: &bfx::Owner,
@@ -4489,7 +4161,6 @@ extend tc::TypeChecker {
         return c + nlt;
     }
 
-    // Set `first` to the key of lifetime node `lt` (`bc_uni_ltkey`) when it holds none yet.
     fn bc_uni_firstkey(
         self: &Self,
         ow: &bfx::Owner,
@@ -4509,10 +4180,6 @@ extend tc::TypeChecker {
         u.keys.truncate(k0);
     }
 
-    // The keys of every argument's and result's positions at call `term` into `u.ka`, part `i`'s from
-    // `u.kof[i]` to `u.kof[i + 1]` (the arguments, then the results; a variadic argument has none),
-    // and the callee's outlives relation into `rel`: by the callee's signature, else by a function
-    // value's type. False when a type does not line up or a position is opaque.
     fn bc_uni_call_keys(
         self: &Self,
         ow: &mut bfx::Owner,
@@ -4541,8 +4208,6 @@ extend tc::TypeChecker {
             ext = NODE_NONE;
         }
         *rel = ow.callee_rel(c);
-        // An elided return lifetime is the first lifetime position of a `self` parameter having one,
-        // else the only lifetime position of the parameters (`tc_elision_source`).
         let mut etok: u64 = 0;
         let mut inputs: u32 = 0;
         for i in 0..ps.len {
@@ -4627,9 +4292,6 @@ extend tc::TypeChecker {
         return true;
     }
 
-    // The keys of a call through a value of function-pointer type (`bc_uni_call_keys`): at each
-    // lifetime position the type's class there (`Ast::sig_lt_class`; the default classes give an
-    // elided result the only input position), at a type parameter's position the type itself.
     fn bc_uni_fn_keys(self: &Self, u: &mut UniSt, body: &ir::CoreBody, term: &ir::Terminator) bool {
         if term.a == ir::IR_NONE {
             return false;
@@ -4650,7 +4312,6 @@ extend tc::TypeChecker {
         let nres = it.module as u32;
         let npar = it.decl;
         let ncls = a.sig_lt_len(&fy);
-        // The classes number the results' positions, then the parameters' (`Package::lt_walk`).
         let mut nrpos: u32 = 0;
         for r in 0..nres {
             if !self.bc_uni_fn_walk(u, &fy, a.sig_at(&fy, true, r), false, &mut nrpos, ncls, false) {
@@ -4713,10 +4374,6 @@ extend tc::TypeChecker {
         return true;
     }
 
-    // Walk type `ty` of function-pointer type `sg.fy`'s signature in `Package::lt_walk` order,
-    // counting its lifetime positions in `sg.kpos`. When `sg.gk != 0` (`bc_uni_outer` on a type
-    // parameter), count layout slots in `sg.slot` and key `LC_OUTER + g` positions by `(sg.gk, slot)`
-    // at `sg.k0`. Otherwise (`bc_uni_fn_walk`), when `emit` is set, append keys per layout position.
     fn bc_uni_sig_walk(self: &Self, u: &mut UniSt, sg: &mut UniSig, ty: TypeId, behind: bool, emit: bool, depth: i32) bool {
         if ty == TYPE_NONE {
             return true;
@@ -4726,6 +4383,7 @@ extend tc::TypeChecker {
         }
         let y = *self.type_at(ty);
         let bf = ast::pick(behind, UA_BEHIND, 0u64);
+        // Safety: `sg.fy` points to the live signature `Ty` borrowed by the caller's walk.
         let fy = unsafe &*sg.fy;
         if y.kind == TypeKind::TYPE_REFERENCE {
             if !self.bc_uni_sig_pos(u, sg, fy, emit, bf) {
@@ -4734,7 +4392,6 @@ extend tc::TypeChecker {
             return self.bc_uni_sig_walk(u, sg, y.as_data.elem, true, emit, depth + 1);
         }
         if y.kind == TypeKind::TYPE_POINTER {
-            // Counted by the classes, held by no slot.
             return self.bc_uni_sig_walk(u, sg, y.as_data.elem, true, false, depth + 1);
         }
         if y.arr_like() {
@@ -4796,8 +4453,6 @@ extend tc::TypeChecker {
         return ok;
     }
 
-    // Append the key of lifetime position `k` of function-pointer type `fy` (`ncls` classes; none:
-    // each position its own lifetime, and `single`: the one input position's, which the results take).
     fn bc_uni_fn_key(self: &Self, u: &mut UniSt, fy: &Ty, k: u32, ncls: u32, single: bool, bf: u64) bool {
         let mut key = UK_EL | 1u64 << 40 | k as u64;
         if ncls == 0 {
@@ -4822,9 +4477,6 @@ extend tc::TypeChecker {
         return true;
     }
 
-    // Emit the pairs of edge `e` (source local `xl`, target origin `tor` of local `tl`) at call `term`
-    // (see `bc_uni_map`): the callee's signature says which argument positions a value at a position
-    // of its result, or one it stores through an argument, may come from (`bc_uni_call_keys`).
     fn bc_uni_map_call(
         self: &Self,
         ow: &mut bfx::Owner,
@@ -4843,7 +4495,6 @@ extend tc::TypeChecker {
         if !self.bc_uni_call_keys(ow, u, body, term, &mut rel) {
             return false;
         }
-        // The positions of each argument read from the source's local, with their keys.
         u.bind.truncate(0);
         let mut hit = false;
         for j in 0..term.args_len {
@@ -4859,7 +4510,6 @@ extend tc::TypeChecker {
             let ks = u.kof[j as usize] as usize;
             let ke = u.kof[j as usize + 1] as usize;
             if ks == ke {
-                // A variadic argument: the callee names none of its positions.
                 continue;
             }
             pa.truncate(0);
@@ -4874,8 +4524,6 @@ extend tc::TypeChecker {
                 }
             }
         }
-        // The called value itself, a function pointer (no data, no storage) or a function object (its
-        // captures, behind its first slot, may reach every output; its class slots follow).
         let mut fl = bfx::BF_NONE;
         let mut off: usize = 0;
         let mut fp: ir::PlaceId = ir::IR_NONE;
@@ -4907,8 +4555,6 @@ extend tc::TypeChecker {
             return fl == xl;
         }
         if fl == tl {
-            // Into the called value: an argument at a position of a lifetime its type fixes outside it
-            // must outlive that lifetime, which the value's slot of its class is declared to hold.
             pa.truncate(0);
             if !self.bc_uni_project(ow, u, body, tor, fp, pa) {
                 return false;
@@ -4925,7 +4571,6 @@ extend tc::TypeChecker {
             return true;
         }
         let mut reached = false;
-        // Each position of a result takes the argument positions of its key.
         for d in 0..term.dests_len {
             let ks = u.kof[(term.args_len + d) as usize] as usize;
             let ke = u.kof[(term.args_len + d) as usize + 1] as usize;
@@ -4948,8 +4593,6 @@ extend tc::TypeChecker {
                 }
             }
         }
-        // What the callee stores through an argument: at each position behind one of its references
-        // (or of a type parameter whose bounds let it store), the argument positions of its key.
         for j in 0..term.args_len {
             let ks = u.kof[j as usize] as usize;
             let ke = u.kof[j as usize + 1] as usize;
@@ -4973,7 +4616,6 @@ extend tc::TypeChecker {
                 }
                 nc = 1;
             } else if qy.kind == TypeKind::TYPE_REFERENCE {
-                // A reference into the target's value: stores land behind it.
                 pc.truncate(0);
                 for i in 0..u.cnt[tor as usize] {
                     pc.push(u.base[tor as usize] + i);
@@ -4981,7 +4623,6 @@ extend tc::TypeChecker {
                 nc = self.bc_uni_locate(ow, u, body.local(tl).ty, pc, 0, qy.as_data.elem, pb, 0) as usize;
                 skip = 1;
             } else {
-                // A value holding a reference into the target's value: stores land behind it.
                 if self.bc_uni_interior(ow, u, body, tor, tl, qty, ks, (ke - ks) / 2, rel, pa, pb, pc) {
                     reached = true;
                 }
@@ -5013,11 +4654,6 @@ extend tc::TypeChecker {
         return reached;
     }
 
-    // Stores through the references a call argument of struct type `qty` holds in its fields, into
-    // the value of target origin `tor` (local `tl`): each field `&P` whose pointee `P` spells a value
-    // within the target's (`bc_uni_subtrees`) takes, at each of its positions, the argument
-    // positions of its key (the argument's keys from `u.ka[ks..]`, `lq` positions). True when a
-    // field reaches the target.
     fn bc_uni_interior(
         self: &Self,
         ow: &mut bfx::Owner,
@@ -5038,7 +4674,6 @@ extend tc::TypeChecker {
         if !self.bc_uni_decl(qty, &mut d, &mut nargs) || self.mod_ast_ref(d.module).at_const(d.node).kind != NodeKind::NODE_STRUCT {
             return false;
         }
-        // The values within the target's: (type, first slot) pairs in `pc`.
         pa.truncate(0);
         for i in 0..u.cnt[tor as usize] {
             pa.push(u.base[tor as usize] + i);
@@ -5062,7 +4697,6 @@ extend tc::TypeChecker {
                 let sty = pc[c];
                 let sat = pc[c + 1] as usize;
                 c += 2;
-                // The argument's positions, by index, mapped to the pointee's.
                 pb.truncate(0);
                 for i in 0..lq {
                     pb.push(i as u32);
@@ -5082,9 +4716,6 @@ extend tc::TypeChecker {
         return hit;
     }
 
-    // Append to `out` a (type, first slot offset) pair per value within a value of type `c` whose
-    // slots start at offset `at`: the value, a reference's or view's pointee, an array's element, a
-    // type argument's value.
     fn bc_uni_subtrees(self: &Self, c: TypeId, at: u32, out: &mut Vector<u32>, depth: i32) {
         let lc = self.bc_uni_len(c, 0);
         if depth > 4 || lc == 0 || lc > UNI_SLOTS_MAX {
@@ -5114,7 +4745,6 @@ extend tc::TypeChecker {
         }
     }
 
-    // Does type node `tyn` of module `m` name lifetime `nm` (a span of `m`'s source)?
     pub(package) fn bc_names_lt(self: &Self, m: ModuleId, tyn: NodeId, nm: tok::Span, depth: i32) bool {
         if tyn == NODE_NONE || depth > 6 {
             return false;
@@ -5150,7 +4780,6 @@ extend tc::TypeChecker {
         return false;
     }
 
-    // The block of `point` (the operation at it is statement `*si`, the terminator past the last).
     const fn bc_uni_site(self: &Self, f: &bfx::BodyFacts, point: u32, si: &mut u32) usize {
         let mut lo: usize = 0;
         let mut hi = f.block_base.len();
@@ -5166,10 +4795,6 @@ extend tc::TypeChecker {
         return lo;
     }
 
-    // The region lifetime node `lt` of the current module denotes. An elided position (NODE_NONE,
-    // slot `slot` of type node `at`) takes `elide`: for UNI_NONE (an input) a fresh anonymous region,
-    // recorded in `u.pos`, or in look-up mode the one recorded; none for UNI_UNSOURCED.
-    // The region of lifetime name `nm` (current module): `'static`, a name seen, or a fresh one.
     fn bc_uni_named(self: &Self, u: &mut UniSt, nm: tok::Span) u32 {
         if tc::span_is(self.source, nm, "'static") {
             return 0;
@@ -5214,10 +4839,6 @@ extend tc::TypeChecker {
         return r;
     }
 
-    // The regions of signature type node `tyn` (current module), added to `u.m0` at the value's own
-    // level or to `u.m1` behind a reference; `elide` as in `bc_uni_region`. A reference or slice
-    // records the bounds it implies: every region behind it outlives its own. Returns every region
-    // found.
     fn bc_uni_type(self: &Self, u: &mut UniSt, tyn: NodeId, behind: bool, elide: u32, depth: i32) u64 {
         if tyn == NODE_NONE || depth > 6 {
             return 0;
@@ -5250,8 +4871,6 @@ extend tc::TypeChecker {
             return m;
         }
         if n.kind == NodeKind::NODE_DYN_TYPE {
-            // An erased object holds borrows its type does not show: an owned `dyn I` only `'static`
-            // ones (Rust's default object lifetime), a `&'a dyn I` ones that outlive `'a`.
             let fm = self.bc_uni_fn(u, n.as_data.indirect_type.ty, behind, depth);
             if n.as_indirect_type().qualifier == TypeQualifier::TYPE_QUAL_NONE {
                 u.mark(0, behind);
@@ -5272,7 +4891,6 @@ extend tc::TypeChecker {
             return 0;
         }
         if self.tc_path_is_self(self.cur_module(), tyn) {
-            // `Self` names the lifetimes its extend's target type spells.
             let ext = self.enclosing(self.cur_module(), self.icx.current_fn, NodeKind::NODE_EXTEND);
             if ext == NODE_NONE {
                 return 0;
@@ -5284,7 +4902,6 @@ extend tc::TypeChecker {
             return 0;
         }
         if self.mod_ast_ref(d.module).at_const(d.node).kind == NodeKind::NODE_GENERIC_PARAM {
-            // A type parameter holds the regions its bounds name (`T: Put<'a>` may be an `H<'a>`).
             if d.module != self.cur_module() {
                 return 0;
             }
@@ -5320,7 +4937,6 @@ extend tc::TypeChecker {
                 m = m | self.bc_uni_type(u, aid, behind, elide, depth + 1);
             }
         }
-        // Lifetime parameters the path leaves unwritten are elided positions.
         let nlt = self.mod_ast_ref(d.module).lifetimes_of(d.node).len;
         for k in named..nlt {
             let r = self.bc_uni_region(u, NODE_NONE, elide, tyn, k);
@@ -5332,9 +4948,6 @@ extend tc::TypeChecker {
         return m;
     }
 
-    // The regions the arguments of bound list `bs` (current module) name, as `bc_uni_type` adds them.
-    // The regions function type `fnn` fixes (current module): the lifetimes its positions name that
-    // its own `for<..>` does not bind. A value of it holds them: a call stores its arguments there.
     fn bc_uni_fn(self: &Self, u: &mut UniSt, fnn: NodeId, behind: bool, depth: i32) u64 {
         let a = self.ast_ref();
         if fnn == NODE_NONE || depth > 6 || a.at_const(fnn).kind != NodeKind::NODE_FUNCTION_TYPE {
@@ -5398,8 +5011,6 @@ extend tc::TypeChecker {
         return m;
     }
 
-    // A local-storage borrow reaching a placeholder escapes through the returned value when a
-    // return carries it, else through a store into storage a parameter reaches.
     fn bc_ir_escape(
         self: &mut Self,
         body: &ir::CoreBody,
@@ -5437,12 +5048,10 @@ extend tc::TypeChecker {
             is_ref = k == TypeKind::TYPE_REFERENCE || k == TypeKind::TYPE_POINTER;
         }
         if is_ref && !lo.pin {
-            // A direct `&local` (or `&param`) reaching the return.
             let base = body.place(lo.place).base;
             let mut what = "local variable";
             if body.local(base).storage == ir::LS_ARG {
                 what = "function parameter";
-                // A closure's arguments past its declared parameters are its captures, held by copy.
                 if body.owner.node != NODE_NONE && self.mod_ast_ref(body.owner.module).at_const(body.owner.node).kind == NodeKind::NODE_CLOSURE && base >= body.returns + self.mod_ast_ref(
                     body.owner.module,
                 ).ext(body.owner.node).closure.params.len {
@@ -5457,7 +5066,6 @@ extend tc::TypeChecker {
                 format("returning a pointer/reference to a {}, which does not outlive the call", what),
             );
         } else {
-            // A call-result pin (or a carried value): the walk words this by the returned TYPE.
             let what = ast::pick(is_ref, "a reference borrowed", "a value borrowing");
             self.bc_ir_push(
                 out,
@@ -5469,8 +5077,6 @@ extend tc::TypeChecker {
         }
     }
 
-    /// Insert the collected records into the diagnostic stream at their source positions (the walk's
-    /// own out-of-order region diags use the same watermark protocol).
     pub(package) fn bc_ir_emit(self: &mut Self, res: &mut Vector<FlowErr>) {
         for i in 0..res.len() {
             let start = res.at(i).start;

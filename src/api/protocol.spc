@@ -1,46 +1,7 @@
-// The tool-server protocol, version 1: what `super-c tool-server` answers. A message is one JSON object in
-// the language server's framing (`lsp::transport`). A request is `{"id": N, "method": M, "params": {...}}`
-// with an integer id; its answer is `{"id": N, "result": R}` or `{"id": N, "error": {"code": C, "message":
-// T}}`, where C is the stable name of an `api::errors::Code` (`code_name`). A message that is no request is
-// answered with id null and `protocol_failed`.
-//
-// Methods:
-// - `hello {protocol_versions, client, required, optional}`: first, once. Grants the requested
-//   capabilities the launcher allows (`Launch.grantable`); a required one outside them is
-//   `unsupported_capability` and the handshake stays open. Result `{server, api_version, protocol,
-//   capabilities, limits}`.
-// - `open_workspace {kind: "file" | "project", path, files: {name: text}}` (session): a session over
-//   `path`, reading `files` from memory and other files from the launcher's roots alone. Result
-//   `{workspace, revision}`.
-// - `set_file_text {workspace, file, text, expected_version}`, `apply_edits {workspace, file, edits:
-//   [{start, end, text}], expected_version}` (session): change one file's text (`expected_version` -1:
-//   any). Result `{revision, version}`.
-// - `commit {workspace}` (session): analyze the current texts. Result `{revision}`. A cancelled or failed
-//   commit leaves the workspace unchecked.
-// - `query {workspace, revision, capability, method, arguments, cursor, limit}`: read the analysis of
-//   `revision` (else `stale_handle`; `not_checked` before a commit). A list result is `{items,
-//   next_cursor}`: items from index `cursor` until their encoded size passes `limit` bytes (at least one
-//   item; 0: no limit), `next_cursor` the index after the last (-1 at the end). The methods, and the keys
-//   their items are sorted by:
-//   - `session.diagnostics {}`: items `{file, start, end, severity, code, message}`, by file, start, end,
-//     code.
-//   - `syntax.format {file}`: `{text}`. `syntax.nodes {file}`: items `{id, kind, start, end, parent}` in
-//     preorder.
-//   - `navigation.symbol_at {file, offset}`: `{symbol}`, `{name, kind, signature, file, start, end}` or
-//     null. `navigation.hover {file, offset}`: `{text}` or null. `navigation.references {file, offset,
-//     include_declaration}`: items `{file, start, end}` by file, start, end. `navigation.outline {file}`:
-//     items `{name, kind, detail, start, end, name_start, name_end, parent}` in text order.
-//     `navigation.find_symbols {query, limit}`: items `{file, start, end}` best match first.
-//   - `refactoring.rename {file, offset, new_name}`: items `{file, start, end, text}` by file, start.
-//   With `"binary": true`, a location list (`navigation.references`, `navigation.find_symbols`) comes as
-//   a binary batch: the result is `{batch: {schema: "locations.1", count, bytes, checksum, endian:
-//   "little"}, files, next_cursor}` and the next frame holds `bytes` bytes: per item its file's index in
-//   `files`, its start and its end, each a little-endian u32. `checksum` is the sum of the payload's u32
-//   words modulo 2^32. `limit` counts payload bytes.
-//   - `ir_views.core_function {file, offset}`: `{text, generic, locals, blocks}`. `ir_views.hir_nodes
-//     {file, start, end}`: items `{kind, start, end, lowered, type}` in text order.
-// - `cancel {target}`: the server's reader cancels request `target`, which returns `cancelled`. Result {}.
-// - `close_workspace {workspace}`: drop the workspace and its data. Result {}.
+// Tool-server JSON-RPC protocol v1: request dispatch, capability gating, pagination, and binary batches.
+// Consumes JSON request text and RequestOptions; emits JSON response frames plus optional binary payloads.
+// Clients must send 'hello' once before other methods and pass the workspace's current revision to queries.
+
 import api::errors as *;
 import api::session as ses;
 import api::source as *;
@@ -52,22 +13,27 @@ import target::table as tgt;
 import lsp::json as json;
 import utils::diag_codes as dc;
 
-/// The protocol major this server speaks.
+/// Supported tool-server wire protocol version.
 pub const PROTOCOL: i64 = 1;
 
-/// Capability bits: what a launcher allows and a client is granted.
+/// Capability bit for workspace lifecycle, edits, commits, and diagnostics.
 pub const CAP_SESSION: u32 = 1;
+/// Capability bit for syntax tree inspection and formatting queries.
 pub const CAP_SYNTAX: u32 = 2;
+/// Capability bit for symbol lookup, hover, references, outline, and search queries.
 pub const CAP_NAVIGATION: u32 = 4;
+/// Capability bit for refactoring queries such as rename.
 pub const CAP_REFACTORING: u32 = 8;
+/// Capability bit for Core IR and HIR inspection queries.
 pub const CAP_IR_VIEWS: u32 = 16;
+/// Capability bit for standalone LIR verification, axiom checking, optimization, and object emission.
 pub const CAP_LIR: u32 = 32;
-/// Every capability the server serves.
+/// Bitmask granting every protocol v1 capability.
 pub const CAP_ALL: u32 = 63;
 
 const CAP_NAMES: [str<'static>; 6] = ["session", "syntax", "navigation", "refactoring", "ir_views", "lir"];
 
-/// The bit of capability `name`; 0 for a name this server does not serve.
+/// Maps a capability wire name to its bitmask, or `0` if unknown.
 pub const fn cap_bit(name: str) u32 {
     let names: []str = CAP_NAMES;
     for i in 0..names.len() {
@@ -78,7 +44,7 @@ pub const fn cap_bit(name: str) u32 {
     return 0;
 }
 
-/// The stable protocol name of `code`.
+/// Maps an `ApiError` code to its stable snake_case protocol name.
 pub const fn code_name(code: Code) str<'static> {
     return switch code {
         InvalidArgument => "invalid_argument",
@@ -101,18 +67,13 @@ pub const fn code_name(code: Code) str<'static> {
     };
 }
 
-/// What the launcher fixes when the server starts; no client request widens it.
+/// Resource limits and allowed roots configuring a tool-server `Server`.
 @derive(Clone)
 pub struct Launch {
-    /// The std directory every workspace reads.
     pub std_dir: String,
-    /// The capabilities a client may be granted (`CAP_*`).
     pub grantable: u32,
-    /// The directories whose files a workspace may read from disk, besides std.
     pub roots: Vector<String>,
-    /// The largest message the server reads, in bytes.
     pub max_frame: usize,
-    /// The most workspaces open at once.
     pub max_workspaces: usize,
 }
 
@@ -121,21 +82,21 @@ struct Workspace {
     pub s: ses::Session,
 }
 
-/// One client's protocol state: its handshake, grants and workspaces.
+/// Stateful JSON-RPC protocol v1 server holding negotiated capabilities and open workspaces.
 pub struct Server {
     limits: Launch,
     granted: u32,
     ready: bool,
     workspaces: Vector<Workspace>,
     next_id: i64,
-    payload: Vector<u8>, // the binary batch of the last answer
+    payload: Vector<u8>,
 }
 
-// Member `key` of `v` as an integer; `InvalidArgument` when absent or not an integer.
 fn int_of(v: &json::JSON, key: str) Result<i64, ApiError> {
     if let Some(x) = v.value(key) {
         if x.is_number() {
             let n = x.get_number();
+            // Reject NaN, fractions, and values outside IEEE-754 f64 exact integer range [-2^53, 2^53].
             if n == n && n >= -9007199254740992.0 && n <= 9007199254740992.0 && n == (n as i64) as f64 {
                 return Ok(n as i64);
             }
@@ -144,7 +105,6 @@ fn int_of(v: &json::JSON, key: str) Result<i64, ApiError> {
     return Err(ApiError::new(Code::InvalidArgument, format("'{}' must be an integer", key).as_str()));
 }
 
-// Member `key` of `v` as an offset into a text: an integer in `[0, 2^32)`.
 fn u32_of(v: &json::JSON, key: str) Result<u32, ApiError> {
     let n = int_of(v, key)?;
     if n < 0 || n > 0xFFFFFFFF {
@@ -153,7 +113,6 @@ fn u32_of(v: &json::JSON, key: str) Result<u32, ApiError> {
     return Ok(n as u32);
 }
 
-// Member `key` of `v` as a string; `InvalidArgument` when absent or not a string.
 fn str_of<'a>(v: &'a json::JSON, key: str) Result<str<'a>, ApiError> {
     if let Some(x) = v.value(key) {
         if x.is_string() {
@@ -163,7 +122,6 @@ fn str_of<'a>(v: &'a json::JSON, key: str) Result<str<'a>, ApiError> {
     return Err(ApiError::new(Code::InvalidArgument, format("'{}' must be a string", key).as_str()));
 }
 
-// Member `key` of `v` as an integer, `dflt` when absent.
 fn int_or(v: &json::JSON, key: str, dflt: i64) Result<i64, ApiError> {
     if !v.contains_key(key) {
         return Ok(dflt);
@@ -171,26 +129,22 @@ fn int_or(v: &json::JSON, key: str, dflt: i64) Result<i64, ApiError> {
     return int_of(v, key);
 }
 
-// Append `"key":` to `out`.
 fn key(out: &mut String, k: str) {
     json::dump_escaped(k, out);
     out.push_byte(b':');
 }
 
-// Append `"key":"text",` to `out`.
 fn field_str(out: &mut String, k: str, v: str) {
     key(out, k);
     json::dump_escaped(v, out);
     out.push_byte(b',');
 }
 
-// Append `"key":n,` to `out`.
 fn field_int(out: &mut String, k: str, n: i64) {
     key(out, k);
     out.format_into("{},", n);
 }
 
-// Close the object in `out` whose last field ended with a comma.
 fn close_obj(out: &mut String) {
     if out.len() != 0 && out.as_str().byte_at(out.len() - 1) == b',' {
         out.pop_byte();
@@ -198,7 +152,7 @@ fn close_obj(out: &mut String) {
     out.push_byte(b'}');
 }
 
-/// The answer to request `id` (null when -1) failing with `e`.
+/// Serializes a protocol JSON error envelope for request `id` (negative `id` emits `null`).
 pub fn error_reply(id: i64, e: ApiError) String {
     let mut out = String::with_capacity(96 + e.message.len());
     out.push_str("{\"id\":");
@@ -220,7 +174,6 @@ pub fn error_reply(id: i64, e: ApiError) String {
     return out;
 }
 
-// A list result in the making: the items from index `cursor`, until their bytes pass `limit`.
 struct Page {
     pub out: String,
     pub cursor: usize,
@@ -240,7 +193,6 @@ extend Page {
         return Ok(p);
     }
 
-    // Whether the next item is to be written; it then starts in `out`.
     fn want(self: &mut Self) bool {
         let i = self.index;
         self.index += 1;
@@ -267,18 +219,20 @@ extend Page {
 }
 
 extend Server {
-    /// A server for one client under `launch`.
+    /// Creates an uninitialized server bound to `limits`; clients must complete `hello` first.
     pub fn new(limits: Launch) Server {
         return Server { limits: limits, granted: 0, ready: false, workspaces: Vector::<Workspace>::new(), next_id: 1 };
     }
 
-    /// The binary batch the last answer announced, to send as the next frame; empty when it announced
-    /// none. Taking it leaves none.
+    /// Takes and clears the binary payload produced by the most recent `handle` call, if any.
     pub fn take_payload(self: &mut Self) Vector<u8> {
         return replace(&mut self.payload, Vector::<u8>::new());
     }
 
-    /// The answer to message `msg`, a request body, under the cancellation and deadline of `opts`.
+    /// Parses and dispatches one JSON request frame and returns the serialized JSON response.
+    ///
+    /// Binary responses (such as `lir.object` or `binary: true` queries) store raw bytes retrievable
+    /// via `take_payload`.
     pub fn handle(self: &mut Self, msg: str, opts: &ses::RequestOptions) String {
         return switch json::parse(msg) {
             Ok(v) => self.handle_json(&v, opts),
@@ -289,7 +243,6 @@ extend Server {
         };
     }
 
-    /// The answer to request `req`, parsed, under the cancellation and deadline of `opts`.
     pub(package) fn handle_json(self: &mut Self, req: &json::JSON, opts: &ses::RequestOptions) String {
         if !req.is_object() {
             return error_reply(-1, ApiError::new(Code::ProtocolFailed, "a request is a JSON object"));
@@ -389,6 +342,7 @@ extend Server {
                     );
                 }
             }
+            // Safety: `c` stays alive and unmoved for the duration of `s.apply`.
             let rev = s.apply(unsafe Slice::<ses::Change> { ptr: &c, len: 1 })?;
             out.push_byte(b'{');
             field_int(out, "revision", rev as i64);
@@ -485,7 +439,6 @@ extend Server {
         return Ok(Unit {});
     }
 
-    // The index of the workspace `params.workspace` names.
     fn workspace(self: &Self, params: &json::JSON) Result<usize, ApiError> {
         let id = int_of(params, "workspace")?;
         for i in 0..self.workspaces.len() {
@@ -593,7 +546,6 @@ extend Server {
             let tree = syn::SyntaxTree::parse(file, &text);
             let root = tree.root();
             let mut it = root.descendants();
-            // Bounded by the tree's nodes.
             while let Some(n) = it.next() {
                 if pg.want() {
                     let r = n.range();
@@ -829,7 +781,6 @@ extend Server {
     }
 }
 
-// The current text of workspace file `file`.
 fn file_text(s: &mut ses::Session, file: str) Result<String, ApiError> {
     return switch s.text(file)? {
         Some(t) => Ok(t),
@@ -837,7 +788,6 @@ fn file_text(s: &mut ses::Session, file: str) Result<String, ApiError> {
     };
 }
 
-// Sort `ls` by file, start, end.
 fn sort_locations(ls: &mut Vector<sem::Location>) {
     let mut sorted = true;
     for i in 1..ls.len() {
@@ -863,7 +813,6 @@ fn sort_locations(ls: &mut Vector<sem::Location>) {
     );
 }
 
-// The items of `ls` into `pg`.
 fn locations(ls: &Vector<sem::Location>, pg: &mut Page) {
     for i in 0..ls.len() {
         if pg.want() {
@@ -875,22 +824,21 @@ fn locations(ls: &Vector<sem::Location>, pg: &mut Page) {
     }
 }
 
-// Store `v` at byte `at` of `w`, little-endian.
 @always_inline
 const fn put_u32(w: &mut [u8; 12], at: usize, v: u32) {
     let p = (&mut w[0]) as *mut u8;
+    // Safety: callers pass `at` in {0, 4, 8} into the 12-byte record buffer `w`.
     unsafe p[at] = v as u8;
     unsafe p[at + 1] = (v >> 8) as u8;
     unsafe p[at + 2] = (v >> 16) as u8;
     unsafe p[at + 3] = (v >> 24) as u8;
 }
 
-// The `locations.1` batch of `ls` from `pg`'s cursor: its header into `out`, its bytes into `payload`.
 fn location_batch(ls: &Vector<sem::Location>, pg: &Page, out: &mut String, payload: &mut Vector<u8>) Result<
     Unit,
     ApiError
 > {
-    let mut files = Vector::<u32>::new(); // indexes into `ls` of each file's first item
+    let mut files = Vector::<u32>::new();
     let mut last: u32 = 0;
     let mut next: i64 = -1;
     payload.clear();
@@ -938,7 +886,6 @@ fn location_batch(ls: &Vector<sem::Location>, pg: &Page, out: &mut String, paylo
     return Ok(Unit {});
 }
 
-// One diagnostic of `diagnostics`, owned for sorting.
 struct DiagItem {
     pub file: String,
     pub start: u32,
@@ -948,11 +895,9 @@ struct DiagItem {
     pub message: String,
 }
 
-// The diagnostics of the last commit into `pg`, by file, start, end, code.
 fn diagnostics(s: &ses::Session, pg: &mut Page) Result<Unit, ApiError> {
     let mut v = Vector::<DiagItem>::new();
     let mut it = s.diagnostics()?;
-    // Bounded by the session's diagnostics.
     while let Some(d) = it.next() {
         v.push(
             DiagItem {

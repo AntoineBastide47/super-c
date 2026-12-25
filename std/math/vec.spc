@@ -1,104 +1,181 @@
-// `Vec<T, N>`: N components of an `Elem`, stored as `[T; N]` with the layout of the array. Arithmetic,
-// bitwise and comparison operators work component by component in component order; `==` is true when
-// every component is IEEE-equal. The aliases (`vec3`, `dvec2`, `ivec4`, `bvec3`, `u8vec2`, ..) name the
-// instances.
+// Fixed-size math vectors (`Vec<T, N>`) stored as `[T; N]` with array layout.
+// Arithmetic, bitwise, and comparison operators evaluate component by component in index order.
+// `==` tests component-wise equality via `Eq`; GLSL-style aliases (`vec3`, `dvec2`, `ivec4`, `bvec3`)
+// name common instantiations.
 import std::math::scalar as *;
 
-/// N components of type `T`, `e[0]` first (x, then y, z, w).
+/// Fixed-size vector of `N` components of type `T`, stored contiguously as `[T; N]`.
+///
+/// ```superc
+/// # import std::math::all as *;
+/// # fn main() i32 {
+/// let a = vec3::new(1.0, 2.0, 3.0);
+/// let b = vec3::new(4.0, 5.0, 6.0);
+/// assert(dot(a, b) == 32.0);
+/// assert(a.swizzle2::<2, 0>() == vec2::new(3.0, 1.0));
+/// # return 0;
+/// # }
+/// ```
 pub struct Vec<T: Elem, const N: usize> {
+    /// Contiguous component storage (`e[0]` = x, `e[1]` = y, `e[2]` = z, `e[3]` = w).
     pub e: [T; N],
 }
 
+/// `1`-component vector of `f32` (`Vec<f32, 1>`).
 pub type vec1 = Vec<f32, 1>;
+/// `2`-component vector of `f32` (`Vec<f32, 2>`).
 pub type vec2 = Vec<f32, 2>;
+/// `3`-component vector of `f32` (`Vec<f32, 3>`).
 pub type vec3 = Vec<f32, 3>;
+/// `4`-component vector of `f32` (`Vec<f32, 4>`).
 pub type vec4 = Vec<f32, 4>;
+/// `1`-component vector of `f32` (`Vec<f32, 1>`).
 pub type fvec1 = Vec<f32, 1>;
+/// `2`-component vector of `f32` (`Vec<f32, 2>`).
 pub type fvec2 = Vec<f32, 2>;
+/// `3`-component vector of `f32` (`Vec<f32, 3>`).
 pub type fvec3 = Vec<f32, 3>;
+/// `4`-component vector of `f32` (`Vec<f32, 4>`).
 pub type fvec4 = Vec<f32, 4>;
+/// `1`-component vector of `f32` (`Vec<f32, 1>`).
 pub type f32vec1 = Vec<f32, 1>;
+/// `2`-component vector of `f32` (`Vec<f32, 2>`).
 pub type f32vec2 = Vec<f32, 2>;
+/// `3`-component vector of `f32` (`Vec<f32, 3>`).
 pub type f32vec3 = Vec<f32, 3>;
+/// `4`-component vector of `f32` (`Vec<f32, 4>`).
 pub type f32vec4 = Vec<f32, 4>;
+/// `1`-component vector of `f64` (`Vec<f64, 1>`).
 pub type dvec1 = Vec<f64, 1>;
+/// `2`-component vector of `f64` (`Vec<f64, 2>`).
 pub type dvec2 = Vec<f64, 2>;
+/// `3`-component vector of `f64` (`Vec<f64, 3>`).
 pub type dvec3 = Vec<f64, 3>;
+/// `4`-component vector of `f64` (`Vec<f64, 4>`).
 pub type dvec4 = Vec<f64, 4>;
+/// `1`-component vector of `f64` (`Vec<f64, 1>`).
 pub type f64vec1 = Vec<f64, 1>;
+/// `2`-component vector of `f64` (`Vec<f64, 2>`).
 pub type f64vec2 = Vec<f64, 2>;
+/// `3`-component vector of `f64` (`Vec<f64, 3>`).
 pub type f64vec3 = Vec<f64, 3>;
+/// `4`-component vector of `f64` (`Vec<f64, 4>`).
 pub type f64vec4 = Vec<f64, 4>;
+/// `1`-component vector of `bool` (`Vec<bool, 1>`).
 pub type bvec1 = Vec<bool, 1>;
+/// `2`-component vector of `bool` (`Vec<bool, 2>`).
 pub type bvec2 = Vec<bool, 2>;
+/// `3`-component vector of `bool` (`Vec<bool, 3>`).
 pub type bvec3 = Vec<bool, 3>;
+/// `4`-component vector of `bool` (`Vec<bool, 4>`).
 pub type bvec4 = Vec<bool, 4>;
+/// `1`-component vector of `i32` (`Vec<i32, 1>`).
 pub type ivec1 = Vec<i32, 1>;
+/// `2`-component vector of `i32` (`Vec<i32, 2>`).
 pub type ivec2 = Vec<i32, 2>;
+/// `3`-component vector of `i32` (`Vec<i32, 3>`).
 pub type ivec3 = Vec<i32, 3>;
+/// `4`-component vector of `i32` (`Vec<i32, 4>`).
 pub type ivec4 = Vec<i32, 4>;
+/// `1`-component vector of `u32` (`Vec<u32, 1>`).
 pub type uvec1 = Vec<u32, 1>;
+/// `2`-component vector of `u32` (`Vec<u32, 2>`).
 pub type uvec2 = Vec<u32, 2>;
+/// `3`-component vector of `u32` (`Vec<u32, 3>`).
 pub type uvec3 = Vec<u32, 3>;
+/// `4`-component vector of `u32` (`Vec<u32, 4>`).
 pub type uvec4 = Vec<u32, 4>;
+/// `1`-component vector of `i8` (`Vec<i8, 1>`).
 pub type i8vec1 = Vec<i8, 1>;
+/// `2`-component vector of `i8` (`Vec<i8, 2>`).
 pub type i8vec2 = Vec<i8, 2>;
+/// `3`-component vector of `i8` (`Vec<i8, 3>`).
 pub type i8vec3 = Vec<i8, 3>;
+/// `4`-component vector of `i8` (`Vec<i8, 4>`).
 pub type i8vec4 = Vec<i8, 4>;
+/// `1`-component vector of `i16` (`Vec<i16, 1>`).
 pub type i16vec1 = Vec<i16, 1>;
+/// `2`-component vector of `i16` (`Vec<i16, 2>`).
 pub type i16vec2 = Vec<i16, 2>;
+/// `3`-component vector of `i16` (`Vec<i16, 3>`).
 pub type i16vec3 = Vec<i16, 3>;
+/// `4`-component vector of `i16` (`Vec<i16, 4>`).
 pub type i16vec4 = Vec<i16, 4>;
+/// `1`-component vector of `i32` (`Vec<i32, 1>`).
 pub type i32vec1 = Vec<i32, 1>;
+/// `2`-component vector of `i32` (`Vec<i32, 2>`).
 pub type i32vec2 = Vec<i32, 2>;
+/// `3`-component vector of `i32` (`Vec<i32, 3>`).
 pub type i32vec3 = Vec<i32, 3>;
+/// `4`-component vector of `i32` (`Vec<i32, 4>`).
 pub type i32vec4 = Vec<i32, 4>;
+/// `1`-component vector of `i64` (`Vec<i64, 1>`).
 pub type i64vec1 = Vec<i64, 1>;
+/// `2`-component vector of `i64` (`Vec<i64, 2>`).
 pub type i64vec2 = Vec<i64, 2>;
+/// `3`-component vector of `i64` (`Vec<i64, 3>`).
 pub type i64vec3 = Vec<i64, 3>;
+/// `4`-component vector of `i64` (`Vec<i64, 4>`).
 pub type i64vec4 = Vec<i64, 4>;
+/// `1`-component vector of `u8` (`Vec<u8, 1>`).
 pub type u8vec1 = Vec<u8, 1>;
+/// `2`-component vector of `u8` (`Vec<u8, 2>`).
 pub type u8vec2 = Vec<u8, 2>;
+/// `3`-component vector of `u8` (`Vec<u8, 3>`).
 pub type u8vec3 = Vec<u8, 3>;
+/// `4`-component vector of `u8` (`Vec<u8, 4>`).
 pub type u8vec4 = Vec<u8, 4>;
+/// `1`-component vector of `u16` (`Vec<u16, 1>`).
 pub type u16vec1 = Vec<u16, 1>;
+/// `2`-component vector of `u16` (`Vec<u16, 2>`).
 pub type u16vec2 = Vec<u16, 2>;
+/// `3`-component vector of `u16` (`Vec<u16, 3>`).
 pub type u16vec3 = Vec<u16, 3>;
+/// `4`-component vector of `u16` (`Vec<u16, 4>`).
 pub type u16vec4 = Vec<u16, 4>;
+/// `1`-component vector of `u32` (`Vec<u32, 1>`).
 pub type u32vec1 = Vec<u32, 1>;
+/// `2`-component vector of `u32` (`Vec<u32, 2>`).
 pub type u32vec2 = Vec<u32, 2>;
+/// `3`-component vector of `u32` (`Vec<u32, 3>`).
 pub type u32vec3 = Vec<u32, 3>;
+/// `4`-component vector of `u32` (`Vec<u32, 4>`).
 pub type u32vec4 = Vec<u32, 4>;
+/// `1`-component vector of `u64` (`Vec<u64, 1>`).
 pub type u64vec1 = Vec<u64, 1>;
+/// `2`-component vector of `u64` (`Vec<u64, 2>`).
 pub type u64vec2 = Vec<u64, 2>;
+/// `3`-component vector of `u64` (`Vec<u64, 3>`).
 pub type u64vec3 = Vec<u64, 3>;
+/// `4`-component vector of `u64` (`Vec<u64, 4>`).
 pub type u64vec4 = Vec<u64, 4>;
 
 extend<T: Elem, const N: usize> Vec<T, N> {
-    /// The number of components.
+    /// Number of components (`N`).
     pub const LEN: usize = N;
 
-    /// Every component `s`.
+    /// Returns a vector with every component set to `s`.
     pub const fn splat(s: T) Vec<T, N>
         ensures |r| forall i in 0..N { r.e[i] == s }
         panics if false
     {
         return Vec::<T, N> { e: [s; N] };
     }
+    /// Wraps array `a` as a `Vec<T, N>`.
     pub const fn from_array(a: [T; N]) Vec<T, N>
         ensures |r| r.e == a
         panics if false
     {
         return Vec::<T, N> { e: a };
     }
+    /// Extracts the underlying `[T; N]` component array.
     pub const fn to_array(self: Vec<T, N>) [T; N]
         ensures |r| r == self.e
         panics if false
     {
         return self.e;
     }
-    /// The components `I`, `J`: `v.swizzle2::<1, 0>()` is y, then x. An index of N or more is a compile
-    /// error.
+    /// Returns a 2-component vector selected from indices `I` and `J` (compile-time checked `< N`).
     pub const fn swizzle2<const I: usize, const J: usize>(self: Vec<T, N>) Vec<T, 2>
         ensures |r| r.e[0] == self.e[I] && r.e[1] == self.e[J]
         panics if false
@@ -106,7 +183,7 @@ extend<T: Elem, const N: usize> Vec<T, N> {
         static_assert(I < N && J < N, "swizzle index out of range");
         return Vec::<T, 2> { e: [self.e[I], self.e[J]] };
     }
-    /// The components `I`, `J`, `K`.
+    /// Returns a 3-component vector selected from indices `I`, `J`, and `K` (compile-time checked `< N`).
     pub const fn swizzle3<const I: usize, const J: usize, const K: usize>(self: Vec<T, N>) Vec<T, 3>
         ensures |r| r.e[0] == self.e[I] && r.e[1] == self.e[J] && r.e[2] == self.e[K]
         panics if false
@@ -114,7 +191,7 @@ extend<T: Elem, const N: usize> Vec<T, N> {
         static_assert(I < N && J < N && K < N, "swizzle index out of range");
         return Vec::<T, 3> { e: [self.e[I], self.e[J], self.e[K]] };
     }
-    /// The components `I`, `J`, `K`, `L`.
+    /// Returns a 4-component vector selected from indices `I`, `J`, `K`, and `L` (compile-time checked `< N`).
     pub const fn swizzle4<const I: usize, const J: usize, const K: usize, const L: usize>(self: Vec<T, N>) Vec<T, 4>
         ensures |r| r.e[0] == self.e[I] && r.e[1] == self.e[J] && r.e[2] == self.e[K] && r.e[3] == self.e[L]
         panics if false
@@ -122,7 +199,7 @@ extend<T: Elem, const N: usize> Vec<T, N> {
         static_assert(I < N && J < N && K < N && L < N, "swizzle index out of range");
         return Vec::<T, 4> { e: [self.e[I], self.e[J], self.e[K], self.e[L]] };
     }
-    /// The first M components, M <= N. A longer M is a compile error.
+    /// Returns the first `M` components (`M <= N`, compile-time checked).
     pub const fn truncate<const M: usize>(self: Vec<T, N>) Vec<T, M>
         ensures |r| forall i in 0..M { r.e[i] == self.e[i] }
         panics if false
@@ -136,7 +213,7 @@ extend<T: Elem, const N: usize> Vec<T, N> {
         }
         return r;
     }
-    /// `self` followed by `s`: N + 1 components.
+    /// Appends scalar `s` to `self`, returning a vector of length `N + 1`.
     pub const fn append(self: Vec<T, N>, s: T) Vec<T, {N + 1}>
         requires N < usize::MAX
         ensures |r| r.e[N] == s && forall i in 0..N { r.e[i] == self.e[i] }
@@ -151,7 +228,7 @@ extend<T: Elem, const N: usize> Vec<T, N> {
         }
         return r;
     }
-    /// `self` followed by `b`: N + M components.
+    /// Concatenates `self` and `b`, returning a vector of length `N + M`.
     pub const fn concat<const M: usize>(self: Vec<T, N>, b: Vec<T, M>) Vec<T, {N + M}>
         requires N <= usize::MAX - M
         ensures |r| forall i in 0..N { r.e[i] == self.e[i] } && forall j in 0..M { r.e[N + j] == b.e[j] }
@@ -174,14 +251,14 @@ extend<T: Elem, const N: usize> Vec<T, N> {
 }
 
 extend<T: Scalar, const N: usize> Vec<T, N> {
-    /// Every component zero.
+    /// Returns a vector with every component set to `T::zero()`.
     pub const fn zero() Vec<T, N>
         ensures |r| forall i in 0..N { r.e[i] == T::zero() }
         panics if false
     {
         return Vec::<T, N> { e: [T::zero(); N] };
     }
-    /// Each component converted to `U` with `as`, once from the exact value.
+    /// Casts every component to scalar type `U` via `Scalar::cast`.
     pub fn cast<U: Scalar>(self: Vec<T, N>) Vec<U, N> {
         let mut r = Vec::<U, N> { e: [U::zero(); N] };
         for i in 0..N {
@@ -191,28 +268,29 @@ extend<T: Scalar, const N: usize> Vec<T, N> {
     }
 }
 
-/// A scalar or vector of `T`: `T` itself or a `Vec<T, N>`. A function generic over it works component
-/// by component, so it serves scalars and vectors alike.
+/// Scalar-or-vector abstraction (`T` or `Vec<T, N>`) for component-wise generic math functions.
 pub interface Gen<T: Scalar>: Copy {
+    /// Ghost component count (`1` for scalars, `N` for vectors).
     spec fn gen_len() usize;
+    /// Ghost accessor for component `i`.
     spec fn gen_at(self: &Self, i: usize) T
         requires i < Self::gen_len();
-    /// 1 for a scalar, N for a vector.
+    /// Returns the component count (`1` for scalars, `N` for vectors).
     const fn len() usize
         ensures |r| r == Self::gen_len()
         panics if false;
-    /// Component `i`.
+    /// Returns component `i`.
     const fn at(self: &Self, i: usize) T
         requires i < Self::gen_len()
         ensures |r| r == self.gen_at(i)
         panics if false;
-    /// Set component `i` to `v`.
+    /// Sets component `i` to `v`.
     const fn put(self: &mut Self, i: usize, v: T)
         requires i < Self::gen_len()
         ensures self.gen_at(i) == v
         ensures forall j in 0..Self::gen_len() { j != i ==> self.gen_at(j) == old(*self).gen_at(j) }
         panics if false;
-    /// Every component `v`.
+    /// Broadcasts scalar `v` to all components.
     const fn of(v: T) Self
         ensures |r| forall i in 0..Self::gen_len() { r.gen_at(i) == v }
         panics if false;
@@ -260,9 +338,9 @@ extend<T: Scalar, const N: usize> Vec<T, N> as Gen<T> {
     }
 }
 
-/// An argument that takes `G` or its component: `G` itself, or `T` broadcast to every component
-/// (`clamp(v, 0.0, 1.0)`).
+/// Argument adapter accepting either `G` or a scalar broadcast to `G` (e.g., `clamp(v, 0.0, 1.0)`).
 pub interface Arg<G>: Copy {
+    /// Converts `self` into a value of shape `G`.
     const fn to_gen(self: Self) G
         panics if false;
 }
@@ -292,116 +370,138 @@ extend<T: Scalar, const N: usize> Vec<T, N> as Arg<Vec<T, N>> {
 }
 
 extend<T: Elem> Vec<T, 1> {
+    /// Constructs a 1-component vector `(x)`.
     pub const fn new(x: T) Vec<T, 1>
         ensures |r| r.e[0] == x
         panics if false
     {
         return Vec::<T, 1> { e: [x] };
     }
+    /// Returns component 0 (`x`).
     pub const fn x(self: Vec<T, 1>) T {
         return self.e[0];
     }
+    /// Returns component 0 (`r`, color alias for `x`).
     pub const fn r(self: Vec<T, 1>) T {
         return self.e[0];
     }
 }
 
 extend<T: Elem> Vec<T, 2> {
+    /// Constructs a 2-component vector `(x, y)`.
     pub const fn new(x: T, y: T) Vec<T, 2>
         ensures |r| r.e[0] == x && r.e[1] == y
         panics if false
     {
         return Vec::<T, 2> { e: [x, y] };
     }
+    /// Returns component 0 (`x`).
     pub const fn x(self: Vec<T, 2>) T {
         return self.e[0];
     }
+    /// Returns component 1 (`y`).
     pub const fn y(self: Vec<T, 2>) T {
         return self.e[1];
     }
+    /// Returns component 0 (`r`, color alias for `x`).
     pub const fn r(self: Vec<T, 2>) T {
         return self.e[0];
     }
+    /// Returns component 1 (`g`, color alias for `y`).
     pub const fn g(self: Vec<T, 2>) T {
         return self.e[1];
     }
 }
 
 extend<T: Elem> Vec<T, 3> {
+    /// Constructs a 3-component vector `(x, y, z)`.
     pub const fn new(x: T, y: T, z: T) Vec<T, 3>
         ensures |r| r.e[0] == x && r.e[1] == y && r.e[2] == z
         panics if false
     {
         return Vec::<T, 3> { e: [x, y, z] };
     }
+    /// Returns component 0 (`x`).
     pub const fn x(self: Vec<T, 3>) T {
         return self.e[0];
     }
+    /// Returns component 1 (`y`).
     pub const fn y(self: Vec<T, 3>) T {
         return self.e[1];
     }
+    /// Returns component 2 (`z`).
     pub const fn z(self: Vec<T, 3>) T {
         return self.e[2];
     }
+    /// Returns component 0 (`r`, color alias for `x`).
     pub const fn r(self: Vec<T, 3>) T {
         return self.e[0];
     }
+    /// Returns component 1 (`g`, color alias for `y`).
     pub const fn g(self: Vec<T, 3>) T {
         return self.e[1];
     }
+    /// Returns component 2 (`b`, color alias for `z`).
     pub const fn b(self: Vec<T, 3>) T {
         return self.e[2];
     }
-    /// The x and y components.
+    /// Returns the `(x, y)` sub-vector.
     pub const fn xy(self: Vec<T, 3>) Vec<T, 2> {
         return Vec::<T, 2> { e: [self.e[0], self.e[1]] };
     }
 }
 
 extend<T: Elem> Vec<T, 4> {
+    /// Constructs a 4-component vector `(x, y, z, w)`.
     pub const fn new(x: T, y: T, z: T, w: T) Vec<T, 4>
         ensures |r| r.e[0] == x && r.e[1] == y && r.e[2] == z && r.e[3] == w
         panics if false
     {
         return Vec::<T, 4> { e: [x, y, z, w] };
     }
+    /// Returns component 0 (`x`).
     pub const fn x(self: Vec<T, 4>) T {
         return self.e[0];
     }
+    /// Returns component 1 (`y`).
     pub const fn y(self: Vec<T, 4>) T {
         return self.e[1];
     }
+    /// Returns component 2 (`z`).
     pub const fn z(self: Vec<T, 4>) T {
         return self.e[2];
     }
+    /// Returns component 3 (`w`).
     pub const fn w(self: Vec<T, 4>) T {
         return self.e[3];
     }
+    /// Returns component 0 (`r`, color alias for `x`).
     pub const fn r(self: Vec<T, 4>) T {
         return self.e[0];
     }
+    /// Returns component 1 (`g`, color alias for `y`).
     pub const fn g(self: Vec<T, 4>) T {
         return self.e[1];
     }
+    /// Returns component 2 (`b`, color alias for `z`).
     pub const fn b(self: Vec<T, 4>) T {
         return self.e[2];
     }
+    /// Returns component 3 (`a`, color alias for `w`).
     pub const fn a(self: Vec<T, 4>) T {
         return self.e[3];
     }
-    /// The x and y components.
+    /// Returns the `(x, y)` sub-vector.
     pub const fn xy(self: Vec<T, 4>) Vec<T, 2> {
         return Vec::<T, 2> { e: [self.e[0], self.e[1]] };
     }
-    /// The x, y and z components.
+    /// Returns the `(x, y, z)` sub-vector.
     pub const fn xyz(self: Vec<T, 4>) Vec<T, 3> {
         return Vec::<T, 3> { e: [self.e[0], self.e[1], self.e[2]] };
     }
 }
 
-// `v[i]` is component `i`; an index of N or more traps.
 extend<T: Elem, const N: usize> Vec<T, N> as Len {
-    /// The number of components, N; an open-ended range (`v[1..]`) ends there.
     pub const fn len(self: &Vec<T, N>) usize
         ensures |r| r == N
         panics if false
@@ -423,7 +523,6 @@ extend<T: Elem, const N: usize> Vec<T, N> as Index<T, []T> {
     }
 }
 
-// The half-open bounds of `r` within `[0, n)` of a value of type `name`; a range outside traps.
 const fn range_bounds(r: Range<usize>, n: usize, name: str) (usize, usize) {
     let hi = if r.inclusive {
         r.end + 1
@@ -449,7 +548,6 @@ extend<T: Elem, const N: usize> Vec<T, N> as IndexMut<T, []mut T> {
     }
 }
 
-// `&` of two bool vectors: logical and, component by component (`&&` takes only `bool`).
 extend<const N: usize> Vec<bool, N> as BitAnd {
     type Output = Vec<bool, N>;
     pub fn bit_and(self: &Vec<bool, N>, other: &Vec<bool, N>) Vec<bool, N> {
@@ -461,7 +559,6 @@ extend<const N: usize> Vec<bool, N> as BitAnd {
     }
 }
 
-// `|` of two bool vectors: logical or, component by component.
 extend<const N: usize> Vec<bool, N> as BitOr {
     type Output = Vec<bool, N>;
     pub fn bit_or(self: &Vec<bool, N>, other: &Vec<bool, N>) Vec<bool, N> {
@@ -473,15 +570,12 @@ extend<const N: usize> Vec<bool, N> as BitOr {
     }
 }
 
-// `==`: every component equal by its own `Eq` (a float's total order: `NaN == NaN`, `-0.0 != 0.0`); `!=` is
-// its negation. `equal` compares IEEE.
 extend<T: Elem, const N: usize> Vec<T, N> as Eq {
     spec fn equiv(self: &Vec<T, N>, other: &Vec<T, N>) bool {
         return forall k in 0..N { T::equiv(&self.e[k], &other.e[k]) };
     }
 
     pub fn eq(self: &Vec<T, N>, other: &Vec<T, N>) bool {
-        // A loop with no call: the components are read in one memory state.
         let mut i: usize = 0;
         while i < N
             invariant i <= N && forall k in 0..i { T::equiv(&self.e[k], &other.e[k]) }
@@ -507,8 +601,6 @@ extend<T: Elem, const N: usize> Vec<T, N> as Eq {
     }
 }
 
-// Negation of a vec1 or vec2 negates each component; negation of a vec3 or vec4 computes `0 - v`. The
-// two differ on a zero: -(+0) is -0, 0 - (+0) is +0.
 extend<T: Scalar, const N: usize> Vec<T, N> as Neg {
     type Output = Vec<T, N>;
     pub fn neg(self: &Vec<T, N>) Vec<T, N> {
@@ -865,20 +957,20 @@ extend<T: Int, const N: usize> T as Shr<Vec<T, N>> {
     }
 }
 
-/// A value `value_ptr` takes: a vector, a matrix or a quaternion, its components contiguous from the
-/// returned address.
+/// Contiguous-element pointer interface implemented by [`Vec`], `Mat`, and `Quat`.
 pub interface ValuePtr<T> {
+    /// Returns a const pointer to the first contiguous scalar component.
     fn value_ptr(self: &Self) *const T;
+    /// Returns a mutable pointer to the first contiguous scalar component.
     fn value_ptr_mut(self: &mut Self) *mut T;
 }
 
-/// The address of the first component (x; a matrix's first column first). It stays valid while `x`
-/// lives in place.
+/// Returns a const pointer to the first contiguous scalar component of `x` (valid while `x` stays in place).
 pub fn value_ptr<T, G: ValuePtr<T>>(x: &G) *const T {
     return x.value_ptr();
 }
 
-/// The address of the first component of a mutable value: writes through it change `x`.
+/// Returns a mutable pointer to the first contiguous scalar component of `x`.
 pub fn value_ptr_mut<T, G: ValuePtr<T>>(x: &mut G) *mut T {
     return x.value_ptr_mut();
 }
@@ -892,27 +984,26 @@ extend<T: Elem, const N: usize> Vec<T, N> as ValuePtr<T> {
     }
 }
 
-/// The x component of `v`.
+/// Extracts the first component of `v` as a `Vec<T, 1>`.
 pub const fn make_vec1<T: Elem, const M: usize>(v: Vec<T, M>) Vec<T, 1> {
     return Vec::<T, 1> { e: [v.e[0]] };
 }
 
-/// The first 2 components of `v`, y = 0 when `v` has one.
+/// Resizes `v` to 2 components, padding missing components with `0`.
 pub fn make_vec2_from_vec<T: Scalar, const M: usize>(v: Vec<T, M>) Vec<T, 2> {
     return resize(v, Vec::<T, 2> { e: [T::zero(); 2] });
 }
 
-/// The first 3 components of `v`, the missing ones 0.
+/// Resizes `v` to 3 components, padding missing components with `0`.
 pub fn make_vec3_from_vec<T: Scalar, const M: usize>(v: Vec<T, M>) Vec<T, 3> {
     return resize(v, Vec::<T, 3> { e: [T::zero(); 3] });
 }
 
-/// The first 4 components of `v`, the missing ones 0 and w = 1.
+/// Resizes `v` to 4 components, padding missing `y`/`z` with `0` and `w` with `1`.
 pub fn make_vec4_from_vec<T: Scalar, const M: usize>(v: Vec<T, M>) Vec<T, 4> {
     return resize(v, Vec::<T, 4> { e: [T::zero(), T::zero(), T::zero(), T::one()] });
 }
 
-// The components both lengths have from `v`, the others from `fill`.
 const fn resize<T: Elem, const M: usize, const K: usize>(v: Vec<T, M>, fill: Vec<T, K>) Vec<T, K> {
     let mut r = fill;
     for i in 0..K {
@@ -923,17 +1014,23 @@ const fn resize<T: Elem, const M: usize, const K: usize>(v: Vec<T, M>, fill: Vec
     return r;
 }
 
-/// The 2 components at `ptr`. Safety: `ptr` addresses 2 valid `T`s.
+/// Reads 2 contiguous components from `ptr`.
+///
+/// Safety: `ptr` must be valid for reading 2 contiguous `T` values.
 pub unsafe const fn make_vec2<T: Elem>(ptr: *const T) Vec<T, 2> {
     return Vec::<T, 2> { e: [ptr[0], ptr[1]] };
 }
 
-/// The 3 components at `ptr`. Safety: `ptr` addresses 3 valid `T`s.
+/// Reads 3 contiguous components from `ptr`.
+///
+/// Safety: `ptr` must be valid for reading 3 contiguous `T` values.
 pub unsafe const fn make_vec3<T: Elem>(ptr: *const T) Vec<T, 3> {
     return Vec::<T, 3> { e: [ptr[0], ptr[1], ptr[2]] };
 }
 
-/// The 4 components at `ptr`. Safety: `ptr` addresses 4 valid `T`s.
+/// Reads 4 contiguous components from `ptr`.
+///
+/// Safety: `ptr` must be valid for reading 4 contiguous `T` values.
 pub unsafe const fn make_vec4<T: Elem>(ptr: *const T) Vec<T, 4> {
     return Vec::<T, 4> { e: [ptr[0], ptr[1], ptr[2], ptr[3]] };
 }

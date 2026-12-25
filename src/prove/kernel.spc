@@ -1,37 +1,8 @@
-// The certificate checker of the contract prover: the solvers (`solver.spc`, `sat.spc`) are not
-// trusted, so a refutation counts only when this checker accepts the proofs the solvers wrote for it.
-// It shares no code with them but the meaning of terms (`terms.spc`: `bounds`, `lin_form`; `blast.spc`:
-// the clauses; `state_lit` here: the rows of a literal), and does its own arithmetic, every step checked
-// for overflow. A solver defect can make a proof fail here, never make a false one pass.
-//
-// A refutation of hypotheses and a negated goal (`begin`) is:
-//
-// - lemmas: each one a set of theory literals (`blast::tlit`) that cannot all hold, by a proof of the
-//   theories below (`lemma`) or by an LRAT proof over their bits (`blast`, `blast_lemma`); its negation
-//   is a clause;
-// - an LRAT proof that the skeleton of the formulas and the lemmas' clauses (`seal`) have no model
-//   (`covered`): the case split covers every case.
-//
-// An LRAT proof adds clauses one at a time; each one names its hints, clauses that become unit in turn,
-// then empty, under the negation of the new clause (reverse unit propagation, `Lrat::check`). It ends
-// with the empty clause.
-//
-// A branch states integer rows (`sum(c * atom) + k <= 0`), equalities and disequalities of terms,
-// and boolean literals. A proof is:
-//
-// - a log of equalities (`Fact`), each from earlier ones: stated by the branch, transitive, congruent
-//   (one operation over equal operands), or implied by the rows (two trees, one per direction);
-// - trees of branch and bound: a split node divides an atom's values at `v` (`atom <= v` on the left,
-//   `atom >= v + 1` on the right); a leaf holds nonnegative integer multipliers of rows whose sum has
-//   no atom and a constant above 0 (a Farkas combination: no integer point satisfies the rows);
-// - its end: a tree over the branch's rows, or an equality the branch states false (a disequality,
-//   a positive and a negative literal, two different constants).
-//
-// Each row a leaf names is rebuilt here and divided by the gcd of its coefficients with its constant
-// rounded up, which keeps every integer solution. A product of two terms is an atom of the rows, but a
-// leaf below splits that fix one operand at a value `c` may use the product as `c` times the other. A cut is such a row of its own: a nonnegative
-// combination of rows, divided by the gcd (a Chvatal-Gomory cut); it holds at every integer point of
-// the branch, so any leaf may use it.
+// Trusted certificate checker (TCB) for the contract prover.
+// Solvers (`solver.spc`, `sat.spc`) are untrusted: every refutation must pass checked Farkas/cut/congruence
+// theory proofs (`check`) and LRAT RUP proofs (`Lrat`) over `terms.spc` and `blast.spc` clauses.
+// All certificate arithmetic is overflow-checked (`ck`); a solver bug can cause rejection, never false acceptance.
+
 import prove::terms as *;
 import prove::blast as *;
 import std::simd;
@@ -39,26 +10,21 @@ import atomic;
 import stdio;
 import stdlib;
 
-// The rows a leaf may name (`RowRef.kind`).
-pub(package) const RW_IN: u8 = 0; // `i`: the branch's row
-pub(package) const RW_LO: u8 = 1; // `i`: an atom, `lo - atom <= 0` for its lower bound
-pub(package) const RW_HI: u8 = 2; // `i`: an atom, `atom - hi <= 0`
-pub(package) const RW_SPLIT_LO: u8 = 3; // `i`: a split node above the leaf, its left side `atom - v <= 0`
-pub(package) const RW_SPLIT_HI: u8 = 4; // its right side `v + 1 - atom <= 0`
-pub(package) const RW_EQ_LE: u8 = 5; // `i`: a fact `a == b` of the tree's prefix, `a - b <= 0`
-pub(package) const RW_EQ_GE: u8 = 6; // `b - a <= 0`
-pub(package) const RW_HYP: u8 = 7; // the tree's hypothesis `a < b`: `a - b + 1 <= 0`
-pub(package) const RW_CUT: u8 = 8; // `i`: a cut of `Proof.cuts`
-// `i`: `p << 1 | o`, product `p == x * y` whose operand `y` (`b` when `o` is 1, `a` when 0) the bounds
-// and the splits above the leaf fix at `c`: `p - c * x <= 0` (LE) and `c * x - p <= 0` (GE).
+/// Proof row reference kinds (`RowRef.kind`): branch rows, type bounds, active split sides,
+/// earlier equality facts, tree hypotheses, prior cuts, fixed-factor products (`p << 1 | side`), and `RW_PROD`.
+pub(package) const RW_IN: u8 = 0;
+pub(package) const RW_LO: u8 = 1;
+pub(package) const RW_HI: u8 = 2;
+pub(package) const RW_SPLIT_LO: u8 = 3;
+pub(package) const RW_SPLIT_HI: u8 = 4;
+pub(package) const RW_EQ_LE: u8 = 5;
+pub(package) const RW_EQ_GE: u8 = 6;
+pub(package) const RW_HYP: u8 = 7;
+pub(package) const RW_CUT: u8 = 8;
 pub(package) const RW_FIX_LE: u8 = 9;
 pub(package) const RW_FIX_GE: u8 = 10;
-// `i`: product `Proof.prods[i]` of two rows `L1 <= 0` and `L2 <= 0` (`prod_base`): `-(L1 * L2) <= 0`,
-// each product of two atoms a product atom of its pool (`product_row`).
 pub(package) const RW_PROD: u8 = 11;
 
-// A product row (`RW_PROD`): its two rows, and the product atoms [ms, ms + mn) of `Proof.monos` its
-// terms of degree 2 name.
 pub(package) struct Prod {
     pub(package) a: RowRef,
     pub(package) b: RowRef,
@@ -76,7 +42,6 @@ pub(package) struct Mult {
     pub(package) r: RowRef,
 }
 
-// A node of a tree: a split, or a leaf whose multipliers are [ms, ms + mn) of `Proof.mults`.
 pub(package) const N_LEAF: u8 = 0;
 pub(package) const N_SPLIT: u8 = 1;
 
@@ -90,8 +55,6 @@ pub(package) struct TreeNode {
     pub(package) kind: u8,
 }
 
-// A refutation of the rows: its root node, its hypothesis `ha < hb` (NONE: none), and the facts
-// [0, upto) whose equalities it may use as rows.
 pub(package) struct Tree {
     pub(package) root: u32,
     pub(package) ha: u32,
@@ -99,28 +62,20 @@ pub(package) struct Tree {
     pub(package) upto: u32,
 }
 
-// A cut: the multipliers [ms, ms + mn) of `Proof.mults` over rows that are not a tree's own (no split,
-// no hypothesis; facts [0, upto); earlier cuts).
 pub(package) struct Cut {
     pub(package) ms: u32,
     pub(package) mn: u32,
     pub(package) upto: u32,
 }
 
-// How a fact `a == b` follows (`Fact.kind`).
-pub(package) const F_IN: u8 = 0; // `p`: the branch's equality
-pub(package) const F_TRANS: u8 = 1; // facts `p` and `q`, which share a term
-pub(package) const F_CONG: u8 = 2; // one operation of `a` and `b`; per operand j, `cargs[p + j]` is NONE
-// (the same term) or a fact; `q` operands
-pub(package) const F_ARITH: u8 = 3; // trees `p` (hypothesis `a < b`) and `q` (`b < a`)
-pub(package) const F_LIT: u8 = 4; // `p`: the branch's literal `a` (or its negation), `b` the constant of its polarity
-// `a` is member `k` of `t` (`T_SEL`) and fact `p` (NONE: the same term) joins `t` with the aggregate or
-// update `q`, whose member `k` is `b` (`sel_fold`); or `t` is downcast `down(y, v)` and `p` joins `y` with
-// `q`, a literal of variant `v`.
+/// Equality proof rule tags (`Fact.kind`): branch input, transitivity, congruence, linear arithmetic
+/// (two hypothesis trees), literal polarity, aggregate/update select folding, and sequence-view folding.
+pub(package) const F_IN: u8 = 0;
+pub(package) const F_TRANS: u8 = 1;
+pub(package) const F_CONG: u8 = 2;
+pub(package) const F_ARITH: u8 = 3;
+pub(package) const F_LIT: u8 = 4;
 pub(package) const F_SEL: u8 = 5;
-// `a` is element `i` of sequence `t` (a sequence read: `seq_term`), and fact `p` (NONE: the same term) joins
-// `t` with the view `q` of array `x`; `b` is member `i` of `x` (`seq_fold`), the one term the prover makes
-// for that element.
 pub(package) const F_SEQ: u8 = 6;
 
 pub(package) struct Fact {
@@ -131,11 +86,11 @@ pub(package) struct Fact {
     pub(package) kind: u8,
 }
 
-// How the branch ends (`Proof.end`).
-pub(package) const X_LA: u8 = 0; // `p`: a tree without a hypothesis over all the facts
-pub(package) const X_NEQ: u8 = 1; // fact `p` is the branch's disequality `q`
-pub(package) const X_LITS: u8 = 2; // fact `p` joins a positive and a negative literal of the branch
-pub(package) const X_CONST: u8 = 3; // fact `p` joins two different constants
+/// Branch contradiction kinds (`Proof.end`): pure linear-arithmetic tree, disequality, conflicting literals, or distinct constants.
+pub(package) const X_LA: u8 = 0;
+pub(package) const X_NEQ: u8 = 1;
+pub(package) const X_LITS: u8 = 2;
+pub(package) const X_CONST: u8 = 3;
 
 pub(package) struct Proof {
     pub(package) facts: Vector<Fact>,
@@ -199,9 +154,6 @@ extend Proof {
     }
 }
 
-// What a branch states: its rows (terms in `pool`), its equalities and disequalities (`a << 32 | b`),
-// and its literals (`term << 1 | polarity`); per theory literal, the counts of rows, equalities,
-// disequalities and literals after it (`ends`).
 pub(package) struct Stated {
     pub(package) rows: Vector<Row>,
     pub(package) pool: Vector<LinTerm>,
@@ -286,13 +238,11 @@ const fn mark_atom_flags(tm: &Terms, st: &mut Stated, atom: u32) {
     }
 }
 
-// The row `a - b + off <= 0` into `st`. False when the form does not fit.
 fn add_le(tm: &Terms, st: &mut Stated, a: u32, b: u32, off: i64, lin: &mut Vector<LinTerm>, stack: &mut Vector<LinTerm>) bool {
     let xa = tm.ref_at(a);
     let xb = tm.ref_at(b);
     let opa = xa.op;
     let opb = xb.op;
-    // Fast path for non-linear atoms and integer constants (no `lin_form`, no `merge_terms`).
     let lin_a = (ST_LIN_OP_MASK >> (opa & 63) as u64 & 1u64) != 0;
     let lin_b = (ST_LIN_OP_MASK >> (opb & 63) as u64 & 1u64) != 0;
     if !lin_a && !lin_b {
@@ -387,7 +337,6 @@ fn add_le(tm: &Terms, st: &mut Stated, a: u32, b: u32, off: i64, lin: &mut Vecto
     return true;
 }
 
-// Emit both `a - b <= 0` and `b - a <= 0` for integer equality `a == b` by negating the first row directly.
 fn add_eq_rows(tm: &Terms, st: &mut Stated, a: u32, b: u32, lin: &mut Vector<LinTerm>, stack: &mut Vector<LinTerm>) bool {
     if !add_le(tm, st, a, b, 0, lin, stack) {
         return false;
@@ -418,22 +367,18 @@ fn add_eq_rows(tm: &Terms, st: &mut Stated, a: u32, b: u32, lin: &mut Vector<Lin
     return true;
 }
 
-// What theory literal `l` (`blast::tlit`) states, into `st`: an order of integers is a row, an
-// equality of integers two rows and an equality, its orders (SEL_LT, SEL_GT) a row each; an equality
-// of other values an equality or a disequality; every other atom a literal. False when a row does not
-// fit. `lin` and `stack` are scratch.
+/// Translates one theory literal `l` into branch rows, equalities, disequalities, and boolean literals.
+/// Shared TCB definition ensuring the rows solvers operate on match the literals the kernel checks.
 pub(package) fn state_lit(tm: &Terms, st: &mut Stated, l: u64, lin: &mut Vector<LinTerm>, stack: &mut Vector<LinTerm>) bool {
     let t = (l >> 3) as u32;
     let sel = l >> 1 & 3;
     let pos = (l & 1) != 0;
     let x = tm.at(t);
-    // Only a comparison's operands are terms (an unknown's `a` is its number).
     let ints = (x.op == T_LT || x.op == T_LE || x.op == T_EQ || x.op == T_NE) && tm.is_int(x.a) && tm.is_int(x.b);
     if sel != SEL_ATOM {
         if !(x.op == T_EQ || x.op == T_NE) || !ints || sel > SEL_GT {
             return false;
         }
-        // `a < b` (SEL_LT) or `b < a`, or (negative) `b <= a` or `a <= b`.
         let (p, q) = pick(sel == SEL_LT, (x.a, x.b), (x.b, x.a));
         return if pos {
             add_le(tm, st, p, q, 1, lin, stack)
@@ -442,7 +387,6 @@ pub(package) fn state_lit(tm: &Terms, st: &mut Stated, l: u64, lin: &mut Vector<
         };
     }
     if (x.op == T_LT || x.op == T_LE) && ints {
-        // pos: a - b + (1 or 0) <= 0; else b - a + (0 or 1) <= 0
         return if pos {
             add_le(tm, st, x.a, x.b, pick(x.op == T_LT, 1i64, 0), lin, stack)
         } else {
@@ -469,8 +413,8 @@ pub(package) fn state_lit(tm: &Terms, st: &mut Stated, l: u64, lin: &mut Vector<
     return true;
 }
 
-// What theory literals state, built by the kernel only (`Kernel::state`): the solvers read it (`get`)
-// and hand it back with their proof (`Kernel::lemma`), so the rows the kernel checks are the literals'.
+/// Kernel-constructed branch state (`Kernel::state`): solvers inspect it read-only and pass it back to
+/// `Kernel::lemma` so checked rows are guaranteed to come from the stated theory literals.
 pub(package) struct Built {
     st: Stated,
 }
@@ -491,8 +435,6 @@ extend Built {
 
 const HINT_SAT: u32 = NONE - 1;
 
-// Scan hint clause `cl` under 3-state `vp` (0 unset, 1 true, 2 false):
-// returns HINT_SAT if satisfied or >= 2 unset literals, NONE if all false (conflict), else the sole unset lit.
 @always_inline
 const fn scan_hint(cl: []u32, vp: []u8) u32 {
     let nl = vp.len();
@@ -565,15 +507,16 @@ const fn scan_hint(cl: []u32, vp: []u8) u32 {
     return pick(nfree > 1, HINT_SAT, free);
 }
 
-// The LRAT checker's clauses (batch: spans into `proof`; online: unified spans over `cnf` and
-// `cl_lits`, storing only derived clause literals and zero hints) and grow-only 3-state assignment.
+/// Hybrid batch/online LRAT RUP verifier and backward UNSAT-core extractor.
+/// `val` is a 3-state assignment (`0` unset, `1` true, `2` false) restored to all-zero between steps;
+/// online mode records only derived clause literals (no hints) to bound memory on large proofs.
 pub(package) struct Lrat {
-    spans: Vector<u64>, // batch: ls << 32 | (ls + n); online: bit63=0 -> orig idx, bit63=1 -> derived (start<<31|len)
+    spans: Vector<u64>,
     cl_lits: Vector<u32>,
-    val: Vector<u8>, // 0 unset, 1 true, 2 false (always all-0 between steps)
+    val: Vector<u8>,
     touched: Vector<u32>,
     touched_len: usize,
-    step_hints: Vector<u64>, // batch: hs << 32 | used_nh per derived step (for backward core extraction)
+    step_hints: Vector<u64>,
     step_used: Vector<u16>,
     orig_used: Vector<u16>,
     core_stamp: u16,
@@ -643,12 +586,10 @@ extend Lrat {
         return false;
     }
 
-    // Whether any buffer dirtied enough physical pages to warrant tail decommit on pool return.
     pub(package) const fn needs_shrink(self: &Self) bool {
         return self.cl_lits.len() > 131072 || self.spans.len() > 65536 || self.val.len() > 131072 || self.step_hints.len() > 65536;
     }
 
-    // Tighter threshold for light-tier pool slots so wide light pools stay low-RSS between blasts.
     pub(package) const fn needs_shrink_light(self: &Self) bool {
         return self.cl_lits.len() > 65536 || self.spans.len() > 32768 || self.val.len() > 65536 || self.step_hints.len() > 32768;
     }
@@ -673,7 +614,6 @@ extend Lrat {
         self.step_holds = false;
     }
 
-    // Bind `cnf` lazily for hybrid LRAT verification: allocates nothing until a proof spills or refutes.
     pub(package) const fn begin(self: &mut Self, cnf: &Cnf) {
         self.cnf = cnf;
         self.orig_n = cnf.ends_len as u32;
@@ -683,7 +623,6 @@ extend Lrat {
         self.step_holds = false;
     }
 
-    // Begin verifying derived clause `id` with literals `lits[0..nlits]` in online mode: negates them into `val`.
     pub(package) fn step_begin(self: &mut Self, id: u32, lits: []u32) bool {
         let nlits = lits.len();
         if unlikely(!self.ok || self.cnf == null || id != self.orig_n + self.spans.len() as u32 + 1) {
@@ -733,7 +672,6 @@ extend Lrat {
         return true;
     }
 
-    // Apply one LRAT hint `h` to the active online step `id`.
     @always_inline
     pub(package) fn step_hint(self: &mut Self, h: u32, id: u32) {
         if !self.ok || self.step_holds {
@@ -802,7 +740,6 @@ extend Lrat {
         }
     }
 
-    // Finish the active online step: restore `val`, verify RUP, and record derived clause literals (zero hints).
     pub(package) fn step_end(self: &mut Self, lits: []u32) bool {
         let nlits = lits.len();
         self.undo();
@@ -828,7 +765,6 @@ extend Lrat {
         return true;
     }
 
-    // Initialize online mode on proof spill and replay the buffered prefix `buf`.
     pub(package) fn replay_buf(self: &mut Self, buf: []u32) bool {
         let len = buf.len();
         if unlikely(self.cnf == null) {
@@ -886,7 +822,6 @@ extend Lrat {
         return self.ok;
     }
 
-    // Fast verification for a complete non-spilled buffered proof (zero `cl_lits` copy).
     pub(package) fn check_buf(self: &mut Self, buf: []u32) bool {
         if unlikely(self.cnf == null) {
             self.ok = false;
@@ -899,14 +834,10 @@ extend Lrat {
         return ok;
     }
 
-    // Whether hybrid verification succeeded and derived the empty clause.
     pub(package) const fn proved(self: &Self) bool {
         return self.ok && self.derived_empty;
     }
 
-    // Whether `proof` (steps `id, n, n literals, m, m hints`) derives the empty clause from `cnf`. The
-    // clauses of `cnf` have ids 1 to its count; each step adds the next id. A step holds when its hints,
-    // each an earlier clause, become unit in turn and then empty under the negation of its literals.
     pub(package) fn check(self: &mut Self, cnf: &Cnf, proof: &Vector<u32>) bool {
         return self.check_raw(cnf, proof.as_slice());
     }
@@ -964,7 +895,6 @@ extend Lrat {
                         ok_step = false;
                         break;
                     }
-                    // A literal and its negation: the clause holds by itself.
                     if vp[li] == 1 {
                         holds = true;
                     }
@@ -1059,7 +989,6 @@ extend Lrat {
                 return false;
             }
             if n == 0 {
-                // Backward reachability from the empty clause over verified LRAT hints -> exact UNSAT core.
                 let nsteps = self.spans.len();
                 let now = self.bump_core_stamp(m as usize, nsteps);
                 let oup = self.orig_used.as_mut_slice();
@@ -1103,9 +1032,8 @@ extend Lrat {
         return false;
     }
 
-    // Verify an incremental LRAT proof containing interleaved original-clause markers
-    // `(id, LRAT_ORIG_TAG, cnf_idx)` and derived RUP steps against `cnf`.
-    // Succeeds when either the empty clause `[]` or the unit clause `[assump ^ 1]` is derived.
+    /// Verifies an incremental LRAT proof containing `(id, LRAT_ORIG_TAG, cnf_idx)` markers and RUP steps;
+    /// succeeds only when `[]` or `[assump ^ 1]` is derived from `cnf`.
     pub(package) fn check_inc(self: &mut Self, cnf: &Cnf, assump: u32, pf: []u32) bool {
         let pf_len = pf.len();
         self.spans.clear_copy();
@@ -1281,36 +1209,32 @@ extend Lrat {
     }
 }
 
-// Marker word in incremental LRAT proofs indicating `(id, LRAT_ORIG_TAG, cnf_idx)`.
+/// Marker word in incremental LRAT proofs introducing `(id, LRAT_ORIG_TAG, cnf_idx)`.
 pub(package) const LRAT_ORIG_TAG: u32 = 0xFFFFFFFFu32;
 
-// The checker's scratch.
+/// TCB verification state holding accepted lemmas (indexed by greatest literal with 128-bit bloom masks),
+/// the frozen skeleton CNF (`seal`/`seal_inc`), bit-blast CNF, and LRAT/simplex proof scratch.
 pub(package) struct Kernel {
     acc: Vector<LinTerm>,
     row: Vector<LinTerm>,
     stack: Vector<LinTerm>,
     ops_a: Vector<u32>,
     ops_b: Vector<u32>,
-    path: Vector<u64>, // the split sides above a node: node << 1 | right
+    path: Vector<u64>,
     todo: Vector<Visit>,
-    // The cuts built so far, in order: [0, ncut) of `Proof.cuts`, each one's row or its failure.
     ncut: u32,
     cut_ok: Vector<bool>,
     cut_rows: Vector<Row>,
     cut_pool: Vector<LinTerm>,
     cacc: Vector<LinTerm>,
-    // The lemmas accepted (`lems`, each one's literals sorted, indexed by `lwatch`), the skeleton
-    // with their clauses (`seal`), the bits of the last literals blasted (`blits`), the LRAT scratch.
     lems: Vector<u64>,
     lwatch: Vector<LemmaWatch>,
     have: Vector<u64>,
-    sub_slot: Vector<u32>, // packed `(stamp << 8) | bits`
+    sub_slot: Vector<u32>,
     sub_now: u32,
-    // The lemmas by their greatest literal (`subsumed`, intrusive list in `lwatch`); the first lemma
-    // of the current refutation, and the earlier ones it used (`seal`).
-    lwatch_h: Vector<u64>, // packed `(stamp << 32) | val`
+    lwatch_h: Vector<u64>,
     lwatch_h_now: u32,
-    lwatch_head: HashU64U32, // overflow only for literals `k0 >= LWATCH_FAST_CAP`
+    lwatch_head: HashU64U32,
     lwatch_has_ovf: bool,
     sub_heads: Vector<u32>,
     lwatch_bm0: u64,
@@ -1322,8 +1246,6 @@ pub(package) struct Kernel {
     lused: Vector<u32>,
     lused_stamp: Vector<u16>,
     lused_now: u16,
-    // What the skeleton holds of the current refutation (`seal`): its formulas, the lemmas before
-    // `sk_lems`, and the earlier refutations' lemmas `lused` names before `sk_used`.
     pub(package) last_blast_exact: bool,
     pub(package) last_blast_fixed: Vector<u64>,
     sk_on: bool,
@@ -1333,25 +1255,19 @@ pub(package) struct Kernel {
     sk_goal_acts: HashU32U32,
     sk_lems: u32,
     sk_used: u32,
-    // The formulas the first call of the refutation encoded: a later call with others is refused.
     sk_hyps: Vector<u32>,
     sk_goal: u32,
     sk: Blaster,
     pub(package) bl: Blaster,
     blits: Vector<u64>,
     pub(package) lr: Lrat,
-    // The stated entries the last `check` read (`U_ROW`, `U_EQ`, `U_NEQ`, `U_LIT` << 32 | index): the
-    // literals that made them are the lemma (`core`).
     used: Vector<u64>,
-    // Reusable scratch for `state`/`lemma`, `core`, and `seal`.
     st_scratch: Built,
     st_tm_len: usize,
     core_mark: Vector<bool>,
     seal_c: Vector<u64>,
 }
 
-// Packed 32-byte lemma watch header: intrusive next, `[start, end)` span in `lems`, and a 128-bit
-// `u64x2` bloom mask fetched in one cache line during `Kernel::subsumed`.
 @derive(Copy)
 struct LemmaWatch {
     next: u32,
@@ -1361,8 +1277,6 @@ struct LemmaWatch {
     mask: u64x2,
 }
 
-// A node of a tree to check: the length of the path above its parent, and its parent's side
-// (NO_MARK for the root).
 struct Visit {
     node: u32,
     depth: u32,
@@ -1371,19 +1285,14 @@ struct Visit {
 
 const NO_MARK: u64 = 0xFFFFFFFFFFFFFFFFu64;
 
-// The lemmas kept across refutations until the terms are cleared (`Kernel::forget`), and their literals.
 const LEMMAS_KEPT: usize = 4096;
 const LEMMA_LITS_KEPT: usize = 131072;
 
-// The kinds of stated entries a check reads (`Kernel.used`).
 const U_ROW: u64 = 0;
 const U_EQ: u64 = 1;
 const U_NEQ: u64 = 2;
 const U_LIT: u64 = 3;
 
-// Walk past `T_UPD` entries at constant keys different from `k`. Returns `(hit, base)`: `(v, NONE)` on
-// a matching `T_UPD` key or in-bounds `T_AGG` element, `(NONE, base)` on reaching a non-`T_UPD`,
-// non-`T_AGG` term, or `(NONE, NONE)` when blocked on a non-constant key or step bound.
 const fn sel_walk(tm: &Terms, u0: u32, k: u32) (u32, u32) {
     let kx = tm.ref_at(k);
     let mut u = u0;
@@ -1413,16 +1322,13 @@ const fn sel_walk(tm: &Terms, u0: u32, k: u32) (u32, u32) {
     return NONE, NONE;
 }
 
-// Member `k` of aggregate or update `u`: an aggregate's member at a constant index, an update's value at
-// its own key, past the updates at other constant keys; NONE for another term.
+/// Soundness rule for `F_SEL`: resolves member `k` through `T_AGG` and constant-key `T_UPD` chains;
+/// returns `NONE` on non-constant keys or step-limit overflow.
 pub(package) const fn sel_fold(tm: &Terms, u0: u32, k: u32) u32 {
     let (v, _) = sel_walk(tm, u0, k);
     return v;
 }
 
-// `sel_fold` for member read `s` (`sel(t, k)`, `k` a constant) of update `u0`: past the updates at other
-// constant keys to an operand neither an aggregate nor an update, that operand's member `k` where the
-// table holds it (`Terms::find_sel`), else NONE.
 pub(package) const fn sel_fold_read(tm: &Terms, u0: u32, s: u32) u32 {
     let x = tm.ref_at(s);
     let (v, base) = sel_walk(tm, u0, x.b);
@@ -1432,13 +1338,10 @@ pub(package) const fn sel_fold_read(tm: &Terms, u0: u32, s: u32) u32 {
     return tm.find_sel(base, x.b, x.w, x.sg);
 }
 
-// The sequence functions a solver round folds or asks the prover for (`Prover::sqk`, `Solver::want`): a
-// length, an element read and an array's view.
 pub(package) const SEQ_LEN: u64 = 2;
 pub(package) const SEQ_AT: u64 = 3;
 pub(package) const SEQ_VIEWA: u64 = 10;
 
-// Whether term `t` applies sequence function `op` (`Prover::sq_of`).
 @inline
 pub(package) const fn seq_term(tm: &Terms, t: u32, op: u64) bool {
     let x = tm.ref_at(t);
@@ -1449,9 +1352,7 @@ pub(package) const fn seq_term(tm: &Terms, t: u32, op: u64) bool {
     return xk.is_seq_tag() && xk.limb(0) == op;
 }
 
-// Whether `b` is the member that element read `a` (`SEQ_AT` of index `i`) names in view `v` of array `x`
-// (`SEQ_VIEWA`): `sel(x, k)` with `k` the index itself or a constant of its value, or for an aggregate or
-// an update `x` its member at `i` (`sel_fold`).
+/// Soundness rule for `F_SEQ`: verifies that `b` is the exact element read of `a` (`SEQ_AT`) on array view `v` (`SEQ_VIEWA`).
 pub(package) const fn seq_fold(tm: &Terms, a: u32, v: u32, b: u32) bool {
     if !seq_term(tm, v, SEQ_VIEWA) {
         return false;
@@ -1524,7 +1425,6 @@ extend Kernel {
         };
     }
 
-    // Start a refutation. The lemmas of the earlier ones stay (`subsumed`), but past LEMMAS_KEPT.
     pub(package) const fn begin(self: &mut Self) {
         if self.lwatch.len() > LEMMAS_KEPT || self.lems.len() > LEMMA_LITS_KEPT {
             self.forget();
@@ -1541,7 +1441,6 @@ extend Kernel {
         self.sk_used = 0;
     }
 
-    // Invalidate any active incremental skeleton session.
     pub(package) const fn reset_inc(self: &mut Self) {
         self.sk_inc_on = false;
         self.sk_assump = NONE;
@@ -1551,12 +1450,10 @@ extend Kernel {
         }
     }
 
-    // The lemmas accepted so far.
     pub(package) const fn lemma_count(self: &Self) usize {
         return self.lwatch.len();
     }
 
-    // The literals of the last lemma accepted, into `out`.
     pub(package) fn last_lemma(self: &Self, out: &mut Vector<u64>) {
         out.clear_copy();
         let lw = self.lwatch[self.lwatch.len() - 1];
@@ -1565,7 +1462,6 @@ extend Kernel {
         }
     }
 
-    /// Drop every lemma: their terms are gone (or the lemma table hit its cap mid-body).
     pub(package) const fn forget(self: &mut Self) {
         self.sk_on = false;
         self.reset_inc();
@@ -1601,7 +1497,6 @@ extend Kernel {
         self.st_tm_len = 0;
     }
 
-    /// Drop every lemma and release genuinely oversized buffers between bodies.
     pub(package) fn shrink(self: &mut Self) {
         const KEEP: usize = 65536;
         const VA_CAP: usize = 8 * 1024 * 1024;
@@ -1643,8 +1538,6 @@ extend Kernel {
         vec_decommit_keep(&mut self.stack, KEEP, VA_CAP);
     }
 
-    // The literals of `b` that made an entry the last `check` read, into `self.have`: the proof
-    // refutes them alone. All of them when it read none.
     fn core_into_have(self: &mut Self, b: &Built) {
         let n = [b.st.rows.len(), b.st.eqs.len(), b.st.neqs.len(), b.st.lits.len()];
         let total = n[0] + n[1] + n[2] + n[3];
@@ -1740,8 +1633,8 @@ extend Kernel {
         self.lwatch.push(LemmaWatch { next: prev, start: start, end: end, _pad: 0, mask: u64x2::from_array([m0, m1]) });
     }
 
-    /// Whether literals `lits` hold every literal of a lemma: they cannot all hold. Every lemma of an
-    /// earlier refutation they hold joins this one's (`seal`), at once.
+    /// Checks whether `lits` contains every literal of a previously accepted lemma (bloom-filtered watch lists)
+    /// and promotes any matched prior-refutation lemmas into the current refutation for `seal`.
     pub(package) fn subsumed(self: &mut Self, lits: &Vector<u64>) bool {
         let nlem = self.lwatch.len();
         let n = lits.len();
@@ -1979,8 +1872,6 @@ extend Kernel {
         return found;
     }
 
-    // What the theory literals `lits` state (`state_lit`), None when a row does not fit.
-    // Reuses the longest matching literal prefix of `st_scratch` for the same `Terms` generation.
     pub(package) fn state(self: &mut Self, tm: &Terms, lits: &Vector<u64>) Option<Built> {
         let mut b = replace(&mut self.st_scratch, Built::new());
         let n = lits.len();
@@ -2063,12 +1954,10 @@ extend Kernel {
         return Some(b);
     }
 
-    // Return an unaccepted `Built`'s buffers to the scratch slot for reuse.
     pub(package) const fn recycle(self: &mut Self, b: Built) {
         self.st_scratch = b;
     }
 
-    // Whether `pf` refutes what `b` states; then its literals are a lemma.
     pub(package) fn lemma(self: &mut Self, tm: &Terms, b: Built, pf: &Proof) bool {
         let ok = self.check(tm, &b.st, pf);
         if ok {
@@ -2079,10 +1968,8 @@ extend Kernel {
         return ok;
     }
 
-    // The skeleton of `hyps` and the negation of `goal`, and the negation of each lemma, as clauses
-    // (`skeleton`) for `covered`. The refutation's first call encodes the formulas; each call adds the
-    // lemmas found and used since the one before, and must name the same formulas. False past a bound
-    // and for other formulas.
+    /// Encodes the refutation skeleton (`hyps` and `!goal`) on the first call and appends newly accepted/used
+    /// lemmas on subsequent calls; rejects any call whose `(hyps, goal)` differs from the frozen first call.
     pub(package) fn seal(self: &mut Self, tm: &Terms, hyps: &Vector<u32>, goal: u32) bool {
         if self.sk_on && (goal != self.sk_goal || hyps.as_slice() != self.sk_hyps.as_slice()) {
             return false;
@@ -2134,9 +2021,8 @@ extend Kernel {
         return true;
     }
 
-    // Incremental assumption-guarded skeleton encoder: appends only delta hypotheses when `hyps`
-    // monotonically extends `self.sk_hyps`, reuses cached goal activation literals `goal -> act_g`,
-    // and appends only newly derived/used theory lemmas.
+    /// Incremental assumption-guarded skeleton encoder: appends only delta hypotheses when `hyps`
+    /// monotonically extends `sk_hyps`, reuses cached goal activation literals, and appends new lemmas.
     pub(package) fn seal_inc(self: &mut Self, tm: &Terms, hyps: &Vector<u32>, goal: u32) bool {
         self.sk_on = false;
         let old_nh = self.sk_hyps.len();
@@ -2194,7 +2080,6 @@ extend Kernel {
         return true;
     }
 
-    // Whether incremental LRAT proof `pf` refutes `self.sk.cnf` under `self.sk_assump`.
     pub(package) fn covered_inc(self: &mut Self, pf: []u32) bool {
         if !self.sk_inc_on || self.sk_assump == NONE {
             return false;
@@ -2214,18 +2099,14 @@ extend Kernel {
         return self.bl.assert_tlits(tm, lits);
     }
 
-    // The bits of the theory literals `lits`, as clauses (`bits`), for a SAT refutation.
     pub(package) fn blast(self: &mut Self, tm: &Terms, lits: &Vector<u64>) bool {
         return self.blast_with(tm, lits, false);
     }
 
-    // Like `blast`, enabling in-place CEGAR abstraction for heavy nonlinear ops (`div`/`rem`).
     pub(package) fn blast_cegar(self: &mut Self, tm: &Terms, lits: &Vector<u64>) bool {
         return self.blast_with(tm, lits, true);
     }
 
-    // Encode all hypotheses `hyps` and negated `goal` into one bit-blasted CNF with in-place CEGAR
-    // abstraction for heavy nonlinear ops (`div`/`rem`).
     pub(package) fn blast_all_cegar(self: &mut Self, tm: &Terms, hyps: &Vector<u32>, goal: u32) bool {
         self.bl.reset(true);
         self.bl.abst_on = true;
@@ -2237,29 +2118,23 @@ extend Kernel {
         return self.bl.assert(tm, goal, false);
     }
 
-    // Push a unit assumption literal `lit` onto the `blast_all` CNF (paired with `blast_pop`).
     pub(package) fn blast_push(self: &mut Self, lit: u32) {
         self.bl.cnf.push_unit(lit);
     }
 
-    // Pop the last unit assumption pushed by `blast_push`.
     pub(package) const fn blast_pop(self: &mut Self) {
         self.bl.cnf.pop_unit();
     }
 
-    // Begin online LRAT verification on `bits().cnf`.
     pub(package) const fn blast_begin_lr(self: &mut Self) &mut Lrat {
         self.lr.begin(&self.bl.cnf);
         return &mut self.lr;
     }
 
-    // Whether online LRAT refuted `blast_all`.
     pub(package) const fn blast_covered_lr(self: &Self) bool {
         return self.lr.proved() && self.lr.cnf == (&self.bl.cnf) as *const Cnf;
     }
 
-    // Extract the subset of `self.blits` whose assertion clauses (or leaf-fixing aliases) were used
-    // in the verified LRAT refutation into `self.have`. Falls back to all of `self.blits` if empty.
     fn extract_blast_core(self: &mut Self) {
         self.have.clear_copy();
         self.last_blast_fixed.clear_copy();
@@ -2282,7 +2157,6 @@ extend Kernel {
         }
     }
 
-    // Whether online LRAT refuted `blast`; then its UNSAT-core literals are a lemma.
     pub(package) fn blast_lemma_lr(self: &mut Self) bool {
         if !self.lr.proved() || self.lr.cnf != (&self.bl.cnf) as *const Cnf {
             return false;
@@ -2292,18 +2166,15 @@ extend Kernel {
         return true;
     }
 
-    // Begin online LRAT verification on `skeleton()`.
     pub(package) const fn sk_lr_begin(self: &mut Self) &mut Lrat {
         self.lr.begin(&self.sk.cnf);
         return &mut self.lr;
     }
 
-    // Whether online LRAT refuted `seal`: then the hypotheses imply the goal.
     pub(package) const fn covered_lr(self: &Self) bool {
         return self.lr.proved() && self.lr.cnf == (&self.sk.cnf) as *const Cnf;
     }
 
-    // Whether `proof` refutes the clauses of `blast`; then its UNSAT-core literals are a lemma.
     pub(package) fn blast_lemma(self: &mut Self, proof: &Vector<u32>) bool {
         if !self.lr.check(&self.bl.cnf, proof) {
             return false;
@@ -2313,7 +2184,6 @@ extend Kernel {
         return true;
     }
 
-    // Whether `proof` refutes the clauses of `seal`: then the hypotheses imply the goal.
     pub(package) fn covered(self: &mut Self, proof: &Vector<u32>) bool {
         return self.lr.check(&self.sk.cnf, proof);
     }
@@ -2322,7 +2192,6 @@ extend Kernel {
         return &self.sk.cnf;
     }
 
-    // The encoder of the skeleton (`seal`): its atoms' variables.
     pub(package) const fn skel(self: &Self) &Blaster {
         return &self.sk;
     }
@@ -2335,7 +2204,6 @@ extend Kernel {
         return &mut self.bl;
     }
 
-    // Whether proof `pf` refutes the branch `st`: every fact and every tree it uses is valid.
     pub(package) fn check(self: &mut Self, tm: &Terms, st: &Stated, pf: &Proof) bool {
         let ok = self.check_inner(tm, st, pf);
         if unlikely(ok && dump_enabled()) {
@@ -2398,7 +2266,6 @@ extend Kernel {
         return false;
     }
 
-    // Whether fact `i` follows from the branch and the facts before it.
     fn fact(self: &mut Self, tm: &Terms, st: &Stated, pf: &Proof, i: u32) bool {
         let f = pf.facts[i as usize];
         let n = tm.ts.len() as u32;
@@ -2424,7 +2291,6 @@ extend Kernel {
             }
             let x = pf.facts[f.p as usize];
             let y = pf.facts[f.q as usize];
-            // x joins a with s, y joins s with b.
             let s = if x.a == f.a {
                 x.b
             } else if x.b == f.a {
@@ -2440,7 +2306,6 @@ extend Kernel {
             if !same_op(tm, &x, &y) || pooled(x.op) && x.b != y.b {
                 return false;
             }
-            // Two constants of one value at two types are one value.
             if x.op == T_INT {
                 return f.q == 0;
             }
@@ -2449,12 +2314,9 @@ extend Kernel {
             if self.ops_a.len() == 0 || self.ops_a.len() != self.ops_b.len() || f.q as usize != self.ops_a.len() {
                 return false;
             }
-            // An operation without term operands (a variable, a local's reference) has none to join.
             if f.p as usize + f.q as usize > pf.cargs.len() {
                 return false;
             }
-            // Each operand joins the other's at its place, or for two operands of an operation that
-            // commutes, at the other place.
             let n = self.ops_a.len();
             for swap in 0..2u32 {
                 if swap == 1 && (n != 2 || !commutes(x.op)) {
@@ -2482,7 +2344,6 @@ extend Kernel {
             if x.op != T_SEL || f.q >= n {
                 return false;
             }
-            // Of a downcast `down(y, v)`, the literal of variant `v` joined with `y`.
             let bx = tm.at(x.a);
             let qx = tm.at(f.q);
             let base = if bx.op == T_DOWN && qx.op == T_AGG && *tm.num_ref(&qx) == tm.num(&bx) + Num::one() {
@@ -2523,7 +2384,6 @@ extend Kernel {
         return false;
     }
 
-    // Whether tree `ti` refutes the rows: every leaf's combination is a constant above 0.
     fn tree(self: &mut Self, tm: &Terms, st: &Stated, pf: &Proof, ti: u32) bool {
         let t = pf.trees[ti as usize];
         if t.root as usize >= pf.nodes.len() {
@@ -2544,7 +2404,7 @@ extend Kernel {
             let depth = self.path.len() as u32;
             let nd = pf.nodes[e.node as usize];
             if nd.kind == N_SPLIT {
-                // Children come after their parent, so the walk ends.
+                // Strictly increasing child indices enforce acyclicity and guarantee termination.
                 if nd.left <= e.node || nd.right <= e.node || nd.left as usize >= pf.nodes.len() || nd.right as usize >= pf.nodes.len() || !tm.is_int(
                     nd.atom,
                 ) {
@@ -2561,7 +2421,6 @@ extend Kernel {
         return false;
     }
 
-    // Whether leaf `nd`, below the splits [0, depth) of the path, sums to a constant above 0.
     fn leaf(self: &mut Self, tm: &Terms, st: &Stated, pf: &Proof, t: &Tree, nd: &TreeNode, depth: usize) bool {
         if nd.ms as usize + nd.mn as usize > pf.mults.len() || nd.mn == 0 {
             return false;
@@ -2606,7 +2465,6 @@ extend Kernel {
         return self.acc.len() == 0 && Num::zero() < total;
     }
 
-    // Row `r` into `row` and `k`, as a leaf below the splits [0, depth) of the path sees it.
     fn row_of(self: &mut Self, tm: &Terms, st: &Stated, pf: &Proof, t: &Tree, r: RowRef, depth: usize, k: &mut Num) bool {
         self.row.clear_copy();
         if r.kind == RW_IN {
@@ -2776,8 +2634,6 @@ extend Kernel {
 }
 
 extend Kernel {
-    // The value of integer `y` when its bounds and the splits [0, depth) of the path leave it one;
-    // None else.
     fn fixed(self: &Self, tm: &Terms, pf: &Proof, y: u32, depth: usize) Option<Num> {
         let mut lo = Num::zero();
         let mut hi = Num::zero();
@@ -2822,11 +2678,9 @@ extend Kernel {
         return None;
     }
 
-    // Build the cuts up to `c`, in order; whether cut `c` is valid.
     fn cuts_to(self: &mut Self, tm: &Terms, st: &Stated, pf: &Proof, c: u32) bool {
         for x in self.ncut..c + 1 {
             let cut = pf.cuts[x as usize];
-            // Its own rows see no split and no hypothesis: a tree of no node, over the facts it may use.
             let t = Tree { root: NONE, ha: NONE, hb: NONE, upto: cut.upto };
             let mut ok = cut.mn != 0 && cut.ms as usize + cut.mn as usize <= pf.mults.len();
             self.cacc.clear_copy();
@@ -2835,7 +2689,7 @@ extend Kernel {
                 for j in cut.ms..cut.ms + cut.mn {
                     let m = pf.mults[j as usize];
                     let mut k = Num::zero();
-                    // A cut names only earlier cuts.
+                    // Positive multipliers only; cuts may reference strictly earlier cuts and no tree splits/hypotheses.
                     if !(Num::zero() < m.m) || m.r.kind == RW_CUT && m.r.i >= x || !self.row_of(
                         tm,
                         st,
@@ -2888,15 +2742,12 @@ extend Kernel {
     }
 }
 
-// Whether a row of kind `k` may be a factor of a product row: a branch row, a type's bound, a fact, or a
-// split above the leaf (`row_of` checks it is).
 const fn prod_base(k: u8) bool {
     return k == RW_IN || k == RW_LO || k == RW_HI || k == RW_EQ_LE || k == RW_EQ_GE || k == RW_SPLIT_LO || k == RW_SPLIT_HI;
 }
 
-// The product row of `a + ka <= 0` and `b + kb <= 0`: `-(a + ka) * (b + kb) <= 0` (the product of two
-// values at most 0 is at least 0), into `out` and `k`. Each product of two atoms is a product atom of
-// `monos[ms, ms + mn)` (`x * y` or `y * x`); false when one is not, or a value leaves B bits.
+/// Builds the nonlinear product row `-(a + ka) * (b + kb) <= 0` from two non-positive rows;
+/// every degree-2 atom product must appear in `monos[ms..ms + mn)` and all arithmetic is overflow-checked.
 pub(package) fn product_row(
     tm: &Terms,
     a: &Vector<LinTerm>,
@@ -2957,7 +2808,6 @@ pub(package) fn product_row(
     return sum_up(out);
 }
 
-// Order `v` by atom, add the terms of one atom and drop zeros; false when a value leaves B bits.
 pub(package) fn sum_up(v: &mut Vector<LinTerm>) bool {
     let n = v.len();
     for j in 1..n {
@@ -2992,8 +2842,8 @@ pub(package) fn sum_up(v: &mut Vector<LinTerm>) bool {
     return true;
 }
 
-// Divide row `v + k <= 0` by the gcd of its coefficients, its constant rounded up: an integer point
-// satisfies the row exactly when it satisfies the result. False when a value leaves B bits.
+// Chvatal-Gomory tightening: divides `v + k <= 0` by `gcd(v)` and rounds `k` up via `-floor(-k / g)`,
+// preserving all integer solutions.
 fn tighten(v: &mut Vector<LinTerm>, k: &mut Num) bool {
     if !sum_up(v) {
         return false;
@@ -3011,14 +2861,10 @@ fn tighten(v: &mut Vector<LinTerm>, k: &mut Num) bool {
         let x = v[j];
         v.set(j, LinTerm { c: x.c.div_euclid(&g), atom: x.atom });
     }
-    // ceil(k / g) = -floor(-k / g)
     *k = Num::zero() - (Num::zero() - *k).div_euclid(&g);
     return true;
 }
 
-// ---- External certificate dump (`SC_PROVE_DUMP`) -----------------------------------------------
-
-// 0 = unchecked, 1 = disabled, 2 = enabled.
 static mut G_DUMP_STATE: i32 = 0;
 static mut G_DUMP_LOCK: i32 = 0;
 
@@ -3358,8 +3204,6 @@ fn dump_theory(tm: &Terms, st: &Stated, pf: &Proof) {
     out.push_str(format("END {} {} {}\n", pf.end, pf.p, pf.q).as_str());
     dump_write(&out);
 }
-
-// ---- TCB soundness proofs ----------------------------------------------------------------------
 
 lemma kernel_lit_polarity_involution(l: u32)
     ensures (l ^ 1 ^ 1) == l

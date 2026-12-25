@@ -1,16 +1,8 @@
-// The runtime every program links (`loader::Package::rt_module`): the traps the emitted code calls
-// (`__sc_panic`, `__sc_assert_fail` and the rest `super_rt.h` declares, `emit::rt_h`), the coroutine
-// scheduler's preemption and cancellation hooks, the reflection registry, the allocation tracker that
-// every extern C `malloc`, `calloc`, `realloc` and `free` call reaches (`Mangler::tracked_alloc`), the
-// stack-overflow and illegal-instruction reports, and the test-timeout stack dumps.
-//
-// The module allocates through the C allocator itself, never through the tracker (its `malloc` binding
-// keeps its C name), and no std container: the tracker's tables are pages from the system. Its signal
-// handlers call only async-signal-safe functions, and it prints no preemption safepoints
-// (`loader::runtime_path`). It imports no module and names no prelude item, so that a program emits only
-// the std code it uses (`compute_emit_live`).
-// The atomics of `super_rt.h`, bound by C name: an import of `atomic` would emit that module into every
-// program.
+// Core language runtime linked into every Super-C binary: trap/panic handlers (`__sc_panic`,
+// `__sc_assert_fail`), coroutine preemption/cancellation hooks, reflection registry, slab allocator
+// and allocation/leak tracker, stack-overflow/signal diagnostics, and test-timeout stack dumps.
+// Allocates directly through raw C/OS memory APIs and imports no std modules to keep binaries lean.
+
 extern "C" {
     @import("__sc_atomic_load_i32")
     fn atomic_load_i32(p: *const i32, mo: i32) i32;
@@ -39,7 +31,6 @@ const ACQUIRE: i32 = 1;
 const RELEASE: i32 = 2;
 const ACQ_REL: i32 = 3;
 
-// The C allocator and the process calls, under their C names.
 extern "C" "stdlib.h" {
     @import("malloc")
     fn c_malloc(n: usize) *mut void;
@@ -64,10 +55,8 @@ extern "C" "stdlib.h" {
     fn c_qsort(base: *mut void, n: usize, size: usize, cmp: fn(*const void, *const void) i32);
 }
 
-// glibc keeps `atexit` in its static `libc_nonshared.a`, which only its C toolchain links; the own linker
-// links the shared C library alone. The runtime defines it as that archive does: a handler of this image
-// (`__dso_handle`, which the C toolchain's start files or the own linker define).
 @platform(linux)
+
 extern "C" {
     fn __cxa_atexit(f: fn(), arg: *mut void, dso: *mut void) i32;
     static mut __dso_handle: u8;
@@ -86,7 +75,6 @@ extern "C" "stdio.h" {
     fn c_snprintf(buf: *mut char, n: usize, fmt: *const char, ...) i32;
 }
 
-// The bytes the reports print go straight to file descriptor 2, unbuffered as C's stderr is.
 @platform(!windows)
 extern "C" "unistd.h" {
     @import("write")
@@ -107,9 +95,6 @@ extern "C" "string.h" {
     fn c_strlen(s: *const char) usize;
 }
 
-// ---- output ---------------------------------------------------------------------------------------
-
-// The `n` bytes at `p` on stderr.
 @platform(!windows)
 fn put_bytes(p: *const u8, n: usize) {
     unsafe c_write(2, p, n);
@@ -119,19 +104,16 @@ fn put_bytes(p: *const u8, n: usize) {
     unsafe c_write(2, p, n as u32);
 }
 
-// `s` (NUL-terminated) on stderr.
 fn put(s: *const char) {
     put_bytes(s as *const u8, unsafe c_strlen(s));
 }
 
-// `v` in decimal on stderr.
 fn put_dec(v: u64) {
     let mut b = [0u8; 24];
     let n = dec_text(&mut b, v);
     put_bytes(&b[24 - n], n);
 }
 
-// `v` in lowercase hexadecimal after `0x` on stderr.
 fn put_hex(v: u64) {
     let mut b = [0u8; 18];
     let mut i: usize = 18;
@@ -150,7 +132,6 @@ fn put_hex(v: u64) {
     put_bytes(&b[i], 18 - i);
 }
 
-// The lowercase hexadecimal digit of `d` (below 16).
 const fn hex_digit(d: u8) u8 {
     if d < 10 {
         return b'0' + d;
@@ -158,7 +139,6 @@ const fn hex_digit(d: u8) u8 {
     return b'a' + (d - 10);
 }
 
-// The decimal digits of `v` at the end of `b`; returns how many.
 const fn dec_text(b: &mut [u8; 24], v: u64) usize {
     let mut i: usize = 24;
     let mut x = v;
@@ -173,27 +153,20 @@ const fn dec_text(b: &mut [u8; 24], v: u64) usize {
     return 24 - i;
 }
 
-// End the process after a trap: abort does not flush, and stdout is block-buffered when captured into a
-// pipe or a file, so the output printed before the trap would be lost.
 @noreturn
 fn die() {
     unsafe c_fflush(null);
     unsafe c_abort();
 }
 
-// ---- traps --------------------------------------------------------------------------------------------
-
-// The id of the coroutine running on this thread, 0 on a plain thread: a panic names its task.
 @thread_local
 static mut TASK_ID: u64 = 0;
 
-// Record the id of the coroutine this thread runs (0: none), which a panic names.
 @export("__sc_set_task_id")
 fn set_task_id(id: u64) {
     unsafe TASK_ID = id;
 }
 
-// Per-thread hooks installed by `std::rt::counts` in `-fblock-counts` builds (unused otherwise).
 const fn bc_noop() {}
 static mut BC_HOOKS_ON: i32 = 0;
 static mut BC_ENTER: fn() = bc_noop;
@@ -227,7 +200,6 @@ fn bc_on_thread_exit() {
     }
 }
 
-// `<prefix>[task <id>] ` on stderr, the task part only on a coroutine.
 fn trap_head(prefix: *const char) {
     put(prefix);
     let id = unsafe TASK_ID;
@@ -238,7 +210,6 @@ fn trap_head(prefix: *const char) {
     }
 }
 
-// `super-c: <m>` on stderr, then abort.
 @export("__sc_panic")
 @noreturn
 @cold
@@ -249,7 +220,6 @@ fn trap(m: *const char) {
     die();
 }
 
-// `panic: <the n bytes at p>` on stderr, then abort: `panic` of std's core.
 @export("__sc_panic_str")
 @noreturn
 @cold
@@ -260,7 +230,6 @@ fn trap_str(p: *const u8, n: usize) {
     die();
 }
 
-// `panic: <the n bytes at p><the m bytes at q>` on stderr, then abort: `panic_parts` of std's core.
 @export("__sc_panic_str2")
 @noreturn
 @cold
@@ -272,7 +241,6 @@ fn trap_str2(p: *const u8, n: usize, q: *const u8, m: usize) {
     die();
 }
 
-// A failed `assert`: `head`, the `n` bytes at `m` and `tail` on stderr, then abort.
 @export("__sc_assert_fail")
 @noreturn
 @cold
@@ -286,9 +254,6 @@ fn assert_fail(head: *const char, m: *const u8, n: usize, tail: *const char) {
     die();
 }
 
-// A failed `assert_eq` or `assert_ne` the native backends compile: `head`, the two operands of kind `kind`
-// (`ASSERT_*`: a signed or unsigned integer, an f64 by its bits, a bool, a `str` of `n` bytes at `v`, or
-// none to print) as C prints them, and `tail`; then abort.
 @export("__sc_assert_vals")
 @noreturn
 @cold
@@ -307,7 +272,6 @@ const ASSERT_F64: u32 = 3;
 const ASSERT_BOOL: u32 = 4;
 const ASSERT_STR: u32 = 5;
 
-// One operand line of `assert_vals`.
 fn assert_val(label: *const char, kind: u32, v: u64, n: u64) {
     if kind == 0 || kind > ASSERT_STR {
         return;
@@ -320,10 +284,8 @@ fn assert_val(label: *const char, kind: u32, v: u64, n: u64) {
         put_dec(v);
     } else if kind == ASSERT_F64 {
         let mut b = [0 as char; 64];
-        // The bits as a double, by a copy: a cast pointer would break C's aliasing rules.
         let mut f: f64 = 0.0;
         unsafe c_memcpy(&mut f, &v, 8);
-        // A NaN's sign is the machine's (IEEE 754 leaves it open): every NaN prints as `nan`.
         if f != f {
             put("nan");
         } else {
@@ -346,7 +308,6 @@ fn assert_val(label: *const char, kind: u32, v: u64, n: u64) {
     put("\n");
 }
 
-// An atomic operation given a memory order it cannot take.
 @export("__sc_trap_order")
 @noreturn
 @cold
@@ -354,7 +315,6 @@ fn trap_order() {
     trap("invalid memory order");
 }
 
-// A pointer distance over a zero-sized element type: bytes cannot encode an element count.
 @export("__sc_zst_ptrdiff")
 @noreturn
 @cold
@@ -362,27 +322,19 @@ fn zst_ptrdiff() {
     trap("pointer distance on a zero-sized element type");
 }
 
-// ---- scheduler hooks --------------------------------------------------------------------------------
-// Installed by the scheduler before it starts any worker. A thread the program started itself runs
-// safepoints too, maybe while another thread starts the scheduler: the hooks are read and written with
-// relaxed atomics, as the functions' addresses (0: none yet).
-
 static mut PRE_HOOK: usize = 0;
 static mut CANCEL_HOOK: usize = 0;
 
-// Install the preemption hook every safepoint of a running task calls.
 @export("__sc_set_preempt_hook")
 fn set_preempt_hook(f: fn()) {
     unsafe atomic_store_usize(&mut PRE_HOOK, f as usize, RELAXED);
 }
 
-// Install the cancellation hook a combined safepoint asks: 1 when it accepted a pending cancellation.
 @export("__sc_set_cancel_hook")
 fn set_cancel_hook(f: fn() i32) {
     unsafe atomic_store_usize(&mut CANCEL_HOOK, f as usize, RELAXED);
 }
 
-// The cold half of a safepoint tick: run the preemption hook, and hand back the tick budget.
 @export("__sc_preempt_check")
 fn preempt_check() i32 {
     let f = unsafe atomic_load_usize(&PRE_HOOK, RELAXED);
@@ -395,7 +347,6 @@ fn preempt_check() i32 {
     return 2048;
 }
 
-// The cancellation half of a combined safepoint: 1 when the hook accepted a pending cancellation.
 @export("__sc_cancel_tick")
 fn cancel_tick() i32 {
     let f = unsafe atomic_load_usize(&CANCEL_HOOK, RELAXED);
@@ -407,11 +358,6 @@ fn cancel_tick() i32 {
     };
     return h();
 }
-
-// ---- reflection registry ------------------------------------------------------------------------
-// The registry unit's constructor records its static table of the `@reflect` descriptors before main;
-// the runtime keeps only the table's address. External tools dlopen the binary and read it through
-// `__sc_reflect_types`.
 
 static mut REFL: *const *const void = null;
 static mut REFL_N: usize = 0;
@@ -429,8 +375,6 @@ fn reflect_types(n: *mut usize) *const *const void {
     }
     return unsafe REFL;
 }
-
-// ---- POSIX bindings ------------------------------------------------------------------------------
 
 @platform(macos | ios | linux | android)
 extern "C" "unistd.h" {
@@ -476,7 +420,6 @@ extern "C" "sys/mman.h" {
     @import("MAP_ANONYMOUS")
     const MAP_ANON: i32 = 0x20;
 }
-// <sys/mman.h> defines MAP_ANON on Darwin only for _DARWIN_C_SOURCE, which the build's POSIX level hides.
 @platform(macos | ios)
 const MAP_ANON: i32 = 0x1000;
 
@@ -489,7 +432,6 @@ extern "C" "time.h" {
     fn nanosleep(req: *const timespec, rem: *mut timespec) i32;
 }
 
-// `sa_mask` of `struct sigaction`: an integer on Darwin, a struct of words on glibc.
 @platform(macos | ios)
 type sigset_t = u32;
 
@@ -504,8 +446,6 @@ extern "C" "signal.h" {
     @platform(android)
     @layout(8, 8)
     type sigset_t;
-    // `sa_handler` is the header's macro over the handler union's first member; `sa_sigaction` is the
-    // same storage.
     @platform(macos | ios)
     struct sigaction {
         @import("sa_handler")
@@ -521,7 +461,6 @@ extern "C" "signal.h" {
         pub sa_flags: i32,
         pub sa_restorer: fn(),
     }
-    // Bionic LP64 orders `sa_flags` before the handler union and uses an 8-byte `sigset_t`.
     @platform(android)
     struct sigaction {
         pub sa_flags: i32,
@@ -587,8 +526,6 @@ extern "C" "signal.h" {
     const BUS_OBJERR: i32 = 3;
 }
 
-// A signal handler as `sa_handler` holds it, for either handler form, and its address (SIG_DFL is 0,
-// SIG_IGN 1).
 @platform(macos | ios | linux | android)
 union HandlerBits {
     pub f: fn(i32),
@@ -596,16 +533,11 @@ union HandlerBits {
     pub n: usize,
 }
 
-// The kernel's signal records, read at fixed offsets: `siginfo_t` holds its fault address in a union the
-// headers name only through macros, and a `ucontext_t` is several kilobytes of state of which only the
-// stack pointer is read. `si_code` sits at byte 8 everywhere.
 @platform(macos | ios)
 const SI_ADDR_AT: usize = 24;
 @platform(linux | android)
 const SI_ADDR_AT: usize = 16;
 const SI_CODE_AT: usize = 8;
-// Darwin: `uc_mcontext` points to the machine context, whose thread state follows a 16-byte exception
-// state: `__sp` after x0..x28, fp and lr on arm64, `__rsp` the eighth register on x86_64.
 @platform(macos | ios)
 const UC_MCONTEXT_AT: usize = 48;
 @platform(macos | ios)
@@ -614,9 +546,6 @@ const MC_SP_AT: usize = 264;
 @platform(macos | ios)
 @arch(x86_64)
 const MC_SP_AT: usize = 72;
-// Linux: the machine context sits in the context after uc_flags, uc_link and uc_stack (40 bytes):
-// gregs[REG_RSP] (15) on x86_64; on arm64 after a 128-byte signal mask, 16-aligned at 176, then
-// fault_address and regs[31].
 @platform(linux | android)
 @arch(x86_64)
 const UC_SP_AT: usize = 160;
@@ -624,42 +553,19 @@ const UC_SP_AT: usize = 160;
 @arch(aarch64)
 const UC_SP_AT: usize = 432;
 
-// ---- POSIX stack-overflow report -------------------------------------------------------------------
-// A stack that runs into its guard faults, and without a handler the process dies on a bare SIGSEGV or
-// SIGBUS. This prints which stack ran out and exits with 134, the status of the abort a panic ends in
-// (the test runner reads both as a panic). The main thread is armed before main; std's runtime arms every
-// thread it starts (`stack_arm`). An armed thread runs the handler on a signal stack of its own, since the
-// faulting stack has no room left, and the base of that signal stack records the bounds of the thread's
-// own stack. The handler finds the record through sigaltstack, so it reads no thread-local storage before
-// it knows the thread is armed. A fault is an overflow when its address is in the guard region below the
-// running thread's own stack or, while the thread runs on another stack (a coroutine's), within STK_NEAR
-// of the stack pointer. Any other fault goes to the handler installed before this one, else to the
-// default action: a wild pointer still crashes as one.
-
 @platform(macos | ios | linux | android)
-const STK_MAGIC: u64 = 0x31544b535f4353; // "SC_STK1"
-// A fault this close to the stack pointer is the stack running out: wider than any frame that stays near
-// its guard, far narrower than where a wild pointer lands.
+const STK_MAGIC: u64 = 0x31544b535f4353;
 @platform(macos | ios | linux | android)
 const STK_NEAR: usize = 128 << 10;
-// Around a stack's low end: its guard (glibc counted the guard into the stack, pages may be 64 KiB), and
-// how far below it a frame has already moved the stack pointer at the fault where no probe touches the
-// frame first (Linux). Smaller than a coroutine stack, so a coroutine stack mapped just below a worker's
-// own stack does not read as the worker's.
 @platform(macos | ios | linux | android)
 const STK_SLACK: usize = 64 << 10;
-// Each signal stack: SIGSTKSZ, at least 64 KiB.
 @platform(macos | ios)
 const STK_ALT_MIN: usize = 131072;
 @platform(linux | android)
 const STK_ALT_MIN: usize = 65536;
-// Signal stacks of ended threads, kept for the next armed thread: a fresh mapping, its first touch and its
-// unmap cost about 2 us of each thread's start. Each slot is taken and filled with one atomic operation,
-// so the cache needs no lock; at most STK_CACHE stacks wait in it, the rest are unmapped.
 @platform(macos | ios | linux | android)
 const STK_CACHE: usize = 64;
 
-// The record at the base of a thread's signal stack: its own stack runs from lo up to hi (lo 0: unknown).
 @platform(macos | ios | linux | android)
 struct StkRec {
     pub magic: u64,
@@ -668,14 +574,12 @@ struct StkRec {
     pub main: u64,
 }
 
-// The task stack size std's runtime hands out, for the message only.
 @platform(!wasm)
 static mut STK_TASK: usize = 0;
 @platform(macos | ios | linux | android)
-static mut STK_ON: i32 = 0; // the handler is installed
+static mut STK_ON: i32 = 0;
 @platform(macos | ios | linux | android)
-static mut STK_ALT: usize = 0; // bytes of each signal stack
-// The actions installed before this runtime's, which `sigaction` fills in at startup.
+static mut STK_ALT: usize = 0;
 @platform(macos | ios | linux | android)
 static mut STK_PREV_SEGV: sigaction = unset_action();
 @platform(macos | ios | linux | android)
@@ -683,7 +587,6 @@ static mut STK_PREV_BUS: sigaction = unset_action();
 @platform(macos | ios | linux | android)
 static mut ILL_PREV: sigaction = unset_action();
 
-// An action whose handler is `sig_unset`, every other member zero.
 @platform(macos | ios | linux | android)
 const fn unset_action() sigaction {
     let mut a = unsafe zeroed::<sigaction>();
@@ -691,23 +594,20 @@ const fn unset_action() sigaction {
     return a;
 }
 
-// The handler a previous action holds until `sigaction` records the real one.
 @platform(macos | ios | linux | android)
 const fn sig_unset(_sig: i32) {}
 @platform(macos | ios | linux | android)
 @thread_local
-static mut STK_MINE: *mut void = null; // this thread's signal stack
+static mut STK_MINE: *mut void = null;
 @platform(macos | ios | linux | android)
 static mut STK_CACHED: [usize; 64] = [0usize; 64];
 
-// Record the usable task stack size the overflow report quotes.
 @platform(!wasm)
 @export("__sc_stack_task_size")
 fn stack_task_size(bytes: usize) {
     unsafe atomic_store_usize(&mut STK_TASK, bytes, RELAXED);
 }
 
-// Append the NUL-terminated `s` to the 256-byte report `b` at `n`.
 @platform(!wasm)
 const fn stk_put(b: &mut [u8; 256], n: usize, s: *const char) usize {
     let mut k = n;
@@ -720,7 +620,6 @@ const fn stk_put(b: &mut [u8; 256], n: usize, s: *const char) usize {
     return k;
 }
 
-// Append `v` in decimal to the report `b` at `n`.
 @platform(!wasm)
 const fn stk_num(b: &mut [u8; 256], n: usize, v: u64) usize {
     let mut d = [0u8; 24];
@@ -735,8 +634,6 @@ const fn stk_num(b: &mut [u8; 256], n: usize, v: u64) usize {
     return k;
 }
 
-// The report, into `b` so it reaches stderr in one write: `task` when the running coroutine's stack ran
-// out, else the thread's own stack (the main thread's when `main`), of `size` bytes when known.
 @platform(!wasm)
 fn stk_text(b: &mut [u8; 256], task: bool, main: bool, size: u64) usize {
     let mut n = stk_put(b, 0, "\nsuper-c: ");
@@ -792,7 +689,6 @@ fn stk_give(m: *mut void) {
     unsafe munmap(m, STK_ALT);
 }
 
-// Darwin's non-portable stack queries, which the build's POSIX level hides: their own prototypes.
 @platform(macos | ios)
 extern "C" "pthread.h" {
     @layout(sizeof(usize), sizeof(usize))
@@ -801,6 +697,7 @@ extern "C" "pthread.h" {
     fn pthread_kill(t: pthread_t, sig: i32) i32;
 }
 @platform(macos | ios)
+
 extern "C" {
     fn pthread_get_stackaddr_np(t: pthread_t) *mut void;
     fn pthread_get_stacksize_np(t: pthread_t) usize;
@@ -822,15 +719,12 @@ extern "C" "sys/auxv.h" {
     const AT_EXECFN: usize = 31;
 }
 
-// The calling thread's stack (lo, hi), when it can be known without reading /proc; (0, 0) otherwise.
 @platform(macos | ios)
 fn stk_bounds(_main: bool) (usize, usize) {
     let t = unsafe pthread_self();
     let hi = (unsafe pthread_get_stackaddr_np(t)) as usize;
     return (hi - unsafe pthread_get_stacksize_np(t), hi);
 }
-// The main thread's on Linux, from its size limit and its top, where the kernel copies the program's path
-// (AT_EXECFN): pthread_getattr_np would read /proc/self/maps.
 @platform(linux | android)
 fn stk_bounds(main: bool) (usize, usize) {
     if !main {
@@ -849,8 +743,6 @@ fn stk_bounds(main: bool) (usize, usize) {
     return (hi - rl.rlim_cur as usize, hi);
 }
 
-// The stack pointer at the fault, from the signal context; 0 on an instruction set with no table entry (a
-// check for a target this runtime does not run on), which reports every fault as one beyond the slack.
 @platform(macos | ios)
 @arch(x86_64 | aarch64)
 const fn stk_sp(uc: *mut void) usize {
@@ -868,7 +760,6 @@ fn stk_sp(_uc: *mut void) usize {
     return 0;
 }
 
-// The action installed before this runtime's for `sig`: its handler runs, else the default action.
 @platform(macos | ios | linux | android)
 fn stk_chain(sig: i32, prev: *const sigaction, si: *mut void, uc: *mut void) {
     let bits = HandlerBits { f: unsafe (*prev).handler };
@@ -920,8 +811,6 @@ fn stk_fault(sig: i32, si: *mut void, uc: *mut void) {
         };
         let own = lo != 0 && sp >= floor && sp < hi;
         let guard = lo != 0 && a >= floor && a < lo + STK_SLACK;
-        // On its own stack, the thread overflowed when the fault is at the guard, or near the stack pointer
-        // below the top (the Linux main thread grows until another mapping stops it).
         let overflow = if own || sp == 0 {
             guard || own && near && a >= floor && a < hi
         } else {
@@ -929,7 +818,6 @@ fn stk_fault(sig: i32, si: *mut void, uc: *mut void) {
         };
         if overflow {
             let mut b = [0u8; 256];
-            // Off the thread's own stack: a coroutine's.
             let task = !own && sp != 0 && unsafe TASK_ID != 0;
             let n = stk_text(
                 &mut b,
@@ -953,11 +841,8 @@ fn stk_fault(sig: i32, si: *mut void, uc: *mut void) {
     stk_chain(sig, prev, si, uc);
 }
 
-// Arm the calling thread (`stack_arm`); `main` for the main thread at startup.
 @platform(macos | ios | linux | android)
 fn stk_arm(lo0: usize, hi0: usize, main: bool) *mut void {
-    // Reading the thread-local first also has macOS allocate this thread's block here, never in the
-    // handler (which reads TASK_ID).
     if unsafe STK_MINE != null || unsafe atomic_load_i32(&mut STK_ON, ACQUIRE) == 0 {
         return null;
     }
@@ -987,27 +872,20 @@ fn stk_arm(lo0: usize, hi0: usize, main: bool) *mut void {
     return m;
 }
 
-// Arm the calling thread to report a stack overflow, its stack from `lo` up to `hi` when the caller knows
-// it (0, 0 otherwise). Returns the signal stack to release with `stack_disarm` when the thread ends, or
-// null when nothing was armed: no handler, already armed, or no memory.
 @platform(macos | ios | linux | android)
 @export("__sc_stack_arm")
 fn stack_arm(lo: usize, hi: usize) *mut void {
     return stk_arm(lo, hi, false);
 }
 
-// Release the signal stack `alt` of `stack_arm` when its thread ends.
 @platform(macos | ios | linux | android)
 @export("__sc_stack_disarm")
 fn stack_disarm(alt: *mut void) {
-    let ss = stack_t { ss_sp: null, ss_size: unsafe STK_ALT, ss_flags: SS_DISABLE }; // Darwin checks the size
+    let ss = stack_t { ss_sp: null, ss_size: unsafe STK_ALT, ss_flags: SS_DISABLE };
     unsafe sigaltstack(&ss, null);
     stk_give(alt);
 }
 
-// An illegal instruction is a jump through a corrupt code address, or code for a CPU feature this one
-// lacks: the report names the address, then the handler installed before, else the default action, ends
-// the process (its status still says SIGILL). Async-signal-safe, as the overflow handler.
 @platform(macos | ios | linux | android)
 fn ill_fault(sig: i32, si: *mut void, uc: *mut void) {
     let mut b = [0u8; 256];
@@ -1024,7 +902,6 @@ fn ill_fault(sig: i32, si: *mut void, uc: *mut void) {
     stk_chain(sig, unsafe &ILL_PREV, si, uc);
 }
 
-// Install the SIGILL report and the overflow handler, and arm the main thread.
 @platform(macos | ios | linux | android)
 fn stk_boot() {
     let ill = HandlerBits { info: ill_fault };
@@ -1041,16 +918,11 @@ fn stk_boot() {
         return;
     }
     if PLATFORM == Platform::MacOS || PLATFORM == Platform::IOS {
-        // Darwin reports a guard-page hit as SIGBUS.
         unsafe c_sigaction(SIGBUS, &sa, &mut STK_PREV_BUS);
     }
     unsafe atomic_store_i32(&mut STK_ON, 1, RELEASE);
     stk_arm(0, 0, true);
 }
-
-// ---- Windows stack-overflow report ----------------------------------------------------------------
-// Windows raises EXCEPTION_STACK_OVERFLOW for an exhausted stack only: a vectored handler reports it, and
-// every armed thread keeps a stack guarantee for the report to run in.
 
 @platform(windows)
 extern "C" "windows.h" {
@@ -1079,8 +951,6 @@ extern "C" "windows.h" {
     @layout(8, 8)
     type PVECTORED_EXCEPTION_HANDLER;
     fn AddVectoredExceptionHandler(first: u32, handler: PVECTORED_EXCEPTION_HANDLER) *mut void;
-    // `PULONG` and `LPDWORD` point to an `unsigned long`, which no Super-C type spells: the 4-byte object
-    // passes as `void *`.
     fn SetThreadStackGuarantee(bytes: *mut void) i32;
     fn GetCurrentThreadId() u32;
     fn GetCurrentThreadStackLimits(lo: *mut usize, hi: *mut usize);
@@ -1093,8 +963,6 @@ extern "C" "windows.h" {
     const EXCEPTION_STACK_OVERFLOW: u32 = 0xC00000FD;
 }
 
-// A vectored exception handler as AddVectoredExceptionHandler takes it: its C result type is `LONG`, a C
-// `long`, which is `i32`'s ABI type on Windows.
 @platform(windows)
 union VehBits {
     pub f: fn(*mut EXCEPTION_POINTERS) i32,
@@ -1104,8 +972,6 @@ union VehBits {
 @platform(windows)
 static mut STK_MAIN_ID: u32 = 0;
 
-// The report, then the end of the process: not ExitProcess, whose DLL detach and CRT teardown would run
-// on the exhausted stack.
 @platform(windows)
 @noreturn
 fn stk_report(task: bool) {
@@ -1122,7 +988,6 @@ fn stk_report(task: bool) {
     unsafe c_abort();
 }
 
-// Report an exhausted coroutine stack (std's runtime grows and guards those itself), then end the process.
 @platform(windows)
 @export("__sc_stack_overflow")
 @noreturn
@@ -1135,11 +1000,9 @@ fn stk_veh(ep: *mut EXCEPTION_POINTERS) i32 {
     if unsafe (*(*ep).record).code == EXCEPTION_STACK_OVERFLOW {
         stk_report(false);
     }
-    return 0; // EXCEPTION_CONTINUE_SEARCH
+    return 0;
 }
 
-// Arm the calling thread to report a stack overflow: the stack the report runs in once the guard is gone
-// (the exception record alone, with its AVX-512 register state, fills the page the system leaves).
 @platform(windows)
 @export("__sc_stack_arm")
 fn stack_arm(_lo: usize, _hi: usize) *mut void {
@@ -1148,7 +1011,6 @@ fn stack_arm(_lo: usize, _hi: usize) *mut void {
     return null;
 }
 
-// Release what `stack_arm` armed: nothing on Windows.
 @platform(windows)
 @export("__sc_stack_disarm")
 fn stack_disarm(_alt: *mut void) {}
@@ -1157,17 +1019,12 @@ fn stack_disarm(_alt: *mut void) {}
 extern "C" "io.h" {
     fn _setmode(fd: i32, mode: i32) i32;
 }
-// The C name, read where it is used: a constant with a value would leave its check to the registry unit,
-// which would then include <windows.h> and compile alone.
 @platform(windows)
 extern "C" "fcntl.h" {
     @import("_O_BINARY")
     const O_BINARY: i32;
 }
 
-// Windows opens the standard streams in text mode, which writes "\n" as "\r\n" and folds "\r\n" to "\n" on
-// read: every program switches them to binary before main, so they carry the same bytes on every host.
-// Then the overflow report is armed.
 @platform(windows)
 fn stk_boot() {
     for fd in 0..3 {
@@ -1179,21 +1036,12 @@ fn stk_boot() {
     stack_arm(0, 0);
 }
 
-// ---- allocation tracker -----------------------------------------------------------------------------
-// Gated at run time by SC_LEAK_CHECK: when unset every entry is a branch over the C call. When set, every
-// live block is recorded with the address of the call that allocated it, survivors are reported to stderr
-// at normal exit grouped by that site (`f`/`F` prefix: the exit status is 23 when anything leaked), and a
-// second free or a realloc of a freed block is reported. The registry is sharded by address; each shard is
-// an open-addressing table under a spinlock, plus a short history of freed blocks that it keeps allocated,
-// so no allocator can hand out a held address and a later free of one is always a real double free.
-
-// One recorded block.
 struct LkEnt {
     pub ptr: *mut void,
     pub site: *mut void,
     pub size: usize,
-    pub epoch: u32, // `LK_EPOCH` when the block was recorded
-    pub aligned: u32, // 1: from sc_lk_aligned_alloc, released by `lk_release_block`
+    pub epoch: u32,
+    pub aligned: u32,
 }
 
 const LK_EPOCHS: usize = 8;
@@ -1206,24 +1054,20 @@ const LK_NONE: LkEnt = LkEnt { ptr: null, site: null, size: 0, epoch: 0, aligned
 
 struct LkShard {
     pub tab: *mut LkEnt,
-    pub cap: usize, // a power of two
+    pub cap: usize,
     pub live: usize,
     pub bytes: usize,
     pub dbl: usize,
-    pub alloc_n: usize, // recorded allocation calls, cumulative
-    pub alloc_bytes: usize, // bytes those calls requested, cumulative
+    pub alloc_n: usize,
+    pub alloc_bytes: usize,
     pub freed: [LkEnt; 32],
     pub freed_next: usize,
     pub freed_count: usize,
     pub lock: i32,
 }
 
-// The address of the 64 shards, made by the first switch-on (`lk_made`): zeroed pages from the system, so
-// that no static holds them (a static is evaluated at compile time, within the program's budget).
 static mut LK_TABLE: usize = 0;
 
-// The `*mut` pointer an address kept in an atomic word came from (`std::mem::ptr::from_addr_mut`, which
-// this module cannot import).
 union AddrPtr<T> {
     a: usize,
     p: *mut T,
@@ -1233,18 +1077,13 @@ const fn addr_mut<T>(a: usize) *mut T {
     let u = AddrPtr::<T> { a: a };
     return u.p;
 }
-// Lower two bits: tracker mode (0 unprobed, 1 off, 2 report, 3 fatal); bit 2 (`LK_HELD_BIT`): cache held
-// while allocation accounting counts every request (`sc_lk_cache_hold`). `LK_STATE == 1` is the single
-// check for the unmonitored fast path: probed, tracking off, and cache active.
 const LK_MODE_MASK: i32 = 3;
 const LK_HELD_BIT: i32 = 4;
 static mut LK_STATE: i32 = 0;
-static mut LK_EPOCH: u32 = 0; // the tag of every allocation recorded from now on (`sc_lk_epoch_set`)
-// Per-thread site-suppression depth for coroutine and fiber stacks.
+static mut LK_EPOCH: u32 = 0;
 @thread_local
 static mut LK_BT_OFF: i32 = 0;
 
-// Release block `e` with the call matching its allocation.
 fn lk_release_block(e: &LkEnt) {
     if slab_is_ours(e.ptr) {
         slab_free(e.ptr);
@@ -1275,9 +1114,6 @@ extern "C" "malloc.h" {
     fn _aligned_free(p: *mut void);
 }
 
-// The tracker's own tables take zeroed pages from the system, never the malloc family: a program that
-// interposes the family to count its calls (std::testing::bench_sys) counts the program's allocations
-// alone. wasm has no such program and keeps calloc.
 @platform(macos | ios | linux | android)
 fn lk_table_new(n: usize) *mut void {
     let p = unsafe mmap(null, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
@@ -1336,7 +1172,7 @@ const THP_SIZE: usize = 2097152;
 @platform(linux | android)
 const THP_MASK: usize = THP_SIZE - 1;
 @platform(linux | android)
-static mut THP_STATE: i32 = 0; // 0 = unknown, 1 = enabled, -1 = disabled (`SC_NO_THP=1`)
+static mut THP_STATE: i32 = 0;
 
 @platform(linux | android)
 fn thp_enabled() bool {
@@ -1358,8 +1194,8 @@ fn thp_enabled() bool {
     return on;
 }
 
-// Declared by the headers only above the build's strict POSIX level, so madvise carries its own prototype.
 @platform(macos | ios | linux | android)
+
 extern "C" {
     fn madvise(addr: *mut void, len: usize, advice: i32) i32;
 }
@@ -1395,7 +1231,6 @@ fn lk_set(st: i32) {
     }
 }
 
-// xorshift of the address: shifts drop the bits they push out, so no step overflows.
 const fn lk_hash(p: *const void) usize {
     let mut x = p as usize >> 4;
     x ^= x << 13;
@@ -1404,7 +1239,6 @@ const fn lk_hash(p: *const void) usize {
     return x;
 }
 
-// The shard table, made once: false when there is no memory for it.
 fn lk_made() bool {
     if unsafe atomic_load_usize(&mut LK_TABLE, ACQUIRE) != 0 {
         return true;
@@ -1414,12 +1248,11 @@ fn lk_made() bool {
         return false;
     }
     if !unsafe atomic_cas_usize(&mut LK_TABLE, 0, t as usize, false, RELEASE, RELAXED) {
-        lk_table_free(t, LK_SHARDS * sizeof(LkShard)); // another thread made it
+        lk_table_free(t, LK_SHARDS * sizeof(LkShard));
     }
     return true;
 }
 
-// The shards there are to read: none before the table is made.
 fn lk_made_shards() usize {
     if unsafe atomic_load_usize(&mut LK_TABLE, ACQUIRE) == 0 {
         return 0;
@@ -1427,7 +1260,6 @@ fn lk_made_shards() usize {
     return LK_SHARDS;
 }
 
-// Shard `h` of the table, which `lk_on` found made.
 fn lk_shard(h: usize) *mut LkShard {
     return unsafe (addr_mut::<LkShard>(atomic_load_usize(&mut LK_TABLE, ACQUIRE)) + h);
 }
@@ -1444,8 +1276,6 @@ fn lk_release(s: *mut LkShard) {
     unsafe atomic_store_i32(&mut (*s).lock, 0, RELEASE);
 }
 
-// Drop a shard's table, counters and freed history, releasing the blocks the history holds (the lock word
-// is left to the caller).
 fn lk_shard_clear(s: *mut LkShard) {
     unsafe {
         for i in 0..(*s).freed_count {
@@ -1468,7 +1298,6 @@ const fn lk_slot(p: *const void, cap: usize) usize {
     return lk_hash(p) >> LK_SHARD_BITS & cap - 1;
 }
 
-// The live entry of `p` in shard `s`, or null.
 const fn lk_find(s: *mut LkShard, p: *const void) *mut LkEnt {
     let cap = unsafe (*s).cap;
     if cap == 0 {
@@ -1503,8 +1332,6 @@ fn lk_put(tab: *mut LkEnt, cap: usize, e: LkEnt) {
 
 fn lk_grow(s: *mut LkShard) bool {
     let cap = unsafe (*s).cap;
-    // A power of two: lk_slot and the probes mask with cap - 1. 128 entries fill one 4 KiB page on a
-    // 64-bit host.
     let ncap = if cap != 0 {
         cap * 2
     } else {
@@ -1530,7 +1357,6 @@ fn lk_grow(s: *mut LkShard) bool {
     return true;
 }
 
-// Remove `entry` from its table, moving later entries of the probe run back into the hole.
 const fn lk_erase(s: *mut LkShard, entry: *mut LkEnt) {
     let tab = unsafe (*s).tab;
     let cap = unsafe (*s).cap;
@@ -1551,12 +1377,9 @@ const fn lk_erase(s: *mut LkShard, entry: *mut LkEnt) {
     unsafe *(tab + hole) = LK_NONE;
 }
 
-// Keep freed block `entry` (freed at `site`) in the history, releasing the oldest one when it is full.
 fn lk_remember_free(s: *mut LkShard, entry: LkEnt, site: *mut void) {
     unsafe {
         if (*s).freed_count == LK_FREED_HISTORY {
-            // The oldest freed block leaves the history: no double free of it is reported from here on, so
-            // the allocator may hand it out again.
             let old = (*s).freed[(*s).freed_next];
             lk_release_block(&old);
         }
@@ -1574,7 +1397,6 @@ fn lk_remember_free(s: *mut LkShard, entry: LkEnt, site: *mut void) {
     }
 }
 
-// The freed-history entry of `p` in shard `s`, newest first, or null.
 const fn lk_find_freed(s: *mut LkShard, p: *const void) *mut LkEnt {
     let mut i = unsafe (*s).freed_next;
     for _ in 0..unsafe (*s).freed_count {
@@ -1586,14 +1408,11 @@ const fn lk_find_freed(s: *mut LkShard, p: *const void) *mut LkEnt {
     return null;
 }
 
-// Suspend allocation-site capture on this thread: a coroutine runtime brackets task execution with this
-// and `lk_bt_resume`, because a coroutine stack has no standard frame base. Detection stays active.
 @export("sc_lk_bt_pause")
 fn lk_bt_pause() {
     unsafe LK_BT_OFF += 1;
 }
 
-// Resume what `lk_bt_pause` suspended.
 @export("sc_lk_bt_resume")
 fn lk_bt_resume() {
     unsafe LK_BT_OFF -= 1;
@@ -1620,7 +1439,6 @@ extern "C" "execinfo.h" {
     fn backtrace_symbols_fd(buf: *const *mut void, n: i32, fd: i32);
 }
 
-// The allocation site `site` on stderr: its symbol where the platform names one, else its address.
 @platform(macos | ios | linux)
 fn lk_site_print(site: *mut void) {
     if site == null {
@@ -1638,7 +1456,6 @@ fn lk_site_print(site: *mut void) {
     put_hex(site as u64);
     put("\n");
 }
-// No runtime DWARF symbolizer: an ASLR-stable offset from the image base, which `addr2line` resolves.
 @platform(windows)
 fn lk_site_print(site: *mut void) {
     if site == null {
@@ -1649,7 +1466,6 @@ fn lk_site_print(site: *mut void) {
     put_hex((site as usize - base) as u64);
     put("\n");
 }
-// bionic declares <execinfo.h> only from API 33, and wasm has no frame walk: the address alone.
 @platform(android | wasm)
 fn lk_site_print(site: *mut void) {
     if site == null {
@@ -1660,14 +1476,12 @@ fn lk_site_print(site: *mut void) {
     put("\n");
 }
 
-// End the process at a double free in a fatal run.
 fn lk_fatal_stop() {
     if lk_get() == 3 {
         die();
     }
 }
 
-// Report the double free of `p`; `snap` holds the entry recorded when the block was first freed.
 fn lk_double(p: *const void, snap: LkEnt, site: *mut void) {
     put("== super-c double free: ");
     put_hex(p as u64);
@@ -1680,7 +1494,6 @@ fn lk_double(p: *const void, snap: LkEnt, site: *mut void) {
     lk_fatal_stop();
 }
 
-// The report's order: by site, then by size.
 const fn lk_group_cmp(va: *const void, vb: *const void) i32 {
     let a = unsafe *(va as *const LkEnt);
     let b = unsafe *(vb as *const LkEnt);
@@ -1701,8 +1514,6 @@ const fn lk_group_cmp(va: *const void, vb: *const void) i32 {
     return 0;
 }
 
-// The exit report: the survivors grouped by site (the first 64 sites), the double-free count, and in a
-// fatal run exit status 23 when either is not zero. Tracking stops for good.
 fn lk_report() {
     for h in 0..LK_SHARDS {
         lk_acquire(lk_shard(h));
@@ -1720,7 +1531,7 @@ fn lk_report() {
         }
     }
     let mut v: *mut LkEnt = null;
-    let mut vbytes: usize = 0; // the size of `v`'s table: `n` becomes the entries copied
+    let mut vbytes: usize = 0;
     if n != 0 && n <= ~0usize / sizeof(LkEnt) {
         vbytes = n * sizeof(LkEnt);
         v = lk_table_new(vbytes) as *mut LkEnt;
@@ -1742,7 +1553,7 @@ fn lk_report() {
         n = 0;
     }
     let fatal = enabled && lk_get() == 3;
-    lk_set(1); // the report's own prints may allocate: stop tracking
+    lk_set(1);
     for h in 0..LK_SHARDS {
         let s = lk_shard(h);
         lk_shard_clear(s);
@@ -1788,12 +1599,11 @@ fn lk_report() {
         put(" ==\n");
     }
     if fatal && (n != 0 || dbl != 0) {
-        unsafe c_fflush(null); // _Exit does not flush
+        unsafe c_fflush(null);
         unsafe c_exit_now(23);
     }
 }
 
-// First-time probe of SC_LEAK_CHECK; kept out of line from `lk_on`.
 @noinline
 fn lk_init() i32 {
     let e = unsafe c_getenv("SC_LEAK_CHECK");
@@ -1806,9 +1616,8 @@ fn lk_init() i32 {
         };
     }
     if st >= 2 && !lk_made() {
-        st = 1; // no memory for the table: no tracking
+        st = 1;
     }
-    // One probe wins the move out of the unprobed state, so the exit report is registered once.
     let mut cur = lk_raw();
     for _ in 0..1024usize {
         if (cur & LK_MODE_MASK) != 0 {
@@ -1826,18 +1635,15 @@ fn lk_init() i32 {
     return lk_get();
 }
 
-// Whether tracking is on, probing SC_LEAK_CHECK the first time.
 @always_inline
 fn lk_on() bool {
     let mut cur = lk_get();
     if cur == 0 {
         cur = lk_init();
     }
-    // The state is relaxed: the table's own load makes its pages visible to this thread.
     return cur >= 2 && unsafe atomic_load_usize(&mut LK_TABLE, ACQUIRE) != 0;
 }
 
-// Forget every record in a forked child, whose parent's other threads may have held a shard lock.
 @export("sc_lk_fork_child_reset")
 fn lk_fork_child_reset() {
     slab_fork_child_reset();
@@ -1851,7 +1657,6 @@ fn lk_fork_child_reset() {
     }
 }
 
-// Report the survivors now instead of at exit, and stop tracking.
 @export("sc_lk_report_now")
 fn lk_report_now() {
     if lk_on() {
@@ -1859,8 +1664,6 @@ fn lk_report_now() {
     }
 }
 
-// Track from here on without an exit report (SC_LEAK_CHECK, when set, keeps its own state). Returns 1: the
-// tracker counts.
 @export("sc_lk_stats_enable")
 fn lk_stats_enable() i32 {
     lk_on();
@@ -1880,13 +1683,11 @@ fn lk_stats_enable() i32 {
     return 1;
 }
 
-// Tag every allocation recorded from now on with epoch `e`.
 @export("sc_lk_epoch_set")
 fn lk_epoch_set(e: u32) {
     unsafe atomic_store_u32(&mut LK_EPOCH, e, RELAXED);
 }
 
-// `out[0]` the allocation calls, `out[1]` the bytes they requested: the cumulative counters alone.
 @export("sc_lk_counts")
 unsafe fn lk_counts(out: *mut u64) {
     let mut n: u64 = 0;
@@ -1902,12 +1703,8 @@ unsafe fn lk_counts(out: *mut u64) {
     out[1] = bytes;
 }
 
-// The words of `lk_stats`: two counters, then a live count and live bytes per epoch.
 const LK_STATS_WORDS: usize = 2 + 2 * LK_EPOCHS;
 
-// `out[0]` the allocation calls, `out[1]` the bytes requested, `out[2 + 2e]` and `out[3 + 2e]` the live
-// count and bytes of epoch `e` (epochs past the last slot fold into it), `LK_STATS_WORDS` words. All zero
-// while tracking is off.
 @export("sc_lk_stats")
 unsafe fn lk_stats(out: *mut u64) {
     let mut w = [0u64; 18];
@@ -1937,8 +1734,6 @@ unsafe fn lk_stats(out: *mut u64) {
     }
 }
 
-// Insert `e` under the held lock. A live entry for the same address means the block was freed behind the
-// tracker's back and then reused. False when bookkeeping memory ran out.
 fn lk_insert(s: *mut LkShard, e: LkEnt) bool {
     unsafe {
         (*s).alloc_n += 1;
@@ -1960,7 +1755,6 @@ fn lk_insert(s: *mut LkShard, e: LkEnt) bool {
     return true;
 }
 
-// Record new block `p` of `n` bytes allocated at `site`.
 @noinline
 fn lk_track(p: *mut void, n: usize, site: *mut void, aligned: u32) {
     if p == null || !lk_on() {
@@ -1976,8 +1770,6 @@ fn lk_track(p: *mut void, n: usize, site: *mut void, aligned: u32) {
     lk_release(s);
 }
 
-// The code address an allocation entry returns to: its caller's call site. Each entry is `@noinline`, so
-// the address is in its caller in every profile.
 @intrinsic("frame.return_address")
 const fn return_address() *mut void;
 @intrinsic("hint.likely")
@@ -2022,8 +1814,6 @@ unsafe fn lk_malloc(n: usize) *mut void {
     return lk_malloc_slow(n, return_address());
 }
 
-// Fast small-allocation entry for callers with a known direct-table index `idx == (n + 15) >> 4`
-// (`1 <= n <= SLAB_DIRECT_MAX`): skips the size-tier branch and bucket index arithmetic on the hot path.
 @export("sc_lk_malloc_idx")
 @noinline
 unsafe fn lk_malloc_idx(n: usize, idx: usize) *mut void {
@@ -2037,7 +1827,6 @@ unsafe fn lk_malloc_idx(n: usize, idx: usize) *mut void {
 @noinline
 unsafe fn lk_calloc(count: usize, n: usize) *mut void {
     if likely(lk_fast()) {
-        // Strict `<` keeps `count * n <= 65535 * 65535 <= u32::MAX` overflow-free on 32-bit targets.
         if count < MED_MAX_BLOCK && n < MED_MAX_BLOCK {
             let total = count * n;
             if total <= SLAB_MAX_BLOCK {
@@ -2079,7 +1868,7 @@ unsafe fn lk_calloc(count: usize, n: usize) *mut void {
         c_calloc(count, n)
     };
     if p != null {
-        lk_track(p, count * n, site, 0); // calloc fails on an overflowing product
+        lk_track(p, count * n, site, 0);
     }
     return p;
 }
@@ -2103,7 +1892,6 @@ unsafe fn lk_aligned_alloc_slow(n: usize, align: usize, site: *mut void) *mut vo
     return p;
 }
 
-// An over-aligned block (std's Global allocator): `align` is a power of two, at least `sizeof(usize)`.
 @export("sc_lk_aligned_alloc")
 @noinline
 unsafe fn lk_aligned_alloc(n: usize, align: usize) *mut void {
@@ -2123,7 +1911,6 @@ unsafe fn lk_aligned_alloc(n: usize, align: usize) *mut void {
 fn aligned_block(n: usize, align: usize) *mut void {
     return unsafe _aligned_malloc(n, align);
 }
-// C11 aligned_alloc takes a size that is a multiple of the alignment.
 @platform(!windows)
 fn aligned_block(n: usize, align: usize) *mut void {
     if n > ~0usize - align {
@@ -2132,11 +1919,6 @@ fn aligned_block(n: usize, align: usize) *mut void {
     return unsafe c_aligned_alloc(align, n + align - 1 & ~(align - 1));
 }
 
-// A realloc. The registry key is an ADDRESS, and an address survives the realloc that invalidates the
-// pointer holding it: reading `p` again after a realloc is undefined. A tracked block therefore never goes
-// through realloc: it is copied into a new block and the freed history keeps the old one allocated, so no
-// other thread can receive its address before the bookkeeping is done. Only untracked blocks go through
-// realloc.
 @noinline
 @cold
 unsafe fn lk_realloc_slow(p: *mut void, n: usize, site: *mut void) *mut void {
@@ -2183,7 +1965,6 @@ unsafe fn lk_realloc_slow(p: *mut void, n: usize, site: *mut void) *mut void {
             put("reallocated again at:\n");
             lk_site_print(site);
             lk_fatal_stop();
-            // The history still holds the old block: hand back fresh memory with its contents.
             let fresh = c_malloc(n);
             lk_track(fresh, n, site, 0);
             if fresh != null {
@@ -2201,7 +1982,6 @@ unsafe fn lk_realloc_slow(p: *mut void, n: usize, site: *mut void) *mut void {
         }
     }
     let q = if old != null {
-        // A tracked block moves, and the old one goes to the freed history, which keeps it allocated.
         let fresh = if use_slab {
             slab_alloc_fast(n)
         } else if use_med {
@@ -2254,7 +2034,6 @@ unsafe fn lk_realloc_slow(p: *mut void, n: usize, site: *mut void) *mut void {
     };
     if q != null && track && lk_get() >= 2 {
         let e = lk_capture(q, n, site);
-        // Memory the tracker never saw (a foreign allocator) stays untracked.
         if old != null {
             let consumed = *old;
             (*held).bytes -= consumed.size;
@@ -2303,8 +2082,6 @@ unsafe fn lk_realloc(p: *mut void, n: usize) *mut void {
     return lk_realloc_slow(p, n, return_address());
 }
 
-// Unrecord block `p` freed at `site`, reporting a double free. True when the caller must not release the
-// block: the freed history holds it, or it was freed before.
 @noinline
 fn lk_untrack(p: *mut void, site: *mut void) bool {
     if p == null || !lk_on() {
@@ -2323,13 +2100,13 @@ fn lk_untrack(p: *mut void, site: *mut void) bool {
             unsafe (*s).live -= 1;
             lk_erase(s, e);
             lk_remember_free(s, freed, site);
-            skip = true; // the history holds the block
+            skip = true;
         } else {
             let freed = lk_find_freed(s, p);
             if freed != null {
                 snap = unsafe *freed;
                 dbl = true;
-                skip = true; // the block may belong to someone else now: never free it twice
+                skip = true;
                 unsafe (*s).dbl += 1;
             }
         }
@@ -2356,7 +2133,6 @@ unsafe fn lk_free(p: *mut void) {
     }
 }
 
-// Release a block of `lk_aligned_alloc`.
 @export("sc_lk_aligned_free")
 @noinline
 unsafe fn lk_aligned_free(p: *mut void) {
@@ -2398,10 +2174,6 @@ unsafe fn lk_free_sized_slow(p: *mut void, n: usize, site: *mut void) {
     }
 }
 
-// A block of `n` bytes, as its owner sized it (std's `Global::dealloc`), freed: returned to its native slab
-// (or to the OS large-block tier when larger than `MED_MAX_BLOCK`, or to the C allocator when allocated
-// while held). Under the tracker it first checks that the owner's size is not larger than recorded for the
-// block, and a tracked block enters the freed history before returning to its slab.
 @export("sc_lk_free_sized")
 @noinline
 unsafe fn lk_free_sized(p: *mut void, n: usize) {
@@ -2423,7 +2195,6 @@ unsafe fn lk_free_sized(p: *mut void, n: usize) {
     lk_free_sized_slow(p, n, return_address());
 }
 
-// Report a free of tracked block `p` whose owner sizes it `n` bytes, more than recorded for it.
 @noinline
 fn lk_size_check(p: *mut void, n: usize, site: *mut void) {
     let s = lk_shard_for(p);
@@ -2451,21 +2222,6 @@ fn lk_size_check(p: *mut void, n: usize, site: *mut void) {
     }
 }
 
-// ---- native slab allocator ------------------------------------------------------------------------------
-// Per-thread 64 KiB slab allocator serving small requests up to `SLAB_MAX_BLOCK` (16384 bytes), medium
-// whole-slab requests up to `MED_MAX_BLOCK` (65536 bytes), and alignments up to `SLAB_MAX_ALIGN` (4096 bytes;
-// up to 65536 bytes in the medium tier) on macOS, Linux, and Windows (wasm stays on `c_malloc`/`c_free`).
-//
-// - 40 size classes: step 16 up to 256, then 4 per power of two up to 16384. `n <= 1024` indexes a 65-entry
-//   direct table (`ScHeap.direct[(n + 15) >> 4]`) pre-filled with `&EMPTY_SLAB` so the fast path skips both
-//   size-class bit scans and null-slab checks.
-// - Hot paths take no locks and no atomics: local alloc pops `slab.local_free` or bumps `slab.bump_cur`;
-//   local free pushes `slab.local_free` and checks/writes `LK_CACHE_MARK` in word 1 for double-free detection.
-// - Cross-thread frees batch up to `REMOTE_BATCH_MAX` (32) blocks per slab in the freeing thread's heap and
-//   flush the entire batch with one atomic CAS onto `slab.remote_free` (or `owner.delayed_free` when full).
-// - Arenas hold 64 slabs (4 MiB) with a 4-slot MRU arena cache per thread (16 MiB) before `SLAB_RADIX`.
-// - Empty slabs stay warm up to `clamp(peak_slabs / 8, 16, 64)` (1–4 MiB) per thread (plus `HEAP_MED_MAX`
-//   = 1 MiB medium spans) and `GLOBAL_WARM_MAX` (16 MiB) globally; excess empty slabs and `sc_lk_trim` decommit immediately.
 const SLAB_SHIFT: usize = 16;
 const SLAB_SIZE: usize = 65536;
 const SLAB_MASK: usize = 65535;
@@ -2483,29 +2239,28 @@ const USIZE_TOP_BIT: usize = sizeof(usize) * 8 - 1;
 @platform(macos | ios | linux | android | windows)
 const ARENA_SLABS: usize = 64;
 @platform(macos | ios | linux | android | windows)
-const ARENA_SIZE: usize = 4194304; // 64 * 64 KiB = 4 MiB
+const ARENA_SIZE: usize = 4194304;
 @platform(macos | ios | linux | android | windows)
 const ARENA_SENTINEL: usize = 0usize.wrapping_sub(ARENA_SIZE);
 @platform(macos | ios | linux | android | windows)
 const SLAB_FULL_FLAG: u32 = 0x80000000;
 @platform(macos | ios | linux | android | windows)
-const HEAP_EMPTY_MIN: usize = 16; // 1 MiB minimum warm empty slabs per thread
+const HEAP_EMPTY_MIN: usize = 16;
 @platform(macos | ios | linux | android | windows)
-const HEAP_EMPTY_MAX: usize = 64; // 4 MiB maximum warm empty slabs per thread
+const HEAP_EMPTY_MAX: usize = 64;
 @platform(macos | ios | linux | android | windows)
-const HEAP_MED_MAX: usize = 16; // 1 MiB warm medium 64 KiB spans per thread
+const HEAP_MED_MAX: usize = 16;
 @platform(macos | ios | linux | android | windows)
-const GLOBAL_WARM_MAX: usize = 256; // 16 MiB warm empty slabs process-wide
+const GLOBAL_WARM_MAX: usize = 256;
 @platform(macos | ios | linux | android | windows)
-const SLAB_TRANSFER_BATCH: usize = 8; // slabs moved per global warm lock acquisition
+const SLAB_TRANSFER_BATCH: usize = 8;
 @platform(macos | ios | linux | android | windows)
 const REMOTE_BATCH_MAX: u32 = 32;
 @platform(macos | ios | linux | android | windows)
-const SLAB_RADIX_TOP: usize = 65536; // 48-bit VA: 16-bit top + 16-bit leaf + 16-bit slab offset
+const SLAB_RADIX_TOP: usize = 65536;
 @platform(macos | ios | linux | android | windows)
-const SLAB_RADIX_LEAF_BYTES: usize = 8192; // 1024 * 8 bytes = 65536 bits = 4 GiB VA
+const SLAB_RADIX_LEAF_BYTES: usize = 8192;
 
-// Slab list state (owner-thread field `ScSlab.state`).
 @platform(macos | ios | linux | android | windows)
 const SLAB_ACTIVE: u8 = 0;
 @platform(macos | ios | linux | android | windows)
@@ -2515,7 +2270,6 @@ const SLAB_ABANDONED: u8 = 2;
 @platform(macos | ios | linux | android | windows)
 const SLAB_EMPTY: u8 = 3;
 
-// Low-2-bit state encoded in `ScSlab.remote_free` (block pointers are >= 16-byte aligned).
 @platform(macos | ios | linux | android | windows)
 const RS_NORMAL: usize = 0;
 @platform(macos | ios | linux | android | windows)
@@ -2537,8 +2291,6 @@ static_assert(slab_class_size(31) == 4096 && slab_class_size(35) == 8192 && slab
     40,
 ) == 21760 && slab_class_size(41) == 32640, "large slab classes");
 
-// Hold the native allocator (`on` nonzero) or release it: while held, allocations go to the C allocator so
-// allocation accounting (`std::testing::bench_sys`) counts each request.
 @export("sc_lk_cache_hold")
 fn lk_cache_hold(on: i32) {
     let mut cur = lk_raw();
@@ -2555,21 +2307,16 @@ fn lk_cache_hold(on: i32) {
     }
 }
 
-// Release warm idle slabs back to the OS (`Global::trim`).
 @export("sc_lk_trim")
 fn lk_trim() {
     slab_trim();
 }
 
-// Release physical pages in the unused tail `[keep_bytes .. cap_bytes)` of a large OS allocation
-// without freeing its virtual range so reusable worker buffers stop free+regrow churn without
-// pinning RSS.
 @export("sc_lk_decommit_tail")
 fn lk_decommit_tail(p: *mut void, keep_bytes: usize, cap_bytes: usize) {
     large_decommit_tail(p, keep_bytes, cap_bytes);
 }
 
-// Size class index `0..SLAB_CLASSES` for `n0 <= SLAB_MAX_BLOCK` (`0` takes class `0`).
 const fn slab_class(n0: usize) usize {
     if n0 <= 256 {
         return if n0 == 0 {
@@ -2590,7 +2337,6 @@ const fn slab_class(n0: usize) usize {
     return (b.wrapping_sub(5) << 2).wrapping_add(x >> b.wrapping_sub(2));
 }
 
-// Block size in bytes for class `k` (`0..SLAB_CLASSES`).
 const fn slab_class_size(k: usize) usize {
     if k < 16 {
         return k + 1 << 4;
@@ -2607,7 +2353,6 @@ const fn slab_class_size(k: usize) usize {
     return (256usize << grp) + (sub << 6 + grp);
 }
 
-// Power-of-two class index for over-aligned request (`align > 16`, `align <= 4096`, `n <= 16384`).
 @platform(macos | ios | linux | android | windows)
 const fn slab_class_aligned(n: usize, align: usize) usize {
     let m = if n > align {
@@ -2645,7 +2390,6 @@ const fn slab_class_aligned(n: usize, align: usize) usize {
     return 39;
 }
 
-// First block byte offset inside a 64 KiB slab for block size `bs`. Power-of-two classes align naturally.
 @platform(macos | ios | linux | android | windows)
 const fn slab_block_start(bs: usize) usize {
     if (bs & bs - 1) == 0 && bs > SLAB_HDR_SIZE {
@@ -2675,9 +2419,6 @@ struct ScArena {
     pub ever_used_mask: u64,
 }
 
-// 256-byte header at offset 0 of every 64 KiB slab. Bytes 0..63 hold owner-only fields (including read-mostly
-// `owner_raw`); `remote_free` starts at byte 128 to prevent false sharing on both 128-byte Apple Silicon
-// cache lines and 64-byte x86-64 spatial-prefetcher line pairs.
 @platform(macos | ios | linux | android | windows)
 @ordered
 struct ScSlab {
@@ -2703,10 +2444,6 @@ struct ScSlab {
 @platform(macos | ios | linux | android | windows)
 static_assert(sizeof(ScSlab) == SLAB_HDR_SIZE, "ScSlab header must occupy exactly 256 bytes");
 
-// Per-thread heap record allocated from permanent metadata pages (never unmapped, recycled across threads)
-// so a remote thread pushing to `owner.delayed_free` is always memory-safe.
-// `arena_bases[0]` sits at offset 0 and `direct[0..12]` shares the first 128-byte cache line with it;
-// `delayed_free` sits at offset 1280 (10 * 128) to isolate remote writes from owner-only hot fields.
 @platform(macos | ios | linux | android | windows)
 @ordered
 struct ScHeap {
@@ -2734,9 +2471,6 @@ struct ScHeap {
 @platform(macos | ios | linux | android | windows)
 static_assert(sizeof(ScHeap) == 1536, "ScHeap must align delayed_free on a 128-byte boundary");
 
-// Permanent empty slab sentinel stored in `ScHeap.direct[i]` whenever class `k` has no active slab:
-// `local_free == null` and `bump_cur == bump_end == null` funnel straight into `slab_alloc_class_slow`
-// without a null-slab check on the hot path.
 @platform(macos | ios | linux | android | windows)
 static mut EMPTY_SLAB: ScSlab = ScSlab {
     local_free: null,
@@ -2765,10 +2499,6 @@ static mut SLAB_HEAP: *mut ScHeap = null;
 @thread_local
 static mut SLAB_EXITING: bool = false;
 
-// macOS ARM64 fast TLS: `tpidrro_el0 & ~7` points to the pthread TSD array, where slot `LK_KEY` holds this
-// thread's `*mut ScHeap`. `slab_tsd_probe` self-verifies the slot offset at first init before publishing a
-// nonzero `SLAB_TSD_OFS`; while `SLAB_TSD_OFS == 0`, `slab_heap_get` returns `null` so hot paths stay
-// frameless leaf functions and slow paths fall back to `@thread_local SLAB_HEAP`.
 @platform(macos)
 @arch(aarch64)
 static mut SLAB_TSD_OFS: usize = 0;
@@ -2845,16 +2575,15 @@ fn slab_tsd_probe(_h: *mut ScHeap) {}
 @platform(ios | linux | android | windows)
 fn slab_tsd_probe(_h: *mut ScHeap) {}
 
-// Global allocator state. The four spinlocks never nest.
 @platform(macos | ios | linux | android | windows)
-static mut SLAB_RADIX: usize = 0; // *mut usize (SLAB_RADIX_TOP entries), lazily mapped
+static mut SLAB_RADIX: usize = 0;
 @platform(macos | ios | linux | android | windows)
 static mut SLAB_RADIX_LOCK: i32 = 0;
 
 @platform(macos | ios | linux | android | windows)
 static mut SLAB_ARENA_LOCK: i32 = 0;
 @platform(macos | ios | linux | android | windows)
-static mut SLAB_ARENAS: usize = 0; // *mut ScArena, prepend-only (atomic RELEASE/ACQUIRE)
+static mut SLAB_ARENAS: usize = 0;
 @platform(macos | ios | linux | android | windows)
 static mut SLAB_WARM_HEAD: *mut ScSlab = null;
 @platform(macos | ios | linux | android | windows)
@@ -2874,7 +2603,6 @@ static mut SLAB_META_CUR: *mut u8 = null;
 @platform(macos | ios | linux | android | windows)
 static mut SLAB_META_END: *mut u8 = null;
 
-// The exit hook's key: 0 none, 1 being made, 2 made, 3 none to be had (atomic).
 @platform(macos | ios | linux | android | windows)
 static mut LK_KEY_STATE: i32 = 0;
 
@@ -2888,7 +2616,6 @@ fn slab_unlock(l: *mut i32) {
     unsafe atomic_store_i32(l, 0, RELEASE);
 }
 
-// Allocate `sz` bytes (128-byte aligned) from permanent OS pages for `ScHeap`/`ScArena` metadata.
 @platform(macos | ios | linux | android | windows)
 fn slab_meta_alloc(sz: usize) *mut void {
     let aligned = sz + 127 & ~127usize;
@@ -2909,8 +2636,6 @@ fn slab_meta_alloc(sz: usize) *mut void {
     slab_unlock(unsafe &mut SLAB_HEAP_LOCK);
     return cur;
 }
-
-// ---- OS virtual memory for 4 MiB arenas and 64 KiB slabs ----
 
 @platform(macos | ios)
 fn slab_os_reserve_arena() *mut u8 {
@@ -3007,8 +2732,6 @@ fn slab_os_decommit(slab: *mut u8) {
 fn slab_os_decommit(slab: *mut u8) {
     let _ = unsafe VirtualFree(slab, SLAB_SIZE, MEM_DECOMMIT);
 }
-
-// ---- lock-free 2-level radix membership bitmap ----
 
 @platform(macos | ios | linux | android | windows)
 @always_inline
@@ -3123,8 +2846,6 @@ fn slab_radix_clear(slab: *mut u8) {
     }
 }
 
-// ---- doubly-linked intrusive slab lists & direct-table / arena-cache helpers ----
-
 @platform(macos | ios | linux | android | windows)
 fn slab_list_push(head: *mut *mut ScSlab, s: *mut ScSlab) {
     let h = unsafe *head;
@@ -3152,7 +2873,6 @@ fn slab_list_remove(head: *mut *mut ScSlab, s: *mut ScSlab) {
     unsafe (*s).next = null;
 }
 
-// Record `base` at slot 0 of `heap.arena_bases` (4-slot MRU cache covering 16 MiB).
 @platform(macos | ios | linux | android | windows)
 fn slab_arena_cache_add(heap: *mut ScHeap, base: usize) {
     if unsafe (*heap).arena_bases[0] == base {
@@ -3175,7 +2895,6 @@ fn slab_arena_cache_add(heap: *mut ScHeap, base: usize) {
     unsafe (*heap).arena_bases[0] = base;
 }
 
-// Mirror `heap.active[k]` into `heap.direct[..]` for direct classes `k < 24` (`n <= 1024`).
 @platform(macos | ios | linux | android | windows)
 fn slab_sync_direct(heap: *mut ScHeap, k: usize) {
     if k >= 24 {
@@ -3214,8 +2933,6 @@ fn slab_active_remove(heap: *mut ScHeap, k: usize, s: *mut ScSlab) {
     slab_list_remove(unsafe &mut (*heap).active[k], s);
     slab_sync_direct(heap, k);
 }
-
-// ---- arena slab acquisition & decommit ----
 
 @platform(macos | ios | linux | android | windows)
 fn slab_arena_acquire(heap: *mut ScHeap, for_med: bool) *mut ScSlab {
@@ -3296,7 +3013,6 @@ fn slab_arena_acquire(heap: *mut ScHeap, for_med: bool) *mut ScSlab {
         a = unsafe (*a).next;
     }
     slab_unlock(unsafe &mut SLAB_ARENA_LOCK);
-    // Reserve a fresh 4 MiB arena outside the lock.
     let mem = slab_os_reserve_arena();
     if mem == null {
         return null;
@@ -3337,7 +3053,6 @@ fn slab_arena_acquire(heap: *mut ScHeap, for_med: bool) *mut ScSlab {
     return s;
 }
 
-// Decommit empty slab `s` immediately and return its slot to its parent arena.
 @platform(macos | ios | linux | android | windows)
 fn slab_decommit_now(s: *mut ScSlab) {
     let a = unsafe (*s).arena;
@@ -3351,8 +3066,6 @@ fn slab_decommit_now(s: *mut ScSlab) {
     slab_unlock(unsafe &mut SLAB_ARENA_LOCK);
 }
 
-// Return a `next`-linked batch of empty slabs to the global warm cache under one lock acquisition,
-// then decommit any excess outside the lock.
 @platform(macos | ios | linux | android | windows)
 fn slab_return_global_batch(mut cur: *mut ScSlab) {
     let mut decommit: *mut ScSlab = null;
@@ -3383,15 +3096,12 @@ fn slab_return_global_batch(mut cur: *mut ScSlab) {
     }
 }
 
-// Return empty slab `s` to the global warm cache, or decommit it when the warm cache is full.
 @platform(macos | ios | linux | android | windows)
 fn slab_return_global(s: *mut ScSlab) {
     unsafe (*s).next = null;
     slab_return_global_batch(s);
 }
 
-// Restore `arena`/`arena_idx` on a linked list of 64 KiB medium spans lock-free (since `SLAB_ARENAS`
-// is prepend-only), then batch-cache them in `SLAB_WARM_HEAD` (`warm_ok`) or decommit them.
 @platform(macos | ios | linux | android | windows)
 @noinline
 @cold
@@ -3472,7 +3182,6 @@ fn heap_empty_cap(heap: *mut ScHeap) usize {
     return cap;
 }
 
-// Initialize a freshly acquired or warm empty slab `s` for size class `k` owned by `heap`.
 @platform(macos | ios | linux | android | windows)
 fn slab_init_class(s: *mut ScSlab, heap: *mut ScHeap, k: usize) {
     let bs = slab_class_size(k);
@@ -3497,9 +3206,6 @@ fn slab_init_class(s: *mut ScSlab, heap: *mut ScHeap, k: usize) {
     slab_arena_cache_add(heap, (unsafe (*(*s).arena).base) as usize);
 }
 
-// ---- remote-free batching, draining, delayed frees, and abandoned slabs ----
-
-// Drain `s.remote_free` into `s.local_free` and clear `RS_DELAYED` (called only by `s`'s live owner).
 @platform(macos | ios | linux | android | windows)
 fn slab_drain_remote(s: *mut ScSlab) u32 {
     let raw = unsafe atomic_swap_usize(&mut (*s).remote_free, RS_NORMAL, ACQUIRE);
@@ -3524,8 +3230,6 @@ fn slab_drain_remote(s: *mut ScSlab) u32 {
     return cnt;
 }
 
-// Push a singly-linked batch `head..=tail` of `cnt` blocks (whose marks are already set) onto slab `s`
-// owned by another thread or an exited thread, using one atomic CAS.
 @platform(macos | ios | linux | android | windows)
 @noinline
 fn slab_remote_free_batch(s: *mut ScSlab, head: *mut void, tail: *mut void, cnt: u32) {
@@ -3544,7 +3248,6 @@ fn slab_remote_free_batch(s: *mut ScSlab, head: *mut void, tail: *mut void, cnt:
             if owner_raw == 0 {
                 continue;
             }
-            // Clear RS_DELAYED -> RS_NORMAL, claiming the one-time wakeup push to `owner.delayed_free`.
             if unsafe atomic_cas_usize(&mut (*s).remote_free, old, old & ~RS_MASK, false, ACQ_REL, RELAXED) {
                 let owner = addr_mut::<ScHeap>(owner_raw);
                 loop {
@@ -3557,7 +3260,6 @@ fn slab_remote_free_batch(s: *mut ScSlab, head: *mut void, tail: *mut void, cnt:
             }
             continue;
         }
-        // RS_ABANDONED: owner thread exited; guard slab mutation and retirement with SLAB_ABANDONED_LOCK.
         slab_lock(unsafe &mut SLAB_ABANDONED_LOCK);
         let cur = unsafe atomic_load_usize(&(*s).remote_free, ACQUIRE);
         if (cur & RS_MASK) != RS_ABANDONED {
@@ -3580,7 +3282,6 @@ fn slab_remote_free_batch(s: *mut ScSlab, head: *mut void, tail: *mut void, cnt:
     }
 }
 
-// Flush any pending client-side remote-free batch held in `heap`.
 @platform(macos | ios | linux | android | windows)
 fn slab_remote_flush(heap: *mut ScHeap) {
     let s = unsafe (*heap).remote_slab;
@@ -3599,7 +3300,6 @@ fn slab_remote_flush(heap: *mut ScHeap) {
     slab_remote_free_batch(s, head, tail, cnt);
 }
 
-// Buffer a remote free of `p` (mark already set) in `heap`'s per-slab batch; flush on slab switch or full batch.
 @platform(macos | ios | linux | android | windows)
 @noinline
 fn slab_remote_enqueue(heap: *mut ScHeap, s: *mut ScSlab, p: *mut void) {
@@ -3646,7 +3346,6 @@ fn slab_remote_enqueue(heap: *mut ScHeap, s: *mut ScSlab, p: *mut void) {
     }
 }
 
-// Handle local-free edge transitions: slab became empty (`u == 0`) or moved out of `SLAB_FULL`.
 @platform(macos | ios | linux | android | windows)
 @noinline
 @cold
@@ -3668,7 +3367,6 @@ fn slab_local_free_cold(heap: *mut ScHeap, s: *mut ScSlab, u0: u32) {
     } else {
         return;
     }
-    // `u == 0`: zero live blocks and zero in-flight remote frees exist in `s`.
     heap_slab_dec(heap);
     unsafe atomic_store_usize(&mut (*s).owner_raw, 0, RELEASE);
     unsafe (*s).state = SLAB_EMPTY;
@@ -3696,7 +3394,6 @@ fn slab_local_free_cold(heap: *mut ScHeap, s: *mut ScSlab, u0: u32) {
     slab_return_global_batch(batch);
 }
 
-// Drain `heap.delayed_free`, returning remote-freed blocks to their slabs.
 @platform(macos | ios | linux | android | windows)
 fn slab_drain_delayed(heap: *mut ScHeap) {
     let mut p = addr_mut::<void>(unsafe atomic_swap_usize(&mut (*heap).delayed_free, 0, ACQUIRE));
@@ -3718,7 +3415,6 @@ fn slab_drain_delayed(heap: *mut ScHeap) {
     }
 }
 
-// Drain any late `delayed_free` blocks posted to retired heaps after their threads exited.
 @platform(macos | ios | linux | android | windows)
 fn slab_drain_retired() {
     slab_lock(unsafe &mut SLAB_HEAP_LOCK);
@@ -3743,8 +3439,6 @@ fn slab_drain_retired() {
         p = next;
     }
 }
-
-// ---- per-thread heap lifecycle ----
 
 @platform(macos | ios | linux | android | windows)
 fn lk_key_ready() bool {
@@ -3776,7 +3470,6 @@ fn slab_heap_init() *mut ScHeap {
     if unsafe SLAB_EXITING || !lk_key_ready() {
         return null;
     }
-    // Reuse a retired heap record when one exists so memory stays bounded across thread churn.
     slab_lock(unsafe &mut SLAB_HEAP_LOCK);
     let mut h = unsafe SLAB_RETIRED_HEAPS;
     if h != null {
@@ -3822,14 +3515,12 @@ fn slab_heap_init() *mut ScHeap {
     }
     unsafe SLAB_HEAP = h;
     slab_tsd_probe(h);
-    // Drain any late remote frees that arrived while `h` sat on the retired list.
     if unsafe atomic_load_usize(&(*h).delayed_free, RELAXED) != 0 {
         slab_drain_delayed(h);
     }
     return h;
 }
 
-// Abandon one slab list of an exiting thread: reclaim empty slabs, move live ones to `SLAB_ABANDONED`.
 @platform(macos | ios | linux | android | windows)
 fn slab_abandon_list(head: *mut ScSlab, k: usize) {
     let mut s = head;
@@ -3870,8 +3561,6 @@ fn slab_abandon_list(head: *mut ScSlab, k: usize) {
     }
 }
 
-// Thread-exit destructor (pthread key / Windows FLS): flush remote batch, retire empty/medium slabs, and
-// abandon live slabs.
 @platform(macos | ios | linux | android | windows)
 fn slab_heap_exit(v: *mut void) {
     let h = v as *mut ScHeap;
@@ -3920,8 +3609,6 @@ fn slab_heap_exit(v: *mut void) {
     unsafe SLAB_RETIRED_HEAPS = h;
     slab_unlock(unsafe &mut SLAB_HEAP_LOCK);
 }
-
-// ---- medium 64 KiB whole-slab tier (16385..=65536 bytes) ----
 
 @platform(macos | ios | linux | android | windows)
 @noinline
@@ -4052,9 +3739,6 @@ fn slab_med_free_or_c(p: *mut void, aligned: bool) {
     }
 }
 
-// ---- core slab alloc, free, realloc, trim, and fork reset ----
-
-// Pop or bump one block from slab `s`, or return null when `s` is full.
 @platform(macos | ios | linux | android | windows)
 @always_inline
 fn slab_take_from(s: *mut ScSlab) *mut void {
@@ -4090,11 +3774,9 @@ fn slab_alloc_class_slow(k: usize, n: usize, align: usize) *mut void {
             };
         }
     }
-    // 1. Drain any remote-free wakeups posted to this heap.
     if unsafe atomic_load_usize(&(*heap).delayed_free, RELAXED) != 0 {
         slab_drain_delayed(heap);
     }
-    // 2. Scan active slabs of class `k`, draining remote frees and retiring truly full slabs to `full[k]`.
     while unsafe (*heap).active[k] != null {
         let s = unsafe (*heap).active[k];
         let p = slab_take_from(s);
@@ -4107,13 +3789,11 @@ fn slab_alloc_class_slow(k: usize, n: usize, align: usize) *mut void {
                 return q;
             }
         }
-        // Truly full: unlink from `active[k]`, link to `full[k]`, and arm `RS_DELAYED`.
         slab_active_remove(heap, k, s);
         unsafe (*s).state = SLAB_FULL;
         unsafe (*s).used |= SLAB_FULL_FLAG;
         slab_list_push(unsafe &mut (*heap).full[k], s);
         if !unsafe atomic_cas_usize(&mut (*s).remote_free, RS_NORMAL, RS_DELAYED, false, ACQ_REL, RELAXED) {
-            // A remote free raced in before `RS_DELAYED` armed: pull `s` back to `active[k]`.
             slab_list_remove(unsafe &mut (*heap).full[k], s);
             unsafe (*s).used &= ~SLAB_FULL_FLAG;
             let _ = slab_drain_remote(s);
@@ -4125,7 +3805,6 @@ fn slab_alloc_class_slow(k: usize, n: usize, align: usize) *mut void {
             }
         }
     }
-    // 3. Reuse a local warm empty slab.
     let mut s = unsafe (*heap).empty_head;
     if s != null {
         unsafe (*heap).empty_head = unsafe (*s).next;
@@ -4134,7 +3813,6 @@ fn slab_alloc_class_slow(k: usize, n: usize, align: usize) *mut void {
         slab_active_push(heap, k, s);
         return slab_take_from(s);
     }
-    // 4. Adopt an abandoned slab of class `k` that has free blocks.
     slab_lock(unsafe &mut SLAB_ABANDONED_LOCK);
     let mut ab = unsafe SLAB_ABANDONED_LIST[k];
     while ab != null {
@@ -4152,7 +3830,6 @@ fn slab_alloc_class_slow(k: usize, n: usize, align: usize) *mut void {
         ab = unsafe (*ab).next;
     }
     slab_unlock(unsafe &mut SLAB_ABANDONED_LOCK);
-    // 5. Acquire a global warm slab or commit one from an arena.
     s = slab_arena_acquire(heap, false);
     if s == null {
         return if align > 16 {
@@ -4173,7 +3850,6 @@ fn slab_alloc_direct_slow(n: usize) *mut void {
     return slab_alloc_class_slow(slab_class(n), n, 16);
 }
 
-// Fast path for a precomputed direct-table bucket index `idx == (n + 15) >> 4` (`n <= 1024`).
 @platform(macos | ios | linux | android | windows)
 @always_inline
 fn slab_alloc_idx_fast(n: usize, idx: usize) *mut void {
@@ -4204,8 +3880,6 @@ fn slab_alloc_idx_fast(n: usize, _idx: usize) *mut void {
     return unsafe c_malloc(n);
 }
 
-// Fast path for `n <= 1024`: direct 65-entry table lookup (`(n + 15) >> 4`), no `n == 0` check, no `bsr`/`clz`,
-// and no null-slab check (`EMPTY_SLAB` sentinel falls straight through to `slab_alloc_direct_slow`).
 @platform(macos | ios | linux | android | windows)
 @always_inline
 fn slab_alloc_direct_fast(n: usize) *mut void {
@@ -4382,8 +4056,6 @@ fn slab_free_or_c_slow(p: *mut void, mut heap: *mut ScHeap, aligned: bool) {
     slab_remote_free_batch(s, p, p, 1);
 }
 
-// Fast path for sized small free (`n <= SLAB_MAX_BLOCK`): any pointer in `arena_bases[0]` is a regular slab
-// block (medium spans are 64 KiB-aligned and only reached via `n > SLAB_MAX_BLOCK` or unsized `lk_free`).
 @platform(macos | ios | linux | android | windows)
 @always_inline
 fn slab_free_small_fast(p: *mut void) {
@@ -4595,11 +4267,6 @@ fn slab_trim() {
 @platform(wasm)
 fn slab_trim() {}
 
-// ---- direct OS large-block allocator (> MED_MAX_BLOCK = 65536 bytes) ----
-// Serves allocations larger than 64 KiB directly from OS virtual memory (`mmap`/`munmap` on POSIX,
-// `VirtualAlloc`/`VirtualFree` on Windows) so freed large buffers drop from process physical footprint
-// immediately instead of accumulating in C malloc empty magazines.
-
 @platform(macos | ios)
 const LARGE_PAGE: usize = 16384;
 @platform(linux | android | windows)
@@ -4730,7 +4397,7 @@ fn large_os_decommit_range(p: *mut void, len: usize) {
 
 @platform(windows)
 fn large_os_decommit_range(p: *mut void, len: usize) {
-    let _ = unsafe VirtualAlloc(p, len, 0x00080000u32, PAGE_READWRITE); // MEM_RESET
+    let _ = unsafe VirtualAlloc(p, len, 0x00080000u32, PAGE_READWRITE);
 }
 
 @platform(macos | ios | linux | android | windows)
@@ -4998,7 +4665,6 @@ fn large_realloc_if_ours(_p: *mut void, _n: usize, _held: bool, _out: *mut *mut 
     return false;
 }
 
-// Reset global spinlocks and discard potentially torn global idle lists in a forked child.
 @platform(macos | ios | linux | android | windows)
 fn slab_fork_child_reset() {
     unsafe SLAB_RADIX_LOCK = 0;
@@ -5017,8 +4683,6 @@ fn slab_fork_child_reset() {
 @platform(wasm)
 fn slab_fork_child_reset() {}
 
-// The pthread key whose destructor runs `slab_heap_exit`, in `pthread_key_t`'s own integer type: `unsigned
-// long` on Darwin, `unsigned int` on Linux.
 @platform(macos | ios)
 static mut LK_KEY: usize = 0;
 @platform(linux | android)
@@ -5066,15 +4730,6 @@ fn lk_key_set(v: *mut void) bool {
     return unsafe FlsSetValue(LK_KEY, v) != 0;
 }
 
-// ---- test-timeout diagnostics -------------------------------------------------------------------------
-// A process whose environment names a file in SC_TEST_DIAG (the test runner sets it in each test's
-// process; every process the test starts inherits it) answers SIGURG by appending to that file a header
-// naming itself and the stack of each of its threads, one thread at a time, each asked with SIGUSR2. SIGURG
-// is ignored by default, so the runner can ask every process of a test's tree: one that is not a Super-C
-// program (cc, ld) ignores it. The handlers use only open, write, close, backtrace and short sleeps: the
-// process is killed after it. Elsewhere SIGURG keeps its default.
-
-// The capture file's path, copied from SC_TEST_DIAG (a heap block: a static is evaluated at compile time).
 @platform(macos | ios | linux | android)
 static mut DIAG_PATH: *mut char = null;
 @platform(macos | ios | linux | android)
@@ -5094,7 +4749,6 @@ fn diag_num(v: u64) {
     unsafe c_write(DIAG_FD, &b[24 - n], n);
 }
 
-// This thread's stack into the file, then the acknowledgement the asking thread waits for.
 @platform(macos | ios | linux)
 fn diag_stack(_sig: i32) {
     let mut f = [null as *mut void; 64];
@@ -5109,7 +4763,6 @@ fn diag_stack(_sig: i32) {
     unsafe atomic_store_i32(&mut DIAG_ACK, 1, RELEASE);
 }
 
-// Ask thread `t` for its stack with `send` and wait for it, at most half a second.
 @platform(macos | ios | linux | android)
 fn diag_ask(sent: bool) {
     if !sent {
@@ -5125,25 +4778,22 @@ fn diag_ask(sent: bool) {
     diag_say("--- thread (did not answer: it blocks the signal)\n");
 }
 
-// Mach's thread list. The calls take prototypes of their own: <mach/mach.h> declares a `panic` of its own.
-// A Mach port is a C `unsigned int`.
 @platform(macos | ios)
 extern "C" "mach/mach_init.h" {
     static mut mach_task_self_: u32;
 }
 @platform(macos | ios)
+
 extern "C" {
     fn task_threads(task: u32, list: *mut *mut u32, n: *mut u32) i32;
     fn mach_port_deallocate(task: u32, name: u32) i32;
     fn vm_deallocate(task: u32, addr: usize, size: usize) i32;
 }
-// The program's name: the build's POSIX level hides `getprogname` on Darwin.
 @platform(macos | ios)
 extern "C" "crt_externs.h" {
     fn _NSGetProgname() *mut *mut char;
 }
 
-// Every other thread's stack: Mach lists the task's threads.
 @platform(macos | ios)
 fn diag_threads() {
     let task = unsafe mach_task_self_;
@@ -5165,9 +4815,8 @@ fn diag_threads() {
     unsafe vm_deallocate(task, th as usize, nth as usize * sizeof(u32));
 }
 
-// Without a header: glibc declares `syscall` only under _DEFAULT_SOURCE, which the build's strict POSIX
-// level does not define. The prototype is `intptr_t syscall(intptr_t, ...)`, the C library's `long` one.
 @platform(linux | android)
+
 extern "C" {
     fn syscall(n: isize, ...) isize;
 }
@@ -5183,18 +4832,17 @@ const SYS_GETTID: isize = 178;
 @platform(linux | android)
 @arch(aarch64)
 const SYS_TGKILL: isize = 131;
-// No Linux runs on wasm32 (a check for that pair only): the calls fail with ENOSYS.
 @platform(linux | android)
 @arch(wasm32)
 const SYS_GETTID: isize = -1;
 @platform(linux | android)
 @arch(wasm32)
 const SYS_TGKILL: isize = -1;
-// `d_name` of `struct dirent` (glibc and bionic: after d_ino, d_off, d_reclen and d_type).
 @platform(linux | android)
 const DIRENT_NAME_AT: usize = 19;
 
 @platform(android)
+
 extern "C" {
     fn getprogname() *const char;
 }
@@ -5206,7 +4854,6 @@ extern "C" "dirent.h" {
     fn closedir(dir: *mut DIR) i32;
 }
 
-// Every other thread's stack: /proc lists the task's threads, tgkill asks each.
 @platform(linux | android)
 fn diag_threads() {
     let d = unsafe opendir("/proc/self/task");
@@ -5243,8 +4890,6 @@ fn prog_name() *const char {
 fn prog_name() *const char {
     return unsafe getprogname();
 }
-// The last component of the executed file's path (the kernel's AT_EXECFN): glibc's
-// `program_invocation_short_name` needs _GNU_SOURCE.
 @platform(linux)
 fn prog_name() *const char {
     let p = unsafe getauxval(AT_EXECFN);
@@ -5275,8 +4920,6 @@ fn diag_dump(_sig: i32) {
     unsafe DIAG_FD = -1;
 }
 
-// Install the dump when SC_TEST_DIAG names a file: at startup, and again by the test runner once it has
-// set the variable in a test's process.
 @platform(macos | ios | linux | android)
 @export("__sc_diag_install")
 fn diag_install() {
@@ -5284,7 +4927,6 @@ fn diag_install() {
     if p == null || (unsafe p[0]) as u8 == 0 {
         return;
     }
-    // A block of the C allocator, never released: the handler may run until the process ends.
     let n = unsafe c_strlen(p);
     let copy = (unsafe c_malloc(n + 1)) as *mut char;
     if copy == null {
@@ -5305,7 +4947,6 @@ fn diag_install() {
 @export("__sc_diag_install")
 fn diag_install() {}
 
-// The first backtrace loads the unwinder, which allocates: never in a handler.
 @platform(macos | ios | linux)
 fn diag_warm() {
     let mut f = [null as *mut void; 1];
@@ -5314,17 +4955,12 @@ fn diag_warm() {
 @platform(android)
 fn diag_warm() {}
 
-// ---- startup ------------------------------------------------------------------------------------------
-
-// Before main: the overflow and illegal-instruction reports (and on Windows binary standard streams), and
-// the test-timeout dump. wasm has neither.
 @platform(!wasm)
 fn boot() {
     stk_boot();
     diag_install();
 }
 
-// The init-array entry of the platform's executable format: the loader calls it before `main`.
 @platform(macos | ios)
 @unsafe(link_section = "__DATA,__mod_init_func,mod_init_funcs")
 static mut INIT_ENTRY: fn() = boot;

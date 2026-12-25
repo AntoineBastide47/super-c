@@ -1,4 +1,5 @@
-// Extended x86-64 entries (`@simd_impl`) for operations beyond the original 96 codes.
+// Extended x86-64 `@simd_impl` lowerings for swizzle, widening arithmetic, dot products,
+// and opt-in approximate floating-point operations beyond the core op table.
 import std::cpu;
 import std::simd;
 import immintrin as *;
@@ -30,8 +31,6 @@ fn ziv<T: SimdElement, const N: usize>(r: __m512i) Simd<T, N> {
     unsafe _mm512_storeu_si512(((&mut x) as *mut Simd<T, N>) as *mut void, r);
     return x;
 }
-
-// ---- Swizzle2OrZero -----------------------------------------------------------------------------------
 
 @arch(x86_64)
 @simd_impl(simd::Op::Swizzle2OrZero, [cpu::Feature::Ssse3])
@@ -72,8 +71,6 @@ fn swizzle2_or_zero_u8x64(a: u8x64, b: u8x64, idx: u8x64) u8x64 {
 fn hi64(x: __m128i) __m128i {
     return _mm_unpackhi_epi64(x, x);
 }
-
-// ---- Widening add/mul ---------------------------------------------------------------------------------
 
 @arch(x86_64)
 @simd_impl(simd::Op::WidenAddLo, [cpu::Feature::Sse41])
@@ -207,8 +204,6 @@ fn widen_mul_hi_u32x4(a: u32x4, b: u32x4) u64x2 {
     return xiv::<u64, 2>(_mm_mul_epu32(_mm_cvtepu32_epi64(hi64(xi(a))), _mm_cvtepu32_epi64(hi64(xi(b)))));
 }
 
-// ---- Pairwise widen & dot -----------------------------------------------------------------------------
-
 @arch(x86_64)
 @simd_impl(simd::Op::PairwiseAddWiden, [cpu::Feature::Sse2])
 fn pairwise_add_widen_i8x16(a: i8x16) i16x8 {
@@ -241,8 +236,6 @@ fn pairwise_dot_i16x8(a: i16x8, b: i16x8) i32x4 {
     return xiv::<i32, 4>(_mm_madd_epi16(xi(a), xi(b)));
 }
 
-// ---- Dot4Add ------------------------------------------------------------------------------------------
-
 @arch(x86_64)
 @simd_impl(simd::Op::Dot4Add, [cpu::Feature::Avx512vnni])
 fn dot4_add_u8x64_i8x64(acc: i32x16, a: u8x64, b: i8x64) i32x16 {
@@ -254,8 +247,6 @@ fn dot4_add_u8x64_i8x64(acc: i32x16, a: u8x64, b: i8x64) i32x16 {
 fn dot4_add_i8x64_u8x64(acc: i32x16, a: i8x64, b: u8x64) i32x16 {
     return ziv::<i32, 16>(_mm512_dpbusd_epi32(zi(acc), zi(b), zi(a)));
 }
-
-// ---- Approx float ops ---------------------------------------------------------------------------------
 
 @arch(x86_64)
 @target_feature([cpu::Feature::Sse2])

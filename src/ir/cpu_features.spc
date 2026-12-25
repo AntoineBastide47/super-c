@@ -1,24 +1,19 @@
-// The CPU feature table: one row per feature the compiler knows, the source of truth for
-// `std::cpu::Feature` (same order: a variant's discriminant is its row, which is its bit in a
-// `CpuFeatureSet`). A feature selects instructions only: no language result depends on it.
-
+// Compiler CPU feature table, implication closure, and C target-flag encoder.
+// Source of truth for `std::cpu::Feature`: row indices match enum discriminants and bit positions
+// in `CpuFeatureSet`. Features control code generation only and never alter language semantics.
 import ast::ast as ast;
 import driver_shim as shim;
 import std::cpu::detect as detect;
 import target::table as tgt;
 import utils::persist as *;
 
-/// A set of features: bit `i` is row `i` of `CPU_FEATURES`. 128 features at most.
+/// Bitset of up to 128 CPU features; bit `i` corresponds to row `i` of `CPU_FEATURES`.
 pub(package) struct CpuFeatureSet {
     pub(package) w: [u64; 2],
 }
 
 extend CpuFeatureSet as PlainPersist {}
 
-/// One feature: the spelling of `--target-feature` and `target-features`, the `cpu::Feature`
-/// variant, its instruction set (a `target::table::ISAS` index), the features it implies (direct;
-/// `implied` closes them), the C compiler flag that enables it (on aarch64 the `-march`/`-mcpu`
-/// extension, `push_c_flags`), and for aarch64 its architecture level (`L_*`). Which builds have it by default is the target table's.
 pub(package) struct CpuFeature {
     pub(package) name: str<'static>,
     pub(package) variant: str<'static>,
@@ -40,7 +35,7 @@ pub(package) const F_AVX: usize = 23;
 pub(package) const F_AVX2: usize = 24;
 pub(package) const F_AVX512F: usize = 31;
 
-/// The native SIMD register width in bits for features `fs` and preferred width `width` (`--simd-width`):
+/// Return the native SIMD register width in bits for `fs` and `--simd-width` preference `width`:
 /// 512 on AVX-512 when `width >= 512`, 256 on AVX2 (and default AVX-512), 128 otherwise.
 pub(package) const fn native_bits(fs: CpuFeatureSet, width: u32) u32 {
     if has(fs, F_AVX512F) && width >= 512 {
@@ -52,7 +47,6 @@ pub(package) const fn native_bits(fs: CpuFeatureSet, width: u32) u32 {
     return 128;
 }
 
-/// Element size in bytes of a `SimdElement` builtin type (`ptr_bytes` is 4 or 8).
 pub(package) const fn simd_elem_bytes(bt: ast::BuiltinType, ptr_bytes: u32) u32 {
     return switch bt {
         ast::BuiltinType::BT_I8 | ast::BuiltinType::BT_U8 => 1,
@@ -64,8 +58,7 @@ pub(package) const fn simd_elem_bytes(bt: ast::BuiltinType, ptr_bytes: u32) u32 
     };
 }
 
-/// The native lane count for an element of `elem_bytes` bytes (`1, 2, 4, 8`) under `fs` and `width`:
-/// `native_bits(fs, width) / (8 * elem_bytes)`, clamped to `[2, 64]`.
+/// Return `native_bits(fs, width) / (8 * elem_bytes)`, clamped to `[2, 64]`.
 pub(package) const fn native_lanes(fs: CpuFeatureSet, width: u32, elem_bytes: u32) u32 {
     if elem_bytes == 0 {
         return 2;
@@ -82,21 +75,14 @@ pub(package) const fn native_lanes(fs: CpuFeatureSet, width: u32, elem_bytes: u3
 
 const NONE: CpuFeatureSet = CpuFeatureSet { w: [0, 0] };
 const NEON: CpuFeatureSet = CpuFeatureSet { w: [8, 0] };
-// `level`: part of Armv8.1-A (`-march=armv8.1-a` has it: `rdm`, `crc`, `lse`); needs Armv8.1-A (Clang
-// guards `rdm`'s intrinsics with it); needs Armv8.2-A (binutils takes `dotprod`, `i8mm`, `sha3` only
-// there, and only Armv8.2 cores have `fp16`, `dotprod`, `i8mm`, `bf16`, `sha3`, `sve`). A flag at a
-// level enables the Armv8.1-A features, so each feature that needs one implies `rdm`, which implies
-// `crc` and `lse`.
+// Armv8 architecture-level requirements: Clang guards `rdm` intrinsics on v8.1-A and binutils
+// accepts `dotprod`/`i8mm`/`sha3` only on v8.2-A, so features needing those levels imply `rdm`.
 const L_IN81: u8 = 1;
 const L_NEED81: u8 = 2;
 const L_NEED82: u8 = 4;
 const V81: CpuFeatureSet = CpuFeatureSet { w: [8 | 1 << 12 | 1 << 13, 0] };
 const V82: CpuFeatureSet = CpuFeatureSet { w: [8 | 1 << 6, 0] };
-// The x86-64 psABI levels beyond the baseline (`x86-64`, SSE2): `x86-64-v2` adds rows 16 to 22,
-// `x86-64-v3` rows 23 to 30, `x86-64-v4` rows 31 to 35 (AVX-512 F, BW, CD, DQ, VL). The `+` levels add
-// the extensions real processors ship with: `v2+`/`v3+` add AES-NI and PCLMULQDQ (rows 45, 46); `v4+`
-// adds Ice Lake / Zen 4 AVX-512 extensions (rows 36 to 40, 42 to 46, and 60: VBMI, VBMI2, BITALG,
-// VPOPCNTDQ, VNNI, GFNI, VAES, VPCLMULQDQ, AES, PCLMULQDQ, IFMA).
+// x86-64 psABI levels (v2/v3/v4) and `+` supersets (AES-NI/PCLMULQDQ; Ice Lake/Zen 4 AVX-512).
 const X2: u64 = 0x7F << 16;
 const X3: u64 = X2 | 0xFF << 23;
 const X4: u64 = X3 | 0x1F << 31;
@@ -108,7 +94,7 @@ const fn x(m: u64) CpuFeatureSet {
     return CpuFeatureSet { w: [m, 0] };
 }
 
-/// Append-only, in step with `std::cpu::Feature`.
+/// Append-only feature table kept in lockstep order with `std::cpu::Feature`.
 pub(package) const CPU_FEATURES: [CpuFeature; FEATURE_COUNT] = [
     CpuFeature { name: "simd128", variant: "Simd128", arch: 2, implies: NONE, c_flag: "-msimd128", level: 0 },
     CpuFeature {
@@ -138,7 +124,6 @@ pub(package) const CPU_FEATURES: [CpuFeature; FEATURE_COUNT] = [
     },
     CpuFeature { name: "crc", variant: "Crc", arch: 1, implies: NONE, c_flag: "+crc", level: L_IN81 },
     CpuFeature { name: "lse", variant: "Lse", arch: 1, implies: NONE, c_flag: "+lse", level: L_IN81 },
-    // GCC and Clang enable `fp16` with `sve`.
     CpuFeature {
         name: "sve",
         variant: "Sve",
@@ -162,7 +147,7 @@ pub(package) const CPU_FEATURES: [CpuFeature; FEATURE_COUNT] = [
         name: "sse4.2",
         variant: "Sse42",
         arch: 0,
-        implies: x(1 << 18 | 1 << 20), // GCC's `-msse4.2` enables `popcnt` too
+        implies: x(1 << 18 | 1 << 20),
         c_flag: "-msse4.2",
         level: 0,
     },
@@ -284,7 +269,6 @@ pub(package) const CPU_FEATURES: [CpuFeature; FEATURE_COUNT] = [
     },
     CpuFeature { name: "aes", variant: "Aesni", arch: 0, implies: x(1 << 2), c_flag: "-maes", level: 0 },
     CpuFeature { name: "pclmulqdq", variant: "Pclmulqdq", arch: 0, implies: x(1 << 2), c_flag: "-mpclmul", level: 0 },
-    // AVX10 has no 256-bit-only form: `avx10.1` is `x86-64-v4` with the AVX-512 extensions above.
     CpuFeature {
         name: "avx10.1",
         variant: "Avx101",
@@ -294,9 +278,6 @@ pub(package) const CPU_FEATURES: [CpuFeature; FEATURE_COUNT] = [
         level: 0,
     },
     CpuFeature { name: "avx10.2", variant: "Avx102", arch: 0, implies: x(1u64 << 47), c_flag: "-mavx10.2", level: 0 },
-    // The Scalable Matrix Extension: the ZA tiles, outer products and streaming SVE mode. Code that
-    // uses it enters streaming mode itself (a C kernel's `__arm_locally_streaming`); outside it, a core
-    // may have no SVE at all (Apple M4 and M5).
     CpuFeature { name: "sme", variant: "Sme", arch: 1, implies: V82, c_flag: "+sme", level: L_NEED82 },
     CpuFeature {
         name: "sme2",
@@ -314,14 +295,9 @@ pub(package) const CPU_FEATURES: [CpuFeature; FEATURE_COUNT] = [
         c_flag: "+sme-f64f64",
         level: L_NEED82,
     },
-    // FEAT_LRCPC: `ldapr`, the acquire load weaker than `ldar` (no order against an earlier release store).
     CpuFeature { name: "rcpc", variant: "Rcpc", arch: 1, implies: V82, c_flag: "+rcpc", level: L_NEED82 },
-    // FEAT_CSSC (optional from Armv8.7-A, mandatory from Armv8.9-A): CTZ, CNT, ABS, SMIN, SMAX, UMIN and
-    // UMAX of general registers.
     CpuFeature { name: "cssc", variant: "Cssc", arch: 1, implies: V82, c_flag: "+cssc", level: L_NEED82 },
-    // The SHA extensions (SHA-NI): SHA-1 and SHA-256 rounds and message schedules.
     CpuFeature { name: "sha", variant: "Sha", arch: 0, implies: x(1 << 2), c_flag: "-msha", level: 0 },
-    // FEAT_SHA512 (implies FEAT_SHA256); GCC's and Clang's `+sha3` enables it with FEAT_SHA3.
     CpuFeature {
         name: "sha512",
         variant: "Sha512",
@@ -330,7 +306,6 @@ pub(package) const CPU_FEATURES: [CpuFeature; FEATURE_COUNT] = [
         c_flag: "+sha3",
         level: L_NEED82,
     },
-    // FEAT_PMULL: the 64-bit carry-less product into 128 bits (implies FEAT_AES; `+aes` enables both).
     CpuFeature {
         name: "pmull",
         variant: "Pmull",
@@ -339,15 +314,9 @@ pub(package) const CPU_FEATURES: [CpuFeature; FEATURE_COUNT] = [
         c_flag: "+aes",
         level: 0,
     },
-    // The SHA512 extension (VSHA512RNDS2, VSHA512MSG1, VSHA512MSG2: VEX.256): SHA-512 rounds and message
-    // schedules; GCC's and Clang's `-msha512` implies AVX2.
     CpuFeature { name: "sha512", variant: "Sha512ni", arch: 0, implies: x(1 << 24), c_flag: "-msha512", level: 0 },
-    // AMX-TILE: the eight tile registers, their configuration, loads and stores (XCR0's tile state; on
-    // Linux a process asks for it, `arch_prctl(ARCH_REQ_XCOMP_PERM)`).
     CpuFeature { name: "amx-tile", variant: "AmxTile", arch: 0, implies: NONE, c_flag: "-mamx-tile", level: 0 },
-    // AMX-INT8: the byte dot products of tiles into 32-bit sums (`tdpbssd`, `tdpbusd` ..).
     CpuFeature { name: "amx-int8", variant: "AmxInt8", arch: 0, implies: x(1 << 58), c_flag: "-mamx-int8", level: 0 },
-    // AVX-512 Integer Fused Multiply-Add (`vpmadd52luq`, `vpmadd52huq`).
     CpuFeature {
         name: "avx512ifma",
         variant: "Avx512ifma",
@@ -358,9 +327,8 @@ pub(package) const CPU_FEATURES: [CpuFeature; FEATURE_COUNT] = [
     },
 ];
 
-// Each row's implied set closed under `implies`, the row itself included (Warshall): after step `k`,
-// every row that reaches row `k` holds row `k`, so the last step leaves every row closed. The bit test
-// and the join are spelled inline: every compile-time evaluation of `IMPLIED` would interpret each call.
+// Reflexive-transitive Warshall closure of `implies`; bit operations stay inline so compile-time
+// evaluation of `IMPLIED` avoids per-bit call overhead.
 const fn closure() [CpuFeatureSet; FEATURE_COUNT] {
     let t: []CpuFeature = CPU_FEATURES;
     let mut c: [CpuFeatureSet; FEATURE_COUNT] = [NONE; FEATURE_COUNT];
@@ -382,7 +350,6 @@ const fn closure() [CpuFeatureSet; FEATURE_COUNT] {
 
 const IMPLIED: [CpuFeatureSet; FEATURE_COUNT] = closure();
 
-/// Row `i` of the table.
 pub(package) const fn row(i: usize) CpuFeature {
     let t: []CpuFeature = CPU_FEATURES;
     return t[i];
@@ -402,7 +369,6 @@ pub(package) const fn join(a: CpuFeatureSet, b: CpuFeatureSet) CpuFeatureSet {
     return CpuFeatureSet { w: [a.w[0] | b.w[0], a.w[1] | b.w[1]] };
 }
 
-/// Whether `a` holds every feature of `b`.
 pub(package) const fn contains(a: CpuFeatureSet, b: CpuFeatureSet) bool {
     return (b.w[0] & ~a.w[0]) == 0 && (b.w[1] & ~a.w[1]) == 0;
 }
@@ -411,12 +377,10 @@ pub(package) const fn is_empty(s: CpuFeatureSet) bool {
     return (s.w[0] | s.w[1]) == 0;
 }
 
-/// The number of features in `s`.
 pub(package) const fn count(s: CpuFeatureSet) u32 {
     return (s.w[0].count_ones() + s.w[1].count_ones()) as u32;
 }
 
-/// `s` with every feature its members imply.
 pub(package) const fn close(s: CpuFeatureSet) CpuFeatureSet {
     let mut r = s;
     for i in 0..FEATURE_COUNT {
@@ -427,8 +391,7 @@ pub(package) const fn close(s: CpuFeatureSet) CpuFeatureSet {
     return r;
 }
 
-/// The row named `name`, of instruction set `arch` when one is (`aes` names one on x86_64 and one on
-/// aarch64), or -1.
+/// Return the row index of feature `name` for ISA `arch` (`-1` matches any ISA), or `-1` on miss.
 pub(package) const fn find(name: str, arch: i32) i32 {
     let t: []CpuFeature = CPU_FEATURES;
     let mut r: i32 = -1;
@@ -440,11 +403,8 @@ pub(package) const fn find(name: str, arch: i32) i32 {
     return r;
 }
 
-/// Add the features of CPU level `name` (`native`, or x86-64 levels `x86-64`, `x86-64-v2`, `x86-64-v2+`,
-/// `x86-64-v3`, `x86-64-v3+`, `x86-64-v4`, `x86-64-v4+`; empty: none) to `s` (`--target-cpu`, `-march`,
-/// `-mcpu`, the `target-cpu` key, or a level in a feature list). Another instruction set skips a level,
-/// unless `strict` (the command line); another name is an error. On an error the diagnostic goes to `err`
-/// and the result is false.
+/// Add the features of CPU level `name` (`native`, `x86-64`, `x86-64-v2[+]..v4[+]`) to `s`.
+/// Errors: writes a diagnostic to `err` and returns false on an unknown name or cross-ISA level when `strict` is set.
 pub(package) fn level(name: str, arch: i32, strict: bool, s: &mut CpuFeatureSet, err: &mut String) bool {
     if name == "native" {
         let host = unsafe shim::sc_host_arch();
@@ -502,8 +462,6 @@ pub(package) fn level(name: str, arch: i32, strict: bool, s: &mut CpuFeatureSet,
     return false;
 }
 
-/// Whether `spec` is a `--simd-dispatch` / `simd-dispatch` value: `off`, or x86-64 level names
-/// separated by commas; else the diagnostic goes to `err`.
 pub(package) fn dispatch_ok(spec: str, err: &mut String) bool {
     if spec == "off" {
         return true;
@@ -533,7 +491,6 @@ pub(package) fn dispatch_ok(spec: str, err: &mut String) bool {
     return true;
 }
 
-// The name of instruction set `arch`, for a diagnostic.
 const fn isa_name(arch: i32) str<'static> {
     if arch < 0 {
         return "this instruction set";
@@ -541,7 +498,7 @@ const fn isa_name(arch: i32) str<'static> {
     return tgt::isa(arch).name;
 }
 
-/// The row whose `cpu::Feature` variant is `name`, or -1.
+/// Return the row index whose `std::cpu::Feature` variant equals `name`, or `-1` on miss.
 pub(package) const fn find_variant(name: str) i32 {
     let t: []CpuFeature = CPU_FEATURES;
     for i in 0..FEATURE_COUNT {
@@ -552,7 +509,6 @@ pub(package) const fn find_variant(name: str) i32 {
     return -1;
 }
 
-/// The feature names of instruction set `arch`, comma-separated, for a diagnostic.
 fn names_of(arch: i32) String {
     let t: []CpuFeature = CPU_FEATURES;
     let mut out = String::new();
@@ -567,12 +523,8 @@ fn names_of(arch: i32) String {
     return out;
 }
 
-/// Apply the comma list `spec` to `s` in order: `+name` or `name` enables, `-name` disables, a level
-/// name (`x86-64-v3`) enables the level's features, for
-/// platform `target` and instruction set `arch` (`target::table` indexes, -1 unknown). An unknown
-/// name, a feature no machine of the target has, the disabling of a baseline feature, or (when
-/// `strict`) a feature of another instruction set puts the diagnostic in `err` and returns false; a
-/// lenient list skips another instruction set's features.
+/// Apply a comma-separated feature/level list (`+feat`, `feat`, `-feat`, level name) to `s` in order.
+/// Errors: writes a diagnostic to `err` and returns false on unknown/unsupported names, baseline removal, or cross-ISA features when `strict` is set.
 pub(package) fn apply(spec: str, target: i32, arch: i32, strict: bool, s: &mut CpuFeatureSet, err: &mut String) bool {
     let t: []CpuFeature = CPU_FEATURES;
     let aname = isa_name(arch);
@@ -593,7 +545,6 @@ pub(package) fn apply(spec: str, target: i32, arch: i32, strict: bool, s: &mut C
             continue;
         }
         if item.starts_with("x86-64") {
-            // A level: its features.
             if !level(item, arch, strict, s, err) {
                 return false;
             }
@@ -635,15 +586,8 @@ pub(package) fn apply(spec: str, target: i32, arch: i32, strict: bool, s: &mut C
     return true;
 }
 
-/// The C flags of the features of `s` for platform `target` and instruction set `arch`, in table order,
-/// each after a space. An
-/// x86_64 set names its level, never the C compiler's default (Ubuntu 26.04's GCC on the hosted runners
-/// defaults to `x86-64-v3`): `-march=x86-64-vN` for the largest level it holds, else `-march=x86-64`,
-/// then `-m<feature>` for each other feature, the platform baseline's included. The
-/// aarch64 features beyond the target's baseline make one flag: the target's `-mcpu` when it has one
-/// (macOS: a plain `-march` lowers the tuning) and each extra extension; elsewhere `-march=` the lowest architecture
-/// every feature's `level` allows (`armv8.2-a`, `armv8.1-a` or `armv8-a`), then each enabled extension
-/// that architecture lacks.
+/// Append C compiler flags for `s` on `(target, arch)` in table order, each prefixed by a space.
+/// Note: x86_64 always emits an explicit `-march=x86-64[-vN]` so the host C compiler default never leaks into codegen.
 pub(package) fn push_c_flags(s: CpuFeatureSet, target: i32, arch: i32, out: &mut String) {
     let t: []CpuFeature = CPU_FEATURES;
     let mut b = NONE;
@@ -652,8 +596,6 @@ pub(package) fn push_c_flags(s: CpuFeatureSet, target: i32, arch: i32, out: &mut
         b = r.features;
         mcpu = r.mcpu;
     }
-    // x86_64: `-march=` the largest psABI level the set holds (the base level for a set with the
-    // baseline), then the flag of each other feature.
     let xl: []u64 = X_LEVELS;
     let mut lv: usize = 3;
     while lv > 0 && (s.w[0] & xl[lv]) != xl[lv] {
@@ -707,8 +649,7 @@ pub(package) fn push_c_flags(s: CpuFeatureSet, target: i32, arch: i32, out: &mut
     }
 }
 
-// Whether a feature of `s` before row `i` has row `i`'s C flag (FEAT_PMULL and FEAT_AES share `+aes`): the
-// flag is out once.
+// Deduplicates shared C flags across rows (e.g. `pmull` and `aes` both emit `+aes`).
 const fn flag_before(s: CpuFeatureSet, i: usize) bool {
     let t: []CpuFeature = CPU_FEATURES;
     for j in 0..i {
@@ -719,11 +660,7 @@ const fn flag_before(s: CpuFeatureSet, i: usize) bool {
     return false;
 }
 
-/// The C `target` attribute argument of a function whose effective features are `s` (closed) in a
-/// build of features `build` for platform `target`, for each of `s`'s features the build lacks;
-/// nothing when it lacks none. x86_64: `target("sse4.2,avx,avx2")`, the flags' names. aarch64:
-/// clang adds `+dotprod`; GCC names the architecture level of the build flag for `s` too
-/// (binutils assembles an extension only at its level; `SC_TGT_A64` of the runtime header chooses).
+/// Append a C `target(...)` attribute covering features present in closed set `s` but absent from `build`.
 pub(package) fn push_target_attr(s: CpuFeatureSet, build: CpuFeatureSet, target: i32, out: &mut String) {
     let t: []CpuFeature = CPU_FEATURES;
     let mut a64 = false;
@@ -751,9 +688,8 @@ pub(package) fn push_target_attr(s: CpuFeatureSet, build: CpuFeatureSet, target:
     let mut g = String::new();
     let sme = find("sme", arch);
     if sme >= 0 && has(sa, sme as usize) {
-        // GCC 13 has no SME: its form (`g13`) leaves the SME features out, as std's SME kernels are
-        // assembly and the attribute only lets the C compiler use the features. `SC_TGT_A64_SME` adds
-        // the SVE2 that GCC 15 requires beside SME.
+        // GCC 13 rejects SME in target attributes and GCC 15 requires SVE2 alongside SME;
+        // `SC_TGT_A64_SME` selects the matching attribute spelling per C compiler version.
         push_c_flags(sa, target, arch, &mut g);
         let mut rest = sa;
         for i in 0..FEATURE_COUNT {
@@ -779,7 +715,6 @@ pub(package) fn push_target_attr(s: CpuFeatureSet, build: CpuFeatureSet, target:
     out.format_into("target(SC_TGT_A64(\"{}\", \"{}\"))", names.as_str(), g.as_str().slice(3, g.len()));
 }
 
-// The rows of instruction set `arch`, as a mask of the first word.
 const fn arch_mask(arch: i32) u64 {
     let t: []CpuFeature = CPU_FEATURES;
     let mut m: u64 = 0;
@@ -791,10 +726,8 @@ const fn arch_mask(arch: i32) u64 {
     return m;
 }
 
-/// One row of a package's backend table: a `@simd_impl` function `module`/`node` and its key, `op |
-/// T << 16 | R << 24 | N << 32` (`ir::OP_*`, the vector operand's lane builtin `T` and lanes `N`,
-/// the result's lane or scalar builtin `R`, the index lanes' for a run-time index), with the
-/// feature set it needs, closed under `implies`.
+/// Package backend-table entry for a `@simd_impl` function.
+/// `key` packs `op | (T << 16) | (R << 24) | (N << 32)` and `features` is implication-closed.
 pub(package) struct SimdEntry {
     pub(package) key: u64,
     pub(package) fs: CpuFeatureSet,

@@ -1,12 +1,10 @@
-// Token is a packed u64, not a struct: bits 0-31 = start byte offset, 32-55 = length, 56-63 =
-// TokenType. No text is stored; a token's span indexes the source buffer. Invariants: a lexeme is
-// < 2^24 bytes long and TokenType fits in 8 bits.
+// Packed 64-bit tokens (bits 0..32 start offset, 32..56 byte length, 56..64 `TokenType`),
+// half-open byte `Span`s indexing the source buffer, and shared literal decoders.
+// Invariants: every lexeme is at most `TOKEN_MAX_LEN` (< 2^24) bytes and `TokenType` fits in 8 bits.
 import lexer::token_type as *;
 import utils::persist as *;
 
-// `@derive(Copy)` restates the derivation for the bootstrap compiler, which checks a `Copy` bound against
-// written conformances only.
-/// Half-open byte range [start, end) into a source buffer.
+// Bootstrap constraint: the release compiler checks `Copy` bounds against written conformances.
 @derive(Copy)
 pub(package) struct Span {
     pub(package) start: u32,
@@ -16,12 +14,10 @@ pub(package) struct Span {
 extend Span as PlainPersist {}
 
 extend Span {
-    /// The range [start, end); no ordering check.
     pub(package) const fn new(start: u32, end: u32) Span {
         return Span { start: start, end: end };
     }
 
-    /// The zero-length range at offset 0.
     pub(package) const fn empty() Span {
         return Span { start: 0, end: 0 };
     }
@@ -29,47 +25,39 @@ extend Span {
 
 pub(package) type Token = u64;
 
-/// The longest lexeme a Token can hold (24-bit length field).
+/// Maximum lexeme byte length encodable in a `Token`'s 24-bit length field.
 pub(package) const TOKEN_MAX_LEN: usize = 0xFFFFFF;
 
 extend Token {
-    /// Packs (kind, start, len). `len` must be at most TOKEN_MAX_LEN: it is stored in 24 bits, and a
-    /// larger value would bleed into the kind bits (len() masks on read; new() does not). The lexer
-    /// rejects longer lexemes.
+    /// Pack `(kind, start, len)` into a `Token`. Caller must enforce `len <= TOKEN_MAX_LEN`;
+    /// larger values bleed into the `kind` bits because `new` does not mask `len`.
     pub(package) const fn new(kind: TokenType, start: u32, len: u32) Token {
         return start as u64 | len as u64 << 32 | kind as u64 << 56;
     }
 
-    /// Byte offset of the lexeme's first byte.
     pub(package) const fn start(self: Self) u32 {
         return self as u32;
     }
 
-    /// Lexeme length in bytes (24-bit field).
     pub(package) const fn len(self: Self) u32 {
         return (self >> 32 & 0xFFFFFF) as u32;
     }
 
-    /// Byte offset one past the lexeme's last byte.
     pub(package) const fn end(self: Self) u32 {
         return self.start() + self.len();
     }
 
-    /// The token kind stored in the top 8 bits.
     pub(package) const fn kind(self: Self) TokenType {
         return (self >> 56) as TokenType;
     }
 
-    /// The lexeme's [start, end) range.
     pub(package) const fn span(self: Self) Span {
         return Span::new(self.start(), self.end());
     }
 }
 
-/// The scalar value of the `'x'` or `b'x'` literal spelled at `sp` in `src`: one UTF-8 sequence or one
-/// escape (`\n \r \t \\ \' \" \0 \xHH \u{H..}`). Every pass that needs a literal's value calls this, so
-/// the checker, pattern analysis, lowering and CTFE agree. None: the spelling is malformed (the lexer
-/// already reported it).
+/// Decode the scalar value of a `'x'` or `b'x'` literal at `sp` in `src`. Shared across
+/// typecheck, pattern analysis, lowering, and CTFE; returns `None` if malformed.
 pub(package) const fn char_literal_value(src: str, sp: Span) Option<i64> {
     if sp.end < sp.start + 3 || sp.end as usize > src.len() {
         return None;
@@ -78,7 +66,7 @@ pub(package) const fn char_literal_value(src: str, sp: Span) Option<i64> {
     if src[sp.start as usize] == b'b' {
         i += 1;
     }
-    let end = sp.end as usize - 1; // the closing quote
+    let end = sp.end as usize - 1;
     if i >= end {
         return None;
     }
@@ -173,7 +161,6 @@ const fn hexv(b: u8) u32 {
     return 0;
 }
 
-// Codepoint `cp` as UTF-8.
 fn push_utf8(cp: u32, dst: &mut String) {
     if cp < 0x80 {
         dst.push_byte(cp as u8);
@@ -192,8 +179,6 @@ fn push_utf8(cp: u32, dst: &mut String) {
     }
 }
 
-/// The bytes of a Super-C quoted or byte-string body (escapes intact) onto `dst`: each escape decodes
-/// to its byte(s) (`\xNN` is EXACTLY two hex digits, `\u{H..}` a codepoint as UTF-8).
 pub(package) fn str_decode(raw: str, dst: &mut String) {
     let mut i: usize = 0;
     while i < raw.len() {
@@ -228,26 +213,23 @@ pub(package) fn str_decode(raw: str, dst: &mut String) {
             }
             push_utf8(cp, dst);
         } else {
-            // `\\`, `\"`, `\'`: the escaped byte itself.
             dst.push_byte(e);
         }
     }
 }
 
-/// Decoded bytes of a `CK_STR` literal (`raw` = token spelling, `form` = `TokenType | seg << 8`)
-/// onto `out`, using `tmp` as scratch for doubled-brace collapse.
+/// Decode a `CK_STR` literal (`raw` = token text, `form` = `TokenType | seg << 8`) onto `out`,
+/// using `tmp` as scratch to collapse doubled braces in format segments.
 pub(package) fn str_const_bytes(raw: str, form: i64, tmp: &mut String, out: &mut String) {
     let tk = form & 255;
     let seg = (form & 256) != 0;
     let mut r = raw;
     if tk == TokenType::ByteStringLiteral as i64 && r.len() >= 1 && r.byte_at(0) == b'b' {
-        // Strip the `b` prefix; the quotes fall to the next check.
         r = r.slice(1, r.len());
     }
     if r.len() >= 2 && r.byte_at(0) == 34 && r.byte_at(r.len() - 1) == 34 {
         r = r.slice(1, r.len() - 1);
     } else if r.len() >= 5 && r.byte_at(0) == b'M' && r.byte_at(r.len() - 1) == 34 {
-        // `M`, a delimiter chain, a quote, then the outer matcher pair around the text.
         let mut q: usize = 1;
         while q < r.len() && r.byte_at(q) != 34 {
             q += 1;
@@ -278,7 +260,6 @@ pub(package) fn str_const_bytes(raw: str, form: i64, tmp: &mut String, out: &mut
     }
 }
 
-// Are `o` and `c` a matchertext matcher pair?
 const fn mt_pair(o: u8, c: u8) bool {
     return o == b'(' && c == b')' || o == b'[' && c == b']' || o == b'{' && c == b'}';
 }

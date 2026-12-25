@@ -1,4 +1,7 @@
-// Hardware SSE2/SSE4.1/AVX2/AVX-512 SIMD predicates and emitter for `target::x64mir` (`MI_SIMD`).
+// Hardware SSE2/SSE4.1/AVX2/AVX-512 SIMD capability predicates and post-RA `MI_SIMD` emitter
+// for `target::x64mir`. Predicates decide which vector LIR ops stay native vs scalar-lowered;
+// `x64mir_isel` must declare the matching `CLOB_*` scratch masks with `MIF_EARLY_CLOB` in
+// `MirSimd.clob` for every scratch register an `MS_*` emitter clobbers.
 import lir::ir as *;
 import codegen::live as lv;
 import codegen::place as place;
@@ -7,10 +10,10 @@ import target::x64mir as m;
 import ast::ast as ast;
 import ir::core as core;
 
-// Caller-saved scratch registers on BOTH SysV and Win64 (reserved via `MirSimd.clob` + `MIF_EARLY_CLOB`).
-pub(package) const SV0: u8 = 3; // xmm3 / ymm3 / zmm3
-pub(package) const SV1: u8 = 4; // xmm4 / ymm4 / zmm4
-pub(package) const SV2: u8 = 5; // xmm5 / ymm5 / zmm5
+// Scratch registers caller-saved on both SysV and Win64 (reserved via `MirSimd.clob` + `MIF_EARLY_CLOB`).
+pub(package) const SV0: u8 = 3;
+pub(package) const SV1: u8 = 4;
+pub(package) const SV2: u8 = 5;
 pub(package) const SG0: u8 = x::R10;
 pub(package) const SG1: u8 = x::R11;
 
@@ -19,8 +22,6 @@ pub(package) const CLOB_V2: u64 = 1u64 << (m::FP_BASE + SV0 as u32) as u64 | 1u6
 pub(package) const CLOB_V3: u64 = CLOB_V2 | 1u64 << (m::FP_BASE + SV2 as u32) as u64;
 pub(package) const CLOB_G1: u64 = 1u64 << SG1 as u64;
 pub(package) const CLOB_G2: u64 = 1u64 << SG0 as u64 | 1u64 << SG1 as u64;
-
-// ---- Shared SIMD register/capability predicates ----
 
 pub(package) const fn in_reg_of(cpu: Cpu, t: u8) bool {
     return place::in_vreg(t) || is_vec(t) && (cpu.vector >= 32 && type_bytes(t, 8) == 32 || cpu.vector == 64 && type_bytes(
@@ -638,12 +639,12 @@ const fn idiom_reg_of(cpu: Cpu, b: &Body, t: Inst) bool {
     return is_int(lt) && type_bytes(lt, 8) <= 2 && (nb == 16 && place::in_vreg(t.ty) || nb > 16 && in_reg_of(cpu, t.ty));
 }
 
-/// Whether `O_VOP` instruction `t` lowers purely in registers without runtime helper calls.
+/// Return true when `O_VOP` instruction `t` lowers purely in registers without runtime helper calls.
 pub(package) const fn vop_in_reg(cpu: Cpu, b: &Body, t: Inst) bool {
     return ext_reg_of(cpu, t) || idiom_reg_of(cpu, b, t) || float_reg_of(cpu, b, t) || vop_reg_of(cpu, b, t);
 }
 
-/// Whether the x86-64 generator keeps `O_VOP` or vector conversion `t` for SSE/AVX lowering.
+/// Return true when x86-64 keeps `O_VOP` or vector conversion `t` for native SSE/AVX/AVX-512 lowering instead of scalarizing in `codegen::vscalar`.
 pub(package) const fn keeps_vop(cpu: Cpu, b: &Body, _i: u32, t: Inst) bool {
     if t.op != O_VOP {
         return conv_reg_of(cpu, b, t);
@@ -676,8 +677,6 @@ pub(package) const fn keeps_vop(cpu: Cpu, b: &Body, _i: u32, t: Inst) bool {
     let mut un = false;
     return is_vec(vt) && type_bytes(vt, 8) >= 8 && sse_of_simd(c, lane_type(vt), (t.aux & VOP_SIGNED) != 0, &mut un) != NONE;
 }
-
-// ---- Low-level register helpers ----
 
 fn reloc_rip(cr: &mut place::Core, c: &x::Code, kind: u8, sym: u32, addend: i64) {
     cr.rels.push(place::CRel { at: c.len() - 4, kind: kind, sym: sym, addend: addend - 4 });
@@ -1135,7 +1134,6 @@ fn emit_vcmp_reg(c: &mut x::Code, cfg: &m::MirCfg, cc: u16, vt: u8, rd: u8, rx0:
         }
         return;
     }
-    // SSE2 / SSE4.1 (8B or 16B).
     let mut r_y = ry;
     if rd == ry && rd != rx {
         c.vmov(SV2, ry);
@@ -1208,8 +1206,6 @@ fn emit_vcmp_reg(c: &mut x::Code, cfg: &m::MirCfg, cc: u16, vt: u8, rd: u8, rx0:
     }
 }
 
-// ---- Individual MS_* Emitters ----
-
 fn emit_vec_bin(ms: &m::MirSimd, ins: &m::MInst, c: &mut x::Code, cfg: &m::MirCfg) bool {
     let rd = (ins.dst - m::FP_BASE) as u8;
     let rx = (ins.src0 - m::FP_BASE) as u8;
@@ -1223,7 +1219,6 @@ fn emit_vec_bin(ms: &m::MirSimd, ins: &m::MInst, c: &mut x::Code, cfg: &m::MirCf
     let eb = type_bytes(lt, 8);
     let nb = type_bytes(ms.ty, 8);
 
-    // SSE3 / AVX `addsubps` / `addsubpd` (`aux == 0x100`).
     if ms.aux == 0x100 {
         let pfx: u32 = ast::pick(lt == T_F64, 0x66u32, 0xF2u32);
         if cfg.avx || nb == 32 {
@@ -1243,7 +1238,6 @@ fn emit_vec_bin(ms: &m::MirSimd, ins: &m::MInst, c: &mut x::Code, cfg: &m::MirCf
         return true;
     }
 
-    // Immediate shift (`imm0 != NONE`) or AVX2 / AVX-512 variable lane shift.
     if op == O_SHL || op == O_LSHR || op == O_ASHR {
         if ms.imm0 != NONE as u64 {
             if op == O_ASHR && eb == 8 {
@@ -1279,7 +1273,6 @@ fn emit_vec_bin(ms: &m::MirSimd, ins: &m::MInst, c: &mut x::Code, cfg: &m::MirCf
             return true;
         }
         if eb == 2 {
-            // AVX-512BW: vpsllvw (12), vpsrlvw (10), vpsravw (11) with EVEX.66.0F38.W1.
             let opc: u32 = if op == O_SHL {
                 0x12
             } else if op == O_LSHR {
@@ -1305,7 +1298,6 @@ fn emit_vec_bin(ms: &m::MirSimd, ins: &m::MInst, c: &mut x::Code, cfg: &m::MirCf
         return true;
     }
 
-    // 32-bit high product (`O_MULHS` / `O_MULHU`, 16B/32B/64B).
     if (op == O_MULHS || op == O_MULHU) && eb == 4 && !is_float(lt) {
         let sg = op == O_MULHS;
         if nb == 64 {
@@ -1383,7 +1375,6 @@ fn emit_vec_bin(ms: &m::MirSimd, ins: &m::MInst, c: &mut x::Code, cfg: &m::MirCf
         return true;
     }
 
-    // 32-bit 16B integer multiply (`O_MUL`, 16B SSE2/SSE4.1/AVX2).
     if op == O_MUL && eb == 4 && nb == 16 && !is_float(lt) {
         if cfg.avx {
             c.vex_rr(0x66, 2, 0x40, false, false, rd, rx, ry);
@@ -1418,7 +1409,6 @@ fn emit_vec_bin(ms: &m::MirSimd, ins: &m::MInst, c: &mut x::Code, cfg: &m::MirCf
         return true;
     }
 
-    // 64B EVEX.512
     if nb == 64 {
         let w = evex_of_op(op, lt);
         if w == NONE {
@@ -1447,7 +1437,6 @@ fn emit_vec_bin(ms: &m::MirSimd, ins: &m::MInst, c: &mut x::Code, cfg: &m::MirCf
         return true;
     }
 
-    // 32B AVX2
     if nb == 32 {
         let w = avx_of_op(op, lt);
         if w == NONE {
@@ -1475,7 +1464,6 @@ fn emit_vec_bin(ms: &m::MirSimd, ins: &m::MInst, c: &mut x::Code, cfg: &m::MirCf
         return true;
     }
 
-    // 8B / 16B SSE2 / VEX.128
     let mut un = false;
     let w = sse_of_op(op, lt, &mut un);
     if w == NONE {
@@ -1584,7 +1572,6 @@ fn emit_vsel(ms: &m::MirSimd, ins: &m::MInst, c: &mut x::Code, cfg: &m::MirCfg) 
         c.vex_rr(0x66, 1, 0xEF, false, nb == 32, rd, ry, SV0);
         return true;
     }
-    // SSE2: rd = ry ^ ((rx ^ ry) & rm)
     c.vmov(SV0, rx);
     c.sse_rr(0x66, 0x0FEF, SV0, ry);
     c.sse_rr(0x66, 0x0FDB, SV0, rm);
@@ -2060,7 +2047,6 @@ fn emit_vconv_zmm(c: &mut x::Code, op: u8, cv_aux: u16, fb: u32, tb: u32, sb: u3
         c.evex_k_rr(0x66, 1, 0x6F, tb == 8, dll, rd, 0, SV0, 1, false);
         return;
     }
-    // O_FPTOUI: vcvttps2udq (0F 78 W0), vcvttpd2udq (0F 78 W1), vcvttpd2uqq (66 0F 78 W1), vcvttps2uqq (66 0F 78 W0).
     let pfx: u32 = ast::pick(tb == 8, 0x66u32, 0u32);
     let cvt_ll = ast::pick(!d && tb == 8, dll, sll);
     if cv_aux == CV_UNCHECKED {
@@ -2091,7 +2077,6 @@ fn emit_vconv(ms: &m::MirSimd, ins: &m::MInst, cr: &mut place::Core, c: &mut x::
     let rd = (ins.dst - m::FP_BASE) as u8;
     let rx = (ins.src0 - m::FP_BASE) as u8;
     if (ms.aux >> 25 & 1) != 0 {
-        // AVX2 3-shuffle mask narrow: `vpackssdw` + `vpacksswb` + `vpermd([0, 4, 1, 5, 0, 0, 0, 0])`.
         let ry = (ins.src1 - m::FP_BASE) as u8;
         c.vex_rr(0x66, 1, 0x6B, false, true, SV0, rx, ry);
         c.vex_rr(0x66, 1, 0x63, false, true, SV0, SV0, SV0);
@@ -2236,7 +2221,6 @@ fn emit_vconv(ms: &m::MirSimd, ins: &m::MInst, cr: &mut place::Core, c: &mut x::
                 c.vex_rr(0x66, 1, 0xEB, false, true, rd, rd, SV0);
             }
         } else {
-            // O_FPTOUI f64 -> u32 (32B -> 16B AVX2).
             let mut src = rx;
             if cv_aux != CV_UNCHECKED {
                 c.vex_rr(0x66, 1, 0xEF, false, true, SV0, SV0, SV0);
@@ -2412,7 +2396,6 @@ fn emit_vconv(ms: &m::MirSimd, ins: &m::MInst, cr: &mut place::Core, c: &mut x::
             c.sse_rr(0x66, 0x0FEB, rd, SV0);
         }
     } else {
-        // O_FPTOUI f64 -> u32 (16B -> 8B SSE2).
         c.vmov(SV2, rx);
         if cv_aux != CV_UNCHECKED {
             c.sse_rr(0x66, 0x0FEF, SV0, SV0);
@@ -2512,7 +2495,7 @@ fn emit_vdot(ms: &m::MirSimd, ins: &m::MInst, c: &mut x::Code, cfg: &m::MirCfg) 
     let eb = type_bytes(lane_type(ms.src_ty), 8);
     let sg = (ms.aux & 1) != 0;
     let zero_acc = (ms.aux & 2) != 0;
-    let mode = ms.aux >> 8 & 3; // 0=general, 1=vnni(rb=u,rc=s), 2=maddubsw(rb=u,rc=s)
+    let mode = ms.aux >> 8 & 3;
     if eb == 2 {
         if zero_acc {
             op3(c, 1, 0xF5, false, nb, cfg.avx, rd, rb, rc, SV0);
@@ -2947,7 +2930,6 @@ fn emit_vop_idiom(
     let eb = type_bytes(lt, 8);
     let nb = type_bytes(ms.ty, 8);
 
-    // 1: bswap (`swaps_bytes`)
     if sub_k == 1 {
         if nb >= 32 || cfg.cpu.vtbl {
             let (w0, w1) = if eb == 2 {
@@ -2988,18 +2970,15 @@ fn emit_vop_idiom(
         c.sse_rr(0x66, 0x0FEB, rd, SV0);
         return true;
     }
-    // 2: clz (AVX-512CD vplzcntd/q)
     if sub_k == 2 {
         let ll = ast::pick(nb == 16, 0u32, ast::pick(nb == 32, 1u32, 2u32));
         c.evex_r(0x66, 2, 0x44, eb == 8, ll, rd, 0, rx);
         return true;
     }
-    // 3: vpermd (AVX2 permutes_lanes)
     if sub_k == 3 {
         c.vex_rr(0x66, 2, 0x36, false, true, rd, ry, rx);
         return true;
     }
-    // 4: shuffle_bytes (`looks_up_bytes`, PSHUFB)
     if sub_k == 4 {
         let small = sg;
         let mut ri = ry;
@@ -3014,7 +2993,6 @@ fn emit_vop_idiom(
         op3(c, 2, 0x00, false, nb, cfg.avx, rd, rx, ri, SV1);
         return true;
     }
-    // 5: perm (PK_DUP / PK_ROT / PK_REV / PK_ZIP / PK_TBL1 / PK_TBL2)
     if sub_k == 5 {
         let pk = (ms.aux >> 24 & 0xFF) as u8;
         let parg = ms.imm0 as u32;
@@ -3194,7 +3172,6 @@ fn emit_vop_idiom(
             }
             return true;
         }
-        // PSHUFB 1-operand (`w_len == 2`) or 2-operand (`w_len == 4`) constant byte table(s).
         let wl = ms.w_lo as usize;
         if ms.w_len == 2 {
             let k = cr.const_sym("__sc_tab.", [mf.imm_pool[wl] as u64, mf.imm_pool[wl + 1] as u64]);
@@ -3230,7 +3207,6 @@ fn emit_vop_idiom(
         }
         return false;
     }
-    // 6: integer min/max (`ext_reg`)
     if sub_k == 6 {
         let lo = cc == core::SIMD_MIN;
         let lb = eb * 8;
@@ -3246,7 +3222,6 @@ fn emit_vop_idiom(
         lane_ext(c, cfg, lo, sg, lb, nb == 32, rd, rx, ry, SV0, SV1);
         return true;
     }
-    // 7: sat_add / sat_sub / abs_diff
     if sub_k == 7 {
         let wb = (eb == 2) as u32;
         if cc == core::SIMD_SAT_ADD || cc == core::SIMD_SAT_SUB {
@@ -3284,7 +3259,6 @@ fn emit_vop_idiom(
         op3(c, 1, 0xF8 + wb, false, nb, cfg.avx, rd, SV0, SV1, SV2);
         return true;
     }
-    // 8: float_lanes (abs, floor, ceil, trunc, fma, numeric min/max)
     if sub_k == 8 {
         let dd = lt == T_F64;
         let pfx = dd as u32 * 0x66;
@@ -3329,7 +3303,6 @@ fn emit_vop_idiom(
             emit_fma_vec(c, nb, dd, rd, rx, ry, (ins.base - m::FP_BASE) as u8);
             return true;
         }
-        // Float numeric min/max (IEEE / C fmin/fmax).
         let lo = cc == core::SIMD_MIN;
         let vop_num = (ms.aux >> 24 & 1) != 0;
         let vop_first = (ms.aux >> 25 & 1) != 0;
@@ -3367,7 +3340,6 @@ fn emit_vop_idiom(
         }
         return true;
     }
-    // 9: `SIMD_COMPRESS` / `SIMD_EXPAND` in vector registers (AVX-512 `vpcompress`/`vpexpand` or LUT `pshufb`).
     if sub_k == 9 {
         let comp = cc == core::SIMD_COMPRESS;
         let rm = ins.base as u8;
@@ -3445,7 +3417,7 @@ fn lead_load(c: &mut x::Code, dst: u8, tmp: u8, base: u8, off: i32, m: u32) {
 }
 
 fn emit_vop_masked_mem(ms: &m::MirSimd, ins: &m::MInst, cr: &mut place::Core, c: &mut x::Code, cfg: &m::MirCfg) bool {
-    let mode = ms.aux & 0xFF; // 0=avx512_ld, 1=avx512_st, 2=front_ld, 3=front_st, 4=gather, 5=avx2_ld, 6=avx2_st
+    let mode = ms.aux & 0xFF;
     let r0 = ins.src0 as u8;
     if mode == 5 || mode == 6 {
         let store = mode == 6;
@@ -3888,7 +3860,7 @@ fn emit_vec_bin_bcst(
     return true;
 }
 
-/// Emit one post-RA `MI_SIMD` instruction (`mf.simds[ins.imm_idx]`) into `c`.
+/// Emit one post-RA `MI_SIMD` instruction (`mf.simds[ins.imm_idx]`) into `c`; return false if the sub-kind is unsupported.
 pub(package) fn emit_simd(mf: &m::MirFn, ins: &m::MInst, cr: &mut place::Core, c: &mut x::Code, cfg: &m::MirCfg) bool {
     if ins.imm_idx as usize >= mf.simds.len() {
         return false;

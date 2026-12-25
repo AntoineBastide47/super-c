@@ -1,79 +1,84 @@
-// Comparisons and ULP steps: exact and ordered component tests, epsilon and ULP tests on scalars, vectors
-// and matrices, and float steps by ULPs. Floats compare IEEE. The epsilon tests come in two kinds:
-// `equal_eps` is `|x - y| <= eps`, `epsilon_equal` is `|x - y| < eps`.
+// Component-wise comparisons, boolean reductions, epsilon/ULP tolerances, and ULP stepping.
+// Floating-point comparisons follow IEEE semantics (NaN is unordered).
+// Inclusive epsilon checks (`equal_eps`) test `|x - y| <= eps`; strict checks (`epsilon_equal`) test `|x - y| < eps`.
+
 import std::float as sf;
 import std::int as si;
 import std::math::scalar as *;
 import std::math::vec as *;
 import std::math::mat as *;
 
-/// A value the exact `equal` and `not_equal` take: a vector of any element type, a matrix, or a
-/// quaternion.
+/// Types supporting exact component-wise equality via [`equal`] and [`not_equal`].
 pub interface Relational: Copy {
-    /// `Vec<bool, N>` for a vector, `Vec<bool, C>` (one per column) for a matrix.
+    /// Boolean result mask matching `Self`'s shape (per column for matrices).
     type Bools;
+    /// Returns `self == y` per component (or per column for matrices).
     const fn equal(self: Self, y: Self) Self::Bools
         panics if false;
+    /// Returns `self != y` per component (or per column for matrices).
     const fn not_equal(self: Self, y: Self) Self::Bools
         panics if false;
 }
 
-/// `x[i] == y[i]` per component; per column of a matrix, all of its components.
+/// Returns `x[i] == y[i]` per component, or all-components-equal per column for matrices.
 pub const fn equal<G: Relational>(x: G, y: G) G::Bools
     panics if false
 {
     return x.equal(y);
 }
 
-/// `x[i] != y[i]` per component; per column of a matrix, any of its components.
+/// Returns `x[i] != y[i]` per component, or any-component-unequal per column for matrices.
 pub const fn not_equal<G: Relational>(x: G, y: G) G::Bools
     panics if false
 {
     return x.not_equal(y);
 }
 
-/// A value `less_than`, `less_than_equal`, `greater_than` and `greater_than_equal` take: a vector of
-/// numbers, or a quaternion. Its results are `Relational`'s `Bools`.
+/// Types supporting ordered component-wise comparisons: numeric vectors and quaternions.
 pub interface Ordered: Relational {
+    /// Returns `self < y` per component.
     const fn less_than(self: Self, y: Self) Self::Bools
         panics if false;
+    /// Returns `self <= y` per component.
     const fn less_than_equal(self: Self, y: Self) Self::Bools
         panics if false;
+    /// Returns `self > y` per component.
     const fn greater_than(self: Self, y: Self) Self::Bools
         panics if false;
+    /// Returns `self >= y` per component.
     const fn greater_than_equal(self: Self, y: Self) Self::Bools
         panics if false;
 }
 
-/// `x[i] < y[i]` per component (false where either is NaN).
+/// Returns `x[i] < y[i]` per component (`false` when either operand is NaN).
 pub const fn less_than<G: Ordered>(x: G, y: G) G::Bools
     panics if false
 {
     return x.less_than(y);
 }
 
-/// `x[i] <= y[i]` per component.
+/// Returns `x[i] <= y[i]` per component.
 pub const fn less_than_equal<G: Ordered>(x: G, y: G) G::Bools
     panics if false
 {
     return x.less_than_equal(y);
 }
 
-/// `x[i] > y[i]` per component.
+/// Returns `x[i] > y[i]` per component.
 pub const fn greater_than<G: Ordered>(x: G, y: G) G::Bools
     panics if false
 {
     return x.greater_than(y);
 }
 
-/// `x[i] >= y[i]` per component.
+/// Returns `x[i] >= y[i]` per component.
 pub const fn greater_than_equal<G: Ordered>(x: G, y: G) G::Bools
     panics if false
 {
     return x.greater_than_equal(y);
 }
 
-/// True when a component is true.
+/// Returns `true` if at least one component of `v` is `true`.
 pub const fn any<const N: usize>(v: Vec<bool, N>) bool
     ensures |r| r == exists i in 0..N { v.e[i] }
     panics if false
@@ -87,7 +92,7 @@ pub const fn any<const N: usize>(v: Vec<bool, N>) bool
     return r;
 }
 
-/// True when every component is true.
+/// Returns `true` if every component of `v` is `true`.
 pub const fn all<const N: usize>(v: Vec<bool, N>) bool
     ensures |r| r == forall i in 0..N { v.e[i] }
     panics if false
@@ -101,7 +106,7 @@ pub const fn all<const N: usize>(v: Vec<bool, N>) bool
     return r;
 }
 
-/// Each component negated.
+/// Returns the logical negation of each component of `v`.
 pub const fn not_<const N: usize>(v: Vec<bool, N>) Vec<bool, N>
     ensures |r| forall i in 0..N { r.e[i] == !v.e[i] }
     panics if false
@@ -115,74 +120,74 @@ pub const fn not_<const N: usize>(v: Vec<bool, N>) Vec<bool, N>
     return r;
 }
 
-/// A value `equal_eps` and `not_equal_eps` take with an epsilon of type `E`: a scalar with a `T`, a
-/// vector with a `T` or a vector, a matrix with a `T` or a `Vec<T, C>` (one per column), or a quaternion
-/// with a `T`.
+/// Types supporting inclusive epsilon comparisons via [`equal_eps`] and [`not_equal_eps`].
 pub interface EqualEps<E>: Copy {
-    /// `bool` for a scalar, `Vec<bool, N>` for a vector, `Vec<bool, C>` for a matrix.
+    /// Boolean result mask matching `Self`'s shape.
     type Bools;
+    /// Returns whether `self` and `y` are within `eps` (inclusive).
     fn equal_eps(self: Self, y: Self, eps: E) Self::Bools;
+    /// Returns whether `self` and `y` differ by more than `eps`.
     fn not_equal_eps(self: Self, y: Self, eps: E) Self::Bools;
 }
 
-/// `abs(x - y) <= epsilon` per component; per column of a matrix, all of its components against that
-/// column's epsilon. A NaN compares unequal. An 8- or 16-bit integer scalar subtracts in `i64`, without
-/// wrapping; a vector's components and a wider unsigned scalar wrap, and `abs` of an unsigned value is
-/// the value (`equal_eps(0u32, 1u32, 1u32)` is false). A quaternion compares strictly
-/// (`abs(x - y) < epsilon`).
+/// Returns `abs(x - y) <= eps` per component (all components per column for matrices; strict `<` for quaternions).
+///
+/// NaN compares unequal. 8- and 16-bit integer scalars widen to `i64`; wider unsigned scalars and integer vectors wrap.
 pub fn equal_eps<E, G: EqualEps<E>>(x: G, y: G, eps: E) G::Bools {
     return x.equal_eps(y, eps);
 }
 
-/// `abs(x - y) > epsilon` per component; per column of a matrix, any of its components. A NaN compares
-/// equal (the test is false).
+/// Returns `abs(x - y) > eps` per component (any component per column for matrices; NaN yields `false`).
 pub fn not_equal_eps<E, G: EqualEps<E>>(x: G, y: G, eps: E) G::Bools {
     return x.not_equal_eps(y, eps);
 }
 
-/// A value `epsilon_equal` and `epsilon_not_equal` take with an epsilon of type `E`: an f32 or f64
-/// scalar with a `T`, a vector of numbers with a `T` or a vector, or a quaternion with a `T`.
+/// Types supporting strict epsilon comparisons via [`epsilon_equal`] and [`epsilon_not_equal`].
 pub interface EpsilonEqual<E>: Copy {
-    /// `bool` for a scalar, `Vec<bool, N>` for a vector.
+    /// Boolean result mask matching `Self`'s shape.
     type Bools;
+    /// Returns `abs(self - y) < eps` per component.
     fn epsilon_equal(self: Self, y: Self, eps: E) Self::Bools;
+    /// Returns `abs(self - y) >= eps` per component.
     fn epsilon_not_equal(self: Self, y: Self, eps: E) Self::Bools;
 }
 
-/// `abs(x - y) < epsilon` per component (strict, unlike `equal_eps`).
+/// Returns `abs(x - y) < eps` per component (strict inequality, unlike [`equal_eps`]).
 pub fn epsilon_equal<E, G: EpsilonEqual<E>>(x: G, y: G, eps: E) G::Bools {
     return x.epsilon_equal(y, eps);
 }
 
-/// `abs(x - y) >= epsilon` per component.
+/// Returns `abs(x - y) >= eps` per component.
 pub fn epsilon_not_equal<E, G: EpsilonEqual<E>>(x: G, y: G, eps: E) G::Bools {
     return x.epsilon_not_equal(y, eps);
 }
 
-/// A value `equal_ulps` and `not_equal_ulps` take with a ULP count of type `U`: an f32 or f64 scalar
-/// with an `i32`, a vector with an `i32` or a `Vec<i32, N>`, a matrix with an `i32` or a `Vec<i32, C>`
-/// (one per column).
+/// Types supporting ULP-tolerance comparisons via [`equal_ulps`] and [`not_equal_ulps`].
 pub interface EqualUlps<U>: Copy {
-    /// `bool` for a scalar, `Vec<bool, N>` for a vector, `Vec<bool, C>` for a matrix.
+    /// Boolean result mask matching `Self`'s shape.
     type Bools;
+    /// Returns whether `self` and `y` agree within `max_ulps`.
     fn equal_ulps(self: Self, y: Self, max_ulps: U) Self::Bools;
+    /// Returns the negation of `equal_ulps`.
     fn not_equal_ulps(self: Self, y: Self, max_ulps: U) Self::Bools;
 }
 
-/// True when x and y have the same sign and their bit patterns differ by at most `max_ulps`. Signs
-/// differ: a scalar gives false (-0 and +0 differ), a vector component gives true when only the sign bit
-/// differs (-0 equals +0, and -1 equals 1). Per column of a matrix, all of its components.
+/// Returns `true` when `x` and `y` have matching signs and differ by at most `max_ulps` ULPs.
+///
+/// Opposite signs return `false` for scalars (`-0.0` vs `+0.0` is `false`), and `true` for vector components only when
+/// magnitudes match identically. Matrices test all components in each column.
 pub fn equal_ulps<U, G: EqualUlps<U>>(x: G, y: G, max_ulps: U) G::Bools {
     return x.equal_ulps(y, max_ulps);
 }
 
-/// The negation of `equal_ulps` per component; per column of a matrix, any of its components.
+/// Returns the negation of [`equal_ulps`] per component (any component per column for matrices).
 pub fn not_equal_ulps<U, G: EqualUlps<U>>(x: G, y: G, max_ulps: U) G::Bools {
     return x.not_equal_ulps(y, max_ulps);
 }
 
-/// Each component's next value toward the largest finite value (`T::max_finite()`), so the largest
-/// finite value and +inf give the largest finite value.
+/// Steps each component one representable value toward `T::max_finite()`.
+///
+/// `T::max_finite()` and `+inf` return `T::max_finite()`.
 pub fn next_float<T: Float, G: Gen<T>>(x: G) G {
     let mut r = x;
     for i in 0..G::len() {
@@ -191,8 +196,9 @@ pub fn next_float<T: Float, G: Gen<T>>(x: G) G {
     return r;
 }
 
-/// Each component's next value toward the smallest positive normal value (`T::min_positive()`): values
-/// above it step down, values below it (zero, subnormals, negative values) step up.
+/// Steps each component one representable value toward `T::min_positive()`.
+///
+/// Values above `T::min_positive()` step down; values below it (zero, subnormals, negatives) step up.
 pub fn prev_float<T: Float, G: Gen<T>>(x: G) G {
     let mut r = x;
     for i in 0..G::len() {
@@ -201,37 +207,43 @@ pub fn prev_float<T: Float, G: Gen<T>>(x: G) G {
     return r;
 }
 
-/// A value `next_float_ulps` and `prev_float_ulps` take with a ULP count of type `U`: an f32 or f64
-/// scalar with an `i32`, a vector with an `i32` or a `Vec<i32, N>`.
+/// Float scalar or vector types supporting multi-ULP stepping via [`next_float_ulps`] and [`prev_float_ulps`].
 pub interface FloatUlps<U>: Copy {
+    /// Applies [`next_float`] `ulps` times.
     fn next_float_ulps(self: Self, ulps: U) Self;
+    /// Applies [`prev_float`] `ulps` times.
     fn prev_float_ulps(self: Self, ulps: U) Self;
 }
 
-/// `next_float` applied `ulps` times per component. Panics: a negative count.
+/// Applies [`next_float`] `ulps` times per component.
+///
+/// Panics: if any count in `ulps` is negative.
 pub fn next_float_ulps<U, G: FloatUlps<U>>(x: G, ulps: U) G {
     return x.next_float_ulps(ulps);
 }
 
-/// `prev_float` applied `ulps` times per component. Panics: a negative count.
+/// Applies [`prev_float`] `ulps` times per component.
+///
+/// Panics: if any count in `ulps` is negative.
 pub fn prev_float_ulps<U, G: FloatUlps<U>>(x: G, ulps: U) G {
     return x.prev_float_ulps(ulps);
 }
 
-/// A value `float_distance` takes: an f32, f64 or `Float<E, F>` scalar or vector.
+/// Float scalar or vector types supporting [`float_distance`].
 pub interface FloatDistance: Copy {
-    /// `i32` for f32, `i64` for f64, `Int<1 + E + F>` for `Float<E, F>`; a vector of those for a vector.
+    /// Same-shape signed integer type holding the bit-pattern distance.
     type Distance;
+    /// Returns `abs(bits_int(self) - bits_int(y))` per component.
     fn float_distance(self: Self, y: Self) Self::Distance;
 }
 
-/// `abs(xi - yi)` per component, with xi and yi the bit patterns as signed integers. Opposite signs far
-/// apart overflow: a trap in a profile with overflow checks.
+/// Returns `abs(xi - yi)` per component where `xi` and `yi` are signed integer bit patterns.
+///
+/// Widely separated opposite-sign floats overflow and trap in checked-overflow profiles.
 pub fn float_distance<G: FloatDistance>(x: G, y: G) G::Distance {
     return x.float_distance(y);
 }
 
-// `x >= 0 ? x : -x` for a signed type or a float (-0 stays -0), `x` for an unsigned one.
 fn scalar_abs<T: Scalar>(x: T) T {
     if !T::is_signed() || x.greater_equal(T::zero()) {
         return x;
@@ -239,12 +251,10 @@ fn scalar_abs<T: Scalar>(x: T) T {
     return -x;
 }
 
-// The scalar ULP test: false on different signs (`ulp_distance` is then past every count).
 fn scalar_equal_ulps<T: Float>(x: T, y: T, max_ulps: i32) bool {
     return max_ulps >= 0 && x.ulp_distance(y) <= max_ulps as u64;
 }
 
-// The ULP test of one vector component: on different signs, equal mantissas and exponents.
 fn component_equal_ulps<T: Float>(x: T, y: T, max_ulps: i32) bool {
     let d = x.ulp_distance(y);
     if d == u64::MAX {
@@ -253,7 +263,6 @@ fn component_equal_ulps<T: Float>(x: T, y: T, max_ulps: i32) bool {
     return max_ulps >= 0 && d <= max_ulps as u64;
 }
 
-// `x` moved `n` times to its next value toward `toward`.
 fn step_ulps<T: Float>(x: T, n: i32, toward: T) T {
     assert(n >= 0, "next_float_ulps / prev_float_ulps: negative ULP count");
     let mut t = x;
@@ -289,7 +298,7 @@ extend<T: Elem, const N: usize> Vec<T, N> as Relational {
     }
 }
 
-/// Recursive element-wise equality over the first `n` rows of two columns.
+/// Specification of element-wise equality over the first `n` rows of two columns.
 pub spec fn col_all_eq<T: Scalar, const R: usize>(a: Vec<T, R>, b: Vec<T, R>, n: usize) bool
     requires n <= R
     decreases n
@@ -300,7 +309,7 @@ pub spec fn col_all_eq<T: Scalar, const R: usize>(a: Vec<T, R>, b: Vec<T, R>, n:
     return col_all_eq(a, b, n - 1) && a.e[n - 1].equal(b.e[n - 1]);
 }
 
-/// Recursive element-wise inequality over the first `n` rows of two columns.
+/// Specification of element-wise inequality over the first `n` rows of two columns.
 pub spec fn col_any_neq<T: Scalar, const R: usize>(a: Vec<T, R>, b: Vec<T, R>, n: usize) bool
     requires n <= R
     decreases n
@@ -474,7 +483,6 @@ extend<T: Scalar> T as EqualEps<T> {
     }
 }
 
-// An 8- or 16-bit integer scalar subtracts in `i64`, so `x - y` does not wrap.
 fn promotes<T: Scalar>() bool {
     return !T::is_float() && sizeof(T) < 4;
 }
@@ -628,7 +636,6 @@ extend f64 as FloatDistance {
     }
 }
 
-// A `Float<E, F>`'s distance is its bits as an `Int<1 + E + F>`.
 extend<const E: usize, const F: usize, const FAM: sf::FloatFamily> sf::Float<E, F, FAM> as FloatDistance {
     type Distance = si::Int<{1 + E + F}>;
     pub fn float_distance(self: sf::Float<E, F, FAM>, y: sf::Float<E, F, FAM>) si::Int<{1 + E + F}> {
@@ -658,7 +665,6 @@ extend<const N: usize> Vec<f64, N> as FloatDistance {
     }
 }
 
-// The vectors of the std float aliases (a conformance cannot target `Vec<Float<E, F>, N>` for every format).
 extend<const N: usize> Vec<sf::f16, N> as FloatDistance {
     type Distance = Vec<si::Int<16>, N>;
     pub fn float_distance(self: Vec<sf::f16, N>, y: Vec<sf::f16, N>) Vec<si::Int<16>, N> {

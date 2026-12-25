@@ -1,16 +1,15 @@
-// The LIR text parser: reads `lir::print`'s text form back into a package. One pass, one line at a time,
-// no backtracking: each line is a declaration, a block header or one instruction. A value used before its
-// definition (a loop's edge argument) is patched when the body ends, since the printer numbers values in
-// text order. The parser checks syntax and table references only; the verifier checks meaning. It stops at
-// the first error, which names the line and column, and rejects a body past the verifier's limits while
-// it reads, so its memory is bounded by the input.
+// Single-pass line-oriented parser for `lir::print`'s text format. Consumes LIR text and
+// produces a `Package` (or the first `line:col: message` syntax error in `err`). Checks syntax,
+// table bounds, and verifier size limits only; forward value uses are patched at body end, and
+// callers must run `lir::verify::check` for semantic validity.
 import ast::ast as ast;
 import lir::ir as *;
 import lir::verify as verify;
 import ir::core as core;
 import utils::names as nm;
 
-/// The parse of `text`: the package, or the first error (`line:col: what`) in `err`.
+/// Parse LIR text `text` into a `Package`, or write the first `line:col` error to `err` and
+/// return `None`. Rejects bodies exceeding `lir::verify` size limits while parsing.
 pub(package) fn parse(text: str, err: &mut String) Option<Package> {
     let mut ps = Parser::new(text);
     return ps.run(err);
@@ -18,26 +17,25 @@ pub(package) fn parse(text: str, err: &mut String) Option<Package> {
 
 struct Parser<'a> {
     text: str<'a>,
-    at: usize, // the next byte
+    at: usize,
     line_start: usize,
     line_end: usize,
     line_no: u32,
     why: str<'static>,
     pkg: Package,
     body: Body,
-    sym: u32, // the symbol of the body being read, NONE outside one
-    file: u32, // the body's file
-    vmap: Vector<u32>, // printed value number -> value id, NONE before its definition
-    fixes: Vector<Fix>, // operands that hold a printed number, to patch at the end of the body
-    sfixes: Vector<u32>, // the scopes whose root holds a printed number, to patch at the end of the body
-    smap: Vector<Scope>, // per inline site read: its location's `lines` entry (`site`), place (`group`)
-    // and own `lines` entry (`root`)
-    ord: u32, // the place (`#<n>`) of the inline site `line_end_site` read
-    lays: Vector<u32>, // printed layout number -> pool index
-    words: Vector<u32>, // scratch
-    parts: Vector<str<'a>>, // the current mnemonic's opcode and suffixes
-    ops: Map<u64, u8>, // the hash of each opcode's name -> the opcode
-    vops: Map<u64, u16>, // the hash of each vector operation's name -> its code
+    sym: u32,
+    file: u32,
+    vmap: Vector<u32>,
+    fixes: Vector<Fix>,
+    sfixes: Vector<u32>,
+    smap: Vector<Scope>,
+    ord: u32,
+    lays: Vector<u32>,
+    words: Vector<u32>,
+    parts: Vector<str<'a>>,
+    ops: Map<u64, u8>,
+    vops: Map<u64, u16>,
 }
 
 extend<'a> Parser<'a> {
@@ -67,7 +65,6 @@ extend<'a> Parser<'a> {
         return false;
     }
 
-    // Move to the next line; false at the end of the text.
     const fn next_line(self: &mut Self) bool {
         if self.line_no != 0 {
             self.at = self.line_end + 1;
@@ -85,7 +82,6 @@ extend<'a> Parser<'a> {
         return true;
     }
 
-    // The next byte of the line, 0 at its end or at a comment.
     const fn peek(self: &Self) u8 {
         if self.at >= self.line_end {
             return 0;
@@ -100,7 +96,6 @@ extend<'a> Parser<'a> {
         }
     }
 
-    // Skip spaces, then the byte `c` if it is next.
     const fn eat(self: &mut Self, c: u8) bool {
         self.skip_spaces();
         if self.peek() == c {
@@ -114,7 +109,6 @@ extend<'a> Parser<'a> {
         return self.eat(c) || self.fail(why);
     }
 
-    // The next word: letters, digits, `_`, `.`, `$` and `-`.
     const fn word(self: &mut Self) str<'a> {
         self.skip_spaces();
         let s = self.at;
@@ -124,7 +118,6 @@ extend<'a> Parser<'a> {
         return self.text.slice(s, self.at);
     }
 
-    // Whether the next word is `w` (consumed when it is).
     const fn keyword(self: &mut Self, w: str) bool {
         let save = self.at;
         if self.word() == w {
@@ -138,7 +131,6 @@ extend<'a> Parser<'a> {
         return self.keyword(w) || self.fail(why);
     }
 
-    // A decimal integer, signed.
     const fn int(self: &mut Self, out: &mut i64) bool {
         self.skip_spaces();
         let neg = self.peek() == b'-';
@@ -178,7 +170,6 @@ extend<'a> Parser<'a> {
         return true;
     }
 
-    // `0x` and hexadecimal digits.
     const fn hex(self: &mut Self, out: &mut u64) bool {
         self.skip_spaces();
         if self.peek() != b'0' || self.at + 1 >= self.line_end || self.text.byte_at(self.at + 1) != b'x' {
@@ -201,7 +192,6 @@ extend<'a> Parser<'a> {
         return true;
     }
 
-    // `<prefix><n>`: a numbered name such as `v3`, `b0`, `s2`, `f1`, `l0`.
     const fn numbered(self: &mut Self, prefix: u8, out: &mut u32) bool {
         self.skip_spaces();
         if self.peek() != prefix {
@@ -211,7 +201,6 @@ extend<'a> Parser<'a> {
         return self.uint(out);
     }
 
-    // A string literal into `out`.
     fn quoted(self: &mut Self, out: &mut String) bool {
         self.skip_spaces();
         if self.peek() != b'"' {
@@ -249,7 +238,6 @@ extend<'a> Parser<'a> {
         return self.fail("unterminated string literal");
     }
 
-    // `@name` or `@"name"`, into `out`.
     fn name(self: &mut Self, out: &mut String) bool {
         if !self.expect(b'@', "expected a symbol name") {
             return false;
@@ -268,7 +256,6 @@ extend<'a> Parser<'a> {
         return true;
     }
 
-    // `@name` of a declared symbol.
     fn sym_ref(self: &mut Self, out: &mut u32) bool {
         let mut nm = String::new();
         if !self.name(&mut nm) {
@@ -278,22 +265,18 @@ extend<'a> Parser<'a> {
         return *out != NONE || self.fail("no symbol of this name is declared");
     }
 
-    // A machine type.
     fn ty(self: &mut Self, out: &mut u8) bool {
         let w = self.word();
         *out = type_of_text(w);
         return *out != T_NONE || self.fail("expected a machine type");
     }
 
-    // The end of the line: an optional location, then nothing but a comment.
     const fn line_end_loc(self: &mut Self) bool {
         let mut loc = Loc { file: 0, line: 0, col: 0 };
         let mut site = Loc { file: 0, line: 0, col: 0 };
         return self.line_end_site(&mut loc, &mut site, false);
     }
 
-    // `line_end_loc`, where an instruction's location may name the call it was inlined from after an '@'
-    // (`site`, when `inst`).
     const fn line_end_site(self: &mut Self, loc: &mut Loc, site: &mut Loc, inst: bool) bool {
         self.skip_spaces();
         if self.peek() == b'!' {
@@ -312,7 +295,6 @@ extend<'a> Parser<'a> {
         return self.peek() == 0 || self.fail("unexpected text at the end of the line");
     }
 
-    // An inline site's place among the sites at its location: `#<n>`, or 0 (`ord`).
     const fn site_ord(self: &mut Self) bool {
         self.ord = 0;
         if self.peek() != b'#' {
@@ -327,7 +309,6 @@ extend<'a> Parser<'a> {
         return true;
     }
 
-    // The `lines` entry of inline site `l` with place `n`: one per site, so a scope's copy keeps its own.
     fn site_line(self: &mut Self, l: Loc, n: u32) u32 {
         for j in 0..self.smap.len() {
             let m = self.body.lines[self.smap[j].site as usize];
@@ -341,7 +322,6 @@ extend<'a> Parser<'a> {
         return at;
     }
 
-    // A location: an optional file and ':', then a line and a column.
     const fn loc_text(self: &mut Self, loc: &mut Loc) bool {
         let mut f = self.file;
         if self.peek() == b'f' {
@@ -595,7 +575,6 @@ extend<'a> Parser<'a> {
         return true;
     }
 
-    // A header line of the body: `file`, `layout`, `sig` or `slot`; else an instruction.
     fn body_line(self: &mut Self) bool {
         if self.sym == NONE {
             return self.fail("an indented line outside a function");
@@ -627,7 +606,6 @@ extend<'a> Parser<'a> {
                 return self.line_end_loc();
             }
             if w == "ref" {
-                // `ref p<k> <bytes> [inner] [noalias] [readonly]`: what signature parameter k points to.
                 let mut k: u32 = 0;
                 let mut n: u32 = 0;
                 if !self.numbered(b'p', &mut k) || !self.uint(&mut n) || n > REF_BYTES || k >= 65536 {
@@ -652,7 +630,6 @@ extend<'a> Parser<'a> {
                 return self.line_end_loc();
             }
             if w == "owned" {
-                // `owned p<k> <offset>`: an `@owned` pointer field of parameter k's referent.
                 let mut k: u32 = 0;
                 let mut off: u32 = 0;
                 if !self.numbered(b'p', &mut k) || !self.uint(&mut off) || k >= 65536 {
@@ -662,7 +639,6 @@ extend<'a> Parser<'a> {
                 return self.line_end_loc();
             }
             if w == "bool" {
-                // `bool p<k>`: signature parameter k holds 0 or 1.
                 let mut k: u32 = 0;
                 if !self.numbered(b'p', &mut k) || k >= 64 {
                     return self.fail("expected 'bool p<parameter>', a parameter below 64");
@@ -671,8 +647,6 @@ extend<'a> Parser<'a> {
                 return self.line_end_loc();
             }
             if w == "range" {
-                // `range p<k>|ret s|u <lo> <hi>`: signature parameter k (or return value) holds a value from
-                // lo to hi, signed or unsigned, for the whole call.
                 let mut k: u32 = 0;
                 let mut lo: i64 = 0;
                 let mut hi: i64 = 0;
@@ -779,7 +753,6 @@ extend<'a> Parser<'a> {
                 return self.line_end_loc();
             }
             if w == "fmath" {
-                // `fmath <bits>`: the float rewrites (`FM_*`) the body allows.
                 let mut k: u32 = 0;
                 if !self.uint(&mut k) || k > 255 {
                     return self.fail("expected 'fmath <bits>', at most 255");
@@ -788,12 +761,10 @@ extend<'a> Parser<'a> {
                 return self.line_end_loc();
             }
             if w == "ct" {
-                // `ct`: a `@constant_time` function's body (`Body.ct`).
                 self.body.ct = true;
                 return self.line_end_loc();
             }
             if w == "tail_call" {
-                // `tail_call`: a `@tail_call` function's body (`Body.tail_call`).
                 self.body.tail_call = true;
                 return self.line_end_loc();
             }
@@ -818,9 +789,6 @@ extend<'a> Parser<'a> {
                 return self.line_end_loc();
             }
             if w == "cpu" {
-                // `cpu <register bytes> <vec_bits> <vec_perm3> <vec_mulw> <vec_dot> <flags> <half>`: the
-                // processor facts of a body compiled for more features than the build (`Body.cpu`,
-                // `Cpu::of_words`).
                 let mut k: [u32; 7] = [0; 7];
                 for q in 0..7usize {
                     if !self.uint(&mut k[q]) {
@@ -835,7 +803,6 @@ extend<'a> Parser<'a> {
                 return self.line_end_loc();
             }
             if w == "scope" {
-                // `scope @<site> g<group> v<root>`: an inlined call's exclusive parameter.
                 let mut l = Loc { file: 0, line: 0, col: 0 };
                 let mut g: u32 = 0;
                 let mut v: u32 = 0;
@@ -921,7 +888,6 @@ extend<'a> Parser<'a> {
         return self.line_end_loc();
     }
 
-    // A parameter or result type: a machine type, `l<k>` or `void` (results only).
     fn param_type(self: &mut Self, out: &mut u32) bool {
         self.skip_spaces();
         if self.peek() == b'l' {
@@ -957,7 +923,6 @@ extend<'a> Parser<'a> {
         return true;
     }
 
-    // `(params) -> result`, `...` before the variadic ones (or alone at the end).
     fn signature(self: &mut Self, out: &mut u32) bool {
         if !self.expect(b'(', "expected '('") {
             return false;
@@ -1001,7 +966,6 @@ extend<'a> Parser<'a> {
         return true;
     }
 
-    // `b<k>[(v<n>: type, ...)]:[ cold][ unlikely][ novec][ epi]`.
     fn block_header(self: &mut Self) bool {
         if self.sym == NONE {
             return self.fail("a block outside a function");
@@ -1078,14 +1042,12 @@ extend<'a> Parser<'a> {
         return true;
     }
 
-    // Whether the last block ends with a terminator.
     const fn closed(self: &Self) bool {
         let n = self.body.insts.len();
         let blk = self.body.blocks[self.body.blocks.len() - 1];
         return blk.len != 0 && is_terminator(self.body.insts[n - 1].op);
     }
 
-    // Printed value `num` is value `v`: numbers come in order.
     fn define_value(self: &mut Self, num: u32, v: Value) bool {
         if num as usize != self.vmap.len() {
             return self.fail("values are numbered in order");
@@ -1094,7 +1056,6 @@ extend<'a> Parser<'a> {
         return true;
     }
 
-    // A value operand: `v<n>` (a printed number, patched later when not yet defined) or `none`.
     const fn value(self: &mut Self, out: &mut u32, fixed: &mut bool) bool {
         if self.keyword("none") {
             *out = VNONE;
@@ -1115,7 +1076,6 @@ extend<'a> Parser<'a> {
         return true;
     }
 
-    // Record a value operand (at instruction `field`, or in the pool when `pool` is true).
     fn fixed_value(self: &mut Self, at: u64, pool: bool, out: &mut u32) bool {
         let mut fx = false;
         if !self.value(out, &mut fx) {
@@ -1127,12 +1087,10 @@ extend<'a> Parser<'a> {
         return true;
     }
 
-    // A value operand in field `field` of the instruction about to be added.
     fn inst_value(self: &mut Self, field: u64, out: &mut u32) bool {
         return self.fixed_value(self.body.insts.len() as u64 << 2 | field, false, out);
     }
 
-    // A value appended to the pool.
     fn pool_value(self: &mut Self) bool {
         let mut v: u32 = 0;
         if !self.fixed_value(self.body.pool.len() as u64, true, &mut v) {
@@ -1142,7 +1100,6 @@ extend<'a> Parser<'a> {
         return true;
     }
 
-    // `b<k>[(values)]` as an edge in the pool.
     fn edge(self: &mut Self, out: &mut u32) bool {
         let mut k: u32 = 0;
         if !self.numbered(b'b', &mut k) {
@@ -1172,7 +1129,6 @@ extend<'a> Parser<'a> {
         return true;
     }
 
-    // `+n` or `-n`, or nothing: a byte offset.
     const fn offset(self: &mut Self, out: &mut u32) bool {
         self.skip_spaces();
         *out = 0;
@@ -1214,8 +1170,6 @@ extend<'a> Parser<'a> {
         let mut num = NONE;
         let mut flag = NONE;
         self.skip_spaces();
-        // A result: `v` and a digit (a mnemonic such as `vaend` also starts with `v`); a checked
-        // operation's flag after a ','.
         let nx = self.at + 1;
         if self.peek() == b'v' && nx < self.line_end && self.text.byte_at(nx) >= b'0' && self.text.byte_at(nx) <= b'9' {
             if !self.numbered(b'v', &mut num) || self.eat(b',') && !self.numbered(b'v', &mut flag) || !self.expect(
@@ -1226,7 +1180,6 @@ extend<'a> Parser<'a> {
             }
         }
         let mn = self.word();
-        // The mnemonic: the opcode, then its suffixes, each after a '.'.
         self.parts.truncate(0);
         let mut s: usize = 0;
         for k in 0..mn.len() + 1 {
@@ -1256,7 +1209,6 @@ extend<'a> Parser<'a> {
         }
         let f = op_info(op).form;
         let mut t = Inst { op: op, ty: T_NONE, aux: 0, a: VNONE, b: VNONE, c: VNONE };
-        // Suffixes before the type.
         let mut pi = first;
         if f == F_CMP {
             let mut found = false;
@@ -1374,7 +1326,6 @@ extend<'a> Parser<'a> {
             t.aux = CV_UNCHECKED;
             pi += 1;
         } else if op == O_VEXTRACT || op == O_VINSERT {
-            // The lane: decimal digits.
             let mut lane: u32 = 0;
             let d = if pi < self.parts.len() {
                 self.parts[pi]
@@ -1458,7 +1409,6 @@ extend<'a> Parser<'a> {
             return false;
         }
         let v = self.body.emit(t, self.body.loc(loc));
-        // The inline sites: one per instruction from the first one on, the earlier ones 0.
         if site.line != 0 || self.body.inl.len() != 0 {
             let sl = if site.line == 0 {
                 0u32
@@ -1537,7 +1487,6 @@ extend<'a> Parser<'a> {
             return self.inst_value(0, &mut t.a) && self.expect(b',', "expected ','") && self.inst_value(1, &mut t.b);
         }
         if f == F_SYS {
-            // The operands `sys_arity` gives, comma-separated.
             let n = sys_arity(t.aux);
             for k in 0..n {
                 if k != 0 && !self.expect(b',', "expected ','") {
@@ -1713,7 +1662,6 @@ extend<'a> Parser<'a> {
             ) && self.edge(&mut t.c)) {
                 return false;
             }
-            // `odds q`: of BR_ODDS runs, `q` take the first edge.
             if self.keyword("odds") {
                 let mut q: i64 = 0;
                 if !self.int(&mut q) || q < 0 || q > BR_ODDS as i64 {
@@ -1777,7 +1725,6 @@ extend<'a> Parser<'a> {
         return true;
     }
 
-    // A quoted text as a body message into the pool.
     fn pool_msg(self: &mut Self) bool {
         let mut m = String::new();
         if !self.quoted(&mut m) {
@@ -1788,7 +1735,6 @@ extend<'a> Parser<'a> {
         return true;
     }
 
-    // `asm "template" out["c" type, ..] in["c", ..] clobber["c", ..] (values)` (`F_ASM`).
     fn asm_operands(self: &mut Self, t: &mut Inst) bool {
         let r = self.body.pool.len() as u32;
         t.c = r;
@@ -1796,7 +1742,6 @@ extend<'a> Parser<'a> {
             return false;
         }
         self.body.pool.resize_default(self.body.pool.len() + 3);
-        // The outputs: their constraints, then their types after them.
         let mut tys = Vector::<u32>::new();
         if !self.expect_word("out", "expected 'out'") || !self.expect(b'[', "expected '['") {
             return false;
@@ -1856,8 +1801,6 @@ extend<'a> Parser<'a> {
         return true;
     }
 
-    // The values of a list after its `(` into the pool, through its `)`, counted into `n`; more than `max`
-    // is a call past the argument limit.
     fn value_list(self: &mut Self, n: &mut u32, max: u32) bool {
         if self.eat(b')') {
             return true;
@@ -1879,7 +1822,6 @@ extend<'a> Parser<'a> {
         }
     }
 
-    // Patch the forward value numbers and define the body read so far.
     fn end_body(self: &mut Self) bool {
         if self.sym == NONE {
             return true;
@@ -1895,7 +1837,6 @@ extend<'a> Parser<'a> {
                 match_field(self.body.insts[(fx.at >> 2) as usize], fx.at & 3)
             };
             if n as usize >= self.vmap.len() {
-                // Report at the use: its line and the column after the value.
                 self.line_no = fx.line;
                 self.line_start = 0;
                 self.at = fx.col - 1;
@@ -1929,8 +1870,6 @@ extend<'a> Parser<'a> {
     }
 }
 
-// An operand that names a value printed later: instruction << 2 | field (0 a, 1 b, 2 c), or a pool index;
-// the line and column after the value.
 struct Fix {
     pub(package) at: u64,
     pub(package) pool: bool,
@@ -1957,7 +1896,7 @@ const fn hex_val(c: u8) i64 {
     return -1;
 }
 
-/// The machine type text `w` spells, T_NONE for another word.
+/// Parse a machine type spelling (`i8`..`i128`, `f32`, `f64`, `ptr`, `v<n><lane>`); returns `T_NONE` on mismatch.
 pub(package) const fn type_of_text(w: str) u8 {
     let names: []str = ["none", "i8", "i16", "i32", "i64", "i128", "f32", "f64", "ptr"];
     for k in 1..names.len() {
@@ -1982,7 +1921,6 @@ pub(package) const fn type_of_text(w: str) u8 {
     return ast::pick(verify::type_ok(t), t, T_NONE);
 }
 
-// Each opcode by the hash of its name.
 fn op_names() Map<u64, u8> {
     let mut m = Map::<u64, u8>::new();
     for k in 1..OP_COUNT {
@@ -1996,7 +1934,6 @@ fn op_names() Map<u64, u8> {
     return m;
 }
 
-// Each vector operation by the hash of its name.
 fn vop_names() Map<u64, u16> {
     let mut m = Map::<u64, u16>::new();
     for k in 0..core::OP_COUNT {

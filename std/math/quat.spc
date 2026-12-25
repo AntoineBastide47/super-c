@@ -1,9 +1,7 @@
-// `Quat<T>`: a quaternion stored x, y, z, w and built w first (`Quat::new(w, x, y, z)`), with its
-// common, exponential, geometric, relational, transform and trigonometric functions. `q * v` rotates
-// `v`, `v * q` rotates it by the inverse. A function name shared with vectors is a conformance to the
-// vector function's dispatch interface. `cross(q, p)` is the Hamilton product and `rotate(q, angle, v)`
-// turns `q`, so the functions that rotate a vector are `cross_quat_vec`, `cross_vec_quat` and
-// `quat_rotate`.
+// Quaternions (`Quat<T>`) stored as `(x, y, z, w)` and constructed `w` first (`Quat::new(w, x, y, z)`).
+// `q * v` rotates vector `v` and `v * q` applies the inverse rotation.
+// Shared names (`dot`, `normalize`, `cross`, `inverse`, `exp`, `log`, `mix`, `rotate`) implement
+// their dispatch interfaces; `cross_quat_vec`, `cross_vec_quat`, and `quat_rotate` rotate vectors.
 import std::math::scalar as *;
 import std::math::vec as *;
 import std::math::mat as *;
@@ -13,58 +11,82 @@ import std::math::geometric as *;
 import std::math::compare as *;
 import std::math::transform as *;
 
-/// A quaternion `w + xi + yj + zk`.
+/// Quaternion `w + xi + yj + zk` stored in `(x, y, z, w)` memory order.
+///
+/// Construct with [`Quat::new`] (`w` first) or [`angle_axis`].
+///
+/// ```superc
+/// # import std::math::all as *;
+/// # fn main() i32 {
+/// let q = angle_axis(half_pi::<f32>(), vec3::new(0.0, 0.0, 1.0));
+/// let v = q * vec3::new(1.0, 0.0, 0.0);
+/// assert(abs(v.x()) < 1e-5 && abs(v.y() - 1.0) < 1e-5);
+/// # return 0;
+/// # }
+/// ```
 pub struct Quat<T: Float> {
+    /// `i` (x) imaginary component.
     pub x: T,
+    /// `j` (y) imaginary component.
     pub y: T,
+    /// `k` (z) imaginary component.
     pub z: T,
+    /// Scalar (real) component.
     pub w: T,
 }
 
+/// Single-precision quaternion (`Quat<f32>`).
 pub type quat = Quat<f32>;
+/// Single-precision quaternion (`Quat<f32>`).
 pub type fquat = Quat<f32>;
+/// Single-precision quaternion (`Quat<f32>`).
 pub type f32quat = Quat<f32>;
+/// Double-precision quaternion (`Quat<f64>`).
 pub type dquat = Quat<f64>;
+/// Double-precision quaternion (`Quat<f64>`).
 pub type f64quat = Quat<f64>;
 
-/// A value `slerp(x, y, a)` takes: a quaternion, or a unit `Vec<T, 3>` (transform.spc).
+/// Dispatch interface for [`slerp`] (implemented by [`Quat`] and unit `Vec<T, 3>`).
 pub interface Slerp<T: Float>: Copy {
+    /// Spherically interpolates from `self` to `y` by factor `a`.
     fn slerp(self: Self, y: Self, a: T) Self;
 }
 
-/// A value `lerp(x, y, a)` takes: a quaternion, or a dual quaternion (dual_quat.spc).
+/// Dispatch interface for [`lerp`] (implemented by [`Quat`] and `DualQuat`).
 pub interface Lerp<T: Float>: Copy {
+    /// Linearly interpolates from `self` to `y` by factor `a`.
     fn lerp(self: Self, y: Self, a: T) Self;
 }
 
-/// A vector `quat_rotate(q, v)` takes: a `Vec<T, 3>` or a `Vec<T, 4>`.
+/// Dispatch interface for [`quat_rotate`] (implemented by `Vec<T, 3>` and `Vec<T, 4>`).
 pub interface QuatRotate<T: Float>: Copy {
-    /// `self` rotated by `q`.
+    /// Rotates `self` by quaternion `q`.
     fn quat_rotate(self: Self, q: Quat<T>) Self;
 }
 
 extend<T: Float> Quat<T> {
-    /// The quaternion `w + xi + yj + zk`, real part first.
+    /// Constructs `w + xi + yj + zk` with the scalar component `w` first.
     pub const fn new(w: T, x: T, y: T, z: T) Quat<T> {
         return Quat::<T> { x: x, y: y, z: z, w: w };
     }
-    /// The real part `s`, the vector part `v`.
+    /// Constructs a quaternion from scalar part `s` and vector part `v`.
     pub const fn from_scalar_vec(s: T, v: Vec<T, 3>) Quat<T> {
         return Quat::<T> { x: v.e[0], y: v.e[1], z: v.e[2], w: s };
     }
-    /// The number of components.
+    /// Number of scalar components (`4`).
     pub const LEN: usize = 4;
 
-    /// The identity rotation `1 + 0i + 0j + 0k`.
+    /// Returns the identity rotation `1 + 0i + 0j + 0k`.
     pub fn identity() Quat<T> {
         return Quat::<T> { x: T::zero(), y: T::zero(), z: T::zero(), w: T::one() };
     }
-    /// Each component converted to `U` with `as`.
+    /// Casts every component to float type `U`.
     pub fn cast<U: Float>(self: Quat<T>) Quat<U> {
         return Quat::<U> { x: self.x.cast::<U>(), y: self.y.cast::<U>(), z: self.z.cast::<U>(), w: self.w.cast::<U>() };
     }
-    /// The normalized rotation that turns `u` onto `v`; for opposite vectors a half turn around an axis
-    /// orthogonal to `u`.
+    /// Builds the normalized shortest-arc rotation turning direction `u` onto `v`.
+    ///
+    /// Note: for opposite vectors, returns a 180-degree rotation around an axis orthogonal to `u`.
     pub fn from_vectors(u: Vec<T, 3>, v: Vec<T, 3>) Quat<T> {
         let norm_u_norm_v = (dot(u, u) * dot(v, v)).sqrt();
         let real_part = norm_u_norm_v + dot(u, v);
@@ -79,7 +101,7 @@ extend<T: Float> Quat<T> {
         let t = cross(u, v);
         return normalize(Quat::<T>::new(real_part, t.e[0], t.e[1], t.e[2]));
     }
-    /// The rotation of the Euler angles (pitch, yaw, roll) in radians.
+    /// Builds a rotation quaternion from Euler angles `(pitch, yaw, roll)` in radians.
     pub fn from_euler(angles: Vec<T, 3>) Quat<T> {
         let c = cos(angles * T::from_f64(0.5));
         let s = sin(angles * T::from_f64(0.5));
@@ -90,15 +112,13 @@ extend<T: Float> Quat<T> {
             c.e[0] * c.e[1] * s.e[2] - s.e[0] * s.e[1] * c.e[2],
         );
     }
-    /// `quat_cast(m)` of a 3x3 or 4x4 rotation matrix.
+    /// Extracts a unit quaternion from a 3x3 or 4x4 rotation matrix via [`quat_cast`].
     pub fn from_mat<const N: usize>(m: Mat<T, N, N>) Quat<T> {
         return quat_cast(m);
     }
 }
 
-// `q[i]` is x, y, z, w for i = 0..3; an index of 4 or more traps.
 extend<T: Float> Quat<T> as Len {
-    /// 4; an open-ended range (`q[1..]`) ends there.
     pub const fn len(self: &Quat<T>) usize {
         return 4;
     }
@@ -150,7 +170,6 @@ extend<T: Float> Quat<T> as IndexMut<T, []mut T> {
     }
 }
 
-// `p == q`: x, y, z and w equal by their `Eq` (a float's total order); `equal` compares IEEE.
 extend<T: Float> Quat<T> as Eq {
     spec fn equiv(self: &Quat<T>, other: &Quat<T>) bool {
         return T::equiv(&self.x, &other.x) && T::equiv(&self.y, &other.y) && T::equiv(&self.z, &other.z) && T::equiv(
@@ -206,7 +225,6 @@ extend<T: Float> Quat<T> as Sub {
     }
 }
 
-// The Hamilton product; each component sums its four products left to right.
 extend<T: Float> Quat<T> as Mul {
     type Output = Quat<T>;
     pub fn mul(self: &Quat<T>, q: &Quat<T>) Quat<T> {
@@ -241,7 +259,6 @@ extend<T: Float> Quat<T> as Div<T> {
     }
 }
 
-// `q * v`: v rotated by q, computed as v + ((uv w) + uuv) 2, uv = cross(q.xyz, v), uuv = cross(q.xyz, uv).
 extend<T: Float> Quat<T> as Mul<Vec<T, 3>> {
     type Output = Vec<T, 3>;
     pub fn mul(self: &Quat<T>, v: &Vec<T, 3>) Vec<T, 3> {
@@ -252,7 +269,6 @@ extend<T: Float> Quat<T> as Mul<Vec<T, 3>> {
     }
 }
 
-// `v * q`: v rotated by the inverse of q.
 extend<T: Float> Vec<T, 3> as Mul<Quat<T>> {
     type Output = Vec<T, 3>;
     pub fn mul(self: &Vec<T, 3>, q: &Quat<T>) Vec<T, 3> {
@@ -260,7 +276,6 @@ extend<T: Float> Vec<T, 3> as Mul<Quat<T>> {
     }
 }
 
-// `q * v`: the xyz part rotated, w kept.
 extend<T: Float> Quat<T> as Mul<Vec<T, 4>> {
     type Output = Vec<T, 4>;
     pub fn mul(self: &Quat<T>, v: &Vec<T, 4>) Vec<T, 4> {
@@ -269,7 +284,6 @@ extend<T: Float> Quat<T> as Mul<Vec<T, 4>> {
     }
 }
 
-// `v * q`: v rotated by the inverse of q.
 extend<T: Float> Vec<T, 4> as Mul<Quat<T>> {
     type Output = Vec<T, 4>;
     pub fn mul(self: &Vec<T, 4>, q: &Quat<T>) Vec<T, 4> {
@@ -277,14 +291,12 @@ extend<T: Float> Vec<T, 4> as Mul<Quat<T>> {
     }
 }
 
-// `inverse(q)`: conjugate(q) / dot(q, q).
 extend<T: Float> Quat<T> as Invertible {
     pub fn inverse(self: Quat<T>) Quat<T> {
         return conjugate(self) / dot(self, self);
     }
 }
 
-// x, y, z, w are contiguous in that order.
 extend<T: Float> Quat<T> as ValuePtr<T> {
     pub fn value_ptr(self: &Quat<T>) *const T {
         return &self.x;
@@ -294,38 +306,35 @@ extend<T: Float> Quat<T> as ValuePtr<T> {
     }
 }
 
-/// x, y, z, w from the 4 `T`s at `ptr`, in that order (the storage order, not the argument order of
-/// `Quat::new`). Safety: `ptr` addresses 4 valid `T`s.
+/// Reads `(x, y, z, w)` in storage order from four contiguous `T` values at `ptr`.
+///
+/// Safety: `ptr` must be valid for reading 4 contiguous `T` values.
 pub unsafe const fn make_quat<T: Float>(ptr: *const T) Quat<T> {
     return Quat::<T> { x: ptr[0], y: ptr[1], z: ptr[2], w: ptr[3] };
 }
 
-// The scalar linear blend `x * (1 - a) + y * a`.
 fn mix_of<T: Float>(x: T, y: T, a: T) T {
     return x * (T::one() - a) + y * a;
 }
 
-/// The conjugate `(w, -x, -y, -z)`.
+/// Returns the quaternion conjugate `(w, -x, -y, -z)`.
 pub const fn conjugate<T: Float>(q: Quat<T>) Quat<T> {
     return Quat::<T>::new(q.w, -q.x, -q.y, -q.z);
 }
 
-/// For quaternions `x * (1 - a) + y * a`, not normalized; for dual quaternions (dual_quat.spc) the
-/// linear blend along the shorter arc.
-/// Panics: `a` is outside [0, 1] or NaN (assert).
+/// Linearly blends `x` and `y` by `a` (unnormalized for [`Quat`]; shortest-arc blend for `DualQuat`).
+///
+/// Panics: if `a` is outside `[0, 1]` or NaN.
 pub fn lerp<T: Float, G: Lerp<T>>(x: G, y: G, a: T) G {
     return x.lerp(y, a);
 }
 
-/// For quaternions the spherical interpolation along the shorter arc (`y` negated when
-/// `dot(x, y) < 0`), a linear one when the cosine of the angle exceeds `1 - epsilon`; for a `Vec<T, 3>`
-/// (transform.spc) the spherical interpolation of two unit vectors.
+/// Spherically interpolates `x` and `y` by `a` along the shorter arc (falling back to linear blend near `cos == 1`).
 pub fn slerp<T: Float, G: Slerp<T>>(x: G, y: G, a: T) G {
     return x.slerp(y, a);
 }
 
-/// `slerp` with `k` extra half turns added to the arc (`k` full spins of
-/// the rotation); a negative `k` turns the other way.
+/// Spherically interpolates `x` to `y` by `a` with `k` extra half-turns (`k` full rotation spins; negative reverses).
 pub fn slerp_spin<T: Float, S: Int>(x: Quat<T>, y: Quat<T>, a: T, k: S) Quat<T> {
     let mut z = y;
     let mut cos_theta = dot(x, y);
@@ -341,7 +350,7 @@ pub fn slerp_spin<T: Float, S: Int>(x: Quat<T>, y: Quat<T>, a: T, k: S) Quat<T> 
     return ((angle - a * phi).sin() * x + (a * phi).sin() * z) / angle.sin();
 }
 
-/// The rotation angle of the unit quaternion `x` in radians, in [0, 2 pi].
+/// Returns the rotation angle of unit quaternion `x` in radians, in `[0, 2 * pi]`.
 pub fn angle<T: Float>(x: Quat<T>) T {
     if x.w.abs().greater(cos_one_over_two::<T>()) {
         let a = (x.x * x.x + x.y * x.y + x.z * x.z).sqrt().asin() * T::from_i64(2);
@@ -353,7 +362,7 @@ pub fn angle<T: Float>(x: Quat<T>) T {
     return x.w.acos() * T::from_i64(2);
 }
 
-/// The rotation axis of the unit quaternion `x`; `(0, 0, 1)` when `1 - w^2 <= 0`.
+/// Returns the rotation axis of unit quaternion `x`, defaulting to `(0, 0, 1)` when `1 - w^2 <= 0`.
 pub fn axis<T: Float>(x: Quat<T>) Vec<T, 3> {
     let tmp1 = T::one() - x.w * x.w;
     if tmp1.less_equal(T::zero()) {
@@ -363,18 +372,18 @@ pub fn axis<T: Float>(x: Quat<T>) Vec<T, 3> {
     return Vec::<T, 3>::new(x.x * tmp2, x.y * tmp2, x.z * tmp2);
 }
 
-/// The rotation of `angle` radians around the unit axis `v`.
+/// Constructs the rotation quaternion of `angle` radians around unit axis `v`.
 pub fn angle_axis<T: Float>(angle: T, v: Vec<T, 3>) Quat<T> {
     let s = (angle * T::from_f64(0.5)).sin();
     return Quat::<T>::from_scalar_vec((angle * T::from_f64(0.5)).cos(), v * s);
 }
 
-/// The Euler angles (pitch, yaw, roll) in radians.
+/// Extracts Euler angles `(pitch, yaw, roll)` in radians from quaternion `x`.
 pub fn euler_angles<T: Float>(x: Quat<T>) Vec<T, 3> {
     return Vec::<T, 3>::new(pitch(x), yaw(x), roll(x));
 }
 
-/// The rotation around the z axis in radians; 0 where both atan2 arguments are within epsilon of 0.
+/// Extracts the rotation angle around the z axis in radians (returns `0` near the singularity).
 pub fn roll<T: Float>(q: Quat<T>) T {
     let y = T::from_i64(2) * (q.x * q.y + q.w * q.z);
     let x = q.w * q.w + q.x * q.x - q.y * q.y - q.z * q.z;
@@ -384,8 +393,7 @@ pub fn roll<T: Float>(q: Quat<T>) T {
     return y.atan2(x);
 }
 
-/// The rotation around the x axis in radians; `2 atan2(x, w)` where both atan2 arguments are within
-/// epsilon of 0.
+/// Extracts the rotation angle around the x axis in radians (`2 * atan2(x, w)` near the singularity).
 pub fn pitch<T: Float>(q: Quat<T>) T {
     let y = T::from_i64(2) * (q.y * q.z + q.w * q.x);
     let x = q.w * q.w - q.x * q.x - q.y * q.y + q.z * q.z;
@@ -395,12 +403,12 @@ pub fn pitch<T: Float>(q: Quat<T>) T {
     return y.atan2(x);
 }
 
-/// The rotation around the y axis in radians, `asin(clamp(-2 (xz - wy), -1, 1))`.
+/// Extracts the rotation angle around the y axis in radians (`asin(clamp(-2 * (x*z - w*y), -1, 1))`).
 pub fn yaw<T: Float>(q: Quat<T>) T {
     return clamp(T::from_i64(-2) * (q.x * q.z - q.w * q.y), T::from_i64(-1), T::one()).asin();
 }
 
-/// The rotation matrix of the unit quaternion `q`.
+/// Converts unit quaternion `q` into a 3x3 rotation matrix.
 pub fn mat3_cast<T: Float>(q: Quat<T>) Mat<T, 3, 3> {
     let qxx = q.x * q.x;
     let qyy = q.y * q.y;
@@ -425,13 +433,14 @@ pub fn mat3_cast<T: Float>(q: Quat<T>) Mat<T, 3, 3> {
     );
 }
 
-/// `mat3_cast(q)` in the upper-left 3x3 block of the identity.
+/// Converts unit quaternion `q` into a 4x4 homogeneous rotation matrix.
 pub fn mat4_cast<T: Float>(q: Quat<T>) Mat<T, 4, 4> {
     return Mat::<T, 4, 4>::from_mat(mat3_cast(q));
 }
 
-/// The unit quaternion of the rotation in the upper-left 3x3 block of a 3x3 or 4x4 matrix (another
-/// size is a compile error), built from its largest diagonal combination.
+/// Extracts the unit quaternion of the rotation in the upper-left 3x3 block of `m`.
+///
+/// Note: `N` must be `3` or `4` (enforced by `static_assert`).
 pub fn quat_cast<T: Float, const N: usize>(m: Mat<T, N, N>) Quat<T> {
     static_assert(N == 3 || N == 4, "quat_cast of a 3x3 or 4x4 matrix");
     let m00 = m.c[0].e[0];
@@ -471,22 +480,21 @@ pub fn quat_cast<T: Float, const N: usize>(m: Mat<T, N, N>) Quat<T> {
     };
 }
 
-/// `quat_look_at_rh`: right-handed is the default.
+/// Builds a right-handed look-at orientation quaternion (alias for [`quat_look_at_rh`]).
 pub fn quat_look_at<T: Float>(direction: Vec<T, 3>, up: Vec<T, 3>) Quat<T> {
     return quat_look_at_rh(direction, up);
 }
 
-/// The rotation that looks along `direction` (-z forward) with `up` above.
+/// Builds a right-handed rotation quaternion looking along `direction` (`-z` forward) with `up` above.
 pub fn quat_look_at_rh<T: Float>(direction: Vec<T, 3>, up: Vec<T, 3>) Quat<T> {
     return look_at_basis(-direction, up);
 }
 
-/// The rotation that looks along `direction` (+z forward) with `up` above.
+/// Builds a left-handed rotation quaternion looking along `direction` (`+z` forward) with `up` above.
 pub fn quat_look_at_lh<T: Float>(direction: Vec<T, 3>, up: Vec<T, 3>) Quat<T> {
     return look_at_basis(direction, up);
 }
 
-// The body `quat_look_at_rh` and `quat_look_at_lh` share, with `c2` the third column.
 fn look_at_basis<T: Float>(c2: Vec<T, 3>, up: Vec<T, 3>) Quat<T> {
     let right = cross(up, c2);
     let c0 = right * inversesqrt(max(T::from_f64(0.00001), dot(right, right)));
@@ -494,43 +502,40 @@ fn look_at_basis<T: Float>(c2: Vec<T, 3>, up: Vec<T, 3>) Quat<T> {
     return quat_cast(Mat::<T, 3, 3>::cols(c0, c1, c2));
 }
 
-/// `1 + 0i + 0j + 0k`, as `Quat::identity()`.
+/// Returns the identity quaternion `1 + 0i + 0j + 0k` (alias for [`Quat::identity`]).
 pub fn quat_identity<T: Float>() Quat<T> {
     return Quat::<T>::new(T::one(), T::zero(), T::zero(), T::zero());
 }
 
-/// `q * v`, `v` rotated by `q`.
+/// Rotates `v` by quaternion `q` (`q * v`).
 pub const fn cross_quat_vec<T: Float>(q: Quat<T>, v: Vec<T, 3>) Vec<T, 3> {
     return q * v;
 }
 
-/// `inverse(q) * v`, `v` rotated by the inverse of `q`.
+/// Rotates `v` by the inverse of quaternion `q` (`inverse(q) * v`).
 pub fn cross_vec_quat<T: Float>(v: Vec<T, 3>, q: Quat<T>) Vec<T, 3> {
     return q.inverse() * v;
 }
 
-/// The point at `h` on the spherical quadrangle of the control points `q1`, `q2` and the intermediate
-/// points `s1`, `s2`: `mix(mix(q1, q2, h), mix(s1, s2, h), 2 (1 - h) h)` with the quaternion `mix`.
+/// Evaluates spherical quadrangle interpolation between `q1` and `q2` with tangents `s1`, `s2` at `h`.
 pub fn squad<T: Float>(q1: Quat<T>, q2: Quat<T>, s1: Quat<T>, s2: Quat<T>, h: T) Quat<T> {
     return q1.mix(q2, h).mix(s1.mix(s2, h), T::from_i64(2) * (T::one() - h) * h);
 }
 
-/// The `squad` control point of `curr` between `prev` and `next`,
-/// `exp((log(next curr^-1) + log(prev curr^-1)) / -4) curr`. When the two logs cancel to a vector part
-/// below epsilon (evenly spaced rotations about one axis) the result is 0, because `exp` gives 0 there.
+/// Computes the [`squad`] intermediate control point at `curr` between `prev` and `next`.
+///
+/// Note: returns zero if the two logarithms cancel to a vector part below `epsilon`.
 pub fn intermediate<T: Float>(prev: Quat<T>, curr: Quat<T>, next: Quat<T>) Quat<T> {
     let inv_quat = curr.inverse();
     return (((next * inv_quat).log() + (prev * inv_quat).log()) / T::from_i64(-4)).exp() * curr;
 }
 
-/// `q * v`: a `Vec<T, 3>` rotated by `q`, or a `Vec<T, 4>` with its xyz part
-/// rotated and w kept.
+/// Rotates a `Vec<T, 3>` or the `xyz` part of a `Vec<T, 4>` (keeping `w`) by quaternion `q`.
 pub fn quat_rotate<T: Float, V: QuatRotate<T>>(q: Quat<T>, v: V) V {
     return v.quat_rotate(q);
 }
 
-/// The w that makes `q` a unit quaternion from its vector part,
-/// `-sqrt(1 - x^2 - y^2 - z^2)`, or 0 when that radicand is negative.
+/// Reconstructs the negative real component `-sqrt(1 - x^2 - y^2 - z^2)` (or `0` if negative) for a unit quaternion.
 pub fn extract_real_component<T: Float>(q: Quat<T>) T {
     let w = T::one() - q.x * q.x - q.y * q.y - q.z * q.z;
     if w.less(T::zero()) {
@@ -539,8 +544,6 @@ pub fn extract_real_component<T: Float>(q: Quat<T>) T {
     return -w.sqrt();
 }
 
-// `length2(q)`: the squared length, `x^2 + y^2 + z^2 + w^2` summed left to right (not in `dot`'s
-// order). `distance2(p0, p1)` is `length2(p1 - p0)`.
 extend<T: Float> Quat<T> as Length2<T> {
     pub fn length2(self: Quat<T>) T {
         return self.x * self.x + self.y * self.y + self.z * self.z + self.w * self.w;
@@ -550,24 +553,22 @@ extend<T: Float> Quat<T> as Length2<T> {
     }
 }
 
-/// `mat3_cast(q)`.
+/// Converts unit quaternion `q` into a 3x3 rotation matrix (alias for [`mat3_cast`]).
 pub fn to_mat3<T: Float>(q: Quat<T>) Mat<T, 3, 3> {
     return mat3_cast(q);
 }
 
-/// `mat4_cast(q)`.
+/// Converts unit quaternion `q` into a 4x4 rotation matrix (alias for [`mat4_cast`]).
 pub fn to_mat4<T: Float>(q: Quat<T>) Mat<T, 4, 4> {
     return mat4_cast(q);
 }
 
-/// `quat_cast(m)` of a 3x3 or 4x4 rotation matrix (another size is a compile error).
+/// Extracts a unit quaternion from a 3x3 or 4x4 rotation matrix (alias for [`quat_cast`]).
 pub fn to_quat<T: Float, const N: usize>(m: Mat<T, N, N>) Quat<T> {
     return quat_cast(m);
 }
 
-/// The spherical interpolation along the shorter arc with the angle from
-/// `atan2(sqrt(1 - cos^2), cos)`; `x` for `a <= 0`, `y` for `a >= 1`, and a linear blend when the
-/// cosine exceeds `1 - epsilon`.
+/// Spherically interpolates `x` to `y` along the shorter arc, clamping `a <= 0` to `x` and `a >= 1` to `y`.
 pub fn short_mix<T: Float>(x: Quat<T>, y: Quat<T>, a: T) Quat<T> {
     if a.less_equal(T::zero()) {
         return x;
@@ -596,15 +597,15 @@ pub fn short_mix<T: Float>(x: Quat<T>, y: Quat<T>, a: T) Quat<T> {
     return Quat::<T>::new(k0 * x.w + k1 * y2.w, k0 * x.x + k1 * y2.x, k0 * x.y + k1 * y2.y, k0 * x.z + k1 * y2.z);
 }
 
-/// `normalize(x * (1 - a) + y * a)`, the normalized linear blend.
+/// Computes normalized linear interpolation `normalize(x * (1 - a) + y * a)`.
 pub fn fast_mix<T: Float>(x: Quat<T>, y: Quat<T>, a: T) Quat<T> {
     return normalize(x * (T::one() - a) + y * a);
 }
 
-/// The rotation that turns the unit vector `orig` onto the unit vector `dest`. The
-/// identity when `dot(orig, dest) >= 1 - epsilon`; for opposite vectors a half turn around
-/// `normalize(cross((0, 0, 1), orig))`, or around `normalize(cross((1, 0, 0), orig))` when the first
-/// cross product's squared length is below epsilon.
+/// Builds the shortest-arc rotation turning unit vector `orig` onto unit vector `dest`.
+///
+/// Note: returns identity when `dot(orig, dest) >= 1 - epsilon` and a 180-degree rotation around an
+/// orthogonal axis when `orig` and `dest` are opposite.
 pub fn rotation<T: Float>(orig: Vec<T, 3>, dest: Vec<T, 3>) Quat<T> {
     let cos_theta = dot(orig, dest);
     if cos_theta.greater_equal(T::one() - epsilon::<T>()) {
@@ -634,7 +635,6 @@ extend<T: Float> Quat<T> as Dot<T> {
     }
 }
 
-// A quaternion whose length is 0 or less normalizes to the identity; a NaN length gives NaNs.
 extend<T: Float> Quat<T> as Normalize {
     pub fn normalize(self: Quat<T>) Quat<T> {
         let len = self.length();
@@ -651,15 +651,12 @@ extend<T: Float> Quat<T> as Normalize {
     }
 }
 
-// The quaternion `cross` is the Hamilton product.
 extend<T: Float> Quat<T> as Cross {
     pub fn cross(self: Quat<T>, y: Quat<T>) Quat<T> {
         return self * y;
     }
 }
 
-// The quaternion `mix`: the spherical interpolation along the arc from `x` to `y`, not the shorter
-// one; a linear one when the cosine of the angle exceeds `1 - epsilon`.
 extend<T: Float> Quat<T> as Mix<T> {
     pub fn mix(self: Quat<T>, y: Quat<T>, a: T) Quat<T> {
         let x = self;
@@ -672,7 +669,6 @@ extend<T: Float> Quat<T> as Mix<T> {
     }
 }
 
-// `isnan` and `isinf` of x, y, z and w, in that order.
 extend<T: Float> Quat<T> as Classify {
     type Bools = Vec<bool, 4>;
     pub const fn isnan(self: Quat<T>) Vec<bool, 4>
@@ -687,9 +683,6 @@ extend<T: Float> Quat<T> as Classify {
     }
 }
 
-// The quaternion `exp` uses the vector part only: `(cos |v|, sin |v| v / |v|)`, and (0, 0, 0, 0) when
-// `|v| < epsilon`. `log` is `(log |q|, atan2(|v|, w) v / |v|)`; for `|v| < epsilon` it is `(log w, 0, 0,
-// 0)`, `(log -w, pi, 0, 0)`, or infinities for a w of 0 or NaN. `sqrt` is `pow(q, 0.5)`.
 extend<T: Float> Quat<T> as Exponential {
     pub fn exp(self: Quat<T>) Quat<T> {
         let u = Vec::<T, 3>::new(self.x, self.y, self.z);
@@ -721,9 +714,6 @@ extend<T: Float> Quat<T> as Exponential {
     }
 }
 
-// The quaternion `pow(x, y)`: the identity for `|y| < epsilon`; the angle from the vector part when
-// `|w| / |x| > cos(1 / 2)`, else from `w`; `(pow(w, y), 0, 0, 0)` when the vector part's squared length
-// is below the smallest normal value.
 extend<T: Float> Quat<T> as Pow<T> {
     pub fn pow(self: Quat<T>, y: T) Quat<T> {
         let x = self;
@@ -746,7 +736,6 @@ extend<T: Float> Quat<T> as Pow<T> {
     }
 }
 
-// Component by component in x, y, z, w order, IEEE.
 extend<T: Float> Quat<T> as Relational {
     type Bools = Vec<bool, 4>;
     pub const fn equal(self: Quat<T>, y: Quat<T>) Vec<bool, 4>
@@ -770,7 +759,6 @@ extend<T: Float> Quat<T> as Relational {
     }
 }
 
-// Component by component in x, y, z, w order, IEEE.
 extend<T: Float> Quat<T> as Ordered {
     type Bools = Vec<bool, 4>;
     pub const fn less_than(self: Quat<T>, y: Quat<T>) Vec<bool, 4>
@@ -813,8 +801,6 @@ extend<T: Float> Quat<T> as Ordered {
     }
 }
 
-// `equal_eps(x, y, eps)` is strict, unlike the vector one: `abs(x - y) < eps` per component in x, y, z,
-// w order; `not_equal_eps` is `abs(x - y) >= eps`.
 extend<T: Float> Quat<T> as EqualEps<T> {
     type Bools = Vec<bool, 4>;
     pub fn equal_eps(self: Quat<T>, y: Quat<T>, eps: T) Vec<bool, 4> {
@@ -825,8 +811,6 @@ extend<T: Float> Quat<T> as EqualEps<T> {
     }
 }
 
-// `epsilon_equal`: `abs(x - y) < eps` per component in x, y, z, w order; `epsilon_not_equal` is
-// `abs(x - y) >= eps`.
 extend<T: Float> Quat<T> as EpsilonEqual<T> {
     type Bools = Vec<bool, 4>;
     pub fn epsilon_equal(self: Quat<T>, y: Quat<T>, eps: T) Vec<bool, 4> {
@@ -837,13 +821,10 @@ extend<T: Float> Quat<T> as EpsilonEqual<T> {
     }
 }
 
-// `(x.x - y.x, x.y - y.y, x.z - y.z, x.w - y.w)`.
 const fn quat_diff<T: Float>(x: Quat<T>, y: Quat<T>) Vec<T, 4> {
     return Vec::<T, 4>::new(x.x - y.x, x.y - y.y, x.z - y.z, x.w - y.w);
 }
 
-// `rotate(q, angle, v)`: `q * angle_axis(angle, v)`, `v` normalized first when its
-// length is more than 0.001 away from 1.
 extend<T: Float> Quat<T> as Rotate<T> {
     pub fn rotate(self: Quat<T>, angle: T, v: Vec<T, 3>) Quat<T> {
         let mut tmp = v;

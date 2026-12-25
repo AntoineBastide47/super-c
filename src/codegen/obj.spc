@@ -1,28 +1,25 @@
-// The object a native backend fills and an object format writes: sections of bytes, symbols and
-// relocations, in the terms every format shares. A relocation kind is the instruction set's (`R_*` of
-// its encoder); the format writer maps it to its own type. Names are C names: the writer adds the
-// format's prefix.
+// Format-independent native object buffer filled by code generators and consumed by ELF, Mach-O,
+// and COFF writers. Stores sections, symbols, relocations, unwind frames, DWARF line metadata, and
+// static call-graph weights. Relocation kinds stay ISA-native (`R_*`) and symbol names stay unprefixed;
+// format writers translate relocation types and apply target symbol prefixes.
+
 import utils::names as nm;
 import ast::ast as ast;
 
-// Section kinds, in the order the writer lays them out.
-pub(package) const S_TEXT: u8 = 0; // code
-pub(package) const S_CSTR: u8 = 1; // NUL-terminated strings, merged by the linker
-pub(package) const S_RODATA: u8 = 2; // read-only data without relocations
-pub(package) const S_RELRO: u8 = 3; // read-only data with pointer relocations
+// Built-in section kinds in emission order; `S_BSS`/`S_TBSS` carry zero-filled `size` with empty `bytes`.
+pub(package) const S_TEXT: u8 = 0;
+pub(package) const S_CSTR: u8 = 1;
+pub(package) const S_RODATA: u8 = 2;
+pub(package) const S_RELRO: u8 = 3;
 pub(package) const S_DATA: u8 = 4;
-pub(package) const S_TDATA: u8 = 5; // thread-local initial values
-pub(package) const S_BSS: u8 = 6; // zero-filled: no bytes
-pub(package) const S_TBSS: u8 = 7; // thread-local zero-filled
+pub(package) const S_TDATA: u8 = 5;
+pub(package) const S_BSS: u8 = 6;
+pub(package) const S_TBSS: u8 = 7;
 pub(package) const S_COUNT: u8 = 8;
 pub(package) const NOSEC: u8 = 255;
-/// The most sections an object holds: the kinds, then the named ones (`named`), then the ones the format
-/// writers add (`own_section`: unwind and debug information).
-pub(package) const S_MAX: u8 = 240;
-const S_OWN: u8 = 8;
+pub(package) const S_MAX: u8 = 240; /// hard cap including built-in, user named, and `S_OWN` writer-reserved sections
+const S_OWN: u8 = 8; // reserved slots for format-writer unwind and debug sections
 
-/// A section: its bytes (none for the zero-filled kinds), its size and alignment. A named section (past
-/// the kinds) carries its format's spelling and whether it holds code.
 pub(package) struct Section {
     pub(package) bytes: Vector<u8>,
     pub(package) size: u64,
@@ -31,23 +28,17 @@ pub(package) struct Section {
     pub(package) code: bool,
 }
 
-/// Symbol flags.
 pub(package) const SF_GLOBAL: u8 = 1;
 pub(package) const SF_FUNC: u8 = 2;
-pub(package) const SF_TLS: u8 = 4; // a thread-local variable: its section holds its initial value
-pub(package) const SF_USED: u8 = 8; // the linker keeps it though nothing refers to it
-pub(package) const SF_HIDDEN: u8 = 16; // a global symbol the linked image does not export
-pub(package) const SF_WEAK: u8 = 32; // a global definition the link keeps one of among the objects'
-// A symbol inside the code or data before it: no part of a section split at its symbols starts here
-// (`parts_of`; Mach-O `N_ALT_ENTRY`, `.alt_entry`, for the linker).
-pub(package) const SF_ALT: u8 = 64;
-// Linker-private local symbol (Mach-O `l` prefix): preserves subsection atom boundaries for dead-stripping
-// while letting the linker strip its name from `__LINKEDIT`.
-pub(package) const SF_TEMP: u8 = 128;
+pub(package) const SF_TLS: u8 = 4;
+pub(package) const SF_USED: u8 = 8; /// keep even when unreferenced by the linker
+pub(package) const SF_HIDDEN: u8 = 16;
+pub(package) const SF_WEAK: u8 = 32;
+pub(package) const SF_ALT: u8 = 64; /// interior entry point (`N_ALT_ENTRY`): do not split section here
+pub(package) const SF_TEMP: u8 = 128; /// linker-private local (Mach-O `l` prefix): keeps atom bounds, strips name
 
-/// The flags of an object's copy of data no unit owns (a string literal), which each object that names
-/// it defines: with the data split (`SPLIT_DATA`), a hidden weak global, so the link keeps one copy and
-/// drops the others' sections; else a local symbol.
+/// Return symbol flags for unowned duplicated data (e.g. string literals): hidden weak global when
+/// `SPLIT_DATA` is active so linkers deduplicate sections, otherwise local.
 pub(package) const fn copy_flags(split: u8) u8 {
     return if (split & SPLIT_DATA) != 0 {
         SF_GLOBAL | SF_HIDDEN | SF_WEAK
@@ -56,10 +47,10 @@ pub(package) const fn copy_flags(split: u8) u8 {
     };
 }
 
-/// The C strings of an object (panic messages): one symbol per text, `__sc_msg.<n>` in S_CSTR.
+/// Deduplicated per-object C-string pool (`__sc_msg.<n>` in `S_CSTR`) for panic messages.
 pub(package) struct CStrs {
-    syms: Map<String, u32>, // per text, its symbol
-    key: String, // `sym`'s lookup key
+    syms: Map<String, u32>,
+    key: String,
     n: u32,
 }
 
@@ -74,9 +65,7 @@ extend CStrs {
         self.n = 0;
     }
 
-    /// The symbol of C string `text` in object `o`, defined at its first use.
     pub(package) fn sym(self: &mut Self, o: &mut Obj, text: str) u32 {
-        // The key in a reused buffer: a text seen before allocates nothing.
         self.key.clear();
         self.key.push_str(text);
         if let Some(k) = self.syms.get(&self.key) {
@@ -94,23 +83,18 @@ extend CStrs {
     }
 }
 
-/// A symbol: defined in section `sec` at `off` (NOSEC: another object defines it).
 pub(package) struct OSym {
-    pub(package) name: u32, // `names` id
-    pub(package) sec: u8,
+    pub(package) name: u32, /// `Obj.names` id
+    pub(package) sec: u8, /// defining section, or `NOSEC` if undefined
     pub(package) flags: u8,
-    /// The log2 of the alignment its definition asked for, and the fill bytes before it that belong to its
-    /// part (`define_led`): the part of a code section that starts at it aligns so and starts at them.
-    pub(package) al: u8,
-    pub(package) lead: u8,
+    pub(package) al: u8, /// requested log2 alignment (`define_led`)
+    pub(package) lead: u8, /// code-fill bytes preceding symbol inside its split part (`define_led`)
     pub(package) off: u64,
     pub(package) size: u64,
 }
 
-/// A relocation at byte `off` of section `sec`: the kind's field there holds symbol `sym` plus `addend`.
-/// `part`: through the section part that holds `sym` (ELF: its section symbol, the addend from the part's
-/// start), as a read-only table's reference into code must not take a global symbol, which a shared object
-/// may interpose.
+/// Relocation at `off` in `sec` for `sym + addend`. When `part` is true, ELF lowers the target to
+/// its containing section symbol so read-only tables cannot be interposed in shared objects.
 pub(package) struct ORel {
     pub(package) sec: u8,
     pub(package) kind: u8,
@@ -120,11 +104,8 @@ pub(package) struct ORel {
     pub(package) addend: i64,
 }
 
-/// The unwind rules of one function: the function symbol, its code size, its DWARF call frame
-/// instructions, `cfi_len` bytes at `cfi_at` of `Obj.cfi` (after the format's common entry, which states
-/// the rules at the function's first byte) for ELF's `.eh_frame`, and its compact unwind encoding for
-/// Mach-O's `__compact_unwind`, which may cover `size` bytes from byte `off` of the function alone (a
-/// function whose frame its rare code alone sets up has two).
+/// Unwind metadata for one function (or sub-range starting at `off` for rare-frame compact unwind):
+/// `cfi_at..cfi_at+cfi_len` indexes `Obj.cfi` for `.eh_frame`, and `compact` holds Mach-O compact unwind.
 pub(package) struct OFrame {
     pub(package) sym: u32,
     pub(package) size: u32,
@@ -134,8 +115,6 @@ pub(package) struct OFrame {
     pub(package) off: u32,
 }
 
-/// A row of a function's line table: from byte `off` of the function its code comes from line `line`,
-/// column `col` of package file `file` (`lir::ir::Package.files`).
 pub(package) struct OLine {
     pub(package) off: u32,
     pub(package) file: u32,
@@ -143,9 +122,6 @@ pub(package) struct OLine {
     pub(package) col: u32,
 }
 
-/// A function the debug information describes: its symbol, its code size, its line rows
-/// `Obj.lines[start .. start + n]`, the byte its body starts at past the prologue, and whether it uses a
-/// non-C calling convention (`DW_CC_nocall`).
 pub(package) struct OFunc {
     pub(package) sym: u32,
     pub(package) size: u32,
@@ -155,49 +131,40 @@ pub(package) struct OFunc {
     pub(package) nocall: bool,
 }
 
-/// The calls of function `from` to symbol `to`, weighed by how often they run for one entry into `from`
-/// (`CALL_UNIT` per run, a static estimate): the link places a function near the callers that call it most
-/// (`link::util::order`).
+/// Static call-edge weight (`CALL_UNIT` = 1 call per caller entry) emitted into `CALLS_*` sections
+/// for linker function-ordering (`link::util::order`) and stripped from final images.
 pub(package) struct OCall {
     pub(package) from: u32,
     pub(package) to: u32,
     pub(package) w: u32,
 }
 
-/// An `OCall` weight of a call that runs once per entry into its caller.
 pub(package) const CALL_UNIT: u32 = 16;
 
-/// The section of the `OCall` records, which the link reads and drops: per record the format's symbol
-/// index of the caller and of the callee and the weight, 32-bit little-endian each. Mach-O's is a debug
-/// section of segment `__DWARF`.
 pub(package) const CALLS_ELF: str = ".sc.calls";
 pub(package) const CALLS_MACHO: str = "__sc_calls";
 pub(package) const CALLS_COFF: str = ".sc_calls";
 
-/// A 32-bit offset into the section that defines the symbol (a debug section's start), plus the addend:
-/// the format resolves it (Mach-O), or relocates it against the section (ELF, COFF).
+/// Format-neutral 32-bit debug section-offset relocation resolved in place on Mach-O and emitted
+/// against a section-start symbol on ELF and COFF.
 pub(package) const R_SECOFF32: u8 = 200;
 
-/// Append the low 16 bits of `v` to `o`, little-endian.
 pub(package) fn w16(o: &mut Vector<u8>, v: u32) {
     o.push((v & 0xFF) as u8);
     o.push((v >> 8 & 0xFF) as u8);
 }
 
-/// `o` grown with zero bytes to `n` bytes, when shorter.
 pub(package) fn pad(o: &mut Vector<u8>, n: u64) {
     if o.len() as u64 < n {
         o.resize_default(n as usize);
     }
 }
 
-/// Append `v` to `o`, little-endian.
 pub(package) fn w32(o: &mut Vector<u8>, v: u32) {
     w16(o, v & 0xFFFF);
     w16(o, v >> 16);
 }
 
-/// Append `v` to `o`, little-endian.
 pub(package) fn w64(o: &mut Vector<u8>, v: u64) {
     w32(o, v as u32);
     w32(o, (v >> 32) as u32);
@@ -216,13 +183,11 @@ pub(package) struct Obj {
     pub(package) frames: Vector<OFrame>,
     pub(package) cfi: Vector<u8>,
     pub(package) lines: Vector<OLine>,
-    pub(package) funcs: Vector<OFunc>, // with debug information, every function
-    pub(package) calls: Vector<OCall>, // with functions in sections of their own, each caller's callees
+    pub(package) funcs: Vector<OFunc>,
+    pub(package) calls: Vector<OCall>,
     pub(package) names: nm::Names,
-    sym_of: Vector<u32>, // per name id, its symbol plus 1 (0: none)
-    /// The byte that pads code sections between functions: x86-64's `int3` (0xCC), so that the processor
-    /// decodes no memory access past a `ret`; 0 (arm64's `udf`) else.
-    pub(package) code_fill: u8,
+    sym_of: Vector<u32>, // `name_id -> sym_idx + 1` (0 = absent)
+    pub(package) code_fill: u8, /// inter-function code pad byte (`0xCC` on x86-64, `0` on arm64)
 }
 
 extend Obj {
@@ -239,7 +204,6 @@ extend Obj {
         return o;
     }
 
-    /// Empty all sections, symbols, relocations, and debug tables while retaining buffer capacity.
     pub(package) fn clear(self: &mut Self) {
         self.secs.truncate(S_COUNT as usize);
         for k in 0..S_COUNT as usize {
@@ -262,14 +226,13 @@ extend Obj {
         self.code_fill = 0;
     }
 
-    /// The named section `spec` (its format's spelling), added when new; holding `code` when a function
-    /// goes there. NOSEC when the object holds S_MAX - S_OWN sections already.
+    /// Return the index of named section `spec`, creating it if absent, or `NOSEC` when `S_MAX - S_OWN` is full.
     pub(package) fn named(self: &mut Self, spec: str, code: bool) u8 {
         return self.named_in(spec, code, S_MAX - S_OWN);
     }
 
-    /// A data section `spec` a format writer adds (unwind or debug information), from the room `named`
-    /// leaves: at most S_OWN of them.
+    /// Create or return a writer-owned data section (unwind/debug) from the `S_OWN` reserved slots.
+    /// Panics: exceeds `S_MAX`.
     pub(package) fn own_section(self: &mut Self, spec: str) u8 {
         let s = self.named_in(spec, false, S_MAX);
         assert(s != NOSEC, "obj: more sections of the writers' own than S_OWN");
@@ -292,7 +255,6 @@ extend Obj {
         return (self.secs.len() - 1) as u8;
     }
 
-    /// The symbol named `name`, added undefined when new.
     pub(package) fn sym(self: &mut Self, name: str) u32 {
         let id = self.names.intern(name);
         while self.sym_of.len() <= id as usize {
@@ -305,7 +267,6 @@ extend Obj {
         return self.sym_of[id as usize] - 1;
     }
 
-    /// Align section `s` to `1 << al` (its alignment grows to cover it); the new end.
     pub(package) fn align(self: &mut Self, s: u8, al: u8) u64 {
         let sec = self.secs.index_mut(s as usize);
         if al > sec.align_log2 {
@@ -323,14 +284,12 @@ extend Obj {
         return at;
     }
 
-    /// Define symbol `k` at the end of section `s`, aligned to `1 << al`, as the next `size` bytes;
-    /// their offset. Bytes are the caller's to append (`put`), none in a zero-filled section.
     pub(package) fn define(self: &mut Self, k: u32, s: u8, al: u8, size: u64, flags: u8) u64 {
         return self.define_led(k, s, al, 0, size, flags);
     }
 
-    /// `define`, `lead` fill bytes after the alignment and before the symbol: its address is `lead` past a
-    /// multiple of `1 << al`, also when its section splits at its symbols (the part starts at the fill).
+    /// Define symbol `k` at the aligned end of section `s` plus `lead` code-fill bytes, returning its offset.
+    /// The lead bytes stay attached to `k`'s split part (`parts_of`) so its address remains `lead` past `1 << al`.
     pub(package) fn define_led(self: &mut Self, k: u32, s: u8, al: u8, lead: u8, size: u64, flags: u8) u64 {
         let at = self.align(s, al) + lead as u64;
         if lead != 0 {
@@ -354,23 +313,22 @@ extend Obj {
         return at;
     }
 
-    /// Append `bytes` to section `s`.
     pub(package) fn put(self: &mut Self, s: u8, bytes: []u8) {
         let sec = self.secs.index_mut(s as usize);
         sec.bytes.extend_from_slice(bytes);
         sec.size = sec.bytes.len() as u64;
     }
 
-    /// Append the bytes of `text` to section `s`.
     pub(package) fn put_str(self: &mut Self, s: u8, text: str) {
+        // Safety: `text` guarantees a valid, readable byte buffer of length `text.len()`.
         self.put(s, unsafe Slice::<u8> { ptr: text.ptr(), len: text.len() });
     }
 
-    /// Append `ws` to section `s` as little-endian words.
     pub(package) fn put_words(self: &mut Self, s: u8, ws: []u32) {
         let sec = self.secs.index_mut(s as usize);
-        // A little-endian host holds the words as their bytes: one copy.
         if ENDIAN == Endian::Little {
+            // Safety: `ws` is a valid contiguous `[u32]` slice, so reinterpreting as `4 * ws.len()`
+            // little-endian bytes stays within bounds and aligned for `u8`.
             sec.bytes.extend_from_slice(unsafe Slice::<u8> { ptr: ws.as_ptr() as *const u8, len: 4 * ws.len() });
             sec.size = sec.bytes.len() as u64;
             return;
@@ -386,7 +344,6 @@ extend Obj {
         sec.size = sec.bytes.len() as u64;
     }
 
-    /// Append zero bytes to section `s` up to size `n`.
     pub(package) fn pad_to(self: &mut Self, s: u8, n: u64) {
         let sec = self.secs.index_mut(s as usize);
         pad(&mut sec.bytes, n);
@@ -397,25 +354,19 @@ extend Obj {
         self.rels.push(ORel { sec: s, kind: kind, part: false, off: off, sym: sym, addend: addend });
     }
 
-    /// A relocation through the part that holds `sym` (`ORel.part`).
     pub(package) fn reloc_part(self: &mut Self, s: u8, kind: u8, off: u32, sym: u32, addend: i64) {
         self.rels.push(ORel { sec: s, kind: kind, part: true, off: off, sym: sym, addend: addend });
     }
 
-    /// The spelling of symbol `k`.
     pub(package) const fn name_of(self: &Self, k: u32) str {
         return self.names.spell(self.syms[k as usize].name);
     }
 }
 
-/// A file section's share of an object section, for the writers that split sections at their symbols
-/// (`-ffunction-sections`, `-fdata-sections`): bytes `lo .. hi` of section `k`, named after symbol `sym`
-/// when the section splits (NONE32: its whole, or the bytes before its first symbol), at the writer's
-/// section number `hdr`.
+/// One emitted file-section slice `lo..hi` of `Obj.secs[k]` produced by `parts_of` under
+/// `-ffunction-sections` / `-fdata-sections`. `sym` is `NONE32` for unsplit sections or leading bytes.
 pub(package) struct Part {
     pub(package) k: u8,
-    /// The log2 of its alignment: its section's, or in a code section its symbol's own (`OSym.al`, when
-    /// set).
     pub(package) al: u8,
     pub(package) lo: u64,
     pub(package) hi: u64,
@@ -425,9 +376,6 @@ pub(package) struct Part {
 
 extend Part as Copy {}
 
-// Whether section `k` splits at its symbols under `split` (`SPLIT_*`): the code with the functions
-// (including compiler-generated ELF `.text.hot` and `.text.unlikely` sections), the variables' kinds with
-// the data; not the merged strings nor a user named section.
 const fn splits(o: &Obj, k: u8, split: u8) bool {
     if k == S_TEXT {
         return (split & SPLIT_FUNCS) != 0;
@@ -439,10 +387,10 @@ const fn splits(o: &Obj, k: u8, split: u8) bool {
     return (split & SPLIT_DATA) != 0 && k != S_CSTR && k < S_COUNT;
 }
 
-/// The parts of `o`'s non-empty sections, in section order, each split one at its symbols under `split`
-/// (`SPLIT_*`); `first[k]` the first of section `k`'s (its parts run to `first[k + 1]`).
+/// Split non-empty sections of `o` into per-symbol `Part` ranges according to `split` (`SPLIT_*`),
+/// filling CSR index `first` (`first[k]..first[k + 1]` are section `k`'s parts).
 pub(package) fn parts_of(o: &Obj, split: u8, parts: &mut Vector<Part>, first: &mut Vector<u32>) {
-    let mut starts = Vector::<u64>::new(); // offset << 32 | symbol
+    let mut starts = Vector::<u64>::new();
     first.resize_default(o.secs.len() + 1);
     for k in 0..o.secs.len() {
         first[k] = parts.len() as u32;
@@ -452,7 +400,6 @@ pub(package) fn parts_of(o: &Obj, split: u8, parts: &mut Vector<Part>, first: &m
         }
         starts.truncate(0);
         let sal = o.secs[k].align_log2;
-        // A code section's parts start at their symbols' lead bytes and take their symbols' alignments.
         let code = k == S_TEXT as usize || o.secs[k].code;
         let mut has_alt = false;
         if splits(o, k as u8, split) {
@@ -482,14 +429,12 @@ pub(package) fn parts_of(o: &Obj, split: u8, parts: &mut Vector<Part>, first: &m
             } else {
                 0u64
             };
-            // A symbol defined with no alignment of its own (an assembler label): the section's.
             let al = if code && sy.al != 0 {
                 sy.al
             } else {
                 sal
             };
             if i > 0 && starts[i - 1] >> 32 == lo {
-                // Another symbol at the part's start: the greater alignment.
                 let last = parts.len() - 1;
                 if al > parts[last].al {
                     parts.index_mut(last).al = al;
@@ -502,15 +447,13 @@ pub(package) fn parts_of(o: &Obj, split: u8, parts: &mut Vector<Part>, first: &m
                 };
                 continue;
             }
-            // The section's previous part ends here.
             if parts.len() as u32 > first[k] {
                 parts.index_mut(parts.len() - 1).hi = lo;
             }
             parts.push(Part { k: k as u8, al: al, lo: lo, hi: size, sym: y, hdr: 0 });
             ends.push(end);
         }
-        // Drop inter-function alignment padding appended for the next function so identical functions
-        // keep equal section sizes regardless of what follows them.
+        // Trim inter-function alignment padding so identical functions have equal section sizes for ICF.
         if code && !has_alt && splits(o, k as u8, split) {
             let p0 = first[k] as usize;
             for q in 0..ends.len() {
@@ -523,8 +466,7 @@ pub(package) fn parts_of(o: &Obj, split: u8, parts: &mut Vector<Part>, first: &m
     first[o.secs.len()] = parts.len() as u32;
 }
 
-/// The part of section `k` that holds byte `off`: the last one starting at or before it; NONE32 when the
-/// section has no part (it is empty).
+/// Return the `Part` index in section `k` containing `off`, or `NONE32` if section `k` is empty.
 pub(package) const fn part_at(parts: &Vector<Part>, first: &Vector<u32>, k: u8, off: u64) u32 {
     let mut lo = first[k as usize];
     let mut hi = first[k as usize + 1];
@@ -543,15 +485,11 @@ pub(package) const fn part_at(parts: &Vector<Part>, first: &Vector<u32>, k: u8, 
 }
 
 pub(package) const NONE32: u32 = 0xFFFFFFFF;
-/// `split` (`lir::ir::Package.split`): functions in sections of their own, variables in sections of their
-/// own.
 pub(package) const SPLIT_FUNCS: u8 = 1;
 pub(package) const SPLIT_DATA: u8 = 2;
 
-/// Append `x0` to `o` as an unsigned LEB128.
 pub(package) fn uleb(o: &mut Vector<u8>, x0: u64) {
     let mut x = x0;
-    // At most 10 bytes: each takes 7 bits.
     for _ in 0..10 {
         let b = (x & 0x7F) as u8;
         x = x >> 7;
@@ -563,10 +501,8 @@ pub(package) fn uleb(o: &mut Vector<u8>, x0: u64) {
     }
 }
 
-/// Append `x0` to `o` as a signed LEB128.
 pub(package) fn sleb(o: &mut Vector<u8>, x0: i64) {
     let mut x = x0;
-    // At most 10 bytes: each takes 7 bits.
     for _ in 0..10 {
         let b = (x & 0x7F) as u8;
         x = x >> 7;
@@ -578,7 +514,6 @@ pub(package) fn sleb(o: &mut Vector<u8>, x0: i64) {
     }
 }
 
-/// Append `s` and a terminating zero to string table `t`; its offset.
 pub(package) fn put_str(t: &mut Vector<u8>, s: str) u32 {
     let at = t.len() as u32;
     for i in 0..s.len() {
@@ -588,7 +523,6 @@ pub(package) fn put_str(t: &mut Vector<u8>, s: str) u32 {
     return at;
 }
 
-/// `s` in `n` bytes, cut or padded with zeros.
 pub(package) fn put_padded(o: &mut Vector<u8>, s: str, n: usize) {
     for i in 0..n {
         o.push(
@@ -601,7 +535,6 @@ pub(package) fn put_padded(o: &mut Vector<u8>, s: str, n: usize) {
     }
 }
 
-/// A 32-bit big-endian word.
 pub(package) fn w32be(o: &mut Vector<u8>, v: u32) {
     o.push((v >> 24) as u8);
     o.push((v >> 16 & 0xFF) as u8);
@@ -609,7 +542,6 @@ pub(package) fn w32be(o: &mut Vector<u8>, v: u32) {
     o.push((v & 0xFF) as u8);
 }
 
-/// Append `calls` as 12-byte little-endian `(from, to, weight)` records mapped through `symix`.
 pub(package) fn put_calls(out: &mut Vector<u8>, calls: &Vector<OCall>, symix: &Vector<u32>) {
     for c in 0..calls.len() {
         let x = calls[c];

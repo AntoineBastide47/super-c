@@ -1,22 +1,11 @@
-// The elementary functions of `Float<E, F>`: exp, exp2, ln, log2, pow, the trigonometric and hyperbolic
-// functions and their inverses. Special values follow C (Annex F of C99).
-//
-// A format with at most f64's range and precision (f16, bf16, the 8-bit formats) is exact in f64: its
-// functions compute there with the C library and round once. A wider format (f128, f256) computes in
-// `Wf<W>`, a binary value with a significand of W = F + 66 bits, 65 past the format's: every operation
-// truncates, the range reductions and the squarings of `exp` lose at most about 55 of the guard bits, and
-// the result rounds once to the format. The result is within one ulp, and correctly rounded unless the exact
-// value lies within about 2^-10 ulp of a rounding boundary.
-//
-// The constants are the bits of pi/4, ln 2 and 2/pi (`wide_consts.spc`, from tools/wide_math): they bound
-// the formats. Every function needs F <= 4000; sin, cos and tan, whose argument reduction reads 2/pi to the
-// largest exponent (Payne and Hanek), also need 2^(E-1) + 2F + 196 <= 268800 (f256 has E = 19).
+// Software elementary functions for `std::float::Float<E, F, FAMILY>` following C99 Annex F special values.
+// Formats exact in `f64` (`f16`, `bf16`, 8-bit floats) evaluate via libc in `f64` and round once.
+// Wider formats (`f128`, `f256`) compute with `F + 66` significand bits (<= 1 ULP) using `wide_consts.spc`
+// tables, requiring `F <= 4000` (and `2^(E - 1) + 2*F + 196 <= 268800` for Payne-Hanek trig reduction).
+
 import std::float as sf;
 import std::math::wide_consts as wc;
 
-// ---- Wf: the working values -------------------------------------------------------------------------
-
-// (-1)^neg * m * 2^e, `m` with its top bit (W - 1) set, or zero (then `neg` is false and `e` 0).
 struct Wf<const W: usize> {
     pub neg: bool,
     pub e: i64,
@@ -27,7 +16,6 @@ const fn wzero<const W: usize>() Wf<W> {
     return Wf::<W> { neg: false, e: 0, m: UInt::<W>::zero() };
 }
 
-// (-1)^neg * v * 2^e for any width of `v`, truncated to W bits.
 const fn wnorm<const W: usize, const N: usize>(neg: bool, e: i64, v: UInt<N>) Wf<W> {
     if v.is_zero() {
         return wzero::<W>();
@@ -66,7 +54,6 @@ const fn wabs<const W: usize>(a: Wf<W>) Wf<W> {
     return Wf::<W> { neg: false, e: a.e, m: a.m };
 }
 
-// a * 2^k.
 const fn wscale<const W: usize>(a: Wf<W>, k: i64) Wf<W> {
     if a.m.is_zero() {
         return a;
@@ -74,7 +61,6 @@ const fn wscale<const W: usize>(a: Wf<W>, k: i64) Wf<W> {
     return Wf::<W> { neg: a.neg, e: a.e + k, m: a.m };
 }
 
-// The order of |a| and |b|: -1, 0 or 1.
 const fn wcmp_abs<const W: usize>(a: Wf<W>, b: Wf<W>) i32 {
     if a.m.is_zero() || b.m.is_zero() {
         return if a.m.is_zero() && b.m.is_zero() {
@@ -95,7 +81,6 @@ const fn wcmp_abs<const W: usize>(a: Wf<W>, b: Wf<W>) i32 {
     return a.m.cmp(&b.m);
 }
 
-// Whether |a| < 2^k.
 const fn wbelow<const W: usize>(a: Wf<W>, k: i64) bool {
     return a.m.is_zero() || a.e + W as i64 <= k;
 }
@@ -112,7 +97,6 @@ fn wmul<const W: usize>(a: Wf<W>, b: Wf<W>) Wf<W> {
     return Wf::<W> { neg: a.neg != b.neg, e: a.e + b.e + W as i64 - 1, m: hi << 1 | lo >> W - 1 };
 }
 
-// a + b, exact in 2W + 2 bits, then truncated.
 const fn wadd<const W: usize>(a: Wf<W>, b: Wf<W>) Wf<W> {
     if a.m.is_zero() {
         return b;
@@ -158,7 +142,6 @@ const fn wdiv<const W: usize>(a: Wf<W>, b: Wf<W>) Wf<W> {
     return wnorm::<W, {2 * W + 2}>(a.neg != b.neg, a.e - b.e - W as i64, n / d);
 }
 
-// a / d for 0 < d < 2^32, limb by limb.
 const fn wdiv_small<const W: usize>(a: Wf<W>, d: u64) Wf<W> {
     if a.m.is_zero() {
         return a;
@@ -185,7 +168,6 @@ fn wmul_small<const W: usize>(a: Wf<W>, k: u64) Wf<W> {
     return wmul(a, wfrom_u64::<W>(k));
 }
 
-// sqrt(a) for a >= 0: the integer square root of m * 2^s, s = W or W - 1 with e - s even.
 const fn wsqrt<const W: usize>(a: Wf<W>) Wf<W> {
     if a.m.is_zero() {
         return a;
@@ -196,7 +178,6 @@ const fn wsqrt<const W: usize>(a: Wf<W>) Wf<W> {
         W - 1
     };
     let mm = UInt::<{2 * W}>::cast_unsigned(&a.m) << s;
-    // Newton's iteration from above: x0 >= sqrt(mm) decreases to floor(sqrt(mm)).
     let mut x = UInt::<{2 * W}>::one() << (mm.bit_length() + 1) / 2;
     for _ in 0..2 * W {
         let y = x + mm / x >> 1;
@@ -208,7 +189,6 @@ const fn wsqrt<const W: usize>(a: Wf<W>) Wf<W> {
     return wnorm::<W, {2 * W}>(false, (a.e - s as i64) / 2, x);
 }
 
-// The integer nearest a (halves away from zero), for |a| < 2^62.
 const fn wround_i64<const W: usize>(a: Wf<W>) i64 {
     if a.m.is_zero() {
         return 0;
@@ -227,7 +207,6 @@ const fn wround_i64<const W: usize>(a: Wf<W>) i64 {
     };
 }
 
-// The value in [1/2, 1) of the leading bits of `t` (bits after the binary point, most significant first).
 const fn wconst<const W: usize>(t: []u64) Wf<W> {
     static_assert(W <= 64 * 64, "the functions of this format need more bits of pi and ln 2");
     let l = (W + 63) / 64;
@@ -246,7 +225,6 @@ const fn wln2<const W: usize>() Wf<W> {
     return wconst::<W>(wc::LN2_BITS);
 }
 
-// Bits i0 .. i0 + N - 1 (bit i weighs 2^-i) of 2/pi as an integer.
 const fn two_over_pi_bits<const N: usize>(i0: u64) UInt<N> {
     let t = wc::TWO_OVER_PI_BITS;
     let l = (N + 63) / 64;
@@ -265,15 +243,10 @@ const fn two_over_pi_bits<const N: usize>(i0: u64) UInt<N> {
     return UInt::<N>::cast_unsigned(&top);
 }
 
-// Whether a series term no longer reaches the sum's last bits.
 const fn wnegligible<const W: usize>(term: Wf<W>, sum: Wf<W>) bool {
     return term.m.is_zero() || !sum.m.is_zero() && term.e + W as i64 < sum.e - 1;
 }
 
-// ---- the functions on Wf ------------------------------------------------------------------------------
-
-// e^x for |x| below about 2^31 ln 2: x = k ln 2 + r, e^r = (e^(r / 2^16))^(2^16), the inner one a Taylor
-// series.
 fn exp_w<const W: usize>(x: Wf<W>) Wf<W> {
     let ln2 = wln2::<W>();
     let k = wround_i64(wdiv(x, ln2));
@@ -293,7 +266,6 @@ fn exp_w<const W: usize>(x: Wf<W>) Wf<W> {
     return wscale(sum, k);
 }
 
-// atanh(t) = t + t^3/3 + t^5/5 + .. for |t| <= 1/2.
 fn atanh_series<const W: usize>(t: Wf<W>) Wf<W> {
     let t2 = wmul(t, t);
     let mut s = t;
@@ -309,13 +281,11 @@ fn atanh_series<const W: usize>(t: Wf<W>) Wf<W> {
     return s;
 }
 
-// ln(1 + v) for v > -1/2: 2 atanh(v / (2 + v)).
 fn ln1p_w<const W: usize>(v: Wf<W>) Wf<W> {
     let two = wfrom_u64::<W>(2);
     return wscale(atanh_series(wdiv(v, wadd(two, v))), 1);
 }
 
-// ln(x) for x > 0: x = u 2^j with u in [3/4, 3/2), ln x = j ln 2 + ln1p(u - 1); u - 1 is exact.
 fn ln_w<const W: usize>(x: Wf<W>) Wf<W> {
     let mut j = x.e + W as i64 - 1;
     let mut u = Wf::<W> { neg: false, e: 1 - W as i64, m: x.m };
@@ -328,7 +298,6 @@ fn ln_w<const W: usize>(x: Wf<W>) Wf<W> {
     return wadd(wmul(wfrom_i64::<W>(j), wln2::<W>()), lu);
 }
 
-// sin(r) and cos(r) for |r| <= pi/4: Taylor series.
 fn sin_w<const W: usize>(r: Wf<W>) Wf<W> {
     let r2 = wneg(wmul(r, r));
     let mut s = r;
@@ -357,10 +326,6 @@ fn cos_w<const W: usize>(r: Wf<W>) Wf<W> {
     return s;
 }
 
-// x = q pi/2 + r with |r| <= pi/4, for an exact x >= 0 (a format's value): q mod 4 and r. Past pi/4 the
-// reduction multiplies x's significand by 3W bits of 2/pi from the bit where x's exponent puts the integer
-// part's last two bits (Payne and Hanek): the earlier bits add multiples of 4, the later ones less than the
-// truncation of r.
 fn reduce_pio2<const W: usize>(x: Wf<W>) (u64, Wf<W>) {
     if wcmp_abs(x, wpi4::<W>()) <= 0 {
         return (0, x);
@@ -378,7 +343,6 @@ fn reduce_pio2<const W: usize>(x: Wf<W>) (u64, Wf<W>) {
     let mut hi = UInt::<{3 * W}>::zero();
     let lo = mi.widening_mul(&c, &mut hi);
     let p = UInt::<{6 * W}>::cast_unsigned(&hi) << 3 * W | UInt::<{6 * W}>::cast_unsigned(&lo);
-    // x * 2/pi mod 4 is p * 2^-s.
     let s = (i0 + 3 * W as i64 - 1 - ex) as usize;
     let mut q = (p >> s).to_u64() & 3;
     let fr = p << 6 * W - s >> 6 * W - s;
@@ -390,8 +354,6 @@ fn reduce_pio2<const W: usize>(x: Wf<W>) (u64, Wf<W>) {
     return (q & 3, wmul(f, wscale(wpi4::<W>(), 1)));
 }
 
-// atan(x) for x >= 0: past 1, pi/2 - atan(1/x); then 8 halvings atan(t) = 2 atan(t / (1 + sqrt(1 + t^2)))
-// bring t below tan(pi/1024), where the Taylor series gains 16 bits per term.
 fn atan_w<const W: usize>(x: Wf<W>) Wf<W> {
     let one = wone::<W>();
     let inv = wcmp_abs(x, one) > 0;
@@ -421,13 +383,11 @@ fn atan_w<const W: usize>(x: Wf<W>) Wf<W> {
     return s;
 }
 
-// asin(y) for 0 <= y <= 1/sqrt 2: atan(y / sqrt(1 - y^2)).
 fn asin_core<const W: usize>(y: Wf<W>) Wf<W> {
     let one = wone::<W>();
     return atan_w(wdiv(y, wsqrt(wsub(one, wmul(y, y)))));
 }
 
-// asin(x) for 0 <= x <= 1: below 1/2 the core; above, pi/2 - 2 asin(sqrt((1 - x) / 2)), 1 - x exact.
 fn asin_w<const W: usize>(x: Wf<W>) Wf<W> {
     if wbelow(x, -1) {
         return asin_core(x);
@@ -436,7 +396,6 @@ fn asin_w<const W: usize>(x: Wf<W>) Wf<W> {
     return wsub(wscale(wpi4::<W>(), 1), wscale(asin_core(y), 1));
 }
 
-// acos(x) for -1 <= x <= 1.
 fn acos_w<const W: usize>(x: Wf<W>) Wf<W> {
     let pi2 = wscale(wpi4::<W>(), 1);
     if wbelow(x, -1) {
@@ -455,7 +414,6 @@ fn acos_w<const W: usize>(x: Wf<W>) Wf<W> {
     return wsub(wscale(wpi4::<W>(), 2), a);
 }
 
-// atan2(y, x) for finite, nonzero y and x.
 fn atan2_w<const W: usize>(y: Wf<W>, x: Wf<W>) Wf<W> {
     let ay = wabs(y);
     let ax = wabs(x);
@@ -474,7 +432,6 @@ fn atan2_w<const W: usize>(y: Wf<W>, x: Wf<W>) Wf<W> {
     };
 }
 
-// sinh(x) for x >= 0: below 1 the Taylor series, above (e^x - e^-x) / 2.
 fn sinh_w<const W: usize>(x: Wf<W>) Wf<W> {
     if wbelow(x, 0) {
         let x2 = wmul(x, x);
@@ -498,7 +455,6 @@ fn cosh_w<const W: usize>(x: Wf<W>) Wf<W> {
     return wscale(wadd(ex, wdiv(wone::<W>(), ex)), -1);
 }
 
-// tanh(x) for x >= 0: below 1 sinh / sqrt(1 + sinh^2), above 1 - 2 / (e^2x + 1).
 fn tanh_w<const W: usize>(x: Wf<W>) Wf<W> {
     let one = wone::<W>();
     if wbelow(x, 0) {
@@ -509,7 +465,6 @@ fn tanh_w<const W: usize>(x: Wf<W>) Wf<W> {
     return wsub(one, wdiv(wfrom_u64::<W>(2), wadd(e2, one)));
 }
 
-// asinh(x) for x >= 0: below 2 ln1p(x + x^2 / (1 + sqrt(1 + x^2))), above ln(x + sqrt(x^2 + 1)).
 fn asinh_w<const W: usize>(x: Wf<W>) Wf<W> {
     let one = wone::<W>();
     let x2 = wmul(x, x);
@@ -520,8 +475,6 @@ fn asinh_w<const W: usize>(x: Wf<W>) Wf<W> {
     return ln_w(wadd(x, r));
 }
 
-// acosh(x) for x >= 1: with d = x - 1 (exact), below 2 ln1p(d + sqrt(d (d + 2))), above
-// ln(x + sqrt((x - 1)(x + 1))).
 fn acosh_w<const W: usize>(x: Wf<W>) Wf<W> {
     let one = wone::<W>();
     let d = wsub(x, one);
@@ -531,7 +484,6 @@ fn acosh_w<const W: usize>(x: Wf<W>) Wf<W> {
     return ln_w(wadd(x, wsqrt(wmul(d, wadd(x, one)))));
 }
 
-// atanh(x) for 0 <= x < 1: below 1/2 the series, above ln((1 + x) / (1 - x)) / 2, 1 - x exact.
 fn atanh_w<const W: usize>(x: Wf<W>) Wf<W> {
     if wbelow(x, -1) {
         return atanh_series(x);
@@ -540,9 +492,7 @@ fn atanh_w<const W: usize>(x: Wf<W>) Wf<W> {
     return wscale(ln_w(wdiv(wadd(one, x), wsub(one, x))), -1);
 }
 
-// ---- the formats -------------------------------------------------------------------------------------
-
-/// Whether `Float<E, F, FAMILY>` is exact in f64: its functions compute there and round once.
+/// Returns `true` when `Float<E, F, FAMILY>` fits exactly in `f64` so elementary functions evaluate in `f64` and round once.
 pub const fn exact_in_f64<const E: usize, const F: usize, const FAMILY: sf::FloatFamily>() bool {
     return F <= 52 && (E < 11 || E == 11 && FAMILY == sf::FloatFamily::FF_IEEE);
 }
@@ -555,7 +505,6 @@ const fn bias<const E: usize>() i64 {
     return (1i64 << (E - 1) as i64) - 1;
 }
 
-// The exact value of a finite x.
 const fn to_w<const E: usize, const F: usize, const FAMILY: sf::FloatFamily>(x: Float<E, F, FAMILY>) Wf<{F + 66}> {
     let (neg, eb, fr) = x.to_parts();
     let mut sig = UInt::<{F + 66}>::cast_unsigned(&fr);
@@ -568,13 +517,11 @@ const fn to_w<const E: usize, const F: usize, const FAMILY: sf::FloatFamily>(x: 
     return Wf::<{F + 66}> { neg: neg && !w.m.is_zero(), e: w.e, m: w.m };
 }
 
-// The format's value nearest a (ties to even), overflowing as the format does; a zero gets `a`'s sign.
 fn from_w<const E: usize, const F: usize, const FAMILY: sf::FloatFamily>(a: Wf<{F + 66}>) Float<E, F, FAMILY> {
     if a.m.is_zero() {
         return Float::<E, F, FAMILY>::zero();
     }
     let w = (F + 66) as i64;
-    // Bits kept: F + 1, fewer below the normal range.
     let top = a.e + w - 1;
     let mut keep = F as i64 + 1;
     let emin = 1 - bias::<E>();
@@ -598,7 +545,6 @@ fn from_w<const E: usize, const F: usize, const FAMILY: sf::FloatFamily>(a: Wf<{
     return v;
 }
 
-// The overflow of the sign `neg`: infinity, or the largest finite value of a format without one.
 fn huge<const E: usize, const F: usize, const FAMILY: sf::FloatFamily>(neg: bool) Float<E, F, FAMILY> {
     let h = Float::<E, F, FAMILY>::one().scalbn(i64::MAX / 4);
     if neg {
@@ -614,13 +560,11 @@ const fn signed_zero<const E: usize, const F: usize, const FAMILY: sf::FloatFami
     return Float::<E, F, FAMILY>::zero();
 }
 
-// The largest |x| for which e^x is not past both ends of the format: (2^(E-1) + F + 8) ln 2.
 fn exp_bound<const E: usize, const F: usize>() Wf<{F + 66}> {
     let n = (1u64 << (E - 1) as u64) + F as u64 + 8;
     return wmul(wfrom_u64::<{F + 66}>(n), wln2::<{F + 66}>());
 }
 
-// e^w of a working value, saturated past the format's range.
 fn exp_of<const E: usize, const F: usize, const FAMILY: sf::FloatFamily>(w: Wf<{F + 66}>, neg: bool) Float<E, F, FAMILY> {
     if wcmp_abs(w, exp_bound::<E, F>()) > 0 {
         if w.neg {
@@ -632,6 +576,7 @@ fn exp_of<const E: usize, const F: usize, const FAMILY: sf::FloatFamily>(w: Wf<{
     return from_w::<E, F, FAMILY>(Wf::<{F + 66}> { neg: neg, e: r.e, m: r.m });
 }
 
+/// Computes `e^x` for `Float<E, F, FAMILY>` within 1 ULP.
 pub fn wide_exp<const E: usize, const F: usize, const FAMILY: sf::FloatFamily>(x: Float<E, F, FAMILY>) Float<
     E,
     F,
@@ -653,6 +598,7 @@ pub fn wide_exp<const E: usize, const F: usize, const FAMILY: sf::FloatFamily>(x
     return exp_of::<E, F, FAMILY>(to_w(x), false);
 }
 
+/// Computes `2^x` for `Float<E, F, FAMILY>` within 1 ULP.
 pub fn wide_exp2<const E: usize, const F: usize, const FAMILY: sf::FloatFamily>(x: Float<E, F, FAMILY>) Float<
     E,
     F,
@@ -674,6 +620,7 @@ pub fn wide_exp2<const E: usize, const F: usize, const FAMILY: sf::FloatFamily>(
     return exp_of::<E, F, FAMILY>(wmul(to_w(x), wln2::<{F + 66}>()), false);
 }
 
+/// Computes the natural logarithm `ln(x)` for `Float<E, F, FAMILY>` within 1 ULP.
 pub fn wide_ln<const E: usize, const F: usize, const FAMILY: sf::FloatFamily>(x: Float<E, F, FAMILY>) Float<
     E,
     F,
@@ -694,6 +641,7 @@ pub fn wide_ln<const E: usize, const F: usize, const FAMILY: sf::FloatFamily>(x:
     return from_w::<E, F, FAMILY>(ln_w(to_w(x)));
 }
 
+/// Computes `log2(x)` for `Float<E, F, FAMILY>` within 1 ULP.
 pub fn wide_log2<const E: usize, const F: usize, const FAMILY: sf::FloatFamily>(x: Float<E, F, FAMILY>) Float<
     E,
     F,
@@ -714,7 +662,6 @@ pub fn wide_log2<const E: usize, const F: usize, const FAMILY: sf::FloatFamily>(
     return from_w::<E, F, FAMILY>(wdiv(ln_w(to_w(x)), wln2::<{F + 66}>()));
 }
 
-// Whether y is an integer, and whether an odd one.
 fn int_kind<const E: usize, const F: usize, const FAMILY: sf::FloatFamily>(y: Float<E, F, FAMILY>, odd: &mut bool) bool {
     *odd = false;
     if !y.is_finite() || !y.trunc().ieee_eq(&y) {
@@ -725,6 +672,7 @@ fn int_kind<const E: usize, const F: usize, const FAMILY: sf::FloatFamily>(y: Fl
     return true;
 }
 
+/// Computes `base^exp` for `Float<E, F, FAMILY>` following C99 Annex F special cases.
 pub fn wide_pow<const E: usize, const F: usize, const FAMILY: sf::FloatFamily>(
     x: Float<E, F, FAMILY>,
     y: Float<E, F, FAMILY>,
@@ -773,7 +721,6 @@ pub fn wide_pow<const E: usize, const F: usize, const FAMILY: sf::FloatFamily>(
     return exp_of::<E, F, FAMILY>(z, x.is_negative() && odd);
 }
 
-// sin, cos and tan of a finite x: |x| = q pi/2 + r.
 fn trig<const E: usize, const F: usize, const FAMILY: sf::FloatFamily>(x: Float<E, F, FAMILY>, which: u32) Float<
     E,
     F,
@@ -784,7 +731,6 @@ fn trig<const E: usize, const F: usize, const FAMILY: sf::FloatFamily>(x: Float<
     let (q, r) = reduce_pio2(wabs(w));
     let mut v = wzero::<{F + 66}>();
     if which == 0 {
-        // sin: odd in x.
         v = if q % 2 == 0 {
             sin_w(r)
         } else {
@@ -797,7 +743,6 @@ fn trig<const E: usize, const F: usize, const FAMILY: sf::FloatFamily>(x: Float<
             v = wneg(v);
         }
     } else if which == 1 {
-        // cos: even in x.
         v = if q % 2 == 0 {
             cos_w(r)
         } else {
@@ -807,7 +752,6 @@ fn trig<const E: usize, const F: usize, const FAMILY: sf::FloatFamily>(x: Float<
             v = wneg(v);
         }
     } else {
-        // tan: odd in x, of period pi.
         v = if q % 2 == 0 {
             wdiv(sin_w(r), cos_w(r))
         } else {
@@ -820,6 +764,7 @@ fn trig<const E: usize, const F: usize, const FAMILY: sf::FloatFamily>(x: Float<
     return from_w::<E, F, FAMILY>(v);
 }
 
+/// Computes `sin(x)` in radians for `Float<E, F, FAMILY>` with Payne-Hanek range reduction.
 pub fn wide_sin<const E: usize, const F: usize, const FAMILY: sf::FloatFamily>(x: Float<E, F, FAMILY>) Float<
     E,
     F,
@@ -837,6 +782,7 @@ pub fn wide_sin<const E: usize, const F: usize, const FAMILY: sf::FloatFamily>(x
     return trig(x, 0);
 }
 
+/// Computes `cos(x)` in radians for `Float<E, F, FAMILY>` with Payne-Hanek range reduction.
 pub fn wide_cos<const E: usize, const F: usize, const FAMILY: sf::FloatFamily>(x: Float<E, F, FAMILY>) Float<
     E,
     F,
@@ -854,6 +800,7 @@ pub fn wide_cos<const E: usize, const F: usize, const FAMILY: sf::FloatFamily>(x
     return trig(x, 1);
 }
 
+/// Computes `tan(x)` in radians for `Float<E, F, FAMILY>` with Payne-Hanek range reduction.
 pub fn wide_tan<const E: usize, const F: usize, const FAMILY: sf::FloatFamily>(x: Float<E, F, FAMILY>) Float<
     E,
     F,
@@ -871,6 +818,7 @@ pub fn wide_tan<const E: usize, const F: usize, const FAMILY: sf::FloatFamily>(x
     return trig(x, 2);
 }
 
+/// Computes `asin(x)` in radians for `Float<E, F, FAMILY>` (NaN outside `[-1, 1]`).
 pub fn wide_asin<const E: usize, const F: usize, const FAMILY: sf::FloatFamily>(x: Float<E, F, FAMILY>) Float<
     E,
     F,
@@ -891,6 +839,7 @@ pub fn wide_asin<const E: usize, const F: usize, const FAMILY: sf::FloatFamily>(
     return from_w::<E, F, FAMILY>(Wf::<{F + 66}> { neg: w.neg, e: a.e, m: a.m });
 }
 
+/// Computes `acos(x)` in radians for `Float<E, F, FAMILY>` (NaN outside `[-1, 1]`).
 pub fn wide_acos<const E: usize, const F: usize, const FAMILY: sf::FloatFamily>(x: Float<E, F, FAMILY>) Float<
     E,
     F,
@@ -906,6 +855,7 @@ pub fn wide_acos<const E: usize, const F: usize, const FAMILY: sf::FloatFamily>(
     return from_w::<E, F, FAMILY>(acos_w(to_w(x)));
 }
 
+/// Computes `atan(x)` in `[-pi/2, pi/2]` for `Float<E, F, FAMILY>`.
 pub fn wide_atan<const E: usize, const F: usize, const FAMILY: sf::FloatFamily>(x: Float<E, F, FAMILY>) Float<
     E,
     F,
@@ -926,6 +876,7 @@ pub fn wide_atan<const E: usize, const F: usize, const FAMILY: sf::FloatFamily>(
     return from_w::<E, F, FAMILY>(Wf::<{F + 66}> { neg: w.neg, e: a.e, m: a.m });
 }
 
+/// Computes four-quadrant `atan2(y, x)` in `[-pi, pi]` for `Float<E, F, FAMILY>`.
 pub fn wide_atan2<const E: usize, const F: usize, const FAMILY: sf::FloatFamily>(
     y: Float<E, F, FAMILY>,
     x: Float<E, F, FAMILY>,
@@ -938,7 +889,6 @@ pub fn wide_atan2<const E: usize, const F: usize, const FAMILY: sf::FloatFamily>
     }
     let pi4 = wpi4::<{F + 66}>();
     let neg = y.is_negative();
-    // Multiples of pi/4 for the special cases: k pi/4 with y's sign.
     let mut k: u64 = 0;
     if y.is_zero() {
         if !x.is_negative() {
@@ -964,6 +914,7 @@ pub fn wide_atan2<const E: usize, const F: usize, const FAMILY: sf::FloatFamily>
     return from_w::<E, F, FAMILY>(Wf::<{F + 66}> { neg: neg, e: v.e, m: v.m });
 }
 
+/// Computes `sinh(x)` for `Float<E, F, FAMILY>`.
 pub fn wide_sinh<const E: usize, const F: usize, const FAMILY: sf::FloatFamily>(x: Float<E, F, FAMILY>) Float<
     E,
     F,
@@ -984,6 +935,7 @@ pub fn wide_sinh<const E: usize, const F: usize, const FAMILY: sf::FloatFamily>(
     return from_w::<E, F, FAMILY>(Wf::<{F + 66}> { neg: w.neg, e: v.e, m: v.m });
 }
 
+/// Computes `cosh(x)` for `Float<E, F, FAMILY>`.
 pub fn wide_cosh<const E: usize, const F: usize, const FAMILY: sf::FloatFamily>(x: Float<E, F, FAMILY>) Float<
     E,
     F,
@@ -1005,6 +957,7 @@ pub fn wide_cosh<const E: usize, const F: usize, const FAMILY: sf::FloatFamily>(
     return from_w::<E, F, FAMILY>(cosh_w(a));
 }
 
+/// Computes `tanh(x)` for `Float<E, F, FAMILY>`.
 pub fn wide_tanh<const E: usize, const F: usize, const FAMILY: sf::FloatFamily>(x: Float<E, F, FAMILY>) Float<
     E,
     F,
@@ -1019,7 +972,6 @@ pub fn wide_tanh<const E: usize, const F: usize, const FAMILY: sf::FloatFamily>(
     let one = Float::<E, F, FAMILY>::one();
     let w = to_w(x);
     let a = wabs(w);
-    // Past F + 8, 1 - tanh |x| < 2^-(F + 2): the nearest value is 1.
     if x.is_infinite() || wcmp_abs(a, wfrom_u64::<{F + 66}>(F as u64 + 8)) > 0 {
         return if w.neg {
             one.neg()
@@ -1031,6 +983,7 @@ pub fn wide_tanh<const E: usize, const F: usize, const FAMILY: sf::FloatFamily>(
     return from_w::<E, F, FAMILY>(Wf::<{F + 66}> { neg: w.neg, e: v.e, m: v.m });
 }
 
+/// Computes `asinh(x)` for `Float<E, F, FAMILY>`.
 pub fn wide_asinh<const E: usize, const F: usize, const FAMILY: sf::FloatFamily>(x: Float<E, F, FAMILY>) Float<
     E,
     F,
@@ -1047,6 +1000,7 @@ pub fn wide_asinh<const E: usize, const F: usize, const FAMILY: sf::FloatFamily>
     return from_w::<E, F, FAMILY>(Wf::<{F + 66}> { neg: w.neg, e: v.e, m: v.m });
 }
 
+/// Computes `acosh(x)` for `Float<E, F, FAMILY>` (NaN below `1`).
 pub fn wide_acosh<const E: usize, const F: usize, const FAMILY: sf::FloatFamily>(x: Float<E, F, FAMILY>) Float<
     E,
     F,
@@ -1065,6 +1019,7 @@ pub fn wide_acosh<const E: usize, const F: usize, const FAMILY: sf::FloatFamily>
     return from_w::<E, F, FAMILY>(acosh_w(to_w(x)));
 }
 
+/// Computes `atanh(x)` for `Float<E, F, FAMILY>` (NaN outside `[-1, 1]`).
 pub fn wide_atanh<const E: usize, const F: usize, const FAMILY: sf::FloatFamily>(x: Float<E, F, FAMILY>) Float<
     E,
     F,

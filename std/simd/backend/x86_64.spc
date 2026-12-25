@@ -1,16 +1,12 @@
-// The x86-64 entries of the portable vector operations (`@simd_impl`): SSE2 to SSE4.2 at 128 bits,
-// AVX and AVX2 at 256, AVX-512 at 512 and, through AVX-512VL, its mask-register forms at 128 and 256.
-// One entry per operation, lane type, lane count and feature set that has a sequence; the planner
-// takes the one with the largest feature set the function enables and splits a wider vector into
-// the widest chunk the preferred width allows. An operation without an entry keeps its lane loop.
-// Each entry gives the operation's exact result for every input: a trapping operator's `Overflow`
-// entry, or its count check, runs before its wrapping twin. Storage is read and written with the
-// unaligned forms: a vector's alignment is at most 16.
+// x86-64 `@simd_impl` lowerings for portable `Simd` operations across SSE2 through
+// AVX-512VL (128, 256, and 512 bits). The lowering planner selects the richest enabled
+// feature set and splits wider vectors into preferred-width chunks, keeping scalar loops
+// when no entry matches. Every entry matches portable semantics bit-for-bit; memory ops
+// use unaligned intrinsics because `Simd` alignment is at most 16 bytes.
 import std::cpu;
 import std::simd;
 import immintrin as *;
 
-// Vector `x` in a 128-bit register, and back.
 @arch(x86_64)
 @target_feature([cpu::Feature::Sse2])
 fn xi<T: SimdElement, const N: usize>(x: Simd<T, N>) __m128i {
@@ -25,7 +21,6 @@ fn xiv<T: SimdElement, const N: usize>(r: __m128i) Simd<T, N> {
     return x;
 }
 
-// Vector `x` in a 128-bit register, and back.
 @arch(x86_64)
 @target_feature([cpu::Feature::Sse2])
 fn xf<T: SimdElement, const N: usize>(x: Simd<T, N>) __m128 {
@@ -40,7 +35,6 @@ fn xfv<T: SimdElement, const N: usize>(r: __m128) Simd<T, N> {
     return x;
 }
 
-// Vector `x` in a 128-bit register, and back.
 @arch(x86_64)
 @target_feature([cpu::Feature::Sse2])
 fn xd<T: SimdElement, const N: usize>(x: Simd<T, N>) __m128d {
@@ -55,7 +49,6 @@ fn xdv<T: SimdElement, const N: usize>(r: __m128d) Simd<T, N> {
     return x;
 }
 
-// Vector `x` in a 256-bit register, and back.
 @arch(x86_64)
 @target_feature([cpu::Feature::Avx])
 fn yi<T: SimdElement, const N: usize>(x: Simd<T, N>) __m256i {
@@ -70,7 +63,6 @@ fn yiv<T: SimdElement, const N: usize>(r: __m256i) Simd<T, N> {
     return x;
 }
 
-// Vector `x` in a 256-bit register, and back.
 @arch(x86_64)
 @target_feature([cpu::Feature::Avx])
 fn yf<T: SimdElement, const N: usize>(x: Simd<T, N>) __m256 {
@@ -85,7 +77,6 @@ fn yfv<T: SimdElement, const N: usize>(r: __m256) Simd<T, N> {
     return x;
 }
 
-// Vector `x` in a 256-bit register, and back.
 @arch(x86_64)
 @target_feature([cpu::Feature::Avx])
 fn yd<T: SimdElement, const N: usize>(x: Simd<T, N>) __m256d {
@@ -100,7 +91,6 @@ fn ydv<T: SimdElement, const N: usize>(r: __m256d) Simd<T, N> {
     return x;
 }
 
-// Vector `x` in a 512-bit register, and back.
 @arch(x86_64)
 @target_feature([cpu::Feature::Avx512f])
 fn zi<T: SimdElement, const N: usize>(x: Simd<T, N>) __m512i {
@@ -115,7 +105,6 @@ fn ziv<T: SimdElement, const N: usize>(r: __m512i) Simd<T, N> {
     return x;
 }
 
-// Vector `x` in a 512-bit register, and back.
 @arch(x86_64)
 @target_feature([cpu::Feature::Avx512f])
 fn zf<T: SimdElement, const N: usize>(x: Simd<T, N>) __m512 {
@@ -130,7 +119,6 @@ fn zfv<T: SimdElement, const N: usize>(r: __m512) Simd<T, N> {
     return x;
 }
 
-// Vector `x` in a 512-bit register, and back.
 @arch(x86_64)
 @target_feature([cpu::Feature::Avx512f])
 fn zd<T: SimdElement, const N: usize>(x: Simd<T, N>) __m512d {
@@ -145,7 +133,6 @@ fn zdv<T: SimdElement, const N: usize>(r: __m512d) Simd<T, N> {
     return x;
 }
 
-// Vector `x` of 64 bits in the low half of a register, and back.
 @arch(x86_64)
 @target_feature([cpu::Feature::Sse2])
 fn xli<T: SimdElement, const N: usize>(x: Simd<T, N>) __m128i {
@@ -160,8 +147,7 @@ fn xliv<T: SimdElement, const N: usize>(r: __m128i) Simd<T, N> {
     return x;
 }
 
-// A pointer as `void *`, which C converts to the `long long *` some intrinsics take (an
-// `int64_t *` is `long *` on LP64).
+// Convert to `void *` so C accepts the pointer for `long long *` intrinsics (`int64_t *` is `long *` on LP64).
 @arch(x86_64)
 fn vc<T>(p: *const T) *const void {
     return p;

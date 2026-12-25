@@ -1,12 +1,7 @@
-// Post-typecheck fixpoint desugar pass for generative structs (`struct S<T> { inline for ... }`)
-// and struct-literal `inline for` blocks (`Self { inline for f in ... }`).
-//
-// Runs serially right after `typecheck_stage` (after `p.publish_types()`), before `check_package_wide`,
-// `facts_snapshot`, and `borrowck_all`. Synthesizes plain concrete `NODE_STRUCT` declarations and
-// concrete `NODE_EXTEND` methods homed in each instance's owner user module, unrolls `inline for`
-// loops into ordinary AST nodes, typechecks the synthesized items to a fixpoint, and deep-remaps
-// all concrete generative `TypeId`s, field `DefId`s, and method calls across the package.
-
+// Post-typecheck fixpoint desugaring for generative structs, `inline for` literals, `@caller_location`,
+// and first-class SoA/AoSoA syntax. Runs serially after `typecheck_stage` (`publish_types`) and
+// before `check_package_wide`, `facts_snapshot`, and `borrowck_all`; synthesizes concrete AST
+// declarations, re-typechecks to a fixpoint, and deep-remaps generative `TypeId`s and `DefId`s.
 import lexer::token as tok;
 import lexer::token_type as tt;
 import ast::ast as *;
@@ -24,6 +19,7 @@ fn sync_publish(p: &mut loader::Package) {
     }
     p.publish_types();
     if p.cir != null {
+        // Safety: `p.cir` points to the package's live `iri::Interp`; remapping keeps CTFE ids aligned with `p.tt`.
         let ci = unsafe &mut *(p.cir as *mut iri::Interp);
         ci.remap_types(p);
     }
@@ -164,8 +160,6 @@ const fn tt_inst(p: &loader::Package, ix: u32) TyInstance {
     return *p.tt.deref().get_ref().instance(ix as usize);
 }
 
-// Build a resolved AST type node in `dst_mod` representing published TypeId `t0` (remapping any
-// already-synthesized generative type through `p.gen_ty_of`).
 fn build_type_ast(p: &mut loader::Package, dst_mod: ModuleId, t0: TypeId, depth: u32) NodeId {
     if t0 == TYPE_NONE || t0 == TYPE_ERROR || depth > 32 {
         return mk_ident(p, dst_mod, "void");
@@ -337,10 +331,12 @@ extend GenCloner {
     }
 
     const fn pkg(self: &Self) &mut loader::Package {
+        // Safety: `self.p` borrows the live `Package` for the duration of this serial desugar pass.
         return unsafe &mut *self.p;
     }
 
     const fn src_ast(self: &Self) &Ast {
+        // Safety: `self.p` borrows the live `Package` and `self.src_mod` is a valid module index.
         return (unsafe &*self.p).modules[self.src_mod as usize].ast.get_ref();
     }
 
@@ -696,7 +692,6 @@ extend GenCloner {
         return TYPE_NONE;
     }
 
-    // Check if `iter` is a reflection call (`fields_of` -> 6, `fields` -> 3, other -> 0).
     fn reflect_iter_kind(self: &Self, iter: NodeId, out_targ: &mut NodeId, out_args: &mut NodeList) u8 {
         *out_targ = NODE_NONE;
         *out_args = NodeList { start: 0, len: 0 };
@@ -747,7 +742,6 @@ extend GenCloner {
         return 0;
     }
 
-    // Resolve a reflection `inline for` iterable into source fields and optional subject expressions.
     fn resolve_reflect_for(
         self: &mut Self,
         iter: NodeId,
@@ -926,7 +920,6 @@ extend GenCloner {
         }
     }
 
-    // Build `Option::<A>::Some(val)` or `Option::<A>::None`, or a top-level `const` slice for `f.attrs::<A>()`.
     fn lower_binder_custom_attr(self: &mut Self, bi: i32, kind: u8, targ_node: NodeId, sp: tok::Span) NodeId {
         let aty = self.eval_type_node(targ_node);
         if aty == TYPE_NONE || aty == TYPE_ERROR {
@@ -950,11 +943,9 @@ extend GenCloner {
             }
         }
         if kind == 1 {
-            // f.has_attr::<A>()
             return mk_bool_lit(self.pkg(), self.dst_mod, matches.len() != 0);
         }
         if kind == 2 {
-            // f.attr::<A>() -> Option::<A>::Some(<cloned>) or Option::<A>::None
             let mut opt_def = DefId { module: 0, node: NODE_NONE };
             {
                 let p = self.pkg();
@@ -1022,7 +1013,6 @@ extend GenCloner {
             let al = commit_vec(self.dst_ast(), &av);
             return self.add(NodeKind::NODE_CALL, sp, NodeAs { call: CallData { callee: callee, args: al } });
         }
-        // kind == 3: f.attrs::<A>() -> private top-level `const __gen_attrs_N: []A = [...]`
         let saved_sink = self.dst_ast().sink_body;
         self.dst_ast().sink_body = false;
         let mut elems = Vector::<NodeId>::with_capacity(matches.len());
@@ -2015,6 +2005,7 @@ fn flush_errs(p: &loader::Package, m: ModuleId, errs: &mut diag::Errors, first_e
     errs.finalize(&p.modules[m as usize].source, &p.modules[m as usize].file);
     errs.log();
     if first_err != null && errs.rendered_errors.len() != 0 {
+        // Safety: `first_err` is non-null and points to caller-owned error output.
         let fe = unsafe &mut *first_err;
         if fe.len() == 0 {
             *fe = errs.rendered_errors.at(0).clone();
@@ -2424,7 +2415,6 @@ fn ensure_mod_calls(p: &loader::Package, m: ModuleId, mc: &mut ModDiscCache) {
             }
         }
     }
-    // Insertion sort by `start` (items are already in source order except rare appends).
     for i in 1..spans.len() {
         let key = *spans.at(i);
         let mut j = i;
@@ -2560,9 +2550,6 @@ fn discover_transitive(
             }
         }
     }
-    // Also discover generative struct types nested inside concrete `TYPE_INSTANCE` structs
-    // (e.g. `SoA<Particle>` -> `SoAPtrs<Particle>`, `AoSoA<Particle, 8>` -> `AoSoATile<Particle, 8>`),
-    // and enqueue their `Free::free` methods (invoked implicitly by drop glue, not in user `mono`).
     let mut inst_tys = Vector::<TypeId>::new();
     {
         let g = p.tt.deref().get_ref();
@@ -2761,7 +2748,6 @@ struct PendingCheck {
     inst_label: String,
 }
 
-// Unroll concrete user struct literals containing `NODE_FIELD_FOR`/`NODE_FIELD_IF` in place.
 fn unroll_user_struct_lits(
     p: &mut loader::Package,
     unrolled: &mut Set<u64>,
@@ -2773,7 +2759,6 @@ fn unroll_user_struct_lits(
         if !is_user_mod(p, m as ModuleId) || !p.modules[m].ast.get_ref().has_gen_syntax {
             continue;
         }
-        // Single pass over the module's AST to collect struct initializers with `NODE_FIELD_FOR`/`NODE_FIELD_IF`.
         let mut mod_inits = Vector::<NodeId>::new();
         let mut items = Vector::<NodeId>::new();
         {
@@ -2942,6 +2927,8 @@ const fn find_synth_gen_method(
     return DefId { module: 0, node: NODE_NONE };
 }
 
+// Collect call, operator, and sequence-pattern redirects against template extends before
+// deep-remapping `Ast.types`, because lookup keys use the pre-remap generative `TypeId`s.
 fn rewrite_package(
     p: &mut loader::Package,
     synth_fields: &Map<TypeId, Vector<DefId>>,
@@ -2953,7 +2940,6 @@ fn rewrite_package(
         if !is_user_mod(p, m as ModuleId) {
             continue;
         }
-        // 1. Collect concrete calls and operator methods targeting template extends BEFORE remapping `Ast.types`.
         let n_ci_nodes = p.modules[m].ast.get_ref().nnodes();
         let nb = p.modules[m].ast.get_ref().nodes.len();
         let mut call_fixes = Vector::<(NodeId, DefId, u8)>::new();
@@ -3092,7 +3078,6 @@ fn rewrite_package(
             let (nid, sfn) = *op_fixes.at(oi);
             p.modules[m].ast.get_mut().op_method.insert(nid, sfn.module as u64 << 32 | sfn.node as u64);
         }
-        // Redirect `seq_pats` and `match_views` methods targeting template extends BEFORE remapping `Ast.types`.
         let n_seq_pats = p.modules[m].ast.get_ref().seq_pats.len();
         for si in 0..n_seq_pats {
             let sp0 = *p.modules[m].ast.get_ref().seq_pats.at(si);
@@ -3149,7 +3134,6 @@ fn rewrite_package(
                 }
             }
         }
-        // 1b. Rewrite `Ast.gen_method_refs` recorded for generative `extend` calls.
         {
             let nmr = p.modules[m].ast.get_ref().gen_method_refs.len();
             for i in 0..nmr {
@@ -3193,7 +3177,6 @@ fn rewrite_package(
                 ast.set_resolution_def(callee, sfn);
             }
         }
-        // 2. Deep-remap `Ast.types` and `Ast.b.types`.
         let mut any_ty_remapped = false;
         let nt = p.modules[m].ast.get_ref().types.len();
         for i in 0..nt {
@@ -3225,7 +3208,6 @@ fn rewrite_package(
                 }
             }
         }
-        // 3. Rewrite `Ast.gen_field_refs`, `NODE_STRUCT_INITIALIZER`, and `NODE_PATTERN_STRUCT` resolutions.
         for i in 0..p.modules[m].ast.get_ref().gen_field_refs.len() {
             let gfr = *p.modules[m].ast.get_ref().gen_field_refs.at(i);
             if let Some(fvec) = synth_fields.get(&gfr.inst_ty) {
@@ -3269,7 +3251,6 @@ fn rewrite_package(
                 }
             }
         }
-        // 4. Deep-remap all remaining side tables.
         for i in 0..p.modules[m].ast.get_ref().cap_facts.len() {
             let t0 = p.modules[m].ast.get_ref().cap_facts.at(i).ty;
             p.modules[m].ast.get_mut().cap_facts.index_mut(i).ty = deep_remap_ty(p, t0, &mut ty_memo);
@@ -3411,7 +3392,6 @@ fn rewrite_package(
             }
         }
         if used_changed {
-            // Rebuild `used_bits`.
             let ast = p.modules[m].ast.get_mut();
             ast.used_bits.clear();
             if ast.used.len() != 0 {
@@ -3475,6 +3455,9 @@ const fn line_col_of(starts: &Vector<u32>, off: u32) (u32, u32) {
     return (line, col);
 }
 
+/// Materialize implicit trailing `Caller` arguments for all recorded `@caller_location` calls.
+/// Forwards an enclosing `@caller_location` parameter when present; otherwise synthesizes a
+/// `Caller` literal at the call span and clears `Ast.caller_loc_calls`.
 pub(package) fn materialize_caller_locations(p: &mut loader::Package) {
     let mut any = false;
     for mi in 0..p.modules.len() {
@@ -3517,7 +3500,6 @@ pub(package) fn materialize_caller_locations(p: &mut loader::Package) {
             let saved_sink = p.modules[mi].ast.get_ref().sink_body;
             p.modules[mi].ast.get_mut().sink_body = Ast::in_body(cl.call_id);
 
-            // Propagate an enclosing `@caller_location` function's trailing `Caller` parameter when present.
             let mut forwarded_param = NODE_NONE;
             if cl.enclosing_fn != NODE_NONE && p.modules[mi].ast.get_ref().attr_of(
                 cl.enclosing_fn,
@@ -3660,6 +3642,10 @@ pub(package) fn materialize_caller_locations(p: &mut loader::Package) {
     }
 }
 
+/// Synthesize concrete structs and extends for generative types, unroll `inline for` literals,
+/// lower SoA/AoSoA syntax to a fixpoint, and deep-remap all generative `TypeId`s and `DefId`s.
+/// Returns `false` if any synthesized item fails typechecking; writes the first rendered
+/// diagnostic into `first_err` when non-null.
 pub(package) fn desugar_package(p: &mut loader::Package, first_err: *mut String) bool {
     if !p.has_generative_structs() {
         return true;
@@ -3682,7 +3668,6 @@ pub(package) fn desugar_package(p: &mut loader::Package, first_err: *mut String)
         let new_tys = discover_new_gen_tys(p);
         let mut pending = Vector::<PendingCheck>::new();
 
-        // 1. Synthesize a plain concrete `NODE_STRUCT` + `NODE_FIELD`s for each newly discovered generative type.
         for ti in 0..new_tys.len() {
             let orig_ty = new_tys[ti];
             let home_mod = pick_home_mod(p, orig_ty);
@@ -3845,8 +3830,6 @@ pub(package) fn desugar_package(p: &mut loader::Package, first_err: *mut String)
             pending.push(PendingCheck { home_mod: home_mod, node: sdecl, origin_mod: 0xFFFF, inst_label: inst_label });
         }
 
-        // 2. Synthesize applicable `extend` blocks & methods for every synthesized generative struct
-        //    AND for every generative `extend` block (on generative or regular target types).
         for ei in 0..tmpl_exts.len() {
             let ed = *tmpl_exts.at(ei);
             let ext_tgt = p.modules[ed.module as usize].ast.get_ref().ext(ed.node).extend_def.target_type;
@@ -3866,7 +3849,6 @@ pub(package) fn desugar_package(p: &mut loader::Package, first_err: *mut String)
                 }
             } else if ext_is_gen {
                 if ext_gens_len == 0 {
-                    // Concrete non-generic generative `extend User` / `extend Wrapper<i32>`.
                     let mut cty = p.modules[ed.module as usize].ast.get_ref().type_of(ext_tgt);
                     if cty == TYPE_NONE {
                         let p_ptr = p as *mut loader::Package;
@@ -3886,8 +3868,6 @@ pub(package) fn desugar_package(p: &mut loader::Package, first_err: *mut String)
                         tgt_tys.push(cty);
                     }
                 } else {
-                    // Generic generative `extend<T> Wrapper<T>`: discover concrete instances from
-                    // `gen_method_refs` AND from `p.tt` (covers conformance bounds & `dyn`).
                     for mm in 0..p.modules.len() {
                         if !p.modules[mm].has_ast {
                             continue;
@@ -4085,10 +4065,7 @@ pub(package) fn desugar_package(p: &mut loader::Package, first_err: *mut String)
             }
         }
 
-        // 3. Unroll concrete user struct literals containing `NODE_FIELD_FOR`/`NODE_FIELD_IF`.
         let did_unroll = unroll_user_struct_lits(p, &mut unrolled_lits, &mut modified_mods, &mut pending);
-        // 3.5. Lower first-class SoA/AoSoA syntax (`s.x`, `s[i].x`, `s[i]`, `s[i] = v`, `for p in s`)
-        // once all generative structs are synthesized or alongside user unrolls.
         let did_soa = if pending.len() == 0 && !did_unroll {
             desugar_soa_syntax(p, &mut modified_mods, &mut pending)
         } else {
@@ -4098,7 +4075,6 @@ pub(package) fn desugar_package(p: &mut loader::Package, first_err: *mut String)
             break;
         }
 
-        // 4. Rebuild package index and typecheck every pending synthesized item.
         p.build_index();
         for pi in 0..pending.len() {
             let pc = pending.at(pi);
@@ -4161,8 +4137,6 @@ pub(package) fn desugar_package(p: &mut loader::Package, first_err: *mut String)
     sync_publish(p);
     return true;
 }
-
-// --- First-class SoA / AoSoA AST desugaring (`std::collections::soa`) ---
 
 fn soa_is_pure_place(ast: &Ast, id0: NodeId) bool {
     let mut id = ast.peel(id0, false);
@@ -4376,7 +4350,6 @@ fn soa_mk_for(
     return fn_id;
 }
 
-/// Builds a column-slice expression (`[]F` or `[]mut F`) for `s_expr.<fname>` on `SoA` / `SoASlice` / `SoASliceMut`.
 fn soa_build_col_slice(
     p: &mut loader::Package,
     m: ModuleId,
@@ -4411,8 +4384,6 @@ fn soa_build_col_slice(
     let s_ty = p.modules[m as usize].ast.get_ref().type_of(s_expr);
     let is_ref = s_ty != TYPE_NONE && tt_get(p, s_ty).kind == TypeKind::TYPE_REFERENCE;
     if !is_ref && (kind == loader::SOA_SLICE || kind == loader::SOA_SLICE_MUT) {
-        // Non-place `SoASlice` / `SoASliceMut` (e.g. `s[lo..hi].x`): preserve `'a` through helper.
-        // Wrap a mutable range sub-slice in `&mut <s_expr>` so re-checking selects `index_range_mut`.
         let s_val = if is_mut && kind == loader::SOA_SLICE_MUT && p.modules[m as usize].ast.get_ref().at_const(
             p.modules[m as usize].ast.get_ref().peel(s_expr, false),
         ).kind == NodeKind::NODE_INDEX {
@@ -4448,7 +4419,6 @@ fn soa_build_col_slice(
         stmts.push(soa_mk_expr_stmt(p, m, call, false, sp));
         return soa_mk_block(p, m, &stmts, sp);
     }
-    // Reference expression (`get_soa().x`) or temporary owned `SoA`: bind once in a block.
     let s_let = soa_mk_let(p, m, "__soa_s", s_expr, !is_ref && is_mut, sp);
     let s_def = DefId { module: m, node: s_let };
     let r1 = soa_mk_ref_ident(p, m, "__soa_s", s_def);
@@ -4675,15 +4645,12 @@ fn soa_scan_for_node(
     }
 }
 
-/// Rewrites `p.<f>` (and optionally `break`/`continue` for AoSoA 2-level loops, or whole `p` / `p = val`)
-/// inside a `for p in s` body.
 struct SoaBodyRewriter {
     m: ModuleId,
     for_node: NodeId,
     for_label: tok::Span,
     is_tup: bool,
-    // Mode: 0 = flat hoisted columns, 1 = AoSoA tile (`__tile.<f>[__l]`), 2 = whole-element fallback.
-    mode: u8,
+    mode: u8, // 0: hoisted flat columns, 1: AoSoA tile lane, 2: whole-element fallback
     kind: u8,
     is_mut: bool,
     w_ty: TypeId,
@@ -4692,7 +4659,6 @@ struct SoaBodyRewriter {
     tile_let: NodeId,
     col_names: Vector<String>,
     col_lets: Vector<NodeId>,
-    // For AoSoA full-tile inner loop `break`/`continue` lowering:
     rewrite_ctrl: bool,
     broke_let: NodeId,
     outer_label: tok::Span,
@@ -4770,7 +4736,6 @@ fn soa_rewrite_body(p: &mut loader::Package, rw: &SoaBodyRewriter, nid: NodeId, 
                             };
                             return;
                         } else {
-                            // Mode 2 (whole-element loop): direct column/tile field access on `__soa`.
                             let sref = soa_mk_ref_ident(p, m, "__soa", DefId { module: m, node: rw.soa_let });
                             if rw.kind == loader::SOA_ARRAY {
                                 let sf = soa_mk_member(p, m, sref, &fnm, sp);
@@ -4884,8 +4849,7 @@ fn soa_rewrite_body(p: &mut loader::Package, rw: &SoaBodyRewriter, nid: NodeId, 
             if rw.rewrite_ctrl && fl.label.end > fl.label.start {
                 let src = p.modules[m as usize].source.as_str();
                 if soa_label_eq(src, fl.label, rw.for_label) {
-                    // Labeled `continue 'outer` inside full-tile inner loop advances the lane (`continue;`),
-                    // NOT the outer tile loop.
+                    // Labeled `continue` to the outer AoSoA loop advances the lane inside the full-tile inner loop.
                     p.modules[m as usize].ast.get_mut().at(nid).as_data.flow.label = tok::Span::empty();
                 }
             }
@@ -5030,7 +4994,6 @@ fn soa_desugar_for_one(p: &mut loader::Package, m: ModuleId, sf: SoaForLoop, lab
         soa_scan_for_node(p, m, fd.body, for_node, fd.label, is_tup, 0, &mut scan);
     }
 
-    // Bind `__soa`: borrow owned places so `for p in s` does not move `s`.
     let iter_pure = soa_is_pure_place(p.modules[m as usize].ast.get_ref(), fd.iterable);
     let need_borrow = !sf.by_ref && (sf.kind == loader::SOA_DYN || sf.kind == loader::SOA_ARRAY || sf.kind == loader::SOA_AOSOA) && iter_pure;
     let soa_init = if need_borrow {
@@ -5047,7 +5010,6 @@ fn soa_desugar_for_one(p: &mut loader::Package, m: ModuleId, sf: SoaForLoop, lab
     top_stmts.push(soa_let);
 
     if sf.kind == loader::SOA_AOSOA && !scan.uses_whole && w_is_const {
-        // Path 2: AoSoA 2-level full-tile loop `0..__full` x `0..W` + tail `0..__rem`.
         let w_val = tt_get(p, sf.w_ty).as_data.value;
         let len_e = soa_mk_member(p, m, soa_mk_ref_ident(p, m, "__soa", soa_def), "len", sp);
         let len_let = soa_mk_let(p, m, "__soa_len", len_e, false, sp);
@@ -5076,7 +5038,6 @@ fn soa_desugar_for_one(p: &mut loader::Package, m: ModuleId, sf: SoaForLoop, lab
         top_stmts.push(full_let);
         top_stmts.push(rem_let);
 
-        // Clone `fd.body` before rewriting so the tail loop gets its own independent local bindings.
         let body_tail = {
             let p_ptr = p as *mut loader::Package;
             let mut cloner = GenCloner::new(p_ptr, m, m);
@@ -5097,7 +5058,6 @@ fn soa_desugar_for_one(p: &mut loader::Package, m: ModuleId, sf: SoaForLoop, lab
             }
         }
 
-        // Full-tile loop: `for __t in 0usize..__full { let __tile = _aosoa_tile_[ref|mut](&[mut] __soa.tiles, __t); for __l in 0usize..W { ... } }`
         let outer_rng = soa_mk_range(
             p,
             m,
@@ -5146,7 +5106,6 @@ fn soa_desugar_for_one(p: &mut loader::Package, m: ModuleId, sf: SoaForLoop, lab
         p.modules[m as usize].ast.get_mut().at(outer_body_placeholder).as_data.block.statements = ob_list;
         top_stmts.push(outer_for);
 
-        // Tail loop: `if [!__broke &&] __rem != 0usize && __rem < W { let __tile = ...; for __l in 0usize..__rem { ... } }`
         let rem_nz = soa_mk_bin(
             p,
             m,
@@ -5219,7 +5178,6 @@ fn soa_desugar_for_one(p: &mut loader::Package, m: ModuleId, sf: SoaForLoop, lab
         );
         top_stmts.push(tail_if);
     } else if !scan.uses_whole && sf.kind != loader::SOA_AOSOA {
-        // Path 1: Flat SoA hoisted touched-column slices + `0usize..__len` loop.
         let len_e = if sf.kind == loader::SOA_ARRAY {
             soa_mk_const_expr(p, m, sf.w_ty)
         } else {
@@ -5280,7 +5238,6 @@ fn soa_desugar_for_one(p: &mut loader::Package, m: ModuleId, sf: SoaForLoop, lab
         soa_rewrite_body(p, &rw_flat, fd.body, 0);
         top_stmts.push(idx_for);
     } else {
-        // Path 3: Whole-element fallback (handles `p`, `p = val`, destructuring patterns, and generic `W`).
         let empty_args = Vector::<NodeId>::new();
         let len_e = soa_mk_method_call(p, m, soa_mk_ref_ident(p, m, "__soa", soa_def), "len", &empty_args, sp);
         let len_let = soa_mk_let(p, m, "__soa_len", len_e, false, sp);
@@ -5289,7 +5246,6 @@ fn soa_desugar_for_one(p: &mut loader::Package, m: ModuleId, sf: SoaForLoop, lab
         let rng = soa_mk_range(p, m, soa_mk_usize_lit(p, m, 0), soa_mk_ref_ident(p, m, "__soa_len", len_def), sp);
         let idx_for = soa_mk_for(p, m, "__soa_i", rng, fd.body, fd.label, sp);
         if !bind_is_ident {
-            // Destructuring pattern: prepend `let <pat> = __soa.get(__soa_i);` to `fd.body`.
             let mut gargs = Vector::<NodeId>::with_capacity(1);
             gargs.push(soa_mk_ref_ident(p, m, "__soa_i", DefId { module: m, node: idx_for }));
             let gcall = soa_mk_method_call(p, m, soa_mk_ref_ident(p, m, "__soa", soa_def), "get", &gargs, sp);
@@ -5341,8 +5297,6 @@ fn soa_desugar_for_one(p: &mut loader::Package, m: ModuleId, sf: SoaForLoop, lab
     ast.grow_sidetables();
 }
 
-/// Lowers all recorded `SoaColProj`, `SoaElemUse`, and `SoaForLoop` syntax in user modules into plain
-/// Super-C AST calling `std::collections::soa` helpers and re-checks the affected top-level items.
 fn desugar_soa_syntax(
     p: &mut loader::Package,
     modified_mods: &mut Set<ModuleId>,
@@ -5362,7 +5316,6 @@ fn desugar_soa_syntax(
         any = true;
         modified_mods.insert(m);
 
-        // Snapshot side tables and collect enclosing top-level items to recheck.
         let mut cols = Vector::<SoaColProj>::new();
         let mut elems = Vector::<SoaElemUse>::new();
         let mut fors = Vector::<SoaForLoop>::new();
@@ -5387,7 +5340,6 @@ fn desugar_soa_syntax(
                 fors.push(f);
                 touch_spans.push(a.at_const(f.node).span);
             }
-            // Scan AST once to find enclosing `&s.x`, `s[i].x`, and `s[i] = val` parents.
             let nb = a.nodes.len();
             let nn = a.nnodes();
             for k in 0..nn {
@@ -5410,7 +5362,6 @@ fn desugar_soa_syntax(
                     }
                 }
             }
-            // Find every enclosing top-level item whose span covers any touched SoA node.
             let top = a.at_const(a.root).as_data.program.items;
             let mut seen_top = Set::<NodeId>::new();
             for i in 0..top.len {
@@ -5436,7 +5387,6 @@ fn desugar_soa_syntax(
             }
         }
 
-        // Clear side tables before rewriting so re-check starts clean.
         {
             let am = p.modules[mi].ast.get_mut();
             am.soa_col_projs.clear();
@@ -5444,7 +5394,7 @@ fn desugar_soa_syntax(
             am.soa_fors.clear();
         }
 
-        // Sort each list innermost-first (ascending span length) so nested expressions lower before enclosing ones.
+        // Sort innermost-first (ascending span length) so nested SoA expressions lower before enclosing ones.
         for i in 1..cols.len() {
             let mut j = i;
             while j > 0 && soa_span_len(p.modules[mi].ast.get_ref(), cols[j].node) < soa_span_len(
@@ -5482,7 +5432,6 @@ fn desugar_soa_syntax(
             }
         }
 
-        // Pass 1: Rewrite `s.x` / `&s.x` / `&mut s.x` (`SoaColProj`).
         for ci in 0..cols.len() {
             let cp = cols[ci];
             let nid = cp.node;
@@ -5503,7 +5452,6 @@ fn desugar_soa_syntax(
             ast.grow_sidetables();
         }
 
-        // Pass 2: Rewrite `s[i].x`, `s[i] = val`, and standalone `s[i]` (`SoaElemUse`).
         for ei in 0..elems.len() {
             let eu = elems[ei];
             let nid = eu.node;
@@ -5528,7 +5476,6 @@ fn desugar_soa_syntax(
                     ast.sink_body = saved_sink;
                     ast.grow_sidetables();
                 } else if eu.kind == loader::SOA_AOSOA {
-                    // `(*{ let __idx: usize = i; _aosoa_check_bounds(__idx, a.len); &[mut] _aosoa_tile_[ref|mut](&[mut] a.tiles, __idx / W).<f>[__idx & (W - 1)] })`
                     let pure = soa_is_pure_place(p.modules[mi].ast.get_ref(), idata.object);
                     let s_ty = p.modules[mi].ast.get_ref().type_of(idata.object);
                     let is_ref = s_ty != TYPE_NONE && tt_get(p, s_ty).kind == TypeKind::TYPE_REFERENCE;
@@ -5657,7 +5604,6 @@ fn desugar_soa_syntax(
                 ast.sink_body = saved_sink;
                 ast.grow_sidetables();
             } else {
-                // Standalone `s[i]` gather (`T: Copy`): `s.get(i)`.
                 let saved_sink = p.modules[mi].ast.get_ref().sink_body;
                 p.modules[mi].ast.get_mut().sink_body = Ast::in_body(nid);
                 let callee = soa_mk_member(p, m, idata.object, "get", sp);
@@ -5675,7 +5621,6 @@ fn desugar_soa_syntax(
             }
         }
 
-        // Pass 3: Rewrite `for p in s` / `&s` / `&mut s` (`SoaForLoop`).
         for fi in 0..fors.len() {
             soa_desugar_for_one(p, m, fors[fi], &mut label_seq);
         }

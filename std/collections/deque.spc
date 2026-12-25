@@ -1,32 +1,8 @@
-// Double-ended queues over a ring of slots. `Deque<T, A = Global>` is a growable ring in one block from
-// allocator `A`; `RingBuffer<T, const N: usize>` is a ring of N inline slots that never allocates. Both keep
-// the slot of the front element and the length; the capacity is a power of two, so logical index `i` lives
-// in slot `(head + i) & (capacity - 1)`.
-//
-// Complexity, with the C++ `std::deque` requirements ([deque.modifiers]) as the reference:
-//   push_back, push_front: amortized O(1) for Deque (a growth copies every element once), O(1) for RingBuffer.
-//   pop_back, pop_front, front, back, get, at, `[i]`, swap, swap_remove_back, swap_remove_front: O(1).
-//   insert(i), remove(i): O(min(i, len - i)): the elements on the shorter side move by one slot.
-//   rotate_left(k), rotate_right(k): O(min(k, len - k)).
-//   append(other): O(other.len) amortized. make_contiguous: O(len), no allocation.
-//   truncate, clear, retain, contains, clone, eq, hash, fmt, iteration and drain: O(len). binary_search: O(log len).
-//   reserve, reserve_exact, shrink_to_fit: O(len) when they reallocate, O(1) otherwise.
-//
-// Invalidation (Deque). Unlike the segmented C++ deque, the ring is one block, so a growth (push_back,
-// push_front, insert, append, reserve, reserve_exact) and shrink_to_fit move the block and invalidate every
-// reference, slice and iterator. A push or pop at either end that does not grow moves no other element, so
-// references to the other elements stay valid. insert, remove, swap_remove_*, retain, rotate_* and
-// make_contiguous move elements and invalidate every reference. Safe code cannot observe a stale reference
-// (the borrow rules reject it); the rules bind raw pointers taken from the deque. RingBuffer never moves
-// its storage: an operation moves only the elements it names, and moving the RingBuffer value moves them all.
-//
-// Iteration runs front to back; `next_back` runs back to front. `drain` moves the elements out and leaves the
-// deque empty with its block kept. `as_slices` and `[lo..hi]` give the elements as two contiguous parts, in order.
-//
-// Allocation: Deque holds one block of capacity * sizeof(T) bytes from `A` and no allocation per element;
-// growth doubles the capacity (at least 8 slots), and every capacity rounds up to a power of two. A
-// zero-sized T never calls the allocator. Thread safety: no internal synchronization; both types are Send and
-// Sync when T (and A) are, so a shared reference allows concurrent reads and a mutation needs exclusive access.
+// Double-ended ring-buffer queues: growable [`Deque`] and fixed-capacity inline [`RingBuffer`].
+// Both use power-of-two capacities so logical index `i` maps to slot `(head + i) & (capacity - 1)`.
+// Push/pop at both ends are O(1) (amortized for `Deque`); middle insert/remove are O(min(i, len - i)).
+// Reallocating `Deque` operations (`reserve`, `reserve_exact`, `shrink_to_fit`, or growth) move the
+// single backing block and invalidate raw pointers into it; `RingBuffer` never allocates.
 
 import std::spec::seq as *;
 
@@ -36,11 +12,27 @@ extern "C" {
 }
 
 const USIZE_BITS: usize = sizeof(usize) * 8;
-const MIN_CAP: usize = 8; // the first growth's capacity, as Vector's
-const ZST_CAP: usize = 1 as usize << USIZE_BITS - 1; // the largest power of two in a usize
+const MIN_CAP: usize = 8;
+const ZST_CAP: usize = 1 as usize << USIZE_BITS - 1;
 
-/// A growable double-ended queue: a ring buffer in one block from allocator A. The capacity is 0 or a power
-/// of two; push and pop at both ends are amortized O(1).
+/// Growable double-ended queue backed by a single power-of-two ring buffer from allocator `A`.
+///
+/// Zero-sized `T` never allocates. Growth doubles capacity (minimum 8 slots) and moves the backing
+/// block, invalidating any raw pointers into the deque.
+///
+/// ```superc
+/// # import std::collections::deque as *;
+/// # fn main() i32 {
+/// let mut q = Deque::<i32>::new();
+/// q.push_back(2);
+/// q.push_front(1);
+/// q.push_back(3);
+/// assert(q.pop_front() == Some(1));
+/// assert(q.pop_back() == Some(3));
+/// assert(*q.front().unwrap() == 2);
+/// # return 0;
+/// # }
+/// ```
 pub struct Deque<T, A: Allocator = Global>
     invariant self.len <= self.cap && block(self.ptr).len() >= self.cap as int && self.head < self.cap.max(1)
     invariant self.cap == 0 || sizeof(T) == 0 || block(self.ptr).len() == self.cap as int
@@ -48,46 +40,60 @@ pub struct Deque<T, A: Allocator = Global>
     invariant self.cap == 0 || sizeof(T) == 0 || A::owns(self.ptr, Deque::<T, A>::bytes(self.cap), alignof(T))
 {
     @owned
-    ptr: *mut T, // the block; `dangling` while cap == 0 or for a zero-sized T, so a view's pointer is never null
-    head: usize, // slot of the front element; 0 while cap == 0
-    len: usize, // elements in use
-    cap: usize, // slots in the block: 0 or a power of two
-    alloc: A, // the allocator the block came from (zero-sized for Global)
+    ptr: *mut T,
+    head: usize,
+    len: usize,
+    cap: usize,
+    alloc: A,
 }
 
-// A Deque owns its elements, so it is Send / Sync when its elements and allocator are (the block pointer
-// makes it structurally neither).
+// Safety: `Deque` exclusively owns its elements and backing allocation through `alloc`, so moving
+// it across threads is sound when both `T` and `A` are `Send`.
 unsafe extend<T: Send, A: Allocator + Send> Deque<T, A> as Send {}
 
+// Safety: shared `&Deque<T, A>` only permits shared reads of `T` and `A` with no interior mutation.
 unsafe extend<T: Sync, A: Allocator + Sync> Deque<T, A> as Sync {}
 
-/// A fixed-capacity double-ended queue: a ring of N inline slots, no allocation. N must be a power of two
-/// (a build error otherwise). Send and Sync when T is.
+/// Fixed-capacity double-ended queue storing up to `N` inline elements without heap allocation.
+///
+/// `N` must be a power of two (enforced at compile time).
+///
+/// ```superc
+/// # import std::collections::deque as *;
+/// # fn main() i32 {
+/// let mut rb = RingBuffer::<i32, 4>::new();
+/// assert(rb.push_back(10).is_ok());
+/// assert(rb.push_front(5).is_ok());
+/// assert(rb.pop_front() == Some(5));
+/// assert(rb.pop_back() == Some(10));
+/// # return 0;
+/// # }
+/// ```
 pub struct RingBuffer<T, const N: usize>
     invariant N.is_power_of_two() && self.head < N && self.len <= N
 {
-    data: [T; N], // inline slots; only the `len` slots from `head` around the ring hold live elements
-    head: usize, // slot of the front element
-    len: usize, // elements in use
+    data: [T; N],
+    head: usize,
+    len: usize,
 }
 
-/// A range of a Deque or a RingBuffer as its two contiguous parts, in order (`d[lo..hi]`).
+/// Two contiguous read-only slices representing a possibly wrapped range of a [`Deque`] or [`RingBuffer`].
 pub type RingSlices<'a, T> = (Slice<'a, T>, Slice<'a, T>);
 
-/// The writable form of `RingSlices` (`&mut d[lo..hi]`).
+/// Two contiguous mutable slices representing a possibly wrapped range of a [`Deque`] or [`RingBuffer`].
 pub type RingSlicesMut<'a, T> = (SliceMut<'a, T>, SliceMut<'a, T>);
 
-/// A borrowing iterator over a Deque or a RingBuffer, front to back; `next_back` takes from the back.
+/// Double-ended borrowing iterator over a [`Deque`] or [`RingBuffer`], front to back.
 pub struct RingIter<'a, T>
     invariant self.rem == 0 || self.idx <= self.mask && self.rem as int <= self.mask as int + 1
 {
     data: *const T,
-    mask: usize, // capacity - 1
-    idx: usize, // slot of the next front element
-    rem: usize, // elements left
+    mask: usize,
+    idx: usize,
+    rem: usize,
 }
 
-/// A mutably borrowing iterator over a Deque, front to back; `next_back` takes from the back.
+/// Double-ended mutably borrowing iterator over a [`Deque`], front to back.
 pub struct RingIterMut<'a, T>
     invariant self.rem == 0 || self.idx <= self.mask && self.rem as int <= self.mask as int + 1
 {
@@ -97,8 +103,10 @@ pub struct RingIterMut<'a, T>
     rem: usize,
 }
 
-/// The elements of a Deque moved out front to back (`next_back`: from the back). The deque is empty from
-/// the `drain` call on; dropping the drain frees the elements it did not yield.
+/// Draining double-ended iterator moving all elements out of a [`Deque`].
+///
+/// Ownership: the source deque becomes empty immediately while retaining its allocated buffer;
+/// freeing the drain drops any unyielded elements.
 pub struct DequeDrain<'a, T>
     invariant self.rem == 0 || self.idx <= self.mask && self.rem as int <= self.mask as int + 1
 {
@@ -108,7 +116,6 @@ pub struct DequeDrain<'a, T>
     rem: usize,
 }
 
-// The smallest power of two at least `n`, for `n` at most the power of two `limit`.
 const fn next_pow2(n: usize, limit: usize) usize
     requires limit >= 1 && (limit & limit - 1) == 0 && n <= limit
     ensures |r| r >= n && r >= 1 && (r & r - 1) == 0 && r <= limit
@@ -119,8 +126,6 @@ const fn next_pow2(n: usize, limit: usize) usize
     return 1 as usize << USIZE_BITS - (n - 1).leading_zeros();
 }
 
-// The `n` elements of block `b` from slot `h` on, in order: element `k` is in slot `(h + k) & m`, for `m` a
-// capacity less one. A deque's view.
 spec fn ring<T>(b: Seq<T>, h: usize, m: usize, n: usize) Seq<T>
     requires m < ZST_CAP && h <= m && n <= m + 1 && b.len() > m as int
     decreases n
@@ -132,7 +137,6 @@ spec fn ring<T>(b: Seq<T>, h: usize, m: usize, n: usize) Seq<T>
     };
 }
 
-// Two rings of `n` elements are equivalent where the elements of their slots are, in order.
 lemma ring_equiv<T: Eq>(b: Seq<T>, h: usize, m: usize, c: Seq<T>, g: usize, l: usize, n: usize)
     requires m < ZST_CAP && h <= m && n <= m + 1 && b.len() > m as int
     requires l < ZST_CAP && g <= l && n <= l + 1 && c.len() > l as int
@@ -152,7 +156,6 @@ lemma ring_equiv<T: Eq>(b: Seq<T>, h: usize, m: usize, c: Seq<T>, g: usize, l: u
     }
 }
 
-// The ring of `n` elements: the ring of `n - 1`, then the element in slot `h + n - 1`.
 lemma ring_succ<T>(b: Seq<T>, h: usize, m: usize, n: usize)
     requires m < ZST_CAP && h <= m && 1 <= n && n <= m + 1 && b.len() > m as int
     ensures ring(b, h, m, n) == ring(b, h, m, n - 1).push(b[(h + (n - 1) & m) as int])
@@ -168,7 +171,6 @@ lemma ring_len<T>(b: Seq<T>, h: usize, m: usize, n: usize)
     }
 }
 
-// Element `k` of the ring: the block's element in slot `h + k`.
 lemma ring_index<T>(b: Seq<T>, h: usize, m: usize, n: usize, k: usize)
     requires m < ZST_CAP && h <= m && n <= m + 1 && b.len() > m as int && k < n
     ensures ring(b, h, m, n)[k as int] == b[(h + k & m) as int]
@@ -180,19 +182,16 @@ lemma ring_index<T>(b: Seq<T>, h: usize, m: usize, n: usize, k: usize)
     }
 }
 
-// Offsets `i` and `j` up to `m`, a power of two less one, name the same slot only when they are equal.
 lemma slots_differ(h: usize, i: usize, j: usize, m: usize)
     requires m < ZST_CAP && (m & m + 1) == 0 && h <= m && i <= m && j <= m && i != j
     ensures (h + i & m) != (h + j & m)
 {}
 
-// An offset `c` from a position `a` at most `m + 1` names the slot it names from `a`'s slot.
 lemma mask_add(a: usize, c: usize, m: usize)
     requires m < ZST_CAP && (m & m + 1) == 0 && a <= m + 1 && c <= m
     ensures ((a & m) + c & m) == (a + c & m)
 {}
 
-// A write to slot `h + j`, `j` from `n` to `m`, leaves the ring of `n`.
 lemma ring_upd_out<T>(b: Seq<T>, h: usize, m: usize, n: usize, j: usize, x: T)
     requires m < ZST_CAP && (m & m + 1) == 0 && h <= m && n <= j && j <= m && b.len() > m as int
     ensures ring(b.update((h + j & m) as int, x), h, m, n) == ring(b, h, m, n)
@@ -204,7 +203,6 @@ lemma ring_upd_out<T>(b: Seq<T>, h: usize, m: usize, n: usize, j: usize, x: T)
     }
 }
 
-// The first `k` elements of the ring of `n`: the ring of `k`.
 lemma ring_take<T>(b: Seq<T>, h: usize, m: usize, n: usize, k: usize)
     requires m < ZST_CAP && h <= m && n <= m + 1 && b.len() > m as int && k <= n
     ensures ring(b, h, m, n).take(k as int) == ring(b, h, m, k)
@@ -217,19 +215,16 @@ lemma ring_take<T>(b: Seq<T>, h: usize, m: usize, n: usize, k: usize)
     }
 }
 
-// A sequence of no element is the empty one.
 lemma empty_of<T>(s: Seq<T>)
     requires s.len() == 0
     ensures s == Seq::<T>::empty()
 {}
 
-// The elements after the first of a sequence with `x` pushed: those of the sequence, then `x`.
 lemma skip_push<T>(s: Seq<T>, x: T)
     requires s.len() >= 1
     ensures s.push(x).skip(1) == s.skip(1).push(x)
 {}
 
-// A sequence of at least one element: its first, then the others.
 lemma head_skip<T>(s: Seq<T>)
     requires s.len() >= 1
     ensures s == Seq::<T>::empty().push(s[0]).concat(s.skip(1))
@@ -257,7 +252,6 @@ lemma ring_skip_step<T>(b: Seq<T>, h: usize, m: usize, n: usize)
     skip_push(ring(b, h, m, n - 1), b[(h + (n - 1) & m) as int]);
 }
 
-// The elements after the front: the ring from the next slot.
 lemma ring_skip<T>(b: Seq<T>, h: usize, m: usize, n: usize)
     requires m < ZST_CAP && (m & m + 1) == 0 && h <= m && 1 <= n && n <= m + 1 && b.len() > m as int
     ensures ring(b, h, m, n).skip(1) == ring(b, h + 1 & m, m, n - 1)
@@ -271,26 +265,21 @@ lemma ring_skip<T>(b: Seq<T>, h: usize, m: usize, n: usize)
     }
 }
 
-// A power of two less one is the mask of its slots.
 lemma pow2_mask(n: usize)
     requires n.is_power_of_two()
     ensures n >= 1 && (n - 1 & n) == 0
 {}
 
-// Any position's bits below the power of two `c` name a slot.
 lemma mask_lt(x: usize, c: usize)
     requires c > 0 && (c & c - 1) == 0
     ensures (x & c - 1) < c
 {}
 
-// A position at most `m`, a power of two less one, is its own slot.
 lemma low_mask(x: usize, m: usize)
     requires m < ZST_CAP && (m & m + 1) == 0 && x <= m
     ensures (x & m) == x
 {}
 
-// A ring that does not wrap below `k`: the same over two blocks whose first `k` elements agree, under two
-// masks at least `k - 1`.
 lemma ring_same<T>(b: Seq<T>, c: Seq<T>, h: usize, m1: usize, m2: usize, n: usize, k: usize)
     requires m1 < ZST_CAP && m2 < ZST_CAP && (m1 & m1 + 1) == 0 && (m2 & m2 + 1) == 0 && h <= m1 && h <= m2
     requires k <= m1 + 1 && k <= m2 + 1 && h <= k && n <= k - h && b.len() > m1 as int && c.len() > m2 as int
@@ -309,25 +298,21 @@ lemma ring_same<T>(b: Seq<T>, c: Seq<T>, h: usize, m1: usize, m2: usize, n: usiz
     }
 }
 
-// A position from `m + 1` to `2m + 1` wraps once.
 lemma wrap_slot(x: usize, m: usize)
     requires m < ZST_CAP && (m & m + 1) == 0 && m + 1 <= x && x <= 2 * m + 1
     ensures (x & m) == x - (m + 1)
 {}
 
-// Offset `k` from slot `nh`, `hl` slots below the end of `M + 1`, past them: it wraps to `k - hl`.
 lemma wrap_slot_end(nh: usize, k: usize, hl: usize, m: usize)
     requires m < ZST_CAP && (m & m + 1) == 0 && hl <= m + 1 && nh == m + 1 - hl && hl <= k && k - hl <= m
     ensures (nh + k & m) == k - hl
 {}
 
-// A power of two above another is at least its double.
 lemma pow2_double(a: usize, c: usize)
     requires 0 < a && a < c && c <= ZST_CAP && (a & a - 1) == 0 && (c & c - 1) == 0
     ensures a <= c / 2
 {}
 
-// A ring under mask `m` reads only the first `m + 1` elements of its block.
 lemma ring_prefix<T>(b: Seq<T>, c: Seq<T>, h: usize, m: usize, n: usize)
     requires m < ZST_CAP && (m & m + 1) == 0 && h <= m && n <= m + 1 && b.len() > m as int && c.len() > m as int
     requires b.take(m as int + 1) == c.take(m as int + 1)
@@ -344,14 +329,11 @@ lemma ring_prefix<T>(b: Seq<T>, c: Seq<T>, h: usize, m: usize, n: usize)
     }
 }
 
-// The first two parts of a three-part concatenation `a.concat(b).concat(c)` (the shape `memcpy` builds).
 lemma splice_parts<T>(a: Seq<T>, b: Seq<T>, c: Seq<T>)
     ensures a.concat(b).concat(c).take(a.len()) == a
     ensures a.concat(b).concat(c).subrange(a.len(), a.len() + b.len()) == b
 {}
 
-// A ring of mask `m` that wraps past `m + 1` by up to `t` elements, whose wrapped part block `c` holds again
-// from slot `m + 1`: the same ring from `h` under the larger mask `mm`.
 lemma ring_wrap_tail<T>(b: Seq<T>, c: Seq<T>, h: usize, m: usize, mm: usize, n: usize, t: usize)
     requires m < ZST_CAP && mm < ZST_CAP && (m & m + 1) == 0 && (mm & mm + 1) == 0 && h <= m && t <= m
     requires m + 1 + t <= mm + 1 && n <= m + 1 && h + n <= m + 1 + t && b.len() > m as int && c.len() > mm as int
@@ -373,8 +355,6 @@ lemma ring_wrap_tail<T>(b: Seq<T>, c: Seq<T>, h: usize, m: usize, mm: usize, n: 
     take_at(b, t as int, (h + (n - 1) - (m + 1)) as int);
 }
 
-// A ring of mask `m` from `h` whose first `hl = m + 1 - h` elements block `c` holds again in its last `hl`
-// slots under mask `mm`, and whose wrapped part `c` keeps in its first `t` slots: the ring from `nh`.
 lemma ring_wrap_head<T>(b: Seq<T>, c: Seq<T>, h: usize, nh: usize, m: usize, mm: usize, n: usize, t: usize)
     requires m < ZST_CAP && mm < ZST_CAP && (m & m + 1) == 0 && (mm & mm + 1) == 0 && h <= m && m <= mm
     requires t <= m && nh == mm + 1 - (m + 1 - h) && n <= m + 1 && n <= m + 1 - h + t && t <= nh && b.len() > m as int
@@ -404,7 +384,6 @@ lemma ring_wrap_head<T>(b: Seq<T>, c: Seq<T>, h: usize, nh: usize, m: usize, mm:
     }
 }
 
-// `x` written in the slot before the front, the ring's new front: `x`, then the ring.
 lemma ring_cons<T>(b: Seq<T>, h: usize, m: usize, n: usize, x: T)
     requires m < ZST_CAP && (m & m + 1) == 0 && h <= m && n <= m && b.len() > m as int
     ensures ring(b.update((h + m & m) as int, x), h + m & m, m, n + 1) == Seq::<T>::empty().push(x).concat(
@@ -424,7 +403,6 @@ lemma ring_cons<T>(b: Seq<T>, h: usize, m: usize, n: usize, x: T)
     assert ring(u, h1, m, n + 1)[0] == x by {};
 }
 
-// The end of range `r` over `len` elements, excluded. Panics when `r` does not lie in `0..len`.
 const fn range_end(r: &Range<usize>, len: usize) usize {
     if r.inclusive && r.end >= len {
         panic("Deque: range out of bounds");
@@ -440,14 +418,12 @@ const fn range_end(r: &Range<usize>, len: usize) usize {
     return hi;
 }
 
-// The two contiguous parts of logical range `lo..hi` of a ring of `cap` slots whose front is slot `head`.
 const fn ring_parts<'a, T>(data: *const T, cap: usize, head: usize, lo: usize, hi: usize) (Slice<'a, T>, Slice<'a, T>) {
     let start = head + lo & cap.wrapping_sub(1);
     let first = (hi - lo).min(cap - start);
     return (unsafe Slice::<T> { ptr: data + start, len: first }, unsafe Slice::<T> { ptr: data, len: hi - lo - first });
 }
 
-// The writable form of `ring_parts`.
 const fn ring_parts_mut<'a, T>(data: *mut T, cap: usize, head: usize, lo: usize, hi: usize) (
     SliceMut<'a, T>,
     SliceMut<'a, T>
@@ -460,7 +436,6 @@ const fn ring_parts_mut<'a, T>(data: *mut T, cap: usize, head: usize, lo: usize,
     );
 }
 
-// Rotate the `n` elements at `p` left by `k <= n` with three reversals: about n swaps, no allocation.
 const fn rotate_raw<T>(p: *mut T, n: usize, k: usize) {
     reverse_raw(p, k);
     reverse_raw(unsafe (p + k), n - k);
@@ -482,7 +457,6 @@ const fn reverse_raw<T>(p: *mut T, n: usize) {
     }
 }
 
-// The shared body of the Format conformances, over the elements in order.
 fn ring_fmt<T: Format>(it: RingIter<T>) String {
     let mut s = String::from_str("[");
     let mut first = true;
@@ -499,7 +473,6 @@ fn ring_fmt<T: Format>(it: RingIter<T>) String {
 }
 
 extend<T, A: Allocator> Deque<T, A> {
-    // The largest power of two whose byte size fits a block (at most `isize::MAX` bytes).
     const fn max_cap() usize
         ensures |r| r >= 1 && r <= ZST_CAP && (r & r - 1) == 0
         ensures |r| sizeof(T) == 0 && r == ZST_CAP || sizeof(T) != 0 && r as int <= isize::MAX as int / sizeof(T) as int
@@ -511,7 +484,6 @@ extend<T, A: Allocator> Deque<T, A> {
         return 1 as usize << USIZE_BITS - 1 - m.leading_zeros();
     }
 
-    // The byte size of `n` elements, for `n` at most `max_cap`.
     const fn bytes(n: usize) usize
         requires n <= Deque::<T, A>::max_cap()
         ensures |r| r as int == n as int * sizeof(T) as int && r as int <= isize::MAX as int
@@ -521,8 +493,7 @@ extend<T, A: Allocator> Deque<T, A> {
 }
 
 extend<T, A: Allocator> Deque<T, A> {
-    /// Its elements in order, front first: element `i` lives in slot `(head + i) & (capacity - 1)` of the
-    /// block, and `d.len()` is its length.
+    /// Logical sequence of elements from front (`0`) to back (`len - 1`) for verification specs.
     pub spec fn view(self: &Deque<T, A>) Seq<T> {
         return if self.cap == 0 {
             Seq::<T>::empty()
@@ -531,16 +502,16 @@ extend<T, A: Allocator> Deque<T, A> {
         };
     }
 
-    /// An empty deque that allocates through `alloc`; no allocation until the first push.
+    /// Creates an empty deque backed by `alloc` without allocating.
     pub const fn new_in(alloc: A) Deque<T, A>
         ensures |r| r.view() == Seq::<T>::empty()
     {
         return Deque::<T, A>::with_capacity_in(alloc, 0);
     }
 
-    /// An empty deque with room for `cap` elements, rounded up to a power of two, allocated through `alloc`
-    /// (no allocation when `cap` is 0). Panics when `cap` is past the largest capacity (the byte size
-    /// overflows a usize, or 2^(N-1) zero-sized elements).
+    /// Creates an empty deque backed by `alloc` with room for at least `cap` elements, rounded up to a power of two.
+    ///
+    /// Panics: if `cap` exceeds the maximum representable capacity for `T`.
     pub const fn with_capacity_in(mut alloc: A, cap: usize) Deque<T, A>
         panics if cap > Deque::<T, A>::max_cap()
         ensures |r| r.len() == 0 && (sizeof(T) == 0 || r.capacity() >= cap) && cap <= Deque::<T, A>::max_cap()
@@ -560,21 +531,20 @@ extend<T, A: Allocator> Deque<T, A> {
         return Deque::<T, A> { ptr: p, head: 0, len: 0, cap: c, alloc: alloc };
     }
 
-    /// True when no element is stored.
+    /// Returns `true` when the deque contains no elements.
     pub const fn is_empty(self: &Deque<T, A>) bool
         ensures |r| r == (self.view().len() == 0)
     {
         return self.len() == 0;
     }
 
-    /// Elements the block holds without growing: 0 or a power of two.
+    /// Returns the number of elements the current buffer can hold without reallocating (`0` or a power of two).
     pub const fn capacity(self: &Deque<T, A>) usize
         ensures |r| r == self.cap
     {
         return self.cap;
     }
 
-    // Element `i` of the view is the element of its slot.
     lemma view_at(d: &Deque<T, A>, i: usize)
         requires i < d.len
         ensures d.view()[i as int] == block(d.ptr)[(d.head + i & d.cap - 1) as int]
@@ -582,7 +552,6 @@ extend<T, A: Allocator> Deque<T, A> {
         ring_index(block(d.ptr), d.head, d.cap - 1, d.len, i);
     }
 
-    // The slot of logical index `i`.
     const fn slot(self: &Deque<T, A>, i: usize) usize
         requires self.cap > 0 && i <= self.cap
         ensures |r| r < self.cap && r == (self.head + i & self.cap - 1)
@@ -590,7 +559,6 @@ extend<T, A: Allocator> Deque<T, A> {
         return self.wrap(self.head + i);
     }
 
-    // `x` as a slot: its bits below the capacity, a power of two.
     const fn wrap(self: &Deque<T, A>, x: usize) usize
         requires self.cap > 0
         ensures |r| r < self.cap && r == (x & self.cap - 1)
@@ -598,8 +566,10 @@ extend<T, A: Allocator> Deque<T, A> {
         return x & self.cap - 1;
     }
 
-    /// Makes room for at least `additional` more elements. A growth sets the capacity to the smallest power of
-    /// two that holds `len + additional` elements, and to at least 8. Panics when the byte size overflows a usize.
+    /// Reserves space for at least `additional` more elements, growing to the next power of two (minimum 8).
+    ///
+    /// Panics: if the required capacity exceeds the maximum representable capacity for `T`.
+    /// Complexity: O(len) if reallocation occurs, O(1) otherwise.
     pub fn reserve(self: &mut Deque<T, A>, additional: usize)
         panics if self.len as int + additional as int > Deque::<T, A>::max_cap() as int
         ensures self.len == old(self.len) && self.len as int + additional as int <= self.cap as int
@@ -610,7 +580,6 @@ extend<T, A: Allocator> Deque<T, A> {
         }
     }
 
-    // The growth path of `reserve` and the pushes, out of line so their check stays small.
     @noinline
     fn grow_for(self: &mut Deque<T, A>, additional: usize)
         requires additional > self.cap - self.len
@@ -629,8 +598,10 @@ extend<T, A: Allocator> Deque<T, A> {
         self.grow_to(new_cap);
     }
 
-    /// Makes room for at least `additional` more elements with the smallest power-of-two capacity that holds
-    /// them (no minimum of 8). Panics when the byte size overflows a usize.
+    /// Reserves space for at least `additional` more elements using the smallest power-of-two capacity that fits.
+    ///
+    /// Panics: if the required capacity exceeds the maximum representable capacity for `T`.
+    /// Complexity: O(len) if reallocation occurs, O(1) otherwise.
     pub fn reserve_exact(self: &mut Deque<T, A>, additional: usize)
         panics if additional > self.cap - self.len && self.len as int + additional as int > Deque::<T, A>::max_cap() as int
         ensures self.len == old(self.len) && self.len as int + additional as int <= self.cap as int
@@ -644,9 +615,6 @@ extend<T, A: Allocator> Deque<T, A> {
         self.grow_to(next_pow2(self.len + additional, Deque::<T, A>::max_cap()));
     }
 
-    // Reallocate to `new_cap` slots (a power of two above `cap`, T not zero-sized) and restore the ring: the
-    // block keeps its slots, so a wrapped deque moves the shorter of its two parts into the new space. The
-    // new capacity is at least twice the old, so the moved part lands clear of both parts.
     fn grow_to(self: &mut Deque<T, A>, new_cap: usize)
         requires sizeof(T) != 0 && new_cap > self.cap && new_cap <= Deque::<T, A>::max_cap() && (new_cap & new_cap - 1) == 0
         ensures self.len == old(self.len) && self.cap == new_cap
@@ -667,8 +635,6 @@ extend<T, A: Allocator> Deque<T, A> {
         self.unwrap_grown(old_cap);
     }
 
-    // After a growth from `oc` slots, a ring that wrapped past them: the shorter of its two parts moves into
-    // the new slots, so that the ring is whole under the new capacity (at least twice `oc`).
     fn unwrap_grown(self: &mut Deque<T, A>, oc: usize)
         requires sizeof(T) != 0 && 0 < oc && oc <= self.cap / 2 && (oc & oc - 1) == 0 && self.len <= oc
         requires self.head < oc && self.head + self.len > oc
@@ -682,7 +648,6 @@ extend<T, A: Allocator> Deque<T, A> {
         }
     }
 
-    // `unwrap_grown` where the wrapped part is the shorter: it moves to the slots from `oc`.
     fn move_tail(self: &mut Deque<T, A>, oc: usize)
         requires sizeof(T) != 0 && 0 < oc && oc <= self.cap / 2 && (oc & oc - 1) == 0 && self.len <= oc
         requires self.head < oc && self.head + self.len > oc
@@ -699,7 +664,6 @@ extend<T, A: Allocator> Deque<T, A> {
         ring_wrap_tail(b1, block(self.ptr), self.head, oc - 1, self.cap - 1, self.len, t);
     }
 
-    // `unwrap_grown` where the part before the wrap is the shorter: it moves to the last slots.
     fn move_head(self: &mut Deque<T, A>, oc: usize)
         requires sizeof(T) != 0 && 0 < oc && oc <= self.cap / 2 && (oc & oc - 1) == 0 && self.len <= oc
         requires self.head < oc && self.head + self.len > oc
@@ -726,7 +690,9 @@ extend<T, A: Allocator> Deque<T, A> {
         ring_wrap_head(b1, block(self.ptr), h, nh, oc - 1, self.cap - 1, self.len, t);
     }
 
-    /// Reallocates to the smallest power of two that holds the elements (frees the block when empty).
+    /// Shrinks the backing buffer to the smallest power of two that holds all elements, freeing it if empty.
+    ///
+    /// Complexity: O(len) if reallocation occurs, O(1) otherwise.
     pub fn shrink_to_fit(self: &mut Deque<T, A>)
         ensures self.len == old(self.len) && self.len <= self.cap
     {
@@ -744,8 +710,6 @@ extend<T, A: Allocator> Deque<T, A> {
         if target >= self.cap {
             return;
         }
-        // Move the elements into slots 0..target first. A wrapped front part starts at or above `target`
-        // (cap >= 2 * target), so it moves to the end of the new range without overlap.
         if self.head + self.len > self.cap {
             let head_len = self.cap - self.head;
             unsafe memcpy(self.ptr + (target - head_len), self.ptr + self.head, Deque::<T, A>::bytes(head_len));
@@ -757,7 +721,6 @@ extend<T, A: Allocator> Deque<T, A> {
         self.shrink_block(target);
     }
 
-    // Reallocate an existing block to `new_cap` slots without ordering `new_cap` against `self.cap`.
     fn shrink_block(self: &mut Deque<T, A>, new_cap: usize)
         requires sizeof(T) != 0 && self.cap > 0 && new_cap > 0 && new_cap <= Deque::<T, A>::max_cap() && self.head < new_cap && self.len <= new_cap
         requires (new_cap & new_cap - 1) == 0
@@ -773,7 +736,6 @@ extend<T, A: Allocator> Deque<T, A> {
         self.cap = new_cap;
     }
 
-    // Grow the block to `new_cap` slots, preserving the elements of the old block.
     const fn grow_block(self: &mut Deque<T, A>, new_cap: usize)
         requires sizeof(T) != 0 && new_cap > self.cap && new_cap <= Deque::<T, A>::max_cap() && (new_cap & new_cap - 1) == 0
         ensures self.head == old(self.head) && self.len == old(self.len) && self.cap == new_cap
@@ -796,7 +758,10 @@ extend<T, A: Allocator> Deque<T, A> {
         self.cap = new_cap;
     }
 
-    /// Appends `value` at the back; amortized O(1).
+    /// Appends `value` to the back of the deque.
+    ///
+    /// Panics: if growing exceeds the maximum representable capacity for `T`.
+    /// Complexity: amortized O(1).
     pub fn push_back(self: &mut Deque<T, A>, value: T)
         panics if self.len as int + 1 > Deque::<T, A>::max_cap() as int
         ensures self.view() == old(self.view()).push(value) && self.len == old(self.len) + 1
@@ -813,7 +778,10 @@ extend<T, A: Allocator> Deque<T, A> {
         self.len = n + 1;
     }
 
-    /// Prepends `value` at the front; amortized O(1).
+    /// Prepends `value` to the front of the deque.
+    ///
+    /// Panics: if growing exceeds the maximum representable capacity for `T`.
+    /// Complexity: amortized O(1).
     pub fn push_front(self: &mut Deque<T, A>, value: T)
         panics if self.len as int + 1 > Deque::<T, A>::max_cap() as int
         ensures self.view() == Seq::<T>::empty().push(value).concat(old(self.view())) && self.len == old(self.len) + 1
@@ -831,7 +799,9 @@ extend<T, A: Allocator> Deque<T, A> {
         self.len = n + 1;
     }
 
-    /// Removes the back element and moves it to the caller; None when empty.
+    /// Removes and returns the back element, or `None` if empty.
+    ///
+    /// Complexity: O(1).
     pub const fn pop_back(self: &mut Deque<T, A>) Option<T>
         ensures |r| old(self.view()).len() == 0 ==> r == Option::<T>::None && self.view() == old(self.view())
         ensures |r| old(self.view()).len() > 0 ==> r == Some(old(self.view())[old(self.view()).len() - 1])
@@ -849,7 +819,9 @@ extend<T, A: Allocator> Deque<T, A> {
         return Some(unsafe self.ptr[self.slot(self.len)]);
     }
 
-    /// Removes the front element and moves it to the caller; None when empty.
+    /// Removes and returns the front element, or `None` if empty.
+    ///
+    /// Complexity: O(1).
     pub const fn pop_front(self: &mut Deque<T, A>) Option<T>
         ensures |r| old(self.view()).len() == 0 ==> r == Option::<T>::None && self.view() == old(self.view())
         ensures |r| old(self.view()).len() > 0 ==> r == Some(old(self.view())[0])
@@ -870,12 +842,12 @@ extend<T, A: Allocator> Deque<T, A> {
         return Some(v);
     }
 
-    /// The front element; None when empty.
+    /// Returns a reference to the front element, or `None` if empty.
     pub const fn front(self: &Deque<T, A>) Option<&T> {
         return self.get(0);
     }
 
-    /// The back element; None when empty.
+    /// Returns a reference to the back element, or `None` if empty.
     pub const fn back(self: &Deque<T, A>) Option<&T> {
         if self.len == 0 {
             return None;
@@ -883,12 +855,12 @@ extend<T, A: Allocator> Deque<T, A> {
         return Some(&unsafe self.ptr[self.slot(self.len - 1)]);
     }
 
-    /// The front element, writable; None when empty.
+    /// Returns a mutable reference to the front element, or `None` if empty.
     pub const fn front_mut(self: &mut Deque<T, A>) Option<&mut T> {
         return self.get_mut(0);
     }
 
-    /// The back element, writable; None when empty.
+    /// Returns a mutable reference to the back element, or `None` if empty.
     pub const fn back_mut(self: &mut Deque<T, A>) Option<&mut T> {
         if self.len == 0 {
             return None;
@@ -896,7 +868,7 @@ extend<T, A: Allocator> Deque<T, A> {
         return Some(&mut unsafe self.ptr[self.slot(self.len - 1)]);
     }
 
-    /// The element at logical index `i` (0 is the front); None when `i >= len`.
+    /// Returns a reference to the element at logical index `i`, or `None` if `i >= len`.
     pub const fn get(self: &Deque<T, A>, i: usize) Option<&T> {
         if i >= self.len {
             return None;
@@ -904,7 +876,7 @@ extend<T, A: Allocator> Deque<T, A> {
         return Some(&unsafe self.ptr[self.slot(i)]);
     }
 
-    /// The element at logical index `i`, writable; None when `i >= len`.
+    /// Returns a mutable reference to the element at logical index `i`, or `None` if `i >= len`.
     pub const fn get_mut(self: &mut Deque<T, A>, i: usize) Option<&mut T> {
         if i >= self.len {
             return None;
@@ -912,7 +884,9 @@ extend<T, A: Allocator> Deque<T, A> {
         return Some(&mut unsafe self.ptr[self.slot(i)]);
     }
 
-    /// The element at logical index `i`. Panics when `i >= len`.
+    /// Returns a reference to the element at logical index `i`.
+    ///
+    /// Panics: if `i >= len`.
     pub const fn at(self: &Deque<T, A>, i: usize) &T {
         if i >= self.len {
             panic("Deque::at: index out of bounds");
@@ -920,7 +894,9 @@ extend<T, A: Allocator> Deque<T, A> {
         return &unsafe self.ptr[self.slot(i)];
     }
 
-    /// Exchanges the elements at logical indexes `i` and `j`. Panics when either is `>= len`.
+    /// Swaps the elements at logical indices `i` and `j`.
+    ///
+    /// Panics: if `i >= len` or `j >= len`.
     pub const fn swap(self: &mut Deque<T, A>, i: usize, j: usize) {
         if i >= self.len || j >= self.len {
             panic("Deque::swap: index out of bounds");
@@ -932,10 +908,6 @@ extend<T, A: Allocator> Deque<T, A> {
         unsafe self.ptr[b] = t;
     }
 
-    // Move `n` elements from slot `src` to slot `dst`, each run read around the ring. With d the distance
-    // from `src` forward to `dst`, the runs may overlap when `min(d, cap - d) + n <= cap`: a run whose
-    // destination is ahead (d < n) copies from its back end, any other from its front end, so no element
-    // is overwritten before it is read. Each step ends where `src` or `dst` wraps, so at most 3 steps run.
     const fn copy_ring(self: &mut Deque<T, A>, src: usize, dst: usize, n: usize)
         requires n == 0 || self.cap > 0 && src < self.cap && dst < self.cap && n <= self.cap
         ensures self.head == old(self.head) && self.len == old(self.len) && self.cap == old(self.cap)
@@ -959,7 +931,6 @@ extend<T, A: Allocator> Deque<T, A> {
                 left -= c;
             }
         } else {
-            // The ends of the runs, exclusive, in 1..=cap: a run ending at slot 0 ends at `cap`.
             let mut s = self.wrap(src + n - 1) + 1;
             let mut t = self.wrap(dst + n - 1) + 1;
             while left > 0
@@ -974,8 +945,10 @@ extend<T, A: Allocator> Deque<T, A> {
         }
     }
 
-    /// Inserts `value` at logical index `i`, moving the elements on the shorter side (before `i` or from `i`)
-    /// by one slot: O(min(i, len - i)). Panics when `i > len`.
+    /// Inserts `value` at logical index `i`, shifting the shorter side by one slot.
+    ///
+    /// Panics: if `i > len`, or if growing exceeds the maximum representable capacity for `T`.
+    /// Complexity: O(min(i, len - i)) amortized.
     pub fn insert(self: &mut Deque<T, A>, i: usize, value: T) {
         if i > self.len {
             panic("Deque::insert: index out of bounds");
@@ -994,8 +967,10 @@ extend<T, A: Allocator> Deque<T, A> {
         self.len += 1;
     }
 
-    /// Removes the element at logical index `i` and moves it to the caller, closing the gap from the shorter
-    /// side: O(min(i, len - i)). None when `i >= len`.
+    /// Removes and returns the element at logical index `i`, shifting the shorter side to close the gap.
+    ///
+    /// Returns `None` if `i >= len`.
+    /// Complexity: O(min(i, len - i)).
     pub const fn remove(self: &mut Deque<T, A>, i: usize) Option<T> {
         if i >= self.len {
             return None;
@@ -1013,8 +988,10 @@ extend<T, A: Allocator> Deque<T, A> {
         return Some(v);
     }
 
-    /// Removes the element at logical index `i` and moves the back element into its place: O(1), changes the
-    /// order. None when `i >= len`.
+    /// Removes and returns the element at logical index `i` by moving the back element into its slot.
+    ///
+    /// Does not preserve order. Returns `None` if `i >= len`.
+    /// Complexity: O(1).
     pub const fn swap_remove_back(self: &mut Deque<T, A>, i: usize) Option<T> {
         if i >= self.len {
             return None;
@@ -1028,8 +1005,10 @@ extend<T, A: Allocator> Deque<T, A> {
         return Some(v);
     }
 
-    /// Removes the element at logical index `i` and moves the front element into its place: O(1), changes the
-    /// order. None when `i >= len`.
+    /// Removes and returns the element at logical index `i` by moving the front element into its slot.
+    ///
+    /// Does not preserve order. Returns `None` if `i >= len`.
+    /// Complexity: O(1).
     pub const fn swap_remove_front(self: &mut Deque<T, A>, i: usize) Option<T> {
         if i >= self.len {
             return None;
@@ -1044,7 +1023,9 @@ extend<T, A: Allocator> Deque<T, A> {
         return Some(v);
     }
 
-    /// Keeps the first `n` elements and frees the others (no change when `n >= len`). Keeps the block.
+    /// Shortens the deque to keep only the first `n` elements, freeing the rest without changing capacity.
+    ///
+    /// No-op if `n >= len`.
     pub const fn truncate(self: &mut Deque<T, A>, n: usize)
         ensures self.len == old(self.len).min(n) && self.cap == old(self.cap) && self.head == old(self.head)
         ensures n as int >= old(self.view()).len() ==> self.view() == old(self.view())
@@ -1054,7 +1035,6 @@ extend<T, A: Allocator> Deque<T, A> {
         if n >= len {
             return;
         }
-        // The deque stops owning the tail before any `free` runs: one that panics leaks the rest.
         ghost let b0 = block(self.ptr);
         ring_len(b0, self.head, self.cap - 1, len);
         ring_take(b0, self.head, self.cap - 1, len, n);
@@ -1073,7 +1053,7 @@ extend<T, A: Allocator> Deque<T, A> {
         }
     }
 
-    /// Frees every element and keeps the block.
+    /// Removes and frees all elements while retaining allocated capacity.
     pub const fn clear(self: &mut Deque<T, A>)
         ensures self.len == 0 && self.cap == old(self.cap)
         ensures self.view() == Seq::<T>::empty()
@@ -1082,12 +1062,12 @@ extend<T, A: Allocator> Deque<T, A> {
         self.head = 0;
     }
 
-    /// Keeps the elements for which `pred` returns true, in order, and frees the others. `pred` borrows
-    /// each element once, front to back.
+    /// Retains only elements for which `pred` returns `true`, preserving order and freeing rejected elements.
+    ///
+    /// Complexity: O(len).
     pub fn retain<F: fn(&T) bool>(self: &mut Deque<T, A>, pred: F)
         ensures self.view().len() <= old(self.view()).len()
     {
-        // Own no element while `pred` and `free` run so a panic leaves no moved/freed slots live.
         let n = self.len;
         if self.cap > 0 {
             ring_len(block(self.ptr), self.head, self.cap - 1, n);
@@ -1113,7 +1093,10 @@ extend<T, A: Allocator> Deque<T, A> {
         }
     }
 
-    /// Moves the first `k` elements to the back, in order: O(min(k, len - k)). Panics when `k > len`.
+    /// Rotates elements left in place by `k` positions, moving the first `k` elements to the back.
+    ///
+    /// Panics: if `k > len`.
+    /// Complexity: O(min(k, len - k)).
     pub const fn rotate_left(self: &mut Deque<T, A>, k: usize) {
         if k > self.len {
             panic("Deque::rotate_left: count out of bounds");
@@ -1129,7 +1112,10 @@ extend<T, A: Allocator> Deque<T, A> {
         }
     }
 
-    /// Moves the last `k` elements to the front, in order: O(min(k, len - k)). Panics when `k > len`.
+    /// Rotates elements right in place by `k` positions, moving the last `k` elements to the front.
+    ///
+    /// Panics: if `k > len`.
+    /// Complexity: O(min(k, len - k)).
     pub const fn rotate_right(self: &mut Deque<T, A>, k: usize) {
         if k > self.len {
             panic("Deque::rotate_right: count out of bounds");
@@ -1145,7 +1131,6 @@ extend<T, A: Allocator> Deque<T, A> {
         }
     }
 
-    // Move the last `k` elements (0 < k < len) in front of the first.
     const fn rotate_back(self: &mut Deque<T, A>, k: usize)
         requires 0 < k && k < self.len
     {
@@ -1153,15 +1138,16 @@ extend<T, A: Allocator> Deque<T, A> {
         self.copy_ring(self.slot(self.len), self.head, k);
     }
 
-    /// Moves every element of `other` to the back of this deque, in order; `other` is left empty with its
-    /// block kept. O(other.len) amortized.
+    /// Moves all elements from `other` to the back of `self`, leaving `other` empty with its buffer kept.
+    ///
+    /// Panics: if the combined length exceeds the maximum representable capacity for `T`.
+    /// Complexity: O(other.len) amortized.
     pub fn append(self: &mut Deque<T, A>, other: &mut Deque<T, A>) {
         let n = other.len;
         if n == 0 {
             return;
         }
         self.reserve(n);
-        // The two runs of `other`: from its head to the end of its block, then from the block's start.
         let first = n.min(other.cap - other.head);
         self.copy_in(self.len, unsafe (other.ptr + other.head), first);
         self.copy_in(self.len + first, other.ptr, n - first);
@@ -1170,7 +1156,6 @@ extend<T, A: Allocator> Deque<T, A> {
         other.head = 0;
     }
 
-    // Copy the `n` elements at `src` bitwise to logical indexes `at..` (free slots, inside the capacity).
     const fn copy_in(self: &mut Deque<T, A>, at: usize, src: *const T, n: usize)
         requires n == 0 || self.cap > 0 && at <= self.cap && n <= self.cap
         ensures self.head == old(self.head) && self.len == old(self.len) && self.cap == old(self.cap)
@@ -1184,18 +1169,21 @@ extend<T, A: Allocator> Deque<T, A> {
         unsafe memcpy(self.ptr, src + first, Deque::<T, A>::bytes(n - first));
     }
 
-    /// The elements as two contiguous parts, front to back: the second is empty when the deque does not wrap.
+    /// Returns the deque's contents as two contiguous slices in front-to-back order.
+    ///
+    /// The second slice is empty when the ring does not wrap.
     pub const fn as_slices(self: &Deque<T, A>) ([]T, []T) {
         return ring_parts(self.ptr, self.cap, self.head, 0, self.len);
     }
 
-    /// The writable form of `as_slices`.
+    /// Returns the deque's contents as two contiguous mutable slices in front-to-back order.
     pub const fn as_mut_slices(self: &mut Deque<T, A>) ([]mut T, []mut T) {
         return ring_parts_mut(self.ptr, self.cap, self.head, 0, self.len);
     }
 
-    /// Moves the elements into one contiguous run, in order, and returns it: O(len), no allocation, no move
-    /// when the deque does not wrap.
+    /// Rearranges elements in place into a single contiguous slice without reallocating and returns it.
+    ///
+    /// Complexity: O(len); O(1) with no moves when the ring does not wrap.
     pub const fn make_contiguous(self: &mut Deque<T, A>) []mut T {
         if self.head + self.len > self.cap {
             let p = self.ptr;
@@ -1203,22 +1191,18 @@ extend<T, A: Allocator> Deque<T, A> {
             let tail_len = self.len - head_len;
             let free = self.cap - self.len;
             if free >= head_len {
-                // DEF..ABC -> ABCDEF..
                 unsafe memmove(p + head_len, p, Deque::<T, A>::bytes(tail_len));
                 unsafe memcpy(p, p + self.head, Deque::<T, A>::bytes(head_len));
                 self.head = 0;
             } else if free >= tail_len {
-                // EF..ABCD -> ..ABCDEF
                 unsafe memmove(p + tail_len, p + self.head, Deque::<T, A>::bytes(head_len));
                 unsafe memcpy(p + self.len, p, Deque::<T, A>::bytes(tail_len));
                 self.head = tail_len;
             } else if head_len > tail_len {
-                // FG.ABCDE -> .FGABCDE, then rotate the run left by the tail.
                 unsafe memmove(p + free, p, Deque::<T, A>::bytes(tail_len));
                 rotate_raw(unsafe (p + free), self.len, tail_len);
                 self.head = free;
             } else {
-                // DEFG.ABC -> DEFGABC., then rotate the run right by the head part.
                 unsafe memmove(p + tail_len, p + self.head, Deque::<T, A>::bytes(head_len));
                 rotate_raw(p, self.len, tail_len);
                 self.head = 0;
@@ -1227,22 +1211,23 @@ extend<T, A: Allocator> Deque<T, A> {
         return unsafe SliceMut::<T> { ptr: self.ptr + self.head, len: self.len };
     }
 
-    /// A borrowing iterator, front to back; double-ended, exact size.
+    /// Returns a double-ended borrowing iterator from front to back.
     pub const fn iter(self: &Deque<T, A>) RingIter<T>
         ensures |r| r.rem == self.len
     {
         return RingIter::<T>::new(self.ptr, self.cap.wrapping_sub(1), self.head, self.len);
     }
 
-    /// A mutably borrowing iterator, front to back; double-ended, exact size.
+    /// Returns a double-ended mutably borrowing iterator from front to back.
     pub const fn iter_mut(self: &mut Deque<T, A>) RingIterMut<T>
         ensures |r| r.rem == self.len
     {
         return RingIterMut::<T>::new(self.ptr, self.cap.wrapping_sub(1), self.head, self.len);
     }
 
-    /// Moves every element out, front to back, through the returned iterator; the deque is empty from this
-    /// call on and keeps its block. Dropping the drain frees the elements it did not yield.
+    /// Empties the deque and returns a double-ended iterator yielding its elements by value.
+    ///
+    /// Ownership: the deque retains its buffer; freeing the returned [`DequeDrain`] drops unyielded elements.
     pub const fn drain(self: &mut Deque<T, A>) DequeDrain<T>
         ensures |r| self.len == 0 && self.head == 0 && r.rem == old(self.len)
     {
@@ -1254,14 +1239,16 @@ extend<T, A: Allocator> Deque<T, A> {
 }
 
 extend<T, A: Allocator + Default> Deque<T, A> {
-    /// An empty deque on the default allocator; no allocation until the first push.
+    /// Creates an empty deque using the default allocator without allocating.
     pub const fn new() Deque<T, A>
         ensures |r| r.view() == Seq::<T>::empty()
     {
         return Deque::<T, A>::with_capacity_in(A::default(), 0);
     }
 
-    /// An empty deque on the default allocator with room for `cap` elements, rounded up to a power of two.
+    /// Creates an empty deque using the default allocator with room for at least `cap` elements.
+    ///
+    /// Panics: if `cap` exceeds the maximum representable capacity for `T`.
     pub const fn with_capacity(cap: usize) Deque<T, A>
         panics if cap > Deque::<T, A>::max_cap()
         ensures |r| r.view() == Seq::<T>::empty() && cap <= Deque::<T, A>::max_cap()
@@ -1271,7 +1258,9 @@ extend<T, A: Allocator + Default> Deque<T, A> {
 }
 
 extend<T: Eq, A: Allocator> Deque<T, A> {
-    /// True when an element equals `x`; O(len).
+    /// Returns `true` if any element equals `x`.
+    ///
+    /// Complexity: O(len).
     pub fn contains(self: &Deque<T, A>, x: &T) bool {
         for e in self.iter() {
             if e.eq(x) {
@@ -1283,9 +1272,11 @@ extend<T: Eq, A: Allocator> Deque<T, A> {
 }
 
 extend<T: Ord, A: Allocator> Deque<T, A> {
-    /// Binary search of a deque sorted in non-decreasing order: `Ok(i)` for an index of an element equal to
-    /// `x`, else `Err(i)`, the index where inserting `x` keeps the order. O(log len); the result is
-    /// unspecified when the deque is not sorted.
+    /// Binary-searches a deque sorted in non-decreasing order for `x`.
+    ///
+    /// Returns `Ok(i)` with an index of a matching element, or `Err(i)` with the insertion index
+    /// preserving sorted order. Result is unspecified if the deque is not sorted.
+    /// Complexity: O(log len).
     pub fn binary_search(self: &Deque<T, A>, x: &T) Result<usize, usize> {
         let mut lo: usize = 0;
         let mut hi = self.len;
@@ -1308,23 +1299,23 @@ extend<T: Ord, A: Allocator> Deque<T, A> {
 }
 
 extend<T, const N: usize> RingBuffer<T, N> {
-    /// An empty ring. A build error when N is not a power of two.
+    /// Creates an empty ring buffer; fails to compile if `N` is not a power of two.
     pub const fn new() RingBuffer<T, N> {
         static_assert(N.is_power_of_two(), "RingBuffer capacity N must be a power of two");
-        return unsafe zeroed::<RingBuffer<T, N>>(); // len 0: no slot is read or freed
+        return unsafe zeroed::<RingBuffer<T, N>>();
     }
 
-    /// True when no element is stored.
+    /// Returns `true` when the ring contains no elements.
     pub const fn is_empty(self: &RingBuffer<T, N>) bool {
         return self.len == 0;
     }
 
-    /// True when N elements are stored.
+    /// Returns `true` when the ring holds `N` elements.
     pub const fn is_full(self: &RingBuffer<T, N>) bool {
         return self.len == N;
     }
 
-    /// Always N.
+    /// Returns the fixed inline capacity `N`.
     pub const fn capacity(self: &RingBuffer<T, N>) usize {
         return N;
     }
@@ -1340,7 +1331,7 @@ extend<T, const N: usize> RingBuffer<T, N> {
         return &mut unsafe self.data[0];
     }
 
-    /// Appends `value` at the back; `Err(value)` gives it back when the ring is full.
+    /// Appends `value` to the back; returns `Err(value)` without modifying the ring if full.
     pub const fn push_back(self: &mut RingBuffer<T, N>, value: T) Result<Unit, T> {
         if self.len == N {
             return Err(value);
@@ -1351,8 +1342,7 @@ extend<T, const N: usize> RingBuffer<T, N> {
         return Ok(Unit {});
     }
 
-    /// Appends `value` at the back. When the ring is full, the front element leaves to make room and moves
-    /// to the caller; else None.
+    /// Appends `value` to the back, evicting and returning the front element if the ring is full.
     pub const fn push_back_overwrite(self: &mut RingBuffer<T, N>, value: T) Option<T> {
         let p = self.ptr_mut();
         if self.len == N {
@@ -1366,7 +1356,7 @@ extend<T, const N: usize> RingBuffer<T, N> {
         return None;
     }
 
-    /// Prepends `value` at the front; `Err(value)` gives it back when the ring is full.
+    /// Prepends `value` to the front; returns `Err(value)` without modifying the ring if full.
     pub const fn push_front(self: &mut RingBuffer<T, N>, value: T) Result<Unit, T> {
         if self.len == N {
             return Err(value);
@@ -1378,7 +1368,7 @@ extend<T, const N: usize> RingBuffer<T, N> {
         return Ok(Unit {});
     }
 
-    /// Removes the front element and moves it to the caller; None when empty.
+    /// Removes and returns the front element, or `None` if empty.
     pub const fn pop_front(self: &mut RingBuffer<T, N>) Option<T> {
         if self.len == 0 {
             return None;
@@ -1390,7 +1380,7 @@ extend<T, const N: usize> RingBuffer<T, N> {
         return Some(v);
     }
 
-    /// Removes the back element and moves it to the caller; None when empty.
+    /// Removes and returns the back element, or `None` if empty.
     pub const fn pop_back(self: &mut RingBuffer<T, N>) Option<T> {
         if self.len == 0 {
             return None;
@@ -1400,12 +1390,12 @@ extend<T, const N: usize> RingBuffer<T, N> {
         return Some(unsafe p[self.head + self.len & N - 1]);
     }
 
-    /// The front element; None when empty.
+    /// Returns a reference to the front element, or `None` if empty.
     pub const fn front(self: &RingBuffer<T, N>) Option<&T> {
         return self.get(0);
     }
 
-    /// The back element; None when empty.
+    /// Returns a reference to the back element, or `None` if empty.
     pub const fn back(self: &RingBuffer<T, N>) Option<&T> {
         if self.len == 0 {
             return None;
@@ -1413,7 +1403,7 @@ extend<T, const N: usize> RingBuffer<T, N> {
         return self.get(self.len - 1);
     }
 
-    /// The element at logical index `i` (0 is the front); None when `i >= len`.
+    /// Returns a reference to the element at logical index `i`, or `None` if `i >= len`.
     pub const fn get(self: &RingBuffer<T, N>, i: usize) Option<&T> {
         if i >= self.len {
             return None;
@@ -1421,7 +1411,7 @@ extend<T, const N: usize> RingBuffer<T, N> {
         return Some(&unsafe self.ptr()[self.head + i & N - 1]);
     }
 
-    /// Frees every element.
+    /// Removes and frees all live elements in the ring.
     pub const fn clear(self: &mut RingBuffer<T, N>) {
         let p = self.ptr_mut();
         for i in 0..self.len {
@@ -1431,7 +1421,7 @@ extend<T, const N: usize> RingBuffer<T, N> {
         self.head = 0;
     }
 
-    /// A borrowing iterator, front to back; double-ended, exact size.
+    /// Returns a double-ended borrowing iterator from front to back.
     pub const fn iter(self: &RingBuffer<T, N>) RingIter<T>
         ensures |r| r.rem == self.len
     {
@@ -1449,6 +1439,7 @@ extend<'a, T> RingIter<'a, T> {
 }
 
 extend<'a, T> RingIter<'a, T> as Iterator<&'a T> {
+    /// Advances from the front and returns a reference to the next element, or `None` when exhausted.
     pub const fn next(self: &mut RingIter<'a, T>) Option<&'a T>
         ensures |r| old(self.rem) == 0 ==> r.is_none() && self.rem == 0
         ensures |r| old(self.rem) > 0 ==> r.is_some() && self.rem == old(self.rem) - 1
@@ -1462,6 +1453,7 @@ extend<'a, T> RingIter<'a, T> as Iterator<&'a T> {
         return Some(r);
     }
 
+    /// Returns the exact remaining element count as `(rem, Some(rem))`.
     pub const fn size_hint(self: &RingIter<'a, T>) (usize, Option<usize>)
         ensures |r| r.0 == self.rem && r.1 == Option::<usize>::Some(self.rem)
     {
@@ -1470,6 +1462,7 @@ extend<'a, T> RingIter<'a, T> as Iterator<&'a T> {
 }
 
 extend<'a, T> RingIter<'a, T> as DoubleEndedIterator<&'a T> {
+    /// Advances from the back and returns a reference to the last unyielded element, or `None` when exhausted.
     pub const fn next_back(self: &mut RingIter<'a, T>) Option<&'a T>
         ensures |r| old(self.rem) == 0 ==> r.is_none() && self.rem == 0
         ensures |r| old(self.rem) > 0 ==> r.is_some() && self.rem == old(self.rem) - 1
@@ -1492,6 +1485,7 @@ extend<'a, T> RingIterMut<'a, T> {
 }
 
 extend<'a, T> RingIterMut<'a, T> as Iterator<&'a mut T> {
+    /// Advances from the front and returns a mutable reference to the next element, or `None` when exhausted.
     pub const fn next(self: &mut RingIterMut<'a, T>) Option<&'a mut T>
         ensures |r| old(self.rem) == 0 ==> r.is_none() && self.rem == 0
         ensures |r| old(self.rem) > 0 ==> r.is_some() && self.rem == old(self.rem) - 1
@@ -1505,6 +1499,7 @@ extend<'a, T> RingIterMut<'a, T> as Iterator<&'a mut T> {
         return Some(r);
     }
 
+    /// Returns the exact remaining element count as `(rem, Some(rem))`.
     pub const fn size_hint(self: &RingIterMut<'a, T>) (usize, Option<usize>)
         ensures |r| r.0 == self.rem && r.1 == Option::<usize>::Some(self.rem)
     {
@@ -1513,6 +1508,7 @@ extend<'a, T> RingIterMut<'a, T> as Iterator<&'a mut T> {
 }
 
 extend<'a, T> RingIterMut<'a, T> as DoubleEndedIterator<&'a mut T> {
+    /// Advances from the back and returns a mutable reference to the last unyielded element, or `None` when exhausted.
     pub const fn next_back(self: &mut RingIterMut<'a, T>) Option<&'a mut T>
         ensures |r| old(self.rem) == 0 ==> r.is_none() && self.rem == 0
         ensures |r| old(self.rem) > 0 ==> r.is_some() && self.rem == old(self.rem) - 1
@@ -1535,6 +1531,7 @@ extend<'a, T> DequeDrain<'a, T> {
 }
 
 extend<T> DequeDrain<T> as Iterator<T> {
+    /// Moves and returns the next element from the front, or `None` when exhausted.
     pub const fn next(self: &mut DequeDrain<T>) Option<T>
         ensures |r| old(self.rem) == 0 ==> r.is_none() && self.rem == 0
         ensures |r| old(self.rem) > 0 ==> r.is_some() && self.rem == old(self.rem) - 1
@@ -1548,6 +1545,7 @@ extend<T> DequeDrain<T> as Iterator<T> {
         return Some(v);
     }
 
+    /// Returns the exact remaining element count as `(rem, Some(rem))`.
     pub const fn size_hint(self: &DequeDrain<T>) (usize, Option<usize>)
         ensures |r| r.0 == self.rem && r.1 == Option::<usize>::Some(self.rem)
     {
@@ -1556,6 +1554,7 @@ extend<T> DequeDrain<T> as Iterator<T> {
 }
 
 extend<T> DequeDrain<T> as DoubleEndedIterator<T> {
+    /// Moves and returns the last unyielded element from the back, or `None` when exhausted.
     pub const fn next_back(self: &mut DequeDrain<T>) Option<T>
         ensures |r| old(self.rem) == 0 ==> r.is_none() && self.rem == 0
         ensures |r| old(self.rem) > 0 ==> r.is_some() && self.rem == old(self.rem) - 1
@@ -1569,6 +1568,7 @@ extend<T> DequeDrain<T> as DoubleEndedIterator<T> {
 }
 
 extend<T> DequeDrain<T> as Free {
+    /// Frees all remaining unyielded elements in the drained range.
     pub fn free(self: &mut DequeDrain<T>)
         ensures self.rem == 0
     {
@@ -1582,9 +1582,8 @@ extend<T> DequeDrain<T> as Free {
     }
 }
 
-// Deep-free the elements, then return the block to `A`. Sound because the accessors borrow and the removers
-// move the element out, so the block is the only owner of each live element.
 extend<T, A: Allocator> Deque<T, A> as Free {
+    /// Frees all elements and deallocates the backing buffer.
     pub fn free(self: &mut Deque<T, A>) {
         self.clear();
         if sizeof(T) != 0 && self.cap > 0 {
@@ -1596,14 +1595,14 @@ extend<T, A: Allocator> Deque<T, A> as Free {
 }
 
 extend<T, A: Allocator + Default> Deque<T, A> as Default {
+    /// Creates an empty deque on the default allocator.
     pub const fn default() Deque<T, A> {
         return Deque::<T, A>::new();
     }
 }
 
-// The slice borrows, so each element is cloned in. Panics when the slice holds more elements than the
-// largest capacity.
 extend<T: Clone, A: Allocator + Default> Deque<T, A> as From<[]T> {
+    /// Creates a deque by cloning all elements of `value` in order.
     pub fn from(value: []T) Deque<T, A> {
         let mut out = Deque::<T, A>::with_capacity(value.len);
         for i in 0..value.len {
@@ -1614,7 +1613,7 @@ extend<T: Clone, A: Allocator + Default> Deque<T, A> as From<[]T> {
 }
 
 extend<T: Clone, A: Allocator> Deque<T, A> as Clone {
-    /// A deep copy on a copy of the allocator handle: the elements are cloned in order into one run.
+    /// Deep-clones all elements in order into a new deque using the same allocator handle.
     pub fn clone(self: &Deque<T, A>) Deque<T, A> {
         let n = self.len();
         let mut out = Deque::<T, A>::with_capacity_in(self.alloc, n);
@@ -1635,13 +1634,12 @@ extend<T: Clone, A: Allocator> Deque<T, A> as Clone {
 }
 
 extend<T: Eq, A: Allocator> Deque<T, A> as Eq {
-    /// The same length, and equivalent elements in order.
     spec fn equiv(self: &Deque<T, A>, other: &Deque<T, A>) bool {
         return seq_equiv(self.view(), other.view());
     }
 
+    /// Returns `true` when both deques have the same length and equal elements in logical order.
     pub fn eq(self: &Deque<T, A>, other: &Deque<T, A>) bool {
-        // The views' lengths are the lengths.
         if self.cap != 0 {
             ring_len(block(self.ptr), self.head, self.cap - 1, self.len);
         }
@@ -1664,7 +1662,6 @@ extend<T: Eq, A: Allocator> Deque<T, A> as Eq {
                 )
             }
         {
-            // The slots, with no call: the elements are read in one memory state.
             let x = self.head + i & self.cap - 1;
             let y = other.head + i & other.cap - 1;
             mask_lt(self.head + i, self.cap);
@@ -1709,7 +1706,7 @@ extend<T: Hash, A: Allocator> Deque<T, A> as Hash {
         chunks_of_equiv(chunk_u64(a.len as u64), a.view(), b.view(), a.view().len());
     }
 
-    /// The length, then every element through its own `hash_into`, front to back.
+    /// Hashes the length followed by each element in front-to-back order.
     pub fn hash_into<H: Hasher>(self: &Deque<T, A>, h: &mut H) {
         if self.cap != 0 {
             ring_len(block(self.ptr), self.head, self.cap - 1, self.len);
@@ -1735,17 +1732,14 @@ extend<T: Hash, A: Allocator> Deque<T, A> as Hash {
 }
 
 extend<T: Format, A: Allocator> Deque<T, A> as Format {
-    /// `[front, .., back]` with each element through its own `fmt`.
+    /// Formats elements in front-to-back order as `[front, ..., back]`.
     pub fn fmt(self: &Deque<T, A>) String {
         return ring_fmt(self.iter());
     }
 }
 
-// `d[i]` borrows the element at logical index `i` and panics when `i >= len`. `d[lo..hi]` is the range as two
-// contiguous parts, in order (the second is empty when the range does not wrap); it panics when the range
-// does not lie in `0..len`.
 extend<T, A: Allocator> Deque<T, A> as Len {
-    /// Number of elements.
+    /// Returns the number of elements in the deque.
     pub const fn len(self: &Deque<T, A>) usize
         ensures |r| r == self.len && r as int == self.view().len()
     {
@@ -1759,10 +1753,16 @@ extend<T, A: Allocator> Deque<T, A> as Len {
 }
 
 extend<T, A: Allocator> Deque<T, A> as Index<T, RingSlices<T>> {
+    /// Returns a reference to the element at logical index `i`.
+    ///
+    /// Panics: if `i >= len`.
     pub const fn index(self: &Deque<T, A>, i: usize) &T {
         return self.at(i);
     }
 
+    /// Returns logical range `r` as two contiguous slices.
+    ///
+    /// Panics: if `r` is out of bounds or inverted.
     pub fn index_range(self: &Deque<T, A>, r: Range<usize>) RingSlices<T> {
         let hi = range_end(&r, self.len);
         let (a, b) = ring_parts(self.ptr, self.cap, self.head, r.start, hi);
@@ -1771,6 +1771,9 @@ extend<T, A: Allocator> Deque<T, A> as Index<T, RingSlices<T>> {
 }
 
 extend<T, A: Allocator> Deque<T, A> as IndexMut<T, RingSlicesMut<T>> {
+    /// Returns a mutable reference to the element at logical index `i`.
+    ///
+    /// Panics: if `i >= len`.
     pub const fn index_mut(self: &mut Deque<T, A>, i: usize) &mut T {
         if i >= self.len {
             panic("Deque::at: index out of bounds");
@@ -1778,6 +1781,9 @@ extend<T, A: Allocator> Deque<T, A> as IndexMut<T, RingSlicesMut<T>> {
         return &mut unsafe self.ptr[self.slot(i)];
     }
 
+    /// Returns logical range `r` as two contiguous mutable slices.
+    ///
+    /// Panics: if `r` is out of bounds or inverted.
     pub fn index_range_mut(self: &mut Deque<T, A>, r: Range<usize>) RingSlicesMut<T> {
         let hi = range_end(&r, self.len);
         let (a, b) = ring_parts_mut(self.ptr, self.cap, self.head, r.start, hi);
@@ -1785,22 +1791,24 @@ extend<T, A: Allocator> Deque<T, A> as IndexMut<T, RingSlicesMut<T>> {
     }
 }
 
-// Deep-free the live elements. Conditional, as StaticVector's: there is no block to release, so a ring of
-// plain values stays a plain value.
 extend<T: Free, const N: usize> RingBuffer<T, N> as Free {
+    /// Frees all live elements in the ring buffer.
     pub fn free(self: &mut RingBuffer<T, N>) {
         self.clear();
     }
 }
 
 extend<T, const N: usize> RingBuffer<T, N> as Default {
+    /// Creates an empty ring buffer.
     pub const fn default() RingBuffer<T, N> {
         return RingBuffer::<T, N>::new();
     }
 }
 
-// The slice borrows, so each element is cloned in. Panics when the slice holds more than N elements.
 extend<T: Clone, const N: usize> RingBuffer<T, N> as From<[]T> {
+    /// Creates a ring buffer by cloning all elements of `value` in order.
+    ///
+    /// Panics: if `value.len > N`.
     pub fn from(value: []T) RingBuffer<T, N> {
         if value.len > N {
             panic("RingBuffer::from: more than N elements");
@@ -1816,9 +1824,8 @@ extend<T: Clone, const N: usize> RingBuffer<T, N> as From<[]T> {
 }
 
 extend<T: Clone, const N: usize> RingBuffer<T, N> as Clone {
-    /// A deep copy: each element's clone in its slot.
+    /// Deep-clones all live elements into a new ring buffer.
     pub fn clone(self: &RingBuffer<T, N>) RingBuffer<T, N> {
-        // The slots of the elements are written below, each with a clone of the element in the same slot.
         let mut out = Uninit::<RingBuffer<T, N>> { none: 0 };
         let p = (&mut unsafe out.value.data[0]) as *mut T;
         pow2_mask(N);
@@ -1838,18 +1845,17 @@ extend<T: Clone, const N: usize> RingBuffer<T, N> as Clone {
 }
 
 extend<T: Eq, const N: usize> RingBuffer<T, N> as Eq {
-    /// The same length, and equivalent elements in order.
     spec fn equiv(self: &RingBuffer<T, N>, other: &RingBuffer<T, N>) bool {
         return self.len == other.len && forall k in 0..self.len {
             T::equiv(&self.data[self.head + k & N - 1], &other.data[other.head + k & N - 1])
         };
     }
 
+    /// Returns `true` when both ring buffers have the same length and equal elements in logical order.
     pub fn eq(self: &RingBuffer<T, N>, other: &RingBuffer<T, N>) bool {
         if self.len != other.len {
             return false;
         }
-        // Slot by slot, with no call: the elements are read in one memory state.
         let mut i: usize = 0;
         while i < self.len
             invariant i <= self.len && self.len == other.len
@@ -1905,7 +1911,6 @@ extend<T: Eq, const N: usize> RingBuffer<T, N> as Eq {
     }
 }
 
-// The chunks of `r`'s length, then of its first `n` elements: what a `RingBuffer` writes.
 spec fn rb_chunks<T: Hash, const N: usize>(r: &RingBuffer<T, N>, n: usize) Seq<Seq<u8>>
     requires n <= r.len
     decreases n
@@ -1917,7 +1922,6 @@ spec fn rb_chunks<T: Hash, const N: usize>(r: &RingBuffer<T, N>, n: usize) Seq<S
     };
 }
 
-// Equivalent ring buffers write equal chunks below `n`.
 lemma rb_chunks_equiv<T: Hash, const N: usize>(a: &RingBuffer<T, N>, b: &RingBuffer<T, N>, n: usize)
     requires n <= a.len && a.len == b.len
     requires forall k in 0..a.len { T::equiv(&a.data[a.head + k & N - 1], &b.data[b.head + k & N - 1]) }
@@ -1939,7 +1943,7 @@ extend<T: Hash, const N: usize> RingBuffer<T, N> as Hash {
         rb_chunks_equiv(a, b, a.len);
     }
 
-    /// The length, then every element through its own `hash_into`, front to back.
+    /// Hashes the length followed by each element in front-to-back order.
     pub fn hash_into<H: Hasher>(self: &RingBuffer<T, N>, h: &mut H) {
         ghost let h0 = &old(*h);
         after_one(h0, le_u64(self.len as u64));
@@ -1955,21 +1959,23 @@ extend<T: Hash, const N: usize> RingBuffer<T, N> as Hash {
 }
 
 extend<T: Format, const N: usize> RingBuffer<T, N> as Format {
-    /// `[front, .., back]` with each element through its own `fmt`.
+    /// Formats elements in front-to-back order as `[front, ..., back]`.
     pub fn fmt(self: &RingBuffer<T, N>) String {
         return ring_fmt(self.iter());
     }
 }
 
-// `r[i]` and `r[lo..hi]` as for Deque.
 extend<T, const N: usize> RingBuffer<T, N> as Len {
-    /// Number of elements.
+    /// Returns the number of live elements in the ring buffer.
     pub const fn len(self: &RingBuffer<T, N>) usize {
         return self.len;
     }
 }
 
 extend<T, const N: usize> RingBuffer<T, N> as Index<T, RingSlices<T>> {
+    /// Returns a reference to the element at logical index `i`.
+    ///
+    /// Panics: if `i >= len`.
     pub const fn index(self: &RingBuffer<T, N>, i: usize) &T {
         if i >= self.len {
             panic("RingBuffer[i]: index out of bounds");
@@ -1977,6 +1983,9 @@ extend<T, const N: usize> RingBuffer<T, N> as Index<T, RingSlices<T>> {
         return &unsafe self.ptr()[self.head + i & N - 1];
     }
 
+    /// Returns logical range `r` as two contiguous slices.
+    ///
+    /// Panics: if `r` is out of bounds or inverted.
     pub fn index_range(self: &RingBuffer<T, N>, r: Range<usize>) RingSlices<T> {
         let hi = range_end(&r, self.len);
         let (a, b) = ring_parts(self.ptr(), N, self.head, r.start, hi);
@@ -1985,6 +1994,9 @@ extend<T, const N: usize> RingBuffer<T, N> as Index<T, RingSlices<T>> {
 }
 
 extend<T, const N: usize> RingBuffer<T, N> as IndexMut<T, RingSlicesMut<T>> {
+    /// Returns a mutable reference to the element at logical index `i`.
+    ///
+    /// Panics: if `i >= len`.
     pub const fn index_mut(self: &mut RingBuffer<T, N>, i: usize) &mut T {
         if i >= self.len {
             panic("RingBuffer[i]: index out of bounds");
@@ -1993,6 +2005,9 @@ extend<T, const N: usize> RingBuffer<T, N> as IndexMut<T, RingSlicesMut<T>> {
         return &mut unsafe p[self.head + i & N - 1];
     }
 
+    /// Returns logical range `r` as two contiguous mutable slices.
+    ///
+    /// Panics: if `r` is out of bounds or inverted.
     pub fn index_range_mut(self: &mut RingBuffer<T, N>, r: Range<usize>) RingSlicesMut<T> {
         let hi = range_end(&r, self.len);
         let (a, b) = ring_parts_mut(self.ptr_mut(), N, self.head, r.start, hi);

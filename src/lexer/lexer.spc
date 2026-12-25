@@ -1,28 +1,23 @@
-// Byte-driven scanner: a NUL-padded source String in (see SOURCE_PAD), a Vector<Token> out. Tokens
-// carry only (kind, start, len) spans indexing the source; no text is copied. Every error is
-// recovered from, so the scan always completes; keep_trivia additionally emits comment tokens for
-// the formatter path (the parser never sees trivia).
+// Byte-driven scanner: consumes a NUL-padded source `String` (see `SOURCE_PAD`) and produces a
+// `Vector<Token>` whose spans index the source buffer without copying text.
+// Every lexical error recovers so scanning always completes; `keep_trivia` emits comment tokens
+// for the formatter path only (the parser never sees trivia).
 import lexer::token as *;
 import lexer::token_type as *;
 import utils::errors as diag;
 import utils::diag_codes as dc;
 
-/// Sentinel for "none" in u32 positions and scalar values.
 pub(package) const UINT32_MAX: u32 = 0xFFFFFFFFu32;
-/// Sentinel for "none" in usize positions.
 pub(package) const USIZE_MAX: usize = 0xFFFFFFFFFFFFFFFFu64 as usize;
 
-/// Read-ahead sentinel padding a lexed source buffer MUST carry past its logical end (all NUL): the loader
-/// pads every module source (String::pad_nul) so the lexer's scan loops drop their per-byte bounds check
-/// and rely on the trailing NUL to terminate. Fixed lookahead reads at most 4 bytes past the end; an
-/// 8-byte word read starts at or before the first NUL past the end, so it ends at most 7 bytes past it.
+/// Trailing NUL sentinel bytes required past the logical end of a lexed source buffer.
+/// Scan loops drop per-byte bounds checks and terminate on NUL; fixed lookahead reads at most
+/// 4 bytes past end and 8-byte word loads end at most 7 bytes past the first trailing NUL.
 pub(package) const SOURCE_PAD: usize = 8;
 
-/// Per-byte character-class flags, indexed by byte value (see build_char_class). Held BY VALUE in each Lexer
-/// so there is no global mutable state (the compiler lexes many sources, possibly concurrently in-process).
 pub(package) const CC_ID_PART: u8 = 1;
 pub(package) const CC_WS: u8 = 2;
-pub(package) const CC_ID_START: u8 = 4; // an identifier's first byte, except `M` and `b` (literal prefixes)
+pub(package) const CC_ID_START: u8 = 4; // excludes `M` and `b` literal prefixes
 pub(package) type CharClass = Array<u8, 256>;
 
 const fn build_char_class() CharClass {
@@ -43,10 +38,8 @@ const fn build_char_class() CharClass {
     return c;
 }
 
-/// One in-flight matchertext literal whose template is paused at an interpolation hole. The
-/// delimiter chain is not copied: `dpos`/`d_len` index its openers in the source. `base` is where
-/// this literal's open matchers start in `mt_stack`; `hole_depth` counts matcher tokens open in
-/// the current hole so the closing delimiter sequence is only recognized at hole level.
+// In-flight matchertext literal paused at an interpolation hole; `dpos`/`d_len` slice source
+// openers, `base` slices `mt_stack`, and `hole_depth` tracks open matchers inside the hole.
 pub(package) struct MtFrame {
     pub(package) dpos: u32,
     pub(package) d_len: u8,
@@ -54,7 +47,6 @@ pub(package) struct MtFrame {
     pub(package) hole_depth: u32,
 }
 
-/// Scanner state over one padded source buffer; `tokens` and `errors` accumulate until taken.
 pub(package) struct Lexer<'a> {
     pub(package) bytes: str<'a>,
     pub(package) start: usize,
@@ -63,10 +55,10 @@ pub(package) struct Lexer<'a> {
     pub(package) tokens: Vector<Token>,
     pub(package) errors: diag::Errors,
     pub(package) class: CharClass,
-    pub(package) keep_trivia: bool, // emit comment tokens (the formatter); off for the parser path
-    pub(package) mt: Vector<MtFrame>, // matchertext literals paused at an interpolation hole, innermost last
-    pub(package) mt_stack: Vector<u8>, // open matchers of ALL paused templates (frames slice it via `base`)
-    pub(package) vectors: bool, // an identifier names a vector type or the vector module (`vector_name`)
+    pub(package) keep_trivia: bool,
+    pub(package) mt: Vector<MtFrame>,
+    pub(package) mt_stack: Vector<u8>,
+    pub(package) vectors: bool,
 }
 
 const fn is_id_start(b: u8) bool {
@@ -103,7 +95,6 @@ const fn hex_value(b: u8) i32 {
     return b - b'a' + 10;
 }
 
-// The eight bytes at `b[pos..pos + 8]` as one little-endian word.
 @always_inline
 const fn word_at(b: str, pos: usize) u64 {
     return u64::from_le_bytes(
@@ -111,10 +102,6 @@ const fn word_at(b: str, pos: usize) u64 {
     );
 }
 
-// Whether identifier `s` (4 to 6 bytes; `in_path`: after `::`) names a vector type or the
-// vector module: `Simd` or `Mask` before `<` or `::` (a type, not `TypeTag::Simd`), `simd` next to
-// `::` (`simd::load`, `import std::simd as v`; not a field), a lane alias (`f32x4`, `u8x16`) or a
-// mask alias (`mask16`).
 const fn vector_name(s: str, next0: u8, next1: u8, in_path: bool) bool {
     let n = s.len();
     if n == 4 {
@@ -142,7 +129,6 @@ const fn vector_name(s: str, next0: u8, next1: u8, in_path: bool) bool {
     return i > 1 && i + 1 < n && s[i] == b'x' && j == n;
 }
 
-// Whether a method/path identifier is a prelude sort/select routine that uses SIMD internally.
 const fn simd_prelude_call(s: str) bool {
     let n = s.len();
     if n == 4 {
@@ -166,7 +152,6 @@ const fn simd_prelude_call(s: str) bool {
     return false;
 }
 
-// The keywords of 2 to 8 bytes; `interface` and `static_assert` are the longer ones (`long_keyword`).
 pub(package) struct Keyword {
     pub(package) text: str<'static>,
     pub(package) kind: TokenType,
@@ -220,9 +205,7 @@ pub(package) const SHORT_KEYWORDS: [Keyword; KEYWORD_COUNT] = [
     Keyword { text: "va_start", kind: VaStart },
 ];
 
-// SHORT_KEYWORDS by a multiply-shift hash of the keyword's word (`word_of`) into 128 slots, so a
-// lookup costs one multiply and one compare. The multiplier is one with no collision on this set
-// (static_assert below); an empty slot holds word 0, which no identifier of 2 bytes or more has.
+// Multiply-shift perfect hash over `SHORT_KEYWORDS` (128 slots; empty slots hold word 0).
 const KW_MUL: u64 = 0x82D32DADCCA398C7u64;
 const KW_SLOTS: usize = 128;
 
@@ -231,12 +214,10 @@ struct KeywordTable {
     pub(package) kind: [TokenType; KW_SLOTS],
 }
 
-// The top 7 bits of the product (KW_SLOTS = 128).
 const fn kw_slot(w: u64) usize {
     return (w.wrapping_mul(KW_MUL) >> 57u64) as usize;
 }
 
-// The bytes of `s` (at most 8) as a little-endian word, zero above its length.
 const fn word_of(s: str) u64 {
     let mut w: u64 = 0;
     for i in 0..s.len() {
@@ -258,7 +239,6 @@ const fn build_keyword_table() KeywordTable {
 
 const KEYWORDS: KeywordTable = build_keyword_table();
 
-// The keyword of word `w` (an identifier of 2 to 8 bytes, see `word_of`), or Identifier.
 const fn short_keyword(w: u64) TokenType {
     let h = kw_slot(w);
     if KEYWORDS.word[h] == w {
@@ -279,7 +259,6 @@ const fn keywords_collision_free() bool {
 
 static_assert(keywords_collision_free(), "KW_MUL must map SHORT_KEYWORDS to distinct slots");
 
-// The keyword of `s` for length above 8, or Identifier.
 const fn long_keyword(s: str) TokenType {
     if s == "interface" {
         return Interface;
@@ -290,7 +269,6 @@ const fn long_keyword(s: str) TokenType {
     return Identifier;
 }
 
-/// True when `s` is a reserved word: the lexer never scans it as an identifier.
 pub(package) const fn is_keyword(s: str) bool {
     if s.len() <= 8 {
         return s.len() >= 2 && short_keyword(word_of(s)) != TokenType::Identifier;
@@ -314,7 +292,8 @@ const fn mt_closer(b: u8) u8 {
     return b'}';
 }
 
-// 1 = float suffix (f32/f64), 0 = integer suffix, -1 = not a numeric suffix.
+// Return 1 for float suffix (`f32`/`f64`), 0 for integer or library-width `[iu]<digits>` suffix
+// (width validated by typecheck), or -1 if not a numeric suffix.
 @always_inline
 const fn num_suffix_kind(s: str) i32 {
     let n = s.len();
@@ -324,9 +303,6 @@ const fn num_suffix_kind(s: str) i32 {
     if n == 2 && (s == "i8" || s == "u8") || n == 3 && (s == "i16" || s == "i32" || s == "i64" || s == "u16" || s == "u32" || s == "u64") || n == 5 && (s == "isize" || s == "usize") {
         return 0;
     }
-    // Any other `[iu]<digits>` names a LIBRARY width -- `5i128`, `0xFFu256`, `7u100` -- which the
-    // lexer cannot resolve: the typechecker knows the prelude's UInt<N>/Int<N> and validates the
-    // width and the value there. The lexer only accepts the shape.
     if n >= 2 && (s[0] == b'i' || s[0] == b'u') {
         let mut digits_only = true;
         for j in 1..n {
@@ -342,8 +318,7 @@ const fn num_suffix_kind(s: str) i32 {
 }
 
 extend Lexer {
-    /// Pads `source` with trailing NULs IN PLACE (the sentinel the scan loops rely on; see
-    /// SOURCE_PAD) and borrows it for the Lexer's lifetime.
+    /// Pad `source` in place with `SOURCE_PAD` trailing NUL bytes and borrow it for scanning.
     pub(package) fn new<'a>(source: &'a mut String, file: str<'a>) Lexer<'a> {
         source.pad_nul(SOURCE_PAD);
         return Lexer {
@@ -361,7 +336,6 @@ extend Lexer {
         };
     }
 
-    // The source byte at `i`, or NUL past the logical end.
     @always_inline
     const fn at(self: &Self, i: usize) u8 {
         return if i < self.bytes.len() {
@@ -424,8 +398,7 @@ extend Lexer {
         self.errors.emit(dc::LEXICAL_ERROR, at as u32, len as u32, String::from_str(message));
     }
 
-    // Decodes one UTF-8 scalar starting at `current` (first byte `b`). Any malformed sequence sets
-    // *size to 0 and returns 0 UNDIAGNOSED; the caller owns the error report.
+    // Decode one UTF-8 scalar at `current`; sets `*size = 0` and returns 0 undiagnosed on error.
     @cold
     const fn decode_at_b(self: &Self, b: u8, current: usize, size: &mut usize) u32 {
         let mut minimum: u32 = 0x10000;
@@ -470,13 +443,12 @@ extend Lexer {
         let n = b.len();
         let mut i = self.current;
         while i + 8 <= n {
-            // Bit 7 of each byte of `id` marks [0-9A-Za-z_], eight bytes at a time. Only a byte at or
-            // above 0x80, never marked, carries into the next byte: one past the first stop byte.
+            // Bit 7 of each byte in `id` marks [0-9A-Za-z_]; bytes >= 0x80 stop the run.
             let w = word_at(b, i);
-            let l = w | 0x2020202020202020u64; // ASCII letters to lower case
+            let l = w | 0x2020202020202020u64;
             let alpha = l.wrapping_add(0x1F1F1F1F1F1F1F1Fu64) & ~l.wrapping_add(0x0505050505050505u64);
             let digit = w.wrapping_add(0x5050505050505050u64) & ~w.wrapping_add(0x4646464646464646u64);
-            let us = w ^ 0x5F5F5F5F5F5F5F5Fu64; // zero at '_'
+            let us = w ^ 0x5F5F5F5F5F5F5F5Fu64;
             let under = ~(us | (us | 0x8080808080808080u64) - 0x0101010101010101u64);
             let id = (alpha | digit | under) & 0x8080808080808080u64;
             if id != 0x8080808080808080u64 {
@@ -522,10 +494,7 @@ extend Lexer {
             }
         }
 
-        // Contextual for-modifiers: `inline`/`parallel` fuse to a modifier token ONLY when the next word
-        // is `for` since they cannot be plain keywords (std::parallel is a module path). The peek crosses
-        // whitespace but not comments; the token itself spans only the modifier word, so the `for` that
-        // follows lexes normally and the grammar stays LL(1).
+        // Fuse `inline`/`parallel` only before `for` so `std::parallel` stays an identifier.
         if kind == TokenType::Identifier && (identifier_len == 6 || identifier_len == 8) {
             let inl = ident == "inline";
             if inl || ident == "parallel" {
@@ -546,9 +515,7 @@ extend Lexer {
         self.add_token(kind);
     }
 
-    // The index past the UTF-8 sequence at `i`, or `i + 1` after a diagnostic when it is malformed.
-    // It returns the index instead of advancing a `&mut` one: the address would keep the caller's
-    // scan index in memory.
+    // Returns the advanced index by value so the caller's scan cursor stays in a register.
     @cold
     fn skip_utf8(self: &mut Self, i: usize) usize {
         let mut size: usize = 0;
@@ -573,7 +540,6 @@ extend Lexer {
         let n = bytes.len();
         let mut i = self.current;
         loop {
-            // Eight bytes at a time while none is '\n', '\r', NUL or at or above 0x80.
             if i + 8 <= n {
                 let w = word_at(bytes, i);
                 let lf = w ^ 0x0A0A0A0A0A0A0A0Au64;
@@ -635,8 +601,7 @@ extend Lexer {
         self.error_at(self.start, 2, "unterminated block comment");
     }
 
-    // Scans one escape sequence (the '\' already consumed) and returns its scalar value. UINT32_MAX =
-    // malformed, ALREADY diagnosed here; callers must not double-report, only mark the literal bad.
+    // Scan one escape after `\`. Returns `UINT32_MAX` on error after diagnosing it once.
     fn escape(self: &mut Self, byte_character: bool) u32 {
         if self.is_eof() {
             self.error_at(self.current, 0, "unterminated escape sequence");
@@ -738,7 +703,6 @@ extend Lexer {
             } else if b == b'\n' || b == b'\r' {
                 self.current = i - 1;
                 self.error("unterminated string literal");
-                // Resync past the next '"' (or EOF) so the rest of the line cannot cascade errors.
                 while self.current < self.bytes.len() {
                     let recovery = self.at(self.current);
                     self.current += 1;
@@ -760,8 +724,7 @@ extend Lexer {
         }
     }
 
-    // After a '\'': true when an identifier run follows WITHOUT a closing '\'', so a label/lifetime
-    // token, not a character literal ('a vs 'a'). The parser's lifetime grammar relies on this split.
+    // Distinguish `'a` lifetime/label from `'a'` char literal for LL(1) lifetime parsing.
     const fn label_ahead(self: &Self) bool {
         let mut i = self.current;
         let mut b: u8 = 0;
@@ -779,8 +742,8 @@ extend Lexer {
 
     fn character(self: &mut Self, byte_character: bool) {
         let mut count: usize = 0;
-        let mut malformed = false; // an inner error was already diagnosed; suppresses the count check at the close
-        let mut invalid_byte = false; // b'..' held a multi-byte scalar; diagnosed only at the closing quote
+        let mut malformed = false;
+        let mut invalid_byte = false;
         while !self.is_eof() {
             let b = self.at(self.current);
             self.current += 1;
@@ -835,10 +798,8 @@ extend Lexer {
         self.error("unterminated character literal");
     }
 
-    // `M` (already consumed) starts a matchertext literal only when a VALID delimiter chain
-    // (strictly nested pairs, possibly empty) followed by a `"` is ahead. Anything else leaves `M` an
-    // ordinary identifier, so existing code like a call `M("x")` or a struct literal `M{}` is
-    // untouched: those never abut a quote through a well-nested chain.
+    // `M` starts matchertext only before a well-nested delimiter chain followed by `"`,
+    // leaving `M("x")` and `M{}` as ordinary identifiers.
     const fn matchertext_ahead(self: &Self) bool {
         let mut i = self.current;
         let mut dn: usize = 0;
@@ -857,8 +818,6 @@ extend Lexer {
         return i < self.bytes.len() && self.at(i) == b'"';
     }
 
-    // Does src[at..at+dn] spell the hole delimiter sequence? Openers as written for the open side;
-    // their closers in reverse for the close side.
     const fn mt_seq_at(self: &Self, at: usize, dpos: usize, dn: usize, close: bool) bool {
         let mut k: usize = 0;
         while k < dn {
@@ -884,10 +843,6 @@ extend Lexer {
         return true;
     }
 
-    // Scans a matchertext template from `current` until the literal ends (closer of the outermost
-    // matcher, then `"`) or an interpolation hole opens (the frame's delimiter sequence). `first` is
-    // true from the literal head: it selects MatchertextLiteral/Begin over End/Mid. On a hole the
-    // frame stays on `self.mt` and the main loop lexes the hole as ordinary tokens.
     fn mt_scan_template(self: &mut Self, first: bool) {
         let fi = self.mt.len() - 1;
         let dpos = self.mt[fi].dpos as usize;
@@ -958,17 +913,13 @@ extend Lexer {
         let _ = self.mt.pop();
     }
 
-    // `M` consumed and matchertext_ahead true: a valid delimiter chain and its `"` are ahead. Require
-    // a chain of at most 255 openers (the frame's d_len is a u8) and an opening matcher right after the
-    // `"`, then scan the template. Malformed heads resync as an ordinary string literal so one bad
-    // literal yields one diagnostic.
     fn matchertext(self: &mut Self) {
         let dpos = self.current;
         let mut dn: usize = 0;
         while is_mt_open(self.at(dpos + dn)) {
             dn = dn + 1;
         }
-        let mut i = dpos + 2 * dn; // the `"` after the chain
+        let mut i = dpos + 2 * dn;
         if dn > 255 {
             self.error_at(
                 self.start,
@@ -993,15 +944,11 @@ extend Lexer {
         self.mt_scan_template(true);
     }
 
-    // Matcher-token hooks for interpolation holes: while the innermost frame is paused in a hole,
-    // open matchers deepen it and a close matcher at hole level must spell the closing delimiter
-    // sequence, which resumes the paused template.
     const fn mt_hole_open(self: &mut Self) {
         let fi = self.mt.len() - 1;
         self.mt[fi].hole_depth = self.mt[fi].hole_depth + 1;
     }
 
-    // True when the closer resumed the template (the segment token has been added).
     fn mt_hole_close(self: &mut Self) bool {
         let fi = self.mt.len() - 1;
         if self.mt[fi].hole_depth > 0 {
@@ -1017,8 +964,6 @@ extend Lexer {
         return false;
     }
 
-    // Scans a decimal digit run allowing '_' only BETWEEN digits; the first bad separator position latches into
-    // *error_at (USIZE_MAX = none yet) while scanning continues, so the run is consumed whole.
     const fn digits(self: &mut Self, component_start: usize, error_at: &mut usize) {
         let mut i = self.current;
         while i < self.bytes.len() {
@@ -1039,7 +984,6 @@ extend Lexer {
         self.current = i;
     }
 
-    // True when the bytes at `k` are a hex-digit run followed by a 'p' exponent with at least one digit.
     const fn hex_frac_at(self: &Self, k: usize) bool {
         let mut i = k;
         while is_hex(self.at(i)) {
@@ -1056,13 +1000,9 @@ extend Lexer {
     }
 
     fn number(self: &mut Self) {
-        // First error wins: error_at/error latch once (USIZE_MAX = none), but scanning continues so the
-        // whole literal is consumed and exactly one diagnostic covers it.
         let mut error_at = USIZE_MAX;
         let mut error: str = "";
         let mut is_float = false;
-        // Radix-prefixed scan (0x/0o/0b): the full id-part run is consumed so bad digits and suffixes
-        // stay inside one token.
         if self.at(self.start) == b'0' {
             let mut radix: u32 = 10;
             let mut digit: fn(u8) bool = is_dec;
@@ -1126,9 +1066,6 @@ extend Lexer {
                     error_at = component_start;
                     error = "radix prefix must be followed by at least one digit";
                 }
-                // A '.' starts a fraction only when a decimal digit follows it, or, in hex, a digit run with a
-                // 'p' exponent (`0x1.ap3`). Any other '.' ends the literal: `0x0..4` is a range and
-                // `0xFF.count_ones()` a method call. A hex fraction without an exponent is diagnosed below.
                 let dot = !suffixed && self.peek_byte() == b'.';
                 let fraction = dot && (is_dec(self.peek_next()) || radix == 16 && self.hex_frac_at(self.current + 1));
                 let mut hex_float = false;
@@ -1166,8 +1103,6 @@ extend Lexer {
                     error_at = self.current;
                     error = "a hexadecimal float requires a binary exponent ('p'), e.g. 0x1.8p3";
                 }
-                // A fraction after any other radix literal is an error, but the whole float-shaped run is
-                // still consumed so it remains a single bad token.
                 if !hex_float && fraction {
                     if error_at == USIZE_MAX {
                         error_at = self.current;
@@ -1203,8 +1138,6 @@ extend Lexer {
         if error_at != USIZE_MAX {
             error = "invalid numeric separator";
         }
-        // Decimal fraction: a digit must follow the '.', else '1..2' is a range and 'x.0.len' is a
-        // tuple-index member access (`0.len`), never a fraction.
         if self.peek_byte() == b'.' && is_dec(self.peek_next()) {
             is_float = true;
             self.current += 1;
@@ -1229,7 +1162,6 @@ extend Lexer {
                 error = "invalid numeric separator";
             }
         }
-        // Suffix: the whole id-part tail is consumed; f32/f64 flips the literal to float.
         if is_id_part_byte(self.peek_byte()) {
             let sfx_start = self.current;
             while is_id_part_byte(self.peek_byte()) {
@@ -1261,7 +1193,6 @@ extend Lexer {
         }
     }
 
-    // An opening bracket; inside a matchertext literal it may open an interpolation hole.
     @always_inline
     fn open_bracket(self: &mut Self, kind: TokenType) {
         if self.mt.len() != 0 {
@@ -1270,7 +1201,6 @@ extend Lexer {
         self.add_token(kind);
     }
 
-    // A closing bracket, unless it closes a matchertext interpolation hole.
     @always_inline
     fn close_bracket(self: &mut Self, kind: TokenType) {
         if self.mt.len() == 0 || !self.mt_hole_close() {
@@ -1284,8 +1214,6 @@ extend Lexer {
         if c < 0x80u8 {
             self.current += 1;
         }
-        // Identifiers, the most frequent tokens, skip the dispatch below; only those starting with
-        // `M` or `b` reach their arms there.
         if (self.class[c as usize] & CC_ID_START) != 0u8 {
             self.identifier();
             return;
@@ -1384,8 +1312,7 @@ extend Lexer {
                 return;
             },
             '>' => {
-                // Always a single '>': the parser reassembles '>>', '>=', '>>=' itself so that nested
-                // generics ('Vec<Vec<T>>') can close.
+                // Emit single `>` so nested generics (`Vec<Vec<T>>`) close; parser glues `>>`/`>=`/`>>=`.
                 self.add_token(TokenType::GreaterThan);
                 return;
             },
@@ -1417,7 +1344,6 @@ extend Lexer {
                 if self.match_byte(b'/') {
                     self.line_comment();
                     if self.keep_trivia {
-                        // `///...` is a doc comment; `//...` a plain one. The 3rd byte decides.
                         let doc = self.current - self.start > 2 && self.at(self.start + 2) == b'/';
                         if doc {
                             self.add_token(TokenType::DocLineComment);
@@ -1544,12 +1470,10 @@ extend Lexer {
         }
     }
 
-    /// Scans the whole source into `tokens`, ending with an Eof token spanning (len, 0). Recovers
-    /// from every error (diagnostics accumulate in `errors`; the stream is always complete). A
-    /// UTF-8 BOM is consumed only at byte 0; anywhere else it is diagnosed.
+    /// Scan the entire source into `tokens`, terminating with `Eof` at `(len, 0)`.
+    /// Consumes a UTF-8 BOM only at byte 0 and recovers from every error.
     pub(package) fn scan_tokens(self: &mut Self) {
         if self.bytes.len() > 0xFFFFFFFF {
-            // Token and diagnostic offsets are u32.
             self.errors.emit(
                 dc::SOURCE_FILE_MUST_SMALLER_THAN_4,
                 0,
@@ -1582,7 +1506,7 @@ extend Lexer {
         self.errors.finalize(self.bytes, self.file);
     }
 
-    /// Scans tokens through byte offset `stop` (inclusive) without finalizing diagnostics.
+    /// Scan tokens through byte offset `stop` (inclusive) without finalizing diagnostics.
     pub(package) fn scan_until(self: &mut Self, stop: usize) {
         if self.bytes.len() > 0xFFFFFFFF {
             return;
@@ -1601,16 +1525,14 @@ extend Lexer {
         }
     }
 
-    /// Moves the token vector out; the lexer is left holding an empty one.
+    /// Move `tokens` out, leaving the lexer with an empty vector.
     pub(package) fn take_tokens(self: &mut Self) Vector<Token> {
         return replace(&mut self.tokens, Vector::<Token>::new());
     }
 
-    /// True once any scan error is recorded.
     pub(package) const fn has_errors(self: &Self) bool {
         return self.errors.has_errors();
     }
-    /// Print the accumulated diagnostics to stderr.
     pub(package) fn log_errors(self: &Self) {
         self.errors.log();
     }

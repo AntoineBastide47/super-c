@@ -1,24 +1,7 @@
-// `super-c bindgen <header.h>`: turn a C library's header into a Super-C `extern "C"` module.
-//
-// The C is read through bindgen's own preprocessor (`bindgen::cpp`) under the C environment of the target
-// (`bindgen::ctarget`: clang's predefined macros, `__has_*` answers, system directories and built-in
-// headers), never through a C compiler. It resolves every `#include`, `#if` and macro, so what reaches the
-// parser here is a flat list of declarations with no preprocessor left in it. Its macro dump supplies the
-// target's integer widths, so `long` maps by what the target says it is rather than by assumption.
-//
-// The preprocessor also says where each declaration CAME FROM (`# <line> "<file>"` markers), which is what
-// separates the requested header's own declarations from the thousands its includes drag in. Everything is
-// parsed (a typedef from <stddef.h> is needed to resolve one in the target) but only declarations whose
-// origin is the requested header are emitted.
-//
-// Scope: functions, the typedefs needed to spell their signatures, enums (tagged ones as `enum`, anonymous
-// enumerators and object-like macros as constants; an integer one inside the extern block, where the C
-// compile checks its value), structs/unions with every member, from which Super-C computes the layout
-// (the emitted C checks it against the header on every target; bitfields, anonymous members and a member
-// of an opaque type by value fall back to opaque), `extern` globals (const-qualified as `const`, writable
-// as `static mut`), and opaque `pub type` for everything else a declaration names. Function-LIKE macros cannot appear at all: the
-// preprocessor has already expanded them away by the time anything here runs.
-
+// C header binding generator (`super-c bindgen`) and `extern "C"` header-fact extractor.
+// Preprocesses C headers via `bindgen::cpp` under `bindgen::ctarget` (never invokes a C compiler),
+// parses all included declarations to resolve typedefs, and emits bindings only for declarations
+// originating in the requested header (tracked via `# <line> "<file>"` markers).
 import stdio;
 import std::parallel::atomics as atm;
 import std::parallel::runtime as prt;
@@ -36,32 +19,23 @@ const TK_NUM: i32 = 2;
 const TK_PUNCT: i32 = 3;
 const TK_STR: i32 = 4;
 
-// A token cursor over preprocessed C. Line markers are consumed by the scanner itself and published as
-// `file`, so the parser never sees a directive and always knows the declaration's origin.
 struct Lexer<'a> {
     pub(package) src: str<'a>,
     pub(package) pos: usize,
     pub(package) kind: i32,
     pub(package) start: usize,
     pub(package) end: usize,
-    pub(package) file: String, // the `# <line> "<file>"` most recently passed
-    /// The vector attribute the declaration being read carries: its bytes (`vector_size`), minus its
-    /// lanes (`neon_vector_type`, `ext_vector_type`), 0 for none.
+    pub(package) file: String,
     pub(package) vec: i64,
-    pub(package) lay_attr: bool, // a `packed` or `aligned` attribute passed since the record body being read began
-    /// The `packed` and `aligned(N)` attributes passed since `parse_specs` reset them, and whether one of
-    /// another form (`aligned` without a value) passed: a record's own attributes (`apply_attrs`).
+    pub(package) lay_attr: bool,
     pub(package) a_packed: bool,
     pub(package) a_align: u32,
     pub(package) a_unknown: bool,
-    /// The packing of the records after the `#pragma pack` lines passed (`pragma_pack`): the value as written
-    /// (empty: none), the values `push` saved, and whether a line of another form passed (no record's
-    /// layout then follows from its members alone).
     pub(package) pack: String,
     pub(package) pack_stack: Vector<String>,
     pub(package) pack_unknown: bool,
-    pub(package) rec_depth: u32, // the record bodies being read
-    pub(package) anon_n: u32, // the nameless records defined in a member so far (`parse_specs`)
+    pub(package) rec_depth: u32,
+    pub(package) anon_n: u32,
 }
 
 const fn is_id_start(c: u8) bool {
@@ -108,8 +82,6 @@ extend<'a> Lexer<'a> {
         return self.kind == TK_PUNCT && self.end == self.start + 1 && self.src.byte_at(self.start) == c;
     }
 
-    // A `# <line> "<file>" ...` marker: the quoted name becomes `file`. Anything else on a `#` line (a
-    // `#pragma` the preprocessor kept) is skipped whole.
     fn line_marker(self: &mut Lexer<'a>) {
         let n = self.src.len();
         let mut i = self.pos + 1;
@@ -143,9 +115,6 @@ extend<'a> Lexer<'a> {
         }
     }
 
-    // A `#pragma pack` line: `pack(N)`, `pack()`, `pack(push[, N])` and `pack(pop[, N])` set the packing of
-    // the records after it, as GCC and clang do (N may be a macro: `parse_record_body` evaluates it); a
-    // line of another form makes `pack_unknown`.
     fn pragma_pack(self: &mut Lexer<'a>, line: str) {
         let o = line.find_byte(b'(');
         let e = line.find_byte(b')');
@@ -166,7 +135,6 @@ extend<'a> Lexer<'a> {
             let w = args.slice(a, i).trim();
             a = i + 1;
             if w == "push" {
-                // A nesting deeper than any header's is not modelled.
                 if self.pack_stack.len() >= 64 {
                     self.pack_unknown = true;
                     return;
@@ -188,7 +156,6 @@ extend<'a> Lexer<'a> {
                 let c = self.src.byte_at(self.pos);
                 if c == b'\n' {
                     self.pos = self.pos + 1;
-                    // A `#` in the first column is a line marker; `-E` leaves nothing else at file scope.
                     while self.pos < n && self.src.byte_at(self.pos) == b'#' {
                         self.line_marker();
                         if self.pos < n {
@@ -223,7 +190,6 @@ extend<'a> Lexer<'a> {
             }
             self.kind = TK_IDENT;
         } else if is_digit(c) {
-            // One token for the whole numeric soup: suffixes, exponents and hex digits all read as body.
             while self.pos < n && (is_id_body(self.src.byte_at(self.pos)) || self.src.byte_at(self.pos) == b'.') {
                 self.pos = self.pos + 1;
             }
@@ -242,7 +208,6 @@ extend<'a> Lexer<'a> {
             }
             self.kind = TK_STR;
         } else {
-            // `...` is the only multi-character punctuator a declaration can contain.
             if c == b'.' && self.pos + 2 < n && self.src.byte_at(self.pos + 1) == b'.' && self.src.byte_at(self.pos + 2) == b'.' {
                 self.pos = self.pos + 3;
             } else {
@@ -253,7 +218,6 @@ extend<'a> Lexer<'a> {
         self.end = self.pos;
     }
 
-    // Consume a balanced (), [] or {} group; the cursor must be on the opener.
     fn skip_group(self: &mut Lexer<'a>, open: u8, close: u8) {
         if !self.at_punct(open) {
             return;
@@ -279,14 +243,11 @@ extend<'a> Lexer<'a> {
 
 const MAX_PTR: usize = 8;
 
-// One C type as far as this tool models it: a base name already mapped to Super-C, a pointer depth, and
-// a bit per level saying whether THAT level's pointee is const (bit 0 is the base's own `const`). A
-// function pointer carries its rendered Super-C signature instead, since `fn(..) T` is already a pointer.
 struct CType {
     pub(package) base: String,
     pub(package) ptr: usize,
     pub(package) qual: u32,
-    pub(package) fnsig: String, // non-empty => this is a function pointer and `base`/`ptr` are unused
+    pub(package) fnsig: String,
     pub(package) ok: bool,
 }
 
@@ -309,9 +270,6 @@ extend CType {
         return (self.qual >> level as u32 & 1u32) != 0;
     }
 
-    // The Super-C spelling. Pointers render outermost first, each one `*const` or `*mut` by what it points
-    // at: C's `const char *` is a pointer to const, C's `char *const` is a const binding and says nothing
-    // about the pointee, which is why only the pointee's qualifier survives here.
     fn render(self: &CType, out: &mut String) {
         if self.fnsig.len() != 0 {
             out.push_str(&self.fnsig);
@@ -330,8 +288,6 @@ extend CType {
     }
 }
 
-// The fixed-width C types, mapped by NAME rather than by what they expand to: `size_t` is `usize` because
-// that is what it means, not because this host happens to spell it `unsigned long`.
 fn wellknown(name: str, out: &mut String) bool {
     let sub = switch name {
         "size_t" | "uintptr_t" => "usize",
@@ -355,7 +311,6 @@ fn wellknown(name: str, out: &mut String) bool {
     return true;
 }
 
-// Widths the target's predefined macros report, so `long` and friends map by measurement.
 struct Widths {
     pub(package) short_b: i32,
     pub(package) int_b: i32,
@@ -391,25 +346,18 @@ struct FnDecl {
 }
 
 struct Alias {
-    pub(package) name: String, // the C typedef / struct tag
-    pub(package) sub: String, // what it maps to in Super-C ("" while it is an opaque tag)
+    pub(package) name: String,
+    pub(package) sub: String,
     pub(package) opaque: bool,
-    /// False when the typedef's own type could not be modelled. Carried so that a signature spelled with
-    /// it is dropped too: the alias table would otherwise launder an unknown C type into a plausible name.
     pub(package) ok: bool,
 }
 
 struct Field {
-    pub(package) name: String, // the C member's name
+    pub(package) name: String,
     pub(package) ty: String,
-    pub(package) bits: i32, // a bitfield's width, -1 for another member
+    pub(package) bits: i32,
 }
 
-// A struct or union DEFINED in the target header. `ok` is false as soon as one member has no faithful
-// Super-C form (a bitfield, an anonymous member, a flexible array, an unmodelled type): such a record
-// falls back to the opaque `pub type`, which keeps every member out of reach instead of binding some.
-// `tagless`: the body had no tag, so `tag` is the typedef that names it (`typedef struct { .. } Foo;`).
-// `attr`: a `packed` or `aligned` attribute or a `#pragma pack` may move its members (`c_layout`).
 struct Record {
     pub(package) tag: String,
     pub(package) fields: Vector<Field>,
@@ -418,11 +366,11 @@ struct Record {
     pub(package) mine: bool,
     pub(package) tagless: bool,
     pub(package) attr: bool,
-    pub(package) pack: u32, // the `#pragma pack` value its members' alignment is capped at, 0 for none
-    pub(package) anon: bool, // an anonymous struct or union member: a field named "" (`find_member`)
-    pub(package) bitf: bool, // a bitfield member
-    pub(package) packed: bool, // `__attribute__((packed))`: every member aligned to 1
-    pub(package) aligned: u32, // `__attribute__((aligned(N)))`: the alignment at least, 0 for none
+    pub(package) pack: u32,
+    pub(package) anon: bool,
+    pub(package) bitf: bool,
+    pub(package) packed: bool,
+    pub(package) aligned: u32,
 }
 
 struct EnumVal {
@@ -430,9 +378,6 @@ struct EnumVal {
     pub(package) value: i64,
 }
 
-// A C enum. A TAGGED one becomes a Super-C `enum` (its tag is a type a signature can name); an anonymous
-// one is the "block of constants" idiom and becomes plain consts, which is how C code uses it.
-// `tagless`: the body had no tag, so `tag` is the typedef that names it (`typedef enum { .. } Foo;`).
 struct EnumDef {
     pub(package) tag: String,
     pub(package) vals: Vector<EnumVal>,
@@ -445,49 +390,34 @@ struct ConstDef {
     pub(package) name: String,
     pub(package) ty: String,
     pub(package) value: String,
-    pub(package) mutable: bool, // a global whose C declaration is not const: bound as `static mut`
+    pub(package) mutable: bool,
 }
 
-// Everything the parse produced: the type environment (every typedef in the whole translation unit, since
-// the target header's signatures are spelled with them) and the declarations from the target header alone.
 struct Collected {
     pub(package) aliases: Vector<Alias>,
     pub(package) fns: Vector<FnDecl>,
-    pub(package) opaques: Vector<String>, // struct tags reached only through a pointer -> `pub type X;`
+    pub(package) opaques: Vector<String>,
     pub(package) records: Vector<Record>,
     pub(package) enums: Vector<EnumDef>,
-    pub(package) consts: Vector<ConstDef>, // anonymous-enum constants, then object-like macros
-    pub(package) globals: Vector<ConstDef>, // `extern` variables the library exports
+    pub(package) consts: Vector<ConstDef>,
+    pub(package) globals: Vector<ConstDef>,
     pub(package) widths: Widths,
-    pub(package) cur_mine: bool, // whether the declaration being parsed comes from the target header
-    /// The anonymous struct/union/enum body parsed last, waiting for the typedef that names it
-    /// (`typedef struct { .. } Foo;` is how most C libraries declare their types). -1 when there is none.
+    pub(package) cur_mine: bool,
     pub(package) pending_agg: i32,
     pub(package) pending_is_enum: bool,
-    pub(package) saw_extern: bool, // the declaration being parsed carried `extern`: a variable, not a definition
-    /// Functions from the target header whose signature this tool could not model. Reported rather than
-    /// swallowed: a binding file that is quietly short is worse than one that says what it left out.
+    pub(package) saw_extern: bool,
     pub(package) skipped: usize,
-    /// Object-like macros of the `-dM` dump: name -> offsets of the replacement text in the dump
-    /// (start << 32 | end). Built once, so a lookup does not rescan the dump.
     pub(package) macros: Map<String, u64>,
-    /// The `static` functions of every origin: no object exports them.
     pub(package) statics: Set<String>,
-    /// The target lays bitfields out the Microsoft way (`rec_layout`): Windows.
     pub(package) ms_bitfields: bool,
-    /// For `header_facts`: every function declaration of every origin, the first of each name (`proto_ix`).
     pub(package) all_protos: bool,
     pub(package) protos: Vector<FnDecl>,
     pub(package) proto_ix: Map<String, u32>,
-    /// For `header_facts`: per name every origin declares as an `extern` object, its type (`?` when this
-    /// tool cannot model it).
     pub(package) objs: Map<String, String>,
-    pub(package) alias_ix: Map<String, u32>, // per alias name, its index in `aliases`
-    pub(package) opaque_set: Set<String>, // the names in `opaques`
+    pub(package) alias_ix: Map<String, u32>,
+    pub(package) opaque_set: Set<String>,
 }
 
-// Vendor noise that carries no meaning for a binding. `__attribute__`, `__declspec` and `asm` take a
-// parenthesised argument; the rest are bare words.
 const fn noise_word(s: str) bool {
     return s == "__extension__" || s == "__inline" || s == "__inline__" || s == "inline" || s == "__restrict" || s == "__restrict__" || s == "restrict" || s == "_Nullable" || s == "_Nonnull" || s == "_Null_unspecified" || s == "__nullable" || s == "__nonnull" || s == "_Noreturn" || s == "__cdecl" || s == "__stdcall" || s == "__fastcall" || s == "__volatile" || s == "volatile" || s == "_Atomic" || s == "__pragma" || s == "__forceinline";
 }
@@ -496,8 +426,6 @@ const fn noise_call(s: str) bool {
     return s == "__attribute__" || s == "__attribute" || s == "__declspec" || s == "asm" || s == "__asm" || s == "__asm__" || s == "__has_attribute";
 }
 
-// A Super-C keyword cannot name a parameter, field or function, and `str`/`int` would shadow the
-// prelude's names; a trailing underscore keeps the C name recognisable.
 const fn keyword(s: str) bool {
     return lex::is_keyword(s) || s == "str" || s == "int";
 }
@@ -509,7 +437,6 @@ fn safe_name(s: str, out: &mut String) {
     }
 }
 
-// Whether constant `cd` is an integer, which an extern block can hold and the build checks against its header.
 fn int_const(cd: &ConstDef) bool {
     return switch cd.ty.as_str() {
         "i8" | "i16" | "i32" | "i64" | "isize" | "u8" | "u16" | "u32" | "u64" | "usize" => true,
@@ -517,8 +444,6 @@ fn int_const(cd: &ConstDef) bool {
     };
 }
 
-// The type a field of rendered type `ty` holds by value: the element of an array, or "" for a
-// pointer or a function pointer.
 const fn by_value_base(ty: str) str {
     let mut t = ty;
     while t.len() != 0 && t.byte_at(0) == b'[' {
@@ -534,8 +459,6 @@ const fn by_value_base(ty: str) str {
     return t;
 }
 
-// A symbol whose name is a keyword binds under its escaped spelling (`safe_name`); the import
-// pins the C symbol to the original name.
 fn pin_keyword(s: str, out: &mut String) {
     if keyword(s) {
         out.format_into("    @import(\"{}\")\n", s);
@@ -545,8 +468,6 @@ fn pin_keyword(s: str, out: &mut String) {
 const I64_MAX: i64 = 0x7FFFFFFFFFFFFFFF;
 const I64_MIN: i64 = -I64_MAX - 1;
 
-// An integer written in a C enumerator or an array bound: decimal, hex or a character, with the suffixes
-// and sign C allows. -1 means "not a plain integer", which is what makes the caller fall back.
 const fn int_literal(t: str) i64 {
     let n = t.len();
     if n == 0 {
@@ -561,7 +482,6 @@ const fn int_literal(t: str) i64 {
         base = 2;
         i = 2;
     } else if n > 1 && t.byte_at(0) == b'0' {
-        // C reads a leading 0 as octal; keep i = 0 so suffixed zero literals like 0u/0L parse.
         base = 8;
     }
     let mut v: i64 = 0;
@@ -576,7 +496,6 @@ const fn int_literal(t: str) i64 {
         } else if base == 16 && ch >= b'A' && ch <= b'F' {
             d = (ch - b'A') as i64 + 10;
         } else if ch == b'u' || ch == b'U' || ch == b'l' || ch == b'L' {
-            // A width suffix, not a digit.
             break;
         } else {
             return -1;
@@ -608,10 +527,6 @@ extend EnumDef {
     }
 }
 
-// The preprocessor prints the path it opened, which is only the same STRING as the requested header when
-// the request was already absolute: compare by identity, not by spelling. `--from=` widens the set: a
-// platform that splits its headers (macOS declares `printf` in `_printf.h`, not `stdio.h`) puts the
-// declarations somewhere the request never named, and only the caller knows which of those to accept.
 fn same_origin(a: str, want: str, extra: &Vector<String>) bool {
     if a.len() == 0 {
         return false;
@@ -627,9 +542,6 @@ fn same_origin(a: str, want: str, extra: &Vector<String>) bool {
     return same_file(a, want);
 }
 
-// Preprocess `header` under the C environment `env`, with the `-I` directories `incs` searched before the
-// system ones and the in-memory files `files`: the `cc -E` text into `text` and the `cc -E -dM` dump into
-// `dump`. False after an error, which the preprocessor reports on stderr.
 fn preprocess(
     env: &ct::CTarget,
     header: str,
@@ -674,33 +586,16 @@ fn preprocess(
     return true;
 }
 
-/// The C environment of target `target` and `arch` under `sysroot` (`ct::c_target`; empty: discover it)
-/// with the C flags `flags` (`ct::apply_c_flags`) into `env`; false when the target has none or a flag
-/// does not apply.
 pub(package) fn header_env(target: i32, arch: i32, sysroot: str, flags: str, env: &mut ct::CTarget) bool {
     return ct::c_target(target, arch, sysroot, env) && ct::apply_c_flags(flags, env);
 }
 
-/// `header_env` with the built-in headers alone (`ct::builtin_target`), for a target without a sysroot.
 pub(package) fn builtin_env(target: i32, arch: i32, flags: str, env: &mut ct::CTarget) bool {
     return ct::builtin_target(target, arch, env) && ct::apply_c_flags(flags, env);
 }
 
-/// The facts of the C headers whose `#include` lines are `pre` (in a C unit's order) under C environment
-/// `env` (`header_env`) that a native build reads: the
-/// values of the integer constants `names` it defines (macros, which may name enumerators and other
-/// macros, or enumerators), `vals[k]` holding the value of `names[k]` when `oks[k]`, else `objs[k]` the
-/// `extern` object its expansion names and that object's shape (`c_shape`), space separated (empty when
-/// it names none), whether each of the
-/// functions `fns` is `static` there (`statics[k]`: no object exports it) and its prototype (`sigs[k]`:
-/// `f` or `v` (variadic), then the result's shape and each parameter's (`c_shape`; `-` for `void`), space
-/// separated; empty when the headers declare none). Per type of `types`, its
-/// scalar class (`classes`), a record's layout (`layouts`, `c_layout`), and its size and alignment
-/// (`sizes`: size << 32 | alignment, 0 when they do not follow from the header). Per aggregate of `aggs`
-/// (a C type as a declaration names it: `struct tm`, `union u`, `enum color` or a typedef, then
-/// `|<member>` per member it names), its facts (`afacts`, `agg_facts`), and per type of `shape_of`, its
-/// shape (`shapes`, `c_shape`). `read` takes the
-/// files the preprocessor read. False when the header does not preprocess.
+/// Preprocess `pre` under `env` and extract integer values, function signatures, type layouts,
+/// aggregate member facts, and ABI shapes for `extern "C"` header verification.
 pub(package) fn header_facts(
     env: &ct::CTarget,
     pre: str,
@@ -722,8 +617,6 @@ pub(package) fn header_facts(
     read: &mut Vector<String>,
 ) bool {
     let path = "/__sc_header_ints.c";
-    // After the header, each name the preprocessor expands, function-like macros included (mingw-w64
-    // spells `ERROR_LOCK_VIOLATION` as `__MSABI_LONG(33)`): a marker, then a separator before each.
     let mut probe = format("{}{}\n", pre, HF_BEGIN);
     for k in 0..names.len() {
         probe.format_into("{} {}\n", HF_SEP, names[k]);
@@ -753,7 +646,6 @@ pub(package) fn header_facts(
     lx.parse_unit(&mut c, path, &none, &dump);
     let mut ex = String::new();
     for k in 0..names.len() {
-        // The name's expansion: up to the next separator, its line markers dropped.
         let at = tail.find(HF_SEP);
         if at < 0 {
             return false;
@@ -777,7 +669,6 @@ pub(package) fn header_facts(
                 a = b + 1;
             }
         }
-        // The value's 64 bits: an unsigned 64-bit constant past i64 keeps its bits.
         let v = ce_cv(ex.as_str().trim(), &c, null, &dump, 0);
         oks.push(v.is_some());
         vals.push(
@@ -852,12 +743,6 @@ pub(package) fn header_facts(
     return true;
 }
 
-// The facts of aggregate query `query` (`header_facts`'s `aggs`: a C type, then `|<member>` per member
-// the declaration names) into `out`: for a struct or union `R <size> <align>` and per member the header
-// has ` <member>=<offset>=<shape>` (`member_at`, `c_shape`); for an enum `E` and per enumerator
-// ` <name>=<value>`; `?` when the header defines it but its layout or values do not follow (a bitfield,
-// an anonymous member, a layout attribute, a value that is no constant); empty when the header does not
-// define it.
 fn agg_facts(c: &Collected, dump: str, query: str, out: &mut String) {
     let bar = query.find_byte(b'|');
     let cty = if bar < 0 {
@@ -880,8 +765,6 @@ fn agg_facts(c: &Collected, dump: str, query: str, out: &mut String) {
             ri = record_index(c, name, false);
         }
     } else {
-        // A typedef: through its chain to a typedef'd tagless body, or to a tag after the first step. Each
-        // step follows one typedef; a chain is shorter than the alias table.
         let mut t = name;
         for step in 0..c.aliases.len() + 1 {
             ri = record_index(c, t, true);
@@ -959,9 +842,6 @@ fn agg_facts(c: &Collected, dump: str, query: str, out: &mut String) {
     }
 }
 
-// The offset and shape (`c_shape`) of member `name` of record `ri`: one of its own or of its anonymous
-// members (`find_member`), or the path of members a macro of that name expands to (`sa_handler`:
-// `__sigaction_u.__sa_handler`). False when it has none.
 fn member_at(c: &Collected, dump: str, ri: i32, name: str, off: &mut u32, shape: &mut String) bool {
     let mut path = String::new();
     let mut rec = ri;
@@ -997,8 +877,6 @@ fn member_at(c: &Collected, dump: str, ri: i32, name: str, off: &mut u32, shape:
     return false;
 }
 
-// Member `name` of record `ri`, one of its own or of an anonymous member's at most 8 levels down: its
-// offset into `off` and its rendered type into `ty`. False when it has none or a layout does not follow.
 fn find_member(c: &Collected, ri: i32, name: str, depth: u32, off: &mut u32, ty: &mut String) bool {
     let r = &c.records[ri as usize];
     let mut offs = Vector::<u32>::new();
@@ -1026,8 +904,6 @@ fn find_member(c: &Collected, ri: i32, name: str, depth: u32, off: &mut u32, ty:
     return false;
 }
 
-// The offset of each member of record `ri` into `out` (`rec_layout`); false when a member's layout does
-// not follow.
 fn field_offsets(c: &Collected, ri: i32, out: &mut Vector<u32>) bool {
     let mut lv = Vector::<(u32, u8)>::new();
     let mut size: u32 = 0;
@@ -1035,7 +911,6 @@ fn field_offsets(c: &Collected, ri: i32, out: &mut Vector<u32>) bool {
     return rec_layout(c, &c.records[ri as usize], 0, true, &mut lv, out, &mut size, &mut align);
 }
 
-// Add `(off, code)` to `out` when below 64 bytes and not already present.
 fn push_leaf(out: &mut Vector<(u32, u8)>, off: u32, code: u8) {
     if off >= 64 {
         return;
@@ -1048,13 +923,6 @@ fn push_leaf(out: &mut Vector<(u32, u8)>, off: u32, code: u8) {
     out.push((off, code));
 }
 
-// The layout of record `r` (`c_layout`'s record case): its size and alignment, each member's offset into
-// `offs` (a bitfield's: the first byte it uses) and its scalar leaves below 64 bytes into `out`,
-// deduplicated (a bitfield's storage unit is one integer leaf). A `#pragma pack` caps a member's alignment,
-// `packed` makes it 1, and `aligned` raises the record's. Bitfields share storage units as GCC and clang
-// lay them out: the Microsoft way on Windows (`-mms-bitfields`, mingw's default: a run of one declared size
-// shares a unit of that size), else the System V way (a bitfield crosses no boundary of its type's
-// alignment, and only a named one aligns the record). False when a member's layout does not follow.
 fn rec_layout(
     c: &Collected,
     r: &Record,
@@ -1068,10 +936,10 @@ fn rec_layout(
     if !r.ok || r.attr {
         return false;
     }
-    let mut at: u32 = 0; // the bytes the members use so far
-    let mut bits: u32 = 0; // System V: the bits the members use so far
-    let mut unit: u32 = 0; // Microsoft: the open bitfield unit's size, 0 when none is open
-    let mut used: u32 = 0; // Microsoft: the bits it uses
+    let mut at: u32 = 0;
+    let mut bits: u32 = 0;
+    let mut unit: u32 = 0;
+    let mut used: u32 = 0;
     let mut al: u32 = 1;
     let mut fl = Vector::<(u32, u8)>::new();
     for k in 0..r.fields.len() {
@@ -1167,8 +1035,6 @@ fn rec_layout(
     return true;
 }
 
-// Whether record `r`'s `#pragma pack` lowers a member's alignment (`mingw`'s `pack(push, 8)` moves no
-// member of 8 bytes or less), or a member's layout does not follow.
 fn pack_moves(c: &Collected, r: &Record) bool {
     let mut lv = Vector::<(u32, u8)>::new();
     for k in 0..r.fields.len() {
@@ -1182,7 +1048,6 @@ fn pack_moves(c: &Collected, r: &Record) bool {
     return false;
 }
 
-// The record a rendered type (a tag or a typedef) names through its typedefs; -1 when it names none.
 fn record_of_type(c: &Collected, ty: str) i32 {
     let mut t = ty;
     for _ in 0..c.aliases.len() + 1 {
@@ -1199,7 +1064,6 @@ fn record_of_type(c: &Collected, ty: str) i32 {
     return -1;
 }
 
-// The record whose tag is `tag`, a typedef'd tagless one when `tagless`; -1 when there is none.
 const fn record_index(c: &Collected, tag: str, tagless: bool) i32 {
     for i in 0..c.records.len() {
         if c.records[i].tag.as_str() == tag && c.records[i].tagless == tagless {
@@ -1209,7 +1073,6 @@ const fn record_index(c: &Collected, tag: str, tagless: bool) i32 {
     return -1;
 }
 
-// The enum whose tag is `tag`, a typedef'd tagless one when `tagless`; -1 when there is none.
 const fn enum_index(c: &Collected, tag: str, tagless: bool) i32 {
     for i in 0..c.enums.len() {
         if c.enums[i].tag.as_str() == tag && c.enums[i].tagless == tagless {
@@ -1219,22 +1082,15 @@ const fn enum_index(c: &Collected, tag: str, tagless: bool) i32 {
     return -1;
 }
 
-// The shape of C type `ty` (a rendered type, a typedef, a tag, or `struct`, `union` or `enum` and a tag)
-// through its typedefs, appended to `out`: `p` a pointer, `c` a plain `char`, `b` a `_Bool`, `s<n>` and
-// `u<n>` a signed and an unsigned integer of n bytes (an enum: `s4`), `f4` a `float`, `f8` a `double`,
-// `v<n>` a vector of n bytes, `r:<tag>` a struct or union, `[<n>]` and the element's shape an array of n
-// elements; `?` when it does not follow from the header.
 fn c_shape(c: &Collected, ty: str, out: &mut String) {
     let pb = c.widths.ptr_b as u32;
     let mut t = ty;
-    // Each step strips an array or follows a typedef: at most one per alias and per array level.
     for _ in 0..c.aliases.len() + 64 {
         if t.starts_with("*") || t.starts_with("fn(") {
             out.push_str("p");
             return;
         }
         if t.starts_with("[") && t.ends_with("]") {
-            // `[T; N]`, the last `;` the outer extent's.
             let mut semi: isize = -1;
             for i in 1..t.len() {
                 if t.byte_at(i) == b';' {
@@ -1316,11 +1172,6 @@ fn c_shape(c: &Collected, ty: str, out: &mut String) {
     out.push_str("?");
 }
 
-// The layout of C type `ty` (a rendered member type, a typedef or a record's tag): its size, its alignment
-// and its scalar leaves below 64 bytes at their offsets (`b` `h` `w` `q` integers of 1 to 8 bytes, `f` and
-// `d` floats, `p` pointers), deduplicated. With `vec`, a vector (`f32x4`, which `vector_size` aligns to
-// its size) counts too, as a leaf `v`: the size only. False when a member's layout does not follow from
-// its type alone (a vector without `vec`, `long double`, an attribute, an unknown name).
 fn c_layout(c: &Collected, ty: str, depth: u32, vec: bool, out: &mut Vector<(u32, u8)>, size: &mut u32, align: &mut u32) bool {
     if depth > 8 {
         return false;
@@ -1333,7 +1184,6 @@ fn c_layout(c: &Collected, ty: str, depth: u32, vec: bool, out: &mut Vector<(u32
         return true;
     }
     if ty.starts_with("[") && ty.ends_with("]") {
-        // `[T; N]`: N elements of T, the last `;` the outer extent's.
         let mut semi: isize = -1;
         for i in 1..ty.len() {
             if ty.byte_at(i) == b';' {
@@ -1343,7 +1193,6 @@ fn c_layout(c: &Collected, ty: str, depth: u32, vec: bool, out: &mut Vector<(u32
         if semi < 0 || semi as usize + 2 >= ty.len() {
             return false;
         }
-        // A length of 0 is a flexible array member: no bytes, its element's alignment.
         let n = int_literal(ty.slice(semi as usize + 2, ty.len() - 1));
         let mut el = Vector::<(u32, u8)>::new();
         let mut es: u32 = 0;
@@ -1351,7 +1200,6 @@ fn c_layout(c: &Collected, ty: str, depth: u32, vec: bool, out: &mut Vector<(u32
             return false;
         }
         *size = es * n as u32;
-        // Only leaves below 64 bytes matter for calling-convention classification.
         let mut k: u32 = 0;
         while k < n as u32 && es > 0 && k * es < 64 {
             for q in 0..el.len() {
@@ -1399,7 +1247,6 @@ fn c_layout(c: &Collected, ty: str, depth: u32, vec: bool, out: &mut Vector<(u32
     for e in 0..c.enums.len() {
         let ed = &c.enums[e];
         if ed.tag.as_str() == ty {
-            // An enum whose values fit an `int` is one (C11 6.7.2.2).
             let mut fits = ed.ok;
             for q in 0..ed.vals.len() {
                 fits = fits && ed.vals[q].value >= -2147483648 && ed.vals[q].value <= 2147483647;
@@ -1428,33 +1275,23 @@ const fn ast_max(a: u32, b: u32) u32 {
     return pick(a > b, a, b);
 }
 
-// The markers `header_facts` writes after the header: the start of the names, and before each name.
 const HF_BEGIN: str = "__sc_hf_begin";
 const HF_SEP: str = "__sc_hf_sep";
 
-/// `scalar_class`: typedef `name` is not a scalar (a record, `long double`, unknown).
+// Single-byte C ABI shape class tags encoded into `header_facts` signature/shape strings.
 pub(package) const SC_NONE: u8 = b'0';
-/// `scalar_class`: an integer or a pointer.
 pub(package) const SC_INT: u8 = b'i';
-/// `scalar_class`: a `float`.
 pub(package) const SC_F32: u8 = b'f';
-/// `scalar_class`: a `double`.
 pub(package) const SC_F64: u8 = b'd';
-/// `scalar_class`: a vector of 8-, 16-, 32- or 64-bit integers, of `float`s or of `double`s.
 pub(package) const SC_V8: u8 = b'B';
 pub(package) const SC_V16: u8 = b'H';
 pub(package) const SC_V32: u8 = b'W';
 pub(package) const SC_V64: u8 = b'Q';
 pub(package) const SC_VF32: u8 = b'F';
 pub(package) const SC_VF64: u8 = b'D';
-/// `scalar_class`: a struct of 128-bit vectors only (`arm_neon.h`'s `uint8x16x2_t`), which a calling
-/// convention passes as that many vectors.
 pub(package) const SC_VTUPLE: u8 = b'T';
-/// A struct or union of scalars: `header_facts` gives its layout as `<size> <align>` and its leaves, each
-/// ` <offset><code>` (`c_layout`).
 pub(package) const SC_REC: u8 = b'R';
 
-// The bytes of vector type `name` (`record_vector`'s `i8x16`) through its typedefs; 0 for another type.
 fn vec_bytes(c: &Collected, name: str) u32 {
     let mut n = name;
     for _ in 0..c.aliases.len() + 1 {
@@ -1483,7 +1320,6 @@ fn vec_bytes(c: &Collected, name: str) u32 {
     return 0;
 }
 
-// Whether struct `tag` holds 128-bit vectors only: fields of such a vector, or one array of them.
 fn vec_tuple(c: &Collected, tag: str) bool {
     let ri = c.record_of(tag);
     if ri < 0 {
@@ -1509,10 +1345,8 @@ fn vec_tuple(c: &Collected, tag: str) bool {
     return true;
 }
 
-// The scalar class of typedef `name` (`SC_*`) through its chain of typedefs.
 fn scalar_class(c: &Collected, name: str) u8 {
     let mut n = name;
-    // Each step follows one typedef; a chain is shorter than the alias table.
     for _ in 0..c.aliases.len() + 1 {
         let ai = c.alias_of(n);
         if ai < 0 {
@@ -1529,7 +1363,6 @@ fn scalar_class(c: &Collected, name: str) u8 {
         if sub.starts_with("*") || sub.starts_with("fn(") {
             return SC_INT;
         }
-        // A vector (`record_vector`): its lane type, `x`, its lane count.
         let x = sub.find("x");
         if x > 0 && x as usize + 1 < sub.len() && is_digit(sub.byte_at(x as usize + 1)) {
             let v = switch sub.slice(0, x as usize) {
@@ -1559,7 +1392,6 @@ fn scalar_class(c: &Collected, name: str) u8 {
     return SC_NONE;
 }
 
-// One line of `text` starting at `i`, without its terminator.
 const fn line_at<'a>(text: str<'a>, i: usize, end: &mut usize) str<'a> {
     let n = text.len();
     let mut e = i;
@@ -1570,8 +1402,6 @@ const fn line_at<'a>(text: str<'a>, i: usize, end: &mut usize) str<'a> {
     return text.slice(i, e);
 }
 
-// `__SIZEOF_*__` is what the target reports, so `long` maps to what it will be: from the macros
-// `index_macros` read.
 fn read_widths(c: &Collected, dump: str) Widths {
     return Widths {
         short_b: size_macro(c, dump, "__SIZEOF_SHORT__", 2),
@@ -1582,7 +1412,6 @@ fn read_widths(c: &Collected, dump: str) Widths {
     };
 }
 
-// The value of size macro `name`, else `dflt`.
 fn size_macro(c: &Collected, dump: str, name: str, dflt: i32) i32 {
     let mut v = String::new();
     if !c.macro_value(dump, name, &mut v) {
@@ -1601,8 +1430,6 @@ const fn macro_int(line: str) i32 {
     while i > 0 && line.byte_at(i - 1) != b' ' {
         i = i - 1;
     }
-    // Only the `__SIZEOF_*__` widths matter, so anything that is not a small run of digits: a suffixed
-    // `9223372036854775807LL`, a parenthesised expression: is not one of them.
     if n - i > 4 || n == i {
         return 0;
     }
@@ -1618,22 +1445,11 @@ const fn macro_int(line: str) i32 {
     return v;
 }
 
-// C constant expressions
-// Enumerators and object-like macros are rarely bare literals: `(1 << 8)`, `A | B`, `SOME_OTHER_MACRO`,
-// `((__uint64_t)1 << 63) - 1`; and dropping every one of those loses most of a library's constants (91 of
-// them in curl.h alone). This is the integer subset of C's constant expressions, with C's types: each
-// value carries its type after the integer promotions, literals take the type C gives them, operands
-// meet in the usual arithmetic conversions, and unsigned results wrap. It REFUSES anything else, and
-// every operation whose result C leaves undefined (a signed overflow, a shift by the width or more),
-// rather than guessing, because a constant that is subtly wrong is worse than absent.
-
 struct CExpr<'a> {
     pub(package) lx: Lexer<'a>,
     pub(package) ok: bool,
 }
 
-// A value of a C integer constant expression: its bits `v` in a type `bits` wide (32 or 64, after the
-// integer promotions; the bits above zero), unsigned when `uns`.
 struct CV {
     pub(package) v: u64,
     pub(package) bits: u32,
@@ -1643,22 +1459,18 @@ struct CV {
 const CE_DEPTH: i32 = 8;
 const U64_MAX: u64 = 0xFFFFFFFFFFFFFFFF;
 
-// The bits of a type `bits` wide.
 const fn mask(bits: u32) u64 {
     return U64_MAX >> 64 - bits;
 }
 
-// The signed value of the bits `v` of a type `bits` wide.
 const fn sext(v: u64, bits: u32) i64 {
     return (v << 64 - bits) as i64 >> 64 - bits;
 }
 
-// An `int` of value `v`.
 const fn cv_int(v: i64) CV {
     return CV { v: v as u64 & mask(32), bits: 32, uns: false };
 }
 
-// The value of `x` in 64-bit two's complement.
 const fn cv_pat(x: CV) u64 {
     if x.uns {
         return x.v;
@@ -1666,7 +1478,6 @@ const fn cv_pat(x: CV) u64 {
     return sext(x.v, x.bits) as u64;
 }
 
-// Whether the type `bits` wide, unsigned when `uns`, holds the value of `x`.
 const fn cv_fits(x: CV, bits: u32, uns: bool) bool {
     if !x.uns && sext(x.v, x.bits) < 0 {
         return !uns && sext(x.v, x.bits) >= sext(~(mask(bits) >> 1), 64);
@@ -1674,8 +1485,6 @@ const fn cv_fits(x: CV, bits: u32, uns: bool) bool {
     return x.v <= mask(bits) >> (!uns) as u32;
 }
 
-// The integer type a scalar binding names: `bits` wide (8 to 64), unsigned when `uns`; `ptr_bits` for
-// `usize` and `isize`. False for any other type.
 const fn int_ty(sub: str, ptr_bits: u32, bits: &mut u32, uns: &mut bool) bool {
     let b: u32 = switch sub {
         "i8" | "u8" => 8,
@@ -1690,8 +1499,6 @@ const fn int_ty(sub: str, ptr_bits: u32, bits: &mut u32, uns: &mut bool) bool {
     return b != 0;
 }
 
-// The value and type of integer literal `t` under the target's widths `w`: the first type of C's list
-// for its base and suffix that holds it. None when no type does, or `t` is no integer literal.
 const fn lit_cv(t: str, w: &Widths) Option<CV> {
     let n = t.len();
     let mut i: usize = 0;
@@ -1703,7 +1510,6 @@ const fn lit_cv(t: str, w: &Widths) Option<CV> {
         base = 2;
         i = 2;
     } else if t.byte_at(0) == b'0' {
-        // C reads a leading 0 as octal; the 0 is its first digit.
         base = 8;
     }
     let mut v: u64 = 0;
@@ -1727,7 +1533,6 @@ const fn lit_cv(t: str, w: &Widths) Option<CV> {
         any = true;
         i += 1;
     }
-    // The suffix: `u`, and `l` or `ll`, in either order and case.
     let mut us: u32 = 0;
     let mut ls: u32 = 0;
     while i < n {
@@ -1744,8 +1549,6 @@ const fn lit_cv(t: str, w: &Widths) Option<CV> {
     if !any || us > 1 || ls > 2 {
         return None;
     }
-    // C's list: int, long and long long from the suffix's length on, each signed unless `u`, and, for
-    // a hex, octal or binary literal, followed by its unsigned type.
     for k in ls..3 {
         let wb = if k == 0 {
             w.int_b
@@ -1765,8 +1568,6 @@ const fn lit_cv(t: str, w: &Widths) Option<CV> {
 }
 
 extend CExpr {
-    // Value `x` converted to the type `bits` wide, unsigned when `uns`: modulo 2^bits for an unsigned
-    // type; refused when a signed type does not hold it.
     const fn to_ty(self: &mut Self, x: CV, bits: u32, uns: bool) CV {
         if !uns && !cv_fits(x, bits, false) {
             self.ok = false;
@@ -1774,7 +1575,6 @@ extend CExpr {
         return CV { v: cv_pat(x) & mask(bits), bits: bits, uns: uns };
     }
 
-    // `x` after a cast to the type `bits` wide, unsigned when `uns`, then the integer promotions.
     const fn cast(self: &mut Self, x: CV, bits: u32, uns: bool) CV {
         let r = self.to_ty(x, bits, uns);
         if bits < 32 {
@@ -1783,7 +1583,6 @@ extend CExpr {
         return r;
     }
 
-    // Signed arithmetic traps on overflow; a result outside i64 makes the expression unknown instead.
     const fn add_checked(self: &mut Self, a: i64, b: i64) i64 {
         if b > 0 && a > I64_MAX - b || b < 0 && a < I64_MIN - b {
             self.ok = false;
@@ -1822,13 +1621,10 @@ extend CExpr {
         return a * b;
     }
 
-    // The usual arithmetic conversions of `a` and `b`, then `op` on their values: the result in the common
-    // type, which an unsigned result wraps into and a signed one must fit.
     const fn arith(self: &mut Self, a: CV, b: CV, op: u8) CV {
         let mut bits = pick(a.bits > b.bits, a.bits, b.bits);
         let mut uns = a.uns;
         if a.uns != b.uns {
-            // The unsigned type when it is at least as wide, else the wider signed one, which holds it.
             let (ub, sb) = if a.uns {
                 (a.bits, b.bits)
             } else {
@@ -1883,9 +1679,6 @@ extend CExpr {
         return CV { v: r as u64 & mask(bits), bits: bits, uns: false };
     }
 
-    // `a << s` (`left`) or `a >> s`, of `a`'s type. A count outside the width is refused; a left shift of
-    // a signed value must keep every bit inside the unsigned type of its width (the sign bit takes the
-    // last, as every C compiler does).
     const fn shift(self: &mut Self, a: CV, s: CV, left: bool) CV {
         if !s.uns && sext(s.v, s.bits) < 0 || cv_pat(s) >= a.bits as u64 {
             self.ok = false;
@@ -1905,16 +1698,13 @@ extend CExpr {
         return CV { v: a.v << n & mask(a.bits), bits: a.bits, uns: a.uns };
     }
 
-    // A cast's type name after its `(`: an integer type `bits` wide (8 to 64), unsigned when `uns`, or a
-    // pointer (`T *`, or a typedef of one: an unsigned integer of the pointer's width), and the cursor past
-    // the `)`. False, with the cursor unmoved, for anything else.
     fn cast_type(self: &mut Self, c: &Collected, dump: str, bits: &mut u32, uns: &mut bool) bool {
         let (p0, s0, e0, k0) = (self.lx.pos, self.lx.start, self.lx.end, self.lx.kind);
         let mut longs: u32 = 0;
         let mut shorts: u32 = 0;
         let mut chars: u32 = 0;
         let mut words: u32 = 0;
-        let mut sign: u32 = 0; // 1 signed, 2 unsigned
+        let mut sign: u32 = 0;
         let mut named = String::new();
         let mut ok = true;
         while ok && self.lx.kind == TK_IDENT {
@@ -1935,7 +1725,6 @@ extend CExpr {
             self.lx.advance();
         }
         let mut stars: u32 = 0;
-        // Each step takes one `*` of the type: the cast's text bounds them.
         while ok && self.lx.at_punct(b'*') {
             stars += 1;
             self.lx.advance();
@@ -1956,7 +1745,6 @@ extend CExpr {
             *bits = pb;
             *uns = true;
         } else if ok && named.len() != 0 {
-            // A typedef alone: a fixed-width name, or one the header maps to an integer.
             let mut sub = String::new();
             if !wellknown(&named, &mut sub) {
                 if ai >= 0 && !c.aliases.at(ai as usize).opaque && c.aliases.at(ai as usize).ok {
@@ -1965,7 +1753,6 @@ extend CExpr {
             }
             ok = longs + shorts + chars + sign == 0 && int_ty(&sub, pb, bits, uns);
         } else if ok {
-            // Plain `char` has the target's signedness: only an explicit sign is modelled.
             ok = chars == 0 || sign != 0 && chars == 1 && longs + shorts == 0;
             *uns = sign == 2;
             *bits = if chars != 0 {
@@ -1991,9 +1778,6 @@ extend CExpr {
         return false;
     }
 
-    // One name: an enumerator of the enum being built, a constant already collected, any enum's value, or
-    // another macro: resolved recursively, since headers define constants in terms of each other. An
-    // enumerator is an `int` when it fits one.
     fn ex_ident(self: &mut Self, c: &Collected, e: *const EnumDef, dump: str, depth: i32, name: str) CV {
         if e != null {
             let ed: &EnumDef = unsafe &*e;
@@ -2071,7 +1855,6 @@ extend CExpr {
             return v.unwrap();
         }
         if self.lx.kind == TK_STR && self.lx.text().byte_at(0) == b'\'' {
-            // A character constant is an `int`; only the plain one-byte form is modelled.
             let t = self.lx.text();
             self.lx.advance();
             if t.len() == 3 {
@@ -2083,17 +1866,12 @@ extend CExpr {
         if self.lx.kind == TK_IDENT {
             let nm = String::from_str(self.lx.text());
             self.lx.advance();
-            // A call reaches here as an identifier followed by something unexpected; the caller refuses it
-            // when the expression does not end cleanly.
             return self.ex_ident(c, e, dump, depth, &nm);
         }
         self.ok = false;
         return cv_int(0);
     }
 
-    // The size of the type named after `sizeof (`, and the cursor past its `)`: an integer or pointer type
-    // (`cast_type`), or a record or typedef whose layout follows from the header (`c_layout`). 0 for
-    // anything else.
     fn sizeof_type(self: &mut Self, c: &Collected, dump: str) u64 {
         let mut bits: u32 = 0;
         let mut uns = false;
@@ -2129,7 +1907,6 @@ extend CExpr {
 
     fn ex_unary(self: &mut Self, c: &Collected, e: *const EnumDef, dump: str, depth: i32) CV {
         if self.lx.kind == TK_IDENT && self.lx.text() == "sizeof" {
-            // `sizeof (type)`, a `size_t`.
             self.lx.advance();
             let n = if self.lx.at_punct(b'(') {
                 self.lx.advance();
@@ -2192,7 +1969,6 @@ extend CExpr {
 
     fn ex_shift(self: &mut Self, c: &Collected, e: *const EnumDef, dump: str, depth: i32) CV {
         let mut v = self.ex_add(c, e, dump, depth);
-        // The scanner emits punctuation one byte at a time, so `<<` is two `<` in a row.
         while self.lx.at_punct(b'<') || self.lx.at_punct(b'>') {
             let left = self.lx.at_punct(b'<');
             self.lx.advance();
@@ -2212,7 +1988,6 @@ extend CExpr {
         while self.lx.at_punct(b'&') {
             self.lx.advance();
             if self.lx.at_punct(b'&') {
-                // `&&` is a logical operator, not a constant this models.
                 self.ok = false;
                 return v;
             }
@@ -2247,22 +2022,18 @@ extend CExpr {
     }
 }
 
-// The value and type of a C integer constant expression, or None when any part of it is outside this
-// subset. `e` (may be null) is an enum under construction, whose earlier enumerators are in scope.
 fn ce_cv(text: str, c: &Collected, e: *const EnumDef, dump: str, depth: i32) Option<CV> {
     if text.len() == 0 || depth > CE_DEPTH {
         return None;
     }
     let mut x = CExpr::<'_> { lx: Lexer::new(text), ok: true };
     let v = x.ex_or(c, e, dump, depth);
-    // Trailing tokens mean the text was never a constant expression: a call, a comma.
     if x.ok && x.lx.kind == TK_EOF {
         return Some(v);
     }
     return None;
 }
 
-// `ce_cv`'s value when an i64 holds it.
 fn ce_eval(text: str, c: &Collected, e: *const EnumDef, dump: str, depth: i32) Option<i64> {
     let r = ce_cv(text, c, e, dump, depth);
     if r.is_some() && cv_fits(r.unwrap(), 64, false) {
@@ -2271,10 +2042,6 @@ fn ce_eval(text: str, c: &Collected, e: *const EnumDef, dump: str, depth: i32) O
     return None;
 }
 
-// Which names the TARGET header defines. `-dM` gives every macro in scope: thousands of them, from the
-// compiler and every include, and says nothing about where each came from, so the names are taken from
-// the header's own text and only their VALUES are read from the dump (which is the value that
-// survived the `#if`s). Function-like macros are skipped: a Super-C const cannot stand in for one.
 fn header_macro_names(src: str, out: &mut Vector<String>) {
     let n = src.len();
     let mut i: usize = 0;
@@ -2301,7 +2068,6 @@ fn header_macro_names(src: str, out: &mut Vector<String>) {
                 while k < e && is_id_body(src.byte_at(k)) {
                     k = k + 1;
                 }
-                // `#define F(x)` is function-like: the paren must not be adjacent to the name.
                 if k > ns && (k >= e || src.byte_at(k) != b'(') {
                     out.push(String::from_str(src.slice(ns, k)));
                 }
@@ -2311,14 +2077,12 @@ fn header_macro_names(src: str, out: &mut Vector<String>) {
     }
 }
 
-// `((-1))` -> `-1`: the parentheses C needs for hygiene carry no meaning here.
 const fn strip_parens(v: str) str {
     let mut s = v;
     loop {
         if s.len() < 2 || s.byte_at(0) != b'(' || s.byte_at(s.len() - 1) != b')' {
             return s;
         }
-        // Only when the two are each other's partner: `(a)+(b)` must survive intact.
         let mut depth: i32 = 0;
         let mut k: usize = 0;
         let mut matched = true;
@@ -2386,9 +2150,6 @@ const fn is_float_text(v: str) bool {
     return i == n;
 }
 
-// Turn one macro replacement into a typed Super-C constant: an integer, float or string literal, or an
-// integer expression the constant evaluator (`ce_eval`) can fold. Anything outside that subset is left
-// out: a const that is subtly different from the macro is worse than no const.
 fn macro_const(name: str, raw: str, c: &Collected, dump: str, out: &mut ConstDef) bool {
     let v = strip_parens(raw);
     if v.len() == 0 {
@@ -2444,9 +2205,6 @@ fn macro_const(name: str, raw: str, c: &Collected, dump: str, out: &mut ConstDef
         out.value.push_str(body.slice(0, k));
         return true;
     }
-    // A literal, or an expression: `(1 << 8)`, `A | B`, a name standing for another macro. The evaluator
-    // settles whether it is a constant at all, and refuses when any part of it is outside C's integer
-    // subset. A value outside i64 is left out.
     let r = ce_cv(v, c, null, dump, 0);
     if r.is_none() || !cv_fits(r.unwrap(), 64, false) {
         return false;
@@ -2454,7 +2212,6 @@ fn macro_const(name: str, raw: str, c: &Collected, dump: str, out: &mut ConstDef
     let x = r.unwrap();
     let iv = cv_pat(x) as i64;
     out.name.push_str(name);
-    // Unsigned only when C says so; the width is the smallest that holds the value.
     out.ty.push_str(
         if x.uns && iv > 0xFFFFFFFF {
             "u64"
@@ -2490,8 +2247,6 @@ const fn type_mentions(ty: str, name: str) bool {
     return false;
 }
 
-// `super-c bindgen <header.h> [-o out.spc] [--link=NAME] [--header=SPELLING] [-I dir]... [--from=PART]...`
-// Returns a process exit code.
 fn run_one(
     header: str,
     out_path: str,
@@ -2566,8 +2321,6 @@ fn write_out(text: str, out_path: str, nfns: usize, skipped: usize) i32 {
     return 0;
 }
 
-// One header to convert: where it is, how the generated module spells its `#include`, and where the
-// result goes.
 struct Job {
     pub(package) path: String,
     pub(package) spelling: String,
@@ -2583,7 +2336,6 @@ fn join_path(a: str, b: str) String {
     return p;
 }
 
-// The directory part of `p`, empty when there is none.
 const fn dir_part(p: str) str {
     let mut k = p.len();
     while k > 0 && p.byte_at(k - 1) != b'/' {
@@ -2603,9 +2355,6 @@ const fn stem_of(p: str) str {
     return base;
 }
 
-// The generated file's stem. A module is imported by its file name, so anything that cannot appear in an
-// identifier becomes `_`: `typecheck-gcc.h` would otherwise produce a module nothing can import. Only
-// the FILE name is rewritten; the `#include` spelling has to stay exactly what C wrote.
 fn module_stem(p: str, out: &mut String) {
     let st = stem_of(p);
     for i in 0..st.len() {
@@ -2618,9 +2367,6 @@ fn module_stem(p: str, out: &mut String) {
     }
 }
 
-// Every `.h` under `dir`, recursively. `rel` is the path so far BELOW the directory the user named,
-// which is what the generated module uses to `#include` it: name the include root and the spellings
-// come out the way C code writes them (`curl/curl.h`).
 fn walk_headers(dir: str, rel: str, out_dir: str, jobs: &mut Vector<Job>) bool {
     let listed = list_dir(dir, false);
     if listed.is_none() {
@@ -2744,9 +2490,8 @@ fn bg_worker(ctx: *const BgParCtx) {
     }
 }
 
-/// `super-c bindgen <header.h|dir>... [-o out]`. A directory is walked recursively for `.h` files, so a
-/// whole library's include tree converts in one call: `-o` then names a DIRECTORY, and the tree under it
-/// mirrors the headers'. A single header with no `-o` still writes to stdout.
+/// Run `super-c bindgen` on the requested header under the target C environment.
+/// Errors: returns 1 on preprocessing, parsing, or output write failure; 0 on success.
 pub(package) fn run(
     paths: &Vector<String>,
     out_path: str,
@@ -2764,8 +2509,6 @@ pub(package) fn run(
     if !ct::c_target(target, arch, sysroot, &mut env) {
         return 1;
     }
-    // The build's C environment first, so the headers declare what the build reads from them; `--cflag=`
-    // after it.
     let mut flags = String::new();
     push_c_env(&mut flags, target);
     flags.push_byte(b' ');
@@ -2892,7 +2635,6 @@ pub(package) fn run(
         );
     } else {
         for i in 0..jobs.len() {
-            // Each header is its own module, so one that cannot be read or preprocessed fails alone.
             let od = dir_part(&jobs[i].out);
             if od.len() != 0 {
                 let _ = fs::mkdir_all(od);
@@ -2939,7 +2681,6 @@ extend Lexer {
         }
     }
 
-    // Skip an `__attribute__((..))` group, noting a vector attribute in `vec`.
     fn skip_attr(self: &mut Self) {
         if !self.at_punct(b'(') {
             return;
@@ -2964,7 +2705,6 @@ extend Lexer {
                 if t == "aligned" || t == "__aligned__" {
                     self.advance();
                     if !self.at_punct(b'(') {
-                        // The target's largest alignment: not modelled.
                         self.a_unknown = true;
                         continue;
                     }
@@ -2979,7 +2719,6 @@ extend Lexer {
                     } else if n as u32 > self.a_align {
                         self.a_align = n as u32;
                     }
-                    // The argument's `(`: the loop sees it next to its `)`.
                     depth = depth + 1;
                     continue;
                 }
@@ -2999,7 +2738,6 @@ extend Lexer {
                                 };
                             }
                         }
-                        // The argument's `(`: the loop sees it next to its `)`.
                         depth = depth + 1;
                     }
                     continue;
@@ -3009,12 +2747,8 @@ extend Lexer {
         }
     }
 
-    // `{ NAME [= <int>] , ... }`. Auto-increment is C's, so a bare name is one past the previous value. An
-    // enumerator this cannot evaluate marks the whole enum unusable rather than guessing a discriminant:
-    // a wrong constant is a bug at every call site that compares against it.
     fn parse_enum_body(self: &mut Self, c: &mut Collected, tag: str, dump: str) {
         let mut e = EnumDef { tag: String::from_str(tag), vals: Vector::<EnumVal>::new(), ok: true, mine: c.cur_mine };
-        // '{'.
         self.advance();
         let mut next: i64 = 0;
         let mut known = true;
@@ -3038,8 +2772,6 @@ extend Lexer {
             if self.at_punct(b'=') {
                 self.advance();
                 self.skip_noise();
-                // The whole initialiser, up to the comma or brace that ends it, handed to the constant
-                // evaluator: `= 1 << 8` and `= A | B` are as common in headers as a bare number.
                 let vstart = self.start;
                 let mut vend = self.start;
                 let mut par: i32 = 0;
@@ -3059,15 +2791,12 @@ extend Lexer {
                     self.advance();
                 }
                 let v = ce_eval(self.src.slice(vstart, vend), c, &e, dump, 0);
-                // An enumerator this cannot evaluate makes the NEXT one unknown too, since C's auto-increment
-                // counts from it. Only those are dropped: the rest of the enum is still worth having.
                 known = v.is_some();
                 next = v.unwrap_or(0);
             }
             if known {
                 e.vals.push(EnumVal { name: nm, value: next });
             }
-            // C gives the enumerator after I64_MAX no representable value.
             if next == I64_MAX {
                 known = false;
             } else {
@@ -3079,7 +2808,6 @@ extend Lexer {
                 break;
             }
         }
-        // Consume the rest of the body whatever happened, so the declaration after it still parses.
         while self.kind != TK_EOF && !self.at_punct(b'}') {
             self.advance();
         }
@@ -3092,30 +2820,23 @@ extend Lexer {
         c.enums.push(e);
     }
 
-    // `{ <member declarations> }`. Members are ordinary declarations, so the same specifier/declarator parse
-    // runs recursively. Bitfields, anonymous members and flexible arrays make the record unusable: a field
-    // list cannot express them, so the record stays opaque.
     fn parse_record_body(self: &mut Self, c: &mut Collected, tag: str, is_union: bool, dump: str) {
         let mut r = Record {
             tag: String::from_str(tag),
             fields: Vector::<Field>::new(),
             is_union: is_union,
-            ok: true, // a nameless body is named by the typedef that follows; emission re-checks the tag
+            ok: true,
             mine: c.cur_mine,
         };
         let la0 = self.lay_attr;
         self.lay_attr = false;
         self.rec_depth += 1;
-        // '{'. A nested body is consumed by parse_specs, so the first '}' seen here closes this one.
         self.advance();
         loop {
             self.skip_noise();
             if self.kind == TK_EOF {
                 break;
             }
-            // A member shape this parser does not model would otherwise consume nothing and spin here
-            // forever. Stepping over one token loses that member (which `ok` already records) instead
-            // of the whole run.
             let before = self.pos;
             if self.at_punct(b'}') {
                 self.advance();
@@ -3149,7 +2870,6 @@ extend Lexer {
                 );
 
                 if self.at_punct(b':') {
-                    // A bitfield (`rec_layout`): an integer type and a width, a name or none (padding).
                     r.bitf = true;
                     self.advance();
                     let w = if self.kind == TK_NUM {
@@ -3168,16 +2888,13 @@ extend Lexer {
                 } else if nm.len() == 0 && !isfn && ty.ok && adim == -1 && ty.ptr == 0 && ty.base.as_str().starts_with(
                     "__sc_anon_",
                 ) {
-                    // An anonymous struct or union member: its members are the record's (`find_member`).
                     r.fields.push(Field { name: String::new(), ty: ty.base.clone(), bits: -1 });
                     r.anon = true;
                 } else if nm.len() == 0 || isfn || !ty.ok || adim == -2 {
-                    // A nameless member of another type, a function member, or an extent with no constant.
                     r.ok = false;
                 } else {
                     let mut rt = String::new();
                     if adim >= 0 || adim == -3 {
-                        // A flexible array member (`d_name[]`) is Super-C's array of length 0.
                         rt.push_byte(b'[');
                         ty.render(&mut rt);
                         rt.format_into("; {}]", pick(adim == -3, 0i64, adim));
@@ -3205,11 +2922,8 @@ extend Lexer {
         if r.fields.len() == 0 {
             r.ok = false;
         }
-        // An attribute after the body (`} __attribute__((packed)) T;`) changes the size or the
-        // alignment, which `c_layout`'s reader compares with the declared ones.
         r.attr = self.lay_attr || self.pack_unknown;
         if self.pack.len() != 0 {
-            // A power of two up to 16, as GCC and clang take it; else the layout does not follow.
             let v = ce_cv(&self.pack, c, null, dump, 0);
             let n = if v.is_some() {
                 cv_pat(v.unwrap())
@@ -3227,9 +2941,6 @@ extend Lexer {
         c.records.push(r);
     }
 
-    // Declaration specifiers: the type part of a declaration, up to the first declarator. Returns the base
-    // type; `is_typedef` reports a leading `typedef`. A `struct`/`union`/`enum` body is skipped: only its tag
-    // is kept, and the tag becomes an opaque type if the emitted signatures need it.
     fn parse_specs(
         self: &mut Self,
         c: &mut Collected,
@@ -3265,7 +2976,6 @@ extend Lexer {
                 continue;
             }
             if t == "static" || t == "extern" || t == "register" || t == "auto" || t == "__thread" || t == "_Thread_local" {
-                // A `static inline` helper left in the header has no external symbol to call.
                 if t == "static" {
                     *is_static = true;
                 }
@@ -3311,14 +3021,10 @@ extend Lexer {
                     self.advance();
                     self.skip_noise();
                 }
-                // The attributes before the body (`struct __attribute__((packed)) s {`).
                 let lead = (self.a_packed, self.a_align, self.a_unknown);
                 let mut defined = false;
                 if self.at_punct(b'{') {
                     defined = true;
-                    // A nameless record that types a member (`union { .. } u;`) gets a name of its own, so the
-                    // member's type and the outer record's layout follow. No module declares it (`mine` is
-                    // false), so a module keeps the outer record opaque (`demote_opaque_holders`).
                     let anon = !is_enum && tag.len() == 0 && self.rec_depth != 0;
                     if anon {
                         tag.format_into("__sc_anon_{}", self.anon_n);
@@ -3328,7 +3034,6 @@ extend Lexer {
                         self.parse_enum_body(c, &tag, dump);
                     } else {
                         self.parse_record_body(c, &tag, is_union, dump);
-                        // And the attributes after it (`} __attribute__((packed));`).
                         self.a_packed = lead.0;
                         self.a_align = lead.1;
                         self.a_unknown = lead.2;
@@ -3345,12 +3050,7 @@ extend Lexer {
                     }
                 }
                 if is_enum {
-                    // A TAGGED enum defined here becomes a Super-C enum, so its tag names a type a signature
-                    // can use; anything else is an `int` as far as a call is concerned.
-                    // Named by its tag exactly when that enum is one this module emits: including at a USE
-                    // site, which carries no body and is where most of them appear.
                     if tag.len() == 0 && defined {
-                        // The typedef below names it, if one follows.
                         c.pending_agg = c.enums.len() as i32 - 1;
                         c.pending_is_enum = true;
                         ty.ok = false;
@@ -3365,23 +3065,16 @@ extend Lexer {
                 } else if defined {
                     c.pending_agg = c.records.len() as i32 - 1;
                     c.pending_is_enum = false;
-                    // Nameless until the typedef below names it.
                     ty.ok = false;
                 } else {
-                    // An anonymous struct has no name to refer to.
                     ty.ok = false;
                 }
                 named = true;
                 break;
             }
-            // The type is complete: this identifier starts the declarator. `unsigned long n` counts as
-            // complete even though no type NAME was written, or the parameter's own name is swallowed as one.
             if named || prim.len() != 0 || longs > 0 || shorts > 0 || explicit_sign {
                 break;
             }
-            // A typedef name, or a type this tool has never heard of.
-            // `size_t` means `usize` because that is what it means, not because this host happens to spell
-            // it `unsigned long`, so the standard names are consulted before the typedef table.
             if wellknown(t, &mut ty.base) {
                 named = true;
                 self.advance();
@@ -3389,7 +3082,6 @@ extend Lexer {
             }
             let ai = c.alias_of(t);
             if ai >= 0 {
-                // Copied out first: noting the opaque tag needs `&mut c`, which the alias borrow would hold.
                 let mut sub = String::new();
                 let opaque = c.aliases.at(ai as usize).opaque;
                 if opaque {
@@ -3418,13 +3110,11 @@ extend Lexer {
                 "float" => ty.base.push_str("f32"),
                 "double" => {
                     if longs > 0 {
-                        // Long double has no Super-C counterpart.
                         ty.ok = false;
                     }
                     ty.base.push_str("f64");
                 },
                 "char" => {
-                    // Bare `char` is C's string byte and Super-C's `char`; an explicitly signed one is an integer.
                     if explicit_sign {
                         int_name(1, signed, &mut ty.base);
                     } else {
@@ -3449,9 +3139,6 @@ extend Lexer {
         return ty;
     }
 
-    // One declarator: pointers, an optional name, then array/function suffixes. `name` receives the declared
-    // identifier (empty for an abstract declarator). `is_fn` reports a function declarator and `params`/
-    // `variadic` its signature.
     fn parse_declarator(
         self: &mut Self,
         c: &mut Collected,
@@ -3492,8 +3179,6 @@ extend Lexer {
             }
         }
         self.skip_noise();
-        // `T (*name)(args)`: a function pointer. The inner parenthesised declarator holds the name; the
-        // suffix that follows the group is the signature it points to.
         let mut fnptr = false;
         if self.at_punct(b'(') {
             let save = self.pos;
@@ -3530,7 +3215,6 @@ extend Lexer {
             let mut va = false;
             self.parse_params(c, &mut ps, &mut va, dump);
             if fnptr {
-                // Rendered here and carried as a signature: `fn(..) T` is already the pointer.
                 let mut sig = String::from_str("fn(");
                 let mut ok = ty.ok && !va;
                 for i in 0..ps.len() {
@@ -3538,7 +3222,6 @@ extend Lexer {
                         sig.push_str(", ");
                     }
                     sig.push_string(&ps[i].ty);
-                    // An unmodelled parameter poisons the pointer type like it does a function.
                     if ps[i].ty.as_str() == "?" {
                         ok = false;
                     }
@@ -3552,10 +3235,8 @@ extend Lexer {
             }
             *is_fn = true;
             *variadic = va;
-            *params = ps; // every caller passes an empty vector
+            *params = ps;
         }
-        // An array PARAMETER is a pointer: that is C's own rule. An array FIELD is not: its extent is its
-        // size, so the bound is carried out and the field keeps `[T; N]`.
         let mut first = true;
         while self.at_punct(b'[') {
             if decay {
@@ -3568,8 +3249,6 @@ extend Lexer {
                 continue;
             }
             self.advance();
-            // The extent: a constant expression (`ce_eval`), up to the `]` that closes it; -3 when there is
-            // none (a flexible array member), -2 when this tool cannot evaluate it.
             let s0 = self.start;
             let mut nest: u32 = 0;
             while self.kind != TK_EOF && (nest != 0 || !self.at_punct(b']')) {
@@ -3594,7 +3273,6 @@ extend Lexer {
             if first {
                 *arr_len = n;
             } else {
-                // A second dimension: not modelled.
                 *arr_len = -2;
             }
             first = false;
@@ -3603,7 +3281,6 @@ extend Lexer {
     }
 
     fn parse_params(self: &mut Self, c: &mut Collected, out: &mut Vector<Param>, variadic: &mut bool, dump: str) {
-        // '('.
         self.advance();
         let mut idx: i32 = 0;
         loop {
@@ -3631,7 +3308,6 @@ extend Lexer {
             let mut adim: i64 = -1;
             let ty = self.parse_declarator(c, &base, bc, &mut nm, &mut isfn, &mut sub, &mut va2, true, &mut adim, dump);
 
-            // `(void)` is an empty parameter list, not a parameter.
             let void_only = nm.len() == 0 && ty.ptr == 0 && ty.fnsig.len() == 0 && ty.base.as_str() == "void";
             if !void_only {
                 let mut rendered = String::new();
@@ -3654,7 +3330,6 @@ extend Lexer {
             if self.at_punct(b',') {
                 self.advance();
             } else if !self.at_punct(b')') {
-                // Something unmodelled: stop before it desynchronises the whole file.
                 break;
             }
         }
@@ -3663,10 +3338,7 @@ extend Lexer {
         }
     }
 
-    // Walk the whole preprocessed unit. Every typedef is recorded (the target's signatures are spelled with
-    // them, wherever they were declared); only declarations whose origin file is `want` are emitted.
     fn parse_unit(self: &mut Self, c: &mut Collected, want: str, extra: &Vector<String>, dump: str) {
-        // The origin test stats files, so it runs once per run of declarations from one file.
         let mut here = String::new();
         let mut mine = false;
         loop {
@@ -3679,7 +3351,6 @@ extend Lexer {
                 continue;
             }
             if self.at_punct(b'{') {
-                // A `static inline` body left in the header.
                 self.skip_group(b'{', b'}');
                 continue;
             }
@@ -3692,8 +3363,6 @@ extend Lexer {
                 here.push_str(&self.file);
                 mine = same_origin(&here, want, extra);
             }
-            // Published for parse_specs: a struct or enum BODY is parsed from inside the specifier, which is
-            // where its origin has to be known: only the target header's own records are emitted.
             c.cur_mine = mine;
             c.pending_agg = -1;
             c.saw_extern = false;
@@ -3720,8 +3389,6 @@ extend Lexer {
                     &mut adim,
                     dump,
                 );
-                // A parameter this tool could not model poisons the whole signature: a binding with a wrong
-                // type is worse than a missing one, so the function is dropped rather than guessed at.
                 let mut keep = nm.len() != 0 && !td && !st && isfn && mine && ty.ok;
                 for i in 0..ps.len() {
                     if ps[i].ty.as_str() == "?" {
@@ -3736,9 +3403,6 @@ extend Lexer {
                 if nm.len() != 0 && isfn && st {
                     c.statics.insert(String::from_str(&nm));
                 }
-                // `extern int errno;` and friends: a global the library exports. Bound by what C itself
-                // declares: a const-qualified binding becomes an extern `const` (readable), anything else a
-                // `static mut`, whose accesses carry the ordinary static-mut unsafe rules across the FFI.
                 if !keep && !td && !st && !isfn && mine && ty.ok && c.saw_extern && nm.len() != 0 && adim == -1 {
                     let mut vt = String::new();
                     ty.render(&mut vt);
@@ -3762,7 +3426,6 @@ extend Lexer {
                     } else {
                         ret.push_str("?");
                     }
-                    // Only the types: a prototype check reads no parameter name.
                     let mut tys = Vector::<Param>::with_capacity(ps.len());
                     for q in 0..ps.len() {
                         tys.push(Param { name: String::new(), ty: ps[q].ty.clone() });
@@ -3793,7 +3456,6 @@ extend Lexer {
             } else if self.at_punct(b';') {
                 self.advance();
             } else if self.kind != TK_EOF {
-                // Unmodelled: step over one token and resynchronise on the next `;`.
                 self.advance();
             }
         }
@@ -3818,8 +3480,6 @@ extend Collected {
         self.aliases.push(a);
     }
 
-    // Index the object-like macros of the `-dM` dump (`#define NAME <text>`); the first definition of
-    // a name wins. A function-like macro has `(` right after its name and is left out.
     fn index_macros(self: &mut Collected, dump: str) {
         let n = dump.len();
         let mut i: usize = 0;
@@ -3850,7 +3510,6 @@ extend Collected {
         }
     }
 
-    // The macro's replacement text from the dump `index_macros` read; empty when it has none.
     fn macro_value(self: &Collected, dump: str, name: str, out: &mut String) bool {
         let key = String::from_str(name);
         return switch self.macros.get(&key) {
@@ -3879,17 +3538,12 @@ extend Collected {
         return -1;
     }
 
-    // A typedef of a pointer-to-struct or of a struct tag keeps its own NAME as an opaque type; anything else
-    // resolves to the Super-C type it stands for.
-    // A vector typedef: its lane type (`ty`, through its typedefs) and `vec` (`Lexer.vec`) give the
-    // portable vector type it maps to (`i8x16`, `f32x4`), unknown when the lanes are not a scalar.
     fn record_vector(self: &mut Self, name: str, ty: &CType, vec: i64) {
         if self.alias_of(name) >= 0 {
             return;
         }
         let mut el = String::new();
         ty.render(&mut el);
-        // Each step follows one typedef; a chain is shorter than the alias table.
         for _ in 0..self.aliases.len() + 1 {
             let ai = self.alias_of(&el);
             if ai < 0 || self.aliases[ai as usize].opaque {
@@ -3930,8 +3584,6 @@ extend Collected {
         if is_fn || self.alias_of(name) >= 0 {
             return;
         }
-        // `typedef struct { .. } Foo;`: the body carried no tag, so the typedef IS the name. Most C
-        // libraries declare their types this way, so a nameless record must not be dropped.
         if pend >= 0 && ty.ptr == 0 && ty.fnsig.len() == 0 {
             let idx = pend as usize;
             if pend_enum && idx < self.enums.len() && self.enums[idx].tag.len() == 0 {
@@ -3957,9 +3609,6 @@ extend Collected {
         self.push_alias(Alias { name: String::from_str(name), sub: sub, opaque: opaque, ok: ty.ok || opaque });
     }
 
-    // Only the opaque tags the emitted signatures, record fields and globals mention: a header pulls in
-    // hundreds of struct names through its own includes, and binding all of them would bury the ones a
-    // caller needs.
     const fn opaque_used(self: &Self, name: str) bool {
         for i in 0..self.fns.len() {
             let f = self.fns.at(i);
@@ -3991,8 +3640,6 @@ extend Collected {
         return false;
     }
 
-    // A tag emitted as a real `pub struct`/`pub union` must not ALSO be declared opaque: one name, one
-    // definition.
     const fn record_emitted(self: &Self, tag: str) bool {
         let ri = self.record_of(tag);
         if ri < 0 {
@@ -4011,8 +3658,6 @@ extend Collected {
         return false;
     }
 
-    // A name already spoken for. C's namespaces are separate: a macro, an enumerator and a function may all
-    // be called `FOO`, but Super-C has one, so the first definition wins and the rest are left out.
     const fn name_taken(self: &Self, upto: usize, name: str) bool {
         for i in 0..self.fns.len() {
             if self.fns[i].name.as_str() == name {
@@ -4037,9 +3682,6 @@ extend Collected {
         return false;
     }
 
-    // The constants the module exposes: an anonymous enum's enumerators (C's "block of constants" idiom),
-    // then the target header's own object-like macros. Order matters: an enumerator is a real declaration
-    // and a macro is textual, so the declaration wins any name they share.
     fn collect_consts(self: &mut Self, header: str, dump: str) {
         for i in 0..self.enums.len() {
             if !self.enums[i].mine || !self.enums[i].ok || self.enums[i].tag.len() != 0 {
@@ -4073,11 +3715,6 @@ extend Collected {
         }
     }
 
-    // A record that holds an opaque type by value (directly or as an array element) has no layout
-    // Super-C can compute, so it stays opaque too, and so does every record that holds it. Each pass
-    // but the last demotes at least one record, so the record count bounds the passes. Then a
-    // function that takes or returns an opaque type by value is skipped, and so is a global of one:
-    // Super-C holds no value of a type without a layout.
     fn demote_opaque_holders(self: &mut Self) {
         self.demote_records();
         let mut i = self.fns.len();
@@ -4101,15 +3738,12 @@ extend Collected {
         }
     }
 
-    // Whether rendered type `ty` holds an opaque type by value.
     const fn opaque_value(self: &Self, ty: str) bool {
         let base = by_value_base(ty);
         return base.len() != 0 && self.opaque_named(base);
     }
 
     fn demote_records(self: &mut Self) {
-        // A `#pragma pack` below a member's alignment or a layout attribute moves members where a Super-C
-        // struct does not put them, and Super-C has no anonymous member and no bitfield.
         let mut drop = Vector::<usize>::new();
         for i in 0..self.records.len() {
             let r = &self.records[i];
@@ -4146,8 +3780,6 @@ extend Collected {
         assert(false, "each pass but the last demotes a record");
     }
 
-    // Whether `name` is a type the module binds as opaque: a tag it declares but emits neither as a
-    // record nor as an enum.
     const fn opaque_named(self: &Self, name: str) bool {
         if self.record_emitted(name) || self.enum_emitted(name) {
             return false;
@@ -4162,9 +3794,6 @@ extend Collected {
             "// Raw C bindings: every call requires `unsafe`. A struct this module cannot lay out is an opaque\n",
         );
         out.push_str("// type: use it through a pointer.\n\n");
-        // A float or string constant is an ordinary top-level item and comes first; an integer one goes
-        // into the extern block, whose C compile checks its value against the header. `@link` has to sit
-        // on the extern block itself, so it is emitted last, immediately above it.
         let mut loose = false;
         for i in 0..self.consts.len() {
             let cd = self.consts.at(i);
@@ -4204,7 +3833,6 @@ extend Collected {
             if !self.opaque_used(nm) || self.record_emitted(nm) || self.enum_emitted(nm) {
                 continue;
             }
-            // A tag C never typedef'd is `struct x` there, not `x`.
             let ai = self.alias_of(nm);
             if !(ai >= 0 && self.aliases.at(ai as usize).opaque) {
                 out.format_into("    @import(\"struct {}\")\n", nm);
@@ -4220,7 +3848,6 @@ extend Collected {
             if !e.mine || !e.ok || e.tag.len() == 0 {
                 continue;
             }
-            // An enum spells as its tag (`enum x`); one with no tag as the typedef that names it.
             if e.tagless {
                 out.format_into("    @import(\"{}\")\n", e.tag.as_str());
             }
@@ -4232,9 +3859,6 @@ extend Collected {
             }
             out.push_str("    }\n\n");
         }
-        // Inside the block, so these ARE the header's types rather than look-alikes: the emitted C uses the
-        // header's own definition and checks each field against it. A record spells as its tag
-        // (`struct x`); one with no tag spells as the typedef that names it, which the pin carries.
         for i in 0..self.records.len() {
             let r = self.records.at(i);
             if !r.mine || !r.ok || r.tag.len() == 0 {
@@ -4246,7 +3870,6 @@ extend Collected {
             }
             out.format_into("    pub {} {} {{\n", kw, r.tag.as_str());
             for j in 0..r.fields.len() {
-                // A member named by a keyword binds under its escaped name, pinned to the C member.
                 let fname = r.fields[j].name.as_str();
                 if keyword(fname) {
                     out.format_into("        @import(\"{}\")\n", fname);

@@ -1,8 +1,7 @@
-// The environment of std::platform: read, set and remove one variable, and a snapshot of every variable.
-// A value read is a copy, so a later `set` cannot change it under the reader. POSIX names the C library's
-// environment, which a concurrent `setenv` makes unsafe to read: `set` and `unset` are `unsafe` for that.
-// Windows goes through the C runtime for writes (`_wputenv_s`, which also updates the process environment
-// Win32 reads) so C code that calls `getenv` sees them. Unstable, internal to std and the compiler.
+// Process environment access: read, modify, remove, and snapshot environment variables.
+// Returned strings are copies isolated from subsequent mutations; mutating calls (`set`, `unset`)
+// are `unsafe` because POSIX `setenv`/`unsetenv` race with concurrent `getenv` reads.
+
 import std::platform::error;
 import std::platform::path;
 import string as cstring;
@@ -49,20 +48,20 @@ extern "C" "stdlib.h" {
     fn _wputenv_s(name: *const u16, value: *const u16) i32;
 }
 
-/// Every variable of the environment at one moment, in one buffer: `NAME=VALUE` entries, each ended by
-/// a NUL byte.
+/// Owned snapshot of all process environment entries stored as NUL-terminated `NAME=VALUE` bytes.
 pub struct Vars {
     text: String,
 }
 
-/// The entries of a `Vars`, in the environment's order.
+/// Iterator yielding `(name, value)` slices borrowed from a [`Vars`] snapshot in environment order.
 pub struct VarIter<'a> {
     text: str<'a>,
     pos: usize,
 }
 
-/// The value of variable `name`, or None when it is not set. InvalidInput for an empty name or one with
-/// '=' or NUL; InvalidData on Windows for a value that is not valid UTF-16.
+/// Returns a copy of environment variable `name`, or `None` if unset.
+///
+/// Errors: Returns `InvalidInput` if `name` is empty or contains `'='` or NUL.
 @platform(!windows)
 pub fn get(name: str) Result<Option<String>, IoError> {
     let np = check_name(name, IoOp::GetEnv)?;
@@ -72,8 +71,9 @@ pub fn get(name: str) Result<Option<String>, IoError> {
     }
     return Ok(Some(unsafe String::from_cstr(v)));
 }
-/// The value of variable `name`, or None when it is not set. InvalidInput for an empty name or one with
-/// '=' or NUL; InvalidData on Windows for a value that is not valid UTF-16.
+/// Returns a UTF-8 copy of environment variable `name`, or `None` if unset.
+///
+/// Errors: Returns `InvalidInput` for an invalid name or `InvalidData` for ill-formed UTF-16.
 @platform(windows)
 pub fn get(name: str) Result<Option<String>, IoError> {
     let np = check_name(name, IoOp::GetEnv)?;
@@ -81,7 +81,6 @@ pub fn get(name: str) Result<Option<String>, IoError> {
     let mut big = Vector::<u16>::new();
     let mut cap: u32 = 512;
     let mut buf: *mut u16 = &mut small[0];
-    // At most two passes: the second has the size the first reported, unless the variable grew between.
     for _ in 0..4 {
         unsafe SetLastError(0);
         let n = unsafe GetEnvironmentVariableW(np.ptr(), buf, cap);
@@ -107,9 +106,11 @@ pub fn get(name: str) Result<Option<String>, IoError> {
     return Err(IoError::new(IoErrorKind::Other, IoOp::GetEnv));
 }
 
-/// Set variable `name` to `value`, replacing any value. InvalidInput for an empty name or one with '=',
-/// or a NUL in either. On Windows an empty value removes the variable, as the C runtime does.
-/// Safety: no other thread reads or writes the environment while the call runs.
+/// Sets environment variable `name` to `value`.
+///
+/// Errors: Returns `InvalidInput` if `name` is empty/contains `'='` or either string contains NUL.
+///
+/// Safety: No other thread may concurrently read or mutate the process environment.
 @platform(!windows)
 pub unsafe fn set(name: str, value: str) Result<Unit, IoError> {
     let n = check_name(name, IoOp::SetEnv)?;
@@ -119,9 +120,11 @@ pub unsafe fn set(name: str, value: str) Result<Unit, IoError> {
     }
     return Ok(Unit {});
 }
-/// Set variable `name` to `value`, replacing any value. InvalidInput for an empty name or one with '=',
-/// or a NUL in either. On Windows an empty value removes the variable, as the C runtime does.
-/// Safety: no other thread reads or writes the environment while the call runs.
+/// Sets environment variable `name` to `value` (an empty `value` removes the variable on Windows).
+///
+/// Errors: Returns `InvalidInput` for invalid inputs or OS errors from `_wputenv_s`.
+///
+/// Safety: No other thread may concurrently read or mutate the process environment.
 @platform(windows)
 pub unsafe fn set(name: str, value: str) Result<Unit, IoError> {
     let n = check_name(name, IoOp::SetEnv)?;
@@ -129,9 +132,11 @@ pub unsafe fn set(name: str, value: str) Result<Unit, IoError> {
     return crt_result(_wputenv_s(n.ptr(), v.ptr()), IoOp::SetEnv);
 }
 
-/// Remove variable `name`; removing an unset variable succeeds. InvalidInput for an empty name or one with
-/// '=' or NUL.
-/// Safety: no other thread reads or writes the environment while the call runs.
+/// Removes environment variable `name`.
+///
+/// Errors: Returns `InvalidInput` if `name` is empty or contains `'='` or NUL.
+///
+/// Safety: No other thread may concurrently read or mutate the process environment.
 @platform(!windows)
 pub unsafe fn unset(name: str) Result<Unit, IoError> {
     let n = check_name(name, IoOp::UnsetEnv)?;
@@ -140,9 +145,11 @@ pub unsafe fn unset(name: str) Result<Unit, IoError> {
     }
     return Ok(Unit {});
 }
-/// Remove variable `name`; removing an unset variable succeeds. InvalidInput for an empty name or one with
-/// '=' or NUL.
-/// Safety: no other thread reads or writes the environment while the call runs.
+/// Removes environment variable `name`.
+///
+/// Errors: Returns `InvalidInput` for invalid names or OS errors from `_wputenv_s`.
+///
+/// Safety: No other thread may concurrently read or mutate the process environment.
 @platform(windows)
 pub unsafe fn unset(name: str) Result<Unit, IoError> {
     let n = check_name(name, IoOp::UnsetEnv)?;
@@ -150,12 +157,11 @@ pub unsafe fn unset(name: str) Result<Unit, IoError> {
     return crt_result(_wputenv_s(n.ptr(), &empty[0]), IoOp::UnsetEnv);
 }
 
-/// A copy of every variable: one allocation that grows geometrically, none per variable.
+/// Captures a snapshot of all process environment variables in a single contiguous buffer.
 @platform(!windows)
 pub fn vars() Result<Vars, IoError> {
     let mut text = String::new();
     let mut p = unsafe environ();
-    // Bounded by the null entry that ends the array.
     while p != null && unsafe *p != null {
         let e = unsafe *p;
         text.push_bytes(unsafe Slice::<u8> { ptr: e as *const u8, len: cstring::strlen(e) });
@@ -164,7 +170,9 @@ pub fn vars() Result<Vars, IoError> {
     }
     return Ok(Vars::adopt(text));
 }
-/// A copy of every variable: one allocation that grows geometrically, none per variable.
+/// Captures a UTF-8 snapshot of all process environment variables in a single contiguous buffer.
+///
+/// Errors: Returns `InvalidData` if any environment entry contains unpaired UTF-16 surrogates.
 @platform(windows)
 pub fn vars() Result<Vars, IoError> {
     let block = unsafe GetEnvironmentStringsW();
@@ -174,7 +182,6 @@ pub fn vars() Result<Vars, IoError> {
     let mut text = String::new();
     let mut p: *const u16 = block;
     let mut bad = false;
-    // Bounded by the empty entry that ends the block.
     while unsafe *p != 0 {
         let entry = unsafe path::wide_view(p);
         bad = bad || path::push_wide(&mut text, entry, false, IoOp::GetEnv).is_err();
@@ -188,26 +195,28 @@ pub fn vars() Result<Vars, IoError> {
     return Ok(Vars::adopt(text));
 }
 
-/// The C library's environment array, ended by a null entry: what a spawned child inherits.
-/// Safety: no other thread writes the environment while the caller reads the array.
+/// Returns the C library's NULL-terminated `environ` pointer array.
+///
+/// Safety: No other thread may mutate the process environment while the caller reads the array.
 @platform(macos | ios)
 pub unsafe fn environ() *const *mut char {
     return *_NSGetEnviron();
 }
-/// The C library's environment array, ended by a null entry: what a spawned child inherits.
-/// Safety: no other thread writes the environment while the caller reads the array.
+/// Returns the C library's NULL-terminated `environ` pointer array.
+///
+/// Safety: No other thread may mutate the process environment while the caller reads the array.
 @platform(linux | android)
 pub unsafe fn environ() *const *mut char {
     return c_environ;
 }
-/// The C library's environment array, ended by a null entry: what a spawned child inherits.
-/// Safety: no other thread writes the environment while the caller reads the array.
+/// Returns the C library's NULL-terminated `environ` pointer array.
+///
+/// Safety: No other thread may mutate the process environment while the caller reads the array.
 @platform(wasm)
 pub unsafe fn environ() *const *mut char {
     return __wasilibc_get_environ();
 }
 
-// The native form of variable name `name`: InvalidInput when it is empty or holds '=' or NUL.
 fn check_name(name: str, op: IoOp) Result<path::NativePath, IoError> {
     if name.len() == 0 || name.find_byte(b'=') >= 0 {
         return Err(IoError::new(IoErrorKind::InvalidInput, op));
@@ -215,8 +224,6 @@ fn check_name(name: str, op: IoOp) Result<path::NativePath, IoError> {
     return path::native(name, op);
 }
 
-// The result of a C runtime call that returns an errno value (`errno_t`): EINVAL is InvalidInput, any
-// other failure (ENOMEM) OutOfMemory.
 @platform(windows)
 fn crt_result(rc: i32, op: IoOp) Result<Unit, IoError> {
     if rc == 0 {
@@ -234,7 +241,7 @@ extend Vars {
     const fn adopt(text: String) Vars {
         return Vars { text: text };
     }
-    /// The entries, as (name, value) views into the snapshot.
+    /// Returns an iterator yielding `(name, value)` views into this snapshot.
     pub const fn iter(self: &Vars) VarIter {
         return VarIter::start(&self.text);
     }
@@ -244,16 +251,13 @@ extend<'a> VarIter<'a> {
     const fn start(text: str<'a>) VarIter<'a> {
         return VarIter::<'a> { text: text, pos: 0 };
     }
-    /// The next (name, value) pair; None after the last. The name ends at the first '=' after its first
-    /// byte (a Windows drive variable such as `=C:` keeps its leading '='); an entry without '=' has an
-    /// empty value.
+    /// Returns the next `(name, value)` pair, or `None` after the final entry.
     pub const fn next(self: &mut VarIter<'a>) Option<(str<'a>, str<'a>)> {
         if self.pos >= self.text.len() {
             return None;
         }
         let start = self.pos;
         let mut end = start;
-        // Bounded by the snapshot's length.
         while self.text.byte_at(end) != 0 {
             end += 1;
         }

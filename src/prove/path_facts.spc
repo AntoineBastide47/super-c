@@ -1,9 +1,8 @@
-// Incremental, trail-based per-path congruence closure and integer difference/interval bounds.
-//
-// Synced against a path's condition list `pc` via longest-common-prefix undo/replay so consecutive
-// obligations along the same or nearby paths update in O(delta). Every inference rule matches the
-// exact-integer and congruence semantics of `kernel.spc` and `terms.spc`; floating-point ops are
-// excluded so IEEE-754 NaN/signed-zero rules stay with the bit-blaster.
+// Incremental trail-based congruence closure and integer difference/interval bounds over path conditions.
+// Synced against a path's condition list via longest-common-prefix undo/replay in O(delta).
+// Rules match exact-integer and congruence semantics of `kernel.spc` and `terms.spc`;
+// floating-point operations are excluded so IEEE-754 NaN and signed-zero rules remain with `blast.spc`.
+
 import prove::terms as *;
 
 const PF_TERMS_MAX: usize = 512;
@@ -33,18 +32,18 @@ struct PfBndUndo {
     hi: i64,
 }
 
+/// Trail-based per-path congruence closure, linear definitions, and `i64` interval/difference bounds.
+/// Uses union-by-size without path compression plus circular class lists so every undo is O(1) exact.
 pub(package) struct PathFacts {
     pc: Vector<u32>,
     marks: Vector<PfMark>,
     pub(package) unsat: bool,
     pub(package) gen: u32,
     pub(package) last_work: u32,
-    // Union-find (union-by-size, no path compression -> O(1) exact undo) + circular class list.
     uf_par: Vector<u32>,
     uf_sz: Vector<u32>,
     c_next: Vector<u32>,
     uf_log: Vector<u32>,
-    // Congruence closure: registered terms, per-term use lists, and signature table.
     reg_flag: Vector<bool>,
     reg_log: Vector<u32>,
     use_head: Vector<u32>,
@@ -54,29 +53,24 @@ pub(package) struct PathFacts {
     sig_tbl: HashU64U32,
     sig_log_k: Vector<u64>,
     sig_log_v: Vector<u32>,
-    // Directed linear definitions (`atom == linear_expr`) for O(1) algebraic rewriting.
     lin_def: Vector<u32>,
     lin_log_t: Vector<u32>,
     lin_log_v: Vector<u32>,
-    // Per-class-representative i64 interval bounds.
     has_lo: Vector<bool>,
     has_hi: Vector<bool>,
     lo: Vector<i64>,
     hi: Vector<i64>,
     bnd_log: Vector<PfBndUndo>,
-    // Directed difference edges `u - to <= w` (singly linked per source term `u`).
     diff_head: Vector<u32>,
     diff_to: Vector<u32>,
     diff_w: Vector<i64>,
     diff_next: Vector<u32>,
     diff_log: Vector<u32>,
-    // Boolean truth values per class rep (0 unknown, 1 false, 2 true) and disequalities.
     bval: Vector<u8>,
     bool_log_t: Vector<u32>,
     bool_log_v: Vector<u8>,
     neq_a: Vector<u32>,
     neq_b: Vector<u32>,
-    // Reusable scratch (zero allocation on query hot path).
     pending_a: Vector<u32>,
     pending_b: Vector<u32>,
     lin_buf: Vector<LinTerm>,
@@ -306,7 +300,6 @@ extend PathFacts {
         };
     }
 
-    // Look up a registered term congruent to `t` modulo `PathFacts` equalities (read-only).
     pub(package) fn lookup_cong(self: &Self, tm: &Terms, t: u32) u32 {
         if !is_cc_op(tm.ref_at(t).op) {
             return NONE;
@@ -352,7 +345,7 @@ extend PathFacts {
             let ra = self.uf_par[rb as usize];
             self.uf_par.set(rb as usize, rb);
             self.uf_sz.set(ra as usize, self.uf_sz[ra as usize] - self.uf_sz[rb as usize]);
-            // Circular list splice is self-inverse.
+            // Circular list splice is self-inverse, restoring both pre-merge class rings in O(1).
             let na = self.c_next[ra as usize];
             let nb = self.c_next[rb as usize];
             self.c_next.set(ra as usize, nb);
@@ -406,7 +399,6 @@ extend PathFacts {
     pub(package) fn sync(self: &mut Self, tm: &Terms, pc: &Vector<u32>) {
         self.last_work = 0;
         self.ensure_cap(tm);
-        // Seed boolean constants' truth values once per reset.
         if tm.true_id != NONE && tm.true_id as usize < self.bval.len() && self.bval[tm.true_id as usize] != 2 {
             self.bval.set(tm.true_id as usize, 2);
         }
@@ -668,7 +660,6 @@ extend PathFacts {
                 ra = rb;
                 rb = tmp;
             }
-            // Perform union-by-size and splice circular class lists.
             self.uf_par.set(rb as usize, ra);
             self.uf_sz.set(ra as usize, self.uf_sz[ra as usize] + self.uf_sz[rb as usize]);
             let na = self.c_next[ra as usize];
@@ -676,7 +667,6 @@ extend PathFacts {
             self.c_next.set(ra as usize, nb);
             self.c_next.set(rb as usize, na);
             self.uf_log.push(rb);
-            // Propagate boolean truth values and interval bounds from `rb` to `ra`.
             let bv = self.bval[rb as usize];
             if bv != 0 {
                 self.set_bval(ra, bv);
@@ -687,11 +677,9 @@ extend PathFacts {
             if self.has_hi[rb as usize] {
                 self.tighten_hi(ra, self.hi[rb as usize]);
             }
-            // Propagate linear definition onto representative if present.
             if self.lin_def[ra as usize] == NONE && self.lin_def[rb as usize] != NONE {
                 self.set_lin_def(ra, self.lin_def[rb as usize]);
             }
-            // Re-index parents of every member of the combined class so newly congruent terms merge.
             let mut cur = rb;
             let mut visited: usize = 0;
             while visited < 64 {
@@ -841,7 +829,6 @@ extend PathFacts {
                 }
                 self.neq_a.push(xa);
                 self.neq_b.push(xb);
-                // Tighten `x >= k && x != k` -> `x >= k + 1` (and symmetric upper bound).
                 if ints {
                     let ta = tm.ref_at(xa);
                     let tb = tm.ref_at(xb);
@@ -909,8 +896,8 @@ extend PathFacts {
         );
     }
 
-    // Expand `c * t` into `out` (and constant `k`) using exact linear ops, union-find
-    // representatives, and path linear definitions `lin_def` (cycle-safe via `vis_atoms`).
+    /// Expands `c * t` into linear terms `out` and constant `k` modulo class representatives and
+    /// path `lin_def` equalities, using `vis_atoms` to break cyclic definitions.
     pub(package) fn expand_lin_into(
         self: &mut Self,
         tm: &Terms,
@@ -983,7 +970,6 @@ extend PathFacts {
                 }
             }
             let r = self.find(t);
-            // Try `lin_def` on `t` or its representative `r` (guarded against cycles).
             let mut def = if t as usize < self.lin_def.len() {
                 self.lin_def[t as usize]
             } else {
@@ -998,7 +984,6 @@ extend PathFacts {
                 self.vis_atoms.pop();
                 return ok;
             }
-            // If the class is pinned to a single constant `lo == hi`, fold it directly.
             if r as usize < self.has_lo.len() && self.has_lo[r as usize] && self.has_hi[r as usize] && self.lo[r as usize] == self.hi[r as usize] {
                 return add_product(k, c, Num::from_i64(self.lo[r as usize]));
             }
@@ -1009,8 +994,7 @@ extend PathFacts {
         return true;
     }
 
-    // Whether `PathFacts` entails `a == b` via exact linear algebra modulo class representatives
-    // and path `lin_def` equalities.
+    /// Reports whether path equalities and `lin_def` rewrites entail `a == b`.
     pub(package) fn entails_lin_eq(self: &mut Self, tm: &Terms, a: u32, b: u32) bool {
         if !tm.is_int(a) || !tm.is_int(b) {
             return false;
@@ -1034,7 +1018,6 @@ extend PathFacts {
         return res;
     }
 
-    // Bounded BFS over difference edges `u - v <= w` across equivalence-class members.
     fn diff_reaches(self: &mut Self, src_rep: u32, dst_rep: u32, bound: i128) bool {
         if src_rep == dst_rep {
             return 0i128 <= bound;
@@ -1056,7 +1039,6 @@ extend PathFacts {
             if dep >= PF_BFS_DEPTH {
                 continue;
             }
-            // Walk members of `cur_rep`'s equivalence class (capped).
             let mut m = cur_rep;
             let mut mlim: usize = 0;
             while mlim < 16 {
@@ -1204,7 +1186,7 @@ extend PathFacts {
         return false;
     }
 
-    // Whether `PathFacts` entails `a - b + off <= 0` for integer terms `a, b`.
+    /// Reports whether path interval/difference bounds and equalities entail `a - b + off <= 0`.
     pub(package) fn entails_le(self: &mut Self, tm: &Terms, a: u32, b: u32, off: i64) bool {
         if self.unsat {
             return true;
@@ -1229,7 +1211,7 @@ extend PathFacts {
         return res;
     }
 
-    // Whether `PathFacts` entails `x >= c` (zero term allocation).
+    /// Reports whether path bounds entail `x >= c` without allocating terms.
     pub(package) fn entails_ge_const(self: &mut Self, tm: &Terms, x: u32, c: i64) bool {
         if self.unsat {
             return true;

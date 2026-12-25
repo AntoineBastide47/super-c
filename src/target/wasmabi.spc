@@ -1,45 +1,37 @@
-// The basic C ABI of wasm32 (the tool conventions' BasicCABI.md) over a LIR signature: how each parameter
-// and the result pass as wasm values. A scalar passes as its wasm type (i8 and i16 as i32, extended as
-// `SIG_SEXT` says), i128 as two i64, an aggregate with one scalar leaf at offset 0 of its own size and
-// alignment as that scalar, an empty aggregate not at all, any other aggregate through a pointer to a
-// caller's copy. An i128 result and a result in memory return through a pointer prepended to the
-// parameters. Variadic arguments go in a buffer of the caller's, whose pointer is the last parameter. A
-// vector is an aggregate of its lanes, but a 16-byte one passes as v128 where C holds vectors in vector
-// registers (`vregs`, the package's `vec_regs`).
+// Wasm32 Basic C ABI classifier over LIR signatures, plus optional multi-value return promotion.
+// Maps each parameter and return into `Pass` kinds and encodes the resulting wasm function type.
+// Single-scalar aggregates pass directly as their leaf; `i128` passes as two `i64`s and returns
+// via prepended sret pointer unless `classify_mv` promotes it to `P_MULTI`.
 import lir::ir as *;
 import target::wasm as w;
 import ast::ast as ast;
 import codegen::obj as ob;
 
-/// How one value passes.
-pub(package) const P_SKIP: u8 = 0; // nothing: an empty aggregate, or no result
-pub(package) const P_DIRECT: u8 = 1; // one wasm value of LIR scalar type `ty`
-pub(package) const P_I128: u8 = 2; // two i64, the low half first
-pub(package) const P_REF: u8 = 3; // a pointer to the bytes (a parameter), or the prepended pointer (the result)
-pub(package) const P_V128: u8 = 4; // one v128
-pub(package) const P_MULTI: u8 = 5; // 1..4 wasm values returned directly (`mret_n`, `mret_ty`, `mret_off`)
+pub(package) const P_SKIP: u8 = 0; /// empty aggregate or void return
+pub(package) const P_DIRECT: u8 = 1; /// single scalar wasm value of type `ty`
+pub(package) const P_I128: u8 = 2; /// two `i64` values, low half first
+pub(package) const P_REF: u8 = 3; /// pointer to caller copy (or prepended sret pointer)
+pub(package) const P_V128: u8 = 4; /// single `v128` value
+pub(package) const P_MULTI: u8 = 5; /// 1–4 wasm values returned directly via `mret_*`
 
-/// The passing of one parameter or the result: its kind, its LIR scalar type (P_DIRECT: the value's, or
-/// an aggregate's leaf), and whether the scalar is an aggregate's leaf (it moves through memory).
 pub(package) struct Pass {
     pub(package) kind: u8,
     pub(package) ty: u8,
-    pub(package) leaf: bool,
-    pub(package) sext: bool, // an i8 or i16 that extends signed
+    pub(package) leaf: bool, /// scalar extracted from a single-leaf aggregate
+    pub(package) sext: bool, /// `i8`/`i16` sign-extended to `i32`
 }
 
 extend Pass as Copy {}
 
-/// A signature's passing: per LIR parameter, then the result.
 pub(package) struct WSig {
     pub(package) params: Vector<Pass>,
     pub(package) ret: Pass,
     pub(package) mret_n: u8,
     pub(package) mret_ty: [u8; 4],
     pub(package) mret_off: [u32; 4],
-    pub(package) nfixed: u32, // the fixed parameters; the rest are variadic
+    pub(package) nfixed: u32,
     pub(package) variadic: bool,
-    pub(package) unknown: bool, // an aggregate whose leaves its layout does not give
+    pub(package) unknown: bool, /// true if an aggregate lacks leaf layout metadata
 }
 
 extend WSig {
@@ -56,13 +48,12 @@ extend WSig {
         };
     }
 
-    /// Whether the result returns through a prepended pointer.
+    /// Return true when the result travels through a prepended pointer parameter.
     pub(package) const fn sret(self: &Self) bool {
         return self.ret.kind == P_REF || self.ret.kind == P_I128;
     }
 }
 
-/// The wasm value type of LIR scalar type `t` (pointers are 32-bit).
 pub(package) const fn wtype(t: u8) u8 {
     if t == T_I64 {
         return w::I64;
@@ -73,13 +64,11 @@ pub(package) const fn wtype(t: u8) u8 {
     return ast::pick(t == T_F64, w::F64, w::I32);
 }
 
-/// The passing of signature `sig` of body `b` into `out`.
 pub(package) fn classify(b: &Body, sig: u32, vregs: u32, out: &mut WSig) {
     classify_mv(b, sig, vregs, false, out);
 }
 
-/// Like `classify`, promoting eligible `sret` results (`i128` and aggregates up to 16 bytes) to direct
-/// wasm values (`P_MULTI`) when `mv` is true.
+/// Classify `sig` into `out`; when `mv` is true, promote `i128` and 1–16 byte aggregate returns from sret to `P_MULTI` direct wasm results.
 pub(package) fn classify_mv(b: &Body, sig: u32, vregs: u32, mv: bool, out: &mut WSig) {
     let np = b.pool[sig as usize];
     let nf = b.pool[sig as usize + 1];
@@ -150,7 +139,6 @@ pub(package) fn classify_mv(b: &Body, sig: u32, vregs: u32, mv: bool, out: &mut 
     }
 }
 
-// The passing of signature type `pt`.
 const fn pass(b: &Body, pt: u32, vregs: u32, unknown: &mut bool) Pass {
     if (pt & AGG) == 0 {
         let t = pt as u8;
@@ -188,7 +176,7 @@ const fn pass(b: &Body, pt: u32, vregs: u32, unknown: &mut bool) Pass {
     return Pass { kind: P_REF, ty: T_NONE, leaf: false, sext: false };
 }
 
-/// The wasm function type of `s` (its parameters, then its results) into `out`.
+/// Encode `s` as a binary wasm function type (param count + types, result count + types) into `out`.
 pub(package) fn encode(s: &WSig, out: &mut Vector<u8>) {
     out.truncate(0);
     let mut ps = Vector::<u8>::new();
@@ -229,8 +217,7 @@ pub(package) fn encode(s: &WSig, out: &mut Vector<u8>) {
     }
 }
 
-/// The bytes and alignment variadic argument of LIR type `pt` takes in the buffer: a scalar its own (at
-/// least 4), an aggregate passed through a pointer the pointer's.
+/// Return `(size, align)` for variadic argument `pt` in the caller's varargs buffer.
 pub(package) const fn va_slot(b: &Body, pt: u32, vregs: u32) (u32, u32) {
     let mut unk = false;
     let p = pass(b, pt, vregs, &mut unk);

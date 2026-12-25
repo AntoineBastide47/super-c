@@ -1,32 +1,35 @@
-// Exponential, trigonometric and reciprocal trigonometric functions on float scalars and vectors,
-// component by component. Each calls the matching C library function (`sin`, `pow`, ..) with a fixed
-// operation order and fixed constants, so results are identical bit for bit with the same C library.
+// Exponential, logarithmic, trigonometric, hyperbolic, and reciprocal trigonometric functions on floats.
+// Operations run component-wise with fixed evaluation order and constants; `f32`/`f64` delegate to libc
+// and `Float<E, F>` delegates to `std::math::wide`.
+
 import std::math::scalar as *;
 import std::math::vec as *;
 
-/// A value `exp`, `log` and `sqrt` take: a float scalar, vector or quaternion.
+/// Types accepted by [`exp`], [`log`], and [`sqrt`]: float scalars, vectors, and quaternions.
 pub interface Exponential: Copy {
+    /// Returns `e^self`.
     fn exp(self: Self) Self;
+    /// Returns the natural logarithm of `self`.
     fn log(self: Self) Self;
+    /// Returns the square root of `self`.
     fn sqrt(self: Self) Self;
 }
 
-/// e raised to each component (C `exp`).
+/// Returns `e^x` component-wise (or quaternion exponential for quaternions).
 pub fn exp<G: Exponential>(x: G) G {
     return x.exp();
 }
 
-/// The natural logarithm of each component (C `log`).
+/// Returns the natural logarithm of `x` component-wise (or quaternion logarithm for quaternions).
 pub fn log<G: Exponential>(x: G) G {
     return x.log();
 }
 
-/// The square root of each component (C `sqrt`).
+/// Returns the square root of `x` component-wise (or quaternion square root for quaternions).
 pub fn sqrt<G: Exponential>(x: G) G {
     return x.sqrt();
 }
 
-// On a `T: Float`, `self.exp()` and `self.sqrt()` call the bound's `Float` methods, not this conformance.
 extend<T: Float> T as Exponential {
     pub fn exp(self: T) T {
         return self.exp();
@@ -63,18 +66,17 @@ extend<T: Float, const N: usize> Vec<T, N> as Exponential {
     }
 }
 
-/// The exponents `pow(base, exponent)` takes for a base of type `Self`.
+/// Exponentiation contract for [`pow`] with exponent type `E`.
 pub interface Pow<E>: Copy {
+    /// Raises `self` to `exponent`.
     fn pow(self: Self, exponent: E) Self;
 }
 
-/// Each component of `base` raised to the matching component of `exponent` (C `pow`), or a quaternion
-/// raised to a scalar.
+/// Raises each component of `base` to `exponent`, or raises a quaternion to a scalar exponent.
 pub fn pow<G: Pow<E>, E>(base: G, exponent: E) G {
     return base.pow(exponent);
 }
 
-// On a `T: Float`, `self.pow(e)` calls the bound's `Float::pow`, not this conformance.
 extend<T: Float> T as Pow<T> {
     pub fn pow(self: T, exponent: T) T {
         return self.pow(exponent);
@@ -91,7 +93,7 @@ extend<T: Float, const N: usize> Vec<T, N> as Pow<Vec<T, N>> {
     }
 }
 
-/// 2 raised to each component (C `exp2`).
+/// Returns `2^x` component-wise.
 pub fn exp2<T: Float, G: Gen<T>>(x: G) G {
     let mut r = x;
     for i in 0..G::len() {
@@ -100,7 +102,7 @@ pub fn exp2<T: Float, G: Gen<T>>(x: G) G {
     return r;
 }
 
-/// The base-2 logarithm of each component (C `log2`).
+/// Returns the base-2 logarithm of `x` component-wise.
 pub fn log2<T: Float, G: Gen<T>>(x: G) G {
     let mut r = x;
     for i in 0..G::len() {
@@ -109,7 +111,7 @@ pub fn log2<T: Float, G: Gen<T>>(x: G) G {
     return r;
 }
 
-/// `1 / sqrt(x)` for each component.
+/// Returns `1 / sqrt(x)` component-wise.
 pub fn inversesqrt<T: Float, G: Gen<T>>(x: G) G {
     let mut r = x;
     for i in 0..G::len() {
@@ -118,7 +120,7 @@ pub fn inversesqrt<T: Float, G: Gen<T>>(x: G) G {
     return r;
 }
 
-/// Each component times `T(0.01745329251994329576923690768489)`.
+/// Converts angles from degrees to radians component-wise.
 pub fn radians<T: Float, G: Gen<T>>(degrees: G) G {
     let k = T::from_decimal(
         0.01745329251994329576923690768489,
@@ -131,7 +133,7 @@ pub fn radians<T: Float, G: Gen<T>>(degrees: G) G {
     return r;
 }
 
-/// Each component times `T(57.295779513082320876798154814105)`.
+/// Converts angles from radians to degrees component-wise.
 pub fn degrees<T: Float, G: Gen<T>>(radians: G) G {
     let k = T::from_decimal(
         57.295779513082320876798154814105,
@@ -144,7 +146,7 @@ pub fn degrees<T: Float, G: Gen<T>>(radians: G) G {
     return r;
 }
 
-/// The sine of each component, in radians (C `sin`).
+/// Returns the sine of `angle` (in radians) component-wise.
 pub fn sin<T: Float, G: Gen<T>>(angle: G) G {
     let mut r = angle;
     for i in 0..G::len() {
@@ -153,7 +155,7 @@ pub fn sin<T: Float, G: Gen<T>>(angle: G) G {
     return r;
 }
 
-/// The cosine of each component, in radians (C `cos`).
+/// Returns the cosine of `angle` (in radians) component-wise.
 pub fn cos<T: Float, G: Gen<T>>(angle: G) G {
     let mut r = angle;
     for i in 0..G::len() {
@@ -162,7 +164,7 @@ pub fn cos<T: Float, G: Gen<T>>(angle: G) G {
     return r;
 }
 
-/// The tangent of each component, in radians (C `tan`).
+/// Returns the tangent of `angle` (in radians) component-wise.
 pub fn tan<T: Float, G: Gen<T>>(angle: G) G {
     let mut r = angle;
     for i in 0..G::len() {
@@ -171,7 +173,7 @@ pub fn tan<T: Float, G: Gen<T>>(angle: G) G {
     return r;
 }
 
-/// The arc sine of each component (C `asin`): NaN outside [-1, 1].
+/// Returns the arc sine of `x` in radians component-wise (NaN outside `[-1, 1]`).
 pub fn asin<T: Float, G: Gen<T>>(x: G) G {
     let mut r = x;
     for i in 0..G::len() {
@@ -180,7 +182,7 @@ pub fn asin<T: Float, G: Gen<T>>(x: G) G {
     return r;
 }
 
-/// The arc cosine of each component (C `acos`): NaN outside [-1, 1].
+/// Returns the arc cosine of `x` in radians component-wise (NaN outside `[-1, 1]`).
 pub fn acos<T: Float, G: Gen<T>>(x: G) G {
     let mut r = x;
     for i in 0..G::len() {
@@ -189,7 +191,7 @@ pub fn acos<T: Float, G: Gen<T>>(x: G) G {
     return r;
 }
 
-/// The arc tangent of each component (C `atan`): in [-pi/2, pi/2].
+/// Returns the arc tangent of `y_over_x` in `[-pi/2, pi/2]` component-wise.
 pub fn atan<T: Float, G: Gen<T>>(y_over_x: G) G {
     let mut r = y_over_x;
     for i in 0..G::len() {
@@ -198,7 +200,7 @@ pub fn atan<T: Float, G: Gen<T>>(y_over_x: G) G {
     return r;
 }
 
-/// The angle of each (x, y) component pair in [-pi, pi] (C `atan2`).
+/// Returns the four-quadrant arc tangent of `(y, x)` in `[-pi, pi]` component-wise.
 pub fn atan2<T: Float, G: Gen<T>>(y: G, x: G) G {
     let mut r = y;
     for i in 0..G::len() {
@@ -207,7 +209,7 @@ pub fn atan2<T: Float, G: Gen<T>>(y: G, x: G) G {
     return r;
 }
 
-/// The hyperbolic sine of each component (C `sinh`).
+/// Returns the hyperbolic sine of `angle` component-wise.
 pub fn sinh<T: Float, G: Gen<T>>(angle: G) G {
     let mut r = angle;
     for i in 0..G::len() {
@@ -216,7 +218,7 @@ pub fn sinh<T: Float, G: Gen<T>>(angle: G) G {
     return r;
 }
 
-/// The hyperbolic cosine of each component (C `cosh`).
+/// Returns the hyperbolic cosine of `angle` component-wise.
 pub fn cosh<T: Float, G: Gen<T>>(angle: G) G {
     let mut r = angle;
     for i in 0..G::len() {
@@ -225,7 +227,7 @@ pub fn cosh<T: Float, G: Gen<T>>(angle: G) G {
     return r;
 }
 
-/// The hyperbolic tangent of each component (C `tanh`).
+/// Returns the hyperbolic tangent of `angle` component-wise.
 pub fn tanh<T: Float, G: Gen<T>>(angle: G) G {
     let mut r = angle;
     for i in 0..G::len() {
@@ -234,7 +236,7 @@ pub fn tanh<T: Float, G: Gen<T>>(angle: G) G {
     return r;
 }
 
-/// The inverse hyperbolic sine of each component (C `asinh`).
+/// Returns the inverse hyperbolic sine of `x` component-wise.
 pub fn asinh<T: Float, G: Gen<T>>(x: G) G {
     let mut r = x;
     for i in 0..G::len() {
@@ -243,7 +245,7 @@ pub fn asinh<T: Float, G: Gen<T>>(x: G) G {
     return r;
 }
 
-/// The inverse hyperbolic cosine of each component (C `acosh`): NaN below 1.
+/// Returns the inverse hyperbolic cosine of `x` component-wise (NaN below `1`).
 pub fn acosh<T: Float, G: Gen<T>>(x: G) G {
     let mut r = x;
     for i in 0..G::len() {
@@ -252,7 +254,7 @@ pub fn acosh<T: Float, G: Gen<T>>(x: G) G {
     return r;
 }
 
-/// The inverse hyperbolic tangent of each component (C `atanh`): NaN outside [-1, 1].
+/// Returns the inverse hyperbolic tangent of `x` component-wise (NaN outside `[-1, 1]`).
 pub fn atanh<T: Float, G: Gen<T>>(x: G) G {
     let mut r = x;
     for i in 0..G::len() {
@@ -261,7 +263,7 @@ pub fn atanh<T: Float, G: Gen<T>>(x: G) G {
     return r;
 }
 
-/// `1 / cos(angle)`, component by component.
+/// Returns `1 / cos(angle)` component-wise.
 pub fn sec<T: Float, G: Gen<T>>(angle: G) G {
     let mut r = angle;
     for i in 0..G::len() {
@@ -270,7 +272,7 @@ pub fn sec<T: Float, G: Gen<T>>(angle: G) G {
     return r;
 }
 
-/// `1 / sin(angle)`, component by component.
+/// Returns `1 / sin(angle)` component-wise.
 pub fn csc<T: Float, G: Gen<T>>(angle: G) G {
     let mut r = angle;
     for i in 0..G::len() {
@@ -279,7 +281,7 @@ pub fn csc<T: Float, G: Gen<T>>(angle: G) G {
     return r;
 }
 
-/// `tan(T(pi / 2) - angle)`, component by component.
+/// Returns `tan(pi / 2 - angle)` component-wise.
 pub fn cot<T: Float, G: Gen<T>>(angle: G) G {
     let pi_over_2 = T::from_decimal(
         3.1415926535897932384626433832795 / 2.0,
@@ -292,7 +294,7 @@ pub fn cot<T: Float, G: Gen<T>>(angle: G) G {
     return r;
 }
 
-/// `acos(1 / x)`, component by component.
+/// Returns `acos(1 / x)` component-wise.
 pub fn asec<T: Float, G: Gen<T>>(x: G) G {
     let mut r = x;
     for i in 0..G::len() {
@@ -301,7 +303,7 @@ pub fn asec<T: Float, G: Gen<T>>(x: G) G {
     return r;
 }
 
-/// `asin(1 / x)`, component by component.
+/// Returns `asin(1 / x)` component-wise.
 pub fn acsc<T: Float, G: Gen<T>>(x: G) G {
     let mut r = x;
     for i in 0..G::len() {
@@ -310,7 +312,7 @@ pub fn acsc<T: Float, G: Gen<T>>(x: G) G {
     return r;
 }
 
-/// `T(pi / 2) - atan(x)`, component by component.
+/// Returns `pi / 2 - atan(x)` component-wise.
 pub fn acot<T: Float, G: Gen<T>>(x: G) G {
     let pi_over_2 = T::from_decimal(
         3.1415926535897932384626433832795 / 2.0,
@@ -323,7 +325,7 @@ pub fn acot<T: Float, G: Gen<T>>(x: G) G {
     return r;
 }
 
-/// `1 / cosh(angle)`, component by component.
+/// Returns `1 / cosh(angle)` component-wise.
 pub fn sech<T: Float, G: Gen<T>>(angle: G) G {
     let mut r = angle;
     for i in 0..G::len() {
@@ -332,7 +334,7 @@ pub fn sech<T: Float, G: Gen<T>>(angle: G) G {
     return r;
 }
 
-/// `1 / sinh(angle)`, component by component.
+/// Returns `1 / sinh(angle)` component-wise.
 pub fn csch<T: Float, G: Gen<T>>(angle: G) G {
     let mut r = angle;
     for i in 0..G::len() {
@@ -341,7 +343,7 @@ pub fn csch<T: Float, G: Gen<T>>(angle: G) G {
     return r;
 }
 
-/// `cosh(angle) / sinh(angle)`, component by component.
+/// Returns `cosh(angle) / sinh(angle)` component-wise.
 pub fn coth<T: Float, G: Gen<T>>(angle: G) G {
     let mut r = angle;
     for i in 0..G::len() {
@@ -350,7 +352,7 @@ pub fn coth<T: Float, G: Gen<T>>(angle: G) G {
     return r;
 }
 
-/// `acosh(1 / x)`, component by component.
+/// Returns `acosh(1 / x)` component-wise.
 pub fn asech<T: Float, G: Gen<T>>(x: G) G {
     let mut r = x;
     for i in 0..G::len() {
@@ -359,7 +361,7 @@ pub fn asech<T: Float, G: Gen<T>>(x: G) G {
     return r;
 }
 
-/// `asinh(1 / x)`, component by component.
+/// Returns `asinh(1 / x)` component-wise.
 pub fn acsch<T: Float, G: Gen<T>>(x: G) G {
     let mut r = x;
     for i in 0..G::len() {
@@ -368,7 +370,7 @@ pub fn acsch<T: Float, G: Gen<T>>(x: G) G {
     return r;
 }
 
-/// `atanh(1 / x)`, component by component.
+/// Returns `atanh(1 / x)` component-wise.
 pub fn acoth<T: Float, G: Gen<T>>(x: G) G {
     let mut r = x;
     for i in 0..G::len() {

@@ -1,6 +1,8 @@
-// The project's own linker: it links the native backend's objects with the system's shared libraries,
-// taking a link command in the C driver's syntax as its input (the build's, and `-Wl,` options of
-// build.toml). A command with a flag it does not know fails the link.
+// Built-in linker front end: parses C-driver link arguments (`-o`, `-l`, `-L`, `-framework`,
+// `-shared`, `--sysroot`, `-Wl,` options) and dispatches to the Mach-O, ELF, PE/COFF, Wasm, or
+// archiver backend. Unknown flags or unsupported targets return `NOT_SERVED` so callers can report
+// or fall back cleanly; link errors return `FAILED` with a diagnostic in `why`.
+
 import link::macho as lm;
 import link::elf as le;
 import link::pe;
@@ -13,18 +15,15 @@ import target::native as nat;
 import bindgen::ctarget as ct;
 import ast::ast as ast;
 
-/// Archive objects `objs` into static library `out` for target `os`; LINKED, or FAILED with the reason in
-/// `why`.
 pub(package) fn archive(os: i32, out: str, objs: &Vector<String>, why: &mut String) i32 {
     return ast::pick(!ar::archive(nat::obj_kind(os), out, objs, why), FAILED, LINKED);
 }
 
-/// Outcomes of `link_args`.
+/// Outcome codes returned by `link_args` and `archive`.
 pub(package) const LINKED: i32 = 1;
-pub(package) const NOT_SERVED: i32 = 0;
-pub(package) const FAILED: i32 = -1;
+pub(package) const NOT_SERVED: i32 = 0; /// target or flag unsupported by the built-in linker (`why` set)
+pub(package) const FAILED: i32 = -1; /// link failed (`why` holds the error)
 
-// What a C compiler's link command asks for.
 struct Cmd {
     pub(package) out: String,
     pub(package) objs: Vector<String>,
@@ -37,24 +36,20 @@ struct Cmd {
     pub(package) install: String,
     pub(package) strip: bool,
     pub(package) jobs: u32,
-    pub(package) stack: u64, // the main thread's stack reserve (PE), 0: the default
-    pub(package) wasm_stack: u64, // wasm: the stack's size (`-z stack-size=`), 0: the default
-    pub(package) stack_first: bool, // wasm: the stack before the data
-    pub(package) no_entry: bool, // wasm: reactor/freestanding module (`--no-entry`, no `_start`)
-    pub(package) gc: bool, // drop what no root reaches (`-dead_strip`, `--gc-sections`)
-    pub(package) fold: bool, // one copy of identical functions whose address nothing takes (`--icf=safe`)
-    /// A shared library's export list (`-Wl,-exported_symbols_list,`, `-Wl,--version-script=`, a `.def`
-    /// input): the globals it exports, as the image spells them; None: every default-visibility global.
+    pub(package) stack: u64,
+    pub(package) wasm_stack: u64,
+    pub(package) stack_first: bool,
+    pub(package) no_entry: bool,
+    pub(package) gc: bool,
+    pub(package) fold: bool,
     pub(package) exports: Option<Set<String>>,
-    pub(package) mem: *mut lu::Mem, // the objects held in memory (`lu::take_held`)
+    pub(package) mem: *mut lu::Mem,
 }
 
-/// Link for target `(os, isa)` what link command `args` names (its objects, libraries, flags and output, in
-/// the C compiler driver's spelling: `-o`, `-l`, `-L`, `-framework`, `-shared`, `--sysroot=`, `-Wl,` flags),
-/// leaving out the local symbols and the debug information when `strip`, with `jobs` workers (1: no task
-/// pool; else the caller shuts the pool down after). An object `mem` holds (null: none) is read from it,
-/// which lets it go. LINKED; NOT_SERVED when the target or an argument is outside what this linker does
-/// (`why` names it); FAILED with the reason in `why`.
+/// Link for `(os, isa)` using C-driver command `args`, stripping local symbols and debug info when
+/// `strip` is true and using `jobs` workers (1 avoids spawning a pool). When `mem` is non-null,
+/// matching in-memory objects are consumed from `mem` before falling back to disk.
+/// Returns `LINKED`, `NOT_SERVED`, or `FAILED` with details in `why`.
 pub(package) fn link_args(
     os: i32,
     isa: i32,
@@ -117,7 +112,6 @@ pub(package) fn link_args(
 fn parse(args: &Vector<String>, c: &mut Cmd, why: &mut String) i32 {
     let n = args.len();
     let mut i: usize = 0;
-    // Each step consumes one argument, or a flag and its value.
     while i < n {
         let a = args[i].as_str();
         i += 1;
@@ -187,7 +181,7 @@ fn parse(args: &Vector<String>, c: &mut Cmd, why: &mut String) i32 {
         } else if a == "-Wl,--no-entry" {
             c.no_entry = true;
         } else if a == "-Wl,--export-dynamic" {
-            // Export all defined globals in reactor/shared wasm modules (default when exports is None).
+            // Reactor/shared Wasm modules export all defined globals by default when `exports` is `None`.
         } else if a.starts_with("-Wl,--export=") && a.len() > 13 {
             let nm = String::from_str(a.slice(13, a.len()));
             switch &mut c.exports {
@@ -215,7 +209,7 @@ fn parse(args: &Vector<String>, c: &mut Cmd, why: &mut String) i32 {
         } else if a == "-Wl,--icf=safe" {
             c.fold = true;
         } else if a.starts_with("-Wl,-O") && a.len() == 7 && a.byte_at(6) >= b'0' && a.byte_at(6) <= b'9' {
-            // lld's string tail merging: an output size level only.
+            // Accepted for driver compatibility (lld string tail-merging level only).
         } else {
             why.format_into("flag '{}'", a);
             return NOT_SERVED;
@@ -228,9 +222,6 @@ fn parse(args: &Vector<String>, c: &mut Cmd, why: &mut String) i32 {
     return LINKED;
 }
 
-// Read export list `path` into `c.exports`: `form` 0 a Mach-O list (a name per line), 1 a version script
-// whose `global:` names the exports and whose `local:` is `*`, 2 a module-definition file of `EXPORTS` and a
-// name per line. False with `why` set when the file does not read or has another form.
 fn read_exports(path: str, form: u8, c: &mut Cmd, why: &mut String) bool {
     let text = switch loader::read_file(path) {
         Some(t) => t,
@@ -240,7 +231,6 @@ fn read_exports(path: str, form: u8, c: &mut Cmd, why: &mut String) bool {
         },
     };
     let mut names = Set::<String>::new();
-    // The version script's part: 0 before `global:`, 1 its names, 2 after `local:`.
     let mut part: u8 = 0;
     let mut ok = true;
     for raw in text.as_str().lines() {
@@ -310,12 +300,10 @@ fn macho(os: i32, isa: i32, c: &mut Cmd, why: &mut String) i32 {
 }
 
 fn elf(os: i32, isa: i32, c: &mut Cmd, a64: bool, why: &mut String) i32 {
-    // A cross link finds the target's C library only under the sysroot its command names.
     if c.sysroot.len() == 0 && (os != tgt::host_os() || isa != tgt::host_isa()) {
         why.push_str("a cross link without a sysroot");
         return NOT_SERVED;
     }
-    // A shared library's name: the one its command gives it, else its file's.
     let mut soname = replace(&mut c.install, String::new());
     if c.shared && soname.len() == 0 {
         soname.push_str(lu::basename(&c.out));
@@ -339,7 +327,7 @@ fn elf(os: i32, isa: i32, c: &mut Cmd, a64: bool, why: &mut String) i32 {
     return ast::pick(!le::link(&o, why), FAILED, LINKED);
 }
 
-// The C library's parts on wasm, which `std::rt::libc` is: a link that names them needs nothing more.
+// Standard C library names already provided by `std::rt::libc` on Wasm.
 const WASM_OWN_LIBS: []str = ["c", "m", "pthread", "dl", "rt"];
 
 fn wasm(c: &mut Cmd, why: &mut String) i32 {
@@ -353,7 +341,6 @@ fn wasm(c: &mut Cmd, why: &mut String) i32 {
             return true;
         },
     );
-    // Each other library: `lib<name>.a` in a `-L` directory.
     let mut libs = Vector::<String>::new();
     for i in 0..c.libs.len() {
         let mut found = false;
@@ -387,8 +374,6 @@ fn wasm(c: &mut Cmd, why: &mut String) i32 {
 }
 
 fn coff(os: i32, isa: i32, c: &mut Cmd, why: &mut String) i32 {
-    // After the `-L` directories, the mingw-w64 tree's (winpthreads' `libpthread.a`), as its driver
-    // searches them.
     let _ = ct::mingw_lib_dirs(os, isa, &c.sysroot, &mut c.dirs);
     let o = pe::Opts {
         out: replace(&mut c.out, String::new()),
@@ -404,7 +389,6 @@ fn coff(os: i32, isa: i32, c: &mut Cmd, why: &mut String) i32 {
         mem: c.mem,
         jobs: c.jobs,
     };
-    // The system's DLLs: on a Windows host, or in a directory the command names.
     if !pe::has_dlls(&o, why) {
         return NOT_SERVED;
     }

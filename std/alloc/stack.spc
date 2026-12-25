@@ -1,28 +1,8 @@
-// Stack: the task-local stack allocator. `Vector::<T, Stack>::new()`, and every other container that takes
-// an `A: Allocator`, allocates from a region of the running task the way its `Global` version allocates
-// from the C heap. Like `Global`, `Stack` is a zero-sized tag; unlike it, it is neither `Send` nor `Sync`,
-// so a container that holds one stays in the task that made it.
-//
-// Each coroutine has its own region, made at its first `Stack` allocation and released when its body
-// returns; a plain thread, and the data-parallel jobs a worker thread runs, share the thread's region,
-// released when the thread exits. A region is an address range of REGION_BYTES bytes reserved without
-// memory behind it; its pages are committed as its top grows, at least doubling each time. When frees
-// bring the top below a quarter of the committed bytes (at least FIRST_COMMIT counted as used), the pages
-// above twice the used bytes go back to the system: a container that grows and shrinks around one size
-// does not commit and give back each time. The runtime keeps the current region (`sc_rt_stk_get`).
-//
-// - `alloc`: O(1) amortized, a bump of the top. Each block has a 16-byte header before it and is aligned
-//   to its request, at least 8.
-// - `dealloc`: O(1) amortized. Freeing the top block moves the top below it, and below every block under
-//   it that was freed before; freeing another block only marks it. So blocks freed in reverse order of
-//   allocation are reclaimed at once, and the others when every block above them is freed.
-// - `realloc`: grows or shrinks the top block in place, and shrinks any other block in place; otherwise
-//   a new top block, a copy, and the old block marked freed.
-// - Zero-size requests take a header and return an aligned pointer with no memory behind it.
-//
-// Exhaustion: a region past REGION_BYTES panics, and so does a refused reservation or commit. The leak
-// check does not see `Stack` blocks; `Stack::used` gives the bytes the current task holds. WebAssembly
-// cannot reserve address ranges: there `Stack` takes its blocks from `Global`.
+// Task-local bump-stack allocator backed by a lazily created 4 GiB virtual address region per
+// coroutine or OS thread (`Global` fallback on WebAssembly).
+// Pages commit geometrically starting at 64 KiB and decommit when usage falls below a quarter of
+// committed space; reverse-order frees reclaim immediately and out-of-order frees mark headers for
+// deferred collapse. `Stack` is zero-sized and neither `Send` nor `Sync`.
 import sc_runtime;
 import std::mem::ptr;
 
@@ -30,22 +10,26 @@ extern "C" {
     fn memcpy(dst: *mut void, src: *const void, n: usize) *mut void;
 }
 
-/// The task-local stack allocator: a zero-sized tag, neither `Send` nor `Sync`.
+/// Zero-sized task-local stack allocator handle (neither `Send` nor `Sync`).
+///
+/// Containers parameterized by `Stack` allocate from the running coroutine's or thread's reserved
+/// stack region and cannot cross task boundaries.
 @derive(Copy)
 pub struct Stack {
-    // A raw pointer type keeps `Stack` and its containers in their task; the array holds nothing.
+    // Zero-length raw pointer array makes `Stack` !Send and !Sync without adding size.
     task_local: [*const u8; 0],
 }
 
 extend Stack {
+    /// Create a handle to the current task's stack allocator.
     pub const fn new() Stack
         panics if false
     {
         return Stack { task_local: [] };
     }
 
-    /// The bytes the current task (off the pool: the current thread) holds in its region, headers and
-    /// alignment padding included; 0 when it has no region, and always on WebAssembly.
+    /// Return bytes currently held in the calling task's stack region, including 16-byte headers and
+    /// alignment padding, or `0` when no region exists or on WebAssembly.
     @platform(!wasm)
     pub fn used() usize
         panics if true
@@ -56,6 +40,7 @@ extend Stack {
         }
         return unsafe (*r).top - (r as usize + sizeof(Region));
     }
+    /// Return `0` on WebAssembly, where `Stack` delegates directly to `Global`.
     @platform(wasm)
     pub fn used() usize
         ensures |r| r == 0
@@ -72,7 +57,6 @@ extend Stack as Default {
 
 @platform(!wasm)
 extend Stack as Allocator {
-    // A block of a region: not null, aligned to at least 8 and the requested alignment, with room for its header.
     pub spec fn owns(ptr: *mut void, size: usize, align: usize) bool {
         return ptr != null && align != 0 && (ptr as usize & align - 1) == 0 && (ptr as usize & 7) == 0 && ptr as usize >= HDR;
     }
@@ -93,7 +77,6 @@ extend Stack as Allocator {
 
 @platform(wasm)
 extend Stack as Allocator {
-    // A block of the C heap.
     pub spec fn owns(ptr: *mut void, size: usize, align: usize) bool {
         return Global::owns(ptr, size, align);
     }
@@ -115,29 +98,25 @@ extend Stack as Allocator {
     }
 }
 
-// The address range of one region: 4 GiB, so the 128 TiB of a 47-bit address space hold 32768 regions.
 @platform(!wasm)
 const REGION_BYTES: usize = 1 << 32;
-// The bytes committed when a region is made.
 @platform(!wasm)
 const FIRST_COMMIT: usize = 1 << 16;
-// The header before each block: the top before the block, then the start of the block below it (0 for
-// none) with FREED set once the block is freed while it is not on top.
 @platform(!wasm)
 const HDR: usize = 2 * sizeof(usize);
 @platform(!wasm)
 const FREED: usize = 1;
 
-// A region's state, at the start of its own address range.
+// Region header stored at offset 0 of the reserved virtual range.
+// `len` must remain first: `sc_rt_stk_release` reads it to unmap the region on exit.
 @platform(!wasm)
 struct Region {
-    len: usize, // the bytes of the range: first, where `sc_rt_stk_release` reads it
-    top: usize, // the end of the top block: the next free byte
-    last: usize, // the start of the top block; 0 when the region holds none
-    commit: usize, // the end of the committed bytes
+    len: usize,
+    top: usize,
+    last: usize,
+    commit: usize,
 }
 
-// The current region, made at the first use.
 @platform(!wasm)
 @always_inline
 fn region() *mut Region
@@ -212,7 +191,6 @@ extend Region {
         requires ptr == null || ptr as usize >= HDR && (ptr as usize & 7) == 0
         panics if true
     {
-        // A null pointer (an empty container's) is no block, and `last` is 0 when the region holds none.
         let at = ptr as usize;
         if at == 0 {
             return;
@@ -258,7 +236,6 @@ extend Region {
         return q;
     }
 
-    // One past the last byte of the range.
     const fn limit(self: &Region) usize
         panics if (self as *const Region) as usize > usize::MAX - self.len
         ensures |r| r as int == ((self as *const Region) as usize) as int + self.len as int
@@ -270,7 +247,6 @@ extend Region {
         return base + self.len;
     }
 
-    // Remove the top block, then each freed block that comes on top after it.
     fn pop(self: &mut Region)
         requires self.last != 0
         panics if true
@@ -291,7 +267,6 @@ extend Region {
         }
     }
 
-    // The top went down: give pages back when the committed bytes pass four times the used ones.
     @always_inline
     fn shrunk(self: &mut Region)
         panics if true
@@ -303,7 +278,6 @@ extend Region {
         }
     }
 
-    // Keep twice `used` bytes committed, whole pages, and give the rest back.
     @noinline
     fn trim(self: &mut Region, used: usize)
         panics if true
@@ -318,7 +292,6 @@ extend Region {
         self.commit = base + keep;
     }
 
-    // Commit the pages up to `end`, and at least double the committed bytes.
     @noinline
     fn grow(self: &mut Region, end: usize)
         panics if true

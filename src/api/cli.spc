@@ -1,13 +1,12 @@
-// The compiler's command line for a tool compiler (`[tools]` in build.toml): `run` is what `super-c` runs,
-// with the project's analyzers after its own lint.
+// Public CLI entrypoint wrapper for embedding the compiler driver with custom lint tool hooks.
+// Delegates directly to `main::run` with the caller-supplied argument list and optional tool callback.
 import main as m;
 
-/// The analyzers of a tool compiler: run with the std directory once the compiler's own lint passed; their
-/// exit status (0: no findings).
+/// Callback invoked by `super-c lint` to run project-defined analysis tools on a workspace path.
 pub type LintTools = fn(str) i32;
 
-/// Run the compiler with command line `args` (`args[0]`: the program), `tools` after `super-c lint`; its exit
-/// status.
+/// Execute the Super-C CLI driver with `args` and optional custom lint tool callback `tools`.
+/// Returns the process exit status (`0` on success).
 pub fn run(args: Vector<str>, tools: Option<LintTools>) i32 {
     return m::run(args, tools);
 }

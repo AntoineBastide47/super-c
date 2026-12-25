@@ -1,21 +1,18 @@
-// Integer functions on integer scalars and `Vec`s, component by component: extended arithmetic, bit
-// fields, bit counts, powers of two, multiples, masks and bit interleaving. The integer `log2` is
-// `log2_int` because `log2` is the float function. On 8- and 16-bit components, `is_power_of_two`,
-// `prev_power_of_two`, `round_power_of_two`, `next_multiple` and `ceil_multiple` compute some steps in
-// `i64` and return their results. Signed 32- and 64-bit overflow traps in a profile with overflow checks;
-// a shift count out of range traps (8- and 16-bit components shift in `i32`).
+// Component-wise integer operations on scalars and vectors: extended arithmetic, bitfield manipulation,
+// bit counts, power-of-two and multiple rounding, bit masks, and Morton bit interleaving.
+// Integer base-2 logarithm is named `log2_int` to avoid colliding with float `log2`.
+// Signed 32- and 64-bit overflow and out-of-range shift counts trap in checked-overflow profiles.
+
 import std::math::scalar as *;
 import std::math::vec as *;
 
-/// The result shape with `U` components, for `U` = `i32` or `bool`: a scalar `T` becomes `U` and
-/// `Vec<T, N>` becomes `Vec<U, N>`.
+/// Result-shape mapping producing element type `U` (`i32` or `bool`) with `Self`'s shape.
 pub interface GenAs<U: Elem, O>: Copy {
-    /// Every component `v`.
+    /// Creates an output filled with `v`.
     fn out_of(v: U) O;
-    /// Set component `i` of `o` to `v`.
+    /// Writes `v` into lane `i` of output `o`.
     fn out_put(o: &mut O, i: usize, v: U);
-    /// False for a scalar, true for a vector: the scalar and vector forms of `is_power_of_two` differ on
-    /// an 8- or 16-bit minimum.
+    /// Returns `true` when `Self` is a vector rather than a scalar.
     fn is_vec() bool;
 }
 
@@ -67,7 +64,7 @@ extend<T: Scalar, const N: usize> Vec<T, N> as GenAs<bool, Vec<bool, N>> {
     }
 }
 
-/// `(x + y mod 2^32, carry)`, carry 1 when the sum exceeds 2^32 - 1.
+/// Returns `(x + y mod 2^32, carry)` per component, where `carry` is `1` on 32-bit overflow.
 pub const fn uadd_carry<G: Gen<u32>>(x: G, y: G) (G, G)
     ensures |r| forall i in 0..G::gen_len() {
         r.0.gen_at(i) == (x.gen_at(i) as u64 + y.gen_at(i) as u64) as u32 && r.1.gen_at(i) == (x.gen_at(i) as u64 + y.gen_at(
@@ -91,7 +88,7 @@ pub const fn uadd_carry<G: Gen<u32>>(x: G, y: G) (G, G)
     return (sum, carry);
 }
 
-/// `(x - y mod 2^32, borrow)`, borrow 1 when `x < y`.
+/// Returns `(x - y mod 2^32, borrow)` per component, where `borrow` is `1` when `x < y`.
 pub const fn usub_borrow<G: Gen<u32>>(x: G, y: G) (G, G)
     ensures |r| forall i in 0..G::gen_len() {
         r.0.gen_at(i) == x.gen_at(i).wrapping_sub(y.gen_at(i)) && r.1.gen_at(i) == if x.gen_at(i) >= y.gen_at(i) {
@@ -127,7 +124,7 @@ pub const fn usub_borrow<G: Gen<u32>>(x: G, y: G) (G, G)
     return (diff, borrow);
 }
 
-/// The 64-bit product of `x` and `y` as `(msb, lsb)`.
+/// Returns the full 64-bit unsigned product of `x` and `y` as `(msb, lsb)` per component.
 pub const fn umul_extended<G: Gen<u32>>(x: G, y: G) (G, G)
     ensures |r| forall i in 0..G::gen_len() {
         r.0.gen_at(i) == (x.gen_at(i) as u64 * y.gen_at(i) as u64 >> 32) as u32 && r.1.gen_at(i) == (x.gen_at(i) as u64 * y.gen_at(
@@ -149,7 +146,7 @@ pub const fn umul_extended<G: Gen<u32>>(x: G, y: G) (G, G)
     return (msb, lsb);
 }
 
-/// The 64-bit signed product of `x` and `y` as `(msb, lsb)`.
+/// Returns the full 64-bit signed product of `x` and `y` as `(msb, lsb)` per component.
 pub const fn imul_extended<G: Gen<i32>>(x: G, y: G) (G, G)
     ensures |r| forall i in 0..G::gen_len() {
         r.0.gen_at(i) == (x.gen_at(i) as i64 * y.gen_at(i) as i64 >> 32) as i32 && r.1.gen_at(i) == (x.gen_at(i) as i64 * y.gen_at(
@@ -171,8 +168,9 @@ pub const fn imul_extended<G: Gen<i32>>(x: G, y: G) (G, G)
     return (msb, lsb);
 }
 
-/// `(value >> offset) & mask`, the mask built in `i32`: all ones for `bits` >= 32, so a 64-bit
-/// `value` keeps every bit above `offset`.
+/// Extracts `bits` bits starting at `offset` via `(value >> offset) & mask` per component.
+///
+/// The mask is built in `i32` (all ones when `bits >= 32`), so 64-bit values retain all bits above `offset`.
 pub const fn bitfield_extract<T: Int, G: Gen<T>>(value: G, offset: i32, bits: i32) G {
     let mask = T::from_i64(int_mask(bits));
     let mut r = value;
@@ -182,7 +180,7 @@ pub const fn bitfield_extract<T: Int, G: Gen<T>>(value: G, offset: i32, bits: i3
     return r;
 }
 
-/// `base` with its `bits` bits from `offset` replaced by the low bits of `insert`.
+/// Replaces `bits` bits of `base` starting at `offset` with the low bits of `insert` per component.
 pub const fn bitfield_insert<T: Int, G: Gen<T>>(base: G, insert: G, offset: i32, bits: i32) G {
     let mask = type_mask(T::from_i64(bits)) << T::from_i64(offset);
     let mut r = base;
@@ -192,8 +190,7 @@ pub const fn bitfield_insert<T: Int, G: Gen<T>>(base: G, insert: G, offset: i32,
     return r;
 }
 
-/// The bits of each component in reverse order, by swaps of 1, 2, 4, .. bit groups. A signed
-/// component shifts right arithmetically, so a negative one does not reverse exactly.
+/// Reverses the bit order of each component (signed inputs use arithmetic right shifts).
 pub const fn bitfield_reverse<T: Int, G: Gen<T>>(v: G) G {
     let mut r = v;
     for i in 0..G::len() {
@@ -215,7 +212,7 @@ pub const fn bitfield_reverse<T: Int, G: Gen<T>>(v: G) G {
     return r;
 }
 
-/// The number of one bits of each component's two's complement pattern.
+/// Returns the number of set bits in each component's two's-complement representation.
 pub const fn bit_count<T: Int, G: Gen<T> + GenAs<i32, O>, O>(v: G) O {
     let mut r = G::out_of(0);
     for i in 0..G::len() {
@@ -224,7 +221,7 @@ pub const fn bit_count<T: Int, G: Gen<T> + GenAs<i32, O>, O>(v: G) O {
     return r;
 }
 
-/// The index of the lowest one bit, -1 for zero.
+/// Returns the zero-based index of the lowest set bit per component, or `-1` for zero.
 pub const fn find_lsb<T: Int, G: Gen<T> + GenAs<i32, O>, O>(v: G) O {
     let mut r = G::out_of(0);
     for i in 0..G::len() {
@@ -233,7 +230,7 @@ pub const fn find_lsb<T: Int, G: Gen<T> + GenAs<i32, O>, O>(v: G) O {
     return r;
 }
 
-/// The index of the highest one bit, -1 for zero; the bit width minus one for a negative component.
+/// Returns the zero-based index of the highest set bit per component, or `-1` for zero (`bits - 1` for negatives).
 pub const fn find_msb<T: Int, G: Gen<T> + GenAs<i32, O>, O>(v: G) O {
     let mut r = G::out_of(0);
     for i in 0..G::len() {
@@ -242,8 +239,9 @@ pub const fn find_msb<T: Int, G: Gen<T> + GenAs<i32, O>, O>(v: G) O {
     return r;
 }
 
-/// Whether `abs(v)` has at most one bit set, so 0 is true. On an `i8` or `i16` minimum the scalar
-/// form is false (it tests `abs(v)` in `i64`) and the vector form true (`abs(v)` wraps to the minimum).
+/// Returns whether `abs(v)` has at most one set bit per component (`0` returns `true`).
+///
+/// For `i8`/`i16` minimum values, scalars evaluate `abs(v)` in `i64` (`false`) while vectors wrap (`true`).
 pub const fn is_power_of_two<T: Int, G: Gen<T> + GenAs<bool, O>, O>(v: G) O {
     let mut r = G::out_of(false);
     for i in 0..G::len() {
@@ -259,7 +257,7 @@ pub const fn is_power_of_two<T: Int, G: Gen<T> + GenAs<bool, O>, O>(v: G) O {
     return r;
 }
 
-/// The smallest power of two not below `abs(v)`, with the sign of `v`; 0 gives 0.
+/// Returns the smallest power of two not below `abs(v)` with the sign of `v` (`0` returns `0`).
 pub const fn next_power_of_two<T: Int, G: Gen<T>>(v: G) G {
     let mut r = v;
     for i in 0..G::len() {
@@ -268,7 +266,7 @@ pub const fn next_power_of_two<T: Int, G: Gen<T>>(v: G) G {
     return r;
 }
 
-/// `v` when it is a power of two (`is_power_of_two`), else the power of two of its highest bit.
+/// Returns `v` if it is a power of two, otherwise the power of two of its highest set bit.
 pub const fn prev_power_of_two<T: Int, G: Gen<T>>(v: G) G {
     let mut r = v;
     for i in 0..G::len() {
@@ -277,7 +275,7 @@ pub const fn prev_power_of_two<T: Int, G: Gen<T>>(v: G) G {
     return r;
 }
 
-/// `v % multiple == 0`. A zero `multiple` traps.
+/// Returns `v % multiple == 0` per component (zero `multiple` traps).
 pub const fn is_multiple<T: Int, G: Gen<T> + GenAs<bool, O>, O, B: Arg<G>>(v: G, multiple: B) O {
     let m = multiple.to_gen();
     let mut r = G::out_of(false);
@@ -287,8 +285,9 @@ pub const fn is_multiple<T: Int, G: Gen<T> + GenAs<bool, O>, O, B: Arg<G>>(v: G,
     return r;
 }
 
-/// The smallest multiple of `multiple` not below `source`. A signed `multiple` that is not positive
-/// panics.
+/// Returns the smallest multiple of `multiple` not below `source` per component.
+///
+/// Panics: if `multiple` is a signed value that is not positive.
 pub const fn next_multiple<T: Int, G: Gen<T>, B: Arg<G>>(source: G, multiple: B) G {
     let m = multiple.to_gen();
     let mut r = source;
@@ -298,7 +297,7 @@ pub const fn next_multiple<T: Int, G: Gen<T>, B: Arg<G>>(source: G, multiple: B)
     return r;
 }
 
-/// The largest multiple of `multiple` not above `source`.
+/// Returns the largest multiple of `multiple` not above `source` per component.
 pub const fn prev_multiple<T: Int, G: Gen<T>, B: Arg<G>>(source: G, multiple: B) G {
     let m = multiple.to_gen();
     let mut r = source;
@@ -308,8 +307,7 @@ pub const fn prev_multiple<T: Int, G: Gen<T>, B: Arg<G>>(source: G, multiple: B)
     return r;
 }
 
-/// The index of the `significant_bit_count`-th one bit from the lowest, -1 when the component has
-/// fewer one bits.
+/// Returns the bit index of the `significant_bit_count`-th set bit from the LSB, or `-1` if fewer bits are set.
 pub const fn find_nsb<T: Int, G: Gen<T> + GenAs<i32, O>, O: Gen<i32>>(x: G, significant_bit_count: O) O {
     let mut r = significant_bit_count;
     let n = if G::len() < O::len() {
@@ -323,7 +321,7 @@ pub const fn find_nsb<T: Int, G: Gen<T> + GenAs<i32, O>, O: Gen<i32>>(x: G, sign
     return r;
 }
 
-/// The integer base-2 logarithm: `find_msb` as `T`, so 0 gives -1 (all ones when unsigned).
+/// Returns the floor integer base-2 logarithm (`find_msb` cast to `T`; `0` gives `-1` or all ones for unsigned).
 pub const fn log2_int<T: Int, G: Gen<T>>(v: G) G {
     let mut r = v;
     for i in 0..G::len() {
@@ -332,18 +330,17 @@ pub const fn log2_int<T: Int, G: Gen<T>>(v: G) G {
     return r;
 }
 
-/// The same as `next_power_of_two`.
+/// Alias for [`next_power_of_two`].
 pub const fn ceil_power_of_two<T: Int, G: Gen<T>>(v: G) G {
     return next_power_of_two(v);
 }
 
-/// The same as `prev_power_of_two`.
+/// Alias for [`prev_power_of_two`].
 pub const fn floor_power_of_two<T: Int, G: Gen<T>>(v: G) G {
     return prev_power_of_two(v);
 }
 
-/// `v` when it is a power of two, else the nearer of the powers of two around its highest bit (the
-/// lower one on a tie).
+/// Rounds each component to the nearest power of two around its highest set bit (ties round down).
 pub const fn round_power_of_two<T: Int, G: Gen<T>>(v: G) G {
     let mut r = v;
     for i in 0..G::len() {
@@ -352,17 +349,19 @@ pub const fn round_power_of_two<T: Int, G: Gen<T>>(v: G) G {
     return r;
 }
 
-/// The component types `ceil_multiple`, `floor_multiple` and `round_multiple` take: integers and
-/// floats, each with its own formula.
+/// Scalar types accepted by [`ceil_multiple`], [`floor_multiple`], and [`round_multiple`].
 pub interface RoundMultiple: Scalar {
+    /// Returns the smallest multiple of `multiple` not below `self`.
     fn ceil_multiple(self: Self, multiple: Self) Self;
+    /// Returns the largest multiple of `multiple` not above `self`.
     fn floor_multiple(self: Self, multiple: Self) Self;
+    /// Floors `self` to a multiple of `multiple` (negative floats shift by `+1` before flooring).
     fn round_multiple(self: Self, multiple: Self) Self;
 }
 
-/// The smallest multiple of `multiple` not below `source`. A signed integer `multiple` that is not
-/// positive panics. Floats use `source + (multiple - fmod(source, multiple))` for a positive `source`,
-/// else `source + fmod(-source, multiple)`.
+/// Returns the smallest multiple of `multiple` not below `source` per component.
+///
+/// Panics: if `multiple` is a non-positive signed integer.
 pub const fn ceil_multiple<T: RoundMultiple, G: Gen<T>>(source: G, multiple: G) G {
     let mut r = source;
     for i in 0..G::len() {
@@ -371,7 +370,7 @@ pub const fn ceil_multiple<T: RoundMultiple, G: Gen<T>>(source: G, multiple: G) 
     return r;
 }
 
-/// The largest multiple of `multiple` not above `source`.
+/// Returns the largest multiple of `multiple` not above `source` per component.
 pub const fn floor_multiple<T: RoundMultiple, G: Gen<T>>(source: G, multiple: G) G {
     let mut r = source;
     for i in 0..G::len() {
@@ -380,7 +379,7 @@ pub const fn floor_multiple<T: RoundMultiple, G: Gen<T>>(source: G, multiple: G)
     return r;
 }
 
-/// A floor, not a rounding: integers as `floor_multiple`, a negative float from `source + 1`.
+/// Floors `source` to a multiple of `multiple` (matches [`floor_multiple`] for integers; negative floats shift by `+1`).
 pub const fn round_multiple<T: RoundMultiple, G: Gen<T>>(source: G, multiple: G) G {
     let mut r = source;
     for i in 0..G::len() {
@@ -425,7 +424,7 @@ extend f64 as RoundMultiple {
     }
 }
 
-/// The low `bits` bits set; all bits for `bits` >= the bit width.
+/// Returns a bitmask with the low `bits` bits set (all ones when `bits >= width`).
 pub const fn mask<T: Int, G: Gen<T>>(bits: G) G {
     let mut r = bits;
     for i in 0..G::len() {
@@ -434,7 +433,7 @@ pub const fn mask<T: Int, G: Gen<T>>(bits: G) G {
     return r;
 }
 
-/// `(v << shift) | (v >> (width - shift))`: a rotation to the left for an unsigned component.
+/// Computes `(v << shift) | (v >> (width - shift))` per component (rotates unsigned bits left).
 pub const fn bitfield_rotate_right<T: Int, G: Gen<T>>(v: G, shift: i32) G {
     let mut r = v;
     for i in 0..G::len() {
@@ -444,7 +443,7 @@ pub const fn bitfield_rotate_right<T: Int, G: Gen<T>>(v: G, shift: i32) G {
     return r;
 }
 
-/// `(v >> shift) | (v << (width - shift))`: a rotation to the right for an unsigned component.
+/// Computes `(v >> shift) | (v << (width - shift))` per component (rotates unsigned bits right).
 pub const fn bitfield_rotate_left<T: Int, G: Gen<T>>(v: G, shift: i32) G {
     let mut r = v;
     for i in 0..G::len() {
@@ -454,8 +453,7 @@ pub const fn bitfield_rotate_left<T: Int, G: Gen<T>>(v: G, shift: i32) G {
     return r;
 }
 
-/// `v` with `bit_count` bits from `first_bit` set. The mask is built in `i32`, so for a 64-bit `v` it
-/// sign-extends.
+/// Sets `bit_count` bits of `v` starting at `first_bit` (mask is built in `i32` and sign-extends for 64-bit types).
 pub const fn bitfield_fill_one<T: Int, G: Gen<T>>(v: G, first_bit: i32, bit_count: i32) G {
     let fill = T::from_i64(int_mask(bit_count) << first_bit);
     let mut r = v;
@@ -465,7 +463,7 @@ pub const fn bitfield_fill_one<T: Int, G: Gen<T>>(v: G, first_bit: i32, bit_coun
     return r;
 }
 
-/// `v` with `bit_count` bits from `first_bit` cleared (mask built as in `bitfield_fill_one`).
+/// Clears `bit_count` bits of `v` starting at `first_bit` using the same mask rules as [`bitfield_fill_one`].
 pub const fn bitfield_fill_zero<T: Int, G: Gen<T>>(v: G, first_bit: i32, bit_count: i32) G {
     let fill = T::from_i64(~(int_mask(bit_count) << first_bit));
     let mut r = v;
@@ -475,12 +473,12 @@ pub const fn bitfield_fill_zero<T: Int, G: Gen<T>>(v: G, first_bit: i32, bit_cou
     return r;
 }
 
-/// The bits of `x` and `y` alternated, `x` in the even bits.
+/// Interleaves bits of two `i8` values with `x` in even positions.
 pub const fn bitfield_interleave_i8x2(x: i8, y: i8) i16 {
     return bitfield_interleave_u8x2(x as u8, y as u8) as i16;
 }
 
-/// The bits of `x` and `y` alternated, `x` in the even bits.
+/// Interleaves bits of two `u8` values with `x` in even positions.
 pub const fn bitfield_interleave_u8x2(x: u8, y: u8) u16 {
     let mut r1 = x as u16;
     let mut r2 = y as u16;
@@ -493,17 +491,17 @@ pub const fn bitfield_interleave_u8x2(x: u8, y: u8) u16 {
     return r1 | r2 << 1;
 }
 
-/// `bitfield_interleave_u8x2` of the components of `v`.
+/// Interleaves components of `Vec<u8, 2>` via [`bitfield_interleave_u8x2`].
 pub const fn bitfield_interleave_u8vec2(v: Vec<u8, 2>) u16 {
     return bitfield_interleave_u8x2(v.e[0], v.e[1]);
 }
 
-/// The bits of `x` and `y` alternated, `x` in the even bits.
+/// Interleaves bits of two `i16` values with `x` in even positions.
 pub const fn bitfield_interleave_i16x2(x: i16, y: i16) i32 {
     return bitfield_interleave_u16x2(x as u16, y as u16) as i32;
 }
 
-/// The bits of `x` and `y` alternated, `x` in the even bits.
+/// Interleaves bits of two `u16` values with `x` in even positions.
 pub const fn bitfield_interleave_u16x2(x: u16, y: u16) u32 {
     let mut r1 = x as u32;
     let mut r2 = y as u32;
@@ -518,17 +516,17 @@ pub const fn bitfield_interleave_u16x2(x: u16, y: u16) u32 {
     return r1 | r2 << 1;
 }
 
-/// `bitfield_interleave_u16x2` of the components of `v`.
+/// Interleaves components of `Vec<u16, 2>` via [`bitfield_interleave_u16x2`].
 pub const fn bitfield_interleave_u16vec2(v: Vec<u16, 2>) u32 {
     return bitfield_interleave_u16x2(v.e[0], v.e[1]);
 }
 
-/// The bits of `x` and `y` alternated, `x` in the even bits.
+/// Interleaves bits of two `i32` values with `x` in even positions.
 pub const fn bitfield_interleave_i32x2(x: i32, y: i32) i64 {
     return bitfield_interleave_u32x2(x as u32, y as u32) as i64;
 }
 
-/// The bits of `x` and `y` alternated, `x` in the even bits.
+/// Interleaves bits of two `u32` values with `x` in even positions.
 pub const fn bitfield_interleave_u32x2(x: u32, y: u32) u64 {
     let mut r1 = x as u64;
     let mut r2 = y as u64;
@@ -545,17 +543,17 @@ pub const fn bitfield_interleave_u32x2(x: u32, y: u32) u64 {
     return r1 | r2 << 1;
 }
 
-/// `bitfield_interleave_u32x2` of the components of `v`.
+/// Interleaves components of `Vec<u32, 2>` via [`bitfield_interleave_u32x2`].
 pub const fn bitfield_interleave_u32vec2(v: Vec<u32, 2>) u64 {
     return bitfield_interleave_u32x2(v.e[0], v.e[1]);
 }
 
-/// `x`, `y`, `z` in bits 3k, 3k + 1, 3k + 2.
+/// Interleaves bits of three `i8` values into bit positions `3k`, `3k + 1`, and `3k + 2`.
 pub const fn bitfield_interleave_i8x3(x: i8, y: i8, z: i8) i32 {
     return bitfield_interleave_u8x3(x as u8, y as u8, z as u8) as i32;
 }
 
-/// `x`, `y`, `z` in bits 3k, 3k + 1, 3k + 2.
+/// Interleaves bits of three `u8` values into bit positions `3k`, `3k + 1`, and `3k + 2`.
 pub const fn bitfield_interleave_u8x3(x: u8, y: u8, z: u8) u32 {
     let mut r1 = x as u32;
     let mut r2 = y as u32;
@@ -575,32 +573,32 @@ pub const fn bitfield_interleave_u8x3(x: u8, y: u8, z: u8) u32 {
     return r1 | r2 << 1 | r3 << 2;
 }
 
-/// `bitfield_interleave_u8x3` of the components of `v`.
+/// Interleaves components of `Vec<u8, 3>` via [`bitfield_interleave_u8x3`].
 pub const fn bitfield_interleave_u8vec3(v: Vec<u8, 3>) u32 {
     return bitfield_interleave_u8x3(v.e[0], v.e[1], v.e[2]);
 }
 
-/// `x`, `y`, `z` in bits 3k, 3k + 1, 3k + 2.
+/// Interleaves bits of three `i16` values into bit positions `3k`, `3k + 1`, and `3k + 2`.
 pub const fn bitfield_interleave_i16x3(x: i16, y: i16, z: i16) i64 {
     return bitfield_interleave_u16x3(x as u16, y as u16, z as u16) as i64;
 }
 
-/// `x`, `y`, `z` in bits 3k, 3k + 1, 3k + 2.
+/// Interleaves bits of three `u16` values into bit positions `3k`, `3k + 1`, and `3k + 2`.
 pub const fn bitfield_interleave_u16x3(x: u16, y: u16, z: u16) u64 {
     return bitfield_interleave_u32x3(x, y, z);
 }
 
-/// `bitfield_interleave_u16x3` of the components of `v`.
+/// Interleaves components of `Vec<u16, 3>` via [`bitfield_interleave_u16x3`].
 pub const fn bitfield_interleave_u16vec3(v: Vec<u16, 3>) u64 {
     return bitfield_interleave_u32x3(v.e[0], v.e[1], v.e[2]);
 }
 
-/// `x`, `y`, `z` in bits 3k, 3k + 1, 3k + 2: only the low 21 bits of each input reach the result.
+/// Interleaves the low 21 bits of three `i32` values into bit positions `3k`, `3k + 1`, and `3k + 2`.
 pub const fn bitfield_interleave_i32x3(x: i32, y: i32, z: i32) i64 {
     return bitfield_interleave_u32x3(x as u32, y as u32, z as u32) as i64;
 }
 
-/// `x`, `y`, `z` in bits 3k, 3k + 1, 3k + 2: only the low 21 bits of each input reach the result.
+/// Interleaves the low 21 bits of three `u32` values into bit positions `3k`, `3k + 1`, and `3k + 2`.
 pub const fn bitfield_interleave_u32x3(x: u32, y: u32, z: u32) u64 {
     let mut r1 = x as u64;
     let mut r2 = y as u64;
@@ -623,17 +621,17 @@ pub const fn bitfield_interleave_u32x3(x: u32, y: u32, z: u32) u64 {
     return r1 | r2 << 1 | r3 << 2;
 }
 
-/// `bitfield_interleave_u32x3` of the components of `v`.
+/// Interleaves components of `Vec<u32, 3>` via [`bitfield_interleave_u32x3`].
 pub const fn bitfield_interleave_u32vec3(v: Vec<u32, 3>) u64 {
     return bitfield_interleave_u32x3(v.e[0], v.e[1], v.e[2]);
 }
 
-/// `x`, `y`, `z`, `w` in bits 4k .. 4k + 3.
+/// Interleaves bits of four `i8` values into bit positions `4k..=4k + 3`.
 pub const fn bitfield_interleave_i8x4(x: i8, y: i8, z: i8, w: i8) i32 {
     return bitfield_interleave_u8x4(x as u8, y as u8, z as u8, w as u8) as i32;
 }
 
-/// `x`, `y`, `z`, `w` in bits 4k .. 4k + 3.
+/// Interleaves bits of four `u8` values into bit positions `4k..=4k + 3`.
 pub const fn bitfield_interleave_u8x4(x: u8, y: u8, z: u8, w: u8) u32 {
     let mut r1 = x as u32;
     let mut r2 = y as u32;
@@ -654,17 +652,17 @@ pub const fn bitfield_interleave_u8x4(x: u8, y: u8, z: u8, w: u8) u32 {
     return r1 | r2 << 1 | r3 << 2 | r4 << 3;
 }
 
-/// `bitfield_interleave_u8x4` of the components of `v`.
+/// Interleaves components of `Vec<u8, 4>` via [`bitfield_interleave_u8x4`].
 pub const fn bitfield_interleave_u8vec4(v: Vec<u8, 4>) u32 {
     return bitfield_interleave_u8x4(v.e[0], v.e[1], v.e[2], v.e[3]);
 }
 
-/// `x`, `y`, `z`, `w` in bits 4k .. 4k + 3.
+/// Interleaves bits of four `i16` values into bit positions `4k..=4k + 3`.
 pub const fn bitfield_interleave_i16x4(x: i16, y: i16, z: i16, w: i16) i64 {
     return bitfield_interleave_u16x4(x as u16, y as u16, z as u16, w as u16) as i64;
 }
 
-/// `x`, `y`, `z`, `w` in bits 4k .. 4k + 3.
+/// Interleaves bits of four `u16` values into bit positions `4k..=4k + 3`.
 pub const fn bitfield_interleave_u16x4(x: u16, y: u16, z: u16, w: u16) u64 {
     let mut r1 = x as u64;
     let mut r2 = y as u64;
@@ -689,12 +687,12 @@ pub const fn bitfield_interleave_u16x4(x: u16, y: u16, z: u16, w: u16) u64 {
     return r1 | r2 << 1 | r3 << 2 | r4 << 3;
 }
 
-/// `bitfield_interleave_u16x4` of the components of `v`.
+/// Interleaves components of `Vec<u16, 4>` via [`bitfield_interleave_u16x4`].
 pub const fn bitfield_interleave_u16vec4(v: Vec<u16, 4>) u64 {
     return bitfield_interleave_u16x4(v.e[0], v.e[1], v.e[2], v.e[3]);
 }
 
-/// The inverse of `bitfield_interleave_u8x2`.
+/// Deinterleaves `u16` into `(even_bits, odd_bits)`, inverting [`bitfield_interleave_u8x2`].
 pub const fn bitfield_deinterleave_u16(x: u16) Vec<u8, 2> {
     let mut r1 = x;
     let mut r2 = x >> 1;
@@ -709,7 +707,7 @@ pub const fn bitfield_deinterleave_u16(x: u16) Vec<u8, 2> {
     return Vec::<u8, 2> { e: [r1 as u8, r2 as u8] };
 }
 
-/// The inverse of `bitfield_interleave_u16x2`.
+/// Deinterleaves `u32` into `(even_bits, odd_bits)`, inverting [`bitfield_interleave_u16x2`].
 pub const fn bitfield_deinterleave_u32(x: u32) Vec<u16, 2> {
     let mut r1 = x;
     let mut r2 = x >> 1;
@@ -726,7 +724,7 @@ pub const fn bitfield_deinterleave_u32(x: u32) Vec<u16, 2> {
     return Vec::<u16, 2> { e: [r1 as u16, r2 as u16] };
 }
 
-/// The inverse of `bitfield_interleave_u32x2`.
+/// Deinterleaves `u64` into `(even_bits, odd_bits)`, inverting [`bitfield_interleave_u32x2`].
 pub const fn bitfield_deinterleave_u64(x: u64) Vec<u32, 2> {
     let mut r1 = x;
     let mut r2 = x >> 1;
@@ -745,8 +743,6 @@ pub const fn bitfield_deinterleave_u64(x: u64) Vec<u32, 2> {
     return Vec::<u32, 2> { e: [r1 as u32, r2 as u32] };
 }
 
-// The low `bits` bits set, computed in `i32`: `bits` >= 32 gives all ones and `bits` = 31 gives
-// 0x7FFFFFFF, with no overflow trap.
 const fn int_mask(bits: i32) i32 {
     if bits >= 32 {
         return -1;
@@ -754,8 +750,6 @@ const fn int_mask(bits: i32) i32 {
     return (1i32 << bits).wrapping_sub(1);
 }
 
-// The low `bits` bits set; all ones from the bit width on. Built in u64, so the mask of all but the
-// sign bit, `(1 << (width - 1)) - 1`, does not overflow.
 const fn type_mask<T: Int>(bits: T) T {
     if bits.greater_equal(T::from_i64(T::bits())) {
         return ~T::zero();
@@ -768,8 +762,6 @@ const fn reverse_step<T: Int>(v: T, mask: T, shift: i64) T {
     return (v & mask) << s | (v & ~mask) >> s;
 }
 
-// The trailing and leading zero counts give the indexes of the lowest and highest one bit for every
-// input, negative ones included, and compile to single instructions.
 const fn lsb<T: Int>(x: T) i32 {
     if x.equal(T::zero()) {
         return -1;
@@ -781,8 +773,6 @@ const fn msb<T: Int>(x: T) i32 {
     return T::bits() - 1 - x.leading_zeros();
 }
 
-// A signed minimum stays the minimum for 8 and 16 bits (the negation wraps) and traps for 32 and 64
-// bits in a profile with overflow checks.
 const fn int_abs<T: Int>(x: T) T {
     if x.greater_equal(T::zero()) {
         return x;
@@ -790,7 +780,6 @@ const fn int_abs<T: Int>(x: T) T {
     return -x;
 }
 
-// The scalar form of `is_power_of_two`: `abs(v) & (abs(v) - 1)` in i64 for 8- and 16-bit types.
 const fn is_pow2<T: Int>(v: T) bool {
     let a = int_abs(v);
     if T::bits() < 32 {
@@ -800,7 +789,6 @@ const fn is_pow2<T: Int>(v: T) bool {
     return (a & a - T::one()).equal(T::zero());
 }
 
-// The bits below the highest one of `abs(v) - 1` filled, plus one, times `sign(v)` for a signed type.
 const fn ceil_pow2<T: Int>(x: T) T {
     let mut v = x;
     if T::is_signed() {
@@ -850,8 +838,6 @@ const fn round_pow2<T: Int>(v: T) T {
     return prev;
 }
 
-// `-source % multiple` is computed in i64 for 8- and 16-bit types, so the negation of a minimum does
-// not wrap.
 const fn int_ceil_multiple<T: Int>(source: T, multiple: T) T {
     if T::is_signed() {
         if !multiple.greater(T::zero()) {
@@ -898,7 +884,6 @@ const fn float_round_multiple<T: Float>(source: T, multiple: T) T {
     return tmp - tmp.fmod(multiple) - multiple;
 }
 
-// The loop ends: `key` < 2^(2 * step) holds at each test and `step` halves.
 const fn nsb<T: Int>(x: T, significant_bit_count: i32) i32 {
     if x.count_ones() < significant_bit_count {
         return -1;

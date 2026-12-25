@@ -1,27 +1,26 @@
-// The build-setting enums. The compiler defines the constants `PLATFORM: Platform`, `ARCH: Arch` and
-// `ENDIAN: Endian` from its flags; the variant order is the bit order of `@platform` and `@arch`. A
-// compiler with a target table (`src/target/table.spc`) builds this module from the table and does not
-// read this file, which serves the releases before it.
+// Build-target metadata enums (`Platform`, `Arch`, `Endian`) backing compile-time target constants.
+// Variant order matches the bit layout of `@platform` and `@arch`; compiler builds from its target
+// table synthesize this module directly and use this file only as the bootstrap fallback definition.
 
-/// An operating system target: the names `@platform(...)` accepts.
+/// Target operating system accepted by [`@platform`].
 pub enum Platform {
-    Windows,
-    MacOS,
-    Linux,
-    Wasm,
-    IOS,
-    Android,
+    Windows, /// Microsoft Windows
+    MacOS, /// Apple macOS
+    Linux, /// Linux
+    Wasm, /// WebAssembly / WASI
+    IOS, /// Apple iOS
+    Android, /// Android
 }
 
-/// An instruction set: the names `@arch(...)` accepts.
+/// Target CPU instruction set accepted by `@arch`.
 pub enum Arch {
-    X86_64,
-    AArch64,
-    Wasm32,
+    X86_64, /// 64-bit x86-64
+    AArch64, /// 64-bit ARM (AArch64)
+    Wasm32, /// 32-bit WebAssembly
 }
 
-/// The byte order of the target.
+/// Target byte order.
 pub enum Endian {
-    Little,
-    Big,
+    Little, /// least-significant byte first
+    Big, /// most-significant byte first
 }

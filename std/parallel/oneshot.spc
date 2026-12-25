@@ -1,10 +1,7 @@
-// One-shot single-value channel: one affine `Sender<T>` delivers at most one value to one
-// affine `Receiver<T>`. Import with `import std::parallel::oneshot;`.
-//
-// Dropping `Sender<T>` without calling `send` closes the channel and wakes a waiting receiver
-// with `None`. Dropping `Receiver<T>` before `send` makes `send` return `Err(value)` so
-// ownership is never lost. Waits are task-aware and honor cancellation and `task::within`.
-
+// Single-use one-shot channel transferring at most one `T` between a `Sender<T>` and `Receiver<T>`.
+// Dropping `Sender` without sending wakes a waiting receiver with `None`; dropping `Receiver` before
+// sending causes `Sender::send` to return `Err(value)`. All waits honor task cancellation and
+// `task::within` deadlines.
 import std::parallel::arc as arc;
 import std::parallel::runtime as runtime;
 import std::parallel::sync as sync;
@@ -22,17 +19,27 @@ struct OneshotInner<T> {
     cv: sync::Condvar,
 }
 
-/// The sending half of a one-shot channel. Consumed on `send`; dropping closes the channel.
+/// Sending half of a one-shot channel delivering at most one value; dropping closes the channel.
 pub struct Sender<T: Send> {
     inner: arc::Arc<OneshotInner<T>>,
 }
 
-/// The receiving half of a one-shot channel. Consumed on `recv` / `recv_until` / `recv_timeout`.
+/// Receiving half of a one-shot channel waiting for a single value from its paired [`Sender`].
 pub struct Receiver<T: Send> {
     inner: arc::Arc<OneshotInner<T>>,
 }
 
-/// Create a paired one-shot `(Sender<T>, Receiver<T>)`.
+/// Create a paired one-shot `(Sender<T>, Receiver<T>)` channel.
+///
+/// ```superc
+/// # import std::parallel::oneshot;
+/// # fn main() i32 {
+/// let (mut tx, mut rx) = oneshot::channel::<i32>();
+/// assert(tx.send(7).is_ok());
+/// assert(rx.recv() == Some(7));
+/// # return 0;
+/// # }
+/// ```
 pub fn channel<T: Send>() (Sender<T>, Receiver<T>) {
     let inner = arc::Arc::<OneshotInner<T>>::new(
         OneshotInner::<T> {
@@ -58,8 +65,8 @@ fn effective_deadline(deadline: u64) u64 {
 }
 
 extend<T: Send> Sender<T> {
-    /// Deliver `value` to the receiver (at most once). Returns `Err(value)` if already sent
-    /// or if the receiver was already dropped.
+    /// Deliver `value` to the paired receiver at most once, returning `Err(value)` if already sent,
+    /// closed, or the receiver has dropped.
     pub fn send(self: &mut Sender<T>, value: T) Result<Unit, T> {
         let mut g = self.inner.get().state.lock();
         let st = g.get_mut();
@@ -74,7 +81,7 @@ extend<T: Send> Sender<T> {
         return Ok(Unit {});
     }
 
-    /// Close this sender without delivering a value, waking any waiting receiver with `None`.
+    /// Close this sender without sending, waking a waiting receiver with `None`.
     pub fn close(self: &mut Sender<T>) {
         let mut g = self.inner.get().state.lock();
         let st = g.get_mut();
@@ -84,7 +91,7 @@ extend<T: Send> Sender<T> {
         }
     }
 
-    /// True once the paired receiver has been dropped.
+    /// Return `true` once the paired [`Receiver`] has been dropped or consumed.
     pub fn is_closed(self: &Sender<T>) bool {
         let g = self.inner.get().state.lock();
         return g.get().receiver_closed;
@@ -106,15 +113,13 @@ extend<T: Send> Sender<T> as Free {
 }
 
 extend<T: Send> Receiver<T> {
-    /// Wait until a value arrives or the sender drops. Returns `None` if the sender dropped
-    /// without sending, the value was already taken, the task was cancelled, or an active
-    /// `task::within` deadline expired.
+    /// Wait for the value or sender closure, returning `None` if dropped unsent, already consumed,
+    /// cancelled, or an active `task::within` deadline expires.
     pub fn recv(self: &mut Receiver<T>) Option<T> {
         return self.recv_until(0);
     }
 
-    /// Wait until a value arrives, the sender drops, or `deadline` (a `time::deadline_in`
-    /// timestamp; 0 means unbounded) passes.
+    /// Wait until monotonic `deadline` (`0` means unbounded) for a value or sender closure.
     pub fn recv_until(self: &mut Receiver<T>, deadline: u64) Option<T> {
         let eff_dl = effective_deadline(deadline);
         let mut g = self.inner.get().state.lock();
@@ -142,12 +147,12 @@ extend<T: Send> Receiver<T> {
         }
     }
 
-    /// Wait up to `d` for a value.
+    /// Wait up to `d` for a value or sender closure.
     pub fn recv_timeout(self: &mut Receiver<T>, d: time::Duration) Option<T> {
         return self.recv_until(time::deadline_in(d));
     }
 
-    /// Take the value if it has already been sent, without blocking.
+    /// Take the value without blocking if already sent, else return `None`.
     pub fn try_recv(self: &mut Receiver<T>) Option<T> {
         let mut g = self.inner.get().state.lock();
         let st = g.get_mut();
@@ -157,7 +162,7 @@ extend<T: Send> Receiver<T> {
         return None;
     }
 
-    /// True once a value has been sent or the sender has dropped.
+    /// Return `true` if a value has been sent or the sender has closed.
     pub fn is_ready(self: &Receiver<T>) bool {
         let g = self.inner.get().state.lock();
         let st = g.get();

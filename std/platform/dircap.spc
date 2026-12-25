@@ -1,10 +1,6 @@
-// OS-confined directory capability substrate for `std::fs::DirCap`.
-//
-// POSIX/WASI: keeps an open directory descriptor (`O_DIRECTORY | O_CLOEXEC`) and resolves every relative
-// path component-by-component with `openat(..., O_NOFOLLOW)` so `..`, absolute paths, and symbolic links
-// at any depth cannot escape the directory root.
-// Windows: canonicalizes the root directory once and rejects `..`, drive/absolute paths, symlinks/junctions,
-// and any path whose canonical parent leaves the root prefix.
+// OS-confined directory capability substrate backing `std::fs::DirCap`.
+// POSIX keeps an open `O_DIRECTORY | O_CLOEXEC` descriptor and walks components with
+// `openat(..., O_NOFOLLOW)`; Windows/WASI canonicalize the root and reject escaping paths or links.
 
 import errno;
 import fcntl;
@@ -26,8 +22,6 @@ extern "C" "sys/stat.h" {
     fn fstatat(dirfd: i32, path: *const char, buf: *mut void, flags: i32) i32;
 }
 
-// Darwin guards `O_NOFOLLOW` / `O_DIRECTORY` / `AT_*` above strict `_POSIX_C_SOURCE`; define per-OS values
-// directly so both the native and C backends resolve them without header-level drift.
 @platform(macos | ios)
 const O_NOFOLLOW: i32 = 0x00000100;
 @platform(macos | ios)
@@ -54,9 +48,6 @@ const AT_SYMLINK_NOFOLLOW: i32 = 0x0100;
 @platform(linux | android)
 const AT_REMOVEDIR: i32 = 0x0200;
 
-// Validate and split a relative confined path into safe non-empty path components.
-// Rejects empty paths, NUL bytes, leading `/` or `\`, Windows drive prefixes (`C:`),
-// trailing slashes, empty segments, and `..`. Skips `.`.
 fn parse_rel_components(rel: str, op: IoOp) Result<Vector<String>, IoError> {
     if rel.len() == 0 {
         return Err(IoError::new(IoErrorKind::InvalidInput, op));
@@ -80,7 +71,6 @@ fn parse_rel_components(rel: str, op: IoOp) Result<Vector<String>, IoError> {
         let is_sep = i == n || rel.byte_at(i) == '/' as u8 || rel.byte_at(i) == '\\' as u8;
         if is_sep {
             if i == start {
-                // Leading/trailing/consecutive separator.
                 return Err(IoError::new(IoErrorKind::InvalidInput, op));
             }
             let seg = rel.slice(start, i);
@@ -125,7 +115,6 @@ fn open_dir_step(parent_fd: i32, comp: str, op: IoOp) Result<i32, IoError> {
     }
 }
 
-// Walk `comps[0 .. count]` from `root_fd`, returning the final directory fd and whether the caller owns it.
 @platform(macos | ios | linux | android)
 fn walk_dirs(root_fd: i32, comps: &Vector<String>, count: usize, op: IoOp) Result<(i32, bool), IoError> {
     let mut cur = root_fd;
@@ -153,6 +142,9 @@ fn walk_dirs(root_fd: i32, comps: &Vector<String>, count: usize, op: IoOp) Resul
     return Ok((cur, owned));
 }
 
+/// Directory capability handle backed by an open POSIX directory descriptor.
+///
+/// Ownership: Closes the directory descriptor on drop.
 @platform(macos | ios | linux | android)
 @no_const
 pub struct RawDir {
@@ -173,6 +165,9 @@ extend RawDir as Free {
 
 @platform(macos | ios | linux | android)
 extend RawDir {
+    /// Opens `path` as a confined directory capability root.
+    ///
+    /// Errors: Returns [`IoError`] if `path` does not exist, is not a directory, or cannot be opened.
     pub fn open_root(path: str) Result<RawDir, IoError> {
         if path.len() == 0 {
             return Err(IoError::new(IoErrorKind::InvalidInput, IoOp::Open));
@@ -195,6 +190,9 @@ extend RawDir {
         }
     }
 
+    /// Opens a file at relative path `rel` strictly inside this directory root.
+    ///
+    /// Errors: Returns [`IoError`] if `rel` attempts to escape the root, crosses a symlink, or fails to open.
     pub fn open_file(self: &Self, rel: str, write: bool, create: bool, trunc: bool, excl: bool) Result<
         pfs::File,
         IoError
@@ -252,6 +250,9 @@ extend RawDir {
         return Ok(unsafe pfs::File::from_raw(out_fd));
     }
 
+    /// Opens a subdirectory at relative path `rel` as a nested [`RawDir`] capability.
+    ///
+    /// Errors: Returns [`IoError`] if `rel` escapes the root, crosses a symlink, or is not a directory.
     pub fn open_dir(self: &Self, rel: str) Result<RawDir, IoError> {
         let comps = switch parse_rel_components(rel, IoOp::Open) {
             Ok(v) => v,
@@ -268,6 +269,9 @@ extend RawDir {
         return Ok(RawDir { fd: dir_fd });
     }
 
+    /// Creates a subdirectory at relative path `rel` inside this directory root.
+    ///
+    /// Errors: Returns [`IoError`] if `rel` escapes the root, crosses a symlink, or creation fails.
     pub fn create_dir(self: &Self, rel: str) Result<Unit, IoError> {
         let comps = switch parse_rel_components(rel, IoOp::CreateDir) {
             Ok(v) => v,
@@ -300,6 +304,9 @@ extend RawDir {
         return Ok(Unit {});
     }
 
+    /// Removes the file at relative path `rel` inside this directory root without following symlinks.
+    ///
+    /// Errors: Returns [`IoError`] if `rel` escapes the root or unlinking fails.
     pub fn remove_file(self: &Self, rel: str) Result<Unit, IoError> {
         let comps = switch parse_rel_components(rel, IoOp::Unlink) {
             Ok(v) => v,
@@ -332,6 +339,9 @@ extend RawDir {
         return Ok(Unit {});
     }
 
+    /// Removes the empty subdirectory at relative path `rel` inside this directory root.
+    ///
+    /// Errors: Returns [`IoError`] if `rel` escapes the root or removal fails.
     pub fn remove_dir(self: &Self, rel: str) Result<Unit, IoError> {
         let comps = switch parse_rel_components(rel, IoOp::RemoveDir) {
             Ok(v) => v,
@@ -364,6 +374,7 @@ extend RawDir {
         return Ok(Unit {});
     }
 
+    /// Returns whether `rel` exists inside this directory root without following escaping symlinks.
     pub fn exists(self: &Self, rel: str) bool {
         let comps = switch parse_rel_components(rel, IoOp::Stat) {
             Ok(v) => v,
@@ -390,6 +401,7 @@ extend RawDir {
     }
 }
 
+/// Directory capability handle backed by a canonicalized root path prefix.
 @platform(windows | wasm)
 @no_const
 pub struct RawDir {
@@ -437,6 +449,9 @@ fn win_confined_path(root_canon: str, rel: str, op: IoOp, check_leaf_symlink: bo
 
 @platform(windows | wasm)
 extend RawDir {
+    /// Opens `path` as a confined directory capability root.
+    ///
+    /// Errors: Returns [`IoError`] if `path` does not exist, is not a directory, or cannot be opened.
     pub fn open_root(path: str) Result<RawDir, IoError> {
         let canon = switch pfs::realpath(path) {
             Ok(s) => s,
@@ -456,6 +471,9 @@ extend RawDir {
         return Ok(RawDir { root_canon: canon });
     }
 
+    /// Opens a file at relative path `rel` strictly inside this directory root.
+    ///
+    /// Errors: Returns [`IoError`] if `rel` attempts to escape the root, crosses a symlink, or fails to open.
     pub fn open_file(self: &Self, rel: str, write: bool, create: bool, trunc: bool, excl: bool) Result<
         pfs::File,
         IoError
@@ -478,6 +496,9 @@ extend RawDir {
         return pfs::open(&full, opts);
     }
 
+    /// Opens a subdirectory at relative path `rel` as a nested [`RawDir`] capability.
+    ///
+    /// Errors: Returns [`IoError`] if `rel` escapes the root, crosses a symlink, or is not a directory.
     pub fn open_dir(self: &Self, rel: str) Result<RawDir, IoError> {
         let full = switch win_confined_path(&self.root_canon, rel, IoOp::Open, true) {
             Ok(p) => p,
@@ -488,6 +509,9 @@ extend RawDir {
         return RawDir::open_root(&full);
     }
 
+    /// Creates a subdirectory at relative path `rel` inside this directory root.
+    ///
+    /// Errors: Returns [`IoError`] if `rel` escapes the root, crosses a symlink, or creation fails.
     pub fn create_dir(self: &Self, rel: str) Result<Unit, IoError> {
         let full = switch win_confined_path(&self.root_canon, rel, IoOp::CreateDir, true) {
             Ok(p) => p,
@@ -498,6 +522,9 @@ extend RawDir {
         return pfs::mkdir(&full);
     }
 
+    /// Removes the file at relative path `rel` inside this directory root without following symlinks.
+    ///
+    /// Errors: Returns [`IoError`] if `rel` escapes the root or unlinking fails.
     pub fn remove_file(self: &Self, rel: str) Result<Unit, IoError> {
         let full = switch win_confined_path(&self.root_canon, rel, IoOp::Unlink, false) {
             Ok(p) => p,
@@ -508,6 +535,9 @@ extend RawDir {
         return pfs::unlink(&full);
     }
 
+    /// Removes the empty subdirectory at relative path `rel` inside this directory root.
+    ///
+    /// Errors: Returns [`IoError`] if `rel` escapes the root or removal fails.
     pub fn remove_dir(self: &Self, rel: str) Result<Unit, IoError> {
         let full = switch win_confined_path(&self.root_canon, rel, IoOp::RemoveDir, false) {
             Ok(p) => p,
@@ -518,6 +548,7 @@ extend RawDir {
         return pfs::rmdir(&full);
     }
 
+    /// Returns whether `rel` exists inside this directory root without following escaping symlinks.
     pub fn exists(self: &Self, rel: str) bool {
         let full = switch win_confined_path(&self.root_canon, rel, IoOp::Stat, true) {
             Ok(p) => p,

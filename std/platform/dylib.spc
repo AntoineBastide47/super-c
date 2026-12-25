@@ -1,8 +1,7 @@
-// Dynamic libraries of std::platform: load a shared library, look up a symbol's address, unload it
-// (dlopen, dlsym and dlclose on POSIX, `ffi/dlfcn.spc`; LoadLibraryW, GetProcAddress and FreeLibrary on
-// Windows). Every call is `unsafe`: loading runs the library's initializers, and an address is only as
-// valid as the caller's idea of its type. WASI cannot load code: there `open` is Unsupported. Unstable,
-// internal to std and the compiler.
+// Dynamic library loading, symbol lookup, and unloading (`dlopen`/`dlsym`/`dlclose` on POSIX,
+// `LoadLibraryW`/`GetProcAddress`/`FreeLibrary` on Windows; `Unsupported` on WASI).
+// All operations are `unsafe` because loading runs library initializers and symbols are untyped.
+
 @platform(macos | ios | linux | android)
 import dlfcn;
 import std::platform::error;
@@ -11,29 +10,31 @@ import std::platform::path;
 @platform(windows)
 extern "C" "windows.h" {
     fn LoadLibraryW(path: *const u16) *mut void;
-    // `INT_PTR (WINAPI *)(void)`: any symbol's address, read through `ProcBits`.
     @layout(8, 8)
     type FARPROC;
     fn GetProcAddress(module: *mut void, name: *const char) FARPROC;
     fn FreeLibrary(module: *mut void) i32;
 }
 
-// The address GetProcAddress returns, as a data pointer.
 @platform(windows)
 union ProcBits {
     pub h: FARPROC,
     pub p: *mut void,
 }
 
-/// A loaded library. Dropping it unloads it: every address taken from it is then dangling.
+/// Handle to a dynamically loaded shared library.
+///
+/// Ownership: Unloads the library on drop, invalidating all symbol addresses obtained from it.
 @no_const
 pub struct Library {
     handle: *mut void,
 }
 
-/// Load the library at `path` (its name alone searches the system's library path), resolving every
-/// symbol now, its symbols local to it. Other: the loader refused, with no error number on POSIX.
-/// Safety: the library's initializers run in this process.
+/// Loads the shared library at `path` with immediate symbol binding (`RTLD_NOW | RTLD_LOCAL`).
+///
+/// Errors: Returns [`IoError`] if the loader rejects `path`.
+///
+/// Safety: Loading executes the library's static initializers in this process.
 @platform(macos | ios | linux | android)
 pub unsafe fn open(path: str) Result<Library, IoError> {
     let np = path::native(path, IoOp::LoadLibrary)?;
@@ -43,9 +44,11 @@ pub unsafe fn open(path: str) Result<Library, IoError> {
     }
     return Ok(Library::adopt(h));
 }
-/// Load the library at `path` (its name alone searches the system's library path), resolving every
-/// symbol now, its symbols local to it. Other: the loader refused, with no error number on POSIX.
-/// Safety: the library's initializers run in this process.
+/// Loads the DLL at `path` via `LoadLibraryW`.
+///
+/// Errors: Returns [`IoError`] if the loader fails to load `path`.
+///
+/// Safety: Loading executes `DllMain` and static initializers in this process.
 @platform(windows)
 pub unsafe fn open(path: str) Result<Library, IoError> {
     let np = path::native(path, IoOp::LoadLibrary)?;
@@ -55,8 +58,9 @@ pub unsafe fn open(path: str) Result<Library, IoError> {
     }
     return Ok(Library::adopt(h));
 }
-/// Load a library. Unsupported: WASI cannot load code.
-/// Safety: the library's initializers run in this process.
+/// Always returns `Unsupported` because WASI cannot dynamically load libraries.
+///
+/// Safety: Matches the cross-platform `open` contract.
 @platform(wasm)
 pub unsafe fn open(_path: str) Result<Library, IoError> {
     return Err(error::unsupported(IoOp::LoadLibrary));
@@ -68,9 +72,12 @@ extend Library {
         return Library { handle: handle };
     }
 
-    /// The address of symbol `name`; NotFound when the library does not define it.
-    /// Safety: the caller uses the address as the type the library gives the symbol, only while the
-    /// library stays loaded.
+    /// Looks up exported symbol `name` and returns its raw address.
+    ///
+    /// Errors: Returns [`IoError`] if `name` is not found or contains an interior NUL.
+    ///
+    /// Safety: Caller must cast the address to the exact ABI type exported by the library and
+    /// use it only while `self` remains loaded.
     @platform(macos | ios | linux | android)
     pub unsafe fn symbol(self: &Library, name: str) Result<*mut void, IoError> {
         let n = path::native(name, IoOp::Symbol)?;
@@ -80,12 +87,14 @@ extend Library {
         }
         return Ok(p);
     }
-    /// The address of symbol `name`; NotFound when the library does not define it.
-    /// Safety: the caller uses the address as the type the library gives the symbol, only while the
-    /// library stays loaded.
+    /// Looks up exported symbol `name` via `GetProcAddress` and returns its raw address.
+    ///
+    /// Errors: Returns [`IoError`] if `name` is not found or contains an interior NUL.
+    ///
+    /// Safety: Caller must cast the address to the exact ABI type exported by the library and
+    /// use it only while `self` remains loaded.
     @platform(windows)
     pub unsafe fn symbol(self: &Library, name: str) Result<*mut void, IoError> {
-        // GetProcAddress takes the symbol's bytes, not UTF-16.
         let mut n = String::from_str(name);
         if name.find_byte(0) >= 0 {
             return Err(IoError::new(IoErrorKind::InvalidInput, IoOp::Symbol));
@@ -96,8 +105,9 @@ extend Library {
         }
         return Ok(p);
     }
-    /// The address of symbol `name`. Unsupported on WASI, where no library loads.
-    /// Safety: as on the other targets.
+    /// Always returns `Unsupported` on WASI.
+    ///
+    /// Safety: Matches the cross-platform `symbol` contract.
     @platform(wasm)
     pub unsafe fn symbol(self: &Library, _name: str) Result<*mut void, IoError> {
         return Err(error::unsupported(IoOp::Symbol));
@@ -105,9 +115,11 @@ extend Library {
 }
 
 extend Library {
-    /// Unload the library and report a refusal (Other on POSIX, which gives no error number), which
-    /// dropping it ignores.
-    /// Safety: no address taken from the library is used afterwards.
+    /// Unloads the library and reports any unload error ignored by `Drop`.
+    ///
+    /// Errors: Returns [`IoError`] if `dlclose` fails.
+    ///
+    /// Safety: No symbol address obtained from this library may be used afterwards.
     @platform(macos | ios | linux | android)
     pub unsafe fn close(self: Library) Result<Unit, IoError> {
         let h = self.handle;
@@ -117,9 +129,11 @@ extend Library {
         }
         return Ok(Unit {});
     }
-    /// Unload the library and report a refusal (Other on POSIX, which gives no error number), which
-    /// dropping it ignores.
-    /// Safety: no address taken from the library is used afterwards.
+    /// Unloads the DLL via `FreeLibrary` and reports any unload error ignored by `Drop`.
+    ///
+    /// Errors: Returns [`IoError`] if `FreeLibrary` fails.
+    ///
+    /// Safety: No symbol address obtained from this library may be used afterwards.
     @platform(windows)
     pub unsafe fn close(self: Library) Result<Unit, IoError> {
         let h = self.handle;
@@ -129,8 +143,9 @@ extend Library {
         }
         return Ok(Unit {});
     }
-    /// Unload the library. Unsupported on WASI, where no library loads.
-    /// Safety: as on the other targets.
+    /// Always returns `Unsupported` on WASI.
+    ///
+    /// Safety: Matches the cross-platform `close` contract.
     @platform(wasm)
     pub unsafe fn close(self: Library) Result<Unit, IoError> {
         forget(self);

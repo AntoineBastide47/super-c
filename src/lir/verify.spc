@@ -1,32 +1,28 @@
-// The LIR verifier: the meaning checks a body passes before any use (the text parser checks syntax only).
-// One pass over the instructions checks each operand's type for its opcode, each table index and each
-// edge against its target's parameters; then every block must be reachable, the CFG reducible (each
-// retreating edge targets a block that dominates its source) and each use dominated by its definition.
-// Dominators come from the iterative algorithm of Cooper, Harvey and Kennedy over reverse postorder.
-// The cost is linear in the body but for the dominator fixpoint, which converges in two passes on a
-// reducible CFG.
+// LIR semantic verifier and CFG/use query helpers. Checks operand types, table/slot bounds,
+// signature compatibility, block reachability, CFG reducibility, and SSA use-dominance via
+// Cooper-Harvey-Kennedy dominators. Linear in body size except the dominator fixpoint (two
+// passes on reducible CFGs).
 import ast::ast as ast;
 import lir::ir as *;
 import lir::ir as ir;
 import ir::core as core;
 import lir::print as lprint;
 
-/// The limits a body stays within: an instruction index stays below VFLAG.
+/// Maximum instruction count per body; keeps indices below the `VFLAG` tag bit.
 pub(package) const MAX_INSTS: u32 = 0x3FFFFFFF;
 pub(package) const MAX_ARGS: u32 = 65535;
 
-// Scratch reused across bodies.
 pub(package) struct Verifier {
     pub(package) err: String,
-    rpo: Vector<u32>, // blocks in reverse postorder
-    order: Vector<u32>, // per block, its position in `rpo`; NONE when unreachable
+    rpo: Vector<u32>,
+    order: Vector<u32>,
     idom: Vector<u32>,
-    stack: Vector<u64>, // block << 32 | next successor index
+    stack: Vector<u64>,
     succ: Vector<u32>,
-    def_block: Vector<u32>, // per instruction, its block
-    param_block: Vector<u32>, // per block parameter, its block
-    pkg: *const Package, // the package of the body under check, for its file names
-    slot_base: Vector<u64>, // per instruction: slot + 1 << 32 | byte offset (i32), 0 when unknown
+    def_block: Vector<u32>,
+    param_block: Vector<u32>,
+    pkg: *const Package,
+    slot_base: Vector<u64>,
 }
 
 extend Verifier {
@@ -45,8 +41,8 @@ extend Verifier {
         };
     }
 
-    /// Check body `b` of symbol `name` against package `p`; true when it holds. On a failure `err` names
-    /// the location of the instruction (or the block) and the rule.
+    /// Verify body `b` of symbol `name` against package `p`. Returns false with the first failing
+    /// location and rule formatted in `self.err`.
     pub(package) fn check(self: &mut Self, p: &Package, name: str, b: &Body) bool {
         self.err.clear();
         self.pkg = p;
@@ -105,6 +101,7 @@ extend Verifier {
         self.err.format_into("lir: @{}", name);
         let l = b.lines[b.locs[i as usize] as usize];
         if l.line != 0 {
+            // Safety: `self.pkg` is set to `&p` at the start of `check`/`check_calls` and outlives this call.
             let p = unsafe &*self.pkg;
             self.err.format_into(" at {}:{}:{}", p.spell(p.files[l.file as usize]), l.line, l.col);
         }
@@ -112,8 +109,6 @@ extend Verifier {
         return false;
     }
 
-    // Every block holds instructions ending in its one terminator, the blocks cover the instructions
-    // once, and each block's parameters are in the parameter table.
     fn blocks_ok(self: &mut Self, name: str, b: &Body) bool {
         let n = b.insts.len();
         self.def_block.truncate(0);
@@ -167,9 +162,8 @@ extend Verifier {
         return true;
     }
 
-    // The body's signature is in its pool, and the entry block's parameters are its parameters (an
-    // aggregate as its pointer), then the result's pointer for an aggregate result.
     fn sig_ok(self: &mut Self, name: str, b: &Body) bool {
+        // Safety: `self.pkg` is set to `&p` by `check` for the duration of this call.
         if !sig_valid(b, b.sig, (unsafe &*self.pkg).ptr_bytes) {
             return self.fail_body(name, "the body's signature is not a signature of its pool");
         }
@@ -343,7 +337,6 @@ extend Verifier {
         return true;
     }
 
-    // The type of value `v` used by instruction `i`, T_NONE when `v` is no value of the body.
     const fn vty(self: &Self, b: &Body, v: Value) u8 {
         if v == VNONE {
             return T_NONE;
@@ -365,8 +358,6 @@ extend Verifier {
         return b.insts[v as usize].ty;
     }
 
-    // `O_SYS` instruction `t` (`i` of `b`): its operands by `sys_arity`, of their types; a context switch
-    // or entry the whole body of a naked function.
     fn sys_ok(self: &mut Self, name: str, b: &Body, i: u32, t: Inst, ta: u8, tb: u8, tc: u8) bool {
         let s = t.aux;
         if s >= SYS_COUNT {
@@ -710,7 +701,6 @@ extend Verifier {
         return self.fail_at(name, b, i, what);
     }
 
-    // The slot and constant byte offset value `v` points at (slot + 1 << 32 | offset), 0 when unknown.
     const fn base_of(self: &Self, v: Value) u64 {
         if (v & VPARAM) != 0 || v as usize >= self.slot_base.len() {
             return 0;
@@ -718,14 +708,11 @@ extend Verifier {
         return self.slot_base[v as usize];
     }
 
-    // An access of `size` bytes at byte `off` of slot `s1 - 1` stays inside the slot.
     fn slot_access(self: &mut Self, name: str, b: &Body, i: u32, s1: u64, off: i64, size: u32) bool {
         let sz = b.slots[(s1 - 1) as usize].size as i64;
         return self.need(name, b, i, slot_access_in_bounds(off, size, sz), "an access inside its slot");
     }
 
-    // An asm's record lies in the pool, each text is a body message, an output has an address and a
-    // scalar type, an input a scalar value.
     fn asm_ok(self: &mut Self, name: str, b: &Body, i: u32) bool {
         let t = b.insts[i as usize];
         let r = t.c as u64;
@@ -770,6 +757,7 @@ extend Verifier {
         if t.op == O_CALL && t.a as usize >= b.syms.len() || t.op == O_CALLIND && self.vty(b, t.a) != T_PTR {
             return self.fail_at(name, b, i, "a body symbol or a pointer callee");
         }
+        // Safety: `self.pkg` is set to `&p` by `check` for the duration of this call.
         if !sig_valid(b, t.b, (unsafe &*self.pkg).ptr_bytes) || t.c as u64 + t.aux as u64 > b.pool.len() as u64 {
             return self.fail_at(name, b, i, "a signature and arguments of the pool");
         }
@@ -795,11 +783,6 @@ extend Verifier {
         return true;
     }
 
-    /// The calls of body `b` (named `name`) of package `p` to bodies `p` defines take each callee's
-    /// signature: its parameter types (the fixed ones of a variadic callee) and its result, an
-    /// aggregate's layout compared by its size, alignment and leaves. False, with `err`, at the first
-    /// call that does not.
-    /// Check every declared-only function summary (`Package.ext_sums`) for structural validity.
     pub(package) fn check_ext_summaries(self: &mut Self, p: &Package) bool {
         self.err.clear();
         self.pkg = p;
@@ -843,6 +826,8 @@ extend Verifier {
         return true;
     }
 
+    /// Verify that every direct call in `b` targeting a defined body in `p` matches its callee's
+    /// signature (fixed parameters, aggregate layouts, and return type).
     pub(package) fn check_calls(self: &mut Self, p: &Package, name: str, b: &Body) bool {
         self.err.clear();
         self.pkg = p;
@@ -926,8 +911,6 @@ extend Verifier {
                 return false;
             }
         }
-        // The operations the lowering makes: a lane conversion, a float remainder, a shift by one count,
-        // or a SIMD operation. No result: one that writes memory, through operand 0 or at its last.
         let code = (t.aux & VOP_CODE) as u32;
         let simd = core::op_simd_code(code) >= 0;
         let float_rem = code == core::OP_REM && t.b == 2 && is_vec(t.ty) && is_float(lane_type(t.ty));
@@ -935,8 +918,6 @@ extend Verifier {
         return known && (t.ty != T_NONE || simd && t.b != 0);
     }
 
-    // Edge `e` leaves instruction `i`: its target is a block and its arguments are the target's
-    // parameters, in number and type.
     fn edge_ok(self: &mut Self, name: str, b: &Body, i: u32, e: u32) bool {
         if e as u64 + 2 > b.pool.len() as u64 || b.pool[e as usize] as usize >= b.blocks.len() {
             return self.fail_at(name, b, i, "an edge to a block of the body");
@@ -954,8 +935,6 @@ extend Verifier {
         return true;
     }
 
-    // Number the blocks in reverse postorder of a depth-first walk from the entry; every block must be
-    // reached.
     fn order_blocks(self: &mut Self, name: str, b: &Body) bool {
         rpo_with(b, &mut self.order, &mut self.rpo, &mut self.stack, &mut self.succ);
         if self.rpo.len() != b.blocks.len() {
@@ -964,8 +943,6 @@ extend Verifier {
         return true;
     }
 
-    // Immediate dominators by the iterative algorithm over reverse postorder (Cooper, Harvey, Kennedy:
-    // "A Simple, Fast Dominance Algorithm").
     fn dominators(self: &mut Self, b: &Body) {
         let nb = b.blocks.len();
         self.idom.truncate(0);
@@ -974,7 +951,6 @@ extend Verifier {
             self.idom[k] = NONE;
         }
         self.idom[0] = 0;
-        // Predecessors: one pass over the edges, as (target, source) pairs sorted by target.
         let mut preds = Vector::<u64>::new();
         for k in 0..nb {
             let tm = b.insts[(b.blocks[k].start + b.blocks[k].len - 1) as usize];
@@ -994,7 +970,6 @@ extend Verifier {
             first[k] = j as u32;
         }
         let mut changed = true;
-        // Each round lowers some idom along a finite order: at most nb rounds.
         while changed {
             changed = false;
             for r in 1..self.rpo.len() {
@@ -1019,10 +994,8 @@ extend Verifier {
         }
     }
 
-    // Whether block `d` dominates block `x`.
     const fn dominates(self: &Self, d: u32, x: u32) bool {
         let mut k = x;
-        // The dominator tree is at most one level per block deep.
         for _ in 0..self.idom.len() + 1 {
             if k == d {
                 return true;
@@ -1035,9 +1008,6 @@ extend Verifier {
         return false;
     }
 
-    // Verify the computed immediate-dominator tree independently: block 0 is root, every other block's
-    // immediate dominator has strictly smaller RPO number (guaranteeing acyclicity and depth < nb),
-    // and every edge `p -> s` (s != 0) has `idom[s]` dominating `p`.
     fn idom_ok(self: &mut Self, name: str, b: &Body) bool {
         let nb = b.blocks.len();
         if self.idom.len() != nb || self.order.len() != nb || self.idom[0] != 0 || self.order[0] != 0 {
@@ -1062,8 +1032,6 @@ extend Verifier {
         return true;
     }
 
-    // Reducibility: an edge to a block at or before its source in reverse postorder (a retreating edge)
-    // must target a block that dominates the source.
     fn cfg_ok(self: &mut Self, name: str, b: &Body) bool {
         for k in 0..b.blocks.len() {
             let tm = b.insts[(b.blocks[k].start + b.blocks[k].len - 1) as usize];
@@ -1078,8 +1046,6 @@ extend Verifier {
         return true;
     }
 
-    // Each operand is dominated by its definition: an instruction earlier in the same block, or in a
-    // dominating block; a block parameter of a dominating block.
     fn uses_ok(self: &mut Self, name: str, b: &Body) bool {
         for k in 0..b.blocks.len() {
             let blk = b.blocks[k];
@@ -1115,8 +1081,6 @@ extend Verifier {
         return use_dom_valid(db == blk, d, i, db != blk && self.dominates(db, blk));
     }
 
-    // The values of a call's argument list, a vector operation's operands and each edge's arguments: an
-    // edge argument is used at the end of the edge's source block.
     const fn list_uses_ok(self: &Self, b: &Body, blk: u32, i: u32, t: Inst, f: u8) bool {
         if f == F_CALL || f == F_CALLIND {
             for k in 0..t.aux as u32 {
@@ -1156,7 +1120,6 @@ extend Verifier {
     }
 }
 
-// Per form, whether its operand `a` (bit 1) or `b` (bit 2) is a value; a byte indexes the 256 entries.
 const FORM_OPS: [u8; 256] = operand_bits();
 
 pub(package) const U_A: u8 = 1;
@@ -1186,7 +1149,6 @@ const fn operand_bits() [u8; 256] {
     ];
     let b: [u8; 8] = [F_BIN, F_CMP, F_OVF, F_TRI, F_PTRADD, F_STORE, F_PANIC, F_SYS];
     for f in a {
-        // A form stays below the 256 entries.
         t[f as usize] |= 1;
     }
     for f in b {
@@ -1216,33 +1178,27 @@ const fn op_use_table() [u8; 256] {
     return t;
 }
 
-/// Packed operand-use flags (`U_*`) for opcode `op`: one unchecked table byte.
 @always_inline
 pub(package) const fn op_use_mask(op: u8) u8 {
     return OP_USES[op as usize];
 }
 
-/// Whether operand `a` of form `f` is a value.
 @always_inline
 pub(package) const fn operand_a(f: u8) bool {
     return (FORM_OPS[f as usize] & 1) != 0;
 }
 
-/// Whether operand `b` of form `f` is a value (VNONE allowed where optional).
 @always_inline
 pub(package) const fn operand_b(f: u8) bool {
     return (FORM_OPS[f as usize] & 2) != 0;
 }
 
-/// The values instruction `t` of `b` uses into `out`: its operands, a call's arguments, a vector operation's
-/// or an assembly statement's operands; not its edges' arguments.
 @always_inline
 pub(package) fn uses(b: &Body, t: Inst, out: &mut Vector<Value>) {
     out.truncate(0);
     uses_into(b, t, out);
 }
 
-/// `uses`, then the arguments of each edge of terminator `t`.
 @always_inline
 pub(package) fn uses_edges(b: &Body, t: Inst, out: &mut Vector<Value>) {
     out.truncate(0);
@@ -1252,7 +1208,6 @@ pub(package) fn uses_edges(b: &Body, t: Inst, out: &mut Vector<Value>) {
     }
 }
 
-/// `uses`, appended to `out`. Inline: the passes over a body call it per instruction.
 @always_inline
 pub(package) fn uses_into(b: &Body, t: Inst, out: &mut Vector<Value>) {
     let m = op_use_mask(t.op);
@@ -1270,8 +1225,6 @@ pub(package) fn uses_into(b: &Body, t: Inst, out: &mut Vector<Value>) {
     }
 }
 
-// `uses_into` of the operands in the pool of `t`: a call's arguments, a vector operation's or an
-// assembly statement's operands. Apart, so the common path saves no registers for its loops.
 @noinline
 fn pool_uses(b: &Body, t: Inst, out: &mut Vector<Value>) {
     if t.op == O_CALL || t.op == O_CALLIND {
@@ -1289,7 +1242,6 @@ fn pool_uses(b: &Body, t: Inst, out: &mut Vector<Value>) {
     }
 }
 
-// Edge arguments of terminator `t`, appended to `out`. Apart from the hot path of `uses_edges`.
 @noinline
 fn edge_uses(b: &Body, t: Inst, out: &mut Vector<Value>) {
     let n = edge_count(t);
@@ -1303,10 +1255,8 @@ fn edge_uses(b: &Body, t: Inst, out: &mut Vector<Value>) {
     }
 }
 
-/// Whether body `b` of a package whose `protect` is `p` has a stack canary (`PROTECT_*`). A slot counts
-/// only when a block that may return reads its address: one that ends the program (a panic, or
-/// `unreachable` after a call that does not return, say with the message a failure path passes on) never
-/// reaches the canary's check at the return, and passes nothing to another block.
+/// Return true if body `b` needs a stack canary under protection policy `p` (`PROTECT_*`).
+/// Slots read only in non-returning blocks (`O_PANIC`, `O_UNREACHABLE`) are ignored.
 pub(package) fn protected(p: u8, b: &Body) bool {
     if p == PROTECT_ALL {
         return true;
@@ -1351,11 +1301,8 @@ pub(package) fn protected(p: u8, b: &Body) bool {
     return false;
 }
 
-/// Whether the address of a slot of `b`, or of an entry parameter `held` marks (an aggregate whose memory
-/// the frame holds: one that arrives in registers), through address arithmetic, selects and block
-/// parameters, is used but as an access's or a copy's address or a comparison's operand: a call, a store
-/// of it, a return; not in a block that ends the program (`panic`, `unreachable`). True also when the
-/// derivation does not settle in FRAME_ROUNDS rounds.
+/// Return true if any slot address or `held` entry aggregate parameter may escape `b`'s frame
+/// (excluding non-returning blocks), or if address derivation does not settle within 8 rounds.
 pub(package) fn frame_escapes(pk: &Package, b: &Body, held: []bool) bool {
     let mut any = b.slots.len() != 0;
     for p in 0..held.len() {
@@ -1372,7 +1319,6 @@ pub(package) fn frame_escapes(pk: &Package, b: &Body, held: []bool) bool {
     }
     let mut uses_ = Vector::<Value>::new();
     let mut edges = Vector::<u32>::new();
-    // Each round marks at least one more value or ends.
     for round in 0..FRAME_ROUNDS + 1 {
         if round == FRAME_ROUNDS {
             return true;
@@ -1410,7 +1356,6 @@ pub(package) fn frame_escapes(pk: &Package, b: &Body, held: []bool) bool {
     }
     for k in 0..b.blocks.len() {
         let bk = b.blocks[k];
-        // A block that ends the program lets no address outlive the frame.
         let end = b.insts[(bk.start + bk.len - 1) as usize].op;
         if end == O_PANIC || end == O_UNREACHABLE {
             continue;
@@ -1420,8 +1365,6 @@ pub(package) fn frame_escapes(pk: &Package, b: &Body, held: []bool) bool {
             if t.op == O_PTRADD || t.op == O_SELECT || t.op == O_ICMP || t.op == O_LOAD || t.op == O_JMP || t.op == O_BR || t.op == O_SWITCH {
                 continue;
             }
-            // A store's, a copy's or a fill's address may be one (a copy's source too); a stored value or
-            // a length may not.
             if t.op == O_STORE && derived(&d, ni, t.b) || (t.op == O_MEMCPY || t.op == O_MEMSET) && derived(&d, ni, t.c) {
                 return true;
             }
@@ -1449,8 +1392,6 @@ pub(package) fn frame_escapes(pk: &Package, b: &Body, held: []bool) bool {
     return false;
 }
 
-// Whether value `v`, a use of call `t`, is an entry parameter `held` marks that `t` reads only as
-// aggregate arguments: copies of its bytes, not its address.
 const fn by_value(b: &Body, held: []bool, t: Inst, v: Value) bool {
     let e0 = b.blocks[0].param_start;
     if (v & VPARAM) == 0 || (v & ~VPARAM) < e0 || ((v & ~VPARAM) - e0) as usize >= held.len() || !held[((v & ~VPARAM) - e0) as usize] {
@@ -1459,7 +1400,6 @@ const fn by_value(b: &Body, held: []bool, t: Inst, v: Value) bool {
     if t.op != O_CALL && t.op != O_CALLIND || t.op == O_CALLIND && t.a == v {
         return false;
     }
-    // The aggregate result's address follows the arguments.
     let na = b.pool[t.b as usize];
     let n = if (b.pool[t.b as usize + 2] & AGG) != 0 {
         na + 1
@@ -1474,7 +1414,6 @@ const fn by_value(b: &Body, held: []bool, t: Inst, v: Value) bool {
     return true;
 }
 
-// Whether value `v` is marked in `d` (instructions, then block parameters past `ni`).
 const fn derived(d: &Vector<bool>, ni: usize, v: Value) bool {
     if v == VNONE || (v & VFLAG) != 0 {
         return false;
@@ -1486,16 +1425,12 @@ const fn derived(d: &Vector<bool>, ni: usize, v: Value) bool {
     };
 }
 
-// `frame_escapes` derives addresses in at most FRAME_ROUNDS rounds.
 const FRAME_ROUNDS: u32 = 8;
 
-/// Whether operand `c` of form `f` is a value.
 pub(package) const fn operand_c(f: u8) bool {
     return f == F_TRI || f == F_SYS;
 }
 
-/// Whether `t` is a machine type: a scalar, or a vector of 2 to 64 lanes of a scalar of up to 64 bits
-/// whose size is at most 64 bytes.
 pub(package) const fn type_ok(t: u8) bool {
     if !is_vec(t) {
         return t >= T_I8 && t <= T_PTR;
@@ -1505,7 +1440,6 @@ pub(package) const fn type_ok(t: u8) bool {
     return t < 0x80 && e <= ELEM_F64 && lg >= 1 && lg <= 6 && type_bytes(t, 8) <= 64;
 }
 
-// The type a parameter or result of a signature passes in: an aggregate as its pointer.
 const fn carrier(pt: u32) u8 {
     if (pt & AGG) != 0 {
         return T_PTR;
@@ -1513,7 +1447,6 @@ const fn carrier(pt: u32) u8 {
     return pt as u8;
 }
 
-// Whether `s` indexes a signature of `b`'s pool whose aggregates index layouts of the pool.
 const fn sig_valid(b: &Body, s: u32, ptr: u32) bool {
     if s == NONE || s as u64 + 3 > b.pool.len() as u64 {
         return false;
@@ -1535,7 +1468,6 @@ const fn sig_valid(b: &Body, s: u32, ptr: u32) bool {
             if l as u64 + 3 > b.pool.len() as u64 || l as u64 + 3 + 2 * b.pool[l as usize + 2] as u64 > b.pool.len() as u64 {
                 return false;
             }
-            // Each leaf is a machine type inside the layout's size.
             for x in 0..b.pool[l as usize + 2] as usize {
                 let lt = b.pool[l as usize + 4 + 2 * x];
                 if lt > 255 || !type_ok(lt as u8) || b.pool[l as usize + 3 + 2 * x] as u64 + type_bytes(lt as u8, ptr) as u64 > b.pool[l as usize] as u64 {
@@ -1553,22 +1485,18 @@ const fn sig_valid(b: &Body, s: u32, ptr: u32) bool {
     return true;
 }
 
-// An integer or integer vector type.
 const fn int_like(t: u8) bool {
     return is_int(t) || is_vec(t) && is_int(lane_type(t));
 }
 
-// An integer constant's immediate fits its type.
 const fn fits(t: Inst) bool {
     return t.ty == T_I64 || t.ty == T_PTR || t.b == 0 && (t.ty == T_I32 || t.a >> type_bits(t.ty, 8) == 0);
 }
 
-// The types an atomic operation takes: an integer of up to 64 bits or a pointer.
 const fn atomic_type(t: u8) bool {
     return is_int(t) && t != T_I128 || t == T_PTR;
 }
 
-// Whether `o` is a memory order a load (`load`), a store (`store`), or both (a read-modify-write) takes.
 const fn order_ok(o: u16, load: bool, store: bool) bool
     ensures |r| !(o > MO_SEQ_CST) || !r
     ensures |r| !(load && !store && o == MO_RELEASE) || !r
@@ -1587,7 +1515,6 @@ const fn order_ok(o: u16, load: bool, store: bool) bool
     return o == MO_RELAXED || o == MO_RELEASE || o == MO_SEQ_CST;
 }
 
-// Conversion `op` from `from` to `to`, lane-wise between vectors of one lane count.
 const fn conv_ok(op: u8, from: u8, to: u8, ptr: u32) bool {
     if from == T_NONE || to == T_NONE {
         return false;
@@ -1627,10 +1554,6 @@ const fn conv_ok(op: u8, from: u8, to: u8, ptr: u32) bool {
     return is_int(f) && t == T_PTR && type_bytes(f, ptr) == ptr;
 }
 
-// Whether signature type `x` of body `bx` and `y` of `by` are one type: a scalar type, or two
-// aggregate layouts of one size, alignment and leaves.
-/// Whether a call of `b` with signature `ks` (a pool index) fits callee body `cb`'s signature: the same
-/// result and parameter types, the variadic arguments past the fixed ones.
 pub(package) const fn call_fits(cb: &Body, b: &Body, ks: u32) bool {
     let cs = cb.sig as usize;
     let k = ks as usize;
@@ -1674,7 +1597,6 @@ const fn same_type(bx: &Body, x: u32, by: &Body, y: u32) bool {
     return true;
 }
 
-// Signature `s` of body `b` as text: its parameter types then its result.
 fn push_sig(b: &Body, s: usize, out: &mut String) {
     out.push_str("(");
     for k in 0..b.pool[s] as usize {
@@ -1711,32 +1633,24 @@ fn push_sig_type(b: &Body, t: u32, out: &mut String) {
     }
 }
 
-// --- Verifier core predicates and proofs ---
-
-/// Whether accessing `size` bytes at byte offset `off` stays inside a slot of `sz` bytes.
 pub(package) const fn slot_access_in_bounds(off: i64, size: u32, sz: i64) bool
     ensures |r| r == (sz >= 0 && off >= 0 && off <= sz && size as i64 <= sz - off)
 {
     return sz >= 0 && off >= 0 && off <= sz && size as i64 <= sz - off;
 }
 
-/// Whether log2 access alignment `al` at byte offset `off` is permitted by slot alignment `sal`.
 pub(package) const fn slot_align_valid(off: i64, al: u64, sal: u64) bool
     ensures |r| !r || al <= sal && al <= 15 && (off as u64 & (1u64 << al) - 1) == 0
 {
     return al <= sal && al <= 15 && (off as u64 & (1u64 << al) - 1) == 0;
 }
 
-/// Whether immediate dominator `d` of a non-entry block with RPO number `ok` is in bounds and
-/// strictly precedes `ok` in RPO (`od < ok`).
 pub(package) const fn idom_parent_valid(nb: usize, d: u32, ok: u32, od: u32) bool
     ensures |r| r == (d as usize < nb && od < ok)
 {
     return d as usize < nb && od < ok;
 }
 
-/// SSA use-dominance rule (`Verifier::use_ok`): either the definition strictly precedes the use
-/// in the same block, or it lies in a strictly dominating block.
 const fn use_dom_valid(same_blk: bool, d: u32, i: u32, dom: bool) bool
     ensures |r| r == (same_blk && d < i || !same_blk && dom)
 {
@@ -1746,38 +1660,29 @@ const fn use_dom_valid(same_blk: bool, d: u32, i: u32, dom: bool) bool
     return dom;
 }
 
-// Every byte `x` in `[off, off + size)` of a valid slot access stays inside `[0, sz)`.
 lemma slot_access_byte_in_bounds(off: i64, size: u32, sz: i64, x: i64)
     requires sz >= 0 && slot_access_in_bounds(off, size, sz)
     requires off <= x && x < off + size as i64
     ensures 0 <= x && x < sz
 {}
 
-// A valid log2 slot alignment implies exact shift-aligned offset (`(off >> al) << al == off`,
-// i.e. low `al` bits zero so `off` is a multiple of `2^al`).
 lemma slot_align_divides(off: u64, al: u64, sal: u64)
     requires off <= 0x7FFFFFFFFFFFFFFFu64
     requires slot_align_valid(off as i64, al, sal)
     ensures off >> al << al == off
 {}
 
-// Strict RPO descent along `idom` guarantees acyclicity (`od != ok`) and finite walk depth.
 lemma dom_tree_strict_descent(nb: usize, d: u32, ok: u32, od: u32)
     requires idom_parent_valid(nb, d, ok, od)
     ensures od < ok && ok - od >= 1
     ensures ok != od
 {}
 
-// SSA use-dominance rejects self-use (`d == i`), forward same-block use (`d > i`), and
-// cross-block use without dominance.
 lemma use_dom_sound(same_blk: bool, d: u32, i: u32, dom: bool)
     ensures !(same_blk && d >= i) || !use_dom_valid(same_blk, d, i, dom)
     ensures !(!same_blk && !dom) || !use_dom_valid(same_blk, d, i, dom)
 {}
 
-// Conversion soundness over all scalar machine types and pointer widths: `T_NONE` is rejected,
-// `O_BITCAST` rejects pointers and preserves byte width, `sext`/`zext` strictly widen, and `trunc`
-// strictly narrows.
 @prove_exhaustive
 lemma conv_ok_rules(op: u8, from: u8, to: u8, ptr64: bool)
     requires op >= O_SEXT && op <= O_INTTOPTR && from <= T_PTR && to <= T_PTR
@@ -1810,8 +1715,6 @@ const fn conv_ok_check(op: u8, from: u8, to: u8, ptr: u32) bool {
     return true;
 }
 
-/// Compute reverse postorder of reachable blocks of `b`: `order` lists blocks in RPO, and `pos[k]` is
-/// block `k`'s index in `order` (or `NONE` if unreachable).
 fn rpo_with(b: &Body, pos: &mut Vector<u32>, order: &mut Vector<u32>, stack: &mut Vector<u64>, succ: &mut Vector<u32>) {
     let nb = b.blocks.len();
     pos.truncate(0);
@@ -1857,6 +1760,8 @@ fn rpo_with(b: &Body, pos: &mut Vector<u32>, order: &mut Vector<u32>, stack: &mu
     }
 }
 
+/// Compute reverse postorder of reachable blocks in `b`: `order` holds blocks in RPO, and
+/// `pos[k]` holds block `k`'s RPO index (or `NONE` if unreachable).
 pub(package) fn rpo(b: &Body, pos: &mut Vector<u32>, order: &mut Vector<u32>) {
     let mut stack = Vector::<u64>::new();
     let mut succ = Vector::<u32>::new();

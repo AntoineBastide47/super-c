@@ -1,58 +1,71 @@
-// Set<T, A = Global, S = DefaultHash>: an owning hash set, implemented as a keys-only wrapper over
-// Map<T, Present, A, S>. The zero-sized value type gives the map no value array. Elements must be
-// `Hash + Eq`. The set owns its elements; `contains` borrows a lookup key, `insert` takes ownership of a
-// value, and `remove` frees the stored element through Map's key-removal path. Complexity, invalidation,
-// iteration order and the choice of hash builder are Map's (std/map.spc). The set operations
-// (`set_union`, `intersection`, `difference`, `symmetric_difference`; `union` is a keyword) are lazy iterators over both sets:
-// O(len(a) + len(b)) lookups in total.
-
+// Owning hash set `Set<T, A = Global, S = DefaultHash>` backed by `Map<T, Present, A, S>`.
+// Requires `T: Hash + Eq`; allocates no value array because `Present` is zero-sized.
+// Set algebra methods (`difference`, `intersection`, `set_union`, `symmetric_difference`) return
+// lazy borrowing iterators with O(len(a) + len(b)) total lookups; iteration order is arbitrary.
 import std::spec::dict as *;
 
-/// A hash set of T (a Map<T, Present> underneath) through allocator A, hashed by S.
+/// Owning hash set of unique `T` elements backed by allocator `A` and hash builder `S`.
+///
+/// ```superc
+/// let mut s = Set::<i32>::new();
+/// s.insert(1);
+/// s.insert(2);
+/// s.insert(2);
+/// assert_eq(s.len(), 2);
+/// assert(s.contains(&1));
+/// assert(s.remove(&1));
+/// assert(!s.contains(&1));
+/// ```
 pub struct Set<T: Hash + Eq, A: Allocator = Global, S: BuildHasher = DefaultHash> {
     m: Map<T, Present, A, S>,
 }
 
+// Safety: `Map` is `Zeroable`, so an all-zero `Set` represents a valid empty set.
 unsafe extend<T: Hash + Eq, A: Allocator, S: BuildHasher> Set<T, A, S> as Zeroable {}
 
-/// The zero-sized value every member maps to.
+/// Zero-sized marker stored as the value in [`Set`]'s underlying [`Map`].
 @derive(Clone, Eq)
 pub struct Present {}
 
 extend<T: Hash + Eq, A: Allocator, S: BuildHasher> Set<T, A, S> {
-    /// Empty set backed by an explicit allocator and hash builder.
+    /// Create an empty set using explicit allocator `alloc` and hash builder `hasher`.
     pub const fn with_hasher_in(alloc: A, hasher: S) Set<T, A, S> {
         return Set::<T, A, S> { m: Map::<T, Present, A, S>::with_hasher_in(alloc, hasher) };
     }
 
-    /// Number of elements.
+    /// Return the number of elements in the set.
     pub const fn len(self: &Set<T, A, S>) usize
         ensures |r| r == self.m.len()
     {
         return self.m.len();
     }
 
-    /// True when no element is stored.
+    /// Return true if the set contains no elements.
     pub const fn is_empty(self: &Set<T, A, S>) bool {
         return self.m.is_empty();
     }
 
-    /// The number of elements the set holds before its next growth.
+    /// Return the number of elements the set can hold before reallocating.
     pub const fn capacity(self: &Set<T, A, S>) usize {
         return self.m.capacity();
     }
 
-    /// Room for `additional` more elements without a growth.
+    /// Reserve capacity for at least `additional` more elements without reallocating.
+    ///
+    /// Panics: allocation fails or capacity overflows.
     pub fn reserve(self: &mut Set<T, A, S>, additional: usize) {
         self.m.reserve(additional);
     }
 
-    /// Its members: a value of `T` (one of each class of equal values) to the marker.
+    /// Prover model of the set's entries as a mathematical dictionary.
     pub spec fn view(self: &Set<T, A, S>) Dict<T, Present> {
         return self.m.view();
     }
 
-    /// Insert `value`. A duplicate (per Eq) is freed by Map::insert, and the stored element is kept.
+    /// Insert `value` into the set; if an equal element already exists, keep the stored element and free `value`.
+    ///
+    /// Panics: growth allocation fails.
+    /// Complexity: amortized O(1).
     pub const fn insert(self: &mut Set<T, A, S>, value: T)
         panics if self.m.grow_fails()
         ensures self.view() == old(self.view()).insert(value, Present {})
@@ -60,14 +73,16 @@ extend<T: Hash + Eq, A: Allocator, S: BuildHasher> Set<T, A, S> {
         self.m.insert(value, Present {});
     }
 
-    /// True when `value` is a member.
+    /// Return true if the set contains an element equal to `value`.
+    ///
+    /// Complexity: O(1) expected.
     pub const fn contains(self: &Set<T, A, S>, value: &T) bool
         ensures |r| r == self.view().has(*value)
     {
         return self.m.contains_key(value);
     }
 
-    /// The stored element equal to `value`, or `None`.
+    /// Borrow the stored element equal to `value`, or return `None`.
     pub const fn get(self: &Set<T, A, S>, value: &T) Option<&T> {
         return switch self.m.get_key_value(value) {
             Some(kv) => Some(kv._0),
@@ -75,7 +90,7 @@ extend<T: Hash + Eq, A: Allocator, S: BuildHasher> Set<T, A, S> {
         };
     }
 
-    /// Remove `value`, freeing the stored element; reports whether it was present.
+    /// Remove and free the element equal to `value`, returning true if it was present.
     pub const fn remove(self: &mut Set<T, A, S>, value: &T) bool
         ensures self.view() == old(self.view()).remove(*value)
         ensures |r| r == old(self.view()).has(*value)
@@ -84,7 +99,7 @@ extend<T: Hash + Eq, A: Allocator, S: BuildHasher> Set<T, A, S> {
         return removed.is_some();
     }
 
-    /// Remove `value` and hand the stored element back, or `None`.
+    /// Remove and return the stored element equal to `value`, or `None` if absent.
     pub fn take(self: &mut Set<T, A, S>, value: &T) Option<T> {
         return switch self.m.remove_entry(value) {
             Some((k, _)) => Some(k),
@@ -92,12 +107,12 @@ extend<T: Hash + Eq, A: Allocator, S: BuildHasher> Set<T, A, S> {
         };
     }
 
-    /// True when an element matches borrowed key `value` (`Q: Equivalent<T>`).
+    /// Return true if an element matches borrowed key `value` via `Equivalent<T>`.
     pub const fn contains_by<Q: Hash + Equivalent<T>>(self: &Set<T, A, S>, value: &Q) bool {
         return self.m.contains_key_by(value);
     }
 
-    /// Borrow the stored element matching borrowed key `value` (`Q: Equivalent<T>`), or `None`.
+    /// Borrow the stored element matching borrowed key `value` via `Equivalent<T>`, or `None`.
     pub const fn get_by<Q: Hash + Equivalent<T>>(self: &Set<T, A, S>, value: &Q) Option<&T> {
         return switch self.m.get_key_value_by(value) {
             Some(kv) => Some(kv._0),
@@ -105,13 +120,13 @@ extend<T: Hash + Eq, A: Allocator, S: BuildHasher> Set<T, A, S> {
         };
     }
 
-    /// Remove the element matching borrowed key `value` (`Q: Equivalent<T>`), freeing it.
+    /// Remove and free the element matching borrowed key `value` via `Equivalent<T>`, returning true if present.
     pub const fn remove_by<Q: Hash + Equivalent<T>>(self: &mut Set<T, A, S>, value: &Q) bool {
         let removed = self.m.remove_by(value);
         return removed.is_some();
     }
 
-    /// Remove and return the stored element matching borrowed key `value` (`Q: Equivalent<T>`).
+    /// Remove and return the stored element matching borrowed key `value` via `Equivalent<T>`, or `None`.
     pub fn take_by<Q: Hash + Equivalent<T>>(self: &mut Set<T, A, S>, value: &Q) Option<T> {
         return switch self.m.remove_entry_by(value) {
             Some((k, _)) => Some(k),
@@ -119,26 +134,26 @@ extend<T: Hash + Eq, A: Allocator, S: BuildHasher> Set<T, A, S> {
         };
     }
 
-    /// Free every element; the storage is kept.
+    /// Remove and free all elements while retaining allocated table capacity.
     pub fn clear(self: &mut Set<T, A, S>) {
         self.m.clear();
     }
 
-    /// Keep only the elements for which `keep` holds; the others are freed.
+    /// Retain only elements for which `keep` returns true, freeing rejected elements.
     pub fn retain<F: fn(&T) bool>(self: &mut Set<T, A, S>, keep: F)
         ensures self.len() <= old(self.len())
     {
         self.m.retain_with(KeyKeep::<F> { f: keep });
     }
 
-    /// A borrowing cursor over the elements (`&T`); `for x in s.iter() { .. }`. Slot order.
+    /// Return a borrowing iterator over elements in arbitrary slot order.
     pub const fn iter(self: &Set<T, A, S>) MapKeys<T>
         ensures |r| r.idx == 0
     {
         return self.m.keys();
     }
 
-    /// True when every element of `self` is in `other`.
+    /// Return true if every element of `self` is contained in `other`.
     pub fn is_subset(self: &Set<T, A, S>, other: &Set<T, A, S>) bool {
         if self.len() > other.len() {
             return false;
@@ -151,12 +166,12 @@ extend<T: Hash + Eq, A: Allocator, S: BuildHasher> Set<T, A, S> {
         return true;
     }
 
-    /// True when every element of `other` is in `self`.
+    /// Return true if every element of `other` is contained in `self`.
     pub fn is_superset(self: &Set<T, A, S>, other: &Set<T, A, S>) bool {
         return other.is_subset(self);
     }
 
-    /// True when the sets share no element.
+    /// Return true if `self` and `other` share no common elements.
     pub fn is_disjoint(self: &Set<T, A, S>, other: &Set<T, A, S>) bool {
         for x in self.iter() {
             if other.contains(x) {
@@ -166,22 +181,22 @@ extend<T: Hash + Eq, A: Allocator, S: BuildHasher> Set<T, A, S> {
         return true;
     }
 
-    /// The elements of `self` that are not in `other`.
+    /// Return a lazy iterator over elements in `self` that are not in `other`.
     pub const fn difference<'b>(self: &'b Set<T, A, S>, other: &'b Set<T, A, S>) SetDifference<'b, T, A, S> {
         return SetDifference::<T, A, S> { it: self.iter(), other: other };
     }
 
-    /// The elements in both sets.
+    /// Return a lazy iterator over elements present in both `self` and `other`.
     pub const fn intersection<'b>(self: &'b Set<T, A, S>, other: &'b Set<T, A, S>) SetIntersection<'b, T, A, S> {
         return SetIntersection::<T, A, S> { it: self.iter(), other: other };
     }
 
-    /// The elements of `self`, then those of `other` that are not in `self`.
+    /// Return a lazy iterator over all elements in `self` followed by elements in `other` not in `self`.
     pub const fn set_union<'b>(self: &'b Set<T, A, S>, other: &'b Set<T, A, S>) SetUnion<'b, T, A, S> {
         return SetUnion::<T, A, S> { first: self.iter(), rest: other.difference(self) };
     }
 
-    /// The elements in exactly one of the sets.
+    /// Return a lazy iterator over elements present in exactly one of `self` or `other`.
     pub const fn symmetric_difference<'b>(self: &'b Set<T, A, S>, other: &'b Set<T, A, S>) SetSymmetricDifference<
         'b,
         T,
@@ -192,29 +207,27 @@ extend<T: Hash + Eq, A: Allocator, S: BuildHasher> Set<T, A, S> {
     }
 }
 
-// Constructors that default-construct the allocator or the hash builder.
 extend<T: Hash + Eq, A: Allocator, S: BuildHasher + Default> Set<T, A, S> {
-    /// Empty set backed by an explicit allocator value (a stateful arena/pool handle, or a zero-sized tag).
+    /// Create an empty set using explicit allocator `alloc` and the default hash builder.
     pub const fn new_in(alloc: A) Set<T, A, S> {
         return Set::<T, A, S>::with_hasher_in(alloc, S::default());
     }
 }
 
 extend<T: Hash + Eq, A: Allocator + Default, S: BuildHasher> Set<T, A, S> {
-    /// Empty set using the default allocator and the given hash builder.
+    /// Create an empty set using the default allocator and explicit hash builder `hasher`.
     pub const fn with_hasher(hasher: S) Set<T, A, S> {
         return Set::<T, A, S>::with_hasher_in(A::default(), hasher);
     }
 }
 
 extend<T: Hash + Eq, A: Allocator + Default, S: BuildHasher + Default> Set<T, A, S> {
-    /// An empty set using the default allocator.
+    /// Create an empty set using the default allocator and hash builder.
     pub const fn new() Set<T, A, S> {
         return Set::<T, A, S>::with_hasher_in(A::default(), S::default());
     }
 }
 
-// Free the inner map, including every stored key.
 extend<T: Hash + Eq, A: Allocator, S: BuildHasher> Set<T, A, S> as Free {
     pub fn free(self: &mut Set<T, A, S>) {
         self.m.free();
@@ -233,7 +246,6 @@ extend<T: Hash + Eq + Clone, A: Allocator, S: BuildHasher> Set<T, A, S> as Clone
     }
 }
 
-// Equal when both hold equivalent elements, whatever their slot order: their maps are equal.
 extend<T: Hash + Eq, A: Allocator, S: BuildHasher> Set<T, A, S> as Eq {
     spec fn equiv(self: &Set<T, A, S>, other: &Set<T, A, S>) bool {
         return Map::<T, Present, A, S>::equiv(&self.m, &other.m);
@@ -257,7 +269,6 @@ extend<T: Hash + Eq, A: Allocator, S: BuildHasher> Set<T, A, S> as Eq {
 }
 
 extend<T: Hash + Eq + Format, A: Allocator, S: BuildHasher> Set<T, A, S> as Format {
-    /// `{a, b, ...}` in slot order.
     pub fn fmt(self: &Set<T, A, S>) String {
         let mut s = String::from_str("{");
         let mut first = true;
@@ -274,8 +285,6 @@ extend<T: Hash + Eq + Format, A: Allocator, S: BuildHasher> Set<T, A, S> as Form
     }
 }
 
-// Build from a list of elements: `let s: Set<i32> = [1, 2, 2, 3].into();` (duplicates collapse). The
-// slice borrows, so each element is cloned in: see Vector's conversion for why.
 extend<T: Hash + Eq + Clone, A: Allocator + Default, S: BuildHasher + Default> Set<T, A, S> as From<[]T> {
     pub fn from(value: []T) Set<T, A, S> {
         let mut out = Set::<T, A, S>::new();
@@ -287,25 +296,25 @@ extend<T: Hash + Eq + Clone, A: Allocator + Default, S: BuildHasher + Default> S
     }
 }
 
-/// The elements of one set that another lacks (`Set::difference`); borrows both.
+/// Borrowing iterator returned by [`Set::difference`], yielding elements in the first set only.
 pub struct SetDifference<'b, T: Hash + Eq, A: Allocator, S: BuildHasher> {
     it: MapKeys<'b, T>,
     other: &'b Set<T, A, S>,
 }
 
-/// The elements two sets share (`Set::intersection`); borrows both.
+/// Borrowing iterator returned by [`Set::intersection`], yielding elements common to both sets.
 pub struct SetIntersection<'b, T: Hash + Eq, A: Allocator, S: BuildHasher> {
     it: MapKeys<'b, T>,
     other: &'b Set<T, A, S>,
 }
 
-/// Every element of either set once (`Set::set_union`); borrows both.
+/// Borrowing iterator returned by [`Set::set_union`], yielding each element of either set once.
 pub struct SetUnion<'b, T: Hash + Eq, A: Allocator, S: BuildHasher> {
     first: MapKeys<'b, T>,
     rest: SetDifference<'b, T, A, S>,
 }
 
-/// The elements in exactly one of two sets (`Set::symmetric_difference`); borrows both.
+/// Borrowing iterator returned by [`Set::symmetric_difference`], yielding elements in exactly one set.
 pub struct SetSymmetricDifference<'b, T: Hash + Eq, A: Allocator, S: BuildHasher> {
     first: SetDifference<'b, T, A, S>,
     rest: SetDifference<'b, T, A, S>,

@@ -1,11 +1,7 @@
-// Unsafe-pattern lints run over typed modules in `lint_package`:
-// 1. Inline `simd::load_unaligned` / `simd::store_unaligned` on a sliceable container (`&x[i]` or
-//    `x.as_ptr() + i`): suggest safe `simd::load` / `simd::store`.
-// 2. Inline raw-pointer indexing or deref on a sliceable container (`x.as_ptr()[i]`,
-//    `*(x.as_ptr() + i)`, `*x.as_ptr()`): suggest direct indexing or `as_slice()`.
-// 3. Local `let p = x.as_ptr()` / `x.as_mut_ptr()` on a sliceable container whose uses are only
-//    indexing, deref, pointer-offset deref/index, or `simd::{load,store}_unaligned`, with no
-//    conflicting mutation or borrow of `x` while `p` is live: suggest `as_slice()` / `as_mut_slice()`.
+// Raw-pointer lint pass over typed modules: flags inline raw-pointer indexing/deref and
+// `simd::{load,store}_unaligned` on sliceable containers, plus local `let p = x.as_ptr()` /
+// `x.as_mut_ptr()` bindings whose uses can safely be replaced with `as_slice()` /
+// `as_mut_slice()`.
 import ast::ast as ast;
 import driver::lint_conc as *;
 import lexer::token_type as tt;
@@ -14,13 +10,11 @@ import module::loader as loader;
 import utils::errors as diag;
 import utils::diag_codes as dc;
 
-// Context of a pointer subexpression within its immediate parent.
 const UC_OTHER: u8 = 0;
-const UC_INDEX_OBJ: u8 = 1; // `p[i]`
-const UC_DEREF: u8 = 2; // `*p`
-const UC_SIMD_PTR: u8 = 3; // arg 0 of `simd::load_unaligned` / `simd::store_unaligned`
+const UC_INDEX_OBJ: u8 = 1;
+const UC_DEREF: u8 = 2;
+const UC_SIMD_PTR: u8 = 3;
 
-// Peel outer `unsafe` unary wrappers to inspect the underlying expression.
 fn peel_unsafe(a: &ast::Ast, id0: ast::NodeId) ast::NodeId {
     let mut id = id0;
     for _ in 0..8 {
@@ -37,8 +31,6 @@ fn peel_unsafe(a: &ast::Ast, id0: ast::NodeId) ast::NodeId {
     return id;
 }
 
-// Whether `ty` (through references) is a known builtin/std sliceable container (`[]T`, `[T; N]`,
-// `str`, `std::vector::Vector`, `std::string::String`).
 fn is_sliceable_type(p: &loader::Package, a: &ast::Ast, ty0: ast::TypeId) bool {
     let mut ty = ty0;
     for _ in 0..6 {
@@ -80,9 +72,8 @@ fn is_sliceable_type(p: &loader::Package, a: &ast::Ast, ty0: ast::TypeId) bool {
     return false;
 }
 
-// Whether `id` reaches its container through a raw-pointer dereference (`(*ptr).as_mut_ptr()` or
-// `(*ptr).field.as_mut_ptr()`), e.g., concurrent `UnsafeCell<Vector<T>>` disjoint-slot access where
-// forming `&mut Vector<T>` via `as_mut_slice()` would alias across threads.
+// Skip receivers reached through a raw-pointer dereference (e.g. concurrent `UnsafeCell<Vector<T>>`
+// disjoint-slot access where forming `&mut Vector<T>` via `as_mut_slice()` would alias across threads).
 fn recv_through_raw_ptr(a: &ast::Ast, id0: ast::NodeId) bool {
     let mut cur = peel_unsafe(a, id0);
     for _ in 0..8 {
@@ -110,8 +101,6 @@ fn recv_through_raw_ptr(a: &ast::Ast, id0: ast::NodeId) bool {
     return false;
 }
 
-// If `id` is a 0-arg `.as_ptr()` or `.as_mut_ptr()` call on a sliceable container, returns
-// `(true, is_mut, receiver_node)`.
 fn as_ptr_call(p: &loader::Package, a: &ast::Ast, src: str, id0: ast::NodeId) (bool, bool, ast::NodeId) {
     let id = peel_unsafe(a, id0);
     if !id_valid(a, id) || a.at_const(id).kind != ast::NodeKind::NODE_CALL {
@@ -144,7 +133,6 @@ fn as_ptr_call(p: &loader::Package, a: &ast::Ast, src: str, id0: ast::NodeId) (b
     return (true, is_mut, md.object);
 }
 
-// Whether `call_id` calls `std::simd::load_unaligned` (1) or `std::simd::store_unaligned` (2), else 0.
 fn simd_unaligned_kind(p: &loader::Package, a: &ast::Ast, src: str, call_id: ast::NodeId) u8 {
     if !id_valid(a, call_id) || a.at_const(call_id).kind != ast::NodeKind::NODE_CALL {
         return 0;
@@ -198,8 +186,6 @@ fn simd_unaligned_kind(p: &loader::Package, a: &ast::Ast, src: str, call_id: ast
     return 0;
 }
 
-// Whether `expr` is an inline raw-pointer expression directly derived from a sliceable container:
-// `x.as_ptr()`, `x.as_mut_ptr()`, `x.as_ptr() + idx`, or (when `allow_addr`) `&x[idx]`.
 fn inline_slice_ptr(p: &loader::Package, a: &ast::Ast, src: str, id0: ast::NodeId, allow_addr: bool) bool {
     let id = peel_unsafe(a, id0);
     if !id_valid(a, id) {
@@ -226,8 +212,6 @@ fn inline_slice_ptr(p: &loader::Package, a: &ast::Ast, src: str, id0: ast::NodeI
     return false;
 }
 
-// Extract root local binding and outermost field name for `v` or `v.field(.sub)*`.
-// Returns `(root_decl_node, field_start, field_end)` where `root_decl_node == NODE_NONE` if not a local root.
 fn place_root(a: &ast::Ast, mi: ast::ModuleId, id0: ast::NodeId) (ast::NodeId, u32, u32) {
     let mut cur = peel_unsafe(a, id0);
     let mut f_start: u32 = 0;
@@ -344,8 +328,7 @@ extend FnScan {
             c.ok = false;
         }
         let mut end = sp.end;
-        // Extend live range to the end of any enclosing loop that starts after `let p` so mutations
-        // later in the same loop body conflict across the back-edge.
+        // Extend live range to enclosing loop ends so later mutations in the loop body conflict across back-edges.
         for li in 0..self.loop_ends.len() {
             let le = self.loop_ends[li];
             if le > end && le > c.init_end {
@@ -359,7 +342,6 @@ extend FnScan {
     }
 }
 
-// Pass 1: collect candidate `let p = x.as_ptr()` / `x.as_mut_ptr()` declarations in a function body.
 fn collect_cands(p: &loader::Package, a: &ast::Ast, src: str, mi: ast::ModuleId, id: ast::NodeId, st: &mut FnScan) {
     if !id_valid(a, id) {
         return;
@@ -439,8 +421,6 @@ fn collect_cands(p: &loader::Package, a: &ast::Ast, src: str, mi: ast::ModuleId,
     }
 }
 
-// Pass 2: walk expressions & statements to validate uses of candidates, record receiver conflicts,
-// and emit inline slice/SIMD raw-pointer warnings.
 fn walk_node(
     p: &loader::Package,
     a: &ast::Ast,
@@ -580,7 +560,6 @@ fn walk_node(
                 if root != ast::NODE_NONE {
                     st.add_conflict(root, fs, fe, fs == fe, true, n.span);
                 }
-                // Assignment to `v[i]` mutates `v` (or `self.v`).
                 let lp = peel_unsafe(a, bd.left);
                 if id_valid(a, lp) && a.at_const(lp).kind == ast::NodeKind::NODE_INDEX {
                     let (iroot, ifs, ife) = place_root(a, mi, a.at_const(lp).as_data.index.object);
@@ -591,7 +570,6 @@ fn walk_node(
                 walk_node(p, a, src, mi, bd.left, UC_OTHER, st, errs);
                 walk_node(p, a, src, mi, bd.right, UC_OTHER, st, errs);
             } else if bd.op == tt::TokenType::Plus && (ctx == UC_INDEX_OBJ || ctx == UC_DEREF || ctx == UC_SIMD_PTR) {
-                // `p + i` feeding directly into `*(p + i)`, `(p + i)[k]`, or `simd::{load,store}_unaligned(p + i)`.
                 walk_node(p, a, src, mi, bd.left, ctx, st, errs);
                 walk_node(p, a, src, mi, bd.right, UC_OTHER, st, errs);
             } else {
@@ -620,7 +598,6 @@ fn walk_node(
                     }
                 }
             }
-            // Method call receiver conflict tracking (`self.foo()`, `v.push()`, `self.buf.clear()`).
             if id_valid(a, cd.callee) && a.at_const(cd.callee).kind == ast::NodeKind::NODE_MEMBER {
                 let md = a.at_const(cd.callee).as_member();
                 if !md.path {
@@ -640,7 +617,6 @@ fn walk_node(
                 } else {
                     UC_OTHER
                 };
-                // Passing a local directly by value (move) or as argument can alias/mutate it.
                 let (aroot, afs, afe) = place_root(a, mi, arg);
                 if aroot != ast::NODE_NONE {
                     let aty = a.type_of(arg);
@@ -710,7 +686,6 @@ fn check_fn_body(
             if cf.root != c.recv_root {
                 continue;
             }
-            // Ignore the `let p = recv.as_ptr()` initializer itself.
             if cf.start >= c.init_start && cf.end <= c.init_end {
                 continue;
             }
@@ -750,7 +725,7 @@ fn check_fn_body(
     }
 }
 
-/// Run unsafe-pattern lints on module `mi`, recording any warnings into `errs`.
+/// Run unsafe raw-pointer pattern lints on typed module `mi`, appending any warnings to `errs`.
 pub(package) fn check_module(p: &loader::Package, mi: usize, errs: &mut diag::Errors) {
     if !p.modules[mi].has_ast {
         return;

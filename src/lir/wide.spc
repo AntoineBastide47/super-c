@@ -1,29 +1,8 @@
-// Splitting of vectors wider than a register into register-wide parts, for the native backends
-// (`Package.vector`: the bytes of a register), which hold such a vector in memory and compute it chunk by
-// chunk through it (LLVM's type legalization of vectors by splitting). A lane-wise operation of a wide
-// vector (arithmetic, a square root, a fused multiply-add, a comparison, a select, a cast to a vector of as
-// many bytes, a splat, a constant, a lane's insert or extraction, which touch one part, a `vop` that traps
-// in no lane: lane rules, a shift by a scalar, a bitcast, an absolute difference, a lane mask's comparison
-// and choice, an unchecked gather, a masked load or store through a pointer), its load and its store
-// become one per part, each part
-// `Package.vector` bytes of consecutive lanes, which the register allocator keeps in registers; a block
-// parameter becomes one per part. A conversion of one width converts by parts, and an integer of a
-// register widens to two parts or narrows from two (`conv_parts`). A lane mask of a `vop` comparison (an
-// integer, bit i for lane i) splits as the parts' masks, its `and`, `or` and `xor` by parts; a use of the
-// whole mask joins them by shifts.
-//
-// An entry parameter, a call's or a vector operation's result and every operation without a part form keep
-// the vector whole: the first use in a block that needs parts stores the whole vector to a slot of its own
-// and loads the parts back, which the block's later uses read, and so do every block's when that use is in
-// the entry (another block need not be dominated by it); a use that needs the whole stores the parts there
-// and loads it, at the use. The body is rebuilt in reverse postorder, so each value is
-// split before its uses; an unreached block becomes `unreachable`.
-//
-// Instructions in a row that each make part j from their operands' part j alone, with no trap and no
-// write (`riders`), go part by part when their parts may not fit the target's registers (`crowded`): a
-// part's values end before the next part's begin, so the run holds fewer registers than instruction by
-// instruction, which keeps every part of an operand to its last reader's last part (and keeps the parts'
-// loads in a row, which arm64 pairs).
+// Wide-vector legalization pass: splits vectors wider than a target register (`rb` bytes) into
+// register-wide parts and lane masks into per-part masks for native backends. Consumes a `Body`
+// and its RPO order; emits split instructions into `out` while keeping ABI boundaries (entry
+// parameters, calls) whole via lazy stack-slot splits and rejoins. Runs crowded lane-wise chains
+// part-by-part to limit register pressure.
 import lir::ir as *;
 import lir::rebuild as rb;
 import lir::verify as lv;
@@ -32,24 +11,22 @@ import ast::ast as ast;
 import std::spec::arith as arith;
 
 pub(package) struct Wide {
-    ni: usize, // the old body's instruction count: value `ni + p` is parameter p
-    rb: u32, // the bytes of a part
-    val: Vector<Value>, // per old value (instructions, then parameters): its new value, NONE when split
-    at: Vector<u32>, // per split old value: its first part in `parts`, NONE when whole
+    ni: usize,
+    rb: u32,
+    val: Vector<Value>,
+    at: Vector<u32>,
     parts: Vector<Value>,
-    slot: Vector<u32>, // per wide old value, its slot for joins and splits, NONE until made
-    mask: Vector<u32>, // per split old lane mask: its part count << 16 | the lanes of a part; else 0
-    tmp: Vector<Value>, // one operand's parts (`parts_of`)
-    pj: u32, // the one part the instructions of a run make now (`run_parts`), NONE: every part
-    accs: u32, // the vector registers a loop's reductions may hold (`Package.vec_accs`), half the target's
-    seen: Vector<Value>, // the split values a run reads or makes (`crowded`)
-    mk: Vector<Value>, // the values whose bits join into one lane mask (`whole`, `mask_packs`)
-    // Per whole old value, its parts the last split of it loaded (`parts_of`) start at in `sparts`, in
-    // block `sblk`; NONE when none.
+    slot: Vector<u32>,
+    mask: Vector<u32>,
+    tmp: Vector<Value>,
+    pj: u32,
+    accs: u32,
+    seen: Vector<Value>,
+    mk: Vector<Value>,
     sat: Vector<u32>,
     sblk: Vector<u32>,
     sparts: Vector<Value>,
-    blk: u32, // the old block the rebuild is in
+    blk: u32,
 }
 
 extend Wide as rb::Rebuilder {
@@ -92,9 +69,8 @@ extend Wide {
         return Wide { pj: NONE };
     }
 
-    /// Split the vectors of `b` wider than `rb` bytes, which holds one (`has_wide`) and is not naked,
-    /// whose reached blocks are `order` in reverse postorder (`rpo`: per block, its position there, NONE
-    /// when unreached), into `out`; `accs` the target's `Package.vec_accs`.
+    /// Split vectors wider than `rb` bytes in non-naked body `b` into `out` in reverse postorder
+    /// `order` (`rpo[k] == NONE` marks unreachable blocks). `accs` is `Package.vec_accs` (0: unbounded).
     pub(package) fn run(self: &mut Self, b: &Body, rb: u32, accs: u32, order: []u32, rpo: []u32, out: &mut Body) {
         let ni = b.insts.len();
         let n = ni + b.params.len();
@@ -118,7 +94,6 @@ extend Wide {
             self.blk = k;
             let end = bk.start + bk.len;
             let mut i = bk.start;
-            // Each step takes at least one instruction of the block.
             while i < end {
                 let e = self.riders(b, i, end);
                 if e > i + 1 && self.crowded(b, i, e) {
@@ -133,27 +108,18 @@ extend Wide {
         rb::remap_scopes(b, out, ni, &self.val);
     }
 
-    // Whether a value of type `t` splits: a vector of a multiple of `rb` bytes past `rb`, with a lane count
-    // its part count divides.
     const fn splits(self: &Self, t: u8) bool {
         return wide_type(t, self.rb);
     }
 
-    // The parts of a vector of type `t` (`splits`).
     const fn count(self: &Self, t: u8) u32 {
         return type_bytes(t, 8) / self.rb;
     }
 
-    // The type of a part of a vector of type `t` (`splits`).
     const fn part_type(self: &Self, t: u8) u8 {
         return vec_type(lane_type(t), lanes(t) / self.count(t));
     }
 
-    // The end of the run of instructions from `i0` (before `end`) that go part by part (`run_parts`): each
-    // makes part j of its split result, of the run's part count, from part j of its split operands alone,
-    // traps in no lane and writes nothing: a load, a lane-wise operation but an integer division or
-    // remainder, a `vop` of rule `SR_VEC` over operands of its type (`vop_parts`). Each operand's part is at
-    // hand with no new instruction (`at_hand`). `i0` when the instruction there is none.
     const fn riders(self: &Self, b: &Body, i0: u32, end: u32) u32 {
         let mut n: u32 = 0;
         for j in i0..end {
@@ -171,9 +137,6 @@ extend Wide {
         return end;
     }
 
-    // Whether the run `i0..i1` (`riders`) may hold more vectors than the target has registers (twice
-    // `accs`; 0: a target that states none) instruction by instruction: the parts of every split value it
-    // reads or makes.
     fn crowded(self: &mut Self, b: &Body, i0: u32, i1: u32) bool {
         self.seen.truncate(0);
         let mut us = Vector::<Value>::with_capacity(4);
@@ -191,7 +154,6 @@ extend Wide {
         return self.accs != 0 && self.seen.len() as u32 * self.count(b.insts[i0 as usize].ty) > 2 * self.accs;
     }
 
-    // Whether instruction `t` (`j`, of `n` parts) may join the run from `i0` (`riders`).
     const fn rides(self: &Self, b: &Body, t: Inst, i0: u32, j: u32, n: u32) bool {
         let op = t.op;
         if op == O_LOAD {
@@ -235,9 +197,6 @@ extend Wide {
         )) && (!lv::operand_c(f) || t.c == VNONE || self.at_hand(b, t.c, i0, j, n));
     }
 
-    // Whether operand `v` of instruction `j` of the run from `i0` has its parts at hand with no new
-    // instruction: a split vector of `n` parts that the run makes or that is split already, or a value kept
-    // whole that is no split lane mask.
     const fn at_hand(self: &Self, b: &Body, v: Value, i0: u32, j: u32, n: u32) bool {
         if (v & VFLAG) != 0 {
             return false;
@@ -249,8 +208,6 @@ extend Wide {
         return self.at[self.ix(v)] == NONE;
     }
 
-    // The instructions `i0..i1` of a run (`riders`) part by part: the parts' places first, then each part's
-    // instructions in a row.
     fn run_parts(self: &mut Self, b: &Body, out: &mut Body, i0: u32, i1: u32) {
         let n = self.count(b.insts[i0 as usize].ty);
         for i in i0..i1 {
@@ -268,8 +225,6 @@ extend Wide {
         self.pj = NONE;
     }
 
-    // The first of the parts an instruction of `n` parts makes now, and the one past the last: every part,
-    // or the run's one (`pj`).
     const fn span(self: &Self, n: u32) (u32, u32) {
         if self.pj == NONE {
             return (0, n);
@@ -277,7 +232,6 @@ extend Wide {
         return (self.pj, self.pj + 1);
     }
 
-    // Part `j` of the value whose parts start at `first` is `p`: the next one, or in its place in a run.
     fn set_part(self: &mut Self, first: u32, j: u32, p: Value) {
         if self.pj == NONE {
             self.parts.push(p);
@@ -286,19 +240,16 @@ extend Wide {
         }
     }
 
-    // The value index of `v` in `val` and `at`.
     const fn ix(self: &Self, v: Value) usize {
         return rb::val_ix(self.ni, v);
     }
 
-    // Bitcast `a` and `b2` to `ty` and unzip their even half-lanes into one vector.
     fn unzip_pair(self: &Self, b: &Body, out: &mut Body, i: u32, ty: u8, a: Value, b2: Value) Value {
         let p0 = rb::un(b, out, i, O_BITCAST, ty, a);
         let p1 = rb::un(b, out, i, O_BITCAST, ty, b2);
         return rb::bin(b, out, i, O_VUNZIP, ty, p0, p1);
     }
 
-    // The slot through which wide value `v` (of type `t`) joins or splits: aligned to a part, made once.
     fn slot_of(self: &mut Self, out: &mut Body, v: Value, t: u8) u32 {
         let x = self.ix(v);
         if self.slot[x] == NONE {
@@ -307,12 +258,10 @@ extend Wide {
         return self.slot[x];
     }
 
-    // The new value of `v` whole: a split one's parts stored to its slot, loaded as one.
     fn whole(self: &mut Self, b: &Body, out: &mut Body, i: u32, v: Value) Value {
         if v == VNONE {
             return v;
         }
-        // An operation's flag: the flag of its new instruction.
         if (v & VFLAG) != 0 {
             return VFLAG | self.val[self.ix(v)];
         }
@@ -322,8 +271,6 @@ extend Wide {
         }
         let t = b.type_of(v);
         if !is_vec(t) {
-            // A lane mask: part j's bits from bit j * lanes on; fewer values of more lanes where the parts'
-            // lane masks narrow first (`mask_packs`).
             let n = self.mask[x] >> 16;
             self.mk.truncate(0);
             for j in 0..n {
@@ -355,14 +302,6 @@ extend Wide {
         return rb::put(b, out, i, Inst { op: O_LOAD, ty: t, aux: al, a: a, b: VNONE, c: 0 });
     }
 
-    // The values of `mk`, the bits of the parts of a lane mask (`l` lanes a part), as fewer values of more
-    // lanes: when each is the bits of a comparison of 16-byte vectors (`mask_cmp_of`) of lanes wider than
-    // a byte, the comparisons' lane masks narrow by pairs into vectors of lanes half as wide (the even
-    // half-lanes of a pair, `O_VUNZIP`; the parts are 2 or 4) until one vector or byte lanes are
-    // left, whose bits are their lanes' signs (a signed `lt` with zeros). Sixteen 4-byte lanes then take
-    // three narrowings and one mask instruction (x86-64 two PACKSS, one PMOVMSKB; wasm32 one `bitmask`,
-    // which an arm64 host makes in several instructions) for four mask instructions, three shifts and
-    // three ORs. Put at old instruction `i`. The lanes of one value of `mk`.
     fn mask_packs(self: &mut Self, b: &Body, out: &mut Body, i: u32, l: u32) u32 {
         if self.rb != 16 || self.mk.len() < 2 || !self.mk.len().is_power_of_two() || l >= 16 {
             return l;
@@ -386,7 +325,6 @@ extend Wide {
             let mt = mask_type(out.type_of(x));
             self.mk[j] = rb::bin_aux(b, out, i, O_VCMP, mt, c, x, y);
         }
-        // Each round halves the lanes' width: at most 3 rounds.
         let mut w = 16 / l;
         while w > 1 && self.mk.len() > 1 {
             w /= 2;
@@ -409,9 +347,6 @@ extend Wide {
         return 16 / w;
     }
 
-    // The new parts of wide `v` into `tmp`: its own, or its whole value stored to its slot and loaded back
-    // by parts, once in a block: a later use in that block, or in any block after the entry's, reads the
-    // loads of the first (`sat`).
     fn parts_of(self: &mut Self, b: &Body, out: &mut Body, i: u32, v: Value) {
         self.tmp.truncate(0);
         let x = self.ix(v);
@@ -442,14 +377,6 @@ extend Wide {
         }
     }
 
-    // Conversion `t` by parts: of a vector and a result of one width part by part; an integer of a
-    // register (or half of one, extended in its register first) or of parts to a power of 2 times its
-    // width, by levels that double the lanes' width: each vector's low and high lanes interleaved
-    // (`vziplo`, `vziphi`) with zeros or with their signs (a lane comparison with 0; a lane mask with
-    // itself), which as the wider lanes are the extended values, the last level's vectors the parts; an
-    // integer of parts to half its width, in a register or in parts, each pair of parts the even narrower
-    // lanes of the two (`vunzip`), which are the wider lanes' low halves; f32 lanes of a register or of parts
-    // to f64 by halves. Whether it applied.
     fn conv_parts(self: &mut Self, b: &Body, out: &mut Body, i: u32, t: Inst) bool {
         let op = t.op;
         let ft = b.type_of(t.a);
@@ -469,8 +396,6 @@ extend Wide {
             return true;
         }
         if (op == O_SEXT || op == O_ZEXT) && (ws || fb == self.rb || 2 * fb == self.rb) && wd && tb > fb && (tb / fb).is_power_of_two() {
-            // A vector of half a register first extends in its register to lanes twice as wide; then each
-            // vector of a level gives the next its low and high lanes extended (zipped with zeros or signs).
             let mut cur = Vector::<Value>::new();
             let mut st = ft;
             if ws {
@@ -484,7 +409,6 @@ extend Wide {
                 }
                 cur.push(s);
             }
-            // A lane mask's lanes beside themselves are its sign extension.
             let mask = op == O_SEXT && lane_mask(b, t.a, 4);
             let mut lb = type_bytes(lane_type(st), 8);
             while lb < type_bytes(lane_type(t.ty), 8) {
@@ -519,8 +443,6 @@ extend Wide {
         if (op == O_FPEXT && lane_type(ft) == T_F32 || (op == O_SITOFP || op == O_UITOFP) && lane_type(ft) == T_I32 && lane_type(
             t.ty,
         ) == T_F64) && wd && (ws || fb == self.rb) {
-            // 4-byte lanes to f64 ones: each register of them, its low and high halves (`low_half`,
-            // `high_half`) converted, two parts.
             let mut src = Vector::<Value>::new();
             if ws {
                 self.parts_of(b, out, i, t.a);
@@ -595,7 +517,6 @@ extend Wide {
         return false;
     }
 
-    // Instruction `i` of `b` into `out`.
     fn inst(self: &mut Self, sc: &mut rb::Scratch, b: &Body, out: &mut Body, i: u32) {
         let t = b.insts[i as usize];
         if self.by_parts(b, out, i, t) {
@@ -604,8 +525,6 @@ extend Wide {
         self.val[i as usize] = rb::rewrite_inst(self, sc, b, out, i, t);
     }
 
-    // Widening product `t` by parts: part `p` the products of the low (`p` even) or high half of the lanes of
-    // the operands' part `p / 2`, an operand of one register its one part. Whether it applied.
     fn mulw_parts(self: &mut Self, b: &Body, out: &mut Body, i: u32, t: Inst) bool {
         let ot = b.type_of(t.a);
         if (t.aux & MULW_HIGH) != 0 || !self.splits(ot) && type_bytes(ot, 8) != self.rb {
@@ -627,7 +546,6 @@ extend Wide {
         return true;
     }
 
-    // Operand `v` of an operation by `n` parts into `ops`: its parts when wide, else itself `n` times.
     fn operand_parts(self: &mut Self, b: &Body, out: &mut Body, i: u32, v: Value, n: u32, ops: &mut Vector<Value>) {
         if (v & VFLAG) == 0 && self.splits(b.type_of(v)) {
             self.parts_of(b, out, i, v);
@@ -640,8 +558,6 @@ extend Wide {
         }
     }
 
-    // Lane mask `v` as `n` parts of `l` lanes each into `ops`: its own when split so, else its whole value's
-    // bits shifted down and kept to `l`.
     fn mask_parts(self: &mut Self, b: &Body, out: &mut Body, i: u32, v: Value, n: u32, l: u32, ops: &mut Vector<Value>) {
         let x = self.ix(v);
         if self.at[x] != NONE && self.mask[x] == (n << 16 | l) {
@@ -670,9 +586,6 @@ extend Wide {
         }
     }
 
-    // A `shuffle` (instruction `i`) of two split vectors of its type that takes their lanes in a row from lane
-    // `s` (a recurrence's, `lir::loops`): part `j` the lanes in a row of the parts `j + s / p` and the next
-    // of the two's parts, `s % p` lanes in (`p` lanes a part), or that part itself. Whether it did.
     fn slide_parts(self: &mut Self, b: &Body, out: &mut Body, i: u32, t: Inst) bool {
         if (t.aux & VOP_CODE) as u32 != core::OP_SIMD + core::SIMD_SHUFFLE as u32 || t.b != 2 || t.c == VNONE || !self.splits(
             t.ty,
@@ -723,8 +636,6 @@ extend Wide {
         return true;
     }
 
-    // `vop` `t` (instruction `i`) by parts, when its lanes split and no lane traps: a lane rule, a shift by
-    // a scalar, a bitcast, a comparison (into a lane mask's parts), a choice by a lane mask. Whether it did.
     fn vop_parts(self: &mut Self, b: &Body, out: &mut Body, i: u32, t: Inst) bool {
         let code = (t.aux & VOP_CODE) as u32;
         let k = t.b;
@@ -750,7 +661,6 @@ extend Wide {
         for q in 0..k {
             same = same && b.type_of(b.pool[(t.a + q) as usize]) == t0;
         }
-        // `abs_diff` gives lanes of its operands' width (unsigned).
         let ad = code == core::OP_SIMD + core::SIMD_ABS_DIFF as u32 && same && lanes(t0) == lanes(t.ty) && type_bytes(
             t0,
             8,
@@ -761,8 +671,6 @@ extend Wide {
             b.pool[(t.a + 2) as usize],
         ) == t.ty;
         let cast = rule == core::SR_BITCAST && k == 1 && self.splits(t0) && type_bytes(t0, 8) == type_bytes(t.ty, 8);
-        // An unchecked gather (place, indexes, mask, fallback) reads each lane alone: by parts when its
-        // indexes have the lanes' width, so that a part of them is a part's indexes.
         let gather = code == core::OP_SIMD + core::SIMD_GATHER_UNCHECKED as u32 && k == 4 && !is_vec(t0) && lanes(
             b.type_of(b.pool[(t.a + 1) as usize]),
         ) == lanes(t.ty) && type_bytes(b.type_of(b.pool[(t.a + 1) as usize]), 8) == type_bytes(t.ty, 8) && self.splits(
@@ -779,7 +687,6 @@ extend Wide {
         } else {
             self.part_type(t.ty)
         };
-        // Operand q's part j at q * n + j.
         let mut ops = Vector::<Value>::with_capacity((k * n) as usize);
         for q in 0..k {
             let v = b.pool[(t.a + q) as usize];
@@ -808,10 +715,6 @@ extend Wide {
         return true;
     }
 
-    // `low_half` or `high_half` of a split vector, or `concat` into one: a selection of the operand's parts
-    // or a join of the operands' parts, no instruction (the lowering halves wide vectors to an entry's lanes,
-    // `Lower::split_entry`). A half one register wide is that part; an operand one register wide is one
-    // part. Whether it did.
     fn half_parts(self: &mut Self, b: &Body, out: &mut Body, i: u32, t: Inst) bool {
         let code = (t.aux & VOP_CODE) as u32;
         let lo = code == core::OP_SIMD + core::SIMD_LOW_HALF as u32;
@@ -866,9 +769,6 @@ extend Wide {
         return true;
     }
 
-    // Masked load or store through a pointer `t` (instruction `i`: `load_masked_ptr`, `store_masked_ptr`;
-    // pointer, mask, vector) by parts, each at its bytes: a part a constant mask sets whole is a plain
-    // load or store, one it leaves out the fallback or nothing. Whether it did.
     fn masked_parts(self: &mut Self, b: &Body, out: &mut Body, i: u32, t: Inst) bool {
         let code = (t.aux & VOP_CODE) as u32;
         let ld = code == core::OP_SIMD + core::SIMD_LOAD_MASKED_PTR as u32;
@@ -940,7 +840,6 @@ extend Wide {
         return true;
     }
 
-    // `and`, `or`, `xor` or full-width `not` `t` (instruction `i`) of a split lane mask by its parts. Whether it did.
     fn mask_op(self: &mut Self, b: &Body, out: &mut Body, i: u32, t: Inst) bool {
         if t.op == O_NOT {
             if (t.a & VFLAG) != 0 {
@@ -953,7 +852,7 @@ extend Wide {
             }
             let n = m >> 16;
             let l = m & 0xFFFF;
-            // Splitting `~x` preserves every bit of `t.ty` iff the mask parts cover the whole type.
+            // Re-check width: splitting `~x` preserves all bits of `t.ty` only if parts cover the full type.
             if n * l != type_bits(t.ty, 8) {
                 return false;
             }
@@ -995,10 +894,6 @@ extend Wide {
         return true;
     }
 
-    // Reduction `t` (instruction `i`) of a split vector: its parts combined lane-wise as the halves of a
-    // tree (lower with upper, until one part), then that part reduced. A sum, product, min, max or bitwise
-    // reduction of integers, whose order does not matter, or a tree sum or product of floats, whose first
-    // levels these are. Whether it did.
     fn reduce_parts(self: &mut Self, b: &Body, out: &mut Body, i: u32, t: Inst) bool {
         let code = (t.aux & VOP_CODE) as u32;
         if t.b != 1 || t.c != VNONE || code < core::OP_SIMD || code >= core::OP_CMP_LANES {
@@ -1055,7 +950,6 @@ extend Wide {
         return true;
     }
 
-    // Instruction `i` (`t`) of `b` by parts, when it has a part form: whether it did.
     fn by_parts(self: &mut Self, b: &Body, out: &mut Body, i: u32, t: Inst) bool {
         let op = t.op;
         if op == O_VOP {
@@ -1069,7 +963,6 @@ extend Wide {
         if (op == O_AND || op == O_OR || op == O_XOR || op == O_NOT) && is_int(t.ty) {
             return self.mask_op(b, out, i, t);
         }
-        // A lane of a split vector: the lane of its part; an insert replaces the lane in its part alone.
         if op == O_VEXTRACT && self.at[self.ix(t.a)] != NONE {
             let vt = b.type_of(t.a);
             let l = lanes(vt) / self.count(vt);
@@ -1098,7 +991,6 @@ extend Wide {
             self.parts.extend_copy(&ops);
             return true;
         }
-        // A store of a split vector by parts; of a whole one whole.
         if op == O_STORE && (t.b & VFLAG) == 0 && self.splits(b.type_of(t.b)) && self.at[self.ix(t.b)] != NONE && (t.aux & MEM_VOLATILE) == 0 {
             let n = self.count(b.type_of(t.b));
             if (t.c as i32) as i64 + (n * self.rb) as i64 > 0x7FFFFFFF {
@@ -1136,7 +1028,6 @@ extend Wide {
         }
         let n = self.count(t.ty);
         let pt = self.part_type(t.ty);
-        // A cast of a split vector of as many bytes casts each part.
         let cast = op == O_BITCAST && (t.a & VFLAG) == 0 && self.splits(b.type_of(t.a)) && type_bytes(b.type_of(t.a), 8) == type_bytes(
             t.ty,
             8,
@@ -1169,20 +1060,17 @@ extend Wide {
                 self.set_part(first, j, p);
             }
         } else if op == O_SPLAT {
-            // One splat for every part.
             let s = self.whole(b, out, i, t.a);
             let p = rb::un(b, out, i, O_SPLAT, pt, s);
             for _ in 0..n {
                 self.parts.push(p);
             }
         } else if op == O_WCONST {
-            // Each part's lanes are consecutive words.
             let w = self.rb / 8;
             for j in 0..n {
                 self.parts.push(rb::bin(b, out, i, O_WCONST, pt, t.a + j * w, w));
             }
         } else {
-            // A lane-wise operation: per part, of the operands' parts (a select's scalar condition whole).
             let f = op_info(op).form;
             let mut oa = Vector::<Value>::new();
             let mut ob = Vector::<Value>::new();
@@ -1221,8 +1109,6 @@ extend Wide {
     }
 }
 
-// Whether type `t` is a vector of a multiple of `rb` bytes past `rb`, with a lane count its part count
-// divides.
 const fn wide_type(t: u8, rb: u32) bool {
     if !is_vec(t) {
         return false;
@@ -1231,7 +1117,7 @@ const fn wide_type(t: u8, rb: u32) bool {
     return n > rb && n % rb == 0 && lanes(t) % (n / rb) == 0;
 }
 
-// Whether `b` holds a vector wider than `rb` bytes that splits (`wide_type`).
+/// Return true if `b` contains any vector wider than `rb` bytes that divides cleanly into `rb`-byte parts.
 pub(package) const fn has_wide(b: &Body, rb: u32) bool {
     for q in 0..b.params.len() {
         if wide_type(b.params[q], rb) {
@@ -1246,18 +1132,12 @@ pub(package) const fn has_wide(b: &Body, rb: u32) bool {
     return false;
 }
 
-// ---- Wide-vector splitting rules, proved ----
-
-// Part-index and sub-lane mapping for `O_VEXTRACT` and `O_VINSERT`: `(k / l, k % l)` bijectively
-// locates lane `k` among `n` parts of `l` lanes each.
 lemma lane_index_split(k: u32, n: u32, l: u32)
     requires n >= 2 && l >= 1 && k as int < n as int * l as int
     ensures (k / l) as int * l as int + (k % l) as int == k as int
     ensures k / l < n && k % l < l
 {}
 
-// `slide_parts`: part `j`'s lane `k` from consecutive parts `j + s / pl` and `j + s / pl + 1` at
-// offset `s % pl` selects exact lane `j * pl + s + k` of the concatenated vectors.
 lemma slide_index_map(j: u32, k: u32, s: u32, pl: u32, m: u32)
     requires pl >= 1 && pl <= 64 && m >= 2 && m <= 64 && j < m && k < pl && s <= m * pl
     ensures (j + s / pl) as int * pl as int + (s % pl) as int + k as int == j as int * pl as int + s as int + k as int
@@ -1276,8 +1156,6 @@ lemma slide_index_map(j: u32, k: u32, s: u32, pl: u32, m: u32)
     }
 }
 
-// Lane-mask split and rejoin (`mask_parts` + `whole`): splitting `m` into `2` or `4` parts of `l` bits
-// each and ORing them back at `j * l` recovers the exact low `n * l` bits of `m`.
 lemma mask_split_join_2(m: u64, l: u64)
     requires l >= 1 && l <= 32
     ensures (m & (1u64 << l) - 1 | (m >> l & (1u64 << l) - 1) << l) == trunc_bits(m, (2 * l) as u32)
@@ -1296,7 +1174,6 @@ lemma lshr_step(x: u64, sh: u64)
     ensures x >> sh == x >> 1 >> sh - 1
 {}
 
-// Bitwise `and`, `or`, `xor` and full-width `not` distribute across split lane-mask parts (`mask_op`).
 lemma shift_bit_dist(a: u64, b: u64, sh: u64)
     requires sh < 64
     decreases sh
@@ -1353,8 +1230,6 @@ lemma mask_low_fits(l: u64, sh: u64)
     ensures sh == 0 || (1u64 << l) - 1 >> 64 - sh == 0
 {}
 
-// `conv_parts`: narrowing by 2 (`O_VUNZIP`) and by 4 (two `O_VUNZIP` levels) extracts the exact low
-// bits of each lane, and widening by 2 (`O_VZIPLO`/`O_VZIPHI` with 0 or sign mask) zero- or sign-extends.
 lemma conv_narrow_and_widen(x: u64)
     ensures (x & 0xFFFFFFFF & 0xFFFF) == (x & 0xFFFF)
     ensures (x & 0xFFFF & 0xFF) == (x & 0xFF)
@@ -1376,8 +1251,6 @@ lemma conv_narrow_and_widen(x: u64)
     } << 32) == sign_extend(x & 0xFFFFFFFF, 32) as u64
 {}
 
-// `reduce_parts`: combining lower and upper halves preserves associative/commutative integer reductions
-// (`add`, `mul`, `and`, `or`, `xor`, `min`, `max`, signed and unsigned).
 lemma reduce_tree_holds(a0: u64, a1: u64, b0: u64, b1: u64)
     ensures a0.wrapping_add(b0).wrapping_add(a1.wrapping_add(b1)) == a0.wrapping_add(a1).wrapping_add(
         b0.wrapping_add(b1),
@@ -1398,7 +1271,6 @@ lemma reduce_tree_holds(a0: u64, a1: u64, b0: u64, b1: u64)
     )
 {}
 
-// `masked_parts`: a constant part mask of all ones enables every lane `k < l`, and 0 disables every lane.
 lemma masked_const_part(l: u64, k: u64)
     requires l >= 1 && l <= 64 && k < l
     ensures (if l == 64 {

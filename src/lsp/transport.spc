@@ -1,13 +1,11 @@
-// LSP base-protocol framing over C stdio streams: each message is "Content-Length: N\r\n" (+ other
-// headers, ignored) then a blank line, then exactly N body bytes. Reads go through a `Reader`
-// over the stream's descriptor, so the server can ask whether another message has arrived
-// without blocking. Writes flush per message: the client blocks on responses.
+// LSP base-protocol framing (`Content-Length: N\r\n\r\n` + N body bytes) over C stdio streams.
+// `Reader` buffers directly from the underlying OS handle so `pending` can poll for queued input
+// without blocking. Writes flush after each message because clients wait synchronously on responses.
 import stdio;
 import std::platform::fs;
 import lsp::text as text;
 import std::mem::ptr;
 
-// The native handle under a C stream: its descriptor, or on Windows the HANDLE of the C runtime's.
 @platform(!windows)
 extern "C" "stdio.h" {
     fn fileno(f: *mut stdio::FILE) i32;
@@ -21,16 +19,14 @@ extern "C" "io.h" {
     fn _get_osfhandle(fd: i32) isize;
 }
 
-const FILL: usize = 65536; // bytes asked of the descriptor per read
-const HDR_MAX: usize = 511; // a header line longer than this (without its newline) is malformed
+const FILL: usize = 65536;
+const HDR_MAX: usize = 511;
 
-/// Buffered reads over a stream's descriptor, past the stdio buffer: the bytes not yet parsed
-/// wait in `buf` from `pos`; `pending` answers whether a read would return at once.
 pub(package) struct Reader {
     pub(package) f: *mut stdio::FILE,
     buf: Vector<u8>,
     pos: usize,
-    eof: bool, // the descriptor reported end of stream or an error: every later read is None
+    eof: bool,
 }
 
 extend Reader {
@@ -38,7 +34,7 @@ extend Reader {
         return Reader { f: f, buf: Vector::<u8>::new(), pos: 0, eof: false };
     }
 
-    /// True when an unread byte is buffered or the descriptor would hand one over now.
+    /// Return true when unread bytes are buffered or the underlying descriptor is ready to read.
     pub(package) fn pending(self: &Self) bool {
         if self.pos < self.buf.len() {
             return true;
@@ -46,15 +42,13 @@ extend Reader {
         if self.eof {
             return false;
         }
-        // The stream owns the handle: the File only borrows it.
+        // Safety: borrow the underlying OS handle without taking ownership (`into_raw` skips close).
         let f = unsafe fs::File::from_raw(handle_of(self.f));
         let r = f.pending();
         let _ = f.into_raw();
         return r.unwrap_or(false);
     }
 
-    // Move the unread bytes to the front, then append what the descriptor has: false at the end
-    // of the stream.
     fn fill(self: &mut Self) bool {
         if self.eof {
             return false;
@@ -79,8 +73,6 @@ extend Reader {
         return true;
     }
 
-    // The next header line without its newline, or None at the end of the stream or past the
-    // length limit.
     fn line(self: &mut Self) Option<str> {
         let mut e = self.pos;
         loop {
@@ -104,8 +96,6 @@ extend Reader {
         return Some(l);
     }
 
-    // The next `n` bytes as a body, or None at the end of the stream. The buffered bytes are copied
-    // out; the rest is read straight into the body, so `buf` never grows to the size of a message.
     fn body(self: &mut Self, n: usize) Option<String> {
         let mut body = String::with_capacity(n);
         let mut have = self.buf.len() - self.pos;
@@ -114,7 +104,6 @@ extend Reader {
         }
         body.push_bytes(self.buf[self.pos..self.pos + have]);
         self.pos += have;
-        // The rest is read into the spare bytes, then committed once.
         let rest = n - have;
         if rest == 0 {
             return Some(body);
@@ -131,11 +120,8 @@ extend Reader {
     }
 }
 
-// Fill the `n` bytes at `dst` from stream `f`: whether they all arrived before the end of the stream or
-// an error.
 fn read_exact(f: *mut stdio::FILE, dst: *mut u8, n: usize) bool {
     let mut got: usize = 0;
-    // Each read adds at least one byte, so the loop runs at most `n` times.
     while got < n {
         let r = read_raw(f, unsafe (dst + got), n - got);
         if r <= 0 {
@@ -146,10 +132,8 @@ fn read_exact(f: *mut stdio::FILE, dst: *mut u8, n: usize) bool {
     return true;
 }
 
-// One read of at most `n` bytes of stream `f`'s descriptor into `dst`, past the stdio buffer: what the
-// read returns (a pipe hands over what has arrived), 0 at the end of the stream, -1 on an error.
 fn read_raw(f: *mut stdio::FILE, dst: *mut u8, n: usize) i64 {
-    // The stream owns the handle: the File only borrows it.
+    // Safety: borrow `f`'s handle without closing (`into_raw`); `dst` is valid for `n` writes.
     let mut file = unsafe fs::File::from_raw(handle_of(f));
     let r = file.read(unsafe SliceMut::<u8> { ptr: dst, len: n });
     let _ = file.into_raw();
@@ -165,12 +149,10 @@ fn handle_of(f: *mut stdio::FILE) fs::RawHandle {
     return ptr::from_addr_mut::<void>((unsafe _get_osfhandle(_fileno(f))) as usize);
 }
 
-// Case-insensitive header-name prefix test (`name` is the lowercase spelling with its colon).
 const fn header_is(line: str, name: str) bool {
     return line.len() >= name.len() && text::ci_at(line, 0, name);
 }
 
-// True when a Content-Type value names an acceptable charset: none stated, or utf-8/utf8.
 fn charset_ok(v: str) bool {
     let key = "charset=";
     let mut i: usize = 0;
@@ -194,14 +176,12 @@ fn charset_ok(v: str) bool {
     return true;
 }
 
-/// Read one framed message body from `rd`. None on EOF or malformed framing: missing, duplicate, or
-/// bad Content-Length, an overlong or over-count header line, a non-UTF-8 charset, or a declared
-/// length over the 128 MiB cap.
+/// Read one framed LSP message body (capped at 128 MiB).
+/// Returns `None` on EOF, missing/duplicate/invalid `Content-Length`, header limit overflow, or non-UTF-8 charset.
 pub(package) fn read_message(rd: &mut Reader) Option<String> {
     return read_message_max(rd, 128 * 1024 * 1024);
 }
 
-/// `read_message` with a cap of `max` body bytes, checked before the body is allocated.
 pub(package) fn read_message_max(rd: &mut Reader, max: usize) Option<String> {
     let mut clen: i64 = -1;
     let mut headers: u32 = 0;
@@ -241,7 +221,6 @@ pub(package) fn read_message_max(rd: &mut Reader, max: usize) Option<String> {
     return rd.body(clen as usize);
 }
 
-/// Frame and send `body`, then flush.
 pub(package) fn write_message(f: *mut stdio::FILE, body: str) {
     let mut hdr = String::with_capacity(40);
     hdr.format_into("Content-Length: {}\r\n\r\n", body.len());

@@ -1,34 +1,25 @@
-// Byte-order reads and writes of builtin scalars in byte slices (Go's `encoding/binary` LittleEndian and
-// BigEndian, Odin's `core:encoding/endian`, C++ `std::byteswap` over `std::memcpy`): one generic API over
-// the sealed interface `EndianScalar`, which `u8` to `u64`, `i8` to `i64`, `usize`, `isize`, `f32` and
-// `f64` implement.
-//
-// A read or write at byte offset `off` checks the bounds once and then moves the value with one unaligned
-// load or store, plus one byte swap when the order differs from the target's `ENDIAN`. The plain forms
-// panic when the slice is too short (a contract violation); `try_read_le` and `try_read_be` return
-// `None` for untrusted input. A float keeps its exact bits, NaN payloads included. Every operation is
-// O(1); only `append_le` and `append_be` allocate, through the vector's allocator, amortized O(1). The
-// functions are pure over their arguments and safe from every thread. Import with
-// `import std::mem::endian;`.
-
+// Little-endian and big-endian scalar reads, writes, and vector appends over byte slices.
+// Covers all built-in integer and float scalars (`u8`..`u64`, `i8`..`i64`, `usize`, `isize`, `f32`,
+// `f64`) via [`EndianScalar`], preserving exact float bit patterns including NaN payloads.
+// Plain read/write functions panic on short slices; `try_read_le`/`try_read_be` return `None`.
 import std::mem::ptr;
 import std::spec::seq as *;
 
-/// A builtin scalar that the byte-order functions read and write: `u8` to `u64`, `i8` to `i64`, `usize`,
-/// `isize`, `f32` and `f64`. Only `std` implements it.
+/// Built-in scalar supporting byte swapping and explicit-endian encoding (`u8`..`u64`, `i8`..`i64`,
+/// `usize`, `isize`, `f32`, `f64`).
 pub interface EndianScalar: Copy {
-    /// The value with its bytes in reverse order (C++ `std::byteswap`; the bits of a float).
+    /// Return `self` with its byte order reversed (preserving exact float bit patterns).
     fn swap_bytes(self: Self) Self;
 
-    /// The `sizeof(Self)` bytes of `self`, least significant first.
+    /// Specification sequence of `sizeof(Self)` bytes in little-endian order.
     spec fn le_bytes(self: Self) Seq<u8>
         ensures |r| r.len() == sizeof(Self) as int;
 
-    /// The `sizeof(Self)` bytes of `self`, most significant first.
+    /// Specification sequence of `sizeof(Self)` bytes in big-endian order.
     spec fn be_bytes(self: Self) Seq<u8>
         ensures |r| r.len() == sizeof(Self) as int;
 
-    /// Store `self` little-endian at byte offset `off` of `b`.
+    /// Store `self` in little-endian order at byte offset `off` of `b`.
     fn write_le_bytes(self: Self, b: []mut u8, off: usize)
         requires sizeof(Self) <= b.len() && off <= b.len() - sizeof(Self)
         ensures b.len() == old(b.len())
@@ -37,7 +28,7 @@ pub interface EndianScalar: Copy {
         )
         panics if false;
 
-    /// Store `self` big-endian at byte offset `off` of `b`.
+    /// Store `self` in big-endian order at byte offset `off` of `b`.
     fn write_be_bytes(self: Self, b: []mut u8, off: usize)
         requires sizeof(Self) <= b.len() && off <= b.len() - sizeof(Self)
         ensures b.len() == old(b.len())
@@ -69,7 +60,6 @@ spec fn be_u64(v: u64) Seq<u8> {
     ).push((v >> 16) as u8).push((v >> 8) as u8).push(v as u8);
 }
 
-// The value in little-endian byte order, from or to the target's order.
 @always_inline
 const fn to_le<T: EndianScalar>(x: T) T {
     if ENDIAN == Endian::Big {
@@ -78,7 +68,6 @@ const fn to_le<T: EndianScalar>(x: T) T {
     return x;
 }
 
-// The value in big-endian byte order, from or to the target's order.
 @always_inline
 const fn to_be<T: EndianScalar>(x: T) T {
     if ENDIAN == Endian::Little {
@@ -87,14 +76,14 @@ const fn to_be<T: EndianScalar>(x: T) T {
     return x;
 }
 
-// True when `n` bytes at `off` are inside a slice of `len` bytes. `n` is a constant at every call, so
-// `len - n` is the only subtraction and cannot wrap.
 @always_inline
 const fn fits(len: usize, off: usize, n: usize) bool {
     return n <= len && off <= len - n;
 }
 
-/// The little-endian `T` at byte offset `off` of `b`. Panics: fewer than `sizeof(T)` bytes from `off`.
+/// Read a little-endian `T` from byte offset `off` of `b`.
+///
+/// Panics: fewer than `sizeof(T)` bytes remain starting at `off`.
 pub const fn read_le<T: EndianScalar>(b: []u8, off: usize) T {
     if !fits(b.len(), off, sizeof(T)) {
         panic("endian: read past the end of the slice");
@@ -102,7 +91,9 @@ pub const fn read_le<T: EndianScalar>(b: []u8, off: usize) T {
     return to_le(unsafe ptr::read_unaligned::<T>(b.as_ptr() + off));
 }
 
-/// The big-endian `T` at byte offset `off` of `b`. Panics: fewer than `sizeof(T)` bytes from `off`.
+/// Read a big-endian `T` from byte offset `off` of `b`.
+///
+/// Panics: fewer than `sizeof(T)` bytes remain starting at `off`.
 pub const fn read_be<T: EndianScalar>(b: []u8, off: usize) T {
     if !fits(b.len(), off, sizeof(T)) {
         panic("endian: read past the end of the slice");
@@ -110,8 +101,7 @@ pub const fn read_be<T: EndianScalar>(b: []u8, off: usize) T {
     return to_be(unsafe ptr::read_unaligned::<T>(b.as_ptr() + off));
 }
 
-/// The little-endian `T` at byte offset `off` of `b`, or `None` when fewer than `sizeof(T)` bytes follow
-/// `off`.
+/// Read a little-endian `T` from byte offset `off` of `b`, or return `None` if out of bounds.
 pub const fn try_read_le<T: EndianScalar>(b: []u8, off: usize) Option<T> {
     if !fits(b.len(), off, sizeof(T)) {
         return None;
@@ -119,8 +109,7 @@ pub const fn try_read_le<T: EndianScalar>(b: []u8, off: usize) Option<T> {
     return Some(to_le(unsafe ptr::read_unaligned::<T>(b.as_ptr() + off)));
 }
 
-/// The big-endian `T` at byte offset `off` of `b`, or `None` when fewer than `sizeof(T)` bytes follow
-/// `off`.
+/// Read a big-endian `T` from byte offset `off` of `b`, or return `None` if out of bounds.
 pub const fn try_read_be<T: EndianScalar>(b: []u8, off: usize) Option<T> {
     if !fits(b.len(), off, sizeof(T)) {
         return None;
@@ -128,7 +117,9 @@ pub const fn try_read_be<T: EndianScalar>(b: []u8, off: usize) Option<T> {
     return Some(to_be(unsafe ptr::read_unaligned::<T>(b.as_ptr() + off)));
 }
 
-/// Store `v` little-endian at byte offset `off` of `b`. Panics: fewer than `sizeof(T)` bytes from `off`.
+/// Write `v` in little-endian order at byte offset `off` of `b`.
+///
+/// Panics: fewer than `sizeof(T)` bytes remain starting at `off`.
 pub const fn write_le<T: EndianScalar>(b: []mut u8, off: usize, v: T)
     ensures b.len() == old(b.len())
     ensures b.view() == old(b.view()).take(off as int).concat(v.le_bytes()).concat(
@@ -142,7 +133,9 @@ pub const fn write_le<T: EndianScalar>(b: []mut u8, off: usize, v: T)
     v.write_le_bytes(b, off);
 }
 
-/// Store `v` big-endian at byte offset `off` of `b`. Panics: fewer than `sizeof(T)` bytes from `off`.
+/// Write `v` in big-endian order at byte offset `off` of `b`.
+///
+/// Panics: fewer than `sizeof(T)` bytes remain starting at `off`.
 pub const fn write_be<T: EndianScalar>(b: []mut u8, off: usize, v: T)
     ensures b.len() == old(b.len())
     ensures b.view() == old(b.view()).take(off as int).concat(v.be_bytes()).concat(
@@ -156,22 +149,21 @@ pub const fn write_be<T: EndianScalar>(b: []mut u8, off: usize, v: T)
     v.write_be_bytes(b, off);
 }
 
-/// Append the `sizeof(T)` little-endian bytes of `x` to `v`. Amortized O(1); grows `v` through its
-/// allocator.
+/// Append the `sizeof(T)` little-endian bytes of `x` to `v`.
+///
+/// Complexity: amortized O(1).
 pub fn append_le<T: EndianScalar, A: Allocator>(v: &mut Vector<u8, A>, x: T) {
     let y = to_le(x);
     v.extend_from_slice(unsafe Slice::<u8> { ptr: ((&y) as *const T) as *const u8, len: sizeof(T) });
 }
 
-/// Append the `sizeof(T)` big-endian bytes of `x` to `v`. Amortized O(1); grows `v` through its
-/// allocator.
+/// Append the `sizeof(T)` big-endian bytes of `x` to `v`.
+///
+/// Complexity: amortized O(1).
 pub fn append_be<T: EndianScalar, A: Allocator>(v: &mut Vector<u8, A>, x: T) {
     let y = to_be(x);
     v.extend_from_slice(unsafe Slice::<u8> { ptr: ((&y) as *const T) as *const u8, len: sizeof(T) });
 }
-
-// The byte swaps are shift-and-mask forms that C compilers turn into one `bswap` (x86_64) or `rev`
-// (aarch64) instruction.
 
 extend u8 as EndianScalar {
     pub const fn swap_bytes(self: u8) u8 {
@@ -482,7 +474,6 @@ extend isize as EndianScalar {
     }
 }
 
-// A float swaps as its bits: no float operation runs, so a NaN keeps its payload.
 extend f32 as EndianScalar {
     pub const fn swap_bytes(self: f32) f32 {
         return f32::from_bits(self.to_bits().swap_bytes());

@@ -1,8 +1,7 @@
-// The --test pipeline: collects every @test/@test_init/@test_free into a validated TestPlan (consumed by
-// codegen's per-module wrapper emission), writes the test table and the `main` that hands it to the
-// runner (build/__test_main.c; the runner is std/rt/test.spc), and compiles + runs the emitted build tree
-// with $CC. test_build_and_run doubles as the `build`
-// subcommand's link step when `out_bin` is set.
+// Test discovery, validation, and runner linkage (`super-c test` and `--test`).
+// Collects live `@test`/`@test_init`/`@test_free` declarations into a `TestPlan`, emits the
+// native `__test_main` LIR entry table for `std/rt/test.spc`, links with the own linker, and
+// runs the test binary. `native_link_and_run` also serves the `build` subcommand when `out_bin` is set.
 import target::table as tgt;
 import time;
 import lexer::token as tok;
@@ -26,7 +25,6 @@ import link::util as lu;
 import std::parallel::runtime as prt;
 import utils::diag_codes as dc;
 
-/// --test run options, forwarded to the generated runner.
 pub(package) struct TestOpts {
     pub(package) enabled: bool,
     pub(package) jobs: i32,
@@ -36,37 +34,34 @@ pub(package) struct TestOpts {
     pub(package) filter_file: *const char,
     pub(package) shard: i32,
     pub(package) shards: i32,
-    pub(package) timeout: i32, // seconds a test may run before it fails as timed out; 0: none; -1: DEFAULT_TEST_TIMEOUT
-    pub(package) durations: *const char, // the duration file: --test-durations, else (`super-c test`) <test dir>/durations.tsv; null: none
-    pub(package) record: bool, // --test-record-durations: merge this run's durations into `record_to`, else `durations`
-    pub(package) record_to: *const char, // --test-record-durations=F: F; null: `durations`
-    pub(package) no_run: bool, // --no-run: build the test binary without running it
-    pub(package) no_build: bool, // --no-build: run the previously built test binary without rebuilding
+    pub(package) timeout: i32, // seconds; 0 = no timeout, -1 = DEFAULT_TEST_TIMEOUT
+    pub(package) durations: *const char,
+    pub(package) record: bool,
+    pub(package) record_to: *const char, // null falls back to `durations`
+    pub(package) no_run: bool,
+    pub(package) no_build: bool,
 }
 
-/// The seconds a test may run when neither `--test-timeout` nor its `@test(timeout = N)` says otherwise.
 pub(package) const DEFAULT_TEST_TIMEOUT: i32 = 90;
-/// One runnable @test. `wants` is a bitmask of the wrapper's arguments: 1 = fixture/receiver param,
-/// 2 = global-env param. The suite fields are set only for suite-method tests taking `self`.
+/// Validated `@test` case; `suite_*` fields are populated only for suite-method tests taking `self`.
 pub(package) struct TestCase {
     pub(package) mod: ModuleId,
     pub(package) func: NodeId,
     pub(package) should_panic: bool,
-    pub(package) timeout: u32, // `@test(timeout = N)` seconds; 0: the run's global timeout
-    pub(package) wants: u8,
+    pub(package) timeout: u32, // 0 = run's global timeout
+    pub(package) wants: u8, // bit 0 = fixture/receiver, bit 1 = global env
     pub(package) suite: DefId,
     pub(package) suite_init: NodeId,
     pub(package) suite_free: NodeId,
 }
-/// A per-(module, extended type) suite: its '@test_init' producer and optional '@test_free' teardown.
 pub(package) struct TestSuite {
     pub(package) mod: ModuleId,
     pub(package) ty: DefId,
     pub(package) init: NodeId,
     pub(package) fre: NodeId,
 }
-/// The package-wide plan: all cases, the per-module fixture tables (indexed by ModuleId), the suites, and
-/// the at-most-one global env pair. `ok` goes false when any validation error was reported.
+/// Package-wide validated test plan; `fx_*` vectors are indexed by `ModuleId` and `ok` turns
+/// `false` when any validation diagnostic is emitted.
 pub(package) struct TestPlan {
     pub(package) cases: Vector<TestCase>,
     pub(package) fx_init: Vector<NodeId>,
@@ -79,7 +74,6 @@ pub(package) struct TestPlan {
     pub(package) genv_type: DefId,
     pub(package) ok: bool,
 }
-// A test-plan validation error, rendered with the compiler's usual source excerpt.
 fn test_err(p: &mut loader::Package, m: ModuleId, sp: tok::Span, msg: str) {
     let src = p.modules[m as usize].source.as_str();
     let file = p.modules[m as usize].file.as_str();
@@ -90,7 +84,6 @@ fn test_err(p: &mut loader::Package, m: ModuleId, sp: tok::Span, msg: str) {
     p.ok = false;
 }
 
-// The plain struct/enum decl a type NODE names, or {0, NODE_NONE} (fixtures must be nominal + non-generic).
 const fn test_type_decl(p: &loader::Package, am: ModuleId, tnode: NodeId) DefId {
     let none = DefId { module: 0, node: NODE_NONE };
     if tnode == NODE_NONE {
@@ -114,7 +107,6 @@ const fn test_type_decl(p: &loader::Package, am: ModuleId, tnode: NodeId) DefId 
     return d;
 }
 
-// A function's single return type node (unwrapping a named return), or NODE_NONE.
 const fn test_fn_ret_node(p: &loader::Package, am: ModuleId, fnode: NodeId) NodeId {
     let a = p.module_ast_const(am);
     let rets = a.ext(fnode).function.returns;
@@ -145,7 +137,6 @@ const fn test_fn_returns_nothing(p: &loader::Package, am: ModuleId, fnode: NodeI
     return p.modules[am as usize].source.as_str().slice(t.start as usize, t.end as usize) == "void";
 }
 
-// Classify one @test parameter: 1 = fixture/receiver, 2 = global env, 0 with an error emitted.
 fn test_param_bit(p: &mut loader::Package, m: ModuleId, pnode: NodeId, fx: DefId, genv: DefId) u8 {
     let a = p.module_ast_const(m);
     let sp = a.at_const(pnode).span;
@@ -175,10 +166,8 @@ fn test_param_bit(p: &mut loader::Package, m: ModuleId, pnode: NodeId, fx: DefId
     return 0;
 }
 
-// The owner of every item that survives `platform_filter`, keyed `skey_mix(0, module << 32 | node)`: its
-// extend node, or NODE_NONE at top level. The filter drops `@platform`/`@arch`-gated items from the item
-// lists but leaves their attributes in the table, so a gated test (or one whose extend is gated) has no
-// entry; the runner would otherwise call a function the emitter never wrote.
+// `platform_filter` removes gated items from `program.items` without deleting `a.attrs` entries;
+// mapping live items to their owning extend (or `NODE_NONE`) filters gated tests out (`test_owner` == -1).
 fn test_item_owners(p: &loader::Package) Map<u64, u64> {
     let mut owners = Map::<u64, u64>::new();
     for m in 0..p.modules.len() {
@@ -206,7 +195,6 @@ fn test_item_owners(p: &loader::Package) Map<u64, u64> {
     return owners;
 }
 
-// `fnode`'s owner in `owners` (module `m`): its extend node, NODE_NONE at top level, -1 when gated out.
 fn test_owner(owners: &Map<u64, u64>, m: ModuleId, fnode: NodeId) i64 {
     return switch owners.get(&skey_mix(0, m as u64 << 32 | fnode as u64)) {
         Some(v) => (*v) as i64,
@@ -214,9 +202,6 @@ fn test_owner(owners: &Map<u64, u64>, m: ModuleId, fnode: NodeId) i64 {
     };
 }
 
-// The suite type of a test item (span `sp`) in extend `ext`; {0, NODE_NONE} with an error emitted when
-// the extend cannot hold a suite (a conformance or generic extend, or a target that is not a plain
-// struct or enum) or when `global` marks a '(global)' fixture item there.
 fn test_suite_type(p: &mut loader::Package, m: ModuleId, ext: NodeId, sp: tok::Span, global: bool) DefId {
     let none = DefId { module: 0, node: NODE_NONE };
     let ed = p.module_ast_const(m).ext_extend(ext);
@@ -235,7 +220,6 @@ fn test_suite_type(p: &mut loader::Package, m: ModuleId, ext: NodeId, sp: tok::S
     return d;
 }
 
-// Whether `fnode` has the teardown shape `fn(&mut <want>)` returning nothing.
 fn test_free_sig(p: &loader::Package, m: ModuleId, fnode: NodeId, want: DefId) bool {
     let a = p.module_ast_const(m);
     let params = a.ext(fnode).function.params;
@@ -251,11 +235,10 @@ fn test_free_sig(p: &loader::Package, m: ModuleId, fnode: NodeId, want: DefId) b
     return it.qualifier == TypeQualifier::TYPE_QUAL_MUT && d.module == want.module && d.node == want.node;
 }
 
-/// Collect + validate every @test/@test_init/@test_free in the package into a runnable plan.
+/// Collect and validate every live `@test`, `@test_init`, and `@test_free` item in `p` into `plan`.
 pub(package) fn test_plan_build(p: &mut loader::Package, plan: &mut TestPlan) {
     let n = p.modules.len();
     let owners = test_item_owners(p);
-    // Pass 1: fixture producers/teardowns (module, suite, and global).
     for m in 0..n {
         if !p.modules[m].has_ast || p.modules[m].prelude {
             continue;
@@ -268,7 +251,7 @@ pub(package) fn test_plan_build(p: &mut loader::Package, plan: &mut TestPlan) {
             }
             let own = test_owner(&owners, m as ModuleId, at.owner);
             if own < 0 {
-                continue; // gated out for this target
+                continue;
             }
             let ext = own as NodeId;
             let sp = p.module_ast_const(m as ModuleId).at_const(at.owner).span;
@@ -350,7 +333,6 @@ pub(package) fn test_plan_build(p: &mut loader::Package, plan: &mut TestPlan) {
             }
         }
     }
-    // Top-level @test_free, after every init is known.
     for m in 0..n {
         if !p.modules[m].has_ast || p.modules[m].prelude {
             continue;
@@ -359,7 +341,7 @@ pub(package) fn test_plan_build(p: &mut loader::Package, plan: &mut TestPlan) {
         for ai in 0..nattr {
             let at = p.module_ast_const(m as ModuleId).attrs[ai];
             if at.kind != AttrKind::ATTR_TEST_FREE as u8 || test_owner(&owners, m as ModuleId, at.owner) != NODE_NONE as i64 {
-                continue; // gated out, or a suite method
+                continue;
             }
             let sp = p.module_ast_const(m as ModuleId).at_const(at.owner).span;
             let global = at.arg != 0;
@@ -414,7 +396,6 @@ pub(package) fn test_plan_build(p: &mut loader::Package, plan: &mut TestPlan) {
             }
         }
     }
-    // A suite teardown without a producer is an error.
     for si in 0..plan.suites.len() {
         let s = plan.suites[si];
         if s.init == NODE_NONE && s.fre != NODE_NONE {
@@ -427,7 +408,6 @@ pub(package) fn test_plan_build(p: &mut loader::Package, plan: &mut TestPlan) {
             );
         }
     }
-    // Pass 2: the tests themselves.
     for m in 0..n {
         if !p.modules[m].has_ast || p.modules[m].prelude {
             continue;
@@ -440,7 +420,7 @@ pub(package) fn test_plan_build(p: &mut loader::Package, plan: &mut TestPlan) {
             }
             let own = test_owner(&owners, m as ModuleId, at.owner);
             if own < 0 {
-                continue; // gated out for this target
+                continue;
             }
             let ext = own as NodeId;
             let sp = p.module_ast_const(m as ModuleId).at_const(at.owner).span;
@@ -539,9 +519,7 @@ pub(package) fn test_plan_build(p: &mut loader::Package, plan: &mut TestPlan) {
     plan.ok = plan.ok && pok;
 }
 
-/// The test runner's entry of `plan` as LIR text for a target of `ptr`-byte pointers (a native build's
-/// `__test_main.o`): what `write_test_main` writes as C, the table and `main`, with the global-env hooks
-/// `sc_genv_init` and `sc_genv_free` (stubs when absent).
+/// Emit the native test runner entry and case tables as LIR text for `ptr`-byte pointers.
 pub(package) fn test_main_lir(p: &loader::Package, plan: &TestPlan, ptr: u32, out: &mut String) {
     let n = plan.cases.len();
     let genv = plan.genv_init != NODE_NONE;
@@ -580,9 +558,8 @@ pub(package) fn test_main_lir(p: &loader::Package, plan: &TestPlan, ptr: u32, ou
         out.push_str("  call @__sc_test_genv_free(v0) : (ptr) -> void\n");
     }
     out.push_str("  ret\n");
+    // Wasm imports address-taken functions with explicit signatures, which LIR only records at call sites.
     if ptr == 4 {
-        // wasm imports a function whose address the table takes with its type, which LIR shows only at a
-        // call: a body that no code calls shows the wrappers'.
         out.push_str("fn @sc_test_sigs\n  sig (ptr) -> void\nb0(v0: ptr):\n");
         for ci in 0..n {
             let tc = plan.cases[ci];
@@ -590,7 +567,6 @@ pub(package) fn test_main_lir(p: &loader::Package, plan: &TestPlan, ptr: u32, ou
         }
         out.push_str("  ret\n");
     }
-    // The display names, NUL-terminated, then the tables.
     let mut nm = String::new();
     for ci in 0..n {
         nm.clear();
@@ -629,13 +605,11 @@ pub(package) fn test_main_lir(p: &loader::Package, plan: &TestPlan, ptr: u32, ou
     out.push_str("\n");
 }
 
-// `b` as two lowercase hex digits.
 fn push_hex2(out: &mut String, b: u8) {
     out.push_byte("0123456789abcdef"[(b >> 4) as usize]);
     out.push_byte("0123456789abcdef"[(b & 15) as usize]);
 }
 
-// The display name of test `tc`: `module::fn` or `module::Type::method`.
 fn test_case_name(p: &loader::Package, tc: TestCase, out: &mut String) {
     let a = p.module_ast_const(tc.mod);
     let nmnode = a.ext_name(tc.func);
@@ -652,8 +626,6 @@ fn test_case_name(p: &loader::Package, tc: TestCase, out: &mut String) {
     out.push_str(p.modules[tc.mod as usize].source.as_str().slice(nm.start as usize, nm.end as usize));
 }
 
-/// Append the `@link` flags of the `__ldflags` file `path` (one flag string per line, split on
-/// whitespace) to `args`; a missing file adds nothing.
 pub(package) fn push_ldflags(args: &mut Vector<String>, path: str) {
     let lf = loader::read_file(path);
     if lf.is_none() {
@@ -670,9 +642,8 @@ pub(package) fn push_ldflags(args: &mut Vector<String>, path: str) {
     }
 }
 
-/// Link package `p`'s native objects `objs` with the own linker, those `mem` holds from memory: into
-/// `out_bin` (the `build` subcommand), else into the test runner `<gen_root>/__tests`, which then runs with
-/// `topts`' options. Returns the link's or the runner's exit code.
+/// Link `objs` with the own linker (reading `mem` objects from memory) into `out_bin`, or into
+/// `<gen_root>/__tests` and execute it under `topts`. Returns the link or runner exit code.
 pub(package) fn native_link_and_run(
     p: &loader::Package,
     topts: *const TestOpts,
@@ -691,8 +662,6 @@ pub(package) fn native_link_and_run(
     if out_bin.len() != 0 {
         outp = bsys::exe_name(out_bin, target);
     } else {
-        // The runner's name carries `.exe` on Windows, so running it never depends on the spawn filling the
-        // extension in.
         outp.format_into("{}/__tests{}", root, tgt::os(unsafe shim::sc_host_platform()).exe_suffix);
     }
     let mut args = Vector::<String>::new();
@@ -702,7 +671,7 @@ pub(package) fn native_link_and_run(
     let strip = bsys::profile_strip(&p.profile) && (p.cg & bman::CG_SAMPLE_PROFILE) == 0;
     let lr = lk::link_args(target, p.arch, &args, strip, p.jobs, mem, &mut why);
     if p.jobs != 1 {
-        prt::shutdown(); // the link may have started the pool
+        prt::shutdown();
     }
     if lr != lk::LINKED {
         eprintln("super-c: {} failed: {}", what, why.as_str());
@@ -715,9 +684,8 @@ pub(package) fn native_link_and_run(
     return test_run_runner(topts, &outp);
 }
 
-/// Run the linked test runner `bin` with the pool, fork, filter, quiet and shard options in `topts`.
-/// Releases this process's jobserver slot first so the runner's test pool inherits it. Returns the
-/// runner's exit code, or 1 when it could not be spawned.
+/// Execute the linked test runner `bin` with `topts`, returning its exit code (or 1 on spawn error).
+/// Releases this process's extra jobserver slots and unsets `SC_LIR` before spawning.
 pub(package) fn test_run_runner(topts: *const TestOpts, bin: str) i32 {
     let to = unsafe &*topts;
     let mut run = Vector::<String>::new();
@@ -748,7 +716,6 @@ pub(package) fn test_run_runner(topts: *const TestOpts, bin: str) i32 {
     };
     run.push(format("--timeout={}", tsec));
     let dur = to.durations;
-    // The shards balance by the recorded durations when the file exists.
     if dur != null {
         let ds = unsafe str::from_cstr(dur);
         if file_mtime(ds) != 0 {
@@ -757,7 +724,6 @@ pub(package) fn test_run_runner(topts: *const TestOpts, bin: str) i32 {
             run.push(w);
         }
     }
-    // A recording run merges its times into its own file when given one, else into the durations file.
     let rec = if to.record_to != null {
         to.record_to
     } else {
@@ -772,7 +738,7 @@ pub(package) fn test_run_runner(topts: *const TestOpts, bin: str) i32 {
         run.push(format("--shard={}/{}", to.shard, to.shards));
     }
     unsafe shim::sc_jobserver_release_claim();
-    // The LIR check covers the bundle this build lowered; a compile a test runs is a build of its own.
+    // Avoid leaking this build's LIR verification toggle into nested compiler invocations inside tests.
     let _ = unsafe env::unset("SC_LIR");
     let rrc = exec_args(&run, "");
     if rrc < 0 {
@@ -783,7 +749,6 @@ pub(package) fn test_run_runner(topts: *const TestOpts, bin: str) i32 {
 }
 
 extend TestPlan {
-    /// `count` is the package's module count: it sizes the per-module fixture tables (minimum 1).
     pub(package) fn new(count: usize) TestPlan {
         let mut pl = TestPlan {
             cases: Vector::<TestCase>::new(),
@@ -810,7 +775,6 @@ extend TestPlan {
         return pl;
     }
 
-    // Index of the (module, type) suite in plan.suites, creating it when `create`; -1 when absent / no-create.
     fn suite_of(self: &mut Self, m: ModuleId, ty: DefId, create: bool) i32 {
         for i in 0..self.suites.len() {
             let s = self.suites.at(i);

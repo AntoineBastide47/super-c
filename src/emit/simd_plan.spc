@@ -1,8 +1,7 @@
-// The vector lowering planner: for one vector operation of one lane type and lane count, the
-// hardware entry of the backend table (`Package::simd_table`, the `@simd_impl` functions) the
-// renderer calls, the chunk entry it calls once per chunk, or the scalar lane loop. A pure function
-// of its arguments and the table: no global state, no worker order. Features select instructions
-// only, so every form gives the operation's language result.
+// Vector lowering planner: maps a vector operation, lane type, and lane count to a backend table
+// entry (`Package::simd_table`), a split-chunk entry, or a scalar lane loop. Pure over its
+// arguments and the sorted table (no global state or worker-order dependence); CPU features select
+// instructions without changing language-level results.
 import ast::ast as *;
 import ir::core as ir;
 import ir::cpu_features as cf;
@@ -11,10 +10,9 @@ pub(package) const PF_SCALAR: u8 = 0;
 pub(package) const PF_NATIVE: u8 = 1;
 pub(package) const PF_SPLIT: u8 = 2;
 
-/// The lowering of one operation: `form`, the entry (a `simd_table` index; for PF_SPLIT the entry of
-/// one chunk of `chunk_lanes` lanes, called `chunks` times in lane order), and for a split reduction
-/// `combine`, the lane-wise entry that adds the upper half of the chunks onto the lower half
-/// (IR_NONE otherwise).
+/// Lowering plan for one vector operation.
+/// For `PF_SPLIT`, `entry` runs `chunks` times over `chunk_lanes` in lane order; `combine` is the
+/// lane-wise reduction entry that folds the upper half onto the lower half (`IR_NONE` otherwise).
 pub(package) struct Plan {
     pub(package) form: u8,
     pub(package) entry: u32,
@@ -23,9 +21,8 @@ pub(package) struct Plan {
     pub(package) chunks: u64,
 }
 
-/// The backend table's order (`Package::simd_table`): by key, then by feature count (an entry's set is
-/// closed under `implies`: an `Sse41` entry outranks an `Sse2` one), the largest first, then by the set
-/// (two entries of one set are adjacent), then by declaration.
+/// Total sort order for `Package::simd_table`: key ascending, feature count descending (feature
+/// sets are closed under `implies`, so narrower extensions outrank base sets), bitmask, then decl.
 pub(package) const fn entry_cmp(x: &cf::SimdEntry, y: &cf::SimdEntry) i32 {
     if x.key != y.key {
         return pick(x.key < y.key, -1, 1);
@@ -41,17 +38,14 @@ pub(package) const fn entry_cmp(x: &cf::SimdEntry, y: &cf::SimdEntry) i32 {
     return pick((x.module as u64 << 32 | x.node as u64) < (y.module as u64 << 32 | y.node as u64), -1, 1);
 }
 
-/// The widest vector in bits the planner uses under features `fs` and the build's preferred width
-/// `width` (`--simd-width`): 256 where AVX-512 is enabled (older cores lower their clock for 512-bit
-/// instructions) unless the build prefers 512. The choice never changes a result.
+/// Effective vector width cap in bits under `fs` and preferred `width` (`--simd-width`).
+/// Caps AVX-512 at 256 bits unless `width >= 512` to avoid 512-bit clock throttling.
 pub(package) const fn max_bits(fs: cf::CpuFeatureSet, width: u32) u32 {
     return pick(width >= 512 || !cf::has(fs, cf::F_AVX512F), 512u32, 256u32);
 }
 
-/// The table index of the entry for `op` over `n` lanes of `t` with result lane or scalar type `r`
-/// whose features `fs` holds, the one with the most features, among those at most `bits` wide
-/// (`max_bits`) when they need AVX-512 (only those use 512-bit registers; a gather or scatter widens
-/// its indexes to 64 bits); -1 when none.
+/// Return the index of the highest-feature `tab` entry matching `(op, t, r, n)` within `bits`
+/// (AVX-512 entries only), or `-1` on miss. Gather and scatter widen indices to 64 bits.
 pub(package) const fn find(
     tab: &Vector<cf::SimdEntry>,
     fs: cf::CpuFeatureSet,
@@ -61,7 +55,6 @@ pub(package) const fn find(
     n: u64,
     bits: u32,
 ) i64 {
-    // The vectors' width: of the operand, and of the result of a lane-wise operation (a conversion's).
     let rb = pick(lane_wise(op) && bt_lane_bits(r) > bt_lane_bits(t), bt_lane_bits(r), bt_lane_bits(t));
     let gs = op == ir::OP_SIMD + ir::SIMD_GATHER as u32 || op == ir::OP_SIMD + ir::SIMD_SCATTER as u32;
     let w = pick(gs, (n * 64).min(512), n * rb as u64);
@@ -86,11 +79,9 @@ pub(package) const fn find(
     return -1;
 }
 
-/// How operation `op` (`ir::OP_*`) over `lanes` lanes of `t`, with result lane or scalar type `r`, lowers
-/// under features `fs` and preferred width `width` (`max_bits`):
-/// the entry for all the lanes, else the widest chunk an entry exists for when the chunks combine
-/// (lane-wise operations, and the reductions `combine_op` names), else an entry for all the lanes
-/// past the preferred width, else the lane loop.
+/// Select the lowering plan for `op` over `lanes` of `t` producing `r` under `fs` and `width`.
+/// Precedence: native entry within preferred width, widest valid split chunk, native entry wider
+/// than preferred width, then scalar lane loop.
 pub(package) const fn plan(
     tab: &Vector<cf::SimdEntry>,
     fs: cf::CpuFeatureSet,
@@ -127,7 +118,7 @@ pub(package) const fn plan(
         }
         c /= 2;
     }
-    // No split: an entry wider than the preferred width beats the lane loop (a 512-bit `compress`).
+    // No split applies: a native entry wider than `bits` (such as 512-bit compress) still beats a scalar loop.
     let w = if bits < 512 {
         find(tab, fs, op, t, r, lanes, 512)
     } else {
@@ -140,8 +131,6 @@ pub(package) const fn plan(
     return p;
 }
 
-// Whether lane `i` of operation `op`'s result reads lane `i` of its vector operands only: its chunks
-// are independent.
 const fn lane_wise(op: u32) bool {
     let sc = ir::op_simd_code(op);
     if sc < 0 {
@@ -152,9 +141,6 @@ const fn lane_wise(op: u32) bool {
     return r == ir::SR_VEC || r == ir::SR_MASK || r == ir::SR_CHOOSE || r == ir::SR_LANES || r == ir::SR_CHANGED || r == ir::SR_LOAD || r == ir::SR_STORE || c == ir::SIMD_LOAD_MASKED || c == ir::SIMD_STORE_MASKED || c == ir::SIMD_PAIRWISE_ADD_WIDEN || c == ir::SIMD_PAIRWISE_DOT || c == ir::SIMD_DOT4_ADD;
 }
 
-// The lane-wise operation that combines two chunks of reduction `op` by its definition: the float
-// tree reductions add or multiply the upper half onto the lower half, and the wrapping and bitwise
-// integer reductions and the integer extremes are order-free. OP_COUNT for every other operation.
 const fn combine_op(op: u32) u32 {
     let sc = ir::op_simd_code(op);
     if sc < 0 {

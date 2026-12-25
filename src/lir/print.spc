@@ -1,20 +1,16 @@
-// The LIR text form: a whole package (its data model, files, symbols, data and bodies) as lines that
-// `lir::parse` reads back. Every table is written: a body's layouts and stack slots open it, each call
-// carries its signature, and a location follows its instruction as `!line:col` (in the body's file) or
-// `!f<k>:line:col`. Values print as `v<k>` and blocks as `b<k>`, numbered in the order they print, so
-// print, parse and print give the same bytes. A `;` starts a comment.
+// Canonical LIR text printer: formats a `Package` or `Body` into the line-oriented format parsed
+// back by `lir::parse`. Values (`v<k>`) and blocks (`b<k>`) are numbered in print order and
+// duplicate layouts deduplicate by content, so print-parse-print produces identical bytes.
 import ast::ast as ast;
 import lir::ir as *;
 import lir::ir as ir;
 import ir::core as core;
 
-/// The text of body `b` of function `name` in package `p` (its symbols and messages named).
 pub(package) fn print_body(p: &Package, name: str, b: &Body, out: &mut String) {
     let mut pr = Printer::new();
     pr.body(p, name, b, out);
 }
 
-/// The text of package `p`.
 pub(package) fn print_package(p: &Package, out: &mut String) {
     out.format_into("lir ptr {}", p.ptr_bytes);
     if p.vec_regs != 16 {
@@ -135,16 +131,13 @@ fn print_data(p: &Package, s: Sym, out: &mut String) {
     out.push_byte(b'\n');
 }
 
-// Per body: the printed number of each value and of each layout.
 struct Printer {
-    num: Vector<u32>, // per instruction, its value number; NONE without a result
-    pnum: Vector<u32>, // per block parameter, its value number
-    // Per `lines` entry an inline site uses, its place among the printed sites at its location, in order
-    // of first use (`#<n>` past the first: `Scope` tells sites apart); NONE for no site.
+    num: Vector<u32>,
+    pnum: Vector<u32>,
     sord: Vector<u32>,
     sfirst: Vector<u32>,
-    lay: Vector<u32>, // printed layouts' pool indexes, in number order
-    file: u32, // the body's file: the file of its first location
+    lay: Vector<u32>,
+    file: u32,
 }
 
 extend Printer {
@@ -394,8 +387,7 @@ extend Printer {
         }
     }
 
-    // Number the values in print order (each block's parameters, then its results) and the layouts in
-    // order of first use by a signature.
+    // Number values in print order and deduplicate layouts by content for deterministic round-trips.
     fn number(self: &mut Self, b: &Body) {
         self.num.truncate(0);
         self.num.resize_default(b.insts.len());
@@ -445,8 +437,6 @@ extend Printer {
         }
     }
 
-    // The printed number of the layout at pool index `l`, NONE when not yet numbered. Layouts compare
-    // by content: two copies of one layout print as one.
     const fn layout_no(self: &Self, l: u32) u32 {
         for k in 0..self.lay.len() {
             if self.lay[k] == l {
@@ -721,7 +711,6 @@ extend Printer {
                 }
             },
             ir::F_ASM => {
-                // `"template" out["=r" i64, ..] in["r", ..] clobber["memory", ..] (values)`.
                 let r = t.c;
                 out.push_byte(b' ');
                 push_quoted(p.spell(p.msgs[b.msgs[asm_template(b, r) as usize] as usize]), out);
@@ -813,7 +802,6 @@ extend Printer {
         if l.line != 0 {
             out.push_str(" !");
             self.loc(l, out);
-            // The call it was inlined from.
             if b.inl.len() != 0 && b.inl[i as usize] != 0 {
                 out.push_byte(b'@');
                 self.site(b, b.inl[i as usize], out);
@@ -822,8 +810,6 @@ extend Printer {
         out.push_byte(b'\n');
     }
 
-    // The places of the inline sites among those at their location (`sord`): the printed ones in
-    // instruction order, then the scopes'.
     fn sites(self: &mut Self, b: &Body) {
         self.sord.truncate(0);
         for _ in 0..b.lines.len() {
@@ -856,7 +842,6 @@ extend Printer {
         self.sfirst.push(s);
     }
 
-    // Inline site `s`: its location, and `#<n>` past the first site there.
     fn site(self: &Self, b: &Body, s: u32, out: &mut String) {
         self.loc(b.lines[s as usize], out);
         if self.sord[s as usize] != 0 {
@@ -864,7 +849,6 @@ extend Printer {
         }
     }
 
-    // Location `l`: its file when not the body's, its line and column.
     fn loc(self: &Self, l: Loc, out: &mut String) {
         if l.file == self.file {
             out.format_into("{}:{}", l.line, l.col);
@@ -873,7 +857,6 @@ extend Printer {
         }
     }
 
-    // The alignment and volatility of a load or store, the order of an atomic one.
     fn mem_flags(self: &Self, t: Inst, out: &mut String) {
         if t.op == O_ALOAD || t.op == O_ASTORE || t.op == O_ARMW {
             out.format_into(" {}", order_name(t.aux & 7));
@@ -901,7 +884,6 @@ extend Printer {
     }
 }
 
-/// The text of type `t`: `i8` to `i128`, `f32`, `f64`, `ptr`, or a vector `v<lanes><lane>` (`v4f32`).
 pub(package) fn push_type(t: u8, out: &mut String) {
     if is_vec(t) {
         out.format_into("v{}", lanes(t));
@@ -912,7 +894,6 @@ pub(package) fn push_type(t: u8, out: &mut String) {
     out.push_str(names[t as usize]);
 }
 
-// `+n` or `-n` for a nonzero byte offset (an i32 in `c`).
 fn push_offset(c: u32, out: &mut String) {
     push_addend(c as i32, out);
 }
@@ -926,7 +907,6 @@ fn push_addend(a: i64, out: &mut String) {
     }
 }
 
-// `@name`, quoted when it holds a byte outside letters, digits, `_`, `.` and `$`.
 fn push_name(s: str, out: &mut String) {
     out.push_byte(b'@');
     for i in 0..s.len() {
@@ -942,7 +922,6 @@ fn push_name(s: str, out: &mut String) {
     out.push_str(s);
 }
 
-// A string literal: printable ASCII as itself but `"` and `\`, every other byte as `\xHH`.
 fn push_quoted(s: str, out: &mut String) {
     out.push_byte(b'"');
     for i in 0..s.len() {

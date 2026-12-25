@@ -1,16 +1,10 @@
-// The arm64 instruction table: one row per instruction form, read by the code generator's encoder
-// (`a64`), the assembler and the disassembler (`a64asm`). A row is a mnemonic, the fixed bits, a
-// variant field and up to six operand kinds. The variant field (`Q::*`) holds the register width or
-// lane arrangement the operands share (`w` or `x`, `s` or `d`, `.4s`), and a kind places one operand
-// in its bits (`K::*`). The bits no operand or variant takes are the row's mask: a word is the row's
-// when its masked bits equal the row's and every operand decodes. Aliases (`mov` for `orr` from the
-// zero register) come before their base forms, so the disassembler prints the preferred name.
-
+// AArch64 instruction table, encoder, and decoder shared by `target::a64` and `target::a64asm`.
+// Each `Row` defines fixed opcode bits, a width/lane variant (`Q::*`), allowed variant bitmask,
+// and up to 6 packed operand kinds (`K::*`, low byte first, 0-terminated). Preferred aliases
+// (`mov`, `cmp`, etc.) precede base encodings in `ROWS` so `decode` matches preferred mnemonics.
 import ast::ast as ast;
 
-/// A row: `mn`, the fixed bits, the variant kind (`Q::*`) and the variant values it takes (a bit per
-/// value), the operand kinds (one byte each from the low byte, 0 ends), and an alias condition
-/// (`FL_*`).
+/// One AArch64 encoding row: fixed bits, variant kind (`Q::*`) and allowed bitmask `qok`, packed operand kinds `ops` (1 byte each from LSB, 0 ends), and alias flag `fl`.
 pub(package) struct Row {
     pub(package) mn: str<'static>,
     pub(package) bits: u32,
@@ -22,7 +16,6 @@ pub(package) struct Row {
 
 extend Row as Copy {}
 
-/// The operand values one instruction holds, in the order its kinds consume them.
 pub(package) const NV: usize = 8;
 
 pub(package) struct Vals {
@@ -36,18 +29,17 @@ extend Vals {
 
     pub(package) fn index(self: &Self, i: usize) &i64 {
         assert(i < NV, "an operand value past the last");
+        // Safety: `i < NV` is checked by the assertion directly above.
         return unsafe &self.v[i];
     }
 
     pub(package) fn index_mut(self: &mut Self, i: usize) &mut i64 {
         assert(i < NV, "an operand value past the last");
+        // Safety: `i < NV` is checked by the assertion directly above.
         return unsafe &mut self.v[i];
     }
 }
 
-// ---- Variant kinds ----
-
-/// Variant kinds.
 pub(package) struct Q {}
 
 extend Q {
@@ -67,40 +59,34 @@ extend Q {
     pub(package) const ZE: u8 = 13;
 }
 
-// Bit sets of variant values.
 pub(package) const QWX: u8 = 3;
-pub(package) const QSD: u8 = 3; // Q::FT: s and d
-pub(package) const QALL: u8 = 0x0F; // Q::Z: every element
-pub(package) const QZF: u8 = 0x0E; // Q::Z: h s d (the float elements)
-pub(package) const QV_NO1D: u8 = 0xBF; // Q::V: every arrangement but 1d
-pub(package) const QV_NOD: u8 = 0x3F; // Q::V: no 64-bit lanes
-pub(package) const QVF_ALL: u8 = 0x0B; // Q::VF: 2s 4s 2d
+pub(package) const QSD: u8 = 3;
+pub(package) const QALL: u8 = 0x0F;
+pub(package) const QZF: u8 = 0x0E;
+pub(package) const QV_NO1D: u8 = 0xBF;
+pub(package) const QV_NOD: u8 = 0x3F;
+pub(package) const QVF_ALL: u8 = 0x0B;
 
-// ---- Operand kinds ----
-
-/// Register classes: a register kind is `class * 4 + field + 1`, its field `(k - 1) % 4` (bits 0, 5,
-/// 10, 16).
+/// Register class encoding: register operand kinds encode as `class * 4 + field + 1` with bit field `(k - 1) % 4` (bits 0, 5, 10, 16).
 pub(package) struct C {}
 
 extend C {
-    pub(package) const R: u8 = 0; // w or x by the variant; 31 is the zero register
-    pub(package) const RS: u8 = 1; // w or x by the variant; 31 is sp
+    pub(package) const R: u8 = 0;
+    pub(package) const RS: u8 = 1;
     pub(package) const W: u8 = 2;
     pub(package) const X: u8 = 3;
-    pub(package) const XS: u8 = 4; // x; 31 is sp
-    pub(package) const F: u8 = 5; // b h s d q by the variant
+    pub(package) const XS: u8 = 4;
+    pub(package) const F: u8 = 5;
     pub(package) const FS: u8 = 6;
     pub(package) const FD: u8 = 7;
     pub(package) const FH: u8 = 8;
     pub(package) const FQ: u8 = 9;
     pub(package) const FB: u8 = 10;
-    pub(package) const V: u8 = 11; // a vector register with the variant's arrangement
-    pub(package) const Z: u8 = 12; // an SVE register with the variant's element
+    pub(package) const V: u8 = 11;
+    pub(package) const Z: u8 = 12;
     pub(package) const ZB: u8 = 13;
     pub(package) const ZS: u8 = 14;
     pub(package) const ZD: u8 = 15;
-    // A vector register of one fixed arrangement, whatever the variant: the arrangement `class - V8B`
-    // (8b 16b 4h 8h 2s 4s 1d 2d).
     pub(package) const V8B: u8 = 16;
     pub(package) const V16B: u8 = 17;
     pub(package) const V4H: u8 = 18;
@@ -109,11 +95,9 @@ extend C {
     pub(package) const V4S: u8 = 21;
     pub(package) const V1D: u8 = 22;
     pub(package) const V2D: u8 = 23;
-    pub(package) const ZH: u8 = 24; // an SVE register of halfwords, whatever the variant
+    pub(package) const ZH: u8 = 24;
 }
 
-/// Operand kinds: the register kinds 1 to 64, 161 to 192 (the fixed arrangements) and 205 to 208 (`C::ZH`),
-/// then the special ones (the comment gives the values each consumes).
 pub(package) struct K {}
 
 extend K {
@@ -154,98 +138,97 @@ extend K {
     pub(package) const ZM: u8 = 52;
     pub(package) const ZBN: u8 = 54;
     pub(package) const ZBM: u8 = 56;
-    pub(package) const AIMM: u8 = 70; // imm12 at 10, shift bit 22: (imm, sh)
-    pub(package) const LIMM: u8 = 71; // N:immr:imms at 10: (field)
-    pub(package) const LIMMV: u8 = 72; // `mov` of a bitmask immediate movz and movn cannot make: (field)
-    pub(package) const MOVW: u8 = 73; // imm16 at 5, hw at 21: (imm16, hw)
-    pub(package) const MOVZV: u8 = 74; // `mov` of movz: (value)
-    pub(package) const MOVNV: u8 = 75; // `mov` of movn: (value)
-    pub(package) const IMMR: u8 = 76; // 6 bits at 16
-    pub(package) const IMMS: u8 = 77; // 6 bits at 10
-    pub(package) const SHL: u8 = 78; // `lsl` of ubfm: (shift)
-    pub(package) const SHR: u8 = 79; // `lsr`, `asr` of ubfm, sbfm: (shift)
-    pub(package) const BFX: u8 = 80; // the extract forms: (lsb, width)
-    pub(package) const BFIZ: u8 = 81; // the insert forms: (lsb, width)
-    pub(package) const LSH: u8 = 82; // shift type at 22, amount at 10, any type: (type, amount)
-    pub(package) const ASH: u8 = 83; // as K::LSH without ror
-    pub(package) const EXT: u8 = 84; // extend option at 13, amount at 10: (option, amount)
-    pub(package) const RMX: u8 = 85; // Rm at 16, w or x by the extend option
-    pub(package) const COND: u8 = 86; // at 12
-    pub(package) const CONDI: u8 = 87; // at 12, inverted; not al or nv
-    pub(package) const CONDM: u8 = 88; // at 0, in the mnemonic (`b.eq`)
-    pub(package) const NZCV: u8 = 89; // at 0
-    pub(package) const IMM5: u8 = 90; // at 16
-    pub(package) const IMM16: u8 = 91; // at 5
-    pub(package) const UDF16: u8 = 92; // at 0
-    pub(package) const FPIMM: u8 = 93; // imm8 at 13
-    pub(package) const FZERO: u8 = 94; // `#0.0`, no bits
-    pub(package) const L26: u8 = 95; // a byte offset, words at 0
-    pub(package) const L19: u8 = 96; // a byte offset, words at 5
-    pub(package) const L14: u8 = 97; // a byte offset, words at 5
-    pub(package) const ADR: u8 = 98; // a byte offset: immlo at 29, immhi at 5
-    pub(package) const ADRP: u8 = 99; // a byte offset in pages (a multiple of 4096)
-    pub(package) const TBIT: u8 = 100; // bit 5 at 31, bits 4:0 at 19
-    pub(package) const RTB: u8 = 101; // Rt at 0, w or x by the tested bit
-    pub(package) const MU12: u8 = 102; // [base{, #off}] scaled unsigned: (base, off)
-    pub(package) const MS9: u8 = 103; // [base{, #off}] unscaled: (base, off)
-    pub(package) const MPRE9: u8 = 104; // [base, #off]!: (base, off)
-    pub(package) const MPOST9: u8 = 105; // [base], #off: (base, off)
-    pub(package) const MREG: u8 = 106; // [base, rm{, ext #s}]: (base, rm, option, s)
-    pub(package) const MP7: u8 = 107; // pair [base{, #off}]: (base, off)
+    pub(package) const AIMM: u8 = 70;
+    pub(package) const LIMM: u8 = 71;
+    pub(package) const LIMMV: u8 = 72;
+    pub(package) const MOVW: u8 = 73;
+    pub(package) const MOVZV: u8 = 74;
+    pub(package) const MOVNV: u8 = 75;
+    pub(package) const IMMR: u8 = 76;
+    pub(package) const IMMS: u8 = 77;
+    pub(package) const SHL: u8 = 78;
+    pub(package) const SHR: u8 = 79;
+    pub(package) const BFX: u8 = 80;
+    pub(package) const BFIZ: u8 = 81;
+    pub(package) const LSH: u8 = 82;
+    pub(package) const ASH: u8 = 83;
+    pub(package) const EXT: u8 = 84;
+    pub(package) const RMX: u8 = 85;
+    pub(package) const COND: u8 = 86;
+    pub(package) const CONDI: u8 = 87;
+    pub(package) const CONDM: u8 = 88;
+    pub(package) const NZCV: u8 = 89;
+    pub(package) const IMM5: u8 = 90;
+    pub(package) const IMM16: u8 = 91;
+    pub(package) const UDF16: u8 = 92;
+    pub(package) const FPIMM: u8 = 93;
+    pub(package) const FZERO: u8 = 94;
+    pub(package) const L26: u8 = 95;
+    pub(package) const L19: u8 = 96;
+    pub(package) const L14: u8 = 97;
+    pub(package) const ADR: u8 = 98;
+    pub(package) const ADRP: u8 = 99;
+    pub(package) const TBIT: u8 = 100;
+    pub(package) const RTB: u8 = 101;
+    pub(package) const MU12: u8 = 102;
+    pub(package) const MS9: u8 = 103;
+    pub(package) const MPRE9: u8 = 104;
+    pub(package) const MPOST9: u8 = 105;
+    pub(package) const MREG: u8 = 106;
+    pub(package) const MP7: u8 = 107;
     pub(package) const MPRE7: u8 = 108;
     pub(package) const MPOST7: u8 = 109;
-    pub(package) const M0: u8 = 110; // [base]: (base)
-    pub(package) const SYSREG: u8 = 111; // o0:op1:CRn:CRm:op2 at 5
-    pub(package) const BARRIER: u8 = 112; // CRm at 8
-    pub(package) const ISB: u8 = 113; // CRm at 8, sy (15) when absent
-    pub(package) const XLR: u8 = 114; // Rn at 5, x30 when absent
-    pub(package) const RNM: u8 = 115; // Rn at 5 and Rm at 16, equal
-    pub(package) const VNM: u8 = 116; // Vn at 5 and Vm at 16, equal
-    pub(package) const FELEM: u8 = 117; // Rd at 0, a scalar of the arrangement's lane size
-    pub(package) const PG: u8 = 118; // Pg at 10 (p0 to p7)
-    pub(package) const PGZ: u8 = 119; // Pg/z at 10
-    pub(package) const PGM: u8 = 120; // Pg/m at 10
-    pub(package) const PMM: u8 = 121; // Pm/m at 13
-    pub(package) const PD: u8 = 122; // Pd.T at 0
-    pub(package) const PND: u8 = 123; // pn8 to pn15 .T at 0
-    pub(package) const PNGZ: u8 = 124; // pn8 to pn15 /z at 10
-    pub(package) const PNG: u8 = 125; // pn8 to pn15 at 10
-    pub(package) const ZL1: u8 = 126; // {zt.T} at 0
-    pub(package) const ZL2: u8 = 127; // {zt.T-zt+1.T}, zt / 2 at 1
-    pub(package) const ZL4: u8 = 128; // {zt.T-zt+3.T}, zt / 4 at 2
-    pub(package) const ZAT: u8 = 129; // za<n>.T at 0
-    pub(package) const ZASL: u8 = 130; // {za<n>h.T[w12+rs, off]}: (tile, vertical, rs, off)
-    pub(package) const ZAARR: u8 = 131; // za[w12+rv, off]: (rv, off), off at 0
-    pub(package) const MZA: u8 = 132; // [base{, #off, mul vl}], off the K::ZAARR one: (base)
-    pub(package) const ZAMASK: u8 = 133; // {za<n>.d, ..} as a tile mask at 0
-    pub(package) const PAT: u8 = 134; // the predicate pattern at 5, all (31) when absent
-    pub(package) const MULVL: u8 = 135; // mul #n, imm4 = n - 1 at 16, 1 when absent
-    pub(package) const SIMM6: u8 = 136; // at 5
-    pub(package) const MSV: u8 = 137; // [base{, #n, mul vl}], simm4 at 16: (base, n)
-    pub(package) const MSVR: u8 = 138; // [base{, rm, lsl #esize}], Rm at 16 (xzr when absent): (base, rm)
-    pub(package) const VLX: u8 = 139; // vlx2 or vlx4 at 13
-    pub(package) const SMSM: u8 = 140; // `sm`, no bits
-    pub(package) const SMZA: u8 = 141; // `za`, no bits
-    pub(package) const SIMM5: u8 = 142; // at 16, signed
-    pub(package) const ELB: u8 = 143; // Vn.b[i]: Rn at 5, the index in imm5 at 16: (reg, index)
+    pub(package) const M0: u8 = 110;
+    pub(package) const SYSREG: u8 = 111;
+    pub(package) const BARRIER: u8 = 112;
+    pub(package) const ISB: u8 = 113;
+    pub(package) const XLR: u8 = 114;
+    pub(package) const RNM: u8 = 115;
+    pub(package) const VNM: u8 = 116;
+    pub(package) const FELEM: u8 = 117;
+    pub(package) const PG: u8 = 118;
+    pub(package) const PGZ: u8 = 119;
+    pub(package) const PGM: u8 = 120;
+    pub(package) const PMM: u8 = 121;
+    pub(package) const PD: u8 = 122;
+    pub(package) const PND: u8 = 123;
+    pub(package) const PNGZ: u8 = 124;
+    pub(package) const PNG: u8 = 125;
+    pub(package) const ZL1: u8 = 126;
+    pub(package) const ZL2: u8 = 127;
+    pub(package) const ZL4: u8 = 128;
+    pub(package) const ZAT: u8 = 129;
+    pub(package) const ZASL: u8 = 130;
+    pub(package) const ZAARR: u8 = 131;
+    pub(package) const MZA: u8 = 132;
+    pub(package) const ZAMASK: u8 = 133;
+    pub(package) const PAT: u8 = 134;
+    pub(package) const MULVL: u8 = 135;
+    pub(package) const SIMM6: u8 = 136;
+    pub(package) const MSV: u8 = 137;
+    pub(package) const MSVR: u8 = 138;
+    pub(package) const VLX: u8 = 139;
+    pub(package) const SMSM: u8 = 140;
+    pub(package) const SMZA: u8 = 141;
+    pub(package) const SIMM5: u8 = 142;
+    pub(package) const ELB: u8 = 143;
     pub(package) const ELH: u8 = 144;
     pub(package) const ELS: u8 = 145;
     pub(package) const ELD: u8 = 146;
-    pub(package) const EDD: u8 = 147; // Vd.d[i]: Rd at 0, the index in imm5 at 16: (reg, index)
-    pub(package) const EN4D: u8 = 148; // Vn.d[j]: Rn at 5, the index in imm4 at 11: (reg, index)
-    pub(package) const LNB: u8 = 149; // { Vt.b }[i]: Rt at 0, the index in Q:S:size: (reg, index)
+    pub(package) const EDD: u8 = 147;
+    pub(package) const EN4D: u8 = 148;
+    pub(package) const LNB: u8 = 149;
     pub(package) const LNH: u8 = 150;
     pub(package) const LNS: u8 = 151;
     pub(package) const LND: u8 = 152;
-    pub(package) const L2B: u8 = 153; // { Vt.16b, .. }: 2, 3 or 4 registers from Rt at 0
+    pub(package) const L2B: u8 = 153;
     pub(package) const L3B: u8 = 154;
     pub(package) const L4B: u8 = 155;
-    pub(package) const T1B: u8 = 156; // { Vn.16b, .. }: 1 to 4 registers from Rn at 5
+    pub(package) const T1B: u8 = 156;
     pub(package) const T2B: u8 = 157;
     pub(package) const T3B: u8 = 158;
     pub(package) const T4B: u8 = 159;
-    pub(package) const IMM4X: u8 = 160; // at 11
-    // 161 to 192: the fixed-arrangement registers.
+    pub(package) const IMM4X: u8 = 160;
     pub(package) const V8BD: u8 = 161;
     pub(package) const V8BN: u8 = 162;
     pub(package) const V8BM: u8 = 164;
@@ -270,33 +253,30 @@ extend K {
     pub(package) const V2DD: u8 = 189;
     pub(package) const V2DN: u8 = 190;
     pub(package) const V2DM: u8 = 192;
-    pub(package) const SHL8: u8 = 193; // a left shift below 8, 16 or 32 at 16 (immh:immb past the row's)
+    pub(package) const SHL8: u8 = 193;
     pub(package) const SHL16: u8 = 194;
     pub(package) const SHL32: u8 = 195;
-    pub(package) const IMM6X: u8 = 196; // at 10
-    pub(package) const BMASK: u8 = 197; // a 64-bit value of 0 or 0xFF bytes, a bit per byte: abc at 16, defgh at 5
-    pub(package) const SIMM8: u8 = 198; // at 10, signed
-    pub(package) const UIMM8: u8 = 199; // at 10, unsigned
-    pub(package) const V1QD: u8 = 200; // Vd.1q at 0 (`pmull`'s 128-bit product)
+    pub(package) const IMM6X: u8 = 196;
+    pub(package) const BMASK: u8 = 197;
+    pub(package) const SIMM8: u8 = 198;
+    pub(package) const UIMM8: u8 = 199;
+    pub(package) const V1QD: u8 = 200;
     pub(package) const ZHD: u8 = 205;
     pub(package) const ZHN: u8 = 206;
     pub(package) const ZHM: u8 = 208;
-    pub(package) const L2H: u8 = 209; // { Vt.8h, .. }: 2, 3 or 4 registers from Rt at 0
+    pub(package) const L2H: u8 = 209;
     pub(package) const L3H: u8 = 210;
     pub(package) const L4H: u8 = 211;
-    pub(package) const L2S: u8 = 212; // { Vt.4s, .. }: 2, 3 or 4 registers from Rt at 0
+    pub(package) const L2S: u8 = 212;
     pub(package) const L3S: u8 = 213;
     pub(package) const L4S: u8 = 214;
-    pub(package) const L2D: u8 = 215; // { Vt.2d, .. }: 2, 3 or 4 registers from Rt at 0
+    pub(package) const L2D: u8 = 215;
     pub(package) const L3D: u8 = 216;
     pub(package) const L4D: u8 = 217;
     pub(package) const COUNT: u8 = 218;
 }
 
-// Alias conditions a row adds to its bits and operands.
-pub(package) const FL_SPMOV: u8 = 1; // `mov` to or from sp: Rd or Rn is 31
-
-// ---- Row builders ----
+pub(package) const FL_SPMOV: u8 = 1;
 
 const fn r(mn: str<'static>, bits: u32, q: u8, qok: u8, ops: u64) Row {
     return Row { mn: mn, bits: bits, q: q, qok: qok, ops: ops, fl: 0 };
@@ -326,7 +306,7 @@ pub(package) const fn k5(a: u8, b: u8, c: u8, d: u8, e: u8) u64 {
     return k4(a, b, c, d) | e as u64 << 32;
 }
 
-/// Operand kind `i` of `ops`, 0 past the last.
+/// Return operand kind `i` packed in `ops`, or `0` past the last operand.
 pub(package) const fn kind_at(ops: u64, i: u32) u8 {
     return (ops >> (i * 8) as u64 & 0xFF) as u8;
 }
@@ -342,20 +322,17 @@ pub(package) const ROWS: [Row; 739] = [
     r("adds", 0x31000000, Q::SF, QWX, k3(K::RD, K::RNS, K::AIMM)),
     r("sub", 0x51000000, Q::SF, QWX, k3(K::RDS, K::RNS, K::AIMM)),
     r("subs", 0x71000000, Q::SF, QWX, k3(K::RD, K::RNS, K::AIMM)),
-    // Logical, immediate.
     r("tst", 0x7200001F, Q::SF, QWX, k2(K::RN, K::LIMM)),
     r("and", 0x12000000, Q::SF, QWX, k3(K::RDS, K::RN, K::LIMM)),
     r("orr", 0x32000000, Q::SF, QWX, k3(K::RDS, K::RN, K::LIMM)),
     r("eor", 0x52000000, Q::SF, QWX, k3(K::RDS, K::RN, K::LIMM)),
     r("ands", 0x72000000, Q::SF, QWX, k3(K::RD, K::RN, K::LIMM)),
-    // Move wide.
     r("mov", 0x52800000, Q::SF, QWX, k2(K::RD, K::MOVZV)),
     r("mov", 0x12800000, Q::SF, QWX, k2(K::RD, K::MOVNV)),
     r("mov", 0x320003E0, Q::SF, QWX, k2(K::RDS, K::LIMMV)),
     r("movn", 0x12800000, Q::SF, QWX, k2(K::RD, K::MOVW)),
     r("movz", 0x52800000, Q::SF, QWX, k2(K::RD, K::MOVW)),
     r("movk", 0x72800000, Q::SF, QWX, k2(K::RD, K::MOVW)),
-    // Bitfield.
     r("asr", 0x13007C00, Q::SFN, QWX, k3(K::RD, K::RN, K::SHR)),
     r("sxtb", 0x13001C00, Q::SFN, QWX, k2(K::RD, K::WN)),
     r("sxth", 0x13003C00, Q::SFN, QWX, k2(K::RD, K::WN)),
@@ -378,7 +355,6 @@ pub(package) const ROWS: [Row; 739] = [
     // PC-relative addresses.
     r("adr", 0x10000000, Q::NONE, 0, k2(K::XD, K::ADR)),
     r("adrp", 0x90000000, Q::NONE, 0, k2(K::XD, K::ADRP)),
-    // Logical, shifted register.
     r("mov", 0x2A0003E0, Q::SF, QWX, k2(K::RD, K::RM)),
     r("mvn", 0x2A2003E0, Q::SF, QWX, k3(K::RD, K::RM, K::LSH)),
     r("tst", 0x6A00001F, Q::SF, QWX, k3(K::RN, K::RM, K::LSH)),
@@ -390,7 +366,6 @@ pub(package) const ROWS: [Row; 739] = [
     r("eon", 0x4A200000, Q::SF, QWX, k4(K::RD, K::RN, K::RM, K::LSH)),
     r("ands", 0x6A000000, Q::SF, QWX, k4(K::RD, K::RN, K::RM, K::LSH)),
     r("bics", 0x6A200000, Q::SF, QWX, k4(K::RD, K::RN, K::RM, K::LSH)),
-    // Add and subtract, shifted register.
     r("cmp", 0x6B00001F, Q::SF, QWX, k3(K::RN, K::RM, K::ASH)),
     r("cmn", 0x2B00001F, Q::SF, QWX, k3(K::RN, K::RM, K::ASH)),
     r("neg", 0x4B0003E0, Q::SF, QWX, k3(K::RD, K::RM, K::ASH)),
@@ -399,26 +374,22 @@ pub(package) const ROWS: [Row; 739] = [
     r("adds", 0x2B000000, Q::SF, QWX, k4(K::RD, K::RN, K::RM, K::ASH)),
     r("sub", 0x4B000000, Q::SF, QWX, k4(K::RD, K::RN, K::RM, K::ASH)),
     r("subs", 0x6B000000, Q::SF, QWX, k4(K::RD, K::RN, K::RM, K::ASH)),
-    // Add and subtract, extended register.
     r("cmp", 0x6B20001F, Q::SF, QWX, k3(K::RNS, K::RMX, K::EXT)),
     r("cmn", 0x2B20001F, Q::SF, QWX, k3(K::RNS, K::RMX, K::EXT)),
     r("add", 0x0B200000, Q::SF, QWX, k4(K::RDS, K::RNS, K::RMX, K::EXT)),
     r("adds", 0x2B200000, Q::SF, QWX, k4(K::RD, K::RNS, K::RMX, K::EXT)),
     r("sub", 0x4B200000, Q::SF, QWX, k4(K::RDS, K::RNS, K::RMX, K::EXT)),
     r("subs", 0x6B200000, Q::SF, QWX, k4(K::RD, K::RNS, K::RMX, K::EXT)),
-    // Add and subtract with carry.
     r("ngc", 0x5A0003E0, Q::SF, QWX, k2(K::RD, K::RM)),
     r("ngcs", 0x7A0003E0, Q::SF, QWX, k2(K::RD, K::RM)),
     r("adc", 0x1A000000, Q::SF, QWX, k3(K::RD, K::RN, K::RM)),
     r("adcs", 0x3A000000, Q::SF, QWX, k3(K::RD, K::RN, K::RM)),
     r("sbc", 0x5A000000, Q::SF, QWX, k3(K::RD, K::RN, K::RM)),
     r("sbcs", 0x7A000000, Q::SF, QWX, k3(K::RD, K::RN, K::RM)),
-    // Conditional compare.
     r("ccmn", 0x3A400000, Q::SF, QWX, k4(K::RN, K::RM, K::NZCV, K::COND)),
     r("ccmp", 0x7A400000, Q::SF, QWX, k4(K::RN, K::RM, K::NZCV, K::COND)),
     r("ccmn", 0x3A400800, Q::SF, QWX, k4(K::RN, K::IMM5, K::NZCV, K::COND)),
     r("ccmp", 0x7A400800, Q::SF, QWX, k4(K::RN, K::IMM5, K::NZCV, K::COND)),
-    // Conditional select.
     r("cset", 0x1A9F07E0, Q::SF, QWX, k2(K::RD, K::CONDI)),
     r("csetm", 0x5A9F03E0, Q::SF, QWX, k2(K::RD, K::CONDI)),
     r("cinc", 0x1A800400, Q::SF, QWX, k3(K::RD, K::RNM, K::CONDI)),
@@ -428,7 +399,6 @@ pub(package) const ROWS: [Row; 739] = [
     r("csinc", 0x1A800400, Q::SF, QWX, k4(K::RD, K::RN, K::RM, K::COND)),
     r("csinv", 0x5A800000, Q::SF, QWX, k4(K::RD, K::RN, K::RM, K::COND)),
     r("csneg", 0x5A800400, Q::SF, QWX, k4(K::RD, K::RN, K::RM, K::COND)),
-    // Data processing, two sources.
     r("udiv", 0x1AC00800, Q::SF, QWX, k3(K::RD, K::RN, K::RM)),
     r("sdiv", 0x1AC00C00, Q::SF, QWX, k3(K::RD, K::RN, K::RM)),
     r("lsl", 0x1AC02000, Q::SF, QWX, k3(K::RD, K::RN, K::RM)),
@@ -439,7 +409,6 @@ pub(package) const ROWS: [Row; 739] = [
     r("lsrv", 0x1AC02400, Q::SF, QWX, k3(K::RD, K::RN, K::RM)),
     r("asrv", 0x1AC02800, Q::SF, QWX, k3(K::RD, K::RN, K::RM)),
     r("rorv", 0x1AC02C00, Q::SF, QWX, k3(K::RD, K::RN, K::RM)),
-    // FEAT_CSSC: the minimum and maximum of two registers, and of a register and an 8-bit immediate.
     r("smax", 0x1AC06000, Q::SF, QWX, k3(K::RD, K::RN, K::RM)),
     r("umax", 0x1AC06400, Q::SF, QWX, k3(K::RD, K::RN, K::RM)),
     r("smin", 0x1AC06800, Q::SF, QWX, k3(K::RD, K::RN, K::RM)),
@@ -448,7 +417,6 @@ pub(package) const ROWS: [Row; 739] = [
     r("umax", 0x11C40000, Q::SF, QWX, k3(K::RD, K::RN, K::UIMM8)),
     r("smin", 0x11C80000, Q::SF, QWX, k3(K::RD, K::RN, K::SIMM8)),
     r("umin", 0x11CC0000, Q::SF, QWX, k3(K::RD, K::RN, K::UIMM8)),
-    // Data processing, one source.
     r("rbit", 0x5AC00000, Q::SF, QWX, k2(K::RD, K::RN)),
     r("rev16", 0x5AC00400, Q::SF, QWX, k2(K::RD, K::RN)),
     r("rev", 0x5AC00800, Q::NONE, 0, k2(K::WD, K::WN)),
@@ -456,11 +424,9 @@ pub(package) const ROWS: [Row; 739] = [
     r("rev", 0xDAC00C00, Q::NONE, 0, k2(K::XD, K::XN)),
     r("clz", 0x5AC01000, Q::SF, QWX, k2(K::RD, K::RN)),
     r("cls", 0x5AC01400, Q::SF, QWX, k2(K::RD, K::RN)),
-    // FEAT_CSSC.
     r("ctz", 0x5AC01800, Q::SF, QWX, k2(K::RD, K::RN)),
     r("cnt", 0x5AC01C00, Q::SF, QWX, k2(K::RD, K::RN)),
     r("abs", 0x5AC02000, Q::SF, QWX, k2(K::RD, K::RN)),
-    // Data processing, three sources.
     r("mul", 0x1B007C00, Q::SF, QWX, k3(K::RD, K::RN, K::RM)),
     r("mneg", 0x1B00FC00, Q::SF, QWX, k3(K::RD, K::RN, K::RM)),
     r("madd", 0x1B000000, Q::SF, QWX, k4(K::RD, K::RN, K::RM, K::RA)),
@@ -475,7 +441,6 @@ pub(package) const ROWS: [Row; 739] = [
     r("umsubl", 0x9BA08000, Q::NONE, 0, k4(K::XD, K::WN, K::WM, K::XA)),
     r("smulh", 0x9B407C00, Q::NONE, 0, k3(K::XD, K::XN, K::XM)),
     r("umulh", 0x9BC07C00, Q::NONE, 0, k3(K::XD, K::XN, K::XM)),
-    // Loads and stores, unsigned scaled offset.
     r("strb", 0x39000000, Q::NONE, 0, k2(K::WD, K::MU12)),
     r("ldrb", 0x39400000, Q::NONE, 0, k2(K::WD, K::MU12)),
     r("ldrsb", 0x39800000, Q::S22, QWX, k2(K::RD, K::MU12)),
@@ -487,7 +452,6 @@ pub(package) const ROWS: [Row; 739] = [
     r("ldrsw", 0xB9800000, Q::NONE, 0, k2(K::XD, K::MU12)),
     r("str", 0x3D000000, Q::FLS, 0x1F, k2(K::FD, K::MU12)),
     r("ldr", 0x3D400000, Q::FLS, 0x1F, k2(K::FD, K::MU12)),
-    // Loads and stores, unscaled offset.
     r("sturb", 0x38000000, Q::NONE, 0, k2(K::WD, K::MS9)),
     r("ldurb", 0x38400000, Q::NONE, 0, k2(K::WD, K::MS9)),
     r("ldursb", 0x38800000, Q::S22, QWX, k2(K::RD, K::MS9)),
@@ -499,7 +463,6 @@ pub(package) const ROWS: [Row; 739] = [
     r("ldursw", 0xB8800000, Q::NONE, 0, k2(K::XD, K::MS9)),
     r("stur", 0x3C000000, Q::FLS, 0x1F, k2(K::FD, K::MS9)),
     r("ldur", 0x3C400000, Q::FLS, 0x1F, k2(K::FD, K::MS9)),
-    // Loads and stores, pre-index.
     r("strb", 0x38000C00, Q::NONE, 0, k2(K::WD, K::MPRE9)),
     r("ldrb", 0x38400C00, Q::NONE, 0, k2(K::WD, K::MPRE9)),
     r("ldrsb", 0x38800C00, Q::S22, QWX, k2(K::RD, K::MPRE9)),
@@ -511,7 +474,6 @@ pub(package) const ROWS: [Row; 739] = [
     r("ldrsw", 0xB8800C00, Q::NONE, 0, k2(K::XD, K::MPRE9)),
     r("str", 0x3C000C00, Q::FLS, 0x1F, k2(K::FD, K::MPRE9)),
     r("ldr", 0x3C400C00, Q::FLS, 0x1F, k2(K::FD, K::MPRE9)),
-    // Loads and stores, post-index.
     r("strb", 0x38000400, Q::NONE, 0, k2(K::WD, K::MPOST9)),
     r("ldrb", 0x38400400, Q::NONE, 0, k2(K::WD, K::MPOST9)),
     r("ldrsb", 0x38800400, Q::S22, QWX, k2(K::RD, K::MPOST9)),
@@ -523,7 +485,6 @@ pub(package) const ROWS: [Row; 739] = [
     r("ldrsw", 0xB8800400, Q::NONE, 0, k2(K::XD, K::MPOST9)),
     r("str", 0x3C000400, Q::FLS, 0x1F, k2(K::FD, K::MPOST9)),
     r("ldr", 0x3C400400, Q::FLS, 0x1F, k2(K::FD, K::MPOST9)),
-    // Loads and stores, register offset.
     r("strb", 0x38200800, Q::NONE, 0, k2(K::WD, K::MREG)),
     r("ldrb", 0x38600800, Q::NONE, 0, k2(K::WD, K::MREG)),
     r("ldrsb", 0x38A00800, Q::S22, QWX, k2(K::RD, K::MREG)),
@@ -535,7 +496,6 @@ pub(package) const ROWS: [Row; 739] = [
     r("ldrsw", 0xB8A00800, Q::NONE, 0, k2(K::XD, K::MREG)),
     r("str", 0x3C200800, Q::FLS, 0x1F, k2(K::FD, K::MREG)),
     r("ldr", 0x3C600800, Q::FLS, 0x1F, k2(K::FD, K::MREG)),
-    // Load and store pairs.
     r("stp", 0x29000000, Q::SF, QWX, k3(K::RD, K::RA, K::MP7)),
     r("ldp", 0x29400000, Q::SF, QWX, k3(K::RD, K::RA, K::MP7)),
     r("stp", 0x29800000, Q::SF, QWX, k3(K::RD, K::RA, K::MPRE7)),
@@ -549,7 +509,6 @@ pub(package) const ROWS: [Row; 739] = [
     r("ldp", 0x2DC00000, Q::FP, 7, k3(K::FD, K::FA, K::MPRE7)),
     r("stp", 0x2C800000, Q::FP, 7, k3(K::FD, K::FA, K::MPOST7)),
     r("ldp", 0x2CC00000, Q::FP, 7, k3(K::FD, K::FA, K::MPOST7)),
-    // Load-acquire, store-release, exclusives.
     r("ldarb", 0x08DFFC00, Q::NONE, 0, k2(K::WD, K::M0)),
     r("ldarh", 0x48DFFC00, Q::NONE, 0, k2(K::WD, K::M0)),
     r("ldar", 0x88DFFC00, Q::B30, QWX, k2(K::RD, K::M0)),
@@ -568,12 +527,9 @@ pub(package) const ROWS: [Row; 739] = [
     r("stxrh", 0x48007C00, Q::NONE, 0, k3(K::WM, K::WD, K::M0)),
     r("stlxrb", 0x0800FC00, Q::NONE, 0, k3(K::WM, K::WD, K::M0)),
     r("stlxrh", 0x4800FC00, Q::NONE, 0, k3(K::WM, K::WD, K::M0)),
-    // RCpc (FEAT_LRCPC): the acquire load that waits for no earlier release store.
     r("ldaprb", 0x38BFC000, Q::NONE, 0, k2(K::WD, K::M0)),
     r("ldaprh", 0x78BFC000, Q::NONE, 0, k2(K::WD, K::M0)),
     r("ldapr", 0xB8BFC000, Q::B30, QWX, k2(K::RD, K::M0)),
-    // Atomic memory operations (LSE): the store aliases of a load whose register is the zero register,
-    // without acquire.
     r("staddb", 0x3820001F, Q::NONE, 0, k2(K::WM, K::M0)),
     r("staddlb", 0x3860001F, Q::NONE, 0, k2(K::WM, K::M0)),
     r("staddh", 0x7820001F, Q::NONE, 0, k2(K::WM, K::M0)),
@@ -670,7 +626,6 @@ pub(package) const ROWS: [Row; 739] = [
     r("casa", 0x88E07C00, Q::B30, QWX, k3(K::RM, K::RD, K::M0)),
     r("casl", 0x88A0FC00, Q::B30, QWX, k3(K::RM, K::RD, K::M0)),
     r("casal", 0x88E0FC00, Q::B30, QWX, k3(K::RM, K::RD, K::M0)),
-    // Branches.
     r("b", 0x14000000, Q::NONE, 0, k1(K::L26)),
     r("bl", 0x94000000, Q::NONE, 0, k1(K::L26)),
     r("b.", 0x54000000, Q::NONE, 0, k2(K::CONDM, K::L19)),
@@ -681,7 +636,6 @@ pub(package) const ROWS: [Row; 739] = [
     r("br", 0xD61F0000, Q::NONE, 0, k1(K::XN)),
     r("blr", 0xD63F0000, Q::NONE, 0, k1(K::XN)),
     r("ret", 0xD65F0000, Q::NONE, 0, k1(K::XLR)),
-    // System.
     r("nop", 0xD503201F, Q::NONE, 0, 0),
     r("yield", 0xD503203F, Q::NONE, 0, 0),
     r("wfe", 0xD503205F, Q::NONE, 0, 0),
@@ -703,7 +657,6 @@ pub(package) const ROWS: [Row; 739] = [
     r("brk", 0xD4200000, Q::NONE, 0, k1(K::IMM16)),
     r("hlt", 0xD4400000, Q::NONE, 0, k1(K::IMM16)),
     r("udf", 0x00000000, Q::NONE, 0, k1(K::UDF16)),
-    // Floating point.
     r("fmov", 0x1E204000, Q::FT, QSD, k2(K::FD, K::FN)),
     r("fmov", 0x1E270000, Q::NONE, 0, k2(K::SD, K::WN)),
     r("fmov", 0x1E260000, Q::NONE, 0, k2(K::WD, K::SN)),
@@ -756,7 +709,6 @@ pub(package) const ROWS: [Row; 739] = [
     r("fcvtmu", 0x1E310000, Q::CVT, 0x0F, k2(K::RD, K::FN)),
     r("fcvtzs", 0x1E380000, Q::CVT, 0x0F, k2(K::RD, K::FN)),
     r("fcvtzu", 0x1E390000, Q::CVT, 0x0F, k2(K::RD, K::FN)),
-    // Advanced SIMD, three registers of the same arrangement.
     r("add", 0x0E208400, Q::V, QV_NO1D, k3(K::VD, K::VN, K::VM)),
     r("sub", 0x2E208400, Q::V, QV_NO1D, k3(K::VD, K::VN, K::VM)),
     r("mul", 0x0E209C00, Q::V, QV_NOD, k3(K::VD, K::VN, K::VM)),
@@ -796,7 +748,6 @@ pub(package) const ROWS: [Row; 739] = [
     r("fcmeq", 0x0E20E400, Q::VF, QVF_ALL, k3(K::VD, K::VN, K::VM)),
     r("fcmge", 0x2E20E400, Q::VF, QVF_ALL, k3(K::VD, K::VN, K::VM)),
     r("fcmgt", 0x2EA0E400, Q::VF, QVF_ALL, k3(K::VD, K::VN, K::VM)),
-    // Advanced SIMD, two registers.
     r("rev64", 0x0E200800, Q::V, QV_NOD, k2(K::VD, K::VN)),
     r("rev32", 0x2E200800, Q::V, 0x0F, k2(K::VD, K::VN)),
     r("rev16", 0x0E201800, Q::V, 0x03, k2(K::VD, K::VN)),
@@ -814,7 +765,6 @@ pub(package) const ROWS: [Row; 739] = [
     r("frintp", 0x0EA18800, Q::VF, QVF_ALL, k2(K::VD, K::VN)),
     r("frintz", 0x0EA19800, Q::VF, QVF_ALL, k2(K::VD, K::VN)),
     r("addv", 0x0E31B800, Q::V, 0x2F, k2(K::FELEM, K::VN)),
-    // Advanced SIMD for the intrinsics (`target::intrin`).
     r("sqadd", 0x0E200C00, Q::V, QV_NO1D, k3(K::VD, K::VN, K::VM)),
     r("uqadd", 0x2E200C00, Q::V, QV_NO1D, k3(K::VD, K::VN, K::VM)),
     r("sqsub", 0x0E202C00, Q::V, QV_NO1D, k3(K::VD, K::VN, K::VM)),
@@ -1036,7 +986,6 @@ pub(package) const ROWS: [Row; 739] = [
     r("crc32ch", 0x1AC05400, Q::NONE, 0, k3(K::WD, K::WN, K::WM)),
     r("crc32cw", 0x1AC05800, Q::NONE, 0, k3(K::WD, K::WN, K::WM)),
     r("crc32cx", 0x9AC05C00, Q::NONE, 0, k3(K::WD, K::WN, K::XM)),
-    // SVE.
     r("ptrue", 0x2518E000, Q::Z, QALL, k2(K::PD, K::PAT)),
     r("ptrue", 0x25207810, Q::Z, QALL, k1(K::PND)),
     r("whilelo", 0x25201C00, Q::Z, QALL, k3(K::PD, K::XN, K::XM)),
@@ -1061,7 +1010,6 @@ pub(package) const ROWS: [Row; 739] = [
     r("st1d", 0xE5E04000, Q::ZE, 8, k3(K::ZL1, K::PG, K::MSVR)),
     r("ld1h", 0xA4A0A000, Q::ZE, 2, k3(K::ZL1, K::PGZ, K::MSV)),
     r("st1h", 0xE4A0E000, Q::ZE, 2, k3(K::ZL1, K::PG, K::MSV)),
-    // SVE comparisons into a predicate: of two vectors, of a vector and an immediate.
     r("cmphs", 0x24000000, Q::Z, QALL, k4(K::PD, K::PGZ, K::ZN, K::ZM)),
     r("cmphi", 0x24000010, Q::Z, QALL, k4(K::PD, K::PGZ, K::ZN, K::ZM)),
     r("cmpge", 0x24008000, Q::Z, QALL, k4(K::PD, K::PGZ, K::ZN, K::ZM)),
@@ -1075,7 +1023,6 @@ pub(package) const ROWS: [Row; 739] = [
     r("fcmgt", 0x65004010, Q::Z, QZF, k4(K::PD, K::PGZ, K::ZN, K::ZM)),
     r("fcmeq", 0x65006000, Q::Z, QZF, k4(K::PD, K::PGZ, K::ZN, K::ZM)),
     r("fcmne", 0x65006010, Q::Z, QZF, k4(K::PD, K::PGZ, K::ZN, K::ZM)),
-    // SME2 multi-vector loads and stores (a predicate-as-counter governs).
     r("ld1b", 0xA0400000, Q::ZE, 1, k3(K::ZL2, K::PNGZ, K::MSV)),
     r("ld1b", 0xA0408000, Q::ZE, 1, k3(K::ZL4, K::PNGZ, K::MSV)),
     r("ld1w", 0xA0404000, Q::ZE, 4, k3(K::ZL2, K::PNGZ, K::MSV)),
@@ -1088,7 +1035,6 @@ pub(package) const ROWS: [Row; 739] = [
     r("st1w", 0xA060C000, Q::ZE, 4, k3(K::ZL4, K::PNG, K::MSV)),
     r("st1d", 0xA0606000, Q::ZE, 8, k3(K::ZL2, K::PNG, K::MSV)),
     r("st1d", 0xA060E000, Q::ZE, 8, k3(K::ZL4, K::PNG, K::MSV)),
-    // SME: ZA tile slices, the ZA array, outer products.
     r("ld1b", 0xE0000000, Q::ZE, 1, k3(K::ZASL, K::PGZ, K::MSVR)),
     r("ld1h", 0xE0400000, Q::ZE, 2, k3(K::ZASL, K::PGZ, K::MSVR)),
     r("ld1w", 0xE0800000, Q::ZE, 4, k3(K::ZASL, K::PGZ, K::MSVR)),
@@ -1106,16 +1052,12 @@ pub(package) const ROWS: [Row; 739] = [
     r("fmops", 0x80C00010, Q::ZE, 8, k5(K::ZAT, K::PGM, K::PMM, K::ZN, K::ZM)),
     r("smopa", 0xA0800000, Q::ZE, 4, k5(K::ZAT, K::PGM, K::PMM, K::ZBN, K::ZBM)),
     r("umopa", 0xA1A00000, Q::ZE, 4, k5(K::ZAT, K::PGM, K::PMM, K::ZBN, K::ZBM)),
-    // SME2: two 16-bit products per 32-bit element.
     r("smopa", 0xA0800008, Q::ZE, 4, k5(K::ZAT, K::PGM, K::PMM, K::ZHN, K::ZHM)),
     r("smops", 0xA0800018, Q::ZE, 4, k5(K::ZAT, K::PGM, K::PMM, K::ZHN, K::ZHM)),
     r("umopa", 0xA1800008, Q::ZE, 4, k5(K::ZAT, K::PGM, K::PMM, K::ZHN, K::ZHM)),
     r("umops", 0xA1800018, Q::ZE, 4, k5(K::ZAT, K::PGM, K::PMM, K::ZHN, K::ZHM)),
 ];
 
-// ---- Variants ----
-
-/// The bits variant `q` of kind `qk` sets.
 pub(package) const fn qbits(qk: u8, q: u32) u32 {
     return switch qk {
         Q::SF => q << 31,
@@ -1135,7 +1077,6 @@ pub(package) const fn qbits(qk: u8, q: u32) u32 {
     };
 }
 
-// The bits variant kind `qk` takes.
 const fn qmask(qk: u8) u32 {
     return switch qk {
         Q::SF => 1u32 << 31,
@@ -1152,7 +1093,6 @@ const fn qmask(qk: u8) u32 {
     };
 }
 
-// The variant of word `w` under row `r`, 0xFF when the bits hold none of the row's.
 const fn qof(r: Row, w: u32) u32 {
     let qk = r.q;
     let q = switch qk {
@@ -1182,7 +1122,6 @@ const fn qof(r: Row, w: u32) u32 {
     return ast::pick(qk != Q::NONE && (q >= 8 || (r.qok as u32 >> q & 1) == 0), 0xFF, q);
 }
 
-/// The variant of row `r`: its one value when the mnemonic fixes it (`Q::ZE`), else `q`.
 pub(package) const fn fixed_q(r: Row, q: u32) u32 {
     if r.q == Q::ZE {
         return (r.qok as u32).trailing_zeros() as u32;
@@ -1190,7 +1129,6 @@ pub(package) const fn fixed_q(r: Row, q: u32) u32 {
     return q;
 }
 
-/// Whether variant `q` of kind `qk` names 64-bit general registers.
 pub(package) const fn is64(qk: u8, q: u32) bool {
     return switch qk {
         Q::SF | Q::SFN | Q::B30 | Q::S22 => q == 1,
@@ -1199,8 +1137,6 @@ pub(package) const fn is64(qk: u8, q: u32) bool {
     };
 }
 
-/// The log2 of the bytes of the float register variant `q` of kind `qk` names: 0 b, 1 h, 2 s, 3 d,
-/// 4 q.
 pub(package) const fn fsize(qk: u8, q: u32) u32 {
     let ft = ast::pick(qk == Q::CVT, q >> 1, q);
     return switch qk {
@@ -1215,14 +1151,10 @@ pub(package) const fn fsize(qk: u8, q: u32) u32 {
     };
 }
 
-// ---- Operand kinds ----
-
-/// Whether `k` is a register kind (1 to 64, 161 to 192, 205 to 208).
 pub(package) const fn is_reg(k: u8) bool {
     return k >= 1 && k <= 64 || k >= 161 && k <= 192 || k >= 205 && k <= 208;
 }
 
-/// The class of register kind `k` (`C_*`).
 pub(package) const fn reg_class(k: u8) u8 {
     if k >= 205 {
         return C::ZH;
@@ -1233,7 +1165,6 @@ pub(package) const fn reg_class(k: u8) u8 {
     return (k - 1) / 4;
 }
 
-/// The bit position of register kind `k`'s field.
 pub(package) const fn reg_pos(k: u8) u32 {
     return switch k - 1 & 3 {
         0 => 0u32,
@@ -1243,7 +1174,6 @@ pub(package) const fn reg_pos(k: u8) u32 {
     };
 }
 
-/// The values kind `k` consumes.
 pub(package) const fn slots(k: u8) u32 {
     return switch k {
         K::AIMM | K::MOVW | K::BFX | K::BFIZ | K::LSH | K::ASH | K::EXT | K::MU12 | K::MS9 | K::MPRE9 | K::MPOST9 | K::MP7 | K::MPRE7 | K::MPOST7 | K::ZAARR | K::MSV | K::MSVR | K::ELB | K::ELH | K::ELS | K::ELD | K::EDD | K::EN4D | K::LNB | K::LNH | K::LNS | K::LND => 2u32,
@@ -1252,7 +1182,6 @@ pub(package) const fn slots(k: u8) u32 {
     };
 }
 
-// The log2 of the lane bytes of an element kind (`K::ELB` .. `K::ELD`, `K::LNB` .. `K::LND`).
 const fn el_size(k: u8) u32 {
     return switch k {
         K::ELB | K::LNB => 0u32,
@@ -1262,16 +1191,11 @@ const fn el_size(k: u8) u32 {
     };
 }
 
-// The bits a lane index `i` of lane log2 size `sz` takes in a single-structure load or store
-// (Q:S:size).
 const fn lane_bits(i: u32, sz: u32) u32 {
     let sb = i << sz;
     return (sb >> 3 & 1) << 30 | (sb >> 2 & 1) << 12 | (sb & 3) << 10;
 }
 
-// Single-field operand descriptor: bit position `sh`, bit width `w` (0 = not a simple field), mode
-// (`FM_U` unsigned with minimum `lo`, `FM_BIAS` unsigned biased by `lo`, `FM_S` signed shifted left
-// by `lo`, `FM_US` unsigned shifted left by `lo`).
 const FM_U: u8 = 0;
 const FM_BIAS: u8 = 1;
 const FM_S: u8 = 2;
@@ -1329,7 +1253,6 @@ const fn field_spec(k: u8) FieldSpec {
     };
 }
 
-// The bits kind `k` takes in a row of variant `q`.
 const fn kmask(k: u8, q: u32) u32 {
     if is_reg(k) {
         return 31u32 << reg_pos(k);
@@ -1370,7 +1293,6 @@ const fn kmask(k: u8, q: u32) u32 {
     };
 }
 
-/// The bits a word must match to be row `r`'s.
 pub(package) const fn mask(r: Row) u32 {
     let q = fixed_q(r, 0);
     let mut m = qmask(r.q);
@@ -1384,13 +1306,11 @@ pub(package) const fn mask(r: Row) u32 {
     return ~m;
 }
 
-/// The log2 of the bytes a load or store word `w` moves.
 pub(package) const fn ldst_scale(w: u32) u32 {
     let size = w >> 30;
     return ast::pick((w >> 26 & 1) != 0 && size == 0 && (w >> 23 & 1) != 0, 4, size);
 }
 
-// The log2 of the bytes of one register of pair word `w`.
 const fn pair_scale(w: u32) u32 {
     if (w >> 26 & 1) != 0 {
         return 2 + (w >> 30);
@@ -1398,8 +1318,6 @@ const fn pair_scale(w: u32) u32 {
     return 2 + (w >> 31);
 }
 
-/// The vectors row `r`'s register list holds (its address immediate counts in them), 1 for a single
-/// one.
 pub(package) const fn group(r: Row) i64 {
     for i in 0..6u32 {
         let k = kind_at(r.ops, i);
@@ -1413,19 +1331,15 @@ pub(package) const fn group(r: Row) i64 {
     return 1;
 }
 
-// `v` sign-extended from `n` bits.
 const fn sext(v: u32, n: u32) i64 {
     let s = 64 - n as i64;
     return v as i64 << s >> s;
 }
 
-// Whether `v` is in [lo, hi].
 const fn within(v: i64, lo: i64, hi: i64) bool {
     return v >= lo && v <= hi;
 }
 
-/// The value of logical immediate field `nrs` for a 64-bit (`x`) or 32-bit register, None when the
-/// field encodes none.
 pub(package) const fn bitmask_value(nrs: u32, x: bool) Option<u64> {
     let n = nrs >> 12 & 1;
     let immr = nrs >> 6 & 0x3F;
@@ -1461,13 +1375,11 @@ pub(package) const fn bitmask_value(nrs: u32, x: bool) Option<u64> {
     return Some(v);
 }
 
-/// The bits of a 64-bit (`x`) or 32-bit register.
 pub(package) const fn wmask(x: bool) u64 {
     return ast::pick(x, 0xFFFFFFFFFFFFFFFFu64, 0xFFFFFFFFu64);
 }
 
-/// The chunk `hw` with `u == imm16 << 16 * hw` in a 64-bit (`x`) or 32-bit register, 4 when there is
-/// none.
+/// Return the chunk index `hw` (`0..3`) where `u == imm16 << (16 * hw)` for 64-bit (`x`) or 32-bit width, or `4` if none exists.
 pub(package) const fn wide_chunk(u: u64, x: bool) u32 {
     let n: u32 = ast::pick(x, 4, 2);
     for hw in 0..n {
@@ -1479,8 +1391,6 @@ pub(package) const fn wide_chunk(u: u64, x: bool) u32 {
     return 4;
 }
 
-// The bits immediate `v` of a 64-bit (`x`) or 32-bit operation sets: a 32-bit one in [-2^31, 2^32),
-// else 2^32.
 const fn imm_bits(v: i64, x: bool) u64 {
     if x {
         return v as u64;
@@ -1491,7 +1401,7 @@ const fn imm_bits(v: i64, x: bool) u64 {
     return v as u64 & 0xFFFFFFFF;
 }
 
-/// Encode row `r` with variant `q0` and operand values `v` into `out`; false when a value does not fit.
+/// Encode row `r` with variant `q0` and operand values `v` into `out`; return false if any operand does not fit.
 pub(package) const fn encode(r: Row, q0: u32, v: &Vals, out: &mut u32) bool {
     let q = fixed_q(r, q0);
     if r.q != Q::NONE && (q >= 8 || (r.qok as u32 >> q & 1) == 0) {
@@ -1720,7 +1630,7 @@ pub(package) const fn encode(r: Row, q0: u32, v: &Vals, out: &mut u32) bool {
     return true;
 }
 
-/// Decode word `w` as row `r` into its variant and operand values; false when it is not the row's.
+/// Decode instruction word `w` against row `r` into `qo` and `v`; return false if `w` does not match `r`.
 pub(package) const fn decode_row(r: Row, w: u32, qo: &mut u32, v: &mut Vals) bool {
     if (w & mask(r)) != r.bits {
         return false;
@@ -1935,8 +1845,7 @@ pub(package) const fn decode_row(r: Row, w: u32, qo: &mut u32, v: &mut Vals) boo
     return true;
 }
 
-/// Decode word `w`: the index of the first row it matches, the variant and the operand values; false
-/// when no row matches.
+/// Decode instruction word `w` against `ROWS`, returning the first matching row index `ri`, variant `q`, and operand values `v`, or false on miss.
 pub(package) const fn decode(w: u32, ri: &mut u32, q: &mut u32, v: &mut Vals) bool {
     let t: []Row = ROWS;
     for i in 0..t.len() {

@@ -1,8 +1,7 @@
-// Signals of std::platform. POSIX names its signals in `Signal`: each can take its default action, be
-// ignored, or run a handler. Windows has console events (`ConsoleEvent`) instead, which handler routines
-// receive. WASI has neither: there every registration is Unsupported. A handler runs at any point of any
-// thread, between two instructions: it may only call async-signal-safe functions and store to atomics or
-// `volatile` state, so installing one is `unsafe`. Unstable, internal to std and the compiler.
+// OS signal handling (POSIX `Signal`) and console control events (Windows `ConsoleEvent`).
+// WASI returns `Unsupported` for signal registration; custom handlers are `unsafe` because
+// POSIX handlers run asynchronously and may call only async-signal-safe operations.
+
 import std::platform::error;
 import std::mem::ptr;
 
@@ -20,7 +19,6 @@ extern "C" "signal.h" {
     @platform(android)
     @layout(8, 8)
     type sigset_t;
-    // `sa_handler` is the header's macro over the handler union's first member.
     @platform(macos | ios)
     struct sigaction {
         @import("sa_handler")
@@ -36,7 +34,6 @@ extern "C" "signal.h" {
         pub sa_flags: i32,
         pub sa_restorer: fn(),
     }
-    // Bionic LP64 orders `sa_flags` before the handler union and uses an 8-byte `sigset_t`.
     @platform(android)
     struct sigaction {
         pub sa_flags: u32,
@@ -65,55 +62,64 @@ extern "C" "signal.h" {
     const SA_RESTART: u32 = 0x10000000;
 }
 
-// SIGWINCH is outside POSIX: the headers define it only above the build's feature level. Darwin and Linux
-// both number it 28.
 @platform(macos | ios | linux | android)
 const SIGWINCH: i32 = 28;
 
 @platform(windows)
 extern "C" "windows.h" {
-    // `BOOL (WINAPI *)(DWORD)`: `DWORD` is a C `unsigned long`, which no Super-C type spells (`u32` is
-    // `unsigned int`), so a routine passes through `ConsoleHandler`.
     @layout(8, 8)
     type PHANDLER_ROUTINE;
     fn SetConsoleCtrlHandler(routine: PHANDLER_ROUTINE, add: i32) i32;
 }
 
-/// A POSIX signal a program commonly handles or ignores.
+/// Standard POSIX signals that programs commonly handle or ignore.
 @platform(!windows)
 @derive(Eq, Format)
 pub enum Signal {
+    /// Terminal hangup (`SIGHUP`).
     Hangup,
+    /// Interactive keyboard interrupt (`SIGINT`).
     Interrupt,
+    /// Interactive quit signal (`SIGQUIT`).
     Quit,
-    Pipe, // a write to a pipe or socket whose reader is gone
+    /// Write to a closed pipe or socket (`SIGPIPE`).
+    Pipe,
+    /// Timer expiration (`SIGALRM`).
     Alarm,
+    /// Polite termination request (`SIGTERM`).
     Terminate,
+    /// Child process status change (`SIGCHLD`).
     Child,
+    /// User-defined signal 1 (`SIGUSR1`).
     User1,
+    /// User-defined signal 2 (`SIGUSR2`).
     User2,
+    /// Terminal window resize (`SIGWINCH`).
     WindowChange,
 }
 
-/// A Windows console event, as a handler routine receives it (`CTRL_*_EVENT`).
+/// Windows console control event codes (`CTRL_*_EVENT`).
 @platform(windows)
 @derive(Eq, Format)
 pub enum ConsoleEvent {
+    /// Ctrl+C received (`CTRL_C_EVENT`).
     CtrlC = 0,
+    /// Ctrl+Break received (`CTRL_BREAK_EVENT`).
     CtrlBreak = 1,
+    /// Console window closed (`CTRL_CLOSE_EVENT`).
     Close = 2,
+    /// User logoff notification (`CTRL_LOGOFF_EVENT`).
     Logoff = 5,
+    /// System shutdown notification (`CTRL_SHUTDOWN_EVENT`).
     Shutdown = 6,
 }
 
-// The bits of `sa_handler`, which holds SIG_DFL (0) or SIG_IGN (1) in place of a handler.
 @platform(macos | ios | linux | android)
 union SignalHandler {
     pub f: fn(i32),
     pub p: *mut void,
 }
 
-// A console routine's address, as SetConsoleCtrlHandler takes it (`h`; null removes every routine).
 @platform(windows)
 union ConsoleHandler {
     pub f: fn(u32) i32,
@@ -121,7 +127,7 @@ union ConsoleHandler {
     pub h: PHANDLER_ROUTINE,
 }
 
-/// The signal number of `s` on this system.
+/// Returns the platform-specific POSIX signal number for `s`.
 @platform(macos | ios | linux | android)
 pub const fn number(s: Signal) i32 {
     return switch s {
@@ -138,33 +144,39 @@ pub const fn number(s: Signal) i32 {
     };
 }
 
-/// Let `s` take its default action again.
+/// Restores the OS default disposition for signal `s`.
+///
+/// Errors: Returns [`IoError`] if `sigaction` fails or `Unsupported` on WASI.
 @platform(!windows)
 pub fn set_default(s: Signal) Result<Unit, IoError> {
     return install(s, null);
 }
 
-/// Ignore `s` (`Pipe`: a write to a closed pipe or socket fails with Closed instead of ending the
-/// process). Children started afterwards inherit an ignored signal.
+/// Configures signal `s` to be ignored (inherited across `exec` by child processes).
+///
+/// Errors: Returns [`IoError`] if `sigaction` fails or `Unsupported` on WASI.
 @platform(!windows)
 pub fn ignore(s: Signal) Result<Unit, IoError> {
-    return install(s, ptr::from_addr_mut::<void>(1)); // SIG_IGN
+    return install(s, ptr::from_addr_mut::<void>(1));
 }
 
-/// Run `handler(number)` when `s` arrives. Interrupted system calls restart.
-/// Safety: `handler` calls only async-signal-safe functions and touches only atomic or volatile state.
+/// Installs `handler(signum)` for signal `s` with `SA_RESTART`.
+///
+/// Errors: Returns [`IoError`] if `sigaction` fails.
+///
+/// Safety: `handler` may only invoke async-signal-safe functions and touch atomic/volatile state.
 @platform(macos | ios | linux | android)
 pub unsafe fn set_handler(s: Signal, handler: fn(i32)) Result<Unit, IoError> {
     return install(s, SignalHandler { f: handler }.p);
 }
-/// Run `handler(number)` when `s` arrives. Unsupported: WASI has no signals.
-/// Safety: `handler` calls only async-signal-safe functions and touches only atomic or volatile state.
+/// Always returns `Unsupported` on WASI.
+///
+/// Safety: Matches the cross-platform `set_handler` contract.
 @platform(wasm)
 pub unsafe fn set_handler(_s: Signal, _handler: fn(i32)) Result<Unit, IoError> {
     return Err(error::unsupported(IoOp::Signal));
 }
 
-// Make `h` the action of `s`: SIG_DFL (null), SIG_IGN (1) or a handler's address.
 @platform(macos | ios | linux | android)
 fn install(s: Signal, h: *mut void) Result<Unit, IoError> {
     let mut sa = unsafe zeroed::<sigaction>();
@@ -181,28 +193,33 @@ fn install(_s: Signal, _h: *mut void) Result<Unit, IoError> {
     return Err(error::unsupported(IoOp::Signal));
 }
 
-/// Add `routine` to the console event handlers: the last added runs first, and one that returns nonzero
-/// handles the event. It runs on a thread the system starts for the event.
-/// Safety: `routine` is safe to run on another thread at any moment.
+/// Registers Windows console control handler `routine` via `SetConsoleCtrlHandler`.
+///
+/// Errors: Returns [`IoError`] if registration fails.
+///
+/// Safety: `routine` runs asynchronously on an OS-created thread and must be thread-safe.
 @platform(windows)
 pub unsafe fn add_console_handler(routine: fn(u32) i32) Result<Unit, IoError> {
     return console_handler(ConsoleHandler { f: routine }.p, 1);
 }
 
-/// Remove `routine` from the console event handlers.
+/// Unregisters Windows console control handler `routine`.
+///
+/// Errors: Returns [`IoError`] if removal fails.
 @platform(windows)
 pub fn remove_console_handler(routine: fn(u32) i32) Result<Unit, IoError> {
     return console_handler(ConsoleHandler { f: routine }.p, 0);
 }
 
-/// Make this process ignore Ctrl+C (`on`), or take its default action again; children inherit the
-/// setting.
+/// Enables or disables ignoring Ctrl+C events for this process (inherited by children).
+///
+/// Errors: Returns [`IoError`] if `SetConsoleCtrlHandler` fails.
 @platform(windows)
 pub fn ignore_ctrl_c(on: bool) Result<Unit, IoError> {
     return console_handler(null, on as i32);
 }
 
-/// The event of console event code `code`, None for a code this enum does not name.
+/// Converts a raw Win32 `CTRL_*_EVENT` code into a [`ConsoleEvent`], or `None` if unknown.
 @platform(windows)
 pub fn console_event(code: u32) Option<ConsoleEvent> {
     return switch code {

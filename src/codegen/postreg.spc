@@ -1,14 +1,8 @@
-// Shared post-RA CFG register and spill-slot pass (`postreg::solve`):
-// Operates on ISA-neutral flat instruction records (`RegOp`) and basic blocks (`CfgBlock`) using
-// 64-bit bitmasks. Both ARM64 (`target::a64mir` / `target::a64gen`) and x86-64 (`target::x64gen`)
-// share this solver before prologue/epilogue emission (`finish`):
-//   0. O(1) fast-path skip when neither liveness nor spills/copies are present.
-//   1. Backward CFG physical-register liveness (`l_in`, `l_out`) via per-block affine `(gen, pass)`.
-//   2. Forward CFG spill-slot -> register tracking (redundant reload -> copy/delete, dup store -> delete).
-//   3. Backward CFG spill-slot liveness (`sp_in`, `sp_out`) + dead spill-store / half-pair elimination.
-//   4. Free-register spill promotion: promotes live spill slots into physical registers proven dead
-//      across the slot's entire live range (zero prologue CSR cost, respects `avoid_mask`).
-//   5. Dead pure copy/write elimination + final `used_regs` / `live_slots` summary for `finish()`.
+// Shared post-RA CFG register, spill-slot, copy, and materialization solver (`postreg::solve`).
+// Consumes ISA-neutral `RegOp` records and `CfgBlock` edges (64-bit register/slot bitmasks) from
+// `target::a64gen`/`a64mir` and `target::x64gen` before prologue/epilogue emission. Produces
+// per-op rewrite actions (`PostBuf.act`/`act_reg`) plus final `used_regs` and `live_slots`.
+
 import ast::ast as ast;
 
 pub(package) const NO_REG: u8 = 0xFF;
@@ -16,7 +10,6 @@ pub(package) const ZERO_REG: u8 = 0xFD;
 pub(package) const NO_SLOT: i16 = -1;
 pub(package) const NONE: u32 = 0xFFFFFFFF;
 
-// Instruction flags (`RegOp.fl`).
 pub(package) const RF_DEAD: u16 = 1;
 pub(package) const RF_PIN: u16 = 2;
 pub(package) const RF_CALL: u16 = 4;
@@ -34,7 +27,6 @@ pub(package) const RF_FWD_OK: u16 = 8192;
 pub(package) const RF_FULL_COPY: u16 = 16384;
 pub(package) const RF_MAT: u16 = 32768;
 
-// Block terminator kinds (`CfgBlock.term`).
 pub(package) const TERM_FALL: u8 = 0;
 pub(package) const TERM_JMP: u8 = 1;
 pub(package) const TERM_COND: u8 = 2;
@@ -42,18 +34,17 @@ pub(package) const TERM_RET: u8 = 3;
 pub(package) const TERM_NORET: u8 = 4;
 pub(package) const TERM_IND: u8 = 5;
 
-// Rewrite actions emitted per instruction (`PostBuf.act`).
 pub(package) const ACT_NONE: u8 = 0;
 pub(package) const ACT_DEL: u8 = 1;
-pub(package) const ACT_FWD_ST: u8 = 2; // replace spill reload with forwarded store reg (`act_reg`)
-pub(package) const ACT_FWD_LD: u8 = 3; // replace spill reload with CSE'd load reg (`act_reg`)
-pub(package) const ACT_HALF_ST1: u8 = 4; // narrow pair store to first slot only
-pub(package) const ACT_HALF_ST2: u8 = 5; // narrow pair store to second slot only
-pub(package) const ACT_PROMO_ST: u8 = 6; // replace spill store with `mov act_reg, reg`
-pub(package) const ACT_PROMO_LD: u8 = 7; // replace spill load with `mov reg, act_reg`
-pub(package) const ACT_CSE_MAT: u8 = 8; // replace materialization with `mov reg, act_reg`
+pub(package) const ACT_FWD_ST: u8 = 2; /// replace spill reload with forwarded store reg (`act_reg`)
+pub(package) const ACT_FWD_LD: u8 = 3; /// replace spill reload with CSE'd load reg (`act_reg`)
+pub(package) const ACT_HALF_ST1: u8 = 4; /// narrow pair store to first slot only
+pub(package) const ACT_HALF_ST2: u8 = 5; /// narrow pair store to second slot only
+pub(package) const ACT_PROMO_ST: u8 = 6; /// replace spill store with `mov act_reg, reg`
+pub(package) const ACT_PROMO_LD: u8 = 7; /// replace spill load with `mov reg, act_reg`
+pub(package) const ACT_CSE_MAT: u8 = 8; /// replace materialization head with `mov reg, act_reg`
 
-/// Deterministic non-zero 64-bit key for an integer constant materialization.
+/// Deterministic non-zero odd 64-bit key for an integer constant materialization (disjoint from `mat_sym_key`).
 pub(package) const fn mat_const_key(val: u64) u64 {
     let h = (val ^ 0x517CC1B727220A95u64).wrapping_mul(0x9E3779B97F4A7C15u64) ^ val >> 31;
     return if h == 0 {
@@ -63,7 +54,7 @@ pub(package) const fn mat_const_key(val: u64) u64 {
     };
 }
 
-/// Deterministic non-zero 64-bit key for a symbol-address `(sym, addend)` materialization.
+/// Deterministic non-zero even 64-bit key for a `(sym, addend)` materialization (disjoint from `mat_const_key`).
 pub(package) const fn mat_sym_key(sym: u32, addend: i64) u64 {
     let a = (sym as u64).wrapping_mul(0xBF58476D1CE4E5B9u64) ^ (addend as u64).wrapping_mul(0x94D049BB133111EBu64);
     let h = (a ^ a >> 29).wrapping_mul(0x9E3779B97F4A7C15u64) & ~1u64;
@@ -74,7 +65,6 @@ pub(package) const fn mat_sym_key(sym: u32, addend: i64) u64 {
     };
 }
 
-/// One ISA-neutral machine instruction record for post-RA CFG register analysis.
 pub(package) struct RegOp {
     pub(package) rd: u64,
     pub(package) wr: u64,
@@ -90,7 +80,6 @@ pub(package) struct RegOp {
 
 extend RegOp as Copy {}
 
-/// One basic block in the emitted machine CFG.
 pub(package) struct CfgBlock {
     pub(package) lo: u32,
     pub(package) hi: u32,
@@ -102,46 +91,40 @@ pub(package) struct CfgBlock {
 
 extend CfgBlock as Copy {}
 
-/// Target-supplied configuration for one body's post-RA solve.
 pub(package) struct Cfg {
-    pub(package) all_regs: u64, // valid physical register bits (e.g. 0xFFFFFFFF or full 64-bit)
-    pub(package) ret_live: u64, // physical registers live on function return
-    pub(package) gp_promo_pool: u64, // GP physical registers eligible for spill promotion
-    pub(package) fp_promo_pool: u64, // FP physical registers eligible for spill promotion
-    pub(package) fp16_call_clob: u64, // FP CSRs whose upper 64 bits calls clobber (AAPCS64 v8..v15)
-    pub(package) caller_saved: u64, // caller-saved registers (zero prologue cost)
-    pub(package) saved_csr: u64, // callee-saved registers already saved by this body
-    pub(package) avoid_mask: u64, // top-down call-register avoidance preference mask
-    pub(package) bad_slots: u64, // spill slots unsafe to forward/eliminate/promote
-    pub(package) call_bad: u64, // nocapture call-addressed slots clobbered/read at RF_CALL only
-    pub(package) has_spills: bool, // whether any spill slot access exists in `ops`
-    pub(package) has_copies: bool, // whether any removable copy/pure write exists
-    pub(package) has_mats: bool, // whether any constant/symbol materialization exists in `ops`
-    pub(package) want_liveness: bool, // compute `l_in`/`l_out` even when no spills/copies
-    pub(package) allow_promote: bool, // enable free-register spill promotion
-    pub(package) allow_dead_pure: bool, // enable dead pure copy/write elimination in Step 5
+    pub(package) all_regs: u64,
+    pub(package) ret_live: u64,
+    pub(package) gp_promo_pool: u64,
+    pub(package) fp_promo_pool: u64,
+    pub(package) fp16_call_clob: u64, /// FP CSRs whose upper 64 bits calls clobber (AAPCS64 `v8..v15`)
+    pub(package) caller_saved: u64,
+    pub(package) saved_csr: u64, /// CSRs already saved by the prologue (zero extra save cost)
+    pub(package) avoid_mask: u64, /// top-down IPRA avoidance preference mask
+    pub(package) bad_slots: u64, /// slots unsafe to forward, eliminate, or promote
+    pub(package) call_bad: u64, /// nocapture call-addressed slots clobbered/read only at `RF_CALL`
+    pub(package) has_spills: bool,
+    pub(package) has_copies: bool,
+    pub(package) has_mats: bool,
+    pub(package) want_liveness: bool, /// compute `l_in`/`l_out` even when no spills/copies/mats exist
+    pub(package) allow_promote: bool,
+    pub(package) allow_dead_pure: bool,
 }
 
 extend Cfg as Copy {}
 
-/// Reusable scratch and output buffer for `postreg::solve`.
 pub(package) struct PostBuf {
     pub(package) ops: Vector<RegOp>,
     pub(package) blocks: Vector<CfgBlock>,
     pub(package) ind_succs: Vector<u32>,
-    // Optional materialization side tables (populated only when `cfg.has_mats`):
     pub(package) mat_key: Vector<u64>,
     pub(package) mat_cost: Vector<u8>,
     pub(package) mat_span: Vector<u8>,
-    // Outputs per instruction:
     pub(package) act: Vector<u8>,
     pub(package) act_reg: Vector<u8>,
-    // Outputs per block:
     pub(package) l_in: Vector<u64>,
     pub(package) l_out: Vector<u64>,
     pub(package) sp_in: Vector<u64>,
     pub(package) sp_out: Vector<u64>,
-    // Summary outputs:
     pub(package) used_regs: u64,
     pub(package) live_slots: u64,
     pub(package) changed: bool,
@@ -150,7 +133,6 @@ pub(package) struct PostBuf {
     pub(package) promoted: u32,
     pub(package) dead_copy: u32,
     pub(package) mat_cse: u32,
-    // Internal scratch (reused across bodies):
     pub(package) l_gen: Vector<u64>,
     pub(package) l_pass: Vector<u64>,
     pub(package) sp_reg: Vector<u8>,
@@ -249,7 +231,6 @@ extend PostBuf {
     }
 }
 
-// Compute backward physical-register liveness (`l_in`, `l_out`) via per-block affine `(gen, pass)`.
 pub(package) fn compute_reg_liveness(buf: &mut PostBuf, all_regs: u64, ret_live: u64) {
     let nb = buf.blocks.len();
     buf.l_in.truncate(0);
@@ -366,7 +347,6 @@ pub(package) fn compute_reg_liveness(buf: &mut PostBuf, all_regs: u64, ret_live:
     }
 }
 
-// Meet one incoming spill state `(r, w, fr)` into target block `tb`'s slot `s`.
 @always_inline
 const fn meet_slot(
     sp_reg: &mut Vector<u8>,
@@ -393,7 +373,6 @@ const fn meet_slot(
         sp_reg.set(idx, SP_BOT);
         return true;
     }
-    // Same register and width: if one path came from a store and one from a load, stay conservative (`from_ld = 0`).
     if sp_from[idx] != 0 && fr == 0 {
         sp_from.set(idx, 0);
         return true;
@@ -440,8 +419,6 @@ const fn kill_slots(s_reg: &mut [u8; 64], s_alt: &mut [u8; 64], active_s: &mut u
     }
 }
 
-// Track compatible pure reg-to-reg copies (`mov dst, src`) as alternate slot holders so spill
-// forwarding survives when the original holder is overwritten, then apply `kill_slots`.
 @always_inline
 const fn step_non_spill_slots(
     s_reg: &mut [u8; 64],
@@ -488,7 +465,6 @@ const fn step_non_spill_slots(
     }
 }
 
-// Compute incoming edge counts and sole predecessor per block for single-predecessor fallthroughs.
 fn compute_pred_info(buf: &mut PostBuf) {
     let nb = buf.blocks.len();
     buf.eq_pred_cnt.truncate(0);
@@ -528,7 +504,6 @@ fn compute_pred_info(buf: &mut PostBuf) {
     }
 }
 
-// Forward CFG spill-slot -> register forwarding (redundant reload -> copy/delete, dup store -> delete).
 fn forward_spills(buf: &mut PostBuf, cfg: Cfg) bool {
     let nb = buf.blocks.len();
     if nb == 0 {
@@ -767,7 +742,6 @@ fn forward_spills(buf: &mut PostBuf, cfg: Cfg) bool {
                     let kill16 = ast::pick((op.fl & RF_CALL) != 0, kill | cfg.fp16_call_clob, kill);
                     step_non_spill_slots(&mut s_reg, &mut s_alt, &s_w, &mut active_s, op, kill, kill16);
                 }
-                // Propagate out-state to CFG successors.
                 if bk.term == TERM_FALL || bk.term == TERM_COND {
                     if b + 1 < nb {
                         if !buf.blk_reach[b + 1] {
@@ -856,8 +830,6 @@ fn forward_spills(buf: &mut PostBuf, cfg: Cfg) bool {
         use_cfg = sp_conv;
     }
 
-    // Apply forwarding and redundant-store deletions using converged entry state (or single-predecessor
-    // fallthroughs when CFG mode is inactive / to preserve secondary copy holders `s_alt`).
     compute_pred_info(buf);
     let mut s_reg: [u8; 64] = [SP_BOT; 64];
     let mut s_alt: [u8; 64] = [NO_REG; 64];
@@ -1097,7 +1069,6 @@ fn forward_spills(buf: &mut PostBuf, cfg: Cfg) bool {
                             let trunc_st = s_fr[s] == 0 && ((op.fl & RF_FP) == 0 && op_w < 8 || (op.fl & RF_FP) != 0 && op_w < 16);
                             buf.act.set(i, ast::pick(s_fr[s] != 0, ACT_FWD_LD, ACT_FWD_ST));
                             buf.act_reg.set(i, cur);
-                            // Update `RegOp` in place so downstream backward spill liveness drops this load.
                             let mut nop = op;
                             nop.fl = nop.fl & ~(RF_SPILL_LD | RF_COPY | RF_FULL_COPY) | ast::pick(
                                 trunc_st,
@@ -1178,7 +1149,6 @@ fn forward_spills(buf: &mut PostBuf, cfg: Cfg) bool {
     return changed;
 }
 
-// Backward CFG spill-slot liveness (`sp_in`, `sp_out`) and dead spill-store elimination.
 fn backward_spills(buf: &mut PostBuf, cfg: Cfg) (bool, bool) {
     let nb = buf.blocks.len();
     buf.sp_in.truncate(0);
@@ -1209,9 +1179,7 @@ fn backward_spills(buf: &mut PostBuf, cfg: Cfg) (bool, bool) {
                 if b + 1 < nb {
                     out_s |= buf.sp_in[b + 1];
                 }
-                if bk.succ0 == NONE {
-                    // ret / exit: no spill slots live out
-                } else if bk.succ0 as usize < nb {
+                if bk.succ0 == NONE {} else if bk.succ0 as usize < nb {
                     out_s |= buf.sp_in[bk.succ0 as usize];
                 } else {
                     out_s = ~0u64;
@@ -1224,9 +1192,7 @@ fn backward_spills(buf: &mut PostBuf, cfg: Cfg) (bool, bool) {
                 } else {
                     for j in bk.succ0..bk.succ1 {
                         let t = buf.ind_succs[j as usize];
-                        if t == NONE {
-                            // exit
-                        } else if t as usize < nb {
+                        if t == NONE {} else if t as usize < nb {
                             out_s |= buf.sp_in[t as usize];
                         } else {
                             out_s = ~0u64;
@@ -1346,8 +1312,6 @@ fn backward_spills(buf: &mut PostBuf, cfg: Cfg) (bool, bool) {
     return (changed, true);
 }
 
-// Promote spill slots into physical registers proven completely dead across the slot's live range,
-// processing the hottest slots (most blocks/loop weight and memory accesses) first.
 fn promote_spills(buf: &mut PostBuf, cfg: Cfg, used_regs: &mut u64, allow_new_csr: bool) bool {
     let nb = buf.blocks.len();
     if nb == 0 || cfg.gp_promo_pool == 0 && cfg.fp_promo_pool == 0 {
@@ -1437,7 +1401,6 @@ fn promote_spills(buf: &mut PostBuf, cfg: Cfg, used_regs: &mut u64, allow_new_cs
     let mut saved_csr = cfg.saved_csr;
     let mut rem = cand_slots;
     while rem != 0 {
-        // Pick the hottest remaining candidate slot (blocks/loop weight, then total accesses).
         let mut scan = rem;
         let mut s: usize = 64;
         let mut best_score: u32 = 0;
@@ -1460,7 +1423,6 @@ fn promote_spills(buf: &mut PostBuf, cfg: Cfg, used_regs: &mut u64, allow_new_cs
         if pool == 0 {
             continue;
         }
-        // Collect every physical register live, read, written, or clobbered while slot `s` is live.
         let mut conflict: u64 = 0;
         let mut ok = true;
         for b in 0..nb {
@@ -1494,11 +1456,9 @@ fn promote_spills(buf: &mut PostBuf, cfg: Cfg, used_regs: &mut u64, allow_new_cs
                     continue;
                 }
                 if (op.fl & RF_SPILL_ST) != 0 && op.slot == s as i16 && op.smask == bit_s {
-                    // `str reg, [sp+s]` -> `mov rK, reg`: `rK` cannot be live immediately after `k`.
                     conflict |= cur_r;
                     cur_s = false;
                 } else if (op.fl & RF_SPILL_LD) != 0 && op.slot == s as i16 && op.smask == bit_s {
-                    // `ldr reg, [sp+s]` -> `mov reg, rK`: `rK` becomes live before `k`.
                     if cur_s {
                         conflict |= cur_r | op.wr | op.clob;
                     }
@@ -1523,9 +1483,8 @@ fn promote_spills(buf: &mut PostBuf, cfg: Cfg, used_regs: &mut u64, allow_new_cs
         if !ok {
             continue;
         }
+        // Prefer free caller-saved regs, then already-saved CSRs; allocate a new CSR only for hot spills.
         let avail = pool & ~conflict;
-        // Prioritize free caller-saved regs (zero prologue cost), then already-saved CSRs, and only
-        // allocate a brand-new unused CSR (when caller permits) for hot spills.
         let free_regs = avail & (cfg.caller_saved | saved_csr);
         let chosen_mask = if free_regs != 0 {
             let p1 = free_regs & cfg.caller_saved & *used_regs & ~cfg.avoid_mask;
@@ -1562,7 +1521,6 @@ fn promote_spills(buf: &mut PostBuf, cfg: Cfg, used_regs: &mut u64, allow_new_cs
         if (rk_bit & cfg.caller_saved) == 0 {
             saved_csr |= rk_bit;
         }
-        // Rewrite every access to slot `s` and mark `rk` live across `s`'s live blocks.
         for b in 0..nb {
             if (buf.sp_in[b] & bit_s) != 0 {
                 buf.l_in.set(b, buf.l_in[b] | rk_bit);
@@ -1645,9 +1603,8 @@ const fn kill_eq(eq: &mut [u8; 64], eq_full: &mut [u8; 64], active_eq: &mut u64,
     }
 }
 
-// Helper: run one block's copy-equivalence transfer on `(eq, eq_w, eq_full, active_eq)` without mutating `buf`.
-// Strictly monotonic over the flat lattice `(NO_REG = bottom, reg = value)`: `eq[d]` only ever receives
-// `op.src` directly (never branches on `eq[s]`), guaranteeing fixed-point convergence across loops.
+// Monotonic flat-lattice transfer (`NO_REG` = bottom): `eq[d]` only takes `op.src` directly (never
+// chasing `eq[s]`), guaranteeing fixed-point convergence across loops.
 @always_inline
 const fn copy_eq_step(
     ops: []RegOp,
@@ -1700,8 +1657,6 @@ const fn copy_eq_step(
     }
 }
 
-// CFG-wide forward redundant-copy and back-copy elimination (`mov A, B; ...; mov B, A`,
-// `mov A, X; mov B, X; ...; mov A, B`, and duplicate fallthrough edge moves across `jcc L; mov`).
 fn build_cfg_preds(buf: &mut PostBuf, nb: usize, build_csr: bool) {
     buf.eq_pred_cnt.truncate(0);
     buf.eq_sole_pred.truncate(0);
@@ -1774,8 +1729,6 @@ fn elim_red_copies(buf: &mut PostBuf) bool {
         return false;
     }
     let mut changed = false;
-    // For multi-block CFGs within budget (`1 < nb <= 512`), run bounded monotonic CFG forward intersection;
-    // single-block bodies and CFGs above 512 blocks use the O(N) linear pass directly.
     let mut use_cfg = nb > 1 && nb <= 512;
     build_cfg_preds(buf, nb, use_cfg);
     if use_cfg {
@@ -1974,8 +1927,6 @@ fn elim_red_copies(buf: &mut PostBuf) bool {
     return changed;
 }
 
-// Dead pure copy and dead pure write elimination using exact CFG liveness (`l_in`, `l_out`).
-// Returns `(changed, killed_spill_ld)`.
 fn elim_dead_pure(buf: &mut PostBuf, cfg: Cfg) (bool, bool) {
     let nb = buf.blocks.len();
     let mut changed = false;
@@ -2024,12 +1975,8 @@ fn elim_dead_pure(buf: &mut PostBuf, cfg: Cfg) (bool, bool) {
     return (changed, killed_ld);
 }
 
-// Post-RA constant and symbol-address materialization CSE (`RF_MAT`).
-// Reuses physical registers proven to hold an identical `mat_key` across all incoming paths:
-//   - Same register (`d` already holds `key`): deletes all `span` ops (`ACT_DEL`), even at `cost == 1`.
-//   - Different register in same bank (`cost >= 2`, multi-inst `movz+movk`/`adrp+add` or 10B `movabs`/
-//     `lea [rip+sym]`): replaces chain head with `mov d, r` (`ACT_CSE_MAT`) and deletes tail ops.
-// Never invents a spill and never allocates a new callee-saved register.
+// Reuse registers proven to hold the same `mat_key` across all incoming paths (`ACT_DEL` when the
+// destination already holds `key`; `ACT_CSE_MAT` for multi-inst chains). Never spills or adds a CSR.
 fn cse_mats(buf: &mut PostBuf, cfg: Cfg) bool {
     let n = buf.ops.len();
     let nb = buf.blocks.len();
@@ -2194,7 +2141,6 @@ fn cse_mats(buf: &mut PostBuf, cfg: Cfg) bool {
         }
     }
 
-    // Phase 2: Rewrite redundant materializations using converged CFG entry facts (or block-local if large/unconverged).
     let mut changed = false;
     let mut cur_key: [u64; 64] = [0; 64];
     for b in 0..nb {
@@ -2311,14 +2257,14 @@ fn cse_mats(buf: &mut PostBuf, cfg: Cfg) bool {
     return changed;
 }
 
-/// Run the shared post-RA CFG register & spill-slot solver on `buf` (zero-prologue-cost CSR mode).
-/// Populates `buf.act`/`buf.act_reg`, `buf.l_in`/`buf.l_out`, `buf.used_regs`, and `buf.live_slots`.
+/// Run the post-RA CFG solver on `buf` without allocating new callee-saved registers.
+/// Populates `act`/`act_reg`, `l_in`/`l_out`, `used_regs`, and `live_slots`; returns true on any rewrite.
 pub(package) fn solve(buf: &mut PostBuf, cfg: Cfg) bool {
     return solve_with_new_csr(buf, cfg, false);
 }
 
-/// Run the shared post-RA CFG register & spill-slot solver on `buf`, optionally allowing `promote_spills`
-/// to allocate a brand-new unused CSR for hot spills (`allow_new_csr`, caller must update its prologue CSR mask).
+/// Run the post-RA CFG solver on `buf`; when `allow_new_csr` is true, spill promotion may allocate
+/// an unused callee-saved register for hot spills and the caller must update its prologue CSR mask.
 pub(package) fn solve_with_new_csr(buf: &mut PostBuf, cfg0: Cfg, allow_new_csr: bool) bool {
     let mut cfg = cfg0;
     let n = buf.ops.len();
@@ -2336,7 +2282,6 @@ pub(package) fn solve_with_new_csr(buf: &mut PostBuf, cfg0: Cfg, allow_new_csr: 
         buf.live_slots = 0;
         return false;
     }
-    // O(1) fast-path skip when neither liveness nor spills/copies/mats are present.
     if !cfg.want_liveness && !cfg.has_spills && !cfg.has_copies && !cfg.has_mats {
         return false;
     }
@@ -2346,7 +2291,6 @@ pub(package) fn solve_with_new_csr(buf: &mut PostBuf, cfg0: Cfg, allow_new_csr: 
     compute_reg_liveness(buf, cfg.all_regs, cfg.ret_live);
 
     let mut changed = false;
-    // Delete dead pure spill loads/writes up front so `backward_spills` frees their matching stores too.
     if cfg.allow_dead_pure && (cfg.has_copies || cfg.has_spills) {
         let (dch, _) = elim_dead_pure(buf, cfg);
         if dch {
@@ -2363,9 +2307,8 @@ pub(package) fn solve_with_new_csr(buf: &mut PostBuf, cfg0: Cfg, allow_new_csr: 
         }
     }
 
+    // Mixed-width or width-0 accesses on one 8-byte slot bit prevent narrower stores from killing wider ones.
     if cfg.has_spills {
-        // Any slot accessed at mixed widths (or with unmodeled `width == 0`) cannot have a narrower
-        // store kill a wider load/store on the same 8-byte slot bit.
         let mut slot_w: [u8; 64] = [0; 64];
         for i in 0..n {
             let op = buf.ops[i];
@@ -2449,11 +2392,10 @@ pub(package) fn solve_with_new_csr(buf: &mut PostBuf, cfg0: Cfg, allow_new_csr: 
     return changed;
 }
 
-/// Plan dense contiguous spill-slot compaction for surviving spill bits `live_sp = live_slots & spill_mask`.
-/// Groups overlapping multi-slot accesses via `link_next` (bit `s` links `s` and `s + 1`), preserves
-/// 16-byte alignment for every bit in `align16`, and guarantees `spill_lo <= remap[s] <= old_off` for
-/// every live slot so ISA displacements never grow past existing encoding widths (`disp8`, `imm12`, `imm7`).
-/// Returns `(shrinks, new_spill_top)` and writes each live slot's new byte offset into `remap[s]` (`-1` if dead).
+/// Pack surviving spill bits `live_sp` contiguously starting at `spill_lo`, keeping `link_next`
+/// multi-slot groups adjacent and `align16` bits 16-byte aligned. Guarantees `spill_lo <= remap[s] <= old_off`
+/// so existing ISA displacements never overflow their encoding widths. Writes `-1` for dead slots and
+/// returns `(shrunk, new_spill_top)`.
 pub(package) const fn plan_spill_compact(
     live_sp: u64,
     link_next: u64,

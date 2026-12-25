@@ -1,9 +1,10 @@
-// Shared reverse-postorder body-rebuild scaffold for LIR type-legalization passes (`lir::pairs`,
-// `lir::wide`, and any other pass that splits a class of LIR values across blocks and edges).
+// Reverse-postorder body-rebuild scaffold shared by LIR type-legalization passes
+// (`lir::pairs`, `lir::wide`). Consumes a `Body` and its RPO numbering; emits a new `Body`
+// with split non-entry block parameters and remapped scopes. Entry parameters stay whole so
+// ABI boundaries are preserved; unreachable blocks (`rpo[k] == NONE`) become `O_UNREACHABLE`.
 import lir::ir as *;
 import lir::verify as lv;
 
-/// Scratch buffers reused across instructions and blocks during a body rebuild.
 pub(package) struct Scratch {
     types: Vector<u8>,
     args: Vector<Value>,
@@ -16,7 +17,8 @@ extend Scratch {
     }
 }
 
-/// Hooks a type-legalization pass supplies to the shared rebuild helpers.
+/// Type-splitting hooks supplied to [`init_blocks`], [`rewrite_edge`], and [`rewrite_inst`].
+/// `bind_param` returns the number of new parameters consumed starting at `p`.
 pub(package) interface Rebuilder {
     fn is_split(self: &Self, t: u8) bool;
     fn push_split_types(self: &Self, t: u8, types: &mut Vector<u8>);
@@ -25,6 +27,8 @@ pub(package) interface Rebuilder {
     fn push_edge_parts(self: &mut Self, b: &Body, out: &mut Body, i: u32, a: Value, vs: &mut Vector<Value>);
 }
 
+/// Map a `Value` to a dense index in `0..(ni + params.len())`, stripping `VFLAG` and placing
+/// block parameters (`VPARAM`) after instruction indices `0..ni`.
 pub(package) const fn val_ix(ni: usize, v: Value) usize {
     if (v & VPARAM) != 0 {
         return ni + (v & ~VPARAM) as usize;
@@ -60,8 +64,8 @@ pub(package) fn iconst(b: &Body, out: &mut Body, i: u32, ty: u8, k: u64) Value {
     return put(b, out, i, Inst { op: O_ICONST, ty: ty, aux: 0, a: k as u32, b: (k >> 32) as u32, c: VNONE });
 }
 
-/// Copy body metadata, create blocks (splitting non-entry parameters where `r.splits(t)` holds),
-/// bind parameter mappings, and emit `unreachable` in unreached blocks (`rpo[k] == NONE`).
+/// Copy body metadata, create blocks with split non-entry parameters where `r.is_split` holds,
+/// and populate unreachable blocks (`rpo[k] == NONE`) with `O_UNREACHABLE`.
 pub(package) fn init_blocks<R: Rebuilder>(r: &mut R, sc: &mut Scratch, b: &Body, rpo: []u32, out: &mut Body) {
     let ni = b.insts.len();
     b.copy_meta_into(out);
@@ -97,8 +101,6 @@ pub(package) fn init_blocks<R: Rebuilder>(r: &mut R, sc: &mut Scratch, b: &Body,
     }
 }
 
-/// Remap `b.scopes` into `out.scopes` using `vals` indexed by `val_ix(ni, root)`, dropping scopes
-/// in unreached blocks (`VNONE`).
 pub(package) fn remap_scopes(b: &Body, out: &mut Body, ni: usize, vals: []Value) {
     for x in 0..b.scopes.len() {
         let sc = b.scopes[x];
@@ -115,7 +117,6 @@ pub(package) fn remap_scopes(b: &Body, out: &mut Body, ni: usize, vals: []Value)
     }
 }
 
-/// Rewrite edge `e` of instruction `i`: split arguments where `tk != 0 && r.splits(ty)`.
 pub(package) fn rewrite_edge<R: Rebuilder>(r: &mut R, sc: &mut Scratch, b: &Body, out: &mut Body, i: u32, e: u32) u32 {
     let tk = b.edge_target(e);
     let na = b.edge_nargs(e);
@@ -131,7 +132,6 @@ pub(package) fn rewrite_edge<R: Rebuilder>(r: &mut R, sc: &mut Scratch, b: &Body
     return out.edge(tk, &sc.args);
 }
 
-/// Rewrite a pool list of `n` values at `at` of `b`, each read whole.
 pub(package) fn rewrite_list<R: Rebuilder>(
     r: &mut R,
     sc: &mut Scratch,
@@ -148,8 +148,6 @@ pub(package) fn rewrite_list<R: Rebuilder>(
     return out.pool_list(&sc.args);
 }
 
-/// Rewrite a passthrough instruction `t` (old index `i`), remapping its scalar operands, pool lists,
-/// and branch/switch edges, and emit it into `out`.
 pub(package) fn rewrite_inst<R: Rebuilder>(r: &mut R, sc: &mut Scratch, b: &Body, out: &mut Body, i: u32, t: Inst) Value {
     let f = op_form(t.op);
     let mut u = t;

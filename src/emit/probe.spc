@@ -1,49 +1,43 @@
-// Scoped emission counters: wall time, calls, and (with the runtime tracker on) allocation calls
-// and requested bytes per region of C generation, plus repeated-work tallies. One Probe rides in
-// every context that does the work (CEmit, DropCtx, the driver's own); shard probes merge into
-// the master's, which prints the table under SC_CEMIT_STATS. Off, every operation is one branch.
+// Scoped C-emission profiler: tracks wall time, call counts, allocation totals (when `SC_BUILD_MEM`
+// enables the runtime tracker), and re-lowering tallies across compiler contexts. Shard probes
+// merge into the master probe for `SC_CEMIT_STATS`; when disabled, timing calls are single branches.
 import std::parallel::platform as platform;
 
-// The runtime's allocation counters (std/rt/base.spc); zero until SC_BUILD_MEM turned the
-// tracker on.
+// Runtime allocation counters (`std/rt/base.spc`); writes `[alloc_calls, alloc_bytes]` into `out`.
 extern "C" {
     fn sc_lk_counts(out: *mut u64) void;
 }
 
-/// Regions. Nested regions accumulate independently: rendering excludes the declaration planning
-/// it contains, symbol construction is reported within rendering.
-pub(package) const P_GRAPH: usize = 0; // instance graph construction
-pub(package) const P_ACQUIRE: usize = 1; // body acquisition: kept takes and fallback lowerings
-pub(package) const P_RELOWER_REFLECT: usize = 2; // per-instance re-lowering for an unexpanded reflection binder
-pub(package) const P_RELOWER_ZST: usize = 3; // per-signature re-lowering for a zero-size condition
-pub(package) const P_INLINE: usize = 4; // inliner: callee vetting and splicing
-pub(package) const P_DROPS: usize = 5; // move/drop facts, cleanup elaboration, bounds-check elimination
-pub(package) const P_SYM: usize = 6; // symbol and mangled-name construction (within rendering)
-pub(package) const P_DECL: usize = 7; // declaration planning: local analysis and CFG structure
-pub(package) const P_RENDER: usize = 8; // statement and expression rendering (less planning)
-pub(package) const P_ASSEMBLE: usize = 9; // header and TU assembly
-pub(package) const P_PUBLISH: usize = 10; // file publication (less the build engine sink)
-pub(package) const P_SYNC: usize = 11; // build engine sink: compile planning and spawns
+/// Region slots; `P_COUNT` leaves headroom beyond `REGION_NAMES` for non-C backend callers.
+pub(package) const P_GRAPH: usize = 0;
+pub(package) const P_ACQUIRE: usize = 1;
+pub(package) const P_RELOWER_REFLECT: usize = 2;
+pub(package) const P_RELOWER_ZST: usize = 3;
+pub(package) const P_INLINE: usize = 4;
+pub(package) const P_DROPS: usize = 5;
+pub(package) const P_SYM: usize = 6;
+pub(package) const P_DECL: usize = 7;
+pub(package) const P_RENDER: usize = 8;
+pub(package) const P_ASSEMBLE: usize = 9;
+pub(package) const P_PUBLISH: usize = 10;
+pub(package) const P_SYNC: usize = 11;
 pub(package) const P_COUNT: usize = 17;
 
-/// Repeated-work tallies. The re-lowering rows come in reflection / zero-size pairs: a template
-/// is a generic body whose shared lowering carries the flag, an instance is a demand that reached
-/// that template, a re-lowering is one more lowering of the template under a demand env.
-pub(package) const C_TAKEN: usize = 0; // bodies taken from the keep
-pub(package) const C_LOWERED: usize = 1; // bodies lowered because the keep had none
-pub(package) const C_RELOWER_REFLECT: usize = 2; // instance re-lowerings for a reflection binder
-pub(package) const C_RELOWER_ZST: usize = 3; // instance re-lowerings for a zero-size condition
-pub(package) const C_BODIES: usize = 4; // bodies rendered (seeds and closures)
-pub(package) const C_INSTANCES: usize = 5; // instances rendered
-pub(package) const C_OUT_BYTES: usize = 6; // bytes rendered
-pub(package) const C_TPL_REFLECT: usize = 7; // templates marked for reflection re-lowering
-pub(package) const C_TPL_ZST: usize = 8; // templates marked for zero-size re-lowering
-pub(package) const C_INST_REFLECT: usize = 9; // instances demanded from reflection templates
-pub(package) const C_INST_ZST: usize = 10; // instances demanded from zero-size templates
-pub(package) const C_SAME_REFLECT: usize = 11; // reflection re-lowerings identical (printed IR) to an earlier one of the template
-pub(package) const C_SAME_ZST: usize = 12; // zero-size re-lowerings identical to an earlier one of the template
-pub(package) const C_KEEP_REFLECT: usize = 13; // bytes the retained reflection re-lowerings hold
-pub(package) const C_KEEP_ZST: usize = 14; // bytes the retained zero-size re-lowerings hold
+pub(package) const C_TAKEN: usize = 0;
+pub(package) const C_LOWERED: usize = 1;
+pub(package) const C_RELOWER_REFLECT: usize = 2;
+pub(package) const C_RELOWER_ZST: usize = 3;
+pub(package) const C_BODIES: usize = 4;
+pub(package) const C_INSTANCES: usize = 5;
+pub(package) const C_OUT_BYTES: usize = 6;
+pub(package) const C_TPL_REFLECT: usize = 7;
+pub(package) const C_TPL_ZST: usize = 8;
+pub(package) const C_INST_REFLECT: usize = 9;
+pub(package) const C_INST_ZST: usize = 10;
+pub(package) const C_SAME_REFLECT: usize = 11;
+pub(package) const C_SAME_ZST: usize = 12;
+pub(package) const C_KEEP_REFLECT: usize = 13;
+pub(package) const C_KEEP_ZST: usize = 14;
 pub(package) const C_COUNT: usize = 15;
 
 const REGION_NAMES: [str<'static>; 12] = [
@@ -64,15 +58,14 @@ static_assert(P_COUNT >= 12, "one slot per emission region");
 
 pub(package) struct Probe {
     pub(package) on: bool,
-    pub(package) mem: bool, // allocation columns are live (the runtime tracker counts)
+    pub(package) mem: bool, // runtime allocation tracker active
     pub(package) ns: Array<u64, P_COUNT>,
     pub(package) calls: Array<u64, P_COUNT>,
-    pub(package) an: Array<u64, P_COUNT>, // allocation calls
-    pub(package) ab: Array<u64, P_COUNT>, // bytes requested
+    pub(package) an: Array<u64, P_COUNT>, // allocation call count
+    pub(package) ab: Array<u64, P_COUNT>, // requested bytes
     pub(package) c: Array<u64, C_COUNT>,
 }
 
-/// A region entry: the clock and the allocation counters at the start.
 pub(package) struct Mark {
     pub(package) ns: u64,
     pub(package) an: u64,
@@ -96,7 +89,6 @@ extend Probe {
         };
     }
 
-    /// Enter a region (a no-op mark when off).
     pub(package) fn start(self: &Self) Mark {
         if !self.on {
             return mark_none();
@@ -104,6 +96,7 @@ extend Probe {
         let mut m = Mark { ns: platform::now_ns(), an: 0, ab: 0 };
         if self.mem {
             let mut w = Array::<u64, 2>::new();
+            // Safety: `w` holds 2 writable `u64` slots matching `sc_lk_counts`'s out-pointer contract.
             unsafe sc_lk_counts(&mut w[0]);
             m.an = w[0];
             m.ab = w[1];
@@ -111,7 +104,6 @@ extend Probe {
         return m;
     }
 
-    /// Leave region `k` entered at `m`.
     pub(package) fn stop(self: &mut Self, k: usize, m: Mark) {
         if !self.on {
             return;
@@ -121,14 +113,14 @@ extend Probe {
         self.calls[k] += 1;
         if self.mem {
             let mut w = Array::<u64, 2>::new();
+            // Safety: `w` holds 2 writable `u64` slots matching `sc_lk_counts`'s out-pointer contract.
             unsafe sc_lk_counts(&mut w[0]);
             self.an[k] += w[0] - m.an;
             self.ab[k] += w[1] - m.ab;
         }
     }
 
-    /// Leave region `k` entered at `m`, less what an inner region already booked since `m`:
-    /// `ns0`/`an0`/`ab0` are that region's totals as read at `m`.
+    /// End region `k` started at `m`, subtracting work already attributed to `inner` since `(ns0, an0, ab0)`.
     pub(package) fn stop_less(self: &mut Self, k: usize, m: Mark, inner: usize, ns0: u64, an0: u64, ab0: u64) {
         if !self.on {
             return;
@@ -142,6 +134,7 @@ extend Probe {
         self.calls[k] += 1;
         if self.mem {
             let mut w = Array::<u64, 2>::new();
+            // Safety: `w` holds 2 writable `u64` slots matching `sc_lk_counts`'s out-pointer contract.
             unsafe sc_lk_counts(&mut w[0]);
             self.an[k] += w[0] - m.an - (self.an[inner] - an0);
             self.ab[k] += w[1] - m.ab - (self.ab[inner] - ab0);
@@ -153,8 +146,7 @@ extend Probe {
         self.c[k] += n;
     }
 
-    /// Fold `other` (a shard's or a pooled context's probe) into this one. The tallies fold even
-    /// when the regions are off: the build record reports the re-lowering counts of every build.
+    /// Fold `other` into `self`. Always merges `c` tallies even when timing (`on`) is off.
     pub(package) const fn merge(self: &mut Self, other: &Probe) {
         for k in 0..C_COUNT {
             self.c[k] += other.c[k];
@@ -170,8 +162,6 @@ extend Probe {
         }
     }
 
-    /// The region table under `title`: one row per named region (a region past `names` is not
-    /// shown), then the total.
     pub(package) fn report_regions(self: &Self, out: &mut String, title: str, names: []str) {
         out.push_str(title);
         for _i in title.len()..22 {
@@ -205,7 +195,6 @@ extend Probe {
         out.push_str("\n");
     }
 
-    /// The emission report: the region table, then the repeated-work tallies.
     pub(package) fn report(self: &Self, out: &mut String) {
         let names: []str = REGION_NAMES;
         self.report_regions(out, "emit-probe", names);
@@ -244,8 +233,6 @@ extend Probe {
         out.push_str("\n");
     }
 
-    // One re-lowering reason: templates, the instances demanded from them, the re-lowerings those
-    // cost, how many repeated an earlier re-lowering's IR, and the bytes the retained ones hold.
     fn report_relower(
         self: &Self,
         out: &mut String,

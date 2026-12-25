@@ -1,24 +1,20 @@
-// The wasm assembler and disassembler for one instruction in LLVM's assembly syntax, both from the
-// instruction table (`wasmtab`). A symbol an instruction names leaves its field 0 in a padded 5-byte
-// LEB and records a fixup the caller resolves: the module assembler (`assembler`) gives each its
-// relocation.
+// Single-instruction WebAssembly assembler and disassembler in LLVM assembly syntax, backed by
+// `target::wasmtab`. Symbolic operands emit zeroed 5-byte padded LEBs and append `Fix` records for
+// the module assembler to resolve into object relocations. Also parses and formats IEEE-754 hex,
+// decimal, infinity, and NaN float literals with round-to-nearest-even semantics.
 import target::wasm as w;
 import target::wasmtab as t;
 import target::table as tgt;
 import ast::ast as ast;
 import codegen::obj as ob;
 
-/// A symbol an instruction names: the relocation kind (`w::R_*`; for `R_TYPE_INDEX_LEB` the name is a
-/// signature, `(i32, i64) -> (f32)`), the name, the addend and the field's offset from the
-/// instruction's start.
+/// Symbolic relocation fixup emitted by `assemble`; for `R_TYPE_INDEX_LEB`, `name` holds the normalized signature `(t, ...) -> (t, ...)`.
 pub(package) struct Fix {
     pub(package) kind: u8,
     pub(package) name: String,
     pub(package) addend: i64,
     pub(package) at: u32,
 }
-
-// ---- Lexing ----
 
 const fn is_ident(c: u8, first: bool) bool {
     return tgt::asm_is_ident(c, first, true);
@@ -44,11 +40,7 @@ const fn int(s: str, i: &mut usize, out: &mut i64) bool {
     return tgt::asm_int(s, i, out, true, false, true, false, true);
 }
 
-// ---- Floats ----
-
-/// The bits of the float at `*i` (`f64`, else `f32`): decimal, `0x` hexadecimal with a binary `p`
-/// exponent, `infinity`, `inf`, `nan` and `nan:0x<payload>`, each signed; rounded to nearest, ties to
-/// even.
+/// Parse a decimal, `0x` hex-float, `inf`/`infinity`, or `nan[:0x<payload>]` literal at `s[*i..]` into IEEE-754 bits (`f64` or `f32`) using round-to-nearest-even.
 pub(package) fn float_bits(s: str, i: &mut usize, f64: bool, out: &mut u64) bool {
     let mut j = *i;
     ws(s, &mut j);
@@ -84,7 +76,6 @@ pub(package) fn float_bits(s: str, i: &mut usize, f64: bool, out: &mut u64) bool
         return true;
     }
     if !(j + 1 < s.len() && s.byte_at(j) == b'0' && lower(s.byte_at(j + 1)) == b'x') {
-        // Decimal: up to the end of the number.
         let mut e = j;
         while e < s.len() && (s.byte_at(e) >= b'0' && s.byte_at(e) <= b'9' || s.byte_at(e) == b'.' || lower(
             s.byte_at(e),
@@ -114,8 +105,6 @@ pub(package) fn float_bits(s: str, i: &mut usize, f64: bool, out: &mut u64) bool
         *i = e;
         return true;
     }
-    // Hexadecimal: the digits into a 64-bit mantissa (a dropped nonzero digit sets the sticky bit),
-    // then a binary exponent.
     j += 2;
     let mut m: u64 = 0;
     let mut e2: i64 = 0;
@@ -166,26 +155,20 @@ pub(package) fn float_bits(s: str, i: &mut usize, f64: bool, out: &mut u64) bool
     return true;
 }
 
-// The magnitude bits of m * 2^e2 (`sticky`: a nonzero tail below m) in the format of `mb` mantissa
-// and `eb` exponent bits, rounded to nearest, ties to even.
 const fn round_bits(m0: u64, e0: i64, sticky0: bool, mb: u32, eb: u32) u64 {
     if m0 == 0 {
         return 0;
     }
     let bias: i64 = (1i64 << eb - 1) - 1;
-    // Normalize: the leading 1 at bit 63.
     let lz = m0.leading_zeros();
     let m = m0 << lz as u64;
-    // The value is m * 2^(e0 - lz), with m in [2^63, 2^64): its exponent is e0 - lz + 63.
     let mut exp = e0 - lz as i64 + 63;
-    // Keep mb + 1 bits; a subnormal keeps fewer.
     let mut keep: i64 = mb as i64 + 1;
     if exp < 1 - bias {
         keep -= 1 - bias - exp;
         exp = 1 - bias;
     }
     if keep <= 0 {
-        // Below half the smallest subnormal rounds to 0; exactly half to 0 (even); above to it.
         let half = keep == 0 && (m > 1u64 << 63 || sticky0);
         return ast::pick(half, 1u64, 0u64);
     }
@@ -201,7 +184,6 @@ const fn round_bits(m0: u64, e0: i64, sticky0: bool, mb: u32, eb: u32) u64 {
         }
     }
     if q >> mb == 0 {
-        // A subnormal: the exponent field 0.
         return q;
     }
     let field = exp + bias;
@@ -211,8 +193,7 @@ const fn round_bits(m0: u64, e0: i64, sticky0: bool, mb: u32, eb: u32) u64 {
     return field as u64 << mb | q & (1u64 << mb) - 1;
 }
 
-/// The text of float bits `v` (`f64`, else `f32`): `infinity`, `nan`, `nan:0x<payload>`, or exact
-/// hexadecimal `0x1.<digits>p<exp>` (a subnormal normalized), each signed.
+/// Format IEEE-754 float bits `v` (`f64` or `f32`) into `o` as `infinity`, `nan[:0x<payload>]`, or exact normalized hexadecimal `0x1.<digits>p<exp>`.
 pub(package) fn float_text(o: &mut String, v: u64, f64: bool) {
     let mb: u32 = ast::pick(f64, 52, 23);
     let eb: u32 = ast::pick(f64, 11, 8);
@@ -239,7 +220,6 @@ pub(package) fn float_text(o: &mut String, v: u64, f64: bool) {
     }
     let mut e = ef - bias;
     if ef == 0 {
-        // Subnormal: shift the leading 1 up to the implicit bit.
         e = 1 - bias;
         while m >> mb == 0 {
             m <<= 1;
@@ -249,7 +229,6 @@ pub(package) fn float_text(o: &mut String, v: u64, f64: bool) {
     }
     o.push_str("0x1");
     if m != 0 {
-        // The fraction as hex digits: mb bits padded to a whole digit, the trailing zeros dropped.
         let digits = (mb + 3) / 4;
         let mut f = m << digits * 4 - mb;
         let mut n = digits;
@@ -274,9 +253,6 @@ pub(package) fn float_text(o: &mut String, v: u64, f64: bool) {
     o.format_into("p{}", e);
 }
 
-// ---- Instructions ----
-
-// The value type `w` names, 0 for none.
 pub(package) const fn val_type(w: str) u8 {
     return switch w {
         "i32" => w::I32,
@@ -289,7 +265,6 @@ pub(package) const fn val_type(w: str) u8 {
     };
 }
 
-/// The name of value type `t`.
 pub(package) const fn type_name(t: u8) str<'static> {
     return switch t {
         w::I32 => "i32",
@@ -301,8 +276,7 @@ pub(package) const fn type_name(t: u8) str<'static> {
     };
 }
 
-/// A signature at `*i`: `(t, ...) -> (t, ...)`, its normalized text into `out` and its encoding (the
-/// parameters' count and types, then the results') into `enc`.
+/// Parse a wasm function signature `(t, ...) -> (t, ...)` at `s[*i..]`, writing normalized text to `out` and binary encoding to `enc`.
 pub(package) fn signature(s: str, i: &mut usize, out: &mut String, enc: &mut Vector<u8>) bool {
     out.clear();
     enc.truncate(0);
@@ -346,7 +320,6 @@ pub(package) fn signature(s: str, i: &mut usize, out: &mut String, enc: &mut Vec
     return true;
 }
 
-// A symbol and an optional `+`/`-` addend at `*i`.
 fn sym_ref(s: str, i: &mut usize, name: &mut String, addend: &mut i64) bool {
     let mut j = *i;
     let w0 = word(s, &mut j);
@@ -376,8 +349,7 @@ fn sym_ref(s: str, i: &mut usize, name: &mut String, addend: &mut i64) bool {
     return true;
 }
 
-/// Assemble instruction `text` onto `out`; the symbols it names into `fx` (their fields 0). False with
-/// `err` set when no row takes it.
+/// Assemble single instruction `text` into `out`, appending symbol fixups to `fx`; return false with `err` set when no `wasmtab` row matches.
 pub(package) fn assemble(text: str, out: &mut Vector<u8>, fx: &mut Vector<Fix>, err: &mut String) bool {
     let mut i: usize = 0;
     let mn = word(text, &mut i);
@@ -394,7 +366,7 @@ pub(package) fn assemble(text: str, out: &mut Vector<u8>, fx: &mut Vector<Fix>, 
     let mut n = t::Ins::new(ri as u32);
     let mut sym = String::new();
     let mut add: i64 = 0;
-    let mut k1: u8 = 0xFF; // the relocation of field `a` (or a memarg's offset), when a symbol
+    let mut k1: u8 = 0xFF;
     let mut ok = true;
     switch r.imm {
         t::K::NONE => {},
@@ -419,7 +391,6 @@ pub(package) fn assemble(text: str, out: &mut Vector<u8>, fx: &mut Vector<Fix>, 
             }
         },
         t::K::CALLI => {
-            // [table,] signature: the type and the table by relocation.
             let mut j = i;
             let mut tab = String::from_str("__indirect_function_table");
             let mut ta: i64 = 0;
@@ -473,7 +444,7 @@ pub(package) fn assemble(text: str, out: &mut Vector<u8>, fx: &mut Vector<Fix>, 
                 k1 = w::R_MEMORY_ADDR_SLEB;
                 n.wide |= 1;
             } else if r.imm == t::K::I32 && n.a > 0x7FFFFFFF && n.a <= 0xFFFFFFFF {
-                n.a -= 0x100000000; // an unsigned spelling of a 32-bit constant
+                n.a -= 0x100000000;
             }
         },
         t::K::F32 | t::K::F64 => {
@@ -532,8 +503,6 @@ pub(package) fn assemble(text: str, out: &mut Vector<u8>, fx: &mut Vector<Fix>, 
     return true;
 }
 
-// The 16 bytes of `v128.const` (16, 8, 4 or 2 integer lanes, or 4 or 2 float lanes) or of a shuffle (16
-// lane indices) at `*i`.
 fn v128_lanes(s: str, i: &mut usize, shuf: bool, lo: &mut u64, hi: &mut u64) bool {
     let mut vals = Vector::<u64>::new();
     let mut flt = false;
@@ -544,7 +513,6 @@ fn v128_lanes(s: str, i: &mut usize, shuf: bool, lo: &mut u64, hi: &mut u64) boo
         if int(s, &mut k, &mut v) {
             vals.push(v as u64);
         } else {
-            // A float lane: its kind is fixed by the lane count, so the text is kept for later.
             flt = true;
             let mut bits: u64 = 0;
             if !float_bits(s, &mut k, true, &mut bits) {
@@ -565,7 +533,6 @@ fn v128_lanes(s: str, i: &mut usize, shuf: bool, lo: &mut u64, hi: &mut u64) boo
         return false;
     }
     if flt && n == 4 {
-        // Float lanes of four: re-read as f32.
         vals.truncate(0);
         let mut k = *i;
         loop {
@@ -599,7 +566,7 @@ fn v128_lanes(s: str, i: &mut usize, shuf: bool, lo: &mut u64, hi: &mut u64) boo
     return true;
 }
 
-/// Disassemble the instruction at `b[at..end]` onto `out`: its length, 0 when the table decodes none.
+/// Disassemble one instruction at `b[at..end]` into `out`, returning byte length or `0` on decode failure.
 pub(package) fn disassemble(b: []u8, at: usize, end: usize, out: &mut String) u32 {
     let mut n = t::Ins::new(0);
     let len = t::decode(b, at, end, &mut n);
@@ -609,7 +576,6 @@ pub(package) fn disassemble(b: []u8, at: usize, end: usize, out: &mut String) u3
     return len;
 }
 
-/// Print instruction `n`.
 pub(package) fn print_ins(n: &t::Ins, o: &mut String) {
     let rows: []t::Row = t::ROWS;
     let r = rows[n.row as usize];

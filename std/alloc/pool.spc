@@ -1,38 +1,7 @@
-// Pool<A = Global>: a size-class allocator, after C++ `std::pmr::unsynchronized_pool_resource`
-// ([mem.res.pool]). Containers take its `PoolAlloc` handle: `Map::new_in(pool.allocator())`.
-//
-// A request of `size` bytes and alignment `align` goes to the class of the smallest power of two that is
-// at least 16, `size` and `align`: 9 classes, 16 to 4096 bytes (`POOL_BLOCK_SIZE_MAX`). 4096 is one page:
-// above it the power-of-two rounding wastes up to half of a multi-page block, each pooled class keeps a
-// chunk of idle memory, and the C heap already serves page-sized blocks well. Larger requests go straight
-// to the upstream allocator `A` and back to it in `dealloc`, which finds the class from the size and
-// alignment it is told.
-//
-// Each class keeps an intrusive free list: a freed block holds the address of the next one in its first
-// word. A class carves blocks from chunks it requests upstream, aligned to the block size: the first
-// chunk holds 1 KiB (at least one block), each next one twice as many blocks, up to 64 KiB (at least one
-// block). So N blocks take O(log N) upstream calls (then one per 64 KiB), and a class holds at most 64 KiB
-// of uncarved memory. Blocks are carved on
-// demand, so an unused part of a chunk is never touched. The pool owns its chunks as values in a `Vector`
-// from `A` (one record of four words per chunk).
-//
-// - `alloc` and `dealloc`: O(1) for pooled sizes: a free-list pop or push, or a bump in the newest chunk;
-//   amortized O(1) with the chunk requests. Above the largest class: the upstream's cost.
-// - `realloc`: in place when the old and new sizes share a class; between two unpooled sizes, the
-//   upstream `realloc`; otherwise a new block, a copy and a `dealloc`.
-// - Alignment: a pooled block is aligned to its block size, so every alignment up to 4096 is pooled.
-// - Overhead: no per-block header; the rounding up to the block size (less than half of the block above
-//   16 bytes), and one record per chunk.
-// - `release`: O(chunks). Returns every chunk, and the list of them, upstream; every pooled block becomes
-//   invalid. Unpooled blocks are not tracked: their owners return them through `dealloc`.
-// - Zero-size requests return a non-null pointer aligned to the request, with no memory behind it.
-//
-// Lifetimes: a `PoolAlloc<'a>` borrows its pool, so a container that holds one cannot outlive the pool,
-// and `release` and a move of the pool wait until no handle is live. Thread safety: a `Pool` is `Send`
-// when `A` is, never `Sync`; a handle is neither (`std::parallel::pool::SyncPool` is the shared form).
-// Exhaustion: the upstream allocator decides (`Global` aborts, `NoAlloc` panics); the pool never returns
-// null.
-
+// Single-threaded size-class pool allocator over chunks from upstream allocator `A`.
+// Requests up to `POOL_BLOCK_SIZE_MAX` (4096 bytes) route to 9 power-of-two intrusive free-list
+// classes (16..4096 bytes) with O(1) amortized `alloc`/`dealloc`; larger requests pass directly to
+// `A`. `Pool` is `Send` when `A` is `Send` and never `Sync`; [`PoolAlloc`] handles borrow the pool.
 import std::alloc::block as blk;
 import std::alloc::size_class as cls;
 import std::mem::ptr;
@@ -41,14 +10,14 @@ extern "C" {
     fn memcpy(dst: *mut void, src: *const void, n: usize) *mut void;
 }
 
-/// The smallest block size of a pool: every pooled block holds at least a free-list link.
+/// Smallest pooled block size in bytes (fits an intrusive free-list pointer).
 pub const POOL_BLOCK_SIZE_MIN: usize = cls::BLOCK_SIZE_MIN;
-/// The largest block size of a pool; a larger size or alignment is served by the upstream allocator.
+/// Largest pooled block size in bytes; larger sizes or alignments pass through to upstream `A`.
 pub const POOL_BLOCK_SIZE_MAX: usize = 4096;
 const CLASS_COUNT: usize = cls::CLASS_COUNT;
-const CLASS_SHIFT_MIN: usize = 4; // log2(POOL_BLOCK_SIZE_MIN)
-const CHUNK_BYTES_MIN: usize = 1024; // data bytes of a class's first chunk, at least one block
-const CHUNK_BYTES_MAX: usize = 65536; // data bytes past which a class's chunks stop growing
+const CLASS_SHIFT_MIN: usize = 4;
+const CHUNK_BYTES_MIN: usize = 1024;
+const CHUNK_BYTES_MAX: usize = 65536;
 const USIZE_BITS: usize = 8 * sizeof(usize);
 
 static_assert(POOL_BLOCK_SIZE_MIN << CLASS_COUNT - 1 == POOL_BLOCK_SIZE_MAX, "one class per power of two");
@@ -64,27 +33,42 @@ struct PoolState<A: Allocator> {
     c6: cls::PoolClass<6>,
     c7: cls::PoolClass<7>,
     c8: cls::PoolClass<8>,
-    chunks: Vector<blk::RawBlock<A>, A>, // every class's chunks
-    reserved: usize, // bytes of the chunks held
-    unpooled: usize, // bytes of the live unpooled blocks
+    chunks: Vector<blk::RawBlock<A>, A>,
+    reserved: usize,
+    unpooled: usize,
     upstream: A,
 }
 
-/// A size-class allocator over chunks from `A`, with O(1) pooled `alloc` and `dealloc`. Owns its chunks
-/// and returns them upstream when freed. Containers allocate through `allocator()`.
+/// Unsynchronized size-class allocator backed by upstream `A`.
+///
+/// Containers allocate through handles returned by [`Pool::allocator`]. Chunks for pooled classes
+/// (16 to 4096 bytes) grow geometrically from 1 KiB to 64 KiB and are returned to `A` on drop or
+/// [`Pool::release`].
+///
+/// ```superc
+/// # import std::alloc::pool;
+/// # fn main() i32 {
+/// let p = pool::Pool::<Global>::new();
+/// let mut v = Vector::<u64, pool::PoolAlloc<Global>>::new_in(p.allocator());
+/// v.push(1);
+/// v.push(2);
+/// assert(v.len() == 2);
+/// assert(p.bytes_reserved() >= 1024);
+/// # return 0;
+/// # }
+/// ```
 pub struct Pool<A: Allocator = Global> {
     state: UnsafeCell<PoolState<A>>,
 }
 
-/// The `Allocator` handle of a `Pool`: one pointer, `Copy`, valid while the pool is borrowed for `'a`.
+/// Borrowed `Allocator` handle for a [`Pool`].
+///
+/// Ownership: borrows the pool for `'a`; the pool cannot be released, moved, or freed while live.
 @derive(Copy)
 pub struct PoolAlloc<'a, A: Allocator = Global> {
     state: *mut PoolState<A>,
 }
 
-// The class of a request: log2 of the smallest power of two that is at least 16, `size` and `align`, minus
-// 4. `CLASS_COUNT` or more means unpooled. `align` is a power of two, so the larger of the two rounds up to
-// the same power.
 @always_inline
 const fn class_index(size: usize, align: usize) usize
     requires size != 0 || align != 0
@@ -96,13 +80,11 @@ const fn class_index(size: usize, align: usize) usize
         align
     };
     let x = n - 1 | POOL_BLOCK_SIZE_MIN - 1;
-    // Bits 0 to 3 of `x` are set: its highest set bit is at least bit 3.
     assert x >> 3 != 0 by {};
     return USIZE_BITS - x.leading_zeros() - CLASS_SHIFT_MIN;
 }
 
-/// Whether `ptr` is a block that a pool over `A` gave for `size` and `align`: a pooled block is aligned
-/// to its class's block size, a larger one is `A`'s, and a zero-size one is an aligned address.
+/// Specification predicate characterizing blocks owned by a [`Pool`] over `A` for `(size, align)`.
 pub spec fn pool_owns<A: Allocator>(ptr: *mut void, size: usize, align: usize) bool {
     return if size == 0 {
         ptr != null && align != 0 && (ptr as usize & align - 1) == 0
@@ -113,15 +95,12 @@ pub spec fn pool_owns<A: Allocator>(ptr: *mut void, size: usize, align: usize) b
     };
 }
 
-// The block size of class `i`: a power of two, from 16 bytes to 4 KiB.
 lemma class_size(i: usize)
     requires i < CLASS_COUNT
     ensures POOL_BLOCK_SIZE_MIN << i >= POOL_BLOCK_SIZE_MIN && POOL_BLOCK_SIZE_MIN << i <= POOL_BLOCK_SIZE_MAX
     ensures (POOL_BLOCK_SIZE_MIN << i & (POOL_BLOCK_SIZE_MIN << i) - 1) == 0
 {}
 
-// The bytes of chunk `k` (0 the oldest) of class `i`: 1 KiB of blocks (at least one block), doubled per
-// chunk up to 64 KiB (at least one block).
 const fn chunk_bytes(i: usize, k: usize) usize
     requires i < CLASS_COUNT
     ensures |r| r >= POOL_BLOCK_SIZE_MIN << i && r <= 2 * CHUNK_BYTES_MAX
@@ -171,8 +150,6 @@ extend<A: Allocator> PoolState<A> {
         return self.upstream.alloc(size, align);
     }
 
-    // Class `i` has no free or uncarved block: request its next chunk, keep it, and hand out its first
-    // block.
     @noinline
     unsafe fn refill(self: &mut Self, i: usize) *mut void
         requires i < CLASS_COUNT
@@ -194,7 +171,6 @@ extend<A: Allocator> PoolState<A> {
         return base;
     }
 
-    // Class `i`'s next block, null when it has neither a free nor an uncarved one.
     @always_inline
     unsafe const fn take_class(self: &mut Self, i: usize) *mut u8
         requires i < CLASS_COUNT
@@ -213,7 +189,6 @@ extend<A: Allocator> PoolState<A> {
         };
     }
 
-    // Put block `p` of class `i` first on its free list.
     @always_inline
     unsafe const fn give_class(self: &mut Self, i: usize, p: *mut u8)
         requires i < CLASS_COUNT && p != null && (p as usize & (POOL_BLOCK_SIZE_MIN << i) - 1) == 0
@@ -231,7 +206,6 @@ extend<A: Allocator> PoolState<A> {
         }
     }
 
-    // The chunks class `i` requested.
     const fn class_chunks(self: &Self, i: usize) usize
         requires i < CLASS_COUNT
         panics if false
@@ -249,7 +223,6 @@ extend<A: Allocator> PoolState<A> {
         };
     }
 
-    // Class `i`, with `count` chunks, carves its next blocks from `cur` to `end`.
     const fn carve_class(self: &mut Self, i: usize, count: usize, cur: *mut u8, end: *mut u8)
         requires i < CLASS_COUNT && cur as usize <= end as usize && (cur == end || cur != null && (cur as usize & (POOL_BLOCK_SIZE_MIN << i) - 1) == 0)
     {
@@ -291,7 +264,6 @@ extend<A: Allocator> PoolState<A> {
         self.upstream.dealloc(ptr, size, align);
     }
 
-    // Both sizes are above the largest class: the upstream allocator resizes the block.
     @noinline
     unsafe fn realloc_unpooled(self: &mut Self, ptr: *mut void, old_size: usize, new_size: usize, align: usize) *mut void
         requires new_size != 0 && new_size as int <= isize::MAX as int && align != 0 && (align & align - 1) == 0
@@ -329,13 +301,10 @@ extend<A: Allocator> PoolState<A> {
             memcpy(p, ptr, n);
         }
         self.dealloc(ptr, old_size, align);
-        // A step: `p` keeps `alloc`'s facts past the `dealloc`; stated here, the result's clause needs no
-        // search over the cases of `dealloc`'s contract.
         assert pool_owns::<A>(p, new_size, align) by {};
         return p;
     }
 
-    // Return every chunk upstream: every pooled block becomes invalid.
     const fn release(self: &mut Self)
         panics if true
     {
@@ -354,7 +323,7 @@ extend<A: Allocator> PoolState<A> {
 }
 
 extend<A: Allocator> Pool<A> {
-    /// An empty pool whose chunks come from `upstream`; it requests nothing before the first `alloc`.
+    /// Create an empty pool backed by `upstream` without allocating until the first request.
     pub const fn new_in(upstream: A) Pool<A>
         panics if false
     {
@@ -376,29 +345,30 @@ extend<A: Allocator> Pool<A> {
         return Pool::<A> { state: UnsafeCell::<PoolState<A>>::new(st) };
     }
 
-    /// The allocator handle for containers. Every copy borrows the pool: it cannot be released, moved or
-    /// freed while a handle is live.
+    /// Return a `Copy` [`PoolAlloc`] handle bound to this pool borrow.
     pub const fn allocator(self: &Pool<A>) PoolAlloc<A>
         panics if false
     {
         return PoolAlloc::<A> { state: self.state.get() };
     }
 
-    /// Return every chunk upstream: every pooled block becomes invalid. O(chunks).
+    /// Return every pooled chunk to the upstream allocator, invalidating all pooled blocks.
+    ///
+    /// Complexity: O(chunks). Unpooled blocks are not tracked and remain owned by their callers.
     pub const fn release(self: &mut Pool<A>)
         panics if true
     {
         unsafe (*self.state.get()).release();
     }
 
-    /// Bytes of the chunks the pool holds for its size classes.
+    /// Return total bytes held in chunks across all pooled size classes.
     pub const fn bytes_reserved(self: &Pool<A>) usize
         panics if false
     {
         return self.state.get_ref().reserved;
     }
 
-    /// Bytes of the live blocks above `POOL_BLOCK_SIZE_MAX`, which the upstream allocator serves.
+    /// Return total bytes of live allocations above [`POOL_BLOCK_SIZE_MAX`] forwarded upstream.
     pub const fn bytes_unpooled(self: &Pool<A>) usize
         panics if false
     {
@@ -407,7 +377,7 @@ extend<A: Allocator> Pool<A> {
 }
 
 extend<A: Allocator + Default> Pool<A> {
-    /// An empty pool over a default-constructed upstream allocator.
+    /// Create an empty pool over a default-constructed upstream allocator.
     pub fn new() Pool<A>
         panics if false
     {
@@ -415,8 +385,8 @@ extend<A: Allocator + Default> Pool<A> {
     }
 }
 
-// The handle reaches the state through a raw pointer while other handles exist: no method keeps a
-// reference to the state past its return, and the borrow of the pool keeps the state alive.
+// Safety: handles are neither Send nor Sync and borrow the pool, so only one thread accesses
+// `PoolState` and no reference outlives a single `Allocator` call.
 extend<'a, A: Allocator> PoolAlloc<'a, A> as Allocator {
     pub spec fn owns(ptr: *mut void, size: usize, align: usize) bool {
         return pool_owns::<A>(ptr, size, align);
@@ -444,5 +414,5 @@ extend<A: Allocator + Default> Pool<A> as Default {
     }
 }
 
-// The pool owns its chunks, and a handle cannot outlive the borrow that pins it to one thread.
+// Safety: `Pool` owns its chunks and cannot move while any `PoolAlloc` borrow is live.
 unsafe extend<A: Allocator + Send> Pool<A> as Send {}

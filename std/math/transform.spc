@@ -1,9 +1,7 @@
-// Model and view transforms: translate, rotate, scale, shear and look_at on 4x4 matrices (with the
-// `_slow` forms), 2D transforms on 3x3 matrices, decompose and recompose, matrix interpolation and
-// vector rotation. `rotate` also takes a quaternion (quat.spc) and a vec3 or vec4, `translate` and
-// `scale` a 3x3 matrix with a vec2. One name per argument count: the matrices of a vector alone are
-// `translate_matrix`, `rotate_matrix` and `scale_matrix`; the rotation of a 3x3 matrix or a vec2 by an
-// angle alone is `rotate_2d`.
+// Model, view, and 2D/3D affine transformations: translate, rotate, scale, shear, look-at,
+// matrix decomposition/recomposition, and interpolation.
+// Overloaded entry points (`rotate`, `translate`, `scale`, `rotate_2d`, `rotate_x`/`y`/`z`)
+// dispatch through interfaces; standalone builders are named `*_matrix` (`translate_matrix`, etc.).
 import std::math::scalar as *;
 import std::math::vec as *;
 import std::math::mat as *;
@@ -11,43 +9,46 @@ import std::math::geometric as *;
 import std::math::compare as *;
 import std::math::quat as *;
 
-/// A value `rotate(x, angle, axis)` takes: a 4x4 matrix, a quaternion, or a `Vec<T, 3>` or `Vec<T, 4>`.
+/// Dispatch interface for [`rotate`] (implemented by `Mat<T, 4, 4>`, `Quat`, `Vec<T, 3>`, `Vec<T, 4>`).
 pub interface Rotate<T: Float>: Copy {
+    /// Rotates `self` by `angle` radians around `axis`.
     fn rotate(self: Self, angle: T, axis: Vec<T, 3>) Self;
 }
 
-/// A value `rotate_2d(x, angle)` takes: a 3x3 matrix or a `Vec<T, 2>`.
+/// Dispatch interface for [`rotate_2d`] (implemented by `Mat<T, 3, 3>` and `Vec<T, 2>`).
 pub interface Rotate2d<T: Float>: Copy {
+    /// Rotates `self` by `angle` radians in 2D.
     fn rotate_2d(self: Self, angle: T) Self;
 }
 
-/// A vector `rotate_x`, `rotate_y` and `rotate_z` take: a `Vec<T, 3>` or a `Vec<T, 4>`.
+/// Dispatch interface for [`rotate_x`], [`rotate_y`], and [`rotate_z`] (`Vec<T, 3>` and `Vec<T, 4>`).
 pub interface RotateAxis<T: Float>: Copy {
+    /// Rotates `self` around the x axis by `angle` radians.
     fn rotate_x(self: Self, angle: T) Self;
+    /// Rotates `self` around the y axis by `angle` radians.
     fn rotate_y(self: Self, angle: T) Self;
+    /// Rotates `self` around the z axis by `angle` radians.
     fn rotate_z(self: Self, angle: T) Self;
 }
 
-/// A matrix `translate(m, v)` takes with its vector `V`: a 4x4 matrix with a `Vec<T, 3>`, or a 3x3
-/// matrix with a `Vec<T, 2>`.
+/// Dispatch interface for [`translate`] (`Mat<T, 4, 4>` with `Vec<T, 3>`, `Mat<T, 3, 3>` with `Vec<T, 2>`).
 pub interface Translate<V>: Copy {
+    /// Post-multiplies `self` by a translation of `v`.
     fn translate(self: Self, v: V) Self;
 }
 
-/// A matrix `scale(m, v)` takes with its vector `V`: a 4x4 matrix with a `Vec<T, 3>`, or a 3x3 matrix
-/// with a `Vec<T, 2>`.
+/// Dispatch interface for [`scale`] (`Mat<T, 4, 4>` with `Vec<T, 3>`, `Mat<T, 3, 3>` with `Vec<T, 2>`).
 pub interface Scale<V>: Copy {
+    /// Post-multiplies `self` by a non-uniform scale of `v`.
     fn scale(self: Self, v: V) Self;
 }
 
-/// `x` rotated by `angle` radians around `axis`. For a vector, the rotation matrix
-/// `rotate_matrix(angle, axis)` times `x` (its upper-left 3x3 block for a vec3).
+/// Rotates `x` by `angle` radians around `axis` (`axis` is normalized).
 pub fn rotate<T: Float, G: Rotate<T>>(x: G, angle: T, axis: Vec<T, 3>) G {
     return x.rotate(angle, axis);
 }
 
-/// `m * R` with R the rotation by `angle` radians around `normalize(v)`, built
-/// element by element. Rounds differently from `rotate`.
+/// Computes `m * R` where `R` is built explicitly element by element for rotation by `angle` around `normalize(v)`.
 pub fn rotate_slow<T: Float>(m: Mat<T, 4, 4>, angle: T, v: Vec<T, 3>) Mat<T, 4, 4> {
     let c = angle.cos();
     let s = angle.sin();
@@ -75,19 +76,17 @@ pub fn rotate_slow<T: Float>(m: Mat<T, 4, 4>, angle: T, v: Vec<T, 3>) Mat<T, 4, 
     return m * r;
 }
 
-/// For a 4x4 `m`, `m` with column 3 set to `m[0] * v.x + m[1] * v.y + m[2] * v.z + m[3]`; for a 3x3
-/// `m`, column 2 set to `m[0] * v.x + m[1] * v.y + m[2]`.
+/// Post-multiplies `m` by a translation of `v` (updating the last column directly).
 pub fn translate<V, G: Translate<V>>(m: G, v: V) G {
     return m.translate(v);
 }
 
-/// The columns of `m` but the last times the components of `v`; the last column
-/// unchanged (column 3 of a 4x4 `m`, column 2 of a 3x3 one).
+/// Post-multiplies `m` by a scale of `v` (scaling all columns except the last).
 pub fn scale<V, G: Scale<V>>(m: G, v: V) G {
     return m.scale(v);
 }
 
-/// `m` times the diagonal matrix (v.x, v.y, v.z, 1).
+/// Post-multiplies 4x4 matrix `m` by the diagonal scale matrix `(v.x, v.y, v.z, 1)`.
 pub fn scale_slow<T: Scalar>(m: Mat<T, 4, 4>, v: Vec<T, 3>) Mat<T, 4, 4> {
     let mut r = Mat::<T, 4, 4>::identity();
     r.c[0].e[0] = v.e[0];
@@ -96,7 +95,6 @@ pub fn scale_slow<T: Scalar>(m: Mat<T, 4, 4>, v: Vec<T, 3>) Mat<T, 4, 4> {
     return m * r;
 }
 
-// The shear matrix of `shear` and `shear_slow` about the point `p`.
 fn shear_matrix<T: Scalar>(p: Vec<T, 3>, l_x: Vec<T, 2>, l_y: Vec<T, 2>, l_z: Vec<T, 2>) Mat<T, 4, 4> {
     let (xy, xz) = (l_x.e[0], l_x.e[1]);
     let (yx, yz) = (l_y.e[0], l_y.e[1]);
@@ -123,8 +121,7 @@ fn shear_matrix<T: Scalar>(p: Vec<T, 3>, l_x: Vec<T, 2>, l_y: Vec<T, 2>, l_z: Ve
     );
 }
 
-/// `m` times the shear matrix about the point `p` with the ratios `l_x` (xy, xz), `l_y`
-/// (yx, yz) and `l_z` (zx, zy); each column sums all four products, zero factors included.
+/// Post-multiplies `m` by a 3D shear about `p` with ratios `l_x` (`xy, xz`), `l_y` (`yx, yz`), `l_z` (`zx, zy`).
 pub fn shear<T: Scalar>(m: Mat<T, 4, 4>, p: Vec<T, 3>, l_x: Vec<T, 2>, l_y: Vec<T, 2>, l_z: Vec<T, 2>) Mat<T, 4, 4> {
     let s = shear_matrix(p, l_x, l_y, l_z);
     let mut r = m;
@@ -134,13 +131,14 @@ pub fn shear<T: Scalar>(m: Mat<T, 4, 4>, p: Vec<T, 3>, l_x: Vec<T, 2>, l_y: Vec<
     return r;
 }
 
-/// `m * S` with S the shear matrix of `shear`.
+/// Computes `m * S` using full 4x4 multiplication with the shear matrix of [`shear`].
 pub fn shear_slow<T: Scalar>(m: Mat<T, 4, 4>, p: Vec<T, 3>, l_x: Vec<T, 2>, l_y: Vec<T, 2>, l_z: Vec<T, 2>) Mat<T, 4, 4> {
     return m * shear_matrix(p, l_x, l_y, l_z);
 }
 
-/// The right-handed view matrix of a camera at `eye` looking at `center`, `up`
-/// giving the vertical. `eye == center` or `up` parallel to the view direction gives NaNs.
+/// Builds a right-handed view matrix for a camera at `eye` looking at `center` with `up` vertical.
+///
+/// Note: `eye == center` or `up` parallel to `center - eye` produces NaNs.
 pub fn look_at_rh<T: Float>(eye: Vec<T, 3>, center: Vec<T, 3>, up: Vec<T, 3>) Mat<T, 4, 4> {
     let f = normalize(center - eye);
     let s = normalize(cross(f, up));
@@ -161,7 +159,7 @@ pub fn look_at_rh<T: Float>(eye: Vec<T, 3>, center: Vec<T, 3>, up: Vec<T, 3>) Ma
     return r;
 }
 
-/// The left-handed view matrix of a camera at `eye` looking at `center`.
+/// Builds a left-handed view matrix for a camera at `eye` looking at `center` with `up` vertical.
 pub fn look_at_lh<T: Float>(eye: Vec<T, 3>, center: Vec<T, 3>, up: Vec<T, 3>) Mat<T, 4, 4> {
     let f = normalize(center - eye);
     let s = normalize(cross(up, f));
@@ -182,65 +180,63 @@ pub fn look_at_lh<T: Float>(eye: Vec<T, 3>, center: Vec<T, 3>, up: Vec<T, 3>) Ma
     return r;
 }
 
-/// Same as `look_at_rh`.
+/// Builds a right-handed view matrix (alias for [`look_at_rh`]).
 pub fn look_at<T: Float>(eye: Vec<T, 3>, center: Vec<T, 3>, up: Vec<T, 3>) Mat<T, 4, 4> {
     return look_at_rh(eye, center, up);
 }
 
-/// `translate(identity, v)`, the identity products and sums included.
+/// Builds a 4x4 translation matrix for offset `v`.
 pub fn translate_matrix<T: Scalar>(v: Vec<T, 3>) Mat<T, 4, 4> {
     return translate(Mat::<T, 4, 4>::identity(), v);
 }
 
-/// `rotate(identity, angle, v)`, the rotation by `angle` radians around `normalize(v)` with the
-/// identity products and sums included.
+/// Builds a 4x4 rotation matrix of `angle` radians around `normalize(v)`.
 pub fn rotate_matrix<T: Float>(angle: T, v: Vec<T, 3>) Mat<T, 4, 4> {
     return rotate(Mat::<T, 4, 4>::identity(), angle, v);
 }
 
-/// `scale(identity, v)`.
+/// Builds a 4x4 scale matrix for factors `v`.
 pub fn scale_matrix<T: Scalar>(v: Vec<T, 3>) Mat<T, 4, 4> {
     return scale(Mat::<T, 4, 4>::identity(), v);
 }
 
-/// A 3x3 `m` times the 2D rotation by `angle` radians (column 0 is `m[0] cos + m[1] sin`, column 1
-/// `m[0] (-sin) + m[1] cos`), or a vec2 rotated by `angle` radians.
+/// Rotates a 3x3 homogeneous matrix or 2D vector by `angle` radians counter-clockwise.
 pub fn rotate_2d<T: Float, G: Rotate2d<T>>(x: G, angle: T) G {
     return x.rotate_2d(angle);
 }
 
-/// `m` times the identity with element [0][1] set to `y`.
+/// Post-multiplies 3x3 matrix `m` by a 2D shear along x with factor `y`.
 pub fn shear_x<T: Scalar>(m: Mat<T, 3, 3>, y: T) Mat<T, 3, 3> {
     let mut r = Mat::<T, 3, 3>::identity();
     r.c[0].e[1] = y;
     return m * r;
 }
 
-/// `m` times the identity with element [1][0] set to `x`.
+/// Post-multiplies 3x3 matrix `m` by a 2D shear along y with factor `x`.
 pub fn shear_y<T: Scalar>(m: Mat<T, 3, 3>, x: T) Mat<T, 3, 3> {
     let mut r = Mat::<T, 3, 3>::identity();
     r.c[1].e[0] = x;
     return m * r;
 }
 
-/// `v` rotated by `angle` radians around the x axis; a vec4's w is kept.
+/// Rotates `v` by `angle` radians around the x axis (`Vec<T, 4>` preserves `w`).
 pub fn rotate_x<T: Float, G: RotateAxis<T>>(v: G, angle: T) G {
     return v.rotate_x(angle);
 }
 
-/// `v` rotated by `angle` radians around the y axis; a vec4's w is kept.
+/// Rotates `v` by `angle` radians around the y axis (`Vec<T, 4>` preserves `w`).
 pub fn rotate_y<T: Float, G: RotateAxis<T>>(v: G, angle: T) G {
     return v.rotate_y(angle);
 }
 
-/// `v` rotated by `angle` radians around the z axis; a vec4's w is kept.
+/// Rotates `v` by `angle` radians around the z axis (`Vec<T, 4>` preserves `w`).
 pub fn rotate_z<T: Float, G: RotateAxis<T>>(v: G, angle: T) G {
     return v.rotate_z(angle);
 }
 
-/// `rotate_matrix(acos(dot(normal, up)), cross(up, normal))`, the rotation that turns the unit vector
-/// `up` onto the unit vector `normal`; the identity when every component of `normal` is within epsilon
-/// of `up`'s. Opposite vectors give NaNs.
+/// Builds the 4x4 rotation turning unit vector `up` onto unit vector `normal`.
+///
+/// Note: returns identity when `normal` is within `epsilon` of `up`; opposite vectors produce NaNs.
 pub fn orientation<T: Float>(normal: Vec<T, 3>, up: Vec<T, 3>) Mat<T, 4, 4> {
     if all(equal_eps(normal, up, epsilon::<T>())) {
         return Mat::<T, 4, 4>::identity();
@@ -248,10 +244,10 @@ pub fn orientation<T: Float>(normal: Vec<T, 3>, up: Vec<T, 3>) Mat<T, 4, 4> {
     return rotate_matrix(dot(normal, up).acos(), cross(up, normal));
 }
 
-/// Splits the model matrix `m` into (success, scale, orientation, translation, skew, perspective), by
-/// the unmatrix algorithm of Graphics Gems II (`recompose` inverts it). False, with every other result
-/// zero, when `m[3][3]` or the determinant of `m`'s affine part after normalizing is within epsilon of
-/// 0; NaN inputs flow into the results.
+/// Decomposes 4x4 model matrix `m` into `(ok, scale, orientation, translation, skew, perspective)`.
+///
+/// Note: uses the Graphics Gems II unmatrix algorithm (inverted by [`recompose`]); returns `false`
+/// with zero outputs when `m[3][3]` or the affine determinant is within `epsilon` of `0`.
 pub fn decompose<T: Float>(m: Mat<T, 4, 4>) (bool, Vec<T, 3>, Quat<T>, Vec<T, 3>, Vec<T, 3>, Vec<T, 4>) {
     let zero3 = Vec::<T, 3>::zero();
     let zero_quat = Quat::<T>::new(T::zero(), T::zero(), T::zero(), T::zero());
@@ -319,8 +315,6 @@ const fn combine<T: Float>(a: Vec<T, 3>, b: Vec<T, 3>, ascl: T, bscl: T) Vec<T, 
     return a * ascl + b * bscl;
 }
 
-// The rotation of `decompose`'s orthonormal rows: from the trace when it is positive, else from the
-// largest diagonal element.
 fn decompose_orientation<T: Float>(rows: [Vec<T, 3>; 3]) Quat<T> {
     let mut q = Quat::<T>::new(T::zero(), T::zero(), T::zero(), T::zero());
     let trace = rows[0].e[0] + rows[1].e[1] + rows[2].e[2];
@@ -352,9 +346,7 @@ fn decompose_orientation<T: Float>(rows: [Vec<T, 3>; 3]) Quat<T> {
     return q;
 }
 
-/// The model matrix `P * translate_matrix(translation) * mat4_cast(orientation) *
-/// skews * scale_matrix(scale)`, P the identity with row 3 set to `perspective` and each skew matrix
-/// (z-y from `skew.x`, z-x from `skew.y`, y-x from `skew.z`) applied only when its factor is nonzero.
+/// Recomposes a 4x4 model matrix from `scale`, `orientation`, `translation`, `skew`, and `perspective`.
 pub fn recompose<T: Float>(
     scale: Vec<T, 3>,
     orientation: Quat<T>,
@@ -387,10 +379,7 @@ pub fn recompose<T: Float>(
     return m * scale_matrix(scale);
 }
 
-/// The (axis, angle in radians) of the rotation in the upper-left 3x3 block of `m`. A block symmetric
-/// within 100 epsilon is the identity ((1, 0, 0), 0) or a half turn (angle pi, the axis from the
-/// diagonal, (0, 0.7071, 0.7071)-like when its largest element is below that epsilon); otherwise the
-/// angle is `acos((trace - 1) / 2)` clamped to [0, pi] and the axis the normalized antisymmetric part.
+/// Extracts `(axis, angle)` in radians from the upper-left 3x3 rotation block of `m`.
 pub fn axis_angle<T: Float>(m: Mat<T, 4, 4>) (Vec<T, 3>, T) {
     let eps = epsilon::<T>() * T::from_f64(1e2);
     let (m00, m01, m02) = (m.c[0].e[0], m.c[0].e[1], m.c[0].e[2]);
@@ -444,8 +433,7 @@ pub fn axis_angle<T: Float>(m: Mat<T, 4, 4>) (Vec<T, 3>, T) {
     return (normalize(Vec::<T, 3>::new(m12 - m21, m20 - m02, m01 - m10)), angle);
 }
 
-/// The 4x4 rotation by `angle` radians around `normalize(axis)`, element by element as
-/// `t n_i n_j + c` and `t n_i n_j -+ n_k s` with `t = 1 - c`.
+/// Builds a 4x4 rotation matrix of `angle` radians around `normalize(axis)`.
 pub fn axis_angle_matrix<T: Float>(axis: Vec<T, 3>, angle: T) Mat<T, 4, 4> {
     let c = angle.cos();
     let s = angle.sin();
@@ -473,7 +461,7 @@ pub fn axis_angle_matrix<T: Float>(axis: Vec<T, 3>, angle: T) Mat<T, 4, 4> {
     );
 }
 
-/// The upper-left 3x3 block of `m` in the identity.
+/// Extracts the upper-left 3x3 rotation block of `m` embedded in a 4x4 identity matrix.
 pub fn extract_matrix_rotation<T: Float>(m: Mat<T, 4, 4>) Mat<T, 4, 4> {
     let (o, l) = (T::zero(), T::one());
     return Mat::<T, 4, 4>::new(
@@ -496,9 +484,7 @@ pub fn extract_matrix_rotation<T: Float>(m: Mat<T, 4, 4>) Mat<T, 4, 4> {
     );
 }
 
-/// The rotation of `m1` turned by `delta` of the rotation from `m1` to `m2` (`axis_angle` of
-/// `m2 * transpose(rotation of m1)`), with the translation of `m1` blended toward `m2`'s by `delta`;
-/// row 3 is the rotation's.
+/// Interpolates rotation and translation between rigid transform matrices `m1` and `m2` by `delta`.
 pub fn interpolate<T: Float>(m1: Mat<T, 4, 4>, m2: Mat<T, 4, 4>, delta: T) Mat<T, 4, 4> {
     let m1rot = extract_matrix_rotation(m1);
     let (dlt_axis, dlt_angle) = axis_angle(m2 * transpose(m1rot));
@@ -509,7 +495,6 @@ pub fn interpolate<T: Float>(m1: Mat<T, 4, 4>, m2: Mat<T, 4, 4>, delta: T) Mat<T
     return out;
 }
 
-// `rotate_x`, `rotate_y` and `rotate_z` of a vec3 or vec4 (N = 3 or 4).
 fn rotate_x_of<T: Float, const N: usize>(v: Vec<T, N>, angle: T) Vec<T, N> {
     let c = angle.cos();
     let s = angle.sin();
@@ -537,7 +522,6 @@ fn rotate_z_of<T: Float, const N: usize>(v: Vec<T, N>, angle: T) Vec<T, N> {
     return r;
 }
 
-// `m` times the rotation around `normalize(v)`, column by column.
 extend<T: Float> Mat<T, 4, 4> as Rotate<T> {
     pub fn rotate(self: Mat<T, 4, 4>, angle: T, v: Vec<T, 3>) Mat<T, 4, 4> {
         let c = angle.cos();
@@ -645,8 +629,6 @@ extend<T: Float> Vec<T, 4> as RotateAxis<T> {
     }
 }
 
-// `slerp(x, y, a)` of two unit vec3s: `x sin((1 - a) alpha) / sin(alpha) + y sin(a alpha) /
-// sin(alpha)` with `alpha = acos(dot(x, y))`; equal or opposite vectors divide by a zero sine.
 extend<T: Float> Vec<T, 3> as Slerp<T> {
     pub fn slerp(self: Vec<T, 3>, y: Vec<T, 3>, a: T) Vec<T, 3> {
         let alpha = dot(self, y).acos();

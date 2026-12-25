@@ -1,22 +1,25 @@
-// Scoped filesystem capabilities (`DirCap`): every path operation is confined to an opened root
-// directory via `openat` + `O_NOFOLLOW` on POSIX/WASI and symlink-free canonical prefix checks on Windows.
-// Absolute paths, `..` traversal, NUL bytes, and symbolic links at any depth are rejected.
-
+// Scoped filesystem capabilities (`DirCap`) confining all path operations to an opened root.
+// Enforces confinement via `openat` + `O_NOFOLLOW` on POSIX/WASI and symlink-free canonical
+// prefix checks on Windows. Rejects absolute paths, `..` traversal, NUL bytes, and symlinks
+// at every path component.
 import std::platform::dircap as pdc;
 import std::platform::fs as pfs;
 
-/// An open file handle returned by `DirCap`.
+/// Open file handle returned by [`DirCap`] operations.
 pub type File = pfs::File;
 
-/// A scoped directory capability: grants filesystem access strictly within its root directory tree.
-/// Sub-capabilities created via `open_dir` attenuate authority to a subdirectory.
+/// Capability granting filesystem access confined strictly to its root directory tree.
+///
+/// Note: derive attenuated sub-capabilities with [`DirCap::open_dir`].
 @no_const
 pub struct DirCap {
     inner: pdc::RawDir,
 }
 
 extend DirCap {
-    /// Open a root directory capability at `path`.
+    /// Open a root directory capability anchored at `path`.
+    ///
+    /// Errors: returns `IoError` if `path` cannot be opened as a directory.
     pub fn open(path: str) Result<DirCap, IoError> {
         let d = switch pdc::RawDir::open_root(path) {
             Ok(r) => r,
@@ -27,22 +30,30 @@ extend DirCap {
         return Ok(DirCap { inner: d });
     }
 
-    /// Open a file relative to this directory for reading. Rejects symlinks, `..`, and absolute paths.
+    /// Open file `rel` relative to this capability for reading.
+    ///
+    /// Errors: rejects absolute paths, `..` segments, NUL bytes, symlinks, and OS open failures.
     pub fn open_read(self: &Self, rel: str) Result<File, IoError> {
         return self.inner.open_file(rel, false, false, false, false);
     }
 
-    /// Open or create a file relative to this directory for writing (truncating existing contents).
+    /// Open or create file `rel` for writing, truncating any existing contents.
+    ///
+    /// Errors: rejects confined-path violations, symlinks, and OS open failures.
     pub fn open_write(self: &Self, rel: str) Result<File, IoError> {
         return self.inner.open_file(rel, true, true, true, false);
     }
 
-    /// Atomically create a new file relative to this directory (`O_CREAT | O_EXCL`); fails if it exists.
+    /// Atomically create a new file at `rel` (`O_CREAT | O_EXCL`).
+    ///
+    /// Errors: fails if `rel` already exists, violates confinement, or fails at the OS layer.
     pub fn create_new(self: &Self, rel: str) Result<File, IoError> {
         return self.inner.open_file(rel, true, true, false, true);
     }
 
-    /// Attenuate this capability to a subdirectory `rel`.
+    /// Return a new [`DirCap`] attenuated to subdirectory `rel`.
+    ///
+    /// Errors: rejects confinement violations, symlinks, and missing or non-directory targets.
     pub fn open_dir(self: &Self, rel: str) Result<DirCap, IoError> {
         let d = switch self.inner.open_dir(rel) {
             Ok(r) => r,
@@ -53,27 +64,35 @@ extend DirCap {
         return Ok(DirCap { inner: d });
     }
 
-    /// Create a subdirectory at `rel`.
+    /// Create subdirectory `rel` within this capability.
+    ///
+    /// Errors: fails on confinement violations, symlinks, or OS `mkdir` errors.
     pub fn create_dir(self: &Self, rel: str) Result<Unit, IoError> {
         return self.inner.create_dir(rel);
     }
 
-    /// Remove a regular file or symlink at `rel` without following symlinks.
+    /// Remove the file or symlink at `rel` without following it.
+    ///
+    /// Errors: fails on confinement violations or OS unlink errors.
     pub fn remove_file(self: &Self, rel: str) Result<Unit, IoError> {
         return self.inner.remove_file(rel);
     }
 
-    /// Remove an empty subdirectory at `rel`.
+    /// Remove the empty subdirectory at `rel`.
+    ///
+    /// Errors: fails if non-empty, violates confinement, or fails at the OS layer.
     pub fn remove_dir(self: &Self, rel: str) Result<Unit, IoError> {
         return self.inner.remove_dir(rel);
     }
 
-    /// Report whether an entry exists at `rel` (without following a trailing symlink).
+    /// Return `true` if an entry exists at `rel` without following a trailing symlink.
     pub fn exists(self: &Self, rel: str) bool {
         return self.inner.exists(rel);
     }
 
-    /// Read the entire contents of file `rel` into a byte vector.
+    /// Read all bytes of file `rel` into a newly allocated vector.
+    ///
+    /// Errors: returns `IoError` on confinement violation, open failure, or read failure.
     pub fn read_to_bytes(self: &Self, rel: str) Result<Vector<u8>, IoError> {
         let mut f = switch self.open_read(rel) {
             Ok(file) => file,
@@ -100,7 +119,9 @@ extend DirCap {
         return Ok(out);
     }
 
-    /// Read the entire contents of file `rel` as a `String`.
+    /// Read all bytes of file `rel` into a `String`.
+    ///
+    /// Errors: returns `IoError` on confinement violation, open failure, or read failure.
     pub fn read_to_string(self: &Self, rel: str) Result<String, IoError> {
         let bytes = switch self.read_to_bytes(rel) {
             Ok(b) => b,
@@ -117,6 +138,8 @@ extend DirCap {
     }
 
     /// Write all bytes of `data` to file `rel`, creating or truncating it.
+    ///
+    /// Errors: returns `IoError` on confinement violation, open failure, or write failure.
     pub fn write_all(self: &Self, rel: str, data: []u8) Result<Unit, IoError> {
         let mut f = switch self.open_write(rel) {
             Ok(file) => file,

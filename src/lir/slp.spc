@@ -1,28 +1,7 @@
-// Superword-level parallelism (Larsen and Amarasinghe, PLDI 2000), bottom-up from seeds as LLVM's SLP
-// vectorizer: a pack of N isomorphic scalar values, one per lane of a vector of the target's register
-// width (`Package.vector`, at least 16 bytes; a seed short of that many lanes packs the widest power of
-// two of 16 bytes or more it fills), becomes one vector value. The seeds: N stores to consecutive
-// addresses, in any order within SPAN_MAX instructions, each apart from every access between it and the
-// group's last (`apart`: one base at offsets apart, a read-only referent's load, or the optimizer's alias
-// classes and objects), N parameters of a block whose arguments on one edge are loads from consecutive
-// addresses (a loop's carried values: the vector stays in a register across the back edge), and the N
-// terms of a sum (a tree of integer adds, or float adds the build reassociates, each but the root with one
-// use: one vector reduction), or more (a pack of each N, their vectors added, then one reduction, which
-// the terms past the last pack join), and the scalars inserted into every lane of a vector (LLVM's build
-// vector: the inserts become the pack's vector). The lanes of a pack's operand form a pack in turn: N
-// instructions of one operation in
-// one block (an `add`, `or` or `xor`, also with other values among them, each the operation of itself and
-// 0: LLVM's copyable elements), N loads from consecutive addresses each apart from the writes between the
-// first and it (one vector load), N parameters of one block other than the entry (one vector parameter;
-// each edge into the block passes the pack of its arguments), one value (a splat), a pack's lanes or
-// consecutive loads reversed, their halves or their pairs swapped (a `swizzle` the backends do in
-// registers), the lanes of one or two vectors of the pack's type (that vector in order, else a `shuffle`; a
-// secret mark on a lane marks the vector), or any values (a gather through memory). Each seed's packs
-// must save more than they add
-// (`pays`): a lane a use outside the packs reads keeps its scalar instruction and its operands'. The
-// scalar instructions stay for the uses outside the packs, and go where none is left; a vector
-// parameter's lanes come out through memory at its block's start for the scalar uses. `lir::opt` keeps
-// the result when it lowers the instruction count weighted by loop depth.
+// Bottom-up superword-level parallelism (SLP) vectorizer: packs isomorphic scalar stores,
+// loop-carried block parameters, horizontal reductions, vector builds, and independent `fdiv`/`fsqrt`
+// operations into register-wide vectors (`Package.vector`, >= 16 bytes). `plan` scores packs
+// without mutating `b`; `emit` materializes vectors when weighted savings outweigh gather/splat cost.
 import lir::ir as *;
 import lir::verify as lv;
 import lir::loops as lu;
@@ -30,120 +9,103 @@ import ir::core as core;
 import ast::ast as ast;
 import std::spec::arith as arith;
 
-// The bytes of the narrowest pack.
 const VBYTES: u32 = 16;
-// A body makes at most PACKS_MAX packs; a pack's operands nest at most DEPTH_MAX deep.
 const PACKS_MAX: usize = 1024;
 const DEPTH_MAX: u32 = 32;
-// A block with more parameters is no seed, nor a store more than SPAN_MAX instructions before its
-// group's last; loads more than SPAN_MAX apart are no pack (each search is linear in them).
 const ARGS_MAX: u32 = 64;
 const SPAN_MAX: u32 = 128;
-// A vector load of what scalar stores just wrote waits for them (no store forwarding): its cost in
-// instructions.
 const GATHER_COST: u64 = 8;
 
-const PK_OP: u8 = 1; // instructions of one operation in one block
-const PK_LOAD: u8 = 2; // loads from consecutive addresses
-const PK_PARAM: u8 = 3; // parameters of one block
-const PK_SPLAT: u8 = 4; // one value in every lane
-const PK_GATHER: u8 = 5; // any values
-const PK_PERM: u8 = 6; // another pack's lanes in another order: lane `perm_lane(n, s, k)` (`perm_ok`)
-const RK_OP: u8 = 0; // arithmetic/bitwise reduction (`reds`)
-const RK_SMIN: u8 = 1; // signed integer min reduction
-const RK_SMAX: u8 = 2; // signed integer max reduction
-const RK_UMIN: u8 = 3; // unsigned integer min reduction
-const RK_UMAX: u8 = 4; // unsigned integer max reduction
-const PK_EXTR: u8 = 7; // lanes of vectors `a` and `b` (VNONE: one), each lane an extract (`extract_src`)
-const PK_ALTOP: u8 = 8; // mixed `add`/`sub` or `fadd`/`fsub` lanes in one block (`neg_lanes` + `add`/`fadd`)
-const PK_LOAD2: u8 = 9; // stride-2 loads deinterleaved via two vector loads + `O_VUNZIP` (`a`: parity 0/1)
+const PK_OP: u8 = 1;
+const PK_LOAD: u8 = 2;
+const PK_PARAM: u8 = 3;
+const PK_SPLAT: u8 = 4;
+const PK_GATHER: u8 = 5;
+const PK_PERM: u8 = 6;
+const RK_OP: u8 = 0;
+const RK_SMIN: u8 = 1;
+const RK_SMAX: u8 = 2;
+const RK_UMIN: u8 = 3;
+const RK_UMAX: u8 = 4;
+const PK_EXTR: u8 = 7;
+const PK_ALTOP: u8 = 8;
+const PK_LOAD2: u8 = 9;
 
 struct Pack {
     pub(package) kind: u8,
-    pub(package) ty: u8, // the lanes' type
-    pub(package) n: u32, // the lane count
-    pub(package) lane: u32, // its lanes: `lv[lane .. lane + n]`
-    pub(package) a: u32, // PK_OP/PK_ALTOP: operand packs (`b`/`c` NONE when unused); PK_PERM: source, `s`
+    pub(package) ty: u8,
+    pub(package) n: u32,
+    pub(package) lane: u32,
+    pub(package) a: u32,
     pub(package) b: u32,
     pub(package) c: u32,
-    pub(package) blk: u32, // PK_GATHER, PK_PERM: the block it runs in, right before instruction `at` (NONE: at its end)
+    pub(package) blk: u32,
     pub(package) at: u32,
-    pub(package) vec: Value, // its vector once made (VNONE: not yet)
-    pub(package) tpl: Value, // PK_OP: its first lane of the operation (`identity`); else its first lane
-    pub(package) real: u32, // PK_OP: its lanes of the operation; else `n`
+    pub(package) vec: Value,
+    pub(package) tpl: Value,
+    pub(package) real: u32,
 }
 
 extend Pack as Copy {}
 
-/// The SLP's scratch, reused from body to body.
+/// Reusable SLP planner and emitter state. After [`plan`] returns true, `paid` holds weighted
+/// instruction savings and `wants` indicates whether alias classes could unlock more packs.
 pub(package) struct Slp {
     ptr: u32,
-    vb: u32, // the bytes of the widest pack
-    /// A sum's term loads go right before their adds (`term`): a target without paired accesses
-    /// (`Package.apairs`), whose few vector registers would otherwise hold every term at once.
+    vb: u32,
     pub(package) late_terms: bool,
-    /// The target joins two scalar accesses of adjacent bytes into one (`Package.apairs`): a seed's
-    /// scalar stores take half as many instructions.
     pub(package) pairs: bool,
-    /// The instructions a halving step of a sum's reduction adds (`Package.vec_reduce`).
     pub(package) red_step: u64,
     packs: Vector<Pack>,
     lv: Vector<Value>,
-    // The lanes `build` takes, a stack: each call's from its `at` on.
     tmp: Vector<Value>,
-    tsign: Vector<bool>, // `red_seeds`: parallel to `tmp`, whether term is subtracted
-    tuse: Vector<u8>, // `red_seeds`: parallel to `tmp`, uses of leaf freed by removing the reduction tree
-    opened: Vector<bool>, // `red_seeds`: per instruction of the block, an add another add opens
-    open: Vector<Value>, // `red_seeds`: the terms still to open
-    osign: Vector<bool>, // `red_seeds`: parallel to `open`, whether subtree is negated
-    iown: Vector<u32>, // per instruction, its PK_OP or PK_LOAD pack (NONE: none)
-    pown: Vector<u32>, // per block parameter, its PK_PARAM pack (NONE: none)
-    iblk: Vector<u32>, // per instruction, its block
-    pblk: Vector<u32>, // per block parameter, its block
-    acls: Vector<u8>, // per instruction, its access's alias class (`lir::opt`'s `acls`)
-    aobj: Vector<u32>, // per instruction, the object it accesses (`lir::opt`'s `aobj`)
-    scoped: u64, // the scope classes (`lir::opt`'s `sbits`)
-    /// `plan` took no classes and an access through another base might have been apart with them.
+    tsign: Vector<bool>,
+    tuse: Vector<u8>,
+    opened: Vector<bool>,
+    open: Vector<Value>,
+    osign: Vector<bool>,
+    iown: Vector<u32>,
+    pown: Vector<u32>,
+    iblk: Vector<u32>,
+    pblk: Vector<u32>,
+    acls: Vector<u8>,
+    aobj: Vector<u32>,
+    scoped: u64,
     pub(package) wants: bool,
-    /// What the seeds `pays` kept save, weighted: `lir::opt` packs a body only for 2 or more.
     pub(package) paid: i64,
-    // The edges into block `k`: `ins[in_at[k] .. in_at[k + 1]]`, from blocks `insrc[..]`.
     in_at: Vector<u32>,
     ins: Vector<u32>,
     insrc: Vector<u32>,
     cur: Vector<u32>,
-    eargs: Vector<(u32, u32, u32)>, // (PK_PARAM pack, an edge into its block, the pack of its arguments)
-    esrc: Vector<u32>, // per `eargs` entry, the block whose terminator holds the edge
-    eown: Vector<(u32, u32, u32)>, // `emit`: (an edge, a block that holds it, that block's own record of it)
-    stores: Vector<u32>, // the seeds' stores, by group
-    groups: Vector<(u32, u32)>, // per store seed: its first `stores` index, the pack of its values
-    reds: Vector<(u32, u32, u32)>, // per sum seed: its root add, its first pack in `rpk`, their count
-    rkind: Vector<u8>, // parallel to `reds`: RK_OP or RK_SMIN..RK_UMAX
-    bvs: Vector<(u32, u32)>, // per insert seed: its last insert, the pack of its lanes
-    froots: Vector<u32>, // per fdiv/fsqrt seed: its root pack (lanes extracted via O_VEXTRACT)
-    ins_a: Vector<u32>, // per instruction, the inserts that take it as their vector
-    rpk: Vector<u32>, // the packs of the sum seeds' terms, `n` terms each
-    rpneg: Vector<u64>, // parallel to `rpk`: bitmask of lanes to negate before combining
-    rrest: Vector<(u32, u32)>, // per sum seed: its first term in `rterm` past its packs, their count
+    eargs: Vector<(u32, u32, u32)>,
+    esrc: Vector<u32>,
+    eown: Vector<(u32, u32, u32)>,
+    stores: Vector<u32>,
+    groups: Vector<(u32, u32)>,
+    reds: Vector<(u32, u32, u32)>,
+    rkind: Vector<u8>,
+    bvs: Vector<(u32, u32)>,
+    froots: Vector<u32>,
+    ins_a: Vector<u32>,
+    rpk: Vector<u32>,
+    rpneg: Vector<u64>,
+    rrest: Vector<(u32, u32)>,
     rterm: Vector<Value>,
-    rtneg: Vector<bool>, // parallel to `rterm`: whether remainder term is subtracted
-    uses: Vector<u32>, // per instruction, its uses, edge arguments too
-    inuse: Vector<u32>, // per instruction, its uses by the packs' lanes, the seeds' stores and sums
-    kept: Vector<bool>, // `pays`: per instruction, whether its scalar stays for a use outside the packs
-    wgt: Vector<u64>, // per block, the weight of an instruction there
-    assoc: bool, // float adds reassociate
-    hfa: bool, // a homogeneous float aggregate parameter or result passes in registers (`Package.hfa_regs`)
-    sclaim: Vector<bool>, // per instruction, whether a store seed holds it
-    extr: Vector<Value>, // per block parameter of a PK_PARAM pack, its lane out of the vector
-    iextr: Vector<Value>, // per instruction of a PK_OP/PK_ALTOP/PK_LOAD pack with external scalar uses, its lane extract
+    rtneg: Vector<bool>,
+    uses: Vector<u32>,
+    inuse: Vector<u32>,
+    kept: Vector<bool>,
+    wgt: Vector<u64>,
+    assoc: bool,
+    hfa: bool,
+    sclaim: Vector<bool>,
+    extr: Vector<Value>,
+    iextr: Vector<Value>,
     edges: Vector<u32>,
-    fixed: Vector<bool>, // per instruction made, whether it reads vectors (no lane's scalar)
-    vec_at: Vector<u32>, // per instruction made, the instruction `at` it precedes (NONE: block tail)
-    /// Instruction << 32 | an instruction made to run right before it, in order.
+    fixed: Vector<bool>,
+    vec_at: Vector<u32>,
     pub(package) pre: Vector<u64>,
-    /// Block << 32 | an instruction made to run at its end before its terminator, in order.
     pub(package) tail: Vector<u64>,
-    /// Per instruction made, its block.
     pub(package) blk: Vector<u32>,
 }
 
@@ -152,11 +114,8 @@ extend Slp {
         return Slp { ptr: 8, vb: VBYTES };
     }
 
-    /// The packs of body `b` (`ptr` its pointer size, `vb` the bytes of the widest vector, `w` per block the
-    /// weight of an instruction there; per instruction its block `iblk` and its operands and edges'
-    /// arguments `ops[ops_at[i]..ops_at[i + 1]]`, per parameter its block `pblk`; per instruction its access's alias
-    /// class `acls` and object `aobj`, and the scope classes `scoped`): whether the instructions they save
-    /// outweigh the splats and gathers they add. `b` stays as it is.
+    /// Discover and cost-model vector packs in `b` without mutating it. Returns true if weighted
+    /// savings outweigh splat/gather overhead; callers then invoke [`emit`].
     pub(package) fn plan(
         self: &mut Self,
         b: &Body,
@@ -235,7 +194,6 @@ extend Slp {
         }
         self.wgt.truncate(0);
         self.wgt.extend_from_slice(w);
-        // Each instruction's uses: by operands and by edges' arguments.
         fill(&mut self.uses, ni, 0);
         fill(&mut self.inuse, ni, 0);
         fill(&mut self.kept, ni, false);
@@ -274,15 +232,10 @@ extend Slp {
                 self.fdiv_seeds(b, k as u32);
             }
         }
-        // What the loops' carried vectors save counts too (`paid`), with every seed's reads known; they stay
-        // whatever it is.
         let _ = self.pays_of(b, 0, edge_packs, 0);
-        // The stores again: a group whose values a sum's packs now hold reads their vector, where before
-        // the sum's reads of them kept their scalars (`pays`).
         for k in 0..nb * (self.reds.len() != 0) as usize {
             self.store_seeds(b, k as u32);
         }
-        // The estimate: what the packs and the seeds' stores save, less what the splats and gathers add.
         let mut gain: u64 = 0;
         let mut cost: u64 = 0;
         for p in 0..self.packs.len() {
@@ -301,7 +254,6 @@ extend Slp {
                     cost += 2u64 * w[self.iblk[pk.tpl as usize] as usize];
                 }
             } else if pk.kind == PK_SPLAT || pk.kind == PK_GATHER {
-                // Splats of one value are one (the optimizer numbers them).
                 let mut again = false;
                 for x in 0..p * (pk.kind == PK_SPLAT) as usize {
                     let o = self.packs[x];
@@ -328,12 +280,10 @@ extend Slp {
                 cost += self.extr_cost(b, pk) * w[pk.blk as usize];
             }
         }
-        // An insert seed's inserts, one per lane.
         for x in 0..self.bvs.len() {
             let (i, vp) = self.bvs[x];
             gain += self.packs[vp as usize].n as u64 * w[self.iblk[i as usize] as usize];
         }
-        // An fdiv/fsqrt seed extracts its scalar lanes after the vector op.
         for x in 0..self.froots.len() {
             let pk = self.packs[self.froots[x] as usize];
             cost += pk.n as u64 * w[self.iblk[pk.tpl as usize] as usize];
@@ -346,7 +296,6 @@ extend Slp {
                 1u64
             };
         }
-        // A sum's reduction: `red_step` per halving of its lanes.
         for x in 0..self.reds.len() {
             let (r, p0, _) = self.reds[x];
             let lanes = self.packs[self.rpk[p0 as usize] as usize].n;
@@ -355,8 +304,8 @@ extend Slp {
         return gain > cost;
     }
 
-    /// Make the planned packs' vectors in `b`: the instructions made follow `b`'s, placed by `pre`, `tail`
-    /// and `blk`; a seed's stores become one, the vector parameters' scalar uses read their lanes.
+    /// Materialize the planned packs in `b`, appending new instructions and populating `pre`,
+    /// `tail`, and `blk` placement tables for the caller's rebuild pass.
     pub(package) fn emit(self: &mut Self, b: &mut Body) {
         let ni = b.insts.len();
         self.pre.truncate(0);
@@ -366,13 +315,11 @@ extend Slp {
         self.vec_at.truncate(0);
         fill(&mut self.extr, b.params.len(), VNONE);
         fill(&mut self.iextr, ni, VNONE);
-        // The parameters first: their lanes come out at their blocks' start, before any other use.
         for p in 0..self.packs.len() {
             if self.packs[p].kind == PK_PARAM {
                 self.param(b, p as u32);
             }
         }
-        // A sum's terms are made with the sum (`term`), under `late_terms`.
         let mut term = Vector::<bool>::new();
         term.resize_default(self.packs.len());
         for x in 0..self.reds.len() * self.late_terms as usize {
@@ -395,7 +342,6 @@ extend Slp {
             let q0 = p0 - b.blocks[self.pblk[p0 as usize] as usize].param_start;
             b.pool[(e + 2 + q0) as usize] = v;
         }
-        // A sum's root: the reduction of the sum of its terms' vectors (negating subtracted lanes).
         for x in 0..self.reds.len() {
             let (r, p0, np) = self.reds[x];
             let t = b.insts[r as usize];
@@ -458,7 +404,6 @@ extend Slp {
             let at = b.pool_list(one[0..1]);
             let code = red_simd_code(base_op);
             let mut red = self.make(b, Inst { op: O_VOP, ty: t.ty, aux: code, a: at, b: 1, c: VNONE }, k, r, true);
-            // The terms past the packs, added or subtracted in order.
             let (r0, nr) = self.rrest[x];
             for q in r0..r0 + nr {
                 let rop = ast::pick(self.rtneg[q as usize], sub_op, base_op);
@@ -473,8 +418,6 @@ extend Slp {
             let c = self.make(b, Inst { op: O_ICONST, ty: T_I8, aux: 0, a: 1, b: 0, c: VNONE }, k, r, false);
             b.insts[r as usize] = Inst { op: O_SELECT, ty: t.ty, aux: 0, a: c, b: red, c: red };
         }
-        // An insert seed's last insert: its pack's vector, through a choice made here that reads it (a
-        // vector parameter is no lane to `remap`), which the optimizer's run after the packing removes.
         for x in 0..self.bvs.len() {
             let (i, vp) = self.bvs[x];
             let t = b.insts[i as usize];
@@ -511,8 +454,6 @@ extend Slp {
         self.remap(b, ni);
     }
 
-    // Replace remaining external scalar uses of vectorized `PK_OP`/`PK_ALTOP`/`PK_LOAD` lanes with
-    // `O_VEXTRACT` from the already-emitted vector so redundant scalar loads and arithmetic die cleanly.
     fn extract_lanes(self: &mut Self, b: &mut Body, ni: usize) {
         let cur_n = b.insts.len();
         for p in 0..self.packs.len() {
@@ -597,7 +538,6 @@ extend Slp {
         }
     }
 
-    // The lanes of the widest pack of `ty` (8-, 16-, 32-, and 64-bit lanes), 0 for another type.
     const fn lane_count(self: &Self, ty: u8) u32 {
         return if ty == T_I8 || ty == T_I16 || ty == T_I32 || ty == T_F32 || ty == T_I64 || ty == T_F64 {
             self.vb / type_bytes(ty, 8)
@@ -606,17 +546,11 @@ extend Slp {
         };
     }
 
-    // ---- Seeds ----
-
-    // The sums and integer min/max reductions of block `k`: a root op whose terms (through inner ops of
-    // one use in the block, at most the widest pack's lane count of them) pack.
     fn red_seeds(self: &mut Self, b: &Body, k: u32) {
         let bk = b.blocks[k as usize];
         if bk.len < 4 {
             return;
         }
-        // Quick scan: skip blocks with no reduction candidate (either an inner chain or a same-op pair)
-        // before touching `self.opened` or scanning the block again.
         let mut any_cand = false;
         for i in bk.start..bk.start + bk.len - 1 {
             let t = b.insts[i as usize];
@@ -648,7 +582,6 @@ extend Slp {
         if !any_cand {
             return;
         }
-        // The reductions another reduction of the block opens (`inner` / `inner_mm`): no root.
         fill(&mut self.opened, bk.len as usize, false);
         for i in bk.start..bk.start + bk.len - 1 {
             let t = b.insts[i as usize];
@@ -678,9 +611,7 @@ extend Slp {
         for i in bk.start..bk.start + bk.len - 1 {
             let t = b.insts[i as usize];
             let mut rk = RK_OP;
-            if red_op_ok(t.op, t.ty, self.assoc, b.ct) {
-                // Arithmetic/bitwise reduction root.
-            } else if t.op == O_SELECT && red_minmax_ok(t.ty, self.vb, b.ct) {
+            if red_op_ok(t.op, t.ty, self.assoc, b.ct) {} else if t.op == O_SELECT && red_minmax_ok(t.ty, self.vb, b.ct) {
                 if bk.len < 2 * (VBYTES / type_bytes(t.ty, 8)) - 1 {
                     continue;
                 }
@@ -704,8 +635,6 @@ extend Slp {
                 continue;
             }
             if rk == RK_OP {
-                // A standalone op with neither child in the reduction tree has only 2 terms; it can only
-                // fill VBYTES when `eb == 8` and both operands are same-opcode instructions.
                 if !self.inner(b, t.a, k, t) && !self.inner(b, t.b, k, t) {
                     if eb != 8 || (t.a & (VPARAM | VFLAG)) != 0 || (t.b & (VPARAM | VFLAG)) != 0 || t.a == VNONE || t.b == VNONE || b.insts[t.a as usize].op != b.insts[t.b as usize].op {
                         continue;
@@ -717,7 +646,6 @@ extend Slp {
                     continue;
                 }
             }
-            // The terms, left to right: a stack of `(value, negated)` still to open.
             let at = self.tmp.len();
             self.tsign.truncate(at);
             self.tuse.truncate(at);
@@ -725,7 +653,6 @@ extend Slp {
             self.osign.truncate(0);
             self.open.push(i);
             self.osign.push(false);
-            // Each step opens one inner op of the block or takes one term: at most 2 * len + 1 steps.
             let mut steps: u32 = 0;
             while self.open.len() != 0 && steps <= 2 * bk.len + 1 {
                 steps += 1;
@@ -733,7 +660,6 @@ extend Slp {
                 let neg = self.osign.pop().unwrap();
                 if rk == RK_OP {
                     if v == i || self.inner(b, v, k, t) {
-                        // Its right term after its left; `sub`/`fsub` flips the right operand's sign.
                         let x = b.insts[v as usize];
                         let flip = x.op == O_SUB || x.op == O_FSUB;
                         self.open.push(x.b);
@@ -748,7 +674,6 @@ extend Slp {
                 } else {
                     let (_, ma, mb) = minmax_of(b, v);
                     let ucnt = ast::pick(self.uses[b.insts[v as usize].a as usize] == 1, 2u8, 1u8);
-                    // Right child pushed first so left child is visited first.
                     if self.inner_mm(b, mb, k, v, rk, t.ty) {
                         self.open.push(mb);
                         self.osign.push(false);
@@ -769,7 +694,6 @@ extend Slp {
             }
             let got = (self.tmp.len() - at) as u32;
             let size = type_bytes(t.ty, self.ptr);
-            // One pack of the terms, or a pack of each `n` of them, the rest (`rest`) combined with the reduction.
             let one = got <= n && fit(got, n, size) == got;
             let np = if one {
                 1u32
@@ -782,7 +706,6 @@ extend Slp {
                 got % n
             };
             if self.open.len() == 0 && got >= 2 && np != 0 {
-                // Kept when no pack it makes gathers; else its packs go.
                 let np0 = self.packs.len();
                 let nl0 = self.lv.len();
                 let ne0 = self.eargs.len();
@@ -818,7 +741,6 @@ extend Slp {
                 for p in np0..self.packs.len() {
                     keep = keep && (self.packs[p].kind != PK_GATHER || self.consts(b, self.packs[p]));
                 }
-                // The ops that the vector ops and the reduction replace, less any lane-negation cost.
                 let w = self.wgt[k as usize] as i64;
                 let per_op = ast::pick(rk != RK_OP, 2i64, 1i64);
                 let saved = (got - np - rest) as i64 * per_op * w - self.red_step as i64 * per.trailing_zeros() as i64 * w - neg_cost * w;
@@ -849,8 +771,6 @@ extend Slp {
         }
     }
 
-    // Drop the packs from `np0` on (their lanes from `nl0`, the edge packs from `ne0`): their values belong
-    // to no pack again.
     fn drop_packs(self: &mut Self, b: &Body, np0: usize, nl0: usize, ne0: usize) {
         for x in ne0..self.eargs.len() {
             self.use_edge(b, x, -1);
@@ -880,8 +800,6 @@ extend Slp {
         self.esrc.truncate(ne0);
     }
 
-    // Whether value `v` is an inner add of a sum like root `r` in block `k`: the same operation and type,
-    // one use, no pack's.
     const fn inner(self: &Self, b: &Body, v: Value, k: u32, r: Inst) bool {
         if (v & (VPARAM | VFLAG)) != 0 || v == VNONE || self.iblk[v as usize] != k || self.iown[v as usize] != NONE {
             return false;
@@ -890,8 +808,6 @@ extend Slp {
         return red_base_op(x.op) == red_base_op(r.op) && x.ty == r.ty && self.uses[v as usize] == 1;
     }
 
-    // Whether value `v` is an inner min/max select of kind `rk` and type `ty` in block `k`, used only by
-    // `parent` and `parent`'s `icmp`.
     const fn inner_mm(self: &Self, b: &Body, v: Value, k: u32, parent: u32, rk: u8, ty: u8) bool {
         if (v & (VPARAM | VFLAG)) != 0 || v == VNONE || self.iblk[v as usize] != k || self.iown[v as usize] != NONE {
             return false;
@@ -906,8 +822,6 @@ extend Slp {
         return self.uses[v as usize] == pu;
     }
 
-    // The parameters of block `k` whose arguments on an edge into it are loads from consecutive
-    // addresses, packed.
     fn edge_seeds(self: &mut Self, b: &Body, k: u32) {
         let bk = b.blocks[k as usize];
         let na = bk.param_len as u32;
@@ -966,14 +880,8 @@ extend Slp {
         }
     }
 
-    // The stores of block `k` to consecutive addresses, each apart from every access between it and the
-    // group's last (`apart`: the vector store goes there), whose values pack into instructions, loads or
-    // parameters.
     fn store_seeds(self: &mut Self, b: &Body, k: u32) {
         let rejected = self.store_seeds_pass(b, k, false);
-        // If multiple store groups were rejected individually (e.g., coupled `(vx, vy)` + `(x, y)`
-        // stores whose shared intermediate packs only become dead once both groups pack), try
-        // packing all remaining unclaimed store groups in block `k` together and evaluate `pays` once.
         if rejected >= 2 {
             let _ = self.store_seeds_pass(b, k, true);
         }
@@ -982,8 +890,6 @@ extend Slp {
     fn store_seeds_pass(self: &mut Self, b: &Body, k: u32, batch: bool) u32 {
         let bk = b.blocks[k as usize];
         let end = bk.start + bk.len - 1;
-        // Count unclaimed non-volatile stores by byte width (1, 2, 4, 8): a group of width `eb` needs at
-        // least `VBYTES / eb` stores in the block (`fit`).
         let mut sc1: u32 = 0;
         let mut sc2: u32 = 0;
         let mut sc4: u32 = 0;
@@ -1041,8 +947,6 @@ extend Slp {
                 continue;
             }
             let size = type_bytes(ty, self.ptr) as i64;
-            // The values on the lane stack, the stores past the seeds' (`stores`) until it is one: lane `q`
-            // the store to `off + q * size` within SPAN_MAX instructions of `i`, before it or after it.
             let at = self.tmp.len();
             let sat = self.stores.len();
             self.tmp.push(t.b);
@@ -1071,7 +975,6 @@ extend Slp {
                 self.stores.push(found);
                 got += 1;
             }
-            // The widest group whose stores move to its last one past the accesses between (`group_last`).
             let mut m = fit(got, n, size as u32);
             let mut last = NONE;
             while m != 0 {
@@ -1091,7 +994,6 @@ extend Slp {
             };
             let mut keep = vp != NONE && self.packs[vp as usize].kind != PK_SPLAT && self.packs[vp as usize].kind != PK_GATHER;
             if keep {
-                // The stores the vector store replaces.
                 let saved = (m - 1) as i64 * self.wgt[k as usize] as i64 / ast::pick(self.pairs, 2i64, 1);
                 for q in 0..m {
                     self.use_lane(self.tmp[at + q as usize], 1);
@@ -1114,7 +1016,6 @@ extend Slp {
                 self.stores.truncate(sat);
                 continue;
             }
-            // The stores past the pack's are seeds again.
             self.stores.truncate(sat + m as usize);
             self.groups.push((sat as u32, vp));
             for q in sat..self.stores.len() {
@@ -1134,9 +1035,6 @@ extend Slp {
         return rejected;
     }
 
-    // The inserts of block `k` that fill every lane of a vector of the widest pack's type (the outermost
-    // insert of each lane counting), each with a use but as another insert's vector: the inserted scalars
-    // pack, the inserts go.
     fn insert_seeds(self: &mut Self, b: &Body, k: u32) {
         let bk = b.blocks[k as usize];
         for i in bk.start..bk.start + bk.len - 1 {
@@ -1149,7 +1047,6 @@ extend Slp {
             if n < 2 || n != self.lane_count(ty) || type_bytes(t.ty, self.ptr) != n * type_bytes(ty, self.ptr) {
                 continue;
             }
-            // Lane `q`'s scalar on the lane stack at `at + q`: at most 2n inserts walked.
             let at = self.tmp.len();
             for _ in 0..n {
                 self.tmp.push(VNONE);
@@ -1203,9 +1100,6 @@ extend Slp {
         }
     }
 
-    // Independent float `fdiv` or `fsqrt` operations in block `k` whose scalar lanes have no uses
-    // before the last lane of the group: packing them halves non-pipelined div/sqrt throughput and
-    // extracts their scalar results via `extract_lanes`.
     fn fdiv_seeds(self: &mut Self, b: &Body, k: u32) {
         let bk = b.blocks[k as usize];
         if bk.len < 4 {
@@ -1232,7 +1126,6 @@ extend Slp {
                     if self.tmp.len() - at >= n as usize {
                         break;
                     }
-                    // Stop if any already-collected lane is used before or at `j`.
                     let mut blocked = false;
                     while scan_u <= j {
                         let ut = b.insts[scan_u as usize];
@@ -1290,8 +1183,6 @@ extend Slp {
         }
     }
 
-    // The last of the stores `stores[sat .. sat + m]` of one block, when each is apart from every access
-    // between it and that last one but the group's (`apart`): the vector store goes there. NONE when not.
     const fn group_last(self: &mut Self, b: &Body, sat: usize, m: u32) u32 {
         let mut last: u32 = 0;
         for q in 0..m {
@@ -1315,10 +1206,6 @@ extend Slp {
         return last;
     }
 
-    // ---- Packs ----
-
-    // The pack of lanes `tmp[at .. at + n]` of type `ty`, for a user in block `ublk` right before
-    // instruction `uat` (NONE: at the block's end), `depth` packs deep.
     fn build(self: &mut Self, b: &Body, at: u32, n: u32, ty: u8, ublk: u32, uat: u32, depth: u32) u32 {
         let l0 = self.tmp[at as usize];
         let mut same = true;
@@ -1369,14 +1256,11 @@ extend Slp {
             return e;
         }
         let mut kind = self.isomorphic(b, at, n, ty);
-        // Loads from consecutive addresses in another order: their vector, its lanes moved.
         if kind == 0 && plain_load(b, l0, ty) {
             for s in 1..2 * n {
                 if !perm_ok(n, type_bytes(ty, self.ptr), s) {
                     continue;
                 }
-                // Lane perm_lane(s, k) of the loads in address order is lane k: lane j of them is lane
-                // perm_lane's inverse of j.
                 for q in 0..n {
                     self.tmp.push(self.tmp[(at + perm_back(n, s, q)) as usize]);
                 }
@@ -1391,8 +1275,6 @@ extend Slp {
                     return self.add_perm(lp, s, ty, at, n, ublk, uat);
                 }
             }
-            // Stride-2 loads whose partner lane is proved dereferenceable in the same block:
-            // two contiguous vector loads + `O_VUNZIP` (GVN CSEs the two loads across even/odd packs).
             let s2 = self.stride2_load(b, at, n, ty);
             if s2 != 0 {
                 let p = self.add(PK_LOAD2, ty, at, n, NONE, NONE);
@@ -1408,7 +1290,6 @@ extend Slp {
                 return p;
             }
         }
-        // The lanes that are no instruction of the operation (`ids`, a bit each), when they are its identity.
         let mut ids: u64 = 0;
         if kind == 0 {
             ids = self.identity(b, at, n, ty);
@@ -1434,10 +1315,6 @@ extend Slp {
             return p;
         }
         self.use_operands(b, p, 1);
-        // The operands' packs, for the vector instruction right before the last lane: an identity lane's
-        // operands are its value and 0 (VNONE, `lane_bits`); a commutative binary op aligns its operands
-        // across lanes (`slp_comm_swap_int`) so splats, consecutive loads, constants and existing packs land
-        // in the same operand slot.
         let top_op = b.insts[tpl as usize].op;
         if kind == PK_ALTOP {
             for q in 0..n {
@@ -1512,7 +1389,6 @@ extend Slp {
                     q0 = q;
                     a0 = t.a;
                     b0 = t.b;
-                    // With identity lanes (whose second operand is constant 0), put a constant in slot b.
                     if ids != 0 && lane_bits(b, a0).is_some() && lane_bits(b, b0).is_none() {
                         swaps |= 1u64 << q as u64;
                         a0 = t.b;
@@ -1577,8 +1453,6 @@ extend Slp {
         return p;
     }
 
-    // The PK_EXTR pack of lanes `tmp[at .. at + n]` of type `ty` when each is a lane of one of at most two
-    // vectors of the pack's type (`extract_src`), for a user in block `ublk` right before `uat`; else NONE.
     fn extr_pack(self: &mut Self, b: &Body, at: u32, n: u32, ty: u8, ublk: u32, uat: u32) u32 {
         let vt = vec_type(ty, n);
         let mut x0 = VNONE;
@@ -1602,8 +1476,6 @@ extend Slp {
         return p;
     }
 
-    // What PK_EXTR pack `pk` adds: none for one vector's lanes in order, unmarked; else one instruction (a
-    // `shuffle`, a secret mark), two for both.
     const fn extr_cost(self: &Self, b: &Body, pk: Pack) u64 {
         let mut order = pk.b == VNONE;
         let mut mark = false;
@@ -1639,7 +1511,6 @@ extend Slp {
         return self.packs.len() as u32 - 1;
     }
 
-    // The PK_OP, PK_LOAD or PK_PARAM pack holding value `v` (NONE: none).
     const fn owner(self: &Self, v: Value) u32 {
         if v == VNONE || (v & VFLAG) != 0 {
             return NONE;
@@ -1650,7 +1521,6 @@ extend Slp {
         return self.iown[v as usize];
     }
 
-    // Whether pack `p` holds lanes `tmp[at .. at + n]` in that order.
     const fn same_lanes(self: &Self, p: u32, at: u32, n: u32) bool {
         let pk = self.packs[p as usize];
         if pk.n != n {
@@ -1664,8 +1534,6 @@ extend Slp {
         return true;
     }
 
-    // The `s` of a lane order `perm_ok` takes in which pack `p` holds lanes `tmp[at .. at + n]` of type `ty`
-    // (lane k from lane `perm_lane(n, s, k)`), 0 for none.
     const fn perm_of(self: &Self, p: u32, at: u32, n: u32, ty: u8) u32 {
         let pk = self.packs[p as usize];
         if pk.n != n {
@@ -1683,8 +1551,6 @@ extend Slp {
         return 0;
     }
 
-    // PK_PERM pack of lanes `tmp[at .. at + n]` of type `ty`: pack `src`'s, lane k from lane
-    // `perm_lane(n, s, k)`, for a user in block `ublk` right before instruction `uat`.
     fn add_perm(self: &mut Self, src: u32, s: u32, ty: u8, at: u32, n: u32, ublk: u32, uat: u32) u32 {
         let p = self.add(PK_PERM, ty, at, n, ublk, uat);
         self.packs.index_mut(p as usize).a = src;
@@ -1692,8 +1558,6 @@ extend Slp {
         return p;
     }
 
-    // Whether lanes `tmp[at .. at + n]` are distinct parameters of type `ty` of one block other than the
-    // entry, no pack holding any.
     const fn params_of_one_block(self: &Self, b: &Body, at: u32, n: u32, ty: u8) bool {
         let l0 = self.tmp[at as usize];
         for q in 0..n {
@@ -1714,9 +1578,6 @@ extend Slp {
         return true;
     }
 
-    // Whether `tmp[at .. at + n]` are stride-2 loads of type `ty` in one block whose 2*n-lane
-    // contiguous window is proved dereferenceable (by a partner load in the same block or a local slot).
-    // Returns 1 for even lanes (`uzp1`), 2 for odd lanes (`uzp2`), else 0.
     const fn stride2_load(self: &mut Self, b: &Body, at: u32, n: u32, ty: u8) u32 {
         let size = type_bytes(ty, self.ptr) as i64;
         if n < 2 || (n & n - 1) != 0 || size == 0 || ty == T_I128 || !(is_int(ty) || is_float(ty)) || n as i64 * size > self.vb as i64 {
@@ -1784,8 +1645,6 @@ extend Slp {
                     return par + 1;
                 }
             }
-            // Otherwise require a partner non-volatile load at the uncovered boundary lane in the same block
-            // with no intervening trap, panic, or memory write between `lo` and the witness.
             let need_off = ast::pick(par == 0, off + (2 * n as i64 - 1) * size, off - size);
             for w in win_lo..win_hi {
                 let tw = b.insts[w as usize];
@@ -1816,9 +1675,6 @@ extend Slp {
         return 0;
     }
 
-    // PK_LOAD when lanes `tmp[at .. at + n]` are loads of type `ty` from consecutive addresses in one block,
-    // each apart from every write between the first lane and it (the vector load goes at the first); PK_OP when they are distinct instructions of one operation a vector has,
-    // flags and type in one block; else 0. No pack holds any.
     const fn isomorphic(self: &mut Self, b: &Body, at: u32, n: u32, ty: u8) u8 {
         let l0 = self.tmp[at as usize];
         let mut lo = NONE;
@@ -1843,7 +1699,6 @@ extend Slp {
         for q in 0..n {
             let v = self.tmp[(at + q) as usize];
             let t = b.insts[v as usize];
-            // A load's alignment may differ: the vector takes the first lane's.
             let flags = ast::pick(t0.op == O_LOAD, 0xFFF0u16, 0xFFFFu16);
             if t.ty != ty || (t.aux & flags) != (t0.aux & flags) || self.iblk[v as usize] != self.iblk[l0 as usize] {
                 return 0;
@@ -1939,11 +1794,9 @@ extend Slp {
         }
         let int_op = op == O_ADD || op == O_SUB || op == O_AND || op == O_OR || op == O_XOR || op == O_NEG || op == O_NOT || op == O_MUL && (ty == T_I16 || ty == T_I32);
         let float_op = op >= O_FADD && op <= O_FNEG || op == O_FSQRT || op == O_FMA;
-        // A secret mark on each lane: one on the vector (the constant-time check derives the same secrets).
         return ast::pick(is_int(ty) && int_op || is_float(ty) && float_op || op == O_SECRET, PK_OP, 0u8);
     }
 
-    // Whether vector conversion `op` of `n` lanes from `st` to `ty` has direct hardware support within `self.vb`.
     const fn conv_ok(self: &Self, op: u8, st: u8, ty: u8, n: u32) bool {
         if !(st == T_I8 || st == T_I16 || st == T_I32 || st == T_I64 || st == T_F32 || st == T_F64) {
             return false;
@@ -1974,8 +1827,6 @@ extend Slp {
         return false;
     }
 
-    // Score how well operand `x` at lane offset `dq` aligns with anchor operand `a` for commutative
-    // operand reordering (`build`).
     const fn lane_match(self: &Self, b: &Body, a: Value, x: Value, dq: i64, size: i64, ty: u8) u32 {
         if x == a {
             return 8;
@@ -2012,15 +1863,10 @@ extend Slp {
         return 0;
     }
 
-    // The lanes of `tmp[at .. at + n]` of type `ty` that are each the operation of itself and 0 (a bit
-    // each), when the others, at least half, are distinct instructions of one `add`, `or` or `xor` of one
-    // block, its flags and type, no pack's: such a lane is an entry parameter or an instruction of that
-    // block before the last of the others, and no other lane. 0 when not.
     const fn identity(self: &Self, b: &Body, at: u32, n: u32, ty: u8) u64 {
         if !is_int(ty) || n > 64 {
             return 0;
         }
-        // The operation (0: none yet), its flags and block.
         let mut op0: u8 = 0;
         let mut aux0: u16 = 0;
         let mut k = NONE;
@@ -2074,14 +1920,12 @@ extend Slp {
         return ids;
     }
 
-    // Count `d` (1 or -1) more uses of value `v` by the packs (`inuse`): none for a parameter or a flag.
     const fn use_lane(self: &mut Self, v: Value, d: i32) {
         if v != VNONE && (v & (VPARAM | VFLAG)) == 0 {
             self.inuse[v as usize] = (self.inuse[v as usize] as i32 + d) as u32;
         }
     }
 
-    // Count `d` more uses (`use_lane`) of the arguments edge pack `eargs[x]` passes to a vector parameter.
     const fn use_edge(self: &mut Self, b: &Body, x: usize, d: i32) {
         let (pp, e, _) = self.eargs[x];
         let pk = self.packs[pp as usize];
@@ -2091,8 +1935,6 @@ extend Slp {
         }
     }
 
-    // Count `d` more uses (`use_lane`) of the operands of PK_OP pack `p`'s lanes: an operation's
-    // operands, an identity lane's value.
     const fn use_operands(self: &mut Self, b: &Body, p: u32, d: i32) {
         let pk = self.packs[p as usize];
         for q in 0..pk.n {
@@ -2118,15 +1960,10 @@ extend Slp {
         }
     }
 
-    // Whether the packs from `np0` on, one seed's, save more than they add, with `saved` more saved: a
-    // lane whose value a use outside the packs reads keeps its scalar instruction, and so its operands',
-    // and saves none; a gather of other values than constants adds its own. A splat or a constant, which
-    // several seeds may share, counts in `plan`'s estimate of all seeds.
     const fn pays(self: &mut Self, b: &Body, np0: usize, saved: i64) bool {
         return self.pays_of(b, np0, self.packs.len(), saved);
     }
 
-    // `pays` of the packs from `np0` to `np1`.
     const fn pays_of(self: &mut Self, b: &Body, np0: usize, np1: usize, saved: i64) bool {
         let mut gain = saved;
         for p in np0..np1 {
@@ -2184,7 +2021,6 @@ extend Slp {
                 gain -= self.extr_cost(b, pk) as i64 * self.wgt[pk.blk as usize] as i64;
             }
         }
-        // `kept` back to false: the lanes and their operands.
         for p in np0..np1 {
             let pk = self.packs[p];
             if pk.kind != PK_OP && pk.kind != PK_ALTOP && pk.kind != PK_LOAD && pk.kind != PK_LOAD2 {
@@ -2218,7 +2054,6 @@ extend Slp {
         return gain > 0;
     }
 
-    // `pays`: instruction value `v`'s scalar stays (`kept`).
     const fn keep(self: &mut Self, v: Value) {
         if v != VNONE && (v & (VPARAM | VFLAG)) == 0 {
             self.kept[v as usize] = true;
@@ -2231,11 +2066,6 @@ extend Slp {
         }
     }
 
-    // Whether loads or stores `x` and `y` touch different bytes, so they run in either order: through one base
-    // at offsets apart, a load of a read-only referent (CL_FROZEN, which no write touches), or objects or
-    // alias classes the optimizer keeps apart (`aobj`, `acls`; a scope's class holds only for the loops its
-    // roots are outside of, so none here). A volatile access keeps its place. Without the classes (`plan`
-    // takes none at first) two accesses through different bases are not apart, and `wants` says so.
     const fn apart(self: &mut Self, b: &Body, x: u32, y: u32) bool {
         let tx = b.insts[x as usize];
         let ty = b.insts[y as usize];
@@ -2261,13 +2091,10 @@ extend Slp {
         return cx == CL_FROZEN || cy == CL_FROZEN || cx != cy && self.settled(cx) && self.settled(cy);
     }
 
-    // Whether alias class `c` keeps its accesses apart from another class's: no CL_MANY, no scope's.
     const fn settled(self: &Self, c: u8) bool {
         return c < CL_MANY && (self.scoped >> c as u64 & 1) == 0;
     }
 
-    // Whether `v` is the address of an aggregate parameter or result whose elements pass in registers, one
-    // each (`hfa`): a vector of them is built lane by lane and taken apart again.
     const fn in_regs(self: &Self, b: &Body, v: Value) bool {
         if !self.hfa || (v & VPARAM) == 0 || v == VNONE {
             return false;
@@ -2289,7 +2116,6 @@ extend Slp {
         return (pt & AGG) != 0 && is_float(homogeneous(b, pt & ~AGG, self.ptr));
     }
 
-    // Whether the lanes of splat or gather `pk` are constants.
     const fn consts(self: &Self, b: &Body, pk: Pack) bool {
         for q in 0..pk.n {
             if lane_bits(b, self.lv[(pk.lane + q) as usize]).is_none() {
@@ -2299,7 +2125,6 @@ extend Slp {
         return true;
     }
 
-    // The block that defines value `v`.
     const fn def_block(self: &Self, v: Value) u32 {
         return if (v & VPARAM) != 0 {
             self.pblk[(v & ~VPARAM) as usize]
@@ -2308,10 +2133,6 @@ extend Slp {
         };
     }
 
-    // ---- Emission ----
-
-    // Instruction `t` for block `k`, right before instruction `at` (NONE: at the block's end); `fixed`
-    // when it reads vectors. Its value.
     fn make(self: &mut Self, b: &mut Body, t: Inst, k: u32, at: u32, fixed: bool) Value {
         let src = if at == NONE {
             b.blocks[k as usize].start + b.blocks[k as usize].len - 1
@@ -2330,10 +2151,8 @@ extend Slp {
         return v;
     }
 
-    // The record of edge `e` that block `k`'s terminator writes its vector arguments into (`eown`): `e`
-    // for the first block that asks; for another block, whose terminator holds the same record (a block
-    // that only jumped, threaded away, leaves its edge to each of its predecessors), a copy that its
-    // terminator takes. A vector made in one block is no argument of the other's edge.
+    // Duplicate shared edge records before attaching block-local vector arguments so
+    // threaded edges from other predecessors do not receive values defined only in block `k`.
     fn own_edge(self: &mut Self, b: &mut Body, e: u32, k: u32) u32 {
         let mut held = false;
         for q in 0..self.eown.len() {
@@ -2375,8 +2194,6 @@ extend Slp {
         return own;
     }
 
-    // Where an instruction right after value `v`'s definition goes: its block, and the instruction it
-    // runs before (NONE: the block's end).
     const fn after(self: &Self, b: &Body, v: Value) (u32, u32) {
         let k = self.def_block(v);
         let bk = b.blocks[k as usize];
@@ -2391,8 +2208,6 @@ extend Slp {
         return (k, next);
     }
 
-    // PK_PARAM pack `p`: its first lane's parameter becomes the vector, the lanes come out of it through
-    // memory at the block's start.
     fn param(self: &mut Self, b: &mut Body, p: u32) {
         let pk = self.packs[p as usize];
         let v = self.lv[pk.lane as usize];
@@ -2414,15 +2229,11 @@ extend Slp {
         }
     }
 
-    // A new vector slot of `n` bytes' address, in block `k` right before `at`.
     fn slot(self: &mut Self, b: &mut Body, k: u32, at: u32, n: u32) Value {
         let s = b.slot(n, 4);
         return self.make(b, Inst { op: O_SLOTADDR, ty: T_PTR, aux: 0, a: s, b: 0, c: 0 }, k, at, false);
     }
 
-    // The vector of term pack `p` of the sum whose root is `r`, of block `k` (`reds`): a load whose lanes the
-    // sum alone reads is made right before the root, where its add reads it, when nothing from its first
-    // lane to the root writes memory: one term's vector lives at a time, not every one. Else `vector`.
     fn term(self: &mut Self, b: &mut Body, p: u32, k: u32, r: u32) Value {
         let pk = self.packs[p as usize];
         if pk.vec != VNONE || pk.kind != PK_LOAD {
@@ -2452,7 +2263,6 @@ extend Slp {
         return v;
     }
 
-    // Pack `p`'s vector, made on first use.
     fn vector(self: &mut Self, b: &mut Body, p: u32) Value {
         let pk = self.packs[p as usize];
         if pk.vec != VNONE {
@@ -2513,9 +2323,6 @@ extend Slp {
                 }
             }
         } else if pk.kind == PK_PERM {
-            // At the user, of the source's vector: a `swizzle` of lane k from lane k ^ s; a rotation, a
-            // `shuffle` of the vector with itself from lane r on (`lv::lane_slide`); its low or high half's
-            // lanes twice each, the vector interleaved with itself.
             let va = self.vector(b, pk.a);
             if pk.b >= 2 * pk.n {
                 let op = ast::pick(pk.b == 2 * pk.n, O_VZIPLO, O_VZIPHI);
@@ -2546,8 +2353,6 @@ extend Slp {
                 true,
             );
         } else if pk.kind == PK_EXTR {
-            // At the user: the vector when its lanes are in order, else a `shuffle` of the two (lane j of the
-            // second at j + n), under a secret mark when a lane had one.
             let mut order = pk.b == VNONE;
             let mut mark = false;
             let ix = b.pool.len() as u32;
@@ -2605,8 +2410,6 @@ extend Slp {
             let v1 = self.make(b, t, fk, first, false);
             v = self.make(b, Inst { op: O_VUNZIP, ty: vt, aux: pk.a as u16, a: v0, b: v1, c: VNONE }, fk, first, false);
         } else {
-            // A splat (`splat`) right after its value's definition (out of the loops that do not define
-            // it); a gather through memory at its user.
             let mut k = pk.blk;
             let mut at = pk.at;
             if pk.kind == PK_SPLAT {
@@ -2672,7 +2475,6 @@ extend Slp {
         return v;
     }
 
-    // The constant lanes of pack `pk` as a wide constant of vector type `vt`, in block `k` before `at`.
     fn wide(self: &mut Self, b: &mut Body, pk: Pack, vt: u8, k: u32, at: u32) Value {
         let lb = type_bits(pk.ty, self.ptr);
         let nw = (pk.n * lb + 63) / 64;
@@ -2690,7 +2492,6 @@ extend Slp {
         return self.make(b, Inst { op: O_WCONST, ty: vt, aux: 0, a: w, b: nw, c: VNONE }, k, at, false);
     }
 
-    // Negate the subset of lanes selected by bitmask `nmask` in vector `v` (of `n` lanes of `ty`) in block
     fn neg_lanes(self: &mut Self, b: &mut Body, v: Value, ty: u8, n: u32, nmask: u64, k: u32, at: u32) Value {
         if nmask == 0 {
             return v;
@@ -2742,9 +2543,6 @@ extend Slp {
         return self.make(b, Inst { op: O_SUB, ty: vt, aux: 0, a: x, b: c, c: VNONE }, k, at, true);
     }
 
-    // The scalar uses of the vector parameters' lanes, in the instructions before `ni` and those made
-    // that read no vector, read the lanes out of the vectors; an edge's argument for a vector parameter
-    // stays.
     fn remap(self: &mut Self, b: &mut Body, ni: usize) {
         let n = b.insts.len();
         for i in 0..n {
@@ -2788,8 +2586,6 @@ extend Slp {
         }
     }
 
-    // Value `v`, or its lane out of a vector parameter or vectorized instruction pack when the
-    // extract dominates use site `use_i`.
     const fn lane_of_at(self: &Self, v: Value, use_i: usize, ni: usize) Value {
         if v == VNONE || (v & VFLAG) != 0 {
             return v;
@@ -2833,11 +2629,8 @@ const fn slp_inst_uses(b: &Body, t: Inst, v: Value) bool {
     return false;
 }
 
-// The lanes a pack of `got` values of `size` bytes takes, at most `n`: the widest power of two of 16 bytes
-// or more it fills, 0 when none.
 const fn fit(got: u32, n: u32, size: u32) u32 {
     let mut m = n;
-    // Each step halves `m`: at most 3 steps from 64 bytes.
     for _ in 0..3 {
         if m <= got || m * size <= VBYTES {
             break;
@@ -2847,8 +2640,6 @@ const fn fit(got: u32, n: u32, size: u32) u32 {
     return ast::pick(m <= got && m * size >= VBYTES, m, 0u32);
 }
 
-// The lane of the source PK_PERM lane `k` of `n` takes: `k ^ s` for `s` below `n`; `k` rotated by `s - n`
-// below `2 * n`; lane `k / 2` of the low half (`2 * n`) or of the high half (`2 * n + 1`).
 const fn perm_lane(n: u32, s: u32, k: u32) u32 {
     return if s < n {
         k ^ s
@@ -2859,7 +2650,6 @@ const fn perm_lane(n: u32, s: u32, k: u32) u32 {
     };
 }
 
-// The lane `perm_lane(n, s, ..)` maps to `j`: the inverse.
 const fn perm_back(n: u32, s: u32, j: u32) u32 {
     return if s < n {
         j ^ s
@@ -2868,9 +2658,6 @@ const fn perm_back(n: u32, s: u32, j: u32) u32 {
     };
 }
 
-// Whether a vector of `n` lanes of `eb` bytes moves its lanes in registers as lane k from lane
-// `perm_lane(n, s, k)` does: of 16/32/64 bytes, XOR swaps/reverses (`lv::lane_perm`) or a half's lanes
-// twice each (`O_VZIPLO`, `O_VZIPHI`); of 8, 16, 32 or 64 bytes, rotated (`lv::lane_slide`).
 const fn perm_ok(n: u32, eb: u32, s: u32) bool {
     let nb = n * eb;
     if s >= n && s < 2 * n {
@@ -2891,7 +2678,6 @@ const fn perm_ok(n: u32, eb: u32, s: u32) bool {
     return (rev || swap) && s == (rev as u32 * (m - 1) | swap as u32 * (n - m));
 }
 
-// The instructions PK_PERM pack `pk` moves its lanes with: one per step (`perm_ok`).
 const fn perm_cost(pk: Pack) u64 {
     if pk.b >= pk.n {
         return 1;
@@ -2934,7 +2720,6 @@ const fn red_minmax_ok(ty: u8, vb: u32, ct: bool) bool {
     return !ct && (ty == T_I8 || ty == T_I16 || ty == T_I32 || ty == T_I64 && vb == 64);
 }
 
-// Recognize integer `min`/`max` select: `O_SELECT(O_ICMP(cc, a, b), x, y)` where `{a, b} == {x, y}` and `a != b`.
 const fn minmax_of(b: &Body, i: u32) (u8, Value, Value) {
     let t = b.insts[i as usize];
     if t.op != O_SELECT || !is_int(t.ty) || t.ty == T_I128 || t.a == VNONE || (t.a & (VPARAM | VFLAG)) != 0 || t.b == t.c {
@@ -2979,7 +2764,6 @@ const fn red_simd_code(op: u8) u16 {
     return (core::OP_SIMD + c as u32) as u16;
 }
 
-// Whether `v` is a load of type `ty` that is not volatile.
 const fn plain_load(b: &Body, v: Value, ty: u8) bool {
     if v == VNONE || (v & (VPARAM | VFLAG)) != 0 {
         return false;
@@ -2988,8 +2772,6 @@ const fn plain_load(b: &Body, v: Value, ty: u8) bool {
     return t.op == O_LOAD && t.ty == ty && (t.aux & MEM_VOLATILE) == 0;
 }
 
-// The bits of a lane `v` of a splat or gather: 0 for VNONE (an identity lane's second operand), else a
-// constant's (`const_bits`).
 const fn lane_bits(b: &Body, v: Value) Option<u64> {
     return if v == VNONE {
         Some(0u64)
@@ -2998,7 +2780,6 @@ const fn lane_bits(b: &Body, v: Value) Option<u64> {
     };
 }
 
-// The bytes load or store `t` accesses.
 const fn access_bytes(b: &Body, t: Inst, ptr: u32) i64 {
     return type_bytes(
         if t.op == O_LOAD {
@@ -3010,13 +2791,10 @@ const fn access_bytes(b: &Body, t: Inst, ptr: u32) i64 {
     );
 }
 
-// Whether `t` may read or write memory.
 const fn touches(t: Inst) bool {
     return t.op == O_LOAD || writes_memory(t);
 }
 
-// The vector, lane and secret mark of lane value `v` of `b`: an extract (`O_VEXTRACT`), under a secret
-// mark or not; VNONE else.
 const fn extract_src(b: &Body, v: Value) (Value, u32, bool) {
     if v == VNONE || (v & (VPARAM | VFLAG)) != 0 {
         return VNONE, 0, false;
@@ -3037,10 +2815,6 @@ const fn extract_src(b: &Body, v: Value) (Value, u32, bool) {
     return t.a, t.aux as u32, mark;
 }
 
-// ---- Formal legality proofs ----
-
-// `fit` selects either 0 or a valid power-of-two lane count `m` within `got` and `n` covering at least
-// `VBYTES` bytes, and always succeeds when `got * size >= VBYTES`.
 spec fn fit_valid(got: u32, n: u32, size: u32, m: u32) bool {
     return (m == 0 || m <= got && m <= n && m as u64 * size as u64 >= VBYTES as u64 && (m & m - 1) == 0) && (got as u64 * size as u64 >= VBYTES as u64 ==> m != 0);
 }
@@ -3135,8 +2909,6 @@ lemma slp_fit_valid_8(got: u32, n: u32)
     }
 }
 
-// `perm_lane` and `perm_back` are in-bounds mutual inverses on `0..n` for every XOR permutation (`s < n`)
-// and lane rotation (`n <= s < 2 * n`) when `n` is a power of two (2, 4, 8, 16).
 lemma slp_perm_bijection(n: u32, s: u32, k: u32)
     requires n == 2 || n == 4 || n == 8 || n == 16
     requires s < 2 * n
@@ -3166,7 +2938,6 @@ lemma slp_perm_bijection(n: u32, s: u32, k: u32)
     }
 }
 
-// Low-half and high-half zip permutations (`2 * n` and `2 * n + 1`) stay within `0..n`.
 lemma slp_perm_zip_bounds(n: u32, s: u32, k: u32)
     requires n == 2 || n == 4 || n == 8 || n == 16
     requires s == 2 * n || s == 2 * n + 1
@@ -3180,8 +2951,6 @@ lemma slp_perm_zip_bounds(n: u32, s: u32, k: u32)
     }
 }
 
-// Contiguous lane addresses `base + off + q * size` are strictly ordered, pairwise byte-disjoint for
-// distinct lanes `q1 != q2`, and cover `[base + off, base + off + n * size)`.
 lemma slp_contig_offsets(base: int, off: int, size: int, n: int, q1: int, q2: int, b1: int, b2: int)
     requires size > 0 && n > 0
     requires 0 <= q1 && q1 < n && 0 <= q2 && q2 < n
@@ -3198,8 +2967,6 @@ lemma slp_contig_offsets(base: int, off: int, size: int, n: int, q1: int, q2: in
     }
 }
 
-// Same-base disjointness in `apart`: if `[ox, ox + sx)` and `[oy, oy + sy)` do not overlap, no byte
-// accessed by `x` equals any byte accessed by `y`.
 lemma slp_apart_disjoint(base: int, ox: int, sx: int, oy: int, sy: int, bx: int, by: int)
     requires sx > 0 && sy > 0
     requires 0 <= bx && bx < sx && 0 <= by && by < sy
@@ -3207,7 +2974,6 @@ lemma slp_apart_disjoint(base: int, ox: int, sx: int, oy: int, sy: int, bx: int,
     ensures base + ox + bx != base + oy + by
 {}
 
-// Commutative operand reordering in `build` (`slp_comm_op`) is bit-exact for integer operations.
 lemma slp_comm_swap_int(a32: u32, b32: u32, a64: u64, b64: u64)
     ensures a32.wrapping_add(b32) == b32.wrapping_add(a32)
     ensures a32.wrapping_mul(b32) == b32.wrapping_mul(a32)
@@ -3221,7 +2987,6 @@ lemma slp_comm_swap_int(a32: u32, b32: u32, a64: u64, b64: u64)
     ensures (a64 ^ b64) == (b64 ^ a64)
 {}
 
-// Identity lanes (`identity`): `add`, `sub`, `or` and `xor` with right operand `0` preserve every lane.
 lemma slp_identity_lanes(x32: u32, x64: u64)
     ensures x32.wrapping_add(0) == x32
     ensures x32.wrapping_sub(0) == x32
@@ -3233,7 +2998,6 @@ lemma slp_identity_lanes(x32: u32, x64: u64)
     ensures (x64 ^ 0) == x64
 {}
 
-// Shared-condition select (`O_SELECT` in `isomorphic`/`vector`): lane-wise equivalence.
 lemma slp_select_shared_cond(c: bool, a0: u64, a1: u64, b0: u64, b1: u64)
     ensures c ==> if c {
         a0
@@ -3255,7 +3019,6 @@ lemma slp_select_shared_cond(c: bool, a0: u64, a1: u64, b0: u64, b1: u64)
     } == b1
 {}
 
-// Exact associativity and commutativity of 32-bit wrapping multiplication (`O_MUL` reductions).
 lemma slp_mul32_ac(a: u32, b: u32, c: u32)
     ensures a.wrapping_mul(b) == b.wrapping_mul(a)
     ensures a.wrapping_mul(b).wrapping_mul(c) == a.wrapping_mul(b.wrapping_mul(c))
@@ -3270,8 +3033,6 @@ lemma slp_mul32_ac(a: u32, b: u32, c: u32)
     arith::mod_mul(ai, bi * ci, m);
 }
 
-// Reduction chunking (`red_seeds` / `emit`): folding 8 terms in two 4-lane vectors combined lane-wise,
-// reduced horizontally, plus a scalar tail equals left-to-right scalar evaluation.
 lemma slp_red_chunk_add_u32(a0: u32, a1: u32, a2: u32, a3: u32, b0: u32, b1: u32, b2: u32, b3: u32, tail: u32)
     ensures a0.wrapping_add(b0).wrapping_add(a1.wrapping_add(b1)).wrapping_add(
         a2.wrapping_add(b2).wrapping_add(a3.wrapping_add(b3)),
@@ -3340,7 +3101,6 @@ lemma slp_red_chunk_equiv_u64(a0: u64, a1: u64, b0: u64, b1: u64, tail: u64)
     ensures (a0 ^ b0 ^ (a1 ^ b1) ^ tail) == (a0 ^ a1 ^ b0 ^ b1 ^ tail)
 {}
 
-// Strict IEEE-754 float addition and multiplication are not associative, justifying `self.assoc` in `red_op_ok`.
 lemma slp_ieee_float_non_assoc()
     ensures 1.0e20f32 + -1.0e20f32 + 1.0f32 != 1.0e20f32 + (-1.0e20f32 + 1.0f32)
     ensures 1.0e20f64 + -1.0e20f64 + 1.0f64 != 1.0e20f64 + (-1.0e20f64 + 1.0f64)
@@ -3348,7 +3108,6 @@ lemma slp_ieee_float_non_assoc()
     ensures 1.0e200f64 * 1.0e200f64 * 1.0e-200f64 != 1.0e200f64 * (1.0e200f64 * 1.0e-200f64)
 {}
 
-// `wide` bit-packing places distinct lanes into disjoint bit ranges within 64-bit words.
 lemma slp_wide_bit_layout(q1: u32, q2: u32, lb: u32, n: u32)
     requires lb == 8 || lb == 16 || lb == 32 || lb == 64
     requires n <= 64
@@ -3369,8 +3128,6 @@ lemma slp_wide_bit_layout(q1: u32, q2: u32, lb: u32, n: u32)
     }
 }
 
-// Conditional two's-complement lane negation (`neg_lanes` in `emit` and `PK_ALTOP`):
-// `(v ^ 0) - 0 == v` and `(v ^ ~0) - (~0) == 0 - v` in wrapping 32-bit and 64-bit arithmetic.
 lemma slp_cond_neg_i32(v: u32)
     ensures (v ^ 0u32).wrapping_sub(0u32) == v
     ensures (v ^ 0xFFFFFFFFu32).wrapping_sub(0xFFFFFFFFu32) == 0u32.wrapping_sub(v)
@@ -3381,10 +3138,6 @@ lemma slp_cond_neg_i64(v: u64)
     ensures (v ^ 0xFFFFFFFFFFFFFFFFu64).wrapping_sub(0xFFFFFFFFFFFFFFFFu64) == 0u64.wrapping_sub(v)
 {}
 
-// Strict IEEE-754 float subtraction equivalence (`PK_ALTOP` `fadd`/`fsub` via sign-bit XOR `neg_lanes`):
-// for all finite `f32` and `f64` (including `+0.0` and `-0.0`), `a - b == a + (-b)` holds bit-exactly
-// even without `FM_ASSOC`, `(a - b).is_nan() == (a + -b).is_nan()` holds for all floats (including
-// infinities and NaNs), and XOR with the IEEE-754 sign bit flips only the sign bit (involution).
 lemma slp_fsub_eq_fadd_neg_f32(a: f32, b: f32, bits: u32)
     ensures a.is_finite() && b.is_finite() ==> a - b == a + -b
     ensures (a - b).is_nan() == (a + -b).is_nan()
@@ -3401,8 +3154,6 @@ lemma slp_fsub_eq_fadd_neg_f64(a: f64, b: f64, bits: u64)
     ensures ((bits ^ 0x8000000000000000u64) & 0x7FFFFFFFFFFFFFFFu64) == (bits & 0x7FFFFFFFFFFFFFFFu64)
 {}
 
-// Mixed-sign straight-line reductions (`red_seeds` + `neg_lanes`):
-// subtracting a sum or mixing `+`/`-` equals summing the lane-negated terms in wrapping arithmetic.
 lemma slp_mixed_sign_red_equiv_u32(a: u32, b: u32, c: u32, d: u32)
     ensures a.wrapping_add(b).wrapping_sub(c.wrapping_add(d)) == a.wrapping_add(b).wrapping_add(0u32.wrapping_sub(c)).wrapping_add(
         0u32.wrapping_sub(d),
@@ -3412,8 +3163,6 @@ lemma slp_mixed_sign_red_equiv_u32(a: u32, b: u32, c: u32, d: u32)
     )
 {}
 
-// Alternating add/sub pack (`PK_ALTOP`): applying conditional negation to `b` and adding equals
-// lane-wise `O_ADD` / `O_SUB` for any lane sign mask.
 spec fn slp_alt_lane(a: u32, b: u32, sub: bool) u32 {
     return a.wrapping_add(
         (b ^ if sub {

@@ -1,22 +1,7 @@
-// Core effect and range-fact service over one final elaborated CoreBody. Three layers, each usable
-// alone:
-//
-// 1. Memory effects (`stmt_effect`, `term_effect`): what one statement or terminator can write, as
-//    a pure function of the body. A verified intrinsic call (`Terminator.intr`) has its exact effect;
-//    inline assembly is an unknown heap write plus its output places.
-// 2. Version tracking for a forward walk in reverse postorder (`Facts`): a value fact is keyed by
-//    (local, version), where the version bumps on every write of the local, and a collection
-//    fact by (place, heap, base, path and buffer generations): a write into one field of a base
-//    spares the others, a write into a view's element buffer spares every header out of heap
-//    memory, and an unknown write cannot reach a local whose address never escaped. A block
-//    entered from other paths than the one the walk came from bumps every local written since its
-//    immediate dominator ended, and a loop header bumps every local, base and heap the loop can
-//    write, so a version names one value on every path. Copy, affine and reference bindings, the
-//    escape set (one scan of the body before the walk) and the call and drop transparency rules
-//    live here.
-// 3. Integer facts (`IFact`): per local, a wrapped interval, a stride and known bits, solved on
-//    demand by one intraprocedural worklist in reverse postorder over block-entry states. Every
-//    table has a fixed bound; an overflow makes the fact unknown and sets `ilimited`.
+// Core IR memory-effect, value-version, and integer-interval fact service over one elaborated `CoreBody`.
+// Provides three layers consumed by `ir::bce` and `ir::h2s`: pure per-op memory effects (`stmt_effect`,
+// `term_effect`), RPO forward-walk version/generation tracking (`Facts`), and a bounded on-demand
+// intraprocedural interval/stride/known-bits solver (`IFact`). Tables have fixed bounds and degrade to unknown.
 import ast::ast as *;
 import lexer::token_type as tt;
 import ir::core as ir;
@@ -24,20 +9,18 @@ import ir::layout as lay;
 import ir::capture as cap;
 import module::loader as loader;
 
-// ---- memory effects --------------------------------------------------------------------------------
-
-pub(package) const EF_NONE: u8 = 0; // reads at most
-pub(package) const EF_WRITE: u8 = 1; // writes place `a` (a whole local, an interior, or through a deref)
-pub(package) const EF_PTR: u8 = 2; // writes through pointer operand `a` (a memory or atomic intrinsic, a vector or volatile store)
-pub(package) const EF_SYNC: u8 = 3; // writes nothing, but an ordered atomic makes other threads' writes visible
-pub(package) const EF_CALL: u8 = 4; // an unknown call: the heap, statics, escaped storage and the `roots`
-pub(package) const EF_DROP: u8 = 5; // drops place `a`: its ownership tree, or what a call reaches
-pub(package) const EF_ASM: u8 = 6; // inline assembly: an unknown heap write plus the output places' `roots`
+/// Memory effect kinds returned by `stmt_effect` and `term_effect`.
+pub(package) const EF_NONE: u8 = 0; /// reads at most
+pub(package) const EF_WRITE: u8 = 1; /// writes place `a`
+pub(package) const EF_PTR: u8 = 2; /// writes through pointer operand `a` (memory/atomic/vector/volatile store)
+pub(package) const EF_SYNC: u8 = 3; /// ordered atomic synchronization without local write
+pub(package) const EF_CALL: u8 = 4; /// opaque call writing heap, statics, escaped roots, and `roots`
+pub(package) const EF_DROP: u8 = 5; /// drops place `a`
+pub(package) const EF_ASM: u8 = 6; /// inline assembly: opaque heap write plus output `roots`
 
 const ROOTS_MAX: u32 = 16;
 
-/// One statement's or terminator's memory effect. `roots` are locals the operation can write as a
-/// whole (passed by mutable reference, or an assembly output); `over` means more than fit.
+/// Memory effect of one statement or terminator; `over` flags overflow past `roots[16]`.
 pub(package) struct Effect {
     pub(package) roots: [u32; 16],
     pub(package) a: u32,
@@ -64,10 +47,7 @@ const fn push_root(e: &mut Effect, l: u32) {
     e.n += 1;
 }
 
-/// The effect of statement `s`. A vector store (`SM_WRITE`: `SIMD_STORE`, `SIMD_STORE_RAW`; and
-/// `SM_WRITE_LANES`: the masked, scatter and compressing stores, one element per active lane at a
-/// lane-dependent address) writes through operand 0, a slice, a pointer or an array of pointers; a
-/// vector load only reads through it.
+/// Compute the pure memory effect of statement `s` in `b`.
 pub(package) fn stmt_effect(b: &ir::CoreBody, s: &ir::Statement) Effect {
     if s.kind != ir::ST_ASSIGN {
         return effect(EF_NONE, ir::IR_NONE);
@@ -94,7 +74,6 @@ pub(package) fn stmt_effect(b: &ir::CoreBody, s: &ir::Statement) Effect {
     return effect(EF_WRITE, s.place);
 }
 
-// A constant memory-order operand naming Relaxed (0): the atomic orders nothing.
 const fn relaxed(b: &ir::CoreBody, opid: u32) bool {
     let op = b.operand(opid);
     if op.kind != ir::OP_CONST {
@@ -123,8 +102,6 @@ const fn prelude_single_arg_name<'a>(pkg: &'a loader::Package, b: &ir::CoreBody,
     return md.source.as_str().slice(ns.start as usize, ns.end as usize);
 }
 
-/// True when `t` calls the borrow-pure prelude length getter `fn len(&self)` on a place: its shared
-/// receiver cannot mutate the collection.
 pub(package) const fn is_prelude_len_call(pkg: &loader::Package, b: &ir::CoreBody, t: &ir::Terminator) bool {
     return prelude_single_arg_name(pkg, b, t) == "len";
 }
@@ -133,9 +110,6 @@ pub(package) const VIEW_NONE: u8 = 0;
 pub(package) const VIEW_SHARED: u8 = 1;
 pub(package) const VIEW_MUT: u8 = 2;
 
-/// Whether `t` calls a prelude view getter (`as_slice`, `as_mut_slice`, `as_str`) whose result has
-/// `result.len() == self.len()` and writes no memory: `VIEW_SHARED` for `&self` getters, `VIEW_MUT`
-/// for `&mut self` getters, else `VIEW_NONE`.
 pub(package) const fn is_prelude_view_call(pkg: *const loader::Package, b: &ir::CoreBody, t: &ir::Terminator) u8 {
     let pk = unsafe &*pkg;
     let name = prelude_single_arg_name(pk, b, t);
@@ -164,8 +138,6 @@ pub(package) const fn is_prelude_view_call(pkg: *const loader::Package, b: &ir::
     return VIEW_NONE;
 }
 
-/// Whether argument `i` of call `t` is an elided automatic borrow that the callee changes: a place of
-/// the value's type (`v` of `v.pop()`) for a parameter the callee declares `&mut`.
 pub(package) const fn elided_mut(pkg: &loader::Package, b: &ir::CoreBody, t: &ir::Terminator, i: u32) bool {
     let op = b.operand(b.oper_arg((t.args_start + i) as usize));
     if op.kind == ir::OP_CONST || op.ty == TYPE_NONE || t.callee.node == NODE_NONE || Ast::in_body(t.callee.node) {
@@ -192,12 +164,12 @@ pub(package) const fn elided_mut(pkg: &loader::Package, b: &ir::CoreBody, t: &ir
     return py.kind == TypeKind::TYPE_REFERENCE && py.qualifier == TypeQualifier::TYPE_QUAL_MUT as u8;
 }
 
-/// The effect of terminator `t`. A call's destinations are written after its effect.
+/// Compute the memory effect of terminator `t` in `b` (call destination writes apply afterwards).
 pub(package) fn term_effect(pkg: &loader::Package, b: &ir::CoreBody, t: &ir::Terminator) Effect {
     if t.kind == ir::TM_DROP {
         let k = pkg.module_ast_const(b.module).type_at(b.place(t.a).ty).kind;
         if k == TypeKind::TYPE_BUILTIN || k == TypeKind::TYPE_POINTER || k == TypeKind::TYPE_REFERENCE {
-            return effect(EF_NONE, ir::IR_NONE); // no drop glue runs
+            return effect(EF_NONE, ir::IR_NONE);
         }
         return effect(EF_DROP, t.a);
     }
@@ -224,7 +196,6 @@ pub(package) fn term_effect(pkg: &loader::Package, b: &ir::CoreBody, t: &ir::Ter
     if is_prelude_len_call(pkg, b, t) {
         return effect(EF_NONE, ir::IR_NONE);
     }
-    // A foreign function's memory annotation states all it touches.
     let ma = call_access(pkg, b, t);
     if ma.kind == MA_READ {
         return effect(EF_NONE, ir::IR_NONE);
@@ -252,16 +223,11 @@ pub(package) fn term_effect(pkg: &loader::Package, b: &ir::CoreBody, t: &ir::Ter
     return e;
 }
 
-/// The memory access a call states through its callee's annotation (`@reads`, `@writes`,
-/// `@lane_access` on a foreign function or an `@intrinsic` binding).
-pub(package) const MA_NONE: u8 = 0; // no annotation
-pub(package) const MA_READ: u8 = 1; // reads `bytes` bytes through argument `arg`, nothing else
-pub(package) const MA_WRITE: u8 = 2; // writes `bytes` bytes through argument `arg`, and may read through it
-pub(package) const MA_LANES: u8 = 3; // touches memory in active lanes at lane-dependent addresses: unknown
+pub(package) const MA_NONE: u8 = 0;
+pub(package) const MA_READ: u8 = 1;
+pub(package) const MA_WRITE: u8 = 2;
+pub(package) const MA_LANES: u8 = 3;
 
-/// One stated access (`call_access`): `arg` is the pointer argument's operand; the byte count is
-/// `bytes`, or with `bytes_node` set the annotation's expression over the callee's parameters, node
-/// `bytes_node` of module `module`, which every call evaluates with its arguments.
 pub(package) struct MemAccess {
     pub(package) kind: u8,
     pub(package) arg: u32,
@@ -270,7 +236,6 @@ pub(package) struct MemAccess {
     pub(package) module: ModuleId,
 }
 
-/// The memory access call `t` states through its callee's annotation; MA_NONE without one.
 pub(package) fn call_access(pkg: &loader::Package, b: &ir::CoreBody, t: &ir::Terminator) MemAccess {
     let mut ma = MemAccess { kind: MA_NONE, arg: ir::IR_NONE, bytes: 0, bytes_node: NODE_NONE, module: t.callee.module };
     if t.kind != ir::TM_CALL || t.callee.node == NODE_NONE || Ast::in_body(t.callee.node) {
@@ -284,7 +249,6 @@ pub(package) fn call_access(pkg: &loader::Package, b: &ir::CoreBody, t: &ir::Ter
         ma.kind = MA_LANES;
         return ma;
     }
-    // A write states the call's effect where a function also reads.
     let ks: [AttrKind; 2] = [AttrKind::ATTR_C_WRITES, AttrKind::ATTR_C_READS];
     for k in ks {
         let at = switch a.attr_ref(t.callee.node, k) {
@@ -309,11 +273,9 @@ pub(package) fn call_access(pkg: &loader::Package, b: &ir::CoreBody, t: &ir::Ter
     return ma;
 }
 
-// ---- version tracking --------------------------------------------------------------------------------
-
-/// A resolved operand key: a constant, or (local, version) plus an affine constant offset, or opaque.
-/// Two local keys with equal (l, v, off) name the SAME run-time value (identical expressions over the
-/// same definition), also when the addition wrapped. No order is derived from two different offsets.
+/// Resolved value identity: a constant, `(local, version) + off`, or opaque.
+/// Equal `(l, v, off)` keys denote identical runtime values (even under wrapping), but different
+/// offsets imply no arithmetic order without overflow proof.
 pub(package) struct VKey {
     pub(package) c: i64,
     pub(package) off: i64,
@@ -327,19 +289,14 @@ pub(package) const fn vkey_none() VKey {
     return VKey { is_const: false, c: 0, is_local: false, l: 0, v: 0, off: 0 };
 }
 
-// Per-local bindings, each stamped with the version of its OWNER local at definition time so a
-// redefinition invalidates it without a sweep.
 pub(package) struct CopyBind {
     pub(package) src: u32,
     pub(package) src_v: u32,
     pub(package) my_v: u32,
     pub(package) ok: bool,
 }
-// dest = src + c (usize only; c may be negative for a Minus form)
-// A recent integer read `l = copy p` (`l` at version `v`) of place `pl` at the generations then.
 const READS_MAX: usize = 16;
 
-// A recent numeric cast `d = x as ty` (`d` at version `dv`) of value key `k`.
 pub(package) struct CastEnt {
     pub(package) k: VKey,
     pub(package) ty: TypeId,
@@ -370,45 +327,33 @@ pub(package) struct RefBind {
     pub(package) ok: bool,
 }
 
-/// Place identities with this bit set are SYNTHETIC: the low bits name the reference LOCAL a
-/// `[r, deref, .len]` read routed through. Two synthetic identities match on equal ids only.
+/// High-bit tag marking a synthetic place identity (low bits hold the reference local of `[r, deref, .len]`).
 pub(package) const SYNTH_PL: u32 = 0x80000000u32;
 
-/// The starting capacity of the per-local, per-block and per-statement tables (`Facts`, `bce::Bce`):
-/// about a small body's size (the self-build averages about 100 locals and 110 blocks per checked
-/// body). A context keeps its tables across bodies, so each grows to its largest body's (2,100 at
-/// most) once per worker; a larger start costs each of a context's 70 tables at once.
+// Initial table capacity sized for a typical small body so each worker's ~70 tables avoid upfront bloat
+// while growing once to the largest body seen.
 pub(package) const TABLE_MIN: usize = 64;
 
-// Fixed bounds: the exposed scalars a heap write kills, the escaped roots, the loop-header scan work, the integer facts a block-entry state keeps, the entry-state pool and
-// the solver's block visits.
 const EXPOSED_MAX: usize = 64;
 const ESC_MAX: usize = 16;
 const IWIDTH_MAX: usize = 64;
 const IPOOL_MAX: usize = 65536;
 const PKILL_MAX: usize = 256;
 
-// One loop-scan write: k 0 rekeys local `a`, 1 also its base generation, 2 writes place `p` of base
-// `a`.
 pub(package) struct LOp {
     pub(package) a: u32,
     pub(package) p: u32,
     pub(package) k: u8,
 }
 
-// A write that reached only the subtree of place `pl` (base `base`), at path generation `pg`.
 pub(package) struct PKill {
     pub(package) base: u32,
     pub(package) pg: u32,
     pub(package) pl: u32,
 }
 
-// ---- integer facts -----------------------------------------------------------------------------------
-
-/// A wrapped integer fact of one local at its type's width: the value lies in [lo, hi] (sign and
-/// magnitude: `ln`/`hn` mark a negative bound), is `ph + k * st` for some integer k (`st` 1 = no
-/// stride; an exact fact has lo == hi), and has the bits of `kz` clear and the bits of `ko` set (two's
-/// complement at the width). `wid` marks a fact a loop-header widening changed.
+/// Per-local integer abstract value: signed-magnitude interval `[lo, hi]` (`ln`/`hn` sign bits),
+/// stride/phase `ph + k * st` (`st == 1` unstrided), and two's-complement known-zero/known-one masks `kz`/`ko`.
 pub(package) struct IFact {
     pub(package) lo: u64,
     pub(package) hi: u64,
@@ -426,9 +371,6 @@ pub(package) struct IEnt {
     pub(package) l: u32,
 }
 
-// A mathematical integer in [-2^64 + 1, 2^64 - 1]: sign and magnitude. Every type range fits, so the
-// transfer functions compute exactly and test the target range; a magnitude overflow is out of every
-// range.
 struct Z {
     pub(package) m: u64,
     pub(package) n: bool,
@@ -478,7 +420,6 @@ const fn zmul(a: Z, b: Z, ok: &mut bool) Z {
     return zk(p, a.n != b.n);
 }
 
-// The residue of `a` modulo `m` (m >= 1), in [0, m).
 const fn zres(a: Z, m: u64) u64 {
     let r = a.m % m;
     if a.n && r != 0 {
@@ -527,14 +468,12 @@ const fn fhi(f: &IFact) Z {
     return zk(f.hi, f.hn);
 }
 
-/// The unknown fact at width `w`.
 pub(package) const fn itop(w: u32, sg: bool) IFact {
     let a = tmin(w, sg);
     let c = tmax(w, sg);
     return IFact { lo: a.m, ln: a.n, hi: c.m, hn: c.n, kz: 0, ko: 0, st: 1, ph: 0, wid: false };
 }
 
-// The bit pattern of value `v` at width `w`.
 const fn zbits(v: Z, w: u32) u64 {
     if v.n {
         return v.m.wrapping_neg() & wmask(w);
@@ -542,25 +481,21 @@ const fn zbits(v: Z, w: u32) u64 {
     return v.m & wmask(w);
 }
 
-/// The exact fact for value `v` at width `w`.
 const fn iconst(v: Z, w: u32) IFact {
     let bits = zbits(v, w);
     return IFact { lo: v.m, ln: v.n, hi: v.m, hn: v.n, kz: ~bits & wmask(w), ko: bits, st: 1, ph: 0, wid: false };
 }
 
-/// Is the fact exact (one value)?
 pub(package) const fn iexact(f: &IFact) bool {
     return f.lo == f.hi && f.ln == f.hn;
 }
 
-/// Does `f` carry nothing at width `w`?
 const fn iis_top(f: &IFact, w: u32, sg: bool) bool {
     let a = tmin(w, sg);
     let c = tmax(w, sg);
     return f.lo == a.m && f.ln == a.n && f.hi == c.m && f.hn == c.n && ((f.kz | f.ko) & wmask(w)) == 0 && f.st <= 1;
 }
 
-// Set `f`'s interval to [a, c]; false when a > c (an empty set: the path cannot run).
 const fn iset(f: &mut IFact, a: Z, c: Z) bool {
     f.lo = a.m;
     f.ln = a.n;
@@ -569,7 +504,6 @@ const fn iset(f: &mut IFact, a: Z, c: Z) bool {
     return zle(a, c);
 }
 
-// The count of low bits `f` knows.
 const fn known_low(f: &IFact, w: u32) u32 {
     let k = ~(f.kz | f.ko);
     let t = k.trailing_zeros() as u32;
@@ -579,7 +513,6 @@ const fn known_low(f: &IFact, w: u32) u32 {
     return t;
 }
 
-// The stride and phase of `f` (an exact fact has stride 0 and its value as phase, in Z).
 const fn sres(f: &IFact, m: u64) u64 {
     if iexact(f) {
         return zres(flo(f), m);
@@ -587,7 +520,6 @@ const fn sres(f: &IFact, m: u64) u64 {
     return f.ph % m;
 }
 
-/// The stride `f` proves (0 = exact).
 pub(package) const fn istride(f: &IFact) u64 {
     if iexact(f) {
         return 0;
@@ -595,8 +527,6 @@ pub(package) const fn istride(f: &IFact) u64 {
     return f.st;
 }
 
-// The stride and phase after a possible wrap at width `w`: a stride survives only when it divides
-// 2^w (a power of two no larger).
 const fn wrap_stride(f: &mut IFact, w: u32) {
     if f.st <= 1 {
         return;
@@ -607,8 +537,6 @@ const fn wrap_stride(f: &mut IFact, w: u32) {
     }
 }
 
-// The fact for the exact Z interval [a, c] computed with `ok` (no host overflow), clipped to the
-// width: out of range means the operation can wrap, so the interval is the type's.
 const fn ifit(f: &mut IFact, a: Z, c: Z, ok: bool, w: u32, sg: bool) {
     if ok && zle(tmin(w, sg), a) && zle(c, tmax(w, sg)) {
         let _ = iset(f, a, c);
@@ -618,7 +546,6 @@ const fn ifit(f: &mut IFact, a: Z, c: Z, ok: bool, w: u32, sg: bool) {
     wrap_stride(f, w);
 }
 
-// Known bits of an exact interval.
 const fn exact_bits(f: &mut IFact, w: u32) {
     if iexact(f) {
         let bits = zbits(flo(f), w);
@@ -627,7 +554,6 @@ const fn exact_bits(f: &mut IFact, w: u32) {
     }
 }
 
-// The low bits of `a + b` (`neg`: `a - b`) both operands know.
 const fn add_bits(a: &IFact, b: &IFact, neg: bool, w: u32) IFact {
     let mut r = itop(w, false);
     let t = known_low(a, w).min(known_low(b, w));
@@ -645,7 +571,6 @@ const fn add_bits(a: &IFact, b: &IFact, neg: bool, w: u32) IFact {
     return r;
 }
 
-// The stride of `a + b` (`neg`: `a - b`), before the wrap rule.
 const fn add_stride(r: &mut IFact, a: &IFact, b: &IFact, neg: bool) {
     let sa = istride(a);
     let sb = istride(b);
@@ -665,7 +590,6 @@ const fn add_stride(r: &mut IFact, a: &IFact, b: &IFact, neg: bool) {
     };
 }
 
-// The join (hull) of `a` and `b`.
 const fn ijoin(a: &IFact, b: &IFact) IFact {
     let mut r = *a;
     let lo = if zlt(flo(b), flo(a)) {
@@ -685,7 +609,6 @@ const fn ijoin(a: &IFact, b: &IFact) IFact {
     if iexact(&r) {
         return r;
     }
-    // strides: the gcd of both strides and the phase difference
     let mut m: u64 = 0;
     if iexact(a) && iexact(b) {
         let mut ok = true;
@@ -720,21 +643,20 @@ const fn ieq(a: &IFact, b: &IFact) bool {
     return a.lo == b.lo && a.ln == b.ln && a.hi == b.hi && a.hn == b.hn && a.kz == b.kz && a.ko == b.ko && a.st == b.st && a.ph == b.ph && a.wid == b.wid;
 }
 
-// The cmp binding of an in-block comparison `t = a OP b`, valid until t, a or b is written.
 pub(package) struct CmpRec {
     pub(package) t: u32,
-    pub(package) a: u32, // operand ids
+    pub(package) a: u32,
     pub(package) b: u32,
-    pub(package) la: u32, // their whole locals, or IR_NONE
+    pub(package) la: u32,
     pub(package) lb: u32,
     pub(package) op: u8,
 }
 
+/// Reusable per-worker CFG, version/generation, escape, and integer-interval analysis state.
+/// Reset per body via `begin`; internal table capacities persist across bodies.
 pub(package) struct Facts {
     pub(package) pkg: *const loader::Package,
-    pub(package) pw: u32, // the target's pointer width in bits
-    // CFG: reverse postorder over the reachable blocks, the RPO index of each block (IR_NONE when
-    // unreachable), the predecessor lists, the forward predecessor counts and immediate dominators.
+    pub(package) pw: u32,
     pub(package) rpo: Vector<u32>,
     pub(package) rpo_of: Vector<u32>,
     pub(package) npred: Vector<u32>,
@@ -744,54 +666,38 @@ pub(package) struct Facts {
     pub(package) idom: Vector<u32>,
     pub(package) seen: Vector<u8>,
     pub(package) succs: Vector<u32>,
-    pub(package) backs: Vector<u64>, // back edges: source << 32 | target
+    pub(package) backs: Vector<u64>,
     pub(package) sstart: Vector<u32>,
     pub(package) stack: Vector<u64>,
-    // versions and generations
     pub(package) lver: Vector<u32>,
     pub(package) vclock: u32,
     pub(package) vfloor: u32,
     pub(package) basegen: Vector<u32>,
     pub(package) heapgen: u32,
-    // writes into the element buffer of a prelude view (bumped by every heap write too): only a place
-    // heap memory may hold (`resident`) can change by one
     pub(package) bufgen: u32,
-    // path generations: a write into one subtree of a base bumps `pgen[base]` and logs the subtree;
-    // a place identity captured at path generation g survives the logged kills after g that do
-    // not overlap it
     pub(package) pgen: Vector<u32>,
     pub(package) pkills: Vector<PKill>,
     pub(package) copyof: Vector<CopyBind>,
-    pub(package) constof: Vector<AffBind>, // `x = c`: the constant in `c` (`src` unused)
-    // the latest READS_MAX integer field reads: a read of the same place at the same generations
-    // is a copy of the earlier one (`rd_next` is the slot the next read takes)
+    pub(package) constof: Vector<AffBind>,
     pub(package) reads: Vector<ReadEnt>,
     pub(package) rd_next: usize,
-    pub(package) casts: Vector<CastEnt>, // the latest numeric casts, the same way (`cast_copy`)
+    pub(package) casts: Vector<CastEnt>,
     pub(package) cs_next: usize,
-    // the last `apply_stmt`'s cast repeats one whose local died: that local and version
     pub(package) cast_prev: u32,
     pub(package) cast_prev_v: u32,
-    // a prelude view built by a struct literal: its `len` field holds `src`; a `len` read of such a
-    // view: its value is `src` (`view_len`)
     pub(package) lenval: Vector<CopyBind>,
-    pub(package) views: bool, // some view of this body was built by a struct literal: `view_len` can answer
+    pub(package) views: bool,
     pub(package) affof: Vector<AffBind>,
     pub(package) refof: Vector<RefBind>,
-    // the written locals in walk order (a log), and each block's log length when the walk left it
     pub(package) wlog: Vector<u32>,
-    pub(package) wold: Vector<u32>, // per `wlog` entry: the local's version before the write
+    pub(package) wold: Vector<u32>,
     pub(package) clk_end: Vector<u32>,
-    pub(package) bst: Vector<u32>, // dedupe stamps of one bump batch
+    pub(package) bst: Vector<u32>,
     pub(package) bstamp: u32,
-    // loop-header scan: block marks, the loop's blocks, the remaining scan work
     pub(package) lmark: Vector<u32>,
     pub(package) lstamp: u32,
     pub(package) lblocks: Vector<u32>,
-    pub(package) lkilled: bool, // the last `loop_bump` bumped every local
-    // the dominator tree's preorder and postorder numbers per reachable block (`dominates`), built
-    // on demand (`build_doms`) with its child lists and scratch; `dom_ok` false when no dominator is
-    // trusted
+    pub(package) lkilled: bool,
     pub(package) dpre: Vector<u32>,
     pub(package) dpost: Vector<u32>,
     pub(package) dhead: Vector<u32>,
@@ -799,46 +705,32 @@ pub(package) struct Facts {
     pub(package) dstk: Vector<u32>,
     pub(package) dom_ok: bool,
     pub(package) dom_built: bool,
-    // per-block loop-scan summaries (lsummarize): op ranges into `lops` (start IR_NONE = not yet),
-    // flags, and the flags of the block being summarized
     pub(package) lops: Vector<LOp>,
     pub(package) lsum_s: Vector<u32>,
     pub(package) lsum_n: Vector<u32>,
     pub(package) lsum_f: Vector<u8>,
     pub(package) lfl: u8,
     pub(package) scan_left: i64,
-    // the single definition of a local (statement id) or IR_NONE
     pub(package) def1: Vector<u32>,
     pub(package) ndef: Vector<u8>,
-    // exposure: scalar locals whose storage a pointer or a call can write (address taken mutably, or
-    // a static); `expover` when more than EXPOSED_MAX, which makes all of them opaque
     pub(package) exposed: Vector<bool>,
     pub(package) explist: Vector<u32>,
     pub(package) expover: bool,
     pub(package) esc_use: Vector<bool>,
-    // statements an escape or an interval proof may start from, found by the definition scan
     pub(package) ecand: Vector<u32>,
     pub(package) gcand: Vector<u32>,
     pub(package) grem: bool,
-    // a panic guard's comparison against a constant of 2 or more (an inlined `Array::index`): its
-    // destination local holds `gstamp` in `gmark` (marked by `bce`), `gcount` of them
     pub(package) gmark: Vector<u32>,
     pub(package) gstamp: u32,
     pub(package) gcount: u32,
-    pub(package) clast: u32, // the reverse postorder index of the last block with a check, IR_NONE without one
-    // locals that may hold a borrow of a deref-free place (a local's own storage)
+    pub(package) clast: u32,
     pub(package) holds: Vector<bool>,
-    // locals a slice views: their storage is a view's element buffer
     pub(package) bufexp: Vector<bool>,
-    // signature transparency (see call_transparent)
-    pub(package) off_sig: bool, // SC_BCE_DISABLE=sig
+    pub(package) off_sig: bool,
     pub(package) escall: bool,
     pub(package) escroot: Vector<bool>,
     pub(package) esclist: Vector<u32>,
     pub(package) statics: Vector<u32>,
-    // integer facts: per-local width (0 = untracked) and signedness, cross-block locals, the dense
-    // scratch of the block being evaluated (valid where cst == stamp), the block-entry states, the
-    // narrowing accumulators, the worklist state
     pub(package) iw: Vector<u8>,
     pub(package) isg: Vector<bool>,
 
@@ -859,14 +751,12 @@ pub(package) struct Facts {
     pub(package) nwide: Vector<u8>,
     pub(package) ebuf: Vector<IEnt>,
     pub(package) jbuf: Vector<IEnt>,
-    // the solver's slice: per statement, whether its transfer can change a tracked fact; per block,
-    // the tracked locals its terminator makes unknown (CSR over `tkill`)
     pub(package) srel: Vector<bool>,
     pub(package) tk_start: Vector<u32>,
     pub(package) tkill: Vector<u32>,
-    pub(package) cmpt: Vector<bool>, // comparison results: a rewrite ends their binding
-    pub(package) irel: Vector<bool>, // tracked locals
-    pub(package) ion: bool, // the solver ran for this body
+    pub(package) cmpt: Vector<bool>,
+    pub(package) irel: Vector<bool>,
+    pub(package) ion: bool,
     pub(package) ilimited: bool,
 }
 
@@ -923,10 +813,6 @@ extend Facts {
         };
     }
 
-    // ---- CFG -----------------------------------------------------------------------------------------
-
-    // The successors of block `blk`'s terminator: switch targets first, then the shared t0 edge; a
-    // switch on a literal has its live edge only (`ir::const_switch_edge`).
     pub(package) const fn succ_count(self: &Self, b: &ir::CoreBody, blk: usize) u32 {
         let t = &b.block_ref(blk as u32).term;
         let mut n: u32 = 0;
@@ -957,11 +843,11 @@ extend Facts {
         return t.t0;
     }
 
-    /// Reset every per-body table for body `b`; capacity persists across bodies.
     pub(package) const fn p<'a>(self: &Self) &'a loader::Package {
         return unsafe &*self.pkg;
     }
 
+    /// Reset all per-body tables for `b` and build RPO, CFG predecessors, escape sets, and def summaries.
     pub(package) fn begin(self: &mut Self, b: &ir::CoreBody, pkg: &loader::Package) {
         self.reads.clear();
         self.rd_next = 0;
@@ -972,9 +858,6 @@ extend Facts {
         let nl = b.locals_len();
         let nb = b.blocks_len();
         self.build_cfg(b);
-        // Versions, generations, write sequence numbers and bindings carry over from the previous
-        // body: the clock continues and the floor rises past every earlier value, so nothing stale
-        // matches and no per-local table is cleared.
         if self.vclock > 0xC0000000u32 {
             self.lver.clear();
             self.basegen.clear();
@@ -1032,7 +915,6 @@ extend Facts {
         self.ilimited = false;
     }
 
-    // Reverse postorder, predecessor lists, forward predecessor counts, immediate dominators.
     fn build_cfg(self: &mut Self, b: &ir::CoreBody) {
         let nb = b.blocks_len();
         self.rpo.clear();
@@ -1040,7 +922,6 @@ extend Facts {
         self.seen.resize_default(nb);
         self.npred.clear();
         self.npred.resize_default(nb);
-        // each reachable block's successors once, in expansion order (`sstart` per block)
         self.succs.clear();
         self.sstart.clear();
         self.sstart.resize_default(nb);
@@ -1069,15 +950,13 @@ extend Facts {
         }
         self.rpo.reverse();
         if self.rpo_of.len() < nb {
-            self.rpo_of.resize_default(nb); // read only for reachable blocks (`seen`)
+            self.rpo_of.resize_default(nb);
         }
         for i in 0..self.rpo.len() {
             self.rpo_of.set(self.rpo[i] as usize, i as u32);
         }
-        // predecessor lists over the reachable blocks (CSR), counted per edge
         self.fwd.clear();
         self.fwd.resize_default(nb);
-        // pstart first holds each block's end offset; filling backwards leaves its start
         self.pstart.clear();
         let mut acc: u32 = 0;
         for i in 0..nb {
@@ -1091,12 +970,8 @@ extend Facts {
         if self.rpo.len() == 0 {
             return;
         }
-        // Immediate dominators (Cooper, Harvey, Kennedy) over RPO indices, in the same pass: the
-        // forward predecessors give the dominators of a reducible graph; a back edge whose target
-        // does not dominate its source marks an irreducible one, solved by the general iteration
-        // below.
         if self.idom.len() < nb {
-            self.idom.resize_default(nb); // every reachable block's entry is set below
+            self.idom.resize_default(nb);
         }
         let e = self.rpo[0];
         self.idom.set(e as usize, e);
@@ -1116,7 +991,7 @@ extend Facts {
                     }
                     self.fwd.set(s, self.fwd[s] + 1);
                 } else {
-                    self.backs.push(p as u64 << 32 | s as u64); // a back edge
+                    self.backs.push(p as u64 << 32 | s as u64);
                 }
             }
         }
@@ -1159,7 +1034,6 @@ extend Facts {
             }
         }
         if changed {
-            // no fixed point within the bound: no dominator is trusted, every join bumps all
             for i in 0..nb {
                 if i != e as usize {
                     self.idom.set(i, ir::IR_NONE);
@@ -1170,7 +1044,7 @@ extend Facts {
         self.dom_built = false;
     }
 
-    /// Number the dominator tree in preorder and postorder for `dominates`, once per body.
+    /// Compute dominator tree preorder/postorder numbers (`dpre`/`dpost`) for `dominates`, once per body.
     pub(package) fn build_doms(self: &mut Self, b: &ir::CoreBody) {
         if self.dom_built || !self.dom_ok {
             return;
@@ -1196,7 +1070,6 @@ extend Facts {
             self.dnext.set(x as usize, self.dhead[p as usize]);
             self.dhead.set(p as usize, x);
         }
-        // each step enters a child or leaves a block: 2 per block
         let mut t: u32 = 0;
         self.dstk.clear();
         self.dstk.push(e);
@@ -1213,7 +1086,7 @@ extend Facts {
                 t += 1;
                 let _ = self.dstk.pop();
             } else {
-                self.dhead.set(x as usize, self.dnext[c as usize]); // the next child on return
+                self.dhead.set(x as usize, self.dnext[c as usize]);
                 self.dpre.set(c as usize, t);
                 t += 1;
                 self.dstk.push(c);
@@ -1222,8 +1095,7 @@ extend Facts {
         assert(self.dstk.len() == 0, "the dominator tree numbering visits every block");
     }
 
-    /// Does block `a` dominate block `x` (both reachable; `build_doms` ran)? Only itself when no
-    /// dominator is trusted.
+    /// Return true if reachable block `a` dominates `x` (returns `a == x` when `dom_ok` is false).
     pub(package) const fn dominates(self: &Self, a: u32, x: u32) bool {
         if !self.dom_ok {
             return a == x;
@@ -1245,15 +1117,10 @@ extend Facts {
         return a;
     }
 
-    /// Does block `blk` have a back-edge predecessor (a loop header)?
     pub(package) const fn is_header(self: &Self, blk: u32) bool {
         return self.npred[blk as usize] != self.fwd[blk as usize];
     }
 
-    // One pass over the body: single definitions, exposed scalars, statics, and the escape facts
-    // (`esc_use`: locals whose value leaves the body's derefs, copies into locals and calls that
-    // return no reference; `holds`: locals that may hold a borrow of a local's storage; `bufexp`:
-    // locals a slice views).
     fn scan_defs(self: &mut Self, b: &ir::CoreBody) {
         let nl = b.locals_len();
         self.def1.clear();
@@ -1278,7 +1145,7 @@ extend Facts {
                 self.expose(da, b, i as u32);
             }
         }
-        self.stack.clear(); // copy edges: dest << 32 | src
+        self.stack.clear();
         self.ecand.clear();
         self.gcand.clear();
         self.clast = ir::IR_NONE;
@@ -1305,7 +1172,7 @@ extend Facts {
                         self.def1.set(d as usize, sid);
                     } else if n == 1 {
                         self.ndef.set(d as usize, 2);
-                        self.def1.set(d as usize, ir::IR_NONE); // a second definition
+                        self.def1.set(d as usize, ir::IR_NONE);
                     }
                 }
                 let rv = b.rvalue_ref(s.rvalue);
@@ -1330,7 +1197,7 @@ extend Facts {
                 if rv.kind == ir::RV_USE {
                     let op = b.operand(rv.a);
                     if op.kind != ir::OP_CONST && rv.b != 0 && !b.place_has_deref(op.data) {
-                        self.bufexp.set(b.place(op.data).base as usize, true); // an array's view
+                        self.bufexp.set(b.place(op.data).base as usize, true);
                     }
                     let src = if op.kind == ir::OP_CONST {
                         ir::IR_NONE
@@ -1349,34 +1216,30 @@ extend Facts {
                         self.expose(da, b, rp.base);
                     }
                     if rp.proj_len == 0 {
-                        self.esc_use.set(rp.base as usize, true); // the borrow's own storage
+                        self.esc_use.set(rp.base as usize, true);
                     }
                     if !deref && d != ir::IR_NONE {
                         self.holds.set(d as usize, true);
                     }
                 } else if rv.kind == ir::RV_CAST && self.ptr_derive(b, da, d, rv.a, rv) {
-                    // a raw pointer cast to a pointer: the same address, a copy for the escape walk
                     self.stack.push(d as u64 << 32 | self.op_local(b, rv.a) as u64);
                 } else if rv.kind == ir::RV_UNARY || rv.kind == ir::RV_CAST || rv.kind == ir::RV_DYN {
                     self.esc_op(b, rv.a);
-                } else if rv.kind == ir::RV_BINARY && norm_op(rv.c) >= tt::TokenType::EqualEqual as u8 && norm_op(rv.c) <= tt::TokenType::GreaterThanEqual as u8 {
-                    // a comparison hands neither side on
-                } else if rv.kind == ir::RV_BINARY && (norm_op(rv.c) == tt::TokenType::Plus as u8 || norm_op(rv.c) == tt::TokenType::Minus as u8) && self.ptr_derive(
+                } else if rv.kind == ir::RV_BINARY && norm_op(rv.c) >= tt::TokenType::EqualEqual as u8 && norm_op(rv.c) <= tt::TokenType::GreaterThanEqual as u8 {} else if rv.kind == ir::RV_BINARY && (norm_op(
+                    rv.c,
+                ) == tt::TokenType::Plus as u8 || norm_op(rv.c) == tt::TokenType::Minus as u8) && self.ptr_derive(
                     b,
                     da,
                     d,
                     rv.a,
                     rv,
                 ) {
-                    // `p + k`, `p - k`: an address derived from `p`, a copy for the escape walk
                     self.stack.push(d as u64 << 32 | self.op_local(b, rv.a) as u64);
                     self.esc_op(b, rv.b);
                 } else if rv.kind == ir::RV_BINARY || rv.kind == ir::RV_REPEAT {
                     self.esc_op(b, rv.a);
                     self.esc_op(b, rv.b);
                 } else if rv.kind == ir::RV_CLOSURE {
-                    // A capture is the captured place, which the environment may borrow mutably (the
-                    // emitter takes its address): as a mutable borrow stored in the closure value.
                     for i in 0..rv.b {
                         let opid = b.oper_arg((rv.a + i) as usize);
                         self.esc_op(b, opid);
@@ -1401,13 +1264,6 @@ extend Facts {
             }
             let t = bb.term;
             if t.kind == ir::TM_CALL {
-                // A call that returns no reference hands no borrow back, but its body may keep a raw
-                // pointer made from a mutable one (the borrow ends at the cast, the pointer stays valid):
-                // the storage a mutable reference argument borrows escapes unless the callee's summary
-                // keeps that parameter in the call (`ir::capture`); so does a raw pointer argument's target
-                // (its copies and derivations reach it through the escape walk). A call with other results
-                // escapes every argument but such a pointer its summary keeps in the call and returns
-                // nothing of.
                 let sd = self.scalar_dests(b, &t);
                 for i in 0..t.args_len {
                     let opid = b.oper_arg((t.args_start + i) as usize);
@@ -1428,7 +1284,6 @@ extend Facts {
                 }
             }
         }
-        // a copy that escapes carries its source along; a copy of a borrow holds it
         let mut changed = true;
         let mut rounds = 0;
         while changed && rounds < 8 {
@@ -1454,9 +1309,6 @@ extend Facts {
                 self.holds.set(i, true);
             }
         }
-        // escapes: a raw address, a mutable borrow stored or used past derefs, copies and calls, a
-        // reference cast to a raw pointer. Resolved by single definitions, so the set holds on
-        // every path; an unresolved one disables transparency.
         for ci in 0..self.ecand.len() {
             {
                 let s = b.stmt(self.ecand[ci]);
@@ -1472,13 +1324,10 @@ extend Facts {
                         }
                     }
                 } else if rv.kind == ir::RV_CAST && self.is_ref_to_ptr_cast(b, &rv) {
-                    // the BORROWED storage escapes, not the reference
                     self.escape_target(b, self.whole_local(b, b.operand(rv.a).data));
                 }
             }
         }
-        // A `&mut` or a raw pointer whose value is stored or handed on (an aggregate's field, a call
-        // that returns more than scalars): the holder's drop glue or callee can write its target.
         for i in 0..nl {
             if !self.esc_use[i] || b.local(i as u32).storage == ir::LS_STATIC_REF {
                 continue;
@@ -1490,8 +1339,6 @@ extend Facts {
         }
     }
 
-    // The storage reference or pointer local `cl` (IR_NONE: unknown) points at escapes: a borrow's or
-    // a raw address's place, else the root its single definitions copy, else every local.
     fn escape_target(self: &mut Self, b: &ir::CoreBody, cl: u32) {
         let r = if cl == ir::IR_NONE {
             ir::IR_NONE
@@ -1511,8 +1358,6 @@ extend Facts {
         }
     }
 
-    // The storage of place `pl` escapes: its root, by single definitions (buffer memory is
-    // covered by the buffer and resident rules).
     fn escape_place(self: &mut Self, b: &ir::CoreBody, pl0: u32) {
         if self.sbuf(b, pl0) {
             return;
@@ -1545,7 +1390,7 @@ extend Facts {
                 continue;
             }
             if self.holds[r as usize] {
-                self.escall = true; // it may point at a local's storage
+                self.escall = true;
                 return;
             }
             self.mark_escaped(r);
@@ -1554,13 +1399,12 @@ extend Facts {
         self.escall = true;
     }
 
-    // Can item `d` change: anything but a constant or a non-extern immutable static?
     const fn item_mutable(self: &Self, d: DefId) bool {
         let pk = self.p();
         if d.node == NODE_NONE || Ast::in_body(d.node) || d.module as usize >= pk.modules.len() || !pk.modules.at(
             d.module as usize,
         ).has_ast {
-            return true; // a body's syntax may be released by now
+            return true;
         }
         let n = pk.module_ast_const(d.module).at_const(d.node);
         if n.kind == NodeKind::NODE_FUNCTION {
@@ -1575,7 +1419,7 @@ extend Facts {
         }
         let k = da.type_at(b.local(l).ty).kind;
         if k != TypeKind::TYPE_BUILTIN && k != TypeKind::TYPE_POINTER && k != TypeKind::TYPE_REFERENCE {
-            return; // an aggregate's facts are keyed by generations, which a heap write bumps
+            return;
         }
         self.exposed.set(l as usize, true);
         if self.explist.len() >= EXPOSED_MAX {
@@ -1585,7 +1429,6 @@ extend Facts {
         self.explist.push(l);
     }
 
-    // The width and signedness of integer type `ty` of `da`; false for every other type.
     const fn int_kind(self: &Self, da: &Ast, ty: TypeId, w: &mut u32, sg: &mut bool) bool {
         if ty == TYPE_NONE {
             return false;
@@ -1607,16 +1450,10 @@ extend Facts {
         return *w != 0;
     }
 
-    // ---- versions --------------------------------------------------------------------------------------
-
-    /// Exact structural place equality (base + full projection content). PJ_INDEX_OP compares its
-    /// OperandId, so distinct dynamic indexes never merge.
     pub(package) const fn places_eq(self: &Self, b: &ir::CoreBody, p1: u32, p2: u32) bool {
         return p1 == p2 || self.places_eq_mode(b, p1, p2, false);
     }
 
-    /// `places_eq`, with a dynamic index taken by its local: two operands that copy one whole local
-    /// match. The caller knows that local kept its version between the two reads (`index_ver`).
     pub(package) const fn places_eq_index(self: &Self, b: &ir::CoreBody, p1: u32, p2: u32) bool {
         return self.places_eq_mode(b, p1, p2, true);
     }
@@ -1649,7 +1486,6 @@ extend Facts {
         return true;
     }
 
-    // The whole local index operand `opid` copies, or IR_NONE.
     const fn index_local(self: &Self, b: &ir::CoreBody, opid: u32) u32 {
         let o = b.operand(opid);
         if o.kind != ir::OP_COPY && o.kind != ir::OP_MOVE {
@@ -1658,8 +1494,6 @@ extend Facts {
         return self.whole_local(b, o.data);
     }
 
-    /// The current version of the one dynamic index local of place `pl`, or IR_NONE when it has no
-    /// dynamic index, several, or one that no whole local holds.
     pub(package) const fn index_ver(self: &Self, b: &ir::CoreBody, pl: u32) u32 {
         if (pl & SYNTH_PL) != 0 {
             return ir::IR_NONE;
@@ -1684,7 +1518,6 @@ extend Facts {
         return self.ver(x);
     }
 
-    /// A whole-local place (no projections), or IR_NONE.
     pub(package) const fn whole_local(self: &Self, b: &ir::CoreBody, pl: u32) u32 {
         let p = b.place(pl);
         if p.proj_len != 0 {
@@ -1693,14 +1526,10 @@ extend Facts {
         return p.base;
     }
 
-    /// Is local `l` opaque (an exposed scalar past the exposure bound)?
     pub(package) const fn opaque(self: &Self, l: u32) bool {
         return self.expover && self.exposed[l as usize];
     }
 
-    /// Resolve an operand to a value key, following at most six whole-local copy or affine steps.
-    /// With `clean`, a step through a local marked in `cw` at `cstamp` (its binds describe an old value)
-    /// is refused.
     pub(package) const fn vkey_w(self: &Self, b: &ir::CoreBody, opid: u32, cw: &Vector<u32>, cstamp: u32, clean: bool) VKey {
         let op = b.operand(opid);
         if op.kind == ir::OP_CONST {
@@ -1720,7 +1549,6 @@ extend Facts {
         return self.resolve(l, cw, cstamp, clean);
     }
 
-    /// The value key of local `l0`'s current value (`vkey` past its operand).
     pub(package) const fn local_key(self: &Self, l0: u32) VKey {
         if self.opaque(l0) {
             return vkey_none();
@@ -1730,8 +1558,6 @@ extend Facts {
 
     const fn resolve(self: &Self, l0: u32, cw: &Vector<u32>, cstamp: u32, clean: bool) VKey {
         let mut l = l0;
-        // the key may name an older version of a local updated in place (`x = x + c`: the version
-        // before plus `c`); a copy or an affine step from another local needs that local current
         let mut off: i64 = 0;
         let mut v = self.ver(l);
         let mut guard = 0;
@@ -1760,7 +1586,6 @@ extend Facts {
         return VKey { is_const: false, c: 0, is_local: true, l: l, v: v, off: off };
     }
 
-    /// Is place `pl` of an integer type?
     const fn int_place(self: &Self, b: &ir::CoreBody, pl: u32) bool {
         let t = b.place(pl).ty;
         if t == TYPE_NONE {
@@ -1770,8 +1595,6 @@ extend Facts {
         return y.kind == TypeKind::TYPE_BUILTIN && bt_int_width(y.builtin(), false) != 0;
     }
 
-    /// `dest = copy pl` (written through `dpl`) of an integer field: a copy of an earlier read of the
-    /// same place at the same generations, if that local still holds it; recorded for later reads.
     fn read_copy(self: &mut Self, b: &ir::CoreBody, pl: u32, dest: u32, dpl: u32) {
         let base = b.place(pl).base;
         let e = ReadEnt {
@@ -1810,8 +1633,6 @@ extend Facts {
         }
     }
 
-    /// `dest = x as T`: a copy of an earlier cast of the same value to the same type whose local still
-    /// holds it; recorded for later casts.
     fn cast_copy(self: &mut Self, b: &ir::CoreBody, rv: &ir::Rvalue, dest: u32, dpl: u32) {
         let k = self.vkey(b, rv.a);
         let mut src = ir::IR_NONE;
@@ -1823,7 +1644,6 @@ extend Facts {
                     if self.ver(c.d) == c.dv {
                         src = c.d;
                     } else {
-                        // the earlier result's local died: its facts still describe this value
                         self.cast_prev = c.d;
                         self.cast_prev_v = c.dv;
                     }
@@ -1845,7 +1665,6 @@ extend Facts {
         }
     }
 
-    /// The base local behind up to four still-current whole-local copies.
     pub(package) const fn copy_root(self: &Self, l0: u32) u32 {
         let mut l = l0;
         let mut guard = 0;
@@ -1861,7 +1680,6 @@ extend Facts {
         return l;
     }
 
-    /// A new version of local `l` (a write, or a value no earlier binding describes).
     pub(package) fn bump_local(self: &mut Self, l: u32) {
         self.wold.push(self.lver[l as usize]);
         self.vclock += 1;
@@ -1869,9 +1687,6 @@ extend Facts {
         self.wlog.push(l);
     }
 
-    /// The current version of local `l`. Versions come from one clock, so a version names one write
-    /// or one block entry; every version below the floor (raised when every local dies at once)
-    /// reads as the floor.
     pub(package) const fn ver(self: &Self, l: u32) u32 {
         let v = self.lver[l as usize];
         if v < self.vfloor {
@@ -1880,7 +1695,6 @@ extend Facts {
         return v;
     }
 
-    /// The current base generation of local `l` (one clock, one floor).
     pub(package) const fn bgen(self: &Self, l: u32) u32 {
         let g = self.basegen[l as usize];
         if g < self.vfloor {
@@ -1894,22 +1708,16 @@ extend Facts {
         self.basegen.set(l as usize, self.vclock);
     }
 
-    // A fresh version of local `l` at a block entry: the value is no other path's, and no binding
-    // names the new version. Not a write: a later join finds the writes that caused it in the log.
     const fn rekey(self: &mut Self, l: u32) {
         self.vclock += 1;
         self.lver.set(l as usize, self.vclock);
     }
 
-    /// An unknown heap write: every collection identity keyed by the heap generation dies, and so
-    /// does every value of an exposed scalar.
     pub(package) fn heap(self: &mut Self) {
         self.heapgen += 1;
         self.buf();
     }
 
-    /// A write into a prelude view's element buffer: only places heap memory may hold change, and
-    /// exposed scalars (a view can be built over any storage).
     pub(package) fn buf(self: &mut Self) {
         self.bufgen += 1;
         for i in 0..self.explist.len() {
@@ -1917,13 +1725,10 @@ extend Facts {
         }
     }
 
-    /// Is `sub` the field named `name` of the prelude view `view_ty` (a type of `b`'s module)?
     pub(package) const fn is_prelude_field(self: &Self, b: &ir::CoreBody, view_ty: TypeId, sub: NodeId, name: str) bool {
         return cap::prelude_field(self.p(), b, view_ty, sub, name);
     }
 
-    /// Does place `pl` reach into a prelude view's element buffer (its `ptr` field, then an index or
-    /// a deref)?
     pub(package) fn buf_place(self: &Self, b: &ir::CoreBody, pl: u32) bool {
         let p = b.place(pl);
         if p.proj_len < 2 {
@@ -1950,7 +1755,6 @@ extend Facts {
         return false;
     }
 
-    /// May heap memory hold place `pl`: a deref past its first projection, or a view's buffer?
     pub(package) fn resident(self: &Self, b: &ir::CoreBody, pl: u32) bool {
         if (pl & SYNTH_PL) != 0 {
             return false;
@@ -1967,11 +1771,9 @@ extend Facts {
         return self.buf_place(b, pl);
     }
 
-    /// Apply the write of place `pl`.
     pub(package) fn write_place(self: &mut Self, b: &ir::CoreBody, pl: u32) {
         let p = b.place(pl);
         if p.proj_len == 0 {
-            // A new value: the lengths of places rooted at it change too.
             self.kill_root(p.base);
             return;
         }
@@ -1980,18 +1782,12 @@ extend Facts {
             return;
         }
         if self.buf_place(b, pl) {
-            // An element of a view's buffer (a receiver read in place: `v.ptr[i]`), as through a
-            // reference: heap memory, not the view's own fields.
             self.buf();
             return;
         }
         self.kill_path(b, p.base, pl);
     }
 
-    // A write through a deref. A leading deref of a reference whose target is known (a current
-    // borrow of a deref-free place, or a reference parameter, whose target no local of this body
-    // is) writes only that subtree: the borrow rules keep every other path to it unusable. Every
-    // other deref can alias any storage.
     fn deref_write(self: &mut Self, b: &ir::CoreBody, pl: u32) {
         let mut base: u32 = 0;
         let mut path: u32 = 0;
@@ -2005,9 +1801,8 @@ extend Facts {
         }
         let p = b.place(pl);
         if b.proj(p.proj_start).kind == ir::PJ_DEREF {
-            // through a current borrow of a buffer element
             if self.holds[p.base as usize] {
-                self.kill_all(); // it may point at any local's storage
+                self.kill_all();
                 return;
             }
         }
@@ -2032,7 +1827,6 @@ extend Facts {
         return p.base;
     }
 
-    // The subtree a place through a leading reference deref reaches: (base, place).
     fn ref_path(self: &Self, b: &ir::CoreBody, pl: u32, base: &mut u32, path: &mut u32) bool {
         let pbase = self.leading_deref_base(b, pl, true);
         if pbase == ir::IR_NONE {
@@ -2049,15 +1843,13 @@ extend Facts {
             return true;
         }
         if self.arg_deref(b, pl, r) {
-            *base = r; // a copy of a parameter reaches the parameter's target
+            *base = r;
             *path = pl;
             return true;
         }
         return false;
     }
 
-    // Place `pl` reaches through one leading deref of a reference parameter `root` (its base or a copy
-    // of it) that no write or binding redirects.
     fn arg_deref(self: &Self, b: &ir::CoreBody, pl: u32, root: u32) bool {
         let p = b.place(pl);
         if p.proj_len == 0 || b.proj(p.proj_start).kind != ir::PJ_DEREF {
@@ -2077,7 +1869,6 @@ extend Facts {
         return !(rb.ok && rb.my_v == self.ver(root));
     }
 
-    /// A write into the subtree of place `pl` of base local `base`.
     pub(package) fn kill_path(self: &mut Self, b: &ir::CoreBody, base: u32, pl: u32) {
         if b.place(pl).proj_len == 0 || self.pkills.len() >= PKILL_MAX {
             self.kill_root(base);
@@ -2088,8 +1879,6 @@ extend Facts {
         self.bump_local(base);
     }
 
-    /// Does place `pl`, captured at path generation `from`, survive every subtree write of its base
-    /// up to path generation `to`?
     pub(package) const fn path_alive(self: &Self, b: &ir::CoreBody, pl: u32, from: u32, to: u32) bool {
         if from == to || (pl & SYNTH_PL) != 0 {
             return true;
@@ -2105,8 +1894,6 @@ extend Facts {
         }
         return true;
     }
-    /// Kill every fact identity rooted at `l`: the version covers value binds and synthetic length
-    /// identities, the base generation covers real length places.
     pub(package) fn kill_root(self: &mut Self, l: u32) {
         self.bump_local(l);
         self.bump_base(l);
@@ -2122,10 +1909,9 @@ extend Facts {
         }
     }
 
-    // Every local, base and the heap: the bound of a scan or an effect was exceeded.
     const fn kill_all(self: &mut Self) {
         self.vclock += 1;
-        self.vfloor = self.vclock; // every version and base generation so far is dead
+        self.vfloor = self.vclock;
         self.heapgen += 1;
     }
 
@@ -2138,10 +1924,8 @@ extend Facts {
         }
     }
 
-    /// Enter block `blk` in the walk: bump every local written since its immediate dominator was
-    /// left (another path's writes reach the walk's tables first), and at a loop header every
-    /// local, base and the heap the loop can write. A block with one predecessor restores those
-    /// locals' versions instead: every write since its predecessor was left is another path's.
+    /// Reconcile local versions upon entering `blk` in RPO walk: restores predecessor state on single-pred
+    /// edges, bumps writes since `idom[blk]` at joins, and bumps loop-written state at loop headers.
     pub(package) const fn enter_block(self: &mut Self, blk: u32) {
         if self.rpo.len() != 0 && blk != self.rpo[0] {
             let d = self.idom[blk as usize];
@@ -2169,15 +1953,10 @@ extend Facts {
         }
     }
 
-    /// Leave block `blk` in the walk.
     pub(package) const fn leave_block(self: &mut Self, blk: u32) {
         self.clk_end.set(blk as usize, self.wlog.len() as u32);
     }
 
-    // The root local a whole local `l0` designates for a call or a drop, through its single
-    // definitions: a copy continues, a borrow of a deref-free place names the place's base, a
-    // borrow through a leading deref continues with the reference. A local with no single definition
-    // is its own root. IR_NONE when a deref sits behind other projections.
     const fn def_root(self: &Self, b: &ir::CoreBody, l0: u32) u32 {
         let mut l = l0;
         let mut guard = 0;
@@ -2186,7 +1965,7 @@ extend Facts {
             let d = self.def1[l as usize];
             if d == ir::IR_NONE {
                 if self.holds[l as usize] {
-                    return ir::IR_NONE; // several definitions, one of them a local's borrow
+                    return ir::IR_NONE;
                 }
                 return l;
             }
@@ -2225,7 +2004,6 @@ extend Facts {
         return ir::IR_NONE;
     }
 
-    // The blocks of the natural loops of header `h` into `lblocks` (marked `lstamp` in `lmark`).
     pub(package) fn loop_scan(self: &mut Self, h: u32) {
         self.lstamp += 1;
         self.lblocks.clear();
@@ -2239,7 +2017,7 @@ extend Facts {
                 self.lblocks.push(p);
             }
         }
-        let mut sp: usize = 1; // the DFS stack is lblocks' unscanned tail
+        let mut sp: usize = 1;
         while sp < self.lblocks.len() {
             let x = self.lblocks[sp];
             sp += 1;
@@ -2253,7 +2031,6 @@ extend Facts {
         }
     }
 
-    // Bump what the loop whose blocks `loop_scan` found can write; `lkilled` when that is every local.
     pub(package) fn loop_bump(self: &mut Self, b: &ir::CoreBody) {
         self.lkilled = false;
         self.bstamp += 1;
@@ -2291,13 +2068,11 @@ extend Facts {
         }
     }
 
-    // The writes of block `blk` a loop scan applies, once per body: the locals and places it can
-    // write, and flags (1 heap, 2 view buffer, 4 every local, 8 statics and escaped roots).
     fn lsummarize(self: &mut Self, b: &ir::CoreBody, blk: usize) {
         let s0 = self.lops.len() as u32;
         self.lfl = 0;
         self.lsum_one(b, blk);
-        self.lsum_s.set(blk, s0 + 1); // 0 marks a block not summarized
+        self.lsum_s.set(blk, s0 + 1);
         self.lsum_n.set(blk, self.lops.len() as u32 - s0);
         self.lsum_f.set(blk, self.lfl);
     }
@@ -2346,7 +2121,6 @@ extend Facts {
                 if y.kind == TypeKind::TYPE_POINTER || y.kind == TypeKind::TYPE_FUNCTION || y.kind == TypeKind::TYPE_DYN || y.kind == TypeKind::TYPE_OPAQUE {
                     ok = false;
                 } else if elided_mut(pkg, b, &t, k) {
-                    // The callee changes the place it borrows: its subtree, or anything through a deref.
                     if b.place_has_deref(op.data) {
                         ok = false;
                     } else {
@@ -2451,7 +2225,6 @@ extend Facts {
         self.lops.push(LOp { a: a, p: p, k: k });
     }
 
-    // One loop-scan bump of local `l` (`root`: its base generation too), once per scan.
     const fn lbump(self: &mut Self, l: u32, root: bool) {
         if root {
             self.bump_base(l);
@@ -2479,13 +2252,12 @@ extend Facts {
                 self.lfl |= 1;
             }
         } else if self.buf_place(b, pl) {
-            self.lfl |= 2; // an element of a view's buffer, as `write_place` takes it
+            self.lfl |= 2;
         } else {
             self.lop(2, p.base, pl);
         }
     }
 
-    // The single-definition rvalue behind `l0`'s copy chain, or false.
     fn def1_rv(self: &Self, b: &ir::CoreBody, l0: u32, out: &mut ir::Rvalue) bool {
         let l = self.def_src(b, l0);
         if l == ir::IR_NONE || self.def1[l as usize] == ir::IR_NONE {
@@ -2495,14 +2267,11 @@ extend Facts {
         return true;
     }
 
-    // Does reference local `l0` borrow a view buffer's element, by its single definitions?
     fn sbuf_ref(self: &Self, b: &ir::CoreBody, l0: u32) bool {
         let mut rv = ir::rv(0, 0, 0, 0, TYPE_NONE);
         return self.def1_rv(b, l0, &mut rv) && (rv.kind == ir::RV_REF || rv.kind == ir::RV_ADDR) && self.sbuf(b, rv.a);
     }
 
-    // Walk leading derefs to check whether `pl0` lies in a view's element buffer, using either
-    // single definitions (`from_def1`) or current reference bindings.
     fn in_buf_walk(self: &Self, b: &ir::CoreBody, pl0: u32, from_def1: bool) bool {
         let mut pl = pl0;
         let mut guard = 0;
@@ -2533,12 +2302,10 @@ extend Facts {
         return false;
     }
 
-    // in_buffer from single definitions.
     fn sbuf(self: &Self, b: &ir::CoreBody, pl0: u32) bool {
         return self.in_buf_walk(b, pl0, true);
     }
 
-    // One loop-scan write into the subtree `pl` of base `base`.
     fn lpath(self: &mut Self, b: &ir::CoreBody, base: u32, pl: u32) {
         if b.place(pl).proj_len == 0 {
             self.lbump(base, true);
@@ -2547,7 +2314,6 @@ extend Facts {
         self.kill_path(b, base, pl);
     }
 
-    // The local a whole local's single definitions copy, or IR_NONE past the bound.
     fn def_src(self: &Self, b: &ir::CoreBody, l0: u32) u32 {
         let mut l = l0;
         let mut guard = 0;
@@ -2570,7 +2336,6 @@ extend Facts {
         return ir::IR_NONE;
     }
 
-    // ref_path from single definitions: the subtree a reference local's borrow reaches.
     fn def_path(self: &Self, b: &ir::CoreBody, l0: u32, base: &mut u32, path: &mut u32) bool {
         let mut rv = ir::rv(0, 0, 0, 0, TYPE_NONE);
         if !self.def1_rv(b, l0, &mut rv) || rv.kind != ir::RV_REF {
@@ -2584,7 +2349,6 @@ extend Facts {
         return self.sref_path(b, rv.a, base, path);
     }
 
-    // ref_path from single definitions for place `pl` with a leading reference deref.
     fn sref_path(self: &Self, b: &ir::CoreBody, pl: u32, base: &mut u32, path: &mut u32) bool {
         let pbase = self.leading_deref_base(b, pl, false);
         if pbase == ir::IR_NONE {
@@ -2618,11 +2382,6 @@ extend Facts {
         return true;
     }
 
-    // ---- signature transparency ------------------------------------------------------------------------
-
-    /// The root local behind a place, through at most two current reference bindings: no deref
-    /// resolves to the base local; a leading deref resolves through `refof`, and a reference with no
-    /// binding (a parameter) is itself the root. False when a deref sits behind other projections.
     pub(package) const fn root_of_place(self: &Self, b: &ir::CoreBody, pl0: u32, out: &mut u32) bool {
         let mut pl = pl0;
         let mut guard = 0;
@@ -2666,13 +2425,10 @@ extend Facts {
         self.esclist.push(r);
     }
 
-    /// Does place `pl` lie in a view's element buffer, directly or through current reference
-    /// bindings?
     pub(package) fn in_buffer(self: &Self, b: &ir::CoreBody, pl0: u32) bool {
         return self.in_buf_walk(b, pl0, false);
     }
 
-    // Does call `t` return nothing a reference could hide in (no destination, or scalar ones)?
     const fn scalar_dests(self: &Self, b: &ir::CoreBody, t: &ir::Terminator) bool {
         let da = self.p().module_ast_const(b.module);
         for i in 0..t.dests_len {
@@ -2684,7 +2440,6 @@ extend Facts {
         return true;
     }
 
-    // Mark a whole-local operand's local as used past derefs, copies and calls.
     const fn esc_op(self: &mut Self, b: &ir::CoreBody, opid: u32) {
         if opid == ir::IR_NONE {
             return;
@@ -2699,21 +2454,16 @@ extend Facts {
         }
     }
 
-    // Does call `t` keep no pointer from its argument `i` past the call (`ir::capture`)? False when the
-    // emission built no summary.
     const fn callee_keeps(self: &Self, t: &ir::Terminator, i: u32) bool {
         let cs = self.p().cap_store;
         return cs != null && unsafe (*(cs as *const cap::CaptureStore)).keeps_none(self.p(), t, i);
     }
 
-    // Does no result of call `t` point into what its argument `i` points into (`ir::capture`)? False
-    // when the emission built no summary.
     const fn callee_returns_none(self: &Self, t: &ir::Terminator, i: u32) bool {
         let cs = self.p().cap_store;
         return cs != null && unsafe (*(cs as *const cap::CaptureStore)).returns_none(self.p(), t, i);
     }
 
-    // Is operand `opid` a raw pointer local?
     const fn raw_ptr_op(self: &Self, b: &ir::CoreBody, opid: u32) bool {
         if opid == ir::IR_NONE {
             return false;
@@ -2726,15 +2476,12 @@ extend Facts {
         return y.type_at(op.ty).kind == TypeKind::TYPE_POINTER;
     }
 
-    // Is `d = rv` (operand `src` first) an address derived from raw pointer local `src` into a pointer
-    // local `d` that is not the result: a cast, `src + k` or `src - k`?
     const fn ptr_derive(self: &Self, b: &ir::CoreBody, da: &Ast, d: u32, src: u32, rv: &ir::Rvalue) bool {
         return d != ir::IR_NONE && b.local(d).storage != ir::LS_RET && self.raw_ptr_op(b, src) && da.type_at(rv.target).kind == TypeKind::TYPE_POINTER && da.type_at(
             b.local(d).ty,
         ).kind == TypeKind::TYPE_POINTER;
     }
 
-    // Is operand `opid` a mutable reference?
     const fn mut_ref_op(self: &Self, b: &ir::CoreBody, opid: u32) bool {
         if opid == ir::IR_NONE {
             return false;
@@ -2748,7 +2495,6 @@ extend Facts {
         return ty.kind == TypeKind::TYPE_REFERENCE && ty.qualifier == TypeQualifier::TYPE_QUAL_MUT as u8;
     }
 
-    /// True when the callee is a local Super-C function body (not extern, not a fn value).
     pub(package) const fn callee_defined(self: &Self, d: DefId) bool {
         let pk = self.p();
         if d.node == NODE_NONE || d.module as usize >= pk.modules.len() || !pk.modules.at(d.module as usize).has_ast {
@@ -2762,7 +2508,6 @@ extend Facts {
         return !a.ext(d.node).function.is_extern();
     }
 
-    /// `rv` casts a reference to a raw pointer: its target leaves the borrow discipline.
     pub(package) const fn is_ref_to_ptr_cast(self: &Self, b: &ir::CoreBody, rv: &ir::Rvalue) bool {
         let op = b.operand(rv.a);
         if op.kind == ir::OP_CONST {
@@ -2776,11 +2521,7 @@ extend Facts {
         return da.type_at(rv.target).kind == TypeKind::TYPE_POINTER;
     }
 
-    /// Signature transparency for one call: keep collection facts when every argument is a
-    /// constant, a shared reference, or a by-value datum. Kills exactly the roots handed out mutably
-    /// or by move, plus statics and escaped roots. A raw pointer, fn value, dyn value, variadic
-    /// tail, fn-value callee, or extern callee is not transparent. A &mut loaded from memory kills
-    /// nothing extra: it can alias only an escaped root or state no tracked fact roots.
+    /// Return true if call `t` can mutate only its `&mut`/moved arguments, statics, and escaped roots.
     pub(package) fn call_transparent(self: &mut Self, b: &ir::CoreBody, t: &ir::Terminator) bool {
         if self.off_sig || self.escall || t.is_variadic || !self.callee_defined(t.callee) {
             return false;
@@ -2788,9 +2529,9 @@ extend Facts {
         let pk = self.p();
         let da = pk.module_ast_const(b.module);
         let mut kills: [u32; 16] = [[0] = 0u32];
-        let mut kpl: [u32; 16] = [[0] = ir::IR_NONE]; // the subtree a kill reaches, IR_NONE: the root
+        let mut kpl: [u32; 16] = [[0] = ir::IR_NONE];
         let mut nk: usize = 0;
-        let mut bufk = false; // an argument borrows a view buffer's element
+        let mut bufk = false;
         for i in 0..t.args_len {
             let op = b.operand(b.oper_arg((t.args_start + i) as usize));
             if op.kind == ir::OP_CONST {
@@ -2804,8 +2545,6 @@ extend Facts {
             let mut victim2 = ir::IR_NONE;
             let mut vpl = ir::IR_NONE;
             if elided_mut(self.p(), b, t, i) {
-                // An elided `&mut` borrow: the callee changes the place's subtree (through a deref,
-                // anything).
                 if b.place_has_deref(op.data) {
                     return false;
                 }
@@ -2813,12 +2552,10 @@ extend Facts {
                 vpl = op.data;
             } else if y.kind == TypeKind::TYPE_REFERENCE {
                 if y.qualifier != TypeQualifier::TYPE_QUAL_MUT as u8 {
-                    continue; // a shared reference cannot mutate the header it points at
+                    continue;
                 }
                 let l = self.whole_local(b, op.data);
                 if l == ir::IR_NONE {
-                    // a projected operand place is an elided autoref of a projected collection
-                    // (s.field): kill its base. A deref inside is a loaded &mut.
                     if self.in_buffer(b, op.data) {
                         bufk = true;
                     } else if !b.place_has_deref(op.data) {
@@ -2844,23 +2581,20 @@ extend Facts {
                         &mut rt,
                     ) {
                         if self.raw_target(b, rb.pl, rt) {
-                            return false; // a raw pointer's target: any other path may reach it
+                            return false;
                         }
                         victim = rt;
                     } else {
-                        // an elided autoref (the local IS the collection), a &mut parameter, or an
-                        // expired binding: kill both ends of the value chain
                         if self.holds[l as usize] && y.kind == TypeKind::TYPE_REFERENCE && da.type_at(
                             b.place(op.data).ty,
                         ).kind == TypeKind::TYPE_REFERENCE {
-                            return false; // an unresolved borrow of some local's storage
+                            return false;
                         }
                         victim = l;
                         victim2 = r;
                     }
                 }
             } else if op.kind == ir::OP_MOVE {
-                // ownership leaves the caller: kill the moved-from base
                 if b.place_has_deref(op.data) {
                     return false;
                 }
@@ -2894,8 +2628,6 @@ extend Facts {
         return true;
     }
 
-    // The subtree a borrow of place `pl` reaches: a deref-free place, or a leading reference deref
-    // with a known target (see deref_write).
     fn borrow_path(self: &Self, b: &ir::CoreBody, pl: u32, base: &mut u32, path: &mut u32) bool {
         if !b.place_has_deref(pl) {
             *base = b.place(pl).base;
@@ -2905,7 +2637,7 @@ extend Facts {
         return self.ref_path(b, pl, base, path);
     }
 
-    /// A drop reaches only the dropped value's ownership tree, plus statics and escaped roots.
+    /// Return true if dropping `pl` can mutate only its ownership tree, statics, and escaped roots.
     pub(package) fn drop_transparent(self: &mut Self, b: &ir::CoreBody, pl: u32) bool {
         if self.off_sig || self.escall {
             return false;
@@ -2925,8 +2657,6 @@ extend Facts {
         return true;
     }
 
-    /// Does place `pl`, whose root `root_of_place` found as `r`, lie behind a deref of raw pointer `r`?
-    /// Its target is no storage of `r`: another pointer, a reference or the heap may reach it.
     const fn raw_target(self: &Self, b: &ir::CoreBody, pl: u32, r: u32) bool {
         if !b.place_has_deref(pl) {
             return false;
@@ -2935,14 +2665,11 @@ extend Facts {
         return da.type_at(b.local(r).ty).kind == TypeKind::TYPE_POINTER;
     }
 
-    /// Apply terminator `t`'s effect and its destination writes to the versions. Returns true when a
-    /// call kept collection facts through signature transparency.
+    /// Apply terminator `t`'s memory effect and destination writes; returns true if signature transparency
+    /// preserved unrelated collection facts.
     pub(package) fn apply_term(self: &mut Self, b: &ir::CoreBody, t: &ir::Terminator, pure: bool) bool {
-        // A call that returns a view of an argument's length (`ir::capture`): that argument's value
-        // before the call, which may write the argument's local (through a pointer to it).
         let vk = self.call_view_len(b, t);
         if t.kind == ir::TM_CALL && t.intr == ir::CI_NONE && (pure || self.call_transparent(b, t)) {
-            // the prelude length getter writes nothing; a transparent call killed its roots
             for i in 0..t.dests_len {
                 self.write_place(b, b.dest_arg((t.dests_start + i) as usize));
             }
@@ -2973,8 +2700,6 @@ extend Facts {
         return false;
     }
 
-    // The value, read before the call, of the argument of call `t` whose callee returns a view of that
-    // argument's length (`ir::capture` `returns_len`), else none.
     const fn call_view_len(self: &Self, b: &ir::CoreBody, t: &ir::Terminator) VKey {
         let cs = self.p().cap_store;
         if t.kind != ir::TM_CALL || t.dests_len != 1 || t.intr != ir::CI_NONE || cs == null {
@@ -2988,9 +2713,6 @@ extend Facts {
         return pick(k.is_local && k.off == 0, k, vkey_none());
     }
 
-    // Call `t`'s one whole-local destination, written now, is a view whose length is the value `k`
-    // (`call_view_len`), as a struct literal's `len` is: only when the call and its destination's write
-    // left `k`'s local as it was (a callee that writes the local through a pointer gives no length).
     const fn bind_view_len(self: &mut Self, b: &ir::CoreBody, t: &ir::Terminator, k: &VKey) {
         if !k.is_local || self.ver(k.l) != k.v {
             return;
@@ -3002,8 +2724,6 @@ extend Facts {
         }
     }
 
-    // The storage an unknown call writes through its mutable reference arguments: each argument
-    // root, and the place a current borrow names.
     fn kill_call_roots(self: &mut Self, b: &ir::CoreBody, e: &Effect) {
         self.kill_roots(e);
         for i in 0..e.n {
@@ -3014,7 +2734,7 @@ extend Facts {
             if rb.ok && rb.my_v == self.ver(r) && (rb.pl & SYNTH_PL) == 0 && self.root_of_place(b, rb.pl, &mut rt) {
                 self.kill_root(rt);
             } else if self.holds[l as usize] {
-                self.kill_all(); // an unresolved borrow of some local's storage
+                self.kill_all();
                 return;
             }
             if r != l {
@@ -3023,9 +2743,6 @@ extend Facts {
         }
     }
 
-    /// Can an unknown write reach place `pl`: a deref, a static, or an escaped local? The storage
-    /// of a local whose address never left the tracked borrows is out of an unknown callee's
-    /// reach.
     pub(package) const fn reachable(self: &Self, b: &ir::CoreBody, pl: u32) bool {
         if self.escall || (pl & SYNTH_PL) != 0 || b.place_has_deref(pl) {
             return true;
@@ -3034,8 +2751,7 @@ extend Facts {
         return self.escroot[base as usize] || self.bufexp[base as usize] || b.local(base).storage == ir::LS_STATIC_REF;
     }
 
-    /// Apply statement `s`'s generic effect: escape notes, the write, and copy, affine and reference
-    /// bindings. The caller reads what it needs of the operands first.
+    /// Apply statement `s`'s escape notes, write effects, and copy/affine/reference bindings.
     pub(package) fn apply_stmt(self: &mut Self, b: &ir::CoreBody, s: &ir::Statement) {
         self.cast_prev = ir::IR_NONE;
         if s.kind == ir::ST_STORAGE_DEAD {
@@ -3058,7 +2774,6 @@ extend Facts {
             if rv.kind == ir::RV_BINARY && (rv.c == tt::TokenType::Plus as u8 || rv.c == tt::TokenType::Minus as u8) && rv.target == Ast::builtin(
                 BuiltinType::BT_USIZE,
             ) {
-                // dest = src +- c: an affine alias of src, matched by exact offset only
                 let ka = self.vkey(b, rv.a);
                 let kb = self.vkey(b, rv.b);
                 let mut srcl = ir::IR_NONE;
@@ -3075,7 +2790,6 @@ extend Facts {
                     c0 = kb.off + ka.c;
                 }
                 self.write_place(b, s.place);
-                // the source's version as read before the write (in place, `x = x + c`, the old one)
                 let srcv = pick(ka.is_local && kb.is_const, ka.v, kb.v);
                 if srcl != ir::IR_NONE && c0 > 0 - 1048576 && c0 < 1048576 {
                     self.affof.set(
@@ -3106,8 +2820,6 @@ extend Facts {
                     let srcl = self.whole_local(b, op.data);
                     if srcl != ir::IR_NONE {
                         let sv = self.ver(srcl);
-                        // the view length the source holds: a fact of the value, which stays when the
-                        // source dies (an inlined callee's moved result)
                         let rs = self.copy_root(srcl);
                         let lb = *self.lenval.at(rs as usize);
                         let keep_len = lb.ok && lb.my_v == self.ver(rs) && self.ver(lb.src) == lb.src_v;
@@ -3122,7 +2834,6 @@ extend Facts {
                                 CopyBind { src: lb.src, src_v: lb.src_v, my_v: self.ver(dest), ok: true },
                             );
                         }
-                        // a recorded read the copy takes on (its source may die, as a moved temporary)
                         for i in 0..self.reads.len() {
                             let r = self.reads[i];
                             if r.l == srcl && r.v == sv {
@@ -3137,8 +2848,6 @@ extend Facts {
                 }
             }
             if rv.kind == ir::RV_INTRINSIC && ir::is_check(rv.c) {
-                // a check returns its index (a range check: its end) unchanged: a copy of an index of
-                // its own type (a signed one converts)
                 let at = pick(rv.c == ir::IN_RANGE_BOUNDS || rv.c == ir::IN_RANGE_BOUNDS_PROVEN, 1u32, 0u32);
                 let op = b.operand(b.oper_arg((rv.a + at) as usize));
                 let srcl = if (op.kind == ir::OP_COPY || op.kind == ir::OP_MOVE) && op.ty == rv.target {
@@ -3204,15 +2913,11 @@ extend Facts {
         }
         self.write_place(b, s.place);
         if dest != ir::IR_NONE && (self.addr_cast(b, &rv) || self.widen_cast(b, &rv)) {
-            // the cast keeps the address (a deref through the pointer reaches the same place) or the
-            // value (an unsigned value into an unsigned type at least as wide)
             let src = self.whole_local(b, b.operand(rv.a).data);
             self.copyof.set(dest as usize, CopyBind { src: src, src_v: self.ver(src), my_v: self.ver(dest), ok: true });
         }
     }
 
-    /// The value a length operand reads when it is the `len` of a view built by a struct literal,
-    /// else none.
     pub(package) const fn view_len(self: &Self, b: &ir::CoreBody, opid: u32) VKey {
         let k = self.vkey(b, opid);
         if !k.is_local || k.off != 0 {
@@ -3225,7 +2930,6 @@ extend Facts {
         return VKey { is_const: false, c: 0, is_local: true, l: lb.src, v: lb.src_v, off: 0 };
     }
 
-    // The value key of the `len` operand of a struct literal of a prelude view, else none.
     fn view_len_key(self: &Self, b: &ir::CoreBody, rv: &ir::Rvalue) VKey {
         let opid = cap::view_len_operand(self.p(), b, rv);
         return if opid == ir::IR_NONE {
@@ -3235,7 +2939,6 @@ extend Facts {
         };
     }
 
-    // A numeric cast of a whole local of an unsigned integer type into one at least as wide.
     pub(package) const fn widen_cast(self: &Self, b: &ir::CoreBody, rv: &ir::Rvalue) bool {
         if rv.kind != ir::RV_CAST || rv.b != ir::CAST_NUMERIC as u32 {
             return false;
@@ -3256,7 +2959,6 @@ extend Facts {
         return w1 != 0 && w1 <= bt_int_width(y2.builtin(), self.pw == 32);
     }
 
-    // A numeric cast of a whole-local reference or pointer to a reference or pointer type.
     const fn addr_cast(self: &Self, b: &ir::CoreBody, rv: &ir::Rvalue) bool {
         if rv.kind != ir::RV_CAST || rv.b != ir::CAST_NUMERIC as u32 {
             return false;
@@ -3275,10 +2977,6 @@ extend Facts {
         return self.vkey_w(b, opid, &self.bst, 0, false);
     }
 
-    // ---- integer facts -----------------------------------------------------------------------------
-
-    /// The fact of operand `opid` at the evaluation point (unknown at the operand's width, or a
-    /// zero-width unknown for a non-integer operand). `w`/`sg` receive the operand's kind.
     pub(package) fn ival(self: &Self, b: &ir::CoreBody, opid: u32, w: &mut u32, sg: &mut bool) IFact {
         let op = b.operand(opid);
         let da = self.p().module_ast_const(b.module);
@@ -3316,13 +3014,12 @@ extend Facts {
         return self.cur[l as usize];
     }
 
-    /// The fact of local `l` at the evaluation point.
     pub(package) const fn ilocal(self: &Self, l: u32) IFact {
         if !self.ion || self.iw[l as usize] == 0 {
-            return itop(64, false); // unknown at any width: no bound, no stride, no known bits
+            return itop(64, false);
         }
         if self.cst[l as usize] != self.stamp {
-            return itop(self.iw[l as usize], self.isg[l as usize]); // its type's range, below 0 when signed
+            return itop(self.iw[l as usize], self.isg[l as usize]);
         }
         return self.cur[l as usize];
     }
@@ -3345,7 +3042,6 @@ extend Facts {
         }
     }
 
-    // A write of local `l`: its comparison bindings die.
     const fn iwrote(self: &mut Self, l: u32) {
         let mut i: usize = 0;
         while i < self.cmps.len() {
@@ -3376,7 +3072,6 @@ extend Facts {
 
     fn ikill_roots(self: &mut Self, e: &Effect) {
         if e.over {
-            // more roots than fit: nothing in the block survives
             for i in 0..self.live.len() {
                 let l = self.live[i];
                 self.itop_local(l);
@@ -3391,7 +3086,6 @@ extend Facts {
         }
     }
 
-    // Load block `blk`'s entry state into the scratch.
     fn iload(self: &mut Self, nl: usize, blk: u32) {
         self.stamp += 1;
         while self.cur.len() < nl {
@@ -3410,8 +3104,6 @@ extend Facts {
         }
     }
 
-    /// Could an interval proof help body `b`: a fixed array checked, a length compared with a
-    /// constant of 2 or more, or a remainder by a constant (the definition scan's candidates)?
     pub(package) fn want_ints(self: &Self, b: &ir::CoreBody) bool {
         if self.grem || self.gcount != 0 {
             return true;
@@ -3419,7 +3111,6 @@ extend Facts {
         for ci in 0..self.gcand.len() {
             let rv = b.rvalue(b.stmt(self.gcand[ci]).rvalue);
             if rv.kind == ir::RV_INTRINSIC {
-                // A fixed array's length, or a constant one (a vector's lane count).
                 let lop = b.oper_arg(
                     (rv.a + if rv.c == ir::IN_BOUNDS_GROUP || rv.c == ir::IN_BOUNDS_GROUP_PROVEN {
                         1
@@ -3440,8 +3131,6 @@ extend Facts {
         return false;
     }
 
-    /// The scratch at statement `sid` of block `blk` (just solved mid-walk): the block's entry
-    /// state, then the transfers of the statements before `sid`.
     pub(package) fn ireplay(self: &mut Self, b: &ir::CoreBody, blk: u32, sid: u32) {
         self.iload(b.locals_len(), blk);
         for k in b.block(blk).stmt_start..sid {
@@ -3449,14 +3138,12 @@ extend Facts {
         }
     }
 
-    /// Enter block `blk` in the walk: its solved entry state, or nothing when unsolved.
     pub(package) fn ienter(self: &mut Self, b: &ir::CoreBody, blk: u32) {
         if self.ion {
             self.iload(b.locals_len(), blk);
         }
     }
 
-    /// The transfer of statement `s`: the scratch afterwards holds the facts after it.
     pub(package) fn istep(self: &mut Self, b: &ir::CoreBody, sid: usize) {
         if !self.ion || !self.srel[sid] {
             return;
@@ -3507,7 +3194,6 @@ extend Facts {
         self.iput(l, f);
     }
 
-    /// The transfer of block `blk`'s terminator before its edges: the tracked locals it can write.
     fn iterm(self: &mut Self, blk: u32) {
         for k in self.tk_start[blk as usize]..self.tk_start[blk as usize + 1] {
             let l = self.tkill[k as usize];
@@ -3515,12 +3201,6 @@ extend Facts {
         }
     }
 
-    // The solver's slice. Tracked: the integer locals a check reads, what their definitions read,
-    // the other side of a comparison with a tracked side, and both sides of a comparison with a
-    // length read, closed in a bounded number of passes (a smaller set is sound: an untracked local
-    // is unknown). Relevant statements: writes of tracked locals and comparison
-    // results, comparisons, assembly, and deref writes when an exposed local is tracked. False when
-    // nothing is tracked.
     fn islice(self: &mut Self, b: &ir::CoreBody) bool {
         let nl = b.locals_len();
         let da = self.p().module_ast_const(b.module);
@@ -3550,7 +3230,6 @@ extend Facts {
             self.iw.push(w as u8);
             self.isg.push(sg);
         }
-        // seeds: the checks' operands and results
         for i in 0..b.stmts_len() {
             let st = b.stmt(i as u32);
             if st.kind != ir::ST_ASSIGN {
@@ -3563,7 +3242,7 @@ extend Facts {
                 }
                 let d = self.whole_local(b, st.place);
                 if d != ir::IR_NONE && self.iw[d as usize] != 0 {
-                    self.irel.set(d as usize, true); // the checked index, refined by the check
+                    self.irel.set(d as usize, true);
                 }
             } else if rv.kind == ir::RV_BINARY && (self.len_read(b, rv.a) && self.const_ge2(b, rv.b) || self.len_read(
                 b,
@@ -3575,19 +3254,16 @@ extend Facts {
                 b,
                 st.place,
             ) as usize] == self.gstamp {
-                // a panic guard against a constant (`bce` marks it)
                 let _ = self.irel_op(b, rv.a);
                 let _ = self.irel_op(b, rv.b);
             } else if rv.kind == ir::RV_BINARY && norm_op(rv.c) >= tt::TokenType::EqualEqual as u8 && norm_op(rv.c) <= tt::TokenType::GreaterThanEqual as u8 && (field_read(
                 b,
                 rv.a,
             ) || field_read(b, rv.b)) {
-                // an index compared with a length read in place: the guard an inlined `index` panics on
                 let _ = self.irel_op(b, rv.a);
                 let _ = self.irel_op(b, rv.b);
             }
         }
-        // closure over definitions, bounded
         let mut changed = true;
         let mut rounds = 0;
         while changed && rounds < 4 {
@@ -3606,7 +3282,6 @@ extend Facts {
                 }
                 let rv = b.rvalue(st.rvalue);
                 if self.cmpt[d as usize] && rv.kind == ir::RV_BINARY {
-                    // a comparison bounds a tracked side by the other
                     let la = self.op_local(b, rv.a);
                     let lb = self.op_local(b, rv.b);
                     if la != ir::IR_NONE && self.irel[la as usize] || lb != ir::IR_NONE && self.irel[lb as usize] {
@@ -3643,7 +3318,6 @@ extend Facts {
         if !any {
             return false;
         }
-        // relevant statements
         self.srel.clear();
         self.srel.resize_default(b.stmts_len());
         for i in 0..b.stmts_len() {
@@ -3664,7 +3338,6 @@ extend Facts {
             }
             self.srel.set(i, r);
         }
-        // terminator kills
         self.tk_start.clear();
         self.tkill.clear();
         for blk in 0..b.blocks_len() {
@@ -3684,7 +3357,6 @@ extend Facts {
                 }
             }
             if t.kind == ir::TM_CALL && t.intr == ir::CI_NONE {
-                // a tracked local handed by mutable reference
                 for k in 0..t.args_len {
                     let opid = b.oper_arg((t.args_start + k) as usize);
                     let l = self.op_local(b, opid);
@@ -3709,7 +3381,6 @@ extend Facts {
         return true;
     }
 
-    // Is operand `opid` an integer constant of 2 or more?
     pub(package) const fn const_ge2(self: &Self, b: &ir::CoreBody, opid: u32) bool {
         let op = b.operand(opid);
         if op.kind != ir::OP_CONST {
@@ -3724,7 +3395,6 @@ extend Facts {
         return c.int_value(&self.p().modules.at(m as usize).source, &mut v) && v >= 2;
     }
 
-    // Is operand `opid` a whole local whose single definition is the length of a fixed array?
     pub(package) fn fixed_len(self: &Self, b: &ir::CoreBody, opid: u32) bool {
         let l0 = self.op_local(b, opid);
         let mut rv = ir::rv(0, 0, 0, 0, TYPE_NONE);
@@ -3739,8 +3409,6 @@ extend Facts {
         return y.kind == TypeKind::TYPE_ARRAY && !y.arr_sym();
     }
 
-    // Does operand `opid` read a length: a whole local whose single definition is a length or a field
-    // read?
     pub(package) fn len_read(self: &Self, b: &ir::CoreBody, opid: u32) bool {
         let l0 = self.op_local(b, opid);
         let mut rv = ir::rv(0, 0, 0, 0, TYPE_NONE);
@@ -3750,7 +3418,6 @@ extend Facts {
         return rv.kind == ir::RV_LEN || rv.kind == ir::RV_USE && field_read(b, rv.a);
     }
 
-    // Mark the whole-local integer operand `opid` tracked; true when newly marked.
     const fn irel_op(self: &mut Self, b: &ir::CoreBody, opid: u32) bool {
         if opid == ir::IR_NONE {
             return false;
@@ -3763,7 +3430,6 @@ extend Facts {
         return true;
     }
 
-    // The fact of rvalue `rv` assigned to tracked local `l`.
     fn irvalue(self: &mut Self, b: &ir::CoreBody, rv: &ir::Rvalue, l: u32) IFact {
         let w = self.iw[l as usize] as u32;
         let sg = self.isg[l as usize];
@@ -3775,7 +3441,6 @@ extend Facts {
             if aw == w && asg == sg {
                 return f;
             }
-            // a literal keeps its own type (`k = 15` into an `i64`): its value is what lands
             if aw != 0 && b.operand(rv.a).kind == ir::OP_CONST && iexact(&f) {
                 return icast(&f, aw, w, sg);
             }
@@ -3792,7 +3457,6 @@ extend Facts {
             return icast(&f, aw, w, sg);
         }
         if rv.kind == ir::RV_LEN {
-            // a raw array's fixed extent
             let da = self.p().module_ast_const(b.module);
             let ty = b.place(rv.a).ty;
             if ty != TYPE_NONE {
@@ -3814,7 +3478,6 @@ extend Facts {
             return ibinary(norm_op(rv.c), &a, &c, aw, w, sg);
         }
         if rv.kind == ir::RV_INTRINSIC && (rv.c == ir::IN_BOUNDS || rv.c == ir::IN_BOUNDS_PROVEN || rv.c == ir::IN_BOUNDS_GROUP || rv.c == ir::IN_BOUNDS_GROUP_PROVEN) {
-            // the checked index: below the length (minus the group's width) once the check passed
             let iop = b.oper_arg(rv.a as usize);
             let mut f = self.ival(b, iop, &mut aw, &mut asg);
             let mut lw: u32 = 0;
@@ -3835,7 +3498,7 @@ extend Facts {
             if ok && zlt(cap, fhi(&f)) {
                 let lo = flo(&f);
                 if !iset(&mut f, lo, cap) {
-                    return f; // the check always fails here: the value is never used
+                    return f;
                 }
             }
             let il = self.op_local(b, iop);
@@ -3845,7 +3508,6 @@ extend Facts {
             return f;
         }
         if rv.kind == ir::RV_INTRINSIC && rv.c == ir::IN_CHUNK {
-            // i < lim <= end
             let f = self.ival(b, b.oper_arg(rv.a as usize), &mut aw, &mut asg);
             let mut ew: u32 = 0;
             let mut esg = false;
@@ -3864,15 +3526,12 @@ extend Facts {
         return top;
     }
 
-    // ---- solver ------------------------------------------------------------------------------------
-
-    /// Solve the integer facts of body `b` (after `begin`): block-entry states to a fixed point with
-    /// widening at loop headers, then one narrowing pass.
+    /// Solve intraprocedural integer facts (`IFact`) for `b` via widened RPO fixpoint plus one narrowing pass.
     pub(package) fn solve(self: &mut Self, b: &ir::CoreBody) {
         let nb = b.blocks_len();
         let sl = self.rpo.len() != 0 && self.islice(b);
         if !sl {
-            return; // nothing tracked: every fact is unknown, no solver state
+            return;
         }
         self.ent.clear();
         self.ent_start.clear();
@@ -3912,7 +3571,6 @@ extend Facts {
             }
         }
 
-        // narrowing: every block once from the fixed point, into fresh accumulators
         self.nar.clear();
         self.nar_start.clear();
         self.nar_start.resize_default(nb);
@@ -3943,8 +3601,6 @@ extend Facts {
         }
     }
 
-    // Evaluate block `blk` from its entry state and join its exits into its successors (`narrow`:
-    // into the narrowing accumulators, without widening).
     fn visit(self: &mut Self, b: &ir::CoreBody, blk: u32, narrow: bool) {
         self.iload(b.locals_len(), blk);
         let bb = b.block(blk);
@@ -3953,7 +3609,6 @@ extend Facts {
         }
         let t = bb.term;
         self.iterm(blk);
-        // the exit state (sorted by local, cross-block locals only, bounded)
         self.jbuf.clear();
         self.live.sort();
         for i in 0..self.live.len() {
@@ -3971,7 +3626,6 @@ extend Facts {
             }
             self.jbuf.push(IEnt { f: f, l: l });
         }
-        // the branch condition of a two-way switch on a comparison of this block
         let mut cmp = ir::IR_NONE;
         let mut tval: u64 = 0;
         if t.kind == ir::TM_SWITCH && t.sw_len == 1 || t.kind == ir::TM_ASSERT {
@@ -3993,22 +3647,19 @@ extend Facts {
                 self.ebuf.push(x);
             }
             if cmp != ir::IR_NONE && (tval == 0 || tval == 1) {
-                // switch: target i == 0 is the edge where the condition equals tval; t0 the other.
-                // assert: t0 is the edge where the condition holds.
                 let holds = if t.kind == ir::TM_ASSERT {
                     true
                 } else {
                     i == 0 == (tval == 1)
                 };
                 if !self.refine(b, self.cmps[cmp as usize], holds) {
-                    continue; // the edge cannot run
+                    continue;
                 }
             }
             self.join_into(s, blk, narrow);
         }
     }
 
-    // Refine `ebuf` by comparison `c` holding (`holds`) or not; false when the edge cannot run.
     fn refine(self: &mut Self, b: &ir::CoreBody, c: CmpRec, holds: bool) bool {
         let mut aw: u32 = 0;
         let mut asg = false;
@@ -4019,7 +3670,6 @@ extend Facts {
         if aw == 0 || bw == 0 {
             return true;
         }
-        // canonical a < b or a <= b, by swapping and negating
         let mut op = c.op;
         let mut swap = false;
         if op == tt::TokenType::GreaterThan as u8 {
@@ -4031,7 +3681,7 @@ extend Facts {
         }
         if op == tt::TokenType::EqualEqual as u8 || op == tt::TokenType::BangEqual as u8 {
             if op == tt::TokenType::EqualEqual as u8 != holds {
-                return true; // a != b refines nothing
+                return true;
             }
             let lo = if zlt(flo(&fa), flo(&fb)) {
                 flo(&fb)
@@ -4055,7 +3705,6 @@ extend Facts {
             }
             let mut strict = op == tt::TokenType::LessThan as u8;
             if !holds {
-                // !(x < y) is y <= x; !(x <= y) is y < x
                 let t = x;
                 x = y;
                 y = t;
@@ -4102,7 +3751,6 @@ extend Facts {
         return true;
     }
 
-    // Replace or insert the fact of operand `opid`'s local in `ebuf` (kept sorted).
     fn ebuf_put(self: &mut Self, b: &ir::CoreBody, opid: u32, f: IFact) {
         let l = self.op_local(b, opid);
         if l == ir::IR_NONE || self.iw[l as usize] == 0 {
@@ -4123,7 +3771,6 @@ extend Facts {
         self.ebuf.insert(i, IEnt { f: f, l: l });
     }
 
-    // Join `ebuf` (the edge from `from`) into block `s`'s entry state.
     fn join_into(self: &mut Self, s: u32, from: u32, narrow: bool) {
         let su = s as usize;
         if narrow {
@@ -4166,7 +3813,6 @@ extend Facts {
         let st = self.ent.len();
         self.merge(false, s0, n0, widen);
         let n1 = self.ent.len() - st;
-        // unchanged: drop the copy
         let mut same = n1 == n0;
         if same {
             for k in 0..n0 {
@@ -4190,7 +3836,6 @@ extend Facts {
         self.dirty.set(su, true);
     }
 
-    // Append join(pool[s0 .. s0 + n0], ebuf) to the pool (`nar` or `ent`), widening a bound that grew.
     fn merge(self: &mut Self, nar: bool, s0: usize, n0: usize, widen: bool) {
         let mut i: usize = 0;
         let mut j: usize = 0;
@@ -4237,9 +3882,8 @@ extend Facts {
     }
 }
 
-/// May writes to the subtree of place `p1` change place `p2`? The caller knows both reach the same
-/// root (the bases are that root, or copies of a reference parameter). Two field paths that
-/// diverge at different fields of a struct, or two different constant indexes, are disjoint.
+/// Return true if writes to place `p1`'s subtree may alias `p2` (caller ensures shared root);
+/// distinct struct fields or distinct constant indices prove disjointness.
 pub(package) const fn places_overlap(b: &ir::CoreBody, p1: u32, p2: u32) bool {
     let a = b.place(p1);
     let c = b.place(p2);
@@ -4263,12 +3907,10 @@ pub(package) const fn places_overlap(b: &ir::CoreBody, p1: u32, p2: u32) bool {
     return true;
 }
 
-// The base local of place `pl`.
 const fn rp_base(b: &ir::CoreBody, pl: u32) u32 {
     return b.place(pl).base;
 }
 
-// Does operand `opid` read a field in place (a length, as `s.len`)?
 const fn field_read(b: &ir::CoreBody, opid: u32) bool {
     let op = b.operand(opid);
     if op.kind == ir::OP_CONST {
@@ -4278,7 +3920,6 @@ const fn field_read(b: &ir::CoreBody, opid: u32) bool {
     return p.proj_len != 0 && b.proj(p.proj_start + p.proj_len - 1).kind == ir::PJ_FIELD;
 }
 
-// A compound-assignment operator as its plain operator.
 pub(package) const fn norm_op(c: u8) u8 {
     let t = c as tt::TokenType;
     let r = switch t {
@@ -4297,8 +3938,6 @@ pub(package) const fn norm_op(c: u8) u8 {
     return r as u8;
 }
 
-// The fact of `f` (width `fw`) converted to width `w` (signed `sg`): the interval stays when it
-// fits, the low bits and a power-of-two stride stay through a wrap.
 const fn icast(f: &IFact, fw: u32, w: u32, sg: bool) IFact {
     let mut r = itop(w, sg);
     let a = flo(f);
@@ -4317,14 +3956,12 @@ const fn icast(f: &IFact, fw: u32, w: u32, sg: bool) IFact {
     r.kz = f.kz & keep;
     r.ko = f.ko & keep;
     if w > fw && !f.ln {
-        // a non-negative source: the new high bits are zero
         r.kz |= wmask(w) & ~wmask(fw);
     }
     exact_bits(&mut r, w);
     return r;
 }
 
-// The fact of `a op b` at the result's width `w` (operands of width `aw`).
 const fn ibinary(op: u8, a: &IFact, b: &IFact, aw: u32, w: u32, sg: bool) IFact {
     let t = op as tt::TokenType;
     let mut r = itop(w, sg);
@@ -4371,14 +4008,12 @@ const fn ibinary(op: u8, a: &IFact, b: &IFact, aw: u32, w: u32, sg: bool) IFact 
         if zlt(hi, p4) {
             hi = p4;
         }
-        // low bits: the product of the known low bits
         let kt = known_low(a, w).min(known_low(b, w));
         if kt > 0 {
             let v = a.ko.wrapping_mul(b.ko) & wmask(kt);
             r.kz = ~v & wmask(kt);
             r.ko = v;
         }
-        // stride: a multiple of a constant
         let mut ce = a;
         let mut sv = b;
         if iexact(b) {
@@ -4422,7 +4057,6 @@ const fn ibinary(op: u8, a: &IFact, b: &IFact, aw: u32, w: u32, sg: bool) IFact 
         if t == tt::TokenType::Ampersand {
             r.kz = (a.kz | b.kz) & wmask(w);
             r.ko = a.ko & b.ko;
-            // a non-negative operand bounds the result
             if !a.ln && !b.ln {
                 let _ = iset(&mut r, zk(0, false), zk(a.hi.min(b.hi), false));
             } else if !a.ln {

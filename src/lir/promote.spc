@@ -1,70 +1,28 @@
-// Promotion of private memory to values (scalar replacement and mem2reg), run by `lir::opt` between
-// two walks, once inlining has made an iterator's or an `Option`'s slot local and the first walk has
-// forwarded the inlined entry's parameters: a slot whose address only feeds loads and stores at
-// constant offsets, copies of constant size and fills becomes one value per field (an offset and a
-// type no other access overlaps; accesses of one offset whose types convert, an integer and a pointer
-// or a float of its size, share a field and convert). Each field's stores define it; a load reads the
-// definition that reaches it, a block where definitions merge takes it as a new parameter, which each
-// edge into the block passes. The parameters go at the iterated dominance frontier of the stores,
-// where the field is live (Cytron et al.'s placement, pruned by liveness, then renaming in one walk of
-// the dominator tree); a copy into the slot becomes loads of the source's fields, a copy out of it
-// stores of its fields a store reaches, a copy between two promoted slots nothing. A field read where no store reaches
-// reads the zero of its type (the slot's bytes are unspecified there). A load or store of a vector field's
-// lane (of its lane type, at a lane's offset) reads it as `vextract` or sets it as `vinsert`. An integer
-// load that other accesses overlap spans their fields (LLVM SROA's rewrite of a wide access over several
-// partitions): its fields' values combined in their little-endian places, a byte no field holds reading
-// 0. An integer load inside a wider integer field reads its bits there (`part_at`). A vector load
-// whose lanes are each a field of its lane type or a lane of a vector field of it, across fields' edges,
-// inserts them (a pair of 8-byte words over two vectors' halves). A store of an integer
-// constant over narrower fields, each inside it, writes each its bits of the constant, when its bytes no
-// field holds are 0 (a spanning load reads them as 0): an `Option`'s `None` as one word over its tag and
-// payload. A store of another integer over narrower stores, each inside it, writes each field it holds
-// its bits of the value, when no load reads its bytes no field holds: an `Option`'s `Some` written as its
-// tag extended to a word, over the `None` tag's byte store. Any other access across a field's edge keeps the slot in memory. A wide store stays one: its fields would each take a
-// store where a copy reads them, and the walk forwards its bytes to narrower loads.
-//
-// Before that, a copy between two slots of its size whose source no instruction reads after it and whose
-// destination none uses before it (the copy in no cycle, the source's address passed nowhere it may stay
-// and the destination's passed somewhere, else promotion takes it) merges the two slots: the
-// destination's addresses name the source, and the copy goes (LLVM's memcpy optimization forwards
-// copies the same way). A call writing its aggregate result into the source is a use, not an escape. A
-// copy the inliner left between a callee's slot and its caller's is the common case.
-//
-// The body is rebuilt in the same block order with its instructions renumbered; the optimizer's walk
-// then forwards the parameters and drops the address arithmetic nothing uses.
+// Scalar replacement of aggregates (SROA) and mem2reg for private stack slots, plus same-size
+// slot-copy merging and `select(&s1, &s2)` splitting. Consumes a `Body` with precomputed CFG,
+// dominator tree, and operand lists; rebuilds into `out` in block order with pruned-SSA block
+// parameters at iterated dominance frontiers. Uninitialized reads lower to typed zero constants.
 import lir::ir as *;
 import lir::verify as lv;
 import ast::ast as ast;
 
-// A slot with more fields than this, or a body whose fields times blocks pass PROMOTE_WORK_MAX, keeps
-// its memory: the placement is linear in the blocks per field.
 const FIELDS_MAX: u32 = 128;
-// A slot with more distinct accesses (offset, type and kind) than this keeps its memory: their sort is
-// quadratic.
 const ACCS_MAX: usize = 512;
-// `bound_after` looks at most this many instructions past a copy.
 const AFTER_MAX: u32 = 32;
-// `stored_before` looks at most this many instructions before a call.
 const BEFORE_MAX: u32 = 128;
-// The copies a body tries to merge at most (`Promoter::merges`: one walk of its blocks each).
 const MERGE_TRIES: u32 = 256;
 const PROMOTE_WORK_MAX: u64 = 1 << 25;
 
-// An access of a slot: bytes `off` to `off + size` as `ty` (T_NONE: a copied range of no type).
 struct Acc {
     pub(package) slot: u32,
     pub(package) off: i64,
     pub(package) size: i64,
     pub(package) ty: u8,
-    pub(package) kind: u8, // W_LOAD: an integer load that may span fields or read part of one (`wide_kind`);
-    // W_CSTORE: a store of an integer constant, which may span fields; W_VSTORE: one of another integer,
-    // which may span narrower stores
+    pub(package) kind: u8,
 }
 
 extend Acc as Copy {}
 
-// A copy (`memcpy`) or a fill (`memset`, `src` NONE and `byte` its byte) of `size` bytes with a slot on
-// one side at least: the destination's and the source's slot (NONE: none) and offsets.
 struct Copy {
     pub(package) inst: u32,
     pub(package) dslot: u32,
@@ -77,9 +35,6 @@ struct Copy {
 
 extend Copy as Copy {}
 
-// A field: a slot's bytes `off` to `off + type_bytes(ty)` (or `off + sz` when `W_POISON` with `sz != 0`).
-// In `build_fields`' scratch, an access, with its `Acc.kind` and W_SPANS when it overlaps another access it
-// is not the same field as.
 struct Fld {
     pub(package) off: i64,
     pub(package) sz: u32,
@@ -87,8 +42,6 @@ struct Fld {
     pub(package) w: u8,
 }
 
-// `Acc.kind` and `Fld.w`: an integer load; one that spans other fields; a store of an integer constant;
-// a store of another integer; a poisoned (e.g., volatile) access whose byte range stays in memory.
 const W_LOAD: u8 = 1;
 const W_SPANS: u8 = 2;
 const W_CSTORE: u8 = 4;
@@ -97,42 +50,38 @@ const W_POISON: u8 = 16;
 
 extend Fld as Copy {}
 
-/// The promotion's scratch, reused from body to body.
+/// Reusable SROA/mem2reg scratch state, owned by `Opt` across bodies.
 pub(package) struct Promoter {
-    ptr: u32, // the data model's pointer size
-    // The largest aggregate the backend passes by value in registers (0: none): a call that takes a
-    // slot as such an argument reads the slot's bytes, each 8-byte chunk as an integer (`by_value`).
+    ptr: u32,
     argreg: u32,
-    cargs: Vector<u64>, // those arguments, in `collect`'s order: call << 32 | argument
-    cfirst: Vector<u32>, // per instruction, its first entry of `cargs` (NONE: none)
-    cblk: Vector<u32>, // per entry of `cargs`, the first instruction of the call's block
-    cargs_cnt: Vector<u32>, // per slot, number of `by_value` call argument uses
-    rret_slot: Vector<u32>, // per instruction, promoted aggregate return (`sret`) target slot (NONE: none)
-    rret_calls: Vector<u32>, // call instructions writing a candidate slot via `sret`
-    rret_cnt: Vector<u32>, // per slot, number of `rret` calls targeting it
-    rret_useful: Vector<bool>, // per slot, whether anything besides canonical immediate chunk loads uses it
-    sloads: Vector<u32>, // per slot, count of non-volatile O_LOADs
-    scanon: Vector<u32>, // per slot, count of canonical whole-chunk O_LOADs immediately after an rret call
-    partial: Vector<bool>, // per slot, true when partitioned partial SROA leaves conflicting byte ranges in memory
-    sread: Vector<bool>, // per slot, whether a load or a copy touches it, or a call takes it not right after its chunks' stores
-    dslot: Vector<u32>, // per instruction, the slot its address value points into (NONE: none)
-    doff: Vector<i64>, // and the offset
-    pslot: Vector<u32>, // per instruction, slot of a non-negative dynamic-offset pointer (NONE: none)
-    plo: Vector<i64>, // guaranteed lower byte offset in `pslot`
-    phi: Vector<i64>, // guaranteed upper byte offset in `pslot`
-    cand: Vector<bool>, // per slot, whether it promotes
+    cargs: Vector<u64>,
+    cfirst: Vector<u32>,
+    cblk: Vector<u32>,
+    cargs_cnt: Vector<u32>,
+    rret_slot: Vector<u32>,
+    rret_calls: Vector<u32>,
+    rret_cnt: Vector<u32>,
+    rret_useful: Vector<bool>,
+    sloads: Vector<u32>,
+    scanon: Vector<u32>,
+    partial: Vector<bool>,
+    sread: Vector<bool>,
+    dslot: Vector<u32>,
+    doff: Vector<i64>,
+    pslot: Vector<u32>,
+    plo: Vector<i64>,
+    phi: Vector<i64>,
+    cand: Vector<bool>,
     accs: Vector<Acc>,
-    poisons: Vector<Acc>, // W_POISON byte ranges for quick overlap checks
+    poisons: Vector<Acc>,
     copies: Vector<Copy>,
-    // The fields: slot `s` has `flds[fat[s] .. fat[s + 1]]`, by offset.
     flds: Vector<Fld>,
     fat: Vector<u32>,
-    fat_spare: Vector<u32>, // the buffer of the `fat` before (`build_fields`)
+    fat_spare: Vector<u32>,
     tmp: Vector<Fld>,
-    gap: Vector<Fld>, // `fill_gaps`'s fields
-    reached: Vector<bool>, // per block, whether the entry reaches it
-    zeros: Vector<u32>, // per machine type, its zero (`zero`; NONE: none yet)
-    // The merges of copies (`merges`): their own slot tables, `collect`'s kept.
+    gap: Vector<Fld>,
+    reached: Vector<bool>,
+    zeros: Vector<u32>,
     rslot: Vector<u32>,
     mdslot: Vector<u32>,
     mdoff: Vector<i64>,
@@ -143,46 +92,38 @@ pub(package) struct Promoter {
     mslot: Vector<u32>,
     cdrop: Vector<bool>,
     busy: Vector<bool>,
-    typed: Vector<bool>, // `fields`' scratch: per slot, whether an access gives it a type
-    pcand: Vector<bool>, // per slot, whether it promotes as the body stands, before any merge
+    typed: Vector<bool>,
+    pcand: Vector<bool>,
     reach: Vector<u32>,
-    xwords: Vector<u64>, // the words of the zeros of wide types
-    // Per instruction: the field a promoted load reads or a promoted store writes (NONE: none), the lane
-    // of a vector field it accesses (NONE: the whole field), and what replaced a promoted load.
+    xwords: Vector<u64>,
     fid: Vector<u32>,
     lane: Vector<u32>,
-    spanned: Vector<bool>, // per instruction, whether it is a load that spans fields (`spans`)
-    part: Vector<u32>, // per instruction, a load's byte offset in the wider field it reads part of (`part_at`)
+    spanned: Vector<bool>,
+    part: Vector<u32>,
     repl: Vector<u32>,
     drop: Vector<bool>,
-    // The dominance frontiers: block `k`'s are `df[df_at[k] .. df_at[k + 1]]`.
     df_at: Vector<u32>,
     df: Vector<u32>,
     pairs: Vector<u64>,
     mark: Vector<u32>,
-    // Per field: the blocks that define it and the blocks that read it before any definition.
-    dblk: Vector<u64>, // field << 32 | block
+    dblk: Vector<u64>,
     ublk: Vector<u64>,
-    livein: Vector<u32>, // per block, the field it is live into (NONE: none)
-    hasphi: Vector<u32>, // per block, the field it has a parameter of
+    livein: Vector<u32>,
+    hasphi: Vector<u32>,
     isdef: Vector<u32>,
     work: Vector<u32>,
-    // The new parameters: block << 32 | field, in block order after the sort; per block the range.
     phis: Vector<u64>,
     phi_at: Vector<u32>,
-    // The renaming: per field its current value, the log that restores it, the edge arguments.
     cur: Vector<u32>,
     log: Vector<u64>,
     stack: Vector<u64>,
-    eargs: Map<u64, u32>, // block << 32 | an edge's pool index, to its first new argument in `evals`
+    eargs: Map<u64, u32>,
     evals: Vector<u32>,
-    // New instructions: each placed before instruction `at`.
     xins: Vector<(u32, Inst)>,
-    xat: Vector<u32>, // per instruction, the range of `xins` before it (by `xorder`)
+    xat: Vector<u32>,
     xorder: Vector<u32>,
-    xslots: Vector<Slot>, // fresh relay slots added during renaming
-    xpool: Vector<u64>, // call pool argument replacements: pool_idx << 32 | new_val
-    // The emission.
+    xslots: Vector<Slot>,
+    xpool: Vector<u64>,
     cmap: Vector<u32>,
     pmap: Vector<u32>,
     done: Vector<bool>,
@@ -194,12 +135,9 @@ extend Promoter {
         return Promoter { ptr: 8 };
     }
 
-    /// Promote the private slots of `b`, whose graph is given: successors and predecessors as ranges,
-    /// immediate dominators (NONE: unreached), the reverse postorder, the dominator tree's children as
-    /// ranges, each instruction's block (NONE: none), each instruction's operands then its edges'
-    /// arguments (`ops[ops_at[i]..ops_at[i + 1]]`, the arguments from `ops_arg[i]`); pointers of `ptr`
-    /// bytes; `argreg`, the largest aggregate the backend passes by value in registers. The new body goes
-    /// to `out`; false when no slot promotes (`out` untouched).
+    /// Merge eligible slot copies and promote private stack slots of `b` into SSA values in `out`,
+    /// using precomputed CFG/dominator/operand tables and register-passing limit `argreg`.
+    /// Returns false without modifying `out` when nothing promotes or merges.
     pub(package) fn run(
         self: &mut Self,
         b: &Body,
@@ -235,8 +173,6 @@ extend Promoter {
         for s in 0..ns {
             self.pcand.push(self.cand[s]);
         }
-        // A merge makes its two slots `busy`: they leave the candidates `collect` found, its accesses and
-        // copies stay.
         let merged = self.merges(b, succ_at, succs, blk, ops_at, ops_arg, ops);
         let mut left = any && !merged;
         if merged {
@@ -254,7 +190,6 @@ extend Promoter {
             return true;
         }
         self.frontiers(b, pred_at, preds, idom, order);
-        // Each round drops at least one slot, or ends.
         for _ in 0..ns + 1 {
             if !self.fields(b) {
                 return false;
@@ -327,7 +262,6 @@ extend Promoter {
         return false;
     }
 
-    // The emission's state for the copies merged alone: no field, no new parameter or instruction.
     fn plain(self: &mut Self, b: &Body) {
         self.flds.truncate(0);
         self.phis.truncate(0);
@@ -345,10 +279,8 @@ extend Promoter {
         }
     }
 
-    // Rewrite non-volatile loads and stores through `select(c, &s1, &s2)` of non-escaping local slots
-    // into loads/stores on `s1` and `s2` with value `select`s so `run` immediately promotes both
-    // slots to SSA registers (e.g. binary-search `if cond { lo = mid } else { hi = mid }` lowered to
-    // `store mid, select(cond, &lo, &hi)`).
+    /// Rewrite non-volatile loads and stores through `select(c, &s1, &s2)` of non-escaping local
+    /// slots into per-slot accesses plus value `O_SELECT` so [`run`] can promote both slots.
     pub(package) fn split_select_slots(
         self: &mut Self,
         b: &Body,
@@ -566,11 +498,6 @@ extend Promoter {
         return true;
     }
 
-    // ---- Copies between slots ------------------------------------------------------------------------
-
-    // Merge the slots of each copy between two slots of its size whose source no instruction reads after
-    // it and whose destination none uses before it (`mslot`: per slot, the slot it merges into; `cdrop`:
-    // the copies that go). A slot takes part in one merge at most. Whether any merged.
     fn merges(
         self: &mut Self,
         b: &Body,
@@ -587,7 +514,6 @@ extend Promoter {
         fill(&mut self.mslot, ns, NONE);
         fill(&mut self.cdrop, ni, false);
         fill(&mut self.busy, ns, false);
-        // Per instruction its block (`blk`'s); its slots `collect` derived (`rslot`, `mdslot`, `mdoff`).
         self.iblk.truncate(0);
         self.iblk.extend_from_slice(blk);
         let mut copies: u32 = 0;
@@ -597,7 +523,6 @@ extend Promoter {
         if copies == 0 {
             return false;
         }
-        // Each slot's uses (slot << 32 | instruction), and whether its address may stay somewhere.
         self.muse.truncate(0);
         fill(&mut self.mesc, ns, false);
         for i in 0..ni {
@@ -629,14 +554,12 @@ extend Promoter {
             let n = const_int(b, t.c);
             let d = self.slot_at0(t.a);
             let sr = self.slot_at0(t.b);
-            // A destination that promotes takes the source's fields without the merge.
             if n <= 0 || d == NONE || sr == NONE || d == sr || self.busy[d as usize] || self.busy[sr as usize] || self.mesc[sr as usize] || self.pcand[d as usize] {
                 continue;
             }
             if b.slots[d as usize].size as i64 != n || b.slots[sr as usize].size as i64 != n {
                 continue;
             }
-            // At most MERGE_TRIES reachability walks per body: each is linear in the blocks.
             tries += 1;
             if tries > MERGE_TRIES {
                 break;
@@ -645,7 +568,6 @@ extend Promoter {
             if !self.walk_from(k, i, succ_at, succs) {
                 continue;
             }
-            // The source: no use after the copy; the destination: no use before it.
             let mut ok = true;
             for q in self.mat[sr as usize]..self.mat[sr as usize + 1] {
                 let u = self.muse[q as usize] as u32;
@@ -666,7 +588,6 @@ extend Promoter {
         return any;
     }
 
-    // The slot address value `v` is with offset 0 (NONE: none).
     const fn slot_at0(self: &Self, v: Value) u32 {
         if v == VNONE || (v & (VPARAM | VFLAG)) != 0 || self.mdslot[v as usize] == NONE || self.mdoff[v as usize] != 0 {
             return NONE;
@@ -674,8 +595,6 @@ extend Promoter {
         return self.mdslot[v as usize];
     }
 
-    // Mark the blocks the copy at instruction `i` of block `k` reaches past it (`reach` = `i`); false when
-    // it reaches itself (a cycle runs it again).
     fn walk_from(self: &mut Self, k: u32, i: u32, succ_at: []u32, succs: []u32) bool {
         self.work.truncate(0);
         for e in succ_at[k as usize]..succ_at[k as usize + 1] {
@@ -685,7 +604,6 @@ extend Promoter {
                 self.work.push(s);
             }
         }
-        // Each block enters the list once.
         while self.work.len() != 0 {
             let x = self.work.pop().unwrap();
             for e in succ_at[x as usize]..succ_at[x as usize + 1] {
@@ -699,13 +617,11 @@ extend Promoter {
         return self.reach[k as usize] != i;
     }
 
-    // Whether instruction `u` runs after the copy at instruction `i` of block `k` (`walk_from`'s marks).
     const fn after(self: &Self, k: u32, i: u32, u: u32) bool {
         let ub = self.iblk[u as usize];
         return self.reach[ub as usize] == i || ub == k && u > i;
     }
 
-    // An escape of slot address `v` at instruction `i`: a use too, where the address goes.
     fn escape(self: &mut Self, v: Value, i: u32) {
         if v != VNONE && (v & (VPARAM | VFLAG)) == 0 && self.rslot[v as usize] != NONE {
             self.mesc[self.rslot[v as usize] as usize] = true;
@@ -713,17 +629,12 @@ extend Promoter {
         }
     }
 
-    // A use of slot address `v` by instruction `i` (NONE: `v` is none).
     fn use_of(self: &mut Self, v: Value, i: u32) {
         if v != VNONE && (v & (VPARAM | VFLAG)) == 0 && self.rslot[v as usize] != NONE {
             self.muse.push(self.rslot[v as usize] as u64 << 32 | i as u64);
         }
     }
 
-    // Note instruction `i`'s uses of slot addresses: an access through one (a load's or store's address, a copy's or
-    // fill's side, an address computation, a vector operation's operand, an aggregate argument the callee owns, an
-    // aggregate result's memory) is a use; any other (a stored value, an edge's argument, another argument) lets the
-    // address stay where the slot's merges cannot see it.
     fn note_uses(self: &mut Self, b: &Body, i: u32, t: Inst, ops_at: []u32, ops_arg: []u32, ops: []Value) {
         let f = op_form(t.op);
         if f == F_LOAD {
@@ -754,7 +665,6 @@ extend Promoter {
             let sret = (b.pool[t.b as usize + 2] & AGG) != 0;
             for q in 0..t.aux as u32 {
                 let v = b.pool[(t.c + q) as usize];
-                // An aggregate argument the callee owns, or the memory its aggregate result goes to.
                 if q < np && (b.pool[(t.b + 3 + q) as usize] & AGG) != 0 || q == np && sret {
                     self.use_of(v, i);
                 } else {
@@ -771,13 +681,6 @@ extend Promoter {
         }
     }
 
-    // ---- Candidates ----------------------------------------------------------------------------------
-
-    // The derived addresses, the accesses and copies of each slot, and which slots stay candidates:
-    // every use of a derived address is a load's or a store's address, a constant `ptradd`'s base, or a
-    // side of a copy or a fill of constant size. False when none is. Per instruction also the slot for
-    // `merges`: through any address arithmetic (`rslot`), through constant offsets alone with the offset
-    // (`mdslot`, `mdoff`).
     fn collect(
         self: &mut Self,
         b: &Body,
@@ -823,8 +726,6 @@ extend Promoter {
         fill(&mut self.scanon, ns, 0);
         fill(&mut self.partial, ns, false);
         fill(&mut self.sread, ns, false);
-        // The derived addresses: a base dominates its uses, so the blocks in array order may see a use
-        // first; two passes settle a chain whose links come in that order, which the second checks.
         for _pass in 0..2 {
             for i in 0..ni {
                 let t = b.insts[i];
@@ -833,14 +734,12 @@ extend Promoter {
                     self.rslot[i] = t.a;
                     self.mdslot[i] = t.a;
                 } else if t.op == O_PTRADD && (t.a & (VPARAM | VFLAG)) == 0 && t.a != VNONE && self.rslot[t.a as usize] != NONE {
-                    // A `dslot` base is an `rslot` one: both chains start at a slot address.
                     let a = t.a as usize;
                     self.rslot[i] = self.rslot[a];
                     if t.b == VNONE && self.mdslot[a] != NONE {
                         self.mdslot[i] = self.mdslot[a];
                         self.mdoff[i] = self.mdoff[a] + (t.c as i32) as i64;
                     }
-                    // A constant index is a constant offset (the optimizer keeps a slot address's index).
                     let ix = if t.b == VNONE || self.dslot[a] == NONE {
                         0i64
                     } else {
@@ -850,8 +749,6 @@ extend Promoter {
                         self.dslot[i] = self.dslot[a];
                         self.doff[i] = self.doff[a] + (t.c as i32) as i64 + ix * scale_of(t) as i64;
                     } else if self.dslot[i] == NONE && (self.dslot[a] != NONE || self.pslot[a] != NONE) {
-                        // A dynamic-index `ptradd` with a provably non-negative index stays within `[lo..hi)` of
-                        // the slot, poisoning only that byte range so disjoint clean fields still promote.
                         let s = if self.dslot[a] != NONE {
                             self.dslot[a]
                         } else {
@@ -907,8 +804,6 @@ extend Promoter {
                 self.check_uses(b, i, t, bk.start, reached, ops_at, ops);
             }
         }
-        // A slot only whole chunks' stores write, each call that takes it right after its chunks' stores,
-        // is as the promotion leaves it: no candidate.
         for x in 0..self.cargs.len() {
             let i = (self.cargs[x] >> 32) as u32;
             let t = b.insts[i as usize];
@@ -930,9 +825,6 @@ extend Promoter {
                 self.cand[sl as usize] = false;
             }
         }
-        // Termination guard for aggregate-return (`rret`) slots: a slot whose only use is a single `rret`
-        // call at `O_SLOTADDR` (offset 0) immediately followed by canonical whole-chunk loads is already in
-        // optimal relay form.
         for x in 0..self.rret_calls.len() {
             let ci = self.rret_calls[x];
             let t = b.insts[ci as usize];
@@ -973,8 +865,6 @@ extend Promoter {
                 self.cand[sl] = false;
             }
         }
-        // Keep `sret` slots that are copied out via `O_MEMCPY` to a non-candidate external pointer so
-        // `Opt::result_slots` / `Opt::results_in_place` can elide the slot directly into the destination.
         for x in 0..self.rret_calls.len() {
             let sl = self.rret_slot[self.rret_calls[x] as usize];
             if !self.cand[sl as usize] {
@@ -988,9 +878,7 @@ extend Promoter {
                 }
             }
         }
-        // On 32-bit wasm, promoting a large staging slot (> 64 B) with no scalar reads that is bulk-copied
-        // to an external pointer (e.g. `Box::new`) turns one `memory.copy` into many `v128` locals live
-        // across the allocation call.
+        // On 32-bit wasm, promoting large bulk-copied staging slots turns one `memory.copy` into many live locals across calls.
         if self.ptr == 4 {
             for c in 0..self.copies.len() {
                 let cp = self.copies[c];
@@ -1007,8 +895,6 @@ extend Promoter {
         return false;
     }
 
-    // Whether call `t` of `b` returns an aggregate (`<= 32 B`, integer/pointer/float leaves, chunk sizes in
-    // {1, 2, 4, 8}) directly into a candidate slot via `sret` (`b.pool[t.c + np]`).
     const fn ret_by_value(self: &Self, b: &Body, t: Inst) bool {
         let rt = b.pool[t.b as usize + 2];
         if (rt & AGG) == 0 {
@@ -1042,10 +928,6 @@ extend Promoter {
         return b.pool[(b.pool[t.b as usize + 2] & ~AGG) as usize];
     }
 
-    // Whether argument `q` of call `t` of `b` is a slot's address the call takes by value, as an aggregate
-    // the backend passes in registers (`argreg`, up to 32 B), chunked into power-of-two sub-chunks (`chunk_plan`),
-    // every leaf an integer of at most 8 bytes, an i128 at a chunk's start, a pointer or a float, inside the
-    // slot: the callee's is a copy, and the call reads each chunk.
     const fn by_value(self: &Self, b: &Body, t: Inst, q: u32) bool {
         let v = b.pool[(t.c + q) as usize];
         let sl = self.slot_of(v);
@@ -1069,14 +951,10 @@ extend Promoter {
         return true;
     }
 
-    // The bytes argument `q` of call `t` of `b` reads (`by_value`).
     const fn arg_size(b: &Body, t: Inst, q: u32) i64 {
         return b.pool[(b.pool[(t.b + 3 + q) as usize] & ~AGG) as usize];
     }
 
-    // Whether the instructions before call `i` of `b` in its block (from instruction `first`, at most
-    // BEFORE_MAX of them) store each chunk of the aggregate at `v` whole, with no other access of its slot
-    // between: what `rename_call` leaves, and what the code generator passes in registers.
     const fn stored_before(self: &Self, b: &Body, i: u32, first: u32, v: Value) bool {
         let sl = self.slot_of(v);
         let base = self.doff[v as usize];
@@ -1097,21 +975,18 @@ extend Promoter {
             first
         };
         let mut j = i;
-        // Each step goes back one instruction.
         while j > lo {
             j -= 1;
             let u = b.insts[j as usize];
             if u.op == O_STORE && self.slot_of(u.a) == sl {
                 let c = self.doff[u.a as usize] + (u.c as i32) as i64 - base;
                 let ch = find_chunk(&offs, &lens, need, c, size_of(b.type_of(u.b), self.ptr));
-                // Not a whole chunk: the slot's fields are narrower.
                 if ch == NONE {
                     break;
                 }
                 seen |= 1u32 << ch;
                 continue;
             }
-            // An access of the slot, or a call (which may take it): the run of stores ends.
             let f = op_form(u.op);
             if (f == F_LOAD || u.op == O_MEMCPY || u.op == O_MEMSET) && self.slot_of(u.a) == sl || u.op == O_MEMCPY && self.slot_of(
                 u.b,
@@ -1122,7 +997,6 @@ extend Promoter {
         return need != 0 && seen == (1u32 << need) - 1;
     }
 
-    // The slot address value `v` points into at a constant offset (NONE: none).
     const fn slot_of(self: &Self, v: Value) u32 {
         if v == VNONE || (v & (VPARAM | VFLAG)) != 0 {
             return NONE;
@@ -1130,7 +1004,6 @@ extend Promoter {
         return self.dslot[v as usize];
     }
 
-    // The slot a tracked dynamic-offset pointer `v` points into (NONE: none).
     const fn pslot_of(self: &Self, v: Value) u32 {
         if v == VNONE || (v & (VPARAM | VFLAG)) != 0 {
             return NONE;
@@ -1149,8 +1022,6 @@ extend Promoter {
         }
     }
 
-    // Poison byte range `[off .. off + size)` of slot `s` so partial SROA keeps that range in memory
-    // while still promoting disjoint clean fields.
     fn add_poison(self: &mut Self, b: &Body, s: u32, off: i64, size: i64) {
         let ssz = b.slots[s as usize].size as i64;
         if off < 0 || size <= 0 || off >= ssz {
@@ -1167,7 +1038,6 @@ extend Promoter {
         self.poisons.push(ac);
     }
 
-    // Whether any W_POISON range on slot `s` overlaps `[off .. off + n)`.
     const fn poison_overlaps(self: &Self, s: u32, off: i64, n: i64) bool {
         for p in 0..self.poisons.len() {
             let ac = self.poisons[p];
@@ -1178,8 +1048,6 @@ extend Promoter {
         return false;
     }
 
-    // Record the accesses of instruction `i`, of the block that starts at instruction `first`, and reject
-    // the slots it lets escape (an unreached block's access too).
     fn check_uses(self: &mut Self, b: &Body, i: u32, t: Inst, first: u32, reached: bool, ops_at: []u32, ops: []Value) {
         let op = t.op;
         if op == O_LOAD && (self.slot_of(t.a) != NONE || self.pslot_of(t.a) != NONE) {
@@ -1253,8 +1121,6 @@ extend Promoter {
             self.add_poison(b, ps, lo, hi - lo);
             return;
         }
-        // Atomic memory operations only touch their field's byte range: poison that range rather than
-        // rejecting disjoint clean fields of the same slot.
         if (op == O_ALOAD || op == O_ASTORE || op == O_ARMW || op == O_ACAS) && (self.slot_of(t.a) != NONE || self.pslot_of(
             t.a,
         ) != NONE) {
@@ -1295,7 +1161,7 @@ extend Promoter {
         if op == O_PTRADD && (self.dslot[i as usize] != NONE || self.pslot[i as usize] != NONE || self.slot_of(t.a) == NONE && self.pslot_of(
             t.a,
         ) == NONE) {
-            return; // a derived address, or none
+            return;
         }
         if (op == O_MEMCPY || op == O_MEMSET) && (self.slot_of(t.a) != NONE || self.pslot_of(t.a) != NONE || op == O_MEMCPY && (self.slot_of(
             t.b,
@@ -1407,7 +1273,6 @@ extend Promoter {
             );
             return;
         }
-        // A call that takes a slot by value (`by_value`) or returns an aggregate into a slot (`ret_by_value`).
         if op == O_CALL || op == O_CALLIND {
             let np = b.pool[t.b as usize].min(t.aux);
             let mut any = false;
@@ -1465,28 +1330,19 @@ extend Promoter {
                 return;
             }
         }
-        // Any other use of a derived address lets it escape: an operand or an edge's argument (`ops`).
         for u in ops_at[i as usize]..ops_at[i as usize + 1] {
             self.reject(ops[u as usize]);
         }
     }
 
-    // ---- Fields --------------------------------------------------------------------------------------
-
-    // The fields of every candidate slot, and per instruction the field it reads or writes; a slot whose
-    // accesses overlap with another type, or have too many fields, stops being a candidate. Copies between
-    // two candidates share their fields first (two rounds), then the bytes a copy covers but no access
-    // names become integer fields. False when no candidate is left.
     fn fields(self: &mut Self, b: &Body) bool {
         let ns = b.slots.len();
         if self.copies.len() == 0 {
             self.build_fields(b, self.rret_calls.len() != 0);
         } else {
-            // Multi-hop sharing across chained aggregate copies, on the accesses alone; then the gaps.
             let max_rounds = ns.min(16);
             for _round in 0..max_rounds {
                 self.build_fields(b, false);
-                // A copy between two non-partial candidates gives each side the other's fields.
                 let n0 = self.accs.len();
                 for c in 0..self.copies.len() {
                     let cp = self.copies[c];
@@ -1500,10 +1356,6 @@ extend Promoter {
                     break;
                 }
             }
-            // A slot only copies touch, copied to or from a slot that stays in memory, stays too: its fields
-            // would be integer words, whose stores into the other slot keep that one in memory for good,
-            // where a later promotion (once unrolling gives its accesses constant offsets) takes both with
-            // the other's types.
             fill(&mut self.typed, ns, false);
             for a in 0..self.accs.len() {
                 self.typed[self.accs[a].slot as usize] = true;
@@ -1521,8 +1373,6 @@ extend Promoter {
             }
             self.build_fields(b, true);
         }
-        // Validate copies, loads/stores, `by_value` args, and `rret` calls together to a fixpoint:
-        // poisoning a range or dropping a slot can turn a slot partial and require re-checking copies.
         for _ in 0..ns * 4 + 4 {
             fill(&mut self.fid, b.insts.len(), NONE);
             fill(&mut self.lane, b.insts.len(), NONE);
@@ -1536,9 +1386,6 @@ extend Promoter {
                 return false;
             }
             let mut dropped = false;
-            // A field a copy or a fill covers in part (or a copy reading a partial slot's promoted bytes,
-            // or writing a partial slot's promoted bytes from a promoted source) poisons only the copy's
-            // byte range so disjoint clean fields can still promote via partial SROA.
             for c in 0..self.copies.len() {
                 let cp = self.copies[c];
                 let op = b.insts[cp.inst as usize].op;
@@ -1576,7 +1423,6 @@ extend Promoter {
                     }
                 }
             }
-            // The two sides of a copy between non-partial candidates must have the same fields.
             for c in 0..self.copies.len() {
                 let cp = self.copies[c];
                 if cp.dslot == NONE || cp.sslot == NONE || !self.cand[cp.dslot as usize] || !self.cand[cp.sslot as usize] || self.partial[cp.dslot as usize] || self.partial[cp.sslot as usize] {
@@ -1651,7 +1497,6 @@ extend Promoter {
                     }
                 }
             }
-            // A call's chunk is a field, or spans the fields in it (for partial slots, only clean ranges promote).
             for x in 0..self.cargs.len() {
                 let t = b.insts[(self.cargs[x] >> 32) as usize];
                 let q = self.cargs[x] as u32;
@@ -1685,7 +1530,6 @@ extend Promoter {
                     }
                 }
             }
-            // Every promoted field overlapping an aggregate return (`rret`) must lie cleanly inside one chunk of it.
             for x in 0..self.rret_calls.len() {
                 let ci = self.rret_calls[x];
                 let s = self.rret_slot[ci as usize];
@@ -1728,10 +1572,6 @@ extend Promoter {
         return false;
     }
 
-    // Add to slot `d`'s accesses the fields of slot `s` in bytes `so` to `so + n`, at `do`.
-    // An integer field spans the narrower fields of `d` there as a load and a store of another integer
-    // do (`spans`): the copy moves their bytes in their places, and the next round gives `s` those fields,
-    // so both sides end with the narrower ones (an array of 4-byte words one side copies as 8-byte words).
     fn share(self: &mut Self, s: u32, so: i64, d: u32, dof: i64, n: i64) {
         for f in self.fat[s as usize]..self.fat[s as usize + 1] {
             let fl = self.flds[f as usize];
@@ -1742,11 +1582,9 @@ extend Promoter {
         }
     }
 
-    // Whether slot `a`'s fields in bytes `ao` to `ao + n` are slot `c`'s in `co` to `co + n`.
     const fn same_fields(self: &Self, a: u32, ao: i64, c: u32, co: i64, n: i64) bool {
         let mut fa = self.fat[a as usize];
         let mut fc = self.fat[c as usize];
-        // Each step passes one field of each: at most FIELDS_MAX + 1 steps.
         for _ in 0..FIELDS_MAX + 1 {
             while fa < self.fat[a as usize + 1] && !(self.flds[fa as usize].off >= ao && self.flds[fa as usize].off < ao + n) {
                 fa += 1;
@@ -1770,10 +1608,8 @@ extend Promoter {
         return false;
     }
 
-    // The fields of every candidate from its accesses (and the gaps of its copies when `gaps`).
     fn build_fields(self: &mut Self, b: &Body, gaps: bool) {
         let ns = b.slots.len();
-        // The accesses by slot: a counting sort.
         fill(&mut self.fat, ns + 1, 0);
         for a in 0..self.accs.len() {
             self.fat[self.accs[a].slot as usize + 1] += 1;
@@ -1787,8 +1623,6 @@ extend Promoter {
         for _ in 0..self.accs.len() {
             self.tmp.push(Fld { off: 0, sz: 0, ty: T_NONE, w: 0 });
         }
-        // Each slot's distinct accesses: one equal to another adds no field. The scan for an equal one stops
-        // past ACCS_MAX of them, where the slot stays in memory anyway.
         for a in 0..self.accs.len() {
             let ac = self.accs[a];
             let sl = ac.slot as usize;
@@ -1817,8 +1651,6 @@ extend Promoter {
                 } else {
                     self.partial[s] = false;
                     sort_fields(&mut self.tmp, lo, hi);
-                    // Accesses that overlap otherwise span fields when they may (`spans`), else partition
-                    // disjoint byte ranges and promote the clean partitions (partial SROA).
                     if !self.merge(lo, hi, start) {
                         self.flds.truncate(start);
                         if !(self.spans(lo, hi) && self.merge(lo, hi, start)) {
@@ -1844,10 +1676,7 @@ extend Promoter {
         self.fat_spare = replace(&mut self.fat, at);
     }
 
-    // The fields of the accesses `tmp[lo .. hi]` (one slot's, sorted) but those marked W_SPANS, pushed from
-    // `flds[start]`: equal accesses merge. False at two that overlap otherwise.
     fn merge(self: &mut Self, lo: usize, hi: usize, start: usize) bool {
-        // Whether an access took a lane of the last field's own lane type.
         let mut own_lane = false;
         for j in lo..hi {
             let mut f = self.tmp[j];
@@ -1859,11 +1688,9 @@ extend Promoter {
             }
             f.w = 0;
             let n = self.flds.len();
-            // The same bytes as another type that converts to the field's: one field.
             if n > start && self.flds[n - 1].off == f.off && conv_op(f.ty, self.flds[n - 1].ty, self.ptr) != NO_CONV {
                 continue;
             }
-            // A lane of a vector field is part of it; a vector over lane 0 takes its place.
             if n > start && is_lane(self.flds[n - 1], f) {
                 own_lane = true;
                 continue;
@@ -1873,9 +1700,6 @@ extend Promoter {
                 own_lane = true;
                 continue;
             }
-            // A vector whose bytes narrower integers take (x86-64's `__m128i` of 8-byte lanes over 4-byte
-            // words): the vector of those lanes, which the vector's accesses convert to (`conv_op`), when
-            // no access took one of its own lanes.
             if n > start && !own_lane && retyped(self.flds[n - 1], f) != T_NONE {
                 self.flds.index_mut(n - 1).ty = retyped(self.flds[n - 1], f);
                 own_lane = true;
@@ -1895,9 +1719,6 @@ extend Promoter {
         return true;
     }
 
-    // Partition sorted accesses `tmp[lo..hi]` of slot `s` into disjoint connected byte intervals and
-    // promote every non-poisoned clean interval into `flds`, leaving conflicting/volatile/dynamic
-    // intervals in memory (and recording unmerged intervals in `poisons`).
     fn merge_partial(self: &mut Self, s: u32, lo: usize, hi: usize, start: usize) bool {
         let mut j = lo;
         while j < hi {
@@ -1950,7 +1771,6 @@ extend Promoter {
         return false;
     }
 
-    // Whether every byte of `[off .. off + n)` lies inside promoted fields of slot `s` (sorted, disjoint).
     const fn covered_by_fields(self: &Self, s: u32, off: i64, n: i64) bool {
         let mut p = off;
         let end = off + n;
@@ -1971,8 +1791,6 @@ extend Promoter {
         return p >= end;
     }
 
-    // Whether every byte of store `tmp[j]` read by any `W_LOAD` in `tmp[lo..hi]` is covered by narrower
-    // stores strictly inside `tmp[j]` (so splitting `tmp[j]` into narrower fields leaves no read gap).
     const fn store_covers_reads(self: &Self, lo: usize, hi: usize, j: usize) bool {
         let a = self.tmp[j];
         let ae = a.off + size_of(a.ty, self.ptr);
@@ -2014,10 +1832,6 @@ extend Promoter {
         return true;
     }
 
-    // Mark W_SPANS each load of `tmp[lo .. hi]` (one slot's, sorted) that may span fields (`Acc.kind`)
-    // and overlaps another access that is not the same field (the same offset in a type that converts, or a
-    // lane of it), each wide store whose narrower stores cover every read byte, and each narrow store strictly
-    // inside a wider non-split scalar field (`part_at` read-modify-write). Whether any.
     const fn spans(self: &mut Self, lo: usize, hi: usize) bool {
         let mut any = false;
         for j in lo..hi {
@@ -2027,7 +1841,6 @@ extend Promoter {
             }
             let ae = a.off + size_of(a.ty, self.ptr);
             let is_st = (a.w & (W_CSTORE | W_VSTORE)) != 0;
-            // The accesses are by offset: those from `ae` on overlap none of its bytes.
             for q in lo..hi {
                 let c = self.tmp[q];
                 if (c.w & W_POISON) != 0 {
@@ -2042,7 +1855,6 @@ extend Promoter {
                     continue;
                 }
                 if !is_st {
-                    // Load: spans overlapping accesses (for vectors, only across its edges).
                     let crosses = !is_vec(a.ty) || c.off < a.off || ce > ae;
                     if crosses {
                         self.tmp[j].w = a.w | W_SPANS;
@@ -2051,7 +1863,6 @@ extend Promoter {
                     }
                     continue;
                 }
-                // Wide store holding a narrower access: split only when narrower stores cover every read byte.
                 let held = a.off <= c.off && ce <= ae && ce - c.off < ae - a.off;
                 let kind_ok = (a.w & W_VSTORE) == 0 || (c.w & (W_CSTORE | W_VSTORE)) != 0;
                 if held && kind_ok && self.store_covers_reads(lo, hi, j) {
@@ -2059,8 +1870,6 @@ extend Promoter {
                     any = true;
                     break;
                 }
-                // Narrow store strictly inside a wider non-vector scalar store that does NOT split:
-                // mark the narrow store W_SPANS so `fields` binds it as a `part_at` read-modify-write.
                 let inside = c.off <= a.off && ae <= ce && ae - a.off < ce - c.off;
                 let wide_scalar = !is_vec(c.ty) && c.ty != T_I128 && conv_op(
                     c.ty,
@@ -2078,9 +1887,6 @@ extend Promoter {
         return any;
     }
 
-    // Fill uncovered bytes in `[lo .. lo + n)` of slot `s` into `self.gap` with aligned integer fields;
-    // when `chunk8` is true (an `rret` aggregate return), keep every gap field inside one 8-byte chunk
-    // relative to `lo`. Returns false if `FIELDS_MAX` is exceeded.
     fn fill_range(self: &mut Self, s: u32, lo: i64, n: i64, chunk8: bool) bool {
         let mut p = lo;
         while p < lo + n {
@@ -2136,8 +1942,6 @@ extend Promoter {
         return true;
     }
 
-    // The bytes of slot `s`'s aggregate returns and copies that no field (from `flds[start ..]`) covers:
-    // integer fields, each the widest of 8, 4, 2 or 1 bytes its offset is aligned to that fits.
     fn fill_gaps(self: &mut Self, b: &Body, s: u32, start: usize) {
         let end = self.flds.len();
         self.gap.truncate(0);
@@ -2179,8 +1983,6 @@ extend Promoter {
         }
     }
 
-    // Whether every field of slot `s` overlapping `[off .. off + n)` is a non-vector, non-i128 scalar
-    // whose overlapping bytes can be extracted and combined (`span_value` for loads and `by_value` chunks).
     const fn spannable_load(self: &Self, s: u32, off: i64, n: i64) bool {
         if self.partial[s as usize] && (self.poison_overlaps(s, off, n) || !self.covered_by_fields(s, off, n)) {
             return false;
@@ -2199,8 +2001,6 @@ extend Promoter {
         return true;
     }
 
-    // Whether the fields of slot `s` that bytes `off` to `off + n` overlap all lie in them, each a scalar
-    // whose bits an integer of its size holds (`spanned` stores).
     const fn spannable(self: &Self, s: u32, off: i64, n: i64) bool {
         if self.partial[s as usize] && (self.poison_overlaps(s, off, n) || !self.covered_by_fields(s, off, n)) {
             return false;
@@ -2219,9 +2019,6 @@ extend Promoter {
         return true;
     }
 
-    // Whether each lane of a vector of type `ty` at byte `off` of slot `s` is a field of its lane type or a
-    // lane of a vector field of it, but for consecutive lanes of one wider vector field: one load reads
-    // them, where lanes take two instructions each.
     const fn lanes_held(self: &Self, s: u32, off: i64, ty: u8) bool {
         if !is_vec(ty) {
             return false;
@@ -2242,8 +2039,6 @@ extend Promoter {
         return !part;
     }
 
-    // Whether an integer load of slot `s` (which may span fields, reading 0 where none is) covers one of
-    // bytes `off` to `off + n` that no field holds.
     const fn gaps_read(self: &Self, s: u32, off: i64, n: i64) bool {
         for a in 0..self.accs.len() {
             let ac = self.accs[a];
@@ -2271,7 +2066,6 @@ extend Promoter {
         return false;
     }
 
-    // Whether the bytes of constant `c` (`n` bytes at `off` of slot `s`) that no field holds are 0.
     const fn gaps_zero(self: &Self, s: u32, off: i64, n: i64, c: u64) bool {
         for p in 0..n {
             let mut held = false;
@@ -2286,8 +2080,6 @@ extend Promoter {
         return true;
     }
 
-    // The global index of slot `s`'s field wider than `n` bytes that holds bytes `off` to `off + n`, a
-    // scalar whose bits an integer of its size holds (a load of them reads part of it); NONE when none.
     const fn part_at(self: &Self, s: u32, off: i64, n: i64) u32 {
         for f in self.fat[s as usize]..self.fat[s as usize + 1] {
             let fl = self.flds[f as usize];
@@ -2303,9 +2095,6 @@ extend Promoter {
         return NONE;
     }
 
-    // The global index of slot `s`'s field at `off` whose type `ty` converts to (NONE: none).
-    // The vector field of slot `s` that bytes `off` as `ty` are a lane of, and the lane; NONE twice when
-    // none.
     const fn lane_at(self: &Self, s: u32, off: i64, ty: u8) (u32, u32) {
         for f in self.fat[s as usize]..self.fat[s as usize + 1] {
             let fl = self.flds[f as usize];
@@ -2325,9 +2114,6 @@ extend Promoter {
         return NONE;
     }
 
-    // ---- Placement -----------------------------------------------------------------------------------
-
-    // The dominance frontier of every reached block (Cooper, Harvey and Kennedy).
     fn frontiers(self: &mut Self, b: &Body, pred_at: []u32, preds: []u32, idom: []u32, order: []u32) {
         let nb = b.blocks.len();
         self.pairs.truncate(0);
@@ -2346,7 +2132,6 @@ extend Promoter {
                 if idom[r as usize] == NONE {
                     continue;
                 }
-                // Each step climbs one dominator.
                 while r != idom[k as usize] {
                     if self.mark[r as usize] != k {
                         self.mark[r as usize] = k;
@@ -2375,14 +2160,11 @@ extend Promoter {
         }
     }
 
-    // Per field the blocks that define it and that read it first, then its parameters: the iterated
-    // frontier of its definitions where it is live.
     fn place(self: &mut Self, b: &Body, pred_at: []u32, preds: []u32, idom: []u32) {
         let nb = b.blocks.len();
         let nf = self.flds.len();
         self.dblk.truncate(0);
         self.ublk.truncate(0);
-        // Per field, the last block that defined it in the scan (the first read before it is exposed).
         fill(&mut self.isdef, nf, NONE);
         for k in 0..nb {
             if idom[k] == NONE {
@@ -2393,12 +2175,11 @@ extend Promoter {
                 self.reads_writes(b, i, k as u32);
             }
         }
-        // The definitions and first reads by field: sort the packed lists.
         self.dblk.sort();
         self.ublk.sort();
         fill(&mut self.livein, nb, NONE);
         fill(&mut self.hasphi, nb, NONE);
-        fill(&mut self.mark, nb, NONE); // per block, the field it defines
+        fill(&mut self.mark, nb, NONE);
         self.phis.truncate(0);
         let mut di: usize = 0;
         let mut ui: usize = 0;
@@ -2408,7 +2189,6 @@ extend Promoter {
                 self.mark[(self.dblk[di] as u32) as usize] = f;
                 di += 1;
             }
-            // Live-in: from each first read up the predecessors, through the blocks that do not define it.
             self.work.truncate(0);
             while ui < self.ublk.len() && (self.ublk[ui] >> 32) as u32 == f {
                 let k = self.ublk[ui] as u32;
@@ -2418,7 +2198,6 @@ extend Promoter {
                 }
                 ui += 1;
             }
-            // Each block enters the list once per field.
             while self.work.len() != 0 {
                 let k = self.work.pop().unwrap();
                 for p in pred_at[k as usize]..pred_at[k as usize + 1] {
@@ -2429,15 +2208,12 @@ extend Promoter {
                     }
                 }
             }
-            // The iterated frontier of the definitions, where the field is live; a field live into the
-            // entry block is defined there (by the zero of its type, `zero`).
             for d in d0..di {
                 self.work.push(self.dblk[d] as u32);
             }
             if self.livein[0] == f && self.mark[0] != f {
                 self.work.push(0);
             }
-            // Each block takes one parameter per field and enters the list once more for it.
             while self.work.len() != 0 {
                 let x = self.work.pop().unwrap();
                 for j in self.df_at[x as usize]..self.df_at[x as usize + 1] {
@@ -2462,12 +2238,9 @@ extend Promoter {
         }
     }
 
-    // Note instruction `i` of block `k`: the fields it defines (`dblk`) and reads before a definition in
-    // the block (`ublk`, by `isdef` per field: the last block that defined it in this scan).
     fn reads_writes(self: &mut Self, b: &Body, i: u32, k: u32) {
         let t = b.insts[i as usize];
         let mut x = self.cfirst[i as usize] as usize;
-        // A call reads every field overlapping the aggregates it takes by value.
         while x < self.cargs.len() && (self.cargs[x] >> 32) as u32 == i {
             let q = self.cargs[x] as u32;
             let v = b.pool[(t.c + q) as usize];
@@ -2503,7 +2276,6 @@ extend Promoter {
             } else {
                 size_of(t.ty, self.ptr)
             };
-            // A vector load reads the fields its lanes are in, also those across its edges.
             for f2 in self.fat[s as usize]..self.fat[s as usize + 1] {
                 let fl = self.flds[f2 as usize];
                 if t.op == O_STORE && in_range(fl, off, n, self.ptr) {
@@ -2516,7 +2288,6 @@ extend Promoter {
         }
         let f = self.fid[i as usize];
         if f != NONE {
-            // A lane's or narrow part's store keeps the other bytes: it reads the field too.
             if t.op == O_LOAD || self.lane[i as usize] != NONE || self.part[i as usize] != NONE {
                 self.read(f, k);
             }
@@ -2556,7 +2327,6 @@ extend Promoter {
     fn read(self: &mut Self, f: u32, k: u32) {
         if self.isdef[f as usize] != k && self.isdef[f as usize] != (k | 0x80000000) {
             self.ublk.push(f as u64 << 32 | k as u64);
-            // One first read per block suffices.
             self.isdef[f as usize] = k | 0x80000000;
         }
     }
@@ -2568,7 +2338,6 @@ extend Promoter {
         self.isdef[f as usize] = k;
     }
 
-    // The copy record of instruction `i` (NONE: none): `copies` is in instruction order.
     const fn copy_of(self: &Self, i: u32) u32 {
         let mut lo: usize = 0;
         let mut hi = self.copies.len();
@@ -2587,11 +2356,6 @@ extend Promoter {
         };
     }
 
-    // ---- Renaming ------------------------------------------------------------------------------------
-
-    // One preorder walk of the dominator tree: each field's current value, set by its parameters and
-    // definitions, read by its loads and by the edges into blocks with its parameters. A fill no
-    // constant can stand for returns its slot (NONE: all renamed).
     fn rename(self: &mut Self, b: &Body, kid_at: []u32, kids: []u32) u32 {
         let ni = b.insts.len();
         let np0 = b.params.len() as u32;
@@ -2611,12 +2375,10 @@ extend Promoter {
         self.log.truncate(0);
         self.stack.truncate(0);
         self.stack.push(0);
-        // Each block is entered and left once.
         while self.stack.len() != 0 {
             let x = self.stack.pop().unwrap();
             if (x & 1) != 0 {
                 let to = (x >> 1) as usize;
-                // Each step restores one definition.
                 while self.log.len() > to {
                     let e = self.log.pop().unwrap();
                     self.cur[(e >> 32) as usize] = e as u32;
@@ -2635,7 +2397,6 @@ extend Promoter {
                     return bad;
                 }
             }
-            // The edges into blocks with parameters pass the current values.
             b.succ_edges(b.insts[(bk.start + bk.len - 1) as usize], &mut self.edges);
             for e in 0..self.edges.len() {
                 let ed = self.edges[e];
@@ -2657,7 +2418,6 @@ extend Promoter {
         return NONE;
     }
 
-    // Value `v` of type `from` as type `to`: itself, or a conversion placed before instruction `i`.
     fn convert(self: &mut Self, b: &Body, i: u32, v: u32, from: u8, to: u8) u32 {
         if from == to {
             return v;
@@ -2667,8 +2427,6 @@ extend Promoter {
         return x;
     }
 
-    // Field `f`'s current value; where no store reaches, the zero of its type (the slot's bytes are
-    // undefined there: any value is one).
     fn value(self: &mut Self, b: &Body, f: u32) u32 {
         let v = self.cur[f as usize];
         if v != NONE {
@@ -2677,7 +2435,6 @@ extend Promoter {
         return self.zero(b, self.flds[f as usize].ty);
     }
 
-    // The zero of type `ty`, made once per type before the entry block's first instruction.
     fn zero(self: &mut Self, b: &Body, ty: u8) u32 {
         if self.zeros[ty as usize] != NONE {
             return self.zeros[ty as usize];
@@ -2701,9 +2458,6 @@ extend Promoter {
         self.cur[f as usize] = v;
     }
 
-    // Rename instruction `i`: a promoted load takes its field's value, a promoted store sets it, a copy
-    // or a fill with a candidate side becomes new instructions or definitions. A fill no constant can
-    // stand for returns its slot (NONE: none).
     fn rename_inst(self: &mut Self, b: &Body, i: u32) u32 {
         let t = b.insts[i as usize];
         if self.cfirst[i as usize] != NONE || self.rret_slot[i as usize] != NONE {
@@ -2738,8 +2492,6 @@ extend Promoter {
             let fty = self.flds[f as usize].ty;
             let k = self.lane[i as usize];
             if self.part[i as usize] != NONE {
-                // Part of a wider scalar field: load extracts shifted/truncated bits; store does a
-                // masked read-modify-write into the wider field (little-endian).
                 let it = int_type(size_of(fty, self.ptr) as u32);
                 let fv = self.value(b, f);
                 let mut v = self.convert(b, i, fv, fty, it);
@@ -2802,14 +2554,10 @@ extend Promoter {
         if !dc && !sc && !pdc {
             return NONE;
         }
-        // Keep the memory op for poisoned bytes when filling/copying from memory into a partial slot;
-        // when `sc` is true, drop the `memcpy` and emit direct stores or SSA copies below.
         if dc || sc {
             self.drop[i as usize] = true;
         }
         if sc && !dc {
-            // Out of the promoted source: one store per field into the destination, but a field no store
-            // reaches, whose bytes are undefined (the destination's are as good).
             for f2 in self.fat[cp.sslot as usize]..self.fat[cp.sslot as usize + 1] {
                 let fl = self.flds[f2 as usize];
                 if !in_range(fl, cp.soff, cp.size, self.ptr) || self.cur[f2 as usize] == NONE {
@@ -2821,8 +2569,6 @@ extend Promoter {
             }
             return NONE;
         }
-        // Into the promoted destination: from the promoted source's fields, plain memory's loads, or
-        // the fill's constants.
         let base = self.fat[cp.dslot as usize];
         for f2 in base..self.fat[cp.dslot as usize + 1] {
             let fl = self.flds[f2 as usize];
@@ -2858,7 +2604,6 @@ extend Promoter {
         return NONE;
     }
 
-    // Read-modify-write a scalar field `f2` partially overlapped by `O_MEMSET` over `[doff .. doff + size)`.
     fn rename_memset_part(self: &mut Self, b: &Body, i: u32, f2: u32, fl: Fld, doff: i64, size: i64, byte: u64) {
         let fw = size_of(fl.ty, self.ptr);
         let lo = ast::pick(fl.off > doff, fl.off, doff);
@@ -2881,10 +2626,6 @@ extend Promoter {
         self.set(f2, self.convert(b, i, v, it, fl.ty));
     }
 
-    // The bound (`MEM_BOOL`, `MEM_RANGE`: flags and bound) of the load of slot `s`'s field `fl` right after
-    // copy `i`, past constants, addresses and other loads only (at most AFTER_MAX): a read each run of the
-    // copy reaches holds its type's values in the source's bytes too, which a read under a test of another
-    // field does not (an `Ok` payload's, where the bytes may be an `Err`'s). (0, 0): none.
     const fn bound_after(self: &Self, b: &Body, i: u32, s: u32, fl: Fld) (u16, u32) {
         let mut end = i + 1 + AFTER_MAX;
         if end > b.insts.len() as u32 {
@@ -2903,7 +2644,6 @@ extend Promoter {
         return (0, 0);
     }
 
-    // Spanning store `t` (instruction `i`) of an integer constant: each field it holds takes its bits.
     fn rename_cstore(self: &mut Self, b: &Body, i: u32, t: Inst) {
         let s = self.slot_of(t.a);
         let off = self.doff[t.a as usize] + (t.c as i32) as i64;
@@ -2925,8 +2665,6 @@ extend Promoter {
         }
     }
 
-    // Spanning store `t` (instruction `i`) of a scalar value: each field it holds takes its bits, shifted
-    // down and truncated (little-endian).
     fn rename_vstore(self: &mut Self, b: &Body, i: u32, t: Inst) {
         let s = self.slot_of(t.a);
         let off = self.doff[t.a as usize] + (t.c as i32) as i64;
@@ -2954,9 +2692,6 @@ extend Promoter {
         }
     }
 
-    // Call `t` (instruction `i`), each promoted slot it takes by value: each chunk's value (its field's,
-    // or its fields' combined, `span_value`) stored into the slot (or a dedicated relay slot when `v` is
-    // not a sole-use `O_SLOTADDR`) right before the call so `place::arg_relays` passes it in registers.
     fn rename_call(self: &mut Self, b: &Body, i: u32, t: Inst) {
         let mut x = self.cfirst[i as usize] as usize;
         while x < self.cargs.len() && (self.cargs[x] >> 32) as u32 == i {
@@ -2974,7 +2709,6 @@ extend Promoter {
             }
             let lay = (b.pool[(t.b + 3 + q) as usize] & ~AGG) as usize;
             let is_f64_hfa = hfa_f64(b, lay);
-            // The values first, then the stores together (`by_value`: up to six power-of-two sub-chunks).
             let mut offs: [u32; 6] = [0; 6];
             let mut lens: [u32; 6] = [0; 6];
             let nc = chunk_plan(n, &mut offs, &mut lens) as usize;
@@ -3012,10 +2746,6 @@ extend Promoter {
         }
     }
 
-    // Aggregate-returning call `t` (instruction `i`) writing promoted slot `s`: emit consecutive
-    // whole-chunk loads right after the call (`at = i + 1`) from `rv` (or a dedicated fresh relay slot
-    // when `s` has multiple calls, `by_value` uses, non-zero offset, or partial promotion) so backend
-    // `place::result_loads` eliminates the stack slot completely, then extract each promoted field into SSA.
     fn rename_rret(self: &mut Self, b: &Body, i: u32, t: Inst, s: u32) bool {
         let np = b.pool[t.b as usize];
         let rv = b.pool[(t.c + np) as usize];
@@ -3037,8 +2767,7 @@ extend Promoter {
             if !in_range(fl, doff, n, self.ptr) {
                 continue;
             }
-            // If a prior store or call already defined bytes in `[doff..doff+n)` reaching this `sret` call,
-            // the callee could observe them through `rv` (e.g. a peeking sret callee): bail on slot `s`.
+            // If a prior store/call reaches this `sret` call, the callee could observe those bytes via `rv`: bail.
             if self.cur[f2 as usize] != NONE {
                 return false;
             }
@@ -3068,7 +2797,7 @@ extend Promoter {
         let at = i + 1;
         let mut chunk_v: [u32; 6] = [NONE; 6];
         let mut chunk_ty: [u8; 6] = [T_NONE; 6];
-        // Emit all chunk loads consecutively first right after `i` so `place::result_loads` matches them.
+        // Emit all chunk loads consecutively right after `i` so backend `place::result_loads` elides the slot.
         for c in 0..nc as usize {
             if !need_chunk[c] {
                 continue;
@@ -3091,7 +2820,6 @@ extend Promoter {
             chunk_ty[c] = lty;
             chunk_v[c] = self.push(b, at, Inst { op: O_LOAD, ty: lty, aux: 0, a: rdst, b: VNONE, c: offs[c] });
         }
-        // Extract each promoted field from its chunk load and bind it in SSA.
         for f2 in f_lo..f_hi {
             let fl = self.flds[f2 as usize];
             if !in_range(fl, doff, n, self.ptr) {
@@ -3125,10 +2853,6 @@ extend Promoter {
         return true;
     }
 
-    // Spanning load `t` (instruction `i`): its fields' bits, each zero-extended and shifted to its place,
-    // combined.
-    // The vector of type `ty` at byte `off` of slot `s` (`lanes_held`) before instruction `i`: each lane
-    // its field or its vector field's lane, inserted in order.
     fn lanes_value(self: &mut Self, b: &Body, i: u32, s: u32, off: i64, ty: u8) u32 {
         let lt = lane_type(ty);
         let eb = size_of(lt, self.ptr);
@@ -3155,9 +2879,6 @@ extend Promoter {
         self.repl[i as usize] = self.span_value(b, i, s, off, t.ty);
     }
 
-    // The scalar of type `ty` that the bytes of slot `s` from `off` hold, made before instruction `i`:
-    // the bits of the fields in them, each zero-extended and shifted to its place, combined; 0 where no
-    // field is.
     fn span_value(self: &mut Self, b: &Body, i: u32, s: u32, off: i64, ty: u8) u32 {
         if is_vec(ty) {
             return self.lanes_value(b, i, s, off, ty);
@@ -3216,23 +2937,16 @@ extend Promoter {
         return self.convert(b, i, res, wt, ty);
     }
 
-    // New instruction `x` before instruction `i`: its value.
     fn push(self: &mut Self, b: &Body, i: u32, x: Inst) u32 {
         let v = (b.insts.len() + self.xins.len()) as u32;
         self.xins.push((i, x));
         return v;
     }
 
-    // ---- Emission ------------------------------------------------------------------------------------
-
-    // The new body: per block its parameters then its new ones, its instructions with the new ones before
-    // the instruction they precede, the dropped ones left out; values, pool lists and edges renumbered;
-    // the edges into blocks with new parameters rewritten with their arguments.
     fn emit(self: &mut Self, b: &Body, o: &mut Body) {
         let ni = b.insts.len();
         let nx = self.xins.len();
         let np0 = b.params.len();
-        // The new instructions grouped by the instruction they precede, in their order.
         fill(&mut self.xat, ni + 1, 0);
         for q in 0..nx {
             self.xat[self.xins[q].0 as usize + 1] += 1;
@@ -3247,7 +2961,6 @@ extend Promoter {
             self.xorder[(self.xat[at] + self.work[at]) as usize] = q as u32;
             self.work[at] += 1;
         }
-        // The numbering.
         fill(&mut self.cmap, ni + nx, NONE);
         fill(&mut self.pmap, np0 + self.phis.len(), NONE);
         let mut n: u32 = 0;
@@ -3263,7 +2976,7 @@ extend Promoter {
                 np += 1;
             }
             if !self.reached[k] {
-                n += 1; // its `unreachable`
+                n += 1;
                 continue;
             }
             for i in bk.start..bk.start + bk.len {
@@ -3277,8 +2990,6 @@ extend Promoter {
                 }
             }
         }
-        // Each table at the size the numbering gave (`grown`): the walk that follows adds constants and
-        // hoisted copies.
         o.pool.reserve(grown(b.pool.len() as u32));
         b.copy_meta_into(o);
         o.insts.reserve(grown(n));
@@ -3290,7 +3001,6 @@ extend Promoter {
         o.blocks.reserve(grown(b.blocks.len() as u32));
         o.words.extend_copy(&self.xwords);
         o.slots.extend_copy(&self.xslots);
-        // A merged slot's alignment: the larger of the two; clear owned_mask since lifetimes are merged.
         for s in 0..b.slots.len() {
             let m = self.mslot[s];
             if m != NONE {
@@ -3300,7 +3010,6 @@ extend Promoter {
                 o.slots.index_mut(m as usize).owned_mask = 0;
             }
         }
-        // A scope's root: its replacement, renumbered; one in no reached block goes.
         for x in 0..b.scopes.len() {
             let sc = b.scopes[x];
             let v = self.val(sc.root);
@@ -3327,7 +3036,6 @@ extend Promoter {
                 o.params.push(self.flds[(self.phis[q as usize] as u32) as usize].ty);
             }
             if !self.reached[k] {
-                // No edge of a reached block enters it; its own edges would lack the new arguments.
                 o.insts.push(Inst { op: O_UNREACHABLE, ty: T_NONE, aux: 0, a: VNONE, b: VNONE, c: VNONE });
                 o.locs.push(0);
                 if inl {
@@ -3378,10 +3086,8 @@ extend Promoter {
         }
     }
 
-    // The new number of value `v` (a promoted load's: its replacement's, followed to the end).
     fn val(self: &mut Self, v0: Value) Value {
         let mut v = v0;
-        // Each step follows one promoted load: at most every instruction.
         for _ in 0..self.repl.len() + 1 {
             if v == VNONE {
                 return v;
@@ -3400,7 +3106,6 @@ extend Promoter {
         return VNONE;
     }
 
-    // Instruction `t0` of `b` with its values, pool lists and edges renumbered.
     fn inst(self: &mut Self, b: &Body, k: u32, t0: Inst, o: &mut Body) Inst {
         let mut t = t0;
         let f = op_form(t.op);
@@ -3449,8 +3154,6 @@ extend Promoter {
         }
     }
 
-    // Edge `e` of block `k` of `b` in `o`: its arguments renumbered, and when its target takes new
-    // parameters a new record with their arguments too.
     fn edge(self: &mut Self, b: &Body, k: u32, o: &mut Body, e: u32) u32 {
         let tk = b.edge_target(e);
         let na = b.edge_nargs(e);
@@ -3481,13 +3184,10 @@ extend Promoter {
     }
 }
 
-// W_LOAD for a scalar load/store of type `ty` that may span fields or read/write part of a wider one
-// (an integer of 1 to 8 bytes or a scalar float); else 0.
 const fn wide_kind(ty: u8) u8 {
     return ast::pick(is_int(ty) && ty != T_PTR && ty != T_I128 || is_float(ty), W_LOAD, 0);
 }
 
-// Byte size of `Fld` `f` (using `f.sz` for `W_POISON` ranges).
 const fn fld_size(f: Fld, ptr: u32) i64 {
     return if (f.w & W_POISON) != 0 && f.sz != 0 {
         f.sz
@@ -3496,8 +3196,6 @@ const fn fld_size(f: Fld, ptr: u32) i64 {
     };
 }
 
-// Whether aggregate layout `lay` in `b.pool` is a homogeneous `f64` aggregate of 1..4 `f64` leaves
-// (passed/returned in `d0..d3` / `xmm0..xmm3` on both AAPCS64 and SysV).
 const fn hfa_f64(b: &Body, lay: usize) bool {
     let sz = b.pool[lay];
     let nl = b.pool[lay + 2] as usize;
@@ -3512,8 +3210,6 @@ const fn hfa_f64(b: &Body, lay: usize) bool {
     return true;
 }
 
-// Whether value `v` in block `blk` is provably non-negative (`>= 0` as a signed index), and an optional
-// strict upper bound `ub > 0` (`0 <= v < ub`; `ub == 0` when only `v >= 0` is known).
 const fn nonneg_val(b: &Body, v: Value, depth: u32) (bool, i64) {
     if v == VNONE || (v & (VPARAM | VFLAG)) != 0 || depth > 4 {
         return (false, 0);
@@ -3610,7 +3306,6 @@ const fn nonneg_bound(b: &Body, idom: []u32, pred_at: []u32, preds: []u32, blk: 
     if nn && ub > 0 {
         return (true, ub);
     }
-    // Check up to 4 dominating sole-predecessor bounds branches (`br (icmp.uge v, K), panic, ok` etc.).
     let mut cur = blk;
     for _ in 0..4 {
         if cur == 0 || cur == NONE || pred_at[cur as usize + 1] - pred_at[cur as usize] != 1 {
@@ -3677,22 +3372,16 @@ const fn nonneg_bound(b: &Body, idom: []u32, pred_at: []u32, preds: []u32, blk: 
     return (nn, ub);
 }
 
-// W_LOAD for a load of vector type `ty`, which may take its lanes from fields across their edges
-// (`lanes_held`); else 0.
 const fn lanes_kind(ty: u8) u8 {
     return ast::pick(is_vec(ty), W_LOAD, 0);
 }
 
-// Whether field `f` and bytes `off` to `off + n` overlap.
 const fn overlaps(f: Fld, off: i64, n: i64, ptr: u32) bool {
     return f.off < off + n && off < f.off + size_of(f.ty, ptr);
 }
 
-// `conv_op`'s answer when no conversion exists.
 const NO_CONV: u8 = 0xFF;
 
-// The conversion of a value of type `from` to type `to` of its size, pointers of `ptr` bytes: none (0),
-// a bitcast, or a pointer conversion; NO_CONV when none is.
 const fn conv_op(from: u8, to: u8, ptr: u32) u8 {
     if from == to {
         return 0;
@@ -3709,7 +3398,6 @@ const fn conv_op(from: u8, to: u8, ptr: u32) u8 {
     return ast::pick(from == T_PTR || to == T_PTR, NO_CONV, O_BITCAST);
 }
 
-// Whether field `f` lies in bytes `off` to `off + n`, pointers of `ptr` bytes.
 const fn in_range(f: Fld, off: i64, n: i64, ptr: u32) bool {
     return f.off >= off && f.off + size_of(f.ty, ptr) <= off + n;
 }
@@ -3718,7 +3406,6 @@ const fn size_of(ty: u8, ptr: u32) i64 {
     return type_bytes(ty, ptr);
 }
 
-// The integer constant `v` is (sign-extended from its type), or -1 when it is none or negative.
 const fn const_int(b: &Body, v: Value) i64 {
     if v == VNONE || (v & (VPARAM | VFLAG)) != 0 || b.insts[v as usize].op != O_ICONST {
         return -1;
@@ -3736,11 +3423,8 @@ const fn const_int(b: &Body, v: Value) i64 {
     return (x & sign - 1) as i64;
 }
 
-// `fill_const`'s answer when no constant has the type.
 const NO_CONST: u8 = 0;
 
-// The constant of type `ty` whose every byte is `byte` (a fill's), pointers of `ptr` bytes; NO_CONST when
-// no constant has the type.
 const fn fill_const(ty: u8, byte: u64, ptr: u32) Inst {
     let n = type_bytes(ty, ptr);
     let mut x: u64 = 0;
@@ -3756,8 +3440,6 @@ const fn fill_const(ty: u8, byte: u64, ptr: u32) Inst {
     return Inst { op: NO_CONST, ty: T_NONE, aux: 0, a: 0, b: 0, c: 0 };
 }
 
-// Partition an aggregate of `n` bytes (1..=32) into power-of-two sub-chunks (full 8-byte chunks, then
-// greedy 4/2/1 tail chunks). Returns the chunk count (at most 6).
 const fn chunk_plan(n: i64, offs: &mut [u32; 6], lens: &mut [u32; 6]) u32 {
     if n <= 0 || n > 32 {
         return 0;
@@ -3794,7 +3476,6 @@ const fn chunk_plan(n: i64, offs: &mut [u32; 6], lens: &mut [u32; 6]) u32 {
     return nc;
 }
 
-// Index of the chunk in `chunk_plan` matching `(off, sz)` exactly, or NONE.
 const fn find_chunk(offs: &[u32; 6], lens: &[u32; 6], nc: u32, off: i64, sz: i64) u32 {
     for c in 0..nc {
         if offs[c as usize] as i64 == off && lens[c as usize] as i64 == sz {
@@ -3804,7 +3485,6 @@ const fn find_chunk(offs: &[u32; 6], lens: &[u32; 6], nc: u32, off: i64, sz: i64
     return NONE;
 }
 
-// Index of the chunk in `chunk_plan` that contains `[rel .. rel + fb)` completely, or NONE.
 const fn chunk_containing(offs: &[u32; 6], lens: &[u32; 6], nc: u32, rel: i64, fb: i64) u32 {
     if rel < 0 || fb <= 0 {
         return NONE;
@@ -3819,7 +3499,6 @@ const fn chunk_containing(offs: &[u32; 6], lens: &[u32; 6], nc: u32, rel: i64, f
     return NONE;
 }
 
-// A constant of scalar type `ty` (an integer, a pointer or a float) of bits `x`.
 const fn bits_const(ty: u8, x: u64) Inst {
     return Inst {
         op: ast::pick(is_float(ty), O_FCONST, O_ICONST),
@@ -3831,10 +3510,6 @@ const fn bits_const(ty: u8, x: u64) Inst {
     };
 }
 
-// `v[lo .. hi]` by offset (insertion sort: a slot has few accesses).
-// Whether access `x` is a lane of vector field `v`: of its lane type, at a lane's offset within it.
-// The vector of `x`'s type over vector field `v`'s bytes, when `x` is an integer of another size than
-// `v`'s lanes at a multiple of its size inside it; T_NONE else.
 const fn retyped(v: Fld, x: Fld) u8 {
     if !is_vec(v.ty) || is_vec(x.ty) || !is_int(x.ty) || x.ty == T_PTR || x.ty == T_I128 || !is_int(lane_type(v.ty)) || x.ty == lane_type(
         v.ty,

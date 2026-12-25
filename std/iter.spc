@@ -1,45 +1,20 @@
-// Lazy iterator adapters and eager consumers over any `Iterator<T>` conformance, as free functions: build a
-// pipeline with the adapters (`map`, `filter`, `take`, `chain`, `rev`, `flat_map`, ..), then drain it with
-// `for x in ..` or a consumer (`fold`, `collect`, `any`, `find`, `max`, ..). The closure's signature (or the
-// source's conformance) pins the element types, so calls need no turbofish:
-//
-//     let s = fold(map(v.iter(), |x: &i32| *x * 2), 0, |a: i32, x: i32| a + x);
-//     for p in enumerate(rev(0..n)) { .. }   // p.0 = index, p.1 = element
-//
-// Laziness: an adapter does no work when built; each `next` pulls from the source only what that value
-// needs, so `take(it, k)` pulls at most `k` values. Cost: as C++ [range.adaptors], every adapter step is
-// O(1) amortized: `filter`, `skip_while` and `skip` may pull several source values for one result, each
-// source value at most once over the whole iteration; `flat_map` and `flatten` steps are amortized over the
-// inner lengths; `step_by(it, s)` pulls `s` source values per result. Consumers are one pass, O(n) in the
-// values they pull, and the early-stopping ones (`any`, `all`, `find`, `find_map`, `position`, `nth`, `eq`,
-// `cmp`, `is_sorted`, `try_collect`) stop at their answer.
-//
-// Ownership: values flow BY VALUE through the pipeline (a borrowing source like `v.iter()` yields `&T`
-// references, values themselves). Adapters and consumers take the source and the closures by value; a
-// `Free`-owning (`fn move`) closure is not accepted. A closure that only reads a value borrows it (`&T`:
-// `filter`, `take_while`, `any`, `position`, `inspect`, ..), so owned values pass through it; one that
-// consumes takes `T` (`map`, `fold`, `find_map`, ..). Dropping an adapter or returning from a consumer drops
-// the source with it, and with it the values the source still owns; a value an adapter rejects (`filter`,
-// `take_while`, `skip`, ..) is dropped where it is rejected.
-//
-// Size hints: every adapter forwards `size_hint`, exact when the source is exact and the adapter's count
-// is known (`map`, `enumerate`, `zip`, `take`, `skip`, `chain`, `rev`, `step_by`, `peekable`, `fuse`, ..),
-// a bound otherwise (`filter`: `(0, hi)`). `collect` and its relatives reserve the lower bound once.
-// Double-ended: an adapter is a `DoubleEndedIterator` when its sources are and both ends are O(1)
-// reachable: `map`, `filter`, `inspect`, `fuse`, `copied`, `cloned`, `rev`, `chain`, `flat_map`, `flatten`,
-// `peekable`; and `enumerate`, `zip`, `take`, `skip`, `step_by`, which also need the exact count of the
-// rest: their `next_back` panics when the source's `size_hint` is not exact (Rust's `ExactSizeIterator`
-// bound, checked when called). `take_while`, `skip_while`, `map_while`, `scan` and `cycle` are forward only.
-// There is no `sum` or `product`: the builtin integers have no `Add` or `Mul` conformance, so `fold`
-// covers them (`fold(it, 0, |a: i32, x: i32| a + x)`).
+// Lazy iterator adapters and eager single-pass consumers over `Iterator<T>`.
+// Adapters pull values on demand in O(1) amortized work per step; consumers drain the
+// iterator once, short-circuiting where specified (`any`, `all`, `find`, `eq`, `cmp`).
+// Double-ended adapters that require a known remaining count panic in `next_back` if
+// the source `size_hint` is not exact.
 
-/// Yields `f(x)` for every `x` the source yields; from the back too, in reverse call order.
+/// Lazy adapter yielding `f(x)` for each item `x` from `it`.
+///
+/// Implements [`Iterator`] and [`DoubleEndedIterator`] when `I` does.
 pub struct MapIter<I, T, U, F> {
+    /// Underlying source iterator.
     pub it: I,
+    /// Mapping function applied to each item.
     pub f: F,
 }
 
-/// An iterator applying `f` to each item of `it`.
+/// Returns a lazy iterator applying `f` to each item of `it`.
 pub const fn map<I: Iterator<T>, T, U, F: fn(T) U>(it: I, f: F) MapIter<I, T, U, F> {
     return MapIter::<I, T, U, F> { it: it, f: f };
 }
@@ -66,13 +41,17 @@ extend<I: DoubleEndedIterator<T>, T, U, F: fn(T) U> MapIter<I, T, U, F> as Doubl
     }
 }
 
-/// Yields only the elements the predicate accepts.
+/// Lazy adapter yielding only items of `it` for which `p(&item)` returns `true`.
+///
+/// Rejected items are dropped immediately. Implements [`DoubleEndedIterator`] when `I` does.
 pub struct FilterIter<I, T, P> {
+    /// Underlying source iterator.
     pub it: I,
+    /// Predicate tested against each item by reference.
     pub p: P,
 }
 
-/// An iterator yielding only the items of `it` for which `p` holds.
+/// Returns a lazy iterator yielding items of `it` that satisfy `p`.
 pub const fn filter<I: Iterator<T>, T, P: fn(&T) bool>(it: I, p: P) FilterIter<I, T, P> {
     return FilterIter::<I, T, P> { it: it, p: p };
 }
@@ -93,7 +72,6 @@ extend<I: Iterator<T>, T, P: fn(&T) bool> FilterIter<I, T, P> as Iterator<T> {
         }
     }
 
-    /// `(0, hi)` of the source.
     pub fn size_hint(self: &FilterIter<I, T, P>) (usize, Option<usize>) {
         let (_, hi) = self.it.size_hint();
         return (0, hi);
@@ -117,13 +95,17 @@ extend<I: DoubleEndedIterator<T>, T, P: fn(&T) bool> FilterIter<I, T, P> as Doub
     }
 }
 
-/// Yields `(index, element)` pairs, counting from 0.
+/// Lazy adapter pairing each item from `it` with its zero-based step index.
+///
+/// `DoubleEndedIterator::next_back` panics if `it.size_hint()` is not exact.
 pub struct EnumerateIter<I, T> {
+    /// Underlying source iterator.
     pub it: I,
+    /// Index assigned to the next item yielded from the front.
     pub idx: usize,
 }
 
-/// An iterator pairing each item of `it` with its zero-based index.
+/// Returns a lazy iterator yielding `(index, item)` pairs starting at index `0`.
 pub const fn enumerate<I: Iterator<T>, T>(it: I) EnumerateIter<I, T> {
     return EnumerateIter::<I, T> { it: it, idx: 0 };
 }
@@ -147,8 +129,6 @@ extend<I: Iterator<T>, T> EnumerateIter<I, T> as Iterator<(usize, T)> {
 }
 
 extend<I: DoubleEndedIterator<T>, T> EnumerateIter<I, T> as DoubleEndedIterator<(usize, T)> {
-    /// The last pair; its index comes from the exact count of the rest. Panics when the source's
-    /// `size_hint` is not exact.
     pub fn next_back(self: &mut EnumerateIter<I, T>) Option<(usize, T)> {
         let n = exact_len(&self.it, "enumerate: next_back needs an exact size_hint");
         switch self.it.next_back() {
@@ -161,14 +141,17 @@ extend<I: DoubleEndedIterator<T>, T> EnumerateIter<I, T> as DoubleEndedIterator<
     }
 }
 
-/// Yields pairs from two sources, stopping at the shorter one.
+/// Lazy adapter pairing items from `a` and `b` until either iterator ends.
+///
+/// `DoubleEndedIterator::next_back` trims the longer tail and panics if either `size_hint` is not exact.
 pub struct ZipIter<A, B, TA, TB> {
+    /// First source iterator.
     pub a: A,
+    /// Second source iterator.
     pub b: B,
 }
 
-/// An iterator of pairs, ending when either input ends. A value of the longer input is dropped when the
-/// shorter one ends.
+/// Returns a lazy iterator pairing corresponding items from `a` and `b`.
 pub const fn zip<A: Iterator<TA>, B: Iterator<TB>, TA, TB>(a: A, b: B) ZipIter<A, B, TA, TB> {
     return ZipIter::<A, B, TA, TB> { a: a, b: b };
 }
@@ -189,7 +172,6 @@ extend<A: Iterator<TA>, B: Iterator<TB>, TA, TB> ZipIter<A, B, TA, TB> as Iterat
         return None;
     }
 
-    /// The smaller of the two hints.
     pub fn size_hint(self: &ZipIter<A, B, TA, TB>) (usize, Option<usize>) {
         let (alo, ahi) = self.a.size_hint();
         let (blo, bhi) = self.b.size_hint();
@@ -207,8 +189,6 @@ extend<A: Iterator<TA>, B: Iterator<TB>, TA, TB> ZipIter<A, B, TA, TB> as Iterat
 extend<A: DoubleEndedIterator<TA>, B: DoubleEndedIterator<TB>, TA, TB> ZipIter<A, B, TA, TB> as DoubleEndedIterator<
     (TA, TB)
 > {
-    /// The last pair: first drops the values of the longer input that have no partner. Panics when either
-    /// `size_hint` is not exact.
     pub fn next_back(self: &mut ZipIter<A, B, TA, TB>) Option<(TA, TB)> {
         let na = exact_len(&self.a, "zip: next_back needs exact size_hints");
         let nb = exact_len(&self.b, "zip: next_back needs exact size_hints");
@@ -232,13 +212,15 @@ extend<A: DoubleEndedIterator<TA>, B: DoubleEndedIterator<TB>, TA, TB> ZipIter<A
     }
 }
 
-/// Yields at most `n` values of the source.
+/// Lazy adapter yielding at most `n` items from the front of the source iterator.
+///
+/// `DoubleEndedIterator::next_back` discards excess tail items and panics if `size_hint` is not exact.
 pub struct TakeIter<I, T> {
     it: I,
-    n: usize, // values still allowed
+    n: usize,
 }
 
-/// An iterator over the first `n` items of `it`; it stops pulling `it` after the `n`th.
+/// Returns a lazy iterator yielding at most the first `n` items of `it`.
 pub const fn take<I: Iterator<T>, T>(it: I, n: usize) TakeIter<I, T> {
     return TakeIter::<I, T> { it: it, n: n };
 }
@@ -266,8 +248,6 @@ extend<I: Iterator<T>, T> TakeIter<I, T> as Iterator<T> {
 }
 
 extend<I: DoubleEndedIterator<T>, T> TakeIter<I, T> as DoubleEndedIterator<T> {
-    /// The last of the taken values: first drops the source values past them. Panics when the source's
-    /// `size_hint` is not exact.
     pub fn next_back(self: &mut TakeIter<I, T>) Option<T> {
         if self.n == 0 {
             return None;
@@ -281,13 +261,15 @@ extend<I: DoubleEndedIterator<T>, T> TakeIter<I, T> as DoubleEndedIterator<T> {
     }
 }
 
-/// Yields the source's values after the first `n`.
+/// Lazy adapter discarding the first `n` items of the source iterator on the first pull.
+///
+/// `DoubleEndedIterator::next_back` panics if the source `size_hint` is not exact.
 pub struct SkipIter<I, T> {
     it: I,
-    n: usize, // values still to drop before the first `next`
+    n: usize,
 }
 
-/// An iterator over the items of `it` after the first `n`, which the first `next` drops.
+/// Returns a lazy iterator that skips the first `n` items of `it`.
 pub const fn skip<I: Iterator<T>, T>(it: I, n: usize) SkipIter<I, T> {
     return SkipIter::<I, T> { it: it, n: n };
 }
@@ -315,8 +297,6 @@ extend<I: Iterator<T>, T> SkipIter<I, T> as Iterator<T> {
 }
 
 extend<I: DoubleEndedIterator<T>, T> SkipIter<I, T> as DoubleEndedIterator<T> {
-    /// The source's last value, while more than `n` remain. Panics when the source's `size_hint` is not
-    /// exact.
     pub fn next_back(self: &mut SkipIter<I, T>) Option<T> {
         if exact_len(&self.it, "skip: next_back needs an exact size_hint") > self.n {
             return self.it.next_back();
@@ -325,16 +305,17 @@ extend<I: DoubleEndedIterator<T>, T> SkipIter<I, T> as DoubleEndedIterator<T> {
     }
 }
 
-/// Yields every value of `a`, then every value of `b`.
+/// Lazy adapter yielding all items from `a` followed by all items from `b`.
+///
+/// Implements [`DoubleEndedIterator`] when both sources do.
 pub struct ChainIter<A, B, T> {
     a: A,
     b: B,
-    a_done: bool, // `a` has ended: never pulled again
+    a_done: bool,
     b_done: bool,
 }
 
-/// An iterator over the items of `a` followed by the items of `b`. Each input is pulled again after it ends
-/// in neither direction.
+/// Returns a lazy iterator yielding `a` followed by `b`.
 pub const fn chain<A: Iterator<T>, B: Iterator<T>, T>(a: A, b: B) ChainIter<A, B, T> {
     return ChainIter::<A, B, T> { a: a, b: b, a_done: false, b_done: false };
 }
@@ -358,7 +339,6 @@ extend<A: Iterator<T>, B: Iterator<T>, T> ChainIter<A, B, T> as Iterator<T> {
         return None;
     }
 
-    /// The sum of the hints of the inputs that have not ended.
     pub fn size_hint(self: &ChainIter<A, B, T>) (usize, Option<usize>) {
         let (alo, ahi) = hint_unless(&self.a, self.a_done);
         let (blo, bhi) = hint_unless(&self.b, self.b_done);
@@ -386,12 +366,12 @@ extend<A: DoubleEndedIterator<T>, B: DoubleEndedIterator<T>, T> ChainIter<A, B, 
     }
 }
 
-/// Yields the source's values from its far end.
+/// Lazy adapter reversing the iteration direction of a [`DoubleEndedIterator`].
 pub struct RevIter<I, T> {
     it: I,
 }
 
-/// An iterator over the items of `it` in reverse order (its `next_back`).
+/// Returns a lazy iterator traversing `it` from back to front.
 pub const fn rev<I: DoubleEndedIterator<T>, T>(it: I) RevIter<I, T> {
     return RevIter::<I, T> { it: it };
 }
@@ -412,20 +392,21 @@ extend<I: DoubleEndedIterator<T>, T> RevIter<I, T> as DoubleEndedIterator<T> {
     }
 }
 
-/// Yields every value of every inner iterator `f(x)` makes from the source's values, in order.
+/// Lazy adapter mapping each source item to an inner iterator and yielding its items in order.
+///
+/// Implements [`DoubleEndedIterator`] when both outer and inner iterators do.
 pub struct FlatMapIter<I, T, J, U, F> {
     it: I,
     f: F,
-    front: Option<J>, // the inner iterator `next` drains; None when it ended
-    back: Option<J>, // the inner iterator `next_back` drains
-    done: bool, // the source has ended: never pulled again
+    front: Option<J>,
+    back: Option<J>,
+    done: bool,
 }
 
-/// The iterator of `flatten`: a `FlatMapIter` whose map is the identity.
+/// Lazy adapter flattening one level of nested iterators.
 pub type FlattenIter<I, J, U> = FlatMapIter<I, J, J, U, fn(J) J>;
 
-/// An iterator over the items of each iterator `f(x)`, for each item `x` of `it`. An inner iterator is
-/// made when the previous one ends, and dropped when it ends.
+/// Returns a lazy iterator that maps each item of `it` with `f` and yields the resulting inner items.
 pub const fn flat_map<I: Iterator<T>, T, J: Iterator<U>, U, F: fn(T) J>(it: I, f: F) FlatMapIter<I, T, J, U, F> {
     return FlatMapIter::<I, T, J, U, F> {
         it: it,
@@ -436,7 +417,7 @@ pub const fn flat_map<I: Iterator<T>, T, J: Iterator<U>, U, F: fn(T) J>(it: I, f
     };
 }
 
-/// An iterator over the items of each iterator `it` yields, in order.
+/// Returns a lazy iterator flattening one level of nested iterators from `it`.
 pub const fn flatten<I: Iterator<J>, J: Iterator<U>, U>(it: I) FlattenIter<I, J, U> {
     return FlatMapIter::<I, J, J, U, fn(J) J> {
         it: it,
@@ -468,7 +449,6 @@ extend<I: Iterator<T>, T, J: Iterator<U>, U, F: fn(T) J> FlatMapIter<I, T, J, U,
         }
     }
 
-    /// The sum of the inner hints; the upper bound is known only once the source is empty.
     pub fn size_hint(self: &FlatMapIter<I, T, J, U, F>) (usize, Option<usize>) {
         let (flo, fhi) = inner_hint(&self.front);
         let (blo, bhi) = inner_hint(&self.back);
@@ -508,15 +488,14 @@ extend<I: DoubleEndedIterator<T>, T, J: DoubleEndedIterator<U>, U, F: fn(T) J> F
     }
 }
 
-/// Yields the source's values while the predicate holds.
+/// Lazy adapter yielding items while `p(&item)` is `true`, then stopping permanently.
 pub struct TakeWhileIter<I, T, P> {
     it: I,
     p: P,
-    done: bool, // a value failed `p`: never pulled again
+    done: bool,
 }
 
-/// An iterator over the leading items of `it` for which `p` holds. The first item that fails `p` is
-/// dropped, and `it` is not pulled after it.
+/// Returns a lazy iterator yielding items from `it` while `p` returns `true`.
 pub const fn take_while<I: Iterator<T>, T, P: fn(&T) bool>(it: I, p: P) TakeWhileIter<I, T, P> {
     return TakeWhileIter::<I, T, P> { it: it, p: p, done: false };
 }
@@ -547,15 +526,14 @@ extend<I: Iterator<T>, T, P: fn(&T) bool> TakeWhileIter<I, T, P> as Iterator<T> 
     }
 }
 
-/// Yields the source's values from the first one the predicate rejects.
+/// Lazy adapter discarding leading items while `p(&item)` is `true`, then yielding the rest.
 pub struct SkipWhileIter<I, T, P> {
     it: I,
     p: P,
-    done: bool, // the leading run has been dropped
+    done: bool,
 }
 
-/// An iterator over the items of `it` after its leading run of items for which `p` holds, which the first
-/// `next` drops.
+/// Returns a lazy iterator skipping leading items of `it` while `p` returns `true`.
 pub const fn skip_while<I: Iterator<T>, T, P: fn(&T) bool>(it: I, p: P) SkipWhileIter<I, T, P> {
     return SkipWhileIter::<I, T, P> { it: it, p: p, done: false };
 }
@@ -589,14 +567,13 @@ extend<I: Iterator<T>, T, P: fn(&T) bool> SkipWhileIter<I, T, P> as Iterator<T> 
     }
 }
 
-/// Yields `v` for each `Some(v)` that `f` makes from the source's values, until the first `None`.
+/// Lazy adapter transforming items with `f` until `f` returns `None`.
 pub struct MapWhileIter<I, T, U, F> {
     it: I,
     f: F,
 }
 
-/// An iterator over `f(x)`'s payloads for the leading items `x` of `it`, ending at the first `None`. Not
-/// fused: a later `next` pulls `it` again (wrap it in `fuse` to stop).
+/// Returns a lazy iterator yielding unwrapped results of `f` until `f` returns `None`.
 pub const fn map_while<I: Iterator<T>, T, U, F: fn(T) Option<U>>(it: I, f: F) MapWhileIter<I, T, U, F> {
     return MapWhileIter::<I, T, U, F> { it: it, f: f };
 }
@@ -615,14 +592,18 @@ extend<I: Iterator<T>, T, U, F: fn(T) Option<U>> MapWhileIter<I, T, U, F> as Ite
     }
 }
 
-/// Yields the source's first value, then every `step`th one after it.
+/// Lazy adapter yielding every `step`-th item starting with the first.
+///
+/// `DoubleEndedIterator::next_back` panics if the source `size_hint` is not exact.
 pub struct StepByIter<I, T> {
     it: I,
-    gap: usize, // `step - 1`: the values dropped between two results
-    first: bool, // the first value is still to come
+    gap: usize,
+    first: bool,
 }
 
-/// An iterator over the items of `it` at positions 0, `step`, `2 * step`, ... Panics when `step` is 0.
+/// Returns a lazy iterator yielding every `step`-th item of `it`, starting at the first.
+///
+/// Panics: if `step == 0`.
 pub const fn step_by<I: Iterator<T>, T>(it: I, step: usize) StepByIter<I, T> {
     if step == 0 {
         panic("step_by: step is 0");
@@ -631,7 +612,6 @@ pub const fn step_by<I: Iterator<T>, T>(it: I, step: usize) StepByIter<I, T> {
 }
 
 extend<I: Iterator<T>, T> StepByIter<I, T> {
-    // The number of results `n` more source values give.
     const fn results(self: &StepByIter<I, T>, n: usize) usize {
         if !self.first {
             return n / (self.gap + 1);
@@ -663,8 +643,6 @@ extend<I: Iterator<T>, T> StepByIter<I, T> as Iterator<T> {
 }
 
 extend<I: DoubleEndedIterator<T>, T> StepByIter<I, T> as DoubleEndedIterator<T> {
-    /// The last value on the step grid: first drops the source values past it. Panics when the source's
-    /// `size_hint` is not exact.
     pub fn next_back(self: &mut StepByIter<I, T>) Option<T> {
         let n = exact_len(&self.it, "step_by: next_back needs an exact size_hint");
         let rem = n % (self.gap + 1);
@@ -683,19 +661,19 @@ extend<I: DoubleEndedIterator<T>, T> StepByIter<I, T> as DoubleEndedIterator<T> 
     }
 }
 
-/// Yields the source's values and can show the next one without consuming it.
+/// Lazy adapter buffering one lookahead item for [`PeekableIter::peek`] and [`PeekableIter::next_if`].
 pub struct PeekableIter<I, T> {
     it: I,
-    peeked: Option<Option<T>>, // Some: the source's next result, already pulled
+    peeked: Option<Option<T>>,
 }
 
-/// An iterator over the items of `it` with `peek` and `next_if`.
+/// Wraps `it` in a one-element lookahead adapter.
 pub const fn peekable<I: Iterator<T>, T>(it: I) PeekableIter<I, T> {
     return PeekableIter::<I, T> { it: it, peeked: Option::<Option<T>>::none() };
 }
 
 extend<I: Iterator<T>, T> PeekableIter<I, T> {
-    /// A borrow of the next value, pulled from the source at most once; `None` at the end.
+    /// Borrows the next item without advancing past it, or returns `None` if exhausted.
     pub fn peek(self: &mut PeekableIter<I, T>) Option<&T> {
         if self.peeked.is_none() {
             self.peeked = Some(self.it.next());
@@ -706,7 +684,7 @@ extend<I: Iterator<T>, T> PeekableIter<I, T> {
         };
     }
 
-    /// The next value when `p` holds for it; else `None`, and the value stays next. `p` borrows it.
+    /// Consumes and returns the next item only if `p` returns `true`; otherwise keeps it buffered.
     pub fn next_if<P: fn(&T) bool>(self: &mut PeekableIter<I, T>, p: P) Option<T> {
         let hit = switch self.peek() {
             Some(v) => p(v),
@@ -745,7 +723,6 @@ extend<I: Iterator<T>, T> PeekableIter<I, T> as Iterator<T> {
 }
 
 extend<I: DoubleEndedIterator<T>, T> PeekableIter<I, T> as DoubleEndedIterator<T> {
-    /// The source's last value; the peeked value comes last.
     pub fn next_back(self: &mut PeekableIter<I, T>) Option<T> {
         switch &self.peeked {
             Some(Some(_)) => {},
@@ -767,13 +744,13 @@ extend<I: DoubleEndedIterator<T>, T> PeekableIter<I, T> as DoubleEndedIterator<T
     }
 }
 
-/// Yields the source's values and calls `f` on each as it passes.
+/// Lazy adapter invoking `f(&item)` as a side effect on each yielded item.
 pub struct InspectIter<I, T, F> {
     it: I,
     f: F,
 }
 
-/// An iterator over the items of `it` that runs `f` on each one first. `f` borrows the item.
+/// Returns a lazy iterator calling `f(&item)` before yielding each item of `it`.
 pub const fn inspect<I: Iterator<T>, T, F: fn(&T) void>(it: I, f: F) InspectIter<I, T, F> {
     return InspectIter::<I, T, F> { it: it, f: f };
 }
@@ -804,13 +781,13 @@ extend<I: DoubleEndedIterator<T>, T, F: fn(&T) void> InspectIter<I, T, F> as Dou
     }
 }
 
-/// Yields the source's values until its first `None`, then only `None`.
+/// Lazy adapter guaranteed to return `None` permanently after the first `None` from either end.
 pub struct FuseIter<I, T> {
     it: I,
-    done: bool, // the source returned None: never pulled again
+    done: bool,
 }
 
-/// An iterator over the items of `it` that never pulls `it` again after it ends.
+/// Wraps `it` so that once it yields `None`, all subsequent calls return `None`.
 pub const fn fuse<I: Iterator<T>, T>(it: I) FuseIter<I, T> {
     return FuseIter::<I, T> { it: it, done: false };
 }
@@ -845,15 +822,13 @@ extend<I: DoubleEndedIterator<T>, T> FuseIter<I, T> as DoubleEndedIterator<T> {
     }
 }
 
-/// Yields the source's values over and over.
+/// Lazy adapter repeating a `Copy` iterator endlessly from the start whenever it ends.
 pub struct CycleIter<I, T> {
-    orig: I, // the source as it was built
-    cur: I, // the pass in progress
+    orig: I,
+    cur: I,
 }
 
-/// An iterator that restarts a copy of `it` each time the copy ends; empty when `it` is. `it` must be
-/// `Copy` (every borrowing pipeline of non-owning closures is): a copy restarts in O(1), and `Copy` needs
-/// no conformance per adapter, which `Clone` would.
+/// Returns an endless iterator repeating `it` from the beginning; yields nothing if `it` is empty.
 pub const fn cycle<I: Iterator<T> + Copy, T>(it: I) CycleIter<I, T> {
     return CycleIter::<I, T> { orig: it, cur: it };
 }
@@ -868,7 +843,6 @@ extend<I: Iterator<T> + Copy, T> CycleIter<I, T> as Iterator<T> {
         return self.cur.next();
     }
 
-    /// `(0, Some(0))` for an empty source, else unbounded.
     pub fn size_hint(self: &CycleIter<I, T>) (usize, Option<usize>) {
         let (lo, hi) = self.orig.size_hint();
         if lo > 0 {
@@ -881,15 +855,14 @@ extend<I: Iterator<T> + Copy, T> CycleIter<I, T> as Iterator<T> {
     }
 }
 
-/// Yields what `f` makes from a running state and each source value, until `f` returns `None`.
+/// Lazy adapter threading mutable state through `f(&mut state, item)` until `f` returns `None`.
 pub struct ScanIter<I, T, S, U, F> {
     it: I,
     state: S,
     f: F,
 }
 
-/// An iterator over the payloads of `f(&mut state, x)` for the items `x` of `it`, starting from `init`,
-/// ending at the first `None`. Not fused, as `map_while`. The state is dropped with the iterator.
+/// Returns a lazy stateful transform over `it` initialized with `init`.
 pub const fn scan<I: Iterator<T>, T, S, U, F: fn(&mut S, T) Option<U>>(it: I, init: S, f: F) ScanIter<I, T, S, U, F> {
     return ScanIter::<I, T, S, U, F> { it: it, state: init, f: f };
 }
@@ -908,13 +881,12 @@ extend<I: Iterator<T>, T, S, U, F: fn(&mut S, T) Option<U>> ScanIter<I, T, S, U,
     }
 }
 
-/// Yields a copy of each value a borrowing source points at.
+/// Lazy adapter copying each `&T` item yielded by the source iterator.
 pub struct CopiedIter<I, T> {
     it: I,
 }
 
-/// An iterator over `*r` for the references `r` of `it` (`copied(v.iter())` yields `T`, so `T: Ord`
-/// consumers such as `max` apply).
+/// Returns a lazy iterator copying every borrowed item of `it`.
 pub const fn copied<'a, I: Iterator<&'a T>, T: Copy>(it: I) CopiedIter<I, T> {
     return CopiedIter::<I, T> { it: it };
 }
@@ -941,12 +913,12 @@ extend<'a, I: DoubleEndedIterator<&'a T>, T: Copy> CopiedIter<I, T> as DoubleEnd
     }
 }
 
-/// Yields a clone of each value a borrowing source points at.
+/// Lazy adapter cloning each `&T` item yielded by the source iterator.
 pub struct ClonedIter<I, T> {
     it: I,
 }
 
-/// An iterator over `r.clone()` for the references `r` of `it`: one deep copy per item.
+/// Returns a lazy iterator cloning every borrowed item of `it`.
 pub const fn cloned<'a, I: Iterator<&'a T>, T: Clone>(it: I) ClonedIter<I, T> {
     return ClonedIter::<I, T> { it: it };
 }
@@ -973,9 +945,7 @@ extend<'a, I: DoubleEndedIterator<&'a T>, T: Clone> ClonedIter<I, T> as DoubleEn
     }
 }
 
-// Consumers: drain the (rest of the) pipeline.
-
-/// Left fold: `acc = f(acc, x)` over every element, starting from `init`.
+/// Reduces all items of `it` left-to-right into a single accumulator starting from `init`.
 pub fn fold<I: Iterator<T>, T, A, F: fn(A, T) A>(it: I, init: A, f: F) A {
     let mut i = it;
     let mut acc = init;
@@ -992,7 +962,7 @@ pub fn fold<I: Iterator<T>, T, A, F: fn(A, T) A>(it: I, init: A, f: F) A {
     return acc;
 }
 
-/// Left fold seeded with the first element: `f(f(x0, x1), x2)..`; `None` when empty.
+/// Reduces `it` left-to-right using the first item as the initial accumulator, or returns `None` if empty.
 pub fn reduce<I: Iterator<T>, T, F: fn(T, T) T>(it: I, f: F) Option<T> {
     let mut i = it;
     let first = i.next();
@@ -1013,7 +983,7 @@ pub fn reduce<I: Iterator<T>, T, F: fn(T, T) T>(it: I, f: F) Option<T> {
     return Some(acc);
 }
 
-/// Runs `f` on every element, for its effects.
+/// Drains `it` and calls `f` on every item in order.
 pub fn for_each<I: Iterator<T>, T, F: fn(T) void>(it: I, f: F) {
     let mut i = it;
     loop {
@@ -1028,7 +998,7 @@ pub fn for_each<I: Iterator<T>, T, F: fn(T) void>(it: I, f: F) {
     }
 }
 
-/// The number of elements the iterator yields.
+/// Drains `it` and returns the number of items yielded.
 pub fn count<I: Iterator<T>, T>(it: I) usize {
     let mut i = it;
     let mut n: usize = 0;
@@ -1045,13 +1015,16 @@ pub fn count<I: Iterator<T>, T>(it: I) usize {
     return n;
 }
 
-/// Everything the iterator yields, in order, as a Vector. Reserves the lower size hint once.
+/// Drains `it` into a new [`Vector`] in the default [`Global`] allocator.
+///
+/// Pre-reserves the lower bound reported by `it.size_hint()`.
 pub fn collect<I: Iterator<T>, T>(it: I) Vector<T> {
     return collect_in(it, Global {});
 }
 
-/// Everything the iterator yields, in order, as a Vector that allocates through `alloc`. Reserves the
-/// lower size hint once.
+/// Drains `it` into a new [`Vector`] backed by `alloc`.
+///
+/// Pre-reserves the lower bound reported by `it.size_hint()`.
 pub fn collect_in<I: Iterator<T>, T, A: Allocator>(it: I, alloc: A) Vector<T, A> {
     let mut i = it;
     let (lo, _) = i.size_hint();
@@ -1069,7 +1042,7 @@ pub fn collect_in<I: Iterator<T>, T, A: Allocator>(it: I, alloc: A) Vector<T, A>
     return v;
 }
 
-/// The `Ok` payloads in order, or the first error: it stops there, and frees what it collected.
+/// Collects `Ok` values from `it` into a [`Vector`], stopping at and returning the first `Err`.
 pub fn try_collect<I: Iterator<Result<T, E>>, T, E>(it: I) Result<Vector<T>, E> {
     let mut i = it;
     let (lo, _) = i.size_hint();
@@ -1090,8 +1063,7 @@ pub fn try_collect<I: Iterator<Result<T, E>>, T, E>(it: I) Result<Vector<T>, E> 
     return Ok(v);
 }
 
-/// The `Some` payloads in order, or `None` at the first `None`: it stops there, and frees what it
-/// collected.
+/// Collects `Some` values from `it` into a [`Vector`], stopping at and returning `None` on the first `None`.
 pub fn try_collect_option<I: Iterator<Option<T>>, T>(it: I) Option<Vector<T>> {
     let mut i = it;
     let (lo, _) = i.size_hint();
@@ -1112,7 +1084,7 @@ pub fn try_collect_option<I: Iterator<Option<T>>, T>(it: I) Option<Vector<T>> {
     return Some(v);
 }
 
-/// The elements for which `p` holds, then the others, each in order. `p` borrows each element.
+/// Splits `it` into `(matching, non_matching)` vectors according to predicate `p`.
 pub fn partition<I: Iterator<T>, T, P: fn(&T) bool>(it: I, p: P) (Vector<T>, Vector<T>) {
     let mut i = it;
     let mut yes = Vector::<T>::new();
@@ -1134,7 +1106,7 @@ pub fn partition<I: Iterator<T>, T, P: fn(&T) bool>(it: I, p: P) (Vector<T>, Vec
     return (yes, no);
 }
 
-/// The first and the second elements of every pair, each in order. Reserves the lower size hint once.
+/// Splits an iterator of `(A, B)` pairs into two vectors.
 pub fn unzip<I: Iterator<(A, B)>, A, B>(it: I) (Vector<A>, Vector<B>) {
     let mut i = it;
     let (lo, _) = i.size_hint();
@@ -1154,7 +1126,7 @@ pub fn unzip<I: Iterator<(A, B)>, A, B>(it: I) (Vector<A>, Vector<B>) {
     return (va, vb);
 }
 
-/// True when `p` holds for some element; stops at the first one. `p` borrows each element.
+/// Returns `true` if any item of `it` satisfies `p`, stopping at the first match.
 pub fn any<I: Iterator<T>, T, P: fn(&T) bool>(it: I, p: P) bool {
     let mut i = it;
     loop {
@@ -1171,8 +1143,7 @@ pub fn any<I: Iterator<T>, T, P: fn(&T) bool>(it: I, p: P) bool {
     }
 }
 
-/// True when `p` holds for every element (also when there is none); stops at the first failure. `p`
-/// borrows each element.
+/// Returns `true` if every item of `it` satisfies `p` (or `it` is empty), stopping at the first mismatch.
 pub fn all<I: Iterator<T>, T, P: fn(&T) bool>(it: I, p: P) bool {
     let mut i = it;
     loop {
@@ -1189,7 +1160,7 @@ pub fn all<I: Iterator<T>, T, P: fn(&T) bool>(it: I, p: P) bool {
     }
 }
 
-/// The first element for which `p` holds; stops there. `p` borrows each element.
+/// Returns the first item of `it` satisfying `p`, or `None` if none matches.
 pub fn find<I: Iterator<T>, T, P: fn(&T) bool>(it: I, p: P) Option<T> {
     let mut i = it;
     loop {
@@ -1206,7 +1177,7 @@ pub fn find<I: Iterator<T>, T, P: fn(&T) bool>(it: I, p: P) Option<T> {
     }
 }
 
-/// The first `Some` that `f` makes from an element; stops there. `f` consumes each element.
+/// Returns the first non-`None` result of `f` over `it`, or `None` if all return `None`.
 pub fn find_map<I: Iterator<T>, T, U, F: fn(T) Option<U>>(it: I, f: F) Option<U> {
     let mut i = it;
     loop {
@@ -1224,7 +1195,7 @@ pub fn find_map<I: Iterator<T>, T, U, F: fn(T) Option<U>>(it: I, f: F) Option<U>
     }
 }
 
-/// The zero-based index of the first element for which `p` holds; stops there. `p` borrows each element.
+/// Returns the zero-based index of the first item of `it` satisfying `p`, or `None`.
 pub fn position<I: Iterator<T>, T, P: fn(&T) bool>(it: I, p: P) Option<usize> {
     let mut i = it;
     let mut k: usize = 0;
@@ -1243,7 +1214,7 @@ pub fn position<I: Iterator<T>, T, P: fn(&T) bool>(it: I, p: P) Option<usize> {
     }
 }
 
-/// The element at zero-based position `n`, after dropping the `n` before it; `None` when there are fewer.
+/// Returns the item at zero-based index `n`, discarding preceding items, or `None` if `it` ends earlier.
 pub fn nth<I: Iterator<T>, T>(it: I, n: usize) Option<T> {
     let mut i = it;
     if !i.advance_by(n) {
@@ -1252,7 +1223,7 @@ pub fn nth<I: Iterator<T>, T>(it: I, n: usize) Option<T> {
     return i.next();
 }
 
-/// The last element; drops every one before it.
+/// Drains `it` and returns its final item, or `None` if empty.
 pub fn last<I: Iterator<T>, T>(it: I) Option<T> {
     let mut i = it;
     let mut l = Option::<T>::None;
@@ -1268,7 +1239,9 @@ pub fn last<I: Iterator<T>, T>(it: I) Option<T> {
     }
 }
 
-/// The first of the smallest elements; `None` when empty. `n - 1` comparisons.
+/// Returns the minimum item of `it`, or `None` if empty.
+///
+/// Returns the first minimum when multiple items compare equal.
 pub fn min<I: Iterator<T>, T: Ord>(it: I) Option<T> {
     let mut i = it;
     let first = i.next();
@@ -1290,7 +1263,9 @@ pub fn min<I: Iterator<T>, T: Ord>(it: I) Option<T> {
     }
 }
 
-/// The last of the largest elements; `None` when empty. `n - 1` comparisons.
+/// Returns the maximum item of `it`, or `None` if empty.
+///
+/// Returns the last maximum when multiple items compare equal.
 pub fn max<I: Iterator<T>, T: Ord>(it: I) Option<T> {
     let mut i = it;
     let first = i.next();
@@ -1312,7 +1287,9 @@ pub fn max<I: Iterator<T>, T: Ord>(it: I) Option<T> {
     }
 }
 
-/// The first of the smallest elements under `cmp` (negative: less, as `Ord::cmp`); `None` when empty.
+/// Returns the minimum item of `it` under comparator `cmp`, or `None` if empty.
+///
+/// Returns the first minimum on ties.
 pub fn min_by<I: Iterator<T>, T, C: fn(&T, &T) i32>(it: I, cmp: C) Option<T> {
     let mut i = it;
     let first = i.next();
@@ -1334,7 +1311,9 @@ pub fn min_by<I: Iterator<T>, T, C: fn(&T, &T) i32>(it: I, cmp: C) Option<T> {
     }
 }
 
-/// The last of the largest elements under `cmp` (negative: less, as `Ord::cmp`); `None` when empty.
+/// Returns the maximum item of `it` under comparator `cmp`, or `None` if empty.
+///
+/// Returns the last maximum on ties.
 pub fn max_by<I: Iterator<T>, T, C: fn(&T, &T) i32>(it: I, cmp: C) Option<T> {
     let mut i = it;
     let first = i.next();
@@ -1356,7 +1335,9 @@ pub fn max_by<I: Iterator<T>, T, C: fn(&T, &T) i32>(it: I, cmp: C) Option<T> {
     }
 }
 
-/// The first element with the smallest `key`; `None` when empty. `key` runs once per element.
+/// Returns the item of `it` with the smallest key computed by `key`, or `None` if empty.
+///
+/// Returns the first minimum on ties.
 pub fn min_by_key<I: Iterator<T>, T, K: Ord, F: fn(&T) K>(it: I, key: F) Option<T> {
     let mut i = it;
     let first = i.next();
@@ -1381,7 +1362,9 @@ pub fn min_by_key<I: Iterator<T>, T, K: Ord, F: fn(&T) K>(it: I, key: F) Option<
     }
 }
 
-/// The last element with the largest `key`; `None` when empty. `key` runs once per element.
+/// Returns the item of `it` with the largest key computed by `key`, or `None` if empty.
+///
+/// Returns the last maximum on ties.
 pub fn max_by_key<I: Iterator<T>, T, K: Ord, F: fn(&T) K>(it: I, key: F) Option<T> {
     let mut i = it;
     let first = i.next();
@@ -1406,8 +1389,7 @@ pub fn max_by_key<I: Iterator<T>, T, K: Ord, F: fn(&T) K>(it: I, key: F) Option<
     }
 }
 
-/// True when both iterators yield equal elements in order and end together; stops at the first
-/// difference.
+/// Returns `true` if `a` and `b` yield equal items in the same order and end together.
 pub fn eq<A: Iterator<T>, B: Iterator<T>, T: Eq>(a: A, b: B) bool {
     let mut x = a;
     let mut y = b;
@@ -1432,8 +1414,7 @@ pub fn eq<A: Iterator<T>, B: Iterator<T>, T: Eq>(a: A, b: B) bool {
     }
 }
 
-/// Lexicographic order of the two sequences, as `Ord::cmp`: the first unequal pair decides, else the
-/// shorter one is less. Stops at the decision.
+/// Lexicographically compares `a` and `b`, returning negative, `0`, or positive.
 pub fn cmp<A: Iterator<T>, B: Iterator<T>, T: Ord>(a: A, b: B) i32 {
     let mut x = a;
     let mut y = b;
@@ -1462,7 +1443,7 @@ pub fn cmp<A: Iterator<T>, B: Iterator<T>, T: Ord>(a: A, b: B) i32 {
     }
 }
 
-/// True when every element is at least the one before it; stops at the first descent.
+/// Returns `true` if `it` is non-decreasing under `Ord`, stopping at the first descent.
 pub fn is_sorted<I: Iterator<T>, T: Ord>(it: I) bool {
     let mut i = it;
     let first = i.next();
@@ -1485,7 +1466,6 @@ pub fn is_sorted<I: Iterator<T>, T: Ord>(it: I) bool {
     }
 }
 
-// The exact number of values `it` has left; panics with `msg` when its size hint is not exact.
 fn exact_len<I: Iterator<T>, T>(it: &I, msg: str) usize {
     let (lo, hi) = it.size_hint();
     if hi != Option::<usize>::Some(lo) {
@@ -1494,7 +1474,6 @@ fn exact_len<I: Iterator<T>, T>(it: &I, msg: str) usize {
     return lo;
 }
 
-// Drops the last `n` values of `it`; false when it ends first.
 fn advance_back<I: DoubleEndedIterator<T>, T>(it: &mut I, n: usize) bool {
     let mut k: usize = 0;
     while k < n {
@@ -1506,7 +1485,6 @@ fn advance_back<I: DoubleEndedIterator<T>, T>(it: &mut I, n: usize) bool {
     return true;
 }
 
-// The hint of `it`, or an empty one when it has ended.
 fn hint_unless<I: Iterator<T>, T>(it: &I, done: bool) (usize, Option<usize>) {
     if done {
         return (0, Option::<usize>::Some(0));
@@ -1514,7 +1492,6 @@ fn hint_unless<I: Iterator<T>, T>(it: &I, done: bool) (usize, Option<usize>) {
     return it.size_hint();
 }
 
-// The hint of two sequences one after the other.
 const fn hint_sum(alo: usize, ahi: Option<usize>, blo: usize, bhi: Option<usize>) (usize, Option<usize>) {
     let hi = switch ahi {
         Some(x) => switch bhi {
@@ -1526,7 +1503,6 @@ const fn hint_sum(alo: usize, ahi: Option<usize>, blo: usize, bhi: Option<usize>
     return (alo.saturating_add(blo), hi);
 }
 
-// The next value of the inner iterator in `slot`; empties the slot when that iterator ends.
 fn inner_next<J: Iterator<U>, U>(slot: &mut Option<J>) Option<U> {
     let x = switch slot {
         Some(inner) => inner.next(),
@@ -1538,7 +1514,6 @@ fn inner_next<J: Iterator<U>, U>(slot: &mut Option<J>) Option<U> {
     return x;
 }
 
-// The last value of the inner iterator in `slot`; empties the slot when that iterator ends.
 fn inner_next_back<J: DoubleEndedIterator<U>, U>(slot: &mut Option<J>) Option<U> {
     let x = switch slot {
         Some(inner) => inner.next_back(),
@@ -1550,7 +1525,6 @@ fn inner_next_back<J: DoubleEndedIterator<U>, U>(slot: &mut Option<J>) Option<U>
     return x;
 }
 
-// The hint of the inner iterator in `slot`; empty without one.
 fn inner_hint<J: Iterator<U>, U>(slot: &Option<J>) (usize, Option<usize>) {
     switch slot {
         Some(inner) => {

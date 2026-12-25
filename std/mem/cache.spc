@@ -1,28 +1,27 @@
-// Target cache-line sizing constants and `CachePadded<T>` for avoiding false sharing across CPU cores.
-// Import with `import std::mem::cache;`.
+// Target cache-line sizing constants and `CachePadded<T>` for avoiding false sharing across cores.
+// `CACHE_LINE_SIZE` is 128 bytes on Apple Silicon (macOS/iOS aarch64) and 64 bytes on all other targets.
 
-/// L1 data cache line size in bytes for the compilation target (128 on Apple Silicon macOS/iOS, 64 elsewhere).
+/// Target L1 data cache line size in bytes (128 on macOS/iOS aarch64, 64 elsewhere).
 @platform(macos | ios)
 @arch(aarch64)
 pub const CACHE_LINE_SIZE: usize = 128;
 
-/// L1 data cache line size in bytes for the compilation target (128 on Apple Silicon macOS/iOS, 64 elsewhere).
+/// Target L1 data cache line size in bytes (128 on macOS/iOS aarch64, 64 elsewhere).
 @platform(macos | ios)
 @arch(!aarch64)
 pub const CACHE_LINE_SIZE: usize = 64;
 
-/// L1 data cache line size in bytes for the compilation target (128 on Apple Silicon macOS/iOS, 64 elsewhere).
+/// Target L1 data cache line size in bytes (128 on macOS/iOS aarch64, 64 elsewhere).
 @platform(linux | android | windows | wasm)
 pub const CACHE_LINE_SIZE: usize = 64;
 
-/// Minimum offset in bytes between two concurrently written objects to avoid false sharing.
+/// Minimum byte stride between concurrently written objects to prevent false sharing.
 pub const DESTRUCTIVE_INTERFERENCE_SIZE: usize = CACHE_LINE_SIZE;
 
-/// Maximum size in bytes of contiguous memory to promote true sharing in one cache line.
+/// Maximum contiguous byte span recommended to promote true sharing within one cache line.
 pub const CONSTRUCTIVE_INTERFERENCE_SIZE: usize = CACHE_LINE_SIZE;
 
-/// Aligns and pads `T` to `DESTRUCTIVE_INTERFERENCE_SIZE` bytes so adjacent values in a struct or
-/// array occupy distinct cache lines and do not false-share across cores.
+/// Wrapper aligning and padding `T` to [`DESTRUCTIVE_INTERFERENCE_SIZE`] bytes to prevent false sharing.
 @align(DESTRUCTIVE_INTERFERENCE_SIZE as u32)
 pub struct CachePadded<T> {
     value: T,
@@ -48,7 +47,7 @@ extend<T> CachePadded<T> {
         return v;
     }
 
-    /// Shared reference to the inner value.
+    /// Return a shared reference to the inner value.
     @always_inline
     pub const fn get(self: &Self) &T
         panics if false
@@ -56,7 +55,7 @@ extend<T> CachePadded<T> {
         return &self.value;
     }
 
-    /// Mutable reference to the inner value.
+    /// Return a mutable reference to the inner value.
     @always_inline
     pub const fn get_mut(self: &mut Self) &mut T
         panics if false
@@ -64,7 +63,7 @@ extend<T> CachePadded<T> {
         return &mut self.value;
     }
 
-    /// Raw const pointer to the inner value.
+    /// Return a raw const pointer to the inner value.
     @always_inline
     pub const fn as_ptr(self: &Self) *const T
         panics if false
@@ -72,7 +71,7 @@ extend<T> CachePadded<T> {
         return &self.value;
     }
 
-    /// Raw mutable pointer to the inner value.
+    /// Return a raw mutable pointer to the inner value.
     @always_inline
     pub const fn as_mut_ptr(self: &mut Self) *mut T
         panics if false

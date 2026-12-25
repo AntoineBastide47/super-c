@@ -1,10 +1,7 @@
-// The Core IR constant interpreter -- the ONLY compile-time evaluator: executes verified bodies
-// over an abstract object store -- no host pointers, deterministic step/frame/memory budgets, and
-// the established trap taxonomy (UB traps carry messages; a silent refusal stays retryable).
-// Serves every type-check fold, the backend's const/static definitions, the fx `const fn`
-// eligibility scan, and the always-panics probe. The arithmetic mirrors the language's pinned
-// semantics: `+ - *` overflow at the type's width, negation of MIN, division by zero, out-of-range
-// shifts, and MIN / -1 trap.
+// Core IR compile-time evaluator (`Interp`): the single CTFE engine for type-check folds, const/static
+// definitions, `const fn` effect scanning, always-panics probes, and `@prove_exhaustive` runs.
+// Executes verified `CoreBody`s (and compiled `ir::ctfe_vm` bytecode) over an isolated abstract object
+// store with no host pointers, deterministic step/frame/memory budgets, and pinned arithmetic trap semantics.
 import atomic;
 import sc_runtime;
 import std::spec::seq as *;
@@ -27,25 +24,22 @@ import utils::persist as *;
 import utils::errors as diag;
 import typechecker::render as rnd;
 
-// `flat_elem`'s outcomes.
 const FE_OUT: u8 = 0;
 const FE_OK: u8 = 1;
 const FE_UNKNOWN: u8 = 2;
 
-pub(package) const IV_NONE: u8 = 0; // not evaluable (unsupported construct, trap, or budget)
+/// Abstract CTFE value kinds (`IVal.kind`).
+pub(package) const IV_NONE: u8 = 0; /// unevaluable (unsupported, trap, or budget)
 pub(package) const IV_INT: u8 = 1;
 pub(package) const IV_BOOL: u8 = 2;
 pub(package) const IV_FLOAT: u8 = 3;
 pub(package) const IV_UNIT: u8 = 4;
-pub(package) const IV_OBJ: u8 = 5; // aggregate: 1-based id into the object store in `i`
-pub(package) const IV_STR: u8 = 6; // string literal: source span in `i` (start << 32 | end)
-pub(package) const IV_PTR: u8 = 7; // abstract pointer: object id << 32 | slot offset in `i` (id 0 = null)
-pub(package) const IV_FN: u8 = 8; // function value: module << 32 | fn node in `i`
-// The instance arguments an object keeps: every argument of a generic aggregate (`TyInstance.args`).
+pub(package) const IV_OBJ: u8 = 5; /// aggregate: 1-based object ID in `i`
+pub(package) const IV_STR: u8 = 6; /// string literal: `(start << 32) | end` span in `i`
+pub(package) const IV_PTR: u8 = 7; /// abstract pointer: `(obj_id << 32) | slot_off` (`obj_id == 0` is null)
+pub(package) const IV_FN: u8 = 8; /// function value: `(module << 32) | fn_node` in `i`
 const OBJ_ARGS: usize = 8;
 
-// Fast-path opcodes for `std::core` primitive integer methods and runtime wrapping/bit externs
-// (`Interp.fast_ops`: `op | (BuiltinType << 8)`, 0 = not a fast op).
 const FO_NONE: u8 = 0;
 const FO_WADD: u8 = 1;
 const FO_WSUB: u8 = 2;
@@ -72,7 +66,6 @@ const FO_EX_MULO_I64: u8 = 22;
 const FO_EX_CTZ64: u8 = 23;
 const FO_EX_CLZ64: u8 = 24;
 const FO_EX_POPCNT64: u8 = 25;
-// The operator of each vector comparison code, from `ir::SIMD_CMP_EQ` on.
 const CMP_TOKS: [TokenType; 6] = [
     TokenType::EqualEqual,
     TokenType::BangEqual,
@@ -82,7 +75,7 @@ const CMP_TOKS: [TokenType; 6] = [
     TokenType::GreaterThanEqual,
 ];
 
-// Trap kinds (identical taxonomy and messages to the established evaluator).
+/// CTFE trap kinds; values `>= IT_TRAP_UB_DIV_ZERO` are definite UB traps (`it_trap_is_ub`).
 pub(package) const IT_TRAP_NONE: u8 = 0;
 pub(package) const IT_TRAP_BUDGET_STEPS: u8 = 1;
 pub(package) const IT_TRAP_BUDGET_MEMORY: u8 = 2;
@@ -99,35 +92,32 @@ pub(package) const IT_TRAP_UB_USE_AFTER_FREE: u8 = 12;
 pub(package) const IT_TRAP_UB_DOUBLE_FREE: u8 = 13;
 pub(package) const IT_TRAP_UB_OOB: u8 = 14;
 
-// `prove_run`'s outcomes: the body returned; an assertion failed (`pa_*`); a trap (`trap_kind`, at
-// `trap_span`); an operation the evaluator does not model, or a refusal the trap names.
+/// Outcome codes returned by `prove_run`; `PA_PLAIN` marks a non-contract assertion in `pa_kind`.
 pub(package) const PR_OK: u8 = 0;
 pub(package) const PR_ASSERT: u8 = 1;
 pub(package) const PR_TRAP: u8 = 2;
 pub(package) const PR_REFUSED: u8 = 3;
-// `Interp.pa_kind` of an assertion that is no contract check.
 pub(package) const PA_PLAIN: u32 = 0xFFFFFFFF;
 
 pub(package) const I64_MIN: i64 = 0x8000000000000000u64 as i64;
 pub(package) const I64_MAX: i64 = 0x7FFFFFFFFFFFFFFFu64 as i64;
 pub(package) const F64_MAX: f64 = 1.7976931348623157e308;
 
-pub(package) const EV_EVALUATING: u8 = 250; // ememo sentinel: fold in flight (re-entry = cycle)
-pub(package) const EV_AGG_OK: u8 = 251; // ememo: known non-scalar success
+/// `ememo` sentinels: fold currently in flight (re-entry signals a cycle) and non-scalar success.
+pub(package) const EV_EVALUATING: u8 = 250;
+pub(package) const EV_AGG_OK: u8 = 251;
 
 pub(package) const fn it_trap_is_ub(k: u8) bool {
     return k >= IT_TRAP_UB_DIV_ZERO;
 }
 
-// Effect-summary verdicts (the fx scanner): NO must imply evaluation is certain to fail.
+/// Effect-scanner verdicts for `const fn` eligibility (`FX_NO` guarantees evaluation cannot succeed).
 pub(package) const FX_UNKNOWN: u8 = 0;
 pub(package) const FX_YES: u8 = 1;
 pub(package) const FX_MAYBE: u8 = 2;
 pub(package) const FX_NO: u8 = 3;
 pub(package) const FX_ONSTACK: u8 = 4;
 
-// body_slot tag: the slot names a kept body of the view, not a box of `bodies`.
-// The fx table row of (module, node): the module arena's row, or the body arena's.
 const fn fx_row(m: ModuleId, id: NodeId) usize {
     let mut row = m as usize * 2;
     if Ast::in_body(id) {
@@ -137,11 +127,10 @@ const fn fx_row(m: ModuleId, id: NodeId) usize {
 }
 
 const BODY_KEPT: u64 = 1u64 << 63;
-const BODY_PARENT: u64 = 1u64 << 62; // the slot indexes `parent.bodies`
+const BODY_PARENT: u64 = 1u64 << 62;
 const BODY_MASK: u64 = BODY_PARENT - 1;
 const PLAIN_NONE: u64 = 0xFFFFFFFFFFFFFFFFu64;
 
-// The body_of key of a binding-free body (a bound one folds its bindings in after).
 const fn plain_key(m: ModuleId, fnode: NodeId) u64 {
     let mut bkey: u64 = 0xcbf29ce484222325u64;
     bkey = (bkey ^ m as u64).wrapping_mul(1099511628211u64);
@@ -159,39 +148,23 @@ pub(package) const fn fx_meet(a: u8, b: u8) u8 {
     return FX_YES;
 }
 
-/// The recorded disqualifying site for a shallow FX_NO verdict.
 pub(package) struct FxNo<'a> {
     pub(package) site: NodeId,
     pub(package) why: str<'a>,
 }
 
 pub(package) const IT_MAX_FRAMES: u32 = 48;
-// Referenced constants evaluated inside each other: the evaluation that reaches IT_ITEM_NEST
-// evaluates its remaining dependencies iteratively (`prefetch_items`). A constant it cannot find
-// in a lowered initializer (reached through a function body or a lowering's fold), and a fold a
-// lowering asks for, nest at most IT_DEFER_DEPTH native levels (constants, folds, instances and
-// calls) above the outermost nested evaluation, which evaluates a deeper one first
-// (`defer_retry`). Each has its own IT_MAX_FRAMES calls, and a generic constant's instances nest up
-// to IT_ITEM_MAX_NEST inside one of them. A constant level takes 2 to 4 KiB of native stack in a
-// release build, a call level less: far below a 1 MiB thread stack.
 const IT_ITEM_NEST: usize = 16;
 const IT_DEFER_DEPTH: u32 = 64;
 const IT_ITEM_MAX_NEST: u32 = 64;
-pub(package) const IT_DEFAULT_STEPS: u32 = 2097152; // 1 << 21
-// The steps of one always-panics probe (`lint_body`): 1 << 16, below the 80k to 134k steps the
-// object count limit the memory budget replaced gave the heaviest probes of a vector-math build.
+pub(package) const IT_DEFAULT_STEPS: u32 = 2097152;
 const IT_PROBE_STEPS: u32 = 65536;
-pub(package) const IT_DEFAULT_SLOTS: u64 = 4194304; // 1 << 22 IVal slots of abstract memory (96 MiB)
-const IT_RETAIN_SLOTS: u64 = 262144; // 1 << 18 slots (6 MiB) of dead-object storage kept between evaluations
+pub(package) const IT_DEFAULT_SLOTS: u64 = 4194304;
+const IT_RETAIN_SLOTS: u64 = 262144;
 const CLONE_MAX_DEPTH: i32 = 32;
-// On a read site (`read_site`): a constant item's value computes, whose hash counts in place of the
-// functions it reads (`val_note`).
 const RD_VAL: u32 = 0x10000;
-// On a read site (`read_site`): the value computing is of a node inside a function body (`site_of`).
 const RD_BODY: u32 = 0x20000;
 
-/// A constant's failed speculative evaluation (`item_speculate`): its trap when it set the first
-/// one (`own`), the steps it ran to it, and the frames it pushed (`item_fail_frames[fstart..]`).
 pub(package) struct ItemFail {
     pub(package) trap: str<'static>,
     pub(package) kind: u8,
@@ -202,9 +175,6 @@ pub(package) struct ItemFail {
     pub(package) flen: u32,
 }
 
-// The total-order key of float `f` of type `tb` (`f32`, held widened, or `f64`): its encoding's bits
-// (in the top 32 bits for `f32`), every bit flipped for a negative value, the sign bit for another
-// (`f32`'s and `f64`'s `Eq` and `Ord`).
 const fn total_key(f: f64, tb: BuiltinType) u64 {
     let u = if tb == BuiltinType::BT_F32 {
         (f as f32).to_bits() as u64 << 32
@@ -220,13 +190,13 @@ const fn total_key(f: f64, tb: BuiltinType) u64 {
 
 pub(package) struct IVal {
     pub(package) kind: u8,
-    pub(package) tm: ModuleId, // the module whose type pool `ty` indexes
+    pub(package) tm: ModuleId,
     pub(package) ty: TypeId,
     pub(package) i: i64,
     pub(package) f: f64,
 }
 
-/// One generic-parameter binding of the ACTIVE frame: `pnode` of `pmod` stands for `(am, at)`.
+/// One active-frame generic substitution binding: parameter `(pmod, pnode)` maps to type `(am, at)`.
 pub(package) struct ISub {
     pub(package) pmod: ModuleId,
     pub(package) pnode: NodeId,
@@ -234,10 +204,9 @@ pub(package) struct ISub {
     pub(package) at: TypeId,
 }
 
-// ---- static data capture ------------------------------------------------------------------------
-// Deep-clone-on-store guarantees each object is embedded by value in at most one parent; pointer
-// members keep object identity, so shared and cyclic graphs survive serialization.
-
+/// Serialized static-object graph kinds (`SS_*`), slot kinds (`SK_*`), and relocation kinds (`SREL_*`).
+/// Deep-clone-on-store ensures each value object has at most one embedding parent while pointer
+/// relocations preserve shared and cyclic object graphs.
 pub(package) const SS_STRUCT: u8 = 0;
 pub(package) const SS_ENUM: u8 = 1;
 pub(package) const SS_ARRAY: u8 = 2;
@@ -257,20 +226,17 @@ pub(package) const SREL_INTERIOR: u8 = 1;
 pub(package) const SREL_FN: u8 = 2;
 
 pub(package) const S_NO_PARENT: u32 = 0xFFFFFFFF;
-pub(package) const IT_STATIC_MAX_SLOTS: u64 = 1048576; // serialized slots per constant
+pub(package) const IT_STATIC_MAX_SLOTS: u64 = 1048576;
 
 pub(package) struct SRel {
     pub(package) slot: u32,
     pub(package) kind: u8,
-    pub(package) target: u32, // statics index (SREL_STATIC/INTERIOR)
+    pub(package) target: u32,
     pub(package) toff: u32,
-    pub(package) fm: ModuleId, // SREL_FN: the function
+    pub(package) fm: ModuleId,
     pub(package) fnode: NodeId,
 }
 
-/// One serialized slot of a static object. `i` is the payload of every kind that has one: the
-/// value for SK_INT and SK_BOOL, the bits for SK_FLOAT (`f()`), the statics index of the embedded
-/// object for SK_AGG (`child()`).
 pub(package) struct SSlot {
     pub(package) kind: u8,
     pub(package) tm: ModuleId,
@@ -282,41 +248,37 @@ static_assert(sizeof(SSlot) == 16, "SSlot is a kind byte, a module, a type and o
 pub(package) struct StaticObj {
     pub(package) shape: u8,
     pub(package) nargs: u8,
-    pub(package) uactive: i32, // union: the only member present; -1 otherwise
-    pub(package) dm: ModuleId, // struct/enum decl identity
+    pub(package) uactive: i32,
+    pub(package) dm: ModuleId,
     pub(package) dn: NodeId,
     pub(package) am: [ModuleId; OBJ_ARGS],
     pub(package) at: [TypeId; OBJ_ARGS],
-    pub(package) etm: ModuleId, // heap/array element type; cell value type; struct/enum type when known
+    pub(package) etm: ModuleId,
     pub(package) ety: TypeId,
-    pub(package) n: u32, // heap/array element count
-    pub(package) vm: ModuleId, // a vector's type (TYPE_NONE otherwise): an array of its lanes inside its struct
+    pub(package) n: u32,
+    pub(package) vm: ModuleId,
     pub(package) vt: TypeId,
-    pub(package) parent: u32, // embedding parent (S_NO_PARENT = standalone)
+    pub(package) parent: u32,
     pub(package) pslot: u32,
-    pub(package) owner: u32, // nearest standalone ancestor (self when standalone)
-    pub(package) ord: u32, // ordinal among the group's standalones; k > 0 -> "<name>__ct{k-1}"
-    pub(package) im: ModuleId, // an item's cell (inode != NODE_NONE): the emitted item, never defined here
+    pub(package) owner: u32,
+    pub(package) ord: u32,
+    pub(package) im: ModuleId,
     pub(package) inode: NodeId,
-    pub(package) groupn: u32, // root only: entries in this group
-    pub(package) slots: Vector<SSlot>, // SS_ENUM: slot 0 is the active variant's declaration ordinal
+    pub(package) groupn: u32,
+    pub(package) slots: Vector<SSlot>,
     pub(package) rels: Vector<SRel>,
 }
 
 extend Interp {
-    /// Rewrite every type the engine retains (values, objects, statics, bindings, the lowered
-    /// callee cache) through the package's last publication. Every memo whose keys or values
-    /// name a type id is dropped: a module's provisional ids restart after the checkpoint, so a
-    /// stale entry could match a different type, not only miss.
+    /// Remap cached `TypeId`s after a publication checkpoint and clear type-keyed memos so renumbered
+    /// provisional IDs cannot collide with stale entries.
     pub(package) fn remap_types(self: &mut Self, p: &loader::Package) {
-        // objects past objs_live are dead: obj_new rewrites their slots and types before reuse
         for i in 0..self.objs_live {
             let o = self.objs.get_mut().index_mut(i);
             for s in 0..o.slots.len() {
                 let v = o.slots.index_mut(s);
                 v.ty = p.map_type(v.tm, v.ty);
             }
-            // Only the `nargs` live arguments: a reused object keeps stale ones past them.
             for k in 0..o.nargs as usize {
                 o.at[k] = p.map_type(o.am[k], o.at[k]);
             }
@@ -366,15 +328,11 @@ extend Interp {
         self.item_dead.clear();
         self.item_dead_frames.clear();
         self.ememo.clear();
-        // an index list's key holds its substitution's type ids
         self.lane_memo.clear();
         self.lane_rows.truncate(0);
         self.lane_envs.truncate(0);
         self.lane_pool.truncate(0);
         self.lane_fail.clear();
-        // A binding-free body's key names only its declaration: those slots stay reachable (their
-        // syntax may be released before the next evaluation); a bound one hashes type ids and is
-        // re-lowered on demand.
         self.body_ix.clear();
         for i in 0..self.body_plain.len() {
             let pk = self.body_plain[i];
@@ -391,14 +349,11 @@ pub(package) struct StaticRes {
     pub(package) root: u32,
 }
 
-/// A virtual object: aggregate slots plus the identity the static capture needs (decl, instance
-/// args, heap-block element typing, union active member).
-// Copy every member of object `src` but its slots onto `dst`.
 const fn obj_meta(dst: &mut IObj, src: &IObj) {
     dst.dead = src.dead;
     dst.is_enum = src.is_enum;
     dst.clos = src.clos;
-    dst.uactive = src.uactive; // a copied union still holds the member it was written through
+    dst.uactive = src.uactive;
     dst.heap = src.heap;
     dst.dm = src.dm;
     dst.dn = src.dn;
@@ -411,16 +366,6 @@ const fn obj_meta(dst: &mut IObj, src: &IObj) {
     dst.at = src.at;
 }
 
-// Members ordered by alignment: 96 bytes after the vector (90 of members, six tail bytes), and no padding
-// but the vector's round-up to 8 (on a 32-bit target).
-//
-// Storage lifetime: a call's frame and every object allocated while it runs belong to its region
-// (`lvl`, the call depth); level 0 is evaluation-wide storage (constant frames, heap blocks, literal
-// bytes, item cells). An object stored into an object of a lower level, or returned, moves to that
-// level; the rest is released when the call returns. A region object that a pointer outside the
-// region names (`esc`) stays as a dead header: a later access through the pointer traps.
-/// The extent of an engine's callee cache (`Interp::body_mark`): `release_pass` frees what was
-/// cached past it.
 pub(package) struct BodyMark {
     pub(package) slots: usize,
     pub(package) boxes: usize,
@@ -428,34 +373,32 @@ pub(package) struct BodyMark {
 
 pub(package) struct IObj {
     pub(package) slots: Vector<IVal>,
-    pub(package) bytes: u64, // heap blocks: the byte size malloc gave out
+    pub(package) bytes: u64,
     pub(package) esz: u64,
-    pub(package) uactive: i32, // union: the member written through; -1 otherwise
-    pub(package) dn: NodeId, // struct/enum decl identity (0/NODE_NONE when shapeless)
-    pub(package) et: TypeId, // heap blocks: element type once adopted; a vector's lanes: the vector type
-    pub(package) at: [TypeId; OBJ_ARGS], // instance arguments, `nargs` of them
+    pub(package) uactive: i32,
+    pub(package) dn: NodeId,
+    pub(package) et: TypeId,
+    pub(package) at: [TypeId; OBJ_ARGS],
     pub(package) dm: ModuleId,
     pub(package) em: ModuleId,
     pub(package) am: [ModuleId; OBJ_ARGS],
     pub(package) dead: u8,
     pub(package) is_enum: u8,
     pub(package) heap: u8,
-    pub(package) clos: u8, // closure environment: dm/dn name the closure node, slots hold the captures
-    pub(package) item: u8, // item cell (`item_cell`): dm/dn name the item; 1: a constant, slot 0 holds its value; 2: a `static mut`
-    pub(package) frame: u8, // a call frame: slots hold the locals
+    pub(package) clos: u8,
+    pub(package) item: u8,
+    pub(package) frame: u8,
     pub(package) nargs: u8,
-    pub(package) lvl: u8, // the region that releases it (0: the evaluation's end)
-    pub(package) esc: u8, // a pointer to it was stored where it outlives its region
-    pub(package) unchg: u8, // kept storage of a referenced constant, outside the budget (`iso_leave`)
+    pub(package) lvl: u8,
+    pub(package) esc: u8,
+    pub(package) unchg: u8,
 }
-// Its members take 90 bytes beside the slot vector: alignment order leaves padding at the end alone.
 static_assert(sizeof(IObj) == (sizeof(Vector<IVal>) + 90 + 7) / 8 * 8, "IObj keeps its members in alignment order");
 
-// The budget charge of one object's header, in IVal slots.
 const OBJ_SLOTS: u64 = (sizeof(IObj) + sizeof(IVal) - 1) as u64 / sizeof(IVal) as u64;
-const DEAD_FREED: u8 = 1; // freed heap block, or a slot of the free list
-const DEAD_RETURNED: u8 = 2; // storage of a returned call that a pointer outside it names
-const MAX_OBJ_ID: usize = 0xFFFFFFFE; // object ids are 32-bit (IV_PTR packs them)
+const DEAD_FREED: u8 = 1;
+const DEAD_RETURNED: u8 = 2;
+const MAX_OBJ_ID: usize = 0xFFFFFFFE;
 
 const fn none() IVal {
     return IVal { kind: IV_NONE, tm: 0, ty: TYPE_NONE, i: 0, f: 0.0 };
@@ -493,7 +436,6 @@ pub(package) const fn pv_off(v: IVal) u32 {
     return (v.i & 0xFFFFFFFF) as u32;
 }
 
-// One step of a value's hash (`Interp::val_hash`).
 const fn vmix(h: u64, v: u64) u64 {
     let x = (h ^ v).wrapping_mul(0x9E3779B97F4A7C15u64);
     return x ^ x >> 31;
@@ -508,7 +450,6 @@ struct OvfRes {
     pub(package) v: i64,
 }
 
-// non-trapping (wrapping) checked signed arithmetic; ovf = the result overflows i64
 const fn add_ovf(a: i64, b: i64) OvfRes {
     let (v, o) = a.overflowing_add(b);
     return OvfRes { ovf: o, v: v };
@@ -528,7 +469,6 @@ const fn bt_signed(b: BuiltinType) bool {
     return b == BuiltinType::BT_I8 || b == BuiltinType::BT_I16 || b == BuiltinType::BT_I32 || b == BuiltinType::BT_I64 || b == BuiltinType::BT_ISIZE;
 }
 
-// The width of builtin `b` in bits; `pw` is the target's pointer width, the width of usize/isize.
 const fn bt_bits(b: BuiltinType, pw: i32) i32 {
     if b == BuiltinType::BT_BOOL || b == BuiltinType::BT_CHAR || b == BuiltinType::BT_I8 || b == BuiltinType::BT_U8 {
         return 8;
@@ -545,7 +485,6 @@ const fn bt_bits(b: BuiltinType, pw: i32) i32 {
     return 64;
 }
 
-// Wrap `v` to builtin `b`'s width with sign-extension for signed targets.
 const fn wrap_to(b: BuiltinType, v: i64, pw: i32) i64 {
     let bits = bt_bits(b, pw);
     if bits == 64 {
@@ -563,8 +502,7 @@ const fn fits(b: BuiltinType, v: i64, pw: i32) bool {
     return wrap_to(b, v, pw) == v;
 }
 
-/// The exact value of evaluated integer `v`: a u64 or usize value above i64::MAX is held as negative
-/// bits.
+/// Return the exact signed value of evaluated integer `v` (decoding unsigned `u64`/`usize` bits past `i64::MAX`).
 pub(package) const fn iv_exact(v: &IVal) i128 {
     let big = v.i < 0 && (v.ty == Ast::builtin(BuiltinType::BT_U64) || v.ty == Ast::builtin(BuiltinType::BT_USIZE));
     return cval_exact(v.i, pick(big, BuiltinType::BT_U64, BuiltinType::BT_I64));
@@ -579,8 +517,6 @@ pub(package) struct DblRes {
     pub(package) v: f64,
 }
 
-// Whether C library function `name` gives its result exactly rounded (IEEE 754), so every target's
-// gives the same.
 const fn libm_exact(name: str) bool {
     return name == "sqrt" || name == "fabs" || name == "floor" || name == "ceil" || name == "trunc" || name == "round" || name == "fmod" || name == "copysign" || name == "fmin" || name == "fmax" || name == "fma";
 }
@@ -728,8 +664,7 @@ pub(package) const fn libm2(name: str, x: f64, y: f64) DblRes {
     return DblRes { ok: true, v: v };
 }
 
-// libm1 over the f32 function of the same name (`sqrtf` for "sqrt"): the f64 result narrowed to
-// f32 can differ from the f32 function the program calls.
+// Evaluate single-precision libm directly (`sqrtf`, etc.) rather than narrowing `f64`, which can double-round.
 pub(package) const fn libm1f(name: str, x: f32) DblRes {
     let k = libm_idx(LIBM1_NAMES[0..26], name);
     if k < 0 {
@@ -766,7 +701,6 @@ pub(package) const fn libm1f(name: str, x: f32) DblRes {
     return DblRes { ok: true, v: v };
 }
 
-// libm2 over the f32 function of the same name.
 pub(package) const fn libm2f(name: str, x: f32, y: f32) DblRes {
     let k = libm_idx(LIBM2_NAMES[0..7], name);
     if k < 0 {
@@ -784,9 +718,6 @@ pub(package) const fn libm2f(name: str, x: f32, y: f32) DblRes {
     return DblRes { ok: true, v: v };
 }
 
-/// A concrete call's instance of generic function `f` whose body holds a static_assert: its own
-/// parameters `prm[0..np]` bound to `(ams[k], ats[k])`. The driver evaluates the asserts once every
-/// module is typed (`Interp::defer_inst_assert`).
 pub(package) struct InstAssert {
     pub(package) f: DefId,
     pub(package) np: u8,
@@ -797,20 +728,14 @@ pub(package) struct InstAssert {
 
 extend InstAssert as PlainPersist {}
 
-/// A recorded failed fold (deduped per node); the driver renders these after emission.
 pub(package) struct IFoldErr {
     pub(package) m: ModuleId,
     pub(package) id: NodeId,
-    pub(package) span: tok::Span, // the call's span, recorded while its syntax is live
+    pub(package) span: tok::Span,
     pub(package) kind: u8,
     pub(package) detail: String,
 }
 
-/// A declaration's view shape (`view_of`: kind, `p`, `l`) and the ordinals of its fields named
-/// `ptr` and `len` (`fp`, `fl`; -1 = absent).
-// The decls and types every `type_info` object builder reads: str (strm, strn, sty), Slice (slm,
-// sln), TypeTag (kty), and MetaInfo (its type, `kind` type, slice type and element size), all in
-// TypeInfo's module `tim`.
 struct TiCx {
     pub(package) tim: ModuleId,
     pub(package) strm: ModuleId,
@@ -828,8 +753,6 @@ struct TiCx {
     pub(package) aesz: u64,
 }
 
-/// A scalar of a folded value (`eval_leaves`): an integer, a `bool`, a float's f64 bits, or a
-/// `str`'s bytes (start << 32 | length).
 pub(package) struct Leaf {
     pub(package) kind: u8,
     pub(package) v: i64,
@@ -839,7 +762,7 @@ pub(package) const LF_INT: u8 = 0;
 pub(package) const LF_BOOL: u8 = 1;
 pub(package) const LF_FLOAT: u8 = 2;
 pub(package) const LF_BYTES: u8 = 3;
-/// The most leaves a folded call's value has: a larger one costs more code than the call.
+/// Maximum scalar leaves allowed in a folded `const fn` call value (`eval_leaves`).
 pub(package) const FOLD_LEAVES: usize = 256;
 
 pub(package) struct FoldRow {
@@ -855,11 +778,8 @@ pub(package) struct DeclView {
     pub(package) kind: u8,
 }
 
-// The most call memo rows whose table an evaluation's reset keeps; a larger table is dropped.
 const MEMO_KEEP_ROWS: usize = 4096;
 
-/// One memoized scalar call: the callee, its arguments (`n` values at `a0` of the memo's pool)
-/// and its result.
 pub(package) struct MemoRow {
     pub(package) a0: u32,
     pub(package) n: u32,
@@ -868,20 +788,14 @@ pub(package) struct MemoRow {
     pub(package) v: IVal,
 }
 
-/// Scalar call results keyed by callee and exact argument values. The hash only selects a row; a
-/// hit compares every stored input, so a hash collision is a miss, never a wrong value. The memo
-/// lives for one evaluation (`eval_reset`, `iso_enter`): a hit skips the steps and memory of the
-/// call, so a memo shared with another constant's evaluation would make one constant's budget
-/// depend on which constants ran before it.
+/// Per-evaluation scalar call memo cleared on every top-level reset so budget accounting never depends
+/// on evaluation order across unrelated constants.
 pub(package) struct CallMemo {
     pub(package) ix: Map<u64, u32>,
     pub(package) rows: Vector<MemoRow>,
     pub(package) args: Vector<IVal>,
 }
 
-/// find_method memo key: the callee (module << 32 | fn) and the receiver with the calling scope
-/// (scope << 48 | rdm << 32 | rdn for a nominal receiver; scope << 48 | builtin << 32 | NODE_NONE
-/// for a builtin one).
 pub(package) struct MKey {
     pub(package) callee: u64,
     pub(package) recv: u64,
@@ -896,6 +810,7 @@ extend MKey as Hash {
 
     lemma hash_equiv(a: &Self, b: &Self) {}
 
+    /// Mix `callee` and `recv` into hasher `h` using FNV-1a prime mixing.
     pub fn hash_into<H: Hasher>(self: &Self, h: &mut H) {
         let x = (self.callee ^ self.recv.wrapping_mul(1099511628211u64)).wrapping_mul(1099511628211u64);
         after_one(&*h, le_u64(x));
@@ -904,20 +819,16 @@ extend MKey as Hash {
 }
 
 extend MKey as Eq {
+    /// Return true when both `callee` and `recv` match.
     pub fn eq(self: &Self, other: &Self) bool {
         return self.callee == other.callee && self.recv == other.recv;
     }
 }
 
-// The kinds of a nested evaluation an attempt stops at (`DTask`): a referenced constant, a fold
-// (`eval_g`), an index list (`eval_lanes`).
 const DT_ITEM: u8 = 0;
 const DT_FOLD: u8 = 1;
 const DT_LANES: u8 = 2;
 
-// A nested evaluation an attempt stopped at (`defer_deep`), identified by `id`: the kind in bits
-// 62 and 63 over a constant's item key (module << 32 | node), a fold's `ememo` key (the same
-// form), or an index list's row in `lane_rows`.
 pub(package) struct DTask {
     pub(package) kind: u8,
     pub(package) id: u64,
@@ -925,22 +836,16 @@ pub(package) struct DTask {
     pub(package) node: NodeId,
 }
 
-// The exact identity of a `DTask` of `kind` keyed by `key`: a module id is 16 bits, so a key
-// never reaches bit 62.
 const fn dtask_id(kind: u8, key: u64) u64 {
     return kind as u64 << 62 | key;
 }
 
-// The whole key of a `body_of` slot: module << 32 | fn node, and its bindings
-// (`body_binds[b0..b0 + bn]`).
 pub(package) struct BodyKey {
     pub(package) def: u64,
     pub(package) b0: u32,
     pub(package) bn: u32,
 }
 
-/// An index list `eval_lanes` evaluated: its whole key (module, node, the substitution at
-/// `lane_envs[e0..e0 + en]`) and, once it evaluated, its lanes (`lane_pool[v0..v0 + vn]`).
 pub(package) struct LaneRow {
     pub(package) m: ModuleId,
     pub(package) id: NodeId,
@@ -951,8 +856,6 @@ pub(package) struct LaneRow {
     pub(package) ok: bool,
 }
 
-// The outermost nested evaluation's state across its attempts (`defer_enter`): the trap before it,
-// and the stopped evaluations already settled.
 struct DSave {
     pub(package) trap: str<'static>,
     pub(package) kind: u8,
@@ -963,7 +866,6 @@ struct DSave {
     pub(package) done: Set<u64>,
 }
 
-// The budgets and the call memo of the evaluation an isolated one (`iso_enter`) interrupts.
 struct Iso {
     pub(package) steps: u32,
     pub(package) nframes: u32,
@@ -972,7 +874,7 @@ struct Iso {
     pub(package) live: u64,
     pub(package) a0: usize,
     pub(package) inst_n: u32,
-    pub(package) untrapped: bool, // no trap was set: one the isolated evaluation sets is its own
+    pub(package) untrapped: bool,
     pub(package) tcf: bool,
     pub(package) memo: CallMemo,
 }
@@ -983,158 +885,117 @@ struct BlanketExt {
     bp: i32,
 }
 
+/// Stateful Core IR compile-time evaluator owning the abstract object store, lowered-callee cache,
+/// bytecode cache, and per-package evaluation memos.
 pub(package) struct Interp {
     pub(package) pkg: *const loader::Package,
     pub(package) steps: u32,
     pub(package) max_steps: u32,
     pub(package) max_slots: u64,
-    // The build's budgets (`interp_master`; 0: none), which `eval_reset` gives the program's
-    // evaluations: a step count and a byte count.
     pub(package) build_steps: u32,
     pub(package) build_mem: u64,
-    // The objects, in a cell: `obj_ptr` gives one to change through the shared interpreter.
     pub(package) objs: UnsafeCell<Vector<IObj>>,
-    pub(package) objs_live: usize, // ids in use: live, dead, or on `free_ids`
-    pub(package) live_slots: u64, // the budget's charge: slots and headers (`OBJ_SLOTS`) of every charged object
-    pub(package) free_ids: Vector<u32>, // released ids `obj_new` reuses
-    pub(package) alog: Vector<u32>, // every allocated id not on `free_ids`, in allocation order (regions and rollbacks scan its tail)
-    pub(package) lvl: u8, // the region new objects belong to
-    pub(package) ndepth: u32, // native nesting levels: constants, instances and calls being evaluated
-    pub(package) inst_n: u32, // generic constant instances nested inside the current constant's evaluation
-    pub(package) defer_base: i64, // `ndepth` at the outermost nested evaluation (`item_defer`); -1 = none
-    pub(package) deferred: bool, // the current attempt stopped at `defer_task`, an evaluation nested too deep
+    pub(package) objs_live: usize,
+    pub(package) live_slots: u64,
+    pub(package) free_ids: Vector<u32>,
+    pub(package) alog: Vector<u32>,
+    pub(package) lvl: u8,
+    pub(package) ndepth: u32,
+    pub(package) inst_n: u32,
+    pub(package) defer_base: i64,
+    pub(package) deferred: bool,
     pub(package) defer_task: DTask,
-    // Unchecked constants cached for the current `defer_enter` retry loop only; evicted at `defer_leave`.
     pub(package) defer_ephem: Vector<u64>,
-    // High-water mark in `item_frozen` that must survive `defer_leave` (initial length and any clean
-    // aggregate frozen during the retry loop); trailing ephemeral frozen objects past it are truncated.
     pub(package) defer_frozen_keep: usize,
-    pub(package) fold_fail: Set<u64>, // this evaluation's nested folds that failed (`ememo` keys)
-    pub(package) lane_fail: Map<u64, u8>, // this evaluation's nested index lists that failed (`lane_rows` rows): their status
-    pub(package) esc_work: Vector<u32>, // `esc_to` scratch
+    pub(package) fold_fail: Set<u64>,
+    pub(package) lane_fail: Map<u64, u8>,
+    pub(package) esc_work: Vector<u32>,
     pub(package) esc_ptrs: Vector<u32>,
-    pub(package) slot_cap: u64, // slot capacity the object store holds, live and retained
-    pub(package) zcell: u32, // the one-slot object every zero-sized place behind a sentinel pointer resolves to; 0 = none yet
+    pub(package) slot_cap: u64,
+    pub(package) zcell: u32,
     pub(package) failed: bool,
-    /// `probe_test`: the run stopped at an extern function the interpreter does not model.
     pub(package) ffi: bool,
-    // `read_place`/`write_place` admit a scalar union member other than the active one (`pun_ok`);
-    // `resolve_place` then reports the member asked for (`pun_slot`, -1 for none) and resolves to the
-    // active one.
     pub(package) pun_ok: bool,
     pub(package) pun_slot: i64,
-    // The object a place's last projection dereferences through its handle (`*self` of an aggregate):
-    // `write_place` replaces that object's contents, which every alias of it names. 0 for none.
     pub(package) deref_obj: u32,
     pub(package) trap: str<'static>,
     pub(package) trap_kind: u8,
     pub(package) trap_steps: u32,
-    pub(package) trap_depth: u32, // the constants being evaluated (`item_active`) when the trap was set
+    pub(package) trap_depth: u32,
     pub(package) nframes: u32,
     pub(package) fstack: [DefId; 48],
     pub(package) trap_nframes: u8,
     pub(package) trap_stack: [DefId; 48],
     pub(package) lsvc: lay::Svc,
-    pub(package) csteps: Vector<ConstStep>, // `steps_fail` scratch
-    pub(package) bodies: Vector<Box<irl::Lowerer>>, // lowered callee cache (boxed: nested calls grow it)
-    pub(package) body_keys: Vector<u64>, // the body_of key hash of each slot
-    pub(package) body_plain: Vector<u64>, // module << 32 | fn node of a binding-free slot, else PLAIN_NONE
-    pub(package) body_ix: Map<u64, u64>, // bkey -> body_ptr slot (the linear key scan was O(n^2) over a sweep)
-    pub(package) body_def: Vector<BodyKey>, // the whole key of each slot: a hit of `body_ix` compares it
-    pub(package) body_binds: Vector<ISub>, // the `BodyKey` bindings
-    /// Per body_keys slot, where the lowering lives: `BODY_KEPT | k` = slot k of the keep view,
-    /// otherwise an index into `bodies`.
+    pub(package) csteps: Vector<ConstStep>,
+    pub(package) bodies: Vector<Box<irl::Lowerer>>,
+    pub(package) body_keys: Vector<u64>,
+    pub(package) body_plain: Vector<u64>,
+    pub(package) body_ix: Map<u64, u64>,
+    pub(package) body_def: Vector<BodyKey>,
+    pub(package) body_binds: Vector<ISub>,
     pub(package) body_slot: Vector<u64>,
-    /// The borrow checker's kept lowerings, readable between borrow checking and emission (null
-    /// otherwise): a non-generic body found there executes in place, with no lowering and no box.
-    /// A per-task engine copies the pointer without counting as a viewer (the master counts).
     pub(package) keep_view: *mut irl::Keep,
-    /// While set, a kept hit becomes an owned compact copy in `bodies` instead of a view slot: the
-    /// view closes before emission and the released syntax cannot lower the body again.
     pub(package) copy_kept: bool,
-    /// An engine whose binding-free lowerings this one reads on a miss (the emission's
-    /// materialization engine over the driver's, whose cache the pre-release constant pass filled
-    /// while the body syntax was live); null = none.
     pub(package) parent: *const Interp,
-    // Body-lookup counters (SC_CEMIT_STATS reports them): every body_of miss of the slot index,
-    // how many the keep view served, how many lowered fresh (and so retained a box), and of those
-    // how many were generic instances (a substitution env) or bodies the keep never held.
     pub(package) st_lookups: u64,
     pub(package) st_kept_hits: u64,
     pub(package) st_fresh: u64,
     pub(package) st_fresh_generic: u64,
     pub(package) st_fresh_miss: u64,
-    pub(package) cont_memo: Map<u64, u64>, // (m << 32 | fn) -> kind << 32 | container: called per interpreted call
-    pub(package) method_memo: Map<MKey, u64>, // find_method results (module << 32 | node) once every module is typed
-    pub(package) conf_memo: Map<MKey, u64>, // conf_ext_scan results per (interface, declaration) once every module is typed: start << 32 | count in `conf_pool`
+    pub(package) cont_memo: Map<u64, u64>,
+    pub(package) method_memo: Map<MKey, u64>,
+    pub(package) conf_memo: Map<MKey, u64>,
     pub(package) conf_pool: Vector<DefId>,
-    // Every extend with an interface and a target, per interface (module << 32 | node), in module and
-    // item order: start << 32 | count in `ext_pool`. Built on demand (`ensure_ext_index`), keyed on
-    // `(modules.len() << 32) | gen_synth_items.len()`.
     pub(package) ext_ix: Map<u64, u64>,
     pub(package) ext_pool: Vector<DefId>,
     ext_ver: u64,
     blanket_exts: Vector<BlanketExt>,
-    // `std::rt::libm`'s exports (a target whose C library comes from std): the symbol's hash -> its
-    // function. Built on first use (`libm_def`).
     pub(package) libm_ix: Map<u64, u32>,
     pub(package) libm_built: bool,
     pub(package) call_memo: CallMemo,
-    pub(package) item_memo: Map<u64, IVal>, // referenced-const values (scalar only), keyed module << 32 | node
-    pub(package) item_active: Vector<u64>, // consts being evaluated right now: a re-entry is a cycle
-    pub(package) item_seen: Set<u64>, // consts `prefetch_items` queued during this evaluation
-    pub(package) item_fail: Map<u64, ItemFail>, // consts `prefetch_items` saw fail during this evaluation
-    pub(package) item_fail_frames: Vector<DefId>, // the ItemFail frame suffixes
-    pub(package) item_objs: Map<u64, IVal>, // aggregate values `prefetch_items` built during this evaluation
-    pub(package) item_aggs: Map<u64, IVal>, // referenced-const aggregates without pointers, frozen in `item_frozen`
-    pub(package) item_frozen: Vector<IObj>, // the objects of `item_aggs`: an IV_OBJ there is a 0-based index
-    pub(package) item_dead: Map<u64, ItemFail>, // referenced consts that failed with a trap no budget caused
-    pub(package) item_dead_frames: Vector<DefId>, // the item_dead frame suffixes
-    pub(package) item_cells: Map<u64, u32>, // this evaluation's item cells (`item_cell`), keyed module << 32 | node
-    pub(package) rets: Vector<IVal>, // the last finished frame's return slots (multi-return call writes)
-    pub(package) argpool: Vector<Vector<IVal>>, // argument vectors of finished calls, reused by `call`
-    pub(package) ufree: Set<u64>, // (module << 32 | decl) of every type with a user free method (folding such values is refused)
+    pub(package) item_memo: Map<u64, IVal>,
+    pub(package) item_active: Vector<u64>,
+    pub(package) item_seen: Set<u64>,
+    pub(package) item_fail: Map<u64, ItemFail>,
+    pub(package) item_fail_frames: Vector<DefId>,
+    pub(package) item_objs: Map<u64, IVal>,
+    pub(package) item_aggs: Map<u64, IVal>,
+    pub(package) item_frozen: Vector<IObj>,
+    pub(package) item_dead: Map<u64, ItemFail>,
+    pub(package) item_dead_frames: Vector<DefId>,
+    pub(package) item_cells: Map<u64, u32>,
+    pub(package) rets: Vector<IVal>,
+    pub(package) argpool: Vector<Vector<IVal>>,
+    pub(package) ufree: Set<u64>,
     pub(package) ufree_built: bool,
-    pub(package) subst: Vector<ISub>, // generic bindings, all frames; [sub_base, len) is the active window
+    pub(package) subst: Vector<ISub>,
     pub(package) sub_base: usize,
-    pub(package) view_memo: Map<u64, DeclView>, // (m << 32 | decl) -> decl_view
-    pub(package) lane_memo: Map<u64, u32>, // an index list's key hash -> its row in `lane_rows` (`lane_row`)
-    pub(package) fold_memo: Map<u64, i64>, // a folded call's module << 32 | node -> its row in `fold_rows`, -1 for none
+    pub(package) view_memo: Map<u64, DeclView>,
+    pub(package) lane_memo: Map<u64, u32>,
+    pub(package) fold_memo: Map<u64, i64>,
     pub(package) fold_rows: Vector<FoldRow>,
     pub(package) lane_rows: Vector<LaneRow>,
-    pub(package) lane_envs: Vector<irl::LSub>, // the `LaneRow` substitutions
-    pub(package) lane_pool: Vector<u64>, // the `LaneRow` lists
-    pub(package) statics: Vector<StaticObj>, // captured static data groups, appended per constant
-    pub(package) all_typed: bool, // silent const-fn failures promote to definite traps only once true
-    pub(package) record_folds: bool, // failed folds with promotable traps record into fold_errs
-    pub(package) record_pause: u32, // >0 suppresses recording (a `const fn` call's speculative fold)
+    pub(package) lane_envs: Vector<irl::LSub>,
+    pub(package) lane_pool: Vector<u64>,
+    pub(package) statics: Vector<StaticObj>,
+    pub(package) all_typed: bool,
+    pub(package) record_folds: bool,
+    pub(package) record_pause: u32,
     pub(package) trap_in_constfn: bool,
-    pub(package) item_unseen: bool, // true if an evaluation read an unchecked constant (`visible_node` false)
-    used_has_probe: bool, // true if an evaluation called sc_has_i128/f128/f16 (runtime fold differs)
-    // Cached fast-path classification for `std::core` integer methods and runtime wrapping/bit externs,
-    // keyed `module << 32 | fn_node`, value `FO_* | (BuiltinType << 8)`.
+    pub(package) item_unseen: bool,
+    used_has_probe: bool,
     fast_ops: Map<u64, u16>,
-    // Compiled bytecode VM programs and parallel slot index (`>= 0`: index in `bc_progs`, `-1`: 0 hits,
-    // `-2`: 1 hit, `-3`: ineligible). Cleared on `remap_types`, `keep_view_clear`, and `release_pass`.
     bc_progs: Vector<Box<vm::BcProg>>,
     bc_idx: Vector<i32>,
     bc_tab: vm::OpTab,
-    // Single-entry compiled bytecode program for the active `@prove_exhaustive` body (`prove_run`).
     pa_bc_body: *const ir::CoreBody,
     pa_bc_owner: DefId,
     pa_bc_prog: Option<Box<vm::BcProg>>,
-    // Per-reader dedup of `note_body_edge` so looped calls to one callee resolve `item_of` once.
     edge_item: loader::ItemId,
     edge_last: u64,
     edge_seen: Set<u64>,
-    // Engine serialization for parallel stages: off = single-threaded. Task-aware (waiters PARK --
-    // a raw mutex here deadlocks under safepoint preemption) and reentrant by task token -- the
-    // interpreter re-enters its own facade while lowering callee bodies.
     pub(package) elock_on: bool,
-    /// The reader: the item whose check requested the current evaluation (`set_reader`, under
-    /// the engine lock) and the components it depends on (the checker's `gitems::Reach`). A body or a
-    /// checked type of an item the reader cannot see (`gitems::visible`) is refused, whatever a
-    /// worker has done with it. ITEM_NONE (every stage after the type check) sees everything.
     pub(package) cur_item: loader::ItemId,
     pub(package) cur_fn: DefId,
     pub(package) reach: *mut gitems::Reach,
@@ -1142,103 +1003,59 @@ pub(package) struct Interp {
     pub(package) elock_state: UnsafeCell<u64>,
     pub(package) elock_owner: usize,
     pub(package) elock_depth: u32,
-    pub(package) wl_own: i64, // the module whose write lock the engine lock's holder released to wait (-1: none)
-    pub(package) lint_on: bool, // lint_body tracking: record the executing top-frame statement span
+    pub(package) wl_own: i64,
+    pub(package) lint_on: bool,
     pub(package) top_span: tok::Span,
-    pub(package) trap_span: tok::Span, // top-frame span snapshotted at first trap
-    pub(package) in_run: u32, // frames currently executing (re-entrant lowering must not re-fold)
-    pub(package) ev_depth: u32, // facade eval nesting
+    pub(package) trap_span: tok::Span,
+    pub(package) in_run: u32,
+    pub(package) ev_depth: u32,
     pub(package) fold_errs: Vector<IFoldErr>,
-    pub(package) fold_seen: Set<u64>, // (module << 32 | node) of every `fold_errs` record
-    pub(package) ememo: Map<u64, IVal>, // expression fold memo keyed module << 32 | node
-    pub(package) dbuf: String, // trap_detail's rendering buffer (the returned str views it)
-    // The texts of traps that name their operands, kept for the engine's life: the failure memos
-    // copy a trap's `str`, and a text is never freed or rewritten while the engine lives.
+    pub(package) fold_seen: Set<u64>,
+    pub(package) ememo: Map<u64, IVal>,
+    pub(package) dbuf: String,
     pub(package) trap_texts: Vector<String>,
-    pub(package) sref: Map<u64, i64>, // eval_static memo: -1 definite failure, >0 root+1 (retryable absent)
-    // The roots (module << 32 | node) of top-level evaluations that completed while no keep view was
-    // open: every plain callee they reach is a box of this engine's own, so the constant pass before
-    // emission need not run them again. Node keys only: no publication changes them.
+    pub(package) sref: Map<u64, i64>,
     pub(package) whole: Set<u64>,
-    // The zero-argument functions (module << 32 | fn) a call of returned from: a run is deterministic,
-    // so the always-panics probe of one finds no panic (`lint_body`).
     pub(package) ran0: Set<u64>,
-    pub(package) fx: Vector<Vector<u8>>, // shallow effect verdicts per (module, fn node)
-    pub(package) fxd: Vector<Vector<u8>>, // deep (all-paths) effect verdicts
-    pub(package) fx_no: Map<u64, FxNo<'static>>, // (m << 32 | fn) -> first disqualifying site of its last shallow scan
+    pub(package) fx: Vector<Vector<u8>>,
+    pub(package) fxd: Vector<Vector<u8>>,
+    pub(package) fx_no: Map<u64, FxNo<'static>>,
     pub(package) fx_depth: u32,
-    pub(package) pending: Vector<u64>, // deferred static_assert conditions (strict << 63 | module << 32 | node)
-    pub(package) pending_consts: Vector<u64>, // deferred const decls
-    pub(package) pending_strict: Vector<bool>, // per deferred const: a silent failure is an error too
-    pub(package) inst_asserts: Vector<InstAssert>, // per-instance static_assert evaluations concrete calls ask for
-    pub(package) inst_asserts_failed: bool, // the instance graph's check reported a failure (driver `graph_inst_asserts`)
-    // The driver's per-instance checks (`cemit_inst_asserts`): per module, its static_asserts once
-    // `sa_built` lists them; the instances whose asserts all decided, keyed by the evaluation's inputs.
+    pub(package) pending: Vector<u64>,
+    pub(package) pending_consts: Vector<u64>,
+    pub(package) pending_strict: Vector<bool>,
+    pub(package) inst_asserts: Vector<InstAssert>,
+    pub(package) inst_asserts_failed: bool,
     pub(package) sa_list: Vector<Vector<NodeId>>,
     pub(package) sa_built: Vector<bool>,
     pub(package) sa_done: Set<u64>,
-    /// Body-syntax demand per module, for the LSP's release of closed documents' bodies: the
-    /// modules whose bodies this engine needed but refused (released, or not typed yet in the
-    /// running pass: `body_missing`), and the refusal count (`body_miss_n`) an analysis pass
-    /// samples per module to find the demanders it must run again.
     pub(package) body_missing: Vector<bool>,
     pub(package) body_miss_n: u64,
-    /// The master engine records dynamic item edges into the package index (`note_dyn_edge`);
-    /// a per-task engine leaves it off.
     pub(package) dyn_rec: bool,
-    /// The list each function with a body in the body arena or past the declarations whose body this
-    /// engine runs goes to, once per site (`note_read`; `Package.ce_reads`, `read_site`): an engine whose
-    /// results reach the code; null for the others (the always-panics probes, whose results are errors).
     pub(package) reads: *mut Vector<u64>,
-    /// The list each constant item value this engine computes goes to with its hash (`Package.ce_vals`,
-    /// `val_note`); set with `reads`.
     pub(package) vals: *mut Vector<u64>,
-    /// The list the reads of evaluations of nodes inside a function's body go to, with the function
-    /// (`Package.ce_breads`, `note_key`); set with `reads`.
     pub(package) breads: *mut Vector<u64>,
     breads_seen: Set<u64>,
-    // The module of the evaluation running (`eval_reset`): the site of a read outside a memoized value;
-    // with RD_VAL when the evaluation is a constant item's value (`eval_const_in`).
     entry_site: u32,
-    // The module of each memoized value computing (`rd_enter`), innermost last, with RD_VAL for a
-    // constant item's value.
     rd_sites: Vector<u32>,
-    // Per `rd_sites` entry, the function (`module << 32 | node`) whose body holds the node evaluating, when
-    // RD_BODY (`owner_fn`).
     rd_owner: Vector<u64>,
-    // Per initializer of a constant item, as `module << 32 | node`, the item's (`init_of`), for the modules
-    // in `cinit_mods`.
     cinit: Map<u64, u64>,
     cinit_mods: Set<u32>,
     reads_seen: Set<u64>,
-    reads_last: u64, // the last key `note_read` saw: a loop's calls of one function look it up once
-    reads_ba: Map<u64, bool>, // per function key, whether its body lives in the body arena
-    // While a memoized value computes (`rd_enter`, `rd_leave`), the functions its run reads (`rd_log`
-    // from the computation's mark on); `rdeps` keeps each memo key's, which a hit reads again
-    // (`note_deps`): the value's functions count wherever the memo answers.
+    reads_last: u64,
+    reads_ba: Map<u64, bool>,
     rd_log: Vector<u64>,
     rd_cap: u32,
     rdeps: Map<u64, Vector<u64>>,
-    /// Set when a lowering this engine needed stopped at a node the checker rejected: the
-    /// failure is that error's, already reported. The checker clears it before an evaluation.
     pub(package) err_refused: bool,
-    // Every statement and terminator run, never reset: one failure's frames all see the same count.
     pub(package) ticks: u64,
-    // The innermost operation of the last silent failure, at `unsup_ticks`: the statement's rvalue
-    // kind, or the terminator kind (`unsup_term`) and a call's target, and where it is written.
     pub(package) unsup_ticks: u64,
     pub(package) unsup_rv: u8,
     pub(package) unsup_term: u8,
     pub(package) unsup_callee: DefId,
     pub(package) unsup_m: ModuleId,
     pub(package) unsup_span: tok::Span,
-    // Each module's line ends (`diag::line_starts_of`), built once: a const-fn failure names its
-    // line, and the always-panics probes fail many times over.
     pub(package) line_tabs: Map<ModuleId, Vector<u32>>,
-    // The first failed assertion of a `prove_run` (`pa_set`), outside a constant's evaluation: the
-    // contract kind of its check (`CT_*`, or PA_PLAIN for another assertion) and clause, the
-    // function whose body holds it, its frame depth (1: the body run), its span, and the top
-    // frame's statement then.
     pub(package) pa_on: bool,
     pub(package) pa_set: bool,
     pub(package) pa_kind: u32,
@@ -1247,7 +1064,6 @@ pub(package) struct Interp {
     pub(package) pa_depth: u32,
     pub(package) pa_span: tok::Span,
     pub(package) pa_top: tok::Span,
-    // The objects a prove run made for its by-reference arguments (`prove_run`).
     pa_refs: Vector<u32>,
     pa_args: Vector<IVal>,
 }
@@ -1290,8 +1106,7 @@ pub(package) fn interp_new(pkg: *const loader::Package) Interp {
     };
 }
 
-/// The master engine of a package build: it records the index's dynamic item edges, and a nonzero
-/// `steps` or `mem` (bytes) replaces the default step or memory budget of the program's evaluations.
+/// Create the package's master evaluator with dynamic edge tracking and optional step/memory budget overrides (`0` = default).
 pub(package) fn interp_master(pkg: *const loader::Package, steps: u32, mem: u64) Interp {
     let mut e = interp_new(pkg);
     e.dyn_rec = true;
@@ -1303,8 +1118,6 @@ pub(package) fn interp_master(pkg: *const loader::Package, steps: u32, mem: u64)
     return e;
 }
 
-// The type node of field ordinal `ord` of aggregate `dn` (a tuple member is its own type node);
-// NODE_NONE when out of range.
 fn field_type_node(a: &Ast, dn: NodeId, ord: u32) NodeId {
     let agg = a.ext_agg(dn);
     let mut oi: u32 = 0;
@@ -1321,8 +1134,6 @@ fn field_type_node(a: &Ast, dn: NodeId, ord: u32) NodeId {
     return NODE_NONE;
 }
 
-// The ordinal of generic parameter `p` among the first `nargs` parameters of aggregate `dn`; -1
-// when absent.
 fn gen_index(a: &Ast, dn: NodeId, nargs: u8, p: NodeId) i32 {
     let gens = a.ext(dn).aggregate.generics;
     let mut gi: u32 = 0;
@@ -1335,11 +1146,8 @@ fn gen_index(a: &Ast, dn: NodeId, nargs: u8, p: NodeId) i32 {
     return -1;
 }
 
-// Whether `list` binds every generic parameter `gens` (listed through `xa`) of an extend of module `xm`
-// whose target type is `pat`.
 fn ext_all_bound(list: &Vector<ISub>, xa: &Ast, xm: ModuleId, ext: NodeId, pat: TypeId) bool {
     let gens = xa.ext(ext).extend_def.generics;
-    // The parameters only the interface's arguments name: the conformance search solves them.
     let free = pick(pat == TYPE_NONE, 0u64, ext_free_params(xa, pat, xa, xm, ext));
     let gids = xa.list(gens);
     for j in 0..gens.len {
@@ -1356,7 +1164,6 @@ fn ext_all_bound(list: &Vector<ISub>, xa: &Ast, xm: ModuleId, ext: NodeId, pat: 
     return true;
 }
 
-// "_<k>" into `buf` (32 bytes): the field names a tuple's members answer to.
 const fn ti_tuple_name<'a>(buf: *mut u8, k: u32) str<'a> {
     unsafe buf[0] = 95;
     let mut n: usize = 1;
@@ -1376,7 +1183,6 @@ const fn ti_tuple_name<'a>(buf: *mut u8, k: u32) str<'a> {
     return unsafe str::from_raw(buf, n);
 }
 
-// Whether node `n` of module `m` is a closure in a pinned body past the declarations (`Ast::past_decls`).
 fn closure_past_decls(p: &loader::Package, m: ModuleId, n: NodeId) bool {
     if (n & NODE_BODY) != 0 || m as usize >= p.modules.len() || !p.modules.at(m as usize).has_ast {
         return false;
@@ -1386,9 +1192,7 @@ fn closure_past_decls(p: &loader::Package, m: ModuleId, n: NodeId) bool {
 }
 
 extend Interp {
-    /// Evaluate `cnode` through a REUSED interpreter: the per-evaluation state resets while the
-    /// lowered-callee cache and the referenced-constant memos persist -- one interpreter serves a
-    /// whole emission pass.
+    /// Evaluate constant `cnode` in module `m`, resetting per-evaluation state while retaining callee and const memos.
     pub(package) fn eval_const_in(self: &mut Self, m: ModuleId, cnode: NodeId) IVal {
         self.eval_reset(m);
         self.entry_site = m as u32 | RD_VAL;
@@ -1406,12 +1210,7 @@ extend Interp {
         return r;
     }
 
-    /// Clear the per-evaluation state of an evaluation of module `m`: the step count, the trap, the
-    /// frames, the call memo, and the object store. The dead objects keep their slot storage for reuse
-    /// while it totals at most IT_RETAIN_SLOTS. A build's budget applies to the program's evaluations;
-    /// std's have the default: the build's bound the program's constants, not std's.
     fn eval_reset(self: &mut Self, m: ModuleId) {
-        // Each caller starts an evaluation of its own, outside any other (`ev_depth`, `in_run`).
         self.entry_site = m;
         self.reads_last = u64::MAX;
         if self.build_steps != 0 || self.build_mem != 0 {
@@ -1470,7 +1269,6 @@ extend Interp {
         return unsafe &*self.pkg;
     }
 
-    // The target's pointer width in bits: the width of usize and isize.
     const fn pw(self: &Self) i32 {
         return (lay::target_for(self.p().arch).ptr * 8) as i32;
     }
@@ -1511,7 +1309,6 @@ extend Interp {
         return none();
     }
 
-    // A vector's lanes object (`vec_tag`) as static data: an array of its lanes inside its struct.
     const fn st_vec(self: &Self, g: &mut StaticObj, op: &IObj) {
         if op.heap != 0 || op.et == TYPE_NONE {
             return;
@@ -1524,8 +1321,6 @@ extend Interp {
         g.ety = self.p().module_ast_const(g.vm).type_at(g.vt).as_data.arr.elem;
     }
 
-    // Tag lanes object `id` with its vector type `(m, t)` (`IObj.et`), or untag it when `t` is no
-    // vector: static data spells a vector's lanes inside its struct.
     fn vec_tag(self: &mut Self, id: u32, m: ModuleId, t: TypeId) {
         let mut g = TYPE_NONE;
         let vec = self.ground_i(m, t, m, &mut g, 0) && self.p().module_ast_const(m).type_at(g).kind == TypeKind::TYPE_SIMD;
@@ -1533,7 +1328,6 @@ extend Interp {
         self.obj_mut(id).et = pick(vec, g, TYPE_NONE);
     }
 
-    // `it_trap` with a text built at the trap (`trap_texts`).
     @cold
     fn it_trap_text(self: &mut Self, kind: u8, text: String) {
         if self.trap.len() != 0 {
@@ -1550,12 +1344,10 @@ extend Interp {
         if k == self.trap_texts.len() {
             self.trap_texts.push(text);
         }
-        // A pooled text is never removed and its bytes never move: the view outlives the trap.
         let t = self.trap_texts[k].as_str();
         self.it_trap(kind, unsafe str::from_raw(t.ptr(), t.len()));
     }
 
-    // The trap of an access to dead storage `d` (`DEAD_FREED`, `DEAD_RETURNED`).
     @cold
     const fn dead_trap(self: &mut Self, d: u8) bool {
         if d == DEAD_RETURNED {
@@ -1571,7 +1363,6 @@ extend Interp {
         return none();
     }
 
-    // Mark the evaluation failed; the bool form of bail.
     const fn fail(self: &mut Self) bool {
         self.failed = true;
         return false;
@@ -1591,14 +1382,11 @@ extend Interp {
         return true;
     }
 
-    // ---- object store -----------------------------------------------------------------------------
-
     @always_inline
     const fn obj_valid(self: &Self, id: u32) bool {
         return id != 0 && id as usize <= self.objs_live;
     }
 
-    // Object ids are 1-based; 0 is the abstract null pointer, and ids past objs_live are stale.
     const fn obj_ptr(self: &Self, id: u32) *mut IObj {
         if id == 0 || id as usize > self.objs_live {
             return null;
@@ -1622,7 +1410,6 @@ extend Interp {
         return self.objs.get_mut().index_mut((id - 1) as usize);
     }
 
-    // A new `n`-slot object of decl (dm, dn); 0 = failed.
     fn obj_decl(self: &mut Self, n: u32, dm: ModuleId, dn: NodeId) u32 {
         let o = self.obj_new(n);
         if o != 0 {
@@ -1647,7 +1434,6 @@ extend Interp {
             id = self.objs_live as u32;
         }
         if id as usize <= self.objs.get_ref().len() {
-            // reuse a retained object: refit its slot vector, zero the metadata push{} would zero
             let mut cap_delta: u64 = 0;
             let o = self.objs.get_mut().index_mut((id - 1) as usize);
             o.slots.clear();
@@ -1693,7 +1479,6 @@ extend Interp {
         return id;
     }
 
-    // A new `len`-slot object of evaluation-wide storage (level 0); 0 = failed.
     fn obj_static(self: &mut Self, len: u64) u32 {
         let id = self.obj_new(len);
         if id != 0 {
@@ -1702,9 +1487,6 @@ extend Interp {
         return id;
     }
 
-    // Release object `id`: its slots leave the budget, and its id returns to the free list (`keep`:
-    // stays a dead header, level 0, so an access through a pointer to it traps). The charge it held
-    // comes back to the caller, which owns the budget's accounting.
     fn obj_release(self: &mut Self, id: u32, keep: bool) u64 {
         let mut charge: u64 = 0;
         let mut unchg: u8 = 0;
@@ -1733,9 +1515,6 @@ extend Interp {
         return charge;
     }
 
-    // Value `v` was stored into an object of level `l`: every object it embeds moves to that level,
-    // and an object of a higher level a pointer in it names is marked escaped. An explicit work
-    // stack walks the embedding tree.
     fn esc_to(self: &mut Self, v: IVal, l: u8) {
         if v.kind == IV_PTR {
             let tid = pv_obj(v);
@@ -1754,7 +1533,6 @@ extend Interp {
         self.esc_work.truncate(0);
         self.esc_ptrs.truncate(0);
         self.esc_work.push(r0);
-        // each object is embedded in at most one parent, so it enters the stack at most once
         while self.esc_work.len() != 0 {
             let id = self.esc_work[self.esc_work.len() - 1];
             self.esc_work.truncate(self.esc_work.len() - 1);
@@ -1775,7 +1553,6 @@ extend Interp {
                 }
             }
         }
-        // after the moves: a pointer into the moved tree itself does not escape
         for k in 0..self.esc_ptrs.len() {
             let tid = self.esc_ptrs[k];
             if self.obj_valid(tid) && self.obj_ref(tid).lvl > l {
@@ -1784,7 +1561,6 @@ extend Interp {
         }
     }
 
-    // Store `v` into slot `slot` of object `id`, moving what it embeds to the object's level.
     fn store(self: &mut Self, id: u32, slot: usize, v: IVal) {
         let l = {
             let o = self.obj_mut(id);
@@ -1796,9 +1572,6 @@ extend Interp {
         }
     }
 
-    // Close the region of the call that ran at level `depth` and returned to level `l0`, whose
-    // allocations start at `alog[a0]`: the returned values move to `l0`, and every object still at
-    // `depth` is released (kept as a dead header when a pointer to it escaped).
     fn region_close(self: &mut Self, a0: usize, depth: u8, l0: u8) {
         if !self.failed {
             for i in 0..self.rets.len() {
@@ -1825,10 +1598,6 @@ extend Interp {
         self.alog.truncate(w);
     }
 
-    // Start an evaluation inside another (a referenced constant, or a fold a lowering asks for) with
-    // its own step, call depth, instance nesting and memory budgets and its own call memo, so its
-    // success and its cost do not depend on which evaluation runs it first. The native stack stays
-    // bounded through `defer_deep`.
     fn iso_enter(self: &mut Self) Iso {
         let s = Iso {
             steps: self.steps,
@@ -1850,10 +1619,6 @@ extend Interp {
         return s;
     }
 
-    // Resume the evaluation `s` saved. `keep`: the isolated evaluation's objects stay (a value
-    // points into them), outside the budget; otherwise they are released. A trap a fold set is
-    // dropped: the resumed evaluation reports its own. A trap a constant set fails the resumed
-    // evaluation too: it keeps its own step count, and its call stack continues the resumed one.
     fn iso_leave(self: &mut Self, mut s: Iso, keep: bool, fold: bool) {
         if fold {
             if s.untrapped {
@@ -1890,9 +1655,6 @@ extend Interp {
         let _ = replace(&mut self.call_memo, replace(&mut s.memo, CallMemo::new()));
     }
 
-    // Release every object allocated since `alog[a0]` and restore the budget's charge `live0`: the
-    // undo of an evaluation whose objects nothing outside it reaches. A per-evaluation table that
-    // names a released object drops the entry.
     fn rollback(self: &mut Self, a0: usize, live0: u64) {
         for k in a0..self.alog.len() {
             let _ = self.obj_release(self.alog[k], false);
@@ -1927,7 +1689,6 @@ extend Interp {
 
     fn obj_resize(self: &mut Self, id: u32, len: u64) bool {
         let cur = self.obj_ref(id).slots.len() as u64;
-        // storage kept outside the budget joins it before it changes size
         let adopt = pick(self.obj_ref(id).unchg != 0, cur + OBJ_SLOTS, 0u64);
         let mut grow: u64 = 0;
         if len > cur {
@@ -1964,9 +1725,6 @@ extend Interp {
         return true;
     }
 
-    // Deep copy: aggregates get fresh objects (pointer members stay shared); scalars copy by value.
-    // Store a clone of `v` into slots [from, from + n) of object `id`; false when a clone of a
-    // value fails.
     fn obj_fill(self: &mut Self, id: u32, from: u64, n: u64, v: IVal, depth: i32) bool {
         let mut ok = true;
         for i in 0..n {
@@ -2007,9 +1765,6 @@ extend Interp {
         return out;
     }
 
-    // A copy of value `v` in the cross-evaluation store `item_frozen`, where an IV_OBJ is an index;
-    // IV_NONE when `v` holds a pointer into an object (it dies with this evaluation). A failure
-    // leaves the copied members behind for the caller to truncate.
     fn obj_freeze(self: &mut Self, v: IVal, depth: i32) IVal {
         if v.kind == IV_PTR && pv_obj(v) != 0 || v.kind == IV_OBJ && depth > CLONE_MAX_DEPTH {
             return none();
@@ -2040,7 +1795,6 @@ extend Interp {
         return out;
     }
 
-    // A fresh live copy of frozen value `v` (`obj_freeze`).
     fn obj_thaw(self: &mut Self, v: IVal) IVal {
         if v.kind != IV_OBJ {
             return v;
@@ -2065,7 +1819,6 @@ extend Interp {
         return out;
     }
 
-    // Validate pointer `pv` against null and dead traps and return its live object id (or 0).
     const fn deref_id(self: &mut Self, pv: IVal) u32 {
         if pv.kind != IV_PTR {
             return 0;
@@ -2090,8 +1843,6 @@ extend Interp {
         return id;
     }
 
-    // Write `v` through abstract pointer `pv` with `loadp`'s trap ladder; an aggregate the pointer
-    // addresses takes `v`'s contents in place, as `*r = v` does (`write_place`).
     fn store_through(self: &mut Self, pv: IVal, v: IVal) bool {
         let id = self.deref_id(pv);
         if id == 0 {
@@ -2124,7 +1875,6 @@ extend Interp {
         return true;
     }
 
-    // Read through an abstract pointer with the null/dead/bounds trap ladder.
     const fn loadp(self: &mut Self, pv: IVal, out: &mut IVal) bool {
         let id = self.deref_id(pv);
         if id == 0 {
@@ -2148,8 +1898,6 @@ extend Interp {
         return out.kind != IV_NONE;
     }
 
-    // The user-free screen: a value of a type with a user-written `free` method never folds (its
-    // destructor is runtime behavior the evaluator cannot honor).
     fn user_free(self: &mut Self, dm: ModuleId, dn: NodeId) bool {
         if !self.ufree_built {
             self.build_ufree();
@@ -2157,7 +1905,6 @@ extend Interp {
         return self.ufree.contains(&(dm as u64 << 32 | dn as u64));
     }
 
-    // One scan of the user modules' extends: the target of every extend with a `free` method.
     fn build_ufree(self: &mut Self) {
         self.ufree_built = true;
         let nm = self.p().modules.len();
@@ -2189,9 +1936,6 @@ extend Interp {
         }
     }
 
-    // `(m, t)` with every parameter substituted through the ACTIVE frame, as a concrete type interned
-    // into pool `dm`; an associated type (`T::Output`) grounds through its conformance
-    // (`Package::assoc_norm`). False when a parameter stays unbound or a symbolic length remains.
     fn ground_i(self: &Self, m: ModuleId, t: TypeId, dm: ModuleId, out: &mut TypeId, depth: u32) bool {
         if depth > 16 || t == TYPE_NONE {
             return false;
@@ -2212,8 +1956,6 @@ extend Interp {
             return self.ground_i(rm, rt, dm, out, depth + 1);
         }
         if y.kind == TypeKind::TYPE_CONST_EXPR {
-            // A const-generic expression argument (`UInt<{1 + E + F}>`): its form over the frame's
-            // bindings, folded to the value.
             let l = *a.const_lin_at(y.as_data.inst);
             let mut sum = l.k;
             let mut v = i128::zero();
@@ -2243,7 +1985,6 @@ extend Interp {
             return true;
         }
         if y.kind == TypeKind::TYPE_ARRAY {
-            // `[T; N]`: the element and the length type both through the frame.
             let mut e = TYPE_NONE;
             let mut lt = TYPE_NONE;
             if !self.ground_i(m, y.as_data.arr.elem, dm, &mut e, depth + 1) || !self.ground_i(
@@ -2295,9 +2036,6 @@ extend Interp {
         return false;
     }
 
-    // Resolve `(m, t)` through the ACTIVE frame's substitution window while it names a generic
-    // parameter (one hop per binding, 8 hops max); an associated type resolves to its conformance's
-    // type (`ground_i`).
     fn rty(self: &Self, m0: ModuleId, t0: TypeId, om: &mut ModuleId, ot: &mut TypeId) bool {
         let mut m = m0;
         let mut t = t0;
@@ -2305,8 +2043,6 @@ extend Interp {
             if t == TYPE_NONE {
                 return false;
             }
-            // builtin ids are positional (b + 1) by the seeding contract, so they resolve even
-            // in a module whose pool was never seeded (an unchecked module's const initializer)
             if t >= 1 && t <= BuiltinType::BT_COUNT as u32 {
                 *om = m;
                 *ot = t;
@@ -2314,7 +2050,7 @@ extend Interp {
             }
             let a = self.p().module_ast_const(m);
             if !a.type_valid(t) {
-                return false; // a foreign-pool id: unanswerable in this pool
+                return false;
             }
             let y = *a.type_at(t);
             if y.kind == TypeKind::TYPE_ASSOC {
@@ -2345,8 +2081,6 @@ extend Interp {
         return false;
     }
 
-    // `rty` for a binding of a callee's frame: a type naming the caller's own parameters (`W<T, 2>`
-    // in a generic body) grounds through the caller's frame, which is still the active one.
     fn rty_ground(self: &Self, m0: ModuleId, t0: TypeId, om: &mut ModuleId, ot: &mut TypeId) bool {
         if !self.rty(m0, t0, om, ot) {
             return false;
@@ -2362,8 +2096,6 @@ extend Interp {
         return true;
     }
 
-    // `rty` for an object's instance argument: a const-expression argument (`{N + M}`) becomes its
-    // value under the frame, so the object keeps a concrete instance past the frame.
     fn rty_arg(self: &Self, m0: ModuleId, t0: TypeId, om: &mut ModuleId, ot: &mut TypeId) bool {
         if !self.rty(m0, t0, om, ot) {
             return false;
@@ -2381,9 +2113,6 @@ extend Interp {
         return true;
     }
 
-    // Under the active frame's bindings, the first const-generic step of function `fnode` (module
-    // `fm`) or of its extend (`Ast::steps_of`) that fails: 0 none, 1 a value outside its type,
-    // 2 a division whose truncation the form's floor does not equal.
     fn steps_fail(self: &mut Self, fm: ModuleId, fnode: NodeId) u32 {
         let r = self.steps_fail_of(fm, fnode);
         let mut ext = NODE_NONE;
@@ -2427,8 +2156,6 @@ extend Interp {
         return r;
     }
 
-    // The exact value of const parameter `pd`: its argument among the `nargs` instance args of
-    // aggregate `dn` (module `dm`, NODE_NONE for none), else its binding in the active frame.
     fn cparam_val(
         self: &Self,
         pd: DefId,
@@ -2471,8 +2198,6 @@ extend Interp {
         return true;
     }
 
-    // The element count of array type `y` (pool `m`): its length, or a symbolic length folded
-    // through `cparam_val`'s bindings; -1 when a parameter stays unbound.
     fn arr_count(
         self: &Self,
         m: ModuleId,
@@ -2490,7 +2215,6 @@ extend Interp {
         let ly = *a.type_at(y.as_data.arr.len);
         let mut v = i128::zero();
         if ly.kind == TypeKind::TYPE_CONST {
-            // A vector's or mask's known lane count.
             return len_count(ly.cval());
         }
         if ly.kind == TypeKind::TYPE_GENERIC {
@@ -2510,17 +2234,15 @@ extend Interp {
                 l.c[i as usize],
                 v,
             ) {
-                return -1; // no array has a length past i128
+                return -1;
             }
         }
-        // A value outside the form's types is no length: the instantiation is an error.
         if !l.finish(sum, lay::target_for(self.p().arch).ptr == 4, &mut v) {
             return -1;
         }
         return len_count(v);
     }
 
-    // The builtin behind `(m, t)` (refusal encoded as bool).
     const fn bt_of(self: &Self, m: ModuleId, t: TypeId, out: &mut BuiltinType) bool {
         let mut rm: ModuleId = 0;
         let mut rt = TYPE_NONE;
@@ -2540,8 +2262,6 @@ extend Interp {
         return true;
     }
 
-    /// Whether `t` mentions a '@no_const' declaration anywhere (through pointers, references,
-    /// slices, arrays and instance arguments); such a value can never exist at compile time.
     fn ty_no_const(self: &Self, m: ModuleId, t: TypeId, depth: u32) bool {
         if t == TYPE_NONE || depth > 16 {
             return false;
@@ -2572,8 +2292,6 @@ extend Interp {
         return self.p().module_ast_const(m).attr_of(owner, kind) != null;
     }
 
-    // Add one binding to `list` (dedup checks the SAME substitution; mixed param modules refuse,
-    // matching the established evaluator's single-pmod frame).
     fn subst_add(self: &mut Self, list: &mut Vector<ISub>, pmod: ModuleId, pnode: NodeId, am: ModuleId, at: TypeId) bool {
         for i in 0..list.len() {
             let sb = *list.at(i);
@@ -2588,10 +2306,6 @@ extend Interp {
         return true;
     }
 
-    // Bind the parameters `gens` (module `gm`) that pattern type `pt` (module `pm`) names so that it
-    // equals type `at` (module `am`), into `list`: a parameter takes the type (or must equal its
-    // binding); an instance, vector, mask, array, slice, reference or pointer matches part by part;
-    // any other type must be the same. False when they cannot match.
     fn iunify(
         self: &mut Self,
         pm: ModuleId,
@@ -2659,8 +2373,6 @@ extend Interp {
                 return self.iunify(pm, py.as_data.arr.len, rm, ay.as_data.arr.len, gm, gens, list, depth + 1);
             }
             if py.arr_sym() && !ay.arr_sym() {
-                // A concrete array holds its length as a count: lift it to a constant type so
-                // `iunify` binds a local length parameter or checks a concrete/symbolic length.
                 let ly = *pa.type_at(py.as_data.arr.len);
                 let bt = if ly.kind == TypeKind::TYPE_GENERIC && ly.module == gm {
                     self.p().const_param_bt(gm, ly.as_data.decl)
@@ -2684,9 +2396,6 @@ extend Interp {
         return false;
     }
 
-    // Unify conformance `iid` (module `xm`, extend `ed`, `list` already bound for the target)
-    // against resolved bound interface arguments `wm[0..dn]`/`wt[0..dn]`, verify bounds in pool
-    // `bmod`, and append the bindings to `obinds`.
     fn match_conf_args(
         self: &mut Self,
         xm: ModuleId,
@@ -2719,7 +2428,6 @@ extend Interp {
         return true;
     }
 
-    // Resolve the arguments of bound interface `iface` (a `dyn I<..>` in pool `bmod`) into `wm`/`wt`.
     fn resolve_iface_args(self: &mut Self, bmod: ModuleId, iface: TypeId, wm: []mut ModuleId, wt: []mut TypeId) (
         bool,
         DefId,
@@ -2735,10 +2443,6 @@ extend Interp {
         return (true, DefId { module: di.module, node: di.decl }, di.n);
     }
 
-    // The generic conformance (`ext_blanket`) to the interface of member `fm`/`container` whose
-    // target parameter takes receiver `(sm, st)` and whose arguments match bound interface `iface`
-    // (a `dyn I<..>` type of `b`'s module; TYPE_NONE: any), its parameters bound into `obinds`; node
-    // NODE_NONE when none does. Bounds are the checker's: a well-typed call has exactly one.
     fn keyed_conf(
         self: &mut Self,
         b: &ir::CoreBody,
@@ -2796,9 +2500,6 @@ extend Interp {
         return none;
     }
 
-    // Whether the bounds of extend `ext`'s (module `em`) parameters hold for their bindings `list`
-    // (`Package::ext_bounds_concrete`, grounded into pool `dm`): of conformances whose interface
-    // arguments fit, the call takes the one whose bounds hold, as the checker does.
     fn isub_bounds_hold(self: &Self, em: ModuleId, ext: NodeId, list: &Vector<ISub>, dm: ModuleId) bool {
         let xa = self.p().module_ast_const(em);
         let gens = xa.ext(ext).extend_def.generics;
@@ -2822,7 +2523,6 @@ extend Interp {
         return self.p().ext_bounds_concrete(em, ext, &lp, &la, gens.len, dm, 0);
     }
 
-    // The receiver decl behind Self's static type at a call site (refs/pointers peeled).
     fn recv_of(
         self: &Self,
         m0: ModuleId,
@@ -2862,15 +2562,11 @@ extend Interp {
             *dn = it.decl;
             *n = it.n;
             for i in 0..it.n {
-                // each argument resolves through the ACTIVE window: a generic frame's receiver
-                // spells its instance with the frame's own parameters
                 let mut gm: ModuleId = 0;
                 let mut gt = TYPE_NONE;
                 if !self.rty(m, it.args[i as usize], &mut gm, &mut gt) {
                     return false;
                 }
-                // An argument built from the frame's parameters (`UInt<{1 + E + F}>`) grounds through
-                // them; one that does not ground stays symbolic.
                 let mut g = TYPE_NONE;
                 if !self.p().module_ast_const(gm).type_concrete(gt) && self.ground_i(gm, gt, gm, &mut g, 0) {
                     gt = g;
@@ -2883,8 +2579,6 @@ extend Interp {
         return false;
     }
 
-    // Match the extend head's target-type arguments against the receiver instance, binding the
-    // extend's generic parameters; every parameter must end up bound.
     fn bind_extend(
         self: &mut Self,
         list: &mut Vector<ISub>,
@@ -2899,7 +2593,6 @@ extend Interp {
         let target = xa.ext(extnode).extend_def.target_type;
         let pat = self.tof(xm, xa, target);
         if gens.len == 0 {
-            // An extend of one instance (`extend M<3>`) applies to that instance only.
             let mut pi = TyInstance {};
             if rn == 0 || pat == TYPE_NONE || !xa.targs_of(pat, &mut pi) {
                 return true;
@@ -2917,8 +2610,6 @@ extend Interp {
         if pat != TYPE_NONE && !ext_is_identity(xa, pat, xa, xm, extnode) {
             return self.bind_extend_solved(list, xm, extnode, pat, rn, ram, rat);
         }
-        // The target's lifetime arguments (`OccupiedEntry<'a, K, V>`) are erased: the receiver's
-        // arguments match the others in order.
         if xa.at_const(target).kind != NodeKind::NODE_TYPE_PATH {
             return false;
         }
@@ -2962,9 +2653,6 @@ extend Interp {
         return ext_all_bound(list, xa, xm, extnode, pat);
     }
 
-    // `bind_extend` for an extend whose target `pat` is not its parameters in order: each argument the
-    // target constrains binds by its kind (`xarg_of`), a form's parameter to the constant that inverts
-    // it against the receiver's argument (interned in that argument's pool).
     fn bind_extend_solved(
         self: &mut Self,
         list: &mut Vector<ISub>,
@@ -3025,8 +2713,6 @@ extend Interp {
         return ext_all_bound(list, xa, xm, extnode, pat);
     }
 
-    // The zero value of `(m, t)`: builtins, pointers/references/functions (null), arrays and
-    // plain structs/instances field-by-field through the instance substitution.
     fn zero_of(self: &mut Self, m: ModuleId, t: TypeId, depth: i32) IVal {
         if depth > CLONE_MAX_DEPTH || t == TYPE_NONE {
             return none();
@@ -3053,8 +2739,6 @@ extend Interp {
             return iv_int(m, t, 0);
         }
         if y.kind == TypeKind::TYPE_OPAQUE {
-            // A C object (the checker admits only one with a layout): no member to read, zero bytes
-            // to store (`SK_ZERO`).
             return IVal { kind: IV_UNIT, tm: m, ty: t, i: 0, f: 0.0 };
         }
         if y.kind == TypeKind::TYPE_ARRAY || y.kind == TypeKind::TYPE_SIMD {
@@ -3087,10 +2771,8 @@ extend Interp {
             }
             let da = self.p().module_ast_const(dm);
             if da.at_const(dn).kind != NodeKind::NODE_STRUCT || has_inst && self.is_prelude_decl(dm, dn, "Box") {
-                // A Box has no zero value: constant evaluation stops, and the run-time instance panics.
                 return none();
             }
-            // A union's zero is its first member's, as C's static initialization.
             let is_union = da.ext_agg(dn).is_union;
             if self.user_free(dm, dn) {
                 return none();
@@ -3110,7 +2792,6 @@ extend Interp {
                     self.obj_mut(id).at[gi as usize] = gt2;
                 }
             }
-            // The fields take the arguments as the frame binds them: a generic body zeroes `W<T>`.
             let mut zam: [ModuleId; OBJ_ARGS] = [[0] = 0];
             let mut zat: [TypeId; OBJ_ARGS] = [[0] = TYPE_NONE];
             let mut zn: u8 = 0;
@@ -3139,11 +2820,8 @@ extend Interp {
         return none();
     }
 
-    // ---- frames -----------------------------------------------------------------------------------
-
-    /// Execute one body with `args` bound to its argument locals; the first return slot's value
-    /// comes back (IV_UNIT for none) and every return slot lands in `self.rets` for multi-return
-    /// call sites (read it before the next frame runs).
+    /// Execute `b` with `args` bound to parameter locals; returns slot 0 (`IV_UNIT` if void) and leaves
+    /// all return slots in `self.rets` until the next frame executes.
     pub(package) fn run(self: &mut Self, b: &ir::CoreBody, args: &Vector<IVal>) IVal {
         if self.bc_can_run(b) && bc_has_back_edge(b) {
             let mut prog = self.bc_compile(b, false);
@@ -3162,8 +2840,6 @@ extend Interp {
         for i in 0..args.len() {
             let li = b.returns as usize + i;
             if li < b.locals_len() {
-                // a reference-typed parameter binds the caller's value WITHOUT a copy: an
-                // aggregate handle is the reference, so cloning would sever the aliasing
                 let lty = b.local(li as u32).ty;
                 let a0 = *args.at(i);
                 let mut av = if a0.kind != IV_OBJ && a0.kind != IV_STR && a0.kind != IV_PTR {
@@ -3179,7 +2855,6 @@ extend Interp {
                 self.obj_mut(env).slots.set(li, av);
             }
         }
-        // Contract checks run under `-fcontract-checks` and in a proof's runs (`pa_on`) only.
         let all = !self.pa_on && !unsafe (&*self.pkg).contract_checks_run(b.module);
         let mut blk = b.entry;
         if b.contracts.len() != 0 {
@@ -3215,7 +2890,6 @@ extend Interp {
                     }
                     self.write_place(b, env, s.place, v);
                 }
-                // storage markers and discriminant writes ride the assign/aggregate model
                 si += 1;
             }
             if self.failed {
@@ -3293,9 +2967,6 @@ extend Interp {
         return r;
     }
 
-    // The lowered body of `(m, fnode)` under `binds` (a generic instance lowers env-aware, so
-    // reflection binders and sizeof folds expand for real), cached for the interpreter's lifetime;
-    // -1 = does not lower.
     fn body_of(self: &mut Self, m: ModuleId, fnode: NodeId, binds: &Vector<ISub>, closure: bool) i64 {
         self.note_read(m, fnode);
         let mut bkey = plain_key(m, fnode);
@@ -3308,8 +2979,6 @@ extend Interp {
         }
         let hit = self.body_find(bkey, m, fnode, binds);
         if hit >= 0 {
-            // The checked item needs the body's item whichever item lowered the body first: the
-            // edge does not depend on the order the checks ran in.
             if !closure {
                 self.note_body_edge(m, fnode);
             }
@@ -3322,8 +2991,6 @@ extend Interp {
         }
         self.st_lookups += 1;
         if binds.len() == 0 && self.keep_view != null {
-            // A checked, borrow-checked body the backend will emit as is: execute it in place.
-            // Closures are kept under their own node, lowered exactly as lower_closure_body would.
             let ki = (unsafe &*self.keep_view).view(m, fnode);
             if ki >= 0 {
                 self.st_kept_hits += 1;
@@ -3344,11 +3011,6 @@ extend Interp {
             }
         }
         {
-            // an UNCHECKED body must not run: lowering would degrade its widths to i64 and
-            // compute wrong values (the AST evaluator's per-node gate refused these silently).
-            // The checker records each COMPLETED top-level item; a function's item is itself or
-            // its enclosing extend/interface. Closures live inside some checked body's item; the
-            // engine only ever reaches one through a value its checked context built.
             if !closure {
                 if !self.visible_node(m, fnode) {
                     self.note_missing(m);
@@ -3369,7 +3031,6 @@ extend Interp {
             }
         }
         if self.p().icost_on && self.cur_item != loader::ITEM_NONE {
-            // Item-schedule measurement: a dynamic evaluation edge from the checking item.
             let ci = self.p().idx().items.at(self.cur_item as usize);
             let ce = unsafe &mut *self.p().ctfe_edges.get();
             ce.push(ci.module as u64 << 32 | ci.node as u64);
@@ -3386,7 +3047,6 @@ extend Interp {
             lw.lower_fn(fnode)
         };
         if lw.user_err != NODE_NONE {
-            // The instance's index list is the program's error: the evaluation traps with it.
             self.it_trap(IT_TRAP_PANIC, lw.user_msg);
             return -1;
         }
@@ -3395,7 +3055,7 @@ extend Interp {
             return -1;
         }
         if self.deferred {
-            return -1; // a fold it ran was dropped (`defer_retry`): lower it again
+            return -1;
         }
         self.st_fresh += 1;
         if binds.len() != 0 {
@@ -3407,9 +3067,6 @@ extend Interp {
         return self.body_add(bkey, m, fnode, binds, self.bodies.len() as u64 - 1);
     }
 
-    /// The slot that caches the body of `(m, fnode)` under `binds`, whose key hashes to `h`
-    /// (`body_of`); -1 when none does. The hash only selects a slot: a hit compares the whole key,
-    /// so a hash two keys share is a miss, never another key's body.
     pub(package) fn body_find(self: &Self, h: u64, m: ModuleId, fnode: NodeId, binds: &Vector<ISub>) i64 {
         let mut si: usize = 0;
         switch self.body_ix.get(&h) {
@@ -3434,8 +3091,6 @@ extend Interp {
         return si as i64;
     }
 
-    /// Record a new slot for the body of `(m, fnode)` under `binds`, hashing to `h`, whose lowering
-    /// is `at` (`body_slot`); a slot whose key shares `h` leaves the index. The new slot's index.
     pub(package) fn body_add(self: &mut Self, h: u64, m: ModuleId, fnode: NodeId, binds: &Vector<ISub>, at: u64) i64 {
         self.body_slot.push(at);
         self.body_keys.push(h);
@@ -3450,18 +3105,10 @@ extend Interp {
         return self.body_keys.len() as i64 - 1;
     }
 
-    // The dynamic item edge from the item the checker is on to the item of the body this engine
-    // needs (`NeedsItem`): one record per pair, in the package's bounded set. Only the master
-    // engine records (task engines share the package without a lock), and only while a check
-    // names its item.
     fn note_dyn_edge(self: &mut Self, m: ModuleId, item9: NodeId) {
         self.note_item_edge(self.p().item_of(m, item9));
     }
 
-    // `note_dyn_edge` to the item of function `fnode` of module `m`: itself or its extend or interface.
-    // Function `(m, fnode)`'s body runs: into `reads` when it lives in the body arena or past the
-    // declarations (another module reads it through a call alone, `driver::tuc::Shapes`); a closure there
-    // counts as its whole module (NODE_NONE).
     fn note_read(self: &mut Self, m: ModuleId, fnode: NodeId) {
         if self.reads == null && self.rd_cap == 0 {
             return;
@@ -3496,9 +3143,6 @@ extend Interp {
         }
     }
 
-    // Function `key` (`note_read`) into the capture of the values computing and into `reads` under the
-    // site the value counts for (`read_site`), once per site; not while a constant item's value
-    // computes: that value counts (`val_note`).
     fn note_key(self: &mut Self, key: u64) {
         let site = self.read_site();
         if (site & RD_VAL) != 0 {
@@ -3526,9 +3170,6 @@ extend Interp {
         }
     }
 
-    // The module whose code or declarations the value being computed reaches: the innermost memoized
-    // value's (a constant's, a folded expression's), else the running evaluation's (`eval_reset`), else
-    // the item under check's; with RD_VAL when that value is a constant item's.
     const fn read_site(self: &Self) u32 {
         if self.rd_sites.len() != 0 {
             return self.rd_sites[self.rd_sites.len() - 1];
@@ -3542,8 +3183,6 @@ extend Interp {
         return loader::CE_SITE_NONE;
     }
 
-    // The function whose body holds the node the innermost memoized value computing is of (`read_site`),
-    // u64::MAX when none or not known.
     const fn read_owner(self: &Self) u64 {
         if self.rd_owner.len() != 0 {
             return self.rd_owner[self.rd_owner.len() - 1];
@@ -3551,9 +3190,6 @@ extend Interp {
         return u64::MAX;
     }
 
-    // The functions memo `key`'s value read when it computed (`rdeps`), read again: a hit of the memo.
-    // They count for the memo's module, the value's own site, whoever reads it (`read_site`). A constant
-    // item's memo has none: its value counts (`val_note`).
     fn note_deps(self: &mut Self, key: u64) {
         if self.reads == null && self.rd_cap == 0 {
             return;
@@ -3573,8 +3209,6 @@ extend Interp {
         let _ = self.rd_owner.pop();
     }
 
-    // Memoized value `key` (`module << 32 | node`) starts computing: the capture's mark (`rd_leave`); its
-    // module is the site of its reads, `val` when the value is a constant item's.
     fn rd_enter(self: &mut Self, key: u64, val: bool) usize {
         self.rd_cap += 1;
         self.rd_sites.push(self.site_of(key, val));
@@ -3583,9 +3217,6 @@ extend Interp {
         return self.rd_log.len();
     }
 
-    // Memo `key`'s value computed from mark `mk` (`rd_enter`): its functions into `rdeps`. A constant item's
-    // keeps none, and what its run captured leaves the enclosing captures too: a hit of it reads nothing
-    // again (`note_deps`), so an enclosing value reads the same whichever computed the constant first.
     fn rd_leave(self: &mut Self, key: u64, mk: usize) {
         if (self.rd_sites[self.rd_sites.len() - 1] & RD_VAL) != 0 {
             self.rd_log.truncate(mk);
@@ -3594,7 +3225,6 @@ extend Interp {
             for i in mk..self.rd_log.len() {
                 ds.push(self.rd_log[i]);
             }
-            // A key that computes again (a node's lists under other bindings) keeps the union.
             if let Some(old) = self.rdeps.get(&key) {
                 ds.extend_copy(old);
             }
@@ -3613,9 +3243,6 @@ extend Interp {
         }
     }
 
-    // The read site of an evaluation of node `key` (`module << 32 | node`): its module, with RD_VAL when it
-    // computes a constant item's value (`val`) and RD_BODY when the node lies in a function body (the body
-    // arena, or past the declarations: a pinned body).
     fn site_of(self: &Self, key: u64, val: bool) u32 {
         let m = (key >> 32) as usize;
         let n = key as NodeId;
@@ -3627,9 +3254,6 @@ extend Interp {
         return m as u32 | pick(val, RD_VAL, 0) | pick(body, RD_BODY, 0);
     }
 
-    // The function (`module << 32 | node`) whose body holds node `key` (`module << 32 | node`), u64::MAX when
-    // the node lies in no function's body or the item holding it is no function (an interface owns its
-    // members' default bodies): its evaluations count for the function's code alone (`note_key`).
     fn owner_fn(self: &Self, key: u64) u64 {
         let m = (key >> 32) as ModuleId;
         if (self.site_of(key, false) & RD_BODY) == 0 {
@@ -3646,9 +3270,6 @@ extend Interp {
         return m as u64 << 32 | item.node as u64;
     }
 
-    // The constant item (`module << 32 | node`) whose initializer is node `key` (`module << 32 | node`),
-    // else u64::MAX: the module's constant items, which a `static mut` is not, indexed on first use. Its
-    // value is the initializer's whole value: an evaluation of `key` counts by it (`val_note`).
     fn init_of(self: &mut Self, key: u64) u64 {
         let m = (key >> 32) as u32;
         if !self.cinit_mods.contains(&m) {
@@ -3676,9 +3297,6 @@ extend Interp {
         };
     }
 
-    // Constant item value `key` (`module << 32 | node`, u64::MAX for none) computed (`ok`): `v` into `vals`
-    // with its hash (`val_hash`). A failure records nothing: one that holds fails the build, and one the
-    // schedule caused (a body not checked yet, a dropped attempt) is tried again.
     fn val_note(self: &mut Self, key: u64, v: IVal, ok: bool) {
         if self.vals == null || !ok || self.deferred || key == u64::MAX {
             return;
@@ -3688,9 +3306,6 @@ extend Interp {
         unsafe (*self.vals).push(h);
     }
 
-    // The hash of value `v` and of every object it holds or points to, each numbered in the order a walk
-    // from `v` first meets it: kinds, payloads, string text, function identities, object shapes, and
-    // types by structure (`gitems::type_hash`), so that equal values hash equal whatever their ids.
     fn val_hash(self: &Self, v: IVal) u64 {
         let mut ord = Map::<u32, u32>::new();
         let mut objs = Vector::<u32>::new();
@@ -3724,7 +3339,6 @@ extend Interp {
         return h;
     }
 
-    // `val_hash`'s step for value `v`: an object it holds or points to by its walk number.
     fn val_mix(self: &Self, h: u64, v: IVal, ord: &mut Map<u32, u32>, objs: &mut Vector<u32>) u64 {
         let mut x = gitems::type_hash(self.p(), v.tm, v.ty, vmix(h, v.kind));
         if v.kind == IV_FLOAT {
@@ -3740,8 +3354,6 @@ extend Interp {
             return vmix(vmix(x, v.f.to_bits()), fnv(src.slice(s, e)));
         }
         if v.kind == IV_FN {
-            // A function of the body arena or past the declarations by its text too (`node_text`),
-            // and by canonical module path rather than `ModuleId` so load order does not perturb `ce_vals`.
             let fm = (v.i >> 32) as ModuleId;
             let fn_node = v.i as NodeId;
             return vmix(vmix(x, self.mod_decl_key(fm, fn_node)), self.node_text(fm, fn_node));
@@ -3772,7 +3384,6 @@ extend Interp {
         return x;
     }
 
-    // Load-order-independent identity of `(m, n)` (canonical module path hash + node id), or 0 when shapeless.
     const fn mod_decl_key(self: &Self, m: ModuleId, n: NodeId) u64 {
         if n == 0 || n == NODE_NONE {
             return 0;
@@ -3785,8 +3396,6 @@ extend Interp {
         return vmix(mh, n);
     }
 
-    // The hash of the text of node `n` of module `m` when it lives in the body arena or past the
-    // declarations, whose numbering a body edit changes; else 0.
     const fn node_text(self: &Self, m: ModuleId, n: NodeId) u64 {
         if m as usize >= self.p().modules.len() || !self.p().modules.at(m as usize).has_ast {
             return 0;
@@ -3823,7 +3432,6 @@ extend Interp {
         self.note_dyn_edge(m, item9);
     }
 
-    // `note_dyn_edge` to item `callee`.
     fn note_item_edge(self: &mut Self, callee: loader::ItemId) {
         if !self.dyn_rec || self.cur_item == loader::ITEM_NONE {
             return;
@@ -3835,18 +3443,14 @@ extend Interp {
         unsafe (*self.p().sched.dyn_edges.get()).insert(caller as u64 << 32 | callee as u64);
     }
 
-    /// Name the reader of the evaluations that follow (under the engine lock): the item under
-    /// check and its dependency components. ITEM_NONE sees everything.
+    /// Set the active dependency reader under the engine lock (`ITEM_NONE` sees all checked items).
     pub(package) const fn set_reader(self: &mut Self, item: loader::ItemId, r: *mut gitems::Reach) {
         self.cur_item = item;
-        // Another item: another site (`read_site`).
         self.reads_last = u64::MAX;
         self.reach = r;
         self.lsvc.ev = self;
     }
 
-    // Record why lowering `lw` failed: an error type, or a node whose item the reader does not see
-    // checked (`Lowerer::checked_here`): the module and the dynamic edge to that item, as a refused body.
     fn lower_refused(self: &mut Self, lw: &irl::Lowerer) {
         self.err_refused = self.err_refused || lw.failed_on_error_type();
         if lw.need_n != NODE_NONE {
@@ -3858,15 +3462,12 @@ extend Interp {
         }
     }
 
-    // A lowering for this engine: what it reads of other items follows the reader (`read_for`).
     fn lowerer(self: &Self, m: ModuleId, owner: NodeId) irl::Lowerer {
         let mut lw = irl::Lowerer::new(self.pkg, m, owner);
         lw.read_for(self);
         return lw;
     }
 
-    /// Is the checked state of node `n` of module `m` visible to the reader (`gitems::visible`
-    /// over the node's owning item)? A node past every item range (an appended desugar) is.
     pub(package) fn visible_node(self: &Self, m: ModuleId, n: NodeId) bool {
         if self.cur_item == loader::ITEM_NONE {
             return true;
@@ -3878,12 +3479,9 @@ extend Interp {
         return gitems::visible(self.p(), self.cur_item, t, unsafe &mut *self.reach);
     }
 
-    // Whether the reader may read extend `ext` of module `m` as checked (then under the module's write
-    // lock); else a refusal, as
-    // `body_of`'s: the evaluation fails, and no answer stands on the extend's unchecked header.
     fn ext_readable(self: &mut Self, m: ModuleId, ext: NodeId) bool {
         if self.visible_node(m, ext) {
-            let _ = self.p().module_ast_const(m); // the module's write lock in a parallel type check
+            let _ = self.p().module_ast_const(m);
             return true;
         }
         self.note_missing(m);
@@ -3891,7 +3489,6 @@ extend Interp {
         return self.fail();
     }
 
-    // Record that module `m`'s body syntax was refused.
     fn note_missing(self: &mut Self, m: ModuleId) {
         while self.body_missing.len() <= m as usize {
             self.body_missing.push(false);
@@ -3900,9 +3497,6 @@ extend Interp {
         self.body_miss_n += 1;
     }
 
-    // True when node `id` of module `m` can be lowered or scanned: a module-arena node always, a
-    // body-arena node while its arena is live with a type table covering it (a released arena,
-    // or one parsed back and not checked yet, refuses: the LSP round runs the demander again).
     fn body_avail(self: &mut Self, m: ModuleId, id: NodeId) bool {
         if !Ast::in_body(id) {
             return true;
@@ -3915,7 +3509,6 @@ extend Interp {
         return ok;
     }
 
-    // An owned compact copy of kept slot `ki` (see `copy_kept`): its index in `bodies`.
     fn own_kept(self: &mut Self, ki: u64) u64 {
         let kl: *const irl::KeptBody = (unsafe &*self.keep_view).kept.at(ki as usize);
         let mut kc = irl::KeptBody::copy(unsafe &(*kl).body, unsafe &(*kl).closures);
@@ -3924,7 +3517,6 @@ extend Interp {
         return self.bodies.len() as u64 - 1;
     }
 
-    // The body a body_of slot names.
     fn body_at(self: &Self, bidx: i64) *const ir::CoreBody {
         let sl = self.body_slot[bidx as usize];
         if (sl & BODY_KEPT) != 0 {
@@ -3937,8 +3529,8 @@ extend Interp {
         return &self.bodies.at(sl as usize).get().body;
     }
 
-    /// Open the read-only view of `keep` (see `keep_view`). The keep must not add, move, or take a
-    /// body until `keep_view_clear`; `Keep.viewers` enforces it.
+    /// Open a read-only view of `keep` for callee lookup; `keep` must not reallocate or move entries
+    /// until `keep_view_clear` (enforced by `Keep.viewers`).
     pub(package) fn keep_view_set(self: &mut Self, keep: *mut irl::Keep) {
         assert(self.keep_view == null);
         self.eng_enter();
@@ -3947,7 +3539,6 @@ extend Interp {
         self.eng_leave();
     }
 
-    /// Fold a finished per-task engine's lookup counters into this (master) engine.
     pub(package) fn st_absorb(self: &mut Self, other: &Interp) {
         self.eng_enter();
         self.st_lookups += other.st_lookups;
@@ -3955,8 +3546,6 @@ extend Interp {
         self.st_fresh += other.st_fresh;
         self.st_fresh_generic += other.st_fresh_generic;
         self.st_fresh_miss += other.st_fresh_miss;
-        // A fold that failed on a private engine is reported like one that failed here: which
-        // engine ran a job is scheduling, and diagnostics must not depend on it.
         for i in 0..other.fold_errs.len() {
             let r = other.fold_errs.at(i);
             let key = r.m as u64 << 32 | r.id as u64;
@@ -3970,10 +3559,7 @@ extend Interp {
         self.eng_leave();
     }
 
-    /// Close the view: every slot that pointed into the keep leaves the index, so a later lookup
-    /// lowers its own copy (the keep's bodies are about to move into the emitter). The driver's
-    /// constant pass after this point re-lowers, while the syntax is live, every body an emission
-    /// evaluation can reach.
+    /// Release the read-only `Keep` view before emission moves kept bodies out.
     pub(package) fn keep_view_clear(self: &mut Self) {
         if self.keep_view == null {
             return;
@@ -3981,7 +3567,6 @@ extend Interp {
         self.eng_enter();
         for i in 0..self.body_slot.len() {
             if (self.body_slot[i] & BODY_KEPT) != 0 {
-                // the index entry of its hash may name another key's slot: only its own leaves
                 let h = self.body_keys[i];
                 let own = switch self.body_ix.get(&h) {
                     Some(v) => *v == i as u64,
@@ -4005,17 +3590,12 @@ extend Interp {
         self.eng_leave();
     }
 
-    /// The extent of the callee cache now (see `release_pass`).
     pub(package) const fn body_mark(self: &Self) BodyMark {
         return BodyMark { slots: self.body_slot.len(), boxes: self.bodies.len() };
     }
 
-    /// Between two evaluations, free what the evaluations since `mark` left behind: the dead-object
-    /// storage the object store retains for reuse (`IT_RETAIN_SLOTS`), and every callee cached past
-    /// `mark` that a later miss finds again: a view of the keep, or a box lowered from module-arena
-    /// syntax. A box lowered from a body arena stays, since that arena may be released before the
-    /// next reader. Lowering is a function of the syntax and the frozen facts, so a later miss gets
-    /// the same body.
+    /// Evict callee-cache entries added past `mark` whose AST remains live (retaining entries lowered
+    /// from arenas that may be released).
     pub(package) fn release_pass(self: &mut Self, mark: BodyMark) {
         assert(self.nframes == 0 && self.in_run == 0 && self.ndepth == 0, "release_pass runs between evaluations");
         assert(mark.slots <= self.body_slot.len() && mark.boxes <= self.bodies.len(), "a mark of this cache");
@@ -4030,8 +3610,6 @@ extend Interp {
         self.bc_idx.clear();
         self.pa_bc_body = null;
         self.pa_bc_prog = None;
-        // Slots past the mark leave the index, then the kept ones move down (their boxes too),
-        // and the index takes each back where no older slot holds its hash.
         for i in mark.slots..self.body_slot.len() {
             let h = self.body_keys[i];
             let own = switch self.body_ix.get(&h) {
@@ -4079,8 +3657,6 @@ extend Interp {
         self.bodies.truncate(nb);
     }
 
-    // Every interpreted call takes its argument vector from a pool (one per live frame), so the
-    // hot path allocates only while the call depth grows.
     fn call(self: &mut Self, b: &ir::CoreBody, env: u32, t: &ir::Terminator) bool {
         let mut args = Vector::<IVal>::new();
         switch self.argpool.pop() {
@@ -4095,8 +3671,6 @@ extend Interp {
         return ok;
     }
 
-    // A failure at or below a `const fn`: it carries the const-fn guarantee, and once the package
-    // is fully typed a silent failure becomes the definite trap.
     fn constfn_fail(self: &mut Self) {
         if self.trap.len() == 0 && self.all_typed {
             let mut text = String::from_str("a 'const fn' hit an operation the compile-time evaluator does not support");
@@ -4109,8 +3683,6 @@ extend Interp {
         self.trap_in_constfn = true;
     }
 
-    // Record the innermost operation of a silent failure: the first frame to see the failure at this
-    // count (`ticks`) is the one that ran it; the frames it unwinds through see the same count.
     const fn note_unsup(self: &mut Self, m: ModuleId, sp: tok::Span, rv: u8, term: u8, callee: DefId) {
         if self.trap.len() != 0 || self.unsup_ticks == self.ticks && (self.unsup_rv != ir::IR_NONE as u8 || self.unsup_term != ir::IR_NONE as u8) {
             return;
@@ -4123,7 +3695,6 @@ extend Interp {
         self.unsup_span = sp;
     }
 
-    // The operation `note_unsup` recorded, and where: `the call of 'get' (map.spc:640)`.
     @cold
     fn unsup_text(self: &mut Self, out: &mut String) {
         let rv = self.unsup_rv;
@@ -4179,8 +3750,6 @@ extend Interp {
         out.format_into(" ({}:{})", f.slice(base, f.len()), line);
     }
 
-    // Bind extend `ext`'s generic parameters from receiver type `rty` of module `m`; false when
-    // `rty` is not a receiver or the binding fails.
     fn bind_extend_from(self: &mut Self, binds: &mut Vector<ISub>, m: ModuleId, rty: TypeId, fm: ModuleId, ext: NodeId) bool {
         let mut rdm: ModuleId = 0;
         let mut rdn = NODE_NONE;
@@ -4190,7 +3759,6 @@ extend Interp {
         if !self.recv_of(m, rty, &mut rdm, &mut rdn, &mut rn, &mut ram[0], &mut rat[0]) {
             return false;
         }
-        // Only an instance of the extended declaration binds its parameters.
         let xa = self.p().module_ast_const(fm);
         let pat = self.tof(fm, xa, xa.ext(ext).extend_def.target_type);
         let mut pi = TyInstance {};
@@ -4200,9 +3768,6 @@ extend Interp {
         return self.bind_extend(binds, fm, ext, rn, &ram[0], &rat[0]);
     }
 
-    // Bind the `n` generic parameters `ids` of module `fm` to the call's type arguments from
-    // `start` in `b.targ_pool`; false when one is not concrete or is '@no_const' (outside the
-    // const contract).
     fn bind_targs(
         self: &mut Self,
         binds: &mut Vector<ISub>,
@@ -4228,11 +3793,6 @@ extend Interp {
         return true;
     }
 
-    // The implicit borrow of a receiver passed by value to a reference parameter (`x.get()` for
-    // `get(self: &Self)`, which the emitter spells `&x`): a pointer to the place it was read from, as
-    // `&x` gives, or to a new cell for a temporary scalar. An aggregate's handle is no reference: a
-    // callee that stores it (`Entry { map: self }`) and copies the aggregate holding it would copy
-    // the referent.
     fn autoref_args(
         self: &mut Self,
         b: &ir::CoreBody,
@@ -4248,8 +3808,6 @@ extend Interp {
         for i in 0..n {
             let v = *args.at(i);
             if i == 0 && v.kind == IV_PTR {
-                // A by-value scalar receiver reached through a reference (`x.wrapping_sub(1)` with
-                // `x: &u32`): the call reads the referent, as the emitted C does.
                 let pn0 = fa.at_const(fa.list(ps)[0]);
                 let pt0 = if pn0.kind == NodeKind::NODE_PARAMETER && pn0.as_data.parameter.ty != NODE_NONE {
                     self.tof(fm, fa, pn0.as_data.parameter.ty)
@@ -4281,7 +3839,6 @@ extend Interp {
             }
             let op = b.operand(b.oper_arg(t.args_start as usize + i));
             if v.kind == IV_OBJ && op.kind != ir::OP_COPY && op.kind != ir::OP_MOVE {
-                // A constant aggregate: nothing else names it, so its handle is its referent.
                 continue;
             }
             let mut obj: u32 = 0;
@@ -4320,7 +3877,6 @@ extend Interp {
         let mut clos_tm: ModuleId = 0;
         let mut clos_ty = TYPE_NONE;
         if fnode == NODE_NONE {
-            // indirect call: a function value or a closure environment
             let fv = self.operand(b, env, t.a);
             if self.failed {
                 return false;
@@ -4363,12 +3919,10 @@ extend Interp {
                 }
             }
         }
-        let mut ext_bound = false; // a keyed conformance search bound the extend's parameters
+        let mut ext_bound = false;
         let mut is_extern = false;
         {
             if Ast::in_body(fnode) {
-                // Only a closure is callable from the body arena, whose syntax may be released
-                // by now (its kept body is looked up under its own node).
                 closure = true;
             } else {
                 let da = self.p().module_ast_const(fm);
@@ -4383,7 +3937,6 @@ extend Interp {
                         return self.fail();
                     }
                     if da.ext(fnode).function.needs_features() {
-                        // A function that needs CPU features computes with C intrinsics.
                         let nm = da.at_const(da.ext_name(fnode)).as_data.name.text;
                         self.it_trap_text(
                             IT_TRAP_UNSUPPORTED,
@@ -4394,7 +3947,6 @@ extend Interp {
                         );
                         return false;
                     }
-                    // An `@unsafe(const)` extern function runs its body, the compile-time model.
                     is_extern = da.ext(fnode).function.is_extern() && da.ext(fnode).function.body == NODE_NONE;
                 }
             }
@@ -4405,8 +3957,6 @@ extend Interp {
             }
         }
         if is_extern {
-            // On a target whose C library is std's (wasm), a libm call runs the function the program
-            // links, so the constant equals the call's run-time value bit for bit.
             let ld = self.libm_def(fm, fnode);
             if ld == NODE_NONE {
                 return self.intercept(b, env, t, fm, fnode, args);
@@ -4416,8 +3966,6 @@ extend Interp {
         }
         let probe = self.p().sugar_item(loader::SugarItem::SI_CANCEL_PROBE);
         if !closure && fnode == probe.node && fm == probe.module {
-            // No task exists at compile time: the cancellation probe reports none, as the combined
-            // safepoint does.
             if t.dests_len >= 1 {
                 let dp = b.dest_arg(t.dests_start as usize);
                 self.write_place(b, env, dp, iv_int(b.module, b.place(dp).ty, 0));
@@ -4425,13 +3973,9 @@ extend Interp {
             return !self.failed;
         }
         if !closure {
-            // An interface member: the receiver's own override wins; an inherited DEFAULT body
-            // runs with Self bound to the receiver type (mirroring the established evaluator).
             let mut container = NODE_NONE;
             let ck2 = self.container_of(fm, fnode, &mut container);
             if ck2 == 2 {
-                // The implementor: the type parameter an associated function is called through
-                // (`Terminator.recv`), else the receiver, else the `Self` result.
                 let mut st_t = t.recv;
                 if st_t == TYPE_NONE && t.args_len != 0 {
                     st_t = b.operand(b.oper_arg(t.args_start as usize)).ty;
@@ -4441,8 +3985,6 @@ extend Interp {
                 let mut sm2: ModuleId = 0;
                 let mut st2 = TYPE_NONE;
                 if st_t != TYPE_NONE && !self.rty(b.module, st_t, &mut sm2, &mut st2) {
-                    // `Float::pow(x, e)`: the interface names no implementor; a `Self` first
-                    // argument does, else the `Self` result, as the emitter reads them.
                     if t.args_len != 0 && self.p().self_typed_param0(DefId { module: fm, node: fnode }) {
                         st_t = b.operand(b.oper_arg(t.args_start as usize)).ty;
                     } else if t.dests_len >= 1 {
@@ -4452,7 +3994,6 @@ extend Interp {
                 if st_t == TYPE_NONE || !self.rty(b.module, st_t, &mut sm2, &mut st2) {
                     return self.fail();
                 }
-                // peel references/pointers to the receiver value type, re-resolving each hop
                 for _ in 0..3 {
                     let y2 = *self.p().module_ast_const(sm2).type_at(st2);
                     if y2.kind != TypeKind::TYPE_REFERENCE && y2.kind != TypeKind::TYPE_POINTER {
@@ -4481,17 +4022,12 @@ extend Interp {
                 let fa0 = self.p().module_ast_const(fm);
                 let mnm = fa0.at_const(fa0.ext_name(fnode)).as_data.name.text;
                 if rb != BuiltinType::BT_COUNT {
-                    // A builtin receiver's conformances target its core declaration.
                     rdm = self.p().core_module;
                     rdn = self.p().builtin_decl(rb);
                 }
-                // The conformance's parameters the receiver does not solve (a generic extend's, or
-                // ones only its interface arguments name), bound by the conformance search.
                 let mut kbinds = Vector::<ISub>::new();
                 let mut kext = DefId { module: 0, node: NODE_NONE };
                 let md = if t.iface != TYPE_NONE {
-                    // A bound call on a generic interface: the conformance with the bound's
-                    // arguments supplies the method, or its default body runs under them.
                     let mut ext = DefId { module: 0, node: NODE_NONE };
                     if rdn == NODE_NONE || !self.conf_by_args(
                         b,
@@ -4551,7 +4087,6 @@ extend Interp {
                         mnm,
                     );
                     if m0.node == NODE_NONE && !self.failed {
-                        // No conformance by target: a generic one's own method, or its default.
                         kext = self.keyed_conf(
                             b,
                             DefId { module: fm, node: container },
@@ -4575,7 +4110,6 @@ extend Interp {
                     self.p().module_ast_const(kext.module),
                     kext.node,
                 ) {
-                    // A keyed conformance's method: every parameter of its extend is bound here.
                     for q in 0..kbinds.len() {
                         if !self.subst_add(
                             &mut binds,
@@ -4597,7 +4131,6 @@ extend Interp {
                         return self.fail();
                     }
                 } else if fa0.ext(fnode).function.body != NODE_NONE {
-                    // the interface's default body: Self binds to the receiver type, an instance too
                     let mut gm2: ModuleId = 0;
                     let mut gt2 = TYPE_NONE;
                     if !self.rty_ground(sm2, st2, &mut gm2, &mut gt2) || !self.subst_add(
@@ -4614,29 +4147,18 @@ extend Interp {
                 }
             }
             {
-                // a bodyless callee survives only long enough for the interface dispatch above
-                // to redirect it; anything still without a body cannot fold
                 let fa9 = self.p().module_ast_const(fm);
                 if fa9.ext(fnode).function.body == NODE_NONE {
                     return self.fail();
                 }
             }
-            // generic bindings: the enclosing extend's parameters bind from the receiver's
-            // instance, the function's own from the call's type arguments
             let mut ext = NODE_NONE;
             if !ext_bound && self.container_of(fm, fnode, &mut ext) == 1 {
                 let xa = self.p().module_ast_const(fm);
                 let xgens = xa.ext(ext).extend_def.generics;
                 if xgens.len != 0 {
-                    // the receiver's instance binds the extend parameters; a receiver-less
-                    // associated call binds them from the leading type arguments, or (like the
-                    // emitter's symbol resolution) from the DESTINATION type. A first argument is
-                    // the receiver only for a `self` parameter: `H::<13>::conv(&v)` with `v: H<11>`
-                    // is H<13>'s.
                     let mut bound = false;
                     if ext_keyed(xa, ext) && t.targs_len >= xgens.len {
-                        // A keyed extend's call names every argument of the extend first
-                        // (`tc_record_keyed`): the receiver does not bind them all.
                         if !self.bind_targs(&mut binds, b, t.targs_start, fm, xa.list(xgens), xgens.len) {
                             return self.fail();
                         }
@@ -4644,7 +4166,6 @@ extend Interp {
                     } else if t.recv != TYPE_NONE {
                         bound = self.bind_extend_from(&mut binds, b.module, t.recv, fm, ext);
                     } else if t.args_len != 0 && self.p().self_first(DefId { module: fm, node: fnode }) {
-                        // A method's receiver; an associated function's first argument is none.
                         let rty = b.operand(b.oper_arg(t.args_start as usize)).ty;
                         bound = self.bind_extend_from(&mut binds, b.module, rty, fm, ext);
                     }
@@ -4653,7 +4174,6 @@ extend Interp {
                         bound = dty != TYPE_NONE && self.bind_extend_from(&mut binds, b.module, dty, fm, ext);
                     }
                     if !bound {
-                        // The leading type arguments are the extend's only ahead of the function's own.
                         let own = self.p().module_ast_const(fm).ext(fnode).function.generics.len;
                         if t.targs_len < xgens.len + own {
                             return self.fail();
@@ -4679,7 +4199,6 @@ extend Interp {
         if !closure && !self.autoref_args(b, env, t, fm, fnode, args) {
             return false;
         }
-        // Objects, pointers, and generic instances never memo.
         let mut memoable = t.dests_len <= 1 && binds.len() == 0 && !closure;
         for i in 0..args.len() {
             let ak = args.at(i).kind;
@@ -4698,8 +4217,6 @@ extend Interp {
                 return !self.failed;
             }
         }
-        // The const-fn guarantee: a failure at or below a `const fn` whose bindings resolved is
-        // promotable (silent ones synthesize the definite trap once the package is fully typed).
         let mut is_constfn = false;
         if !closure {
             let fa2 = self.p().module_ast_const(fm);
@@ -4717,7 +4234,6 @@ extend Interp {
             return false;
         }
         let bb = self.body_at(bidx);
-        // the callee frame's substitution window
         let sb0 = self.subst.len();
         for i in 0..binds.len() {
             self.subst.push(*binds.at(i));
@@ -4725,8 +4241,6 @@ extend Interp {
         let prev_base = self.sub_base;
         self.sub_base = sb0;
         if binds.len() != 0 && !closure {
-            // The instantiation must compute every step of the callee's written const-generic
-            // expressions, as its instance in the emitted program does.
             let bad = self.steps_fail(fm, fnode);
             if bad != 0 {
                 self.sub_base = prev_base;
@@ -4746,7 +4260,6 @@ extend Interp {
         }
         self.fstack[self.nframes as usize] = DefId { module: fm, node: fnode };
         self.nframes += 1;
-        // the call's region: its frame and what it allocates, released at its return
         let l0 = self.lvl;
         let a0 = self.alog.len();
         self.lvl = self.nframes as u8;
@@ -4763,8 +4276,6 @@ extend Interp {
             if is_constfn {
                 self.constfn_fail();
             } else if self.trap_kind != IT_TRAP_PANIC && !it_trap_is_ub(self.trap_kind) {
-                // Only a chain of `const fn` frames carries the guarantee: a non-const function
-                // runs here speculatively, and at run time it gets past what the evaluator cannot do.
                 self.trap_in_constfn = false;
             }
             return false;
@@ -4773,7 +4284,6 @@ extend Interp {
             self.ran0.insert(fm as u64 << 32 | fnode as u64);
         }
         if t.dests_len == 1 && self.rets.len() > 1 {
-            // A multi-return call writes one destination whose members are the return values in order.
             let id = self.obj_decl(self.rets.len() as u32, 0, NODE_NONE);
             if id == 0 {
                 return false;
@@ -4788,7 +4298,6 @@ extend Interp {
         if memoable && r.kind != IV_OBJ && r.kind != IV_PTR && !self.deferred {
             self.call_memo.put(mkey, fm, fnode, args, r);
         }
-        // every return slot lands in its destination (self.rets dies with the next frame)
         for di in 0..t.dests_len {
             if di as usize >= self.rets.len() && di != 0 {
                 break;
@@ -4804,7 +4313,6 @@ extend Interp {
         return !self.failed;
     }
 
-    // The C symbol of extern function `fnode` of module `fm`: its `@import` string, else its name.
     const fn c_sym(self: &Self, fm: ModuleId, fnode: NodeId) tok::Span {
         let da = self.p().module_ast_const(fm);
         let pin = da.attr_of(fnode, AttrKind::ATTR_IMPORT);
@@ -4814,8 +4322,6 @@ extend Interp {
         return da.at_const(da.ext_name(fnode)).as_data.name.text;
     }
 
-    // The function `std::rt::libm` exports as the C symbol of extern `fnode` of module `fm`; NODE_NONE
-    // when the package has no such module (its target's C library is the system's) or it exports none.
     fn libm_def(self: &mut Self, fm: ModuleId, fnode: NodeId) NodeId {
         let lm = self.p().rt_libm;
         if lm < 0 {
@@ -4843,13 +4349,11 @@ extend Interp {
         }
         let es = unsafe (*la.attr_of(d, AttrKind::ATTR_EXPORT)).str_span;
         if ls.slice(es.start as usize, es.end as usize) != sym {
-            return NODE_NONE; // another symbol of the same hash
+            return NODE_NONE;
         }
         return d;
     }
 
-    // The libm name extern `nm` of module `fm` spells: a trailing `f` selects the f32 narrowing
-    // (`f32suf`) and is stripped; "" when the name cannot be a libm name.
     const fn libm_name<'a>(self: &Self, fm: ModuleId, nm: tok::Span, f32suf: &mut bool) str<'a> {
         let ln = (nm.end - nm.start) as usize;
         if ln == 0 || ln >= 24 {
@@ -4863,7 +4367,6 @@ extend Interp {
         return full;
     }
 
-    // A new C-heap block of `bytes` bytes; `*out` = a `(tm, ty)` pointer to it.
     fn heap_new(self: &mut Self, bytes: u64, tm: ModuleId, ty: TypeId, out: &mut IVal) bool {
         let o = self.obj_static(0);
         if o == 0 {
@@ -4875,12 +4378,9 @@ extend Interp {
         return true;
     }
 
-    // Free heap block `id`: it and every object its elements embed become dead headers whose slots
-    // leave the budget (a pointer into any of them still traps).
     fn heap_release(self: &mut Self, id: u32) {
         self.esc_work.truncate(0);
         self.esc_work.push(id);
-        // each object is embedded in at most one parent, so it enters the stack at most once
         while self.esc_work.len() != 0 {
             let oid = self.esc_work[self.esc_work.len() - 1];
             self.esc_work.truncate(self.esc_work.len() - 1);
@@ -4903,7 +4403,6 @@ extend Interp {
         }
     }
 
-    // Classify `(fm, fnode)` for `try_fast_op` once and cache the packed `(op | bt << 8)` tag.
     fn fast_op_of(self: &mut Self, fm: ModuleId, fnode: NodeId, is_extern: bool) u16 {
         let key = fm as u64 << 32 | fnode as u64;
         switch self.fast_ops.get(&key) {
@@ -4998,8 +4497,6 @@ extend Interp {
         return tag;
     }
 
-    // Fast path for total `std::core` primitive integer methods and runtime wrapping/bit externs,
-    // bypassing CallMemo, autoref, frame allocation, and string-matching in `intercept`.
     fn try_fast_op(
         self: &mut Self,
         b: &ir::CoreBody,
@@ -5204,8 +4701,6 @@ extend Interp {
         return true;
     }
 
-    // Intercepted extern calls: the C heap, the trap runtime, std's Int<N> overflow and 128-bit probe, the
-    // the runtime's bit counts, and libm.
     fn intercept(
         self: &mut Self,
         b: &ir::CoreBody,
@@ -5218,8 +4713,6 @@ extend Interp {
         let da = self.p().module_ast_const(fm);
         let nm = da.at_const(da.ext_name(fnode)).as_data.name.text;
         let nargs = args.len();
-        // The memory routines dispatch on the lowering's verified tag; a call through a function
-        // value carries none and names the routine.
         let mut ci = t.intr;
         if t.callee.node == NODE_NONE {
             ci = ir::ci_of_name(self.src_of(fm).slice(nm.start as usize, nm.end as usize));
@@ -5274,7 +4767,6 @@ extend Interp {
                 out = iv_ptr(b.module, rt, pid, 0);
             }
         } else if self.span_is(fm, nm, "free") || self.span_is(fm, nm, "sc_lk_free_sized") {
-            // std's `Global::dealloc` frees through the runtime's sized free (block, size).
             let want: usize = if self.span_is(fm, nm, "free") {
                 1
             } else {
@@ -5316,7 +4808,6 @@ extend Interp {
             nm,
             "__sc_panic",
         ) {
-            // `panic(msg)` and `panic_parts(head, tail)` trap with their message, as the run time prints it.
             let mut text = Vector::<u8>::new();
             if nargs == 2 && self.ptr_bytes(*args.at(0), *args.at(1), &mut text) || nargs == 4 && self.ptr_bytes(
                 *args.at(0),
@@ -5331,7 +4822,6 @@ extend Interp {
             }
             return false;
         } else if self.span_is(fm, nm, "sc_int_overflow") || self.span_is(fm, nm, "sc_int_div_overflow") {
-            // std's Int<N> and UInt<N> overflow: the built-in operators' compile-time trap, in every profile.
             self.it_trap(IT_TRAP_UB_OVERFLOW, "arithmetic overflow");
             return false;
         } else if self.span_is(fm, nm, "sc_int_div_zero") {
@@ -5342,8 +4832,6 @@ extend Interp {
             nm,
             "sc_has_f16",
         ) {
-            // The runtime's 128-bit primitives: the limb code gives the native path's results, so compile
-            // time runs it. A run-time call's fold (`pause_folds`) stops here: the target answers there.
             if self.record_pause != 0 {
                 return self.fail();
             }
@@ -5356,8 +4844,6 @@ extend Interp {
                 self.ffi = true;
                 return self.fail();
             }
-            // A prove run computes with the compiler's C library, the program with its target's: only
-            // the functions that IEEE 754 rounds exactly give one result on every target.
             if self.pa_on && !libm_exact(name) || self.fm_refused() {
                 return self.fail();
             }
@@ -5380,7 +4866,7 @@ extend Interp {
                 v = r.v;
             } else if nargs == 2 {
                 if self.pa_on && name == "copysign" && inv[1] != inv[1] {
-                    return self.fail(); // a NaN's sign: `repun`
+                    return self.fail();
                 }
                 let r = if f32suf {
                     libm2f(name, inv[0] as f32, inv[1] as f32)
@@ -5470,7 +4956,6 @@ extend Interp {
         return true;
     }
 
-    // A byte-typed (non-heap) pointer copies with element size 1; heap blocks use their own.
     const fn ptr_elem_is_byte(self: &Self, v: IVal) bool {
         if v.ty == TYPE_NONE {
             return false;
@@ -5484,8 +4969,6 @@ extend Interp {
         return e.kind == TypeKind::TYPE_BUILTIN && (e.builtin() == BuiltinType::BT_U8 || e.builtin() == BuiltinType::BT_I8 || e.builtin() == BuiltinType::BT_CHAR);
     }
 
-    // memcpy, or memmove when `mv`: an overlapping move copies from the end down when the
-    // destination starts after the source, so every source slot is read before it is written.
     fn mem_cpy(self: &mut Self, args: &Vector<IVal>, mv: bool, out: &mut IVal) bool {
         if args.len() != 3 || args.at(0).kind != IV_PTR || args.at(1).kind != IV_PTR || args.at(2).kind != IV_INT || args.at(
             2,
@@ -5510,8 +4993,6 @@ extend Interp {
         if ddead != 0 || sdead != 0 {
             return self.dead_trap(pick(ddead != 0, ddead, sdead));
         }
-        // A fresh HEAP block with no element type yet adopts the source's, exactly as memset does.
-        // An inline array (String's small buffer) is not a heap block and must not be reshaped.
         if self.obj_ref(did).heap != 0 && self.obj_ref(did).et == TYPE_NONE && pv_off(*args.at(0)) == 0 && self.obj_ref(
             sid,
         ).esz != 0 {
@@ -5571,7 +5052,6 @@ extend Interp {
         return true;
     }
 
-    // Whether `o`, reached through pointer `p`, holds 1-byte elements.
     const fn byte_block(self: &Self, o: &IObj, p: IVal) bool {
         if o.heap != 0 {
             return o.esz == 1;
@@ -5592,8 +5072,6 @@ extend Interp {
         }
         let id1 = pv_obj(*args.at(0));
         let id2 = pv_obj(*args.at(1));
-        // Byte-exact comparison is modeled for 1-byte elements: a heap block of bytes, or (as in
-        // `mem_cpy`) an inline byte array such as String's small buffer, judged by the pointer's type.
         if !self.obj_valid(id1) || !self.obj_valid(id2) || !self.byte_block(self.obj_ref(id1), *args.at(0)) || !self.byte_block(
             self.obj_ref(id2),
             *args.at(1),
@@ -5616,7 +5094,7 @@ extend Interp {
             let s1 = self.obj_ref(id1).slots[(o1 + i) as usize];
             let s2 = self.obj_ref(id2).slots[(o2 + i) as usize];
             if s1.kind != IV_INT || s2.kind != IV_INT {
-                let _ = self.bail(); // uninitialized bytes: not comparable
+                let _ = self.bail();
                 return false;
             }
             let va = s1.i & 0xff;
@@ -5633,9 +5111,6 @@ extend Interp {
         return true;
     }
 
-    // ---- places -----------------------------------------------------------------------------------
-
-    /// Field/tuple-member count of aggregate decl `(dm, dn)` -- `type_info::<T>().fields.len`.
     pub(package) fn field_count(self: &Self, dm: ModuleId, dn: NodeId) u32 {
         let a = self.p().module_ast_const(dm);
         let is_tuple = a.ext_agg(dn).is_tuple;
@@ -5651,12 +5126,10 @@ extend Interp {
         return n;
     }
 
-    // Field ordinal of decl `sub` inside its aggregate (payload fields ride the variant slot walk).
     fn field_ordinal(self: &Self, dm: ModuleId, owner: NodeId, sub: NodeId) i64 {
         let a = self.p().module_ast_const(dm);
         let ms = a.ext(owner).aggregate.members;
         if a.at_const(owner).kind == NodeKind::NODE_ENUM {
-            // a struct-payload member (after a downcast): its position in its variant's payload
             for i in 0..ms.len {
                 let pl = a.at_const(a.list(ms)[i as usize]).as_data.variant.payload;
                 for k in 0..pl.len {
@@ -5671,7 +5144,6 @@ extend Interp {
         let mut ord: i64 = 0;
         for i in 0..ms.len {
             let fid = a.list(ms)[i as usize];
-            // tuple members are bare type nodes; named members are NODE_FIELD
             if !is_tuple && a.at_const(fid).kind != NodeKind::NODE_FIELD {
                 continue;
             }
@@ -5683,9 +5155,6 @@ extend Interp {
         return -1;
     }
 
-    // Classify decl (dm, dn) as an indexable view the way cemit routes subscripts: 1 = ptr/len view
-    // (std's str, Slice, SliceMut, Vector), 2 = std's Array, 0 = not a view. A user type of one of
-    // these names is not a view.
     const fn view_kind(self: &Self, dm: ModuleId, dn: NodeId) u8 {
         for name in ["str", "Slice", "SliceMut", "Vector"] {
             if self.is_prelude_decl(dm, dn, name) {
@@ -5695,13 +5164,10 @@ extend Interp {
         return pick(self.is_prelude_decl(dm, dn, "Array"), 2u8, 0u8);
     }
 
-    // Is decl (dm, dn) the prelude's type `name`?
     const fn is_prelude_decl(self: &Self, dm: ModuleId, dn: NodeId, name: str) bool {
         return self.p().is_prelude_item(DefId { module: dm, node: dn }, name);
     }
 
-    // The view shape and the `ptr`/`len` field ordinals of decl (dm, dn), memoized: subscripts,
-    // lengths, slices and view writes ask per operation.
     fn decl_view(self: &mut Self, dm: ModuleId, dn: NodeId) DeclView {
         let key = dm as u64 << 32 | dn as u64;
         switch self.view_memo.get(&key) {
@@ -5713,10 +5179,8 @@ extend Interp {
         let mut dv = DeclView { p: -1, l: -1, fp: -1, fl: -1, kind: 0 };
         let k = self.p().module_ast_const(dm).at_const(dn).kind;
         if k == NodeKind::NODE_STRUCT || k == NodeKind::NODE_ENUM {
-            // only an aggregate has fields (a closure object's decl is its closure node)
             dv.fp = self.ti_findf(dm, dn, "ptr");
             dv.fl = self.ti_findf(dm, dn, "len");
-            // a view's `p` is its ptr field (an Array's `data`), `l` its len field
             let vk = self.view_kind(dm, dn);
             if vk == 1 && dv.fp >= 0 && dv.fl >= 0 {
                 dv.kind = 1;
@@ -5733,16 +5197,10 @@ extend Interp {
         return dv;
     }
 
-    /// The value of referenced item `(m, cnode)`, lowered and executed on demand. Memoized for
-    /// scalars, and for aggregates without pointers as a frozen copy each reference thaws (live
-    /// objects die with the evaluation that built them); a re-entry while active is a cyclic
-    /// constant dependency. A function item is its value.
     fn item_value(self: &mut Self, m: ModuleId, cnode: NodeId) IVal {
         return self.item_value_in(m, cnode, false);
     }
 
-    // `item_value`; `spec`: the evaluation only records the constant's value or failure for later
-    // references (`item_speculate`), so no copy of an aggregate is made for the caller.
     fn item_value_in(self: &mut Self, m: ModuleId, cnode: NodeId, spec: bool) IVal {
         let key = m as u64 << 32 | cnode as u64;
         switch self.item_memo.get(&key) {
@@ -5763,8 +5221,6 @@ extend Interp {
             return IVal { kind: IV_FN, tm: m, ty: TYPE_NONE, i: m as i64 << 32 | cnode as i64, f: 0.0 };
         }
         if a.at_const(cnode).kind == NodeKind::NODE_GENERIC_PARAM {
-            // a const-generic parameter referenced as a value: its binding in the ACTIVE window
-            // carries the interned TYPE_CONST
             let mut i2 = self.sub_base;
             while i2 < self.subst.len() {
                 let sb2 = *self.subst.at(i2);
@@ -5773,8 +5229,6 @@ extend Interp {
                     if ya.type_valid(sb2.at) {
                         let yv = *ya.type_at(sb2.at);
                         if yv.kind == TypeKind::TYPE_CONST {
-                            // The value in the parameter's integer type: an enum parameter's
-                            // discriminant is i32.
                             return iv_int(0, Ast::builtin(yv.cbt()), yv.as_data.value);
                         }
                     }
@@ -5785,8 +5239,6 @@ extend Interp {
             return self.bail();
         }
         if a.at_const(cnode).kind == NodeKind::NODE_VARIANT {
-            // a payload-less variant referenced as an item IS its discriminant (an untyped
-            // module's `E::COUNT as usize` const family)
             if a.at_const(cnode).as_data.variant.payload.len > 0 {
                 return self.bail();
             }
@@ -5813,7 +5265,6 @@ extend Interp {
         if self.item_objs.len() != 0 {
             switch self.item_objs.get(&key) {
                 Some(v) => {
-                    // a fresh copy, as evaluating it again would build
                     let c = self.obj_clone(*v, 0);
                     if c.kind != IV_NONE || self.failed {
                         return c;
@@ -5841,7 +5292,6 @@ extend Interp {
         if cd.value == NODE_NONE || cd.is_extern || cd.is_static_mut {
             return self.bail();
         }
-        // A fold of the initializer (`eval_g`) is an isolated evaluation too: its scalar is the value.
         switch self.ememo.get(&(m as u64 << 32 | cd.value as u64)) {
             Some(v) => {
                 if v.kind == IV_INT || v.kind == IV_BOOL || v.kind == IV_FLOAT {
@@ -5855,23 +5305,15 @@ extend Interp {
         if self.defer_base < 0 {
             return self.item_defer(m, cnode, key, spec);
         }
-        // Past IT_DEFER_DEPTH native levels above the outermost evaluation, a constant is not
-        // evaluated here: the outermost one evaluates it first and runs again (`item_defer`).
         if self.defer_deep(DT_ITEM, key, m, cnode) {
             return self.bail();
         }
         return self.item_eval(m, cnode, key, spec);
     }
 
-    // Evaluate constant `(m, cnode)` as the outermost one. When a dependency is too deep to nest, the
-    // attempt is dropped, the dependency chain evaluates from here (`item_speculate`, one constant at
-    // a time, the deepest first), and the constant runs again. Each attempt is isolated and every
-    // record an evaluation leaves is kept, so the last attempt computes what any evaluation order
-    // computes: a constant's result never depends on the depth of the native stack.
     fn item_defer(self: &mut Self, m: ModuleId, cnode: NodeId, key: u64, spec: bool) IVal {
         let mut ds = self.defer_enter();
         let mut r = none();
-        // each round evaluates at least one more of the finite set of evaluations this one needs
         loop {
             r = self.item_eval(m, cnode, key, spec);
             if !self.deferred {
@@ -5887,7 +5329,6 @@ extend Interp {
         return r;
     }
 
-    // Leave the outermost deferred evaluation and evict every unchecked constant cached for its retries.
     fn defer_leave(self: &mut Self) {
         let was_in = self.defer_base >= 0;
         self.defer_base = -1;
@@ -5905,8 +5346,6 @@ extend Interp {
         }
     }
 
-    // Become the outermost evaluation (`item_defer`): nested ones deeper than IT_DEFER_DEPTH stop
-    // and are evaluated from here first.
     fn defer_enter(self: &mut Self) DSave {
         self.defer_base = self.ndepth;
         self.defer_frozen_keep = self.item_frozen.len();
@@ -5921,10 +5360,6 @@ extend Interp {
         };
     }
 
-    // The outermost evaluation's attempt stopped at `defer_task`: undo the attempt's trap, then
-    // evaluate the stopped evaluation and, deepest first, every one it stops at in turn, so each
-    // leaves its record (a memo or a failure) for the next attempt. False when an evaluation
-    // stops at one already met: a cycle through `own`.
     fn defer_retry(self: &mut Self, ds: &mut DSave, own: u64) bool {
         self.deferred = false;
         self.failed = false;
@@ -5936,7 +5371,6 @@ extend Interp {
         self.trap_in_constfn = ds.tcf;
         let mut work = Vector::<DTask>::new();
         work.push(self.defer_task);
-        // each task is pushed once (a repeat is a cycle) and popped once it is settled
         while work.len() != 0 {
             let t = work[work.len() - 1];
             if t.id == own || ds.done.contains(&t.id) {
@@ -5960,11 +5394,9 @@ extend Interp {
         return true;
     }
 
-    // Evaluate stopped evaluation `t` from the outermost one: its value or its failure is recorded
-    // (`item_memo` .. `item_fail`, `ememo` / `fold_fail`, `lane_memo` / `lane_fail`).
     fn defer_settle(self: &mut Self, t: DTask) {
         if t.kind == DT_ITEM {
-            self.item_seen.insert(t.m as u64 << 32 | t.node as u64); // `item_fail` answers the next attempt
+            self.item_seen.insert(t.m as u64 << 32 | t.node as u64);
             self.item_speculate(t.m, t.node);
         } else if t.kind == DT_FOLD {
             let _ = self.eval_g(t.m, t.node);
@@ -5979,8 +5411,6 @@ extend Interp {
         }
     }
 
-    // Whether a nested evaluation starting here is past IT_DEFER_DEPTH native levels above the
-    // outermost one; if so, it is recorded as the attempt's stop (`defer_task`, `dtask_id`).
     const fn defer_deep(self: &mut Self, kind: u8, key: u64, m: ModuleId, node: NodeId) bool {
         if self.ndepth as i64 - self.defer_base < IT_DEFER_DEPTH as i64 {
             return false;
@@ -5990,7 +5420,6 @@ extend Interp {
         return true;
     }
 
-    // The isolated evaluation of constant `(m, cnode)` (`item_value_in`), its functions captured.
     fn item_eval(self: &mut Self, m: ModuleId, cnode: NodeId, key: u64, spec: bool) IVal {
         let mk = self.rd_enter(key, true);
         let r = self.item_eval_run(m, cnode, key, spec);
@@ -6005,12 +5434,6 @@ extend Interp {
         let own = self.trap.len() == 0;
         let tcf0 = self.trap_in_constfn;
         self.trap_in_constfn = false;
-        // The constant evaluates as it does alone, whatever references it first: its own budgets
-        // and call memo, and none of its objects charged to the referrer.
-        // A constant the reader does not see checked (a forward reference, or another component's that a
-        // parallel check has not reached) evaluates for this reader alone: its initializer may lower with
-        // other widths than its check gives it, so its value is neither its memo nor its record, and any
-        // caller that reads it also skips memoization.
         let seen = self.visible_node(m, cnode);
         let u0 = self.item_unseen;
         self.item_unseen = false;
@@ -6028,20 +5451,15 @@ extend Interp {
         }
         self.ndepth -= 1;
         let _ = self.item_active.pop();
-        // a dropped attempt (`item_defer`) records nothing
         let ok = !self.failed && !self.deferred;
         let clean = seen && !self.item_unseen;
         self.item_unseen = u0 || !clean;
-        // A trap of its own that no budget caused fails the constant wherever it is evaluated; a cycle is
-        // structural and does not depend on unchecked widths, so forward-reference cycles settle once too.
         if (clean || self.trap_kind == IT_TRAP_CYCLE) && self.failed && !self.deferred && own && self.trap.len() != 0 && self.trap_kind > IT_TRAP_BUDGET_DEPTH {
             let f = self.item_fail_of(true, true);
             self.item_dead.insert(key, f);
         }
         self.trap_in_constfn = self.trap_in_constfn || tcf0;
         self.val_note(key, r, ok && clean);
-        // Inside `defer_enter`, an unchecked dependency caches for this evaluation's retry loop alone so
-        // `defer_retry` makes progress, then `defer_leave` evicts it.
         let cache = clean || self.defer_base >= 0;
         let mut fz = none();
         if ok && cache && r.kind != IV_OBJ && r.kind != IV_PTR && r.kind != IV_NONE {
@@ -6063,8 +5481,6 @@ extend Interp {
                 self.item_frozen.truncate(n0);
             }
         }
-        // A value with pointers keeps the objects it points into for the rest of the evaluation;
-        // each reference copies it, as each reference of a frozen aggregate thaws one.
         let keep = ok && fz.kind == IV_NONE && (r.kind == IV_OBJ || r.kind == IV_PTR);
         self.iso_leave(iso, keep, false);
         if keep && cache {
@@ -6085,10 +5501,6 @@ extend Interp {
         return self.obj_clone(r, 0);
     }
 
-    // The value of generic constant `c.item` for the instance `c` names: a generic extend's constant
-    // by its target's arguments, which bind the extend's parameters, a generic function's local
-    // constant by its parameters' own arguments (`tc_local_const_env`); the initializer runs under
-    // them.
     fn assoc_value(self: &mut Self, b: &ir::CoreBody, c: &ir::Constant) IVal {
         let n = c.targ_len() as usize;
         if n > OBJ_ARGS {
@@ -6119,10 +5531,6 @@ extend Interp {
         return self.inst_value(c.item.module, c.item.node, &rpm[0], &rpn[0], &ram[0], &rat[0], n);
     }
 
-    // The value of generic constant `(m, cnode)` for the instance whose `n` concrete arguments are
-    // `(am[i], at[i])`: a generic extend's constant takes its target's arguments, a local constant
-    // its function's parameters `(pm[i], pn[i])` bound to them. Not memoized: the value depends on
-    // the instance. The nesting bound stops a constant that names itself.
     fn inst_value(
         self: &mut Self,
         m: ModuleId,
@@ -6158,7 +5566,6 @@ extend Interp {
         } else {
             return self.bail();
         }
-        // counted inside the current constant's evaluation, whose own depth it is
         if self.inst_n >= IT_ITEM_MAX_NEST {
             return self.trap_none(IT_TRAP_BUDGET_DEPTH, "constant evaluation nests too deeply");
         }
@@ -6179,7 +5586,6 @@ extend Interp {
         let prev_base = self.sub_base;
         self.sub_base = sb0;
         let args = Vector::<IVal>::new();
-        // a constant's frame is static storage: its value may point into it
         let l0 = self.lvl;
         self.lvl = 0;
         self.inst_n += 1;
@@ -6194,9 +5600,7 @@ extend Interp {
         return r;
     }
 
-    /// Evaluate generic constant `(m, cnode)` for the instance whose `n` concrete arguments are
-    /// `(am[i], at[i])`, binding parameters `(pm[i], pn[i])` for a local constant (`inst_value`),
-    /// through a reused interpreter (see `eval_const_in`).
+    /// Evaluate generic constant `(m, cnode)` under `n` concrete generic bindings `(pm, pn) -> (am, at)`.
     pub(package) fn eval_const_inst(
         self: &mut Self,
         m: ModuleId,
@@ -6213,11 +5617,6 @@ extend Interp {
         return self.inst_value(m, cnode, pm, pn, am, at, n);
     }
 
-    /// The cell holding the value of referenced item `it`. A constant or static has one per
-    /// evaluation, so every frame's place of it and every address taken of it name the same
-    /// storage, as the emitted item does (`capture` spells an address into its cell as its symbol);
-    /// a `static mut` has no value at compile time, only its address. Any other item (a
-    /// const-generic parameter's binding) has one cell per frame. 0 when the value fails.
     fn item_cell(self: &mut Self, it: DefId) u32 {
         let key = it.module as u64 << 32 | it.node as u64;
         let nd = self.p().module_ast_const(it.module).at_const(it.node);
@@ -6225,7 +5624,6 @@ extend Interp {
         let is_static = is_const && nd.as_const_def().is_static_mut;
         switch self.item_cells.get(&key) {
             Some(c) => {
-                // a cell a rolled-back speculation created is gone, or its id names another object
                 let op = self.obj_ptr(*c);
                 if op != null && unsafe (*op).item != 0 && unsafe (*op).dm == it.module && unsafe (*op).dn == it.node {
                     return *c;
@@ -6254,20 +5652,13 @@ extend Interp {
         return cell;
     }
 
-    // Evaluate the constant dependencies of `(m, cnode)` dependency-first from an explicit work
-    // stack, so each finds its own dependencies already decided (memoized, or failed in
-    // `item_fail`) and a chain of any length never nests on the native stack. A dependency the
-    // requester never reaches is evaluated too, but only its memo, its failure record and its steps
-    // remain. A constant enters the stack at most once per evaluation (`item_seen`).
     fn prefetch_items(self: &mut Self, m: ModuleId, cnode: NodeId) {
         let key = m as u64 << 32 | cnode as u64;
         self.item_seen.insert(key);
-        self.item_active.push(key); // the requester: a dependency reaching it is a cycle
+        self.item_active.push(key);
         let mut work = Vector::<u64>::new();
         let mut ready = Vector::<bool>::new();
         self.item_deps(m, cnode, &mut work, &mut ready);
-        // each queued constant is popped twice at most: expanded, then evaluated; a dropped attempt
-        // (`item_defer`) stops
         while work.len() != 0 && !self.deferred {
             let k = work[work.len() - 1];
             let dm = (k >> 32) as ModuleId;
@@ -6284,7 +5675,6 @@ extend Interp {
         let _ = self.item_active.pop();
     }
 
-    // Queue every constant `(m, cnode)` references that is neither memoized nor queued already.
     fn item_deps(self: &mut Self, m: ModuleId, cnode: NodeId, work: &mut Vector<u64>, ready: &mut Vector<bool>) {
         let mut lw = self.lowerer(m, cnode);
         if !lw.lower_const(cnode) {
@@ -6321,9 +5711,6 @@ extend Interp {
         ready.push(false);
     }
 
-    // Evaluate `(m, cnode)` ahead of its reference: a scalar value lands in the memo, an aggregate
-    // in `item_aggs` or `item_objs`, a failure in `item_fail` for `item_replay`; the evaluation is
-    // isolated (`iso_enter`), so nothing else remains.
     fn item_speculate(self: &mut Self, m: ModuleId, cnode: NodeId) {
         let key = m as u64 << 32 | cnode as u64;
         let trap0 = self.trap;
@@ -6334,7 +5721,6 @@ extend Interp {
         let tcf0 = self.trap_in_constfn;
         self.trap_in_constfn = false;
         let _ = self.item_value_in(m, cnode, true);
-        // the trap is this constant's own only when none was set before it ran
         let own = trap0.len() == 0 && self.trap.len() != 0;
         if self.failed && !self.deferred {
             let f = self.item_fail_of(own, false);
@@ -6349,9 +5735,6 @@ extend Interp {
         self.trap_in_constfn = tcf0;
     }
 
-    // The failure record of the constant evaluation that just failed, its frames (those past the
-    // current ones) appended to `item_dead_frames` (`dead`) or `item_fail_frames`. The evaluation
-    // was isolated (`iso_enter`), so the trap's step count is its own.
     fn item_fail_of(self: &mut Self, own: bool, dead: bool) ItemFail {
         let frames = if dead {
             &mut self.item_dead_frames
@@ -6377,9 +5760,6 @@ extend Interp {
         };
     }
 
-    // Fail as the evaluation `f` of a constant failed, from the current frames: what evaluating it
-    // here again would do (that evaluation is isolated, so the trap keeps its own step count).
-    // `dead`: `f` is a record of `item_dead`.
     const fn item_replay(self: &mut Self, f: ItemFail, dead: bool) IVal {
         if f.own && self.trap.len() == 0 {
             self.trap = f.trap;
@@ -6402,7 +5782,7 @@ extend Interp {
                 }
             }
             self.trap_nframes = n as u8;
-            self.trap_depth = self.item_active.len() as u32 + 1; // raised inside the constant
+            self.trap_depth = self.item_active.len() as u32 + 1;
         }
         if f.in_constfn {
             self.trap_in_constfn = true;
@@ -6410,8 +5790,6 @@ extend Interp {
         return self.bail();
     }
 
-    // Turn a string-literal value into its object form (byte heap block + the str struct with
-    // ptr/len located by field name) so projections and calls read through it.
     fn str_materialize(self: &mut Self, m: ModuleId, v: IVal) IVal {
         let sp = tok::Span { start: (v.i >> 32) as u32, end: (v.i & 0xFFFFFFFF) as u32 };
         let src = self.src_of(m);
@@ -6424,10 +5802,7 @@ extend Interp {
         let raw = ttk == TokenType::RawStringLiteral || ttk == TokenType::MatchertextLiteral;
         let mut i = sp.start;
         let mut endpos = sp.end;
-        if sp.end == sp.start {
-            // nothing to scan: fall through with an empty range
-        } else if !seg && ttk == TokenType::MatchertextLiteral {
-            // past `Md"(` and before `)"`; the delimiter chain ends at the quote
+        if sp.end == sp.start {} else if !seg && ttk == TokenType::MatchertextLiteral {
             while i < sp.end && src.byte_at(i as usize) != 34 {
                 i += 1;
             }
@@ -6438,9 +5813,7 @@ extend Interp {
             endpos = sp.end - 2;
         } else if !seg && ttk == TokenType::RawStringLiteral && sp.end > sp.start && src.byte_at(sp.start as usize) != 34 && src.byte_at(
             sp.start as usize,
-        ) != 35 {
-            // a verbatim content span (meta strings): no delimiters at all
-        } else if !seg {
+        ) != 35 {} else if !seg {
             let mut hashes: u32 = 0;
             while i < sp.end && src.byte_at(i as usize) != 34 {
                 if src.byte_at(i as usize) == 35 {
@@ -6460,7 +5833,6 @@ extend Interp {
         if endpos - i > 4096 {
             return self.bail();
         }
-        // The text, a doubled template brace as one, then its escapes decoded.
         let mut text = String::new();
         while i < endpos {
             let c = src.byte_at(i as usize);
@@ -6485,7 +5857,6 @@ extend Interp {
         return self.str_object(m, v.ty, &mut bytes);
     }
 
-    // Allocate a NUL-terminated byte block and wrap it as a `str` struct (or raw pointer when `as_ptr`).
     fn make_str_val(
         self: &mut Self,
         dm: ModuleId,
@@ -6537,8 +5908,6 @@ extend Interp {
         return IVal { kind: IV_OBJ, tm: tm, ty: ty, i: so, f: 0.0 };
     }
 
-    // A `str` value of type `ty` (of module `m`) over a static copy of `bytes`; for a pointer type, the
-    // copy's address.
     fn str_object(self: &mut Self, m: ModuleId, ty: TypeId, bytes: &mut Vector<u8>) IVal {
         let a = self.p().module_ast_const(m);
         let mut dm: ModuleId = 0;
@@ -6561,10 +5930,6 @@ extend Interp {
         return self.make_str_val(dm, dn, m, ty, bytes.as_slice().ptr, bytes.len() as u32, true, ptr);
     }
 
-    // A fixed array flowing into a slice-typed destination wraps into a view over its own
-    // storage (mirroring the emitter's use-site wrap); anything else passes through.
-    // A spelled-count designated literal is SHORTER than its destination array: C zero-fills the
-    // tail at the destination, so the object grows zeroed slots to the destination extent here.
     fn arr_widen(self: &mut Self, rm: ModuleId, y: Ty, v: IVal) IVal {
         let want_len = self.arr_count(rm, &y, 0, NODE_NONE, 0, null, null);
         let vid = v.i as u32;
@@ -6622,7 +5987,7 @@ extend Interp {
         let it = *self.p().module_ast_const(rm).instance(y.as_data.inst);
         let dv = self.decl_view(it.module, it.decl);
         if dv.fp < 0 || dv.fl < 0 {
-            return v; // not a slice-family destination
+            return v;
         }
         let vid = v.i as u32;
         if !self.obj_valid(vid) {
@@ -6631,10 +5996,10 @@ extend Interp {
         let n = {
             let op = self.obj_ref(vid);
             if op.dm == it.module && op.dn == it.decl {
-                return v; // already the view
+                return v;
             }
             if op.dn != NODE_NONE || op.heap != 0 || op.is_enum != 0 || op.clos != 0 {
-                return v; // only shapeless (array) objects wrap
+                return v;
             }
             op.slots.len() as i64
         };
@@ -6646,8 +6011,6 @@ extend Interp {
         return v;
     }
 
-    // A Slice/SliceMut view struct over storage (obj, off) with `n` elements; the decl comes
-    // from the resolved slice type. IV_NONE = untranslatable target.
     fn slice_view(self: &mut Self, m: ModuleId, sty: TypeId, obj: u32, off: u32, n: i64) IVal {
         let mut rm: ModuleId = 0;
         let mut rt = TYPE_NONE;
@@ -6687,8 +6050,6 @@ extend Interp {
         return IVal { kind: IV_OBJ, tm: m, ty: sty, i: so, f: 0.0 };
     }
 
-    // The byte contents of a `str` value: a literal decodes its span, a view struct reads its
-    // ptr block. False = not a str-shaped value (or an unreadable one).
     fn str_bytes(self: &mut Self, v: IVal, out: &mut Vector<u8>) bool {
         let mut sv = v;
         if sv.kind == IV_STR {
@@ -6718,7 +6079,6 @@ extend Interp {
         return self.ptr_bytes(pv, lv, out);
     }
 
-    // The `lv` bytes pointer `pv` addresses, appended to `out`; false when they are not all known.
     fn ptr_bytes(self: &mut Self, pv: IVal, lv: IVal, out: &mut Vector<u8>) bool {
         if lv.kind != IV_INT || lv.i < 0 {
             return false;
@@ -6747,11 +6107,6 @@ extend Interp {
         return true;
     }
 
-    // Resolve a place to (object id, slot). Frame locals live in the frame's env object, so every
-    // resolved place is object-addressed; derefs walk through abstract pointers with the UB ladder.
-    // Address element `idx` past pointer `p` (a `ty` element) into (obj, slot) and its value
-    // into `out`, through the UB ladder: null, freed and out-of-bounds targets trap; a non-null
-    // sentinel is a benign failure unless it names a zero-size cell.
     fn ptr_elem(
         self: &mut Self,
         b: &ir::CoreBody,
@@ -6762,7 +6117,6 @@ extend Interp {
         slot: &mut u32,
         out: &mut IVal,
     ) bool {
-        // No pointer value (a parameter the probe has no value of): no trap is provable.
         if p.kind != IV_PTR {
             return self.fail();
         }
@@ -6773,13 +6127,13 @@ extend Interp {
                     *out = self.obj_ref(*obj).slots[0];
                     return true;
                 }
-                return self.fail(); // sentinel pointer: benign, not provable UB
+                return self.fail();
             }
             self.it_trap(IT_TRAP_UB_NULL_DEREF, "null dereference");
             return false;
         }
         if !self.obj_valid(tid) || self.obj_ref(tid).item == 2 {
-            return self.fail(); // a `static mut` is read and written at run time only
+            return self.fail();
         }
         let td = self.obj_ref(tid).dead;
         if td != 0 {
@@ -6787,7 +6141,6 @@ extend Interp {
         }
         let no = pv_off(p) as i64 + idx;
         if no < 0 || no as usize >= self.obj_ref(tid).slots.len() {
-            // Past a member array: the enclosing object's scalars, as C lays them out.
             let fe = self.flat_elem(tid, no, obj, slot);
             if fe == FE_OK {
                 *out = self.obj_ref(*obj).slots[(*slot) as usize];
@@ -6805,13 +6158,6 @@ extend Interp {
         return true;
     }
 
-    // Slot `no` of object `tid` past its slots, where `tid` is held by value in a slot of another
-    // object (a member array, the element of an array of structs): the scalar `no` places after slot
-    // 0 in the outermost holder (not a frame, a closure environment or an item cell), counted in
-    // member order. C lays out a run of one scalar type with no gap, so when every scalar from slot 0
-    // to it has slot 0's type the pointer reaches that element in memory: FE_OK, `obj` and `slot` set.
-    // FE_OUT when the element is outside the outermost holder; FE_UNKNOWN when a scalar's type does
-    // not resolve here or differs (its bytes are not modeled).
     const fn flat_elem(self: &Self, tid: u32, no: i64, obj: &mut u32, slot: &mut u32) u8 {
         let mut root = tid;
         for _ in 0..16 {
@@ -6862,8 +6208,6 @@ extend Interp {
         return FE_OK;
     }
 
-    // The live object that holds object `id` by value in a slot, or 0: a frame, a closure environment
-    // and an item cell hold variables, not members.
     const fn holder_of(self: &Self, id: u32) u32 {
         for o in 1..self.objs_live as u32 + 1 {
             let ob = self.obj_ref(o);
@@ -6880,8 +6224,6 @@ extend Interp {
         return 0;
     }
 
-    // The scalar slots of object `o` and of the objects its slots hold, in member order, as
-    // object << 32 | slot.
     const fn leaves_of(self: &Self, o: u32, out: &mut Vector<u64>, depth: u32) {
         if !self.obj_valid(o) || depth > 16 {
             return;
@@ -6902,8 +6244,6 @@ extend Interp {
         *obj = env;
         *slot = pl.base;
         if b.local(pl.base).storage == ir::LS_STATIC_REF {
-            // a referenced item: its place is its cell, which the local slot points at from the
-            // first touch on, so projections read through it like any other local
             let mut cref = self.obj_ref(env).slots[pl.base as usize];
             if cref.kind == IV_NONE {
                 let cell = self.item_cell(b.local(pl.base).item);
@@ -6916,14 +6256,12 @@ extend Interp {
             *obj = pv_obj(cref);
             *slot = 0;
             if self.obj_ref(*obj).item == 2 {
-                return self.fail(); // a `static mut` is read and written at run time only
+                return self.fail();
             }
         }
         let mut cur = self.obj_ref(*obj).slots[(*slot) as usize];
         for i in 0..pl.proj_len {
             let pj = b.proj(pl.proj_start + i);
-            // a string literal materializes into its object form the moment a projection reads
-            // through it (identity is preserved by writing the object back)
             if cur.kind == IV_STR {
                 let sv = self.str_materialize(cur.tm, cur);
                 if self.failed || sv.kind != IV_OBJ {
@@ -6934,14 +6272,11 @@ extend Interp {
             }
             if pj.kind == ir::PJ_DEREF {
                 if cur.kind == IV_OBJ {
-                    // an aggregate handle IS its referent (object ids alias like refs)
                     if i + 1 == pl.proj_len {
                         self.deref_obj = cur.i as u32;
                     }
                     continue;
                 }
-                // the UB ladder, WITHOUT requiring the target initialized (a store through the
-                // pointer addresses uninitialized storage legitimately)
                 if cur.kind != IV_PTR {
                     return self.fail();
                 }
@@ -6957,8 +6292,6 @@ extend Interp {
                     is_union = true;
                 }
                 if pj.sub != NODE_NONE {
-                    // owner decl comes from the CURRENT object's identity when it has one, else
-                    // from the value's type
                     let mut dm: ModuleId = 0;
                     let mut dn = NODE_NONE;
                     if cur.kind == IV_OBJ {
@@ -6998,8 +6331,6 @@ extend Interp {
                 }
                 idx = iv.i;
             } else if pj.kind == ir::PJ_DOWNCAST {
-                // payload slots follow the tag: slot k of variant payload = 1 + k, resolved by the
-                // following field projection; the downcast itself just checks the object
                 if cur.kind != IV_OBJ {
                     return self.fail();
                 }
@@ -7008,8 +6339,6 @@ extend Interp {
                 return self.fail();
             }
             if cur.kind == IV_OBJ && (pj.kind == ir::PJ_INDEX_CONST || pj.kind == ir::PJ_INDEX_OP) {
-                // subscripting a length-carrying view (str/Slice/SliceMut/Vector) or an Array
-                // routes through its storage member, exactly as cemit subscripts `.ptr`/`.data`
                 let vid = cur.i as u32;
                 if self.obj_valid(vid) && self.obj_ref(vid).dn != NODE_NONE {
                     let vdm = self.obj_ref(vid).dm;
@@ -7034,16 +6363,12 @@ extend Interp {
                 }
             }
             if idx >= 0 && cur.kind == IV_PTR && (pj.kind == ir::PJ_INDEX_CONST || pj.kind == ir::PJ_INDEX_OP) {
-                // p[i] through a pointer VALUE: address (p.obj, p.off + i) with the UB ladder
                 if !self.ptr_elem(b, cur, idx, pj.ty, obj, slot, &mut cur) {
                     return false;
                 }
                 continue;
             }
             if idx >= 0 && cur.kind != IV_OBJ && cur.kind != IV_NONE && (pj.kind == ir::PJ_INDEX_CONST || pj.kind == ir::PJ_INDEX_OP) {
-                // pointer-style element addressing: the index moves the SLOT position within the
-                // addressed object's storage (the abstract heap is slot-indexed); an UNINITIALIZED
-                // base is unknown storage, a benign failure, never a provable OOB
                 if !self.obj_valid(*obj) {
                     return self.fail();
                 }
@@ -7073,7 +6398,6 @@ extend Interp {
             if !self.obj_valid(id) {
                 return self.fail();
             }
-            // enum payload objects store the tag at slot 0
             let mut base_slot = idx;
             if self.obj_ref(id).is_enum != 0 {
                 base_slot = idx + 1;
@@ -7086,19 +6410,10 @@ extend Interp {
                 }
                 return false;
             }
-            // a union read through a member other than the one written is refused; the write
-            // path re-marks the active member after resolution. A plain read or write of a scalar
-            // member while another scalar is active (`f64_bits`) resolves to the active one, the
-            // member asked for in `pun_slot`, and the caller retypes the bits.
             let uact0 = self.obj_ref(id).uactive;
             if is_union && uact0 >= 0 && uact0 != base_slot as i32 && self.obj_ref(id).slots[base_slot as usize].kind == IV_NONE && self.obj_ref(
                 id,
             ).slots[uact0 as usize].kind == IV_INT && (!self.pun_ok || i + 1 != pl.proj_len) {
-                // Storage that holds no value yet (`Uninit`: a scalar placeholder written, the member
-                // asked for never): the member becomes the active one, zero-filled as C's storage, and
-                // its parts are written through it. A Box has no zero: the evaluation stops.
-                // `zero_field` makes objects, which may move every object: it takes copies of the
-                // instance arguments, and the object is found again after it.
                 let mut zam: [ModuleId; OBJ_ARGS] = [[0] = 0];
                 let mut zat: [TypeId; OBJ_ARGS] = [[0] = TYPE_NONE];
                 let zn = self.obj_ref(id).nargs;
@@ -7134,9 +6449,6 @@ extend Interp {
         return true;
     }
 
-    // A zero-sized pointee behind a sentinel pointer (`alignof(T) as *mut T`) has no storage: every
-    // such place resolves to one shared cell, so loads, stores and borrows of zero-sized values
-    // through it evaluate. False for a pointee with a size (the caller's benign failure stands).
     fn zst_cell(self: &mut Self, b: &ir::CoreBody, ty: TypeId, obj: &mut u32, slot: &mut u32) bool {
         let mut m: ModuleId = 0;
         let mut t = TYPE_NONE;
@@ -7179,8 +6491,6 @@ extend Interp {
         return self.repun(v, b.module, pl.ty);
     }
 
-    // Scalar `v` of the active union member read as `(m, t)`, another member of its width: its bits
-    // retyped (an f64 as a u64, a u32 as an f32). A width that differs is no compile-time value.
     fn repun(self: &mut Self, v: IVal, m: ModuleId, t: TypeId) IVal {
         let mut sb = BuiltinType::BT_COUNT;
         let mut db = BuiltinType::BT_COUNT;
@@ -7188,22 +6498,17 @@ extend Interp {
             return self.bail();
         }
         let pw = self.pw();
-        // `bt_bits` measures the integers; an f32 is 32 bits, an f64 64.
         let ws = pick(sb == BuiltinType::BT_F32, 32, bt_bits(sb, pw));
         let wd = pick(db == BuiltinType::BT_F32, 32, bt_bits(db, pw));
         if ws != wd {
             return self.bail();
         }
-        // A NaN that an operation made has no fixed sign or payload: the target picks them.
         if self.pa_on && v.kind == IV_FLOAT && v.f != v.f {
             return self.bail();
         }
         return Interp::bits_lane(Interp::lane_bits(v, sb, pw), db, m, t, pw);
     }
 
-    // Scalar `v` read from or written to place `pid`, typed by the place: the PLACE's checked type
-    // is authoritative, as a literal may carry its own (pre-adoption) type, and width-sensitive ops
-    // and pointer views of the stored slot derive widths from it.
     fn place_typed(self: &Self, b: &ir::CoreBody, pid: ir::PlaceId, v: IVal) IVal {
         if v.kind != IV_INT && v.kind != IV_FLOAT {
             return v;
@@ -7246,11 +6551,8 @@ extend Interp {
             return;
         }
         if self.pun_slot >= 0 {
-            // A write through another scalar member makes that member the active one.
             slot = self.pun_slot as u32;
         }
-        // A reference-typed local binds an aggregate handle without a copy, as a reference-typed
-        // parameter does (`run`): the handle is the reference.
         if v.kind == IV_OBJ && obj == env && pl.proj_len == 0 && self.ref_like(b.module, pl.ty) {
             self.obj_mut(env).slots.set(slot as usize, v);
             return;
@@ -7261,8 +6563,6 @@ extend Interp {
             return;
         }
         if target != 0 && cv.kind == IV_OBJ && cv.i as u32 != target {
-            // `*r = v` through an aggregate handle: the referent takes v's contents in place, so
-            // the caller's binding the handle aliases sees them.
             let sid = cv.i as u32;
             if !self.obj_valid(target) || !self.obj_valid(sid) || self.obj_ref(target).slots.len() != self.obj_ref(sid).slots.len() {
                 self.failed = true;
@@ -7281,7 +6581,6 @@ extend Interp {
             self.failed = true;
             return;
         }
-        // a union member write marks the active member
         let ou = self.obj_ref(obj).uactive;
         let odn = self.obj_ref(obj).dn;
         let odm = self.obj_ref(obj).dm;
@@ -7291,8 +6590,6 @@ extend Interp {
         self.store(obj, slot as usize, cv);
     }
 
-    // Whether type `ty` of module `m` is a reference or a pointer: an aggregate handle of that type
-    // is the reference, aliasing its referent.
     fn ref_like(self: &Self, m: ModuleId, ty: TypeId) bool {
         let mut rm: ModuleId = 0;
         let mut rt = TYPE_NONE;
@@ -7308,8 +6605,6 @@ extend Interp {
         return a.at_const(dn).kind == NodeKind::NODE_STRUCT && a.ext_agg(dn).is_union;
     }
 
-    // ---- operands and rvalues ---------------------------------------------------------------------
-
     fn operand(self: &mut Self, b: &ir::CoreBody, env: u32, opid: ir::OperandId) IVal {
         let op = b.operand(opid);
         if op.kind == ir::OP_COPY || op.kind == ir::OP_MOVE {
@@ -7321,9 +6616,6 @@ extend Interp {
         }
         let c = b.constant(op.data);
         if c.kind == ir::CK_INT {
-            // Lowering parses every integer and char literal into `c.val` (0 for `null`, past-u64
-            // overflow, or malformed char literals), so only `c.val == 0` with a non-empty span needs
-            // source inspection.
             if c.val != 0 || c.raw.end <= c.raw.start {
                 return iv_int(b.module, c.ty, c.val);
             }
@@ -7331,7 +6623,6 @@ extend Interp {
             if c.raw.end == c.raw.start + 1 && c.raw.start as usize < s0n.len() && s0n.byte_at(c.raw.start as usize) == 48 {
                 return iv_int(b.module, c.ty, 0);
             }
-            // `null` IS the abstract null pointer, whatever type the record coalesced to
             if c.raw.end as usize <= s0n.len() && s0n.slice(c.raw.start as usize, c.raw.end as usize) == "null" {
                 return iv_ptr(b.module, c.ty, 0, 0);
             }
@@ -7359,7 +6650,6 @@ extend Interp {
             if sp.end <= sp.start || sp.end as usize > s0.len() {
                 return self.bail();
             }
-            // An f32 literal rounds once from its text, as the emitted `f`-suffixed C literal does.
             let mut tb = BuiltinType::BT_F64;
             let _ = self.bt_of(b.module, c.ty, &mut tb);
             return switch float_literal_value(s0, sp, tb == BuiltinType::BT_F32) {
@@ -7370,7 +6660,6 @@ extend Interp {
         if c.kind == ir::CK_FBITS {
             let mut tb = BuiltinType::BT_F64;
             let _ = self.bt_of(b.module, c.ty, &mut tb);
-            // `bits_lane`: an f32 NaN keeps its bits.
             return Interp::bits_lane(c.val as u64, tb, b.module, c.ty, self.pw());
         }
         if c.kind == ir::CK_BYTES {
@@ -7382,7 +6671,6 @@ extend Interp {
         }
         if c.kind == ir::CK_STR {
             let sp = c.raw;
-            // `f` carries the literal form: token type | seg << 8 (the lowering encodes it)
             let v = IVal {
                 kind: IV_STR,
                 tm: b.module,
@@ -7390,7 +6678,6 @@ extend Interp {
                 i: sp.start as i64 << 32 | sp.end as i64,
                 f: c.val as f64,
             };
-            // A literal's pointer (`"text".ptr()`): the address of its bytes.
             let pa = self.p().module_ast_const(b.module);
             if c.ty != TYPE_NONE && pa.type_at(c.ty).kind == TypeKind::TYPE_POINTER {
                 return self.str_materialize(b.module, v);
@@ -7414,8 +6701,6 @@ extend Interp {
             if l.kind == IV_OBJ && rv.c != TokenType::EqualEqual as u8 && rv.c != TokenType::BangEqual as u8 {
                 return self.vec_rvalue(b, &rv, l, r, none());
             }
-            // A comparison of a type parameter's values that are floats: their `Eq` and `Ord`, the total
-            // order of the encodings.
             if l.kind == IV_FLOAT && r.kind == IV_FLOAT && ir::generic_cmp(&rv) {
                 let mut tb = BuiltinType::BT_F64;
                 let _ = self.bt_of(l.tm, l.ty, &mut tb);
@@ -7445,7 +6730,6 @@ extend Interp {
             let mut rm: ModuleId = 0;
             let mut rt = TYPE_NONE;
             if v.kind == IV_INT && self.rty(b.module, rv.target, &mut rm, &mut rt) {
-                // A mask's `!`: its N lane bits flipped, the bits above them kept 0.
                 let ty = *self.p().module_ast_const(rm).type_at(rt);
                 if ty.kind == TypeKind::TYPE_MASK {
                     let n = self.arr_count(rm, &ty, 0, NODE_NONE, 0, null, null) as u64;
@@ -7483,19 +6767,15 @@ extend Interp {
                 return self.vec_rvalue(b, &rv, v, none(), none());
             }
             if rv.b == ir::CAST_SIMD_ARRAY {
-                // A vector is its array of lanes: a copy of the object, retyped.
                 let cv = self.obj_clone(v, 0);
                 if cv.kind != IV_OBJ {
                     return self.bail();
                 }
-                // The type grounded in the frame (`Simd<u64, 2>::to_array` gives a `[u64; 2]`, not the
-                // template's `[T; N]`): a constant spells its C type from it.
                 let tt = self.vty(b, rv.target);
                 self.vec_tag(cv.i as u32, b.module, tt);
                 return IVal { kind: cv.kind, tm: b.module, ty: tt, i: cv.i, f: 0.0 };
             }
             if rv.b == ir::CAST_MASK_BITS {
-                // The mask's storage integer either way: `u64`, or the lane bits truncated to it.
                 let mut rm: ModuleId = 0;
                 let mut rt = TYPE_NONE;
                 if v.kind != IV_INT || !self.rty(b.module, rv.target, &mut rm, &mut rt) {
@@ -7510,7 +6790,6 @@ extend Interp {
                 return iv_int(b.module, rv.target, bits as i64);
             }
             if rv.b == ir::CAST_UNCHECKED {
-                // Undefined at run time for NaN or a truncation outside the target: an error here.
                 let mut tb = BuiltinType::BT_I64;
                 if v.kind != IV_FLOAT || !self.bt_of(b.module, rv.target, &mut tb) {
                     return self.bail();
@@ -7531,10 +6810,9 @@ extend Interp {
                 return self.cast(v, b.module, rv.target);
             }
             if rv.b != ir::CAST_NUMERIC {
-                return self.bail(); // coerce-from conversions never fold here
+                return self.bail();
             }
             if v.kind == IV_FN {
-                // The address the linker gives it.
                 self.it_trap_text(IT_TRAP_UNSUPPORTED, format("a function's address has no compile-time value"));
                 return none();
             }
@@ -7546,7 +6824,6 @@ extend Interp {
             if pl.proj_len == 0 && b.local(pl.base).storage == ir::LS_STATIC_REF && self.p().module_ast_const(it.module).at_const(
                 it.node,
             ).kind == NodeKind::NODE_CONST {
-                // a constant's or static's address is its cell, a `static mut`'s too
                 let cell = self.item_cell(it);
                 if cell == 0 {
                     return none();
@@ -7653,7 +6930,6 @@ extend Interp {
                 if op == null {
                     return self.bail();
                 }
-                // a length-carrying view struct answers its logical `len` field, not its slot count
                 if unsafe (*op).dn != NODE_NONE {
                     let dv = self.decl_view(unsafe (*op).dm, unsafe (*op).dn);
                     let pi = dv.fp;
@@ -7675,8 +6951,6 @@ extend Interp {
             return self.bail();
         }
         if rv.kind == ir::RV_SLICE {
-            // base[lo..hi]: a view over the container's storage. The container is an array
-            // object or an existing view (str/slice struct with ptr+len).
             let mut cv2 = self.read_place(b, env, rv.a);
             if cv2.kind == IV_STR {
                 cv2 = self.str_materialize(cv2.tm, cv2);
@@ -7692,7 +6966,6 @@ extend Interp {
             if !self.obj_valid(cid) {
                 return self.bail();
             }
-            // storage + total length: a view struct redirects to its ptr block
             let mut sobj = cid;
             let mut soff: u32 = 0;
             let mut total = self.obj_ref(cid).slots.len() as i64;
@@ -7730,7 +7003,7 @@ extend Interp {
                 hi = hv2.i;
             }
             if (rv.c & 1) != 0 {
-                hi += 1; // inclusive end
+                hi += 1;
             }
             if lo < 0 || hi < lo || hi > total {
                 return self.trap_none(IT_TRAP_UB_OOB, "out-of-bounds access");
@@ -7743,7 +7016,6 @@ extend Interp {
         }
         if rv.kind == ir::RV_DISCRIMINANT {
             let mut v = self.read_place(b, env, rv.a);
-            // the discriminant reads through references implicitly (the emitter derefs by type)
             let mut peel = 0;
             while v.kind == IV_PTR && peel < 3 {
                 let mut lv = none();
@@ -7768,15 +7040,12 @@ extend Interp {
         }
         if rv.kind == ir::RV_INTRINSIC {
             if rv.c == ir::IN_SAFEPOINT {
-                // a runtime preemption marker: nothing to evaluate
                 return IVal { kind: IV_UNIT, tm: b.module, ty: rv.target, i: 0, f: 0.0 };
             }
             if rv.c == ir::IN_SAFEPOINT_C {
-                // no task exists at compile time: the combined safepoint never cancels
                 return iv_int(b.module, rv.target, 0);
             }
             if rv.c == ir::IN_CHUNK {
-                // no tick budget at compile time: one chunk runs to the loop's end
                 return self.operand(b, env, b.oper_arg((rv.a + 1) as usize));
             }
             if rv.c == ir::IN_LIKELY || rv.c == ir::IN_UNLIKELY || rv.c == ir::IN_DECLASSIFY {
@@ -7799,7 +7068,6 @@ extend Interp {
                 return self.trap_none(IT_TRAP_UNSUPPORTED, "a return address has no compile-time value");
             }
             if rv.c == ir::IN_VOLATILE_LOAD || rv.c == ir::IN_NT_LOAD {
-                // At compile time a volatile or non-temporal access is an ordinary one.
                 let pv = self.operand(b, env, b.oper_arg(rv.a as usize));
                 let mut v = none();
                 if self.failed || !self.loadp(pv, &mut v) {
@@ -7937,7 +7205,6 @@ extend Interp {
                 }
             }
             if rv.c == ir::IN_BOUNDS || rv.c == ir::IN_BOUNDS_PROVEN {
-                // PROVEN keeps the identical check here: CTFE catches a false proof as a trap
                 let iv = self.operand(b, env, b.oper_arg(rv.a as usize));
                 let lv = self.operand(b, env, b.oper_arg((rv.a + 1) as usize));
                 if iv.kind != IV_INT || lv.kind != IV_INT {
@@ -8003,13 +7270,11 @@ extend Interp {
                 }
                 let v = pick(rv.c != ir::IN_SIZEOF, l.align, l.size);
                 if rv.c == ir::IN_DANGLING {
-                    // `dangling::<T>()` is `alignof(T) as *mut T`: the storage-free sentinel cast_pointer folds
                     return iv_ptr(b.module, rv.target, 0, v as u32);
                 }
                 return iv_int(b.module, rv.target, v as i64);
             }
             if rv.c == ir::IN_ZEROED {
-                // the zeroed type IS the result type
                 let mut zm: ModuleId = 0;
                 let mut zt = TYPE_NONE;
                 if !self.rty(b.module, rv.target, &mut zm, &mut zt) {
@@ -8036,7 +7301,6 @@ extend Interp {
                 for k in 0..nm.len() {
                     bytes.push(nm.as_str().byte_at(k));
                 }
-                // a name is static data: evaluation-wide storage
                 let l0 = self.lvl;
                 self.lvl = 0;
                 let v = self.str_object(b.module, rv.target, &mut bytes);
@@ -8075,7 +7339,6 @@ extend Interp {
             }
             if rv.c == ir::IN_CUSTOM_ATTR || rv.c == ir::IN_CUSTOM_ATTRS || rv.c == ir::IN_ANNOTATED || rv.c == ir::IN_ANNOTATED_FNS {
                 if rv.c == ir::IN_ANNOTATED || rv.c == ir::IN_ANNOTATED_FNS {
-                    // Whole-package discovery waits until every module has finished typechecking.
                     if self.cur_item != loader::ITEM_NONE {
                         return self.bail();
                     }
@@ -8120,7 +7383,6 @@ extend Interp {
                 return v;
             }
             if rv.c == ir::IN_TYPE_INFO {
-                // rv.b = T; the result type names the TypeInfo decl
                 let mut tm2: ModuleId = 0;
                 let mut tt2 = TYPE_NONE;
                 if !self.rty(b.module, rv.b, &mut tm2, &mut tt2) {
@@ -8133,7 +7395,6 @@ extend Interp {
                 if yt.kind != TypeKind::TYPE_STRUCT {
                     return self.bail();
                 }
-                // a descriptor is static data: evaluation-wide storage
                 let l0 = self.lvl;
                 self.lvl = 0;
                 let v = self.type_info_decl(b.module, yt.module, yt.as_data.decl, rv.target, tm2, tt2);
@@ -8158,12 +7419,10 @@ extend Interp {
             let mut vpos0: i32 = 0;
             let en0 = self.variant_enum(rv.item.module, rv.item.node, &mut vpos0);
             if !self.p().module_ast_const(rv.item.module).enum_has_payload(en0) {
-                // a bare enum's variant IS its integer value (a C enum constant)
                 return iv_int(b.module, rv.target, tagv);
             }
             is_enum = true;
         }
-        // decl identity (and the user-free screen) ride the object for structs and enums
         let mut dm: ModuleId = 0;
         let mut dn = NODE_NONE;
         let mut nargs: u8 = 0;
@@ -8188,8 +7447,6 @@ extend Interp {
                     dn = it2.decl;
                     nargs = it2.n;
                     for gi in 0..nargs {
-                        // instance args resolve through the window: a generic frame's literal
-                        // spells its instance with the frame's own parameters
                         let mut gm2: ModuleId = 0;
                         let mut gt2 = TYPE_NONE;
                         if self.rty_arg(am0, it2.args[gi as usize], &mut gm2, &mut gt2) {
@@ -8203,7 +7460,6 @@ extend Interp {
                 }
             }
             if rv.c == ir::AGG_VARIANT {
-                // the owning enum decl; its instance args when the target names that enum
                 let mut vpos: i32 = 0;
                 let en = self.variant_enum(rv.item.module, rv.item.node, &mut vpos);
                 if dm != rv.item.module || dn != en {
@@ -8217,7 +7473,7 @@ extend Interp {
             }
         }
         if dn != NODE_NONE && (rv.c != ir::AGG_VARIANT || rv.b != 0) && self.user_free(dm, dn) {
-            return self.bail(); // a user-free value never folds; a payload-less variant owns nothing
+            return self.bail();
         }
         let mut nslots = rv.b;
         if is_enum {
@@ -8255,13 +7511,10 @@ extend Interp {
         for i in 0..rv.b {
             let opid = b.oper_arg((rv.a + i) as usize);
             if opid == ir::IR_NONE {
-                // an omitted member zero-fills (C initializer semantics); a union's inactive
-                // members stay empty, an unresolvable field type stays empty (reads bail)
                 let mut z = none();
                 if !is_union2 && dn != NODE_NONE && !is_enum {
                     z = self.zero_field(dm, dn, nargs, &am[0], &at[0], i);
                 } else if rv.c == ir::AGG_ARRAY && aet != TYPE_NONE {
-                    // a designated array literal's hole zero-fills the same way
                     z = self.zero_of(aem, aet, 0);
                 }
                 self.failed = false;
@@ -8290,7 +7543,6 @@ extend Interp {
                     }
                 }
             }
-            // a short designated array literal grows to the FIELD's extent (C zero-fills there)
             if cv.kind == IV_OBJ && !is_union2 && dn != NODE_NONE && !is_enum {
                 let mut fm3: ModuleId = 0;
                 let mut ft3 = TYPE_NONE;
@@ -8308,8 +7560,6 @@ extend Interp {
         return IVal { kind: IV_OBJ, tm: b.module, ty: self.vty(b, rv.target), i: id, f: 0.0 };
     }
 
-    // The type a value built in the active frame carries: `t` (pool `b.module`) grounded when it names
-    // the frame's parameters (`[T; 2]`, `[T::Output; 2]`), so a captured static spells a concrete type.
     fn vty(self: &Self, b: &ir::CoreBody, t: TypeId) TypeId {
         let mut g = t;
         if t != TYPE_NONE && !self.p().module_ast_const(b.module).type_concrete(t) && !self.ground_i(
@@ -8324,8 +7574,6 @@ extend Interp {
         return g;
     }
 
-    // The zero value of field `ord` of decl (dm, dn) under instance args: resolves the field
-    // type through the args, a symbolic `[T; N]` length included.
     fn zero_field(
         self: &mut Self,
         dm: ModuleId,
@@ -8344,7 +7592,6 @@ extend Interp {
         if da.type_valid(ft) {
             let y = *da.type_at(ft);
             if y.arr_sym() || y.kind == TypeKind::TYPE_ARRAY && da.type_at(y.as_data.arr.elem).kind == TypeKind::TYPE_GENERIC {
-                // a symbolic length or a generic element folds through the decl's own parameter bindings
                 let a0 = self.p().module_ast_const(dm);
                 let nlen = self.arr_count(fm, &y, dm, dn, nargs, am, at);
                 if nlen <= 0 {
@@ -8353,8 +7600,6 @@ extend Interp {
                 let lv = iv_int(0, Ast::builtin(BuiltinType::BT_USIZE), nlen);
                 let mut em2: ModuleId = fm;
                 let mut et2 = y.as_data.arr.elem;
-                // the element resolves through the DECL's own parameter list (the frame window
-                // binds the extend's params, not the struct's)
                 let ey = *da.type_at(et2);
                 if ey.kind == TypeKind::TYPE_GENERIC {
                     let gi2 = gen_index(a0, dn, nargs, ey.as_data.decl);
@@ -8380,7 +7625,6 @@ extend Interp {
         return self.zero_of(fm, ft, 0);
     }
 
-    // The declared type of field ordinal `ord` of (dm, dn), resolved through the instance args.
     fn agg_field_type(
         self: &Self,
         dm: ModuleId,
@@ -8419,8 +7663,6 @@ extend Interp {
         return true;
     }
 
-    // The integer value of enum variant `vd`: explicit discriminants set the counter, the rest
-    // follow C rules (previous + 1).
     fn variant_value(self: &mut Self, vd: DefId, out: &mut i64) bool {
         if vd.node == NODE_NONE {
             return false;
@@ -8432,8 +7674,6 @@ extend Interp {
         }
         let a = self.p().module_ast_const(vd.module);
         let ms = a.ext(nid).aggregate.members;
-        // the C tag is the running discriminant; the ones after `vd` stay unevaluated,
-        // so a discriminant may name an earlier variant of its own enum
         let mut cur: i64 = 0 - 1;
         for k in 0..ms.len {
             let mid = a.list(ms)[k as usize];
@@ -8448,8 +7688,6 @@ extend Interp {
         return false;
     }
 
-    // The declaration ordinal of the variant of enum `dn` of module `m` whose discriminant is
-    // `tag`; -1 when none has it.
     fn variant_ordinal(self: &mut Self, m: ModuleId, dn: NodeId, tag: i64) i64 {
         let a = self.p().module_ast_const(m);
         let ms = a.ext(dn).aggregate.members;
@@ -8465,9 +7703,7 @@ extend Interp {
         return -1;
     }
 
-    /// The discriminant of enum variant `vid` of module `m` after one of value `prev`: its
-    /// explicit value, folded, else `prev + 1`. False when the explicit value does not fold to an
-    /// integer (the trap, if any, stays set).
+    /// Evaluate enum variant `vid`'s discriminant (`prev + 1` if implicit) into `out`; returns false if an explicit value fails to fold.
     pub(package) fn discr(self: &mut Self, m: ModuleId, vid: NodeId, prev: i64, out: &mut i64) bool {
         let vv = self.p().module_ast_const(m).at_const(vid).as_data.variant.value;
         if vv == NODE_NONE {
@@ -8479,10 +7715,6 @@ extend Interp {
         return v.kind == IV_INT;
     }
 
-    // ---- vector lanes (the scalar rules per lane) ---------------------------------------------------
-
-    // Vector or mask type `(m, t)` resolved: its lane count, and for a vector its lane type `(em, et)`
-    // and lane builtin. False for any other type.
     fn vshape(
         self: &Self,
         m: ModuleId,
@@ -8508,7 +7740,6 @@ extend Interp {
         return *n != 0;
     }
 
-    // The type of operand `k` of vector rvalue `rv` in body `b`.
     const fn vop_ty(b: &ir::CoreBody, rv: &ir::Rvalue, k: u32) TypeId {
         let op = if rv.kind == ir::RV_SIMD {
             b.oper_arg((rv.a + k) as usize)
@@ -8518,7 +7749,6 @@ extend Interp {
         return b.operand(op).ty;
     }
 
-    // Lane `i` of vector value `v`, typed `(em, et)`; none when `v` holds no such lane.
     const fn vlane(self: &Self, v: IVal, i: u64, em: ModuleId, et: TypeId) IVal {
         let oid = v.i as u32;
         if v.kind != IV_OBJ || !self.obj_valid(oid) || i >= self.obj_ref(oid).slots.len() as u64 {
@@ -8530,26 +7760,20 @@ extend Interp {
         return x;
     }
 
-    // Trap at lane `i` of a vector operation: `lane <i>: <msg>` (`ir::lane_trap_msg`), the text of the
-    // emitted C.
     fn lane_trap(self: &mut Self, kind: u8, i: u64, msg: str) IVal {
         self.it_trap_text(kind, format("lane {}: {}", i, msg));
         return none();
     }
 
-    // The exact range check of an integer lane `v` of `vb` against integer type `rb`, as a value
-    // cast between them keeps it: false when `rb` cannot hold the value.
     const fn lane_fits(self: &Self, v: i64, vb: BuiltinType, rb: BuiltinType) bool {
         let pw = self.pw();
         let u64r = bt_unsigned(rb) && bt_bits(rb, pw) == 64;
         if bt_unsigned(vb) && v < 0 {
-            return u64r; // a u64 lane past i64::MAX
+            return u64r;
         }
         return pick(u64r, v >= 0 || bt_unsigned(vb), fits(rb, v, pw));
     }
 
-    // Integer lane operator `op` (RV_BINARY token, or RV_UNARY `-`/`~` with `unary`) on lanes `a`, `c` of
-    // `bt` at lane `i`: the scalar rule (operations.md), trapping as the emitted C does.
     fn lane_int(self: &mut Self, unary: bool, op: u8, a: i64, c: i64, bt: BuiltinType, i: u64) i64 {
         let pw = self.pw();
         let w = bt_bits(bt, pw) as i64;
@@ -8623,7 +7847,6 @@ extend Interp {
         );
     }
 
-    // Unsigned `a op c` (`+ - *`) on 64 bits, wrapped; `o` set when it wrapped.
     const fn lane_uop(op: TokenType, a: i64, c: i64, o: &mut bool) i64 {
         let ua = a as u64;
         let uc = c as u64;
@@ -8642,21 +7865,15 @@ extend Interp {
         return r as i64;
     }
 
-    // `x` rounded to lanes of `bt` (an f32 lane rounds once from the exact f64 result).
     const fn fround(x: f64, bt: BuiltinType) f64 {
         return pick(bt == BuiltinType::BT_F32, x as f32, x);
     }
 
-    // Whether float `x` has its sign bit set.
     const fn fsign(x: f64) bool {
         return f64_bits(x) >> 63 != 0;
     }
 
-    // IEEE 754-2019 minimumNumber (`min`, else maximumNumber) of float lanes `a`, `c`, or with `nan`,
-    // minimum (maximum): the C sequence `emit_vec_lanes` spells.
     const fn fminmax(a: f64, c: f64, min: bool, nan: bool) bool {
-        // A NaN: `minimum`/`maximum` take it, `a` first; `min_num`/`max_num` take the other operand (two
-        // NaNs: the caller quiets `a`).
         if a != a || c != c {
             return pick(nan, a != a, c != c);
         }
@@ -8666,9 +7883,6 @@ extend Interp {
         return Interp::fsign(a) == min;
     }
 
-    // The bits of lane `x` of `bt` (an integer's two's complement, a float's encoding), zero-extended.
-    // An f32 NaN lane made from bits keeps them in `i` (`bits_lane`): its f64 value cannot hold a
-    // signaling NaN.
     const fn lane_bits(x: IVal, bt: BuiltinType, pw: i32) u64 {
         if bt == BuiltinType::BT_F32 {
             if x.f != x.f && x.i >> 32 == 1 {
@@ -8686,7 +7900,6 @@ extend Interp {
         return x.i as u64 & (1u64 << w as u64) - 1;
     }
 
-    // The lane of `bt` with bits `u`, typed `(m, t)`.
     const fn bits_lane(u: u64, bt: BuiltinType, m: ModuleId, t: TypeId, pw: i32) IVal {
         if bt == BuiltinType::BT_F32 {
             let mut v = iv_float(m, t, f32_from_bits(u as u32));
@@ -8701,8 +7914,6 @@ extend Interp {
         return iv_int(m, t, wrap_to(bt, u as i64, pw));
     }
 
-    // Float lane `a` of `bt` with its sign bit cleared (`op` 0, `abs`), flipped (1, `-`) or taken from
-    // lane `s` (2, `copysign`), on the encoding: a NaN keeps its payload.
     const fn fsign_lane(op: u8, a: IVal, s: IVal, bt: BuiltinType, m: ModuleId, t: TypeId, pw: i32) IVal {
         let sb = pick(bt == BuiltinType::BT_F32, 1u64 << 31, 1u64 << 63);
         let x = Interp::lane_bits(a, bt, pw);
@@ -8716,15 +7927,12 @@ extend Interp {
         return Interp::bits_lane(r, bt, m, t, pw);
     }
 
-    // Whether casting lane `a` of `bt` to the lane `d` of `rb` changed its value, or `a` is a NaN
-    // (SIMD_CAST_CHANGED; the predicate `vec_changed_tpl` spells in C).
     fn lane_changed(self: &Self, a: IVal, bt: BuiltinType, d: IVal, rb: BuiltinType) bool {
         let ff = bt == BuiltinType::BT_F32 || bt == BuiltinType::BT_F64;
         let tf = rb == BuiltinType::BT_F32 || rb == BuiltinType::BT_F64;
         if ff && tf {
             return a.f != a.f || d.f != a.f;
         }
-        // The exact float range of the integer side: [lo, hi).
         let ib = pick(ff, rb, bt);
         let iw = bt_bits(ib, self.pw()) - pick(bt_signed(ib), 1i32, 0i32);
         let hi = math::ldexp(1.0, iw);
@@ -8784,14 +7992,11 @@ extend Interp {
         return IVal { kind: IV_OBJ, tm: tm, ty: tt, i: id, f: 0.0 };
     }
 
-    // A vector rvalue over evaluated operands `x0`..`x2`: RV_SIMD, or a lane-wise RV_BINARY, RV_UNARY or
-    // RV_CAST. A vector is its lanes object, a mask its lane bits. The first failing lane traps.
     fn vec_rvalue(self: &mut Self, b: &ir::CoreBody, rv: &ir::Rvalue, x0: IVal, x1: IVal, x2: IVal) IVal {
         let pw = self.pw();
         let c = pick(rv.kind == ir::RV_SIMD, rv.c, 255u8);
         let tm = b.module;
         let tt = self.vty(b, rv.target);
-        // The result's shape, and operand 0's (a vector, or the result's for `iota`).
         let mut rn: u64 = 0;
         let mut rem: ModuleId = 0;
         let mut ret = TYPE_NONE;
@@ -8801,8 +8006,6 @@ extend Interp {
         let mut em: ModuleId = 0;
         let mut et = TYPE_NONE;
         let mut bt = BuiltinType::BT_VOID;
-        // The vector operand: the stored one, the choice's first, else operand 0. Shapes come from the
-        // body's operand types, which resolve under the active frames.
         let vk = pick(c == ir::SIMD_CHOOSE || c == ir::SIMD_STORE_RAW, 1u32, pick(c == ir::SIMD_STORE, 2u32, 0u32));
         let v0 = pick(vk == 1, x1, pick(vk == 2, x2, x0));
         let ok0 = c == ir::SIMD_IOTA || c == ir::SIMD_LOAD || c == ir::SIMD_LOAD_RAW || self.vshape(
@@ -8823,7 +8026,6 @@ extend Interp {
             return self.bail();
         }
         if c == ir::SIMD_LOAD || c == ir::SIMD_STORE || c == ir::SIMD_LOAD_RAW || c == ir::SIMD_STORE_RAW {
-            // The elements through the slice's pointer from the checked start, or through the pointer.
             let mut p = x0;
             let mut at: i64 = 0;
             if c == ir::SIMD_LOAD || c == ir::SIMD_STORE {
@@ -8869,11 +8071,10 @@ extend Interp {
             }
         }
         if c == ir::SIMD_BITCAST {
-            // The bytes in little-endian order (every target is little-endian), regrouped.
             let w = pick(bt == BuiltinType::BT_F32, 32u64, bt_bits(bt, pw) as u64);
             let rw = pick(rbt == BuiltinType::BT_F32, 32u64, bt_bits(rbt, pw) as u64);
             if n * w != rn * rw {
-                return self.bail(); // sizes differ: `bitcast`'s static_assert reports it
+                return self.bail();
             }
             let mut acc: u64 = 0;
             let mut have: u64 = 0;
@@ -8884,7 +8085,7 @@ extend Interp {
                     return self.bail();
                 }
                 if self.pa_on && fl && ln.f != ln.f {
-                    return self.bail(); // a NaN's bits: `repun`
+                    return self.bail();
                 }
                 let lb = Interp::lane_bits(ln, bt, pw);
                 for k in 0..w / 8 {
@@ -8901,7 +8102,6 @@ extend Interp {
             self.vec_tag(id, tm, rv.target);
             return IVal { kind: IV_OBJ, tm: tm, ty: tt, i: id, f: 0.0 };
         }
-        // The cast result's lane shape for the changed-lane mask.
         let mut on: u64 = 0;
         let mut om: ModuleId = 0;
         let mut ot = TYPE_NONE;
@@ -8910,7 +8110,6 @@ extend Interp {
             return self.bail();
         }
         for i in 0..rn {
-            // Lane `i` of operand 0 and of operand 1 (a scalar shift count is the same in every lane).
             let second = c == ir::SIMD_CONCAT && i >= n;
             let li = if c == ir::SIMD_HIGH_HALF {
                 i + rn
@@ -8963,9 +8162,7 @@ extend Interp {
                     return self.bail();
                 }
                 r = pick((x0.i as u64 >> i & 1) != 0, a, alt);
-            } else if c == ir::SIMD_LOW_HALF || c == ir::SIMD_HIGH_HALF || c == ir::SIMD_CONCAT {
-                // `a` is the lane already.
-            } else if c == ir::SIMD_CAST_CHANGED {
+            } else if c == ir::SIMD_LOW_HALF || c == ir::SIMD_HIGH_HALF || c == ir::SIMD_CONCAT {} else if c == ir::SIMD_CAST_CHANGED {
                 let ov = self.vlane(x1, i, om, ot);
                 if ov.kind == IV_NONE {
                     return self.bail();
@@ -8975,14 +8172,12 @@ extend Interp {
                 if cv.kind == IV_NONE {
                     return self.bail();
                 }
-                // `min_num`, `max_num` of two NaNs: `a` with its quiet bit set (IEEE 754 minimumNumber).
                 let q = pick(bt == BuiltinType::BT_F32, 1u64 << 22, 1u64 << 51);
                 r = Interp::bits_lane(Interp::lane_bits(a, bt, pw) | q, bt, rem, ret, pw);
             } else if fl && (c == ir::SIMD_MINIMUM || c == ir::SIMD_MAXIMUM) {
                 if cv.kind == IV_NONE {
                     return self.bail();
                 }
-                // IEEE 754-2019 minimum/maximum: propagate NaN and quiet signaling NaN.
                 r = pick(Interp::fminmax(a.f, cv.f, c == ir::SIMD_MINIMUM, true), a, cv);
                 if r.f != r.f {
                     let q = pick(bt == BuiltinType::BT_F32, 1u64 << 22, 1u64 << 51);
@@ -8992,19 +8187,18 @@ extend Interp {
                 if cv.kind == IV_NONE {
                     return self.bail();
                 }
-                // The chosen operand itself, its NaN bits included, as the C picks it.
                 r = pick(Interp::fminmax(a.f, cv.f, c == ir::SIMD_MIN, false), a, cv);
             } else if fl && (c == ir::SIMD_ABS || c == ir::SIMD_COPYSIGN) {
                 if c == ir::SIMD_COPYSIGN && cv.kind == IV_NONE {
                     return self.bail();
                 }
                 if self.pa_on && c == ir::SIMD_COPYSIGN && cv.f != cv.f {
-                    return self.bail(); // a NaN's sign: `repun`
+                    return self.bail();
                 }
                 r = Interp::fsign_lane(pick(c == ir::SIMD_ABS, 0u8, 2u8), a, cv, bt, rem, ret, pw);
             } else if fl {
                 if self.pa_on && c == ir::SIMD_IS_SIGN_NEG && a.f != a.f {
-                    return self.bail(); // a NaN's sign: `repun`
+                    return self.bail();
                 }
                 let mut bit = none();
                 let x2l = self.vlane(x2, i, em, et);
@@ -9034,10 +8228,6 @@ extend Interp {
         return IVal { kind: IV_OBJ, tm: tm, ty: tt, i: id, f: 0.0 };
     }
 
-    // RV_SIMD codes SIMD_SWIZZLE and up over evaluated operands `x`: rearrangement, reductions, and
-    // the masked and gather memory forms (operand rules: `ir::SR_INDEX` and up). A memory form checks
-    // every active lane before its first access and traps at the lowest failing one; an inactive lane
-    // never touches its element.
     fn vec_lanes(self: &mut Self, b: &ir::CoreBody, rv: &ir::Rvalue, x: &[IVal; 4]) IVal {
         let c = rv.c;
         let tm = b.module;
@@ -9071,7 +8261,7 @@ extend Interp {
         let oob = c == ir::SIMD_SWIZZLE_OOB || c == ir::SIMD_SWIZZLE2_OOB;
         let swz2 = c == ir::SIMD_SWIZZLE2_ZERO || c == ir::SIMD_SWIZZLE2_OOB;
         if (op.rule == ir::SR_INDEX || op.rule == ir::SR_MASKED || op.rule == ir::SR_WIDEN_HALF || op.rule == ir::SR_DOT4 || c == ir::SIMD_SWIZZLE_ZERO || c == ir::SIMD_SWIZZLE2_ZERO || op.rule == ir::SR_MLOAD) && !rvec {
-            return self.bail(); // a vector result that is not a valid vector
+            return self.bail();
         }
         if rvec && !oob {
             id = self.obj_new(rn);
@@ -9080,10 +8270,9 @@ extend Interp {
             }
         }
         if op.rule == ir::SR_INDEX && rv.item.node == ir::IR_NONE {
-            return self.bail(); // a shared generic lowering's list, known per instance only
+            return self.bail();
         }
         if op.rule == ir::SR_INDEX || op.rule == ir::SR_RT_INDEX {
-            // Lane i from the index list or the index vector; past the lanes, zero (or a mask bit).
             let mut cnt = rn;
             let mut im: ModuleId = 0;
             let mut it = TYPE_NONE;
@@ -9123,8 +8312,6 @@ extend Interp {
                 return iv_int(tm, tt, bits as i64);
             }
         } else if op.rule == ir::SR_MASKED {
-            // compress: the active lanes of v from position 0; expand: active lane i takes the next
-            // packed lane. The rest come from `fill`.
             let mut k: u64 = 0;
             for i in 0..n {
                 let vl = self.vlane(x[2], i, em, et);
@@ -9188,8 +8375,6 @@ extend Interp {
         return IVal { kind: IV_OBJ, tm: tm, ty: tt, i: id, f: 0.0 };
     }
 
-    // The masked and gather memory forms of `vec_lanes`: `m` the mask (every lane for `load_or`),
-    // `id` the result's lanes object for a load.
     fn vec_mem(
         self: &mut Self,
         b: &ir::CoreBody,
@@ -9208,10 +8393,7 @@ extend Interp {
         let store = op.rule == ir::SR_MSTORE;
         let v = x[(op.arity - 1) as usize];
         let ptrs = c == ir::SIMD_GATHER_PTR || c == ir::SIMD_SCATTER_PTR;
-        // The unchecked gather keeps the index check here: an active index past the slice is the
-        // caller's broken guarantee, and evaluation traps on it.
         let gat = c == ir::SIMD_GATHER || c == ir::SIMD_SCATTER || c == ir::SIMD_GATHER_UNCHECKED;
-        // The base pointer and the length of a slice; a raw form has no length.
         let mut p = x[0];
         let mut len: u64 = 0;
         if c < ir::SIMD_GATHER_PTR {
@@ -9231,7 +8413,6 @@ extend Interp {
         let start = x[1].i as u64;
         let mut act = m;
         if c == ir::SIMD_LOAD_OR {
-            // The lanes inside the slice are the active ones; none traps.
             act = 0;
             for i in 0..n {
                 if start <= len && i < len - start {
@@ -9282,8 +8463,6 @@ extend Interp {
                 }
                 continue;
             }
-            // The element: lane i of the pointer array, the index vector's lane, the next compressed
-            // position, or start + i.
             let mut base = p;
             let mut at: i64 = 0;
             if ptrs {
@@ -9325,8 +8504,6 @@ extend Interp {
         return IVal { kind: IV_OBJ, tm: tm, ty: tt, i: id, f: 0.0 };
     }
 
-    // The reductions and `dot` of `vec_lanes` over the `n` lanes of `bt` of `x[0]` (and `x[1]`): a
-    // left-to-right fold, the halving tree, the lowest extreme lane, or the exact-result test.
     fn vec_reduce(
         self: &mut Self,
         b: &ir::CoreBody,
@@ -9345,8 +8522,6 @@ extend Interp {
             return iv_bool(tm, tt, !self.exact_fits(c == ir::SIMD_REDUCE_ADD_OVF, x[0], n, em, et, bt));
         }
         if c >= ir::SIMD_ARG_MIN && c <= ir::SIMD_ARG_MAX_NUM {
-            // The lowest lane whose value beats every lane before it; a NaN lane never does, and -0.0
-            // is below +0.0.
             let min = c == ir::SIMD_ARG_MIN || c == ir::SIMD_ARG_MIN_NUM;
             let mut best = n;
             for i in 0..n {
@@ -9376,7 +8551,6 @@ extend Interp {
         if c == ir::SIMD_DOT && !self.bt_of(tm, tt, &mut abt) {
             return self.bail();
         }
-        // The lanes, as the accumulator's type for `dot` (each product rounded or wrapped there).
         let mut l = Vector::<IVal>::new();
         for i in 0..n {
             let mut a = self.vlane(x[0], i, em, et);
@@ -9394,7 +8568,6 @@ extend Interp {
         let add = c == ir::SIMD_REDUCE_ADD || c == ir::SIMD_REDUCE_ADD_ORD || c == ir::SIMD_REDUCE_ADD_TREE || c == ir::SIMD_DOT;
         let mul = c == ir::SIMD_REDUCE_MUL || c == ir::SIMD_REDUCE_MUL_ORD || c == ir::SIMD_REDUCE_MUL_TREE;
         if c == ir::SIMD_REDUCE_ADD_TREE || c == ir::SIMD_REDUCE_MUL_TREE {
-            // Halves: lane i of the lower half with lane i of the upper, until one lane.
             let mut h = n / 2;
             while h != 0 {
                 for i in 0..h {
@@ -9427,7 +8600,6 @@ extend Interp {
             if fl && (add || mul) {
                 acc = self.float_op(acc.f, a.f, pick(add, TokenType::Plus, TokenType::Star) as u32, abt, tm, tt);
             } else if fl {
-                // min_num, max_num, minimum, maximum: the lane rule, the kept operand itself.
                 let lo = c == ir::SIMD_REDUCE_MIN_NUM || c == ir::SIMD_REDUCE_MINIMUM;
                 acc = pick(Interp::fminmax(acc.f, a.f, lo, c >= ir::SIMD_REDUCE_MINIMUM), acc, a);
             } else if c == ir::SIMD_REDUCE_AND || c == ir::SIMD_REDUCE_OR || c == ir::SIMD_REDUCE_XOR {
@@ -9454,9 +8626,6 @@ extend Interp {
         return acc;
     }
 
-    // Whether the exact sum (`add`) or product of the `n` integer lanes of `v` fits their type `bt`.
-    // The sum runs in 128 bits (`hi`:`lo`); a product with no zero lane only grows in magnitude, so
-    // one past 64 bits never fits.
     const fn exact_fits(self: &Self, add: bool, v: IVal, n: u64, em: ModuleId, et: TypeId, bt: BuiltinType) bool {
         let pw = self.pw();
         let w = bt_bits(bt, pw) as u64;
@@ -9482,7 +8651,6 @@ extend Interp {
             lo = lo.wrapping_mul(mag);
         }
         if add {
-            // The exact value hi * 2^64 + lo, in the type's range.
             return pick(sg, hi == lo as i64 >> 63 && fits(bt, lo as i64, pw), hi == 0 && (w == 64 || lo >> w == 0));
         }
         let mut lim = 1u64 << w - 1;
@@ -9492,8 +8660,6 @@ extend Interp {
         return !over && (!sg && lo <= lim || sg && (lo < lim || neg && lo == lim));
     }
 
-    // RV_SIMD code `c` on float lanes `a`, `c2`, `c3` of `bt`: the value, or for a mask code the lane
-    // bit in `bit.i`.
     fn lane_float(self: &Self, c: u8, a: f64, c2: f64, c3: f64, bt: BuiltinType, bit: &mut IVal) f64 {
         let f32l = bt == BuiltinType::BT_F32;
         let mut minn: f64 = 2.2250738585072014e-308;
@@ -9514,8 +8680,6 @@ extend Interp {
         };
         bit.i = pick(set, 1i64, 0i64);
         if c == ir::SIMD_FMA && f32l {
-            // `fmaf`: the product of two f32 lanes is exact in f64, the sum's error exact (two-sum),
-            // and the sum rounded to odd keeps the one f32 rounding.
             let p = a * c2;
             let s = p + c3;
             let bb = s - p;
@@ -9537,8 +8701,6 @@ extend Interp {
         };
     }
 
-    // RV_SIMD code `c` on integer lanes `a`, `c2` of `bt` at lane `i` (result lanes `rb`, typed
-    // `(m, t)`): a lane, or a mask code's bit in `i`. The predicates of `vec_simd_tpl`.
     fn lane_simd_int(
         self: &mut Self,
         c: u8,
@@ -9624,7 +8786,6 @@ extend Interp {
             return iv_int(m, t, pick(a < 0, a.wrapping_neg(), a));
         }
         if c == ir::SIMD_BITREV || c == ir::SIMD_BSWAP {
-            // Bit `j` (byte `j`) moves to `w - 1 - j`.
             let step = pick(c == ir::SIMD_BSWAP, 8u64, 1u64);
             let mut r: u64 = 0;
             let mut j: u64 = 0;
@@ -9650,12 +8811,8 @@ extend Interp {
         return iv_int(m, t, v);
     }
 
-    // ---- arithmetic (pinned semantics) ------------------------------------------------------------
-
     fn binary(self: &mut Self, l: IVal, r: IVal, tok2: u8, m: ModuleId, target: TypeId) IVal {
         if l.kind == IV_INT && r.kind == IV_INT {
-            // unresolved operand/result types degrade exactly like the established evaluator:
-            // BT_COUNT means 64-bit signed arithmetic with no narrowing check
             let mut ob = BuiltinType::BT_COUNT;
             let _ = self.bt_of(l.tm, l.ty, &mut ob);
             let mut rb = BuiltinType::BT_COUNT;
@@ -9674,12 +8831,10 @@ extend Interp {
         }
         let teq0 = tok2 as TokenType;
         let eqop = teq0 == TokenType::EqualEqual || teq0 == TokenType::BangEqual;
-        // pointer equality; a null literal is the int 0, and the abstract null is object id 0
         if l.kind == IV_PTR && r.kind == IV_PTR || eqop && (l.kind == IV_PTR && r.kind == IV_INT && r.i == 0 || l.kind == IV_INT && l.i == 0 && r.kind == IV_PTR) {
             if !eqop {
                 return self.bail();
             }
-            // Two by-reference arguments of a prove run are two objects; the program's may be one.
             if self.pa_on && l.kind == IV_PTR && r.kind == IV_PTR && pv_obj(l) != pv_obj(r) && self.pa_ref(pv_obj(l)) && self.pa_ref(
                 pv_obj(r),
             ) {
@@ -9688,7 +8843,6 @@ extend Interp {
             return iv_bool(m, target, l.i == r.i == (teq0 == TokenType::EqualEqual));
         }
         if l.kind == IV_PTR && r.kind == IV_INT {
-            // pointer arithmetic moves the slot offset
             let t = tok2 as TokenType;
             let mut d = r.i;
             if t == TokenType::Minus {
@@ -9702,7 +8856,6 @@ extend Interp {
             }
             return iv_ptr(m, target, pv_obj(l), no as u32);
         }
-        // `str` equality is a native operator (the emitter compares bytes; so does the engine)
         if eqop && (l.kind == IV_STR || r.kind == IV_STR || l.kind == IV_OBJ && r.kind == IV_OBJ) {
             let mut lb = Vector::<u8>::new();
             let mut rb2 = Vector::<u8>::new();
@@ -9760,13 +8913,11 @@ extend Interp {
         } else if t == TokenType::Slash {
             v = a / c;
         } else if t == TokenType::Percent {
-            // the sign of the dividend, like C's fmod the emitted `%` calls
             v = math::fmod(a, c);
         } else {
             return self.bail();
         }
         if v != v {
-            // The first NaN operand quieted, else the positive quiet NaN (`lir::eval::float_op`).
             v = if a != a {
                 f64_from_bits(f64_bits(a) | 0x8000000000000)
             } else if c != c {
@@ -9810,8 +8961,6 @@ extend Interp {
         target: TypeId,
     ) IVal {
         let t = (tok2 as u8) as TokenType;
-        // A shift and a comparison compute at the left operand's type; every other operator at the result's,
-        // which the checker widened a narrower operand to (`u8 + u64`), as the emitted C does.
         let ob = if t != TokenType::LeftShift && t != TokenType::RightShift && (bt_signed(rb) || bt_unsigned(rb)) {
             rb
         } else {
@@ -9823,9 +8972,6 @@ extend Interp {
             bits = bt_bits(ob, self.pw());
         }
         if t == TokenType::EqualEqual || t == TokenType::BangEqual || t == TokenType::LessThan || t == TokenType::LessThanEqual || t == TokenType::GreaterThan || t == TokenType::GreaterThanEqual {
-            // Each operand's value at its own type (`lb`, `cb`; the other's when one is unknown): an
-            // unsigned value past `i64::MAX` holds negative bits, and the checker widens an operand without
-            // retyping it (`u32 < i64`).
             let xa = cval_exact(a, pick(lb != BuiltinType::BT_COUNT, lb, cb));
             let xc = cval_exact(c, pick(cb != BuiltinType::BT_COUNT, cb, lb));
             let eq = xa == xc;
@@ -9980,7 +9126,6 @@ extend Interp {
         let mut tb = BuiltinType::BT_COUNT;
         let _ = self.bt_of(m, target, &mut tb);
         if t == TokenType::Minus {
-            // signed negation of MIN overflows (the checker rejects unsigned negation)
             if v.i == I64_MIN || tb != BuiltinType::BT_COUNT && !fits(tb, -v.i, self.pw()) {
                 return self.trap_none(IT_TRAP_UB_OVERFLOW, "arithmetic overflow");
             }
@@ -9998,16 +9143,11 @@ extend Interp {
         return self.bail();
     }
 
-    // Pointer-targeted casts keep the abstract pointer; a fresh untyped heap block adopts the
-    // element type the cast names.
     fn cast_pointer(self: &mut Self, v: IVal, m: ModuleId, target: TypeId) IVal {
         if v.kind == IV_INT && v.i == 0 {
             return iv_ptr(m, target, 0, 0);
         }
         if v.kind == IV_INT && v.i > 0 && v.i <= 0xFFFFFFFF {
-            // a positive address literal folds as a storage-free sentinel (object id 0, the
-            // value in the offset): `alignof(T) as *mut T` dangling pointers compare non-null
-            // and round-trip nowhere -- a dereference traps like null
             return iv_ptr(m, target, 0, v.i as u32);
         }
         if v.kind != IV_PTR {
@@ -10042,10 +9182,6 @@ extend Interp {
         if !self.obj_valid(bid) {
             return out;
         }
-        // A pointer to an array or a vector cast to a pointer to its element type addresses the
-        // first element: the array object, not the slot that holds it. Any other view of an
-        // aggregate (a byte pointer across nested arrays or a vector's lanes, a struct's first
-        // field) the slot model cannot follow: no compile-time value, never a provable fault.
         let mut sm: ModuleId = 0;
         let mut st = TYPE_NONE;
         if v.ty != TYPE_NONE && self.rty(v.tm, v.ty, &mut sm, &mut st) {
@@ -10109,11 +9245,6 @@ extend Interp {
         return out;
     }
 
-    // Whether the slot pointer `v` addresses in non-heap block `blk` can be read as type (em, et): a
-    // slot holds one value of its own type, so a view as another scalar type (a `u64`'s bytes
-    // through `*const u8`) has no compile-time value, and stepping such a pointer would walk into
-    // the next slot. The slot's type is its value's, or for an unwritten slot the pointee type of
-    // `v`; an aggregate or an unknown type decides nothing here.
     fn scalar_view(self: &Self, v: IVal, blk: &IObj, em: ModuleId, et: TypeId) bool {
         let off = pv_off(v) as usize;
         let mut sm: ModuleId = 0;
@@ -10153,14 +9284,11 @@ extend Interp {
         return self.teq(sm, st, em, et) || self.is_ubyte(sm, st) && self.is_ubyte(em, et);
     }
 
-    // `u8` or `char`: the two unsigned byte types (C's `char` is unsigned here), which view each
-    // other's storage with the same values.
     const fn is_ubyte(self: &Self, m: ModuleId, t: TypeId) bool {
         let y = *self.p().module_ast_const(m).type_at(t);
         return y.kind == TypeKind::TYPE_BUILTIN && (y.builtin() == BuiltinType::BT_U8 || y.builtin() == BuiltinType::BT_CHAR);
     }
 
-    // Structural type equality across module pools.
     fn teq(self: &Self, ma: ModuleId, ta: TypeId, mb: ModuleId, tb: TypeId) bool {
         if ta == TYPE_NONE || tb == TYPE_NONE {
             return false;
@@ -10209,7 +9337,6 @@ extend Interp {
     }
 
     fn cast(self: &mut Self, v: IVal, m: ModuleId, target: TypeId) IVal {
-        // the target decides the shape: a pointer-typed cast keeps the abstract pointer
         let mut rm: ModuleId = 0;
         let mut rt = TYPE_NONE;
         if self.rty(m, target, &mut rm, &mut rt) {
@@ -10230,7 +9357,6 @@ extend Interp {
             if v.kind == IV_FLOAT {
                 fv = v.f;
             } else if v.kind == IV_INT {
-                // Straight to the target width: an f32 through f64 would round twice.
                 let mut ob = BuiltinType::BT_I64;
                 let _ = self.bt_of(v.tm, v.ty, &mut ob);
                 if tb == BuiltinType::BT_F32 {
@@ -10249,7 +9375,6 @@ extend Interp {
             return iv_float(m, target, fv);
         }
         if v.kind == IV_FLOAT && bt_unbounded(tb) {
-            // `int` and `nat` hold every integer, so no end saturates; past 64 bits this engine holds none.
             let t = math::trunc(v.f);
             if v.f != v.f || t >= 9223372036854775808.0 || t < -9223372036854775808.0 || tb == BuiltinType::BT_NAT && t < 0.0 {
                 return self.bail();
@@ -10257,7 +9382,6 @@ extend Interp {
             return iv_int(m, target, t as i64);
         }
         if v.kind == IV_FLOAT {
-            // saturating: NaN is 0, a value past either end of the target is that end
             let bits = bt_bits(tb, self.pw());
             let t = math::trunc(v.f);
             if v.f != v.f || bt_unsigned(tb) && t <= 0.0 {
@@ -10279,7 +9403,6 @@ extend Interp {
             return iv_int(m, target, t as i64);
         }
         if v.kind == IV_INT && bt_unbounded(tb) {
-            // An unsigned value past `i64::MAX` holds negative bits: an `int` this engine cannot hold.
             let mut sb = BuiltinType::BT_I64;
             let _ = self.bt_of(v.tm, v.ty, &mut sb);
             if bt_unsigned(sb) && v.i < 0 {
@@ -10296,10 +9419,6 @@ extend Interp {
         return self.bail();
     }
 
-    // The extend conforming receiver `(rdm, rdn)` (instance arguments `rn`/`ram`/`rat`) to the
-    // interface of bound-call type `iface` (a `dyn I<args>` of pool `b.module`) with exactly those
-    // arguments, resolved in the active frame, into `out`. False when none is found or an argument
-    // cannot be decided here (the caller refuses to fold).
     fn conf_by_args(
         self: &mut Self,
         b: &ir::CoreBody,
@@ -10348,11 +9467,6 @@ extend Interp {
         return false;
     }
 
-    // The method named like `name` (a span of module `nm`) that extend `ext` itself defines; node
-    // NODE_NONE when it defines none.
-    // The method a call of interface `iface`'s member `callee` named `name` runs on the receiver: the
-    // conformance's own method, never a same-named method of another extend (NODE_NONE: the
-    // conformance runs the default); without a conformance extend, the receiver's method by name.
     fn iface_method(
         self: &mut Self,
         rdm: ModuleId,
@@ -10373,14 +9487,10 @@ extend Interp {
         return self.find_method(rdm, rdn, rb, scope, iface.module, callee, name);
     }
 
-    // Whether interface `iface` is the prelude's interface named `name`.
     const fn rt_iface_is(self: &Self, iface: DefId, name: str) bool {
         return self.p().is_prelude_item(iface, name);
     }
 
-    // The member types of concrete aggregate `(m, t)` (fields, or every variant's payload), each a
-    // concrete type of pool `m` (an instance's member types ground through its arguments), into
-    // `out`. False for another kind of type, or a member type that does not ground.
     fn rt_members(self: &Self, m: ModuleId, t: TypeId, out: &mut Vector<TypeId>) bool {
         out.clear();
         let y = *self.p().module_ast_const(m).type_at(t);
@@ -10432,12 +9542,6 @@ extend Interp {
         return true;
     }
 
-    // Reflection's view of a generic conformance's bounds (`type_info` lists the methods of the
-    // generic conformances that apply): whether concrete type `(m, t)` satisfies interface `iface` as
-    // the checker decides it: `Copy`, `Send` and `Sync` from the type's shape, `Free` by the owner
-    // rule (`Owner::owns`), any other interface through a conformance by target whose parameters'
-    // bounds hold, else through a generic conformance whose bounds hold. A bound's interface
-    // arguments do not take part: the checker reported a conformance with other arguments.
     fn rt_satisfies(self: &mut Self, own: &mut bcf::Owner, m: ModuleId, t: TypeId, iface: DefId, depth: u32) bool {
         if depth > 8 || t == TYPE_NONE {
             return false;
@@ -10474,15 +9578,12 @@ extend Interp {
                 return self.rt_satisfies(own, m, y.as_data.arr.elem, iface, depth + 1);
             }
             if y.kind == TypeKind::TYPE_FUNCTION {
-                // A function pointer captures nothing; a closure is never reflected as a value.
                 return self.p().module_ast_const(y.module).at_const(y.as_data.decl).kind != NodeKind::NODE_CLOSURE;
             }
             if copy && own.owns(DefId { module: 0, node: NODE_NONE }, m, t) {
                 return false;
             }
             if !copy {
-                // An explicit `Send`/`Sync` conformance overrides the members; `UnsafeCell` is never
-                // `Sync`.
                 let mut rdm: ModuleId = 0;
                 let mut rdn = NODE_NONE;
                 if !self.rt_decl_of(m, t, &mut rdm, &mut rdn) {
@@ -10510,7 +9611,6 @@ extend Interp {
             }
             return true;
         }
-        // A conformance by target, its parameters' bounds holding for the instance.
         let mut rdm: ModuleId = 0;
         let mut rdn = NODE_NONE;
         let mut rb = BuiltinType::BT_COUNT;
@@ -10534,11 +9634,9 @@ extend Interp {
                 );
             }
         }
-        // A generic conformance: its target parameter is the type itself.
         return self.rt_blanket_conf(own, m, t, iface, depth).node != NODE_NONE;
     }
 
-    // The prelude marker interface `name` (`Sync`), found beside marker `peer`.
     fn rt_marker(self: &Self, peer: DefId, name: str) DefId {
         let ia = self.p().module_ast_const(peer.module);
         let items = ia.at_const(ia.root).as_data.program.items;
@@ -10555,7 +9653,6 @@ extend Interp {
         return DefId { module: 0, node: NODE_NONE };
     }
 
-    // The declaration behind concrete struct, enum or instance type `(m, t)`.
     const fn rt_decl_of(self: &Self, m: ModuleId, t: TypeId, dm: &mut ModuleId, dn: &mut NodeId) bool {
         let y = *self.p().module_ast_const(m).type_at(t);
         if y.kind == TypeKind::TYPE_STRUCT || y.kind == TypeKind::TYPE_ENUM {
@@ -10572,8 +9669,6 @@ extend Interp {
         return false;
     }
 
-    // Whether every bound of extend `ext`'s parameters holds for its bindings `list` (`rt_satisfies`);
-    // a parameter `list` leaves unbound (one only the interface's arguments name) is not checked.
     fn rt_bounds_hold(self: &mut Self, own: &mut bcf::Owner, ext: DefId, list: &Vector<ISub>, depth: u32) bool {
         let xa = self.p().module_ast_const(ext.module);
         let gens = xa.ext(ext.node).extend_def.generics;
@@ -10607,8 +9702,6 @@ extend Interp {
         return true;
     }
 
-    // The first generic conformance (`ext_blanket`) to `iface` (any interface when node NODE_NONE)
-    // whose bounds hold for concrete type `(m, t)` (`rt_satisfies`); node NODE_NONE when none does.
     fn rt_blanket_conf(self: &mut Self, own: &mut bcf::Owner, m: ModuleId, t: TypeId, iface: DefId, depth: u32) DefId {
         let mut out = Vector::<DefId>::new();
         self.rt_blanket_confs(own, m, t, iface, depth, &mut out);
@@ -10618,8 +9711,6 @@ extend Interp {
         return *out.at(0);
     }
 
-    // Every generic conformance to `iface` (any when node NODE_NONE) whose bounds hold for concrete
-    // type `(m, t)`, in module and item order, into `out`.
     fn rt_blanket_confs(
         self: &mut Self,
         own: &mut bcf::Owner,
@@ -10650,10 +9741,6 @@ extend Interp {
         }
     }
 
-    // The extend conforming the receiver (aggregate `(rdm, rdn)` with instance arguments
-    // `rn`/`ram`/`rat`, or builtin `rb` for node NODE_NONE) to interface `iface` with no interface
-    // arguments; NODE_NONE when none does. Of the extends targeting the declaration, the first whose
-    // target the arguments fit (`extend M<3>` against `extend M<2>`).
     fn conf_ext_of(
         self: &mut Self,
         rdm: ModuleId,
@@ -10670,8 +9757,6 @@ extend Interp {
             rdm as u64
         };
         let key = MKey { callee: iface.module as u64 << 32 | iface.node as u64, recv: mid << 32 | rdn as u64 };
-        // The candidates sit in `conf_pool` from `start`, `n` of them: memoized once every module is
-        // typed, else scanned into the pool's tail and dropped after the search.
         let mut start = self.conf_pool.len();
         let mut n: usize = 0;
         let memo = switch self.conf_memo.get(&key) {
@@ -10690,8 +9775,6 @@ extend Interp {
                 self.conf_pool.push(*found.at(i));
             }
         }
-        // Of those, the first whose parameters' bounds hold (`W<T: Num>` is not `W<bool>`'s), else the
-        // first that fits, as the checker chooses: declaration order does not decide.
         let mut hit = DefId { module: 0, node: NODE_NONE };
         for i in start..start + n {
             let c = *self.conf_pool.at(i);
@@ -10720,8 +9803,6 @@ extend Interp {
         return hit;
     }
 
-    // Every extend conforming declaration `(rdm, rdn)` (builtin `rb` for node NODE_NONE) to `iface`,
-    // in module and item order, into `out`.
     fn conf_ext_scan(
         self: &mut Self,
         rdm: ModuleId,
@@ -10750,8 +9831,6 @@ extend Interp {
         }
     }
 
-    // Index every extend with an interface and a target (and separately every blanket conformance),
-    // rebuilt only when new modules or generative-struct items are added.
     fn ensure_ext_index(self: &mut Self) {
         let p = self.p();
         let ver = p.modules.len() as u64 << 32 | p.gen_synth_items.len() as u64;
@@ -10808,8 +9887,6 @@ extend Interp {
         }
     }
 
-    // Every extend with an interface and a target whose interface is `iface`, in module and item order,
-    // into `out`.
     fn iface_exts(self: &mut Self, iface: DefId, out: &mut Vector<DefId>) {
         self.ensure_ext_index();
         let key = iface.module as u64 << 32 | iface.node as u64;
@@ -10864,7 +9941,6 @@ extend Interp {
         return DefId { module: 0, node: NODE_NONE };
     }
 
-    // The container item of fn `fnode` in module `fm`: 1 = extend, 2 = interface, 0 = top-level.
     fn container_of(self: &mut Self, fm: ModuleId, fnode: NodeId, out: &mut NodeId) i32 {
         let ckey = fm as u64 << 32 | fnode as u64;
         switch self.cont_memo.get(&ckey) {
@@ -10885,12 +9961,6 @@ extend Interp {
         return kd as i32;
     }
 
-    // The receiver's OWN method named like (nm, name): the conformer's override wins over an
-    // interface default. Search order mirrors the established evaluator: the receiver's module,
-    // the calling scope, then (builtin receivers only) every module. `name` is the name of fn
-    // `callee` in module `nm`. The scan walks every extend block of every module for a builtin
-    // receiver, so the result is memoized once every module is typed (before that, an untyped
-    // module's extend targets have no type yet and the answer can still change).
     fn find_method(
         self: &mut Self,
         rdm: ModuleId,
@@ -10981,12 +10051,10 @@ extend Interp {
         return none2;
     }
 
-    /// Index into the captured static groups.
     pub(package) const fn static_at(self: &Self, i: u32) &StaticObj {
         return self.statics.at(i as usize);
     }
 
-    /// Whether `v` is the zero of a C object (an opaque type with a layout, `zero_of`).
     pub(package) const fn c_zero(self: &Self, v: IVal) bool {
         return v.kind == IV_UNIT && v.ty != TYPE_NONE && self.p().module_ast_const(v.tm).type_at(v.ty).kind == TypeKind::TYPE_OPAQUE;
     }
@@ -11002,7 +10070,6 @@ extend Interp {
         return self.cap_fail(base, IT_TRAP_UNSUPPORTED, "constant value cannot be materialized as static data");
     }
 
-    /// A one-slot object holding `v`, typed `(tm, ty)`: the root `capture` takes for a pointer.
     pub(package) fn cell_of(self: &mut Self, v: IVal, tm: ModuleId, ty: TypeId) IVal {
         let c = self.obj_new(1);
         if c == 0 {
@@ -11012,9 +10079,6 @@ extend Interp {
         return IVal { kind: IV_OBJ, tm: tm, ty: ty, i: c, f: 0.0 };
     }
 
-    // The object a pointer's target names, its slot in `off`. A frame has no storage past the
-    // evaluation, so a temporary it holds gets its own: an aggregate is its object, any other value
-    // moves into a one-slot object (`promo`, one per frame slot). 0 when the budget refuses one.
     fn cap_target(self: &mut Self, sv: IVal, off: &mut u32, promo: &mut Map<u64, u32>) u32 {
         let c = pv_obj(sv);
         *off = pv_off(sv);
@@ -11042,12 +10106,8 @@ extend Interp {
         return cell;
     }
 
-    /// Serialize the object graph behind `rootv` (an IV_OBJ) into `statics`: pass A discovers
-    /// pre-order (children pushed in reverse so pop order equals slot order), pass B shapes each
-    /// object, pass C serializes slots and relocations. Object identity is preserved, so shared
-    /// and cyclic pointer graphs survive. With `items`, a pointer into a referenced item's cell
-    /// addresses the emitted item: the cell and the objects its value embeds enter the group as
-    /// path anchors only (`StaticObj.inode`), their contents unserialized.
+    /// Serialize abstract value `rootv` into a self-contained `StaticRes` object graph (`items` anchors
+    /// pointers into referenced static items without re-serializing their contents).
     pub(package) fn capture(self: &mut Self, rootv: IVal, items: bool) StaticRes {
         let bad = StaticRes { ok: false, root: 0 };
         let base = self.statics.len() as u32;
@@ -11058,9 +10118,8 @@ extend Interp {
         }
         let mut ents = Vector::<CapEntry>::with_capacity(nobj + 1);
         cap_grow(&mut ents, nobj);
-        let mut promo = Map::<u64, u32>::new(); // frame slot -> the object its temporary moved into
+        let mut promo = Map::<u64, u32>::new();
         if items {
-            // each object is embedded at most once, so every one enters `walk` at most once
             let mut walk = Vector::<u32>::new();
             for cell in 1..nobj + 1 {
                 if self.obj_ref(cell as u32).item == 0 {
@@ -11114,7 +10173,6 @@ extend Interp {
                 k -= 1;
                 let mut sv = self.obj_ref(oid).slots[k as usize];
                 if anchor {
-                    // an anchor's embedded aggregates name its paths; nothing else is emitted
                     if sv.kind == IV_OBJ {
                         ents[sv.i as usize].embp = oid;
                         ents[sv.i as usize].embs = k;
@@ -11123,7 +10181,6 @@ extend Interp {
                     continue;
                 }
                 if sv.kind == IV_STR {
-                    // a nested string literal materializes into its object form for serialization
                     sv = self.str_materialize(sv.tm, sv);
                     if self.failed || sv.kind != IV_OBJ {
                         return self.cap_unsup(base);
@@ -11158,7 +10215,6 @@ extend Interp {
                             ents[c as usize].hintt = y.as_data.elem;
                         }
                     } else if sv.ty == TYPE_NONE && ents[c as usize].hintt == TYPE_NONE {
-                        // A view's untyped `ptr` points at elements of the view's type argument.
                         let vo_dn = self.obj_ref(oid).dn;
                         let vo_nargs = self.obj_ref(oid).nargs;
                         let vo_dm = self.obj_ref(oid).dm;
@@ -11171,7 +10227,6 @@ extend Interp {
                 }
             }
         }
-        // pass B: shape every discovered object
         let count = order.len();
         for idx in 0..count {
             let oid = order[idx];
@@ -11220,10 +10275,9 @@ extend Interp {
                 }
             } else if op.dn != NODE_NONE && op.clos == 0 && op.item == 0 {
                 g.shape = pick(op.is_enum != 0, SS_ENUM, SS_STRUCT);
-                g.uactive = op.uactive; // a union serializes the one member it holds
+                g.uactive = op.uactive;
                 g.dm = op.dm;
                 g.dn = op.dn;
-                // the aggregate's own type when a reference names it: a zero-sized one has no C object
                 g.etm = e.hintm;
                 g.ety = e.hintt;
                 g.nargs = op.nargs;
@@ -11231,7 +10285,6 @@ extend Interp {
                 g.at = op.at;
                 let ga = self.p().module_ast_const(g.dm);
                 let gens = ga.ext(g.dn).aggregate.generics.len;
-                // A standalone object spells its instance's name: every argument must be known.
                 if standalone && gens != 0 && g.nargs == 0 {
                     return self.cap_unsup(base);
                 }
@@ -11258,8 +10311,6 @@ extend Interp {
                     g.etm = e.hintm;
                     g.ety = e.hintt;
                     if sl != 1 {
-                        // A pointer's pointee type is the hint: the slots are the array a view
-                        // (`Slice` data, `&arr[0]`) points into.
                         g.shape = SS_ARRAY;
                         g.n = sl;
                     }
@@ -11269,7 +10320,6 @@ extend Interp {
             }
             self.statics.push(g);
         }
-        // ordinals + owners
         let mut nstand: u32 = 0;
         for idx in 0..count {
             let gi = base as usize + idx;
@@ -11289,7 +10339,6 @@ extend Interp {
             self.statics[gi].owner = cur;
         }
         self.statics[base as usize].groupn = count as u32;
-        // pass C: serialize slots + relocations
         for idx in 0..count {
             let oid = order[idx];
             let gi = base as usize + idx;
@@ -11299,7 +10348,6 @@ extend Interp {
             let mut srels = Vector::<SRel>::new();
             let uact = self.statics[gi].uactive;
             if ents[oid as usize].alias != 0 {
-                // an anchor keeps only the tag st_path spells an enum payload's path by
                 for _ in 0..sl {
                     sslots.push(SSlot { kind: SK_ZERO, tm: 0, ty: TYPE_NONE, i: 0 });
                 }
@@ -11314,7 +10362,7 @@ extend Interp {
                 let sv = self.obj_ref(oid).slots[k as usize];
                 let mut sk = SSlot { kind: SK_ZERO, tm: 0, ty: TYPE_NONE, i: 0 };
                 if uact >= 0 && k as i32 != uact {
-                    sslots.push(sk); // an inactive union member holds nothing; never emitted
+                    sslots.push(sk);
                     continue;
                 }
                 if sv.kind == IV_INT || sv.kind == IV_BOOL {
@@ -11323,7 +10371,6 @@ extend Interp {
                     sk.ty = sv.ty;
                     sk.i = sv.i;
                     if shape == SS_ENUM && k == 0 {
-                        // the emitter spells the tag by the variant's name
                         let gdm = self.statics[gi].dm;
                         let gdn = self.statics[gi].dn;
                         sk.i = self.variant_ordinal(gdm, gdn, sv.i);
@@ -11340,7 +10387,6 @@ extend Interp {
                     sk.ty = sv.ty;
                     sk.i = f64_bits(sv.f) as i64;
                 } else if sv.kind == IV_NONE || sv.kind == IV_UNIT {
-                    // A zero C object stays `SK_ZERO`.
                     if (shape == SS_STRUCT || shape == SS_CELL) && !self.c_zero(sv) {
                         return self.cap_unsup(base);
                     }
@@ -11396,12 +10442,8 @@ extend Interp {
         return StaticRes { ok: true, root: base };
     }
 
-    // ---- the expression-fold facade ---------------------------------------------------------------
-
-    /// Always-panics probe for one fn body: interpret it with NO inputs; the span of the top-frame
-    /// statement whose execution trapped with UB (or a panic reached through a `const fn` frame),
-    /// or an empty span. Statements touching a parameter fail benignly, ending the probe silently.
-    /// Generic bodies are skipped: unbound widths would degrade to i64 and fabricate traps.
+    /// Probe non-generic function `(m, fn_id)` for unconditional UB or `const fn` panic; returns the
+    /// trapping statement span or an empty span (parameter reads end the probe silently).
     pub(package) fn lint_body(self: &mut Self, m: ModuleId, fn_id: NodeId) tok::Span {
         let zero = tok::Span { start: 0, end: 0 };
         if self.in_run != 0 || self.ev_depth != 0 || self.nframes != 0 {
@@ -11436,8 +10478,6 @@ extend Interp {
         self.lint_on = true;
         let bb = self.body_at(bidx);
         let args = Vector::<IVal>::new();
-        // A probe is a lint: its cost has a fixed bound below the evaluation budget. A value it
-        // computes is a constant's or a fold's own, which a smaller budget only fails to reach.
         let steps0 = self.max_steps;
         self.max_steps = steps0.min(IT_PROBE_STEPS);
         let _ = self.run(unsafe &*bb, &args);
@@ -11459,7 +10499,6 @@ extend Interp {
         self.trap_span = zero;
     }
 
-    // Whether local `l` of `b` is a ghost local (`ghost let`) or has a ghost integer type (`int`/`nat`).
     const fn local_is_ghost(ast: &Ast, b: &ir::CoreBody, l: u32) bool {
         let ld = b.local(l);
         if ld.dkind == ir::LK_GHOST {
@@ -11477,8 +10516,6 @@ extend Interp {
         return (o.kind == ir::OP_COPY || o.kind == ir::OP_MOVE) && Interp::local_is_ghost(ast, b, b.place(o.data).base);
     }
 
-    // Whether contract site `s` in a callee body `b` reads a skipped ghost local, computes over
-    // ghost integers (`int`/`nat`), or calls a `spec fn`/lemma (proved statically, not executable in CTFE).
     const fn site_has_ghost(self: &Self, b: &ir::CoreBody, s: ir::ContractSite) bool {
         if s.chain >= s.cont || s.cont as usize > b.blocks_len() {
             return false;
@@ -11533,9 +10570,6 @@ extend Interp {
         return false;
     }
 
-    // Advance past a contract site starting at `blk` when the evaluator must skip it; in a callee of
-    // `@prove_exhaustive` (`pa_on && in_run > 1`), also skip ghost-only clauses whose `ghost let`
-    // bindings were skipped or whose spec/int expressions are proved statically.
     const fn past_contract_site(self: &Self, b: &ir::CoreBody, blk: ir::BlockId, all: bool) ir::BlockId {
         if all {
             return ir_ct::past_site(b, blk, true);
@@ -11553,8 +10587,6 @@ extend Interp {
         return blk;
     }
 
-    // Record the assertion of block `blk` of `b` that failed, for `prove_run`: the first one, and not
-    // one of a constant's evaluation, whose body does not outlive it.
     @cold
     const fn assert_failed(self: &mut Self, b: &ir::CoreBody, blk: u32, sp: tok::Span) {
         if self.pa_set || self.trap.len() != 0 || self.item_active.len() != 0 {
@@ -11574,8 +10606,6 @@ extend Interp {
         self.pa_top = self.top_span;
     }
 
-    // Whether object `id` holds a by-reference argument of the prove run: the program may pass one
-    // object for two of them, which the run never does.
     const fn pa_ref(self: &Self, id: u32) bool {
         for i in 0..self.pa_refs.len() {
             if self.pa_refs[i] == id {
@@ -11585,15 +10615,12 @@ extend Interp {
         return false;
     }
 
-    // Whether a prove run meets a float operation that the build's fast-math flags let the optimizer
-    // change (`bman::CG_FAST_MATH`): the run computes one IEEE value, the program may compute another.
     const fn fm_refused(self: &Self) bool {
         return self.pa_on && (self.p().cg & bman::CG_FAST_MATH) != 0;
     }
 
-    /// `@prove_exhaustive`: run kept body `b` on `args` within `steps` steps; each argument `i` whose
-    /// bit `refs` sets is passed as a shared reference to a new object that holds it. The outcome
-    /// (`PR_*`); the `pa_*`, `trap*` or `unsup_*` fields describe a failure.
+    /// Execute kept body `b` for `@prove_exhaustive` on `args` within `steps` steps (bits in `refs` wrap
+    /// arguments as shared references); returns `PR_*`.
     pub(package) fn prove_run(self: &mut Self, b: &ir::CoreBody, args: &Vector<IVal>, refs: u64, steps: u32) u8 {
         self.eng_enter();
         self.probe_reset(b.module);
@@ -11659,8 +10686,6 @@ extend Interp {
                 self.eng_leave();
                 return PR_ASSERT;
             }
-            // Replay any actual failure (ensures/invariant/assert/trap/budget/refusal) on the
-            // exact Core IR interpreter so spans, top_span, and diagnostics match bit-for-bit.
             self.probe_reset(b.module);
             self.ffi = false;
             self.pa_set = false;
@@ -11705,8 +10730,6 @@ extend Interp {
         return k;
     }
 
-    /// What a `prove_run` that ended PR_REFUSED could not evaluate, and where; nothing when no
-    /// operation was recorded.
     pub(package) fn refused_text(self: &mut Self, out: &mut String) {
         if self.trap_kind == IT_TRAP_UNSUPPORTED && self.trap.len() != 0 {
             out.push_str(self.trap);
@@ -11715,9 +10738,7 @@ extend Interp {
         }
     }
 
-    /// Run fn `fn_id` of module `m`, which takes no parameter and no generic argument, as a test: its
-    /// trap kind (IT_TRAP_NONE when it returns) with `trap`, and in `trap_span` the top-frame statement
-    /// that trapped. A call the interpreter cannot run ends it with no trap and `failed` set.
+    /// Execute zero-arg non-generic function `(m, fn_id)` as a CTFE test, returning `IT_TRAP_*`.
     pub(package) fn probe_test(self: &mut Self, m: ModuleId, fn_id: NodeId) u8 {
         self.eng_enter();
         self.probe_reset(m);
@@ -11741,13 +10762,6 @@ extend Interp {
         return k;
     }
 
-    // ---- effect summary (fx) ----------------------------------------------------------------------
-    // Lazy, memoized, per-function CTFE-eligibility verdicts. FX_NO implies the interpreter would fail. The
-    // shallow scan covers the body's leading straight-line statements; deep mode recurses into
-    // if/match/defer/loops so FX_YES means every path is provably evaluable.
-
-    // The verdict tables hold two rows per module: the module arena's functions, then the body
-    // arena's closures (a closure's tagged id indexes the second row by its arena index).
     const fn fx_slot(self: &Self, m: ModuleId, id: NodeId, deep: bool) u8 {
         let tbl = if deep {
             &self.fxd
@@ -11784,8 +10798,6 @@ extend Interp {
         inner.set(k, v);
     }
 
-    // Deep mode never records a reason: its NO is any-path (the site may be conditional), so it
-    // must not surface as a def-site 'const fn' diagnostic.
     @cold
     fn fx_disq(self: &mut Self, m: ModuleId, owner: NodeId, site: NodeId, why: str<'static>, deep: bool) u8 {
         let key = m as u64 << 32 | owner as u64;
@@ -11801,7 +10813,7 @@ extend Interp {
             return cur;
         }
         if self.fx_depth >= 128 {
-            return FX_MAYBE; // not memoized: a cap-dependent verdict must not stick
+            return FX_MAYBE;
         }
         self.fx_set(m, fn_id, FX_ONSTACK, deep);
         self.fx_depth += 1;
@@ -11811,9 +10823,7 @@ extend Interp {
         return v;
     }
 
-    /// Re-scan instead of trusting the memo: the def-site `const fn` check runs AFTER the body has
-    /// typechecked (type-based disqualifiers are invisible before), and overwrites any blind
-    /// memoized verdict so later folds agree with it.
+    /// Re-scan `(m, fn_id)` after typechecking, overwriting any pre-typecheck effect memo verdict.
     pub(package) fn fn_recheck(self: &mut Self, m: ModuleId, fn_id: NodeId) u8 {
         self.eng_enter();
         let r = self.fn_recheck_g(m, fn_id);
@@ -11830,12 +10840,10 @@ extend Interp {
         return v;
     }
 
-    /// The const-suggestion lint's surface: deep FX_YES = every path is provably CTFE-evaluable.
     pub(package) fn fn_const_suggest(self: &mut Self, m: ModuleId, fn_id: NodeId) bool {
         return self.fx_get_in(m, fn_id, true) == FX_YES;
     }
 
-    /// The recorded disqualifying site for a shallow FX_NO, or null.
     pub(package) const fn fx_no_reason(self: &Self, m: ModuleId, fn_id: NodeId) *const FxNo {
         switch self.fx_no.get(&(m as u64 << 32 | fn_id as u64)) {
             Some(r) => {
@@ -11848,7 +10856,6 @@ extend Interp {
 
     fn fx_scan_fn(self: &mut Self, m: ModuleId, fn_id: NodeId, deep: bool) u8 {
         if !deep {
-            // a re-scan's own first site replaces the one an earlier scan recorded
             let _ = self.fx_no.remove(&(m as u64 << 32 | fn_id as u64));
         }
         let a = self.p().module_ast_const(m);
@@ -11870,7 +10877,7 @@ extend Interp {
             }
         }
         if fd.body == NODE_NONE {
-            return FX_MAYBE; // externs are classified at their call sites; bodyless may re-dispatch
+            return FX_MAYBE;
         }
         if !self.body_avail(m, fd.body) {
             return FX_MAYBE;
@@ -11902,12 +10909,12 @@ extend Interp {
             } else if k == NodeKind::NODE_RETURN {
                 let values = a.at_const(sid).as_data.return_stmt.values;
                 if deep && values.len > 8 {
-                    return fx_meet(acc, FX_MAYBE); // multi-returns cap at 8
+                    return fx_meet(acc, FX_MAYBE);
                 }
                 for j in 0..values.len {
                     st = fx_meet(st, self.fx_scan_expr(m, owner, a.list(values)[j as usize], depth + 1, deep));
                 }
-                return fx_meet(acc, st); // nothing executes after a spine return
+                return fx_meet(acc, st);
             } else if k == NodeKind::NODE_BLOCK {
                 st = self.fx_scan_stmts(m, owner, sid, depth + 1, deep);
             } else if k == NodeKind::NODE_STATIC_ASSERT {
@@ -11915,16 +10922,15 @@ extend Interp {
             } else if deep && (k == NodeKind::NODE_IF || k == NodeKind::NODE_MATCH) {
                 st = self.fx_scan_expr(m, owner, sid, depth + 1, true);
             } else if k == NodeKind::NODE_ASM {
-                return FX_NO; // inline assembly is never compile-time evaluable
+                return FX_NO;
             } else if deep && k == NodeKind::NODE_DEFER {
                 st = self.fx_scan_body(m, owner, a.at_const(sid).as_data.single.value, depth + 1);
             } else if deep && (k == NodeKind::NODE_WHILE || k == NodeKind::NODE_FOR || k == NodeKind::NODE_INLINE_FOR) {
                 st = self.fx_scan_loop(m, owner, sid, depth + 1);
             } else if deep && (k == NodeKind::NODE_BREAK || k == NodeKind::NODE_CONTINUE) {
-                // nothing executes after a jump
                 return fx_meet(acc, self.fx_scan_expr(m, owner, a.at_const(sid).as_data.flow.value, depth + 1, true));
             } else {
-                return fx_meet(acc, FX_MAYBE); // control flow: the spine ends here
+                return fx_meet(acc, FX_MAYBE);
             }
             acc = fx_meet(acc, st);
             if acc == FX_NO {
@@ -11944,8 +10950,6 @@ extend Interp {
         return self.fx_scan_expr(m, owner, id, depth, true);
     }
 
-    // Deep: the condition or iterable, the body, and the `next` call of a `for` over the iterator
-    // protocol. A loop that never ends is no disqualifier: the step budget bounds it.
     fn fx_scan_loop(self: &mut Self, m: ModuleId, owner: NodeId, id: NodeId, depth: u32) u8 {
         let a = self.p().module_ast_const(m);
         let n = a.at_const(id);
@@ -11961,7 +10965,6 @@ extend Interp {
         if acc == FX_NO {
             return FX_NO;
         }
-        // Mirrors Lowerer::lower_for: a range, the `next` the checker selected, else an index loop.
         if a.at_const(d.iterable).kind != NodeKind::NODE_RANGE {
             switch a.call_info_of(id) {
                 Some(ci) => {
@@ -11974,7 +10977,7 @@ extend Interp {
                 None => {
                     let t = self.tof(m, a, d.iterable);
                     if t == TYPE_NONE || a.type_at(t).kind != TypeKind::TYPE_ARRAY && a.type_at(t).kind != TypeKind::TYPE_SLICE {
-                        return FX_MAYBE; // a Range value or another sequence: unmodeled
+                        return FX_MAYBE;
                     }
                 },
             }
@@ -12000,7 +11003,6 @@ extend Interp {
         return acc;
     }
 
-    // Would pat_match handle this pattern? Literals/range endpoints must be integer-classed.
     fn fx_pat_lit_ok(self: &Self, m: ModuleId, vn: NodeId) bool {
         let a = self.p().module_ast_const(m);
         let mut b = BuiltinType::BT_COUNT;
@@ -12044,7 +11046,7 @@ extend Interp {
                 }
                 let child = a.list(children)[0];
                 if a.at_const(child).kind == NodeKind::NODE_IDENTIFIER {
-                    return FX_YES; // a bare binding, not a sub-pattern
+                    return FX_YES;
                 }
                 return self.fx_scan_pat(m, child, depth + 1);
             },
@@ -12052,8 +11054,6 @@ extend Interp {
                 return FX_MAYBE;
             },
             NODE_PATTERN_NAME | NODE_PATTERN_OR | NODE_PATTERN_TUPLE | NODE_PATTERN_STRUCT => {
-                // tuple/struct patterns match through pat_match only as enum-variant payloads; a
-                // paren-group tuple (no name, one child) passes through
                 if n.kind == NodeKind::NODE_PATTERN_TUPLE || n.kind == NodeKind::NODE_PATTERN_STRUCT {
                     let pname = n.as_data.pattern.name;
                     if pname == NODE_NONE {
@@ -12147,8 +11147,6 @@ extend Interp {
                 return fx_meet(o, self.fx_scan_expr(m, owner, n.as_data.index.index, depth + 1, deep));
             },
             NODE_STRUCT_INITIALIZER => {
-                // Resolution-based (types may not exist yet at the def-site check): constructing a
-                // '@no_const' type is certain failure on every path that reaches it.
                 let tn = n.as_data.struct_initializer.ty;
                 let mut vd = a.resolution_def(tn);
                 if vd.node == NODE_NONE {
@@ -12226,10 +11224,9 @@ extend Interp {
             },
             _ => {},
         }
-        return FX_MAYBE; // if/match/closures and anything unmodeled: conditional or unknown
+        return FX_MAYBE;
     }
 
-    // One of the runtime's bit counts.
     const fn bits_name(self: &Self, fm: ModuleId, nm: tok::Span) bool {
         return self.span_is(fm, nm, "sc_ctz64") || self.span_is(fm, nm, "sc_clz64") || self.span_is(
             fm,
@@ -12238,7 +11235,6 @@ extend Interp {
         );
     }
 
-    // The runtime's wrapping-arithmetic names (`sc_w*64`, `sc_mulo_*64`).
     const fn wrap_name(self: &Self, fm: ModuleId, nm: tok::Span) bool {
         for n in [
             "sc_wadd64",
@@ -12257,8 +11253,6 @@ extend Interp {
         return false;
     }
 
-    // Does the intercept model this extern name? Heap/trap/Int<N>/bit-count/wrapping names, then libm by
-    // (suffix-stripped) name probe.
     const fn intercept_name(self: &Self, fm: ModuleId, nm: tok::Span) bool {
         if self.span_is(fm, nm, "malloc") || self.span_is(fm, nm, "sc_lk_malloc_idx") || self.span_is(fm, nm, "realloc") || self.span_is(
             fm,
@@ -12294,8 +11288,6 @@ extend Interp {
         return libm1(name, 0.0).ok || libm2(name, 0.0, 0.0).ok;
     }
 
-    // The enum declaring member `vd` of module `vm` (NODE_NONE = none) and `vd`'s position in
-    // it (mirrors the payload-enum tag; -1 = none).
     const fn variant_enum(self: &Self, vm: ModuleId, vd: NodeId, pos: &mut i32) NodeId {
         let mut p64: i64 = 0;
         let en = self.p().variant_enum(DefId { module: vm, node: vd }, &mut p64);
@@ -12319,7 +11311,7 @@ extend Interp {
             }
         }
         if deep && call_args.len > 7 {
-            acc = FX_MAYBE; // calls cap at 8 slots (receiver + args)
+            acc = FX_MAYBE;
         }
         let mut is_path = ck == NodeKind::NODE_IDENTIFIER;
         if ck == NodeKind::NODE_MEMBER && a.at_const(callee).as_member().path {
@@ -12327,7 +11319,7 @@ extend Interp {
         }
         if !is_path {
             if ck != NodeKind::NODE_MEMBER {
-                return FX_MAYBE; // calling a call/index/closure expression: unresolvable statically
+                return FX_MAYBE;
             }
             let o = self.fx_scan_expr(m, owner, a.at_const(callee).as_data.member.object, depth + 1, deep);
             if o == FX_NO {
@@ -12335,7 +11327,7 @@ extend Interp {
             }
             acc = fx_meet(acc, o);
             if !deep {
-                return FX_MAYBE; // method dispatch: past the shallow spine
+                return FX_MAYBE;
             }
         }
         let mut fd = a.resolution_def(callee);
@@ -12351,23 +11343,21 @@ extend Interp {
         return self.fx_scan_callee(m, owner, id, fd, acc, deep);
     }
 
-    // The verdict of a call at `id` to `fd`, whose arguments and receiver scanned to `acc`.
     fn fx_scan_callee(self: &mut Self, m: ModuleId, owner: NodeId, id: NodeId, fd: DefId, acc: u8, deep: bool) u8 {
         let fa = self.p().module_ast_const(fd.module);
         let dk = fa.at_const(fd.node).kind;
         if dk == NodeKind::NODE_VARIANT {
             if deep {
-                // mirror the payload-constructor gates (untagged/user-Free enums bail)
                 let mut vp: i32 = 0;
                 let ed = self.variant_enum(fd.module, fd.node, &mut vp);
                 if vp < 0 || !self.p().module_ast_const(fd.module).enum_has_payload(ed) || self.user_free(fd.module, ed) {
                     return fx_meet(acc, FX_MAYBE);
                 }
             }
-            return acc; // enum constructor: args already scanned
+            return acc;
         }
         if dk != NodeKind::NODE_FUNCTION {
-            return FX_MAYBE; // fn value bound to a const/local
+            return FX_MAYBE;
         }
         let cfd = fa.ext(fd.node).function;
         if cfd.is_extern() && cfd.body == NODE_NONE {
@@ -12381,15 +11371,15 @@ extend Interp {
             return self.fx_disq(m, owner, id, "calls a variadic function", deep);
         }
         if cfd.body == NODE_NONE {
-            return FX_MAYBE; // interface requirement: dispatch may substitute a concrete method
+            return FX_MAYBE;
         }
         if deep {
             let mut cont2 = NODE_NONE;
             if self.container_of(fd.module, fd.node, &mut cont2) == 2 {
-                return fx_meet(acc, FX_MAYBE); // interface default body: dispatch may substitute
+                return fx_meet(acc, FX_MAYBE);
             }
             if fa.build_gated(fd.node) {
-                return fx_meet(acc, FX_MAYBE); // another build calls another variant, or none
+                return fx_meet(acc, FX_MAYBE);
             }
         }
         let cv = self.fx_get_in(fd.module, fd.node, deep);
@@ -12398,9 +11388,9 @@ extend Interp {
         }
         if cv == FX_ONSTACK {
             if deep {
-                return fx_meet(acc, FX_MAYBE); // recursion: budgets make folds input-dependent
+                return fx_meet(acc, FX_MAYBE);
             }
-            return acc; // gray edge: neutral (recursion is legal)
+            return acc;
         }
         return fx_meet(acc, cv);
     }
@@ -12409,7 +11399,6 @@ extend Interp {
         return self.trap;
     }
 
-    /// Whether the trap was set inside a referenced constant, not the evaluated root itself.
     pub(package) const fn trap_in_item(self: &Self) bool {
         return self.trap_depth != 0;
     }
@@ -12418,8 +11407,6 @@ extend Interp {
         return self.trap_kind;
     }
 
-    /// The current trap with its call stack and step count: "<msg> (call stack: outer -> ... ->
-    /// inner; steps: N/limit)"; a frameless budget trap names the widening flags instead.
     pub(package) fn trap_detail(self: &mut Self) str {
         self.dbuf.clear();
         self.dbuf.push_str(self.trap);
@@ -12444,8 +11431,6 @@ extend Interp {
         return self.dbuf.as_str();
     }
 
-    /// The calls the last trap happened in, outermost first (the last 8), but the `inner` innermost:
-    /// `f -> g`; nothing for a trap in the body the evaluation ran.
     pub(package) fn trap_frames(self: &Self, inner: u32, out: &mut String) {
         let nf = pick(self.trap_nframes as u32 > inner, self.trap_nframes as u32 - inner, 0);
         let mut show = nf;
@@ -12460,7 +11445,6 @@ extend Interp {
             }
             let fv = self.trap_stack[i as usize];
             let a = self.p().module_ast_const(fv.module);
-            // A body-arena frame is a closure, whose syntax may already be released.
             if !Ast::in_body(fv.node) && a.at_const(fv.node).kind == NodeKind::NODE_FUNCTION {
                 let nm = a.at_const(a.ext_name(fv.node)).as_data.name.text;
                 out.push_str(self.src_of(fv.module).slice(nm.start as usize, nm.end as usize));
@@ -12472,7 +11456,6 @@ extend Interp {
     }
 
     fn record_fold_err(self: &mut Self, m: ModuleId, id: NodeId) {
-        // dedupe: emission probes the same failing node more than once
         let key = m as u64 << 32 | id as u64;
         if self.fold_seen.contains(&key) {
             return;
@@ -12485,13 +11468,11 @@ extend Interp {
         self.fold_errs.push(IFoldErr { m: m, id: id, span: sp, kind: self.trap_kind, detail: d });
     }
 
-    // A node's checked type under the reader's visibility: TYPE_NONE for an item the reader
-    // cannot see, whatever a worker has done with it.
     fn tof(self: &Self, m: ModuleId, a: &Ast, n: NodeId) TypeId {
         if !self.visible_node(m, n) {
             return TYPE_NONE;
         }
-        let _ = self.p().module_ast_const(m); // the module's write lock in a parallel type check
+        let _ = self.p().module_ast_const(m);
         return a.type_of(n);
     }
 
@@ -12503,9 +11484,7 @@ extend Interp {
         return c;
     }
 
-    /// Public bracket for callers that must read trap state coherently with their own evaluation
-    /// (the trap fields describe the LAST evaluation; another task's eval must not run between).
-    /// Reentrant: nested facade entries under a held bracket are free.
+    /// Acquire the reentrant engine lock so callers can read trap fields coherently with their evaluation.
     pub(package) fn eng_lock(self: &mut Self) {
         self.eng_enter();
     }
@@ -12554,7 +11533,6 @@ extend Interp {
             return;
         }
         let tok = Interp::etok();
-        // the fast-path owner read is atomic: it can only equal `tok` when THIS task stored it
         if unsafe atomic::load_usize(&self.elock_owner, 0) == tok {
             self.elock_depth += 1;
             return;
@@ -12604,10 +11582,8 @@ extend Interp {
         return r;
     }
 
-    /// Is THIS task inside one of its own engine evaluations? A lowering the engine drives must not
-    /// fold a call again (the live evaluation's state would be overwritten); another task's live
-    /// evaluation is NOT a reason to skip (the facade serializes on entry), or folds would depend on
-    /// scheduling.
+    /// Return true only when the current thread is already inside a fold (preventing same-thread state clobber
+    /// without making cross-task folds depend on thread scheduling).
     pub(package) fn folding_self(self: &Self) bool {
         if self.elock_on && unsafe atomic::load_usize(&self.elock_owner, 0) != Interp::etok() {
             return false;
@@ -12615,9 +11591,7 @@ extend Interp {
         return self.in_run != 0 || self.ev_depth != 0;
     }
 
-    /// Suppress fold-error recording across a speculative evaluation (a `const fn` call's fold, which
-    /// leaves the call to run when it fails): a method so the counter update serializes with the engine
-    /// under parallel stages.
+    /// Suppress fold-error recording during speculative `const fn` call folding (serialized under engine lock).
     pub(package) fn pause_folds(self: &mut Self) {
         self.eng_enter();
         self.record_pause += 1;
@@ -12630,11 +11604,7 @@ extend Interp {
         self.eng_leave();
     }
 
-    /// The value of expression `id` of module `m`, evaluated as a constant is, as its scalar leaves in
-    /// depth-first member order (a `str` is one LF_BYTES leaf over `bytes`): false when it does not
-    /// evaluate or holds anything else (a pointer, a function, a payload enum, a union, a heap block),
-    /// or more than FOLD_LEAVES leaves. The caller is in none of its own evaluations (`folding_self`).
-    /// A result is kept: every lowering pass of a body asks for it again.
+    /// Evaluate `(m, id)` into up to `FOLD_LEAVES` scalar/string leaves (cached across lowering passes).
     pub(package) fn eval_leaves(
         self: &mut Self,
         m: ModuleId,
@@ -12685,9 +11655,6 @@ extend Interp {
         return ok;
     }
 
-    // Record an already-evaluated `NODE_CALL` result into `fold_memo` when it flattens cleanly, so
-    // `Lowerer::fold_call` (`eval_leaves`) reuses it instead of re-evaluating the call during
-    // lowering or `InstGraph::collect`.
     fn cache_fold(self: &mut Self, m: ModuleId, id: NodeId, key: u64, v: IVal) {
         if self.item_unseen || self.used_has_probe || self.fold_memo.contains_key(&key) {
             return;
@@ -12703,8 +11670,6 @@ extend Interp {
         }
     }
 
-    /// The declaration ordinal of the variant of enum `dn` of module `m` whose discriminant is `tag`;
-    /// -1 when none has it.
     pub(package) fn variant_of(self: &mut Self, m: ModuleId, dn: NodeId, tag: i64) i64 {
         self.eng_enter();
         let r = self.variant_ordinal(m, dn, tag);
@@ -12713,7 +11678,6 @@ extend Interp {
         return r;
     }
 
-    // Append the leaves of value `v` (nested `depth` objects deep) to `r`.
     fn flatten(self: &mut Self, v: IVal, depth: u32, r: &mut FoldRow) bool {
         if r.leaves.len() >= FOLD_LEAVES || depth > 16 {
             return false;
@@ -12723,8 +11687,6 @@ extend Interp {
             return true;
         }
         if v.kind == IV_FLOAT {
-            // An f32 NaN made from bits (`lane_bits`) widens without quieting: its payload past the
-            // f64 quiet bit's place.
             let b = if v.f != v.f && v.i >> 32 == 1 {
                 let w = v.i as u64 & 0xFFFFFFFF;
                 w >> 31 << 63 | 0x7FFu64 << 52 | (w & 0x7FFFFF) << 29
@@ -12764,12 +11726,9 @@ extend Interp {
         return true;
     }
 
-    // Lower and run root `id` of module `m`: a CONST DECL evaluates its initializer (the
-    // established evaluator's `ev` did the same); anything else is a bare expression. IV_NONE
-    // when lowering fails.
     fn run_root(self: &mut Self, m: ModuleId, id: NodeId) IVal {
         let mut lw = self.lowerer(m, id);
-        lw.f.unchecked_view = !self.visible_node(m, id); // an item the reader cannot see is unchecked to it
+        lw.f.unchecked_view = !self.visible_node(m, id);
         let ok = if self.p().module_ast_const(m).at_const(id).kind == NodeKind::NODE_CONST {
             lw.lower_const(id)
         } else {
@@ -12807,7 +11766,7 @@ extend Interp {
                 return none();
             }
             if memo_kind == EV_AGG_OK {
-                return none(); // known non-scalar success: nothing to fold, nothing to re-run
+                return none();
             }
             return memo_v;
         }
@@ -12816,8 +11775,6 @@ extend Interp {
             self.eval_reset(m);
             return self.eval_g_run(m, id, key, true);
         }
-        // a fold a lowering asks for inside a run: once per evaluation, and within the native
-        // depth the outermost nested evaluation allows (`defer_deep`)
         if self.fold_fail.contains(&key) || self.defer_base >= 0 && self.defer_deep(DT_FOLD, key, m, id) {
             return none();
         }
@@ -12827,14 +11784,12 @@ extend Interp {
         let mut ds = self.defer_enter();
         let failed0 = self.failed;
         let mut v = none();
-        // each round evaluates at least one more of the finite set of evaluations this one needs
         loop {
             v = self.eval_g_run(m, id, key, false);
             if !self.deferred {
                 break;
             }
             if !self.defer_retry(&mut ds, dtask_id(DT_FOLD, key)) {
-                // a cycle: the fold fails, and as a fold it leaves no trap
                 self.trap = ds.trap;
                 self.trap_kind = ds.kind;
                 self.trap_nframes = ds.nframes;
@@ -12847,7 +11802,6 @@ extend Interp {
         return v;
     }
 
-    // `eval_g` past its memo: the fold itself, isolated unless `top`, its functions captured.
     fn eval_g_run(self: &mut Self, m: ModuleId, id: NodeId, key: u64, top: bool) IVal {
         let mk = self.rd_enter(key, self.init_of(key) != u64::MAX);
         let v = self.eval_g_fold(m, id, key, top);
@@ -12858,7 +11812,6 @@ extend Interp {
     fn eval_g_fold(self: &mut Self, m: ModuleId, id: NodeId, key: u64, top: bool) IVal {
         let failed0 = self.failed;
         self.ememo.insert(key, IVal { kind: EV_EVALUATING, tm: 0, ty: TYPE_NONE, i: 0, f: 0.0 });
-        // a fold a lowering asks for inside a run evaluates as it does alone (`iso_enter`)
         let mut iso = Option::<Iso>::None;
         if !top {
             iso = Some(self.iso_enter());
@@ -12878,9 +11831,6 @@ extend Interp {
         if top && self.record_folds && self.record_pause == 0 && v.kind == IV_NONE && (it_trap_is_ub(self.trap_kind) || self.trap_in_constfn) {
             self.record_fold_err(m, id);
         }
-        // scalar success stores the value; non-scalar success stores the positive fact; failure
-        // clears the sentinel and stays retryable in a later evaluation (a nested fold's failure
-        // holds for this one: `fold_fail`); a dropped attempt (`item_defer`) records nothing
         let scalar = !self.deferred && (v.kind == IV_INT || v.kind == IV_BOOL || v.kind == IV_FLOAT);
         let agg = !scalar && !self.failed && !self.deferred && (v.kind == IV_OBJ || v.kind == IV_PTR || v.kind == IV_FN || v.kind == IV_STR || v.kind == IV_UNIT);
         if top && (scalar || agg) {
@@ -12910,12 +11860,7 @@ extend Interp {
         return none();
     }
 
-    /// The elements of `[usize; M]` constant expression `id` of module `m` under the lowering
-    /// substitution `env` (a vector operation's index list), appended to `out`: 0 done, 1 not
-    /// evaluable here (it names an unbound generic parameter or a run-time value), 2 a trap
-    /// (`trap_detail`). It nests inside a run, as a constant item's evaluation does, and holds the
-    /// engine lock: parallel lowerings share the evaluator. A list once evaluated under one
-    /// substitution is kept: every lowering pass of a body asks for it again.
+    /// Evaluate a SIMD lane-index list `(m, id)` under substitution `env` into `out` (cached under engine lock).
     pub(package) fn eval_lanes(self: &mut Self, m: ModuleId, id: NodeId, env: &Vector<irl::LSub>, out: &mut Vector<u64>) u8 {
         self.eng_enter();
         let mut key = plain_key(m, id);
@@ -12926,7 +11871,6 @@ extend Interp {
         }
         let row = self.lane_row(key, m, id, env);
         let lr = *self.lane_rows.at(row as usize);
-        // The functions a node's lists ran, under any bindings, count wherever one of them answers.
         let rk = m as u64 << 32 | id as u64;
         if lr.ok {
             self.note_deps(rk);
@@ -12954,10 +11898,6 @@ extend Interp {
         return st;
     }
 
-    /// The row of `lane_rows` that holds index list `id` of module `m` under substitution `env`,
-    /// whose key hashes to `h` (`eval_lanes`), a new one when none does. The hash only selects a
-    /// row: a hit compares the whole key, so a hash two keys share is a miss, and the new row takes
-    /// the hash over.
     pub(package) fn lane_row(self: &mut Self, h: u64, m: ModuleId, id: NodeId, env: &Vector<irl::LSub>) u32 {
         switch self.lane_memo.get(&h) {
             Some(v) => {
@@ -12987,9 +11927,6 @@ extend Interp {
         return row;
     }
 
-    // `eval_lanes` past its memo (`row` of `lane_rows`): a list a lowering asks for inside a run is
-    // evaluated once per evaluation, within the native depth the outermost nested evaluation
-    // allows, as a fold is (`eval_g`).
     fn eval_lanes_at(self: &mut Self, m: ModuleId, id: NodeId, env: &Vector<irl::LSub>, out: &mut Vector<u64>, key: u64) u8 {
         if self.ev_depth == 0 && self.in_run == 0 {
             return self.eval_lanes_run(m, id, env, out);
@@ -13010,7 +11947,6 @@ extend Interp {
         let failed0 = self.failed;
         let n0 = out.len();
         let mut st: u8 = 1;
-        // each round evaluates at least one more of the finite set of evaluations this one needs
         loop {
             out.truncate(n0);
             st = self.lane_run(m, id, env, out, key);
@@ -13018,7 +11954,6 @@ extend Interp {
                 break;
             }
             if !self.defer_retry(&mut ds, dtask_id(DT_LANES, key)) {
-                // a cycle: the list does not evaluate, and as a fold it leaves no trap
                 self.trap = ds.trap;
                 self.trap_kind = ds.kind;
                 self.trap_nframes = ds.nframes;
@@ -13032,7 +11967,6 @@ extend Interp {
         return st;
     }
 
-    // One nested evaluation of an index list (`eval_lanes_at`): a failure holds for this evaluation.
     fn lane_run(self: &mut Self, m: ModuleId, id: NodeId, env: &Vector<irl::LSub>, out: &mut Vector<u64>, key: u64) u8 {
         self.ndepth += 1;
         let st = self.eval_lanes_run(m, id, env, out);
@@ -13053,8 +11987,6 @@ extend Interp {
         let mut lw = self.lowerer(m, id);
         lw.f.unchecked_view = !self.visible_node(m, id);
         for i in 0..env.len() {
-            // A binding to an outer instance's parameter resolves through the chain: the value read
-            // of a const parameter takes one hop.
             let e = *env.at(i);
             let mut am = e.am;
             let mut at = e.at;
@@ -13079,7 +12011,6 @@ extend Interp {
         self.sub_base = sb0;
         self.ev_depth += 1;
         let mut st: u8 = 1;
-        // a list a lowering asks for inside a run evaluates as it does alone (`iso_enter`)
         let mut iso = Option::<Iso>::None;
         if !top {
             iso = Some(self.iso_enter());
@@ -13116,14 +12047,12 @@ extend Interp {
         return st;
     }
 
-    /// `eval_lanes` with no substitution: the checker's view of an index list.
     pub(package) fn eval_list(self: &mut Self, m: ModuleId, id: NodeId, out: &mut Vector<u64>) u8 {
         let env = Vector::<irl::LSub>::new();
         return self.eval_lanes(m, id, &env, out);
     }
 
-    /// Fold `id` under an explicit generic substitution (per-instantiation static_asserts);
-    /// deliberately unmemoized.
+    /// Unmemoized evaluation of `id` under explicit generic bindings (used for per-instance `static_assert`s).
     pub(package) fn eval_typed(
         self: &mut Self,
         m: ModuleId,
@@ -13175,7 +12104,6 @@ extend Interp {
         return none();
     }
 
-    /// Variant count of enum decl `(dm, dn)` -- `type_info::<T>().variants.len`.
     pub(package) const fn variant_count_of(self: &Self, dm: ModuleId, dn: NodeId) u32 {
         let a = self.p().module_ast_const(dm);
         let ms = a.ext(dn).aggregate.members;
@@ -13188,7 +12116,7 @@ extend Interp {
         return n;
     }
 
-    /// The `TypeTag` variant index for a type (order pinned by std/core.spc); -1 = untaggable.
+    /// Return the `TypeTag` variant ordinal pinned by `std/core.spc`, or `-1` if untaggable.
     pub(package) const fn ti_tag(
         self: &Self,
         tm: ModuleId,
@@ -13260,13 +12188,10 @@ extend Interp {
                     return 10;
                 }
                 let da = self.p().module_ast_const(dm);
-                // SliceMut lives beside Slice; matching the decl's own name keeps the compare exact.
                 let tnm = da.at_const(da.ext_name(dn)).as_data.name.text;
                 if dm == slm && self.span_is(dm, tnm, "SliceMut") {
                     return 10;
                 }
-                // `(A, B)` lowered to the prelude `TupleN` before this ever ran: report it as the
-                // tuple it was written as, not as the struct it lowered to.
                 let tname = self.src_of(dm).slice(tnm.start as usize, tnm.end as usize);
                 if self.p().modules[dm as usize].prelude && tname.starts_with("Tuple") && tname.len() > 5 && tname.byte_at(
                     5,
@@ -13295,24 +12220,19 @@ extend Interp {
         return 0 - 1;
     }
 
-    /// Queue a static_assert condition for flush_asserts (re-checked once every module is typed);
-    /// `strict`: a condition that still does not fold then is an error (the assert depends on no
-    /// generic parameter).
+    /// Queue a `static_assert` condition for `flush_asserts`; `strict` reports failure if still unevaluable.
     pub(package) fn defer_assert(self: &mut Self, m: ModuleId, cond: NodeId, strict: bool) {
         self.eng_enter();
         self.pending.push(strict as u64 << 63 | m as u64 << 32 | cond as u64);
         self.eng_leave();
     }
 
-    /// Queue the per-instance static_asserts of instance `r` (see `InstAssert`).
     pub(package) fn defer_inst_assert(self: &mut Self, r: InstAssert) {
         self.eng_enter();
         self.inst_asserts.push(r);
         self.eng_leave();
     }
 
-    /// Queue a const initializer undecidable in module order.
-    /// Defer const `decl` of module `m` to `flush_consts`; `strict`: a silent failure then is an error.
     pub(package) fn defer_const(self: &mut Self, m: ModuleId, decl: NodeId, strict: bool) {
         self.eng_enter();
         self.pending_consts.push(m as u64 << 32 | decl as u64);
@@ -13320,15 +12240,11 @@ extend Interp {
         self.eng_leave();
     }
 
-    /// The module of deferred static_assert `k` (`pending`).
     pub(package) const fn pending_module(self: &Self, k: usize) ModuleId {
         return (self.pending[k] >> 32 & 0xFFFFu64) as ModuleId;
     }
 
-    /// Re-evaluate the deferred asserts: err() gets null detail for a proven-false condition, trap
-    /// detail for a definite trap, and a reason for a strict assert that is still undecidable (an
-    /// assert in a generic body may depend on unsubstituted parameters and stays silent: each
-    /// instance checks it, `InstAssert`).
+    /// Re-evaluate all deferred `static_assert`s once all modules are typed and report traps or strict failures.
     pub(package) fn flush_asserts(
         self: &mut Self,
         err: fn(*mut void, ModuleId, NodeId, *const char) void,
@@ -13351,8 +12267,6 @@ extend Interp {
         self.pending.clear();
     }
 
-    /// Whether expression `id` of module `m` last evaluated to an aggregate (`eval` answers IV_NONE
-    /// for one).
     pub(package) fn folded_agg(self: &Self, m: ModuleId, id: NodeId) bool {
         return switch self.ememo.get(&(m as u64 << 32 | id as u64)) {
             Some(v) => v.kind == EV_AGG_OK,
@@ -13360,8 +12274,7 @@ extend Interp {
         };
     }
 
-    /// Re-evaluate the deferred const initializers: err() fires with trap detail for a definite
-    /// trap, and for a top-level const that still cannot be evaluated.
+    /// Re-evaluate all deferred constant initializers once all modules are typed and report failures.
     pub(package) fn flush_consts(
         self: &mut Self,
         err: fn(*mut void, ModuleId, NodeId, *const char) void,
@@ -13383,7 +12296,6 @@ extend Interp {
                 let _ = self.trap_detail();
                 err(ctx, m, decl, self.dbuf.cstr());
             } else if self.pending_strict[i] {
-                // every module is typed now: only a per-instance local constant waits for generics
                 err(ctx, m, decl, "the initializer does not fold to a constant".ptr() as *const char);
             }
         }
@@ -13391,8 +12303,6 @@ extend Interp {
         self.pending_strict.clear();
     }
 
-    /// A `TypeInfo` descriptor for target type (am, at), captured as static data (the @reflect /
-    /// type_info emission path). `rty` is the interned TypeInfo struct type in module `m`.
     pub(package) fn eval_type_info_export(self: &mut Self, m: ModuleId, rty: TypeId, am: ModuleId, at: TypeId) StaticRes {
         let bad = StaticRes { ok: false, root: 0 };
         if self.ev_depth != 0 || self.in_run != 0 || self.nframes != 0 {
@@ -13415,9 +12325,8 @@ extend Interp {
         return r;
     }
 
-    /// Evaluate a custom-attribute query (`mode`: 0 = `Option<A>`, 1 = `Slice<'static, A>`,
-    /// 2 = `Slice<'static, AnnotatedItem<A>>`, 3 = `Slice<'static, AnnotatedFn<A, F>>`),
-    /// captured as static data for C/LIR emission.
+    /// Evaluate a custom-attribute reflection query (`mode`: 0 `Option<A>`, 1 `Slice<A>`, 2 `AnnotatedItem<A>`,
+    /// 3 `AnnotatedFn<A, F>`) into static emission data.
     pub(package) fn eval_custom_attr_export(
         self: &mut Self,
         m: ModuleId,
@@ -13444,8 +12353,6 @@ extend Interp {
         return r;
     }
 
-    // Collect every top-level item across loaded modules carrying `@A`, sorted deterministically by
-    // `(module.path, source_offset, attr_index)`.
     fn collect_annotated_entries(self: &Self, am: ModuleId, at: TypeId, fns_only: bool) Vector<AnnEntry> {
         let mut out = Vector::<AnnEntry>::new();
         let nm = self.p().modules.len();
@@ -13505,8 +12412,6 @@ extend Interp {
         return out;
     }
 
-    // Build `Option<A>` (`mode == 0`), `Slice<'static, A>` (`mode == 1`),
-    // `Slice<'static, AnnotatedItem<A>>` (`mode == 2`), or `Slice<'static, AnnotatedFn<A, F>>` (`mode == 3`).
     fn custom_attr_val(self: &mut Self, m: ModuleId, rty: TypeId, target: DefId, am: ModuleId, at: TypeId, mode: u8) IVal {
         if mode == 2 || mode == 3 {
             let mut rm: ModuleId = 0;
@@ -13801,7 +12706,7 @@ extend Interp {
         switch self.ememo.get(&key) {
             Some(v) => {
                 if v.kind != EV_AGG_OK {
-                    return bad; // scalar memo hit (or in-flight): not an aggregate
+                    return bad;
                 }
             },
             None => {},
@@ -13829,7 +12734,6 @@ extend Interp {
             let _ = self.ememo.remove(&key);
         }
         if v.kind == IV_STR {
-            // a str view IS static data: materialize its object form and capture that
             let sv2 = self.str_materialize(v.tm, v);
             if !self.failed && sv2.kind == IV_OBJ {
                 v = sv2;
@@ -13837,8 +12741,6 @@ extend Interp {
                 self.failed = false;
             }
         } else if v.kind == IV_PTR && pv_obj(v) != 0 && !self.failed || self.c_zero(v) {
-            // a pointer is static data when its target is, a zero C object is: capture it as the slot
-            // of a cell
             v = self.cell_of(v, v.tm, v.ty);
         }
         if v.kind != IV_OBJ {
@@ -13846,7 +12748,7 @@ extend Interp {
                 self.record_fold_err(m, id);
             }
             if self.trap.len() != 0 {
-                self.sref.insert(key, 0 - 1); // definite failure; undecidable stays retryable
+                self.sref.insert(key, 0 - 1);
             }
             self.failed = false;
             return bad;
@@ -13861,9 +12763,6 @@ extend Interp {
         return r;
     }
 
-    // ---- type_info descriptor graphs --------------------------------------------------------------
-
-    // Field ordinal of the field NAMED `name` in aggregate decl (dm, dn); -1 = absent.
     const fn ti_findf(self: &Self, dm: ModuleId, dn: NodeId, name: str) i32 {
         let da = self.p().module_ast_const(dm);
         let ms = da.ext(dn).aggregate.members;
@@ -13880,13 +12779,10 @@ extend Interp {
         return 0 - 1;
     }
 
-    // A `str` value: a heap byte block plus the two-field view struct, exactly the shape
-    // str_materialize builds. (sm, sn) is the `str` decl; (stym, sty) its type.
     fn ti_str(self: &mut Self, sm: ModuleId, sn: NodeId, stym: ModuleId, sty: TypeId, bytes: str) IVal {
         return self.make_str_val(sm, sn, stym, sty, bytes.ptr(), bytes.len() as u32, false, false);
     }
 
-    // A heap block holding `objs` as elements of type (tim, ety); 0 = failed (or empty input).
     fn ti_block(self: &mut Self, tim: ModuleId, ety: TypeId, esz: u64, objs: &Vector<IVal>) u32 {
         let n = objs.len() as u32;
         if n == 0 {
@@ -13908,8 +12804,6 @@ extend Interp {
         return blk;
     }
 
-    // Resolve (m0, t0) through a LayoutEnv chain while it names a generic param -- the env-frame
-    // sibling of rty, for field types inside a generic instance's decl.
     const fn ti_env_ty(
         self: &Self,
         m0: ModuleId,
@@ -13953,8 +12847,6 @@ extend Interp {
         return false;
     }
 
-    // A FieldInfo (`ety` has no `tag` member: name/offset/size/kind, `aux` = the field type's
-    // TypeTag index) or VariantInfo (name/tag/payload, `aux` = the payload value count) object.
     fn ti_member(self: &mut Self, cx: &TiCx, ety: TypeId, name: str, off: u64, size: u64, tag: i64, aux: u64) IVal {
         let ye = *self.p().module_ast_const(cx.tim).type_at(ety);
         if ye.kind != TypeKind::TYPE_STRUCT {
@@ -13997,7 +12889,6 @@ extend Interp {
         return IVal { kind: IV_OBJ, tm: cx.tim, ty: ety, i: o, f: 0.0 };
     }
 
-    // A MethodInfo object for the extend function (mm, mid): name/arity/is_pub/ret by field name.
     fn ti_method(self: &mut Self, cx: &TiCx, mm: ModuleId, mid: NodeId, hty: TypeId) IVal {
         let yh = *self.p().module_ast_const(cx.tim).type_at(hty);
         if yh.kind != TypeKind::TYPE_STRUCT {
@@ -14048,8 +12939,6 @@ extend Interp {
         return IVal { kind: IV_OBJ, tm: cx.tim, ty: hty, i: o, f: 0.0 };
     }
 
-    // The `@reflect` entries attached to decl `own` in module `dm`, as a MetaInfo slice value;
-    // the empty slice when there are none.
     fn ti_meta_slice(self: &mut Self, cx: &TiCx, dm: ModuleId, own: NodeId) IVal {
         let ym = *self.p().module_ast_const(cx.tim).type_at(cx.mety);
         let mem = ym.module;
@@ -14118,7 +13007,6 @@ extend Interp {
         return self.slice_view(cx.tim, cx.mty, blk, 0, n2);
     }
 
-    // Attach decl `own`'s meta slice to a just-built FieldInfo/VariantInfo object; false = failed.
     fn ti_attach_meta(self: &mut Self, cx: &TiCx, member: IVal, dm: ModuleId, own: NodeId) bool {
         let ms = self.ti_meta_slice(cx, dm, own);
         if ms.kind != IV_OBJ {
@@ -14137,7 +13025,6 @@ extend Interp {
         return true;
     }
 
-    // The custom attribute entries attached to decl `own` in module `dm`, as an AttrInfo slice value.
     fn ti_attr_slice(self: &mut Self, cx: &TiCx, dm: ModuleId, own: NodeId) IVal {
         let ya = *self.p().module_ast_const(cx.tim).type_at(cx.aety);
         let aem = ya.module;
@@ -14210,7 +13097,6 @@ extend Interp {
         return self.slice_view(cx.tim, cx.aty, blk, 0, n2);
     }
 
-    // Attach decl `own`'s custom attrs slice to a FieldInfo/VariantInfo/MethodInfo object; false = failed.
     fn ti_attach_attrs(self: &mut Self, cx: &TiCx, member: IVal, dm: ModuleId, own: NodeId) bool {
         let o = member.i as u32;
         let op = self.obj_ptr(o);
@@ -14229,7 +13115,6 @@ extend Interp {
         return true;
     }
 
-    // The declaration of struct, enum or instance type `t` of module `m`; NONE for any other type.
     const fn nominal(self: &Self, m: ModuleId, t: TypeId) DefId {
         let a = self.p().module_ast_const(m);
         let y = *a.type_at(t);
@@ -14243,19 +13128,15 @@ extend Interp {
         return DefId { module: 0, node: NODE_NONE };
     }
 
-    /// `type_info::<T>()`: build the TypeInfo object graph for the CONCRETE (tm, tt), against the
-    /// TypeInfo decl (tim, tin) named by the intrinsic's result type; every other decl the graph
-    /// uses (str, TypeTag, Slice, FieldInfo, VariantInfo, MetaInfo, MethodInfo) is derived from
-    /// the TypeInfo declaration's own field types.
     fn type_info_decl(self: &mut Self, m: ModuleId, tim: ModuleId, tin: NodeId, rty: TypeId, tm: ModuleId, tt: TypeId) IVal {
         let da = self.p().module_ast_const(tim);
-        let mut sty = TYPE_NONE; // str
-        let mut kty = TYPE_NONE; // TypeTag
-        let mut flty = TYPE_NONE; // Slice<FieldInfo>
-        let mut vrty = TYPE_NONE; // Slice<VariantInfo>
-        let mut mty = TYPE_NONE; // Slice<MetaInfo>
-        let mut mmty = TYPE_NONE; // Slice<MethodInfo>
-        let mut aty = TYPE_NONE; // Slice<AttrInfo>
+        let mut sty = TYPE_NONE;
+        let mut kty = TYPE_NONE;
+        let mut flty = TYPE_NONE;
+        let mut vrty = TYPE_NONE;
+        let mut mty = TYPE_NONE;
+        let mut mmty = TYPE_NONE;
+        let mut aty = TYPE_NONE;
         let tims = da.ext(tin).aggregate.members;
         for i in 0..tims.len {
             let fid = da.list(tims)[i as usize];
@@ -14298,9 +13179,8 @@ extend Interp {
         let vit = *da.instance(yv.as_data.inst);
         let slm = fit.module;
         let sln = fit.decl;
-        let fity = fit.args[0]; // FieldInfo, in tim's pool
-        let vity = vit.args[0]; // VariantInfo, in tim's pool
-        // MetaInfo's type, its `kind` enum's type, and its element size, all from the decls.
+        let fity = fit.args[0];
+        let vity = vit.args[0];
         let mut mety = TYPE_NONE;
         let mut mkty = TYPE_NONE;
         let mut mesz: u64 = 0;
@@ -14338,7 +13218,6 @@ extend Interp {
                 mety = TYPE_NONE;
             }
         }
-        // AttrInfo's type and element size, schema-driven like meta.
         let (aety, aesz) = self.ti_slice_elem(da, tim, aty);
         let cx = TiCx {
             tim: tim,
@@ -14356,13 +13235,11 @@ extend Interp {
             aty: aty,
             aesz: aesz,
         };
-        // MethodInfo's type and element size, schema-driven like meta.
         let (mhty, mhsz) = self.ti_slice_elem(da, tim, mmty);
         let tag = self.ti_tag(tm, tt, strm, strn, slm, sln);
         if tag < 0 {
             return none();
         }
-        // Size and align; void is the one kind with no C layout.
         let mut size: u64 = 0;
         let mut align: u64 = 1;
         if tag != 0 {
@@ -14373,7 +13250,6 @@ extend Interp {
             size = lay0.size;
             align = lay0.align;
         }
-        // Name: builtin spelling, or the decl's declared name; anonymous kinds stay "".
         let y = *self.p().module_ast_const(tm).type_at(tt);
         let yd = self.nominal(tm, tt);
         let mut nm = "";
@@ -14384,7 +13260,6 @@ extend Interp {
             let sp = na.at_const(na.ext_name(yd.node)).as_data.name.text;
             nm = self.src_of(yd.module).slice(sp.start as usize, sp.end as usize);
         }
-        // Fields (struct/tuple/union) and variants (enum).
         let mut nfields: u32 = 0;
         let mut fblock: u32 = 0;
         let mut nvars: u32 = 0;
@@ -14408,7 +13283,6 @@ extend Interp {
             let is_tuple = agg.is_tuple;
             let fs = agg.members;
             let mut fobjs = Vector::<IVal>::new();
-            // The fields list in declared order, each at its offset in layout order.
             let mut placed = Vector::<lay::MemberAt>::new();
             if !self.lsvc.decl_members(dm2, dn2, envp, &mut placed) {
                 return none();
@@ -14438,8 +13312,6 @@ extend Interp {
                     let src2 = self.src_of(dm2);
                     fname = src2.slice(sp.start as usize, sp.end as usize);
                 }
-                // The field type's own tag, through the instance's substitution; advisory, so an
-                // untaggable field type degrades to Void rather than failing the whole descriptor.
                 let mut frm: ModuleId = 0;
                 let mut frt = TYPE_NONE;
                 let mut ftag: i64 = 0;
@@ -14493,8 +13365,6 @@ extend Interp {
                 return none();
             }
         }
-        // Methods: every `extend` function declared for a decl-backed or builtin T, across all
-        // modules in load order, declaration order within a module.
         let mut nmeths: u32 = 0;
         let mut hblock: u32 = 0;
         if mhty != TYPE_NONE {
@@ -14529,7 +13399,6 @@ extend Interp {
                         }
                     }
                 }
-                // The methods of the generic conformances whose bounds the type satisfies.
                 let mut own = bcf::Owner::new(self.pkg);
                 let mut bl = Vector::<DefId>::new();
                 self.rt_blanket_confs(&mut own, tm, tt, DefId { module: 0, node: NODE_NONE }, 0, &mut bl);
@@ -14543,7 +13412,6 @@ extend Interp {
                 }
             }
         }
-        // Element tag and array length; advisory like a field's kind, so Void on the untaggable.
         let mut etag: i64 = 0;
         let mut alen: u64 = 0;
         let mut ety2 = TYPE_NONE;
@@ -14564,7 +13432,6 @@ extend Interp {
                 etag = 0;
             }
         }
-        // Assemble: the two slices, then the TypeInfo struct itself.
         let fsl = self.slice_view(tim, flty, fblock, 0, nfields);
         let vsl = self.slice_view(tim, vrty, vblock, 0, nvars);
         let nmv = self.ti_str(strm, strn, tim, sty, nm);
@@ -14605,7 +13472,6 @@ extend Interp {
         self.obj_mut(to).slots.set(i_fields as usize, fsl);
         self.obj_mut(to).slots.set(i_vars as usize, vsl);
         if mety != TYPE_NONE {
-            // the TYPE declaration's own `@reflect` entries (a non-decl kind matches nothing)
             let tms = self.ti_meta_slice(&cx, yd.module, yd.node);
             let i_meta = self.ti_findf(tim, tin, "meta");
             if tms.kind != IV_OBJ || i_meta < 0 {
@@ -14697,8 +13563,6 @@ fn cap_grow(ents: &mut Vector<CapEntry>, n: usize) {
     }
 }
 
-// The call memo's hash over every semantic input: the callee and each argument's kind, type
-// module, type, and bits.
 const fn memo_key(fm: ModuleId, fnode: NodeId, args: &Vector<IVal>) u64 {
     let mut k: u64 = 0xcbf29ce484222325u64;
     k = (k ^ fm as u64).wrapping_mul(1099511628211u64);
@@ -14714,24 +13578,19 @@ const fn memo_key(fm: ModuleId, fnode: NodeId, args: &Vector<IVal>) u64 {
     return k;
 }
 
-// Bit-exact value identity: a float compares by encoding, so -0.0 and each NaN stay distinct.
 const fn same_ival(a: IVal, b: IVal) bool {
     return a.kind == b.kind && a.tm == b.tm && a.ty == b.ty && a.i == b.i && f64_bits(a.f) == f64_bits(b.f);
 }
 
 extend SSlot {
-    /// The SK_FLOAT value.
     pub(package) const fn f(self: &Self) f64 {
         return f64_from_bits(self.i as u64);
     }
 
-    /// The SK_AGG statics index of the embedded object.
     pub(package) const fn child(self: &Self) u32 {
         return self.i as u32;
     }
 }
-
-// ---- register bytecode VM integration -----------------------------------------------------------
 
 const VM_MAX_LOCALS: usize = 250;
 const VM_SCRATCH2: u8 = 252;
@@ -14798,6 +13657,9 @@ const fn vm_u64_to_val(m: ModuleId, kind: u8, ty: TypeId, raw: u64) IVal {
     return none();
 }
 
+// Safety invariant shared by the `vm_*` threaded-VM callbacks below: `bc_run` keeps `Interp`, `CoreBody`,
+// `BcProg`, and the 256-slot `regs` array alive across dispatch; `vm_refresh_env` refreshes `vm.env_slots`
+// after any fallback that may grow `Interp.objs`.
 const fn vm_refresh_env(vm: *mut vm::VmState, interp: &Interp) {
     let env = unsafe (*vm).env;
     if env != 0 {
@@ -15171,7 +14033,6 @@ fn vm_exec_call_direct(vm: *mut vm::VmState, regs: *mut u64, tab: *const vm::OpT
         return vm_call_direct_fallback(vm, regs, ci as usize);
     }
     let cpr = unsafe &*cp;
-    // Non-leaf or looped pure-scalar callees use CallMemo (preserves O(n) for recursive const fns).
     if !cpr.is_leaf || cpr.has_loop {
         return vm_call_direct_fallback(vm, regs, ci as usize);
     }
@@ -15304,8 +14165,6 @@ fn vm_exec_call_direct(vm: *mut vm::VmState, regs: *mut u64, tab: *const vm::OpT
     }
     return 0;
 }
-
-// ---- Interp-aware threaded dispatch handlers ----------------------------------------------------
 
 fn vm_ret_full(vm: *mut vm::VmState, _ip: *const u64, regs: *mut u64, _tab: *const vm::OpTab, _ins: u64) u32 {
     let interp = unsafe &mut *((*vm).ctx as *mut Interp);
@@ -15619,7 +14478,6 @@ fn bc_has_back_edge(b: &ir::CoreBody) bool {
     if nb == 0 || b.entry >= nb {
         return false;
     }
-    // Fast pre-check: without any edge to a lower-or-equal block id there can be no cycle.
     let mut maybe = false;
     for bi in 0..nb {
         let t = b.block(bi).term;
@@ -15648,7 +14506,6 @@ fn bc_has_back_edge(b: &ir::CoreBody) bool {
     if !maybe {
         return false;
     }
-    // Exact 3-color iterative DFS from `b.entry` (0 = unvisited, 1 = on stack, 2 = finished).
     let mut color = Vector::<u8>::new();
     color.resize_default(nb as usize);
     let mut stack_b = Vector::<u32>::new();
@@ -15702,18 +14559,14 @@ fn bc_has_back_edge(b: &ir::CoreBody) bool {
     return false;
 }
 
-// Compile-time unboxing plan for non-escaping local scalar structs (SROA into extra registers)
-// and non-escaping local fixed-size scalar arrays (flat `u64` slab in `VmState.flat_arrs`).
 struct BcUnbox {
-    sroa_base: [u8; 256], // 0 = not SROA; otherwise first field register (`>= n_locals`)
-    sroa_nf: [u8; 256], // number of scalar fields (1..=8)
-    flat_slot: [i8; 256], // -1 = not flat; 0..3 = slot index in `VmState.flat_arrs`
-    flat_kind: [u8; 4], // RK_* of flat array elements
-    flat_bt: [BuiltinType; 4], // BuiltinType of flat array elements
-    flat_len: [u32; 4], // fixed element count N
+    sroa_base: [u8; 256],
+    sroa_nf: [u8; 256],
+    flat_slot: [i8; 256],
+    flat_kind: [u8; 4],
+    flat_bt: [BuiltinType; 4],
+    flat_len: [u32; 4],
 }
-
-// ---- Bytecode compiler and runner on Interp -----------------------------------------------------
 
 extend Interp {
     const fn bc_can_run(self: &Self, b: &ir::CoreBody) bool {
@@ -15794,8 +14647,6 @@ extend Interp {
         return self.bc_run(b, pp, args);
     }
 
-    // Add scalar constant `bits` to `prog.init_consts` (reusing an existing register when present)
-    // or fall back to `prog.consts` + emitting a load into `scratch`.
     fn bc_const_reg(prog: &mut vm::BcProg, bits: u64, scratch: u8) u8 {
         let nr = prog.n_regs as usize;
         for i in 0..prog.init_consts.len() {
@@ -15814,9 +14665,6 @@ extend Interp {
         return scratch;
     }
 
-    // Try to decode operand `opid` as an unboxed scalar register (local, SROA struct field,
-    // preloaded scalar constant, or, when `allow_proj` is true, a single array-index / struct-field
-    // load into `scratch`).
     fn bc_scalar_op(
         self: &Self,
         b: &ir::CoreBody,
@@ -15848,7 +14696,6 @@ extend Interp {
                 return false;
             }
             let pj = b.proj(pl.proj_start);
-            // SROA struct field lives directly in a scalar register (zero instructions, zero scratch).
             if pj.kind == ir::PJ_FIELD && unbox.sroa_base[pl.base as usize] != 0 {
                 let ord = self.bc_struct_field(b, &pl, &pj);
                 if ord >= 0 && ord < unbox.sroa_nf[pl.base as usize] as i32 {
@@ -16003,7 +14850,6 @@ extend Interp {
         return false;
     }
 
-    // Resolve the concrete non-union struct field ordinal for single-projection place `pl`; -1 if not eligible.
     fn bc_struct_field(self: &Self, b: &ir::CoreBody, pl: &ir::Place, pj: &ir::Projection) i32 {
         if pj.kind != ir::PJ_FIELD || pj.data == ir::PJ_UNION_FIELD {
             return -1;
@@ -16044,7 +14890,6 @@ extend Interp {
         return ord as i32;
     }
 
-    // Collect every unboxed local read by place `pid`'s index projections (and base if `incl_base`).
     fn bc_place_reads(b: &ir::CoreBody, prog: &vm::BcProg, pid: ir::PlaceId, incl_base: bool, out: &mut Vector<u8>) {
         let pl = b.place(pid);
         if incl_base && pl.base as usize < prog.meta.len() && prog.meta[pl.base as usize].kind != vm::RK_BOXED {
@@ -16159,7 +15004,7 @@ extend Interp {
         }
         let mut dst: u8 = 0;
         let mut dp_id: ir::PlaceId = 0;
-        let mut dp_proj_kind: u8 = 0; // 0: direct reg, 1: OP_IDX_SET, 2: OP_FIELD_SET
+        let mut dp_proj_kind: u8 = 0;
         let mut dp_base: u8 = 0;
         let mut dp_fld: u8 = 0;
         let has_dst = t.dests_len == 1;
@@ -16455,7 +15300,6 @@ extend Interp {
         if ck == 1 && da.ext(cont).extend_def.generics.len != 0 {
             return false;
         }
-        // Reject if any callee parameter expects a reference/pointer (autoref_args).
         for i in 0..t.args_len as usize {
             let pn = da.at_const(da.list(fd.params)[i]);
             if pn.kind == NodeKind::NODE_PARAMETER && pn.as_data.parameter.ty != NODE_NONE {
@@ -16515,7 +15359,6 @@ extend Interp {
             let mut ak: u8 = 0;
             let mut abt = BuiltinType::BT_COUNT;
             let mut aty = TYPE_NONE;
-            // Require every argument in a persistent register (no scratch reuse across args).
             let pre_consts = prog.consts.len();
             if !self.bc_scalar_op(
                 b,
@@ -16546,12 +15389,10 @@ extend Interp {
         return true;
     }
 
-    // Whether opcode `op` writes a scalar result to register `dst` (bits 8..15) with no other write.
     const fn bc_op_writes_dst(op: u8) bool {
         return op == vm::OP_MOV || op == vm::OP_CONST_32 || op == vm::OP_CONST_POOL || op >= vm::OP_BOOL_NOT && op <= vm::OP_FCMP && op != vm::OP_JGE_U && op != vm::OP_FLAT_SET || op == vm::OP_IDX_GET || op == vm::OP_FIELD_GET;
     }
 
-    // Try to compile `ST_ASSIGN` statement `stmt_idx` to register bytecode; false emits fallback.
     fn bc_try_stmt(
         self: &Self,
         b: &ir::CoreBody,
@@ -16565,7 +15406,6 @@ extend Interp {
         let pl = b.place(s.place);
         let rv = b.rvalue(s.rvalue);
         let pw = self.pw();
-        // Whole-aggregate initialization of an unboxed flat array or SROA struct.
         if pl.proj_len == 0 && unbox.flat_slot[pl.base as usize] >= 0 {
             let slot = unbox.flat_slot[pl.base as usize] as u8;
             let fk = unbox.flat_kind[slot as usize];
@@ -16679,8 +15519,6 @@ extend Interp {
             prog.init_consts.truncate(saved_ic);
             return false;
         }
-        // Resolve SROA struct field destination straight into its scalar register so every scalar
-        // rvalue (RV_USE/RV_UNARY/RV_BINARY/RV_CAST + copy-coalescing) writes directly to it.
         let mut sroa_dst: i32 = -1;
         if pl.proj_len == 1 && unbox.sroa_base[pl.base as usize] != 0 {
             let pj = b.proj(pl.proj_start);
@@ -16691,7 +15529,6 @@ extend Interp {
                 }
             }
         }
-        // Store to array element or boxed struct field: `arr[i] = scalar` or `st.f = scalar`.
         if sroa_dst < 0 && pl.proj_len == 1 && b.local(pl.base).storage != ir::LS_STATIC_REF && rv.kind == ir::RV_USE {
             let pj = b.proj(pl.proj_start);
             let mut dst_bt = BuiltinType::BT_COUNT;
@@ -16803,7 +15640,6 @@ extend Interp {
 
         if rv.kind == ir::RV_USE {
             let op = b.operand(rv.a);
-            // Scalar constant direct load into `dst` (avoids burning an init_consts slot for inline 32-bit ints).
             if op.kind == ir::OP_CONST {
                 let c = b.constant(op.data);
                 if c.kind == ir::CK_BOOL && dmeta.kind == vm::RK_BOOL {
@@ -16851,8 +15687,6 @@ extend Interp {
                     }
                 }
                 if sr != dst {
-                    // Copy-coalescing: if `sr` is a single-use compiler temp just produced by the
-                    // immediately preceding instruction in this chunk, retarget that instruction to `dst`.
                     let mut coalesced = false;
                     if prog.code.len() == saved_code && saved_code > chunk_first_pc && sr as u32 >= b.returns + b.args && sr as usize < prog.n_locals as usize && b.local(
                         sr,
@@ -17409,7 +16243,6 @@ extend Interp {
         return false;
     }
 
-    // Verify that `init_blk` (at statement `init_si`) strictly dominates every read/write of `li`.
     fn bc_sroa_init_dominates(b: &ir::CoreBody, skip_bits: &Vector<u64>, li: u32, init_blk: u32, init_si: u32) bool {
         if Interp::bc_block_uses_local(b, init_blk, init_si, false, li) {
             return false;
@@ -17557,9 +16390,6 @@ extend Interp {
         return Interp::bc_rv_matches(b, rid, unbox, 0);
     }
 
-    // Compile `CoreBody` `b` into a register bytecode program `vm::BcProg`. When `prove_mode` is
-    // true (`@prove_exhaustive`), ghost, `panics if`, and `decreases` contract chains are bypassed
-    // at compile time while active `requires`/`ensures`/`invariant`/`assert` checks execute.
     fn bc_compile(self: &mut Self, b: &ir::CoreBody, prove_mode: bool) vm::BcProg {
         let mut escaped = false;
         let prog = self.bc_compile_inner(b, prove_mode, true, &mut escaped);
@@ -17585,8 +16415,6 @@ extend Interp {
             skip_bits = ir_ct::ghost_blocks(b, true, false);
         }
 
-        // Pass 1: find address-taken locals and count reads per local (for single-use temp coalescing
-        // and fused compare-and-branch lowering).
         let mut addr_taken: [bool; 256] = [false; 256];
         let mut read_cnt: [u32; 256] = [0u32; 256];
         for ri in 0..b.returns as usize {
@@ -17664,8 +16492,6 @@ extend Interp {
             }
         }
 
-        // Pass 1b: detect non-escaping local fixed-size scalar arrays (flat u64 backing) and
-        // non-escaping local scalar structs (SROA into dedicated scalar registers).
         let mut unbox = BcUnbox {
             sroa_base: [0u8; 256],
             sroa_nf: [0u8; 256],
@@ -17674,7 +16500,7 @@ extend Interp {
             flat_bt: [BuiltinType::BT_COUNT; 4],
             flat_len: [0u32; 4],
         };
-        let mut cand_kind: [u8; 256] = [0u8; 256]; // 1: flat array, 2: SROA struct
+        let mut cand_kind: [u8; 256] = [0u8; 256];
         let mut cand_arr_len: [u32; 256] = [0u32; 256];
         let mut cand_arr_rk: [u8; 256] = [0u8; 256];
         let mut cand_arr_bt: [BuiltinType; 256] = [BuiltinType::BT_COUNT; 256];
@@ -17865,8 +16691,6 @@ extend Interp {
             }
         }
 
-        // Pass 2: classify every local into RK_INT / RK_BOOL / RK_F64 / RK_F32 / RK_BOXED, then
-        // append `RegMeta` entries for allocated SROA field registers (`n_locals..n_regs`).
         for li in 0..nl {
             let lc = b.local(li as u32);
             let mut kind = vm::RK_BOXED;
@@ -17907,7 +16731,6 @@ extend Interp {
             }
         }
 
-        // Pass 3: lower each basic block, emitting OP_TICK chunks and recording jump fixups.
         let mut fixups = Vector::<u64>::new();
         let mut reads = Vector::<u8>::new();
         for bi in 0..nb as u32 {
@@ -17943,7 +16766,7 @@ extend Interp {
                     }
                 }
                 if chunk_end == bb.stmt_len {
-                    cost += 1; // terminator tick
+                    cost += 1;
                 }
                 if cost != 0 {
                     prog.code.push(vm::enc(vm::OP_TICK, 0, 0, 0, 0, cost));
@@ -18081,7 +16904,6 @@ extend Interp {
                             let mut j_tgt: u32 = 0;
                             let mut else_tgt: u32 = fallthrough;
                             if (is_bool || is_narrow_int) && pval == 0 {
-                                // 0 -> ptgt, nonzero -> t.t0
                                 if t.t0 == fallthrough {
                                     j_is_nz = false;
                                     j_tgt = ptgt;
@@ -18095,7 +16917,6 @@ extend Interp {
                                 }
                                 lowered = true;
                             } else if is_bool && pval == 1 {
-                                // 1 (nonzero) -> ptgt, 0 -> t.t0
                                 if t.t0 == fallthrough {
                                     j_is_nz = true;
                                     j_tgt = ptgt;
@@ -18110,7 +16931,6 @@ extend Interp {
                                 lowered = true;
                             }
                             if lowered {
-                                // Fuse single-use comparison temp + conditional jump into OP_JLE_S / OP_JGE_U.
                                 let mut fused = false;
                                 if is_bool && prog.code.len() == saved_code && saved_code > chunk_first_pc && dr as u32 >= b.returns + b.args && dr as usize < nl && b.local(
                                     dr,
@@ -18240,7 +17060,6 @@ extend Interp {
             }
         }
 
-        // Patch jump offsets.
         for fi in 0..fixups.len() {
             let fx = fixups[fi];
             let jpc = (fx >> 32) as usize;
@@ -18250,7 +17069,6 @@ extend Interp {
             prog.code.set(jpc, prog.code[jpc] & 0xFFFFFFFFu64 | off as u64 << 32);
         }
 
-        // Pure-scalar direct-call eligibility: no env, no flat arrays, <= 1 return, fits 64-reg stack frame without overflow consts.
         let mut pure = !prog.needs_env && prog.flat_lens.len() == 0 && prog.n_returns <= 1 && prog.consts.len() == 0 && prog.n_regs as usize + prog.init_consts.len() <= 64;
         if pure && prog.n_returns == 1 && prog.meta[0].kind == vm::RK_BOXED {
             pure = false;
@@ -18332,7 +17150,6 @@ extend Interp {
             if rm.kind != vm::RK_BOXED {
                 let mut u: u64 = 0;
                 if !vm_val_to_u64(rm.kind, a0, &mut u) {
-                    // Argument kind mismatch (e.g. generic/untyped edge case): run exact fallback.
                     self.in_run -= 1;
                     return self.run_interp(b, args);
                 }
@@ -18465,7 +17282,6 @@ extend Interp {
 }
 
 extend CallMemo {
-    /// The memoized result of `(fm, fnode)` over exactly `args`, into `out`.
     fn find(self: &Self, key: u64, fm: ModuleId, fnode: NodeId, args: &Vector<IVal>, out: &mut IVal) bool {
         let mut ri: u32 = 0;
         switch self.ix.get(&key) {
@@ -18489,7 +17305,6 @@ extend CallMemo {
         return true;
     }
 
-    /// Record `v` for `(fm, fnode)` over `args`; a colliding key now names this row.
     fn put(self: &mut Self, key: u64, fm: ModuleId, fnode: NodeId, args: &Vector<IVal>, v: IVal) {
         let a0 = self.args.len() as u32;
         for i in 0..args.len() {
@@ -18509,8 +17324,6 @@ extend CallMemo {
         return CallMemo { ix: Map::<u64, u32>::new(), rows: Vector::<MemoRow>::new(), args: Vector::<IVal>::new() };
     }
 
-    // Empty the memo for the next evaluation: a large table is dropped, since clearing costs its
-    // capacity and most evaluations use a few rows.
     fn reset(self: &mut Self) {
         if self.rows.len() > MEMO_KEEP_ROWS {
             let _ = replace(self, CallMemo::new());

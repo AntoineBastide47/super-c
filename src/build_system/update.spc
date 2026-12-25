@@ -1,7 +1,6 @@
-// `super-c update`: download the latest GitHub Release archive for the host target and replace the
-// running executable (plus adjacent `std/` and `ffi/` trees in installed layouts, never in a source
-// checkout). Stages the replacement beside the live files before renaming so a failed download or
-// permission error leaves the existing installation intact.
+// Self-updater (`super-c update`) fetching GitHub Release archives for the host target.
+// Stages the new binary (and adjacent `std/`/`ffi/` trees in installed layouts, never in a source
+// checkout) beside the live path before renaming so failures leave the existing install intact.
 import build_system::build as bsys;
 import build_system::ext as ext;
 import build_system::objcache as ocache;
@@ -50,7 +49,6 @@ fn stderr_is_tty() bool {
     return false;
 }
 
-/// Parsed `vMAJOR.MINOR.PATCH` release tag.
 pub(package) struct Semver {
     pub(package) major: u64,
     pub(package) minor: u64,
@@ -78,7 +76,6 @@ const fn parse_u64_part(s: str, i: &mut usize) Option<u64> {
     return Some(v);
 }
 
-/// Parse a release tag (`vMAJOR.MINOR.PATCH` or `MAJOR.MINOR.PATCH`).
 pub(package) const fn parse_tag(tag: str) Option<Semver> {
     let mut i: usize = 0;
     if tag.len() > 0 && tag.byte_at(0) == b'v' {
@@ -101,7 +98,6 @@ pub(package) const fn parse_tag(tag: str) Option<Semver> {
     return Some(Semver { major: maj, minor: min, patch: pat });
 }
 
-/// True when `latest` is a higher semver tag than `current`.
 pub(package) const fn is_newer_tag(current: str, latest: str) bool {
     let c = switch parse_tag(current) {
         Some(v) => v,
@@ -136,7 +132,6 @@ const fn ascii_eq_ignore_case(a: str, b: str) bool {
     return true;
 }
 
-/// Extract a validated release tag from a `HEAD /releases/latest` HTTP response's `Location` header.
 pub(package) const fn parse_location_tag(headers: str) str {
     let mut start: usize = 0;
     while start < headers.len() {
@@ -185,7 +180,6 @@ pub(package) const fn parse_location_tag(headers: str) str {
     return "";
 }
 
-/// Parse `<unix_seconds>\t<tag>\n` from the update-check TTL cache file.
 pub(package) const fn parse_cache_entry(text: str) Option<(i64, str)> {
     let mut line = text;
     while line.len() > 0 && (line.byte_at(line.len() - 1) == b'\n' || line.byte_at(line.len() - 1) == b'\r') {
@@ -223,9 +217,6 @@ fn is_source_checkout(dir: str) bool {
     return is_file(&main_src);
 }
 
-// Distribution root holding `std/` and `ffi/` for an unpacked archive (`<dir>/super-c` + `<dir>/std`)
-// or an `install.sh` tree (`<prefix>/bin/super-c` + `<prefix>/std`). Empty for a source checkout or a
-// standalone binary so `update` never clobbers tracked repository trees.
 fn detect_dist_root(exe: str) String {
     let exe_dir = loader::dirname_of(exe);
     let sib_std = loader::join2(exe_dir, "std");
@@ -452,7 +443,6 @@ fn find_archive_root(extract_dir: str, stem: str, bin_name: str) Option<String> 
     return None;
 }
 
-// Swap staged directory `staged` into `dst`, rolling back if the final rename fails.
 fn swap_staged_dir(staged: str, dst: str, pid: u32) bool {
     let old = format("{}.old.{}", dst, pid);
     let _ = fs::remove_all(&old);
@@ -505,7 +495,6 @@ fn env_set(name: str) bool {
     return v.len() != 0;
 }
 
-/// Query `url` with a `HEAD` request and return the redirected release tag, or empty on failure.
 pub(package) fn fetch_latest_tag(url: str) String {
     if PLATFORM == Platform::Wasm || !process_allowed("curl") {
         return String::new();
@@ -537,8 +526,8 @@ fn spawn_background_check(exe: str) {
     let _ = process::spawn(cmd);
 }
 
-/// Evaluate the TTL update cache for `current_tag` at `now_secs`. Returns `(notice, should_refresh)`;
-/// stamps `cache_file` before requesting a refresh so concurrent runs spawn at most once per TTL.
+/// Evaluate the 24h TTL update cache at `now_secs`, returning `(notice, should_refresh)`.
+/// Stamps `cache_file` before requesting a refresh so concurrent runs spawn at most one check per TTL.
 pub(package) fn check_notice(current_tag: str, exe: str, cache_file: str, now_secs: i64) (String, bool) {
     if current_tag.len() == 0 || exe.len() == 0 || is_source_checkout(loader::dirname_of(exe)) {
         return (String::new(), false);
@@ -565,9 +554,8 @@ pub(package) fn check_notice(current_tag: str, exe: str, cache_file: str, now_se
     return (String::new(), true);
 }
 
-/// Print a one-line notice from the 24h TTL cache when a newer release exists, and trigger a detached
-/// background refresh when the cache is expired. No-op on local dev builds, source checkouts, CI,
-/// WASI, non-TTY stderr, or when `SC_NO_UPDATE_CHECK` is set.
+/// Print a cached release notice and spawn a detached refresh when expired.
+/// No-op on dev builds, source checkouts, CI, WASI, non-TTY stderr, or when `SC_NO_UPDATE_CHECK` is set.
 pub(package) fn maybe_notify_update() {
     if PLATFORM == Platform::Wasm || ver::RELEASE_TAG.len() == 0 {
         return;
@@ -599,7 +587,6 @@ pub(package) fn maybe_notify_update() {
     }
 }
 
-/// Query GitHub Releases for the latest tag, refresh the TTL cache, and report update status.
 pub(package) fn run_check() i32 {
     if PLATFORM == Platform::Wasm {
         eprintln("update: update checks are not supported under WASI; see {}", RELEASES_PAGE);
@@ -636,7 +623,6 @@ pub(package) fn run_check() i32 {
     return 0;
 }
 
-/// Download the latest release for the host target and replace the running executable.
 pub(package) fn run_update() i32 {
     if PLATFORM == Platform::Wasm {
         let trow = tgt::target_of(tgt::host_os(), tgt::host_isa());
@@ -669,7 +655,6 @@ pub(package) fn run_update() i32 {
     return rc;
 }
 
-/// Download the host target's release archive from `base_url` and replace `exe`.
 pub(package) fn update_from(base_url: str, exe: str) i32 {
     let os = tgt::host_os();
     let isa = tgt::host_isa();
@@ -751,7 +736,6 @@ pub(package) fn update_from(base_url: str, exe: str) i32 {
         return 0;
     }
 
-    // Stage the replacement beside the live binary so `rename` stays on the same filesystem.
     let tmp_bin = format("{}.tmp.{}", exe, pid);
     if !copy_file(&new_bin, &tmp_bin) {
         let _ = fs::unlink(&tmp_bin);

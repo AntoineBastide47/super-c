@@ -1,11 +1,11 @@
-// Finite maps for proofs: `Dict<K, V>`, the keys a map holds and the value at each. Only ghost code calls
-// these functions; no build runs them. The functions without a body are axioms, which the prover gives
-// their meaning (`prove::prove`): each states it in its documentation, and nothing else holds of it. Two
-// keys are one key when they are equivalent (`K::equiv`): for a type whose `equiv` is identity, when they are
-// equal values.
+// Ghost finite maps (`Dict<K, V>`) for formal specification and verification of map types.
+// Only ghost code references these items; no executable code is emitted. Bodyless `@trusted`
+// spec functions are prover axioms whose exact semantics are given by their doc comments.
+// Keys are identified up to `Eq::equiv`.
 
-/// A finite map from keys of `K`, one per class of equivalent keys, to values of `V`. Two dicts are equal when
-/// they have the same keys and the same value at each key.
+/// Ghost finite map from equivalence classes of `K` (`Eq::equiv`) to values of `V`.
+///
+/// Note: two `Dict` values are equal iff they contain the same key classes with identical values.
 @derive(Copy)
 pub struct Dict<K: Eq, V> {
     _k: *const K,
@@ -13,36 +13,33 @@ pub struct Dict<K: Eq, V> {
 }
 
 extend<K: Eq, V> Dict<K, V> {
-    /// The dict with no key.
+    /// Return the empty dictionary containing no keys (`len() == 0`).
     @trusted
     pub spec fn empty() Dict<K, V>;
 
-    /// Whether `k`, or a key equivalent to it, is a key.
+    /// Return `true` iff `k` (or a key equivalent under `K::equiv`) is present in `self`.
     @trusted
     pub spec fn has(self: Dict<K, V>, k: K) bool;
 
-    /// The value at the key equivalent to `k`.
+    /// Return the value associated with the equivalence class of `k` (`requires self.has(k)`).
     @trusted
     pub spec fn get(self: Dict<K, V>, k: K) V
         requires self.has(k);
 
-    /// The dict with `k` mapped to `v`: `k` is a key with value `v`; every key not equivalent to it keeps its
-    /// value.
+    /// Return `self` with `k` mapped to `v`, leaving all non-equivalent keys unchanged.
     @trusted
     pub spec fn insert(self: Dict<K, V>, k: K, v: V) Dict<K, V>;
 
-    /// The dict without key `k`: every key not equivalent to it keeps its value.
+    /// Return `self` with the equivalence class of `k` removed, leaving all other keys unchanged.
     @trusted
     pub spec fn remove(self: Dict<K, V>, k: K) Dict<K, V>;
 
-    /// The number of keys: at least 0 (`int`, matching the prover's `SQ_DLEN` model), and at least 1 with a
-    /// key; 0 of the empty dict; one more after inserting a new key, one less after removing a key it has,
-    /// else the same.
+    /// Return the number of distinct key classes in `self` (`>= 0`; `0` for `empty()`, `+1` on fresh insert, `-1` on existing remove).
     @trusted
     pub spec fn len(self: Dict<K, V>) int;
 }
 
-/// Equivalent keys read alike: either both are keys with the same value, or neither is.
+/// Prove that equivalent keys (`K::equiv(&a, &b)`) agree on both [`Dict::has`] and [`Dict::get`].
 pub lemma read_equiv<K: Eq, V>(d: Dict<K, V>, a: K, b: K)
     requires K::equiv(&a, &b)
     ensures d.has(b) == d.has(a)
@@ -59,39 +56,39 @@ pub lemma read_equiv<K: Eq, V>(d: Dict<K, V>, a: K, b: K)
     }
 }
 
-/// Removing equivalent keys: the same dict.
+/// Prove that removing equivalent keys produces equal dictionaries.
 pub lemma remove_equiv<K: Eq, V>(d: Dict<K, V>, a: K, b: K)
     requires K::equiv(&a, &b)
     ensures d.remove(a) == d.remove(b)
 {}
 
-/// Inserting equivalent keys with one value: the same dict.
+/// Prove that inserting the same value at equivalent keys produces equal dictionaries.
 pub lemma insert_equiv<K: Eq, V>(d: Dict<K, V>, a: K, b: K, v: V)
     requires K::equiv(&a, &b)
     ensures d.insert(a, v) == d.insert(b, v)
 {}
 
-/// Taking out a key and putting it back with its value: the same dict.
+/// Prove that removing an existing `(key, val)` pair and reinserting it restores `d`.
 pub lemma dict_back<K: Eq, V>(d: Dict<K, V>, key: K, val: V)
     requires d.has(key) && d.get(key) == val
     ensures d.remove(key).insert(key, val) == d
 {}
 
-/// Inserting a key keeps every non-equivalent key's membership and value.
+/// Prove that inserting `a` preserves membership and value for any non-equivalent key `b`.
 pub lemma insert_other<K: Eq, V>(d: Dict<K, V>, a: K, v: V, b: K)
     requires !K::equiv(&a, &b)
     ensures d.insert(a, v).has(b) == d.has(b)
     ensures d.has(b) ==> d.insert(a, v).get(b) == d.get(b)
 {}
 
-/// Removing a key keeps every non-equivalent key's membership and value.
+/// Prove that removing `a` preserves membership and value for any non-equivalent key `b`.
 pub lemma remove_other<K: Eq, V>(d: Dict<K, V>, a: K, b: K)
     requires !K::equiv(&a, &b)
     ensures d.remove(a).has(b) == d.has(b)
     ensures d.has(b) ==> d.remove(a).get(b) == d.get(b)
 {}
 
-/// Inserting two non-equivalent keys in either order: the same dict.
+/// Prove that inserting two non-equivalent keys commutes.
 pub lemma insert_comm<K: Eq, V>(d: Dict<K, V>, a: K, va: V, b: K, vb: V)
     requires !K::equiv(&a, &b)
     ensures d.insert(a, va).insert(b, vb) == d.insert(b, vb).insert(a, va)
@@ -101,12 +98,12 @@ pub lemma insert_comm<K: Eq, V>(d: Dict<K, V>, a: K, va: V, b: K, vb: V)
     }
 }
 
-/// Removing two keys in either order: the same dict.
+/// Prove that removing any two keys commutes.
 pub lemma remove_comm<K: Eq, V>(d: Dict<K, V>, a: K, b: K)
     ensures d.remove(a).remove(b) == d.remove(b).remove(a)
 {}
 
-/// Inserting a key and removing a non-equivalent one in either order: the same dict.
+/// Prove that inserting `a` and removing a non-equivalent key `b` commute.
 pub lemma insert_remove_comm<K: Eq, V>(d: Dict<K, V>, a: K, v: V, b: K)
     requires !K::equiv(&a, &b)
     ensures d.insert(a, v).remove(b) == d.remove(b).insert(a, v)

@@ -1,30 +1,23 @@
-// Range<T>: the value a `lo..hi` (or inclusive `lo..=hi`) expression lowers to when used as a value
-// rather than a `for` iterable, `switch` pattern, or `a[lo..hi]` slice (those are handled structurally
-// and never build a Range). Plain data: bind it, pass it around, and `for x in r` counts start..end.
-//
-// Over a builtin integer type a Range is also a double-ended iterator with an exact `size_hint`, so it
-// feeds the adapters of `std/iter.spc` (`rev(0..n)`, `step_by(0..n, 3)`, `zip(0..n, v.iter())`). Each step
-// is O(1) and never overflows: an inclusive range up to `T::MAX` ends by clearing `inclusive` when it
-// yields its last value, so `start` never steps past `end`. Iterating mutates the Range itself (`start`,
-// `end`, `inclusive`); copy it first to keep the bounds. A range with `start > end` is empty.
+// Half-open (`start..end`) and inclusive (`start..=end`) range values (`Range<T>`).
+// Implements O(1), overflow-free `Iterator` and `DoubleEndedIterator` over builtin integer types;
+// iterating advances `start`/`end`/`inclusive` in place, and `start > end` is an empty range.
 
-/// The value of `a..b` / `a..=b`.
+/// Bounded range produced by `start..end` (`inclusive == false`) or `start..=end` (`inclusive == true`).
 pub struct Range<T> {
-    pub start: T, // first value (inclusive)
-    pub end: T, // last value: excluded for `..`, included for `..=`
-    pub inclusive: bool,
+    pub start: T, /// inclusive lower bound
+    pub end: T, /// exclusive (`..`) or inclusive (`..=`) upper bound
+    pub inclusive: bool, /// true when `end` is included in the range
 }
 
-// The integer steps a Range iterates by. Private to this file, so only the builtin integers below
-// implement it. `up` and `down` run only strictly between the bounds, so they never overflow.
+// Private stepping contract for builtin integers; `up` and `down` are called only strictly between bounds.
 interface Step: Copy + Ord {
     fn up(self: Self) Self;
     fn down(self: Self) Self;
-    fn bits(self: Self) u64; // sign-extended, so `hi - lo` wraps to the exact distance
-    fn plus(self: Self, n: usize) Self; // `n` steps up, at most to the range's end
+    // Sign-extended to u64 so `hi.bits().wrapping_sub(lo.bits())` yields the exact unsigned distance.
+    fn bits(self: Self) u64;
+    fn plus(self: Self, n: usize) Self;
 }
 
-// The number of steps from `lo` to `hi` (`lo <= hi`), or None when it does not fit `usize`.
 fn step_count<T: Step>(lo: T, hi: T) Option<usize> {
     let d = hi.bits().wrapping_sub(lo.bits());
     if d > usize::MAX as u64 {
@@ -47,7 +40,6 @@ extend<T: Step> Range<T> as Iterator<T> {
         return None;
     }
 
-    /// Exact, except `(usize::MAX, None)` when the count exceeds `usize::MAX`.
     pub fn size_hint(self: &Range<T>) (usize, Option<usize>) {
         if self.start < self.end {
             if let Some(n) = step_count(self.start, self.end) {
@@ -66,10 +58,8 @@ extend<T: Step> Range<T> as Iterator<T> {
         return (0, Option::<usize>::Some(0));
     }
 
-    /// The start moves `n` steps at once.
     pub fn advance_by(self: &mut Range<T>, n: usize) bool {
         if self.start < self.end {
-            // The values before the end, and the end itself for `..=`.
             let d = self.end.bits().wrapping_sub(self.start.bits());
             if n as u64 <= d {
                 self.start = self.start.plus(n);

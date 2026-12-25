@@ -1,18 +1,18 @@
-// Initialization, move, and storage dataflow over Core IR: dense bit sets at block
-// boundaries only, a change-driven work queue, and per-block event replay for statement-exact error
-// checks. Merge rules: maybe-init and maybe-moved join by union, definitely-init by intersection.
+// Initialization, move, and local-liveness dataflow over verified Core IR: dense bit sets at block
+// boundaries, change-driven work queues, and per-block event replay for statement-exact move
+// diagnostics. Merge lattice: maybe-init and maybe-moved join by union; definitely-init joins by
+// intersection.
 import lexer::token as tok;
 import ir::core as ir;
 import borrowck::move_paths as mp;
 import borrowck::facts as bf;
 
-/// Move/init error kinds (MoveErr.kind).
-pub(package) const ME_UNINIT: u8 = 0; // read of a never-initialized-on-some-path place
-pub(package) const ME_MOVED: u8 = 1; // read of a maybe-moved place
-pub(package) const ME_DOUBLE_MOVE: u8 = 2; // second move of a maybe-moved place
-pub(package) const ME_PARTIAL: u8 = 3; // whole-value read while a sub-place is moved out
+/// Move/init error kinds for `MoveErr.kind`.
+pub(package) const ME_UNINIT: u8 = 0; // read of a path uninitialized on some path
+pub(package) const ME_MOVED: u8 = 1; // read of a maybe-moved path
+pub(package) const ME_DOUBLE_MOVE: u8 = 2; // move from a maybe-moved path
+pub(package) const ME_PARTIAL: u8 = 3; // whole-value use while a child path is moved out
 
-/// One use-after-move style error: kind, move path, and the offending point and span.
 pub(package) struct MoveErr {
     pub(package) kind: u8,
     pub(package) path: u32,
@@ -20,22 +20,21 @@ pub(package) struct MoveErr {
     pub(package) span: tok::Span,
 }
 
-/// Block successor and predecessor lists of one body in CSR form, plus its RPO.
+/// Block successor/predecessor CSR graph and reverse-postorder layout of one body.
 pub(package) struct Cfg {
     pub(package) nblocks: u32,
-    pub(package) succ: Vector<u32>, // flat successor pool
-    pub(package) succ_start: Vector<u32>, // per block (+ sentinel)
+    pub(package) succ: Vector<u32>,
+    pub(package) succ_start: Vector<u32>, // [nblocks + 1] CSR offsets
     pub(package) pred: Vector<u32>,
-    pub(package) pred_start: Vector<u32>,
-    pub(package) rpo: Vector<u32>, // reachable blocks in reverse postorder from the entry
-    pub(package) rpo_pos: Vector<u32>, // per block: its index in `rpo` (unreachable: 0xFFFFFFFF)
-    pub(package) acyclic: bool, // no back edge: one forward pass over `rpo` reaches the dataflow fixpoint
-    s_cnt: Vector<u32>, // reused per-block counting scratch for the predecessor inversion
-    s_color: Vector<u8>, // reused DFS colors (0 white / 1 grey / 2 black)
-    s_stack: Vector<u64>, // reused DFS frames: block << 32 | next successor index
+    pub(package) pred_start: Vector<u32>, // empty until build_preds runs
+    pub(package) rpo: Vector<u32>,
+    pub(package) rpo_pos: Vector<u32>, // index in rpo, or 0xFFFFFFFF if unreachable
+    pub(package) acyclic: bool, // true when one RPO sweep reaches the dataflow fixpoint
+    s_cnt: Vector<u32>,
+    s_color: Vector<u8>,
+    s_stack: Vector<u64>,
 }
 
-/// The control-flow graph of `b`, freshly allocated, with predecessors built.
 pub(package) fn build_cfg(b: &ir::CoreBody) Cfg {
     let mut c = Cfg::empty();
     c.build_into(b);
@@ -44,17 +43,15 @@ pub(package) fn build_cfg(b: &ir::CoreBody) Cfg {
 }
 
 extend Cfg {
-    /// A graph with no blocks and no heap storage; `build_into` fills it.
     pub(package) const fn empty() Cfg {
         return Cfg { acyclic: true };
     }
 
-    /// Heap bytes kept across bodies (capacity, not length).
     pub(package) const fn scratch_bytes(self: &Self) u64 {
         return (self.succ.capacity() * sizeof(u32) + self.succ_start.capacity() * sizeof(u32) + self.pred.capacity() * sizeof(u32) + self.pred_start.capacity() * sizeof(u32) + self.rpo.capacity() * sizeof(u32) + self.rpo_pos.capacity() * sizeof(u32) + self.s_cnt.capacity() * sizeof(u32) + self.s_color.capacity() * sizeof(u8) + self.s_stack.capacity() * sizeof(u64)) as u64;
     }
 
-    /// Reset-and-fill in place, keeping vector capacity across bodies (the reusable-context path).
+    /// Rebuild successors and RPO in place, keeping capacity; leaves predecessors empty until `build_preds`.
     pub(package) fn build_into(self: &mut Self, b: &ir::CoreBody) {
         let c = self;
         let n = b.blocks_len() as u32;
@@ -81,8 +78,6 @@ extend Cfg {
             }
         }
         c.succ_start.push(c.succ.len() as u32);
-        // Reverse postorder + back-edge detection from the entry (iterative three-color DFS).
-        // On a DAG, RPO is a topological order, so one forward dataflow pass is the fixpoint.
         c.rpo.clear_copy();
         c.acyclic = true;
         c.rpo_pos.assign_fill(n as usize, 0xFFFFFFFFu32);
@@ -115,14 +110,15 @@ extend Cfg {
             }
         }
         c.rpo.reverse();
+        // Seed LIFO stack so reachable blocks pop in postorder (successors before predecessors);
+        // unreachable blocks still run afterward to match an all-block seed.
         for i in 0..c.rpo.len() {
             c.rpo_pos.set(c.rpo[i] as usize, i as u32);
         }
     }
 
-    /// Invert successors into predecessor lists (two passes: counts, then fill). Liveness is the
-    /// only consumer, so this runs lazily: zero-loan bodies never pay for it. Idempotent per body:
-    /// build_into truncates pred_start, and a filled list is left alone.
+    /// Lazily invert successors into CSR predecessor lists (idempotent per `build_into`).
+    /// Only liveness reads predecessors, so zero-loan bodies skip this pass.
     pub(package) fn build_preds(self: &mut Self) {
         let c = self;
         if c.pred_start.len() != 0 {
@@ -155,17 +151,15 @@ extend Cfg {
     }
 }
 
-/// Backward local liveness at block boundaries from the generator's use/def summaries.
 pub(package) struct Liveness {
     pub(package) words: u32,
-    pub(package) live_in: Vector<u64>, // per block * words
+    pub(package) live_in: Vector<u64>,
     pub(package) live_out: Vector<u64>,
-    pub(package) pushes: u32, // fixpoint queue pushes, seeds included (asserted within the monotone bound)
-    s_queue: Vector<u32>, // reused work queue / queued-flags for the fixpoint
+    pub(package) pushes: u32,
+    s_queue: Vector<u32>,
     s_queued: Vector<bool>,
 }
 
-/// Per-block origin liveness of `f` over `c`, freshly allocated.
 pub(package) fn solve_liveness(f: &bf::BodyFacts, c: &Cfg) Liveness {
     let mut lv = Liveness::empty();
     lv.build_into(f, c);
@@ -173,7 +167,6 @@ pub(package) fn solve_liveness(f: &bf::BodyFacts, c: &Cfg) Liveness {
 }
 
 extend Liveness {
-    /// A solution with no rows; `build_into` fills it.
     pub(package) fn empty() Liveness {
         return Liveness {
             words: 0,
@@ -185,38 +178,34 @@ extend Liveness {
         };
     }
 
-    /// Heap bytes kept across bodies (capacity, not length).
     pub(package) const fn scratch_bytes(self: &Self) u64 {
         return (self.live_in.capacity() * sizeof(u64) + self.live_out.capacity() * sizeof(u64) + self.s_queue.capacity() * sizeof(u32) + self.s_queued.capacity() * sizeof(bool)) as u64;
     }
 
-    /// Solve in place, keeping row capacity from earlier bodies.
     pub(package) fn build_into(self: &mut Self, f: &bf::BodyFacts, c: &Cfg) {
         let lv = self;
         let w = f.lwords;
         lv.words = w;
-        // Rows keep their capacity from earlier bodies; the zero refill is one memset per row.
         let need = (c.nblocks * w) as usize;
         lv.live_in.truncate(0);
         lv.live_in.resize_default(need);
         lv.live_out.truncate(0);
         lv.live_out.resize_default(need);
-        // Seed so the LIFO pops visit reachable blocks in POSTORDER (successors before
-        // predecessors): liveness flows backward, so each block then sees converged successors on
-        // its first visit instead of zeros. Unreachable blocks still run once, after them, so the
-        // converged state matches the old every-block seed exactly.
         lv.s_queued.truncate(0);
         lv.s_queue.truncate(0);
         lv.s_queued.resize_default(c.nblocks as usize);
+        // Seed LIFO stack so reachable blocks pop in postorder (successors before predecessors);
+        // unreachable blocks still run afterward to match an all-block seed.
         for i in 0..c.rpo.len() {
             lv.s_queued.set(c.rpo[i] as usize, true);
         }
         for bi in 0..c.nblocks {
             if !lv.s_queued[bi as usize] {
-                // Popped after the postorder run.
                 lv.s_queue.push(bi);
             }
         }
+        // Seed LIFO stack so reachable blocks pop in postorder (successors before predecessors);
+        // unreachable blocks still run afterward to match an all-block seed.
         for i in 0..c.rpo.len() {
             lv.s_queue.push(c.rpo[i]);
         }
@@ -224,8 +213,6 @@ extend Liveness {
             lv.s_queued.set(bi as usize, true);
         }
         lv.pushes = c.nblocks;
-        // Monotone bound: rows only gain bits, so a block's visit changes its rows at most 2 * 64 * w
-        // times, and each change queues at most the block's predecessors.
         let bound = c.nblocks as u64 + 128 * c.succ.len() as u64 * w as u64;
         while lv.s_queue.len() != 0 {
             let bi = lv.s_queue[lv.s_queue.len() - 1];
@@ -264,20 +251,20 @@ extend Liveness {
     }
 }
 
-/// The move/init dataflow solution of one body: per-block entry states and the errors found.
+/// Block-entry move/init bitsets and statement-level move errors for one body.
 pub(package) struct MoveFlow {
     pub(package) npaths: u32,
     pub(package) words: u32,
-    pub(package) mi: Vector<u64>, // block-entry maybe-init
-    pub(package) di: Vector<u64>, // block-entry definitely-init
-    pub(package) mm: Vector<u64>, // block-entry maybe-moved
+    pub(package) mi: Vector<u64>, // maybe-initialized
+    pub(package) di: Vector<u64>, // definitely-initialized
+    pub(package) mm: Vector<u64>, // maybe-moved
     pub(package) errs: Vector<MoveErr>,
-    pub(package) pushes: u32, // fixpoint visits: the RPO sweep plus every queue push (asserted within the monotone bound)
-    s_reached: Vector<bool>, // reused per-block reached markers + work queue for the fixpoint
+    pub(package) pushes: u32,
+    s_reached: Vector<bool>,
     s_queue: Vector<u32>,
     s_queued: Vector<bool>,
-    s_ctx: FlowCtx, // reused per-block scratch state (mi/di/mm) applied during event replay
-    s_scratch: Vector<u32>, // reused move-forest DFS stack + subtree buffer
+    s_ctx: FlowCtx,
+    s_scratch: Vector<u32>,
     s_sub: Vector<u32>,
 }
 
@@ -308,8 +295,8 @@ const fn copy_words(dst: []mut u64, src: []u64) {
     }
 }
 
-/// Apply one init/move event to caller-held state rows (the transfer function, reporting-free).
-/// EV_MOVE_CUT applies as a move.
+/// Apply one init/move transfer event to caller-held bitsets without emitting diagnostics.
+/// Treats `EV_MOVE_CUT` as a move.
 pub(package) fn apply_event(
     forest: &mp::MoveForest,
     ev: &bf::Event,
@@ -326,8 +313,6 @@ pub(package) fn apply_event(
     }
 }
 
-// The state change of an event of kind `k` (EV_ASSIGN, EV_DEAD, or a move) on `path`, whose subtree
-// is `sub`. Inlined into the hot replay so each caller keeps its own straight-line row updates.
 @always_inline
 const fn transfer(
     forest: &mp::MoveForest,
@@ -344,7 +329,7 @@ const fn transfer(
             bit_set(di, sub[i]);
             bit_clear(mm, sub[i]);
         }
-        // A partial write leaves ancestors only maybe-initialized.
+        // Partial initialization marks every ancestor maybe-init without marking it definitely-init.
         let mut p = forest.parent[path as usize];
         while p != mp::MP_NONE {
             bit_set(mi, p);
@@ -366,7 +351,6 @@ const fn transfer(
 }
 
 extend FlowCtx {
-    // Apply one event to the scratch state; when `report` is set, emit errors against it.
     fn step(
         self: &mut Self,
         forest: &mp::MoveForest,
@@ -376,14 +360,9 @@ extend FlowCtx {
         report: bool,
         errs: &mut Vector<MoveErr>,
     ) {
-        // Reads (EV_USE, and EV_MOVE_CUT which never mutates here) only matter when reporting;
-        // in the fixpoint's silent replays (the majority of all event work) they are no-ops,
-        // so skip the subtree materialization entirely.
         if !report && ev.kind() != bf::EV_ASSIGN && ev.kind() != bf::EV_DEAD && ev.kind() != bf::EV_MOVE {
             return;
         }
-        // Leaf paths (no tracked sub-places) are the overwhelming majority; inline their one-element
-        // subtree here so the hot replay skips the out-of-line, cross-TU `subtree` call.
         if forest.is_leaf(ev.path()) {
             sub.clear();
             sub.push(ev.path());
@@ -394,7 +373,6 @@ extend FlowCtx {
             transfer(forest, ev.kind(), ev.path(), sub, &mut self.mi, &mut self.di, &mut self.mm);
             return;
         }
-        // EV_MOVE / EV_USE: the read must see an initialized, unmoved place.
         if report {
             let mut di_any = bit_get(&self.di, ev.path());
             let mut mi_any = bit_get(&self.mi, ev.path());
@@ -419,10 +397,8 @@ extend FlowCtx {
                 }
                 errs.push(MoveErr { kind: k, path: ev.path(), point: ev.point, span: ev.span });
             } else if !di_any {
-                // Not definitely initialized: uninitialized on at least one path.
                 errs.push(MoveErr { kind: ME_UNINIT, path: ev.path(), point: ev.point, span: ev.span });
             } else if !mm_here {
-                // Whole-value read while a sub-place is moved out and not reinitialized.
                 for i in 0..sub.len() {
                     if bit_get(&self.mm, sub[i]) && !bit_get(&self.di, sub[i]) {
                         errs.push(MoveErr { kind: ME_PARTIAL, path: sub[i], point: ev.point, span: ev.span });
@@ -437,7 +413,6 @@ extend FlowCtx {
     }
 }
 
-/// The move/init solution of `b`, freshly allocated; `errs` holds every move error.
 pub(package) fn solve_moves(b: &ir::CoreBody, forest: &mp::MoveForest, f: &bf::BodyFacts, c: &Cfg) MoveFlow {
     let mut mf = MoveFlow::empty();
     mf.build_into(b, forest, f, c);
@@ -445,25 +420,19 @@ pub(package) fn solve_moves(b: &ir::CoreBody, forest: &mp::MoveForest, f: &bf::B
 }
 
 extend MoveFlow {
-    /// A solution with no paths; `build_into` fills it.
     pub(package) const fn empty() MoveFlow {
         return MoveFlow {};
     }
 
-    /// Heap bytes kept across bodies (capacity, not length).
     pub(package) const fn scratch_bytes(self: &Self) u64 {
         return (self.mi.capacity() * sizeof(u64) + self.di.capacity() * sizeof(u64) + self.mm.capacity() * sizeof(u64) + self.errs.capacity() * sizeof(MoveErr) + self.s_reached.capacity() * sizeof(bool) + self.s_queue.capacity() * sizeof(u32) + self.s_queued.capacity() * sizeof(bool) + self.s_scratch.capacity() * sizeof(u32) + self.s_sub.capacity() * sizeof(u32) + (self.s_ctx.mi.capacity() + self.s_ctx.di.capacity() + self.s_ctx.mm.capacity()) * 8) as u64;
     }
 
-    /// True when block `bi` is reachable from `b.entry` in the solved CFG.
     pub(package) const fn reached(self: &Self, bi: u32) bool {
         return bi as usize < self.s_reached.len() && self.s_reached[bi as usize];
     }
 
-    /// May move path `path` hold a value just before `point` of block `bi` (after `build_into`)? The
-    /// block's state-changing events before the point replay over its entry row. A path holds a value
-    /// when a path of its subtree may be initialized and is a leaf or has storage no child tracks
-    /// (`MoveForest.covered`): moving every member out one by one empties the whole.
+    /// Return true when `path` (or any uncovered descendant) may hold a value before `point` in `bi`.
     pub(package) fn holds_at(
         self: &mut Self,
         forest: &mp::MoveForest,
@@ -499,7 +468,6 @@ extend MoveFlow {
         return false;
     }
 
-    /// Solve in place, keeping capacity from earlier bodies.
     pub(package) fn build_into(self: &mut Self, b: &ir::CoreBody, forest: &mp::MoveForest, f: &bf::BodyFacts, c: &Cfg) {
         let mf = self;
         let npaths = forest.paths.len() as u32;
@@ -510,11 +478,6 @@ extend MoveFlow {
         mf.npaths = npaths;
         mf.words = w;
         mf.errs.truncate(0);
-        // Entry states: nothing reachable yet except the entry block, whose arguments and item-storage
-        // roots are fully initialized. Unreached blocks start all-empty and fill by union/intersection
-        // as predecessors reach them, so the DI intersection needs a reached marker to avoid treating
-        // untouched blocks as "everything definite".
-        // Rows keep their capacity from earlier bodies; the zero refill is one memset per row.
         let need = (c.nblocks * w) as usize;
         mf.mi.truncate(0);
         mf.mi.resize_default(need);
@@ -530,7 +493,6 @@ extend MoveFlow {
         mf.s_ctx.mi.resize_default(w as usize);
         mf.s_ctx.di.resize_default(w as usize);
         mf.s_ctx.mm.resize_default(w as usize);
-        // Seed the entry block.
         mf.s_scratch.truncate(0);
         mf.s_sub.truncate(0);
         for l in 0..b.locals_len() {
@@ -548,10 +510,8 @@ extend MoveFlow {
             }
         }
         mf.s_reached.set(b.entry as usize, true);
-        // Acyclic bodies (the common case): RPO is a topological order, so every block's entry
-        // state is final on first touch: one fused pass replays events WITH reporting and
-        // propagates, and both the change-driven queue and the separate reporting pass vanish.
-        // Cyclic bodies keep the queue and report after convergence.
+        // Acyclic bodies fuse reporting into the single topological RPO sweep; cyclic bodies
+        // converge over mutating events (`mev`) first, then replay full events once to report.
         let fused = c.acyclic;
         mf.s_queued.truncate(0);
         mf.s_queue.truncate(0);
@@ -560,16 +520,12 @@ extend MoveFlow {
         }
         let mut ri: usize = 0;
         mf.pushes = c.rpo.len() as u32;
-        // Monotone bound: a block's entry row changes once on first reach, then only when one of
-        // its 3 * npaths bits flips one way; each change queues the block at most once.
         let bound = 2 * c.nblocks as u64 + 3 * c.succ.len() as u64 * npaths as u64;
         let wu = w as usize;
         loop {
             let mut bi: u32 = 0;
             let mut sweep = false;
             if ri < c.rpo.len() {
-                // First (both modes): one exact-RPO sweep, so every block's first visit sees all
-                // its already-swept predecessors converged; only back edges re-enter via the queue.
                 bi = c.rpo[ri];
                 ri += 1;
                 sweep = true;
@@ -577,18 +533,12 @@ extend MoveFlow {
                 break;
             } else {
                 bi = mf.s_queue[0];
-                // Take the front slot and move the last entry into it: O(1), in no topological order.
                 mf.s_queue.set(0, mf.s_queue[mf.s_queue.len() - 1]);
                 let _ = mf.s_queue.pop();
                 mf.s_queued.set(bi as usize, false);
             }
             let base = (bi * w) as usize;
-            // A block with no move events has an identity transfer, so its exit state IS its entry
-            // row: skip the copy-to-ctx and the event pass, and propagate straight from mf's row.
             let mut from_ctx = false;
-            // The fused single pass replays the full stream (reads feed its reporting); the silent
-            // queue replays stream only the state-changing events, so read-only blocks keep the
-            // identity fast path.
             let mut es = f.ev_start[bi as usize];
             let mut ee = f.ev_start[bi as usize + 1];
             if !fused {
@@ -656,8 +606,7 @@ extend MoveFlow {
                     }
                 }
                 if !fused && changed && !mf.s_queued[t as usize] {
-                    // During the sweep, forward targets get their visit later in RPO anyway; only a
-                    // back (or self) edge needs the queue.
+                    // During the initial RPO sweep, forward targets have not been visited yet; queue back targets only.
                     if !sweep || c.rpo_pos[t as usize] < ri as u32 {
                         mf.s_queued.set(t as usize, true);
                         mf.s_queue.push(t);
@@ -668,21 +617,15 @@ extend MoveFlow {
             }
         }
         if fused {
-            // The single pass already reported.
             return;
         }
-        // Reporting pass: replay every reached block once against its fixpoint entry state. A block
-        // with no events (or none the replay could report on) skips entirely.
         for bi in 0..c.nblocks {
             if !mf.s_reached[bi as usize] || !f.rep_blk[bi as usize] {
                 continue;
             }
             let base = (bi * w) as usize;
+            // Easy blocks have no internal move/dead events, so entry `di` and `mm` suffice to prove all uses clean.
             if f.easy_blk[bi as usize] {
-                // Easy block (assigns + root-leaf uses only): a use can only error if its path's
-                // entry maybe-moved bit is set or its entry definitely-init bit is clear: the
-                // block's own assigns strictly improve both. Clean entry bits are proof; a dirty
-                // word falls through to the exact replay.
                 let lb = (bi * f.ewords) as usize;
                 let mut bad: u64 = 0;
                 for k in 0..f.ewords as usize {
@@ -704,8 +647,6 @@ extend MoveFlow {
     }
 }
 
-// ---- Dataflow lattice, transfer-function, and termination-bound proofs -----------------------------------
-
 spec fn df_sub(a: u64, b: u64) bool {
     return (a & ~b) == 0;
 }
@@ -716,12 +657,10 @@ spec fn df_bit(w: u64, b: u64) bool
     return (w >> b & 1u64) != 0;
 }
 
-/// Backward liveness word transfer: `live_in = use | (live_out & ~def)`.
 spec fn live_transfer(use_w: u64, def_w: u64, out_w: u64) u64 {
     return use_w | out_w & ~def_w;
 }
 
-/// Liveness transfer is monotone in `live_out` and preserves exact gen/kill semantics.
 lemma df_liveness_transfer_sound(use_w: u64, def_w: u64, o1: u64, o2: u64)
     requires df_sub(o1, o2)
     ensures df_sub(live_transfer(use_w, def_w, o1), live_transfer(use_w, def_w, o2))
@@ -730,27 +669,20 @@ lemma df_liveness_transfer_sound(use_w: u64, def_w: u64, o1: u64, o2: u64)
     ensures df_sub(o1 & ~def_w, live_transfer(use_w, def_w, o1))
 {}
 
-/// Liveness join strict-progress invariant: joining `add_w` into `old_w` preserves every set bit
-/// (`df_sub(old_w, old_w | add_w)`), and whenever the word changes (`(old_w | add_w) != old_w`),
-/// at least one previously-clear bit becomes set (`(add_w & ~old_w) != 0`), so each 64-bit word
-/// can change at most 64 times.
 lemma df_liveness_termination_bound(old_w: u64, add_w: u64)
     ensures df_sub(old_w, old_w | add_w)
     ensures (old_w | add_w) != old_w == ((add_w & ~old_w) != 0u64)
     ensures (old_w | add_w | add_w) == (old_w | add_w)
 {}
 
-/// Move/init lattice partial order: maybe-init and maybe-moved grow; definitely-init shrinks.
 spec fn mf_le(mi1: u64, di1: u64, mm1: u64, mi2: u64, di2: u64, mm2: u64) bool {
     return df_sub(mi1, mi2) && df_sub(di2, di1) && df_sub(mm1, mm2);
 }
 
-/// Move/init lattice well-formedness: every definitely-initialized path is also maybe-initialized.
 spec fn mf_wf(mi: u64, di: u64) bool {
     return df_sub(di, mi);
 }
 
-/// Move/init lattice order is reflexive, antisymmetric, and transitive.
 lemma df_mf_order_laws(mi1: u64, di1: u64, mm1: u64, mi2: u64, di2: u64, mm2: u64, mi3: u64, di3: u64, mm3: u64)
     ensures mf_le(mi1, di1, mm1, mi1, di1, mm1)
     ensures mf_le(mi1, di1, mm1, mi2, di2, mm2) && mf_le(mi2, di2, mm2, mi1, di1, mm1) ==> mi1 == mi2 && di1 == di2 && mm1 == mm2
@@ -764,8 +696,6 @@ lemma df_mf_order_laws(mi1: u64, di1: u64, mm1: u64, mi2: u64, di2: u64, mm2: u6
     )
 {}
 
-/// Move/init join `(mi1 | mi2, di1 & di2, mm1 | mm2)` is the least upper bound, preserves `di <= mi`,
-/// and detects change iff the incoming state is not already `<=` the target state.
 lemma df_mf_join_laws(mi1: u64, di1: u64, mm1: u64, mi2: u64, di2: u64, mm2: u64, umi: u64, udi: u64, umm: u64)
     ensures mf_le(mi1, di1, mm1, mi1 | mi2, di1 & di2, mm1 | mm2)
     ensures mf_le(mi2, di2, mm2, mi1 | mi2, di1 & di2, mm1 | mm2)
@@ -781,9 +711,6 @@ lemma df_mf_join_laws(mi1: u64, di1: u64, mm1: u64, mi2: u64, di2: u64, mm2: u64
     ensures ((mi1 | mi2) != mi1 || (di1 & di2) != di1 || (mm1 | mm2) != mm1) == !mf_le(mi2, di2, mm2, mi1, di1, mm1)
 {}
 
-/// `EV_ASSIGN` transfer on subtree mask `m` and ancestor mask `anc`: preserves `di <= mi`, is
-/// monotone in `(mi, di, mm)`, sets `mi`/`di` and clears `mm` on `m`, marks `anc` maybe-init,
-/// and leaves all unrelated paths untouched.
 lemma df_transfer_assign_sound(mi1: u64, di1: u64, mm1: u64, mi2: u64, di2: u64, mm2: u64, m: u64, anc: u64)
     requires mf_le(mi1, di1, mm1, mi2, di2, mm2)
     ensures mf_le(mi1 | m | anc, di1 | m, mm1 & ~m, mi2 | m | anc, di2 | m, mm2 & ~m)
@@ -795,8 +722,6 @@ lemma df_transfer_assign_sound(mi1: u64, di1: u64, mm1: u64, mi2: u64, di2: u64,
     ensures (mm1 & ~m & ~m) == (mm1 & ~m)
 {}
 
-/// `EV_DEAD` transfer on subtree mask `m`: preserves `di <= mi`, is monotone, clears all three bits
-/// on `m`, and frames all other paths.
 lemma df_transfer_dead_sound(mi1: u64, di1: u64, mm1: u64, mi2: u64, di2: u64, mm2: u64, m: u64)
     requires mf_le(mi1, di1, mm1, mi2, di2, mm2)
     ensures mf_le(mi1 & ~m, di1 & ~m, mm1 & ~m, mi2 & ~m, di2 & ~m, mm2 & ~m)
@@ -805,8 +730,6 @@ lemma df_transfer_dead_sound(mi1: u64, di1: u64, mm1: u64, mi2: u64, di2: u64, m
     ensures (mi1 & ~m & ~m) == (mi1 & ~m) && (di1 & ~m & ~m) == (di1 & ~m) && (mm1 & ~m & ~m) == (mm1 & ~m)
 {}
 
-/// `EV_MOVE` / `EV_MOVE_CUT` transfer on subtree mask `m`: preserves `di <= mi`, is monotone,
-/// clears `mi`/`di` and sets `mm` on `m`, and frames all other paths.
 lemma df_transfer_move_sound(mi1: u64, di1: u64, mm1: u64, mi2: u64, di2: u64, mm2: u64, m: u64)
     requires mf_le(mi1, di1, mm1, mi2, di2, mm2)
     ensures mf_le(mi1 & ~m, di1 & ~m, mm1 | m, mi2 & ~m, di2 & ~m, mm2 | m)
@@ -815,25 +738,18 @@ lemma df_transfer_move_sound(mi1: u64, di1: u64, mm1: u64, mi2: u64, di2: u64, m
     ensures (mi1 & ~m & ~m) == (mi1 & ~m) && (di1 & ~m & ~m) == (di1 & ~m) && ((mm1 | m) & ~m) == (mm1 & ~m)
 {}
 
-/// Easy-block fast path (`MoveFlow::build_into`): when `(mm & um) | (um & ~di) == 0`, every used
-/// path is definitely initialized and not maybe-moved, and any local assign `a` in the block keeps
-/// that invariant true.
 lemma df_easy_block_sound(di: u64, mm: u64, um: u64, a: u64, bit: u64)
     requires bit < 64 && (mm & um | um & ~di) == 0u64 && df_bit(um, bit)
     ensures df_bit(di, bit) && !df_bit(mm, bit)
     ensures df_bit(di | a, bit) && !df_bit(mm & ~a, bit)
 {}
 
-/// Move/init fixpoint strict-progress invariant: every non-trivial join moves strictly upward in
-/// `mf_le` by flipping at least one `mi`/`mm` bit from 0 to 1 or one `di` bit from 1 to 0, and
-/// joining is idempotent once absorbed.
 lemma df_moveflow_termination_bound(mi1: u64, di1: u64, mm1: u64, mi2: u64, di2: u64, mm2: u64)
     ensures mf_le(mi1, di1, mm1, mi1 | mi2, di1 & di2, mm1 | mm2)
     ensures ((mi1 | mi2) != mi1 || (di1 & di2) != di1 || (mm1 | mm2) != mm1) == ((mi2 & ~mi1) != 0u64 || (di1 & ~di2) != 0u64 || (mm2 & ~mm1) != 0u64)
     ensures (mi1 | mi2 | mi2) == (mi1 | mi2) && (di1 & di2 & di2) == (di1 & di2) && (mm1 | mm2 | mm2) == (mm1 | mm2)
 {}
 
-/// Unchecked bit-index bounds for `bit_get`/`bit_set`/`bit_clear` over `ceil(npaths/64)` words.
 lemma df_bit_index_bounds(npaths: nat, i: nat)
     requires i < npaths
     ensures i / 64 < if npaths == 0 {

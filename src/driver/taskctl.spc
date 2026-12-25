@@ -1,13 +1,13 @@
-// One resource controller bounds live estimated memory across in-flight compiler tasks. CPU
-// credits are the requested --jobs worker count, bounded further by the process-tree jobserver.
-// Compute tasks and C-compiler processes never overlap, so no second in-process credit pool exists.
+// Weighted in-flight memory gate for parallel compiler tasks, configured by
+// `SC_BUILD_MEM_BUDGET`. Parks submitters when live estimated bytes would exceed the budget,
+// while always admitting a single oversized task when no other task is live. Budget 0
+// disables gating.
 import stdlib;
 import std::parallel::atomics as atm;
 import std::parallel::sync as psy;
 
-/// Weighted memory gate: `acquire` parks the SUBMITTER until the live estimate fits the budget, so
-/// a frontier never puts more estimated bytes in flight than the build allows. A task larger than
-/// the whole budget runs alone (the gate admits it when nothing else is live). Budget 0 = off.
+/// Weighted memory gate bounding live estimated task bytes; `budget == 0` disables gating.
+/// A task larger than `budget` is admitted alone whenever `live == 0`.
 pub(package) struct Ctl {
     live: atm::Atomic<u64>,
     waiters: atm::Atomic<u32>,
@@ -17,7 +17,6 @@ pub(package) struct Ctl {
 }
 
 extend Ctl {
-    /// A gate with `budget` bytes; 0 disables it.
     pub(package) fn new(budget: u64) Ctl {
         return Ctl {
             live: atm::Atomic::<u64>::new(0u64),
@@ -28,7 +27,6 @@ extend Ctl {
         };
     }
 
-    /// `bytes` is the task's estimated memory.
     pub(package) fn acquire(self: &Self, bytes: u64) {
         if self.budget == 0 || bytes == 0 {
             return;
@@ -55,7 +53,6 @@ extend Ctl {
         let _ = self.waiters.fetch_sub(1, atm::MemoryOrder::SeqCst);
     }
 
-    /// Return `bytes` taken by `acquire` and wake parked submitters.
     pub(package) fn release(self: &Self, bytes: u64) {
         if self.budget == 0 || bytes == 0 {
             return;
@@ -68,8 +65,8 @@ extend Ctl {
     }
 }
 
-/// A count with an optional K, M or G suffix (powers of 1024): "4096", "64K", "16m", "1G". None when
-/// `s` is anything else (empty, a sign, a space, another suffix) or the value exceeds u64.
+/// Parse a non-negative byte count with optional `K`/`M`/`G` suffix (powers of 1024).
+/// Returns `None` on invalid syntax or `u64` overflow.
 pub(package) const fn parse_size(s: str) Option<u64> {
     let mut v: u64 = 0;
     let mut i: usize = 0;
@@ -105,8 +102,7 @@ pub(package) const fn parse_size(s: str) Option<u64> {
     return Some(v * scale);
 }
 
-/// The build memory budget: `SC_BUILD_MEM_BUDGET` in bytes with an optional K/M/G suffix; unset or
-/// empty = off (0). Any other spelling, or a value past u64, is a fatal configuration error.
+/// Read `SC_BUILD_MEM_BUDGET` as bytes (0 when unset or empty); exits with status 1 if malformed.
 pub(package) fn budget_from_env() u64 {
     let e = stdlib::get_env("SC_BUILD_MEM_BUDGET").unwrap_or(String::new());
     if e.len() == 0 {

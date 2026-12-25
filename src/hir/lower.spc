@@ -1,36 +1,28 @@
-// AST-to-HIR lowering: per module, after resolve and before typecheck, every sugar-keyword marker
-// (launch, select, parallel for) is rewritten in place into core-language nodes, so no later stage sees
-// a sugar node; a new sugar keyword needs a lexer token, a parser marker, one entry here, and a formatter
-// arm. Generated nodes take fresh ids appended to the arena and spans that borrow existing source text (a
-// keyword's own bytes), so diagnostics stay exact. Resolve has already run: every identifier built here
-// has its resolution seeded from the package's SugarItem table; this pass never performs a name lookup.
-
+// Post-resolve, pre-typecheck AST-to-HIR lowering: rewrites sugar markers (`launch`, `select`,
+// `parallel for`, `|>`, `matches`) in place into core nodes so downstream passes never see sugar.
+// Generated nodes append to the marker's arena with borrowed keyword spans and seeded resolutions
+// from `Package::sugar_item`; this pass performs no name lookups.
 import ast::ast as *;
 import lexer::token as tok;
 import lexer::token_type as tt;
 import module::loader as loader;
 
-/// Lower module `i` to HIR in place: the Ast never leaves its slot, so shim lookups that land back on
-/// this module read the live tree. Safe to call after resolve errors: unresolved markers are skipped.
+/// Lower module `i` in place while its `Ast` stays in its `Package` slot so shim lookups read
+/// the live tree. Unresolved shims leave their markers untouched for later diagnostics.
 pub(package) fn lower_module(p: &mut loader::Package, i: usize) {
     p.modules[i].ast.get_mut().hir_base = p.modules[i].ast.get_mut().nodes.len() as u32;
     p.modules[i].ast.get_mut().hir_body = p.modules[i].ast.get_mut().b.nodes.len() as u32;
-    // No markers parsed: the arena already is the HIR.
     if p.modules[i].ast.get_ref().sugar_marks == 0 {
         return;
     }
-    // The SugarItem table answers from the package index.
     p.ensure_index();
     let aptr = p.modules[i].ast.get_mut() as *mut Ast;
     desugar_ast(unsafe &mut *aptr, p);
 }
 
 fn desugar_ast(ast: &mut Ast, package: *const loader::Package) {
-    // Nodes appended below hold no markers, so the pre-loop count is the whole search space. A nested
-    // `select` has a LOWER id than the one containing it (the parser adds a parent after its children), so
-    // it is lowered first and the outer lowering moves the finished block.
-    // Each arena is scanned over its pre-loop count with the sink on that arena: a lowering
-    // appends to the arena of its marker.
+    // Post-order arena ids ensure nested markers lower before their enclosing parent; appended
+    // nodes contain no markers, so the pre-loop length bounds the scan.
     let n = ast.nodes.len();
     ast.sink_body = false;
     for i in 0..n {
@@ -59,9 +51,6 @@ fn lower_marker(ast: &mut Ast, package: *const loader::Package, i: NodeId) {
     }
 }
 
-// `matches(val, pat [if guard])` becomes `switch val { pat [if guard] => true, _ => false }`.
-// Rewritten in place so the outer node keeps its id and span; the fallback `_` has an empty span
-// so unreachable-arm lint stays silent when `pat` is already irrefutable.
 fn lower_matches(ast: &mut Ast, id: NodeId) {
     let md = ast.at_const(id).as_data.match_arm;
     let sp = ast.at_const(id).span;
@@ -89,6 +78,7 @@ fn lower_matches(ast: &mut Ast, id: NodeId) {
             as_data: NodeAs { match_arm: MatchArmData { pattern: md.pattern, guard: md.guard, body: t_lit } },
         },
     );
+    // Empty span on fallback `_` suppresses unreachable-arm lint when `pat` is irrefutable.
     let wild = add_node(ast, Node { kind: NODE_PATTERN_WILDCARD, span: tok::Span::new(sp.start, sp.start) });
     let arm_false = add_node(
         ast,
@@ -106,8 +96,6 @@ fn lower_matches(ast: &mut Ast, id: NodeId) {
     ast.at(id).as_data = NodeAs { match_expr: MatchData { value: md.body, arms: arms } };
 }
 
-// `lhs |> callee(a0, a1)` becomes `callee(lhs, a0, a1)`; `lhs |> callee` becomes `callee(lhs)`.
-// Rewritten in place so the outer node keeps its id and span for chains `(a |> f) |> g(b)`.
 fn lower_pipe(ast: &mut Ast, id: NodeId) {
     let b = ast.at_const(id).as_binary();
     let lhs = b.left;
@@ -132,10 +120,6 @@ fn lower_pipe(ast: &mut Ast, id: NodeId) {
     ast.at(id).as_data = NodeAs { call: CallData { callee: callee, args: new_args } };
 }
 
-// The marker is SingleData wrapping a `NODE_CALL` with a placeholder callee; seeding that callee's
-// resolution and flipping the kind to NODE_EXPRESSION_STATEMENT (same SingleData layout) makes it an
-// ordinary call. Any sugar keyword that lowers to one std call in statement position can use this.
-// A NODE_NONE def (shim module not loaded) leaves the marker untouched, so a later pass reports it.
 fn lower_to_core_call(ast: &mut Ast, def: DefId, id: NodeId) {
     if def.node == NODE_NONE {
         return;
@@ -146,23 +130,8 @@ fn lower_to_core_call(ast: &mut Ast, def: DefId, id: NodeId) {
     ast.at(id).kind = NODE_EXPRESSION_STATEMENT;
 }
 
-// `select { v = jobs.recv() => B0  out.send(x) => B1  timeout(d) => B2 }` becomes
-//
-//     {
-//         let mut select = sugar_new();
-//         sugar_arm_recv(&mut select, &jobs);
-//         sugar_arm_send(&mut select, &out);
-//         sugar_wait_timeout(&mut select, d);
-//         if sugar_won(&mut select) { let v = sugar_recv(&jobs); B0 }
-//         else if sugar_won(&mut select) { sugar_send(&out, x); B1 }
-//         else B2
-//     }
-//
-// Every callee is a free function in std::parallel::selector, so the only name this pass invents is the
-// selector local, and it borrows the `select` keyword's own span for that: text that exists and that no
-// user code can reference (it is a keyword). `sugar_won` walks the arms in registration order, so the
-// if-chain needs no integer literals; the channel expression is CLONED for its second use rather than
-// shared, and the sent value is evaluated inside the winning branch, not before the wait.
+// Lower `select` into a block creating a synthetic `select` local (borrowing the keyword span so
+// user code cannot reference it), registering arms in source order, waiting, and chaining `sugar_won`.
 fn lower_select(ast: &mut Ast, package: *const loader::Package, id: NodeId) {
     let pkg = unsafe &*package;
     let f_new = pkg.sugar_item(loader::SugarItem::SI_SEL_NEW);
@@ -178,10 +147,9 @@ fn lower_select(ast: &mut Ast, package: *const loader::Package, id: NodeId) {
         return;
     }
     let span = ast.at_const(id).span;
-    let kw = tok::Span::new(span.start, span.start + 6); // the `select` keyword itself: the local's name
+    let kw = tok::Span::new(span.start, span.start + 6);
     let arms = ast.at_const(id).as_data.block.statements;
 
-    // Selector local: `let mut select = sugar_new();`.
     let selname = add_node(ast, ident_node(kw));
     let selinit = call_shim(ast, f_new, kw, NODE_NONE, NODE_NONE);
     let letsel = add_node(
@@ -194,7 +162,6 @@ fn lower_select(ast: &mut Ast, package: *const loader::Package, id: NodeId) {
     );
     let mark = ast.mark();
     ast.push(letsel);
-    // One registration per channel arm, in source order, which is the order `sugar_won` reports them in.
     let mut timeout_body = NODE_NONE;
     let mut timeout_dur = NODE_NONE;
     let mut has_default = false;
@@ -218,7 +185,6 @@ fn lower_select(ast: &mut Ast, package: *const loader::Package, id: NodeId) {
             ast.push(expr_stmt(ast, call, asp));
         }
     }
-    // The wait itself: bounded by a deadline, not at all, or not a wait (a `default` arm means never block).
     let waitcall = if has_default {
         call_shim(ast, f_poll, kw, sel_ref(ast, kw, letsel), NODE_NONE)
     } else if timeout_dur != NODE_NONE {
@@ -228,7 +194,6 @@ fn lower_select(ast: &mut Ast, package: *const loader::Package, id: NodeId) {
     };
     ast.push(expr_stmt(ast, waitcall, kw));
 
-    // The if-chain, built back to front so each arm's else is the chain below it.
     let mut chain = timeout_body;
     let mut k = arms.len;
     while k > 0 {
@@ -239,8 +204,6 @@ fn lower_select(ast: &mut Ast, package: *const loader::Package, id: NodeId) {
             continue;
         }
         let asp = ast.at_const(a).span;
-        // The operation runs only in the branch that won it: a `Some`/`Sent` result means it went through,
-        // and the value of a lost race comes back in the binding rather than vanishing.
         let takef = if ad.kind == SelectArmKind::SELECT_RECV {
             f_recv
         } else {
@@ -280,12 +243,8 @@ fn lower_select(ast: &mut Ast, package: *const loader::Package, id: NodeId) {
     ast.at(id).as_data.block.statements = stmts;
 }
 
-// `parallel for i in a..b { B }` becomes `std::parallel::data::range(a..b, fn(i) { B });`. The
-// closure already exists (the parser built it as the marker's body so resolve filled its captures);
-// if any captured buffer is written through provably disjoint indices across iterations `i` (affine
-// `a*i + k`, tiled `i*S + j` with `j in 0..W` and `W <= S`, `Distinct<usize>` lookup `d[i]`, or
-// `DisjointRanges<usize>` inner loop `for j in lo..hi`), we hoist a `DisjointWrite` handle before
-// `range(...)` and rewrite the buffer accesses to bounds-checked disjoint element dereferences.
+// Lower `parallel for` into `std::parallel::data::range(iter, closure)`, hoisting `DisjointWrite`
+// handles for captured buffers proven disjoint across iterations.
 fn lower_parallel_for(ast: &mut Ast, package: *const loader::Package, id: NodeId) {
     let pkg = unsafe &*package;
     let f = pkg.sugar_item(loader::SugarItem::SI_PAR_RANGE);
@@ -294,7 +253,7 @@ fn lower_parallel_for(ast: &mut Ast, package: *const loader::Package, id: NodeId
     }
     let fr = ast.ext_for(id);
     let span = ast.at_const(id).span;
-    let kw = tok::Span::new(span.start, span.start + 8); // the `parallel` keyword's own text
+    let kw = tok::Span::new(span.start, span.start + 8);
 
     let f_write_buf = pkg.sugar_item(loader::SugarItem::SI_DISJOINT_WRITE);
     let f_ptr_at = pkg.sugar_item(loader::SugarItem::SI_DISJOINT_PTR_AT);
@@ -323,12 +282,12 @@ fn lower_parallel_for(ast: &mut Ast, package: *const loader::Package, id: NodeId
     ast.at(id).as_data = NodeAs { single: SingleData { value: call } };
 }
 
-// Disjoint-write proof families for a captured mutable buffer inside `parallel for i in ...`.
+// Disjoint-write proof families for captured mutable buffers in `parallel for`.
 const PROOF_NONE: u8 = 0;
 const PROOF_AFFINE: u8 = 1; // `a * i + off_inv + off_const`, `a != 0`, `max_off - min_off < |a|`
 const PROOF_TILED: u8 = 2; // `i * S + j + off_inv + off_const`, `j in 0..W`, `0 < W <= S`
 const PROOF_DISTINCT: u8 = 3; // `d[i]` where `d: Distinct<usize>`
-const PROOF_RANGES: u8 = 4; // `for j in r.0..r.1 { out[j] = ... }` where `r = ranges[i]`, `ranges: DisjointRanges<usize>`
+const PROOF_RANGES: u8 = 4; // `for j in r.0..r.1` where `r = ranges[i]`
 const PROOF_FAILED: u8 = 5;
 
 struct CapProof {
@@ -336,21 +295,16 @@ struct CapProof {
     written: bool,
     bad_use: bool,
     kind: u8,
-    // Affine / Tiled fields
     stride: i64,
-    stride_inv: DefId, // non-NONE when tiled with variable `S == W`
+    stride_inv: DefId,
     min_off: i64,
     max_off: i64,
-    off_inv: DefId, // optional invariant additive term
+    off_inv: DefId,
     tile_loop: NodeId,
-    tile_width: i64, // literal W when `stride_inv.node == NODE_NONE`
-    // Distinct / DisjointRanges witness def
+    tile_width: i64,
     witness_def: DefId,
-    // All `NODE_INDEX` sites on this buffer to rewrite to `unsafe (*sugar_ptr_at(&dw, idx))`
     sites: Vector<NodeId>,
-    // `d[i]` index nodes to rewrite to `sugar_distinct_at(&d, i)`
     distinct_nodes: Vector<NodeId>,
-    // `ranges[i]` index nodes to rewrite to `sugar_range_at(&ranges, i)`
     range_nodes: Vector<NodeId>,
 }
 
@@ -403,12 +357,12 @@ struct ParforCtx {
 
 struct LinearExpr {
     ok: bool,
-    a_i: i64, // coefficient of `i` (literal)
-    a_i_inv: DefId, // when `i * S` with invariant identifier `S`
-    a_j: i64, // coefficient of inner tile loop var `j` (0 or 1)
-    tile_idx: i32, // index into `ctx.tile_loops`, or -1
-    c: i64, // constant offset
-    inv: DefId, // optional single invariant additive identifier
+    a_i: i64,
+    a_i_inv: DefId,
+    a_j: i64,
+    tile_idx: i32,
+    c: i64,
+    inv: DefId,
 }
 
 const fn linear_fail() LinearExpr {
@@ -470,7 +424,6 @@ fn is_invariant_ident(ast: &Ast, ctx: &ParforCtx, id: NodeId, out_def: &mut DefI
         if vec_contains_node(&ctx.mutated, d.node) {
             return false;
         }
-        // Must be captured from outside the closure (or a top-level const).
         if find_cap(ctx, d.node) >= 0 {
             *out_def = d;
             return true;
@@ -481,7 +434,6 @@ fn is_invariant_ident(ast: &Ast, ctx: &ParforCtx, id: NodeId, out_def: &mut DefI
         }
         return false;
     }
-    // Cross-module constant.
     *out_def = d;
     return true;
 }
@@ -542,7 +494,6 @@ fn parse_int_lit(ast: &Ast, src: str, id: NodeId, out: &mut i64) bool {
         } else if base == 16 && c >= 'A' as u8 && c <= 'F' as u8 {
             d = 10 + (c - 'A' as u8);
         } else {
-            // Type suffix like `usize`, `i64`, `u32`.
             if c == 'u' as u8 || c == 'i' as u8 {
                 break;
             }
@@ -574,7 +525,6 @@ fn is_loop_var_i(ast: &Ast, ctx: &ParforCtx, id: NodeId) bool {
     return d.module == ast.module && d.node == ctx.i_decl;
 }
 
-// Match `base[i]` where `base` is an invariant identifier (candidate `Distinct<usize>` or `DisjointRanges<usize>`).
 fn match_witness_index(ast: &Ast, ctx: &ParforCtx, id: NodeId, out_def: &mut DefId, out_idx_node: &mut NodeId) bool {
     let e = ast.peel(id, false);
     if ast.at_const(e).kind != NodeKind::NODE_INDEX {
@@ -591,7 +541,6 @@ fn match_witness_index(ast: &Ast, ctx: &ParforCtx, id: NodeId, out_def: &mut Def
     return true;
 }
 
-// Match `expr.0` or `expr.1` on either `ranges[i]` directly or a `RangeTupleLocal`.
 fn match_range_field(
     ast: &Ast,
     src: str,
@@ -641,7 +590,6 @@ fn match_range_field(
     return false;
 }
 
-// Parse an index expression into `a_i * i + a_j * j + inv + c` (or `i * S + j + inv + c`).
 fn parse_linear(ast: &Ast, src: str, ctx: &ParforCtx, id: NodeId) LinearExpr {
     let e = ast.peel(id, false);
     let n = ast.at_const(e);
@@ -670,7 +618,6 @@ fn parse_linear(ast: &Ast, src: str, ctx: &ParforCtx, id: NodeId) LinearExpr {
                 inv: DefId { module: 0, node: NODE_NONE },
             };
         }
-        // Check active inner tile loops `for j in 0..W`
         if d.module == ast.module {
             let mut k = ctx.tile_loops.len();
             while k > 0 {
@@ -770,7 +717,6 @@ fn parse_linear(ast: &Ast, src: str, ctx: &ParforCtx, id: NodeId) LinearExpr {
                 l.c = l.c * rc;
                 return l;
             }
-            // Support `i * S` and `S * i` where `S` is a loop-invariant identifier (for tiled `for j in 0..S`).
             let mut sdef = DefId { module: 0, node: NODE_NONE };
             if is_loop_var_i(ast, ctx, bin.left) && is_invariant_ident(ast, ctx, bin.right, &mut sdef) {
                 return LinearExpr {
@@ -799,13 +745,11 @@ fn parse_linear(ast: &Ast, src: str, ctx: &ParforCtx, id: NodeId) LinearExpr {
     return linear_fail();
 }
 
-// Prove that accessing buffer `cap_i` at index expression `idx_expr` is disjoint across `parallel for` iterations.
 fn prove_index_access(ast: &Ast, src: str, ctx: &mut ParforCtx, cap_i: usize, idx_expr: NodeId) {
     if ctx.caps[cap_i].kind == PROOF_FAILED {
         return;
     }
 
-    // 1. Check DisjointRanges inner loop: `idx_expr` is `j` from an active `for j in lo..hi` of `ranges[i]`.
     let pe = ast.peel(idx_expr, false);
     if ast.at_const(pe).kind == NodeKind::NODE_IDENTIFIER {
         let d = ast.resolution_def(pe);
@@ -836,7 +780,6 @@ fn prove_index_access(ast: &Ast, src: str, ctx: &mut ParforCtx, cap_i: usize, id
         }
     }
 
-    // 2. Check Distinct<usize> lookup: `d[i]` directly or `let k = d[i]; out[k]`.
     let mut ddef = DefId { module: 0, node: NODE_NONE };
     let mut dnode = NODE_NONE;
     let mut matched_distinct = match_witness_index(ast, ctx, pe, &mut ddef, &mut dnode);
@@ -870,14 +813,12 @@ fn prove_index_access(ast: &Ast, src: str, ctx: &mut ParforCtx, cap_i: usize, id
         return;
     }
 
-    // 3. Parse affine / tiled linear expression in `i` (and optional inner `j`).
     let lin = parse_linear(ast, src, ctx, idx_expr);
     if !lin.ok {
         ctx.caps[cap_i].kind = PROOF_FAILED;
         return;
     }
 
-    // 3a. Tiled / mixed-radix: `i * S + j (+ inv + c)` with `0 <= j < W <= S`.
     if lin.a_j == 1 && lin.tile_idx >= 0 {
         let tl = ctx.tile_loops[lin.tile_idx as usize];
         let mut valid_tile = false;
@@ -929,7 +870,6 @@ fn prove_index_access(ast: &Ast, src: str, ctx: &mut ParforCtx, cap_i: usize, id
         return;
     }
 
-    // 3b. Pure affine: `a * i + off_inv + off_const`, `a != 0`, `a_j == 0`.
     if lin.a_j == 0 && lin.a_i != 0 && lin.a_i_inv.node == NODE_NONE {
         let abs_s = if lin.a_i < 0 {
             -lin.a_i
@@ -969,7 +909,6 @@ fn prove_index_access(ast: &Ast, src: str, ctx: &mut ParforCtx, cap_i: usize, id
     ctx.caps[cap_i].kind = PROOF_FAILED;
 }
 
-// Find the root buffer capture if `expr` is `cap[idx]` (possibly with `.field` / `[sub]` projections on top).
 fn written_cap_root(ast: &Ast, ctx: &ParforCtx, expr0: NodeId) i32 {
     let mut e = expr0;
     for _ in 0..64 {
@@ -1001,7 +940,6 @@ fn written_cap_root(ast: &Ast, ctx: &ParforCtx, expr0: NodeId) i32 {
     return -1;
 }
 
-// Record the root variable of a write place (`x = ...`, `&mut x`) into `mutated`.
 fn record_place_mutated(ast: &Ast, expr0: NodeId, mutated: &mut Vector<NodeId>) {
     let mut e = expr0;
     for _ in 0..64 {
@@ -1028,7 +966,6 @@ fn record_place_mutated(ast: &Ast, expr0: NodeId, mutated: &mut Vector<NodeId>) 
     }
 }
 
-// Pre-pass: collect every variable mutated directly or through projections inside `id`.
 fn collect_mutated(ast: &Ast, id: NodeId, mutated: &mut Vector<NodeId>) {
     if id == NODE_NONE {
         return;
@@ -1161,7 +1098,6 @@ fn collect_mutated(ast: &Ast, id: NodeId, mutated: &mut Vector<NodeId>) {
     }
 }
 
-// Mark every captured buffer referenced inside a nested closure or asm block as `bad_use`.
 fn taint_caps_in_subtree(ast: &Ast, ctx: &mut ParforCtx, id: NodeId) {
     if id == NODE_NONE {
         return;
@@ -1199,7 +1135,6 @@ fn taint_caps_in_subtree(ast: &Ast, ctx: &mut ParforCtx, id: NodeId) {
         }
         return;
     }
-    // Walk children conservatively for other nodes inside the tainted subtree.
     switch n.kind {
         NODE_BLOCK | NODE_INTERP => {
             let stmts = n.as_data.block.statements;
@@ -1277,7 +1212,6 @@ fn taint_caps_in_subtree(ast: &Ast, ctx: &mut ParforCtx, id: NodeId) {
     }
 }
 
-// Main analysis walk over the `parallel for` closure body.
 fn walk_parfor_body(ast: &Ast, src: str, ctx: &mut ParforCtx, id: NodeId) {
     if id == NODE_NONE {
         return;
@@ -1285,7 +1219,6 @@ fn walk_parfor_body(ast: &Ast, src: str, ctx: &mut ParforCtx, id: NodeId) {
     let n = ast.at_const(id);
     switch n.kind {
         NODE_IDENTIFIER => {
-            // Any bare reference to a captured buffer outside `NODE_INDEX.object` disqualifies it.
             let d = ast.resolution_def(id);
             if d.module == ast.module {
                 let ci = find_cap(ctx, d.node);
@@ -1365,7 +1298,6 @@ fn walk_parfor_body(ast: &Ast, src: str, ctx: &mut ParforCtx, id: NodeId) {
                 if match_witness_index(ast, ctx, ld.value, &mut wdef, &mut wnode) {
                     let nk = ast.at_const(ld.name).kind;
                     if nk == NodeKind::NODE_IDENTIFIER {
-                        // Could be `let k = d[i];` (Distinct) OR `let r = ranges[i];` (DisjointRanges tuple).
                         ctx.distinct_locals.push(DistinctLocal { decl: id, distinct_def: wdef, idx_node: wnode });
                         ctx.range_tuples.push(RangeTupleLocal { decl: id, range_def: wdef, idx_node: wnode });
                     } else if nk == NodeKind::NODE_PATTERN_TUPLE {
@@ -1392,7 +1324,6 @@ fn walk_parfor_body(ast: &Ast, src: str, ctx: &mut ParforCtx, id: NodeId) {
             if ast.at_const(it).kind == NodeKind::NODE_RANGE {
                 let rng = ast.at_const(it).as_pattern_range();
                 if !rng.inclusive && rng.start != NODE_NONE && rng.end != NODE_NONE {
-                    // Check tile loop `for j in 0..W`
                     let mut st_v: i64 = -1;
                     if parse_int_lit(ast, src, rng.start, &mut st_v) && st_v == 0 {
                         let mut wlit: i64 = 0;
@@ -1413,7 +1344,6 @@ fn walk_parfor_body(ast: &Ast, src: str, ctx: &mut ParforCtx, id: NodeId) {
                             pushed_tile = true;
                         }
                     }
-                    // Check DisjointRanges loop `for j in lo..hi` or `for j in r.0..r.1` or `for j in ranges[i].0..ranges[i].1`
                     let mut rdef0 = DefId { module: 0, node: NODE_NONE };
                     let mut rdef1 = DefId { module: 0, node: NODE_NONE };
                     let mut rn0 = NODE_NONE;
@@ -1560,7 +1490,6 @@ fn walk_parfor_body(ast: &Ast, src: str, ctx: &mut ParforCtx, id: NodeId) {
     }
 }
 
-// Whether a local or parameter declaration is already a reference type (`&T` / `&mut T`).
 fn decl_is_ref(ast: &Ast, decl: NodeId) bool {
     let n = ast.at_const(decl);
     if n.kind == NodeKind::NODE_PARAMETER {
@@ -1582,7 +1511,6 @@ fn decl_is_ref(ast: &Ast, decl: NodeId) bool {
     return false;
 }
 
-// Whether a local or parameter declaration is mutable (`let mut x` or `mut x: T`).
 fn decl_is_mut_binding(ast: &Ast, decl: NodeId) bool {
     let n = ast.at_const(decl);
     if n.kind == NodeKind::NODE_LET {
@@ -1595,7 +1523,6 @@ fn decl_is_mut_binding(ast: &Ast, decl: NodeId) bool {
     return false;
 }
 
-// Wrap `expr` in `unsafe expr` (`NODE_UNARY` with `TokenType::Unsafe`).
 fn unsafe_of(ast: &mut Ast, operand: NodeId, span: tok::Span) NodeId {
     return add_node(
         ast,
@@ -1609,10 +1536,9 @@ fn unsafe_of(ast: &mut Ast, operand: NodeId, span: tok::Span) NodeId {
     );
 }
 
-// Rewrite a `NODE_INDEX(witness, i)` node in place to `shim(&witness, i)` (or `shim(witness, i)` if ref).
 fn rewrite_witness_index(ast: &mut Ast, idx_node: NodeId, shim: DefId) {
     if ast.at_const(idx_node).kind != NodeKind::NODE_INDEX {
-        return; // already rewritten
+        return;
     }
     let sp = ast.at_const(idx_node).span;
     let ix = ast.at_const(idx_node).as_data.index;
@@ -1638,8 +1564,6 @@ fn rewrite_witness_index(ast: &mut Ast, idx_node: NodeId, shim: DefId) {
     ast.at(idx_node).as_data = NodeAs { call: CallData { callee: callee, args: args } };
 }
 
-// Analyze `clos_id` (`parallel for` closure) and rewrite any provably disjoint written buffers to
-// `DisjointWrite` handles. Returns the synthetic `let` declarations to hoist before `range(...)`.
 fn lower_parfor_disjoint(
     ast: &mut Ast,
     src: str,
@@ -1697,7 +1621,6 @@ fn lower_parfor_disjoint(
     collect_mutated(ast, cl.body, &mut ctx.mutated);
     walk_parfor_body(ast, src, &mut ctx, cl.body);
 
-    // Check which captures are written and provably disjoint.
     let mut promoted = Vector::<NodeId>::new();
     promoted.reserve(ctx.caps.len());
     let mut any_promoted = false;
@@ -1716,7 +1639,6 @@ fn lower_parfor_disjoint(
             kw
         };
 
-        // Build `let <name> = unsafe sugar_write_buf(&mut <orig>);` (or `sugar_write_buf(<orig>)` if already `&mut`).
         let orig_use = add_node(ast, ident_node(let_sp));
         ast.seed_resolution(orig_use, DefId { module: ast.module, node: cdecl });
         let buf_arg = if decl_is_ref(ast, cdecl) || !decl_is_mut_binding(ast, cdecl) {
@@ -1740,7 +1662,6 @@ fn lower_parfor_disjoint(
         lets.push(let_dw);
         promoted.push(let_dw);
 
-        // Rewrite every `out[idx]` site in place to `unsafe (*sugar_ptr_at(&dw, idx))`.
         for si in 0..ctx.caps[ci].sites.len() {
             let site_id = ctx.caps[ci].sites[si];
             let sp = ast.at_const(site_id).span;
@@ -1765,7 +1686,6 @@ fn lower_parfor_disjoint(
             };
         }
 
-        // Rewrite witness index nodes so the typechecker enforces `Distinct<usize>` / `DisjointRanges<usize>`.
         for di in 0..ctx.caps[ci].distinct_nodes.len() {
             rewrite_witness_index(ast, ctx.caps[ci].distinct_nodes[di], f_distinct_at);
         }
@@ -1778,7 +1698,6 @@ fn lower_parfor_disjoint(
         return lets;
     }
 
-    // Replace each promoted capture in `closure.captures` with its `DisjointWrite` local.
     let cmark = ast.mark();
     for ci in 0..ctx.caps.len() {
         if promoted[ci] != NODE_NONE {
@@ -1792,8 +1711,7 @@ fn lower_parfor_disjoint(
     return lets;
 }
 
-// Every node this pass builds goes through here: the resolution side table was sized at resolve time, so it
-// has to grow in lockstep or seeding a new node's resolution would run off the end.
+// Grow the resolution table in lockstep with every node added after resolve.
 fn add_node(ast: &mut Ast, n: Node) NodeId {
     let id = ast.add(n);
     ast.grow_resolutions();
@@ -1808,7 +1726,6 @@ const fn ident_node(span: tok::Span) Node {
     };
 }
 
-// `&mut select`, resolved to the synthetic local.
 fn sel_ref(ast: &mut Ast, kw: tok::Span, letsel: NodeId) NodeId {
     let use_id = add_node(ast, ident_node(kw));
     ast.seed_resolution(use_id, DefId { module: ast.module, node: letsel });
@@ -1836,8 +1753,6 @@ fn ref_of(ast: &mut Ast, operand: NodeId, mutable: bool) NodeId {
     );
 }
 
-// A call to a std shim: the callee is a fresh identifier whose TEXT is never read, because its resolution
-// is seeded here (the same trick `lower_to_core_call` uses).
 fn call_shim(ast: &mut Ast, def: DefId, span: tok::Span, a0: NodeId, a1: NodeId) NodeId {
     let callee = add_node(ast, ident_node(span));
     ast.seed_resolution(callee, def);
@@ -1869,9 +1784,8 @@ fn block_of(ast: &mut Ast, statements: NodeList, span: tok::Span) NodeId {
     );
 }
 
-// A second copy of the arm's channel expression, for the take that follows the wait. Sharing one node
-// between two parents would make it two nodes' worth of analysis on one id; the parser has already limited
-// the shape to a name or a field path, so the copy is shallow and side-effect-free.
+// Clone a channel place expression for the post-wait take; sharing one NodeId across two parents
+// would alias analysis facts on one id. The parser restricts channel places to names/field paths.
 fn clone_place(ast: &mut Ast, id: NodeId) NodeId {
     let n = *ast.at_const(id);
     let copy = if n.kind == NodeKind::NODE_MEMBER {

@@ -1,68 +1,22 @@
-// Hive<T, A = Global>: a container whose elements never move (C++26 `std::hive`, [hive], with the design of
-// plf::hive). `insert` returns a `HiveHandle` that names the element's slot until the element is removed.
-// Elements live in blocks from allocator A. A removed element's slot joins a free list of its block, and an
-// insert reuses a free slot before it takes a new one. Iteration skips removed slots through a jump-counting
-// skipfield: each step reads one entry, whatever the number of removed slots it passes.
-//
-// Block layout: a header (40 bytes on 64-bit targets, 24 on wasm32), `cap` slots, then `cap + 1` skipfield
-// entries (the last is a 0 sentinel). A slot is a union of T and two u16 free-list links: at least 4 bytes and
-// 2-byte aligned. A skipfield entry is a u8 when the slot is at most 10 bytes in size and alignment (blocks of at most
-// 255 slots), else a u16 (blocks of at most 8192 slots). A run of removed slots (a skipblock) holds its length
-// in its first and last entries; a live slot or a slot not used yet holds 0. Each block lists its skipblocks
-// through the links in their first slots, and the hive lists the blocks that have a skipblock. The memory
-// cost per slot is its skipfield entry (1 or 2 bytes) and the slot padding (none for a T of 4 bytes or more
-// and an even size).
-//
-// Block sizes: the first block has 256 bytes of slots (at least 8 slots); each later new block has as many
-// slots as the hive has elements, up to the maximum, so the capacity doubles until blocks are at the maximum.
-// Measured (Apple M3 Max, release, 2^20 elements; ns per insert / per element of a full iteration / per
-// live element after removing a random half / per random remove and insert): i64 with u8 entries and 255
-// slots 2.2 / 0.60 / 1.8 / 13.6, with u16 entries and 8192 slots 2.1 / 0.56 / 1.6 / 15.6 (twice the
-// skipfield bytes); a 24-byte T with 8192 slots 2.4 / 0.58 / 1.7 / 22, 1024 slots 2.6 / 0.72 / 1.8 / 20,
-// 32768 slots 2.3 / 0.56 / 1.6 / 22. Against Vector (push 0.8 to 1.4, iteration 0.07 to 0.11) and Deque
-// (push 1.2 to 1.9, iteration 0.5 to 0.64), a hive costs a slower iteration for its stable addresses.
-//
-// Complexity, with C++ [hive.overview] and [hive.modifiers] as the reference:
-//   insert: O(1); a new block costs one allocation and one clear of its skipfield.
-//   remove, get, get_mut, len, is_empty, capacity: O(1).
-//   iter, iter_mut: O(1) to create and per step; a whole walk is O(len + blocks).
-//   retain, clear, drop: O(len + blocks). reserve: O(1) per block it allocates. trim_capacity: O(blocks freed).
-//
-// Invalidation: no operation moves an element, so a handle and the address of its element stay valid until
-// the element is removed (`remove`, `retain`, `clear`, or the drop of the hive). A later insert can reuse the
-// slot, so a stale handle can name another element or no element: `get`, `get_mut` and `remove` are unsafe
-// for that reason. A block that loses its last element stays allocated as a reserved block; `reserve` adds
-// reserved blocks and `trim_capacity` frees them. Safe code cannot hold a reference across a mutation (the
-// borrow rules reject it); a pointer to an element stays valid as long as its handle.
-//
-// Iteration runs over the blocks in order and over the slots of each block in order. That is not the order
-// of insertion: an insert fills a free slot of an earlier block first.
-//
-// Allocation: one block per `cap` slots through A, nothing per element; a zero-sized T takes 4-byte slots.
-// Thread safety: no internal synchronization; a Hive is Send and Sync when T and A are, so a shared reference
-// allows concurrent reads and a mutation needs exclusive access. A HiveHandle is neither.
-
+// Pointer-stable unordered container (`Hive<T, A = Global>`) modeled after C++26 `std::hive`.
+// Elements live in fixed blocks from allocator `A` and never move in memory, so `HiveHandle<T>`
+// stays valid until removal. Removed slots join a per-block free list and a jump-counting skipfield
+// (1-byte entries for `Slot<T>` <= 10B, else 2-byte) giving O(1) insert, remove, and iteration step.
 extern "C" {
     fn memset(dst: *mut void, value: i32, n: usize) *mut void;
 }
 
-const NONE: usize = 0xFFFF; // the end of a free list: above every slot index
+const NONE: usize = 0xFFFF;
 const MIN_CAP: usize = 8;
-const MIN_SLOT_BYTES: usize = 256; // slot bytes of the first block
-const MAX_CAP_NARROW: usize = 255; // the largest length a u8 skipfield entry holds
+const MIN_SLOT_BYTES: usize = 256;
+const MAX_CAP_NARROW: usize = 255;
 const MAX_CAP_WIDE: usize = 8192;
 
-// An element, or, in the first slot of a skipblock, the first slots of the previous and the next skipblock
-// of the block's free list (NONE at an end).
 union Slot<T> {
     val: T,
     link: [u16; 2],
 }
 
-// A block header. The slots follow it at offset `slot_offset()`, the skipfield follows the slots. Every
-// active block holds an element; every active block other than the tail has used all its slots. Each list
-// holds its blocks through `next`, the hive's `head` and `reserved` and the size each holder states; `prev`
-// and the erased list only name blocks.
 struct Block<T, A: Allocator>
     invariant self.next == null || A::owns(
         self.next,
@@ -70,18 +24,33 @@ struct Block<T, A: Allocator>
         Block::<T, A>::align(),
     )
 {
-    next: *mut Block<T, A>, // the next active block; in the reserved list, the next reserved block
-    prev: *mut Block<T, A>, // the previous active block
-    erased_next: *mut Block<T, A>, // the next block with a skipblock
+    next: *mut Block<T, A>,
+    prev: *mut Block<T, A>,
+    erased_next: *mut Block<T, A>,
     erased_prev: *mut Block<T, A>,
     cap: u16,
-    len: u16, // live elements
-    free_head: u16, // the first slot of the first skipblock, or NONE
-    next_cap: u16, // the slots of `next`
+    len: u16,
+    free_head: u16,
+    next_cap: u16,
 }
 
-/// A container whose elements keep their address until removed, in blocks from allocator A. An insert
-/// reuses the slot of a removed element first; iteration skips removed slots in O(1) per step.
+/// Pointer-stable block-allocated container whose elements never relocate after insertion.
+///
+/// Complexity: `insert`, `get`, `get_mut`, `remove`, and iterator steps are O(1); `clear`,
+/// `retain`, and full iteration are O(len).
+///
+/// ```superc
+/// # import std::collections::hive as *;
+/// # fn main() i32 {
+/// let mut h = Hive::<i32>::new();
+/// let a = h.insert(10);
+/// let b = h.insert(20);
+/// assert(unsafe *h.get(a) == 10);
+/// assert(unsafe h.remove(b) == 20);
+/// assert(h.len() == 1);
+/// # return 0;
+/// # }
+/// ```
 pub struct Hive<T, A: Allocator = Global>
     invariant self.head == null || A::owns(
         self.head,
@@ -100,62 +69,60 @@ pub struct Hive<T, A: Allocator = Global>
     invariant self.reserved == null == (self.reserved_slots == 0)
     invariant self.len == 0 ==> self.active_cap == 0
 {
-    head: *mut Block<T, A>, // the first active block, null when no element is stored
-    tail: *mut Block<T, A>, // the last active block: the only one with slots not used yet
-    tail_used: usize, // slots of `tail` used, live or removed
-    erased: *mut Block<T, A>, // the first block with a skipblock
-    reserved: *mut Block<T, A>, // the blocks without an element, linked through `next`
+    head: *mut Block<T, A>,
+    tail: *mut Block<T, A>,
+    tail_used: usize,
+    erased: *mut Block<T, A>,
+    reserved: *mut Block<T, A>,
     len: usize,
-    active_cap: usize, // slots of every active block
-    reserved_slots: usize, // slots of every reserved block
-    head_cap: u16, // the slots of `head`
-    reserved_cap: u16, // the slots of `reserved`
+    active_cap: usize,
+    reserved_slots: usize,
+    head_cap: u16,
+    reserved_cap: u16,
     alloc: A,
 }
 
-// A Hive owns its elements, so it is Send / Sync when its elements and allocator are (the block pointers
-// make it structurally neither).
+// Safety: `Hive` owns its blocks, live elements, and allocator exclusively.
 unsafe extend<T: Send, A: Allocator + Send> Hive<T, A> as Send {}
 
+// Safety: shared references never mutate block links, skipfields, or stored elements.
 unsafe extend<T: Sync, A: Allocator + Sync> Hive<T, A> as Sync {}
 
-/// The slot of one element of a Hive: valid from the `insert` that returns it until the element is removed.
-/// A copy that does not borrow the hive.
+/// Opaque copyable handle identifying a live element slot in a [`Hive`].
+///
+/// Note: stays valid across all other insertions and removals until its own element is removed
+/// or the hive is cleared or dropped.
 @derive(Copy)
 pub struct HiveHandle<T> {
     slot: *mut Slot<T>,
-    block: *mut void, // the `Block` of `slot`
+    block: *mut void,
 }
 
-// The position of a walk over the live elements: `block` and `i` name the next one, while `rem` > 0.
 struct Cursor<T, A: Allocator>
     invariant self.i <= self.cap && self.cap <= 65535
 {
     block: *mut Block<T, A>,
-    slots: *mut Slot<T>, // the slots of `block`
-    skip: *const u8, // the skipfield of `block`
-    cap: usize, // the slots of `block`
+    slots: *mut Slot<T>,
+    skip: *const u8,
+    cap: usize,
     i: usize,
-    rem: usize, // live elements not yet passed
+    rem: usize,
 }
 
-/// A borrowing iterator over a Hive, in block and slot order; exact size.
+/// Borrowing iterator yielding `&T` over live elements of a [`Hive`], skipping erased runs in O(1).
 pub struct HiveIter<'a, T, A: Allocator = Global> {
     c: Cursor<T, A>,
 }
 
-/// A mutably borrowing iterator over a Hive, in block and slot order; exact size.
+/// Borrowing iterator yielding `&mut T` over live elements of a [`Hive`], skipping erased runs in O(1).
 pub struct HiveIterMut<'a, T, A: Allocator = Global> {
     c: Cursor<T, A>,
 }
 
-// True when the skipfield entries are u8: plf::hive's rule, a slot of at most 10 bytes in size and
-// alignment, where a u16 entry would add more than 20% to each slot.
 const fn narrow<T>() bool {
     return sizeof(Slot<T>) <= 10 && alignof(Slot<T>) <= 10;
 }
 
-// Skipfield entry `i`, u8 or u16 as `narrow` selects.
 @always_inline
 const fn skip_get<T>(sk: *const u8, i: usize) usize
     ensures |r| r <= 65535
@@ -176,13 +143,11 @@ const fn skip_set<T>(sk: *mut u8, i: usize, v: usize) {
     }
 }
 
-// The free-list links of slot `i`: [0] the previous skipblock, [1] the next.
 @always_inline
 const fn link<T>(slots: *mut Slot<T>, i: usize) *mut u16 {
     return (unsafe (slots + i)) as *mut u16;
 }
 
-// Free the blocks of the list from `first`, of `first_cap` slots, through `alloc`.
 fn free_blocks<T, A: Allocator>(alloc: &mut A, first: *mut Block<T, A>, first_cap: u16)
     requires first == null || A::owns(first, Block::<T, A>::bytes(first_cap as usize), Block::<T, A>::align())
     panics if true
@@ -200,7 +165,6 @@ fn free_blocks<T, A: Allocator>(alloc: &mut A, first: *mut Block<T, A>, first_ca
     }
 }
 
-// A block of `cap` slots from `alloc`, no element in it, before block `next` of `next_cap` slots.
 fn new_block<T, A: Allocator>(alloc: &mut A, cap: u16, next: *mut Block<T, A>, next_cap: u16) *mut Block<T, A>
     requires next == null || A::owns(next, Block::<T, A>::bytes(next_cap as usize), Block::<T, A>::align())
     ensures |r| r != null && A::owns(r, Block::<T, A>::bytes(cap as usize), Block::<T, A>::align())
@@ -224,7 +188,7 @@ fn new_block<T, A: Allocator>(alloc: &mut A, cap: u16, next: *mut Block<T, A>, n
 }
 
 extend<T, A: Allocator> Hive<T, A> {
-    /// An empty hive that allocates through `alloc`; no allocation until the first insert.
+    /// Create an empty hive backed by allocator `alloc` without allocating any block.
     pub const fn new_in(alloc: A) Hive<T, A>
         ensures |r| r.len() == 0 && r.capacity() == 0
         panics if false
@@ -244,7 +208,7 @@ extend<T, A: Allocator> Hive<T, A> {
         };
     }
 
-    /// Number of elements.
+    /// Return the number of live elements currently stored.
     pub const fn len(self: &Hive<T, A>) usize
         ensures |r| r == self.len
         panics if false
@@ -252,7 +216,7 @@ extend<T, A: Allocator> Hive<T, A> {
         return self.len;
     }
 
-    /// True when no element is stored.
+    /// Return `true` when the hive holds no live elements.
     pub const fn is_empty(self: &Hive<T, A>) bool
         ensures |r| r == (self.len == 0)
         panics if false
@@ -260,7 +224,7 @@ extend<T, A: Allocator> Hive<T, A> {
         return self.len == 0;
     }
 
-    /// Slots of every block, active and reserved: `capacity() - len()` inserts allocate nothing.
+    /// Return total slot capacity across active and reserved blocks.
     pub const fn capacity(self: &Hive<T, A>) usize
         ensures |r| r as int == self.active_cap as int + self.reserved_slots as int && r >= self.len
         panics if false
@@ -268,8 +232,10 @@ extend<T, A: Allocator> Hive<T, A> {
         return self.active_cap + self.reserved_slots;
     }
 
-    /// Stores `value` and returns its handle: in a free slot when a block has one, else in a slot not used
-    /// yet, else in a reserved or a new block. O(1); no element moves.
+    /// Insert `value` into a reused free slot or fresh block and return its stable [`HiveHandle`].
+    ///
+    /// Panics: total slot capacity overflows `usize::MAX` or block allocation fails.
+    /// Complexity: amortized O(1).
     pub fn insert(self: &mut Hive<T, A>, value: T) HiveHandle<T>
         ensures self.len() as int == old(self.len()) as int + 1
         ensures self.capacity() >= old(self.capacity())
@@ -298,18 +264,27 @@ extend<T, A: Allocator> Hive<T, A> {
         return HiveHandle::<T> { slot: p, block: b };
     }
 
-    /// The element `h` names. Safety: `h` comes from `insert` on this hive and its element is not removed.
+    /// Return an immutable reference to the element addressed by `h`.
+    ///
+    /// Safety: `h` must originate from `self` and refer to an element that has not been removed.
+    /// Complexity: O(1).
     pub unsafe const fn get(self: &Hive<T, A>, h: HiveHandle<T>) &T {
         return &*(h.slot as *const T);
     }
 
-    /// The element `h` names, writable. Safety: as for `get`.
+    /// Return a mutable reference to the element addressed by `h`.
+    ///
+    /// Safety: `h` must originate from `self` and refer to an element that has not been removed.
+    /// Complexity: O(1).
     pub unsafe const fn get_mut(self: &mut Hive<T, A>, h: HiveHandle<T>) &mut T {
         return &mut *(h.slot as *mut T);
     }
 
-    /// Removes the element `h` names and moves it to the caller; O(1), no other element moves. Its slot goes
-    /// to the free list; a block left without an element becomes a reserved block. Safety: as for `get`.
+    /// Remove and return the element addressed by `h`, invalidating `h` only.
+    ///
+    /// Safety: `h` must originate from `self` and refer to a live element not yet removed.
+    /// Panics: `self` is empty or `h` has a null block pointer.
+    /// Complexity: O(1).
     pub unsafe const fn remove(self: &mut Hive<T, A>, h: HiveHandle<T>) T
         ensures self.len() as int == old(self.len()) as int - 1
         ensures self.capacity() == old(self.capacity())
@@ -326,8 +301,9 @@ extend<T, A: Allocator> Hive<T, A> {
         return self.remove_at(b, i);
     }
 
-    /// Keeps the elements for which `pred` returns true and frees the others (C++ `erase_if`). `pred` borrows
-    /// each element once, in iteration order. No element moves.
+    /// Retain only elements for which `pred` returns `true`, removing all others in place.
+    ///
+    /// Complexity: O(len).
     pub fn retain<F: fn(&T) bool>(self: &mut Hive<T, A>, pred: F)
         ensures self.len() <= old(self.len())
         ensures self.capacity() == old(self.capacity())
@@ -349,7 +325,9 @@ extend<T, A: Allocator> Hive<T, A> {
         }
     }
 
-    /// Frees every element and keeps every block as a reserved block.
+    /// Drop every live element and move all blocks to the reserved pool for reuse.
+    ///
+    /// Complexity: O(len).
     pub fn clear(self: &mut Hive<T, A>)
         ensures self.len() == 0 && self.capacity() == old(self.capacity())
         panics if true
@@ -364,7 +342,6 @@ extend<T, A: Allocator> Hive<T, A> {
         self.reserve_active();
     }
 
-    // Move every active block to the reserved list.
     const fn reserve_active(self: &mut Hive<T, A>)
         ensures self.len == 0 && self.active_cap == 0 && self.reserved_slots == old(self.active_cap) + old(self.reserved_slots)
         panics if false
@@ -405,9 +382,9 @@ extend<T, A: Allocator> Hive<T, A> {
         self.reserved_slots = total;
     }
 
-    /// Makes room for at least `additional` more elements: allocates reserved blocks (of at most 8192 slots
-    /// each, 255 for a slot of at most 10 bytes) until `capacity() - len() >= additional`. No element moves.
-    /// Panics when the slot bytes overflow an isize.
+    /// Preallocate reserved blocks so at least `additional` more elements can be inserted without allocating.
+    ///
+    /// Panics: requested capacity overflows `isize::MAX / sizeof(Slot<T>)` or `usize::MAX`.
     pub fn reserve(self: &mut Hive<T, A>, additional: usize)
         ensures self.len() == old(self.len())
         ensures self.capacity() >= old(self.capacity())
@@ -433,7 +410,7 @@ extend<T, A: Allocator> Hive<T, A> {
         }
     }
 
-    /// Frees every reserved block (C++ `trim_capacity`). No element moves.
+    /// Deallocate all unused reserved blocks, leaving active blocks and live elements untouched.
     pub fn trim_capacity(self: &mut Hive<T, A>)
         ensures self.len() == old(self.len())
         ensures self.capacity() <= old(self.capacity())
@@ -449,7 +426,7 @@ extend<T, A: Allocator> Hive<T, A> {
         free_blocks::<T, A>(&mut self.alloc, b, bc);
     }
 
-    /// A borrowing iterator in block and slot order; exact size.
+    /// Return an iterator over `&T` for all live elements.
     pub const fn iter(self: &Hive<T, A>) HiveIter<T, A>
         ensures |r| r.c.rem == self.len
         panics if false
@@ -457,7 +434,7 @@ extend<T, A: Allocator> Hive<T, A> {
         return HiveIter::<T, A> { c: Cursor::<T, A>::new(self.head, self.len) };
     }
 
-    /// A mutably borrowing iterator in block and slot order; exact size.
+    /// Return a mutable iterator over `&mut T` for all live elements.
     pub const fn iter_mut(self: &mut Hive<T, A>) HiveIterMut<T, A>
         ensures |r| r.c.rem == self.len
         panics if false
@@ -465,7 +442,6 @@ extend<T, A: Allocator> Hive<T, A> {
         return HiveIterMut::<T, A> { c: Cursor::<T, A>::new(self.head, self.len) };
     }
 
-    // Add a new block of `cap` slots, no element in it, to the reserved list.
     fn add_reserved(self: &mut Hive<T, A>, cap: u16)
         requires cap > 0
         ensures self.len == old(self.len) && self.active_cap == old(self.active_cap)
@@ -487,10 +463,6 @@ extend<T, A: Allocator> Hive<T, A> {
         self.reserved_slots = new_rs;
     }
 
-    // Append a reserved block, or else a new one, as the new tail with slot 0 reserved for the caller
-    // (`self.len` incremented by 1, `self.tail_used = 1`, `(*b).len = 1`). A new block has as many slots as
-    // the hive has elements, within the block limits: every active block is full at this point, so capacity
-    // doubles.
     @noinline
     fn push_block(self: &mut Hive<T, A>)
         requires self.len == self.active_cap
@@ -552,9 +524,6 @@ extend<T, A: Allocator> Hive<T, A> {
         unsafe memset(b.skips(), 0, (bc as usize + 1) * Block::<T, A>::skip_bytes());
     }
 
-    // Take the first slot of the first skipblock of `b` (the head of the erased list) and return its index.
-    // The skipblock shrinks from its front, or leaves the free list when it was one slot long; `b` leaves the
-    // erased list with its last skipblock.
     const fn take_free_slot(self: &mut Hive<T, A>, b: *mut Block<T, A>) usize
         ensures self.len == old(self.len) && self.active_cap == old(self.active_cap)
         ensures self.reserved_slots == old(self.reserved_slots)
@@ -589,9 +558,6 @@ extend<T, A: Allocator> Hive<T, A> {
         return i;
     }
 
-    // Move the live element in slot `i` of `b` out and add the slot to the skipfield: a new skipblock, the
-    // extension of a neighbor one, or the merge of both neighbors. Only the end entries of a skipblock are
-    // read (an element is never next to the inside of one), so only those are written.
     const fn remove_at(self: &mut Hive<T, A>, b: *mut Block<T, A>, i: usize) T
         requires self.len > 0
         ensures self.len as int == old(self.len) as int - 1
@@ -625,8 +591,6 @@ extend<T, A: Allocator> Hive<T, A> {
             skip_set::<T>(sk, i - left, left + 1);
             skip_set::<T>(sk, i, left + 1);
         } else {
-            // The skipblock at `i + 1` grows to the left: its free-list node moves to `i`, or leaves the
-            // list when the skipblock on the left absorbs it.
             skip_set::<T>(sk, i - left, left + right + 1);
             skip_set::<T>(sk, i + right, left + right + 1);
             let old = link(slots, i + 1);
@@ -660,10 +624,6 @@ extend<T, A: Allocator> Hive<T, A> {
         return v;
     }
 
-    // Unlink `b`, which has no element left, from the active and the erased lists and add it to the reserved
-    // list, decrementing `self.len` by 1. A cursor leaves a block when it yields the block's last live
-    // element, before that element can be removed, so `retain` never reads the `next` this overwrites. The
-    // link that holds `b` is checked: `b` comes from a handle, and only that link states its size.
     const fn retire(self: &mut Hive<T, A>, b: *mut Block<T, A>)
         requires self.len > 0
         ensures self.len as int == old(self.len) as int - 1
@@ -814,7 +774,7 @@ extend<T, A: Allocator> Hive<T, A> {
 }
 
 extend<T, A: Allocator + Default> Hive<T, A> {
-    /// An empty hive on the default allocator; no allocation until the first insert.
+    /// Create an empty hive using the default allocator.
     pub const fn new() Hive<T, A>
         ensures |r| r.len() == 0 && r.capacity() == 0
         panics if false
@@ -851,12 +811,10 @@ extend<T, A: Allocator> Block<T, A> {
         return (MIN_SLOT_BYTES / sizeof(Slot<T>).max(1)).max(MIN_CAP).min(Block::<T, A>::max_cap());
     }
 
-    // The bytes of a block of `cap` slots; `reserve` and the block limits keep it within an isize.
     const fn bytes(cap: usize) usize {
         return Block::<T, A>::slot_offset() + cap * sizeof(Slot<T>) + (cap + 1) * Block::<T, A>::skip_bytes();
     }
 
-    // The header rounded up to the alignment of a slot.
     const fn slot_offset() usize
         panics if false
     {
@@ -892,8 +850,6 @@ extend<T, A: Allocator> Block<T, A> {
         return (unsafe (self.slots() + self.cap())) as *mut u8;
     }
 
-    // Point the free-list neighbors `prev` and `next` (NONE at an end) of a skipblock at `to_next` and
-    // `to_prev`: the first slot of a moved skipblock for both, or each other when the skipblock leaves the list.
     const fn relink(
         self: *mut Block<T, A>,
         slots: *mut Slot<T>,
@@ -925,7 +881,6 @@ extend<T, A: Allocator> Cursor<T, A> {
         return c;
     }
 
-    // Start at the first live slot of `b`, which holds an element.
     @always_inline
     const fn enter(self: &mut Cursor<T, A>, b: *mut Block<T, A>)
         ensures self.rem == old(self.rem)
@@ -939,8 +894,6 @@ extend<T, A: Allocator> Cursor<T, A> {
         self.i = skip_get::<T>(self.skip, 0).min(cap);
     }
 
-    // Advance past the current live element to the next one, in the next block when it was the last live
-    // one of its block. Needs rem > 0.
     @always_inline
     const fn advance(self: &mut Cursor<T, A>)
         requires self.rem > 0
@@ -956,8 +909,6 @@ extend<T, A: Allocator> Cursor<T, A> {
         }
     }
 
-    // The slot of the next live element; the cursor then names the one after it, in the next block when the
-    // slot was the last live one of its block. Needs rem > 0.
     @always_inline
     const fn next(self: &mut Cursor<T, A>) *mut Slot<T>
         requires self.rem > 0
@@ -1020,8 +971,6 @@ extend<'a, T, A: Allocator> HiveIterMut<'a, T, A> as Iterator<&'a mut T> {
     }
 }
 
-// Deep-free the elements, then return every block to `A`. Sound because the accessors borrow and `remove`
-// moves the element out, so the hive is the only owner of each live element.
 extend<T, A: Allocator> Hive<T, A> as Free {
     pub fn free(self: &mut Hive<T, A>) {
         self.clear();

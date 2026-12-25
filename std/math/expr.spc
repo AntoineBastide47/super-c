@@ -1,51 +1,52 @@
-// Element-wise expressions over equal-length views, computed when assigned: `ex(a)` wraps a view, `+`,
-// `-` and `*` of two expressions and `*` by a scalar build a larger one without computing or allocating
-// anything, and `assign(dst, e)` writes element i of `e` to `dst[i]` for every i in one loop, `sum(e)`
-// adds them. `assign(y, k * ex(a) + ex(b) * ex(c))` is one pass over the four views, with no temporary
-// array, as a Fortran array assignment or a C++ expression template (Blaze, Eigen) is. `dst` is a `[]mut T`:
-// the language makes it reach no storage the expression's views reach, so the loop needs no overlap test
-// and vectorizes. The lengths are checked where an expression is built and where it is assigned (a
-// mismatch panics); the elements are read unchecked.
+// Lazy element-wise expression templates over equal-length slices (`ex`, `assign`, `sum`).
+// Combining `Ex` values with `+`, `-`, `*`, and scalar multiplication builds a zero-allocation expression tree
+// evaluated in a single loop by `assign` or `sum` without intermediate arrays.
+// Lengths are validated at expression construction and assignment (mismatches panic); mutable `dst` cannot alias inputs.
+
 import std::math::scalar as *;
 
-/// The elements of an element-wise expression: `at(i)` for each `i < len()`, computed when read.
+/// Element source backing an [`Ex`] expression tree.
 pub interface Elems<T> {
+    /// Returns the number of elements in the expression.
     fn len(self: &Self) usize;
+    /// Evaluates element `i` (caller guarantees `i < self.len()`).
     fn at(self: &Self, i: usize) T;
 }
 
-/// An element-wise expression of element type `T`: the operators build on it, `assign` and `sum` run it.
+/// Wrapper for a lazy element-wise expression over element type `T`.
 pub struct Ex<T, E> {
+    /// Underlying expression tree node.
     pub e: E,
 }
 
-/// The elements of a view.
+/// Leaf expression borrowing a slice of elements.
 pub struct Leaf<'a, T> {
     s: Slice<'a, T>,
 }
 
-/// An operation `O` on the elements of `A` and `B`, element by element.
+/// Binary element-wise expression combining `A` and `B` using operator `O`.
 pub struct Zip<A, B, O> {
     a: A,
     b: B,
 }
 
-/// The elements of `A`, each multiplied by `k` (`k * a[i]`).
+/// Scalar-scaled expression representing `k * a[i]`.
 pub struct Scaled<T, A> {
     a: A,
     k: T,
 }
 
-/// An element operation of `Zip`.
+/// Binary element operation applied by [`Zip`].
 pub interface ZipOp<T> {
+    /// Applies the operation to elements `a` and `b`.
     fn apply(a: T, b: T) T;
 }
 
-/// `a + b`.
+/// Addition operator (`a + b`) for [`Zip`].
 pub struct AddOp {}
-/// `a - b`.
+/// Subtraction operator (`a - b`) for [`Zip`].
 pub struct SubOp {}
-/// `a * b`.
+/// Multiplication operator (`a * b`) for [`Zip`].
 pub struct MulOp {}
 
 extend<T: Scalar> AddOp as ZipOp<T> {
@@ -98,12 +99,11 @@ extend<T: Scalar, A: Elems<T>> Scaled<T, A> as Elems<T> {
     }
 }
 
-/// The expression of view `s`'s elements.
+/// Wraps slice `s` as a lazy [`Ex`] leaf expression.
 pub const fn ex<'a, T: Scalar>(s: Slice<'a, T>) Ex<T, Leaf<'a, T>> {
     return Ex::<T, Leaf<'a, T>> { e: Leaf::<'a, T> { s: s } };
 }
 
-// The expression `o` of `a` and `b`, element by element. Panics: the lengths differ.
 fn zip<T: Scalar, A: Elems<T> + Copy, B: Elems<T> + Copy, O: ZipOp<T>>(a: &Ex<T, A>, b: &Ex<T, B>) Ex<T, Zip<A, B, O>> {
     if a.e.len() != b.e.len() {
         panic("expr: the lengths differ");
@@ -146,7 +146,9 @@ extend<T: Scalar, A: Elems<T> + Copy> Ex<T, A> as Mul<T> {
     }
 }
 
-/// `dst[i] = e[i]` for every i, in one loop. Panics: the lengths differ.
+/// Evaluates expression `e` into `dst` in a single fused loop.
+///
+/// Panics: if `dst.len() != e.e.len()`.
 pub fn assign<T: Scalar, E: Elems<T>>(dst: []mut T, e: Ex<T, E>) {
     let n = dst.len();
     if e.e.len() != n {
@@ -157,7 +159,7 @@ pub fn assign<T: Scalar, E: Elems<T>>(dst: []mut T, e: Ex<T, E>) {
     }
 }
 
-/// `e[0] + e[1] + ..`, added left to right from zero.
+/// Sums all elements of expression `e` from left to right starting at `0`.
 pub fn sum<T: Scalar, E: Elems<T>>(e: Ex<T, E>) T {
     let mut s = T::zero();
     for i in 0..e.e.len() {

@@ -1,15 +1,7 @@
-// The loan-scope solver: a unified origin-and-CFG graph queried lazily per candidate.
-// Subset edges exist at their Core IR points (location-sensitive); liveness edges follow CFG point
-// order for origins live at the target. A cheap point-stripped prepass filters candidates first:
-// it may produce false candidates but can never hide one, because every edge it drops exists at
-// SOME point. The reference solver at the bottom materializes the full product graph and must agree
-// with the optimized path on small bodies; only tests run it.
-// Rows over points come in two representations. Dense rows are bitsets spanning the whole body, so
-// one body costs origins x points bits. Sparse rows are sorted point intervals per local and sorted
-// point lists per loan, the flood's visited set is a hash set, and the prepass keeps only the
-// columns anything asks about (placeholders and return slots), so every row costs its own size.
-// Bodies above SPARSE_MIN_CELLS origin-point cells take the sparse rows; both give the same results,
-// and SC_BC_VALIDATE solves every body both ways and compares them (`assert_agrees`).
+// Location-sensitive loan-scope solver over a `CoreBody`'s origin-and-CFG graph: takes `CoreBody`,
+// `BodyFacts`, `Cfg`, and `Liveness`, and reports conflicting accesses and escaping local borrows.
+// A point-stripped reachability prepass filters candidates (sound over-approximation); bodies above
+// `SPARSE_MIN_CELLS` switch from dense bitsets to sparse intervals/point lists with identical results.
 import lexer::token as tok;
 import ir::core as ir;
 import borrowck::facts as bf;
@@ -17,97 +9,90 @@ import borrowck::dataflow as df;
 import borrowck::loan_set as ls;
 import utils::bits as bits;
 
-/// Borrow error kinds.
-pub(package) const BE_CONFLICT: u8 = 0; // access invalidates a loan that is still required
-pub(package) const BE_ESCAPE: u8 = 1; // borrow of body-local storage escapes through a placeholder
+/// Borrow error kinds for `BorrowErr.kind`.
+pub(package) const BE_CONFLICT: u8 = 0; // access invalidates a required loan
+pub(package) const BE_ESCAPE: u8 = 1; // local borrow escapes through a universal origin
 
-/// BorrowErr.acc for a conflict caused by storage death (the borrowed local leaves scope).
+/// `BorrowErr.acc` sentinel for a conflict caused by storage death at scope exit.
 pub(package) const ACC_DEAD: u8 = 5;
 
-/// One borrow error the solver found: its kind, the offending loan, and the point and span of the
-/// invalidating access.
 pub(package) struct BorrowErr {
     pub(package) kind: u8,
-    pub(package) acc: u8, // BE_CONFLICT: the invalidating access kind (bf::ACC_* or ACC_DEAD)
+    pub(package) acc: u8,
     pub(package) loan: u32,
     pub(package) point: u32,
-    pub(package) span: tok::Span, // the invalidating access (or escape site)
+    pub(package) span: tok::Span,
 }
 
-/// The loan solver's state for one body: the in-scope loan matrix, per-point liveness, and the
-/// errors found. Pointers borrow the caller's facts for the solve's duration.
+/// Reusable per-body loan solver state; `b`, `f`, and `c` borrow the caller's inputs while active.
 pub(package) struct Solver {
     pub(package) b: *const ir::CoreBody,
     pub(package) f: *const bf::BodyFacts,
     pub(package) c: *const df::Cfg,
     pub(package) errs: Vector<BorrowErr>,
-    pub(package) flow_pushes: u32, // scope_flow queue pushes, seeds included (asserted within the monotone bound)
-    pub(package) point_block: Vector<u32>, // per point: its block
-    pub(package) sub_by_point: Vector<u32>, // subset indexes sorted by point
-    pub(package) sub_pt_start: Vector<u32>, // per point (+1): range into sub_by_point (entry seeds at 0)
-    pub(package) live_pts: Vector<u64>, // per inference origin: point bitset (word-major, pwords per origin)
+    pub(package) flow_pushes: u32,
+    pub(package) point_block: Vector<u32>,
+    pub(package) sub_by_point: Vector<u32>,
+    pub(package) sub_pt_start: Vector<u32>,
+    pub(package) live_pts: Vector<u64>,
     pub(package) pwords: u32,
-    pub(package) oreach: Vector<u64>, // prepass: per origin, origins reachable over point-stripped subsets
+    pub(package) oreach: Vector<u64>,
     pub(package) owords: u32,
-    pub(package) cuts: Vector<u64>, // the facts' rebind cuts (origin << 32 | point), sorted for cut_at
-    pub(package) req_cache: Vector<u64>, // per queried loan: required-point bitset (pwords), or empty
+    pub(package) cuts: Vector<u64>,
+    pub(package) req_cache: Vector<u64>,
     pub(package) req_have: Vector<bool>,
-    pub(package) scope: ls::LoanMat, // block-entry loans-in-scope
-    pub(package) kill_keys: Vector<u64>, // sparse: every kill as loan << 32 | point, sorted
-    pub(package) ret_pts: Vector<u32>, // return terminators' entry points, ascending block order
-    pub(package) sparse: bool, // interval and point-list rows instead of dense point bitsets
-    pub(package) lv_start: Vector<u32>, // sparse: per local (+1), CSR into lv_iv
-    pub(package) lv_iv: Vector<u64>, // sparse: live intervals start << 32 | end (inclusive), ascending per local
-    pub(package) rq_range: Vector<u64>, // sparse: per queried loan, range start << 32 | end into rq_pts
-    pub(package) rq_pts: Vector<u32>, // sparse: required points, ascending per loan
-    pub(package) tgt_col: Vector<u32>, // sparse prepass: per origin, its oreach column or BF_NONE
-    vt: Vector<u64>, // sparse flood visited set: open addressing, (origin << 32 | point) << 2 | levels
-    vt_used: Vector<u32>, // slots set this query, so clearing is O(touched)
-    vt_shift: u32, // 64 - log2(vt.len())
-    pub(package) issues_blk: Vector<u32>, // per block: loan issues, generation (= point) order
+    pub(package) scope: ls::LoanMat,
+    pub(package) kill_keys: Vector<u64>,
+    pub(package) ret_pts: Vector<u32>,
+    pub(package) sparse: bool,
+    pub(package) lv_start: Vector<u32>,
+    pub(package) lv_iv: Vector<u64>,
+    pub(package) rq_range: Vector<u64>,
+    pub(package) rq_pts: Vector<u32>,
+    pub(package) tgt_col: Vector<u32>,
+    vt: Vector<u64>,
+    vt_used: Vector<u32>,
+    vt_shift: u32,
+    pub(package) issues_blk: Vector<u32>,
     pub(package) issue_start: Vector<u32>,
-    pub(package) kills_blk: Vector<u64>, // per block: kill records (point << 32 | loan), sorted
+    pub(package) kills_blk: Vector<u64>,
     pub(package) kill_start: Vector<u32>,
-    pub(package) visit: Vector<u64>, // flood scratch: (origin, point) visited bits
-    pub(package) visit_dirty: Vector<u32>, // words set in `visit` this query, so clearing is O(touched) not O(vwords)
-    pub(package) work: Vector<u64>, // flood worklist: origin << 32 | point
-    pub(package) succs: Vector<u32>, // reused point-successor scratch for the flood
-    // Reused per-stage scratch (truncated at each use), so a body allocates none of it after warmup.
-    s_cur32: Vector<u32>, // index_points: counting-sort cursors
-    s_ic: Vector<u32>, // index_points: per-block issue counts; prepass and conflicts: CSR cursors
-    s_kc: Vector<u32>, // index_points: per-block kill counts
-    s_uses: Vector<u64>, // origin_live_points: point<<32|local records
-    s_cur64: Vector<u64>, // origin_live_points block state / conflicts replay row
-    s_dset: Vector<u64>, // origin_live_points: per-pair defs
-    s_uset: Vector<u64>, // origin_live_points: per-pair uses
-    s_flow: Vector<u64>, // scope_flow: transfer scratch row
-    s_flow_queued: Vector<bool>, // scope_flow, and the prepass worklist
+    pub(package) visit: Vector<u64>,
+    pub(package) visit_dirty: Vector<u32>,
+    pub(package) work: Vector<u64>,
+    pub(package) succs: Vector<u32>,
+    s_cur32: Vector<u32>,
+    s_ic: Vector<u32>,
+    s_kc: Vector<u32>,
+    s_uses: Vector<u64>,
+    s_cur64: Vector<u64>,
+    s_dset: Vector<u64>,
+    s_uset: Vector<u64>,
+    s_flow: Vector<u64>,
+    s_flow_queued: Vector<bool>,
     s_flow_queue: Vector<u32>,
-    s_lo_start: Vector<u32>, // origin_live_points: per-local CSR into s_lo_flat of inference origins
+    s_lo_start: Vector<u32>,
     s_lo_flat: Vector<u32>,
-    s_lb_start: Vector<u32>, // conflicts: per-local CSR into s_lb_flat of loans by place base;
-    // the prepass: per origin, CSR of the subset sources flowing into it
+    s_lb_start: Vector<u32>,
     s_lb_flat: Vector<u32>,
-    s_omask: Vector<u64>, // origin_live_points: per local word, the locals owning an inference origin
-    s_open: Vector<u32>, // live_intervals: per local, top point + 1 of its open interval (0 = closed)
-    s_opos: Vector<u32>, // live_intervals: per open local, its index in s_members
-    s_members: Vector<u32>, // live_intervals: the open locals
-    s_flags: Vector<u8>, // live_intervals: per local, this pair's def (1), use (2), copy-out (4) records
-    s_touched: Vector<u32>, // live_intervals: the locals with records in this pair
-    s_ivloc: Vector<u32>, // live_intervals: per closed interval (s_ivrec), its local
-    s_ivrec: Vector<u64>, // live_intervals: closed intervals in block order, start << 32 | end
-    s_rq: Vector<u32>, // required (sparse): the flood's required points before sorting
+    s_omask: Vector<u64>,
+    s_open: Vector<u32>,
+    s_opos: Vector<u32>,
+    s_members: Vector<u32>,
+    s_flags: Vector<u8>,
+    s_touched: Vector<u32>,
+    s_ivloc: Vector<u32>,
+    s_ivrec: Vector<u64>,
+    s_rq: Vector<u32>,
 }
 
-/// Origin x point cells above which a body takes the sparse rows.
+/// Origin-by-point cell threshold above which `build_into` selects sparse rows.
 pub(package) const SPARSE_MIN_CELLS: u64 = 1u64 << 20;
 
-// A flood node: origin << 32 | level << 30 | point.
 const fn flood_node(o: u32, p: u32, d: u32) u64 {
     return o as u64 << 32 | d as u64 << 30 | p as u64;
 }
 
-/// Solve body `b` from scratch: the returned solver's `errs` holds every borrow error.
 pub(package) fn solve(b: &ir::CoreBody, f: &bf::BodyFacts, c: &df::Cfg, lv: &df::Liveness) Solver {
     let mut s = Solver::empty();
     s.build_into(b, f, c, lv);
@@ -115,17 +100,14 @@ pub(package) fn solve(b: &ir::CoreBody, f: &bf::BodyFacts, c: &df::Cfg, lv: &df:
 }
 
 extend Solver {
-    /// A solver with no body attached and no heap storage; `build_into` fills it.
     pub(package) fn empty() Solver {
         return Solver { scope: ls::LoanMat::new(0, 0), vt_shift: 64 };
     }
 
-    /// Heap bytes kept across bodies (capacity, not length).
     pub(package) const fn scratch_bytes(self: &Self) u64 {
         return (self.errs.capacity() * sizeof(BorrowErr) + self.point_block.capacity() * sizeof(u32) + self.sub_by_point.capacity() * sizeof(u32) + self.sub_pt_start.capacity() * sizeof(u32) + self.live_pts.capacity() * sizeof(u64) + self.oreach.capacity() * sizeof(u64) + self.cuts.capacity() * sizeof(u64) + self.req_cache.capacity() * sizeof(u64) + self.req_have.capacity() * sizeof(bool) + self.issues_blk.capacity() * sizeof(u32) + self.issue_start.capacity() * sizeof(u32) + self.kills_blk.capacity() * sizeof(u64) + self.kill_start.capacity() * sizeof(u32) + self.visit.capacity() * sizeof(u64) + self.visit_dirty.capacity() * sizeof(u32) + self.work.capacity() * sizeof(u64) + self.succs.capacity() * sizeof(u32) + self.s_cur32.capacity() * sizeof(u32) + self.s_ic.capacity() * sizeof(u32) + self.s_kc.capacity() * sizeof(u32) + self.s_uses.capacity() * sizeof(u64) + self.s_cur64.capacity() * sizeof(u64) + self.s_dset.capacity() * sizeof(u64) + self.s_uset.capacity() * sizeof(u64) + self.s_flow.capacity() * sizeof(u64) + self.s_flow_queued.capacity() * sizeof(bool) + self.s_flow_queue.capacity() * sizeof(u32) + self.s_lo_start.capacity() * sizeof(u32) + self.s_lo_flat.capacity() * sizeof(u32) + self.s_lb_start.capacity() * sizeof(u32) + self.s_lb_flat.capacity() * sizeof(u32) + self.s_omask.capacity() * sizeof(u64) + self.scope.pool.capacity() * 8 + self.kill_keys.capacity() * sizeof(u64) + self.ret_pts.capacity() * sizeof(u32) + self.lv_start.capacity() * sizeof(u32) + self.lv_iv.capacity() * sizeof(u64) + self.rq_range.capacity() * sizeof(u64) + self.rq_pts.capacity() * sizeof(u32) + self.tgt_col.capacity() * sizeof(u32) + self.vt.capacity() * sizeof(u64) + self.vt_used.capacity() * sizeof(u32) + self.s_open.capacity() * sizeof(u32) + self.s_opos.capacity() * sizeof(u32) + self.s_members.capacity() * sizeof(u32) + self.s_flags.capacity() * sizeof(u8) + self.s_touched.capacity() * sizeof(u32) + self.s_ivloc.capacity() * sizeof(u32) + self.s_ivrec.capacity() * sizeof(u64) + self.s_rq.capacity() * sizeof(u32)) as u64;
     }
 
-    /// Truncate every vector (keeping heap capacity) and clear scalars and scope, for reuse.
     pub(package) fn reset(self: &mut Self) {
         self.pwords = 0;
         self.owords = 0;
@@ -155,13 +137,14 @@ extend Solver {
         self.vt_clear();
     }
 
-    /// Solve body `b` in place, keeping this solver's heap capacity from earlier bodies. Bodies above
-    /// SPARSE_MIN_CELLS origin-point cells take the sparse rows.
+    /// Solve `b` in place, reusing vector capacities and selecting sparse rows above `SPARSE_MIN_CELLS`.
+    /// Ownership: `b`, `f`, and `c` must outlive any follow-up queries on `self`.
     pub(package) fn build_into(self: &mut Self, b: &ir::CoreBody, f: &bf::BodyFacts, c: &df::Cfg, lv: &df::Liveness) {
         self.build_rows(b, f, c, lv, f.norigins as u64 * f.npoints as u64 > SPARSE_MIN_CELLS);
     }
 
-    /// Solve body `b` in place with sparse (`sparse`) or dense rows.
+    /// Solve `b` in place with explicit `sparse` or dense row representation.
+    /// Ownership: `b`, `f`, and `c` must outlive any follow-up queries on `self`.
     pub(package) fn build_rows(
         self: &mut Self,
         b: &ir::CoreBody,
@@ -176,8 +159,6 @@ extend Solver {
         s.b = b;
         s.f = f;
         s.c = c;
-        // Zero loans: conflict, scope, and escape analysis have nothing to feed (each of their
-        // errors names a loan).
         if f.loans.len() == 0 {
             return;
         }
@@ -190,14 +171,17 @@ extend Solver {
     }
 
     const fn body(self: &Self) &ir::CoreBody {
+        // Safety: `build_rows` stores valid caller-owned references for the lifetime of active queries.
         return unsafe &*self.b;
     }
 
     const fn fx(self: &Self) &bf::BodyFacts {
+        // Safety: `build_rows` stores valid caller-owned references for the lifetime of active queries.
         return unsafe &*self.f;
     }
 
     const fn cfg(self: &Self) &df::Cfg {
+        // Safety: `build_rows` stores valid caller-owned references for the lifetime of active queries.
         return unsafe &*self.c;
     }
 
@@ -212,7 +196,6 @@ extend Solver {
                 self.point_block.push(bi);
             }
         }
-        // Subsets sorted by point (counting sort: two passes over the fact vector).
         let n = f.subsets.len();
         self.sub_pt_start.truncate(0);
         self.sub_pt_start.resize_default((f.npoints + 1) as usize);
@@ -233,13 +216,11 @@ extend Solver {
             self.sub_by_point.set(self.s_cur32[p] as usize, i as u32);
             self.s_cur32.set(p, self.s_cur32[p] + 1);
         }
-        // Rebind cuts sorted once: the flood asks cut_at for every node it visits.
         for i in 0..f.cuts.len() {
             self.cuts.push(f.cuts[i]);
         }
         self.cuts.sort();
 
-        // Loan issues and kills bucketed per block.
         let nb = c.nblocks;
         self.s_ic.truncate(0);
         self.s_kc.truncate(0);
@@ -272,22 +253,16 @@ extend Solver {
             self.issues_blk.set((self.issue_start[blk] + self.s_ic[blk]) as usize, l as u32);
             self.s_ic.set(blk, self.s_ic[blk] + 1);
         }
-        // The facts list call-argument kills during the walk and assignment kills after it, so
-        // it is not point-ordered. Blocks number their points in block order: sorting the records
-        // by point keeps each block's range where `kill_start` puts it and orders it for the
-        // replay (`transfer_block` stops at the first kill past its point).
         for k in 0..f.kills.len() {
             self.kills_blk.set(k, f.kills.at(k).point as u64 << 32 | f.kills.at(k).loan as u64);
         }
         self.kills_blk.sort();
-        // Sparse rows: kills by loan, sorted once, for the overwrite test and the in-scope query.
         if self.sparse {
             for k in 0..f.kills.len() {
                 self.kill_keys.push(f.kills.at(k).loan as u64 << 32 | f.kills.at(k).point as u64);
             }
             self.kill_keys.sort();
         }
-        // Return points, found once for every escape candidate.
         for bi in 0..nb {
             let blk = bd.block(bi);
             if blk.term.kind == ir::TM_RETURN {
@@ -296,13 +271,8 @@ extend Solver {
         }
     }
 
-    // Statement-exact liveness points for every inference origin, from one backward replay of each
-    // block against the boundary liveness solution.
     fn origin_live_points(self: &mut Self, bd: &ir::CoreBody, f: &bf::BodyFacts, c: &df::Cfg, lvr: &df::Liveness) {
         let lw = f.lwords as usize;
-        // Invert origin_local into a per-local CSR: each statement pair then touches only the
-        // origins whose local is live there (found by scanning the live-word bits), instead of
-        // testing every inference origin per pair: the old O(pairs * norigins) hot spot.
         let nl = f.nlive as usize;
         self.s_lo_start.truncate(0);
         self.s_lo_start.resize_default(nl + 1);
@@ -335,19 +305,12 @@ extend Solver {
                 self.s_omask.set(l / 64, self.s_omask[l / 64] | 1u64 << (l & 63) as u64);
             }
         }
-        // Per-point use/def of locals, derived from accesses (a whole-local store defines, all else uses).
-        // The four scratch vectors swap out of their reused Solver slots and back at the end.
-        // Only locals that own an inference origin matter here (the fill below reads their CSR
-        // range), so the record list and the live rows are cut to those locals up front. A record
-        // is point << 32 | local, bit 63 marking a def and bit 62 a copy-out use.
-        let mut uses = replace(&mut self.s_uses, Vector::<u64>::new()); // sorted by point
+        let mut uses = replace(&mut self.s_uses, Vector::<u64>::new());
         uses.truncate(0);
-        let mut df: usize = 0; // cursor into the ascending `dead_free`
+        let mut df: usize = 0;
         for a in 0..f.accesses.len() {
             let ac = *f.accesses.at(a);
             if ac.place == bf::BF_NONE {
-                // Destruction of an owned carrier OBSERVES its stored borrows: a point-level use (of a
-                // closure's drop slot when it has one), unless the local is moved out there.
                 let freed = df < f.dead_free.len() && f.dead_free[df] == a as u32;
                 if freed {
                     df += 1;
@@ -365,8 +328,6 @@ extend Solver {
                 continue;
             }
             let pl = self.body().place(ac.place);
-            // A new closure value ends the destruction its drop slot stands for; a read of the whole
-            // value passes it on (`Gen::op_read`).
             let ds = f.drop_slot[pl.base as usize];
             if ds != bf::BF_NONE && ac.def {
                 uses.push(ac.point as u64 << 32 | ds as u64 | 1u64 << 63);
@@ -376,6 +337,7 @@ extend Solver {
             if (self.s_omask[(pl.base / 64) as usize] >> (pl.base & 63) as u64 & 1u64) == 0 {
                 continue;
             }
+            // Bit 63 marks a definition (kills liveness); bit 62 marks copy-out (live at lo2 only).
             let is_def = ac.def;
             let mut enc = ac.point as u64 << 32 | pl.base as u64;
             if is_def {
@@ -385,10 +347,7 @@ extend Solver {
             }
             uses.push(enc);
         }
-        // Accesses are nearly point-ordered already: when they are not, a stable counting sort by
-        // point orders them in O(records + points). S_cur32 (free after the CSR fill) holds the
-        // per-point starts and s_cur64 (free until the replay) the sorted records.
-        let mut np: usize = 0; // the largest point + 1
+        let mut np: usize = 0;
         let mut sorted = true;
         for i in 0..uses.len() {
             let pt = (uses[i] >> 32 & 0x3FFFFFFFu64) as usize;
@@ -429,7 +388,6 @@ extend Solver {
         }
     }
 
-    // Dense rows: one bit per (inference origin, point).
     fn live_dense(self: &mut Self, bd: &ir::CoreBody, f: &bf::BodyFacts, c: &df::Cfg, lvr: &df::Liveness) {
         self.pwords = (f.npoints + 63) / 64;
         if self.pwords == 0 {
@@ -441,14 +399,9 @@ extend Solver {
         let lw = f.lwords as usize;
         let nl = f.nlive as usize;
         let uses = replace(&mut self.s_uses, Vector::<u64>::new());
-        // Statement pairs backward (entry, exit). A definition is LIVE at both points of its own
-        // statement (loans and subsets injected there must flow onward) and dead before it.
-        // dset/uset live outside the block loop (the pair loop re-zeroes them) so a body allocates
-        // them once, not per block.
         let mut cur = replace(&mut self.s_cur64, Vector::<u64>::new());
         let mut dset = replace(&mut self.s_dset, Vector::<u64>::new());
         let mut uset = replace(&mut self.s_uset, Vector::<u64>::new());
-        // S_cur32 is free again after the CSR fill above; reuse it as the pair's dirty-word list.
         let mut dirty = replace(&mut self.s_cur32, Vector::<u32>::new());
         cur.truncate(0);
         dset.truncate(0);
@@ -456,13 +409,12 @@ extend Solver {
         cur.resize_default(lw);
         dset.resize_default(lw);
         uset.resize_default(lw);
-        let mut ub: usize = 0; // running cursor into `uses` (blocks ascend, so it only moves forward)
+        let mut ub: usize = 0;
         for bi in 0..c.nblocks {
             let (base, end) = block_span(f, bi);
             for k in 0..lw {
                 cur.set(k, lvr.live_out[bi as usize * lw + k]);
             }
-            // Return slots are consumed by the return terminator itself.
             if bd.block_ref(bi).term.kind == ir::TM_RETURN {
                 for r in 0..bd.returns {
                     cur.set((r / 64) as usize, cur[(r / 64) as usize] | 1u64 << (r & 63));
@@ -471,9 +423,6 @@ extend Solver {
             let first = advance_uses(&uses, &mut ub, base, end);
             let mut wpos = ub;
             let mut p = end;
-            // Dset/uset are all-zero at every pair entry: the fill below records the words it
-            // touches and the pair's tail re-zeroes exactly those, so the per-pair cost follows
-            // the pair's accesses instead of the full row width.
             while p > base + 1 {
                 let hi2 = p - 1;
                 let lo2 = p - 2;
@@ -499,7 +448,6 @@ extend Solver {
                     i += 1;
                 }
                 wpos = wlo;
-                // Record at both points: live-after plus this statement's uses and definitions.
                 for k in 0..lw {
                     let mut m = (cur[k] | uset[k] | dset[k]) & self.s_omask[k];
                     while m != 0 {
@@ -522,15 +470,12 @@ extend Solver {
                         }
                     }
                 }
-                // live-before = (live-after - defs) | uses; untouched words have empty defs/uses,
-                // so only the dirty words can change: fold their re-zeroing into the same pass.
                 for di in 0..dirty.len() {
                     let k = dirty[di] as usize;
                     cur.set(k, cur[k] & ~dset[k] | uset[k]);
                     dset.set(k, 0u64);
                     uset.set(k, 0u64);
                 }
-                // A copy-out use is live at the entry point and before it, not at the exit.
                 for j in wlo..hi_w {
                     if (uses[j] >> 62 & 1u64) == 0 {
                         continue;
@@ -555,10 +500,6 @@ extend Solver {
         self.s_cur32 = dirty;
     }
 
-    // Sparse rows: per local owning an inference origin, its live points as intervals. The same
-    // backward pair replay as live_dense, driven by the records: a pair touches only the locals it
-    // records, an interval opens where its local turns live and closes where it dies or at the
-    // block's base, so the work follows the records and the intervals instead of the local count.
     fn live_intervals(self: &mut Self, bd: &ir::CoreBody, f: &bf::BodyFacts, c: &df::Cfg, lvr: &df::Liveness) {
         let lw = f.lwords as usize;
         let nl = f.nlive as usize;
@@ -583,7 +524,6 @@ extend Solver {
         for bi in 0..c.nblocks {
             let (base, end) = block_span(f, bi);
             let first_iv = ivrec.len();
-            // Live after the block: the live-out locals, plus the return slots a return consumes.
             for k in 0..lw {
                 let mut m = lvr.live_out[bi as usize * lw + k] & self.s_omask[k];
                 while m != 0 {
@@ -632,8 +572,6 @@ extend Solver {
                     let l = touched[ti] as usize;
                     let fl = flags[l];
                     flags.set(l, 0);
-                    // A use or definition is live at both points of its pair, a copy-out alone at
-                    // the entry point only.
                     if open[l] == 0 {
                         let top = if (fl & 3) != 0 {
                             hi2
@@ -644,7 +582,6 @@ extend Solver {
                         opos.set(l, members.len() as u32);
                         members.push(l as u32);
                     }
-                    // Live before the pair unless only defined here.
                     if fl == 1 {
                         ivloc.push(l as u32);
                         ivrec.push(lo2 as u64 << 32 | (open[l] - 1) as u64);
@@ -656,7 +593,6 @@ extend Solver {
                     }
                 }
             }
-            // The block's base closes every interval still open.
             for mi in 0..members.len() {
                 let l = members[mi] as usize;
                 ivloc.push(l as u32);
@@ -664,7 +600,6 @@ extend Solver {
                 open.set(l, 0);
             }
             members.truncate(0);
-            // A block closes intervals in descending order: reverse them so each local's ascend.
             let mut i = first_iv;
             let mut j = ivrec.len();
             while i + 1 < j {
@@ -674,7 +609,6 @@ extend Solver {
                 i += 1;
             }
         }
-        // Rows by local (a stable counting sort keeps each row ascending).
         self.lv_start.truncate(0);
         self.lv_start.resize_default(nl + 1);
         for i in 0..ivloc.len() {
@@ -703,12 +637,10 @@ extend Solver {
         self.s_ivrec = ivrec;
     }
 
-    // Is point `p` inside one of local `l`'s live intervals (sparse rows)?
     const fn local_live_at(self: &Self, l: u32, p: u32) bool {
         let i0 = self.lv_start[l as usize] as usize;
         let mut lo = i0;
         let mut hi = self.lv_start[l as usize + 1] as usize;
-        // Past the last interval starting at or before `p`.
         let key = p as u64 << 32 | 0xFFFFFFFFu64;
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
@@ -734,15 +666,11 @@ extend Solver {
         return (*self.live_pts.at(row + (p / 64) as usize) >> (p & 63) as u64 & 1u64) != 0;
     }
 
-    // Point-stripped origin reachability: the conservative candidate filter. A subset edge makes
-    // `from` reach everything `to` reaches, so a worklist re-joins only the sources of an origin
-    // whose row grew. Rows only gain bits, so an origin is queued at most norigins + 1 times.
     fn prepass(self: &mut Self, bd: &ir::CoreBody, f: &bf::BodyFacts) {
         self.subset_sources(f);
         self.reach_targets(bd, f);
     }
 
-    // Subset sources grouped by target origin (counting sort) into s_lb_start / s_lb_flat.
     fn subset_sources(self: &mut Self, f: &bf::BodyFacts) {
         let no = f.norigins as usize;
         self.s_lb_start.truncate(0);
@@ -765,10 +693,6 @@ extend Solver {
         }
     }
 
-    // The sparse prepass: reachability only toward the origins anything asks about, the
-    // placeholders (escapes) and the return slots' origins (escape wording), one column each. Each
-    // column is a backward search from its target over the subset sources, so an origin enters a
-    // column's queue at most once.
     fn reach_targets(self: &mut Self, bd: &ir::CoreBody, f: &bf::BodyFacts) {
         let no = f.norigins as usize;
         self.tgt_col.truncate(0);
@@ -776,6 +700,7 @@ extend Solver {
         for o in 0..no {
             self.tgt_col.set(o, bf::BF_NONE);
         }
+        // Only universal origins and return-slot origins are ever queried as reachability targets.
         let mut ncol: u32 = 0;
         for u in 0..f.nuniversal {
             self.tgt_col.set(u as usize, ncol);
@@ -830,14 +755,11 @@ extend Solver {
         return (*self.oreach.at(from as usize * self.owords as usize + (col / 64) as usize) >> (col & 63) as u64 & 1u64) != 0;
     }
 
-    /// Conservative origin reachability over subsets (the prepass relation).
-    /// Production wording uses it to tell a returned borrow from a store-through-out-param escape.
+    /// Return true if `from` can reach `to` in the point-stripped subset graph (`to` must be a target).
     pub(package) const fn origin_reaches(self: &Self, from: u32, to: u32) bool {
         return from == to || self.prereach(from, to);
     }
 
-    /// A whole-local rebind at (origin `o`, stmt entry `p`): flows already in `o` end before the
-    /// write; a subset ENTERING `o` at `p` lands past it (the incoming value survives its own store).
     pub(package) const fn cut_at(self: &Self, o: u32, p: u32) bool {
         return switch self.cuts.binary_search(&(o as u64 << 32 | p as u64)) {
             Ok(_) => true,
@@ -848,24 +770,18 @@ extend Solver {
     fn scope_flow(self: &mut Self, f: &bf::BodyFacts, c: &df::Cfg) {
         let nb = c.nblocks;
         self.scope.reset_to(f.loans.len() as u32, nb);
-        // Reused scratch, swapped out of the Solver slots and back at the end.
         let mut scratch = replace(&mut self.s_flow, Vector::<u64>::new());
         let mut queued = replace(&mut self.s_flow_queued, Vector::<bool>::new());
         let mut queue = replace(&mut self.s_flow_queue, Vector::<u32>::new());
         scratch.truncate(0);
         queued.truncate(0);
         queue.truncate(0);
-        // Every block runs at least once: a block's own issues must reach its successors even when
-        // its entry row never changes. Seed so the LIFO pops visit reachable blocks in exact RPO:
-        // loans flow forward, so each sees converged predecessors on its first visit (the liveness
-        // seed's mirror), with unreachable blocks after them (same converged state as before).
         queued.resize_default(nb as usize);
         for i in 0..c.rpo.len() {
             queued.set(c.rpo[i] as usize, true);
         }
         for bi in 0..nb {
             if !queued[bi as usize] {
-                // Popped after the RPO run.
                 queue.push(bi);
             }
         }
@@ -876,7 +792,6 @@ extend Solver {
             queued.set(bi as usize, true);
         }
         self.flow_pushes = nb;
-        // Monotone bound: a block's entry row only gains loan bits, and each gain queues it once.
         let bound = nb as u64 + c.succ.len() as u64 * f.loans.len() as u64;
         while queue.len() != 0 {
             let bi = queue[queue.len() - 1];
@@ -898,17 +813,14 @@ extend Solver {
         self.s_flow_queue = queue;
     }
 
-    // Replay block `bi` from its entry row through the facts at points below `before` (BF_NONE:
-    // the whole block). Leaves the state in `scratch`.
     fn transfer_block(self: &mut Self, bi: u32, before: u32, scratch: &mut Vector<u64>) {
         let f = self.fx();
         self.scope.read_row(bi, scratch);
-        // Issues and kills interleave in point order (both lists are already point-sorted); a kill
-        // recorded before a loan's issue must not clear that later issue.
         let mut i = self.issue_start[bi as usize];
         let ie = self.issue_start[bi as usize + 1];
         let mut k = self.kill_start[bi as usize];
         let ke = self.kill_start[bi as usize + 1];
+        // Kills before issues at equal points so a same-point kill never erases a fresh issue.
         while i < ie || k < ke {
             let ip: u32 = if i < ie {
                 f.loans.at(self.issues_blk[i as usize] as usize).issued_at
@@ -936,8 +848,6 @@ extend Solver {
         }
     }
 
-    // Point successors: entry -> exit within a statement, exit -> next entry, terminator exit -> the
-    // base point of every CFG successor.
     fn point_succs(self: &Self, p: u32, out: &mut Vector<u32>) {
         out.clear();
         let f = self.fx();
@@ -955,7 +865,6 @@ extend Solver {
         }
     }
 
-    // Empty the sparse visited set, keeping its table.
     fn vt_clear(self: &mut Self) {
         for i in 0..self.vt_used.len() {
             self.vt.set(self.vt_used[i] as usize, 0u64);
@@ -963,8 +872,6 @@ extend Solver {
         self.vt_used.truncate(0);
     }
 
-    // The visited set's slot for node key `k` (origin << 32 | point): its entry, or the empty slot it
-    // takes. The table stays at most half full.
     const fn vt_find(self: &Self, k: u64) usize {
         let mask = self.vt.len() - 1;
         let mut i = (k.wrapping_mul(0x9E3779B97F4A7C15u64) >> self.vt_shift as u64) as usize;
@@ -979,7 +886,6 @@ extend Solver {
         return 0;
     }
 
-    // Double the visited set's table (64 slots first) and re-place its entries.
     fn vt_grow(self: &mut Self) {
         let mut n = self.vt.len() * 2;
         if n < 64 {
@@ -996,8 +902,7 @@ extend Solver {
         }
     }
 
-    // Mark flood node (o, p) visited at level `d` (a level covers every level below it, as in the
-    // dense bits); false when it already was.
+    // Open-addressed table storing `(key << 2) | (level + 1)`; 0 is empty and `e & 3 > d` skips dominated visits.
     fn vt_mark(self: &mut Self, o: u32, p: u32, d: u32) bool {
         let k = o as u64 << 32 | p as u64;
         let slot = self.vt_find(k);
@@ -1015,9 +920,9 @@ extend Solver {
         return true;
     }
 
-    /// The row where loan `li` is required: some origin that can hold it is live there. Dense rows
-    /// are point bitsets (`req_word`), sparse rows sorted point lists; `req_at` reads either.
+    /// Lazily flood loan `li` through the origin-CFG graph and return its row index for `req_at`.
     pub(package) fn required(self: &mut Self, li: u32) usize {
+        // Safety: `build_rows` initializes `self.f` to the caller's live `BodyFacts`.
         let f = unsafe &*self.f;
         if self.req_have.len() == 0 {
             self.req_have.resize_default(f.loans.len());
@@ -1044,12 +949,7 @@ extend Solver {
             }
             self.s_rq.truncate(0);
         } else {
-            // Two visit bits per (origin, point): the highest reference level the loan reached there
-            // plus one (bf::SD_KEEP), 0 when unvisited.
             let vwords = ((f.norigins as u64 * f.npoints as u64 * 2 + 63) / 64) as usize;
-            // Keep `visit` sized once per body and clear only the words the previous query set: the
-            // flood touches at most `steps` words, so this is O(touched) instead of
-            // O(norigins*npoints/64).
             self.visit.resize_default(vwords);
             for d in 0..self.visit_dirty.len() {
                 self.visit.set(self.visit_dirty[d] as usize, 0u64);
@@ -1058,8 +958,6 @@ extend Solver {
         }
         self.work.clear();
         let lo = *f.loans.at(li as usize);
-        // A loan never flows into the origin of the local it borrows: `&mut p` handed onward must
-        // not pin `p` through p's OWN origin (the invariance backlink would self-contain it).
         let self_org = f.local_origin[self.body().place(lo.place).base as usize];
         assert(f.npoints < 1u32 << 30, "a flood node leaves room for its level bits");
         self.work.push(flood_node(lo.origin, lo.issued_at, lo.level));
@@ -1070,8 +968,6 @@ extend Solver {
             let o = (node >> 32) as u32;
             let p = (node & 0x3FFFFFFFu64) as u32;
             let d = (node >> 30 & 3u64) as u32;
-            // A higher level reaches everything a lower one reaches (an edge maps levels in order and
-            // never drops a higher one first), so a visit at a level marks every level below it.
             if self.sparse {
                 if !self.vt_mark(o, p, d) {
                     continue;
@@ -1098,7 +994,7 @@ extend Solver {
                     );
                 }
             }
-            // Subset edges at this point.
+            // Subset edges step past a redefinition cut to `p + 1`; edges back to the borrowed local's own origin are dropped.
             for i in self.sub_pt_start[p as usize]..self.sub_pt_start[p as usize + 1] {
                 let e = *f.subsets.at(self.sub_by_point[i as usize] as usize);
                 let nd = bf::sd_level(e.delta, d);
@@ -1110,7 +1006,6 @@ extend Solver {
                     self.work.push(flood_node(e.to, tp, nd));
                 }
             }
-            // Liveness edges along the CFG (universal origins always flow, rebind cuts sever).
             self.point_succs(p, &mut succs);
             for s in 0..succs.len() {
                 let q = succs[s];
@@ -1122,7 +1017,6 @@ extend Solver {
                 }
             }
         }
-        // Return the reused scratch to the solver, keeping its capacity.
         self.succs = succs;
         if self.sparse {
             self.s_rq.sort();
@@ -1137,14 +1031,12 @@ extend Solver {
         return row;
     }
 
-    // Is `p` the entry point of a call terminator?
     const fn call_entry(self: &Self, p: u32) bool {
         let bi = self.point_block[p as usize] as usize;
         let blk = self.body().block(bi as u32);
         return blk.term.kind == ir::TM_CALL && self.fx().block_base[bi] + blk.stmt_len * 2 == p;
     }
 
-    /// Is point `p` in the required row `row` (`required`) of either representation?
     pub(package) const fn req_at(self: &Self, row: usize, p: u32) bool {
         if self.sparse {
             let r = self.rq_range[row];
@@ -1163,20 +1055,16 @@ extend Solver {
         return (*self.req_cache.at(row + (p / 64) as usize) >> (p & 63) as u64 & 1u64) != 0;
     }
 
-    /// Word `w` of the cached dense required-loan row starting at `row`.
     pub(package) const fn req_word(self: &Self, row: usize, w: u32) u64 {
         return *self.req_cache.at(row + w as usize);
     }
 
-    // Does access `ac` invalidate loan `li` by kind (two-phase aware)?
     const fn kind_conflicts(self: &Self, lo: &bf::Loan, ac: &bf::Access) bool {
         if ac.kind == bf::ACC_READ {
             if lo.kind == bf::LK_SHARED {
                 return false;
             }
             if lo.kind == bf::LK_RESERVED {
-                // Reads stay legal through the activating call itself (its own argument reads
-                // share the activation point); the claim is exclusive only past it.
                 return lo.activated_at != bf::BF_NONE && ac.point > lo.activated_at;
             }
             return true;
@@ -1184,7 +1072,6 @@ extend Solver {
         return true;
     }
 
-    // Sparse rows: does loan `li` have a kill at a point in [lo, hi)?
     const fn killed_in(self: &Self, li: u32, lo: u32, hi: u32) bool {
         if lo >= hi {
             return false;
@@ -1203,10 +1090,7 @@ extend Solver {
         return a < self.kill_keys.len() && self.kill_keys[a] < (li as u64 << 32 | hi as u64);
     }
 
-    /// Sparse rows: is loan `li` in scope just before access point `p`? The block replay
-    /// (transfer_block before p) for one loan: its single issue and its kills in the block before
-    /// `p` decide, a kill at the issue's own point applying first. At a block's first point the
-    /// entry row alone decides.
+    /// Return true when loan `li` is in scope at point `p` (sparse-row path; requires `kill_keys`).
     pub(package) const fn in_scope(self: &Self, li: u32, p: u32) bool {
         let f = self.fx();
         let bi = self.point_block[p as usize];
@@ -1222,10 +1106,6 @@ extend Solver {
         let mut scratch = replace(&mut self.s_flow, Vector::<u64>::new());
         let na = f.accesses.len();
         let nl = f.loans.len();
-        // Every conflict needs the loan and the access to share a base local (the whole-local
-        // branch tests it, places_conflict demands it), so bucket loans by base and sweep only
-        // the access's own bucket: O(accesses + same-base pairs) instead of accesses * loans.
-        // Bucket order is ascending loan id: the exact subsequence the full sweep visited.
         let bucketed = na * nl >= 1024;
         if bucketed {
             bf::bucket_loans_by_base(bd, &f.loans, &mut self.s_lb_start, &mut self.s_lb_flat, &mut self.s_ic);
@@ -1252,15 +1132,11 @@ extend Solver {
                 };
                 let lo = *f.loans.at(li);
                 if ac.place == bf::BF_NONE {
-                    // Whole-local access: the borrowed storage dies. A loan THROUGH a reference or a
-                    // view borrows foreign storage and merely becomes unreachable (its kill handles
-                    // it); the reference's own loans keep that storage alive.
                     if lo.through || self.body().place(lo.place).base != ac.local {
                         continue;
                     }
                 } else {
                     if ac.point == lo.issued_at || ac.point == lo.activated_at && ac.place == lo.place {
-                        // A loan's own issue/activation is not an invalidation of itself.
                         continue;
                     }
                     if !self.kind_conflicts(&lo, &ac) {
@@ -1270,8 +1146,6 @@ extend Solver {
                         continue;
                     }
                 }
-                // In scope at the access? Dense rows replay the access's block row once; sparse rows
-                // ask per loan, as a row costs a word per 64 loans at every access.
                 if !self.sparse {
                     if !scoped {
                         self.transfer_block(self.point_block[ac.point as usize], ac.point, &mut scratch);
@@ -1283,20 +1157,15 @@ extend Solver {
                 } else if !self.in_scope(li as u32, ac.point) {
                     continue;
                 }
-                // Still required (some live origin can hold it)?
                 let row = self.required(li as u32);
                 if !self.req_at(row, ac.point) {
                     continue;
                 }
-                // Does this write KILL the loan (it overwrites the borrowed storage)? Then the
-                // conflict exists only if the loan is still wanted past this statement
-                // (`rel = rel.slice(..)` re-owns; `x = 2; *r` still dangles).
                 let mut overwrite = false;
                 if ac.kind == bf::ACC_WRITE {
                     if self.sparse {
                         overwrite = self.killed_in(li as u32, ac.point, ac.point + 1);
                     } else {
-                        // A dense body is small: scan every kill.
                         for kk in 0..f.kills.len() {
                             let kl = *f.kills.at(kk);
                             if kl.loan == li as u32 && kl.point == ac.point {
@@ -1305,27 +1174,16 @@ extend Solver {
                         }
                     }
                 }
+                // Overwriting a pointer along a deref-projected loan rebinds the pointer without mutating the pointee.
                 if overwrite && (lo.deref || ac.place != bf::BF_NONE && self.body().deref_past(
                     lo.place,
                     self.body().place(ac.place).proj_len,
                 )) {
-                    // Overwriting the reference a reborrow went through (a call argument's, or one the
-                    // borrowed place derefs past the written one) replaces the reference, not the
-                    // borrowed pointee: the write only ends the loan.
                     continue;
                 }
-                // A write at a call's entry is an argument autoref claiming `&mut`, and an activation
-                // there is a two-phase `&mut` argument claiming it: the claim takes effect after the
-                // argument reads, so a loan only those reads required (copy-out uses stop at the
-                // entry) is over by then, and a loan an argument hands to the callee is not.
+                // Activation, overwrite, and call-entry claims conflict only if the loan remains required after the access.
                 let claim = (ac.kind == bf::ACC_WRITE || ac.kind == bf::ACC_ACT) && self.call_entry(ac.point);
                 if ac.kind == bf::ACC_ACT || overwrite || claim {
-                    // Two-phase activation (and an overwriting kill) tolerates loans whose LAST
-                    // requirement is this statement itself. Same-pair liveness injection reaches
-                    // point + 1, so "later" starts past the pair, except for a call claim: every
-                    // argument but a copy-out stays live at the call's exit. A loan wanted at any
-                    // later point on a path through this access is wanted there: its holder must
-                    // stay live across it, and the flood only advances through live points.
                     let mut later = false;
                     if claim && !overwrite {
                         later = self.req_at(row, ac.point + 1);
@@ -1346,7 +1204,6 @@ extend Solver {
                 let mut sp = ac.span;
                 let mut ak = ac.kind;
                 if ac.place == bf::BF_NONE {
-                    // Point at the borrow that outlives its storage.
                     sp = lo.span;
                     ak = ACC_DEAD;
                 }
@@ -1356,12 +1213,10 @@ extend Solver {
         self.s_flow = scratch;
     }
 
-    // A loan of storage this body owns must never reach a placeholder that is live at a return.
     fn escapes(self: &mut Self, bd: &ir::CoreBody, f: &bf::BodyFacts) {
         for li in 0..f.loans.len() {
             let lo = *f.loans.at(li);
             if lo.through {
-                // A reborrow's storage belongs to the reference or view it went through.
                 continue;
             }
             let pl = bd.place(lo.place);
@@ -1369,7 +1224,6 @@ extend Solver {
             if st == ir::LS_STATIC_REF {
                 continue;
             }
-            // Prepass filter, then precise flood: does the loan reach any placeholder?
             let mut cand = false;
             for u in 0..f.nuniversal {
                 if self.prereach(lo.origin, u) && lo.origin != u {
@@ -1380,8 +1234,6 @@ extend Solver {
                 continue;
             }
             let row = self.required(li as u32);
-            // The flood marked universal-held points; find one at a return terminator. Rebind cuts
-            // already stop flows a reassignment ended (`r = &x; r = p; return r` escapes p, not x).
             for ri in 0..self.ret_pts.len() {
                 let p = self.ret_pts[ri];
                 if self.req_at(row, p) || self.req_at(row, p + 1) {
@@ -1392,10 +1244,7 @@ extend Solver {
         }
     }
 
-    /// Validation: `self` (sparse rows) and `d` (dense rows), solved over the same body, agree on
-    /// the errors in order, every loan's required points, every inference origin's live points, the
-    /// prepass columns the sparse rows keep, and the in-scope bit against the block replay at every
-    /// access for every loan on its base (the conflicts' candidates).
+    /// Assert that sparse solver `self` and dense solver `d` agree on errors, required points, liveness, and scope.
     pub(package) fn assert_agrees(self: &mut Self, d: &mut Solver) {
         assert(self.sparse && !d.sparse, "one sparse and one dense solve");
         assert(self.errs.len() == d.errs.len(), "sparse and dense rows find as many borrow errors");
@@ -1407,6 +1256,7 @@ extend Solver {
                 "sparse and dense rows find the same borrow errors in the same order",
             );
         }
+        // Safety: `self` was built via `build_rows` against live `BodyFacts` and `CoreBody`.
         let f = unsafe &*self.f;
         let bd = unsafe &*self.b;
         if f.loans.len() == 0 {
@@ -1483,23 +1333,19 @@ extend Solver {
     }
 }
 
-/// Small, slow, and independent: materializes every (origin, point) node and edge, then answers each
-/// loan query by direct search. Development comparisons only: never part of compilation.
 pub(package) struct RefResult {
-    pub(package) required: Vector<u64>, // per loan: point bitset rows (pwords each)
+    pub(package) required: Vector<u64>,
     pub(package) pwords: u32,
 }
 
+/// Unoptimized full product-graph reference solver used by tests to validate `Solver::required`.
 pub(package) fn solve_reference(b: &ir::CoreBody, f: &bf::BodyFacts, c: &df::Cfg, lv: &df::Liveness) RefResult {
-    // Rebuild statement-exact origin liveness with the optimized path's own helper, then do the
-    // dumbest possible thing: per loan, breadth-first over an explicit edge list.
     let sv = solve(b, f, c, lv);
     let mut pwords = (f.npoints + 63) / 64;
     if pwords == 0 {
         pwords = 1;
     }
     let mut r = RefResult { required: Vector::<u64>::new(), pwords: pwords };
-    // Explicit edges: (o, p) -> (o2, p) for subsets at p; (o, p) -> (o, q) for point succ q.
     for li in 0..f.loans.len() {
         let lo = *f.loans.at(li);
         let mut seen = Vector::<u64>::new();
@@ -1583,9 +1429,6 @@ const fn pair_uses(uses: &Vector<u64>, first: usize, wpos: usize, lo2: u32) usiz
     return wlo;
 }
 
-// ---- Loan solver packing, conflict-rule, and scope-flow proofs -------------------------------------------
-
-/// `flood_node(o, p, d)` packs origin `o`, reference level `d <= 2`, and point `p < 2^30` injectively.
 lemma loans_flood_node_roundtrip(o: u32, p: u32, d: u32)
     requires d <= 2 && p < 1u32 << 30
     ensures (flood_node(o, p, d) >> 32) as u32 == o
@@ -1593,14 +1436,12 @@ lemma loans_flood_node_roundtrip(o: u32, p: u32, d: u32)
     ensures (flood_node(o, p, d) & 0x3FFFFFFFu64) as u32 == p
 {}
 
-/// Distinct `(origin, point, level)` flood states produce distinct packed 64-bit keys.
 lemma loans_flood_node_injective(o1: u32, p1: u32, d1: u32, o2: u32, p2: u32, d2: u32)
     requires d1 <= 2 && d2 <= 2 && p1 < 1u32 << 30 && p2 < 1u32 << 30
     requires flood_node(o1, p1, d1) == flood_node(o2, p2, d2)
     ensures o1 == o2 && p1 == p2 && d1 == d2
 {}
 
-/// Pure mirror of `Solver::kind_conflicts` (shared vs exclusive vs two-phase reserved loan conflict).
 spec fn loan_kind_conflicts(loan_kind: u8, activated_at: u32, acc_kind: u8, acc_point: u32) bool {
     return if acc_kind == bf::ACC_READ {
         if loan_kind == bf::LK_SHARED {
@@ -1615,8 +1456,6 @@ spec fn loan_kind_conflicts(loan_kind: u8, activated_at: u32, acc_kind: u8, acc_
     };
 }
 
-/// Shared loans allow concurrent reads; exclusive (`LK_MUT`/`LK_CAP`) loans conflict with every access;
-/// reserved two-phase loans allow reads through activation and become exclusive strictly after it.
 lemma loans_conflict_rules(loan_kind: u8, act: u32, acc_kind: u8, pt: u32)
     ensures !loan_kind_conflicts(bf::LK_SHARED, act, bf::ACC_READ, pt)
     ensures loan_kind_conflicts(bf::LK_MUT, act, acc_kind, pt)
@@ -1626,8 +1465,6 @@ lemma loans_conflict_rules(loan_kind: u8, act: u32, acc_kind: u8, pt: u32)
     ensures act != bf::BF_NONE && pt > act ==> loan_kind_conflicts(bf::LK_RESERVED, act, bf::ACC_READ, pt)
 {}
 
-/// In-scope transfer for a block: `out = (in & ~kills) | issues` is monotone in `in`,
-/// activates every issued loan, and deactivates every killed loan not re-issued.
 lemma loans_scope_transfer_sound(in1: u64, in2: u64, kills: u64, issues: u64)
     requires (in1 & ~in2) == 0u64
     ensures ((in1 & ~kills | issues) & ~(in2 & ~kills | issues)) == 0u64
@@ -1635,9 +1472,6 @@ lemma loans_scope_transfer_sound(in1: u64, in2: u64, kills: u64, issues: u64)
     ensures ((in1 & ~kills | issues) & (kills & ~issues)) == 0u64
 {}
 
-/// `scope_flow` strict-progress invariant: every non-trivial join `old_w | add_w` preserves all
-/// set bits and turns on at least one previously-clear bit (`(add_w & ~old_w) != 0`), bounding
-/// updates per 64-bit word to at most 64.
 lemma loans_scope_flow_bound(old_w: u64, add_w: u64)
     ensures (old_w & ~(old_w | add_w)) == 0u64
     ensures (old_w | add_w) != old_w == ((add_w & ~old_w) != 0u64)

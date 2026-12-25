@@ -1,27 +1,43 @@
-// UTF-8 to UTF-16 and back. `encode` and `encode_into` take well-formed UTF-8 (Unicode Table 3-7) and
-// write UTF-16 code units; `decode` takes UTF-16 and appends UTF-8 to a String. Ill-formed input stops the
-// conversion with the offset of the first bad sequence, and the output keeps what it held before the call.
-// No operating-system access; the result is the same on every target.
-
+// Verified UTF-8 <-> UTF-16 transcoding (`encode`, `encode_into`, `decode`).
+// Enforces well-formed UTF-8 (Unicode Table 3-7) and paired UTF-16 surrogates with no OS
+// dependency and identical behavior across all targets. On error, `encode` and `decode`
+// roll back `out` to its pre-call length and report the exact offending offset.
 import std::spec::seq as *;
 
-/// Why `encode` or `encode_into` stopped.
+/// Error returned by [`encode`] and [`encode_into`].
 @derive(Eq, Format)
 pub enum EncodeError {
-    /// The bytes that start at this byte offset are not well-formed UTF-8.
+    /// Byte offset of the first ill-formed UTF-8 sequence.
     InvalidUtf8(usize),
-    /// The caller's buffer holds fewer code units than the text needs.
+    /// Destination slice had insufficient capacity for the encoded code units.
     BufferTooSmall,
 }
 
-/// Why `decode` stopped: the code unit at `offset` is a surrogate without its pair.
+/// Error returned by [`decode`] when encountering an unpaired UTF-16 surrogate.
 @derive(Eq, Format)
 pub struct DecodeError {
-    pub offset: usize,
+    pub offset: usize, /// code-unit index of the unpaired surrogate
 }
 
-/// Append the UTF-16 code units of `s` to `out`. At most one allocation: `out` reserves `s.len()` units,
-/// the most the text can need. On error `out` keeps its previous contents.
+/// Append the UTF-16 code units of UTF-8 string `s` to `out`.
+///
+/// Panics: `out.len() + s.len()` exceeds `Vector::max_len()`.
+/// Errors: returns [`EncodeError::InvalidUtf8`] with the bad byte offset and restores `out`
+/// to its prior contents.
+/// Complexity: O(n) time with at most one reservation of `s.len()` code units.
+///
+/// ```superc
+/// # import std::text::utf16;
+/// # fn main() i32 {
+/// let mut units = Vector::<u16>::new();
+/// assert(utf16::encode("hi", &mut units).is_ok());
+/// assert(units.len() == 2 && units[0] == 104 && units[1] == 105);
+/// let mut back = String::new();
+/// assert(utf16::decode(&units, &mut back).is_ok());
+/// assert(back.as_str() == "hi");
+/// # return 0;
+/// # }
+/// ```
 pub fn encode<A: Allocator>(s: str, out: &mut Vector<u16, A>) Result<Unit, EncodeError>
     panics if out.view().len() + s.len() as int > Vector::<u16, A>::max_len()
     ensures |r| r.is_err() ==> out.view() == old(out.view())
@@ -37,7 +53,6 @@ pub fn encode<A: Allocator>(s: str, out: &mut Vector<u16, A>) Result<Unit, Encod
     let start = out.len();
     out.reserve(s.len());
     let mut i: usize = 0;
-    // Each pass consumes at least one byte.
     while i < s.len()
         invariant i <= s.len()
         invariant out.view().len() >= start as int && out.view().len() <= start as int + i as int
@@ -67,8 +82,21 @@ pub fn encode<A: Allocator>(s: str, out: &mut Vector<u16, A>) Result<Unit, Encod
     return Ok(Unit {});
 }
 
-/// Write the UTF-16 code units of `s` to the start of `out`: the count written. `out.len() >= s.len()`
-/// always suffices. On error the units of `out` past the valid prefix are unspecified.
+/// Encode UTF-8 string `s` into fixed buffer `out`, returning the number of `u16` units written.
+///
+/// Errors: returns [`EncodeError::InvalidUtf8`] on malformed input or [`EncodeError::BufferTooSmall`]
+/// when `out` cannot hold the result (`out.len() >= s.len()` always suffices); bytes written
+/// before an error are unspecified.
+///
+/// ```superc
+/// # import std::text::utf16;
+/// # fn main() i32 {
+/// let mut buf: [u16; 4] = [0; 4];
+/// let n = utf16::encode_into("AB", &mut buf[0..4]).unwrap();
+/// assert(n == 2 && buf[0] == 65 && buf[1] == 66);
+/// # return 0;
+/// # }
+/// ```
 pub const fn encode_into(s: str, out: []mut u16) Result<usize, EncodeError>
     ensures |r| switch r {
         Ok(k) => k <= out.len() && k <= s.len(),
@@ -79,7 +107,6 @@ pub const fn encode_into(s: str, out: []mut u16) Result<usize, EncodeError>
 {
     let mut i: usize = 0;
     let mut k: usize = 0;
-    // Each pass consumes at least one byte.
     while i < s.len()
         invariant i <= s.len() && k <= out.len() && k <= i
         decreases s.len() - i
@@ -107,8 +134,11 @@ pub const fn encode_into(s: str, out: []mut u16) Result<usize, EncodeError>
     return Ok(k);
 }
 
-/// Append the UTF-8 form of the UTF-16 code units `units` to `out`. On error `out` keeps its previous
-/// contents.
+/// Append the UTF-8 encoding of UTF-16 `units` to `out`.
+///
+/// Panics: resulting byte length would exceed `String` maximum capacity.
+/// Errors: returns [`DecodeError`] at the first unpaired surrogate and restores `out` to its
+/// prior contents.
 pub fn decode<A: Allocator>(units: []u16, out: &mut String<A>) Result<Unit, DecodeError>
     panics if out.view().len() + 3 * units.len() as int + 4 >= (1usize << sizeof(usize) * 8 - 1) as int
     ensures |r| r.is_err() ==> out.view() == old(out.view())
@@ -124,7 +154,6 @@ pub fn decode<A: Allocator>(units: []u16, out: &mut String<A>) Result<Unit, Deco
     let start = out.len();
     out.reserve(units.len());
     let mut i: usize = 0;
-    // Each pass consumes one or two units.
     while i < units.len()
         invariant i <= units.len()
         invariant out.view().len() >= start as int && out.view().len() <= start as int + 3 * i as int
@@ -158,10 +187,8 @@ pub fn decode<A: Allocator>(units: []u16, out: &mut String<A>) Result<Unit, Deco
     return Ok(Unit {});
 }
 
-// The scalar value whose UTF-8 sequence starts at byte `i` of `s`, and the sequence's length: 0 when the
-// bytes at `i` are not well-formed (an overlong form, a surrogate, a value above U+10FFFF, a stray
-// continuation byte or a truncated sequence). The second byte's range carries the overlong, surrogate and
-// U+10FFFF limits; every later byte is a plain continuation.
+// Decode one UTF-8 scalar at byte `i`, returning `(scalar, byte_len)` or `(0, 0)` on malformed
+// input (overlong, surrogate, > U+10FFFF, stray continuation, or truncated sequence).
 const fn scalar_at(s: str, i: usize) (u32, usize)
     requires i < s.len()
     ensures |r| r.1 <= s.len() - i
@@ -241,20 +268,16 @@ const fn low_surrogate(c: u32) u16
     return (0xDC00 | c - 0x10000 & 0x3FF) as u16;
 }
 
-// Appending an element past `k` keeps the first `k` elements unchanged.
 lemma take_push<T>(s: Seq<T>, k: int, v: T)
     requires 0 <= k && k <= s.len()
     ensures s.push(v).take(k) == s.take(k)
 {}
 
-// Concatenating a suffix past `k` keeps the first `k` elements unchanged.
 lemma take_concat<T>(a: Seq<T>, b: Seq<T>, k: int)
     requires 0 <= k && k <= a.len()
     ensures a.concat(b).take(k) == a.take(k)
 {}
 
-// The pair `encode` writes for a supplementary scalar value is a high and a low surrogate, from which
-// `decode` computes that value back.
 lemma surrogates_round_trip(c: u32)
     requires 0x10000 <= c && c <= 0x10FFFF
     ensures 0xD800 <= high_surrogate(c) && high_surrogate(c) <= 0xDBFF

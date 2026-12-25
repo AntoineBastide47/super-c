@@ -1,6 +1,6 @@
-// Token kinds; the value is stored in the packed Token's 8-bit kind field. Variant ORDER is a
-// bootstrap contract: numeric values must stay what the previous-generation compiler assigned, so
-// new kinds only ever append at the end (see the in-list notes).
+// Token kinds stored in the top 8 bits of packed `Token` values.
+// Variant order is a bootstrap contract: numeric values must match the previous-generation
+// compiler, so append new kinds only at the end.
 pub(package) enum TokenType {
     Identifier,
     Label,
@@ -48,9 +48,7 @@ pub(package) enum TokenType {
     CharacterLiteral,
     ByteCharacterLiteral,
     StringLiteral,
-    // Retired from surface syntax (replaced by matchertext literals); the variant keeps its
-    // numeric value per the bootstrap contract and marks the SYNTHETIC verbatim-with-brace-
-    // collapse segment literals the format rewrite builds (see tc_check_format).
+    // Retired from surface syntax; kept for bootstrap numbering and synthetic format segments.
     RawStringLiteral,
     ByteStringLiteral,
     LeftBrace,
@@ -103,12 +101,11 @@ pub(package) enum TokenType {
     Arrow,
     FatArrow,
     Eof,
-    // Trivia: only emitted when Lexer.keep_trivia is set (the formatter); the parser never sees these.
+    // Emitted only when `Lexer.keep_trivia` is set (formatter); the parser never sees trivia.
     LineComment,
     BlockComment,
     DocLineComment,
     DocBlockComment,
-    // Keep new tokens at the end so an older bootstrap compiler retains the established numeric values.
     Underscore,
     Static,
     StaticAssert,
@@ -117,27 +114,22 @@ pub(package) enum TokenType {
     VaEnd,
     Launch,
     Select,
-    // Contextual for-modifiers: the LEXER fuses `inline`/`parallel` into these only when the next
-    // word is `for`; everywhere else both spellings stay ordinary identifiers (std::parallel!)
+    // Contextual modifiers fused by the lexer only when `for` immediately follows.
     InlineFor,
     ParallelFor,
-    // Matchertext literals (`M"(...)"`, delimiters () [] {}): content is verbatim, matchers must
-    // match. A whole literal with no interpolation holes is one MatchertextLiteral token; an
-    // interpolating literal (`M{}"(a {hole} b)"`) lexes as Begin, ordinary hole tokens, Mid...,
-    // End; the delimiter chain is re-read from the Begin token's text.
+    // Verbatim matchertext literal (`MatchertextLiteral`), or interpolating segments
+    // (`Begin`, hole tokens, `Mid`..., `End`) with the delimiter chain re-read from `Begin`.
     MatchertextLiteral,
     MatchertextBegin,
     MatchertextMid,
     MatchertextEnd,
-    // `==>`, implication: valid only in specifications.
     Implies,
-    // `|>`, left-associative pipe operator (`a |> f(b)` desugars to `f(a, b)` in HIR).
     PipeGreater,
 }
 
 extend TokenType {
-    /// The operator method an arithmetic or bitwise operator dispatches to on an aggregate, for the
-    /// plain and the compound form alike (`+` and `+=` both call `add`); "" for any other token.
+    /// Return the aggregate operator method name for plain and compound arithmetic/bitwise
+    /// operators (`+` and `+=` both map to `"add"`), or `""` for other tokens.
     pub(package) const fn op_method(self: Self) str<'static> {
         return switch self {
             Plus | PlusEqual => "add",

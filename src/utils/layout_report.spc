@@ -1,7 +1,6 @@
-// Native `pahole`-style struct layout report (`--layout-report[=PATH]` / `SC_LAYOUT_REPORT`):
-// emits one JSON object per concrete struct (JSONL) with size, alignment, padding/holes, 64 B and
-// 128 B cache-line counts and field crossings, sorted deterministically by (module, name, file, line).
-// Reads the checked AST and `ir::layout::Svc` alone and never mutates IR, LIR, or emitted bytes.
+// JSONL struct layout reporter (`--layout-report[=PATH]` / `SC_LAYOUT_REPORT`).
+// Reads checked non-std concrete structs via `ir::layout::Svc` and emits size, alignment, padding
+// holes, and 64/128-byte cache-line metrics sorted by `(module, name, file, line)`. Read-only.
 import ast::ast as *;
 import ir::layout as lay;
 import module::loader as loader;
@@ -96,8 +95,8 @@ fn sort_order(rs: &Vector<StructRec>, ord: &mut Vector<usize>, tmp: &mut Vector<
     }
 }
 
-/// Collect concrete non-std struct layouts in `p` via `ir::layout::Svc` and write them as JSONL to `path`
-/// (`"-"` writes to stderr). Returns false on write error.
+/// Write concrete non-std struct layouts in `p` as JSONL to `path` (`"-"` writes to stderr).
+/// Errors: returns false if writing fails.
 pub(package) fn write(p: &loader::Package, path: str) bool {
     let mut lsvc = lay::Svc::new(p);
     let mut recs = Vector::<StructRec>::new();

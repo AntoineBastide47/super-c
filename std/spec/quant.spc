@@ -1,9 +1,8 @@
-// Triggers of quantifiers, for proofs. The prover adds the instances of a `forall` the facts state, or
-// of an `exists` a goal states, at the terms the formulas name: by default at each term of the shape of
-// a term of the body that holds the binding. `trigger(e)` in a body gives the shapes instead: the
-// instances at each term of the shape of `e`, any term in place of the binding.
+// Explicit quantifier instantiation triggers for formal proofs (`trigger`).
+// Overrides the prover's default trigger inference inside `forall` facts and `exists` goals
+// by directing instantiation at every ground term matching the wrapped expression shape.
 
-/// `x`. In the body of a quantifier, `x` is one of its triggers.
+/// Return `x` unchanged while registering `x` as an explicit quantifier trigger in proofs.
 pub const fn trigger<T>(x: T) T {
     return x;
 }

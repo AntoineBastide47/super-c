@@ -1,13 +1,9 @@
-// The SSE to AVX-512 intrinsics (`immintrin.h`) and the C library's exact absolute value, minimum and
-// maximum (`fabs`, `fmin`; SSE2, -0 below +0 and a NaN ignored as `std::rt::libm`'s) the x86-64 backend
-// expands in place of a call: per intrinsic, its instructions (AT&T) over the registers the System V convention gives the call's
-// arguments and result (xmm0, xmm1, .. for vectors and floats; rdi, rsi, rdx, rcx, r8, r9, then r10 and
-// r11 for the stack's, for integers and pointers, in order), `@k` the constant argument `k` and
-// `@(k*a+b)` its multiple. Derived from clang's code for a one-call wrapper of each, without the
-// wrapper's `vzeroupper` before its return (inline, it would clear the vectors live across the call);
-// `tests/codegen/asm_test.spc` checks each assembles to clang's bytes.
+// x86-64 SSE through AVX-512 and libm (`fabs`/`fmin`/`fmax`) intrinsic templates in AT&T syntax.
+// Templates operate on System V argument/result registers (`xmm0..`, `rdi..r9`, `r10`/`r11` for
+// stack args) with `@k` and `@(k*a+b)` for constant arguments. Trailing `vzeroupper` is omitted
+// because inline expansion must preserve live upper YMM/ZMM lanes across the call site.
 
-/// The rows, by name: the intrinsic and its instructions.
+/// Sorted ascending by intrinsic name for binary search.
 pub(package) const ROWS: [(str<'static>, str<'static>); 718] = [
     ("_andn_u32", "andnl %esi, %edi, %eax"),
     ("_andn_u64", "andnq %rsi, %rdi, %rax"),
@@ -765,11 +761,7 @@ pub(package) const ROWS: [(str<'static>, str<'static>); 718] = [
     ),
 ];
 
-/// The C library's exact roundings (`floor`, `round`: SSE4.1's `roundsd` and `roundss`, x86-64-v2), in
-/// place of the call when the processor has SSE4.1 (`Package.sse41`), as the rows. `round` rounds half away
-/// from zero: the truncation of the value plus the largest number below 1/2 of its sign, as LLVM's x86
-/// lowering, the constants made in registers. `fmin` and `fmax` as the SSE2 rows, the NaN's mask in xmm0
-/// for `blendvps` (`blendvpd`).
+/// SSE4.1 overrides (`roundsd`/`roundss`, `blendv*`) layered over `ROWS` when `Package.sse41` is set.
 pub(package) const SSE41_ROWS: [(str<'static>, str<'static>); 12] = [
     ("ceil", "roundsd $10, %xmm0, %xmm0"),
     ("ceilf", "roundss $10, %xmm0, %xmm0"),

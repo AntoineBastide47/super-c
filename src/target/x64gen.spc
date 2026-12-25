@@ -1,7 +1,7 @@
-// The x86-64 code generator: LIR bodies to machine code via virtual-register x86-64 MIR
-// (`x64mir`, `x64mir_isel`, `x64mir_simd`, `x64mir_emit`) and instruction-granular greedy
-// register allocation (`greedy_ra`), into an object (`codegen::obj`) for System V / ELF and
-// Microsoft x64 / COFF.
+// x86-64 object code generator orchestrating `x64mir_isel`, `codegen::greedy_ra`, `x64mir_emit`,
+// post-emission block/tail layout, prologue/epilogue/shrink-wrap framing, and DWARF/Win64 unwind
+// emission into `codegen::obj::Obj`. Targets System V/ELF and Microsoft x64/COFF, including
+// CPU-level multiversion dispatchers and bottom-up IPRA clobber propagation.
 import lir::ir as *;
 import codegen::live as lv;
 import codegen::postcfg as pcfg;
@@ -26,31 +26,27 @@ import target::assembler as asmr;
 import target::intrin as intrin;
 import ast::ast as ast;
 
-const V0: u8 = 16; // register number of xmm0: general registers are 0..15, xmm0..xmm31 16..47
+const V0: u8 = 16;
 const FF_NONE: u8 = 0;
 const FF_ABS: u8 = 1;
 const FF_ROUND: u8 = 2;
 const LINE: u32 = 64;
 const X64_MEM_INLINE: u64 = 256;
-const S0: u8 = 10; // r10
-const S1: u8 = 11; // r11
+const S0: u8 = 10;
+const S1: u8 = 11;
 const JT_CODE: u32 = 0x80000000;
-const XFIX_SYSV: u64 = 0xF008; // rbx r12 r13 r14 r15
-const XFIX_WIN: u64 = 0xF0C8; // rbx rsi rdi r12 r13 r14 r15
-const VSAVE_WIN: u64 = 0xFFC00000; // xmm6..xmm15
-const PM_X_SYSV: u64 = 0x0FC2; // rcx rsi rdi r8 r9 r10 r11
-const PM_X_WIN: u64 = 0x0F02; // rcx r8 r9 r10 r11
-const ABI_CLOB_SYSV: u64 = 0xFFFFFFFF0FC7; // rax rcx rdx rsi rdi r8..r11, xmm0..xmm31
-const ABI_CLOB_WIN: u64 = 0xFFFF003F0F07; // rax rcx rdx r8..r11, xmm0..xmm5, xmm16..xmm31
-const PM_CALLEE_CLOB: u64 = 0xFFFFFFFF0005; // rax rdx + xmm0..xmm31
+const XFIX_SYSV: u64 = 0xF008;
+const XFIX_WIN: u64 = 0xF0C8;
+const VSAVE_WIN: u64 = 0xFFC00000;
+const PM_X_SYSV: u64 = 0x0FC2;
+const PM_X_WIN: u64 = 0x0F02;
+const ABI_CLOB_SYSV: u64 = 0xFFFFFFFF0FC7;
+const ABI_CLOB_WIN: u64 = 0xFFFF003F0F07;
+const PM_CALLEE_CLOB: u64 = 0xFFFFFFFF0005;
 const TAIL_REG: u32 = 0xFFFFFF00;
 const TAIL_YMM: u64 = 1u64 << 63;
 const DWARF_REG: [u8; 16] = [0, 2, 1, 3, 7, 6, 4, 5, 8, 9, 10, 11, 12, 13, 14, 15];
 
-// Where a function of `size` bytes goes, whose loops of at most LINE bytes that hold a call are `loops`
-// (start << 32 | end, offsets in it): the log2 of its alignment (16, 32 or 64 bytes) and the fill
-// bytes between that boundary and its first byte (a multiple of 16), the least alignment that leaves the
-// fewest line boundaries inside those loops and, when it has at most LINE bytes, inside it.
 const fn line_fit(size: u32, loops: &Vector<u64>) (u8, u8) {
     let mut bad: [u32; 4] = [0, 0, 0, 0];
     for r in 0..4u32 {
@@ -105,7 +101,6 @@ const fn jmp_reg(r: u8, win: bool) [u8; 5] {
     return [0xFF, 0xE0 | r, 0xCC, 0xCC, 0xCC];
 }
 
-// DW_CFA_advance_loc by `d` code bytes, in the shortest form.
 fn cfa_advance(out: &mut Vector<u8>, d: u32) {
     if d == 0 {
         return;
@@ -128,11 +123,6 @@ fn cfa_advance(out: &mut Vector<u8>, d: u32) {
     }
 }
 
-// The Microsoft x64 UNWIND_INFO of a prologue of `pl` bytes into `out`: `push rbp` (1 byte; the `mov rbp,
-// rsp` after it changes nothing the unwinder restores) when `fpush`, the pushes of `regs` ending at `push_at`, the
-// allocation of `local` bytes ending at `alloc_end`, and the saves of xmm `xregs` at rsp + `xsave` +
-// 16 j ending at `xsave_at`; with frame register `fp` (NOREG: none), its copy of rsp ending at `fp_at`,
-// after which the prologue aligns rsp. The codes run backwards through the prologue.
 fn win_unwind(
     out: &mut Vector<u8>,
     pl: u32,
@@ -148,7 +138,6 @@ fn win_unwind(
     fp_at: u32,
 ) {
     let mut codes = Vector::<u8>::new();
-    // The frame register (NOREG: none) holds rsp after the allocation: UWOP_SET_FPREG, offset 0.
     if fp != NOREG {
         codes.push(fp_at as u8);
         codes.push(3);
@@ -207,9 +196,6 @@ fn win_unwind(
     }
 }
 
-// Microsoft x64 UNWIND_INFO for CSR-only shrink-wrap (`warm_sp`): entry allocates `total` on rsp,
-// and framed prologues save GP CSRs (`UWOP_SAVE_NONVOL`, op 4) and XMM CSRs (`UWOP_SAVE_XMM128`, op 8)
-// at fixed offsets without moving rsp.
 fn win_unwind_csr(
     out: &mut Vector<u8>,
     pl: u32,
@@ -272,12 +258,6 @@ fn win_unwind_csr(
     }
 }
 
-// Tick thunk `nm` (`place::tick_calls`), global and hidden, in the cold text: under a frame record it pushes
-// the general registers a value may hold (rax, rcx, rdx, rsi, rdi, r8, r9 for System V; rax, rcx, rdx, r8,
-// r9 for Microsoft x64, whose callee keeps rsi and rdi), aligns rsp and, unless `gp_only`, saves the vector
-// registers the callee may write (xmm0..xmm15; xmm0..xmm5 above the 32-byte shadow space), calls `callees`
-// in turn, puts the last result in r11d (and the first result in r10d when calling two callees) and restores
-// them, so its callers lose r10 and r11 alone (plus caller-saved xmm registers when `gp_only`).
 fn tick_thunk(o: &mut ob::Obj, win: bool, cold: str, nm: str, callees: []str, gp_only: bool) {
     let k = o.sym(nm);
     let wregs: []u8 = [0u8, 1, 2, 8, 9];
@@ -290,7 +270,6 @@ fn tick_thunk(o: &mut ob::Obj, win: bool, cold: str, nm: str, callees: []str, gp
     let room = res0 + ast::pick(both, 16u32, 0u32);
     let mut bs = Vector::<u8>::new();
     let mut rl = Vector::<CRel>::new();
-    // push rbp; mov rbp, rsp.
     bs.extend_from_slice([0x55u8, 0x48, 0x89, 0xE5]);
     for q in 0..regs.len() {
         if regs[q] >= 8 {
@@ -298,7 +277,6 @@ fn tick_thunk(o: &mut ob::Obj, win: bool, cold: str, nm: str, callees: []str, gp
         }
         bs.push(0x50 + (regs[q] & 7));
     }
-    // sub rsp, imm32 (when room != 0); and rsp, -16.
     if room != 0 {
         bs.extend_from_slice([0x48u8, 0x81, 0xEC]);
         for q in 0..4u32 {
@@ -310,7 +288,6 @@ fn tick_thunk(o: &mut ob::Obj, win: bool, cold: str, nm: str, callees: []str, gp
         tick_movups(&mut bs, 0x11, q as u8, base + 16 * q);
     }
     for c in 0..callees.len() {
-        // call rel32.
         bs.push(0xE8);
         rl.push(CRel { at: bs.len() as u32, kind: x::R_PLT32, sym: o.sym(callees[c]), addend: -4 });
         bs.extend_from_slice([0u8, 0, 0, 0]);
@@ -318,7 +295,6 @@ fn tick_thunk(o: &mut ob::Obj, win: bool, cold: str, nm: str, callees: []str, gp
             tick_mov32(&mut bs, 0x89, 0, res0);
         }
     }
-    // mov r11d, eax; and for `both`, mov r10d, [rsp + res0].
     bs.extend_from_slice([0x41u8, 0x89, 0xC3]);
     if both {
         tick_mov32(&mut bs, 0x8B, S0, res0);
@@ -326,7 +302,6 @@ fn tick_thunk(o: &mut ob::Obj, win: bool, cold: str, nm: str, callees: []str, gp
     for q in 0..nv {
         tick_movups(&mut bs, 0x10, q as u8, base + 16 * q);
     }
-    // lea rsp, [rbp - 8 * pushes]; the pops; pop rbp; ret.
     bs.extend_from_slice([0x48u8, 0x8D, 0x65, (256 - 8 * regs.len()) as u8]);
     let mut q = regs.len();
     while q > 0 {
@@ -345,7 +320,6 @@ fn tick_thunk(o: &mut ob::Obj, win: bool, cold: str, nm: str, callees: []str, gp
     for q in 0..rl.len() {
         o.reloc(sec, rl[q].kind, at as u32 + rl[q].at, rl[q].sym, rl[q].addend);
     }
-    // The prologue is `push rbp` and `mov rbp, rsp` (4 bytes); rbp then holds the CFA - 16.
     let c0 = o.cfi.len() as u32;
     if win {
         let none = Vector::<u32>::new();
@@ -382,12 +356,10 @@ fn tick_mov_rsp(bs: &mut Vector<u8>, esc: bool, op: u8, r: u8, off: u32) {
     }
 }
 
-// MOVUPS (`op` 0x11 a store, 0x10 a load) of xmm `r` at rsp + `off`.
 fn tick_movups(bs: &mut Vector<u8>, op: u8, r: u8, off: u32) {
     tick_mov_rsp(bs, true, op, r, off);
 }
 
-// MOV (`op` 0x89 store `r`, 0x8B load `r`) of 32-bit GP register `r` at rsp + `off`.
 fn tick_mov32(bs: &mut Vector<u8>, op: u8, r: u8, off: u32) {
     tick_mov_rsp(bs, false, op, r, off);
 }
@@ -405,8 +377,6 @@ const fn remap_rotated(x: u32, hs: u32, ls: u32, le: u32, pre_len: u32, lbody: u
     return (x as i64 + tail_delta) as u32;
 }
 
-// The layout of signature `sig` of body `b` into `out`, by Microsoft x64 (`win`; Super-C's own variant
-// when `sc` / `sc_wide`) or System V (`sc_wide` for 17..32-byte register returns).
 fn classify(win: bool, sc: bool, sc_wide: bool, b: &Body, sig: u32, ptr: u32, vregs: u32, out: &mut ab::CallLayout) {
     if win {
         w64::classify(b, sig, ptr, sc, sc_wide, out);
@@ -469,57 +439,41 @@ extend FinScratch {
     }
 }
 
-/// The x86-64 generator of one object.
-
+/// Reusable x86-64 code generator for one `ob::Obj` (`rebind` resets it for the next object without freeing scratch vectors).
 pub(package) struct Gen {
     pub(package) cr: place::Core,
-    win: bool, // Microsoft x64 and COFF, else System V and ELF
-    sc_self: bool, // the body takes Super-C's own convention (`sc_conv`)
-    sc_wide_self: bool, // the body returns 17..32-byte aggregates in registers (`place::sc_wide_ret`)
-    cpu: Cpu, // the processor facts of the body compiling (`Package::cpu_of`)
-    avx: bool, // AVX2: 32-byte vectors in ymm registers (`Cpu.vector`)
-    z512: bool, // AVX-512 (F, BW, DQ, VL): 64-byte vectors in zmm registers too
-    ymm: bool, // the body holds a 32-byte vector in a register: `vzeroupper` before each call and return
+    win: bool,
+    sc_self: bool,
+    sc_wide_self: bool,
+    cpu: Cpu,
+    avx: bool,
+    z512: bool,
+    ymm: bool,
     xfix: u64,
     c: x::Code,
-    called: bool, // the body's code calls
+    called: bool,
     calls: Vector<ob::OCall>,
-    /// The run-time copies the body's CPU-level check chooses (`dispatch_of`): per copy, its level << 32 |
-    /// its body symbol, the highest first. Empty: no check.
     disp: Vector<u64>,
-    disp_lv: u32, // the check's body symbol of the level byte
-    disp_body: Body, // the body without the check (`func`)
-    base: bool, // `func_body` compiles `disp_body`, under the local name `<name>.base`
-    copies: Vector<u32>, // the levels of the body compiling's scalar copies (`place::copy_levels`)
-    disp_os: Vector<u64>, // the stub's branches: level << 32 | object symbol, the highest level first
-    // Frame.
+    disp_lv: u32,
+    disp_body: Body,
+    base: bool,
+    copies: Vector<u32>,
+    disp_os: Vector<u64>,
     out_size: u32,
-    // Per slot of the body, whether a C call takes it as a 128-bit integer's copy, which C reads aligned to 16
-    // bytes (`by_address`).
     a16: Vector<bool>,
-    // The base of the incoming frame (the stack arguments, the return address): rbp, or without a frame
-    // pointer `x::IN`, rsp plus the frame's size.
     fb: u8,
-    warm_sp: bool, // CSR-only shrink-wrap: warm code allocates `sub rsp, total` at entry and defers CSR saves
-    warm_fall: bool, // shrink-wrap: the last warm block falls through into the first framed block
-    max_slot_align: u32, // max alignment requested by ISel/RA stack slots
-    // The jump tables' entries (`jump_table`): the entry's and its table's read-only data offsets, the
-    // dispatch's position, the target block (or JT_CODE | a position in the code).
+    warm_sp: bool,
+    warm_fall: bool,
+    max_slot_align: u32,
     jt: Vector<(u32, u32, u32, u32)>,
-    // Compact 1-byte / 2-byte / 4-byte rodata offset jump tables (zero `.rodata` relocations):
-    // `(jt_start, span, ro_off, movzx_at, lea_disp_at, rel_idx)`.
     cjt: Vector<(u32, u32, u32, u32, u32, u32)>,
-    stop: u32, // the end of the last terminator that does not fall through (a panic, a trap), NONE before one
-    pro: x::Code, // `finish`'s prologue, kept across bodies
-    pro_warm: x::Code, // `finish`'s CSR-only shrink-wrap entry prologue, kept across bodies
-    fin: FinScratch, // `finish`'s reusable buffers, kept across bodies
-    mem_stubs: [u32; 5], // per-object fast-path stub symbols + 1 (`mset0`, `mset`, `mcpy`, `mmov`, `mcmp0`)
-    cold_fn: bool, // current function is cold (`place::cold_abi`)
-    // Whether the current body uses the internal preserve-most convention (`place::preserve_most`).
+    stop: u32,
+    pro: x::Code,
+    pro_warm: x::Code,
+    fin: FinScratch,
+    mem_stubs: [u32; 5],
+    cold_fn: bool,
     pm: bool,
-    // Bottom-up IPRA state: per-package-symbol clobber table (`ipra_clob[0..ipra_len]`, `~0u64` unknown),
-    // SCC visibility metadata, current body symbol, indirect-call flag, noreturn reloc records,
-    // and the last finished body's computed clobber mask.
     ipra_clob: *const u64,
     ipra_len: usize,
     ipra_owner: *const u32,
@@ -531,7 +485,6 @@ pub(package) struct Gen {
     last_ipra: u64,
     has_ind_call: bool,
     noret_rels: Vector<u32>,
-    // Reusable scratch for x86-64 virtual-register MIR + greedy RA pipeline.
     mir: xmir::MirScratch,
     cg_verify: bool,
 }
@@ -576,7 +529,7 @@ extend Gen {
         };
     }
 
-    /// Rebind this pooled generator to a new package and object while keeping allocated buffers.
+    /// Rebind this generator to `pkg`, `o`, and target ABI (`win`) while retaining allocated scratch buffers.
     pub(package) fn rebind(self: &mut Self, pkg: &Package, o: &mut ob::Obj, win: bool) {
         self.cr.rebind(pkg, o);
         self.win = win;
@@ -626,6 +579,7 @@ extend Gen {
         self.cr.unbind();
     }
 
+    /// Attach bottom-up IPRA clobber/owner/SCC tables; caller must keep all pointers valid until `unbind`.
     pub(package) const fn set_ipra(
         self: &mut Self,
         clob: *const u64,
@@ -649,7 +603,6 @@ extend Gen {
         return self.last_ipra;
     }
 
-    // Exact transitive clobber mask of package symbol `s` when visible under bottom-up IPRA, else `~0u64`.
     const fn ipra_get(self: &Self, s: u32) u64 {
         if self.ipra_clob == null || s as usize >= self.ipra_len || s == self.self_sym {
             return ~0u64;
@@ -658,6 +611,7 @@ extend Gen {
             if self.ipra_owner == null || self.ipra_scc == null || self.ipra_nmods == 0 {
                 return ~0u64;
             }
+            // Safety: `set_ipra` caller guarantees `ipra_owner` has `ipra_len` entries and `ipra_scc` has `ipra_nmods` entries.
             let ow = unsafe self.ipra_owner[s as usize];
             if ow != self.ipra_piece {
                 let nmods = (unsafe self.ipra_scc[self.ipra_nmods - 1]) as usize;
@@ -681,10 +635,10 @@ extend Gen {
                 }
             }
         }
+        // Safety: `s < self.ipra_len` and `self.ipra_clob != null` are checked at entry.
         return unsafe self.ipra_clob[s as usize];
     }
 
-    // Populate `cr.lv.clob_*` with bottom-up IPRA callee clobber masks for `x64mir_isel::lower_call`.
     fn populate_mir_ipra(self: &mut Self) {
         self.cr.lv.clob_at.truncate(0);
         if self.ipra_clob == null {
@@ -728,7 +682,6 @@ extend Gen {
         self.cr.lv.clob_at.push(clen);
     }
 
-    // Compute exact transitive clobber mask of the finished body `s` from emitted `written` masks and call relocs.
     const fn compute_ipra(self: &Self, s: u32, csr: u64, has_fp: bool, pro_written: u64, ind_tail: bool) u64 {
         if self.ipra_clob == null {
             return ~0u64;
@@ -816,14 +769,12 @@ extend Gen {
         return cm & ~saved & ~bit(x::RSP);
     }
 
-    /// The table of object symbols, cleared for the next object's generator.
+    /// Move out the cleared object-symbol table for reuse by another generator.
     pub(package) fn take_osyms(self: &mut Self) place::Osyms {
         let mut t = replace(&mut self.cr.osym, place::Osyms::new());
         t.clear();
         return t;
     }
-
-    // ---- Values ----
 
     const fn sc_conv(self: &Self, s: u32) bool {
         return self.win && place::sc_conv(self.cr.p(), s);
@@ -1025,9 +976,6 @@ extend Gen {
 
 fn strip_dispatch(b: &mut Body, n: usize) {
     let k = inl::strip_checks(b, 0, n);
-    // The body's first block, which the entry's jump alone enters and which follows it in the instructions:
-    // one block with the entry (the jump a dead constant), so the parameters live in one block in the
-    // registers they arrive in; its own place holds a new `unreachable`.
     let e = b.blocks[0];
     let tj = b.insts[(e.start + e.len - 1) as usize];
     if k == 0 || tj.op != O_JMP || b.edge_nargs(tj.a) != 0 || b.edge_target(tj.a) != k {
@@ -1060,13 +1008,6 @@ fn strip_dispatch(b: &mut Body, n: usize) {
     b.blocks.index_mut(k as usize).len = 1;
 }
 
-// The instructions the scalar flags `f` (`CPU_SCALAR`) save on instruction `t` of body `b`
-// (`place::copy_levels`): POPCNT 13 on a count of set bits (the shifts, masks and multiply of the
-// count without it), FMA 20 on a fused multiply-add of scalars (the exact sum without it), LZCNT 3 on a
-// count of leading zeros and BMI1 2 on one of trailing zeros (BSR or BSF, a move for zero and a flip),
-// BMI1 1 on `x & (x - 1)`, `x ^ (x - 1)`, `x & -x` (BLSR, BLSMSK, BLSI) or `!a & b` (ANDN). BMI2's shifts
-// and MOVBE change code too, but measured no faster (a bit-field reader, big-endian reads): none
-// counted.
 const fn copy_differs(b: &Body, t: Inst, f: u32) u32 {
     if is_vec(t.ty) {
         return 0;
@@ -1103,13 +1044,7 @@ const fn copy_differs(b: &Body, t: Inst, f: u32) u32 {
 }
 
 extend Gen {
-    /// Compile the body of package function symbol `s` into the object. False (with `err`) when the
-    /// body uses what the generator does not compile. A body that opens with its run-time copies'
-    /// CPU-level check (`dispatch_of`) compiles without it under the local name `<name>.base`, and its
-    /// symbol is the check that jumps to each copy with the arguments as they arrived (`dispatcher`).
-    /// Another body whose code a run-time level's scalar flags change (`place::copy_levels`,
-    /// `copy_differs`) compiles once per such level, a local copy `<name>.l<k>` with the level's flags,
-    /// then without them as `<name>.base`, under the same check.
+    /// Compile package function symbol `s` into `self.cr.o`; return false with `self.cr.err` on refusal. Emits multiversion CPU dispatchers and `.l<k>`/`.base` copies when applicable.
     pub(package) fn func(self: &mut Self, s: u32, local: bool) bool {
         self.last_ipra = ~0u64;
         let p = self.cr.p();
@@ -1161,11 +1096,6 @@ extend Gen {
         return ok && self.dispatcher(s, local, lo, false);
     }
 
-    // `cmp byte ptr [level], k; jae copy` per run-time copy, the highest first (`disp_os`), then `jmp` the
-    // body without the check (`<name>.base`), as function symbol `s`: no frame, no argument moved; on
-    // Microsoft x64 a leaf, which needs no unwind information. The level byte is object symbol `lo`, read
-    // RIP-relative where `direct`, else through its address slot into `rax` for `preserve_most` bodies
-    // (which preserve `r11` and are never variadic) or `r11` otherwise.
     fn dispatcher(self: &mut Self, s: u32, local: bool, lo: u32, direct: bool) bool {
         self.c.clear();
         self.cr.rels.truncate(0);
@@ -1182,7 +1112,6 @@ extend Gen {
             }
         }
         for q in 0..self.disp_os.len() {
-            // cmp byte ptr [rip + level] or [r], k; jae rel32
             let d = self.disp_os[q];
             if direct {
                 self.c.byte(0x80);
@@ -1223,7 +1152,6 @@ extend Gen {
             o.reloc(sec, r.kind, at as u32 + r.at, r.sym, r.addend);
         }
         if !self.win {
-            // A leaf's rule: the CFA rsp + 8.
             o.frames.push(ob::OFrame { sym: k2, size: size, cfi_at: o.cfi.len() as u32, cfi_len: 0 });
         }
         return true;
@@ -1307,6 +1235,7 @@ extend Gen {
         }
         self.cr.reset_body(48);
         self.c.clear();
+        // Safety: `self.cr.pkg` remains valid between `new`/`rebind` and `unbind`.
         self.c.rec_ops = unsafe (*self.cr.pkg).tail;
         self.jt.truncate(0);
         self.cjt.truncate(0);
@@ -1434,10 +1363,9 @@ extend Gen {
                         self.cr.shrink = false;
                     }
                 } else {
-                    // Full shrink-wrap prologue runs on warm->framed edges where caller-saved `S1` (r11)
-                    // may be live; disable shrink-wrap if `finish_in` would emit the `r11` stack-probe loop.
                     let nx = (self.cr.csr >> V0 & 0xFFFFu64).count_ones() as u32;
                     let max_local = (self.cr.spill_base + self.cr.spill_top + 15 & ~15u32) + 16 * nx + 8;
+                    // Full shrink-wrap prologue runs on warm->framed edges where `r11` may be live; disable if `finish_in` would emit the `r11` stack-probe loop.
                     if max_local >= 4 * 4096 {
                         self.cr.shrink = false;
                     }
@@ -1473,8 +1401,6 @@ extend Gen {
             if !((self.calls(t) || t.op == O_PANIC) && !self.cr.mem_tail_shape(i as u32, t)) {
                 continue;
             }
-            // A register-only sibling tail call (`MI_TAILCALL`) jumps straight to the callee with
-            // the caller's stack frame intact and needs no prologue/epilogue in warm code.
             if self.cr.tail_ok && (t.op == O_CALL || t.op == O_CALLIND) {
                 let bk = b.blocks[d as usize];
                 if i as u32 + 2 == bk.start + bk.len && b.insts[i + 1].op == O_RET && !(t.op == O_CALL && self.cr.intrinsic(
@@ -1664,12 +1590,12 @@ extend Gen {
         self.cr.spill_top = 0;
     }
 
+    /// Emit cold-text preemption tick thunks (`__sc_tk.*`) preserving caller-saved GP (and optionally XMM) registers so callers lose only `r10`/`r11`.
     pub(package) fn tick_thunks(self: &mut Self) {
         let win = self.win;
         let cold = self.cold_text();
         gc::tick_thunks(self.cr.obj(), win, cold, tick_thunk);
     }
-    // A sibling call's jump to object symbol `os` (`jmp rel32`, a relocation), or to r11 for NONE.
     fn tail_jump(self: &mut Self, os: u32) {
         if os == NONE || os >= TAIL_REG {
             let jr = jmp_reg(ast::pick(os == NONE, S1, os as u8), self.win);
@@ -1685,7 +1611,6 @@ extend Gen {
         self.cr.rels.push(CRel { at: at, kind: x::R_PLT32, sym: os, addend: -4 });
     }
 
-    // Remove the jump whose displacement is at `at` from the jumps `relax` shortens.
     fn drop_jump(self: &mut Self, at: u32) {
         for k in 0..self.c.jumps.len() {
             if self.c.jumps[k] == at {
@@ -1696,10 +1621,6 @@ extend Gen {
         assert(false, "x64gen: a dropped jump is a jump");
     }
 
-    // Whether a jump reaches the epilogue at `body_n` once `finish` placed its copies (`sw`: shrink-wrapped,
-    // the warm code before `ra`; `short`: the epilogue fits a jump's place): a jump to it the warm code's `ret`
-    // or the epilogue's copy does not take, or a branch of the framed code to it or past the blocks, through
-    // blocks that are one jump alone (at most 8 steps, as `finish`).
     fn epi_reached(self: &Self, sw: bool, ra: u32, body_n: u32, short: bool, thru: &mut Map<u32, u32>) bool {
         for q in 0..self.cr.epi.len() {
             if !(sw && self.cr.epi[q] < ra) && !short {
@@ -1736,8 +1657,6 @@ extend Gen {
         return false;
     }
 
-    // Branch `q` of the body: `fix[q]`, then the jump table entries (`jt`): its position (a table entry's: its
-    // dispatch's) and target block, NONE for an entry to a position in the code.
     const fn branch_of(self: &Self, q: usize) (u32, u32) {
         if q < self.cr.fix.len() {
             return ((self.cr.fix[q] >> 32) as u32, self.cr.fix[q] as u32);
@@ -1746,17 +1665,14 @@ extend Gen {
         return (from, ast::pick((to & JT_CODE) != 0, NONE, to));
     }
 
-    // Post-emission x86-64 within-function tail merging (`codegen::postcfg`): deduplicate identical
-    // position-independent instruction suffixes ending in the same unconditional `jmp` (`fix` or `epi`)
-    // when matched bytes >= 6 (strictly shrinking code vs the 5-byte `E9 rel32` jump).
     fn postcfg_merge_tails(self: &mut Self) {
+        // Safety: `self.cr.pkg` remains valid between `new`/`rebind` and `unbind`.
         let p = unsafe &*self.cr.pkg;
         let body_n = self.c.len();
         if !p.tail || p.debug || self.cr.shrink || self.pm || self.cr.canary >= 0 || self.c.dead.len() != 0 || self.jt.len() != 0 || self.cjt.len() != 0 || (self.cr.opf & lv::OP_ASM) != 0 || body_n < 16 || body_n > 128000 {
             return;
         }
         self.c.rec_flush(body_n);
-        // Build `op_end` capped to `body_n`, plus per-byte unsafe-for-merge flags (relocs, IN-based, jumps, targets).
         let mut raw_nops = self.c.ops.len();
         while raw_nops > 0 && self.c.ops[raw_nops - 1].end > body_n {
             raw_nops -= 1;
@@ -1829,8 +1745,6 @@ extend Gen {
         if self.stop != NONE && self.stop <= body_n {
             is_target[self.stop as usize] = true;
         }
-        // Keep short 2-byte `jcc_back` loops (`0x70+cc rel8`, not in `self.c.jumps`) intact so their
-        // 8-bit displacements and targets never shift during tail compaction.
         for i in 0..raw_nops {
             let op = self.c.ops[i];
             if (op.fl & x::XOP_JBACK) != 0 && op.end - op.at == 2 {
@@ -1844,8 +1758,6 @@ extend Gen {
                 }
             }
         }
-        // Split any `XOP_UNK` span that straddles a branch target so block boundaries stay exact
-        // even when `postreg_run` took its O(1) no-spill/no-copy fast path.
         let mut ops = Vector::<x::XOp>::with_capacity(raw_nops + 8);
         for i in 0..raw_nops {
             let mut cur = self.c.ops[i];
@@ -1867,8 +1779,6 @@ extend Gen {
         if nops < 4 {
             return;
         }
-        // Per-op merge eligibility: pure position-independent instruction span with no pinned byte
-        // inside `[at..end)` and no branch target strictly inside `(at..end)`.
         let mut op_ok = Vector::<bool>::with_capacity(nops);
         let mut op_hash = Vector::<u64>::with_capacity(nops);
         for i in 0..nops {
@@ -1891,7 +1801,6 @@ extend Gen {
             }
             op_hash.push(h);
         }
-        // Map trailing `E9 rel32` jumps (`fix` and `epi`) to their op index.
         let mut fix_by_disp = Map::<u32, u32>::new();
         for q in 0..self.cr.fix.len() {
             let at = (self.cr.fix[q] >> 32) as u32;
@@ -1911,8 +1820,6 @@ extend Gen {
         let mut buckets = Map::<u64, u32>::new();
         let mut locked = Vector::<bool>::new();
         fill(&mut locked, nops, false);
-        // Seed canonical fallthrough predecessors of blocks (`blk_at[k]`) and epilogue (`body_n`)
-        // so `tail; jmp T` merges directly into `tail; <fallthrough to T>` (zero extra jump).
         for k in 0..self.cr.blk_at.len() {
             let at = self.cr.blk_at[k];
             if at != NONE && at > 0 && at < body_n {
@@ -1929,7 +1836,6 @@ extend Gen {
             let bkey = pcfg::tail_bkey(tkey, op_hash[nops - 1], 0);
             pcfg::tail_push(&mut c_info, &mut c_tkey, &mut buckets, bkey, tkey, nops as u32, true);
         }
-        // Recorded merges: `(a_op_start, a_jmp_op, b_byte_start, fix_or_epi_or_ret_tag)`.
         let mut merges = Vector::<(u32, u32, u32, u64)>::new();
         for i in 1..nops {
             let op = ops[i];
@@ -2058,7 +1964,6 @@ extend Gen {
         if merges.len() == 0 {
             return;
         }
-        // Compact code bytes, replacing each merged suffix `[a_byte_start .. a_jmp_end)` with one 5-byte `E9 rel32`.
         let mut cut_at = Vector::<u32>::new();
         fill(&mut cut_at, body_n as usize, NONE);
         let mut dead_fix = Vector::<bool>::new();
@@ -2109,7 +2014,6 @@ extend Gen {
             }
         }
         bmap[body_n as usize] = nb.len() as u32;
-        // Remap internal jumps' displacements before updating `c.b`.
         for ji in 0..intern_j.len() {
             let j = intern_j[ji];
             let disp = x::read32(&self.c.b, j) as i32;
@@ -2199,10 +2103,8 @@ extend Gen {
         self.c.b = nb;
     }
 
-    // Post-emission x86-64 block reordering (`codegen::postcfg::plan_order`): partition `0..body_n`
-    // into maximal fallthrough chains split after unconditional jumps (`fix`/`epi`/`tails`) and
-    // greedily chain `jmp T` / `jcc T1; jmp T2` into fallthroughs so jumps elide and `jcc` inverts.
     fn postcfg_reorder(self: &mut Self) bool {
+        // Safety: `self.cr.pkg` remains valid between `new`/`rebind` and `unbind`.
         let p = unsafe &*self.cr.pkg;
         let body_n = self.c.len();
         if !p.tail || p.debug || self.cr.shrink || self.pm || self.cr.canary >= 0 || self.c.dead.len() != 0 || (self.cr.opf & lv::OP_ASM) != 0 || body_n < 16 || body_n > 128000 {
@@ -2213,7 +2115,6 @@ extend Gen {
                 return false;
             }
         }
-        // Collect all unconditional `E9` jumps (disp_at + 4 == chain end) and all `0F 8x` conditional `fix` jumps.
         let mut known_j = Vector::<u32>::with_capacity(self.cr.fix.len() + self.cr.epi.len() + self.cr.tails.len());
         let mut split_end = Vector::<u32>::with_capacity(
             self.cjt.len() + self.jt.len() + self.cr.fix.len() + self.cr.epi.len() + self.cr.tails.len() + 1,
@@ -2295,7 +2196,6 @@ extend Gen {
         if nc < 3 {
             return false;
         }
-        // Abort if any internal non-`fix` jump crosses a chain boundary so relative disps stay invariant.
         for ji in 0..self.c.jumps.len() {
             let j = self.c.jumps[ji];
             if j + 4 <= body_n && known_j.binary_search(&j).is_err() {
@@ -2315,7 +2215,6 @@ extend Gen {
                 return false;
             }
         }
-        // Map chain-ending jump metadata into flat `0..nc` arrays (zero hash maps per body).
         let mut c_e9_tgt = Vector::<u32>::new();
         let mut c_jcc_tgt = Vector::<u32>::new();
         let mut c_is_epi = Vector::<bool>::new();
@@ -2373,9 +2272,6 @@ extend Gen {
         for _ in 0..nc {
             c_zone.push(0);
         }
-        // Partition chains into warm (`0`) and cold (`2`, every emitted MIR block in the chain
-        // carries `BLOCK_RARE`) so `plan_order` packs all warm traces contiguously in hot I-cache
-        // and never pulls panic/tick/grow_for blocks into warm code.
         let mut c_has_warm = Vector::<bool>::with_capacity(nc);
         let mut c_has_cold = Vector::<bool>::with_capacity(nc);
         for _ in 0..nc {
@@ -2408,7 +2304,6 @@ extend Gen {
                 any_cold = true;
             }
         }
-        // Pin the last chain if it falls through to the epilogue, or pick one chain ending in `jmp epilogue`.
         let mut pin_last: usize = nc;
         let last_hi = c_hi[nc - 1];
         if c_e9_tgt[nc - 1] == NONE && !c_is_epi[nc - 1] && !c_is_jt[nc - 1] && (self.stop == NONE || self.stop != last_hi) {
@@ -2560,9 +2455,8 @@ extend Gen {
         return true;
     }
 
-    // Post-emission x86-64 jump threading (`postcfg::resolve_fwd`) and conditional-branch inversion
-    // (`jcc T1; jmp T2; T1:` -> `j!cc T2; T1:`, marking the deleted `jmp` in `self.c.dead` for `Code::relax`).
     fn postcfg_cleanup_branches(self: &mut Self) {
+        // Safety: `self.cr.pkg` remains valid between `new`/`rebind` and `unbind`.
         let p = unsafe &*self.cr.pkg;
         let body_n = self.c.len();
         if !p.tail || p.debug || self.cr.shrink || self.pm || self.cr.canary >= 0 || (self.cr.opf & lv::OP_ASM) != 0 || body_n < 11 {
@@ -2572,8 +2466,7 @@ extend Gen {
         if nb_blks == 0 || self.cr.fix.len() == 0 {
             return;
         }
-        // 1. Build forwarding map for single-`E9` forwarding blocks and thread all `fix` targets.
-        let mut e9_at = Map::<u32, u32>::new(); // op_byte -> fix_idx
+        let mut e9_at = Map::<u32, u32>::new();
         for q in 0..self.cr.fix.len() {
             let at = (self.cr.fix[q] >> 32) as u32;
             if at >= 1 && at + 4 <= body_n && self.c.b[(at - 1) as usize] == 0xE9 {
@@ -2611,7 +2504,6 @@ extend Gen {
                 }
             }
         }
-        // 2. Invert `0F 8x rel32 (to T1); E9 rel32 (to T2); T1:` -> `0F 8(x^1) rel32 (to T2); T1:`.
         let mut targets = Vector::<u32>::new();
         targets.push(0);
         for q in 0..self.cr.fix.len() {
@@ -2698,10 +2590,8 @@ extend Gen {
         }
     }
 
-    // Post-RA loop latch rotation: move small warm latches ending in an unconditional `jmp header`
-    // (`E9 rel32`) immediately before their loop header so `jmp header` elides into fallthrough and
-    // in-loop branches to the latch become short backward jumps (mirroring `a64gen::rotate_latches`).
     fn rotate_latches(self: &mut Self, rotated_to: &mut Vector<u32>) {
+        // Safety: `self.cr.pkg` remains valid between `new`/`rebind` and `unbind`.
         let p = unsafe &*self.cr.pkg;
         if !p.tail || p.debug || self.cr.shrink || self.pm || self.c.dead.len() != 0 || self.c.len() < 16 || self.c.len() > 200000 {
             return;
@@ -2775,7 +2665,6 @@ extend Gen {
                     continue;
                 }
                 let le = at + 4;
-                // Binary search `sblks` for the unique block `l` ending at `le` (`ls < le`, next >= `le`).
                 let mut lo: usize = 0;
                 let mut hi = ns;
                 while lo < hi {
@@ -2810,7 +2699,6 @@ extend Gen {
                 if ph == NONE || pl == NONE || pl <= ph {
                     continue;
                 }
-                // Reject aliased header block start (`h_alias`).
                 let mut hlo: usize = 0;
                 let mut hhi = ns;
                 while hlo < hhi {
@@ -3089,7 +2977,6 @@ extend Gen {
         }
     }
 
-    // `finish_in` with the prologue's code (`pro`, `pro_warm`) and pooled scratch (`fin`), kept across bodies.
     fn finish(self: &mut Self, s: u32) bool {
         let mut pro = replace(&mut self.pro, x::Code::new());
         let mut pro_warm = replace(&mut self.pro_warm, x::Code::new());
@@ -3112,15 +2999,10 @@ extend Gen {
         } else {
             0
         };
-        // A last jump to the epilogue falls through instead, and so does the one before it when the block
-        // between held only that jump: one step per jump.
         self.strip_trailing_epi_jumps(false);
         if self.cr.err.len() != 0 {
             return false;
         }
-        // The body ends with a sibling call's jump, and nothing jumps to the epilogue nor to a block at the
-        // body's end (one whose jump to the epilogue went): nothing reaches the epilogue but that call, whose
-        // jump goes and whose jump to the callee ends the epilogue instead of its `ret`.
         let mut last = NONE;
         let mut last_ymm = false;
         let mut ends = false;
@@ -3150,13 +3032,8 @@ extend Gen {
         } else {
             self.rotate_latches(&mut rotated_to);
         }
-        // Microsoft x64 unwinds an rsp the prologue moves by constants only, or one a frame register gives
-        // back: an over-aligned frame keeps the allocated frame's bottom in a callee-saved register the body
-        // leaves alone (the unwind information's frame register), then aligns rsp.
         let mut fp: u8 = NOREG;
         if self.win && (self.cr.max_align > 16 || (self.cr.opf & lv::OP_ASM) != 0) {
-            // r15 first, which no value holds (`func_body` keeps it out of `xfix`); an inline assembly
-            // statement may name it.
             let free: [u8; 7] = [15, 3, 6, 7, 12, 13, 14];
             for r in free {
                 if fp == NOREG && (self.cr.csr & bit(r)) == 0 {
@@ -3173,8 +3050,6 @@ extend Gen {
         } else {
             0u64
         };
-        // On a pure-leaf `preserve_most` body with no calls, asm, or tail jumps, save only the
-        // registers the body actually writes (`self.c.written`), plus probe scratch regs if needed.
         if pm_csr != 0 && !self.called && self.cr.canary < 0 && (self.cr.opf & (lv::OP_ASM | lv::OP_VASTART | lv::OP_SYS)) == 0 && self.cr.tails.len() == 0 && !ends {
             let mut extra: u64 = 0;
             if self.cr.spill_base + self.cr.spill_top + 256 >= 4 * 4096 {
@@ -3190,7 +3065,6 @@ extend Gen {
                 f.regs.push(r as u8);
             }
         }
-        // The vector registers to save (Microsoft x64, and preserve-most on both ABIs), as xmm numbers.
         for r in V0 as u32..32u32 {
             if (csr & bit(r as u8)) != 0 {
                 f.xregs.push(r as u8 - V0);
@@ -3198,12 +3072,6 @@ extend Gen {
         }
         let npush = f.regs.len() as u32;
         let omit = self.fb == x::IN;
-        // The call left rsp 8 past a multiple of 16; `push rbp` (with a frame pointer), the pushes and the
-        // locals end on one. The vector registers' save area tops the locals, 16-aligned.
-        // A System V body that calls nothing (no canary check either) and keeps nothing 16-aligned for
-        // other code (no slot aligned past 8, no inline assembly) leaves rsp where it falls.
-        // A Microsoft x64 body that calls nothing and keeps nothing on the stack but saved registers (no slot,
-        // spill or frame register) needs neither the callees' home area nor an aligned frame.
         let bare = !self.pm && self.win && !self.called && self.cr.canary < 0 && (self.cr.opf & lv::OP_ASM) == 0 && omit && fp == NOREG && f.xregs.len() == 0 && self.cr.spill_base == self.out_size && self.cr.spill_top == 0 && self.cr.max_align <= 16 && self.max_slot_align <= 8;
         let b = self.cr.b();
         let mut leaf = !self.pm && (!self.win && !self.called && self.cr.canary < 0 && (self.cr.opf & lv::OP_ASM) == 0 && self.cr.max_align <= 16 && self.max_slot_align <= 8 || bare);
@@ -3257,7 +3125,6 @@ extend Gen {
                 local += 8;
             }
             if omit {
-                // The incoming frame's operands from rsp: rbp would sit 8 below the return address.
                 self.c.rebase((8 * npush + local) as i32 - 8);
             }
             if !omit {
@@ -3269,8 +3136,7 @@ extend Gen {
                 f.push_at.push(pro.len());
             }
             push_end = pro.len();
-            // Probe guard pages without mutating `rsp` so Windows SEH `ALLOC_LARGE` and System V
-            // `.eh_frame` CFA stay byte-exact at every PC in the prologue, then subtract `local` once.
+            // Probe guard pages without mutating `rsp` so Win64 SEH `ALLOC_LARGE` and SysV `.eh_frame` CFA stay exact at every prologue PC.
             if local >= 4 * 4096 {
                 assert(!sw, "x64gen: shrink-wrap prologue cannot clobber r10/r11 in stack-probe loop");
                 pro.mov_rr(8, S1, x::RSP);
@@ -3330,7 +3196,6 @@ extend Gen {
         if self.win && (pl > 255 || pl_warm > 255) {
             return self.cr.refuse("a prologue past 255 bytes on Windows");
         }
-        // The bytes before the body: the prologue, `pro_warm` under CSR-only shrink-wrap, none when full shrink-wrapped.
         let lead = if csr_sw {
             pl_warm
         } else if sw {
@@ -3339,19 +3204,15 @@ extend Gen {
             pl
         };
         let body_n = self.c.len();
-        // Whether the body's last code falls into the epilogue: not a panic, a trap or a live jump.
         let nj = self.c.jumps.len();
         let last_e9 = nj != 0 && self.c.jumps[nj - 1] + 4 == body_n && self.c.b[body_n as usize - 5] == 0xE9 && self.c.dead.binary_search(
             &self.c.jumps[nj - 1],
         ).is_err();
         let falls = body_n == 0 || self.stop != body_n && !last_e9;
-        // Before the epilogue proper, which Microsoft x64's unwinder reads instruction by instruction; not
-        // when the result is a 32/64-byte vector in ymm0/zmm0 or a fallthrough YMM/ZMM sibling tail call.
         if !ymm_ret_parts(&self.cr.self_lay) && !(ends && last_ymm) {
             self.upper_clear();
         }
         let core_at = self.c.len();
-        // The canary's check: on a mismatch `__stack_chk_fail`, which does not return.
         if self.cr.canary >= 0 {
             self.guard(S0);
             self.c.rm(0, 0x33, true, S0, x::at(x::RSP, self.cr.canary as i32), false);
@@ -3367,8 +3228,6 @@ extend Gen {
             self.cr.rels.push(CRel { at: cat, kind: x::R_PLT32, sym: cs, addend: -4 });
             self.c.b[fail_j as usize + 1] = (self.c.len() - (fail_j + 2)) as u8;
         }
-        // The epilogue: under Microsoft x64 the vector registers back, then the form its unwinder knows
-        // (`add rsp`, or `lea rsp` from the frame register, the pops, `ret`).
         let mut csr_end = core_at;
         if csr_sw {
             for j in 0..f.xregs.len() {
@@ -3428,7 +3287,6 @@ extend Gen {
         } else {
             self.c.byte(0xC9);
         }
-        // The epilogue's bytes but its last instruction, which a sibling call's copy replaces by its jump.
         let core_end = self.c.len();
         if ends {
             self.tail_jump(last);
@@ -3436,22 +3294,16 @@ extend Gen {
             self.c.ret();
         }
         let epi_end = self.c.len();
-        // The epilogue's bytes, which its copies (the warm code's `ret`, the sibling calls, the exit stubs, the
-        // jumps it replaces) take; it stays at `body_n` only when code reaches it there (`epi_reached`).
         f.tpl.extend_from_slice(self.c.b[body_n as usize..epi_end as usize]);
         let en = epi_end - body_n;
         if !(falls || ends || self.cr.canary >= 0 || self.epi_reached(sw, ra, body_n, en <= 5, &mut f.thru)) {
             self.cut(body_n as usize);
-            // Microsoft x64's unwinder looks a frame's return address up as it is: after a last call that does
-            // not return, a trap keeps it in the function's code.
             if self.win && self.stop == body_n {
                 self.c.byte(0xCC);
             }
         }
         let mut wepi = Vector::<u32>::new();
         if sw {
-            // The warm code's jumps to the epilogue become its `ret` (plus `add rsp, total` under `csr_sw`),
-            // with the upper halves' clear before; when longer than 5 bytes, redirect to `wret`.
             let vzu_n = core_at - body_n;
             let sp_n = if csr_sw {
                 core_end - csr_end
@@ -3503,7 +3355,6 @@ extend Gen {
             let need_vzu = self.ymm && !ty;
             if sw && at < ra {
                 if !need_vzu {
-                    // From the warm code, which has no frame and needs no vzeroupper: jump in place.
                     self.drop_jump(at);
                     if os == NONE || os >= TAIL_REG {
                         let jr = jmp_reg(ast::pick(os == NONE, S1, os as u8), self.win);
@@ -3519,7 +3370,6 @@ extend Gen {
                 continue;
             }
             if core_end == tail_from && !need_vzu {
-                // Epilogue of `ret` alone and no vzeroupper needed: callee's jump in place.
                 self.drop_jump(at);
                 if os == NONE || os >= TAIL_REG {
                     let jr = jmp_reg(ast::pick(os == NONE, S1, os as u8), self.win);
@@ -3541,8 +3391,6 @@ extend Gen {
             }
             self.tail_jump(os);
         }
-        // An epilogue no longer than a jump (no canary check) takes each jump's place, the bytes left over
-        // traps after its `ret`.
         if en <= 5 && self.cr.canary < 0 && self.cr.epi.len() != 0 {
             let mut w: usize = 0;
             let mut q: usize = 0;
@@ -3566,8 +3414,6 @@ extend Gen {
             self.c.jumps.truncate(w);
             self.cr.epi.truncate(0);
         }
-        // Branches: through a block that is one jump alone, to that jump's target (at most 8 steps; a
-        // jump to the epilogue's start).
         f.thru.clear();
         for q in 0..self.cr.fix.len() {
             let at = (self.cr.fix[q] >> 32) as u32;
@@ -3581,9 +3427,6 @@ extend Gen {
         for q in 0..wepi.len() {
             f.thru.insert(wepi[q] - 1, body_n);
         }
-        // Shrink-wrapped: per target, its entry or exit stub; the warm code's `ret`. The framed code's
-        // epilogue and sibling calls end here; each entry stub's start and end (Microsoft x64's unwind
-        // information covers them apart).
         let tails_end = self.c.len();
         let wstub_start = tails_end;
         let mut wret = NONE;
@@ -3651,10 +3494,7 @@ extend Gen {
             }
         }
         let wstub_end = self.c.len();
-        // Whether the prologue goes before the first framed block: either a warm jump lands on it
-        // or the preceding warm block falls through into it.
         let mut inl = sw && self.warm_fall;
-        // Per jump table entry, its target's position (`f.jto`).
         for q in 0..self.cr.fix.len() + self.jt.len() {
             let (at, k) = self.branch_of(q);
             if k == NONE {
@@ -3672,13 +3512,10 @@ extend Gen {
                     },
                 }
             }
-            // A block past the end held only branches to the epilogue, which the start of `finish` dropped:
-            // the epilogue.
             if to > body_n {
                 to = body_n;
             }
             if sw && at < ra && to == body_n {
-                // From the warm code to the epilogue: a `ret` (plus `add rsp, total` under `csr_sw`).
                 if wret == NONE {
                     wret = self.c.len();
                     for k in body_n..core_at {
@@ -3688,14 +3525,11 @@ extend Gen {
                 }
                 to = wret;
             } else if sw && at < ra && to == ra && q < self.cr.fix.len() {
-                // A jump into the first framed block: the prologue goes before it (`relax`), the warm code's
-                // jumps land there; a table's entry takes a stub.
                 inl = true;
             } else if sw && at < ra && to >= ra {
                 to = (switch f.enter.get(&to) {
                     Some(e) => *e,
                     None => {
-                        // Into the framed code: the prologue, then the jump.
                         let e = self.c.len();
                         for k in 0..pl {
                             self.c.byte(pro.b[k as usize]);
@@ -3712,8 +3546,6 @@ extend Gen {
                 to = (switch f.leave.get(&to) {
                     Some(e) => *e,
                     None => {
-                        // Out of the framed code: the epilogue's CSR restores (plus rsp restore when not `csr_sw`),
-                        // then the jump.
                         let e = self.c.len();
                         let leave_end = ast::pick(csr_sw, csr_end, core_end);
                         for k in core_at..leave_end {
@@ -3733,7 +3565,6 @@ extend Gen {
                 continue;
             }
             if !sw && self.c.b[at as usize - 1] == 0xE9 && to < self.c.len() && self.c.b[to as usize] == 0xC3 {
-                // A jump to a `ret`: that `ret`, the bytes after it traps.
                 self.c.b[at as usize - 1] = 0xC3;
                 for k in 0..4u32 {
                     self.c.b[(at + k) as usize] = 0xCC;
@@ -3763,8 +3594,6 @@ extend Gen {
         for q in 0..self.cr.epi.len() {
             self.c.land(self.cr.epi[q], body_n);
         }
-        // A block of one jump that every branch went past (`thru`): `relax` drops it when nothing reaches it,
-        // and then the jump before it when that one reaches what follows.
         for q in 0..self.cr.fix.len() {
             f.cands.push((self.cr.fix[q] >> 32) as u32);
         }
@@ -3772,7 +3601,6 @@ extend Gen {
         self.calls.truncate(0);
         if (self.cr.p().split & ob::SPLIT_FUNCS) != 0 {
             {
-                // `cr.blk_at` is indexed by MIR block `b`, not LIR block `k`: map call offsets via `mir.mf.blocks[b].lir_blk`.
                 let lv = &self.cr.lv;
                 let mf = &self.mir.mf;
                 let tmp = &mut self.cr.ctmp;
@@ -3833,8 +3661,6 @@ extend Gen {
                 }
             }
         }
-        // Every jump that reaches in 2 bytes takes them; the relocations move with the code.
-        // The line rows and the epilogue's start move with them.
         for q in 0..self.cr.rels.len() {
             f.ats.push(self.cr.rels[q].at);
         }
@@ -3847,8 +3673,6 @@ extend Gen {
             f.ats.push(self.cjt[q].3);
             f.ats.push(self.cjt[q].4);
         }
-        // Each loop that holds a call, in a block that is not rare: its first byte and the end of its last
-        // such block of the body, for `line_fit`.
         let lp0 = f.ats.len();
         if self.cr.p().fit_lines {
             let lv = &self.cr.lv;
@@ -3927,15 +3751,9 @@ extend Gen {
         f.ats.push(tails_end);
         f.ats.push(ra);
         f.ats.push(body_n);
-        // Innermost hot loops start at 16-byte boundaries (`Package.align_loops`); skip cold functions and
-        // outer loops enclosing an inner loop to avoid multi-byte NOP padding bloat.
         let is_cold = self.cr.p().syms[s as usize].cold;
         if self.cr.p().align_loops && !is_cold {
             {
-                // Identify exact emitted innermost hot MIR loop headers: at most ONE header per
-                // innermost hot LIR loop `h` (the earliest emitted non-rare MIR block in `h` that
-                // receives a non-rare backward edge from inside `h`, handling loop rotation cleanly
-                // while ignoring cold-to-hot rejoin edges from safepoint/panic/unlikely blocks).
                 let lv = &self.cr.lv;
                 let mf = &self.mir.mf;
                 let nmb = mf.blocks.len();
@@ -4009,7 +3827,6 @@ extend Gen {
         for q in 0..f.jto.len() {
             f.jto[q] = f.ats[nr + self.cr.rows.len() + q];
         }
-        // Patch compact jump tables' `lea [rip + min_off]`, `movzx` width, and `.rodata` bytes before emitting code.
         for ci in 0..self.cjt.len() {
             let (jt_start, span, ro_off, _, _, rel_idx) = self.cjt[ci];
             let movzx_at = f.ats[cjt0 + 2 * ci] as usize;
@@ -4037,7 +3854,6 @@ extend Gen {
                     ro.bytes[ro_off as usize + x] = (f.jto[jt_start as usize + x] - min_off) as u8;
                 }
             } else if range <= 65535 {
-                // Upgrade 5-byte `movzx r10d, byte ptr [r11 + r10]` -> `movzx r10d, word ptr [r11 + 2*r10]`.
                 self.c.b[movzx_at] = 0x47;
                 self.c.b[movzx_at + 1] = 0x0F;
                 self.c.b[movzx_at + 2] = 0xB7;
@@ -4052,7 +3868,6 @@ extend Gen {
                 let new_tk = self.cr.rodata_sym("__sc_tab.", &bs, 1);
                 self.cr.rels.index_mut(rel_idx as usize).sym = new_tk;
             } else {
-                // Upgrade 5-byte `movzx` -> `mov r10d, dword ptr [r11 + 4*r10]; nop`.
                 self.c.b[movzx_at] = 0x47;
                 self.c.b[movzx_at + 1] = 0x8B;
                 self.c.b[movzx_at + 2] = 0x14;
@@ -4083,7 +3898,6 @@ extend Gen {
         for q in 0..ns {
             f.stubs[q] = f.ats[f.ats.len() - 5 - nls - ns + q];
         }
-        // Into the object.
         let p = self.cr.p();
         let ps = p.syms[s as usize];
         let o = self.cr.obj();
@@ -4108,7 +3922,6 @@ extend Gen {
         }
         let inner = self.base || self.cr.copy_k != 0;
         let fl = place::func_flags(ps, !self.cr.local && !inner, !inner);
-        // The loops with a call that fit a line.
         for q in 0..nlp {
             let ls = lead + f.ats[lp0 + 2 * q];
             let le = lead + f.ats[lp0 + 2 * q + 1];
@@ -4137,7 +3950,6 @@ extend Gen {
         for q in 0..self.calls.len() {
             o.calls.push(ob::OCall { from: k2, to: self.calls[q].to, w: self.calls[q].w });
         }
-        // Each jump table entry: its target less the table's start.
         for q in 0..f.jto.len() {
             let (e, t, _, _) = self.jt[q];
             if e != NONE {
@@ -4159,8 +3971,6 @@ extend Gen {
         self.last_ipra = self.compute_ipra(s, csr, !omit, pro.written | pro_warm.written, ind_tail);
         let c0 = o.cfi.len() as u32;
         if self.win && csr_sw {
-            // CSR-only shrink-wrap on Microsoft x64: entry allocates `total`; framed region and entry stubs
-            // save CSRs at fixed offsets; warm stubs restore `total` alone.
             let empty_u32 = Vector::<u32>::new();
             let empty_u8 = Vector::<u8>::new();
             let fa = lead + if inl {
@@ -4274,9 +4084,6 @@ extend Gen {
             return true;
         }
         if self.win && sw {
-            // Shrink-wrapped: the warm code, no entry (a leaf's rule: rsp at the return address); the framed
-            // code with its epilogue and sibling calls, from the prologue before it when it is there (`inl`),
-            // else its prologue done (0 bytes); each entry/exit stub with its unwind state.
             if inl {
                 win_unwind(
                     &mut o.cfi,
@@ -4369,7 +4176,6 @@ extend Gen {
             return true;
         }
         if csr_sw {
-            // CSR-only shrink-wrap on System V: entry allocates `total` on rsp, framed blocks save CSRs at fixed slots.
             cfa_advance(&mut o.cfi, lead);
             o.cfi.push(0x0E);
             ob::uleb(&mut o.cfi, 8 + total);
@@ -4428,9 +4234,6 @@ extend Gen {
             return true;
         }
         if sw {
-            // Shrink-wrapped: the entry's rule (the CFA rsp + 8) up to the framed code, then the frame's, with
-            // each pushed register below the return address (and rbp); restore warm state after `framed_end`
-            // and around each entry/exit stub.
             cfa_advance(&mut o.cfi, framed_at);
             o.cfi.push(0x0A);
             let dr: []u8 = DWARF_REG;
@@ -4500,8 +4303,6 @@ extend Gen {
             return true;
         }
         if omit {
-            // The CFA from rsp: 8 more past each push, with the register at its new bottom, then past the
-            // allocation.
             let dr: []u8 = DWARF_REG;
             let mut was: u32 = 0;
             for k in 0..f.regs.len() {
@@ -4520,8 +4321,6 @@ extend Gen {
             o.frames.push(ob::OFrame { sym: k2, size: size, cfi_at: c0, cfi_len: o.cfi.len() as u32 - c0 });
             return true;
         }
-        // The unwind rules: after `push rbp` the CFA is rsp + 16 with rbp at CFA - 16; after `mov rbp, rsp`
-        // it is rbp + 16; each pushed register then sits below.
         o.cfi.push(0x40 | 1);
         o.cfi.push(0x0E);
         o.cfi.push(16);
@@ -4542,14 +4341,11 @@ extend Gen {
         return true;
     }
 
-    /// Define package data symbol `s` in the object.
+    /// Emit package data symbol `s` into `self.cr.o`; return false with `self.cr.err` on failure.
     pub(package) fn data(self: &mut Self, s: u32, local: bool) bool {
         return self.cr.data(self.cr.p(), s, local, self.win, x::R_ABS64);
     }
 }
-
-// ---- Vectors ----
-//
 
 const fn ymm_ret_parts(lay: &ab::CallLayout) bool {
     if lay.ret.kind != ab::L_REG {
@@ -4563,7 +4359,7 @@ const fn ymm_ret_parts(lay: &ab::CallLayout) bool {
     return false;
 }
 
-/// Whether the x86-64 generator keeps `O_VOP` or vector conversion `t` for SSE/AVX lowering.
+/// Return true when x86-64 keeps `O_VOP` or vector conversion `t` for native SSE/AVX/AVX-512 lowering.
 pub(package) const fn keeps_vop(cpu: Cpu, b: &Body, i: u32, t: Inst) bool {
     return xsimd::keeps_vop(cpu, b, i, t);
 }
@@ -4632,10 +4428,6 @@ const fn x64_map_chain(c_lo: &Vector<u32>, delta: &Vector<i64>, body_n: u32, x: 
     return (x as i64 + delta[c as usize]) as u32;
 }
 
-// ---- The immediates, proved ----
-
-// `imm32_of`: a constant whose value at `bits` bits, read as signed, fits 32 bits is the immediate the
-// processor sign-extends to 64 bits, at those `bits` bits.
 lemma imm32_holds(k: u64, bits: u32)
     requires bits == 8 || bits == 16 || bits == 32 || bits == 64
     requires sign_extend(k, bits) >= -2147483648 && sign_extend(k, bits) <= 2147483647

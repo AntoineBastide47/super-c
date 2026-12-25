@@ -1,7 +1,8 @@
-// The frozen C symbol-naming authority for the streaming backend: every symbol regenerates from
-// the pools alone. Inputs are concrete, pool-local types under an empty substitution frame;
-// resolution happens before naming, never inside it. Renders outside the frozen subset refuse
-// (false) instead of guessing.
+// Frozen C symbol-naming and type-spelling authority for the streaming backend: regenerates every
+// C identifier, mangled symbol, and C11 declarator from package AST pools and an explicit generic
+// substitution stack (`MSub`). Inputs are resolved concrete types; constructs outside the frozen
+// subset refuse (`false`) instead of guessing. Shared read-only tables (`prepare_shared`) allow
+// parallel shard manglers without synchronization.
 import ast::ast as *;
 import ir::layout as lay;
 import lexer::token as tok;
@@ -12,8 +13,6 @@ import ir::cpu_features as cf;
 import stdlib;
 import std::parallel::arc;
 
-// The C spelling of a builtin in declarations (usize is size_t, NOT uintptr_t; c32/c64 are the
-// _Complex pair). "void" doubles as the fallback.
 pub(package) const fn bt_c_decl(b: BuiltinType) str<'static> {
     return switch b {
         BT_BOOL => "bool",
@@ -37,9 +36,6 @@ pub(package) const fn bt_c_decl(b: BuiltinType) str<'static> {
     };
 }
 
-// Names an identifier cannot keep in C: keywords plus the <iso646.h> alternative-token macros
-// (the runtime header includes it, so `and` would expand to `&&`).
-/// True when `s` is a C keyword or a reserved C library identifier the emitter must rename.
 pub(package) const fn c_keyword(s: str) bool {
     if s.len() == 0 {
         return false;
@@ -108,16 +104,12 @@ pub(package) const fn c_keyword(s: str) bool {
     return false;
 }
 
-// `v` as its low and high limbs, `x` between: the spelling of a const form's coefficient.
 fn push_i128_limbs(out: &mut String, v: &i128) {
     out.push_u64(v.limb(0));
     out.push_str("x");
     out.push_u64(v.limb(1));
 }
 
-/// Whether `s`, or `s` without some of its trailing underscores, satisfies the escape rule `rule`. A
-/// symbol suffixed with `_` when this holds keeps the suffix injective: `sqrt` is `sqrt_`, so a name
-/// `sqrt_` is `sqrt__`.
 pub(package) fn escaped_stem<F: fn(str) bool>(s: str, rule: F) bool {
     for k in 0..s.len() + 1 {
         let n = s.len() - k;
@@ -131,7 +123,6 @@ pub(package) fn escaped_stem<F: fn(str) bool>(s: str, rule: F) bool {
     return false;
 }
 
-// Whether byte `k` of `s` is an uppercase letter, or a digit when `digit` is set.
 const fn upper_at(s: str, k: usize, digit: bool) bool {
     if k >= s.len() {
         return false;
@@ -140,21 +131,14 @@ const fn upper_at(s: str, k: usize, digit: bool) bool {
     return c >= b'A' && c <= b'Z' || digit && c >= b'0' && c <= b'9';
 }
 
-// Whether `s` is `prefix` followed by an uppercase letter.
 const fn prefix_upper(s: str, prefix: str) bool {
     return s.starts_with(prefix) && upper_at(s, prefix.len(), false);
 }
 
-// Whether byte `k` of `s` is a lowercase letter.
 const fn lower_at(s: str, k: usize) bool {
     return k < s.len() && s.byte_at(k) >= b'a' && s.byte_at(k) <= b'z';
 }
 
-/// True when `s` is a macro of the standard headers every generated TU includes (super_rt.h pulls in
-/// all of them), or falls in a macro family the C standard reserves for those headers: an emitted
-/// identifier with that spelling would expand. Function-like macros count too (the <tgmath.h> math
-/// names, the <math.h> classifiers), since a function symbol or a call through a field spells the
-/// name before `(`.
 pub(package) const fn c_std_macro(s: str) bool {
     if s.len() == 0 {
         return false;
@@ -162,23 +146,17 @@ pub(package) const fn c_std_macro(s: str) bool {
     let c0 = s.byte_at(0);
     if c0 >= b'A' && c0 <= b'Z' {
         if c0 == b'E' {
-            // <errno.h> codes, EOF, EXIT_SUCCESS and EXIT_FAILURE.
             return upper_at(s, 1, true);
         }
         if s.starts_with("INT") || s.starts_with("UINT") {
-            // <stdint.h> and <limits.h> limits and constant macros.
             return s.ends_with("_MAX") || s.ends_with("_MIN") || s.ends_with("_C") || s.ends_with("_WIDTH");
         }
         if s.starts_with("PRI") || s.starts_with("SCN") {
-            // <inttypes.h> format macros.
             return lower_at(s, 3) || s.len() > 3 && s.byte_at(3) == b'X';
         }
         if s.starts_with("M_") {
-            // <math.h> constants (M_PI, M_2_PI, ...).
             return upper_at(s, 2, true);
         }
-        // <signal.h>, <locale.h>, <fenv.h>, <math.h>, <float.h>, <time.h>, <stdatomic.h>, <pthread.h>
-        // and <dlfcn.h> families.
         if prefix_upper(s, "SIG") || prefix_upper(s, "SIG_") || prefix_upper(s, "LC_") || prefix_upper(s, "FE_") {
             return true;
         }
@@ -198,7 +176,6 @@ pub(package) const fn c_std_macro(s: str) bool {
     }
     if c0 == b'a' {
         if s.starts_with("atomic_") {
-            // <stdatomic.h> generic functions.
             return lower_at(s, 7);
         }
         return s == "acos" || s == "asin" || s == "atan" || s == "acosh" || s == "asinh" || s == "atanh" || s == "atan2" || s == "assert" || s == "alignas" || s == "alignof";
@@ -241,7 +218,6 @@ pub(package) const fn c_std_macro(s: str) bool {
     }
     if c0 == b's' {
         if s.starts_with("stdc_") {
-            // <stdbit.h> generic macros.
             return lower_at(s, 5);
         }
         return s == "sin" || s == "sinh" || s == "sqrt" || s == "scalbn" || s == "scalbln" || s == "signbit" || s == "stdin" || s == "stdout" || s == "stderr" || s == "static_assert";
@@ -255,9 +231,6 @@ pub(package) const fn c_std_macro(s: str) bool {
     return false;
 }
 
-// Function, object and type names the headers the emitted C includes (super_rt.h and __sc_fwd.h)
-// declare at file scope: the C standard library plus the POSIX, BSD and GNU additions glibc and
-// Apple's libc declare in those headers. Whitespace-separated; `Mangler::new` indexes them.
 const C_LIB_NAMES: str<'static> = M"(cabs cabsf cabsl cacos cacosf cacosl cacosh cacoshf cacoshl carg cargf cargl casin casinf casinl
 casinh casinhf casinhl catan catanf catanl catanh catanhf catanhl ccos ccosf ccosl ccosh ccoshf
 ccoshl cexp cexpf cexpl cimag cimagf cimagl clog clogf clogl conj conjf conjl cpow cpowf cpowl cproj
@@ -330,14 +303,10 @@ wcslcat
 iswalnum iswalpha iswblank iswcntrl iswdigit iswgraph iswlower iswprint iswpunct iswspace iswupper
 iswxdigit iswctype wctype towlower towupper towctrans wctrans wctype_t wctrans_t)";
 
-// The C_LIB_NAMES that Apple's libc and glibc declare only above the build's POSIX level (BSD and GNU
-// additions, which `_POSIX_C_SOURCE=200809L` hides): a call through a header-less extern block needs its
-// own prototype. Whitespace-separated.
 const C_EXT_NAMES: str<'static> = M"(asprintf vasprintf fgetln funopen setbuffer setlinebuf arc4random arc4random_uniform
 arc4random_buf reallocarray qsort_r getprogname setprogname strlcpy strlcat strsep memmem strcasestr strnstr
 memset_s explicit_bzero timegm timelocal wcslcpy wcslcat)";
 
-// Whether whitespace-separated `list` holds the word `w`.
 const fn word_in(list: str, w: str) bool {
     let mut i: usize = 0;
     while i + w.len() <= list.len() {
@@ -353,9 +322,6 @@ const fn word_in(list: str, w: str) bool {
     return false;
 }
 
-// Whether `s` falls in a family the included headers reserve for their declarations: <threads.h>
-// `cnd_`, `mtx_`, `thrd_` and `tss_` and <pthread.h> `pthread_`, each followed by a lowercase
-// letter, and the <stdint.h> `int*_t` and `uint*_t` typedefs.
 const fn c_lib_family(s: str) bool {
     if s.ends_with("_t") && (s.starts_with("int") || s.starts_with("uint")) {
         return true;
@@ -369,7 +335,6 @@ const fn c_lib_family(s: str) bool {
     return (s.starts_with("mtx_") || s.starts_with("cnd_") || s.starts_with("tss_")) && lower_at(s, 4);
 }
 
-// Byte offset right past the LAST `::` (0 for single-segment paths).
 const fn path_base_start(path: str) usize {
     let n = path.len();
     let mut at: usize = 0;
@@ -385,7 +350,6 @@ const fn path_base_start(path: str) usize {
     return at;
 }
 
-/// A module basename with the module's index (sort key of the short-prefix table).
 struct BaseIdx<'a> {
     pub(package) key: str<'a>,
     pub(package) idx: u32,
@@ -395,188 +359,90 @@ const fn base_idx_cmp(a: &BaseIdx, b: &BaseIdx) i32 {
     return a.key.cmp(&b.key);
 }
 
-/// The symbol-naming state of one emission: the substitution stack, memoized renders, and the
-/// cross-TU use edges the writer prunes by.
+/// Per-emitter symbol mangler, substitution stack, dependency edge recorder, and layout/niche
+/// facade. Ownership: `pkg`, `base` (when shared), and `fn_pred` must outlive `Mangler`.
 pub(package) struct Mangler {
     pub(package) pkg: *const loader::Package,
-    /// Prefixing is on only when the package holds more than one program module, not counting the
-    /// runtime (the single-module build emits one standalone TU with bare names). The runtime's own
-    /// symbols always take its prefix (`modpfx`).
     pub(package) mangle: bool,
     ph_global: loader::LookupHit,
-    ph_box: loader::LookupHit, // the prelude `Box` (`niche`)
-    /// `std::crypto::secret::Secret`, NODE_NONE when the package does not load its module.
+    ph_box: loader::LookupHit,
     pub(package) secret: loader::LookupHit,
-    nd: lay::NicheDecls, // the declarations whose values keep a niche (`niche`)
-    // Per-module short-prefix verdicts (1 = short), a pure function of the package's module path
-    // list, so every TU agrees: `short_ok` points into `short_own` (filled on first use) or into
-    // the table of the mangler `share_short` took it from, which outlives this one.
+    nd: lay::NicheDecls,
     short_own: Vector<u8>,
     short_ok: *const u8,
-    /// Instance suffix appended to closure symbols while a generic body instance emits (closures
-    /// hoist per instantiation; the bare name would collide across instances in one TU). Only the
-    /// closures DECLARED IN that instance take it: `clos_ids` lists them; a concrete closure
-    /// passed IN as a type argument keeps its unsuffixed name.
     pub(package) clos_sfx: String,
     pub(package) clos_ids: Vector<NodeId>,
-    /// Substitution stack for per-instance spelling: generic-param decl -> a CONCRETE pool type
-    /// (module + TypeId, usually the instance's anchor pool). Innermost binding wins.
     pub(package) subs: Vector<MSub>,
-    // Bumped on every change of `subs`: a spelling under an unchanged stack is the same text.
     subs_gen: u64,
-    // The frames `hide_from` lifted off `subs` while a binding's payload is read under its own env.
     hidden: Vector<MSub>,
-    /// Every TYPE_DYN whose C spelling was rendered: the backend drains this into `SC_DYN_<stem>`
-    /// typedef blocks (the fat value + vtable types every dyn spelling presumes).
     pub(package) dyn_reqs: Vector<DynReq>,
-    /// Every array wrapper struct a pointer spelling named (`ptr_wraps`), once per mangler: the
-    /// assembly defines each in its element's definition header.
     pub(package) wrap_reqs: Vector<WrapReq>,
     wrap_seen: Set<u64>,
-    /// Every result pack a spelling named (`ret_pack`), once per mangler: `elem` is its C name,
-    /// `body` its typedef and definition. The assembly gives each its own definition header.
     pub(package) pack_reqs: Vector<WrapReq>,
     pack_seen: Set<u64>,
-    /// `@emit_macro` template mode: an UNRESOLVED generic param spells as its own name in C types
-    /// and as `<paste>_SCM_<name>` in mangles (byte 1 marks a `##` for the template rewriter).
     pub(package) macro_on: bool,
-    /// A keyed method's stem (`keyed_sym`): every generic param and const form spells as its pattern
-    /// (`_P<name>`), never through the substitution stack, so a call and the instance body spell the
-    /// same stem whatever their environments bind; the instance's arguments follow the stem.
     pat_params: bool,
-    /// Cross-TU spelling edges as two bit matrices (modpfx marks one per spelling, far too hot
-    /// for a hashed set): one row per context (modules, the package-level row, then one per
-    /// owner module's instance shard), one bit per owner module. `used_types` when the context
-    /// spelled a type name of the owner (it needs the owner's complete types), `used_syms` for
-    /// any other symbol (it needs the owner's prototypes); `um_word` reads them. A row takes
-    /// its words on its first edge (an emitter shard fills a few of the 2n + 1 rows):
-    /// `um_slot[row]` is 1 + the row's first word, 0 for a row with no edge.
     um_slot: Vector<u32>,
     used_types: Vector<u64>,
     used_syms: Vector<u64>,
-    /// The aggregates each spelling context's C text uses, one log entry per record:
-    /// `tn_row` is the context's row (as in `used_types`), `tn_key` the FNV of the C type name
-    /// with bit 0 replaced: 1 when the text needs the complete type (a by-value spelling, a
-    /// member access, a dereference, pointer arithmetic), 0 when only a pointer names it (the
-    /// typedef line is enough). Unordered with repeats: the entries of one row form a set.
-    /// Recorded only while `tn_on`.
     pub(package) tn_key: Vector<u64>,
     pub(package) tn_row: Vector<u32>,
     pub(package) tn_on: bool,
-    /// The build plans backend entries (`cbe::simd_enabled`): a vector of 2 to 16 bytes holds a C
-    /// vector (`vec_pack`), so the C ABI passes it in one register. Without, the C has no vector
-    /// extension.
     pub(package) vec_regs: bool,
-    /// The widest vector the build's own features hold in one register: 16 bytes, 32 with AVX, 64 with
-    /// AVX-512F (`vec_def`). Every function of the build has those features, so caller and callee
-    /// agree on the C ABI of a vector that wide.
     pub(package) vec_reg_bytes: u64,
-    tn_seen: Vector<u64>, // direct-mapped filter over (row, key): most spellings repeat a recent one
-    tn_pre: Vector<u64>, // direct-mapped filter over (row, concrete pool type, kind): skips the name hash
-    tn_memo: Map<u64, u64>, // (module, decl) or concrete (module, type) -> C name FNV
-    tn_buf: String, // spelling scratch of the name keys
-    ptr_depth: u32, // nesting of pointee spellings: a type spelled below a pointer needs no definition
-    arr_const: bool, // `param_ctype` is spelling an array: the next array declarator qualifies its elements `const`
-    /// Nesting of the C type spellers: a module prefix spelled inside one names a type.
+    tn_seen: Vector<u64>,
+    tn_pre: Vector<u64>,
+    tn_memo: Map<u64, u64>,
+    tn_buf: String,
+    ptr_depth: u32,
+    arr_const: bool,
     pub(package) type_depth: u32,
-    /// Nesting of the symbol-segment spellers (`type_m`, `inst_name`, `dyn_stem`) outside a C
-    /// type: a module prefix spelled inside one is part of a symbol name, not a C use of the
-    /// type or symbol, so it records no edge (the enclosing symbol records its owner).
     seg_depth: u32,
-    // `type_name` spells a value's own C type: a top-level variant pattern type is its enum's.
     own_top: bool,
-    /// Spare declarator buffers for `fn_ptr_ctype` (one taken per nesting level, returned empty).
     fp_bufs: Vector<String>,
-    /// The spelling context: a module id (its TU), `CTX_INST | owner` (owner's instance shard)
-    /// or -1 (package-level text with no TU of its own).
     pub(package) mark_ctx: i64,
-    /// The impl fn `method_by_name` last resolved (node NONE when none): callers that must
-    /// demand the instance body read it back (the return carries only the spelling).
     pub(package) last_method_def: DefId,
-    /// When set, every successful instance spelling records once (descriptor + the active subs
-    /// env) so TU assembly can define aggregates the planner's closure never reached.
     pub(package) agg_on: bool,
     pub(package) agg_reqs: Vector<AggReq>,
     agg_seen: Map<u64, u64>,
-    /// Frontier shard capture of instance-aggregate claims (1:1 with agg_reqs pushes).
     pub(package) sh_on: bool,
     pub(package) sh_agg_k: Vector<u64>,
-    // The emission's master (`new_like` of a prepared one, `prepare_shared`), whose package tables this
-    // mangler reads: `own_idx` and the extend rows, complete before the shards start and written no
-    // more. Null: this mangler builds its own.
     base: *const Mangler,
-    shared: bool, // `prepare_shared` built this mangler's package tables
-    // Per module, fnode -> owning extend/interface, built on first query: symbol resolution asks
-    // per CALL SITE, so membership must be a lookup, not a rescan of the module's item list.
+    shared: bool,
     own_built: Vector<bool>,
-    own_idx: Map<u64, u64>, // (module << 32 | fnode) -> (extend << 32 | interface)
-    // Per module, owner -> its first `@export`/`@import` attribute index, built on first query for
-    // the same reason: `sym_override` runs per symbol spelling.
+    own_idx: Map<u64, u64>,
     pin_built: Vector<bool>,
-    pin_idx: Map<u64, u64>, // (module << 32 | owner) -> attribute index
-    ovl_memo: Map<u64, u64>, // overload_count keyed by (cur, tmod, tdecl, name) hash
-    // method_by_name misses keyed by (receiver decl or builtin, name) hash: callers probe for methods
-    // that often do not exist (`free`, `eq`, `cmp`), and a miss reads every extend of the receiver.
+    pin_idx: Map<u64, u64>,
+    ovl_memo: Map<u64, u64>,
     miss_memo: Set<u64>,
-    // `conform_ext` answers for extends that apply to every instance: (decl, interface) key ->
-    // module << 32 | extend node.
     conf_memo: Map<u64, u64>,
-    // free_method answers keyed by declaration: every drop asks, and an answer scans the items.
     free_memo: Map<u64, u64>,
-    // The package's extends by target declaration (`ext_target`), built on the first `find_method`:
-    // `ext_rows` holds module << 32 | extend node in module order, then item order, `ext_head` maps
-    // a target to its first row and `ext_next` chains each row to the next one of its target.
     ext_built: bool,
     ext_rows: Vector<u64>,
     ext_head: Map<u64, u32>,
     ext_next: Vector<u32>,
-    last_edge: u64, // the spelling edge recorded last: spellings cluster, so most repeat it
-    /// While on, spellings record no edge: the caller reads the text but the output never
-    /// spells it (identifier reservation).
+    last_edge: u64,
     pub(package) no_edges: bool,
-    /// Per-TU emission journal (driver/tuc): while on, every cross-TU-gated attempt the emitter
-    /// makes is logged pre-dedup, so a later build can replay a module's side effects through the
-    /// SAME gates without lowering its bodies. Off during replay and outside the seed loop.
     pub(package) rec_on: bool,
-    /// While recording, the hash of each method name a lookup over every module's extends asked for
-    /// (`find_method`): the section keeps them with what defines each (`driver::tuc::Tuc::sec_rec`).
     pub(package) mlog: Vector<u64>,
     pub(package) rec: Vector<RecEv>,
-    /// The concrete functions the seed pass emits, as `module << 32 | node` (null: every one, and
-    /// `fn_ref` records nothing). A function the text spells outside it joins `fn_dem` once, in
-    /// spelling order, and the driver emits it late.
     pub(package) fn_pred: *const Set<u64>,
     pub(package) fn_seen: Set<u64>,
     pub(package) fn_dem: Vector<DefId>,
-    /// Attempts already journaled, keyed (gate key, mark_ctx): a dup attempt must be replayable
-    /// once per module (its first claimant may vanish), and never more.
     pub(package) rec_dups: Set<u64>,
-    /// Target layout service for ZST decisions (`is_zst`): storage elision is a pure function of
-    /// final layout, never of syntax, so both manglers (TU and body emitters) answer identically.
     pub(package) lay: lay::Svc,
-    /// Substitution-free classification memo keyed (module << 32 | type): bit0 computed, bit1
-    /// zero-sized, bit2 unit/never. One resolve+layout then serves every emission gate probe.
     zmemo: Map<u64, u64>,
-    zenv: Vector<lay::LayoutEnv>, // layout_at scratch: one frame per visible binding
-    lib_names: arc::Arc<Set<str<'static>>>, // C_LIB_NAMES, indexed (one set for an emission's shards)
-    // Direct-mapped cache of `ident` escape verdicts, one module << 48 | span start << 16 | length
-    // << 1 | escaped per slot: a name spells about 6 times, mostly close together, and the keyword
-    // and macro tests cost more than the probe.
+    zenv: Vector<lay::LayoutEnv>,
+    lib_names: arc::Arc<Set<str<'static>>>,
     esc_seen: Vector<u64>,
-    // Precomputed module symbol prefixes (`short_table` / `share_short`): flat byte buffer + offsets.
     pfx_own: String,
     pfx_off_own: Vector<u32>,
     pfx_bytes: *const u8,
     pfx_at: *const u32,
-    // Reusable scratch and top-level memo for `reaches_dyn`.
     dyn_seen: Set<u64>,
     dyn_memo: Map<u64, bool>,
 }
 
-/// Spell item `d`'s C name, `out[st..]`, as its alias when its extern block's header is scoped
-/// (`Package::extern_item_scoped`): `x_token` of the name. The header's generated file defines the
-/// alias as the name (`driver::emit::cemit_extern_includes`), and since no other C name spells the
-/// token, exactly the files that use one of the header's items include that file.
 pub(package) fn x_alias(p: &loader::Package, d: DefId, out: &mut String, st: usize) {
     if !p.extern_item_scoped(d) {
         return;
@@ -586,8 +452,6 @@ pub(package) fn x_alias(p: &loader::Package, d: DefId, out: &mut String, st: usi
     x_token(&nm, out);
 }
 
-/// The alias token of C spelling `name` of an extern item (`x_alias`): `__sc_x_` and the spelling,
-/// a space as `_` (`struct stat` is `__sc_x_struct_stat`, apart from function `stat`).
 pub(package) fn x_token(name: str, out: &mut String) {
     out.push_str("__sc_x_");
     for i in 0..name.len() {
@@ -601,40 +465,35 @@ pub(package) fn x_token(name: str, out: &mut String) {
     }
 }
 
-// RecEv kinds; the payload schema per kind is fixed by its recording site.
-/// Journaled event kinds (RecEv.kind); the trailing phrases say which fields each kind uses.
-pub(package) const RK_CHUNK: u8 = 1; // s1 = TU chunk text (driver-recorded, replay re-derives the proto)
-pub(package) const RK_ENV: u8 = 2; // h = env name hash, s1 = env struct body
-pub(package) const RK_AUX: u8 = 3; // s1 = `_ret` typedef slice
-pub(package) const RK_EFWD: u8 = 4; // s1 = env forward-typedef slice
-pub(package) const RK_EDEF: u8 = 5; // h = env hash defined by this module (env_skip/env_hashes mark)
-pub(package) const RK_DEMAND: u8 = 6; // b/c = def, s1 = sym, s2 = sfx, subs; h = demand_seen key (0 = ungated)
-pub(package) const RK_GLUE: u8 = 7; // h = gate, a = em, d = ty, s1 = sym, subs = recorded env
-pub(package) const RK_STAT: u8 = 8; // h = gate, a = em, b/c = def, d = ty, s1 = sym
-pub(package) const RK_EXT: u8 = 9; // h = gate, s1 = extern prototype line
-pub(package) const RK_DYNREQ: u8 = 10; // a = pm, b = t (cem.dyn_request call)
-pub(package) const RK_DYNTAB: u8 = 11; // a = pm, b = dyn t, c = srm, d = srt, h = own flag, subs[0] = allocator (dyn_pair call)
-pub(package) const RK_TI: u8 = 12; // a = rm, b = rt (type_info descriptor request)
-pub(package) const RK_BLK: u8 = 13; // a/b = blocking callee DefId (blk_wrapper call)
-pub(package) const RK_AGG: u8 = 14; // h = gate, a = pm, b/c/d+xs = TyInstance, subs = spelling env
-pub(package) const RK_MDYN: u8 = 15; // a = pm, b = t (mangler dyn_reqs entry)
-pub(package) const RK_EDGE: u8 = 16; // xs = spelling row of this module, bit 15 = type edge (driver-recorded)
-pub(package) const RK_MAIN: u8 = 17; // a = main_argv (driver-recorded, module holds `main`)
-pub(package) const RK_ZST: u8 = 18; // a = alignment (ZST sentinel demand)
-pub(package) const RK_HEDGE: u8 = 19; // a = owner module, h = definition key of the embedded type (header edge)
-pub(package) const RK_TNEED: u8 = 20; // xs = type-need keys of this module's row as (low, high) word pairs (driver-recorded)
-pub(package) const RK_WRAP: u8 = 21; // h = wrapper name hash, s1 = element C name, s2 = wrapper definition
-pub(package) const RK_PACK: u8 = 22; // h = result pack name hash, s1 = its C name, s2 = its definition
-pub(package) const RK_FNREF: u8 = 23; // a/b = a concrete function the module's text spells (`fn_ref`)
-pub(package) const RK_CA: u8 = 24; // a = em, b/c = def, d = res_ty, xs[0] = attr_ty, h = mode (0..3), s1 = sym
-// The slot count of `Mangler.esc_seen` (`>> 52` of a 64-bit hash picks one).
+/// Replay event kinds logged pre-dedup (`rec_on`) so incremental builds can replay module side effects.
+pub(package) const RK_CHUNK: u8 = 1;
+pub(package) const RK_ENV: u8 = 2;
+pub(package) const RK_AUX: u8 = 3;
+pub(package) const RK_EFWD: u8 = 4;
+pub(package) const RK_EDEF: u8 = 5;
+pub(package) const RK_DEMAND: u8 = 6;
+pub(package) const RK_GLUE: u8 = 7;
+pub(package) const RK_STAT: u8 = 8;
+pub(package) const RK_EXT: u8 = 9;
+pub(package) const RK_DYNREQ: u8 = 10;
+pub(package) const RK_DYNTAB: u8 = 11;
+pub(package) const RK_TI: u8 = 12;
+pub(package) const RK_BLK: u8 = 13;
+pub(package) const RK_AGG: u8 = 14;
+pub(package) const RK_MDYN: u8 = 15;
+pub(package) const RK_EDGE: u8 = 16;
+pub(package) const RK_MAIN: u8 = 17;
+pub(package) const RK_ZST: u8 = 18;
+pub(package) const RK_HEDGE: u8 = 19;
+pub(package) const RK_TNEED: u8 = 20;
+pub(package) const RK_WRAP: u8 = 21;
+pub(package) const RK_PACK: u8 = 22;
+pub(package) const RK_FNREF: u8 = 23;
+pub(package) const RK_CA: u8 = 24;
 const ESC_SLOTS: usize = 4096;
-// The end of an `ext_next` chain.
 const EXT_END: u32 = 0xFFFFFFFFu32;
-/// `mark_ctx` of owner module `o`'s instance shard: `CTX_INST | o`.
 pub(package) const CTX_INST: i64 = 0x10000;
 
-// FNV-1a of the bytes hashed into `h` followed by `s` (`fnv_more(fnv(x), s) == fnv((x + s))`).
 const fn fnv_more(h: u64, s: str) u64 {
     let mut x = h;
     for k in 0..s.len() {
@@ -643,7 +502,6 @@ const fn fnv_more(h: u64, s: str) u64 {
     return x;
 }
 
-/// One journaled emission side effect. Fields are kind-specific (see RK_*); unused ones stay zero.
 pub(package) struct RecEv {
     pub(package) kind: u8,
     pub(package) a: u32,
@@ -658,38 +516,30 @@ pub(package) struct RecEv {
 }
 
 extend RecEv {
-    /// An event of `kind` with every field zero or empty.
     pub(package) const fn blank(kind: u8) RecEv {
         return RecEv { kind: kind };
     }
 }
 
-/// One recorded instance spelling: replaying `it` under `subs` re-derives the same C name.
 pub(package) struct AggReq {
     pub(package) pm: ModuleId,
     pub(package) it: TyInstance,
     pub(package) subs: Vector<MSub>,
 }
 
-/// One dyn spelling site: the pool the TYPE_DYN lives in.
 pub(package) struct DynReq {
     pub(package) pm: ModuleId,
     pub(package) t: TypeId,
 }
 
-/// The wrapper struct of a pointee array of aggregates (`Mangler::ptr_wraps`): `name` (FNV `h`),
-/// the C name of its innermost element `elem`, and its definition `body` (the struct and its
-/// layout check).
 pub(package) struct WrapReq {
     pub(package) h: u64,
     pub(package) elem: String,
     pub(package) body: String,
 }
 
-/// One substitution binding: param decl `(pm, pnode)` resolves to pool type `(am, at)`. `lim` is
-/// the stack size when the binding's GROUP was pushed: the payload references that env, so its
-/// resolution never consults this frame or its siblings (a param bound to a derived spelling of
-/// itself substitutes exactly once).
+/// Generic parameter binding on the mangler substitution stack.
+/// `lim` caps visible earlier frames when resolving `at` so payloads never see their own or later frames.
 pub(package) struct MSub {
     pub(package) pnode: NodeId,
     pub(package) at: TypeId,
@@ -698,10 +548,7 @@ pub(package) struct MSub {
     pub(package) am: ModuleId,
 }
 
-/// A copy of the substitution chain `v`.
 pub(package) fn subs_copy(v: &Vector<MSub>) Vector<MSub> {
-    // `reserve` (not an exact capacity) keeps the 8-slot growth minimum: the binds a snapshot
-    // usually gets next fit without a second allocation.
     let mut out = Vector::<MSub>::new();
     out.reserve(v.len());
     for i in 0..v.len() {
@@ -711,9 +558,9 @@ pub(package) fn subs_copy(v: &Vector<MSub>) Vector<MSub> {
 }
 
 extend Mangler {
-    /// A mangler over `pkg` (which must outlive it); prefixing is on iff the package holds more than
-    /// one program module besides the runtime.
+    /// Ownership: `pkg` must remain valid and immutable for the lifetime of the returned mangler.
     pub(package) fn new(pkg: *const loader::Package) Mangler {
+        // Safety: caller guarantees `pkg` is a valid immutable `Package` outliving `Mangler`.
         let p = unsafe &*pkg;
         let mut user_mods: usize = 0;
         for i in 0..p.modules.len() {
@@ -741,7 +588,7 @@ extend Mangler {
         );
     }
 
-    /// A mangler as `new` makes for `proto`'s package, the package's constants taken from `proto`.
+    /// Clone a lightweight worker mangler sharing `proto`'s immutable lookup tables (`prepare_shared`).
     pub(package) fn new_like(proto: &Mangler) Mangler {
         let mut m = Mangler::make(
             proto.pkg,
@@ -755,22 +602,17 @@ extend Mangler {
         return m;
     }
 
-    /// Exchange the identifier escape cache (`ident`) with `v`: a pooled one serves the shards in turn, its
-    /// verdicts depending on the package alone.
     pub(package) fn swap_escapes(self: &mut Self, v: &mut Vector<u64>) {
         let mine = replace(&mut self.esc_seen, Vector::<u64>::new());
         self.esc_seen = replace(v, mine);
     }
 
-    /// Exchange the type layout cache (`lay`) with `s`: a pooled one serves the shards in turn, its
-    /// layout results depending on the package alone.
     pub(package) fn swap_layout(self: &mut Self, s: &mut lay::Svc) {
         let mine = replace(&mut self.lay, lay::Svc::new(self.pkg));
         self.lay = replace(s, mine);
     }
 
-    /// Build the package tables (`own_idx`, the extend rows) whole, for the manglers `new_like` makes of
-    /// this one to read (`base`) instead of each building its own: every one depends on the package alone.
+    /// Pre-populate owner and extend indices so parallel worker manglers (`new_like`) can share them read-only.
     pub(package) fn prepare_shared(self: &mut Self) {
         for m in 0..self.p().modules.len() {
             if self.p().modules.at(m).has_ast {
@@ -789,6 +631,7 @@ extend Mangler {
         nd: lay::NicheDecls,
         lib_names: arc::Arc<Set<str<'static>>>,
     ) Mangler {
+        // Safety: caller guarantees `pkg` is a valid immutable `Package` outliving `Mangler`.
         let pk = unsafe &*pkg;
         return Mangler {
             pkg: pkg,
@@ -808,8 +651,6 @@ extend Mangler {
         };
     }
 
-    // The packed owner record of `fnode` (module `m`): extend node in the high half, interface
-    // node in the low half, zero halves = not a member.
     fn owner_of(self: &mut Self, m: ModuleId, fnode: NodeId) u64 {
         let t = if self.base != null {
             self.base
@@ -817,13 +658,13 @@ extend Mangler {
             self.own_build(m);
             self as *const Mangler
         };
+        // Safety: `self.base` (when non-null) points to a frozen `prepare_shared` prototype outliving `self`.
         return switch unsafe (*t).own_idx.get(&skey_mix(0, m as u64 << 32 | fnode as u64)) {
             Some(v) => *v,
             None => 0u64,
         };
     }
 
-    // `own_idx`'s entries of module `m`, once.
     fn own_build(self: &mut Self, m: ModuleId) {
         if self.own_built.len() == 0 {
             self.own_built.resize_default(self.p().modules.len());
@@ -853,23 +694,19 @@ extend Mangler {
     }
 
     const fn p<'a>(self: &Self) &'a loader::Package {
+        // Safety: `Mangler::new` requires `self.pkg` to outlive `self` as a valid immutable `Package`.
         return unsafe &*self.pkg;
     }
 
-    /// The generation of the bindings in place: it changes whenever they do (`subs`), so a result of
-    /// the bindings stays valid while it is the same.
     pub(package) const fn subs_gen(self: &Self) u64 {
         return self.subs_gen;
     }
 
-    /// Bind a generic param for per-instance spelling; pop with `pop_subs` (LIFO frames).
     pub(package) fn push_sub(self: &mut Self, pm: ModuleId, pnode: NodeId, am: ModuleId, at: TypeId) {
         let lim = self.subs.len() as u32;
         self.subs.push(MSub { pm: pm, pnode: pnode, am: am, at: at, lim: lim });
         self.subs_gen += 1;
     }
-    /// Bind generics `gens` (declared in module `pm`) to the args of `it` (spelled in module `am`), up to
-    /// the shorter of the two lists. Returns the binding count for pop_subs.
     pub(package) fn push_generics(self: &mut Self, pm: ModuleId, gens: NodeList, am: ModuleId, it: &TyInstance) usize {
         let a = self.p().module_ast_const(pm);
         let mut n: u32 = 0;
@@ -879,8 +716,6 @@ extend Mangler {
         }
         return n as usize;
     }
-    /// Bind a parameterized closure's enclosing generic parameters to its `FN_INST` arguments.
-    /// Returns the binding count for `pop_subs` (0 when `y` is not `FN_INST`).
     pub(package) fn push_closure_subs(self: &mut Self, am: ModuleId, y: &Ty) usize {
         if !y.fn_inst() {
             return 0;
@@ -899,19 +734,14 @@ extend Mangler {
         }
         return n as usize;
     }
-    /// Re-push a recorded binding, keeping its env boundary (demand chains rebuild from index 0).
     pub(package) fn push_msub(self: &mut Self, sb: MSub) {
         self.subs.push(sb);
         self.subs_gen += 1;
     }
-    /// Pop the `n` most recent bindings. Panics: fewer than `n` bindings are active.
     pub(package) fn pop_subs(self: &mut Self, n: usize) {
         self.subs.truncate(self.subs.len() - n);
         self.subs_gen += 1;
     }
-    /// One bit per binding of demand chain `chain` (first binding highest, above a leading 1): whether
-    /// its payload is zero-sized, resolved through the bindings below its env (`MSub.lim`). A payload
-    /// that names a caller's parameter (`T := V`) takes the bit of that parameter's binding.
     pub(package) fn chain_zst_bits(self: &mut Self, chain: &Vector<MSub>) u64 {
         let outer = replace(&mut self.subs, Vector::<MSub>::with_capacity(chain.len()));
         let mut zb: u64 = 1;
@@ -928,20 +758,14 @@ extend Mangler {
         self.subs_gen += 1;
         return zb;
     }
-    /// Drop every binding.
     pub(package) fn clear_subs(self: &mut Self) {
         self.subs.truncate(0);
         self.subs_gen += 1;
     }
 
-    /// Fold a canonical const-generic expression under the substitution stack: every referenced
-    /// parameter must bind to a TYPE_CONST. The value's two's complement bits land in `out_val`, its
-    /// integer type in `bt`. False when a parameter is unbound or non-const.
     pub(package) fn fold_cexpr(self: &Self, pm: ModuleId, t: TypeId, out_val: &mut i64, bt: &mut BuiltinType) bool {
         return self.fold_cexpr_d(pm, t, out_val, bt, 0, self.subs.len());
     }
-    /// Ground any const-valued payload (TYPE_CONST, expression, or bound param) below `lim`: its bits
-    /// and integer type, as `fold_cexpr`.
     pub(package) fn fold_cval_at(
         self: &Self,
         am: ModuleId,
@@ -966,8 +790,6 @@ extend Mangler {
         return false;
     }
 
-    // Ground a const-bound GENERIC param to its value (bits and integer type): frames innermost-first,
-    // each matched frame's payload folding strictly below that frame's env boundary.
     fn fold_generic_d(self: &Self, y: &Ty, out_val: &mut i64, bt: &mut BuiltinType, depth: u32, lim: usize) bool {
         if depth > 8 {
             return false;
@@ -1021,9 +843,6 @@ extend Mangler {
                 continue;
             }
             let pd = l.p[i as usize];
-            // Bindings try innermost-first with backtracking, but a frame's payload resolves only
-            // through frames BELOW it (its env when pushed); a width bound to a derived
-            // expression of itself must apply exactly once, grounding in the outer value.
             let mut bv: i64 = 0;
             let mut bb = BuiltinType::BT_COUNT;
             let mut got = false;
@@ -1053,9 +872,9 @@ extend Mangler {
                 }
             }
             if !got {
-                // A term naming a module CONST (not a generic param): the evaluator has its value.
                 let pa = self.p().module_ast_const(pd.module);
                 if pa.at_const(pd.node).kind == NodeKind::NODE_CONST && self.p().cir != null {
+                    // Safety: non-null `Package.cir` points to the live const interpreter during emission.
                     let cev = unsafe &mut *(self.p().cir as *mut iri::Interp);
                     let cv = cev.eval(pd.module, pa.at_const(pd.node).as_data.const_def.value);
                     if cv.kind == iri::IV_INT && lin_acc(&mut v, c, iri::iv_exact(&cv)) {
@@ -1077,15 +896,12 @@ extend Mangler {
         return true;
     }
 
-    /// Innermost-wins resolution of `(pm, t)` through the substitution stack: TYPE_GENERIC hops to
-    /// its binding's pool; anything else stays put. Returns false when an unbound param remains.
+    /// Resolve `(pm, t)` through the active substitution stack into concrete `(rm, rt)`, or return false.
     pub(package) fn resolve(self: &Self, pm: ModuleId, t: TypeId, rm: &mut ModuleId, rt: &mut TypeId) bool {
         let mut env: usize = 0;
         return self.resolve_from(pm, t, rm, rt, 0, self.subs.len(), &mut env);
     }
 
-    /// `resolve`, also giving the stack size `env` the result's own params resolve under: a
-    /// binding's payload references the env it was pushed in, never its own frame or later ones.
     pub(package) fn resolve_env(
         self: &Self,
         pm: ModuleId,
@@ -1097,9 +913,8 @@ extend Mangler {
         return self.resolve_from(pm, t, rm, rt, 0, self.subs.len(), env);
     }
 
-    /// Lift the frames from `env` up off the stack while the resolved payload `(rm, rt)` is read, so
-    /// a param bound to a derived spelling of itself (`T := W<T>`) substitutes once instead of
-    /// forever. A concrete payload names no param and moves nothing. Returns the mark `unhide` takes.
+    /// Temporarily hide substitution frames at `env..` while spelling a non-concrete resolved payload;
+    /// restore with `unhide(h0)`.
     pub(package) fn hide_from(self: &mut Self, env: usize, rm: ModuleId, rt: TypeId) usize {
         let h0 = self.hidden.len();
         if env < self.subs.len() && !self.p().module_ast_const(rm).type_concrete(rt) {
@@ -1112,7 +927,6 @@ extend Mangler {
         return h0;
     }
 
-    /// Restore the frames `hide_from` lifted at mark `h0`.
     pub(package) fn unhide(self: &mut Self, h0: usize) {
         for i in h0..self.hidden.len() {
             self.subs.push(*self.hidden.at(i));
@@ -1123,15 +937,11 @@ extend Mangler {
         self.hidden.truncate(h0);
     }
 
-    /// `(pm, t)` with every generic parameter substituted through the stack, as a concrete type
-    /// interned into pool `dm`. False when a parameter stays unbound, or for a type shape a value
-    /// never names (a field projection over parameters).
     pub(package) fn ground(self: &mut Self, pm: ModuleId, t: TypeId, dm: ModuleId, out: &mut TypeId) bool {
         return self.ground_l(pm, t, dm, self.subs.len(), out, 0);
     }
 
-    /// `ground` reading only the frames below `lim`. An associated type (`T::Output`) grounds to its
-    /// conformance's type (`Package::assoc_norm`).
+    /// Materialize `(pm, t)` under the first `lim` substitution frames into destination AST pool `dm`.
     pub(package) fn ground_l(
         self: &Self,
         pm: ModuleId,
@@ -1148,6 +958,7 @@ extend Mangler {
         let da = self.p().module_ast_ptr(dm);
         let y = *pa.type_at(t);
         if pa.type_concrete(t) {
+            // Safety: `da` is `dm`'s valid AST pool; `ground_l` runs only in serial interning contexts.
             let mut r0 = unsafe (*da).reintern(pa, t);
             if self.p().has_gen_syntax {
                 let gm0 = self.p().gen_ty_of(r0);
@@ -1159,8 +970,6 @@ extend Mangler {
             return true;
         }
         if y.has_pat() {
-            // A pattern type: its base, then its pattern's bounds (`usize is 0..N`), an exclusive bound
-            // made constant inclusive, as the checker's substitution leaves it.
             let mut by = y;
             by.qualifier = by.qualifier & ~TQ_PAT;
             by.as_data.pat.slot = TYPE_NONE;
@@ -1182,6 +991,7 @@ extend Mangler {
                     np.as_data.arr.len = g;
                 }
             }
+            // Safety: `da` is `dm`'s valid mutable AST pool during serial type grounding.
             let dar = unsafe &mut *da;
             if np.as_data.arr.len != TYPE_NONE {
                 let hy = *dar.type_at(np.as_data.arr.len);
@@ -1197,12 +1007,11 @@ extend Mangler {
         return self.ground_ty(pm, t, y, dm, lim, out, depth);
     }
 
-    // `ground_l` of type `y` of pool `pm`, the record at `t` (TYPE_NONE for a record no id names: a
-    // pattern type's base), not concrete unless `t` is TYPE_NONE.
     fn ground_ty(self: &Self, pm: ModuleId, t: TypeId, y: Ty, dm: ModuleId, lim: usize, out: &mut TypeId, depth: u32) bool {
         let pa = self.p().module_ast_const(pm);
         let da = self.p().module_ast_ptr(dm);
         if t == TYPE_NONE && (y.kind == TypeKind::TYPE_BUILTIN || y.kind == TypeKind::TYPE_ENUM) {
+            // Safety: `da` is `dm`'s valid mutable AST pool during serial type grounding.
             *out = unsafe (*da).intern_type(y);
             return true;
         }
@@ -1216,6 +1025,7 @@ extend Mangler {
             0,
             lim,
         ) {
+            // Safety: `da` is `dm`'s valid mutable AST pool during serial type grounding.
             *out = unsafe (*da).const_value(cv, bt);
             return true;
         }
@@ -1238,18 +1048,20 @@ extend Mangler {
                 if !self.ground_l(pm, y.as_data.arr.len, dm, lim, &mut lt, depth + 1) {
                     return false;
                 }
+                // Safety: `da` is `dm`'s valid mutable AST pool during serial type grounding.
                 *out = unsafe (*da).intern_array(y.kind, e, lt);
                 return true;
             }
             let mut nt = y;
             nt.as_data.elem = e;
+            // Safety: `da` is `dm`'s valid mutable AST pool during serial type grounding.
             *out = unsafe (*da).intern_type(nt);
             return true;
         }
         if y.kind == TypeKind::TYPE_INSTANCE || y.kind == TypeKind::TYPE_ASSOC || y.kind == TypeKind::TYPE_DYN || y.fn_sig() || y.fn_inst() {
             let mut it = *pa.instance(y.rec());
             if y.kind == TypeKind::TYPE_DYN && it.decl == NODE_NONE {
-                return false; // a `dyn fn` over parameters
+                return false;
             }
             for i in 0..it.n {
                 let mut g = TYPE_NONE;
@@ -1261,6 +1073,7 @@ extend Mangler {
             if y.kind == TypeKind::TYPE_ASSOC {
                 return self.p().assoc_norm(dm, &it, out, depth + 1);
             }
+            // Safety: `da` is `dm`'s valid mutable AST pool during serial type grounding.
             let dar = unsafe &mut *da;
             *out = if y.fn_sig() {
                 dar.intern_sig_rec(&it, y.qualifier)
@@ -1282,13 +1095,8 @@ extend Mangler {
         return false;
     }
 
-    /// Substitution-free-memoized classification behind `is_zst`/`erased`: one resolve + one
-    /// (cached) layout query per (module, type). Instance emission (subs active) bypasses the memo:
-    /// the same pool TypeId legitimately resolves differently per instantiation.
     pub(package) fn zclass(self: &mut Self, pm: ModuleId, t: TypeId) u64 {
         let memoable = self.subs.len() == 0;
-        // Mixed key: the map hashes u64 identically, and unmixed (module << 32 | type) keys
-        // collide across modules in the masked low bits (probe chains grow with module count).
         let key = skey_mix(0, pm as u64 << 32 | t as u64);
         if memoable {
             switch self.zmemo.get(&key) {
@@ -1322,7 +1130,6 @@ extend Mangler {
         return v;
     }
 
-    /// Layout of `(pm, t)` under the substitution stack; not-ok when a parameter stays unbound.
     pub(package) fn layout_sub(self: &mut Self, pm: ModuleId, t: TypeId) lay::Layout {
         let mut rm = pm;
         let mut rt = t;
@@ -1333,9 +1140,6 @@ extend Mangler {
         return self.layout_at(rm, rt, env);
     }
 
-    // Layout of resolved `(rm, rt)` under the bindings below `env`. Each binding becomes one
-    // layout frame whose lookup continues at the binding below it and whose payload reads under
-    // the frames below its `lim`, the env `resolve_from` reads it in.
     fn layout_at(self: &mut Self, rm: ModuleId, rt: TypeId, env: usize) lay::Layout {
         if env == 0 || self.p().module_ast_const(rm).type_concrete(rt) {
             return self.lay.layout(rm, rt);
@@ -1363,8 +1167,6 @@ extend Mangler {
         }
         let head: *const lay::LayoutEnv = self.zenv.at(env - 1);
         let r = self.lay.layout_of(rm, rt, head, 0);
-        // The layout frames bind parameters only: a type naming an associated type (`W<T::Output>`)
-        // lays out grounded.
         let mut g = TYPE_NONE;
         if !r.ok && self.ground(rm, rt, rm, &mut g) {
             return self.lay.layout(rm, g);
@@ -1372,14 +1174,8 @@ extend Mangler {
         return r;
     }
 
-    /// Final-layout zero-sized test under the active substitution env (storage elision is a pure
-    /// function of layout, never syntax). Scalar and pointer kinds can never be zero-sized, so
-    /// only aggregate-shaped types pay for resolution and a (cached) layout query. The answer is
-    /// an ABI decision every emission site must agree on: it is deterministic per concrete type,
-    /// and unresolvable/unlayoutable types uniformly answer material.
     pub(package) fn is_zst(self: &mut Self, pm: ModuleId, t: TypeId) bool {
         if t == TYPE_NONE || self.macro_on {
-            // Macro templates keep unresolved params: no per-instance layout exists.
             return false;
         }
         let k = self.p().module_ast_const(pm).type_at(t).kind;
@@ -1389,8 +1185,6 @@ extend Mangler {
         return (self.zclass(pm, t) & 2) != 0;
     }
 
-    /// Fold const-generic param `(pm, pnode)` through its bindings, innermost first, to its value's
-    /// bits and integer type; false when no binding grounds it.
     pub(package) fn fold_param(self: &Self, pm: ModuleId, pnode: NodeId, out: &mut i64, bt: &mut BuiltinType) bool {
         let mut k = self.subs.len();
         while k > 0 {
@@ -1403,11 +1197,6 @@ extend Mangler {
         return false;
     }
 
-    /// The element count of array type `y` (pool `pm`) under the active substitutions: its length,
-    /// or its symbolic length folded through the bound const arguments; -1 when that does not fold.
-    /// The inclusive bounds of range pattern `p` of pool `pm` under the substitution stack: `pat_range`
-    /// with each const parameter bound folded (`usize is 0..N`). False for a variant pattern or a bound
-    /// that does not fold.
     pub(package) fn pat_bounds(
         self: &Self,
         pm: ModuleId,
@@ -1442,9 +1231,6 @@ extend Mangler {
         return true;
     }
 
-    // A variant pattern type as an argument (`Option<Shape is Rect { .. }>`): `_v<index>` after its
-    // enum, since the pattern may give the instance a niche. A value's own C type (`type_name`'s top
-    // level) is its enum's.
     fn variant_segment(self: &Self, pm: ModuleId, y: &Ty, out: &mut String) {
         if y.has_pat() && !(self.own_top && self.seg_depth == 1) {
             let a = self.p().module_ast_const(pm);
@@ -1453,7 +1239,6 @@ extend Mangler {
         }
     }
 
-    // Range pattern `p` of pool `pm` as a symbol segment (`range_segment`); false when a bound does not fold.
     fn pat_segment(self: &Self, pm: ModuleId, p: TypeId, out: &mut String) bool {
         let (mut lo, mut hi, mut has_lo, mut has_hi) = (i128::zero(), i128::zero(), false, false);
         if !self.pat_bounds(pm, p, &mut lo, &mut hi, &mut has_lo, &mut has_hi) {
@@ -1463,8 +1248,6 @@ extend Mangler {
         return true;
     }
 
-    // The niche of payload type `t` of `a` (pool `pm`), kind `k` (`lay::niche_kind`), under the
-    // substitution stack: a range pattern type's bounds fold there (`pat_bounds`).
     fn niche_sub(self: &Self, pm: ModuleId, a: &Ast, k: u8, t: TypeId) lay::Niche {
         let y = *a.type_at(t);
         if k == lay::NK_NONE && y.has_pat() && (a.type_at(y.pat()).qualifier & PK_VARIANT) != 0 {
@@ -1480,8 +1263,6 @@ extend Mangler {
         return lay::range_niche(self.p(), y.builtin(), lo, hi, has_lo, has_hi);
     }
 
-    // The niche of variant pattern type `t` of pool `pm` (`lay::NK_TAG`, `NK_DISC`, `NK_NEST`), as the
-    // layout service decides it (`Svc::variant_niche_on`); NO_NICHE when no value is free.
     fn variant_niche(self: &Self, pm: ModuleId, t: TypeId) lay::Niche {
         let a = self.p().module_ast_const(pm);
         let y = *a.type_at(t);
@@ -1505,7 +1286,6 @@ extend Mangler {
         let (mut im, mut idn, mut is, mut inn) = (dm, dn, NODE_NONE, NODE_NONE);
         let inner = self.niche_ty(pm, t, &mut im, &mut idn, &mut is, &mut inn);
         if inner.kind != lay::NK_NONE {
-            // The pattern's variant is `some`: the word never holds `none`; else it always does.
             let flip: u64 = pick(da.list(da.ext(dn).aggregate.members)[v as usize] == is, 0u64, 1u64);
             return lay::Niche {
                 kind: lay::NK_NEST,
@@ -1527,7 +1307,6 @@ extend Mangler {
         if !y.arr_sym() {
             return y.as_data.arr.len;
         }
-        // A count's bits are its value; anything past u32, negative or above i64::MAX, is no length.
         let mut v: i64 = 0;
         let mut bt = BuiltinType::BT_COUNT;
         if !self.fold_cval_at(pm, y.as_data.arr.len, &mut v, &mut bt, self.subs.len()) || v < 0 || v > 0xFFFFFFFFi64 {
@@ -1536,11 +1315,6 @@ extend Mangler {
         return v;
     }
 
-    // Innermost-wins WITH BACKTRACKING: merged demand chains can bind one param both to a sibling
-    // generic (a cycle that never grounds) and, further out, to the real concrete type; when the
-    // innermost route dead-ends, the next-outer binding of the same param is tried. A matched
-    // frame's payload resolves only through frames BELOW it (its env when pushed), so a param
-    // bound to a derived spelling of itself substitutes exactly once.
     fn resolve_from(
         self: &Self,
         pm: ModuleId,
@@ -1553,7 +1327,6 @@ extend Mangler {
     ) bool {
         let y = *self.p().module_ast_const(pm).type_at(t);
         if y.kind == TypeKind::TYPE_ASSOC {
-            // `T::Output`: the conformance's type, grounded (`assoc_norm`).
             let mut g = TYPE_NONE;
             if !self.ground_l(pm, t, pm, lim, &mut g, 0) {
                 return false;
@@ -1599,10 +1372,6 @@ extend Mangler {
         return false;
     }
 
-    /// The prefix verdicts of every module, by module index: bit 0, the module mangles as its basename
-    /// alone (no other non-prelude module shares it); bit 1, the first segment of its prefix begins a
-    /// prelude symbol (`prelude_stem`: a module `str` beside the prelude's `str__len`), so `modpfx`
-    /// follows it with one more `_`. Sorting the basenames settles all of them at once.
     pub(package) fn short_table(self: &mut Self) *const u8 {
         if self.short_ok != null {
             return self.short_ok;
@@ -1618,8 +1387,6 @@ extend Mangler {
         self.short_own.resize_default(n);
         let mut g: usize = 0;
         while g < n {
-            // One group of equal basenames: a member is short when it has a path prefix and no
-            // other member is a non-prelude module.
             let mut e = g;
             let mut users: usize = 0;
             while e < n && kv[e].key == kv[g].key {
@@ -1640,7 +1407,6 @@ extend Mangler {
                     } else if c >= 0 {
                         seg = path.slice(0, c as usize);
                     }
-                    // A stem: `str_` takes the escape too, so it never spells the escaped `str`.
                     esc = escaped_stem(seg, |w: str| self.prelude_stem(w));
                 }
                 self.short_own.set(kv[k].idx as usize, short as u8 | esc as u8 << 1);
@@ -1690,17 +1456,12 @@ extend Mangler {
         return self.short_ok;
     }
 
-    /// Take the short-prefix table of `from` (which must outlive this mangler) instead of computing
-    /// it again.
     pub(package) fn share_short(self: &mut Self, from: &mut Mangler) {
         self.short_ok = from.short_table();
         self.pfx_bytes = from.pfx_bytes;
         self.pfx_at = from.pfx_at;
     }
 
-    /// Record the cross-TU edge for module `enc` (a module id, bit 15 set when the spelling
-    /// was a type name) exactly as spelling it would (replay path for memoized renders and the
-    /// per-TU cache).
     pub(package) fn mark_used(self: &mut Self, enc: ModuleId) {
         let m = enc & 0x7FFF;
         let ty = (enc & 0x8000) != 0;
@@ -1718,8 +1479,6 @@ extend Mangler {
         }
     }
 
-    /// The matrix row of spelling context `src`: modules, then the package-level row (65534),
-    /// then one row per owner module's instance shard.
     pub(package) const fn um_row(self: &Self, src: u64) usize {
         let n = self.p().modules.len();
         if src == 65534u64 {
@@ -1731,12 +1490,10 @@ extend Mangler {
         return src as usize;
     }
 
-    /// Words per matrix row.
     pub(package) const fn um_w(self: &Self) usize {
         return (self.p().modules.len() + 63) / 64;
     }
 
-    // The first word of row `r`, which takes zeroed words on first use.
     fn um_take(self: &mut Self, r: usize) usize {
         if self.um_slot.len() == 0 {
             self.um_slot.resize_default(2 * self.p().modules.len() + 1);
@@ -1750,7 +1507,6 @@ extend Mangler {
         return (self.um_slot[r] - 1) as usize;
     }
 
-    // The first word of row `r`; none when the row has no edge.
     const fn um_at(self: &Self, r: usize) Option<usize> {
         if self.um_slot.len() == 0 || self.um_slot[r] == 0 {
             return None;
@@ -1772,16 +1528,12 @@ extend Mangler {
         }
     }
 
-    /// Frontier merge: absorb shard `o`'s cross-TU row for TU `m` and its instance-aggregate
-    /// requests (first module-order claimant wins, matching the serial loop).
-    /// The used-mods row is an idempotent OR: absorbed once per shard, outside any demand range.
     pub(package) fn sh_merge_um(self: &mut Self, o: &mut Mangler, m: u64) {
         let r0 = self.um_row(m) as u32;
         self.tn_take(o, r0, r0 + 1);
         self.um_or_row(o, r0 as usize);
     }
 
-    // OR row `r` of shard `o` into this mangler's row `r`.
     fn um_or_row(self: &mut Self, o: &Mangler, r: usize) {
         if let Some(src) = o.um_at(r) {
             let dst = self.um_take(r);
@@ -1792,7 +1544,6 @@ extend Mangler {
         }
     }
 
-    // Append shard `o`'s type-need entries of the rows in `[lo, hi)` to this mangler's.
     fn tn_take(self: &mut Self, o: &Mangler, lo: u32, hi: u32) {
         for i in 0..o.tn_key.len() {
             let r = o.tn_row[i];
@@ -1803,7 +1554,6 @@ extend Mangler {
         }
     }
 
-    /// Frontier merge: absorb every package-level and instance-shard row of shard `o`.
     pub(package) fn sh_merge_inst(self: &mut Self, o: &Mangler) {
         let n0 = self.p().modules.len() as u32;
         self.tn_take(o, n0, 2 * n0 + 1);
@@ -1812,8 +1562,6 @@ extend Mangler {
         }
     }
 
-    /// Word `k` of context `src`'s row: bit `d` is set when the context spelled a type name (`ty`)
-    /// or another symbol owned by module `k * 64 + d`.
     pub(package) const fn um_word(self: &Self, src: u64, k: usize, ty: bool) u64 {
         return switch self.um_at(self.um_row(src)) {
             Some(i) => pick(ty, self.used_types[i + k], self.used_syms[i + k]),
@@ -1821,8 +1569,6 @@ extend Mangler {
         };
     }
 
-    /// Record in the current context's row that its C text uses the aggregate whose C name has
-    /// FNV `h`: complete (`def`) or through a pointer only (see `tn_key`).
     pub(package) fn need_name(self: &mut Self, h: u64, def: bool) {
         if !self.tn_on || self.no_edges {
             return;
@@ -1847,10 +1593,6 @@ extend Mangler {
         self.tn_row.push(row as u32);
     }
 
-    // True when the current context recently recorded the aggregate `(pm, t)` of the same kind
-    // (`def`) under spelling state `g`: 0 for a concrete type (its name, and so its key, is a
-    // function of the pool type alone), else the substitution generation. Records the query
-    // otherwise. The caller checked `tn_on` and `no_edges`.
     fn tn_recent(self: &mut Self, pm: ModuleId, t: TypeId, def: bool, g: u64) bool {
         if self.tn_pre.len() == 0 {
             self.tn_pre.resize_default(1024);
@@ -1871,15 +1613,11 @@ extend Mangler {
         return false;
     }
 
-    /// Record that the current context needs the complete definition of `(pm, t)`: the text
-    /// uses a value of it without spelling its type (a member access through a pointer, a
-    /// dereference, a call result used in place).
     pub(package) fn need_ty(self: &mut Self, pm: ModuleId, t: TypeId) {
         if !self.tn_on || self.no_edges || t == TYPE_NONE {
             return;
         }
         let y = *self.p().module_ast_const(pm).type_at(t);
-        // An instance's name is a function of the pool type and the substitutions.
         let fixed = y.concrete && (y.kind == TypeKind::TYPE_STRUCT || y.kind == TypeKind::TYPE_ENUM);
         if (fixed || y.kind == TypeKind::TYPE_INSTANCE) && self.tn_recent(
             pm,
@@ -1895,10 +1633,6 @@ extend Mangler {
         }
     }
 
-    /// The FNV of the C name whose definition a by-value use of `(pm, t)` needs under the active
-    /// substitutions (an aggregate, an instance, an array's element, a capturing closure's
-    /// environment), spelled with no side effect; 0 when it has none (a C header defines it,
-    /// or it is no aggregate).
     pub(package) fn def_key(self: &mut Self, pm: ModuleId, t: TypeId) u64 {
         let mut rm = pm;
         let mut rt = t;
@@ -1914,7 +1648,6 @@ extend Mangler {
             return k;
         }
         if y.kind == TypeKind::TYPE_SIMD {
-            // A vector's definition is its pack (`vec_pack`), named as its symbol segment.
             let h0 = self.hide_from(env, rm, rt);
             let mut nm = String::new();
             let ne = replace(&mut self.no_edges, true);
@@ -1956,7 +1689,6 @@ extend Mangler {
                 None => {},
             }
         }
-        // Spell the name with no side effect: no use edge, no aggregate request.
         let h0 = self.hide_from(env, rm, rt);
         let agg = self.agg_on;
         let ne = self.no_edges;
@@ -1987,7 +1719,6 @@ extend Mangler {
         return h;
     }
 
-    // `def_key` of the non-generic aggregate `decl` of module `m` (0 for an extern one).
     fn decl_key(self: &mut Self, m: ModuleId, decl: NodeId) u64 {
         if self.p().module_ast_const(m).ext_agg(decl).is_extern {
             return 0;
@@ -2010,9 +1741,6 @@ extend Mangler {
         };
     }
 
-    /// The module whose complete type definitions a by-value use of `t` needs: an aggregate's
-    /// declaring module, a generic instance's declaring module, an array's element owner, a
-    /// capturing closure's module (its env struct is the value); -1 for everything else.
     pub(package) fn owner_dep(self: &mut Self, pm: ModuleId, t: TypeId) i32 {
         let mut rm = pm;
         let mut rt = t;
@@ -2042,8 +1770,6 @@ extend Mangler {
         return -1;
     }
 
-    /// Merge a parallel shard's aggregate requests `[a0, a1)` and dyn requests `[d0, d1)` from `o`
-    /// into this mangler (the master), deduplicating through the shared gates.
     pub(package) fn sh_merge_range(self: &mut Self, o: &mut Mangler, a0: usize, a1: usize, d0: usize, d1: usize) {
         for i in a0..a1 {
             let k = o.sh_agg_k[i];
@@ -2066,9 +1792,6 @@ extend Mangler {
         }
     }
 
-    // A cross-TU symbol spelling of module `m`: record the (spelling TU -> owner module) edge so the
-    // writer can prune TUs no KEPT TU references (65534 = the shared instance TU) and give the TU the
-    // owner's type or prototype header.
     fn spell_edge(self: &mut Self, m: ModuleId) {
         let ty = self.type_depth != 0;
         let enc = pick(ty, m | 0x8000, m);
@@ -2077,15 +1800,13 @@ extend Mangler {
         }
     }
 
-    /// Append module `m`'s symbol prefix (empty for a single-module build) and record the cross-TU
-    /// use edge when a mark context is active: a type edge inside a C type spelling, none inside
-    /// a symbol segment, else a symbol edge.
     pub(package) fn modpfx(self: &mut Self, m: ModuleId, out: &mut String) {
         self.spell_edge(m);
         if !self.mangle && !self.p().is_rt(m) && !self.p().prelude_dep(m as usize) || self.p().modules.at(m as usize).prelude {
             return;
         }
         let _ = self.short_table();
+        // Safety: `short_table()` initializes `pfx_at` (len = modules + 1) and `pfx_bytes` for all `m`.
         let lo = (unsafe self.pfx_at[m as usize]) as usize;
         let hi = (unsafe self.pfx_at[m as usize + 1]) as usize;
         if lo < hi {
@@ -2093,10 +1814,6 @@ extend Mangler {
         }
     }
 
-    /// The identifier at `s` in module `m`'s source, suffixed with one `_` when it is a C keyword, a
-    /// standard-header macro name or, in a non-prelude module, a name the package index lists as
-    /// shadowing a prelude symbol (`PkgIndex.shadow`), or one of them followed by underscores
-    /// (`escaped_stem`).
     pub(package) fn ident(self: &mut Self, m: ModuleId, s: tok::Span, out: &mut String) {
         let src = self.p().modules.at(m as usize).source.as_str();
         let txt = src.slice(s.start as usize, s.end as usize);
@@ -2123,20 +1840,15 @@ extend Mangler {
         }
     }
 
-    // Whether the identifiers of module `m` take the shadow escape: a program module of a package whose
-    // index lists shadowing names. Never the runtime, whose C then does not depend on the program's names.
     const fn shadows(self: &Self, m: ModuleId) bool {
         return self.p().idx().shadow.len() != 0 && !self.p().modules.at(m as usize).prelude && !self.p().is_rt(m);
     }
 
-    // Whether `w` is a non-prelude top-level name that a prelude declaration also has (`PkgIndex.shadow`).
     fn shadowed(self: &Self, w: str) bool {
         let s = self.p().idx().syms.find(w);
         return s != loader::SYM_NONE && self.p().idx().shadow.contains(&s);
     }
 
-    // Whether `w` begins prelude C symbols `w__..`: a prelude type's, interface's or generic function's
-    // name (`PkgIndex.pl_stems`: `String__new`, `replace__u64`) or a builtin type's (`i32__cmp`).
     fn prelude_stem(self: &Self, w: str) bool {
         for i in 0..BuiltinType::BT_COUNT as i32 {
             if bt_name(i as BuiltinType) == w {
@@ -2147,8 +1859,6 @@ extend Mangler {
         return s != loader::SYM_NONE && self.p().idx().pl_stems.contains(&s);
     }
 
-    /// The C member field `fid` of module `m` names: the `@import` pin of a header type's field
-    /// (`Ast.has_member_pins`), else the field's name as `ident` spells it.
     pub(package) fn field_ident(self: &mut Self, m: ModuleId, fid: NodeId, out: &mut String) {
         let a = self.p().module_ast_const(m);
         if a.has_member_pins && self.sym_override(m, fid, out) {
@@ -2157,8 +1867,6 @@ extend Mangler {
         self.ident(m, a.at_const(a.at_const(fid).as_data.field.name).as_data.name.text, out);
     }
 
-    /// An extern name as C spells it: the declared symbol, suffixed only when it is a C keyword. A
-    /// standard-header macro of that name stays, since C code naming the symbol sees the same macro.
     pub(package) fn c_ident(self: &mut Self, m: ModuleId, s: tok::Span, out: &mut String) {
         let src = self.p().modules.at(m as usize).source.as_str();
         let txt = src.slice(s.start as usize, s.end as usize);
@@ -2168,7 +1876,6 @@ extend Mangler {
         }
     }
 
-    /// `<modpfx><Ident>` where the ident is `name_node`'s name span in its owner module.
     pub(package) fn qualified(self: &mut Self, owner: ModuleId, name_node: NodeId, out: &mut String) {
         let st = out.len();
         self.modpfx(owner, out);
@@ -2180,9 +1887,6 @@ extend Mangler {
         }
     }
 
-    // Suffix one `_` to the unprefixed file-scope symbol `out[st..]` when a header the emitted C
-    // includes declares that name: the symbol would redeclare it.
-    /// Whether a header the emitted C includes declares `name` at the build's POSIX level.
     pub(package) fn c_lib_declared(self: &Self, name: str) bool {
         return c_lib_family(name) || self.lib_names.get().contains(&name) && !word_in(C_EXT_NAMES, name);
     }
@@ -2196,8 +1900,6 @@ extend Mangler {
 
     fn closure_sym_base(self: &mut Self, m: ModuleId, id: NodeId, out: &mut String) {
         self.modpfx(m, out);
-        // By its owner's name key and offset (`graph::items::stable_name`): an item added or removed
-        // elsewhere in its module renames no closure.
         let at = out.len();
         out.push_str("closure_s");
         if !gitems::stable_name(self.p(), m, id, out) {
@@ -2212,8 +1914,6 @@ extend Mangler {
         }
     }
 
-    /// Hoisted closure symbol for closure type `y` (pool `pm`): appends `FN_INST`'s enclosing
-    /// generic arguments when parameterized, else the active `clos_sfx` when `y`'s node is local.
     pub(package) fn closure_sym_ty(self: &mut Self, pm: ModuleId, y: &Ty, out: &mut String) bool {
         let st = out.len();
         self.closure_sym_base(y.module, y.as_data.decl, out);
@@ -2239,9 +1939,6 @@ extend Mangler {
         return true;
     }
 
-    /// `<modpfx>closure_<node>` (`closure_b<index>` for a closure of the body arena): a hoisted
-    /// closure's C symbol (generic-instantiation suffixes come from `FN_INST` when parameterized,
-    /// else `clos_sfx` for local closures).
     pub(package) fn closure_sym(self: &mut Self, m: ModuleId, id: NodeId, out: &mut String) {
         if !Ast::in_body(id) {
             let ct = self.p().module_ast_const(m).type_of(id);
@@ -2264,9 +1961,6 @@ extend Mangler {
         }
     }
 
-    /// The symbol-alphabet spelling of pool type `(pm, t)`, as a symbol segment (see `seg_depth`;
-    /// `type_name` spells a C type name). False when `t` is outside the frozen subset (symbolic,
-    /// or a form not yet frozen); `out` may then hold a partial spelling the caller must discard.
     pub(package) fn type_m(self: &mut Self, pm: ModuleId, t: TypeId, out: &mut String) bool {
         self.seg_depth += 1;
         let r = self.type_m_i(pm, t, out);
@@ -2274,7 +1968,6 @@ extend Mangler {
         return r;
     }
 
-    /// `type_m` for a C type name the output spells: records type edges.
     pub(package) fn type_name(self: &mut Self, pm: ModuleId, t: TypeId, out: &mut String) bool {
         self.type_depth += 1;
         let top = self.own_top;
@@ -2290,7 +1983,6 @@ extend Mangler {
         let y = *a.type_at(t);
         if y.kind == TypeKind::TYPE_BUILTIN {
             out.push_str(bt_name(y.builtin()));
-            // A range pattern type as an argument may change the instance's layout (a niche).
             return !y.has_pat() || self.pat_segment(pm, y.pat(), out);
         }
         if y.kind == TypeKind::TYPE_STRUCT || y.kind == TypeKind::TYPE_ENUM {
@@ -2300,7 +1992,6 @@ extend Mangler {
             return true;
         }
         if y.kind == TypeKind::TYPE_POINTER || y.kind == TypeKind::TYPE_REFERENCE {
-            // `&T` and `&mut T` are distinct C types (`const T*` vs `T*`), so they mangle apart.
             let mut is_const = y.qualifier == TypeQualifier::TYPE_QUAL_CONST as u8;
             if y.kind == TypeKind::TYPE_REFERENCE {
                 is_const = y.qualifier != TypeQualifier::TYPE_QUAL_MUT as u8;
@@ -2319,7 +2010,6 @@ extend Mangler {
                 out.push_u64(n as u64);
                 out.push_str("_");
             } else if self.pat_params && y.arr_sym() {
-                // A conformance pattern's length spells its parameter (`iface_suffix`).
                 out.push_str("arr");
                 if !self.type_m(pm, y.as_data.arr.len, out) {
                     return false;
@@ -2339,8 +2029,6 @@ extend Mangler {
             return ok;
         }
         if y.is_vec() {
-            // `__sc_v<N>_<lane>` and `__sc_mask<N>`: the runtime's reserved prefix, which no user type
-            // spells.
             let n = self.arr_len(pm, &y);
             if n < 0 && !(self.pat_params && y.arr_sym()) {
                 return false;
@@ -2358,8 +2046,6 @@ extend Mangler {
             return self.type_m(pm, y.as_data.arr.elem, out);
         }
         if y.fn_sig() {
-            // `fn[m]<params>[r[<results>]]`, then each result and parameter: a signature's
-            // spelling, whatever wrote it.
             let nr = a.sig_len(&y, true);
             let np = a.sig_len(&y, false);
             out.push_str(if_s((y.qualifier & FN_MOVE) != 0, "fnm", "fn"));
@@ -2409,8 +2095,6 @@ extend Mangler {
             return true;
         }
         if y.kind == TypeKind::TYPE_FIELD_PROJECTION {
-            // Reaching the mangler unresolved is an upstream bug; the distinctive symbol makes the
-            // C error name the problem (mirrors the established emitter).
             out.push_str("__sc_unresolved_field_projection_");
             out.push_u64(y.as_data.proj.binder);
             return true;
@@ -2431,7 +2115,6 @@ extend Mangler {
             return true;
         }
         if self.pat_params && y.kind == TypeKind::TYPE_CONST_EXPR {
-            // `_E<k>`, then `_<c>_P<name>` per term, then `_D<div>`; each i128 as its two limbs.
             let l = *a.const_lin_at(y.as_data.inst);
             out.push_str("_E");
             push_i128_limbs(out, &l.k);
@@ -2451,8 +2134,6 @@ extend Mangler {
             return true;
         }
         if y.kind == TypeKind::TYPE_GENERIC || y.kind == TypeKind::TYPE_ASSOC {
-            // Const-bound params fold HERE: each frame's payload grounds strictly below its own
-            // env boundary (resolve-then-fold would re-apply the frame on its own payload).
             let mut cv: i64 = 0;
             let mut bt = BuiltinType::BT_COUNT;
             if y.kind == TypeKind::TYPE_GENERIC && self.fold_generic_d(&y, &mut cv, &mut bt, 0, self.subs.len()) {
@@ -2474,7 +2155,6 @@ extend Mangler {
                 self.generic_param_name(&y, out);
                 return true;
             }
-            // Unbound params never name symbols.
             return false;
         }
         if y.kind == TypeKind::TYPE_CONST_EXPR {
@@ -2487,7 +2167,6 @@ extend Mangler {
             return true;
         }
         if y.kind == TypeKind::TYPE_OPAQUE {
-            // Each opaque type by its name: two register types (`@value`) differ in every symbol.
             let da = self.p().module_ast_const(y.module);
             out.push_str("o");
             self.ident(
@@ -2501,15 +2180,11 @@ extend Mangler {
         return true;
     }
 
-    // The source name of the generic-param decl behind an unresolved TYPE_GENERIC.
     fn generic_param_name(self: &mut Self, y: &Ty, out: &mut String) {
         let da = self.p().module_ast_const(y.module);
         self.ident(y.module, da.at_const(da.ext_name(y.as_data.decl)).as_data.name.text, out);
     }
 
-    /// True when argument `i` of an instance of aggregate `(dm, dn)`, resolved to `(am, at)`, is the
-    /// struct its parameter defaults to: instance names elide such trailing arguments (`A = Global`:
-    /// `Vector<T, Global>` -> `Vector__T`). One value per position elides, so the names stay distinct.
     pub(package) const fn is_default_arg(self: &Self, dm: ModuleId, dn: NodeId, i: u32, am: ModuleId, at: TypeId) bool {
         let y = *self.p().module_ast_const(am).type_at(at);
         let da = self.p().module_ast_const(dm);
@@ -2525,14 +2200,11 @@ extend Mangler {
         return r.node == y.as_data.decl && r.module == y.module;
     }
 
-    /// True when `(pm, t)` is the prelude `Global` allocator type.
     pub(package) const fn is_global(self: &Self, pm: ModuleId, t: TypeId) bool {
         let y = *self.p().module_ast_const(pm).type_at(t);
         return y.kind == TypeKind::TYPE_STRUCT && y.module == self.ph_global.mid && y.as_data.decl == self.ph_global.node;
     }
 
-    /// The dyn family's shared stem: the qualified interface (or the structural `dynfn` signature
-    /// spelling), then each instance argument, deliberately NOT resolved.
     pub(package) fn dyn_stem(self: &mut Self, pm: ModuleId, dy: &Ty, out: &mut String) bool {
         self.seg_depth += 1;
         let r = self.dyn_stem_i(pm, dy, out);
@@ -2544,7 +2216,6 @@ extend Mangler {
         let a = self.p().module_ast_const(pm);
         let it = *a.instance(dy.as_data.inst);
         if it.decl == NODE_NONE {
-            // A `dyn fn`: its signature's spelling.
             out.push_str("dyn");
             return self.type_m(pm, it.args[0], out);
         }
@@ -2553,7 +2224,6 @@ extend Mangler {
         return self.args_m(pm, &it, it.n, out);
     }
 
-    /// Append `__<arg>` for the first `n` args of `it`; false when an arg has no spelling.
     pub(package) fn args_m(self: &mut Self, pm: ModuleId, it: &TyInstance, n: u8, out: &mut String) bool {
         for i in 0..n {
             out.push_str("__");
@@ -2563,12 +2233,7 @@ extend Mangler {
         }
         return true;
     }
-    // A non-capturing function value's C declarator: `<ret> (*<decl>)(<params>)`. Reads the
-    // declaring pool directly; pool-parametric spelling needs no reintern. A void return spells straight
-    // into `out`; any other return wraps the declarator, which is built in a pooled buffer.
     fn fn_ptr_ctype(self: &mut Self, pm: ModuleId, y: &Ty, decl: str, out: &mut String) bool {
-        // A function-pointer type reads its signature record in its own pool `pm`; a function or
-        // closure item its declaration (or recorded facts) in its declaring module.
         let sm = pick(y.fn_sig(), pm, y.module);
         let fa = self.p().module_ast_const(sm);
         let cf = fa.closure_fact_ref(y.as_data.decl);
@@ -2580,7 +2245,6 @@ extend Mangler {
             TYPE_NONE
         };
         if nr > 1 || nr == 1 && self.arr_result(sm, rty) {
-            // Multiple results or a fixed array return in a carrier (`ret_pack`).
             let mut tys = Vector::<TypeId>::with_capacity(nr as usize);
             for i in 0..nr {
                 tys.push(sig_ty(fa, y, cf, true, i));
@@ -2626,8 +2290,6 @@ extend Mangler {
         return ok;
     }
 
-    // `(*<decl>)(<params>)` of function value type `y` into `dst`. Zero-sized by-value params take no
-    // slot (must match every lowered sig).
     fn fn_ptr_decl(
         self: &mut Self,
         sm: ModuleId,
@@ -2660,8 +2322,6 @@ extend Mangler {
         return true;
     }
 
-    /// A `@export`/`@import` symbol pin: the attribute string verbatim. False when `owner`
-    /// carries neither.
     pub(package) fn sym_override(self: &mut Self, m: ModuleId, owner: NodeId, out: &mut String) bool {
         if self.pin_built.len() == 0 {
             self.pin_built.resize_default(self.p().modules.len());
@@ -2691,9 +2351,6 @@ extend Mangler {
         return true;
     }
 
-    // The number of `from`/`try_from` (or same-named) methods across all extends targeting
-    // (tmod, tdecl), scanning the target's module then `cur`: the two-module
-    // compromise for overload counting without a package-wide walk. `name` is a span in `nmod`.
     fn overload_count(self: &mut Self, cur: ModuleId, tmod: ModuleId, tdecl: NodeId, nmod: ModuleId, name: tok::Span) i32 {
         let ntxt = self.p().modules.at(nmod as usize).source.as_str().slice(name.start as usize, name.end as usize);
         let mut key = 0xcbf29ce484222325u64;
@@ -2722,8 +2379,6 @@ extend Mangler {
         return n;
     }
 
-    // Count (or stop at first when `first_only`) methods named `ntxt` in `NODE_EXTEND` items of
-    // module `m` targeting `(tmod, tdecl)`.
     fn scan_extend_methods(
         self: &Self,
         m: ModuleId,
@@ -2770,9 +2425,6 @@ extend Mangler {
         return n;
     }
 
-    // Collision-conditional conformance suffix: when several extends of one target define the same
-    // method name through different interface instantiations, the symbol carries the interface
-    // name and its type arguments. `from`/`try_from` keep the param-derived conv suffix instead.
     fn iface_suffix(self: &mut Self, fm: ModuleId, fnode: NodeId, out: &mut String) bool {
         let ext = (self.owner_of(fm, fnode) >> 32) as NodeId;
         let a = self.p().module_ast_const(fm);
@@ -2821,8 +2473,6 @@ extend Mangler {
         return true;
     }
 
-    /// Whether `(m, t)` is std's `Int<N>` (1) or `UInt<N>` (2) with concrete bit width `N` (> 0),
-    /// else `(0, 0)`.
     pub(package) fn wide_int_info(self: &Self, m: ModuleId, t: TypeId) (u8, u32) {
         if t == TYPE_NONE {
             return (0, 0);
@@ -2836,8 +2486,6 @@ extend Mangler {
         if it.n != 1 {
             return (0, 0);
         }
-        // The width as the instance binds it: in a generic body's instance, through the substitution, and an
-        // expression of a generic's parameters (`UInt<{F + 1}>`) folded as the instance's name folds it.
         let mut wm = m;
         let mut wt = it.args[0];
         if a.type_at(wt).kind != TypeKind::TYPE_CONST && !self.resolve(m, it.args[0], &mut wm, &mut wt) {
@@ -2864,17 +2512,11 @@ extend Mangler {
         return (0, 0);
     }
 
-    /// (`SC_C128_S`, `SC_C128_U` of `super_rt.h`: `param_ctype`, `ret_ctype`); 0 for another type `t` of
-    /// module `m`, an aggregate that holds one too.
     pub(package) fn c128_kind(self: &Self, m: ModuleId, t: TypeId) u8 {
         let (k, w) = self.wide_int_info(m, t);
         return ast::pick(w == 128, k, 0u8);
     }
 
-    /// The C symbol of function `fnode` (module `fm`) with resolved extend target `target`
-    /// (`target.node == NODE_NONE` = free function): pin | `[modpfx][Target__]name[suffix]`.
-    /// Record that the text being written spells function `(fm, fnode)` (`fn_pred`): journaled for the
-    /// per-TU cache, and queued once when the seed pass does not emit it.
     pub(package) fn fn_ref(self: &mut Self, fm: ModuleId, fnode: NodeId) {
         if self.fn_pred == null || self.no_edges || self.seg_depth != 0 {
             return;
@@ -2886,6 +2528,7 @@ extend Mangler {
             self.rec.push(ev);
         }
         let k = fm as u64 << 32 | fnode as u64;
+        // Safety: non-null `self.fn_pred` is a driver-owned read-only set valid during emission.
         if unsafe (*self.fn_pred).contains(&k) || self.fn_seen.contains(&k) {
             return;
         }
@@ -2893,7 +2536,6 @@ extend Mangler {
         self.fn_dem.push(DefId { module: fm, node: fnode });
     }
 
-    /// Queue function `d`, which a shard's text named outside `fn_pred` (`fn_ref`), unless it is queued.
     pub(package) fn fn_take(self: &mut Self, d: DefId) {
         let k = d.module as u64 << 32 | d.node as u64;
         if !self.fn_seen.contains(&k) {
@@ -2908,8 +2550,6 @@ extend Mangler {
             self.fn_ref(fm, fnode);
         }
         if self.sym_override(fm, fnode, out) {
-            // An `@export` function is still its module's: the spelling unit needs that module's
-            // prototype header, as for a prefixed symbol.
             if !self.p().module_ast_const(fm).ext(fnode).function.is_extern() {
                 self.spell_edge(fm);
             } else if !self.tracked_alloc(fm, out, st) {
@@ -2920,7 +2560,6 @@ extend Mangler {
         let a = self.p().module_ast_const(fm);
         let fname = a.at_const(a.ext_name(fnode)).as_data.name.text;
         if a.ext(fnode).function.is_extern() {
-            // An extern function IS its C symbol: never prefixed, never suffixed.
             self.c_ident(fm, fname, out);
             if !self.tracked_alloc(fm, out, st) {
                 x_alias(self.p(), DefId { module: fm, node: fnode }, out, st);
@@ -2929,7 +2568,6 @@ extend Mangler {
         }
         let src = self.p().modules.at(fm as usize).source.as_str();
         let ftxt = src.slice(fname.start as usize, fname.end as usize);
-        // Only the program entry is the C `main` the driver renames; any other `main` is ordinary.
         let is_main = target.node == NODE_NONE && ftxt == "main" && self.p().is_entry(fm, fnode);
         if !is_main {
             self.modpfx(fm, out);
@@ -2974,9 +2612,6 @@ extend Mangler {
         return true;
     }
 
-    // An extern C `malloc`, `calloc`, `realloc` or `free` (the symbol at `out[st..]`) outside the runtime
-    // spells the runtime's tracked entry `sc_lk_<name>` (std/rt/base.spc, declared by super_rt.h): every
-    // allocation the program makes through C reaches the leak tracker. True when it renamed the symbol.
     fn tracked_alloc(self: &Self, fm: ModuleId, out: &mut String, st: usize) bool {
         let nm = out.as_str().slice(st, out.len());
         if self.p().is_rt(fm) || nm != "malloc" && nm != "calloc" && nm != "realloc" && nm != "free" {
@@ -2989,10 +2624,6 @@ extend Mangler {
         return true;
     }
 
-    /// Spell into `out` the instance a non-generic extend of method `fnode` (module `fm`) writes as its
-    /// target (`extend P<u8>`), so two such extends of one declaration name distinct functions, as the
-    /// methods of generic extends spell their receiver's instance. False when the extend is generic or
-    /// its target `target` names no instance.
     fn spec_inst_name(self: &mut Self, fm: ModuleId, fnode: NodeId, target: DefId, out: &mut String) bool {
         let ext = (self.owner_of(fm, fnode) >> 32) as NodeId;
         if ext == NODE_NONE {
@@ -3011,8 +2642,6 @@ extend Mangler {
         return self.inst_name(fm, &it, out);
     }
 
-    /// The resolved extend target of method `fnode` in module `m`, or `node == NODE_NONE` when the
-    /// function is free-standing. Plan-time item scan.
     pub(package) fn method_target(self: &mut Self, m: ModuleId, fnode: NodeId) DefId {
         let ext = (self.owner_of(m, fnode) >> 32) as NodeId;
         if ext == NODE_NONE {
@@ -3021,8 +2650,6 @@ extend Mangler {
         return self.ext_target(m, ext);
     }
 
-    /// The declaration extend `ext` of module `m` targets: an alias target (`extend f128 as I`) names
-    /// the type it stands for, as every receiver and call does; `node == NODE_NONE` when unresolved.
     pub(package) fn ext_target(self: &Self, m: ModuleId, ext: NodeId) DefId {
         let a = self.p().module_ast_const(m);
         let tn = a.ext(ext).extend_def.target_type;
@@ -3047,32 +2674,23 @@ extend Mangler {
         return d;
     }
 
-    /// The extend owning `fnode` (NODE_NONE when free-standing).
     pub(package) fn extend_of(self: &mut Self, m: ModuleId, fnode: NodeId) NodeId {
         return (self.owner_of(m, fnode) >> 32) as NodeId;
     }
 
-    /// The interface declaring member `fnode` (its default body emits per conforming type), or
-    /// NODE_NONE when the function is not an interface member.
     pub(package) fn in_interface(self: &mut Self, m: ModuleId, fnode: NodeId) NodeId {
         return (self.owner_of(m, fnode) & 0xFFFFFFFF) as NodeId;
     }
 
-    /// Does the extend that owns `fnode` declare generic parameters (its methods emit per receiver
-    /// instance, outside the frozen non-generic symbol families)?
     pub(package) fn in_generic_extend(self: &Self, m: ModuleId, fnode: NodeId) bool {
         return self.p().module_ast_const(m).extend_arity(fnode) > 0;
     }
 
-    /// Whether the extend that owns `fnode` is keyed (`ext_keyed`): a call names all of the extend's
-    /// arguments, in order, ahead of the method's own.
     pub(package) fn in_keyed_extend(self: &mut Self, m: ModuleId, fnode: NodeId) bool {
         let ext = (self.owner_of(m, fnode) >> 32) as NodeId;
         return ext != NODE_NONE && ext_keyed(self.p().module_ast_const(m), ext);
     }
 
-    // Scan every extend in the package conforming to `iface`: when `tgt.node != NODE_NONE`, keyed
-    // conformances targeting `tgt`; otherwise generic blanket conformances (`ext_blanket`).
     fn scan_iface_confs(self: &Self, iface: DefId, tgt: DefId, out: &mut Vector<DefId>) {
         out.clear();
         let x = self.p().idx();
@@ -3101,9 +2719,6 @@ extend Mangler {
         }
     }
 
-    /// The keyed conformances (`ext_keyed`) of resolved receiver `(rm, rt)` to interface `iface` by
-    /// target, in module and item order, into `out`: the candidates the interface instance a call
-    /// goes through chooses among (`CEmit::bind_keyed`).
     pub(package) fn keyed_confs(self: &mut Self, rm: ModuleId, rt: TypeId, iface: DefId, out: &mut Vector<DefId>) {
         out.clear();
         let y = *self.p().module_ast_const(rm).type_at(rt);
@@ -3121,16 +2736,10 @@ extend Mangler {
         }
     }
 
-    /// The generic conformances (`ext_blanket`) to interface `iface` in the package, in module and
-    /// item order, into `out`.
     pub(package) fn blanket_confs(self: &mut Self, iface: DefId, out: &mut Vector<DefId>) {
         self.scan_iface_confs(iface, DefId { module: 0, node: NODE_NONE }, out);
     }
 
-    /// The stem of method `fnode`'s (module `m`) symbols in a keyed extend; each instance appends its
-    /// arguments. A generic extend spells `[modpfx]<Interface>__<method>`, with the extend's position
-    /// among the module's generic conformances to that interface past the first; another keyed
-    /// extend spells as its target's method (`fn_sym`).
     pub(package) fn keyed_sym(self: &mut Self, m: ModuleId, fnode: NodeId, out: &mut String) bool {
         let ext = (self.owner_of(m, fnode) >> 32) as NodeId;
         let a = self.p().module_ast_const(m);
@@ -3177,11 +2786,8 @@ extend Mangler {
         return true;
     }
 
-    /// The C symbol of const/static item `cnode` (module `m`): top-level items spell their qualified
-    /// name, associated consts `<m prefix><Target>__<NAME>`; module `m` defines both.
     pub(package) fn const_sym(self: &mut Self, m: ModuleId, cnode: NodeId, out: &mut String) bool {
         let a = self.p().module_ast_const(m);
-        // An extern block constant's `@import` names the C macro its check reads, not its symbol.
         let own = a.at_const(cnode).kind == NodeKind::NODE_CONST && a.at_const(cnode).as_const_def().c_macro;
         let ext = a.at_const(cnode).kind == NodeKind::NODE_CONST && a.at_const(cnode).as_const_def().is_extern;
         let st = out.len();
@@ -3192,7 +2798,6 @@ extend Mangler {
             return true;
         }
         if ext {
-            // An extern-block static binds the C symbol the header declares.
             self.c_ident(m, a.at_const(a.at_const(cnode).as_data.const_def.name).as_data.name.text, out);
             x_alias(self.p(), DefId { module: m, node: cnode }, out, st);
             return true;
@@ -3202,8 +2807,6 @@ extend Mangler {
             self.qualified(m, a.at_const(cnode).as_data.const_def.name, out);
             let cd = a.at_const(cnode).as_const_def();
             if cd.is_local || cd.c_macro {
-                // Another body may declare a constant of the same name; an extern block's constant
-                // has the header's name, which C defines.
                 out.push_str("__l");
                 if !gitems::stable_name(self.p(), m, cnode, out) {
                     out.push_u64(cnode);
@@ -3211,15 +2814,11 @@ extend Mangler {
             }
             return true;
         }
-        // The declaring module prefixes the symbol and owns its definition (the spelling records
-        // the edge to it).
         self.modpfx(m, out);
         let bb = self.p().builtin_of_decl(tgt.module, tgt.node);
         if bb >= 0 {
             out.push_str(bt_name(bb as BuiltinType));
         } else if !self.spec_inst_name(m, cnode, tgt, out) {
-            // A specialized extend (`extend P<u8>`) names its instance, as its methods do: disjoint
-            // extends may each define the constant.
             let dn = self.p().module_ast_const(tgt.module).at_const(tgt.node);
             let nm = if dn.kind == NodeKind::NODE_TYPE_ALIAS {
                 dn.as_data.type_alias.name
@@ -3233,8 +2832,6 @@ extend Mangler {
         return true;
     }
 
-    /// The C symbol of the method named `mname` extending resolved aggregate `(rm, rt)`, when one
-    /// exists: instance receivers spell `<InstName>__<m>`, concrete ones the frozen fn symbol.
     pub(package) fn method_by_name(self: &mut Self, rm: ModuleId, rt: TypeId, mname: str, out: &mut String) bool {
         let mut tg = DefId { module: 0, node: NODE_NONE };
         let md = self.find_method(rm, rt, mname, &mut tg);
@@ -3243,22 +2840,16 @@ extend Mangler {
             return false;
         }
         let mut it = TyInstance {};
-        // A generic extend's method emits per receiver instance; a concrete extend's has its own symbol.
         if self.in_generic_extend(md.module, md.node) && self.p().module_ast_const(rm).targs_of(rt, &mut it) {
             if !self.inst_name(rm, &it, out) {
                 return false;
             }
-            // The instance body's prototype lives in the method's module.
             self.mark_used(md.module);
             return self.inst_method(md, out);
         }
         return self.fn_sym(md.module, md.node, tg, out);
     }
 
-    /// `__<method>` of method `md` on an instance receiver, then, for a conformance method whose name
-    /// several methods of its target share, the conformance's interface with its arguments as
-    /// patterns (`iface_suffix` under `pat_params`): two conformances of one instance (`Vec as Mul`,
-    /// `Vec as Mul<T>`) spell two symbols, and a call and the instance body spell the same one.
     pub(package) fn inst_method(self: &mut Self, md: DefId, out: &mut String) bool {
         out.push_str("__");
         let a = self.p().module_ast_const(md.module);
@@ -3270,8 +2861,6 @@ extend Mangler {
         return ok;
     }
 
-    /// `method_by_name` restricted to the methods extend `ext` of module `em` itself defines: the
-    /// method a chosen conformance provides when several conformances define `mname`.
     pub(package) fn method_in_ext(
         self: &mut Self,
         rm: ModuleId,
@@ -3289,7 +2878,6 @@ extend Mangler {
         let md = DefId { module: em, node: mid };
         self.last_method_def = md;
         let mut it = TyInstance {};
-        // A generic extend's method emits per receiver instance; a concrete extend's has its own symbol.
         if ea.ext(ext).extend_def.generics.len != 0 && self.p().module_ast_const(rm).targs_of(rt, &mut it) {
             if !self.inst_name(rm, &it, out) {
                 return false;
@@ -3301,9 +2889,6 @@ extend Mangler {
         return self.fn_sym(md.module, md.node, tg, out);
     }
 
-    /// The method named `mname` extending resolved aggregate `(rm, rt)` (node NONE when none), and
-    /// in `tg` the declaration its extend targets. Spells nothing, so a query that only asks whether
-    /// the method exists records no use edge and no aggregate request.
     pub(package) fn find_method(self: &mut Self, rm: ModuleId, rt: TypeId, mname: str, tg: &mut DefId) DefId {
         if self.rec_on {
             self.mlog.push(fnv(mname));
@@ -3336,9 +2921,8 @@ extend Mangler {
             return none;
         }
         if dd == NODE_NONE {
-            // Builtin receivers: their extends usually live in the prelude, but any module
-            // may extend a builtin (std::parallel's AtomicOps conformances do).
             let bt = DefId { module: self.p().core_module, node: self.p().builtin_decl(y.builtin()) };
+            // Safety: `ext_tabs()` returns `self` or the frozen `prepare_shared` prototype outliving `self`.
             let et = unsafe &*self.ext_tabs();
             let mut r = Mangler::ext_first(et, bt);
             while r != EXT_END {
@@ -3354,11 +2938,9 @@ extend Mangler {
             self.miss_memo.insert(miss_key);
             return none;
         }
-        // Extends may live in ANY module (a downstream module extending a foreign type): the
-        // decl's own module first (the overwhelmingly common case), then the rest. An extend whose
-        // target this instance does not match is skipped, and then a miss is not memoized.
         let mut skipped = false;
         let d = DefId { module: dm, node: dd };
+        // Safety: `ext_tabs()` returns `self` or the frozen `prepare_shared` prototype outliving `self`.
         let et = unsafe &*self.ext_tabs();
         for pass in 0..2 {
             let mut r = Mangler::ext_first(et, d);
@@ -3387,7 +2969,6 @@ extend Mangler {
         return none;
     }
 
-    // The mangler whose extend rows this one reads (`base`, else itself, its rows built).
     fn ext_tabs(self: &mut Self) *const Mangler {
         if self.base != null {
             return self.base;
@@ -3396,8 +2977,6 @@ extend Mangler {
         return self;
     }
 
-    // The first `ext_rows` row of `t` (`ext_tabs`) whose extend targets `d` (EXT_END = none); `ext_next`
-    // chains the rest.
     fn ext_first(t: &Mangler, d: DefId) u32 {
         return switch t.ext_head.get(&skey_mix(0, d.module as u64 << 32 | d.node as u64)) {
             Some(v) => *v,
@@ -3405,7 +2984,6 @@ extend Mangler {
         };
     }
 
-    // The extend rows from the package's extend list, once.
     fn ext_build(self: &mut Self) {
         if !self.ext_built {
             self.ext_built = true;
@@ -3422,8 +3000,6 @@ extend Mangler {
                     }
                 }
             }
-            // Chain the rows per target back to front, so each chain lists its rows in module order,
-            // then item order.
             self.ext_next.resize_default(self.ext_rows.len());
             let mut x = self.ext_rows.len();
             while x > 0 {
@@ -3439,7 +3015,6 @@ extend Mangler {
         }
     }
 
-    // The function named `mname` in extend `ext` of module `em`, or NODE_NONE.
     fn ext_method(self: &Self, em: ModuleId, ext: NodeId, mname: str) NodeId {
         let da = self.p().module_ast_const(em);
         let src = self.p().modules.at(em as usize).source.as_str();
@@ -3458,15 +3033,12 @@ extend Mangler {
         return NODE_NONE;
     }
 
-    /// The extend conforming resolved aggregate `(rm, rt)` to interface `iface` that applies to it,
-    /// with its module in `em`; NODE_NONE when none does.
     pub(package) fn conform_ext(self: &mut Self, rm: ModuleId, rt: TypeId, iface: DefId, em: &mut ModuleId) NodeId {
         let y = *self.p().module_ast_const(rm).type_at(rt);
         let mut it = TyInstance { module: y.module, decl: NODE_NONE, n: 0 };
         if y.kind == TypeKind::TYPE_STRUCT || y.kind == TypeKind::TYPE_ENUM {
             it.decl = y.as_data.decl;
         } else if y.kind == TypeKind::TYPE_BUILTIN {
-            // A builtin's conformances target its core declaration.
             it.module = self.p().core_module;
             it.decl = self.p().builtin_decl(y.builtin());
         } else if !self.p().module_ast_const(rm).targs_of(rt, &mut it) {
@@ -3486,6 +3058,7 @@ extend Mangler {
             },
             None => {},
         }
+        // Safety: `ext_tabs()` returns `self` or the frozen `prepare_shared` prototype outliving `self`.
         let et = unsafe &*self.ext_tabs();
         let mut r = Mangler::ext_first(et, DefId { module: it.module, node: it.decl });
         let mut any_iface = false;
@@ -3509,8 +3082,6 @@ extend Mangler {
             if !identity && (it.n == 0 || !self.ext_applies_inst(xm, iid, rm, &it)) {
                 continue;
             }
-            // Of conformances that apply to the instance, the one whose bounds hold
-            // (`V<T: Int, N>` is not `V<bool, 2>`'s); only a bound-free one answers every instance.
             let mut bounded = false;
             for g in 0..ed.generics.len {
                 bounded = bounded || da.ext(da.list(ed.generics)[g as usize]).generic_param.bounds.len != 0;
@@ -3542,8 +3113,6 @@ extend Mangler {
         return NODE_NONE;
     }
 
-    /// Whether extend `ext` of module `em` applies to instance `it` (arguments in pool `rm`, resolved
-    /// through the substitution stack): every argument its target constrains matches (`xarg_of`).
     pub(package) fn ext_applies_inst(self: &mut Self, em: ModuleId, ext: NodeId, rm: ModuleId, it: &TyInstance) bool {
         let ea = self.p().module_ast_const(em);
         let pat = ea.type_of(ea.ext(ext).extend_def.target_type);
@@ -3586,8 +3155,6 @@ extend Mangler {
         return true;
     }
 
-    /// The `free` method the first extend of declaration `(dm, dd)` in its own module that has one
-    /// defines, or NODE_NONE; `ext` receives that extend.
     pub(package) fn free_method(self: &mut Self, dm: ModuleId, dd: NodeId, ext: &mut NodeId) NodeId {
         let key = skey_mix(0, dm as u64 << 32 | dd as u64);
         switch self.free_memo.get(&key) {
@@ -3604,16 +3171,10 @@ extend Mangler {
         return mid;
     }
 
-    /// The destructor call target for resolved aggregate type `(rm, rt)`: the user `free` method
-    /// when one extends the declaration and `user` is set, else the derived per-TU glue
-    /// `<name>__free__d`. The caller clears `user` for an instance the `free` extend's bounds do
-    /// not cover.
     pub(package) fn free_target(self: &mut Self, rm: ModuleId, rt: TypeId, user: bool, out: &mut String) bool {
         let a = self.p().module_ast_const(rm);
         let y = *a.type_at(rt);
         if y.kind == TypeKind::TYPE_FUNCTION {
-            // A closure dropped without ever being called: no user `free` can extend a closure, so
-            // its destructor is always the derived env glue (which frees the owning captures).
             let is_clos = switch self.p().module_ast_const(y.module).closure_fact_ref(y.as_data.decl) {
                 Some(cf) => cf.is_closure,
                 None => false,
@@ -3666,10 +3227,6 @@ extend Mangler {
         return true;
     }
 
-    /// The C constant naming variant `variant` of enum `decl` in module `m`: RAW source spans
-    /// (deliberately no keyword suffix, unlike the enum's own typedef name), suffixed with one `_`
-    /// when the joined name is a standard-header macro (`EXIT` + `SUCCESS`); extern enums use the
-    /// header's bare variant constant.
     pub(package) fn enum_tag(self: &mut Self, m: ModuleId, decl: NodeId, variant: NodeId, out: &mut String) {
         let a = self.p().module_ast_const(m);
         let src = self.p().modules.at(m as usize).source.as_str();
@@ -3681,7 +3238,6 @@ extend Mangler {
             return;
         }
         if self.tn_on && a.ext(decl).aggregate.generics.len == 0 {
-            // The constant is an enumerator of the enum's definition.
             let h = self.decl_key(m, decl);
             if h != 0 {
                 self.need_name(h, true);
@@ -3693,7 +3249,6 @@ extend Mangler {
         let en = src.slice(es.start as usize, es.end as usize);
         out.push_str(en);
         if self.shadows(m) && escaped_stem(en, |w: str| self.shadowed(w)) {
-            // The enum's typedef name took the shadow escape: its constants must not spell the prelude's.
             out.push_str("_");
         }
         out.push_str("_");
@@ -3704,8 +3259,6 @@ extend Mangler {
         self.lib_escape(out, start);
     }
 
-    /// The niche (`lay::niche_kind`, `lay::niche_of`) of payload enum `(m, decl)` under the substitution
-    /// stack, with its `some` and `none` variants; NO_NICHE when the enum keeps its tag.
     pub(package) fn niche(self: &Self, m: ModuleId, decl: NodeId, some: &mut NodeId, none: &mut NodeId) lay::Niche {
         let a = self.p().module_ast_const(m);
         if !a.niche_shape(decl, some, none) {
@@ -3730,8 +3283,6 @@ extend Mangler {
         return self.niche_sub(rm, ra, k, rt);
     }
 
-    /// `niche` for enum type `(rm, rt)`, with its declaration in `dm`/`dn`: an instance's arguments
-    /// bind its declaration's parameters, read in place (no substitution push).
     pub(package) fn niche_ty(
         self: &Self,
         rm: ModuleId,
@@ -3776,7 +3327,6 @@ extend Mangler {
             let bi = *pa.instance(pa.type_at(pt).as_data.inst);
             let mut vm: ModuleId = 0;
             let mut vt = TYPE_NONE;
-            // A box written in the declaration names its parameters; one from an argument is resolved.
             let ok = if pm == *dm {
                 self.inst_arg(*dm, *dn, &it, rm, bi.args[0], &mut vm, &mut vt)
             } else {
@@ -3789,8 +3339,6 @@ extend Mangler {
         return self.niche_sub(pm, pa, k, pt);
     }
 
-    // Member type `t` (pool `dm`) of declaration `(dm, dn)` in its instance `it` (types of `am`;
-    // `it.n` 0: no instance), resolved: a parameter of the declaration reads its argument.
     fn inst_arg(
         self: &Self,
         dm: ModuleId,
@@ -3820,8 +3368,6 @@ extend Mangler {
         return self.resolve(dm, t, rm, rt);
     }
 
-    /// Whether a value of `(m, t)` holds a `Secret` or reaches one through a reference, pointer, slice,
-    /// array, field or variant payload: a function that takes it may read a secret.
     pub(package) fn holds_secret(self: &mut Self, m: ModuleId, t: TypeId) bool {
         if self.secret.node == NODE_NONE {
             return false;
@@ -3830,8 +3376,6 @@ extend Mangler {
         return self.reaches_kind(m, t, &mut seen, 0, 1);
     }
 
-    /// Whether a parameter of function `node` of module `m` holds a `Secret` (`holds_secret`): a C function
-    /// that takes one may read the secret (`lir::ct`).
     pub(package) fn takes_secret(self: &mut Self, m: ModuleId, node: NodeId) bool {
         if self.secret.node == NODE_NONE {
             return false;
@@ -3847,10 +3391,6 @@ extend Mangler {
         return false;
     }
 
-    /// Whether a value of `(m, t)` is or holds a `dyn` value, or reaches one through a reference, pointer,
-    /// slice, array, field, variant payload, a function type's parameters and results or a closure's
-    /// captures (a generic parameter left counts as one): code built apart
-    /// that it crosses to through a C boundary may call through the value's table (`lir::ir::DYN_OUT`).
     pub(package) fn reaches_dyn(self: &mut Self, m: ModuleId, t: TypeId) bool {
         if self.subs.len() == 0 {
             let key = m as u64 << 32 | t as u64;
@@ -3874,7 +3414,6 @@ extend Mangler {
         return r;
     }
 
-    /// Whether a parameter or result of function `node` of module `m` reaches a `dyn` value (`reaches_dyn`).
     pub(package) fn sig_reaches_dyn(self: &mut Self, m: ModuleId, node: NodeId) bool {
         let a = self.p().module_ast_const(m);
         let mut ps = NodeList { start: 0, len: 0 };
@@ -3898,8 +3437,6 @@ extend Mangler {
         return false;
     }
 
-    // Shared recursive type reachability walk under the substitution stack:
-    // mode 0: dyn / generic (`dyn_in`), mode 1: `Secret` (`reaches_secret`), mode 2: `Box` (`holds_box`).
     fn reaches_kind(self: &mut Self, m: ModuleId, t: TypeId, seen: &mut Set<u64>, depth: u32, mode: u8) bool {
         let mut rm = m;
         let mut rt = t;
@@ -4028,17 +3565,11 @@ extend Mangler {
         return hit;
     }
 
-    /// Whether a value of `t` (pool `m`) holds a std `Box` in its own bytes under the substitution
-    /// stack: it is one, or a field, tuple member, array element or variant payload holds one by
-    /// value (the checker's `tc_holds_box` for a concrete type). Such a value has no all-zero form.
     pub(package) fn holds_box(self: &mut Self, m: ModuleId, t: TypeId, depth: u32) bool {
         let mut unused = Set::<u64>::new();
         return self.reaches_kind(m, t, &mut unused, depth, 2);
     }
 
-    /// The C member path from a value of niche enum `(m, decl)` to its niche word, after `sep` (`.` or
-    /// `->`): `payload.<some>.<member>`, then the box's pointer field for NK_BOX or the view's length for
-    /// NK_VIEW; a `bool`'s byte (NK_BOOL) is the union's `__sc_niche`, which holds 2 as well.
     pub(package) fn niche_path(self: &mut Self, m: ModuleId, some: NodeId, k: lay::Niche, sep: str, out: &mut String) {
         let kind = k.kind;
         let a = self.p().module_ast_const(m);
@@ -4062,14 +3593,12 @@ extend Mangler {
             return;
         }
         if kind == lay::NK_NEST {
-            // The payload enum's own niche word.
             let (mut im, mut idn, mut is, mut inn) = (k.pm, NODE_NONE, NODE_NONE, NODE_NONE);
             let inner = self.niche_ty(k.pm, k.pt, &mut im, &mut idn, &mut is, &mut inn);
             self.niche_path(im, is, inner, ".", out);
             return;
         }
         if kind == lay::NK_VIEW {
-            // `str`, `Slice` and `SliceMut` name their length `len`, their second field.
             let sa = self.p().module_ast_const(self.nd.strd.mid);
             let ms = sa.ext(self.nd.strd.node).aggregate.members;
             let mut n: u32 = 0;
@@ -4101,8 +3630,6 @@ extend Mangler {
         }
     }
 
-    /// `(<v><path> != <none value> ? <some> : <none>)`: the discriminant of value `v` of niche enum
-    /// `(m, decl)` (niche `k`; `arrow`: `v` points at the value).
     pub(package) fn niche_discr(
         self: &mut Self,
         m: ModuleId,
@@ -4126,7 +3653,6 @@ extend Mangler {
         out.push_str(")");
     }
 
-    // `<base><sep><decl>` where the separator is empty for an empty or `[`-leading declarator.
     fn join_decl(self: &mut Self, base: str, decl: str, out: &mut String) {
         out.push_str(base);
         if decl.len() != 0 && decl.byte_at(0) != b'[' {
@@ -4135,12 +3661,6 @@ extend Mangler {
         out.push_str(decl);
     }
 
-    /// The full C declarator `<type> <decl>` of pool type `(pm, t)`, including east-const on pointer-to-pointer and array/function spirals. False when
-    /// `t` needs an unfrozen family (dyn value types, non-capturing fn pointers).
-    /// The closure-env field of capture `k`, named `name`, of type `t`: a capture the body mutates or
-    /// borrows (`caps`) is a pointer to the captured binding, `const` when borrowed. Only owning
-    /// aggregates (and arrays of them) are borrowed: the `const` qualifies the pointee, which may be
-    /// a non-`mut` (C `const`) binding.
     pub(package) fn env_field(
         self: &mut Self,
         pm: ModuleId,
@@ -4160,6 +3680,8 @@ extend Mangler {
         return self.ctype(pm, t, &nm, out);
     }
 
+    /// Spell the C11 declarator of concrete type `(pm, t)` around `decl` into `out`.
+    /// Return false on unsupported forms; `out` may contain partial text that callers must discard.
     pub(package) fn ctype(self: &mut Self, pm: ModuleId, t: TypeId, decl: str, out: &mut String) bool {
         self.type_depth += 1;
         let r = self.ctype_i(pm, t, decl, out);
@@ -4167,12 +3689,6 @@ extend Mangler {
         return r;
     }
 
-    /// `ctype` of a parameter. A fixed-array value parameter is a pointer to the caller's array in C and
-    /// the callee never writes through it (every one copies on entry), so its elements are `const`: a
-    /// `const` array (a field read through `&T`) then passes without a cast. Every spelling of one
-    /// signature (definition, prototype, function value, vtable slot, thunk) must use this, as C
-    /// treats `T *` and `const T *` parameters as distinct function types. A call casts a nested
-    /// array argument to `T const (*)[M]` (ISO C before C23 under `-Wpedantic`).
     pub(package) fn param_ctype(self: &mut Self, pm: ModuleId, t: TypeId, decl: str, out: &mut String) bool {
         let mut rm = pm;
         let mut rt = t;
@@ -4188,7 +3704,6 @@ extend Mangler {
         return ok;
     }
 
-    /// `ctype` of a function's result: as `param_ctype`, every spelling of one signature uses it.
     pub(package) fn ret_ctype(self: &mut Self, pm: ModuleId, t: TypeId, decl: str, out: &mut String) bool {
         let mut rm = pm;
         let mut rt = t;
@@ -4196,7 +3711,6 @@ extend Mangler {
         return self.c128_decl(ast::pick(res, rm, pm), ast::pick(res, rt, t), decl, out) || self.ctype(pm, t, decl, out);
     }
 
-    // C's `__int128` around `decl` for a 128-bit integer `t` of module `m` (`c128_kind`); whether it is one.
     fn c128_decl(self: &Self, m: ModuleId, t: TypeId, decl: str, out: &mut String) bool {
         let k = self.c128_kind(m, t);
         if k == 0 {
@@ -4218,11 +3732,7 @@ extend Mangler {
             return true;
         }
         if y.kind == TypeKind::TYPE_STRUCT || y.kind == TypeKind::TYPE_ENUM {
-            // Base spellings go straight into `out`, then the declarator follows (join_decl with an
-            // empty base): no temporary per spelling on this path.
             if self.p().module_ast_const(y.module).ext_agg(y.as_data.decl).is_extern {
-                // A header struct, union or enum is its C tag (`struct stat`, `enum color`);
-                // `@import("pthread_attr_t")` pins a typedef name.
                 let st = out.len();
                 if !self.sym_override(y.module, y.as_data.decl, out) {
                     if y.kind == TypeKind::TYPE_ENUM {
@@ -4273,8 +3783,6 @@ extend Mangler {
             }
             let mut inner = String::new();
             if n != 0 {
-                // In the declarator, `const` reaches the innermost element, also a pointer or a
-                // function pointer (`T *const p[4]`); an unnamed declarator spells `T const [4]`.
                 if qual {
                     inner.push_str("const ");
                 }
@@ -4284,8 +3792,6 @@ extend Mangler {
                 inner.push_str("]");
                 return self.arr_elem_ctype(pm, y.as_data.elem, &inner, out);
             }
-            // A zero-length array is zero-sized: no value, member or parameter of it is declared.
-            // A macro template, which has no layout to elide by, spells it as a pointer.
             inner.push_str("*");
             inner.push_str(decl);
             self.ptr_depth += 1;
@@ -4294,7 +3800,6 @@ extend Mangler {
             return ok;
         }
         if y.kind == TypeKind::TYPE_MASK {
-            // Lane `i` is bit `i` of the smallest unsigned integer that holds the lanes.
             let n = self.arr_len(pm, &y);
             if n < 0 {
                 return false;
@@ -4342,8 +3847,6 @@ extend Mangler {
             return true;
         }
         if y.kind == TypeKind::TYPE_OPAQUE {
-            // An opaque handle is spelled as C spells it: the `@import` pin when present (headers
-            // that only declare the TAG need `struct x` written out), else the source name.
             let st = out.len();
             if !self.sym_override(y.module, y.as_data.decl, out) {
                 let dn = self.p().module_ast_const(y.module).at_const(y.as_data.decl);
@@ -4374,7 +3877,6 @@ extend Mangler {
                 self.join_decl("_env", decl, out);
                 return true;
             }
-            // A function pointer's result and parameters need no definition to declare it.
             self.ptr_depth += 1;
             let ok = self.fn_ptr_ctype(pm, &y, decl, out);
             self.ptr_depth -= 1;
@@ -4383,7 +3885,6 @@ extend Mangler {
         return self.ctype_rest(pm, t, &y, decl, out);
     }
 
-    // The element `(pm, t)` of an array declarator `decl`: C needs it complete even below a pointer.
     fn arr_elem_ctype(self: &mut Self, pm: ModuleId, t: TypeId, decl: str, out: &mut String) bool {
         let pd = replace(&mut self.ptr_depth, 0);
         let ok = self.ctype(pm, t, decl, out);
@@ -4391,14 +3892,11 @@ extend Mangler {
         return ok;
     }
 
-    // The pointer or reference `y` (of pool `pm`) around `decl`: the pointee spelling, east-const
-    // placement, pointer-to-array spirals.
     fn ctype_ptr(self: &mut Self, pm: ModuleId, y: &Ty, decl: str, out: &mut String) bool {
         let mut elm = pm;
         let mut elt = y.as_data.elem;
         if !self.resolve(pm, y.as_data.elem, &mut elm, &mut elt) {
             elm = pm;
-            // Unbound param: fall through to the void spelling.
             elt = y.as_data.elem;
         }
         let el = *self.p().module_ast_const(elm).type_at(elt);
@@ -4407,8 +3905,6 @@ extend Mangler {
             cp = y.qualifier != TypeQualifier::TYPE_QUAL_MUT as u8;
         }
         if el.kind == TypeKind::TYPE_ARRAY && self.is_zst(elm, elt) {
-            // A zero-sized array (zero length, or zero-sized elements) has no C type: a pointer to
-            // one spells as a bare data pointer (never dereferenced; arithmetic on it is folded).
             if cp {
                 out.push_str("const ");
             }
@@ -4428,9 +3924,6 @@ extend Mangler {
             return true;
         }
         if el.kind == TypeKind::TYPE_ARRAY && self.arr_len(elm, &el) > 0 {
-            // Pointer-to-fixed-array spirals: `(*decl)[N]`. The element takes no qualifier: C11
-            // converts no pointer to an array into one to an array of differently qualified
-            // elements, so `&a` could not initialize a `*const [T; N]`.
             let mut inner = String::new();
             inner.push_str("(*");
             inner.push_str(decl);
@@ -4442,15 +3935,12 @@ extend Mangler {
         let mut inner = String::new();
         let mut el_ptr = el.kind == TypeKind::TYPE_POINTER || el.kind == TypeKind::TYPE_REFERENCE;
         if el.kind == TypeKind::TYPE_FUNCTION {
-            // A function value spells as a function pointer unless it is a closure environment.
             el_ptr = (switch self.p().module_ast_const(el.module).closure_fact_ref(el.as_data.decl) {
                 Some(cf) => cf.ncaps == 0,
                 None => true,
             });
         }
         if cp && el_ptr {
-            // The element is itself a pointer: `const` must qualify the POINTER (east:
-            // `char *const *`), not its pointee (an illegal second-level qualifier).
             inner.push_str("const *");
         } else {
             inner.push_str("*");
@@ -4468,13 +3958,6 @@ extend Mangler {
         return ok;
     }
 
-    /// Whether a pointer to array `(pm, t)` spells as a pointer to its wrapper struct
-    /// (`wrap_name`): the array has a positive length at every level and its innermost element is
-    /// a struct, union, enum with payloads or generic instance the emitter defines. C needs the
-    /// element complete to declare an array of it, even below a pointer, and inside the definition
-    /// of a self or mutually recursive aggregate it is not; a pointer to an incomplete struct is
-    /// legal C. The wrapper has the array's size, alignment and layout, so pointer arithmetic
-    /// and the ABI are the array pointer's, and every access reads the array member `e`.
     pub(package) fn ptr_wraps(self: &mut Self, pm: ModuleId, t: TypeId) bool {
         let mut rm = pm;
         let mut rt = t;
@@ -4492,12 +3975,7 @@ extend Mangler {
         return r;
     }
 
-    // Spell the wrapper struct name of pointee array `(pm, t)` (`ptr_wraps`) into `out`:
-    // `<element>__a<N>` with one `_<M>` per inner dimension, and record the use (the typedef
-    // only) and, once per mangler, the definition request.
     fn wrap_name(self: &mut Self, pm: ModuleId, t: TypeId, out: &mut String) bool {
-        // The array spelled around a marker declarator gives the element name and the dimensions:
-        // `Node @[3][2]`. Neither spelling is text the output uses: no edge, no type need.
         let ne = replace(&mut self.no_edges, true);
         let mut arr = String::new();
         let ok = self.ctype(pm, t, "@", &mut arr);
@@ -4559,7 +4037,6 @@ extend Mangler {
             let el = arr.as_str().slice(0, at);
             self.wrap_reqs.push(WrapReq { h: h, elem: String::from_str(el.trim()), body: body });
         }
-        // Journaled once per module, gate hit or not: the first claimant may vanish.
         if ok2 && self.rec_on && self.rec_dup_once(h ^ 21) {
             for k in 0..self.wrap_reqs.len() {
                 if self.wrap_reqs[k].h == h {
@@ -4579,13 +4056,6 @@ extend Mangler {
         return ok2;
     }
 
-    /// The C type results `tys` (pool `pm`) return in when C cannot return them as they are: the
-    /// result pack `__sc_ret<n>` with `__<type>` per result for several results, `__sc_reta__<type>`
-    /// for one fixed array (C returns no array). One C struct per result list, so a function and
-    /// every function pointer with those results share it. Members `_<i>` hold the stored results (a
-    /// zero-sized one has none), `_a` the array; with none stored the spelling is `void`. The
-    /// definition is requested once per mangler (`pack_reqs`) and the spelling records the need of
-    /// the current context (by value at pointer depth 0). False when a result has no spelling.
     pub(package) fn ret_pack(self: &mut Self, pm: ModuleId, tys: &Vector<TypeId>, out: &mut String) bool {
         let arr = tys.len() == 1;
         let mut stored: u32 = 0;
@@ -4658,8 +4128,6 @@ extend Mangler {
         return true;
     }
 
-    /// The C struct of vector `t` (`y`, pool `pm`): `__sc_v<N>_<lane>`, defined once per mangler as a
-    /// pack (`pack_reqs`, `vec_def`).
     fn vec_pack(self: &mut Self, pm: ModuleId, t: TypeId, y: &Ty, out: &mut String) bool {
         let n = self.arr_len(pm, y);
         let st = out.len();
@@ -4674,15 +4142,6 @@ extend Mangler {
         return lo.ok && self.vec_def(pm, y.as_data.arr.elem, &nm, n as u64, lo.size, lo.align);
     }
 
-    /// The pack of vector struct `nm`, `n` lanes of `elem` (pool `pm`) in `size` bytes aligned to
-    /// `align`: `_Alignas(A) <lane> l[N]`. Under `vec_regs`, a vector of 2 to 16 bytes whose alignment
-    /// is its size holds `<lane> l __attribute__((vector_size(S)))` instead, so the C ABI passes it in
-    /// one vector register, not lane by lane (an aggregate of floats is a homogeneous aggregate, of
-    /// integers two words); its lanes have no address: code that takes one spells `((T *)&v)[i]`. A
-    /// wider one up to `vec_reg_bytes` holds a C vector too, of the type `__sc_g<N>_<lane>` that keeps
-    /// the alignment of 16 (a member cannot lower it), and the x86-64 C ABI passes it in one register;
-    /// another wider one of 16-byte chunks also names them, `c[k]` in a union with `l`: a split
-    /// operation reads and writes its chunks in place (`vec_chunked`).
     fn vec_def(self: &mut Self, pm: ModuleId, elem: TypeId, nm: str, n: u64, size: u64, align: u64) bool {
         let h = fnv(nm);
         if !self.pack_seen.contains(&h) {
@@ -4693,7 +4152,6 @@ extend Mangler {
             let mut lane = String::from_str("l");
             let mut gv = String::new();
             if size > 16 && reg {
-                // `__sc_v<N>_<lane>` -> `__sc_g<N>_<lane>`.
                 gv.format_into("__sc_g{}", nm.slice(6, nm.len()));
                 if !self.ctype(pm, elem, &gv, &mut el) {
                     return false;
@@ -4714,7 +4172,6 @@ extend Mangler {
                 }
             }
             if wide {
-                // `__sc_v<N>_<lane>` -> `__sc_v<N/k>_<lane>`, its 16-byte chunk.
                 let mut cn = format("__sc_v{}", n / k);
                 cn.push_str(nm.slice(6 + nm.slice(6, nm.len()).find("_") as usize, nm.len()));
                 if !self.vec_def(pm, elem, &cn, n / k, 16, 16) {
@@ -4722,8 +4179,6 @@ extend Mangler {
                 }
                 el = format("union {{\n    {};\n    {} c[{}];\n  }}", el.as_str(), cn.as_str(), k);
             }
-            // The lane check (`ir::CHECK_LANES`) names its index and lane count; every TU that
-            // indexes a vector needs the vector complete, so its definition carries the helper.
             let body = format(
                 "{}typedef struct {} {};\nstruct {} {{\n  {};\n}};\n_Static_assert(sizeof({}) == {} && _Alignof({}) == {}, \"super-c layout model mismatch: {}\");\n{}",
                 gv.as_str(),
@@ -4745,9 +4200,6 @@ extend Mangler {
         return true;
     }
 
-    /// The lane-check helpers (`LANE_CHECK_C`) as a definition of their own: a check emitted where no
-    /// vector type is spelled needs them too (a vector load or store whose lanes a target without vector
-    /// registers copies one by one, `__sc_bounds_vec`).
     pub(package) fn lane_check_use(self: &mut Self) {
         let nm = "__sc_lane_check";
         let h = fnv(nm);
@@ -4758,14 +4210,11 @@ extend Mangler {
         self.pack_use(h);
     }
 
-    /// Whether a vector of `size` bytes aligned to `align` names its 16-byte chunks (`c[k]`, `vec_def`).
     pub(package) const fn vec_chunked(self: &Self, size: u64, align: u64) bool {
         return self.vec_regs && size > self.vec_reg_bytes && size % 16 == 0 && align == 16;
     }
 
-    // Journal pack `h` (`pack_reqs`) and record the current context's need of its definition.
     fn pack_use(self: &mut Self, h: u64) {
-        // Journaled once per module, gate hit or not: the first claimant may vanish.
         if self.rec_on && self.rec_dup_once(h ^ 22) {
             for k in 0..self.pack_reqs.len() {
                 if self.pack_reqs[k].h == h {
@@ -4783,8 +4232,6 @@ extend Mangler {
         }
     }
 
-    /// Whether result `(pm, t)` is a fixed array of positive length: C returns it in its carrier
-    /// (`ret_pack`).
     pub(package) fn arr_result(self: &mut Self, pm: ModuleId, t: TypeId) bool {
         let mut rm = pm;
         let mut rt = t;
@@ -4795,9 +4242,6 @@ extend Mangler {
         return y.kind == TypeKind::TYPE_ARRAY && self.arr_len(rm, &y) > 0;
     }
 
-    /// `ret_pack` of the results of function value type `(pm, t)` (a function pointer, function
-    /// item or closure type, or a `dyn fn`, behind references), spelled by value. False when the
-    /// type is none of those or C returns its results as they are.
     pub(package) fn fn_ret_pack(self: &mut Self, pm: ModuleId, t: TypeId, out: &mut String) bool {
         let mut rm = pm;
         let mut rt = t;
@@ -4847,8 +4291,6 @@ extend Mangler {
         return false;
     }
 
-    /// Record result pack request `rq` unless one of its name is recorded (a shard merge, a
-    /// journal replay).
     pub(package) fn pack_take(self: &mut Self, rq: WrapReq) {
         if !self.pack_seen.contains(&rq.h) {
             self.pack_seen.insert(rq.h);
@@ -4856,8 +4298,6 @@ extend Mangler {
         }
     }
 
-    /// Record wrapper request `rq` unless one of its name is recorded (a shard merge, a journal
-    /// replay).
     pub(package) fn wrap_take(self: &mut Self, rq: WrapReq) {
         if !self.wrap_seen.contains(&rq.h) {
             self.wrap_seen.insert(rq.h);
@@ -4865,8 +4305,6 @@ extend Mangler {
         }
     }
 
-    // Whether array element `(pm, t)`, through nested arrays of positive length, is a struct,
-    // union, enum with payloads or generic instance the emitter defines.
     fn agg_elem(self: &mut Self, pm: ModuleId, t: TypeId) bool {
         let mut rm = pm;
         let mut rt = t;
@@ -4898,7 +4336,6 @@ extend Mangler {
         return y.kind == TypeKind::TYPE_STRUCT || da.enum_has_payload(y.as_data.decl);
     }
 
-    // The remaining kinds of `(pm, t)` (`y`): dyn fat values, generic parameters, `void`.
     fn ctype_rest(self: &mut Self, pm: ModuleId, t: TypeId, y: &Ty, decl: str, out: &mut String) bool {
         if y.kind == TypeKind::TYPE_DYN {
             let st = out.len();
@@ -4933,14 +4370,10 @@ extend Mangler {
                 return true;
             }
         }
-        // TYPE_NEVER, TYPE_ERROR, unbound TYPE_GENERIC and every remaining kind spell as `void`.
         self.join_decl("void", decl, out);
         return true;
     }
 
-    /// `<Qualified>[__<arg>...]` with trailing arguments equal to their parameter's default elided
-    /// (`is_default_arg`): `String<Global>` -> `String`, `Map<K, V, Global, DefaultHash>` -> `Map__K__V`. A symbol segment unless
-    /// inside a C type spelling (`inst_type_name`).
     pub(package) fn inst_name(self: &mut Self, pm: ModuleId, it: &TyInstance, out: &mut String) bool {
         self.seg_depth += 1;
         let r = self.inst_name_i(pm, it, out);
@@ -4948,7 +4381,6 @@ extend Mangler {
         return r;
     }
 
-    /// `inst_name` for a C type name the output spells: records type edges.
     pub(package) fn inst_type_name(self: &mut Self, pm: ModuleId, it: &TyInstance, out: &mut String) bool {
         self.type_depth += 1;
         let r = self.inst_name(pm, it, out);
@@ -4971,6 +4403,7 @@ extend Mangler {
                     ga[k as usize] = g;
                 }
                 if all_ok {
+                    // Safety: `module_ast_ptr(pm)` is valid for serial generative-type resolution.
                     let par = unsafe &mut *self.p().module_ast_ptr(pm);
                     let raw = par.intern_instance(it.module, it.decl, ga[0..it.n as usize]);
                     let gm = self.p().gen_ty_of(raw);
@@ -5002,7 +4435,6 @@ extend Mangler {
         if !self.args_m(pm, it, ne, out) {
             return false;
         }
-        // A vector's or mask's anchor names its methods only: its storage is not the struct.
         if self.agg_on && self.p().tt.deref().get_ref().vec_of(it.module, it.decl, it.args[0..it.n as usize]).kind == TypeKind::TYPE_ERROR {
             let h9 = fnv(out.as_str().slice(base9, out.len()));
             let new9 = switch self.agg_seen.get(&h9) {
@@ -5034,7 +4466,6 @@ extend Mangler {
         return true;
     }
 
-    /// One journaled dup attempt per (gate key, current module): true the first time only.
     pub(package) fn rec_dup_once(self: &mut Self, k: u64) bool {
         let mixed = k.wrapping_mul(1099511628211u64) ^ self.mark_ctx as u64;
         if self.rec_dups.contains(&mixed) {
@@ -5044,8 +4475,6 @@ extend Mangler {
         return true;
     }
 
-    /// Journal replay of one recorded instance-spelling attempt: the same agg_seen gate the live
-    /// spelling ran, so first-claimant order across cached and re-emitted modules stays exact.
     pub(package) fn tuc_replay_agg(self: &mut Self, ev: &RecEv) {
         let hit = switch self.agg_seen.get(&ev.h) {
             Some(_v) => true,
@@ -5064,8 +4493,6 @@ extend Mangler {
     }
 }
 
-// The parameter (`ret` false) or return (`ret` true) list length of function value type `y`: a closure's
-// from its recorded facts `cf` (its syntax may be released), anything else's from its declaration.
 const fn sig_len(fa: &Ast, y: &Ty, cf: Option<&ClosureFact>, ret: bool) u32 {
     if y.fn_sig() {
         return fa.sig_len(y, ret);
@@ -5079,7 +4506,6 @@ const fn sig_len(fa: &Ast, y: &Ty, cf: Option<&ClosureFact>, ret: bool) u32 {
     return sig_list(fa, y, ret).len;
 }
 
-// The declared parameter or return list of function or function type `y`.
 const fn sig_list(fa: &Ast, y: &Ty, ret: bool) NodeList {
     let mut ps = NodeList { start: 0, len: 0 };
     let mut rs = NodeList { start: 0, len: 0 };
@@ -5087,7 +4513,6 @@ const fn sig_list(fa: &Ast, y: &Ty, ret: bool) NodeList {
     return pick(ret, rs, ps);
 }
 
-// Type `i` of that list. An unannotated parameter takes the type recorded on the parameter itself.
 fn sig_ty(fa: &Ast, y: &Ty, cf: Option<&ClosureFact>, ret: bool, i: u32) TypeId {
     if y.fn_sig() {
         return fa.sig_at(y, ret, i);
@@ -5111,7 +4536,6 @@ fn sig_ty(fa: &Ast, y: &Ty, cf: Option<&ClosureFact>, ret: bool, i: u32) TypeId 
     return fa.type_of(id);
 }
 
-/// The C value of niche `k`'s word that is `none` (`lay::Niche.none`): a view's length `(size_t)-1`.
 pub(package) fn niche_none(k: lay::Niche, out: &mut String) {
     if k.kind == lay::NK_VIEW {
         out.push_str("(size_t)-1");
@@ -5126,16 +4550,12 @@ pub(package) fn niche_none(k: lay::Niche, out: &mut String) {
     }
 }
 
-/// The key of interface `iface`'s conformances in a section's method log (`Mangler.mlog`), by the
-/// interface's name: `driver::tuc::method_surface` gives each the conformances to every interface of
-/// that name.
 pub(package) fn conf_key(p: &loader::Package, iface: DefId) u64 {
     let a = p.module_ast_const(iface.module);
     let n = a.at_const(a.ext_name(iface.node)).as_data.name.text;
     return fnv(p.modules.at(iface.module as usize).source.as_str().slice(n.start as usize, n.end as usize)) ^ CONF_SALT;
 }
 
-// Tells the conformance keys (`conf_key`) apart from the method names' hashes.
 const CONF_SALT: u64 = 0x636F6E666F726D73;
 
 pub(package) const fn if_s(c: bool, a: str<'static>, b: str<'static>) str<'static> {
@@ -5145,8 +4565,6 @@ pub(package) const fn if_s(c: bool, a: str<'static>, b: str<'static>) str<'stati
     return b;
 }
 
-// Range pattern bounds `lo..=hi` as a symbol segment after its base: `_r`, then each bound as
-// `push_cval` spells it or `x` when open (`u32_r1_x` is `u32 is 1..`).
 fn range_segment(lo: i128, hi: i128, has_lo: bool, has_hi: bool, out: &mut String) {
     out.push_str("_r");
     for k in 0..2 {
@@ -5169,9 +4587,6 @@ fn range_segment(lo: i128, hi: i128, has_lo: bool, has_hi: bool, out: &mut Strin
     }
 }
 
-// A const-generic argument as a symbol segment: its decimal digits, with `n` for a minus sign (a C
-// identifier has no `-`; a position is const for every instance of its generic, so no type segment
-// shares it).
 fn push_cval(out: &mut String, v: i64, bt: BuiltinType) {
     if v < 0 && !bt_is_unsigned(bt) {
         out.push_str("n");
@@ -5181,9 +4596,6 @@ fn push_cval(out: &mut String, v: i64, bt: BuiltinType) {
     }
 }
 
-// The vector lane check (`ir::CHECK_LANES`): the index and the lane count in the trap; the range check
-// of a vector load or store (`ir::CHECK_VEC`): the lane count, the start and the length; and a lane
-// operation's trap. Every vector type's definition carries it, so a program without vectors has none.
 const LANE_CHECK_C: str<'static> = M"(#ifndef SC_LANE_CHECK
 #define SC_LANE_CHECK
 static _Noreturn __attribute__((unused, cold, noinline)) void __sc_lane_oob(size_t __i, size_t __n) {
@@ -5256,9 +4668,6 @@ static __attribute__((unused)) inline double __sc_qnan_double(double __x) {
 #endif
 )";
 
-/// Whether the planner may call a backend entry: the table has one the build's features hold, and
-/// SC_SIMD_SCALAR (a test switch) is not 1.
-/// The widest vector in one register under build features `fs` (`Mangler.vec_reg_bytes`).
 const fn vec_reg_bytes(fs: cf::CpuFeatureSet) u64 {
     return if cf::has(fs, cf::F_AVX512F) {
         64
@@ -5281,7 +4690,6 @@ pub(package) fn simd_enabled(pk: &loader::Package) bool {
     return false;
 }
 
-/// The declaration of `std::crypto::secret::Secret`, NODE_NONE when package `p` does not load its module.
 fn secret_decl(p: &loader::Package) loader::LookupHit {
     let m = p.find("std::crypto::secret");
     if m < 0 {

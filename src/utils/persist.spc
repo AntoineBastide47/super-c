@@ -1,27 +1,21 @@
-// Binary save and load of compiler state, for the checked prelude image (`driver::prelude_image`).
-// A type conforms with `extend T as Persist {}`: its fields save in declaration order through their
-// own conformances (the `fields` binder). A type of plain data (no pointer, no owning field) declares
-// `plain()` true and saves its bytes as they are (`save_bytes`), which is also what a vector of it does
-// in one copy.
-// Raw pointers have no conformance: a type holding one writes its own `save` and `load`, or keeps the
-// pointer in a wrapper that does. The image is only ever read by the compiler binary that wrote it.
+// Binary serialization for checked compiler state (prelude image in `driver::prelude_image`).
+// `extend T as Persist {}` serializes fields in declaration order; `PlainPersist` types copy raw
+// bytes (including bulk copies for `Vector<T>`). Raw pointers require manual `Persist` impls.
+// Images are valid only for the exact compiler binary that wrote them.
 import stdio;
 import string as cstring;
 import std::mem::cell;
 
-// A file writer's `buf` goes to its file each time it holds this many bytes.
 const WRITE_CHUNK: usize = 1 << 16;
 
-/// The image being written. A sizing writer writes nothing and counts the bytes a save gives
-/// (`len`), so the save can then write into one allocation of that size. A file writer (`to_file`)
-/// passes them on to its file in chunks of WRITE_CHUNK bytes.
+/// Binary output stream operating in memory, sizing-only (`sizing`), or buffered file (`to_file`) mode.
 pub(package) struct Writer {
     pub(package) buf: String,
     sizing: bool,
     size: usize,
-    file: *mut stdio::FILE, // null: none
-    sent: usize, // the bytes gone to `file`
-    failed: bool, // whether a write to `file` fell short
+    file: *mut stdio::FILE, // null unless streaming to a file
+    sent: usize,
+    failed: bool,
 }
 
 extend Writer {
@@ -29,15 +23,15 @@ extend Writer {
         return Writer { buf: String::new(), sizing: false, size: 0, file: null, sent: 0, failed: false };
     }
 
-    /// A writer that only counts.
     pub(package) fn sizing() Writer {
         return Writer { buf: String::new(), sizing: true, size: 0, file: null, sent: 0, failed: false };
     }
 
-    /// A writer into the open file `f`, which `finish` closes.
+    /// Construct a file-streaming writer that takes ownership of `f` and closes it in `finish`.
     pub(package) fn to_file(f: *mut stdio::FILE) Writer {
         return Writer {
-            buf: String::with_capacity(WRITE_CHUNK + 16), // past the chunk: at most a `u64` or a padding
+            // Reserve 16 extra bytes past `WRITE_CHUNK` for a trailing `u64` or alignment pad.
+            buf: String::with_capacity(WRITE_CHUNK + 16),
             sizing: false,
             size: 0,
             file: f,
@@ -46,12 +40,11 @@ extend Writer {
         };
     }
 
-    /// The bytes written so far in `buf` as a byte slice.
     pub(package) const fn as_bytes(self: &Writer) []u8 {
+        // Safety: returned slice borrows `self.buf` for the lifetime of `&self`.
         return unsafe Slice::<u8> { ptr: self.buf.as_str().ptr(), len: self.buf.len() };
     }
 
-    /// The bytes written (counted, for a sizing writer).
     pub(package) const fn len(self: &Writer) usize {
         if self.sizing {
             return self.size;
@@ -59,25 +52,24 @@ extend Writer {
         return self.sent + self.buf.len();
     }
 
-    /// Append the `n` bytes at `p`.
     pub(package) fn bytes(self: &mut Writer, p: *const u8, n: usize) {
         if self.sizing {
             self.size += n;
             return;
         }
-        // A file writer's `buf` keeps its size: what would not fit goes to the file, a large block straight.
         if self.file != null && self.buf.len() + n > WRITE_CHUNK {
             self.send();
             if n >= WRITE_CHUNK {
+                // Safety: `self.file` is open until `finish`, and `p` is valid for `n` bytes.
                 self.failed = self.failed || unsafe stdio::fwrite(p, 1, n, self.file) != n;
                 self.sent += n;
                 return;
             }
         }
+        // Safety: caller guarantees `p` is valid for `n` readable bytes.
         self.buf.push_str(unsafe str::from_raw(p, n));
     }
 
-    /// Append `v`, little-endian.
     pub(package) fn u64(self: &mut Writer, v: u64) {
         if self.sizing {
             self.size += 8;
@@ -89,7 +81,6 @@ extend Writer {
         self.spill();
     }
 
-    /// Pad to a multiple of 16 bytes, so the bytes that follow can be read in place.
     pub(package) fn align(self: &mut Writer) {
         if self.sizing {
             self.size = (self.size + 15) / 16 * 16;
@@ -101,7 +92,7 @@ extend Writer {
         self.spill();
     }
 
-    /// A file writer's last bytes to its file, which it closes; whether every byte went there.
+    /// Flush buffered bytes, close `self.file`, and return whether all writes and close succeeded.
     pub(package) fn finish(self: &mut Writer) bool {
         self.send();
         let closed = unsafe stdio::fclose(self.file) == 0;
@@ -109,14 +100,12 @@ extend Writer {
         return closed && !self.failed;
     }
 
-    // A file writer's `buf` to its file once it holds WRITE_CHUNK bytes.
     fn spill(self: &mut Writer) {
         if self.file != null && self.buf.len() >= WRITE_CHUNK {
             self.send();
         }
     }
 
-    // `buf` to the file.
     fn send(self: &mut Writer) {
         let n = self.buf.len();
         self.failed = self.failed || unsafe stdio::fwrite(self.buf.as_str().ptr(), 1, n, self.file) != n;
@@ -125,8 +114,8 @@ extend Writer {
     }
 }
 
-/// The image being read: `buf[0..len]`, from `at` on. `ok` turns false at the first read past the
-/// end; every read after it yields zero bytes, and the caller discards the result.
+/// Binary input cursor over a 16-byte-aligned buffer.
+/// `ok` latches false on the first read past `len`; subsequent reads yield zeros or null.
 pub(package) struct Reader {
     buf: *const u8,
     len: usize,
@@ -135,28 +124,26 @@ pub(package) struct Reader {
 }
 
 extend Reader {
-    /// A reader over the `len` bytes at `buf`, which must be 16-byte aligned.
     pub(package) const fn new(buf: *const u8, len: usize) Reader {
         return Reader { buf: buf, len: len, at: 0, ok: true };
     }
 
-    /// The bytes not read yet.
     pub(package) const fn left(self: &Reader) usize {
         return self.len - self.at;
     }
 
-    /// The `n` bytes at the read position, in place, and step past them; null past the end.
+    /// Return a pointer to the next `n` bytes and advance, or null and latch `ok = false` past end.
     pub(package) const fn view(self: &mut Reader, n: usize) *const u8 {
         if !self.ok || n > self.len - self.at {
             self.ok = false;
             return null;
         }
+        // Safety: bounds check above ensures `self.at + n <= self.len`.
         let p = unsafe (self.buf + self.at);
         self.at += n;
         return p;
     }
 
-    /// Copy the next `n` bytes to `p`; zeros past the end.
     pub(package) const fn bytes(self: &mut Reader, p: *mut u8, n: usize) {
         let src = self.view(n);
         if src == null {
@@ -166,7 +153,6 @@ extend Reader {
         unsafe cstring::memcpy(p, src, n);
     }
 
-    /// The next 8 bytes as a little-endian `u64`; 0 past the end.
     pub(package) const fn u64(self: &mut Reader) u64 {
         let p = self.view(8);
         let mut v: u64 = 0;
@@ -178,18 +164,16 @@ extend Reader {
         return v;
     }
 
-    /// Skip the writer's padding to a multiple of 16 bytes.
     pub(package) const fn align(self: &mut Reader) {
         let pad = (16 - self.at % 16) % 16;
         let _ = self.view(pad);
     }
 }
 
-/// Binary save and load (see the module comment). `load` fills a value that starts as all-zero
-/// bytes (`zeroed`), which releasing leaves as a no-op for every owning std type. The defaults save and
-/// load field by field; a plain type overrides all three with `save_bytes` and `load_bytes`.
+/// Binary serialization interface.
+/// `load` fills a value initialized via `zeroed` (whose drop is a no-op for owning `std` types).
+/// Default methods serialize fields in declaration order; `PlainPersist` overrides with raw copies.
 pub(package) interface Persist {
-    /// Whether the type is plain data: no pointer and no owning field, so its bytes are its value.
     fn plain() bool {
         return false;
     }
@@ -203,49 +187,42 @@ pub(package) interface Persist {
     }
 }
 
-/// Save the bytes of plain value `v`.
 pub(package) fn save_bytes<T>(v: &T, w: &mut Writer) {
     w.bytes((v as *const T) as *const u8, sizeof(T));
 }
 
-/// Load the bytes of plain value `v`.
 pub(package) const fn load_bytes<T>(v: &mut T, r: &mut Reader) {
     r.bytes((v as *mut T) as *mut u8, sizeof(T));
 }
 
-/// Save every field of `v` in declaration order.
 pub(package) fn save_fields<T>(v: &T, w: &mut Writer) {
     inline for f in fields(v) {
         save_one(&f.value, w);
     }
 }
 
-/// Load every field of `v` in declaration order.
 pub(package) fn load_fields<T>(v: &mut T, r: &mut Reader) {
     inline for f in fields(v) {
         load_one(&mut f.value, r);
     }
 }
 
-/// Save `v`.
 pub(package) fn save_one<V: Persist>(v: &V, w: &mut Writer) {
     v.save(w);
 }
 
-/// Load into `v`.
 pub(package) fn load_one<V: Persist>(v: &mut V, r: &mut Reader) {
     v.load(r);
 }
 
-/// A loaded value of `V`.
 pub(package) fn load_new<V: Persist>(r: &mut Reader) V {
+    // Safety: `Persist::load` overwrites every field before `v` is observed or dropped.
     let mut v = unsafe zeroed::<V>();
     v.load(r);
     return v;
 }
 
-/// Marker interface for plain-data types (no pointer and no owning field) whose raw bytes are
-/// their serialized value. Conforming to `PlainPersist` gives `Persist` via raw byte copy.
+/// Marker for POD types (no pointers or owning fields) whose raw bytes are their wire encoding.
 pub(package) interface PlainPersist {}
 
 extend<T: PlainPersist> T as Persist {
@@ -301,7 +278,7 @@ extend<T: Persist> Vector<T> as Persist {
         }
         if T::plain() {
             r.align();
-            // A count past the image is corrupt: no allocation is sized by it.
+            // Reject counts exceeding remaining image bytes before allocating.
             if sizeof(T) != 0 && n > r.left() / sizeof(T) {
                 r.ok = false;
                 return;
@@ -312,6 +289,7 @@ extend<T: Persist> Vector<T> as Persist {
             }
             *self = Vector::<T>::with_capacity(n);
             for i in 0..n {
+                // Safety: `r.align()` and the 16-byte-aligned reader base align `p`; `view` checked bounds.
                 self.push(unsafe *(p + i));
             }
             return;

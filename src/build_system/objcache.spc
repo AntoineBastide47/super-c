@@ -1,6 +1,6 @@
-// The build cache shared by the build engine and script builds: its base and shared directories
-// (`.prelude` for prelude images, `.prove` for proof records, `.obj` for shared native objects), the 128-bit key mix, and the executable
-// search of PATH. Its retention lives in build_system::build (`sweep`).
+// Shared compiler cache layout (`.prelude`, `.prove`, `.obj`), content hashing, and PATH lookup.
+// Resolves `SC_CACHE_DIR`, `~/.super-c/cache`, or a writable temp fallback; `SC_NO_CACHE` disables
+// all subdirs (returning empty) and `SC_NO_EMIT_CACHE` disables `.obj`.
 import stdlib;
 import driver_shim as shim;
 import std::platform::fs;
@@ -10,7 +10,6 @@ import ast::ast as *;
 import driver::util as *;
 import target::table as tgt;
 
-/// A temp file an interrupted install left behind is removed after this many seconds.
 pub(package) const TMP_IDLE: i64 = 3600;
 
 @platform(!windows)
@@ -31,8 +30,6 @@ fn dir_writable(p: &mut String) bool {
     return is_dir(p.as_str());
 }
 
-/// The build cache base: $SC_CACHE_DIR, else <home>/.super-c/cache (falling back to $TMPDIR/super-c-cache
-/// when the home directory is not writable, e.g. inside a sandbox); empty when no home resolves.
 pub(package) fn cache_base() String {
     let dir = stdlib::get_env("SC_CACHE_DIR").unwrap_or(String::new());
     if dir.len() != 0 {
@@ -68,7 +65,6 @@ pub(package) fn cache_base() String {
     return out;
 }
 
-// `<base>/<name>`, or empty when caching is disabled (SC_NO_CACHE set, or no resolvable home).
 fn cache_subdir(name: str) String {
     let off = stdlib::getenv("SC_NO_CACHE");
     if off != null && unsafe *off != 0 as char {
@@ -81,30 +77,20 @@ fn cache_subdir(name: str) String {
     return loader::join2(&base, name);
 }
 
-/// The prelude images' directory name below the cache base.
 pub(package) const PRELUDE_DIR: str<'static> = ".prelude";
 
-/// The proof records' directory name below the cache base.
 pub(package) const PROVE_DIR: str<'static> = ".prove";
 
-/// The shared native objects' directory name below the cache base.
 pub(package) const OBJ_DIR: str<'static> = ".obj";
 
-/// The directory of the checked prelude images below the cache base, which every project and script
-/// shares (the key holds the std directory, build settings, and compiler): empty when caching is
-/// disabled.
 pub(package) fn prelude_dir() String {
     return cache_subdir(PRELUDE_DIR);
 }
 
-/// The directory of the proof records below the cache base, which every project's builds share (the
-/// proof key holds each module's sources and the compiler): empty when caching is disabled.
 pub(package) fn prove_dir() String {
     return cache_subdir(PROVE_DIR);
 }
 
-/// The directory of shared content-addressed native objects below the cache base: empty when
-/// caching or emit caching is disabled (`SC_NO_CACHE` or `SC_NO_EMIT_CACHE`).
 pub(package) fn obj_dir() String {
     let off = stdlib::getenv("SC_NO_EMIT_CACHE");
     if off != null && unsafe *off != 0 as char {
@@ -113,8 +99,6 @@ pub(package) fn obj_dir() String {
     return cache_subdir(OBJ_DIR);
 }
 
-/// Mix `n` bytes at `p` into the two key lanes. Two independent lanes: a cached result served for the
-/// WRONG key would be silently wrong output, so the key is 128 bits, not 64.
 pub(package) const fn ch_mix_bytes(h1: &mut u64, h2: &mut u64, p: *const u8, n: usize) {
     let mut a = *h1;
     let mut b = *h2;
@@ -143,7 +127,6 @@ pub(package) const fn ch_mix_bytes(h1: &mut u64, h2: &mut u64, p: *const u8, n: 
     *h2 = b;
 }
 
-/// Append `v` as 16 lowercase hex digits.
 pub(package) fn hex64(v: u64, out: &mut String) {
     let d = "0123456789abcdef";
     let mut i = 16;
@@ -153,9 +136,7 @@ pub(package) fn hex64(v: u64, out: &mut String) {
     }
 }
 
-/// The executable the first word of `cmd` names: as given when it has a directory part, else the
-/// first PATH entry holding it (`.exe` too on a Windows host). Returns its mtime; 0 when unresolved
-/// (`out` then holds the bare word).
+/// Resolve `cmd`'s executable via `PATH` into `out` and return its mtime, or 0 if missing.
 pub(package) fn which_path(cmd: str, out: &mut String) i64 {
     let mut e: usize = 0;
     while e < cmd.len() && cmd[e] != b' ' {
@@ -213,8 +194,6 @@ pub(package) fn which_path(cmd: str, out: &mut String) i64 {
     return file_mtime(&cand);
 }
 
-/// The developer directory `xcode-select` chose (the target of `/var/db/xcode_select_link`); empty when
-/// none is set.
 pub(package) fn xcode_select_dir() String {
     return fs::readlink("/var/db/xcode_select_link").unwrap_or(String::new());
 }

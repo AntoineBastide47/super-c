@@ -1,15 +1,13 @@
-// The x86-64 assembler and disassembler for one instruction in AT&T syntax, both from the instruction
-// table (`x64tab`). The assembler tries each row of the mnemonic in table order and takes the first
-// whose operands match and encode; an operand that names a symbol leaves its field 0 and records a
-// fixup the caller resolves. The disassembler prints the row `x64tab::decode` finds.
+// Single-instruction x86-64 assembler and disassembler in AT&T syntax, backed by `target::x64tab`.
+// `assemble` parses prefixes, mnemonic, and AT&T operands (reversed to Intel order), selecting the
+// first `x64tab::ROWS` entry that matches and encodes; unresolved symbols leave zeroed fields with
+// a `Fix` record whose addend is relative to the relocation field.
 import target::x64 as x;
 import target::x64tab as t;
 import target::table as tgt;
 import ast::ast as ast;
 
-/// A symbol an instruction names: the relocation kind (`x::R_*`), the name as written, the field's
-/// offset from the instruction's start, and the addend as `x64gen` gives its relocations (relative to
-/// the field: the bytes to the instruction's end subtracted).
+/// Relocation fixup produced by `assemble`: `at` is the field offset from instruction start and `addend` is relative to the field (trailing instruction bytes subtracted).
 pub(package) struct Fix {
     pub(package) kind: u8,
     pub(package) name: String,
@@ -19,8 +17,7 @@ pub(package) struct Fix {
 
 pub(package) const FX_NONE: u8 = 0;
 
-/// No resolved branch target: `assemble`'s `tgt` when the caller knows none.
-pub(package) const NOTGT: i64 = 0x7FFFFFFFFFFFFFFF;
+pub(package) const NOTGT: i64 = 0x7FFFFFFFFFFFFFFF; /// sentinel for `assemble`'s `tgt` when the branch target is symbolic
 
 extend Fix {
     pub(package) fn new() Fix {
@@ -123,7 +120,6 @@ const CC_NAMES: [str<'static>; 16] = [
     "g",
 ];
 
-// Other spellings of the conditions.
 struct Alias {
     pub(package) name: str<'static>,
     pub(package) cc: u8,
@@ -146,13 +142,11 @@ const CC_ALIASES: [Alias; 14] = [
     Alias { name: "nle", cc: 15 },
 ];
 
-/// The name of condition `c`.
 pub(package) const fn cond_name(c: u8) str<'static> {
     let n: []str<'static> = CC_NAMES;
     return n[c as usize];
 }
 
-// The condition `w` names, -1 for none.
 const fn cond_of(w: str) i32 {
     let n: []str<'static> = CC_NAMES;
     for i in 0..n.len() {
@@ -169,8 +163,6 @@ const fn cond_of(w: str) i32 {
     return -1;
 }
 
-// ---- Lexing ----
-
 const fn is_ident(c: u8, first: bool) bool {
     return tgt::asm_is_ident(c, first, false);
 }
@@ -183,18 +175,14 @@ const fn unsigned(s: str, i: &mut usize, out: &mut i64) bool {
     return tgt::asm_int(s, i, out, false, false, false, true, false);
 }
 
-// ---- Operands ----
-
-// Operand forms.
 struct P {}
 
 extend P {
     pub(package) const REG: u8 = 1;
-    pub(package) const MEM: u8 = 2; // memory, or a bare expression (a branch target)
+    pub(package) const MEM: u8 = 2;
     pub(package) const IMM: u8 = 3;
 }
 
-// Register classes.
 struct C {}
 
 extend C {
@@ -206,18 +194,17 @@ extend C {
     pub(package) const T: u8 = 6;
 }
 
-// A parsed operand.
 struct Opd {
     pub(package) p: u8,
     pub(package) cls: u8,
-    pub(package) size: u8, // a general register's size in bytes
+    pub(package) size: u8,
     pub(package) r: u8,
-    pub(package) star: bool, // `*`: an indirect branch target
-    pub(package) bare: bool, // memory without a parenthesized base: an absolute address or a branch target
-    pub(package) dot: bool, // a bare `.`-relative expression
-    pub(package) sym: bool, // the displacement or target names a symbol (the instruction's `Fix`)
+    pub(package) star: bool,
+    pub(package) bare: bool,
+    pub(package) dot: bool,
+    pub(package) sym: bool,
     pub(package) seg: u8,
-    pub(package) vsib: u8, // the class of a vector index (`C::X` .. `C::Z`), 0 for none
+    pub(package) vsib: u8,
     pub(package) m: x::Mem,
     pub(package) v: i64,
 }
@@ -243,7 +230,6 @@ extend Opd {
     }
 }
 
-// The register named `w` (lowercase, without `%`): its class, size and number; false for none.
 const fn reg_name(w: str, o: &mut Opd) bool {
     let mut size: u8 = 8;
     while size != 0 {
@@ -297,7 +283,6 @@ const fn reg_name(w: str, o: &mut Opd) bool {
     return true;
 }
 
-// The segment prefix byte of register name `w`, 0 for none.
 const fn seg_of(w: str) u8 {
     return switch w {
         "es" => 0x26u8,
@@ -310,7 +295,6 @@ const fn seg_of(w: str) u8 {
     };
 }
 
-// `%name` at `*i` (after spaces): the name, lowercase.
 fn percent_name(s: str, i: &mut usize, out: &mut String) bool {
     let mut j = *i;
     tgt::asm_ws(s, &mut j);
@@ -332,8 +316,6 @@ fn percent_name(s: str, i: &mut usize, out: &mut String) bool {
     return true;
 }
 
-// A displacement expression at `*i`: a number, `.`, or a symbol (with an `@` specifier), then
-// optional `+` or `-` terms of numbers. `o.dot` for `.`, `o.sym` with `fx` for a symbol.
 fn expr(s: str, i: &mut usize, o: &mut Opd, fx: &mut Fix, spec: &mut String) bool {
     let mut j = *i;
     tgt::asm_ws(s, &mut j);
@@ -355,7 +337,6 @@ fn expr(s: str, i: &mut usize, o: &mut Opd, fx: &mut Fix, spec: &mut String) boo
         let c = s.byte_at(j);
         let mut n: i64 = 0;
         if c >= b'0' && c <= b'9' {
-            // A numeric local label (`1f`, `1b`) or a number.
             let mut k = j;
             while k < s.len() && s.byte_at(k) >= b'0' && s.byte_at(k) <= b'9' {
                 k += 1;
@@ -401,7 +382,6 @@ fn expr(s: str, i: &mut usize, o: &mut Opd, fx: &mut Fix, spec: &mut String) boo
     return true;
 }
 
-// One operand at `*i`.
 fn operand(s: str, i: &mut usize, o: &mut Opd, fx: &mut Fix, spec: &mut String) bool {
     *o = Opd::new();
     o.star = tgt::asm_eat(s, i, b'*');
@@ -426,7 +406,6 @@ fn operand(s: str, i: &mut usize, o: &mut Opd, fx: &mut Fix, spec: &mut String) 
     } else {
         *i = save;
     }
-    // Memory: [disp](base, index, scale), or a bare expression.
     o.p = P::MEM;
     let mut j = *i;
     tgt::asm_ws(s, &mut j);
@@ -461,7 +440,6 @@ fn operand(s: str, i: &mut usize, o: &mut Opd, fx: &mut Fix, spec: &mut String) 
         if !percent_name(s, &mut j, &mut nm) || !reg_name(&nm, &mut r) || o.m.base == x::RIP {
             return false;
         }
-        // A general index, or a vector one (VSIB).
         if r.cls == C::X || r.cls == C::Y || r.cls == C::Z {
             o.vsib = r.cls;
         } else if r.cls != C::GP || r.size != 8 || r.r == x::RSP {
@@ -493,7 +471,6 @@ fn operand(s: str, i: &mut usize, o: &mut Opd, fx: &mut Fix, spec: &mut String) 
     return true;
 }
 
-// The mnemonic forms of row `r` that `mn` spells: its size suffix (0: none) and condition.
 const fn spells(r: t::Row, mn: str, sz: &mut u8, cc: &mut u8) bool {
     *sz = 0;
     *cc = 0;
@@ -539,7 +516,6 @@ const fn suffix(c: u8) u8 {
     };
 }
 
-// Whether operand `o` fits kind `k`; a general register's size goes to `*sz` (0 until one sets it).
 const fn fits(k: u8, o: &Opd, sz: &mut u8) bool {
     let gp = o.p == P::REG && o.cls == C::GP && !o.star;
     let mem = o.p == P::MEM && !o.bare && !o.star && o.vsib == 0;
@@ -583,7 +559,6 @@ const fn fits(k: u8, o: &Opd, sz: &mut u8) bool {
     };
 }
 
-// Whether general register size `s` agrees with the size so far, `*sz` (0: none yet); it becomes it.
 const fn sized(s: u8, sz: &mut u8) bool {
     if *sz != 0 && *sz != s {
         return false;
@@ -592,8 +567,6 @@ const fn sized(s: u8, sz: &mut u8) bool {
     return true;
 }
 
-// The relocation kind of a symbol in a branch target (`rel`) or a RIP-relative operand with specifier
-// `spec` (empty: none), 0xFF for none.
 fn reloc_kind(rel: bool, spec: str, rex: bool) u8 {
     if rel {
         return ast::pick(spec.len() == 0 || spec == "plt", x::R_PLT32, 0xFFu8);
@@ -610,9 +583,7 @@ fn reloc_kind(rel: bool, spec: str, rex: bool) u8 {
     };
 }
 
-/// Assemble the instruction `text` (AT&T syntax) onto `out`; `tgt` is the offset from the
-/// instruction's start of the branch target it names (`NOTGT` when the caller knows none: the symbol
-/// becomes `fx`). False with `err` set when no row takes it.
+/// Assemble AT&T instruction `text` onto `out`; pass branch displacement `tgt` from instruction start or `NOTGT` to record a symbolic `fx`. Return false with `err` set on parse or encoding failure.
 pub(package) fn assemble(text: str, tgt: i64, out: &mut Vector<u8>, fx: &mut Fix, err: &mut String) bool {
     let mut i: usize = 0;
     let mut lock = false;
@@ -622,7 +593,6 @@ pub(package) fn assemble(text: str, tgt: i64, out: &mut Vector<u8>, fx: &mut Fix
     let mut kmask: u8 = 0;
     let mut zero = false;
     let mut mn = String::new();
-    // Prefixes, then the mnemonic.
     loop {
         tgt::asm_ws(text, &mut i);
         if i < text.len() && text.byte_at(i) == b'{' {
@@ -664,7 +634,6 @@ pub(package) fn assemble(text: str, tgt: i64, out: &mut Vector<u8>, fx: &mut Fix
         }
     }
     if mn.len() == 0 {
-        // Prefixes alone: their bytes.
         tgt::asm_ws(text, &mut i);
         if i != text.len() || disp != 0 {
             err.format_into("expected an instruction in '{}'", text);
@@ -681,7 +650,6 @@ pub(package) fn assemble(text: str, tgt: i64, out: &mut Vector<u8>, fx: &mut Fix
         }
         return true;
     }
-    // Operands, in Intel order.
     let mut ops = Vector::<Opd>::new();
     let mut spec = String::new();
     fx.kind = FX_NONE;
@@ -701,7 +669,6 @@ pub(package) fn assemble(text: str, tgt: i64, out: &mut Vector<u8>, fx: &mut Fix
                 break;
             }
         }
-        // An EVEX mask `{%kN}` and zeroing `{z}`.
         while tgt::asm_eat(text, &mut i, b'{') {
             let mut d = String::new();
             let mut ko = Opd::new();
@@ -741,7 +708,6 @@ pub(package) fn assemble(text: str, tgt: i64, out: &mut Vector<u8>, fx: &mut Fix
         while nk < 4 && t::kind_at(r.ops, nk as u32) != 0 {
             nk += 1;
         }
-        // `shl %eax` is `shl $1, %eax`.
         let implicit_one = nk == ops.len() + 1 && t::kind_at(r.ops, (nk - 1) as u32) == t::K::ONE;
         if nk != ops.len() && !implicit_one {
             continue;
@@ -817,7 +783,6 @@ pub(package) fn assemble(text: str, tgt: i64, out: &mut Vector<u8>, fx: &mut Fix
             continue;
         }
         if nsym && !(rel && tgt != NOTGT) {
-            // The symbol's field: a branch offset or a RIP displacement.
             let rex = n.sz == 8 && (r.fl & t::F_D64) == 0 || n.rexw || buf.len() > 0 && (buf[0] & 0xF0) == 0x40;
             let kind = reloc_kind(rel, &spec, rex);
             if kind == 0xFF || e.field == t::NOFIELD || !rel && n.m.base != x::RIP {
@@ -847,9 +812,6 @@ pub(package) fn assemble(text: str, tgt: i64, out: &mut Vector<u8>, fx: &mut Fix
     return false;
 }
 
-// ---- Printing ----
-
-// The name of general register `i` (16 + n for ah..bh) of `size` bytes, empty past the last.
 pub(package) const fn gp_name(i: usize, size: u8) str<'static> {
     let n8: []str<'static> = R8;
     let n16: []str<'static> = R16;
@@ -872,7 +834,6 @@ pub(package) const fn gp_name(i: usize, size: u8) str<'static> {
     };
 }
 
-// The name of general register `g` of `size` bytes.
 fn gp_text(o: &mut String, g: u8, size: u8) {
     o.push_byte(b'%');
     o.push_str(
@@ -887,7 +848,6 @@ fn gp_text(o: &mut String, g: u8, size: u8) {
     );
 }
 
-// Memory operand `m` with segment prefix `seg`; `vs` is a vector index's width in bytes (0: none).
 fn mem_text(o: &mut String, m: x::Mem, seg: u8, vs: u32) {
     if seg != 0 {
         o.push_str(
@@ -926,7 +886,6 @@ fn mem_text(o: &mut String, m: x::Mem, seg: u8, vs: u32) {
     o.push_byte(b')');
 }
 
-// Vector register `n` of `vs` bytes.
 fn vec_text(o: &mut String, n: u8, vs: u32) {
     o.format_into(
         "%{}mm{}",
@@ -939,7 +898,7 @@ fn vec_text(o: &mut String, n: u8, vs: u32) {
     );
 }
 
-/// Disassemble the instruction at `b[at..]` onto `out`: its length, 0 when the table decodes none.
+/// Disassemble one instruction at `b[at..]` in AT&T syntax into `out`, returning byte length or `0` on decode failure.
 pub(package) fn disassemble(b: []u8, at: usize, out: &mut String) u32 {
     let mut n = t::Ins::new(0);
     let len = t::decode(b, at, &mut n);
@@ -949,7 +908,6 @@ pub(package) fn disassemble(b: []u8, at: usize, out: &mut String) u32 {
     return len;
 }
 
-/// Print instruction `n` in AT&T syntax.
 pub(package) fn print_ins(n: &t::Ins, o: &mut String) {
     let rows: []t::Row = t::ROWS;
     let r = rows[n.row as usize];
@@ -985,7 +943,6 @@ pub(package) fn print_ins(n: &t::Ins, o: &mut String) {
     while nk < 4 && t::kind_at(r.ops, nk) != 0 {
         nk += 1;
     }
-    // AT&T order: the last Intel operand first.
     let mut first = true;
     let mut k = nk;
     while k > 0 {

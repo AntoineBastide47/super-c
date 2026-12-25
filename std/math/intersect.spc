@@ -1,15 +1,14 @@
-// Intersection and closest-point tests on f32 and f64 vectors. Each intersection test returns its
-// results first and the `bool` hit last: on a miss each result holds the partial value the test
-// computed before it failed, or zero when it computed none. The ray-sphere test of a radius, which
-// gives the hit point and normal, is `intersect_ray_sphere_point`.
+// Geometric intersection and closest-point queries on float vectors.
+// Each intersection test returns result values followed by a trailing `bool` hit flag; on a miss,
+// preceding tuple fields hold partial values computed before failure or zeros.
 import std::math::scalar as *;
 import std::math::vec as *;
 import std::math::geometric as *;
 import std::math::common as *;
 
-/// (distance, hit) from `orig` along `dir` to the plane through
-/// `plane_orig` with normal `plane_normal` (both directions unit length). A ray within epsilon of
-/// parallel to the plane, or a plane at or behind `orig`, misses.
+/// Intersects ray `(orig, dir)` with plane `(plane_orig, plane_normal)`, returning `(distance, hit)`.
+///
+/// Note: `dir` and `plane_normal` should be unit length; parallel rays or planes behind `orig` miss.
 pub fn intersect_ray_plane<T: Float, const N: usize>(
     orig: Vec<T, N>,
     dir: Vec<T, N>,
@@ -26,10 +25,9 @@ pub fn intersect_ray_plane<T: Float, const N: usize>(
     return (T::zero(), false);
 }
 
-/// Moller-Trumbore test, both faces: (barycentric position, distance, hit)
-/// of the ray from `orig` along `dir` and the triangle `v0 v1 v2`: the hit point is
-/// `orig + dir * distance`, which is `(1 - b.x - b.y) v0 + b.x v1 + b.y v2`. A ray parallel to the
-/// plane (determinant 0 or NaN) misses; a triangle behind `orig` hits with a negative distance.
+/// Two-sided Moller-Trumbore ray-triangle test returning `(barycentric_uv, distance, hit)`.
+///
+/// Note: hit point is `orig + dir * distance`; triangles behind `orig` hit with negative distance.
 pub fn intersect_ray_triangle<T: Float>(orig: Vec<T, 3>, dir: Vec<T, 3>, v0: Vec<T, 3>, v1: Vec<T, 3>, v2: Vec<T, 3>) (
     Vec<T, 2>,
     T,
@@ -67,9 +65,7 @@ pub fn intersect_ray_triangle<T: Float>(orig: Vec<T, 3>, dir: Vec<T, 3>, v0: Vec
     return (Vec::<T, 2>::new(u * inv_det, v * inv_det), edge2.dot(perpendicular) * inv_det, true);
 }
 
-/// (position, hit) of the line through `orig` along `dir` and the
-/// triangle `v0 v1 v2`, with `position = (t, b.x, b.y)`: the line parameter of the hit, then its
-/// barycentric coordinates. A determinant within epsilon of 0 misses.
+/// Intersects line `(orig, dir)` with triangle `(v0, v1, v2)`, returning `((t, u, v), hit)`.
 pub fn intersect_line_triangle<T: Float>(orig: Vec<T, 3>, dir: Vec<T, 3>, v0: Vec<T, 3>, v1: Vec<T, 3>, v2: Vec<T, 3>) (
     Vec<T, 3>,
     bool
@@ -96,9 +92,7 @@ pub fn intersect_line_triangle<T: Float>(orig: Vec<T, 3>, dir: Vec<T, 3>, v0: Ve
     return (Vec::<T, 3>::new(edge2.dot(cotangent) * inv_det, y, z), true);
 }
 
-/// (distance, hit) from `start` along the unit `dir` to the first crossing of the sphere of squared
-/// radius `radius_squared` ahead of `start` (the far one from inside). The distance is
-/// computed whenever the line meets the sphere, also on a miss behind `start`.
+/// Intersects ray `(start, unit dir)` with a sphere of squared radius `radius_squared`, returning `(distance, hit)`.
 @always_inline
 pub fn intersect_ray_sphere<T: Float, const N: usize>(
     start: Vec<T, N>,
@@ -106,8 +100,6 @@ pub fn intersect_ray_sphere<T: Float, const N: usize>(
     center: Vec<T, N>,
     radius_squared: T,
 ) (T, bool) {
-    // Always inlined: out of line, the C compiler rates this body just over its inline threshold
-    // (cost 340, threshold 325), and the call makes a loop of ray tests 2.4 times slower.
     let eps = T::epsilon();
     let diff = center - start;
     let t0 = diff.dot(dir);
@@ -124,9 +116,7 @@ pub fn intersect_ray_sphere<T: Float, const N: usize>(
     return (distance, distance.greater(eps));
 }
 
-/// (position, normal, hit) of the crossing
-/// `intersect_ray_sphere(start, dir, center, radius * radius)` finds, the normal
-/// `(position - center) / radius`.
+/// Intersects ray `(start, unit dir)` with sphere `(center, radius)`, returning `(position, normal, hit)`.
 pub fn intersect_ray_sphere_point<T: Float, const N: usize>(
     start: Vec<T, N>,
     dir: Vec<T, N>,
@@ -141,10 +131,7 @@ pub fn intersect_ray_sphere_point<T: Float, const N: usize>(
     return (position, (position - center) / radius, true);
 }
 
-/// (position 1, normal 1, position 2, normal 2, hit) of the line through
-/// `point0` and `point1` and the sphere: position 1 is the crossing nearer to `point0` along
-/// `point1 - point0` when it lies more than epsilon ahead of `point0`, else the farther one, and
-/// position 2 is the other; each normal is `(position - center) / radius`.
+/// Intersects line through `point0` and `point1` with sphere `(center, radius)`, returning `(pos1, norm1, pos2, norm2, hit)`.
 pub fn intersect_line_sphere<T: Float, const N: usize>(
     point0: Vec<T, N>,
     point1: Vec<T, N>,
@@ -169,8 +156,7 @@ pub fn intersect_line_sphere<T: Float, const N: usize>(
     return (position1, (position1 - center) / radius, position2, (position2 - center) / radius, true);
 }
 
-/// The point of the segment `a b` closest to `point`, `a` or `b` past an end. A degenerate segment
-/// (`a == b`) gives NaNs. Only 2 or 3 components (another size is a compile error).
+/// Returns the point on segment `[a, b]` closest to `point` (`N` must be `2` or `3`; `a == b` yields NaNs).
 pub fn closest_point_on_line<T: Float, const N: usize>(point: Vec<T, N>, a: Vec<T, N>, b: Vec<T, N>) Vec<T, N> {
     static_assert(N == 2 || N == 3, "closest_point_on_line of 2 or 3 components");
     let ab = b - a;

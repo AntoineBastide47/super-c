@@ -377,6 +377,7 @@ fn lint_doc_silent_on_clean_module() {
 pub struct Point {
     pub x: i32,
     pub y: i32,
+    invariant self.x >= 0 || self.x < 0;
 }
 
 /// Package-internal doc comment is allowed on `pub(package)`.

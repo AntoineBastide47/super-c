@@ -1,299 +1,120 @@
-// The target table: the only source of target facts. A target is one row of `TARGETS`, made of five
-// parts: its instruction set (`Isa`), calling convention (`CallConv`), object format (`ObjFormat`),
-// operating system (`Os`) and debug format (`Debug`), plus the C data model and the default CPU
-// features. Shared code reads a row or a part, never a target name or index: a new target is a row,
-// and a new part is a row of its part table. The `@platform` axis is `OSES` (a name's index is its
-// mask bit), the `@arch` axis `ISAS`.
+// Single source of target facts: ISAs, calling conventions, object formats, OSes, and debug formats.
+// Shared passes query a `TARGETS` row or part table, never target names or raw indices.
+// `OSES` and `ISAS` indices are append-only: they define `@platform`/`@arch` mask bits and `std::target` discriminants.
 import ir::cpu_features as cf;
 
-/// An instruction set: one `@arch` name.
 pub(package) struct Isa {
-    pub(package) name: str<'static>, // `@arch`, `--arch`
-    pub(package) variant: str<'static>, // the `std::target::Arch` variant
+    pub(package) name: str<'static>,
+    pub(package) variant: str<'static>,
     pub(package) ptr_bytes: u8,
-    /// A function may enable features its build lacks (`@target_feature`, run-time dispatch). False on
-    /// wasm32: a module validates as a whole, so features are per build.
-    pub(package) fn_features: bool,
-    /// Its features come in the x86-64 psABI levels (`x86-64-v3`), and builds dispatch over them.
-    pub(package) levels: bool,
-    /// A feature's C flag is an extension of one `-march`/`-mcpu` flag (`+dotprod`), not a flag of its own.
-    pub(package) ext_flags: bool,
-    /// Naked functions (`@unsafe(naked)`): a function without prologue or epilogue.
+    pub(package) fn_features: bool, /// allows per-function `@target_feature` (false on wasm32: whole-module validation)
+    pub(package) levels: bool, /// dispatches across x86-64 psABI levels
+    pub(package) ext_flags: bool, /// C feature flags append to `-march`/`-mcpu` (e.g. `+dotprod`)
     pub(package) naked: bool,
-    /// `frame.return_address` has a value; else it is null.
     pub(package) return_address: bool,
-    /// The vector unit sums mask lanes faster than it extracts lane bits (Neon has no lane-bits
-    /// instruction), so `count` of a comparison folds lane masks.
-    pub(package) mask_fold: bool,
-    /// Every processor of it has a scalar fused multiply-add (else only one with its feature `fma`).
-    pub(package) scalar_fma: bool,
-    /// The C compiler vectorizes a merged loop of loads and stores through two slices it cannot prove
-    /// apart (wasm's does), so a vector load and store over different slices may share one loop.
-    pub(package) merge_apart: bool,
-    /// The bytes of a vector the native backend computes in one register, 0 when it computes vectors
-    /// lane by lane in memory: the LIR vectorizer runs only with registers.
-    pub(package) vector_bytes: u8,
-    /// How the native backend converts a vector to one of the same lane count (an integer to a float of
-    /// its width and back, an integer or a float to twice or half its width) and shifts each lane by its
-    /// own amount (`lir::ir::Package::vops`): 0 lane by lane, 1 (x86-64, wasm32) in registers but a 64-bit
-    /// integer to or from f64, an unsigned integer to or from a float, and a shift of 16-byte vectors or of
-    /// lanes of 1, 2 or (arithmetic) 8 bytes (wasm32: every shift), 2 each in registers.
+    pub(package) mask_fold: bool, /// sums lane masks faster than extracting lane bits (e.g. Neon)
+    pub(package) scalar_fma: bool, /// baseline scalar FMA without extra feature flag
+    pub(package) merge_apart: bool, /// C backend may merge unaliased-unproven vector loads/stores in one loop
+    pub(package) vector_bytes: u8, /// native vector register width in bytes; 0 disables LIR vectorization
+    /// Register vector conversion/shift tier (`lir::ir::Package::vops`): 0 memory, 1 partial, 2 full.
     pub(package) vector_ops: u8,
-    /// The lane sizes whose vectors' high products the native backend computes in registers, a bit per size
-    /// in bytes (1, 2, 4): `lir::ir::Package::vec_mulh`.
-    pub(package) vector_mulh: u8,
-    /// The native backend computes the absolute value, the fused multiply-add (with the processor's `fma`)
-    /// and C's `fmin` and `fmax` of float vectors in registers: `lir::ir::Package::vfloat`.
-    pub(package) vector_float: bool,
-    /// The native backend rounds float vectors to an integer (floor, ceil, trunc) in registers on every
-    /// processor (arm64's FRINT, wasm32's SIMD128); else only on one with SSE4.1 (x86-64's ROUNDPS):
-    /// `lir::ir::Package::vround`.
-    pub(package) vector_round: bool,
-    /// The native backend rounds float vectors halfway away from zero in one instruction (arm64's FRINTA):
-    /// `lir::ir::Package::vround_away`.
-    pub(package) vector_round_away: bool,
-    /// Every processor counts an integer's set bits in one instruction (wasm32's `popcnt`; x86-64 only with
-    /// the `popcnt` feature): `lir::ir::Package::popcnt`.
-    pub(package) popcount: bool,
-    /// The largest aggregate result the native backend returns in registers, under every calling convention
-    /// of the instruction set (`lir::ir::Package::ret_regs`): 32 bytes in up to four registers, none on wasm32.
-    pub(package) ret_regs: u32,
-    /// One instruction gives the high half of a 64-bit product (UMULH, MUL's rdx): the optimizer divides
-    /// a 64-bit value by a constant with a product (`lir::ir::Package::mul_high`).
-    pub(package) mul_high: bool,
-    /// The bytes of an integer reverse in one instruction (REV, BSWAP) or a few (wasm32's rotates):
-    /// `lir::ir::Package::bswap`.
+    pub(package) vector_mulh: u8, /// lane-byte-size bitmask (1, 2, 4) for register high-multiply
+    pub(package) vector_float: bool, /// register abs, FMA (with feature), and C fmin/fmax on float vectors
+    pub(package) vector_round: bool, /// baseline register floor/ceil/trunc on float vectors
+    pub(package) vector_round_away: bool, /// single-instruction round-halfway-away-from-zero (FRINTA)
+    pub(package) popcount: bool, /// baseline single-instruction scalar popcount
+    pub(package) ret_regs: u32, /// max aggregate return size in registers across all CCs on this ISA (0 = none)
+    pub(package) mul_high: bool, /// single-instruction 64-bit high multiply
     pub(package) bswap: bool,
-    /// One instruction reverses the bits of an integer (RBIT): `lir::ir::Package::bitrev`.
     pub(package) bitrev: bool,
-    /// The native backend compares integer lanes of vectors in registers as unsigned (Neon's CMHI; x86-64's
-    /// SSE and AVX2 compare them as signed only): `lir::ir::Package::vucmp`.
-    pub(package) vector_ucmp: bool,
-    /// The native backend chains comparisons into conditional ones (CCMP), so an equality of several pairs
-    /// is best their comparisons' `and`: `lir::ir::Package::ccmp`.
-    pub(package) ccmp: bool,
-    /// An access may step its base register by a constant (arm64's post-indexed forms), so a loop's
-    /// counted addresses become pointers it steps: `lir::ir::Package::postinc`.
-    pub(package) post_index: bool,
-    /// One instruction stores two registers at adjacent places (arm64's STP), so the generator joins two
-    /// stores of 0 of 8 bytes as one fill would: `lir::ir::Package::store_pairs`.
-    pub(package) store_pair: bool,
-    /// The generator stores the bytes of a fill of at most `codegen::place::MEM_INLINE` bytes itself:
-    /// `lir::ir::Package::fill_inline`.
-    pub(package) fill_inline: bool,
-    /// A 32-bit operation clears its register's bits above and an address takes no zero-extended 32-bit
-    /// index (x86-64), so a loop's 32-bit counter that an address reads extended is carried extended:
-    /// `lir::ir::Package::wide_ivs`.
-    pub(package) wide_counters: bool,
-    /// The largest aggregate a call passes by value through a copy the backend makes (in registers, or
-    /// on the stack), so the caller may pass the address of any bytes equal to it
-    /// (`lir::ir::Package::arg_copy`): x86-64 copies each one (but under Microsoft x64, `CallConv.arg_copy`),
-    /// arm64 those of at most 16 bytes (a larger one passes as its address), wasm none that passes as an
-    /// address.
-    pub(package) arg_copy: u32,
-    /// The vector copies a vectorized loop interleaves on the target's cores but Apple's, which take 4
-    /// (`lir::loops::Budgets.vector`): 2 on arm64 (Neoverse), x86-64 (16 XMM registers), and wasm32
-    /// (each copy is code size, which a wasm module ships).
-    pub(package) vector_copies: u32,
-    /// The ISA has a tight allocatable register file (16 GP / 16 XMM on x86-64), so the driver uses
-    /// tighter inline (`X64_SPEED`/`X64_FAST`) and loop-interleave/unswitch/version budgets to avoid
-    /// register-spill explosions and I-cache bloat.
-    pub(package) tight_regs: bool,
-    /// The vector registers a vectorized loop's reductions hold over all its copies
-    /// (`lir::ir::Package::vec_accs`): fewer copies interleave when theirs need more (a reduction of lanes
-    /// several registers wide). 0 for no vectors.
-    pub(package) vector_accs: u8,
-    /// The vector registers the native generator's plan gives the values that live past their block (a
-    /// loop's accumulators and the values it reads from before it), in a body that calls nothing that
-    /// returns (`lir::ir::Package::vec_homes`; 0: no bound). x86-64: 8, the 14 registers a value may take
-    /// (`x64gen` `VALLOC_SYSV`, or `VALLOC_WIN` with `vfix`) less the 6 an instruction with a vector result
-    /// holds besides (`vneed`). arm64: 20, v8..v15 and 12 of v16..v29 (`a64gen` `plan_homes`' `vc`, `vs`).
-    /// wasm32, whose generator gives every value a local: the x86-64 count, for the machines its engines
-    /// compile for.
-    pub(package) vector_homes: u8,
-    /// `vector_homes` in a body with a call that returns and writes them: x86-64's 6 under System V
-    /// (`x64gen` `VSCR_SYSV`, xmm8..xmm13).
-    pub(package) vector_homes_calls: u8,
-    /// The vector registers the generator keeps for the values a block makes and reads itself, besides the
-    /// homes (`lir::ir::Package::vec_temps`): x86-64 6 (`vneed`), arm64 10 (v0..v7 and 2 of v16..v29).
-    pub(package) vector_temps: u8,
-    /// The lane sizes whose saturating sums and differences the native backend computes in registers, a bit
-    /// per size in bytes (1, 2, 4): `lir::ir::Package::vec_sat`.
-    pub(package) vector_sat: u8,
-    /// The lane sizes whose absolute differences the native backend computes in registers:
-    /// `lir::ir::Package::vec_absd`.
-    pub(package) vector_absd: u8,
-    /// Per bit operation the lane sizes whose results the native backend computes in registers, a bit per
-    /// size in bytes: `clz` in bits 0 to 7, `popcnt` in 8 to 15, `bswap` in 16 to 23:
-    /// `lir::ir::Package::vec_bits`. arm64 counts in CLZ, CNT and UADDLP, and swaps in REV16, REV32, REV64;
-    /// wasm32 counts the set bits of lanes up to 4 bytes in `i8x16.popcnt` and pairwise sums, and swaps in
-    /// `i8x16.shuffle`; x86-64 swaps in SSE2 (PSHUFLW, PSHUFHW and word shifts).
+    pub(package) vector_ucmp: bool, /// native unsigned integer vector comparisons
+    pub(package) ccmp: bool, /// chained conditional compare (ARM64 CCMP)
+    pub(package) post_index: bool, /// post-indexed addressing updates base register in one instruction
+    pub(package) store_pair: bool, /// adjacent-register pair store (ARM64 STP)
+    pub(package) fill_inline: bool, /// native backend inlines small fills up to `MEM_INLINE`
+    pub(package) wide_counters: bool, /// carry 32-bit loop index counters sign/zero-extended to 64 bits
+    pub(package) arg_copy: u32, /// max aggregate size passed by backend copy (`0xFFFFFFFF` = all; 0 = none)
+    pub(package) vector_copies: u32, /// default vector loop interleave factor on non-Apple cores
+    pub(package) tight_regs: bool, /// small allocatable register file (16 GP / 16 XMM): tighter inline/loop budgets
+    pub(package) vector_accs: u8, /// vector reduction accumulator register budget (0 = no vectors)
+    pub(package) vector_homes: u8, /// cross-block vector home budget in call-free bodies (0 = unbounded)
+    pub(package) vector_homes_calls: u8, /// cross-block vector home budget in call-bearing bodies
+    pub(package) vector_temps: u8, /// intra-block vector scratch register budget
+    pub(package) vector_sat: u8, /// lane-byte-size bitmask (1, 2, 4) for register saturating add/sub
+    pub(package) vector_absd: u8, /// lane-byte-size bitmask for register absolute difference
+    /// Lane-byte-size bitmasks for register vector bit ops: bits 0..7 `clz`, 8..15 `popcnt`, 16..23 `bswap`.
     pub(package) vector_bits: u32,
-    /// The native backend makes the bits of a 16-byte lane mask of bytes (bit `k` for byte `k`) in one
-    /// instruction: `lir::ir::Package::mask_bits`. x86-64 PMOVMSKB.
-    pub(package) mask_bits: bool,
-    /// The native backend makes the bits of a lane comparison (`lir::ir::mask_cmp`) in an operation no
-    /// longer than the lane masks' AND with each lane's bit and their sum: `lir::ir::Package::cmp_bits`.
-    /// x86-64 MOVMSK; wasm32 `bitmask`, one instruction on an x86-64 host and about the AND and the sum on
-    /// an arm64 one. A scan's bits are another fact (`mask_bits`): there an arm64 host's `bitmask` is
-    /// longer than the nibbles.
-    pub(package) cmp_bits: bool,
-    /// The native backend inserts a scalar into any lane of a vector in a register (arm64 INS, wasm32
-    /// `replace_lane`): `lir::ir::Package::lane_insert`. x86-64's SSE2 inserts 2-byte lanes and lane 0 only.
-    pub(package) lane_insert: bool,
-    /// The native backend reads or writes one lane of a vector in a register at an address in one
-    /// instruction (wasm32 `v128.load32_lane`, `v128.store32_lane`): `lir::ir::Package::lane_mem`. Else a
-    /// masked access of lane 0 alone is the lane's scalar load or store (`lir::opt` `lane0_access`).
-    pub(package) lane_mem: bool,
-    /// How the native backend computes an IEEE 754-2019 minimumNumber or maximumNumber of float vectors in
-    /// registers (`lir::ir::Package::vminnum`): 0 lane by lane; VMIN_EXACT by its SIMD_MIN and SIMD_MAX
-    /// (wasm32); VMIN_QUIET by the C `fmin` and `fmax` of a number and a quieted operand (arm64 `fminnm`,
-    /// which orders -0 below +0 and gives a NaN for a signaling one); VMIN_NUM by the C `fmin` and `fmax`
-    /// of a number and any operand (x86-64: the packed form gives the number for a NaN of either kind).
+    pub(package) mask_bits: bool, /// single-instruction 16-byte lane mask extraction (PMOVMSKB)
+    pub(package) cmp_bits: bool, /// lane comparison bitmask extraction cheaper than mask-AND + sum
+    pub(package) lane_insert: bool, /// scalar insertion into any vector lane in registers
+    pub(package) lane_mem: bool, /// single-instruction single-lane load/store
+    /// Float vector IEEE minimumNumber/maximumNumber lowering (`VMIN_*`): 0 scalar, 1 exact, 2 quiet, 3 num.
     pub(package) vminnum: u8,
-    /// The instructions a permutation of the lanes of up to three vectors takes in registers, 0 for none:
-    /// `lir::ir::Package::vec_perm3`. arm64 9 (per vector an index table's ADRP and LDR, and TBL or TBX),
-    /// wasm32 2 (two `i8x16.shuffle`); x86-64 0, 9 with SSSE3 (`emit::cemit`, PSHUFB).
-    pub(package) vector_perm3: u8,
-    /// The instructions a group-of-3 load's field takes, 0 for a permutation (`vector_perm3`) after the
-    /// loads: `lir::ir::Package::vec_ld3`. arm64 3 (the address, LD3, the field's move).
-    pub(package) vector_ld3: u8,
-    /// The instructions whose timing the vendor documents as independent of their data (Arm's DIT list,
-    /// the architecture's DIT register, with the aliases of listed ones; Intel's Data Operand Independent
-    /// Timing list, and `movaps`, the register copy the generator emits between any two instructions): an
-    /// intrinsic whose template uses these alone is an operation on secrets (`lir::ct`,
-    /// `intrin::constant_time`). Space-separated, lowercase; an x86-64 VEX form is its legacy mnemonic
-    /// with `v` before it.
+    pub(package) vector_perm3: u8, /// instruction cost to permute lanes across up to 3 vectors (0 = unsupported)
+    pub(package) vector_ld3: u8, /// instruction cost for group-of-3 deinterleaving load (0 = use `vector_perm3`)
+    /// Space-separated lowercase mnemonics documented as data-independent-timing (VEX adds `v` prefix).
     pub(package) const_time: str<'static>,
-    /// Whether `O_CLZ`/`O_CTZ` lower to branchless constant-time instructions on this ISA (`lir::ct`).
-    pub(package) bit_ct: bool,
-    /// The widening sums of lanes into wider lanes the native backend computes in registers, a bit per pair
-    /// of sizes (`lir::loops::sumw_bit`): `lir::ir::Package::vec_sumw`. arm64 widens any lanes (UADDLP,
-    /// UADALP); x86-64 bytes into 8-byte lanes (PSADBW).
-    pub(package) vector_sumw: u16,
-    /// The widening products of lanes the native backend computes in registers, a bit per operand lane size
-    /// in bytes, unsigned in bits 0 to 7 and signed in 8 to 15: `lir::ir::Package::vec_mulw`. arm64 and
-    /// wasm32 multiply any lanes up to 4 bytes (SMULL, UMULL; `extmul`); x86-64 4-byte ones unsigned
-    /// (PMULUDQ), signed with SSE4.1 (PMULDQ, `lir::ir::Package::vec_mulw` from the build's features).
-    pub(package) vector_mulw: u16,
-    /// The dot products of lanes the native backend computes in registers (`O_VDOT`), a bit per operand
-    /// lane size in bytes, unsigned in bits 0 to 7 and signed in 8 to 15: `lir::ir::Package::vec_dot`.
-    /// x86-64 and wasm32 sum pairs of signed 2-byte products into 4-byte lanes (PMADDWD,
-    /// `i32x4.dot_i16x8_s`); arm64 sums fours of 1-byte ones with FEAT_DotProd (SDOT, UDOT; `emit::cemit`).
-    pub(package) vector_dot: u16,
-    /// Two accesses of adjacent bytes through one address are one instruction (arm64's `ldp`, `stp`):
-    /// `lir::ir::Package::apairs`.
-    pub(package) access_pairs: bool,
-    /// A sum chain regroups into a tree (`lir::opt::Opt::reassociate`): the processor runs independent
-    /// additions at once and has the registers for the partial sums (`lir::ir::Package::sum_trees`).
-    pub(package) sum_trees: bool,
-    /// The instructions a halving step of a vector's lane sum takes past the scalar addition it replaces
-    /// (`lir::ir::Package::vec_reduce`): 0 on arm64 (ADDV) and x86-64 (PSHUFD, PADDD in registers), 4 on
-    /// wasm32, whose shuffle reads its operand twice (a `local.tee` and two `local.get`).
-    pub(package) vector_reduce: u8,
-    /// The native backend keeps a 64-bit integer in one register (wasm32 one value) and computes a 64-bit
-    /// high product (`O_MULHU`; wasm32 from 32-bit halves): the optimizer splits a 128-bit integer into its
-    /// two words (`lir::ir::Package::pairs`).
-    pub(package) pairs: bool,
-    /// Every processor converts IEEE binary16 values to and from f32 (arm64's FCVT); else only one with
-    /// its feature does (x86-64's `f16c`). `lir::ir::Package::half`.
-    pub(package) half_cvt: bool,
-    /// The optimizer lowers a switch of ranges or many values to compares and branches, but a dense one the
-    /// native backend reads from a table of values or branches through a table of branches
-    /// (`lir::ir::Package::switch_tree`).
-    pub(package) switch_tree: bool,
-    /// The backend reads a switch's constants from a table (`lir::switches::switch_lookup`) and branches
-    /// through a table whose entries pass arguments; else (wasm32's `br_table`) a dense switch stays only
-    /// when its cases pass none (`lir::ir::Package::switch_tables`).
-    pub(package) switch_tables: bool,
-    pub(package) simd_backend: str<'static>, // `std/simd/backend/<name>.spc`
-    /// The C headers whose functions are the C compiler's intrinsics, space-separated: no object defines
-    /// them, so a native backend expands each call from its template (`target::intrin`), and a call of
-    /// one it has none for is a build error.
+    pub(package) bit_ct: bool, /// `O_CLZ`/`O_CTZ` lower to branchless constant-time instructions
+    pub(package) vector_sumw: u16, /// widening lane-sum bitmask (`lir::loops::sumw_bit`)
+    pub(package) vector_mulw: u16, /// widening lane-product bitmask: unsigned bits 0..7, signed bits 8..15
+    pub(package) vector_dot: u16, /// dot-product lane-size bitmask: unsigned bits 0..7, signed bits 8..15
+    pub(package) access_pairs: bool, /// single-instruction adjacent load/store pairs (LDP/STP)
+    pub(package) sum_trees: bool, /// reassociate sum chains into parallel trees
+    pub(package) vector_reduce: u8, /// extra instructions per halving reduction step beyond scalar add
+    pub(package) pairs: bool, /// split i128 into 64-bit word pairs
+    pub(package) half_cvt: bool, /// baseline binary16 <-> f32 conversion
+    pub(package) switch_tree: bool, /// lower sparse/range switches to compare trees
+    pub(package) switch_tables: bool, /// supports value lookup tables and argument-passing jump tables
+    pub(package) simd_backend: str<'static>,
+    /// Space-separated C headers whose functions expand via `target::intrin` templates (no object definition).
     pub(package) intrinsics: str<'static>,
 }
 
-/// A calling convention: how arguments and results pass, the callee-saved registers, varargs and
-/// struct returns. The native backends lower LIR calls through it.
 pub(package) struct CallConv {
     pub(package) name: str<'static>,
-    pub(package) va_list_bytes: u8, // C `va_list`: a pointer, or the register save area's record
-    /// The vector copies a vectorized loop interleaves, 0 for the instruction set's (`Isa.vector_copies`):
-    /// 2 under Microsoft x64, whose caller-saved xmm0..xmm5 hold 2 copies' values (past them, each
-    /// register a body takes is saved and restored).
-    pub(package) vector_copies: u8,
-    /// A homogeneous float aggregate passes one element per register (`lir::ir::Package::hfa_regs`).
-    pub(package) hfa_regs: bool,
-    /// The largest aggregate the backend copies, 0 for the instruction set's (`Isa.arg_copy`): 8 under
-    /// Microsoft x64, which passes a larger one as its address (`lir::ir::Package::arg_copy`).
-    pub(package) arg_copy: u32,
-    /// The largest aggregate result C's convention returns in registers, 0 for the instruction set's
-    /// (`Isa.ret_regs`): 8 under Microsoft x64, which returns a larger one through memory but a 128-bit
-    /// integer (in xmm0; `lir::ir::Package::c_ret_regs`).
-    pub(package) c_ret_regs: u32,
+    pub(package) va_list_bytes: u8,
+    pub(package) vector_copies: u8, /// override for `Isa.vector_copies` (0 = inherit)
+    pub(package) hfa_regs: bool, /// pass homogeneous float aggregates one element per register
+    pub(package) arg_copy: u32, /// override for `Isa.arg_copy` (0 = inherit)
+    pub(package) c_ret_regs: u32, /// max C ABI aggregate return size in registers (0 = inherit `Isa.ret_regs`)
 }
 
-/// An object format: the object writer, relocations, section names and the linker.
 pub(package) struct ObjFormat {
     pub(package) name: str<'static>,
-    /// The rule of a `@unsafe(link_section)` name (`SEC_*`).
-    pub(package) sections: u8,
-    /// Symbols take hidden visibility.
+    pub(package) sections: u8, /// `@unsafe(link_section)` syntax rule (`SEC_*`)
     pub(package) hidden: bool,
-    /// Shared-library code needs `-fPIC`.
     pub(package) pic: bool,
-    /// The link flag that records a shared library's own name, which a program linking it loads it
-    /// through; the name follows. Empty: none.
-    pub(package) soname: str<'static>,
-    /// How the linker reads a shared library's export list (`EXP_*`).
-    pub(package) export_list: u8,
+    pub(package) soname: str<'static>, /// linker flag prefix for shared-library install name; empty if none
+    pub(package) export_list: u8, /// export-list format (`EXP_*`)
 }
 
-/// An operating system: one `@platform` name.
 pub(package) struct Os {
-    pub(package) name: str<'static>, // `@platform`, `--target`
-    pub(package) variant: str<'static>, // the `std::target::Platform` variant
-    /// The instruction set a `--target` of this system picks without `--arch`: an `ISAS` index, or -1
-    /// for the host's.
-    pub(package) isa_default: i8,
-    /// The cross toolchain its builds need (`SDK_*`).
-    pub(package) sdk: u8,
-    /// The layout of its C headers and libraries under a sysroot (`SYSROOT_*`).
-    pub(package) sysroot: u8,
-    /// One of Apple's systems: Mach-O tools (`ar`, `strip`, `xcrun`) serve every one of them.
+    pub(package) name: str<'static>,
+    pub(package) variant: str<'static>,
+    pub(package) isa_default: i8, /// default `ISAS` index when `--arch` is omitted (-1 = host ISA)
+    pub(package) sdk: u8, /// cross-toolchain kind (`SDK_*`)
+    pub(package) sysroot: u8, /// sysroot header/library layout (`SYSROOT_*`)
     pub(package) darwin: bool,
-    /// Its C library comes from std (`std::rt::libc`, `std::rt::libm`), not from the system.
-    pub(package) own_libc: bool,
+    pub(package) own_libc: bool, /// libc/libm provided by `std::rt` instead of system
     pub(package) exe_suffix: str<'static>,
     pub(package) shared_prefix: str<'static>,
     pub(package) shared_suffix: str<'static>,
-    pub(package) libm: str<'static>, // the link flag of the C math library, empty when the C library holds it
-    /// The dialect its C headers are read and its emitted C compiles under, after the default one (after a
-    /// space; empty: the default): mingw-w64 declares the POSIX functions only outside strict ISO C.
-    pub(package) c_std: str<'static>,
-    /// The defines every C compile for it has, each after a space: the API level the headers declare.
-    pub(package) c_defines: str<'static>,
-    /// The link flags of an executable, each after a space: the main thread's 8 MiB stack.
-    pub(package) exe_link: str<'static>,
-    /// The NDK's directory of prebuilt toolchains for a build on this system (one universal darwin
-    /// toolchain on macOS).
+    pub(package) libm: str<'static>,
+    pub(package) c_std: str<'static>, /// extra C dialect flag with leading space; empty for default
+    pub(package) c_defines: str<'static>, /// extra C `-D` flags with leading spaces
+    pub(package) exe_link: str<'static>, /// extra executable link flags with leading spaces
     pub(package) ndk_host: str<'static>,
 }
 
-/// A debug-information format: the line tables, frame descriptions and type records.
 pub(package) struct Debug {
     pub(package) name: str<'static>,
 }
 
-/// One target: its parts (indexes into `ISAS`, `CALLCONVS`, `OBJFORMATS`, `OSES`, `DEBUGS`), its C data
-/// model and its build facts.
-/// `Target.dit`: no DIT, DIT on every CPU of the target, DIT where HWCAP reports it.
 pub(package) const DIT_NONE: u8 = 0;
 pub(package) const DIT_ALWAYS: u8 = 1;
 pub(package) const DIT_HWCAP: u8 = 2;
-/// The kernel's HWCAP_DIT (arch/arm64/include/uapi/asm/hwcap.h).
+// Linux `arch/arm64/include/uapi/asm/hwcap.h`: HWCAP_DIT and HWCAP_SVE bits in AT_HWCAP.
 pub(package) const DIT_HWCAP_BIT: u64 = 1u64 << 24;
-/// HWCAP_SVE of AT_HWCAP (arch/arm64/include/uapi/asm/hwcap.h): `Target.sve_hwcap`.
 pub(package) const SVE_HWCAP_BIT: u64 = 1u64 << 22;
 
 pub(package) struct Target {
@@ -302,48 +123,26 @@ pub(package) struct Target {
     pub(package) obj: u8,
     pub(package) os: u8,
     pub(package) debug: u8,
-    pub(package) triple: str<'static>, // the C compiler's `-target`
-    pub(package) long_bytes: u8, // C `long`: 8 under LP64, 4 under LLP64 and ILP32
-    /// C `long double`: 64 (an IEEE double), 80 (the x87 extended format) or 128 (IEEE quadruple).
+    pub(package) triple: str<'static>,
+    pub(package) long_bytes: u8,
     pub(package) long_double_bits: u8,
     pub(package) big_endian: bool,
-    pub(package) red_zone: u16, // bytes below the stack pointer a leaf function may use
+    pub(package) red_zone: u16,
     pub(package) page_bytes: u32,
-    /// The CPU features every build has, closed under `implies`.
-    pub(package) features: cf::CpuFeatureSet,
-    /// The features no machine of the target has.
-    pub(package) never: cf::CpuFeatureSet,
-    /// The levels an optimized build chooses at run time beyond `features`, `;` between levels, each a
-    /// `--target-feature` list holding the one before: the `simd_levels`, whose copies the native code
-    /// generators make (arm64 Linux: LSE and RCPC, then CSSC too, the copies of the functions those
-    /// change). Empty for none.
+    pub(package) features: cf::CpuFeatureSet, /// baseline features closed under `implies`
+    pub(package) never: cf::CpuFeatureSet, /// features absent on all hardware for this target
+    /// Semicolon-separated runtime dispatch feature levels beyond `features`; empty if none.
     pub(package) run_time: str<'static>,
-    /// Per level of `run_time`, the `getauxval(AT_HWCAP)` and `getauxval(AT_HWCAP2)` bits that report its
-    /// features (two words a level, up to two levels): the native registry's start-up reads them (no CPU
-    /// detector module joins the program). Zeros for none.
+    /// `[hwcap, hwcap2]` masks for up to two `run_time` levels (zeros if none).
     pub(package) run_time_hwcap: [u64; 4],
-    /// The C compiler's atomics go through compiler-rt's helpers (`-moutline-atomics`), which choose LSE or
-    /// exclusive loads and stores by the CPU once at start-up, where the build's features lack LSE: an
-    /// arm64 target whose C tree is its only build (Windows arm64, no native backend) takes LSE so.
-    pub(package) outline_atomics: bool,
-    /// How an arm64 `@constant_time` body turns on PSTATE.DIT (data-independent timing) while it runs:
-    /// `DIT_NONE`, `DIT_ALWAYS` (every CPU of the target has FEAT_DIT), or `DIT_HWCAP` (where the
-    /// kernel's HWCAP bit `DIT_HWCAP_BIT` reports it: the start-up stores it in the byte `__sc_dit`).
-    pub(package) dit: u8,
-    /// The kernel reports SVE in bit `SVE_HWCAP_BIT` of `getauxval(AT_HWCAP)`: a native build without `sve`
-    /// stores it at start-up in the byte `__sc_sve`, which its vector loops' masked last iterations test
-    /// (`lir::ir::SYS_SVE`).
-    pub(package) sve_hwcap: bool,
-    /// The `-mcpu` of a build with aarch64 features beyond the baseline, empty for `-march`.
-    pub(package) mcpu: str<'static>,
-    pub(package) apple_sdk: str<'static>, // the Apple SDK platform name of a `SYSROOT_APPLE` system
-    pub(package) cenv: u8, // its C environment row (`bindgen::ctarget_data::ROWS`)
-    /// Release archive filename published on GitHub Releases; empty when no native release ships.
+    pub(package) outline_atomics: bool, /// pass `-moutline-atomics` to C backend when LSE is absent
+    pub(package) dit: u8, /// PSTATE.DIT policy for `@constant_time` (`DIT_*`)
+    pub(package) sve_hwcap: bool, /// probe `SVE_HWCAP_BIT` at startup into `__sc_sve`
+    pub(package) mcpu: str<'static>, /// `-mcpu` override when features exceed baseline; empty uses `-march`
+    pub(package) apple_sdk: str<'static>,
+    pub(package) cenv: u8, /// row index in `bindgen::ctarget_data::ROWS`
     pub(package) release_asset: str<'static>,
-    /// Whether automatic software prefetch insertion for indirect gather/scatter loops is profitable
-    /// (`lir::ir::Package::sw_prefetch`). True on x86-64 and non-Apple AArch64; false on Apple Silicon
-    /// (hardware DMP + wide OoO ROB) and wasm32 (no-op).
-    pub(package) sw_prefetch: bool,
+    pub(package) sw_prefetch: bool, /// enable indirect gather/scatter software prefetch insertion
 }
 
 pub(package) const SDK_NONE: u8 = 0;
@@ -357,18 +156,12 @@ pub(package) const SYSROOT_ANDROID: u8 = 2;
 pub(package) const SYSROOT_MINGW: u8 = 3;
 pub(package) const SYSROOT_WASI: u8 = 4;
 
-/// Any name of letters, digits, `_`, `.` and `$`.
-pub(package) const SEC_PLAIN: u8 = 0;
-/// `segment,section` with up to three more parts, each part at most 16 bytes.
-pub(package) const SEC_MACHO: u8 = 1;
-/// A plain name for data only: every function is in the code section.
-pub(package) const SEC_DATA_ONLY: u8 = 2;
+pub(package) const SEC_PLAIN: u8 = 0; /// letters, digits, `_`, `.`, and `$`
+pub(package) const SEC_MACHO: u8 = 1; /// `segment,section` plus up to 3 parts, each <= 16 bytes
+pub(package) const SEC_DATA_ONLY: u8 = 2; /// plain data section name; all functions stay in code section
 
-/// GNU version script (`exports.map` + `-Wl,--version-script=`).
 pub(package) const EXP_VERSION_SCRIPT: u8 = 0;
-/// Mach-O exported symbol list (`exports.txt` + `-Wl,-exported_symbols_list,`).
 pub(package) const EXP_MACHO: u8 = 1;
-/// COFF module definition file (`exports.def`).
 pub(package) const EXP_COFF: u8 = 2;
 
 pub(package) const ISAS: [Isa; 3] = [
@@ -594,7 +387,7 @@ pub(package) const OBJFORMATS: [ObjFormat; 4] = [
     },
 ];
 
-// The `@platform` bit order: append only, since a mask bit and a `Platform` discriminant are an index.
+// Append-only: indices define `@platform` mask bits and `std::target::Platform` discriminants.
 pub(package) const OSES: [Os; 6] = [
     Os {
         name: "windows",
@@ -723,12 +516,10 @@ const OS_IOS: u8 = 4;
 const OS_ANDROID: u8 = 5;
 const NO_FEATURES: cf::CpuFeatureSet = cf::CpuFeatureSet { w: [0, 0] };
 
-// The features `names` (space-separated) of instruction set `isa`, closed under `implies`.
 const fn feats(names: str<'static>, isa: u8) cf::CpuFeatureSet {
     return cf::close(named(names, isa));
 }
 
-// The features `names` (space-separated) of instruction set `isa`.
 const fn named(names: str<'static>, isa: u8) cf::CpuFeatureSet {
     let mut s = NO_FEATURES;
     let mut a: usize = 0;
@@ -746,7 +537,6 @@ const fn named(names: str<'static>, isa: u8) cf::CpuFeatureSet {
     return s;
 }
 
-// A row with the facts most targets share: no `-mcpu`, no Apple SDK.
 const fn row(isa: u8, cc: u8, obj: u8, os: u8, triple: str<'static>, cenv: u8) Target {
     return Target {
         isa: isa,
@@ -791,7 +581,6 @@ const fn a64(t: Target, features: str<'static>) Target {
     return r;
 }
 
-// An Apple system's row: Apple's SDK, no SVE on any of its machines.
 const fn apple(t: Target, sdk: str<'static>) Target {
     let mut r = t;
     r.apple_sdk = sdk;
@@ -805,11 +594,9 @@ const fn apple(t: Target, sdk: str<'static>) Target {
     return r;
 }
 
-// The baselines: a macOS aarch64 machine is at least the M1 (Apple clang's default CPU, `apple-m1`), an
-// iOS one the A7 the iOS 13 floor allows; macOS x86_64 and the iOS simulator are `core2` (Apple clang's
-// default `penryn` adds SSE4.1, but GCC on Darwin and clang for deployment targets before 10.12 stop at
-// `core2`); Android x86_64 has its ABI's SSE4.2 and POPCNT; wasm32 has SIMD128, which every major engine
-// runs.
+// Baselines: macOS aarch64 assumes Apple M1 (`apple-m1`); iOS aarch64 assumes A7 (iOS 13 floor);
+// macOS x86_64 and iOS simulator stop at `core2` (Darwin GCC / pre-10.12 floor); Android x86_64
+// assumes ABI SSE4.2 + POPCNT; wasm32 assumes SIMD128.
 const fn targets() [Target; 11] {
     let mut mac_a64 = apple(
         a64(
@@ -837,7 +624,7 @@ const fn targets() [Target; 11] {
     let mut linux_a64 = a64(row(ISA_A64, CC_AAPCS, OBJ_ELF, OS_LINUX, "aarch64-unknown-linux-gnu", 5), "neon");
     linux_a64.release_asset = "super-c-linux-aarch64.tar.gz";
     linux_a64.run_time = "+lse,+rcpc;+lse,+rcpc,+cssc";
-    // The kernel's HWCAP_ATOMICS, HWCAP_LRCPC and HWCAP2_CSSC (arch/arm64/include/uapi/asm/hwcap.h).
+    // Linux `asm/hwcap.h`: HWCAP_ATOMICS (8), HWCAP_LRCPC (15), HWCAP2_CSSC (34).
     linux_a64.run_time_hwcap = [1u64 << 8 | 1u64 << 15, 0, 1u64 << 8 | 1u64 << 15, 1u64 << 34];
     linux_a64.dit = DIT_HWCAP;
     linux_a64.sve_hwcap = true;
@@ -881,11 +668,9 @@ const fn targets() [Target; 11] {
     ];
 }
 
-/// Every target, one row per (`Os`, `Isa`) pair the compiler builds for.
 pub(package) const TARGETS: [Target; 11] = targets();
 
-/// The index of the `TARGETS` row of operating system `os` and instruction set `isa` (`OSES` and
-/// `ISAS` indexes), or -1 when the pair is no target.
+/// Return the `TARGETS` index for `(os, isa)`, or -1 if unsupported.
 pub(package) const fn find(os: i32, isa: i32) i32 {
     let t: []Target = TARGETS;
     for i in 0..t.len() {
@@ -896,7 +681,6 @@ pub(package) const fn find(os: i32, isa: i32) i32 {
     return -1;
 }
 
-/// The `TARGETS` row of `os` and `isa`; none when the pair is no target.
 pub(package) const fn target_of(os: i32, isa: i32) Option<Target> {
     let k = find(os, isa);
     if k < 0 {
@@ -906,7 +690,7 @@ pub(package) const fn target_of(os: i32, isa: i32) Option<Target> {
     return Some(t[k as usize]);
 }
 
-// An unknown instruction set (`--arch` absent where no host decides it): 64-bit, no features of its own.
+// Fallback when `--arch` is absent and no host decides it: 64-bit with no ISA-specific features.
 const UNKNOWN_ISA: Isa = Isa {
     name: "",
     variant: "",
@@ -968,7 +752,6 @@ const UNKNOWN_ISA: Isa = Isa {
     intrinsics: "",
 };
 
-/// Instruction set `isa` (an `ISAS` index, or -1 for an unknown one).
 pub(package) const fn isa(isa: i32) Isa {
     let t: []Isa = ISAS;
     if isa < 0 || isa as usize >= t.len() {
@@ -977,14 +760,11 @@ pub(package) const fn isa(isa: i32) Isa {
     return t[isa as usize];
 }
 
-/// Operating system `os` (an `OSES` index).
 pub(package) const fn os(os: i32) Os {
     let t: []Os = OSES;
     return t[os as usize];
 }
 
-/// The object format of operating system `os`: every target of one system shares it.
-/// The calling convention of `(os, isa)`; the first one when the pair is no target.
 pub(package) const fn callconv_of(os: i32, isa: i32) CallConv {
     let c: []CallConv = CALLCONVS;
     let i = find(os, isa);
@@ -1037,8 +817,6 @@ const OS_VARIANTS: [str<'static>; 6] = os_words(true);
 const ISA_NAMES: [str<'static>; 3] = isa_words(false);
 const ISA_VARIANTS: [str<'static>; 3] = isa_words(true);
 
-/// The `@arch` names (`is_isa`) or the `@platform` names: a name's index is its bit in the attribute's
-/// mask, and the index of its `std::target` variant.
 pub(package) const fn axis_names(is_isa: bool) Slice<'static, str<'static>> {
     if is_isa {
         return ISA_NAMES;
@@ -1046,8 +824,6 @@ pub(package) const fn axis_names(is_isa: bool) Slice<'static, str<'static>> {
     return OS_NAMES;
 }
 
-/// The `std::target` enum variants of the `@arch` axis (`is_isa`) or the `@platform` axis, in
-/// `axis_names` order.
 pub(package) const fn axis_variants(is_isa: bool) Slice<'static, str<'static>> {
     if is_isa {
         return ISA_VARIANTS;
@@ -1055,7 +831,7 @@ pub(package) const fn axis_variants(is_isa: bool) Slice<'static, str<'static>> {
     return OS_VARIANTS;
 }
 
-/// The index of the `@platform` name (`is_isa` false) or `@arch` name `name`, -1 for an unknown name.
+/// Return the index of `name` on the `@arch` (`is_isa`) or `@platform` axis, or -1 if unknown.
 pub(package) const fn axis_index(name: str, is_isa: bool) i32 {
     let ns = axis_names(is_isa);
     for i in 0..ns.len() {
@@ -1066,7 +842,6 @@ pub(package) const fn axis_index(name: str, is_isa: bool) i32 {
     return -1;
 }
 
-/// The names of one axis for a diagnostic: `a, b, or c`.
 pub(package) fn axis_list(is_isa: bool) String {
     let ns = axis_names(is_isa);
     let n = ns.len();
@@ -1089,7 +864,6 @@ pub(package) fn axis_list(is_isa: bool) String {
     return s;
 }
 
-/// The CPU features every build for `os` and `isa` has, none when the pair is no target.
 pub(package) const fn baseline(os: i32, isa: i32) cf::CpuFeatureSet {
     return switch target_of(os, isa) {
         Some(t) => t.features,
@@ -1097,7 +871,6 @@ pub(package) const fn baseline(os: i32, isa: i32) cf::CpuFeatureSet {
     };
 }
 
-/// Whether every target of instruction set `isa` has feature `k` in its baseline.
 pub(package) const fn baseline_everywhere(k: usize, isa: i32) bool {
     let t: []Target = TARGETS;
     for i in 0..t.len() {
@@ -1108,21 +881,17 @@ pub(package) const fn baseline_everywhere(k: usize, isa: i32) bool {
     return true;
 }
 
-/// The predefined C macros outside the implementation's namespace, which a strict `-std=cN` removes on
-/// every target that defines them.
+/// Predefined non-implementation-namespace C macros undefined under strict `-std=cN`.
 pub(package) const STRICT_UNDEFINED: [str<'static>; 5] = ["linux", "unix", "WIN32", "WIN64", "WINNT"];
 
-/// The operating system the compiler runs on (an `OSES` index).
 pub(package) const fn host_os() i32 {
     return PLATFORM as i32;
 }
 
-/// The instruction set the compiler runs on (an `ISAS` index).
 pub(package) const fn host_isa() i32 {
     return ARCH as i32;
 }
 
-/// ASCII lowercase byte.
 pub(package) const fn asm_lower(c: u8) u8 {
     if c >= b'A' && c <= b'Z' {
         return c + 32;
@@ -1130,14 +899,12 @@ pub(package) const fn asm_lower(c: u8) u8 {
     return c;
 }
 
-/// Skip spaces and tabs at `*i`.
 pub(package) const fn asm_ws(s: str, i: &mut usize) {
     while *i < s.len() && (s.byte_at(*i) == b' ' || s.byte_at(*i) == b'\t') {
         *i += 1;
     }
 }
 
-/// Consume byte `c` after spaces; false when it is not next.
 pub(package) const fn asm_eat(s: str, i: &mut usize, c: u8) bool {
     let mut j = *i;
     asm_ws(s, &mut j);
@@ -1148,12 +915,10 @@ pub(package) const fn asm_eat(s: str, i: &mut usize, c: u8) bool {
     return false;
 }
 
-/// Whether `c` is an assembler identifier character (`allow_at`: include `@`).
 pub(package) const fn asm_is_ident(c: u8, first: bool, allow_at: bool) bool {
     return c >= b'a' && c <= b'z' || c >= b'A' && c <= b'Z' || c == b'_' || c == b'.' || c == b'$' || allow_at && c == b'@' || !first && c >= b'0' && c <= b'9';
 }
 
-/// The identifier at `*i` after spaces, empty when none.
 pub(package) const fn asm_word<'a>(s: str<'a>, i: &mut usize, allow_at: bool) str<'a> {
     asm_ws(s, i);
     let st = *i;
@@ -1163,8 +928,6 @@ pub(package) const fn asm_word<'a>(s: str<'a>, i: &mut usize, allow_at: bool) st
     return s.slice(st, *i);
 }
 
-/// Parse an integer literal at `*i`: optional leading `#` (`allow_hash`), optional sign (`allow_sign`),
-/// optional `0b` binary (`allow_bin`), and `0x` hex.
 pub(package) const fn asm_int(
     s: str,
     i: &mut usize,

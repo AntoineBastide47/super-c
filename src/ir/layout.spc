@@ -1,41 +1,35 @@
-// The target layout service: one pure implementation of size, alignment, field
-// offsets, and enum shape for every stage (constant evaluation today, C planning later). Layout is a
-// function of the type, the declaration attributes, and the TARGET data record -- never of host
-// `sizeof`. Results for concrete env-free types cache per (module, type); an active-query mark turns
-// a recursive by-value cycle into a clean not-layoutable answer instead of a runaway.
+// Target-driven type layout service: computes size, alignment, field offsets, and enum/niche
+// shapes from types, declaration attributes, and `Target` (never host `sizeof`), shared by CTFE,
+// C emission, and LIR lowering. Caches env-free concrete queries per `(module, type)` and breaks
+// recursive by-value cycles via an active-instantiation stack.
 import ast::ast as *;
 import module::loader as loader;
 import ir::interp as iri;
 import target::table as tgt;
 import std::spec::arith as arith;
 
-/// Immutable target data. Every supported target currently shares the flat C data model except for
-/// pointer width; new axes (endianness, aggregate rules) join here, not at call sites.
+/// Immutable target ABI parameters; pointer width is the only varying axis across current targets.
 pub(package) struct Target {
-    pub(package) ptr: u64, // pointer size == alignment
+    pub(package) ptr: u64, /// pointer size and alignment in bytes
 }
 
-/// The target record for a package's instruction set (a `target::table::ISAS` index; -1, unknown,
-/// lays out as 64-bit).
+/// Return the target layout parameters for `target::table::ISAS` index `arch` (`-1` defaults to 64-bit).
 pub(package) const fn target_for(arch: i32) Target {
     return Target { ptr: tgt::isa(arch).ptr_bytes };
 }
 
+/// Layout result: `unbound` marks an incomplete generic env; `big` marks overflow past target `isize::MAX`.
 pub(package) struct Layout {
     pub(package) ok: bool,
     pub(package) size: u64,
     pub(package) align: u64,
-    /// A failure because a generic parameter had no binding in the env: the query was asked
-    /// under an incomplete substitution, as opposed to a type no env can lay out.
     pub(package) unbound: bool,
-    /// A failure because the size exceeds the target's `isize::MAX`: no object can be that large.
     pub(package) big: bool,
 }
 
-/// One substitution frame for generic-parameter layout: parameter decls of `pmod` bound to argument
-/// types of `argm`. A lookup that misses this frame continues at `parent`; a bound argument is read
-/// under `penv`, the env it was written in (the emitter's substitution stack hides a binding's own
-/// group from its payload, so the two chains can differ).
+/// Generic substitution frame binding `pmod` parameters to `argm` argument types.
+/// Missing parameters walk `parent`; bound arguments evaluate under `penv`, which can differ when
+/// a substitution stack hides a binding's own group from its payload.
 pub(package) struct LayoutEnv {
     pub(package) parent: *const LayoutEnv,
     pub(package) penv: *const LayoutEnv,
@@ -51,57 +45,34 @@ struct LayoutAcc {
     pub(package) align: u64,
     pub(package) packed: bool,
     pub(package) is_union: bool,
-    pub(package) unbound: bool, // set by `ordered` on a failing member (see Layout.unbound)
-    pub(package) big: bool, // set by `ordered` on a member too large, or `acc_members` on a sum past u64 (see Layout.big)
+    pub(package) unbound: bool,
+    pub(package) big: bool,
 }
 
-/// A payload-carrying enum's C shape: `{ tag; union payload; }`, with a one-byte tag when
-/// `Ast::enum_tag_is_byte` holds and a 4-byte C enum tag otherwise. A niche enum (`niche`) is
-/// `{ union payload; }`: no tag, the payload at offset 0.
+/// Payload-carrying enum ABI shape: `{ tag; union payload; }` with 1-byte or 4-byte tag,
+/// or `{ union payload; }` at offset 0 when `niche` is true.
 pub(package) struct EnumLayout {
-    pub(package) unbound: bool, // see Layout.unbound
+    pub(package) unbound: bool,
     pub(package) ok: bool,
-    pub(package) payload_off: u64, // tag sits at 0
+    pub(package) payload_off: u64,
     pub(package) size: u64,
     pub(package) align: u64,
     pub(package) niche: bool,
 }
 
-// The niche of a payload enum of `Ast::niche_shape`: its `some` variant's payload keeps the
-// discriminant, and one value no payload holds of a word of the payload (`niche_word`) is `none`. Every
-// stage that lays out, reads or writes an enum (this service, the C emitter, the LIR lowering) decides it
-// the same way.
-/// No niche: the enum keeps its tag.
-pub(package) const NK_NONE: u8 = 0;
-/// The payload is a reference: never null.
-pub(package) const NK_REF: u8 = 1;
-/// The payload is a std `Box` of a value that is not `dyn`: its pointer is null only when it owns
-/// nothing (a `zeroed` seed or a box freed in place), and such a value reads as `none`.
-pub(package) const NK_BOX: u8 = 2;
-/// The payload is a `bool`: its byte is 0 or 1, and 2 is `none`.
-pub(package) const NK_BOOL: u8 = 3;
-/// The payload is a payload-less enum of implicit discriminants 0 to n - 1 that no C code reads, n below
-/// its integer's range: n is `none`.
-pub(package) const NK_ENUM: u8 = 4;
-/// The payload is a `str`, a `[]T` or a `[]mut T`: no view is `usize::MAX` elements long, and that
-/// length is `none`.
-pub(package) const NK_VIEW: u8 = 5;
-/// The payload is an integer pattern type (`u32 is 1..`) with a value outside its range (`pat_free`):
-/// that value is `none`. NK_IRANGE for a signed integer, whose `none` is sign-extended.
-pub(package) const NK_RANGE: u8 = 6;
-pub(package) const NK_IRANGE: u8 = 7;
-/// The payload is a variant pattern type (`Shape is Circle(..)`) of an enum with a tag: its value's tag
-/// is always the variant's, so another variant's tag is `none` (`variant_none`). NK_TAG for an enum
-/// with payloads (its tag member), NK_DISC for one without (the value itself).
-pub(package) const NK_TAG: u8 = 8;
-pub(package) const NK_DISC: u8 = 9;
-/// The payload is a variant pattern type of a niche enum (`Option<&T> is Some(_)`): the enum's niche
-/// word never holds its `none` (the `some` variant) or always does (the other one), so that value, or
-/// that value with its lowest bit flipped, is `none`. `Niche.pm`, `pt`: the payload's type.
-pub(package) const NK_NEST: u8 = 10;
+/// Niche classification shared identically by layout, C emission, and LIR lowering.
+pub(package) const NK_NONE: u8 = 0; /// no niche; explicit tag required
+pub(package) const NK_REF: u8 = 1; /// non-null reference (`0` is `none`)
+pub(package) const NK_BOX: u8 = 2; /// non-`dyn` `Box` pointer (`null` is `none`)
+pub(package) const NK_BOOL: u8 = 3; /// `bool` byte (`2` is `none`)
+pub(package) const NK_ENUM: u8 = 4; /// non-C payload-less enum (`variant_count` is `none`)
+pub(package) const NK_VIEW: u8 = 5; /// `str`/`[]T`/`[]mut T` length (`usize::MAX` is `none`)
+pub(package) const NK_RANGE: u8 = 6; /// unsigned integer range pattern with a free value
+pub(package) const NK_IRANGE: u8 = 7; /// signed integer range pattern (`none` sign-extended)
+pub(package) const NK_TAG: u8 = 8; /// variant pattern on tagged payload enum
+pub(package) const NK_DISC: u8 = 9; /// variant pattern on payload-less enum
+pub(package) const NK_NEST: u8 = 10; /// variant pattern on niche enum (`Niche.pm`/`pt` names payload)
 
-/// The declarations whose values keep a niche (`niche_kind`): the prelude `Box`, `Slice`, `SliceMut`
-/// and `str`.
 pub(package) struct NicheDecls {
     pub(package) boxd: loader::LookupHit,
     pub(package) slice: loader::LookupHit,
@@ -111,7 +82,6 @@ pub(package) struct NicheDecls {
 
 extend NicheDecls as Copy {}
 
-/// `NicheDecls` of package `p`.
 pub(package) fn niche_decls(p: &loader::Package) NicheDecls {
     return NicheDecls {
         boxd: p.prelude_lookup("Box", true),
@@ -121,16 +91,10 @@ pub(package) fn niche_decls(p: &loader::Package) NicheDecls {
     };
 }
 
-// Whether declaration `(m, n)` is `h`.
 const fn is_decl(h: loader::LookupHit, m: ModuleId, n: NodeId) bool {
     return h.node != NODE_NONE && h.mid == m && h.node == n;
 }
 
-/// The niche kind of a payload of concrete type `t` of `a` in package `p`. For NK_BOX the caller checks,
-/// under its own substitution, that the box's value is not `dyn`.
-/// `niche_kind` for a reader whose substitution folds a range pattern's const parameter bounds
-/// (`usize is 0..N`): such a type's kind is its range kind, and the folded niche (`range_niche`) may be
-/// none.
 pub(package) fn niche_kind_of(p: &loader::Package, a: &Ast, d: NicheDecls, t: TypeId) u8 {
     let y = *a.type_at(t);
     if y.kind == TypeKind::TYPE_BUILTIN && y.has_pat() && !a.type_concrete(y.pat()) {
@@ -143,8 +107,6 @@ pub(package) fn niche_kind_of(p: &loader::Package, a: &Ast, d: NicheDecls, t: Ty
     return niche_kind(p, a, d, t);
 }
 
-/// The niche of integer type `bt` limited to `lo..=hi` (each end open unless `has_lo`, `has_hi`):
-/// the value `range_free` finds, NO_NICHE when the range leaves none.
 pub(package) const fn range_niche(p: &loader::Package, bt: BuiltinType, lo: i128, hi: i128, has_lo: bool, has_hi: bool) Niche {
     let ptr32 = target_for(p.arch).ptr == 4;
     let mut v = i128::zero();
@@ -218,25 +180,20 @@ pub(package) fn niche_kind(p: &loader::Package, a: &Ast, d: NicheDecls, t: TypeI
     return NK_BOX;
 }
 
-/// A niche enum's niche (`niche_kind`): its kind, and the word of the payload that keeps the
-/// discriminant, its offset and size in bytes and the value of it that is `none` (every other value is
-/// `some`).
+/// Discriminant niche descriptor: payload byte offset, width, and sentinel bit pattern for `none`.
 pub(package) struct Niche {
     pub(package) kind: u8,
     pub(package) off: u32,
     pub(package) bytes: u32,
     pub(package) none: u64,
-    // NK_NEST: the payload's type and its pool, whose own niche word this one is.
     pub(package) pm: ModuleId,
     pub(package) pt: TypeId,
 }
 
 extend Niche as Copy {}
 
-/// No niche: the enum keeps its tag.
 pub(package) const NO_NICHE: Niche = Niche { kind: NK_NONE, off: 0, bytes: 0, none: 0 };
 
-/// The niche of kind `k` (`niche_kind`) of a payload of concrete type `t` of `a` in package `p`.
 pub(package) fn niche_of(p: &loader::Package, a: &Ast, k: u8, t: TypeId) Niche {
     let ptr = target_for(p.arch).ptr as u32;
     if k == NK_BOOL {
@@ -265,10 +222,8 @@ pub(package) fn niche_of(p: &loader::Package, a: &Ast, k: u8, t: TypeId) Niche {
     return Niche { kind: k, off: 0, bytes: ptr, none: 0 };
 }
 
-/// The tag variant `idx` of enum declaration `dn` of module `dm` carries (an `RV_DISCRIMINANT` read):
-/// its discriminant, an explicit value or the previous one's plus one, into `tag`; `neg` when one of
-/// the enum's tags is negative, so that a discriminant reads as i32, else u32. False when an explicit
-/// value does not fold.
+/// Compute the discriminant tag of variant `idx` in enum `(dm, dn)` into `tag` (`neg` set if any
+/// tag is negative, making reads `i32` rather than `u32`); returns false if an explicit value fails to fold.
 pub(package) fn variant_tag(p: &loader::Package, dm: ModuleId, dn: NodeId, idx: i64, tag: &mut i64, neg: &mut bool) bool {
     let da = p.module_ast_const(dm);
     let ms = da.ext(dn).aggregate.members;
@@ -294,9 +249,6 @@ pub(package) fn variant_tag(p: &loader::Package, dm: ModuleId, dn: NodeId, idx: 
     return true;
 }
 
-/// The `none` of a value of enum `(dm, dn)` whose tag is always variant `v`'s, `bytes` wide: the tag
-/// of the first other variant, else `v`'s plus one where the width holds it, as the bits the tag's
-/// store writes (sign-extended to 64). False when no value is free or a discriminant does not fold.
 pub(package) fn variant_none(p: &loader::Package, dm: ModuleId, dn: NodeId, v: i64, bytes: u32, out: &mut u64) bool {
     let n = p.module_ast_const(dm).ext(dn).aggregate.members.len as i64;
     let mut tag: i64 = 0;
@@ -323,10 +275,8 @@ pub(package) fn variant_none(p: &loader::Package, dm: ModuleId, dn: NodeId, v: i
     return true;
 }
 
-/// The integer a value of payload-less enum `dn` of module `dm` is (`Ast::enum_int`): the C enum, an
-/// `int`, for an `extern` enum and one C code reads (`Package::c_shaped`), else the smallest integer
-/// that holds its discriminants. 0 while an explicit discriminant is not checked yet. Every stage that
-/// lays out, reads or writes such an enum (this service, the C emitter, the LIR lowering) asks here.
+/// Return the integer width encoding for payload-less enum `(dm, dn)` (`0` if explicit discriminants
+/// are not yet checked); `extern` and C-read enums stay C `int`, others use the tightest integer.
 pub(package) fn bare_int(p: &loader::Package, dm: ModuleId, dn: NodeId) u8 {
     if c_enum(p, dm, dn) {
         return 4 | ENUM_INT_SIGNED;
@@ -334,18 +284,15 @@ pub(package) fn bare_int(p: &loader::Package, dm: ModuleId, dn: NodeId) u8 {
     return p.module_ast_const(dm).enum_int(dn);
 }
 
-// Whether enum `dn` of module `dm` keeps the C shape: it is `extern`, or C code reads it.
 fn c_enum(p: &loader::Package, dm: ModuleId, dn: NodeId) bool {
     return p.module_ast_const(dm).ext_agg(dn).is_extern || p.c_shaped.contains(&(dm as u64 << 32 | dn as u64));
 }
 
 const NONE: u32 = 0xFFFFFFFF;
 
-/// `Svc::ordered_prefix` of a type whose whole field list keeps its declared order.
+/// Sentinel from `ordered_prefix` indicating all fields retain their declared order.
 pub(package) const ORDER_ALL: u32 = 0xFFFFFFFF;
 
-/// One member in layout order (`Svc::ordered`): its position in the declaration's member list, its
-/// size and its alignment (1 in a `@packed` struct), and its offset (`place_members`).
 pub(package) struct MemberAt {
     pub(package) pos: u32,
     pub(package) size: u64,
@@ -355,23 +302,18 @@ pub(package) struct MemberAt {
 
 extend MemberAt as Copy {}
 
-// Recursion guard. A finite type stays far below it: instance arguments nest at most 256 levels
-// (the instance graph and the emitter refuse deeper ones) and a declaration holds at most 64 nested
-// aggregates by value (the checker's BYVAL_MAX_DEPTH), each level costing two steps here. Only a
-// type the checker already reported as infinite (a generic holding itself with a growing
-// argument) reaches it; the walk then fails instead of exhausting the stack.
+// Depth bound against checker-reported infinite generic instantiations; finite types stay far below
+// (`256` max instance nesting and `64` max by-value aggregate nesting).
 const MAX_DEPTH: i32 = 1024;
 
-/// Put members `ms[from..]` (in declared order, each with its size and alignment) in layout order: the
-/// first `prefix` stay, the rest follow stable by alignment, largest first. Every stage that lays out a
-/// struct's fields or a variant's payload orders them here (`Svc::ordered_prefix` gives `prefix`).
+/// Reorder `ms[from..]` into canonical layout order: keep the first `prefix` fields in place, then
+/// sort remaining fields stably by descending alignment.
 pub(package) fn sort_members(ms: &mut Vector<MemberAt>, from: usize, prefix: u32) {
     let end = ms.len();
     let first = from + pick(prefix as usize > end - from, end - from, prefix as usize);
     if end - first < 2 {
         return;
     }
-    // One pass per power of two, at most 64.
     let mut hi: u64 = 1;
     for k in first..end {
         hi = hi.max(ms[k].align);
@@ -392,8 +334,6 @@ pub(package) fn sort_members(ms: &mut Vector<MemberAt>, from: usize, prefix: u32
     ms.truncate(end);
 }
 
-// The size of members `ms[from..]` placed in their order, each at the next multiple of its alignment, rounded
-// up to the largest alignment; u64::MAX when it passes u64.
 const fn extent(ms: &Vector<MemberAt>, from: usize) u64 {
     let mut size: u64 = 0;
     let mut align: u64 = 1;
@@ -410,16 +350,14 @@ const fn extent(ms: &Vector<MemberAt>, from: usize) u64 {
     return round_up(size, align);
 }
 
-/// Place members `ms[from..]`, in layout order (`sort_members`), at their offsets: each at the next
-/// multiple of its alignment, or at 0 in a union; their extent and largest alignment into `size` and
-/// `align`. False when the size passes u64.
+/// Assign byte offsets to `ms[from..]` (all `0` for a union) and write total `size` and `align`;
+/// returns false on `u64` size overflow.
 pub(package) fn place_members(ms: &mut Vector<MemberAt>, from: usize, is_union: bool, size: &mut u64, align: &mut u64) bool {
     for k in from..ms.len() {
         let f = ms[k];
         if is_union {
             *size = size.max(f.size);
         } else {
-            // Each member is below isize::MAX, so only the running sum can pass u64.
             if *size > 0xFFFFFFFFFFFFFFFFu64 - f.align - f.size {
                 return false;
             }
@@ -432,7 +370,6 @@ pub(package) fn place_members(ms: &mut Vector<MemberAt>, from: usize, is_union: 
     return true;
 }
 
-// How many leading fields of `list` (struct members or a variant's payload) are `@ordered`.
 const fn field_prefix(ast: &Ast, list: NodeList) u32 {
     let mut n: u32 = 0;
     for i in 0..list.len {
@@ -448,7 +385,6 @@ const fn field_prefix(ast: &Ast, list: NodeList) u32 {
     return n;
 }
 
-/// `v` rounded up to a multiple of `a` (`a` <= 1: `v`).
 pub(package) const fn round_up(v: u64, a: u64) u64 {
     if a <= 1 {
         return v;
@@ -456,7 +392,6 @@ pub(package) const fn round_up(v: u64, a: u64) u64 {
     return (v + a - 1) / a * a;
 }
 
-// `round_up`: the least multiple of `a` at or above `v`.
 lemma round_up_holds(v: u64, a: u64)
     requires a >= 1 && v <= 0xFFFFFFFFFFFFFFFF - a
     ensures round_up(v, a) % a == 0 && v <= round_up(v, a) && round_up(v, a) < v + a
@@ -469,8 +404,6 @@ lemma round_up_holds(v: u64, a: u64)
     }
 }
 
-// `place_members`: a member of size `sz` and alignment `al` after `s` bytes starts at or past them, at a
-// multiple of its alignment, and the check against u64::MAX keeps its end in u64.
 lemma place_step(s: u64, al: u64, sz: u64)
     requires al >= 1 && al < 0x8000000000000000 && sz < 0x8000000000000000 && s <= 0xFFFFFFFFFFFFFFFF - al - sz
     ensures s <= round_up(s, al) && round_up(s, al) % al == 0 && round_up(s, al) <= 0xFFFFFFFFFFFFFFFF - sz
@@ -478,16 +411,12 @@ lemma place_step(s: u64, al: u64, sz: u64)
     round_up_holds(s, al);
 }
 
-// A power of two at most another divides it: a member's alignment divides its aggregate's, so each element
-// of an array of the aggregate (its size a multiple of that alignment) keeps every member aligned.
 @prove_exhaustive
 lemma pow2_divides(i: u32, j: u32)
     requires i <= j && j < 64
     ensures (1u64 << j) % (1u64 << i) == 0
 {}
 
-/// The frame that binds instance `it`'s arguments (types of module `argm`) to the generic
-/// parameters of its declaration in `da`, below `parent`.
 pub(package) fn inst_frame(da: &Ast, it: &TyInstance, argm: ModuleId, parent: *const LayoutEnv) LayoutEnv {
     let gens = da.ext(it.decl).aggregate.generics;
     let gl = da.list(gens);
@@ -530,9 +459,6 @@ fn closure_inst_frame(da: &Ast, it: &TyInstance, argm: ModuleId, parent: *const 
     return frame;
 }
 
-// `enum_shape`: the tag (a byte for at most 256 variants numbered in order, `ast::enum_tag_is_byte`, which
-// it holds; else 4 bytes) ends at or before the payload, which starts at a multiple of its alignment; the
-// size covers both and is a multiple of the enum's alignment.
 lemma enum_holds(tag: u64, n: u64, ua: u64, us: u64)
     requires (tag == 1 && n <= 256 || tag == 4) && ua >= 1 && ua < 0x100000000 && us < 0x100000000
     ensures tag != 1 || n == 0 || n - 1 <= 0xFF
@@ -567,7 +493,6 @@ lemma enum_holds(tag: u64, n: u64, ua: u64, us: u64)
     round_up_holds(round_up(tag, ua) + us, sa);
 }
 
-// Two multiples of `a` in `[v, v + a)` are equal.
 lemma multiple_unique(v: u64, a: u64, r: u64, m: u64)
     requires a >= 1 && v <= 0xFFFFFFFFFFFFFFFF - a
     requires v <= r && r < v + a && r % a == 0
@@ -584,7 +509,6 @@ lemma multiple_unique(v: u64, a: u64, r: u64, m: u64)
     }
 }
 
-// Divisibility is transitive on positive `u64`s.
 lemma divides_trans(r: u64, m: u64, d: u64)
     requires m >= 1 && d >= 1 && r % m == 0 && m % d == 0
     ensures r % d == 0
@@ -596,7 +520,6 @@ lemma divides_trans(r: u64, m: u64, d: u64)
     arith::mod_unique(r as int, q as int * k as int, 0, d as int);
 }
 
-// `round_up` is idempotent on multiples of `a`.
 lemma round_up_idempotent(v: u64, a: u64)
     requires a >= 1 && v <= 0xFFFFFFFFFFFFFFFF - a && v % a == 0
     ensures round_up(v, a) == v
@@ -605,7 +528,6 @@ lemma round_up_idempotent(v: u64, a: u64)
     multiple_unique(v, a, round_up(v, a), v);
 }
 
-// `round_up` is monotone in `v`.
 lemma round_up_monotone(v1: u64, v2: u64, a: u64)
     requires a >= 1 && v1 <= v2 && v2 <= 0xFFFFFFFFFFFFFFFF - a
     ensures round_up(v1, a) <= round_up(v2, a)
@@ -618,7 +540,6 @@ lemma round_up_monotone(v1: u64, v2: u64, a: u64)
     }
 }
 
-// Power-of-two bit-mask rounding yields a multiple of `2^k` in `[v, v + 2^k)`.
 lemma mask_round_holds(v: u64, k: u32)
     requires k < 64 && v <= 0xFFFFFFFFFFFFFFFF - (1u64 << k)
     ensures (v + (1u64 << k) - 1 & ~((1u64 << k) - 1)) % (1u64 << k) == 0
@@ -634,7 +555,6 @@ lemma mask_round_holds(v: u64, k: u32)
     arith::mod_unique(m as int, (m >> k) as int, 0, a as int);
 }
 
-// `round_up` for a power-of-two alignment equals the bit-mask rounding formula `(v + a - 1) & ~(a - 1)`.
 lemma round_up_pow2_eq(v: u64, k: u32)
     requires k < 64 && v <= 0xFFFFFFFFFFFFFFFF - (1u64 << k)
     ensures round_up(v, 1u64 << k) == (v + (1u64 << k) - 1 & ~((1u64 << k) - 1))
@@ -645,7 +565,6 @@ lemma round_up_pow2_eq(v: u64, k: u32)
     multiple_unique(v, a, round_up(v, a), v + a - 1 & ~(a - 1));
 }
 
-// The maximum of two power-of-two alignments is a power of two divisible by both.
 @prove_exhaustive
 lemma pow2_max_divides(i: u32, j: u32)
     requires i < 64 && j < 64
@@ -654,8 +573,6 @@ lemma pow2_max_divides(i: u32, j: u32)
     ensures (1u64 << i).max(1u64 << j) % (1u64 << j) == 0
 {}
 
-// Two consecutive struct fields placed by `place_members` have aligned, monotone, non-overlapping spans,
-// and the tail-padded aggregate size covers both and is a multiple of the aggregate alignment.
 lemma struct_fields_nonoverlap(s: u64, al1: u64, sz1: u64, al2: u64, sz2: u64, agg_al: u64)
     requires al1 >= 1 && al2 >= 1 && agg_al >= 1
     requires al1 < 0x100000000 && al2 < 0x100000000 && agg_al < 0x100000000
@@ -673,8 +590,6 @@ lemma struct_fields_nonoverlap(s: u64, al1: u64, sz1: u64, al2: u64, sz2: u64, a
     round_up_holds(end2, agg_al);
 }
 
-// Union layout: `round_up(max(sz1, sz2), max(2^i, 2^j))` covers both variants and is divisible by both
-// variants' alignments.
 lemma union_layout_holds(sz1: u64, i: u32, sz2: u64, j: u32)
     requires i < 32 && j < 32 && sz1 < 0x100000000 && sz2 < 0x100000000
     ensures round_up(sz1.max(sz2), (1u64 << i).max(1u64 << j)) >= sz1
@@ -698,9 +613,6 @@ lemma union_layout_holds(sz1: u64, i: u32, sz2: u64, j: u32)
     arith::mod_unique(r as int, q as int * d2 as int, 0, a2 as int);
 }
 
-// Array layout (`TYPE_ARRAY`): under the `n <= u64::MAX / elem_sz` guard, `n * elem_sz` does not overflow
-// `u64`, every element `idx < n` starts at a multiple of `elem_al`, consecutive elements do not overlap,
-// and total array size is a multiple of `elem_al`.
 lemma array_layout_holds(elem_sz: u64, elem_al: u64, n: u64, idx: u64)
     requires elem_al >= 1 && elem_sz >= 1 && elem_sz % elem_al == 0
     requires n <= 0xFFFFFFFFFFFFFFFFu64 / elem_sz && idx < n
@@ -717,9 +629,6 @@ lemma array_layout_holds(elem_sz: u64, elem_al: u64, n: u64, idx: u64)
     arith::mul_le(idx as int + 1, n as int, elem_sz as int);
 }
 
-// Tagged enum alignment divisibility: for a power-of-two payload alignment `2^k` and tag size 1 or 4,
-// the enum's alignment `max(tag, 2^k)` is divisible by both `tag` and `2^k`, and the total enum size is
-// divisible by both.
 lemma enum_align_divides(tag: u64, k: u32, us: u64)
     requires (tag == 1 || tag == 4) && k < 32 && us < 0x100000000
     ensures round_up(round_up(tag, 1u64 << k) + us, tag.max(1u64 << k)) % tag == 0
@@ -742,27 +651,22 @@ lemma enum_align_divides(tag: u64, k: u32, us: u64)
     divides_trans(r, sa, ua);
 }
 
+/// Stateful layout cache and query service bound to one `Package`.
+/// `moved`, `resized`, and `offsets` record `(module << 32 | node)` declarations whose layout order
+/// changed or whose offsets were observed (freezing them against later C-layout changes).
 pub(package) struct Svc {
     pub(package) pkg: *const loader::Package,
-    cache: Map<u64, Layout>, // (module << 32 | type) -> layout (env-free concrete only)
-    active: Vector<u64>, // aggregate instantiations under query (declaration and arguments): cycle mark
-    steps: Vector<ConstStep>, // `steps_hold` scratch
-    // `ordered`'s members, a stack: each query appends its own above its callers' and truncates back.
+    cache: Map<u64, Layout>,
+    active: Vector<u64>,
+    steps: Vector<ConstStep>,
     ms: Vector<MemberAt>,
-    pending: u32, // answers that read a constant-expression attribute not evaluated yet: never cached
-    /// The declarations (`module << 32 | node`) whose members a layout of this service put in another order
-    /// than the declared one (`moved`), those of them whose size the order changed (`resized`), and those
-    /// whose field offsets a query read (`offsets`): what may no longer change (`driver::emit::mark_c_reads`).
+    pending: u32,
     pub(package) moved: Set<u64>,
     pub(package) resized: Set<u64>,
     pub(package) offsets: Set<u64>,
-    /// The compile-time evaluation this service answers for (null: none). A member of an item the
-    /// reader does not see checked (`Interp::visible_node`) is pending.
     pub(package) ev: *const iri::Interp,
-    nd: NicheDecls, // looked up on the first niche query (`box_on`)
+    nd: NicheDecls,
     box_on: bool,
-    /// Lay out a generic parameter no env binds as its default, when that names a struct or enum without
-    /// generic parameters: the layout of a generic declaration's default instance (LSP hover).
     pub(package) defaults: bool,
 }
 
@@ -786,8 +690,6 @@ extend Svc {
         };
     }
 
-    // `t` of `m` with its generic parameters followed through `env` (as `layout_raw` binds them):
-    // the type and the env its own parameters resolve under.
     fn ground(
         self: &Self,
         m: ModuleId,
@@ -823,7 +725,6 @@ extend Svc {
         return false;
     }
 
-    // Whether a payload of type `t` of `m` under `env` keeps a niche (`niche_kind`).
     fn niche_on(self: &mut Self, m: ModuleId, t: TypeId, env: *const LayoutEnv, depth: i32) bool {
         let mut rm: ModuleId = 0;
         let mut rt = TYPE_NONE;
@@ -835,7 +736,6 @@ extend Svc {
             self.nd = niche_decls(self.p());
             self.box_on = true;
         }
-        // A range pattern type whose const parameter bounds `renv` folds (`usize is 0..N`).
         let ry = *self.a(rm).type_at(rt);
         if ry.has_pat() && (self.a(rm).type_at(ry.pat()).qualifier & PK_VARIANT) != 0 && niche_kind(
             self.p(),
@@ -874,8 +774,6 @@ extend Svc {
         return self.ground(rm, it.args[0], renv, depth + 1, &mut vm, &mut vt, &mut venv) && self.a(vm).type_at(vt).kind != TypeKind::TYPE_DYN;
     }
 
-    // Whether variant pattern type `(m, t)` under `env` keeps a niche (`NK_TAG`, `NK_DISC`, `NK_NEST`): an
-    // enum whose own niche word or tag has a free value.
     fn variant_niche_on(self: &mut Self, m: ModuleId, t: TypeId, env: *const LayoutEnv, depth: i32) bool {
         let y = *self.a(m).type_at(t);
         let v = self.a(m).type_at(self.a(m).type_at(y.pat()).as_data.arr.elem).as_data.value;
@@ -913,8 +811,7 @@ extend Svc {
         return el.ok && variant_none(self.p(), dm, dn, v, pick(self.a(dm).enum_tag_is_byte(dn), 1u32, 4u32), &mut none);
     }
 
-    /// Drop every cached answer: the keys name type ids of one publication, so a checkpoint that
-    /// renumbers them (and restarts every module's provisional ids) invalidates the whole cache.
+    /// Clear the layout cache after a checkpoint that renumbers provisional `TypeId`s.
     pub(package) fn reset(self: &mut Self) {
         self.cache.clear();
     }
@@ -939,9 +836,6 @@ extend Svc {
         return self.a(m).attr_of(decl, kind);
     }
 
-    // The layout of aggregate or payload member `mid` (a field, or a tuple member's type node), from
-    // its recorded type (`Ast::member_ty`): a field's own record is what the declaration's check
-    // writes, while its annotation's type is recorded only when something resolves the annotation.
     fn member_layout(self: &mut Self, m: ModuleId, mid: NodeId, env: *const LayoutEnv, depth: i32) Layout {
         let ast = self.a(m);
         if !ast.valid(mid) {
@@ -953,16 +847,12 @@ extend Svc {
         }
         let t = ast.member_ty(mid);
         if t == TYPE_NONE {
-            // The declaration's check has not recorded the member yet: the layout is not known yet.
             self.pending += 1;
             return Layout { ok: false };
         }
         return self.layout_of(m, t, env, depth);
     }
 
-    // The element count of array length type `lt` (pool `m`) under `env`: a count, a const
-    // parameter's bound argument, or a linear form over such arguments; -1 when a parameter is
-    // unbound, the form names a module constant, or the value is no array length.
     fn len_of(self: &Self, m: ModuleId, lt: TypeId, env: *const LayoutEnv, depth: i32) i64 {
         let mut v = i128::zero();
         if !self.cval_of(m, lt, env, depth, &mut v) {
@@ -971,7 +861,6 @@ extend Svc {
         return len_count(v);
     }
 
-    // The exact value of const type `lt` (pool `m`) under `env` (`len_of`); false when it does not fold.
     fn cval_of(self: &Self, m: ModuleId, lt: TypeId, env: *const LayoutEnv, depth: i32, out: &mut i128) bool {
         if depth > MAX_DEPTH {
             return false;
@@ -1002,12 +891,9 @@ extend Svc {
                 return false;
             }
         }
-        // A value outside the form's types is no value: the instantiation is an error.
         return l.finish(sum, self.tgt().ptr == 4, out);
     }
 
-    // Whether the const-generic steps of aggregate `dn` (module `dm`, `Ast::steps_of`) hold under
-    // `env`: the written member types compute each of them.
     fn steps_hold(self: &mut Self, dm: ModuleId, dn: NodeId, env: *const LayoutEnv) bool {
         let mut ss = replace(&mut self.steps, Vector::<ConstStep>::new());
         unsafe (*self.p().module_ast_ptr(dm)).steps_of(dn, &mut ss);
@@ -1037,9 +923,6 @@ extend Svc {
         return ok;
     }
 
-    // The value of const parameter `pd` (module `pm`) under `env`, innermost frame first; an
-    // argument reads under the env it was written in, and one unbound there falls back to the
-    // next-outer binding of the same parameter (as `layout_of` resolves a type parameter).
     fn param_val(self: &Self, pm: ModuleId, pd: NodeId, env: *const LayoutEnv, depth: i32, out: &mut i128) bool {
         let mut e = env;
         while e != null {
@@ -1060,8 +943,8 @@ extend Svc {
         return false;
     }
 
-    /// Size/align of `(m, t)` under the target data model; not-ok = not layoutable (opaque, header
-    /// struct or union, unbound generic, recursive by-value cycle).
+    /// Compute size and alignment of `(m, t)` under the target ABI (`ok == false` if opaque, header,
+    /// unbound generic, or recursive by-value cycle).
     pub(package) fn layout(self: &mut Self, m: ModuleId, t: TypeId) Layout {
         return self.layout_of(m, t, null, 0);
     }
@@ -1074,8 +957,7 @@ extend Svc {
             return Layout { ok: false };
         }
         let cacheable = env == null && self.a(m).type_concrete(t);
-        // mixed: unmixed (module << 32 | type) keys collide across modules under the identity
-        // u64 hash, and this cache sits on the emitter's storage-elision hot path
+        // Mix `(module << 32 | type)` because unmixed keys collide across modules under identity u64 hashing.
         let key = skey_mix(0, m as u64 << 32 | t as u64);
         if cacheable {
             let hit = self.cache.get(&key);
@@ -1159,13 +1041,10 @@ extend Svc {
             return Layout { ok: true, size: w, align: w };
         }
         if y.kind == TypeKind::TYPE_DYN {
-            // `&dyn I`, `&mut dyn I` and `Box<dyn I>`: the data pointer and the vtable pointer.
             let w = self.tgt().ptr;
             return Layout { ok: true, size: 2 * w, align: w };
         }
         if y.kind == TypeKind::TYPE_OPAQUE {
-            // A register type (`@value(size, align)`) and a C value (`@layout(size, align)`) state
-            // their layout; any other opaque type has none the compiler knows.
             if !self.has_ast(y.module) {
                 return Layout { ok: false };
             }
@@ -1190,8 +1069,6 @@ extend Svc {
                 return Layout { ok: false, unbound: el.unbound, big: el.big };
             }
             if el.size == 0 {
-                // A zero-sized element gives size 0 for every length (and keeps the element
-                // alignment for enclosing aggregates).
                 return Layout { ok: true, size: 0, align: el.align };
             }
             let mut n = y.as_data.arr.len as i64;
@@ -1202,13 +1079,11 @@ extend Svc {
                 }
             }
             if n as u64 > 0xFFFFFFFFFFFFFFFFu64 / el.size {
-                return Layout { ok: false, big: true }; // length * element overflow: unrepresentable
+                return Layout { ok: false, big: true };
             }
             return Layout { ok: true, size: el.size * n as u64, align: el.align };
         }
         if y.is_vec() {
-            // A mask is the smallest unsigned integer holding its lane bits; a vector its lanes,
-            // aligned to `max(alignof(T), min(size, 16))` on every target and feature set.
             let n = self.len_of(m, y.as_data.arr.len, env, depth + 1);
             let el = self.layout_of(m, y.as_data.arr.elem, env, depth + 1);
             if n < 0 || !el.ok {
@@ -1235,8 +1110,6 @@ extend Svc {
                 let ev = unsafe &*e;
                 for i in 0..ev.n {
                     if ev.pmod == y.module && ev.params[i as usize] == y.as_data.decl {
-                        // An argument unbound in its own env falls back to the next-outer binding
-                        // of the same parameter, as the emitter's substitution lookup does.
                         let r = self.layout_of(ev.argm, ev.args[i as usize], ev.penv, depth + 1);
                         if r.ok || !r.unbound {
                             return r;
@@ -1275,9 +1148,6 @@ extend Svc {
         return Layout { ok: false };
     }
 
-    // A closure with captures is its env struct, by value (`Mangler::env_field`): a field per capture
-    // of nonzero size, a pointer for one the body mutates or borrows; one byte when every capture is
-    // zero-sized.
     fn env_layout(self: &mut Self, m: ModuleId, tys: &Vector<TypeId>, by_ref: u64, env: *const LayoutEnv, depth: i32) Layout {
         let w = self.tgt().ptr;
         let mut size: u64 = 0;
@@ -1293,7 +1163,6 @@ extend Svc {
             if (by_ref >> k as u64 & 1u64) != 0 {
                 fl = Layout { ok: true, size: w, align: w };
             }
-            // Each capture is below isize::MAX, so only the running sum can pass u64.
             if size > 0xFFFFFFFFFFFFFFFFu64 - fl.align - fl.size {
                 return Layout { ok: false, big: true };
             }
@@ -1306,9 +1175,8 @@ extend Svc {
         return Layout { ok: true, size: round_up(size, align), align: align };
     }
 
-    /// How many leading fields of struct `dn` (module `dm`) keep their declared positions: ORDER_ALL for a
-    /// union, a header type, a `@packed` or `@ordered` struct and one C code reads (`Package::c_shaped`),
-    /// else its leading `@ordered` fields. The others follow by alignment, largest first.
+    /// Return the leading field count of `(dm, dn)` that keeps declared order (`ORDER_ALL` for unions,
+    /// header types, `@packed`/`@ordered` structs, and C-read types).
     pub(package) fn ordered_prefix(self: &Self, dm: ModuleId, dn: NodeId) u32 {
         let ast = self.a(dm);
         let agg = ast.ext_agg(dn);
@@ -1322,7 +1190,6 @@ extend Svc {
         return field_prefix(ast, agg.members);
     }
 
-    /// `ordered_prefix` of payload `pl` of a variant of enum `dn` (module `dm`).
     pub(package) fn payload_prefix(self: &Self, dm: ModuleId, dn: NodeId, pl: NodeList) u32 {
         if self.p().c_shaped.contains(&(dm as u64 << 32 | dn as u64)) {
             return ORDER_ALL;
@@ -1330,10 +1197,6 @@ extend Svc {
         return field_prefix(self.a(dm), pl);
     }
 
-    // The members of `list` (of declaration `dn` of module `dm`; fields alone unless `all`, a tuple's or a
-    // payload's type nodes) in layout order under `env`, appended to `ms` from the returned base: the first
-    // `prefix` in declared order, the rest stable by alignment, largest first; alignment 1 when `packed`.
-    // NONE when a member has no layout (its flags in `acc`). The caller truncates `ms` to the base.
     fn ordered(
         self: &mut Self,
         dm: ModuleId,
@@ -1352,7 +1215,6 @@ extend Svc {
             if !all && self.a(dm).at_const(mid).kind != NodeKind::NODE_FIELD {
                 continue;
             }
-            // A member's own query stacks its members above these and truncates back before returning.
             let fl = self.member_layout(dm, mid, env, depth);
             if !fl.ok {
                 acc.unbound = fl.unbound;
@@ -1376,8 +1238,6 @@ extend Svc {
         return base as u32;
     }
 
-    // Accumulate the members `ordered` stacked from `base` into `acc`, each member's offset into its
-    // entry; false (`acc.big`) when the size passes u64.
     fn acc_members(self: &mut Self, acc: &mut LayoutAcc, base: u32) bool {
         if !place_members(&mut self.ms, base as usize, acc.is_union, &mut acc.size, &mut acc.align) {
             acc.big = true;
@@ -1387,8 +1247,7 @@ extend Svc {
     }
 
     fn aggregate_layout(self: &mut Self, dm: ModuleId, dn: NodeId, env: *const LayoutEnv, depth: i32) Layout {
-        // The mark names the instantiation, not the declaration: `W<W<i32>>` holds `W<i32>`, which
-        // is no cycle. A repeated argument list re-entered under the same declaration is one.
+        // Key cycles by instantiation `(dm, dn, args)`, not declaration alone, so finite nesting like `W<W<i32>>` succeeds.
         let mut key = skey_mix(0, dm as u64 << 32 | dn as u64);
         if env != null {
             let ev = unsafe &*env;
@@ -1399,7 +1258,7 @@ extend Svc {
         }
         for i in 0..self.active.len() {
             if self.active[i] == key {
-                return Layout { ok: false }; // recursive by-value cycle
+                return Layout { ok: false };
             }
         }
         self.active.push(key);
@@ -1440,8 +1299,8 @@ extend Svc {
         if !ok {
             return Layout { ok: false, unbound: acc.unbound, big: acc.big };
         }
-        // `std::int::Int<128>` and `UInt<128>` match C's `__int128` 16-byte natural alignment.
         if !acc.packed && env != null {
+            // `std::int::Int<128>` and `UInt<128>` match C `__int128` 16-byte natural alignment.
             let ev = unsafe &*env;
             if ev.n == 1 {
                 let pth = self.p().modules.at(dm as usize).path.as_str();
@@ -1460,7 +1319,6 @@ extend Svc {
         if let Some(al) = ast.attr_ref(dn, AttrKind::ATTR_ALIGN) {
             let mut v = al.arg as u64;
             if al.expr {
-                // Evaluated by the declaration's own check: before it, the layout is not known yet.
                 let av = ast.attr_value(dn, AttrKind::ATTR_ALIGN);
                 if !av.ok {
                     self.pending += 1;
@@ -1478,13 +1336,11 @@ extend Svc {
         return Layout { ok: true, size: round_up(acc.size, acc.align), align: acc.align };
     }
 
-    // A payload enum's shape under `env` (a payload-less enum is its integer, `bare_int`).
     fn enum_shape(self: &mut Self, dm: ModuleId, dn: NodeId, env: *const LayoutEnv, depth: i32) EnumLayout {
         let ap = self.p().module_ast_const(dm);
         let ast = ap;
         let ms = ast.ext(dn).aggregate.members;
         if !ast.enum_has_payload(dn) {
-            // An explicit discriminant's integer is known once the enum's check recorded it.
             let b = if !c_enum(self.p(), dm, dn) && ast.enum_explicit(dn) && self.ev != null && !unsafe (&*self.ev).visible_node(
                 dm,
                 dn,
@@ -1550,7 +1406,7 @@ extend Svc {
         return EnumLayout { ok: true, payload_off: poff, size: round_up(ssize, salign), align: salign };
     }
 
-    /// The byte offset of field decl `fdecl` inside `(m, t)` (structs and struct instances), or -1.
+    /// Return byte offset of field `fdecl` in struct `(m, t)`, or `-1` if unlayoutable or absent.
     pub(package) fn field_offset(self: &mut Self, m: ModuleId, t: TypeId, fdecl: NodeId) i64 {
         let y = *self.a(m).type_at(t);
         let mut dm: ModuleId = 0;
@@ -1572,20 +1428,15 @@ extend Svc {
         return self.offset_in(dm, dn, env, fdecl);
     }
 
-    /// The layout of the struct or union `dn` of module `dm`, which has no generic parameters (`defaults`:
-    /// none without a default that decides the layout).
     pub(package) fn decl_layout(self: &mut Self, dm: ModuleId, dn: NodeId) Layout {
         return self.aggregate_layout(dm, dn, null, 0);
     }
 
-    /// The byte offset of field `fdecl` of the struct or union `dn` of module `dm`, which has no
-    /// generic parameters (`defaults`: none without a default that decides the layout); -1 when it has
-    /// no layout.
+    /// Return byte offset of field `fdecl` in non-generic aggregate `(dm, dn)`, or `-1` on failure.
     pub(package) fn decl_field_offset(self: &mut Self, dm: ModuleId, dn: NodeId, fdecl: NodeId) i64 {
         return self.offset_in(dm, dn, null, fdecl);
     }
 
-    // The byte offset of field `fdecl` of declaration `(dm, dn)` under `env`, or -1.
     fn offset_in(self: &mut Self, dm: ModuleId, dn: NodeId, env: *const LayoutEnv, fdecl: NodeId) i64 {
         let ast = self.p().module_ast_const(dm);
         if ast.at_const(dn).kind != NodeKind::NODE_STRUCT {
@@ -1605,8 +1456,6 @@ extend Svc {
         return r;
     }
 
-    // The fields of struct or union `(dm, dn)` under `env` in layout order with their offsets, stacked on
-    // `ms` from the returned base (NONE without a layout); the caller truncates.
     fn members(self: &mut Self, dm: ModuleId, dn: NodeId, env: *const LayoutEnv) u32 {
         self.offsets.insert(dm as u64 << 32 | dn as u64);
         let agg = self.a(dm).ext_agg(dn);
@@ -1630,7 +1479,6 @@ extend Svc {
         return base;
     }
 
-    /// `decl_members` of struct, union or tuple type `(m, t)`. False when it has no layout.
     pub(package) fn struct_members(self: &mut Self, m: ModuleId, t: TypeId, out: &mut Vector<MemberAt>) bool {
         let y = *self.a(m).type_at(t);
         if y.kind == TypeKind::TYPE_STRUCT {
@@ -1647,9 +1495,6 @@ extend Svc {
         return self.decl_members(it.module, it.decl, &frame, out);
     }
 
-    /// The members of struct, union or tuple declaration `(dm, dn)` under `env` in layout order into `out`:
-    /// each one's position in the declaration's member list, size, alignment and offset. False when it
-    /// has no layout.
     pub(package) fn decl_members(
         self: &mut Self,
         dm: ModuleId,
@@ -1668,7 +1513,6 @@ extend Svc {
         return true;
     }
 
-    /// The C shape of a payload enum `(m, t)`; `ok` false for non-enums or unlayoutable payloads.
     pub(package) fn enum_layout(self: &mut Self, m: ModuleId, t: TypeId) EnumLayout {
         let y = *self.a(m).type_at(t);
         if y.kind == TypeKind::TYPE_ENUM {
@@ -1689,9 +1533,8 @@ extend Svc {
         return EnumLayout { ok: false };
     }
 
-    /// The bytes a value of variant `vdecl` of enum `(m, t)` occupies from the value's start: its
-    /// tag and its own payload. The whole value for a niche enum (the payload holds the discriminant)
-    /// and for an enum without payloads; -1 when `(m, t)` has no layout.
+    /// Return the bytes occupied by variant `vdecl` from the start of enum `(m, t)` (full enum size for
+    /// niche or payload-less enums), or `-1` when `(m, t)` has no layout.
     pub(package) fn variant_extent(self: &mut Self, m: ModuleId, t: TypeId, vdecl: NodeId) i64 {
         let y = *self.a(m).type_at(t);
         let mut frame = LayoutEnv { parent: null, pmod: 0, argm: m, n: 0 };

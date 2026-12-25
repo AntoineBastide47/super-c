@@ -1,10 +1,7 @@
-// The stable C ABI of the compiler API (`sdk/libsuperc.h`): opaque sessions and results over the native
-// facade, built into `libsuperc` by a library target whose root imports this module. Every function returns a
-// status that maps one to one to `api::errors::Code` (0: success). A read takes the generation the caller
-// read from `superc_session_generation`; one that is not the session's current generation is
-// `SUPERC_STALE_HANDLE`, since C cannot borrow-check a view against a change. Strings are a pointer and a
-// byte length, UTF-8; a result owns the strings its items point at until `superc_result_free`. The ABI is no
-// security boundary: an embedder shares the compiler's address space.
+// C ABI facade (`superc_*` exports and versioned `TableV1` dispatch table) for the Compiler API.
+// Every exported function returns `0` on success or `Code as i32 + 1` on error (detailed message via
+// `superc_session_error`). Strings are `(ptr, len)` UTF-8 pairs; result handles (`Res`) own all
+// backing string storage returned by `superc_result_text` / `superc_result_item` until `superc_result_free`.
 import api::errors as *;
 import api::session as ses;
 import api::syntax as syn;
@@ -12,16 +9,15 @@ import api::semantic as sem;
 import api::source as *;
 import utils::diag_codes as dc;
 
-/// The function table versions this library fills (`superc_api_table`).
+/// Version number of `TableV1` accepted by `superc_api_table`.
 pub const TABLE_V1: u32 = 1;
 
-/// `superc_session`: a session and the message of its last failed call.
+/// Opaque heap-allocated session handle returned by `superc_session_open_*` and freed by `superc_session_free`.
 pub struct Handle {
     s: ses::Session,
     err: String,
 }
 
-// One item of a result: a location, a severity and code for a diagnostic, and a text.
 struct ResItem {
     pub file: String,
     pub start: u32,
@@ -31,14 +27,14 @@ struct ResItem {
     pub text: String,
 }
 
-/// `superc_result`: a text and items.
+/// Opaque heap-allocated result handle owning text and item strings until `superc_result_free`.
 pub struct Res {
     text: String,
     items: Vector<ResItem>,
 }
 
-/// `superc_item`: what `superc_result_item` writes. The caller sets `size` to the size it was compiled with;
-/// the library writes no field past it.
+/// C-ABI diagnostic or location record populated by `superc_result_item`.
+/// Caller must initialize `size >= sizeof(CItem)` before calling; string pointers borrow `Res`.
 pub struct CItem {
     pub size: u32,
     pub api_version: u32,
@@ -52,12 +48,10 @@ pub struct CItem {
     pub text_len: usize,
 }
 
-// The status of `code`: its position in `Code`, plus one (0 is success).
 const fn status(code: Code) i32 {
     return code as i32 + 1;
 }
 
-// A string view of C bytes `p[0..n]`; empty for a null pointer.
 const fn view<'a>(p: *const u8, n: usize) str<'a> {
     if p == null || n == 0 {
         return "";
@@ -65,7 +59,6 @@ const fn view<'a>(p: *const u8, n: usize) str<'a> {
     return unsafe str::from_raw(p, n);
 }
 
-// `v` moved to the heap, as the handle C keeps.
 fn to_heap<T>(v: T) *mut T {
     let mut g = Global {};
     let p = (unsafe g.alloc(sizeof(T), alignof(T))) as *mut T;
@@ -73,13 +66,10 @@ fn to_heap<T>(v: T) *mut T {
     return p;
 }
 
-// A handle C gives back to its free function: null, or the block `to_heap` gave it. The header states that
-// each handle is freed once, by its own free function; a C call carries no clause.
 @trusted
 lemma c_handle<T>(p: *mut T)
     ensures p == null || Global::owns(p, sizeof(T), alignof(T));
 
-// The value of handle `p`, its heap block released.
 fn from_heap<T>(p: *mut T) T
     requires Global::owns(p, sizeof(T), alignof(T))
 {
@@ -89,20 +79,17 @@ fn from_heap<T>(p: *mut T) T
     return v;
 }
 
-// Record `e` as handle `h`'s last error; its status.
 fn fail(h: *mut Handle, e: ApiError) i32 {
     unsafe (*h).err.clear();
     unsafe (*h).err.push_str(&e.message);
     return status(e.code);
 }
 
-// The result of `items` and `text` stored into `*out`; success.
 fn give(out: *mut *mut Res, text: String, items: Vector<ResItem>) i32 {
     unsafe *out = to_heap(Res { text: text, items: items });
     return 0;
 }
 
-// Handle `h` at generation `gen`: success, else the status of a stale or missing handle.
 fn current(h: *mut Handle, gen: u64) i32 {
     if h == null {
         return status(Code::InvalidArgument);
@@ -113,13 +100,13 @@ fn current(h: *mut Handle, gen: u64) i32 {
     return 0;
 }
 
-/// `superc_api_version`.
+/// Return `API_VERSION` (`superc_api_version`).
 @export("superc_api_version")
 pub const fn api_version() u32 {
     return API_VERSION;
 }
 
-/// `superc_session_open_file`: a session over one file, std from `std_dir`.
+/// Open a single-file session for `path` using `std_dir`, writing the new handle to `*out` (`superc_session_open_file`).
 @export("superc_session_open_file")
 pub fn session_open_file(path: *const u8, path_len: usize, std_dir: *const u8, std_len: usize, out: *mut *mut Handle) i32 {
     if out == null {
@@ -134,7 +121,7 @@ pub fn session_open_file(path: *const u8, path_len: usize, std_dir: *const u8, s
     };
 }
 
-/// `superc_session_open_project`: a session over the project in directory `dir`.
+/// Open a `build.toml` project session rooted at `dir`, writing the new handle to `*out` (`superc_session_open_project`).
 @export("superc_session_open_project")
 pub fn session_open_project(dir: *const u8, dir_len: usize, std_dir: *const u8, std_len: usize, out: *mut *mut Handle) i32 {
     if out == null {
@@ -149,7 +136,7 @@ pub fn session_open_project(dir: *const u8, dir_len: usize, std_dir: *const u8, 
     };
 }
 
-/// `superc_session_free`.
+/// Free a session handle opened by `superc_session_open_*`; null is a no-op (`superc_session_free`).
 @export("superc_session_free")
 pub fn session_free(h: *mut Handle) {
     c_handle(h);
@@ -158,7 +145,7 @@ pub fn session_free(h: *mut Handle) {
     }
 }
 
-/// `superc_session_generation`: the generation every read names; a change makes a new one.
+/// Return the current session revision counter, or `0` if `h` is null (`superc_session_generation`).
 @export("superc_session_generation")
 pub const fn session_generation(h: *const Handle) u64 {
     if h == null {
@@ -167,7 +154,7 @@ pub const fn session_generation(h: *const Handle) u64 {
     return unsafe (*h).s.revision();
 }
 
-/// `superc_session_set_text`: give file `path` the text `text`; its new version into `*version` (may be null).
+/// Set an in-memory text overlay for `path` on `h` and optionally write its version to `*version` (`superc_session_set_text`).
 @export("superc_session_set_text")
 pub fn session_set_text(
     h: *mut Handle,
@@ -187,7 +174,7 @@ pub fn session_set_text(
     return 0;
 }
 
-/// `superc_session_check`: analyze the current inputs.
+/// Run semantic analysis on `h` for its current inputs (`superc_session_check`).
 @export("superc_session_check")
 pub fn session_check(h: *mut Handle) i32 {
     if h == null {
@@ -199,7 +186,7 @@ pub fn session_check(h: *mut Handle) i32 {
     };
 }
 
-/// `superc_session_error`: the message of the session's last failed call.
+/// Return the last error message recorded on `h` in `*out` (`superc_session_error`).
 @export("superc_session_error")
 pub fn session_error(h: *mut Handle, out: *mut *mut Res) i32 {
     if h == null || out == null {
@@ -208,7 +195,7 @@ pub fn session_error(h: *mut Handle, out: *mut *mut Res) i32 {
     return give(out, unsafe (*h).err.clone(), Vector::<ResItem>::new());
 }
 
-/// `superc_session_diagnostics`: the diagnostics of the last check at generation `gen`, one item each.
+/// Return all diagnostics for generation `gen` in `*out`, or `StaleHandle` on mismatch (`superc_session_diagnostics`).
 @export("superc_session_diagnostics")
 pub fn session_diagnostics(h: *mut Handle, gen: u64, out: *mut *mut Res) i32 {
     let st = current(h, gen);
@@ -238,7 +225,6 @@ pub fn session_diagnostics(h: *mut Handle, gen: u64, out: *mut *mut Res) i32 {
     return give(out, String::new(), items);
 }
 
-// A failed precondition's status, or the invalid-argument status for a missing out-parameter.
 const fn pick_status(st: i32) i32 {
     if st != 0 {
         return st;
@@ -246,8 +232,7 @@ const fn pick_status(st: i32) i32 {
     return status(Code::InvalidArgument);
 }
 
-/// `superc_session_symbol_at`: the declaration named at `offset` of `file` at generation `gen`: one item
-/// (its declaration's location, its name as text), or none.
+/// Query the symbol signature (result text) and definition location (item 0) at `offset` in `file` (`superc_session_symbol_at`).
 @export("superc_session_symbol_at")
 pub fn session_symbol_at(h: *mut Handle, gen: u64, file: *const u8, file_len: usize, offset: u32, out: *mut *mut Res) i32 {
     let st = current(h, gen);
@@ -273,8 +258,7 @@ pub fn session_symbol_at(h: *mut Handle, gen: u64, file: *const u8, file_len: us
     return give(out, sig, items);
 }
 
-/// `superc_session_references`: every reference to the declaration named at `offset` of `file`, its own
-/// name included, at generation `gen`; one item each.
+/// Return all reference locations (including declaration) for the symbol at `offset` in `file` (`superc_session_references`).
 @export("superc_session_references")
 pub fn session_references(h: *mut Handle, gen: u64, file: *const u8, file_len: usize, offset: u32, out: *mut *mut Res) i32 {
     let st = current(h, gen);
@@ -296,7 +280,7 @@ pub fn session_references(h: *mut Handle, gen: u64, file: *const u8, file_len: u
     return give(out, String::new(), items);
 }
 
-/// `superc_format`: `text` in the canonical format; the result's text.
+/// Format `text` at column width 120 and return the formatted text in `*out` (`superc_format`).
 @export("superc_format")
 pub fn format_text(text: *const u8, text_len: usize, out: *mut *mut Res) i32 {
     if out == null {
@@ -308,7 +292,7 @@ pub fn format_text(text: *const u8, text_len: usize, out: *mut *mut Res) i32 {
     };
 }
 
-/// `superc_result_count`.
+/// Return the number of items stored in `r`, or `0` if `r` is null (`superc_result_count`).
 @export("superc_result_count")
 pub const fn result_count(r: *const Res) usize {
     if r == null {
@@ -317,7 +301,7 @@ pub const fn result_count(r: *const Res) usize {
     return unsafe (*r).items.len();
 }
 
-/// `superc_result_text`: the result's text; valid until the result is freed.
+/// Write pointer and byte length of `r`'s text buffer; valid until `superc_result_free` (`superc_result_text`).
 @export("superc_result_text")
 pub const fn result_text(r: *const Res, ptr: *mut *const u8, len: *mut usize) {
     if r == null || ptr == null || len == null {
@@ -327,8 +311,8 @@ pub const fn result_text(r: *const Res, ptr: *mut *const u8, len: *mut usize) {
     unsafe *len = unsafe (*r).text.len();
 }
 
-/// `superc_result_item`: item `i` into `*item`, whose `size` the caller set; strings valid until the result is
-/// freed.
+/// Populate `*item` (caller sets `item.size >= sizeof(CItem)`) with item `i` of `r` (`superc_result_item`).
+/// Ownership: string pointers in `*item` borrow `r` until `superc_result_free`.
 @export("superc_result_item")
 pub const fn result_item(r: *const Res, i: usize, item: *mut CItem) i32 {
     if r == null || item == null || i >= unsafe (*r).items.len() || (unsafe (*item).size) as usize < sizeof(CItem) {
@@ -350,7 +334,7 @@ pub const fn result_item(r: *const Res, i: usize, item: *mut CItem) i32 {
     return 0;
 }
 
-/// `superc_result_free`.
+/// Free a result handle returned by `superc_*`; null is a no-op (`superc_result_free`).
 @export("superc_result_free")
 pub fn result_free(r: *mut Res) {
     c_handle(r);
@@ -359,7 +343,7 @@ pub fn result_free(r: *mut Res) {
     }
 }
 
-/// `superc_code_name`: the stable name of diagnostic code `code` (empty for an unknown one); static storage.
+/// Return static pointer and length for the stable diagnostic name of `code`, or empty if unknown (`superc_code_name`).
 @export("superc_code_name")
 pub const fn code_name(code: u32, ptr: *mut *const u8, len: *mut usize) {
     if ptr == null || len == null {
@@ -374,7 +358,7 @@ pub const fn code_name(code: u32, ptr: *mut *const u8, len: *mut usize) {
     unsafe *len = n.len();
 }
 
-/// `superc_api_v1`: the version 1 function table.
+/// Version 1 C-ABI function dispatch table filled by `superc_api_table`.
 pub struct TableV1 {
     pub size: u32,
     pub version: u32,
@@ -397,9 +381,7 @@ pub struct TableV1 {
     pub code_name: fn(u32, *mut *const u8, *mut usize),
 }
 
-/// `superc_api_table`: fill the function table of `version` at `table` (`size` bytes, at least the table's
-/// size): `SUPERC_VERSION_MISMATCH` for a version this library does not fill. A table of a newer minor version
-/// only appends functions, so a client compiled against an older header reads the prefix it knows.
+/// Fill `*table` with the version 1 C-ABI function pointers (`superc_api_table`).
 @export("superc_api_table")
 pub const fn api_table(version: u32, table: *mut TableV1, size: usize) i32 {
     if version != TABLE_V1 {

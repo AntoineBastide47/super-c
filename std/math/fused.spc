@@ -1,14 +1,8 @@
-// Fused forms of the vector functions whose arithmetic is a sum of squares: each square after the first is
-// added with one rounding (`fma`), in index order. No square can cancel another, so these keep every exact
-// property of the unfused functions, are at least as accurate, and run faster where the CPU has a fused
-// multiply-add. Their results differ in the last bits from `length`, `distance` and `normalize`.
-// Products whose terms can cancel (`dot`, the matrix products, `cross`, the quaternion product,
-// `determinant`) have no fused form on `Vec` and `Mat`: fusing them breaks exact results such as
-// `cross(a, a) == 0`, `dot(v, perp(v)) == 0` or a zero determinant for two equal columns.
-//
-// `LargeVec` and `LargeMat` (below) are heap-backed and of run-time size, for sizes where `Vec` and `Mat`
-// stop scaling, of every element type. A float's products are fused by definition (f32 and f64 run on SME
-// tiles where the CPU has them); `mul_fused` gives a float `Mat` product the same definition.
+// Fused multiply-add vector norms, fused matrix multiplication, and heap-allocated `LargeVec`/`LargeMat`.
+// Sum-of-squares norms (`length2_fused`, `length_fused`, `distance2_fused`, `distance_fused`, `normalize_fused`)
+// accumulate squares via `fma` in index order; results may differ in ULPs from unfused counterparts.
+// `LargeVec` and `LargeMat` provide run-time sized column-major storage using SIMD/matrix kernels on `f32`/`f64`.
+
 import std::float as sf;
 import std::int as si;
 import std::math::scalar as *;
@@ -17,7 +11,7 @@ import std::math::mat as *;
 import std::simd;
 import std::simd::matrix;
 
-/// The squared length of `v`: `fma(v[N-1], v[N-1], .. fma(v[1], v[1], v[0] * v[0]))`.
+/// Computes the squared Euclidean length of `v` by accumulating squares with `fma` in index order.
 pub fn length2_fused<T: Float, const N: usize>(v: Vec<T, N>) T {
     static_assert(N >= 1, "length2_fused of an empty vector");
     let mut s = v.e[0] * v.e[0];
@@ -27,48 +21,38 @@ pub fn length2_fused<T: Float, const N: usize>(v: Vec<T, N>) T {
     return s;
 }
 
-/// The length of `v`: `sqrt(length2_fused(v))`.
+/// Computes `sqrt(length2_fused(v))`.
 pub fn length_fused<T: Float, const N: usize>(v: Vec<T, N>) T {
     return length2_fused(v).sqrt();
 }
 
-/// The squared distance between `p0` and `p1`: `length2_fused(p1 - p0)`.
+/// Computes `length2_fused(p1 - p0)`.
 pub fn distance2_fused<T: Float, const N: usize>(p0: Vec<T, N>, p1: Vec<T, N>) T {
     return length2_fused(p1 - p0);
 }
 
-/// The distance between `p0` and `p1`: `length_fused(p1 - p0)`.
+/// Computes `length_fused(p1 - p0)`.
 pub fn distance_fused<T: Float, const N: usize>(p0: Vec<T, N>, p1: Vec<T, N>) T {
     return length_fused(p1 - p0);
 }
 
-/// `v` scaled to length 1: `v * (1 / length_fused(v))`. A zero vector gives NaN components, as
-/// `normalize` does.
+/// Scales `v` to unit length via `v * (1 / length_fused(v))` (zero vector yields NaN components).
 pub fn normalize_fused<T: Float, const N: usize>(v: Vec<T, N>) Vec<T, N> {
     return v * (T::one() / length_fused(v));
 }
 
-// ---- Large vectors and matrices ---------------------------------------------------------------------
-// Every product has one defined result on every machine and kernel:
-// - a float's element (i, j) of `a * b` and element i of `a * x` are the fused chain over the inner index p,
-//   in order, from +0.0, as `std::simd::matrix` defines its products (f32 and f64 run on SME tiles where the
-//   CPU has them); an integer's are `c + a * b` over p in order from 0, in the type's arithmetic;
-// - a float's `dot` is 16 partial sums, lane j holding elements j, j + 16, j + 32, .. added by fused
-//   multiply-add from +0.0, then summed by halves (`reduce_add_tree`); an integer's is the sum in index order.
-// Element-wise operations (`+`, `-`, scaling) are the element type's, as on `Vec`.
-
-/// An element type of `LargeVec` and `LargeMat`: every `Scalar`. f32 and f64 run the SIMD and matrix kernels,
-/// the other types scalar loops of the same definitions.
+/// Element kernel dispatch for [`LargeVec`] and [`LargeMat`] across all `Scalar` types.
+///
+/// `f32` and `f64` dispatch to SIMD/matrix kernels; other scalar types run matching scalar loops.
 pub interface LargeElem: Scalar {
-    /// The dot product of equal-length slices.
+    /// Computes the dot product of equal-length slices `a` and `b`.
     fn dot_of(a: []Self, b: []Self) Self;
-    /// `c = a * b` for column-major a (m x k), b (k x n) and c (m x n).
+    /// Computes row-major `c = a * b` for dimensions `m x k` and `k x n`.
     fn product_of(c: []mut Self, a: []Self, b: []Self, m: usize, k: usize, n: usize);
-    /// `y[i] = a * x[i] + y[i]` for every i of equal-length slices, rounded once for a float.
+    /// Computes `y[i] = a * x[i] + y[i]` in place for equal-length slices.
     fn axpy_of(y: []mut Self, a: Self, x: []Self);
 }
 
-// f32 and f64: the matrix kernel of `std::simd::matrix`, row-major `c = a * b`.
 interface MatKernel: Float + SimdFloat {
     fn mat_mul(c: []mut Self, a: []Self, b: []Self, m: usize, k: usize, n: usize);
 }
@@ -85,8 +69,6 @@ extend f64 as MatKernel {
     }
 }
 
-// The 16-lane strided fused dot product of equal-length slices, as two 8-lane halves (lanes 0-7, 8-15):
-// adding the halves is the first step of the 16-lane sum by halves.
 fn dot_lanes<T: MatKernel>(a: []T, b: []T) T {
     let n = a.len();
     let nv = n - n % 16;
@@ -100,16 +82,12 @@ fn dot_lanes<T: MatKernel>(a: []T, b: []T) T {
         i += 16;
     }
     if nv < n {
-        // Padding lanes add 0 * 0 to +0.0 partial sums: no lane changes.
         lo = simd::load_or::<T, 8>(a, nv, zero).fma(simd::load_or::<T, 8>(b, nv, zero), lo);
         hi = simd::load_or::<T, 8>(a, nv + 8, zero).fma(simd::load_or::<T, 8>(b, nv + 8, zero), hi);
     }
     return simd::reduce_add_tree(lo + hi);
 }
 
-// The product by the matrix kernel or by lanes, the same bits. The lanes are faster for a product of at
-// most 1024 multiply-adds, and for a matrix times a vector below 64 rows or from 2^20 matrix elements on
-// (measured on an M3 Max and on an M5 Pro); the kernel otherwise.
 fn product_lanes<T: MatKernel>(c: []mut T, a: []T, b: []T, m: usize, k: usize, n: usize) {
     let lanes = if n == 1 {
         m < 64 || m * k > 1048576
@@ -117,7 +95,6 @@ fn product_lanes<T: MatKernel>(c: []mut T, a: []T, b: []T, m: usize, k: usize, n
         m * k * n <= 1024
     };
     if !lanes {
-        // Column-major storage read row-major is the transpose: c^T = b^T * a^T.
         T::mat_mul(c, b, a, n, k, m);
         return;
     }
@@ -183,7 +160,6 @@ extend f64 as LargeElem {
     }
 }
 
-// The float formats: the definitions as scalar loops.
 fn dot_fused<T: Float>(a: []T, b: []T) T {
     let mut acc: [T; 16] = [T::zero(); 16];
     for i in 0..a.len() {
@@ -236,7 +212,6 @@ extend<const E: usize, const F: usize, const FAM: sf::FloatFamily> sf::Float<E, 
     }
 }
 
-// The integers: the sums in order, in the type's arithmetic.
 fn dot_int<T: Scalar>(a: []T, b: []T) T {
     let mut s = T::zero();
     for i in 0..a.len() {
@@ -383,18 +358,20 @@ extend<const B: usize> si::UInt<B> as LargeElem {
     }
 }
 
-/// A vector of `len()` elements on the heap.
+/// Heap-allocated vector of run-time length.
+///
+/// Ownership: owns its backing buffer and frees it automatically on drop.
 pub struct LargeVec<T: LargeElem> {
     e: Vector<T>,
 }
 
 extend<T: LargeElem> LargeVec<T> {
-    /// `n` zeros.
+    /// Allocates a vector of `n` zeros.
     pub fn zeros(n: usize) LargeVec<T> {
         return LargeVec::<T>::splat(n, T::zero());
     }
 
-    /// `n` copies of `v`.
+    /// Allocates a vector containing `n` copies of `v`.
     pub fn splat(n: usize, v: T) LargeVec<T> {
         let mut e = Vector::<T>::with_capacity(n);
         for _ in 0..n {
@@ -403,7 +380,7 @@ extend<T: LargeElem> LargeVec<T> {
         return LargeVec::<T> { e: e };
     }
 
-    /// A copy of `s`.
+    /// Allocates a vector by copying slice `s`.
     pub fn from_slice(s: []T) LargeVec<T> {
         let mut e = Vector::<T>::with_capacity(s.len());
         for i in 0..s.len() {
@@ -412,24 +389,25 @@ extend<T: LargeElem> LargeVec<T> {
         return LargeVec::<T> { e: e };
     }
 
-    /// The components of `v`.
+    /// Allocates a vector from fixed-size `Vec<T, N>`.
     pub fn from_vec<const N: usize>(v: Vec<T, N>) LargeVec<T> {
         return LargeVec::<T>::from_slice(v.e);
     }
 
-    /// The elements.
+    /// Borrows the elements as an immutable slice.
     pub const fn as_slice(self: &LargeVec<T>) []T {
         return self.e[0..self.e.len()];
     }
 
-    /// The elements, writable.
+    /// Borrows the elements as a mutable slice.
     pub const fn as_mut_slice(self: &mut LargeVec<T>) []mut T {
         let n = self.e.len();
         return self.e.index_range_mut(0..n);
     }
 
-    /// The dot product (a float's: 16 strided fused partial sums, then summed by halves). Panics: lengths
-    /// differ.
+    /// Computes the dot product of `self` and `b` (16-lane strided fused accumulation for floats).
+    ///
+    /// Panics: if `self.len() != b.len()`.
     pub fn dot(self: &LargeVec<T>, b: &LargeVec<T>) T {
         if self.len() != b.len() {
             panic("LargeVec::dot: the lengths differ");
@@ -437,12 +415,14 @@ extend<T: LargeElem> LargeVec<T> {
         return T::dot_of(self.as_slice(), b.as_slice());
     }
 
-    /// `self.dot(self)`.
+    /// Computes `self.dot(self)`.
     pub fn length2(self: &LargeVec<T>) T {
         return T::dot_of(self.as_slice(), self.as_slice());
     }
 
-    /// `self[i] = a * x[i] + self[i]` for every i, rounded once for a float. Panics: lengths differ.
+    /// Updates `self[i] = a * x[i] + self[i]` in place with single rounding for floats.
+    ///
+    /// Panics: if `self.len() != x.len()`.
     pub fn axpy(self: &mut LargeVec<T>, a: T, x: &LargeVec<T>) {
         if self.len() != x.len() {
             panic("LargeVec::axpy: the lengths differ");
@@ -450,7 +430,6 @@ extend<T: LargeElem> LargeVec<T> {
         T::axpy_of(self.as_mut_slice(), a, x.as_slice());
     }
 
-    // Element-wise `self op b` (`b` subtracted when `sub`) of equal-length vectors; panics with `what`.
     fn zip(self: &LargeVec<T>, b: &LargeVec<T>, sub: bool, what: str) LargeVec<T> {
         if self.len() != b.len() {
             panic(what);
@@ -470,17 +449,19 @@ extend<T: LargeElem> LargeVec<T> {
 }
 
 extend<T: LargeElem + Float> LargeVec<T> {
-    /// `sqrt(self.length2())`.
+    /// Returns `sqrt(self.length2())`.
     pub fn length(self: &LargeVec<T>) T {
         return self.length2().sqrt();
     }
 
-    /// `(b - self).length()`. Panics: lengths differ.
+    /// Returns the Euclidean distance between `self` and `b`.
+    ///
+    /// Panics: if `self.len() != b.len()`.
     pub fn distance(self: &LargeVec<T>, b: &LargeVec<T>) T {
         return (b - self).length();
     }
 
-    /// `self` scaled to length 1 (a zero vector gives NaNs).
+    /// Returns a unit-length copy of `self` (zero vector yields NaN elements).
     pub fn normalized(self: &LargeVec<T>) LargeVec<T> {
         return self * (T::one() / self.length());
     }
@@ -499,7 +480,6 @@ extend<T: LargeElem> LargeVec<T> as Clone {
 }
 
 extend<T: LargeElem> LargeVec<T> as Len {
-    /// The element count.
     pub const fn len(self: &LargeVec<T>) usize {
         return self.e.len();
     }
@@ -548,7 +528,9 @@ extend<T: LargeElem> LargeVec<T> as Mul<T> {
     }
 }
 
-/// A column-major matrix of `rows()` x `cols()` elements on the heap: element (i, j) is at `j * rows + i`.
+/// Heap-allocated column-major matrix of run-time dimensions (`(i, j)` stored at `j * rows + i`).
+///
+/// Ownership: owns its backing buffer and frees it automatically on drop.
 pub struct LargeMat<T: LargeElem> {
     r: usize,
     c: usize,
@@ -556,7 +538,7 @@ pub struct LargeMat<T: LargeElem> {
 }
 
 extend<T: LargeElem> LargeMat<T> {
-    /// A `rows` x `cols` matrix of zeros.
+    /// Allocates a `rows` by `cols` zero matrix.
     pub fn zeros(rows: usize, cols: usize) LargeMat<T> {
         let n = rows * cols;
         let mut e = Vector::<T>::with_capacity(n);
@@ -566,7 +548,7 @@ extend<T: LargeElem> LargeMat<T> {
         return LargeMat::<T> { r: rows, c: cols, e: e };
     }
 
-    /// The `n` x `n` identity.
+    /// Allocates an `n` by `n` identity matrix.
     pub fn identity(n: usize) LargeMat<T> {
         let mut m = LargeMat::<T>::zeros(n, n);
         for i in 0..n {
@@ -575,7 +557,9 @@ extend<T: LargeElem> LargeMat<T> {
         return m;
     }
 
-    /// A `rows` x `cols` matrix of the column-major elements `s`. Panics: `s.len() != rows * cols`.
+    /// Allocates a `rows` by `cols` matrix from column-major slice `s`.
+    ///
+    /// Panics: if `s.len() != rows * cols`.
     pub fn from_slice(rows: usize, cols: usize, s: []T) LargeMat<T> {
         if s.len() != rows * cols {
             panic("LargeMat::from_slice: the slice length is not rows * cols");
@@ -587,7 +571,7 @@ extend<T: LargeElem> LargeMat<T> {
         return LargeMat::<T> { r: rows, c: cols, e: e };
     }
 
-    /// The elements of `m`.
+    /// Allocates a `LargeMat` by copying fixed-size `Mat<T, C, R>`.
     pub fn from_mat<const C: usize, const R: usize>(m: Mat<T, C, R>) LargeMat<T> {
         let mut e = Vector::<T>::with_capacity(C * R);
         for j in 0..C {
@@ -598,17 +582,19 @@ extend<T: LargeElem> LargeMat<T> {
         return LargeMat::<T> { r: R, c: C, e: e };
     }
 
-    /// The row count.
+    /// Returns the number of rows.
     pub const fn rows(self: &LargeMat<T>) usize {
         return self.r;
     }
 
-    /// The column count.
+    /// Returns the number of columns.
     pub const fn cols(self: &LargeMat<T>) usize {
         return self.c;
     }
 
-    /// Element (i, j). Panics: out of bounds.
+    /// Returns element `(i, j)`.
+    ///
+    /// Panics: if `i >= self.rows()` or `j >= self.cols()`.
     pub const fn get(self: &LargeMat<T>, i: usize, j: usize) T {
         if i >= self.r || j >= self.c {
             panic("LargeMat::get: index out of bounds");
@@ -616,7 +602,9 @@ extend<T: LargeElem> LargeMat<T> {
         return self.e[j * self.r + i];
     }
 
-    /// Set element (i, j) to `v`. Panics: out of bounds.
+    /// Sets element `(i, j)` to `v`.
+    ///
+    /// Panics: if `i >= self.rows()` or `j >= self.cols()`.
     pub const fn set(self: &mut LargeMat<T>, i: usize, j: usize, v: T) {
         if i >= self.r || j >= self.c {
             panic("LargeMat::set: index out of bounds");
@@ -625,7 +613,9 @@ extend<T: LargeElem> LargeMat<T> {
         self.e[k] = v;
     }
 
-    /// Column `j`. Panics: out of bounds.
+    /// Borrows column `j` as a slice of length `self.rows()`.
+    ///
+    /// Panics: if `j >= self.cols()`.
     pub const fn column(self: &LargeMat<T>, j: usize) []T {
         if j >= self.c {
             panic("LargeMat::column: index out of bounds");
@@ -633,12 +623,12 @@ extend<T: LargeElem> LargeMat<T> {
         return self.e[j * self.r..(j + 1) * self.r];
     }
 
-    /// The column-major elements.
+    /// Borrows all elements in column-major order.
     pub const fn as_slice(self: &LargeMat<T>) []T {
         return self.e[0..self.e.len()];
     }
 
-    /// The transpose.
+    /// Returns a newly allocated transpose of `self`.
     pub fn transpose(self: &LargeMat<T>) LargeMat<T> {
         let mut t = LargeMat::<T>::zeros(self.c, self.r);
         for j in 0..self.c {
@@ -662,7 +652,6 @@ extend<T: LargeElem> LargeMat<T> as Clone {
     }
 }
 
-// `a * b`: element (i, j) the fused chain over p in order from +0.0.
 extend<T: LargeElem> LargeMat<T> as Mul<LargeMat<T>> {
     type Output = LargeMat<T>;
     pub fn mul(self: &LargeMat<T>, b: &LargeMat<T>) LargeMat<T> {
@@ -676,7 +665,6 @@ extend<T: LargeElem> LargeMat<T> as Mul<LargeMat<T>> {
     }
 }
 
-// `a * x`: element i the fused chain over p in order from +0.0.
 extend<T: LargeElem> LargeMat<T> as Mul<LargeVec<T>> {
     type Output = LargeVec<T>;
     pub fn mul(self: &LargeMat<T>, x: &LargeVec<T>) LargeVec<T> {
@@ -689,11 +677,9 @@ extend<T: LargeElem> LargeMat<T> as Mul<LargeVec<T>> {
     }
 }
 
-/// `a * b` with element (i, j) the fused chain over p in order from +0.0, as `LargeMat` defines it. Its
-/// bits differ from `a * b`, which rounds each product and sum. Below 32 x 32 x 32 multiply-adds it runs
-/// in registers, about as fast as `a * b`; from there on it runs the matrix kernel. Measured against
-/// `a * b`: with SME (M5 Pro) 1.4 times as fast at 32 x 32 and 34 times at 64 x 64; without (M3 Max)
-/// half as fast at 32 x 32 and 4.3 times as fast at 64 x 64.
+/// Multiplies `a` and `b` using fused multiply-add accumulation, matching [`LargeMat`] product semantics.
+///
+/// Results may differ in ULPs from unfused `a * b`. Matrices with at least 32,768 multiply-adds dispatch to the matrix kernel.
 pub fn mul_fused<T: LargeElem + Float, const C: usize, const R: usize, const K: usize>(a: Mat<T, C, R>, b: Mat<T, K, C>) Mat<
     T,
     K,

@@ -1,17 +1,7 @@
-// In-process statistical CPU sampler for `-fsample-profile` (`build_system::manifest::CG_SAMPLE_PROFILE`).
-// Loaded only in `-fsample-profile` builds (`Package::rt_sampler`). `main` calls `__sc_sp_init` at startup
-// and registers `__sc_sp_dump` with `atexit`. Inactive (zero threads, zero allocations) unless
-// `$SC_SAMPLE_PROFILE` is set.
-//
-// Platform strategies (all unprivileged, zero external tools):
-// - macOS/iOS: background pthread sampling sibling `TH_STATE_RUNNING` Mach threads via `thread_suspend` ->
-//   `thread_get_state` -> stack-bounded FP walk into a stack-local buffer -> `thread_resume`, then folding
-//   into a flat hash table strictly outside the suspended window (no locks or allocations while suspended).
-// - Linux/Android: `setitimer(ITIMER_PROF)` + async-signal-safe `SIGPROF` handler walking `ucontext_t` PC
-//   and FP chain into a pre-allocated lock-free sample slab, folded at exit.
-// - Windows: background Win32 thread walking sibling threads via `SuspendThread` -> `GetThreadContext` ->
-//   FP walk -> `ResumeThread`.
-// - WASM: no-op stubs.
+// In-process unprivileged statistical CPU sampler linked only in `-fsample-profile` builds.
+// Inactive unless `$SC_SAMPLE_PROFILE` is set; uses Mach thread suspension on macOS/iOS,
+// `ITIMER_PROF`/`SIGPROF` on Linux/Android, and `SuspendThread`/`GetThreadContext` on Windows.
+
 import stdio;
 import stdlib;
 @platform(macos | ios | linux | android)
@@ -28,7 +18,6 @@ const MAX_MAIN_SYMS: usize = 4096;
 const MAX_EXT_SYMS: usize = 8192;
 const SEEN_CAP: usize = 65536;
 
-// One deduplicated call stack (`pcs[0]` is leaf PC, `pcs[1..depth]` are caller return-site PCs).
 struct StackSlot {
     hash: u64,
     count: u64,
@@ -52,7 +41,6 @@ extern "C" {
     fn atomic_cas_usize(p: *mut usize, expected: usize, desired: usize, weak: bool, so: i32, fo: i32) bool;
 }
 
-// Raw C allocator so sampler tables bypass the leak tracker.
 extern "C" "stdlib.h" {
     @import("calloc")
     fn c_calloc(count: usize, n: usize) *mut void;
@@ -69,8 +57,6 @@ static mut SP_SLOTS: *mut StackSlot = null;
 static mut SP_CAP: usize = 0;
 static mut SP_USED: usize = 0;
 static mut SP_TOTAL: u64 = 0;
-
-// ---- Hash table for deduplicated stacks (caller owns single-writer access) ----
 
 fn sp_table_init() bool {
     let p = (unsafe c_calloc(INIT_CAP, sizeof(StackSlot))) as *mut StackSlot;
@@ -191,8 +177,6 @@ fn sp_record_stack(pcs: *const u64, depth: usize) {
     }
 }
 
-// ---- PAC stripping ----
-
 @platform(macos | ios)
 @arch(aarch64)
 fn strip_pac(addr: u64) u64 {
@@ -210,8 +194,6 @@ fn strip_pac(addr: u64) u64 {
 fn strip_pac(addr: u64) u64 {
     return addr;
 }
-
-// ---- Platform: macOS / iOS (Mach thread sampling) ----
 
 @platform(macos | ios)
 extern "C" "time.h" {
@@ -291,16 +273,12 @@ fn mac_walk_frames(pc: u64, mut fp: usize, sp: usize, lr: u64, slo: usize, shi: 
     if d >= max_d {
         return d;
     }
-    // Safe readable stack window: full pthread stack if `sp` is inside it, else the current 4 KiB
-    // mapped page of `sp` (handles coroutine stacks without crossing guard pages).
     let wlo = sp;
     let whi = if shi > slo && sp >= slo && sp < shi {
         shi
     } else {
         (sp & ~4095usize).wrapping_add(4096)
     };
-    // On aarch64, a leaf function may not push `(fp, lr)`; include `lr - 1` if it differs from the
-    // return address stored at `*(fp + 8)`.
     if lr >= 0x10000 {
         let mut saved_ra: u64 = 0;
         if fp >= wlo && fp + 16 <= whi && (fp & 7) == 0 {
@@ -368,7 +346,6 @@ fn mac_sampler_main(_arg: *mut void) *mut void {
                 ((&mut info[0]) as *mut i32) as *mut u32,
                 &mut ic,
             ) == 0;
-            // `info[6]` is `run_state` at byte offset 24 of `thread_basic_info_data_t`.
             if !got_info || info[6] != MACH_TH_STATE_RUNNING {
                 let _ = unsafe mach_port_deallocate(task, th);
                 continue;
@@ -384,7 +361,6 @@ fn mac_sampler_main(_arg: *mut void) *mut void {
                     shi = hi;
                 }
             }
-            // Suspended window: zero locks, zero heap allocations, zero I/O.
             let mut depth: usize = 0;
             if unsafe thread_suspend(th) == 0 {
                 let mut pc: u64 = 0;
@@ -430,8 +406,6 @@ fn platform_stop() {
 fn image_slide() u64 {
     return (unsafe _dyld_get_image_vmaddr_slide(0)) as u64;
 }
-
-// ---- Platform: Linux / Android (SIGPROF + ITIMER_PROF into lock-free slab) ----
 
 @platform(linux | android)
 const LINUX_SLAB_CAP: usize = 65536;
@@ -512,8 +486,6 @@ fn linux_sigprof_noop(_sig: i32, _si: *mut void, _uc: *mut void) {}
 @platform(linux | android)
 @arch(x86_64)
 fn linux_uc_regs(uc: *const u8, pc: &mut u64, fp: &mut usize, sp: &mut usize, lr: &mut u64) {
-    // glibc/musl x86_64 `ucontext_t`: `uc_mcontext.gregs` starts at offset 40;
-    // REG_RBP=10 (+120), REG_RSP=15 (+160), REG_RIP=16 (+168).
     *fp = (unsafe *((uc + 120) as *const u64)) as usize;
     *sp = (unsafe *((uc + 160) as *const u64)) as usize;
     *pc = unsafe *((uc + 168) as *const u64);
@@ -523,8 +495,6 @@ fn linux_uc_regs(uc: *const u8, pc: &mut u64, fp: &mut usize, sp: &mut usize, lr
 @platform(linux | android)
 @arch(aarch64)
 fn linux_uc_regs(uc: *const u8, pc: &mut u64, fp: &mut usize, sp: &mut usize, lr: &mut u64) {
-    // glibc/musl aarch64 `ucontext_t`: `uc_mcontext` (`sigcontext`) at offset 176;
-    // `regs[29]` (fp) at +416, `regs[30]` (lr) at +424, `sp` at +432, `pc` at +440.
     *fp = strip_pac(unsafe *((uc + 416) as *const u64)) as usize;
     *lr = strip_pac(unsafe *((uc + 424) as *const u64));
     *sp = (unsafe *((uc + 432) as *const u64)) as usize;
@@ -540,14 +510,12 @@ fn linux_sigprof_handler(_sig: i32, _si: *mut void, uc_raw: *mut void) {
     if slab == null {
         return;
     }
-    // Track active handlers via CAS increment so `platform_stop` waits cleanly.
     loop {
         let cur = unsafe atomic_load_i32(&LINUX_IN_HANDLER, ACQUIRE);
         if unsafe atomic_cas_i32(&mut LINUX_IN_HANDLER, cur, cur + 1, false, ACQUIRE, RELAXED) {
             break;
         }
     }
-    // Claim one slot atomically.
     let mut slot_idx: usize = LINUX_SLAB_CAP;
     loop {
         let cur = unsafe atomic_load_usize(&LINUX_SLAB_LEN, RELAXED);
@@ -572,7 +540,6 @@ fn linux_sigprof_handler(_sig: i32, _si: *mut void, uc_raw: *mut void) {
             unsafe (*rec).pcs[d] = pc;
             d += 1;
         }
-        // Conservative monotonic frame-pointer walk (each frame delta <= 256 KiB).
         if lr >= 0x10000 && d < max_d {
             let mut saved_ra: u64 = 0;
             if fp >= sp && fp - sp <= 262144 && (fp & 7) == 0 {
@@ -686,8 +653,6 @@ fn image_slide() u64 {
     return slide;
 }
 
-// ---- Platform: Windows (Win32 thread snapshot sampler) ----
-
 @platform(windows)
 const TH32CS_SNAPTHREAD: u32 = 4;
 @platform(windows)
@@ -772,7 +737,6 @@ static mut WIN_READY: i32 = 0;
 @platform(windows)
 @arch(x86_64)
 fn win_get_regs(h: *mut void, pc: &mut u64, fp: &mut usize, sp: &mut usize, lr: &mut u64) bool {
-    // 16-byte aligned CONTEXT (1232 bytes): ContextFlags at +48, Rsp at +152, Rbp at +160, Rip at +248.
     let mut buf: [u64; 160] = [0; 160];
     let raw = ((&mut buf[0]) as *mut u64) as *mut u8;
     let pad = 16usize - (raw as usize & 15usize) & 15usize;
@@ -793,7 +757,6 @@ fn win_get_regs(h: *mut void, pc: &mut u64, fp: &mut usize, sp: &mut usize, lr: 
 @platform(windows)
 @arch(aarch64)
 fn win_get_regs(h: *mut void, pc: &mut u64, fp: &mut usize, sp: &mut usize, lr: &mut u64) bool {
-    // ARM64 CONTEXT (912 bytes): ContextFlags at +0, X0..X28 at +8, Fp (X29) at +240, Lr (X30) at +248, Sp at +256, Pc at +264.
     let mut buf: [u64; 120] = [0; 120];
     let raw = ((&mut buf[0]) as *mut u64) as *mut u8;
     let pad = 16usize - (raw as usize & 15usize) & 15usize;
@@ -867,7 +830,6 @@ fn win_refresh_threads(
         }
     }
     let _ = unsafe CloseHandle(snap);
-    // Drop handles for threads that exited since the last snapshot.
     let mut i: usize = 0;
     while i < *count {
         if seen[i] == 0 {
@@ -893,7 +855,6 @@ fn win_sampler_main(_arg: *mut void) u32 {
     let hz = unsafe SP_HZ;
     let max_d = unsafe SP_MAX_DEPTH;
     let ms = (1000u64 / hz).max(1) as u32;
-    // High-resolution waitable timer (~0.5-1 ms on Win10 1803+) avoids the 15.6 ms `Sleep(1)` tick.
     let timer = unsafe CreateWaitableTimerExW(null, null, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
     let period_100ns: i64 = -((10000000u64 / hz).max(1000) as i64);
     let mut frames: [u64; 32] = [0; 32];
@@ -902,8 +863,6 @@ fn win_sampler_main(_arg: *mut void) u32 {
     let mut cycles: [u64; 64] = [0; 64];
     let mut nthreads: usize = 0;
 
-    // Seed the main thread immediately from `WIN_MAIN_HANDLE` (duplicated in `platform_start`)
-    // without waiting on a slow system-wide `CreateToolhelp32Snapshot` before sampling begins.
     let main_h = unsafe WIN_MAIN_HANDLE;
     if main_h != null {
         unsafe WIN_MAIN_HANDLE = null;
@@ -947,9 +906,6 @@ fn win_sampler_main(_arg: *mut void) u32 {
             let mut depth: usize = 0;
             let mut alive = true;
             if unsafe SuspendThread(th) != 0xFFFFFFFFu32 {
-                // After `SuspendThread`, Windows has flushed the thread's `CycleTime`; require
-                // >= 50,000 retired cycles (~15 us) so idle thread-pool workers woken only by
-                // suspend/resume APC overhead are skipped.
                 let mut cyc: u64 = 0;
                 let has_cyc = unsafe QueryThreadCycleTime(th, &mut cyc) != 0;
                 let active = !has_cyc || cyc.wrapping_sub(cycles[ti]) >= 50000;
@@ -966,8 +922,6 @@ fn win_sampler_main(_arg: *mut void) u32 {
                             frames[0] = pc;
                             depth = 1;
                         }
-                        // Query committed stack region containing `sp` (`MEMORY_BASIC_INFORMATION`: 48 bytes
-                        // on 64-bit Windows) so walking a non-FP frame cannot read past StackBase.
                         let mut mbi: [u64; 6] = [0; 6];
                         let mut whi = sp;
                         if sp >= 0x10000 && unsafe VirtualQuery(sp as *const void, (&mut mbi[0]) as *mut u64, 48) >= 48 {
@@ -1063,8 +1017,6 @@ fn platform_start() bool {
     }
     let _ = unsafe SetThreadPriority(h, THREAD_PRIORITY_ABOVE_NORMAL);
     unsafe WIN_THREAD = h;
-    // Wait briefly so the sampler thread is scheduled and holding `main`'s handle before short
-    // user workloads begin (prevents 0-sample runs under heavy CPU contention).
     for i in 0..100 {
         if unsafe atomic_load_i32(&WIN_READY, ACQUIRE) != 0 {
             break;
@@ -1095,8 +1047,6 @@ fn image_slide() u64 {
     return (unsafe GetModuleHandleA(null)) as u64;
 }
 
-// ---- Platform: WASM (no-op stubs) ----
-
 @platform(wasm)
 fn platform_start() bool {
     return false;
@@ -1109,8 +1059,6 @@ fn platform_stop() {}
 fn image_slide() u64 {
     return 0;
 }
-
-// ---- External / offline symbol lookup (`dladdr`) at dump time ----
 
 @platform(macos | ios | linux | android)
 struct DlInfo {
@@ -1170,8 +1118,6 @@ fn emit_dladdr_sym(out: &mut String, pc: u64, main_base: *mut void, main_n: &mut
 
 @platform(windows | wasm)
 fn emit_dladdr_sym(_out: &mut String, _pc: u64, _main_base: *mut void, _main_n: &mut usize, _ext_n: &mut usize) {}
-
-// ---- Shared helpers & entry points ----
 
 fn push_hex_u64(out: &mut String, mut v: u64) {
     if v == 0 {
@@ -1261,7 +1207,7 @@ fn write_profile_file(var: str, text: &String) {
     let _ = unsafe stdio::fclose(f);
 }
 
-/// Start the statistical CPU sampler if `$SC_SAMPLE_PROFILE` is set.
+/// Starts the statistical CPU sampler if `$SC_SAMPLE_PROFILE` is set in the environment.
 @export("__sc_sp_init")
 pub fn init() {
     let env_p = stdlib::getenv("SC_SAMPLE_PROFILE");
@@ -1293,14 +1239,12 @@ pub fn init() {
     }
 }
 
-/// Stop the sampler, symbolize external/unique PCs via `dladdr`, and write the sample profile to
-/// `$SC_SAMPLE_PROFILE`.
+/// Stops the sampler, symbolizes unique PCs, and writes the profile to `$SC_SAMPLE_PROFILE`.
 @export("__sc_sp_dump")
 pub fn dump() {
     if unsafe atomic_load_i32(&SP_ACTIVE, ACQUIRE) == 0 {
         return;
     }
-    // A forked child never started its own sampler thread; do not join or clobber the parent's file.
     if process_id() != unsafe SP_PID {
         return;
     }
@@ -1324,8 +1268,6 @@ pub fn dump() {
     out.push_byte(b'\n');
     out.format_into("TOTAL {}\n", unsafe SP_TOTAL);
 
-    // Emit deduplicated `SYM` fallback entries for unique PCs. External/libc symbols have their
-    // own budget so large binaries never crowd out `malloc`/`memmove`/syscall frames.
     let main_base = main_image_base();
     let seen = (unsafe c_calloc(SEEN_CAP, sizeof(u64))) as *mut u64;
     if seen != null {
@@ -1369,7 +1311,6 @@ pub fn dump() {
         unsafe c_free(seen);
     }
 
-    // Emit aggregated call stacks.
     for i in 0..cap {
         let sl = unsafe (slots + i);
         if unsafe (*sl).hash == 0 || unsafe (*sl).count == 0 {

@@ -1,7 +1,6 @@
-// Static documentation website, Markdown, and `llms.txt` renderer for `DocSite`.
-// Produces zero-dependency, 100% deterministic HTML/CSS/JS/JSON output with strict HTML
-// escaping, client-side fuzzy symbol search, resolved intra-doc links, and contract badges.
-
+// Static documentation renderer for `DocSite`: emits deterministic HTML/CSS/JS/JSON with strict
+// HTML escaping, client-side fuzzy symbol search, resolved intra-doc links, and contract badges,
+// plus optional plain Markdown and `llms.txt` exports.
 import ast::ast as ast;
 import doc::extract as ext;
 import doc::model as model;
@@ -137,7 +136,6 @@ fn push_inline_md(out: &mut String, text: str, site: &model::DocSite, cur_mod: s
     let mut i: usize = 0;
     while i < text.len() {
         let b = text[i];
-        // Intra-doc link form 1: [`Target`]
         if b == b'[' && i + 2 < text.len() && text[i + 1] == b'`' {
             let mut j = i + 2;
             while j < text.len() && text[j] != b'`' {
@@ -161,7 +159,6 @@ fn push_inline_md(out: &mut String, text: str, site: &model::DocSite, cur_mod: s
                 continue;
             }
         }
-        // Intra-doc link form 2: [label](`Target`) or markdown link [label](https://...)
         if b == b'[' {
             let mut close_br = i + 1;
             while close_br < text.len() && text[close_br] != b']' {
@@ -211,7 +208,6 @@ fn push_inline_md(out: &mut String, text: str, site: &model::DocSite, cur_mod: s
                 }
             }
         }
-        // Inline code: `...`
         if b == b'`' {
             let mut j = i + 1;
             while j < text.len() && text[j] != b'`' {
@@ -225,7 +221,6 @@ fn push_inline_md(out: &mut String, text: str, site: &model::DocSite, cur_mod: s
                 continue;
             }
         }
-        // Bold: **...**
         if b == b'*' && i + 1 < text.len() && text[i + 1] == b'*' {
             let mut j = i + 2;
             let mut found = false;
@@ -244,7 +239,6 @@ fn push_inline_md(out: &mut String, text: str, site: &model::DocSite, cur_mod: s
                 continue;
             }
         }
-        // Italic: *...*
         if b == b'*' && i + 1 < text.len() && text[i + 1] != b' ' && text[i + 1] != b'*' {
             let mut j = i + 1;
             while j < text.len() && text[j] != b'*' {
@@ -350,7 +344,6 @@ fn render_doc_markdown_html(out: &mut String, doc: &ext::DocComment, site: &mode
             continue;
         }
 
-        // Headings `#`..`####` -> rendered as h4..h6 inside item docs.
         if trimmed[0] == b'#' {
             let mut hashes: usize = 0;
             while hashes < trimmed.len() && hashes < 6 && trimmed[hashes] == b'#' {
@@ -392,7 +385,6 @@ fn render_doc_markdown_html(out: &mut String, doc: &ext::DocComment, site: &mode
             }
         }
 
-        // Terse lead-in callout (`Panics:`, `Safety:`, `Ownership:`, `Errors:`, `Complexity:`, ...).
         let (is_li, li_label, li_cls, li_rest) = is_leadin(trimmed);
         if is_li {
             if in_p {
@@ -421,7 +413,6 @@ fn render_doc_markdown_html(out: &mut String, doc: &ext::DocComment, site: &mode
             continue;
         }
 
-        // Unordered list item (`- ` or `* `)
         if (trimmed.starts_with("- ") || trimmed.starts_with("* ")) && !in_callout {
             if in_p {
                 out.push_str("</p>\n");
@@ -442,7 +433,6 @@ fn render_doc_markdown_html(out: &mut String, doc: &ext::DocComment, site: &mode
             continue;
         }
 
-        // Ordered list item (`1. `)
         let (is_ord, ord_off) = is_ordered_item(trimmed);
         if is_ord && !in_callout {
             if in_p {
@@ -1121,8 +1111,6 @@ const fn search_js() str<'static> {
 )";
 }
 
-// --- Plain Markdown export ---
-
 fn render_doc_body_md(out: &mut String, doc: &ext::DocComment) {
     let raw = doc.raw.as_str();
     if raw.len() == 0 {
@@ -1329,7 +1317,6 @@ fn render_module_md(m: &model::DocModule) String {
     return out;
 }
 
-/// Write plain Markdown documentation (`index.md` and `mod/<slug>.md`) into `out_dir`.
 pub(package) fn render_markdown(site: &model::DocSite, out_dir: str) i32 {
     if pfs::mkdir_all(out_dir).is_err() {
         eprintln("doc: failed to create output directory '{}'", out_dir);
@@ -1375,7 +1362,6 @@ pub(package) fn render_markdown(site: &model::DocSite, out_dir: str) i32 {
     return 0;
 }
 
-/// Write an `llms.txt` index with concise signatures, contracts, and summaries into `out_dir`.
 pub(package) fn render_llms_txt(site: &model::DocSite, out_dir: str) i32 {
     if pfs::mkdir_all(out_dir).is_err() {
         eprintln("doc: failed to create output directory '{}'", out_dir);
@@ -1482,7 +1468,8 @@ pub(package) fn render_llms_txt(site: &model::DocSite, out_dir: str) i32 {
     return 0;
 }
 
-/// Write the complete static HTML website (and optional Markdown / `llms.txt`) to `out_dir`.
+/// Write the static HTML site (and optional Markdown / `llms.txt`) into `out_dir`.
+/// Errors: returns 1 on directory or file write error, 0 on success.
 pub(package) fn write_site(site: &model::DocSite, out_dir: str, emit_markdown: bool, emit_llms: bool) i32 {
     if pfs::mkdir_all(out_dir).is_err() {
         eprintln("doc: failed to create output directory '{}'", out_dir);

@@ -1,13 +1,13 @@
-// Projections as 4x4 matrices: ortho, frustum, perspective, perspective_fov and the infinite
-// perspectives, then project, unproject and pick_matrix. `_rh`/`_lh` name the handedness and `_zo`/`_no`
-// the depth range (0..1 or -1..1); a name without them is right-handed with depth -1..1. An argument
-// outside a function's domain panics (see its Panics line).
+// 4x4 projection matrices (`ortho`, `frustum`, `perspective`, `perspective_fov`, infinite
+// perspectives) plus `project`, `unproject`, and `pick_matrix`.
+// Suffixes `_rh`/`_lh` select handedness and `_zo`/`_no` select clip depth (`0..1` vs `-1..1`);
+// unsuffixed names default to right-handed with clip depth `-1..1`.
 import std::math::scalar as *;
 import std::math::vec as *;
 import std::math::mat as *;
 import std::math::transform as *;
 
-/// The 2D orthographic projection of [left, right] x [bottom, top], z negated.
+/// Builds a 2D orthographic projection mapping `[left, right] x [bottom, top]` with `z` negated.
 pub fn ortho_2d<T: Float>(left: T, right: T, bottom: T, top: T) Mat<T, 4, 4> {
     let mut r = Mat::<T, 4, 4>::identity();
     r.c[0].e[0] = T::from_i64(2) / (right - left);
@@ -18,7 +18,7 @@ pub fn ortho_2d<T: Float>(left: T, right: T, bottom: T, top: T) Mat<T, 4, 4> {
     return r;
 }
 
-/// The left-handed orthographic projection to depth 0..1.
+/// Builds a left-handed orthographic projection to clip depth `[0, 1]`.
 pub fn ortho_lh_zo<T: Float>(left: T, right: T, bottom: T, top: T, z_near: T, z_far: T) Mat<T, 4, 4> {
     let mut r = Mat::<T, 4, 4>::identity();
     r.c[0].e[0] = T::from_i64(2) / (right - left);
@@ -30,7 +30,7 @@ pub fn ortho_lh_zo<T: Float>(left: T, right: T, bottom: T, top: T, z_near: T, z_
     return r;
 }
 
-/// The left-handed orthographic projection to depth -1..1.
+/// Builds a left-handed orthographic projection to clip depth `[-1, 1]`.
 pub fn ortho_lh_no<T: Float>(left: T, right: T, bottom: T, top: T, z_near: T, z_far: T) Mat<T, 4, 4> {
     let mut r = Mat::<T, 4, 4>::identity();
     r.c[0].e[0] = T::from_i64(2) / (right - left);
@@ -42,7 +42,7 @@ pub fn ortho_lh_no<T: Float>(left: T, right: T, bottom: T, top: T, z_near: T, z_
     return r;
 }
 
-/// The right-handed orthographic projection to depth 0..1.
+/// Builds a right-handed orthographic projection to clip depth `[0, 1]`.
 pub fn ortho_rh_zo<T: Float>(left: T, right: T, bottom: T, top: T, z_near: T, z_far: T) Mat<T, 4, 4> {
     let mut r = Mat::<T, 4, 4>::identity();
     r.c[0].e[0] = T::from_i64(2) / (right - left);
@@ -54,7 +54,7 @@ pub fn ortho_rh_zo<T: Float>(left: T, right: T, bottom: T, top: T, z_near: T, z_
     return r;
 }
 
-/// The right-handed orthographic projection to depth -1..1.
+/// Builds a right-handed orthographic projection to clip depth `[-1, 1]`.
 pub fn ortho_rh_no<T: Float>(left: T, right: T, bottom: T, top: T, z_near: T, z_far: T) Mat<T, 4, 4> {
     let mut r = Mat::<T, 4, 4>::identity();
     r.c[0].e[0] = T::from_i64(2) / (right - left);
@@ -66,32 +66,32 @@ pub fn ortho_rh_no<T: Float>(left: T, right: T, bottom: T, top: T, z_near: T, z_
     return r;
 }
 
-/// Same as `ortho_rh_zo`.
+/// Builds a right-handed orthographic projection to clip depth `[0, 1]` (alias for [`ortho_rh_zo`]).
 pub fn ortho_zo<T: Float>(left: T, right: T, bottom: T, top: T, z_near: T, z_far: T) Mat<T, 4, 4> {
     return ortho_rh_zo(left, right, bottom, top, z_near, z_far);
 }
 
-/// Same as `ortho_rh_no`.
+/// Builds a right-handed orthographic projection to clip depth `[-1, 1]` (alias for [`ortho_rh_no`]).
 pub fn ortho_no<T: Float>(left: T, right: T, bottom: T, top: T, z_near: T, z_far: T) Mat<T, 4, 4> {
     return ortho_rh_no(left, right, bottom, top, z_near, z_far);
 }
 
-/// Same as `ortho_lh_no`.
+/// Builds a left-handed orthographic projection to clip depth `[-1, 1]` (alias for [`ortho_lh_no`]).
 pub fn ortho_lh<T: Float>(left: T, right: T, bottom: T, top: T, z_near: T, z_far: T) Mat<T, 4, 4> {
     return ortho_lh_no(left, right, bottom, top, z_near, z_far);
 }
 
-/// Same as `ortho_rh_no`.
+/// Builds a right-handed orthographic projection to clip depth `[-1, 1]` (alias for [`ortho_rh_no`]).
 pub fn ortho_rh<T: Float>(left: T, right: T, bottom: T, top: T, z_near: T, z_far: T) Mat<T, 4, 4> {
     return ortho_rh_no(left, right, bottom, top, z_near, z_far);
 }
 
-/// Same as `ortho_rh_no`.
+/// Builds a right-handed orthographic projection to clip depth `[-1, 1]` (alias for [`ortho_rh_no`]).
 pub fn ortho<T: Float>(left: T, right: T, bottom: T, top: T, z_near: T, z_far: T) Mat<T, 4, 4> {
     return ortho_rh_no(left, right, bottom, top, z_near, z_far);
 }
 
-/// The left-handed perspective projection of the frustum to depth 0..1.
+/// Builds a left-handed frustum perspective projection to clip depth `[0, 1]`.
 pub fn frustum_lh_zo<T: Float>(left: T, right: T, bottom: T, top: T, near: T, far: T) Mat<T, 4, 4> {
     let mut r = Mat::<T, 4, 4>::zero();
     r.c[0].e[0] = T::from_i64(2) * near / (right - left);
@@ -104,7 +104,7 @@ pub fn frustum_lh_zo<T: Float>(left: T, right: T, bottom: T, top: T, near: T, fa
     return r;
 }
 
-/// The left-handed perspective projection of the frustum to depth -1..1.
+/// Builds a left-handed frustum perspective projection to clip depth `[-1, 1]`.
 pub fn frustum_lh_no<T: Float>(left: T, right: T, bottom: T, top: T, near: T, far: T) Mat<T, 4, 4> {
     let mut r = Mat::<T, 4, 4>::zero();
     r.c[0].e[0] = T::from_i64(2) * near / (right - left);
@@ -117,7 +117,7 @@ pub fn frustum_lh_no<T: Float>(left: T, right: T, bottom: T, top: T, near: T, fa
     return r;
 }
 
-/// The right-handed perspective projection of the frustum to depth 0..1.
+/// Builds a right-handed frustum perspective projection to clip depth `[0, 1]`.
 pub fn frustum_rh_zo<T: Float>(left: T, right: T, bottom: T, top: T, near: T, far: T) Mat<T, 4, 4> {
     let mut r = Mat::<T, 4, 4>::zero();
     r.c[0].e[0] = T::from_i64(2) * near / (right - left);
@@ -130,7 +130,7 @@ pub fn frustum_rh_zo<T: Float>(left: T, right: T, bottom: T, top: T, near: T, fa
     return r;
 }
 
-/// The right-handed perspective projection of the frustum to depth -1..1.
+/// Builds a right-handed frustum perspective projection to clip depth `[-1, 1]`.
 pub fn frustum_rh_no<T: Float>(left: T, right: T, bottom: T, top: T, near: T, far: T) Mat<T, 4, 4> {
     let mut r = Mat::<T, 4, 4>::zero();
     r.c[0].e[0] = T::from_i64(2) * near / (right - left);
@@ -143,38 +143,38 @@ pub fn frustum_rh_no<T: Float>(left: T, right: T, bottom: T, top: T, near: T, fa
     return r;
 }
 
-/// Same as `frustum_rh_zo`.
+/// Builds a right-handed frustum projection to clip depth `[0, 1]` (alias for [`frustum_rh_zo`]).
 pub fn frustum_zo<T: Float>(left: T, right: T, bottom: T, top: T, near: T, far: T) Mat<T, 4, 4> {
     return frustum_rh_zo(left, right, bottom, top, near, far);
 }
 
-/// Same as `frustum_rh_no`.
+/// Builds a right-handed frustum projection to clip depth `[-1, 1]` (alias for [`frustum_rh_no`]).
 pub fn frustum_no<T: Float>(left: T, right: T, bottom: T, top: T, near: T, far: T) Mat<T, 4, 4> {
     return frustum_rh_no(left, right, bottom, top, near, far);
 }
 
-/// Same as `frustum_lh_no`.
+/// Builds a left-handed frustum projection to clip depth `[-1, 1]` (alias for [`frustum_lh_no`]).
 pub fn frustum_lh<T: Float>(left: T, right: T, bottom: T, top: T, near: T, far: T) Mat<T, 4, 4> {
     return frustum_lh_no(left, right, bottom, top, near, far);
 }
 
-/// Same as `frustum_rh_no`.
+/// Builds a right-handed frustum projection to clip depth `[-1, 1]` (alias for [`frustum_rh_no`]).
 pub fn frustum_rh<T: Float>(left: T, right: T, bottom: T, top: T, near: T, far: T) Mat<T, 4, 4> {
     return frustum_rh_no(left, right, bottom, top, near, far);
 }
 
-/// Same as `frustum_rh_no`.
+/// Builds a right-handed frustum projection to clip depth `[-1, 1]` (alias for [`frustum_rh_no`]).
 pub fn frustum<T: Float>(left: T, right: T, bottom: T, top: T, near: T, far: T) Mat<T, 4, 4> {
     return frustum_rh_no(left, right, bottom, top, near, far);
 }
 
-// Panics unless |aspect - epsilon| > 0: an aspect equal to epsilon or NaN fails the check.
 fn check_aspect<T: Float>(aspect: T) {
     assert((aspect - T::epsilon()).abs().greater(T::zero()), "perspective: aspect must not equal epsilon");
 }
 
-/// The right-handed perspective projection of vertical field of view `fovy` radians to depth 0..1.
-/// Panics: `aspect` equal to `epsilon::<T>()` or NaN.
+/// Builds a right-handed perspective projection for vertical `fovy` radians to clip depth `[0, 1]`.
+///
+/// Panics: if `aspect` equals `T::epsilon()` or is NaN.
 pub fn perspective_rh_zo<T: Float>(fovy: T, aspect: T, z_near: T, z_far: T) Mat<T, 4, 4> {
     check_aspect(aspect);
     let tan_half_fovy = (fovy / T::from_i64(2)).tan();
@@ -187,7 +187,9 @@ pub fn perspective_rh_zo<T: Float>(fovy: T, aspect: T, z_near: T, z_far: T) Mat<
     return r;
 }
 
-/// The right-handed perspective projection to depth -1..1. Panics as `perspective_rh_zo`.
+/// Builds a right-handed perspective projection for vertical `fovy` radians to clip depth `[-1, 1]`.
+///
+/// Panics: if `aspect` equals `T::epsilon()` or is NaN.
 pub fn perspective_rh_no<T: Float>(fovy: T, aspect: T, z_near: T, z_far: T) Mat<T, 4, 4> {
     check_aspect(aspect);
     let tan_half_fovy = (fovy / T::from_i64(2)).tan();
@@ -200,7 +202,9 @@ pub fn perspective_rh_no<T: Float>(fovy: T, aspect: T, z_near: T, z_far: T) Mat<
     return r;
 }
 
-/// The left-handed perspective projection to depth 0..1. Panics as `perspective_rh_zo`.
+/// Builds a left-handed perspective projection for vertical `fovy` radians to clip depth `[0, 1]`.
+///
+/// Panics: if `aspect` equals `T::epsilon()` or is NaN.
 pub fn perspective_lh_zo<T: Float>(fovy: T, aspect: T, z_near: T, z_far: T) Mat<T, 4, 4> {
     check_aspect(aspect);
     let tan_half_fovy = (fovy / T::from_i64(2)).tan();
@@ -213,7 +217,9 @@ pub fn perspective_lh_zo<T: Float>(fovy: T, aspect: T, z_near: T, z_far: T) Mat<
     return r;
 }
 
-/// The left-handed perspective projection to depth -1..1. Panics as `perspective_rh_zo`.
+/// Builds a left-handed perspective projection for vertical `fovy` radians to clip depth `[-1, 1]`.
+///
+/// Panics: if `aspect` equals `T::epsilon()` or is NaN.
 pub fn perspective_lh_no<T: Float>(fovy: T, aspect: T, z_near: T, z_far: T) Mat<T, 4, 4> {
     check_aspect(aspect);
     let tan_half_fovy = (fovy / T::from_i64(2)).tan();
@@ -226,33 +232,31 @@ pub fn perspective_lh_no<T: Float>(fovy: T, aspect: T, z_near: T, z_far: T) Mat<
     return r;
 }
 
-/// Same as `perspective_rh_zo`.
+/// Builds a right-handed perspective projection to clip depth `[0, 1]` (alias for [`perspective_rh_zo`]).
 pub fn perspective_zo<T: Float>(fovy: T, aspect: T, z_near: T, z_far: T) Mat<T, 4, 4> {
     return perspective_rh_zo(fovy, aspect, z_near, z_far);
 }
 
-/// Same as `perspective_rh_no`.
+/// Builds a right-handed perspective projection to clip depth `[-1, 1]` (alias for [`perspective_rh_no`]).
 pub fn perspective_no<T: Float>(fovy: T, aspect: T, z_near: T, z_far: T) Mat<T, 4, 4> {
     return perspective_rh_no(fovy, aspect, z_near, z_far);
 }
 
-/// Same as `perspective_lh_no`.
+/// Builds a left-handed perspective projection to clip depth `[-1, 1]` (alias for [`perspective_lh_no`]).
 pub fn perspective_lh<T: Float>(fovy: T, aspect: T, z_near: T, z_far: T) Mat<T, 4, 4> {
     return perspective_lh_no(fovy, aspect, z_near, z_far);
 }
 
-/// Same as `perspective_rh_no`.
+/// Builds a right-handed perspective projection to clip depth `[-1, 1]` (alias for [`perspective_rh_no`]).
 pub fn perspective_rh<T: Float>(fovy: T, aspect: T, z_near: T, z_far: T) Mat<T, 4, 4> {
     return perspective_rh_no(fovy, aspect, z_near, z_far);
 }
 
-/// Same as `perspective_rh_no`.
+/// Builds a right-handed perspective projection to clip depth `[-1, 1]` (alias for [`perspective_rh_no`]).
 pub fn perspective<T: Float>(fovy: T, aspect: T, z_near: T, z_far: T) Mat<T, 4, 4> {
     return perspective_rh_no(fovy, aspect, z_near, z_far);
 }
 
-// The (w, h) scale factors of the perspective_fov functions. Panics: `width`, `height` or `fov` not
-// greater than 0.
 fn fov_scale<T: Float>(fov: T, width: T, height: T) (T, T) {
     assert(width.greater(T::zero()), "perspective_fov: width must be greater than 0");
     assert(height.greater(T::zero()), "perspective_fov: height must be greater than 0");
@@ -262,8 +266,9 @@ fn fov_scale<T: Float>(fov: T, width: T, height: T) (T, T) {
     return (w, h);
 }
 
-/// The right-handed perspective projection of field of view `fov` radians on a `width` x `height`
-/// viewport to depth 0..1. Panics: `width`, `height` or `fov` not greater than 0.
+/// Builds a right-handed perspective projection for `fov` radians on a `width` x `height` viewport, depth `[0, 1]`.
+///
+/// Panics: if `width`, `height`, or `fov` is not strictly greater than `0`.
 pub fn perspective_fov_rh_zo<T: Float>(fov: T, width: T, height: T, z_near: T, z_far: T) Mat<T, 4, 4> {
     let (w, h) = fov_scale(fov, width, height);
     let mut r = Mat::<T, 4, 4>::zero();
@@ -275,7 +280,9 @@ pub fn perspective_fov_rh_zo<T: Float>(fov: T, width: T, height: T, z_near: T, z
     return r;
 }
 
-/// The right-handed perspective projection to depth -1..1. Panics as `perspective_fov_rh_zo`.
+/// Builds a right-handed perspective projection for `fov` radians on a `width` x `height` viewport, depth `[-1, 1]`.
+///
+/// Panics: if `width`, `height`, or `fov` is not strictly greater than `0`.
 pub fn perspective_fov_rh_no<T: Float>(fov: T, width: T, height: T, z_near: T, z_far: T) Mat<T, 4, 4> {
     let (w, h) = fov_scale(fov, width, height);
     let mut r = Mat::<T, 4, 4>::zero();
@@ -287,7 +294,9 @@ pub fn perspective_fov_rh_no<T: Float>(fov: T, width: T, height: T, z_near: T, z
     return r;
 }
 
-/// The left-handed perspective projection to depth 0..1. Panics as `perspective_fov_rh_zo`.
+/// Builds a left-handed perspective projection for `fov` radians on a `width` x `height` viewport, depth `[0, 1]`.
+///
+/// Panics: if `width`, `height`, or `fov` is not strictly greater than `0`.
 pub fn perspective_fov_lh_zo<T: Float>(fov: T, width: T, height: T, z_near: T, z_far: T) Mat<T, 4, 4> {
     let (w, h) = fov_scale(fov, width, height);
     let mut r = Mat::<T, 4, 4>::zero();
@@ -299,7 +308,9 @@ pub fn perspective_fov_lh_zo<T: Float>(fov: T, width: T, height: T, z_near: T, z
     return r;
 }
 
-/// The left-handed perspective projection to depth -1..1. Panics as `perspective_fov_rh_zo`.
+/// Builds a left-handed perspective projection for `fov` radians on a `width` x `height` viewport, depth `[-1, 1]`.
+///
+/// Panics: if `width`, `height`, or `fov` is not strictly greater than `0`.
 pub fn perspective_fov_lh_no<T: Float>(fov: T, width: T, height: T, z_near: T, z_far: T) Mat<T, 4, 4> {
     let (w, h) = fov_scale(fov, width, height);
     let mut r = Mat::<T, 4, 4>::zero();
@@ -311,34 +322,31 @@ pub fn perspective_fov_lh_no<T: Float>(fov: T, width: T, height: T, z_near: T, z
     return r;
 }
 
-/// Same as `perspective_fov_rh_zo`.
+/// Builds a right-handed viewport-FOV perspective projection to depth `[0, 1]` (alias for [`perspective_fov_rh_zo`]).
 pub fn perspective_fov_zo<T: Float>(fov: T, width: T, height: T, z_near: T, z_far: T) Mat<T, 4, 4> {
     return perspective_fov_rh_zo(fov, width, height, z_near, z_far);
 }
 
-/// Same as `perspective_fov_rh_no`.
+/// Builds a right-handed viewport-FOV perspective projection to depth `[-1, 1]` (alias for [`perspective_fov_rh_no`]).
 pub fn perspective_fov_no<T: Float>(fov: T, width: T, height: T, z_near: T, z_far: T) Mat<T, 4, 4> {
     return perspective_fov_rh_no(fov, width, height, z_near, z_far);
 }
 
-/// Same as `perspective_fov_lh_no`.
+/// Builds a left-handed viewport-FOV perspective projection to depth `[-1, 1]` (alias for [`perspective_fov_lh_no`]).
 pub fn perspective_fov_lh<T: Float>(fov: T, width: T, height: T, z_near: T, z_far: T) Mat<T, 4, 4> {
     return perspective_fov_lh_no(fov, width, height, z_near, z_far);
 }
 
-/// Same as `perspective_fov_rh_no`.
+/// Builds a right-handed viewport-FOV perspective projection to depth `[-1, 1]` (alias for [`perspective_fov_rh_no`]).
 pub fn perspective_fov_rh<T: Float>(fov: T, width: T, height: T, z_near: T, z_far: T) Mat<T, 4, 4> {
     return perspective_fov_rh_no(fov, width, height, z_near, z_far);
 }
 
-/// Same as `perspective_fov_rh_no`.
+/// Builds a right-handed viewport-FOV perspective projection to depth `[-1, 1]` (alias for [`perspective_fov_rh_no`]).
 pub fn perspective_fov<T: Float>(fov: T, width: T, height: T, z_near: T, z_far: T) Mat<T, 4, 4> {
     return perspective_fov_rh_no(fov, width, height, z_near, z_far);
 }
 
-// The infinite perspective matrices' x and y scales, `2 near / (right - left)` and
-// `2 near / (top - bottom)` of the symmetric frustum at `z_near`, computed from the frustum edges
-// without simplification: the order of operations sets the result bits.
 fn infinite_scale<T: Float>(fovy: T, aspect: T, z_near: T) (T, T) {
     let range = (fovy / T::from_i64(2)).tan() * z_near;
     let left = -range * aspect;
@@ -348,7 +356,7 @@ fn infinite_scale<T: Float>(fovy: T, aspect: T, z_near: T) (T, T) {
     return (T::from_i64(2) * z_near / (right - left), T::from_i64(2) * z_near / (top - bottom));
 }
 
-/// The right-handed perspective projection with the far plane at infinity, depth -1..1.
+/// Builds a right-handed infinite-far-plane perspective projection to clip depth `[-1, 1]`.
 pub fn infinite_perspective_rh_no<T: Float>(fovy: T, aspect: T, z_near: T) Mat<T, 4, 4> {
     let (sx, sy) = infinite_scale(fovy, aspect, z_near);
     let mut r = Mat::<T, 4, 4>::zero();
@@ -360,7 +368,7 @@ pub fn infinite_perspective_rh_no<T: Float>(fovy: T, aspect: T, z_near: T) Mat<T
     return r;
 }
 
-/// The right-handed infinite perspective projection, depth 0..1.
+/// Builds a right-handed infinite-far-plane perspective projection to clip depth `[0, 1]`.
 pub fn infinite_perspective_rh_zo<T: Float>(fovy: T, aspect: T, z_near: T) Mat<T, 4, 4> {
     let (sx, sy) = infinite_scale(fovy, aspect, z_near);
     let mut r = Mat::<T, 4, 4>::zero();
@@ -372,7 +380,7 @@ pub fn infinite_perspective_rh_zo<T: Float>(fovy: T, aspect: T, z_near: T) Mat<T
     return r;
 }
 
-/// The left-handed infinite perspective projection, depth -1..1.
+/// Builds a left-handed infinite-far-plane perspective projection to clip depth `[-1, 1]`.
 pub fn infinite_perspective_lh_no<T: Float>(fovy: T, aspect: T, z_near: T) Mat<T, 4, 4> {
     let (sx, sy) = infinite_scale(fovy, aspect, z_near);
     let mut r = Mat::<T, 4, 4>::zero();
@@ -384,7 +392,7 @@ pub fn infinite_perspective_lh_no<T: Float>(fovy: T, aspect: T, z_near: T) Mat<T
     return r;
 }
 
-/// The left-handed infinite perspective projection, depth 0..1.
+/// Builds a left-handed infinite-far-plane perspective projection to clip depth `[0, 1]`.
 pub fn infinite_perspective_lh_zo<T: Float>(fovy: T, aspect: T, z_near: T) Mat<T, 4, 4> {
     let (sx, sy) = infinite_scale(fovy, aspect, z_near);
     let mut r = Mat::<T, 4, 4>::zero();
@@ -396,23 +404,22 @@ pub fn infinite_perspective_lh_zo<T: Float>(fovy: T, aspect: T, z_near: T) Mat<T
     return r;
 }
 
-/// Same as `infinite_perspective_rh_no`.
+/// Builds a right-handed infinite perspective projection to depth `[-1, 1]` (alias for [`infinite_perspective_rh_no`]).
 pub fn infinite_perspective_rh<T: Float>(fovy: T, aspect: T, z_near: T) Mat<T, 4, 4> {
     return infinite_perspective_rh_no(fovy, aspect, z_near);
 }
 
-/// Same as `infinite_perspective_lh_no`.
+/// Builds a left-handed infinite perspective projection to depth `[-1, 1]` (alias for [`infinite_perspective_lh_no`]).
 pub fn infinite_perspective_lh<T: Float>(fovy: T, aspect: T, z_near: T) Mat<T, 4, 4> {
     return infinite_perspective_lh_no(fovy, aspect, z_near);
 }
 
-/// Same as `infinite_perspective_rh_no`.
+/// Builds a right-handed infinite perspective projection to depth `[-1, 1]` (alias for [`infinite_perspective_rh_no`]).
 pub fn infinite_perspective<T: Float>(fovy: T, aspect: T, z_near: T) Mat<T, 4, 4> {
     return infinite_perspective_rh_no(fovy, aspect, z_near);
 }
 
-/// The right-handed infinite perspective projection with depth -1..1 shrunk by `ep`, so that the far
-/// plane clips no point (Lengyel).
+/// Builds a right-handed infinite perspective projection with depth `[-1, 1]` shrunk by `ep` to avoid far-plane clipping.
 pub fn tweaked_infinite_perspective_ep<T: Float>(fovy: T, aspect: T, z_near: T, ep: T) Mat<T, 4, 4> {
     let (sx, sy) = infinite_scale(fovy, aspect, z_near);
     let mut r = Mat::<T, 4, 4>::zero();
@@ -424,12 +431,11 @@ pub fn tweaked_infinite_perspective_ep<T: Float>(fovy: T, aspect: T, z_near: T, 
     return r;
 }
 
-/// `tweaked_infinite_perspective_ep` with `ep = epsilon::<T>()`.
+/// Calls [`tweaked_infinite_perspective_ep`] with `ep = T::epsilon()`.
 pub fn tweaked_infinite_perspective<T: Float>(fovy: T, aspect: T, z_near: T) Mat<T, 4, 4> {
     return tweaked_infinite_perspective_ep(fovy, aspect, z_near, T::epsilon());
 }
 
-// `obj` through `model` and `proj`, divided by w: the first steps of `project_zo` and `project_no`.
 fn clip_of<T: Float>(obj: Vec<T, 3>, model: Mat<T, 4, 4>, proj: Mat<T, 4, 4>) Vec<T, 4> {
     let mut tmp = obj.append(T::one());
     tmp = model * tmp;
@@ -437,8 +443,7 @@ fn clip_of<T: Float>(obj: Vec<T, 3>, model: Mat<T, 4, 4>, proj: Mat<T, 4, 4>) Ve
     return tmp / tmp.e[3];
 }
 
-/// The window coordinates of the object point `obj` for clip depth 0..1, with the viewport (x, y,
-/// width, height); z is the depth unchanged.
+/// Projects object-space `obj` into window coordinates for clip depth `[0, 1]` and `viewport = (x, y, w, h)`.
 pub fn project_zo<T: Float, U: Scalar>(obj: Vec<T, 3>, model: Mat<T, 4, 4>, proj: Mat<T, 4, 4>, viewport: Vec<U, 4>) Vec<
     T,
     3
@@ -452,7 +457,7 @@ pub fn project_zo<T: Float, U: Scalar>(obj: Vec<T, 3>, model: Mat<T, 4, 4>, proj
     return tmp.xyz();
 }
 
-/// The window coordinates of `obj` for clip depth -1..1; z maps to 0..1.
+/// Projects object-space `obj` into window coordinates for clip depth `[-1, 1]` (mapping `z` to `[0, 1]`).
 pub fn project_no<T: Float, U: Scalar>(obj: Vec<T, 3>, model: Mat<T, 4, 4>, proj: Mat<T, 4, 4>, viewport: Vec<U, 4>) Vec<
     T,
     3
@@ -465,7 +470,7 @@ pub fn project_no<T: Float, U: Scalar>(obj: Vec<T, 3>, model: Mat<T, 4, 4>, proj
     return tmp.xyz();
 }
 
-/// Same as `project_no`.
+/// Projects object-space `obj` into window coordinates for clip depth `[-1, 1]` (alias for [`project_no`]).
 pub fn project<T: Float, U: Scalar>(obj: Vec<T, 3>, model: Mat<T, 4, 4>, proj: Mat<T, 4, 4>, viewport: Vec<U, 4>) Vec<
     T,
     3
@@ -473,8 +478,7 @@ pub fn project<T: Float, U: Scalar>(obj: Vec<T, 3>, model: Mat<T, 4, 4>, proj: M
     return project_no(obj, model, proj, viewport);
 }
 
-/// The object point of the window point `win` for clip depth 0..1, through `inverse(proj * model)`;
-/// the inverse of `project_zo`.
+/// Maps window-space point `win` back to object space for clip depth `[0, 1]` (inverse of [`project_zo`]).
 pub fn unproject_zo<T: Float, U: Scalar>(win: Vec<T, 3>, model: Mat<T, 4, 4>, proj: Mat<T, 4, 4>, viewport: Vec<U, 4>) Vec<
     T,
     3
@@ -489,7 +493,7 @@ pub fn unproject_zo<T: Float, U: Scalar>(win: Vec<T, 3>, model: Mat<T, 4, 4>, pr
     return (obj / obj.e[3]).xyz();
 }
 
-/// The object point of `win` for clip depth -1..1; the inverse of `project_no`.
+/// Maps window-space point `win` back to object space for clip depth `[-1, 1]` (inverse of [`project_no`]).
 pub fn unproject_no<T: Float, U: Scalar>(win: Vec<T, 3>, model: Mat<T, 4, 4>, proj: Mat<T, 4, 4>, viewport: Vec<U, 4>) Vec<
     T,
     3
@@ -503,7 +507,7 @@ pub fn unproject_no<T: Float, U: Scalar>(win: Vec<T, 3>, model: Mat<T, 4, 4>, pr
     return (obj / obj.e[3]).xyz();
 }
 
-/// Same as `unproject_no`.
+/// Maps window-space point `win` back to object space for clip depth `[-1, 1]` (alias for [`unproject_no`]).
 pub fn unproject<T: Float, U: Scalar>(win: Vec<T, 3>, model: Mat<T, 4, 4>, proj: Mat<T, 4, 4>, viewport: Vec<U, 4>) Vec<
     T,
     3
@@ -511,8 +515,9 @@ pub fn unproject<T: Float, U: Scalar>(win: Vec<T, 3>, model: Mat<T, 4, 4>, proj:
     return unproject_no(win, model, proj, viewport);
 }
 
-/// The matrix that maps the `delta`-sized region around the window point `center` onto the whole
-/// viewport (x, y, width, height). Panics: a component of `delta` not greater than 0.
+/// Builds a picking matrix mapping the `delta`-sized box around `center` onto `viewport`.
+///
+/// Panics: if either component of `delta` is not strictly greater than `0`.
 pub fn pick_matrix<T: Float, U: Scalar>(center: Vec<T, 2>, delta: Vec<T, 2>, viewport: Vec<U, 4>) Mat<T, 4, 4> {
     assert(delta.e[0].greater(T::zero()) && delta.e[1].greater(T::zero()), "pick_matrix: delta must be positive");
     let (vx, vy) = (viewport.e[0].cast::<T>(), viewport.e[1].cast::<T>());

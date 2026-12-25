@@ -1,32 +1,8 @@
-// Fixed-width integers of any size: `UInt<BITS>` and `Int<BITS>`, monomorphized per width, with the
-// aliases `u128`/`u256`/`u512`/`u1024` and `i128`/`i256`/`i512`/`i1024` on top. A top-level std file, so
-// the aliases resolve unqualified everywhere and these read like the built-in integers: `let a: u128 = 42`
-// converts the literal through the `From` conformances below, exactly as a narrower built-in widens.
-//
-// The generic argument is the BIT width, not a limb count: `UInt<256>` says what it is at every use site
-// and in every diagnostic, and the storage `[u64; (BITS + 63) / 64]` follows from it. ANY positive width
-// works, 64-multiple or not: the top limb's unused bits stay zero, an invariant `set` enforces at the one
-// place limbs are written, so every operation wraps at exactly BITS.
-//
-// Storage is `u64` limbs, LEAST SIGNIFICANT FIRST, for signed values too. A signed value is two's
-// complement over the whole width, so `Int<256>` is exactly `UInt<256>`'s bit pattern read differently:
-// addition, subtraction, multiplication, the bitwise operations and left shift are the SAME limb code for
-// both, and only ordering, division, remainder, right shift, overflow detection and formatting differ.
-// Signed limbs would put C's undefined signed overflow and implementation-defined signed shifts underneath
-// all of that; unsigned limbs make every step defined and portable.
-//
-// Overflow in `+`, `-`, `*` and `pow` (and `Int`'s `abs`) follows the build profile, as in the built-in
-// integers: it traps with overflow checks and wraps without (`sc_int_overflow`, a runtime primitive,
-// decides).
-// Division by zero and MIN / -1 panic either way. `wrapping_*`, `checked_*`, `overflowing_*` and
-// `saturating_*` give the other answers in every profile.
-//
-// The 128-bit width additionally routes addition, subtraction, multiplication and division through the
-// C compiler's native 128-bit integer type where one exists (the `sc_i128_*` primitives of the C
-// backend's runtime); targets without one, and every other width, run the limb code. Identical
-// results either way: the two paths are pinned against each other in the tests.
-//
-// Both are plain values: no heap, no allocator, no `Free`. They copy like the built-in integers do.
+// Fixed-width arbitrary-precision integers (`UInt<BITS>`, `Int<BITS>`) and standard aliases.
+// Stored as little-endian `u64` limbs with unused top bits masked to zero (`Int` uses two's
+// complement). Plain `Copy` value types with no heap allocation; `+`, `-`, `*`, and `pow`
+// follow the active profile's overflow policy, while `wrapping_*`/`checked_*`/`saturating_*`
+// provide explicit semantics in every profile. 128-bit ops use native C 128-bit fast paths.
 
 import std::spec::seq as *;
 
@@ -58,11 +34,6 @@ lemma mul_le_nn(a: int, b: int, c: int, d: int)
     assert b * c <= b * d by {};
 }
 
-// 64x64 -> 128 multiply.
-
-// The full product of two limbs: the low half is returned, the high half stored through `hi`. The C
-// compiler's 128-bit type where it has one (one multiply instruction pair); else 32-bit halves, each
-// partial product at most (2^32-1)^2, which a u64 holds exactly. Compile time runs the halves.
 fn mul_wide(a: u64, b: u64, hi: *mut u64) u64
     requires hi != null
     ensures |lo| lo as int + (unsafe *hi) as int * b64() == a as int * b as int
@@ -94,13 +65,7 @@ fn mul_wide(a: u64, b: u64, hi: *mut u64) u64
     return lo;
 }
 
-// The native 128-bit fast path.
-
-// Whether the C compiler building the emitted code has a native 128-bit integer type is knowable only
-// THERE, so the choice is made there: `sc_has_i128()` (a primitive of the C backend's runtime) folds to a
-// constant, a `BITS == 128 && use_i128()` branch keeps exactly one side, and on targets without the
-// type the helpers below are never-reached stubs. Limbs pass as explicit 64-bit halves, least
-// significant first.
+// Native 128-bit C runtime fast path; `sc_has_i128()` folds to 0 in CTFE so limb code runs at compile time.
 extern "C" {
     fn sc_has_i128() i32;
     @trusted
@@ -133,7 +98,6 @@ extern "C" {
         ensures |q| unsafe *r < v && q as int * v as int + (unsafe *r) as int == u1 as int * b64() + u0 as int;
 }
 
-// Two-digit decimal lookup table ("00".."99") for `UInt::push_dec_digits`.
 const INT_DEC_PAIRS: str<'static> = "00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
 
 @always_inline
@@ -166,7 +130,6 @@ unsafe const fn int_dec_write_8(p: *mut u8, n: u32)
     int_dec_write_4(p + 4, lo);
 }
 
-// Write a 19-digit zero-padded decimal chunk (`c < 10^19`) into `p[0..19]`.
 @always_inline
 unsafe const fn int_dec_write_19(p: *mut u8, c: u64)
     requires c < 10000000000000000000
@@ -182,7 +145,6 @@ unsafe const fn int_dec_write_19(p: *mut u8, c: u64)
     int_dec_write_8(p + 11, lo8);
 }
 
-// Write `c` (`0 <= c < 10^19`) without leading zeros ending at `p + pos0`; return the new start offset.
 @always_inline
 unsafe const fn int_dec_write_top(p: *mut u8, pos0: usize, mut v: u64) usize
     requires v < 10000000000000000000 && pos0 >= 19
@@ -228,7 +190,6 @@ unsafe const fn int_dec_write_top(p: *mut u8, pos0: usize, mut v: u64) usize
     return pos;
 }
 
-// Precomputed `floor((2^19 - 3 * 2^8) / (256 + i))` for Moller-Granlund Algorithm 2 (`reciprocal`).
 const RECIP_TABLE: [u16; 256] = [
     2045,
     2037,
@@ -974,8 +935,6 @@ fn recip_v3(d: u64, d0: u64, d40: u64, d63: u64, v2: u64) u64
     return v3;
 }
 
-// The reciprocal of a normalized limb d (its top bit set): floor((2^128 - 1) / d) - 2^64, for
-// `div2by1_pre` (Moller and Granlund, "Improved division by invariant integers", IEEE TC 2011, Algorithm 2).
 fn reciprocal(d: u64) u64
     requires d >= 9223372036854775808
     ensures |v| recip_ok(d, v)
@@ -1161,8 +1120,6 @@ lemma mod_b64_recover(rem: int, r_true: int, d: int)
     assert -b64() < rem - r_true && rem - r_true < 2 * b64() by {};
 }
 
-// (u1 : u0) / d for a normalized d and u1 < d, by the reciprocal `v` of d: one full and one low
-// multiplication and at most two corrections (Moller and Granlund, Algorithm 4); the remainder through `r`.
 fn div2by1_pre(u1: u64, u0: u64, d: u64, v: u64, r: &mut u64) u64
     requires u1 < d && recip_ok(d, v)
     ensures |q| *r < d && q as int * d as int + (*r) as int == u1 as int * b64() + u0 as int
@@ -1216,14 +1173,12 @@ const fn use_i128() bool {
     return unsafe sc_has_i128() != 0;
 }
 
-// The 8 bytes of `x` in reverse order: halves swapped, then quarters, then bytes.
 const fn bswap64(x: u64) u64 {
     let mut v = x << 32 | x >> 32;
     v = (v & 0x0000FFFF0000FFFF) << 16 | v >> 16 & 0x0000FFFF0000FFFF;
     return (v & 0x00FF00FF00FF00FF) << 8 | v >> 8 & 0x00FF00FF00FF00FF;
 }
 
-// The 64 bits of `x` in reverse order: bytes reversed, then nibbles, pairs and bits within each.
 const fn rev64(x: u64) u64 {
     let mut v = bswap64(x);
     v = (v & 0x0F0F0F0F0F0F0F0F) << 4 | v >> 4 & 0x0F0F0F0F0F0F0F0F;
@@ -1231,9 +1186,7 @@ const fn rev64(x: u64) u64 {
     return (v & 0x5555555555555555) << 1 | v >> 1 & 0x5555555555555555;
 }
 
-// Overflow in the `UInt` and `Int` operators (runtime primitives): the built-in trap with message `msg`, or a
-// return when the build wraps, and the operator then yields the wrapped value. A zero divisor and MIN / -1 trap
-// in every profile, as the built-in `/` and `%` do.
+// Runtime overflow traps; `sc_int_overflow` traps in checked profiles and returns in wrapping profiles.
 extern "C" {
     fn sc_int_overflow(msg: *const u8) void;
     @trusted
@@ -1246,10 +1199,6 @@ extern "C" {
         ensures false;
 }
 
-// IntBits: the representation both signedness wrappers share.
-
-// The limb vector itself. Everything whose meaning does not depend on signedness lives here, so `UInt`
-// and `Int` share one implementation of it rather than one converting into the other at every call.
 struct IntBits<const BITS: usize> {
     limbs: [u64; (BITS + 63) / 64],
 }
@@ -2209,18 +2158,12 @@ extend<const BITS: usize> IntBits<BITS> {
         }
     }
 
-    // Limbs are reached through these two, which are the only places the raw array is touched: the index
-    // is checked at every entry point, and `set` masks the top limb, so bits past the width do not
-    // exist: the invariant every operation relies on, kept in one place.
-
     const fn nlimbs() usize
         ensures |r| r == BITS / 64 + (BITS % 64 + 63) / 64 && r as int == (BITS as int + 63) / 64 && (BITS >= 1 ==> r >= 1)
     {
-        // `(BITS + 63) / 64` without the overflow of the sum.
         return BITS / 64 + (BITS % 64 + 63) / 64;
     }
 
-    // The live bits of the top limb: all of them when the width is a whole number of limbs.
     const fn top_mask() u64
         ensures |r| BITS % 64 == 0 ==> r == 0xFFFFFFFFFFFFFFFF
         ensures |r| BITS % 64 != 0 ==> r == (1u64 << (BITS % 64) as u64) - 1 && r as int == pow_int(
@@ -2241,7 +2184,6 @@ extend<const BITS: usize> IntBits<BITS> {
     {
         let n = BITS / 64 + (BITS % 64 + 63) / 64;
         if i >= n {
-            // Reading past the top limb yields the zero extension, which is what callers mean.
             return 0;
         }
         return self.limbs[i];
@@ -2597,7 +2539,6 @@ extend<const BITS: usize> IntBits<BITS> {
         return true;
     }
 
-    // Bit `i` counted from the least significant, 0 past the top.
     const fn bit(self: &IntBits<BITS>, i: usize) u64
         ensures |r| r <= 1 && (i >= BITS ==> r == 0)
         ensures |r| i < BITS ==> r == (self.limbs[i / 64] >> (i % 64) as u64 & 1u64)
@@ -2629,8 +2570,6 @@ extend<const BITS: usize> IntBits<BITS> {
         }
     }
 
-    // The limbs up to the highest nonzero one: 0 for zero. Multiplication and division run over these
-    // only, so a short value costs what its size does, not what the width does.
     const fn len(self: &IntBits<BITS>) usize
         ensures |r| r <= IntBits::<BITS>::nlimbs()
         ensures |r| r == 0 == (self.uval() == 0)
@@ -2693,7 +2632,6 @@ extend<const BITS: usize> IntBits<BITS> {
         mul_le_nn(l as int + 1, pow_int(2, bit_in_limb as int + 1), base64(i as int), base64(i as int));
     }
 
-    // Index of the highest set bit, or -1 for zero. Drives division's iteration count.
     const fn top_bit(self: &IntBits<BITS>) i64
         requires self.valid()
         ensures |r| self.uval() == 0 ==> r == -1
@@ -2721,10 +2659,6 @@ extend<const BITS: usize> IntBits<BITS> {
         assert self.uval() == 0 by {};
         return -1;
     }
-
-    // Identical at the bit level for both signednesses, which is the whole reason this type exists.
-    // `carry` reports the carry OUT of the top limb: an unsigned overflow, and what signed overflow
-    // detection is derived from.
 
     lemma add_limb_pair(self: &IntBits<BITS>, other: &IntBits<BITS>, r: &IntBits<BITS>, i: usize, cin: u64, cout: u64)
         requires i < IntBits::<BITS>::nlimbs() && cin <= 1 && cout <= 1
@@ -3049,7 +2983,7 @@ extend<const BITS: usize> IntBits<BITS> {
             let a = self.limbs[i];
             let b = other.limbs[i];
             let cin = carry;
-            let s1 = a.wrapping_add(b); // the sum modulo 2^64: the carry test below reads the lost bit
+            let s1 = a.wrapping_add(b);
             let c1 = (s1 < a) as u64;
             let s2 = s1.wrapping_add(cin);
             let c2 = (s2 < s1) as u64;
@@ -3070,8 +3004,6 @@ extend<const BITS: usize> IntBits<BITS> {
                 self.add_limb_pair(other, &r, i, cin, carry);
             };
         }
-        // For a partial top limb the carry sits INSIDE the u64, one past the width's top bit:
-        // both operands are masked, so the sum holds at most one bit there.
         if BITS % 64 != 0 {
             let a = self.limbs[full];
             let b = other.limbs[full];
@@ -3328,8 +3260,6 @@ extend<const BITS: usize> IntBits<BITS> {
         return self.sub_borrow_loop(other, borrow_out);
     }
 
-    // Two's complement negation: `0 - self` (`!self + 1`), one borrow chain. Shared, and the reason signed
-    // subtraction needs no code of its own.
     fn negate(self: &IntBits<BITS>) IntBits<BITS>
         requires self.valid()
         ensures |r| r.valid()
@@ -3819,8 +3749,6 @@ extend<const BITS: usize> IntBits<BITS> {
                 };
                 continue;
             }
-            // Row i: the limbs of b that land below the top, then the carry into the limb past them,
-            // which no earlier row has written.
             let m = if nb < n - i {
                 nb
             } else {
@@ -3931,7 +3859,6 @@ extend<const BITS: usize> IntBits<BITS> {
         let hh_v = hh;
         let mut r = IntBits::<BITS>::zero();
         r.set_limbs_2(lo_v, hi_v);
-        // A nonzero high half is exactly what wrapping lost.
         *overflow = hl_v != 0 || hh_v != 0;
         mul_eq_r(r.get(1) as int, hi_v as int, b64());
         mul_eq_r(a1 as int, self.get(1) as int, b64());
@@ -3991,7 +3918,6 @@ extend<const BITS: usize> IntBits<BITS> {
         return r;
     }
 
-    // The low `BITS` of the full product: what wrapping multiplication means, for either signedness.
     fn mul_wrap(self: &IntBits<BITS>, other: &IntBits<BITS>, overflow: &mut bool) IntBits<BITS>
         requires self.valid() && other.valid()
         ensures |r| r.valid() && r.uval() == self.uval() * other.uval() % pow_int(2, BITS as int)
@@ -4000,7 +3926,6 @@ extend<const BITS: usize> IntBits<BITS> {
         if BITS == 128 && use_i128() {
             return self.mul_wrap_128(other, overflow);
         }
-        // One limb each, two full limbs of room: one wide multiplication, which cannot overflow.
         if BITS >= 128 {
             let na1 = self.len();
             let nb1 = other.len();
@@ -4044,7 +3969,6 @@ extend<const BITS: usize> IntBits<BITS> {
                 mul_le_nn(1, hi_q, base64(n as int), base64(n as int));
             }
         };
-        // A partial top limb holds bits above the width inside it; `set` clears them.
         ghost let r_raw = *r;
         let top = r.limbs[n - 1];
         let mask = IntBits::<BITS>::top_mask();
@@ -4287,7 +4211,6 @@ extend<const BITS: usize> IntBits<BITS> {
         assert (s_lo + a * bi) * m == s_lo * m + a * bi * m by {};
     }
 
-    // self * m + c, and whether the true value exceeds the width: the step of parsing digits.
     fn mul_limb_add(self: &IntBits<BITS>, m: u64, c: u64, overflow: *mut bool) IntBits<BITS>
         requires self.valid() && overflow != null
         ensures |r| r.valid() && r.uval() == (self.uval() * m as int + c as int) % pow_int(2, BITS as int)
@@ -4309,7 +4232,6 @@ extend<const BITS: usize> IntBits<BITS> {
             let a = self.limbs[i];
             let lo = mul_wide(a, m, &mut hi);
             let s = lo.wrapping_add(carry);
-            // hi is at most 2^64 - 2, so the carry fits.
             ghost let c_in = carry;
             IntBits::<BITS>::mul_add_limb(a, m, c_in, lo, hi, s);
             carry = hi + (s < lo) as u64;
@@ -4686,15 +4608,11 @@ extend<const BITS: usize> IntBits<BITS> {
         top.limbs_val_step(i);
     }
 
-    // The FULL product: the low half is returned, the high half stored through `hi_out`. Two N-bit
-    // values multiply to 2N bits, so nothing narrower than a second N-bit value holds what the low half
-    // loses: a carry-out BIT would say only THAT it overflowed, which `checked_mul` already reports.
     fn mul_full(self: &IntBits<BITS>, other: &IntBits<BITS>, hi_out: *mut IntBits<BITS>) IntBits<BITS>
         requires self.valid() && other.valid() && BITS <= isize::MAX as usize / 2 && hi_out != null
         ensures |lo| lo.valid() && (unsafe *hi_out).valid()
         ensures |lo| lo.uval() + (unsafe *hi_out).uval() * pow_int(2, BITS as int) == self.uval() * other.uval()
     {
-        // The split sits at BITS: a limb edge only when the width is a whole number of limbs.
         let n = IntBits::<BITS>::nlimbs();
         let prod = self.mul_double(other);
         let mut lo = IntBits::<BITS>::zero();
@@ -4727,7 +4645,6 @@ extend<const BITS: usize> IntBits<BITS> {
             >::top_mask())
             invariant hi.limbs_val(i) == top.limbs_val(i)
         {
-            // Set() masks the top limb: exactly the low BITS.
             ghost let prev_lo = lo;
             ghost let prev_hi = hi;
             lo.set(i, prod.get(i));
@@ -4905,7 +4822,6 @@ extend<const BITS: usize> IntBits<BITS> {
             let l = mul_wide(a, b, &mut h_raw);
             let h0 = h_raw;
             let cur = prod.limbs[i + j];
-            // a*b + cur + carry is at most 2^128 - 1, so neither carry can push `h` past a limb.
             let s1 = cur.wrapping_add(l);
             ghost let c_in = carry;
             let s2 = s1.wrapping_add(carry);
@@ -5096,9 +5012,6 @@ extend<const BITS: usize> IntBits<BITS> {
         return prod;
     }
 
-    // The 2*BITS-bit product, one row per nonzero limb of self over the limbs of other up to its top
-    // nonzero one: each row's carry lands in the limb past it, which no earlier row has written. The
-    // product fits, so no partial sum sets a bit above 2*BITS, and a carry with no limb to land in is zero.
     fn mul_double(self: &IntBits<BITS>, other: &IntBits<BITS>) IntBits<{BITS * 2}>
         requires self.valid() && other.valid() && BITS <= isize::MAX as usize / 2
         ensures |r| r.valid() && r.uval() == self.uval() * other.uval()
@@ -5902,9 +5815,6 @@ extend<const BITS: usize> IntBits<BITS> {
             assert r.limbs[0] == 0 && unsafe r.limbs[1] == 0 && r.uval() == 0 by {};
             return r;
         }
-        // Within the limbs or across them, no loop: what a C compiler makes of a 128-bit shift. The
-        // low limb's bits that cross take two shifts, so a shift by 0 moves none (`~s` wraps to
-        // `63 - s`).
         let i1: usize = 1;
         let lo = self.limbs[0];
         let s = (amount % 64) as u64;
@@ -6017,7 +5927,6 @@ extend<const BITS: usize> IntBits<BITS> {
         return r;
     }
 
-    // Left shift; bits shifted past the top are discarded, as they are for the built-in types.
     const fn shl(self: &IntBits<BITS>, amount: usize) IntBits<BITS>
         requires self.valid()
         ensures |r| r.valid()
@@ -6588,7 +6497,6 @@ extend<const BITS: usize> IntBits<BITS> {
         return r;
     }
 
-    // Logical right shift: zeros in at the top, whatever the sign bit says.
     const fn shr_logical(self: &IntBits<BITS>, amount: usize) IntBits<BITS>
         requires self.valid()
         ensures |r| r.valid()
@@ -7318,7 +7226,6 @@ extend<const BITS: usize> IntBits<BITS> {
         return r;
     }
 
-    // Arithmetic right shift: the sign bit is what fills the top, so `-1 >> k` stays `-1`.
     const fn shr_arith(self: &IntBits<BITS>, amount: usize) IntBits<BITS>
         requires self.valid()
         ensures |r| r.valid()
@@ -7362,14 +7269,12 @@ extend<const BITS: usize> IntBits<BITS> {
             return r;
         }
         if amount >= BITS {
-            // All ones: the limit of shifting a negative value.
             let z = IntBits::<BITS>::zero();
             let r = z.bit_not();
             r.all1_sval_neg1();
             return r;
         }
         let r = self.shr_logical(amount);
-        // Put the sign back into everything the logical shift zeroed.
         let z = IntBits::<BITS>::zero();
         let all1 = z.bit_not();
         let ones = all1.shl(BITS - amount);
@@ -8531,7 +8436,6 @@ extend<const BITS: usize> IntBits<BITS> {
             mul_eq_r(b64() * bn, base64((n + 1) as int), neg as int);
         };
         if unlikely(t < carry || d1 < borrow) {
-            // qhat was one too large: add the divisor back.
             assert neg && neg as int == 1 by {};
             mul_eq_r(neg as int, 1, base64((n + 1) as int));
             assert qhat > 0 && U < qhat as int * V by {
@@ -8899,7 +8803,7 @@ extend<const BITS: usize> IntBits<BITS> {
         ghost let V = IntBits::<BITS>::vn_val(vn, n);
         let mut qhat: u64 = 0;
         let mut rhat: u64 = 0;
-        let mut big = false; // rhat >= 2^64: the next-limb test cannot fail
+        let mut big = false;
         if unlikely(u2 >= vtop) {
             qhat = 0xFFFFFFFFFFFFFFFF;
             rhat = u1.wrapping_add(vtop);
@@ -9398,7 +9302,6 @@ extend<const BITS: usize> IntBits<BITS> {
         ensures quot.uval() * divisor.uval() + rem.uval() == self.uval()
     {
         let mut q = IntBits::<BITS>::zero();
-        // Normalized copies: the divisor in n limbs, the dividend in m + 1.
         let (s, _) = norm_u64(divisor.get(n - 1));
         let mut vn: [u64; (BITS + 63) / 64] = [0; (BITS + 63) / 64];
         let mut un: [u64; (BITS + 127) / 64] = [0; (BITS + 127) / 64];
@@ -9412,7 +9315,6 @@ extend<const BITS: usize> IntBits<BITS> {
         let vinv = reciprocal(vtop);
         let vnext = vn[n - 2];
         self.divmod_knuth_loop(divisor, &mut q, &mut un, &vn, m, n, s, vtop, vnext, vinv);
-        // The remainder: the low n limbs, shifted back.
         self.divmod_knuth_post_prep(divisor, &q, &un, n, s, V);
         let r = IntBits::<BITS>::knuth_unshift(&un, n, s);
         IntBits::<BITS>::divmod_knuth_post_done(
@@ -9535,10 +9437,6 @@ extend<const BITS: usize> IntBits<BITS> {
         *rem = r;
     }
 
-    // Long division by whole limbs: Knuth's Algorithm D (TAOCP vol. 2, 4.3.1; Hacker's Delight 9-2) in
-    // base 2^64. The divisor is normalized (its top limb's high bit set) so each quotient limb's estimate
-    // from the top two remainder limbs is at most 2 too large; a test against the next limb removes almost
-    // every such case, and the rare one left shows as a borrow and is added back.
     fn divmod_unsigned(self: &IntBits<BITS>, divisor: &IntBits<BITS>, quot: &mut IntBits<BITS>, rem: &mut IntBits<BITS>)
         requires self.valid() && divisor.valid()
         panics if divisor.uval() == 0
@@ -9553,7 +9451,6 @@ extend<const BITS: usize> IntBits<BITS> {
             return;
         }
         let nl = IntBits::<BITS>::nlimbs();
-        // Significant limbs of the divisor (at least 1) and of the dividend.
         let mut n = nl;
         while divisor.get(n - 1) == 0
             invariant 1 <= n && n <= nl && nl == IntBits::<BITS>::nlimbs() && divisor.uval() == divisor.limbs_val(n)
@@ -9594,12 +9491,10 @@ extend<const BITS: usize> IntBits<BITS> {
             *rem = *self;
             return;
         }
-        // One limb each: one machine division.
         if m == 1 {
             self.divmod_unsigned_1limb(divisor, quot, rem);
             return;
         }
-        // Single-limb divisor fast paths: d == 1, power of 2, or streaming 1-limb division without normalizing arrays.
         if n == 1 {
             self.divmod_one_limb(divisor, m, quot, rem);
             return;
@@ -10068,10 +9963,6 @@ extend<const BITS: usize> IntBits<BITS> {
         q.valid_from_uval_lt();
     }
 
-    // Divide by a one-limb divisor d, returning the remainder: the path digit formatting takes. The
-    // divisor comes normalized, `dn` = d << s with its top bit set, with `v` its reciprocal, so a caller
-    // dividing by one d many times computes them once; each quotient limb is one `div2by1_pre` on the
-    // dividend shifted by s, over the limbs up to its top nonzero one.
     fn divmod_limb(self: &IntBits<BITS>, s: u64, dn: u64, v: u64, quot: &mut IntBits<BITS>) u64
         requires self.valid() && s < 64 && dn >= 0x8000000000000000u64
         requires (dn >> s) as int * pow_int(2, s as int) == dn as int
@@ -10094,7 +9985,6 @@ extend<const BITS: usize> IntBits<BITS> {
             self.limbs_val_tail_zero(0, nl);
             return 0;
         }
-        // The shifted dividend's limb past the top: below 2^s, so below dn.
         let mut rem = if s == 0 {
             0u64
         } else {
@@ -10197,8 +10087,6 @@ extend<const BITS: usize> IntBits<BITS> {
         return r;
     }
 
-    // The limbs in reverse order, each bit-reversed (`bits`) or byte-reversed, then shifted down by the
-    // unused top bits: the whole width reversed.
     const fn reversed(self: &IntBits<BITS>, bits: bool) IntBits<BITS>
         requires self.valid()
         ensures |r| r.valid()
@@ -10286,10 +10174,7 @@ lemma ctz_lt_pow2(x: u64, m: usize)
     }
 }
 
-// UInt<BITS>: the unsigned view.
-
-/// An unsigned integer `BITS` wide. Overflow traps or wraps with the build profile, exactly as in the
-/// built-in unsigned types; `wrapping_*`, `checked_*` and `saturating_*` give the other answers.
+/// Fixed-width `BITS`-bit unsigned integer stored as little-endian `u64` limbs (`Copy`, zero heap allocation).
 pub struct UInt<const BITS: usize>
     invariant self.bits.valid()
 {
@@ -10297,35 +10182,32 @@ pub struct UInt<const BITS: usize>
 }
 
 extend<const BITS: usize> UInt<BITS> {
-    /// Mathematical non-negative integer value of this unsigned wide integer.
+    /// Specification model returning the non-negative mathematical value of `self`.
     pub spec fn uval(self: &UInt<BITS>) int {
         return self.bits.uval();
     }
 
-    /// The width in bits, bytes and 64-bit limbs. Compile-time constants: each is a `const fn` over the
-    /// type's own generic argument, so a call folds to a literal in the emitted C.
+    /// Returns the bit width `BITS`.
     pub const fn bits() usize
         ensures |r| r == BITS
     {
         return BITS;
     }
 
-    /// Bytes needed to hold the value: ceil(BITS / 8).
+    /// Returns the byte count required to store `BITS` bits (`ceil(BITS / 8)`).
     pub const fn bytes() usize
         ensures |r| r as int == (BITS as int + 7) / 8
     {
         return BITS / 8 + (BITS % 8 + 7) / 8;
     }
 
-    /// 64-bit limbs of storage: ceil(BITS / 64).
+    /// Returns the number of 64-bit limbs (`ceil(BITS / 64)`).
     pub const fn limbs() usize
         ensures |r| r as int == (BITS as int + 63) / 64
     {
         return IntBits::<BITS>::nlimbs();
     }
 
-    // The only places `bits` is named from outside this type's own methods: a wrapper's field belongs
-    // to that wrapper, so the signed view goes through these rather than reaching into the unsigned one.
     const fn from_bits(b: IntBits<BITS>) UInt<BITS>
         requires b.valid()
         ensures |r| r.bits == b
@@ -10339,14 +10221,14 @@ extend<const BITS: usize> UInt<BITS> {
         return self.bits;
     }
 
-    /// The value 0.
+    /// Returns `0`.
     pub const fn zero() UInt<BITS>
         ensures |r| r.uval() == 0
     {
         return UInt::<BITS> { bits: IntBits::<BITS>::zero() };
     }
 
-    /// The value 1.
+    /// Returns `1`.
     pub const fn one() UInt<BITS>
         ensures |r| r.uval() == 1
     {
@@ -10357,21 +10239,21 @@ extend<const BITS: usize> UInt<BITS> {
         return UInt::<BITS> { bits: b };
     }
 
-    /// The largest value: every bit set.
+    /// Returns the maximum value (`2^BITS - 1`).
     pub const fn max() UInt<BITS>
         ensures |r| r.uval() == pow_int(2, BITS as int) - 1
     {
         return UInt::<BITS> { bits: IntBits::<BITS>::zero().bit_not() };
     }
 
-    /// The smallest value (0 for unsigned).
+    /// Returns the minimum value (`0`).
     pub const fn min() UInt<BITS>
         ensures |r| r.uval() == 0
     {
         return UInt::<BITS>::zero();
     }
 
-    /// The value of `v`, truncated to BITS.
+    /// Constructs a `UInt<BITS>` from `v`, truncating if `BITS < 64`.
     pub const fn from_u64(v: u64) UInt<BITS>
         ensures |r| r.uval() == v as int % pow_int(2, BITS as int)
     {
@@ -10383,12 +10265,12 @@ extend<const BITS: usize> UInt<BITS> {
         return UInt::<BITS> { bits: IntBits::<BITS>::from_u64(v) };
     }
 
-    /// The low 64 bits, discarding the rest: the `as u64` of a wide value.
+    /// Returns the low 64 bits of `self`, discarding higher bits.
     pub const fn to_u64(self: &UInt<BITS>) u64 {
         return self.bits.limbs[0];
     }
 
-    /// Limb `i`, least significant first; 0 past the top.
+    /// Returns 64-bit limb `i` (least significant first), or `0` if `i >= limbs()`.
     @inline
     pub const fn limb(self: &UInt<BITS>, i: usize) u64
         ensures |r| (i >= UInt::<BITS>::limbs() ==> r == 0) && (i < UInt::<BITS>::limbs() ==> r == self.bits.limbs[i])
@@ -10400,24 +10282,24 @@ extend<const BITS: usize> UInt<BITS> {
         return self.bits.limbs[i];
     }
 
-    /// Overwrite limb `i`; bits past the width are masked off.
+    /// Overwrites 64-bit limb `i`, masking bits above `BITS`.
     pub const fn set_limb(self: &mut UInt<BITS>, i: usize, v: u64) {
         self.bits.set(i, v);
     }
 
-    /// True when every bit is clear.
+    /// Returns `true` if every bit is `0`.
     pub const fn is_zero(self: &UInt<BITS>) bool
         ensures |r| r == (self.uval() == 0)
     {
         return self.bits.is_zero();
     }
 
-    /// True when bit `i` (0 = least significant) is set; false for `i >= BITS`.
+    /// Returns `true` if bit `i` (`0` = least significant) is set (`false` for `i >= BITS`).
     pub const fn bit(self: &UInt<BITS>, i: usize) bool {
         return self.bits.bit(i) != 0;
     }
 
-    /// Bits needed to represent the value: 0 for zero, otherwise one past the highest set bit.
+    /// Returns the minimum number of bits required to represent `self` (`0` for zero).
     pub const fn bit_length(self: &UInt<BITS>) usize
         ensures |r| r <= BITS && r == 0 == (self.uval() == 0)
     {
@@ -10426,14 +10308,14 @@ extend<const BITS: usize> UInt<BITS> {
         return (tb + 1) as usize;
     }
 
-    /// Zero bits above the most significant set bit (BITS for zero).
+    /// Returns the number of leading zero bits (`BITS` for zero).
     pub const fn leading_zeros(self: &UInt<BITS>) usize
         ensures |r| r <= BITS && r + self.bit_length() == BITS
     {
         return BITS - self.bit_length();
     }
 
-    /// Number of set bits.
+    /// Returns the number of set (`1`) bits.
     pub const fn count_ones(self: &UInt<BITS>) usize
         ensures |r| r <= BITS
     {
@@ -10461,14 +10343,14 @@ extend<const BITS: usize> UInt<BITS> {
         return n;
     }
 
-    /// Number of clear bits.
+    /// Returns the number of clear (`0`) bits.
     pub const fn count_zeros(self: &UInt<BITS>) usize
         ensures |r| r <= BITS
     {
         return BITS - self.count_ones();
     }
 
-    /// Zero bits below the least significant set bit (BITS for zero).
+    /// Returns the number of trailing zero bits (`BITS` for zero).
     pub const fn trailing_zeros(self: &UInt<BITS>) usize
         ensures |r| r <= BITS
     {
@@ -10491,8 +10373,7 @@ extend<const BITS: usize> UInt<BITS> {
         return BITS;
     }
 
-    /// Rotation at the type's own width: bits leaving one end come back in at the other, so a partial
-    /// width rotates through exactly BITS positions, not through a limb's 64.
+    /// Rotates all `BITS` bits left by `amount % BITS`.
     pub const fn rotate_left(self: &UInt<BITS>, amount: usize) UInt<BITS>
         ensures |r| amount % BITS == 0 ==> r == *self
     {
@@ -10504,7 +10385,7 @@ extend<const BITS: usize> UInt<BITS> {
         return self.shl(k).bit_or(&hi);
     }
 
-    /// Bits rotated right by `amount` modulo BITS.
+    /// Rotates all `BITS` bits right by `amount % BITS`.
     pub const fn rotate_right(self: &UInt<BITS>, amount: usize) UInt<BITS>
         ensures |r| amount % BITS == 0 ==> r == *self
     {
@@ -10516,24 +10397,25 @@ extend<const BITS: usize> UInt<BITS> {
         return self.shr(k).bit_or(&hi);
     }
 
-    /// Byte order reversed. Bytes are a claim about layout, so this exists only for whole-byte widths.
+    /// Reverses byte order across the `bytes()` storage bytes (for whole-byte widths).
     pub const fn swap_bytes(self: &UInt<BITS>) UInt<BITS> {
         static_assert(BITS % 8 == 0, "swap_bytes needs a whole number of bytes");
         return UInt::<BITS> { bits: self.bits.reversed(false) };
     }
 
-    /// Bit order reversed over the full width.
+    /// Reverses bit order across all `BITS` bits.
     pub const fn reverse_bits(self: &UInt<BITS>) UInt<BITS> {
         return UInt::<BITS> { bits: self.bits.reversed(true) };
     }
 
-    /// True for exactly one set bit.
+    /// Returns `true` if `self` has exactly one set bit.
     pub const fn is_power_of_two(self: &UInt<BITS>) bool {
         return self.count_ones() == 1;
     }
 
-    /// The smallest power of two at or above the value. Panics when that power is 2^BITS, one past the
-    /// top of the range: `checked_next_power_of_two` answers None there instead.
+    /// Returns the smallest power of two `>= self`.
+    ///
+    /// Panics: if the result exceeds `UInt::max()`.
     pub fn next_power_of_two(self: &UInt<BITS>) UInt<BITS>
         panics if true
     {
@@ -10547,7 +10429,7 @@ extend<const BITS: usize> UInt<BITS> {
         }
     }
 
-    /// The smallest power of two not below `self`; None when it does not fit.
+    /// Returns the smallest power of two `>= self`, or `None` on overflow.
     pub fn checked_next_power_of_two(self: &UInt<BITS>) Option<UInt<BITS>>
         ensures |r| self.uval() <= 1 ==> r.is_some()
     {
@@ -10555,8 +10437,6 @@ extend<const BITS: usize> UInt<BITS> {
         if self.bits.cmp_unsigned(&one.bits) <= 0 {
             return Some(one);
         }
-        // For a value above one, the answer is 1 << bit_length(value - 1): exactly the value when it
-        // already is a power of two, the next one otherwise.
         let n = self.wrapping_sub(&one).bit_length();
         if n >= BITS {
             return None;
@@ -10564,7 +10444,7 @@ extend<const BITS: usize> UInt<BITS> {
         return Some(one.shl(n));
     }
 
-    /// Addition modulo 2^BITS.
+    /// Addition modulo `2^BITS`.
     pub fn wrapping_add(self: &UInt<BITS>, other: &UInt<BITS>) UInt<BITS>
         ensures |r| self.uval() + other.uval() < pow_int(2, BITS as int) ==> r.uval() == self.uval() + other.uval()
         ensures |r| self.uval() + other.uval() >= pow_int(2, BITS as int) ==> r.uval() == self.uval() + other.uval() - pow_int(
@@ -10586,7 +10466,7 @@ extend<const BITS: usize> UInt<BITS> {
         return UInt::<BITS> { bits: b };
     }
 
-    /// Subtraction modulo 2^BITS.
+    /// Subtraction modulo `2^BITS`.
     pub fn wrapping_sub(self: &UInt<BITS>, other: &UInt<BITS>) UInt<BITS>
         ensures |r| self.uval() >= other.uval() ==> r.uval() == self.uval() - other.uval()
         ensures |r| self.uval() < other.uval() ==> r.uval() == self.uval() - other.uval() + pow_int(2, BITS as int)
@@ -10605,7 +10485,7 @@ extend<const BITS: usize> UInt<BITS> {
         return UInt::<BITS> { bits: res };
     }
 
-    /// Multiplication modulo 2^BITS.
+    /// Multiplication modulo `2^BITS`.
     pub fn wrapping_mul(self: &UInt<BITS>, other: &UInt<BITS>) UInt<BITS>
         ensures |r| r.uval() == self.uval() * other.uval() % pow_int(2, BITS as int)
     {
@@ -10613,15 +10493,14 @@ extend<const BITS: usize> UInt<BITS> {
         return UInt::<BITS> { bits: self.bits.mul_wrap(&other.bits, &mut o) };
     }
 
-    /// Two's-complement negation modulo 2^BITS.
+    /// Two's-complement negation modulo `2^BITS`.
     pub fn wrapping_neg(self: &UInt<BITS>) UInt<BITS>
         ensures |r| (self.uval() == 0 ==> r.uval() == 0) && (self.uval() > 0 ==> r.uval() == pow_int(2, BITS as int) - self.uval())
     {
         return UInt::<BITS> { bits: self.bits.negate() };
     }
 
-    /// The low and high halves of the full product: `hi` receives the top `BITS`, the low ones are
-    /// returned. Nothing is lost, and no wider type has to exist for it.
+    /// Computes the full `2 * BITS`-bit product, writing the high half to `hi` and returning the low half.
     pub fn widening_mul(self: &UInt<BITS>, other: &UInt<BITS>, hi: &mut UInt<BITS>) UInt<BITS>
         ensures |lo| lo.uval() + hi.uval() * pow_int(2, BITS as int) == self.uval() * other.uval()
     {
@@ -10632,9 +10511,7 @@ extend<const BITS: usize> UInt<BITS> {
         return UInt::<BITS>::from_bits(lo);
     }
 
-    /// The widening conversion between widths: a `UInt<M>` read as a `UInt<BITS>` at least as wide. The
-    /// compiler applies it implicitly wherever a `UInt<BITS>` is expected, exactly as a narrower built-in
-    /// integer widens to a wider one; a narrowing M is rejected where the copy would lose limbs.
+    /// Zero-extends `v` from narrower-or-equal width `M` into `UInt<BITS>`.
     pub const fn widen<const M: usize>(v: &UInt<M>) UInt<BITS> {
         static_assert(M <= BITS, "widen: the target must be at least as wide as the source");
         let mut r = UInt::<BITS>::zero();
@@ -10644,12 +10521,7 @@ extend<const BITS: usize> UInt<BITS> {
         return r;
     }
 
-    /// The value as a double, rounded ONCE: the top 64 bits are taken with a sticky bit; any dropped
-    /// low bit ORed into the bottom, so the single u64 conversion rounds exactly as converting the
-    /// full value would. Accumulating limb by limb instead would round at every step. Values past f64's
-    /// range become infinity, as the built-in conversions do: the scaling by powers of two after the one
-    /// rounding is exact up to that overflow. A scale of 2^1100 from u >= 2^63 is past 2^1024 already,
-    /// so at most 18 steps scale.
+    /// Converts `self` to the nearest `f64` with a single round-to-nearest-even rounding.
     pub const fn to_f64(self: &UInt<BITS>) f64 {
         let n = self.bit_length();
         if n <= 64 {
@@ -10673,8 +10545,7 @@ extend<const BITS: usize> UInt<BITS> {
         return f * (1u64 << shift as u64) as f64;
     }
 
-    /// The same, to f32: the u64 carrier holds every bit that can matter for a 24-bit mantissa too, and
-    /// past 2^128 the result is infinite.
+    /// Converts `self` to the nearest `f32` with a single round-to-nearest-even rounding.
     pub const fn to_f32(self: &UInt<BITS>) f32 {
         let n = self.bit_length();
         if n <= 64 {
@@ -10698,17 +10569,12 @@ extend<const BITS: usize> UInt<BITS> {
         return f * (1u64 << shift as u64) as f32;
     }
 
-    /// The integer part of a double, SATURATING: NaN and everything below zero give zero, values at or
-    /// past 2^BITS give max(). The top limb k comes from four halvings of the range (a finite double is
-    /// below 2^1024, so k <= 15); then each limb from the top, p = 2^(64 j), is floor(rest / p), and rest -
-    /// limb p is exact, because the limb's bits are bits of rest. 53 significant bits span at most two
-    /// limbs, so the steps end at a zero rest.
+    /// Truncates `v` toward zero into `UInt<BITS>`, saturating negatives/NaN to `0` and overflow to `max()`.
     pub const fn from_f64(v: f64) UInt<BITS> {
         if !(v == v) || v < 1.0 {
             return UInt::<BITS>::zero();
         }
         if v > 1.7976931348623157e308 {
-            // Infinity, past every width.
             return UInt::<BITS>::max();
         }
         let t64: f64 = 18446744073709551616.0;
@@ -10755,11 +10621,7 @@ extend<const BITS: usize> UInt<BITS> {
         return r;
     }
 
-    /// What `expr as uN` means for these types, with exactly C's cast semantics: truncate when the
-    /// target is narrower, extend when wider: by zero here, and by the sign in `cast_signed`, because
-    /// extension follows the SOURCE's signedness. `as` dispatches to whichever the operand fits; the pair
-    /// is named by source rather than overloaded so the two monomorphize to distinct symbols. Not applied
-    /// implicitly: an implicit conversion must be lossless, and these deliberately are not.
+    /// Converts `UInt<M>` to `UInt<BITS>` by truncating or zero-extending.
     pub const fn cast_unsigned<const M: usize>(v: &UInt<M>) UInt<BITS> {
         let mut r = UInt::<BITS>::zero();
         for i in 0..UInt::<BITS>::limbs() {
@@ -10770,7 +10632,7 @@ extend<const BITS: usize> UInt<BITS> {
         return r;
     }
 
-    /// Sign-extend or truncate an Int<M> into this width.
+    /// Converts `Int<M>` to `UInt<BITS>` by truncating or sign-extending.
     pub const fn cast_signed<const M: usize>(v: &Int<M>) UInt<BITS> {
         let fill = if v.is_negative() {
             0xFFFFFFFFFFFFFFFFu64
@@ -10785,18 +10647,13 @@ extend<const BITS: usize> UInt<BITS> {
                 r.set_limb(i, fill);
             }
         }
-        // A source width that ends inside a limb keeps its own top bits zero, so the sign must also
-        // fill the rest of that boundary limb.
         if fill != 0 && M % 64 != 0 && M < BITS {
             r.set_limb(M / 64, v.limb(M / 64) | fill << (M % 64) as u64);
         }
         return r;
     }
 
-    /// The same full product as ONE value twice as wide. `{BITS * 2}` is a const-generic EXPRESSION: the
-    /// result's width is computed from the receiver's when the call is monomorphized. The wider type is
-    /// instantiated because this call asks for it, not because the method exists: otherwise every width
-    /// would demand the next one without end.
+    /// Returns the exact double-width product as `UInt<{BITS * 2}>`.
     pub fn full_mul(self: &UInt<BITS>, other: &UInt<BITS>) UInt<{BITS * 2}>
         ensures |r| r.uval() == self.uval() * other.uval()
     {
@@ -10804,7 +10661,7 @@ extend<const BITS: usize> UInt<BITS> {
         return UInt::<{BITS * 2}>::from_bits(self.bits.mul_double(&other.bits));
     }
 
-    /// The sum, or None on overflow.
+    /// Returns `Some(self + other)`, or `None` on overflow.
     pub fn checked_add(self: &UInt<BITS>, other: &UInt<BITS>) Option<UInt<BITS>>
         ensures |r| r.is_some() == self.uval() + other.uval() < pow_int(2, BITS as int)
         ensures |r| switch r {
@@ -10825,7 +10682,7 @@ extend<const BITS: usize> UInt<BITS> {
         return Some(UInt::<BITS> { bits: b });
     }
 
-    /// The difference, or None on overflow.
+    /// Returns `Some(self - other)`, or `None` on underflow.
     pub fn checked_sub(self: &UInt<BITS>, other: &UInt<BITS>) Option<UInt<BITS>>
         ensures |r| r.is_some() == self.uval() >= other.uval()
         ensures |r| switch r {
@@ -10846,7 +10703,7 @@ extend<const BITS: usize> UInt<BITS> {
         return Some(UInt::<BITS> { bits: res });
     }
 
-    /// The product, or None on overflow.
+    /// Returns `Some(self * other)`, or `None` on overflow.
     pub fn checked_mul(self: &UInt<BITS>, other: &UInt<BITS>) Option<UInt<BITS>>
         ensures |r| r.is_some() == self.uval() * other.uval() < pow_int(2, BITS as int)
         ensures |r| switch r {
@@ -10866,7 +10723,7 @@ extend<const BITS: usize> UInt<BITS> {
         return Some(UInt::<BITS> { bits: b });
     }
 
-    /// The sum, clamped to the range.
+    /// Addition clamped to `UInt::max()`.
     pub fn saturating_add(self: &UInt<BITS>, other: &UInt<BITS>) UInt<BITS>
         ensures |r| self.uval() + other.uval() < pow_int(2, BITS as int) ==> r.uval() == self.uval() + other.uval()
         ensures |r| self.uval() + other.uval() >= pow_int(2, BITS as int) ==> r.uval() == pow_int(2, BITS as int) - 1
@@ -10881,7 +10738,7 @@ extend<const BITS: usize> UInt<BITS> {
         }
     }
 
-    /// The difference, clamped to the range.
+    /// Subtraction clamped to `0`.
     pub fn saturating_sub(self: &UInt<BITS>, other: &UInt<BITS>) UInt<BITS>
         ensures |r| self.uval() >= other.uval() ==> r.uval() == self.uval() - other.uval()
         ensures |r| self.uval() < other.uval() ==> r.uval() == 0
@@ -10896,7 +10753,7 @@ extend<const BITS: usize> UInt<BITS> {
         }
     }
 
-    /// The product, clamped to the range.
+    /// Multiplication clamped to `UInt::max()`.
     pub fn saturating_mul(self: &UInt<BITS>, other: &UInt<BITS>) UInt<BITS>
         ensures |r| self.uval() * other.uval() < pow_int(2, BITS as int) ==> r.uval() == self.uval() * other.uval()
         ensures |r| self.uval() * other.uval() >= pow_int(2, BITS as int) ==> r.uval() == pow_int(2, BITS as int) - 1
@@ -10911,7 +10768,7 @@ extend<const BITS: usize> UInt<BITS> {
         }
     }
 
-    /// The wrapped sum and whether it overflowed.
+    /// Returns `(wrapping_add(other), overflowed)`.
     pub fn overflowing_add(self: &UInt<BITS>, other: &UInt<BITS>) (UInt<BITS>, bool)
         ensures |r| r.1 == self.uval() + other.uval() >= pow_int(2, BITS as int)
         ensures |r| r.0.uval() + r.1 as int * pow_int(2, BITS as int) == self.uval() + other.uval()
@@ -10932,7 +10789,7 @@ extend<const BITS: usize> UInt<BITS> {
         return (UInt::<BITS> { bits: b }, ov);
     }
 
-    /// The wrapped difference and whether it overflowed.
+    /// Returns `(wrapping_sub(other), borrowed)`.
     pub fn overflowing_sub(self: &UInt<BITS>, other: &UInt<BITS>) (UInt<BITS>, bool)
         ensures |r| r.1 == self.uval() < other.uval()
         ensures |r| r.0.uval() - r.1 as int * pow_int(2, BITS as int) == self.uval() - other.uval()
@@ -10949,7 +10806,7 @@ extend<const BITS: usize> UInt<BITS> {
         return (UInt::<BITS> { bits: res }, ov);
     }
 
-    /// The wrapped product and whether it overflowed.
+    /// Returns `(wrapping_mul(other), overflowed)`.
     pub fn overflowing_mul(self: &UInt<BITS>, other: &UInt<BITS>) (UInt<BITS>, bool)
         ensures |r| r.1 == self.uval() * other.uval() >= pow_int(2, BITS as int)
         ensures |r| r.0.uval() == self.uval() * other.uval() % pow_int(2, BITS as int)
@@ -10959,8 +10816,7 @@ extend<const BITS: usize> UInt<BITS> {
         return (r, o);
     }
 
-    /// Exponentiation by squaring. Overflow traps or wraps like the operators; `checked_pow` reports it
-    /// instead.
+    /// Raises `self` to `exp` by squaring, trapping or wrapping on overflow per build profile.
     pub fn pow(self: &UInt<BITS>, exp: u32) UInt<BITS> {
         switch self.checked_pow(exp) {
             Some(v) => {
@@ -10973,7 +10829,7 @@ extend<const BITS: usize> UInt<BITS> {
         }
     }
 
-    /// Exponentiation by squaring modulo 2^BITS.
+    /// Raises `self` to `exp` modulo `2^BITS`.
     pub fn wrapping_pow(self: &UInt<BITS>, exp: u32) UInt<BITS> {
         let mut acc = IntBits::<BITS>::from_u64(1);
         let mut base = self.bits;
@@ -10992,7 +10848,7 @@ extend<const BITS: usize> UInt<BITS> {
         return UInt::<BITS> { bits: acc };
     }
 
-    /// `self` to the power `exp`, or None on overflow.
+    /// Returns `Some(self^exp)`, or `None` on overflow.
     pub fn checked_pow(self: &UInt<BITS>, exp: u32) Option<UInt<BITS>> {
         let mut acc = IntBits::<BITS>::from_u64(1);
         let mut base = self.bits;
@@ -11010,7 +10866,6 @@ extend<const BITS: usize> UInt<BITS> {
             }
             e = e >> 1;
             if e == 0 {
-                // The last squaring feeds nothing: its overflow would be a false alarm.
                 break;
             }
             base = base.mul_wrap(&base, &mut over);
@@ -11021,7 +10876,7 @@ extend<const BITS: usize> UInt<BITS> {
         return Some(UInt::<BITS> { bits: acc });
     }
 
-    /// |self - other|: the smaller subtracted from the larger, which wrapping arithmetic makes exact.
+    /// Returns exact `|self - other|`.
     pub fn abs_diff(self: &UInt<BITS>, other: &UInt<BITS>) UInt<BITS>
         ensures |r| r.uval() == if self.uval() >= other.uval() {
             self.uval() - other.uval()
@@ -11035,8 +10890,9 @@ extend<const BITS: usize> UInt<BITS> {
         return other.wrapping_sub(self);
     }
 
-    /// Quotient and remainder in one pass: the division routine runs once, which `div` and `rem`
-    /// separately would not.
+    /// Computes quotient and remainder in one pass, storing the remainder in `rem`.
+    ///
+    /// Panics: if `other` is zero.
     pub fn divmod(self: &UInt<BITS>, other: &UInt<BITS>, rem: &mut UInt<BITS>) UInt<BITS>
         panics if other.uval() == 0
         ensures |q| other.uval() > 0 ==> rem.uval() < other.uval() && q.uval() * other.uval() + rem.uval() == self.uval()
@@ -11049,7 +10905,7 @@ extend<const BITS: usize> UInt<BITS> {
         return UInt::<BITS> { bits: q };
     }
 
-    /// The quotient, or None for a zero divisor.
+    /// Returns `Some(self / other)`, or `None` if `other` is zero.
     pub fn checked_div(self: &UInt<BITS>, other: &UInt<BITS>) Option<UInt<BITS>>
         ensures |r| r.is_some() == (other.uval() != 0)
         ensures |r| switch r {
@@ -11068,7 +10924,7 @@ extend<const BITS: usize> UInt<BITS> {
         return Some(q);
     }
 
-    /// The remainder, or None for a zero divisor.
+    /// Returns `Some(self % other)`, or `None` if `other` is zero.
     pub fn checked_rem(self: &UInt<BITS>, other: &UInt<BITS>) Option<UInt<BITS>>
         ensures |r| r.is_some() == (other.uval() != 0)
         ensures |r| switch r {
@@ -11085,12 +10941,7 @@ extend<const BITS: usize> UInt<BITS> {
         return Some(r);
     }
 
-    // Serialization at the value's own width: bytes() = (BITS + 7) / 8 bytes, a partial top byte
-    // carrying the remaining bits. Slices rather than fixed arrays, so any buffer serves; `to_*`
-    // panics on one too short (a silent truncation would be a wrong VALUE), `from_*` reads at most
-    // bytes() and masks anything past the width, so a round-trip is exact.
-
-    /// Write the value little-endian into `out`, which must hold `bytes()` bytes.
+    /// Writes `self` in little-endian byte order into `out` (`out.len >= bytes()`).
     pub const fn to_le_bytes(self: &UInt<BITS>, out: []mut u8)
         panics if out.len() < UInt::<BITS>::bytes()
     {
@@ -11103,11 +10954,10 @@ extend<const BITS: usize> UInt<BITS> {
         }
     }
 
-    /// The value of little-endian bytes `b` (short input is zero-extended, extra bytes ignored).
+    /// Reads a little-endian value from `b`, zero-extending short slices and ignoring excess bytes.
     pub const fn from_le_bytes(b: []u8) UInt<BITS> {
         let mut nb = UInt::<BITS>::bytes();
         if b.len() < nb {
-            // Missing high bytes read as the zeros they are.
             nb = b.len();
         }
         let mut r = UInt::<BITS>::zero();
@@ -11118,7 +10968,7 @@ extend<const BITS: usize> UInt<BITS> {
         return r;
     }
 
-    /// Write the value big-endian into `out`, which must hold `bytes()` bytes.
+    /// Writes `self` in big-endian byte order into `out` (`out.len >= bytes()`).
     pub const fn to_be_bytes(self: &UInt<BITS>, out: []mut u8)
         panics if out.len() < UInt::<BITS>::bytes()
     {
@@ -11131,7 +10981,7 @@ extend<const BITS: usize> UInt<BITS> {
         }
     }
 
-    /// The value of big-endian bytes `b` (short input is zero-extended, extra bytes ignored).
+    /// Reads a big-endian value from `b`, zero-extending short slices and ignoring excess bytes.
     pub const fn from_be_bytes(b: []u8) UInt<BITS> {
         let n = b.len();
         let mut nb = UInt::<BITS>::bytes();
@@ -11146,7 +10996,7 @@ extend<const BITS: usize> UInt<BITS> {
         return r;
     }
 
-    /// Decimal digits. Repeated division by a single limb, which is the cheap path through the divider.
+    /// Formats `self` as base-10 decimal digits.
     pub fn to_string(self: &UInt<BITS>) String
         panics if true
     {
@@ -11196,11 +11046,8 @@ extend<const BITS: usize> UInt<BITS> {
             out.push_u64(self.bits.get(0));
             return;
         }
-        // 10^19 has its top bit set (`leading_zeros() == 0`), so no normalization shift is needed.
         const BIG: u64 = 10000000000000000000;
         let v = reciprocal(BIG);
-        // `log10(2) < 1/3`, so `BITS / 3 + 2` strictly exceeds the decimal digit count of `2^BITS - 1`.
-        // Rounding up to a multiple of 19 guarantees `pos >= 19` on every chunk, including the top one.
         let chunks: usize = (BITS / 3 + 2) / 19 + 1;
         let cap: usize = chunks * 19;
         let mut buf = Uninit::<[u8; BITS / 3 + 21]> { none: 0 };
@@ -11229,11 +11076,6 @@ extend<const BITS: usize> UInt<BITS> {
         out.push_bytes(unsafe Slice::<u8> { ptr: p + pos, len: cap - pos });
     }
 
-    // Append the digits in `radix` (2..=36, `a`-`z` past 9) to `out`: written from the end of a buffer of
-    // BITS + 1 bytes (a BITS-bit value has at most BITS digits in a radix of 2 or more, zero one), so they
-    // come out most significant first, then appended with one exact reservation. Each division is by the
-    // largest power of the radix one limb holds (10^19 for decimal), so one pass over the limbs yields
-    // that many digits, in u64 arithmetic.
     fn push_digits(self: &UInt<BITS>, out: &mut String, radix: u32)
         requires 2 <= radix && radix <= 36
         panics if true
@@ -11244,10 +11086,8 @@ extend<const BITS: usize> UInt<BITS> {
         }
         let r = radix as u64;
         let (k, s, dn, v) = UInt::<BITS>::radix_chunk_params(radix);
-        // Every byte the copy reads is written first.
         let mut buf = Uninit::<[u8; BITS + 1]> { none: 0 };
         let mut cur = self.bits;
-        // The current chunk's remainder, its digits written (k: none started), and whether it is the top.
         let mut c: u64 = 0;
         let mut m = k;
         let mut last = false;
@@ -11265,8 +11105,6 @@ extend<const BITS: usize> UInt<BITS> {
                 cur = q;
                 m = 0;
             }
-            // A chunk below the top one is k digits, its leading zeros included; the top one stops at
-            // its top nonzero digit.
             if last && c == 0 && m > 0 {
                 break;
             }
@@ -11287,14 +11125,14 @@ extend<const BITS: usize> UInt<BITS> {
         out.push_bytes(unsafe Slice::<u8> { ptr: p + (BITS + 1 - n), len: n });
     }
 
-    /// Parse decimal digits. `None` on an empty string, a non-digit, or a value too wide to represent.
+    /// Parses base-10 decimal digits into `UInt<BITS>`, returning `None` on invalid input or overflow.
     pub fn from_str(s: str) Option<UInt<BITS>> {
-        // Radix 10 rejects every letter, as a decimal parse must.
         return UInt::<BITS>::from_str_radix(s, 10);
     }
 
-    /// Digits in any radix from 2 to 36, `a`-`z` past 9; repeated single-limb division, like `to_string`.
-    /// Panics on a radix outside that range: the caller wrote it, so it is a bug, not an input.
+    /// Formats `self` in `radix` (`2..=36`, lowercase `a..=z`).
+    ///
+    /// Panics: if `radix < 2` or `radix > 36`.
     pub fn to_string_radix(self: &UInt<BITS>, radix: u32) String
         panics if true
     {
@@ -11306,15 +11144,11 @@ extend<const BITS: usize> UInt<BITS> {
         return out;
     }
 
-    /// Parse digits in any radix from 2 to 36, either letter case. `None` on an empty string, a digit
-    /// outside the radix, a radix outside the range, or a value too wide to represent.
+    /// Parses digits in `radix` (`2..=36`, case-insensitive), returning `None` on invalid input, bad radix, or overflow.
     pub fn from_str_radix(s: str, radix: u32) Option<UInt<BITS>> {
         if radix < 2 || radix > 36 || s.len() == 0 {
             return None;
         }
-        // Digits gather in a u64 `c`, `m` the radix to their count, and fold into the wide value once m
-        // could not take another digit, or at the end: one pass over the limbs per limb of digits. The value
-        // only grows, so an overflow at a fold is an overflow of the whole.
         let r = radix as u64;
         let mut acc = IntBits::<BITS>::zero();
         let mut c: u64 = 0;
@@ -11356,10 +11190,6 @@ extend<const BITS: usize> UInt<BITS> {
     }
 }
 
-// Operators. `+`, `-` and `*` trap or wrap on overflow with the build profile, and `/` and `%` panic on a
-// zero divisor, which is what the built-in unsigned types do. The contract prover reads `from`, `eq`,
-// `cmp`, the arithmetic, bit and shift operators of `UInt` and `Int` as these integer operations
-// (`wide_kind` in src/prove/prove.spc): a change of their meaning changes what it proves.
 extend<const BITS: usize> UInt<BITS> as Add {
     type Output = UInt<BITS>;
 
@@ -11409,9 +11239,6 @@ extend<const BITS: usize> UInt<BITS> as Mul {
     }
 }
 
-/// `From<u64>` is what lets a `UInt<BITS>` stand where the built-in integers do: an integer literal or a
-/// `u64` value converts implicitly at an assignment, an argument or an operand, exactly as a narrower
-/// built-in widens to a wider one.
 extend<const BITS: usize> UInt<BITS> as From<u64> {
     pub const fn from(v: u64) UInt<BITS>
         ensures |r| r.uval() == v as int % pow_int(2, BITS as int)
@@ -11465,7 +11292,6 @@ extend<const BITS: usize> UInt<BITS> as Shl {
     }
 }
 
-/// Logical right shift: the only kind an unsigned value has.
 extend<const BITS: usize> UInt<BITS> as Shr {
     type Output = UInt<BITS>;
 
@@ -11509,7 +11335,6 @@ extend<const BITS: usize> UInt<BITS> as Rem {
 }
 
 extend<const BITS: usize> UInt<BITS> as Eq {
-    /// The same encoding.
     spec fn equiv(self: &UInt<BITS>, other: &UInt<BITS>) bool {
         return self.bits == other.bits;
     }
@@ -11539,7 +11364,6 @@ extend<const BITS: usize> UInt<BITS> as Ord {
     lemma less_equiv(a: &UInt<BITS>, b: &UInt<BITS>, c: &UInt<BITS>) {}
 }
 
-// The chunks of limbs `0..n` of `b`, each as a `u64`: what a wide integer's `hash_into` writes.
 spec fn limb_chunks<const BITS: usize>(b: &IntBits<BITS>, n: usize) Seq<Seq<u8>>
     decreases n
 {
@@ -11557,7 +11381,6 @@ extend<const BITS: usize> UInt<BITS> as Hash {
 
     lemma hash_equiv(a: &UInt<BITS>, b: &UInt<BITS>) {}
 
-    /// Every limb, least significant first.
     pub fn hash_into<H: Hasher>(self: &UInt<BITS>, h: &mut H) {
         ghost let h0 = &old(*h);
         for i in 0..UInt::<BITS>::limbs()
@@ -11587,10 +11410,7 @@ extend<const BITS: usize> UInt<BITS> as Format {
     }
 }
 
-// Int<BITS>: the signed view.
-
-/// A two's-complement signed integer `BITS` wide. Overflow traps or wraps with the build profile, exactly
-/// as in the built-in signed types; `wrapping_*`, `checked_*` and `saturating_*` give the other answers.
+/// Fixed-width `BITS`-bit signed two's-complement integer stored as little-endian `u64` limbs (`Copy`, zero heap allocation).
 pub struct Int<const BITS: usize>
     invariant self.bits.valid()
 {
@@ -11598,26 +11418,26 @@ pub struct Int<const BITS: usize>
 }
 
 extend<const BITS: usize> Int<BITS> {
-    /// Mathematical signed two's-complement value of this wide integer.
+    /// Specification model returning the signed mathematical value of `self`.
     pub spec fn sval(self: &Int<BITS>) int {
         return self.bits.sval();
     }
 
-    /// The width in bits.
+    /// Returns the bit width `BITS`.
     pub const fn bits() usize
         ensures |r| r == BITS
     {
         return BITS;
     }
 
-    /// Bytes needed to hold the value: ceil(BITS / 8).
+    /// Returns the byte count required to store `BITS` bits (`ceil(BITS / 8)`).
     pub const fn bytes() usize
         ensures |r| r as int == (BITS as int + 7) / 8
     {
         return BITS / 8 + (BITS % 8 + 7) / 8;
     }
 
-    /// 64-bit limbs of storage: ceil(BITS / 64).
+    /// Returns the number of 64-bit limbs (`ceil(BITS / 64)`).
     pub const fn limbs() usize
         ensures |r| r as int == (BITS as int + 63) / 64
     {
@@ -11631,7 +11451,7 @@ extend<const BITS: usize> Int<BITS> {
         return Int::<BITS> { bits: b };
     }
 
-    /// The value 0.
+    /// Returns `0`.
     pub const fn zero() Int<BITS>
         ensures |r| r.bits.uval() == 0 && r.sval() == 0
     {
@@ -11648,7 +11468,7 @@ extend<const BITS: usize> Int<BITS> {
         return Int::<BITS> { bits: b };
     }
 
-    /// The value 1.
+    /// Returns `1`.
     pub const fn one() Int<BITS>
         ensures |r| r.bits.uval() == 1
     {
@@ -11663,15 +11483,14 @@ extend<const BITS: usize> Int<BITS> {
         return Int::<BITS> { bits: b };
     }
 
-    /// The most negative value: the sign bit alone. Its magnitude has no positive counterpart, which is
-    /// what makes `MIN.abs()` and `MIN / -1` overflow.
+    /// Returns the minimum two's-complement value (`-2^(BITS - 1)`).
     pub const fn min() Int<BITS> {
         let mut b = IntBits::<BITS>::zero();
         b.set_bit(BITS - 1, true);
         return Int::<BITS> { bits: b };
     }
 
-    /// The largest value.
+    /// Returns the maximum two's-complement value (`2^(BITS - 1) - 1`).
     pub const fn max() Int<BITS>
         ensures |r| r.bits.uval() == pow_int(2, BITS as int - 1) - 1
     {
@@ -11693,7 +11512,7 @@ extend<const BITS: usize> Int<BITS> {
         return Int::<BITS> { bits: res };
     }
 
-    /// Sign-extended from a 64-bit value, so a negative one stays negative at any width.
+    /// Constructs an `Int<BITS>` by sign-extending or truncating `v`.
     pub const fn from_i64(v: i64) Int<BITS>
         ensures |r| (BITS >= 64 ==> r.bits.limbs[0] == v as u64) && (BITS < 64 ==> r.bits.limbs[0] == (v as u64 & IntBits::<
             BITS
@@ -11786,8 +11605,7 @@ extend<const BITS: usize> Int<BITS> {
         return Int::<BITS> { bits: b };
     }
 
-    /// The low 64 bits as a signed value, discarding the rest; a width below 64 sign-extends from its
-    /// own top bit, so the value survives the trip.
+    /// Returns the low 64 bits as `i64` (sign-extending when `BITS < 64`).
     pub const fn to_i64(self: &Int<BITS>) i64 {
         if BITS < 64 {
             let sh = (64 - BITS) as u64;
@@ -11796,7 +11614,7 @@ extend<const BITS: usize> Int<BITS> {
         return self.bits.limbs[0] as i64;
     }
 
-    // Whether the value fits in an `i64`: every limb past the first is the first's sign.
+    /// Returns `true` if `self` fits losslessly in an `i64`.
     pub const fn in_i64(self: &Int<BITS>) bool
         ensures |_| true
     {
@@ -11822,7 +11640,7 @@ extend<const BITS: usize> Int<BITS> {
         return self.bits.limbs[n - 1] == top_fill;
     }
 
-    /// Limb `i` (little-endian); 0 past the top.
+    /// Returns 64-bit limb `i` (least significant first), or `0` if `i >= limbs()`.
     @inline
     pub const fn limb(self: &Int<BITS>, i: usize) u64
         ensures |r| (i >= Int::<BITS>::limbs() ==> r == 0) && (i < Int::<BITS>::limbs() ==> r == self.bits.limbs[i])
@@ -11834,50 +11652,50 @@ extend<const BITS: usize> Int<BITS> {
         return self.bits.limbs[i];
     }
 
-    /// Overwrite limb `i`; bits past the width are masked off.
+    /// Overwrites 64-bit limb `i`, masking bits above `BITS`.
     pub const fn set_limb(self: &mut Int<BITS>, i: usize, v: u64) {
         self.bits.set(i, v);
     }
 
-    /// True when every bit is clear.
+    /// Returns `true` if every bit is `0`.
     pub const fn is_zero(self: &Int<BITS>) bool
         ensures |r| r == (self.bits.uval() == 0)
     {
         return self.bits.is_zero();
     }
 
-    /// The sign bit: the top bit of the top limb.
+    /// Returns `true` if the sign bit (`BITS - 1`) is set.
     pub const fn is_negative(self: &Int<BITS>) bool {
         return (self.bits.limbs[(BITS - 1) / 64] >> ((BITS - 1) % 64) as u64 & 1u64) != 0;
     }
 
-    /// True when bit `i` (0 = least significant) is set; false for `i >= BITS`.
+    /// Returns `true` if bit `i` (`0` = least significant) is set (`false` for `i >= BITS`).
     pub const fn bit(self: &Int<BITS>, i: usize) bool {
         return self.bits.bit(i) != 0;
     }
 
-    /// Number of set bits.
+    /// Returns the number of set (`1`) bits in the two's-complement encoding.
     pub const fn count_ones(self: &Int<BITS>) usize
         ensures |r| r <= BITS
     {
         return self.to_unsigned().count_ones();
     }
 
-    /// Number of clear bits.
+    /// Returns the number of clear (`0`) bits in the two's-complement encoding.
     pub const fn count_zeros(self: &Int<BITS>) usize
         ensures |r| r <= BITS
     {
         return BITS - self.count_ones();
     }
 
-    /// Zero bits above the most significant set bit (BITS for zero).
+    /// Returns the number of leading zero bits (`BITS` for zero).
     pub const fn leading_zeros(self: &Int<BITS>) usize
         ensures |r| r <= BITS
     {
         return self.to_unsigned().leading_zeros();
     }
 
-    /// Zero bits below the least significant set bit (BITS for zero).
+    /// Returns the number of trailing zero bits (`BITS` for zero).
     pub const fn trailing_zeros(self: &Int<BITS>) usize
         ensures |r| r <= BITS
     {
@@ -11900,31 +11718,31 @@ extend<const BITS: usize> Int<BITS> {
         return BITS;
     }
 
-    /// Bits rotated left by `amount` modulo BITS.
+    /// Rotates all `BITS` bits left by `amount % BITS`.
     pub const fn rotate_left(self: &Int<BITS>, amount: usize) Int<BITS> {
         let u = self.to_unsigned().rotate_left(amount);
         return Int::<BITS>::from_unsigned(&u);
     }
 
-    /// Bits rotated right by `amount` modulo BITS.
+    /// Rotates all `BITS` bits right by `amount % BITS`.
     pub const fn rotate_right(self: &Int<BITS>, amount: usize) Int<BITS> {
         let u = self.to_unsigned().rotate_right(amount);
         return Int::<BITS>::from_unsigned(&u);
     }
 
-    /// Byte order reversed over the `bytes()` storage bytes.
+    /// Reverses byte order across the `bytes()` storage bytes.
     pub const fn swap_bytes(self: &Int<BITS>) Int<BITS> {
         let u = self.to_unsigned().swap_bytes();
         return Int::<BITS>::from_unsigned(&u);
     }
 
-    /// Bit order reversed over the full width.
+    /// Reverses bit order across all `BITS` bits.
     pub const fn reverse_bits(self: &Int<BITS>) Int<BITS> {
         let u = self.to_unsigned().reverse_bits();
         return Int::<BITS>::from_unsigned(&u);
     }
 
-    /// -1, 0 or 1 by the value's sign.
+    /// Returns `-1`, `0`, or `1` according to the sign of `self`.
     pub const fn signum(self: &Int<BITS>) Int<BITS> {
         if self.is_negative() {
             return Int::<BITS>::from_i64(-1);
@@ -11935,8 +11753,7 @@ extend<const BITS: usize> Int<BITS> {
         return Int::<BITS>::one();
     }
 
-    /// |self - other| as the UNSIGNED width: the true distance always fits there, which is exactly
-    /// what a signed return could not promise (MIN.abs_diff(MAX) is one past the signed top).
+    /// Returns exact `|self - other|` as `UInt<BITS>` without overflow.
     pub fn abs_diff(self: &Int<BITS>, other: &Int<BITS>) UInt<BITS> {
         if self.cmp(other) >= 0 {
             return self.wrapping_sub(other).to_unsigned();
@@ -11944,15 +11761,13 @@ extend<const BITS: usize> Int<BITS> {
         return other.wrapping_sub(self).to_unsigned();
     }
 
-    /// The widening conversion between widths, SIGN-EXTENDING: the source's sign fills every limb above
-    /// it, so a negative value stays the same number. Applied implicitly, as the built-in signed types are.
+    /// Sign-extends `v` from narrower-or-equal width `M` into `Int<BITS>`.
     pub const fn widen<const M: usize>(v: &Int<M>) Int<BITS> {
         static_assert(M <= BITS, "widen: the target must be at least as wide as the source");
         return Int::<BITS>::cast_signed(v);
     }
 
-    /// The value as a double, through the magnitude: MIN needs no special case, because negating it
-    /// wraps back to itself and its unsigned reading IS the magnitude.
+    /// Converts `self` to the nearest `f64` (round-to-nearest-even).
     pub fn to_f64(self: &Int<BITS>) f64 {
         if self.is_negative() {
             return 0.0 - self.wrapping_neg().to_unsigned().to_f64();
@@ -11960,7 +11775,7 @@ extend<const BITS: usize> Int<BITS> {
         return self.to_unsigned().to_f64();
     }
 
-    /// Nearest f32 (round-to-nearest-even; huge values become infinity).
+    /// Converts `self` to the nearest `f32` (round-to-nearest-even).
     pub fn to_f32(self: &Int<BITS>) f32 {
         if self.is_negative() {
             return 0.0f32 - self.wrapping_neg().to_unsigned().to_f32();
@@ -11968,7 +11783,7 @@ extend<const BITS: usize> Int<BITS> {
         return self.to_unsigned().to_f32();
     }
 
-    /// The integer part of a double, SATURATING at min()/max(); NaN gives zero.
+    /// Truncates `v` toward zero into `Int<BITS>`, saturating at `min()`/`max()` and mapping NaN to `0`.
     pub fn from_f64(v: f64) Int<BITS> {
         if !(v == v) {
             return Int::<BITS>::zero();
@@ -11979,7 +11794,6 @@ extend<const BITS: usize> Int<BITS> {
             if mag > lim {
                 return Int::<BITS>::min();
             }
-            // Magnitude 2^(BITS-1) reads as MIN unsigned, and negating MIN wraps back to MIN: exact.
             return Int::<BITS>::from_unsigned(&mag).wrapping_neg();
         }
         let mag = UInt::<BITS>::from_f64(v);
@@ -11989,9 +11803,7 @@ extend<const BITS: usize> Int<BITS> {
         return Int::<BITS>::from_unsigned(&mag);
     }
 
-    /// `expr as iN`, with C's cast semantics: truncate when narrower, extend per the SOURCE's
-    /// signedness when wider. Named by source rather than overloaded so the two monomorphize to
-    /// distinct symbols; not applied implicitly.
+    /// Converts `Int<M>` to `Int<BITS>` by truncating or sign-extending.
     pub const fn cast_signed<const M: usize>(v: &Int<M>) Int<BITS> {
         let fill = if v.is_negative() {
             0xFFFFFFFFFFFFFFFFu64
@@ -12012,7 +11824,7 @@ extend<const BITS: usize> Int<BITS> {
         return r;
     }
 
-    /// Zero-extend or truncate a UInt<M> into this width.
+    /// Converts `UInt<M>` to `Int<BITS>` by truncating or zero-extending.
     pub const fn cast_unsigned<const M: usize>(v: &UInt<M>) Int<BITS> {
         let mut r = Int::<BITS>::zero();
         for i in 0..Int::<BITS>::limbs() {
@@ -12023,23 +11835,21 @@ extend<const BITS: usize> Int<BITS> {
         return r;
     }
 
-    /// The same bits read as unsigned: a negative value becomes its two's-complement magnitude.
+    /// Reinterprets the two's-complement bits of `self` as `UInt<BITS>`.
     pub const fn to_unsigned(self: &Int<BITS>) UInt<BITS>
         ensures |r| r.bits == self.bits
     {
         return UInt::<BITS>::from_bits(self.bits);
     }
 
-    /// Reinterpret the bits of a same-width UInt.
+    /// Reinterprets the bits of `v` as two's-complement `Int<BITS>`.
     pub const fn from_unsigned(v: &UInt<BITS>) Int<BITS>
         ensures |r| r.bits == v.bits
     {
         return Int::<BITS>::from_bits(v.raw());
     }
 
-    // The limb code is the unsigned one: two's complement makes these bit-identical.
-
-    /// Addition modulo 2^BITS.
+    /// Addition modulo `2^BITS`.
     pub fn wrapping_add(self: &Int<BITS>, other: &Int<BITS>) Int<BITS>
         ensures |r| self.bits.uval() + other.bits.uval() < pow_int(2, BITS as int) ==> r.bits.uval() == self.bits.uval() + other.bits.uval()
         ensures |r| self.bits.uval() + other.bits.uval() >= pow_int(2, BITS as int) ==> r.bits.uval() == self.bits.uval() + other.bits.uval() - pow_int(
@@ -12061,7 +11871,7 @@ extend<const BITS: usize> Int<BITS> {
         return Int::<BITS> { bits: b };
     }
 
-    /// Subtraction modulo 2^BITS.
+    /// Subtraction modulo `2^BITS`.
     pub fn wrapping_sub(self: &Int<BITS>, other: &Int<BITS>) Int<BITS>
         ensures |r| self.bits.uval() >= other.bits.uval() ==> r.bits.uval() == self.bits.uval() - other.bits.uval()
         ensures |r| self.bits.uval() < other.bits.uval() ==> r.bits.uval() == self.bits.uval() - other.bits.uval() + pow_int(
@@ -12083,7 +11893,7 @@ extend<const BITS: usize> Int<BITS> {
         return Int::<BITS> { bits: res };
     }
 
-    /// Multiplication modulo 2^BITS.
+    /// Multiplication modulo `2^BITS`.
     pub fn wrapping_mul(self: &Int<BITS>, other: &Int<BITS>) Int<BITS>
         ensures |r| r.bits.uval() == self.bits.uval() * other.bits.uval() % pow_int(2, BITS as int)
     {
@@ -12091,7 +11901,7 @@ extend<const BITS: usize> Int<BITS> {
         return Int::<BITS> { bits: self.bits.mul_wrap(&other.bits, &mut o) };
     }
 
-    /// Two's-complement negation modulo 2^BITS.
+    /// Two's-complement negation modulo `2^BITS` (`min()` wraps to `min()`).
     pub fn wrapping_neg(self: &Int<BITS>) Int<BITS>
         ensures |r| (self.bits.uval() == 0 ==> r.bits.uval() == 0) && (self.bits.uval() > 0 ==> r.bits.uval() == pow_int(
             2,
@@ -12101,7 +11911,7 @@ extend<const BITS: usize> Int<BITS> {
         return Int::<BITS> { bits: self.bits.negate() };
     }
 
-    /// Signed addition overflows exactly when both operands share a sign and the result does not.
+    /// Returns `Some(self + other)`, or `None` on signed overflow.
     pub fn checked_add(self: &Int<BITS>, other: &Int<BITS>) Option<Int<BITS>> {
         let r = self.wrapping_add(other);
         let sa = self.is_negative();
@@ -12112,7 +11922,7 @@ extend<const BITS: usize> Int<BITS> {
         return Some(r);
     }
 
-    /// And subtraction exactly when the operands' signs differ and the result does not match the first.
+    /// Returns `Some(self - other)`, or `None` on signed overflow.
     pub fn checked_sub(self: &Int<BITS>, other: &Int<BITS>) Option<Int<BITS>> {
         let r = self.wrapping_sub(other);
         let sa = self.is_negative();
@@ -12123,17 +11933,16 @@ extend<const BITS: usize> Int<BITS> {
         return Some(r);
     }
 
-    /// The negation, or None for MIN.
+    /// Returns `Some(-self)`, or `None` when `self == min()`.
     pub fn checked_neg(self: &Int<BITS>) Option<Int<BITS>> {
         let mn = Int::<BITS>::min();
         if self.eq(&mn) {
-            // MIN has no positive counterpart.
             return None;
         }
         return Some(self.wrapping_neg());
     }
 
-    /// The product, or None on overflow.
+    /// Returns `Some(self * other)`, or `None` on signed overflow.
     pub fn checked_mul(self: &Int<BITS>, other: &Int<BITS>) Option<Int<BITS>> {
         let mut over = false;
         let r = self.mul_over(other, &mut over);
@@ -12143,10 +11952,6 @@ extend<const BITS: usize> Int<BITS> {
         return Some(r);
     }
 
-    // The wrapped product and whether it overflowed, from one multiplication of the magnitudes: their
-    // unsigned product must not overflow, and a nonzero result must carry the expected sign (a positive
-    // product below 2^(BITS-1), a negative one at most that). The wrapped magnitude product, negated
-    // for a negative result, is the wrapped signed product.
     fn mul_over(self: &Int<BITS>, other: &Int<BITS>, overflow: *mut bool) Int<BITS> {
         if BITS > 128 {
             let nl = IntBits::<BITS>::nlimbs();
@@ -12195,7 +12000,6 @@ extend<const BITS: usize> Int<BITS> {
             }
         }
         let neg = self.is_negative() != other.is_negative();
-        // Two's-complement magnitudes: MIN's is 2^(BITS-1), which the unsigned reading holds exactly.
         let ma = if self.is_negative() {
             self.wrapping_neg()
         } else {
@@ -12215,7 +12019,7 @@ extend<const BITS: usize> Int<BITS> {
         return r;
     }
 
-    /// The sum, clamped to the range.
+    /// Signed addition clamped to `[min(), max()]`.
     pub fn saturating_add(self: &Int<BITS>, other: &Int<BITS>) Int<BITS> {
         switch self.checked_add(other) {
             Some(v) => {
@@ -12230,7 +12034,7 @@ extend<const BITS: usize> Int<BITS> {
         }
     }
 
-    /// The difference, clamped to the range.
+    /// Signed subtraction clamped to `[min(), max()]`.
     pub fn saturating_sub(self: &Int<BITS>, other: &Int<BITS>) Int<BITS> {
         switch self.checked_sub(other) {
             Some(v) => {
@@ -12245,7 +12049,7 @@ extend<const BITS: usize> Int<BITS> {
         }
     }
 
-    /// The product, clamped to the range.
+    /// Signed multiplication clamped to `[min(), max()]`.
     pub fn saturating_mul(self: &Int<BITS>, other: &Int<BITS>) Int<BITS> {
         switch self.checked_mul(other) {
             Some(v) => {
@@ -12260,29 +12064,28 @@ extend<const BITS: usize> Int<BITS> {
         }
     }
 
-    /// The wrapped sum and whether it overflowed.
+    /// Returns `(wrapping_add(other), overflowed)`.
     pub fn overflowing_add(self: &Int<BITS>, other: &Int<BITS>) (Int<BITS>, bool) {
         let r = self.wrapping_add(other);
         let sa = self.is_negative();
         return (r, sa == other.is_negative() && r.is_negative() != sa);
     }
 
-    /// The wrapped difference and whether it overflowed.
+    /// Returns `(wrapping_sub(other), overflowed)`.
     pub fn overflowing_sub(self: &Int<BITS>, other: &Int<BITS>) (Int<BITS>, bool) {
         let r = self.wrapping_sub(other);
         let sa = self.is_negative();
         return (r, sa != other.is_negative() && r.is_negative() != sa);
     }
 
-    /// The wrapped product and whether it overflowed.
+    /// Returns `(wrapping_mul(other), overflowed)`.
     pub fn overflowing_mul(self: &Int<BITS>, other: &Int<BITS>) (Int<BITS>, bool) {
         let mut over = false;
         let r = self.mul_over(other, &mut over);
         return (r, over);
     }
 
-    /// Exponentiation by squaring. Overflow traps or wraps like the signed operators; `checked_pow`
-    /// reports it instead.
+    /// Raises `self` to `exp` by squaring, trapping or wrapping on overflow per build profile.
     pub fn pow(self: &Int<BITS>, exp: u32) Int<BITS> {
         switch self.checked_pow(exp) {
             Some(v) => {
@@ -12290,14 +12093,13 @@ extend<const BITS: usize> Int<BITS> {
             },
             None => {
                 unsafe sc_int_overflow("attempt to multiply with overflow".ptr());
-                // Two's complement: the unsigned power has the wrapped bits.
                 let u = self.to_unsigned().wrapping_pow(exp);
                 return Int::<BITS>::from_unsigned(&u);
             },
         }
     }
 
-    /// `self` to the power `exp`, or None on overflow.
+    /// Returns `Some(self^exp)`, or `None` on signed overflow.
     pub fn checked_pow(self: &Int<BITS>, exp: u32) Option<Int<BITS>> {
         let mut acc = Int::<BITS>::one();
         let mut base = *self;
@@ -12315,7 +12117,6 @@ extend<const BITS: usize> Int<BITS> {
             }
             e = e >> 1;
             if e == 0 {
-                // The last squaring feeds nothing: its overflow would be a false alarm.
                 break;
             }
             let next_b = base.mul_over(&base, &mut over);
@@ -12327,8 +12128,7 @@ extend<const BITS: usize> Int<BITS> {
         return Some(acc);
     }
 
-    /// Magnitude. MIN, whose magnitude is one past the top of the range, overflows as `-MIN` does: a trap
-    /// with overflow checks, MIN itself without.
+    /// Returns `|self|`; traps or wraps on `min()` per build profile.
     pub fn abs(self: &Int<BITS>) Int<BITS> {
         if !self.is_negative() {
             return *self;
@@ -12344,9 +12144,9 @@ extend<const BITS: usize> Int<BITS> {
         }
     }
 
-    /// Truncating division, with the remainder taking the DIVIDEND's sign: C's rule, and the built-in
-    /// signed types'. Panics on a zero divisor, and on MIN / -1, whose quotient is out of range.
-    // Inline: a caller that reads one of the two results computes only that one (`/` and `%`).
+    /// Computes truncating quotient and remainder in one pass, storing the remainder in `rem`.
+    ///
+    /// Panics: if `other` is zero or on `min() / -1`.
     @always_inline
     pub fn divmod(self: &Int<BITS>, other: &Int<BITS>, rem: &mut Int<BITS>) Int<BITS>
         panics if other.bits.uval() == 0 || self.bits.uval() == Int::<BITS>::min().bits.uval() && other.bits.uval() == Int::<
@@ -12360,7 +12160,6 @@ extend<const BITS: usize> Int<BITS> {
         if self.is_min_by_neg1(other) {
             unsafe sc_int_div_overflow("attempt to divide with overflow".ptr());
         }
-        // Both in `i64` (the one overflow there, MIN / -1, is in range here): the machine division.
         if BITS > 64 && self.in_i64() && other.in_i64() {
             let a = self.to_i64();
             let b = other.to_i64();
@@ -12395,7 +12194,6 @@ extend<const BITS: usize> Int<BITS> {
         return q;
     }
 
-    // MIN / -1 and MIN % -1: the quotient is out of range.
     const fn is_min_by_neg1(self: &Int<BITS>, other: &Int<BITS>) bool
         ensures |r| r == (self.bits.uval() == Int::<BITS>::min().bits.uval() && other.bits.uval() == Int::<BITS>::from_i64(
             -1,
@@ -12406,7 +12204,6 @@ extend<const BITS: usize> Int<BITS> {
         return self.bits.eq_bits(&mn.bits) && other.bits.eq_bits(&neg1.bits);
     }
 
-    // The traps of the built-in `%`, whose messages differ from `/`'s (divmod's).
     const fn rem_traps(self: &Int<BITS>, other: &Int<BITS>)
         panics if other.bits.uval() == 0 || self.bits.uval() == Int::<BITS>::min().bits.uval() && other.bits.uval() == Int::<
             BITS
@@ -12420,7 +12217,7 @@ extend<const BITS: usize> Int<BITS> {
         }
     }
 
-    /// The quotient (toward zero), or None for a zero divisor or MIN / -1.
+    /// Returns truncating quotient `Some(self / other)`, or `None` for zero divisor or `min() / -1`.
     pub fn checked_div(self: &Int<BITS>, other: &Int<BITS>) Option<Int<BITS>>
         ensures |r| r.is_some() == (other.bits.uval() != 0 && !(self.bits.uval() == Int::<BITS>::min().bits.uval() && other.bits.uval() == Int::<
             BITS
@@ -12433,7 +12230,7 @@ extend<const BITS: usize> Int<BITS> {
         return Some(self.divmod(other, &mut r));
     }
 
-    /// The remainder (sign of the dividend), or None for a zero divisor or MIN / -1.
+    /// Returns truncating remainder `Some(self % other)`, or `None` for zero divisor or `min() % -1`.
     pub fn checked_rem(self: &Int<BITS>, other: &Int<BITS>) Option<Int<BITS>>
         ensures |r| r.is_some() == (other.bits.uval() != 0 && !(self.bits.uval() == Int::<BITS>::min().bits.uval() && other.bits.uval() == Int::<
             BITS
@@ -12447,9 +12244,9 @@ extend<const BITS: usize> Int<BITS> {
         return Some(r);
     }
 
-    /// Euclidean division: the remainder is always in [0, |divisor|), so the quotient rounds toward
-    /// negative infinity for a positive divisor: what modular index arithmetic wants, and what
-    /// truncating `/` refuses to promise for negative operands. Panics exactly where `/` does.
+    /// Euclidean division yielding a non-negative remainder in `[0, |other|)`.
+    ///
+    /// Panics: if `other` is zero or on `min() / -1`.
     pub fn div_euclid(self: &Int<BITS>, other: &Int<BITS>) Int<BITS>
         panics if other.bits.uval() == 0 || self.bits.uval() == Int::<BITS>::min().bits.uval() && other.bits.uval() == Int::<
             BITS
@@ -12458,8 +12255,6 @@ extend<const BITS: usize> Int<BITS> {
         let mut r = Int::<BITS>::zero();
         let q = self.divmod(other, &mut r);
         if r.is_negative() {
-            // The adjusted quotient stays in range: it moves toward zero for a negative divisor, and
-            // the one case a +1 could overflow (MIN / -1) already panicked inside divmod.
             let one = Int::<BITS>::one();
             if other.is_negative() {
                 return q.wrapping_add(&one);
@@ -12469,7 +12264,9 @@ extend<const BITS: usize> Int<BITS> {
         return q;
     }
 
-    /// The non-negative remainder. Panics: zero divisor, MIN % -1.
+    /// Non-negative Euclidean remainder in `[0, |other|)`.
+    ///
+    /// Panics: if `other` is zero or on `min() % -1`.
     pub fn rem_euclid(self: &Int<BITS>, other: &Int<BITS>) Int<BITS>
         panics if other.bits.uval() == 0 || self.bits.uval() == Int::<BITS>::min().bits.uval() && other.bits.uval() == Int::<
             BITS
@@ -12487,47 +12284,47 @@ extend<const BITS: usize> Int<BITS> {
         return r;
     }
 
-    // The unsigned view's serialization over the same two's-complement bits.
-
-    /// Write the value little-endian into `out`, which must hold `bytes()` bytes.
+    /// Writes two's-complement bytes in little-endian order into `out` (`out.len >= bytes()`).
     pub const fn to_le_bytes(self: &Int<BITS>, out: []mut u8)
         panics if out.len() < Int::<BITS>::bytes()
     {
         self.to_unsigned().to_le_bytes(out);
     }
 
-    /// The value of little-endian bytes `b` (short input is zero-extended, extra bytes ignored).
+    /// Reads little-endian bytes from `b`, zero-extending short slices and ignoring excess bytes.
     pub const fn from_le_bytes(b: []u8) Int<BITS> {
         let u = UInt::<BITS>::from_le_bytes(b);
         return Int::<BITS>::from_unsigned(&u);
     }
 
-    /// Write the value big-endian into `out`, which must hold `bytes()` bytes.
+    /// Writes two's-complement bytes in big-endian order into `out` (`out.len >= bytes()`).
     pub const fn to_be_bytes(self: &Int<BITS>, out: []mut u8)
         panics if out.len() < Int::<BITS>::bytes()
     {
         self.to_unsigned().to_be_bytes(out);
     }
 
-    /// The value of big-endian bytes `b` (short input is zero-extended, extra bytes ignored).
+    /// Reads big-endian bytes from `b`, zero-extending short slices and ignoring excess bytes.
     pub const fn from_be_bytes(b: []u8) Int<BITS> {
         let u = UInt::<BITS>::from_be_bytes(b);
         return Int::<BITS>::from_unsigned(&u);
     }
 
-    /// The decimal spelling with a leading `-` when negative.
+    /// Formats `self` in base 10 with a leading `-` when negative.
     pub fn to_string(self: &Int<BITS>) String
         panics if true
     {
         return self.to_string_radix(10);
     }
 
-    /// Parse an optionally signed decimal. `None` on anything else, or on a value out of range.
+    /// Parses an optionally signed base-10 integer, returning `None` on invalid input or out-of-range value.
     pub fn from_str(s: str) Option<Int<BITS>> {
         return Int::<BITS>::from_str_radix(s, 10);
     }
 
-    /// The magnitude's digits in any radix from 2 to 36, `-`-prefixed when negative.
+    /// Formats `self` in `radix` (`2..=36`) with a leading `-` when negative.
+    ///
+    /// Panics: if `radix < 2` or `radix > 36`.
     pub fn to_string_radix(self: &Int<BITS>, radix: u32) String
         panics if true
     {
@@ -12537,14 +12334,12 @@ extend<const BITS: usize> Int<BITS> {
         if radix < 2 || radix > 36 {
             panic("radix must be between 2 and 36");
         }
-        // The magnitude through the unsigned view: negating MIN wraps back to MIN, whose unsigned
-        // reading is exactly the magnitude wanted, so this needs no case of its own.
         let mut out = String::from_str("-");
         self.wrapping_neg().to_unsigned().push_digits(&mut out, radix);
         return out;
     }
 
-    /// Parse an optionally signed value in any radix from 2 to 36; the same range rules as `from_str`.
+    /// Parses an optionally signed integer in `radix` (`2..=36`, case-insensitive), returning `None` on invalid input or overflow.
     pub fn from_str_radix(s: str, radix: u32) Option<Int<BITS>> {
         if s.len() == 0 {
             return None;
@@ -12566,7 +12361,6 @@ extend<const BITS: usize> Int<BITS> {
                     return Some(v.wrapping_neg());
                 }
                 if v.is_negative() {
-                    // The magnitude overflowed into the sign bit.
                     return None;
                 }
                 return Some(v);
@@ -12578,8 +12372,6 @@ extend<const BITS: usize> Int<BITS> {
     }
 }
 
-// Operators. `+`, `-` and `*` trap or wrap on overflow with the build profile, and `/` and `%` trap on MIN / -1,
-// which is what the built-in signed types do.
 extend<const BITS: usize> Int<BITS> as Add {
     type Output = Int<BITS>;
 
@@ -12625,7 +12417,6 @@ extend<const BITS: usize> Int<BITS> as Mul {
     }
 }
 
-/// The signed counterpart: an integer literal or an `i64` value converts implicitly.
 extend<const BITS: usize> Int<BITS> as From<i64> {
     pub const fn from(v: i64) Int<BITS>
         ensures |r| (BITS >= 64 ==> r.bits.limbs[0] == v as u64) && (BITS < 64 ==> r.bits.limbs[0] == (v as u64 & IntBits::<
@@ -12682,8 +12473,6 @@ extend<const BITS: usize> Int<BITS> as Shl {
     }
 }
 
-/// Arithmetic right shift: the sign is what fills the top, so shifting a negative value keeps it negative
-/// and rounds toward negative infinity.
 extend<const BITS: usize> Int<BITS> as Shr {
     type Output = Int<BITS>;
 
@@ -12731,7 +12520,6 @@ extend<const BITS: usize> Int<BITS> as Rem {
 }
 
 extend<const BITS: usize> Int<BITS> as Eq {
-    /// The same encoding.
     spec fn equiv(self: &Int<BITS>, other: &Int<BITS>) bool {
         return self.bits == other.bits;
     }
@@ -12748,8 +12536,6 @@ extend<const BITS: usize> Int<BITS> as Eq {
 }
 
 extend<const BITS: usize> Int<BITS> as Ord {
-    /// Signed order: a negative value is below every non-negative one, and two of the same sign compare
-    /// by their bits.
     pub const fn cmp(self: &Int<BITS>, other: &Int<BITS>) i32 {
         let sa = self.is_negative();
         let sb = other.is_negative();
@@ -12778,7 +12564,6 @@ extend<const BITS: usize> Int<BITS> as Hash {
 
     lemma hash_equiv(a: &Int<BITS>, b: &Int<BITS>) {}
 
-    /// Every limb of the two's complement encoding, least significant first.
     pub fn hash_into<H: Hasher>(self: &Int<BITS>, h: &mut H) {
         ghost let h0 = &old(*h);
         for i in 0..Int::<BITS>::limbs()
@@ -12808,16 +12593,20 @@ extend<const BITS: usize> Int<BITS> as Format {
     }
 }
 
-// The named widths
-// `UInt<BITS>` accepts any whole number of limbs; these are the widths worth a name of their own, and they
-// read like the built-in types they extend.
-
+/// 128-bit unsigned integer (`UInt<128>`).
 pub type u128 = UInt<128>;
+/// 256-bit unsigned integer (`UInt<256>`).
 pub type u256 = UInt<256>;
+/// 512-bit unsigned integer (`UInt<512>`).
 pub type u512 = UInt<512>;
+/// 1024-bit unsigned integer (`UInt<1024>`).
 pub type u1024 = UInt<1024>;
 
+/// 128-bit signed two's-complement integer (`Int<128>`).
 pub type i128 = Int<128>;
+/// 256-bit signed two's-complement integer (`Int<256>`).
 pub type i256 = Int<256>;
+/// 512-bit signed two's-complement integer (`Int<512>`).
 pub type i512 = Int<512>;
+/// 1024-bit signed two's-complement integer (`Int<1024>`).
 pub type i1024 = Int<1024>;

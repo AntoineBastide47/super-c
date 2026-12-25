@@ -1,7 +1,7 @@
-// OS threads of std::platform: create and join (over the runtime substrate, `ffi/sc_runtime.spc`), dynamic
-// thread-local slots, and address-based parking. A Super-C program shares work through `launch` and
-// `std::parallel::thread`; this is the layer under them. WASI runs one thread: there `spawn` is
-// Unsupported and a `TlsKey` is a plain slot. Unstable, internal to std and the compiler.
+// OS thread creation/joining, dynamic thread-local storage (`TlsKey`), and futex-style parking
+// over the `sc_runtime` substrate. On single-threaded WASI, `spawn` returns `Unsupported` and
+// `TlsKey` stores a single pointer slot.
+
 import sc_runtime;
 import std::platform::error;
 
@@ -28,20 +28,20 @@ extern "C" "windows.h" {
     const TLS_OUT_OF_INDEXES: u32 = 0xFFFFFFFF;
 }
 
-/// A running OS thread. `join` waits for it; dropping the handle detaches it, and the thread runs on.
+/// Owning handle to a running OS thread; `join` waits for completion, while dropping detaches it.
 @no_const
 pub struct Thread {
     handle: *mut void,
 }
 
-/// A thread-local slot: one pointer per thread, null until that thread sets it. Deleting the key (dropping
-/// it) does not free what the threads stored.
+/// Dynamic thread-local pointer slot (initially `null` on each thread).
+///
+/// Ownership: Dropping releases the key slot without freeing values stored by threads.
 @no_const
 pub struct TlsKey {
     slot: KeySlot,
 }
 
-// What names the slot: a pthread key, a TLS index, or on WASI's one thread the value itself.
 @platform(macos | ios | linux | android)
 type KeySlot = pthread_key_t;
 @platform(windows)
@@ -49,15 +49,17 @@ type KeySlot = u32;
 @platform(wasm)
 type KeySlot = *mut void;
 
-// The bits of a key destructor, `void (*)(void *)`: null passes as one, for a key without a destructor.
 @platform(macos | ios | linux | android)
 union KeyDestructor {
     pub f: fn(*mut void),
     pub p: *mut void,
 }
 
-/// Start an OS thread that runs `entry(arg)`; the call hands `arg` over (`pre_of`). Unsupported on WASI.
-/// Safety: `arg` stays valid, and is safe to use from the new thread, for as long as `entry` uses it.
+/// Starts an OS thread running `entry(arg)`.
+///
+/// Errors: Returns [`IoError`] if OS thread creation fails.
+///
+/// Safety: `arg` must remain valid and safe to access from the spawned thread until `entry` finishes.
 @platform(!wasm)
 pub unsafe fn spawn(entry: fn(*mut void) *mut void, arg: *mut void) Result<Thread, IoError>
     requires pre_of(entry, arg)
@@ -70,8 +72,9 @@ pub unsafe fn spawn(entry: fn(*mut void) *mut void, arg: *mut void) Result<Threa
     }
     return Ok(Thread::adopt(h));
 }
-/// Start an OS thread that runs `entry(arg)`; the call hands `arg` over (`pre_of`). Unsupported on WASI.
-/// Safety: `arg` stays valid, and is safe to use from the new thread, for as long as `entry` uses it.
+/// Always returns `Unsupported` on single-threaded WASI.
+///
+/// Safety: Matches the cross-platform `spawn` contract.
 @platform(wasm)
 pub unsafe fn spawn(_entry: fn(*mut void) *mut void, _arg: *mut void) Result<Thread, IoError>
     requires pre_of(_entry, _arg)
@@ -79,8 +82,6 @@ pub unsafe fn spawn(_entry: fn(*mut void) *mut void, _arg: *mut void) Result<Thr
     return Err(error::unsupported(IoOp::ThreadCreate));
 }
 
-// The error of a substrate thread call that returned `rc`: an errno value on POSIX, nonzero with the
-// reason in GetLastError on Windows.
 @platform(!windows)
 const fn thread_error(rc: i32, op: IoOp) IoError {
     return error::code_error(rc, op);
@@ -90,26 +91,30 @@ fn thread_error(_rc: i32, op: IoOp) IoError {
     return error::last_error(op);
 }
 
-/// Give the rest of this thread's time slice to another thread.
+/// Yields the remainder of the calling OS thread's time slice to the scheduler.
 pub fn yield_now() {
     sc_runtime::sc_rt_thread_yield();
 }
 
-/// Block the calling OS thread while `*word == expected`, until an `unpark_one` or `unpark_all` of `word`,
-/// or for `timeout_ns >= 0` until that many nanoseconds pass. A wakeup may be spurious: check the condition
-/// again in a loop. On WASI nothing can change the word, so the call returns after the timeout.
-/// Safety: `word` is valid and aligned for an atomic access while the call runs.
+/// Blocks the calling OS thread while `*word == expected`, up to `timeout_ns` (`< 0` = infinite).
+///
+/// Spurious wakeups may occur; callers must re-check their condition in a loop.
+///
+/// Safety: `word` must be valid and properly aligned for atomic `i32` access during the call.
 pub unsafe fn park(word: *mut i32, expected: i32, timeout_ns: i64) {
     sc_runtime::sc_rt_park(word, expected, timeout_ns);
 }
 
-/// Wake one thread parked on `word`. The address is not read: it may name a frame its owner has left.
-/// Safety: the caller published the new state to `*word` before the call.
+/// Wakes one OS thread parked on `word` without dereferencing `word`.
+///
+/// Safety: Caller must publish the updated state to `*word` before calling.
 pub unsafe fn unpark_one(word: *mut i32) {
     sc_runtime::sc_rt_unpark_one(word);
 }
 
-/// Wake every thread parked on `word`. Safety: as `unpark_one`.
+/// Wakes all OS threads parked on `word` without dereferencing `word`.
+///
+/// Safety: Caller must publish the updated state to `*word` before calling.
 pub unsafe fn unpark_all(word: *mut i32) {
     sc_runtime::sc_rt_unpark_all(word);
 }
@@ -119,13 +124,14 @@ extend Thread {
     fn adopt(handle: *mut void) Thread {
         return Thread { handle: handle };
     }
-    /// Wait until the thread ends.
+    /// Blocks until the thread exits and releases its OS handle.
+    ///
+    /// Errors: Returns [`IoError`] if joining fails.
     pub fn join(self: Thread) Result<Unit, IoError> {
         let h = self.handle;
         forget(self);
         let rc = unsafe sc_runtime::sc_rt_thread_join(h);
         if rc != 0 {
-            // The substrate keeps a handle whose join failed: the thread may still run, so it is detached.
             let _ = unsafe sc_runtime::sc_rt_thread_detach(h);
             return Err(thread_error(rc, IoOp::ThreadJoin));
         }
@@ -142,7 +148,9 @@ extend Thread as Free {
 }
 
 extend TlsKey {
-    /// A new slot, null on every thread. LimitExceeded when the system has no free key.
+    /// Allocates a new thread-local slot initialized to `null` on all threads.
+    ///
+    /// Errors: Returns `LimitExceeded` if no POSIX TLS keys remain.
     @platform(macos | ios | linux | android)
     pub fn new() Result<TlsKey, IoError> {
         let mut k = unsafe zeroed::<pthread_key_t>();
@@ -152,7 +160,9 @@ extend TlsKey {
         }
         return Ok(TlsKey { slot: k });
     }
-    /// A new slot, null on every thread. LimitExceeded when the system has no free key.
+    /// Allocates a new Win32 TLS index initialized to `null` on all threads.
+    ///
+    /// Errors: Returns `LimitExceeded` if `TlsAlloc` fails.
     @platform(windows)
     pub fn new() Result<TlsKey, IoError> {
         let i = unsafe TlsAlloc();
@@ -161,29 +171,31 @@ extend TlsKey {
         }
         return Ok(TlsKey { slot: i });
     }
-    /// A new slot, null on every thread. LimitExceeded when the system has no free key.
+    /// Creates a single-thread pointer slot on WASI.
     @platform(wasm)
     pub fn new() Result<TlsKey, IoError> {
         return Ok(TlsKey { slot: null });
     }
 
-    /// This thread's value of the slot.
+    /// Returns the calling thread's pointer value in this slot.
     @platform(macos | ios | linux | android)
     pub fn get(self: &TlsKey) *mut void {
         return unsafe pthread_getspecific(self.slot);
     }
-    /// This thread's value of the slot.
+    /// Returns the calling thread's pointer value in this slot.
     @platform(windows)
     pub fn get(self: &TlsKey) *mut void {
         return unsafe TlsGetValue(self.slot);
     }
-    /// This thread's value of the slot.
+    /// Returns the stored pointer value on WASI.
     @platform(wasm)
     pub fn get(self: &TlsKey) *mut void {
         return self.slot;
     }
 
-    /// Set this thread's value of the slot. OutOfMemory when the system cannot store it.
+    /// Sets the calling thread's pointer value in this slot.
+    ///
+    /// Errors: Returns `OutOfMemory` if the OS cannot allocate thread-local storage.
     @platform(macos | ios | linux | android)
     pub fn set(self: &mut TlsKey, value: *mut void) Result<Unit, IoError> {
         let rc = unsafe pthread_setspecific(self.slot, value);
@@ -192,7 +204,9 @@ extend TlsKey {
         }
         return Ok(Unit {});
     }
-    /// Set this thread's value of the slot. OutOfMemory when the system cannot store it.
+    /// Sets the calling thread's pointer value in this slot.
+    ///
+    /// Errors: Returns [`IoError`] if `TlsSetValue` fails.
     @platform(windows)
     pub fn set(self: &mut TlsKey, value: *mut void) Result<Unit, IoError> {
         if unsafe TlsSetValue(self.slot, value) == 0 {
@@ -200,7 +214,7 @@ extend TlsKey {
         }
         return Ok(Unit {});
     }
-    /// Set this thread's value of the slot. OutOfMemory when the system cannot store it.
+    /// Stores `value` in the WASI pointer slot.
     @platform(wasm)
     pub fn set(self: &mut TlsKey, value: *mut void) Result<Unit, IoError> {
         self.slot = value;

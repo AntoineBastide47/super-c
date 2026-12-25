@@ -1,5 +1,7 @@
-// Shared native code generation engines used by both `target::a64gen` and `target::x64gen` via
-// zero-cost monomorphized `NativeGen` hooks over `place::Core`.
+// Target-independent native code generation algorithms parameterized by monomorphized `NativeGen`
+// hooks over `place::Core` and shared by `target::a64gen` and `target::x64gen`. Drives block
+// emission, call/return ABI marshaling, inline assembly, tick thunks, and post-RA slot windowing.
+
 import lir::ir as *;
 import lir::switches as sws;
 import ir::core as core;
@@ -11,7 +13,7 @@ import codegen::place as *;
 import ast::ast as ast;
 import target::intrin as intrin;
 
-/// A branch condition: `kind == 0` for flags (`cc`), or a target-specific register test (`a64gen`: cbz/tbz).
+/// Branch predicate: `kind == 0` tests flags (`cc`); non-zero values encode target-specific register tests.
 pub(package) struct BTest {
     pub(package) kind: u8,
     pub(package) cc: u32,
@@ -20,13 +22,12 @@ pub(package) struct BTest {
 
 extend BTest as Copy {}
 
-/// Inline assembly operand classes shared by `a64gen` and `x64gen`.
 pub(package) const AK_GP: u8 = 0;
 pub(package) const AK_FP: u8 = 1;
 pub(package) const AK_MEM: u8 = 2;
 pub(package) const AK_IMM: u8 = 3;
 
-/// Target hooks driving the shared native codegen engines.
+/// Target-specific codegen callbacks invoked by the shared emission engines in this module.
 pub(package) interface NativeGen {
     fn alloc(self: &mut Self, vreg: bool) u8;
     fn seg_take(self: &mut Self, x: u32) u8;
@@ -115,12 +116,12 @@ pub(package) interface NativeGen {
     fn plan_part_quiet_x(self: &mut Self, i: u32, r: u8);
 }
 
-/// Define a local read-only symbol holding switch lookup table `lk`.
 pub(package) fn table_sym(cr: &mut Core, lk: &sws::Lookup) u32 {
     return cr.rodata_sym("__sc_tab.", lk.bytes[0..lk.bytes.len()], lk.align_log2);
 }
 
-/// Plan dense switch jump table span and per-entry edges into `es`. Returns `(ok, min, span, cover)`.
+/// Plan a dense switch jump table and fill per-entry target edges into `es`.
+/// Returns `(ok, min_key, span, cover_count)`.
 pub(package) fn jump_table_plan(b: &Body, t: Inst, bits: u32, es: &mut Vector<u32>) (bool, u64, u32, u32) {
     let n = t.aux as u32;
     let d = b.switch_edge(t, n);
@@ -191,7 +192,6 @@ pub(package) const fn is_lir_tail_ret(b: &Body, blk: Block, i: u32, t: Inst) boo
         if r.a == i && t.ty != T_NONE || r.a == VNONE && t.ty == T_NONE {
             return true;
         }
-        // Aggregate result written directly into caller's sret parameter (`fwd`).
         let rt = b.pool[t.b as usize + 2];
         let own = VPARAM | b.blocks[0].param_start + b.pool[b.sig as usize];
         return (rt & AGG) != 0 && rt == b.pool[b.sig as usize + 2] && t.ty == T_NONE && b.pool[(t.c + b.pool[t.b as usize]) as usize] == own;
@@ -221,7 +221,6 @@ pub(package) const fn is_lir_tail_ret(b: &Body, blk: Block, i: u32, t: Inst) boo
     return copied;
 }
 
-/// Whether call `i` (`t`) has sibling-call shape (without marking `tail_ret`).
 pub(package) fn sib_shape<G: RegGen + NativeGen>(g: &mut G, i: u32, t: Inst, no_variadic: bool) bool {
     let b = g.cr_ref().b();
     let bk = b.blocks[g.cr_ref().lv.def_blk[i as usize] as usize];
@@ -267,7 +266,6 @@ pub(package) fn sib_shape<G: RegGen + NativeGen>(g: &mut G, i: u32, t: Inst, no_
     return true;
 }
 
-/// Bind instruction `i`'s result arriving in register `r`, or move it to its home.
 pub(package) fn result_in<G: RegGen + NativeGen>(g: &mut G, i: u32, r: u8) {
     let x = g.cr_ref().vx(i);
     if !g.cr_ref().live_on(x) {
@@ -286,7 +284,6 @@ pub(package) fn result_in<G: RegGen + NativeGen>(g: &mut G, i: u32, r: u8) {
     g.cr_mut().bind(x, r);
 }
 
-/// Shared core of `next_reg`: find the register the next instruction in `v`'s block wants `v` in.
 pub(package) fn next_reg_core<G: RegGen + NativeGen>(
     g: &mut G,
     v: Value,
@@ -495,7 +492,6 @@ pub(package) fn next_reg_core<G: RegGen + NativeGen>(
     return r;
 }
 
-/// Bind `x` to `n` (handling jump-parameter homes) or allocate a fresh register of file `vr`.
 pub(package) fn def_finish<G: RegGen + NativeGen>(g: &mut G, x: u32, vr: bool, n: u8) u8 {
     if n != NOREG && (g.cr_ref().fixed_busy & bit(n)) != 0 {
         let cr = g.cr_mut();
@@ -515,7 +511,6 @@ pub(package) fn def_finish<G: RegGen + NativeGen>(g: &mut G, x: u32, vr: bool, n
     return r2;
 }
 
-/// Locate `v` in a register: returns its held register, reloads from stack/arg, or rematerializes into a temp.
 pub(package) fn reg<G: RegGen + NativeGen>(g: &mut G, v: Value, vreg_mem: bool, cache_remat: bool, msg: str) u8 {
     if (v & (VPARAM | VFLAG)) == 0 && v != VNONE && g.cr_ref().lv.pfold[v as usize] {
         let w = lv::lane0_of(g.cr_ref().b(), v);
@@ -565,7 +560,6 @@ pub(package) fn reg<G: RegGen + NativeGen>(g: &mut G, v: Value, vreg_mem: bool, 
     return r;
 }
 
-/// Materialize narrow integer `v` (`bits` = 8 or 16) into `r`, extended to 32 bits.
 pub(package) fn materialize_ext<G: RegGen + NativeGen>(
     g: &mut G,
     v: Value,
@@ -595,7 +589,6 @@ pub(package) fn materialize_ext<G: RegGen + NativeGen>(
     }
 }
 
-/// Header parameter index whose register intrinsic result `i` takes along its cover chain; NONE when none.
 pub(package) fn chain_home_param<G: RegGen + NativeGen>(g: &mut G, i: u32, allow_bsl: bool, skip_vmem: bool) u32 {
     let cr = g.cr_ref();
     let b = cr.b();
@@ -666,7 +659,6 @@ pub(package) fn chain_home_param<G: RegGen + NativeGen>(g: &mut G, i: u32, allow
     return px;
 }
 
-/// Bind entry parameter value index `x` arriving in register `r`.
 pub(package) fn entry_reg<G: RegGen + NativeGen>(g: &mut G, x: u32, r: u8, bind_seg: bool, max_arr: u8) {
     if g.cr_ref().lv.uses[x as usize] == 0 {
         return;
@@ -727,7 +719,6 @@ pub(package) fn entry_code<G: RegGen + Mover + NativeGen>(g: &mut G, e: u32, max
     return at;
 }
 
-/// Late edge stub or frame-entry stub for edge `e`; NONE when `e` branches to its target directly.
 pub(package) fn stub_of<G: RegGen + NativeGen>(g: &mut G, e: u32) u32 {
     let cr = g.cr_ref();
     let li = cr.lv.late_index(cr.lv.order[cr.pos as usize], e);
@@ -737,7 +728,6 @@ pub(package) fn stub_of<G: RegGen + NativeGen>(g: &mut G, e: u32) u32 {
     return g.entry_code(e);
 }
 
-/// Emit edge `e`'s parallel moves; fail shrink-wrapping if a warm edge needs the frame.
 pub(package) fn edge_moves<G: RegGen + Mover + NativeGen>(g: &mut G, e: u32) {
     if !place::edge_list(g, e) {
         return;
@@ -748,7 +738,6 @@ pub(package) fn edge_moves<G: RegGen + Mover + NativeGen>(g: &mut G, e: u32) {
     resolve_moves(g);
 }
 
-/// Emit edge `e`'s moves (or jump to its entry stub) and branch to its target.
 pub(package) fn edge_jump<G: RegGen + Mover + NativeGen>(g: &mut G, e: u32, force: bool) {
     let s = g.entry_code(e);
     if s != NONE {
@@ -760,7 +749,6 @@ pub(package) fn edge_jump<G: RegGen + Mover + NativeGen>(g: &mut G, e: u32, forc
     g.goto(tg, force);
 }
 
-/// Whether rare-block call `i` can keep the currently saved scratch homes (`cr.csave`/`cr.csown`) saved.
 pub(package) fn keeps_saved(cr: &mut Core, i: u32, m0: u64, wide_mask: u64, wide_max: u32) bool {
     if !cr.rarec[i as usize] {
         return false;
@@ -781,7 +769,6 @@ pub(package) fn keeps_saved(cr: &mut Core, i: u32, m0: u64, wide_mask: u64, wide
     }
     let b = cr.b();
     let mut m = m0;
-    // Each step clears one register's bit: at most 64 steps.
     while m != 0 {
         let r = m.trailing_zeros() as u8;
         m &= m - 1;
@@ -900,7 +887,6 @@ pub(package) fn branch2<G: RegGen + Mover + NativeGen>(g: &mut G, test: BTest, e
     }
 }
 
-/// Shared terminator dispatcher (`O_JMP`, `O_BR`, `O_SWITCH`, `O_RET`, `O_PANIC`, `O_UNREACHABLE`).
 pub(package) fn terminator<G: RegGen + Mover + NativeGen>(g: &mut G, i: u32, t: Inst, msg: str) bool {
     let op = t.op;
     let b = g.cr_ref().b();
@@ -946,8 +932,8 @@ pub(package) fn terminator<G: RegGen + Mover + NativeGen>(g: &mut G, i: u32, t: 
         return true;
     }
     if op == O_UNREACHABLE {
-        // A non-intrinsic call right before `unreachable` never returns: omit the dead trap instruction
-        // (`brk #1` / `ud2`); unwinders look up `LR - 1` / `RIP - 1`, which stays inside the call.
+        // Non-intrinsic calls right before `unreachable` never return; omit the dead trap so
+        // unwinders inspecting `LR - 1` / `RIP - 1` stay inside the call instruction.
         let bk = b.blocks[g.cr_ref().lv.def_blk[i as usize] as usize];
         if i > bk.start {
             let prev = b.insts[i as usize - 1];
@@ -962,7 +948,6 @@ pub(package) fn terminator<G: RegGen + Mover + NativeGen>(g: &mut G, i: u32, t: 
     return false;
 }
 
-/// Shared return emitter: place result in ABI registers or sret memory, then jump to epilogue.
 pub(package) fn ret<G: RegGen + NativeGen>(g: &mut G, t: Inst) {
     let b = g.cr_ref().b();
     let rl = g.cr_ref().self_lay.ret;
@@ -971,9 +956,7 @@ pub(package) fn ret<G: RegGen + NativeGen>(g: &mut G, t: Inst) {
     if rl.kind == ab::L_REG {
         let i = g.cr_ref().cur;
         let def_blk = g.cr_ref().lv.def_blk[i as usize] as usize;
-        if (rt & AGG) != 0 && i > b.blocks[def_blk].start && g.cr_ref().rstore[i as usize - 1] != 0 {
-            // Already in part registers (`ret_moves`).
-        } else if (rt & AGG) != 0 {
+        if (rt & AGG) != 0 && i > b.blocks[def_blk].start && g.cr_ref().rstore[i as usize - 1] != 0 {} else if (rt & AGG) != 0 {
             let pv = VPARAM | b.blocks[0].param_start + np;
             let (base, off) = g.addr_x(pv, 0);
             for q in 0..rl.n as u32 {
@@ -1000,8 +983,8 @@ pub(package) fn ret<G: RegGen + NativeGen>(g: &mut G, t: Inst) {
     g.emit_epi_jump_x();
 }
 
-/// Shared tick-thunk call emitter (`TK_PRE`, `TK_BOTH`), choosing GP-only thunks when no vector register
-/// is held or reserved at instruction `i`.
+/// Emit a safepoint tick thunk (`TK_PRE`/`TK_BOTH`), picking GP-only thunks when no vector register
+/// is live and fusing an adjacent single-use `icmp eq/ne ..., 0` directly onto the thunk's scratch result.
 pub(package) fn tick_call<G: RegGen + NativeGen>(g: &mut G, i: u32) bool {
     let both = g.cr_ref().tick[i as usize] == place::TK_BOTH;
     let vmask = ~0u64 << g.vreg0() as u64;
@@ -1017,8 +1000,6 @@ pub(package) fn tick_call<G: RegGen + NativeGen>(g: &mut G, i: u32) bool {
     let th = g.cr_ref().obj().sym(sym);
     let u0 = g.cr_ref().lv.uses[i as usize] != 0;
     let u1 = both && g.cr_ref().lv.uses[i as usize + 1] != 0;
-    // Detect single-use tick result consumed only by an adjacent `icmp eq/ne ..., 0` feeding `br`/`select`:
-    // test the thunk's scratch result (`r11d`/`w16`) directly in flags, skipping destination register alloc + copy.
     let mut fuse_cmp: u32 = NONE;
     let mut fuse_eq = false;
     let prim_idx = ast::pick(both, i + 1, i);
@@ -1045,11 +1026,10 @@ pub(package) fn tick_call<G: RegGen + NativeGen>(g: &mut G, i: u32) bool {
             }
         }
     }
+    // Allocate destination registers before the call so spills run while thunk scratch regs are free;
+    // lock `rd0` while allocating `rd1` so `def(i + 1)` cannot alias or evict `rd0`.
     let need_rd0 = u0 && (both || fuse_cmp == NONE);
     let need_rd1 = u1 && fuse_cmp == NONE;
-    // Allocate destination registers before emitting the call so any eviction/spill happens while the
-    // thunk's result scratch registers (`IP0`/`IP1` or `r10`/`r11`) are free. Lock `rd0` while allocating
-    // `rd1` so `def(i + 1)` cannot evict or alias `rd0` before `tick_emit_x` writes it.
     let l0 = g.cr_ref().lock;
     let rd0 = if need_rd0 {
         let r = g.def(i);
@@ -1077,7 +1057,6 @@ pub(package) fn tick_call<G: RegGen + NativeGen>(g: &mut G, i: u32) bool {
     return true;
 }
 
-/// Shared shrink-wrapping feasibility check (`a64gen` and `x64gen`).
 pub(package) fn shrinkable<G: RegGen + NativeGen>(g: &mut G, width: u32, relayout: bool, check_rpo: bool) (bool, bool) {
     let b = g.cr_ref().b();
     if g.cr_ref().prot || g.cr_ref().opf != 0 {
@@ -1122,7 +1101,6 @@ pub(package) fn shrinkable<G: RegGen + NativeGen>(g: &mut G, width: u32, relayou
     return place::shrink_eval(g.cr_mut(), &framed, &warm, more, width, relayout);
 }
 
-/// Shared naked function emitter: assemble each `O_ASM` template and define the function symbol.
 pub(package) fn naked<G: RegGen + NativeGen>(g: &mut G, s: u32) bool {
     let b = g.cr_ref().b();
     let p = g.cr_ref().p();
@@ -1148,7 +1126,6 @@ pub(package) fn naked<G: RegGen + NativeGen>(g: &mut G, s: u32) bool {
     return true;
 }
 
-/// Move values `vs` into registers `rs` via one parallel move, then materialize constants/addresses.
 pub(package) fn args_to<G: RegGen + Mover>(g: &mut G, vs: []Value, rs: []u8) {
     let sp = g.sp_reg();
     let fp = g.fp_reg();
@@ -1169,7 +1146,6 @@ pub(package) fn args_to<G: RegGen + Mover>(g: &mut G, vs: []Value, rs: []u8) {
     }
 }
 
-/// Prepare C runtime-call arguments `vs` into registers `rs` with narrow-integer zero extension.
 pub(package) fn rt_args<G: RegGen + Mover + NativeGen>(g: &mut G, vs: []Value, rs: []u8, a64: bool) {
     let mut keep = Vector::<u32>::with_capacity(vs.len());
     for k in 0..vs.len() {
@@ -1216,7 +1192,6 @@ pub(package) fn rt_args<G: RegGen + Mover + NativeGen>(g: &mut G, vs: []Value, r
     }
 }
 
-/// Shared intrinsic template immediate expansion (`call`).
 pub(package) fn call_expand(cr: &mut Core, t: Inst, tpl: str, text: &mut String) bool {
     if tpl.len() == 0 {
         return true;
@@ -1237,8 +1212,6 @@ pub(package) fn call_expand(cr: &mut Core, t: Inst, tpl: str, text: &mut String)
     return true;
 }
 
-/// Shared 2-round intrinsic vector argument & result renaming (`call`).
-/// Returns `(rres, rmov, stepped, chained, to_mask)`.
 pub(package) fn call_vrename<G: RegGen + NativeGen>(
     g: &mut G,
     i: u32,
@@ -1394,7 +1367,6 @@ pub(package) fn call_vrename<G: RegGen + NativeGen>(
     return (rres, rmov, stepped, chained, to_mask);
 }
 
-/// Shared call operand classification (`other`, `late`, `crefmv`, `keep`, `resmv`).
 pub(package) fn call_collect_keep<G: RegGen + NativeGen>(
     g: &mut G,
     i: u32,
@@ -1447,8 +1419,8 @@ pub(package) fn call_collect_keep<G: RegGen + NativeGen>(
             crefmv.push(tpl_len == 0 && by_ref && cr.va[x as usize].reg != NOREG && n == 1);
         }
         resmv = nops > np && crefmv[np as usize];
-        // A by-reference argument handled in `call_reg_moves` (`crefmv[k]`, `n == 1`) is never read in
-        // `call_post_args`, so `late_away` need not relocate it out of argument registers.
+        // By-reference arguments moved in `call_reg_moves` (`crefmv[k]`, single use) are never read
+        // in `call_post_args`, so `late` need not relocate them out of argument registers.
         for k in 0..np {
             if crefmv[k as usize] {
                 let x = cr.vx(b.pool[(t.c + k) as usize]);
@@ -1508,7 +1480,6 @@ pub(package) fn call_collect_keep<G: RegGen + NativeGen>(
     return resmv;
 }
 
-/// Shared parallel register-argument move phase of `call`.
 pub(package) fn call_reg_moves<G: RegGen + Mover + NativeGen>(
     g: &mut G,
     i: u32,
@@ -1640,7 +1611,6 @@ pub(package) fn call_reg_moves<G: RegGen + Mover + NativeGen>(
     }
 }
 
-/// Shared post-move argument setup and sret pointer setup (`call`).
 pub(package) fn call_post_args<G: RegGen + NativeGen>(
     g: &mut G,
     i: u32,
@@ -1723,7 +1693,6 @@ pub(package) fn call_post_args<G: RegGen + NativeGen>(
     }
 }
 
-/// Shared call return-value placement (`call`).
 pub(package) fn call_result<G: RegGen + NativeGen>(
     g: &mut G,
     i: u32,
@@ -1787,7 +1756,6 @@ pub(package) fn call_result<G: RegGen + NativeGen>(
     result_in(g, i, pa.reg + ast::pick(pa.v, v0, 0));
 }
 
-/// Shared inline-assembly lowering (`asm_inst`) for both `a64gen` (`x64 == false`) and `x64gen` (`x64 == true`).
 pub(package) fn asm_inst<G: RegGen + NativeGen>(
     g: &mut G,
     i: u32,
@@ -1948,7 +1916,6 @@ pub(package) fn asm_inst<G: RegGen + NativeGen>(
         }
     }
     let mut ev = taken & ev_mask;
-    // Each step clears one register's bit: at most 64 steps.
     while ev != 0 {
         let er = ev.trailing_zeros() as u8;
         ev &= ev - 1;
@@ -1958,7 +1925,6 @@ pub(package) fn asm_inst<G: RegGen + NativeGen>(
     g.cr_mut().csr |= keep;
     let mut saved = Vector::<(u8, i64)>::new();
     let mut m = keep & g.cr_ref().held;
-    // Each step clears one register's bit: at most 64 steps.
     while m != 0 {
         let cr = m.trailing_zeros() as u8;
         m &= m - 1;
@@ -2057,7 +2023,6 @@ pub(package) fn asm_inst<G: RegGen + NativeGen>(
     return true;
 }
 
-/// Shared `O_TRUNC` and `O_BITCAST` branches of `convert128`; returns true if handled.
 pub(package) fn convert128_mem<G: RegGen + NativeGen>(g: &mut G, i: u32, t: Inst) bool {
     if t.op == O_TRUNC {
         let h = lv::pair_high(g.cr_ref().b(), &g.cr_ref().lv.pfold, i);
@@ -2076,7 +2041,6 @@ pub(package) fn convert128_mem<G: RegGen + NativeGen>(g: &mut G, i: u32, t: Inst
     return false;
 }
 
-/// Shared memory-to-memory and vector<->scalar `O_BITCAST` branches of `convert`.
 pub(package) fn convert_vec_mem<G: RegGen + NativeGen>(g: &mut G, i: u32, t: Inst, from: u8, to: u8) bool {
     if t.op != O_BITCAST {
         return false;
@@ -2100,7 +2064,6 @@ pub(package) fn convert_vec_mem<G: RegGen + NativeGen>(g: &mut G, i: u32, t: Ins
     return true;
 }
 
-/// Name of the C library memory block routine (`memset`, `memmove`, `memcpy`).
 pub(package) const fn mem_block_name(t: Inst, overlap: bool) str<'static> {
     if t.op == O_MEMSET {
         return "memset";
@@ -2108,7 +2071,6 @@ pub(package) const fn mem_block_name(t: Inst, overlap: bool) str<'static> {
     return ast::pick(overlap, "memmove", "memcpy");
 }
 
-/// Vector `v` in a vector register: its held register, else loaded into `scratch`.
 pub(package) fn vec_use<G: RegGen + NativeGen>(g: &mut G, v: Value, scratch: u8) u8 {
     let r = g.cr_ref().va[g.cr_ref().vx(v) as usize].reg;
     if r != NOREG {
@@ -2120,7 +2082,6 @@ pub(package) fn vec_use<G: RegGen + NativeGen>(g: &mut G, v: Value, scratch: u8)
     return scratch;
 }
 
-/// Where memory value `v` lives: `(base, off)`, spilling any dirty register copy first.
 pub(package) fn mloc<G: RegGen + NativeGen>(g: &mut G, v: Value) (u8, i64) {
     let x = g.cr_ref().vx(v);
     place::spill(g, x);
@@ -2138,7 +2099,6 @@ pub(package) fn mloc<G: RegGen + NativeGen>(g: &mut G, v: Value) (u8, i64) {
     return (g.sp_reg(), va.off);
 }
 
-/// Load i128 memory value `v` into two fresh temporaries `(lo, hi)`.
 pub(package) fn load128<G: RegGen + NativeGen>(g: &mut G, v: Value) (u8, u8) {
     let lo = g.tmp(false);
     let hi = g.tmp(false);
@@ -2148,7 +2108,6 @@ pub(package) fn load128<G: RegGen + NativeGen>(g: &mut G, v: Value) (u8, u8) {
     return (lo, hi);
 }
 
-/// Store `(lo, hi)` as i128 instruction `i`'s memory value.
 pub(package) fn store128<G: RegGen + NativeGen>(g: &mut G, i: u32, lo: u8, hi: u8) {
     let off = g.cr_mut().mdef(i);
     let sp = g.sp_reg();
@@ -2156,7 +2115,6 @@ pub(package) fn store128<G: RegGen + NativeGen>(g: &mut G, i: u32, lo: u8, hi: u
     g.store_at_x(T_I64, hi, sp, off + 8);
 }
 
-/// Spill any vector operand in `ops` (whose width <= `max_vbytes`) with a dirty register copy.
 pub(package) fn sync_ops<G: RegGen>(g: &mut G, ops: &[Value; 4], max_vbytes: u32) {
     for k in 0..4 {
         let v = ops[k];
@@ -2169,7 +2127,6 @@ pub(package) fn sync_ops<G: RegGen>(g: &mut G, ops: &[Value; 4], max_vbytes: u32
     }
 }
 
-/// Shared parallel-move execution (`Mover::do_move`) for both backends.
 pub(package) fn do_move<G: RegGen + NativeGen>(
     g: &mut G,
     src: Lc,
@@ -2219,7 +2176,6 @@ pub(package) fn do_move<G: RegGen + NativeGen>(
     g.store_at_x(t, r, dst.reg, dst.off);
 }
 
-/// Shared settle/seg_store/advance prefix of `end_inst`.
 pub(package) fn end_inst_pre<G: RegGen>(g: &mut G) {
     let cur = g.cr_ref().cur;
     if g.cr_ref().va[cur as usize].home != H_FIXED {
@@ -2232,7 +2188,6 @@ pub(package) fn end_inst_pre<G: RegGen>(g: &mut G) {
     cr.lv.advance(b, cur);
 }
 
-/// Shared result-store parallel move (`ret_moves`); returns `[lo, hi]` half values (for x64 vector halves).
 pub(package) fn ret_moves<G: RegGen + Mover + NativeGen>(g: &mut G, i: u32, has_halves: bool) [Value; 2] {
     let b = g.cr_ref().b();
     let bk = b.blocks[g.cr_ref().lv.def_blk[i as usize] as usize];
@@ -2302,7 +2257,6 @@ const fn relay_home_ready(cr: &place::Core, i: u32, x: u32) bool {
     return cr.early(i, x, r);
 }
 
-/// Shared aggregate call-result relay (`relay_result`) for both backends.
 pub(package) fn relay_result<G: RegGen + Mover + NativeGen>(g: &mut G, i: u32, two_pass: bool) {
     let b = g.cr_ref().b();
     let rl = g.cr_ref().lay.ret;
@@ -2387,7 +2341,6 @@ pub(package) fn relay_result<G: RegGen + Mover + NativeGen>(g: &mut G, i: u32, t
     g.cr_mut().lock &= ~(ret_lock & ~(homes | bound));
 }
 
-/// Shared compiler-rt i128/float call (`rt_call128`) for arm64 and System V x86-64.
 pub(package) fn rt_call128<G: RegGen + Mover + NativeGen>(
     g: &mut G,
     i: u32,
@@ -2492,8 +2445,6 @@ pub(package) fn save_scratch_collect<G: RegGen + NativeGen>(g: &mut G, i: u32, m
     return nx;
 }
 
-/// Reload caller-saved segment homes that skipped pre-call stores (`crel_r`/`crel_x`) directly
-/// from their rematerializable expression or clean stack home (`H_ARG` / written `H_SLOT`).
 pub(package) fn restore_reloaded<G: RegGen + NativeGen>(g: &mut G) {
     let nr = g.cr_ref().crel_r.len();
     for k in 0..nr {
@@ -2519,7 +2470,6 @@ pub(package) fn restore_reloaded<G: RegGen + NativeGen>(g: &mut G) {
     g.cr_mut().crel_x.truncate(0);
 }
 
-/// Shared body reset + `H_REMAT` marking phase of `func_once` / `func_body`.
 pub(package) fn func_reset_phase<G: RegGen + NativeGen>(g: &mut G, nregs: usize) {
     {
         let cr = g.cr_mut();
@@ -2541,7 +2491,6 @@ pub(package) fn func_reset_phase<G: RegGen + NativeGen>(g: &mut G, nregs: usize)
     }
 }
 
-/// Shared stub-landing tail for `switch_term`.
 pub(package) fn switch_stubs<G: RegGen + Mover + NativeGen>(g: &mut G, d: u32, stubs: &Vector<u64>) {
     edge_jump(g, d, stubs.len() != 0);
     for k in 0..stubs.len() {
@@ -2550,7 +2499,6 @@ pub(package) fn switch_stubs<G: RegGen + Mover + NativeGen>(g: &mut G, d: u32, s
     }
 }
 
-/// Shared tail for switch `lookup`: jump to `to`, then emit default edge for any out-of-range/hole stubs.
 pub(package) fn lookup_end<G: RegGen + Mover + NativeGen>(g: &mut G, to: u32, d: u32, stubs: &Vector<u32>) {
     g.goto(to, stubs.len() != 0);
     if stubs.len() != 0 {
@@ -2561,7 +2509,6 @@ pub(package) fn lookup_end<G: RegGen + Mover + NativeGen>(g: &mut G, to: u32, d:
     }
 }
 
-/// Unpack up to 4 operands of `O_VOP` instruction `t` into `ops`/`tys`. Returns `(code, signed)`.
 pub(package) const fn vop_unpack(cr: &Core, t: Inst, ops: &mut [Value; 4], tys: &mut [u8; 4]) (u32, bool) {
     let n = ast::pick(t.b < 4, t.b, 4u32);
     for k in 0..n {
@@ -2572,7 +2519,6 @@ pub(package) const fn vop_unpack(cr: &Core, t: Inst, ops: &mut [Value; 4], tys: 
     return ((t.aux & VOP_CODE) as u32, (t.aux & VOP_SIGNED) != 0);
 }
 
-/// Compute `(rule, vt, lt, eb, n, nb)` for `vlanes`.
 pub(package) const fn vlanes_meta(t: Inst, c: u8, tys: &[u8; 4]) (u8, u8, u8, u32, u32, u32) {
     let rule = core::simd_op(c).rule;
     let vt = if rule == core::SR_CHOOSE || rule == core::SR_MASKED {
@@ -2588,8 +2534,6 @@ pub(package) const fn vlanes_meta(t: Inst, c: u8, tys: &[u8; 4]) (u8, u8, u8, u3
     return (rule, vt, lt, eb, n, n * eb);
 }
 
-/// Emit all four safepoint tick thunks (`TK_PRE_SYM`, `TK_BOTH_SYM`, `TK_PRE_GP_SYM`, `TK_BOTH_GP_SYM`)
-/// via target `emit_fn`.
 pub(package) fn tick_thunks(
     o: &mut ob::Obj,
     flag: bool,
@@ -2604,8 +2548,8 @@ pub(package) fn tick_thunks(
     emit_fn(o, flag, cold, place::TK_BOTH_GP_SYM, both, true);
 }
 
-/// Shared hookless instruction prelude and terminator dispatch across `a64gen` and `x64gen`.
-/// Returns `0` (failed), `1` (compiled), or `2` (target-specific body needed).
+/// Run shared instruction prelude and terminator dispatch.
+/// Returns `0` on failure, `1` if fully emitted, or `2` when target-specific lowering must run.
 pub(package) fn inst_pre<G: RegGen + Mover + NativeGen>(g: &mut G, i: u32, term_msg: str) u8 {
     let cr = g.cr_ref();
     let t = cr.b().insts[i as usize];
@@ -2631,7 +2575,6 @@ pub(package) fn inst_pre<G: RegGen + Mover + NativeGen>(g: &mut G, i: u32, term_
     return 2;
 }
 
-/// Spill all caller-saved registers before a C/runtime call and forget them.
 pub(package) fn spill_for_call<G: RegGen + NativeGen>(g: &mut G) {
     let none = Vector::<u32>::new();
     g.cr_mut().clob = ~0u64;
@@ -2639,7 +2582,6 @@ pub(package) fn spill_for_call<G: RegGen + NativeGen>(g: &mut G) {
     g.forget_caller_saved();
 }
 
-/// Load instruction `i`'s result of type `ty` from `base + off` (copying to stack slot if `in_mem`).
 pub(package) fn load_result_at<G: RegGen + NativeGen>(g: &mut G, i: u32, ty: u8, base: u8, off: i64) {
     if in_mem(ty) {
         let d = g.cr_mut().mdef(i);
@@ -2650,8 +2592,9 @@ pub(package) fn load_result_at<G: RegGen + NativeGen>(g: &mut G, i: u32, ty: u8,
     }
 }
 
-/// Compute a 512-byte-capped stack window `[win_lo..win_hi)`, `pre_bad` (fully escaped slots), and
-/// `call_bad` (slots only passed to `nocapture` direct calls — safe to forward/DSE between calls).
+/// Compute a 512-byte-capped stack window `(win_lo, win_hi, pre_bad, call_bad)` for `postreg::solve`.
+/// `pre_bad` marks escaped/aliased/special frame slots; `call_bad` marks slots only passed to
+/// `nocapture` direct calls, which remain safe to forward and DSE between calls.
 pub(package) fn postreg_slot_window<G: RegGen + NativeGen>(g: &mut G, out_size: u32, excl0: i64, excl1: i64, excl2: i64) (
     i32,
     i32,
@@ -2697,7 +2640,6 @@ pub(package) fn postreg_slot_window<G: RegGen + NativeGen>(g: &mut G, out_size: 
                 slot_of[j] = t0.a;
             }
         }
-        // Follow constant-offset `O_PTRADD(base, O_ICONST)` chains from `O_SLOTADDR`.
         for j in 0..ni {
             let t0 = b.insts[j];
             if t0.op != O_PTRADD || (t0.a & (VPARAM | VFLAG)) != 0 || (t0.b & (VPARAM | VFLAG)) != 0 {
@@ -2840,7 +2782,6 @@ pub(package) fn postreg_slot_window<G: RegGen + NativeGen>(g: &mut G, out_size: 
     }
     let mut pre_bad: u64 = ~0u64;
     let mut call_bad: u64 = 0u64;
-    // Mark compiler spill area valid.
     if has_sp {
         let slo = base_lo.max(win_lo);
         let shi = base_hi.min(win_hi);
@@ -2853,7 +2794,6 @@ pub(package) fn postreg_slot_window<G: RegGen + NativeGen>(g: &mut G, out_size: 
             off += 8;
         }
     }
-    // Mark provably non-escaped local slots valid (and track nocapture call-addressed slots in `call_bad`).
     for s in 0..ns {
         if !escaped[s] && s < cr.slot_off.len() && s < cr.lv.slot_al.len() && cr.lv.slot_al[s] != 0 {
             let slo = (cr.slot_off[s] as i32).max(win_lo);
@@ -2871,7 +2811,7 @@ pub(package) fn postreg_slot_window<G: RegGen + NativeGen>(g: &mut G, out_size: 
             }
         }
     }
-    // Re-mark any escaped slot (in case `place_slots` overlapped lifetimes at the same offset) as bad.
+    // Re-mark escaped slots after non-escaped ones so lifetime-overlapped offsets stay conservative.
     for s in 0..ns {
         if escaped[s] && s < cr.slot_off.len() && s < cr.lv.slot_al.len() && cr.lv.slot_al[s] != 0 && b.slots[s].size != 0 {
             let slo = (cr.slot_off[s] as i32 & ~7i32).max(win_lo);
@@ -2886,8 +2826,7 @@ pub(package) fn postreg_slot_window<G: RegGen + NativeGen>(g: &mut G, out_size: 
             }
         }
     }
-    // Mark by-value register-passed aggregate parameter and aggregate return home slots (`H_SPADDR`) as
-    // bad: their addresses are formed via `add r, sp, #off` and passed to callees or indexed dynamically.
+    // Aggregate parameter/return `H_SPADDR` slots have their addresses formed via `sp + off` and passed or indexed dynamically.
     if b.sig != NONE {
         let np = b.pool[b.sig as usize];
         let ni = b.insts.len() as u32;
@@ -2927,7 +2866,6 @@ pub(package) fn postreg_slot_window<G: RegGen + NativeGen>(g: &mut G, out_size: 
             }
         }
     }
-    // Exclude special frame words (canary, dit, sret_off).
     let excls: [i64; 3] = [excl0, excl1, excl2];
     for q in 0..3usize {
         let ex = excls[q];

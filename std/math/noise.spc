@@ -1,32 +1,32 @@
-// Gradient noise after Stefan Gustavson's and Ashima Arts' webgl-noise: classic Perlin noise, its
-// periodic variant and simplex noise on f32 and f64 positions of 2, 3 or 4 components. Keep the operation
-// order and constants: the tests check exact result bits. The three functions dispatch on the vector size
-// through `Noise`.
+// Classic Perlin noise, periodic Perlin noise, and simplex noise on 2D, 3D, and 4D float vectors.
+// Based on Gustavson / Ashima Arts webgl-noise with fixed operation order and constants for bit-reproducible output.
+
 import std::math::scalar as *;
 import std::math::vec as *;
 import std::math::common as *;
 import std::math::geometric as *;
 
-/// A position `perlin`, `perlin_periodic` and `simplex` take: an f32 or f64 `Vec<T, 2>`, `Vec<T, 3>` or
-/// `Vec<T, 4>`.
+/// 2D, 3D, or 4D float position types accepted by [`perlin`], [`perlin_periodic`], and [`simplex`].
 pub interface Noise<T: Float>: Copy {
+    /// Evaluates classic Perlin noise at `self`.
     fn perlin(self: Self) T;
+    /// Evaluates periodic Perlin noise at `self` with period `rep`.
     fn perlin_periodic(self: Self, rep: Self) T;
+    /// Evaluates simplex noise at `self`.
     fn simplex(self: Self) T;
 }
 
-/// Classic Perlin noise at `position`, about in [-1, 1], 0 at integer positions.
+/// Evaluates classic Perlin gradient noise at `position` (approximately `[-1, 1]`, `0` at integer lattice points).
 pub fn perlin<T: Float, V: Noise<T>>(position: V) T {
     return position.perlin();
 }
 
-/// Classic Perlin noise of period `rep` in each component (an integer period gives a tiling noise).
+/// Evaluates periodic Perlin gradient noise at `position` with component periods `rep`.
 pub fn perlin_periodic<T: Float, V: Noise<T>>(position: V, rep: V) T {
     return position.perlin_periodic(rep);
 }
 
-/// Simplex noise at `position`, about in [-1, 1]. The f64 3D form reaches about 3.3 in magnitude near
-/// some positions: its 1/7 constant `0.142857142857` is low in f64.
+/// Evaluates simplex gradient noise at `position` (approximately `[-1, 1]`; 3D `f64` can reach `~3.3` due to truncated `1/7`).
 pub fn simplex<T: Float, V: Noise<T>>(position: V) T {
     return position.simplex();
 }
@@ -85,23 +85,18 @@ extend<T: Float> Vec<T, 4> as Noise<T> {
     }
 }
 
-// x modulo 289, computed as `x - floor(x * (1 / 289)) * 289`.
 fn mod289_of<T: Float>(x: T) T {
     return x - (x * (T::one() / T::from_f64(289.0))).floor() * T::from_f64(289.0);
 }
 
-// The permutation polynomial `(34 x^2 + x) mod 289`, computed as `mod289((x * 34 + 1) * x)`.
 fn permute_of<T: Float>(x: T) T {
     return mod289_of((x * T::from_i64(34) + T::one()) * x);
 }
 
-// The first-order Taylor approximation of `1 / sqrt(r)` at r = 0.7:
-// `1.79284291400159 - 0.85373472095314 * r`.
 fn taylor_inv_sqrt_of<T: Float>(r: T) T {
     return T::from_f64(1.79284291400159) - T::from_f64(0.85373472095314) * r;
 }
 
-// `mod289_of` of each component.
 fn mod289<T: Float, const N: usize>(x: Vec<T, N>) Vec<T, N> {
     let mut r = x;
     for i in 0..N {
@@ -110,7 +105,6 @@ fn mod289<T: Float, const N: usize>(x: Vec<T, N>) Vec<T, N> {
     return r;
 }
 
-// `permute_of` of each component.
 fn permute<T: Float, const N: usize>(x: Vec<T, N>) Vec<T, N> {
     let mut r = x;
     for i in 0..N {
@@ -119,7 +113,6 @@ fn permute<T: Float, const N: usize>(x: Vec<T, N>) Vec<T, N> {
     return r;
 }
 
-// `taylor_inv_sqrt_of` of each component.
 fn taylor_inv_sqrt<T: Float, const N: usize>(r: Vec<T, N>) Vec<T, N> {
     let mut o = r;
     for i in 0..N {
@@ -128,13 +121,10 @@ fn taylor_inv_sqrt<T: Float, const N: usize>(r: Vec<T, N>) Vec<T, N> {
     return o;
 }
 
-// The fade curve `6 t^5 - 15 t^4 + 10 t^3` of each component, computed as
-// `(t * t * t) * (t * (t * 6 - 15) + 10)`.
 fn fade<T: Float, const N: usize>(t: Vec<T, N>) Vec<T, N> {
     return t * t * t * (t * (t * T::from_i64(6) - T::from_i64(15)) + T::from_i64(10));
 }
 
-// `x * (1 - a) + y * a` for each component, with a scalar float `a`.
 fn lerp<T: Float, G: Gen<T>>(x: G, y: G, a: T) G {
     let mut r = x;
     for i in 0..G::len() {
@@ -143,8 +133,6 @@ fn lerp<T: Float, G: Gen<T>>(x: G, y: G, a: T) G {
     return r;
 }
 
-// The 2D Perlin noise after the lattice corners `pi` (x0, y0, x1, y1, reduced modulo 289) and the
-// offsets `pf` to them are known.
 fn perlin2<T: Float>(pi: Vec<T, 4>, pf: Vec<T, 4>) T {
     let ix = pi.swizzle4::<0, 2, 0, 2>();
     let iy = pi.swizzle4::<1, 1, 3, 3>();
@@ -180,8 +168,6 @@ fn perlin2<T: Float>(pi: Vec<T, 4>, pf: Vec<T, 4>) T {
     return T::from_f64(2.3) * n_xy;
 }
 
-// The gradients of one z layer of the 3D Perlin noise. The plain noise multiplies by `T(1.0 / 7.0)`, the
-// periodic one divides by `T(7)`; keep both forms, as they can differ in the last bit.
 fn grad3_layer<T: Float>(ixy: Vec<T, 4>, periodic: bool) (Vec<T, 4>, Vec<T, 4>, Vec<T, 4>) {
     let mut gx = if periodic {
         ixy / T::from_i64(7)
@@ -209,8 +195,6 @@ fn grad3_layer<T: Float>(ixy: Vec<T, 4>, periodic: bool) (Vec<T, 4>, Vec<T, 4>, 
     return (gx, gy, gz);
 }
 
-// The 3D Perlin noise after the lattice corners `pi0`, `pi1` (reduced modulo 289) and the offset `pf0`
-// to `pi0` are known.
 fn perlin3<T: Float>(pi0: Vec<T, 3>, pi1: Vec<T, 3>, pf0: Vec<T, 3>, periodic: bool) T {
     let pf1 = pf0 - T::one();
     let ix = Vec::<T, 4>::new(pi0.e[0], pi1.e[0], pi0.e[0], pi1.e[0]);
@@ -261,7 +245,6 @@ fn perlin3<T: Float>(pi0: Vec<T, 3>, pi1: Vec<T, 3>, pf0: Vec<T, 3>, periodic: b
     return T::from_f64(2.2) * n_xyz;
 }
 
-// The gradients of one (z, w) layer of the 4D Perlin noise.
 fn grad4_layer<T: Float>(ixy: Vec<T, 4>) (Vec<T, 4>, Vec<T, 4>, Vec<T, 4>, Vec<T, 4>) {
     let mut gx = ixy / T::from_i64(7);
     let mut gy = floor(gx) / T::from_i64(7);
@@ -276,7 +259,6 @@ fn grad4_layer<T: Float>(ixy: Vec<T, 4>) (Vec<T, 4>, Vec<T, 4>, Vec<T, 4>, Vec<T
     return (gx, gy, gz, gw);
 }
 
-// The 4D Perlin noise after the lattice corners `pi0`, `pi1` and the offset `pf0` to `pi0` are known.
 fn perlin4<T: Float>(pi0: Vec<T, 4>, pi1: Vec<T, 4>, pf0: Vec<T, 4>) T {
     let pf1 = pf0 - T::one();
     let ix = Vec::<T, 4>::new(pi0.e[0], pi1.e[0], pi0.e[0], pi1.e[0]);
@@ -511,7 +493,6 @@ fn simplex3<T: Float>(v: Vec<T, 3>) T {
     return T::from_i64(42) * dot(m * m, Vec::<T, 4>::new(dot(p0, x0), dot(p1, x1), dot(p2, x2), dot(p3, x3)));
 }
 
-// The 4D simplex gradient for the permutation value `j` with the scales `ip`.
 fn grad4<T: Float>(j: T, ip: Vec<T, 4>) Vec<T, 4> {
     let mut p_xyz = floor(fract(Vec::<T, 3>::splat(j) * ip.truncate::<3>()) * T::from_i64(7)) * ip.e[2] - T::one();
     let p_w = T::from_f64(1.5) - dot(abs(p_xyz), Vec::<T, 3>::splat(T::one()));

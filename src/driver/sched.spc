@@ -1,8 +1,7 @@
-// The item job runner: a dependency graph of bounded jobs executed on a fixed worker pool over
-// lockless queues. A job runs once every job it depends on has completed; the job that completes
-// the last dependency pushes it into the lockless ready queue. One worker (`jobs == 1`) runs the
-// graph in its stable order on the calling thread, with no runtime, so the serial pipeline and the
-// parallel one execute one code path over one graph.
+// Bounded DAG job scheduler over a fixed worker pool and lockless ready queues.
+// Dispatches independent, level-bucketed DAG, or exclusive-group DAG workloads; `workers <= 1`
+// executes serially in `g.order` on the calling thread with no runtime pool, keeping serial
+// and parallel pipelines on one graph representation.
 import stdlib;
 import std::parallel::atomics as atm;
 import std::parallel::runtime as prt;
@@ -17,23 +16,16 @@ pub(package) const NO_GROUP: u32 = 0xFFFFFFFFu32;
 const SCHED_LINE: usize = mem_cache::DESTRUCTIVE_INTERFERENCE_SIZE;
 const LVL_STRIDE: usize = SCHED_LINE / 8;
 
-// Spread large shared job-graph arrays across NUMA nodes on multi-socket hosts so workers share
-// aggregate memory bandwidth instead of saturating the launching node's memory controller.
+// Interleave large shared job arrays across NUMA nodes so workers share memory bandwidth.
 fn interleave_bytes(p: *mut void, bytes: usize) {
     if bytes >= 16384 * 4 && numa::node_count() > 1 {
         let _ = unsafe numa::set_memory_policy(p, bytes, numa::MemPolicy::Interleave(0));
     }
 }
 
-/// A job graph: `pending[j]` counts the dependencies job `j` still waits for, `succ` (CSR by
-/// job) lists the jobs that wait for it, `order` is the serial execution order (a topological
-/// order: every job after its dependencies), `est` the estimated bytes each job puts in flight
-/// for the memory gate, `cost` its estimated work (any unit; 0 counts as 1), `level` optional
-/// per-job level (workers drain levels bottom-up so jobs waiting on strictly lower-level callees
-/// rarely stall and never deadlock), `group` optional per-job exclusion group (`NO_GROUP` =
-/// ungrouped; lower group id = higher priority; at most one worker runs a group at a time so
-/// workers never stall on per-module locks), and `sort_cost` orders initially-ready jobs by
-/// descending rank/cost (LPT).
+/// Bounded job graph in CSR layout (`succ_off`/`succ`) with serial topological `order`,
+/// optional memory estimates (`est`), work weights (`cost`), bottom-up `level`, and exclusive
+/// `group` IDs (`NO_GROUP` = ungrouped; lower group ID = higher priority).
 pub(package) struct Jobs {
     pub(package) n: usize,
     pub(package) pending: Vector<u32>,
@@ -48,12 +40,10 @@ pub(package) struct Jobs {
 }
 
 extend Jobs {
-    /// `n` jobs with the dependencies in `edges` (`pred << 32 | succ`, each pair once) and the
-    /// serial order `order` (every job after its dependencies).
+    /// Build a job graph from `n` jobs, packed `pred << 32 | succ` edges, and topological `order`.
+    /// Panics: any edge runs backward against `order` (would deadlock the parallel scheduler).
     pub(package) fn from_edges(n: usize, edges: &Vector<u64>, order: Vector<u32>) Jobs {
         let mut j = Jobs::independent(n);
-        // Every edge must run forward in the serial order: a backward one is a cycle, which the
-        // parallel path would wait on forever.
         let mut pos = Vector::<u32>::new();
         pos.resize_default(n);
         for k in 0..order.len() {
@@ -88,7 +78,6 @@ extend Jobs {
         return j;
     }
 
-    /// `n` independent jobs in index order.
     pub(package) fn independent(n: usize) Jobs {
         let mut j = Jobs {
             n: n,
@@ -252,10 +241,6 @@ fn compute_ranks(g: &Jobs) Vector<u32> {
     return rank;
 }
 
-// ============================================================================
-// Mode A: Independent jobs (`g.succ.len() == 0`) — single lockless fetch_add
-// ============================================================================
-
 struct IndepState {
     g: *const Jobs,
     ready: Vector<u32>,
@@ -296,28 +281,22 @@ fn run_indep_worker(w: IndepWorker) {
     }
 }
 
-// ============================================================================
-// Mode B: Level-aware / plain DAG — lockless flat slices per level.
-// Workers pop bottom-up starting from `floor` so lower-level dependencies finish
-// before higher-level jobs wait on them, guaranteeing deadlock freedom.
-// ============================================================================
-
+// Level-bucketed DAG state: `lvl_head` and `lvl_tail` are strided by `LVL_STRIDE` to isolate
+// levels on distinct cache lines; workers drain bottom-up from `floor` to prevent deadlocks.
 @ordered
 struct DagState {
-    // Line 0+: read-only job graph & dispatch tables (never mutated by workers).
     g: *const Jobs,
     pend: Vector<atm::Atomic<u32>>,
     buf: Vector<atm::Atomic<u32>>,
     lvl_off: Vector<usize>,
-    lvl_head: Vector<atm::Atomic<usize>>, // strided by `LVL_STRIDE` usizes so each level sits on its own cache line
-    lvl_tail: Vector<atm::Atomic<usize>>, // strided by `LVL_STRIDE` usizes so each level sits on its own cache line
+    lvl_head: Vector<atm::Atomic<usize>>,
+    lvl_tail: Vector<atm::Atomic<usize>>,
     nlevels: usize,
     has_levels: bool,
     run: fn(*mut void, u32, usize) void,
     ctx: *mut void,
     ctl: *const tctl::Ctl,
     seed: u32,
-    // Separate cache lines for hot cross-worker atomics (`floor`, `done`, `waiters` + wake lock).
     floor: mem_cache::CachePadded<atm::Atomic<usize>>,
     done: mem_cache::CachePadded<atm::Atomic<usize>>,
     waiters: mem_cache::CachePadded<atm::Atomic<u32>>,
@@ -461,16 +440,10 @@ fn run_dag_worker(w: DagWorker) {
     }
 }
 
-// ============================================================================
-// Mode C: Grouped DAG (`g.group.len() == g.n`) — lockless per-group queues
-// backed by a compact `u64` ready bitset and atomic `grp_busy` ownership flags.
-// Workers never stall on per-module locks and drain consecutive ready jobs of
-// the same module in hot cache.
-// ============================================================================
-
+// Exclusive-group DAG state: groups `0..ngroups` hold at most one worker via `grp_busy`
+// (avoiding per-module lock stalls); bucket `ngroups` holds ungrouped jobs.
 @ordered
 struct GrpState {
-    // Line 0+: read-only dispatch & group tables.
     g: *const Jobs,
     pend: Vector<atm::Atomic<u32>>,
     buf: Vector<atm::Atomic<u32>>,
@@ -479,13 +452,12 @@ struct GrpState {
     grp_tail: Vector<atm::Atomic<usize>>,
     grp_busy: Vector<atm::Atomic<u32>>,
     grp_ready: Vector<atm::Atomic<u64>>,
-    ngroups: usize, // `0..ngroups` are exclusive groups; bucket `ngroups` is ungrouped
+    ngroups: usize,
     nwords: usize,
     run: fn(*mut void, u32, usize) void,
     ctx: *mut void,
     ctl: *const tctl::Ctl,
     seed: u32,
-    // Separate cache lines for hot completion counter vs sleeper wake state.
     done: mem_cache::CachePadded<atm::Atomic<usize>>,
     waiters: mem_cache::CachePadded<atm::Atomic<u32>>,
     wake_mu: psync::Mutex<u32>,
@@ -519,7 +491,6 @@ fn grp_push(st: &GrpState, g: &Jobs, s: u32, own_gr: usize) bool {
 }
 
 fn grp_has_claimable(st: &GrpState) bool {
-    // Check ungrouped bucket first.
     let ug = st.ngroups;
     let uh = st.grp_head.at(ug).load(atm::MemoryOrder::SeqCst);
     if uh < st.grp_off[ug + 1] && uh < st.grp_tail.at(ug).load(atm::MemoryOrder::SeqCst) {
@@ -604,7 +575,6 @@ fn run_grp_worker(w: GrpWorker) {
     let g = unsafe &*st.g;
     let n = g.n;
     loop {
-        // 1. Prioritize ungrouped jobs (e.g., prelude gate or cross-module SCCs).
         let mut saw_inflight = false;
         let uj = grp_pop_ungrouped(st, &mut saw_inflight);
         if uj != EMPTY_JOB {
@@ -613,7 +583,6 @@ fn run_grp_worker(w: GrpWorker) {
             }
             continue;
         }
-        // 2. Claim the highest-priority (lowest index) ready, unowned group.
         let mut claimed = st.ngroups;
         for wi in 0..st.nwords {
             let mut bits = st.grp_ready.at(wi).load(atm::MemoryOrder::Acquire);
@@ -638,7 +607,6 @@ fn run_grp_worker(w: GrpWorker) {
             }
         }
         if claimed < st.ngroups {
-            // We exclusively own `claimed`: drain its ready jobs in hot cache.
             let gr = claimed;
             let hp = st.grp_head.at(gr);
             let tp = st.grp_tail.at(gr);
@@ -660,8 +628,8 @@ fn run_grp_worker(w: GrpWorker) {
                     return;
                 }
             }
-            // Clear ready bit, release ownership, and Dekker re-check against concurrent pushes.
             let bit = 1u64 << (gr & 63) as u64;
+            // Clear ready bit, release group ownership, and Dekker re-check against concurrent pushes.
             let _ = st.grp_ready.at(gr >> 6).fetch_and(~bit, atm::MemoryOrder::SeqCst);
             st.grp_busy.at(gr).store(0, atm::MemoryOrder::SeqCst);
             if h < tp.load(atm::MemoryOrder::SeqCst) {
@@ -700,8 +668,7 @@ fn plain_trampoline(ctx: *mut void, j: u32, _wid: usize) {
     f(w.ctx, j);
 }
 
-/// Run every job of `g` through `run(ctx, job)`: in `order` on the calling thread when `workers`
-/// is 1, else on a fixed pool of `workers` workers over lockless queues.
+/// Run every job in `g` via `run(ctx, job)` (serially in `g.order` when `workers <= 1`).
 pub(package) fn run_jobs(
     g: &mut Jobs,
     workers: u32,
@@ -713,8 +680,8 @@ pub(package) fn run_jobs(
     run_jobs_workers(g, workers, plain_trampoline, &mut w, ctl);
 }
 
-/// Run every job of `g` through `run(ctx, job, worker_id)`, where `worker_id` is in `0..nworkers`
-/// (`0` when serial), giving each worker a stable slot index with no pool lock.
+/// Run every job in `g` via `run(ctx, job, worker_id)` where `worker_id` is in `0..nworkers`
+/// (`0` when serial), giving each worker a stable lock-free slot index.
 pub(package) fn run_jobs_workers(
     g: &mut Jobs,
     workers: u32,
@@ -729,7 +696,8 @@ pub(package) fn run_jobs_workers(
         return;
     }
     prt::set_worker_count(workers as usize);
-    prt::set_stack_size(8usize << 20); // the checker's expression recursion outgrows the default task stack
+    // Checker expression recursion exceeds the default task stack size.
+    prt::set_stack_size(8usize << 20);
     let nworkers = (workers as usize).min(g.n);
     let mut seed: u32 = 0;
     if let Some(dv) = stdlib::get_env("SC_TASK_DELAY") {
@@ -739,7 +707,6 @@ pub(package) fn run_jobs_workers(
         }
     }
 
-    // Mode A: independent jobs (`g.succ.len() == 0`).
     if g.succ.len() == 0 {
         let mut ready = Vector::<u32>::with_capacity(g.n);
         if g.sort_cost {
@@ -787,7 +754,6 @@ pub(package) fn run_jobs_workers(
 
     let rank = compute_ranks(g);
 
-    // Mode C: grouped DAG (`g.group.len() == g.n`, exclusive per-group scheduling).
     if g.group.len() == g.n {
         let mut ngroups: usize = 0;
         for j in 0..g.n {
@@ -897,7 +863,6 @@ pub(package) fn run_jobs_workers(
         return;
     }
 
-    // Mode B: plain or level-aware DAG.
     let has_levels = g.level.len() == g.n;
     let mut nlevels: usize = 1;
     if has_levels {

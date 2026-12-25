@@ -1,69 +1,43 @@
-// Interior mutability for one thread (Rust's `core::cell`): `Cell<T>` replaces a whole value, `RefCell<T>`
-// lends checked borrows, `OnceCell<T>` is written once. Each changes its value through a shared `&`, on
-// `UnsafeCell` (std/core.spc).
-//
-// Soundness under the borrow rules:
-// - `Cell` never hands out a reference into its value through `&self`: `get` copies it out, `set`,
-//   `replace`, `swap` and `take` move whole values in and out. No borrow of the interior can be live
-//   while it changes. `get_mut` and `from_mut` need a `&mut`, which already excludes every other access.
-// - `RefCell` counts its borrows at run time: `borrow` returns a `Ref` guard and `borrow_mut` a `RefMut`
-//   guard, and every reference into the value is tied to a guard by its signature, so it cannot outlive
-//   the guard. Dropping a guard releases its borrow, on every exit path. A `borrow_mut` while any guard
-//   lives, or a `borrow` while a `RefMut` lives, panics; `try_borrow` and `try_borrow_mut` return `None`
-//   instead. A forgotten guard keeps the cell borrowed: later conflicting borrows panic, nothing is unsound.
-//   A guard that no `let` binds (`r.borrow().len()`) is a temporary and lives to the end of its block, as
-//   every temporary does; put the use in an inner block to end the borrow earlier.
-// - `OnceCell` hands out `&T` only once it holds a value, and through `&self` it never changes a value it
-//   holds: `set` fails and `get_or_init` returns the stored value. `take` needs `&mut self`.
-//
-// Thread safety: none of the three is `Sync`, because an `UnsafeCell` field makes a type structurally
-// non-`Sync`; each is `Send` when `T` is. A `Ref` or `RefMut` holds a `&RefCell`, so it is neither `Send`
-// nor `Sync`. Use `std::parallel::sync` to share across threads.
-//
-// Cost: every operation is O(1) apart from what `T`'s own `free`, `clone` or the given closure costs, and
-// none allocates. A `Cell<T>` and a `OnceCell<T>` have no other storage than the value (`OnceCell` adds
-// the `Option` tag); a `RefCell<T>` adds one `isize` borrow count, and a guard is one pointer.
-// Import with `import std::mem::cell;`.
+// Single-threaded interior mutability containers built on `UnsafeCell`: `Cell<T>` moves whole
+// values in and out, `RefCell<T>` enforces dynamic shared/exclusive borrow checking via RAII guards,
+// and `OnceCell<T>` initializes at most once through a shared reference.
+// None of these types is `Sync`; each is `Send` when `T` is `Send`. Every operation is O(1) and
+// allocates nothing.
 
-/// A mutable value behind a shared reference, moved in and out whole. `get` needs `T: Copy`.
+/// Single-threaded mutable memory location whose value is moved or copied whole through `&self`.
 pub struct Cell<T> {
     value: UnsafeCell<T>,
 }
 
-/// A mutable value with borrows checked at run time: any number of `Ref` guards, or one `RefMut` guard.
+/// Single-threaded mutable container with runtime-checked shared ([`Ref`]) and exclusive ([`RefMut`]) borrows.
 pub struct RefCell<T> {
-    // 0: free; n > 0: n `Ref` guards live; -1: one `RefMut` guard lives.
+    // 0: unborrowed; n > 0: n shared `Ref` guards; -1: one exclusive `RefMut` guard.
     state: Cell<isize>,
     value: UnsafeCell<T>,
 }
 
-/// A shared borrow of a `RefCell`'s value. Reads through `Deref`; dropping it releases the borrow.
+/// RAII guard for a shared borrow of a [`RefCell`]. Releases the borrow on drop.
 pub struct Ref<'a, T> {
     cell: &'a RefCell<T>,
 }
 
-/// The exclusive borrow of a `RefCell`'s value. Reads and writes through `Deref` and `DerefMut`; dropping
-/// it releases the borrow.
+/// RAII guard for an exclusive mutable borrow of a [`RefCell`]. Releases the borrow on drop.
 pub struct RefMut<'a, T> {
     cell: &'a RefCell<T>,
 }
 
-/// A cell written at most once through a shared reference; then it hands out shared borrows of its value.
+/// Single-threaded cell that can be written at most once through `&self` and read thereafter.
 pub struct OnceCell<T> {
     value: UnsafeCell<Option<T>>,
 }
 
-// Pure borrow-counter transitions for `RefCell`: 0 is unborrowed, n > 0 is n shared readers, -1 is
-// an exclusive writer. Every step preserves `s >= -1`, enforces reader/writer exclusivity, and
-// prevents counter wrap at `isize::MAX` or underflow below 0.
 @always_inline
 const fn borrow_step(s: isize) (bool, isize)
     ensures |r| r.0 == (s >= 0 && s < isize::MAX)
     ensures |r| r.0 ==> r.1 as int == s as int + 1 && r.1 > 0
     ensures |r| !r.0 ==> r.1 == s
 {
-    // `wrapping_add`: at `isize::MAX` shared borrows the count wraps negative and the borrow fails,
-    // instead of overflowing into the exclusive state.
+    // Wrapping add turns `isize::MAX + 1` negative so overflow rejects the borrow cleanly.
     let n = s.wrapping_add(1);
     if n <= 0 {
         return (false, s);
@@ -101,9 +75,6 @@ const fn release_exclusive_step() isize
     return 0;
 }
 
-// Exclusivity and non-wrap laws of the borrow counter: a writer excludes readers and other writers,
-// active readers exclude writers, shared counts never wrap past `isize::MAX`, and releases restore
-// valid states.
 lemma refcell_counter_laws(s: isize)
     requires s >= -1
     ensures borrow_mut_step(s).0 ==> !borrow_step(borrow_mut_step(s).1).0 && !borrow_mut_step(borrow_mut_step(s).1).0
@@ -113,27 +84,26 @@ lemma refcell_counter_laws(s: isize)
 {}
 
 extend<T> Cell<T> {
-    /// The value currently stored in the cell, for specifications.
+    /// Specification value currently stored in the cell.
     pub spec fn val(self: &Cell<T>) T {
         return unsafe *self.value.get();
     }
 
-    /// A cell holding `value`.
+    /// Create a cell holding `value`.
     pub const fn new(value: T) Cell<T>
         panics if false
     {
         return Cell::<T> { value: UnsafeCell::<T>::new(value) };
     }
 
-    /// Store `value` and free the previous value. The previous value is freed after the store, so its
-    /// `free` sees the cell holding `value`.
+    /// Replace the stored value with `value` and drop the previous value after the store completes.
     pub const fn set(self: &Cell<T>, value: T)
         panics if false
     {
         let _old = self.replace(value);
     }
 
-    /// Store `value` and return the previous value.
+    /// Replace the stored value with `value` and return the previous value.
     pub const fn replace(self: &Cell<T>, value: T) T
         panics if false
     {
@@ -143,7 +113,7 @@ extend<T> Cell<T> {
         return old;
     }
 
-    /// Exchange the values of two cells. No effect when both are the same cell.
+    /// Swap the stored values of `self` and `other` (no-op if both point to the same cell).
     pub const fn swap(self: &Cell<T>, other: &Cell<T>)
         panics if false
     {
@@ -159,25 +129,23 @@ extend<T> Cell<T> {
         }
     }
 
-    /// The value, consuming the cell.
+    /// Consume the cell and return its inner value.
     pub const fn into_inner(self: Cell<T>) T
         ensures |r| r == old(self.val())
     {
-        // A bitwise move out; the emptied cell is abandoned so its drop never runs.
         let v = unsafe *self.value.get();
         forget(self);
         return v;
     }
 
-    /// A mutable borrow of the value. The `&mut self` excludes every other access, so nothing is checked.
+    /// Return a mutable reference to the inner value without runtime checks.
     pub const fn get_mut(self: &mut Cell<T>) &mut T
         panics if false
     {
         return &mut unsafe *self.value.get();
     }
 
-    /// The `T` behind `r` seen as a `Cell<T>`, for as long as `r`'s borrow. Sound: a `Cell<T>` has the
-    /// layout of `T`, and the `&mut` borrow excludes every other access while the `&Cell<T>` lives.
+    /// View a mutable reference `&mut T` as `&Cell<T>` for the same lifetime.
     pub const fn from_mut<'a>(r: &'a mut T) &'a Cell<T>
         panics if false
     {
@@ -187,7 +155,7 @@ extend<T> Cell<T> {
 }
 
 extend<T: Copy> Cell<T> {
-    /// A copy of the value.
+    /// Return a copy of the stored value.
     pub const fn get(self: &Cell<T>) T
         ensures |r| r == self.val()
     {
@@ -196,7 +164,7 @@ extend<T: Copy> Cell<T> {
 }
 
 extend<T: Default> Cell<T> {
-    /// The value, leaving `T::default()` in its place.
+    /// Return the stored value, replacing it with `T::default()`.
     pub fn take(self: &Cell<T>) T
         panics if false
     {
@@ -205,19 +173,21 @@ extend<T: Default> Cell<T> {
 }
 
 extend<T> RefCell<T> {
-    /// The borrow-counter state: 0 when free, n > 0 for n shared borrows, -1 for an exclusive borrow.
+    /// Specification borrow state: `0` when free, positive for active shared borrows, `-1` for exclusive.
     pub spec fn borrow_state(self: &RefCell<T>) isize {
         return self.state.val();
     }
 
-    /// A cell holding `value`, not borrowed.
+    /// Create an unborrowed `RefCell` holding `value`.
     pub const fn new(value: T) RefCell<T>
         panics if false
     {
         return RefCell::<T> { state: Cell::<isize>::new(0), value: UnsafeCell::<T>::new(value) };
     }
 
-    /// A shared borrow of the value. Panics: the value is mutably borrowed.
+    /// Immutably borrow the inner value until the returned [`Ref`] guard drops.
+    ///
+    /// Panics: the value is currently mutably borrowed or shared borrows reach `isize::MAX`.
     pub const fn borrow(self: &RefCell<T>) Ref<T>
         panics if self.borrow_state() < 0 || self.borrow_state() == isize::MAX
     {
@@ -227,7 +197,7 @@ extend<T> RefCell<T> {
         };
     }
 
-    /// A shared borrow of the value, or `None` when it is mutably borrowed.
+    /// Immutably borrow the inner value, returning `None` if a mutable borrow is active or the count overflows.
     pub const fn try_borrow(self: &RefCell<T>) Option<Ref<T>>
         ensures |r| r.is_some() == (old(self.borrow_state()) >= 0 && old(self.borrow_state()) < isize::MAX)
     {
@@ -239,7 +209,9 @@ extend<T> RefCell<T> {
         return Some(Ref::<T>::hold(self));
     }
 
-    /// The exclusive borrow of the value. Panics: the value is borrowed.
+    /// Mutably borrow the inner value until the returned [`RefMut`] guard drops.
+    ///
+    /// Panics: any shared or mutable borrow is currently active.
     pub const fn borrow_mut(self: &RefCell<T>) RefMut<T>
         panics if self.borrow_state() != 0
     {
@@ -249,7 +221,7 @@ extend<T> RefCell<T> {
         };
     }
 
-    /// The exclusive borrow of the value, or `None` when it is borrowed.
+    /// Mutably borrow the inner value, returning `None` if any borrow is currently active.
     pub const fn try_borrow_mut(self: &RefCell<T>) Option<RefMut<T>>
         ensures |r| r.is_some() == (old(self.borrow_state()) == 0)
     {
@@ -261,7 +233,9 @@ extend<T> RefCell<T> {
         return Some(RefMut::<T>::hold(self));
     }
 
-    /// Store `value` and return the previous value. Panics: the value is borrowed.
+    /// Replace the inner value with `value` and return the old value.
+    ///
+    /// Panics: the cell is currently borrowed.
     pub const fn replace(self: &RefCell<T>, value: T) T
         panics if self.borrow_state() != 0
     {
@@ -269,8 +243,9 @@ extend<T> RefCell<T> {
         return replace(g.deref_mut(), value);
     }
 
-    /// Store `f(&mut value)` and return the previous value. The cell stays mutably borrowed while `f`
-    /// runs, so `f` cannot borrow it. Panics: the value is borrowed.
+    /// Replace the inner value with the result of `f(&mut value)` and return the old value.
+    ///
+    /// Panics: the cell is already borrowed or `f` attempts to borrow it reentrantly.
     pub fn replace_with<F: fn move(&mut T) T>(self: &RefCell<T>, f: F) T
         panics if true
     {
@@ -279,11 +254,13 @@ extend<T> RefCell<T> {
         return replace(g.deref_mut(), next);
     }
 
-    /// Exchange the values of two cells. Panics: either value is borrowed, or both are the same cell.
+    /// Swap the inner values of `self` and `other`.
+    ///
+    /// Panics: either cell is currently borrowed, or `self` and `other` are the same cell.
     pub const fn swap(self: &RefCell<T>, other: &RefCell<T>)
         panics if true
     {
-        // The two guards prove that nothing else reaches either value, and that the cells differ.
+        // Acquiring both exclusive guards guarantees disjointness and absence of active borrows.
         let _a = self.borrow_mut();
         let _b = other.borrow_mut();
         let a = self.value.get();
@@ -295,24 +272,22 @@ extend<T> RefCell<T> {
         }
     }
 
-    /// The value, consuming the cell.
+    /// Consume the cell and return its inner value.
     pub const fn into_inner(self: RefCell<T>) T
         panics if false
     {
-        // A bitwise move out; the emptied cell is abandoned so its drop never runs.
         let v = unsafe *self.value.get();
         forget(self);
         return v;
     }
 
-    /// A mutable borrow of the value. The `&mut self` excludes every guard, so nothing is checked.
+    /// Return a mutable reference to the inner value without runtime checks.
     pub const fn get_mut(self: &mut RefCell<T>) &mut T
         panics if false
     {
         return &mut unsafe *self.value.get();
     }
 
-    // The guards' access to the cell: the value, and the release of their borrow.
     const fn value_ptr(self: &RefCell<T>) *mut T
         panics if false
     {
@@ -333,7 +308,9 @@ extend<T> RefCell<T> {
 }
 
 extend<T: Default> RefCell<T> {
-    /// The value, leaving `T::default()` in its place. Panics: the value is borrowed.
+    /// Return the stored value, leaving `T::default()` in its place.
+    ///
+    /// Panics: the cell is currently borrowed.
     pub fn take(self: &RefCell<T>) T
         panics if true
     {
@@ -342,19 +319,19 @@ extend<T: Default> RefCell<T> {
 }
 
 extend<T> OnceCell<T> {
-    /// The optional value stored in the cell, for specifications.
+    /// Specification optional value currently stored in the cell.
     pub spec fn val(self: &OnceCell<T>) Option<T> {
         return unsafe *self.value.get();
     }
 
-    /// An empty cell.
+    /// Create an empty `OnceCell`.
     pub const fn new() OnceCell<T>
         panics if false
     {
         return OnceCell::<T> { value: UnsafeCell::<Option<T>>::new(Option::<T>::None) };
     }
 
-    /// A shared borrow of the value, or `None` while the cell is empty.
+    /// Return a shared reference to the initialized value, or `None` if empty.
     pub const fn get(self: &OnceCell<T>) Option<&T>
         ensures |r| r.is_some() == self.val().is_some()
     {
@@ -364,7 +341,7 @@ extend<T> OnceCell<T> {
         };
     }
 
-    /// A mutable borrow of the value, or `None` while the cell is empty.
+    /// Return a mutable reference to the initialized value, or `None` if empty.
     pub const fn get_mut(self: &mut OnceCell<T>) Option<&mut T>
         panics if false
     {
@@ -374,7 +351,7 @@ extend<T> OnceCell<T> {
         };
     }
 
-    /// Store `value` when the cell is empty; else hand `value` back as `Err`.
+    /// Initialize the cell with `value` if empty, or return `Err(value)` if already set.
     pub const fn set(self: &OnceCell<T>, value: T) Result<Unit, T>
         ensures |r| r.is_ok() == !old(self.val().is_some())
     {
@@ -385,13 +362,13 @@ extend<T> OnceCell<T> {
         return Ok(Unit {});
     }
 
-    /// The value, storing `f()` first when the cell is empty. Panics: `f` itself initializes the cell.
+    /// Return a reference to the value, initializing it with `f()` first if empty.
+    ///
+    /// Panics: `f` reentrantly initializes the same cell.
     pub fn get_or_init<F: fn move() T>(self: &OnceCell<T>, f: F) &T
         panics if true
     {
         if self.get().is_none() {
-            // No borrow of the interior is live while `f` runs, so a reentrant `get` or `set` sees an
-            // empty cell; a reentrant initialization is caught after `f` returns.
             let v = f();
             if self.get().is_some() {
                 panic("OnceCell: reentrant initialization");
@@ -401,25 +378,23 @@ extend<T> OnceCell<T> {
         return self.get().unwrap();
     }
 
-    /// The value, leaving the cell empty.
+    /// Take the value out of the cell, leaving it empty.
     pub const fn take(self: &mut OnceCell<T>) Option<T>
         panics if false
     {
         return (unsafe *self.value.get()).take();
     }
 
-    /// The value, consuming the cell.
+    /// Consume the cell and return its inner `Option<T>`.
     pub const fn into_inner(self: OnceCell<T>) Option<T>
         ensures |r| r == old(self.val())
     {
-        // A bitwise move out; the emptied cell is abandoned so its drop never runs.
         let v = unsafe *self.value.get();
         forget(self);
         return v;
     }
 }
 
-// Only `RefCell` constructs a guard, after it has counted the borrow.
 extend<T> Ref<T> {
     const fn hold(cell: &RefCell<T>) Ref<T>
         panics if false
@@ -488,7 +463,6 @@ extend<T: Default> Cell<T> as Default {
     }
 }
 
-// `==`: the values the cells hold now.
 extend<T: Copy + Eq> Cell<T> as Eq {
     spec fn equiv(self: &Cell<T>, other: &Cell<T>) bool {
         return T::equiv(&unsafe *self.value.get(), &unsafe *other.value.get());
@@ -517,7 +491,6 @@ extend<T: Copy + Format> Cell<T> as Format {
     }
 }
 
-// The conformances below borrow the value: each panics when the cell is mutably borrowed.
 extend<T: Clone> RefCell<T> as Clone {
     pub fn clone(self: &RefCell<T>) RefCell<T> {
         let r = self.borrow();
@@ -536,7 +509,6 @@ extend<T: Eq> RefCell<T> as Eq {
         return T::equiv(&unsafe *self.value.get(), &unsafe *other.value.get());
     }
 
-    // The values compared in place while the guards hold the shared borrows.
     pub fn eq(self: &RefCell<T>, other: &RefCell<T>) bool {
         let _a = self.borrow();
         let _b = other.borrow();
@@ -579,7 +551,6 @@ extend<T> OnceCell<T> as Default {
     }
 }
 
-// `==`: both empty, or both set to equal values.
 extend<T: Eq> OnceCell<T> as Eq {
     spec fn equiv(self: &OnceCell<T>, other: &OnceCell<T>) bool {
         return Option::<T>::equiv(&unsafe *self.value.get(), &unsafe *other.value.get());
@@ -603,7 +574,6 @@ extend<T: Eq> OnceCell<T> as Eq {
 }
 
 extend<T: Format> OnceCell<T> as Format {
-    /// `OnceCell(value)`, or `OnceCell(<empty>)`.
     pub fn fmt(self: &OnceCell<T>) String {
         let mut s = String::from_str("OnceCell(");
         if let Some(v) = self.get() {

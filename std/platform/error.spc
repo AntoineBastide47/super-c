@@ -1,6 +1,6 @@
-// The error side of std::platform: the native error number of a failed call (errno on POSIX and WASI, the
-// Win32 code from GetLastError on Windows, Winsock codes included) classified into an `IoErrorKind`.
-// Unstable, internal to std and the compiler.
+// Platform OS error translation mapping thread-local `errno` (POSIX/WASI) or `GetLastError`
+// (Windows, including Winsock codes) into structured `IoError` and `IoErrorKind` values.
+
 import errno;
 
 @platform(!windows)
@@ -52,34 +52,34 @@ extern "C" "windows.h" {
     fn GetLastError() u32;
 }
 
-/// The error of the failed `op` from this thread's last native error number.
+/// Captures the calling thread's current `errno` as an [`IoError`] for `op`.
 @platform(!windows)
 pub fn last_error(op: IoOp) IoError {
     return code_error(errno::errno(), op);
 }
-/// The error of the failed `op` from this thread's last native error number.
+/// Captures the calling thread's `GetLastError()` code as an [`IoError`] for `op`.
 @platform(windows)
 pub fn last_error(op: IoOp) IoError {
     return code_error((unsafe GetLastError()) as i32, op);
 }
 
-/// The error of the failed `op` from native error number `code`.
+/// Constructs an [`IoError`] for `op` from explicit native OS error code `code`.
 pub const fn code_error(code: i32, op: IoOp) IoError {
     return IoError { kind: kind_of(code), code: code, op: op };
 }
 
-/// `op` has no implementation on this target.
+/// Constructs an `IoErrorKind::Unsupported` error for `op`.
 pub const fn unsupported(op: IoOp) IoError {
     return IoError::new(IoErrorKind::Unsupported, op);
 }
 
-/// Whether the last native error number is EINTR: the call was interrupted and the layer runs it again.
+/// Returns `true` if the calling thread's current `errno` equals `EINTR`.
 @platform(!windows)
 pub fn interrupted() bool {
     return errno::errno() == EINTR;
 }
 
-/// The category of errno value `e`.
+/// Maps POSIX/WASI `errno` value `e` to its [`IoErrorKind`] category.
 @platform(!windows)
 pub const fn kind_of(e: i32) IoErrorKind {
     if e == ENOENT || e == ENOTDIR || e == ESRCH {
@@ -133,28 +133,26 @@ pub const fn kind_of(e: i32) IoErrorKind {
     return Other;
 }
 
-// The Win32 codes of winerror.h, WSAE* included: one number space, so no code of one family is read in
-// the meaning of another.
-/// The category of Win32 error code `e`.
+/// Maps Win32 or Winsock error code `e` to its [`IoErrorKind`] category.
 @platform(windows)
 pub fn kind_of(e: i32) IoErrorKind {
     return switch e {
-        2 | 3 | 15 | 53 | 67 | 126 | 127 | 161 | 267 => NotFound, // FILE_NOT_FOUND, PATH_NOT_FOUND, INVALID_DRIVE, BAD_NETPATH, BAD_NET_NAME, MOD_NOT_FOUND, PROC_NOT_FOUND, BAD_PATHNAME, DIRECTORY (a file where a directory is named: POSIX ENOTDIR)
-        5 | 19 | 32 | 33 | 1314 | 10013 => PermissionDenied, // ACCESS_DENIED, WRITE_PROTECT, SHARING_VIOLATION, LOCK_VIOLATION, PRIVILEGE_NOT_HELD, WSAEACCES
-        80 | 183 => AlreadyExists, // FILE_EXISTS, ALREADY_EXISTS
-        6 | 17 | 87 | 123 | 206 | 4390 | 10022 => InvalidInput, // INVALID_HANDLE, NOT_SAME_DEVICE, INVALID_PARAMETER, INVALID_NAME, FILENAME_EXCED_RANGE, NOT_A_REPARSE_POINT, WSAEINVAL
-        8 | 14 => OutOfMemory, // NOT_ENOUGH_MEMORY, OUTOFMEMORY
-        4 | 112 | 1450 | 10024 | 10055 => LimitExceeded, // TOO_MANY_OPEN_FILES, DISK_FULL, NO_SYSTEM_RESOURCES, WSAEMFILE, WSAENOBUFS
-        50 | 120 | 10043 | 10045 | 10047 => Unsupported, // NOT_SUPPORTED, CALL_NOT_IMPLEMENTED, WSAEPROTONOSUPPORT, WSAEOPNOTSUPP, WSAEAFNOSUPPORT
-        258 | 1460 | 10060 => TimedOut, // WAIT_TIMEOUT, TIMEOUT, WSAETIMEDOUT
-        995 | 1223 => Cancelled, // OPERATION_ABORTED, CANCELLED
-        10004 => Interrupted, // WSAEINTR
-        232 | 10035 | 10036 => WouldBlock, // NO_DATA (a pipe in no-wait mode), WSAEWOULDBLOCK, WSAEINPROGRESS
-        10061 => Refused, // WSAECONNREFUSED
-        10053 | 10054 => Reset, // WSAECONNABORTED, WSAECONNRESET
-        10048 | 10049 => AddressInUse, // WSAEADDRINUSE, WSAEADDRNOTAVAIL
-        10051 | 10065 | 11001 => Unreachable, // WSAENETUNREACH, WSAEHOSTUNREACH, WSAHOST_NOT_FOUND
-        109 | 10057 | 10058 => Closed, // BROKEN_PIPE, WSAENOTCONN, WSAESHUTDOWN
+        2 | 3 | 15 | 53 | 67 | 126 | 127 | 161 | 267 => NotFound,
+        5 | 19 | 32 | 33 | 1314 | 10013 => PermissionDenied,
+        80 | 183 => AlreadyExists,
+        6 | 17 | 87 | 123 | 206 | 4390 | 10022 => InvalidInput,
+        8 | 14 => OutOfMemory,
+        4 | 112 | 1450 | 10024 | 10055 => LimitExceeded,
+        50 | 120 | 10043 | 10045 | 10047 => Unsupported,
+        258 | 1460 | 10060 => TimedOut,
+        995 | 1223 => Cancelled,
+        10004 => Interrupted,
+        232 | 10035 | 10036 => WouldBlock,
+        10061 => Refused,
+        10053 | 10054 => Reset,
+        10048 | 10049 => AddressInUse,
+        10051 | 10065 | 11001 => Unreachable,
+        109 | 10057 | 10058 => Closed,
         _ => Other,
     };
 }

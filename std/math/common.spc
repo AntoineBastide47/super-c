@@ -1,12 +1,13 @@
-// Common functions on scalars, vectors and matrices: rounding, min and max, clamp, mix, step,
-// classification, float bits and component reductions. `min`, `max` and `clamp` compare with `<`: a NaN
-// first argument propagates, a NaN second argument loses. `abs` is `x >= 0 ? x : -x`, so `abs(-0.0)` is
-// -0.0.
+// Common math operations on scalars, vectors, and matrices: rounding, min/max, clamp, mix, step,
+// float classification, bit reinterpretation, texture wrap, and component reductions.
+// `min`, `max`, and `clamp` compare with `<`: a NaN first argument propagates while a NaN second argument loses.
+// `abs` evaluates `x >= 0 ? x : -x`, preserving `-0.0` and NaN.
+
 import std::math::scalar as *;
 import std::math::vec as *;
 import std::math::mat as *;
 
-/// Component-wise minimum specification: `(y < x) ? y : x`.
+/// Specification of component-wise minimum: `(y < x) ? y : x`.
 pub spec fn spec_min<T: Scalar>(x: T, y: T) T {
     return if y.less(x) {
         y
@@ -15,7 +16,7 @@ pub spec fn spec_min<T: Scalar>(x: T, y: T) T {
     };
 }
 
-/// Component-wise maximum specification: `(x < y) ? y : x`.
+/// Specification of component-wise maximum: `(x < y) ? y : x`.
 pub spec fn spec_max<T: Scalar>(x: T, y: T) T {
     return if x.less(y) {
         y
@@ -24,7 +25,7 @@ pub spec fn spec_max<T: Scalar>(x: T, y: T) T {
     };
 }
 
-/// Component-wise step specification: `0` when `x < edge`, else `1`.
+/// Specification of component-wise step: `0` when `x < edge`, else `1`.
 pub spec fn spec_step<T: Scalar>(edge: T, x: T) T {
     return if x.less(edge) {
         T::zero()
@@ -72,13 +73,15 @@ fn mod_of<T: Float>(x: T, y: T) T {
     return x - y * (x / y).floor();
 }
 
-/// A value `abs` takes: a number, a vector or a matrix.
+/// Types accepted by [`abs`]: scalars, vectors, and matrices.
 pub interface Abs: Copy {
+    /// Returns the component-wise absolute value of `self`.
     fn abs(self: Self) Self;
 }
 
-/// The absolute value, component by component: `x >= 0 ? x : -x`, so -0.0 stays -0.0 and a NaN stays a
-/// NaN; an unsigned value is returned unchanged.
+/// Returns the component-wise absolute value `x >= 0 ? x : -x`.
+///
+/// `-0.0` stays `-0.0`, NaN stays NaN, and unsigned values are returned unchanged.
 pub fn abs<G: Abs>(x: G) G {
     return x.abs();
 }
@@ -109,8 +112,9 @@ extend<T: Scalar, const C: usize, const R: usize> Mat<T, C, R> as Abs {
     }
 }
 
-/// 1, 0 or -1 for each component: `(0 < x) - (x < 0)` with each comparison as 1 or 0, so +0.0 for a zero
-/// or a NaN. An unsigned `T` is a compile error.
+/// Returns `1`, `0`, or `-1` per component via `(0 < x) - (x < 0)`.
+///
+/// Zero and NaN produce `+0.0`. Unsigned `T` is a compile-time error.
 pub fn sign<T: Scalar, G: Gen<T>>(x: G) G {
     static_assert(T::is_signed(), "'sign' only accepts signed inputs");
     let mut r = x;
@@ -131,7 +135,7 @@ pub fn sign<T: Scalar, G: Gen<T>>(x: G) G {
     return r;
 }
 
-/// Each component rounded toward negative infinity.
+/// Rounds each component toward negative infinity.
 pub fn floor<T: Float, G: Gen<T>>(x: G) G {
     let mut r = x;
     for i in 0..G::len() {
@@ -140,7 +144,7 @@ pub fn floor<T: Float, G: Gen<T>>(x: G) G {
     return r;
 }
 
-/// Each component rounded toward positive infinity.
+/// Rounds each component toward positive infinity.
 pub fn ceil<T: Float, G: Gen<T>>(x: G) G {
     let mut r = x;
     for i in 0..G::len() {
@@ -149,7 +153,7 @@ pub fn ceil<T: Float, G: Gen<T>>(x: G) G {
     return r;
 }
 
-/// Each component rounded toward zero.
+/// Rounds each component toward zero.
 pub const fn trunc<T: Float, G: Gen<T>>(x: G) G
     ensures |r| forall i in 0..G::gen_len() { r.gen_at(i) == x.gen_at(i).trunc() }
 {
@@ -162,7 +166,7 @@ pub const fn trunc<T: Float, G: Gen<T>>(x: G) G
     return r;
 }
 
-/// Each component rounded to the nearest integer, halves away from zero.
+/// Rounds each component to the nearest integer, ties away from zero.
 pub fn round<T: Float, G: Gen<T>>(x: G) G {
     let mut r = x;
     for i in 0..G::len() {
@@ -171,8 +175,9 @@ pub fn round<T: Float, G: Gen<T>>(x: G) G {
     return r;
 }
 
-/// Each component rounded to the nearest integer, halves to the even one. A NaN component gives +0.0; an
-/// infinity, or an `f64` half outside the `i32` range, gives 2^31 with the sign of the component.
+/// Rounds each component to the nearest integer, ties to even.
+///
+/// NaN yields `+0.0`; infinity or an `f64` half-integer outside `i32` range yields `+/- 2^31`.
 pub fn round_even<T: Float, G: Gen<T>>(x: G) G {
     let mut r = x;
     for i in 0..G::len() {
@@ -195,7 +200,7 @@ pub fn round_even<T: Float, G: Gen<T>>(x: G) G {
     return r;
 }
 
-/// `x - floor(x)`, component by component.
+/// Returns `x - floor(x)` component-wise.
 pub fn fract<T: Float, G: Gen<T>>(x: G) G {
     let mut r = x;
     for i in 0..G::len() {
@@ -204,7 +209,7 @@ pub fn fract<T: Float, G: Gen<T>>(x: G) G {
     return r;
 }
 
-/// `x - y * floor(x / y)`, component by component; `y` is a `G` or a scalar.
+/// Returns `x - y * floor(x / y)` component-wise, broadcasting scalar `y`.
 pub fn mod<T: Float, G: Gen<T>, B: Arg<G>>(x: G, y: B) G {
     let d = y.to_gen();
     let mut r = x;
@@ -214,7 +219,7 @@ pub fn mod<T: Float, G: Gen<T>, B: Arg<G>>(x: G, y: B) G {
     return r;
 }
 
-/// (fractional part, integral part) of each component, both with the sign of `x`.
+/// Splits each component into `(fractional, integral)` parts, both carrying the sign of `x`.
 pub fn modf<T: Float, G: Gen<T>>(x: G) (G, G) {
     let mut f = x;
     let mut n = x;
@@ -226,7 +231,7 @@ pub fn modf<T: Float, G: Gen<T>>(x: G) (G, G) {
     return (f, n);
 }
 
-/// `(y < x) ? y : x`, component by component; `y` is a `G` or a scalar.
+/// Returns `(y < x) ? y : x` component-wise, broadcasting scalar `y`.
 pub const fn min<T: Scalar, G: Gen<T>, B: Arg<G>>(x: G, y: B) G
     ensures |r| forall i in 0..G::gen_len() { r.gen_at(i) == spec_min(x.gen_at(i), y.to_gen().gen_at(i)) }
     panics if false
@@ -242,7 +247,7 @@ pub const fn min<T: Scalar, G: Gen<T>, B: Arg<G>>(x: G, y: B) G
     return r;
 }
 
-/// `(x < y) ? y : x`, component by component; `y` is a `G` or a scalar.
+/// Returns `(x < y) ? y : x` component-wise, broadcasting scalar `y`.
 pub const fn max<T: Scalar, G: Gen<T>, B: Arg<G>>(x: G, y: B) G
     ensures |r| forall i in 0..G::gen_len() { r.gen_at(i) == spec_max(x.gen_at(i), y.to_gen().gen_at(i)) }
     panics if false
@@ -258,7 +263,7 @@ pub const fn max<T: Scalar, G: Gen<T>, B: Arg<G>>(x: G, y: B) G
     return r;
 }
 
-/// `min(max(x, lo), hi)`, component by component; `lo` and `hi` are each a `G` or a scalar.
+/// Returns `min(max(x, lo), hi)` component-wise, broadcasting scalar bounds.
 pub const fn clamp<T: Scalar, G: Gen<T>, B: Arg<G>>(x: G, lo: B, hi: B) G
     ensures |r| forall i in 0..G::gen_len() {
         r.gen_at(i) == spec_min(spec_max(x.gen_at(i), lo.to_gen().gen_at(i)), hi.to_gen().gen_at(i))
@@ -284,7 +289,7 @@ pub spec fn spec_clamp_unit<T: Scalar>(x: T) T {
     return spec_min(spec_max(x, T::zero()), T::one());
 }
 
-/// `clamp(x, 0, 1)`.
+/// Clamps each component to `[0, 1]`.
 pub const fn clamp_unit<T: Scalar, G: Gen<T>>(x: G) G
     ensures |r| forall i in 0..G::gen_len() { r.gen_at(i) == spec_clamp_unit(x.gen_at(i)) }
     panics if false
@@ -298,15 +303,15 @@ pub const fn clamp_unit<T: Scalar, G: Gen<T>>(x: G) G
     return r;
 }
 
-/// The interpolants `mix(x, y, a)` takes for an `x` of type `Self`.
+/// Interpolation contract for [`mix`] with interpolant type `A`.
 pub interface Mix<A>: Copy {
+    /// Interpolates between `self` and `y` using `a`.
     fn mix(self: Self, y: Self, a: A) Self;
 }
 
-/// `x * (1 - a) + y * a` computed in the interpolant's float type and converted back (`a` is an `f32` or
-/// an `f64`, a vector of them, or for a square matrix a matrix of them, for each component), or
-/// `a ? y : x` for a `bool` or a `Vec<bool, N>` `a`; for quaternions, a spherical interpolation. An
-/// unsuffixed literal `a` is an `f32`: write `0.5f64` to interpolate in `f64`.
+/// Linearly interpolates `x * (1 - a) + y * a` for float `a`, selects `a ? y : x` for bool `a`, or slerps quaternions.
+///
+/// Float interpolation computes in the interpolant's float type and converts back; pass `0.5f64` for `f64` interpolation.
 pub fn mix<G: Mix<A>, A>(x: G, y: G, a: A) G {
     return x.mix(y, a);
 }
@@ -437,7 +442,7 @@ fn mix_mat<T: Scalar, U: Float, const C: usize, const R: usize>(x: Mat<T, C, R>,
     return m;
 }
 
-/// `x < edge ? 0 : 1`, component by component; `edge` is a `G` or a scalar.
+/// Returns `x < edge ? 0 : 1` component-wise, broadcasting scalar `edge`.
 pub const fn step<T: Scalar, G: Gen<T>, B: Arg<G>>(edge: B, x: G) G
     ensures |r| forall i in 0..G::gen_len() { r.gen_at(i) == spec_step(edge.to_gen().gen_at(i), x.gen_at(i)) }
     panics if false
@@ -458,8 +463,7 @@ pub const fn step<T: Scalar, G: Gen<T>, B: Arg<G>>(edge: B, x: G) G
     return r;
 }
 
-/// `t * t * (3 - 2 * t)` with `t = clamp((x - edge0) / (edge1 - edge0), 0, 1)`, component by component;
-/// each edge is a `G` or a scalar.
+/// Returns Hermite interpolation `t * t * (3 - 2 * t)` with `t = clamp((x - edge0) / (edge1 - edge0), 0, 1)`.
 pub fn smoothstep<T: Float, G: Gen<T>, B: Arg<G>>(edge0: B, edge1: B, x: G) G {
     let e0 = edge0.to_gen();
     let e1 = edge1.to_gen();
@@ -471,17 +475,19 @@ pub fn smoothstep<T: Float, G: Gen<T>, B: Arg<G>>(edge0: B, edge1: B, x: G) G {
     return r;
 }
 
-/// A value `isnan` and `isinf` take: a float scalar, vector or quaternion, with
-/// `Bools` the result: `bool` for a scalar, `Vec<bool, N>` for a vector, `Vec<bool, 4>` for a quaternion.
+/// Float classification contract for [`isnan`] and [`isinf`] on scalars, vectors, and quaternions.
 pub interface Classify: Copy {
+    /// Boolean mask type matching `Self`'s shape.
     type Bools;
+    /// Returns `true` per NaN component.
     const fn isnan(self: Self) Self::Bools
         panics if false;
+    /// Returns `true` per infinite component.
     const fn isinf(self: Self) Self::Bools
         panics if false;
 }
 
-/// True for each NaN component.
+/// Returns `true` for each NaN component.
 pub const fn isnan<G: Classify>(x: G) G::Bools
     ensures |r| r == x.isnan()
     panics if false
@@ -489,7 +495,7 @@ pub const fn isnan<G: Classify>(x: G) G::Bools
     return x.isnan();
 }
 
-/// True for each infinite component.
+/// Returns `true` for each infinite component.
 pub const fn isinf<G: Classify>(x: G) G::Bools
     ensures |r| r == x.isinf()
     panics if false
@@ -537,21 +543,24 @@ extend<T: Float, const N: usize> Vec<T, N> as Classify {
     }
 }
 
-/// An `f32` scalar or vector, with `Ints` and `UInts` the `i32` and `u32` scalar or vector of the same
-/// shape: what `float_bits_to_int` and `float_bits_to_uint` take.
+/// `f32` scalar or vector types accepted by [`float_bits_to_int`] and [`float_bits_to_uint`].
 pub interface FloatBits: Copy {
+    /// Same-shape signed 32-bit integer type.
     type Ints;
+    /// Same-shape unsigned 32-bit integer type.
     type UInts;
+    /// Reinterprets each `f32` component's bits as `i32`.
     const fn float_bits_to_int(self: Self) Self::Ints;
+    /// Reinterprets each `f32` component's bits as `u32`.
     const fn float_bits_to_uint(self: Self) Self::UInts;
 }
 
-/// The bits of each `f32` component as an `i32`.
+/// Reinterprets each `f32` component's bit pattern as `i32`.
 pub const fn float_bits_to_int<G: FloatBits>(v: G) G::Ints {
     return v.float_bits_to_int();
 }
 
-/// The bits of each `f32` component as a `u32`.
+/// Reinterprets each `f32` component's bit pattern as `u32`.
 pub const fn float_bits_to_uint<G: FloatBits>(v: G) G::UInts {
     return v.float_bits_to_uint();
 }
@@ -598,19 +607,20 @@ extend<const N: usize> Vec<f32, N> as FloatBits {
     }
 }
 
-/// An `I` scalar or vector (`I` is `i32` or `u32`), with `Floats` the `f32` scalar or vector of the same
-/// shape: what `int_bits_to_float` (`I = i32`) and `uint_bits_to_float` (`I = u32`) take.
+/// `i32` or `u32` scalar or vector types accepted by [`int_bits_to_float`] and [`uint_bits_to_float`].
 pub interface IntBits<I>: Copy {
+    /// Same-shape `f32` scalar or vector type.
     type Floats;
+    /// Reinterprets each integer component's bit pattern as `f32`.
     const fn bits_to_float(self: Self) Self::Floats;
 }
 
-/// Each `i32` component's bits as an `f32`.
+/// Reinterprets each `i32` component's bit pattern as `f32`.
 pub const fn int_bits_to_float<G: IntBits<i32>>(v: G) G::Floats {
     return v.bits_to_float();
 }
 
-/// Each `u32` component's bits as an `f32`.
+/// Reinterprets each `u32` component's bit pattern as `f32`.
 pub const fn uint_bits_to_float<G: IntBits<u32>>(v: G) G::Floats {
     return v.bits_to_float();
 }
@@ -663,17 +673,17 @@ extend<const N: usize> Vec<u32, N> as IntBits<u32> {
     }
 }
 
-/// A value `fma` takes: a float scalar or vector.
+/// Float scalar or vector types accepted by [`fma`].
 pub interface Fma: Copy {
+    /// Computes `self * b + c`.
     fn fma(self: Self, b: Self, c: Self) Self;
 }
 
-/// `a * b + c`: one rounding for a scalar, two roundings (product, then sum) for a vector.
+/// Computes `a * b + c` with one rounding for scalars and two roundings (product then sum) for vectors.
 pub fn fma<G: Fma>(a: G, b: G, c: G) G {
     return a.fma(b, c);
 }
 
-// On a `T: Float`, `self.fma(b, c)` calls the bound's `Float::fma` (one rounding), not this conformance.
 extend<T: Float> T as Fma {
     pub fn fma(self: T, b: T, c: T) T {
         return self.fma(b, c);
@@ -686,35 +696,45 @@ extend<T: Float, const N: usize> Vec<T, N> as Fma {
     }
 }
 
-/// A float scalar or vector, with `Ints` and `UInts` the `i32` and `u32` scalar or vector of the same
-/// shape: what `frexp`, `ldexp`, `iround` and `uround` take.
+/// Float scalar or vector types paired with same-shape `i32`/`u32` types for [`frexp`], [`ldexp`], [`iround`], and [`uround`].
 pub interface IntShaped: Copy {
+    /// Same-shape `i32` scalar or vector type.
     type Ints;
+    /// Same-shape `u32` scalar or vector type.
     type UInts;
+    /// Splits each component into `(mantissa, exponent)`.
     fn frexp(self: Self) (Self, Self::Ints);
+    /// Scales each component by `2^exp`.
     fn ldexp(self: Self, exp: Self::Ints) Self;
+    /// Truncates `self + 0.5` to signed 32-bit integers.
     fn iround(self: Self) Self::Ints;
+    /// Truncates `self + 0.5` to unsigned 32-bit integers.
     fn uround(self: Self) Self::UInts;
 }
 
-/// (mantissa, exponent) of each component: the mantissa's magnitude is in [0.5, 1), or it is the zero,
-/// infinity or NaN itself with exponent 0.
+/// Splits each component into `(mantissa, exponent)` with `|mantissa|` in `[0.5, 1)` for finite non-zeros.
+///
+/// Zero, infinity, and NaN return themselves with exponent `0`.
 pub fn frexp<G: IntShaped>(x: G) (G, G::Ints) {
     let (m, e) = x.frexp();
     return (m, e);
 }
 
-/// `x * 2^exp` for each component.
+/// Returns `x * 2^exp` per component.
 pub fn ldexp<G: IntShaped>(x: G, exp: G::Ints) G {
     return x.ldexp(exp);
 }
 
-/// `x + 0.5` truncated to an `i32` for each component. Panics on a negative or NaN component.
+/// Truncates `x + 0.5` to `i32` per component.
+///
+/// Panics: if any component is negative or NaN.
 pub fn iround<G: IntShaped>(x: G) G::Ints {
     return x.iround();
 }
 
-/// `x + 0.5` truncated to a `u32` for each component. Panics on a negative or NaN component.
+/// Truncates `x + 0.5` to `u32` per component.
+///
+/// Panics: if any component is negative or NaN.
 pub fn uround<G: IntShaped>(x: G) G::UInts {
     return x.uround();
 }
@@ -783,7 +803,7 @@ extend<T: Float, const N: usize> Vec<T, N> as IntShaped {
     }
 }
 
-/// `min(min(a, b), c)`.
+/// Returns `min(min(a, b), c)` component-wise.
 pub const fn min3<T: Scalar, G: Gen<T>>(a: G, b: G, c: G) G
     ensures |r| forall i in 0..G::gen_len() { r.gen_at(i) == spec_min(spec_min(a.gen_at(i), b.gen_at(i)), c.gen_at(i)) }
     panics if false
@@ -797,7 +817,7 @@ pub const fn min3<T: Scalar, G: Gen<T>>(a: G, b: G, c: G) G
     return r;
 }
 
-/// `min(min(a, b), min(c, d))`.
+/// Returns `min(min(a, b), min(c, d))` component-wise.
 pub const fn min4<T: Scalar, G: Gen<T>>(a: G, b: G, c: G, d: G) G
     ensures |r| forall i in 0..G::gen_len() {
         r.gen_at(i) == spec_min(spec_min(a.gen_at(i), b.gen_at(i)), spec_min(c.gen_at(i), d.gen_at(i)))
@@ -815,7 +835,7 @@ pub const fn min4<T: Scalar, G: Gen<T>>(a: G, b: G, c: G, d: G) G
     return r;
 }
 
-/// `max(max(a, b), c)`.
+/// Returns `max(max(a, b), c)` component-wise.
 pub const fn max3<T: Scalar, G: Gen<T>>(a: G, b: G, c: G) G
     ensures |r| forall i in 0..G::gen_len() { r.gen_at(i) == spec_max(spec_max(a.gen_at(i), b.gen_at(i)), c.gen_at(i)) }
     panics if false
@@ -829,7 +849,7 @@ pub const fn max3<T: Scalar, G: Gen<T>>(a: G, b: G, c: G) G
     return r;
 }
 
-/// `max(max(a, b), max(c, d))`.
+/// Returns `max(max(a, b), max(c, d))` component-wise.
 pub const fn max4<T: Scalar, G: Gen<T>>(a: G, b: G, c: G, d: G) G
     ensures |r| forall i in 0..G::gen_len() {
         r.gen_at(i) == spec_max(spec_max(a.gen_at(i), b.gen_at(i)), spec_max(c.gen_at(i), d.gen_at(i)))
@@ -847,7 +867,7 @@ pub const fn max4<T: Scalar, G: Gen<T>>(a: G, b: G, c: G, d: G) G
     return r;
 }
 
-/// The smaller value for each component, a NaN losing to a number; `b` is a `G` or a scalar.
+/// Returns the smaller value per component, ignoring NaN when the other operand is a number.
 pub fn fmin<T: Float, G: Gen<T>, B: Arg<G>>(a: G, b: B) G {
     let v = b.to_gen();
     let mut r = a;
@@ -857,7 +877,7 @@ pub fn fmin<T: Float, G: Gen<T>, B: Arg<G>>(a: G, b: B) G {
     return r;
 }
 
-/// The larger value for each component, a NaN losing to a number; `b` is a `G` or a scalar.
+/// Returns the larger value per component, ignoring NaN when the other operand is a number.
 pub fn fmax<T: Float, G: Gen<T>, B: Arg<G>>(a: G, b: B) G {
     let v = b.to_gen();
     let mut r = a;
@@ -867,8 +887,7 @@ pub fn fmax<T: Float, G: Gen<T>, B: Arg<G>>(a: G, b: B) G {
     return r;
 }
 
-/// `fmin(fmax(x, lo), hi)`, component by component, so a NaN loses to a number; `lo` and `hi` are each
-/// a `G` or a scalar.
+/// Returns `fmin(fmax(x, lo), hi)` component-wise, ignoring NaN bounds when a number is present.
 pub fn fclamp<T: Float, G: Gen<T>, B: Arg<G>>(x: G, lo: B, hi: B) G {
     let l = lo.to_gen();
     let h = hi.to_gen();
@@ -879,33 +898,38 @@ pub fn fclamp<T: Float, G: Gen<T>, B: Arg<G>>(x: G, lo: B, hi: B) G {
     return r;
 }
 
-/// A value `fmin3`, `fmin4`, `fmax3` and `fmax4` take: a float scalar or vector.
+/// Float scalar or vector types accepted by [`fmin3`], [`fmin4`], [`fmax3`], and [`fmax4`].
 pub interface FMinMax: Copy {
+    /// Returns the smallest of three values, ignoring NaNs.
     fn fmin3(self: Self, b: Self, c: Self) Self;
+    /// Returns the smallest of four values, ignoring NaNs.
     fn fmin4(self: Self, b: Self, c: Self, d: Self) Self;
+    /// Returns the largest of three values, ignoring NaNs.
     fn fmax3(self: Self, b: Self, c: Self) Self;
+    /// Returns the largest of four values, ignoring NaNs.
     fn fmax4(self: Self, b: Self, c: Self, d: Self) Self;
 }
 
-/// The smallest number of the three, NaNs ignored. A scalar takes `min(min(a, b), c)` when no argument
-/// is a NaN (so `fmin3(0.0, -0.0, 1.0)` is +0.0) and a vector takes `fmin(fmin(a, b), c)` for each
-/// component.
+/// Returns the smallest of `a`, `b`, and `c` per component, ignoring NaNs.
+///
+/// Scalars evaluate `min(min(a, b), c)` when all arguments are non-NaN; vectors evaluate `fmin(fmin(a, b), c)`.
 pub fn fmin3<G: FMinMax>(a: G, b: G, c: G) G {
     return a.fmin3(b, c);
 }
 
-/// The smallest number of the four, NaNs ignored; a scalar without NaN takes `min(min(a, b), min(c, d))`,
-/// a vector `fmin(fmin(a, b), fmin(c, d))`.
+/// Returns the smallest of `a`, `b`, `c`, and `d` per component, ignoring NaNs.
+///
+/// Scalars evaluate `min(min(a, b), min(c, d))` when all arguments are non-NaN; vectors evaluate `fmin(fmin(a, b), fmin(c, d))`.
 pub fn fmin4<G: FMinMax>(a: G, b: G, c: G, d: G) G {
     return a.fmin4(b, c, d);
 }
 
-/// The largest number of the three, NaNs ignored, with the operation order of `fmin3`.
+/// Returns the largest of `a`, `b`, and `c` per component, ignoring NaNs, matching [`fmin3`] evaluation order.
 pub fn fmax3<G: FMinMax>(a: G, b: G, c: G) G {
     return a.fmax3(b, c);
 }
 
-/// The largest number of the four, NaNs ignored, with the operation order of `fmin4`.
+/// Returns the largest of `a`, `b`, `c`, and `d` per component, ignoring NaNs, matching [`fmin4`] evaluation order.
 pub fn fmax4<G: FMinMax>(a: G, b: G, c: G, d: G) G {
     return a.fmax4(b, c, d);
 }
@@ -982,12 +1006,12 @@ extend<T: Float, const N: usize> Vec<T, N> as FMinMax {
     }
 }
 
-/// The texture coordinate wrapped to [0, 1): `fract(x)`.
+/// Wraps texture coordinates into `[0, 1)` via `fract(x)`.
 pub fn repeat<T: Float, G: Gen<T>>(x: G) G {
     return fract(x);
 }
 
-/// `fract(abs(x))`.
+/// Wraps mirrored texture coordinates via `fract(abs(x))`.
 pub fn mirror_clamp<T: Float, G: Gen<T>>(x: G) G {
     let mut r = x;
     for i in 0..G::len() {
@@ -996,8 +1020,9 @@ pub fn mirror_clamp<T: Float, G: Gen<T>>(x: G) G {
     return r;
 }
 
-/// The coordinate mirrored on every other unit interval:
-/// `mod(floor(abs(x)), 2) + rest >= 1 ? 1 - rest : rest`, with `rest = abs(x) - floor(abs(x))`.
+/// Mirrors texture coordinates on alternating unit intervals.
+///
+/// Evaluates `mod(floor(abs(x)), 2) + rest >= 1 ? 1 - rest : rest` where `rest = abs(x) - floor(abs(x))`.
 pub fn mirror_repeat<T: Float, G: Gen<T>>(x: G) G {
     let two = T::from_i64(2);
     let mut r = x;
@@ -1017,18 +1042,15 @@ pub fn mirror_repeat<T: Float, G: Gen<T>>(x: G) G {
     return r;
 }
 
-/// A vector component `comp_normalize` and `comp_scale` convert: an integer, or a float that passes
-/// through.
+/// Scalar types convertible by [`comp_normalize`] and [`comp_scale`].
 pub interface CompScalar: Scalar {
-    /// `self` mapped to [-1, 1] (signed integer) or [0, 1] (unsigned integer) as an `F`, or converted.
+    /// Normalizes an integer component to `[-1, 1]` (signed) or `[0, 1]` (unsigned), or casts floats unchanged.
     fn comp_normalize<F: Float>(self: Self) F;
-    /// `x` in [-1, 1] or [0, 1] scaled to the integer range, or converted.
+    /// Scales a normalized float to integer range (saturating out-of-range values), or casts floats unchanged.
     fn comp_scale<F: Float>(x: F) Self;
 }
 
-/// Each component of an integer vector as an `F` in [-1, 1] for a signed `T`
-/// (`(x - MIN) / (MAX - MIN) * 2 - 1`) or in [0, 1] for an unsigned one (`x / MAX`); a float vector
-/// converts to `F` unchanged. `F` comes first: `comp_normalize::<f32>(v)`.
+/// Normalizes integer vector components to `[-1, 1]` (signed) or `[0, 1]` (unsigned), or casts float vectors to `F`.
 pub fn comp_normalize<F: Float, T: CompScalar, const N: usize>(v: Vec<T, N>) Vec<F, N> {
     let mut r = Vec::<F, N>::zero();
     for i in 0..N {
@@ -1037,9 +1059,7 @@ pub fn comp_normalize<F: Float, T: CompScalar, const N: usize>(v: Vec<T, N>) Vec
     return r;
 }
 
-/// Each component of a float vector in [-1, 1] (signed `T`: `x * (MAX + 0.5) - 0.5`) or in [0, 1]
-/// (unsigned `T`: `x * MAX`) scaled to the integer range, the conversion truncating; a float `T` converts
-/// unchanged. `T` comes first: `comp_scale::<u8>(v)`. A result outside `T` saturates.
+/// Scales normalized float components into integer type `T` (truncating and saturating out-of-range values), or casts to float `T`.
 pub fn comp_scale<T: CompScalar, F: Float, const N: usize>(v: Vec<F, N>) Vec<T, N> {
     let mut r = Vec::<T, N>::zero();
     for i in 0..N {
@@ -1084,7 +1104,7 @@ extend f64 as CompScalar {
     }
 }
 
-/// `0 + v[0] + v[1] + ..`, left to right.
+/// Sums all components of `v` from left to right starting at `0`.
 pub fn comp_add<T: Scalar, const N: usize>(v: Vec<T, N>) T {
     let mut r = T::zero();
     for i in 0..N {
@@ -1093,7 +1113,7 @@ pub fn comp_add<T: Scalar, const N: usize>(v: Vec<T, N>) T {
     return r;
 }
 
-/// `1 * v[0] * v[1] * ..`, left to right.
+/// Multiplies all components of `v` from left to right starting at `1`.
 pub fn comp_mul<T: Scalar, const N: usize>(v: Vec<T, N>) T {
     let mut r = T::one();
     for i in 0..N {
@@ -1102,7 +1122,7 @@ pub fn comp_mul<T: Scalar, const N: usize>(v: Vec<T, N>) T {
     return r;
 }
 
-/// `min(..min(v[0], v[1]).., v[N - 1])` with `min`, so a NaN `v[0]` propagates and a later NaN loses.
+/// Folds [`min`] across all components of `v` left to right (a NaN `v[0]` propagates; later NaNs lose).
 pub const fn comp_min<T: Scalar, const N: usize>(v: Vec<T, N>) T
     ensures |r| N == 1 ==> r == v.e[0]
     panics if N == 0
@@ -1116,7 +1136,7 @@ pub const fn comp_min<T: Scalar, const N: usize>(v: Vec<T, N>) T
     return r;
 }
 
-/// `max(..max(v[0], v[1]).., v[N - 1])` with `max`.
+/// Folds [`max`] across all components of `v` left to right.
 pub const fn comp_max<T: Scalar, const N: usize>(v: Vec<T, N>) T
     ensures |r| N == 1 ==> r == v.e[0]
     panics if N == 0
@@ -1130,7 +1150,7 @@ pub const fn comp_max<T: Scalar, const N: usize>(v: Vec<T, N>) T
     return r;
 }
 
-/// The smallest component, NaNs ignored unless all are NaN.
+/// Returns the smallest component of `v`, ignoring NaNs unless every component is NaN.
 pub fn fcomp_min<T: Float, const N: usize>(v: Vec<T, N>) T {
     let mut r = v.e[0];
     for i in 1..N {
@@ -1139,7 +1159,7 @@ pub fn fcomp_min<T: Float, const N: usize>(v: Vec<T, N>) T {
     return r;
 }
 
-/// The largest component, NaNs ignored unless all are NaN.
+/// Returns the largest component of `v`, ignoring NaNs unless every component is NaN.
 pub fn fcomp_max<T: Float, const N: usize>(v: Vec<T, N>) T {
     let mut r = v.e[0];
     for i in 1..N {
@@ -1148,48 +1168,48 @@ pub fn fcomp_max<T: Float, const N: usize>(v: Vec<T, N>) T {
     return r;
 }
 
-/// Range law for `clamp` on `f32`: non-NaN inputs with `lo <= hi` stay in `[lo, hi]`.
+/// Proves [`clamp`] on `f32` stays in `[lo, hi]` for non-NaN inputs with `lo <= hi`.
 pub lemma clamp_f32_range(x: f32, lo: f32, hi: f32)
     requires !x.is_nan() && !lo.is_nan() && !hi.is_nan() && lo <= hi
     ensures lo <= spec_min(spec_max(x, lo), hi) && spec_min(spec_max(x, lo), hi) <= hi
 {}
 
-/// Range law for `clamp` on `f64`: non-NaN inputs with `lo <= hi` stay in `[lo, hi]`.
+/// Proves [`clamp`] on `f64` stays in `[lo, hi]` for non-NaN inputs with `lo <= hi`.
 pub lemma clamp_f64_range(x: f64, lo: f64, hi: f64)
     requires !x.is_nan() && !lo.is_nan() && !hi.is_nan() && lo <= hi
     ensures lo <= spec_min(spec_max(x, lo), hi) && spec_min(spec_max(x, lo), hi) <= hi
 {}
 
-/// Range law for `clamp_unit` on `f32`: any non-NaN value lands in `[0, 1]`.
+/// Proves [`clamp_unit`] on `f32` lands in `[0, 1]` for any non-NaN input.
 pub lemma clamp_unit_f32_range(x: f32)
     requires !x.is_nan()
     ensures 0.0f32 <= spec_clamp_unit(x) && spec_clamp_unit(x) <= 1.0f32
 {}
 
-/// Range law for `clamp_unit` on `f64`: any non-NaN value lands in `[0, 1]`.
+/// Proves [`clamp_unit`] on `f64` lands in `[0, 1]` for any non-NaN input.
 pub lemma clamp_unit_f64_range(x: f64)
     requires !x.is_nan()
     ensures 0.0f64 <= spec_clamp_unit(x) && spec_clamp_unit(x) <= 1.0f64
 {}
 
-/// Range law for `step` on `f32`: every result is `0.0` or `1.0`.
+/// Proves [`step`] on `f32` returns either `0.0` or `1.0`.
 pub lemma step_f32_range(edge: f32, x: f32)
     ensures spec_step(edge, x) == 0.0f32 || spec_step(edge, x) == 1.0f32
 {}
 
-/// Range law for `step` on `f64`: every result is `0.0` or `1.0`.
+/// Proves [`step`] on `f64` returns either `0.0` or `1.0`.
 pub lemma step_f64_range(edge: f64, x: f64)
     ensures spec_step(edge, x) == 0.0f64 || spec_step(edge, x) == 1.0f64
 {}
 
-/// Endpoint identities for linear interpolation `x * (1 - a) + y * a` on finite `f32`.
+/// Proves linear interpolation endpoint identities `a = 0` and `a = 1` on finite `f32`.
 pub lemma lerp_f32_endpoints(x: f32, y: f32)
     requires x.is_finite() && y.is_finite()
     ensures x * (1.0f32 - 0.0f32) + y * 0.0f32 == x
     ensures x * (1.0f32 - 1.0f32) + y * 1.0f32 == y
 {}
 
-/// Endpoint `a = 0` identity for linear interpolation `x * (1 - a) + y * a` on finite `f64`.
+/// Proves the `a = 0` endpoint identity for linear interpolation on finite `f64`.
 pub lemma lerp_f64_zero(x: f64, y: f64)
     requires x.is_finite() && y.is_finite()
     ensures x * (1.0f64 - 0.0f64) + y * 0.0f64 == x
@@ -1198,7 +1218,7 @@ pub lemma lerp_f64_zero(x: f64, y: f64)
     assert(y * 0.0f64 == 0.0f64);
 }
 
-/// Endpoint `a = 1` identity for linear interpolation `x * (1 - a) + y * a` on finite `f64`.
+/// Proves the `a = 1` endpoint identity for linear interpolation on finite `f64`.
 pub lemma lerp_f64_one(x: f64, y: f64)
     requires x.is_finite() && y.is_finite()
     ensures x * (1.0f64 - 1.0f64) + y * 1.0f64 == y

@@ -1,49 +1,51 @@
-// Packed enum sequences. `PackedEnums<E, A = Global>` stores the values of enum `E` back to back, each in the
-// bytes of its own variant (its tag and that variant's payload: the variant binder's `v.size`) instead of
-// `sizeof(E)`, so the largest variant no longer sets the cost of every value. An enum whose variants are of
-// one size gains nothing, and neither does a niche enum (its payload holds the discriminant) or an enum
-// without payloads: each of their values takes `sizeof(E)`.
-//
-// The values form a sequence, not an array: they are read in order, never by index, and a stored value
-// never changes variant. A stored value sits at no particular alignment, so no reference to one exists:
-// `for_each` lends each value from an aligned copy, `iter` (for a `Copy` enum) copies each one out, and
-// `drain` moves them out.
-//
-// Complexity: push: amortized O(1) (a growth copies the bytes once). for_each, iter, drain, clear: O(len).
-// Allocation: one block of bytes from `A`, grown geometrically (64 bytes first, then at least doubling); no
-// allocation per value. Thread safety: no internal synchronization; Send and Sync when `E` and `A` are.
-
+// Packed enum sequences storing each variant in its active byte width rather than `sizeof(E)`.
+// `PackedEnums<E, A = Global>` packs values back-to-back in a single geometrically grown byte
+// buffer from allocator `A`. Values are read sequentially (`for_each`, `iter`, `drain`) rather
+// than by index or reference, because stored values are unaligned; `Send`/`Sync` match `E` and `A`.
 import std::spec::seq as *;
 
 extern "C" {
     fn memcpy(dst: *mut void, src: *const void, n: usize) *mut void;
 }
 
-const MIN_BYTES: usize = 64; // the first block
+const MIN_BYTES: usize = 64;
 
-// Take ownership of `v`; it is freed on return.
 const fn release<T>(_: T) {}
 
-/// Values of enum `E` stored back to back at the size of their own variant. Read in order; no indexing.
+/// Sequential container storing enum values in each active variant's packed byte size.
+///
+/// Complexity: `push` is amortized O(1); `for_each`, `iter`, `drain`, and `clear` are O(len).
+///
+/// ```superc
+/// # import std::collections::packed as *;
+/// # enum Msg { Ping, Data(u64, u64) }
+/// # fn main() i32 {
+/// let mut p = PackedEnums::<Msg>::new();
+/// p.push(Msg::Ping);
+/// p.push(Msg::Data(1, 2));
+/// assert(p.len() == 2);
+/// # return 0;
+/// # }
+/// ```
 pub struct PackedEnums<E, A: Allocator = Global>
     invariant self.used <= self.cap && block(self.ptr).len() == self.cap as int && self.cap as int <= isize::MAX as int
     invariant self.ptr == null && self.cap == 0 || A::owns(self.ptr, self.cap, alignof(E))
 {
     @owned
-    ptr: *mut u8, // the block of bytes (a value at any byte offset); null while cap == 0
-    used: usize, // the bytes the values take
-    cap: usize, // the bytes of the block
-    count: usize, // the values
-    alloc: A, // the allocator the block came from (zero-sized for Global)
+    ptr: *mut u8,
+    used: usize,
+    cap: usize,
+    count: usize,
+    alloc: A,
 }
 
-// The container owns its values, so it is Send / Sync when they and the allocator are (the block pointer
-// makes it structurally neither).
+// Safety: `PackedEnums` owns its stored enum values and allocator exclusively.
 unsafe extend<E: Send, A: Allocator + Send> PackedEnums<E, A> as Send {}
 
+// Safety: shared references only read immutable packed bytes via aligned copies.
 unsafe extend<E: Sync, A: Allocator + Sync> PackedEnums<E, A> as Sync {}
 
-/// The bytes enum value `e` takes in a `PackedEnums`: its variant's `v.size`.
+/// Return the serialized byte length (tag plus active variant payload) of enum value `e`.
 pub const fn packed_size<E>(e: &E) usize {
     inline for v in variants(e) {
         if v.is_active {
@@ -54,7 +56,7 @@ pub const fn packed_size<E>(e: &E) usize {
 }
 
 extend<E, A: Allocator> PackedEnums<E, A> {
-    /// An empty sequence on allocator `alloc`; no allocation until the first push.
+    /// Create an empty packed sequence backed by allocator `alloc`.
     pub const fn new_in(alloc: A) PackedEnums<E, A>
         ensures |r| r.len() == 0 && r.byte_len() == 0
         panics if false
@@ -63,7 +65,7 @@ extend<E, A: Allocator> PackedEnums<E, A> {
         return PackedEnums::<E, A> { ptr: null, used: 0, cap: 0, count: 0, alloc: alloc };
     }
 
-    /// The number of values.
+    /// Return the number of stored enum values.
     pub const fn len(self: &PackedEnums<E, A>) usize
         ensures |r| r == self.count
         panics if false
@@ -71,7 +73,7 @@ extend<E, A: Allocator> PackedEnums<E, A> {
         return self.count;
     }
 
-    /// True when it holds no value.
+    /// Return `true` when no values are stored.
     pub const fn is_empty(self: &PackedEnums<E, A>) bool
         ensures |r| r == (self.count == 0)
         panics if false
@@ -79,7 +81,7 @@ extend<E, A: Allocator> PackedEnums<E, A> {
         return self.count == 0;
     }
 
-    /// The bytes the values take (`len() * sizeof(E)` in a `Vector<E>`).
+    /// Return the total packed bytes currently occupied by stored values.
     pub const fn byte_len(self: &PackedEnums<E, A>) usize
         ensures |r| r == self.used
         panics if false
@@ -87,7 +89,10 @@ extend<E, A: Allocator> PackedEnums<E, A> {
         return self.used;
     }
 
-    /// Appends `v` in the bytes of its variant; takes ownership of it.
+    /// Append `v` using only `packed_size(&v)` bytes, growing the buffer geometrically as needed.
+    ///
+    /// Panics: element count overflows `usize::MAX` or byte length exceeds `isize::MAX`.
+    /// Complexity: amortized O(1).
     pub fn push(self: &mut PackedEnums<E, A>, v: E)
         panics if self.count == usize::MAX || self.used as int + packed_size(&v) as int > isize::MAX as int
         ensures self.count as int == old(self.count) as int + 1 && self.used as int == old(self.used) as int + old(packed_size(
@@ -107,7 +112,9 @@ extend<E, A: Allocator> PackedEnums<E, A> {
         forget(v);
     }
 
-    /// Calls `f` on each value in order, lent from an aligned copy.
+    /// Invokes `f` on an aligned local copy of each stored value in insertion order.
+    ///
+    /// Complexity: O(len).
     pub fn for_each<F: fn(&E)>(self: &PackedEnums<E, A>, f: F)
         panics if true
     {
@@ -117,13 +124,14 @@ extend<E, A: Allocator> PackedEnums<E, A> {
         {
             let (v, n) = unsafe self.read_at_in(off, self.used);
             f(&v);
-            // The copy owns nothing of its own: the stored bytes keep the value.
             forget(v);
             off += n.min(self.used - off);
         }
     }
 
-    /// Moves each value in order into `f`, then holds no value; the block stays.
+    /// Move every stored value out in insertion order into `f`, leaving the sequence empty.
+    ///
+    /// Complexity: O(len).
     pub fn drain<F: fn(E)>(self: &mut PackedEnums<E, A>, f: F)
         ensures self.len() == 0 && self.byte_len() == 0
         panics if true
@@ -142,7 +150,9 @@ extend<E, A: Allocator> PackedEnums<E, A> {
         }
     }
 
-    /// Frees every value; the block stays.
+    /// Drop every stored value and reset the sequence to empty, retaining allocated capacity.
+    ///
+    /// Complexity: O(len).
     pub fn clear(self: &mut PackedEnums<E, A>)
         ensures self.len() == 0 && self.byte_len() == 0
         panics if true
@@ -155,15 +165,12 @@ extend<E, A: Allocator> PackedEnums<E, A> {
         for _ in 0..n0
             invariant off <= used0 && used0 <= self.cap && self.used == 0 && self.count == 0
         {
-            // The copy owns the value: it is freed at the end of the iteration.
             let (v, n) = unsafe self.read_at_in(off, used0);
             off += n.min(used0 - off);
             release(v);
         }
     }
 
-    // The value at byte `off` within `[0, end)`, a bitwise copy that owns what the bytes own, and the bytes
-    // it takes. Its variant's bytes all lie below `end`, so a copy of at most `end - off` bytes holds them.
     unsafe fn read_at_in(self: &PackedEnums<E, A>, off: usize, end: usize) (E, usize)
         requires off <= end && end <= self.cap
         panics if false
@@ -177,7 +184,6 @@ extend<E, A: Allocator> PackedEnums<E, A> {
         return (v, k);
     }
 
-    // Make room for `n` more bytes: at least double the block.
     @noinline
     fn grow(self: &mut PackedEnums<E, A>, n: usize)
         panics if self.used as int + n as int > isize::MAX as int
@@ -186,7 +192,6 @@ extend<E, A: Allocator> PackedEnums<E, A> {
         if n > isize::MAX as usize - self.used {
             panic("PackedEnums: capacity overflow");
         }
-        // Doubling stops at the largest block, so only a need beyond it panics.
         let mut cap = self.cap.max(MIN_BYTES / 2);
         if cap > isize::MAX as usize / 2 {
             cap = isize::MAX as usize;
@@ -202,7 +207,7 @@ extend<E, A: Allocator> PackedEnums<E, A> {
 }
 
 extend<E, A: Allocator + Default> PackedEnums<E, A> {
-    /// An empty sequence on the default allocator; no allocation until the first push.
+    /// Create an empty packed sequence using the default allocator.
     pub const fn new() PackedEnums<E, A>
         ensures |r| r.len() == 0 && r.byte_len() == 0
         panics if false
@@ -212,7 +217,7 @@ extend<E, A: Allocator + Default> PackedEnums<E, A> {
 }
 
 extend<E: Copy, A: Allocator> PackedEnums<E, A> {
-    /// The values in order, copied out.
+    /// Return a by-value iterator copying each `Copy` enum value in insertion order.
     pub const fn iter(self: &PackedEnums<E, A>) PackedIter<E, A>
         ensures |r| r.rem == self.count && r.off == 0
         panics if false
@@ -221,13 +226,13 @@ extend<E: Copy, A: Allocator> PackedEnums<E, A> {
     }
 }
 
-/// An iterator over the values of a `PackedEnums` of a `Copy` enum, in order; exact size.
+/// By-value iterator over a [`PackedEnums`] sequence of `Copy` enum values.
 pub struct PackedIter<'a, E, A: Allocator>
     invariant self.off <= self.s.used
 {
     s: &'a PackedEnums<E, A>,
-    off: usize, // the byte of the next value
-    rem: usize, // the values left
+    off: usize,
+    rem: usize,
 }
 
 extend<'a, E: Copy, A: Allocator> PackedIter<'a, E, A> as Iterator<E> {

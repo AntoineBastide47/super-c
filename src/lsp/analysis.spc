@@ -1,9 +1,7 @@
-// The LSP's codegen-free diagnostics pass: build the package (editor-buffer overlays applied), resolve
-// and typecheck every module, and harvest every diagnostic as a (module, span, severity, message)
-// record instead of printing it. Mirrors driver::emit's lint_package recipe with a PER-MODULE gate:
-// a module typechecks once its own import closure resolves, so one broken module cannot suppress
-// another module's semantic diagnostics. The borrow check runs after the analysis, as its own round
-// (`borrowck_pending`): the server publishes the analysis first, and a new edit abandons the round.
+// Codegen-free LSP analysis engine: loads packages with editor-buffer overlays, resolves and
+// typechecks each module once its own import closure resolves, and harvests `DiagRec` records.
+// One broken module does not block semantic diagnostics in unrelated modules; borrowck and proofs
+// run in a separate cancelable round (`borrowck_pending`) so edits preempt background verification.
 import driver_shim as shim;
 import std::platform::fs;
 import std::platform::path;
@@ -36,35 +34,27 @@ import stdio;
 import stdlib;
 import utils::diag_codes as dc;
 
-/// The pass that produced a record (`DiagRec.phase`): each phase replaces its own records.
-pub(package) const PH_ANALYSIS: u8 = 0; // parse, resolve, typecheck, feature checks, always-panics, deferred constants
-pub(package) const PH_BORROW: u8 = 1; // the borrow check (`borrowck_pending`)
-pub(package) const PH_UNUSED: u8 = 2; // the package-wide unused-item lint (`lsp_unused_items`)
-pub(package) const PH_RECUR: u8 = 3; // the package-wide unbounded-recursion check (`recur_check`)
-pub(package) const PH_PROVE: u8 = 4; // the proofs of a module's contracts (`prove_module`)
+// Diagnostic producer phase (`DiagRec.phase`); each phase replaces only its own records.
+pub(package) const PH_ANALYSIS: u8 = 0;
+pub(package) const PH_BORROW: u8 = 1;
+pub(package) const PH_UNUSED: u8 = 2;
+pub(package) const PH_RECUR: u8 = 3;
+pub(package) const PH_PROVE: u8 = 4;
 
-/// One harvested diagnostic: the cross-pass record the server publishes and codeAction later reads
-/// (the fix fields carry the machine-applicable quick fix, if any).
 pub(package) struct DiagRec {
-    pub(package) code: u16, // `utils::diag_codes`
+    pub(package) code: u16,
     pub(package) module: u32,
-    pub(package) start: u32, // byte span into the module's source
+    pub(package) start: u32,
     pub(package) len: u32,
-    pub(package) severity: u8, // LSP DiagnosticSeverity: 1 = error, 2 = warning
-    pub(package) phase: u8, // PH_*
+    pub(package) severity: u8,
+    pub(package) phase: u8,
     pub(package) msg: String,
-    // machine-applicable fix: -1 = none, else a LintFix kind (0 delete [fix_start, fix_end),
-    // 1 insert '_', 2 insert 'const ', 4 replace [fix_start, fix_end) with `fix_text`) surfaced as
-    // an LSP quick fix.
     pub(package) fix_kind: i32,
     pub(package) fix_start: u32,
     pub(package) fix_end: u32,
-    pub(package) fix_text: String, // kind-4 payload (replacement text); empty otherwise
+    pub(package) fix_text: String,
 }
 
-// The editor-facing message for one structured record: the message's first line plus one "= note:"
-// line per attached note (its first line, trailing whitespace trimmed: notes carry fix hints worth
-// showing in the editor; a note's continuation lines are location blocks the editor renders itself).
 fn rec_msg(e: &diag::Errors, d: &diag::Diagnostic) String {
     let s = d.msg.as_str();
     let mut end: usize = 0;
@@ -92,10 +82,6 @@ fn rec_msg(e: &diag::Errors, d: &diag::Diagnostic) String {
     return out;
 }
 
-// Append every error/warning record in `e` as a DiagRec of pass `phase` against module `m` (the
-// records carry their spans and note chains directly; nothing is parsed back out of rendered text).
-// Fixes attach to warnings only (`Errors::fix` and `fix_replace` index `warns`); the first fix of a
-// warning wins.
 fn drain_errors(e: &diag::Errors, m: u32, phase: u8, diags: &mut Vector<DiagRec>) {
     let mut wfix = Vector::<u32>::new();
     wfix.reserve(e.warns.len());
@@ -148,8 +134,6 @@ fn drain_errors(e: &diag::Errors, m: u32, phase: u8, diags: &mut Vector<DiagRec>
     }
 }
 
-// A module that failed to lex/parse dropped its diagnostics on stderr (loader::parse_source); re-run
-// the lexer + parser over its held source (cheap: only broken files) and harvest them.
 fn harvest_parse_errors(p: &loader::Package, i: usize, diags: &mut Vector<DiagRec>) {
     let m = p.modules.at(i);
     let mut vsrc = String::from_str(m.orig_source());
@@ -165,8 +149,6 @@ fn harvest_parse_errors(p: &loader::Package, i: usize, diags: &mut Vector<DiagRe
     drain_errors(&ps.errors, i as u32, PH_ANALYSIS, diags);
 }
 
-// The load errors of module `i` (`loader::LoadError`) as diagnostics at the import they concern: an import
-// that does not read, a project file a std module shadows.
 fn load_diags(p: &loader::Package, i: usize, diags: &mut Vector<DiagRec>) {
     for k in 0..p.load_errors.len() {
         let e = &p.load_errors[k];
@@ -198,13 +180,10 @@ fn load_diags(p: &loader::Package, i: usize, diags: &mut Vector<DiagRec>) {
     }
 }
 
-/// Canonicalize `path` via realpath; a file not on disk yet keeps the given form.
 pub(package) fn canon_path(path: str) String {
     return fs::realpath(path).unwrap_or(String::from_str(path));
 }
 
-// The build settings the analysis reads, as the build of the project at `dir` reads them
-// (`lsp_build_settings`).
 struct BuildSettings {
     pub(package) arch: i32,
     pub(package) features: cf::CpuFeatureSet,
@@ -213,20 +192,13 @@ struct BuildSettings {
     pub(package) ce_mem: u64,
     pub(package) std_internals: bool,
     pub(package) prove_steps: u32,
-    pub(package) cg: u64, // the debug profile's code-generation flags (`bsys::profile_codegen`)
+    pub(package) cg: u64,
 }
 
-// The nearest `build.toml` at or above `dir` (the manifest discovery of a manifest command) gives
-// the profile names a PROFILE comparison may name (`Package.profiles`), the constant engine budgets
-// (`Package.ce_steps`, `ce_mem`), the proof budget (`Package.prove_steps`) and the CPU level and features, at the analysis's profile (`debug`,
-// the profile of a package that names none), as `super-c build` takes them; without one (or one
-// that does not load), the built-in profiles, the engine defaults and the target's baseline, as a
-// script build takes them. The instruction set is the target's (`target_arch`).
 fn lsp_build_settings(dir: str, target: i32) BuildSettings {
     let arch = target_arch(target);
     let abs = path::is_absolute(dir);
     let mut d = String::from_str(dir);
-    // A path has fewer components than this; each step drops one.
     for _ in 0..256 {
         let mut mp = String::from_str(&d);
         mp.push_str("/build.toml");
@@ -251,8 +223,6 @@ fn lsp_build_settings(dir: str, target: i32) BuildSettings {
             break;
         }
         let up = String::from_str(loader::dirname_of(&d));
-        // An absolute walk ends at its root: above a Windows drive (`C:`), `dirname_of` gives `.`, the
-        // working directory.
         if up.len() == 0 || up.len() >= d.len() || abs && up.as_str() == "." {
             break;
         }
@@ -266,13 +236,10 @@ fn lsp_build_settings(dir: str, target: i32) BuildSettings {
     };
 }
 
-// Load with the instruction set and CPU features of `bs`, set before the load as the driver sets
-// them (`loader::set_load_target`).
 fn lsp_load_target(bs: &BuildSettings) {
     loader::set_load_target(bs.arch, bs.features);
 }
 
-// The rest of `bs` on the loaded package `p`.
 fn lsp_apply_settings(p: &mut loader::Package, mut bs: BuildSettings) {
     p.profiles = replace(&mut bs.profiles, Vector::<String>::new());
     p.ce_steps = bs.ce_steps;
@@ -282,8 +249,6 @@ fn lsp_apply_settings(p: &mut loader::Package, mut bs: BuildSettings) {
     p.cg = bs.cg;
 }
 
-// A constant engine with the budgets of the build the analysis stands for. A round's engine
-// records no dynamic item edges: the package index it would record into is rebuilt every round.
 fn lsp_engine(p: &mut loader::Package) iri::Interp {
     let steps = p.ce_steps;
     let mem = p.ce_mem;
@@ -292,15 +257,7 @@ fn lsp_engine(p: &mut loader::Package) iri::Interp {
     return e;
 }
 
-// Lints run for non-prelude modules other than the runtime and the prelude's dependencies
-// (`Package::prelude_dep`) (like `super-c build`), for the package's
-// root file when it IS a prelude module (the `super-c lint <std file>` recipe), and: when `lint_dir` is
-// non-empty (the manifest root's build passes the canonical workspace root): for every prelude module
-// under that directory, so a repo carrying its own std/ lints it like `super-c lint std`. Gating on the
-// root file rather than "any open doc" keeps each file's lint warnings owned by exactly one root.
 fn lsp_lint_wanted(p: &mut loader::Package, i: usize, root_file: str, lint_dir: str) bool {
-    // Batch build: the mask names the member files; everything else (their closures, the prelude)
-    // is someone else's to lint.
     if p.lint_set.len() != 0 {
         return p.lint_set[i];
     }
@@ -317,7 +274,6 @@ fn lsp_lint_wanted(p: &mut loader::Package, i: usize, root_file: str, lint_dir: 
     return cf.len() > lint_dir.len() && cf.as_str().slice(0, lint_dir.len()) == lint_dir && cf.as_str()[lint_dir.len()] == b'/';
 }
 
-// emit::resolve_module with the diagnostics drained instead of logged.
 fn lsp_resolve_module(p: &mut loader::Package, i: usize, lint: bool, diags: &mut Vector<DiagRec>) bool {
     let pkg = p as *const loader::Package;
     let m = &mut p.modules[i];
@@ -333,9 +289,6 @@ fn lsp_resolve_module(p: &mut loader::Package, i: usize, lint: bool, diags: &mut
     return !had;
 }
 
-// Typecheck module `i` and drain its diagnostics into `diags` instead of logging them. The
-// result-attributability verdicts of its functions are recorded while its bodies are live: the
-// borrow check of a caller reads them after the module released its bodies.
 fn lsp_typecheck_module(p: &mut loader::Package, i: usize, lint: bool, diags: &mut Vector<DiagRec>) bool {
     let pkg = p as *mut loader::Package;
     let m = &mut p.modules[i];
@@ -350,8 +303,6 @@ fn lsp_typecheck_module(p: &mut loader::Package, i: usize, lint: bool, diags: &m
     return !had;
 }
 
-// Record module `i`'s post-typecheck item edges (`Package.item_edges`) from its resolution tables,
-// keyed by declaration nodes. Deduplicated per module so memory and unused-item rebuild stay small.
 fn record_item_edges(p: &mut loader::Package, i: usize, sps: &Vector<gitems::Spans>) {
     let mut ev = Vector::<u64>::new();
     gitems::module_edges(p, i, sps, &mut ev, 0);
@@ -369,10 +320,6 @@ fn record_item_edges(p: &mut loader::Package, i: usize, sps: &Vector<gitems::Spa
     p.item_edges.set(i, v);
 }
 
-/// Load + resolve + typecheck (NO codegen), harvesting all diagnostics into `diags`. Takes ownership of
-/// the overlay vectors. The returned Package keeps every module's typed Ast: the positional features
-/// (hover/definition/references) query it until the next rebuild. Lint gating: see lsp_lint_wanted;
-/// `lint_dir` is the canonical workspace root when this build is the manifest root's, else "".
 pub(package) fn compile(
     root_file: str,
     root_dir: str,
@@ -387,8 +334,6 @@ pub(package) fn compile(
     return compile_keeping(root_file, root_dir, alt_dir, std_dir, target, ov_files, ov_texts, lint_dir, false, diags);
 }
 
-// Worker count for cold LSP compiles: bounded at 8 so parallel lex/parse/resolve/typecheck
-// saturates multi-core machines without inflating transient per-worker heap peak.
 fn lsp_jobs() u32 {
     if let Some(e) = stdlib::get_env("SC_LSP_JOBS") {
         let v = e.as_str().parse_i32().unwrap_or(0);
@@ -412,15 +357,10 @@ fn lsp_jobs() u32 {
     return n;
 }
 
-// True when canonical path `cf` lies under canonical directory `dir`.
 const fn path_under_dir(cf: str, dir: str) bool {
     return dir.len() != 0 && (cf == dir || cf.len() > dir.len() && cf.slice(0, dir.len()) == dir && cf[dir.len()] == b'/');
 }
 
-// True when `compile_keeping` / `compile_batch` may reuse the checked prelude image cache
-// (`driver::emit::prelude_stage`): disabled when no std_dir is set, when the in-memory test
-// filesystem or SC_NO_CACHE is active, or when the root / any overlay / any batch member lives
-// inside `std_dir`.
 fn can_use_prelude_img(root_file: str, std_dir: str, ov_files: &Vector<String>, extra_files: *const Vector<String>) bool {
     if std_dir.len() == 0 || loader::files_set() || stdlib::getenv("SC_NO_CACHE") != null {
         return false;
@@ -453,7 +393,6 @@ fn can_use_prelude_img(root_file: str, std_dir: str, ov_files: &Vector<String>, 
     return true;
 }
 
-// Copy `bs`'s non-image fields back onto `p` after `emit::prelude_stage` replaces `*p`.
 const fn lsp_restore_post_prelude(
     p: &mut loader::Package,
     ce_steps: u32,
@@ -473,8 +412,6 @@ const fn lsp_restore_post_prelude(
     p.overlay_texts = ov_texts;
 }
 
-/// `compile`; with `keep_bodies` the package keeps the body syntax of every module outside std and `ffi/`
-/// (`Package.keep_bodies`), not only its overlays'.
 pub(package) fn compile_keeping(
     root_file: str,
     root_dir: str,
@@ -561,10 +498,6 @@ pub(package) fn compile_keeping(
     return p;
 }
 
-/// The LSP's workspace batch: like `super-c lint`'s one-package recipe; the prelude loads first,
-/// every listed file joins the shared closure once, and `lint_set` marks the members so lints (and
-/// the always-panics pass) report exactly them. ONE resident package replaces the per-file sweep
-/// packages, which is what held a full prelude + closure copy per workspace file.
 pub(package) fn compile_batch(
     files: &Vector<String>,
     root_dir: str,
@@ -670,32 +603,15 @@ pub(package) fn compile_batch(
     return p;
 }
 
-// Incremental re-analysis: the LSP's query layer. An already compiled package is updated in place
-// against the CURRENT overlays; only the edit's reach re-runs. Module granularity: a changed module
-// re-parses (fresh node ids), so it AND every module whose import closure contains it re-resolve and
-// re-typecheck; everything else keeps its analysis and diagnostics verbatim (per-module type pools
-// reference other modules only by decl node id, so an analysis is stale exactly when a closure member
-// reparsed). Item granularity: a reparse that keeps the module-arena shape keeps every declaration
-// id, so only the importers that name a touched item re-analyze; an edit strictly inside one plain
-// fn body reaches only the compile-time readers of that body. The changed module always parses
-// whole, so every round leaves the state a fresh analysis of the same buffers leaves. Anything
-// outside the incremental domain returns false and the caller falls back to a full compile.
-// Body ownership: a module without an editor buffer keeps only its module arena between rounds
-// (`release_closed`); a round parses a released module's bodies back when its document opens,
-// when it must re-analyze, or when the constant engine demands a body of it (`typecheck_set`).
-
-/// Outcome counters for one incremental round: the exit-gate observables (what re-ran and why).
 pub(package) struct RecompileStats {
-    pub(package) reparsed: u32, // changed modules (each reparses whole)
-    pub(package) analyzed: u32, // modules re-resolved + re-typechecked (the affected closure)
-    pub(package) body_only: u32, // changed modules whose edit changed one plain fn body alone (declaration ids stable)
-    pub(package) bodies_back: u32, // modules whose released body syntax the round parsed back
-    pub(package) passes: u32, // extra typecheck passes after the engine demanded a released body
-    pub(package) kept: u32, // importers of a reparsed module whose analysis stood (no touched reference)
+    pub(package) reparsed: u32,
+    pub(package) analyzed: u32,
+    pub(package) body_only: u32,
+    pub(package) bodies_back: u32,
+    pub(package) passes: u32,
+    pub(package) kept: u32,
 }
 
-// One module's import-decl surface, rendered to comparable bytes: path segment texts, alias text,
-// glob flag. Two surfaces equal <=> the loader would build the same closure edges.
 fn import_surface(a: &Ast, src: str, out: &mut String) {
     let items = a.at_const(a.root).as_data.program.items;
     for i in 0..items.len {
@@ -722,8 +638,6 @@ fn import_surface(a: &Ast, src: str, out: &mut String) {
     }
 }
 
-// Fingerprint `a`'s module-arena declaration shape right after platform filtering, before HIR or
-// typecheck appends desugars. Comparing this fingerprint replaces reparsing the old source.
 fn stamp_shape(a: &mut Ast) {
     let nn = a.nodes.len();
     let nc = a.children.len();
@@ -742,10 +656,6 @@ fn stamp_shape(a: &mut Ast) {
 
 const SLOT_NONE: u32 = 0xFFFFFFFF;
 
-// The `by_node` position of the item whose own ranges hold `node` of module `m` (the owner
-// search of `graph::items`: a declaration node belongs to the first item at or after it in
-// node order, a body node to the function whose body holds it, `run_slot`), or SLOT_NONE past
-// every range (a desugar appended later).
 fn slot_of(p: &loader::Package, m: usize, node: NodeId) u32 {
     let mut lo = p.idx().mod_items[m] as usize;
     let end = p.idx().mod_items[m + 1] as usize;
@@ -768,13 +678,10 @@ fn slot_of(p: &loader::Package, m: usize, node: NodeId) u32 {
     return lo as u32;
 }
 
-// The declaration node at `by_node` position `k`.
 const fn slot_node(p: &loader::Package, k: u32) NodeId {
     return p.idx().items.at(p.sched.by_node[k as usize] as usize).node;
 }
 
-// The module-arena node range (lo, hi] of the item at position `k` of module `m`, pushed as
-// (lo + 1, hi): the nodes after the previous item's declaration up to its own.
 fn push_slot_range(p: &loader::Package, m: usize, k: u32, out: &mut Vector<u32>) {
     let lo = if k as usize > p.idx().mod_items[m] as usize {
         slot_node(p, k - 1) + 1
@@ -792,21 +699,15 @@ const fn ref_edge_cmp(a: &loader::RefEdge, b: &loader::RefEdge) i32 {
     return a.owner.cmp(&b.owner);
 }
 
-// Record module `i`'s references (`Package.def_refs`) from its resolution tables once a round's
-// analysis of it is complete: one edge per (item, declaration of another item) pair, the
-// module's own items included, so the record answers for the module while its bodies are
-// released. A node past every item's ranges records a module-wide owner.
 fn record_refs(p: &mut loader::Package, i: usize) {
     let mut v = Vector::<loader::RefEdge>::new();
     {
         let a = p.modules[i].ast.get_ref();
         let nb = a.nodes.len();
         let nn = a.nnodes();
-        // The owner of a run of nodes repeats: re-searched only past the current slot's range.
         let mut cur: u32 = SLOT_NONE;
         let mut cur_lo: u32 = 0;
         let mut cur_hi: u32 = 0;
-        // 0: a declaration node, 1: a body-arena node, 2: a pinned body's (`Ast::past_decls`).
         let mut cur_cls = 0u8;
         let mut last_key: u64 = 0;
         let mut last_owner: u32 = 0;
@@ -887,7 +788,6 @@ fn record_refs(p: &mut loader::Package, i: usize) {
     p.def_refs.set(i, v);
 }
 
-// The first recorded edge of module `m` whose key is at least `want`.
 const fn ref_lower_bound(v: &Vector<loader::RefEdge>, want: u64) usize {
     let mut a: usize = 0;
     let mut b: usize = v.len();
@@ -902,8 +802,6 @@ const fn ref_lower_bound(v: &Vector<loader::RefEdge>, want: u64) usize {
     return a;
 }
 
-/// True when module `m`'s recorded references name a declaration of module `dm` with a node in
-/// [lo, hi] (a binary search over the sorted record; false for an unrecorded module).
 pub(package) const fn refers(p: &loader::Package, m: usize, dm: u32, lo: u32, hi: u32) bool {
     if m >= p.def_refs.len() {
         return false;
@@ -913,8 +811,6 @@ pub(package) const fn refers(p: &loader::Package, m: usize, dm: u32, lo: u32, hi
     return a < v.len() && v.at(a).key <= (dm as u64 << 32 | hi as u64);
 }
 
-// The owners (item declaration nodes, or REF_MODULE_WIDE) of module `m`'s recorded references
-// to declarations of module `dm` with nodes in [lo, hi], appended to `out`.
 fn ref_owners(p: &loader::Package, m: usize, dm: u32, lo: u32, hi: u32, out: &mut Vector<u32>) {
     if m >= p.def_refs.len() {
         return;
@@ -928,17 +824,10 @@ fn ref_owners(p: &loader::Package, m: usize, dm: u32, lo: u32, hi: u32, out: &mu
     }
 }
 
-// The items of module `i` an edit of [ws, we] (bytes of its current source) touched, as
-// `by_node` positions: each item owns the bytes from the end of the item before it in source
-// order (attributes and comments precede a declaration) to its own end, an extend the bytes
-// before its first member and after its last, the last item the tail of the source. True when
-// the edit touched an extend's own bytes (its target, interface, generics or braces): the
-// conformance it declares reaches modules that never name it.
 fn touched_items(p: &loader::Package, i: usize, ws: u32, we: u32, out: &mut Vector<u32>) bool {
     let a = p.modules[i].ast.get_ref();
     let i0 = p.idx().mod_items[i] as usize;
     let i1 = p.idx().mod_items[i + 1] as usize;
-    // Items by source start; a member follows its extend's start.
     let mut order = Vector::<u64>::new();
     for k in i0..i1 {
         let it = p.idx().items.at(p.sched.by_node[k] as usize);
@@ -947,14 +836,13 @@ fn touched_items(p: &loader::Package, i: usize, ws: u32, we: u32, out: &mut Vect
     order.sort();
     let mut header = false;
     let mut prev_end: u32 = 0;
-    let mut open_ext: u32 = SLOT_NONE; // the extend whose members are being walked
+    let mut open_ext: u32 = SLOT_NONE;
     let mut open_end: u32 = 0;
     for q in 0..order.len() {
         let k = (order[q] & 0xFFFFFFFFu64) as u32 + i0 as u32;
         let it = p.idx().items.at(p.sched.by_node[k as usize] as usize);
         let sp = a.at_const(it.node).span;
         if open_ext != SLOT_NONE && it.owner == loader::ITEM_NONE {
-            // Past the last member: the extend's closing bytes.
             if ws <= open_end && we >= prev_end {
                 header = true;
                 out.push(open_ext);
@@ -965,7 +853,6 @@ fn touched_items(p: &loader::Package, i: usize, ws: u32, we: u32, out: &mut Vect
         let last = q + 1 == order.len();
         let mut end = sp.end;
         if it.kind == loader::ItemKind::IK_EXTEND as u8 {
-            // The header runs to the first member's start.
             let mut first: u32 = sp.end;
             for j in i0..i1 {
                 let mem = p.idx().items.at(j);
@@ -1005,12 +892,9 @@ fn touched_items(p: &loader::Package, i: usize, ws: u32, we: u32, out: &mut Vect
 }
 
 const ST_NONE: u8 = 0;
-const ST_BODY: u8 = 1; // the item's body meaning may have changed; its signature stands
-const ST_FULL: u8 = 2; // its declaration changed: everything that names it is stale
+const ST_BODY: u8 = 1;
+const ST_FULL: u8 = 2;
 
-// True when the item at position `k` of module `m` is a function or method that is not
-// `const fn`: only its body reads it, so a change of its body alone reaches no caller, and
-// only a signature or a compile-time evaluation reads anything else.
 const fn plain_fn(p: &loader::Package, m: usize, k: u32) bool {
     let it = p.idx().items.at(p.sched.by_node[k as usize] as usize);
     if it.kind != loader::ItemKind::IK_FUNCTION as u8 && it.kind != loader::ItemKind::IK_METHOD as u8 {
@@ -1020,16 +904,6 @@ const fn plain_fn(p: &loader::Package, m: usize, k: u32) bool {
     return nd.kind == NodeKind::NODE_FUNCTION && !p.modules[m].ast.get_ref().ext(it.node).function.is_const();
 }
 
-// Item-level invalidation over the recorded references. The items an edit touched start
-// `ST_FULL` (`seeds`), a plain function whose body alone the edit changed `ST_BODY` (`bseeds`).
-// A full item reaches every item naming it: a plain function naming it from its
-// body becomes `ST_BODY` (its calls mean something else now, its signature stands); anything
-// else (a signature or type spelling it, a constant, a `const fn`, an enum, an interface, a
-// struct) becomes full. A body-state item reaches only the readers of its body: the
-// compile-time evaluators (a constant, a `const fn`) and the items naming it outside a
-// releasable body (a generic or `const fn` body), which become full or body in turn; a plain
-// function calling it stands. Every module holding a reached item is marked in `aff`. A
-// state only rises, so the walk is bounded by twice the item count.
 fn propagate_touched(
     p: &loader::Package,
     seeds: &Vector<Vector<u32>>,
@@ -1039,7 +913,6 @@ fn propagate_touched(
     let n = p.modules.len();
     let mut state = Vector::<u8>::new();
     state.resize_default(p.idx().items.len());
-    // Per module: (lo, hi, state) triples not yet propagated.
     let mut pend = Vector::<Vector<u32>>::new();
     let mut queued = Vector::<bool>::new();
     queued.resize_default(n);
@@ -1089,7 +962,7 @@ fn propagate_touched(
                 for o in 0..owners.len() {
                     let ow = owners[o];
                     let in_body = (ow & loader::REF_BODY_EDGE) != 0;
-                    let node = ow & loader::REF_MODULE_WIDE; // the node bits
+                    let node = ow & loader::REF_MODULE_WIDE;
                     let mut k0 = p.idx().mod_items[m];
                     let mut k1 = p.idx().mod_items[m + 1];
                     if node != loader::REF_MODULE_WIDE {
@@ -1131,8 +1004,6 @@ fn propagate_touched(
     }
 }
 
-// The overlay slot of every module's file (-1 = none). Fast exact string match first; only falls
-// back to stat identity (with each overlay stated at most once) when string comparison misses.
 fn overlay_slots(p: &loader::Package, ov_files: &Vector<str>) Vector<i64> {
     let n = p.modules.len();
     let mut out = Vector::<i64>::with_capacity(n);
@@ -1183,10 +1054,6 @@ fn overlay_slots(p: &loader::Package, ov_files: &Vector<str>) Vector<i64> {
     return out;
 }
 
-// The one plain function whose body block strictly encloses the byte window [ws, we) of the OLD
-// source, or NODE_NONE: an edit there changes what only that body means. Excluded (return
-// NODE_NONE): `const fn` (bodies are cross-module semantics through CTFE) and interface default
-// methods (bodies re-check per foreign conformer).
 fn body_candidate(a: &Ast, ws: u32, we: u32) NodeId {
     if a.b.released {
         return NODE_NONE;
@@ -1219,9 +1086,6 @@ fn body_candidate(a: &Ast, ws: u32, we: u32) NodeId {
     return NODE_NONE;
 }
 
-// Publish per-module provisional type pools into `Package.tt` and free them. When `force` is false,
-// only publishes once accumulated provisional pool memory exceeds 2 MiB (so single-module body edits
-// avoid the package-wide scan while preventing unbounded pool growth).
 fn publish_lsp_types(p: &mut loader::Package, force: bool) {
     if p.tt.deref().get_ref().len() == 0 {
         return;
@@ -1251,11 +1115,9 @@ fn publish_lsp_types(p: &mut loader::Package, force: bool) {
     Global::trim();
 }
 
-/// Incrementally re-analyze `p` against the current overlays. False = outside the incremental domain
-/// (import surface changed, a prelude module changed, a parse or resolve error appeared, the previous
-/// state was broken): the caller MUST fall back to a full compile; the package may be part-updated.
-/// True: `p` and `diags` (previous round's records in, merged records out) are current. The overlays
-/// are borrowed views (index-aligned file paths and texts): a round copies no document text.
+/// Incrementally re-analyze `p` against borrowed editor overlays (`ov_files`, `ov_texts`).
+/// Returns false when outside the incremental domain (import surface or prelude changed, parse or
+/// resolve error, broken prior state); the caller must fall back to full `compile` (`p` may be partial).
 pub(package) fn recompile(
     p: &mut loader::Package,
     target: i32,
@@ -1271,9 +1133,6 @@ pub(package) fn recompile(
     return recompile_with_disk(p, target, root_file, lint_dir, ov_files, ov_texts, &empty_f, &empty_t, diags, st);
 }
 
-/// `recompile` with optional closed-module on-disk updates (`disk_files`/`disk_texts`): those modules
-/// re-analyze against their new disk text without being pinned as open editor overlays, so their
-/// bodies release again once borrow-checked.
 pub(package) fn recompile_with_disk(
     p: &mut loader::Package,
     target: i32,
@@ -1288,23 +1147,16 @@ pub(package) fn recompile_with_disk(
 ) bool {
     let t0 = dutil::ticks_ms();
     let n = p.modules.len();
-    // A resolve-gated baseline (run_pipeline typechecks NOTHING while any module has a resolve
-    // error) holds no semantic state to extend: an empty per-node type table on a parsed module
-    // marks it. Hand such rounds to the full path.
     for i in 0..n {
         if p.modules[i].has_ast && p.modules[i].ast.get_ref().nodes.len() > 1 && p.modules[i].ast.get_ref().types.len() == 0 {
             return false;
         }
     }
-    // The overlay slot per module, looked up once per round (a file identity compare per document).
     let ovk = overlay_slots(p, ov_files);
     let dsk = overlay_slots(p, disk_files);
-    // The result-attributability verdicts the last analyses recorded: the rebuilt item index
-    // starts unrecorded, and a released module cannot scan its bodies again.
     let mut ra_keys = Vector::<u64>::new();
     let mut ra_vals = Vector::<i32>::new();
     save_ret_attr(p, &mut ra_keys, &mut ra_vals);
-    // 1) the changed set: modules whose overlay or closed on-disk text differs from analyzed source.
     let mut changed = Vector::<usize>::new();
     let mut is_changed = Vector::<bool>::new();
     is_changed.resize_default(n);
@@ -1319,9 +1171,6 @@ pub(package) fn recompile_with_disk(
             is_changed.set(i, true);
         }
     }
-    // Documents opened since their module's bodies or source were released: restore source (from
-    // the matching overlay when unchanged, else disk) and bring bodies back so body-only splice
-    // detection sees the old body spans.
     let mut opened = Vector::<usize>::new();
     for i in 0..n {
         if ovk[i] >= 0 {
@@ -1340,13 +1189,10 @@ pub(package) fn recompile_with_disk(
         }
     }
     if changed.len() == 0 && opened.len() == 0 {
-        // No semantic work: the retained analysis and diagnostics stand.
         release_closed(p, &ovk);
         return true;
     }
     if changed.len() == 0 {
-        // Unchanged documents opened since their bodies were released: re-hydrate only those
-        // modules without rebuilding package/item indexes, unused-item lint, or re-queuing borrowck.
         p.prove_resume = loader::ProveResume {};
         let mut aff = Vector::<bool>::new();
         aff.resize_default(n);
@@ -1376,11 +1222,7 @@ pub(package) fn recompile_with_disk(
         stats_line(p, "round", t0, st);
         return true;
     }
-    // The analysis renews the types that stopped proofs name.
     p.prove_resume = loader::ProveResume {};
-    // Per changed module: the edit lay strictly inside one plain function's body and the reparse
-    // kept the module-arena shape (`body_fn` names that function), or the reparse kept the shape
-    // (`shaped`, with the edit window in the new source's bytes).
     let mut body_sliced = Vector::<bool>::new();
     let mut body_fn = Vector::<NodeId>::new();
     let mut shaped = Vector::<bool>::new();
@@ -1395,16 +1237,9 @@ pub(package) fn recompile_with_disk(
         win_e.push(0);
         deltas.push(0);
     }
-    // 2) Guards + reparse each changed module. The module always parses whole: its arenas are then
-    // a fresh parse's, so the analysis that follows leaves the state a fresh analysis leaves. Fresh
-    // ids: the import surface must be unchanged or the loader's closure caches (and every
-    // importer's decl references) would be wrong, and an importer keeps its analysis only when the
-    // module-arena shape is the one its references name (`same_shape` against a fresh parse of the
-    // old source: the analysis appends desugars to the module arena).
     for c in 0..changed.len() {
         let i = changed[c];
         if p.modules[i].prelude || !p.modules[i].has_ast {
-            // Prelude reaches everything implicitly; a broken prior state has no baseline.
             return false;
         }
         if !p.hydrate_source(i) {
@@ -1416,7 +1251,6 @@ pub(package) fn recompile_with_disk(
             disk_texts[dsk[i] as usize]
         };
         let file = p.modules[i].file.clone();
-        // The edit window: the bytes between the common prefix and suffix, in the old source.
         let mut ws: u32 = 0;
         let mut we: u32 = 0;
         let mut delta: i64 = 0;
@@ -1489,10 +1323,6 @@ pub(package) fn recompile_with_disk(
         }
         st.reparsed += 1;
     }
-    // 3) decl spans (and for full reparses, decl ids) changed: when every changed module is a pure
-    // body edit (`body_sliced`), every declaration id, name, and kind across all modules is
-    // identical, so shift only the changed modules' ItemMeta spans and refresh `body_hi` in O(items_in_m)
-    // instead of rebuilding the whole-package index and item schedule.
     let mut all_body = changed.len() != 0 && p.sched.built;
     for c in 0..changed.len() {
         if !body_sliced[c] {
@@ -1526,14 +1356,6 @@ pub(package) fn recompile_with_disk(
             }
         }
     }
-    // 4) the affected closure: the changed modules, plus the modules that reach one through
-    // imports and whose analysis it stales. A body-only edit leaves the module's interface (decl
-    // ids, signatures, const bodies): only the compile-time readers of the body re-analyze
-    // (`propagate_touched` from a body-state seed). A same-shape reparse keeps every id: the
-    // items the edit touched invalidate the items that name them, transitively
-    // (`propagate_touched`), and a reacher whose last analysis reported an error (an unresolved
-    // name the edit may define) re-analyzes; an edit of an extend's own bytes, or a reparse with
-    // fresh ids, stales every reacher.
     let mut erring = Vector::<bool>::new();
     erring.resize_default(n);
     for k in 0..diags.len() {
@@ -1555,7 +1377,7 @@ pub(package) fn recompile_with_disk(
         seeds.push(Vector::<u32>::new());
         bseeds.push(Vector::<u32>::new());
     }
-    let mut wide = Vector::<bool>::new(); // changed modules every reacher re-analyzes for
+    let mut wide = Vector::<bool>::new();
     for c in 0..changed.len() {
         aff.set(changed[c], true);
         let mut w = !body_sliced[c] && !shaped[c];
@@ -1563,8 +1385,6 @@ pub(package) fn recompile_with_disk(
             w = true;
         }
         if body_sliced[c] {
-            // Only the function's body changed meaning: it reaches the compile-time readers of
-            // that body alone.
             let k = slot_of(p, changed[c], body_fn[c]);
             if k != SLOT_NONE && slot_node(p, k) == body_fn[c] {
                 bseeds[changed[c]].push(k);
@@ -1604,8 +1424,6 @@ pub(package) fn recompile_with_disk(
             st.kept += 1;
         }
     }
-    // 5) re-run the pipeline over the affected set only, mirroring run_pipeline's phase order. A
-    // closed importer's released bodies come back for its re-analysis (and go again below).
     for m in 0..n {
         if aff[m] && !p.hydrate_closure_sources(m) {
             return false;
@@ -1622,14 +1440,10 @@ pub(package) fn recompile_with_disk(
         }
         let lw = lsp_lint_wanted(p, i, root_file, lint_dir);
         if !lsp_resolve_module(p, i, lw, &mut nd) {
-            // A resolve failure invalidates this module's retained analyses and its importers';
-            // rather than track that incrementally, hand the round to the full path.
             return false;
         }
         st.analyzed += 1;
     }
-    // Every module outside the set keeps its analysis, so its items are Checked (the baseline
-    // guard above proved every module typed); the passes reset the set's own.
     for m in 0..n {
         if !aff[m] {
             p.set_module_states(m, loader::IS_CHECKED);
@@ -1644,7 +1458,6 @@ pub(package) fn recompile_with_disk(
     } else if any_reach_reader(p, root_file, lint_dir) {
         p.reach_stale = true;
     }
-    // Every module the passes analyzed owes its borrow check again.
     while p.bc_pending.len() < n {
         p.bc_pending.push(false);
     }
@@ -1653,9 +1466,6 @@ pub(package) fn recompile_with_disk(
             p.bc_pending.set(m, true);
         }
     }
-    // A body edit leaves every signature, but it can change a function's result attributability,
-    // which the borrow check of each caller reads: a module that names such a function from
-    // outside the affected set owes its borrow check too (its analysis stands).
     let mut rebc = Vector::<bool>::new();
     rebc.resize_default(n);
     for k in 0..ra_keys.len() {
@@ -1686,7 +1496,6 @@ pub(package) fn recompile_with_disk(
     if loader::poll_stop() {
         return false;
     }
-    // The modules analyzed or checked again lower again.
     {
         let mut gone = Vector::<bool>::with_capacity(n);
         for q in 0..n {
@@ -1694,8 +1503,6 @@ pub(package) fn recompile_with_disk(
         }
         prove_cache_drop(p, &gone);
     }
-    // 6) merge: keep unaffected modules' records, replace the affected ones' (the set now holds
-    // every module the passes analyzed).
     let affr = &aff;
     diags.retain(|d: &DiagRec| d.module as usize < n && !affr[d.module as usize]);
     for i in 0..n {
@@ -1724,10 +1531,6 @@ pub(package) fn recompile_with_disk(
     return true;
 }
 
-// The shared codegen-free pipeline over a loaded package: harvest parse failures, platform-filter,
-// resolve + typecheck every module (lints gated per module), then the always-panics phase, the
-// deferred constants and the unused-item lint, then release the bodies of every module without an
-// editor buffer that owes no borrow check.
 fn run_pipeline(
     p: &mut loader::Package,
     target: i32,
@@ -1782,16 +1585,11 @@ fn run_pipeline(
             res_ok.push(ok);
             all_ok = ok && all_ok;
         }
-        // The readiness states and the (module, node) lookup only: the server has no consumer of the
-        // dependency ranges, so it does not pay for their scan.
         gitems::open(p);
     }
     if loader::poll_stop() {
         return st;
     }
-    // Per-module gate, not one package-wide Boolean: module `i` typechecks when its own import
-    // closure resolved cleanly, so one broken file does not suppress every other file's semantic
-    // diagnostics. The cross-module always-panics phase still needs the whole package typed.
     let mut set = Vector::<bool>::new();
     set.resize_default(n);
     for i in 0..n {
@@ -1908,7 +1706,6 @@ fn run_pipeline(
         return st;
     }
     publish_lsp_types(p, true);
-    // Drop CLI proof-cache metadata carried from the prelude image: LSP does not use it.
     p.carry.prove_mh = Vector::<u64>::new();
     p.carry.prove_nonfn = Vector::<u64>::new();
     p.carry.prove_shell_h = Vector::<u64>::new();
@@ -1924,8 +1721,6 @@ fn run_pipeline(
             p.reach_scans.push(loader::ReachScan::new());
         }
     }
-    // Every analyzed module whose diagnostics this root reports owes its borrow check, and the
-    // recursion check reports the modules whose diagnostics this root reports.
     p.bc_pending = Vector::<bool>::new();
     p.bc_pending.resize_default(n);
     p.recur.reported = Vector::<bool>::with_capacity(n);
@@ -1943,8 +1738,6 @@ fn run_pipeline(
         return st;
     }
     lsp_unused_items(p, root_file, lint_dir, diags);
-    // The views end before the release claims the package: a vector of borrows counts as used when
-    // it is destroyed.
     let mut ovk = Vector::<i64>::new();
     {
         let mut views = Vector::<str>::new();
@@ -1958,16 +1751,6 @@ fn run_pipeline(
     return st;
 }
 
-// Typecheck the members of `set` (each after the members of its import closure, so a fold finds
-// its callee typed) and, when `panics` is set, run the always-panics phase and the deferred
-// static_asserts and constants over them; the records go to `nd`. `lint` gates the lints alone:
-// the feature errors and the always-panics check are errors and run without it. The constant
-// engine refuses a body it cannot read and records the module
-// (`Interp.body_missing`): a released module is parsed back and held, and the next pass analyzes
-// it with every member whose analysis met a refusal (their records replaced). A refusal of a
-// member typed later in the same pass (an import cycle, a sibling checked later) stays a refusal,
-// as in a batch build. Each extra pass parses at least one module back, so the passes are
-// bounded by the module count; `set` grows by the modules parsed back.
 fn typecheck_set(
     p: &mut loader::Package,
     set: &mut Vector<bool>,
@@ -1981,12 +1764,9 @@ fn typecheck_set(
     let n = p.modules.len();
     let pkg = p as *mut loader::Package;
     let mut order = dep_order(p, set);
-    // The declaration spans the item-edge record reads; no pass adds or moves an item.
     let sps = gitems::spans_all(p);
     let lint_prelude = unused_prelude(p, root_file, lint_dir);
     for pass in 0..n + 1 {
-        // Fresh readiness for the pass: the engine interprets a member's bodies only once this
-        // pass has checked them (a parsed-back arena has no types before that).
         for k in 0..order.len() {
             p.reset_module_states(order[k]);
         }
@@ -1994,21 +1774,16 @@ fn typecheck_set(
         p.cir = &mut cirv;
         let mut again = Vector::<bool>::new();
         again.resize_default(n);
-        // A module with a type error skips the always-panics phase, as the driver's build does: a
-        // constant trap the checker reported would be reported again at its statement.
         let mut tc_bad = Vector::<bool>::new();
         tc_bad.resize_default(n);
         let mut prelude_pub = false;
         let mut prov_bytes: usize = 0;
         for k in 0..order.len() {
             if loader::poll_stop() {
-                // An API request stopped the analysis: the package is dropped.
                 p.cir = null;
                 return;
             }
             let i = order[k];
-            // Prelude gate (matches driver::emit's tc_job): publish prelude types once all prelude
-            // modules are typed so user modules reuse final TypeIds instead of duplicating std pools.
             if pass == 0 && !prelude_pub && !p.modules[i].prelude {
                 prelude_pub = true;
                 publish_lsp_types(p, true);
@@ -2016,7 +1791,6 @@ fn typecheck_set(
             }
             let lw = lint && lsp_lint_wanted(p, i, root_file, lint_dir);
             if pass != 0 {
-                // The member runs again: its records are replaced whole, so resolve runs too.
                 nd.retain(|d: &DiagRec| d.module as usize != i);
                 if !lsp_resolve_module(p, i, lw, nd) {
                     continue;
@@ -2039,8 +1813,6 @@ fn typecheck_set(
                 }
             }
         }
-        // Driver-parity: the uses of functions that need CPU features, decided once every module is
-        // typed, and (a lint) the `unsafe` only such a use needed.
         for k in 0..order.len() {
             if loader::poll_stop() {
                 p.cir = null;
@@ -2060,8 +1832,6 @@ fn typecheck_set(
             }
         }
         if panics {
-            // Driver-parity post-typecheck phase: the always-panics check (an error) interprets
-            // cross-module `const fn` bodies, so it only runs once every module is typed.
             cirv.all_typed = true;
             let bm = cirv.body_mark();
             for k in 0..order.len() {
@@ -2087,9 +1857,6 @@ fn typecheck_set(
                 }
             }
             cirv.release_pass(bm);
-            // The static_asserts and constants the members deferred (undecidable in module
-            // order) evaluate now that every module is typed. A refusal reruns every module
-            // that deferred one: the flush does not say whose evaluation met it.
             let mut deferred = Vector::<bool>::new();
             deferred.resize_default(n);
             for k in 0..cirv.pending.len() {
@@ -2131,15 +1898,12 @@ fn typecheck_set(
     }
 }
 
-// Drop module `i`'s records of pass `phase`; true when there was one.
 fn drop_phase(nd: &mut Vector<DiagRec>, i: usize, phase: u8) bool {
     let before = nd.len();
     nd.retain(|d: &DiagRec| d.module as usize != i || d.phase != phase);
     return nd.len() != before;
 }
 
-// The engine's flush callbacks (`Interp::flush_asserts`, `flush_consts`) record the driver's
-// messages (`emit::flush_assert_text`, `flush_const_text`) at the failing node.
 struct FlushCtx {
     pub(package) p: *const loader::Package,
     pub(package) nd: *mut Vector<DiagRec>,
@@ -2162,10 +1926,6 @@ fn flush_rec(ctx: *mut void, code: u16, m: ModuleId, id: NodeId, msg: String) {
     drain_errors(&errs, m, PH_ANALYSIS, unsafe &mut *fx.nd);
 }
 
-// The members of `set` as the driver's typecheck orders them: the prelude modules first (`tc_order`:
-// every other module reads the prelude as typed), each after the members of its import closure (a
-// cycle keeps index order), and the modules without items last (the driver checks their top-level
-// nodes once every item is typed; no module reads them).
 fn dep_order(p: &mut loader::Package, set: &Vector<bool>) Vector<usize> {
     let n = p.modules.len();
     let mut seen = Vector::<bool>::new();
@@ -2192,7 +1952,6 @@ const fn has_items(p: &loader::Package, i: usize) bool {
 
 fn dep_visit(p: &mut loader::Package, set: &Vector<bool>, seen: &mut Vector<bool>, out: &mut Vector<usize>, i: usize) {
     seen.set(i, true);
-    // The closure list is re-read per step: building another module's closure may move it.
     for j in 0..p.modules.len() {
         let clo = unsafe &*p.module_closure(i as ModuleId);
         if j >= clo.len() {
@@ -2206,11 +1965,6 @@ fn dep_visit(p: &mut loader::Package, set: &Vector<bool>, seen: &mut Vector<bool
     out.push(i);
 }
 
-// Parse module `i`'s source again and take that parse's body arena. The parser is a function of
-// the source alone, so the arena is byte-identical to the one the release freed: every body id,
-// every fn node's body field and every parse-time side table entry (attributes, lifetimes) is
-// valid again, and the early prune rewrites the body sites as it did before. The arena's per-node
-// analysis tables are empty until the module resolves and typechecks again.
 fn reparse_bodies(p: &mut loader::Package, i: usize) {
     let _ = p.hydrate_source(i);
     let file = p.modules[i].file.clone();
@@ -2238,7 +1992,6 @@ fn reparse_bodies(p: &mut loader::Package, i: usize) {
     p.prune_build_sites(i);
 }
 
-// Keep module `m`'s bodies live across rounds: the engine demanded them once.
 fn hold_bodies(p: &mut loader::Package, m: usize) {
     while p.body_hold.len() <= m {
         p.body_hold.push(false);
@@ -2246,10 +1999,6 @@ fn hold_bodies(p: &mut loader::Package, m: usize) {
     p.body_hold.set(m, true);
 }
 
-// Free the body syntax of every module without an editor buffer (`ovk[i] < 0`) that the engine
-// has not demanded (`Package.body_hold`) and that owes no borrow check (`Package.bc_pending`):
-// the positional features read only open documents' bodies, and the cross-file features parse a
-// closed module's back on demand (`ensure_bodies`).
 fn release_closed(p: &mut loader::Package, ovk: &Vector<i64>) {
     let n = p.modules.len();
     let mut any_bc = false;
@@ -2279,16 +2028,10 @@ fn release_closed(p: &mut loader::Package, ovk: &Vector<i64>) {
     }
 }
 
-// Whether module `m` keeps its body syntax between rounds without a document: the constant engine demanded
-// one of its bodies (`Package.body_hold`), or the package keeps every module's outside std and `ffi/`
-// (`Package.keep_bodies`).
 const fn kept(p: &loader::Package, m: usize) bool {
     return m < p.body_hold.len() && p.body_hold[m] || p.keep_bodies && p.modules[m].pkg != loader::PKG_STD && p.modules[m].pkg != loader::PKG_FFI;
 }
 
-/// Parse back the bodies a reference scan for `d` reads: the defining module's and every module whose
-/// recorded references name `d` (`Package.def_refs`); the other modules' references, if any, sit in their
-/// retained module arenas.
 pub(package) fn hydrate_refs(p: &mut loader::Package, d: DefId) {
     ensure_bodies(p, d.module as usize);
     if Ast::in_body(d.node) {
@@ -2301,8 +2044,6 @@ pub(package) fn hydrate_refs(p: &mut loader::Package, d: DefId) {
     }
 }
 
-/// Parse back and re-analyze module `i`'s released bodies for a feature that reads closed
-/// documents' bodies (references, call hierarchy). The next analysis round releases them again.
 pub(package) fn ensure_bodies(p: &mut loader::Package, i: usize) {
     if !p.modules[i].has_ast || !p.modules[i].ast.get_ref().b.released {
         return;
@@ -2316,8 +2057,6 @@ pub(package) fn ensure_bodies(p: &mut loader::Package, i: usize) {
     if !p.hydrate_closure_sources(i) {
         return;
     }
-    // The check below renews the types that stopped proofs reading the module and its cached lowerings
-    // name.
     if resume_reads(p, i) {
         p.prove_resume = loader::ProveResume {};
     }
@@ -2326,7 +2065,6 @@ pub(package) fn ensure_bodies(p: &mut loader::Package, i: usize) {
     gone.set(i, true);
     prove_cache_drop(p, &gone);
     reparse_bodies(p, i);
-    // The records are discarded: the retained ones came from the same source and imports.
     let typed = p.modules[i].ast.get_ref().types.len() != 0;
     let mut nd = Vector::<DiagRec>::new();
     let mut st = RecompileStats {};
@@ -2344,8 +2082,6 @@ pub(package) fn ensure_bodies(p: &mut loader::Package, i: usize) {
     }
 }
 
-// The recorded result-attributability verdicts (`ItemSched.ret_attr`, 0 or 1) as
-// (`module << 32 | node`, verdict) pairs.
 fn save_ret_attr(p: &loader::Package, keys: &mut Vector<u64>, vals: &mut Vector<i32>) {
     if !p.sched.built {
         return;
@@ -2360,12 +2096,6 @@ fn save_ret_attr(p: &loader::Package, keys: &mut Vector<u64>, vals: &mut Vector<
     }
 }
 
-// The package-wide unused-item lint (`emit::lint_unused_items`) over the recorded item edges: its
-// records (`PH_UNUSED`) are replaced every round, since an edit in one module can leave an item of
-// another unused. As in the driver, a package with an analysis error gets no verdict: an
-// unresolved reference would make its target look unused. The reported set is the root's
-// (`lsp_lint_wanted`); a prelude module in it (an open std file, a workspace's own std) lints the
-// way `super-c lint` lints std, through the batch mask.
 fn lsp_unused_items(p: &mut loader::Package, root_file: str, lint_dir: str, diags: &mut Vector<DiagRec>) {
     diags.retain(|d: &DiagRec| d.phase != PH_UNUSED);
     let n = p.modules.len();
@@ -2405,17 +2135,12 @@ fn lsp_unused_items(p: &mut loader::Package, root_file: str, lint_dir: str, diag
         }
     }
     p.clear_src_cache();
-    // Release the temporary CSR buffers and compile-only schedule graph arrays so they do not
-    // stay resident between rounds.
     p.sched.fin_off = Vector::<u32>::new();
     p.sched.fin_edges = Vector::<u32>::new();
     p.sched.final_edges = false;
     trim_lsp_sched(&mut p.sched);
 }
 
-// Drop compile-only item-schedule graph arrays after the initial typecheck frontier and
-// unused-item lint complete. Incremental LSP rounds run with `ncomp == 0` (item state visibility)
-// and need only `by_node`, `by_node_key`, `top_lo`, `body_hi`, `pin_hi`, `state`, and `ret_attr`.
 fn trim_lsp_sched(s: &mut loader::ItemSched) {
     s.ncomp = 0;
     s.pre_off = Vector::<u32>::new();
@@ -2449,9 +2174,6 @@ fn repack_str(s: &mut String) {
     }
 }
 
-// One-shot small-buffer compaction after initial borrowck completes: frees abandoned worker slabs
-// and fragmented compile-time active slabs by copying surviving <= 32640 B retained buffers onto
-// densely packed main-thread slabs, then trimming empty slabs back to the OS.
 fn repack_closed(p: &mut loader::Package, ovk: &Vector<i64>) {
     p.dir_cache = loader::DirCache {};
     p.tok_scratch.clear();
@@ -2487,9 +2209,6 @@ fn repack_closed(p: &mut loader::Package, ovk: &Vector<i64>) {
     Global::trim();
 }
 
-// True when the root's unused-item lint reports a prelude module (an open std file, a workspace's
-// own std): the prelude modules then take part in its reachability graph, and their item edges
-// are recorded too.
 fn unused_prelude(p: &mut loader::Package, root_file: str, lint_dir: str) bool {
     for m in 0..p.modules.len() {
         if p.modules[m].prelude && lsp_lint_wanted(p, m, root_file, lint_dir) {
@@ -2499,8 +2218,6 @@ fn unused_prelude(p: &mut loader::Package, root_file: str, lint_dir: str) bool {
     return false;
 }
 
-// The item index's post-typecheck edges (`gitems::build_final_fin_only`) from every module's
-// recorded item edges, mapped onto the current item ids.
 fn build_final_edges(p: &mut loader::Package) {
     let mut total: usize = 0;
     let lim = p.modules.len().min(p.item_edges.len());
@@ -2537,9 +2254,6 @@ fn build_final_edges(p: &mut loader::Package) {
     gitems::build_final_fin_only(p, &ev);
 }
 
-/// Lower function `d` (a function or a method) as its module's borrow check does: lowered, borrow-checked and
-/// drop-elaborated, into `out`, with the move marks the check reads (`CoreBody.user_moves`); the check's
-/// diagnostics are dropped. False when it does not lower: no body, or a module whose analysis left no types.
 pub(package) fn lower_item(p: &mut loader::Package, d: DefId, out: &mut core::CoreBody) bool {
     let m = d.module as usize;
     if m >= p.modules.len() || !p.modules[m].has_ast || p.modules[m].ast.get_ref().types.len() == 0 {
@@ -2579,7 +2293,6 @@ pub(package) fn lower_item(p: &mut loader::Package, d: DefId, out: &mut core::Co
     for k in 0..was_rel.len() {
         p.release_source(was_rel[k] as usize);
     }
-    // The check recycles its spent lowerings whole: the function's is among them.
     for i in 0..ctx.lower_pool.len() {
         let b = &ctx.lower_pool[i].body;
         if b.owner.module == d.module && b.owner.node == d.node {
@@ -2590,15 +2303,12 @@ pub(package) fn lower_item(p: &mut loader::Package, d: DefId, out: &mut core::Co
     return false;
 }
 
-/// The outcome of one borrow round (`borrowck_pending`).
 pub(package) struct BcRound {
-    pub(package) canceled: bool, // `stop` ended the round; the checks it did not finish stay owed
-    pub(package) changed: bool, // some module's borrow records changed
-    pub(package) checked: bool, // some module's check finished
+    pub(package) canceled: bool,
+    pub(package) changed: bool,
+    pub(package) checked: bool,
 }
 
-// True when module `m` can be borrow checked: it and every module of its import closure are typed
-// and reported no analysis error (`err`), as the driver borrow checks only a package that typed.
 fn bc_ready(p: &mut loader::Package, m: usize, err: &Vector<bool>) bool {
     if err[m] {
         return false;
@@ -2613,8 +2323,6 @@ fn bc_ready(p: &mut loader::Package, m: usize, err: &Vector<bool>) bool {
     return true;
 }
 
-// The borrow check of module `m`, item by item, with its body syntax kept. `stop(sctx, false)` is
-// polled before each item: None when it asked to stop (the partial records are dropped).
 fn bc_module(
     p: &mut loader::Package,
     m: usize,
@@ -2648,8 +2356,6 @@ fn bc_module(
     return Some(replace(&mut t.errors, diag::Errors::new()));
 }
 
-// Parse back and analyze again every released module the engine refused a body of; true when one
-// came back (it stays held, as a demand during the analysis holds it).
 fn parse_back_demanded(p: &mut loader::Package, cirv: &iri::Interp) bool {
     let mut back = false;
     for m in 0..cirv.body_missing.len() {
@@ -2662,23 +2368,8 @@ fn parse_back_demanded(p: &mut loader::Package, cirv: &iri::Interp) bool {
     return back;
 }
 
-/// Run the borrow checks the analyses owe (`Package.bc_pending`), in module order, keeping every
-/// body syntax arena (the positional features read the open documents' bodies). A module whose
-/// own analysis reported an error owes nothing until it is analyzed again; any other runs once its
-/// import closure typed without an error (`bc_ready`) and waits until then; its records (`PH_BORROW`)
-/// replace its previous ones in `diags`, its function summaries (`Package.recur`) replace its
-/// previous ones, and a closed module (`ov_files` names the open documents) releases its bodies
-/// after its check. An open module that passes its check proves its contracts (`prove_module`,
-/// records `PH_PROVE`): a request stops the proofs too, which the next round resumes, and a closed
-/// module owes them until it opens (`Package.prove_owed`). A round that is not stopped ends with the
-/// recursion check (`recur_check`) when a summary changed since it last ran. `stop(sctx, between)` ends the round when true, polled
-/// with `between` false before every item (the module in progress keeps its pending mark and its
-/// previous records) and with `between` true before every module after the round's first finished
-/// check: a stop there waits for the module in progress, and every round that no item poll stops
-/// finishes at least one check, so the owed checks end within their count of rounds. The
-/// lowering adds no cancellation edges (`Package.cancel_state` stays uncomputed): such an edge
-/// is an early return after a call, and the borrow check reports nothing on one; a module with a
-/// `@tail_recurse` function is the exception (`reach_for`).
+/// Run owed borrow checks (`Package.bc_pending`) and proofs (`Package.prove_owed`) in module order.
+/// Polls `stop(sctx, ...)` so an incoming edit cancels the round while preserving body syntax arenas.
 pub(package) fn borrowck_pending(
     p: &mut loader::Package,
     diags: &mut Vector<DiagRec>,
@@ -2689,8 +2380,6 @@ pub(package) fn borrowck_pending(
     let mut out = BcRound { canceled: false, changed: false, checked: false };
     let n = p.modules.len();
     let ovk = overlay_slots(p, ov_files);
-    // An open module that owes its proofs runs them: from where a request stopped them, else with a new
-    // check. Stopped proofs whose document closed or whose module owes a new check end.
     while p.prove_owed.len() < n {
         p.prove_owed.push(false);
     }
@@ -2717,15 +2406,10 @@ pub(package) fn borrowck_pending(
     let pkg = p as *mut loader::Package;
     let mut ow = bfx::Owner::new(pkg);
     let mut ctx = bfi::BorrowCtx::new();
-    // Each module with an editor buffer that passes its borrow check proves its contracts, as a build
-    // that does not skip the proofs (`-fno-prove`) does; another module owes them until it opens
-    // (`Package.prove_owed`). A proof costs far more than a borrow check, and the closed modules would
-    // make each round prove the workspace.
     let proves = (p.cg & bman::CG_NO_PROVE) == 0 && prv::any_contracts(p);
     if p.prove_resume.owner != 0 && !resume_proofs(p, diags, &err, stop, sctx, &mut out) {
         return out;
     }
-    // The summaries of the module in progress; the reported mask stays as it is during the round.
     let mut sz = recur::Summarizer::new(&p.recur.reported);
     ctx.recur = &mut sz;
     for m in 0..p.bc_pending.len().min(n) {
@@ -2738,8 +2422,6 @@ pub(package) fn borrowck_pending(
             return out;
         }
         if err[m] {
-            // The module's own analysis failed: no borrow check is owed until it is analyzed
-            // again, which owes a new one.
             let _ = drop_phase(diags, m, PH_BORROW);
             let _ = drop_phase(diags, m, PH_PROVE);
             p.bc_pending.set(m, false);
@@ -2761,9 +2443,6 @@ pub(package) fn borrowck_pending(
         }
         let proving = proves && ovk[m] >= 0;
         reach_for(p, m);
-        // An engine demand for a released body parses it back and checks the module again; each
-        // retry brings back at least one module. A module parsed back is checked again, and its type
-        // pool starts again: the retry's borrow state is new, since the memos name the old pool's types.
         let mut res = Option::<diag::Errors>::None;
         let mut proofs = Option::<diag::Errors>::None;
         let mut yielded = false;
@@ -2778,7 +2457,6 @@ pub(package) fn borrowck_pending(
             cirv.all_typed = true;
             p.cir = &mut cirv;
             let _ = sz.take();
-            // The proofs read the bodies as the build keeps them: the borrow check lowers into the keep.
             let mut keep = irl::Keep::new();
             if proving {
                 ctx.keep = &mut keep;
@@ -2797,7 +2475,6 @@ pub(package) fn borrowck_pending(
                 p.cir = &mut cirv;
                 proofs = prove_module(p, m, &mut keep, &err, &mut ow, &mut ctx, stop, sctx, &mut back, &mut tmp_hold);
                 p.cir = null;
-                // A stopped proof leaves the check finished and the proofs owed.
                 yielded = proofs.is_none();
                 back = parse_back_demanded(p, &cirv) || back;
                 if back {
@@ -2817,8 +2494,6 @@ pub(package) fn borrowck_pending(
         let had = drop_phase(diags, m, PH_BORROW);
         out.changed = out.changed || had || errs.has_errors() || errs.has_warnings();
         drain_errors(&errs, m as u32, PH_BORROW, diags);
-        // A closed module and one whose borrow check failed have no proofs (a build stops before them);
-        // stopped proofs keep the records of the last ones until they run.
         if !yielded {
             out.changed = drop_phase(diags, m, PH_PROVE) || out.changed;
         }
@@ -2853,16 +2528,6 @@ pub(package) fn borrowck_pending(
     return out;
 }
 
-// The proofs of module `m` (`prv::check_module`), whose borrow check lowered its bodies into `keep`:
-// the reports, None when `stop` asked to stop. A request stops the proofs of the bodies too, and
-// `Package.prove_resume` keeps the rest. They read the modules `m` can name: itself, its import closure
-// and the prelude, which its borrow check found typed without an error (`bc_ready`). The keep
-// first gets every body the proofs read (`prove_reach`), and a module of them with a contract of a
-// function without a body has its syntax back (`Prover::lower_shells` lowers those contracts); the
-// direct-call components are those of the modules a build reports or that state a contract
-// (`driver::emit::check_recursion`). A module parsed back meanwhile sets `back` and gives no proofs:
-// the module is checked again with it held, as after an engine demand.
-// Release closed modules temporarily hydrated for `prove_reach` once the module's proof finishes.
 fn release_tmp_hold(p: &mut loader::Package, tmp_hold: &Vector<usize>, ovk: &Vector<i64>) {
     if tmp_hold.len() == 0 {
         return;
@@ -2878,8 +2543,6 @@ fn release_tmp_hold(p: &mut loader::Package, tmp_hold: &Vector<usize>, ovk: &Vec
     }
 }
 
-// Ensure every module read by `prv::check_module` (`mods` and `keep.kept` plus their closures) has
-// its source text hydrated in `Module.source`.
 fn hydrate_prove_sources(p: &mut loader::Package, keep: &irl::Keep, mods: &Vector<bool>) bool {
     let n = p.modules.len();
     for q in 0..mods.len().min(n) {
@@ -2960,8 +2623,6 @@ fn prove_module(
     return Some(errs);
 }
 
-// Whether module `q` states a contract of a function without a body (an interface's method, an extern
-// function): `Prover::lower_shells` lowers it. A loop's or a block's record (a body node) is none.
 fn shell_owner(p: &loader::Package, q: usize) bool {
     let a = p.modules.at(q).ast.get_ref();
     for c in 0..a.contracts.len() {
@@ -2973,8 +2634,6 @@ fn shell_owner(p: &loader::Package, q: usize) bool {
     return false;
 }
 
-// Whether the stopped proofs (`Package.prove_resume`) read module `q`: it is the proved module, they lower
-// its contracts of functions without a body, or they hold a body of it.
 const fn resume_reads(p: &loader::Package, q: usize) bool {
     let r = &p.prove_resume;
     if r.owner == 0 {
@@ -2991,10 +2650,6 @@ const fn resume_reads(p: &loader::Package, q: usize) bool {
     return false;
 }
 
-// Continue the proofs a request stopped (`Package.prove_resume`), within round `out`: their records
-// (`PH_PROVE`) replace the module's when they end. False when the round ends: `stop` asked to stop again
-// (the rest stays). A module whose analysis failed (`err`) runs none; an engine demand during them owes
-// the module a new check.
 fn resume_proofs(
     p: &mut loader::Package,
     diags: &mut Vector<DiagRec>,
@@ -3036,14 +2691,6 @@ fn resume_proofs(
     return true;
 }
 
-// Lower into `keep` every body the proofs of its bodies read, as the borrow pass lowers it: every
-// function or method a kept body calls or names as a value, through the bodies those lower, and every
-// `invariant` method and `@counter` guard of a struct of the modules `mods` marks, which the proofs
-// unfold where a value of the type is. A module whose analysis failed (`err`) or that is not typed gives
-// none. The bodies lowered here stay in `Package.prove_cache`, which gives them to the next proofs. A
-// released module is parsed back and held across rounds (`hold_bodies`), as an engine demand holds it,
-// and sets `back`. False when `stop(sctx, false)`, polled before each lowering, asked to stop: the cache
-// makes the lowerings few, and a request waits for them.
 fn prove_reach(
     p: &mut loader::Package,
     keep: &mut irl::Keep,
@@ -3088,7 +2735,6 @@ fn prove_reach(
     let mut pc_bytes = p.prove_cache.retained_bytes();
     let mut scanned: usize = 0;
     let mut done = true;
-    // Each round lowers at least one item, each once.
     for _ in 0..nitems + 1 {
         for i in scanned..keep.kept.len() {
             let b = &keep.kept.at(i).body;
@@ -3109,7 +2755,6 @@ fn prove_reach(
         if round.len() == 0 {
             break;
         }
-        // A module's items are contiguous in the index: the sort groups them, one checker each.
         round.sort();
         let mut i: usize = 0;
         while i < round.len() {
@@ -3122,7 +2767,6 @@ fn prove_reach(
                 i = j;
                 continue;
             }
-            // The cache gives the bodies it holds; the others lower, and the cache takes them.
             let mut low = Vector::<NodeId>::new();
             for x in i..j {
                 let node = p.idx().items.at(round[x] as usize).node;
@@ -3181,19 +2825,14 @@ fn prove_reach(
     return done;
 }
 
-/// Bound on per-package cached proof lowerings (`Package.prove_cache`): keeps repeated edits of an
-/// open file fast without letting a high-level module pin 150+ MiB of transitive Core IR forever.
 const PROVE_CACHE_MAX: usize = 4 * 1024 * 1024;
 
-/// Drop cached proof lowerings of `p` (e.g. when a root has no open documents left).
 pub(package) fn clear_prove_cache(p: &mut loader::Package) {
     if p.prove_cache.kept.len() != 0 {
         p.prove_cache = irl::Keep::new();
     }
 }
 
-// Copy the cached lowering of function `node` of module `q` (`Package.prove_cache`) and those of its
-// closures into `keep`: false when the cache holds none.
 fn prove_cached(p: &loader::Package, keep: &mut irl::Keep, q: ModuleId, node: NodeId) bool {
     let c = &p.prove_cache;
     let mut work = Vector::<u64>::new();
@@ -3203,7 +2842,6 @@ fn prove_cached(p: &loader::Package, keep: &mut irl::Keep, q: ModuleId, node: No
             return false;
         },
     }
-    // Each step copies one body: the closures are at most every body the cache holds.
     for _ in 0..c.kept.len() + 1 {
         if work.len() == 0 {
             break;
@@ -3219,8 +2857,6 @@ fn prove_cached(p: &loader::Package, keep: &mut irl::Keep, q: ModuleId, node: No
     return true;
 }
 
-// Drop the cached proof lowerings (`Package.prove_cache`) of the modules `gone` marks: their analysis
-// changes.
 fn prove_cache_drop(p: &mut loader::Package, gone: &Vector<bool>) {
     let mut old = replace(&mut p.prove_cache, irl::Keep::new());
     for i in 0..old.kept.len() {
@@ -3231,8 +2867,6 @@ fn prove_cache_drop(p: &mut loader::Package, gone: &Vector<bool>) {
     }
 }
 
-// Queue function `node` of module `m` for `prove_reach`, once: a function or a method item whose body
-// the keep does not hold.
 fn prove_queue(
     p: &loader::Package,
     keep: &irl::Keep,
@@ -3252,9 +2886,6 @@ fn prove_queue(
     round.push(it);
 }
 
-// Does module `m` declare a `@tail_recurse` function while the coroutine runtime is loaded? Its borrow
-// check lowers with the build's cancellation checks (`reach_for`): a check after a self call is one of
-// its errors (`it can accept a task cancellation`), and no other record depends on the checks.
 fn reach_reads(p: &loader::Package, m: usize) bool {
     let a = p.modules.at(m).ast.get_ref();
     for k in 0..a.attrs.len() {
@@ -3265,8 +2896,6 @@ fn reach_reads(p: &loader::Package, m: usize) bool {
     return false;
 }
 
-// Lower module `m` with the reachability the last solve left (`reach_settle`) when it reads it,
-// else without.
 fn reach_for(p: &mut loader::Package, m: usize) {
     if !reach_reads(p, m) {
         reach_off(p);
@@ -3277,8 +2906,6 @@ fn reach_for(p: &mut loader::Package, m: usize) {
     p.cancel_state = 1;
 }
 
-// Whether any lint-wanted module of `p` reads coroutine reachability (`@tail_recurse`/`@tail_call`
-// with `std::parallel::runtime` loaded). Packages without one skip `co_scan` entirely.
 fn any_reach_reader(p: &mut loader::Package, root_file: str, lint_dir: str) bool {
     if p.find("std::parallel::runtime") < 0 {
         return false;
@@ -3291,9 +2918,6 @@ fn any_reach_reader(p: &mut loader::Package, root_file: str, lint_dir: str) bool
     return false;
 }
 
-// After an analysis round changed a reachability scan, while a module the root borrow checks reads
-// the reachability (`reach_reads`): solve it over the retained scans, and when the answer changed
-// (`tuc::reach_fold`) every such module owes its borrow check again, with its bodies live.
 fn reach_settle(p: &mut loader::Package, root_file: str, lint_dir: str, st: &mut RecompileStats) {
     let n = p.modules.len();
     let mut readers = Vector::<usize>::new();
@@ -3303,10 +2927,8 @@ fn reach_settle(p: &mut loader::Package, root_file: str, lint_dir: str, st: &mut
         }
     }
     if readers.len() == 0 {
-        return; // solved once a reader appears: its own analysis marks the scans changed
+        return;
     }
-    // First time a reader appeared after skipping `co_scan`: hydrate released modules briefly,
-    // scan all modules, then release closed modules again.
     if !p.reach_scanned || p.reach_scans.len() < n {
         let mut all = Vector::<bool>::new();
         let mut temp = Vector::<bool>::new();
@@ -3351,7 +2973,6 @@ fn reach_settle(p: &mut loader::Package, root_file: str, lint_dir: str, st: &mut
     gone.resize_default(n);
     for i in 0..readers.len() {
         let m = readers[i];
-        // Its lowering reads the reachability.
         gone.set(m, true);
         if p.bc_pending[m] {
             continue;
@@ -3365,15 +2986,11 @@ fn reach_settle(p: &mut loader::Package, root_file: str, lint_dir: str, st: &mut
     prove_cache_drop(p, &gone);
 }
 
-// Lower without the reachability: no cancellation check, a preemption tick in every loop (an
-// analysis outside the borrow round sees what the build's type check sees).
 const fn reach_off(p: &mut loader::Package) {
     p.co_state = 0;
     p.cancel_state = 0;
 }
 
-// The reachability scans (`Package::co_scan`) of the modules `set` marks, analyzed now with their
-// bodies live; every other module keeps its scan. A stopped API request leaves the scans incomplete.
 fn rescan_reach(p: &mut loader::Package, set: &Vector<bool>) {
     let n = p.modules.len();
     while p.reach_scans.len() < n {
@@ -3395,9 +3012,6 @@ fn rescan_reach(p: &mut loader::Package, set: &Vector<bool>) {
     }
 }
 
-// The unbounded-recursion check (`ir::recursion`) over the summaries of every reported module that
-// owes no borrow check (a module that owes one has a stale summary or none): its records
-// (`PH_RECUR`) replace the previous ones. True when there were records before or after.
 fn recur_check(p: &mut loader::Package, diags: &mut Vector<DiagRec>) bool {
     let n = p.modules.len();
     let mut on = Vector::<bool>::with_capacity(n);
@@ -3415,8 +3029,6 @@ fn recur_check(p: &mut loader::Package, diags: &mut Vector<DiagRec>) bool {
     return had || reps.len() != 0;
 }
 
-/// True when the borrow round has a runnable check left: a borrow check, the check of an open module
-/// that owes its proofs (`ov_files` names the open documents), or the recursion check.
 pub(package) fn borrowck_runnable(p: &mut loader::Package, diags: &Vector<DiagRec>, ov_files: &Vector<str>) bool {
     if p.recur.stale {
         return true;
@@ -3472,7 +3084,6 @@ pub(package) fn borrowck_runnable(p: &mut loader::Package, diags: &Vector<DiagRe
     return false;
 }
 
-/// Saved module state for a lightweight completion probe (`probe_begin`/`probe_end`).
 pub(package) struct ProbeSave {
     pub(package) ok: bool,
     pub(package) ast: Ast,
@@ -3483,9 +3094,8 @@ pub(package) struct ProbeSave {
     pub(package) rel_restore: Vector<u32>,
 }
 
-/// Temporarily parse, filter, resolve, and typecheck ONLY module `mi` with `synth` for completion.
-/// Leaves all other modules, package/item indexes, unused-item state, and body arenas untouched.
-/// When `ok` is true, the caller MUST call `probe_end` to restore the original module in O(1).
+/// Temporarily replace module `mi` with synthesized probe source `synth` for completion analysis.
+/// Caller must always pair with `probe_end` to restore the original AST, source, and release state.
 pub(package) fn probe_begin(p: &mut loader::Package, target: i32, mi: usize, synth: str) ProbeSave {
     let mut sv = ProbeSave {
         ok: false,
@@ -3574,7 +3184,6 @@ pub(package) fn probe_begin(p: &mut loader::Package, target: i32, mi: usize, syn
     return sv;
 }
 
-/// Restore module `mi` after `probe_begin` in O(1).
 pub(package) fn probe_end(p: &mut loader::Package, mi: usize, mut sv: ProbeSave) {
     if sv.ok {
         let _ = replace(p.modules[mi].ast.get_mut(), replace(&mut sv.ast, Ast::new(0)));
@@ -3589,7 +3198,6 @@ pub(package) fn probe_end(p: &mut loader::Package, mi: usize, mut sv: ProbeSave)
     }
 }
 
-// Per module: its analysis reported an error.
 fn analysis_errors(p: &loader::Package, diags: &Vector<DiagRec>) Vector<bool> {
     let n = p.modules.len();
     let mut err = Vector::<bool>::new();
@@ -3603,8 +3211,6 @@ fn analysis_errors(p: &loader::Package, diags: &Vector<DiagRec>) Vector<bool> {
     return err;
 }
 
-// The instruction set the driver builds for `target` without `--arch`: the system's usual one, else the
-// host's.
 const fn target_arch(target: i32) i32 {
     let d = tgt::os(target).isa_default;
     if d >= 0 {
@@ -3613,8 +3219,6 @@ const fn target_arch(target: i32) i32 {
     return unsafe shim::sc_host_arch();
 }
 
-// SC_LSP_STATS=1: one line per analysis round on stderr: the module counts by body ownership,
-// the retained bytes, the round's time and its parse-back work.
 fn stats_line(p: &loader::Package, what: str, t0: i64, st: &RecompileStats) {
     if stdlib::getenv("SC_LSP_STATS") == null {
         return;

@@ -1,33 +1,27 @@
-// The x86-64 instruction table: one row per instruction form, read by the assembler and the
-// disassembler (`x64asm`) and checked against every instruction the code generator's encoder (`x64`)
-// emits and every one the intrinsics (`x64intrin`) use. A row is a mnemonic (AT&T, without its size
-// suffix), the opcode bytes, a mandatory prefix, the ModRM digit, the operand sizes it takes, flags, the
-// VEX or EVEX form, and up to four operand kinds in Intel order (destination first). An instruction is
-// a row, an operand size, a condition (for `j<cc>`, `set<cc>`, `cmov<cc>`), an EVEX mask and its
-// operands; it encodes to bytes and decodes back.
+// x86-64 instruction table, encoder, and decoder shared by `target::x64asm` and encoder validation.
+// Each `Row` stores an unsuffixed AT&T mnemonic, 1–3 opcode bytes, mandatory prefix, ModRM digit
+// (`D_*`), size bitmask, flags (`F_*`), VEX/EVEX descriptor (`vx`), and up to 4 operand kinds in
+// Intel order (destination first). `decode` re-encodes to guarantee canonical round-trip bytes.
 import target::x64 as x;
 import ast::ast as ast;
 
 pub(package) struct Row {
     pub(package) mn: str<'static>,
-    pub(package) op: u32, // 1 to 3 opcode bytes (`0F`, `0F 38`, `0F 3A` escapes included)
-    pub(package) pfx: u8, // a mandatory prefix: 0x66, 0xF2, 0xF3, 0 for none
-    pub(package) dig: u8, // the ModRM.reg digit, or `D_*`
-    pub(package) sz: u8, // the operand sizes it takes: a bit per size (`SB` .. `SQ`), 0 for none
-    pub(package) fl: u8, // `F_*`
-    pub(package) vx: u16, // the VEX or EVEX form (`VEX`, `EVEX` and their fields), 0 for none
-    pub(package) ops: u32, // operand kinds, one byte each from the low byte, 0 ends
+    pub(package) op: u32,
+    pub(package) pfx: u8,
+    pub(package) dig: u8,
+    pub(package) sz: u8,
+    pub(package) fl: u8,
+    pub(package) vx: u16,
+    pub(package) ops: u32,
 }
 
 extend Row as Copy {}
 
-/// ModRM.reg is an operand (a register kind of the reg field), or there is no ModRM.
-pub(package) const D_REG: u8 = 0x10;
-pub(package) const D_NONE: u8 = 0x20;
-/// A ModRM byte the opcode fixes (`0F 01 D0`): `D_FIX | index into FIXED`.
-pub(package) const D_FIX: u8 = 0x40;
+pub(package) const D_REG: u8 = 0x10; /// ModRM.reg holds a register operand
+pub(package) const D_NONE: u8 = 0x20; /// instruction has no ModRM byte
+pub(package) const D_FIX: u8 = 0x40; /// fixed ModRM byte: `D_FIX | index into FIXED`
 
-/// Operand sizes.
 pub(package) const SB: u8 = 1;
 pub(package) const SW: u8 = 2;
 pub(package) const SL: u8 = 4;
@@ -35,21 +29,15 @@ pub(package) const SQ: u8 = 8;
 pub(package) const SWLQ: u8 = 14;
 pub(package) const SLQ: u8 = 12;
 
-/// Flags.
-pub(package) const F_D64: u8 = 1; // 64 bits by default (push, pop, call, jmp): no REX.W
-pub(package) const F_NOSFX: u8 = 2; // the mnemonic takes no size suffix
-pub(package) const F_CC: u8 = 4; // the condition (the mnemonic's tail) adds to the opcode's low nibble
-pub(package) const F_OR: u8 = 8; // the register adds to the opcode's low 3 bits (`+r`)
-pub(package) const F_LOCK: u8 = 64; // takes a `lock` prefix
+pub(package) const F_D64: u8 = 1; /// default 64-bit operand size (no REX.W)
+pub(package) const F_NOSFX: u8 = 2; /// mnemonic takes no AT&T size suffix
+pub(package) const F_CC: u8 = 4; /// condition code adds to opcode low nibble
+pub(package) const F_OR: u8 = 8; /// register low 3 bits add to opcode (`+r`)
+pub(package) const F_LOCK: u8 = 64; /// accepts `lock` prefix
 
-/// The VEX and EVEX forms: the prefix, its W and L fields (the map is the opcode's escape, pp the
-/// mandatory prefix), the EVEX 8-bit displacement's scale, masking, and the other operand orders LLVM
-/// takes for a 2-byte VEX prefix.
 pub(package) const VEX: u16 = 1;
 pub(package) const EVEX: u16 = 2;
 pub(package) const W1: u16 = 4;
-/// The 8-bit displacement's scale (N): the vector length shifted right by 0 to 3 (`N0` .. `N3`), or 1,
-/// 2, 4, 8, 16, 32 bytes (`N4` .. `N9`).
 pub(package) const N1: u16 = 1 << 3;
 pub(package) const N2: u16 = 2 << 3;
 pub(package) const N3: u16 = 3 << 3;
@@ -58,83 +46,76 @@ pub(package) const N5: u16 = 5 << 3;
 pub(package) const N6: u16 = 6 << 3;
 pub(package) const N7: u16 = 7 << 3;
 pub(package) const N9: u16 = 9 << 3;
-pub(package) const MK: u16 = 1 << 7; // takes a mask
-pub(package) const MZ: u16 = 1 << 8; // takes zeroing under a mask
-pub(package) const MR: u16 = 1 << 9; // needs a mask
-pub(package) const L1: u16 = 1 << 10; // 256 bits
-pub(package) const L2: u16 = 2 << 10; // 512 bits
-/// The two sources (vvvv and ModRM.rm) swap when only rm needs REX.B: a 2-byte VEX prefix; `SWPC` for
-/// a compare whose predicate (`imm & 7`) is 0, 3, 4 or 7 only.
-pub(package) const SWP: u16 = 1 << 12;
-pub(package) const SWPC: u16 = 1 << 13;
-/// A register-to-register move the next row also encodes, with the operands in the other ModRM fields:
-/// that row takes it when this one would need the 3-byte VEX prefix and that one not.
-pub(package) const MV: u16 = 1 << 14;
+pub(package) const MK: u16 = 1 << 7;
+pub(package) const MZ: u16 = 1 << 8;
+pub(package) const MR: u16 = 1 << 9;
+pub(package) const L1: u16 = 1 << 10;
+pub(package) const L2: u16 = 2 << 10;
+pub(package) const SWP: u16 = 1 << 12; /// swap vvvv/rm when only rm needs REX.B for 2-byte VEX
+pub(package) const SWPC: u16 = 1 << 13; /// like `SWP`, for compares with predicate `imm & 7` in {0, 3, 4, 7}
+pub(package) const MV: u16 = 1 << 14; /// next row encodes the swapped ModRM reg-reg move for 2-byte VEX
 
-/// Operand kinds.
 pub(package) struct K {}
 
 extend K {
-    pub(package) const R: u8 = 1; // a general register of the operand size, in ModRM.reg
-    pub(package) const RM: u8 = 2; // a general register of the operand size or memory, in ModRM.rm
-    pub(package) const M: u8 = 3; // memory, in ModRM.rm
-    pub(package) const O: u8 = 4; // a general register of the operand size in the opcode (`+r`)
-    pub(package) const RM8: u8 = 5; // a byte register or memory
+    pub(package) const R: u8 = 1;
+    pub(package) const RM: u8 = 2;
+    pub(package) const M: u8 = 3;
+    pub(package) const O: u8 = 4;
+    pub(package) const RM8: u8 = 5;
     pub(package) const RM16: u8 = 6;
     pub(package) const RM32: u8 = 7;
-    pub(package) const R32: u8 = 8; // a 32-bit register in ModRM.reg
-    pub(package) const X: u8 = 9; // an xmm register in ModRM.reg
-    pub(package) const XM: u8 = 10; // an xmm register or memory in ModRM.rm
-    pub(package) const XR: u8 = 11; // an xmm register in ModRM.rm
-    pub(package) const Y: u8 = 12; // a ymm register in ModRM.reg
+    pub(package) const R32: u8 = 8;
+    pub(package) const X: u8 = 9;
+    pub(package) const XM: u8 = 10;
+    pub(package) const XR: u8 = 11;
+    pub(package) const Y: u8 = 12;
     pub(package) const YM: u8 = 13;
-    pub(package) const Z: u8 = 14; // a zmm register in ModRM.reg
+    pub(package) const Z: u8 = 14;
     pub(package) const ZM: u8 = 15;
-    pub(package) const I8: u8 = 16; // an 8-bit immediate
-    pub(package) const IS8: u8 = 17; // an 8-bit immediate sign-extended to the operand size
-    pub(package) const IZ: u8 = 18; // an immediate of the operand size, 32 bits for 64 (sign-extended)
-    pub(package) const I64: u8 = 19; // a 64-bit immediate
-    pub(package) const CL: u8 = 20; // `%cl`
-    pub(package) const ONE: u8 = 21; // `$1`
-    pub(package) const ACC: u8 = 22; // the accumulator of the operand size
-    pub(package) const REL8: u8 = 23; // a branch target
+    pub(package) const I8: u8 = 16;
+    pub(package) const IS8: u8 = 17;
+    pub(package) const IZ: u8 = 18;
+    pub(package) const I64: u8 = 19;
+    pub(package) const CL: u8 = 20;
+    pub(package) const ONE: u8 = 21;
+    pub(package) const ACC: u8 = 22;
+    pub(package) const REL8: u8 = 23;
     pub(package) const REL32: u8 = 24;
-    pub(package) const IND: u8 = 25; // `*` and a 64-bit register or memory: an indirect branch target
-    pub(package) const XV: u8 = 26; // an xmm register in VEX.vvvv
+    pub(package) const IND: u8 = 25;
+    pub(package) const XV: u8 = 26;
     pub(package) const YV: u8 = 27;
     pub(package) const ZV: u8 = 28;
-    pub(package) const YR: u8 = 29; // a ymm register in ModRM.rm
+    pub(package) const YR: u8 = 29;
     pub(package) const ZR: u8 = 30;
-    pub(package) const KR: u8 = 31; // a mask register in ModRM.reg
-    pub(package) const KRM: u8 = 32; // a mask register in ModRM.rm
-    pub(package) const KV: u8 = 33; // a mask register in VEX.vvvv
-    pub(package) const R64: u8 = 34; // a 64-bit register in ModRM.reg
-    pub(package) const RR32: u8 = 35; // a 32-bit register in ModRM.rm
+    pub(package) const KR: u8 = 31;
+    pub(package) const KRM: u8 = 32;
+    pub(package) const KV: u8 = 33;
+    pub(package) const R64: u8 = 34;
+    pub(package) const RR32: u8 = 35;
     pub(package) const RR64: u8 = 36;
-    pub(package) const RM64: u8 = 37; // a 64-bit register or memory
-    pub(package) const XI4: u8 = 38; // an xmm register in the immediate's high 4 bits
+    pub(package) const RM64: u8 = 37;
+    pub(package) const XI4: u8 = 38;
     pub(package) const YI4: u8 = 39;
-    pub(package) const X0: u8 = 40; // `%xmm0`, implied
-    pub(package) const VSX: u8 = 41; // memory with an xmm index (VSIB)
+    pub(package) const X0: u8 = 40;
+    pub(package) const VSX: u8 = 41;
     pub(package) const VSY: u8 = 42;
     pub(package) const VSZ: u8 = 43;
-    pub(package) const RV: u8 = 44; // a general register of the operand size in VEX.vvvv
-    pub(package) const T: u8 = 45; // a tile register (AMX) in ModRM.reg
-    pub(package) const TR: u8 = 46; // a tile register in ModRM.rm
-    pub(package) const TV: u8 = 47; // a tile register in VEX.vvvv
-    pub(package) const MS: u8 = 48; // memory with an index register (a SIB byte: AMX's base and stride)
+    pub(package) const RV: u8 = 44;
+    pub(package) const T: u8 = 45;
+    pub(package) const TR: u8 = 46;
+    pub(package) const TV: u8 = 47;
+    pub(package) const MS: u8 = 48;
 }
 
 const fn r(mn: str<'static>, op: u32, pfx: u8, dig: u8, sz: u8, fl: u8, ops: u32) Row {
     return Row { mn: mn, op: op, pfx: pfx, dig: dig, sz: sz, fl: fl, vx: 0, ops: ops };
 }
 
-// A VEX row on general registers (BMI1, BMI2): 32 or 64 bits by VEX.W, a size suffix.
 const fn vg(mn: str<'static>, op: u32, pfx: u8, dig: u8, ops: u32) Row {
     return Row { mn: mn, op: op, pfx: pfx, dig: dig, sz: SLQ, fl: 0, vx: VEX, ops: ops };
 }
 
-// A VEX or EVEX row.
 const fn v(mn: str<'static>, op: u32, pfx: u8, dig: u8, vx: u16, ops: u32) Row {
     return Row { mn: mn, op: op, pfx: pfx, dig: dig, sz: 0, fl: F_NOSFX, vx: vx, ops: ops };
 }
@@ -155,15 +136,13 @@ pub(package) const fn k4(a: u8, b: u8, c: u8, d: u8) u32 {
     return k3(a, b, c) | d as u32 << 24;
 }
 
-/// Operand kind `i` of `ops`, 0 past the last.
+/// Return operand kind `i` packed in `ops`, or `0` past the last operand.
 pub(package) const fn kind_at(ops: u32, i: u32) u8 {
     return (ops >> i * 8 & 0xFF) as u8;
 }
 
-// The fixed ModRM bytes of the `D_FIX` rows.
 const FIXED: [u8; 7] = [0xD0, 0xF9, 0xF0, 0xE8, 0xF8, 0x00, 0xC0];
 
-/// The fixed ModRM byte of a `D_FIX` row.
 pub(package) const fn fixed_modrm(dig: u8) u8 {
     let f: []u8 = FIXED;
     return f[(dig & 0xF) as usize];
@@ -358,14 +337,11 @@ pub(package) const ROWS: [Row; 1341] = [
     r("tzcnt", 0xFBC, 0xF3, D, SWLQ, 0, k2(K::R, K::RM)),
     r("lzcnt", 0xFBD, 0xF3, D, SWLQ, 0, k2(K::R, K::RM)),
     r("popcnt", 0xFB8, 0xF3, D, SWLQ, 0, k2(K::R, K::RM)),
-    // MOVBE: a load or store with its bytes reversed.
     r("movbe", 0xF38F0, 0, D, SWLQ, 0, k2(K::R, K::M)),
     r("movbe", 0xF38F1, 0, D, SWLQ, 0, k2(K::M, K::R)),
-    // SSE4.2 CRC32C of 1 to 8 bytes into a 32-bit (64-bit for 8 bytes) accumulator.
     r("crc32", 0xF38F0, 0xF2, D, SB, 0, k2(K::R32, K::RM8)),
     r("crc32", 0xF38F1, 0xF2, D, SW | SL, 0, k2(K::R32, K::RM)),
     r("crc32", 0xF38F1, 0xF2, D, SQ, 0, k2(K::R64, K::RM)),
-    // BMI1 and BMI2.
     vg("andn", 0xF38F2, 0, D, k3(K::R, K::RV, K::RM)),
     vg("bextr", 0xF38F7, 0, D, k3(K::R, K::RM, K::RV)),
     vg("blsr", 0xF38F3, 0, 1, k2(K::RV, K::RM)),
@@ -527,7 +503,6 @@ pub(package) const ROWS: [Row; 1341] = [
     r("pextrw", 0xFC5, 0x66, D, 0, F_NOSFX, k3(K::R32, K::XR, K::I8)),
     r("pextrd", 0xF3A16, 0x66, D, SL, F_NOSFX, k3(K::RM, K::X, K::I8)),
     r("pextrq", 0xF3A16, 0x66, D, SQ, F_NOSFX, k3(K::RM, K::X, K::I8)),
-    // The AVX-512 forms the code generator's 64-byte vectors take beyond the intrinsics' rows below.
     v("vpandd", 0xFDB, 0x66, D, EVEX | L2 | MK | MZ, k3(K::Z, K::ZV, K::ZM)),
     v("vpclmulqdq", 0xF3A44, 0x66, D, VEX, k4(K::X, K::XV, K::XM, K::I8)),
     v("vpclmulqdq", 0xF3A44, 0x66, D, VEX | L1, k4(K::Y, K::YV, K::YM, K::I8)),
@@ -554,14 +529,12 @@ pub(package) const ROWS: [Row; 1341] = [
     v("vpsrad", 0xF72, 0x66, 4, EVEX | L2 | MK | MZ, k3(K::ZV, K::ZM, K::I8)),
     v("vpermq", 0xF3A00, 0x66, D, EVEX | W1 | L2 | MK | MZ, k3(K::Z, K::ZM, K::I8)),
     v("vshufi64x2", 0xF3A43, 0x66, D, EVEX | W1 | L2 | MK | MZ, k4(K::Z, K::ZV, K::ZM, K::I8)),
-    // SSE, AVX and AVX-512 for the intrinsics, derived from LLVM's encodings.
     r("aesdec", 0xF38DE, 0x66, D, 0, F_NOSFX, k2(K::X, K::XM)),
     r("aesdeclast", 0xF38DF, 0x66, D, 0, F_NOSFX, k2(K::X, K::XM)),
     r("aesenc", 0xF38DC, 0x66, D, 0, F_NOSFX, k2(K::X, K::XM)),
     r("aesenclast", 0xF38DD, 0x66, D, 0, F_NOSFX, k2(K::X, K::XM)),
     r("aesimc", 0xF38DB, 0x66, D, 0, F_NOSFX, k2(K::X, K::XM)),
     r("aeskeygenassist", 0xF3ADF, 0x66, D, 0, F_NOSFX, k3(K::X, K::XM, K::I8)),
-    // The SHA extensions (SHA-1 and SHA-256 rounds and message schedules).
     r("sha1rnds4", 0xF3ACC, 0, D, 0, F_NOSFX, k3(K::X, K::XM, K::I8)),
     r("sha1nexte", 0xF38C8, 0, D, 0, F_NOSFX, k2(K::X, K::XM)),
     r("sha1msg1", 0xF38C9, 0, D, 0, F_NOSFX, k2(K::X, K::XM)),
@@ -572,8 +545,6 @@ pub(package) const ROWS: [Row; 1341] = [
     v("vsha512msg1", 0xF38CC, 0xF2, D, VEX | L1, k2(K::Y, K::XR)),
     v("vsha512msg2", 0xF38CD, 0xF2, D, VEX | L1, k2(K::Y, K::YR)),
     v("vsha512rnds2", 0xF38CB, 0xF2, D, VEX | L1, k3(K::Y, K::YV, K::XR)),
-    // AMX-TILE and AMX-INT8: the tile configuration, tile loads and stores, and the byte dot products
-    // (`tdpbssd`: signed by signed; `sud` signed by unsigned, `usd`, `uud`).
     v("ldtilecfg", 0xF3849, 0, 0, VEX, k1(K::M)),
     v("sttilecfg", 0xF3849, 0x66, 0, VEX, k1(K::M)),
     v("tilerelease", 0xF3849, 0, D_FIX | 6, VEX, 0),
@@ -1524,27 +1495,19 @@ pub(package) const ROWS: [Row; 1341] = [
     v("vzeroupper", 0xF77, 0, N, VEX, 0),
 ];
 
-// ---- Instructions ----
-
-/// No register.
 pub(package) const NOREG: u8 = x::NOREG;
-/// ah, ch, dh, bh: 16 + their encoding (4 to 7). An instruction with a REX prefix cannot name them.
-pub(package) const AH: u8 = 20;
+pub(package) const AH: u8 = 20; /// high-byte regs `ah..bh` encode as `16 + (4..7)` and are invalid with REX
 
-/// An instruction in Intel operand order: its row, operand size (1, 2, 4 or 8 bytes; 0 for a row
-/// without one), condition (`x::CC_*`, for an `F_CC` row), prefixes, the EVEX mask register (0 for
-/// none) and zeroing, a register per operand position (a byte each in `regs`; ACC and CL hold theirs),
-/// the memory operand at position `mem_at` (`NOMEM` for none; a VSIB operand's index is a vector
-/// register), and the immediate or the branch target's offset from the instruction's start.
+/// Instruction instance in Intel operand order (`regs` packs 1 byte per operand; `mem_at == NOMEM` when memory-free; `disp` forces 0=shortest, 8, or 32-bit width).
 pub(package) struct Ins {
     pub(package) row: u32,
     pub(package) sz: u8,
     pub(package) cc: u8,
     pub(package) lock: bool,
-    pub(package) data16: u8, // 0x66 prefixes past the one the operand size needs (`data16`)
-    pub(package) rexw: bool, // REX.W where the operand size does not need it (`rex64`)
-    pub(package) disp: u8, // a displacement or branch offset of this many bits where another would do: 0 (the shortest), 8 or 32
-    pub(package) seg: u8, // a segment override prefix byte, 0 for none
+    pub(package) data16: u8,
+    pub(package) rexw: bool,
+    pub(package) disp: u8,
+    pub(package) seg: u8,
     pub(package) kmask: u8,
     pub(package) zero: bool,
     pub(package) regs: u32,
@@ -1577,7 +1540,6 @@ extend Ins {
         };
     }
 
-    /// The register at operand position `i`.
     pub(package) const fn reg(self: &Self, i: u32) u8 {
         return (self.regs >> i * 8 & 0xFF) as u8;
     }
@@ -1587,8 +1549,7 @@ extend Ins {
     }
 }
 
-/// Where an encoding's 32-bit RIP displacement or branch offset lies from the instruction's start
-/// (`NOFIELD` for none), and the instruction's length.
+/// Encoding metadata returned by `encode`: `field` is the 32-bit RIP/branch displacement offset (`NOFIELD` if none).
 pub(package) struct Enc {
     pub(package) field: u32,
     pub(package) len: u32,
@@ -1602,8 +1563,6 @@ extend Enc {
     }
 }
 
-/// The size in bytes of the general register an operand of kind `k` names at operand size `sz`, 0 for
-/// a kind that names none.
 pub(package) const fn gp_size(k: u8, sz: u8) u8 {
     return switch k {
         K::R | K::RM | K::O | K::ACC | K::RV => sz,
@@ -1615,12 +1574,10 @@ pub(package) const fn gp_size(k: u8, sz: u8) u8 {
     };
 }
 
-/// Whether kind `k` is in ModRM.reg.
 pub(package) const fn in_reg(k: u8) bool {
     return k == K::R || k == K::R32 || k == K::R64 || k == K::X || k == K::Y || k == K::Z || k == K::KR || k == K::T;
 }
 
-/// Whether kind `k` is in ModRM.rm.
 pub(package) const fn in_rm(k: u8) bool {
     return switch k {
         K::RM | K::M | K::RM8 | K::RM16 | K::RM32 | K::RM64 | K::RR32 | K::RR64 | K::XM | K::XR | K::YM | K::YR | K::ZM | K::ZR | K::KRM | K::IND | K::VSX | K::VSY | K::VSZ | K::TR | K::MS => true,
@@ -1628,27 +1585,22 @@ pub(package) const fn in_rm(k: u8) bool {
     };
 }
 
-/// Whether kind `k` is in ModRM.rm and memory only.
 pub(package) const fn mem_only(k: u8) bool {
     return k == K::M || k == K::VSX || k == K::VSY || k == K::VSZ || k == K::MS;
 }
 
-/// Whether kind `k` is in ModRM.rm and a register only.
 pub(package) const fn reg_only(k: u8) bool {
     return k == K::XR || k == K::YR || k == K::ZR || k == K::KRM || k == K::RR32 || k == K::RR64 || k == K::TR;
 }
 
-/// Whether kind `k` is in VEX.vvvv.
 pub(package) const fn in_vvvv(k: u8) bool {
     return k == K::XV || k == K::YV || k == K::ZV || k == K::KV || k == K::RV || k == K::TV;
 }
 
-/// Whether kind `k` names a mask register.
 pub(package) const fn is_kreg(k: u8) bool {
     return k == K::KR || k == K::KRM || k == K::KV;
 }
 
-// Whether operand kinds `ops` hold one in ModRM.rm.
 const fn has_rm(ops: u32) bool {
     for i in 0..4u32 {
         if in_rm(kind_at(ops, i)) {
@@ -1658,12 +1610,10 @@ const fn has_rm(ops: u32) bool {
     return false;
 }
 
-/// Whether kind `k` names a tile register.
 pub(package) const fn is_treg(k: u8) bool {
     return k == K::T || k == K::TR || k == K::TV;
 }
 
-/// The vector register width in bytes kind `k` names (a VSIB operand's index), 0 for none.
 pub(package) const fn vec_size(k: u8) u32 {
     return switch k {
         K::X | K::XM | K::XR | K::XV | K::XI4 | K::X0 | K::VSX => 16u32,
@@ -1673,12 +1623,10 @@ pub(package) const fn vec_size(k: u8) u32 {
     };
 }
 
-/// Whether kind `k` is a VSIB memory operand.
 pub(package) const fn is_vsib(k: u8) bool {
     return k == K::VSX || k == K::VSY || k == K::VSZ;
 }
 
-// The VEX and EVEX map of opcode `op` (its escape bytes).
 const fn map_of(op: u32) u32 {
     return switch op >> 8 {
         0x0F38 => 2u32,
@@ -1687,7 +1635,6 @@ const fn map_of(op: u32) u32 {
     };
 }
 
-// The EVEX 8-bit displacement's scale of row form `vx`.
 const fn disp8_scale(vx: u16) i32 {
     let c = vx as i32 >> 3 & 15;
     if c < 4 {
@@ -1696,13 +1643,11 @@ const fn disp8_scale(vx: u16) i32 {
     return 1i32 << c - 4;
 }
 
-// Whether the swap of `SWPC` applies to predicate `imm`.
 const fn swaps_pred(imm: i64) bool {
     let p = imm & 7;
     return p == 0 || p == 3 || p == 4 || p == 7;
 }
 
-/// Whether kind `k` is an immediate.
 pub(package) const fn is_imm(k: u8) bool {
     return k == K::I8 || k == K::IS8 || k == K::IZ || k == K::I64;
 }
@@ -1711,20 +1656,16 @@ const fn within(v: i64, lo: i64, hi: i64) bool {
     return v >= lo && v <= hi;
 }
 
-// Bit 3 of register `g`: its REX bit.
 const fn hi(g: u8) u32 {
     return g as u32 >> 3 & 1;
 }
 
-// `n` little-endian bytes of `v` onto `out`.
 fn put(out: &mut Vector<u8>, v: u64, n: u32) {
     for i in 0..n {
         out.push((v >> 8 * i & 0xFF) as u8);
     }
 }
 
-// Whether `v` is an `sz`-byte operand value (signed or unsigned) whose truncation sign-extends from 8
-// bits; `t` gets that byte.
 const fn sext8(v: i64, sz: u8, t: &mut i64) bool {
     if sz < 8 {
         let bits = sz as u32 * 8;
@@ -1739,8 +1680,6 @@ const fn sext8(v: i64, sz: u8, t: &mut i64) bool {
     return within(*t, -128, 127);
 }
 
-// ModRM, SIB and displacement of memory operand `m` with ModRM.reg `rg`; 8-bit displacements count in
-// `n8`-byte units; `disp` forces a width; `vsib`: the index is a vector register, which it needs.
 fn modrm_mem(out: &mut Vector<u8>, rg: u32, m: x::Mem, n8: i32, disp: u8, vsib: bool, st: usize, e: &mut Enc) bool {
     let r3 = (rg & 7) << 3;
     if m.index == x::RSP && !vsib || m.scale > 3 || vsib && (m.index == NOREG || m.index > 15 || m.base == x::RIP) {
@@ -1799,7 +1738,7 @@ fn modrm_mem(out: &mut Vector<u8>, rg: u32, m: x::Mem, n8: i32, disp: u8, vsib: 
     return true;
 }
 
-/// Append the encoding of `n` to `out`; false when its row does not take its operands.
+/// Append binary encoding of `n` to `out` and populate `e`; return false if `n`'s operands violate its row constraints.
 pub(package) fn encode(n: &Ins, out: &mut Vector<u8>, e: &mut Enc) bool {
     let rows: []Row = ROWS;
     let r = rows[n.row as usize];
@@ -1833,7 +1772,6 @@ pub(package) fn encode(n: &Ins, out: &mut Vector<u8>, e: &mut Enc) bool {
         if is_mem && !in_rm(k) || mem_only(k) && !is_mem || reg_only(k) && is_mem {
             return false;
         }
-        // AMX's memory: a SIB byte with an index (the stride), no RIP-relative base.
         if k == K::MS && (n.m.index == NOREG || n.m.base == x::RIP) {
             return false;
         }
@@ -1878,11 +1816,9 @@ pub(package) fn encode(n: &Ins, out: &mut Vector<u8>, e: &mut Enc) bool {
     if n.mem_at != NOMEM && !mem || (n.seg != 0 || n.lock) && !mem || n.lock && (r.fl & F_LOCK) == 0 {
         return false;
     }
-    // `xchg %eax, %eax` zero-extends: 0x90 is `nop`.
     if (r.fl & F_OR) != 0 && r.op == 0x90 && orr == 0 && n.sz == 4 {
         return false;
     }
-    // The sources swap when that gives the 2-byte VEX prefix.
     if (r.vx & (SWP | SWPC)) != 0 && !mem && hi(rmr) == 1 && hi(vvr) == 0 && ((r.vx & SWPC) == 0 || swaps_pred(n.imm)) {
         let t0 = rmr;
         rmr = vvr;
@@ -1908,7 +1844,6 @@ pub(package) fn encode(n: &Ins, out: &mut Vector<u8>, e: &mut Enc) bool {
     if orr != NOREG {
         rex |= hi(orr);
     }
-    // The prefixes in the order GNU as and LLVM give them.
     if n.seg != 0 {
         out.push(n.seg);
     }
@@ -1925,7 +1860,6 @@ pub(package) fn encode(n: &Ins, out: &mut Vector<u8>, e: &mut Enc) bool {
     if ve != 0 {
         let pp = x::pp_of(r.pfx);
         let mp = map_of(r.op);
-        // A row on general registers takes 64 bits by W.
         let w = r.vx as u32 >> 2 & 1 | (r.sz != 0 && n.sz == 8) as u32;
         let l = r.vx as u32 >> 10 & 3;
         let rr = ~rex >> 2 & 1;
@@ -1945,7 +1879,6 @@ pub(package) fn encode(n: &Ins, out: &mut Vector<u8>, e: &mut Enc) bool {
                 out.push((w << 7 | vv << 3 | l << 2 | pp) as u8);
             }
         } else {
-            // A mask where the row takes one, zeroing under one and into a register.
             if n.kmask > 7 || n.kmask != 0 && (r.vx & MK) == 0 || n.kmask == 0 && (r.vx & MR) != 0 || n.zero && ((r.vx & MZ) == 0 || n.kmask == 0 || n.mem_at == 0) {
                 return false;
             }
@@ -1991,7 +1924,6 @@ pub(package) fn encode(n: &Ins, out: &mut Vector<u8>, e: &mut Enc) bool {
                     return false;
                 }
             } else {
-                // No ModRM.rm operand (`tilezero`): rm 0.
                 let rmb: u32 = ast::pick(rmr == NOREG, 0u32, rmr as u32 & 7);
                 out.push((0xC0 | rg << 3 | rmb) as u8);
             }
@@ -2046,7 +1978,6 @@ pub(package) fn encode(n: &Ins, out: &mut Vector<u8>, e: &mut Enc) bool {
     return true;
 }
 
-// The little-endian `n`-byte value at `b[at..]`, sign-extended when `signed`.
 const fn get(b: []u8, at: usize, n: u32, signed: bool) i64 {
     let mut v: u64 = 0;
     for i in 0..n {
@@ -2059,8 +1990,7 @@ const fn get(b: []u8, at: usize, n: u32, signed: bool) i64 {
     return (v << s) as i64 >> s;
 }
 
-/// Decode the instruction at `b[at..]` into `n`: its length, 0 when no row encodes those bytes in the
-/// form the assembler gives them.
+/// Decode one instruction at `b[at..]` into `n`, returning byte length or `0` when no row round-trips identically to `b[at..]`.
 pub(package) fn decode(b: []u8, at: usize, n: &mut Ins) u32 {
     let end = b.len().min(at + 15);
     let mut p = at;
@@ -2068,7 +1998,6 @@ pub(package) fn decode(b: []u8, at: usize, n: &mut Ins) u32 {
     let mut seg: u8 = 0;
     let mut c66: u8 = 0;
     let mut rep: u8 = 0;
-    // Legacy prefixes: at most 15 bytes in all.
     while p < end {
         let c = b[p];
         if c == 0xF0 && !lock {
@@ -2091,7 +2020,6 @@ pub(package) fn decode(b: []u8, at: usize, n: &mut Ins) u32 {
         has_rex = true;
         p += 1;
     }
-    // The VEX or EVEX fields: the form, map, pp, W, L, vvvv (the register), mask and zeroing.
     let mut vex: u16 = 0;
     let mut vmap: u32 = 0;
     let mut vpp: u32 = 0;
@@ -2138,7 +2066,6 @@ pub(package) fn decode(b: []u8, at: usize, n: &mut Ins) u32 {
             let p0 = b[p + 1] as u32;
             let p1 = b[p + 2] as u32;
             let p2 = b[p + 3] as u32;
-            // No register past 15 (R' and V' set), no broadcast or rounding, a vector length to 512.
             if (p0 >> 4 & 1) != 1 || (p0 & 8) != 0 || (p1 >> 2 & 1) != 1 || (p2 >> 3 & 3) != 1 || (p2 >> 5 & 3) > 2 {
                 return 0;
             }
@@ -2217,7 +2144,6 @@ pub(package) fn decode(b: []u8, at: usize, n: &mut Ins) u32 {
         } else if r.pfx != rep {
             continue;
         }
-        // A VEX row on general registers takes its size from W.
         let w = (rex & 8) != 0 || vex != 0 && r.sz != 0 && vw == 1;
         let mut sz: u8 = 0;
         let mut rexw = w;
@@ -2316,7 +2242,6 @@ pub(package) fn decode(b: []u8, at: usize, n: &mut Ins) u32 {
         if !ok || seg != 0 && v.mem_at == NOMEM || !has_vvvv && vvv != 0 || r.dig == D_REG && regform && !has_rm(r.ops) && (modrm & 7) != 0 {
             continue;
         }
-        // The memory operand.
         if v.mem_at != NOMEM {
             let md = modrm >> 6;
             let rm = modrm & 7;
@@ -2382,8 +2307,6 @@ pub(package) fn decode(b: []u8, at: usize, n: &mut Ins) u32 {
         }
         q += rsz;
         let len = (q - at) as u32;
-        // The form the assembler gives these operands must be these bytes: the shortest displacement,
-        // else a forced one.
         let mut same = false;
         let mut tmp = Vector::<u8>::with_capacity(16);
         let mut e = Enc::new();
@@ -2402,7 +2325,6 @@ pub(package) fn decode(b: []u8, at: usize, n: &mut Ins) u32 {
         if !same {
             continue;
         }
-        // A 32-bit branch the 8-bit form reaches.
         if relk == K::REL32 && r.mn != "call" && within(v.imm - 2, -128, 127) {
             v.disp = 32;
         }

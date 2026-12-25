@@ -1,25 +1,23 @@
-// DWARF 4 line tables for an object: one compile unit whose functions (`Obj.funcs`) each have a
-// subprogram entry, an address range and a line sequence (`Obj.lines`). Version 4 is what clang emits
-// for the macOS deployment target (11.0, before 15) and what every target's debugger reads. The
-// sections' bytes and their fixups are format-free (`build`); `attach` adds them to an ELF, COFF or
-// Mach-O object, and the wasm writer takes them as custom sections.
+// Format-independent DWARF 4 debug info builder for native and Wasm objects: consumes `Obj`
+// function/line tables and produces `.debug_abbrev`, `.debug_info`, `.debug_line`, and
+// `.debug_ranges` payloads plus relocatable fixups. DWARF 4 matches clang's macOS 11+ deployment
+// baseline and every target debugger. `attach` binds the sections into ELF, COFF, or Mach-O objects.
+
 import codegen::obj as ob;
 import lir::ir as ir;
 import ast::ast as ast;
 
-/// The debug sections.
 pub(package) const D_ABBREV: u8 = 0;
 pub(package) const D_INFO: u8 = 1;
 pub(package) const D_LINE: u8 = 2;
 pub(package) const D_RANGES: u8 = 3;
 pub(package) const D_COUNT: u8 = 4;
 
-/// Fixup kinds: the address of symbol `sym` plus the addend (pointer-sized), or the offset of byte
-/// `addend` of debug section `sym` (4 bytes), which a linker moves as it joins the sections.
+/// Fixup kinds: `FX_ADDR` relocates a pointer-sized symbol address plus addend; `FX_SECOFF`
+/// relocates a 4-byte offset into debug section `sym` (resolved in place on Mach-O).
 pub(package) const FX_ADDR: u8 = 0;
 pub(package) const FX_SECOFF: u8 = 1;
 
-/// A field of debug section `sec` at byte `off` that the format relocates.
 pub(package) struct DFix {
     pub(package) sec: u8,
     pub(package) off: u32,
@@ -30,26 +28,24 @@ pub(package) struct DFix {
 
 extend DFix as Copy {}
 
-/// The debug sections' bytes and their fixups. A fixup's field holds zero bytes: the format places the
-/// addend.
+/// Format-neutral debug payloads (`D_*` order) and fixups. Fixup slots in `secs` hold zero bytes;
+/// the object format writer or `attach` installs the addend and relocation.
 pub(package) struct Dwarf {
     pub(package) secs: Vector<Vector<u8>>,
     pub(package) fixes: Vector<DFix>,
 }
 
-/// The names of the debug sections, in `D_*` order.
 pub(package) const NAMES: [str; 4] = [".debug_abbrev", ".debug_info", ".debug_line", ".debug_ranges"];
 
-// Abbreviations: the compile unit, a local subprogram, a global one; each subprogram's form plus 2 without
-// a file and line, for a function without rows, and plus 4 with `DW_AT_calling_convention` (`DW_CC_nocall`)
-// for a function of a non-C calling convention.
+// Subprogram abbrev codes encode two independent offsets on top of `AB_SUB`/`AB_SUB_EXT`:
+// +2 omits file/line attributes (functions with no line rows); +4 adds `DW_AT_calling_convention`
+// (`DW_CC_nocall`) for non-C calling conventions.
 const AB_CU: u8 = 1;
 const AB_SUB: u8 = 2;
 const AB_SUB_EXT: u8 = 3;
 const AB_CU_EMPTY: u8 = 10;
 const DW_CC_NOCALL: u8 = 0x03;
 const ABBREVS: [u8; 159] = [
-    // The unit: producer, language, name, line table, compile directory, base address 0, ranges.
     AB_CU,
     0x11,
     1,
@@ -69,7 +65,6 @@ const ABBREVS: [u8; 159] = [
     0x17,
     0,
     0,
-    // A subprogram: start, size, name, file and line.
     AB_SUB,
     0x2E,
     0,
@@ -85,7 +80,6 @@ const ABBREVS: [u8; 159] = [
     0x0F,
     0,
     0,
-    // A global one: also external.
     AB_SUB_EXT,
     0x2E,
     0,
@@ -103,7 +97,6 @@ const ABBREVS: [u8; 159] = [
     0x19,
     0,
     0,
-    // Without rows: no file and line.
     AB_SUB + 2,
     0x2E,
     0,
@@ -128,7 +121,6 @@ const ABBREVS: [u8; 159] = [
     0x19,
     0,
     0,
-    // Non-C calling convention (`DW_AT_calling_convention`, `DW_FORM_data1`).
     AB_SUB + 4,
     0x2E,
     0,
@@ -193,7 +185,6 @@ const ABBREVS: [u8; 159] = [
     0x0B,
     0,
     0,
-    // Empty compile unit (DW_CHILDREN_no).
     AB_CU_EMPTY,
     0x11,
     0,
@@ -217,8 +208,6 @@ const ABBREVS: [u8; 159] = [
 ];
 
 const DW_LANG_C11: u32 = 0x1D;
-// The line program's special opcodes: a line step of LINE_BASE to LINE_BASE + LINE_RANGE - 1 and an
-// address step together in one byte past the standard opcodes.
 const LINE_BASE: i32 = -5;
 const LINE_RANGE: u32 = 14;
 const OPCODE_BASE: u32 = 13;
@@ -231,7 +220,6 @@ fn cstr(o: &mut Vector<u8>, s: str) {
     o.push(0);
 }
 
-// Overwrite the 4 bytes at `at` of `o` with `v`.
 const fn patch32(o: &mut Vector<u8>, at: usize, v: u32) {
     for j in 0..4usize {
         o[at + j] = (v >> (8 * j) as u32 & 0xFF) as u8;
@@ -239,8 +227,6 @@ const fn patch32(o: &mut Vector<u8>, at: usize, v: u32) {
 }
 
 extend Dwarf {
-    /// The debug information of object `o`'s functions, files named by package `p`, compiled in
-    /// directory `comp_dir`, with `ptr`-byte addresses.
     pub(package) fn of_obj(o: &ob::Obj, p: &ir::Package, comp_dir: str, ptr: u32) Dwarf {
         let mut names = Vector::<str>::with_capacity(o.funcs.len());
         let mut globals = Vector::<bool>::with_capacity(o.funcs.len());
@@ -253,9 +239,6 @@ extend Dwarf {
         return Dwarf::build(&o.funcs, &o.lines, &names, &globals, &files, comp_dir, ptr);
     }
 
-    /// The debug information of functions `funcs` (the symbol of each is the address fixups' symbol),
-    /// their rows in `lines`, named `names`, global where `globals` says, in package files named
-    /// `files`, compiled in directory `comp_dir`, with `ptr`-byte addresses.
     pub(package) fn build(
         funcs: []ob::OFunc,
         lines: []ob::OLine,
@@ -269,7 +252,6 @@ extend Dwarf {
         let mut abbrev = Vector::<u8>::new();
         let ab: []u8 = ABBREVS;
         abbrev.extend_from_slice(ab);
-        // The files the rows name, numbered from 1 in order of first use.
         let mut fidx = Vector::<u32>::new();
         let mut used = Vector::<u32>::new();
         for k in 0..lines.len() {
@@ -283,7 +265,6 @@ extend Dwarf {
             }
         }
         let line = line_program(funcs, lines, files, &used, &fidx, ptr, &mut fx);
-        // The unit, then a subprogram and an address range per function.
         let name = if used.len() != 0 {
             files[used[0] as usize]
         } else {
@@ -323,9 +304,9 @@ extend Dwarf {
             if f.nocall {
                 info.push(DW_CC_NOCALL);
             }
+            // Range end is one byte past the function.
             fix(&mut ranges, &mut fx, D_RANGES, FX_ADDR, f.sym, ptr);
             fix(&mut ranges, &mut fx, D_RANGES, FX_ADDR, f.sym, ptr);
-            // The range's end: one past the function's last byte.
             fx.index_mut(fx.len() - 1).addend = f.size;
         }
         if funcs.len() != 0 {
@@ -345,15 +326,11 @@ extend Dwarf {
     }
 }
 
-// A fixup of `size` zero bytes at the end of section `sec` (bytes `b`): the address of symbol `sym`
-// (FX_ADDR), or the offset of debug section `sym` (FX_SECOFF), plus no addend.
 fn fix(b: &mut Vector<u8>, fx: &mut Vector<DFix>, sec: u8, kind: u8, sym: u32, size: u32) {
     fx.push(DFix { sec: sec, off: b.len() as u32, kind: kind, sym: sym, addend: 0 });
     b.resize_default(b.len() + size as usize);
 }
 
-// The line program: a header naming the files `used` (package file ids into `files`, `fidx` their
-// numbers), then a sequence per function.
 fn line_program(
     funcs: []ob::OFunc,
     lines: []ob::OLine,
@@ -376,7 +353,6 @@ fn line_program(
     l.push(OPCODE_BASE as u8);
     let sl: []u8 = STD_LENGTHS;
     l.extend_from_slice(sl);
-    // No include directories: each file by its own path, relative to the compile directory.
     l.push(0);
     for k in 0..used.len() {
         cstr(&mut l, files[used[k] as usize]);
@@ -392,7 +368,7 @@ fn line_program(
         if f.n == 0 {
             continue;
         }
-        // DW_LNE_set_address.
+        // Emit `DW_LNE_set_address` (0, 1+ptr, 2) for each function sequence.
         l.push(0);
         ob::uleb(&mut l, 1 + ptr as u64);
         l.push(2);
@@ -404,19 +380,19 @@ fn line_program(
         for r in 0..f.n {
             let row = lines[(f.start + r) as usize];
             row_op(&mut l, row, fidx[row.file as usize], &mut at, &mut file, &mut line, &mut col, false);
-            // The body starts past the prologue: a row there ends the prologue.
             let next = if r + 1 < f.n {
                 lines[(f.start + r + 1) as usize].off
             } else {
                 f.size
             };
+            // Emit a prologue-end row (`DW_LNS_set_prologue_end`) at `f.body` before the next row.
             if r == 0 && f.body < next {
                 let mut b = row;
                 b.off = f.body;
                 row_op(&mut l, b, fidx[row.file as usize], &mut at, &mut file, &mut line, &mut col, true);
             }
         }
-        // DW_LNS_advance_pc to the end, DW_LNE_end_sequence.
+        // Advance PC to function end (`DW_LNS_advance_pc`) and close sequence (`DW_LNE_end_sequence`).
         if f.size > at {
             l.push(2);
             ob::uleb(&mut l, f.size - at);
@@ -430,8 +406,6 @@ fn line_program(
     return l;
 }
 
-// The opcodes of a row at `r.off` for line `r.line`, column `r.col` of file number `fno`, from the state
-// `at`, `file`, `line`, `col`; with `pend` it ends the prologue.
 fn row_op(
     l: &mut Vector<u8>,
     r: ob::OLine,
@@ -479,7 +453,6 @@ fn row_op(
 
 const NONE32: u32 = 0xFFFFFFFF;
 
-/// The paths of package `p`'s files, by file id.
 pub(package) fn file_names(p: &ir::Package) Vector<str> {
     let mut v = Vector::<str>::with_capacity(p.files.len());
     for k in 0..p.files.len() {
@@ -488,10 +461,9 @@ pub(package) fn file_names(p: &ir::Package) Vector<str> {
     return v;
 }
 
-/// The line rows of function `sym` (`size` bytes, its body from byte `body`) into `o`: `rows` hold a
-/// body code unit and a `lines` index of `b` each, a unit `unit` bytes, the body `nbody` units; a row
-/// past the body (a branch the epilogue replaced) starts the epilogue. The prologue takes the first
-/// row's location.
+/// Record packed `(body_unit << 32 | line_idx)` rows for function `sym` into `o.lines`/`o.funcs`.
+/// Row 0 covers the prologue at offset 0; rows past `nbody` (branches rewritten to epilogue) clamp
+/// to the epilogue start at `body + nbody * unit`.
 pub(package) fn rows(
     o: &mut ob::Obj,
     b: &ir::Body,
@@ -521,15 +493,13 @@ pub(package) fn rows(
     );
 }
 
-/// The formats `attach` writes into.
 pub(package) const F_MACHO: u8 = 0;
 pub(package) const F_ELF: u8 = 1;
 pub(package) const F_COFF: u8 = 2;
 
-/// Add `d`'s sections to object `o` of format `fmt`, an address fixup as relocation kind `abs` of the
-/// instruction set. Mach-O keeps the debug sections in its objects (the linker leaves them, `dsymutil`
-/// reads them), so an offset into them needs no relocation; ELF and COFF linkers join them, so it
-/// relocates against a local symbol at the section's start (`ob::R_SECOFF32`).
+/// Attach DWARF sections and fixups to `o` for format `fmt`, using `abs` for `FX_ADDR` relocations.
+/// Mach-O leaves debug sections in object files for `dsymutil` (section offsets patch in place);
+/// ELF and COFF merge debug sections at link time and relocate `FX_SECOFF` via `ob::R_SECOFF32`.
 pub(package) fn attach(o: &mut ob::Obj, d: &Dwarf, fmt: u8, abs: u8) {
     let names: []str = NAMES;
     let mut sec = Vector::<u8>::new();

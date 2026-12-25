@@ -1,34 +1,23 @@
-// Switch lowering for the native backends (LLVM's SwitchLowering). A dense switch (`switch_span`) whose
-// edges all pass one block constants, or of at least TABLE_MIN clusters, stays: the backends read the
-// constants from a table in memory (`switch_lookup`) or branch through a table. A switch whose
-// edges all pass one block a constant each, the constants packed into 64 bits, is a table in a register
-// (LLVM's bitmap lookup table): `x - lo <=u span` selects the constant shifted out of it, else the
-// default's. Else the cases, sorted by value, form clusters of consecutive values that leave by one edge,
-// each a range `x - lo <=u n`; a group of clusters within 64 values, of at most 3 edges that would take
-// enough comparisons (`bit_testable`), is a bit test (`(mask >> (x - lo)) & 1` per edge, one block for one
-// edge); more than LEAF clusters split by a comparison
-// with the middle one's low value, a binary search. The tests are branches between new blocks. A switch of
-// at most LEAF values that forms no range nor bit test stays: the backends' compare chain mispredicts less
-// than a search on unpredictable values.
+// Switch lowering for native backends: turns `O_SWITCH` instructions into register bitmaps,
+// affine formulas, bit tests, jump-table clusters, or binary search trees while preserving
+// dense switches lowered to rodata lookup or jump tables by codegen. Also converts dense
+// `O_SELECT` chains computing same-base `O_PTRADD` offsets into switches for table lookup.
 import lir::ir as *;
 import lir::verify as lv;
 import ast::ast as ast;
 
-// A bit test spans fewer than BT_SPAN values.
 const BT_SPAN: u64 = 64;
-// At most LEAF clusters are tested one after another.
 const LEAF: usize = 8;
 
-// The values `lo` to `hi` (unsigned in the switched type) that leave by edge `e`.
 struct Cl {
     lo: u64,
     hi: u64,
     e: u32,
 }
 
-/// Lower each `switch` of body `b` (pointers of `ptr` bytes) that has a range or more than LEAF values, for a
-/// backend that reads tables of constants and branches through tables whose entries pass arguments when
-/// `tables` (`Package.switch_tables`). Whether any.
+/// Lower `O_SWITCH` instructions in `b` that form ranges or exceed `LEAF` cases; when `tables`
+/// is true (`Package.switch_tables`), keeps dense constant-table and argument-passing jump-table
+/// switches for codegen. Returns true if any switch changed.
 pub(package) fn lower(b: &mut Body, ptr: u32, tables: bool) bool {
     let mut any = false;
     if tables {
@@ -44,8 +33,6 @@ pub(package) fn lower(b: &mut Body, ptr: u32, tables: bool) bool {
     return any;
 }
 
-// The switch ending block `k` as a tree of tests (the module comment), when it has a range or more than
-// LEAF values. Whether it did.
 fn lower_one(b: &mut Body, k: u32, ptr: u32, tables: bool) bool {
     let bk = b.blocks[k as usize];
     let at = bk.start + bk.len - 1;
@@ -62,9 +49,7 @@ fn lower_one(b: &mut Body, k: u32, ptr: u32, tables: bool) bool {
     };
     let n = t.aux as u32;
     let dflt = b.switch_edge(t, n);
-    // A case past the greatest value the switched one takes never runs.
     let top = top_of(b, t.a, all, ptr, 2, true);
-    // Per value its first case's edge; a case that leaves as the default does needs no test.
     let mut first = Map::<u64, u32>::new();
     let mut vals = Vector::<u64>::new();
     for q in 0..n {
@@ -105,8 +90,7 @@ fn lower_one(b: &mut Body, k: u32, ptr: u32, tables: bool) bool {
         b.insts[at as usize] = Inst { op: O_JMP, ty: T_NONE, aux: 0, a: lin, b: 0, c: 0 };
         return true;
     }
-    // Sub-byte bitmaps (1/2/4-bit entries packed in one u64) beat a memory lookup table; wider tables
-    // (8..64-bit entries) defer to `switch_lookup` so dense byte/word tables stay in rodata.
+    // Sub-byte bitmaps (1/2/4-bit packed in one u64) beat memory tables; wider tables defer to rodata `switch_lookup`.
     let sub_tab = table(b, &sw, &vals, &first, ptr, 4);
     if sub_tab != NONE {
         b.insts[at as usize] = Inst { op: O_JMP, ty: T_NONE, aux: 0, a: sub_tab, b: 0, c: 0 };
@@ -115,8 +99,6 @@ fn lower_one(b: &mut Body, k: u32, ptr: u32, tables: bool) bool {
     if ptradd_factor(b, at, &sw, &vals, &first, bits, ptr, tables) {
         return true;
     }
-    // A dense switch the backends lower to a table stays: one of values (`switch_lookup`), or one of
-    // branches for TABLE_MIN or more clusters; without `tables`, one of branches whose cases pass nothing.
     let mut lk = Lookup::new();
     let mut lo: u64 = 0;
     let mut span: u32 = 0;
@@ -139,8 +121,6 @@ fn lower_one(b: &mut Body, k: u32, ptr: u32, tables: bool) bool {
         b.insts[at as usize] = Inst { op: O_JMP, ty: T_NONE, aux: 0, a: tab, b: 0, c: 0 };
         return true;
     }
-    // Extract a dense jump-table cluster when 1..4 outliers prevent the whole switch from forming one
-    // (LLVM's `findJumpTables`): interior holes fall through to the disjoint outlier tree and then `sw.dflt`.
     if (tables || bare) && cls.len() > TABLE_MIN as usize && cls.len() <= 256 {
         let m = cls.len();
         let mut best_jl: usize = 0;
@@ -208,8 +188,6 @@ fn lower_one(b: &mut Body, k: u32, ptr: u32, tables: bool) bool {
     return true;
 }
 
-/// The entries of a table of symbol addresses (`symbol_table`): per entry its package symbol and addend;
-/// the block whose one parameter takes the entry, NONE when the entry returns.
 pub(package) struct SymTable {
     pub(package) min: u64,
     pub(package) span: u32,
@@ -224,10 +202,8 @@ extend SymTable {
     }
 }
 
-/// Whether switch `t` of `b` (its value `bits` wide) takes table `st` of symbol addresses (LLVM's switch
-/// to lookup table): dense cases (`switch_span`) that all give a `symaddr` one way (`sym_arg`); an entry
-/// no case takes holds the default's when the default gives one so too, else the switch takes no table.
-/// Values past the table take the default's edge.
+/// Recognize a dense switch whose arms all yield a `O_SYMADDR` (via one merge parameter or
+/// direct return) and fill `st`; returns false if any uncovered hole lacks a compatible default.
 pub(package) fn symbol_table(b: &Body, t: Inst, bits: u32, st: &mut SymTable) bool {
     if !switch_span(b, t, bits, &mut st.min, &mut st.span) {
         return false;
@@ -266,8 +242,6 @@ pub(package) fn symbol_table(b: &Body, t: Inst, bits: u32, st: &mut SymTable) bo
     return true;
 }
 
-// The `symaddr` edge `e` of `b` gives and how: the one argument it passes a block of one pointer parameter
-// (that block), or the value its block of that one instruction returns (NONE); (VNONE, NONE) else.
 const fn sym_arg(b: &Body, e: u32) (Value, u32) {
     let j = b.edge_target(e);
     let jb = b.blocks[j as usize];
@@ -286,9 +260,6 @@ const fn sym_arg(b: &Body, e: u32) (Value, u32) {
     return (VNONE, NONE);
 }
 
-/// Switch ending block `k` of `b` as table `st` (data symbol `tab` of the package, pointers of `ptr`
-/// bytes): the switched value less the table's least case, compared with the entries in its type, then
-/// below them its entry loaded for the parameter or returned; else the default's edge.
 pub(package) fn use_symbol_table(b: &mut Body, k: u32, st: &SymTable, tab: u32, ptr: u32) {
     let bk = b.blocks[k as usize];
     let at = bk.start + bk.len - 1;
@@ -351,15 +322,12 @@ pub(package) fn use_symbol_table(b: &mut Body, k: u32, st: &SymTable, tab: u32, 
     b.insts[at as usize] = Inst { op: O_JMP, ty: T_NONE, aux: 0, a: b.edge(entry, []), b: VNONE, c: VNONE };
 }
 
-/// A switch takes a table (`switch_span`) from this many cases.
 pub(package) const TABLE_MIN: u32 = 4;
-/// A table holds at most this many entries.
 pub(package) const TABLE_MAX: u32 = 4096;
 
-/// The least case `min` of switch `t` of `b` (its value `bits` wide) and the entries `span` a table from it
-/// takes, when its cases are dense: at least TABLE_MIN of them, at least 40% of the entries (LLVM's
-/// density for jump tables), at most TABLE_MAX entries. The cases order as unsigned or as signed values,
-/// whichever spans fewer; value `v`'s entry is `v - min` wrapped at `bits`.
+/// Compute the tightest dense table `(min, span)` for switch `t` (unsigned or signed order,
+/// whichever spans fewer entries; `>= TABLE_MIN` cases, `>= 40%` density, `<= TABLE_MAX` entries).
+/// Entry index for value `v` is `(v - min)` wrapped to `bits`.
 pub(package) const fn switch_span(b: &Body, t: Inst, bits: u32, min: &mut u64, span: &mut u32) bool {
     let n = t.aux as u32;
     if n < TABLE_MIN {
@@ -370,7 +338,6 @@ pub(package) const fn switch_span(b: &Body, t: Inst, bits: u32, min: &mut u64, s
     } else {
         (1u64 << bits as u64) - 1
     };
-    // The signed order is the unsigned one of the values with their sign bits flipped.
     let sb = 1u64 << (bits - 1) as u64;
     let mut ulo = ~0u64;
     let mut uhi: u64 = 0;
@@ -411,7 +378,6 @@ pub(package) const fn switch_span(b: &Body, t: Inst, bits: u32, min: &mut u64, s
     return true;
 }
 
-/// Whether edge `e` of `b` targets a block that immediately terminates with `O_UNREACHABLE`.
 pub(package) const fn edge_unreachable(b: &Body, e: u32) bool {
     let tgt = b.edge_target(e);
     if tgt as usize >= b.blocks.len() {
@@ -421,7 +387,6 @@ pub(package) const fn edge_unreachable(b: &Body, e: u32) bool {
     return bk.len == 1 && b.insts[bk.start as usize].op == O_UNREACHABLE;
 }
 
-/// Whether switch `t`'s default edge immediately terminates with `O_UNREACHABLE` (proved covered).
 pub(package) const fn default_unreachable(b: &Body, t: Inst) bool {
     return t.op == O_SWITCH && edge_unreachable(b, b.switch_edge(t, t.aux));
 }
@@ -448,9 +413,6 @@ pub(package) fn covering_span(b: &Body, t: Inst, bits: u32, ptr: u32, min: u64, 
     };
 }
 
-/// A switch's lookup table (`switch_lookup`): entry `k` for the case `min + k`, `span` entries; per
-/// parameter of the block the cases enter, a column of its constants at `off[q]` of `bytes`, aligned to
-/// `1 << align_log2`. `holes`: bit `k` set when entry `k` is no case and the default takes it.
 pub(package) struct Lookup {
     pub(package) min: u64,
     pub(package) span: u32,
@@ -473,7 +435,6 @@ extend Lookup {
     }
 }
 
-// Whether edge `e` of `b` enters block `to` passing a constant to each of its `np` parameters.
 const fn consts_to(b: &Body, e: u32, to: u32, np: u32) bool {
     if b.edge_target(e) != to || b.edge_nargs(e) != np {
         return false;
@@ -486,17 +447,13 @@ const fn consts_to(b: &Body, e: u32, to: u32, np: u32) bool {
     return true;
 }
 
-/// Whether switch `t` of `b` (its value `bits` wide, pointers `ptr` bytes) takes lookup table `lk`: dense
-/// cases (`switch_span`) that all enter one block passing constants (integers to 8 bytes, pointers,
-/// floats); with `fwd`, an edge into a block that only jumps on is that jump's (`forward`). An entry no
-/// case takes holds the default's constants when the default enters that block passing constants too;
-/// else the default takes it (`holes`, at most 64 entries).
+/// Populate constant lookup table `lk` for dense switch `t` when all cases target one block with
+/// constant arguments; uncovered holes fall back to default via the `holes` bitmask (`<= 64` entries).
 pub(package) fn switch_lookup(b: &Body, t: Inst, bits: u32, ptr: u32, fwd: bool, lk: &mut Lookup) bool {
     if !switch_span(b, t, bits, &mut lk.min, &mut lk.span) {
         return false;
     }
     let n = t.aux as u32;
-    // Edge `k` of the switch, forwarded with `fwd`.
     let edge = |k: u32| if fwd {
         forward(b, b.switch_edge(t, k))
     } else {
@@ -531,7 +488,6 @@ pub(package) fn switch_lookup(b: &Body, t: Inst, bits: u32, ptr: u32, fwd: bool,
     } else {
         (1u64 << bits as u64) - 1
     };
-    // The case of each entry (NONE: none).
     let mut at = Vector::<u32>::with_capacity(span as usize);
     for _ in 0..span {
         at.push(NONE);
@@ -575,10 +531,6 @@ pub(package) fn switch_lookup(b: &Body, t: Inst, bits: u32, ptr: u32, fwd: bool,
     return true;
 }
 
-// The edge into a register table for the switch `sw` of values `vals` (sorted), each leaving by edge
-// `first[v]` (the module comment): every edge goes to one block of one integer parameter (directly, or
-// through a block that only jumps there) and passes a constant, each case's in `w` bits (8, 16, 32), the
-// cases from `base` (0 when it fits, else the least) packed into 64 bits. NONE when not.
 fn table(b: &mut Body, sw: &Sw, vals: &Vector<u64>, first: &Map<u64, u32>, ptr: u32, max_w: u64) u32 {
     let de = forward(b, sw.dflt);
     let d_unreach = edge_unreachable(b, de);
@@ -641,7 +593,6 @@ fn table(b: &mut Body, sw: &Sw, vals: &Vector<u64>, first: &Map<u64, u32>, ptr: 
     if w > max_w {
         return NONE;
     }
-    // A table up to the greatest value the switched one takes needs no range test.
     let hi = if sw.top > vals[n - 1] && sw.top < 64 && (sw.top + 1) * w <= 64 {
         sw.top
     } else {
@@ -655,7 +606,6 @@ fn table(b: &mut Body, sw: &Sw, vals: &Vector<u64>, first: &Map<u64, u32>, ptr: 
     if hi - base >= 64 || (hi - base + 1) * w > 64 {
         return NONE;
     }
-    // Each value of the span holds its case's constant, a hole the default's.
     let mut tab: u64 = 0;
     let mut q: usize = 0;
     for off in 0..hi - base + 1 {
@@ -684,7 +634,6 @@ fn table(b: &mut Body, sw: &Sw, vals: &Vector<u64>, first: &Map<u64, u32>, ptr: 
         let lw = konst(b, sw, T_I64, w.trailing_zeros() as u64);
         emit(b, sw, Inst { op: O_SHL, ty: T_I64, aux: 0, a: x64, b: lw, c: 0 })
     };
-    // The amount within the width: omitted when `covered` guarantees `amt < 64`.
     let am = if covered {
         amt
     } else {
@@ -713,9 +662,6 @@ fn table(b: &mut Body, sw: &Sw, vals: &Vector<u64>, first: &Map<u64, u32>, ptr: 
     return b.edge(k, []);
 }
 
-// Decode a 1-int-arg edge `je` passing a constant offset into a 2-or-3-inst `mid(off)` block
-// (`[zext/sext(off)]; p = ptradd(base, off, c); jmp to(p)` where `to` takes 1 `T_PTR` param).
-// Returns `(base, off, to, arm_def_inst, mid_blk, ok)`.
 const fn ptradd_mid(b: &Body, je: u32) (Value, i64, u32, Value, u32, bool) {
     let tgt = b.edge_target(je);
     let tbk = b.blocks[tgt as usize];
@@ -790,10 +736,6 @@ const fn ptradd_mid(b: &Body, je: u32) (Value, i64, u32, Value, u32, bool) {
     return (VNONE, 0, NONE, VNONE, NONE, false);
 }
 
-// Decode a switch arm edge `e` that yields `O_PTRADD(base, const_off)` into a 1-`T_PTR`-param merge
-// block `to` (directly on `e`, via a 2-inst `ptradd` arm block, or via a 1-int-param `mid(off)` block
-// reached either directly or through a 2-inst `k = iconst; jmp mid(k)` arm block).
-// Returns `(base, off, to, arm_def_inst, direct_mid_blk, ok)`.
 const fn ptradd_arm(b: &Body, e: u32) (Value, i64, u32, Value, u32, bool) {
     let ef = forward(b, e);
     let tgt = b.edge_target(ef);
@@ -837,9 +779,6 @@ const fn ptradd_arm(b: &Body, e: u32) (Value, i64, u32, Value, u32, bool) {
     return (VNONE, 0, NONE, VNONE, NONE, false);
 }
 
-// Factor a switch whose arms all compute `O_PTRADD(same_base, const_off)` into `O_SWITCH` returning
-// integer offsets into a shared `mid(off)` block (`ptradd(same_base, off); jmp to`), then re-run
-// `lower` so `linear_table`, `table`, or rodata `switch_lookup` eliminates the branch ladder.
 fn ptradd_factor(
     b: &mut Body,
     at: u32,
@@ -986,7 +925,6 @@ fn ptradd_factor(
     return true;
 }
 
-// Decode a `T_PTR` value `v` as `(base, const_off, ok)` (`O_PTRADD(base, VNONE, off)` or `(v, 0)`).
 const fn ptradd_val(b: &Body, v: Value) (Value, i64, bool) {
     if v == VNONE {
         return (VNONE, 0, false);
@@ -1003,10 +941,9 @@ const fn ptradd_val(b: &Body, v: Value) (Value, i64, bool) {
     return (VNONE, 0, false);
 }
 
-// Lower dense `>= 4`-arm nested `O_SELECT` chains on `x == c_i` returning `O_PTRADD(same_base, const_off)`
-// (created by `diamond` if-conversion of `if/else if` field selectors like `Opt::table`) into an
-// `O_SWITCH` returning integer offsets to a shared `mid(off)` block so `switch_lookup` emits a single
-// rodata table load instead of a serial `cmp + cmov` chain pinning N base-offset registers.
+/// Convert dense `>= 4`-arm nested `O_SELECT` chains on `x == c_i` returning same-base constant
+/// `O_PTRADD` offsets into an `O_SWITCH` feeding one shared `O_PTRADD` so rodata lookup replaces
+/// a serial `cmp + cmov` ladder.
 pub(package) fn select_ptradd_chains(b: &mut Body, ptr: u32, tables: bool) bool {
     let mut any = false;
     let mut tmp_u = Vector::<Value>::new();
@@ -1016,7 +953,6 @@ pub(package) fn select_ptradd_chains(b: &mut Body, ptr: u32, tables: bool) bool 
         if bk.len < 6 {
             continue;
         }
-        // Scan backward so we always hit the outermost `O_SELECT` of a chain first.
         let mut found: u32 = NONE;
         let mut sw_x: Value = VNONE;
         let mut sw_base: Value = VNONE;
@@ -1076,7 +1012,6 @@ pub(package) fn select_ptradd_chains(b: &mut Body, ptr: u32, tables: bool) bool 
                         }
                     }
                 } else {
-                    // Direct integer condition `select(x, next_v, arm)` represents `x == 0 ? arm : next_v`.
                     cx = st.a;
                     ck = 0u64;
                     arm = st.c;
@@ -1168,7 +1103,6 @@ pub(package) fn select_ptradd_chains(b: &mut Body, ptr: u32, tables: bool) bool 
             if span >= 32 || c_vals.len() as u64 * 2 < span + 1 {
                 continue;
             }
-            // Verify every use of `j` can be rewritten cleanly (no `O_VOP`/`O_ASM`/`O_SYS` pool uses).
             let mut can_rew = true;
             for bi in 0..b.blocks.len() {
                 let bb = b.blocks[bi];
@@ -1205,7 +1139,6 @@ pub(package) fn select_ptradd_chains(b: &mut Body, ptr: u32, tables: bool) bool 
         if found == NONE {
             continue;
         }
-        // Compute offset integer type and build `pre` (switch) -> `mid(off)` -> `cont(res)`.
         let mut max_off = sw_dflt_off;
         for q in 0..c_offs.len() {
             if c_offs[q] > max_off {
@@ -1226,7 +1159,6 @@ pub(package) fn select_ptradd_chains(b: &mut Body, ptr: u32, tables: bool) bool 
         b.blocks.index_mut(cont as usize).flags = bk.flags;
         let cont_p = VPARAM | b.blocks[cont as usize].param_start;
 
-        // Rewrite all uses of `found` across the body to `cont_p`.
         let nb_now = b.blocks.len();
         for bi in 0..nb_now {
             let bb = b.blocks[bi];
@@ -1352,9 +1284,6 @@ pub(package) fn select_ptradd_chains(b: &mut Body, ptr: u32, tables: bool) bool 
     return any;
 }
 
-// The edge into a branchless affine dispatch for `sw` when `n >= 3` contiguous cases all enter one block
-// of one integer parameter passing constants `c0 + step * (v - base)` modulo `rt`'s width (`step != 0`),
-// and the default enters that block passing a constant too. NONE when not.
 fn linear_table(b: &mut Body, sw: &Sw, vals: &Vector<u64>, first: &Map<u64, u32>, ptr: u32) u32 {
     let de = forward(b, sw.dflt);
     let d_unreach = edge_unreachable(b, de);
@@ -1415,8 +1344,6 @@ fn linear_table(b: &mut Body, sw: &Sw, vals: &Vector<u64>, first: &Map<u64, u32>
     }
     let branch_dflt = !covered && !d_same_const;
     if branch_dflt {
-        // Default targets another block (or non-constant): branch on `d <=u hi - base` into the
-        // branchless affine computation block, else take `sw.dflt`.
         let ks = konst(b, sw, sw.ty, hi - base);
         let inr = emit(b, sw, Inst { op: O_ICMP, ty: T_I8, aux: C_ULE, a: d, b: ks, c: 0 });
         let lin_b = b.add_block([]);
@@ -1470,15 +1397,12 @@ fn linear_table(b: &mut Body, sw: &Sw, vals: &Vector<u64>, first: &Map<u64, u32>
     return b.edge(k, []);
 }
 
-// Edge `e` of `b`, or the jump of the block it enters when that block holds the jump alone and has no
-// parameters.
 const fn forward(b: &Body, e: u32) u32 {
     let bk = b.blocks[b.edge_target(e) as usize];
     let t = b.insts[(bk.start + bk.len - 1) as usize];
     return ast::pick(bk.len == 1 && bk.param_len == 0 && b.edge_nargs(e) == 0 && t.op == O_JMP, t.a, e);
 }
 
-// The bits of integer constant `v` of `b`, if it is one.
 const fn konst_of(b: &Body, v: Value) Option<u64> {
     if (v & (VPARAM | VFLAG)) != 0 || b.insts[v as usize].op != O_ICONST || b.insts[v as usize].ty == T_I128 {
         return None;
@@ -1487,8 +1411,6 @@ const fn konst_of(b: &Body, v: Value) Option<u64> {
     return Some(t.b as u64 << 32 | t.a as u64);
 }
 
-// What every test of one switch reads: the switched value and its type, the switch's location and inline
-// mark, the flags its blocks take, its default edge.
 struct Sw {
     x: Value,
     ty: u8,
@@ -1496,12 +1418,9 @@ struct Sw {
     inl: u32,
     flags: u16,
     dflt: u32,
-    top: u64, // the greatest value `x` takes (`top_of`)
+    top: u64,
 }
 
-// The greatest value `v` of `b` takes by the loads' flags (`load_bound`) through `depth` zero extensions,
-// and truncations when `trunc`; `all`, its type's mask, when unknown. Without `trunc` the value's register
-// holds no bits past it.
 fn top_of(b: &Body, v: Value, all: u64, ptr: u32, depth: u32, trunc: bool) u64 {
     if v == VNONE {
         return all;
@@ -1564,7 +1483,6 @@ fn top_of(b: &Body, v: Value, all: u64, ptr: u32, depth: u32, trunc: bool) u64 {
     return ast::pick(inner < all, inner, all);
 }
 
-// The inline mark of instruction `i` of `b`, 0 when the body has none.
 const fn inl_of(b: &Body, i: u32) u32 {
     return if b.inl.len() != 0 {
         b.inl[i as usize]
@@ -1573,8 +1491,6 @@ const fn inl_of(b: &Body, i: u32) u32 {
     };
 }
 
-// The edge into the tests of clusters `l` to `r` of `cls`, the switched value known to lie in `lo` to `hi`:
-// the default's when there is none, a cluster's own when it covers that range, else a new block's.
 fn build(b: &mut Body, sw: &Sw, cls: &Vector<Cl>, l: usize, r: usize, lo: u64, hi: u64) u32 {
     if l == r {
         return sw.dflt;
@@ -1586,7 +1502,6 @@ fn build(b: &mut Body, sw: &Sw, cls: &Vector<Cl>, l: usize, r: usize, lo: u64, h
         return bit_test(b, sw, cls, l, r, lo, hi);
     }
     if r - l > LEAF {
-        // Each step halves the clusters: at most 64 levels.
         let mid = l + (r - l) / 2;
         let pivot = cls[mid].lo;
         let left = build(b, sw, cls, l, mid, lo, pivot - 1);
@@ -1597,9 +1512,6 @@ fn build(b: &mut Body, sw: &Sw, cls: &Vector<Cl>, l: usize, r: usize, lo: u64, h
         let _ = emit(b, sw, Inst { op: O_BR, ty: T_NONE, aux: 0, a: lt, b: left, c: right });
         return b.edge(k, []);
     }
-    // Two clusters of one edge and one width whose values differ in one bit `m` alone, which neither
-    // crosses, are one test of the value without that bit (`x & ~m`; LLVM's InstCombine of two such
-    // ranges): its mask in `mk`, the other cluster gone.
     let mut mk: [u64; LEAF] = [0; LEAF];
     let mut gone: [bool; LEAF] = [false; LEAF];
     for p in l..r {
@@ -1616,8 +1528,6 @@ fn build(b: &mut Body, sw: &Sw, cls: &Vector<Cl>, l: usize, r: usize, lo: u64, h
             }
         }
     }
-    // One test per cluster, the widest first (the likeliest on spread values), the last falling to the
-    // default.
     let mut order = StaticVector::<usize, LEAF>::new();
     for j in l..r {
         if !gone[j - l] {
@@ -1626,7 +1536,6 @@ fn build(b: &mut Body, sw: &Sw, cls: &Vector<Cl>, l: usize, r: usize, lo: u64, h
     }
     order.as_mut_slice().sort_stable_by(
         |x: &usize, y: &usize| {
-            // A merged cluster's width counts both (each below its bit: no overflow).
             let wx = if mk[*x - l] != 0 {
                 2 * (cls[*x].hi - cls[*x].lo) + 1
             } else {
@@ -1691,9 +1600,6 @@ fn build(b: &mut Body, sw: &Sw, cls: &Vector<Cl>, l: usize, r: usize, lo: u64, h
     return next;
 }
 
-// Whether clusters `l` to `r` of `cls` are one bit test: more than one, spanning fewer than BT_SPAN values,
-// whose tests one after another would take at least 3 comparisons for one edge, 5 for two, 6 for three
-// (a range 2; LLVM's `isSuitableForBitTests`).
 const fn bit_testable(b: &Body, cls: &Vector<Cl>, l: usize, r: usize) bool {
     if r - l < 2 || cls[r - 1].hi - cls[l].lo >= BT_SPAN {
         return false;
@@ -1717,7 +1623,6 @@ const fn bit_testable(b: &Body, cls: &Vector<Cl>, l: usize, r: usize) bool {
     return n == 1 && ncmp >= 3 || n == 2 && ncmp >= 5 || n == 3 && ncmp >= 6;
 }
 
-// The index in `es` of an edge the same as `e`, `es.len()` when none.
 const fn edge_index(b: &Body, es: &Vector<u32>, e: u32) usize {
     for q in 0..es.len() {
         if same_edge(b, es[q], e) {
@@ -1727,9 +1632,6 @@ const fn edge_index(b: &Body, es: &Vector<u32>, e: u32) usize {
     return es.len();
 }
 
-// Clusters `l` to `r` of `cls` as a bit test: the offset from the first cluster's low value (from 0 when
-// every value is below BT_SPAN), checked within the span (unless `lo` to `hi` is the span), then per edge a
-// test of its bit in the edge's mask, the last edge none when the clusters cover the span.
 fn bit_test(b: &mut Body, sw: &Sw, cls: &Vector<Cl>, l: usize, r: usize, lo: u64, hi: u64) u32 {
     let base = if cls[r - 1].hi < BT_SPAN {
         0u64
@@ -1752,8 +1654,6 @@ fn bit_test(b: &mut Body, sw: &Sw, cls: &Vector<Cl>, l: usize, r: usize, lo: u64
         full = full && (j == l || cls[j - 1].hi + 1 == cls[j].lo);
     }
     let ranged = !(base == lo && base + span == hi);
-    // One edge, not every value of the span: one block. When `base == 0 && hi < BT_SPAN`, `sw.x` is
-    // already below 64 and bits above `span` in `masks[0]` are 0, so no range test or `& 63` is needed.
     if es.len() == 1 && !full && (ranged || base == 0 && hi < BT_SPAN) {
         let k = open(b, sw);
         let no_range = base == 0 && hi < BT_SPAN;
@@ -1788,7 +1688,6 @@ fn bit_test(b: &mut Body, sw: &Sw, cls: &Vector<Cl>, l: usize, r: usize, lo: u64
         let _ = emit(b, sw, Inst { op: O_BR, ty: T_NONE, aux: 0, a: ok, b: es[0], c: sw.dflt });
         return b.edge(k, []);
     }
-    // The tests' blocks, the last first; each reads the offset the entry block computes.
     let entry = b.add_block([]);
     let mut next = sw.dflt;
     let mut ne = es.len();
@@ -1844,7 +1743,6 @@ fn bit_test(b: &mut Body, sw: &Sw, cls: &Vector<Cl>, l: usize, r: usize, lo: u64
     return b.edge(entry, []);
 }
 
-// A new block without parameters, begun, of the switch's flags.
 fn open(b: &mut Body, sw: &Sw) u32 {
     let k = b.add_block([]);
     b.blocks.index_mut(k as usize).flags = sw.flags;
@@ -1852,7 +1750,6 @@ fn open(b: &mut Body, sw: &Sw) u32 {
     return k;
 }
 
-// Instruction `i` appended to the block begun last, at the switch's location and inline mark.
 fn emit(b: &mut Body, sw: &Sw, i: Inst) Value {
     let v = b.emit(i, sw.loc);
     if b.inl.len() != 0 {
@@ -1861,16 +1758,10 @@ fn emit(b: &mut Body, sw: &Sw, i: Inst) Value {
     return v;
 }
 
-// The integer constant `v` of type `ty`.
 fn konst(b: &mut Body, sw: &Sw, ty: u8, v: u64) Value {
     return emit(b, sw, Inst { op: O_ICONST, ty: ty, aux: 0, a: v as u32, b: (v >> 32) as u32, c: VNONE });
 }
 
-// ---- Switch lowering rules, proved ----
-
-// `switch_span`: flipping the sign bit `sb = 1 << (bits - 1)` turns signed order into unsigned order,
-// and subtracting the unflipped signed minimum `slo ^ sb` modulo `2^bits` equals subtracting `slo` from
-// the flipped value, so `v - lo <=u span - 1` tests exact signed membership without wraparound.
 lemma switch_span_signed_order(v: u64, slo: u64, shi: u64, bits: u32)
     requires bits == 8 || bits == 16 || bits == 32 || bits == 64
     requires v <= trunc_bits(~0u64, bits) && slo <= shi && shi <= trunc_bits(~0u64, bits)
@@ -1888,8 +1779,6 @@ lemma switch_span_signed_order(v: u64, slo: u64, shi: u64, bits: u32)
     if bits == 8 || bits == 16 || bits == 32 {} else {}
 }
 
-// `build`: two ranges `[alo, ahi]` and `[alo ^ m, ahi ^ m]` differing in one bit `m` above `alo ^ ahi`
-// match `x` iff `(x & ~m) - (alo & ~m) <=u ahi - alo` (and `(x & ~m) == (alo & ~m)` when `alo == ahi`).
 lemma bit_mask_merge(x: u64, alo: u64, ahi: u64, m: u64)
     requires m != 0 && (m & m - 1) == 0 && alo <= ahi && (alo ^ ahi) < m
     ensures (x >= alo && x <= ahi || x >= (alo ^ m) && x <= (ahi ^ m)) == (x & ~m).wrapping_sub(alo & ~m) <= ahi - alo
@@ -1909,16 +1798,11 @@ lemma bit_mask_merge(x: u64, alo: u64, ahi: u64, m: u64)
     }
 }
 
-// `bit_test`: when `base == 0 && hi < 64` and `mask` has no bits set above `span`, `x <= hi` guarantees
-// `x < 64` and `((mask >> x) & 1) != 0` equals `(x <= span) && ((mask >> (x & 63)) & 1) != 0`.
 lemma bit_test_uncovered_no_range(x: u64, span: u64, mask: u64)
     requires span < 64 && x < 64 && (span == 63 || mask >> span + 1 == 0)
     ensures (mask >> x & 1) != 0 == (x <= span && (mask >> (x & 63) & 1) != 0)
 {}
 
-// `table`: for every power-of-two lane width `w` in {1, 2, 4, 8, 16, 32, 64}, packing `c` at
-// `(v - base) * w` and reading `(tab >> (((x - base) << log2(w)) & 63)) & mask_w` recovers `c` for
-// `x == v`, leaves other slots untouched, and needs no range check or `& 63` when `base == 0 && x <= hi`.
 lemma reg_table_pack_1(tab: u64, idx: u64, c: u64)
     requires idx < 64 && c <= 1 && (tab >> idx & 1) == 0
     ensures ((tab | c << idx) >> idx & 1) == c
@@ -1946,8 +1830,6 @@ lemma reg_table_pack_8_16_32(tab: u64, idx: u64, c: u64, lw: u64)
     if lw == 3 {} else if lw == 4 {} else {}
 }
 
-// `linear_table`: affine specializations (`step == 1`, `step == -1`, `step == 2^k`) match
-// `(c0 + step * q) & rmask` modulo `2^rbits`.
 lemma linear_table_neg1(c0: u64, q: u64, rbits: u32)
     requires rbits == 8 || rbits == 16 || rbits == 32 || rbits == 64
     ensures (c0.wrapping_add(trunc_bits(~0u64, rbits).wrapping_mul(q)) & trunc_bits(~0u64, rbits)) == (c0.wrapping_sub(
@@ -2010,7 +1892,6 @@ lemma linear_table_unit(c0: u64, q: u64, rbits: u32)
     ))
 {}
 
-// Covering range check elimination (`use_symbol_table`, `table`, `linear_table`).
 lemma covering_range_no_check(x: u64, top: u64, hi: u64)
     requires x <= top && top <= hi
     ensures x <= hi

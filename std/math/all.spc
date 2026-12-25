@@ -1,8 +1,7 @@
-// std::math in one import: `import std::math::all as *;` names every type, alias and function of
-// std::math unqualified. A module can also be imported alone (`import std::math::vec as v;`). The less
-// common helpers of `std::math::extra` are not included: `import std::math::extra as *;` adds them, with
-// no name in common with this module.
-// Parts of this module derive from third-party code under the MIT license; see std/math/LICENSE.
+// Re-exports all standard `std::math` types, aliases, and functions under one wildcard import.
+// Use `import std::math::all as *;` for unqualified access, or import submodules individually.
+// Specialized utilities in `std::math::extra` are excluded and share no names with this module.
+// Parts of `std::math` derive from MIT-licensed third-party code; see `std/math/LICENSE`.
 import std::math::scalar as *;
 import std::math::vec as *;
 import std::math::mat as *;

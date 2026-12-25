@@ -1,9 +1,8 @@
-// The simd128 intrinsics (`wasm_simd128.h`) the wasm backend expands in place of a call: per intrinsic,
-// its instructions, `local.get k` the call's argument `k`, `@k` the constant argument `k` and
-// `@(k*a+b)` its multiple. Derived from clang's code for a one-call wrapper of each;
-// `tests/codegen/asm_test.spc` checks each assembles to clang's bytes.
+// Wasm32 SIMD128 intrinsic templates (`wasm_simd128.h`) and parallel function signatures.
+// Templates read call arguments from `local.get k` and substitute `@k` and `@(k*a+b)` for
+// constant arguments. `ROWS` and `SIGS` stay index-aligned and sorted by name for binary search.
 
-/// The rows, by name: the intrinsic and its instructions.
+/// Sorted ascending by intrinsic name for binary search.
 pub(package) const ROWS: [(str<'static>, str<'static>); 226] = [
     ("wasm_f32x4_abs", "local.get 0\nf32x4.abs"),
     ("wasm_f32x4_add", "local.get 0\nlocal.get 1\nf32x4.add"),
@@ -248,7 +247,7 @@ pub(package) const ROWS: [(str<'static>, str<'static>); 226] = [
     ("wasm_v128_xor", "local.get 1\nlocal.get 0\nv128.xor"),
 ];
 
-/// Per row: the wasm signature of a function of the intrinsic's arguments and result.
+/// Wasm function signatures indexed identically to `ROWS`.
 pub(package) const SIGS: [str<'static>; 226] = [
     "(v128) -> (v128)",
     "(v128, v128) -> (v128)",

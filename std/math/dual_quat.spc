@@ -1,36 +1,40 @@
-// `DualQuat<T>`: a rigid transform as a real (rotation) and a dual (translation) quaternion, with its
-// operators and functions: `dq * v` transforms the point `v`, `v * dq` applies the inverse.
-// `normalize`, `inverse` and `lerp` are conformances to their dispatch interfaces; `dualquat_cast`
-// takes a 2x4 or a 3x4 matrix. There is no unary `+` operator.
+// Dual quaternions (`DualQuat<T>`) representing rigid 3D transforms as rotation plus translation.
+// `dq * v` transforms point `v` and `v * dq` applies the inverse transform.
+// `normalize`, `inverse`, and `lerp` implement their dispatch interfaces; `dualquat_cast` accepts
+// 2x4 or 3x4 matrices. No unary `+` operator is provided.
 import std::math::scalar as *;
 import std::math::vec as *;
 import std::math::mat as *;
 import std::math::geometric as *;
 import std::math::quat as *;
 
-/// The rigid transform `real + dual e` (e^2 = 0).
+/// Rigid 3D transform `real + dual * e` (`e^2 = 0`) pairing a rotation and translation quaternion.
 pub struct DualQuat<T: Float> {
+    /// Rotation (real) quaternion part.
     pub real: Quat<T>,
+    /// Translation-encoded dual quaternion part (`0.5 * t * real`).
     pub dual: Quat<T>,
 }
 
+/// Single-precision dual quaternion (`DualQuat<f32>`).
 pub type dualquat = DualQuat<f32>;
+/// Single-precision dual quaternion (`DualQuat<f32>`).
 pub type fdualquat = DualQuat<f32>;
+/// Double-precision dual quaternion (`DualQuat<f64>`).
 pub type ddualquat = DualQuat<f64>;
 
-/// The identity transform: real `1 + 0i + 0j + 0k`, dual 0.
+/// Returns the identity rigid transform (real `1 + 0i + 0j + 0k`, dual `0`).
 pub fn dual_quat_identity<T: Float>() DualQuat<T> {
     return DualQuat::<T>::identity();
 }
 
-/// Column 0 is the real part (x, y, z, w), column 1 the dual part.
+/// Packs `x` into a 2x4 matrix with real `(x, y, z, w)` in column 0 and dual in column 1.
 pub fn mat2x4_cast<T: Float>(x: DualQuat<T>) Mat<T, 2, 4> {
     let (r, d) = (x.real, x.dual);
     return Mat::<T, 2, 4>::new(r.x, r.y, r.z, r.w, d.x, d.y, d.z, d.w);
 }
 
-/// The 3x4 matrix of the rigid transform `x`, its rows the rotation (from the real part divided by its
-/// squared length) and the translation in the last column of each row.
+/// Converts `x` into a 3x4 rigid transform matrix with rotation rows and translation in the fourth column.
 pub fn mat3x4_cast<T: Float>(x: DualQuat<T>) Mat<T, 3, 4> {
     let q = x.real;
     let mut r = q / length2(q);
@@ -64,9 +68,9 @@ pub fn mat3x4_cast<T: Float>(x: DualQuat<T>) Mat<T, 3, 4> {
     return Mat::<T, 3, 4>::cols(a, b, c);
 }
 
-/// Of a 2x4 matrix, the real part from column 0 (x, y, z, w) and the dual part from column 1; of a 3x4
-/// matrix (rotation rows, translation in the last column), the rigid transform, its rotation from the
-/// trace when positive, else from the largest diagonal element. Another shape is a compile error.
+/// Converts a 2x4 packed matrix or 3x4 rigid transform matrix into a [`DualQuat`].
+///
+/// Note: `C` must be `2` or `3` (enforced by `static_assert`).
 pub fn dualquat_cast<T: Float, const C: usize>(x: Mat<T, C, 4>) DualQuat<T> {
     static_assert(C == 2 || C == 3, "dualquat_cast of a 2x4 or 3x4 matrix");
     if C == 2 {
@@ -78,7 +82,6 @@ pub fn dualquat_cast<T: Float, const C: usize>(x: Mat<T, C, 4>) DualQuat<T> {
     return dualquat_of_affine(x[0], x[1], x[2]);
 }
 
-// `dualquat_cast` of the 3x4 matrix with the columns `x0`, `x1`, `x2`.
 fn dualquat_of_affine<T: Float>(x0: Vec<T, 4>, x1: Vec<T, 4>, x2: Vec<T, 4>) DualQuat<T> {
     let half = T::from_f64(0.5);
     let mut real = Quat::<T>::new(T::zero(), T::zero(), T::zero(), T::zero());
@@ -123,18 +126,18 @@ fn dualquat_of_affine<T: Float>(x0: Vec<T, 4>, x1: Vec<T, 4>, x2: Vec<T, 4>) Dua
 }
 
 extend<T: Float> DualQuat<T> {
-    /// The number of parts.
+    /// Number of quaternion parts (`2`).
     pub const LEN: usize = 2;
 
-    /// The dual quaternion `real + dual e`.
+    /// Constructs `real + dual * e`.
     pub const fn new(real: Quat<T>, dual: Quat<T>) DualQuat<T> {
         return DualQuat::<T> { real: real, dual: dual };
     }
-    /// The real part `real`, the dual part 0.
+    /// Constructs a pure rotation dual quaternion with zero dual part.
     pub fn from_real(real: Quat<T>) DualQuat<T> {
         return DualQuat::<T> { real: real, dual: Quat::<T>::new(T::zero(), T::zero(), T::zero(), T::zero()) };
     }
-    /// The rotation `q` followed by the translation `p`, the dual part `p q / 2` term by term.
+    /// Constructs a dual quaternion from rotation `q` followed by translation `p` (`dual = 0.5 * p * q`).
     pub fn from_orientation_translation(q: Quat<T>, p: Vec<T, 3>) DualQuat<T> {
         let (x, y, z) = (p.e[0], p.e[1], p.e[2]);
         let half = T::from_f64(0.5);
@@ -146,31 +149,29 @@ extend<T: Float> DualQuat<T> {
         );
         return DualQuat::<T> { real: q, dual: dual };
     }
-    /// `dualquat_cast(m)` of a 2x4 or 3x4 matrix.
+    /// Converts a 2x4 or 3x4 matrix `m` via [`dualquat_cast`].
     pub fn from_mat<const C: usize>(m: Mat<T, C, 4>) DualQuat<T> {
         return dualquat_cast(m);
     }
-    /// The identity transform: real `1 + 0i + 0j + 0k`, dual 0.
+    /// Returns the identity rigid transform (real `1 + 0i + 0j + 0k`, dual `0`).
     pub fn identity() DualQuat<T> {
         return DualQuat::<T> {
             real: Quat::<T>::new(T::one(), T::zero(), T::zero(), T::zero()),
             dual: Quat::<T>::new(T::zero(), T::zero(), T::zero(), T::zero()),
         };
     }
-    /// Each component of both parts converted to `U` with `as`.
+    /// Casts every component of both quaternion parts to float type `U`.
     pub fn cast<U: Float>(self: DualQuat<T>) DualQuat<U> {
         return DualQuat::<U> { real: self.real.cast::<U>(), dual: self.dual.cast::<U>() };
     }
 }
 
 extend<T: Float> DualQuat<T> as Len {
-    /// 2; an open-ended range (`dq[1..]`) ends there.
     pub const fn len(self: &DualQuat<T>) usize {
         return 2;
     }
 }
 
-// `dq[0]` is the real part, `dq[1]` the dual part; an index of 2 or more traps.
 extend<T: Float> DualQuat<T> as Index<Quat<T>, []Quat<T>> {
     pub fn index(self: &DualQuat<T>, i: usize) &Quat<T> {
         return switch i {
@@ -213,7 +214,6 @@ extend<T: Float> DualQuat<T> as IndexMut<Quat<T>, []mut Quat<T>> {
     }
 }
 
-// `p == q`: both parts equal (`Quat`'s `==`).
 extend<T: Float> DualQuat<T> as Eq {
     spec fn equiv(self: &DualQuat<T>, other: &DualQuat<T>) bool {
         return Quat::<T>::equiv(&self.real, &other.real) && Quat::<T>::equiv(&self.dual, &other.dual);
@@ -253,7 +253,6 @@ extend<T: Float> DualQuat<T> as Add {
     }
 }
 
-// The composition `p * o` (o first): `(p.real o.real, p.real o.dual + p.dual o.real)`.
 extend<T: Float> DualQuat<T> as Mul {
     type Output = DualQuat<T>;
     pub fn mul(self: &DualQuat<T>, o: &DualQuat<T>) DualQuat<T> {
@@ -261,8 +260,6 @@ extend<T: Float> DualQuat<T> as Mul {
     }
 }
 
-// `dq * v`: the point `v` rotated and translated, with `r`, `d` the vector parts of the real and dual
-// quaternions.
 extend<T: Float> DualQuat<T> as Mul<Vec<T, 3>> {
     type Output = Vec<T, 3>;
     pub fn mul(self: &DualQuat<T>, v: &Vec<T, 3>) Vec<T, 3> {
@@ -273,7 +270,6 @@ extend<T: Float> DualQuat<T> as Mul<Vec<T, 3>> {
     }
 }
 
-// `v * dq`: `inverse(dq) * v`.
 extend<T: Float> Vec<T, 3> as Mul<DualQuat<T>> {
     type Output = Vec<T, 3>;
     pub fn mul(self: &Vec<T, 3>, q: &DualQuat<T>) Vec<T, 3> {
@@ -281,7 +277,6 @@ extend<T: Float> Vec<T, 3> as Mul<DualQuat<T>> {
     }
 }
 
-// `dq * v`: the xyz part transformed, w kept.
 extend<T: Float> DualQuat<T> as Mul<Vec<T, 4>> {
     type Output = Vec<T, 4>;
     pub fn mul(self: &DualQuat<T>, v: &Vec<T, 4>) Vec<T, 4> {
@@ -289,7 +284,6 @@ extend<T: Float> DualQuat<T> as Mul<Vec<T, 4>> {
     }
 }
 
-// `v * dq`: `inverse(dq) * v`.
 extend<T: Float> Vec<T, 4> as Mul<DualQuat<T>> {
     type Output = Vec<T, 4>;
     pub fn mul(self: &Vec<T, 4>, q: &DualQuat<T>) Vec<T, 4> {
@@ -318,15 +312,12 @@ extend<T: Float> DualQuat<T> as Div<T> {
     }
 }
 
-// `normalize`: both parts divided by the length of the real part.
 extend<T: Float> DualQuat<T> as Normalize {
     pub fn normalize(self: DualQuat<T>) DualQuat<T> {
         return self / length(self.real);
     }
 }
 
-// `inverse`: `(conjugate(real), conjugate(dual) + conjugate(real) (-2 dot(conjugate(real),
-// conjugate(dual))))`, the inverse of a unit dual quaternion.
 extend<T: Float> DualQuat<T> as Invertible {
     pub fn inverse(self: DualQuat<T>) DualQuat<T> {
         let real = conjugate(self.real);
@@ -335,8 +326,6 @@ extend<T: Float> DualQuat<T> as Invertible {
     }
 }
 
-// `lerp`: the dual quaternion linear blend `x (1 - a) + y k`, `k = -a` when `dot(x.real, y.real) < 0`
-// (the shorter arc), else `a`; not normalized. Panics: `a` is outside [0, 1] or NaN (assert).
 extend<T: Float> DualQuat<T> as Lerp<T> {
     pub fn lerp(self: DualQuat<T>, y: DualQuat<T>, a: T) DualQuat<T> {
         assert(a.greater_equal(T::zero()) && a.less_equal(T::one()), "lerp: the interpolant is outside [0, 1]");

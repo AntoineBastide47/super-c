@@ -1,39 +1,36 @@
-// Per-function control-flow analysis for the streaming C backend. Given a verified Core body it
-// derives, in near-linear time over blocks and edges, the facts the emitter needs to reconstruct
-// structured C: reachability from entry, trivial-forward jump threading, reverse-postorder layout,
-// predecessor lists, immediate dominators, loop headers with their break targets, and each branch's
-// join. It reads Core IR only; it never mutates the body, spells C, or does semantic work. All
-// storage is per-function and freed with the value.
+// Per-function control-flow analysis for the streaming C backend: derives jump threading,
+// reachability, RPO layout, predecessor CSR lists, dominators, post-dominators, natural loops, and
+// branch joins from one verified `CoreBody`. Read-only over Core IR with reusable per-emitter
+// storage (`build_into` clears and refills in place without per-function allocation).
 import ir::core as ir;
 
-/// The absent block, position, or dominator.
+/// Sentinel for an absent block, RPO position, dominator, or follow target.
 pub(package) const NONE: u32 = 0xFFFFFFFF;
 
-/// The derived control-flow facts of one body; every vector is indexed by block id (`[n]`).
+/// Control-flow facts of one body; block-indexed vectors have length `n` (`ipdom` has `n + 1`,
+/// where index `n` is the synthetic exit node).
 pub(package) struct CFlow {
     pub(package) n: u32,
     pub(package) entry: u32, // threaded entry block
-    pub(package) thread: Vector<u32>, // [n] final target of a trivial-forward (empty goto) chain from b
-    pub(package) reach: Vector<bool>, // [n] reachable from entry over threaded edges
-    pub(package) rpo: Vector<u32>, // [n] reverse-postorder position, NONE if unreachable
-    pub(package) order: Vector<u32>, // reachable blocks in reverse-postorder (emission order)
-    pub(package) preds: Vector<u32>, // [n] reachable in-edge count
-    pub(package) pred_start: Vector<u32>, // [n+1] CSR offsets into pred_list
-    pub(package) pred_list: Vector<u32>, // reachable predecessors, grouped by target
-    pub(package) idom: Vector<u32>, // [n] immediate dominator: the entry itself for entry, NONE if unreachable
-    pub(package) tin: Vector<u32>, // [n] dominator-tree DFS entry stamp (Euler tour) -> O(1) dominance
-    pub(package) tout: Vector<u32>, // [n] dominator-tree DFS exit stamp
-    pub(package) ipdom: Vector<u32>, // [n+1] immediate post-dominator over the reverse graph (index n = exit)
-    pub(package) is_header: Vector<bool>, // [n] loop header (target of a back edge)
-    pub(package) loop_follow: Vector<u32>, // [n] header -> break target block, NONE if none/infinite
-    pub(package) loop_of: Vector<u32>, // [n] innermost enclosing loop header, NONE if outside all loops
-    pub(package) loop_parent: Vector<u32>, // [n] loop header -> immediately enclosing loop header
-    pub(package) follow: Vector<u32>, // [n] branch block -> its join block, NONE if arms do not rejoin
-    pub(package) reducible: bool, // every retreating edge is a back edge
-    // Scratch storage for build_into and its passes, kept across functions so a pooled CFlow
-    // rebuilds without allocating (every vector clears and refills in place).
-    s_sstart: Vector<u32>, // [n+1] CSR offsets into s_succ
-    s_succ: Vector<u32>, // threaded successors of every block, grouped by block, in edge order
+    pub(package) thread: Vector<u32>, // final target of empty-goto chain
+    pub(package) reach: Vector<bool>,
+    pub(package) rpo: Vector<u32>, // reverse-postorder index, NONE if unreachable
+    pub(package) order: Vector<u32>, // reachable blocks in emission (RPO) order
+    pub(package) preds: Vector<u32>, // reachable in-edge count
+    pub(package) pred_start: Vector<u32>, // [n + 1] CSR offsets into pred_list
+    pub(package) pred_list: Vector<u32>,
+    pub(package) idom: Vector<u32>, // entry maps to itself, unreachable to NONE
+    pub(package) tin: Vector<u32>, // domtree Euler entry stamp for O(1) dominance
+    pub(package) tout: Vector<u32>, // domtree Euler exit stamp
+    pub(package) ipdom: Vector<u32>, // [n + 1] immediate post-dominator (index n = synthetic exit)
+    pub(package) is_header: Vector<bool>,
+    pub(package) loop_follow: Vector<u32>, // header -> break target, NONE if none or infinite
+    pub(package) loop_of: Vector<u32>, // innermost enclosing loop header, or NONE
+    pub(package) loop_parent: Vector<u32>, // header -> enclosing loop header, or NONE
+    pub(package) follow: Vector<u32>, // switch block -> structured join block, or NONE
+    pub(package) reducible: bool, // true when every retreating edge is a back edge
+    s_sstart: Vector<u32>,
+    s_succ: Vector<u32>,
     s_state: Vector<u8>,
     s_stack: Vector<u32>,
     s_kidx: Vector<u32>,
@@ -46,7 +43,6 @@ pub(package) struct CFlow {
     s_work: Vector<u32>,
 }
 
-// A block that only forwards: no statements, an unconditional goto. Predecessors thread through it.
 const fn trivial(b: &ir::CoreBody, x: u32) bool {
     let blk = b.block(x);
     if blk.term.kind != ir::TM_GOTO {
@@ -61,7 +57,6 @@ const fn trivial(b: &ir::CoreBody, x: u32) bool {
     return true;
 }
 
-// Raw successor edge count (switch: one per arm plus the otherwise edge).
 const fn n_succ(b: &ir::CoreBody, x: u32) u32 {
     let t = b.block(x).term;
     if t.kind == ir::TM_RETURN || t.kind == ir::TM_UNREACHABLE {
@@ -76,7 +71,6 @@ const fn n_succ(b: &ir::CoreBody, x: u32) u32 {
     return 1;
 }
 
-// Raw k-th successor block (pre-threading).
 const fn raw_succ(b: &ir::CoreBody, x: u32, k: u32) u32 {
     let t = b.block(x).term;
     if t.kind == ir::TM_SWITCH {
@@ -94,7 +88,6 @@ const fn raw_succ(b: &ir::CoreBody, x: u32, k: u32) u32 {
     return t.t0;
 }
 
-// Refill `v` with `len` NONE entries in one allocation.
 fn fill_none(v: &mut Vector<u32>, len: u32) {
     v.clear();
     v.resize_default(len as usize);
@@ -104,18 +97,16 @@ fn fill_none(v: &mut Vector<u32>, len: u32) {
 }
 
 extend CFlow {
-    /// Threaded k-th successor of x.
+    /// Return the jump-threaded `k`-th successor of block `x`.
     pub(package) const fn succ(self: &Self, b: &ir::CoreBody, x: u32, k: u32) u32 {
         return *self.thread.at(raw_succ(b, x, k) as usize);
     }
 
-    /// A value with no blocks and no heap storage; `analyze` fills it.
     pub(package) const fn new_empty() CFlow {
         return CFlow { reducible: true };
     }
 
-    /// Rebuild in place: every vector clears and refills, so a pooled CFlow analyzes function
-    /// after function without allocating once its high-water capacity is reached.
+    /// Rebuild all control-flow facts for `b` in place, reusing vector capacity across bodies.
     pub(package) fn build_into(self: &mut Self, b: &ir::CoreBody) {
         let n = b.blocks_len() as u32;
         self.n = n;
@@ -125,7 +116,6 @@ extend CFlow {
         self.pred_start.clear();
         self.pred_list.clear();
         self.ipdom.clear();
-        // Threading sets every thread entry.
         self.thread.clear();
         self.thread.resize_default(n as usize);
         self.reach.clear();
@@ -145,9 +135,7 @@ extend CFlow {
         if n == 0 {
             return;
         }
-        // Thread trivial-forward (empty goto) chains, with path compression so each block is
-        // resolved once: a whole chain collapses to its end in O(chain), amortized O(1) per block.
-        // s_state: 0 unresolved, 1 on the current path (s_stack), 2 resolved.
+        // Path-compressed empty-goto threading: s_state is 0 unresolved, 1 on path, 2 resolved.
         self.s_state.clear();
         self.s_state.resize_default(n as usize);
         self.s_stack.clear();
@@ -172,16 +160,12 @@ extend CFlow {
                 self.thread.set(p as usize, target);
                 self.s_state.set(p as usize, 2);
             }
-            // A non-trivial start is its own target and is not on the path.
             self.thread.set(x as usize, target);
             self.s_state.set(x as usize, 2);
         }
         self.entry = *self.thread.at(b.entry as usize);
 
-        // Chain fast path: without a TM_SWITCH no block branches, so the reachable CFG is a single
-        // forward chain (a repeated block would be a switchless loop: bail to the general path).
-        // Every derived fact (rpo, preds, dominators, post-dominators, loops, follows) has the
-        // closed form the general passes would compute, at O(chain) instead of many passes.
+        // Straight-line fast path: bodies without TM_SWITCH form a single chain unless cyclic.
         {
             let mut has_switch = false;
             for x in 0..n {
@@ -195,7 +179,6 @@ extend CFlow {
                 let mut ok = true;
                 loop {
                     if *self.reach.at(c as usize) {
-                        // A cycle: fall back to the general passes.
                         ok = false;
                         break;
                     }
@@ -217,7 +200,6 @@ extend CFlow {
                         } else {
                             self.idom.set(x as usize, x);
                         }
-                        // Dominator tree is the chain itself: nested Euler intervals.
                         self.tin.set(x as usize, i as u32);
                         self.tout.set(x as usize, (2 * m - i) as u32);
                     }
@@ -228,7 +210,6 @@ extend CFlow {
                         acc += *self.preds.at(x as usize);
                     }
                     self.pred_start.push(acc);
-                    // Every chain block after the first fills its one slot.
                     self.pred_list.resize_default(acc as usize);
                     for i in 1..m {
                         let x = *self.order.at(i);
@@ -247,7 +228,6 @@ extend CFlow {
                     self.ipdom.set(n as usize, n);
                     return;
                 }
-                // Undo the partial chain walk.
                 for i in 0..self.order.len() {
                     let x = *self.order.at(i);
                     self.reach.set(x as usize, false);
@@ -257,7 +237,6 @@ extend CFlow {
             }
         }
 
-        // Threaded successors of every block, decoded from the terminators once (CSR).
         self.s_sstart.clear();
         self.s_sstart.reserve((n + 1) as usize);
         self.s_succ.clear();
@@ -270,13 +249,10 @@ extend CFlow {
         }
         self.s_sstart.push(self.s_succ.len() as u32);
 
-        // Reverse-postorder DFS from entry over threaded edges (iterative; children in edge order).
-        // 0 unseen, 1 on-stack, 2 done. Each reachable edge is crossed once, so it also counts
-        // the predecessors.
+        // Path-compressed empty-goto threading: s_state is 0 unresolved, 1 on path, 2 resolved.
         self.s_state.clear();
         self.s_state.resize_default(n as usize);
         self.s_stack.clear();
-        // Next successor index (into s_succ) per stack frame.
         self.s_kidx.clear();
         self.s_post.clear();
         self.s_stack.push(self.entry);
@@ -303,7 +279,6 @@ extend CFlow {
                 let _ = self.s_kidx.pop();
             }
         }
-        // order = reverse of postorder; rpo = position in order.
         let m = self.s_post.len();
         self.order.reserve(m);
         for i in 0..m {
@@ -312,9 +287,6 @@ extend CFlow {
             self.rpo.set(blk as usize, i as u32);
         }
 
-        // Predecessor lists (CSR) over reachable threaded edges. pred_start first holds each
-        // block's end offset; filling backwards (sources and edges in reverse) leaves its start and
-        // keeps each list in source order.
         self.pred_start.resize_default((n + 1) as usize);
         let mut acc = 0u32;
         for x in 0..n {
@@ -338,11 +310,7 @@ extend CFlow {
             }
         }
 
-        // Reducibility: a retreating edge (target not later in RPO) that its target does not
-        // dominate makes the CFG irreducible; structured emission then defers to the goto layout.
-        // One dominator round over the RPO sees only forward predecessors: its tree is exact for a
-        // reducible CFG and holds every true dominance otherwise, so the test reads that tree.
-        // Only an irreducible CFG iterates to the fixed point and rebuilds the tree.
+        // One Cooper-Harvey-Kennedy sweep converges on reducible CFGs; only irreducible graphs iterate.
         self.idom.set(self.entry as usize, self.entry);
         let _ = self.idom_round();
         self.compute_domtree();
@@ -358,7 +326,6 @@ extend CFlow {
             }
         }
         if !self.reducible {
-            // Cooper-Harvey-Kennedy settles within loop connectedness + 2 rounds, at most n + 2.
             let mut r: u32 = 0;
             while self.idom_round() {
                 r += 1;
@@ -371,8 +338,6 @@ extend CFlow {
         self.compute_follows(b);
     }
 
-    // One Cooper-Harvey-Kennedy round of immediate dominators over the reachable RPO; true when an
-    // entry changed.
     const fn idom_round(self: &mut Self) bool {
         let mut changed = false;
         for i in 1..self.order.len() {
@@ -399,17 +364,12 @@ extend CFlow {
         return changed;
     }
 
-    // Immediate post-dominators: dominators of the reverse graph (edges reversed, a virtual exit
-    // block `n` linking every sink). ipdom[x] is where all forward paths out of x reconverge; the
-    // structured emitter uses it as the exact branch follow.
     fn compute_pdom(self: &mut Self) {
         let n = self.n;
-        let e = n; // virtual exit
+        let e = n;
         fill_none(&mut self.ipdom, n + 1);
         fill_none(&mut self.s_rrpo, n + 1);
-        // Reverse-graph DFS from the exit: exit -> sinks (reachable blocks with no successor) in
-        // block order, then block -> its forward predecessors. The exit's frame index is the next
-        // block to scan for a sink, any other frame's the next pred_list entry.
+        // Path-compressed empty-goto threading: s_state is 0 unresolved, 1 on path, 2 resolved.
         self.s_state.clear();
         self.s_state.resize_default((n + 1) as usize);
         self.s_stack.clear();
@@ -453,8 +413,6 @@ extend CFlow {
         for i in 0..m {
             self.s_rrpo.set((*self.s_post.at(m - 1 - i)) as usize, i as u32);
         }
-        // As for the dominators: one round over the reverse RPO, iterated to the fixed point only
-        // when a retreating reverse edge's target does not post-dominate its source.
         self.ipdom.set(e as usize, e);
         let _ = self.pdom_round();
         if !self.pdom_settled() {
@@ -466,9 +424,6 @@ extend CFlow {
         }
     }
 
-    // One Cooper-Harvey-Kennedy round on the reverse graph (the exit is last in postorder, so it is
-    // skipped); reverse-preds of x = its forward successors, plus the exit when x is a sink. True
-    // when an entry changed.
     const fn pdom_round(self: &mut Self) bool {
         let e = self.n;
         let m = self.s_post.len();
@@ -479,7 +434,6 @@ extend CFlow {
             let se = *self.s_sstart.at((x + 1) as usize);
             let mut nd = NONE;
             if ss == se {
-                // Sink: its only reverse-pred is the exit.
                 nd = e;
             }
             for k in ss..se {
@@ -501,8 +455,6 @@ extend CFlow {
         return changed;
     }
 
-    // True when every retreating reverse edge (forward edge x -> s with s not after x in the reverse
-    // RPO) has x post-dominating s in the current tree: the round already reached the fixed point.
     const fn pdom_settled(self: &Self) bool {
         let m = self.s_post.len();
         for i in 1..m {
@@ -553,12 +505,7 @@ extend CFlow {
         return a;
     }
 
-    // Dominator-tree Euler tour: an iterative DFS over the dominator tree (children are the blocks
-    // whose immediate dominator is this one), stamping entry/exit times so dominance is an O(1)
-    // interval test instead of an idom-chain walk per query.
     fn compute_domtree(self: &mut Self) {
-        // Children CSR from idom. s_cstart first counts each block's children, then holds its end
-        // offset; filling backwards (children in reverse RPO) leaves its start and keeps them in RPO.
         let m = self.order.len();
         self.s_cstart.clear();
         self.s_cstart.resize_default((self.n + 1) as usize);
@@ -607,7 +554,7 @@ extend CFlow {
         }
     }
 
-    /// True when x dominates y: an O(1) interval test over the dominator-tree Euler tour.
+    /// Return true iff block `x` dominates block `y` (O(1) via Euler-tour timestamps).
     pub(package) const fn dominates(self: &Self, x: u32, y: u32) bool {
         if *self.tin.at(y as usize) == NONE || *self.tin.at(x as usize) == NONE {
             return false;
@@ -617,9 +564,6 @@ extend CFlow {
         );
     }
 
-    // Loop headers (back-edge targets) and, per header, the break target: an edge leaving the
-    // natural loop. All per-header work touches only the loop's own nodes (collected in `members`),
-    // so the total cost is the sum of loop sizes, not headers x blocks.
     fn compute_loops(self: &mut Self) {
         self.s_inloop.clear();
         self.s_inloop.resize_default(self.n as usize);
@@ -627,7 +571,6 @@ extend CFlow {
         self.s_work.clear();
         for i in 0..self.order.len() {
             let h = *self.order.at(i);
-            // latches: reachable preds p with h dominating p (back edge p -> h)
             let ps = *self.pred_start.at(h as usize);
             let pe = *self.pred_start.at((h + 1) as usize);
             let mut is_hdr = false;
@@ -642,7 +585,6 @@ extend CFlow {
             }
             self.loop_parent.set(h as usize, *self.loop_of.at(h as usize));
             self.is_header.set(h as usize, true);
-            // natural loop = h plus every node that reaches a latch without passing through h
             self.s_inloop.set(h as usize, true);
             self.s_members.push(h);
             for pi in ps..pe {
@@ -667,7 +609,6 @@ extend CFlow {
                     }
                 }
             }
-            // Innermost enclosing header per node: the deepest (largest RPO) header wins.
             for mi in 0..self.s_members.len() {
                 let k = *self.s_members.at(mi);
                 let cur = *self.loop_of.at(k as usize);
@@ -675,7 +616,6 @@ extend CFlow {
                     self.loop_of.set(k as usize, h);
                 }
             }
-            // break target = a loop-exit edge's destination, earliest in RPO
             let mut brk = NONE;
             for mi in 0..self.s_members.len() {
                 let x = *self.s_members.at(mi);
@@ -689,7 +629,6 @@ extend CFlow {
                 }
             }
             self.loop_follow.set(h as usize, brk);
-            // Clear only this loop's membership for the next header.
             for mi in 0..self.s_members.len() {
                 self.s_inloop.set((*self.s_members.at(mi)) as usize, false);
             }
@@ -697,12 +636,6 @@ extend CFlow {
         }
     }
 
-    // Branch join: where a branch's arms reconverge, its immediate post-dominator, but only when
-    // the branch dominates it (so it is genuinely inside the branch and emitted once, after the
-    // arms). NONE when the arms do not rejoin (each terminates, or the continuation is absorbed into
-    // an arm because it post-dominates through a path that leaves the branch). A multi-way switch in
-    // a loop whose arms continue the loop or leave it joins where its other arms reconverge: their
-    // targets' nearest common post-dominator, under the same conditions.
     const fn compute_follows(self: &mut Self, b: &ir::CoreBody) {
         for x in 0..self.n {
             if !*self.reach.at(x as usize) {
@@ -714,6 +647,8 @@ extend CFlow {
             }
             let mut m = *self.ipdom.at(x as usize);
             let h = *self.loop_of.at(x as usize);
+            // When a multi-arm loop switch exits on one arm, `ipdom` lies outside the loop;
+            // intersect post-dominators of the in-loop non-continue arms to recover an inner join.
             if !self.joins(x, m) && h != NONE && t.sw_len >= 2 {
                 m = NONE;
                 for k in 0..t.sw_len + 1 {
@@ -738,17 +673,14 @@ extend CFlow {
         }
     }
 
-    // Whether `m` can be the join of branch `x` (see compute_follows).
     const fn joins(self: &Self, x: u32, m: u32) bool {
         return m != NONE && m != self.n && m != x && self.dominates(x, m) && *self.loop_of.at(x as usize) == *self.loop_of.at(
             m as usize,
         );
     }
 
-    // Whether block `s` lies in the loop headed by `h`: `h` encloses its innermost loop.
     const fn in_loop(self: &Self, h: u32, s: u32) bool {
         let mut g = *self.loop_of.at(s as usize);
-        // Each step leaves one enclosing loop.
         while g != NONE {
             if g == h {
                 return true;

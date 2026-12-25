@@ -1,10 +1,8 @@
-// The wasm linker: relocatable wasm objects (the tool conventions' Linking.md, as `target::wasmobj` writes
-// them) into a WASI command module. A WASI call is an import its object names with a module; every other
-// symbol must be defined. The module exports `_start` and the memory; the stack comes first in memory or
-// after the data (wasm-ld's `--stack-first`), then the data, then the heap (`__heap_base`). The
-// constructors (`.init_array` segments) run from the linker's `__wasm_call_ctors`. Function pointers are
-// slots of the module's one table. The module carries a name section and the debug sections unless
-// stripped.
+// Wasm32 linker: links relocatable Wasm objects (Linking.md v2, produced by `target::wasmobj`)
+// and static archives into a WASI command or reactor/freestanding `.wasm` module. Synthesizes
+// linear-memory layout (stack, data, `__heap_base`), `__wasm_call_ctors`, signature-pruned
+// indirect function table, safe ICF, compact LEB128 relocations, and post-link bytecode peepholes.
+
 import link::ar;
 import link::util as lu;
 import target::native as nat;
@@ -13,71 +11,61 @@ import ast::ast as ast;
 import codegen::obj as ob;
 import target::wasmobj as *;
 
-/// A link: the objects, the output, the stack's size and place, reactor/freestanding flags, export list,
-/// and whether to leave out the names and the debug sections.
 pub(package) struct Opts {
     pub(package) out: String,
-    pub(package) objs: Vector<String>, // objects and archives
-    pub(package) libs: Vector<String>, // the `-l` archives' paths
-    pub(package) stack: u64, // 0: wasm-ld's 64 KiB
-    pub(package) stack_first: bool,
-    pub(package) shared: bool, // reactor/library module: no `_start`, exports functions
-    pub(package) no_entry: bool, // freestanding/reactor module: no `_start` required
+    pub(package) objs: Vector<String>,
+    pub(package) libs: Vector<String>,
+    pub(package) stack: u64, /// stack bytes (0 = 64 KiB wasm-ld default)
+    pub(package) stack_first: bool, /// place stack before static data (`--stack-first`)
+    pub(package) shared: bool, /// reactor/library module (no `_start`)
+    pub(package) no_entry: bool, /// freestanding/reactor module (no `_start` required)
     pub(package) strip: bool,
-    pub(package) gc: bool, // drop the bodies and data segments nothing reaches (`--gc-sections`, `collect`)
-    pub(package) fold: bool, // one copy of identical functions whose address nothing takes (`--icf=safe`, with `gc`)
-    pub(package) exports: Option<Set<String>>, // explicit exported function names; None: all globals in reactor mode
-    pub(package) mem: *mut lu::Mem, // the objects held in memory (`lu::take_held`)
+    pub(package) gc: bool, /// reachability GC with signature-gated `call_indirect` pruning
+    pub(package) fold: bool, /// fold identical non-address-taken bodies (`--icf=safe`)
+    pub(package) exports: Option<Set<String>>, /// explicit export set (`None` exports all globals in reactor mode)
+    pub(package) mem: *mut lu::Mem,
 }
 
-// An input file: its bytes in the blob, and where its parts start in the per-file tables.
 struct IFile {
     pub(package) path: u32,
     pub(package) sym0: u32,
     pub(package) nsym: u32,
-    pub(package) type0: u32, // `types`: the file's types
-    pub(package) imp0: u32, // `fimps`: its function imports
+    pub(package) type0: u32,
+    pub(package) imp0: u32,
     pub(package) nimp: u32,
-    pub(package) fn0: u32, // `funcs`: its bodies
-    pub(package) seg0: u32, // `segs`: its data segments
+    pub(package) fn0: u32,
+    pub(package) seg0: u32,
     pub(package) nseg: u32,
-    pub(package) sec0: u32, // `secs`: its sections
+    pub(package) sec0: u32,
     pub(package) nsec: u32,
-    pub(package) gimp0: u32, // `gimps`: the names of its global imports
-    pub(package) timp0: u32, // `timps`: the names of its table imports
+    pub(package) gimp0: u32,
+    pub(package) timp0: u32,
 }
 
-// A section of an input: its id, the custom section's name (`sn` id), its payload in the blob.
 struct ISec {
     pub(package) id: u8,
     pub(package) name: u32,
     pub(package) at: usize,
     pub(package) len: usize,
-    pub(package) out: u64, // a debug section: where its payload lands in its output section
+    pub(package) out: u64,
 }
 
-// A function import of an input: module and field (`names` ids) and type (output type index).
 struct IImp {
     pub(package) module: u32,
     pub(package) field: u32,
     pub(package) ty: u32,
 }
 
-// A function body of an input: its type, its entry (size field first) in the blob, where it lands; not
-// `live` when garbage collection drops it, or identical code folding does (`fold_code`): then its index
-// is body `fold`'s.
 struct IFunc {
     pub(package) ty: u32,
     pub(package) at: usize,
     pub(package) len: usize,
-    pub(package) index: u32, // the output function index
-    pub(package) out: u64, // the entry's offset in the output code section's payload
+    pub(package) index: u32,
+    pub(package) out: u64,
     pub(package) live: bool,
     pub(package) fold: u32,
 }
 
-// A data segment of an input: name, alignment, bytes in the blob, its address once placed (NONE: a
-// constructor table or dropped, not placed); not `live` when garbage collection drops it.
 struct ISeg {
     pub(package) name: u32,
     pub(package) align: u32,
@@ -87,13 +75,12 @@ struct ISeg {
     pub(package) live: bool,
 }
 
-// A symbol of an input.
 struct ISym {
     pub(package) kind: u8,
     pub(package) flags: u32,
-    pub(package) name: u32, // `names` id; 0 for a section symbol
-    pub(package) index: u32, // function, global, table or section index; data: segment
-    pub(package) off: u32, // data: offset in the segment
+    pub(package) name: u32,
+    pub(package) index: u32,
+    pub(package) off: u32,
     pub(package) file: u32,
 }
 
@@ -101,10 +88,10 @@ struct GSym {
     pub(package) name: u32,
     pub(package) kind: u8,
     pub(package) sym: u32,
-    pub(package) imp: u32, // `oimps` index
-    pub(package) index: u32, // output function index (a defined or imported function)
-    pub(package) weak_ref: bool, // every reference is weak
-    pub(package) strong: bool, // a strong reference
+    pub(package) imp: u32,
+    pub(package) index: u32,
+    pub(package) weak_ref: bool,
+    pub(package) strong: bool,
 }
 
 extend IFile as Copy {}
@@ -132,35 +119,36 @@ struct L {
     pub(package) files: Vector<IFile>,
     pub(package) paths: Vector<String>,
     pub(package) secs: Vector<ISec>,
-    pub(package) types: Vector<Vector<u8>>, // output types: params then results, as encoded
-    pub(package) ftypes: Vector<u32>, // per input type: its output type
+    pub(package) types: Vector<Vector<u8>>,
+    pub(package) ftypes: Vector<u32>,
     pub(package) fimps: Vector<IImp>,
     pub(package) gimps: Vector<u32>,
     pub(package) timps: Vector<u32>,
     pub(package) funcs: Vector<IFunc>,
-    pub(package) func_order: Vector<u32>, // live `funcs` indices in output function-index order
+    pub(package) func_order: Vector<u32>,
     pub(package) segs: Vector<ISeg>,
     pub(package) syms: Vector<ISym>,
     pub(package) st: lu::SymTab<GSym>,
     pub(package) oimps: Vector<IImp>,
-    pub(package) table: Vector<u32>, // the table's functions (output indices) from slot 1
-    pub(package) slot_of: Map<u32, u32>, // output function index -> its table slot
-    pub(package) dead_slot_of: Map<u64, u32>, // pruned/uninvoked table symbol key -> unique sentinel slot
-    pub(package) live_ty: Vector<bool>, // output types reached by live `call_indirect` / `return_call_indirect`
-    pub(package) has_indirect: bool, // any live body references the indirect function table
-    pub(package) need_ctor: bool, // `__wasm_call_ctors` is called or has constructors
-    pub(package) ctors: Vector<u32>, // output function indices `__wasm_call_ctors` calls
-    pub(package) inits: Vector<(u32, u32)>, // the init functions: (priority, input symbol)
-    pub(package) ctor_fn: u32, // `__wasm_call_ctors`'s output index (NONE when omitted)
+    pub(package) table: Vector<u32>,
+    pub(package) slot_of: Map<u32, u32>,
+    pub(package) dead_slot_of: Map<u64, u32>,
+    pub(package) live_ty: Vector<bool>,
+    pub(package) has_indirect: bool,
+    pub(package) need_ctor: bool,
+    pub(package) ctors: Vector<u32>,
+    pub(package) inits: Vector<(u32, u32)>,
+    pub(package) ctor_fn: u32,
     pub(package) ctor_ty: u32,
-    pub(package) sp: u32, // the stack pointer's initial value
+    pub(package) sp: u32,
     pub(package) heap_base: u32,
     pub(package) data_end: u32,
     pub(package) data_lo: u32,
     pub(package) err: String,
 }
 
-/// Link `o`. False with the reason in `err` when it fails.
+/// Link relocatable Wasm objects and archives described by `o` into `o.out`.
+/// Returns false with the failure reason in `err`.
 pub(package) fn link(o: &Opts, err: &mut String) bool {
     let mut l = L { st: lu::SymTab::<GSym>::new(), ctor_fn: lu::NONE, ctor_ty: lu::NONE };
     let _ = l.st.names.intern("");
@@ -173,7 +161,6 @@ pub(package) fn link(o: &Opts, err: &mut String) bool {
 }
 
 fn run(l: &mut L, o: &Opts, blob: &mut Vector<u8>) bool {
-    // The archives, positional and the `-l` ones, give the members the objects need.
     let mut ars = ar::Archives::new();
     if !ar::load_inputs(l, &mut ars, nat::OBJ_WASM, &o.objs, o.mem, blob, parse_object) {
         return false;
@@ -231,10 +218,9 @@ extend L as ar::Members {
     }
 }
 
-// ---- reading --------------------------------------------------------------------------------------------
-
 const fn rd_name<'a>(b: Slice<'a, u8>, p: &mut usize) str<'a> {
     let n = lu::read_uleb(b, p) as usize;
+    // Safety: validated Wasm object strings satisfy `*p + n <= b.len()` and are valid UTF-8.
     let s = unsafe str::from_raw(b.as_ptr() + *p, n);
     *p += n;
     return s;
@@ -256,7 +242,6 @@ const fn rd_rel(b: []u8, q: &mut usize) (u8, usize, u32, i64) {
 const fn sleb(b: []u8, p: &mut usize) i64 {
     let mut r: i64 = 0;
     let mut sh: u32 = 0;
-    // At most 10 bytes for 64 bits.
     loop {
         let c = b[*p];
         *p += 1;
@@ -271,7 +256,6 @@ const fn sleb(b: []u8, p: &mut usize) i64 {
     }
 }
 
-// The output index of type `enc` (added when new).
 fn type_index(l: &mut L, enc: []u8) u32 {
     for i in 0..l.types.len() {
         if l.types.at(i).as_slice() == enc {
@@ -284,7 +268,6 @@ fn type_index(l: &mut L, enc: []u8) u32 {
     return (l.types.len() - 1) as u32;
 }
 
-// Enter the object at `at` of `blob` (named `path` in messages).
 fn parse_object(l: &mut L, path: str, at: usize, blob: &Vector<u8>) bool {
     let b = blob.as_slice();
     let end = b.len();
@@ -312,7 +295,6 @@ fn parse_object(l: &mut L, path: str, at: usize, blob: &Vector<u8>) bool {
     let mut p = at + 8;
     let mut linking: usize = 0;
     let mut linking_end: usize = 0;
-    // Each step reads one section.
     while p < end {
         let id = b[p];
         p += 1;
@@ -332,7 +314,7 @@ fn parse_object(l: &mut L, path: str, at: usize, blob: &Vector<u8>) bool {
         if id == 1 {
             let n = lu::read_uleb(b, &mut q);
             for _ in 0..n {
-                q += 1; // 0x60
+                q += 1;
                 let s = q;
                 let np = lu::read_uleb(b, &mut q) as usize;
                 q += np;
@@ -407,7 +389,6 @@ fn parse_object(l: &mut L, path: str, at: usize, blob: &Vector<u8>) bool {
                     l.err.format_into("'{}': a passive or indexed data segment", path);
                     return false;
                 }
-                // i32.const <offset> end
                 q += 1;
                 let _ = sleb(b, &mut q);
                 q += 1;
@@ -423,7 +404,6 @@ fn parse_object(l: &mut L, path: str, at: usize, blob: &Vector<u8>) bool {
         l.err.format_into("'{}' has no linking section", path);
         return false;
     }
-    // linking: version 2, then its subsections.
     let mut q = linking;
     if lu::read_uleb(b, &mut q) != 2 {
         l.err.format_into("'{}': a linking section of another version", path);
@@ -455,7 +435,6 @@ fn parse_object(l: &mut L, path: str, at: usize, blob: &Vector<u8>) bool {
                     if (flags & F_UNDEFINED) == 0 || (flags & F_EXPLICIT_NAME) != 0 {
                         y.name = l.st.names.intern(rd_name(b, &mut q));
                     } else if kind == K_FUNC {
-                        // An import's symbol takes the import's field as its name.
                         y.name = l.fimps[(f.imp0 + y.index) as usize].field;
                     } else if kind == K_GLOBAL {
                         y.name = l.gimps[(f.gimp0 + y.index) as usize];
@@ -477,7 +456,6 @@ fn parse_object(l: &mut L, path: str, at: usize, blob: &Vector<u8>) bool {
                 sg.align = al;
             }
         } else if sub == 6 {
-            // The init functions (C constructors): a priority and a function symbol each.
             let n = lu::read_uleb(b, &mut q);
             for _ in 0..n {
                 let prio = lu::read_uleb(b, &mut q) as u32;
@@ -491,9 +469,6 @@ fn parse_object(l: &mut L, path: str, at: usize, blob: &Vector<u8>) bool {
     return true;
 }
 
-// ---- symbols --------------------------------------------------------------------------------------------
-
-// The global symbol an input symbol names (lu::NONE: a local one or a section).
 const fn gof(l: &L, k: u32) u32 {
     let y = l.syms[k as usize];
     if (y.flags & F_LOCAL) != 0 || y.kind == K_SECTION {
@@ -502,9 +477,6 @@ const fn gof(l: &L, k: u32) u32 {
     return l.st.of(y.name);
 }
 
-// Enter the symbols of the objects from file `from` on: a strong definition beats a weak one, two strong
-// ones are an error; an undefined function with a module other than `env` is an import of that module (a
-// WASI call).
 fn enter(l: &mut L, from: usize) bool {
     for fi in from..l.files.len() {
         let f = l.files[fi];
@@ -550,7 +522,6 @@ fn enter(l: &mut L, from: usize) bool {
     return true;
 }
 
-// Mark linker-synthesized globals (`G_SYNTH`) before reachability analysis.
 fn mark_synth(l: &mut L) {
     for g in 0..l.st.gs.len() {
         let gy = l.st.gs[g];
@@ -564,7 +535,6 @@ fn mark_synth(l: &mut L) {
     }
 }
 
-// When GC does not run: every type is indirectly callable, and table presence follows live `R_TABLE_NUMBER_LEB`.
 fn init_all_live(l: &mut L, b: []u8) {
     l.live_ty.truncate(0);
     for _ in 0..l.types.len() {
@@ -594,7 +564,6 @@ fn init_all_live(l: &mut L, b: []u8) {
     }
 }
 
-// Verify every strong reference (from live code/data when GC or reactor mode ran, else all globals) is defined.
 fn resolve(l: &mut L, o: &Opts, b: []u8) bool {
     let mut miss = lu::Missing::new();
     if !o.gc && !o.shared && !o.no_entry {
@@ -651,8 +620,6 @@ fn resolve(l: &mut L, o: &Opts, b: []u8) bool {
     return miss.report(&mut l.err);
 }
 
-// Keep only function imports referenced by live code, live constructors, or live indirect-callable table
-// slots; also determine whether `__wasm_call_ctors` is referenced by live code.
 fn prune_imports(l: &mut L, o: &Opts, b: []u8) {
     let mut imp_live = Vector::<bool>::new();
     imp_live.resize_default(l.oimps.len());
@@ -713,7 +680,6 @@ fn prune_imports(l: &mut L, o: &Opts, b: []u8) {
             imp_live[l.st.gs[g as usize].imp as usize] = true;
         }
     }
-    // Keep any explicitly exported import in reactor/command mode.
     if o.exports.is_some() {
         for g in 0..l.st.gs.len() {
             let gy = l.st.gs[g];
@@ -760,8 +726,6 @@ fn add_import(l: &mut L, im: IImp) u32 {
     return (l.oimps.len() - 1) as u32;
 }
 
-// Whether the linked output carries DWARF `.debug_*` sections (whose intra-body offsets require fixed
-// 5-byte relocation slots and input function order).
 const fn has_debug_secs(l: &L, o: &Opts) bool {
     if o.strip {
         return false;
@@ -775,9 +739,6 @@ const fn has_debug_secs(l: &L, o: &Opts) bool {
     return false;
 }
 
-// The output function indices: the imports, the live bodies (most-called first when no DWARF debug
-// sections are kept so frequent `call` immediates shrink to 1-2 byte LEB128), then `__wasm_call_ctors`;
-// the constructors, from the `.init_array` segments' relocations.
 fn assign_functions(l: &mut L, o: &Opts, b: []u8) {
     l.func_order.truncate(0);
     for i in 0..l.funcs.len() {
@@ -861,7 +822,6 @@ fn assign_functions(l: &mut L, o: &Opts, b: []u8) {
             l.st.gs.index_mut(g).index = lu::NONE;
         }
     }
-    // The constructor tables, in input order (live segments only).
     for fi in 0..l.files.len() {
         let f = l.files[fi];
         for s in f.sec0..f.sec0 + f.nsec {
@@ -887,7 +847,6 @@ fn assign_functions(l: &mut L, o: &Opts, b: []u8) {
             }
         }
     }
-    // Then the init functions by priority, each priority's in input order.
     let mut inits = Vector::<(u32, u32, u32)>::new();
     for i in 0..l.inits.len() {
         inits.push((l.inits[i].0, i as u32, l.inits[i].1));
@@ -917,7 +876,6 @@ fn assign_functions(l: &mut L, o: &Opts, b: []u8) {
     }
 }
 
-// The segment of file `f` that holds blob offset `at` (lu::NONE: none).
 const fn seg_at(l: &L, f: IFile, at: usize) u32 {
     for s in f.seg0..f.seg0 + f.nseg {
         let sg = l.segs[s as usize];
@@ -928,7 +886,6 @@ const fn seg_at(l: &L, f: IFile, at: usize) u32 {
     return lu::NONE;
 }
 
-// The output function index input symbol `k` (a function) stands for.
 const fn func_index(l: &L, k: u32) u32 {
     let g = gof(l, k);
     if g != lu::NONE {
@@ -939,7 +896,6 @@ const fn func_index(l: &L, k: u32) u32 {
     return l.funcs[(f.fn0 + y.index - f.nimp) as usize].index;
 }
 
-// The output type of input function symbol `k` as its file declares it.
 const fn sym_type(l: &L, k: u32) u32 {
     let y = l.syms[k as usize];
     let f = l.files[y.file as usize];
@@ -949,7 +905,6 @@ const fn sym_type(l: &L, k: u32) u32 {
     return l.funcs[(f.fn0 + y.index - f.nimp) as usize].ty;
 }
 
-// The output type of the function input symbol `k` stands for (`func_index`).
 const fn target_type(l: &L, k: u32) u32 {
     let g = gof(l, k);
     if g == lu::NONE {
@@ -971,13 +926,6 @@ const fn target_type(l: &L, k: u32) u32 {
     return sym_type(l, k);
 }
 
-// ---- garbage collection ---------------------------------------------------------------------------------
-
-// Keep only the bodies and data segments a root reaches through relocations (`--gc-sections`, as wasm-ld
-// does) with signature-based `call_indirect` table pruning: a table-index relocation (`R_TABLE_INDEX_*`,
-// outside `.init_array`) only marks its target function live once a live body invokes `call_indirect` or
-// `return_call_indirect` with that function's Wasm type signature. With `fold`, identical functions whose
-// address nothing takes fold (`fold_code`).
 fn collect(l: &mut L, o: &Opts, b: []u8, fold: bool) {
     let nf = l.funcs.len() as u32;
     let n = nf as usize + l.segs.len();
@@ -985,14 +933,12 @@ fn collect(l: &mut L, o: &Opts, b: []u8, fold: bool) {
     l.live_ty.truncate(0);
     l.live_ty.resize_default(l.types.len());
     l.has_indirect = false;
-    // Normal edges, signature-gated table edges, and per-function `call_indirect` output type indices.
     let mut edges = Vector::<u64>::new();
     let mut tab_edges = Vector::<u64>::new();
     let mut ci_types = Vector::<u64>::new();
     let mut uses_table = Vector::<bool>::new();
     uses_table.resize_default(nf as usize);
     let mut gc = lu::Gc::new(n, ast::pick(fold, nf as usize, 0usize));
-    // With `fold`, the relocations of the bodies, in blob order.
     let mut crel = Vector::<WRel>::new();
     for fi in 0..l.files.len() {
         let f = l.files[fi];
@@ -1124,7 +1070,6 @@ fn collect(l: &mut L, o: &Opts, b: []u8, fold: bool) {
             gc.mark(nf + i as u32);
         }
     }
-    // Flat singly-linked lists of table-referenced functions waiting for their signature's `call_indirect`.
     let mut pend_head = Vector::<u32>::with_capacity(l.types.len());
     for _ in 0..l.types.len() {
         pend_head.push(lu::NONE);
@@ -1180,8 +1125,6 @@ fn collect(l: &mut L, o: &Opts, b: []u8, fold: bool) {
     }
 }
 
-// A relocation of a body: its place in the blob, its file, symbol (file-relative; a type index for
-// `R_TYPE_INDEX_LEB`), type and addend.
 struct WRel {
     src: usize,
     file: u32,
@@ -1191,8 +1134,6 @@ struct WRel {
 }
 
 extend WRel as Copy {}
-
-// ---- identical code folding -----------------------------------------------------------------------------
 
 struct WasmFold<'a> {
     l: &'a mut L,
@@ -1239,7 +1180,6 @@ extend<'a> WasmFold<'a> as lu::FoldHost {
                 } else if g != lu::NONE {
                     fr.tgt = lu::FOLD_GLOBAL | g as u64;
                 } else {
-                    // A local symbol that names no body nor segment: itself.
                     fr.tgt = lu::FOLD_SECTION | 1u64 << 31 | k as u64;
                 }
             }
@@ -1254,15 +1194,8 @@ extend<'a> WasmFold<'a> as lu::FoldHost {
     }
 }
 
-// Fold each live body into the first identical one (`lu::run_fold`), as LLD's `--icf=safe` does with the
-// sections of other formats: the bodies whose address (table slot) nothing takes (`taken`), so no two
-// functions a program can tell apart by address share one. A body's key is its type. The bodies compare
-// with their relocation fields cleared (`relocs`, in blob order): a field holds its object's own index of
-// the target, which the relocation names. A folded body's debug information gets the tombstones of a
-// dropped one.
 fn fold_code(l: &mut L, b: []u8, taken: &Vector<u8>, relocs: &Vector<WRel>) {
     let nf = l.funcs.len();
-    // Per body, its place in `nb` plus 1 (0: no candidate); `nb` the candidates' bytes.
     let mut at = Vector::<usize>::new();
     at.resize_default(nf);
     let mut nb = Vector::<u8>::new();
@@ -1294,8 +1227,6 @@ fn fold_code(l: &mut L, b: []u8, taken: &Vector<u8>, relocs: &Vector<WRel>) {
     lu::run_fold(&mut wf, &mut all, &nb, nf, 1);
 }
 
-// The item (`collect`) that defines the target of input symbol `k`: a body, `funcs.len()` plus a segment,
-// or lu::NONE (an import, the linker's, a global).
 const fn item_of(l: &L, k: u32) u32 {
     let mut d = k;
     let g = gof(l, k);
@@ -1319,7 +1250,6 @@ const fn item_of(l: &L, k: u32) u32 {
     return lu::NONE;
 }
 
-// Whether garbage collection dropped the target of input symbol `k`.
 const fn dropped(l: &L, k: u32) bool {
     let x = item_of(l, k);
     if x == lu::NONE {
@@ -1331,9 +1261,6 @@ const fn dropped(l: &L, k: u32) bool {
     return !l.segs[(x - l.funcs.len() as u32) as usize].live;
 }
 
-// ---- memory ---------------------------------------------------------------------------------------------
-
-// The order of the output segments: read-only data, data, zero-filled data.
 const fn seg_rank(n: str) u32 {
     if n.starts_with(".rodata") {
         return 0;
@@ -1341,8 +1268,6 @@ const fn seg_rank(n: str) u32 {
     return ast::pick(n.starts_with(".bss"), 2, 1);
 }
 
-// Place the stack and the segments: the stack first (`stack_first`) or after the data at wasm-ld's
-// global base 1024, each segment on its alignment; the heap after both, on 16 bytes.
 fn layout_memory(l: &mut L, o: &Opts) {
     let stack = ast::pick(o.stack != 0, o.stack as u32, 65536u32);
     let mut at: u32 = 1024;
@@ -1371,7 +1296,6 @@ fn layout_memory(l: &mut L, o: &Opts) {
     l.heap_base = at + 15 & ~15u32;
 }
 
-// The address of data symbol `k` (a weak undefined one: 0).
 const fn data_addr(l: &L, k: u32) u32 {
     let g = gof(l, k);
     let mut kk = k;
@@ -1394,7 +1318,6 @@ const fn data_addr(l: &L, k: u32) u32 {
     return l.segs[(f.seg0 + y.index) as usize].addr + y.off;
 }
 
-// The table slot of function `fx` (added on first use; slot 0 is the null pointer).
 fn slot(l: &mut L, fx: u32) u32 {
     let s = l.slot_of.get(&fx);
     if s.is_some() {
@@ -1406,7 +1329,6 @@ fn slot(l: &mut L, fx: u32) u32 {
     return n;
 }
 
-// Pre-populate all real indirect-callable table slots so dead sentinel slots can sit strictly past the table.
 fn populate_table(l: &mut L, b: []u8) {
     for fi in 0..l.files.len() {
         let f = l.files[fi];
@@ -1447,7 +1369,6 @@ fn populate_table(l: &mut L, b: []u8) {
     }
 }
 
-// Canonical identity for a pruned/uninvoked function pointer symbol so equal pointers share one sentinel slot.
 const fn sym_key(l: &L, k: u32) u64 {
     let g = gof(l, k);
     if g != lu::NONE {
@@ -1456,7 +1377,8 @@ const fn sym_key(l: &L, k: u32) u64 {
     return 1u64 << 32 | k as u64;
 }
 
-// A unique nonzero out-of-table integer for a function pointer whose signature is never indirectly called.
+// Assign a unique non-zero out-of-table sentinel index for a function pointer whose signature is
+// never invoked by `call_indirect`, preserving pointer inequality without inflating the table.
 fn dead_slot(l: &mut L, key: u64) u32 {
     let s = l.dead_slot_of.get(&key);
     if s.is_some() {
@@ -1467,8 +1389,6 @@ fn dead_slot(l: &mut L, key: u64) u32 {
     return n;
 }
 
-// The table index for relocation against function symbol `k`: real slot when indirectly callable, 0 for an
-// undefined weak function, or a unique out-of-table sentinel when pruned by signature-based table pruning.
 fn table_slot(l: &mut L, k: u32) u32 {
     let fx = func_index(l, k);
     let ft = target_type(l, k);
@@ -1482,11 +1402,6 @@ fn table_slot(l: &mut L, k: u32) u32 {
     return dead_slot(l, sym_key(l, k));
 }
 
-// ---- output ---------------------------------------------------------------------------------------------
-
-// Where relocated blob offset `src` lands in its output: the code section's payload (`P_CODE`), the memory
-// image (`P_DATA`, `usize::MAX` for a constructor table), or a debug section whose input payload at blob
-// offset `tsat` lands at `base` (`P_DEBUG`).
 const P_CODE: u8 = 0;
 const P_DATA: u8 = 1;
 const P_DEBUG: u8 = 2;
@@ -1501,7 +1416,6 @@ const fn rel_pos(l: &L, mode: u8, base: usize, tsat: usize, src: usize) usize {
     return base + (src - tsat);
 }
 
-// Apply relocation section `sc` of file `f` to `out`, which holds its target's payload (`rel_pos`).
 fn apply_rels(l: &mut L, f: IFile, b: []u8, sc: ISec, out: &mut Vector<u8>, mode: u8, base: usize) bool {
     let mut q = sc.at;
     let target = lu::read_uleb(b, &mut q) as u32;
@@ -1515,8 +1429,6 @@ fn apply_rels(l: &mut L, f: IFile, b: []u8, sc: ISec, out: &mut Vector<u8>, mode
             continue;
         }
         if mode == P_DEBUG && dropped(l, f.sym0 + k) {
-            // Debug information on a dropped body or segment: wasm-ld's tombstones, -2 where -1 would end
-            // a list.
             let dn = l.st.spell(tsec.name);
             lu::p32(out, p, ast::pick(dn == ".debug_ranges" || dn == ".debug_loc", 0xFFFFFFFEu32, 0xFFFFFFFFu32));
             continue;
@@ -1530,7 +1442,6 @@ fn apply_rels(l: &mut L, f: IFile, b: []u8, sc: ISec, out: &mut Vector<u8>, mode
                 return false;
             }
             if sym_type(l, f.sym0 + k) != target_type(l, f.sym0 + k) {
-                // A call through a declaration of another type than the definition's: invalid code.
                 l.err.format_into("'{}': function '{}' is declared with another type than its definition", path, sname);
                 return false;
             }
@@ -1538,7 +1449,6 @@ fn apply_rels(l: &mut L, f: IFile, b: []u8, sc: ISec, out: &mut Vector<u8>, mode
         } else if ty == w::R_TYPE_INDEX_LEB {
             w::patch_uleb5(out, p, l.ftypes[(f.type0 + k) as usize]);
         } else if ty == w::R_GLOBAL_INDEX_LEB || ty == w::R_GLOBAL_INDEX_I32 {
-            // The module's globals: the stack pointer, then the thread-local block's base (`tls_base`).
             let gn = l.st.spell(l.syms[(f.sym0 + k) as usize].name);
             if gn != "__stack_pointer" && gn != "__tls_base" {
                 l.err.format_into("'{}': global '{}'", l.paths[f.path as usize].as_str(), gn);
@@ -1587,8 +1497,6 @@ fn apply_rels(l: &mut L, f: IFile, b: []u8, sc: ISec, out: &mut Vector<u8>, mode
     return true;
 }
 
-// Where blob offset `src` (in some body) lands in the output code section's payload (`usize::MAX`: a
-// dropped body).
 const fn code_pos(l: &L, src: usize) usize {
     let fx = l.funcs[func_at(l, src)];
     if !fx.live {
@@ -1597,13 +1505,10 @@ const fn code_pos(l: &L, src: usize) usize {
     return fx.out as usize + (src - fx.at);
 }
 
-// The body that holds blob offset `src`.
 const fn func_at(l: &L, src: usize) usize {
     return lu::bsearch(0, l.funcs.len(), |m: usize| l.funcs[m].at + l.funcs[m].len <= src);
 }
 
-// Where blob offset `src` (in some segment) lands in the memory image (`usize::MAX`: a constructor table
-// or a dropped segment).
 const fn data_pos(l: &L, src: usize) usize {
     let sg = l.segs[seg_of(l, src)];
     if sg.addr == lu::NONE {
@@ -1612,7 +1517,6 @@ const fn data_pos(l: &L, src: usize) usize {
     return (sg.addr - l.data_lo) as usize + (src - sg.at);
 }
 
-// The segment that holds blob offset `src`.
 const fn seg_of(l: &L, src: usize) usize {
     return lu::bsearch(0, l.segs.len(), |m: usize| l.segs[m].at + l.segs[m].len <= src);
 }
@@ -1622,8 +1526,6 @@ fn emit_sec(m: &mut Vector<u8>, id: u8, s: &mut Vector<u8>) {
     s.truncate(0);
 }
 
-// Emit one code relocation `r` in compact minimal LEB128 (or 4-byte i32) into `out`, returning the
-// number of padded bytes consumed from the input body (5 for LEB, 4 for I32), or -1 on error.
 fn emit_code_rel(l: &mut L, r: WRel, out: &mut Vector<u8>) i32 {
     let f = l.files[r.file as usize];
     let ty = r.ty;
@@ -1692,8 +1594,8 @@ fn emit_code_rel(l: &mut L, r: WRel, out: &mut Vector<u8>) i32 {
 }
 
 fn write_module(l: &mut L, o: &Opts, b: []u8, m: &mut Vector<u8>) bool {
-    // The code: when no DWARF debug sections are kept, unpad each relocated 5-byte LEB128 to its minimal
-    // encoding directly during emission; otherwise copy verbatim so debug offsets stay aligned.
+    // Only unpad 5-byte LEB128 relocations when no DWARF debug sections are retained (DWARF offsets
+    // expect verbatim input body layout).
     let shrink_code = !has_debug_secs(l, o);
     let nlive = l.func_order.len() as u64;
     let nfuncs = nlive + ast::pick(l.need_ctor, 1u64, 0u64);
@@ -1794,7 +1696,6 @@ fn write_module(l: &mut L, o: &Opts, b: []u8, m: &mut Vector<u8>) bool {
         ob::uleb(&mut code, cb.len() as u64);
         code.extend_from_slice(&cb);
     }
-    // The memory image of the data.
     let mut mem = Vector::<u8>::new();
     mem.resize_default((l.data_end - l.data_lo) as usize);
     for s in 0..l.segs.len() {
@@ -1805,7 +1706,6 @@ fn write_module(l: &mut L, o: &Opts, b: []u8, m: &mut Vector<u8>) bool {
         let at = (sg.addr - l.data_lo) as usize;
         mem[at..at + sg.len].copy_from_slice(b[sg.at..sg.at + sg.len]);
     }
-    // The debug sections: merged per name in input order in a single pass.
     let mut dnames = Vector::<u32>::new();
     let mut dbg = Vector::<Vector<u8>>::new();
     if !o.strip {
@@ -1829,7 +1729,6 @@ fn write_module(l: &mut L, o: &Opts, b: []u8, m: &mut Vector<u8>) bool {
             dbg.index_mut(d as usize).extend_from_slice(b[sc.at..sc.at + sc.len]);
         }
     }
-    // The relocations.
     for fi in 0..l.files.len() {
         let f = l.files[fi];
         for s in f.sec0..f.sec0 + f.nsec {
@@ -1911,7 +1810,6 @@ fn write_module(l: &mut L, o: &Opts, b: []u8, m: &mut Vector<u8>) bool {
         }
     }
     exp_fns.sort_by(|a: &(String, u32), b: &(String, u32)| a.0.cmp(&b.0));
-    // The module.
     m.extend_from_slice([0x00u8, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00]);
     let mut s = Vector::<u8>::new();
     if l.types.len() != 0 {
@@ -1943,7 +1841,6 @@ fn write_module(l: &mut L, o: &Opts, b: []u8, m: &mut Vector<u8>) bool {
         }
         emit_sec(m, 3, &mut s);
     }
-    // The table: the null slot and every indirectly callable function, omitted when unused.
     if l.table.len() != 0 || l.has_indirect {
         let nslots = l.table.len() as u64 + 1;
         s.extend_from_slice([1u8, w::FUNCREF, 1]);
@@ -1951,12 +1848,9 @@ fn write_module(l: &mut L, o: &Opts, b: []u8, m: &mut Vector<u8>) bool {
         ob::uleb(&mut s, nslots);
         emit_sec(m, 4, &mut s);
     }
-    // The memory: enough pages for the stack, the data and the heap's start.
     s.extend_from_slice([1u8, 0]);
     ob::uleb(&mut s, (l.heap_base as u64 + 65535) / 65536);
     emit_sec(m, 5, &mut s);
-    // The stack pointer; then, when an object names it, `__tls_base`: the thread-local data's start (the
-    // first `.tdata` segment's, as wasm-ld defines it without shared memory), immutable.
     let tls = l.st.find("__tls_base") != lu::NONE;
     s.extend_from_slice([ast::pick(tls, 2u8, 1u8), w::I32, 1, w::I32_CONST]);
     ob::sleb(&mut s, l.sp);
@@ -1994,11 +1888,9 @@ fn write_module(l: &mut L, o: &Opts, b: []u8, m: &mut Vector<u8>) bool {
     if nfuncs != 0 {
         w::section(m, 10, &code);
     }
-    // The data: the image's runs, split at 32 zero bytes or more, the trailing zeros left out.
     let mut runs = Vector::<(u32, u32)>::new();
     let mut i: usize = 0;
     let n = mem.len();
-    // Each step finds one run.
     while i < n {
         while i < n && mem[i] == 0 {
             i += 1;
@@ -2027,7 +1919,6 @@ fn write_module(l: &mut L, o: &Opts, b: []u8, m: &mut Vector<u8>) bool {
         emit_sec(m, 11, &mut s);
     }
     if !o.strip {
-        // The names of the functions.
         let mut fnames = Vector::<(u32, u32)>::new();
         for g in 0..l.st.gs.len() {
             let gy = l.st.gs[g];
@@ -2071,12 +1962,10 @@ fn write_module(l: &mut L, o: &Opts, b: []u8, m: &mut Vector<u8>) bool {
     return true;
 }
 
-// ---- Post-link Wasm bytecode peephole & local compaction ----
-
 struct WInst {
     op: u8,
     start: u32,
-    len: u32, // 0 when synthesized/modified by a peephole rule
+    len: u32,
     imm: i64,
 }
 
@@ -2258,9 +2147,7 @@ fn decode_wasm_insts(b: []u8, start: usize, out: &mut Vector<WInst>) bool {
         let op = b[p];
         p += 1;
         let mut imm: i64 = 0;
-        if op == w::UNREACHABLE || op == w::NOP || op == w::ELSE || op == w::END || op == w::RETURN || op == w::DROP || op == w::SELECT {
-            // 0 immediates
-        } else if op == w::BLOCK || op == w::LOOP || op == w::IF {
+        if op == w::UNREACHABLE || op == w::NOP || op == w::ELSE || op == w::END || op == w::RETURN || op == w::DROP || op == w::SELECT {} else if op == w::BLOCK || op == w::LOOP || op == w::IF {
             if p >= b.len() {
                 return false;
             }
@@ -2330,16 +2217,12 @@ fn decode_wasm_insts(b: []u8, start: usize, out: &mut Vector<WInst>) bool {
                 return false;
             }
             p += 8;
-        } else if op >= 0x45 && op <= 0xC4 {
-            // 0 immediates
-        } else if op == 0xFC {
+        } else if op >= 0x45 && op <= 0xC4 {} else if op == 0xFC {
             let mut sub: u64 = 0;
             if !try_uleb(b, &mut p, &mut sub) {
                 return false;
             }
-            if sub <= 7 {
-                // trunc_sat: 0 extra bytes
-            } else if sub == 8 {
+            if sub <= 7 {} else if sub == 8 {
                 let mut d: u64 = 0;
                 if !try_uleb(b, &mut p, &mut d) || p >= b.len() {
                     return false;
@@ -2438,27 +2321,23 @@ fn peephole_pass(inp: &Vector<WInst>, out: &mut Vector<WInst>) bool {
             continue;
         }
         let n = out.len();
-        // `local.set X; local.get X` -> `local.tee X`.
         if cur.op == w::LOCAL_GET && n >= 1 && out[n - 1].op == w::LOCAL_SET && out[n - 1].imm == cur.imm {
             out.index_mut(n - 1).op = w::LOCAL_TEE;
             out.index_mut(n - 1).len = 0;
             changed = true;
             continue;
         }
-        // `local.tee X; drop` -> `local.set X`.
         if cur.op == w::DROP && n >= 1 && out[n - 1].op == w::LOCAL_TEE {
             out.index_mut(n - 1).op = w::LOCAL_SET;
             out.index_mut(n - 1).len = 0;
             changed = true;
             continue;
         }
-        // Pure push followed by `drop` -> remove both.
         if cur.op == w::DROP && n >= 1 && is_pure_push(out[n - 1].op) {
             let _ = out.pop();
             changed = true;
             continue;
         }
-        // Constant folding: `i32.const A; i32.const B; op` -> `i32.const (A op B)`.
         if n >= 2 && out[n - 2].op == w::I32_CONST && out[n - 1].op == w::I32_CONST {
             let mut r: i64 = 0;
             if fold_i32_bin(cur.op, out[n - 2].imm, out[n - 1].imm, &mut r) {
@@ -2479,7 +2358,6 @@ fn peephole_pass(inp: &Vector<WInst>, out: &mut Vector<WInst>) bool {
                 continue;
             }
         }
-        // Identity constants: `i32.const 0; add/sub/or/xor/shl/shr_*`, `i32.const 1; mul`, `const 0; eq/ne`.
         if n >= 1 && out[n - 1].op == w::I32_CONST {
             let v = out[n - 1].imm;
             if v == 0 && (cur.op == w::I32_ADD || cur.op == w::I32_SUB || cur.op == w::I32_OR || cur.op == w::I32_XOR || cur.op == w::I32_SHL || cur.op == w::I32_SHR_S || cur.op == w::I32_SHR_U) || v == 1 && cur.op == w::I32_MUL {
@@ -2522,7 +2400,7 @@ fn peephole_pass(inp: &Vector<WInst>, out: &mut Vector<WInst>) bool {
                 continue;
             }
         }
-        // `cmp; i32.eqz` -> inverted integer comparison (never float, for NaN).
+        // Invert integer comparisons before `i32.eqz` only (never float comparisons, due to NaN).
         if cur.op == w::I32_EQZ && n >= 1 {
             let inv = invert_int_cmp(out[n - 1].op);
             if inv != 0 {
@@ -2532,7 +2410,6 @@ fn peephole_pass(inp: &Vector<WInst>, out: &mut Vector<WInst>) bool {
                 continue;
             }
         }
-        // `i32.eqz; i32.eqz; (br_if | if | select | i32.eqz)` -> drop both `i32.eqz`.
         if n >= 2 && out[n - 1].op == w::I32_EQZ && out[n - 2].op == w::I32_EQZ && (cur.op == w::BR_IF || cur.op == w::IF || cur.op == w::SELECT || cur.op == w::I32_EQZ) {
             let _ = out.pop();
             let _ = out.pop();
@@ -2546,7 +2423,6 @@ fn peephole_pass(inp: &Vector<WInst>, out: &mut Vector<WInst>) bool {
             skip_depth = 0;
         }
     }
-    // Redundant `return` immediately before the function's closing `end`.
     if out.len() >= 2 && out[out.len() - 1].op == w::END && out[out.len() - 2].op == w::RETURN {
         let end_inst = out.pop().unwrap();
         let _ = out.pop();
@@ -2588,7 +2464,6 @@ pub(package) fn peephole_wasm_body(body: &mut Vector<u8>, nparams: u32) {
         cur = next;
         next = tmp;
     }
-    // Count references per local, prune dead locals, and group by valtype (hot-first when > 128).
     let ntotal = nparams as usize + ltypes.len();
     let mut uses = Vector::<u32>::with_capacity(ntotal);
     uses.resize_default(ntotal);
@@ -2631,7 +2506,6 @@ pub(package) fn peephole_wasm_body(body: &mut Vector<u8>, nparams: u32) {
     }
     let mut new_types = Vector::<u8>::with_capacity(live.len());
     let mut new_idx = nparams;
-    // Emit hot locals (1-byte LEB128) grouped by valtype, then cold locals grouped by valtype.
     let split = ast::pick(live.len() > hot_slots && hot_slots != 0, hot_slots, live.len());
     let types_order: [u8; 5] = [w::I32, w::I64, w::F32, w::F64, w::V128];
     let mut pass_lo: usize = 0;
@@ -2651,7 +2525,6 @@ pub(package) fn peephole_wasm_body(body: &mut Vector<u8>, nparams: u32) {
                 }
             }
         }
-        // Any non-standard valtype (e.g. funcref) appended in original order.
         for j in pass_lo..pass_hi {
             let k = live[j] as usize;
             let wt = ltypes[k];
@@ -2663,7 +2536,6 @@ pub(package) fn peephole_wasm_body(body: &mut Vector<u8>, nparams: u32) {
         }
         pass_lo = pass_hi;
     }
-    // Re-encode local header + instructions; commit only if strictly smaller.
     let mut out = Vector::<u8>::with_capacity(body.len());
     let mut run_ty = Vector::<u8>::new();
     let mut run_cnt = Vector::<u32>::new();
@@ -2704,10 +2576,6 @@ pub(package) fn peephole_wasm_body(body: &mut Vector<u8>, nparams: u32) {
     }
 }
 
-// ---- Wasm linker LEB128 decode and relocation arithmetic proofs ----
-
-// `sleb` final-byte sign extension: for 1-byte (`sh = 7`) and 2-byte (`sh = 14`) signed LEB128 values,
-// OR-ing `-1 << sh` when bit 6 of the final byte is set equals arithmetic sign extension from bit `sh - 1`.
 lemma wasm_sleb_sign_ext_holds(c0: u8, c1: u8)
     ensures (c0 & 0x80) != 0 || ((c0 & 0x7F) as i64 | ast::pick((c0 & 0x40) != 0, -1i64 << 7, 0i64)) == (c0 & 0x7F) as i64 << 57 >> 57
     ensures (c1 & 0x80) != 0 || ((c0 & 0x7F) as i64 | (c1 & 0x7F) as i64 << 7 | ast::pick(
@@ -2717,9 +2585,6 @@ lemma wasm_sleb_sign_ext_holds(c0: u8, c1: u8)
     )) == ((c0 & 0x7F) as i64 | (c1 & 0x7F) as i64 << 7) << 50 >> 50
 {}
 
-// Wasm memory-address relocation (`R_MEMORY_ADDR_LEB`/`SLEB`/`I32`): when `addr + addend` stays in
-// `[0, 2^32)`, the patched `u32` equals `addr + addend` exactly and round-trips through 5-byte `uleb5` and
-// `sleb5`.
 lemma wasm_mem_addr_reloc_holds(addr: u32, addend: i64)
     requires addend >= -0x100000000 && addend <= 0x100000000
     requires addr as i64 + addend >= 0 && addr as i64 + addend <= 0xFFFFFFFF
@@ -2727,7 +2592,6 @@ lemma wasm_mem_addr_reloc_holds(addr: u32, addend: i64)
     ensures (((addr as i64 + addend) as u32 & 0x7F | ((addr as i64 + addend) as u32 >> 7 & 0x7F) << 7 | ((addr as i64 + addend) as u32 >> 14 & 0x7F) << 14 | ((addr as i64 + addend) as u32 >> 21 & 0x7F) << 21) as u64 | ((addr as i64 + addend) as u32 >> 28 & 0x0F) as u64 << 28) == (addr as i64 + addend) as u64
 {}
 
-// `layout_memory`: stack/data alignment to 16 bytes keeps every segment aligned and non-overlapping.
 lemma wasm_mem_align16_holds(pos: u64)
     requires pos <= 0xFFFFFFFF - 16
     ensures lu::align_up(pos, 16) % 16 == 0 && pos <= lu::align_up(pos, 16) && lu::align_up(pos, 16) < pos + 16

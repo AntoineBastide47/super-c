@@ -1,16 +1,15 @@
-// The streaming backend's declaration layer: aggregate forward typedefs, tag enums, and struct
-// bodies in dependency-first order, concrete and per-instance (spelled under the mangler's
-// substitution env from each instance's graph anchor pool). Consumes package items + the instance
-// graph only: no resolution, search, or interning at emission time. Constructs outside the
-// frozen subset are counted and skipped, never guessed.
+// Streaming C declaration emitter: renders aggregate forward typedefs, tag enums, closure env
+// structs, and struct/union definitions in by-value dependency order. Reads package AST pools and
+// instance descriptors only (no name resolution or interning); constructs outside the frozen subset
+// are counted in `skipped`/`refused` rather than guessed.
 import ast::ast as *;
 import emit::mangle as mbe;
 import ir::layout as lay;
 import ir::interp as iri;
 import module::loader as loader;
 
-/// One aggregate to define: the declaration plus, for instances, the anchor pool type that binds
-/// its generic parameters (`aty == TYPE_NONE` = concrete declaration).
+/// Aggregate declaration to emit; `aty == TYPE_NONE` names a concrete decl, otherwise an anchor
+/// `TYPE_INSTANCE` in `amod` binding generic parameters.
 pub(package) struct AggItem {
     pub(package) m: ModuleId,
     pub(package) decl: NodeId,
@@ -18,46 +17,32 @@ pub(package) struct AggItem {
     pub(package) aty: TypeId,
 }
 
-/// Declaration-layer emitter state for one TU; `out` collects the bodies, `fwd` the forward typedefs.
+/// Declaration-layer emitter state for one translation unit.
+/// `fwd2` holds forward typedefs kept separate from `out` so assembly can replicate them ahead of
+/// pointer uses; `chunk_*` records each definition chunk's byte offset, owner module, and C name.
 pub(package) struct TuEmit {
     pub(package) pkg: *const loader::Package,
     pub(package) mg: mbe::Mangler,
     pub(package) out: String,
-    /// Every forward typedef, kept apart from `out`: the assembly puts each one ahead of the
-    /// body in the definition header of its aggregate and copies it into every other file that
-    /// spells it, so a pointer field may name an aggregate defined later (or replayed late).
     pub(package) fwd2: String,
-    pub(package) skipped: u64, // aggregates outside the frozen subset (dyn/env fields, unbound params)
-    /// Aggregates named in the output whose definition body could not be written: each one leaves the
-    /// units that embed it uncompilable, so each fails the emission.
-    pub(package) refused: u64,
-    /// FNVs of closure-env struct names this pass DEFINED (embedded in aggregates): the body
-    /// emitter must not define them again.
-    pub(package) env_defined: Vector<u64>,
+    pub(package) skipped: u64, // aggregates outside the frozen subset
+    pub(package) refused: u64, // named aggregates whose body failed emission (fatal to build)
+    pub(package) env_defined: Vector<u64>, // FNV hashes of closure envs already defined here
     pub(package) emitted: u64,
-    /// Every definition chunk of `out` in order: its start offset, its owner module (the
-    /// declaring module; a generic instance's is the generic's), whether it is a payload-less
-    /// enum, which prototypes need complete: the assembly copies it into every other header
-    /// that spells it (its include guard makes the copies one definition), and the C name it
-    /// defines (`chunk_name[chunk_name_end[i-1]..chunk_name_end[i]]`).
     pub(package) chunk_off: Vector<u32>,
     pub(package) chunk_own: Vector<ModuleId>,
-    pub(package) chunk_enum: Vector<bool>,
+    pub(package) chunk_enum: Vector<bool>, // payload-less enums (replicated across headers with guards)
     pub(package) chunk_name: String,
     pub(package) chunk_name_end: Vector<u32>,
-    // Emission state keyed by the FNV of the mangled type name: 0 absent / 1 in progress / 2 done.
-    state: Map<u64, u64>,
-    fwds: Map<u64, u64>, // forward-typedef'd names (deps discovered mid-DFS need one too)
-    // Per module, the layout attributes by owner, indexed on the module's first query:
-    // (module << 32 | owner) -> the `@align` value << 1 | packed.
+    state: Map<u64, u64>, // FNV(mangled name) -> 0 absent, 1 in progress, 2 done
+    fwds: Map<u64, u64>,
     lay_built: Vector<bool>,
-    lay_attrs: Map<u64, u64>,
-    // Cleared chunk bodies for reuse: `agg_chunk` renders its dependencies first, one body per level.
+    lay_attrs: Map<u64, u64>, // (module << 32 | owner) -> (align << 1) | packed
     bodies: Vector<String>,
 }
 
 extend TuEmit {
-    /// An emitter over `pkg` (which must outlive it) with empty buffers.
+    /// Ownership: `pkg` must remain valid and immutable for the lifetime of the returned emitter.
     pub(package) fn new(pkg: *const loader::Package) TuEmit {
         return TuEmit {
             pkg: pkg,
@@ -81,7 +66,6 @@ extend TuEmit {
         };
     }
 
-    // Append one finished definition body of C name `nm` as a chunk of `out` owned by `own`.
     fn push_chunk(self: &mut Self, body: &String, nm: str, own: ModuleId, is_enum: bool) {
         if body.len() == 0 {
             return;
@@ -95,11 +79,10 @@ extend TuEmit {
     }
 
     const fn p<'a>(self: &Self) &'a loader::Package {
+        // Safety: `TuEmit::new` requires `self.pkg` to outlive `self` as a valid immutable Package.
         return unsafe &*self.pkg;
     }
 
-    // Bind the aggregate's generic parameters to the anchor instance's argument types; returns the
-    // number of bindings pushed (pop after use), or -1 when the anchor cannot bind them.
     fn bind_item(self: &mut Self, it: &AggItem) i64 {
         if it.aty == TYPE_NONE {
             return 0;
@@ -118,7 +101,6 @@ extend TuEmit {
         return self.mg.push_generics(it.m, gens, it.amod, &inst) as i64;
     }
 
-    // The mangled C type name of the item (instance names come from the anchor).
     fn item_name(self: &mut Self, it: &AggItem, out: &mut String) bool {
         if it.aty == TYPE_NONE {
             self.mg.qualified(it.m, self.p().module_ast_const(it.m).ext_name(it.decl), out);
@@ -127,8 +109,8 @@ extend TuEmit {
         return self.mg.type_name(it.amod, it.aty, out);
     }
 
-    /// Emit `it` (and, first, every by-value aggregate it depends on). False only on cycle
-    /// corruption; out-of-subset items count as skipped and emit nothing.
+    /// Emit `it` and its transitive by-value aggregate dependencies.
+    /// Return false only on a by-value cycle (state 1); out-of-subset items increment `skipped`.
     pub(package) fn emit_agg(self: &mut Self, it: &AggItem) bool {
         let mut nm = String::new();
         if !self.item_name(it, &mut nm) {
@@ -141,7 +123,6 @@ extend TuEmit {
             None => 0u64,
         };
         if st != 0 {
-            // 1 = in progress: a by-value cycle would be an upstream bug.
             return st != 1;
         }
         self.state.insert(key, 1);
@@ -156,9 +137,6 @@ extend TuEmit {
         return true;
     }
 
-    // Render the chunk of `it` with its generics bound (`nb` bindings, popped here) and define it,
-    // owned by the declaring module (a generic instance's: the generic's); a body that leaves the
-    // subset counts as skipped.
     fn agg_chunk(self: &mut Self, it: &AggItem, nm: str, nb: usize) {
         let da = self.p().module_ast_const(it.m);
         let is_enum = da.at_const(it.decl).kind == NodeKind::NODE_ENUM;
@@ -179,15 +157,13 @@ extend TuEmit {
         self.bodies.push(body);
     }
 
-    // Define the finished chunk `body` of C name `nm`, owned by `own`.
     fn finish_chunk(self: &mut Self, body: &String, nm: str, own: ModuleId, is_enum: bool) {
         self.push_chunk(body, nm, own, is_enum);
         self.emitted += 1;
     }
 
-    /// Emit dependencies of a by-value field type, then spell it. Pointers/references need only the
-    /// forward typedef (the assembly gives it to every header that spells it), so they never recurse. Descriptor data also calls it for the
-    /// aggregates it names (`FieldInfo`, `MetaInfo`, ...) that no live body reaches.
+    /// Emit by-value dependencies for field type `(pm, t)`; pointers and references emit forward
+    /// typedefs only without recursing, and capturing closures define their `_env` struct once.
     pub(package) fn field_dep(self: &mut Self, pm: ModuleId, t: TypeId) bool {
         let mut rm = pm;
         let mut rt = t;
@@ -210,9 +186,6 @@ extend TuEmit {
             return self.field_dep(rm, y.as_data.arr.elem);
         }
         if y.kind == TypeKind::TYPE_POINTER || y.kind == TypeKind::TYPE_REFERENCE {
-            // A pointer field needs only the pointee's forward typedef, which exists once the
-            // pointee is defined anywhere; a pointee nothing defines (descriptor data pointing at
-            // never-instantiated metadata) still gets its typedef.
             let mut em2 = rm;
             let mut et2 = y.as_data.elem;
             if self.mg.resolve(rm, y.as_data.elem, &mut em2, &mut et2) {
@@ -227,8 +200,6 @@ extend TuEmit {
             return true;
         }
         if y.kind == TypeKind::TYPE_FUNCTION {
-            // A stored CLOSURE VALUE embeds its env struct: define it here (captures first), and
-            // record the name so the body emitter skips its own copy.
             let ca = self.p().module_ast_const(y.module);
             if let Some(cf) = ca.closure_fact_ref(y.as_data.decl) {
                 if cf.ncaps != 0 {
@@ -270,7 +241,6 @@ extend TuEmit {
                             break;
                         }
                         if self.mg.is_zst(y.module, cty) {
-                            // Zero-sized captures take no env storage (reads are erased).
                             continue;
                         }
                         cmat += 1;
@@ -291,10 +261,8 @@ extend TuEmit {
                         self.mg.pop_subs(cn);
                     }
                     self.mg.unhide(h0);
+                    // All captures are ZST: C forbids empty structs, so emit a 1-byte placeholder for the env pointer.
                     if cmat == 0 {
-                        // Every capture is zero-sized: C cannot define an empty struct, so keep ONE
-                        // byte; the env is a compiler-internal carrier with no semantic layout, and
-                        // the body emitter must still pass a real env pointer for the captured drops.
                         body.push_str("unsigned char _sc_zenv; ");
                     }
                     body.push_str("};\n");
@@ -312,8 +280,6 @@ extend TuEmit {
         return true;
     }
 
-    // The layout attributes of declaration `decl` in module `m`: the `@align` value
-    // (0 when none) << 1 | whether it is `@packed`.
     fn layout_attrs(self: &mut Self, m: ModuleId, decl: NodeId) u64 {
         if self.lay_built.len() == 0 {
             self.lay_built.resize_default(self.p().modules.len());
@@ -330,7 +296,6 @@ extend TuEmit {
                 let k = m as u64 << 32 | at.owner as u64;
                 let mut al = at.arg as u64;
                 if !packed && at.expr {
-                    // Unevaluated only on an owner the platform filter removed: it never emits.
                     let av = a.attr_value(at.owner, AttrKind::ATTR_ALIGN);
                     if !av.ok {
                         continue;
@@ -360,7 +325,6 @@ extend TuEmit {
     fn struct_body(self: &mut Self, it: &AggItem, nm: str, body: &mut String) bool {
         let da = self.p().module_ast_const(it.m);
         if da.ext_agg(it.decl).is_extern {
-            // Extern aggregates are defined by their backing C header.
             return true;
         }
         let is_union = da.ext_agg(it.decl).is_union;
@@ -369,7 +333,7 @@ extend TuEmit {
         let la = self.layout_attrs(it.m, it.decl);
         let packed = (la & 1) != 0;
         let mut align_attr = la >> 1;
-        // `std::int::Int<128>` and `UInt<128>` match C's `__int128` 16-byte natural alignment.
+        // `std::int::Int<128>` and `UInt<128>` match C `__int128` 16-byte alignment.
         if !packed && align_attr < 16 {
             let pth = self.p().modules.at(it.m as usize).path.as_str();
             if pth == "__std::int" || pth == "std::int" {
@@ -380,19 +344,13 @@ extend TuEmit {
                 }
             }
         }
-        // Field plan: a zero-sized field takes no C member (storage is a function of final layout,
-        // and strict C11 has no zero-sized object). `keep`: 1 = stored, 0 = elided, 2 = not a
-        // field node. A struct with no stored field is itself zero-sized: no C definition exists
-        // (its forward typedef still supports pointers). Elided fields with alignment > 1 can
-        // shift the semantic offsets flat elision produces, so that rare case takes a dual layout
-        // walk and, on mismatch, explicit padding members (packed layouts ignore alignment, so
-        // they can never diverge).
+        // Elide zero-sized and `void` fields (`keep`: 0 elided, 1 stored, 2 non-field); an all-ZST
+        // struct gets only a forward typedef. Over-aligned elided fields trigger `zst_pad_plan`.
         let mut keep = Vector::<u8>::new();
         let mut mat: usize = 0;
         let mut zalign_hi = false;
         for i in 0..ms.len {
             let fid = da.list(ms)[i as usize];
-            // Tuple members are bare type nodes named positionally `_i`; named members are NODE_FIELD.
             if !is_tuple && da.at_const(fid).kind != NodeKind::NODE_FIELD {
                 keep.push(2);
                 continue;
@@ -401,8 +359,6 @@ extend TuEmit {
             if fty == TYPE_NONE {
                 return false;
             }
-            // A void-typed member (a generic instantiated at `void`) has no storage either: every read
-            // and write of it is erased, so its definition is too.
             if self.mg.is_zst(it.m, fty) || (self.mg.zclass(it.m, fty) & 4) != 0 {
                 keep.push(0);
                 if !packed && !zalign_hi {
@@ -415,16 +371,13 @@ extend TuEmit {
             }
         }
         if mat == 0 {
-            // The aggregate is zero-sized: forward typedef only, no definition.
             return true;
         }
-        // The members in layout order (`layout::sort_members`): the C members follow it, so the C
-        // compiler's offsets are the layout's, and the definition header's size check checks the order.
         let mut order = Vector::<u32>::new();
         if !self.member_order(it, ms, is_tuple, self.mg.lay.ordered_prefix(it.m, it.decl), packed, &mut order) {
             return false;
         }
-        let mut pads = Vector::<u64>::new(); // per-member leading pad bytes (dual-walk mismatch only)
+        let mut pads = Vector::<u64>::new();
         let mut tail_pad: u64 = 0;
         let mut force_align: u64 = 0;
         if zalign_hi && !self.zst_pad_plan(
@@ -437,12 +390,10 @@ extend TuEmit {
             &mut tail_pad,
             &mut force_align,
         ) {
-            // Over-aligned elided field with an unlayoutable sibling: no safe C shape.
             return false;
         }
         let kw = mbe::if_s(is_union, "union ", "struct ");
         body.push_str(kw);
-        // layout attributes ride the keyword: `struct __attribute__((packed)) X { .. }`.
         if packed {
             body.push_str("__attribute__((packed)) ");
         }
@@ -453,7 +404,7 @@ extend TuEmit {
         }
         body.push_str(nm);
         body.push_str(" {\n");
-        let mut mi: usize = 0; // stored-member ordinal (pad plan indexes stored members)
+        let mut mi: usize = 0;
         for oi in 0..order.len() {
             let i = order[oi];
             if keep[i as usize] != 1 {
@@ -499,11 +450,6 @@ extend TuEmit {
         return true;
     }
 
-    // The positions of the members of `ms` of aggregate `it` (its fields, or every member when `all`: a
-    // tuple's, a variant payload's) in layout order into `out`: the first `prefix` (`layout::Svc::
-    // ordered_prefix`, `payload_prefix`) in declared order, the rest by their layouts under the
-    // substitution in place (alignment 1 when `packed`, `layout::sort_members`). False when a member to
-    // order has no layout.
     fn member_order(
         self: &mut Self,
         it: &AggItem,
@@ -521,8 +467,6 @@ extend TuEmit {
                 continue;
             }
             let mut at = lay::MemberAt { pos: i, size: 0, align: 1, off: 0 };
-            // A `void` or `never` member (a generic instantiated at it) has no layout: it is stored
-            // nowhere, size 0 and alignment 1 as lowering lays it out.
             if prefix != lay::ORDER_ALL && (self.mg.zclass(it.m, da.member_ty(fid)) & 4) == 0 {
                 let lo = self.mg.layout_sub(it.m, da.member_ty(fid));
                 if !lo.ok {
@@ -544,12 +488,8 @@ extend TuEmit {
         return true;
     }
 
-    // Dual layout walk for the rare shape where an ELIDED field has alignment > 1: compare the
-    // semantic offsets (all fields, in layout order `order`) against the natural C offsets of the stored
-    // fields alone.
-    // On divergence, produce leading pads per stored member, a tail pad, and a forced alignment
-    // so the flat C struct reproduces the semantic layout exactly. False = a sibling field has
-    // no layout, so the shape cannot be validated.
+    // Dual layout walk when an elided ZST field has alignment > 1: compare semantic offsets of all
+    // fields against C offsets of stored fields and emit explicit pads + `_Alignas` on divergence.
     fn zst_pad_plan(
         self: &mut Self,
         it: &AggItem,
@@ -563,11 +503,11 @@ extend TuEmit {
     ) bool {
         let da = self.p().module_ast_const(it.m);
         let ms = da.ext(it.decl).aggregate.members;
-        let mut soff: u64 = 0; // semantic running offset (all fields)
-        let mut moff: u64 = 0; // natural C offset (stored fields only)
+        let mut soff: u64 = 0;
+        let mut moff: u64 = 0;
         let mut samax: u64 = 1;
         let mut mamax: u64 = 1;
-        let mut ssize: u64 = 0; // union: max member size
+        let mut ssize: u64 = 0;
         let mut msize: u64 = 0;
         let mut diverged = false;
         for oi in 0..order.len() {
@@ -628,16 +568,11 @@ extend TuEmit {
         let stotal = (soff + samax - 1) / samax * samax;
         let mtotal = (moff + mamax - 1) / mamax * mamax;
         if !diverged && stotal == mtotal && samax == mamax {
-            // The elided fields never moved anything: flat emission.
             pads.truncate(0);
             return true;
         }
-        // With per-member pads the stored fields already sit at their semantic offsets (moff ends
-        // equal to the last stored field's semantic end); an explicit tail brings the total to the
-        // semantic size, and _Alignas on the first member pins the aggregate alignment.
         *force_align = samax;
         if is_union {
-            // A union member must span the FULL semantic size by itself.
             *tail_pad = stotal;
         } else if stotal > moff {
             *tail_pad = stotal - moff;
@@ -652,8 +587,6 @@ extend TuEmit {
         }
         let ms = da.ext(it.decl).aggregate.members;
         let has_payload = da.enum_has_payload(it.decl);
-        // The tag enum (or the whole payload-less enum) belongs to the GENERIC declaration and is
-        // shared by every instance: guard it and spell it from the decl, not the anchor.
         let mut q = String::new();
         self.mg.qualified(it.m, da.ext_name(it.decl), &mut q);
         body.push_str(mbe::if_s(has_payload, "#ifndef SUPER_ENUMTAG_", "#ifndef SUPER_ENUM_"));
@@ -661,8 +594,6 @@ extend TuEmit {
         body.push_str("\n");
         body.push_str(mbe::if_s(has_payload, "#define SUPER_ENUMTAG_", "#define SUPER_ENUM_"));
         body.push_string(&q);
-        // A payload-less enum smaller than the C enum names its values in an untyped enum and is its
-        // integer (`lay::bare_int`).
         let bi = if has_payload {
             0u8
         } else {
@@ -682,13 +613,12 @@ extend TuEmit {
             }
             first = false;
             self.mg.enum_tag(it.m, it.decl, vid, body);
-            // an explicit discriminant pins the C value (`Code_Bad = 404`): casts, tag tests and
-            // switches observe it
             if da.at_const(vid).as_data.variant.value == NODE_NONE {
                 cur += 1;
                 continue;
             }
             let cev = self.p().cir as *mut iri::Interp;
+            // Safety: non-null `Package.cir` points to the live const interpreter during emission.
             if cev == null || !unsafe (*cev).discr(it.m, vid, cur, &mut cur) {
                 return false;
             }
@@ -713,7 +643,6 @@ extend TuEmit {
         body.push_str("struct ");
         body.push_str(nm);
         body.push_str(" {\n");
-        // A niche enum keeps its discriminant in its payload: no tag member.
         let mut ns = NODE_NONE;
         let mut nn = NODE_NONE;
         let nk = self.mg.niche(it.m, it.decl, &mut ns, &mut nn);
@@ -726,11 +655,10 @@ extend TuEmit {
                 body.push_str("Tag tag;\n");
             }
         }
-        // The payload union is buffered: when EVERY variant payload is zero-sized the union has no
-        // members, and an empty union is not C; the enum then defines as `{ Tag tag; }` alone.
+        // Buffer the payload union: if all variant payloads are ZST, omit the union (C forbids empty unions).
         let hold = body.len();
         body.push_str("  union {\n");
-        let mut upay: usize = 0; // union members emitted (all-ZST variants take none)
+        let mut upay: usize = 0;
         for i in 0..ms.len {
             let vid = da.list(ms)[i as usize];
             let vn = da.at_const(vid);
@@ -738,8 +666,6 @@ extend TuEmit {
                 continue;
             }
             let pl = vn.as_data.variant.payload;
-            // Zero-sized payload members take no C storage; a variant with ONLY zero-sized payload
-            // takes no union member at all (its accesses are erased with it).
             let mut vmat: usize = 0;
             for k in 0..pl.len {
                 let pid = da.list(pl)[k as usize];
@@ -792,14 +718,12 @@ extend TuEmit {
             return true;
         }
         if nk.kind == lay::NK_BOOL {
-            // The `bool`'s byte, which holds 2 for `none` (`Mangler::niche_path`).
             body.push_str("    uint8_t __sc_niche;\n");
         }
         body.push_str("  } payload;\n};\n");
         return true;
     }
 
-    /// Forward-typedef every aggregate name so pointer fields never need definition order.
     pub(package) fn emit_fwd(self: &mut Self, it: &AggItem) {
         let mut nm = String::new();
         if !self.item_name(it, &mut nm) {
@@ -823,7 +747,6 @@ extend TuEmit {
         }
         self.fwds.insert(fk, 1);
         if n.kind == NodeKind::NODE_ENUM {
-            // Payload-less enums typedef in their own guarded block; payload enums fwd as structs.
             if !da.enum_has_payload(decl) {
                 return;
             }
@@ -838,11 +761,9 @@ extend TuEmit {
         self.fwd2.push_str(";\n");
     }
 
-    /// Mark an env-struct name (FNV) as defined; `env_done` queries it.
     pub(package) fn mark_env_done(self: &mut Self, h: u64) {
         self.state.insert(h, 2);
     }
-    /// True once mark_env_done recorded `h`.
     pub(package) fn env_done(self: &Self, h: u64) bool {
         return switch self.state.get(&h) {
             Some(v) => *v == 2,
@@ -850,8 +771,7 @@ extend TuEmit {
         };
     }
 
-    /// Define an instance aggregate first named by a demand-driven body: no anchor TypeId exists,
-    /// so the generics bind straight from the descriptor before the usual dependency DFS.
+    /// Emit an instance aggregate directly from its `TyInstance` descriptor when no anchor `TypeId` exists.
     pub(package) fn emit_agg_inst(self: &mut Self, pm: ModuleId, inst0: TyInstance) bool {
         let inst = &inst0;
         let mut nm = String::new();
